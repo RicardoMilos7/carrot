@@ -13,7 +13,7 @@ dependencies = []
 name = "swift"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:ee6ff592a47cb928edff6fae1f5500a520f5a7971116df42606597ee96c3fb22"
+checksum = "sha256:e482d1debd92fdbc8c1e7aab02706642b62c8ae4eed59a827d84367bf713e7e5"
 dependencies = ["json"]
 
 [[package]]

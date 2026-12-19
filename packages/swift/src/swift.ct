@@ -11,7 +11,7 @@ error enum SwiftError : Copy, Clone, Debug {
     Foreign { status: i32 } "Swift bridge returned status {status}",
 }
 
-type TransformFn = extern "C" fn(CPtr<u8>, CPtr<u8>, usize): i32
+type TransformFn = c fn(CPtr<u8>, CPtr<u8>, usize): i32
 
 /// An opened, trusted Swift provider. It owns the native library for as long
 /// as it can call that library's function. A provider must not retain buffers
