@@ -99,7 +99,7 @@ mod tests {
     fn unknown_platforms_are_errors() {
         let error = Platform::parse("wasm").unwrap_err();
         assert!(error.contains("unknown target platform `wasm`"), "{error}");
-        assert!(error.contains("windows`, `linux`, `macos`, or `unix`"), "{error}");
+        assert!(error.contains("windows`, `linux`, `macos`, `wasi`, `browser`, or `unix`"), "{error}");
         assert!(Platform::parse("Windows").is_err());
         assert!(Platform::parse("").is_err());
     }

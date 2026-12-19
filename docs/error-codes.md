@@ -2543,7 +2543,7 @@ The compiler's own WASI runtime uses its WASI libc, not native libraries from th
 
 <!-- error-example: E0314 mode=wasm-wasi -->
 ```carrot
-extern "C" { fn example_native(): i32 } //~ E0314
+c { fn example_native(): i32 } //~ E0314
 
 fn main() {}
 ```

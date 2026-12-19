@@ -1,4 +1,4 @@
-extern "C" { //~ E0314
+c { //~ E0314
     fn abs(value: i32): i32
 }
 

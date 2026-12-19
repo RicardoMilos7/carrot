@@ -65,6 +65,6 @@ module into bytes and pass those to `instantiate`.
 - Outside the browser target, `available()` is false and requests fail
   with `JsError.Unavailable`; the browser export syntax is rejected.
 
-The [complete example](examples/web) exercises explicit exports, byte and text
+The [complete example](https://github.com/RicardoMilos7/carrot/tree/main/packages/browser/examples/web) exercises explicit exports, byte and text
 round trips, typed numbers, a genuinely pending Promise, and object ownership.
 Its verifier runs from either a browser page or Node against the emitted loader.
