@@ -122,6 +122,7 @@ def chromium_test(chromium, directory):
             browser = subprocess.Popen(
                 [chromium, f"--user-data-dir={directory / 'profile'}", "--no-first-run",
                  "--disable-gpu", "--disable-background-networking", "--remote-debugging-port=0",
+                 "--no-sandbox", "--disable-dev-shm-usage",
                  f"http://127.0.0.1:{server.server_port}/index.html"],
                 cwd=directory, stdout=stream, stderr=stream,
             )

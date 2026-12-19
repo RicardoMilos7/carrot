@@ -98,7 +98,8 @@ await fetch("/__result", {{method: "POST", body: JSON.stringify(result)}});
                     else:
                         cmd = [
                             browser, "--headless", "--disable-gpu", "--disable-background-networking", "--no-first-run",
-                            "--no-proxy-server", "--remote-debugging-port=0", f"--user-data-dir={profile}", url,
+                            "--no-proxy-server", "--remote-debugging-port=0", f"--user-data-dir={profile}",
+                            "--no-sandbox", "--disable-dev-shm-usage", url,
                         ]
                     process = subprocess.Popen(cmd, cwd=cwd, env=browser_env, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
                     try:
