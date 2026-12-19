@@ -956,12 +956,11 @@ impl<'t> Sema<'t> {
                             | Ty::Float(tir::FloatTy::F32 | tir::FloatTy::F64)
                     )
                 };
-                if let Some(sig) = self.globals.sigs.get(func.0) {
-                    if sig.params.iter().any(|p| !scalar(&p.ty) || p.by_ref || p.mut_param)
-                        || (!scalar(&sig.ret) && sig.ret != Ty::Unit)
-                    {
-                        diags.error(Code::C_ABI, decl.name.span, "JavaScript exports accept i32, u32, i64, u64, f32 or f64 by value and may return one scalar or unit");
-                    }
+                if let Some(sig) = self.globals.sigs.get(func.0)
+                    && (sig.params.iter().any(|p| !scalar(&p.ty) || p.by_ref || p.mut_param)
+                        || (!scalar(&sig.ret) && sig.ret != Ty::Unit))
+                {
+                    diags.error(Code::C_ABI, decl.name.span, "JavaScript exports accept i32, u32, i64, u64, f32 or f64 by value and may return one scalar or unit");
                 }
                 continue;
             }
