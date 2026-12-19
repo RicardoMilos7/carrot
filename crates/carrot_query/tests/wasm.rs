@@ -25,7 +25,7 @@ fn wasm_capability_diagnostics_follow_resolved_reachable_calls() {
         ("use std.net\nfn main() {\n    let _ = net.lookup_host(\"example.invalid\", 80)\n}", "E0311", 3),
         ("use std.process\nfn main() {\n    let _ = process.run(\"echo hello\")\n}", "E0312", 3),
         ("use std.dylib.Library\nfn main() {\n    let _ = Library.open(\"libdemo.so\")\n}", "E0313", 3),
-        ("extern \"C\" { fn native_demo(): i32 }\nfn main() {}", "E0314", 1),
+        ("c { fn native_demo(): i32 }\nfn main() {}", "E0314", 1),
         ("use std.thread\nfn main() {\n    let thunk = || { let _ = thread.spawn(|| 1) }\n    thunk()\n}", "E0310", 3),
     ];
     for (source, code, line) in cases {

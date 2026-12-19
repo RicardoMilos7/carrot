@@ -40,7 +40,7 @@ extern "js" fn ask(value: f64): i32 {
         ("fn main() { let _ = unsafe { __browser_poll(1) } }", "E0002"),
         ("extern \"js\" fn raw(p: CPtr<u8>): i32 { 0 }\nfn main() {}", "E0162"),
         ("extern \"js\" fn memory(): i32 { 0 }\nfn main() {}", "E0162"),
-        ("extern \"C\" fn raw(): i32 { 0 }\nfn main() {}", "E0314"),
+        ("c fn raw(): i32 { 0 }\nfn main() {}", "E0314"),
     ] {
         let (errors, _) = check(source);
         assert!(errors.iter().any(|(found, _)| *found == code), "{source}: {errors:?}");

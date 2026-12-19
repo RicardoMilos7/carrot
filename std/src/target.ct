@@ -6,7 +6,13 @@
 /// An operating system.
 ///
 /// ```
-/// assert(target.os == Os.Linux || target.os == Os.MacOs || target.os == Os.Windows || target.os == Os.Wasi || target.os == Os.Browser)
+/// assert(
+///     target.os == Os.Linux
+///         || target.os == Os.MacOs
+///         || target.os == Os.Windows
+///         || target.os == Os.Wasi
+///         || target.os == Os.Browser,
+/// )
 /// ```
 enum Os : Copy, Clone, Eq {
     Linux,
@@ -144,7 +150,11 @@ const env: Env = match os {
 /// The target triple, as `--target` names it (spec/cross-compilation.md, XC1).
 ///
 /// ```
-/// assert(target.triple.starts_with("x86_64-") || target.triple.starts_with("aarch64-") || target.triple.starts_with("wasm32-"))
+/// assert(
+///     target.triple.starts_with("x86_64-")
+///         || target.triple.starts_with("aarch64-")
+///         || target.triple.starts_with("wasm32-"),
+/// )
 /// ```
 // lint: allow(non_screaming_case)
 const triple: str = match os {

@@ -10,6 +10,12 @@ priv const MESSAGE_LIMIT: usize = 1048576
 priv const NAME_LIMIT: usize = 256
 
 /// A browser host call did not produce the requested result.
+///
+/// ```
+/// # use std.browser_host
+/// let error = browser_host.JsError.Unavailable
+/// assert_eq(error, error)
+/// ```
 error enum JsError : Copy, Clone, Eq, Debug {
     Unavailable "browser interop requires a browser WebAssembly target",
     InvalidName "invalid JavaScript operation name",
@@ -37,28 +43,64 @@ priv fn host_error(code: i32): JsError {
 }
 
 /// A non-cloneable JavaScript request. Dropping it releases the host ticket.
+///
+/// ```
+/// # use std.browser_host
+/// if browser_host.available() {
+///     let pending: browser_host.Pending = browser_host.request_text("app.echo", "hi").unwrap()
+///     let _ = pending
+/// }
+/// ```
 struct Pending {
     priv ticket: Ticket,
 }
 
 /// A browser-instance-local token for a JavaScript request. Unlike Pending, it does not
 /// release on drop; use it for requests that outlive one guest entry and cancel it when abandoned.
+///
+/// ```
+/// # use std.browser_host
+/// if browser_host.available() {
+///     let mut pending = browser_host.request_text("app.echo", "hi").unwrap()
+///     let ticket: browser_host.Ticket = pending.detach()
+///     ticket.cancel()
+/// }
+/// ```
 struct Ticket : Copy, Clone, Eq {
     priv handle: i32,
 }
 
 /// An opaque ID for an object kept by the host inside this browser instance.
 /// Release is an explicit capability call supplied by the host, not a dereference or a guest heap pointer.
+///
+/// ```
+/// # use std.browser_host
+/// let _object: Option<browser_host.HostObject> = Option.None
+/// ```
 struct HostObject : Copy, Clone, Eq {
     priv handle: i32,
 }
 
 /// Whether the current target supports the browser host protocol.
+///
+/// ```
+/// # use std.browser_host
+/// let ready: bool = browser_host.available()
+/// assert_eq(ready, ready)
+/// ```
 fn available(): bool {
     BROWSER_ABI
 }
 
 /// Start a named, explicitly registered host function. The bytes are copied by the host.
+///
+/// ```
+/// # use std.browser_host
+/// if browser_host.available() {
+///     let bytes: [u8; 3] = [1, 2, 3]
+///     let _ = browser_host.request_bytes("app.echo", bytes[0..3]).unwrap()
+/// }
+/// ```
 fn request_bytes(name: str, data: [u8]): Result<Pending, JsError> {
     if BROWSER_ABI {
         if name.len() == 0 || name.len() > NAME_LIMIT {
@@ -91,17 +133,41 @@ fn request_bytes(name: str, data: [u8]): Result<Pending, JsError> {
 }
 
 /// Start a host function that uses UTF-8 bytes for input and output.
+///
+/// ```
+/// # use std.browser_host
+/// if browser_host.available() {
+///     let _ = browser_host.request_text("app.echo", "hi").unwrap()
+/// }
+/// ```
 fn request_text(name: str, value: str): Result<Pending, JsError> {
     request_bytes(name, value.as_bytes())
 }
 
 /// Start a host function that uses eight little-endian IEEE-754 bytes for input and output.
+///
+/// ```
+/// # use std.browser_host
+/// if browser_host.available() {
+///     let _ = browser_host.request_f64("app.scale", 1.5).unwrap()
+/// }
+/// ```
 fn request_f64(name: str, value: f64): Result<Pending, JsError> {
     let bytes = value.to_bits().to_le_bytes()
     request_bytes(name, bytes[0..8])
 }
 
 /// Call a registered method or release operation using the host's four-byte object ID.
+///
+/// ```
+/// # use std.browser_host
+/// if browser_host.available() {
+///     let mut pending = browser_host.request_text("app.object", "make").unwrap()
+///     if let Result.Ok(Option.Some(object)) = pending.poll_object() {
+///         let _ = browser_host.request_object("app.read", object).unwrap()
+///     }
+/// }
+/// ```
 fn request_object(name: str, object: HostObject): Result<Pending, JsError> {
     let bytes = object.handle.to_le_bytes()
     request_bytes(name, bytes[0..4])
@@ -110,12 +176,30 @@ fn request_object(name: str, object: HostObject): Result<Pending, JsError> {
 Ticket {
     /// The positive instance-local ID, for a host-side wait on this specific request.
     /// No guest method can manufacture a Ticket from an ID.
+    ///
+    /// ```
+    /// # use std.browser_host
+    /// if browser_host.available() {
+    ///     let mut pending = browser_host.request_text("app.echo", "hi").unwrap()
+    ///     let ticket = pending.detach()
+    ///     let _ = ticket.id()
+    /// }
+    /// ```
     fn id(self): i32 {
         self.handle
     }
 
     /// Poll without blocking and consume the bytes on success.
     /// A rejected result is consumed, too; an allocation failure leaves it available for retry or cancellation.
+    ///
+    /// ```
+    /// # use std.browser_host
+    /// if browser_host.available() {
+    ///     let mut pending = browser_host.request_text("app.echo", "hi").unwrap()
+    ///     let ticket = pending.detach()
+    ///     let _ = ticket.poll_bytes()
+    /// }
+    /// ```
     fn poll_bytes(self): Result<Option<List<u8>>, JsError> {
         if BROWSER_ABI {
             if self.handle <= 0 {
@@ -158,21 +242,57 @@ Ticket {
     }
 
     /// Like poll_bytes, but validates and adopts a UTF-8 result buffer as a String.
+    ///
+    /// ```
+    /// # use std.browser_host
+    /// if browser_host.available() {
+    ///     let mut pending = browser_host.request_text("app.echo", "hi").unwrap()
+    ///     let ticket = pending.detach()
+    ///     let _ = ticket.poll_text()
+    /// }
+    /// ```
     fn poll_text(self): Result<Option<String>, JsError> {
         decode_text(self.poll_bytes())
     }
 
     /// Like poll_bytes, but requires exactly eight little-endian IEEE-754 bytes.
+    ///
+    /// ```
+    /// # use std.browser_host
+    /// if browser_host.available() {
+    ///     let mut pending = browser_host.request_text("app.echo", "hi").unwrap()
+    ///     let ticket = pending.detach()
+    ///     let _ = ticket.poll_f64()
+    /// }
+    /// ```
     fn poll_f64(self): Result<Option<f64>, JsError> {
         decode_number(self.poll_bytes())
     }
 
     /// Like poll_bytes, but requires a positive four-byte little-endian host object ID.
+    ///
+    /// ```
+    /// # use std.browser_host
+    /// if browser_host.available() {
+    ///     let mut pending = browser_host.request_text("app.echo", "hi").unwrap()
+    ///     let ticket = pending.detach()
+    ///     let _ = ticket.poll_object()
+    /// }
+    /// ```
     fn poll_object(self): Result<Option<HostObject>, JsError> {
         decode_object(self.poll_bytes())
     }
 
     /// Release the request; an already-consumed or canceled ID has no effect.
+    ///
+    /// ```
+    /// # use std.browser_host
+    /// if browser_host.available() {
+    ///     let mut pending = browser_host.request_text("app.echo", "hi").unwrap()
+    ///     let ticket = pending.detach()
+    ///     ticket.cancel()
+    /// }
+    /// ```
     fn cancel(self) {
         if BROWSER_ABI {
             if self.handle > 0 {
@@ -184,6 +304,15 @@ Ticket {
 
 Pending {
     /// Convert to a token that can outlive a call into Wasm. Its lifetime must be managed explicitly.
+    ///
+    /// ```
+    /// # use std.browser_host
+    /// if browser_host.available() {
+    ///     let mut pending = browser_host.request_text("app.echo", "hi").unwrap()
+    ///     let ticket = pending.detach()
+    ///     ticket.cancel()
+    /// }
+    /// ```
     fn detach(&mut self): Ticket {
         let ticket = self.ticket
         self.ticket = Ticket { handle: 0 }
@@ -191,11 +320,27 @@ Pending {
     }
 
     /// The host request ID, for awaiting completion before calling another guest export.
+    ///
+    /// ```
+    /// # use std.browser_host
+    /// if browser_host.available() {
+    ///     let mut pending = browser_host.request_text("app.echo", "hi").unwrap()
+    ///     let _ = pending.id()
+    /// }
+    /// ```
     fn id(&self): i32 {
         self.ticket.id()
     }
 
     /// Poll without blocking. Consumes the terminal result.
+    ///
+    /// ```
+    /// # use std.browser_host
+    /// if browser_host.available() {
+    ///     let mut pending = browser_host.request_text("app.echo", "hi").unwrap()
+    ///     let _ = pending.poll_bytes()
+    /// }
+    /// ```
     fn poll_bytes(&mut self): Result<Option<List<u8>>, JsError> {
         match self.ticket.poll_bytes() {
             Result.Ok(Option.None) => Result.Ok(Option.None),
@@ -208,21 +353,53 @@ Pending {
     }
 
     /// Poll a UTF-8 string result without blocking.
+    ///
+    /// ```
+    /// # use std.browser_host
+    /// if browser_host.available() {
+    ///     let mut pending = browser_host.request_text("app.echo", "hi").unwrap()
+    ///     let _ = pending.poll_text()
+    /// }
+    /// ```
     fn poll_text(&mut self): Result<Option<String>, JsError> {
         decode_text(self.poll_bytes())
     }
 
     /// Poll a binary f64 result without blocking.
+    ///
+    /// ```
+    /// # use std.browser_host
+    /// if browser_host.available() {
+    ///     let mut pending = browser_host.request_text("app.echo", "hi").unwrap()
+    ///     let _ = pending.poll_f64()
+    /// }
+    /// ```
     fn poll_f64(&mut self): Result<Option<f64>, JsError> {
         decode_number(self.poll_bytes())
     }
 
     /// Poll a host object handle without blocking.
+    ///
+    /// ```
+    /// # use std.browser_host
+    /// if browser_host.available() {
+    ///     let mut pending = browser_host.request_text("app.echo", "hi").unwrap()
+    ///     let _ = pending.poll_object()
+    /// }
+    /// ```
     fn poll_object(&mut self): Result<Option<HostObject>, JsError> {
         decode_object(self.poll_bytes())
     }
 
     /// Stop waiting and release the request.
+    ///
+    /// ```
+    /// # use std.browser_host
+    /// if browser_host.available() {
+    ///     let mut pending = browser_host.request_text("app.echo", "hi").unwrap()
+    ///     pending.cancel()
+    /// }
+    /// ```
     fn cancel(&mut self) {
         self.ticket.cancel()
         self.ticket = Ticket { handle: 0 }
