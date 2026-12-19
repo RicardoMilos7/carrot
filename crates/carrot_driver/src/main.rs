@@ -28,6 +28,7 @@ mod fix;
 mod fmt;
 mod fuzz_runner;
 mod install;
+mod interop;
 mod library;
 mod library_code;
 mod linker;
@@ -1098,6 +1099,7 @@ fn driver_main() -> ExitCode {
             set_one_shot(true);
             return bindgen::run(rest);
         }
+        "interop" => return interop::run(rest),
         "lint" => return lint::run(rest),
         "fix" => return fix::run(rest),
         "ssr" => return refactor::run_ssr(rest),
@@ -4097,7 +4099,7 @@ mod tests {
     fn copy_executable_replaces_the_destination() {
         let dir = TempDir::new().unwrap();
         let from = dir.path.join("from");
-        let to = dir.path.join("to");
+        let to = if platform::windows() { dir.path.join("to.exe") } else { dir.path.join("to") };
         std::fs::write(&from, b"new program").unwrap();
         std::fs::write(&to, b"old program").unwrap();
         copy_executable(&from, &to).unwrap();
