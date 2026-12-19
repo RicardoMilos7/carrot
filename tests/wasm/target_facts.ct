@@ -1,0 +1,48 @@
+// The target facts must be available as constants as well as emitted values.
+const WIDTH: u32 = target.pointer_width
+const HIGH: usize = (1 as usize) << ((WIDTH - 1) as usize)
+
+struct LayoutProbe {
+    word: usize,
+    real: f64,
+}
+
+fn main() {
+    assert_eq(WIDTH, 32 as u32)
+    let unsigned_max: usize = 4294967295
+    let signed_min: isize = -2147483648
+    let signed_max: isize = 2147483647
+    let high_bit: usize = 2147483648
+    assert_eq(usize.MAX, unsigned_max)
+    assert_eq(isize.MAX, signed_max)
+    assert_eq(isize.MIN, signed_min)
+    assert_eq(HIGH, high_bit)
+    assert_eq(usize.BITS, 32 as u32)
+    assert_eq(isize.BITS, 32 as u32)
+    assert_eq((1 as usize).rotate_left(31), HIGH)
+    assert_eq(HIGH.rotate_right(31), 1 as usize)
+    assert((1 as usize).checked_shl(32).is_none())
+    assert_eq((1 as usize).wrapping_shl(32), 1 as usize)
+    let unsigned: [u8; 4] = HIGH.to_le_bytes()
+    assert_eq(unsigned, [0 as u8, 0, 0, 128])
+    assert_eq(usize.from_le_bytes(unsigned), HIGH)
+    let signed: [u8; 4] = (-2 as isize).to_be_bytes()
+    assert_eq(signed, [255 as u8, 255, 255, 254])
+    assert_eq(isize.from_be_bytes(signed), -2 as isize)
+    let widened_min: i64 = -2147483648
+    assert_eq(isize.MIN as i64, widened_min)
+    assert_eq(usize.size(), 4 as usize)
+    assert_eq(isize.align(), 4 as usize)
+    assert_eq(CPtr<i32>.size(), 4 as usize)
+    assert_eq(String.size(), 12 as usize)
+    assert_eq(LayoutProbe.size(), 16 as usize)
+    assert_eq(LayoutProbe.align(), 8 as usize)
+    assert_eq(target.triple, "wasm32-wasi")
+    assert(target.arch == target.Arch.Wasm32)
+    assert(target.os == target.Os.Wasi)
+    assert(target.family == target.Family.Wasi)
+    assert(target.env == target.Env.Wasi)
+    assert_eq(target.exe_suffix, ".wasm")
+    assert(target.endian == target.Endian.Little)
+    println("32-bit WASI")
+}

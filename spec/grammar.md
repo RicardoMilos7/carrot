@@ -289,6 +289,10 @@ declaration of one symbol with a different signature are E0163; a generic or var
 `blocking` may precede the signature of a non-variadic declaration, but not a definition. All declarations of one
 symbol must agree about it (E0290); the call parks the task and runs on the helper pool (`io.md`, IO4).
 
+**Browser JS exports.** On the browser WebAssembly target, a top-level `js fn ... { ... }` exports an ordinary scalar
+Carrot function to the JavaScript host (`spec/wasm-browser.md`, WB4). `js` is contextual: it remains an ordinary
+identifier elsewhere. The old `extern "js"` spelling is rejected (E0001).
+
 **Re-exports and module visibility.** Carrot has no `pub`: an item is public unless it is marked `priv`, and `pub`
 written before an item is E0001, with an edit that deletes it. A `use` in a package's root module (`src/<package>.ct`
 or `src/lib.ct`) re-exports what it imports, so another package names it through the root (`use crypto.HashAlg`);

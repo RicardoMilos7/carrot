@@ -14,6 +14,8 @@ pub enum Os {
     Linux,
     MacOs,
     Windows,
+    Wasi,
+    Browser,
 }
 
 /// A processor architecture a program can be built for.
@@ -21,9 +23,10 @@ pub enum Os {
 pub enum Arch {
     X86_64,
     Aarch64,
+    Wasm32,
 }
 
-/// An operating system and an architecture: one of the six platforms the compiler supports.
+/// An operating system and an architecture: one of the platforms the compiler supports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Target {
     pub os: Os,
@@ -31,14 +34,16 @@ pub struct Target {
 }
 
 impl Target {
-    /// The six supported platforms, with the triple that names each.
-    pub const SUPPORTED: [(Target, &'static str); 6] = [
+    /// The supported platforms, with the triple that names each.
+    pub const SUPPORTED: [(Target, &'static str); 8] = [
         (Target { os: Os::Linux, arch: Arch::X86_64 }, "x86_64-unknown-linux-gnu"),
         (Target { os: Os::Linux, arch: Arch::Aarch64 }, "aarch64-unknown-linux-gnu"),
         (Target { os: Os::MacOs, arch: Arch::X86_64 }, "x86_64-apple-darwin"),
         (Target { os: Os::MacOs, arch: Arch::Aarch64 }, "aarch64-apple-darwin"),
         (Target { os: Os::Windows, arch: Arch::X86_64 }, "x86_64-pc-windows-msvc"),
         (Target { os: Os::Windows, arch: Arch::Aarch64 }, "aarch64-pc-windows-msvc"),
+        (Target { os: Os::Wasi, arch: Arch::Wasm32 }, "wasm32-wasi"),
+        (Target { os: Os::Browser, arch: Arch::Wasm32 }, "wasm32-unknown-unknown"),
     ];
 
     /// The machine this compiler runs on.
@@ -54,12 +59,20 @@ impl Target {
         Target { os, arch }
     }
 
-    /// The platform a triple names: exactly one of the six `SUPPORTED` spellings.
+    /// Resolve a supported target spelling to a single backend target.
     pub fn parse(triple: &str) -> Result<Target, String> {
-        if let Some((target, _)) = Self::SUPPORTED.iter().find(|(_, name)| *name == triple) {
+        let canonical = match triple {
+            "wasm32-wasip1" => "wasm32-wasi",
+            "wasm32-browser" => "wasm32-unknown-unknown",
+            _ => triple,
+        };
+        if let Some((target, _)) = Self::SUPPORTED.iter().find(|(_, name)| *name == canonical) {
             return Ok(*target);
         }
-        let list: Vec<&str> = Self::SUPPORTED.iter().map(|(_, name)| *name).collect();
+        let list: Vec<&str> = Self::SUPPORTED
+            .iter()
+            .map(|(target, name)| if target.is_browser() { "wasm32-browser" } else { *name })
+            .collect();
         Err(format!("`{triple}` is not a target this compiler supports; the targets are {}", list.join(", ")))
     }
 
@@ -68,21 +81,39 @@ impl Target {
         Self::SUPPORTED.iter().find(|(target, _)| *target == self).map_or("", |(_, name)| name)
     }
 
-    /// `linux`, `macos`, or `windows`, as `target.os` and `target_os = "..."` spell it.
+    /// `linux`, `macos`, `windows`, `wasi`, or `browser`, as `target.os` and `target_os = "..."` spell it.
     pub fn os_name(self) -> &'static str {
         match self.os {
             Os::Linux => "linux",
             Os::MacOs => "macos",
             Os::Windows => "windows",
+            Os::Wasi => "wasi",
+            Os::Browser => "browser",
         }
     }
 
-    /// `x86_64` or `aarch64`, as `target.arch` and `target_arch = "..."` spell it.
+    /// `x86_64`, `aarch64`, or `wasm32`, as `target.arch` and `target_arch = "..."` spell it.
     pub fn arch_name(self) -> &'static str {
         match self.arch {
             Arch::X86_64 => "x86_64",
             Arch::Aarch64 => "aarch64",
+            Arch::Wasm32 => "wasm32",
         }
+    }
+
+    /// Whether this build produces WebAssembly rather than a native object.
+    pub fn is_wasm(self) -> bool {
+        self.arch == Arch::Wasm32
+    }
+
+    /// Whether this build is a freestanding WebAssembly module for a browser or worker.
+    pub fn is_browser(self) -> bool {
+        self.os == Os::Browser
+    }
+
+    /// The bit width of pointers and `usize` / `isize` in the program.
+    pub fn pointer_width(self) -> u32 {
+        if self.is_wasm() { 32 } else { 64 }
     }
 
     fn index(self) -> u8 {
@@ -130,10 +161,32 @@ mod tests {
     }
 
     #[test]
+    fn wasi_preview_one_alias_and_facts_are_canonical() {
+        let wasi = Target::parse("wasm32-wasi").unwrap();
+        assert_eq!(Target::parse("wasm32-wasip1"), Ok(wasi));
+        assert_eq!((wasi.os_name(), wasi.arch_name(), wasi.pointer_width()), ("wasi", "wasm32", 32));
+        assert!(wasi.is_wasm());
+        assert!(!wasi.is_browser());
+        assert_eq!(Target::host().pointer_width(), 64);
+    }
+
+    #[test]
+    fn browser_is_webassembly_but_not_wasi() {
+        let browser = Target::parse("wasm32-browser").unwrap();
+        assert_eq!(Target::parse("wasm32-unknown-unknown"), Ok(browser));
+        assert_eq!(browser.triple(), "wasm32-unknown-unknown");
+        assert_eq!((browser.os_name(), browser.arch_name(), browser.pointer_width()), ("browser", "wasm32", 32));
+        assert!(browser.is_wasm() && browser.is_browser());
+        assert_eq!(browser.os, Os::Browser);
+        assert!(Target::parse("wasm32-unknown-unknown-wasi").is_err());
+    }
+
+    #[test]
     fn an_unknown_triple_lists_the_supported_ones() {
         let error = Target::parse("riscv64-unknown-linux-gnu").unwrap_err();
         assert!(error.contains("`riscv64-unknown-linux-gnu` is not a target"));
         assert!(error.contains("aarch64-apple-darwin"));
+        assert!(error.contains("wasm32-browser"));
         assert!(Target::parse("x86_64-linux").is_err());
     }
 

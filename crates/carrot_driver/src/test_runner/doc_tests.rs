@@ -666,7 +666,7 @@ fn build_one(
         }));
     }
     let checked = checked.expect("no errors means checking produced a program");
-    let exe = dir.join("program").with_extension(std::env::consts::EXE_EXTENSION);
+    let exe = dir.join("program").with_extension(crate::platform::exe_extension());
     emit_program(&checked, &sources, name, &exe, &doc_options, &rust_libs, &loaded)?;
     Ok(Built::Exe(exe))
 }

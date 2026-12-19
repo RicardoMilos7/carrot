@@ -47,8 +47,23 @@ impl AssertKind {
     }
 }
 
+/// Internal namespace for explicit browser guest exports. A source identifier cannot contain `.`.
+pub const BROWSER_EXPORT_PREFIX: &str = "carrot.js.export.";
+
+/// Fixed operations of the browser host's bounded request protocol, not arbitrary host imports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrowserOp {
+    Call,
+    Poll,
+    ResultLen,
+    ResultRead,
+    Drop,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Builtin {
+    /// A browser host call through the trusted std wrapper.
+    Browser(BrowserOp),
     /// Portable SIMD over checked fixed-size primitive arrays (`spec/simd.md`).
     Simd(crate::SimdOp),
     Print,

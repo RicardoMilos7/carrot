@@ -297,6 +297,8 @@ impl Fmt<'_> {
                 self.static_decl()?
             }
             TokenKind::Ident(_) if lookahead::c_item_ahead(&self.raw, self.pos) => self.c_item()?,
+            TokenKind::Ident(_) if lookahead::js_item_ahead(&self.raw, self.pos) => self.js_item()?,
+            TokenKind::Extern => return Err(self.error("`extern` ABI syntax is replaced by `c` or `js`")),
             TokenKind::Ident(word) if word == "annotation" && matches!(self.nth(1), TokenKind::Ident(_)) => {
                 self.annotation_decl()?
             }
@@ -796,6 +798,22 @@ impl Fmt<'_> {
                 parts.push(space());
             }
             parts.push(self.fn_decl(true, false)?);
+        }
+        Ok(concat(parts))
+    }
+
+    /// `js { fn ... }` and `js fn ... { }`.
+    fn js_item(&mut self) -> R<D> {
+        let kw = self.tok_doc();
+        let mut parts = vec![kw, space()];
+        if self.at(&TokenKind::LBrace) {
+            parts.push(self.method_list(true, true, false)?);
+        } else {
+            if self.at(&TokenKind::Priv) {
+                parts.push(self.tok_doc());
+                parts.push(space());
+            }
+            parts.push(self.fn_decl(false, false)?);
         }
         Ok(concat(parts))
     }

@@ -171,6 +171,14 @@ crate::codec_enum!(Builtin {
     110 => ProcessPipe,
     111 => ProcessFork,
     112 => Simd(f0),
+    113 => Browser(f0),
+});
+crate::codec_enum!(BrowserOp {
+    0 => Call,
+    1 => Poll,
+    2 => ResultLen,
+    3 => ResultRead,
+    4 => Drop,
 });
 crate::codec_enum!(SimdOp {
     0 => Validate, 1 => Add, 2 => Sub, 3 => Mul, 4 => Div, 5 => Rem, 6 => Neg,
@@ -478,10 +486,13 @@ crate::codec_enum!(Os {
     0 => Linux,
     1 => MacOs,
     2 => Windows,
+    3 => Wasi,
+    4 => Browser,
 });
 crate::codec_enum!(Arch {
     0 => X86_64,
     1 => Aarch64,
+    2 => Wasm32,
 });
 crate::codec_struct!(Target { os, arch });
 crate::codec_enum!(ConstKind {

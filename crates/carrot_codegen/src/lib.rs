@@ -31,6 +31,7 @@
 #[cfg(feature = "cranelift")]
 pub mod cranelift;
 
+mod browserrt;
 mod cache;
 mod emit;
 mod legalize;
@@ -331,12 +332,16 @@ pub fn llvm_version() -> String {
 }
 
 /// The triple of the platform being built for: the one `--target` named (`carrot_tir::target`), or the host's own.
-/// Every LLVM target the compiler links is initialized, since a cross build needs the other architecture's backend.
+/// Native cross builds initialize the linked backends, while wasm can initialize only its own backend.
 fn target_triple() -> Result<TargetTriple, String> {
     let config = InitializationConfig::default();
     match carrot_tir::target::explicit() {
         Some(target) => {
-            Target::initialize_all(&config);
+            if target.is_wasm() {
+                Target::initialize_webassembly(&config);
+            } else {
+                Target::initialize_all(&config);
+            }
             Ok(TargetTriple::create(target.triple()))
         }
         None => {
@@ -346,7 +351,7 @@ fn target_triple() -> Result<TargetTriple, String> {
     }
 }
 
-/// The target machine at the optimization level of the profile, for the platform being built for. PIC on every platform, including COFF: a
+/// The target machine at the profile's optimization level. Native uses PIC, including COFF: a
 /// static relocation model makes LLVM address string constants with 32-bit absolute relocations
 /// (`IMAGE_REL_AMD64_ADDR32`), which the MSVC linker rejects without `/LARGEADDRESSAWARE:NO`.
 fn target_machine(level: OptLevel) -> Result<TargetMachine, String> {
@@ -358,8 +363,11 @@ fn target_machine(level: OptLevel) -> Result<TargetMachine, String> {
         OptLevel::O2 => OptimizationLevel::Default,
         OptLevel::O3 => OptimizationLevel::Aggressive,
     };
+    // A standalone WebAssembly module is linked statically. PIC would request the dynamic-linking
+    // memory/table base convention, which a WASI command does not use.
+    let reloc = if triple.as_str().to_bytes().starts_with(b"wasm32-") { RelocMode::Static } else { RelocMode::PIC };
     target
-        .create_target_machine(&triple, "generic", "", level, RelocMode::PIC, CodeModel::Default)
+        .create_target_machine(&triple, "generic", "", level, reloc, CodeModel::Default)
         .ok_or_else(|| format!("LLVM cannot create a target machine for {}", triple.as_str().to_string_lossy()))
 }
 
@@ -424,7 +432,9 @@ pub fn emit_object_timed(
     // The dialect is read when the target machine builds its assembly printer, so it is set first.
     set_asm_syntax(opts.asm_syntax)?;
 
-    if let Some(plan) = partition::plan(program, opts) {
+    if !carrot_tir::target::current().is_browser()
+        && let Some(plan) = partition::plan(program, opts)
+    {
         return partition::emit(program, sources, module_name, object, opts, &plan);
     }
 
@@ -575,7 +585,9 @@ pub(crate) fn prepare_module(
     // Panic backtraces unwind through the generated frames: every definition needs an unwind table, in both
     // profiles, or `backtrace` stops at the first optimized function. `carrot profile` also forces frame pointers
     // on every function so the sampling profiler can walk stacks cheaply and signal-safely.
-    add_unwind_tables(&module, opts.profile_cpu);
+    if !carrot_tir::target::current().is_wasm() {
+        add_unwind_tables(&module, opts.profile_cpu);
+    }
 
     if let Some(path) = &opts.emit_ir {
         module.print_to_file(path).map_err(|e| e.to_string())?;
@@ -590,7 +602,10 @@ pub(crate) fn prepare_module(
     module
         .run_passes(cleanup, &machine, inkwell::passes::PassBuilderOptions::create())
         .map_err(|e| e.to_string_lossy().to_string())?;
-    let single = opts.bitcode
+    // The browser's heap provider and attributed exports stay together in the first
+    // implementation; splitting them needs a separate symbol-ownership policy.
+    let single = carrot_tir::target::current().is_browser()
+        || opts.bitcode
         || opts.sanitize.instruments()
         || opts.instrument
         || opts.profile_cpu

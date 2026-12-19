@@ -12,6 +12,11 @@ use inkwell::values::{BasicMetadataValueEnum, BasicValueEnum, FloatValue, Functi
 use inkwell::{FloatPredicate, IntPredicate};
 
 impl<'ctx, 'a> Codegen<'ctx, 'a> {
+    /// The front end normally rejects these operations before code generation.
+    fn subprocess_runtime(&self) -> GenResult<&crate::runtime::SubprocessRuntime<'ctx>> {
+        self.rt.subprocess.as_ref().ok_or_else(|| "child processes and pipes are not available on WASI".into())
+    }
+
     /// Converts what a built-in built in the scratch `Option`/`Result` layout into the value of its type `ty`.
     fn finish_scratch(
         &mut self,
@@ -141,6 +146,32 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     .build_call(self.rt.str_to_string, &[ptr.into(), len.into(), out.into()], "")
                     .map_err(llvm_err)?;
                 return Ok(Some(self.builder.build_load(self.string_ty, out, "").map_err(llvm_err)?));
+            }
+            Builtin::Browser(op) => {
+                if self.triple != "wasm32-unknown-unknown" {
+                    return Err("browser host imports are only available on the browser target".into());
+                }
+                let i32_ty = self.cx.i32_type();
+                let ptr = self.cx.ptr_type(inkwell::AddressSpace::default());
+                let (name, params): (&str, Vec<BasicMetadataTypeEnum<'ctx>>) = match op {
+                    tir::BrowserOp::Call => ("call", vec![ptr.into(), i32_ty.into(), ptr.into(), i32_ty.into()]),
+                    tir::BrowserOp::Poll => ("poll", vec![i32_ty.into()]),
+                    tir::BrowserOp::ResultLen => ("result_len", vec![i32_ty.into()]),
+                    tir::BrowserOp::ResultRead => ("result_read", vec![i32_ty.into(), ptr.into(), i32_ty.into()]),
+                    tir::BrowserOp::Drop => ("drop", vec![i32_ty.into()]),
+                };
+                let host = crate::browserrt::import(self.cx, self.module, name, i32_ty.fn_type(&params, false));
+                let mut values = Vec::with_capacity(args.len());
+                for arg in args {
+                    let value = self.expr_mode(arg, Mode::Use)?;
+                    values.push(self.need(value, &arg.ty).into());
+                }
+                return Ok(self
+                    .builder
+                    .build_call(host, &values, "host.result")
+                    .map_err(llvm_err)?
+                    .try_as_basic_value()
+                    .basic());
             }
             Builtin::FloatStr => {
                 let v = self.expr_mode(&args[0], Mode::Use)?.expect("a float has a value").into_float_value();
@@ -424,7 +455,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 let err_slot = self.alloca(self.cx.i32_type().into(), "run.err")?;
                 let call = self
                     .builder
-                    .build_call(self.rt.run, &[ptr.into(), len.into(), err_slot.into()], "")
+                    .build_call(self.subprocess_runtime()?.run, &[ptr.into(), len.into(), err_slot.into()], "")
                     .map_err(llvm_err)?;
                 let status = call.try_as_basic_value().basic().expect("run returns a status").into_int_value();
                 let failed = self
@@ -488,7 +519,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     values.push(self.need_int(value, &Ty::Int(int_ty)).into());
                 }
                 values.push(raw.into());
-                let call = self.builder.build_call(self.rt.process_spawn, &values, "").map_err(llvm_err)?;
+                let call =
+                    self.builder.build_call(self.subprocess_runtime()?.process_spawn, &values, "").map_err(llvm_err)?;
                 let status =
                     call.try_as_basic_value().basic().expect("process_spawn returns a status").into_int_value();
                 let zero = self.cx.i32_type().const_zero();
@@ -538,11 +570,15 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             Builtin::ProcessPipe => {
                 let ptr = self.expr_mode(&args[0], Mode::Use)?;
                 let ptr = self.need(ptr, &args[0].ty).into_pointer_value();
-                let call = self.builder.build_call(self.rt.process_pipe, &[ptr.into()], "pipe").map_err(llvm_err)?;
+                let call = self
+                    .builder
+                    .build_call(self.subprocess_runtime()?.process_pipe, &[ptr.into()], "pipe")
+                    .map_err(llvm_err)?;
                 return Ok(call.try_as_basic_value().basic());
             }
             Builtin::ProcessFork => {
-                let call = self.builder.build_call(self.rt.process_fork, &[], "fork").map_err(llvm_err)?;
+                let call =
+                    self.builder.build_call(self.subprocess_runtime()?.process_fork, &[], "fork").map_err(llvm_err)?;
                 return Ok(call.try_as_basic_value().basic());
             }
             Builtin::ProcessWait => {
@@ -552,14 +588,16 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 let process = self.need_int(process, &Ty::Int(carrot_tir::IntTy::Usize));
                 let call = self
                     .builder
-                    .build_call(self.rt.process_wait, &[pid.into(), process.into()], "wait")
+                    .build_call(self.subprocess_runtime()?.process_wait, &[pid.into(), process.into()], "wait")
                     .map_err(llvm_err)?;
                 return Ok(call.try_as_basic_value().basic());
             }
             Builtin::ProcessClose => {
                 let process = self.expr_mode(&args[0], Mode::Use)?;
                 let process = self.need_int(process, &Ty::Int(carrot_tir::IntTy::Usize));
-                self.builder.build_call(self.rt.process_close, &[process.into()], "").map_err(llvm_err)?;
+                self.builder
+                    .build_call(self.subprocess_runtime()?.process_close, &[process.into()], "")
+                    .map_err(llvm_err)?;
                 return Ok(None);
             }
             Builtin::PipeReadToString => {
@@ -569,7 +607,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 self.builder.build_call(self.rt.string_new, &[out.into()], "").map_err(llvm_err)?;
                 let call = self
                     .builder
-                    .build_call(self.rt.pipe_read_to_string, &[handle.into(), out.into()], "")
+                    .build_call(self.subprocess_runtime()?.pipe_read_to_string, &[handle.into(), out.into()], "")
                     .map_err(llvm_err)?;
                 let status = call.try_as_basic_value().basic().expect("a pipe read returns a status").into_int_value();
                 let zero = self.cx.i32_type().const_zero();
@@ -606,7 +644,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 self.builder.build_call(self.rt.string_new, &[out.into()], "").map_err(llvm_err)?;
                 let status = self
                     .builder
-                    .build_call(self.rt.pipe_read_line, &[handle.into(), out.into()], "")
+                    .build_call(self.subprocess_runtime()?.pipe_read_line, &[handle.into(), out.into()], "")
                     .map_err(llvm_err)?
                     .try_as_basic_value()
                     .basic()
@@ -682,7 +720,11 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 self.builder.build_call(self.rt.string_new, &[second_slot.into()], "").map_err(llvm_err)?;
                 let status = self
                     .builder
-                    .build_call(self.rt.pipe_read_both, &[first.into(), second.into(), out.into()], "")
+                    .build_call(
+                        self.subprocess_runtime()?.pipe_read_both,
+                        &[first.into(), second.into(), out.into()],
+                        "",
+                    )
                     .map_err(llvm_err)?
                     .try_as_basic_value()
                     .basic()
@@ -729,14 +771,16 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 let (ptr, len) = self.str_parts(&args[1])?;
                 let call = self
                     .builder
-                    .build_call(self.rt.pipe_write, &[handle.into(), ptr.into(), len.into()], "")
+                    .build_call(self.subprocess_runtime()?.pipe_write, &[handle.into(), ptr.into(), len.into()], "")
                     .map_err(llvm_err)?;
                 return Ok(call.try_as_basic_value().basic());
             }
             Builtin::PipeClose => {
                 let handle = self.expr_mode(&args[0], Mode::Use)?;
                 let handle = self.need_int(handle, &Ty::Int(carrot_tir::IntTy::Usize));
-                self.builder.build_call(self.rt.pipe_close, &[handle.into()], "").map_err(llvm_err)?;
+                self.builder
+                    .build_call(self.subprocess_runtime()?.pipe_close, &[handle.into()], "")
+                    .map_err(llvm_err)?;
                 return Ok(None);
             }
             Builtin::IntParse(int_ty) => {
@@ -1986,6 +2030,11 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             let bits = self.builder.build_bit_cast(values[0].into_float_value(), bits_ty, "bits").map_err(llvm_err)?;
             return Ok(Some(bits));
         }
+        if self.triple == "wasm32-unknown-unknown"
+            && let Some(dispatch) = browser_math_op(op, ft)
+        {
+            return self.browser_math(dispatch, ft, &values).map(Some);
+        }
         let call_args: Vec<BasicMetadataValueEnum<'ctx>> = values.iter().map(|v| (*v).into()).collect();
         let math = |base: &str| c_math_name(ft, base);
         let v = match op {
@@ -2026,6 +2075,49 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             FloatOp::ToBits => unreachable!("handled before the call"),
         };
         Ok(Some(v))
+    }
+
+    pub(super) fn browser_math(
+        &mut self,
+        dispatch: u64,
+        ft: FloatTy,
+        values: &[BasicValueEnum<'ctx>],
+    ) -> GenResult<BasicValueEnum<'ctx>> {
+        // Keep the basic operations that WebAssembly has instructions for in the guest.
+        // Operations lowered by native LLVM to libm instead use the explicit JS capability.
+        let i32_ty = self.cx.i32_type();
+        let f64_ty = self.cx.f64_type();
+        let host = crate::browserrt::import(
+            self.cx,
+            self.module,
+            "math",
+            f64_ty.fn_type(&[i32_ty.into(), f64_ty.into(), f64_ty.into(), f64_ty.into()], false),
+        );
+        let mut args = [f64_ty.const_zero(); 3];
+        for (slot, value) in args.iter_mut().zip(values.iter()) {
+            *slot = match *value {
+                BasicValueEnum::FloatValue(f) if ft == FloatTy::F32 => {
+                    self.builder.build_float_ext(f, f64_ty, "math.arg.wide").map_err(llvm_err)?
+                }
+                BasicValueEnum::FloatValue(f) => f,
+                BasicValueEnum::IntValue(i) => {
+                    self.builder.build_signed_int_to_float(i, f64_ty, "math.exponent").map_err(llvm_err)?
+                }
+                _ => return Err("unsupported browser math operand".into()),
+            };
+        }
+        let value = self
+            .call_value(
+                host,
+                &[i32_ty.const_int(dispatch, false).into(), args[0].into(), args[1].into(), args[2].into()],
+            )?
+            .into_float_value();
+        let value = if ft == FloatTy::F32 {
+            self.builder.build_float_trunc(value, self.cx.f32_type(), "math.narrow").map_err(llvm_err)?
+        } else {
+            value
+        };
+        Ok(value.into())
     }
 
     /// Calls an LLVM intrinsic, declaring it for the parameter types that choose an overloaded one.
@@ -2179,4 +2271,34 @@ fn c_math_name(ft: FloatTy, base: &str) -> String {
         FloatTy::F32 => format!("{base}f"),
         FloatTy::F64 => base.to_string(),
     }
+}
+
+// Keep this table synchronized with the browser loader's carrot_host.math ABI.
+fn browser_math_op(op: FloatOp, ty: FloatTy) -> Option<u64> {
+    Some(match op {
+        FloatOp::Cbrt => 0,
+        FloatOp::Powi => 1,
+        FloatOp::Powf => 2,
+        FloatOp::Exp => 3,
+        FloatOp::Exp2 => 4,
+        FloatOp::Ln => 5,
+        FloatOp::Log2 => 6,
+        FloatOp::Log10 => 7,
+        FloatOp::Round => 8,
+        FloatOp::RoundTiesEven => 9,
+        FloatOp::Sin => 10,
+        FloatOp::Cos => 11,
+        FloatOp::Tan => 12,
+        FloatOp::Asin => 13,
+        FloatOp::Acos => 14,
+        FloatOp::Atan => 15,
+        FloatOp::Atan2 => 16,
+        FloatOp::Sinh => 17,
+        FloatOp::Cosh => 18,
+        FloatOp::Tanh => 19,
+        FloatOp::Hypot => 20,
+        FloatOp::MulAdd if ty == FloatTy::F32 => 22,
+        FloatOp::MulAdd => 21,
+        _ => return None,
+    })
 }

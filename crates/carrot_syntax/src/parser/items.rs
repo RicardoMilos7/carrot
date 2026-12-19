@@ -349,11 +349,14 @@ impl Parser<'_> {
             TokenKind::Ident(_) if crate::lookahead::c_item_ahead(&self.toks, self.pos) => {
                 Ok(Some(self.c_item(is_priv, start)?))
             }
+            TokenKind::Ident(_) if crate::lookahead::js_item_ahead(&self.toks, self.pos) => {
+                Ok(Some(self.js_item(is_priv, start)?))
+            }
             TokenKind::Extern => {
                 self.diags.error(
                     Code::SYNTAX,
                     self.span(),
-                    "`extern` ABI syntax has been replaced by `c`; write `c { ... }` or `c fn ...` instead",
+                    "`extern` ABI syntax has been replaced by `c` or `js`; write `c { ... }`, `c fn ...`, or `js fn ...` instead",
                 );
                 Err(Reported)
             }
@@ -460,6 +463,53 @@ impl Parser<'_> {
                 span: start.to(self.prev_span()),
             }))
         }
+    }
+
+    /// `js { [priv] fn ... }` declares browser host imports; `js fn ... { ... }` exports a Carrot
+    /// function to the browser JavaScript host (`spec/wasm-browser.md`, WB4).
+    fn js_item(&mut self, is_priv: bool, start: Span) -> PResult<Item> {
+        let abi_span = self.bump().span;
+        let abi = "js".to_owned();
+        if self.at(&TokenKind::LBrace) {
+            self.open(&TokenKind::LBrace, true)?;
+            let mut decls = Vec::new();
+            while !self.at(&TokenKind::RBrace) {
+                if self.at_eof() {
+                    return Err(self.unexpected("`}`"));
+                }
+                let fn_start = self.span();
+                let fn_priv = self.eat(&TokenKind::Priv);
+                let blocking = self.eat_blocking();
+                if !matches!(self.kind(), TokenKind::Fn | TokenKind::Unsafe) {
+                    return Err(self.unexpected("a function signature"));
+                }
+                let (mut decl, has_body) = self.fn_decl_opt(fn_priv, fn_start, true, blocking, false)?;
+                if has_body {
+                    self.diags.error(Code::SYNTAX, decl.body.span, "a declaration in a `js` block has no body");
+                }
+                decl.is_blocking = blocking;
+                decls.push(decl);
+            }
+            self.close(&TokenKind::RBrace)?;
+            return Ok(Item::Extern(ExternBlock { abi, abi_span, is_priv, decls, span: start.to(self.prev_span()) }));
+        }
+        let fn_start = self.span();
+        let fn_priv = self.eat(&TokenKind::Priv);
+        let blocking_span = self.blocking_span();
+        if let Some(span) = blocking_span {
+            self.diags.error(
+                Code::INVALID_BLOCKING,
+                span,
+                "`blocking` is allowed only on a declaration inside a `js { ... }` block; an exported function is an implementation, not a declaration (`spec/io.md`, IO4)",
+            );
+            self.bump();
+        }
+        if !matches!(self.kind(), TokenKind::Fn | TokenKind::Unsafe) {
+            return Err(self.unexpected("`{` or a function signature"));
+        }
+        let (mut decl, _) = self.fn_decl_opt(fn_priv, fn_start, false, false, false)?;
+        decl.is_priv |= is_priv;
+        Ok(Item::ExternFn(ExternFnDecl { abi, abi_span, decl }))
     }
 
     /// The span of the contextual `blocking` marker when one is written here.

@@ -388,6 +388,10 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let export =
             self.module.get_function(&name).unwrap_or_else(|| self.module.add_function(&name, abi.function, None));
         self.c_declaration_attrs(export, &params, &f.ret, false);
+        let browser = self.triple == "wasm32-unknown-unknown";
+        if browser && let Some(public_name) = name.strip_prefix(carrot_tir::BROWSER_EXPORT_PREFIX) {
+            crate::browserrt::export(self.cx, export, public_name);
+        }
         // The program that uses a library defines the library packages' exported C symbols itself; an archive
         // keeps only the declaration so linking the program cannot see two copies.
         if f.exported && matches!(self.library_code, crate::LibraryCode::Build { .. }) {
@@ -416,6 +420,11 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             index += n;
         }
         let call = b.build_call(self.functions[id], &args, "").map_err(llvm_err)?;
+        if browser && name.starts_with(carrot_tir::BROWSER_EXPORT_PREFIX) {
+            // Console writes made by a host callback may not end in a newline.
+            let flush = self.module.get_function("carrot_rt_flush_locked").expect("runtime flush exists");
+            b.build_call(flush, &[], "").map_err(llvm_err)?;
+        }
         let Some(value) = call.try_as_basic_value().basic() else {
             b.build_return(None).map_err(llvm_err)?;
             return Ok(export);
