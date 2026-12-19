@@ -25,6 +25,15 @@ fn c(c:Callback){let values=List<c fn(i32):i32>.new()}
 #[test]
 fn formatter_refuses_old_c_abi_syntax() {
     assert!(format_source("extern \"C\" { fn f() }", &Options::default()).is_err());
+    assert!(format_source("extern \"js\" fn f() {}", &Options::default()).is_err());
+}
+
+#[test]
+fn js_exports_keep_their_contextual_prefix() {
+    let source = "js fn add(left:i32,right:i32):i32{left+right}\n";
+    let formatted = format_source(source, &Options::default()).unwrap();
+    assert!(formatted.contains("js fn add(left: i32, right: i32): i32"), "{formatted}");
+    assert_eq!(format_source(&formatted, &Options::default()).unwrap(), formatted);
 }
 
 #[test]

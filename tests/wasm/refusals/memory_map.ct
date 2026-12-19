@@ -1,0 +1,6 @@
+use mmap
+
+fn main() {
+    let mapping = mmap.Mmap.open("example.bin") //~ E0313
+    let _ = mapping
+}

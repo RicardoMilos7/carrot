@@ -141,6 +141,7 @@ priv fn resolve_storage(system: Os, kind: StorageKind, id: str, configured: str,
             root.join("Library").join(subtree)
         }),
         Os.Windows => windows_root(configured),
+        Os.Wasi | Os.Browser => Option.None,
     }
     if let Option.Some(base) = root {
         let app = base.join(id)

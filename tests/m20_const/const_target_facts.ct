@@ -26,6 +26,8 @@ fn main() {
         target.Os.Linux => "-unknown-linux-gnu",
         target.Os.MacOs => "-apple-darwin",
         target.Os.Windows => "-pc-windows-msvc",
+        target.Os.Wasi => "-unknown-wasi",
+        target.Os.Browser => "-unknown-unknown",
     }
     let vendor_ok = match target.vendor {
         target.Vendor.Unknown => target.os == target.Os.Linux,
@@ -36,6 +38,7 @@ fn main() {
         target.Env.Gnu => target.os == target.Os.Linux,
         target.Env.None => target.os == target.Os.MacOs,
         target.Env.Msvc => windows,
+        target.Env.Wasi => target.os == target.Os.Wasi,
     }
     println("triple: {verdict(target.triple == "{arch}{rest}" && vendor_ok && env_ok)}")
 
@@ -48,6 +51,7 @@ fn main() {
                     target.Os.Linux => ".so",
                     target.Os.MacOs => ".dylib",
                     target.Os.Windows => ".dll",
+                    target.Os.Wasi | target.Os.Browser => ".wasm",
                 }
             )
     let lib =

@@ -24,9 +24,30 @@ pub(crate) fn is_cross() -> bool {
     target::is_cross()
 }
 
-/// The extension of an executable of the target: `exe` for Windows, none elsewhere.
+/// Whether the program targets the WASI Preview 1 executable ABI.
+pub(crate) fn wasi() -> bool {
+    target::current().os == Os::Wasi
+}
+
+/// Whether the program targets the freestanding browser/worker ABI rather than WASI.
+pub(crate) fn browser() -> bool {
+    target::current().is_browser()
+}
+
+/// Whether the artifact is any WebAssembly module (including WASI).
+pub(crate) fn webassembly() -> bool {
+    target::current().is_wasm()
+}
+
+/// The extension of a target executable: `exe` for Windows, `wasm` for WebAssembly, none elsewhere.
 pub(crate) fn exe_extension() -> &'static str {
-    if windows() { "exe" } else { "" }
+    if windows() {
+        "exe"
+    } else if webassembly() {
+        "wasm"
+    } else {
+        ""
+    }
 }
 
 /// The name of the environment variable that names the cross linker (`CARROT_CC_<TRIPLE>`) or the sysroot

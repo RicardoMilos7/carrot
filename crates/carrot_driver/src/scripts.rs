@@ -7,7 +7,7 @@ use crate::{Args, CompileOptions, TempDir, compile_bin_with_policy};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
 /// The binary's name inside one cache entry. It does not depend on the script's name, so the key alone decides
 /// where a script's build lives.
@@ -16,7 +16,8 @@ const BINARY: &str = "script";
 /// The file name of a script's binary: `script` plus the platform's executable suffix (`.exe` on Windows, nothing
 /// elsewhere). `EXE_EXTENSION` has no dot, so it cannot be appended to a name directly.
 fn binary_name() -> String {
-    format!("{BINARY}{}", std::env::consts::EXE_SUFFIX)
+    let suffix = crate::platform::exe_extension();
+    if suffix.is_empty() { BINARY.to_string() } else { format!("{BINARY}.{suffix}") }
 }
 
 /// Runs a one-file target from a content-addressed cache when eligible (`spec/scripts.md`, SC5; `spec/target.md`,
@@ -68,7 +69,7 @@ fn run_cached(target: &Path, text: &str, args: &Args, options: &CompileOptions, 
         return build_uncached(target, args, options, automatic_cranelift);
     };
     let exe = cache.join(binary_name());
-    if exe.is_file() {
+    if executable_ready(&exe) {
         return run_exe(&exe, args);
     }
     // Build into a staging directory and publish it with one rename, so a crash mid-build never leaves a
@@ -83,7 +84,7 @@ fn run_cached(target: &Path, text: &str, args: &Args, options: &CompileOptions, 
     let staged_exe = staging.join(binary_name());
     let code = build_and_run(target, &staging, &staged_exe, args, options, automatic_cranelift);
     // The linker writes the binary only when the build succeeded; the program's own exit status is its own.
-    if staged_exe.is_file() {
+    if executable_ready(&staged_exe) {
         if let Some(parent) = cache.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -95,6 +96,10 @@ fn run_cached(target: &Path, text: &str, args: &Args, options: &CompileOptions, 
         let _ = std::fs::remove_dir_all(&staging);
     }
     code
+}
+
+fn executable_ready(exe: &Path) -> bool {
+    exe.is_file() && (!crate::platform::browser() || crate::browser_wasm::sidecar(exe).is_file())
 }
 
 /// Builds without a cache, for a Carrot home that cannot hold one.
@@ -124,6 +129,9 @@ fn content_key(
     // Keep existing pure-LLVM keys and never reuse a selected-or-fallback artifact for explicit LLVM.
     if automatic_cranelift {
         "automatic-cranelift-v1".hash(&mut hasher);
+    }
+    if crate::platform::webassembly() {
+        carrot_tir::target::current().triple().hash(&mut hasher);
     }
     env!("CARROT_VERSION").hash(&mut hasher);
     env!("CARROT_GIT_COMMIT").hash(&mut hasher);
@@ -196,7 +204,14 @@ fn build_and_run(
 }
 
 fn run_exe(exe: &Path, args: &Args) -> ExitCode {
-    match Command::new(exe).args(&args.program_args).status() {
+    let mut command = match crate::program_command(exe) {
+        Ok(command) => command,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    match command.args(&args.program_args).status() {
         Ok(status) => ExitCode::from(crate::exit_code_of(status)),
         Err(e) => {
             eprintln!("error: cannot run {}: {e}", exe.display());
