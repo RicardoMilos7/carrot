@@ -15,7 +15,7 @@ error enum JsonBridgeError : Copy, Clone, Debug {
     Foreign { status: i32 } "Swift JSON provider returned status {status}",
 }
 
-type Invoke = extern "C" fn(CPtr<u8>, usize, CPtr<u8>, usize, CPtr<usize>): i32
+type Invoke = c fn(CPtr<u8>, usize, CPtr<u8>, usize, CPtr<usize>): i32
 
 priv struct Envelope<A: Serialize> : Serialize {
     operation: String,
