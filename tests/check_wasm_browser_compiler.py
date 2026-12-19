@@ -234,11 +234,12 @@ def toolchain_boundaries(carrot, node, cwd, env):
     loader = Path(str(artifact) + ".mjs")
     build(carrot, case, (), artifact, TARGET, cwd, no_wasi)
     require(loader.is_file(), "compiler did not preserve the custom filename when emitting the loader")
-    legacy = cwd / "legacy module.browser-wasm"
-    build(carrot, case, (), legacy, LEGACY_TARGET, cwd, no_wasi)
-    require(legacy.read_bytes() == artifact.read_bytes(), "browser target spellings emitted different modules")
-    require(Path(str(legacy) + ".mjs").read_bytes() == loader.read_bytes(),
-            "browser target spellings emitted different loaders")
+    # wasm-ld can record the output name in a custom section. Compare the
+    # spellings at the same path so this only measures the target alias.
+    wasm, esm = artifact.read_bytes(), loader.read_bytes()
+    build(carrot, case, (), artifact, LEGACY_TARGET, cwd, no_wasi)
+    require(artifact.read_bytes() == wasm, "browser target spellings emitted different modules")
+    require(loader.read_bytes() == esm, "browser target spellings emitted different loaders")
     compare("freestanding module without a WASI SDK/sysroot/runner configuration",
             run([node, "--", loader, artifact], cwd=cwd, env=env), case.expected)
     from_default = cwd / "run-default.mjs"
