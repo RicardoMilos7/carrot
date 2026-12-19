@@ -27,14 +27,14 @@ dependencies = []
 name = "fonts"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:17ead2722caa52f822d9c1807913366049e7d2f94a868ff4b7c358fb8bc43038"
+checksum = "sha256:ce553e73265023130fcda8a75ced37ddbf9d0459badab6e01e5aa0aa7841f815"
 dependencies = ["collections", "unicode"]
 
 [[package]]
 name = "gpu"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:f41f88b53e684753f63aa72b83aa6dbf3631389793f0fa2788e75e9c4045e625"
+checksum = "sha256:d386840c2e53854aa2efc0bcaadc1ba2e5dbee7a179a8ec6cc1fe45493f23dff"
 dependencies = ["window"]
 
 [[package]]
@@ -69,14 +69,14 @@ dependencies = []
 name = "linux"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:919345685f4291240ab392e748cc150779b5a5817138fb05550a723e3280c859"
+checksum = "sha256:fcbc3e138a0f60ada078f2476a2a339cbba8b887217a8c15bc843bf55ca7a44a"
 dependencies = []
 
 [[package]]
 name = "macos"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:fd41885aaeb3067e2df652b09577a044378d4a59ad52a633ec8cf4ecbb365b31"
+checksum = "sha256:2db8f287bc12648d55e8024656708af4002e30deeea3a514bbc83658492ed133"
 dependencies = []
 
 [[package]]
@@ -97,7 +97,7 @@ dependencies = []
 name = "radish"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:89934103b4172a59c91e69ff806c81e80f09a114654a86cd411d785f05da9783"
+checksum = "sha256:a9cfa3329dd10ab502afc83313fac51ad5e711d9322a161fb215f8ada98d04d1"
 dependencies = ["collections", "datetime", "fonts", "gpu", "graphics", "images", "json", "markdown", "tempfile", "toml", "unicode", "url", "window"]
 
 [[package]]
@@ -109,7 +109,7 @@ dependencies = ["images", "radish"]
 name = "tempfile"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:f230a865259ccd9237825741481e02c07afb0bb50185f31a5aa3db0a9bf0f276"
+checksum = "sha256:1b9502e007bdcdc3d34db6978d4e493ac647cf9175a75f09b8c1fc302b0b82a8"
 dependencies = ["linux", "macos", "windows"]
 
 [[package]]
@@ -137,14 +137,14 @@ dependencies = ["json"]
 name = "window"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:a238fa1bbb8d2914a1cbc9b941205f1cc1e9ec16d0f347c8cc032d5d0f880176"
+checksum = "sha256:8a0ee6e20924a558b84761376ea2c5bbd3de8daa2c0750a8094c72af8bb5b2aa"
 dependencies = []
 
 [[package]]
 name = "windows"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:bfa2b12e961fd726a088acfc34300ff79c309a0fb44406d004b0de29202fa71f"
+checksum = "sha256:b6c69298185ff7940027d32f442333df25fe87be8e7f4e6b2e3dbbe46f393eee"
 dependencies = []
 
 [[package]]

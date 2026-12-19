@@ -41,7 +41,7 @@ file is in the target's format (ELF, Mach-O, or COFF) for the target's architect
 x86-64 target. The object file's extension is the target's (`.obj` for Windows).
 
 XC4. The six native targets are 64-bit and little-endian: `usize`, `isize`, and pointers are 8 bytes.
-The WASI target is little-endian with 32-bit pointer integers (see [WA2](wasm.md)). The C ABI of an `extern` function or a `repr(C)` type is the target's, as LLVM
+The WASI target is little-endian with 32-bit pointer integers (see [WA2](wasm.md)). The C ABI of an `extern` function or a `: C` type is the target's, as LLVM
 lays it out for the triple.
 
 XC5. The generated runtime is the target's. It reads the operating system's structures through fixed offsets, and those

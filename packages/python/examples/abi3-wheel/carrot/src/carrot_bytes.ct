@@ -1,11 +1,11 @@
-extern "C" {
+c {
     fn malloc(size: usize): CPtr<u8>
     fn free(memory: CPtr<u8>)
 }
 
 // The C adapter passes a live bytes buffer and two writable out parameters.
 // Results must be released with carrot_bytes_free, including on Python exceptions.
-extern "C" fn carrot_bytes_reverse(
+c fn carrot_bytes_reverse(
     source: CPtr<u8>,
     count: usize,
     output: CPtr<CPtr<u8>>,
@@ -30,6 +30,6 @@ extern "C" fn carrot_bytes_reverse(
     0
 }
 
-extern "C" fn carrot_bytes_free(output: CPtr<u8>) {
+c fn carrot_bytes_free(output: CPtr<u8>) {
     unsafe { free(output) }
 }
