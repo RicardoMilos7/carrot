@@ -171,6 +171,21 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).replace("\r\n", "\n")
 }
 
+/// Runs a freshly copied compiler. On Linux another test thread may fork while that copy is still open for
+/// writing, and its not-yet-exec'd child briefly holds the copy busy (`ETXTBSY`); wait for that child to exec.
+fn run_packaged_compiler(command: &mut Command) -> Output {
+    for _ in 0..200 {
+        match command.output() {
+            Ok(output) => return output,
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) => panic!("run the packaged compiler: {error}"),
+        }
+    }
+    panic!("run the packaged compiler: executable stayed busy");
+}
+
 fn run(exe: &Path) -> String {
     let out = Command::new(exe).output().expect("run the program");
     assert!(out.status.success(), "{}{}", text(&out.stdout), text(&out.stderr));
@@ -497,7 +512,7 @@ fn a_packaged_compiler_uses_the_std_it_came_with() {
             .env_remove("CARROT_NO_STD_CACHE")
             .env_remove("CARROT_STD_CACHE_DIR");
         command.env("CARROT_HOME", dir.0.join(release).join("home")).envs(variables.iter().cloned());
-        let out = command.output().expect("run the packaged compiler");
+        let out = run_packaged_compiler(&mut command);
         let log = text(&out.stderr);
         assert!(out.status.success(), "{log}");
         assert_eq!(run(&exe), "ok\n");
@@ -572,7 +587,7 @@ fn a_packaged_compiler_uses_the_official_packages_it_came_with() {
             .env_remove("CARROT_PACKAGES")
             .env_remove("CARROT_MAKE_BUNDLE");
         command.env("CARROT_HOME", dir.0.join(release).join("home")).envs(variables.iter().cloned());
-        let out = command.output().expect("run the packaged compiler");
+        let out = run_packaged_compiler(&mut command);
         let log = text(&out.stderr);
         assert!(out.status.success(), "{log}");
         (log.clone(), run(&exe))
