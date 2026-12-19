@@ -21,3 +21,9 @@ and the shared native-service refusals are checked at their source locations.
 
 `tests/check_wasm_browser.py` separately verifies the JavaScript loader and
 raw ABI; that suite alone does not demonstrate Carrot source compilation.
+
+To verify another installed browser, run just the browser pages with
+`--browser-only --manual-browser` and open each printed loopback URL.
+Use `--browser-only --firefox /absolute/path/to/firefox` for headless
+Firefox. See the [release handoff](../../docs/wasm-release-handoff.md)
+for Safari, Edge, and the report template.

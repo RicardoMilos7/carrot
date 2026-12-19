@@ -35,7 +35,7 @@ UNIT_TESTS = tuple(item for item in WASI_UNIT_TESTS if not item[0].startswith("w
 )
 
 
-def in_chromium(chromium, folder, script, expected, cwd, env):
+def in_browser(engine, browser, folder, script, expected, cwd, env):
     # A dedicated ephemeral loopback directory, not the source tree or the
     # user's files. A real HTTP origin allows ESM + fetch of the wasm module.
     page = folder / "index.html"
@@ -83,35 +83,44 @@ await fetch("/__result", {{method: "POST", body: JSON.stringify(result)}});
         thread.start()
         try:
             url = f"http://127.0.0.1:{server.server_port}/index.html"
-            with tempfile.TemporaryDirectory(prefix="chrome-profile-", dir=cwd) as profile, tempfile.TemporaryFile() as log:
-                # A continuous page event loop, not --dump-dom: dump-dom can
-                # finish before a promise or a fetch on the page has settled.
-                cmd = [
-                    chromium, "--headless", "--disable-gpu", "--disable-background-networking", "--no-first-run",
-                    "--no-proxy-server", "--remote-debugging-port=0", f"--user-data-dir={profile}", url,
-                ]
-                process = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
-                try:
-                    deadline = time.monotonic() + 30
-                    while not complete.wait(0.1) and process.poll() is None and time.monotonic() < deadline:
-                        pass
-                    if not complete.is_set():
-                        log.seek(0, os.SEEK_END)
-                        log.seek(max(0, log.tell() - 6000))
-                        raise RuntimeError(f"Chromium did not report a result (exit {process.poll()}): {log.read()!r}")
-                finally:
-                    if process.poll() is None:
-                        process.terminate()
-                        try:
-                            process.wait(5)
-                        except subprocess.TimeoutExpired:
-                            process.kill()
-                            process.wait()
+            if engine == "manual":
+                print(f"Open in the browser under test ({cwd.name}/{folder.name}): {url}", flush=True)
+                require(complete.wait(180), f"No report received for {url} after 180 seconds")
+            else:
+                with tempfile.TemporaryDirectory(prefix=f"{engine}-profile-", dir=cwd) as profile, tempfile.TemporaryFile() as log:
+                    # Keep the page event loop alive until async promises and fetch settle.
+                    browser_env = env
+                    if engine == "firefox":
+                        browser_env = dict(env, HOME=profile, XDG_CONFIG_HOME=f"{profile}/config",
+                                           XDG_CACHE_HOME=f"{profile}/cache", XDG_RUNTIME_DIR=profile)
+                        cmd = [browser, "-headless", "-no-remote", "-profile", profile, url]
+                    else:
+                        cmd = [
+                            browser, "--headless", "--disable-gpu", "--disable-background-networking", "--no-first-run",
+                            "--no-proxy-server", "--remote-debugging-port=0", f"--user-data-dir={profile}", url,
+                        ]
+                    process = subprocess.Popen(cmd, cwd=cwd, env=browser_env, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+                    try:
+                        deadline = time.monotonic() + 45
+                        while not complete.wait(0.1) and process.poll() is None and time.monotonic() < deadline:
+                            pass
+                        if not complete.is_set():
+                            log.seek(0, os.SEEK_END)
+                            log.seek(max(0, log.tell() - 6000))
+                            raise RuntimeError(f"{engine} did not report a result (exit {process.poll()}): {log.read()!r}")
+                    finally:
+                        if process.poll() is None:
+                            process.terminate()
+                            try:
+                                process.wait(5)
+                            except subprocess.TimeoutExpired:
+                                process.kill()
+                                process.wait()
         finally:
             server.shutdown()
             thread.join()
     observed = json.loads(reports[0])
-    require(observed == {"ok": True, "text": expected}, f"Chromium conformance result: {observed!r}")
+    require(observed == {"ok": True, "text": expected}, f"{engine} {cwd.name}/{folder.name} conformance result: {observed!r}")
 
 
 def program_matrix(carrot, node, profile, cwd, env):
@@ -174,18 +183,18 @@ def direct_cli_runs(carrot, profile, cwd, env):
     allocator_leak(carrot, profile, TARGET, cwd, env)
 
 
-def headless_hello(carrot, chromium, profile, cwd, env):
+def browser_hello(carrot, engine, browser, profile, cwd, env):
     folder = cwd / "hello-page"
     folder.mkdir()
     artifact = folder / "hello.wasm"
     build(carrot, parity_case("m01_hello/hello.ct"), profile, artifact, TARGET, cwd, env)
     script = "hello_browser.mjs"
     shutil.copyfile(FIXTURES / script, folder / script)
-    in_chromium(chromium, folder, script, "browser compiler hello passed", cwd, env)
+    in_browser(engine, browser, folder, script, "browser compiler hello passed", cwd, env)
 
 
 
-def typed_interop(carrot, node, chromium, profile, cwd, env):
+def typed_interop(carrot, node, engine, browser, profile, cwd, env):
     project = ROOT / "packages" / "browser" / "examples" / "web"
     folder = cwd / "typed-page"
     folder.mkdir()
@@ -196,9 +205,10 @@ def typed_interop(carrot, node, chromium, profile, cwd, env):
     shutil.copyfile(FIXTURES / script.name, script)
     expected = "browser API interoperability passed"
     program = f"import {{verify}} from {json.dumps(script.as_uri())}; console.log(await verify());"
-    result = run([node, "--input-type=module", "-e", program], cwd=cwd, env=env)
-    compare("typed browser API under Node", result, (0, (expected + "\n").encode(), b""))
-    in_chromium(chromium, folder, script.name, expected, cwd, env)
+    if node is not None:
+        result = run([node, "--input-type=module", "-e", program], cwd=cwd, env=env)
+        compare("typed browser API under Node", result, (0, (expected + "\n").encode(), b""))
+    in_browser(engine, browser, folder, script.name, expected, cwd, env)
 
 
 def cli_refusals(carrot, cwd, env):
@@ -249,14 +259,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--carrot", default=os.environ.get("CARROT", ROOT / "target/ci/carrot"))
     parser.add_argument("--node", default=os.environ.get("CARROT_BROWSER_NODE", os.environ.get("NODE", "node")))
-    parser.add_argument("--chromium", default=os.environ.get("CHROMIUM", "chromium"))
+    browsers = parser.add_mutually_exclusive_group()
+    browsers.add_argument("--chromium", help="Path to Chrome/Chromium (default: CHROMIUM or chromium)")
+    browsers.add_argument("--firefox", help="Path to Firefox; uses an isolated headless profile")
+    browsers.add_argument("--manual-browser", action="store_true", help="Print loopback URLs for a real installed browser")
+    parser.add_argument("--browser-only", action="store_true", help="Skip the native and Node suites; run browser pages only")
     parser.add_argument("--profile", choices=("debug", "release"), action="append", help="default: both")
     args = parser.parse_args()
     carrot = executable(args.carrot)
-    node = executable(args.node)
-    chromium = executable(args.chromium)
-    env = dict(os.environ, CARROT_BROWSER_NODE=os.fspath(node), CARROT_JOBS=os.environ.get("CARROT_JOBS", "2"),
+    node = None if args.browser_only else executable(args.node)
+    if args.manual_browser:
+        engine, browser = "manual", None
+    elif args.firefox:
+        engine, browser = "firefox", executable(args.firefox)
+    else:
+        engine, browser = "chromium", executable(args.chromium or os.environ.get("CHROMIUM", "chromium"))
+    env = dict(os.environ, CARROT_JOBS=os.environ.get("CARROT_JOBS", "2"),
                CARROT_PACKAGES=os.environ.get("CARROT_PACKAGES", os.fspath(ROOT / "packages")), NO_COLOR="1")
+    if node is not None:
+        env["CARROT_BROWSER_NODE"] = os.fspath(node)
     with tempfile.TemporaryDirectory(prefix="carrot-browser-") as temp:
         cwd = Path(temp).resolve()
         env["CARROT_TARGET_DIR"] = os.fspath(cwd / "target")
@@ -265,13 +286,19 @@ def main():
             work = cwd / label
             work.mkdir()
             profile = ("--release",) if label == "release" else ()
-            program_matrix(carrot, node, profile, work, env)
-            direct_cli_runs(carrot, profile, work, env)
-            failure_paths(carrot, node, profile, work, env)
-            headless_hello(carrot, chromium, profile, work, env)
-            typed_interop(carrot, node, chromium, profile, work, env)
+            if node is not None:
+                program_matrix(carrot, node, profile, work, env)
+                direct_cli_runs(carrot, profile, work, env)
+                failure_paths(carrot, node, profile, work, env)
+            browser_hello(carrot, engine, browser, profile, work, env)
+            typed_interop(carrot, node, engine, browser, profile, work, env)
+            if args.browser_only:
+                print(f"{label}: {engine} hello and typed Promise/DOM interop passed", flush=True)
+                continue
             print(f"{label}: {len(PROGRAMS)} native/Node pairs, numeric/clock/entropy, target facts, module validation and failure reporting, "
-                  f"{len(UNIT_TESTS)} unit selections and allocator leak, CLI run, real Chromium, typed Promise/DOM interop")
+                  f"{len(UNIT_TESTS)} unit selections and allocator leak, CLI run, {engine}, typed Promise/DOM interop")
+        if args.browser_only:
+            return 0
         toolchain_boundaries(carrot, node, cwd, env)
         cli_refusals(carrot, cwd, env)
         paths = sorted((WASI_FIXTURES / "refusals").glob("*.ct")) + sorted((FIXTURES / "refusals").glob("*.ct"))
