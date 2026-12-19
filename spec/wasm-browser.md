@@ -49,7 +49,7 @@ linkage nor a WASI import is a way to call JavaScript.
 An app exports a scalar function explicitly:
 
 ```carrot
-extern "js" fn add(left: i32, right: i32): i32 {
+js fn add(left: i32, right: i32): i32 {
     left + right
 }
 

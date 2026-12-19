@@ -76,6 +76,17 @@ fn old_extern_forms_get_actionable_replacement_errors() {
 }
 
 #[test]
+fn js_exports_use_a_contextual_prefix_and_js_stays_an_identifier() {
+    let (file, errors) = parse("js fn add(left: i32, right: i32): i32 { left + right }\n");
+    assert_eq!(errors, "");
+    let Item::ExternFn(export) = &file.items[0] else { panic!("expected a js export") };
+    assert_eq!(export.abi, "js");
+    assert_eq!(export.decl.name.name, "add");
+    let (_, errors) = parse("fn js(js: i32): i32 { js }\n");
+    assert_eq!(errors, "");
+}
+
+#[test]
 fn c_declarations_survive_error_recovery() {
     let (file, errors) = parse("let broken = )\nc fn next(x: i32): i32\nfn good() {}\n");
     assert!(!errors.is_empty());

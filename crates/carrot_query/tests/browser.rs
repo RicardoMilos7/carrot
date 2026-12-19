@@ -26,7 +26,7 @@ fn browser_host_calls_and_exports_are_explicit_and_target_scoped() {
     let guest = r#"
 use std.browser_host
 fn main() {}
-extern "js" fn ask(value: f64): i32 {
+js fn ask(value: f64): i32 {
     let pending = browser_host.request_f64("app.scale", value).unwrap()
     pending.id()
 }
@@ -38,8 +38,8 @@ extern "js" fn ask(value: f64): i32 {
 
     for (source, code) in [
         ("fn main() { let _ = unsafe { __browser_poll(1) } }", "E0002"),
-        ("extern \"js\" fn raw(p: CPtr<u8>): i32 { 0 }\nfn main() {}", "E0162"),
-        ("extern \"js\" fn memory(): i32 { 0 }\nfn main() {}", "E0162"),
+        ("js fn raw(p: CPtr<u8>): i32 { 0 }\nfn main() {}", "E0162"),
+        ("js fn memory(): i32 { 0 }\nfn main() {}", "E0162"),
         ("c fn raw(): i32 { 0 }\nfn main() {}", "E0314"),
     ] {
         let (errors, _) = check(source);

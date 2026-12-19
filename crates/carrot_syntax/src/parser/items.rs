@@ -349,14 +349,14 @@ impl Parser<'_> {
             TokenKind::Ident(_) if crate::lookahead::c_item_ahead(&self.toks, self.pos) => {
                 Ok(Some(self.c_item(is_priv, start)?))
             }
-            TokenKind::Extern if matches!(self.toks.get(self.pos + 1).map(|t| &t.kind), Some(TokenKind::Str(s)) if s == "js") => {
-                Ok(Some(self.extern_item(is_priv, start)?))
+            TokenKind::Ident(_) if crate::lookahead::js_item_ahead(&self.toks, self.pos) => {
+                Ok(Some(self.js_item(is_priv, start)?))
             }
             TokenKind::Extern => {
                 self.diags.error(
                     Code::SYNTAX,
                     self.span(),
-                    "`extern` ABI syntax has been replaced by `c`; write `c { ... }` or `c fn ...` instead",
+                    "`extern` ABI syntax has been replaced by `c` or `js`; write `c { ... }`, `c fn ...`, or `js fn ...` instead",
                 );
                 Err(Reported)
             }
@@ -465,18 +465,11 @@ impl Parser<'_> {
         }
     }
 
-    /// `extern "js" { [priv] fn ... }` declares browser host imports; `extern "js" fn ... { ... }` exports a Carrot
+    /// `js { [priv] fn ... }` declares browser host imports; `js fn ... { ... }` exports a Carrot
     /// function to the browser JavaScript host (`spec/wasm-browser.md`, WB4).
-    fn extern_item(&mut self, is_priv: bool, start: Span) -> PResult<Item> {
-        self.expect(&TokenKind::Extern)?;
-        let abi_span = self.span();
-        let abi = match self.kind().clone() {
-            TokenKind::Str(s) => {
-                self.bump();
-                s
-            }
-            _ => return Err(self.unexpected("the \"js\" ABI string")),
-        };
+    fn js_item(&mut self, is_priv: bool, start: Span) -> PResult<Item> {
+        let abi_span = self.bump().span;
+        let abi = "js".to_owned();
         if self.at(&TokenKind::LBrace) {
             self.open(&TokenKind::LBrace, true)?;
             let mut decls = Vec::new();
@@ -492,11 +485,7 @@ impl Parser<'_> {
                 }
                 let (mut decl, has_body) = self.fn_decl_opt(fn_priv, fn_start, true, blocking, false)?;
                 if has_body {
-                    self.diags.error(
-                        Code::SYNTAX,
-                        decl.body.span,
-                        "a declaration in an `extern \"js\"` block has no body",
-                    );
+                    self.diags.error(Code::SYNTAX, decl.body.span, "a declaration in a `js` block has no body");
                 }
                 decl.is_blocking = blocking;
                 decls.push(decl);
@@ -511,7 +500,7 @@ impl Parser<'_> {
             self.diags.error(
                 Code::INVALID_BLOCKING,
                 span,
-                "`blocking` is allowed only on a declaration inside an `extern \"js\" { ... }` block; an exported function is an implementation, not a declaration (`spec/io.md`, IO4)",
+                "`blocking` is allowed only on a declaration inside a `js { ... }` block; an exported function is an implementation, not a declaration (`spec/io.md`, IO4)",
             );
             self.bump();
         }

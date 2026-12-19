@@ -8,7 +8,7 @@ guest cannot implicitly resolve names on `window` or Node's globals.
 ```carrot
 use browser
 
-extern "js" fn add(left: i32, right: i32): i32 {
+js fn add(left: i32, right: i32): i32 {
     left + right
 }
 
@@ -56,7 +56,7 @@ module into bytes and pass those to `instantiate`.
   `poll_object` followed by `request_object` in Carrot. Only callbacks owning
   that table can resolve or release the object. A Carrot handle is not a
   pointer and has no implicit operations on the DOM.
-- `extern "js" fn` exports a safe, concrete scalar function. Parameters are
+- `js fn` exports a safe, concrete scalar function. Parameters are
   `i32`, `u32`, `i64`, `u64`, `f32`, or `f64`, and the return may also
   be unit. The WebAssembly JavaScript ABI represents i64 and u64 as BigInt
   (apply `BigInt.asUintN(64, value)` when treating a result as unsigned).

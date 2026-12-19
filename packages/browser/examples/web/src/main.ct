@@ -23,16 +23,16 @@ fn main() {
     println("browser API ready")
 }
 
-extern "js" fn add(left: i32, right: i32): i32 {
+js fn add(left: i32, right: i32): i32 {
     left + right
 }
 
-extern "js" fn begin_text(): i32 {
+js fn begin_text(): i32 {
     let mut pending = browser.request_text("app.greet", "Carrot 🥕\0").unwrap()
     remember(&mut pending)
 }
 
-extern "js" fn finish_text(): i32 {
+js fn finish_text(): i32 {
     match saved().poll_text() {
         Result.Ok(Option.Some(value)) => {
             assert_eq(value, "hi Carrot 🥕\0!".to_string())
@@ -43,28 +43,28 @@ extern "js" fn finish_text(): i32 {
     }
 }
 
-extern "js" fn begin_number(value: f64): i32 {
+js fn begin_number(value: f64): i32 {
     let mut pending = browser.request_f64("app.scale", value).unwrap()
     remember(&mut pending)
 }
 
-extern "js" fn finish_number(): f64 {
+js fn finish_number(): f64 {
     saved().poll_f64().unwrap().unwrap()
 }
 
-extern "js" fn begin_rejection(): i32 {
+js fn begin_rejection(): i32 {
     let mut pending = browser.request_text("app.reject", "").unwrap()
     remember(&mut pending)
 }
 
-extern "js" fn finish_rejection(): i32 {
+js fn finish_rejection(): i32 {
     match saved().poll_text() {
         Result.Err(browser.JsError.Rejected) => 1,
         _ => 0,
     }
 }
 
-extern "js" fn check_bytes(): i32 {
+js fn check_bytes(): i32 {
     let bytes: [u8; 4] = [0, 3, 241, 255]
     let mut pending = browser.request_bytes("app.reverse", bytes[0..4]).unwrap()
     let reply = pending.poll_bytes().unwrap().unwrap()
@@ -73,7 +73,7 @@ extern "js" fn check_bytes(): i32 {
     1
 }
 
-extern "js" fn check_object(): i32 {
+js fn check_object(): i32 {
     let mut create = browser.request_text("app.make_object", "").unwrap()
     let object = create.poll_object().unwrap().unwrap()
     let mut read = browser.request_object("app.read_object", object).unwrap()
@@ -85,7 +85,7 @@ extern "js" fn check_object(): i32 {
     1
 }
 
-extern "js" fn check_dropped_request(): i32 {
+js fn check_dropped_request(): i32 {
     let pending = browser.request_text("app.greet", "discarded").unwrap()
     pending.id()
 }

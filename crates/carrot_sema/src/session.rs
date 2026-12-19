@@ -910,7 +910,7 @@ impl<'t> Sema<'t> {
                 let module = self.fn_items[func.0].module;
                 let package = self.globals.modules[module].package;
                 if !tir::target::current().is_browser() {
-                    diags.error(Code::C_ABI, e.abi_span, "`extern \"js\"` requires the wasm32-browser browser target");
+                    diags.error(Code::C_ABI, e.abi_span, "`js fn` exports require the wasm32-browser browser target");
                     continue;
                 }
                 if !self.globals.packages[package].is_root {

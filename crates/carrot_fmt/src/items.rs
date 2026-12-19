@@ -297,8 +297,8 @@ impl Fmt<'_> {
                 self.static_decl()?
             }
             TokenKind::Ident(_) if lookahead::c_item_ahead(&self.raw, self.pos) => self.c_item()?,
-            TokenKind::Extern if matches!(self.nth(1), TokenKind::Str(s) if s == "js") => self.extern_item()?,
-            TokenKind::Extern => return Err(self.error("`extern` ABI syntax is replaced by `c` or `extern \"js\"`")),
+            TokenKind::Ident(_) if lookahead::js_item_ahead(&self.raw, self.pos) => self.js_item()?,
+            TokenKind::Extern => return Err(self.error("`extern` ABI syntax is replaced by `c` or `js`")),
             TokenKind::Ident(word) if word == "annotation" && matches!(self.nth(1), TokenKind::Ident(_)) => {
                 self.annotation_decl()?
             }
@@ -802,14 +802,10 @@ impl Fmt<'_> {
         Ok(concat(parts))
     }
 
-    /// `extern "js" { fn ... }` and `extern "js" fn ... { }`.
-    fn extern_item(&mut self) -> R<D> {
+    /// `js { fn ... }` and `js fn ... { }`.
+    fn js_item(&mut self) -> R<D> {
         let kw = self.tok_doc();
-        if !matches!(self.kind(), TokenKind::Str(_)) {
-            return Err(self.error("expected an ABI string"));
-        }
-        let abi = self.tok_doc();
-        let mut parts = vec![kw, space(), abi, space()];
+        let mut parts = vec![kw, space()];
         if self.at(&TokenKind::LBrace) {
             parts.push(self.method_list(true, true, false)?);
         } else {
