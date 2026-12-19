@@ -1,8 +1,6 @@
 // Fixed browser capability transport. Applications normally import the official browser package.
 priv use anyerror.Error
 priv use fmt.{Debug, Display, Formatter}
-priv use int
-priv use list
 priv use target
 
 priv const BROWSER_ABI: bool = target.triple == "wasm32-unknown-unknown"
@@ -13,8 +11,8 @@ priv const NAME_LIMIT: usize = 256
 ///
 /// ```
 /// # use std.browser_host
-/// let error = browser_host.JsError.Unavailable
-/// assert_eq(error, error)
+/// let kind = browser_host.JsError.Unavailable
+/// assert_eq(kind, browser_host.JsError.Unavailable)
 /// ```
 error enum JsError : Copy, Clone, Eq, Debug {
     Unavailable "browser interop requires a browser WebAssembly target",
