@@ -118,7 +118,21 @@ def main():
     parser.add_argument("--raw", type=Path)
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
-    raw = bindgen(args.carrot, "wgpu.h", "--include-header", "webgpu.h")
+    # The standard limit macros come from each host's C library. Fix their literal spelling so the generated
+    # module is the same on every host, whatever wrappers the system headers use (for example UCRT's `ui64`
+    # suffixes or glibc's `__UINT64_C` function-like macro).
+    raw = bindgen(
+        args.carrot,
+        "wgpu.h",
+        "--include-header",
+        "webgpu.h",
+        "--clang-arg",
+        "-DUINT32_MAX=4294967295U",
+        "--clang-arg",
+        "-DUINT64_MAX=18446744073709551615ULL",
+        "--clang-arg",
+        "-DSIZE_MAX=18446744073709551615ULL",
+    )
     if args.raw:
         emit(args.raw, raw, False)
     # `carrot bindgen` emits `: C, Copy` structs, while a C union of records

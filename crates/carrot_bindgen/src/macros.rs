@@ -465,13 +465,8 @@ fn literal(text: &str, config: Config) -> Option<Value> {
         let value: f64 = number.parse().ok()?;
         return value.is_finite().then_some(Value::Float(value, single));
     }
-    let number = lower.trim_end_matches(['u', 'l']);
-    let suffix = &lower[number.len()..];
-    let unsigned_suffix = suffix.contains('u');
-    let longs = suffix.matches('l').count();
-    if longs > 2 || suffix.matches('u').count() > 1 {
-        return None;
-    }
+    let end = lower.find(['u', 'l', 'i']).unwrap_or(lower.len());
+    let (number, suffix) = lower.split_at(end);
     let (digits, radix) = if let Some(hex) = number.strip_prefix("0x") {
         (hex, 16)
     } else if let Some(binary) = number.strip_prefix("0b") {
@@ -482,6 +477,29 @@ fn literal(text: &str, config: Config) -> Option<Value> {
         (number, 10)
     };
     let value = i128::from_str_radix(digits, radix).ok()?;
+    // Microsoft's headers spell fixed-width suffixes `i8` ... `ui64` (for example UCRT's `SIZE_MAX`).
+    let forced = match suffix {
+        "i8" => Some(IntTy { bits: 8, unsigned: false }),
+        "i16" => Some(IntTy { bits: 16, unsigned: false }),
+        "i32" => Some(IntTy { bits: 32, unsigned: false }),
+        "i64" => Some(IntTy { bits: 64, unsigned: false }),
+        "ui8" => Some(IntTy { bits: 8, unsigned: true }),
+        "ui16" => Some(IntTy { bits: 16, unsigned: true }),
+        "ui32" => Some(IntTy { bits: 32, unsigned: true }),
+        "ui64" => Some(IntTy { bits: 64, unsigned: true }),
+        _ => None,
+    };
+    if let Some(ty) = forced {
+        return ty.fits(value).then_some(Value::Int(value, ty));
+    }
+    if !suffix.chars().all(|c| matches!(c, 'u' | 'l')) {
+        return None;
+    }
+    let unsigned_suffix = suffix.contains('u');
+    let longs = suffix.matches('l').count();
+    if longs > 2 || suffix.matches('u').count() > 1 {
+        return None;
+    }
     let long = config.long_bits;
     let ladder = [
         (IntTy::INT, 0),
@@ -683,6 +701,14 @@ mod tests {
         assert_eq!(eval("0b101"), int(5, 32, false));
         assert_eq!(eval("18446744073709551615"), None, "an unsuffixed decimal never becomes unsigned");
         assert_eq!(eval("18446744073709551615u"), int(u64::MAX as i128, 64, true));
+        assert_eq!(
+            eval("0xffffffffffffffffui64"),
+            int(u64::MAX as i128, 64, true),
+            "Microsoft's fixed-width unsigned suffix"
+        );
+        assert_eq!(eval("5i32"), int(5, 32, false));
+        assert_eq!(eval("5ui8"), int(5, 8, true));
+        assert_eq!(eval("5ui64x"), None, "an unknown suffix is not a literal");
     }
 
     #[test]

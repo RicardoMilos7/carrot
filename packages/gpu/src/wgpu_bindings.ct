@@ -48,6 +48,16 @@
 // bindgen: the macro `WGPU_FRAGMENT_STATE_INIT` at webgpu.h:4807 was skipped: its value is not a constant expression Carrot can evaluate
 // bindgen: 2 function-like macros were skipped: a macro that takes arguments is not a constant
 
+const WGPU_ARRAY_LAYER_COUNT_UNDEFINED: u32 = 4294967295
+const WGPU_COPY_STRIDE_UNDEFINED: u32 = 4294967295
+const WGPU_DEPTH_SLICE_UNDEFINED: u32 = 4294967295
+const WGPU_LIMIT_U32_UNDEFINED: u32 = 4294967295
+const WGPU_LIMIT_U64_UNDEFINED: u64 = 18446744073709551615
+const WGPU_MIP_LEVEL_COUNT_UNDEFINED: u32 = 4294967295
+const WGPU_QUERY_SET_INDEX_UNDEFINED: u32 = 4294967295
+const WGPU_STRLEN: u64 = 18446744073709551615
+const WGPU_WHOLE_MAP_SIZE: u64 = 18446744073709551615
+const WGPU_WHOLE_SIZE: u64 = 18446744073709551615
 struct WGPUStringView : C, Copy, Clone {
     data: CPtr<CChar>,
     length: usize,
