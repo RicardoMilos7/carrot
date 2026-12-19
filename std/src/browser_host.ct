@@ -1,6 +1,8 @@
 // Fixed browser capability transport. Applications normally import the official browser package.
 priv use anyerror.Error
 priv use fmt.{Debug, Display, Formatter}
+priv use int.to_le_bytes
+priv use list.resize
 priv use target
 
 priv const BROWSER_ABI: bool = target.triple == "wasm32-unknown-unknown"
