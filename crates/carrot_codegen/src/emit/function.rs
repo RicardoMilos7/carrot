@@ -92,6 +92,11 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 continue;
             }
             let f = &program.functions[i];
+            // A library archive never defines exported `c fn` C symbols: each program defines those of the
+            // packages it uses (sema clears their owner), so an archive carrying a copy would duplicate them.
+            if f.exported && matches!(self.library_code, LibraryCode::Build { .. }) {
+                continue;
+            }
             if let Some((plan, unit)) = self.partition {
                 // A unit compiles the functions it owns; what else its bodies use comes after them.
                 if reach.functions[i] && plan.owner[i] == Some(unit) {

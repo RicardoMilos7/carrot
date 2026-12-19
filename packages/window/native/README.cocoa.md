@@ -1,9 +1,11 @@
 # AppKit transport checkpoint
 
-`host_cocoa.h` is the C11 implementation of the private `window_host.h`
-transport. It uses the system Objective-C runtime and AppKit framework; no
-project build script, Objective-C compiler, or third-party window runtime is
-loaded. The common frontend owns dispatch and the public Carrot API.
+The AppKit transport is implemented directly in pure Carrot in
+`../src/native_cocoa.ct` (with optional helper modules named
+`native_cocoa_*.ct`). It uses the system Objective-C runtime and AppKit
+framework through `c fn` declarations; no project build script, Objective-C
+compiler, C shim, or third-party window runtime is loaded. The common registry
+in `../src/native_host.ct` owns dispatch and the exported C ABI.
 
 ## Implemented in this checkpoint
 
@@ -51,7 +53,7 @@ querying handles leaves software mode unchanged.
 Clipboard reads return an owned bounded UTF-8 snapshot, including a distinct
 empty-string success; missing text format differs from read failure. Invalid
 UTF-8/NUL/oversized writes are rejected before clearing the pasteboard. No native
-clipboard is accessed by the pure C tests. Exclusive display-mode fullscreen,
+clipboard is accessed by the portable Carrot tests. Exclusive display-mode fullscreen,
 confined/locked pointer grabs, unavailable public cursor icons and indirect
 trackpad-to-window touch mapping remain unsupported. AccessKit integration is owned by the frontend; these NSViews have not been tested with VoiceOver.
 
@@ -88,8 +90,8 @@ filter selector. Starting directories and save filenames are passed to AppKit.
 Selections, cancellation and failure have distinct tagged results; long paths
 are copied in UTF-8 scalar-safe continuation fragments.
 
-The C11 bridge uses Apple's block layout with copy/dispose helpers and reference-
-counted C state. Closing a window/loop detaches and cancels its panels before
+The Carrot bridge uses Apple's block layout with copy/dispose helpers and
+reference-counted C state. Closing a window/loop detaches and cancels its panels before
 freeing the host. A late completion retains only a tombstone with no loop/window
 pointer and cannot deliver a result to a new window. Native callback scheduling
 and panel UI remain unverified until the Mac-only tests run.
@@ -145,25 +147,16 @@ From the repository root:
 python3 tests/check_cocoa_native_transport.py
 ```
 
-On a Mac with a graphical login session, separately run:
+`tests/check_cocoa_native_transport.py` runs the pure Carrot helper tests in
+`../src/native_cocoa_tests.ct` through the Carrot compiler. On a Mac with a
+graphical login session, real window creation, Retina size conversion, a
+software frame, Metal-layer leasing (not GPU rendering), IME positioning and a
+refused native close request still need an opt-in native smoke.
 
-```sh
-cc -std=c11 -Wall -Wextra -Werror tests/window/native/cocoa_appkit_smoke.c -o /tmp/cocoa-smoke
-/tmp/cocoa-smoke
-```
-
-The Mac smoke creates real windows, checks Retina size conversion, owns a software
-frame, exercises Metal-layer leasing (not GPU rendering), activates/deactivates
-IME positioning, and refuses a native close request before destruction. It does
-not read or overwrite the user's clipboard. Chooser interaction, actual pixels,
-Finder drops, CJK/emoji/RTL composition, mixed-monitor moves, GPU presentation,
-and VoiceOver still need real interactive verification.
-
-This runs pure C transport tests and checks both struct-return source branches.
-It is not a macOS SDK cross-build. There is no macOS SDK, clang, AppKit or graphical
-Mac session in the Linux development environment, so actual window creation,
-software pixels, IME, monitor changes, Metal and native accessibility remain
-unverified. These tests alone do not show that the macOS
+The portable tests are not a macOS desktop validation. There is no macOS SDK,
+AppKit or graphical Mac session in the Linux development environment, so actual
+window creation, software pixels, IME, monitor changes, Metal and native
+accessibility remain unverified. These tests alone do not show that the macOS
 host works on a desktop.
 
 The runtime calls follow Apple's documented interfaces:

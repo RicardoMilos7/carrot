@@ -1,0 +1,1487 @@
+//! Pure Carrot bridge to dynamically loaded HarfBuzz and FreeType 2.
+//! Replaces the former `native/carrot_fonts.c` shim with no compile-time font paths,
+//! no global mutable state, and no callbacks into Carrot.
+
+priv use std.dylib.Library
+priv use std.env
+priv use std.fs
+priv use std.target.{Os, os}
+
+priv const MAX_FILE: usize = 268435456
+priv const MAX_EDGE: u32 = 4096
+priv const MAX_COLOR_EDGE: u32 = 1024
+priv const MAX_FALLBACKS: usize = 15
+priv const MAX_DISCOVERIES: usize = 32
+priv const INT32_MAX_I64: i64 = 2147483647
+priv const INT32_MIN_VAL: i32 = -2147483648
+
+priv const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 4096
+priv const HB_MEMORY_MODE_READONLY: i32 = 1
+priv const HB_DIRECTION_LTR: i32 = 4
+priv const HB_DIRECTION_RTL: i32 = 5
+
+priv const FT_LOAD_NO_HINTING: i32 = 2
+priv const FT_LOAD_RENDER: i32 = 4
+priv const FT_LOAD_NO_BITMAP: i32 = 8
+priv const FT_LOAD_TARGET_LIGHT: i32 = 65536
+priv const FT_LOAD_COLOR: i32 = 1048576
+priv const FT_FACE_FLAG_COLOR: i64 = 16384
+
+priv const HB_SCRIPT_COMMON: u32 = 0x5A797979
+priv const HB_SCRIPT_INHERITED: u32 = 0x5A696E68
+priv const HB_SCRIPT_UNKNOWN: u32 = 0x5A7A7A7A
+
+priv const HB_OT_CAP_HEIGHT: i32 = 0x63706874
+priv const HB_OT_X_HEIGHT: i32 = 0x78686774
+priv const HB_OT_STRIKEOUT_TOP: i32 = 0x7374726F
+priv const HB_OT_STRIKEOUT_THICKNESS: i32 = 0x73747273
+
+priv const DESIGN_CAP: u32 = 1
+priv const DESIGN_X: u32 = 2
+priv const DESIGN_STRIKEOUT: u32 = 4
+
+c {
+    priv fn LoadLibraryExW(name: CPtr<u16>, file: CPtr<CVoid>, flags: u32): CPtr<CVoid>
+    priv fn GetProcAddress(handle: CPtr<CVoid>, name: CPtr<CChar>): CPtr<CVoid>
+    priv fn FreeLibrary(handle: CPtr<CVoid>): i32
+    priv fn GetWindowsDirectoryW(buffer: CPtr<u16>, size: u32): u32
+    priv fn MultiByteToWideChar(page: u32, flags: u32, src: CPtr<CChar>, len: i32, dst: CPtr<u16>, size: i32): i32
+    priv fn WideCharToMultiByte(
+        page: u32,
+        flags: u32,
+        src: CPtr<u16>,
+        len: i32,
+        dst: CPtr<CChar>,
+        size: i32,
+        default_char: CPtr<CChar>,
+        used: CPtr<i32>,
+    ): i32
+}
+
+priv struct Info : C, Copy {
+    id: u32,
+    mask: u32,
+    cluster: u32,
+    private1: u32,
+    private2: u32,
+}
+
+priv struct Position : C, Copy {
+    dx: i32,
+    dy: i32,
+    x: i32,
+    y: i32,
+    private1: u32,
+}
+
+priv struct Extents : C, Copy {
+    ascent: i32,
+    descent: i32,
+    line_gap: i32,
+    reserved: [i32; 9],
+}
+
+priv struct BitmapRec : C, Copy {
+    rows: u32,
+    width: u32,
+    pitch: i32,
+    buffer: CPtr<u8>,
+    num_grays: u16,
+    pixel_mode: u8,
+    palette_mode: u8,
+    palette: CPtr<CVoid>,
+}
+
+// `long` is 32-bit on Windows (LLP64) and 64-bit on Linux/macOS (LP64).
+priv struct SlotPrefixWin : C, Copy {
+    library: CPtr<CVoid>,
+    face: CPtr<CVoid>,
+    next: CPtr<CVoid>,
+    index: u32,
+    data: CPtr<CVoid>,
+    finalize: CPtr<CVoid>,
+    metrics: [i32; 8],
+    linear_h: i32,
+    linear_v: i32,
+    advance: [i32; 2],
+    format: u32,
+    bitmap: BitmapRec,
+    left: i32,
+    top: i32,
+}
+
+priv struct SlotPrefixUnix : C, Copy {
+    library: CPtr<CVoid>,
+    face: CPtr<CVoid>,
+    next: CPtr<CVoid>,
+    index: u32,
+    data: CPtr<CVoid>,
+    finalize: CPtr<CVoid>,
+    metrics: [isize; 8],
+    linear_h: isize,
+    linear_v: isize,
+    advance: [isize; 2],
+    format: u32,
+    bitmap: BitmapRec,
+    left: i32,
+    top: i32,
+}
+
+priv struct FacePrefixWin : C, Copy {
+    face_count: i32,
+    face_index: i32,
+    flags: i32,
+    style_flags: i32,
+    glyph_count: i32,
+    family: CPtr<u8>,
+    style: CPtr<u8>,
+    strike_count: i32,
+    strikes: CPtr<CVoid>,
+    charmap_count: i32,
+    charmaps: CPtr<CVoid>,
+    data: CPtr<CVoid>,
+    finalize: CPtr<CVoid>,
+    bounds: [i32; 4],
+    units: u16,
+    ascent: i16,
+    descent: i16,
+    height: i16,
+    max_h: i16,
+    max_v: i16,
+    underline: i16,
+    underline_thickness: i16,
+    slot: CPtr<CVoid>,
+}
+
+priv struct FacePrefixUnix : C, Copy {
+    face_count: isize,
+    face_index: isize,
+    flags: isize,
+    style_flags: isize,
+    glyph_count: isize,
+    family: CPtr<u8>,
+    style: CPtr<u8>,
+    strike_count: i32,
+    strikes: CPtr<CVoid>,
+    charmap_count: i32,
+    charmaps: CPtr<CVoid>,
+    data: CPtr<CVoid>,
+    finalize: CPtr<CVoid>,
+    bounds: [isize; 4],
+    units: u16,
+    ascent: i16,
+    descent: i16,
+    height: i16,
+    max_h: i16,
+    max_v: i16,
+    underline: i16,
+    underline_thickness: i16,
+    slot: CPtr<CVoid>,
+}
+
+priv struct FaceHeader : Copy {
+    face_count: i64,
+    face_index: i64,
+    flags: i64,
+    family: CPtr<u8>,
+    style: CPtr<u8>,
+    units: u16,
+    underline: i16,
+    underline_thickness: i16,
+    slot: CPtr<CVoid>,
+}
+
+priv struct SlotHeader : Copy {
+    bitmap: BitmapRec,
+    left: i32,
+    top: i32,
+}
+
+priv struct Shape : Copy {
+    info: CPtr<Info>,
+    positions: CPtr<Position>,
+    count: usize,
+    width: i64,
+}
+
+priv struct LoadedLib {
+    unix: Option<Library>,
+    win: CPtr<CVoid>,
+}
+
+LoadedLib : Drop {
+    fn drop(&mut self) {
+        if os == Os.Windows {
+            unsafe {
+                if !self.win.is_null() {
+                    let _ = FreeLibrary(self.win)
+                }
+            }
+        }
+    }
+}
+
+LoadedLib {
+    priv fn open_win_default_dirs(name: str): Option<LoadedLib> {
+        if name.is_empty() || name.contains("\0") {
+            return Option.None
+        }
+        if name.len() >= 2147483647 {
+            return Option.None
+        }
+        unsafe {
+            let mut utf8 = name.as_bytes().to_list()
+            utf8.push(0)
+            let src = (&utf8[0]) as CPtr<CChar>
+            let needed = MultiByteToWideChar(65001, 8, src, -1, CPtr.null(), 0)
+            if needed <= 0 || needed > 32768 {
+                return Option.None
+            }
+            let mut wide = List<u16>.new()
+            let mut i: i32 = 0
+            while i < needed {
+                wide.push(0)
+                i += 1
+            }
+            let dst = (&mut wide[0]) as CPtr<u16>
+            if MultiByteToWideChar(65001, 8, src, -1, dst, needed) == 0 {
+                return Option.None
+            }
+            let handle = LoadLibraryExW(dst, CPtr.null(), LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)
+            if handle.is_null() {
+                Option.None
+            } else {
+                Option.Some(LoadedLib { unix: Option.None, win: handle })
+            }
+        }
+    }
+
+    priv fn load(name: str): Option<LoadedLib> {
+        if os == Os.Windows {
+            LoadedLib.open_win_default_dirs(name)
+        } else {
+            let opened = if name.starts_with("/") { Library.open(name) } else { Library.open_system(name) }
+            match opened {
+                Result.Ok(lib) => Option.Some(LoadedLib { unix: Option.Some(lib), win: unsafe { CPtr.null() } }),
+                Result.Err(_) => Option.None,
+            }
+        }
+    }
+
+    priv unsafe fn symbol(&self, name: str): CPtr<CVoid> {
+        if name.is_empty() || name.contains("\0") {
+            return CPtr.null()
+        }
+        if os == Os.Windows {
+            let mut utf8 = name.as_bytes().to_list()
+            utf8.push(0)
+            GetProcAddress(self.win, (&utf8[0]) as CPtr<CChar>)
+        } else {
+            match self.unix {
+                Option.Some(lib) => match lib.symbol(name) {
+                    Result.Ok(ptr) => ptr,
+                    Result.Err(_) => CPtr<CVoid>.null(),
+                }
+                Option.None => CPtr<CVoid>.null(),
+            }
+        }
+    }
+}
+
+priv struct FontApi : Copy {
+    ft_init_freetype: c fn(CPtr<CPtr<CVoid>>): i32,
+    ft_done_freetype: c fn(CPtr<CVoid>): i32,
+    ft_new_memory_face: CPtr<CVoid>,
+    ft_done_face: c fn(CPtr<CVoid>): i32,
+    ft_set_char_size: CPtr<CVoid>,
+    ft_load_glyph: c fn(CPtr<CVoid>, u32, i32): i32,
+    ft_render_glyph: c fn(CPtr<CVoid>, i32): i32,
+    hb_blob_create: c fn(CPtr<CChar>, u32, i32, CPtr<CVoid>, c fn(CPtr<CVoid>)): CPtr<CVoid>,
+    hb_blob_destroy: c fn(CPtr<CVoid>),
+    hb_face_create: c fn(CPtr<CVoid>, u32): CPtr<CVoid>,
+    hb_ft_face_create_referenced: c fn(CPtr<CVoid>): CPtr<CVoid>,
+    hb_face_destroy: c fn(CPtr<CVoid>),
+    hb_face_get_glyph_count: c fn(CPtr<CVoid>): u32,
+    hb_font_create: c fn(CPtr<CVoid>): CPtr<CVoid>,
+    hb_font_destroy: c fn(CPtr<CVoid>),
+    hb_ot_font_set_funcs: c fn(CPtr<CVoid>),
+    hb_font_set_scale: c fn(CPtr<CVoid>, i32, i32),
+    hb_font_get_h_extents: c fn(CPtr<CVoid>, CPtr<Extents>): i32,
+    hb_font_get_nominal_glyph: c fn(CPtr<CVoid>, u32, CPtr<u32>): i32,
+    hb_unicode_funcs_get_default: c fn(): CPtr<CVoid>,
+    hb_unicode_script: c fn(CPtr<CVoid>, u32): u32,
+    hb_buffer_create: c fn(): CPtr<CVoid>,
+    hb_buffer_destroy: c fn(CPtr<CVoid>),
+    hb_buffer_clear_contents: c fn(CPtr<CVoid>),
+    hb_buffer_add_utf8: c fn(CPtr<CVoid>, CPtr<CChar>, i32, u32, i32),
+    hb_buffer_set_direction: c fn(CPtr<CVoid>, i32),
+    hb_buffer_guess_segment_properties: c fn(CPtr<CVoid>),
+    hb_buffer_allocation_successful: c fn(CPtr<CVoid>): i32,
+    hb_buffer_get_glyph_infos: c fn(CPtr<CVoid>, CPtr<u32>): CPtr<Info>,
+    hb_buffer_get_glyph_positions: c fn(CPtr<CVoid>, CPtr<u32>): CPtr<Position>,
+    hb_shape: c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>, u32),
+}
+
+priv unsafe fn load_api(hb: &LoadedLib, ft: &LoadedLib): Option<FontApi> {
+    let ft_init = ft.symbol("FT_Init_FreeType")
+    let ft_done = ft.symbol("FT_Done_FreeType")
+    let ft_new_mem = ft.symbol("FT_New_Memory_Face")
+    let ft_done_face = ft.symbol("FT_Done_Face")
+    let ft_set_size = ft.symbol("FT_Set_Char_Size")
+    let ft_load = ft.symbol("FT_Load_Glyph")
+    let ft_render = ft.symbol("FT_Render_Glyph")
+    if ft_init.is_null()
+        || ft_done.is_null()
+        || ft_new_mem.is_null()
+        || ft_done_face.is_null()
+        || ft_set_size.is_null()
+        || ft_load.is_null()
+        || ft_render.is_null() {
+        return Option.None
+    }
+    let hb_blob_create = hb.symbol("hb_blob_create")
+    let hb_blob_destroy = hb.symbol("hb_blob_destroy")
+    let hb_face_create = hb.symbol("hb_face_create")
+    let hb_ft_face_create_referenced = hb.symbol("hb_ft_face_create_referenced")
+    let hb_face_destroy = hb.symbol("hb_face_destroy")
+    let hb_face_get_glyph_count = hb.symbol("hb_face_get_glyph_count")
+    let hb_font_create = hb.symbol("hb_font_create")
+    let hb_font_destroy = hb.symbol("hb_font_destroy")
+    let hb_ot_font_set_funcs = hb.symbol("hb_ot_font_set_funcs")
+    let hb_font_set_scale = hb.symbol("hb_font_set_scale")
+    let hb_font_get_h_extents = hb.symbol("hb_font_get_h_extents")
+    let hb_font_get_nominal_glyph = hb.symbol("hb_font_get_nominal_glyph")
+    let hb_unicode_funcs_get_default = hb.symbol("hb_unicode_funcs_get_default")
+    let hb_unicode_script = hb.symbol("hb_unicode_script")
+    let hb_buffer_create = hb.symbol("hb_buffer_create")
+    let hb_buffer_destroy = hb.symbol("hb_buffer_destroy")
+    let hb_buffer_clear_contents = hb.symbol("hb_buffer_clear_contents")
+    let hb_buffer_add_utf8 = hb.symbol("hb_buffer_add_utf8")
+    let hb_buffer_set_direction = hb.symbol("hb_buffer_set_direction")
+    let hb_buffer_guess_segment_properties = hb.symbol("hb_buffer_guess_segment_properties")
+    let hb_buffer_allocation_successful = hb.symbol("hb_buffer_allocation_successful")
+    let hb_buffer_get_glyph_infos = hb.symbol("hb_buffer_get_glyph_infos")
+    let hb_buffer_get_glyph_positions = hb.symbol("hb_buffer_get_glyph_positions")
+    let hb_shape = hb.symbol("hb_shape")
+    if hb_blob_create.is_null()
+        || hb_blob_destroy.is_null()
+        || hb_face_create.is_null()
+        || hb_face_destroy.is_null()
+        || hb_face_get_glyph_count.is_null()
+        || hb_font_create.is_null()
+        || hb_font_destroy.is_null()
+        || hb_ot_font_set_funcs.is_null()
+        || hb_font_set_scale.is_null()
+        || hb_font_get_h_extents.is_null()
+        || hb_font_get_nominal_glyph.is_null()
+        || hb_unicode_funcs_get_default.is_null()
+        || hb_unicode_script.is_null()
+        || hb_buffer_create.is_null()
+        || hb_buffer_destroy.is_null()
+        || hb_buffer_clear_contents.is_null()
+        || hb_buffer_add_utf8.is_null()
+        || hb_buffer_set_direction.is_null()
+        || hb_buffer_guess_segment_properties.is_null()
+        || hb_buffer_allocation_successful.is_null()
+        || hb_buffer_get_glyph_infos.is_null()
+        || hb_buffer_get_glyph_positions.is_null()
+        || hb_shape.is_null() {
+        return Option.None
+    }
+    Option.Some(FontApi {
+        ft_init_freetype: ft_init as c fn(CPtr<CPtr<CVoid>>): i32,
+        ft_done_freetype: ft_done as c fn(CPtr<CVoid>): i32,
+        ft_new_memory_face: ft_new_mem,
+        ft_done_face: ft_done_face as c fn(CPtr<CVoid>): i32,
+        ft_set_char_size: ft_set_size,
+        ft_load_glyph: ft_load as c fn(CPtr<CVoid>, u32, i32): i32,
+        ft_render_glyph: ft_render as c fn(CPtr<CVoid>, i32): i32,
+        hb_blob_create: hb_blob_create as c fn(CPtr<CChar>, u32, i32, CPtr<CVoid>, c fn(CPtr<CVoid>)): CPtr<CVoid>,
+        hb_blob_destroy: hb_blob_destroy as c fn(CPtr<CVoid>),
+        hb_face_create: hb_face_create as c fn(CPtr<CVoid>, u32): CPtr<CVoid>,
+        hb_ft_face_create_referenced: hb_ft_face_create_referenced as c fn(CPtr<CVoid>): CPtr<CVoid>,
+        hb_face_destroy: hb_face_destroy as c fn(CPtr<CVoid>),
+        hb_face_get_glyph_count: hb_face_get_glyph_count as c fn(CPtr<CVoid>): u32,
+        hb_font_create: hb_font_create as c fn(CPtr<CVoid>): CPtr<CVoid>,
+        hb_font_destroy: hb_font_destroy as c fn(CPtr<CVoid>),
+        hb_ot_font_set_funcs: hb_ot_font_set_funcs as c fn(CPtr<CVoid>),
+        hb_font_set_scale: hb_font_set_scale as c fn(CPtr<CVoid>, i32, i32),
+        hb_font_get_h_extents: hb_font_get_h_extents as c fn(CPtr<CVoid>, CPtr<Extents>): i32,
+        hb_font_get_nominal_glyph: hb_font_get_nominal_glyph as c fn(CPtr<CVoid>, u32, CPtr<u32>): i32,
+        hb_unicode_funcs_get_default: hb_unicode_funcs_get_default as c fn(): CPtr<CVoid>,
+        hb_unicode_script: hb_unicode_script as c fn(CPtr<CVoid>, u32): u32,
+        hb_buffer_create: hb_buffer_create as c fn(): CPtr<CVoid>,
+        hb_buffer_destroy: hb_buffer_destroy as c fn(CPtr<CVoid>),
+        hb_buffer_clear_contents: hb_buffer_clear_contents as c fn(CPtr<CVoid>),
+        hb_buffer_add_utf8: hb_buffer_add_utf8 as c fn(CPtr<CVoid>, CPtr<CChar>, i32, u32, i32),
+        hb_buffer_set_direction: hb_buffer_set_direction as c fn(CPtr<CVoid>, i32),
+        hb_buffer_guess_segment_properties: hb_buffer_guess_segment_properties as c fn(CPtr<CVoid>),
+        hb_buffer_allocation_successful: hb_buffer_allocation_successful as c fn(CPtr<CVoid>): i32,
+        hb_buffer_get_glyph_infos: hb_buffer_get_glyph_infos as c fn(CPtr<CVoid>, CPtr<u32>): CPtr<Info>,
+        hb_buffer_get_glyph_positions: hb_buffer_get_glyph_positions as c fn(CPtr<CVoid>, CPtr<u32>): CPtr<Position>,
+        hb_shape: hb_shape as c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>, u32),
+    })
+}
+
+priv unsafe fn read_face_header(ptr: CPtr<CVoid>): FaceHeader {
+    if os == Os.Windows {
+        let f = *(ptr as CPtr<FacePrefixWin>)
+        FaceHeader {
+            face_count: f.face_count as i64,
+            face_index: f.face_index as i64,
+            flags: f.flags as i64,
+            family: f.family,
+            style: f.style,
+            units: f.units,
+            underline: f.underline,
+            underline_thickness: f.underline_thickness,
+            slot: f.slot,
+        }
+    } else {
+        let f = *(ptr as CPtr<FacePrefixUnix>)
+        FaceHeader {
+            face_count: f.face_count as i64,
+            face_index: f.face_index as i64,
+            flags: f.flags as i64,
+            family: f.family,
+            style: f.style,
+            units: f.units,
+            underline: f.underline,
+            underline_thickness: f.underline_thickness,
+            slot: f.slot,
+        }
+    }
+}
+
+priv unsafe fn read_slot_header(ptr: CPtr<CVoid>): SlotHeader {
+    if os == Os.Windows {
+        let s = *(ptr as CPtr<SlotPrefixWin>)
+        SlotHeader { bitmap: s.bitmap, left: s.left, top: s.top }
+    } else {
+        let s = *(ptr as CPtr<SlotPrefixUnix>)
+        SlotHeader { bitmap: s.bitmap, left: s.left, top: s.top }
+    }
+}
+
+priv unsafe fn read_face_count(ptr: CPtr<CVoid>): i64 {
+    if os == Os.Windows {
+        (*(ptr as CPtr<i32>)) as i64
+    } else {
+        (*(ptr as CPtr<isize>)) as i64
+    }
+}
+
+priv unsafe fn call_new_memory_face(
+    api: &FontApi,
+    library: CPtr<CVoid>,
+    bytes: CPtr<u8>,
+    len: usize,
+    face_index: i64,
+    out: CPtr<CPtr<CVoid>>,
+): i32 {
+    if os == Os.Windows {
+        let f = api.ft_new_memory_face as c fn(CPtr<CVoid>, CPtr<u8>, i32, i32, CPtr<CPtr<CVoid>>): i32
+        f(library, bytes, len as i32, face_index as i32, out)
+    } else {
+        let f = api.ft_new_memory_face as c fn(CPtr<CVoid>, CPtr<u8>, isize, isize, CPtr<CPtr<CVoid>>): i32
+        f(library, bytes, len as isize, face_index as isize, out)
+    }
+}
+
+priv unsafe fn call_set_char_size(api: &FontApi, face: CPtr<CVoid>, scale: i32): i32 {
+    if os == Os.Windows {
+        let f = api.ft_set_char_size as c fn(CPtr<CVoid>, i32, i32, u32, u32): i32
+        f(face, 0, scale, 72, 72)
+    } else {
+        let f = api.ft_set_char_size as c fn(CPtr<CVoid>, isize, isize, u32, u32): i32
+        f(face, 0, scale as isize, 72, 72)
+    }
+}
+
+priv fn read_font_file(path: str): Option<List<u8>> {
+    let meta = match fs.metadata(path) {
+        Result.Ok(m) => m,
+        Result.Err(_) => return Option.None,
+    }
+    if meta.size == 0 || meta.size > MAX_FILE as u64 {
+        return Option.None
+    }
+    let bytes = match fs.read(path) {
+        Result.Ok(b) => b,
+        Result.Err(_) => return Option.None,
+    }
+    if bytes.is_empty() || bytes.len() > MAX_FILE {
+        return Option.None
+    }
+    Option.Some(bytes)
+}
+
+priv fn windows_directory(): Option<String> {
+    unsafe {
+        let mut wide: [u16; 260] = [0; 260]
+        let length = GetWindowsDirectoryW((&mut wide[0]) as CPtr<u16>, 260)
+        if length == 0 || length >= 260 {
+            return Option.None
+        }
+        let mut utf8: [i8; 1040] = [0; 1040]
+        let count = WideCharToMultiByte(
+            65001,
+            0,
+            (&wide[0]) as CPtr<u16>,
+            length as i32,
+            (&mut utf8[0]) as CPtr<CChar>,
+            1039,
+            CPtr.null(),
+            CPtr.null(),
+        )
+        if count <= 0 {
+            return Option.None
+        }
+        let mut bytes = List<u8>.new()
+        let mut i: i32 = 0
+        while i < count {
+            bytes.push(utf8[i as usize] as u8)
+            i += 1
+        }
+        match String.from_utf8(bytes) {
+            Result.Ok(text) => Option.Some(text),
+            Result.Err(_) => Option.None,
+        }
+    }
+}
+
+priv fn fontconfig_font(scalar: u32): Option<(List<u8>, i32)> {
+    let lib = match LoadedLib.load("libfontconfig.so.1") {
+        Option.Some(l) => l,
+        Option.None => return Option.None,
+    }
+    unsafe {
+        let config_create = lib.symbol("FcInitLoadConfigAndFonts") as c fn(): CPtr<CVoid>
+        let config_destroy = lib.symbol("FcConfigDestroy") as c fn(CPtr<CVoid>)
+        let parse = lib.symbol("FcNameParse") as c fn(CPtr<u8>): CPtr<CVoid>
+        let substitute = lib.symbol("FcConfigSubstitute") as c fn(CPtr<CVoid>, CPtr<CVoid>, i32): i32
+        let defaults = lib.symbol("FcDefaultSubstitute") as c fn(CPtr<CVoid>)
+        let fc_match = lib.symbol("FcFontMatch") as c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<i32>): CPtr<CVoid>
+        let get_string = lib.symbol("FcPatternGetString") as c fn(CPtr<CVoid>, CPtr<CChar>, i32, CPtr<CPtr<u8>>): i32
+        let get_number = lib.symbol("FcPatternGetInteger") as c fn(CPtr<CVoid>, CPtr<CChar>, i32, CPtr<i32>): i32
+        let destroy = lib.symbol("FcPatternDestroy") as c fn(CPtr<CVoid>)
+        if (config_create as CPtr<CVoid>).is_null()
+            || (config_destroy as CPtr<CVoid>).is_null()
+            || (parse as CPtr<CVoid>).is_null()
+            || (substitute as CPtr<CVoid>).is_null()
+            || (defaults as CPtr<CVoid>).is_null()
+            || (fc_match as CPtr<CVoid>).is_null()
+            || (get_string as CPtr<CVoid>).is_null()
+            || (get_number as CPtr<CVoid>).is_null()
+            || (destroy as CPtr<CVoid>).is_null() {
+            return Option.None
+        }
+        let mut out: Option<(List<u8>, i32)> = Option.None
+        let config = config_create()
+        let query = if scalar != 0 {
+            format("sans-serif:charset={scalar:x}:scalable=true")
+        } else {
+            String.from("sans-serif")
+        }
+        let mut query_bytes = query.as_bytes().to_list()
+        query_bytes.push(0)
+        let pattern = parse((&query_bytes[0]) as CPtr<u8>)
+        if !config.is_null() && !pattern.is_null() && substitute(config, pattern, 0) != 0 {
+            defaults(pattern)
+            let mut result: i32 = 0
+            let found = fc_match(config, pattern, &mut result as CPtr<i32>)
+            if !found.is_null() {
+                let file_key: [i8; 5] = [102, 105, 108, 101, 0]
+                let index_key: [i8; 6] = [105, 110, 100, 101, 120, 0]
+                let mut path_ptr: CPtr<u8> = CPtr.null()
+                if get_string(found, (&file_key[0]) as CPtr<CChar>, 0, &mut path_ptr as CPtr<CPtr<u8>>) == 0
+                    && !path_ptr.is_null() {
+                    let mut path_bytes = List<u8>.new()
+                    let mut offset: usize = 0
+                    while *(path_ptr + offset) != 0 {
+                        path_bytes.push(*(path_ptr + offset))
+                        offset += 1
+                    }
+                    if let Result.Ok(path_str) = String.from_utf8(path_bytes) {
+                        if let Option.Some(bytes) = read_font_file(path_str.as_str()) {
+                            let mut index: i32 = 0
+                            let _ = get_number(found, (&index_key[0]) as CPtr<CChar>, 0, &mut index as CPtr<i32>)
+                            out = Option.Some((bytes, index))
+                        }
+                    }
+                }
+                destroy(found)
+            }
+        }
+        if !pattern.is_null() {
+            destroy(pattern)
+        }
+        if !config.is_null() {
+            config_destroy(config)
+        }
+        out
+    }
+}
+
+priv fn try_system_paths_1(p0: str): Option<(List<u8>, i32)> {
+    match read_font_file(p0) {
+        Option.Some(bytes) => Option.Some((bytes, 0)),
+        Option.None => Option.None,
+    }
+}
+
+priv fn try_system_paths_2(p0: str, p1: str): Option<(List<u8>, i32)> {
+    if let Option.Some(bytes) = read_font_file(p0) {
+        return Option.Some((bytes, 0))
+    }
+    try_system_paths_1(p1)
+}
+
+priv fn try_system_paths_3(p0: str, p1: str, p2: str): Option<(List<u8>, i32)> {
+    if let Option.Some(bytes) = read_font_file(p0) {
+        return Option.Some((bytes, 0))
+    }
+    try_system_paths_2(p1, p2)
+}
+
+priv fn open_provider_override(variable: str): (bool, Option<LoadedLib>) {
+    // A nonempty override names one explicit provider. Never fall back when it cannot load.
+    match env.get_bytes(variable) {
+        Option.Some(raw) => {
+            if !raw.is_empty() {
+                let lib = match env.get(variable) {
+                    Option.Some(value) => LoadedLib.load(value.as_str()),
+                    Option.None => Option.None,
+                }
+                return (true, lib)
+            }
+        }
+        Option.None => {}
+    }
+    (false, Option.None)
+}
+
+priv fn open_provider_1(variable: str, n0: str): Option<LoadedLib> {
+    let (overridden, lib) = open_provider_override(variable)
+    if overridden {
+        return lib
+    }
+    LoadedLib.load(n0)
+}
+
+priv fn open_provider_2(variable: str, n0: str, n1: str): Option<LoadedLib> {
+    let (overridden, lib) = open_provider_override(variable)
+    if overridden {
+        return lib
+    }
+    if let Option.Some(loaded) = LoadedLib.load(n0) {
+        return Option.Some(loaded)
+    }
+    LoadedLib.load(n1)
+}
+
+priv fn open_provider_3(variable: str, n0: str, n1: str, n2: str): Option<LoadedLib> {
+    let (overridden, lib) = open_provider_override(variable)
+    if overridden {
+        return lib
+    }
+    if let Option.Some(loaded) = LoadedLib.load(n0) {
+        return Option.Some(loaded)
+    }
+    if let Option.Some(loaded) = LoadedLib.load(n1) {
+        return Option.Some(loaded)
+    }
+    LoadedLib.load(n2)
+}
+
+priv fn read_system_font(scalar: u32): Option<(List<u8>, i32)> {
+    if os == Os.Windows {
+        let dir = match windows_directory() {
+            Option.Some(d) => d,
+            Option.None => return Option.None,
+        }
+        let suffix = if scalar >= 0x0900 && scalar < 0x0E00 {
+            "\\Fonts\\Nirmala.ttf"
+        } else if scalar >= 0x0590 && scalar < 0x0900 {
+            "\\Fonts\\tahoma.ttf"
+        } else if scalar >= 0xAC00 && scalar <= 0xD7AF {
+            "\\Fonts\\malgun.ttf"
+        } else if scalar >= 0x3000 && scalar <= 0x9FFF {
+            "\\Fonts\\YuGothM.ttc"
+        } else if scalar >= 0x1F000 {
+            "\\Fonts\\seguiemj.ttf"
+        } else if scalar != 0 {
+            "\\Fonts\\seguisym.ttf"
+        } else {
+            "\\Fonts\\segoeui.ttf"
+        }
+        let full = format("{dir}{suffix}")
+        match read_font_file(full.as_str()) {
+            Option.Some(bytes) => Option.Some((bytes, 0)),
+            Option.None => Option.None,
+        }
+    } else if os == Os.MacOs {
+        if scalar >= 0x0900 && scalar < 0x0980 {
+            try_system_paths_2(
+                "/System/Library/Fonts/Supplemental/Devanagari Sangam MN.ttc",
+                "/System/Library/Fonts/Kohinoor.ttc",
+            )
+        } else if scalar >= 0x0600 && scalar < 0x0900 {
+            try_system_paths_1("/System/Library/Fonts/GeezaPro.ttc")
+        } else if scalar >= 0x3000 && scalar <= 0x9FFF {
+            try_system_paths_1("/System/Library/Fonts/PingFang.ttc")
+        } else {
+            try_system_paths_2(
+                "/System/Library/Fonts/Supplemental/Arial.ttf",
+                "/System/Library/Fonts/Helvetica.ttc",
+            )
+        }
+    } else {
+        if os == Os.Linux {
+            if let Option.Some(found) = fontconfig_font(scalar) {
+                return Option.Some(found)
+            }
+        }
+        if scalar >= 0x0900 && scalar < 0x0980 {
+            try_system_paths_1("/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf")
+        } else if scalar >= 0x0600 && scalar < 0x0900 {
+            try_system_paths_2(
+                "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            )
+        } else {
+            try_system_paths_3(
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                "/system/fonts/Roboto-Regular.ttf",
+            )
+        }
+    }
+}
+
+priv fn load_providers(): Option<(LoadedLib, LoadedLib, FontApi)> {
+    let hb = if os == Os.Windows {
+        open_provider_2("CARROT_HARFBUZZ_LIBRARY", "harfbuzz.dll", "libharfbuzz-0.dll")
+    } else if os == Os.MacOs {
+        open_provider_3(
+            "CARROT_HARFBUZZ_LIBRARY",
+            "libharfbuzz.0.dylib",
+            "/opt/homebrew/lib/libharfbuzz.0.dylib",
+            "/usr/local/lib/libharfbuzz.0.dylib",
+        )
+    } else {
+        open_provider_1("CARROT_HARFBUZZ_LIBRARY", "libharfbuzz.so.0")
+    }
+    let ft = if os == Os.Windows {
+        open_provider_2("CARROT_FREETYPE_LIBRARY", "freetype.dll", "libfreetype-6.dll")
+    } else if os == Os.MacOs {
+        open_provider_3(
+            "CARROT_FREETYPE_LIBRARY",
+            "libfreetype.6.dylib",
+            "/opt/homebrew/lib/libfreetype.6.dylib",
+            "/usr/local/lib/libfreetype.6.dylib",
+        )
+    } else {
+        open_provider_1("CARROT_FREETYPE_LIBRARY", "libfreetype.so.6")
+    }
+    let (hb_lib, ft_lib) = match (hb, ft) {
+        (Option.Some(h), Option.Some(f)) => (h, f),
+        _ => return Option.None,
+    }
+    let api = match unsafe { load_api(&hb_lib, &ft_lib) } {
+        Option.Some(a) => a,
+        Option.None => return Option.None,
+    }
+    Option.Some((hb_lib, ft_lib, api))
+}
+
+priv fn format_control(scalar: u32): bool {
+    scalar < 32
+        || (scalar >= 0x200B && scalar <= 0x200F)
+        || (scalar >= 0x202A && scalar <= 0x202E)
+        || (scalar >= 0x2060 && scalar <= 0x206F)
+        || (scalar >= 0xFE00 && scalar <= 0xFE0F)
+        || (scalar >= 0xE0100 && scalar <= 0xE01EF)
+}
+
+priv fn straight(channel: u32, alpha: u32): u8 {
+    if alpha == 0 {
+        0
+    } else if channel >= alpha {
+        255
+    } else {
+        ((channel * 255 + alpha / 2) / alpha) as u8
+    }
+}
+
+priv struct NativeFace {
+    hb: LoadedLib,
+    ft: LoadedLib,
+    api: FontApi,
+    library: CPtr<CVoid>,
+    face: CPtr<CVoid>,
+    font: CPtr<CVoid>,
+    buffer: CPtr<CVoid>,
+    bytes: List<u8>,
+    pixels: List<u8>,
+    scale: i32,
+    hinting: i32,
+    fallbacks: List<NativeFace>,
+    family_bytes: usize,
+    discover: bool,
+    missing: List<u32>,
+}
+
+NativeFace : Drop {
+    fn drop(&mut self) {
+        // Destroy fallbacks first, then HB/FT objects while `bytes`, `hb`, and `ft` stay alive.
+        self.fallbacks.clear()
+        unsafe {
+            if !self.buffer.is_null() {
+                (self.api.hb_buffer_destroy)(self.buffer)
+                self.buffer = CPtr.null()
+            }
+            if !self.font.is_null() {
+                (self.api.hb_font_destroy)(self.font)
+                self.font = CPtr.null()
+            }
+            if !self.face.is_null() {
+                let _ = (self.api.ft_done_face)(self.face)
+                self.face = CPtr.null()
+            }
+            if !self.library.is_null() {
+                let _ = (self.api.ft_done_freetype)(self.library)
+                self.library = CPtr.null()
+            }
+        }
+    }
+}
+
+NativeFace {
+    priv fn open(bytes: Option<[u8]>, scale: i32, scalar: u32, requested_index: u32): Result<NativeFace, i32> {
+        let from_bytes = bytes.is_some()
+        if requested_index > 65535 || (!from_bytes && requested_index != 0) {
+            return Result.Err(4)
+        }
+        let byte_len = match bytes {
+            Option.Some(slice) => slice.len(),
+            Option.None => 0,
+        }
+        if scale < 64 || scale > 512 * 64 || byte_len > MAX_FILE {
+            return Result.Err(1)
+        }
+        let (hb, ft, api) = match load_providers() {
+            Option.Some(loaded) => loaded,
+            Option.None => return Result.Err(1),
+        }
+        let mut owned_bytes = List<u8>.new()
+        let mut index: i32 = requested_index as i32
+        match bytes {
+            Option.Some(slice) => {
+                if slice.is_empty() {
+                    return Result.Err(2)
+                }
+                owned_bytes = slice.to_list()
+            }
+            Option.None => match read_system_font(scalar) {
+                Option.Some((data, found_index)) => {
+                    owned_bytes = data
+                    index = found_index
+                }
+                Option.None => return Result.Err(2),
+            }
+        }
+        let family_bytes = owned_bytes.len()
+        let mut native = NativeFace {
+            hb,
+            ft,
+            api,
+            library: unsafe { CPtr.null() },
+            face: unsafe { CPtr.null() },
+            font: unsafe { CPtr.null() },
+            buffer: unsafe { CPtr.null() },
+            bytes: owned_bytes,
+            pixels: List<u8>.new(),
+            scale,
+            hinting: 1,
+            fallbacks: List<NativeFace>.new(),
+            family_bytes,
+            discover: !from_bytes && scalar == 0,
+            missing: List<u32>.new(),
+        }
+        unsafe {
+            let mut library: CPtr<CVoid> = CPtr.null()
+            if (native.api.ft_init_freetype)(&mut library as CPtr<CPtr<CVoid>>) != 0 {
+                return Result.Err(2)
+            }
+            native.library = library
+            let bytes_ptr = (&native.bytes[0]) as CPtr<u8>
+            let mut face: CPtr<CVoid> = CPtr.null()
+            if call_new_memory_face(
+                &native.api,
+                native.library,
+                bytes_ptr,
+                native.bytes.len(),
+                index as i64,
+                &mut face as CPtr<CPtr<CVoid>>,
+            ) !=
+                0 {
+                let mut status: i32 = 2
+                if from_bytes && requested_index != 0 {
+                    let mut probe: CPtr<CVoid> = CPtr.null()
+                    if call_new_memory_face(
+                        &native.api,
+                        native.library,
+                        bytes_ptr,
+                        native.bytes.len(),
+                        -1,
+                        &mut probe as CPtr<CPtr<CVoid>>,
+                    ) ==
+                        0
+                        && !probe.is_null() {
+                        let count = read_face_count(probe)
+                        if count > 0 && requested_index as i64 >= count {
+                            status = 4
+                        }
+                        let _ = (native.api.ft_done_face)(probe)
+                    }
+                }
+                return Result.Err(status)
+            }
+            native.face = face
+            if from_bytes {
+                let count = read_face_count(native.face)
+                if count <= 0 || requested_index as i64 >= count {
+                    return Result.Err(4)
+                }
+            }
+            if call_set_char_size(&native.api, native.face, scale) != 0 {
+                return Result.Err(2)
+            }
+            let null_destroy = CPtr<CVoid>.null() as c fn(CPtr<CVoid>)
+            let blob = (native.api.hb_blob_create)(
+                bytes_ptr as CPtr<CChar>,
+                native.bytes.len() as u32,
+                HB_MEMORY_MODE_READONLY,
+                CPtr.null(),
+                null_destroy,
+            )
+            let mut hb_face = (native.api.hb_face_create)(blob, index as u32)
+            (native.api.hb_blob_destroy)(blob)
+            if (native.api.hb_face_get_glyph_count)(hb_face) == 0
+                && !(native.api.hb_ft_face_create_referenced as CPtr<CVoid>).is_null() {
+                (native.api.hb_face_destroy)(hb_face)
+                hb_face = (native.api.hb_ft_face_create_referenced)(native.face)
+            }
+            let glyphs = (native.api.hb_face_get_glyph_count)(hb_face)
+            let hb_font = (native.api.hb_font_create)(hb_face)
+            (native.api.hb_face_destroy)(hb_face)
+            if glyphs == 0 || hb_font.is_null() {
+                if !hb_font.is_null() {
+                    (native.api.hb_font_destroy)(hb_font)
+                }
+                return Result.Err(2)
+            }
+            native.font = hb_font
+            (native.api.hb_ot_font_set_funcs)(native.font)
+            (native.api.hb_font_set_scale)(native.font, scale, scale)
+            let buffer = (native.api.hb_buffer_create)()
+            if buffer.is_null() || (native.api.hb_buffer_allocation_successful)(buffer) == 0 {
+                if !buffer.is_null() {
+                    (native.api.hb_buffer_destroy)(buffer)
+                }
+                return Result.Err(2)
+            }
+            native.buffer = buffer
+        }
+        Result.Ok(native)
+    }
+
+    priv fn set_hinting(&mut self, mode: i32) {
+        if mode < 0 || mode > 2 {
+            return
+        }
+        self.hinting = mode
+        for i in 0..self.fallbacks.len() {
+            self.fallbacks[i].set_hinting(mode)
+        }
+    }
+
+    priv fn raster_flags(&self): i32 {
+        let mut flags = FT_LOAD_RENDER | FT_LOAD_NO_BITMAP
+        if self.hinting == 0 {
+            flags = flags | FT_LOAD_NO_HINTING
+        }
+        if self.hinting == 1 {
+            flags = flags | FT_LOAD_TARGET_LIGHT
+        }
+        flags
+    }
+
+    priv fn details(&self): [i32; 6] {
+        let mut out: [i32; 6] = [0; 6]
+        unsafe {
+            let header = read_face_header(self.face)
+            if header.face_count > 0 && header.face_count <= INT32_MAX_I64 {
+                out[0] = header.face_count as i32
+            }
+            out[1] = ((header.face_index as u32) & 65535) as i32
+            let mut ext = Extents { ascent: 0, descent: 0, line_gap: 0, reserved: [0; 9] }
+            if (self.api.hb_font_get_h_extents)(self.font, &mut ext as CPtr<Extents>) != 0 {
+                out[2] = ext.line_gap
+            }
+            if header.units != 0 {
+                out[3] = header.units as i32
+                out[4] = header.underline as i32
+                out[5] = header.underline_thickness as i32
+            }
+        }
+        out
+    }
+
+    priv fn design_metrics(&self): (u32, [i32; 4]) {
+        let mut out: [i32; 4] = [0; 4]
+        unsafe {
+            let getter = self.hb.symbol("hb_ot_metrics_get_position") as c fn(CPtr<CVoid>, i32, CPtr<i32>): i32
+            if (getter as CPtr<CVoid>).is_null() {
+                return (0, out)
+            }
+            let mut present: u32 = 0
+            let mut cap: i32 = 0
+            let mut x: i32 = 0
+            let mut top: i32 = 0
+            let mut thickness: i32 = 0
+            if getter(self.font, HB_OT_CAP_HEIGHT, &mut cap as CPtr<i32>) != 0 && cap > 0 {
+                out[0] = cap
+                present = present | DESIGN_CAP
+            }
+            if getter(self.font, HB_OT_X_HEIGHT, &mut x as CPtr<i32>) != 0 && x > 0 {
+                out[1] = x
+                present = present | DESIGN_X
+            }
+            if getter(self.font, HB_OT_STRIKEOUT_THICKNESS, &mut thickness as CPtr<i32>) != 0
+                && thickness > 0
+                && getter(self.font, HB_OT_STRIKEOUT_TOP, &mut top as CPtr<i32>) != 0 {
+                out[2] = top
+                out[3] = thickness
+                present = present | DESIGN_STRIKEOUT
+            }
+            (present, out)
+        }
+    }
+
+    priv fn name(&self, style: i32): String {
+        if style != 0 && style != 1 {
+            return String.new()
+        }
+        unsafe {
+            let header = read_face_header(self.face)
+            let ptr = if style != 0 { header.style } else { header.family }
+            if ptr.is_null() {
+                return String.new()
+            }
+            let mut out: [u8; 512] = [0; 512]
+            let mut count: usize = 0
+            while count < 511 && *(ptr + count) != 0 {
+                out[count] = *(ptr + count)
+                count += 1
+            }
+            String.from_utf8_lossy(out[0..count])
+        }
+    }
+
+    priv fn covers_self(&self, scalar: u32): bool {
+        unsafe {
+            let mut id: u32 = 0
+            (self.api.hb_font_get_nominal_glyph)(self.font, scalar, &mut id as CPtr<u32>) != 0 && id != 0
+        }
+    }
+
+    priv fn basic_latin(&self): bool {
+        let mut c: u32 = 32
+        while c <= 126 {
+            if !self.covers_self(c) {
+                return false
+            }
+            c += 1
+        }
+        true
+    }
+
+    priv fn metrics_self(&self): (i32, i32) {
+        unsafe {
+            let mut ext = Extents { ascent: 0, descent: 0, line_gap: 0, reserved: [0; 9] }
+            if (self.api.hb_font_get_h_extents)(self.font, &mut ext as CPtr<Extents>) != 0
+                && ext.ascent > 0
+                && ext.descent <= 0
+                && ext.descent != INT32_MIN_VAL {
+                (ext.ascent, -ext.descent)
+            } else {
+                (self.scale, self.scale / 4)
+            }
+        }
+    }
+
+    priv fn metrics_at(&self, slot: u32): (i32, i32) {
+        if slot == 0 {
+            self.metrics_self()
+        } else if (slot as usize) <= self.fallbacks.len() {
+            self.fallbacks[slot as usize - 1].metrics_self()
+        } else {
+            (0, 0)
+        }
+    }
+
+    priv fn add_candidate(&mut self, candidate: NativeFace): u32 {
+        let mut candidate = candidate
+        if self.fallbacks.len() == MAX_FALLBACKS || candidate.bytes.len() > MAX_FILE - self.family_bytes {
+            return 0
+        }
+        candidate.set_hinting(self.hinting)
+        self.family_bytes += candidate.bytes.len()
+        self.fallbacks.push(candidate)
+        self.fallbacks.len() as u32
+    }
+
+    priv fn add_index(&mut self, data: [u8], face_index: u32): i32 {
+        if face_index > 65535 {
+            return 4
+        }
+        if data.is_empty() {
+            return 2
+        }
+        if self.fallbacks.len() == MAX_FALLBACKS || data.len() > MAX_FILE - self.family_bytes {
+            return 3
+        }
+        let candidate = match NativeFace.open(Option.Some(data), self.scale, 0, face_index) {
+            Result.Ok(c) => c,
+            Result.Err(status) => return status,
+        }
+        if self.add_candidate(candidate) != 0 {
+            0
+        } else {
+            3
+        }
+    }
+
+    priv fn select_slot(&mut self, scalar: u32): u32 {
+        if self.covers_self(scalar) {
+            return 0
+        }
+        for i in 0..self.fallbacks.len() {
+            if self.fallbacks[i].covers_self(scalar) {
+                return (i + 1) as u32
+            }
+        }
+        if !self.discover
+            || self.fallbacks.len() == MAX_FALLBACKS
+            || self.missing.len() == MAX_DISCOVERIES
+            || format_control(scalar) {
+            return 0
+        }
+        for i in 0..self.missing.len() {
+            if self.missing[i] == scalar {
+                return 0
+            }
+        }
+        self.missing.push(scalar)
+        let candidate = match NativeFace.open(Option.None, self.scale, scalar, 0) {
+            Result.Ok(c) => c,
+            Result.Err(_) => return 0,
+        }
+        if !candidate.covers_self(scalar) {
+            return 0
+        }
+        self.add_candidate(candidate)
+    }
+
+    priv fn has_glyph(&mut self, scalar: u32): bool {
+        self.covers_self(scalar) || self.select_slot(scalar) != 0
+    }
+
+    priv fn item(&mut self, scalar: u32, previous: u32): u64 {
+        let mut script = unsafe { (self.api.hb_unicode_script)((self.api.hb_unicode_funcs_get_default)(), scalar) }
+        if script == HB_SCRIPT_COMMON || script == HB_SCRIPT_INHERITED || script == HB_SCRIPT_UNKNOWN {
+            script = 0
+        }
+        if script == 0
+            && previous != 0
+            && (previous as usize) <= self.fallbacks.len()
+            && self.fallbacks[previous as usize - 1].covers_self(scalar) {
+            return previous as u64
+        }
+        ((script as u64) << 32) | (self.select_slot(scalar) as u64)
+    }
+
+    priv fn shape_self(&mut self, data: [u8], rtl: bool): Option<Shape> {
+        if data.is_empty() || data.len() > 2147483647 {
+            return Option.None
+        }
+        unsafe {
+            let api = self.api
+            (api.hb_buffer_clear_contents)(self.buffer)
+            (api.hb_buffer_add_utf8)(
+                self.buffer,
+                (&data[0]) as CPtr<CChar>,
+                data.len() as i32,
+                0,
+                data.len() as i32,
+            )
+            (api.hb_buffer_set_direction)(self.buffer, if rtl { HB_DIRECTION_RTL } else { HB_DIRECTION_LTR })
+            (api.hb_buffer_guess_segment_properties)(self.buffer)
+            (api.hb_shape)(self.font, self.buffer, CPtr.null(), 0)
+            if (api.hb_buffer_allocation_successful)(self.buffer) == 0 {
+                return Option.None
+            }
+            let mut n: u32 = 0
+            let mut m: u32 = 0
+            let info = (api.hb_buffer_get_glyph_infos)(self.buffer, &mut n as CPtr<u32>)
+            let positions = (api.hb_buffer_get_glyph_positions)(self.buffer, &mut m as CPtr<u32>)
+            if n != m || (n != 0 && (info.is_null() || positions.is_null())) {
+                return Option.None
+            }
+            let mut width: i64 = 0
+            let mut i: usize = 0
+            while i < n as usize {
+                width += (*(positions + i)).dx as i64
+                i += 1
+            }
+            Option.Some(Shape { info, positions, count: n as usize, width })
+        }
+    }
+
+    priv fn shape_at(&mut self, slot: u32, data: [u8], rtl: bool): Option<Shape> {
+        if slot == 0 {
+            self.shape_self(data, rtl)
+        } else if (slot as usize) <= self.fallbacks.len() {
+            self.fallbacks[slot as usize - 1].shape_self(data, rtl)
+        } else {
+            Option.None
+        }
+    }
+
+    priv fn shapes_cluster_self(&mut self, data: [u8], rtl: bool): bool {
+        let shaped = match self.shape_self(data, rtl) {
+            Option.Some(s) => s,
+            Option.None => return false,
+        }
+        if shaped.count == 0 {
+            return false
+        }
+        unsafe {
+            let mut i: usize = 0
+            while i < shaped.count {
+                if (*(shaped.info + i)).id == 0 {
+                    return false
+                }
+                i += 1
+            }
+        }
+        true
+    }
+
+    priv fn covers_at(&self, slot: u32, scalar: u32): bool {
+        if slot == 0 {
+            self.covers_self(scalar)
+        } else if (slot as usize) <= self.fallbacks.len() {
+            self.fallbacks[slot as usize - 1].covers_self(scalar)
+        } else {
+            false
+        }
+    }
+
+    priv fn shapes_cluster_at(&mut self, slot: u32, data: [u8], rtl: bool): bool {
+        if slot == 0 {
+            self.shapes_cluster_self(data, rtl)
+        } else if (slot as usize) <= self.fallbacks.len() {
+            self.fallbacks[slot as usize - 1].shapes_cluster_self(data, rtl)
+        } else {
+            false
+        }
+    }
+
+    priv fn mark(&mut self, preferred: u32, scalar: u32, data: [u8], rtl: bool): u32 {
+        if (preferred as usize) > self.fallbacks.len() {
+            return preferred
+        }
+        if self.fallbacks.is_empty() && !self.discover {
+            return preferred
+        }
+        if format_control(scalar) || self.covers_at(preferred, scalar) {
+            return 0xFFFFFFFF
+        }
+        if self.shapes_cluster_at(preferred, data, rtl) {
+            return preferred
+        }
+        let mut slot: u32 = 0
+        while (slot as usize) <= self.fallbacks.len() {
+            if slot != preferred && self.shapes_cluster_at(slot, data, rtl) {
+                return slot
+            }
+            slot += 1
+        }
+        let count = self.fallbacks.len()
+        if self.discover {
+            let _ = self.select_slot(scalar)
+        }
+        if self.fallbacks.len() > count && self.fallbacks[count].shapes_cluster_self(data, rtl) {
+            return self.fallbacks.len() as u32
+        }
+        preferred
+    }
+
+    priv fn bitmap_self(&mut self, glyph_id: u32): Option<(usize, usize, i32, i32, List<u8>)> {
+        unsafe {
+            let flags = self.raster_flags()
+            if (self.api.ft_load_glyph)(self.face, glyph_id, flags) != 0 {
+                return Option.None
+            }
+            let face_header = read_face_header(self.face)
+            if face_header.slot.is_null() {
+                return Option.None
+            }
+            let slot_header = read_slot_header(face_header.slot)
+            let b = slot_header.bitmap
+            if b.pixel_mode != 2
+                || b.num_grays != 256
+                || b.buffer.is_null()
+                || b.width == 0
+                || b.rows == 0
+                || b.width > MAX_EDGE
+                || b.rows > MAX_EDGE
+                || b.pitch < b.width as i32 {
+                return Option.None
+            }
+            let width = b.width as usize
+            let rows = b.rows as usize
+            let pitch = b.pitch as usize
+            let size = width * rows
+            let mut coverage = List<u8>.new()
+            coverage.reserve(size)
+            let mut y: usize = 0
+            while y < rows {
+                let row_ptr = b.buffer + (y * pitch)
+                let slice = __slice_raw(row_ptr, width)
+                for byte in slice {
+                    coverage.push(byte)
+                }
+                y += 1
+            }
+            Option.Some((width, rows, slot_header.left, slot_header.top, coverage))
+        }
+    }
+
+    priv fn bitmap(&mut self, id: u32): Option<(usize, usize, i32, i32, List<u8>)> {
+        let slot = id >> 24
+        let glyph_id = id & 0x00FFFFFF
+        if slot == 0 {
+            self.bitmap_self(glyph_id)
+        } else if (slot as usize) <= self.fallbacks.len() {
+            self.fallbacks[slot as usize - 1].bitmap_self(glyph_id)
+        } else {
+            Option.None
+        }
+    }
+
+    priv fn color_self(&mut self, glyph_id: u32, limit: usize): Option<(usize, usize, i32, i32, List<u8>)> {
+        unsafe {
+            let mut face_header = read_face_header(self.face)
+            if (face_header.flags & FT_FACE_FLAG_COLOR) == 0 {
+                return Option.None
+            }
+            // Keep hinting and render mode separate: COLR blending requires NORMAL rendering.
+            let flags = FT_LOAD_COLOR | (self.raster_flags() & (-5))
+            if (self.api.ft_load_glyph)(self.face, glyph_id, flags) != 0 {
+                return Option.None
+            }
+            face_header = read_face_header(self.face)
+            if face_header.slot.is_null() || (self.api.ft_render_glyph)(face_header.slot, 0) != 0 {
+                return Option.None
+            }
+            let slot_header = read_slot_header(face_header.slot)
+            let b = slot_header.bitmap
+            if b.pixel_mode != 7
+                || b.buffer.is_null()
+                || b.width == 0
+                || b.rows == 0
+                || b.width > MAX_COLOR_EDGE
+                || b.rows > MAX_COLOR_EDGE
+                || b.pitch < (4 * b.width) as i32 {
+                return Option.None
+            }
+            let width = b.width as usize
+            let rows = b.rows as usize
+            let pitch = b.pitch as usize
+            let size = width * rows * 4
+            if size > limit {
+                return Option.None
+            }
+            let mut rgba = List<u8>.new()
+            rgba.reserve(size)
+            let mut y: usize = 0
+            while y < rows {
+                let row_ptr = b.buffer + (y * pitch)
+                let mut x: usize = 0
+                while x < width {
+                    let p = row_ptr + (x * 4)
+                    let blue = (*p) as u32
+                    let green = (*(p + 1)) as u32
+                    let red = (*(p + 2)) as u32
+                    let alpha = (*(p + 3)) as u32
+                    rgba.push(straight(red, alpha))
+                    rgba.push(straight(green, alpha))
+                    rgba.push(straight(blue, alpha))
+                    rgba.push(alpha as u8)
+                    x += 1
+                }
+                y += 1
+            }
+            Option.Some((width, rows, slot_header.left, slot_header.top, rgba))
+        }
+    }
+
+    priv fn color(&mut self, id: u32, limit: usize): Option<(usize, usize, i32, i32, List<u8>)> {
+        if limit < 4 {
+            return Option.None
+        }
+        let slot = id >> 24
+        let glyph_id = id & 0x00FFFFFF
+        if slot == 0 {
+            self.color_self(glyph_id, limit)
+        } else if (slot as usize) <= self.fallbacks.len() {
+            self.fallbacks[slot as usize - 1].color_self(glyph_id, limit)
+        } else {
+            Option.None
+        }
+    }
+}
+
+test "native bridge helpers validate boundaries and unpremultiply BGRA" {
+    assert(format_control(0))?
+    assert(format_control(0x200D))?
+    assert(format_control(0xFE0F))?
+    assert(!format_control('A' as u32))?
+    assert_eq(straight(0, 0), 0)?
+    assert_eq(straight(200, 100), 255)?
+    assert_eq(straight(128, 128), 255)?
+    assert_eq(straight(64, 128), 128)?
+    assert(LoadedLib.load("").is_none())?
+    assert(LoadedLib.load("carrot\0bad").is_none())?
+    assert(LoadedLib.load("carrot_missing_font_provider_1769.dll").is_none())?
+    match NativeFace.open(Option.None, 24 * 64, 0, 1) {
+        Result.Err(code) => assert_eq(code, 4)?,
+        Result.Ok(_) => panic("system open must reject nonzero face index"),
+    }
+    match NativeFace.open(Option.Some("".as_bytes()), 24 * 64, 0, 65536) {
+        Result.Err(code) => assert_eq(code, 4)?,
+        Result.Ok(_) => panic("open must reject named-instance bits"),
+    }
+    match NativeFace.open(Option.Some("".as_bytes()), 0, 0, 0) {
+        Result.Err(code) => assert_eq(code, 1)?,
+        Result.Ok(_) => panic("open must reject zero scale"),
+    }
+    match NativeFace.open(Option.Some("".as_bytes()), 513 * 64, 0, 0) {
+        Result.Err(code) => assert_eq(code, 1)?,
+        Result.Ok(_) => panic("open must reject oversized scale"),
+    }
+}

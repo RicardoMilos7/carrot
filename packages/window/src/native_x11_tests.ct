@@ -1,0 +1,194 @@
+//! Pure Carrot ports of the checked codec/pixel/scale behavior in the former
+//! X11 C fixture (`native_transport.c`). No X server is opened.
+
+priv use native_common.{cw_free_ptr, cw_zalloc}
+priv use native_x11.{CwxImage, cwx_fill, cwx_font_cursor, cwx_resource_scale, cwx_settings_scale}
+
+priv fn setting_u32(out: CPtr<u8>, at: usize, value: u32, order: i32) {
+    unsafe {
+        let mut i: usize = 0
+        while i < 4 {
+            if order != 0 {
+                *(out + at + i) = ((value >> (24 - i as u32 * 8)) & 0xff) as u8
+            } else {
+                *(out + at + i) = ((value >> (i as u32 * 8)) & 0xff) as u8
+            }
+            i += 1
+        }
+    }
+}
+
+priv fn setting_int(out: CPtr<u8>, start: usize, name: str, value: i32, order: i32): usize {
+    let bytes = name.as_bytes()
+    unsafe {
+        *(out + start) = 0
+        *(out + start + 1) = 0
+        if order != 0 {
+            *(out + start + 2) = ((bytes.len() >> 8) & 0xff) as u8
+            *(out + start + 3) = (bytes.len() & 0xff) as u8
+        } else {
+            *(out + start + 2) = (bytes.len() & 0xff) as u8
+            *(out + start + 3) = ((bytes.len() >> 8) & 0xff) as u8
+        }
+        let mut i: usize = 0
+        while i < bytes.len() {
+            *(out + start + 4 + i) = bytes[i]
+            i += 1
+        }
+        let mut at = (start + 4 + bytes.len() + 3) & (!3 as usize)
+        setting_u32(out, at, 1, order)
+        setting_u32(out, at + 4, value as u32, order)
+        at += 8
+        at
+    }
+}
+
+test "native x11 settings and resource scale codecs match the C checks" {
+    unsafe {
+        let mut bytes: [u8; 256] = [0; 256]
+        let mut scale: f64 = 0.0
+        let mut order: i32 = 0
+        while order < 2 {
+            let mut i: usize = 0
+            while i < 256 {
+                bytes[i] = 0
+                i += 1
+            }
+            bytes[0] = order as u8
+            setting_u32((&mut bytes[0]) as CPtr<u8>, 8, 2, order)
+            let mut length = setting_int((&mut bytes[0]) as CPtr<u8>, 12, "Xft/DPI", 144 * 1024, order)
+            length = setting_int((&mut bytes[0]) as CPtr<u8>, length, "Gdk/WindowScalingFactor", 2, order)
+            assert_eq(
+                unsafe { cwx_settings_scale((&mut bytes[0]) as CPtr<u8>, length, &mut scale as CPtr<f64>) },
+                1,
+            )?
+            assert_eq(scale, 2.0)?
+            let mut n: usize = 0
+            while n < length {
+                assert_eq(
+                    unsafe { cwx_settings_scale((&mut bytes[0]) as CPtr<u8>, n, &mut scale as CPtr<f64>) },
+                    -1,
+                )?
+                n += 1
+            }
+            let mut i: usize = 0
+            while i < 256 {
+                bytes[i] = 0
+                i += 1
+            }
+            bytes[0] = order as u8
+            setting_u32((&mut bytes[0]) as CPtr<u8>, 8, 1, order)
+            let length = setting_int((&mut bytes[0]) as CPtr<u8>, 12, "Xft/DPI", 144 * 1024, order)
+            assert_eq(
+                unsafe { cwx_settings_scale((&mut bytes[0]) as CPtr<u8>, length, &mut scale as CPtr<f64>) },
+                1,
+            )?
+            assert_eq(scale, 1.5)?
+            order += 1
+        }
+        let mut i: usize = 0
+        while i < 256 {
+            bytes[i] = 0
+            i += 1
+        }
+        setting_u32((&mut bytes[0]) as CPtr<u8>, 8, 2, 0)
+        let mut length = setting_int((&mut bytes[0]) as CPtr<u8>, 12, "Gdk/WindowScalingFactor", 2, 0)
+        length = setting_int((&mut bytes[0]) as CPtr<u8>, length, "Gdk/WindowScalingFactor", 3, 0)
+        assert_eq(
+            unsafe { cwx_settings_scale((&mut bytes[0]) as CPtr<u8>, length, &mut scale as CPtr<f64>) },
+            -1,
+        )?
+        bytes[0] = 2
+        assert_eq(
+            unsafe { cwx_settings_scale((&mut bytes[0]) as CPtr<u8>, length, &mut scale as CPtr<f64>) },
+            -1,
+        )?
+        let mut i: usize = 0
+        while i < 256 {
+            bytes[i] = 0
+            i += 1
+        }
+        setting_u32((&mut bytes[0]) as CPtr<u8>, 8, 1, 0)
+        let length = setting_int((&mut bytes[0]) as CPtr<u8>, 12, "/invalid", 2, 0)
+        assert_eq(
+            unsafe { cwx_settings_scale((&mut bytes[0]) as CPtr<u8>, length, &mut scale as CPtr<f64>) },
+            -1,
+        )?
+
+        let resource = "! comment\nXft.dpi:\t144.0\nOther: 42\n"
+        let resource_bytes = resource.as_bytes()
+        assert_eq(cwx_resource_scale((&resource_bytes[0]) as CPtr<u8>, resource.len()), 1.5)?
+        for text in ["Xft.dpi: nan\n", "Xft.dpi: -96\n", "Xft.dpi: 144 extra\n"] {
+            let text_bytes = text.as_bytes()
+            assert_eq(cwx_resource_scale((&text_bytes[0]) as CPtr<u8>, text.len()), 0.0)?
+        }
+        let duplicate = "Xft.dpi: 96\nXft.dpi: 144\n"
+        let duplicate_bytes = duplicate.as_bytes()
+        assert_eq(cwx_resource_scale((&duplicate_bytes[0]) as CPtr<u8>, duplicate.len()), 1.5)?
+        assert_eq(cwx_font_cursor(2), 152)?
+        assert_eq(cwx_font_cursor(21), 0)?
+    }
+}
+
+test "native x11 software image conversion supports 16 24 and 32 bit orders" {
+    unsafe {
+        let rgba: [u8; 8] = [255, 0, 0, 255, 0, 255, 0, 128]
+        let mut data: [u8; 12] = [0xaa; 12]
+        let image = unsafe { cw_zalloc(1, CwxImage.size()) as CPtr<CwxImage> }
+        assert(unsafe { !image.is_null() })?
+        unsafe {
+            (*image).width = 2
+            (*image).height = 1
+            (*image).data = (&mut data[0]) as CPtr<CChar>
+            (*image).bytes_per_line = 12
+            (*image).bits_per_pixel = 32
+            (*image).red_mask = 0xff0000
+            (*image).green_mask = 0x00ff00
+            (*image).blue_mask = 0x0000ff
+            let width = (*image).width
+            let height = (*image).height
+            assert_eq(cwx_fill(image, (&rgba[0]) as CPtr<u8>, width, height, rgba.len()), 1)?
+            assert_eq(data[0], 0)?
+            assert_eq(data[1], 0)?
+            assert_eq(data[2], 255)?
+            assert_eq(data[3], 0)?
+            assert_eq(data[4], 0)?
+            assert_eq(data[5], 128)?
+            assert_eq(data[6], 0)?
+            assert_eq(data[7], 0)?
+            assert_eq(data[8], 0xaa)?
+            (*image).byte_order = 1
+            assert_eq(cwx_fill(image, (&rgba[0]) as CPtr<u8>, width, height, rgba.len()), 1)?
+            assert_eq(data[0], 0)?
+            assert_eq(data[1], 255)?
+            assert_eq(data[2], 0)?
+            (*image).bits_per_pixel = 16
+            (*image).bytes_per_line = 4
+            (*image).red_mask = 0xF800
+            (*image).green_mask = 0x07E0
+            (*image).blue_mask = 0x001F
+            assert_eq(cwx_fill(image, (&rgba[0]) as CPtr<u8>, width, height, rgba.len()), 1)?
+            assert_eq(data[0], 0xF8)?
+            assert_eq(data[1], 0)?
+            (*image).bits_per_pixel = 24
+            (*image).bytes_per_line = 6
+            (*image).red_mask = 0xFF0000
+            (*image).green_mask = 0x00FF00
+            (*image).blue_mask = 0x0000FF
+            assert_eq(cwx_fill(image, (&rgba[0]) as CPtr<u8>, width, height, rgba.len()), 1)?
+            assert_eq(data[0], 255)?
+            assert_eq(data[1], 0)?
+            assert_eq(data[2], 0)?
+            (*image).bytes_per_line = 5
+            assert_eq(cwx_fill(image, (&rgba[0]) as CPtr<u8>, width, height, rgba.len()), 0)?
+            (*image).bytes_per_line = 6
+            (*image).blue_mask = (*image).red_mask
+            assert_eq(cwx_fill(image, (&rgba[0]) as CPtr<u8>, width, height, rgba.len()), 0)?
+            (*image).blue_mask = 0x0000FF
+            (*image).red_mask = 0xF10000
+            assert_eq(cwx_fill(image, (&rgba[0]) as CPtr<u8>, width, height, rgba.len()), 0)?
+            assert_eq(cwx_fill(image, (&rgba[0]) as CPtr<u8>, width, height, 7), 0)?
+            cw_free_ptr(image as CPtr<u8>)
+        }
+    }
+}

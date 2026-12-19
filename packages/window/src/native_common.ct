@@ -1,0 +1,946 @@
+//! Shared native transport records, constants, model helpers, and process/thread
+//! support. This is the pure Carrot port of `window_host.h`, `window_model.h`,
+//! `window_state.h`, and the shared helpers of `carrot_window.c`.
+
+priv use std.cstring.CString
+priv use std.target.{Os, os}
+
+// Backend event kinds (`CwEvent.kind`).
+const CW_CLOSE: i32 = 1
+const CW_DESTROYED: i32 = 2
+const CW_RESIZED: i32 = 3
+const CW_MOVED: i32 = 4
+const CW_FOCUS: i32 = 5
+const CW_REDRAW: i32 = 6
+const CW_KEY: i32 = 7
+const CW_MOTION: i32 = 8
+const CW_ENTER: i32 = 9
+const CW_LEAVE: i32 = 10
+const CW_BUTTON: i32 = 11
+const CW_WHEEL: i32 = 12
+const CW_TEXT: i32 = 13
+const CW_PREEDIT: i32 = 14
+const CW_SCALE: i32 = 15
+const CW_DROP_BEGIN: i32 = 16
+const CW_DROP_FILE: i32 = 17
+const CW_DROP_END: i32 = 18
+const CW_DIALOG: i32 = 19
+const CW_IME_COMMIT: i32 = 20
+const CW_TOUCH: i32 = 21
+const CW_GAMEPAD: i32 = 22
+const CW_RELATIVE_MOTION: i32 = 23
+const CW_DRAG_ENTER: i32 = 24
+const CW_DRAG_MOVE: i32 = 25
+const CW_DRAG_LEAVE: i32 = 26
+const CW_THEME: i32 = 27
+const CW_TRAY_COMMAND: i32 = 28
+
+const CW_INITIAL_FULLSCREEN: u32 = 64
+
+// Capability bits.
+const CW_CAP_LIFECYCLE: u32 = 1
+const CW_CAP_HANDLES: u32 = 2
+const CW_CAP_SOFTWARE: u32 = 4
+const CW_CAP_POINTER: u32 = 8
+const CW_CAP_KEYBOARD: u32 = 16
+const CW_CAP_TEXT: u32 = 32
+const CW_CAP_PREEDIT: u32 = 64
+const CW_CAP_HIDPI: u32 = 128
+const CW_CAP_CLIPBOARD: u32 = 256
+const CW_CAP_DIALOGS: u32 = 512
+const CW_CAP_DROP: u32 = 1024
+const CW_CAP_CURSOR: u32 = 2048
+const CW_CAP_MANAGE: u32 = 4096
+const CW_CAP_TOUCH: u32 = 8192
+const CW_CAP_GAMEPAD: u32 = 16384
+const CW_CAP_TRAY: u32 = 32768
+const CW_CAP_IMAGE: u32 = 65536
+const CW_CAP_MESSAGE: u32 = 131072
+const CW_CAP_DRAG: u32 = 262144
+const CW_CAP_THEME: u32 = 524288
+const CW_CAP_HIT_REGIONS: u32 = 1048576
+
+const CW_SUBMITTED: i32 = 1
+const CW_DEFERRED: i32 = 2
+const CW_RUMBLE_MAX_MS: u32 = 2000
+
+const CW_MANAGE_MINIMIZE: i32 = 7
+const CW_MANAGE_MIN_SIZE: i32 = 8
+const CW_MANAGE_MAX_SIZE: i32 = 9
+const CW_MANAGE_RESTORE: i32 = 10
+const CW_MANAGE_DECORATIONS: i32 = 11
+
+const CW_GEOM_POSITION: i32 = 1
+const CW_GEOM_MINIMIZED: i32 = 2
+const CW_GEOM_MAXIMIZED: i32 = 4
+const CW_GEOM_FULLSCREEN: i32 = 8
+const CW_GEOM_TOPMOST: i32 = 16
+const CW_GEOM_DECORATED: i32 = 32
+
+const CW_WORK_AREA_UNSUPPORTED: i32 = -2
+const CW_WORK_AREA_ERROR: i32 = -1
+const CW_WORK_AREA_NONE: i32 = 0
+const CW_WORK_AREA_FOUND: i32 = 1
+const CW_WORK_AREA_COORDS: usize = 4
+
+const CW_HIT_CLIENT: i32 = 0
+const CW_HIT_MOVE: i32 = 1
+const CW_HIT_RESIZE_NW: i32 = 2
+const CW_HIT_RESIZE_N: i32 = 3
+const CW_HIT_RESIZE_NE: i32 = 4
+const CW_HIT_RESIZE_E: i32 = 5
+const CW_HIT_RESIZE_SE: i32 = 6
+const CW_HIT_RESIZE_S: i32 = 7
+const CW_HIT_RESIZE_SW: i32 = 8
+const CW_HIT_RESIZE_W: i32 = 9
+const CW_HIT_LIMIT: usize = 16
+
+const CW_TRAY_ITEM_LIMIT: usize = 256
+const CW_TRAY_LABEL_BYTES: usize = 1024
+const CW_TRAY_TIP_BYTES: usize = 4096
+const CW_TRAY_ICON_LIMIT: i32 = 1024
+
+const CW_TRAY_SHOW: i32 = 1
+const CW_TRAY_ICON: i32 = 2
+const CW_TRAY_TOOLTIP: i32 = 3
+const CW_TRAY_MENU: i32 = 4
+const CW_TRAY_HIDE: i32 = 5
+
+const CW_IMAGE_PNG_BYTES: usize = 67108864
+const CW_IMAGE_PIXEL_BYTES: usize = 268435456
+const CW_IMAGE_PNG: i32 = 1
+const CW_IMAGE_RGBA: i32 = 2
+
+const CW_MESSAGE_INFO: i32 = 0
+const CW_MESSAGE_WARNING: i32 = 1
+const CW_MESSAGE_ERROR: i32 = 2
+const CW_MESSAGE_BYTES: usize = 65536
+
+struct CwConfig : C, Copy {
+    token: u64,
+    title: CPtr<CChar>,
+    width: i32,
+    height: i32,
+    min_width: i32,
+    min_height: i32,
+    max_width: i32,
+    max_height: i32,
+    x: i32,
+    y: i32,
+    flags: u32,
+}
+
+struct CwMetrics : C, Copy {
+    width: i32,
+    height: i32,
+    x: i32,
+    y: i32,
+    scale: f64,
+    visible: i32,
+    maximized: i32,
+}
+
+struct CwEvent : C, Copy {
+    window: u64,
+    kind: i32,
+    a: i32,
+    b: i32,
+    modifiers: u32,
+    code: u32,
+    scan: u32,
+    x: f64,
+    y: f64,
+    length: usize,
+    text: [CChar; 1024],
+}
+
+struct CwHitMap : C, Copy {
+    count: usize,
+    regions: [[i32; 5]; 16],
+}
+
+struct CwDrag : C, Copy {
+    active: i32,
+    entered: i32,
+    moved: i32,
+    left: i32,
+    x: f64,
+    y: f64,
+}
+
+struct CwTrayItem : C, Copy {
+    id: u32,
+    command: u32,
+    enabled: i32,
+    checked: i32,
+    label: CPtr<CChar>,
+    serial: u32,
+}
+
+struct CwTray : C, Copy {
+    width: i32,
+    height: i32,
+    rgba: CPtr<u8>,
+    tooltip: CPtr<CChar>,
+    count: usize,
+    serials: u32,
+    items: [CwTrayItem; 256],
+}
+
+struct CwImage : C, Copy {
+    format: i32,
+    width: i32,
+    height: i32,
+    bytes: CPtr<u8>,
+    length: usize,
+}
+
+struct CwThread : C {
+    marker: u8,
+    message: [CChar; 512],
+    loops: CPtr<CVoid>,
+    loop_count: usize,
+}
+
+c {
+    fn malloc(size: usize): CPtr<u8>
+    fn calloc(count: usize, size: usize): CPtr<u8>
+    fn realloc(ptr: CPtr<u8>, size: usize): CPtr<u8>
+    fn free(ptr: CPtr<u8>)
+    fn memcpy(dst: CPtr<u8>, src: CPtr<u8>, n: usize): CPtr<u8>
+    fn memmove(dst: CPtr<u8>, src: CPtr<u8>, n: usize): CPtr<u8>
+    fn memset(dst: CPtr<u8>, value: i32, n: usize): CPtr<u8>
+    fn memcmp(a: CPtr<u8>, b: CPtr<u8>, n: usize): i32
+    fn strlen(s: CPtr<CChar>): usize
+    fn memchr(s: CPtr<u8>, value: i32, n: usize): CPtr<u8>
+    fn strcmp(a: CPtr<CChar>, b: CPtr<CChar>): i32
+    fn strncmp(a: CPtr<CChar>, b: CPtr<CChar>, n: usize): i32
+    fn strchr(s: CPtr<CChar>, c: i32): CPtr<CChar>
+    fn strrchr(s: CPtr<CChar>, c: i32): CPtr<CChar>
+    fn strstr(haystack: CPtr<CChar>, needle: CPtr<CChar>): CPtr<CChar>
+    fn getenv(name: CPtr<CChar>): CPtr<CChar>
+    fn setlocale(category: i32, locale: CPtr<CChar>): CPtr<CChar>
+    fn getpid(): i32
+    fn dlopen(filename: CPtr<u8>, flags: i32): CPtr<u8>
+    fn dlsym(handle: CPtr<u8>, name: CPtr<u8>): CPtr<u8>
+    fn dlclose(handle: CPtr<u8>): i32
+    fn TlsAlloc(): u32
+    fn TlsGetValue(index: u32): CPtr<CVoid>
+    fn TlsSetValue(index: u32, value: CPtr<CVoid>): i32
+    fn pthread_key_create(key: CPtr<usize>, destructor: c fn(CPtr<CVoid>)): i32
+    fn pthread_getspecific(key: usize): CPtr<CVoid>
+    fn pthread_setspecific(key: usize, value: CPtr<CVoid>): i32
+}
+
+static EMPTY_ERROR: [CChar; 1] = [0]
+
+static mut CW_TLS_KEY: usize = 0
+static mut CW_TLS_READY: bool = false
+static mut CW_NEXT_TOKEN: u64 = 1
+static mut CW_GIO_LIBRARY: usize = 0
+static mut CW_GIO_TRIED: bool = false
+
+priv unsafe fn cw_alloc(size: usize): CPtr<u8> {
+    malloc(size)
+}
+
+priv unsafe fn cw_zalloc(count: usize, size: usize): CPtr<u8> {
+    calloc(count, size)
+}
+
+priv unsafe fn cw_realloc(ptr: CPtr<u8>, size: usize): CPtr<u8> {
+    realloc(ptr, size)
+}
+
+priv unsafe fn cw_free_ptr(ptr: CPtr<u8>) {
+    if !ptr.is_null() {
+        free(ptr)
+    }
+}
+
+priv unsafe fn cw_memcpy(dst: CPtr<u8>, src: CPtr<u8>, n: usize) {
+    if n > 0 {
+        let _ = memcpy(dst, src, n)
+    }
+}
+
+priv unsafe fn cw_memmove(dst: CPtr<u8>, src: CPtr<u8>, n: usize) {
+    if n > 0 {
+        let _ = memmove(dst, src, n)
+    }
+}
+
+priv unsafe fn cw_memset(dst: CPtr<u8>, value: i32, n: usize) {
+    if n > 0 {
+        let _ = memset(dst, value, n)
+    }
+}
+
+priv unsafe fn cw_memcmp(a: CPtr<u8>, b: CPtr<u8>, n: usize): i32 {
+    if n == 0 {
+        return 0
+    }
+    memcmp(a, b, n)
+}
+
+priv unsafe fn cw_strlen(s: CPtr<CChar>): usize {
+    if s.is_null() {
+        return 0
+    }
+    strlen(s)
+}
+
+priv unsafe fn cw_strcmp(a: CPtr<CChar>, b: CPtr<CChar>): i32 {
+    strcmp(a, b)
+}
+
+priv unsafe fn cw_strstr(haystack: CPtr<CChar>, needle: CPtr<CChar>): CPtr<CChar> {
+    strstr(haystack, needle)
+}
+
+priv unsafe fn cw_memchr(s: CPtr<u8>, value: i32, n: usize): CPtr<u8> {
+    memchr(s, value, n)
+}
+
+priv unsafe fn cw_getenv(name: CPtr<CChar>): CPtr<CChar> {
+    getenv(name)
+}
+
+priv unsafe fn cw_setlocale(category: i32, locale: CPtr<CChar>): CPtr<CChar> {
+    setlocale(category, locale)
+}
+
+priv fn cw_getpid(): i32 {
+    if os == Os.Windows {
+        0
+    } else {
+        unsafe { getpid() }
+    }
+}
+
+priv unsafe fn cw_dlopen(filename: CPtr<u8>, flags: i32): CPtr<u8> {
+    if os == Os.Windows {
+        0 as CPtr<u8>
+    } else {
+        dlopen(filename, flags)
+    }
+}
+
+priv unsafe fn cw_dlsym(handle: CPtr<u8>, name: CPtr<u8>): CPtr<u8> {
+    if os == Os.Windows {
+        0 as CPtr<u8>
+    } else {
+        dlsym(handle, name)
+    }
+}
+
+priv unsafe fn cw_dlclose(handle: CPtr<u8>): i32 {
+    if os == Os.Windows {
+        0
+    } else {
+        dlclose(handle)
+    }
+}
+
+priv fn cw_fail_str(message: str): i32 {
+    unsafe {
+        let t = cw_thread_ptr()
+        if !t.is_null() {
+            let dst = (&mut (*t).message[0]) as CPtr<u8>
+            let src = message.as_bytes()
+            if src.len() == 0 {
+                let fallback = "Native window operation failed".as_bytes()
+                let mut i: usize = 0
+                while i < fallback.len() && i < 511 {
+                    *(dst + i) = fallback[i]
+                    i += 1
+                }
+                *(dst + i) = 0
+            } else {
+                let mut i: usize = 0
+                while i < src.len() && i < 511 {
+                    *(dst + i) = src[i]
+                    i += 1
+                }
+                *(dst + i) = 0
+            }
+        }
+    }
+    0
+}
+
+priv c fn cw_tls_destroy(value: CPtr<CVoid>) {
+    unsafe {
+        if !value.is_null() {
+            cw_free_ptr(value as CPtr<u8>)
+        }
+    }
+}
+
+priv unsafe fn cw_tls_ensure() {
+    if CW_TLS_READY {
+        return
+    }
+    __spin_lock()
+    if !CW_TLS_READY {
+        if os == Os.Windows {
+            let key = TlsAlloc()
+            if key != 4294967295 {
+                CW_TLS_KEY = key as usize
+                CW_TLS_READY = true
+            }
+        } else {
+            let mut key: usize = 0
+            if pthread_key_create(&mut key as CPtr<usize>, cw_tls_destroy) == 0 {
+                CW_TLS_KEY = key
+                CW_TLS_READY = true
+            }
+        }
+    }
+    __spin_unlock()
+}
+
+priv unsafe fn cw_thread_ptr(): CPtr<CwThread> {
+    cw_tls_ensure()
+    if !CW_TLS_READY {
+        return CPtr.null()
+    }
+    let key = CW_TLS_KEY
+    let existing = if os == Os.Windows { TlsGetValue(key as u32) } else { pthread_getspecific(key) }
+    if !existing.is_null() {
+        return existing as CPtr<CwThread>
+    }
+    let fresh = cw_zalloc(1, CwThread.size()) as CPtr<CwThread>
+    if fresh.is_null() {
+        return CPtr.null()
+    }
+    if os == Os.Windows {
+        if TlsSetValue(CW_TLS_KEY as u32, fresh as CPtr<CVoid>) == 0 {
+            cw_free_ptr(fresh as CPtr<u8>)
+            return CPtr.null()
+        }
+    } else if pthread_setspecific(key, fresh as CPtr<CVoid>) != 0 {
+        cw_free_ptr(fresh as CPtr<u8>)
+        return CPtr.null()
+    }
+    fresh
+}
+
+priv unsafe fn cw_thread_marker(): CPtr<CVoid> {
+    cw_thread_ptr() as CPtr<CVoid>
+}
+
+priv unsafe fn cw_thread_error(): CPtr<CChar> {
+    let t = cw_thread_ptr()
+    if t.is_null() {
+        return (&EMPTY_ERROR[0]) as CPtr<CChar>
+    }
+    (&mut (*t).message[0]) as CPtr<CChar>
+}
+
+priv unsafe fn cw_next_token(): u64 {
+    __spin_lock()
+    let next = CW_NEXT_TOKEN
+    if next < 9223372036854775807 {
+        CW_NEXT_TOKEN = next + 1
+        __spin_unlock()
+        return next
+    }
+    __spin_unlock()
+    let _ = cw_fail_str("Native window token space exhausted")
+    0
+}
+
+// UTF-8 without NUL. Rejects overlong forms, surrogates and truncated scalars.
+priv unsafe fn cw_text_valid(text: CPtr<CChar>, length: usize): i32 {
+    if text.is_null() {
+        return if length == 0 { 1 } else { 0 }
+    }
+    let bytes = text as CPtr<u8>
+    let mut i: usize = 0
+    while i < length {
+        let lead = *(bytes + i) as u32
+        i += 1
+        if lead == 0 {
+            return 0
+        }
+        if lead < 0x80 {
+            continue
+        }
+        let rest: u32 = if lead >= 0xc2 && lead <= 0xdf {
+            1
+        } else if lead >= 0xe0 && lead <= 0xef {
+            2
+        } else if lead >= 0xf0 && lead <= 0xf4 {
+            3
+        } else {
+            0
+        }
+        if rest == 0 || (rest as usize) > length - i {
+            return 0
+        }
+        let mut scalar: u32 = lead & (0x3f >> rest)
+        let mut j: u32 = 0
+        while j < rest {
+            let next = *(bytes + i) as u32
+            i += 1
+            if (next & 0xc0) != 0x80 {
+                return 0
+            }
+            scalar = (scalar << 6) | (next & 0x3f)
+            j += 1
+        }
+        if (rest == 2 && scalar < 0x800)
+            || (rest == 3 && scalar < 0x10000)
+            || scalar > 0x10ffff
+            || (scalar >= 0xd800 && scalar <= 0xdfff) {
+            return 0
+        }
+    }
+    1
+}
+
+// Length up to limit, or limit + 1 for a longer string.
+priv unsafe fn cw_text_length(text: CPtr<CChar>, limit: usize): usize {
+    if text.is_null() {
+        return 0
+    }
+    let bytes = text as CPtr<u8>
+    let mut length: usize = 0
+    while length <= limit && *(bytes + length) != 0 {
+        length += 1
+    }
+    length
+}
+
+priv unsafe fn cw_cstr_dup(text: str): CPtr<CChar> {
+    if text.contains("\0") {
+        return CPtr.null()
+    }
+    let bytes = text.as_bytes()
+    let raw = cw_alloc(bytes.len() + 1)
+    if raw.is_null() {
+        return CPtr.null()
+    }
+    let mut i: usize = 0
+    while i < bytes.len() {
+        *(raw + i) = bytes[i]
+        i += 1
+    }
+    *(raw + bytes.len()) = 0
+    raw as CPtr<CChar>
+}
+
+priv unsafe fn cw_hits_valid(regions: CPtr<i32>, count: usize): i32 {
+    if count > CW_HIT_LIMIT || (count > 0 && regions.is_null()) {
+        return 0
+    }
+    let mut i: usize = 0
+    while i < count {
+        let r = regions + i * 5
+        let r0 = *r
+        let r1 = *(r + 1)
+        let r2 = *(r + 2)
+        let r3 = *(r + 3)
+        let r4 = *(r + 4)
+        if r0 < 0
+            || r1 < 0
+            || r2 < 1
+            || r2 > 32768
+            || r3 < 1
+            || r3 > 32768
+            || r0 > 32768 - r2
+            || r1 > 32768 - r3
+            || r4 < 0
+            || r4 > CW_HIT_RESIZE_W {
+            return 0
+        }
+        i += 1
+    }
+    1
+}
+
+priv unsafe fn cw_tray_free(tray: CPtr<CwTray>) {
+    if tray.is_null() {
+        return
+    }
+    let mut i: usize = 0
+    while i < (*tray).count {
+        let label = (*tray).items[i].label
+        cw_free_ptr(label as CPtr<u8>)
+        i += 1
+    }
+    cw_free_ptr((*tray).rgba)
+    cw_free_ptr((*tray).tooltip as CPtr<u8>)
+    cw_free_ptr(tray as CPtr<u8>)
+}
+
+priv unsafe fn cw_tray_copy(text: CPtr<CChar>, limit: usize): CPtr<CChar> {
+    let length: usize = if !text.is_null() { cw_text_length(text, limit) } else { 0 }
+    if text.is_null() || length > limit || cw_text_valid(text, length) == 0 {
+        let _ = cw_fail_str("Tray text must be bounded UTF-8")
+        return CPtr.null()
+    }
+    let copy = cw_alloc(length + 1) as CPtr<CChar>
+    if copy.is_null() {
+        let _ = cw_fail_str("Cannot allocate tray text")
+        return CPtr.null()
+    }
+    cw_memcpy(copy as CPtr<u8>, text as CPtr<u8>, length + 1)
+    copy
+}
+
+// A label is one nonblank line; the platforms draw tabs and breaks differently.
+priv unsafe fn cw_tray_label(label: CPtr<CChar>): CPtr<CChar> {
+    if label.is_null() {
+        let _ = cw_fail_str("Expected a nonblank, single-line tray label")
+        return CPtr.null()
+    }
+    let bytes = label as CPtr<u8>
+    let mut at: usize = 0
+    while *(bytes + at) == 32 {
+        at += 1
+    }
+    if *(bytes + at) == 0 {
+        let _ = cw_fail_str("Expected a nonblank, single-line tray label")
+        return CPtr.null()
+    }
+    let mut i: usize = 0
+    while *(bytes + i) != 0 {
+        let c = *(bytes + i)
+        if c == 9 || c == 13 || c == 10 {
+            let _ = cw_fail_str("Expected a nonblank, single-line tray label")
+            return CPtr.null()
+        }
+        i += 1
+    }
+    cw_tray_copy(label, CW_TRAY_LABEL_BYTES)
+}
+
+priv unsafe fn cw_tray_pixels(width: i32, height: i32, rgba: CPtr<u8>, length: usize): CPtr<u8> {
+    if width < 1
+        || height < 1
+        || width > CW_TRAY_ICON_LIMIT
+        || height > CW_TRAY_ICON_LIMIT
+        || rgba.is_null()
+        || length != (width as usize) * (height as usize) * 4 {
+        let _ = cw_fail_str("Expected a non-empty RGBA8 tray icon no larger than 1024x1024")
+        return CPtr.null()
+    }
+    let copy = cw_alloc(length)
+    if copy.is_null() {
+        let _ = cw_fail_str("Cannot allocate tray icon")
+        return CPtr.null()
+    }
+    cw_memcpy(copy, rgba, length)
+    copy
+}
+
+priv unsafe fn cw_tray_item_ptr(tray: CPtr<CwTray>, index: usize): CPtr<CwTrayItem> {
+    let base = (&mut (*tray).items[0]) as CPtr<CwTrayItem>
+    base + index
+}
+
+priv unsafe fn cw_tray_find(tray: CPtr<CwTray>, id: u32): CPtr<CwTrayItem> {
+    if !tray.is_null() && id != 0 {
+        let mut i: usize = 0
+        while i < (*tray).count {
+            let item = cw_tray_item_ptr(tray, i)
+            if (*item).id == id {
+                return item
+            }
+            i += 1
+        }
+    }
+    CPtr.null()
+}
+
+priv unsafe fn cw_tray_accepts(tray: CPtr<CwTray>, command: u32): i32 {
+    if !tray.is_null() {
+        let mut i: usize = 0
+        while i < (*tray).count {
+            let item = cw_tray_item_ptr(tray, i)
+            if (*item).command == command && (*item).enabled != 0 {
+                return 1
+            }
+            i += 1
+        }
+    }
+    0
+}
+
+priv unsafe fn cw_hits_set(map: CPtr<CwHitMap>, regions: CPtr<i32>, count: usize) {
+    (*map).count = count
+    let mut i: usize = 0
+    while i < count {
+        let src = regions + i * 5
+        let mut j: usize = 0
+        while j < 5 {
+            (*map).regions[i][j] = *(src + j)
+            j += 1
+        }
+        i += 1
+    }
+}
+
+priv unsafe fn cw_hits_role(map: CPtr<CwHitMap>, x: f64, y: f64): i32 {
+    let mut i: usize = 0
+    while i < (*map).count {
+        let r = (*map).regions[i]
+        if x >= r[0] as f64
+            && y >= r[1] as f64
+            && x < (r[0] as f64) + (r[2] as f64)
+            && y < (r[1] as f64) + (r[3] as f64) {
+            return r[4]
+        }
+        i += 1
+    }
+    CW_HIT_CLIENT
+}
+
+priv unsafe fn cw_drag_over(drag: CPtr<CwDrag>, x: f64, y: f64) {
+    if (*drag).active == 0 {
+        (*drag).active = 1
+        (*drag).entered = 1
+    } else if (*drag).entered == 0 && ((*drag).x != x || (*drag).y != y) {
+        (*drag).moved = 1
+    }
+    (*drag).x = x
+    (*drag).y = y
+}
+
+priv unsafe fn cw_drag_end(drag: CPtr<CwDrag>) {
+    if (*drag).active == 0 {
+        return
+    }
+    if (*drag).entered == 0 {
+        (*drag).left = 1
+    }
+    (*drag).active = 0
+    (*drag).entered = 0
+    (*drag).moved = 0
+}
+
+priv unsafe fn cw_event_zero(event: CPtr<CwEvent>) {
+    cw_memset(event as CPtr<u8>, 0, CwEvent.size())
+}
+
+priv unsafe fn cw_drag_next(drag: CPtr<CwDrag>, window: u64, out: CPtr<CwEvent>): i32 {
+    let kind = if (*drag).left != 0 {
+        CW_DRAG_LEAVE
+    } else if (*drag).entered != 0 {
+        CW_DRAG_ENTER
+    } else if (*drag).moved != 0 {
+        CW_DRAG_MOVE
+    } else {
+        0
+    }
+    if kind == 0 {
+        return 0
+    }
+    cw_event_zero(out)
+    (*out).window = window
+    (*out).kind = kind
+    if kind == CW_DRAG_LEAVE {
+        (*drag).left = 0
+        return 1
+    }
+    (*out).x = (*drag).x
+    (*out).y = (*drag).y
+    (*drag).entered = 0
+    (*drag).moved = 0
+    1
+}
+
+// Copy one PNG out of a transfer that may be padded. Returns 1, or -1 for data
+// that is not a complete chunk sequence from signature to IEND.
+priv unsafe fn cw_png_image(bytes: CPtr<u8>, size: usize, out: CPtr<CwImage>): i32 {
+    let signature: [u8; 8] = [0x89, 80, 78, 71, 13, 10, 26, 10]
+    let mut at: usize = 8
+    let mut complete: bool = false
+    if !bytes.is_null() && size >= at && cw_memcmp(bytes, (&signature[0]) as CPtr<u8>, 8) == 0 {
+        while !complete && size - at >= 12 {
+            let b0 = *(bytes + at) as usize
+            let b1 = *(bytes + at + 1) as usize
+            let b2 = *(bytes + at + 2) as usize
+            let b3 = *(bytes + at + 3) as usize
+            let length = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+            if length > size - at - 12 {
+                break
+            }
+            let tag: [u8; 4] = [73, 69, 78, 68]
+            complete = cw_memcmp(bytes + at + 4, (&tag[0]) as CPtr<u8>, 4) == 0
+            at += length + 12
+        }
+    }
+    if !complete {
+        let _ = cw_fail_str("Clipboard PNG is damaged or incomplete")
+        return -1
+    }
+    if at > CW_IMAGE_PNG_BYTES {
+        let _ = cw_fail_str("Clipboard PNG exceeds 64 MiB")
+        return -1
+    }
+    let copy = cw_alloc(at)
+    if copy.is_null() {
+        let _ = cw_fail_str("Cannot allocate clipboard image")
+        return -1
+    }
+    cw_memcpy(copy, bytes, at)
+    (*out).format = CW_IMAGE_PNG
+    (*out).width = 0
+    (*out).height = 0
+    (*out).bytes = copy
+    (*out).length = at
+    1
+}
+
+// Fit the icon into a centered square by averaging source boxes. Alpha weights
+// the colors, so transparent pixels never darken an edge.
+priv unsafe fn cw_tray_square(tray: CPtr<CwTray>, size: i32, out: CPtr<u8>) {
+    cw_memset(out, 0, (size as usize) * (size as usize) * 4)
+    let side = if (*tray).width > (*tray).height { (*tray).width } else { (*tray).height }
+    let mut width = (*tray).width * size / side
+    let mut height = (*tray).height * size / side
+    if width == 0 {
+        width = 1
+    }
+    if height == 0 {
+        height = 1
+    }
+    let left = (size - width) / 2
+    let top = (size - height) / 2
+    let mut y: i32 = 0
+    while y < height {
+        let mut x: i32 = 0
+        while x < width {
+            let x0 = x * (*tray).width / width
+            let mut x1 = (x + 1) * (*tray).width / width
+            let y0 = y * (*tray).height / height
+            let mut y1 = (y + 1) * (*tray).height / height
+            if x1 <= x0 {
+                x1 = x0 + 1
+            }
+            if y1 <= y0 {
+                y1 = y0 + 1
+            }
+            let mut sum: [u64; 4] = [0; 4]
+            let mut sy: i32 = y0
+            while sy < y1 {
+                let mut sx: i32 = x0
+                while sx < x1 {
+                    let from_offset = (sy as usize) * ((*tray).width as usize) + (sx as usize)
+                    let from = (*tray).rgba + from_offset * 4
+                    let mut c: usize = 0
+                    while c < 3 {
+                        sum[c] += (*(from + c) as u64) * (*(from + 3) as u64)
+                        c += 1
+                    }
+                    sum[3] += *(from + 3) as u64
+                    sx += 1
+                }
+                sy += 1
+            }
+            let to_offset = ((y + top) as usize) * (size as usize) + ((x + left) as usize)
+            let to = out + to_offset * 4
+            let count = ((x1 - x0) as u64) * ((y1 - y0) as u64)
+            let mut c: usize = 0
+            while c < 3 {
+                *(to + c) = if sum[3] != 0 { ((sum[c] + sum[3] / 2) / sum[3]) as u8 } else { 0 }
+                c += 1
+            }
+            *(to + 3) = ((sum[3] + count / 2) / count) as u8
+            x += 1
+        }
+        y += 1
+    }
+}
+
+priv fn cw_linux_dark_mode(): i32 {
+    if os == Os.Linux {
+        unsafe {
+            let key = CString.from("GTK_THEME")
+            let env = getenv(key.as_ptr())
+            if !env.is_null() {
+                let dark = CString.from(":dark")
+                let dark_dash = CString.from("-dark")
+                let dark_cap = CString.from("Dark")
+                if !strstr(env, dark.as_ptr()).is_null()
+                    || !strstr(env, dark_dash.as_ptr()).is_null()
+                    || !strstr(env, dark_cap.as_ptr()).is_null() {
+                    return 1
+                }
+            }
+            if !CW_GIO_TRIED {
+                CW_GIO_TRIED = true
+                let gio_name = CString.from("libgio-2.0.so.0")
+                CW_GIO_LIBRARY = dlopen(gio_name.as_ptr() as CPtr<u8>, 1) as usize
+            }
+            let gio = CW_GIO_LIBRARY as CPtr<CVoid>
+            if gio.is_null() {
+                return 0
+            }
+            let n_source = CString.from("g_settings_schema_source_get_default")
+            let n_lookup = CString.from("g_settings_schema_source_lookup")
+            let n_has = CString.from("g_settings_schema_has_key")
+            let n_create = CString.from("g_settings_new_full")
+            let n_get = CString.from("g_settings_get_string")
+            let n_free = CString.from("g_free")
+            let n_drop = CString.from("g_settings_schema_unref")
+            let n_unref = CString.from("g_object_unref")
+            let source_ptr = dlsym(gio as CPtr<u8>, n_source.as_ptr() as CPtr<u8>) as CPtr<CVoid>
+            let lookup_ptr = dlsym(gio as CPtr<u8>, n_lookup.as_ptr() as CPtr<u8>) as CPtr<CVoid>
+            let has_ptr = dlsym(gio as CPtr<u8>, n_has.as_ptr() as CPtr<u8>) as CPtr<CVoid>
+            let create_ptr = dlsym(gio as CPtr<u8>, n_create.as_ptr() as CPtr<u8>) as CPtr<CVoid>
+            let get_ptr = dlsym(gio as CPtr<u8>, n_get.as_ptr() as CPtr<u8>) as CPtr<CVoid>
+            let free_ptr = dlsym(gio as CPtr<u8>, n_free.as_ptr() as CPtr<u8>) as CPtr<CVoid>
+            let drop_ptr = dlsym(gio as CPtr<u8>, n_drop.as_ptr() as CPtr<u8>) as CPtr<CVoid>
+            let unref_ptr = dlsym(gio as CPtr<u8>, n_unref.as_ptr() as CPtr<u8>) as CPtr<CVoid>
+            if source_ptr.is_null()
+                || lookup_ptr.is_null()
+                || has_ptr.is_null()
+                || create_ptr.is_null()
+                || get_ptr.is_null()
+                || free_ptr.is_null()
+                || drop_ptr.is_null()
+                || unref_ptr.is_null() {
+                return 0
+            }
+            let source = source_ptr as c fn(): CPtr<CVoid>
+            let lookup = lookup_ptr as c fn(CPtr<CVoid>, CPtr<CChar>, i32): CPtr<CVoid>
+            let has = has_ptr as c fn(CPtr<CVoid>, CPtr<CChar>): i32
+            let create = create_ptr as c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CChar>): CPtr<CVoid>
+            let get_str = get_ptr as c fn(CPtr<CVoid>, CPtr<CChar>): CPtr<CChar>
+            let gfree = free_ptr as c fn(CPtr<CVoid>)
+            let drop_schema = drop_ptr as c fn(CPtr<CVoid>)
+            let unref = unref_ptr as c fn(CPtr<CVoid>)
+            let schemas = source()
+            if schemas.is_null() {
+                return 0
+            }
+            let schema_name = CString.from("org.gnome.desktop.interface")
+            let def = lookup(schemas, schema_name.as_ptr(), 1)
+            if def.is_null() {
+                return 0
+            }
+            let mut dark: i32 = 0
+            let color_scheme = CString.from("color-scheme")
+            if has(def, color_scheme.as_ptr()) != 0 {
+                let settings = create(def, CPtr.null(), CPtr.null())
+                if !settings.is_null() {
+                    let value = get_str(settings, color_scheme.as_ptr())
+                    if !value.is_null() {
+                        let needle = CString.from("dark")
+                        dark = if !strstr(value, needle.as_ptr()).is_null() { 1 } else { 0 }
+                        gfree(value as CPtr<CVoid>)
+                    }
+                    unref(settings)
+                }
+            }
+            drop_schema(def)
+            dark
+        }
+    } else {
+        0
+    }
+}

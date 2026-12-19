@@ -1606,8 +1606,8 @@ associations. Validate meaning in the app before acting on a value.
 package's event loop directly. It remains separate from `Runner` and
 `WindowSet`; this does not establish parity with all of their desktop services.
 
-Build the compiler from the same checkout so it contains the native shim, then
-run the example on a supported desktop. Select the backend explicitly:
+Build the compiler and packages from the same checkout, then run the example on
+a supported desktop. Select the backend explicitly:
 
 ```bash
 target/ci/carrot run packages/radish/examples/native_counter.ct -- x11 software

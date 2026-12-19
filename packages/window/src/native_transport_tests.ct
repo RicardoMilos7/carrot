@@ -1,0 +1,1071 @@
+//! Pure Carrot ports of the checked behavior in the former C transport
+//! fixtures (`packages/window/tests/native_transport.c` and the shared model
+//! helpers). No display, clipboard, or native window is opened.
+
+priv use std.cstring.{CStr, CString}
+
+priv use native_common.{
+    CW_CAP_THEME,
+    CW_DIALOG,
+    CW_DRAG_ENTER,
+    CW_DRAG_LEAVE,
+    CW_DRAG_MOVE,
+    CW_DROP_BEGIN,
+    CW_DROP_END,
+    CW_DROP_FILE,
+    CW_HIT_CLIENT,
+    CW_HIT_MOVE,
+    CW_HIT_RESIZE_E,
+    CW_HIT_RESIZE_N,
+    CW_IMAGE_PNG,
+    CW_IMAGE_PNG_BYTES,
+    CW_IMAGE_RGBA,
+    CW_INITIAL_FULLSCREEN,
+    CW_MANAGE_DECORATIONS,
+    CW_MANAGE_MAX_SIZE,
+    CW_MANAGE_MINIMIZE,
+    CW_MANAGE_MIN_SIZE,
+    CW_MANAGE_RESTORE,
+    CW_MESSAGE_BYTES,
+    CW_MESSAGE_ERROR,
+    CW_MESSAGE_INFO,
+    CW_THEME,
+    CW_TRAY_COMMAND,
+    CW_TRAY_ITEM_LIMIT,
+    CW_WORK_AREA_COORDS,
+    CW_WORK_AREA_ERROR,
+    CW_WORK_AREA_UNSUPPORTED,
+    CwDrag,
+    CwEvent,
+    CwHitMap,
+    CwImage,
+    CwTray,
+    CwTrayItem,
+    cw_drag_end,
+    cw_drag_next,
+    cw_drag_over,
+    cw_free_ptr,
+    cw_hits_role,
+    cw_hits_set,
+    cw_hits_valid,
+    cw_png_image,
+    cw_text_length,
+    cw_text_valid,
+    cw_tray_copy,
+    cw_tray_label,
+    cw_tray_pixels,
+    cw_tray_square,
+}
+
+c {
+    priv fn carrot_window_error(): CPtr<CChar>
+    priv fn carrot_window_supported(backend: i32): i32
+    priv fn carrot_window_open(backend: i32): u64
+    priv fn carrot_window_open_headless(): u64
+    priv fn carrot_window_close(token: u64)
+    priv fn carrot_window_capabilities(token: u64): u32
+    priv fn carrot_window_create(token: u64, title: CPtr<CChar>, values: CPtr<i32>, count: usize): u64
+    priv fn carrot_window_destroy(token: u64, window: u64): i32
+    priv fn carrot_window_metrics(token: u64, window: u64, values: CPtr<f64>): i32
+    priv fn carrot_window_monitor_work_area(token: u64, window: u64, edges: CPtr<i32>, count: usize): i32
+    priv fn carrot_window_appkit_screen_work_area(token: u64, window: u64, edges: CPtr<f64>, count: usize): i32
+    priv fn carrot_window_handles(token: u64, window: u64, values: CPtr<u64>): i32
+    priv fn carrot_window_title(token: u64, window: u64, title: CPtr<CChar>): i32
+    priv fn carrot_window_size(token: u64, window: u64, width: i32, height: i32): i32
+    priv fn carrot_window_visible(token: u64, window: u64, visible: i32): i32
+    priv fn carrot_window_present(token: u64, window: u64, width: i32, height: i32, bytes: CPtr<u8>, length: usize): i32
+    priv fn carrot_window_poll(token: u64, values: CPtr<i64>, coords: CPtr<f64>, text: CPtr<u8>, capacity: usize): i32
+    priv fn carrot_window_clipboard_get(
+        token: u64,
+        window: u64,
+        bytes: CPtr<u8>,
+        capacity: usize,
+        written: CPtr<usize>,
+    ): i32
+    priv fn carrot_window_clipboard_set(token: u64, window: u64, text: CPtr<CChar>, length: usize): i32
+    priv fn carrot_window_edit(token: u64, window: u64, active: i32, x: f64, y: f64, width: f64, height: f64): i32
+    priv fn carrot_window_dialog(
+        token: u64,
+        window: u64,
+        request: u32,
+        kind: i32,
+        filters: CPtr<CChar>,
+        length: usize,
+        location: CPtr<CChar>,
+    ): i32
+    priv fn carrot_window_cursor(token: u64, window: u64, icon: i32, visible: i32, grab: i32): i32
+    priv fn carrot_window_dark(token: u64): i32
+    priv fn carrot_window_gamepad_rumble_supported(token: u64, window: u64, device: u32): i32
+    priv fn carrot_window_gamepad_rumble(
+        token: u64,
+        window: u64,
+        device: u32,
+        low: u16,
+        high: u16,
+        milliseconds: u32,
+    ): i32
+    priv fn carrot_window_metal(token: u64, window: u64, acquire: i32, layer: CPtr<u64>): i32
+    priv fn carrot_window_manage(token: u64, window: u64, action: i32, a: i32, b: i32): i32
+    priv fn carrot_window_geometry(token: u64, window: u64, fields: CPtr<i32>): i32
+    priv fn carrot_window_set_icon(token: u64, window: u64, size: i32, rgba: CPtr<u8>, length: usize): i32
+    priv fn carrot_window_hit_regions(token: u64, window: u64, regions: CPtr<i32>, count: usize): i32
+    priv fn carrot_window_wait(token: u64, timeout_ms: i32): i32
+    priv fn carrot_window_free(bytes: CPtr<u8>)
+    priv fn carrot_window_image_get(token: u64, window: u64, info: CPtr<i32>, length: CPtr<usize>): CPtr<u8>
+    priv fn carrot_window_image_set(
+        token: u64,
+        window: u64,
+        width: i32,
+        height: i32,
+        rgba: CPtr<u8>,
+        rgba_length: usize,
+        png: CPtr<u8>,
+        png_length: usize,
+    ): i32
+    priv fn carrot_window_message(
+        token: u64,
+        window: u64,
+        style: i32,
+        title: CPtr<CChar>,
+        message: CPtr<CChar>,
+    ): i32
+    priv fn carrot_window_tray_show(
+        token: u64,
+        window: u64,
+        tooltip: CPtr<CChar>,
+        width: i32,
+        height: i32,
+        rgba: CPtr<u8>,
+        length: usize,
+    ): i32
+    priv fn carrot_window_tray_icon(
+        token: u64,
+        window: u64,
+        width: i32,
+        height: i32,
+        rgba: CPtr<u8>,
+        length: usize,
+    ): i32
+    priv fn carrot_window_tray_tooltip(token: u64, window: u64, tooltip: CPtr<CChar>): i32
+    priv fn carrot_window_tray_add(
+        token: u64,
+        window: u64,
+        item: u32,
+        label: CPtr<CChar>,
+        command: u32,
+        enabled: i32,
+        checked: i32,
+    ): i32
+    priv fn carrot_window_tray_update(
+        token: u64,
+        window: u64,
+        item: u32,
+        label: CPtr<CChar>,
+        enabled: i32,
+        checked: i32,
+    ): i32
+    priv fn carrot_window_tray_remove(token: u64, window: u64, item: u32): i32
+    priv fn carrot_window_tray_hide(token: u64, window: u64): i32
+    priv fn carrot_window_headless_theme(token: u64, dark: i32): i32
+    priv fn carrot_window_headless_drag(
+        token: u64,
+        window: u64,
+        action: i32,
+        x: f64,
+        y: f64,
+        paths: CPtr<CChar>,
+        length: usize,
+    ): i32
+    priv fn carrot_window_headless_tray(token: u64, window: u64, command: u32): i32
+    priv fn carrot_window_headless_message(
+        token: u64,
+        title: CPtr<CPtr<CChar>>,
+        message: CPtr<CPtr<CChar>>,
+    ): i32
+    priv fn carrot_window_headless_role(token: u64, window: u64, x: f64, y: f64): i32
+}
+
+priv fn last_error(): String {
+    unsafe { CStr.to_string(carrot_window_error()) }
+}
+
+priv fn zero_event(): CwEvent {
+    CwEvent {
+        window: 0,
+        kind: 0,
+        a: 0,
+        b: 0,
+        modifiers: 0,
+        code: 0,
+        scan: 0,
+        x: 0.0,
+        y: 0.0,
+        length: 0,
+        text: [0; 1024],
+    }
+}
+
+priv fn zero_image(): CwImage {
+    CwImage { format: 0, width: 0, height: 0, bytes: unsafe { 0 as CPtr<u8> }, length: 0 }
+}
+
+priv fn make_config(width: i32, height: i32, flags: i32): [i32; 9] {
+    [width, height, 0, 0, 0, 0, 0, 0, flags]
+}
+
+test "native registry validates window configuration and loop ownership" {
+    assert_eq(unsafe { carrot_window_supported(0) }, 0)?
+    assert_eq(unsafe { carrot_window_open(0) }, 0)?
+    assert(!last_error().is_empty())?
+    let host = unsafe { carrot_window_open_headless() }
+    assert(host != 0)?
+    let other = unsafe { carrot_window_open_headless() }
+    assert(other != 0 && other != host)?
+
+    let name = CString.from("first")
+    let mut values = make_config(100, 80, 7)
+    assert_eq(unsafe { carrot_window_create(host, name.as_ptr(), (&values[0]) as CPtr<i32>, 8) }, 0)?
+    values[0] = 0
+    assert_eq(unsafe { carrot_window_create(host, name.as_ptr(), (&values[0]) as CPtr<i32>, 9) }, 0)?
+    values = make_config(100, 80, 7)
+    values[8] = 128
+    assert_eq(unsafe { carrot_window_create(host, name.as_ptr(), (&values[0]) as CPtr<i32>, 9) }, 0)?
+    values[8] = (CW_INITIAL_FULLSCREEN as i32) | 16 | 7
+    assert_eq(unsafe { carrot_window_create(host, name.as_ptr(), (&values[0]) as CPtr<i32>, 9) }, 0)?
+    values[8] = 16 | 4
+    assert_eq(unsafe { carrot_window_create(host, name.as_ptr(), (&values[0]) as CPtr<i32>, 9) }, 0)?
+    values = [4, 8, 6, 2, 20, 40, -7, 9, 16 | 32 | 7]
+    values[4] = 2
+    assert_eq(unsafe { carrot_window_create(host, name.as_ptr(), (&values[0]) as CPtr<i32>, 9) }, 0)?
+
+    values = [4, 8, 6, 2, 20, 40, -7, 9, 16 | 32 | 7]
+    let first = unsafe { carrot_window_create(host, name.as_ptr(), (&values[0]) as CPtr<i32>, 9) }
+    assert(first != 0)?
+    values[8] = CW_INITIAL_FULLSCREEN as i32 | 6
+    values[0] = 1
+    let second = unsafe { carrot_window_create(host, name.as_ptr(), (&values[0]) as CPtr<i32>, 9) }
+    assert(second != 0 && second != first)?
+
+    let mut metrics: [f64; 7] = [0.0; 7]
+    assert_eq(unsafe { carrot_window_metrics(host, first, (&mut metrics[0]) as CPtr<f64>) }, 1)?
+    assert_eq(metrics[0], 6.0)?
+    assert_eq(unsafe { carrot_window_metrics(host, first, (&mut metrics[0]) as CPtr<f64>) }, 1)?
+    assert_eq(unsafe { carrot_window_metrics(other, first, (&mut metrics[0]) as CPtr<f64>) }, 0)?
+
+    let mut handles: [u64; 4] = [0; 4]
+    assert_eq(unsafe { carrot_window_handles(host, first, (&mut handles[0]) as CPtr<u64>) }, 0)?
+
+    let mut area: [i32; 4] = [1, 2, 3, 4]
+    assert_eq(
+        unsafe { carrot_window_monitor_work_area(host, first, (&mut area[0]) as CPtr<i32>, 3) },
+        CW_WORK_AREA_ERROR,
+    )?
+    assert_eq(area[0], 1)?
+    assert_eq(area[3], 4)?
+    assert_eq(
+        unsafe { carrot_window_monitor_work_area(host, first, (&mut area[0]) as CPtr<i32>, CW_WORK_AREA_COORDS) },
+        CW_WORK_AREA_UNSUPPORTED,
+    )?
+    assert_eq(area[0], 0)?
+    assert_eq(area[1], 0)?
+    assert_eq(area[2], 0)?
+    assert_eq(area[3], 0)?
+    area[2] = 3
+    assert_eq(
+        unsafe { carrot_window_monitor_work_area(other, first, (&mut area[0]) as CPtr<i32>, CW_WORK_AREA_COORDS) },
+        CW_WORK_AREA_ERROR,
+    )?
+    assert_eq(area[0], 0)?
+    assert_eq(area[1], 0)?
+    assert_eq(area[2], 0)?
+    assert_eq(area[3], 0)?
+
+    let mut screen: [f64; 4] = [1.0, 2.0, 3.0, 4.0]
+    assert_eq(
+        unsafe { carrot_window_appkit_screen_work_area(host, first, (&mut screen[0]) as CPtr<f64>, 3) },
+        CW_WORK_AREA_ERROR,
+    )?
+    assert_eq(screen[0], 1.0)?
+    assert_eq(
+        unsafe {
+            carrot_window_appkit_screen_work_area(host, first, (&mut screen[0]) as CPtr<f64>, CW_WORK_AREA_COORDS)
+        },
+        CW_WORK_AREA_UNSUPPORTED,
+    )?
+    assert_eq(screen[0], 0.0)?
+    assert_eq(screen[1], 0.0)?
+    assert_eq(screen[2], 0.0)?
+    assert_eq(screen[3], 0.0)?
+
+    assert_eq(unsafe { carrot_window_size(host, first, 0, 3) }, 0)?
+    assert_eq(unsafe { carrot_window_size(host, first, 10, 3) }, 1)?
+    let pixel: [u8; 120] = [0; 120]
+    assert_eq(unsafe { carrot_window_present(host, first, 10, 3, (&pixel[0]) as CPtr<u8>, 120) }, 1)?
+    assert_eq(unsafe { carrot_window_present(host, first, 10, 3, (&pixel[0]) as CPtr<u8>, 119) }, 0)?
+    assert_eq(unsafe { carrot_window_present(other, first, 10, 3, (&pixel[0]) as CPtr<u8>, 120) }, 0)?
+
+    let mut vals: [i64; 8] = [0; 8]
+    let mut coords: [f64; 2] = [0.0; 2]
+    let mut text: [u8; 1024] = [0; 1024]
+    assert_eq(
+        unsafe {
+            carrot_window_poll(
+                host,
+                (&mut vals[0]) as CPtr<i64>,
+                (&mut coords[0]) as CPtr<f64>,
+                (&mut text[0]) as CPtr<u8>,
+                2,
+            )
+        },
+        -1,
+    )?
+    assert_eq(
+        unsafe {
+            carrot_window_poll(
+                host,
+                (&mut vals[0]) as CPtr<i64>,
+                (&mut coords[0]) as CPtr<f64>,
+                (&mut text[0]) as CPtr<u8>,
+                1024,
+            )
+        },
+        0,
+    )?
+
+    assert_eq(unsafe { carrot_window_destroy(host, first) }, 1)?
+    assert_eq(unsafe { carrot_window_destroy(host, first) }, 0)?
+    assert_eq(unsafe { carrot_window_metrics(host, first, (&mut metrics[0]) as CPtr<f64>) }, 0)?
+    assert_eq(unsafe { carrot_window_manage(host, first, CW_MANAGE_MINIMIZE, 0, 0) }, 0)?
+    unsafe { carrot_window_close(host) }
+    assert_eq(unsafe { carrot_window_capabilities(host) }, 0)?
+    assert_eq(unsafe { carrot_window_handles(host, second, (&mut handles[0]) as CPtr<u64>) }, 0)?
+    unsafe { carrot_window_close(other) }
+}
+
+test "native headless desktop services enforce bounds and theme and drag sequencing" {
+    let host = unsafe { carrot_window_open_headless() }
+    assert(host != 0)?
+    let name = CString.from("a")
+    let config = make_config(100, 80, 7)
+    let window = unsafe { carrot_window_create(host, name.as_ptr(), (&config[0]) as CPtr<i32>, 9) }
+    let other = unsafe { carrot_window_create(host, name.as_ptr(), (&config[0]) as CPtr<i32>, 9) }
+    assert(window != 0 && other != 0 && window != other)?
+
+    let mut title: CPtr<CChar> = unsafe { 0 as CPtr<CChar> }
+    let mut body: CPtr<CChar> = unsafe { 0 as CPtr<CChar> }
+    assert_eq(
+        unsafe {
+            carrot_window_headless_message(host, (&mut title) as CPtr<CPtr<CChar>>, (&mut body) as CPtr<CPtr<CChar>>)
+        },
+        -1,
+    )?
+    let t = CString.from("Título")
+    let b = CString.from("line\nline")
+    let mut style = CW_MESSAGE_INFO
+    while style <= CW_MESSAGE_ERROR {
+        assert_eq(unsafe { carrot_window_message(host, window, style, t.as_ptr(), b.as_ptr()) }, 1)?
+        assert_eq(
+            unsafe {
+                carrot_window_headless_message(
+                    host,
+                    (&mut title) as CPtr<CPtr<CChar>>,
+                    (&mut body) as CPtr<CPtr<CChar>>,
+                )
+            },
+            style,
+        )?
+        let title_text = unsafe { CStr.to_string(title) }
+        assert_eq(title_text.as_str(), "Título")?
+        let body_text = unsafe { CStr.to_string(body) }
+        assert_eq(body_text.as_str(), "line\nline")?
+        style += 1
+    }
+    let one = CString.from("T")
+    let x = CString.from("x")
+    assert_eq(unsafe { carrot_window_message(host, window, 3, one.as_ptr(), x.as_ptr()) }, 0)?
+    assert_eq(unsafe { carrot_window_message(host, window, -1, one.as_ptr(), x.as_ptr()) }, 0)?
+    let invalid_utf8: [u8; 2] = [0xc3, 0]
+    let surrogate: [u8; 4] = [0xed, 0xa0, 0x80, 0]
+    assert_eq(unsafe { carrot_window_message(host, window, 0, (&invalid_utf8[0]) as CPtr<CChar>, x.as_ptr()) }, 0)?
+    assert_eq(unsafe { carrot_window_message(host, window, 0, one.as_ptr(), (&surrogate[0]) as CPtr<CChar>) }, 0)?
+    let huge = "x".repeat(CW_MESSAGE_BYTES + 1)
+    let huge_c = CString.from(huge.as_str())
+    assert_eq(unsafe { carrot_window_message(host, window, 0, one.as_ptr(), huge_c.as_ptr()) }, 0)?
+    assert_eq(unsafe { carrot_window_message(host, window, 0, huge_c.as_ptr(), x.as_ptr()) }, 0)?
+    let exact = "x".repeat(CW_MESSAGE_BYTES)
+    let exact_c = CString.from(exact.as_str())
+    assert_eq(unsafe { carrot_window_message(host, window, 0, one.as_ptr(), exact_c.as_ptr()) }, 1)?
+
+    let mut vals: [i64; 8] = [0; 8]
+    let mut coords: [f64; 2] = [0.0; 2]
+    let mut text: [u8; 1024] = [0; 1024]
+    // Theme notifications: one change, one event per window, no repeat.
+    assert_eq(unsafe { carrot_window_headless_theme(host, 0) }, 1)?
+    assert_eq(
+        unsafe {
+            carrot_window_poll(
+                host,
+                (&mut vals[0]) as CPtr<i64>,
+                (&mut coords[0]) as CPtr<f64>,
+                (&mut text[0]) as CPtr<u8>,
+                1024,
+            )
+        },
+        0,
+    )?
+    assert_eq(unsafe { carrot_window_headless_theme(host, 1) }, 1)?
+    assert_eq(unsafe { carrot_window_capabilities(host) & CW_CAP_THEME }, CW_CAP_THEME)?
+    let mut themed = 0
+    for _ in 0..6 {
+        let result = unsafe {
+            carrot_window_poll(
+                host,
+                (&mut vals[0]) as CPtr<i64>,
+                (&mut coords[0]) as CPtr<f64>,
+                (&mut text[0]) as CPtr<u8>,
+                1024,
+            )
+        }
+        if result == 1 && (vals[1] as i32) == CW_THEME {
+            assert_eq(vals[2], 1)?
+            themed += 1
+        }
+    }
+    assert_eq(themed, 2)?
+    assert_eq(unsafe { carrot_window_headless_theme(host, 1) }, 1)?
+    assert_eq(
+        unsafe {
+            carrot_window_poll(
+                host,
+                (&mut vals[0]) as CPtr<i64>,
+                (&mut coords[0]) as CPtr<f64>,
+                (&mut text[0]) as CPtr<u8>,
+                1024,
+            )
+        },
+        0,
+    )?
+
+    // Drags: one pending position, Enter/Move/Leave, then framed drop.
+    assert_eq(unsafe { carrot_window_headless_drag(host, window, 0, 5.0, 6.0, CPtr.null(), 0) }, 1)?
+    assert_eq(unsafe { carrot_window_headless_drag(host, window, 0, 7.0, 8.0, CPtr.null(), 0) }, 1)?
+    assert_eq(
+        unsafe {
+            carrot_window_poll(
+                host,
+                (&mut vals[0]) as CPtr<i64>,
+                (&mut coords[0]) as CPtr<f64>,
+                (&mut text[0]) as CPtr<u8>,
+                1024,
+            )
+        },
+        1,
+    )?
+    assert_eq(vals[1] as i32, CW_DRAG_ENTER)?
+    assert_eq(coords[0], 7.0)?
+    assert_eq(coords[1], 8.0)?
+    assert_eq(
+        unsafe {
+            carrot_window_poll(
+                host,
+                (&mut vals[0]) as CPtr<i64>,
+                (&mut coords[0]) as CPtr<f64>,
+                (&mut text[0]) as CPtr<u8>,
+                1024,
+            )
+        },
+        0,
+    )?
+    assert_eq(unsafe { carrot_window_headless_drag(host, window, 1, 0.0, 0.0, CPtr.null(), 0) }, 1)?
+    assert_eq(
+        unsafe {
+            carrot_window_poll(
+                host,
+                (&mut vals[0]) as CPtr<i64>,
+                (&mut coords[0]) as CPtr<f64>,
+                (&mut text[0]) as CPtr<u8>,
+                1024,
+            )
+        },
+        1,
+    )?
+    assert_eq(vals[1] as i32, CW_DRAG_LEAVE)?
+    assert_eq(unsafe { carrot_window_headless_drag(host, window, 1, 0.0, 0.0, CPtr.null(), 0) }, 1)?
+    assert_eq(
+        unsafe {
+            carrot_window_poll(
+                host,
+                (&mut vals[0]) as CPtr<i64>,
+                (&mut coords[0]) as CPtr<f64>,
+                (&mut text[0]) as CPtr<u8>,
+                1024,
+            )
+        },
+        0,
+    )?
+    let paths = "/tmp/a\0/tmp/b\0"
+    let path_bytes = paths.as_bytes()
+    assert_eq(
+        unsafe {
+            carrot_window_headless_drag(
+                host,
+                window,
+                2,
+                0.0,
+                0.0,
+                (&path_bytes[0]) as CPtr<CChar>,
+                path_bytes.len() - 1,
+            )
+        },
+        0,
+    )?
+    assert_eq(unsafe { carrot_window_headless_drag(host, window, 0, 1.0, 1.0, CPtr.null(), 0) }, 1)?
+    assert_eq(
+        unsafe {
+            carrot_window_headless_drag(
+                host,
+                window,
+                2,
+                0.0,
+                0.0,
+                (&path_bytes[0]) as CPtr<CChar>,
+                path_bytes.len(),
+            )
+        },
+        1,
+    )?
+    let kinds: [i32; 4] = [CW_DROP_BEGIN, CW_DROP_FILE, CW_DROP_FILE, CW_DROP_END]
+    let expected: [String; 4] = [String.from(""), String.from("/tmp/a"), String.from("/tmp/b"), String.from("")]
+    let mut i: usize = 0
+    while i < 4 {
+        assert_eq(
+            unsafe {
+                carrot_window_poll(
+                    host,
+                    (&mut vals[0]) as CPtr<i64>,
+                    (&mut coords[0]) as CPtr<f64>,
+                    (&mut text[0]) as CPtr<u8>,
+                    1024,
+                )
+            },
+            1,
+        )?
+        assert_eq(vals[1] as i32, kinds[i])?
+        let length = vals[7] as usize
+        let mut out = List<u8>.new()
+        let mut j: usize = 0
+        while j < length {
+            out.push(text[j])
+            j += 1
+        }
+        assert_eq(str.from_utf8(out.as_slice()).unwrap().as_str(), expected[i].as_str())?
+        i += 1
+    }
+
+    // Hit regions: first match wins and the map stays consistent.
+    let regions: [i32; 20] = [
+        0,
+        0,
+        100,
+        4,
+        CW_HIT_RESIZE_N,
+        0,
+        4,
+        80,
+        26,
+        CW_HIT_MOVE,
+        80,
+        4,
+        16,
+        26,
+        CW_HIT_CLIENT,
+        80,
+        4,
+        20,
+        76,
+        CW_HIT_RESIZE_E,
+    ]
+    assert_eq(unsafe { carrot_window_hit_regions(host, window, (&regions[0]) as CPtr<i32>, 4) }, 1)?
+    assert_eq(unsafe { carrot_window_headless_role(host, window, 50.0, 2.0) }, CW_HIT_RESIZE_N)?
+    assert_eq(unsafe { carrot_window_headless_role(host, window, 50.0, 4.0) }, CW_HIT_MOVE)?
+    assert_eq(unsafe { carrot_window_headless_role(host, window, 85.0, 10.0) }, CW_HIT_CLIENT)?
+    assert_eq(unsafe { carrot_window_headless_role(host, window, 98.0, 10.0) }, CW_HIT_RESIZE_E)?
+    assert_eq(unsafe { carrot_window_size(host, window, 40, 20) }, 1)?
+    assert_eq(unsafe { carrot_window_headless_role(host, window, 39.0, 19.0) }, CW_HIT_MOVE)?
+    let bad: [i32; 5] = [0, 0, 1, 1, 10]
+    assert_eq(unsafe { carrot_window_hit_regions(host, window, (&bad[0]) as CPtr<i32>, 1) }, 0)?
+    let mut many: [i32; 85] = [0; 85]
+    let mut r: usize = 0
+    while r < 17 {
+        many[r * 5 + 2] = 1
+        many[r * 5 + 3] = 1
+        many[r * 5 + 4] = 1 + (r % 9) as i32
+        r += 1
+    }
+    assert_eq(unsafe { carrot_window_hit_regions(host, window, (&many[0]) as CPtr<i32>, 17) }, 0)?
+    assert_eq(unsafe { carrot_window_headless_role(host, window, 39.0, 19.0) }, CW_HIT_MOVE)?
+    assert_eq(unsafe { carrot_window_hit_regions(host, window, CPtr.null(), 1) }, 0)?
+    assert_eq(unsafe { carrot_window_hit_regions(host, window, CPtr.null(), 0) }, 1)?
+    assert_eq(unsafe { carrot_window_headless_role(host, window, 0.0, 0.0) }, CW_HIT_CLIENT)?
+
+    // Modal relationships and minimize rules.
+    assert_eq(unsafe { carrot_window_manage(host, window, 6, other as i32, (other >> 32) as i32) }, 1)?
+    assert_eq(unsafe { carrot_window_manage(host, other, 6, window as i32, (window >> 32) as i32) }, 0)?
+    assert_eq(unsafe { carrot_window_manage(host, window, CW_MANAGE_MINIMIZE, 0, 0) }, 0)?
+    assert_eq(unsafe { carrot_window_manage(host, other, CW_MANAGE_MINIMIZE, 0, 0) }, 0)?
+    assert_eq(unsafe { carrot_window_destroy(host, other) }, 0)?
+    assert_eq(unsafe { carrot_window_manage(host, window, 6, 0, 0) }, 1)?
+    assert_eq(unsafe { carrot_window_manage(host, window, CW_MANAGE_MINIMIZE, 0, 0) }, 1)?
+    assert_eq(unsafe { carrot_window_manage(host, window, CW_MANAGE_RESTORE, 0, 0) }, 1)?
+    assert_eq(unsafe { carrot_window_manage(host, window, 2, 2, 0) }, 0)?
+    assert_eq(unsafe { carrot_window_manage(host, window, CW_MANAGE_MIN_SIZE, 10, 20) }, 1)?
+    assert_eq(unsafe { carrot_window_manage(host, window, CW_MANAGE_MAX_SIZE, 100, 200) }, 1)?
+    assert_eq(unsafe { carrot_window_manage(host, window, CW_MANAGE_DECORATIONS, 0, 0) }, 1)?
+    let mut fields: [i32; 5] = [0; 5]
+    assert_eq(unsafe { carrot_window_geometry(host, window, (&mut fields[0]) as CPtr<i32>) }, 1)?
+    assert_eq(fields[4] & 2, 0)?
+    assert_eq(unsafe { carrot_window_title(host, window, name.as_ptr()) }, 1)?
+    assert_eq(unsafe { carrot_window_title(host, window, 0 as CPtr<CChar>) }, 0)?
+    assert_eq(unsafe { carrot_window_visible(host, window, 0) }, 1)?
+    assert_eq(unsafe { carrot_window_visible(host, window, 1) }, 1)?
+    assert_eq(unsafe { carrot_window_dark(host) }, 1)?
+    assert_eq(unsafe { carrot_window_dark(0) }, -1)?
+    assert_eq(unsafe { carrot_window_cursor(host, window, 22, 1, 0) }, 0)?
+    assert_eq(unsafe { carrot_window_cursor(host, window, 0, 1, 3) }, 0)?
+    assert_eq(unsafe { carrot_window_cursor(host, window, 0, 1, 0) }, 1)?
+    assert_eq(unsafe { carrot_window_edit(host, window, 1, 1.0, 2.0, 3.0, 4.0) }, 1)?
+    assert_eq(unsafe { carrot_window_edit(host, window, 1, f64.NAN, 2.0, 3.0, 4.0) }, 0)?
+    assert_eq(unsafe { carrot_window_edit(host, window, 1, 1.0, 2.0, -1.0, 4.0) }, 0)?
+    let pixel: [u8; 4] = [1, 2, 3, 4]
+    assert_eq(unsafe { carrot_window_set_icon(host, window, 0, (&pixel[0]) as CPtr<u8>, 0) }, 0)?
+    assert_eq(unsafe { carrot_window_set_icon(host, window, 257, (&pixel[0]) as CPtr<u8>, 4) }, 0)?
+    assert_eq(unsafe { carrot_window_set_icon(host, window, 1, (&pixel[0]) as CPtr<u8>, 3) }, 0)?
+    assert_eq(unsafe { carrot_window_set_icon(host, window, 1, (&pixel[0]) as CPtr<u8>, 4) }, 1)?
+    let filters = CString.from("All\0*\0")
+    let empty = CString.from("")
+    assert_eq(
+        unsafe {
+            carrot_window_dialog(
+                host,
+                window,
+                5,
+                3,
+                filters.as_ptr(),
+                "All\0*\0".len(),
+                empty.as_ptr(),
+            )
+        },
+        0,
+    )?
+    assert_eq(
+        unsafe { carrot_window_dialog(host, window, 5, 0, filters.as_ptr(), 0, empty.as_ptr()) },
+        0,
+    )?
+    assert_eq(
+        unsafe {
+            carrot_window_dialog(
+                host,
+                window,
+                11,
+                1,
+                filters.as_ptr(),
+                "All\0*\0".len(),
+                empty.as_ptr(),
+            )
+        },
+        1,
+    )?
+    assert_eq(
+        unsafe {
+            carrot_window_poll(
+                host,
+                (&mut vals[0]) as CPtr<i64>,
+                (&mut coords[0]) as CPtr<f64>,
+                (&mut text[0]) as CPtr<u8>,
+                1024,
+            )
+        },
+        1,
+    )?
+    assert_eq(vals[1] as i32, CW_DIALOG)?
+    assert_eq(vals[5], 11)?
+    let mut layer: u64 = 77
+    assert_eq(unsafe { carrot_window_metal(host, window, 1, &mut layer as CPtr<u64>) }, 0)?
+    assert_eq(layer, 0)?
+    assert(!last_error().is_empty())?
+    assert_eq(unsafe { carrot_window_gamepad_rumble_supported(host, window, 1) }, 0)?
+    assert_eq(unsafe { carrot_window_gamepad_rumble(host, window, 1, 1, 1, 100) }, 0)?
+    assert_eq(unsafe { carrot_window_gamepad_rumble(host, window, 1, 0, 0, 1) }, -1)?
+    assert_eq(unsafe { carrot_window_wait(host, -1) }, 0)?
+    unsafe { carrot_window_close(host) }
+}
+
+test "native tray model validates entries routes enabled commands and retires on close" {
+    let host = unsafe { carrot_window_open_headless() }
+    let name = CString.from("tray")
+    let config = make_config(100, 80, 7)
+    let window = unsafe { carrot_window_create(host, name.as_ptr(), (&config[0]) as CPtr<i32>, 9) }
+    assert(window != 0)?
+    let icon: [u8; 4] = [1, 2, 3, 4]
+    let tip = CString.from("tip")
+    let open = CString.from("Open")
+    let sync_label = CString.from("Sync")
+    assert_eq(unsafe { carrot_window_tray_add(host, window, 1, open.as_ptr(), 5, 1, -1) }, 0)?
+    assert_eq(unsafe { carrot_window_tray_show(host, window, tip.as_ptr(), 0, 1, (&icon[0]) as CPtr<u8>, 0) }, 0)?
+    assert_eq(unsafe { carrot_window_tray_show(host, window, tip.as_ptr(), 1025, 1, (&icon[0]) as CPtr<u8>, 4100) }, 0)?
+    assert_eq(unsafe { carrot_window_tray_show(host, window, tip.as_ptr(), 1, 1, (&icon[0]) as CPtr<u8>, 3) }, 0)?
+    let bad_tip: [u8; 2] = [0xff, 0]
+    assert_eq(
+        unsafe { carrot_window_tray_show(host, window, (&bad_tip[0]) as CPtr<CChar>, 1, 1, (&icon[0]) as CPtr<u8>, 4) },
+        0,
+    )?
+    assert_eq(unsafe { carrot_window_tray_show(host, window, tip.as_ptr(), 1, 1, (&icon[0]) as CPtr<u8>, 4) }, 1)?
+    let other_icon: [u8; 8] = [9, 9, 9, 9, 8, 8, 8, 8]
+    assert_eq(unsafe { carrot_window_tray_icon(host, window, 2, 1, (&other_icon[0]) as CPtr<u8>, 8) }, 1)?
+    assert_eq(unsafe { carrot_window_tray_icon(host, window, 2, 2, (&other_icon[0]) as CPtr<u8>, 8) }, 0)?
+    let empty = CString.from("")
+    assert_eq(unsafe { carrot_window_tray_tooltip(host, window, empty.as_ptr()) }, 1)?
+
+    assert_eq(unsafe { carrot_window_tray_add(host, window, 1, open.as_ptr(), 50, 1, -1) }, 1)?
+    assert_eq(unsafe { carrot_window_tray_add(host, window, 2, sync_label.as_ptr(), 51, 1, 0) }, 1)?
+    assert_eq(unsafe { carrot_window_tray_add(host, window, 2, open.as_ptr(), 52, 1, -1) }, 0)?
+    let blank = CString.from("  ")
+    let newline = CString.from("a\nb")
+    assert_eq(unsafe { carrot_window_tray_add(host, window, 3, blank.as_ptr(), 52, 1, -1) }, 0)?
+    assert_eq(unsafe { carrot_window_tray_add(host, window, 3, newline.as_ptr(), 52, 1, -1) }, 0)?
+    assert_eq(unsafe { carrot_window_tray_add(host, window, 3, open.as_ptr(), 0, 1, -1) }, 0)?
+    assert_eq(unsafe { carrot_window_tray_add(host, window, 3, open.as_ptr(), 65536, 1, -1) }, 0)?
+    assert_eq(unsafe { carrot_window_tray_add(host, window, 65536, open.as_ptr(), 1, 1, -1) }, 0)?
+    assert_eq(unsafe { carrot_window_tray_add(host, window, 3, open.as_ptr(), 1, 1, 2) }, 0)?
+    let updated = CString.from("Sync now")
+    assert_eq(unsafe { carrot_window_tray_update(host, window, 2, updated.as_ptr(), 0, 1) }, 1)?
+    assert_eq(unsafe { carrot_window_tray_update(host, window, 1, open.as_ptr(), 1, 1) }, 0)?
+    assert_eq(unsafe { carrot_window_tray_update(host, window, 9, open.as_ptr(), 1, -1) }, 0)?
+    assert_eq(unsafe { carrot_window_tray_remove(host, window, 9) }, 0)?
+
+    let mut vals: [i64; 8] = [0; 8]
+    let mut coords: [f64; 2] = [0.0; 2]
+    let mut text: [u8; 1024] = [0; 1024]
+    assert_eq(unsafe { carrot_window_headless_tray(host, window, 50) }, 1)?
+    assert_eq(
+        unsafe {
+            carrot_window_poll(
+                host,
+                (&mut vals[0]) as CPtr<i64>,
+                (&mut coords[0]) as CPtr<f64>,
+                (&mut text[0]) as CPtr<u8>,
+                1024,
+            )
+        },
+        1,
+    )?
+    assert_eq(vals[1] as i32, CW_TRAY_COMMAND)?
+    assert_eq(vals[5], 50)?
+    assert_eq(unsafe { carrot_window_headless_tray(host, window, 51) }, 1)?
+    assert_eq(
+        unsafe {
+            carrot_window_poll(
+                host,
+                (&mut vals[0]) as CPtr<i64>,
+                (&mut coords[0]) as CPtr<f64>,
+                (&mut text[0]) as CPtr<u8>,
+                1024,
+            )
+        },
+        0,
+    )?
+    assert_eq(unsafe { carrot_window_tray_remove(host, window, 1) }, 1)?
+    assert_eq(unsafe { carrot_window_tray_remove(host, window, 1) }, 0)?
+    assert_eq(unsafe { carrot_window_headless_tray(host, window, 50) }, 1)?
+    assert_eq(
+        unsafe {
+            carrot_window_poll(
+                host,
+                (&mut vals[0]) as CPtr<i64>,
+                (&mut coords[0]) as CPtr<f64>,
+                (&mut text[0]) as CPtr<u8>,
+                1024,
+            )
+        },
+        0,
+    )?
+    assert_eq(unsafe { carrot_window_tray_add(host, window, 1, open.as_ptr(), 50, 1, -1) }, 1)?
+    let mut i: u32 = 2
+    while (i as usize) < CW_TRAY_ITEM_LIMIT {
+        assert_eq(unsafe { carrot_window_tray_add(host, window, i + 100, open.as_ptr(), i, 1, -1) }, 1)?
+        i += 1
+    }
+    assert_eq(unsafe { carrot_window_tray_add(host, window, 900, open.as_ptr(), 1, 1, -1) }, 0)?
+    let new_tip = CString.from("new")
+    assert_eq(unsafe { carrot_window_tray_show(host, window, new_tip.as_ptr(), 1, 1, (&icon[0]) as CPtr<u8>, 4) }, 1)?
+    assert_eq(unsafe { carrot_window_tray_hide(host, window) }, 1)?
+    assert_eq(unsafe { carrot_window_tray_hide(host, window) }, 1)?
+    assert_eq(unsafe { carrot_window_tray_tooltip(host, window, tip.as_ptr()) }, 0)?
+    assert_eq(unsafe { carrot_window_tray_show(host, window, empty.as_ptr(), 1, 1, (&icon[0]) as CPtr<u8>, 4) }, 1)?
+    assert_eq(unsafe { carrot_window_destroy(host, window) }, 1)?
+    assert_eq(unsafe { carrot_window_tray_hide(host, window) }, 0)?
+    unsafe { carrot_window_close(host) }
+}
+
+test "native image clipboard validates PNGs and extents and text replaces an image" {
+    let tiny_png: [u8; 33] = [
+        0x89,
+        80,
+        78,
+        71,
+        13,
+        10,
+        26,
+        10,
+        0,
+        0,
+        0,
+        1,
+        73,
+        68,
+        65,
+        84,
+        7,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        73,
+        69,
+        78,
+        68,
+        0xae,
+        0x42,
+        0x60,
+        0x82,
+    ]
+    let mut padded: [u8; 36] = [0; 36]
+    let mut i: usize = 0
+    while i < tiny_png.len() {
+        padded[i] = tiny_png[i]
+        i += 1
+    }
+    let mut image = zero_image()
+    assert_eq(unsafe { cw_png_image((&mut padded[0]) as CPtr<u8>, 36, (&mut image) as CPtr<CwImage>) }, 1)?
+    assert_eq(image.format, CW_IMAGE_PNG)?
+    assert_eq(image.length, 33)?
+    unsafe { cw_free_ptr(image.bytes) }
+    assert_eq(unsafe { cw_png_image((&padded[0]) as CPtr<u8>, 32, (&mut image) as CPtr<CwImage>) }, -1)?
+    assert_eq(unsafe { cw_png_image((&padded[0]) as CPtr<u8>, 8, (&mut image) as CPtr<CwImage>) }, -1)?
+    assert_eq(unsafe { cw_png_image(CPtr.null(), 0, (&mut image) as CPtr<CwImage>) }, -1)?
+    assert_eq(unsafe { cw_png_image((&padded[1]) as CPtr<u8>, 35, (&mut image) as CPtr<CwImage>) }, -1)?
+    padded[8] = 0xff
+    assert_eq(unsafe { cw_png_image((&padded[0]) as CPtr<u8>, 36, (&mut image) as CPtr<CwImage>) }, -1)?
+
+    let host = unsafe { carrot_window_open_headless() }
+    let name = CString.from("image")
+    let config = make_config(100, 80, 7)
+    let window = unsafe { carrot_window_create(host, name.as_ptr(), (&config[0]) as CPtr<i32>, 9) }
+    assert(window != 0)?
+    let mut info: [i32; 3] = [0; 3]
+    let mut length: usize = 0
+    let pixels: [u8; 8] = [1, 2, 3, 0, 5, 6, 7, 128]
+    assert(
+        unsafe {
+            carrot_window_image_get(host, window, (&mut info[0]) as CPtr<i32>, &mut length as CPtr<usize>)
+        }.is_null(),
+    )?
+    assert_eq(info[0], 0)?
+    assert_eq(
+        unsafe {
+            carrot_window_image_set(host, window, 2, 1, (&pixels[0]) as CPtr<u8>, 8, (&tiny_png[0]) as CPtr<u8>, 33)
+        },
+        1,
+    )?
+    let got = unsafe { carrot_window_image_get(host, window, (&mut info[0]) as CPtr<i32>, &mut length as CPtr<usize>) }
+    assert(unsafe { !got.is_null() })?
+    assert_eq(info[0], CW_IMAGE_RGBA)?
+    assert_eq(info[1], 2)?
+    assert_eq(info[2], 1)?
+    assert_eq(length, 8)?
+    assert_eq(unsafe { *got }, 1)?
+    assert_eq(unsafe { *(got + 7) }, 128)?
+    unsafe { carrot_window_free(got) }
+    assert_eq(
+        unsafe {
+            carrot_window_image_set(host, window, 2, 2, (&pixels[0]) as CPtr<u8>, 8, (&tiny_png[0]) as CPtr<u8>, 33)
+        },
+        0,
+    )?
+    assert_eq(
+        unsafe {
+            carrot_window_image_set(host, window, 0, 1, (&pixels[0]) as CPtr<u8>, 0, (&tiny_png[0]) as CPtr<u8>, 33)
+        },
+        0,
+    )?
+    assert_eq(
+        unsafe {
+            carrot_window_image_set(host, window, 2, 1, (&pixels[0]) as CPtr<u8>, 8, (&pixels[0]) as CPtr<u8>, 8)
+        },
+        0,
+    )?
+    assert_eq(
+        unsafe {
+            carrot_window_image_set(
+                host,
+                window,
+                2,
+                1,
+                (&pixels[0]) as CPtr<u8>,
+                8,
+                (&tiny_png[0]) as CPtr<u8>,
+                CW_IMAGE_PNG_BYTES + 1,
+            )
+        },
+        0,
+    )?
+    assert_eq(unsafe { carrot_window_clipboard_set(host, window, name.as_ptr(), 4 as usize) }, 1)?
+    assert(
+        unsafe {
+            carrot_window_image_get(host, window, (&mut info[0]) as CPtr<i32>, &mut length as CPtr<usize>)
+        }.is_null(),
+    )?
+    assert_eq(info[0], 0)?
+    unsafe { carrot_window_close(host) }
+}
+
+test "native clipboard text is bounded and exposes exact errors" {
+    let host = unsafe { carrot_window_open_headless() }
+    let name = CString.from("clip")
+    let config = make_config(100, 80, 7)
+    let window = unsafe { carrot_window_create(host, name.as_ptr(), (&config[0]) as CPtr<i32>, 9) }
+    let mut bytes = List<u8>.new()
+    let mut i = 0
+    while i < 1048577 {
+        bytes.push(0)
+        i += 1
+    }
+    let mut written: usize = 0
+    assert_eq(
+        unsafe {
+            carrot_window_clipboard_get(
+                host,
+                window,
+                (&mut bytes[0]) as CPtr<u8>,
+                bytes.len(),
+                &mut written as CPtr<usize>,
+            )
+        },
+        0,
+    )?
+    let text = CString.from("hello")
+    assert_eq(unsafe { carrot_window_clipboard_set(host, window, text.as_ptr(), 5) }, 1)?
+    assert_eq(
+        unsafe {
+            carrot_window_clipboard_get(
+                host,
+                window,
+                (&mut bytes[0]) as CPtr<u8>,
+                bytes.len(),
+                &mut written as CPtr<usize>,
+            )
+        },
+        1,
+    )?
+    assert_eq(written, 5)?
+    assert_eq(bytes[0], 104)?
+    assert_eq(bytes[1], 101)?
+    assert_eq(bytes[4], 111)?
+    let bad: [u8; 2] = [0x61, 0]
+    assert_eq(unsafe { carrot_window_clipboard_set(host, window, (&bad[0]) as CPtr<CChar>, 2) }, 0)?
+    unsafe { carrot_window_close(host) }
+}
+
+test "native model text tray square and drag helpers preserve the C contracts" {
+    assert_eq(unsafe { cw_text_valid(CPtr.null(), 0) }, 1)?
+    let valid = "héllo".as_bytes()
+    assert_eq(unsafe { cw_text_valid((&valid[0]) as CPtr<CChar>, valid.len()) }, 1)?
+    let overlong: [u8; 2] = [0xc0, 0x80]
+    assert_eq(unsafe { cw_text_valid((&overlong[0]) as CPtr<CChar>, 2) }, 0)?
+    let surrogate: [u8; 3] = [0xed, 0xa0, 0x80]
+    assert_eq(unsafe { cw_text_valid((&surrogate[0]) as CPtr<CChar>, 3) }, 0)?
+    let truncated: [u8; 2] = [0xc3, 0xa9]
+    assert_eq(unsafe { cw_text_valid((&truncated[0]) as CPtr<CChar>, 1) }, 0)?
+    let zero: [u8; 3] = [0x61, 0, 0x62]
+    assert_eq(unsafe { cw_text_valid((&zero[0]) as CPtr<CChar>, 3) }, 0)?
+    let long = CString.from("0123456789")
+    assert_eq(unsafe { cw_text_length(long.as_ptr(), 4) }, 5)?
+    assert_eq(unsafe { cw_text_length(long.as_ptr(), 20) }, 10)?
+
+    let mut map = CwHitMap { count: 0, regions: [[0; 5]; 16] }
+    // Build a contiguous five-int region in a local array.
+    let valid_regions: [i32; 5] = [1, 2, 10, 20, CW_HIT_MOVE]
+    assert_eq(unsafe { cw_hits_valid((&valid_regions[0]) as CPtr<i32>, 1) }, 1)?
+    unsafe { cw_hits_set(&mut map as CPtr<CwHitMap>, (&valid_regions[0]) as CPtr<i32>, 1) }
+    assert_eq(unsafe { cw_hits_role(&mut map as CPtr<CwHitMap>, 1.0, 2.0) }, CW_HIT_MOVE)?
+    assert_eq(unsafe { cw_hits_role(&mut map as CPtr<CwHitMap>, 12.0, 2.0) }, CW_HIT_CLIENT)?
+
+    let mut drag = CwDrag { active: 0, entered: 0, moved: 0, left: 0, x: 0.0, y: 0.0 }
+    unsafe { cw_drag_over(&mut drag as CPtr<CwDrag>, 5.0, 6.0) }
+    unsafe { cw_drag_over(&mut drag as CPtr<CwDrag>, 7.0, 8.0) }
+    let mut event = zero_event()
+    assert_eq(unsafe { cw_drag_next(&mut drag as CPtr<CwDrag>, 9, &mut event as CPtr<CwEvent>) }, 1)?
+    assert_eq(event.kind, CW_DRAG_ENTER)?
+    assert_eq(event.x, 7.0)?
+    assert_eq(event.y, 8.0)?
+    assert_eq(event.window, 9)?
+    assert_eq(unsafe { cw_drag_next(&mut drag as CPtr<CwDrag>, 9, &mut event as CPtr<CwEvent>) }, 0)?
+    unsafe { cw_drag_over(&mut drag as CPtr<CwDrag>, 1.0, 1.0) }
+    unsafe { cw_drag_over(&mut drag as CPtr<CwDrag>, 2.0, 2.0) }
+    assert_eq(unsafe { cw_drag_next(&mut drag as CPtr<CwDrag>, 9, &mut event as CPtr<CwEvent>) }, 1)?
+    assert_eq(event.kind, CW_DRAG_MOVE)?
+    assert_eq(unsafe { cw_drag_next(&mut drag as CPtr<CwDrag>, 9, &mut event as CPtr<CwEvent>) }, 0)?
+    unsafe { cw_drag_end(&mut drag as CPtr<CwDrag>) }
+    assert_eq(unsafe { cw_drag_next(&mut drag as CPtr<CwDrag>, 9, &mut event as CPtr<CwEvent>) }, 1)?
+    assert_eq(event.kind, CW_DRAG_LEAVE)?
+    assert_eq(unsafe { cw_drag_next(&mut drag as CPtr<CwDrag>, 9, &mut event as CPtr<CwEvent>) }, 0)?
+
+    // Square tray icon: transparent pixels never darken the edge.
+    let two: [u8; 8] = [200, 100, 50, 255, 0, 0, 0, 0]
+    let mut tray = unsafe {
+        CwTray {
+            width: 2,
+            height: 1,
+            rgba: (&two[0]) as CPtr<u8>,
+            tooltip: 0 as CPtr<CChar>,
+            count: 0,
+            serials: 0,
+            items: [CwTrayItem { id: 0, command: 0, enabled: 0, checked: 0, label: 0 as CPtr<CChar>, serial: 0 }; 256],
+        }
+    }
+    let mut square: [u8; 64] = [0; 64]
+    unsafe { cw_tray_square(&mut tray as CPtr<CwTray>, 4, (&mut square[0]) as CPtr<u8>) }
+    assert_eq(square[3], 0)?
+    assert_eq(square[16], 200)?
+    assert_eq(square[19], 255)?
+    assert_eq(square[27], 0)?
+    assert_eq(square[51], 0)?
+    unsafe { cw_tray_square(&mut tray as CPtr<CwTray>, 1, (&mut square[0]) as CPtr<u8>) }
+    assert_eq(square[0], 200)?
+    assert_eq(square[1], 100)?
+    assert_eq(square[2], 50)?
+    assert_eq(square[3], 128)?
+
+    let tip = CString.from("tip")
+    let copy = unsafe { cw_tray_copy(tip.as_ptr(), 4096) }
+    assert(unsafe { !copy.is_null() })?
+    let copy_text = unsafe { CStr.to_string(copy) }
+    assert_eq(copy_text.as_str(), "tip")?
+    unsafe { cw_free_ptr(copy as CPtr<u8>) }
+    let spaces = CString.from("   ")
+    assert(unsafe { cw_tray_label(spaces.as_ptr()).is_null() })?
+    let label = CString.from("Save & close")
+    let label_copy = unsafe { cw_tray_label(label.as_ptr()) }
+    let label_text = unsafe { CStr.to_string(label_copy) }
+    assert_eq(label_text.as_str(), "Save & close")?
+    unsafe { cw_free_ptr(label_copy as CPtr<u8>) }
+    let pixels = unsafe { cw_tray_pixels(2, 1, (&two[0]) as CPtr<u8>, 8) }
+    assert(unsafe { !pixels.is_null() })?
+    assert_eq(unsafe { *pixels }, 200)?
+    unsafe { cw_free_ptr(pixels) }
+    assert(unsafe { cw_tray_pixels(0, 1, (&two[0]) as CPtr<u8>, 0).is_null() })?
+}

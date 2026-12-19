@@ -1,20 +1,25 @@
 # Native desktop host
 
-`carrot_ui.c` is a bridge over `packages/window`'s native OS
-backends: Wayland, X11, Win32, Cocoa, and a Headless backend for CI and
+`src/native_bridge.ct` is the pure-Carrot bridge over `packages/window`'s native
+OS backends: Wayland, X11, Win32, Cocoa, and a Headless backend for CI and
 tests. All windowing, input, clipboard, IME, GPU handles, software
 presentation, and file dialogs route through `carrot_window_*`. Select the backend with
 `CARROT_WINDOW_BACKEND=wayland|x11|win32|cocoa|headless`. OS-native
 accessibility (AccessKit), system preferences, notifications, and native
-menu bars live alongside this bridge. See
+menu bars live alongside this bridge. It exports the existing `carrot_ui_*` C
+ABI as Carrot `c fn` definitions so Radish's public Carrot API and native
+embedders keep the same contract. See
 [the platform design](../../../spec/ui-platform.md) for deployment.
 
-`accesskit.h` is the unmodified C header from [AccessKit C
+`accesskit.h` is the unmodified upstream C header from [AccessKit C
 0.24.0](https://github.com/AccessKit/accesskit-c/tree/0.24.0),
 commit `ce2ce6f463609c61b96f4b35bb7d85b609c15f1c`, under the MIT
-licence in `LICENSE.accesskit`. Build that release with
-`cargo build --release --locked` in its own checkout. Install the
-resulting shared library on the loader's search path as
+licence in `LICENSE.accesskit`. It is retained as the pinned ABI reference and
+for the controlled C mock providers used by the offline tests; no C bridge is
+compiled into the package. The Carrot bridge declares the needed `: C` records
+and checks their layout, then loads the provider dynamically with the OS
+loader. Build that release with `cargo build --release --locked` in its own
+checkout. Install the resulting shared library on the loader's search path as
 `libaccesskit-0.24.0.so`, `libaccesskit-0.24.0.dylib` or
 `accesskit-0.24.0.dll`, or set `CARROT_ACCESSKIT_LIBRARY` to the absolute
 path to that exact library. AccessKit's ABI is release-specific; do not
@@ -50,8 +55,14 @@ window-manager decorations. Wayland intentionally supplies no global window
 origin. Native screen-reader bounds, focus, event delivery and announcements
 need platform testing; desktop provider availability is not parity evidence.
 
-On Linux, `python3 tests/check_radish_native_access.py` builds a C mock exporting
-the pinned provider symbols and exercises worker-thread activation/actions,
-multiple windows, stale callbacks, owned text, geometry, bounded queues, full
-projection ownership and missing-provider fallback without a desktop.
-This verifies the bridge, not actual AT-SPI, UI Automation or VoiceOver behavior.
+The former NativeRunner, conversation-queue, menu, preferences, notification,
+keyboard and host-path C fixtures are now Carrot tests in
+`src/native_bridge.ct`: menu shortcuts and Cocoa key equivalents, AccessKit
+provider discovery/retry states, the full owner-only NativeRunner adapter lease
+with worker-thread activation/actions and bounded queues, and the injected Win32
+notification lifecycle. On Linux, `python3 tests/check_radish_native_access.py`
+builds a temporary C mock exporting the pinned provider symbols and runs the
+gated Carrot adapter test without a desktop. `tests/check_accesskit_provider.py`
+runs the discovery/integrity fixtures and a staged pure-Carrot provider smoke.
+This verifies the bridge; it does not certify actual AT-SPI, UI Automation or
+VoiceOver behavior.

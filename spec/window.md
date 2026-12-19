@@ -96,9 +96,10 @@ or invalid geometry is an error, as are stale or foreign owners. Other
 backends explicitly report unsupported for this AppKit-only method. No
 existing Win32 reporting, or window placement behavior changes.
 
-The native bridge is compiler-owned and allowlisted alongside GPU/fonts/Radish.
-Neither an app's C files nor `CARROT_PACKAGES` can replace it. Linux loads system
-`libX11` or `libwayland-client`; no runtime is fetched or shell command run.
+The native bridge is pure Carrot source in the official `window` package
+(`native_host.ct` and `native_*.ct`) alongside GPU/fonts/Radish; the compiler
+embeds no package C shims. Linux loads system `libX11` or `libwayland-client`;
+no runtime is fetched or shell command run.
 `capabilities()` reports implemented transport services, not desktop test evidence.
 The X11 slice provides real Xlib handles, lifetime/event routing, ordinary keys,
 XIM committed text when available (Latin-1 fallback otherwise), pointer events,
@@ -117,12 +118,12 @@ exactly. A resize between query and submission fails safely and can be retried.
 No caller pixel pointer is retained. The X11 path caches an owned native-format
 image, validates its masks/stride, and converts 16/24/32-bit byte order explicitly.
 
-Tests: `packages/window/tests/native_transport.c` validates registry generations,
-foreign IDs, bounded event decoding and X11 software conversion without opening
-a display; `--native-x11` opts into real connection/lifecycle/blit submission.
-`packages/window/examples/native.ct` is the user-run desktop smoke entry point.
-The package's `native.ct` tests validate the typed event adapter. This is staged
-implementation, not a claim that #1639 or native desktop parity is complete.
+Tests: the pure-Carrot `packages/window/src/native_transport_tests.ct` and
+`native_*_tests.ct` validate registry generations, foreign IDs, bounded event
+decoding, platform helper codecs and X11 software conversion without opening a
+display. `packages/window/examples/native.ct` is the user-run desktop smoke entry
+point. The package's `native.ct` tests validate the typed event adapter. This is
+staged implementation, not a claim that #1639 or native desktop parity is complete.
 
 **WIN10 (Optional native services and ownership).** Native clipboard reads take
 one snapshot of at most 1 MiB, distinguishing absent text from an empty string;
@@ -351,6 +352,6 @@ message box, and look up a hit region. They fail on a real desktop.
 
 WIN11 to WIN16 are tested by `packages/window/src/desktop_service_tests.ct`, by
 `packages/radish/src/desktop_service_tests.ct` with
-`CARROT_WINDOW_BACKEND=headless CARROT_UI_TEST_DESKTOP=1`, and by the C fixtures
-that `python3 tests/check_native_window.py` builds for the host. The manual
-checks are in `docs/desktop-verification-1639-1759.md`.
+`CARROT_WINDOW_BACKEND=headless CARROT_UI_TEST_DESKTOP=1`, and by the pure-Carrot
+transport tests that `python3 tests/check_native_window.py` runs for the host. The
+manual checks are in `docs/desktop-verification-1639-1759.md`.

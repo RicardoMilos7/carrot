@@ -175,7 +175,7 @@ where
     Result.Err(WindowError.InvalidHandle)
 }
 
-// Values deliberately match host_window_control.h, not Carrot enum tags.
+// Values deliberately match the Carrot native_bridge window controls, not Carrot enum tags.
 fn control_args(command: WindowControl): (i32, i32, i32) {
     match command {
         WindowControl.Resize(w, h) => (1, w, h),

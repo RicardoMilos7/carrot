@@ -124,7 +124,7 @@ fn cocoa_keycode_to_keycode(vk: u16): KeyCode {
     }
 }
 
-/// Maps a `CursorIcon` to the AppKit `NSCursor` selector name used by the Cocoa C shim.
+/// Maps a `CursorIcon` to the AppKit `NSCursor` selector name used by the native backend.
 fn cocoa_cursor_selector(icon: CursorIcon): str {
     match icon {
         CursorIcon.Default => "arrowCursor",

@@ -16,8 +16,7 @@ fn main() {
 ```
 
 - **Window.** Use `window`'s native backends (Win32, Cocoa, Wayland, X11, and
-  headless) through the private C11 bridge in
-  `packages/radish/native/carrot_ui.c`. Consume `window`'s IDs, event vocabulary
+  headless) through the private Carrot desktop bridge in `packages/radish`. Consume `window`'s IDs, event vocabulary
   and raw surface handles (#623). The host supplies real HWND, Xlib or
   Wayland handles, or a host-owned CAMetalLayer. Synthetic handles are
   never passed to a graphics driver. No extra GUI event loop (GTK, Qt,
@@ -45,9 +44,9 @@ fn main() {
   NSAccessibility and AT-SPI instead of three implementations of widget
   semantics. A missing adapter does not disable keyboard navigation or
   headless validation.
-- **Distribution.** Ship the Carrot sources and the narrow C bridge with
-  the official package (#536). The bridge uses private function tables:
-  callbacks, borrowed pointer lifetimes and C unions stay on the C side.
+- **Distribution.** Ship the Carrot sources with the official packages (#536).
+  The native bridges use private function tables and C declarations for OS
+  callbacks, borrowed pointer lifetimes and C layouts, with the glue in Carrot.
   Do not require per-app bindgen, download dependencies at build time or
   link optional runtimes into headless applications. Windowing uses only
   libraries that the operating system or desktop session supplies, so an app
@@ -114,12 +113,12 @@ Radish window to another.
 The optional square RGBA8 icon is copied before the call returns. Native
 custom frame hit regions are half-open client-space rectangles, first match wins, and an empty
 list detaches the native handler.
-The 16-region bound and C-owned snapshot keep OS hit tests free of application
+The 16-region bound and owned bridge snapshot keep OS hit tests free of application
 callbacks or borrowed frame data. Named `Client` regions preserve interactive input inside a
 larger `Drag` rectangle. Unsupported icon/hit capabilities are not silently emulated; Wayland icon support depends on its toplevel icon protocol.
 
-`packages/window/tests/native_transport.c` and the headless backend test API and lifetime contracts, not
-actual platform window manager policies.
+The pure-Carrot transport tests in `packages/window/src/native_transport_tests.ct` and the headless backend
+test API cover lifetime contracts, not actual platform window manager policies.
 
 ## Per-window themes (#1692)
 
@@ -145,7 +144,7 @@ either `*` or semicolon-separated extensions (no leading dot or glob).
 An extension may have multiple dot-separated components, each one or more
 ASCII letters, digits, hyphens or underscores. Both fields are limited to
 255 UTF-8 bytes, so the entire NUL-delimited native payload is at most
-16 KiB. The input is validated before dispatch. The main-thread C bridge
+16 KiB. The input is validated before dispatch. The main-thread native bridge
 copies this payload and the starting path into one allocation that lives
 through the chooser callback, even when the window is already gone.
 
@@ -214,16 +213,13 @@ process launches on a desktop, excluding build time). Report platform,
 provider, driver and cold start separately. Do not equate opening a
 headless window with drawing the first application frame.
 
-The C bridge has fixtures that need no display. From `packages/radish` on Linux:
+The bridge has fixtures that need no display. From `packages/radish` on Linux:
 
 ```sh
-cc -std=c11 -O2 -Wall -Wextra -Werror tests/desktop_keys.c ../window/native/carrot_window.c \
-  -pthread -ldl -lm -o /tmp/ui-keys
-/tmp/ui-keys
 CARROT_WINDOW_BACKEND=headless CARROT_UI_TEST_DESKTOP=1 carrot test .
 ```
 
-The last command runs the desktop suite against the headless window backend:
+The command runs the desktop suite against the headless window backend:
 independent window lifetimes, close guards, effects and software presentation.
 It is **not** a test of native menus, assistive technology or GPU presentation.
 
@@ -556,7 +552,7 @@ OS signing and store submission are separate work.
 ## Native-window migration (#1639)
 
 `window.NativeEventLoop` is the explicit, real-native transport.
-`Runner` and `WindowSet` run on the same backends through the C bridge. Headless
+`Runner` and `WindowSet` run on the same backends through the Carrot bridge. Headless
 rendering remains dependency-free. Native windows, raw handles and software
 submission can be tested independently with `packages/window/examples/native.ct`.
 The transport's capability bits describe implemented services, not a production

@@ -1,0 +1,413 @@
+//! Optional GameController polling on the owner thread. Extended profiles map
+//! to the common ABI. Pure Carrot port of `host_cocoa_gamepad.h`.
+
+priv use std.cstring.CString
+
+priv use native_common.{CW_GAMEPAD, cw_free_ptr, cw_memcpy, cw_memset, cw_strlen, cw_zalloc}
+
+use native_cocoa_base.{
+    CwCocoaGamepads,
+    CwCocoaLoop,
+    CwCocoaPad,
+    CwCocoaPadSample,
+    CwCocoaWindow,
+    cw_cocoa_base_utf8_prefix,
+    cw_cocoa_boolean,
+    cw_cocoa_dlopen_path,
+    cw_cocoa_double,
+    cw_cocoa_get_class,
+    cw_cocoa_id,
+    cw_cocoa_number,
+    cw_cocoa_queue,
+    cw_cocoa_reserve,
+    cw_cocoa_responds,
+    cw_cocoa_rt,
+    cw_cocoa_sel,
+    cw_cocoa_void,
+    cw_cocoa_zero_event,
+    cw_cocoa_zero_pad_sample,
+}
+
+const CW_COCOA_PADS: usize = 16
+const CW_COCOA_PAD_BUTTONS: usize = 17
+const CW_COCOA_PAD_AXES: usize = 6
+
+static mut COCOA_GAMECONTROLLER_LIBRARY: usize = 0
+static mut COCOA_LAST_GAMEPAD: u32 = 0
+
+priv fn cw_cocoa_base_pad_normal(value: f64, trigger: i32): f64 {
+    if !value.is_finite() {
+        return 0.0
+    }
+    let lower = if trigger != 0 { 0.0 } else { -1.0 }
+    if value < lower {
+        return lower
+    }
+    if value > 1.0 {
+        return 1.0
+    }
+    value
+}
+
+priv unsafe fn cw_cocoa_pad_owner(loop_ptr: CPtr<CwCocoaLoop>, token: u64): CPtr<CwCocoaWindow> {
+    if token == 0 {
+        return CPtr.null()
+    }
+    let mut host = (*loop_ptr).windows
+    while !host.is_null() {
+        if (*host).live != 0 && (*host).token == token {
+            return host
+        }
+        host = (*host).next
+    }
+    CPtr.null()
+}
+
+priv unsafe fn cw_cocoa_pad_disconnect(loop_ptr: CPtr<CwCocoaLoop>, pad: CPtr<CwCocoaPad>): i32 {
+    let old = cw_cocoa_pad_owner(loop_ptr, (*pad).owner)
+    if !old.is_null() && (*loop_ptr).closing == 0 {
+        if cw_cocoa_reserve(loop_ptr, 1) == 0 {
+            return 0
+        }
+        let mut event = cw_cocoa_zero_event()
+        event.kind = CW_GAMEPAD
+        event.a = 1
+        event.code = (*pad).id
+        cw_cocoa_queue(old, event)
+    }
+    (*pad).owner = 0
+    (*pad).previous = cw_cocoa_zero_pad_sample()
+    1
+}
+
+priv unsafe fn cw_cocoa_pad_sample(
+    loop_ptr: CPtr<CwCocoaLoop>,
+    host: CPtr<CwCocoaWindow>,
+    pad: CPtr<CwCocoaPad>,
+    sample: CPtr<CwCocoaPadSample>,
+): i32 {
+    let owner: u64 = if !host.is_null() { (*host).token } else { 0 }
+    if (*pad).owner != owner && cw_cocoa_pad_disconnect(loop_ptr, pad) == 0 {
+        return 0
+    }
+    if host.is_null() {
+        return 1
+    }
+    let connect: i32 = if (*pad).owner == 0 { 1 } else { 0 }
+    let mut events: usize = connect as usize
+    let mut i: usize = 0
+    while i < CW_COCOA_PAD_BUTTONS {
+        let bit: u32 = (1 as u32) << (i as u32)
+        if (((*sample).pressed ^ (*pad).previous.pressed) & bit) != 0
+            || (*sample).buttons[i] != (*pad).previous.buttons[i] {
+            events += 1
+        }
+        i += 1
+    }
+    let mut a: usize = 0
+    while a < CW_COCOA_PAD_AXES {
+        if (*sample).axes[a] != (*pad).previous.axes[a] {
+            events += 1
+        }
+        a += 1
+    }
+    if events == 0 {
+        return 1
+    }
+    if cw_cocoa_reserve(loop_ptr, events) == 0 {
+        return 0
+    }
+    let mut event = cw_cocoa_zero_event()
+    event.kind = CW_GAMEPAD
+    event.code = (*pad).id
+    if connect != 0 {
+        event.length = cw_strlen((&mut (*pad).name[0]) as CPtr<CChar>)
+        cw_memcpy(
+            (&mut event.text[0]) as CPtr<u8>,
+            (&mut (*pad).name[0]) as CPtr<u8>,
+            event.length,
+        )
+        cw_cocoa_queue(host, event)
+        event.length = 0
+    }
+    event.a = 2
+    i = 0
+    while i < CW_COCOA_PAD_BUTTONS {
+        let bit: u32 = (1 as u32) << (i as u32)
+        if (((*sample).pressed ^ (*pad).previous.pressed) & bit) == 0
+            && (*sample).buttons[i] == (*pad).previous.buttons[i] {
+            i += 1
+            continue
+        }
+        event.scan = i as u32
+        event.b = if ((*sample).pressed & bit) != 0 { 1 } else { 0 }
+        event.x = (*sample).buttons[i]
+        cw_cocoa_queue(host, event)
+        i += 1
+    }
+    event.a = 3
+    event.b = 0
+    a = 0
+    while a < CW_COCOA_PAD_AXES {
+        if (*sample).axes[a] == (*pad).previous.axes[a] {
+            a += 1
+            continue
+        }
+        event.scan = a as u32
+        event.x = (*sample).axes[a]
+        cw_cocoa_queue(host, event)
+        a += 1
+    }
+    (*pad).owner = owner
+    (*pad).previous = *sample
+    1
+}
+
+priv unsafe fn cw_cocoa_pad_value(element: CPtr<CVoid>): f64 {
+    if element.is_null() {
+        return 0.0
+    }
+    let send = (*cw_cocoa_rt()).send
+    let f = send as c fn(CPtr<CVoid>, CPtr<CVoid>): f32
+    f(element, cw_cocoa_sel("value")) as f64
+}
+
+priv unsafe fn cw_cocoa_pad_read(profile: CPtr<CVoid>): CwCocoaPadSample {
+    let buttons: [str; 13] = [
+        "buttonA",
+        "buttonB",
+        "buttonX",
+        "buttonY",
+        "leftShoulder",
+        "rightShoulder",
+        "leftTrigger",
+        "rightTrigger",
+        "buttonOptions",
+        "buttonMenu",
+        "buttonHome",
+        "leftThumbstickButton",
+        "rightThumbstickButton",
+    ]
+    let dpad: [str; 4] = ["up", "down", "left", "right"]
+    let mut sample = cw_cocoa_zero_pad_sample()
+    let directions = cw_cocoa_id(profile, "dpad")
+    let mut i: usize = 0
+    while i < CW_COCOA_PAD_BUTTONS {
+        let mut button: CPtr<CVoid> = CPtr.null()
+        if i < 13 {
+            if i < 8 || cw_cocoa_responds(profile, buttons[i]) != 0 {
+                button = cw_cocoa_id(profile, buttons[i])
+            }
+        } else {
+            button = cw_cocoa_id(directions, dpad[i - 13])
+        }
+        if !button.is_null() {
+            if cw_cocoa_boolean(button, "isPressed") != 0 {
+                sample.pressed = sample.pressed | ((1 as u32) << (i as u32))
+            }
+            sample.buttons[i] = cw_cocoa_base_pad_normal(cw_cocoa_pad_value(button), 1)
+        }
+        i += 1
+    }
+    let sticks: [str; 2] = ["leftThumbstick", "rightThumbstick"]
+    i = 0
+    while i < 2 {
+        let stick = cw_cocoa_id(profile, sticks[i])
+        sample.axes[i * 2] = cw_cocoa_base_pad_normal(
+            cw_cocoa_pad_value(cw_cocoa_id(stick, "xAxis")),
+            0,
+        )
+        sample.axes[i * 2 + 1] = cw_cocoa_base_pad_normal(
+            cw_cocoa_pad_value(cw_cocoa_id(stick, "yAxis")),
+            0,
+        )
+        i += 1
+    }
+    sample.axes[4] = sample.buttons[6]
+    sample.axes[5] = sample.buttons[7]
+    sample
+}
+
+priv unsafe fn cw_cocoa_pad_name(pad: CPtr<CwCocoaPad>, controller: CPtr<CVoid>) {
+    let vendor = if cw_cocoa_responds(controller, "vendorName") != 0 {
+        cw_cocoa_id(controller, "vendorName")
+    } else {
+        CPtr.null()
+    }
+    let mut name_ptr: CPtr<CChar> = CPtr.null()
+    if !vendor.is_null() {
+        let send = (*cw_cocoa_rt()).send
+        let f = send as c fn(CPtr<CVoid>, CPtr<CVoid>): CPtr<CChar>
+        name_ptr = f(vendor, cw_cocoa_sel("UTF8String"))
+    }
+    let fallback = CString.from("Game Controller")
+    let source: CPtr<CChar> = if !name_ptr.is_null() && *((name_ptr as CPtr<u8>)) != 0 {
+        name_ptr
+    } else {
+        fallback.as_ptr()
+    }
+    let length = cw_cocoa_base_utf8_prefix(source, cw_strlen(source), 127)
+    cw_memcpy(
+        (&mut (*pad).name[0]) as CPtr<u8>,
+        source as CPtr<u8>,
+        length,
+    )
+    (*pad).name[length] = 0
+}
+
+priv unsafe fn cw_cocoa_gamepads_open(loop_ptr: CPtr<CwCocoaLoop>): i32 {
+    if COCOA_GAMECONTROLLER_LIBRARY == 0 {
+        let library = cw_cocoa_dlopen_path(
+            "/System/Library/Frameworks/GameController.framework/GameController",
+        )
+        COCOA_GAMECONTROLLER_LIBRARY = library as usize
+    }
+    let library = COCOA_GAMECONTROLLER_LIBRARY as CPtr<CVoid>
+    if library.is_null() {
+        return 0
+    }
+    let class = cw_cocoa_get_class("GCController")
+    if cw_cocoa_responds(class, "controllers") == 0 {
+        return 0
+    }
+    let send = (*cw_cocoa_rt()).send
+    let instances = send as c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>): u8
+    if instances(
+        class,
+        cw_cocoa_sel("instancesRespondToSelector:"),
+        cw_cocoa_sel("extendedGamepad"),
+    ) ==
+        0 {
+        return 0
+    }
+    let pads = cw_zalloc(1, CwCocoaGamepads.size()) as CPtr<CwCocoaGamepads>
+    if pads.is_null() {
+        return 0
+    }
+    (*pads).controller_class = class
+    (*pads).last_poll = -1.0
+    (*loop_ptr).gamepads = pads
+    1
+}
+
+priv unsafe fn cw_cocoa_gamepads_close(loop_ptr: CPtr<CwCocoaLoop>) {
+    let pads = (*loop_ptr).gamepads
+    if pads.is_null() {
+        return
+    }
+    let mut i: usize = 0
+    while i < CW_COCOA_PADS {
+        let slot = (&mut (*pads).slots[i]) as CPtr<CwCocoaPad>
+        if !(*slot).controller.is_null() {
+            cw_cocoa_void((*slot).controller, "release")
+        }
+        i += 1
+    }
+    cw_free_ptr(pads as CPtr<u8>)
+    (*loop_ptr).gamepads = CPtr.null()
+}
+
+priv unsafe fn cw_cocoa_gamepads_poll(loop_ptr: CPtr<CwCocoaLoop>) {
+    let pads = (*loop_ptr).gamepads
+    if pads.is_null() || (*loop_ptr).failed != 0 || (*loop_ptr).closing != 0 {
+        return
+    }
+    let key = if cw_cocoa_boolean((*loop_ptr).app, "isActive") != 0 {
+        cw_cocoa_id((*loop_ptr).app, "keyWindow")
+    } else {
+        CPtr.null()
+    }
+    let mut host = (*loop_ptr).windows
+    while !host.is_null() && ((*host).live == 0 || (*host).window != key) {
+        host = (*host).next
+    }
+    let focus: u64 = if !host.is_null() { (*host).token } else { 0 }
+    let process = cw_cocoa_id(cw_cocoa_get_class("NSProcessInfo"), "processInfo")
+    let now = cw_cocoa_double(process, "systemUptime")
+    if focus == (*pads).focus && now >= (*pads).last_poll && now - (*pads).last_poll < 0.004 {
+        return
+    }
+    (*pads).last_poll = now
+    (*pads).focus = focus
+    let controllers = cw_cocoa_id((*pads).controller_class, "controllers")
+    let mut count = cw_cocoa_number(controllers, "count")
+    if count > 64 {
+        count = 64
+    }
+    let mut i: usize = 0
+    while i < CW_COCOA_PADS {
+        let slot = (&mut (*pads).slots[i]) as CPtr<CwCocoaPad>
+        (*slot).seen = 0
+        i += 1
+    }
+    i = 0
+    while i < count {
+        let send = (*cw_cocoa_rt()).send
+        let at = send as c fn(CPtr<CVoid>, CPtr<CVoid>, usize): CPtr<CVoid>
+        let controller = at(controllers, cw_cocoa_sel("objectAtIndex:"), i)
+        if cw_cocoa_responds(controller, "extendedGamepad") == 0 {
+            i += 1
+            continue
+        }
+        if cw_cocoa_responds(controller, "isSnapshot") != 0 && cw_cocoa_boolean(controller, "isSnapshot") != 0 {
+            i += 1
+            continue
+        }
+        let profile = cw_cocoa_id(controller, "extendedGamepad")
+        if profile.is_null() {
+            i += 1
+            continue
+        }
+        let mut pad: CPtr<CwCocoaPad> = CPtr.null()
+        let mut empty: CPtr<CwCocoaPad> = CPtr.null()
+        let mut j: usize = 0
+        while j < CW_COCOA_PADS {
+            let slot = (&mut (*pads).slots[j]) as CPtr<CwCocoaPad>
+            if (*slot).controller == controller {
+                pad = slot
+                break
+            }
+            if empty.is_null() && (*slot).controller.is_null() {
+                empty = slot
+            }
+            j += 1
+        }
+        if pad.is_null() {
+            if empty.is_null() || COCOA_LAST_GAMEPAD == u32.MAX {
+                i += 1
+                continue
+            }
+            pad = empty
+            (*pad).controller = cw_cocoa_id(controller, "retain")
+            COCOA_LAST_GAMEPAD = COCOA_LAST_GAMEPAD + 1
+            (*pad).id = COCOA_LAST_GAMEPAD
+            cw_cocoa_pad_name(pad, controller)
+        }
+        (*pad).seen = 1
+        let mut sample = if !host.is_null() { cw_cocoa_pad_read(profile) } else { cw_cocoa_zero_pad_sample() }
+        if cw_cocoa_pad_sample(
+            loop_ptr,
+            host,
+            pad,
+            (&mut sample) as CPtr<CwCocoaPadSample>,
+        ) ==
+            0 {
+            return
+        }
+        i += 1
+    }
+    i = 0
+    while i < CW_COCOA_PADS {
+        let pad = (&mut (*pads).slots[i]) as CPtr<CwCocoaPad>
+        if (*pad).controller.is_null() || (*pad).seen != 0 {
+            i += 1
+            continue
+        }
+        if cw_cocoa_pad_disconnect(loop_ptr, pad) == 0 {
+            return
+        }
+        cw_cocoa_void((*pad).controller, "release")
+        cw_memset(pad as CPtr<u8>, 0, CwCocoaPad.size())
+        i += 1
+    }
+}

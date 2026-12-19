@@ -1,0 +1,807 @@
+//! AppKit tray icon, image clipboard, message box, hit regions and theme changes.
+//! Pure Carrot port of `host_cocoa_desktop.h`.
+
+priv use std.cstring.CString
+
+priv use native_common.{
+    CW_HIT_CLIENT,
+    CW_HIT_MOVE,
+    CW_HIT_RESIZE_E,
+    CW_HIT_RESIZE_N,
+    CW_HIT_RESIZE_NE,
+    CW_HIT_RESIZE_NW,
+    CW_HIT_RESIZE_S,
+    CW_HIT_RESIZE_SE,
+    CW_HIT_RESIZE_SW,
+    CW_HIT_RESIZE_W,
+    CW_IMAGE_PIXEL_BYTES,
+    CW_MESSAGE_ERROR,
+    CW_MESSAGE_WARNING,
+    CW_THEME,
+    CW_TRAY_COMMAND,
+    CW_TRAY_HIDE,
+    CW_TRAY_ICON,
+    CW_TRAY_MENU,
+    CW_TRAY_SHOW,
+    CW_TRAY_TOOLTIP,
+    CwDrag,
+    CwEvent,
+    CwHitMap,
+    CwImage,
+    CwTray,
+    cw_cstr_dup,
+    cw_drag_next,
+    cw_fail_str,
+    cw_hits_role,
+    cw_hits_set,
+    cw_png_image,
+    cw_strcmp,
+    cw_strlen,
+    cw_tray_item_ptr,
+    cw_tray_square,
+    cw_zalloc,
+}
+
+use native_cocoa_base.{
+    CwCocoaAlertBlock,
+    CwCocoaBlockDescriptor,
+    CwCocoaLoop,
+    CwCocoaPoint,
+    CwCocoaRect,
+    CwCocoaSize,
+    CwCocoaWindow,
+    cw_cocoa_bool,
+    cw_cocoa_boolean,
+    cw_cocoa_convert_rect,
+    cw_cocoa_fmax,
+    cw_cocoa_fmin,
+    cw_cocoa_get_active,
+    cw_cocoa_get_class,
+    cw_cocoa_host,
+    cw_cocoa_id,
+    cw_cocoa_id1,
+    cw_cocoa_main,
+    cw_cocoa_number,
+    cw_cocoa_object,
+    cw_cocoa_pool,
+    cw_cocoa_queue,
+    cw_cocoa_rect,
+    cw_cocoa_rt,
+    cw_cocoa_sel,
+    cw_cocoa_string,
+    cw_cocoa_string_str,
+    cw_cocoa_void,
+    cw_cocoa_zero_event,
+}
+use native_cocoa_dialogs.cw_cocoa_blocks
+
+const CW_COCOA_TRAY_POINTS: i32 = 18
+
+// New frame for a pointer that moved (dx, dy) screen points since the press.
+// Screen coordinates grow upward. The edge opposite the grabbed one stays put.
+priv fn cw_cocoa_resized_frame(
+    frame: CwCocoaRect,
+    role: i32,
+    dx: f64,
+    dy: f64,
+    minimum: CwCocoaSize,
+    maximum: CwCocoaSize,
+): CwCocoaRect {
+    let west = role == CW_HIT_RESIZE_W || role == CW_HIT_RESIZE_NW || role == CW_HIT_RESIZE_SW
+    let east = role == CW_HIT_RESIZE_E || role == CW_HIT_RESIZE_NE || role == CW_HIT_RESIZE_SE
+    let north = role == CW_HIT_RESIZE_N || role == CW_HIT_RESIZE_NW || role == CW_HIT_RESIZE_NE
+    let south = role == CW_HIT_RESIZE_S || role == CW_HIT_RESIZE_SW || role == CW_HIT_RESIZE_SE
+    let mut out = frame
+    if west || east {
+        let delta = if east { dx } else { -dx }
+        out.size.width = cw_cocoa_fmin(
+            cw_cocoa_fmax(frame.size.width + delta, minimum.width),
+            maximum.width,
+        )
+    }
+    if north || south {
+        let delta = if north { dy } else { -dy }
+        out.size.height = cw_cocoa_fmin(
+            cw_cocoa_fmax(frame.size.height + delta, minimum.height),
+            maximum.height,
+        )
+    }
+    if west {
+        out.origin.x = frame.origin.x + frame.size.width - out.size.width
+    }
+    if south {
+        out.origin.y = frame.origin.y + frame.size.height - out.size.height
+    }
+    out
+}
+
+priv unsafe fn cw_cocoa_pointer(): CwCocoaPoint {
+    let event_class = cw_cocoa_get_class("NSEvent")
+    let send = (*cw_cocoa_rt()).send
+    let f = send as c fn(CPtr<CVoid>, CPtr<CVoid>): CwCocoaPoint
+    f(event_class, cw_cocoa_sel("mouseLocation"))
+}
+
+// System Settings decides what a double click on a title bar does.
+priv unsafe fn cw_cocoa_title_action(host: CPtr<CwCocoaWindow>) {
+    let key = cw_cocoa_string_str("AppleActionOnDoubleClick")
+    let defaults = cw_cocoa_id(
+        cw_cocoa_get_class("NSUserDefaults"),
+        "standardUserDefaults",
+    )
+    let value = cw_cocoa_id1(defaults, "stringForKey:", key)
+    cw_cocoa_void(key, "release")
+    let mut action: CPtr<CChar> = CPtr.null()
+    if !value.is_null() {
+        let send = (*cw_cocoa_rt()).send
+        let f = send as c fn(CPtr<CVoid>, CPtr<CVoid>): CPtr<CChar>
+        action = f(value, cw_cocoa_sel("UTF8String"))
+    }
+    let style = cw_cocoa_number((*host).window, "styleMask")
+    let none = CString.from("None")
+    if !action.is_null() && cw_strcmp(action, none.as_ptr()) == 0 {
+        return
+    }
+    let minimize = CString.from("Minimize")
+    if !action.is_null() && cw_strcmp(action, minimize.as_ptr()) == 0 {
+        if cw_cocoa_boolean((*host).window, "isMiniaturizable") != 0 {
+            cw_cocoa_object((*host).window, "miniaturize:", CPtr.null())
+        }
+    } else if (style & 8) != 0 {
+        cw_cocoa_object((*host).window, "zoom:", CPtr.null())
+    }
+}
+
+// Whether a hit region took this left-button event. A taken press belongs to the
+// window manager, so the application sees neither it nor its release.
+priv unsafe fn cw_cocoa_hit_mouse(
+    host: CPtr<CwCocoaWindow>,
+    command: CPtr<CVoid>,
+    input: CPtr<CVoid>,
+): i32 {
+    if command == cw_cocoa_sel("mouseUp:") {
+        let taken = (*host).hit_role != CW_HIT_CLIENT
+        (*host).hit_role = CW_HIT_CLIENT
+        if taken {
+            1
+        } else {
+            0
+        }
+    } else if command == cw_cocoa_sel("mouseDragged:") {
+        if (*host).hit_role < CW_HIT_RESIZE_NW {
+            if (*host).hit_role == CW_HIT_MOVE {
+                1
+            } else {
+                0
+            }
+        } else {
+            let at = cw_cocoa_pointer()
+            let content = cw_cocoa_convert_rect(
+                (*host).window,
+                "contentRectForFrameRect:",
+                (*host).hit_frame,
+            )
+            let left = (*host).hit_frame.size.width - content.size.width
+            let top = (*host).hit_frame.size.height - content.size.height
+            let frame = cw_cocoa_resized_frame(
+                (*host).hit_frame,
+                (*host).hit_role,
+                at.x - (*host).hit_start.x,
+                at.y - (*host).hit_start.y,
+                CwCocoaSize {
+                    width: (*host).minimum.width + left,
+                    height: (*host).minimum.height + top,
+                },
+                CwCocoaSize {
+                    width: (*host).maximum.width + left,
+                    height: (*host).maximum.height + top,
+                },
+            )
+            let send = (*cw_cocoa_rt()).send
+            let f = send as c fn(CPtr<CVoid>, CPtr<CVoid>, CwCocoaRect, u8)
+            f((*host).window, cw_cocoa_sel("setFrame:display:"), frame, 1)
+            1
+        }
+    } else if command != cw_cocoa_sel("mouseDown:") {
+        0
+    } else {
+        (*host).hit_role = CW_HIT_CLIENT
+        if (*host).hits.count == 0 || (cw_cocoa_number((*host).window, "styleMask") & (1 << 14)) != 0 {
+            return 0
+        }
+        let send = (*cw_cocoa_rt()).send
+        let loc = send as c fn(CPtr<CVoid>, CPtr<CVoid>): CwCocoaPoint
+        let mut point = loc(input, cw_cocoa_sel("locationInWindow"))
+        let convert = send as c fn(
+            CPtr<CVoid>,
+            CPtr<CVoid>,
+            CwCocoaPoint,
+            CPtr<CVoid>,
+        ): CwCocoaPoint
+        let null_view: CPtr<CVoid> = CPtr.null()
+        point = convert((*host).view, cw_cocoa_sel("convertPoint:fromView:"), point, null_view)
+        let role = cw_hits_role((&mut (*host).hits) as CPtr<CwHitMap>, point.x, point.y)
+        if role == CW_HIT_CLIENT {
+            return 0
+        }
+        (*host).hit_role = role
+        if role == CW_HIT_MOVE {
+            if cw_cocoa_number(input, "clickCount") == 2 {
+                cw_cocoa_title_action(host)
+            } else {
+                cw_cocoa_object((*host).window, "performWindowDragWithEvent:", input)
+            }
+        } else if (cw_cocoa_number((*host).window, "styleMask") & 8) != 0 {
+            (*host).hit_start = cw_cocoa_pointer()
+            (*host).hit_frame = cw_cocoa_rect((*host).window, "frame")
+        } else {
+            (*host).hit_role = CW_HIT_MOVE
+        }
+        1
+    }
+}
+
+priv fn cw_cocoa_set_hit_regions(
+    opaque: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    regions: CPtr<i32>,
+    count: usize,
+): i32 {
+    unsafe {
+        let host = owner as CPtr<CwCocoaWindow>
+        if host.is_null() || (*host).live == 0 || ((*host).lp as CPtr<CVoid>) != opaque || cw_cocoa_main() == 0 {
+            return cw_fail_str("Invalid AppKit hit-region request")
+        }
+        cw_hits_set((&mut (*host).hits) as CPtr<CwHitMap>, regions, count)
+        1
+    }
+}
+
+// Compared once per pump: the effective appearance follows the system setting
+// through the run loop that nextEventMatchingMask drives.
+priv unsafe fn cw_cocoa_theme_set(loop_ptr: CPtr<CwCocoaLoop>, dark: i32) {
+    if dark < 0 {
+        return
+    }
+    let mut host = (*loop_ptr).windows
+    while !host.is_null() {
+        if (*host).dark != dark {
+            let known = (*host).dark >= 0
+            (*host).dark = dark
+            if known {
+                let mut event = cw_cocoa_zero_event()
+                event.kind = CW_THEME
+                event.a = dark
+                cw_cocoa_queue(host, event)
+            }
+        }
+        host = (*host).next
+    }
+}
+
+priv unsafe fn cw_cocoa_drag_next(loop_ptr: CPtr<CwCocoaLoop>, out: CPtr<CwEvent>): i32 {
+    let mut host = (*loop_ptr).windows
+    while !host.is_null() {
+        if cw_drag_next((&mut (*host).drag) as CPtr<CwDrag>, (*host).token, out) != 0 {
+            return 1
+        }
+        host = (*host).next
+    }
+    0
+}
+
+priv unsafe fn cw_cocoa_tray_image(model: CPtr<CwTray>): CPtr<CVoid> {
+    let side: isize = (CW_COCOA_TRAY_POINTS * 2) as isize
+    let send = (*cw_cocoa_rt()).send
+    let bitmap_class = cw_cocoa_get_class("NSBitmapImageRep")
+    let bitmap_alloc = cw_cocoa_id(bitmap_class, "alloc")
+    let init = send as c fn(
+        CPtr<CVoid>,
+        CPtr<CVoid>,
+        CPtr<CPtr<u8>>,
+        isize,
+        isize,
+        isize,
+        isize,
+        u8,
+        u8,
+        CPtr<CVoid>,
+        usize,
+        isize,
+        isize,
+    ): CPtr<CVoid>
+    let null_planes: CPtr<CPtr<u8>> = CPtr.null()
+    let rgb = (*cw_cocoa_rt()).rgb
+    let bitmap = init(
+        bitmap_alloc,
+        cw_cocoa_sel(
+            "initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bitmapFormat:bytesPerRow:bitsPerPixel:",
+        ),
+        null_planes,
+        side,
+        side,
+        8,
+        4,
+        1,
+        0,
+        rgb,
+        2,
+        side * 4,
+        32,
+    )
+    let mut pixels: CPtr<u8> = CPtr.null()
+    if !bitmap.is_null() {
+        let data = send as c fn(CPtr<CVoid>, CPtr<CVoid>): CPtr<u8>
+        pixels = data(bitmap, cw_cocoa_sel("bitmapData"))
+    }
+    let points = CwCocoaSize {
+        width: 18.0,
+        height: 18.0,
+    }
+    let mut image: CPtr<CVoid> = CPtr.null()
+    if !pixels.is_null() {
+        let image_alloc = cw_cocoa_id(cw_cocoa_get_class("NSImage"), "alloc")
+        let init_image = send as c fn(CPtr<CVoid>, CPtr<CVoid>, CwCocoaSize): CPtr<CVoid>
+        image = init_image(image_alloc, cw_cocoa_sel("initWithSize:"), points)
+    }
+    if !image.is_null() {
+        cw_tray_square(model, side as i32, pixels)
+        let set_size = send as c fn(CPtr<CVoid>, CPtr<CVoid>, CwCocoaSize)
+        set_size(bitmap, cw_cocoa_sel("setSize:"), points)
+        cw_cocoa_object(image, "addRepresentation:", bitmap)
+    }
+    if !bitmap.is_null() {
+        cw_cocoa_void(bitmap, "release")
+    }
+    image
+}
+
+// Built before the next event is dispatched, so adding many items costs one menu.
+priv unsafe fn cw_cocoa_tray_menu(host: CPtr<CwCocoaWindow>) {
+    if (*host).tray.is_null() || (*host).tray_dirty == 0 {
+        return
+    }
+    (*host).tray_dirty = 0
+    let model = (*host).tray_model
+    if (*model).count == 0 {
+        cw_cocoa_object((*host).tray, "setMenu:", CPtr.null())
+        return
+    }
+    let menu = cw_cocoa_id(cw_cocoa_get_class("NSMenu"), "new")
+    cw_cocoa_bool(menu, "setAutoenablesItems:", 0)
+    let none = cw_cocoa_string_str("")
+    let send = (*cw_cocoa_rt()).send
+    let init_item = send as c fn(
+        CPtr<CVoid>,
+        CPtr<CVoid>,
+        CPtr<CVoid>,
+        CPtr<CVoid>,
+        CPtr<CVoid>,
+    ): CPtr<CVoid>
+    let set_tag = send as c fn(CPtr<CVoid>, CPtr<CVoid>, isize)
+    let mut i: usize = 0
+    while i < (*model).count {
+        let item = cw_tray_item_ptr(model, i)
+        let label = cw_cocoa_string((*item).label, cw_strlen((*item).label))
+        let entry_alloc = cw_cocoa_id(cw_cocoa_get_class("NSMenuItem"), "alloc")
+        let entry = init_item(
+            entry_alloc,
+            cw_cocoa_sel("initWithTitle:action:keyEquivalent:"),
+            label,
+            cw_cocoa_sel("carrotTrayChosen:"),
+            none,
+        )
+        cw_cocoa_object(entry, "setTarget:", (*host).delegate)
+        set_tag(entry, cw_cocoa_sel("setTag:"), (*item).serial as isize)
+        let state: isize = if (*item).checked > 0 { 1 } else { 0 }
+        set_tag(entry, cw_cocoa_sel("setState:"), state)
+        cw_cocoa_bool(entry, "setEnabled:", (*item).enabled)
+        cw_cocoa_object(menu, "addItem:", entry)
+        cw_cocoa_void(entry, "release")
+        cw_cocoa_void(label, "release")
+        i += 1
+    }
+    cw_cocoa_object((*host).tray, "setMenu:", menu)
+    cw_cocoa_void(none, "release")
+    cw_cocoa_void(menu, "release")
+}
+
+priv unsafe fn cw_cocoa_tray_choose(host: CPtr<CwCocoaWindow>, serial: u32) {
+    let model = (*host).tray_model
+    if !model.is_null() {
+        let send = (*cw_cocoa_rt()).send
+        let _ = send
+        let mut i: usize = 0
+        while i < (*model).count {
+            let item = cw_tray_item_ptr(model, i)
+            if (*item).serial == serial && (*item).enabled != 0 {
+                let mut event = cw_cocoa_zero_event()
+                event.kind = CW_TRAY_COMMAND
+                event.code = (*item).command
+                cw_cocoa_queue(host, event)
+                return
+            }
+            i += 1
+        }
+    }
+}
+
+priv c fn cw_cocoa_tray_chosen(self_obj: CPtr<CVoid>, command: CPtr<CVoid>, sender: CPtr<CVoid>) {
+    unsafe {
+        let _ = command
+        let host = cw_cocoa_host(self_obj)
+        if !host.is_null() {
+            cw_cocoa_tray_choose(host, cw_cocoa_number(sender, "tag") as u32)
+        }
+    }
+}
+
+priv unsafe fn cw_cocoa_tray_retire(host: CPtr<CwCocoaWindow>) {
+    let item = (*host).tray
+    (*host).tray = CPtr.null()
+    (*host).tray_model = CPtr.null()
+    if item.is_null() {
+        return
+    }
+    cw_cocoa_object(item, "setMenu:", CPtr.null())
+    let status_bar = cw_cocoa_id(cw_cocoa_get_class("NSStatusBar"), "systemStatusBar")
+    cw_cocoa_object(status_bar, "removeStatusItem:", item)
+    cw_cocoa_void(item, "release")
+}
+
+priv fn cw_cocoa_tray(
+    opaque: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    model: CPtr<CwTray>,
+    change: i32,
+): i32 {
+    unsafe {
+        let host = owner as CPtr<CwCocoaWindow>
+        if host.is_null()
+            || (*host).live == 0
+            || ((*host).lp as CPtr<CVoid>) != opaque
+            || (model.is_null() && change != CW_TRAY_HIDE)
+            || cw_cocoa_main() == 0 {
+            return cw_fail_str("Invalid AppKit tray request")
+        }
+        let pool = cw_cocoa_pool()
+        let mut result: i32 = 1
+        if change == CW_TRAY_HIDE || change == CW_TRAY_SHOW {
+            cw_cocoa_tray_retire(host)
+        }
+        if change == CW_TRAY_SHOW {
+            let status_bar = cw_cocoa_id(cw_cocoa_get_class("NSStatusBar"), "systemStatusBar")
+            let send = (*cw_cocoa_rt()).send
+            let make_item = send as c fn(CPtr<CVoid>, CPtr<CVoid>, f64): CPtr<CVoid>
+            let item = make_item(
+                status_bar,
+                cw_cocoa_sel("statusItemWithLength:"),
+                -2.0,
+            )
+            if !item.is_null() {
+                (*host).tray = cw_cocoa_id(item, "retain")
+                (*host).tray_model = model
+            }
+        }
+        if change == CW_TRAY_SHOW || change == CW_TRAY_MENU {
+            (*host).tray_dirty = 1
+        }
+        if change != CW_TRAY_HIDE && (*host).tray.is_null() {
+            result = cw_fail_str("AppKit did not create a status item")
+        }
+        let mut button: CPtr<CVoid> = CPtr.null()
+        if !(*host).tray.is_null() {
+            button = cw_cocoa_id((*host).tray, "button")
+        }
+        if result != 0 && (change == CW_TRAY_SHOW || change == CW_TRAY_ICON) {
+            let image = cw_cocoa_tray_image(model)
+            if !image.is_null() {
+                cw_cocoa_object(button, "setImage:", image)
+                cw_cocoa_void(image, "release")
+            } else {
+                result = cw_fail_str("Could not create the AppKit tray image")
+            }
+        }
+        if result != 0 && (change == CW_TRAY_SHOW || change == CW_TRAY_TOOLTIP) {
+            let mut tip: CPtr<CVoid> = CPtr.null()
+            if !model.is_null() {
+                let tooltip = (*model).tooltip
+                if !tooltip.is_null() && *(tooltip as CPtr<u8>) != 0 {
+                    tip = cw_cocoa_string(tooltip, cw_strlen(tooltip))
+                }
+            }
+            cw_cocoa_object(button, "setToolTip:", tip)
+            if !tip.is_null() {
+                cw_cocoa_void(tip, "release")
+            }
+        }
+        if result == 0 && change == CW_TRAY_SHOW {
+            cw_cocoa_tray_retire(host)
+        }
+        cw_cocoa_void(pool, "drain")
+        result
+    }
+}
+
+priv unsafe fn cw_cocoa_pasteboard_data(pasteboard: CPtr<CVoid>, name: str): CPtr<CVoid> {
+    let kind_obj = cw_cocoa_string_str(name)
+    let data = cw_cocoa_id1(pasteboard, "dataForType:", kind_obj)
+    cw_cocoa_void(kind_obj, "release")
+    data
+}
+
+priv fn cw_cocoa_image_get(
+    opaque: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    out: CPtr<CwImage>,
+): i32 {
+    unsafe {
+        let host = owner as CPtr<CwCocoaWindow>
+        if host.is_null()
+            || (*host).live == 0
+            || ((*host).lp as CPtr<CVoid>) != opaque
+            || out.is_null()
+            || cw_cocoa_main() == 0 {
+            let _ = cw_fail_str("Invalid AppKit image clipboard request")
+            return -1
+        }
+        let pool = cw_cocoa_pool()
+        let pasteboard = cw_cocoa_id(
+            cw_cocoa_get_class("NSPasteboard"),
+            "generalPasteboard",
+        )
+        let mut data = cw_cocoa_pasteboard_data(pasteboard, "public.png")
+        let mut result: i32 = 1
+        if data.is_null() {
+            // Screenshots and older applications publish only TIFF.
+            let tiff = cw_cocoa_pasteboard_data(pasteboard, "public.tiff")
+            result = 0
+            if !tiff.is_null() {
+                result = -1
+                let mut bitmap: CPtr<CVoid> = CPtr.null()
+                if cw_cocoa_number(tiff, "length") <= CW_IMAGE_PIXEL_BYTES {
+                    bitmap = cw_cocoa_id1(
+                        cw_cocoa_get_class("NSBitmapImageRep"),
+                        "imageRepWithData:",
+                        tiff,
+                    )
+                }
+                let width: isize = if !bitmap.is_null() { cw_cocoa_number(bitmap, "pixelsWide") as isize } else { 0 }
+                let height: isize = if !bitmap.is_null() { cw_cocoa_number(bitmap, "pixelsHigh") as isize } else { 0 }
+                if width > 0 && height > 0 {
+                    let w = width as usize
+                    let h = height as usize
+                    if w <= CW_IMAGE_PIXEL_BYTES / 4 / h {
+                        let dict = cw_cocoa_id(
+                            cw_cocoa_get_class("NSDictionary"),
+                            "dictionary",
+                        )
+                        let send = (*cw_cocoa_rt()).send
+                        let f = send as c fn(
+                            CPtr<CVoid>,
+                            CPtr<CVoid>,
+                            usize,
+                            CPtr<CVoid>,
+                        ): CPtr<CVoid>
+                        data = f(
+                            bitmap,
+                            cw_cocoa_sel("representationUsingType:properties:"),
+                            4,
+                            dict,
+                        )
+                    }
+                }
+                if data.is_null() {
+                    let _ = cw_fail_str("The AppKit clipboard image is damaged or too large")
+                }
+            }
+        }
+        if !data.is_null() {
+            let send = (*cw_cocoa_rt()).send
+            let bytes_fn = send as c fn(CPtr<CVoid>, CPtr<CVoid>): CPtr<u8>
+            result = cw_png_image(
+                bytes_fn(data, cw_cocoa_sel("bytes")),
+                cw_cocoa_number(data, "length"),
+                out,
+            )
+        }
+        cw_cocoa_void(pool, "drain")
+        result
+    }
+}
+
+priv fn cw_cocoa_image_set(
+    opaque: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    width: i32,
+    height: i32,
+    rgba: CPtr<u8>,
+    rgba_length: usize,
+    png: CPtr<u8>,
+    png_length: usize,
+): i32 {
+    unsafe {
+        let _ = width
+        let _ = height
+        let _ = rgba
+        let _ = rgba_length
+        let host = owner as CPtr<CwCocoaWindow>
+        if host.is_null() || (*host).live == 0 || ((*host).lp as CPtr<CVoid>) != opaque || cw_cocoa_main() == 0 {
+            return cw_fail_str("Invalid AppKit image clipboard request")
+        }
+        let pool = cw_cocoa_pool()
+        let send = (*cw_cocoa_rt()).send
+        let make = send as c fn(
+            CPtr<CVoid>,
+            CPtr<CVoid>,
+            CPtr<u8>,
+            usize,
+        ): CPtr<CVoid>
+        let data = make(
+            cw_cocoa_get_class("NSData"),
+            cw_cocoa_sel("dataWithBytes:length:"),
+            png,
+            png_length,
+        )
+        let mut success: u8 = 0
+        if !data.is_null() {
+            let kind_obj = cw_cocoa_string_str("public.png")
+            let pasteboard = cw_cocoa_id(
+                cw_cocoa_get_class("NSPasteboard"),
+                "generalPasteboard",
+            )
+            let _ = cw_cocoa_number(pasteboard, "clearContents")
+            let set = send as c fn(
+                CPtr<CVoid>,
+                CPtr<CVoid>,
+                CPtr<CVoid>,
+                CPtr<CVoid>,
+            ): u8
+            success = set(
+                pasteboard,
+                cw_cocoa_sel("setData:forType:"),
+                data,
+                kind_obj,
+            )
+            cw_cocoa_void(kind_obj, "release")
+        }
+        cw_cocoa_void(pool, "drain")
+        if success != 0 {
+            1
+        } else {
+            cw_fail_str("AppKit could not write the clipboard image")
+        }
+    }
+}
+
+priv c fn cw_cocoa_alert_done(block: CPtr<CwCocoaAlertBlock>, response: isize) {
+    unsafe {
+        let _ = block
+        let active = cw_cocoa_get_active()
+        if !active.is_null() {
+            let send = (*cw_cocoa_rt()).send
+            let f = send as c fn(CPtr<CVoid>, CPtr<CVoid>, isize)
+            f(
+                (*active).app,
+                cw_cocoa_sel("stopModalWithCode:"),
+                response,
+            )
+        }
+    }
+}
+
+priv unsafe fn cw_cocoa_alert_descriptor(): CPtr<CwCocoaBlockDescriptor> {
+    let r = cw_cocoa_rt()
+    let existing = (*r).alert_descriptor
+    if !existing.is_null() {
+        return existing
+    }
+    let d = cw_zalloc(1, CwCocoaBlockDescriptor.size()) as CPtr<CwCocoaBlockDescriptor>
+    if d.is_null() {
+        return d
+    }
+    (*d).reserved = 0
+    (*d).size = CwCocoaAlertBlock.size()
+    (*d).copy = CPtr.null()
+    (*d).dispose = CPtr.null()
+    (*d).signature = cw_cstr_dup("v16@?0q8")
+    (*r).alert_descriptor = d
+    d
+}
+
+// A sheet on a shown window, otherwise a free-standing alert. The modal session
+// keeps other windows painting; their input waits in the queue, so no window
+// can be destroyed until the alert is gone.
+priv fn cw_cocoa_message(
+    opaque: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    style: i32,
+    title: CPtr<CChar>,
+    text: CPtr<CChar>,
+): i32 {
+    unsafe {
+        let host = owner as CPtr<CwCocoaWindow>
+        if host.is_null()
+            || (*host).live == 0
+            || ((*host).lp as CPtr<CVoid>) != opaque
+            || title.is_null()
+            || text.is_null()
+            || cw_cocoa_main() == 0 {
+            return cw_fail_str("Invalid AppKit message request")
+        }
+        let sheet =
+            cw_cocoa_blocks() != 0
+            && cw_cocoa_boolean((*host).window, "isVisible") != 0
+            && cw_cocoa_boolean((*host).window, "isMiniaturized") == 0
+            && cw_cocoa_id((*host).window, "attachedSheet").is_null()
+        let pool = cw_cocoa_pool()
+        let alert = cw_cocoa_id(cw_cocoa_get_class("NSAlert"), "new")
+        let heading = cw_cocoa_string(title, cw_strlen(title))
+        let body = cw_cocoa_string(text, cw_strlen(text))
+        let result: i32 = if !alert.is_null() && !heading.is_null() && !body.is_null() { 1 } else { 0 }
+        if result != 0 {
+            cw_cocoa_object(alert, "setMessageText:", heading)
+            cw_cocoa_object(alert, "setInformativeText:", body)
+            // NSAlertStyle: warning 0, informational 1, critical 2.
+            let alert_style = if style == CW_MESSAGE_ERROR { 2 } else if style == CW_MESSAGE_WARNING { 0 } else { 1 }
+            let send = (*cw_cocoa_rt()).send
+            let set_style = send as c fn(CPtr<CVoid>, CPtr<CVoid>, usize)
+            set_style(
+                alert,
+                cw_cocoa_sel("setAlertStyle:"),
+                alert_style as usize,
+            )
+            if sheet {
+                let descriptor = cw_cocoa_alert_descriptor()
+                let r = cw_cocoa_rt()
+                let mut stack = CwCocoaAlertBlock {
+                    isa: (*r).stack_block,
+                    flags: 1073741824,
+                    reserved: 0,
+                    invoke: cw_cocoa_alert_done as CPtr<CVoid>,
+                    descriptor: descriptor,
+                }
+                let stack_ptr = (&mut stack) as CPtr<CwCocoaAlertBlock> as CPtr<CVoid>
+                let begin = send as c fn(
+                    CPtr<CVoid>,
+                    CPtr<CVoid>,
+                    CPtr<CVoid>,
+                    CPtr<CVoid>,
+                )
+                begin(
+                    alert,
+                    cw_cocoa_sel("beginSheetModalForWindow:completionHandler:"),
+                    (*host).window,
+                    stack_ptr,
+                )
+                let alert_window = cw_cocoa_id(alert, "window")
+                let run = send as c fn(
+                    CPtr<CVoid>,
+                    CPtr<CVoid>,
+                    CPtr<CVoid>,
+                ): isize
+                let _ = run(
+                    (*(*host).lp).app,
+                    cw_cocoa_sel("runModalForWindow:"),
+                    alert_window,
+                )
+            } else {
+                let run = send as c fn(CPtr<CVoid>, CPtr<CVoid>): isize
+                let _ = run(alert, cw_cocoa_sel("runModal"))
+            }
+        } else {
+            let _ = cw_fail_str("Could not create the AppKit alert")
+        }
+        if !heading.is_null() {
+            cw_cocoa_void(heading, "release")
+        }
+        if !body.is_null() {
+            cw_cocoa_void(body, "release")
+        }
+        if !alert.is_null() {
+            cw_cocoa_void(alert, "release")
+        }
+        cw_cocoa_void(pool, "drain")
+        result
+    }
+}

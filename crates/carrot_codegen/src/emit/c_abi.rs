@@ -375,14 +375,28 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let f = &self.program.functions[id];
         let params: Vec<_> = f.params.iter().map(|p| f.locals[p.0].ty.clone()).collect();
         let abi = self.c_abi(&params, &f.ret, false);
-        let name = if f.exported { f.name.clone() } else { format!("carrot.c.callback.{}", f.name) };
+        let library_owned = self.library_owned.get(id).copied().unwrap_or(false);
+        let other_unit = self.partition.and_then(|(plan, unit)| (plan.owner[id] != Some(unit)).then_some(unit));
+        // A public `c fn` has one plain C symbol; its owner unit emits the wrapper for every unit.
+        // A private callback only needs an address in the unit taking it, so a non-owner unit gets its own
+        // local wrapper instead of waiting for an owner unit that may never take the callback's address.
+        let name = match (f.exported, library_owned, other_unit) {
+            (true, _, _) => f.name.clone(),
+            (false, false, Some(unit)) => format!("carrot.c.callback.{}.u{}", f.name, unit),
+            _ => format!("carrot.c.callback.{}", f.name),
+        };
         let export =
             self.module.get_function(&name).unwrap_or_else(|| self.module.add_function(&name, abi.function, None));
         self.c_declaration_attrs(export, &params, &f.ret, false);
-        if self.library_owned.get(id).copied().unwrap_or(false) || export.count_basic_blocks() > 0 {
+        // The program that uses a library defines the library packages' exported C symbols itself; an archive
+        // keeps only the declaration so linking the program cannot see two copies.
+        if f.exported && matches!(self.library_code, crate::LibraryCode::Build { .. }) {
             return Ok(export);
         }
-        if self.partition.is_some_and(|(plan, unit)| plan.owner[id] != Some(unit)) {
+        if library_owned || export.count_basic_blocks() > 0 {
+            return Ok(export);
+        }
+        if f.exported && other_unit.is_some() {
             return Ok(export);
         }
         let b = self.cx.create_builder();

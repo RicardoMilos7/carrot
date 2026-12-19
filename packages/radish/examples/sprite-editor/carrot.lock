@@ -3,6 +3,13 @@
 version = 1
 
 [[package]]
+name = "audio"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:376c8b7c027c537a5465b040d6d3875c26468a8f4829bbc79f9d3fcc832b96a2"
+dependencies = ["linux", "macos", "windows"]
+
+[[package]]
 name = "collections"
 version = "0.1.0"
 source = "official"
@@ -27,14 +34,14 @@ dependencies = []
 name = "fonts"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:ce553e73265023130fcda8a75ced37ddbf9d0459badab6e01e5aa0aa7841f815"
+checksum = "sha256:f9813160aa08b2632f7dbf00cfde1fdbd2ef745758ba069ff4cb34471cfe0aaa"
 dependencies = ["collections", "unicode"]
 
 [[package]]
 name = "gpu"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:d386840c2e53854aa2efc0bcaadc1ba2e5dbee7a179a8ec6cc1fe45493f23dff"
+checksum = "sha256:a144f68391325bb5c1c9c52cc013430b35cf6249e9e86ed27f26dbca0d4e4cba"
 dependencies = ["window"]
 
 [[package]]
@@ -97,8 +104,8 @@ dependencies = []
 name = "radish"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:a9cfa3329dd10ab502afc83313fac51ad5e711d9322a161fb215f8ada98d04d1"
-dependencies = ["collections", "datetime", "fonts", "gpu", "graphics", "images", "json", "markdown", "tempfile", "toml", "unicode", "url", "window"]
+checksum = "sha256:e8e8c34271832596500e622b7a1d02de1cadd9a573c3b713e4e4093348a60fe1"
+dependencies = ["audio", "collections", "datetime", "fonts", "gpu", "graphics", "images", "json", "markdown", "tempfile", "toml", "unicode", "url", "window"]
 
 [[package]]
 name = "sprite_editor"
@@ -137,7 +144,7 @@ dependencies = ["json"]
 name = "window"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:8a0ee6e20924a558b84761376ea2c5bbd3de8daa2c0750a8094c72af8bb5b2aa"
+checksum = "sha256:1f39207ad340fa4516896c4efe3dcf0431b49d9da16580579c9e2be47100ab98"
 dependencies = []
 
 [[package]]

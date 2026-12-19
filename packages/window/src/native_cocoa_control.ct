@@ -1,0 +1,496 @@
+//! Cursor and window-management services; no private AppKit selectors or global
+//! mouse disassociation/warping is used to fake unsupported pointer grabs.
+//! Pure Carrot port of `host_cocoa_control.h`.
+
+priv use native_common.{
+    CW_GEOM_DECORATED,
+    CW_GEOM_FULLSCREEN,
+    CW_GEOM_MAXIMIZED,
+    CW_GEOM_MINIMIZED,
+    CW_GEOM_POSITION,
+    CW_GEOM_TOPMOST,
+    CW_MANAGE_DECORATIONS,
+    CW_MANAGE_MAX_SIZE,
+    CW_MANAGE_MINIMIZE,
+    CW_MANAGE_MIN_SIZE,
+    CW_MANAGE_RESTORE,
+    CW_REDRAW,
+    cw_fail_str,
+}
+
+use native_cocoa_base.{
+    CwCocoaPoint,
+    CwCocoaRect,
+    CwCocoaSize,
+    CwCocoaWindow,
+    cw_cocoa_base_extent,
+    cw_cocoa_base_position,
+    cw_cocoa_bool,
+    cw_cocoa_boolean,
+    cw_cocoa_convert_rect,
+    cw_cocoa_error,
+    cw_cocoa_get_class,
+    cw_cocoa_host,
+    cw_cocoa_id,
+    cw_cocoa_main,
+    cw_cocoa_number,
+    cw_cocoa_object,
+    cw_cocoa_pool,
+    cw_cocoa_queue,
+    cw_cocoa_rect,
+    cw_cocoa_responds,
+    cw_cocoa_rt,
+    cw_cocoa_screen_top,
+    cw_cocoa_sel,
+    cw_cocoa_void,
+    cw_cocoa_zero_event,
+}
+
+priv fn cw_cocoa_cursor_selector(icon: i32): str {
+    match icon {
+        0 => "arrowCursor",
+        1 => "pointingHandCursor",
+        2 => "IBeamCursor",
+        3 => "crosshairCursor",
+        4 => "closedHandCursor",
+        5 => "operationNotAllowedCursor",
+        8 => "openHandCursor",
+        9 => "closedHandCursor",
+        10 => "resizeUpCursor",
+        11 => "resizeDownCursor",
+        12 => "resizeRightCursor",
+        13 => "resizeLeftCursor",
+        18 => "resizeUpDownCursor",
+        19 => "resizeLeftRightCursor",
+        20 => "zoomInCursor",
+        21 => "zoomOutCursor",
+        _ => "",
+    }
+}
+
+priv fn cw_cocoa_base_cursor_should_hide(inside: i32, key: i32, active: i32, visible: i32): i32 {
+    if inside != 0 && key != 0 && active != 0 && visible == 0 {
+        1
+    } else {
+        0
+    }
+}
+
+priv unsafe fn cw_cocoa_cursor_sync(host: CPtr<CwCocoaWindow>, inside: i32) {
+    let loop_ptr = (*host).lp
+    (*host).pointer_inside = if inside != 0 { 1 } else { 0 }
+    let active_inside =
+        inside != 0
+        && (*host).live != 0
+        && cw_cocoa_boolean((*host).window, "isKeyWindow") != 0
+        && cw_cocoa_boolean((*loop_ptr).app, "isActive") != 0
+    let active: i32 = if active_inside { 1 } else { 0 }
+    if active == 0 && (*loop_ptr).cursor_owner != (*host).token {
+        return
+    }
+    let hidden = cw_cocoa_base_cursor_should_hide(
+        inside,
+        active,
+        active,
+        (*host).cursor_visible,
+    )
+    if hidden != (*loop_ptr).cursor_hidden {
+        let cls = cw_cocoa_get_class("NSCursor")
+        if hidden != 0 {
+            cw_cocoa_void(cls, "hide")
+        } else {
+            cw_cocoa_void(cls, "unhide")
+        }
+        (*loop_ptr).cursor_hidden = hidden
+    }
+    (*loop_ptr).cursor_owner = if active != 0 { (*host).token } else { 0 }
+    if active != 0 {
+        let cursor_obj = if !(*host).cursor.is_null() {
+            (*host).cursor
+        } else {
+            cw_cocoa_id(cw_cocoa_get_class("NSCursor"), "arrowCursor")
+        }
+        cw_cocoa_void(cursor_obj, "set")
+    }
+}
+
+priv c fn cw_cocoa_cursor_rects(self_obj: CPtr<CVoid>, command: CPtr<CVoid>) {
+    unsafe {
+        let _ = command
+        let host = cw_cocoa_host(self_obj)
+        if host.is_null() {
+            return
+        }
+        let cursor_obj = if !(*host).cursor.is_null() {
+            (*host).cursor
+        } else {
+            cw_cocoa_id(cw_cocoa_get_class("NSCursor"), "arrowCursor")
+        }
+        let send = (*cw_cocoa_rt()).send
+        let f = send as c fn(CPtr<CVoid>, CPtr<CVoid>, CwCocoaRect, CPtr<CVoid>)
+        f(
+            self_obj,
+            cw_cocoa_sel("addCursorRect:cursor:"),
+            cw_cocoa_rect(self_obj, "bounds"),
+            cursor_obj,
+        )
+    }
+}
+
+priv fn cw_cocoa_cursor(
+    opaque: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    icon: i32,
+    visible: i32,
+    grab: i32,
+): i32 {
+    unsafe {
+        let host = owner as CPtr<CwCocoaWindow>
+        let selector = cw_cocoa_cursor_selector(icon)
+        if host.is_null() || (*host).live == 0 || ((*host).lp as CPtr<CVoid>) != opaque || cw_cocoa_main() == 0 {
+            return cw_fail_str("Invalid AppKit cursor request")
+        }
+        if grab != 0 {
+            return cw_fail_str(
+                "AppKit confined/locked pointer grabs are not implemented; no global mouse lock was applied",
+            )
+        }
+        if selector.is_empty() {
+            return cw_fail_str("This cursor icon has no implemented public AppKit representation")
+        }
+        let pool = cw_cocoa_pool()
+        let cursor_class = cw_cocoa_get_class("NSCursor")
+        let _ = cursor_class
+        if cw_cocoa_responds(cursor_class, selector) == 0 {
+            cw_cocoa_void(pool, "drain")
+            return cw_fail_str("This cursor is not available on the current macOS version")
+        }
+        let cursor = cw_cocoa_id(cursor_class, selector)
+        if cursor.is_null() {
+            cw_cocoa_void(pool, "drain")
+            return cw_fail_str("AppKit could not create the requested cursor")
+        }
+        cw_cocoa_void(cursor, "retain")
+        if !(*host).cursor.is_null() {
+            cw_cocoa_void((*host).cursor, "release")
+        }
+        (*host).cursor = cursor
+        (*host).cursor_visible = if visible != 0 { 1 } else { 0 }
+        cw_cocoa_object((*host).window, "invalidateCursorRectsForView:", (*host).view)
+        cw_cocoa_cursor_sync(host, (*host).pointer_inside)
+        cw_cocoa_void(pool, "drain")
+        1
+    }
+}
+
+priv fn cw_cocoa_base_fullscreen_needed(desired: i32, current: i32, transitioning: i32): i32 {
+    if transitioning != 0 {
+        return 0
+    }
+    if (desired != 0) != (current != 0) {
+        1
+    } else {
+        0
+    }
+}
+
+priv unsafe fn cw_cocoa_fullscreen_apply(host: CPtr<CwCocoaWindow>) {
+    let current = if (cw_cocoa_number((*host).window, "styleMask") & (1 << 14)) != 0 { 1 } else { 0 }
+    if cw_cocoa_boolean((*host).window, "isVisible") == 0 || cw_cocoa_boolean((*host).window, "isMiniaturized") != 0 {
+        return
+    }
+    if cw_cocoa_base_fullscreen_needed(
+        (*host).fullscreen_desired,
+        current,
+        (*host).fullscreen_transition,
+    ) !=
+        0 {
+        (*host).fullscreen_transition = 1
+        cw_cocoa_object((*host).window, "toggleFullScreen:", CPtr.null())
+    }
+}
+
+priv unsafe fn cw_cocoa_request_fullscreen(host: CPtr<CwCocoaWindow>, requested: i32) {
+    let behavior = cw_cocoa_number((*host).window, "collectionBehavior")
+    let send = (*cw_cocoa_rt()).send
+    let set_behavior = send as c fn(CPtr<CVoid>, CPtr<CVoid>, usize)
+    set_behavior(
+        (*host).window,
+        cw_cocoa_sel("setCollectionBehavior:"),
+        behavior | (1 << 7),
+    )
+    (*host).fullscreen_desired = requested
+    cw_cocoa_fullscreen_apply(host)
+}
+
+priv unsafe fn cw_cocoa_start_initial_fullscreen(host: CPtr<CwCocoaWindow>) {
+    if (*host).initial_fullscreen == 0 {
+        cw_cocoa_fullscreen_apply(host)
+        return
+    }
+    // AppKit runs the transition asynchronously and needs an ordered-in
+    // window. Hidden initial windows must not start a Space until shown.
+    (*host).initial_fullscreen = 0
+    cw_cocoa_request_fullscreen(host, 1)
+}
+
+priv c fn cw_cocoa_fullscreen(
+    self_obj: CPtr<CVoid>,
+    command: CPtr<CVoid>,
+    notification: CPtr<CVoid>,
+) {
+    unsafe {
+        let _ = notification
+        let host = cw_cocoa_host(self_obj)
+        if host.is_null() {
+            return
+        }
+        if command == cw_cocoa_sel("windowWillEnterFullScreen:")
+            || command == cw_cocoa_sel("windowWillExitFullScreen:") {
+            if (*host).fullscreen_transition == 0 {
+                (*host).fullscreen_desired = if command == cw_cocoa_sel("windowWillEnterFullScreen:") { 1 } else { 0 }
+            }
+            (*host).fullscreen_transition = 1
+        } else if command == cw_cocoa_sel("windowDidFailToEnterFullScreen:")
+            || command == cw_cocoa_sel("windowDidFailToExitFullScreen:") {
+            (*host).fullscreen_transition = 0
+            (*host).fullscreen_desired = if (cw_cocoa_number((*host).window, "styleMask") & (1 << 14)) != 0 {
+                1
+            } else {
+                0
+            }
+            let _ = cw_cocoa_error(
+                (*host).lp,
+                "AppKit could not complete its fullscreen transition",
+            )
+        } else {
+            (*host).fullscreen_transition = 0
+            cw_cocoa_fullscreen_apply(host)
+            let mut event = cw_cocoa_zero_event()
+            event.kind = CW_REDRAW
+            cw_cocoa_queue(host, event)
+        }
+    }
+}
+
+priv fn cw_cocoa_base_parent_token(low: i32, high: i32): u64 {
+    let low_bits = low as u32 as u64
+    let high_bits = high as u32 as u64
+    low_bits | (high_bits << 32)
+}
+
+priv fn cw_cocoa_manage(
+    opaque: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    action: i32,
+    a: i32,
+    b: i32,
+): i32 {
+    unsafe {
+        let host = owner as CPtr<CwCocoaWindow>
+        if host.is_null() || (*host).live == 0 || ((*host).lp as CPtr<CVoid>) != opaque || cw_cocoa_main() == 0 {
+            return cw_fail_str("Invalid AppKit window-management request")
+        }
+        if action < 1 || action > CW_MANAGE_DECORATIONS {
+            return cw_fail_str("Unknown AppKit window-management action")
+        }
+        if action == CW_MANAGE_MINIMIZE && (a != 0 || b != 0) {
+            return cw_fail_str("Invalid AppKit minimize request")
+        }
+        if action == 2 && a != 0 && a != 1 {
+            return cw_fail_str("AppKit exclusive display-mode fullscreen is not implemented")
+        }
+        if (action == 3 || action == 4 || action == CW_MANAGE_DECORATIONS) && a != 0 && a != 1 {
+            return cw_fail_str("Invalid AppKit window-management Boolean")
+        }
+        if action == CW_MANAGE_RESTORE && (a != 0 || b != 0) {
+            return cw_fail_str("Invalid AppKit restore request")
+        }
+        if (action == CW_MANAGE_MIN_SIZE || action == CW_MANAGE_MAX_SIZE) && (a < 0 || b < 0) {
+            return cw_fail_str("Invalid AppKit window size limits")
+        }
+        let pool = cw_cocoa_pool()
+        let mut result: i32 = 1
+        if action == 1 {
+            let point = CwCocoaPoint {
+                x: a as f64,
+                y: cw_cocoa_screen_top() - (b as f64),
+            }
+            let send = (*cw_cocoa_rt()).send
+            let f = send as c fn(CPtr<CVoid>, CPtr<CVoid>, CwCocoaPoint)
+            f(
+                (*host).window,
+                cw_cocoa_sel("setFrameTopLeftPoint:"),
+                point,
+            )
+        } else if action == 2 {
+            let style = cw_cocoa_number((*host).window, "styleMask")
+            if a != 0 && (style & 1) == 0 {
+                result = cw_fail_str("AppKit system fullscreen requires a titled window")
+            } else {
+                (*host).initial_fullscreen = 0
+                cw_cocoa_request_fullscreen(host, a)
+            }
+        } else if action == 3 {
+            if (*host).initial_fullscreen != 0
+                || (*host).fullscreen_transition != 0
+                || (cw_cocoa_number((*host).window, "styleMask") & (1 << 14)) != 0 {
+                result = cw_fail_str("Leave AppKit fullscreen before changing maximization")
+            } else if a != 0 && (cw_cocoa_number((*host).window, "styleMask") & 8) == 0 {
+                result = cw_fail_str("This AppKit window is not resizable")
+            } else {
+                let wanted: u8 = if a != 0 { 1 } else { 0 }
+                if cw_cocoa_boolean((*host).window, "isZoomed") != wanted {
+                    cw_cocoa_object((*host).window, "zoom:", CPtr.null())
+                }
+            }
+        } else if action == 4 {
+            let send = (*cw_cocoa_rt()).send
+            let f = send as c fn(CPtr<CVoid>, CPtr<CVoid>, isize)
+            let level: isize = if a != 0 { 3 } else { 0 }
+            f((*host).window, cw_cocoa_sel("setLevel:"), level)
+        } else if action == 5 {
+            cw_cocoa_object((*host).window, "makeKeyAndOrderFront:", CPtr.null())
+            cw_cocoa_bool((*(*host).lp).app, "activateIgnoringOtherApps:", 1)
+            cw_cocoa_start_initial_fullscreen(host)
+        } else if action == CW_MANAGE_MINIMIZE {
+            if cw_cocoa_boolean((*host).window, "isMiniaturized") == 0 {
+                let blocked =
+                    (*host).initial_fullscreen != 0
+                    || (*host).fullscreen_transition != 0
+                    || (cw_cocoa_number((*host).window, "styleMask") & (1 << 14)) != 0
+                    || cw_cocoa_boolean((*host).window, "isVisible") == 0
+                    || cw_cocoa_boolean((*host).window, "isMiniaturizable") == 0
+                    || !cw_cocoa_id((*host).window, "sheetParent").is_null()
+                    || !cw_cocoa_id((*host).window, "attachedSheet").is_null()
+                if blocked {
+                    result = cw_fail_str(
+                        "Minimize requires a shown miniaturizable AppKit window without a sheet or fullscreen",
+                    )
+                } else {
+                    cw_cocoa_object((*host).window, "miniaturize:", CPtr.null())
+                }
+            }
+        } else if action == 6 {
+            let token = cw_cocoa_base_parent_token(a, b)
+            let loop_ptr = (*host).lp
+            let mut parent = (*loop_ptr).windows
+            while !parent.is_null() && ((*parent).token != token || (*parent).live == 0) {
+                parent = (*parent).next
+            }
+            let old = cw_cocoa_id((*host).window, "sheetParent")
+            if token != 0 && (parent.is_null() || parent == host) {
+                result = cw_fail_str(
+                    "AppKit modal parent must be another live window in this loop",
+                )
+            } else if !old.is_null() && token != 0 && old != (*parent).window {
+                result = cw_fail_str(
+                    "Detach the existing AppKit modal sheet before changing its parent",
+                )
+            } else if token == 0 && !old.is_null() {
+                cw_cocoa_object(old, "endSheet:", (*host).window)
+                cw_cocoa_object((*host).window, "orderOut:", CPtr.null())
+            } else if token != 0 && old.is_null() {
+                cw_cocoa_object((*host).window, "orderOut:", CPtr.null())
+                let send = (*cw_cocoa_rt()).send
+                let f = send as c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>)
+                f(
+                    (*parent).window,
+                    cw_cocoa_sel("beginSheet:completionHandler:"),
+                    (*host).window,
+                    CPtr.null(),
+                )
+            }
+        } else if action == CW_MANAGE_MIN_SIZE {
+            (*host).minimum = CwCocoaSize {
+                width: if a > 0 { a as f64 } else { 1.0 },
+                height: if b > 0 { b as f64 } else { 1.0 },
+            }
+            let send = (*cw_cocoa_rt()).send
+            let f = send as c fn(CPtr<CVoid>, CPtr<CVoid>, CwCocoaSize)
+            f(
+                (*host).window,
+                cw_cocoa_sel("setContentMinSize:"),
+                (*host).minimum,
+            )
+        } else if action == CW_MANAGE_MAX_SIZE {
+            (*host).maximum = CwCocoaSize {
+                width: if a > 0 { a as f64 } else { 2147483647.0 },
+                height: if b > 0 { b as f64 } else { 2147483647.0 },
+            }
+            let send = (*cw_cocoa_rt()).send
+            let f = send as c fn(CPtr<CVoid>, CPtr<CVoid>, CwCocoaSize)
+            f(
+                (*host).window,
+                cw_cocoa_sel("setContentMaxSize:"),
+                (*host).maximum,
+            )
+        } else if action == CW_MANAGE_RESTORE {
+            let style = cw_cocoa_number((*host).window, "styleMask")
+            if (*host).initial_fullscreen != 0
+                || (*host).fullscreen_desired != 0
+                || (*host).fullscreen_transition != 0
+                || (style & (1 << 14)) != 0 {
+                (*host).initial_fullscreen = 0
+                cw_cocoa_request_fullscreen(host, 0)
+            }
+            if cw_cocoa_boolean((*host).window, "isZoomed") != 0 {
+                cw_cocoa_object((*host).window, "zoom:", CPtr.null())
+            }
+            if cw_cocoa_boolean((*host).window, "isMiniaturized") != 0 {
+                cw_cocoa_object((*host).window, "deminiaturize:", CPtr.null())
+            }
+        } else if action == CW_MANAGE_DECORATIONS {
+            let style = cw_cocoa_number((*host).window, "styleMask")
+            let decorations: usize = 1 | 2 | 4
+            let next_style = if a != 0 { style | decorations } else { style & (usize.MAX ^ decorations) }
+            let send = (*cw_cocoa_rt()).send
+            let f = send as c fn(CPtr<CVoid>, CPtr<CVoid>, usize)
+            f((*host).window, cw_cocoa_sel("setStyleMask:"), next_style)
+        }
+        cw_cocoa_void(pool, "drain")
+        result
+    }
+}
+
+priv fn cw_cocoa_geometry(opaque: CPtr<CVoid>, owner: CPtr<CVoid>, out: CPtr<i32>): i32 {
+    unsafe {
+        let host = owner as CPtr<CwCocoaWindow>
+        if host.is_null()
+            || (*host).live == 0
+            || ((*host).lp as CPtr<CVoid>) != opaque
+            || out.is_null()
+            || cw_cocoa_main() == 0 {
+            return cw_fail_str("Invalid AppKit window geometry request")
+        }
+        let pool = cw_cocoa_pool()
+        let frame = cw_cocoa_rect((*host).window, "frame")
+        let content = cw_cocoa_convert_rect((*host).window, "contentRectForFrameRect:", frame)
+        let style = cw_cocoa_number((*host).window, "styleMask")
+        let mut flags: i32 = CW_GEOM_POSITION
+        if cw_cocoa_boolean((*host).window, "isMiniaturized") != 0 {
+            flags = flags | CW_GEOM_MINIMIZED
+        }
+        if cw_cocoa_boolean((*host).window, "isZoomed") != 0 {
+            flags = flags | CW_GEOM_MAXIMIZED
+        }
+        if (style & (1 << 14)) != 0 || (*host).initial_fullscreen != 0 || (*host).fullscreen_desired != 0 {
+            flags = flags | CW_GEOM_FULLSCREEN
+        }
+        if cw_cocoa_number((*host).window, "level") != 0 {
+            flags = flags | CW_GEOM_TOPMOST
+        }
+        if (style & 1) != 0 {
+            flags = flags | CW_GEOM_DECORATED
+        }
+        *(out + 0) = cw_cocoa_base_position(frame.origin.x)
+        *(out + 1) = cw_cocoa_base_position(
+            cw_cocoa_screen_top() - frame.origin.y - frame.size.height,
+        )
+        *(out + 2) = cw_cocoa_base_extent(content.size.width)
+        *(out + 3) = cw_cocoa_base_extent(content.size.height)
+        *(out + 4) = flags
+        cw_cocoa_void(pool, "drain")
+        1
+    }
+}

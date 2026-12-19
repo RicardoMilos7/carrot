@@ -200,7 +200,7 @@ fn shortcut_wire(key: Key): u32 {
     }
 }
 
-// Must match the AppKit equivalent projection in native/host_keyboard.h.
+// Must match the AppKit equivalent projection in native_bridge.ct.
 // Keys without a native character are matched by carrot_ui_menu_key and use a caption.
 fn cocoa_native_shortcut(symbol: u32): bool {
     if symbol >= 33 && symbol <= 126 {

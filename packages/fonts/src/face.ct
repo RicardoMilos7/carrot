@@ -1,75 +1,14 @@
-//! Owned native handle. All C pointers are confined to this module.
+//! Owned native handle. All C pointers are confined to `native.ct` and this module.
 
+priv use std.sync.Mutex
 priv use unicode
 
 priv use bitmap.empty_bitmap
 priv use fonts.{Bitmap, ColorBitmap, FontDesignMetrics, FontError, FontInfo, FontMetrics, Glyph, GlyphRun, Hinting}
+priv use native.{NativeFace, Shape}
 
-priv struct Info : C, Copy {
-    id: u32,
-    mask: u32,
-    cluster: u32,
-    private1: u32,
-    private2: u32,
-}
-
-priv struct Position : C, Copy {
-    dx: i32,
-    dy: i32,
-    x: i32,
-    y: i32,
-    private1: u32,
-}
-
-priv struct Shape : C, Copy {
-    info: CPtr<Info>,
-    positions: CPtr<Position>,
-    count: usize,
-    width: i64,
-}
-
-c {
-    priv fn carrot_fonts_open_index(
-        data: CPtr<u8>,
-        len: usize,
-        scale: i32,
-        face_index: u32,
-        status: CPtr<i32>,
-    ): CPtr<CVoid>
-    priv fn carrot_fonts_details(handle: CPtr<CVoid>, out: CPtr<i32>)
-    priv fn carrot_fonts_design_metrics(handle: CPtr<CVoid>, out: CPtr<i32>, capacity: usize): u32
-    priv fn carrot_fonts_name(handle: CPtr<CVoid>, style: i32, out: CPtr<u8>, capacity: usize): usize
-    priv fn carrot_fonts_close(handle: CPtr<CVoid>)
-    priv fn carrot_fonts_hinting(handle: CPtr<CVoid>, mode: i32)
-    priv fn carrot_fonts_at(handle: CPtr<CVoid>, slot: u32): CPtr<CVoid>
-    priv fn carrot_fonts_item(handle: CPtr<CVoid>, scalar: u32, previous: u32): u64
-    priv fn carrot_fonts_mark(
-        handle: CPtr<CVoid>,
-        preferred: u32,
-        scalar: u32,
-        data: CPtr<u8>,
-        len: usize,
-        rtl: i32,
-    ): u32
-    priv fn carrot_fonts_basic_latin(handle: CPtr<CVoid>): i32
-    priv fn carrot_fonts_add_index(handle: CPtr<CVoid>, data: CPtr<u8>, len: usize, face_index: u32): i32
-    priv fn carrot_fonts_metrics(handle: CPtr<CVoid>, ascent: CPtr<i32>, descent: CPtr<i32>)
-    priv fn carrot_fonts_has(handle: CPtr<CVoid>, scalar: u32): i32
-    priv fn carrot_fonts_shape(
-        handle: CPtr<CVoid>,
-        data: CPtr<u8>,
-        len: usize,
-        rtl: i32,
-        shape: CPtr<Shape>,
-    ): i32
-    priv fn carrot_fonts_color(
-        handle: CPtr<CVoid>,
-        id: u32,
-        limit: usize,
-        bounds: CPtr<i32>,
-    ): CPtr<u8>
-    priv fn carrot_fonts_bitmap(handle: CPtr<CVoid>, id: u32, bounds: CPtr<i32>): CPtr<u8>
-}
+priv const SLOT_MASK: u64 = 0xFFFFFFFF
+priv const NO_MARK_MATCH: u32 = 0xFFFFFFFF
 
 priv struct Item : Copy {
     start: usize,
@@ -79,29 +18,21 @@ priv struct Item : Copy {
 }
 
 priv struct Face {
-    priv handle: CPtr<CVoid>,
+    priv inner: Option<Mutex<NativeFace>>,
     basic_latin: bool,
     hinting: Hinting,
     ascent: f64,
     descent: f64,
 }
 
-Face : Drop {
-    fn drop(&mut self) {
-        unsafe { carrot_fonts_close(self.handle) }
-    }
-}
-
 Face {
     fn fallback(size: f64): Face {
-        unsafe {
-            Face {
-                handle: CPtr.null(),
-                basic_latin: true,
-                hinting: Hinting.Light,
-                ascent: size * 23.0 / 24.0,
-                descent: size / 4.0,
-            }
+        Face {
+            inner: Option.None,
+            basic_latin: true,
+            hinting: Hinting.Light,
+            ascent: size * 23.0 / 24.0,
+            descent: size / 4.0,
         }
     }
 
@@ -113,29 +44,29 @@ Face {
     }
 
     fn system_checked(size: f64): Result<Face, FontError> {
-        unsafe { open_face(CPtr.null(), 0, size, 0) }
+        open_face(Option.None, size, 0)
     }
 
     fn load_index(bytes: [u8], size: f64, face_index: u32): Result<Face, FontError> {
         if bytes.len() < 12 || bytes.len() > 268435456 {
             return Result.Err(FontError.InvalidFont)
         }
-        // The native side copies before returning, so neither the bytes nor a path must remain alive.
-        unsafe { open_face((&bytes[0]) as CPtr<u8>, bytes.len(), size, face_index) }
+        // Opening copies the font bytes, so neither the slice nor a path must remain alive.
+        open_face(Option.Some(bytes), size, face_index)
     }
 
     priv fn details(&self): [i32; 6] {
-        let mut out: [i32; 6] = [0; 6]
-        if self.available() {
-            unsafe { carrot_fonts_details(self.handle, (&mut out[0]) as CPtr<i32>) }
+        match self.inner {
+            Option.Some(mutex) => mutex.lock(|native| native.details()),
+            Option.None => [0; 6],
         }
-        out
     }
 
     priv fn name(&self, style: i32): String {
-        let mut out: [u8; 512] = [0; 512]
-        let count = unsafe { carrot_fonts_name(self.handle, style, (&mut out[0]) as CPtr<u8>, out.len()) }
-        String.from_utf8_lossy(out[0..count.min(511)])
+        match self.inner {
+            Option.Some(mutex) => mutex.lock(|native| native.name(style)),
+            Option.None => String.new(),
+        }
     }
 
     fn info(&self): FontInfo {
@@ -172,11 +103,9 @@ Face {
     }
 
     fn design_metrics(&self): FontDesignMetrics {
-        let mut out: [i32; 4] = [0; 4]
-        let present = if self.available() {
-            unsafe { carrot_fonts_design_metrics(self.handle, (&mut out[0]) as CPtr<i32>, 4) }
-        } else {
-            0
+        let (present, out) = match self.inner {
+            Option.Some(mutex) => mutex.lock(|native| native.design_metrics()),
+            Option.None => (0 as u32, [0; 4]),
         }
         let strikeout = (present & 4) != 0
         FontDesignMetrics {
@@ -194,28 +123,37 @@ Face {
             Hinting.Light => 1,
             Hinting.Default => 2,
         }
-        unsafe { carrot_fonts_hinting(self.handle, code) }
+        if let Option.Some(mutex) = self.inner {
+            mutex.lock(|native| native.set_hinting(code))
+        }
     }
 
     fn available(&self): bool {
-        unsafe { !self.handle.is_null() }
+        self.inner.is_some()
     }
 
     fn has_glyph(&self, ch: char): bool {
-        unsafe { carrot_fonts_has(self.handle, ch as u32) != 0 }
+        match self.inner {
+            Option.Some(mutex) => mutex.lock(|native| native.has_glyph(ch as u32)),
+            Option.None => false,
+        }
     }
 
     fn add_fallback_index(&mut self, data: [u8], face_index: u32): Result<(), FontError> {
         if face_index > 65535 {
             return Result.Err(FontError.InvalidFaceIndex)
         }
-        if !self.available() {
-            return Result.Err(FontError.BackendUnavailable)
-        }
         if data.len() < 12 {
-            return Result.Err(FontError.InvalidFont)
+            return if self.available() {
+                Result.Err(FontError.InvalidFont)
+            } else {
+                Result.Err(FontError.BackendUnavailable)
+            }
         }
-        let status = unsafe { carrot_fonts_add_index(self.handle, (&data[0]) as CPtr<u8>, data.len(), face_index) }
+        let status = match self.inner {
+            Option.Some(mutex) => mutex.lock(|native| native.add_index(data, face_index)),
+            Option.None => 1,
+        }
         match status {
             0 => Result.Ok(()),
             1 => Result.Err(FontError.BackendUnavailable),
@@ -230,177 +168,245 @@ Face {
     fn append_run(&self, text: str, span: unicode.BidiRun, result: &mut GlyphRun, emit: bool) {
         let rtl = span.is_rtl()
         let stops = unicode.grapheme_boundaries(text[span.start..span.end])
-        let mut items = List<Item>.new()
-        let mut prior: u32 = 0
-        let mut i: usize = 0
-        while i + 1 < stops.len() {
-            let start = span.start + stops[i]
-            let end = span.start + stops[i + 1]
-            let mut chars = text[start..end].chars()
-            let scalar = chars.next().unwrap() as u32
-            // A leading join control belongs to the first actual script. Selecting the primary
-            // face for it alone would sever the connection to an Arabic fallback face.
-            if items.is_empty() && (scalar == 0x200C || scalar == 0x200D) && i + 2 < stops.len() {
-                i += 1
-                continue
-            }
-            let key = unsafe { carrot_fonts_item(self.handle, scalar, prior) }
-            let mut slot = (key & 0xFFFFFFFF) as u32
-            // A face covering the base can still lack the accent, vowel sign or next joined
-            // character. Probe the complete grapheme only on a nominal miss, never split it.
-            while let Option.Some(ch) = chars.next() {
-                let bytes = text[start..end].as_bytes()
-                let direction: i32 = if rtl { 1 } else { 0 }
-                let choice = unsafe {
-                    carrot_fonts_mark(self.handle, slot, ch as u32, (&bytes[0]) as CPtr<u8>, bytes.len(), direction)
-                }
-                if choice != 0xFFFFFFFF {
-                    slot = choice
-                    break
-                }
-            }
-            let script = (key >> 32) as u32
-            prior = slot
-            let mut extend = false
-            if !items.is_empty() {
-                let last = items.len() - 1
-                let item = items[last]
-                if item.slot == slot && (item.script == script || item.script == 0 || script == 0) {
-                    items[last].end = end
-                    if item.script == 0 {
-                        items[last].script = script
+        let base_width = result.width
+        let base_ascent = result.ascent
+        let base_descent = result.descent
+        let outcome = match self.inner {
+            Option.Some(mutex) => Option.Some(
+                mutex.lock(|native| {
+                    let mut items = List<Item>.new()
+                    let mut prior: u32 = 0
+                    let mut i: usize = 0
+                    while i + 1 < stops.len() {
+                        let start = span.start + stops[i]
+                        let end = span.start + stops[i + 1]
+                        let mut chars = text[start..end].chars()
+                        let scalar = chars.next().unwrap() as u32
+                        // A leading join control belongs to the first actual script. Selecting the primary
+                        // face for it alone would sever the connection to an Arabic fallback face.
+                        if items.is_empty() && (scalar == 0x200C || scalar == 0x200D) && i + 2 < stops.len() {
+                            i += 1
+                            continue
+                        }
+                        let key = native.item(scalar, prior)
+                        let mut slot = (key & SLOT_MASK) as u32
+                        // A face covering the base can still lack the accent, vowel sign or next joined
+                        // character. Probe the complete grapheme only on a nominal miss, never split it.
+                        while let Option.Some(ch) = chars.next() {
+                            let bytes = text[start..end].as_bytes()
+                            let choice = native.mark(slot, ch as u32, bytes, rtl)
+                            if choice != NO_MARK_MATCH {
+                                slot = choice
+                                break
+                            }
+                        }
+                        let script = (key >> 32) as u32
+                        prior = slot
+                        let mut extend = false
+                        if !items.is_empty() {
+                            let last = items.len() - 1
+                            let item = items[last]
+                            if item.slot == slot && (item.script == script || item.script == 0 || script == 0) {
+                                items[last].end = end
+                                if item.script == 0 {
+                                    items[last].script = script
+                                }
+                                extend = true
+                            }
+                        }
+                        if !extend {
+                            let item_start = if items.is_empty() { span.start } else { start }
+                            items.push(Item { start: item_start, end: end, slot: slot, script: script })
+                        }
+                        i += 1
                     }
-                    extend = true
+                    let mut width = base_width
+                    let mut ascent = base_ascent
+                    let mut descent = base_descent
+                    let mut glyphs = List<Glyph>.new()
+                    i = 0
+                    while i < items.len() {
+                        let item = items[if rtl { items.len() - 1 - i } else { i }]
+                        let (next_width, next_ascent, next_descent) = append_item(
+                            native,
+                            text[item.start..item.end],
+                            rtl,
+                            item.start,
+                            item.slot,
+                            width,
+                            ascent,
+                            descent,
+                            emit,
+                            &mut glyphs,
+                        )
+                        width = next_width
+                        ascent = next_ascent
+                        descent = next_descent
+                        i += 1
+                    }
+                    (width, ascent, descent, glyphs)
+                }),
+            ),
+            Option.None => Option.None,
+        }
+        if let Option.Some((width, ascent, descent, glyphs)) = outcome {
+            result.width = width
+            result.ascent = ascent
+            result.descent = descent
+            if emit {
+                result.glyphs.reserve(glyphs.len())
+                for g in glyphs {
+                    result.glyphs.push(g)
                 }
             }
-            if !extend {
-                let item_start = if items.is_empty() { span.start } else { start }
-                items.push(Item { start: item_start, end: end, slot: slot, script: script })
-            }
-            i += 1
-        }
-        i = 0
-        while i < items.len() {
-            let item = items[if rtl { items.len() - 1 - i } else { i }]
-            self.append(text[item.start..item.end], rtl, item.start, item.slot, result, emit)
-            i += 1
         }
     }
 
-    // The returned C arrays borrow the face's reusable shaping buffer. Copy them immediately into the caller's
-    // output and never call another native function in the loop. HarfBuzz positions are in 26.6 pixel units.
     fn append(&self, text: str, rtl: bool, offset: usize, slot: u32, result: &mut GlyphRun, emit: bool) {
-        if text.is_empty() {
-            return
+        let base_width = result.width
+        let base_ascent = result.ascent
+        let base_descent = result.descent
+        let outcome = match self.inner {
+            Option.Some(mutex) => Option.Some(
+                mutex.lock(|native| {
+                    let mut glyphs = List<Glyph>.new()
+                    let (width, ascent, descent) = append_item(
+                        native,
+                        text,
+                        rtl,
+                        offset,
+                        slot,
+                        base_width,
+                        base_ascent,
+                        base_descent,
+                        emit,
+                        &mut glyphs,
+                    )
+                    (width, ascent, descent, glyphs)
+                }),
+            ),
+            Option.None => Option.None,
         }
-        let bytes = text.as_bytes()
-        let direction: i32 = if rtl { 1 } else { 0 }
-        unsafe {
-            let handle = if slot == 0 { self.handle } else { carrot_fonts_at(self.handle, slot) }
-            if handle.is_null() {
-                return
-            }
-            if slot != 0 {
-                let mut up: i32 = 0
-                let mut down: i32 = 0
-                carrot_fonts_metrics(handle, &mut up as CPtr<i32>, &mut down as CPtr<i32>)
-                let ascent = up as f64 / 64.0
-                let descent = down as f64 / 64.0
-                if result.ascent < ascent {
-                    result.ascent = ascent
-                }
-                if result.descent < descent {
-                    result.descent = descent
-                }
-            }
-            let mut out = Shape { info: CPtr.null(), positions: CPtr.null(), count: 0, width: 0 }
-            let success = carrot_fonts_shape(
-                handle,
-                (&bytes[0]) as CPtr<u8>,
-                bytes.len(),
-                direction,
-                &mut out as CPtr<Shape>,
-            )
-            if success == 0 {
-                return
-            }
+        if let Option.Some((width, ascent, descent, glyphs)) = outcome {
+            result.width = width
+            result.ascent = ascent
+            result.descent = descent
             if emit {
-                result.glyphs.reserve(out.count)
-                let mut x = result.width
-                let mut i: usize = 0
-                while i < out.count {
-                    let info = *(out.info + i)
-                    let pos = *(out.positions + i)
-                    let advance = pos.dx as f64 / 64.0
-                    result.glyphs.push(Glyph {
-                        id: (slot << 24) | info.id,
-                        cluster: offset + info.cluster as usize,
-                        x: x + pos.x as f64 / 64.0,
-                        y: 0.0 - pos.y as f64 / 64.0,
-                        advance: advance,
-                    })
-                    x += advance
-                    i += 1
+                result.glyphs.reserve(glyphs.len())
+                for g in glyphs {
+                    result.glyphs.push(g)
                 }
             }
-            result.width += out.width as f64 / 64.0
         }
     }
 
     fn rasterize_color(&self, id: u32, limit: usize): Option<ColorBitmap> {
-        unsafe {
-            let mut bounds: [i32; 4] = [0, 0, 0, 0]
-            let data = carrot_fonts_color(self.handle, id, limit, (&mut bounds[0]) as CPtr<i32>)
-            if data.is_null() {
-                return Option.None
+        match self.inner {
+            Option.Some(mutex) => match mutex.lock(|native| native.color(id, limit)) {
+                Option.Some((width, height, left, top, rgba)) => {
+                    Option.Some(ColorBitmap { width, height, left, top, rgba })
+                }
+                Option.None => Option.None,
             }
-            let width = bounds[0] as usize
-            let height = bounds[1] as usize
-            // The shim checks the byte limit and caps both edges at 1024.
-            // Copy before any other glyph call can reuse the face's scratch.
-            let rgba = __slice_raw(data, width * height * 4).to_list()
-            Option.Some(ColorBitmap { width, height, left: bounds[2], top: bounds[3], rgba })
+            Option.None => Option.None,
         }
     }
 
     fn rasterize(&self, id: u32): Bitmap {
-        unsafe {
-            let mut bounds: [i32; 4] = [0, 0, 0, 0]
-            let data = carrot_fonts_bitmap(self.handle, id, (&mut bounds[0]) as CPtr<i32>)
-            if data.is_null() {
-                return empty_bitmap()
+        match self.inner {
+            Option.Some(mutex) => match mutex.lock(|native| native.bitmap(id)) {
+                Option.Some((width, height, left, top, coverage)) => { Bitmap { width, height, left, top, coverage } }
+                Option.None => empty_bitmap(),
             }
-            let width = bounds[0] as usize
-            let height = bounds[1] as usize
-            // The C shim has validated the dimensions, removed pitch and limited each edge to 4096.
-            let coverage = __slice_raw(data, width * height).to_list()
-            Bitmap { width: width, height: height, left: bounds[2], top: bounds[3], coverage: coverage }
+            Option.None => empty_bitmap(),
         }
     }
 }
 
-priv unsafe fn open_face(bytes: CPtr<u8>, len: usize, size: f64, face_index: u32): Result<Face, FontError> {
-    let mut status: i32 = 0
-    let scale = (size * 64.0).round() as i32
-    let handle = carrot_fonts_open_index(bytes, len, scale, face_index, &mut status as CPtr<i32>)
-    if handle.is_null() {
-        return Result.Err(
-            if status == 1 {
-                FontError.BackendUnavailable
-            } else if status == 4 {
-                FontError.InvalidFaceIndex
-            } else {
-                FontError.InvalidFont
-            },
-        )
+// The returned C arrays borrow the face's reusable shaping buffer. Copy them immediately into the caller's
+// output and never call another native function in the loop. HarfBuzz positions are in 26.6 pixel units.
+priv fn append_item(
+    native: &mut NativeFace,
+    text: str,
+    rtl: bool,
+    offset: usize,
+    slot: u32,
+    start_width: f64,
+    start_ascent: f64,
+    start_descent: f64,
+    emit: bool,
+    glyphs: &mut List<Glyph>,
+): (f64, f64, f64) {
+    if text.is_empty() {
+        return (start_width, start_ascent, start_descent)
     }
-    let mut up: i32 = 0
-    let mut down: i32 = 0
-    carrot_fonts_metrics(handle, &mut up as CPtr<i32>, &mut down as CPtr<i32>)
+    let bytes = text.as_bytes()
+    let mut ascent = start_ascent
+    let mut descent = start_descent
+    if slot != 0 {
+        if (slot as usize) > native.fallbacks.len() {
+            return (start_width, ascent, descent)
+        }
+        let (up, down) = native.metrics_at(slot)
+        let slot_ascent = up as f64 / 64.0
+        let slot_descent = down as f64 / 64.0
+        if ascent < slot_ascent {
+            ascent = slot_ascent
+        }
+        if descent < slot_descent {
+            descent = slot_descent
+        }
+    }
+    let out: Shape = match native.shape_at(slot, bytes, rtl) {
+        Option.Some(s) => s,
+        Option.None => return (start_width, ascent, descent),
+    }
+    if emit {
+        unsafe {
+            glyphs.reserve(out.count)
+            let mut x = start_width
+            let mut i: usize = 0
+            while i < out.count {
+                let info = *(out.info + i)
+                let pos = *(out.positions + i)
+                let advance = pos.dx as f64 / 64.0
+                glyphs.push(Glyph {
+                    id: (slot << 24) | info.id,
+                    cluster: offset + info.cluster as usize,
+                    x: x + pos.x as f64 / 64.0,
+                    y: 0.0 - pos.y as f64 / 64.0,
+                    advance: advance,
+                })
+                x += advance
+                i += 1
+            }
+        }
+    }
+    (start_width + out.width as f64 / 64.0, ascent, descent)
+}
+
+priv fn open_face(bytes: Option<[u8]>, size: f64, face_index: u32): Result<Face, FontError> {
+    let scale = (size * 64.0).round() as i32
+    let native = match NativeFace.open(bytes, scale, 0, face_index) {
+        Result.Ok(n) => n,
+        Result.Err(status) => {
+            return Result.Err(
+                if status == 1 {
+                    FontError.BackendUnavailable
+                } else if status == 4 {
+                    FontError.InvalidFaceIndex
+                } else {
+                    FontError.InvalidFont
+                },
+            )
+        }
+    }
+    let (up, down) = native.metrics_self()
+    let basic_latin = native.basic_latin()
     Result.Ok(
         Face {
-            handle: handle,
-            basic_latin: carrot_fonts_basic_latin(handle) != 0,
+            inner: Option.Some(Mutex<NativeFace>.new(native)),
+            basic_latin: basic_latin,
             hinting: Hinting.Light,
             ascent: up as f64 / 64.0,
             descent: down as f64 / 64.0,

@@ -19,12 +19,8 @@ python3 tests/check_gpu_backends.py --carrot "$compiler" --provider "$CARROT_WGP
 CARROT_FONTS_REQUIRE_COLOR=1 CARROT_UI_REQUIRE_GPU=1 CARROT_UI_TEST_BACKEND=vulkan \
   "$compiler" run tests/s3_fonts/color
 
-# The C bridge's own fixtures, with no display: menu shortcuts and the Win32 notification lifecycle.
-cc -std=c11 -O2 -Wall -Wextra -Werror packages/radish/tests/desktop_keys.c packages/window/native/carrot_window.c \
-  -pthread -ldl -lm -o "$temp/desktop-keys"
-"$temp/desktop-keys"
-cc -std=c11 -O2 -Wall -Wextra -Werror packages/radish/tests/windows_notification.c -o "$temp/notification"
-"$temp/notification"
+# Menu shortcuts and the Win32 notification lifecycle are pure-Carrot tests in
+# packages/radish/src/native_bridge.ct and run with the package suite below.
 
 # A staged desktop app must find its asset without the builder's environment, and needs no bundled library.
 "$compiler" build packages/radish/examples/bundled.ct -o "$temp/greeting"

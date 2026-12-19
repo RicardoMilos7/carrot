@@ -27,24 +27,22 @@ Light is the native default; None restores the former unhinted policy. Embedded 
 reference masks remain unchanged. Assembled UI contrast still depends on positioning,
 compositing, the font, display scale and other text-phase work.
 
-The probe asserts unchanged shaped positions/advances across modes, exact native load flags,
+The check asserts unchanged shaped positions/advances across modes, exact native load flags,
 existing/new fallback-face inheritance, and original COLR color/alpha pixels in every mode.
-The recorded run also passed ASan/UBSan with leak detection disabled. Windows x64/ARM64
+The table was recorded with the former C probe; its coverage now lives in
+`tests/s3_fonts/vectors/src/hinting.ct` and the COLR fixture. Windows x64/ARM64
 object checks are not Windows rendering tests; other platform/rendering evidence is separate.
 
 ## Reproduce from the repository root on Linux
 
-Use trusted locally installed HarfBuzz/FreeType and a compiler rebuilt with the font shim:
+Use trusted locally installed HarfBuzz/FreeType and a compiler built from this checkout:
 
 ```sh
-mkdir -p target
-cc -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror packages/fonts/benchmarks/hinting.c -ldl -o target/fonts-hinting
-target/fonts-hinting
 CARROT_FONTS_REQUIRE_NATIVE=1 carrot run tests/s3_fonts/vectors
 CARROT_FONTS_REQUIRE_COLOR=1 carrot run tests/s3_fonts/color
 ```
 
-The native probe prints the actual library versions. The existing Noto fixture license is
+The existing Noto fixture license is
 in `tests/s3_fonts/vectors/LICENSE-NOTO.txt`; the COLR rectangles are original test artwork.
 These measurements use identity coverage gamma/contrast (1,1). The API also supports validated grayscale
 coverage curves through RasterOptions, without changing COLR palette opacity; no such curve is applied in this table.

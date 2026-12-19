@@ -37,8 +37,8 @@ import zipfile
 import zlib
 
 
-# Names are the lookup contract of carrot_gpu.c, carrot_fonts.c and the
-# AccessKit adapter. Never let a transitive dependency shadow a provider.
+# Names are the lookup contract of gpu/src/ffi.ct, fonts/src/native.ct and the
+# radish/src/native_bridge.ct AccessKit adapter. Never let a transitive dependency shadow a provider.
 PROVIDERS = {
     "linux": {"wgpu": "libwgpu_native.so", "accesskit": "libaccesskit-0.24.0.so",
               "harfbuzz": "libharfbuzz.so.0", "freetype": "libfreetype.so.6"},

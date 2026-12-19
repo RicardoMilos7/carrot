@@ -106,8 +106,7 @@ desktop tests recorded separately.
 The folder picker, palette, navigation and preferences examples type-check
 for Windows x64 MSVC, macOS arm64 and Linux arm64. The folder picker and
 preferences also emit verified LLVM IR and target app objects on all three.
-The native bridge compiles to a separate object; the
-Windows C check uses MinGW headers, not the MSVC SDK. The calendar and
+The native bridges are Carrot sources in the official packages. The calendar and
 Harvest Sync examples have also been type-checked for those architectures.
 None of those cross-checks links or runs the app, opens a native host, or
 verifies the target's drivers and file chooser.

@@ -116,10 +116,10 @@ the same way as to ordinary tests. Under `--offline`/`--frozen`, a missing cache
 than a compile error that a `compile_fail` example could accept. The project's `carrot.lock` is never rewritten by a
 doc test.
 
-When testing the native `fonts`, `gpu`, or `radish` package directly, its doc examples keep the same bundled native
-bridge as its test blocks. This also works for a copied source-test package: there is no need to point
-`CARROT_PACKAGES` at that copy. Other dependencies are still resolved normally, and the compiler never compiles C
-files from the package being tested.
+When testing an official package such as `fonts`, `gpu`, `window`, or `radish` directly, its doc examples resolve
+the same package source as its test blocks. This also works for a copied source-test package: there is no need to
+point `CARROT_PACKAGES` at that copy. Other dependencies are still resolved normally, and the compiler never compiles
+C files from the package being tested.
 
 ```sh
 carrot test --release packages/fonts

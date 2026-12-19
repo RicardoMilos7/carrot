@@ -1,0 +1,2296 @@
+//! Common native-window registry and the exported `carrot_window_*` C ABI.
+//! Pure Carrot port of `carrot_window.c` and the shared work-area glue.
+
+priv use std.target.{Arch, Os, arch, os}
+
+priv use native_cocoa.{
+    cocoa_capabilities,
+    cocoa_clipboard_get,
+    cocoa_clipboard_set,
+    cocoa_close,
+    cocoa_create,
+    cocoa_cursor,
+    cocoa_dark_mode,
+    cocoa_destroy,
+    cocoa_dialog,
+    cocoa_edit,
+    cocoa_geometry,
+    cocoa_handles,
+    cocoa_image_get,
+    cocoa_image_set,
+    cocoa_manage,
+    cocoa_message,
+    cocoa_metal,
+    cocoa_metrics,
+    cocoa_open,
+    cocoa_poll,
+    cocoa_present,
+    cocoa_screen_work_area,
+    cocoa_set_hit_regions,
+    cocoa_size,
+    cocoa_title,
+    cocoa_tray,
+    cocoa_visible,
+}
+priv use native_common.{
+    CW_CLOSE,
+    CW_IMAGE_PIXEL_BYTES,
+    CW_IMAGE_PNG,
+    CW_IMAGE_PNG_BYTES,
+    CW_IMAGE_RGBA,
+    CW_INITIAL_FULLSCREEN,
+    CW_MANAGE_DECORATIONS,
+    CW_MANAGE_MAX_SIZE,
+    CW_MANAGE_MINIMIZE,
+    CW_MANAGE_MIN_SIZE,
+    CW_MANAGE_RESTORE,
+    CW_MESSAGE_BYTES,
+    CW_MESSAGE_ERROR,
+    CW_MESSAGE_INFO,
+    CW_RUMBLE_MAX_MS,
+    CW_TRAY_COMMAND,
+    CW_TRAY_HIDE,
+    CW_TRAY_ICON,
+    CW_TRAY_ITEM_LIMIT,
+    CW_TRAY_MENU,
+    CW_TRAY_SHOW,
+    CW_TRAY_TIP_BYTES,
+    CW_TRAY_TOOLTIP,
+    CW_WORK_AREA_COORDS,
+    CW_WORK_AREA_ERROR,
+    CW_WORK_AREA_FOUND,
+    CW_WORK_AREA_UNSUPPORTED,
+    CwConfig,
+    CwEvent,
+    CwImage,
+    CwMetrics,
+    CwTray,
+    CwTrayItem,
+    cw_fail_str,
+    cw_free_ptr,
+    cw_hits_valid,
+    cw_memcmp,
+    cw_memcpy,
+    cw_memset,
+    cw_next_token,
+    cw_text_length,
+    cw_text_valid,
+    cw_thread_error,
+    cw_thread_marker,
+    cw_thread_ptr,
+    cw_tray_accepts,
+    cw_tray_copy,
+    cw_tray_find,
+    cw_tray_free,
+    cw_tray_item_ptr,
+    cw_tray_label,
+    cw_tray_pixels,
+    cw_zalloc,
+}
+priv use native_headless.{
+    headless_capabilities,
+    headless_clipboard_get,
+    headless_clipboard_set,
+    headless_close,
+    headless_create,
+    headless_cursor,
+    headless_dark_mode,
+    headless_destroy,
+    headless_dialog,
+    headless_drag,
+    headless_edit,
+    headless_geometry,
+    headless_image_get,
+    headless_image_set,
+    headless_manage,
+    headless_message,
+    headless_message_style,
+    headless_message_text,
+    headless_message_title,
+    headless_metrics,
+    headless_native,
+    headless_open,
+    headless_poll,
+    headless_present,
+    headless_push_event,
+    headless_role,
+    headless_set_hit_regions,
+    headless_set_icon,
+    headless_set_theme,
+    headless_size,
+    headless_title,
+    headless_tray,
+    headless_visible,
+    headless_wait,
+}
+priv use native_wayland.{
+    wayland_capabilities,
+    wayland_clipboard_get,
+    wayland_clipboard_set,
+    wayland_close,
+    wayland_create,
+    wayland_cursor,
+    wayland_dark_mode,
+    wayland_destroy,
+    wayland_dialog,
+    wayland_edit,
+    wayland_geometry,
+    wayland_handles,
+    wayland_image_get,
+    wayland_image_set,
+    wayland_manage,
+    wayland_message,
+    wayland_metrics,
+    wayland_open,
+    wayland_poll,
+    wayland_present,
+    wayland_set_hit_regions,
+    wayland_size,
+    wayland_title,
+    wayland_tray,
+    wayland_visible,
+    wayland_wait,
+}
+priv use native_win32.{
+    win32_capabilities,
+    win32_clipboard_get,
+    win32_clipboard_set,
+    win32_close,
+    win32_create,
+    win32_cursor,
+    win32_dark_mode,
+    win32_destroy,
+    win32_dialog,
+    win32_edit,
+    win32_gamepad_rumble,
+    win32_gamepad_rumble_supported,
+    win32_geometry,
+    win32_handles,
+    win32_image_get,
+    win32_image_set,
+    win32_manage,
+    win32_message,
+    win32_metrics,
+    win32_monitor_work_area,
+    win32_open,
+    win32_poll,
+    win32_present,
+    win32_set_hit_regions,
+    win32_set_icon,
+    win32_size,
+    win32_title,
+    win32_tray,
+    win32_visible,
+}
+priv use native_x11.{
+    x11_capabilities,
+    x11_clipboard_get,
+    x11_clipboard_set,
+    x11_close,
+    x11_configure_text_locale,
+    x11_create,
+    x11_cursor,
+    x11_dark_mode,
+    x11_destroy,
+    x11_dialog,
+    x11_edit,
+    x11_geometry,
+    x11_handles,
+    x11_has_connections,
+    x11_image_get,
+    x11_image_set,
+    x11_manage,
+    x11_message,
+    x11_metrics,
+    x11_open,
+    x11_poll,
+    x11_present,
+    x11_set_hit_regions,
+    x11_set_icon,
+    x11_size,
+    x11_title,
+    x11_tray,
+    x11_visible,
+}
+
+c {
+    fn getpid(): i32
+    fn syscall(number: i64, ...): i64
+    fn pthread_main_np(): i32
+}
+
+struct CwWindow : C, Copy {
+    next: CPtr<CwWindow>,
+    token: u64,
+    parent: u64,
+    state: CPtr<CVoid>,
+    tray: CPtr<CwTray>,
+}
+
+struct CwLoop : C, Copy {
+    next: CPtr<CwLoop>,
+    token: u64,
+    owner: CPtr<CVoid>,
+    kind: i32,
+    state: CPtr<CVoid>,
+    windows: CPtr<CwWindow>,
+    count: usize,
+}
+
+priv fn native_host_anchor() {}
+
+priv fn cw_extent(width: i32, height: i32): bool {
+    width > 0 && height > 0 && width <= 32768 && height <= 32768
+}
+
+priv fn backend_supported(kind: i32): bool {
+    if os == Os.Windows {
+        return kind == 1
+    } else if os == Os.MacOs {
+        return kind == 2
+    } else if os == Os.Linux {
+        return kind == 4 || kind == 3
+    }
+    false
+}
+
+priv fn cw_main_thread_ok(): bool {
+    if os == Os.Linux {
+        unsafe {
+            let tid: i64 = if arch == Arch.Aarch64 { syscall(178) } else { syscall(186) }
+            tid == getpid() as i64
+        }
+    } else if os == Os.MacOs {
+        unsafe { pthread_main_np() != 0 }
+    } else {
+        true
+    }
+}
+
+priv unsafe fn cw_loop(token: u64): CPtr<CwLoop> {
+    let t = cw_thread_ptr()
+    if t.is_null() {
+        let _ = cw_fail_str("Closed or invalid native event loop")
+        return CPtr.null()
+    }
+    let mut current = (*t).loops as CPtr<CwLoop>
+    while !current.is_null() {
+        if (*current).token == token {
+            if (*current).owner != cw_thread_marker() {
+                let _ = cw_fail_str("Native event loop used from another thread")
+                return CPtr.null()
+            }
+            return current
+        }
+        current = (*current).next
+    }
+    let _ = cw_fail_str("Closed or invalid native event loop")
+    CPtr.null()
+}
+
+priv unsafe fn cw_window(lp: CPtr<CwLoop>, token: u64): CPtr<CwWindow> {
+    if !lp.is_null() {
+        let mut w = (*lp).windows
+        while !w.is_null() {
+            if (*w).token == token {
+                return w
+            }
+            w = (*w).next
+        }
+    }
+    let _ = cw_fail_str("Closed, invalid or foreign native window")
+    CPtr.null()
+}
+
+priv unsafe fn api_open(kind: i32): CPtr<CVoid> {
+    if kind == 0 {
+        return headless_open()
+    }
+    if os == Os.Windows {
+        if kind == 1 {
+            return win32_open()
+        }
+    } else if os == Os.MacOs {
+        if kind == 2 {
+            return cocoa_open()
+        }
+    } else if os == Os.Linux {
+        if kind == 4 {
+            return x11_open()
+        }
+        if kind == 3 {
+            return wayland_open()
+        }
+    }
+    CPtr.null()
+}
+
+priv unsafe fn api_capabilities(kind: i32): u32 {
+    if kind == 0 {
+        return headless_capabilities()
+    }
+    if os == Os.Windows {
+        if kind == 1 {
+            return win32_capabilities()
+        }
+    } else if os == Os.MacOs {
+        if kind == 2 {
+            return cocoa_capabilities()
+        }
+    } else if os == Os.Linux {
+        if kind == 4 {
+            return x11_capabilities()
+        }
+        if kind == 3 {
+            return wayland_capabilities()
+        }
+    }
+    0
+}
+
+priv unsafe fn api_close(kind: i32, state: CPtr<CVoid>) {
+    if kind == 0 {
+        headless_close(state)
+        return
+    }
+    if os == Os.Windows {
+        if kind == 1 {
+            win32_close(state)
+            return
+        }
+    } else if os == Os.MacOs {
+        if kind == 2 {
+            cocoa_close(state)
+            return
+        }
+    } else if os == Os.Linux {
+        if kind == 4 {
+            x11_close(state)
+            return
+        }
+        if kind == 3 {
+            wayland_close(state)
+            return
+        }
+    }
+}
+
+priv unsafe fn api_create(kind: i32, state: CPtr<CVoid>, config: CPtr<CwConfig>): CPtr<CVoid> {
+    if kind == 0 {
+        return headless_create(state, config)
+    }
+    if os == Os.Windows {
+        if kind == 1 {
+            return win32_create(state, config)
+        }
+    } else if os == Os.MacOs {
+        if kind == 2 {
+            return cocoa_create(state, config)
+        }
+    } else if os == Os.Linux {
+        if kind == 4 {
+            return x11_create(state, config)
+        }
+        if kind == 3 {
+            return wayland_create(state, config)
+        }
+    }
+    CPtr.null()
+}
+
+priv unsafe fn api_destroy(kind: i32, state: CPtr<CVoid>, window: CPtr<CVoid>) {
+    if kind == 0 {
+        headless_destroy(state, window)
+        return
+    }
+    if os == Os.Windows {
+        if kind == 1 {
+            win32_destroy(state, window)
+            return
+        }
+    } else if os == Os.MacOs {
+        if kind == 2 {
+            cocoa_destroy(state, window)
+            return
+        }
+    } else if os == Os.Linux {
+        if kind == 4 {
+            x11_destroy(state, window)
+            return
+        }
+        if kind == 3 {
+            wayland_destroy(state, window)
+            return
+        }
+    }
+}
+
+priv unsafe fn api_metrics(kind: i32, state: CPtr<CVoid>, window: CPtr<CVoid>, out: CPtr<CwMetrics>): i32 {
+    if kind == 0 {
+        return headless_metrics(state, window, out)
+    }
+    if os == Os.Windows {
+        if kind == 1 {
+            return win32_metrics(state, window, out)
+        }
+    } else if os == Os.MacOs {
+        if kind == 2 {
+            return cocoa_metrics(state, window, out)
+        }
+    } else if os == Os.Linux {
+        if kind == 4 {
+            return x11_metrics(state, window, out)
+        }
+        if kind == 3 {
+            return wayland_metrics(state, window, out)
+        }
+    }
+    0
+}
+
+priv unsafe fn api_native(kind: i32, state: CPtr<CVoid>, window: CPtr<CVoid>, out: CPtr<u64>): i32 {
+    if kind == 0 {
+        return headless_native(state, window, out)
+    }
+    if os == Os.Windows {
+        if kind == 1 {
+            return win32_handles(state, window, out)
+        }
+    } else if os == Os.MacOs {
+        if kind == 2 {
+            return cocoa_handles(state, window, out)
+        }
+    } else if os == Os.Linux {
+        if kind == 4 {
+            return x11_handles(state, window, out)
+        }
+        if kind == 3 {
+            return wayland_handles(state, window, out)
+        }
+    }
+    0
+}
+
+priv unsafe fn api_title(kind: i32, state: CPtr<CVoid>, window: CPtr<CVoid>, title: CPtr<CChar>): i32 {
+    if kind == 0 {
+        return headless_title(state, window, title)
+    }
+    if os == Os.Windows {
+        if kind == 1 {
+            return win32_title(state, window, title)
+        }
+    } else if os == Os.MacOs {
+        if kind == 2 {
+            return cocoa_title(state, window, title)
+        }
+    } else if os == Os.Linux {
+        if kind == 4 {
+            return x11_title(state, window, title)
+        }
+        if kind == 3 {
+            return wayland_title(state, window, title)
+        }
+    }
+    0
+}
+
+priv unsafe fn api_size(kind: i32, state: CPtr<CVoid>, window: CPtr<CVoid>, width: i32, height: i32): i32 {
+    if kind == 0 {
+        return headless_size(state, window, width, height)
+    }
+    if os == Os.Windows {
+        if kind == 1 {
+            return win32_size(state, window, width, height)
+        }
+    } else if os == Os.MacOs {
+        if kind == 2 {
+            return cocoa_size(state, window, width, height)
+        }
+    } else if os == Os.Linux {
+        if kind == 4 {
+            return x11_size(state, window, width, height)
+        }
+        if kind == 3 {
+            return wayland_size(state, window, width, height)
+        }
+    }
+    0
+}
+
+priv unsafe fn api_visible(kind: i32, state: CPtr<CVoid>, window: CPtr<CVoid>, visible: i32): i32 {
+    if kind == 0 {
+        return headless_visible(state, window, visible)
+    }
+    if os == Os.Windows {
+        if kind == 1 {
+            return win32_visible(state, window, visible)
+        }
+    } else if os == Os.MacOs {
+        if kind == 2 {
+            return cocoa_visible(state, window, visible)
+        }
+    } else if os == Os.Linux {
+        if kind == 4 {
+            return x11_visible(state, window, visible)
+        }
+        if kind == 3 {
+            return wayland_visible(state, window, visible)
+        }
+    }
+    0
+}
+
+priv unsafe fn api_present(
+    kind: i32,
+    state: CPtr<CVoid>,
+    window: CPtr<CVoid>,
+    width: i32,
+    height: i32,
+    rgba: CPtr<u8>,
+    length: usize,
+): i32 {
+    if kind == 0 {
+        return headless_present(state, window, width, height, rgba, length)
+    }
+    if os == Os.Windows {
+        if kind == 1 {
+            return win32_present(state, window, width, height, rgba, length)
+        }
+    } else if os == Os.MacOs {
+        if kind == 2 {
+            return cocoa_present(state, window, width, height, rgba, length)
+        }
+    } else if os == Os.Linux {
+        if kind == 4 {
+            return x11_present(state, window, width, height, rgba, length)
+        }
+        if kind == 3 {
+            return wayland_present(state, window, width, height, rgba, length)
+        }
+    }
+    0
+}
+
+priv unsafe fn api_poll(kind: i32, state: CPtr<CVoid>, out: CPtr<CwEvent>): i32 {
+    if kind == 0 {
+        return headless_poll(state, out)
+    }
+    if os == Os.Windows {
+        if kind == 1 {
+            return win32_poll(state, out)
+        }
+    } else if os == Os.MacOs {
+        if kind == 2 {
+            return cocoa_poll(state, out)
+        }
+    } else if os == Os.Linux {
+        if kind == 4 {
+            return x11_poll(state, out)
+        }
+        if kind == 3 {
+            return wayland_poll(state, out)
+        }
+    }
+    0
+}
+
+priv unsafe fn api_clipboard_get(
+    kind: i32,
+    state: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    out: CPtr<CChar>,
+    capacity: usize,
+    written: CPtr<usize>,
+): i32 {
+    if kind == 0 {
+        return headless_clipboard_get(state, owner, out, capacity, written)
+    }
+    if os == Os.Windows {
+        if kind == 1 {
+            return win32_clipboard_get(state, owner, out, capacity, written)
+        }
+    } else if os == Os.MacOs {
+        if kind == 2 {
+            return cocoa_clipboard_get(state, owner, out, capacity, written)
+        }
+    } else if os == Os.Linux {
+        if kind == 4 {
+            return x11_clipboard_get(state, owner, out, capacity, written)
+        }
+        if kind == 3 {
+            return wayland_clipboard_get(state, owner, out, capacity, written)
+        }
+    }
+    -1
+}
+
+priv unsafe fn api_clipboard_set(
+    kind: i32,
+    state: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    text: CPtr<CChar>,
+    length: usize,
+): i32 {
+    if kind == 0 {
+        return headless_clipboard_set(state, owner, text, length)
+    }
+    if os == Os.Windows {
+        if kind == 1 {
+            return win32_clipboard_set(state, owner, text, length)
+        }
+    } else if os == Os.MacOs {
+        if kind == 2 {
+            return cocoa_clipboard_set(state, owner, text, length)
+        }
+    } else if os == Os.Linux {
+        if kind == 4 {
+            return x11_clipboard_set(state, owner, text, length)
+        }
+        if kind == 3 {
+            return wayland_clipboard_set(state, owner, text, length)
+        }
+    }
+    0
+}
+
+priv unsafe fn api_edit(
+    kind: i32,
+    state: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    active: i32,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+): i32 {
+    if kind == 0 {
+        return headless_edit(state, owner, active, x, y, width, height)
+    }
+    if os == Os.Windows {
+        if kind == 1 {
+            return win32_edit(state, owner, active, x, y, width, height)
+        }
+    } else if os == Os.MacOs {
+        if kind == 2 {
+            return cocoa_edit(state, owner, active, x, y, width, height)
+        }
+    } else if os == Os.Linux {
+        if kind == 4 {
+            return x11_edit(state, owner, active, x, y, width, height)
+        }
+        if kind == 3 {
+            return wayland_edit(state, owner, active, x, y, width, height)
+        }
+    }
+    0
+}
+
+priv unsafe fn api_dialog(
+    kind: i32,
+    state: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    request: u32,
+    dialog_kind: i32,
+    filters: CPtr<CChar>,
+    filters_length: usize,
+    location: CPtr<CChar>,
+): i32 {
+    if kind == 0 {
+        return headless_dialog(state, owner, request, dialog_kind, filters, filters_length, location)
+    }
+    if os == Os.Windows {
+        if kind == 1 {
+            return win32_dialog(state, owner, request, dialog_kind, filters, filters_length, location)
+        }
+    } else if os == Os.MacOs {
+        if kind == 2 {
+            return cocoa_dialog(state, owner, request, dialog_kind, filters, filters_length, location)
+        }
+    } else if os == Os.Linux {
+        if kind == 4 {
+            return x11_dialog(state, owner, request, dialog_kind, filters, filters_length, location)
+        }
+        if kind == 3 {
+            return wayland_dialog(state, owner, request, dialog_kind, filters, filters_length, location)
+        }
+    }
+    0
+}
+
+priv unsafe fn api_cursor(kind: i32, state: CPtr<CVoid>, owner: CPtr<CVoid>, icon: i32, visible: i32, grab: i32): i32 {
+    if kind == 0 {
+        return headless_cursor(state, owner, icon, visible, grab)
+    }
+    if os == Os.Windows {
+        if kind == 1 {
+            return win32_cursor(state, owner, icon, visible, grab)
+        }
+    } else if os == Os.MacOs {
+        if kind == 2 {
+            return cocoa_cursor(state, owner, icon, visible, grab)
+        }
+    } else if os == Os.Linux {
+        if kind == 4 {
+            return x11_cursor(state, owner, icon, visible, grab)
+        }
+        if kind == 3 {
+            return wayland_cursor(state, owner, icon, visible, grab)
+        }
+    }
+    0
+}
+
+priv unsafe fn api_manage(kind: i32, state: CPtr<CVoid>, owner: CPtr<CVoid>, action: i32, a: i32, b: i32): i32 {
+    if kind == 0 {
+        return headless_manage(state, owner, action, a, b)
+    }
+    if os == Os.Windows {
+        if kind == 1 {
+            return win32_manage(state, owner, action, a, b)
+        }
+    } else if os == Os.MacOs {
+        if kind == 2 {
+            return cocoa_manage(state, owner, action, a, b)
+        }
+    } else if os == Os.Linux {
+        if kind == 4 {
+            return x11_manage(state, owner, action, a, b)
+        }
+        if kind == 3 {
+            return wayland_manage(state, owner, action, a, b)
+        }
+    }
+    0
+}
+
+priv unsafe fn api_dark_mode(kind: i32, state: CPtr<CVoid>): i32 {
+    if kind == 0 {
+        return headless_dark_mode(state)
+    }
+    if os == Os.Windows {
+        if kind == 1 {
+            return win32_dark_mode(state)
+        }
+    } else if os == Os.MacOs {
+        if kind == 2 {
+            return cocoa_dark_mode(state)
+        }
+    } else if os == Os.Linux {
+        if kind == 4 {
+            return x11_dark_mode(state)
+        }
+        if kind == 3 {
+            return wayland_dark_mode(state)
+        }
+    }
+    0
+}
+
+priv unsafe fn api_geometry(kind: i32, state: CPtr<CVoid>, owner: CPtr<CVoid>, out: CPtr<i32>): i32 {
+    if kind == 0 {
+        return headless_geometry(state, owner, out)
+    }
+    if os == Os.Windows {
+        if kind == 1 {
+            return win32_geometry(state, owner, out)
+        }
+    } else if os == Os.MacOs {
+        if kind == 2 {
+            return cocoa_geometry(state, owner, out)
+        }
+    } else if os == Os.Linux {
+        if kind == 4 {
+            return x11_geometry(state, owner, out)
+        }
+        if kind == 3 {
+            return wayland_geometry(state, owner, out)
+        }
+    }
+    0
+}
+
+priv unsafe fn api_set_hit_regions(
+    kind: i32,
+    state: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    regions: CPtr<i32>,
+    count: usize,
+): i32 {
+    if kind == 0 {
+        return headless_set_hit_regions(state, owner, regions, count)
+    }
+    if os == Os.Windows {
+        if kind == 1 {
+            return win32_set_hit_regions(state, owner, regions, count)
+        }
+    } else if os == Os.MacOs {
+        if kind == 2 {
+            return cocoa_set_hit_regions(state, owner, regions, count)
+        }
+    } else if os == Os.Linux {
+        if kind == 4 {
+            return x11_set_hit_regions(state, owner, regions, count)
+        }
+        if kind == 3 {
+            return wayland_set_hit_regions(state, owner, regions, count)
+        }
+    }
+    0
+}
+
+priv unsafe fn api_image_get(kind: i32, state: CPtr<CVoid>, owner: CPtr<CVoid>, out: CPtr<CwImage>): i32 {
+    if kind == 0 {
+        return headless_image_get(state, owner, out)
+    }
+    if os == Os.Windows {
+        if kind == 1 {
+            return win32_image_get(state, owner, out)
+        }
+    } else if os == Os.MacOs {
+        if kind == 2 {
+            return cocoa_image_get(state, owner, out)
+        }
+    } else if os == Os.Linux {
+        if kind == 4 {
+            return x11_image_get(state, owner, out)
+        }
+        if kind == 3 {
+            return wayland_image_get(state, owner, out)
+        }
+    }
+    -1
+}
+
+priv unsafe fn api_image_set(
+    kind: i32,
+    state: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    width: i32,
+    height: i32,
+    rgba: CPtr<u8>,
+    rgba_length: usize,
+    png: CPtr<u8>,
+    png_length: usize,
+): i32 {
+    if kind == 0 {
+        return headless_image_set(state, owner, width, height, rgba, rgba_length, png, png_length)
+    }
+    if os == Os.Windows {
+        if kind == 1 {
+            return win32_image_set(state, owner, width, height, rgba, rgba_length, png, png_length)
+        }
+    } else if os == Os.MacOs {
+        if kind == 2 {
+            return cocoa_image_set(state, owner, width, height, rgba, rgba_length, png, png_length)
+        }
+    } else if os == Os.Linux {
+        if kind == 4 {
+            return x11_image_set(state, owner, width, height, rgba, rgba_length, png, png_length)
+        }
+        if kind == 3 {
+            return wayland_image_set(state, owner, width, height, rgba, rgba_length, png, png_length)
+        }
+    }
+    0
+}
+
+priv unsafe fn api_message(
+    kind: i32,
+    state: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    style: i32,
+    title: CPtr<CChar>,
+    text: CPtr<CChar>,
+): i32 {
+    if kind == 0 {
+        return headless_message(state, owner, style, title, text)
+    }
+    if os == Os.Windows {
+        if kind == 1 {
+            return win32_message(state, owner, style, title, text)
+        }
+    } else if os == Os.MacOs {
+        if kind == 2 {
+            return cocoa_message(state, owner, style, title, text)
+        }
+    } else if os == Os.Linux {
+        if kind == 4 {
+            return x11_message(state, owner, style, title, text)
+        }
+        if kind == 3 {
+            return wayland_message(state, owner, style, title, text)
+        }
+    }
+    0
+}
+
+priv unsafe fn api_tray(kind: i32, state: CPtr<CVoid>, owner: CPtr<CVoid>, tray: CPtr<CwTray>, change: i32): i32 {
+    if kind == 0 {
+        return headless_tray(state, owner, tray, change)
+    }
+    if os == Os.Windows {
+        if kind == 1 {
+            return win32_tray(state, owner, tray, change)
+        }
+    } else if os == Os.MacOs {
+        if kind == 2 {
+            return cocoa_tray(state, owner, tray, change)
+        }
+    } else if os == Os.Linux {
+        if kind == 4 {
+            return x11_tray(state, owner, tray, change)
+        }
+        if kind == 3 {
+            return wayland_tray(state, owner, tray, change)
+        }
+    }
+    0
+}
+
+priv unsafe fn cw_retire_tray(lp: CPtr<CwLoop>, w: CPtr<CwWindow>) {
+    if (*w).tray.is_null() {
+        return
+    }
+    let _ = api_tray((*lp).kind, (*lp).state, (*w).state, (*w).tray, CW_TRAY_HIDE)
+    cw_tray_free((*w).tray)
+    (*w).tray = CPtr.null()
+}
+
+priv unsafe fn cw_open_with(kind: i32): u64 {
+    if kind != 0 && !backend_supported(kind) {
+        let _ = cw_fail_str("Native backend not implemented for this platform")
+        return 0
+    }
+    let t = cw_thread_ptr()
+    if t.is_null() {
+        let _ = cw_fail_str("Cannot allocate native event loop")
+        return 0
+    }
+    if (*t).loop_count >= 64 {
+        let _ = cw_fail_str("At most 64 native event loops may be open")
+        return 0
+    }
+    let lp = cw_zalloc(1, CwLoop.size()) as CPtr<CwLoop>
+    if lp.is_null() {
+        let _ = cw_fail_str("Cannot allocate native event loop")
+        return 0
+    }
+    (*lp).token = cw_next_token()
+    if (*lp).token == 0 {
+        cw_free_ptr(lp as CPtr<u8>)
+        return 0
+    }
+    (*lp).state = api_open(kind)
+    if (*lp).state.is_null() {
+        cw_free_ptr(lp as CPtr<u8>)
+        return 0
+    }
+    (*lp).owner = cw_thread_marker()
+    (*lp).kind = kind
+    (*lp).next = (*t).loops as CPtr<CwLoop>
+    (*t).loops = lp as CPtr<CVoid>
+    (*t).loop_count += 1
+    (*lp).token
+}
+
+priv unsafe fn cw_live_window(lp: CPtr<CwLoop>, id: u64): CPtr<CwWindow> {
+    cw_window(lp, id)
+}
+
+priv unsafe fn cw_tray_window(token: u64, id: u64): CPtr<CwWindow> {
+    let lp = cw_loop(token)
+    let w = cw_window(lp, id)
+    if !w.is_null() && (*w).tray.is_null() {
+        let _ = cw_fail_str("This window has no tray icon")
+        return CPtr.null()
+    }
+    w
+}
+
+priv unsafe fn cw_tray_apply(lp: CPtr<CwLoop>, w: CPtr<CwWindow>, change: i32): i32 {
+    api_tray((*lp).kind, (*lp).state, (*w).state, (*w).tray, change)
+}
+
+priv unsafe fn cw_zero_image(): CwImage {
+    CwImage { format: 0, width: 0, height: 0, bytes: CPtr.null(), length: 0 }
+}
+
+priv unsafe fn cw_zero_event(): CwEvent {
+    CwEvent {
+        window: 0,
+        kind: 0,
+        a: 0,
+        b: 0,
+        modifiers: 0,
+        code: 0,
+        scan: 0,
+        x: 0.0,
+        y: 0.0,
+        length: 0,
+        text: [0; 1024],
+    }
+}
+
+c fn carrot_window_error(): CPtr<CChar> {
+    unsafe { cw_thread_error() }
+}
+
+c fn carrot_window_x11_text_locale(): i32 {
+    if os == Os.Linux {
+        if !cw_main_thread_ok() {
+            return cw_fail_str("Configure X11 text locale on the main thread before opening windows")
+        }
+        unsafe {
+            let t = cw_thread_ptr()
+            if !t.is_null() && !(*t).loops.is_null() {
+                return cw_fail_str("Configure X11 text locale on the main thread before opening windows")
+            }
+            if x11_has_connections() {
+                return cw_fail_str("Configure X11 text locale on the main thread before opening windows")
+            }
+        }
+        x11_configure_text_locale()
+    } else {
+        cw_fail_str("X11 text locale setup is only available on Linux")
+    }
+}
+
+c fn carrot_window_supported(backend: i32): i32 {
+    if backend_supported(backend) {
+        1
+    } else {
+        0
+    }
+}
+
+c fn carrot_window_open(backend: i32): u64 {
+    if !cw_main_thread_ok() {
+        let _ = cw_fail_str("Native windows must be opened on the process main thread")
+        return 0
+    }
+    if backend == 0 || !backend_supported(backend) {
+        let _ = cw_fail_str("Native backend not implemented for this platform")
+        return 0
+    }
+    unsafe { cw_open_with(backend) }
+}
+
+c fn carrot_window_open_headless(): u64 {
+    unsafe { cw_open_with(0) }
+}
+
+c fn carrot_window_capabilities(token: u64): u32 {
+    unsafe {
+        let lp = cw_loop(token)
+        if lp.is_null() {
+            return 0
+        }
+        api_capabilities((*lp).kind)
+    }
+}
+
+c fn carrot_window_close(token: u64) {
+    unsafe {
+        let lp = cw_loop(token)
+        if lp.is_null() {
+            return
+        }
+        while !(*lp).windows.is_null() {
+            let mut target = (*lp).windows
+            let mut candidate = (*lp).windows
+            while !candidate.is_null() {
+                let mut parent = false
+                let mut child = (*lp).windows
+                while !child.is_null() {
+                    if (*child).parent == (*candidate).token {
+                        parent = true
+                        break
+                    }
+                    child = (*child).next
+                }
+                if !parent {
+                    target = candidate
+                    break
+                }
+                candidate = (*candidate).next
+            }
+            let mut prev: CPtr<CwWindow> = CPtr.null()
+            let mut cur = (*lp).windows
+            while cur != target {
+                prev = cur
+                cur = (*cur).next
+            }
+            cw_retire_tray(lp, target)
+            if prev.is_null() {
+                (*lp).windows = (*target).next
+            } else {
+                (*prev).next = (*target).next
+            }
+            api_destroy((*lp).kind, (*lp).state, (*target).state)
+            cw_free_ptr(target as CPtr<u8>)
+        }
+        api_close((*lp).kind, (*lp).state)
+        let t = cw_thread_ptr()
+        if !t.is_null() {
+            let mut prev: CPtr<CwLoop> = CPtr.null()
+            let mut cur = (*t).loops as CPtr<CwLoop>
+            while !cur.is_null() && cur != lp {
+                prev = cur
+                cur = (*cur).next
+            }
+            if cur == lp {
+                if prev.is_null() {
+                    (*t).loops = (*lp).next as CPtr<CVoid>
+                } else {
+                    (*prev).next = (*lp).next
+                }
+                (*t).loop_count -= 1
+            }
+        }
+        cw_free_ptr(lp as CPtr<u8>)
+    }
+}
+
+c fn carrot_window_create(token: u64, title: CPtr<CChar>, values: CPtr<i32>, count: usize): u64 {
+    unsafe {
+        let lp = cw_loop(token)
+        if lp.is_null() {
+            return 0
+        }
+        if title.is_null()
+            || values.is_null()
+            || count != 9
+            || !cw_extent(*values, *(values + 1))
+            || ((*(values + 8) as u32) & !(63 | CW_INITIAL_FULLSCREEN)) != 0 {
+            let _ = cw_fail_str("Invalid native window configuration")
+            return 0
+        }
+        let flags = *(values + 8) as u32
+        if (flags & 16) != 0 && (flags & 2) == 0 {
+            let _ = cw_fail_str("Initial native maximization requires a resizable window")
+            return 0
+        }
+        if (flags & CW_INITIAL_FULLSCREEN) != 0 && (flags & 16) != 0 {
+            let _ = cw_fail_str("Initial native fullscreen and maximization are mutually exclusive")
+            return 0
+        }
+        if (*lp).count >= 1024 {
+            let _ = cw_fail_str("At most 1024 windows may belong to a native event loop")
+            return 0
+        }
+        let min_w = *(values + 2)
+        let min_h = *(values + 3)
+        let max_w = *(values + 4)
+        let max_h = *(values + 5)
+        if min_w < 0
+            || min_h < 0
+            || max_w < 0
+            || max_h < 0
+            || min_w > 32768
+            || min_h > 32768
+            || max_w > 32768
+            || max_h > 32768
+            || (max_w != 0 && min_w > max_w)
+            || (max_h != 0 && min_h > max_h) {
+            let _ = cw_fail_str("Invalid native window size limits")
+            return 0
+        }
+        let w = cw_zalloc(1, CwWindow.size()) as CPtr<CwWindow>
+        if w.is_null() {
+            let _ = cw_fail_str("Cannot allocate native window")
+            return 0
+        }
+        (*w).token = cw_next_token()
+        if (*w).token == 0 {
+            cw_free_ptr(w as CPtr<u8>)
+            return 0
+        }
+        let mut width = *values
+        let mut height = *(values + 1)
+        if width < min_w {
+            width = min_w
+        }
+        if height < min_h {
+            height = min_h
+        }
+        if max_w != 0 && width > max_w {
+            width = max_w
+        }
+        if max_h != 0 && height > max_h {
+            height = max_h
+        }
+        let mut config = CwConfig {
+            token: (*w).token,
+            title: title,
+            width: width,
+            height: height,
+            min_width: min_w,
+            min_height: min_h,
+            max_width: max_w,
+            max_height: max_h,
+            x: *(values + 6),
+            y: *(values + 7),
+            flags: flags,
+        }
+        (*w).state = api_create((*lp).kind, (*lp).state, (&mut config) as CPtr<CwConfig>)
+        if (*w).state.is_null() {
+            cw_free_ptr(w as CPtr<u8>)
+            return 0
+        }
+        (*w).next = (*lp).windows
+        (*lp).windows = w
+        (*lp).count += 1
+        (*w).token
+    }
+}
+
+c fn carrot_window_destroy(token: u64, window: u64): i32 {
+    unsafe {
+        let lp = cw_loop(token)
+        let w = cw_live_window(lp, window)
+        if w.is_null() {
+            return 0
+        }
+        let mut child = (*lp).windows
+        while !child.is_null() {
+            if (*child).parent == window {
+                return cw_fail_str("Close modal children before their native parent")
+            }
+            child = (*child).next
+        }
+        let mut prev: CPtr<CwWindow> = CPtr.null()
+        let mut cur = (*lp).windows
+        while cur != w {
+            prev = cur
+            cur = (*cur).next
+        }
+        cw_retire_tray(lp, w)
+        if prev.is_null() {
+            (*lp).windows = (*w).next
+        } else {
+            (*prev).next = (*w).next
+        }
+        api_destroy((*lp).kind, (*lp).state, (*w).state)
+        (*lp).count -= 1
+        cw_free_ptr(w as CPtr<u8>)
+        1
+    }
+}
+
+c fn carrot_window_metrics(token: u64, window: u64, values: CPtr<f64>): i32 {
+    unsafe {
+        let lp = cw_loop(token)
+        let w = cw_live_window(lp, window)
+        if w.is_null() || values.is_null() {
+            return cw_fail_str("Invalid native window metrics request")
+        }
+        let mut metrics = CwMetrics {
+            width: 0,
+            height: 0,
+            x: 0,
+            y: 0,
+            scale: 0.0,
+            visible: 0,
+            maximized: 0,
+        }
+        if api_metrics((*lp).kind, (*lp).state, (*w).state, &mut metrics as CPtr<CwMetrics>) == 0 {
+            return 0
+        }
+        *values = metrics.width as f64
+        *(values + 1) = metrics.height as f64
+        *(values + 2) = metrics.x as f64
+        *(values + 3) = metrics.y as f64
+        *(values + 4) = metrics.scale
+        *(values + 5) = metrics.visible as f64
+        *(values + 6) = metrics.maximized as f64
+        1
+    }
+}
+
+c fn carrot_window_monitor_work_area(token: u64, window: u64, out: CPtr<i32>, count: usize): i32 {
+    unsafe {
+        if out.is_null() || count != CW_WORK_AREA_COORDS {
+            let _ = cw_fail_str("Invalid native monitor work-area output")
+            return CW_WORK_AREA_ERROR
+        }
+        cw_memset(out as CPtr<u8>, 0, CW_WORK_AREA_COORDS * 4)
+        let lp = cw_loop(token)
+        if lp.is_null() {
+            return CW_WORK_AREA_ERROR
+        }
+        let w = cw_live_window(lp, window)
+        if w.is_null() {
+            return CW_WORK_AREA_ERROR
+        }
+        if os == Os.Windows {
+            if (*lp).kind == 1 {
+                let mut staged: [i32; 4] = [0; 4]
+                let result = win32_monitor_work_area(
+                    (*lp).state,
+                    (*w).state,
+                    (&mut staged[0]) as CPtr<i32>,
+                )
+                if result == CW_WORK_AREA_FOUND {
+                    let mut i: usize = 0
+                    while i < CW_WORK_AREA_COORDS {
+                        *(out + i) = staged[i]
+                        i += 1
+                    }
+                }
+                return result
+            }
+        }
+        let _ = cw_fail_str("Native monitor work area is only available on Win32")
+        CW_WORK_AREA_UNSUPPORTED
+    }
+}
+
+c fn carrot_window_appkit_screen_work_area(token: u64, window: u64, out: CPtr<f64>, count: usize): i32 {
+    unsafe {
+        if out.is_null() || count != CW_WORK_AREA_COORDS {
+            let _ = cw_fail_str("Invalid AppKit screen work-area output")
+            return CW_WORK_AREA_ERROR
+        }
+        cw_memset(out as CPtr<u8>, 0, CW_WORK_AREA_COORDS * 8)
+        let lp = cw_loop(token)
+        if lp.is_null() {
+            return CW_WORK_AREA_ERROR
+        }
+        let w = cw_live_window(lp, window)
+        if w.is_null() {
+            return CW_WORK_AREA_ERROR
+        }
+        if os == Os.MacOs {
+            if (*lp).kind == 2 {
+                let mut staged: [f64; 4] = [0.0; 4]
+                let result = cocoa_screen_work_area(
+                    (*lp).state,
+                    (*w).state,
+                    (&mut staged[0]) as CPtr<f64>,
+                )
+                if result == CW_WORK_AREA_FOUND {
+                    let mut i: usize = 0
+                    while i < CW_WORK_AREA_COORDS {
+                        *(out + i) = staged[i]
+                        i += 1
+                    }
+                }
+                return result
+            }
+        }
+        let _ = cw_fail_str("Native screen work area is only available on AppKit")
+        CW_WORK_AREA_UNSUPPORTED
+    }
+}
+
+c fn carrot_window_handles(token: u64, window: u64, values: CPtr<u64>): i32 {
+    unsafe {
+        let lp = cw_loop(token)
+        let w = cw_live_window(lp, window)
+        if w.is_null() || values.is_null() {
+            return cw_fail_str("Invalid native window handle request")
+        }
+        cw_memset(values as CPtr<u8>, 0, 4 * 8)
+        api_native((*lp).kind, (*lp).state, (*w).state, values)
+    }
+}
+
+c fn carrot_window_title(token: u64, window: u64, title: CPtr<CChar>): i32 {
+    unsafe {
+        let lp = cw_loop(token)
+        let w = cw_live_window(lp, window)
+        if w.is_null() || title.is_null() {
+            return cw_fail_str("Invalid native window title request")
+        }
+        api_title((*lp).kind, (*lp).state, (*w).state, title)
+    }
+}
+
+c fn carrot_window_size(token: u64, window: u64, width: i32, height: i32): i32 {
+    unsafe {
+        let lp = cw_loop(token)
+        let w = cw_live_window(lp, window)
+        if w.is_null() || !cw_extent(width, height) {
+            return cw_fail_str("Invalid native window dimensions")
+        }
+        api_size((*lp).kind, (*lp).state, (*w).state, width, height)
+    }
+}
+
+c fn carrot_window_visible(token: u64, window: u64, visible: i32): i32 {
+    unsafe {
+        let lp = cw_loop(token)
+        let w = cw_live_window(lp, window)
+        if w.is_null() {
+            return 0
+        }
+        api_visible((*lp).kind, (*lp).state, (*w).state, if visible != 0 { 1 } else { 0 })
+    }
+}
+
+c fn carrot_window_present(
+    token: u64,
+    window: u64,
+    width: i32,
+    height: i32,
+    bytes: CPtr<u8>,
+    length: usize,
+): i32 {
+    unsafe {
+        let lp = cw_loop(token)
+        let w = cw_live_window(lp, window)
+        if w.is_null() {
+            return 0
+        }
+        if !cw_extent(width, height)
+            || bytes.is_null()
+            || length != (width as usize) * (height as usize) * 4
+            || length > 268435456 {
+            return cw_fail_str("Native RGBA frame dimensions or byte length are invalid")
+        }
+        api_present((*lp).kind, (*lp).state, (*w).state, width, height, bytes, length)
+    }
+}
+
+c fn carrot_window_poll(token: u64, values: CPtr<i64>, coords: CPtr<f64>, text: CPtr<u8>, capacity: usize): i32 {
+    unsafe {
+        let lp = cw_loop(token)
+        if lp.is_null() {
+            return -1
+        }
+        if values.is_null() || coords.is_null() || text.is_null() || capacity < 1024 {
+            let _ = cw_fail_str("Invalid native event output buffers")
+            return -1
+        }
+        let mut budget: u32 = 0
+        while budget < 512 {
+            let mut event = cw_zero_event()
+            let result = api_poll((*lp).kind, (*lp).state, &mut event as CPtr<CwEvent>)
+            if result <= 0 {
+                return result
+            }
+            let mut w = (*lp).windows
+            while !w.is_null() && (*w).token != event.window {
+                w = (*w).next
+            }
+            if w.is_null() {
+                budget += 1
+                continue
+            }
+            if event.kind < CW_CLOSE || event.kind > CW_TRAY_COMMAND || event.length >= 1024 {
+                let _ = cw_fail_str("Native backend produced an invalid event")
+                return -1
+            }
+            if event.kind == CW_TRAY_COMMAND && cw_tray_accepts((*w).tray, event.code) == 0 {
+                budget += 1
+                continue
+            }
+            *values = event.window as i64
+            *(values + 1) = event.kind as i64
+            *(values + 2) = event.a as i64
+            *(values + 3) = event.b as i64
+            *(values + 4) = event.modifiers as i64
+            *(values + 5) = event.code as i64
+            *(values + 6) = event.scan as i64
+            *(values + 7) = event.length as i64
+            *coords = event.x
+            *(coords + 1) = event.y
+            if event.length > 0 {
+                cw_memcpy(text, (&event.text[0]) as CPtr<u8>, event.length)
+            }
+            *(text + event.length) = 0
+            return 1
+        }
+        0
+    }
+}
+
+c fn carrot_window_clipboard_get(
+    token: u64,
+    window: u64,
+    bytes: CPtr<u8>,
+    capacity: usize,
+    written: CPtr<usize>,
+): i32 {
+    unsafe {
+        let lp = cw_loop(token)
+        let w = cw_live_window(lp, window)
+        if w.is_null() || bytes.is_null() || written.is_null() || capacity < 1048577 {
+            let _ = cw_fail_str("Invalid clipboard snapshot output")
+            return -1
+        }
+        *written = 0
+        let result = api_clipboard_get(
+            (*lp).kind,
+            (*lp).state,
+            (*w).state,
+            bytes as CPtr<CChar>,
+            capacity,
+            written,
+        )
+        if *written > 1048576 || *written >= capacity {
+            let _ = cw_fail_str("Native clipboard snapshot exceeds bounds")
+            return -1
+        }
+        if result > 0 {
+            *(bytes + *written) = 0
+        }
+        result
+    }
+}
+
+c fn carrot_window_clipboard_set(token: u64, window: u64, text: CPtr<CChar>, length: usize): i32 {
+    unsafe {
+        let lp = cw_loop(token)
+        let w = cw_live_window(lp, window)
+        if w.is_null() || text.is_null() || length > 1048576 {
+            return cw_fail_str("Invalid clipboard text")
+        }
+        let mut i: usize = 0
+        while i < length {
+            if *(text as CPtr<u8> + i) == 0 {
+                return cw_fail_str("Invalid clipboard text")
+            }
+            i += 1
+        }
+        api_clipboard_set((*lp).kind, (*lp).state, (*w).state, text, length)
+    }
+}
+
+c fn carrot_window_edit(
+    token: u64,
+    window: u64,
+    active: i32,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+): i32 {
+    unsafe {
+        let lp = cw_loop(token)
+        let w = cw_live_window(lp, window)
+        if w.is_null() {
+            return 0
+        }
+        if !(
+            x >= -10000000.0
+                && x <= 10000000.0
+                && y >= -10000000.0
+                && y <= 10000000.0
+                && width >= 0.0
+                && width <= 32768.0
+                && height >= 0.0
+                && height <= 32768.0
+        ) {
+            return cw_fail_str("Invalid native IME caret rectangle")
+        }
+        api_edit(
+            (*lp).kind,
+            (*lp).state,
+            (*w).state,
+            if active != 0 { 1 } else { 0 },
+            x,
+            y,
+            width,
+            height,
+        )
+    }
+}
+
+c fn carrot_window_dialog(
+    token: u64,
+    window: u64,
+    request: u32,
+    kind: i32,
+    filters: CPtr<CChar>,
+    length: usize,
+    location: CPtr<CChar>,
+): i32 {
+    unsafe {
+        let lp = cw_loop(token)
+        let w = cw_live_window(lp, window)
+        if w.is_null() {
+            return 0
+        }
+        if kind < 1
+            || kind > 4
+            || filters.is_null()
+            || length > 16384
+            || location.is_null()
+            || (kind == 3 && length != 0) {
+            return cw_fail_str("Invalid native dialog request")
+        }
+        api_dialog((*lp).kind, (*lp).state, (*w).state, request, kind, filters, length, location)
+    }
+}
+
+c fn carrot_window_metal(token: u64, window: u64, acquire: i32, layer: CPtr<u64>): i32 {
+    unsafe {
+        let lp = cw_loop(token)
+        let w = cw_live_window(lp, window)
+        if w.is_null() || layer.is_null() {
+            return cw_fail_str("Invalid Metal layer request")
+        }
+        *layer = 0
+        if os == Os.MacOs {
+            if (*lp).kind == 2 {
+                return cocoa_metal((*lp).state, (*w).state, if acquire != 0 { 1 } else { 0 }, layer)
+            }
+        }
+        cw_fail_str("Metal layers are not implemented for this backend")
+    }
+}
+c fn carrot_window_cursor(token: u64, window: u64, icon: i32, visible: i32, grab: i32): i32 {
+    unsafe {
+        let lp = cw_loop(token)
+        let w = cw_live_window(lp, window)
+        if w.is_null() {
+            return 0
+        }
+        if icon < 0 || icon > 21 || grab < 0 || grab > 2 {
+            return cw_fail_str("Invalid native cursor request")
+        }
+        api_cursor((*lp).kind, (*lp).state, (*w).state, icon, if visible != 0 { 1 } else { 0 }, grab)
+    }
+}
+
+c fn carrot_window_manage(token: u64, window: u64, action: i32, a: i32, b: i32): i32 {
+    unsafe {
+        let lp = cw_loop(token)
+        let w = cw_live_window(lp, window)
+        if w.is_null() {
+            return 0
+        }
+        if action < 1
+            || action > CW_MANAGE_DECORATIONS
+            || (action == 2 && (a < 0 || a > 1))
+            || ((action == 3 || action == 4 || action == CW_MANAGE_DECORATIONS) && (a < 0 || a > 1))
+            || ((action == CW_MANAGE_MINIMIZE || action == CW_MANAGE_RESTORE) && (a != 0 || b != 0))
+            || (
+                (action == CW_MANAGE_MIN_SIZE || action == CW_MANAGE_MAX_SIZE)
+                    && (a < 0 || a > 32768 || b < 0 || b > 32768)
+            ) {
+            return cw_fail_str("Invalid native window management request")
+        }
+        if action == CW_MANAGE_MINIMIZE {
+            if (*w).parent != 0 {
+                return cw_fail_str("Detach the native modal child before minimizing it")
+            }
+            let mut child = (*lp).windows
+            while !child.is_null() {
+                if (*child).parent == window {
+                    return cw_fail_str("Detach or close native modal children before minimizing their parent")
+                }
+                child = (*child).next
+            }
+        }
+        let mut parent: u64 = 0
+        if action == 6 {
+            parent = (a as u32 as u64) | ((b as u32 as u64) << 32)
+            if parent != 0 {
+                let mut ancestor = cw_live_window(lp, parent)
+                if ancestor.is_null() {
+                    return 0
+                }
+                let mut budget: usize = 0
+                while !ancestor.is_null() {
+                    if ancestor == w || budget >= (*lp).count {
+                        return cw_fail_str("Cyclic native modal relationship")
+                    }
+                    budget += 1
+                    if (*ancestor).parent != 0 {
+                        ancestor = cw_live_window(lp, (*ancestor).parent)
+                    } else {
+                        ancestor = CPtr.null()
+                    }
+                }
+            }
+        }
+        let result = api_manage((*lp).kind, (*lp).state, (*w).state, action, a, b)
+        if result != 0 && action == 6 {
+            (*w).parent = parent
+        }
+        result
+    }
+}
+
+c fn carrot_window_gamepad_rumble_supported(token: u64, window: u64, device: u32): i32 {
+    unsafe {
+        let lp = cw_loop(token)
+        let w = cw_live_window(lp, window)
+        if w.is_null() {
+            return -1
+        }
+        if os == Os.Windows {
+            if (*lp).kind == 1 {
+                return win32_gamepad_rumble_supported((*lp).state, (*w).state, device)
+            }
+        }
+        0
+    }
+}
+
+c fn carrot_window_gamepad_rumble(
+    token: u64,
+    window: u64,
+    device: u32,
+    low: u16,
+    high: u16,
+    milliseconds: u32,
+): i32 {
+    unsafe {
+        let lp = cw_loop(token)
+        let w = cw_live_window(lp, window)
+        if w.is_null() {
+            return -1
+        }
+        if milliseconds > CW_RUMBLE_MAX_MS || ((milliseconds == 0) != (low == 0 && high == 0)) {
+            let _ = cw_fail_str("Gamepad rumble needs a nonzero motor and 1..2000 ms, or all zero to stop")
+            return -1
+        }
+        if os == Os.Windows {
+            if (*lp).kind == 1 {
+                return win32_gamepad_rumble((*lp).state, (*w).state, device, low, high, milliseconds)
+            }
+        }
+        0
+    }
+}
+
+c fn carrot_window_dark(token: u64): i32 {
+    unsafe {
+        let lp = cw_loop(token)
+        if lp.is_null() {
+            return -1
+        }
+        api_dark_mode((*lp).kind, (*lp).state)
+    }
+}
+
+c fn carrot_window_geometry(token: u64, window: u64, fields: CPtr<i32>): i32 {
+    unsafe {
+        let lp = cw_loop(token)
+        let w = cw_live_window(lp, window)
+        if w.is_null() || fields.is_null() {
+            return cw_fail_str("Invalid native geometry output")
+        }
+        api_geometry((*lp).kind, (*lp).state, (*w).state, fields)
+    }
+}
+
+c fn carrot_window_set_icon(token: u64, window: u64, size: i32, rgba: CPtr<u8>, length: usize): i32 {
+    unsafe {
+        let lp = cw_loop(token)
+        let w = cw_live_window(lp, window)
+        if w.is_null() {
+            return 0
+        }
+        if size <= 0 || size > 256 || rgba.is_null() || length != (size as usize) * (size as usize) * 4 {
+            return cw_fail_str("Invalid native window icon")
+        }
+        if (*lp).kind == 0 {
+            return headless_set_icon((*lp).state, (*w).state, size, rgba, length)
+        }
+        if os == Os.Windows {
+            if (*lp).kind == 1 {
+                return win32_set_icon((*lp).state, (*w).state, size, rgba, length)
+            }
+        } else if os == Os.Linux {
+            if (*lp).kind == 4 {
+                return x11_set_icon((*lp).state, (*w).state, size, rgba, length)
+            }
+        }
+        -1
+    }
+}
+
+c fn carrot_window_hit_regions(token: u64, window: u64, regions: CPtr<i32>, count: usize): i32 {
+    unsafe {
+        let lp = cw_loop(token)
+        let w = cw_live_window(lp, window)
+        if w.is_null() {
+            return 0
+        }
+        if cw_hits_valid(regions, count) == 0 {
+            return cw_fail_str("Expected at most 16 hit regions inside 32768 units with roles 0 to 9")
+        }
+        api_set_hit_regions((*lp).kind, (*lp).state, (*w).state, regions, count)
+    }
+}
+
+c fn carrot_window_wait(token: u64, timeout_ms: i32): i32 {
+    unsafe {
+        let lp = cw_loop(token)
+        if lp.is_null() {
+            return -1
+        }
+        let timeout = if timeout_ms < 0 { 0 } else { timeout_ms }
+        if (*lp).kind == 0 {
+            return headless_wait((*lp).state, timeout)
+        }
+        if os == Os.Linux {
+            if (*lp).kind == 3 {
+                return wayland_wait((*lp).state, timeout)
+            }
+        }
+        0
+    }
+}
+
+c fn carrot_window_free(bytes: CPtr<u8>) {
+    unsafe { cw_free_ptr(bytes) }
+}
+
+c fn carrot_window_image_get(token: u64, window: u64, info: CPtr<i32>, length: CPtr<usize>): CPtr<u8> {
+    unsafe {
+        if info.is_null() || length.is_null() {
+            let _ = cw_fail_str("Invalid clipboard image output")
+            return CPtr.null()
+        }
+        *info = -1
+        *(info + 1) = 0
+        *(info + 2) = 0
+        *length = 0
+        let lp = cw_loop(token)
+        let w = cw_live_window(lp, window)
+        if w.is_null() {
+            return CPtr.null()
+        }
+        let mut image = cw_zero_image()
+        let result = api_image_get((*lp).kind, (*lp).state, (*w).state, &mut image as CPtr<CwImage>)
+        if result > 0
+            && !image.bytes.is_null()
+            && image.length > 0
+            && (
+                (image.format == CW_IMAGE_PNG && image.length <= CW_IMAGE_PNG_BYTES)
+                    || (
+                        image.format == CW_IMAGE_RGBA
+                            && cw_extent(image.width, image.height)
+                            && image.length == (image.width as usize) * (image.height as usize) * 4
+                            && image.length <= CW_IMAGE_PIXEL_BYTES
+                    )
+            ) {
+            *info = image.format
+            *(info + 1) = image.width
+            *(info + 2) = image.height
+            *length = image.length
+            return image.bytes
+        }
+        cw_free_ptr(image.bytes)
+        if result == 0 {
+            *info = 0
+        } else if result > 0 {
+            let _ = cw_fail_str("Native backend returned an invalid clipboard image")
+        }
+        CPtr.null()
+    }
+}
+
+c fn carrot_window_image_set(
+    token: u64,
+    window: u64,
+    width: i32,
+    height: i32,
+    rgba: CPtr<u8>,
+    rgba_length: usize,
+    png: CPtr<u8>,
+    png_length: usize,
+): i32 {
+    unsafe {
+        let lp = cw_loop(token)
+        let w = cw_live_window(lp, window)
+        if w.is_null() {
+            return 0
+        }
+        if !cw_extent(width, height)
+            || rgba.is_null()
+            || (width as usize) > CW_IMAGE_PIXEL_BYTES / 4 / (height as usize)
+            || rgba_length != (width as usize) * (height as usize) * 4 {
+            return cw_fail_str("Clipboard image dimensions or byte length are invalid, or exceed 256 MiB")
+        }
+        let signature: [u8; 8] = [0x89, 80, 78, 71, 13, 10, 26, 10]
+        if png.is_null()
+            || png_length < 8
+            || png_length > CW_IMAGE_PNG_BYTES
+            || cw_memcmp(png, (&signature[0]) as CPtr<u8>, 8) != 0 {
+            return cw_fail_str("Clipboard image needs a PNG encoding of at most 64 MiB")
+        }
+        api_image_set(
+            (*lp).kind,
+            (*lp).state,
+            (*w).state,
+            width,
+            height,
+            rgba,
+            rgba_length,
+            png,
+            png_length,
+        )
+    }
+}
+
+c fn carrot_window_message(
+    token: u64,
+    window: u64,
+    style: i32,
+    title: CPtr<CChar>,
+    message: CPtr<CChar>,
+): i32 {
+    unsafe {
+        let lp = cw_loop(token)
+        let w = cw_live_window(lp, window)
+        if w.is_null() {
+            return 0
+        }
+        if style < CW_MESSAGE_INFO || style > CW_MESSAGE_ERROR || title.is_null() || message.is_null() {
+            return cw_fail_str("Invalid message box style or text")
+        }
+        let title_length = cw_text_length(title, 1024)
+        let length = cw_text_length(message, CW_MESSAGE_BYTES)
+        if title_length > 1024
+            || length > CW_MESSAGE_BYTES
+            || cw_text_valid(title, title_length) == 0
+            || cw_text_valid(message, length) == 0 {
+            return cw_fail_str("Message box text must be UTF-8, at most 1 KiB of title and 64 KiB of message")
+        }
+        api_message((*lp).kind, (*lp).state, (*w).state, style, title, message)
+    }
+}
+
+c fn carrot_window_tray_show(
+    token: u64,
+    window: u64,
+    tooltip: CPtr<CChar>,
+    width: i32,
+    height: i32,
+    rgba: CPtr<u8>,
+    length: usize,
+): i32 {
+    unsafe {
+        let lp = cw_loop(token)
+        let w = cw_live_window(lp, window)
+        if w.is_null() {
+            return 0
+        }
+        let tray = cw_zalloc(1, CwTray.size()) as CPtr<CwTray>
+        if tray.is_null() {
+            return cw_fail_str("Cannot allocate tray icon")
+        }
+        (*tray).width = width
+        (*tray).height = height
+        (*tray).rgba = cw_tray_pixels(width, height, rgba, length)
+        if !(*tray).rgba.is_null() {
+            (*tray).tooltip = cw_tray_copy(tooltip, CW_TRAY_TIP_BYTES)
+        } else {
+            (*tray).tooltip = CPtr.null()
+        }
+        if (*tray).tooltip.is_null() {
+            cw_tray_free(tray)
+            return 0
+        }
+        cw_retire_tray(lp, w)
+        (*w).tray = tray
+        if cw_tray_apply(lp, w, CW_TRAY_SHOW) != 0 {
+            return 1
+        }
+        cw_tray_free(tray)
+        (*w).tray = CPtr.null()
+        0
+    }
+}
+
+c fn carrot_window_tray_icon(
+    token: u64,
+    window: u64,
+    width: i32,
+    height: i32,
+    rgba: CPtr<u8>,
+    length: usize,
+): i32 {
+    unsafe {
+        let lp = cw_loop(token)
+        let w = cw_tray_window(token, window)
+        let mut pixels: CPtr<u8> = CPtr.null()
+        if !w.is_null() {
+            pixels = cw_tray_pixels(width, height, rgba, length)
+        }
+        if pixels.is_null() {
+            return 0
+        }
+        let tray = (*w).tray
+        let old = *tray
+        (*tray).width = width
+        (*tray).height = height
+        (*tray).rgba = pixels
+        let ok = cw_tray_apply(lp, w, CW_TRAY_ICON)
+        if ok == 0 {
+            (*tray).width = old.width
+            (*tray).height = old.height
+            (*tray).rgba = old.rgba
+            cw_free_ptr(pixels)
+        } else {
+            cw_free_ptr(old.rgba)
+        }
+        ok
+    }
+}
+
+c fn carrot_window_tray_tooltip(token: u64, window: u64, tooltip: CPtr<CChar>): i32 {
+    unsafe {
+        let lp = cw_loop(token)
+        let w = cw_tray_window(token, window)
+        let mut text: CPtr<CChar> = CPtr.null()
+        if !w.is_null() {
+            text = cw_tray_copy(tooltip, CW_TRAY_TIP_BYTES)
+        }
+        if text.is_null() {
+            return 0
+        }
+        let tray = (*w).tray
+        let old = (*tray).tooltip
+        (*tray).tooltip = text
+        let ok = cw_tray_apply(lp, w, CW_TRAY_TOOLTIP)
+        if ok == 0 {
+            (*tray).tooltip = old
+            cw_free_ptr(text as CPtr<u8>)
+        } else {
+            cw_free_ptr(old as CPtr<u8>)
+        }
+        ok
+    }
+}
+
+c fn carrot_window_tray_add(
+    token: u64,
+    window: u64,
+    item: u32,
+    label: CPtr<CChar>,
+    command: u32,
+    enabled: i32,
+    checked: i32,
+): i32 {
+    unsafe {
+        let lp = cw_loop(token)
+        let w = cw_tray_window(token, window)
+        if w.is_null() {
+            return 0
+        }
+        if item > 65535 || command == 0 || command > 65535 || checked < -1 || checked > 1 {
+            return cw_fail_str("Tray item and command ids must be in 1..65535")
+        }
+        let tray = (*w).tray
+        if !cw_tray_find(tray, item).is_null() {
+            return cw_fail_str("Tray item id is already in use")
+        }
+        if (*tray).count == CW_TRAY_ITEM_LIMIT {
+            return cw_fail_str("A tray menu accepts at most 256 items")
+        }
+        let copy = cw_tray_label(label)
+        if copy.is_null() {
+            return 0
+        }
+        let index = (*tray).count
+        let slot = cw_tray_item_ptr(tray, index)
+        (*tray).serials += 1
+        (*slot).id = item
+        (*slot).command = command
+        (*slot).enabled = if enabled != 0 { 1 } else { 0 }
+        (*slot).checked = checked
+        (*slot).label = copy
+        (*slot).serial = (*tray).serials
+        (*tray).count += 1
+        if cw_tray_apply(lp, w, CW_TRAY_MENU) != 0 {
+            return 1
+        }
+        (*tray).count -= 1
+        cw_free_ptr(copy as CPtr<u8>)
+        0
+    }
+}
+
+c fn carrot_window_tray_update(
+    token: u64,
+    window: u64,
+    item: u32,
+    label: CPtr<CChar>,
+    enabled: i32,
+    checked: i32,
+): i32 {
+    unsafe {
+        let lp = cw_loop(token)
+        let w = cw_tray_window(token, window)
+        if w.is_null() {
+            return 0
+        }
+        let entry = cw_tray_find((*w).tray, item)
+        if entry.is_null() {
+            return cw_fail_str("No tray item with this id")
+        }
+        if checked < -1 || checked > 1 || (checked >= 0 && (*entry).checked < 0) {
+            return cw_fail_str("Only a tray checkbox can be checked")
+        }
+        let copy = cw_tray_label(label)
+        if copy.is_null() {
+            return 0
+        }
+        let old = *entry
+        (*entry).label = copy
+        (*entry).enabled = if enabled != 0 { 1 } else { 0 }
+        if checked >= 0 {
+            (*entry).checked = checked
+        }
+        let ok = cw_tray_apply(lp, w, CW_TRAY_MENU)
+        if ok == 0 {
+            *entry = old
+            cw_free_ptr(copy as CPtr<u8>)
+        } else {
+            cw_free_ptr(old.label as CPtr<u8>)
+        }
+        ok
+    }
+}
+
+c fn carrot_window_tray_remove(token: u64, window: u64, item: u32): i32 {
+    unsafe {
+        let lp = cw_loop(token)
+        let w = cw_tray_window(token, window)
+        if w.is_null() {
+            return 0
+        }
+        let tray = (*w).tray
+        let entry = cw_tray_find(tray, item)
+        if entry.is_null() {
+            return cw_fail_str("No tray item with this id")
+        }
+        let base = cw_tray_item_ptr(tray, 0)
+        let index = ((entry as usize) - (base as usize)) / CwTrayItem.size()
+        let old = *entry
+        (*tray).count -= 1
+        let mut i = index
+        while i < (*tray).count {
+            let dst = cw_tray_item_ptr(tray, i)
+            let src = cw_tray_item_ptr(tray, i + 1)
+            *dst = *src
+            i += 1
+        }
+        if cw_tray_apply(lp, w, CW_TRAY_MENU) != 0 {
+            cw_free_ptr(old.label as CPtr<u8>)
+            return 1
+        }
+        let mut j = (*tray).count
+        while j > index {
+            let dst = cw_tray_item_ptr(tray, j)
+            let src = cw_tray_item_ptr(tray, j - 1)
+            *dst = *src
+            j -= 1
+        }
+        (*tray).count += 1
+        let slot = cw_tray_item_ptr(tray, index)
+        *slot = old
+        0
+    }
+}
+
+c fn carrot_window_tray_hide(token: u64, window: u64): i32 {
+    unsafe {
+        let lp = cw_loop(token)
+        let w = cw_live_window(lp, window)
+        if w.is_null() {
+            return 0
+        }
+        cw_retire_tray(lp, w)
+        1
+    }
+}
+
+priv unsafe fn cw_headless_loop_obj(token: u64): CPtr<CwLoop> {
+    let lp = cw_loop(token)
+    if lp.is_null() {
+        return CPtr.null()
+    }
+    if (*lp).kind != 0 {
+        let _ = cw_fail_str("This control needs a headless event loop")
+        return CPtr.null()
+    }
+    lp
+}
+
+c fn carrot_window_headless_theme(token: u64, dark: i32): i32 {
+    unsafe {
+        let lp = cw_headless_loop_obj(token)
+        if lp.is_null() {
+            return 0
+        }
+        headless_set_theme((*lp).state, if dark != 0 { 1 } else { 0 })
+    }
+}
+
+c fn carrot_window_headless_drag(
+    token: u64,
+    window: u64,
+    action: i32,
+    x: f64,
+    y: f64,
+    paths: CPtr<CChar>,
+    length: usize,
+): i32 {
+    unsafe {
+        let lp = cw_headless_loop_obj(token)
+        if lp.is_null() {
+            return 0
+        }
+        let w = cw_live_window(lp, window)
+        if w.is_null() {
+            return 0
+        }
+        headless_drag((*lp).state, (*w).state, action, x, y, paths, length)
+    }
+}
+
+c fn carrot_window_headless_tray(token: u64, window: u64, command: u32): i32 {
+    unsafe {
+        let lp = cw_headless_loop_obj(token)
+        if lp.is_null() {
+            return 0
+        }
+        let w = cw_live_window(lp, window)
+        if w.is_null() {
+            return 0
+        }
+        let mut event = cw_zero_event()
+        event.window = window
+        event.kind = CW_TRAY_COMMAND
+        event.code = command
+        headless_push_event((*lp).state, &mut event as CPtr<CwEvent>)
+    }
+}
+
+c fn carrot_window_headless_message(token: u64, title: CPtr<CPtr<CChar>>, message: CPtr<CPtr<CChar>>): i32 {
+    unsafe {
+        let lp = cw_headless_loop_obj(token)
+        if lp.is_null() || title.is_null() || message.is_null() {
+            return -1
+        }
+        let latest_title = headless_message_title((*lp).state)
+        if latest_title.is_null() {
+            return -1
+        }
+        *title = latest_title
+        *message = headless_message_text((*lp).state)
+        headless_message_style((*lp).state)
+    }
+}
+
+c fn carrot_window_headless_role(token: u64, window: u64, x: f64, y: f64): i32 {
+    unsafe {
+        let lp = cw_headless_loop_obj(token)
+        if lp.is_null() {
+            return -1
+        }
+        let w = cw_live_window(lp, window)
+        if w.is_null() {
+            return -1
+        }
+        headless_role((*w).state, x, y)
+    }
+}

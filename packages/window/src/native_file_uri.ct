@@ -1,0 +1,230 @@
+//! Private Unix file-URI handling for Wayland drops and portal results.
+//! A file URI is data, never a command. Non-local authorities are rejected.
+//! This is the pure Carrot port of `native_file_uri.h`.
+
+const CW_URI_MAX_PATHS: usize = 256
+const CW_URI_MAX_BYTES: usize = 1048576
+
+struct CwUriBatch : C, Copy {
+    count: usize,
+    start: [usize; 256],
+    length: [usize; 256],
+}
+
+priv unsafe fn cw_file_utf8(text: CPtr<CChar>, length: usize): i32 {
+    let bytes = text as CPtr<u8>
+    let mut i: usize = 0
+    while i < length {
+        let lead = *(bytes + i) as u32
+        i += 1
+        if lead == 0 {
+            return 0
+        }
+        if lead < 0x80 {
+            continue
+        }
+        let mut rest: u32 = 0
+        let mut cp: u32 = 0
+        let mut minimum: u32 = 0
+        if lead >= 0xc2 && lead <= 0xdf {
+            rest = 1
+            cp = lead & 0x1f
+            minimum = 0x80
+        } else if lead >= 0xe0 && lead <= 0xef {
+            rest = 2
+            cp = lead & 0x0f
+            minimum = 0x800
+        } else if lead >= 0xf0 && lead <= 0xf4 {
+            rest = 3
+            cp = lead & 0x07
+            minimum = 0x10000
+        } else {
+            return 0
+        }
+        if (rest as usize) > length - i {
+            return 0
+        }
+        let mut j: u32 = 0
+        while j < rest {
+            let next = *(bytes + i) as u32
+            i += 1
+            if (next & 0xc0) != 0x80 {
+                return 0
+            }
+            cp = (cp << 6) | (next & 0x3f)
+            j += 1
+        }
+        if cp < minimum || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) {
+            return 0
+        }
+    }
+    1
+}
+
+priv unsafe fn cw_file_hex(c: u8): i32 {
+    if c >= 48 && c <= 57 {
+        return (c - 48) as i32
+    }
+    if c >= 97 && c <= 102 {
+        return (c - 97) as i32 + 10
+    }
+    if c >= 65 && c <= 70 {
+        return (c - 65) as i32 + 10
+    }
+    -1
+}
+
+priv unsafe fn cw_file_prefix(text: CPtr<CChar>, length: usize, literal: str): i32 {
+    let bytes = text as CPtr<u8>
+    let lit = literal.as_bytes()
+    let mut i: usize = 0
+    while i < lit.len() {
+        if i >= length {
+            return 0
+        }
+        let mut c = *(bytes + i) as u8
+        if c >= 65 && c <= 90 {
+            c = c - 65 + 97
+        }
+        if c != lit[i] {
+            return 0
+        }
+        i += 1
+    }
+    1
+}
+
+// Decode forward into the same allocation or a separate buffer. Output cannot
+// grow, and must not overlap input at a higher address than input.
+priv unsafe fn cw_file_path(uri: CPtr<CChar>, length: usize, out: CPtr<CChar>, written: CPtr<usize>): i32 {
+    if length < 6 || cw_file_prefix(uri, length, "file:") == 0 {
+        return 0
+    }
+    let src = uri as CPtr<u8>
+    let dst = out as CPtr<u8>
+    let mut at: usize = 5
+    let mut end: usize = 0
+    if length >= 7 && *(src + at) == 47 && *(src + at + 1) == 47 {
+        at += 2
+        if length - at >= 10 && cw_file_prefix(uri + at, length - at, "localhost") != 0 && *(src + at + 9) == 47 {
+            at += 9
+        }
+    }
+    if at >= length || *(src + at) != 47 {
+        return 0
+    }
+    while at < length {
+        let mut c = *(src + at) as u8
+        at += 1
+        if c == 37 {
+            if length - at < 2 {
+                return 0
+            }
+            let hi = cw_file_hex(*(src + at))
+            at += 1
+            let lo = cw_file_hex(*(src + at))
+            at += 1
+            if hi < 0 || lo < 0 || (hi == 0 && lo == 0) {
+                return 0
+            }
+            c = ((hi << 4) | lo) as u8
+        } else if c <= 0x20 || c == 0x7f || c == 35 || c == 63 {
+            return 0
+        }
+        *(dst + end) = c
+        end += 1
+    }
+    if cw_file_utf8(out, end) == 0 {
+        return 0
+    }
+    *written = end
+    1
+}
+
+priv unsafe fn cw_decode_uri_list(bytes: CPtr<CChar>, length: usize, batch: CPtr<CwUriBatch>): i32 {
+    (*batch).count = 0
+    if length > CW_URI_MAX_BYTES || (bytes.is_null() && length > 0) {
+        return 0
+    }
+    let data = bytes as CPtr<u8>
+    let mut begin: usize = 0
+    let mut write: usize = 0
+    while begin < length {
+        let mut end = begin
+        while end < length && *(data + end) != 10 {
+            end += 1
+        }
+        let mut width = end - begin
+        if width > 0 && *(data + begin + width - 1) == 13 {
+            width -= 1
+        }
+        if width > 0 && *(data + begin) != 35 {
+            let slot = (*batch).count
+            if slot == CW_URI_MAX_PATHS {
+                (*batch).count = 0
+                return 0
+            }
+            let arg = (bytes + begin) as CPtr<CChar>
+            let out_ptr = (bytes + write) as CPtr<CChar>
+            let mut decoded: usize = 0
+            if cw_file_path(arg, width, out_ptr, &mut decoded as CPtr<usize>) == 0 {
+                (*batch).count = 0
+                return 0
+            }
+            (*batch).start[slot] = write
+            (*batch).length[slot] = decoded
+            write += decoded
+            (*batch).count = slot + 1
+        }
+        begin = if end < length { end + 1 } else { end }
+    }
+    if (*batch).count > 0 {
+        1
+    } else {
+        0
+    }
+}
+
+test "native file URI decoding accepts local lists and rejects malformed or remote URIs" {
+    let input = "# dragged files\r\nFILE:///tmp/first%20file\r\nfile://LOCALHOST/tmp/%C3%A9%0A%23.txt\nfile:/tmp/final%3F"
+    let mut data = input.as_bytes().to_list()
+    let mut batch = CwUriBatch { count: 0, start: [0; 256], length: [0; 256] }
+    let ok = unsafe { cw_decode_uri_list((&mut data[0]) as CPtr<CChar>, data.len(), (&mut batch) as CPtr<CwUriBatch>) }
+    assert_eq(ok, 1)?
+    assert_eq(batch.count, 3)?
+    let expected: [str; 3] = ["/tmp/first file", "/tmp/é\n#.txt", "/tmp/final?"]
+    let expected_len: [usize; 3] = [15, 13, 11]
+    let mut i: usize = 0
+    while i < 3 {
+        assert_eq(batch.length[i], expected_len[i])?
+        let mut j: usize = 0
+        while j < expected_len[i] {
+            assert_eq(data[batch.start[i] + j], expected[i].as_bytes()[j])?
+            j += 1
+        }
+        i += 1
+    }
+
+    let invalid: [str; 12] = [
+        "https://example.invalid/path",
+        "file://other/tmp/file",
+        "file:relative",
+        "file:///tmp/%00",
+        "file:///tmp/%C0%80",
+        "file:///tmp/%ED%A0%80",
+        "file:///tmp/%FF",
+        "file:///tmp/%F4%90%80%80",
+        "file:///tmp/%A",
+        "file:///tmp/f?query",
+        "file:///tmp/f#fragment",
+        "file:///ok\nfile:///bad%00",
+    ]
+    for bad in invalid.iter() {
+        let mut bytes = bad.as_bytes().to_list()
+        let accepted = unsafe {
+            cw_decode_uri_list((&mut bytes[0]) as CPtr<CChar>, bytes.len(), (&mut batch) as CPtr<CwUriBatch>)
+        }
+        assert_eq(accepted, 0)?
+        assert_eq(batch.count, 0)?
+    }
+}

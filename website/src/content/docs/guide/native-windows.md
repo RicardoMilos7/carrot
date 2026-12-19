@@ -9,8 +9,8 @@ apps reach the same backends through `radish.run`.
 
 ## Try the implementation
 
-Build the compiler from the feature branch first. The native bridge is embedded
-in that compiler; overriding `CARROT_PACKAGES` with an old compiler is not enough.
+Use a compiler built from this checkout. The native bridge is Carrot source in
+the official `window` package, so an old installed package copy is not enough.
 Choose your own OS transport explicitly:
 
 ```sh

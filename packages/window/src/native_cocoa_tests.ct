@@ -1,0 +1,156 @@
+//! Pure Carrot ports of the checked helper behavior in the former Cocoa C
+//! fixture (`tests/window/native/cocoa_transport.c`). No AppKit runtime is used.
+
+priv use std.cstring.{CStr, CString}
+
+priv use native_cocoa.{
+    cw_cocoa_clipboard_copy,
+    cw_cocoa_cursor_should_hide,
+    cw_cocoa_extent,
+    cw_cocoa_filters_valid,
+    cw_cocoa_frame_size,
+    cw_cocoa_fullscreen_needed,
+    cw_cocoa_modifiers,
+    cw_cocoa_pad_normal,
+    cw_cocoa_parent_token,
+    cw_cocoa_position,
+    cw_cocoa_utf16_byte,
+    cw_cocoa_utf8_prefix,
+}
+
+test "native cocoa text frame and coordinate helpers preserve the C checks" {
+    let text = CString.from("aé🌱z")
+    let length = "aé🌱z".len()
+    assert_eq(unsafe { cw_cocoa_utf8_prefix(text.as_ptr(), length, 2) }, 1)?
+    assert_eq(unsafe { cw_cocoa_utf8_prefix(text.as_ptr(), length, 4) }, 3)?
+    assert_eq(unsafe { cw_cocoa_utf8_prefix(text.as_ptr(), length, 6) }, 3)?
+    assert_eq(unsafe { cw_cocoa_utf8_prefix(text.as_ptr(), length, 7) }, 7)?
+    assert_eq(unsafe { cw_cocoa_utf16_byte(text.as_ptr(), length, 0) }, 0)?
+    assert_eq(unsafe { cw_cocoa_utf16_byte(text.as_ptr(), length, 1) }, 1)?
+    assert_eq(unsafe { cw_cocoa_utf16_byte(text.as_ptr(), length, 2) }, 3)?
+    assert_eq(unsafe { cw_cocoa_utf16_byte(text.as_ptr(), length, 3) }, 3)?
+    assert_eq(unsafe { cw_cocoa_utf16_byte(text.as_ptr(), length, 4) }, 7)?
+    assert_eq(unsafe { cw_cocoa_utf16_byte(text.as_ptr(), length, 9999) }, 8)?
+    assert_eq(cw_cocoa_modifiers(1 << 21), 0)?
+    assert_eq(cw_cocoa_modifiers((1 << 16) | (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20)), 31)?
+
+    let mut bytes: usize = 0
+    assert_eq(unsafe { cw_cocoa_frame_size(2, 3, 24, &mut bytes as CPtr<usize>) }, 1)?
+    assert_eq(bytes, 24)?
+    assert_eq(unsafe { cw_cocoa_frame_size(2, 3, 23, &mut bytes as CPtr<usize>) }, 0)?
+    assert_eq(unsafe { cw_cocoa_frame_size(2, 3, 25, &mut bytes as CPtr<usize>) }, 0)?
+    assert_eq(unsafe { cw_cocoa_frame_size(0, 3, 0, &mut bytes as CPtr<usize>) }, 0)?
+    assert_eq(unsafe { cw_cocoa_frame_size(-1, 3, 0, &mut bytes as CPtr<usize>) }, 0)?
+    assert_eq(cw_cocoa_extent(f64.NAN), 0)?
+    assert_eq(cw_cocoa_position(f64.INFINITY), 0)?
+    assert_eq(cw_cocoa_extent(2147483647.5), 2147483647)?
+    assert_eq(cw_cocoa_position(-2147483648.5), -2147483648)?
+    assert_eq(cw_cocoa_position(0.0), 0)?
+    assert_eq(cw_cocoa_position(12.5), 13)?
+    assert_eq(cw_cocoa_position(-12.5), -12)?
+    assert_eq(cw_cocoa_position(-12.75), -13)?
+    assert_eq(cw_cocoa_pad_normal(1.5, 0), 1.0)?
+    assert_eq(cw_cocoa_pad_normal(-1.5, 0), -1.0)?
+    assert_eq(cw_cocoa_pad_normal(-0.2, 1), 0.0)?
+    assert_eq(cw_cocoa_pad_normal(f64.NAN, 0), 0.0)?
+    assert_eq(cw_cocoa_parent_token(-1, 1), 8589934591)?
+    assert_eq(cw_cocoa_parent_token(0, 0), 0)?
+
+    assert_eq(cw_cocoa_cursor_should_hide(1, 1, 1, 0), 1)?
+    assert_eq(cw_cocoa_cursor_should_hide(1, 0, 1, 0), 0)?
+    assert_eq(cw_cocoa_cursor_should_hide(0, 1, 1, 0), 0)?
+    assert_eq(cw_cocoa_cursor_should_hide(1, 1, 0, 0), 0)?
+    assert_eq(cw_cocoa_fullscreen_needed(1, 0, 0), 1)?
+    assert_eq(cw_cocoa_fullscreen_needed(0, 1, 0), 1)?
+    assert_eq(cw_cocoa_fullscreen_needed(1, 1, 0), 0)?
+    assert_eq(cw_cocoa_fullscreen_needed(0, 1, 1), 0)?
+}
+
+test "native cocoa clipboard and filter validators reject malformed data" {
+    let text = CString.from("é 🌱")
+    let mut clip: [CChar; 16] = [0; 16]
+    let mut written: usize = 999
+    assert_eq(
+        unsafe {
+            cw_cocoa_clipboard_copy(
+                text.as_ptr(),
+                "é 🌱".len(),
+                (&mut clip[0]) as CPtr<CChar>,
+                clip.len(),
+                &mut written as CPtr<usize>,
+            )
+        },
+        1,
+    )?
+    assert_eq(written, "é 🌱".len())?
+    let copied = unsafe { CStr.to_string((&clip[0]) as CPtr<CChar>) }
+    assert_eq(copied.as_str(), "é 🌱")?
+    let nul: [u8; 3] = [97, 0, 98]
+    assert_eq(
+        unsafe {
+            cw_cocoa_clipboard_copy(
+                (&nul[0]) as CPtr<CChar>,
+                3,
+                (&mut clip[0]) as CPtr<CChar>,
+                clip.len(),
+                &mut written as CPtr<usize>,
+            )
+        },
+        0,
+    )?
+    let six = CString.from("abcdef")
+    assert_eq(
+        unsafe {
+            cw_cocoa_clipboard_copy(
+                six.as_ptr(),
+                6,
+                (&mut clip[0]) as CPtr<CChar>,
+                6,
+                &mut written as CPtr<usize>,
+            )
+        },
+        0,
+    )?
+    let empty = CString.from("")
+    assert_eq(
+        unsafe {
+            cw_cocoa_clipboard_copy(
+                empty.as_ptr(),
+                0,
+                (&mut clip[0]) as CPtr<CChar>,
+                clip.len(),
+                &mut written as CPtr<usize>,
+            )
+        },
+        1,
+    )?
+    assert_eq(written, 0)?
+
+    let mut has_any: i32 = 0
+    let filters = "Sources\0ct;rs\0Archives\0tar.gz;zip\0"
+    let mut data = filters.as_bytes().to_list()
+    assert_eq(
+        unsafe { cw_cocoa_filters_valid((&mut data[0]) as CPtr<CChar>, data.len(), &mut has_any as CPtr<i32>) },
+        1,
+    )?
+    assert_eq(has_any, 0)?
+    let wildcard = "Any\0*\0"
+    let mut data = wildcard.as_bytes().to_list()
+    assert_eq(
+        unsafe { cw_cocoa_filters_valid((&mut data[0]) as CPtr<CChar>, data.len(), &mut has_any as CPtr<i32>) },
+        1,
+    )?
+    assert_eq(has_any, 1)?
+    let missing_nul = "Name\0ct"
+    let mut data = missing_nul.as_bytes().to_list()
+    assert_eq(
+        unsafe { cw_cocoa_filters_valid((&mut data[0]) as CPtr<CChar>, data.len(), &mut has_any as CPtr<i32>) },
+        0,
+    )?
+    let glob_input = "Name\0*.ct\0"
+    let mut data = glob_input.as_bytes().to_list()
+    assert_eq(
+        unsafe { cw_cocoa_filters_valid((&mut data[0]) as CPtr<CChar>, data.len(), &mut has_any as CPtr<i32>) },
+        0,
+    )?
+}
