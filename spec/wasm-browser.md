@@ -6,7 +6,10 @@ filesystem, process, or environment access to the guest.
 
 ## Target and artifacts
 
-WB1. `wasm32-unknown-unknown` selects `Arch.Wasm32` and `Os.Browser`.
+WB1. `--target wasm32-browser` selects `Arch.Wasm32` and `Os.Browser`.
+`--target wasm32-unknown-unknown` is an equivalent compatibility spelling.
+Both use the LLVM target triple `wasm32-unknown-unknown`, which is also the
+value of `target.triple`; they share the same target facts and artifact keys.
 Its 32-bit pointer and integer layout is the same as the WASI target
 (WA2). Compile-time evaluation and build scripts run on the host. The
 browser target's build output is a freestanding `.wasm` module and an

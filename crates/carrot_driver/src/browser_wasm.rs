@@ -141,7 +141,7 @@ pub(crate) fn link(objects: &[PathBuf], output: &Path, opts: &LinkOptions) -> Re
         .map_err(|error| format!("cannot run `{}`: {error}", linker.display()))?;
     if !out.status.success() {
         return Err(format!(
-            "linking for wasm32-unknown-unknown failed ({}):\n{}{}",
+            "linking for wasm32-browser failed ({}):\n{}{}",
             linker.display(),
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr),

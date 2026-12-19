@@ -545,7 +545,7 @@ fn link_lib() -> Arg {
 /// `--target`: the platform to build for (`spec/cross-compilation.md`, XC1).
 fn target_triple() -> Arg {
     Arg::new("triple").long("target").value_name("triple").help(
-        "Build for another platform: wasm32-wasi, wasm32-unknown-unknown, or x86_64/aarch64 with unknown-linux-gnu, \
+        "Build for another platform: wasm32-wasi, wasm32-browser, or x86_64/aarch64 with unknown-linux-gnu, \
          apple-darwin, or pc-windows-msvc (spec/cross-compilation.md)",
     )
 }
@@ -554,7 +554,7 @@ fn wasm_execution_target() -> Arg {
     Arg::new("triple")
         .long("target")
         .value_name("triple")
-        .help("Execute wasm32-wasi using Wasmtime, or portable wasm32-unknown-unknown using Node")
+        .help("Execute wasm32-wasi using Wasmtime, or portable wasm32-browser using Node")
 }
 
 fn sanitize() -> Arg {

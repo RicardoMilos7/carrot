@@ -22,7 +22,7 @@ links. When a platform, a check, or a gap changes, update this page in the same 
 | macOS | x86-64 | `x86_64-apple-darwin` | Untested | Same: the `macos` job runs on Apple Silicon, and no job runs the suite on Intel |
 | Windows | arm64 | `aarch64-pc-windows-msvc` | Untested | Same; the official LLVM 23 Windows archive that CI uses is x86-64, so a native arm64 LLVM build would come first |
 | WASI Preview 1 | wasm32 | `wasm32-wasi` | Preview target | [WASI conformance](../tests/wasm/README.md) runs portable programs and tests under Wasmtime in Linux CI; this is not a native host or full standard library port |
-| Browser | wasm32 | `wasm32-unknown-unknown` | Preview target | [Browser conformance](../tests/wasm_browser_compiler/README.md) checks Node and headless Chromium on Linux; the freestanding module needs a JavaScript loader, not WASI |
+| Browser | wasm32 | `wasm32-browser` | Preview target | [Browser conformance](../tests/wasm_browser_compiler/README.md) checks Node and headless Chromium on Linux; the freestanding module needs a JavaScript loader, not WASI |
 | other OS or 32-bit | — | — | Unsupported | `carrot_test_driver check_platform` reports a skip, and nothing in the build or the suite exercises it |
 
 The compiler targets the host it runs on unless `--target <triple>` names another of the six platforms above

@@ -770,11 +770,7 @@ fn error_docs_example(
             ],
         )
         if wasm {
-            let flag = if mode.as_str() == "wasm-browser" {
-                "--target=wasm32-unknown-unknown"
-            } else {
-                "--target=wasm32-wasi"
-            }
+            let flag = if mode.as_str() == "wasm-browser" { "--target=wasm32-browser" } else { "--target=wasm32-wasi" }
             command.push(flag.to_string())
             json_command.push(flag.to_string())
         }

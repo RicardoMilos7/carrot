@@ -913,7 +913,7 @@ impl<'t> Sema<'t> {
                     diags.error(
                         Code::C_ABI,
                         e.abi_span,
-                        "`extern \"js\"` requires the wasm32-unknown-unknown browser target",
+                        "`extern \"js\"` requires the wasm32-browser browser target",
                     );
                     continue;
                 }

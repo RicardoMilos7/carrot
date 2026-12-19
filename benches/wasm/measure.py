@@ -39,7 +39,7 @@ def measure(source, carrot, runner, target, profile, samples, directory):
     _, expected = run([str(native)], directory, env)
 
     module = directory / "bench.wasm"
-    browser = target == "wasm32-unknown-unknown"
+    browser = target == "wasm32-browser"
     run_command = ([runner, "--", str(module.with_suffix(".mjs")), str(module)]
                    if browser else [runner, "run", "--", str(module)])
     builds, executions = [], []
@@ -74,7 +74,7 @@ def main():
     if not 3 <= args.samples <= 25:
         parser.error("--samples must be between 3 and 25")
 
-    target = "wasm32-wasi" if args.wasmtime else "wasm32-unknown-unknown"
+    target = "wasm32-wasi" if args.wasmtime else "wasm32-browser"
     runner = args.wasmtime or args.browser_node
     result = {}
     with tempfile.TemporaryDirectory(prefix="carrot-wasm-bench-") as home:

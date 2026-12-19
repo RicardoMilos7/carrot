@@ -25,7 +25,8 @@ from check_wasm import (
 
 
 FIXTURES = ROOT / "tests" / "wasm_browser_compiler"
-TARGET = ("--target", "wasm32-unknown-unknown")
+TARGET = ("--target", "wasm32-browser")
+LEGACY_TARGET = ("--target", "wasm32-unknown-unknown")
 # There is no browser line-oriented stdin. The rest of the portable roster
 # includes argv (supplied explicitly, not the ambient environment), stdout,
 # stderr, exit, UTF-8, allocators, consts, generics, and build scripts.
@@ -233,6 +234,11 @@ def toolchain_boundaries(carrot, node, cwd, env):
     loader = Path(str(artifact) + ".mjs")
     build(carrot, case, (), artifact, TARGET, cwd, no_wasi)
     require(loader.is_file(), "compiler did not preserve the custom filename when emitting the loader")
+    legacy = cwd / "legacy module.browser-wasm"
+    build(carrot, case, (), legacy, LEGACY_TARGET, cwd, no_wasi)
+    require(legacy.read_bytes() == artifact.read_bytes(), "browser target spellings emitted different modules")
+    require(Path(str(legacy) + ".mjs").read_bytes() == loader.read_bytes(),
+            "browser target spellings emitted different loaders")
     compare("freestanding module without a WASI SDK/sysroot/runner configuration",
             run([node, "--", loader, artifact], cwd=cwd, env=env), case.expected)
     from_default = cwd / "run-default.mjs"

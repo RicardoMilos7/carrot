@@ -1,7 +1,7 @@
 # Browser interop
 
 `browser` calls explicitly registered JavaScript functions from a Carrot program
-built for `wasm32-unknown-unknown`. Use the generated ES module in the same
+built for `wasm32-browser`. Use the generated ES module in the same
 directory as the `.wasm`. JavaScript capabilities are passed explicitly; the
 guest cannot implicitly resolve names on `window` or Node's globals.
 
