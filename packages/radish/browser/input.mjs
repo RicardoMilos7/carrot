@@ -13,7 +13,7 @@ export function createInput(document, send, access, label) {
     editor.setAttribute("autocapitalize", "off");
     editor.setAttribute("spellcheck", "false");
     editor.tabIndex = -1;
-    editor.style.cssText = "position:fixed;left:0;top:0;width:1px;height:1px;padding:0;border:0;opacity:0;pointer-events:none;resize:none";
+    editor.style.cssText = "position:fixed;left:0;top:0;width:1px;height:1px;padding:0;border:0;font-size:16px;opacity:0;pointer-events:none;resize:none";
     editor.hidden = true;
     let canvas, surfaceController, pointer;
     let editing = false;
@@ -62,7 +62,7 @@ export function createInput(document, send, access, label) {
         if (!editing) return;
         const type = event.inputType;
         const data = event.data;
-        if (type === "insertCompositionText" || type === "deleteCompositionText" || event.isComposing) return;
+        if (type === "insertCompositionText" || type === "deleteCompositionText" || event.isComposing || composing) return;
         if (event.cancelable) event.preventDefault();
         if (type === "insertFromComposition" || (data === compositionCommit && type === "insertText")) {
             if (compositionCommit !== null && data === compositionCommit) return;

@@ -1,7 +1,7 @@
 import {decodeBrowserText} from "../../javascript/browser/interop.mjs";
 
 const validRoles = new Set([
-    "group", "button", "checkbox", "radio", "switch", "slider", "progressbar", "img",
+    "region", "group", "button", "checkbox", "radio", "switch", "slider", "progressbar", "img",
     "separator", "tablist", "menu", "tooltip", "dialog", "textbox", "list", "listbox",
     "table", "tree", "combobox", "menuitem", "tab", "menubar", "listitem", "rowgroup",
     "row", "columnheader", "cell", "treeitem", "option", "spinbutton", "menuitemcheckbox",

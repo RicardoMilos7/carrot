@@ -39,7 +39,7 @@ its containing layout; inspect `app.canvas` for the current element. Use
 is `null` before the first frame and then `"webgpu"` or `"canvas2d"`.
 
 Radish keeps its own logical viewport and uses the browser pixel ratio for
-the backing canvas, within an 8192-axis and 16-megapixel limit. For text entry
+the backing canvas, within an 8192-pixel axis and 8 Mi-pixel backing limit. For text entry
 it uses a browser IME field and projects widget semantics into HTML instead
 of relying on canvas pixels for accessibility. This is a separate backend,
 not a polyfill for desktop-only tray menus, native file dialogs or device
@@ -48,3 +48,8 @@ services. If an app needs browser-specific capabilities, pass an explicit
 `javascript` package. A capability may use a Promise, but the guest must
 return to the browser between polls. Do not mount unknown or untrusted
 applications with access to private callbacks.
+
+Pass an `AbortSignal` as `signal` to clean up on route changes, even when the
+browser loader hasn't finished instantiating. Hidden documents suspend frames;
+elapsed timers advance by the actual time between visible frames, up to a
+one-hour safety limit, and do not replay time spent in a hidden tab.

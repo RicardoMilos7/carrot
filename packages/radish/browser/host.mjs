@@ -4,7 +4,7 @@ import {createInput} from "./input.mjs";
 
 const mounted = new WeakSet();
 const empty = new Uint8Array();
-const maxPixels = 16 * 1024 * 1024;
+const maxPixels = 8 * 1024 * 1024;
 const maxAxis = 8192;
 
 function painter(canvas) {
@@ -48,8 +48,9 @@ function sizeFor(canvas, win) {
     const width = Math.max(0, rect.width);
     const height = Math.max(0, rect.height);
     if (!width || !height) return {width, height, scale: 1};
-    const scale = Math.min(Math.max(0.1, win.devicePixelRatio || 1), maxAxis / width, maxAxis / height,
-        Math.sqrt(maxPixels / (width * height)));
+    if (width > maxAxis || height > maxAxis) throw new RangeError("Radish canvas CSS dimensions must not exceed 8192px");
+    const scale = Math.min(Math.max(0.1, win.devicePixelRatio || 1), 8, maxAxis / width, maxAxis / height,
+        Math.sqrt(maxPixels / (Math.ceil(width) * Math.ceil(height))));
     return {width, height, scale};
 }
 
@@ -62,7 +63,7 @@ const sameCanvasWidth = (a, b) => Math.abs(a - b) < 0.75;
  * WebGPU and falls back to Canvas 2D on unavailable adapters or device loss.
  */
 export async function mountRadish({
-    canvas, module, source, renderer = "auto", gpu = undefined, functions,
+    canvas, module, source, renderer = "auto", gpu = undefined, functions, signal,
     label = canvas?.getAttribute("aria-label") || "Radish application",
     args = [], onFrame, onCanvasChanged, onRendererChanged, onError,
 } = {}) {
@@ -73,6 +74,7 @@ export async function mountRadish({
     }
     if (!["auto", "canvas2d"].includes(renderer)) throw new TypeError("Invalid Radish renderer mode");
     if (mounted.has(canvas)) throw new Error("This Radish canvas is already mounted");
+    signal?.throwIfAborted();
 
     const original = {
         tabIndex: canvas.getAttribute("tabindex"), label: canvas.getAttribute("aria-label"),
@@ -181,7 +183,7 @@ export async function mountRadish({
                 if (size.width && size.height) expect(call("radish_web_resize", size.width, size.height, size.scale), "resize");
                 lastSize = size;
             }
-            const delta = Number.isFinite(previous) ? Math.min(250, Math.max(0, at - previous)) : 0;
+            const delta = Number.isFinite(previous) ? Math.min(3_600_000, Math.max(0, at - previous)) : 0;
             previous = at;
             if (!size.width || !size.height) return; // ResizeObserver restarts zero-size mounts.
             const status = call("radish_web_frame", delta);
@@ -191,12 +193,14 @@ export async function mountRadish({
                 if (status === 1) cpu.present();
                 else if (!gpuCanvas) throw new Error("Radish reported GPU drawing with no GPU canvas");
                 activate(status === 2 ? gpuCanvas : canvas);
+                if (stopped) return;
                 preserveIntrinsic(size);
                 const next = status === 2 ? "webgpu" : "canvas2d";
                 if (backend !== next) {
                     backend = next;
                     active.dataset.radishRenderer = next;
                     onRendererChanged?.(next);
+                    if (stopped) return;
                 }
                 frames += 1;
                 onFrame?.({canvas: active, renderer: backend, frame: frames, ...size, delta});
@@ -217,7 +221,7 @@ export async function mountRadish({
         try { if (started && !inGuest) call("radish_web_stop"); }
         catch { /* A stopped or trapped guest still needs host cleanup. */ }
         finally {
-            app?.dispose();
+            try { app?.dispose(); } catch { /* Continue restoring the DOM after loader failure. */ }
             cpu.close();
             if (active !== canvas && active.isConnected) {
                 inheritLayout(active, canvas);
@@ -244,6 +248,7 @@ export async function mountRadish({
     mounted.add(canvas);
     if (gpuCanvas) mounted.add(gpuCanvas);
     try {
+        signal?.addEventListener("abort", dispose, {once: true, signal: life.signal});
         const callbacks = browserFunctions({
             "radish.present_rgba": cpu.receive,
             "radish.read_event_text": () => encodeBrowserText(eventText),
@@ -251,13 +256,19 @@ export async function mountRadish({
         }, functions);
         const loader = typeof module === "string" || module instanceof URL
             ? await import(new URL(module, document.baseURI)) : module;
+        signal?.throwIfAborted();
         if (typeof loader?.instantiate !== "function") throw new TypeError("Expected a generated Carrot browser loader");
         app = await loader.instantiate(source, {
             functions: callbacks,
             webgpu: webgpu ? {gpu: gpu === undefined ? win.navigator.gpu : gpu, canvases: {radish: gpuCanvas}} : false,
         });
-        expect(app.run(args), "initialization");
+        if (stopped) {
+            app.dispose();
+            signal?.throwIfAborted();
+            throw new Error("Radish mount was interrupted");
+        }
         if (!canvas.isConnected) throw new Error("Radish canvas was removed while loading");
+        expect(app.run(args), "initialization");
         for (const target of [canvas, gpuCanvas]) {
             if (!target) continue;
             if (!target.hasAttribute("tabindex")) target.tabIndex = 0;
@@ -272,12 +283,12 @@ export async function mountRadish({
         expect(call("radish_web_start", Math.max(1, size.width), Math.max(1, size.height), size.scale, flags), "mount");
         lastSize = size;
         started = true;
-        const signal = life.signal;
+        const ownedSignal = life.signal;
         if (win.ResizeObserver) {
             observer = new win.ResizeObserver(() => schedule());
             observer.observe(active);
         }
-        win.addEventListener("resize", schedule, {signal});
+        win.addEventListener("resize", schedule, {signal: ownedSignal});
         document.addEventListener("visibilitychange", () => {
             previous = undefined;
             dispatch(18, 0, 0, document.visibilityState === "hidden" ? 0 : 1);
@@ -285,7 +296,7 @@ export async function mountRadish({
                 win.cancelAnimationFrame(raf);
                 raf = undefined;
             } else schedule();
-        }, {signal});
+        }, {signal: ownedSignal});
         schedule();
         return Object.freeze(mount);
     } catch (error) {

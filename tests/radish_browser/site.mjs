@@ -1,4 +1,5 @@
 import {base} from "./site-config.mjs";
+import {verifyExample} from "./example_interactions.mjs";
 
 const assert = (condition, message) => { if (!condition) throw new Error(message); };
 const step = () => new Promise(resolve => setTimeout(resolve, 20));
@@ -91,6 +92,7 @@ export async function verify() {
                 assert(!before.isConnected || (before.getAttribute("aria-label") ?? before.textContent) !== "Count: 0",
                     "Live counter kept stale initial output");
             }
+            await verifyExample(id, card, {semantic, until});
             stop(card);
             if (id === "counter") {
                 await start(card);

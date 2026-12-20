@@ -20,10 +20,11 @@ priv use gpu.{
 priv use javascript.{request_browser_bytes, request_browser_text}
 priv use json
 
-priv use app.App
-priv use driver.{Driver, DriverOptions, prepare_driver}
+priv use app.{App, Program}
+priv use driver.Driver
 priv use events.{Input, Key, Modifiers}
 priv use platform_access.{AccessAction, AccessNode, Role, access_action}
+priv use render.Renderer
 priv use render_style.Theme
 
 priv const FRAME_BYTES: usize = 1048576
@@ -312,6 +313,7 @@ priv struct BrowserRunner<A: App<M>, M: Clone> {
     viewport: Viewport,
     gpu: BrowserGpu,
     gpu_wait_ms: f64,
+    gpu_health_ms: f64,
     clock_remainder: f64,
     resize_pending: bool,
     dirty: bool,
@@ -529,7 +531,25 @@ where
         }
         self.dirty = self.dirty || changed || self.first_frame
         self.first_frame = false
-        if !self.viewport.visible() || !self.page_visible || !self.dirty {
+        if !self.viewport.visible() || !self.page_visible {
+            return 0
+        }
+        // A static screen is still affected by a lost device. Check at
+        // low frequency instead of copying a host packet on every idle RAF.
+        self.gpu_health_ms += ms
+        if !self.dirty && self.gpu_health_ms >= 250.0 {
+            self.gpu_health_ms = 0.0
+            let lost = match self.gpu {
+                BrowserGpu.Ready(device, _, _) => device.lost_message().is_some(),
+                _ => false,
+            }
+            if lost {
+                self.gpu = BrowserGpu.Cpu
+                self.driver.renderer.release_gpu()
+                self.dirty = true
+            }
+        }
+        if !self.dirty {
             return 0
         }
         self.elevate_gpu(ms)
@@ -594,13 +614,20 @@ fn mount_browser<A: App<M>, M: Clone>(model: A, width: f64, height: f64, scale: 
     let viewport = Viewport.new(width, height, scale) orelse return -2
     let mut theme = Theme.light()
     theme.reduced_motion = flags & 2 != 0
-    let options = DriverOptions { scale: viewport.scale, system_fonts: false, theme, physical_pixels: false }
-    let driver = prepare_driver<A, M>(model, width, height, options, Option.None)
+    let mut program = Program<A, M>.with_motion_preference(model, width, height, theme.reduced_motion)
+    program.tree.set_scale(viewport.scale)
+    let mut renderer = Renderer.new()
+    renderer.theme = theme
+    if let Option.Some(catalog) = program.model.initial_assets() {
+        let _ = catalog.install(&mut renderer)
+    }
+    let driver = Driver<A, M> { program, renderer }
     let app: any BrowserApplication = BrowserRunner<A, M> {
         driver,
         viewport,
         gpu: start_gpu(flags & 1 != 0),
         gpu_wait_ms: 0.0,
+        gpu_health_ms: 0.0,
         clock_remainder: 0.0,
         resize_pending: false,
         dirty: true,
@@ -663,4 +690,26 @@ fn browser_stop(): i32 {
         __dealloc(storage as CPtr<u8>, BrowserSlot.size(), BrowserSlot.align())
     }
     0
+}
+
+test "browser viewport bounds and DPR remain independent of logical pixels" {
+    let v = Viewport.new(321.5, 159.5, 2.0).unwrap()
+    assert_eq((v.logical_width, v.logical_height), (321.5, 159.5))?
+    assert_eq((v.width, v.height), (643, 319))?
+    assert(!Viewport.new(0.0, 40.0, 2.0).unwrap().visible())?
+    assert(Viewport.new(1.0, 1.0, 0.0).is_none())?
+    assert(Viewport.new(-1.0, 1.0, 2.0).is_none())?
+    let maximum = Viewport.new(8192.0, 8192.0, 64.0).unwrap()
+    assert((maximum.width as u64) * (maximum.height as u64) <= VISIBLE_PIXELS)?
+}
+
+test "browser keys separate text commits from navigation and modifiers" {
+    assert_eq(browser_key("ArrowRight"), Key.Right)?
+    assert_eq(browser_key("F12"), Key.F12)?
+    assert_eq(browser_key(" "), Key.Space)?
+    assert_eq(browser_key("λ"), Key.Letter('λ'))?
+    assert_eq(browser_key("A"), Key.Letter('a'))?
+    assert_eq(browser_key("Dead"), Key.Other)?
+    let keys = browser_modifiers(11)
+    assert(keys.shift && keys.ctrl && keys.meta && !keys.alt)?
 }

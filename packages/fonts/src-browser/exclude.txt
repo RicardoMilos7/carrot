@@ -1,0 +1,2 @@
+# HarfBuzz/FreeType dynamic loading and system font discovery are desktop-only.
+native

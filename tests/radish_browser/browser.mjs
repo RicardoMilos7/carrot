@@ -185,9 +185,17 @@ async function exercise({app, root, snapshots}, expected) {
     const scroll = named(root, "Scrollable rows");
     const end = named(root, "Scroll end");
     assert(scroll && end, "Scrollable items missing from semantics");
+    assert(scroll.contains(end), "Browser semantics lost the retained parent/child hierarchy");
+    const box = app.canvas.getBoundingClientRect();
+    const outside = new WheelEvent("wheel", {bubbles: true, cancelable: true, deltaY: 72,
+        clientX: box.left + 1, clientY: box.top + 1});
+    app.canvas.dispatchEvent(outside);
+    assert(!outside.defaultPrevented, "Wheel outside a scrollable widget blocked page scrolling");
     const oldY = Number(end.dataset.radishBounds.split(",")[1]);
-    app.canvas.dispatchEvent(new WheelEvent("wheel", {bubbles: true, cancelable: true,
-        deltaY: 72, deltaMode: 0, ...point(app.canvas, scroll)}));
+    const inside = new WheelEvent("wheel", {bubbles: true, cancelable: true,
+        deltaY: 72, deltaMode: 0, ...point(app.canvas, scroll)});
+    app.canvas.dispatchEvent(inside);
+    assert(inside.defaultPrevented, "Radish consumed a wheel event without stopping page scrolling");
     await until("wheel-induced retained scroll offset", () => {
         const y = Number(named(root, "Scroll end")?.dataset.radishBounds.split(",")[1]);
         return Number.isFinite(y) && y < oldY;
@@ -234,11 +242,18 @@ async function lossFallback() {
         const device = tracked.device();
         assert(device?.destroy, "Could not capture real GPU device");
         const old = app.canvas;
+        old.style.width = "378px";
+        old.style.height = "308px";
+        await until("WebGPU CSS resize before loss", () => old.width === Math.round(378 * devicePixelRatio)
+            && old.height === Math.round(308 * devicePixelRatio));
         pointer(app.canvas, named(root, "Increment", "button"));
         await model(root, "Count: 1");
         device.destroy();
         await until("CPU paint after GPU device loss", () => app.renderer === "canvas2d" && snapshots.has("canvas2d"));
         assert(app.canvas !== old, "Fallback reused a WebGPU canvas for Canvas 2D");
+        const bounds = app.canvas.getBoundingClientRect();
+        assert(Math.abs(bounds.width - 378) < 1 && Math.abs(bounds.height - 308) < 1,
+            "Device loss reset CSS viewport dimensions");
         await model(root, "Count: 1");
         pointer(app.canvas, named(root, "Increment", "button"));
         await model(root, "Count: 2");
@@ -278,7 +293,21 @@ async function adapterRejection() {
     });
 }
 
+async function checkModule() {
+    const response = await fetch(new URL("./app.wasm", import.meta.url));
+    assert(response.ok, "Could not read the compiled Wasm fixture");
+    const module = await WebAssembly.compile(await response.arrayBuffer());
+    const imports = WebAssembly.Module.imports(module);
+    assert(imports.length > 0 && imports.every(entry => entry.module === "carrot_host" && entry.kind === "function"),
+        "Radish/browser module unexpectedly imports a native or WASI symbol");
+    const names = new Set(WebAssembly.Module.exports(module).filter(entry => entry.kind === "function").map(entry => entry.name));
+    for (const suffix of ["start", "resize", "frame", "event", "stop"]) {
+        assert(names.has("radish_web_" + suffix), "Missing guest export radish_web_" + suffix);
+    }
+}
+
 export async function verify() {
+    await checkModule();
     if (requireHighDpi) assert(devicePixelRatio >= 2, "Chromium did not exercise HiDPI");
     let automatic;
     await mounted({}, async state => {

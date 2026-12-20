@@ -34,8 +34,8 @@ const live = base + 'radish/live/';
         </div>
     </div>
     <div class="radish-live-controls">
-        <button type="button" class="radish-live-run" data-radish-run>Run example</button>
-        <button type="button" data-radish-stop hidden>Stop</button>
+        <button type="button" class="radish-live-run" data-radish-run aria-label={`Run ${title} example`}>Run example</button>
+        <button type="button" data-radish-stop aria-label={`Stop ${title} example`} hidden>Stop</button>
         <label>
             <span>Renderer</span>
             <select data-radish-renderer>
@@ -63,6 +63,7 @@ const live = base + 'radish/live/';
         module: URL;
         renderer: 'auto' | 'canvas2d';
         functions: ExampleCapabilities['functions'];
+        signal: AbortSignal;
         onRendererChanged(renderer: Renderer): void;
         onError(error: unknown): void;
     };
@@ -173,6 +174,7 @@ const live = base + 'radish/live/';
                         module: demoURL,
                         renderer: select.value === 'canvas2d' ? 'canvas2d' : 'auto',
                         functions: effects!.functions,
+                        signal: controller.signal,
                         onRendererChanged: reportRenderer,
                         onError: reportError,
                     });

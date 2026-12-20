@@ -12,7 +12,9 @@ use radish.{
     browser_stop,
     button,
     checkbox,
+    column,
     mount_browser,
+    scroll,
     text,
     text_input,
 }
@@ -71,15 +73,18 @@ fn persist(items: &List<Item>): Result<bool> {
 Todo : App<Msg> {
     fn view(&self): Element<Msg> {
         let mut rows = List<Element<Msg>>.new()
-        rows.push(text<Msg>("Tasks on this device"))
         for item in self.items {
             let key = format("task-{item.id}")
             rows.push(checkbox(item.name.as_str(), item.done).on_press(Msg.Toggle(item.id)).key(key.as_str()))
         }
-        rows.push(text_input<Msg>(self.draft.as_str(), "Next task").named("Next task").on_input(Msg.Draft).key("draft"))
-        rows.push(button("Add task").on_press(Msg.Add).key("add"))
-        rows.push(text<Msg>(self.notice.as_str()).key("notice").live_region())
-        Element<Msg>.group(Kind.Column, rows).padding(16.0).spacing(8.0)
+        let tasks = scroll(Element<Msg>.group(Kind.Column, rows).spacing(8.0)).grow()
+        column([
+            text<Msg>("Tasks on this device"),
+            tasks,
+            text_input<Msg>(self.draft.as_str(), "Next task").named("Next task").on_input(Msg.Draft).key("draft"),
+            button("Add task").on_press(Msg.Add).key("add"),
+            text<Msg>(self.notice.as_str()).key("notice").live_region(),
+        ]).padding(16.0).spacing(8.0)
     }
 
     fn update(&mut self, message: Msg) {
@@ -96,8 +101,9 @@ Todo : App<Msg> {
                 }
             }
             Msg.Add => {
+                let current = self.draft.clone()
                 let name = {
-                    let trimmed = self.draft.as_str().trim()
+                    let trimmed = current.as_str().trim()
                     if trimmed.is_empty() || trimmed.len() > 200 || self.items.len() >= 12 {
                         self.notice = String.from("Use a short name and keep at most 12 tasks.")
                         return

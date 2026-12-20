@@ -1,0 +1,6 @@
+// A browser build may type-check Radish's shared API, but it does not gain access to desktop windows.
+use radish.Desktop
+
+fn main() {
+    let _ = Desktop.open("Unreachable desktop window")
+}

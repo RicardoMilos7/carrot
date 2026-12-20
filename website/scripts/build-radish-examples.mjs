@@ -40,6 +40,7 @@ function buildExample(example, staging, environment) {
     // Not recursive: duplicate IDs are an error, never a silently overwritten demo.
     mkdirSync(folder);
     const object = join(folder, 'app.wasm');
+    console.log(`Building Radish demo: ${example.id}`);
     const run = spawnSync(carrot, ['build', '--offline', '--release', '--target', 'wasm32-browser', source, '-o', object], {
         cwd: repo,
         env: environment,
@@ -64,6 +65,7 @@ try {
         ...process.env,
         CARROT_PACKAGES: resolve(repo, 'packages'),
         CARROT_TARGET_DIR: join(staging, 'target'),
+        CARROT_HOME: join(staging, 'home'),
         CARROT_JOBS: process.env.CARROT_JOBS || '2',
     };
     for (const entry of ['packages/radish/browser/host.mjs', 'packages/javascript/browser/interop.mjs']) {

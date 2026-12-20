@@ -10,7 +10,7 @@ import shutil
 import sys
 import tempfile
 
-from check_wasm import Case, ROOT, build, executable, require
+from check_wasm import Case, ROOT, build, describe, executable, require, run
 from check_wasm_browser_compiler import TARGET, in_browser
 
 
@@ -25,6 +25,34 @@ def copy_browser_packages(folder):
         source = ROOT / "packages" / package / "browser"
         require(source.is_dir(), f"missing browser modules in {source}")
         shutil.copytree(source, folder / "packages" / package / "browser")
+
+
+def check_host(engine, browser, root, env):
+    folder = root / "host"
+    folder.mkdir()
+    copy_browser_packages(folder)
+    shutil.copyfile(FIXTURES / "host.mjs", folder / "host.mjs")
+    print(in_browser(engine, browser, folder, "host.mjs", "Radish browser host lifecycle passed",
+                     root, env), flush=True)
+
+
+def check_native_refusal(carrot, root, env):
+    source = FIXTURES / "native_service.ct"
+    expected_source = ROOT / "packages" / "radish" / "src" / "platform.ct"
+    artifact = root / "unexpected-native-app.wasm"
+    for command in ("check", "build"):
+        output = ("-o", artifact) if command == "build" else ()
+        result = run([carrot, command, "--offline", "--diagnostic-format", "json", *TARGET, source, *output],
+                     cwd=root, env=env)
+        errors = [item for line in (result.stdout + b"\n" + result.stderr).splitlines()
+                  if line.startswith(b"{")
+                  and (item := json.loads(line)).get("type") == "diagnostic" and item.get("severity") == "error"]
+        require(result.returncode == 1 and errors and all(entry.get("code") == "E0314" for entry in errors)
+                and any((root / (entry.get("span") or {}).get("file", "")).resolve() == expected_source
+                        for entry in errors)
+                and not artifact.exists() and not artifact.with_suffix(".mjs").exists(),
+                f"reachable native Radish service should fail before linking ({command})\n{describe(result)}")
+    print("Reachable desktop service rejected on wasm32-browser (E0314)", flush=True)
 
 
 def run_profile(carrot, engine, browser, mode, root, env, require_webgpu):
@@ -64,7 +92,8 @@ def check_site(engine, browser, dist, base, root, env):
     except OSError:
         # Windows can require separate permissions to create directory symlinks.
         shutil.copytree(dist, mount)
-    shutil.copyfile(FIXTURES / "site.mjs", folder / "site.mjs")
+    for script in ("site.mjs", "example_interactions.mjs"):
+        shutil.copyfile(FIXTURES / script, folder / script)
     (folder / "site-config.mjs").write_text("export const base = " + json.dumps(base) + ";\n", encoding="utf-8")
     print(in_browser(engine, browser, folder, "site.mjs",
                      "Every live Radish website example rendered; counter interaction, restart and teardown passed",
@@ -82,7 +111,9 @@ def main():
     parser.add_argument("--require-webgpu", action="store_true", help="Fail if any profile does not use real WebGPU (CI)")
     parser.add_argument("--site-dir", type=Path, help="Also test all live embeds in an already-built Astro dist directory")
     parser.add_argument("--site-base", default="/carrot/", help="The non-root CARROT_SITE_BASE used to build that dist")
-    parser.add_argument("--site-only", action="store_true", help="Test the built website only; requires --site-dir")
+    subset = parser.add_mutually_exclusive_group()
+    subset.add_argument("--site-only", action="store_true", help="Test the built website only; requires --site-dir")
+    subset.add_argument("--host-only", action="store_true", help="Test the browser host with a mock guest, without a compiler")
     args = parser.parse_args()
     if args.site_only and not args.site_dir:
         parser.error("--site-only requires --site-dir")
@@ -92,14 +123,17 @@ def main():
         engine, browser = "firefox", executable(args.firefox)
     else:
         engine, browser = "chromium", executable(args.chromium or os.environ.get("CHROMIUM", "chromium"))
-    carrot = None if args.site_only else executable(args.carrot)
+    carrot = None if args.site_only or args.host_only else executable(args.carrot)
     env = dict(os.environ, CARROT_JOBS=os.environ.get("CARROT_JOBS", "2"),
                CARROT_PACKAGES=os.environ.get("CARROT_PACKAGES", os.fspath(ROOT / "packages")), NO_COLOR="1")
     with tempfile.TemporaryDirectory(prefix="carrot-radish-browser-") as directory:
         root = Path(directory).resolve()
         env["CARROT_TARGET_DIR"] = os.fspath(root / "target")
         env["CARROT_HOME"] = os.fspath(root / "carrot-home")
+        if not args.site_only:
+            check_host(engine, browser, root, env)
         if carrot is not None:
+            check_native_refusal(carrot, root, env)
             for mode in args.profile or ("debug", "release"):
                 run_profile(carrot, engine, browser, mode, root, env, args.require_webgpu)
         if args.site_dir:
