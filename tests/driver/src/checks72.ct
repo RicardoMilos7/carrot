@@ -156,15 +156,16 @@ fn check_diff(_args: &List<String>): i32 {
                 wanted.push(line.get(4, line.len()).unwrap().to_string())
             }
         }
-        let conf_bin = executable_in(work_path.as_str(), "diff_conformance")
+        let conf_out = format("{}/diff_conformance", work_path)
         let conf_built = run_command(
             carrot.as_str(),
-            &List<String>.from(["build".to_string(), conf_src.clone(), "-o".to_string(), conf_bin.clone()]),
+            &List<String>.from(["build".to_string(), conf_src.clone(), "-o".to_string(), conf_out]),
             root.as_str(),
             &envs,
             "",
             1800,
         )
+        let conf_bin = executable_in(work_path.as_str(), "diff_conformance")
         checker.check(
             conf_built.code == Option.Some(0) && is_file(conf_bin.as_str()),
             format(
