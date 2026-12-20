@@ -77,9 +77,18 @@ an edit in one is applied to every database that contains the file, so the packa
 The memo of the query library means an edit re-checks only the bodies it can affect: the bodies of a dependency are
 reused, not checked again, after an edit of the package that uses it (`carrot/status` reports the bodies the last
 analysis checked). Workspace folders can be added and removed (`workspace/didChangeWorkspaceFolders`); a removed
-folder's packages are dropped unless a file of theirs is open. The server registers a watcher for `**/*.ct` and
-`**/carrot.toml` when the client allows dynamic registration: a module created or deleted on disk reloads its package,
-a changed manifest reloads the packages that use it, and a changed file that is not open replaces its text.
+folder's packages are dropped unless a file of theirs is open. The server registers a watcher for `**/*.ct`,
+`**/carrot.toml`, `**/carrot.lock`, `**/carrot.foreign.lock`, and the foreign binding indexes when the client allows
+dynamic registration: a module created or deleted on disk reloads its package, a changed manifest reloads the packages
+that use it, and a changed file that is not open replaces its text.
+
+A `carrot.lock` that is created, edited, replaced, or deleted reloads the packages whose graph it pins differently: the
+lockfile's own package, or every loaded member of its workspace (`spec/workspaces.md`, WS14) with a git or official
+dependency whose pin changed. A lockfile that pins a graph as before (a rewrite, a new checksum, another member's
+dependency) reloads nothing in it, and a dependency's own lockfile never counts. A package that did not load is tried
+again. A reload keeps the text of open documents. Tests (`tests/lockfile.rs`):
+`a_new_pin_reloads_only_the_members_that_use_it`, `a_lockfile_can_be_deleted_broken_and_created_again`,
+`a_dependencys_own_lockfile_does_not_count`.
 
 An official package needs no manifest entry (`spec/packages.md`, PKG15), so the server loads it the way the compiler
 does: it scans the package's sources for `use <name>`, and the text of an open document replaces the file on disk, so
@@ -154,7 +163,8 @@ published, not the first (CLAUDE.md, "Report every error in a file"). On a progr
 with the levels of the package manifest's `[lint]` table and its diagnostics are published with source
 `carrot lint`; unused imports, variables, and code carry the `Unnecessary` tag. A file outside every package and
 every folder is analyzed alone; closing it clears its diagnostics. A package whose manifest does not load reports
-`cannot load the package: ...` at the start of each of its open files, and is loaded again when the manifest changes.
+`cannot load the package: ...` at the start of each of its open files, and is loaded again when the manifest or
+`carrot.lock` changes.
 Tests: `every_error_of_a_file_is_published_with_its_code_and_span` (`broken-diagnostics.json`),
 `a_fix_clears_the_diagnostics_and_a_syntax_error_is_reported`, `rapid_edits_publish_once_for_the_latest_version`,
 `only_test_assertions_need_propagation_in_mixed_files`, `lints_are_published_unless_turned_off`,
@@ -743,8 +753,8 @@ on purpose:
 | `codeLens/resolve`, `documentLink/resolve`, `inlayHint/resolve`, `workspaceSymbol/resolve` | Their answers are complete and cheap; the providers say `resolveProvider: false`. |
 | `window/showDocument`, `$/setTrace`, `$/logTrace` | Not needed; messages go through `window/logMessage` and `window/showMessage`. |
 
-Already implemented and recorded here: `workspace/didChangeWatchedFiles` (the server registers `**/*.ct` and
-`**/carrot.toml` watchers and reloads what changed, LS4), `workspace/didChangeWorkspaceFolders`, `$/cancelRequest`,
+Already implemented and recorded here: `workspace/didChangeWatchedFiles` (the server registers source,
+manifest, lockfile, and binding-index watchers and reloads what changed, LS4), `workspace/didChangeWorkspaceFolders`, `$/cancelRequest`,
 `$/progress`, call and type hierarchies (LS10), selection ranges, folding ranges, semantic tokens (LS14), and the inlay
 hint refresh. `carrot_test_driver check_lsp` checks that the driver's server announces the capabilities above.
 

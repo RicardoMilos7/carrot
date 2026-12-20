@@ -81,7 +81,11 @@ pub fn default_caps() -> Json {
 
 impl Client {
     pub fn start() -> Client {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_carrot-lsp"))
+        Client::spawn(&mut Command::new(env!("CARGO_BIN_EXE_carrot-lsp")))
+    }
+
+    fn spawn(command: &mut Command) -> Client {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -113,7 +117,17 @@ impl Client {
     /// Starts a server and initializes it with these workspace folders, capabilities, and options. The fast
     /// debounce keeps the tests quick.
     pub fn with(folders: &[&Path], caps: Json, options: Json) -> Client {
-        let mut client = Client::start();
+        Client::start().initialize(folders, caps, options)
+    }
+
+    /// A server whose Carrot home, where the checkouts of git dependencies are, is `home`.
+    pub fn with_home(folders: &[&Path], home: &Path) -> Client {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_carrot-lsp"));
+        Client::spawn(command.env("CARROT_HOME", home)).initialize(folders, default_caps(), Json::Null)
+    }
+
+    fn initialize(self, folders: &[&Path], caps: Json, options: Json) -> Client {
+        let mut client = self;
         let folders: Vec<Json> =
             folders.iter().map(|f| Json::obj().with("uri", uri(f)).with("name", "fixture")).collect();
         let mut options = options;
