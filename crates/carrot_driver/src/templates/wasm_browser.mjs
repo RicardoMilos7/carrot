@@ -437,8 +437,10 @@ export async function instantiate(source = DEFAULT_SOURCE, options = {}) {
         entry.completion = new Promise(resolve => { entry.wake = resolve; });
         tasks.set(id, entry);
         try {
-            const context = gpuCall || npmNames.has(hostName) ? discardContext(entry) : undefined;
-            const value = fn(request.slice(), objects, context);
+            const bytes = request.slice();
+            // The public callback ABI is exactly two arguments. Only internal adapters receive cleanup authority.
+            const value = gpuCall || npmNames.has(hostName)
+                ? fn(bytes, objects, discardContext(entry)) : fn(bytes, objects);
             if (value != null && typeof value.then === "function") {
                 Promise.resolve(value).then(
                     reply => { try { settle(id, entry, reply); } catch { settle(id, entry, null, true); } },
