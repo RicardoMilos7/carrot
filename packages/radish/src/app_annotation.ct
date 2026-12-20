@@ -1,10 +1,14 @@
 //! Metadata consumed by the Radish CLI's app wrapper generator.
 
-/// Describe a model factory for `radish app`. Types and configuration
+/// Reflect the actual model and message types into annotation metadata.
+fn app_types<Model, Message>(): [str; 2] {
+    [Model.name, Message.name]
+}
+
+/// Describe a model factory for `radish app`. Optional configuration
 /// factories are named by source-local identifiers.
 annotation radish_app on fn {
-    model: str,
-    message: str,
+    types: [str; 2],
     desktop: str = "",
     browser: str = "",
 }

@@ -23,10 +23,10 @@ display-density changes must not allocate unbounded backing buffers. A
 zero-size or hidden view need not produce a frame. Animations and timers
 use elapsed time; the browser is permitted to throttle background frames.
 
-An app source may import `radish.radish_app` and annotate its initial model
-factory with `#[radish_app(model: "Model", message: "Msg")]`. Radish declares
-this ordinary Carrot annotation in the package. Its fields store source
-identifiers; use local type aliases for compound types. The factory is a
+An app source may import `radish.{app_types, radish_app}` and annotate its initial model
+factory with `#[radish_app(types: app_types<Model, Msg>())]`. Radish declares
+this ordinary Carrot annotation in the package. Pass real Carrot types to
+`app_types`; use local aliases for compound types. The factory is a
 safe, non-generic, zero-argument function returning the model.
 
 The `radish app` CLI, not the compiler, generates the entry point when building

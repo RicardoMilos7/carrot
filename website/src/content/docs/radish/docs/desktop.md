@@ -23,22 +23,24 @@ A single model factory can start the app on desktop and in the
 needs a handwritten entry point.
 
 ```carrot no-run radish-app
-use radish.{App, BrowserOptions, BrowserRenderMode, Element, RenderMode, RunOptions, button, radish_app}
+use radish.{App, BrowserOptions, BrowserRenderMode, Element, RenderMode, RunOptions, app_types, button, radish_app}
 
 struct Counter { count: i32 }
 
-Counter : App<i32> {
-    fn view(&self): Element<i32> {
-        button("Count: {self.count}").on_press(1)
+enum Msg : Clone { Increment, }
+
+Counter : App<Msg> {
+    fn view(&self): Element<Msg> {
+        button("Count: {self.count}").on_press(Msg.Increment)
     }
 
-    fn update(&mut self, step: i32) {
-        self.count += step
+    fn update(&mut self, msg: Msg) {
+        match msg { Msg.Increment => self.count += 1 }
     }
 }
 
-fn desktop_options(): RunOptions<Counter, i32> {
-    RunOptions<Counter, i32>.new("My Counter")
+fn desktop_options(): RunOptions<Counter, Msg> {
+    RunOptions<Counter, Msg>.new("My Counter")
         .logical_size(400, 240)
         .render_mode(RenderMode.Gpu)
 }
@@ -49,7 +51,7 @@ fn browser_options(): BrowserOptions {
         .renderer(BrowserRenderMode.Canvas2d)
 }
 
-#[radish_app(model: "Counter", message: "i32", desktop: "desktop_options", browser: "browser_options")]
+#[radish_app(types: app_types<Counter, Msg>(), desktop: "desktop_options", browser: "browser_options")]
 fn new_counter(): Counter {
     Counter { count: 0 }
 }
@@ -75,7 +77,7 @@ those defaults. Each target calls only its own config factory.
 
 The factory name is up to you, except `main`. Omit either config argument
 for default settings on that target, or use
-`#[radish_app(model: "Counter", message: "i32")]` for defaults on both. Use a manual entry
+`#[radish_app(types: app_types<Counter, Msg>())]` for defaults on both. Use a manual entry
 point only if you need to own the event loop.
 
 ## Choose a backend

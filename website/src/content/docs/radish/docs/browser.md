@@ -13,7 +13,7 @@ Start from the [browser counter source](https://github.com/RicardoMilos7/carrot/
 Its entry point is the initial-model factory:
 
 ```text
-#[radish_app(model: "Counter", message: "Msg")]
+#[radish_app(types: app_types<Counter, Msg>())]
 fn init(): Counter {
     Counter { count: 0 }
 }
@@ -72,7 +72,7 @@ without editing the page. Add `BrowserOptions` and `BrowserRenderMode` to the
 Radish imports:
 
 ```carrot fragment
-#[radish_app(model: "Counter", message: "Msg", browser: "browser_options")]
+#[radish_app(types: app_types<Counter, Msg>(), browser: "browser_options")]
 fn init(): Counter {
     Counter { count: 0 }
 }

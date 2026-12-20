@@ -1,5 +1,4 @@
-use radish.{App, Element, button, column, row, text}
-use radish.radish_app
+use radish.{App, Element, app_types, button, column, radish_app, row, text}
 
 enum Msg : Clone {
     Decrement,
@@ -33,7 +32,7 @@ Counter : App<Msg> {
     }
 }
 
-#[radish_app(model: "Counter", message: "Msg")]
+#[radish_app(types: app_types<Counter, Msg>())]
 fn init(): Counter {
     Counter { count: 0 }
 }
