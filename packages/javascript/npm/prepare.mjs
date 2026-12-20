@@ -1,0 +1,235 @@
+/** Internal argv-only npm preparation tool. Input and output are private JSON files. */
+import { readFile, mkdir, writeFile, mkdtemp } from "node:fs/promises";
+import { dirname, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createHash } from "node:crypto";
+import { declarations, carrotBindings } from "./bindings.mjs";
+import { Registry, archivePath, resolveNpm, readLock, encodeLock, packageName, materializeNpm } from "./registry.mjs";
+
+const decoder = new TextDecoder("utf-8", {fatal: true});
+const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
+const own = (o,k) => Object.hasOwn(o,k) ? o[k] : undefined;
+const relUrl = path => path.split(sep).map(encodeURIComponent).join("/");
+const MAX_JS = 2 * 1024 * 1024;
+
+function choose(value, conditions) {
+  if (typeof value === "string") return value;
+  if (!object(value)) return null;
+  // Conditional export order is significant; exports JSON preserves it.
+  for (const [name, item] of Object.entries(value)) {
+    if (conditions.has(name)) {
+      const match = choose(item, conditions);
+      if (match) return match;
+    }
+  }
+  return null;
+}
+
+function exportValue(manifest, subpath, conditions) {
+  const table = manifest.exports;
+  if (table === undefined) return null;
+  if (object(table) && Object.keys(table).some(k => k.startsWith("."))) {
+    return choose(own(table, subpath), conditions);
+  }
+  return subpath === "." ? choose(table, conditions) : null;
+}
+
+function archiveFile(name, files, kind, extensions = []) {
+  if (typeof name !== "string") throw new Error(`Cannot find npm ${kind} entry`);
+  if (name.startsWith("./")) name = name.slice(2);
+  archivePath(name);
+  for (const path of [name, ...extensions.map(ext => name + ext)]) if (files.has(path)) return path;
+  throw new Error(`npm ${kind} entry not found: ${name}`);
+}
+
+function sourceEntry(record, subpath, browser) {
+  const {manifest: m, files} = record;
+  const conditions = new Set(browser ? ["browser", "import", "default"] : ["node", "import", "require", "default"]);
+  let name = exportValue(m, subpath, conditions);
+  if (!name && m.exports !== undefined) throw new Error(`No supported npm export for ${subpath}`);
+  if (!name) {
+    name = subpath !== "." ? subpath : browser && typeof m.browser === "string" ? m.browser : m.module ?? m.main ?? "index.js";
+  }
+  return archiveFile(name, files, "JavaScript", [".js", ".mjs", "/index.js"]);
+}
+
+function definitionEntry(record, subpath, jsEntry) {
+  const {manifest: m, files} = record;
+  let name = exportValue(m, subpath, new Set(["types"]));
+  if (!name && subpath === ".") name = m.types ?? m.typings;
+  const choices = [
+    name,
+    subpath !== "." ? subpath.slice(2) + ".d.ts" : null,
+    jsEntry?.replace(/\.(?:[mc]?js)$/i, ".d.ts"),
+    subpath === "." ? "index.d.ts" : null,
+  ].filter(Boolean);
+  for (const file of choices) {
+    try { return archiveFile(file, files, "TypeScript", [".d.ts", "/index.d.ts"]); }
+    catch (e) { if (!e.message.startsWith("npm TypeScript entry not found:")) throw e; }
+  }
+  return null;
+}
+
+function typesRoot(option) {
+  if (typeof option !== "string") return null;
+  const at = option.lastIndexOf("@");
+  if (at < 1 || at + 1 === option.length) throw new Error("npm types must be a pinned package@version");
+  return [packageName(option.slice(0, at)), option.slice(at + 1)];
+}
+
+// First-tier browser packages are freestanding ESM. Inspect all local
+// imports statically; reject CommonJS, builtins, dynamic imports and bare
+// imports rather than quietly relying on Node or the embedding page.
+function browserModules(entry, record) {
+  const found = new Set(), pending = [entry];
+  const {files, manifest} = record;
+  while (pending.length) {
+    const file = pending.pop();
+    if (found.has(file)) continue;
+    if (!/\.mjs$/i.test(file) && !(/\.js$/i.test(file) && manifest.type === "module")) {
+      throw new Error(`npm browser requires ESM: ${file}`);
+    }
+    const raw = files.get(file);
+    if (!raw || raw.length > MAX_JS) throw new Error(`Invalid npm browser module: ${file}`);
+    const src = decoder.decode(raw);
+    // String/comment-aware tokens: imports must be literal and unambiguous.
+    const re = /\/\*[^]*?\*\/|\/\/[^\n]*|"(?:[^"\\]|\\[^])*"|'(?:[^'\\]|\\[^])*'|`(?:[^`\\]|\\[^])*`|[A-Za-z_$][\w$]*|[^\s]/g;
+    const tokens = [];
+    for (const m of src.matchAll(re)) {
+      if (!m[0].startsWith("//") && !m[0].startsWith("/*")) tokens.push(m[0]);
+      if (tokens.length > 200_000) throw new Error(`npm browser module has too many tokens: ${file}`);
+    }
+    for (let i = 0; i < tokens.length; i++) {
+      const word = tokens[i], after = tokens[i + 1];
+      if (word === "require" && after === "(" || word === "import" && after === "(") {
+        throw new Error(`npm browser module uses an unsupported host or dynamic import: ${file}`);
+      }
+      if (word !== "from" && (word !== "import" || !/^['"]/.test(after ?? ""))) continue;
+      if (!/^['"]/.test(after ?? "")) continue;
+      const specifier = after.slice(1, -1);
+      if (!/^\.\.?\//.test(specifier) || /[\\%?#]/.test(specifier)) {
+        throw new Error(`npm browser module requires an explicit bundler or uses a Node builtin: ${specifier}`);
+      }
+      const local = resolve("/package", dirname(file), specifier);
+      const path = relative("/package", local).split(sep).join("/");
+      archivePath(path);
+      pending.push(path);
+    }
+    found.add(file);
+  }
+  return [...found].sort();
+}
+
+async function ensureExact(path, body) {
+  try { await writeFile(path, body, {flag: "wx", mode: 0o600}); }
+  catch (e) {
+    if (e.code !== "EEXIST") throw e;
+    if (!Buffer.from(body).equals(await readFile(path))) throw new Error(`npm generated cache content has changed: ${path}`);
+  }
+}
+
+export async function prepare(request, out) {
+  const {alias, package: name, version, target, locked, offline} = request;
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(alias)) throw new Error("Invalid npm Carrot module alias");
+  packageName(name);
+  const browser = target === "wasm32-browser" || target === "wasm32-unknown-unknown";
+  if (target.startsWith("wasm32") && !browser) throw new Error("npm needs a JavaScript host; wasm32-wasi is unsupported");
+  const registry = new Registry(request.options.registry, {offline});
+  const sub = request.options.export ?? ".";
+  if (sub !== "." && (!sub.startsWith("./") || !archivePath(sub.slice(2)))) throw new Error("Expected an exact npm export subpath");
+  const typed = typesRoot(request.options.types);
+  const roots = [[name, version], ...(typed ? [typed] : [])];
+  const cache = resolve(request.artifacts);
+  let graph;
+  if (request.previous.length) {
+    // Committed graphs are immutable until the user explicitly updates them.
+    // In particular a missing cache should never silently upgrade versions.
+    graph = await readLock(request.previous, roots, cache, registry);
+  } else {
+    if (locked) throw new Error("npm dependency has no lock entry");
+    graph = await resolveNpm(registry, roots, cache);
+  }
+  const lock = encodeLock(graph);
+  const source = graph.get("node_modules/" + name);
+  if (!source) throw new Error("npm root is absent from resolved graph");
+  const entry = sourceEntry(source, sub, browser);
+  const defs = typed ? graph.get("node_modules/" + typed[0]) : source;
+  const dts = definitionEntry(defs, typed ? "." : sub, typed ? null : entry);
+  const bindings = dts ? declarations(decoder.decode(defs.files.get(dts)), {path: dts}) :
+    {items: [], records: [], notes: [`${name}: no TypeScript declarations; specify a pinned types package if available`]};
+  const stamp = createHash("sha256").update(JSON.stringify([
+    "npm-v1", lock, alias, target, sub, typed,
+    ...(await Promise.all(["prepare.mjs", "adapter.mjs", "bindings.mjs", "registry.mjs", "semver.mjs"]
+      .map(async path => createHash("sha256").update(await readFile(new URL(path, import.meta.url))).digest("hex")))),
+  ])).digest("hex");
+  await mkdir(resolve(out), {recursive: true, mode: 0o700});
+  const dest = resolve(out, stamp);
+  await mkdir(dest, {recursive: true, mode: 0o700});
+  // Always make a private, revalidated native module tree. Reusing the exact
+  // path below is safe only after checking every generated file byte-for-byte.
+  if (!browser && request.build) {
+    try { await materializeNpm(graph, join(dest, "modules")); }
+    catch (e) {
+      if (!String(e.message).startsWith("npm tree already exists:")) throw e;
+      const generated = join(dest, "modules");
+      for (const [path, package_] of graph) {
+        for (const [file, bytes] of package_.files) {
+          if (!bytes.equals(await readFile(join(generated, path, file)))) throw new Error("Cached native npm tree has changed");
+        }
+      }
+    }
+  }
+  let browserAdapter = null;
+  if (bindings.items.length && browser) {
+    const files = browserModules(entry, source);
+    if (request.build) {
+      browserAdapter = join(dest, "browser", "adapter.mjs");
+      const runtime = dirname(browserAdapter);
+      await mkdir(runtime, {recursive: true, mode: 0o700});
+      for (const path of files) {
+        const file = join(runtime, "module", path);
+        await mkdir(dirname(file), {recursive: true, mode: 0o700});
+        await ensureExact(file, source.files.get(path));
+      }
+      // Treat the copied .js ESM files as modules in Node as well as browser HTTP.
+      await ensureExact(join(runtime, "module", "package.json"), '{"type":"module"}\n');
+      await ensureExact(join(runtime, "runtime.mjs"), await readFile(new URL("adapter.mjs", import.meta.url)));
+      await ensureExact(browserAdapter, `import * as module from ${JSON.stringify("./module/" + relUrl(entry))};\n`
+        + `import {checkedOperations,registryFunctions} from "./runtime.mjs";\n`
+        + `export const functions = registryFunctions(${JSON.stringify(alias)},checkedOperations(module,${JSON.stringify(bindings.items)}));\n`);
+    }
+  } else if (browser) { browserModules(entry, source); }
+  const adapter = join(dest, "adapter.mjs");
+  if (!browser && bindings.items.length && request.build) {
+    await ensureExact(join(dest, "runtime.mjs"), await readFile(new URL("adapter.mjs", import.meta.url)));
+    let js = `import * as module from ${JSON.stringify("./modules/node_modules/" + relUrl(name + "/" + entry))};\n`
+      + `import {checkedOperations} from "./runtime.mjs";\n`
+      + `const ops = checkedOperations(module,${JSON.stringify(bindings.items)});\n`;
+    for (const [i, op] of bindings.items.entries()) {
+      js += `const f${i}=ops[${JSON.stringify(op.name)}]; export {f${i} as ${JSON.stringify(op.name)}};\n`;
+    }
+    await ensureExact(adapter, js);
+  }
+  const origin = dts ? join(dest, "declarations", dts) : null;
+  if (origin) {
+    await mkdir(dirname(origin), {recursive: true, mode: 0o700});
+    await ensureExact(origin, defs.files.get(dts));
+  }
+  const generated = carrotBindings(bindings, {alias, browser, adapter, node: process.execPath});
+  const inputs = lock.map(x => join(cache, x.sha256 + ".tgz"));
+  if (origin) inputs.push(origin);
+  return {source: generated, artifacts: lock, origin, inputs, browser: browserAdapter,
+    runtime: !browser && request.build ? join(dest, "modules") : null, entry};
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    const [, , requestPath, responsePath] = process.argv;
+    const request = JSON.parse(decode.decode(await readFile(requestPath)));
+    const result = await prepare(request, request.output);
+    await writeFile(responsePath, JSON.stringify(result), {flag: "wx", mode: 0o600});
+  } catch (e) {
+    console.error(String(e.message).slice(0,4096));
+    process.exitCode = 1;
+  }
+}
