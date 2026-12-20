@@ -21,6 +21,7 @@ use app_preferences.{
 }
 use assets.{AssetError, AssetFile, AssetFormat, Assets}
 use audio_service.{AudioBus, AudioConfig, AudioDevice, AudioEvent, AudioService}
+use browser_run.{browser_event, browser_frame, browser_resize, browser_stop, mount_browser}
 use builtin_icons.{BuiltinIcon, builtin_icon}
 use button_recipe.{ButtonRecipe, ButtonSize, ButtonVariant}
 use calendar.{CalendarDay, DateChange, DateEvent, DatePicker, DatePickerError}
