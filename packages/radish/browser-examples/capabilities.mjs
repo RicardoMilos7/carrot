@@ -8,6 +8,7 @@ export function createExampleCapabilities(id, { textFunction, assets, document =
     const win = document?.defaultView;
     const pending = new Set();
     let disposed = false;
+    let picker = null;
 
     function requireEmpty(bytes) {
         if (bytes.length !== 0 || disposed) throw new TypeError("Unexpected or expired example request");
@@ -26,9 +27,10 @@ export function createExampleCapabilities(id, { textFunction, assets, document =
             if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0 || bytes.byteLength > 1_048_576) {
                 throw new TypeError(`Missing Radish demo asset: ${name}`);
             }
+            const contents = bytes.slice();
             functions.set(`radish.demo.asset.${name}`, request => {
                 requireEmpty(request);
-                return bytes;
+                return contents;
             });
         }
     }
@@ -57,7 +59,7 @@ export function createExampleCapabilities(id, { textFunction, assets, document =
     if (id === "sprite-editor") {
         functions.set("radish.demo.sprite.open", request => {
             requireEmpty(request);
-            if (pending.size !== 0) throw new Error("A file picker is already open");
+            if (picker !== null) throw new Error("A file picker is already open");
             return new Promise((resolve, reject) => {
                 const input = document.createElement("input");
                 input.type = "file";
@@ -66,14 +68,15 @@ export function createExampleCapabilities(id, { textFunction, assets, document =
                 let finished = false;
                 const cleanup = () => {
                     finished = true;
-                    pending.delete(cancel);
+                    picker = null;
                     input.remove();
                 };
                 const cancel = () => {
+                    if (finished) return;
                     cleanup();
-                    reject(new Error("No PNG was selected"));
+                    reject(new Error("No bounded PNG was selected"));
                 };
-                pending.add(cancel);
+                picker = cancel;
                 input.addEventListener("cancel", cancel, { once: true });
                 input.addEventListener("change", async () => {
                     const file = input.files?.[0];
@@ -102,18 +105,23 @@ export function createExampleCapabilities(id, { textFunction, assets, document =
             anchor.href = url;
             anchor.download = "radish-sprite.png";
             anchor.hidden = true;
+            let timer;
             const release = () => {
+                if (!pending.delete(release)) return;
+                if (timer !== undefined) win.clearTimeout(timer);
                 win.URL.revokeObjectURL(url);
-                pending.delete(release);
             };
             pending.add(release);
             try {
                 document.body.append(anchor);
                 anchor.click();
+                // Give the navigation task time to acquire the blob before reclaiming it.
+                timer = win.setTimeout(release, 1000);
+            } catch (reason) {
+                release();
+                throw reason;
             } finally {
                 anchor.remove();
-                // Give the navigation task time to acquire the blob before reclaiming it.
-                win.setTimeout(release, 1000);
             }
             return new Uint8Array();
         });
@@ -124,6 +132,7 @@ export function createExampleCapabilities(id, { textFunction, assets, document =
         dispose() {
             if (disposed) return;
             disposed = true;
+            picker?.();
             for (const close of pending) close();
         },
     });
