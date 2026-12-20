@@ -97,7 +97,7 @@ fn utilities_signer(action: str, input: str, key: str, output: str, signature: s
             command.arg("-in")
             command.arg(private.as_str())
             command.arg("-passin")
-            command.arg("stdin")
+            command.arg("pass:")
             command.arg("-pubout")
             return publish_signing_output(command, output)
         }
@@ -123,7 +123,7 @@ fn utilities_signer(action: str, input: str, key: str, output: str, signature: s
     command.arg(key_path.as_str())
     if !verify {
         command.arg("-passin")
-        command.arg("stdin")
+        command.arg("pass:")
         return publish_signing_output(command, output)
     }
     let signature_path = sign_input(signature, "signature", KEY_LIMIT)?
