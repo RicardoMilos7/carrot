@@ -141,6 +141,8 @@ Modifiers {
 enum Input : Clone, Debug {
     Move(f64, f64),
     Down(f64, f64),
+    /// A primary-button press with event-time Shift held.
+    ShiftDown(f64, f64),
     Up(f64, f64),
     Scroll(f64, f64, f64, f64),
     KeyDown(Key, Modifiers),
@@ -178,6 +180,7 @@ Input {
         match self {
             Input.Move(x, y) => Input.Move(x - bounds.x, y - bounds.y),
             Input.Down(x, y) => Input.Down(x - bounds.x, y - bounds.y),
+            Input.ShiftDown(x, y) => Input.ShiftDown(x - bounds.x, y - bounds.y),
             Input.Up(x, y) => Input.Up(x - bounds.x, y - bounds.y),
             Input.Scroll(x, y, dx, dy) => Input.Scroll(x - bounds.x, y - bounds.y, dx, dy),
             Input.Drag(x, y) => Input.Drag(x - bounds.x, y - bounds.y),
@@ -305,6 +308,7 @@ struct Pointer : Copy, Clone, Debug {
     down_y: f64,
     dragging: bool,
     selection_scroll: Option<(f64, f64, u64)>,
+    shift_selection: bool,
     drag_threshold: f64,
     last_id: usize,
     last_x: f64,
@@ -323,6 +327,7 @@ Pointer {
             down_y: 0.0,
             dragging: false,
             selection_scroll: Option.None,
+            shift_selection: false,
             drag_threshold: 4.0,
             last_id: 0,
             last_x: 0.0,
@@ -695,6 +700,7 @@ Tree<M> {
         }
         self.capture_id = 0
         self.pointer.dragging = false
+        self.pointer.shift_selection = false
         self.pointer.selection_scroll = Option.None
     }
 
@@ -938,7 +944,11 @@ Tree<M> {
             self.dirty = true
             // Resolve the pointer against what was actually visible before
             // requesting focus: focus alone reveals an editor's old caret.
-            let _ = self.edit(i, event)
+            if let Input.ShiftDown(_, _) = *event {
+                self.pointer.shift_selection = self.nodes[i].focused && !self.nodes[i].editing.is_empty()
+            }
+            let press = if self.pointer.shift_selection { Input.ShiftDown(x, y) } else { Input.Down(x, y) }
+            let _ = self.edit(i, &press)
             let mut current = i
             loop {
                 if self.nodes[current].element.focusable {
@@ -952,7 +962,7 @@ Tree<M> {
                 }
                 current = self.nodes[current].parent
             }
-            let message = self.route(i, event)
+            let message = self.route(i, &Input.Down(x, y))
             if message.is_some() {
                 return message
             }
@@ -1109,6 +1119,7 @@ Tree<M> where M: Clone {
         let hit = self.hover_at(x, y)
         let captured = self.index_of(self.capture_id)
         let dragged = self.pointer.dragging || self.pointer.beyond(x, y, self.pointer.down_x, self.pointer.down_y)
+        let shift_selection = self.pointer.shift_selection
         self.release()
         if let Option.Some(i) = captured {
             let result = self.route(i, event)
@@ -1118,11 +1129,12 @@ Tree<M> where M: Clone {
             if !dragged && hit == captured {
                 let id = self.nodes[i].id
                 let double =
-                    id == self.pointer.last_id
+                    !shift_selection
+                    && id == self.pointer.last_id
                     && self.now_ms >= self.pointer.last_ms
                     && self.now_ms - self.pointer.last_ms <= self.pointer.double_ms
                     && !self.pointer.beyond(x, y, self.pointer.last_x, self.pointer.last_y)
-                self.pointer.last_id = if double { 0 } else { id }
+                self.pointer.last_id = if double || shift_selection { 0 } else { id }
                 self.pointer.last_ms = self.now_ms
                 self.pointer.last_x = x
                 self.pointer.last_y = y
@@ -1383,7 +1395,7 @@ Tree<M> where M: Clone {
     fn dispatch(&mut self, input: Input): Option<M> {
         match input.clone() {
             Input.Move(x, y) => self.handle_move(x, y, &input),
-            Input.Down(x, y) => {
+            Input.Down(x, y) | Input.ShiftDown(x, y) => {
                 if !self.nodes.is_empty() {
                     let modal = self.modal()
                     if self.nodes[modal].modal_surface() && !self.nodes[modal].clip.contains(x, y) {

@@ -435,3 +435,21 @@ test "stationary selection drag scrolls on the clock and stops on release" {
     assert_eq(scene.nodes[0].editor().unwrap().first, released)?
     assert(scene.selection_scroll_due().is_none())?
 }
+
+test "Shift pointer presses preserve the focused editor anchor in both directions" {
+    let mut scene = Tree<i32>.new(120.0, 60.0)
+    scene.rebuild(text_area<i32>("zero\none\ntwo\nthree"))
+    let _ = scene.dispatch(Input.Down(18.0, 29.0))
+    let _ = scene.dispatch(Input.Up(18.0, 29.0))
+    let anchor = scene.nodes[0].editor().unwrap().anchor
+    let _ = scene.dispatch(Input.ShiftDown(37.0, 43.0))
+    let _ = scene.dispatch(Input.Up(37.0, 43.0))
+    assert_eq(scene.nodes[0].editor().unwrap().anchor, anchor)?
+    assert(scene.nodes[0].editor().unwrap().cursor > anchor)?
+    let _ = scene.dispatch(Input.ShiftDown(7.0, 9.0))
+    let _ = scene.dispatch(Input.Up(7.0, 9.0))
+    assert_eq(scene.nodes[0].editor().unwrap().anchor, anchor)?
+    assert(scene.nodes[0].editor().unwrap().cursor < anchor)?
+    let _ = scene.dispatch(Input.Down(30.0, 30.0))
+    assert_eq(scene.nodes[0].editor().unwrap().cursor, scene.nodes[0].editor().unwrap().anchor)?
+}

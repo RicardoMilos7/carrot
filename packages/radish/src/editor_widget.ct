@@ -289,6 +289,11 @@ Editor {
                 let pos = self.offset_at(area, x, y)
                 self.select(pos, pos)
             }
+            Input.ShiftDown(x, y) => {
+                let pos = self.offset_at(area, x, y)
+                let anchor = self.anchor
+                self.select(anchor, pos)
+            }
             Input.Drag(x, y) => {
                 if y < area.y {
                     let _ = self.scroll_rows(area, -1)
