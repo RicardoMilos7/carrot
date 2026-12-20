@@ -416,3 +416,22 @@ test "text shortcut suppression stays modal scoped and ignores disabled or read-
     assert(scene.focus(label))?
     assert_eq(scene.dispatch(Input.KeyDown(Key.Letter('s'), bare)), Option.Some(1))?
 }
+
+test "stationary selection drag scrolls on the clock and stops on release" {
+    let mut scene = Tree<i32>.new(120.0, 45.0)
+    scene.rebuild(text_area<i32>("one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine"))
+    let _ = scene.dispatch(Input.Down(18.0, 12.0))
+    let _ = scene.dispatch(Input.Move(18.0, 70.0))
+    let before = scene.nodes[0].editor().unwrap().first
+    let caret = scene.nodes[0].editor().unwrap().cursor
+    scene.advance_visual(49)
+    assert_eq(scene.nodes[0].editor().unwrap().first, before)?
+    scene.advance_visual(1)
+    assert(scene.nodes[0].editor().unwrap().first > before)?
+    assert(scene.nodes[0].editor().unwrap().cursor > caret)?
+    let _ = scene.dispatch(Input.Up(18.0, 70.0))
+    let released = scene.nodes[0].editor().unwrap().first
+    scene.advance_visual(500)
+    assert_eq(scene.nodes[0].editor().unwrap().first, released)?
+    assert(scene.selection_scroll_due().is_none())?
+}

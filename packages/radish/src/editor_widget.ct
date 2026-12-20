@@ -313,6 +313,65 @@ Editor {
 }
 
 Tree<M> {
+    priv fn selection_scroll_target(&self): Option<usize> {
+        let i = self.index_of(self.capture_id) orelse return Option.None
+        if !self.pointer.dragging
+            || !self.nodes[i].focused
+            || !self.enabled_at(i)
+            || self.nodes[i].clip.width <= 0.0
+            || self.nodes[i].clip.height <= 0.0
+            || self.nodes[i].editing.is_empty()
+            || !self.nodes[i].editing[0].multiline {
+            return Option.None
+        }
+        Option.Some(i)
+    }
+
+    priv fn track_selection_scroll(&mut self, i: usize, x: f64, y: f64) {
+        let area = self.nodes[i].editor_area()
+        if self.selection_scroll_target() != Option.Some(i) || (y >= area.y && y < area.y + area.height) {
+            self.pointer.selection_scroll = Option.None
+            return
+        }
+        let due = match self.pointer.selection_scroll {
+            Option.Some((_, _, due)) => due,
+            Option.None => self.now_ms.saturating_add(50),
+        }
+        self.pointer.selection_scroll = Option.Some((x, y, due))
+    }
+
+    priv fn selection_scroll_due(&self): Option<u64> {
+        let _ = self.selection_scroll_target() orelse return Option.None
+        let (_, _, due) = self.pointer.selection_scroll orelse return Option.None
+        Option.Some(due)
+    }
+
+    priv fn advance_selection_scroll(&mut self) {
+        let i =
+            self.selection_scroll_target()
+            orelse {
+                self.pointer.selection_scroll = Option.None
+                return
+            }
+        let (x, y, due) = self.pointer.selection_scroll orelse return
+        if self.now_ms < due {
+            return
+        }
+        let area = self.nodes[i].editor_area()
+        let rows = if y < area.y { -1 } else if y >= area.y + area.height { 1 } else { 0 }
+        let editor = &mut self.nodes[i].editing[0]
+        if editor.scroll_rows(area, rows) {
+            let anchor = editor.anchor
+            let pos = editor.offset_at(area, x, y)
+            editor.select(anchor, pos)
+            editor.reveal(area)
+            self.dirty = true
+            self.pointer.selection_scroll = Option.Some((x, y, self.now_ms.saturating_add(50)))
+        } else {
+            self.pointer.selection_scroll = Option.None
+        }
+    }
+
     /// Candidate window anchor for a platform IME. None for labels, hidden or unfocused controls.
     fn ime_rect(&self): Option<Rect> {
         let index = self.index_of(self.focus_id) orelse return Option.None

@@ -304,6 +304,7 @@ struct Pointer : Copy, Clone, Debug {
     down_x: f64,
     down_y: f64,
     dragging: bool,
+    selection_scroll: Option<(f64, f64, u64)>,
     drag_threshold: f64,
     last_id: usize,
     last_x: f64,
@@ -321,6 +322,7 @@ Pointer {
             down_x: 0.0,
             down_y: 0.0,
             dragging: false,
+            selection_scroll: Option.None,
             drag_threshold: 4.0,
             last_id: 0,
             last_x: 0.0,
@@ -406,6 +408,7 @@ Tree<M> {
     }
 
     priv fn blur_focus(&mut self) {
+        self.pointer.selection_scroll = Option.None
         if let Option.Some(i) = self.index_of(self.focus_id) {
             let _ = self.edit(i, &Input.Blur)
             self.nodes[i].focused = false
@@ -692,6 +695,7 @@ Tree<M> {
         }
         self.capture_id = 0
         self.pointer.dragging = false
+        self.pointer.selection_scroll = Option.None
     }
 
     priv fn set_bar_hover(&mut self, hit: Option<(usize, Axis)>) {
@@ -897,6 +901,7 @@ Tree<M> {
             }
             if self.pointer.dragging {
                 let _ = self.edit(i, &Input.Drag(x, y))
+                self.track_selection_scroll(i, x, y)
                 let drag = self.route(i, &Input.Drag(x, y))
                 if drag.is_some() {
                     return drag

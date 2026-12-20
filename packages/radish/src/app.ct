@@ -509,7 +509,10 @@ Tree<M> {
         if self.dirty || idle == 0 {
             return 0
         }
-        let delay = if self.animations.running() { idle.min(16) } else { idle }
+        let mut delay = if self.animations.running() { idle.min(16) } else { idle }
+        if let Option.Some(due) = self.selection_scroll_due() {
+            delay = delay.min(due.saturating_sub(self.now_ms))
+        }
         if self.capture_id == 0 && self.tooltip_id != 0 {
             let elapsed = self.now_ms.saturating_sub(self.hover_since)
             // Resolving a hint target ID may scan the tree. Skip that work after
@@ -532,6 +535,7 @@ Tree<M> {
     priv fn advance_visual(&mut self, milliseconds: u64) {
         let before_tooltip = self.now_ms.saturating_sub(self.hover_since) < self.tooltip_delay
         self.now_ms = self.now_ms.saturating_add(milliseconds)
+        self.advance_selection_scroll()
         if before_tooltip && self.tooltip_target().is_some() {
             self.dirty = true
         }
