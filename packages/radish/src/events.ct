@@ -302,6 +302,39 @@ priv fn caret_pan(bounds: Rect, viewport: Rect, caret: Rect, preferred: f64): f6
     pan.max(left).min(right)
 }
 
+/// Independent click timing and axis tolerances, expressed in logical pixels.
+struct DoubleClickSettings : Copy, Clone, Debug {
+    interval_ms: u64,
+    x: f64,
+    y: f64,
+}
+
+DoubleClickSettings {
+    /// Deterministic defaults for headless and backends without a system setting.
+    fn defaults(): DoubleClickSettings {
+        DoubleClickSettings { interval_ms: 400, x: 4.0, y: 4.0 }
+    }
+
+    /// Convert a physical-pixel rectangle centered on the preceding click.
+    fn physical_rect(interval_ms: u64, width: f64, height: f64, scale: f64): DoubleClickSettings {
+        if interval_ms == 0
+            || !width.is_finite()
+            || !height.is_finite()
+            || !scale.is_finite()
+            || width <= 0.0
+            || height <= 0.0
+            || scale <= 0.0 {
+            return DoubleClickSettings.defaults()
+        }
+        let x = width / scale * 0.5
+        let y = height / scale * 0.5
+        if !x.is_finite() || !y.is_finite() {
+            return DoubleClickSettings.defaults()
+        }
+        DoubleClickSettings { interval_ms, x, y }
+    }
+}
+
 /// Deterministic gesture state. Times are supplied by the owning event loop.
 struct Pointer : Copy, Clone, Debug {
     down_x: f64,
@@ -314,7 +347,7 @@ struct Pointer : Copy, Clone, Debug {
     last_x: f64,
     last_y: f64,
     last_ms: u64,
-    double_ms: u64,
+    double_click: DoubleClickSettings,
     bar_hover: Option<(usize, Axis)>,
     bar_grab: Option<(usize, Axis, f64)>,
 }
@@ -333,10 +366,29 @@ Pointer {
             last_x: 0.0,
             last_y: 0.0,
             last_ms: 0,
-            double_ms: 400,
+            double_click: DoubleClickSettings.defaults(),
             bar_hover: Option.None,
             bar_grab: Option.None,
         }
+    }
+
+    priv fn click(&mut self, id: usize, x: f64, y: f64, now: u64): bool {
+        let double =
+            id != 0
+            && id == self.last_id
+            && now >= self.last_ms
+            && now - self.last_ms <= self.double_click.interval_ms
+            && (x - self.last_x).abs() <= self.double_click.x
+            && (y - self.last_y).abs() <= self.double_click.y
+        self.last_id = if double { 0 } else { id }
+        self.last_ms = now
+        self.last_x = x
+        self.last_y = y
+        double
+    }
+
+    priv fn forget_click(&mut self) {
+        self.last_id = 0
     }
 
     priv fn beyond(&self, x: f64, y: f64, origin_x: f64, origin_y: f64): bool {
@@ -347,6 +399,13 @@ Pointer {
 }
 
 Tree<M> {
+    /// Controls click recognition without changing drag activation. Applying
+    /// settings also ends any pending double-click sequence.
+    fn set_double_click_settings(&mut self, settings: DoubleClickSettings) {
+        self.pointer.double_click = settings
+        self.pointer.forget_click()
+    }
+
     /// Hit test from front to back. Returns the current array index, not the stable ID.
     fn hit_test(&self, x: f64, y: f64): Option<usize> {
         let i = self.pointer_index(x, y) orelse return Option.None
@@ -1111,6 +1170,7 @@ Tree<M> where M: Clone {
 
     priv fn handle_up(&mut self, x: f64, y: f64, event: &Input): Option<M> {
         if self.pointer.bar_grab.is_some() {
+            self.pointer.forget_click()
             let _ = self.handle_move(x, y, event)
             self.release()
             let _ = self.hover_bar(x, y)
@@ -1121,6 +1181,9 @@ Tree<M> where M: Clone {
         let dragged = self.pointer.dragging || self.pointer.beyond(x, y, self.pointer.down_x, self.pointer.down_y)
         let shift_selection = self.pointer.shift_selection
         self.release()
+        if dragged || hit != captured || captured.is_none() {
+            self.pointer.forget_click()
+        }
         if let Option.Some(i) = captured {
             let result = self.route(i, event)
             if result.is_some() {
@@ -1128,16 +1191,12 @@ Tree<M> where M: Clone {
             }
             if !dragged && hit == captured {
                 let id = self.nodes[i].id
-                let double =
-                    !shift_selection
-                    && id == self.pointer.last_id
-                    && self.now_ms >= self.pointer.last_ms
-                    && self.now_ms - self.pointer.last_ms <= self.pointer.double_ms
-                    && !self.pointer.beyond(x, y, self.pointer.last_x, self.pointer.last_y)
-                self.pointer.last_id = if double || shift_selection { 0 } else { id }
-                self.pointer.last_ms = self.now_ms
-                self.pointer.last_x = x
-                self.pointer.last_y = y
+                let double = if shift_selection {
+                    self.pointer.forget_click()
+                    false
+                } else {
+                    self.pointer.click(id, x, y, self.now_ms)
+                }
                 if double {
                     let _ = self.edit(i, &Input.DoubleClick(x, y))
                     let result = self.route(i, &Input.DoubleClick(x, y))
@@ -1453,4 +1512,19 @@ Tree<M> where M: Clone {
             }
         }
     }
+}
+
+test "double click timing and DPI tolerances are independent of drag" {
+    let mut p = Pointer.new()
+    p.double_click = DoubleClickSettings.physical_rect(900, 24.0, 16.0, 2.0)
+    assert(!p.click(1, 0.0, 0.0, 10))?
+    assert(p.beyond(5.9, 3.9, 0.0, 0.0))?
+    assert(p.click(1, 5.9, 3.9, 910))?
+    assert(!p.click(1, 0.0, 0.0, 1000))?
+    assert(!p.click(1, 6.01, 0.0, 1001))?
+    assert(!p.click(2, 6.01, 0.0, 1002))?
+    p.forget_click()
+    assert(!p.click(2, 6.01, 0.0, 1003))?
+    assert(!p.click(2, 6.01, 0.0, 1904))?
+    assert_eq(DoubleClickSettings.physical_rect(0, 24.0, 16.0, 2.0).interval_ms, 400)?
 }

@@ -101,7 +101,7 @@ use driver.{Driver, DriverOptions}
 use editor.{Editor, Revision}
 use editor_view.{EditorLine, EditorView}
 use editor_widget.{text_area, text_input}
-use events.{Input, Key, Modifiers, Pointer}
+use events.{DoubleClickSettings, Input, Key, Modifiers, Pointer}
 use frame_gif.FrameGifError
 use frame_recording.{FrameRecordError, FrameRecorder, RecordedFrame, RecordedFrames}
 use history.{History, HistoryGroup}
