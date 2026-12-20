@@ -153,6 +153,8 @@ priv fn same_measure<M>(a: &Element<M>, b: &Element<M>): bool {
         && a.gap == b.gap
         && a.preferred_width == b.preferred_width
         && a.preferred_height == b.preferred_height
+        && a.grid_columns == b.grid_columns
+        && a.grid_rows == b.grid_rows
         && a.flex_grow == b.flex_grow
         && a.flex_shrink == b.flex_shrink
         && a.justify_items == b.justify_items

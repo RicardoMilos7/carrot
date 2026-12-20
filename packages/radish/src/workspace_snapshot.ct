@@ -1,0 +1,234 @@
+//! Versioned, I/O-free workspace metadata. Apps resolve IDs to their own documents.
+priv use json
+
+priv use tree.Rect
+
+priv const VERSION: u32 = 1
+priv const MAX_BYTES: usize = 262144
+priv const MAX_WINDOWS: usize = 32
+priv const MAX_PANES: usize = 256
+
+/// One stable pane and its last active document, both application-owned IDs.
+struct WorkspacePane : Clone, Serialize, Deserialize {
+    pane: String,
+    document: Option<String>,
+}
+
+/// Floating window geometry in logical coordinates, independent of DPI.
+struct WorkspaceWindow : Clone, Serialize, Deserialize {
+    id: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    panes: List<WorkspacePane>,
+}
+
+priv struct WorkspaceVersion : Deserialize {
+    version: u32,
+}
+
+/// A bounded snapshot describing placement and selection, never file paths,
+/// unsaved editor data, or window-system handles.
+struct WorkspaceSnapshot : Clone, Serialize, Deserialize {
+    priv version: u32,
+    windows: List<WorkspaceWindow>,
+}
+
+error enum WorkspaceSnapshotError : Clone, Eq, Debug {
+    TooLarge "workspace snapshot exceeds its size limit",
+    Invalid(String) "invalid workspace snapshot: {0}",
+}
+
+priv fn stable_id(value: str): bool {
+    if value.is_empty() || value.len() > 96 || value == "." || value == ".." {
+        return false
+    }
+    value
+        .as_bytes()
+        .iter()
+        .all(|b| (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 46 || b == 95)
+}
+
+priv fn valid_box(x: f64, y: f64, width: f64, height: f64): bool {
+    x.abs() <= 1000000000.0
+        && y.abs() <= 1000000000.0
+        && width > 0.0
+        && width <= 1000000000.0
+        && height > 0.0
+        && height <= 1000000000.0
+}
+
+priv fn validate(windows: &List<WorkspaceWindow>): Result<(), WorkspaceSnapshotError> {
+    if windows.len() > MAX_WINDOWS {
+        return Result.Err(WorkspaceSnapshotError.TooLarge)
+    }
+    let mut ids = Set<String>.new()
+    let mut panes = Set<String>.new()
+    for window in windows.iter() {
+        if !stable_id(window.id.as_str())
+            || ids.contains(&window.id)
+            || !valid_box(window.x, window.y, window.width, window.height) {
+            return Result.Err(
+                WorkspaceSnapshotError.Invalid("window IDs must be unique and geometry finite".to_string()),
+            )
+        }
+        ids.insert(window.id.clone())
+        if panes.len() + window.panes.len() > MAX_PANES {
+            return Result.Err(WorkspaceSnapshotError.TooLarge)
+        }
+        for pane in window.panes.iter() {
+            if !stable_id(pane.pane.as_str())
+                || panes.contains(&pane.pane)
+                || pane.document.is_some_and(|id| !stable_id(id.as_str())) {
+                return Result.Err(
+                    WorkspaceSnapshotError.Invalid("invalid or duplicate pane or document ID".to_string()),
+                )
+            }
+            panes.insert(pane.pane.clone())
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn known(ids: [String], value: str): bool {
+    for id in ids {
+        if id.as_str() == value {
+            return true
+        }
+    }
+    false
+}
+
+WorkspaceWindow {
+    fn bounds(&self): Rect {
+        Rect.new(self.x, self.y, self.width, self.height)
+    }
+
+    /// Keep a window on a valid work area. Prefer the monitor with the
+    /// largest overlap; the first valid area is the fallback for a removed display.
+    fn fit(&mut self, work_areas: [Rect]) {
+        let saved = self.bounds()
+        let mut selected: Option<Rect> = Option.None
+        let mut best = -1.0
+        for area in work_areas {
+            if valid_box(area.x, area.y, area.width, area.height) {
+                let overlap = saved.intersection(area)
+                let measure = overlap.width * overlap.height
+                if measure > best {
+                    best = measure
+                    selected = Option.Some(area)
+                }
+            }
+        }
+        if let Option.Some(area) = selected {
+            self.width = self.width.min(area.width)
+            self.height = self.height.min(area.height)
+            self.x = self.x.clamp(area.x, area.x + area.width - self.width)
+            self.y = self.y.clamp(area.y, area.y + area.height - self.height)
+        }
+    }
+}
+
+WorkspaceSnapshot {
+    fn new(windows: List<WorkspaceWindow>): Result<WorkspaceSnapshot, WorkspaceSnapshotError> {
+        validate(&windows)?
+        Result.Ok(WorkspaceSnapshot { version: VERSION, windows })
+    }
+
+    fn encode(&self): Result<String, WorkspaceSnapshotError> {
+        validate(&self.windows)?
+        let result = json.to_string(self).map_err(|why| WorkspaceSnapshotError.Invalid(format("{why}")))?
+        if result.len() > MAX_BYTES {
+            return Result.Err(WorkspaceSnapshotError.TooLarge)
+        }
+        Result.Ok(result)
+    }
+
+    /// Unknown versions are not restored. The caller retains the original
+    /// bytes and may choose an app-owned migration policy.
+    fn decode(text: str): Result<Option<WorkspaceSnapshot>, WorkspaceSnapshotError> {
+        if text.len() > MAX_BYTES {
+            return Result.Err(WorkspaceSnapshotError.TooLarge)
+        }
+        let header = json
+            .from_str<WorkspaceVersion>(text)
+            .map_err(|why| WorkspaceSnapshotError.Invalid(format("{why}")))?
+        if header.version != VERSION {
+            return Result.Ok(Option.None)
+        }
+        let snapshot = json
+            .from_str<WorkspaceSnapshot>(text)
+            .map_err(|why| WorkspaceSnapshotError.Invalid(format("{why}")))?
+        validate(&snapshot.windows)?
+        Result.Ok(Option.Some(snapshot))
+    }
+
+    /// Keep only application-whitelisted panes and active document IDs,
+    /// excluding now-empty windows. No filename is ever opened.
+    fn restore(&self, panes: [String], documents: [String], work_areas: [Rect]): List<WorkspaceWindow> {
+        let mut restored = List<WorkspaceWindow>.new()
+        for saved in self.windows.iter() {
+            let mut window = WorkspaceWindow {
+                id: saved.id.clone(),
+                x: saved.x,
+                y: saved.y,
+                width: saved.width,
+                height: saved.height,
+                panes: List<WorkspacePane>.new(),
+            }
+            for pane in saved.panes.iter() {
+                if known(panes, pane.pane.as_str()) {
+                    let mut retained = pane.clone()
+                    if retained.document.is_some_and(|id| !known(documents, id.as_str())) {
+                        retained.document = Option.None
+                    }
+                    window.panes.push(retained)
+                }
+            }
+            if !window.panes.is_empty() {
+                window.fit(work_areas)
+                restored.push(window)
+            }
+        }
+        restored
+    }
+}
+
+test "workspace snapshots restore known IDs and fit windows on replaced monitors" {
+    let a = WorkspaceWindow {
+        id: "main".to_string(),
+        x: 100.0,
+        y: 120.0,
+        width: 900.0,
+        height: 800.0,
+        panes: List.from([WorkspacePane { pane: "editor".to_string(), document: Option.Some("doc_a".to_string()) }]),
+    }
+    let b = WorkspaceWindow {
+        id: "other".to_string(),
+        x: 1400.0,
+        y: 50.0,
+        width: 500.0,
+        height: 200.0,
+        panes: List.from([
+            WorkspacePane { pane: "outline".to_string(), document: Option.Some("removed".to_string()) },
+            WorkspacePane { pane: "old_tabs".to_string(), document: Option.None },
+        ]),
+    }
+    let snapshot = WorkspaceSnapshot.new(List.from([a, b])).unwrap()
+    let encoded = snapshot.encode().unwrap()
+    let decoded = WorkspaceSnapshot.decode(encoded.as_str()).unwrap().unwrap()
+    assert_eq(decoded.encode().unwrap(), encoded)?
+    let restored = decoded.restore(
+        List.from(["editor".to_string(), "outline".to_string()]).as_slice(),
+        List.from(["doc_a".to_string()]).as_slice(),
+        List.from([Rect.new(0.0, 0.0, 640.0, 480.0)]).as_slice(),
+    )
+    assert_eq(restored.len(), 2)?
+    assert_eq(restored[0].width, 640.0)?
+    assert_eq(restored[1].x, 140.0)?
+    assert_eq(restored[1].panes.len(), 1)?
+    assert(restored[1].panes[0].document.is_none())?
+    assert(WorkspaceSnapshot.decode(r#"{"version":2,"future":true}"#).unwrap().is_none())?
+    assert(WorkspaceSnapshot.decode(r#"{"version":1}"#).is_err())?
+}

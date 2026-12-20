@@ -462,3 +462,46 @@ test "memoized custom drawing keeps a token for the lifetime of the retained cal
     let changed = scene.nodes[0].element.paint_token.clone().unwrap()
     assert(!Shared.ptr_eq(&first, &changed))?
 }
+
+test "grid spans reserve gaps and keep source-order focus and hit bounds" {
+    let mut scene = Tree<i32>.new(180.0, 100.0)
+    let label = button("Section").on_press(1).height(20.0).grid_span(2, 1)
+    let left = button("Field").on_press(2).height(20.0).grid_span(1, 2)
+    let right = button("Value").on_press(3).height(20.0)
+    let message = button("Error").on_press(4).height(20.0)
+    scene.rebuild(grid([Track.Fixed(70.0), Track.Fraction(1.0)], [label, left, right, message]).spacing(4.0))
+    assert_eq(scene.nodes[1].bounds.width, 180.0)?
+    assert_eq(scene.nodes[2].bounds.height, 44.0)?
+    assert_eq(scene.nodes[3].bounds.x, 74.0)?
+    assert_eq(scene.nodes[4].bounds.y, 48.0)?
+    assert_eq(scene.hit_test(100.0, 55.0), Option.Some(4))?
+    for i in 1..5 {
+        assert(scene.next_focus(false))?
+        assert_eq(scene.focus_id, scene.nodes[i].id)?
+    }
+    scene.resize(60.0, 100.0)
+    assert_eq(scene.nodes[1].bounds.width, 74.0)?
+    assert(scene.hit_test(65.0, 55.0).is_none())?
+}
+
+test "spanned tracks keep merged aspect ratio measurement and placement consistent" {
+    let mut scene = Tree<i32>.new(164.0, 180.0)
+    scene.rebuild(
+        grid(
+            [Track.Fraction(1.0), Track.Fraction(1.0)],
+            [
+                text<i32>("").key("card").aspect_ratio(2.0).grid_span(2, 1),
+                text<i32>("").key("fixed").aspect_ratio(2.0).width(28.0),
+                text<i32>("").key("other").height(20.0),
+            ],
+        ).spacing(4.0),
+    )
+    assert_eq(scene.nodes[1].bounds.width, 164.0)?
+    assert_eq(scene.nodes[1].bounds.height, 82.0)?
+    assert_eq(scene.nodes[2].bounds.y, 86.0)?
+    assert_eq(scene.nodes[2].bounds.width, 28.0)?
+    assert_eq(scene.nodes[2].bounds.height, 14.0)?
+    scene.resize(100.0, 180.0)
+    assert_eq(scene.nodes[1].bounds.height, 50.0)?
+    assert_eq(scene.nodes[2].bounds.y, 54.0)?
+}

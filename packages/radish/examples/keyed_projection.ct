@@ -1,0 +1,136 @@
+// Both views materialize only one 64-key page of a million-record catalog.
+use radish
+use radish.{Align, App, DataTable, Element, KeyProjection, ProjectionOrder, TableColumn, TableEvent, TableRow}
+
+const TOTAL: usize = 1000000
+
+enum Message : Clone {
+    Choose(u64),
+    Table(TableEvent),
+    ToggleOrder,
+    NextPage,
+    FirstPage,
+}
+
+struct Demo {
+    projection: KeyProjection,
+    order: ProjectionOrder,
+    start: usize,
+    count: usize,
+    selected: Option<u64>,
+    table: DataTable,
+}
+
+fn empty_table(): DataTable {
+    DataTable.new(List.from([TableColumn.new("Stable key", 110.0), TableColumn.new("Record", 148.0)]), 320.0)
+}
+
+Demo {
+    fn load_page(&mut self, slot: usize) {
+        let request = self.projection.request(slot).unwrap()
+        let mut keys = List<u64>.new()
+        for i in 0..request.count {
+            let at = request.start + i
+            let key = if request.order == ProjectionOrder.Descending { TOTAL - 1 - at } else { at }
+            keys.push(key as u64)
+        }
+        let _ = self.projection.publish(request, keys)
+        self.start = request.start
+        self.count = request.count
+        let mut table = empty_table()
+        for at in self.start..self.start + self.count {
+            let id = self.projection.key_at(at).unwrap()
+            let key = id.to_string()
+            let label = format("Record {id}")
+            let _ = table.push(TableRow.new(key.as_str(), [key.as_str(), label.as_str()]))
+        }
+        self.table = table
+    }
+
+    fn reorder(&mut self) {
+        self.order = if self.order == ProjectionOrder.Descending {
+            ProjectionOrder.Ascending
+        } else {
+            ProjectionOrder.Descending
+        }
+        self.projection.reset(TOTAL, self.order)
+        self.load_page(self.start)
+    }
+
+    fn update_table(&mut self, event: TableEvent) {
+        if let TableEvent.Sort(_) = event {
+            self.reorder()
+            return
+        }
+        let _ = self.table.update(event)
+        if let Option.Some(row) = self.table.selected() {
+            for at in self.start..self.start + self.count {
+                let key = self.projection.key_at(at).unwrap()
+                if row.key.as_str() == key.to_string().as_str() {
+                    self.selected = Option.Some(key)
+                    break
+                }
+            }
+        }
+    }
+}
+
+Demo : App<Message> {
+    fn view(&self): Element<Message> {
+        let mut list = List<Element<Message>>.new()
+        for at in self.start..self.start + self.count {
+            let key = self.projection.key_at(at).unwrap()
+            list.push(
+                radish
+                    .button(format("Record {key}").as_str())
+                    .on_press(Message.Choose(key))
+                    .key(key.to_string().as_str()),
+            )
+        }
+        let id = self.selected.map(|key| key.to_string()).unwrap_or("none".to_string())
+        let banner = format(
+            "Loaded slots {}–{} of {TOTAL}; selected key: {id}",
+            self.start,
+            self.start + self.count - 1,
+        )
+        radish.column([
+                radish.text<Message>(banner.as_str()),
+                radish.row([
+                        radish.button("Reverse order").on_press(Message.ToggleOrder),
+                        radish.button("First page").on_press(Message.FirstPage),
+                        radish.button("Next page").on_press(Message.NextPage),
+                    ]).spacing(8.0),
+                radish.row([
+                        radish.scroll(radish.column_of(list)).width(220.0).height(320.0),
+                        self.table.view(Message.Table),
+                    ]).spacing(12.0),
+            ]).padding(10.0).spacing(10.0).align_children(Align.Start)
+    }
+
+    fn update(&mut self, message: Message) {
+        match message {
+            Message.Choose(id) => self.selected = Option.Some(id),
+            Message.Table(event) => self.update_table(event),
+            Message.ToggleOrder => self.reorder(),
+            Message.FirstPage => self.load_page(0),
+            Message.NextPage => {
+                let next = self.start + self.count
+                self.load_page(if next >= TOTAL { 0 } else { next })
+            }
+        }
+    }
+}
+
+fn main(): Result<()> {
+    let order = ProjectionOrder.Ascending
+    let mut demo = Demo {
+        projection: KeyProjection.new(TOTAL, order),
+        order,
+        start: 0,
+        count: 0,
+        selected: Option.None,
+        table: empty_table(),
+    }
+    demo.load_page(0)
+    radish.run<Demo, Message>(demo, "Radish keyed projection")
+}

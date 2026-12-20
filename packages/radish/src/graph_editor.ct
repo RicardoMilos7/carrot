@@ -1,0 +1,219 @@
+//! Typed, app-owned node graph. Connections describe data; nothing executes them.
+priv use scene_2d.SceneViewport
+priv use tree.Rect
+
+enum GraphDirection : Copy, Clone, Eq, Debug {
+    Input,
+    Output,
+}
+
+struct GraphNode : Clone {
+    id: u64,
+    label: String,
+    bounds: Rect,
+}
+
+struct GraphPort : Clone {
+    id: u64,
+    node: u64,
+    label: String,
+    protocol: String,
+    direction: GraphDirection,
+    x: f64,
+    y: f64,
+}
+
+struct GraphEdge : Copy, Clone, Eq, Debug {
+    id: u64,
+    output: u64,
+    input: u64,
+}
+
+error enum GraphError : Copy, Clone, Eq, Debug {
+    TooLarge "graph document is full",
+    Duplicate "graph IDs and connection pairs must be unique",
+    MissingNode "port refers to an unknown node",
+    MissingPort "connection refers to an unknown port",
+    InvalidGeometry "graph coordinates must be finite and bounded",
+    InvalidConnection "connection must run from an output to a matching input",
+}
+
+struct GraphDocument : Clone {
+    priv nodes: List<GraphNode>,
+    priv ports: List<GraphPort>,
+    priv edges: List<GraphEdge>,
+    priv node_ids: Map<u64, usize>,
+    priv port_ids: Map<u64, usize>,
+    priv edge_ids: Map<u64, bool>,
+}
+
+priv fn finite_coordinate(value: f64): bool {
+    value.abs() <= 1000000000.0
+}
+
+GraphDocument {
+    fn new(): GraphDocument {
+        GraphDocument {
+            nodes: List<GraphNode>.new(),
+            ports: List<GraphPort>.new(),
+            edges: List<GraphEdge>.new(),
+            node_ids: Map<u64, usize>.new(),
+            port_ids: Map<u64, usize>.new(),
+            edge_ids: Map<u64, bool>.new(),
+        }
+    }
+
+    fn nodes(&self): &List<GraphNode> {
+        &self.nodes
+    }
+
+    /// Source-order typed ports are also suitable for a separate, linear accessible view.
+    fn ports(&self): &List<GraphPort> {
+        &self.ports
+    }
+
+    fn edges(&self): &List<GraphEdge> {
+        &self.edges
+    }
+
+    fn add_node(&mut self, node: GraphNode): Result<(), GraphError> {
+        if self.nodes.len() >= 4096 {
+            return Result.Err(GraphError.TooLarge)
+        }
+        if self.node_ids.contains_key(&node.id) {
+            return Result.Err(GraphError.Duplicate)
+        }
+        let bounds = node.bounds
+        if !finite_coordinate(bounds.x)
+            || !finite_coordinate(bounds.y)
+            || !(bounds.width > 0.0 && bounds.width <= 1000000000.0)
+            || !(bounds.height > 0.0 && bounds.height <= 1000000000.0) {
+            return Result.Err(GraphError.InvalidGeometry)
+        }
+        self.node_ids.insert(node.id, self.nodes.len())
+        self.nodes.push(node)
+        Result.Ok(())
+    }
+
+    fn add_port(&mut self, port: GraphPort): Result<(), GraphError> {
+        if self.ports.len() >= 8192 {
+            return Result.Err(GraphError.TooLarge)
+        }
+        if !self.node_ids.contains_key(&port.node) {
+            return Result.Err(GraphError.MissingNode)
+        }
+        if self.port_ids.contains_key(&port.id) {
+            return Result.Err(GraphError.Duplicate)
+        }
+        if !finite_coordinate(port.x) || !finite_coordinate(port.y) {
+            return Result.Err(GraphError.InvalidGeometry)
+        }
+        self.port_ids.insert(port.id, self.ports.len())
+        self.ports.push(port)
+        Result.Ok(())
+    }
+
+    fn connect(&mut self, edge: GraphEdge): Result<(), GraphError> {
+        if self.edges.len() >= 16384 {
+            return Result.Err(GraphError.TooLarge)
+        }
+        let from = self.port_ids.get(&edge.output) orelse return Result.Err(GraphError.MissingPort)
+        let to = self.port_ids.get(&edge.input) orelse return Result.Err(GraphError.MissingPort)
+        let output = &self.ports[*from]
+        let input = &self.ports[*to]
+        if output.direction != GraphDirection.Output
+            || input.direction != GraphDirection.Input
+            || output.protocol.is_empty()
+            || output.protocol != input.protocol {
+            return Result.Err(GraphError.InvalidConnection)
+        }
+        if self.edge_ids.contains_key(&edge.id)
+            || self.edges.iter().any(|e| e.output == edge.output && e.input == edge.input) {
+            return Result.Err(GraphError.Duplicate)
+        }
+        self.edge_ids.insert(edge.id, true)
+        self.edges.push(edge)
+        Result.Ok(())
+    }
+
+    fn disconnect(&mut self, id: u64): bool {
+        for i in 0..self.edges.len() {
+            if self.edges[i].id == id {
+                let _ = self.edges.remove(i)
+                let _ = self.edge_ids.remove(&id)
+                return true
+            }
+        }
+        false
+    }
+
+    /// Endpoints as logical screen coordinates; callers may render the
+    /// straight segment or provide their own connection style.
+    fn segment(&self, edge: GraphEdge, view: SceneViewport): Option<(f64, f64, f64, f64)> {
+        let from = self.port_ids.get(&edge.output) orelse return Option.None
+        let to = self.port_ids.get(&edge.input) orelse return Option.None
+        let output = &self.ports[*from]
+        let input = &self.ports[*to]
+        let (x1, y1) = view.to_screen(output.x, output.y)
+        let (x2, y2) = view.to_screen(input.x, input.y)
+        Option.Some((x1, y1, x2, y2))
+    }
+
+    /// Pick the nearest straight segment within a screen-space tolerance.
+    /// Later edges win exact ties, matching paint order.
+    fn hit_edge(&self, view: SceneViewport, x: f64, y: f64, padding: f64): Option<u64> {
+        if !view.contains_screen(x, y) || !(padding >= 0.0 && padding <= 512.0) {
+            return Option.None
+        }
+        let mut nearest = padding * padding
+        let mut hit: Option<u64> = Option.None
+        for edge in self.edges.iter() {
+            if let Option.Some((x1, y1, x2, y2)) = self.segment(edge, view) {
+                let dx = x2 - x1
+                let dy = y2 - y1
+                let length = dx * dx + dy * dy
+                let t = if length <= 0.0 { 0.0 } else { (((x - x1) * dx + (y - y1) * dy) / length).clamp(0.0, 1.0) }
+                let ex = x - (x1 + dx * t)
+                let ey = y - (y1 + dy * t)
+                let distance = ex * ex + ey * ey
+                if distance <= nearest {
+                    nearest = distance
+                    hit = Option.Some(edge.id)
+                }
+            }
+        }
+        hit
+    }
+}
+
+test "typed graph connections reject bad directions and hit-test in zoomed coordinates" {
+    let mut graph = GraphDocument.new()
+    graph.add_node(GraphNode { id: 1, label: "Source".to_string(), bounds: Rect.new(0.0, 0.0, 20.0, 20.0) }).unwrap()
+    graph.add_node(GraphNode { id: 2, label: "Sink".to_string(), bounds: Rect.new(80.0, 0.0, 20.0, 20.0) }).unwrap()
+    graph.add_port(GraphPort {
+            id: 11,
+            node: 1,
+            label: "Out".to_string(),
+            protocol: "data".to_string(),
+            direction: GraphDirection.Output,
+            x: 20.0,
+            y: 10.0,
+        }).unwrap()
+    graph.add_port(GraphPort {
+            id: 22,
+            node: 2,
+            label: "In".to_string(),
+            protocol: "data".to_string(),
+            direction: GraphDirection.Input,
+            x: 80.0,
+            y: 10.0,
+        }).unwrap()
+    assert(graph.connect(GraphEdge { id: 3, output: 22, input: 11 }).is_err())?
+    graph.connect(GraphEdge { id: 3, output: 11, input: 22 }).unwrap()
+    assert(graph.connect(GraphEdge { id: 4, output: 11, input: 22 }).is_err())?
+    let view = SceneViewport.new(Rect.new(20.0, 10.0, 200.0, 80.0), 0.0, 0.0, 2.0).unwrap()
+    assert_eq(graph.hit_edge(view, 100.0, 33.0, 4.0), Option.Some(3))?
+    assert(graph.hit_edge(view, 100.0, 36.0, 4.0).is_none())?
+    assert(graph.disconnect(3))?
+    assert(graph.hit_edge(view, 100.0, 33.0, 4.0).is_none())?
+}

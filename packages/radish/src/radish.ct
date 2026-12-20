@@ -99,6 +99,7 @@ use events.{Input, Key, Modifiers, Pointer}
 use frame_gif.FrameGifError
 use frame_recording.{FrameRecordError, FrameRecorder, RecordedFrame, RecordedFrames}
 use gradient_editor.{ColorStop, GradientEditor, GradientError, GradientEvent}
+use graph_editor.{GraphDirection, GraphDocument, GraphEdge, GraphError, GraphNode, GraphPort}
 use history.{History, HistoryGroup}
 use host_lifecycle.{HostLifecycleEvent, HostLifecycleState, HostLifecycleSubscription}
 use inspect_dev.Inspector
@@ -107,7 +108,9 @@ use inspect_overlay.{InspectedNode, inspect_at}
 use inspect_stats.{FrameSample, FrameStats}
 use inspect_theme.{ThemeFile, ThemeFileError, parse_theme}
 use keep_awake.{KeepAwakeError, KeepAwakeLease, KeepAwakeProvider, KeepAwakePurpose, KeepAwakeScope}
+use key_projection.{KeyProjection, ProjectionOrder, ProjectionRequest}
 use keymap.{KeyChord, KeyRecorder, KeyStroke, Keymap, KeymapError, KeymapEvent}
+use layered_graph.{LayeredEdge, LayeredLayoutError, LayeredNode, LayeredPosition, layout_layers}
 use layout_spacing.Insets
 use markdown_view.{MarkdownDocument, MarkdownError, MarkdownLayout, MarkdownLink}
 use menu_mark.{MenuMark, MenuMarks}
@@ -208,6 +211,7 @@ use render_text.{BaselinePositioning, TextAtlas, TextPositioning}
 use replay.{FakeReplies, Replay, ReplayCapture, ReplayError, ReplayRun, ReplayStep}
 use retained.{Change, Node, Phase, Tree}
 use rich_clipboard.{ClipboardFlavor, RichClipboard, RichClipboardError}
+use scene_2d.{Scene2D, SceneError, SceneQuery, SceneShape, SceneViewport}
 use slider_range.{SliderRange, SliderRangeError}
 use spatial_focus.Direction
 use spin_box.{SpinBox, SpinError, SpinEvent}
@@ -278,3 +282,4 @@ use widgets.{
     tab,
     tabs,
 }
+use workspace_snapshot.{WorkspacePane, WorkspaceSnapshot, WorkspaceSnapshotError, WorkspaceWindow}

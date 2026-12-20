@@ -151,3 +151,17 @@ test "mapped adaptive views keep their branches and route messages" {
     let edit = tree.find_key("edit").unwrap()
     assert(tree.nodes[edit].element.message == Option.Some(String.from("edit 1")))?
 }
+
+test "adaptive grid spans choose breakpoints using the full assigned width" {
+    let mut tree = Tree<i32>.new(300.0, 180.0)
+    tree.rebuild(
+        grid(
+            [Track.Fraction(1.0), Track.Fraction(1.0)],
+            [card("span").grid_span(2, 1), card("ordinary")],
+        ),
+    )
+    assert_eq(label(&tree, "span").as_str(), "medium")?
+    assert_eq(label(&tree, "ordinary").as_str(), "compact")?
+    tree.resize(190.0, 180.0)
+    assert_eq(label(&tree, "span").as_str(), "compact")?
+}

@@ -1,0 +1,253 @@
+//! An app-owned, immutable rectangular scene and independent logical viewports.
+priv use render_list.DisplayList
+priv use tree.Rect
+
+priv const CELL: f64 = 128.0
+priv const DOMAIN: f64 = 1000000000.0
+priv const MAX_SHAPES: usize = 100000
+priv const MAX_BUCKETS: i64 = 4096
+priv const MAX_SHAPE_BUCKETS: i64 = 16
+
+/// Stable application identity, world-space box, and RGBA fill.
+struct SceneShape : Copy, Clone {
+    id: u64,
+    bounds: Rect,
+    color: u32,
+}
+
+error enum SceneError : Copy, Clone, Eq, Debug {
+    TooManyShapes "scene has more than 100,000 shapes",
+    DuplicateId "scene shape IDs must be unique",
+    InvalidBounds "scene shape must have positive finite bounds inside the scene domain",
+    InvalidViewport "scene viewport requires a valid screen rectangle, origin and zoom",
+}
+
+/// A world origin anchored to the viewport's top-left. Each view shares the
+/// same index but owns its transform independently.
+struct SceneViewport : Copy, Clone {
+    priv screen: Rect,
+    priv world_x: f64,
+    priv world_y: f64,
+    priv zoom: f64,
+}
+
+priv fn finite_bounds(rect: Rect): bool {
+    rect.x.abs() <= DOMAIN
+        && rect.y.abs() <= DOMAIN
+        && rect.width > 0.0
+        && rect.height > 0.0
+        && rect.width <= DOMAIN
+        && rect.height <= DOMAIN
+}
+
+SceneViewport {
+    fn contains_screen(self, x: f64, y: f64): bool {
+        self.screen.contains(x, y)
+    }
+
+    fn new(screen: Rect, world_x: f64, world_y: f64, zoom: f64): Result<SceneViewport, SceneError> {
+        if !finite_bounds(screen)
+            || !(world_x.abs() <= DOMAIN && world_y.abs() <= DOMAIN)
+            || !(zoom >= 0.000001 && zoom <= 1000000.0) {
+            return Result.Err(SceneError.InvalidViewport)
+        }
+        Result.Ok(SceneViewport { screen, world_x, world_y, zoom })
+    }
+
+    fn to_world(self, x: f64, y: f64): (f64, f64) {
+        (self.world_x + (x - self.screen.x) / self.zoom, self.world_y + (y - self.screen.y) / self.zoom)
+    }
+
+    fn to_screen(self, x: f64, y: f64): (f64, f64) {
+        (self.screen.x + (x - self.world_x) * self.zoom, self.screen.y + (y - self.world_y) * self.zoom)
+    }
+
+    fn visible_world(self): Rect {
+        Rect.new(self.world_x, self.world_y, self.screen.width / self.zoom, self.screen.height / self.zoom)
+    }
+}
+
+/// A visibility query in paint order, together with the number of unique
+/// shapes tested (useful for comparing indexed work against a scan).
+struct SceneQuery {
+    shapes: List<SceneShape>,
+    candidates: usize,
+}
+
+/// Bounded spatial index. Rebuild once after an app edits the model; views
+/// never own, update or dispatch the application's model.
+struct Scene2D {
+    priv shapes: List<SceneShape>,
+    priv buckets: Map<i64, List<usize>>,
+    priv oversized: List<usize>,
+}
+
+priv fn coordinate(value: f64): i64 {
+    (value / CELL).floor() as i64
+}
+
+priv fn bucket(x: i64, y: i64): i64 {
+    (y + 20000000) * 40000001 + (x + 20000000)
+}
+
+priv fn cell_rect(rect: Rect): (i64, i64, i64, i64) {
+    (coordinate(rect.x), coordinate(rect.y), coordinate(rect.x + rect.width), coordinate(rect.y + rect.height))
+}
+
+Scene2D {
+    fn new(shapes: List<SceneShape>): Result<Scene2D, SceneError> {
+        if shapes.len() > MAX_SHAPES {
+            return Result.Err(SceneError.TooManyShapes)
+        }
+        let mut ids = Set<u64>.new()
+        let mut index = Scene2D {
+            shapes,
+            buckets: Map<i64, List<usize>>.new(),
+            oversized: List<usize>.new(),
+        }
+        for i in 0..index.shapes.len() {
+            let item = index.shapes[i]
+            if ids.contains(&item.id) {
+                return Result.Err(SceneError.DuplicateId)
+            }
+            ids.insert(item.id)
+            if !finite_bounds(item.bounds) {
+                return Result.Err(SceneError.InvalidBounds)
+            }
+            let (left, top, right, bottom) = cell_rect(item.bounds)
+            if (right - left + 1) * (bottom - top + 1) > MAX_SHAPE_BUCKETS {
+                index.oversized.push(i)
+            } else {
+                for y in top..bottom + 1 {
+                    for x in left..right + 1 {
+                        let key = bucket(x, y)
+                        if !index.buckets.contains_key(&key) {
+                            index.buckets.insert(key, List<usize>.new())
+                        }
+                        index.buckets.get_mut(&key).unwrap().push(i)
+                    }
+                }
+            }
+        }
+        Result.Ok(index)
+    }
+
+    priv fn candidate_indices(&self, world: Rect): List<usize> {
+        // Restrict the query grid to the range any shape can cover. Very large
+        // views scan once rather than iterating a vast mostly-empty grid.
+        let (left, top, right, bottom) = cell_rect(world)
+        if (right - left + 1) > MAX_BUCKETS
+            || (bottom - top + 1) > MAX_BUCKETS
+            || (right - left + 1) * (bottom - top + 1) > MAX_BUCKETS {
+            let mut all = List<usize>.with_capacity(self.shapes.len())
+            for i in 0..self.shapes.len() {
+                all.push(i)
+            }
+            return all
+        }
+        let mut indices = self.oversized.clone()
+        let mut seen = Set<usize>.new()
+        for y in top..bottom + 1 {
+            for x in left..right + 1 {
+                if let Option.Some(entries) = self.buckets.get(&bucket(x, y)) {
+                    for i in entries.iter() {
+                        if !seen.contains(&i) {
+                            seen.insert(i)
+                            indices.push(i)
+                        }
+                    }
+                }
+            }
+        }
+        indices.sort()
+        indices
+    }
+
+    fn visible(&self, view: SceneViewport): SceneQuery {
+        let world = view.visible_world()
+        let indices = self.candidate_indices(world)
+        let candidates = indices.len()
+        let mut shapes = List<SceneShape>.new()
+        for i in indices {
+            let shape = self.shapes[i]
+            let overlap = shape.bounds.intersection(world)
+            if overlap.width > 0.0 && overlap.height > 0.0 {
+                shapes.push(shape)
+            }
+        }
+        SceneQuery { shapes, candidates }
+    }
+
+    /// The topmost shape's ID, rejecting points outside the viewport.
+    fn hit(&self, view: SceneViewport, x: f64, y: f64): Option<u64> {
+        if !view.screen.contains(x, y) {
+            return Option.None
+        }
+        let (wx, wy) = view.to_world(x, y)
+        if wx < -DOMAIN || wx >= 2.0 * DOMAIN || wy < -DOMAIN || wy >= 2.0 * DOMAIN {
+            return Option.None
+        }
+        let mut top: Option<usize> = Option.None
+        if let Option.Some(entries) = self.buckets.get(&bucket(coordinate(wx), coordinate(wy))) {
+            for i in entries.iter() {
+                if self.shapes[i].bounds.contains(wx, wy) {
+                    top = Option.Some(i)
+                }
+            }
+        }
+        for i in self.oversized.iter() {
+            if (top.is_none() || top.unwrap() < i) && self.shapes[i].bounds.contains(wx, wy) {
+                top = Option.Some(i)
+            }
+        }
+        top.map(|i| self.shapes[i].id)
+    }
+
+    /// Append the clipped fills to a Radish custom canvas. Returns indexed
+    /// candidate count instead of hiding the cost of a view.
+    fn draw(&self, frame: &mut DisplayList, view: SceneViewport): usize {
+        let visible = self.visible(view)
+        for shape in visible.shapes.iter() {
+            let (x, y) = view.to_screen(shape.bounds.x, shape.bounds.y)
+            let clipped = Rect
+                .new(x, y, shape.bounds.width * view.zoom, shape.bounds.height * view.zoom)
+                .intersection(view.screen)
+            if clipped.width > 0.0 && clipped.height > 0.0 {
+                frame.rect(clipped.x, clipped.y, clipped.width, clipped.height, 0.0, shape.color)
+            }
+        }
+        visible.candidates
+    }
+}
+
+test "10,000 indexed scene shapes match a scan across independent viewports" {
+    let mut shapes = List<SceneShape>.new()
+    for i in 0..10000 {
+        shapes.push(SceneShape {
+            id: i as u64,
+            bounds: Rect.new(((i % 100) as f64) * 16.0, ((i / 100) as f64) * 16.0, 12.0, 12.0),
+            color: 0x29496fff,
+        })
+    }
+    let scene = Scene2D.new(shapes).unwrap()
+    let editor = SceneViewport.new(Rect.new(20.0, 30.0, 100.0, 100.0), 96.0, 192.0, 2.0).unwrap()
+    let minimap = SceneViewport.new(Rect.new(0.0, 0.0, 160.0, 160.0), 0.0, 0.0, 0.1).unwrap()
+    let (screen_x, screen_y) = editor.to_screen(100.0, 195.0)
+    assert_eq(editor.to_world(screen_x, screen_y), (100.0, 195.0))?
+    assert_eq(scene.hit(editor, screen_x, screen_y), Option.Some(1206))?
+    assert_eq(scene.visible(minimap).shapes.len(), 10000)?
+    let world = editor.visible_world()
+    let visible = scene.visible(editor)
+    let mut scanned = List<u64>.new()
+    for shape in scene.shapes.iter() {
+        let overlap = shape.bounds.intersection(world)
+        if overlap.width > 0.0 && overlap.height > 0.0 {
+            scanned.push(shape.id)
+        }
+    }
+    assert_eq(visible.shapes.len(), scanned.len())?
+    for i in 0..scanned.len() {
+        assert_eq(visible.shapes[i].id, scanned[i])?
+    }
+    assert(visible.candidates < 256)?
+}
