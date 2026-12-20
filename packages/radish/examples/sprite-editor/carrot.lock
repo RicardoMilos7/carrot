@@ -111,8 +111,8 @@ dependencies = []
 name = "radish"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:15265f5af86d3124e714974778053468b8fc9606d26ffc103efc8a634a7612b4"
-dependencies = ["audio", "collections", "datetime", "fonts", "gpu", "graphics", "images", "javascript", "json", "markdown", "tempfile", "toml", "unicode", "url", "window"]
+checksum = "sha256:5be621efe63ac00a60d0ebe9d67cb84bb31f3cf998a1259f37a00996c8b8ce88"
+dependencies = ["audio", "collections", "datetime", "fonts", "gpu", "graphics", "html", "images", "javascript", "json", "markdown", "tempfile", "toml", "unicode", "url", "window"]
 
 [[package]]
 name = "sprite_editor"
