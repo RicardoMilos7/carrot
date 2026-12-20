@@ -23,6 +23,30 @@ display-density changes must not allocate unbounded backing buffers. A
 zero-size or hidden view need not produce a frame. Animations and timers
 use elapsed time; the browser is permitted to throttle background frames.
 
+An app source may import `radish.radish_app` and annotate its initial model
+factory with `#[radish_app(model: Model, message: Msg)]`. Radish declares
+this ordinary Carrot annotation in the package. It accepts a model struct
+implementing `App<message>` and a message type implementing `Clone`,
+using the typed declaration fields from [RFL20](reflection.md#rfl20-annotation-fields-that-take-a-declaration-issue-1985).
+The factory is a safe, non-generic, zero-argument function returning the model.
+
+The `radish app` CLI, not the compiler, generates the entry point when building
+annotated standalone app sources. On `wasm32-browser` it generates the empty Wasm
+entry and the five existing host exports; the model factory runs on mount, not
+at loader startup. For native desktop it generates an entry using Radish’s
+standard single-window runner with an 800×600 logical window, the model type
+name as its title, and automatic rendering. Keep manual and generated entry
+points separate. Existing manual entries and custom hosts keep their behavior.
+The CLI does not support a WASI Radish runner.
+
+Optional `desktop: Desktop` and `browser: browser_options` arguments name
+a struct implementing `DesktopConfig<Model, Msg>` and a zero-argument
+function returning `BrowserOptions`, respectively. The generated wrapper
+reflects the annotation rather than parsing or recreating declaration names.
+The browser host reads the configuration export, if present,
+before mounting, accepts explicit host renderer overrides, and never
+treats a guest setting as a grant of browser capabilities.
+
 ## Rendering
 
 **RW3.** WebGPU is preferred when the browser can create and use a device

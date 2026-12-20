@@ -1,16 +1,15 @@
 //! Browser integration fixture driven by a real web page, not a mocked renderer.
 use radish.{
     App,
+    BrowserOptions,
+    DesktopConfig,
     Effect,
     Element,
-    browser_event,
-    browser_frame,
-    browser_resize,
-    browser_stop,
+    RunOptions,
     button,
     checkbox,
     column,
-    mount_browser,
+    radish_app,
     row,
     scroll,
     text,
@@ -84,37 +83,26 @@ Model : App<Message> {
     }
 }
 
-fn main() {}
-
-js fn radish_web_start(width: f64, height: f64, scale: f64, flags: i32): i32 {
-    mount_browser<Model, Message>(
-        Model {
-            count: 0,
-            checked: false,
-            name: String.new(),
-            submitted: 0,
-            last_submitted: String.new(),
-            timer_fired: false,
-        },
-        width,
-        height,
-        scale,
-        flags,
-    )
+fn configure_browser(): BrowserOptions {
+    BrowserOptions.new().size(400, 240)
 }
 
-js fn radish_web_resize(width: f64, height: f64, scale: f64): i32 {
-    browser_resize(width, height, scale)
+struct Desktop {}
+
+Desktop : DesktopConfig<Model, Message> {
+    fn options(): RunOptions<Model, Message> {
+        RunOptions<Model, Message>.new("Radish fixture").logical_size(400, 240)
+    }
 }
 
-js fn radish_web_frame(delta_ms: f64): i32 {
-    browser_frame(delta_ms)
-}
-
-js fn radish_web_event(kind: i32, x: f64, y: f64, a: i32, b: i32): i32 {
-    browser_event(kind, x, y, a, b)
-}
-
-js fn radish_web_stop(): i32 {
-    browser_stop()
+#[radish_app(model: Model, message: Message, desktop: Desktop, browser: configure_browser)]
+fn initial_model(): Model {
+    Model {
+        count: 0,
+        checked: false,
+        name: String.new(),
+        submitted: 0,
+        last_submitted: String.new(),
+        timer_fired: false,
+    }
 }

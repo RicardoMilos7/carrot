@@ -16,6 +16,80 @@ system, with no runtime to install.
 > doesn't establish that system clipboard, IME, native menus, or a screen reader
 > works on your desktop. Verify those on the platforms and scales you ship.
 
+## Start an app
+
+A single model factory can start the app on desktop and in the
+[browser](../browser/). Set each target’s options in Carrot; neither target
+needs a handwritten entry point.
+
+```carrot no-run radish-app
+use radish.{App, BrowserOptions, BrowserRenderMode, DesktopConfig, Element, RenderMode, RunOptions, button, radish_app}
+
+struct Counter { count: i32 }
+
+enum Msg : Clone { Increment, }
+
+Counter : App<Msg> {
+    fn view(&self): Element<Msg> {
+        button("Count: {self.count}").on_press(Msg.Increment)
+    }
+
+    fn update(&mut self, msg: Msg) {
+        match msg { Msg.Increment => self.count += 1 }
+    }
+}
+
+struct Desktop {}
+
+Desktop : DesktopConfig<Counter, Msg> {
+    fn options(): RunOptions<Counter, Msg> {
+        RunOptions<Counter, Msg>.new("My Counter")
+            .logical_size(400, 240)
+            .render_mode(RenderMode.Gpu)
+    }
+}
+
+fn browser_options(): BrowserOptions {
+    BrowserOptions.new()
+        .size(400, 240)
+        .renderer(BrowserRenderMode.Canvas2d)
+}
+
+#[radish_app(model: Counter, message: Msg, desktop: Desktop, browser: browser_options)]
+fn new_counter(): Counter {
+    Counter { count: 0 }
+}
+```
+
+Save it as `counter.ct`. Install the Radish CLI with
+`carrot install packages/radish-cli` from a Carrot checkout, then run:
+
+```sh
+radish app counter.ct counter --target native
+./counter
+radish app counter.ct dist/counter.wasm --target wasm32-browser
+```
+
+On Windows, use `counter.exe` as the native output. The browser build needs
+a [browser host](../browser/). Radish declares the annotation with Carrot's
+`annotation` keyword. It records metadata; the Radish CLI generates the
+executable entry point before calling Carrot. Plain `carrot build` does
+not generate it. This desktop example requires a GPU; change
+`RenderMode.Gpu` to `RenderMode.Auto` for fallback. The browser build uses
+Canvas 2D and a default 400×240 CSS-pixel viewport, unless its host overrides
+those defaults. Each target calls only its own config factory.
+
+Pass declarations directly: `Counter` must implement `App<Msg>`, and
+`Msg` must implement `Clone`. Desktop options come from a
+`DesktopConfig<Counter, Msg>` provider, which keeps the full typed
+`RunOptions` API. Browser options come from a zero-argument function
+returning `BrowserOptions`. No names are passed as strings.
+
+The model factory name is up to you, except `main`. Omit either config argument
+for default settings on that target, or use
+`#[radish_app(model: Counter, message: Msg)]` for defaults on both. Use a manual entry
+point only if you need to own the event loop.
+
 ## Choose a backend
 
 The window-opening snippet below is compiled but not executed by the offline
