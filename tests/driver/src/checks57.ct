@@ -114,6 +114,7 @@ fn settings57(): List<String> {
         "features".to_string(),
         "noDefaultFeatures".to_string(),
         "allFeatures".to_string(),
+        "target".to_string(),
     ])
 }
 

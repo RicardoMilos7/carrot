@@ -1049,6 +1049,10 @@ mod tests {
         fs::write(json.join("src").join("json.ct"), "use text.f\n\nfn f() {}\n").unwrap();
         let app = s.package("app", "[package]\nname = \"app\"\n");
         fs::write(app.join("src").join("app.ct"), "use json.f\n\nfn main() {}\n").unwrap();
+        // Populate the entire directory before the first cached enumeration; filesystem mtimes can be coarse.
+        for name in ["browser", "javascript", "python"] {
+            s.package(&format!("official/{name}"), &format!("[package]\nname = \"{name}\"\n"));
+        }
         // SAFETY: this is the only test of this crate that sets the variable, and it sets it once.
         unsafe { std::env::set_var(package::PACKAGES_ENV, s.0.join("official")) };
 
@@ -1081,9 +1085,6 @@ mod tests {
 
         // A foreign manifest pins the adapter graph even if its binding cache doesn't yet exist. Its potential
         // graph includes adapters for both native and browser targets, not just for the host of this command.
-        for name in ["browser", "javascript", "python"] {
-            s.package(&format!("official/{name}"), &format!("[package]\nname = \"{name}\"\n"));
-        }
         let foreign = s.package("foreign", "[package]\nname = \"foreign_app\"\n");
         let text = "[package]\nname = \"foreign_app\"\n[foreign.npm]\nkit = \"1\"\n[foreign.pypi]\nwidgets = \"1\"\n";
         let native_lock = foreign.join("carrot.lock");

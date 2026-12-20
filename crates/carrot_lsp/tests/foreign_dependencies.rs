@@ -192,8 +192,14 @@ fn an_offline_cache_can_be_published_invalidated_and_restored_while_editing() {
     fs::write(&lock, "version two\n").unwrap();
     watched(&mut client, &lock);
     assert!(client.call("textDocument/definition", position.clone()).is_null());
-    let diagnostics = client.diagnostics(&manifest, |p| !p.get("diagnostics").as_array().is_empty());
-    assert!(diagnostics[0].get("message").as_str().unwrap().contains("stale"));
+    // An earlier "not prepared" publication can still be queued while the editor is refreshing.
+    let diagnostics = client.diagnostics(&manifest, |p| {
+        p.get("diagnostics").as_array().iter().any(|d| {
+            d.get("code").as_str() == Some("foreign-cache")
+                && d.get("message").as_str().is_some_and(|message| message.contains("stale"))
+        })
+    });
+    assert_eq!(diagnostics.len(), 1);
 
     project.publish(Target::host().triple(), BINDING);
     watched(&mut client, &index);

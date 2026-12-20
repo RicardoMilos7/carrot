@@ -1,6 +1,5 @@
 // A user-triggered, asynchronous browser clipboard write with success/failure messages.
 use javascript.{BrowserPending, request_browser_text}
-
 use radish.{
     App,
     Effect,
