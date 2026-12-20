@@ -1,0 +1,56 @@
+// The one error type of the key-value store (spec/kv.md, KV9).
+
+use std.io.IoError
+
+/// The error reported by the database and its transactions.
+///
+/// ```carrot
+/// use kv.{KvError, KvErrorKind}
+/// let err = KvError.Corrupt("bad header".to_string())
+/// assert_eq(err.kind(), KvErrorKind.Corrupt)
+/// ```
+error enum KvError : Clone, Eq, Debug {
+    /// A file operation or advisory lock failed.
+    Io(IoError) from "{0}",
+    /// The database file's header, checksum, or page structure is not valid.
+    Corrupt(String) "corrupt key-value store: {0}",
+    /// A typed table value could not be encoded or decoded.
+    Encoding(String) "cannot encode key-value table value: {0}",
+}
+
+/// The portable category of a `KvError`.
+///
+/// ```carrot
+/// use kv.{KvError, KvErrorKind}
+/// assert_eq(KvError.Corrupt("x".to_string()).kind(), KvErrorKind.Corrupt)
+/// ```
+enum KvErrorKind : Copy, Clone, Eq, Debug {
+    Io,
+    Corrupt,
+    Encoding,
+}
+
+KvError {
+    /// The category of the failure: an I/O error, a corrupt file, or a table value that did not encode or decode.
+    ///
+    /// ```carrot
+    /// use kv.{KvError, KvErrorKind}
+    /// let err = KvError.Corrupt("bad header".to_string())
+    /// assert_eq(err.kind(), KvErrorKind.Corrupt)
+    /// ```
+    fn kind(&self): KvErrorKind {
+        match *self {
+            KvError.Io(_) => KvErrorKind.Io,
+            KvError.Corrupt(_) => KvErrorKind.Corrupt,
+            KvError.Encoding(_) => KvErrorKind.Encoding,
+        }
+    }
+}
+
+priv fn corrupt(detail: str): KvError {
+    KvError.Corrupt(detail.to_string())
+}
+
+priv fn encoding(detail: str): KvError {
+    KvError.Encoding(detail.to_string())
+}

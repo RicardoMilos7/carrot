@@ -1,0 +1,1643 @@
+//! Fluent (FTL) message subset parser, evaluator, and compile-time argument checker.
+
+use datetime.{Date, DateTime, Time}
+
+use data.LocaleData
+use date.{DateFormat, DateStyle}
+use errors.I18nError
+use locale.Locale
+use number.NumberFormat
+use plural.{PluralCategory, PluralOperands, PluralRules, PluralType}
+
+/// A typed value passed as a message argument.
+enum Value : Clone, Debug {
+    Str(String),
+    Int(i64),
+    Float(f64),
+    Date(Date),
+    Time(Time),
+    DateTime(DateTime),
+    Currency { amount: f64, code: String },
+    Percent(f64),
+}
+
+Value {
+    /// Creates a string message argument.
+    fn from_str(s: str): Value {
+        Value.Str(s.to_string())
+    }
+
+    /// Creates an integer message argument.
+    fn from_i64(n: i64): Value {
+        Value.Int(n)
+    }
+
+    /// Creates a floating-point message argument.
+    fn from_f64(n: f64): Value {
+        Value.Float(n)
+    }
+
+    /// Creates a currency message argument.
+    fn from_currency(amount: f64, code: str): Value {
+        Value.Currency { amount, code: code.to_string() }
+    }
+
+    /// Creates a percentage ratio message argument (`0.25` -> `25%`).
+    fn from_percent(ratio: f64): Value {
+        Value.Percent(ratio)
+    }
+
+    /// Creates a `datetime.Date` message argument.
+    fn from_date(date: Date): Value {
+        Value.Date(date)
+    }
+
+    /// Creates a `datetime.Time` message argument.
+    fn from_time(time: Time): Value {
+        Value.Time(time)
+    }
+
+    /// Creates a `datetime.DateTime` message argument.
+    fn from_datetime(dt: DateTime): Value {
+        Value.DateTime(dt)
+    }
+}
+
+/// Named argument bag supplied when formatting a Fluent message.
+///
+/// ```
+/// use i18n.Args
+/// let args = Args.new().set_str("name", "Ada").set_i64("count", 3)
+/// assert(args.contains("name"))
+/// ```
+struct Args : Clone, Debug {
+    priv entries: Map<String, Value>,
+}
+
+Args {
+    /// Creates an empty argument set.
+    fn new(): Args {
+        Args { entries: Map<String, Value>.new() }
+    }
+
+    /// Inserts or replaces a named argument and returns `self` for chaining.
+    fn set(self, name: str, value: Value): Args {
+        let mut me = self
+        me.entries.insert(name.to_string(), value)
+        me
+    }
+
+    /// Sets a string argument.
+    fn set_str(self, name: str, value: str): Args {
+        self.set(name, Value.Str(value.to_string()))
+    }
+
+    /// Sets an integer argument.
+    fn set_i64(self, name: str, value: i64): Args {
+        self.set(name, Value.Int(value))
+    }
+
+    /// Sets a float argument.
+    fn set_f64(self, name: str, value: f64): Args {
+        self.set(name, Value.Float(value))
+    }
+
+    /// Sets a currency argument.
+    fn set_currency(self, name: str, amount: f64, code: str): Args {
+        self.set(name, Value.Currency { amount, code: code.to_string() })
+    }
+
+    /// Sets a percentage ratio argument.
+    fn set_percent(self, name: str, ratio: f64): Args {
+        self.set(name, Value.Percent(ratio))
+    }
+
+    /// Sets a `datetime.Date` argument.
+    fn set_date(self, name: str, date: Date): Args {
+        self.set(name, Value.Date(date))
+    }
+
+    /// Sets a `datetime.Time` argument.
+    fn set_time(self, name: str, time: Time): Args {
+        self.set(name, Value.Time(time))
+    }
+
+    /// Sets a `datetime.DateTime` argument.
+    fn set_datetime(self, name: str, dt: DateTime): Args {
+        self.set(name, Value.DateTime(dt))
+    }
+
+    /// Inserts or replaces an argument in place.
+    fn insert(&mut self, name: str, value: Value) {
+        self.entries.insert(name.to_string(), value)
+    }
+
+    /// Looks up a named argument.
+    fn get(&self, name: str): Option<&Value> {
+        let k = name.to_string()
+        self.entries.get(&k)
+    }
+
+    /// Returns `true` if `name` is present in this argument set.
+    fn contains(&self, name: str): bool {
+        let k = name.to_string()
+        self.entries.contains_key(&k)
+    }
+
+    /// Returns the number of arguments.
+    fn len(&self): usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when there are no arguments.
+    fn is_empty(&self): bool {
+        self.entries.is_empty()
+    }
+}
+
+// --- Internal flat-indexed Fluent AST (no recursive Heap types) ---
+
+priv enum FtlExpr : Clone, Debug {
+    Text(String),
+    StringLit(String),
+    NumberLit(String),
+    VarRef(String),
+    MessageRef { id: String, attr: Option<String> },
+    TermRef { id: String, attr: Option<String> },
+    Select(usize),
+    Call(usize),
+}
+
+priv enum VariantKey : Clone, Debug {
+    Ident(String),
+    Number(String),
+}
+
+priv struct FtlVariant : Clone, Debug {
+    key: VariantKey,
+    is_default: bool,
+    pattern_idx: usize,
+}
+
+priv struct FtlSelect : Clone, Debug {
+    selector: FtlExpr,
+    variants: List<FtlVariant>,
+    default_idx: usize,
+}
+
+priv struct FtlNamedArg : Clone, Debug {
+    name: String,
+    value: FtlExpr,
+}
+
+priv struct FtlCall : Clone, Debug {
+    func: String,
+    positional: List<FtlExpr>,
+    named: List<FtlNamedArg>,
+}
+
+priv struct FtlAttr : Clone, Debug {
+    name: String,
+    pattern_idx: usize,
+}
+
+priv struct FtlEntry : Clone, Debug {
+    id: String,
+    pattern_idx: Option<usize>,
+    attrs: List<FtlAttr>,
+}
+
+priv struct FtlDoc : Clone, Debug {
+    entries: Map<String, FtlEntry>,
+    entry_order: List<String>,
+    terms: Map<String, FtlEntry>,
+    patterns: List<List<FtlExpr>>,
+    selects: List<FtlSelect>,
+    calls: List<FtlCall>,
+}
+
+FtlDoc {
+    priv fn new(): FtlDoc {
+        FtlDoc {
+            entries: Map<String, FtlEntry>.new(),
+            entry_order: List<String>.new(),
+            terms: Map<String, FtlEntry>.new(),
+            patterns: List<List<FtlExpr>>.new(),
+            selects: List<FtlSelect>.new(),
+            calls: List<FtlCall>.new(),
+        }
+    }
+
+    priv fn merge(&mut self, other: FtlDoc) {
+        let pat_off = self.patterns.len()
+        let sel_off = self.selects.len()
+        let call_off = self.calls.len()
+
+        for pat in other.patterns.iter() {
+            let mut shifted = List<FtlExpr>.new()
+            for el in pat.iter() {
+                shifted.push(shift_expr(&el, sel_off, call_off))
+            }
+            self.patterns.push(shifted)
+        }
+        for sel in other.selects.iter() {
+            let mut variants = List<FtlVariant>.new()
+            for v in sel.variants.iter() {
+                variants.push(
+                    FtlVariant {
+                        key: v.key.clone(),
+                        is_default: v.is_default,
+                        pattern_idx: v.pattern_idx + pat_off,
+                    },
+                )
+            }
+            self.selects.push(
+                FtlSelect {
+                    selector: shift_expr(&sel.selector, sel_off, call_off),
+                    variants,
+                    default_idx: sel.default_idx,
+                },
+            )
+        }
+        for call in other.calls.iter() {
+            let mut positional = List<FtlExpr>.new()
+            for p in call.positional.iter() {
+                positional.push(shift_expr(&p, sel_off, call_off))
+            }
+            let mut named = List<FtlNamedArg>.new()
+            for n in call.named.iter() {
+                named.push(FtlNamedArg { name: n.name.clone(), value: shift_expr(&n.value, sel_off, call_off) })
+            }
+            self.calls.push(FtlCall { func: call.func.clone(), positional, named })
+        }
+
+        for id in other.entry_order.iter() {
+            if let Option.Some(e) = other.entries.get(&id) {
+                let mut attrs = List<FtlAttr>.new()
+                for a in e.attrs.iter() {
+                    attrs.push(FtlAttr { name: a.name.clone(), pattern_idx: a.pattern_idx + pat_off })
+                }
+                let entry = FtlEntry {
+                    id: e.id.clone(),
+                    pattern_idx: e.pattern_idx.map(|idx| idx + pat_off),
+                    attrs,
+                }
+                if !self.entries.contains_key(&id) {
+                    self.entry_order.push(id.clone())
+                }
+                self.entries.insert(id.clone(), entry)
+            }
+        }
+        for (tid, t) in other.terms.iter() {
+            let mut attrs = List<FtlAttr>.new()
+            for a in t.attrs.iter() {
+                attrs.push(FtlAttr { name: a.name.clone(), pattern_idx: a.pattern_idx + pat_off })
+            }
+            let entry = FtlEntry {
+                id: t.id.clone(),
+                pattern_idx: t.pattern_idx.map(|idx| idx + pat_off),
+                attrs,
+            }
+            self.terms.insert((*tid).clone(), entry)
+        }
+    }
+}
+
+priv fn shift_expr(e: &FtlExpr, sel_off: usize, call_off: usize): FtlExpr {
+    match (*e).clone() {
+        FtlExpr.Select(i) => FtlExpr.Select(i + sel_off),
+        FtlExpr.Call(i) => FtlExpr.Call(i + call_off),
+        other => other,
+    }
+}
+
+// --- Parser ---
+
+priv fn is_id_start(b: u8): bool {
+    (b >= ('a' as u8) && b <= ('z' as u8)) || (b >= ('A' as u8) && b <= ('Z' as u8))
+}
+
+priv fn is_id_cont(b: u8): bool {
+    is_id_start(b) || (b >= ('0' as u8) && b <= ('9' as u8)) || b == ('-' as u8) || b == ('_' as u8)
+}
+
+priv fn is_digit(b: u8): bool {
+    b >= ('0' as u8) && b <= ('9' as u8)
+}
+
+priv struct Parser {
+    src: String,
+    pos: usize,
+    line: usize,
+    col: usize,
+    doc: FtlDoc,
+}
+
+Parser {
+    priv fn new(source: str): Parser {
+        Parser {
+            src: source.to_string(),
+            pos: 0,
+            line: 1,
+            col: 1,
+            doc: FtlDoc.new(),
+        }
+    }
+
+    priv fn len(&self): usize {
+        self.src.len()
+    }
+
+    priv fn eof(&self): bool {
+        self.pos >= self.src.len()
+    }
+
+    priv fn peek(&self): u8 {
+        self.src.as_bytes()[self.pos]
+    }
+
+    priv fn peek_at(&self, offset: usize): Option<u8> {
+        let bytes = self.src.as_bytes()
+        if self.pos + offset < bytes.len() {
+            Option.Some(bytes[self.pos + offset])
+        } else {
+            Option.None
+        }
+    }
+
+    priv fn advance(&mut self): u8 {
+        let b = self.src.as_bytes()[self.pos]
+        self.pos = self.pos + 1
+        if b == ('\n' as u8) {
+            self.line = self.line + 1
+            self.col = 1
+        } else {
+            self.col = self.col + 1
+        }
+        b
+    }
+
+    priv fn err(&self, detail: str): I18nError {
+        I18nError.InvalidMessage {
+            line: self.line,
+            column: self.col,
+            detail: detail.to_string(),
+        }
+    }
+
+    priv fn skip_inline_ws(&mut self) {
+        while !self.eof() {
+            let b = self.peek()
+            if b == (' ' as u8) || b == ('\t' as u8) {
+                let _ = self.advance()
+            } else {
+                break
+            }
+        }
+    }
+
+    priv fn skip_ws_and_newlines(&mut self) {
+        while !self.eof() {
+            let b = self.peek()
+            if b == (' ' as u8) || b == ('\t' as u8) || b == ('\n' as u8) || b == ('\r' as u8) {
+                let _ = self.advance()
+            } else {
+                break
+            }
+        }
+    }
+
+    priv fn skip_to_eol(&mut self) {
+        while !self.eof() && self.peek() != ('\n' as u8) {
+            let _ = self.advance()
+        }
+        if !self.eof() {
+            let _ = self.advance()
+        }
+    }
+
+    priv fn parse_ident(&mut self): Result<String, I18nError> {
+        if self.eof() || !is_id_start(self.peek()) {
+            return Result.Err(self.err("expected identifier"))
+        }
+        let start = self.pos
+        while !self.eof() && is_id_cont(self.peek()) {
+            let _ = self.advance()
+        }
+        Result.Ok(self.src[start..self.pos].to_string())
+    }
+
+    priv fn parse_number_lit(&mut self): Result<String, I18nError> {
+        let start = self.pos
+        if !self.eof() && self.peek() == ('-' as u8) {
+            let _ = self.advance()
+        }
+        let digits_start = self.pos
+        while !self.eof() && is_digit(self.peek()) {
+            let _ = self.advance()
+        }
+        if self.pos == digits_start {
+            return Result.Err(self.err("expected digits in number literal"))
+        }
+        if !self.eof() && self.peek() == ('.' as u8) {
+            let _ = self.advance()
+            let frac_start = self.pos
+            while !self.eof() && is_digit(self.peek()) {
+                let _ = self.advance()
+            }
+            if self.pos == frac_start {
+                return Result.Err(self.err("expected fractional digits in number literal"))
+            }
+        }
+        Result.Ok(self.src[start..self.pos].to_string())
+    }
+
+    priv fn parse_string_lit(&mut self): Result<String, I18nError> {
+        if self.eof() || self.peek() != ('"' as u8) {
+            return Result.Err(self.err("expected '\"'"))
+        }
+        let _ = self.advance()
+        let mut out = String.new()
+        while !self.eof() {
+            let b = self.peek()
+            if b == ('"' as u8) {
+                let _ = self.advance()
+                return Result.Ok(out)
+            }
+            if b == ('\n' as u8) {
+                return Result.Err(self.err("unterminated string literal"))
+            }
+            if b == ('\\' as u8) {
+                let _ = self.advance()
+                if self.eof() {
+                    return Result.Err(self.err("unterminated escape sequence"))
+                }
+                let esc = self.advance()
+                match esc as char {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'u' => {
+                        let mut code: u32 = 0
+                        let mut k: usize = 0
+                        while k < 4 {
+                            if self.eof() {
+                                return Result.Err(self.err("short \\uXXXX escape"))
+                            }
+                            let h = self.advance()
+                            let val: u32 = if h >= ('0' as u8) && h <= ('9' as u8) {
+                                (h - ('0' as u8)) as u32
+                            } else if h >= ('a' as u8) && h <= ('f' as u8) {
+                                (h - ('a' as u8) + 10) as u32
+                            } else if h >= ('A' as u8) && h <= ('F' as u8) {
+                                (h - ('A' as u8) + 10) as u32
+                            } else {
+                                return Result.Err(self.err("invalid hex digit in \\uXXXX escape"))
+                            }
+                            code = code * 16 + val
+                            k = k + 1
+                        }
+                        match code.to_char() {
+                            Option.Some(c) => out.push(c),
+                            Option.None => return Result.Err(self.err("invalid Unicode scalar in \\uXXXX escape")),
+                        }
+                    }
+                    _ => return Result.Err(self.err("unknown escape sequence in string literal")),
+                }
+            } else {
+                let start = self.pos
+                let _ = self.advance()
+                // Preserve UTF-8 multi-byte sequences.
+                while !self.eof() && self.peek() >= 0x80 && self.peek() < 0xC0 {
+                    let _ = self.advance()
+                }
+                out.push_str(self.src[start..self.pos])
+            }
+        }
+        Result.Err(self.err("unterminated string literal"))
+    }
+
+    priv fn parse_inline_expr(&mut self): Result<FtlExpr, I18nError> {
+        self.skip_ws_and_newlines()
+        if self.eof() {
+            return Result.Err(self.err("unexpected end of input in expression"))
+        }
+        let b = self.peek()
+        if b == ('$' as u8) {
+            let _ = self.advance()
+            let name = self.parse_ident()?
+            return Result.Ok(FtlExpr.VarRef(name))
+        }
+        if b == ('"' as u8) {
+            let s = self.parse_string_lit()?
+            return Result.Ok(FtlExpr.StringLit(s))
+        }
+        if b == ('-' as u8) {
+            if let Option.Some(next) = self.peek_at(1) {
+                if is_digit(next) {
+                    let n = self.parse_number_lit()?
+                    return Result.Ok(FtlExpr.NumberLit(n))
+                }
+            }
+            let _ = self.advance()
+            let id = self.parse_ident()?
+            let attr = if !self.eof() && self.peek() == ('.' as u8) {
+                let _ = self.advance()
+                Option.Some(self.parse_ident()?)
+            } else {
+                Option.None
+            }
+            return Result.Ok(FtlExpr.TermRef { id, attr })
+        }
+        if is_digit(b) {
+            let n = self.parse_number_lit()?
+            return Result.Ok(FtlExpr.NumberLit(n))
+        }
+        if is_id_start(b) {
+            let id = self.parse_ident()?
+            self.skip_inline_ws()
+            if !self.eof() && self.peek() == ('(' as u8) {
+                // Function call.
+                let _ = self.advance()
+                let mut positional = List<FtlExpr>.new()
+                let mut named = List<FtlNamedArg>.new()
+                loop {
+                    self.skip_ws_and_newlines()
+                    if self.eof() {
+                        return Result.Err(self.err("unterminated function call"))
+                    }
+                    if self.peek() == (')' as u8) {
+                        let _ = self.advance()
+                        break
+                    }
+                    // Check named argument `name: value`.
+                    let save_pos = self.pos
+                    let save_line = self.line
+                    let save_col = self.col
+                    let mut parsed_named = false
+                    if is_id_start(self.peek()) {
+                        let maybe_name = self.parse_ident()?
+                        self.skip_inline_ws()
+                        if !self.eof() && self.peek() == (':' as u8) {
+                            let _ = self.advance()
+                            let val = self.parse_inline_expr()?
+                            named.push(FtlNamedArg { name: maybe_name, value: val })
+                            parsed_named = true
+                        } else {
+                            self.pos = save_pos
+                            self.line = save_line
+                            self.col = save_col
+                        }
+                    }
+                    if !parsed_named {
+                        let arg = self.parse_inline_expr()?
+                        positional.push(arg)
+                    }
+                    self.skip_ws_and_newlines()
+                    if !self.eof() && self.peek() == (',' as u8) {
+                        let _ = self.advance()
+                    } else if !self.eof() && self.peek() == (')' as u8) {
+                        let _ = self.advance()
+                        break
+                    } else {
+                        return Result.Err(self.err("expected ',' or ')' in function call"))
+                    }
+                }
+                let idx = self.doc.calls.len()
+                self.doc.calls.push(FtlCall { func: id, positional, named })
+                return Result.Ok(FtlExpr.Call(idx))
+            }
+            let attr = if !self.eof() && self.peek() == ('.' as u8) {
+                let _ = self.advance()
+                Option.Some(self.parse_ident()?)
+            } else {
+                Option.None
+            }
+            return Result.Ok(FtlExpr.MessageRef { id, attr })
+        }
+        Result.Err(self.err("unexpected token in placeable expression"))
+    }
+
+    priv fn parse_variant_key(&mut self): Result<VariantKey, I18nError> {
+        self.skip_inline_ws()
+        if self.eof() {
+            return Result.Err(self.err("unexpected end of input in variant key"))
+        }
+        let b = self.peek()
+        if b == ('-' as u8) || is_digit(b) {
+            let num = self.parse_number_lit()?
+            Result.Ok(VariantKey.Number(num))
+        } else if is_id_start(b) {
+            let id = self.parse_ident()?
+            Result.Ok(VariantKey.Ident(id))
+        } else {
+            Result.Err(self.err("expected identifier or number as variant key"))
+        }
+    }
+
+    priv fn parse_placeable(&mut self): Result<FtlExpr, I18nError> {
+        // Consume '{'.
+        let _ = self.advance()
+        let expr = self.parse_inline_expr()?
+        self.skip_ws_and_newlines()
+        if !self.eof() && self.peek() == ('}' as u8) {
+            let _ = self.advance()
+            return Result.Ok(expr)
+        }
+        // Check select arrow `->`.
+        if self.peek() == ('-' as u8) && self.peek_at(1) == Option.Some('>' as u8) {
+            let _ = self.advance()
+            let _ = self.advance()
+            self.skip_inline_ws()
+            if !self.eof() && self.peek() == ('\r' as u8) {
+                let _ = self.advance()
+            }
+            if !self.eof() && self.peek() == ('\n' as u8) {
+                let _ = self.advance()
+            } else {
+                return Result.Err(self.err("expected newline after '->' in select expression"))
+            }
+            let mut variants = List<FtlVariant>.new()
+            let mut default_idx: Option<usize> = Option.None
+            loop {
+                self.skip_ws_and_newlines()
+                if self.eof() {
+                    return Result.Err(self.err("unterminated select expression"))
+                }
+                if self.peek() == ('}' as u8) {
+                    let _ = self.advance()
+                    break
+                }
+                let is_default = if self.peek() == ('*' as u8) {
+                    let _ = self.advance()
+                    true
+                } else {
+                    false
+                }
+                if self.eof() || self.peek() != ('[' as u8) {
+                    return Result.Err(self.err("expected '[' to start select variant"))
+                }
+                let _ = self.advance()
+                let key = self.parse_variant_key()?
+                self.skip_inline_ws()
+                if self.eof() || self.peek() != (']' as u8) {
+                    return Result.Err(self.err("expected ']' after variant key"))
+                }
+                let _ = self.advance()
+                if is_default {
+                    if default_idx.is_some() {
+                        return Result.Err(self.err("select expression has multiple default variants"))
+                    }
+                    default_idx = Option.Some(variants.len())
+                }
+                let pat = self.parse_pattern(true)?
+                let pat_idx = self.doc.patterns.len()
+                self.doc.patterns.push(pat)
+                variants.push(FtlVariant { key, is_default, pattern_idx: pat_idx })
+            }
+            if variants.is_empty() {
+                return Result.Err(self.err("select expression has no variants"))
+            }
+            let def = match default_idx {
+                Option.Some(i) => i,
+                Option.None => return Result.Err(self.err("select expression is missing a default '*[...]' variant")),
+            }
+            let sel_idx = self.doc.selects.len()
+            self.doc.selects.push(FtlSelect { selector: expr, variants, default_idx: def })
+            return Result.Ok(FtlExpr.Select(sel_idx))
+        }
+        Result.Err(self.err("expected '}}' or '->' in placeable"))
+    }
+
+    priv fn is_indented_continuation(&self, in_variant: bool): bool {
+        let mut p = self.pos
+        let bytes = self.src.as_bytes()
+        if p >= bytes.len() {
+            return false
+        }
+        let mut spaces: usize = 0
+        while p < bytes.len() && (bytes[p] == (' ' as u8) || bytes[p] == ('\t' as u8)) {
+            spaces = spaces + 1
+            p = p + 1
+        }
+        if spaces == 0 || p >= bytes.len() {
+            return false
+        }
+        let c = bytes[p]
+        if c == ('\n' as u8) || c == ('\r' as u8) {
+            return false
+        }
+        // Attributes start with '.' and variant lines start with '[' / '*[' / '}'.
+        if c == ('.' as u8) {
+            return false
+        }
+        if in_variant && (c == ('[' as u8) || c == ('*' as u8) || c == ('}' as u8)) {
+            return false
+        }
+        true
+    }
+
+    priv fn peek_indent_width(&self): usize {
+        let mut p = self.pos
+        let bytes = self.src.as_bytes()
+        let mut spaces: usize = 0
+        while p < bytes.len() && (bytes[p] == (' ' as u8) || bytes[p] == ('\t' as u8)) {
+            spaces = spaces + 1
+            p = p + 1
+        }
+        spaces
+    }
+
+    priv fn parse_pattern(&mut self, in_variant: bool): Result<List<FtlExpr>, I18nError> {
+        let mut elements = List<FtlExpr>.new()
+        let mut has_inline = false
+
+        // Skip leading spaces on the same line.
+        while !self.eof() && (self.peek() == (' ' as u8) || self.peek() == ('\t' as u8)) {
+            let _ = self.advance()
+        }
+
+        // First line content (if not immediate newline/EOF).
+        if !self.eof() && self.peek() != ('\n' as u8) && self.peek() != ('\r' as u8) {
+            has_inline = true
+            self.parse_pattern_line(&mut elements)?
+        }
+
+        // Consume end of line.
+        if !self.eof() && self.peek() == ('\r' as u8) {
+            let _ = self.advance()
+        }
+        if !self.eof() && self.peek() == ('\n' as u8) {
+            let _ = self.advance()
+        }
+
+        // Continuation lines: strip common leading indentation across indented lines.
+        let mut first_cont = true
+        let mut common_indent: usize = 0
+        while !self.eof() && self.is_indented_continuation(in_variant) {
+            let indent = self.peek_indent_width()
+            if first_cont {
+                common_indent = indent
+                first_cont = false
+                if has_inline {
+                    elements.push(FtlExpr.Text("\n".to_string()))
+                }
+            } else {
+                elements.push(FtlExpr.Text("\n".to_string()))
+            }
+            let skip = if indent < common_indent { indent } else { common_indent }
+            let mut k: usize = 0
+            while k < skip && !self.eof() {
+                let _ = self.advance()
+                k = k + 1
+            }
+            self.parse_pattern_line(&mut elements)?
+            if !self.eof() && self.peek() == ('\r' as u8) {
+                let _ = self.advance()
+            }
+            if !self.eof() && self.peek() == ('\n' as u8) {
+                let _ = self.advance()
+            }
+        }
+
+        // Trim trailing inline whitespace from the final Text element if present.
+        if !elements.is_empty() {
+            let last_idx = elements.len() - 1
+            let last_clone = elements[last_idx].clone()
+            if let FtlExpr.Text(t) = last_clone {
+                let trimmed = t.trim_end().to_string()
+                if trimmed.is_empty() {
+                    let _ = elements.pop()
+                } else {
+                    elements[last_idx] = FtlExpr.Text(trimmed)
+                }
+            }
+        }
+        Result.Ok(elements)
+    }
+
+    priv fn parse_pattern_line(&mut self, elements: &mut List<FtlExpr>): Result<(), I18nError> {
+        let mut text_start = self.pos
+        while !self.eof() {
+            let b = self.peek()
+            if b == ('\n' as u8) || b == ('\r' as u8) {
+                break
+            }
+            if b == ('{' as u8) {
+                if self.pos > text_start {
+                    elements.push(FtlExpr.Text(self.src[text_start..self.pos].to_string()))
+                }
+                let expr = self.parse_placeable()?
+                elements.push(expr)
+                text_start = self.pos
+                continue
+            }
+            if b == ('}' as u8) {
+                return Result.Err(self.err("unmatched '}}' in message pattern"))
+            }
+            let _ = self.advance()
+        }
+        if self.pos > text_start {
+            elements.push(FtlExpr.Text(self.src[text_start..self.pos].to_string()))
+        }
+        Result.Ok(())
+    }
+
+    priv fn parse_attributes(&mut self): Result<List<FtlAttr>, I18nError> {
+        let mut attrs = List<FtlAttr>.new()
+        loop {
+            let save_pos = self.pos
+            let save_line = self.line
+            let save_col = self.col
+            self.skip_inline_ws()
+            if !self.eof() && self.peek() == ('.' as u8) {
+                let _ = self.advance()
+                let name = self.parse_ident()?
+                self.skip_inline_ws()
+                if self.eof() || self.peek() != ('=' as u8) {
+                    return Result.Err(self.err("expected '=' after attribute name"))
+                }
+                let _ = self.advance()
+                let pat = self.parse_pattern(false)?
+                let pat_idx = self.doc.patterns.len()
+                self.doc.patterns.push(pat)
+                attrs.push(FtlAttr { name, pattern_idx: pat_idx })
+            } else {
+                self.pos = save_pos
+                self.line = save_line
+                self.col = save_col
+                break
+            }
+        }
+        Result.Ok(attrs)
+    }
+
+    priv fn parse_doc(self): Result<FtlDoc, I18nError> {
+        let mut me = self
+        while !me.eof() {
+            me.skip_ws_and_newlines()
+            if me.eof() {
+                break
+            }
+            let b = me.peek()
+            if b == ('#' as u8) {
+                me.skip_to_eol()
+                continue
+            }
+            let start_line = me.line
+            let is_term = if b == ('-' as u8) {
+                let _ = me.advance()
+                true
+            } else {
+                false
+            }
+            let id = me.parse_ident()?
+            me.skip_inline_ws()
+            if me.eof() || me.peek() != ('=' as u8) {
+                return Result.Err(me.err("expected '=' after identifier"))
+            }
+            let _ = me.advance()
+            let pat = me.parse_pattern(false)?
+            let pat_opt: Option<usize> = if pat.is_empty() {
+                Option<usize>.None
+            } else {
+                let idx = me.doc.patterns.len()
+                me.doc.patterns.push(pat)
+                Option.Some(idx)
+            }
+            let attrs = me.parse_attributes()?
+            if pat_opt.is_none() && attrs.is_empty() {
+                return Result.Err(me.err("message must have a value or at least one attribute"))
+            }
+            if is_term {
+                if me.doc.terms.contains_key(&id) {
+                    return Result.Err(I18nError.DuplicateMessage { id: format("-{id}"), line: start_line })
+                }
+                me.doc.terms.insert(id.clone(), FtlEntry { id, pattern_idx: pat_opt, attrs })
+            } else {
+                if me.doc.entries.contains_key(&id) {
+                    return Result.Err(I18nError.DuplicateMessage { id, line: start_line })
+                }
+                me.doc.entry_order.push(id.clone())
+                me.doc.entries.insert(id.clone(), FtlEntry { id, pattern_idx: pat_opt, attrs })
+            }
+        }
+        Result.Ok(me.doc)
+    }
+}
+
+priv fn parse_ftl(source: str): Result<FtlDoc, I18nError> {
+    Parser.new(source).parse_doc()
+}
+
+// --- Transitive argument analysis (used at both compile time and runtime) ---
+
+priv fn collect_expr_args(
+    doc: &FtlDoc,
+    expr: &FtlExpr,
+    out: &mut Set<String>,
+    visiting: &mut Set<String>,
+) {
+    match (*expr).clone() {
+        FtlExpr.VarRef(name) => {
+            let _ = out.insert(name)
+        }
+        FtlExpr.MessageRef { id, attr } => {
+            let key = match attr.clone() {
+                Option.Some(a) => format("m:{id}.{a}"),
+                Option.None => format("m:{id}"),
+            }
+            if visiting.contains(&key) {
+                return
+            }
+            if let Option.Some(entry) = doc.entries.get(&id) {
+                let pat_opt = match attr {
+                    Option.Some(a) => find_attr_pattern(entry, a.as_str()),
+                    Option.None => entry.pattern_idx,
+                }
+                if let Option.Some(pi) = pat_opt {
+                    let _ = visiting.insert(key.clone())
+                    collect_pattern_args(doc, pi, out, visiting)
+                    let _ = visiting.remove(&key)
+                }
+            }
+        }
+        FtlExpr.TermRef { id, attr } => {
+            let key = match attr.clone() {
+                Option.Some(a) => format("t:{id}.{a}"),
+                Option.None => format("t:{id}"),
+            }
+            if visiting.contains(&key) {
+                return
+            }
+            if let Option.Some(entry) = doc.terms.get(&id) {
+                let pat_opt = match attr {
+                    Option.Some(a) => find_attr_pattern(entry, a.as_str()),
+                    Option.None => entry.pattern_idx,
+                }
+                if let Option.Some(pi) = pat_opt {
+                    let _ = visiting.insert(key.clone())
+                    collect_pattern_args(doc, pi, out, visiting)
+                    let _ = visiting.remove(&key)
+                }
+            }
+        }
+        FtlExpr.Select(idx) => {
+            let sel = doc.selects[idx].clone()
+            collect_expr_args(doc, &sel.selector, out, visiting)
+            for v in sel.variants.iter() {
+                collect_pattern_args(doc, v.pattern_idx, out, visiting)
+            }
+        }
+        FtlExpr.Call(idx) => {
+            let call = doc.calls[idx].clone()
+            for p in call.positional.iter() {
+                collect_expr_args(doc, &p, out, visiting)
+            }
+            for n in call.named.iter() {
+                collect_expr_args(doc, &n.value, out, visiting)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn collect_pattern_args(
+    doc: &FtlDoc,
+    pattern_idx: usize,
+    out: &mut Set<String>,
+    visiting: &mut Set<String>,
+) {
+    for el in doc.patterns[pattern_idx].iter() {
+        collect_expr_args(doc, &el, out, visiting)
+    }
+}
+
+priv fn find_attr_pattern(entry: &FtlEntry, attr: str): Option<usize> {
+    for a in entry.attrs.iter() {
+        if a.name.as_str() == attr {
+            return Option.Some(a.pattern_idx)
+        }
+    }
+    Option.None
+}
+
+priv fn split_expected_args(expected: str): Set<String> {
+    let mut set = Set<String>.new()
+    for part in expected.split(",") {
+        let name = part.trim()
+        if !name.is_empty() {
+            let clean = if name.starts_with("$") { name[1..name.len()] } else { name }
+            let _ = set.insert(clean.to_string())
+        }
+    }
+    set
+}
+
+/// Parses an FTL document and returns all message IDs in declaration order.
+fn message_ids(source: str): Result<List<String>, I18nError> {
+    let doc = parse_ftl(source)?
+    Result.Ok(doc.entry_order)
+}
+
+/// Returns the sorted unique variable names referenced by message `id` (including transitive references).
+fn message_args(source: str, id: str): Result<List<String>, I18nError> {
+    let doc = parse_ftl(source)?
+    let entry = match doc.entries.get(&id.to_string()) {
+        Option.Some(e) => e,
+        Option.None => return Result.Err(
+            I18nError.MissingMessage { id: id.to_string(), locale: "und".to_string() },
+        ),
+    }
+    let mut found = Set<String>.new()
+    let mut visiting = Set<String>.new()
+    visiting.insert(format("m:{id}"))
+    if let Option.Some(pi) = entry.pattern_idx {
+        collect_pattern_args(&doc, pi, &mut found, &mut visiting)
+    }
+    let mut names = List<String>.new()
+    for name in found.iter() {
+        names.push((*name).clone())
+    }
+    // Pure insertion sort so `check_message` works inside `const` evaluation without `CPtr`.
+    let mut i: usize = 1
+    while i < names.len() {
+        let mut j = i
+        while j > 0 && names[j].cmp(&names[j - 1]).is_lt() {
+            let tmp = names[j].clone()
+            names[j] = names[j - 1].clone()
+            names[j - 1] = tmp
+            j = j - 1
+        }
+        i = i + 1
+    }
+    Result.Ok(names)
+}
+
+/// Returns `true` if `source` is a valid Fluent (FTL) document.
+/// Usable in `const` expressions to validate embedded `.ftl` files at compile time.
+fn validate_ftl(source: str): bool {
+    parse_ftl(source).is_ok()
+}
+
+/// Validates an FTL document and returns it, panicking at compile time when used in a `const` binding if invalid.
+///
+/// ```
+/// use i18n.check_ftl
+/// const MESSAGES: str = check_ftl("hello = Hello, {{ $name }}!")
+/// assert(MESSAGES.contains("hello"))
+/// ```
+fn check_ftl(source: str): str {
+    if let Result.Err(e) = parse_ftl(source) {
+        panic("invalid FTL resource: {e}")
+    }
+    source
+}
+
+/// Returns `true` if message `id` exists in `source` and uses exactly the comma-separated `expected_args`.
+/// Usable in `const` expressions for compile-time argument checking.
+fn validate_message(source: str, id: str, expected_args: str): bool {
+    let found = match message_args(source, id) {
+        Result.Ok(list) => list,
+        Result.Err(_) => return false,
+    }
+    let expected = split_expected_args(expected_args)
+    if found.len() != expected.len() {
+        return false
+    }
+    for name in found.iter() {
+        if !expected.contains(&name) {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates that message `id` exists in `source` and matches `expected_args`, returning `id`.
+/// Call in a `const` binding to enforce message arguments at compile time.
+///
+/// ```
+/// use i18n.check_message
+/// const EN: str = "welcome = Hello, {{ $name }} ({{ $count }})!"
+/// const MSG_WELCOME: str = check_message(EN, "welcome", "name, count")
+/// assert_eq(MSG_WELCOME, "welcome")
+/// ```
+fn check_message(source: str, id: str, expected_args: str): str {
+    let found = match message_args(source, id) {
+        Result.Ok(list) => list,
+        Result.Err(e) => panic("invalid message check for '{id}': {e}"),
+    }
+    let expected = split_expected_args(expected_args)
+    for name in found.iter() {
+        if !expected.contains(&name) {
+            panic("message '{id}' references undeclared argument '${name}'")
+        }
+    }
+    let mut found_set = Set<String>.new()
+    for name in found.iter() {
+        found_set.insert(name.clone())
+    }
+    for name in expected.iter() {
+        if !found_set.contains(name) {
+            panic("message '{id}' does not use declared argument '${name}'")
+        }
+    }
+    id
+}
+
+// --- Evaluator ---
+
+priv struct EvalCtx {
+    locale: Locale,
+    data: LocaleData,
+    use_isolating: bool,
+    strict: bool,
+    msg_id: String,
+    visiting: Set<String>,
+}
+
+priv fn eval_expr_to_value(
+    _doc: &FtlDoc,
+    expr: &FtlExpr,
+    args: &Args,
+    ctx: &mut EvalCtx,
+): Result<Option<Value>, I18nError> {
+    match (*expr).clone() {
+        FtlExpr.StringLit(s) => Result.Ok(Option.Some(Value.Str(s))),
+        FtlExpr.NumberLit(s) => {
+            if s.contains(".") {
+                match f64.parse(s.as_str()) {
+                    Result.Ok(f) => Result.Ok(Option.Some(Value.Float(f))),
+                    Result.Err(_) => Result.Err(I18nError.InvalidNumber { input: s }),
+                }
+            } else {
+                match i64.parse(s.as_str()) {
+                    Result.Ok(n) => Result.Ok(Option.Some(Value.Int(n))),
+                    Result.Err(_) => Result.Err(I18nError.InvalidNumber { input: s }),
+                }
+            }
+        }
+        FtlExpr.VarRef(name) => {
+            let found = args.get(name.as_str())
+            match found {
+                Option.Some(v) => Result.Ok(Option.Some((*v).clone())),
+                Option.None => {
+                    if ctx.strict {
+                        // lint: allow(redundant_clone)
+                        Result.Err(I18nError.MissingArgument { id: ctx.msg_id.clone(), name: name.clone() })
+                    } else {
+                        Result.Ok(Option<Value>.None)
+                    }
+                }
+            }
+        }
+        _ => Result.Ok(Option<Value>.None),
+    }
+}
+
+priv fn format_value(val: &Value, data: &LocaleData): Result<String, I18nError> {
+    let nf = NumberFormat.with_symbols(data.numbers.clone())
+    match (*val).clone() {
+        Value.Str(s) => Result.Ok(s),
+        Value.Int(n) => Result.Ok(nf.format_i64(n)),
+        Value.Float(f) => Result.Ok(nf.format_f64(f)),
+        Value.Currency { amount, code } => nf.format_currency(amount, code.as_str()),
+        Value.Percent(r) => Result.Ok(nf.format_percent(r)),
+        Value.Date(d) => Result.Ok(
+            DateFormat.with_data((*data).clone(), Option.Some(DateStyle.Medium), Option.None).format_date(&d),
+        ),
+        Value.Time(t) => Result.Ok(
+            DateFormat.with_data((*data).clone(), Option.None, Option.Some(DateStyle.Short)).format_time(&t),
+        ),
+        Value.DateTime(dt) => Result.Ok(
+            DateFormat
+                .with_data((*data).clone(), Option.Some(DateStyle.Medium), Option.Some(DateStyle.Short))
+                .format_datetime(&dt),
+        ),
+    }
+}
+
+priv fn value_to_plural_operands(val: Value): Option<PluralOperands> {
+    match val {
+        Value.Int(n) => Option.Some(PluralOperands.from_i64(n)),
+        Value.Float(f) => {
+            let formatted = format("{}", f)
+            match PluralOperands.parse(formatted.as_str()) {
+                Result.Ok(op) => Option.Some(op),
+                Result.Err(_) => Option.Some(PluralOperands.from_f64(f, 0)),
+            }
+        }
+        Value.Currency { amount, code: _ } => Option.Some(PluralOperands.from_f64(amount, 2)),
+        Value.Str(s) => {
+            match PluralOperands.parse(s.as_str()) {
+                Result.Ok(op) => Option.Some(op),
+                Result.Err(_) => Option.None,
+            }
+        }
+        _ => Option.None,
+    }
+}
+
+priv fn named_arg_usize(call: &FtlCall, key: str, args: &Args, doc: &FtlDoc, ctx: &mut EvalCtx): Option<usize> {
+    for n in call.named.iter() {
+        if n.name.as_str() == key {
+            if let Result.Ok(Option.Some(Value.Int(v))) = eval_expr_to_value(doc, &n.value, args, ctx) {
+                if v >= 0 {
+                    return Option.Some(v as usize)
+                }
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn named_arg_bool(call: &FtlCall, key: str, args: &Args, doc: &FtlDoc, ctx: &mut EvalCtx): Option<bool> {
+    for n in call.named.iter() {
+        if n.name.as_str() == key {
+            match n.value.clone() {
+                FtlExpr.StringLit(s) | FtlExpr.MessageRef { id: s, attr: _ } => {
+                    if s.as_str() == "true" {
+                        return Option.Some(true)
+                    }
+                    if s.as_str() == "false" {
+                        return Option.Some(false)
+                    }
+                }
+                _ => {
+                    let _ = args
+                    let _ = doc
+                    let _ = ctx
+                }
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn named_arg_str(call: &FtlCall, key: str, args: &Args, doc: &FtlDoc, ctx: &mut EvalCtx): Option<String> {
+    for n in call.named.iter() {
+        if n.name.as_str() == key {
+            if let Result.Ok(Option.Some(Value.Str(s))) = eval_expr_to_value(doc, &n.value, args, ctx) {
+                return Option.Some(s)
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn eval_call(
+    doc: &FtlDoc,
+    call_idx: usize,
+    args: &Args,
+    ctx: &mut EvalCtx,
+): Result<String, I18nError> {
+    let call = doc.calls[call_idx].clone()
+    if call.positional.is_empty() {
+        return Result.Err(
+            I18nError.InvalidMessage {
+                line: 0,
+                column: 0,
+                detail: format("function {} requires at least one argument", call.func),
+            },
+        )
+    }
+    let val_opt = eval_expr_to_value(doc, &call.positional[0], args, ctx)?
+    let val = match val_opt {
+        Option.Some(v) => v,
+        Option.None => return Result.Ok(format("{{{{{}()}}}}", call.func)),
+    }
+    let fname = call.func.as_str()
+    if fname == "NUMBER" {
+        let mut nf = NumberFormat.with_symbols(ctx.data.numbers.clone())
+        if let Option.Some(n) = named_arg_usize(&call, "minIntegerDigits", args, doc, ctx) {
+            nf = nf.min_integer_digits(n)
+        }
+        if let Option.Some(n) = named_arg_usize(&call, "minimumFractionDigits", args, doc, ctx) {
+            nf = nf.min_fraction_digits(n)
+        }
+        if let Option.Some(n) = named_arg_usize(&call, "maximumFractionDigits", args, doc, ctx) {
+            nf = nf.max_fraction_digits(n)
+        }
+        if let Option.Some(g) = named_arg_bool(&call, "useGrouping", args, doc, ctx) {
+            nf = nf.use_grouping(g)
+        }
+        return match val {
+            Value.Int(n) => Result.Ok(nf.format_i64(n)),
+            Value.Float(f) => Result.Ok(nf.format_f64(f)),
+            _ => Result.Err(
+                I18nError.InvalidArgumentType {
+                    id: ctx.msg_id.clone(),
+                    name: call.func.clone(),
+                    expected: "number".to_string(),
+                },
+            ),
+        }
+    }
+    if fname == "CURRENCY" {
+        let nf = NumberFormat.with_symbols(ctx.data.numbers.clone())
+        let code = named_arg_str(&call, "currency", args, doc, ctx)
+        return match (val, code) {
+            (Value.Currency { amount, code: c }, Option.None) => nf.format_currency(amount, c.as_str()),
+            (Value.Int(n), Option.Some(c)) => nf.format_currency(n as f64, c.as_str()),
+            (Value.Float(f), Option.Some(c)) => nf.format_currency(f, c.as_str()),
+            _ => Result.Err(
+                I18nError.InvalidArgumentType {
+                    id: ctx.msg_id.clone(),
+                    name: call.func.clone(),
+                    expected: "currency amount and code".to_string(),
+                },
+            ),
+        }
+    }
+    if fname == "PERCENT" {
+        let mut nf = NumberFormat.with_symbols(ctx.data.numbers.clone())
+        if let Option.Some(n) = named_arg_usize(&call, "maximumFractionDigits", args, doc, ctx) {
+            nf = nf.max_fraction_digits(n)
+        }
+        if let Option.Some(n) = named_arg_usize(&call, "minimumFractionDigits", args, doc, ctx) {
+            nf = nf.min_fraction_digits(n)
+        }
+        return match val {
+            Value.Percent(r) => Result.Ok(nf.format_percent(r)),
+            Value.Float(r) => Result.Ok(nf.format_percent(r)),
+            Value.Int(n) => Result.Ok(nf.format_percent(n as f64)),
+            _ => Result.Err(
+                I18nError.InvalidArgumentType {
+                    id: ctx.msg_id.clone(),
+                    name: call.func.clone(),
+                    expected: "number".to_string(),
+                },
+            ),
+        }
+    }
+    if fname == "DATETIME" {
+        let dstyle = named_arg_str(&call, "dateStyle", args, doc, ctx).and_then(|s| DateStyle.from_str(s.as_str()))
+        let tstyle = named_arg_str(&call, "timeStyle", args, doc, ctx).and_then(|s| DateStyle.from_str(s.as_str()))
+        return match val {
+            Value.Date(d) => {
+                let df = DateFormat.with_data(
+                    ctx.data.clone(),
+                    Option.Some(dstyle.unwrap_or(DateStyle.Medium)),
+                    Option.None,
+                )
+                Result.Ok(df.format_date(&d))
+            }
+            Value.Time(t) => {
+                let df = DateFormat.with_data(
+                    ctx.data.clone(),
+                    Option.None,
+                    Option.Some(tstyle.unwrap_or(DateStyle.Short)),
+                )
+                Result.Ok(df.format_time(&t))
+            }
+            Value.DateTime(dt) => {
+                let df = DateFormat.with_data(
+                    ctx.data.clone(),
+                    Option.Some(dstyle.unwrap_or(DateStyle.Medium)),
+                    Option.Some(tstyle.unwrap_or(DateStyle.Short)),
+                )
+                Result.Ok(df.format_datetime(&dt))
+            }
+            _ => Result.Err(
+                I18nError.InvalidArgumentType {
+                    id: ctx.msg_id.clone(),
+                    name: call.func.clone(),
+                    expected: "Date, Time, or DateTime".to_string(),
+                },
+            ),
+        }
+    }
+    if fname == "PLURAL" || fname == "ORDINAL" {
+        let ptype = if fname == "ORDINAL" { PluralType.Ordinal } else { PluralType.Cardinal }
+        let rules = PluralRules.for_locale(&ctx.locale, ptype)
+        if let Option.Some(op) = value_to_plural_operands(val) {
+            return Result.Ok(rules.select_operands(&op).as_str().to_string())
+        }
+        return Result.Ok(PluralCategory.Other.as_str().to_string())
+    }
+    Result.Err(
+        I18nError.InvalidMessage {
+            line: 0,
+            column: 0,
+            detail: format("unknown Fluent function '{}'", call.func),
+        },
+    )
+}
+
+priv fn match_variant(
+    doc: &FtlDoc,
+    sel_idx: usize,
+    args: &Args,
+    ctx: &mut EvalCtx,
+): Result<usize, I18nError> {
+    let sel = doc.selects[sel_idx].clone()
+    let (ptype, val_opt) = match sel.selector.clone() {
+        FtlExpr.Call(ci) => {
+            let call = doc.calls[ci].clone()
+            let pt = if call.func.as_str() == "ORDINAL" { PluralType.Ordinal } else { PluralType.Cardinal }
+            if call.positional.is_empty() {
+                (pt, Option<Value>.None)
+            } else {
+                (pt, eval_expr_to_value(doc, &call.positional[0], args, ctx)?)
+            }
+        }
+        other => (PluralType.Cardinal, eval_expr_to_value(doc, &other, args, ctx)?),
+    }
+
+    let val = match val_opt {
+        Option.Some(v) => v,
+        Option.None => return Result.Ok(sel.variants[sel.default_idx].pattern_idx),
+    }
+
+    let rules = PluralRules.for_locale(&ctx.locale, ptype)
+    // Pass 1: exact number or string match.
+    for v in sel.variants.iter() {
+        match (v.key.clone(), val.clone()) {
+            (VariantKey.Number(ns), Value.Int(n)) => {
+                if let Result.Ok(k) = i64.parse(ns.as_str()) {
+                    if k == n {
+                        return Result.Ok(v.pattern_idx)
+                    }
+                }
+            }
+            (VariantKey.Number(ns), Value.Float(f)) => {
+                if let Result.Ok(k) = f64.parse(ns.as_str()) {
+                    if k == f {
+                        return Result.Ok(v.pattern_idx)
+                    }
+                }
+            }
+            (VariantKey.Ident(id), Value.Str(s)) => {
+                if id.as_str() == s.as_str() {
+                    return Result.Ok(v.pattern_idx)
+                }
+            }
+            _ => {}
+        }
+    }
+    // Pass 2: CLDR plural category match.
+    if let Option.Some(op) = value_to_plural_operands(val) {
+        let cat = rules.select_operands(&op)
+        let cat_str = cat.as_str()
+        for v in sel.variants.iter() {
+            if let VariantKey.Ident(id) = v.key.clone() {
+                if id.as_str() == cat_str {
+                    return Result.Ok(v.pattern_idx)
+                }
+            }
+        }
+    }
+    Result.Ok(sel.variants[sel.default_idx].pattern_idx)
+}
+
+priv fn eval_placeable(
+    doc: &FtlDoc,
+    expr: &FtlExpr,
+    args: &Args,
+    ctx: &mut EvalCtx,
+): Result<String, I18nError> {
+    let raw = match (*expr).clone() {
+        FtlExpr.Text(s) => s,
+        FtlExpr.StringLit(s) => s,
+        FtlExpr.NumberLit(s) => {
+            if s.contains(".") {
+                let f = f64.parse(s.as_str()).unwrap_or(0.0)
+                NumberFormat.with_symbols(ctx.data.numbers.clone()).format_f64(f)
+            } else {
+                let n = i64.parse(s.as_str()).unwrap_or(0)
+                NumberFormat.with_symbols(ctx.data.numbers.clone()).format_i64(n)
+            }
+        }
+        FtlExpr.VarRef(name) => {
+            let found = args.get(name.as_str())
+            match found {
+                Option.Some(v) => format_value(v, &ctx.data)?,
+                Option.None => {
+                    if ctx.strict {
+                        return Result.Err(
+                            I18nError.MissingArgument { id: ctx.msg_id.clone(), name: name.clone() },
+                        )
+                    }
+                    format("{{${name}}}")
+                }
+            }
+        }
+        FtlExpr.MessageRef { id, attr } => {
+            let key = match attr.clone() {
+                Option.Some(a) => format("m:{id}.{a}"),
+                Option.None => format("m:{id}"),
+            }
+            if ctx.visiting.contains(&key) {
+                return Result.Err(I18nError.Cycle { id })
+            }
+            let entry = match doc.entries.get(&id) {
+                Option.Some(e) => e,
+                Option.None => return Result.Err(
+                    I18nError.MissingMessage { id, locale: ctx.locale.to_tag() },
+                ),
+            }
+            let pat_idx = match attr {
+                Option.Some(a) => {
+                    match find_attr_pattern(entry, a.as_str()) {
+                        Option.Some(pi) => pi,
+                        Option.None => return Result.Err(
+                            I18nError.MissingAttribute {
+                                id,
+                                attr: a,
+                                locale: ctx.locale.to_tag(),
+                            },
+                        ),
+                    }
+                }
+                Option.None => {
+                    match entry.pattern_idx {
+                        Option.Some(pi) => pi,
+                        Option.None => return Result.Err(
+                            I18nError.MissingMessage { id, locale: ctx.locale.to_tag() },
+                        ),
+                    }
+                }
+            }
+            let _ = ctx.visiting.insert(key.clone())
+            let rendered = eval_pattern(doc, pat_idx, args, ctx)?
+            let _ = ctx.visiting.remove(&key)
+            rendered
+        }
+        FtlExpr.TermRef { id, attr } => {
+            let key = match attr.clone() {
+                Option.Some(a) => format("t:{id}.{a}"),
+                Option.None => format("t:{id}"),
+            }
+            if ctx.visiting.contains(&key) {
+                return Result.Err(I18nError.Cycle { id: format("-{id}") })
+            }
+            let entry = match doc.terms.get(&id) {
+                Option.Some(e) => e,
+                Option.None => return Result.Err(
+                    I18nError.MissingMessage { id: format("-{id}"), locale: ctx.locale.to_tag() },
+                ),
+            }
+            let pat_idx = match attr {
+                Option.Some(a) => {
+                    match find_attr_pattern(entry, a.as_str()) {
+                        Option.Some(pi) => pi,
+                        Option.None => return Result.Err(
+                            I18nError.MissingAttribute {
+                                id: format("-{id}"),
+                                attr: a,
+                                locale: ctx.locale.to_tag(),
+                            },
+                        ),
+                    }
+                }
+                Option.None => {
+                    match entry.pattern_idx {
+                        Option.Some(pi) => pi,
+                        Option.None => return Result.Err(
+                            I18nError.MissingMessage { id: format("-{id}"), locale: ctx.locale.to_tag() },
+                        ),
+                    }
+                }
+            }
+            let _ = ctx.visiting.insert(key.clone())
+            let rendered = eval_pattern(doc, pat_idx, args, ctx)?
+            let _ = ctx.visiting.remove(&key)
+            rendered
+        }
+        FtlExpr.Select(sel_idx) => {
+            let pat_idx = match_variant(doc, sel_idx, args, ctx)?
+            eval_pattern(doc, pat_idx, args, ctx)?
+        }
+        FtlExpr.Call(call_idx) => eval_call(doc, call_idx, args, ctx)?,
+    }
+    if ctx.use_isolating {
+        let mut isolated = String.new()
+        isolated.push((0x2068 as u32).to_char().unwrap())
+        isolated.push_str(raw.as_str())
+        isolated.push((0x2069 as u32).to_char().unwrap())
+        Result.Ok(isolated)
+    } else {
+        Result.Ok(raw)
+    }
+}
+
+priv fn eval_pattern(
+    doc: &FtlDoc,
+    pattern_idx: usize,
+    args: &Args,
+    ctx: &mut EvalCtx,
+): Result<String, I18nError> {
+    let mut out = String.new()
+    for el in doc.patterns[pattern_idx].iter() {
+        match el {
+            FtlExpr.Text(s) => out.push_str(s.as_str()),
+            other => {
+                let s = eval_placeable(doc, &other, args, ctx)?
+                out.push_str(s.as_str())
+            }
+        }
+    }
+    Result.Ok(out)
+}

@@ -5,7 +5,7 @@ render the same Radish views under WebGPU and Canvas 2D; the HTML shell does
 not reconstruct the controls. The desktop originals remain available under
 `packages/radish/examples/` and `website/native-examples/`.
 
-- **Start here:** `counter.ct` shows app messages, views and mount exports.
+- **Start here:** `counter.ct` shows app messages, views, and the shared `#[radish_app]` entry point.
   `form-validation.ct` adds keyed text input and announcements.
 - **Widgets and drawing:** `layout-and-styling.ct`, `screen-stack.ct`,
   `undo-notices.ct`, `delivery-calendar.ct` and `chart-canvas.ct` show
@@ -20,7 +20,9 @@ not reconstruct the controls. The desktop originals remain available under
 
 To build and serve all examples together, use the website preview described in
 [`website/README.md`](../../../website/README.md). To embed a single guest,
-build the source for `wasm32-browser` and deploy its generated ES module
+build an annotated source with `radish app counter.ct counter.wasm --target wasm32-browser`
+(the CLI reads Radish’s declared annotation and generates the wrapper). For manual sources, use
+`carrot build --target wasm32-browser` as before. Deploy the generated ES module
 beside its WebAssembly. Preserve the package layout for ES module imports:
 
 ```text

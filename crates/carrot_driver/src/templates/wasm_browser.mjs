@@ -603,11 +603,16 @@ export async function instantiate(source = DEFAULT_SOURCE, options = {}) {
         });
     }
 
+    const reservedExport = name => ["carrot_start", "carrot_alloc", "carrot_free"].includes(name);
     return Object.freeze({
         run,
+        hasExport(name) {
+            return !disposed && typeof name === "string" && !reservedExport(name)
+                && typeof instance.exports[name] === "function";
+        },
         callExport(name, ...args) {
             // Do not bypass once-only initialization or expose mutable table internals.
-            if (["carrot_start", "carrot_alloc", "carrot_free"].includes(name)) {
+            if (reservedExport(name)) {
                 throw new TypeError("Carrot runtime ABI exports are reserved");
             }
             return invoke(name, ...args);

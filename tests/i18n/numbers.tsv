@@ -1,0 +1,23 @@
+# kind	locale	value	expected
+# \u00A0 is written as <NBSP> in expected values and expanded by the runner.
+int	en-US	1234567	1,234,567
+int	en-US	-42	-42
+int	en-US	0	0
+int	es-ES	1234	1234
+int	es-ES	12345	12.345
+int	fr-FR	1234567	1<NBSP>234<NBSP>567
+int	de-DE	1234567	1.234.567
+int	de-CH	1234567	1’234’567
+int	en-IN	1234567	12,34,567
+int	ar-EG	123	١٢٣
+int	ar-EG-u-nu-latn	123	123
+float	en-US	1234.5678	1,234.568
+float	de-DE	1234.56	1.234,56
+float	fr-FR	1234.5	1<NBSP>234,5
+float	en-US	-0.0	-0
+percent	en-US	0.125	12.5%
+percent	fr-FR	0.25	25<NBSP>%
+percent	es-ES	0.5	50<NBSP>%
+compact	en-US	1250	1.3K
+compact	en-US	3400000	3.4M
+compact	en-US	2500000000	2.5B

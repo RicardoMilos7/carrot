@@ -1,0 +1,319 @@
+//! Token-aware discovery of the Radish app annotation, independent of the compiler.
+struct AppEntry {
+    factory: String,
+}
+
+priv fn alpha(c: u8): bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+priv fn word(c: u8): bool {
+    alpha(c) || (c >= 48 && c <= 57)
+}
+
+priv fn ident(s: str): bool {
+    let b = s.as_bytes()
+    if b.len() == 0 || !alpha(b[0]) || s == "_" {
+        return false
+    }
+    for c in b {
+        if !word(c) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn byte(b: [u8], i: usize): u8 {
+    if i < b.len() {
+        b[i]
+    } else {
+        0
+    }
+}
+
+priv fn comment_end(b: [u8], from: usize): Result<usize, String> {
+    let mut i = from + 2
+    let mut depth = 1
+    while i + 1 < b.len() && depth > 0 {
+        if b[i] == 47 && b[i + 1] == 42 {
+            depth += 1
+            i += 2
+        } else if b[i] == 42 && b[i + 1] == 47 {
+            depth -= 1
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    if depth != 0 {
+        return Result.Err("unterminated block comment".to_string())
+    }
+    Result.Ok(i)
+}
+
+priv fn raw_end(b: [u8], from: usize): Result<usize, String> {
+    let mut quote = from + 1
+    while byte(b, quote) == 35 {
+        quote += 1
+    }
+    if byte(b, quote) != 34 {
+        return Result.Ok(from)
+    }
+    let hashes = quote - from - 1
+    let mut i = quote + 1
+    while i < b.len() {
+        if b[i] == 34 {
+            let mut j: usize = 0
+            while j < hashes && byte(b, i + j + 1) == 35 {
+                j += 1
+            }
+            if j == hashes {
+                return Result.Ok(i + j + 1)
+            }
+        }
+        i += 1
+    }
+    Result.Err("unterminated raw string".to_string())
+}
+
+priv fn label(b: [u8], from: usize): bool {
+    let mut i = from + 1
+    if !alpha(byte(b, i)) {
+        return false
+    }
+    while word(byte(b, i)) {
+        i += 1
+    }
+    byte(b, i) != 39
+}
+
+priv fn quoted_end(b: [u8], from: usize, level: i32): Result<usize, String> {
+    if level >= 64 {
+        return Result.Err("Radish source string nesting is too deep".to_string())
+    }
+    let quote = b[from]
+    let mut i = from + 1
+    while i < b.len() {
+        let c = b[i]
+        let n = byte(b, i + 1)
+        if c == quote {
+            return Result.Ok(i + 1)
+        }
+        if c == 92 && n != 0 {
+            i += 2
+        } else if quote == 34 && ((c == 123 && n == 123) || (c == 125 && n == 125)) {
+            i += 2
+        } else if quote == 34 && c == 123 {
+            i = hole_end(b, i + 1, level + 1)?
+        } else {
+            i += 1
+        }
+    }
+    Result.Err("unterminated string or character literal".to_string())
+}
+
+priv fn hole_end(b: [u8], from: usize, level: i32): Result<usize, String> {
+    let mut i = from
+    let mut depth = 1
+    while i < b.len() {
+        let c = b[i]
+        let n = byte(b, i + 1)
+        if c == 47 && n == 42 {
+            i = comment_end(b, i)?
+        } else if c == 47 && n == 47 {
+            while i < b.len() && b[i] != 10 {
+                i += 1
+            }
+        } else if c == 34 || (c == 39 && !label(b, i)) {
+            i = quoted_end(b, i, level)?
+        } else if c == 114 {
+            let end = raw_end(b, i)?
+            if end != i {
+                i = end
+            } else {
+                i += 1
+                while word(byte(b, i)) {
+                    i += 1
+                }
+            }
+        } else {
+            if c == 123 {
+                depth += 1
+            }
+            if c == 125 {
+                depth -= 1
+                if depth == 0 {
+                    return Result.Ok(i + 1)
+                }
+            }
+            i += 1
+        }
+    }
+    Result.Err("unterminated interpolation".to_string())
+}
+
+priv fn tokenize(source: str): Result<List<String>, String> {
+    let b = source.as_bytes()
+    let mut out = List<String>.new()
+    let mut i: usize = 0
+    while i < b.len() {
+        let c = b[i]
+        let n = if i + 1 < b.len() { b[i + 1] } else { 0 }
+        if c == 32 || (c >= 9 && c <= 13) {
+            i += 1
+        } else if c == 47 && n == 47 {
+            i += 2
+            while i < b.len() && b[i] != 10 {
+                i += 1
+            }
+        } else if c == 47 && n == 42 {
+            i = comment_end(b, i)?
+        } else if c == 34 || (c == 39 && !label(b, i)) {
+            let from = i
+            i = quoted_end(b, i, 0)?
+            out.push(source.get(from, i).unwrap().to_string())
+        } else if c == 114 && raw_end(b, i)? != i {
+            let from = i
+            i = raw_end(b, i)?
+            out.push(source.get(from, i).unwrap().to_string())
+        } else {
+            let from = i
+            i += 1
+            if word(c) {
+                while i < b.len() && word(b[i]) {
+                    i += 1
+                }
+            } else if c >= 128 {
+                while i < b.len() && b[i] >= 128 && b[i] < 192 {
+                    i += 1
+                }
+            }
+            out.push(source.get(from, i).unwrap().to_string())
+        }
+    }
+    Result.Ok(out)
+}
+
+priv fn at(tokens: &List<String>, i: usize): str {
+    if i < tokens.len() {
+        tokens[i].as_str()
+    } else {
+        ""
+    }
+}
+
+// The compiler owns the annotation's grammar, types and name resolution.
+// The scanner only locates its attached factory so the wrapper can reflect it.
+priv fn parse_entry(tokens: &List<String>, start: usize): Result<(AppEntry, usize), String> {
+    if at(tokens, start) != "(" {
+        return Result.Err("expected Radish app annotation arguments".to_string())
+    }
+    let mut i = start + 1
+    let mut depth: usize = 1
+    while i < tokens.len() && depth != 0 {
+        match at(tokens, i) {
+            "(" => depth += 1,
+            ")" => depth -= 1,
+            _ => {}
+        }
+        if depth != 0 {
+            i += 1
+        }
+    }
+    if depth != 0 {
+        return Result.Err("unterminated Radish app annotation".to_string())
+    }
+    if at(tokens, i + 1) != "]" {
+        return Result.Err("write the Radish app annotation in its own brackets".to_string())
+    }
+    i += 2
+    if at(tokens, i) == "pub" || at(tokens, i) == "priv" {
+        i += 1
+    }
+    let factory = at(tokens, i + 1)
+    if at(tokens, i) != "fn"
+        || !ident(factory)
+        || at(tokens, i + 2) != "("
+        || at(tokens, i + 3) != ")"
+        || at(tokens, i + 4) != ":" {
+        return Result.Err(
+            "Radish app annotation needs a non-generic zero-argument function with an explicit return type".to_string(),
+        )
+    }
+    if reserved(factory) {
+        return Result.Err("Radish app factory uses a reserved entry name".to_string())
+    }
+    Result.Ok((AppEntry { factory: factory.to_string() }, i + 5))
+}
+
+priv fn reserved(name: str): bool {
+    name == "main" || name.starts_with("radish_web_") || name == "__carrot_radish_entry"
+}
+
+fn find_app(source: str): Result<AppEntry, String> {
+    let tokens = tokenize(source)?
+    let mut depth: i32 = 0
+    let mut i: usize = 0
+    let mut found: Option<AppEntry> = Option.None
+    while i < tokens.len() {
+        let token = at(&tokens, i)
+        if depth == 0 && token == "#" && at(&tokens, i + 1) == "[" && at(&tokens, i + 2) == "radish_app" {
+            if found.is_some() {
+                return Result.Err("more than one Radish app annotation".to_string())
+            }
+            let (entry, next) = parse_entry(&tokens, i + 3)?
+            found = Option.Some(entry)
+            i = next
+            continue
+        }
+        if depth == 0 && token == "fn" && reserved(at(&tokens, i + 1)) {
+            return Result.Err(
+                "do not mix a generated Radish entry point with handwritten main or radish_web_* exports".to_string(),
+            )
+        }
+        if token == "{{" || token == "(" || token == "[" {
+            depth += 1
+        }
+        if token == "}}" || token == ")" || token == "]" {
+            depth -= 1
+        }
+        i += 1
+    }
+    match found {
+        Option.Some(entry) => Result.Ok(entry),
+        Option.None => Result.Err(
+            "missing #[radish_app(model: Model, message: Message)] on a top-level function".to_string(),
+        ),
+    }
+}
+
+test "finds a top-level annotation and rejects a handwritten entry" {
+    let source = "/* #[radish_app()] /* nested */ */\n#[radish_app(model: Alias<i32>, message: ui.Msg, browser: Option.Some(ui.settings))]\nfn start(): Alias<i32> {{}}"
+    let entry = find_app(source).unwrap()
+    assert_eq(entry.factory.as_str(), "start")?
+    assert(find_app(format("{}\nfn main() {{}}", source).as_str()).is_err())?
+}
+
+test "rejects malformed or duplicate annotations and invalid factories" {
+    assert(find_app("#[radish_app(model: M, message: X] fn start(): M {{}}").is_err())?
+    assert(find_app("#[radish_app(model: M, message: X)] fn start(a: i32): M {{}}").is_err())?
+    assert(
+        find_app(
+            "#[radish_app(model: M, message: X)] fn start(): M {{}} #[radish_app(model: M, message: X)] fn next(): M {{}}",
+        ).is_err(),
+    )?
+}
+
+test "ignores annotation text inside raw and interpolated strings" {
+    let source = r##"
+const TEXT = r#"text #[radish_app(model: Wrong)]"#
+fn helper(): String {
+    format("{format("fake #[radish_app()]")}")
+}
+#[radish_app(model: Counter, message: i32, desktop: Settings,)]
+priv fn start(): Counter {}
+"##
+    let entry = find_app(source).unwrap()
+    assert_eq(entry.factory.as_str(), "start")?
+}

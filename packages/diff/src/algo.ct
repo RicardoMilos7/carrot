@@ -1,0 +1,626 @@
+// Sequence diff algorithms over any `Eq` element (issue #585; spec/diff.md, DF2).
+
+use types.{Algorithm, Change, DiffOp}
+
+priv const HISTOGRAM_MAX_CHAIN: usize = 64
+
+/// Computes the diff between `old` and `new` using `algorithm`.
+///
+/// ```carrot
+/// use diff.{Algorithm, DiffOp, diff}
+///
+/// fn main() {
+///     let a = List.from([1, 2, 3, 4])
+///     let b = List.from([1, 5, 3, 4])
+///     let ops = diff(a.as_slice(), b.as_slice(), Algorithm.Myers)
+///     assert_eq(ops[0], DiffOp.Equal { old_start: 0, new_start: 0, len: 1 })
+/// }
+/// ```
+fn diff<T: Eq>(old: [T], new: [T], algorithm: Algorithm): List<DiffOp> {
+    match algorithm {
+        Algorithm.Myers => myers(old, new),
+        Algorithm.Patience => patience(old, new),
+        Algorithm.Histogram => histogram(old, new),
+    }
+}
+
+/// Computes a shortest edit script between `old` and `new` using linear-space Myers diff.
+///
+/// ```carrot
+/// use diff.{DiffOp, myers}
+///
+/// fn main() {
+///     let a = List.from([1, 2, 3])
+///     let b = List.from([1, 3])
+///     let ops = myers(a.as_slice(), b.as_slice())
+///     assert_eq(ops.len(), 3)
+///     assert_eq(ops[1], DiffOp.Delete { old_start: 1, len: 1 })
+/// }
+/// ```
+fn myers<T: Eq>(old: [T], new: [T]): List<DiffOp> {
+    let mut ops = List<DiffOp>.new()
+    myers_range(old, 0, old.len(), new, 0, new.len(), &mut ops)
+    coalesce_ops(&ops)
+}
+
+/// Computes a patience diff between `old` and `new`.
+///
+/// Patience diff anchors on elements that appear exactly once in both subranges (ordered by longest increasing
+/// subsequence) and recursively diffs each gap, falling back to Myers when no unique common anchors remain.
+///
+/// ```carrot
+/// use diff.patience
+///
+/// fn main() {
+///     let a = List.from([1, 2, 3, 4])
+///     let b = List.from([1, 4, 2, 3])
+///     let ops = patience(a.as_slice(), b.as_slice())
+///     assert(!ops.is_empty())
+/// }
+/// ```
+fn patience<T: Eq>(old: [T], new: [T]): List<DiffOp> {
+    let mut ops = List<DiffOp>.new()
+    patience_range(old, 0, old.len(), new, 0, new.len(), &mut ops)
+    coalesce_ops(&ops)
+}
+
+/// Computes a histogram diff between `old` and `new`.
+///
+/// Histogram diff splits on the longest matching run containing a lowest-occurrence common element (up to a bounded
+/// frequency), falling back to Myers when no suitable anchor exists.
+///
+/// ```carrot
+/// use diff.histogram
+///
+/// fn main() {
+///     let a = List.from([1, 2, 2, 3, 4])
+///     let b = List.from([1, 2, 9, 3, 4])
+///     let ops = histogram(a.as_slice(), b.as_slice())
+///     assert(!ops.is_empty())
+/// }
+/// ```
+fn histogram<T: Eq>(old: [T], new: [T]): List<DiffOp> {
+    let mut ops = List<DiffOp>.new()
+    histogram_range(old, 0, old.len(), new, 0, new.len(), &mut ops)
+    coalesce_ops(&ops)
+}
+
+/// Materializes element-by-element `Change<T>` values from `old` and `new` using `algorithm`.
+///
+/// ```carrot
+/// use diff.{Algorithm, Change, changes}
+///
+/// fn main() {
+///     let a = List.from([1, 2])
+///     let b = List.from([1, 3])
+///     let out = changes(a.as_slice(), b.as_slice(), Algorithm.Myers)
+///     assert_eq(out[0], Change.Equal(1))
+///     assert_eq(out[1], Change.Delete(2))
+///     assert_eq(out[2], Change.Insert(3))
+/// }
+/// ```
+fn changes<T: Eq + Clone>(old: [T], new: [T], algorithm: Algorithm): List<Change<T>> {
+    let ops = diff(old, new, algorithm)
+    ops_to_changes(old, new, &ops)
+}
+
+/// Expands index-based `DiffOp`s into element-by-element `Change<T>` items.
+priv fn ops_to_changes<T: Clone>(old: [T], new: [T], ops: &List<DiffOp>): List<Change<T>> {
+    let mut out = List<Change<T>>.new()
+    for op in ops.iter() {
+        match op {
+            DiffOp.Equal { old_start, new_start: _, len } => {
+                let mut i: usize = 0
+                while i < len {
+                    out.push(Change.Equal(old[old_start + i].clone()))
+                    i = i + 1
+                }
+            }
+            DiffOp.Delete { old_start, len } => {
+                let mut i: usize = 0
+                while i < len {
+                    out.push(Change.Delete(old[old_start + i].clone()))
+                    i = i + 1
+                }
+            }
+            DiffOp.Insert { new_start, len } => {
+                let mut i: usize = 0
+                while i < len {
+                    out.push(Change.Insert(new[new_start + i].clone()))
+                    i = i + 1
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Merges adjacent operations of the same tag, drops empty ops, and orders `Delete` before `Insert` in every hunk.
+priv fn coalesce_ops(ops: &List<DiffOp>): List<DiffOp> {
+    let mut out = List<DiffOp>.new()
+    let mut i: usize = 0
+    while i < ops.len() {
+        match ops[i] {
+            DiffOp.Equal { old_start, new_start, len } => {
+                if len > 0 {
+                    if !out.is_empty() {
+                        let last_idx = out.len() - 1
+                        match out[last_idx] {
+                            DiffOp.Equal { old_start: os, new_start: ns, len: l } => {
+                                out[last_idx] = DiffOp.Equal { old_start: os, new_start: ns, len: l + len }
+                            }
+                            _ => out.push(DiffOp.Equal { old_start, new_start, len }),
+                        }
+                    } else {
+                        out.push(DiffOp.Equal { old_start, new_start, len })
+                    }
+                }
+                i = i + 1
+            }
+            _ => {
+                // Collect a contiguous non-equal block and emit all deletes before all inserts.
+                let mut del_start: usize = 0
+                let mut del_len: usize = 0
+                let mut ins_start: usize = 0
+                let mut ins_len: usize = 0
+                while i < ops.len() {
+                    match ops[i] {
+                        DiffOp.Equal { old_start: _, new_start: _, len: _ } => break,
+                        DiffOp.Delete { old_start, len } => {
+                            if len > 0 {
+                                if del_len == 0 {
+                                    del_start = old_start
+                                }
+                                del_len = del_len + len
+                            }
+                        }
+                        DiffOp.Insert { new_start, len } => {
+                            if len > 0 {
+                                if ins_len == 0 {
+                                    ins_start = new_start
+                                }
+                                ins_len = ins_len + len
+                            }
+                        }
+                    }
+                    i = i + 1
+                }
+                if del_len > 0 {
+                    out.push(DiffOp.Delete { old_start: del_start, len: del_len })
+                }
+                if ins_len > 0 {
+                    out.push(DiffOp.Insert { new_start: ins_start, len: ins_len })
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn push_equal(ops: &mut List<DiffOp>, old_start: usize, new_start: usize, len: usize) {
+    if len > 0 {
+        ops.push(DiffOp.Equal { old_start, new_start, len })
+    }
+}
+
+priv fn push_delete(ops: &mut List<DiffOp>, old_start: usize, len: usize) {
+    if len > 0 {
+        ops.push(DiffOp.Delete { old_start, len })
+    }
+}
+
+priv fn push_insert(ops: &mut List<DiffOp>, new_start: usize, len: usize) {
+    if len > 0 {
+        ops.push(DiffOp.Insert { new_start, len })
+    }
+}
+
+priv fn common_prefix<T: Eq>(old: [T], old_lo: usize, old_hi: usize, new: [T], new_lo: usize, new_hi: usize): usize {
+    let mut n: usize = 0
+    let max_n = if (old_hi - old_lo) < (new_hi - new_lo) { old_hi - old_lo } else { new_hi - new_lo }
+    while n < max_n && old[old_lo + n] == new[new_lo + n] {
+        n = n + 1
+    }
+    n
+}
+
+priv fn common_suffix<T: Eq>(old: [T], old_lo: usize, old_hi: usize, new: [T], new_lo: usize, new_hi: usize): usize {
+    let mut n: usize = 0
+    let max_n = if (old_hi - old_lo) < (new_hi - new_lo) { old_hi - old_lo } else { new_hi - new_lo }
+    while n < max_n && old[old_hi - 1 - n] == new[new_hi - 1 - n] {
+        n = n + 1
+    }
+    n
+}
+
+priv fn myers_range<T: Eq>(
+    old: [T],
+    old_lo: usize,
+    old_hi: usize,
+    new: [T],
+    new_lo: usize,
+    new_hi: usize,
+    ops: &mut List<DiffOp>,
+) {
+    let prefix = common_prefix(old, old_lo, old_hi, new, new_lo, new_hi)
+    push_equal(ops, old_lo, new_lo, prefix)
+    let o0 = old_lo + prefix
+    let n0 = new_lo + prefix
+
+    let suffix = common_suffix(old, o0, old_hi, new, n0, new_hi)
+    let o1 = old_hi - suffix
+    let n1 = new_hi - suffix
+
+    let n = o1 - o0
+    let m = n1 - n0
+    if n == 0 && m == 0 {
+        push_equal(ops, o1, n1, suffix)
+        return
+    }
+    if n == 0 {
+        push_insert(ops, n0, m)
+        push_equal(ops, o1, n1, suffix)
+        return
+    }
+    if m == 0 {
+        push_delete(ops, o0, n)
+        push_equal(ops, o1, n1, suffix)
+        return
+    }
+
+    // Linear-space Myers divide and conquer: find a middle split point (mid_x, mid_y) on a shortest edit path.
+    let (mid_x, mid_y) = myers_middle_split(old, o0, o1, new, n0, n1)
+    myers_range(old, o0, o0 + mid_x, new, n0, n0 + mid_y, ops)
+    myers_range(old, o0 + mid_x, o1, new, n0 + mid_y, n1, ops)
+    push_equal(ops, o1, n1, suffix)
+}
+
+priv fn make_isize_vec(len: usize, fill: isize): List<isize> {
+    let mut v = List<isize>.new()
+    let mut i: usize = 0
+    while i < len {
+        v.push(fill)
+        i = i + 1
+    }
+    v
+}
+
+priv fn myers_middle_split<T: Eq>(
+    old: [T],
+    old_lo: usize,
+    old_hi: usize,
+    new: [T],
+    new_lo: usize,
+    new_hi: usize,
+): (usize, usize) {
+    let n_u = old_hi - old_lo
+    let m_u = new_hi - new_lo
+    let n = n_u as isize
+    let m = m_u as isize
+    let delta = n - m
+    let odd = delta % 2 != 0
+    let max_d = ((n_u + m_u + 1) / 2) as isize
+    let offset = max_d + 1
+    let size = (2 * (max_d as usize)) + 3
+
+    let mut vf = make_isize_vec(size, 0)
+    let mut vb = make_isize_vec(size, 0)
+
+    let mut d: isize = 0
+    while d <= max_d {
+        // Forward search from (0, 0).
+        let mut k = -d
+        while k <= d {
+            let k_idx = (k + offset) as usize
+            let mut x = if k == -d || (k != d && vf[(k - 1 + offset) as usize] < vf[(k + 1 + offset) as usize]) {
+                vf[(k + 1 + offset) as usize]
+            } else {
+                vf[(k - 1 + offset) as usize] + 1
+            }
+            let mut y = x - k
+            while x >= 0 && y >= 0 && x < n && y < m && old[old_lo + (x as usize)] == new[new_lo + (y as usize)] {
+                x = x + 1
+                y = y + 1
+            }
+            vf[k_idx] = x
+            if odd {
+                let c = delta - k
+                if c >= -(d - 1) && c <= d - 1 && x >= 0 && y >= 0 && x <= n && y <= m {
+                    let u = vb[(c + offset) as usize]
+                    if x + u >= n {
+                        return (x as usize, y as usize)
+                    }
+                }
+            }
+            k = k + 2
+        }
+
+        // Backward search from (n, m), where u = n - xb and v = m - yb.
+        let mut c = -d
+        while c <= d {
+            let c_idx = (c + offset) as usize
+            let mut u = if c == -d || (c != d && vb[(c - 1 + offset) as usize] < vb[(c + 1 + offset) as usize]) {
+                vb[(c + 1 + offset) as usize]
+            } else {
+                vb[(c - 1 + offset) as usize] + 1
+            }
+            let mut v = u - c
+            while u >= 0
+                && v >= 0
+                && u < n
+                && v < m
+                && old[old_hi - 1 - (u as usize)] == new[new_hi - 1 - (v as usize)] {
+                u = u + 1
+                v = v + 1
+            }
+            vb[c_idx] = u
+            if !odd {
+                let kf = delta - c
+                if kf >= -d && kf <= d && u >= 0 && v >= 0 && u <= n && v <= m {
+                    let xf = vf[(kf + offset) as usize]
+                    if xf + u >= n {
+                        return ((n - u) as usize, (m - v) as usize)
+                    }
+                }
+            }
+            c = c + 2
+        }
+
+        d = d + 1
+    }
+
+    // Unreachable for valid inputs; fallback splits at the end of the shorter progress.
+    (n_u, m_u)
+}
+
+/// Returns the indices of elements in `seq[lo..hi]` that occur strictly once inside that subrange.
+priv fn find_unique_indices<T: Eq>(seq: [T], lo: usize, hi: usize): List<usize> {
+    let mut unique = List<usize>.new()
+    let mut i = lo
+    while i < hi {
+        let mut count: usize = 0
+        let mut j = lo
+        while j < hi {
+            if seq[i] == seq[j] {
+                count = count + 1
+                if count > 1 {
+                    break
+                }
+            }
+            j = j + 1
+        }
+        if count == 1 {
+            unique.push(i)
+        }
+        i = i + 1
+    }
+    unique
+}
+
+/// Computes the longest increasing subsequence of `pairs[k].1`, returning the chosen `(old_idx, new_idx)` pairs.
+priv fn lis_pairs(pairs: &List<(usize, usize)>): List<(usize, usize)> {
+    let count = pairs.len()
+    if count == 0 {
+        return List<(usize, usize)>.new()
+    }
+    let mut tails = List<usize>.new()
+    let mut prev = List<Option<usize>>.new()
+    let mut i: usize = 0
+    while i < count {
+        prev.push(Option.None)
+        i = i + 1
+    }
+
+    i = 0
+    while i < count {
+        let val = pairs[i].1
+        let mut lo: usize = 0
+        let mut hi = tails.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if pairs[tails[mid]].1 < val {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        if lo > 0 {
+            prev[i] = Option.Some(tails[lo - 1])
+        }
+        if lo == tails.len() {
+            tails.push(i)
+        } else {
+            tails[lo] = i
+        }
+        i = i + 1
+    }
+
+    let mut rev = List<(usize, usize)>.new()
+    let mut cur = Option.Some(tails[tails.len() - 1])
+    while true {
+        match cur {
+            Option.Some(idx) => {
+                rev.push(pairs[idx])
+                cur = prev[idx]
+            }
+            Option.None => break,
+        }
+    }
+    let mut out = List<(usize, usize)>.new()
+    let mut k = rev.len()
+    while k > 0 {
+        k = k - 1
+        out.push(rev[k])
+    }
+    out
+}
+
+priv fn patience_range<T: Eq>(
+    old: [T],
+    old_lo: usize,
+    old_hi: usize,
+    new: [T],
+    new_lo: usize,
+    new_hi: usize,
+    ops: &mut List<DiffOp>,
+) {
+    let prefix = common_prefix(old, old_lo, old_hi, new, new_lo, new_hi)
+    push_equal(ops, old_lo, new_lo, prefix)
+    let o0 = old_lo + prefix
+    let n0 = new_lo + prefix
+
+    let suffix = common_suffix(old, o0, old_hi, new, n0, new_hi)
+    let o1 = old_hi - suffix
+    let n1 = new_hi - suffix
+
+    if o0 == o1 {
+        push_insert(ops, n0, n1 - n0)
+        push_equal(ops, o1, n1, suffix)
+        return
+    }
+    if n0 == n1 {
+        push_delete(ops, o0, o1 - o0)
+        push_equal(ops, o1, n1, suffix)
+        return
+    }
+
+    let uniq_old = find_unique_indices(old, o0, o1)
+    let uniq_new = find_unique_indices(new, n0, n1)
+    let mut pairs = List<(usize, usize)>.new()
+    for oi in uniq_old.iter() {
+        for ni in uniq_new.iter() {
+            if old[oi] == new[ni] {
+                pairs.push((oi, ni))
+                break
+            }
+        }
+    }
+
+    if pairs.is_empty() {
+        myers_range(old, o0, o1, new, n0, n1, ops)
+        push_equal(ops, o1, n1, suffix)
+        return
+    }
+
+    let anchors = lis_pairs(&pairs)
+    let mut cur_o = o0
+    let mut cur_n = n0
+    for anchor in anchors.iter() {
+        let ao = anchor.0
+        let an = anchor.1
+        patience_range(old, cur_o, ao, new, cur_n, an, ops)
+        push_equal(ops, ao, an, 1)
+        cur_o = ao + 1
+        cur_n = an + 1
+    }
+    patience_range(old, cur_o, o1, new, cur_n, n1, ops)
+    push_equal(ops, o1, n1, suffix)
+}
+
+/// Finds the best anchor run `(old_start, new_start, len)` for histogram diff over `[o0..o1]` and `[n0..n1]`.
+priv fn histogram_best_anchor<T: Eq>(
+    old: [T],
+    o0: usize,
+    o1: usize,
+    new: [T],
+    n0: usize,
+    n1: usize,
+): Option<(usize, usize, usize)> {
+    let mut best_count = HISTOGRAM_MAX_CHAIN + 1
+    let mut best_len: usize = 0
+    let mut best_o: usize = 0
+    let mut best_n: usize = 0
+    let mut found = false
+
+    let mut ni = n0
+    while ni < n1 {
+        // Count occurrences of `new[ni]` in `old[o0..o1]`, stopping early if over the chain cap.
+        let mut count: usize = 0
+        let mut oi = o0
+        while oi < o1 {
+            if old[oi] == new[ni] {
+                count = count + 1
+                if count > HISTOGRAM_MAX_CHAIN {
+                    break
+                }
+            }
+            oi = oi + 1
+        }
+        if count > 0 && count <= HISTOGRAM_MAX_CHAIN && count <= best_count {
+            let mut try_o = o0
+            while try_o < o1 {
+                if old[try_o] == new[ni] {
+                    // Extend backwards and forwards to capture the full matching contiguous run.
+                    let mut bs = try_o
+                    let mut bn = ni
+                    while bs > o0 && bn > n0 && old[bs - 1] == new[bn - 1] {
+                        bs = bs - 1
+                        bn = bn - 1
+                    }
+                    let mut es = try_o + 1
+                    let mut en = ni + 1
+                    while es < o1 && en < n1 && old[es] == new[en] {
+                        es = es + 1
+                        en = en + 1
+                    }
+                    let run_len = es - bs
+                    if !found || run_len > best_len || (run_len == best_len && count < best_count) {
+                        found = true
+                        best_count = count
+                        best_len = run_len
+                        best_o = bs
+                        best_n = bn
+                    }
+                }
+                try_o = try_o + 1
+            }
+        }
+        ni = ni + 1
+    }
+
+    if found {
+        Option.Some((best_o, best_n, best_len))
+    } else {
+        Option.None
+    }
+}
+
+priv fn histogram_range<T: Eq>(
+    old: [T],
+    old_lo: usize,
+    old_hi: usize,
+    new: [T],
+    new_lo: usize,
+    new_hi: usize,
+    ops: &mut List<DiffOp>,
+) {
+    let prefix = common_prefix(old, old_lo, old_hi, new, new_lo, new_hi)
+    push_equal(ops, old_lo, new_lo, prefix)
+    let o0 = old_lo + prefix
+    let n0 = new_lo + prefix
+
+    let suffix = common_suffix(old, o0, old_hi, new, n0, new_hi)
+    let o1 = old_hi - suffix
+    let n1 = new_hi - suffix
+
+    if o0 == o1 {
+        push_insert(ops, n0, n1 - n0)
+        push_equal(ops, o1, n1, suffix)
+        return
+    }
+    if n0 == n1 {
+        push_delete(ops, o0, o1 - o0)
+        push_equal(ops, o1, n1, suffix)
+        return
+    }
+
+    match histogram_best_anchor(old, o0, o1, new, n0, n1) {
+        Option.Some((ao, an, alen)) => {
+            histogram_range(old, o0, ao, new, n0, an, ops)
+            push_equal(ops, ao, an, alen)
+            histogram_range(old, ao + alen, o1, new, an + alen, n1, ops)
+        }
+        Option.None => myers_range(old, o0, o1, new, n0, n1, ops),
+    }
+    push_equal(ops, o1, n1, suffix)
+}

@@ -88,5 +88,38 @@ export async function verify(){
  let rejected = false;
  try { await delayed; } catch (error) { rejected = error.name === "AbortError"; }
  if (!rejected || staleGuestRan || !staleGuestDisposed) throw Error("cancelled mount leaked a late guest");
+ const css = document.createElement("style");
+ css.textContent = ".sized-canvas { width: 61px; }";
+ document.head.append(css);
+ const configuredCanvas = document.createElement("canvas");
+ configuredCanvas.className = "sized-canvas";
+ document.body.append(configuredCanvas);
+ let reads = 0, start, config = 1 | (321 << 1) | (123 << 15);
+ const configFixture = {async instantiate() { return {
+     run() { return 0; },
+     hasExport(name) { return name === "radish_web_config"; },
+     callExport(name, ...args) {
+         if (name === "radish_web_config") { reads++; return config; }
+         if (name === "radish_web_start") start = args;
+         return 0;
+     },
+     dispose() {},
+ }; }};
+ const configured = await mountRadish({canvas: configuredCanvas, module: configFixture, gpu: {}});
+ if (reads !== 1 || start[0] !== 61 || start[1] !== 123 || (start[3] & 1) !== 1) {
+     throw Error("guest config or stylesheet precedence: " + JSON.stringify({reads, start}));
+ }
+ configured.dispose();
+ if (configuredCanvas.style.height || configuredCanvas.height !== 150) throw Error("guest config style leaked");
+ const overridden = await mountRadish({canvas: configuredCanvas, module: configFixture, gpu: {}, renderer: "auto"});
+ if (reads !== 2 || (start[3] & 1) !== 0) throw Error("host renderer override ignored");
+ overridden.dispose();
+ config = 1 << 29;
+ let badConfig = false;
+ try { await mountRadish({canvas: configuredCanvas, module: configFixture, gpu: {}}); }
+ catch (error) { badConfig = error instanceof RangeError; }
+ if (!badConfig || configuredCanvas.style.height) throw Error("invalid guest config was not refused");
+ css.remove();
+ configuredCanvas.remove();
  return "Radish browser host lifecycle passed";
 }

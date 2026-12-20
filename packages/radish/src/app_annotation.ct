@@ -1,0 +1,18 @@
+//! Typed startup declarations consumed by the Radish CLI's app wrapper.
+
+priv use app.App
+priv use browser_options.BrowserOptions
+priv use startup_options.RunOptions
+
+/// Supplies desktop options for this exact model and message type.
+interface DesktopConfig<Model, Message> {
+    fn options(): RunOptions<Model, Message>
+}
+
+/// Describe the initial model factory and optional launch settings for `radish app`.
+annotation radish_app on fn {
+    model: struct impl App<message>,
+    message: type impl Clone,
+    desktop: Option<struct impl DesktopConfig<model, message>> = Option.None,
+    browser: Option<fn(): BrowserOptions> = Option.None,
+}

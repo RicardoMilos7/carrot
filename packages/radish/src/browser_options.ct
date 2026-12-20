@@ -1,0 +1,48 @@
+//! Optional, bounded defaults the Carrot app supplies to its browser host.
+
+enum BrowserRenderMode : Copy, Clone, Eq, Debug {
+    /// Prefer WebGPU and fall back to Canvas 2D.
+    Auto,
+    /// Use the software renderer and Canvas 2D.
+    Canvas2d,
+}
+
+struct BrowserOptions : Copy, Clone, Eq, Debug {
+    priv width: i32,
+    priv height: i32,
+    priv mode: BrowserRenderMode,
+}
+
+priv fn bounded_axis(value: i32): i32 {
+    if value < 0 {
+        0
+    } else if value > 8192 {
+        8192
+    } else {
+        value
+    }
+}
+
+BrowserOptions {
+    /// Use the host canvas size and automatic rendering.
+    fn new(): BrowserOptions {
+        BrowserOptions { width: 0, height: 0, mode: BrowserRenderMode.Auto }
+    }
+
+    /// Set default canvas dimensions in CSS pixels. Zero leaves an axis to
+    /// the host; other values are bounded to 1–8192.
+    fn size(self, width: i32, height: i32): BrowserOptions {
+        BrowserOptions { width: bounded_axis(width), height: bounded_axis(height), mode: self.mode }
+    }
+
+    /// Set the preferred browser presentation mode.
+    fn renderer(self, mode: BrowserRenderMode): BrowserOptions {
+        BrowserOptions { width: self.width, height: self.height, mode }
+    }
+
+    /// Scalar host ABI used by the generated browser entry point.
+    fn host_config(&self): i32 {
+        let software = if self.mode == BrowserRenderMode.Canvas2d { 1 } else { 0 }
+        software + self.width * 2 + self.height * 32768
+    }
+}

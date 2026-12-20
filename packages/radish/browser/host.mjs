@@ -63,7 +63,7 @@ const sameCanvasWidth = (a, b) => Math.abs(a - b) < 0.75;
  * WebGPU and falls back to Canvas 2D on unavailable adapters or device loss.
  */
 export async function mountRadish({
-    canvas, module, source, renderer = "auto", gpu = undefined, functions, signal,
+    canvas, module, source, renderer, gpu = undefined, functions, signal,
     label = canvas?.getAttribute("aria-label") || "Radish application",
     args = [], onFrame, onCanvasChanged, onRendererChanged, onError,
 } = {}) {
@@ -72,7 +72,7 @@ export async function mountRadish({
     if (!win || !(canvas instanceof win.HTMLCanvasElement) || !canvas.isConnected) {
         throw new TypeError("Radish needs a connected HTMLCanvasElement");
     }
-    if (!["auto", "canvas2d"].includes(renderer)) throw new TypeError("Invalid Radish renderer mode");
+    if (renderer !== undefined && !["auto", "canvas2d"].includes(renderer)) throw new TypeError("Invalid Radish renderer mode");
     if (mounted.has(canvas)) throw new Error("This Radish canvas is already mounted");
     signal?.throwIfAborted();
 
@@ -81,7 +81,7 @@ export async function mountRadish({
         backend: canvas.getAttribute("data-radish-renderer"), width: canvas.width, height: canvas.height,
         widthStyle: canvas.style.width, heightStyle: canvas.style.height, touchAction: canvas.style.touchAction,
     };
-    const webgpu = renderer !== "canvas2d" && Boolean(gpu === undefined ? win.navigator?.gpu : gpu);
+    let webgpu = renderer !== "canvas2d" && Boolean(gpu === undefined ? win.navigator?.gpu : gpu);
     // Browsers allow a single context type per canvas. Keep two independent
     // canvases, but attach exactly one. The caller's canvas is the CPU target.
     const gpuCanvas = webgpu ? canvas.cloneNode(false) : null;
@@ -269,6 +269,35 @@ export async function mountRadish({
         }
         if (!canvas.isConnected) throw new Error("Radish canvas was removed while loading");
         expect(app.run(args), "initialization");
+        if (app.hasExport?.("radish_web_config")) {
+            const config = call("radish_web_config");
+            const width = (config >>> 1) & 0x3fff;
+            const height = (config >>> 15) & 0x3fff;
+            if (!Number.isInteger(config) || config < 0 || config > 0x1fffffff
+                || width > maxAxis || height > maxAxis) {
+                throw new RangeError("Invalid Radish app browser configuration");
+            }
+            if (renderer === undefined && (config & 1)) webgpu = false;
+            // Leave caller-provided inline or stylesheet dimensions in control. A canvas
+            // with intrinsic sizing follows its width/height attribute; probe before start
+            // while its backing store is unused, and restore the exact attribute.
+            const defaults = {width, height};
+            const before = canvas.getBoundingClientRect();
+            const apply = [];
+            for (const axis of ["width", "height"]) {
+                if (!defaults[axis] || canvas.style[axis]) continue;
+                const previousAttribute = canvas.getAttribute(axis);
+                canvas[axis] = canvas[axis] === 1 ? 2 : 1;
+                const followsIntrinsic = !sameCanvasWidth(before[axis], canvas.getBoundingClientRect()[axis]);
+                if (previousAttribute === null) canvas.removeAttribute(axis);
+                else canvas.setAttribute(axis, previousAttribute);
+                if (followsIntrinsic) apply.push(axis);
+            }
+            for (const axis of apply) {
+                canvas.style[axis] = `${defaults[axis]}px`;
+                intrinsic.set(axis, canvas.style[axis]);
+            }
+        }
         for (const target of [canvas, gpuCanvas]) {
             if (!target) continue;
             if (!target.hasAttribute("tabindex")) target.tabIndex = 0;

@@ -1,0 +1,18 @@
+# Fixture for the kv package (issue #601; spec/kv.md). Lines are tab-separated operations:
+#   put <key> <value>, del <key>, get <key> <value|none>, range <low> <high> <comma-separated keys>,
+#   prefix <prefix> <comma-separated keys>.
+# The put and del operations are applied in one transaction, committed, and then the get, range, and prefix
+# expectations are checked by reopening the database in a fresh read transaction.
+put	gamma	3
+put	alpha	1
+put	pre/2	b
+put	beta	2
+put	pre/1	a
+del	beta
+get	alpha	1
+get	beta	none
+get	pre/2	b
+range	alpha	pre/2	alpha,gamma,pre/1,pre/2
+range	a	pre/1	alpha,gamma,pre/1
+prefix	pre/	pre/1,pre/2
+prefix	a	alpha

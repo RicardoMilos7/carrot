@@ -1,0 +1,16 @@
+# kind	locale	style	date_or_time	expected
+date	en-US	short	2026-03-15	3/15/26
+date	en-US	medium	2026-03-15	Mar 15, 2026
+date	en-US	long	2026-03-15	March 15, 2026
+date	en-US	full	2026-03-15	Sunday, March 15, 2026
+date	en-GB	short	2026-03-15	15/03/2026
+date	de-DE	medium	2026-03-15	15.03.2026
+date	de-DE	long	2026-03-15	15. März 2026
+date	es-ES	long	2026-03-15	15 de marzo de 2026
+date	fr-FR	long	2026-03-15	15 mars 2026
+date	ja-JP	long	2026-03-15	2026年3月15日
+date	ja-JP	full	2026-03-15	2026年3月15日日曜日
+time	en-US	short	14:05:09	2:05 PM
+time	en-US-u-hc-h23	short	14:05:09	14:05
+time	de-DE	short	14:05:09	14:05
+time	ja-JP	medium	14:05:09	14:05:09

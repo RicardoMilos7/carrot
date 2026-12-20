@@ -540,6 +540,10 @@ jobs:
       - name: Check the datetime package
         if: matrix.part == 'tools-pkg-runtime'
         run: target/carrot_test_driver check_datetime
+      # The `i18n` official package (issue #583; spec/i18n.md): BCP 47 locales, CLDR plurals, numbers, currencies, dates, and Fluent messages.
+      - name: Check the i18n package
+        if: matrix.part == 'tools-pkg-runtime'
+        run: target/carrot_test_driver check_i18n
       # The `log` official package (issue #563): structured logging, spans, env filters, and sinks.
       - name: Check the log package
         if: matrix.part == 'tools-pkg-runtime'
@@ -563,6 +567,11 @@ jobs:
       - name: Check the filelock package
         if: matrix.part == 'tools-pkg-runtime'
         run: target/carrot_test_driver check_filelock
+      # The `kv` official package (issue #601): the fixture vectors, cross-process reader/writer isolation, and
+      # killing a committing writer at varied points before verifying the reopened store.
+      - name: Check the kv package
+        if: matrix.part == 'tools-pkg-runtime'
+        run: target/carrot_test_driver check_kv
       # The `html`, `markdown`, and `template` official packages (issues #1309, #545, #546): the HTML parser and
       # sanitizer, CommonMark and GFM, and the template engine with contextual escaping.
       - name: Check the html package
@@ -608,6 +617,10 @@ jobs:
       - name: Check the semver package
         if: matrix.part == 'tools-pkg-runtime'
         run: target/carrot_test_driver check_semver
+      # The `diff` official package (issue #585; spec/diff.md): Myers/patience/histogram, unified/inline, patches.
+      - name: Check the diff package
+        if: matrix.part == 'tools-pkg-runtime'
+        run: target/carrot_test_driver check_diff
       # The `dns` official package (issue #552; spec/dns.md): wire codec, resolv.conf, cache, DoT/DoH, Happy Eyeballs.
       - name: Check the dns package
         if: matrix.part == 'tools-pkg-net'
@@ -847,7 +860,7 @@ jobs:
         run: target/carrot_test_driver m01 m02 m03 m04 m05 m06 m07 m08 m09 m10 m11 m12 m13 m14 m15 m16 m17 m18 m19 m20 m21
       - name: Conformance tests (m22-s3)
         if: matrix.part == 'debug-2'
-        run: target/carrot_test_driver -v m22 m23 m24 s2_tasks s2_channels s2_shared s2_io s3_bench s3_scripts s3_serialize s3_crypto s3_math s3_compress s3_archive s3_dns s3_http s3_proxy s3_tls s3_db s3_tui s3_regex s3_parser s3_parallel s3_glob s3_concurrency s3_subprocess s3_graphics s3_fonts s3_radish s3_ui s3_unicode int128 compound_assign rest_patterns struct_update array_patterns target_typing edition2027
+        run: target/carrot_test_driver -v m22 m23 m24 s2_tasks s2_channels s2_shared s2_io s3_bench s3_scripts s3_serialize s3_crypto s3_math s3_compress s3_archive s3_dns s3_http s3_proxy s3_tls s3_db s3_kv s3_tui s3_regex s3_parser s3_parallel s3_glob s3_concurrency s3_subprocess s3_graphics s3_fonts s3_radish s3_ui s3_unicode s3_diff int128 compound_assign rest_patterns struct_update array_patterns target_typing edition2027
       - name: Conformance tests under AddressSanitizer (scheduled)
         if: matrix.part == 'debug-1' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         run: target/carrot_test_driver --sanitize address m01 m02 m03 m04 m05 m06 m07 m08 m09 m10 m11 m12 m13 m14 m15 m16 m17 m18 m19 m20 m21 m22 m23 m24
@@ -857,7 +870,7 @@ jobs:
         run: target/carrot_test_driver --release m01 m02 m03 m04 m05 m06 m07 m08 m09 m10 m11 m12 m13 m14 m15 m16 m17 m18 m19 m20 m21
       - name: Conformance tests (release profile, m22-s3)
         if: matrix.part == 'release-2'
-        run: target/carrot_test_driver -v --release m22 m23 m24 s2_tasks s2_channels s2_shared s2_io s3_bench s3_scripts s3_serialize s3_crypto s3_math s3_compress s3_archive s3_dns s3_http s3_proxy s3_tls s3_db s3_tui s3_regex s3_parser s3_parallel s3_glob s3_concurrency s3_subprocess s3_graphics s3_fonts s3_radish s3_ui s3_unicode int128 compound_assign rest_patterns struct_update array_patterns target_typing edition2027
+        run: target/carrot_test_driver -v --release m22 m23 m24 s2_tasks s2_channels s2_shared s2_io s3_bench s3_scripts s3_serialize s3_crypto s3_math s3_compress s3_archive s3_dns s3_http s3_proxy s3_tls s3_db s3_kv s3_tui s3_regex s3_parser s3_parallel s3_glob s3_concurrency s3_subprocess s3_graphics s3_fonts s3_radish s3_ui s3_unicode s3_diff int128 compound_assign rest_patterns struct_update array_patterns target_typing edition2027
       - name: Incremental equivalence sweep
         if: matrix.part == 'unit'
         env:
@@ -1313,6 +1326,10 @@ jobs:
       - name: Check the datetime package
         if: matrix.part == 'tools-pkg-runtime'
         run: target/carrot_test_driver check_datetime
+      # The `i18n` official package (issue #583; spec/i18n.md): BCP 47 locales, CLDR plurals, numbers, currencies, dates, and Fluent messages.
+      - name: Check the i18n package
+        if: matrix.part == 'tools-pkg-runtime'
+        run: target/carrot_test_driver check_i18n
       # The `log` official package (issue #563): structured logging, spans, env filters, and sinks.
       - name: Check the log package
         if: matrix.part == 'tools-pkg-runtime'
@@ -1336,6 +1353,11 @@ jobs:
       - name: Check the filelock package
         if: matrix.part == 'tools-pkg-runtime'
         run: target/carrot_test_driver check_filelock
+      # The `kv` official package (issue #601): the fixture vectors, cross-process reader/writer isolation, and
+      # killing a committing writer at varied points before verifying the reopened store.
+      - name: Check the kv package
+        if: matrix.part == 'tools-pkg-runtime'
+        run: target/carrot_test_driver check_kv
       # The `html`, `markdown`, and `template` official packages (issues #1309, #545, #546): the HTML parser and
       # sanitizer, CommonMark and GFM, and the template engine with contextual escaping.
       - name: Check the html package
@@ -1381,6 +1403,10 @@ jobs:
       - name: Check the semver package
         if: matrix.part == 'tools-pkg-runtime'
         run: target/carrot_test_driver check_semver
+      # The `diff` official package (issue #585; spec/diff.md): Myers/patience/histogram, unified/inline, patches.
+      - name: Check the diff package
+        if: matrix.part == 'tools-pkg-runtime'
+        run: target/carrot_test_driver check_diff
       # The `dns` official package (issue #552; spec/dns.md): wire codec, resolv.conf, cache, DoT/DoH, Happy Eyeballs.
       - name: Check the dns package
         if: matrix.part == 'tools-pkg-net'
@@ -1608,13 +1634,13 @@ jobs:
         run: target/carrot_test_driver -v m01 m02 m03 m04 m05 m06 m07 m08 m09 m10 m11 m12 m13 m14 m15 m16 m17 m18 m19 m20 m21
       - name: Conformance tests (m22-s3)
         if: matrix.part == 'debug-2'
-        run: target/carrot_test_driver -v m22 m23 m24 s2_tasks s2_channels s2_shared s2_io s3_bench s3_scripts s3_serialize s3_crypto s3_math s3_compress s3_archive s3_dns s3_http s3_proxy s3_tls s3_db s3_tui s3_regex s3_parser s3_parallel s3_glob s3_concurrency s3_subprocess s3_graphics s3_fonts s3_radish s3_ui s3_unicode int128 compound_assign rest_patterns struct_update array_patterns target_typing edition2027
+        run: target/carrot_test_driver -v m22 m23 m24 s2_tasks s2_channels s2_shared s2_io s3_bench s3_scripts s3_serialize s3_crypto s3_math s3_compress s3_archive s3_dns s3_http s3_proxy s3_tls s3_db s3_kv s3_tui s3_regex s3_parser s3_parallel s3_glob s3_concurrency s3_subprocess s3_graphics s3_fonts s3_radish s3_ui s3_unicode s3_diff int128 compound_assign rest_patterns struct_update array_patterns target_typing edition2027
       - name: Conformance tests (release profile, m01-m21)
         if: matrix.part == 'release-1'
         run: target/carrot_test_driver -v --release m01 m02 m03 m04 m05 m06 m07 m08 m09 m10 m11 m12 m13 m14 m15 m16 m17 m18 m19 m20 m21
       - name: Conformance tests (release profile, m22-s3)
         if: matrix.part == 'release-2'
-        run: target/carrot_test_driver -v --release m22 m23 m24 s2_tasks s2_channels s2_shared s2_io s3_bench s3_scripts s3_serialize s3_crypto s3_math s3_compress s3_archive s3_dns s3_http s3_proxy s3_tls s3_db s3_tui s3_regex s3_parser s3_parallel s3_glob s3_concurrency s3_subprocess s3_graphics s3_fonts s3_radish s3_ui s3_unicode int128 compound_assign rest_patterns struct_update array_patterns target_typing edition2027
+        run: target/carrot_test_driver -v --release m22 m23 m24 s2_tasks s2_channels s2_shared s2_io s3_bench s3_scripts s3_serialize s3_crypto s3_math s3_compress s3_archive s3_dns s3_http s3_proxy s3_tls s3_db s3_kv s3_tui s3_regex s3_parser s3_parallel s3_glob s3_concurrency s3_subprocess s3_graphics s3_fonts s3_radish s3_ui s3_unicode s3_diff int128 compound_assign rest_patterns struct_update array_patterns target_typing edition2027
       - name: Channel and shared-state stress tests (repeated, debug)
         if: matrix.part == 'debug-1'
         run: |
@@ -2145,6 +2171,10 @@ jobs:
       - name: Check the datetime package
         if: matrix.part == 'tools-pkg-runtime'
         run: target/carrot_test_driver check_datetime
+      # The `i18n` official package (issue #583; spec/i18n.md): BCP 47 locales, CLDR plurals, numbers, currencies, dates, and Fluent messages.
+      - name: Check the i18n package
+        if: matrix.part == 'tools-pkg-runtime'
+        run: target/carrot_test_driver check_i18n
       # The `log` official package (issue #563): structured logging, spans, env filters, and sinks.
       - name: Check the log package
         if: matrix.part == 'tools-pkg-runtime'
@@ -2168,6 +2198,11 @@ jobs:
       - name: Check the filelock package
         if: matrix.part == 'tools-pkg-runtime'
         run: target/carrot_test_driver check_filelock
+      # The `kv` official package (issue #601): the fixture vectors, cross-process reader/writer isolation, and
+      # killing a committing writer at varied points before verifying the reopened store.
+      - name: Check the kv package
+        if: matrix.part == 'tools-pkg-runtime'
+        run: target/carrot_test_driver check_kv
       # The `html`, `markdown`, and `template` official packages (issues #1309, #545, #546): the HTML parser and
       # sanitizer, CommonMark and GFM, and the template engine with contextual escaping.
       - name: Check the html package
@@ -2213,6 +2248,10 @@ jobs:
       - name: Check the semver package
         if: matrix.part == 'tools-pkg-runtime'
         run: target/carrot_test_driver check_semver
+      # The `diff` official package (issue #585; spec/diff.md): Myers/patience/histogram, unified/inline, patches.
+      - name: Check the diff package
+        if: matrix.part == 'tools-pkg-runtime'
+        run: target/carrot_test_driver check_diff
       # The `dns` official package (issue #552; spec/dns.md): wire codec, resolv.conf, cache, DoT/DoH, Happy Eyeballs.
       - name: Check the dns package
         if: matrix.part == 'tools-pkg-net'
@@ -2437,13 +2476,13 @@ jobs:
         run: target/carrot_test_driver m01 m02 m03 m04 m05 m06 m07 m08 m09 m10 m11 m12 m13 m14 m15 m16 m17 m18 m19 m20 m21
       - name: Conformance tests (m22-s3)
         if: matrix.part == 'debug-2'
-        run: target/carrot_test_driver -v m22 m23 m24 s2_tasks s2_channels s2_shared s2_io s3_bench s3_scripts s3_serialize s3_crypto s3_math s3_compress s3_archive s3_dns s3_http s3_proxy s3_tls s3_db s3_tui s3_regex s3_parser s3_parallel s3_glob s3_concurrency s3_subprocess s3_graphics s3_fonts s3_radish s3_ui s3_unicode int128 edition2027
+        run: target/carrot_test_driver -v m22 m23 m24 s2_tasks s2_channels s2_shared s2_io s3_bench s3_scripts s3_serialize s3_crypto s3_math s3_compress s3_archive s3_dns s3_http s3_proxy s3_tls s3_db s3_kv s3_tui s3_regex s3_parser s3_parallel s3_glob s3_concurrency s3_subprocess s3_graphics s3_fonts s3_radish s3_ui s3_unicode s3_diff int128 edition2027
       - name: Conformance tests (release profile, m01-m21)
         if: matrix.part == 'release-1'
         run: target/carrot_test_driver --release m01 m02 m03 m04 m05 m06 m07 m08 m09 m10 m11 m12 m13 m14 m15 m16 m17 m18 m19 m20 m21
       - name: Conformance tests (release profile, m22-s3)
         if: matrix.part == 'release-2'
-        run: target/carrot_test_driver -v --release m22 m23 m24 s2_tasks s2_channels s2_shared s2_io s3_bench s3_scripts s3_serialize s3_crypto s3_math s3_compress s3_archive s3_dns s3_http s3_proxy s3_tls s3_db s3_tui s3_regex s3_parser s3_parallel s3_glob s3_concurrency s3_subprocess s3_graphics s3_fonts s3_radish s3_ui s3_unicode int128 edition2027
+        run: target/carrot_test_driver -v --release m22 m23 m24 s2_tasks s2_channels s2_shared s2_io s3_bench s3_scripts s3_serialize s3_crypto s3_math s3_compress s3_archive s3_dns s3_http s3_proxy s3_tls s3_db s3_kv s3_tui s3_regex s3_parser s3_parallel s3_glob s3_concurrency s3_subprocess s3_graphics s3_fonts s3_radish s3_ui s3_unicode s3_diff int128 edition2027
       - name: Channel and shared-state stress tests (repeated, debug)
         if: matrix.part == 'debug-1'
         run: |

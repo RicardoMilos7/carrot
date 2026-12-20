@@ -70,6 +70,12 @@ Official packages today:
   themes, display lists, and developer inspection helpers (issue #271; `spec/ui.md`).
 - [`unicode`](unicode/README.md) — grapheme boundaries, cluster-aware cursor navigation, width, and paragraph direction
   from pinned Unicode 15.1 data (issue #581; `spec/unicode.md`).
+- [`i18n`](i18n/README.md) — BCP 47 locales and CLDR fallback chains, cardinal/ordinal plural rules, number, currency,
+  and date formatting on `datetime`, and Fluent (`.ftl`) message bundles with compile-time argument checking
+  (issue #583; `spec/i18n.md`).
+- [`diff`](diff/README.md) — Myers, patience, and histogram diff over any `Eq` sequence, line/word/character diffs,
+  unified and inline (word-level) rendering with optional ANSI color, and unified patch parsing/application with fuzz
+  and offset (issue #585; `spec/diff.md`).
 - `websocket` — RFC 6455 WebSocket handshake and frame protocol on top of `http`, `crypto`, and tasks, with ping/pong
   and close handling (issue #263; `packages/websocket/README.md`).
 - `url` — WHATWG URL parsing and serializing: the full state machine with IDNA/punycode, IPv4/IPv6, and opaque
@@ -97,6 +103,9 @@ Official packages today:
   (issue #557; `packages/oauth/README.md`, `spec/oauth.md`).
 - `bincode` — compact, fast, non-self-describing binary serialization (varint and fixed-width integers, endianness,
   safety limits, and trailing optional fields) on the serialization framework (issue #540; `packages/bincode/README.md`).
+- `kv` - a single-file, crash-safe embedded key-value store: a copy-on-write B-tree with checksummed alternating meta
+  pages, ACID transactions with one writer and many readers, ordered iteration, range and prefix scans, and typed
+  tables through `bincode` (issue #601; `spec/kv.md`, `packages/kv/README.md`).
 - `msgpack` — MessagePack reader and writer on the serialization framework: all MessagePack types including `ext` and
   `Timestamp`, compact and width-preserving encoding, zero-copy `str`/`bin` views, streaming with depth and size limits,
   and byte-offset + field-path errors (issue #537; `packages/msgpack/README.md`).

@@ -1,0 +1,41 @@
+# kind	input	expected
+# kind: ok (canonical tag), lenient (canonical tag), err, chain (comma-separated fallback), dir (ltr/rtl)
+ok	en-us	en-US
+ok	SR-latn-rs	sr-Latn-RS
+ok	zh-cn	zh-Hans-CN
+ok	zh-tw	zh-Hant-TW
+ok	zh-hk	zh-Hant-HK
+ok	iw-IL	he-IL
+ok	in-ID	id-ID
+ok	ji	yi
+ok	es-419	es-419
+ok	ar-EG-u-nu-latn-hc-h23	ar-EG-u-nu-latn-hc-h23
+ok	en-US-x-pirate	en-US-x-pirate
+ok	x-custom	und-x-custom
+lenient	es_MX.UTF-8@modern	es-MX
+lenient	fr_CA.UTF-8	fr-CA
+lenient	C	und
+lenient	POSIX	und
+err		-
+err	en_US	-
+err	en--US	-
+err	en-	-
+err	e	-
+err	en-u-	-
+err	en-x-	-
+err	en-u-latn-u-arab	-
+chain	es-MX	es-MX,es-419,es
+chain	zh-Hant-TW	zh-Hant-TW,zh-Hant
+chain	zh-Hant-HK	zh-Hant-HK,zh-Hant
+chain	en-IN	en-IN,en-GB,en
+chain	en-AU	en-AU,en-GB,en
+chain	en-US-x-test	en-US-x-test,en-US,en
+chain	fr-CA	fr-CA,fr
+dir	ar-SA	rtl
+dir	he-IL	rtl
+dir	fa-IR	rtl
+dir	ur-PK	rtl
+dir	az-Arab	rtl
+dir	en-US	ltr
+dir	ja-JP	ltr
+dir	zh-Hans-CN	ltr

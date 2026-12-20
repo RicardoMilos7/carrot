@@ -1,0 +1,263 @@
+//! Unit tests for the key-value store (spec/kv.md). Each test runs in its own fresh working directory.
+
+use std.fs
+use std.serialize.{Deserialize, Serialize}
+
+use kv.{Database, KvErrorKind, Options, Table}
+
+struct Record : Clone, Eq, Debug, Serialize, Deserialize {
+    id: u64,
+    name: String,
+    tags: List<String>,
+}
+
+priv fn bytes_of(text: str): List<u8> {
+    text.as_bytes().to_list()
+}
+
+test "raw values commit, overwrite, delete, and reopen" {
+    let db = Database.open("raw.kv").unwrap()
+    let mut tx = db.begin_write().unwrap()
+    assert_eq(tx.put("z", "last".as_bytes()), Option.None)?
+    assert_eq(tx.put("a", "first".as_bytes()), Option.None)?
+    assert_eq(tx.put("z", "last2".as_bytes()).unwrap(), bytes_of("last"))?
+    assert_eq(tx.get("z").unwrap(), bytes_of("last2"))?
+    assert(tx.contains("a"))?
+    assert(!tx.contains("missing"))?
+    tx.commit().unwrap()
+
+    let reopened = Database.open("raw.kv").unwrap()
+    let snapshot = reopened.begin_read().unwrap()
+    assert_eq(snapshot.len(), 2)?
+    assert_eq(snapshot.keys(), List<String>.from(["a".to_string(), "z".to_string()]))?
+    assert_eq(snapshot.values(), List<List<u8>>.from([bytes_of("first"), bytes_of("last2")]))?
+    assert_eq(snapshot.get("a"), Option.Some(bytes_of("first")))?
+    assert_eq(snapshot.get("z"), Option.Some(bytes_of("last2")))?
+
+    let mut second = reopened.begin_write().unwrap()
+    assert_eq(second.delete("a").unwrap(), bytes_of("first"))?
+    assert(second.delete("missing").is_none())?
+    assert_eq(second.len(), 1)?
+    assert_eq(second.put("b", "".as_bytes()), Option.None)?
+    second.commit().unwrap()
+
+    let after = reopened.begin_read().unwrap()
+    assert_eq(
+        after.entries(),
+        List<(String, List<u8>)>.from([("b".to_string(), List<u8>.new()), ("z".to_string(), bytes_of("last2"))]),
+    )?
+    assert(after.get("a").is_none())?
+}
+
+test "ordered iteration, range scans, and prefix scans" {
+    let db = Database.open("order.kv").unwrap()
+    let mut tx = db.begin_write().unwrap()
+    for key in ["z", "b", "pre/2", "a", "pre/10", "pre/1"] {
+        let _ = tx.put(key, key.as_bytes())
+    }
+    let keys = List<String>.from([
+        "a".to_string(),
+        "b".to_string(),
+        "pre/1".to_string(),
+        "pre/10".to_string(),
+        "pre/2".to_string(),
+        "z".to_string(),
+    ])
+    assert_eq(tx.keys(), keys)?
+    assert_eq(tx.range("b", "pre/1").len(), 2)?
+    assert_eq(tx.range("b", "pre/1")[1].0, String.from("pre/1"))?
+    assert_eq(tx.range("z", "a").len(), 0)?
+    assert_eq(tx.prefix("pre/").len(), 3)?
+    assert_eq(tx.prefix("pre/")[1].0, String.from("pre/10"))?
+    let mut iter = tx.iter()
+    assert_eq(iter.next().unwrap().0, String.from("a"))?
+    assert_eq(iter.next().unwrap().0, String.from("b"))?
+    tx.commit().unwrap()
+
+    let snapshot = db.begin_read().unwrap()
+    assert_eq(snapshot.prefix("pre/").len(), 3)?
+    assert_eq(snapshot.range("pre/1", "pre/2").len(), 3)?
+    let mut it = snapshot.iter()
+    let mut seen = List<String>.new()
+    while let Option.Some((key, _value)) = it.next() {
+        seen.push(key)
+    }
+    assert_eq(seen, keys)?
+}
+
+test "rollback, own writes, and snapshot isolation" {
+    let db = Database.open("tx.kv").unwrap()
+    let mut first = db.begin_write().unwrap()
+    let _ = first.put("x", "1".as_bytes())
+    let _ = first.put("y", "2".as_bytes())
+    first.commit().unwrap()
+
+    let before = db.begin_read().unwrap()
+    let mut staged = db.begin_write().unwrap()
+    let _ = staged.put("x", "3".as_bytes())
+    let _ = staged.delete("y")
+    assert_eq(staged.get("x").unwrap(), bytes_of("3"))?
+    assert(staged.get("y").is_none())?
+    assert_eq(before.get("x").unwrap(), bytes_of("1"))?
+    staged.rollback()
+
+    let after_rollback = db.begin_read().unwrap()
+    assert_eq(after_rollback.get("x").unwrap(), bytes_of("1"))?
+    assert_eq(after_rollback.get("y").unwrap(), bytes_of("2"))?
+
+    let mut commit = db.begin_write().unwrap()
+    let _ = commit.put("x", "4".as_bytes())
+    commit.commit().unwrap()
+    assert_eq(before.get("x").unwrap(), bytes_of("1"))?
+    let after_commit = db.begin_read().unwrap()
+    assert_eq(after_commit.get("x").unwrap(), bytes_of("4"))?
+}
+
+test "typed tables round-trip through bincode and stay separate" {
+    let db = Database.open("tables.kv").unwrap()
+    let records = Table<Record>.new("records")
+    let others = Table<Record>.new("other")
+    let raw = Record { id: 7, name: String.from("raw"), tags: List<String>.from(["x".to_string()]) }
+    let first = Record {
+        id: 1,
+        name: String.from("one"),
+        tags: List<String>.from(["a".to_string(), "b".to_string()]),
+    }
+    let second = Record { id: 2, name: String.from("two"), tags: List<String>.new() }
+
+    let mut tx = db.begin_write().unwrap()
+    tx.put_table(&records, "k1", &first).unwrap()
+    tx.put_table(&records, "k2", &second).unwrap()
+    tx.put_table(&others, "k1", &raw).unwrap()
+    let _ = tx.put("k1", "plain".as_bytes())
+    assert_eq(tx.get_table(&records, "k1").unwrap(), Option.Some(first.clone()))?
+    tx.commit().unwrap()
+
+    let snapshot = db.begin_read().unwrap()
+    assert_eq(snapshot.get_table(&records, "k1").unwrap(), Option.Some(first.clone()))?
+    assert_eq(snapshot.get_table(&others, "k1").unwrap(), Option.Some(raw.clone()))?
+    assert_eq(snapshot.get("k1").unwrap(), bytes_of("plain"))?
+    let all = snapshot.entries_table(&records).unwrap()
+    assert_eq(all.len(), 2)?
+    assert_eq(all[0].0, String.from("k1"))?
+    assert_eq(all[0].1.id, 1)?
+    assert_eq(all[1].1.id, 2)?
+    assert_eq(snapshot.range_table(&records, "k1", "k1").unwrap().len(), 1)?
+    assert_eq(snapshot.prefix_table(&records, "k").unwrap().len(), 2)?
+
+    let wrong = Table<u64>.new("records")
+    match snapshot.get_table(&wrong, "k1") {
+        Result.Ok(_) => panic("decoding a record as a u64 should fail"),
+        Result.Err(e) => assert_eq(e.kind(), KvErrorKind.Encoding)?,
+    }
+
+    let mut tx2 = db.begin_write().unwrap()
+    assert_eq(tx2.delete_table(&records, "k1").unwrap(), Option.Some(first))?
+    assert_eq(tx2.delete_table(&records, "missing").unwrap(), Option.None)?
+    tx2.commit().unwrap()
+    let final_snapshot = db.begin_read().unwrap()
+    assert_eq(final_snapshot.entries_table(&records).unwrap().len(), 1)?
+    assert_eq(final_snapshot.get_table(&others, "k1").unwrap(), Option.Some(raw))?
+}
+
+test "large values and many keys span pages and survive reopen" {
+    let db = Database.open("big.kv").unwrap()
+    let mut big = List<u8>.with_capacity(20000)
+    let mut i: usize = 0
+    while i < 20000 {
+        big.push((i % 251) as u8)
+        i = i + 1
+    }
+    let mut tx = db.begin_write().unwrap()
+    let _ = tx.put("big", big.as_slice())
+    let mut n: u32 = 0
+    while n < 300 {
+        let key = format("bulk/{:04}", n)
+        let value = format("value-{n}")
+        let _ = tx.put(key.as_str(), value.as_bytes())
+        n = n + 1
+    }
+    tx.commit().unwrap()
+
+    let reopened = Database.open("big.kv").unwrap()
+    let snapshot = reopened.begin_read().unwrap()
+    assert_eq(snapshot.get("big").unwrap(), big)?
+    let bulk = snapshot.prefix("bulk/")
+    assert_eq(bulk.len(), 300)?
+    assert_eq(bulk[0].0, String.from("bulk/0000"))?
+    assert_eq(bulk[299].0, String.from("bulk/0299"))?
+    assert_eq(bulk[42].1, bytes_of("value-42"))?
+
+    let mut delete_all = reopened.begin_write().unwrap()
+    n = 0
+    while n < 300 {
+        let key = format("bulk/{:04}", n)
+        assert(delete_all.delete(key.as_str()).is_some())?
+        n = n + 1
+    }
+    assert(delete_all.delete("big").is_some())?
+    delete_all.commit().unwrap()
+    let empty = reopened.begin_read().unwrap()
+    assert(empty.is_empty())?
+    assert_eq(empty.len(), 0)?
+    assert_eq(empty.entries().len(), 0)?
+}
+
+test "missing, empty, and corrupt files fail safely" {
+    let mut no_create = Options.new()
+    no_create.create = false
+    match Database.open_with("missing.kv", no_create) {
+        Result.Ok(_) => panic("opening a missing file without create should fail"),
+        Result.Err(e) => assert_eq(e.kind(), KvErrorKind.Io)?,
+    }
+
+    fs.write("empty.kv", "".as_bytes()).unwrap()
+    let mut no_create2 = Options.new()
+    no_create2.create = false
+    match Database.open_with("empty.kv", no_create2) {
+        Result.Ok(_) => panic("opening an empty file without create should fail"),
+        Result.Err(e) => assert_eq(e.kind(), KvErrorKind.Corrupt)?,
+    }
+    let created = Database.open("empty.kv").unwrap()
+    assert(created.begin_read().unwrap().is_empty())?
+
+    fs.write("garbage.kv", "this is not a key-value store".as_bytes()).unwrap()
+    match Database.open("garbage.kv") {
+        Result.Ok(_) => panic("opening garbage should fail"),
+        Result.Err(e) => assert_eq(e.kind(), KvErrorKind.Corrupt)?,
+    }
+
+    let valid = Database.open("corrupt.kv").unwrap()
+    let mut tx = valid.begin_write().unwrap()
+    let _ = tx.put("x", "y".as_bytes())
+    tx.commit().unwrap()
+    let mut bytes = fs.read("corrupt.kv").unwrap()
+    // The first commit wrote meta page 1; page 0 still holds the valid empty generation 0, so corrupting page 1
+    // falls back to the previous committed state.
+    bytes[4096] = bytes[4096] ^ 255
+    fs.write("corrupt.kv", bytes.as_slice()).unwrap()
+    let fallback = Database.open("corrupt.kv").unwrap()
+    assert(fallback.begin_read().unwrap().is_empty())?
+
+    // Corrupt both meta pages: neither meta page is valid.
+    bytes[0] = bytes[0] ^ 255
+    fs.write("corrupt.kv", bytes.as_slice()).unwrap()
+    match Database.open("corrupt.kv") {
+        Result.Ok(_) => panic("both meta pages invalid should fail"),
+        Result.Err(e) => assert_eq(e.kind(), KvErrorKind.Corrupt)?,
+    }
+
+    // A damaged data page with a valid meta page is reported as corrupt by its page checksum.
+    let damaged = Database.open("damaged.kv").unwrap()
+    let mut tx3 = damaged.begin_write().unwrap()
+    let _ = tx3.put("k", "v".as_bytes())
+    tx3.commit().unwrap()
+    let mut data_bytes = fs.read("damaged.kv").unwrap()
+    let page_two: usize = 2 * 4096 + 24 + 6
+    data_bytes[page_two] = data_bytes[page_two] ^ 255
+    fs.write("damaged.kv", data_bytes.as_slice()).unwrap()
+    match Database.open("damaged.kv") {
+        Result.Ok(_) => panic("a damaged data page should fail"),
+        Result.Err(e) => assert_eq(e.kind(), KvErrorKind.Corrupt)?,
+    }
+}

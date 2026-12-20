@@ -22,15 +22,28 @@ compiled for that example and lets you copy or download it.
 ## Build and serve an app
 
 Start from the [browser counter source](https://github.com/RicardoMilos7/carrot/blob/main/packages/radish/browser-examples/counter.ct).
-Its exported `radish_web_start` gives the runner an initial model and the size
-of the viewport. The counter, update, and view all run in compiled Carrot.
+Its entry point is the initial-model factory:
+
+```text
+#[radish_app(model: Counter, message: Msg)]
+fn init(): Counter {
+    Counter { count: 0 }
+}
+```
+
+The annotation is declared by the Radish package. The Radish CLI generates a wrapper that reads the typed annotation and provides
+`main` and the browser start, resize, frame, input, and stop exports before invoking Carrot. The generated start export passes the viewport and renderer
+settings from the host to Radish. The counter, update, and view all run in
+compiled Carrot. The same factory works for a desktop build when the app
+doesn't rely on browser-only services.
 
 From a checkout with a current compiler and a WebAssembly linker on `PATH`
-(or set `CARROT_WASM_LD` to an installed `wasm-ld`):
+(or set `CARROT_WASM_LD` to an installed `wasm-ld`), install the Radish CLI
+with `carrot install packages/radish-cli` and run:
 
 ```sh
 mkdir -p dist/packages
-carrot build --release --target wasm32-browser packages/radish/browser-examples/counter.ct -o dist/counter.wasm
+radish app packages/radish/browser-examples/counter.ct dist/counter.wasm --target wasm32-browser --release
 mkdir -p dist/packages/radish dist/packages/javascript
 cp -R packages/radish/browser dist/packages/radish/
 cp -R packages/javascript/browser dist/packages/javascript/
@@ -57,6 +70,36 @@ Serve the directory over HTTPS, or from loopback for local development. Use a
 server that serves `.wasm` as `application/wasm`; don't open the HTML as a
 `file:` URL. Use relative URLs when deploying under a GitHub Pages project or
 version path.
+
+## Use a custom host
+
+Use explicit `main` and `js fn radish_web_*` entry points instead of the
+annotation when you need to control the browser lifecycle yourself. Do not
+combine generated and manual entry points in the same executable.
+
+## Configure the app from Carrot
+
+Add `browser: browser_options` to the annotation to set browser defaults
+without editing the page. Add `BrowserOptions` and `BrowserRenderMode` to the
+Radish imports:
+
+```carrot fragment
+#[radish_app(model: Counter, message: Msg, browser: browser_options)]
+fn init(): Counter {
+    Counter { count: 0 }
+}
+
+fn browser_options(): BrowserOptions {
+    BrowserOptions.new().size(400, 240).renderer(BrowserRenderMode.Canvas2d)
+}
+```
+
+See the [complete configurable counter](../desktop/#start-an-app) for
+both the desktop provider and the browser factory on one annotation.
+Only the selected target calls its factory. The size is in CSS pixels;
+zero leaves that axis up to the host. A host can explicitly override
+the renderer, and can supply its own inline canvas sizing. Host capabilities
+and browser permissions are still controlled by the embedder.
 
 ## Choose a renderer
 

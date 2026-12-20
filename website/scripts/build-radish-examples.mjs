@@ -4,6 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFile
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { radishAppCommand } from './radish-app-command.mjs';
 import { examples } from '../src/components/radish/examples.ts';
 
 const repo = fileURLToPath(new URL('../..', import.meta.url));
@@ -31,7 +32,7 @@ function copyModule(name, staging) {
     copyFileSync(source, target);
 }
 
-function buildExample(example, staging, environment) {
+function buildExample(example, staging, environment, annotatedApp) {
     if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(example.id)) {
         throw new Error(`Invalid example ID: ${example.id}`);
     }
@@ -41,13 +42,16 @@ function buildExample(example, staging, environment) {
     mkdirSync(folder);
     const object = join(folder, 'app.wasm');
     console.log(`Building Radish demo: ${example.id}`);
-    const run = spawnSync(carrot, ['build', '--offline', '--release', '--target', 'wasm32-browser', source, '-o', object], {
+    const annotated = /^\s*#\[\s*radish_app\s*\(/m.test(readFileSync(source, 'utf8'));
+    const run = annotated ? annotatedApp(source, object, {target: 'wasm32-browser', release: true}) :
+        spawnSync(carrot, ['build', '--offline', '--release', '--target', 'wasm32-browser', source, '-o', object], {
         cwd: repo,
         env: environment,
         stdio: 'inherit',
         timeout: 240_000,
     });
     if (run.error || run.status !== 0) {
+        if (annotated) process.stderr.write((run.stdout ?? '') + (run.stderr ?? ''));
         throw new Error(`Failed to build ${relative(repo, source)}: ${run.error ?? run.signal ?? run.status}`);
     }
     const header = readFileSync(object).subarray(0, 8).toString('hex');
@@ -72,7 +76,8 @@ try {
         if (!hostModules.includes(entry)) throw new Error(`Required browser module is missing: ${entry}`);
     }
     for (const module of hostModules) copyModule(module, output);
-    for (const example of examples) buildExample(example, output, environment);
+    const annotatedApp = radishAppCommand(carrot, repo, staging, environment);
+    for (const example of examples) buildExample(example, output, environment, annotatedApp);
     const artwork = ['orchard.png', 'pulse.svg'].map((name) => {
         const path = `asset-studio/${name}`;
         copyFileSync(join(repo, 'packages/radish/examples/assets/gallery', name), join(output, path));

@@ -15,6 +15,10 @@ assert.equal(documentationSource('test \"native\" {}', { radish: true, info: 'no
 assert.match(tests.source, /fn main\(\) \{\}/);
 assert.equal(documentationSource('fn helper() {}', { radish: true }).command, 'run');
 
+const annotated = '#[radish_app(model: Counter, message: Msg)]\nfn init(): Counter { Counter.new() }';
+assert.deepEqual(documentationSource(annotated, { radish: true, info: 'no-run' }), { source: annotated, command: 'check' });
+assert.deepEqual(documentationSource(annotated, { radish: true }), { source: annotated, command: 'check' });
+
 // Use exactly the strings the cards and Architecture page render, without lossy regex extraction.
 const syntaxError = 'fn main( INVALID';
 const embedded = embeddedSources([{ id: 'card', source: syntaxError }], brokenAssertion);

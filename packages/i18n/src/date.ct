@@ -1,0 +1,473 @@
+//! Locale-aware date and time formatting over `datetime` types using CLDR LDML patterns.
+
+use datetime.{Date, DateTime, OffsetDateTime, Time, UtcOffset, Weekday, ZonedDateTime}
+
+use data.{CalendarNames, DatePatternSet, LocaleData, NumberingSystem}
+use locale.Locale
+
+/// Standard CLDR date/time verbosity tiers.
+enum DateStyle : Copy, Clone, Eq, Debug {
+    Short,
+    Medium,
+    Long,
+    Full,
+}
+
+DateStyle {
+    /// Parses a style name (`"short"`, `"medium"`, `"long"`, `"full"`).
+    fn from_str(s: str): Option<DateStyle> {
+        match s {
+            "short" => Option.Some(DateStyle.Short),
+            "medium" => Option.Some(DateStyle.Medium),
+            "long" => Option.Some(DateStyle.Long),
+            "full" => Option.Some(DateStyle.Full),
+            _ => Option.None,
+        }
+    }
+}
+
+/// Locale-aware formatter for `datetime` calendar and zoned values.
+struct DateFormat : Clone, Debug {
+    calendar: CalendarNames,
+    patterns: DatePatternSet,
+    numbering: NumberingSystem,
+    date_style: Option<DateStyle>,
+    time_style: Option<DateStyle>,
+    custom_pattern: Option<String>,
+}
+
+priv fn zero_pad(n: i32, width: usize): String {
+    let neg = n < 0
+    let abs_n = if neg { 0 - n } else { n }
+    let s = format("{}", abs_n)
+    let mut out = String.new()
+    if neg {
+        out.push('-')
+    }
+    if s.len() < width {
+        let pad = width - s.len()
+        let mut i: usize = 0
+        while i < pad {
+            out.push('0')
+            i = i + 1
+        }
+    }
+    out.push_str(s.as_str())
+    out
+}
+
+priv fn weekday_index(w: Weekday): usize {
+    (w.number_from_monday() - 1) as usize
+}
+
+priv fn format_offset(offset: &UtcOffset): String {
+    let total = offset.seconds
+    if total == 0 {
+        return "UTC".to_string()
+    }
+    let sign = if total < 0 { '-' } else { '+' }
+    let abs_s = if total < 0 { 0 - total } else { total }
+    let h = abs_s / 3600
+    let m = (abs_s % 3600) / 60
+    if m == 0 {
+        format("GMT{sign}{h}")
+    } else {
+        format("GMT{sign}{h}:{}", zero_pad(m, 2))
+    }
+}
+
+priv fn format_iso_offset(offset: &UtcOffset): String {
+    let total = offset.seconds
+    let sign = if total < 0 { '-' } else { '+' }
+    let abs_s = if total < 0 { 0 - total } else { total }
+    let h = abs_s / 3600
+    let m = (abs_s % 3600) / 60
+    format("{sign}{}:{}", zero_pad(h, 2), zero_pad(m, 2))
+}
+
+priv fn render_ldml_pattern(
+    pattern: str,
+    date: Option<&Date>,
+    time: Option<&Time>,
+    offset: Option<&UtcOffset>,
+    zone_label: str,
+    calendar: &CalendarNames,
+    numbering: NumberingSystem,
+): String {
+    let bytes = pattern.as_bytes()
+    let mut i: usize = 0
+    let mut out = String.new()
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c == ('\'' as u8) {
+            i = i + 1
+            if i < bytes.len() && bytes[i] == ('\'' as u8) {
+                out.push('\'')
+                i = i + 1
+                continue
+            }
+            let mut lit_start = i
+            while i < bytes.len() {
+                if bytes[i] == ('\'' as u8) {
+                    if i > lit_start {
+                        out.push_str(pattern[lit_start..i])
+                    }
+                    if i + 1 < bytes.len() && bytes[i + 1] == ('\'' as u8) {
+                        out.push('\'')
+                        i = i + 2
+                        lit_start = i
+                    } else {
+                        i = i + 1
+                        lit_start = i
+                        break
+                    }
+                } else {
+                    i = i + 1
+                }
+            }
+            if i > lit_start {
+                out.push_str(pattern[lit_start..i])
+            }
+            continue
+        }
+        let is_alpha = (c >= ('a' as u8) && c <= ('z' as u8)) || (c >= ('A' as u8) && c <= ('Z' as u8))
+        if !is_alpha {
+            // Preserve multi-byte UTF-8 sequences verbatim.
+            let ch_start = i
+            while i < bytes.len() && bytes[i] != ('\'' as u8) {
+                let b = bytes[i]
+                let b_alpha = (b >= ('a' as u8) && b <= ('z' as u8)) || (b >= ('A' as u8) && b <= ('Z' as u8))
+                if b_alpha {
+                    break
+                }
+                i = i + 1
+            }
+            out.push_str(pattern[ch_start..i])
+            continue
+        }
+        let start = i
+        while i < bytes.len() && bytes[i] == c {
+            i = i + 1
+        }
+        let count = i - start
+        match c as char {
+            'y' => {
+                if let Option.Some(d) = date {
+                    let s = if count == 2 {
+                        let yy = ((d.year % 100) + 100) % 100
+                        zero_pad(yy, 2)
+                    } else {
+                        zero_pad(d.year, count)
+                    }
+                    out.push_str(numbering.translate_digits(s.as_str()).as_str())
+                }
+            }
+            'M' | 'L' => {
+                if let Option.Some(d) = date {
+                    let idx = (d.month - 1) as usize
+                    if count == 1 {
+                        out.push_str(numbering.translate_digits(format("{}", d.month).as_str()).as_str())
+                    } else if count == 2 {
+                        out.push_str(numbering.translate_digits(zero_pad(d.month as i32, 2).as_str()).as_str())
+                    } else if count == 3 {
+                        out.push_str(calendar.months_abbr[idx].as_str())
+                    } else if count == 4 {
+                        out.push_str(calendar.months_wide[idx].as_str())
+                    } else {
+                        out.push_str(calendar.months_narrow[idx].as_str())
+                    }
+                }
+            }
+            'd' => {
+                if let Option.Some(d) = date {
+                    let s = if count == 2 { zero_pad(d.day as i32, 2) } else { format("{}", d.day) }
+                    out.push_str(numbering.translate_digits(s.as_str()).as_str())
+                }
+            }
+            'E' | 'c' => {
+                if let Option.Some(d) = date {
+                    let idx = weekday_index(d.weekday())
+                    if count <= 3 {
+                        out.push_str(calendar.weekdays_abbr[idx].as_str())
+                    } else if count == 4 {
+                        out.push_str(calendar.weekdays_wide[idx].as_str())
+                    } else {
+                        out.push_str(calendar.weekdays_narrow[idx].as_str())
+                    }
+                }
+            }
+            'H' => {
+                if let Option.Some(t) = time {
+                    let s = if count == 2 { zero_pad(t.hour as i32, 2) } else { format("{}", t.hour) }
+                    out.push_str(numbering.translate_digits(s.as_str()).as_str())
+                }
+            }
+            'h' => {
+                if let Option.Some(t) = time {
+                    let h12: u8 = match t.hour % 12 {
+                        0 => 12,
+                        other => other,
+                    }
+                    let s = if count == 2 { zero_pad(h12 as i32, 2) } else { format("{}", h12) }
+                    out.push_str(numbering.translate_digits(s.as_str()).as_str())
+                }
+            }
+            'm' => {
+                if let Option.Some(t) = time {
+                    let s = if count == 2 { zero_pad(t.minute as i32, 2) } else { format("{}", t.minute) }
+                    out.push_str(numbering.translate_digits(s.as_str()).as_str())
+                }
+            }
+            's' => {
+                if let Option.Some(t) = time {
+                    let s = if count == 2 { zero_pad(t.second as i32, 2) } else { format("{}", t.second) }
+                    out.push_str(numbering.translate_digits(s.as_str()).as_str())
+                }
+            }
+            'a' => {
+                if let Option.Some(t) = time {
+                    out.push_str(if t.hour < 12 { calendar.am.as_str() } else { calendar.pm.as_str() })
+                }
+            }
+            'z' => {
+                if !zone_label.is_empty() {
+                    out.push_str(zone_label)
+                } else if let Option.Some(off) = offset {
+                    out.push_str(format_offset(off).as_str())
+                } else {
+                    out.push_str("UTC")
+                }
+            }
+            'Z' => {
+                if let Option.Some(off) = offset {
+                    out.push_str(format_iso_offset(off).as_str())
+                } else {
+                    out.push_str("+00:00")
+                }
+            }
+            _ => { out.push_str(pattern[start..i]) }
+        }
+    }
+    out
+}
+
+priv fn pick_date_pattern(patterns: &DatePatternSet, style: DateStyle): str {
+    match style {
+        DateStyle.Short => patterns.short_date.as_str(),
+        DateStyle.Medium => patterns.medium_date.as_str(),
+        DateStyle.Long => patterns.long_date.as_str(),
+        DateStyle.Full => patterns.full_date.as_str(),
+    }
+}
+
+priv fn pick_time_pattern(patterns: &DatePatternSet, style: DateStyle): str {
+    match style {
+        DateStyle.Short => patterns.short_time.as_str(),
+        DateStyle.Medium => patterns.medium_time.as_str(),
+        DateStyle.Long => patterns.long_time.as_str(),
+        DateStyle.Full => patterns.full_time.as_str(),
+    }
+}
+
+priv fn adjust_hour_cycle(pat: str, use_12: bool): String {
+    if use_12 {
+        if pat.contains("HH") && !pat.contains("a") {
+            let mut s = pat.replace("HH", "h")
+            s.push_str(" a")
+            return s
+        }
+        if pat.contains("H") && !pat.contains("a") {
+            let mut s = pat.replace("H", "h")
+            s.push_str(" a")
+            return s
+        }
+        pat.to_string()
+    } else {
+        if pat.contains("a ") {
+            return pat.replace("a ", "").replace("h", "HH")
+        }
+        if pat.contains(" a") {
+            return pat.replace(" a", "").replace("h", "HH")
+        }
+        pat.to_string()
+    }
+}
+
+DateFormat {
+    /// Creates a formatter rendering both date and time using `date_style` and `time_style`.
+    fn for_locale(locale: &Locale, date_style: DateStyle, time_style: DateStyle): DateFormat {
+        let data = LocaleData.for_locale(locale)
+        DateFormat {
+            calendar: data.calendar,
+            patterns: data.patterns,
+            numbering: data.numbers.numbering,
+            date_style: Option.Some(date_style),
+            time_style: Option.Some(time_style),
+            custom_pattern: Option.None,
+        }
+    }
+
+    /// Creates a date-only formatter.
+    ///
+    /// ```
+    /// use datetime.Date
+    /// use i18n.{DateFormat, DateStyle, Locale}
+    /// let df = DateFormat.date_only(&Locale.parse("en-US").unwrap(), DateStyle.Medium)
+    /// let d = Date.new(2026, 3, 15).unwrap()
+    /// assert_eq(df.format_date(&d).as_str(), "Mar 15, 2026")
+    /// ```
+    fn date_only(locale: &Locale, style: DateStyle): DateFormat {
+        let data = LocaleData.for_locale(locale)
+        DateFormat {
+            calendar: data.calendar,
+            patterns: data.patterns,
+            numbering: data.numbers.numbering,
+            date_style: Option.Some(style),
+            time_style: Option.None,
+            custom_pattern: Option.None,
+        }
+    }
+
+    /// Creates a time-only formatter.
+    fn time_only(locale: &Locale, style: DateStyle): DateFormat {
+        let data = LocaleData.for_locale(locale)
+        DateFormat {
+            calendar: data.calendar,
+            patterns: data.patterns,
+            numbering: data.numbers.numbering,
+            date_style: Option.None,
+            time_style: Option.Some(style),
+            custom_pattern: Option.None,
+        }
+    }
+
+    /// Creates a formatter using an explicit LDML pattern string.
+    fn with_pattern(locale: &Locale, pattern: str): DateFormat {
+        let data = LocaleData.for_locale(locale)
+        DateFormat {
+            calendar: data.calendar,
+            patterns: data.patterns,
+            numbering: data.numbers.numbering,
+            date_style: Option.None,
+            time_style: Option.None,
+            custom_pattern: Option.Some(pattern.to_string()),
+        }
+    }
+
+    /// Creates a formatter backed by a trimmed or custom `LocaleData`.
+    fn with_data(data: LocaleData, date_style: Option<DateStyle>, time_style: Option<DateStyle>): DateFormat {
+        DateFormat {
+            calendar: data.calendar,
+            patterns: data.patterns,
+            numbering: data.numbers.numbering,
+            date_style,
+            time_style,
+            custom_pattern: Option.None,
+        }
+    }
+
+    priv fn render(
+        &self,
+        date: Option<&Date>,
+        time: Option<&Time>,
+        offset: Option<&UtcOffset>,
+        zone_label: str,
+    ): String {
+        if let Option.Some(pat) = self.custom_pattern.clone() {
+            return render_ldml_pattern(pat.as_str(), date, time, offset, zone_label, &self.calendar, self.numbering)
+        }
+        let date_part = match (self.date_style, date) {
+            (Option.Some(ds), Option.Some(d)) => {
+                let pat = pick_date_pattern(&self.patterns, ds)
+                Option.Some(
+                    render_ldml_pattern(
+                        pat,
+                        Option.Some(d),
+                        Option.None,
+                        offset,
+                        zone_label,
+                        &self.calendar,
+                        self.numbering,
+                    ),
+                )
+            }
+            _ => Option.None,
+        }
+        let time_part = match (self.time_style, time) {
+            (Option.Some(ts), Option.Some(t)) => {
+                let base_pat = pick_time_pattern(&self.patterns, ts)
+                let pat = adjust_hour_cycle(base_pat, self.patterns.hour_cycle_12)
+                Option.Some(
+                    render_ldml_pattern(
+                        pat.as_str(),
+                        Option.None,
+                        Option.Some(t),
+                        offset,
+                        zone_label,
+                        &self.calendar,
+                        self.numbering,
+                    ),
+                )
+            }
+            _ => Option.None,
+        }
+        match (date_part, time_part) {
+            (Option.Some(dp), Option.Some(tp)) => {
+                self.patterns.date_time_join.replace("{{d}}", dp.as_str()).replace("{{t}}", tp.as_str())
+            }
+            (Option.Some(dp), Option.None) => dp,
+            (Option.None, Option.Some(tp)) => tp,
+            (Option.None, Option.None) => String.new(),
+        }
+    }
+
+    /// Formats a `datetime.Date`.
+    fn format_date(&self, date: &Date): String {
+        self.render(Option.Some(date), Option.None, Option.None, "")
+    }
+
+    /// Formats a `datetime.Time`.
+    fn format_time(&self, time: &Time): String {
+        self.render(Option.None, Option.Some(time), Option.None, "")
+    }
+
+    /// Formats a `datetime.DateTime`.
+    fn format_datetime(&self, dt: &DateTime): String {
+        self.render(Option.Some(&dt.date), Option.Some(&dt.time), Option.None, "")
+    }
+
+    /// Formats a `datetime.OffsetDateTime`.
+    fn format_offset_datetime(&self, odt: &OffsetDateTime): String {
+        self.render(Option.Some(&odt.datetime.date), Option.Some(&odt.datetime.time), Option.Some(&odt.offset), "")
+    }
+
+    /// Formats a `datetime.ZonedDateTime`.
+    fn format_zoned_datetime(&self, zdt: &ZonedDateTime): String {
+        self.render(
+            Option.Some(&zdt.datetime.date),
+            Option.Some(&zdt.datetime.time),
+            Option.Some(&zdt.offset),
+            zdt.zone_name(),
+        )
+    }
+}
+
+/// Formats a `datetime.Date` in `locale` with the given `DateStyle`.
+fn format_date(locale: &Locale, date: &Date, style: DateStyle): String {
+    DateFormat.date_only(locale, style).format_date(date)
+}
+
+/// Formats a `datetime.Time` in `locale` with the given `DateStyle`.
+fn format_time(locale: &Locale, time: &Time, style: DateStyle): String {
+    DateFormat.time_only(locale, style).format_time(time)
+}
+
+/// Formats a `datetime.DateTime` in `locale` with the given date and time styles.
+fn format_datetime(locale: &Locale, dt: &DateTime, date_style: DateStyle, time_style: DateStyle): String {
+    DateFormat.for_locale(locale, date_style, time_style).format_datetime(dt)
+}
+
+/// Formats a `datetime.ZonedDateTime` in `locale` with the given date and time styles.
+fn format_zoned_datetime(locale: &Locale, zdt: &ZonedDateTime, date_style: DateStyle, time_style: DateStyle): String {
+    DateFormat.for_locale(locale, date_style, time_style).format_zoned_datetime(zdt)
+}

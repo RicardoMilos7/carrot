@@ -57,8 +57,53 @@ from your program's. Try `carrot run greet.ct -- --help` to see the generated he
   prevent access by programs that don't take the lock.
 - [`mmap`](/api/mmap/index.html) — map a file into memory when you need random access without reading it into a
   separate buffer first. Mind file lifetimes and concurrent modifications.
+- [`kv`](/api/kv/index.html) - keep durable ordered key-value state or small typed tables in a single crash-safe
+  file without a database server. See the [embedded key-value guide](#embedded-key-value-storage) below.
 - [`watch`](/api/watch/index.html) — receive filesystem change events for reloaders, development tools, and
   folder monitors.
+
+## Embedded key-value storage
+
+[`kv`](/api/kv/index.html) is a single-file, crash-safe key-value store for state a program needs to keep across
+runs. A commit writes a new copy-on-write B-tree generation and switches between two checksummed meta pages, so
+readers see a fixed snapshot, a single writer commits atomically, and dropping a write transaction rolls it back.
+Raw keys are arbitrary bytes; typed tables encode values through `bincode`.
+
+```carrot
+use kv.{Database, Table}
+use std.serialize.{Deserialize, Serialize}
+
+struct Profile : Clone, Eq, Debug, Serialize, Deserialize {
+    visits: u64,
+    name: String,
+}
+
+fn main(): Result<()> {
+    let db = Database.open("kv-guide.kv")?
+    let profiles = Table<Profile>.new("profiles")
+
+    let mut tx = db.begin_write()?
+    let profile = Profile { visits: 1, name: String.from("Ada") }
+    tx.put_table(&profiles, "alice", &profile)?
+    tx.commit()?
+
+    let snapshot = db.begin_read()?
+    let stored = match snapshot.get_table(&profiles, "alice")? {
+        Option.Some(value) => value,
+        Option.None => panic("missing profile"),
+    }
+    assert_eq(stored.visits, 1)
+    for (key, _value) in snapshot.range("a", "z").iter() {
+        println("range key {key}")
+    }
+    Result.Ok(())
+}
+```
+
+Writers coordinate through an exclusive advisory lock on the companion `<path>.lock` file, while readers do not
+block and never wait for each other. Ranges are inclusive on both bounds and prefix scans return keys in ascending
+order. The [kv specification](https://github.com/RicardoMilos7/carrot/blob/main/spec/kv.md) records the B-tree
+design and crash-safety rules; the package README covers the full API.
 
 ## Observe and integrate
 

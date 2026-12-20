@@ -1,0 +1,518 @@
+//! Locale-aware formatting of numbers, percentages, permille values, compact numbers, and currencies.
+
+use data.{CurrencyPattern, LocaleData, NumberSymbols, NumberingSystem, PercentPattern, currency_info}
+use errors.I18nError
+use locale.Locale
+
+/// Rounding mode applied when truncating fractional digits.
+enum RoundingMode : Copy, Clone, Eq, Debug {
+    /// Round ties away from zero (`1.5 -> 2`, `-1.5 -> -2`).
+    HalfUp,
+    /// Round ties to the nearest even digit (`2.5 -> 2`, `3.5 -> 4`).
+    HalfEven,
+    /// Round toward zero (`1.9 -> 1`, `-1.9 -> -1`).
+    Truncate,
+}
+
+/// How to render a currency label in `format_currency_display`.
+enum CurrencyDisplay : Copy, Clone, Eq, Debug {
+    /// Standard locale/ISO symbol (`$`, `CA$`, `€`).
+    Symbol,
+    /// Narrow symbol where distinct (`$`, `€`, `¥`).
+    NarrowSymbol,
+    /// Three-letter ISO 4217 code (`USD`, `CAD`, `EUR`).
+    Code,
+}
+
+/// Locale-aware number, percent, compact, and currency formatter.
+struct NumberFormat : Clone, Debug {
+    symbols: NumberSymbols,
+    min_int_digits: usize,
+    min_frac_digits: usize,
+    max_frac_digits: usize,
+    grouping: bool,
+    show_plus: bool,
+    rounding_mode: RoundingMode,
+}
+
+priv fn is_negative_zero(x: f64): bool {
+    x == 0.0 && (1.0 / x) < 0.0
+}
+
+priv fn format_decimal_raw(value: f64, decimals: usize, mode: RoundingMode): (bool, String, String) {
+    let neg = value < 0.0 || is_negative_zero(value)
+    let abs_v = if value < 0.0 { 0.0 - value } else { value }
+    let capped: usize = if decimals > 12 { 12 } else { decimals }
+
+    let mut scale: f64 = 1.0
+    let mut k: usize = 0
+    while k < capped {
+        scale = scale * 10.0
+        k = k + 1
+    }
+
+    let scaled = abs_v * scale
+    let floored = scaled.floor()
+    let frac = scaled - floored
+    let eps = 0.000000001
+    let rounded_f = match mode {
+        RoundingMode.Truncate => floored,
+        RoundingMode.HalfUp => {
+            if frac + eps >= 0.5 {
+                floored + 1.0
+            } else {
+                floored
+            }
+        }
+        RoundingMode.HalfEven => {
+            if frac > 0.5 + eps {
+                floored + 1.0
+            } else if frac + eps < 0.5 {
+                floored
+            } else {
+                // Tie: round to even.
+                let half = (floored / 2.0).floor()
+                if floored - half * 2.0 > 0.5 {
+                    floored + 1.0
+                } else {
+                    floored
+                }
+            }
+        }
+    }
+
+    // Format integer part using exact decimal digits for normal ranges.
+    let int_text = if rounded_f < 9007199254740992.0 {
+        format("{}", rounded_f as u64)
+    } else {
+        // Fallback for very large magnitudes.
+        format("{:.0}", rounded_f)
+    }
+
+    if capped == 0 {
+        return (neg, int_text, String.new())
+    }
+    if int_text.len() <= capped {
+        let mut frac_part = String.new()
+        let pad = capped - int_text.len()
+        let mut p: usize = 0
+        while p < pad {
+            frac_part.push('0')
+            p = p + 1
+        }
+        frac_part.push_str(int_text.as_str())
+        (neg, "0".to_string(), frac_part)
+    } else {
+        let split = int_text.len() - capped
+        let int_part = int_text[0..split].to_string()
+        let frac_part = int_text[split..int_text.len()].to_string()
+        (neg, int_part, frac_part)
+    }
+}
+
+priv fn trim_trailing_zeros(frac: str, min_keep: usize): String {
+    let bytes = frac.as_bytes()
+    let mut end = bytes.len()
+    while end > min_keep && bytes[end - 1] == ('0' as u8) {
+        end = end - 1
+    }
+    frac[0..end].to_string()
+}
+
+priv fn pad_int_digits(int_str: str, min_digits: usize): String {
+    if int_str.len() >= min_digits {
+        return int_str.to_string()
+    }
+    let mut out = String.new()
+    let pad = min_digits - int_str.len()
+    let mut i: usize = 0
+    while i < pad {
+        out.push('0')
+        i = i + 1
+    }
+    out.push_str(int_str)
+    out
+}
+
+priv fn group_digits(digits: str, symbols: &NumberSymbols, enabled: bool): String {
+    if !enabled || symbols.primary_group == 0 {
+        return digits.to_string()
+    }
+    let len = digits.len()
+    if len < symbols.primary_group + symbols.min_group {
+        return digits.to_string()
+    }
+    let mut groups = List<String>.new()
+    let mut pos = len
+    let mut first = true
+    while pos > 0 {
+        let size = if first { symbols.primary_group } else { symbols.secondary_group }
+        first = false
+        let start = if pos > size { pos - size } else { 0 }
+        groups.push(digits[start..pos].to_string())
+        pos = start
+    }
+    let mut out = String.new()
+    let mut i = groups.len()
+    while i > 0 {
+        i = i - 1
+        out.push_str(groups[i].as_str())
+        if i > 0 {
+            out.push_str(symbols.group.as_str())
+        }
+    }
+    out
+}
+
+priv fn apply_sign_and_symbols(
+    neg: bool,
+    show_plus: bool,
+    int_digits: str,
+    frac_digits: str,
+    symbols: &NumberSymbols,
+    grouping: bool,
+): String {
+    let grouped = group_digits(int_digits, symbols, grouping)
+    let mut body = symbols.numbering.translate_digits(grouped.as_str())
+    if !frac_digits.is_empty() {
+        body.push_str(symbols.decimal.as_str())
+        body.push_str(symbols.numbering.translate_digits(frac_digits).as_str())
+    }
+    if neg {
+        let mut out = symbols.minus.clone()
+        out.push_str(body.as_str())
+        out
+    } else if show_plus {
+        let mut out = symbols.plus.clone()
+        out.push_str(body.as_str())
+        out
+    } else {
+        body
+    }
+}
+
+priv fn format_currency_placement(
+    neg: bool,
+    show_plus: bool,
+    unsigned_num: str,
+    label: str,
+    symbols: &NumberSymbols,
+): String {
+    let nbsp = (0x00A0 as u32).to_char().unwrap()
+    let sign = if neg { symbols.minus.as_str() } else if show_plus { symbols.plus.as_str() } else { "" }
+    match symbols.currency_pattern {
+        CurrencyPattern.SymbolBefore => format("{sign}{label}{unsigned_num}"),
+        CurrencyPattern.SymbolSpaceBefore => format("{sign}{label}{nbsp}{unsigned_num}"),
+        CurrencyPattern.SymbolAfter => format("{sign}{unsigned_num}{label}"),
+        CurrencyPattern.SpaceSymbolAfter => format("{sign}{unsigned_num}{nbsp}{label}"),
+    }
+}
+
+priv fn format_percent_placement(
+    neg: bool,
+    show_plus: bool,
+    unsigned_num: str,
+    sign_glyph: str,
+    symbols: &NumberSymbols,
+): String {
+    let nbsp = (0x00A0 as u32).to_char().unwrap()
+    let sign = if neg { symbols.minus.as_str() } else if show_plus { symbols.plus.as_str() } else { "" }
+    match symbols.percent_pattern {
+        PercentPattern.After => format("{sign}{unsigned_num}{sign_glyph}"),
+        PercentPattern.SpaceAfter => format("{sign}{unsigned_num}{nbsp}{sign_glyph}"),
+        PercentPattern.Before => format("{sign}{sign_glyph}{unsigned_num}"),
+        PercentPattern.SpaceBefore => format("{sign}{sign_glyph}{nbsp}{unsigned_num}"),
+    }
+}
+
+NumberFormat {
+    /// Creates a number formatter configured for `locale`.
+    ///
+    /// ```
+    /// use i18n.{Locale, NumberFormat}
+    /// let nf = NumberFormat.for_locale(&Locale.parse("en-US").unwrap())
+    /// assert_eq(nf.format_i64(1234567).as_str(), "1,234,567")
+    /// ```
+    fn for_locale(locale: &Locale): NumberFormat {
+        let data = LocaleData.for_locale(locale)
+        NumberFormat.with_symbols(data.numbers)
+    }
+
+    /// Creates a number formatter using custom `NumberSymbols` (for trimmed or custom locales).
+    fn with_symbols(symbols: NumberSymbols): NumberFormat {
+        NumberFormat {
+            symbols,
+            min_int_digits: 1,
+            min_frac_digits: 0,
+            max_frac_digits: 3,
+            grouping: true,
+            show_plus: false,
+            rounding_mode: RoundingMode.HalfUp,
+        }
+    }
+
+    /// Sets the minimum number of integer digits (zero-padded on the left).
+    fn min_integer_digits(self, n: usize): NumberFormat {
+        let mut me = self
+        me.min_int_digits = if n == 0 { 1 } else { n }
+        me
+    }
+
+    /// Sets the minimum number of fraction digits.
+    fn min_fraction_digits(self, n: usize): NumberFormat {
+        let mut me = self
+        me.min_frac_digits = n
+        if me.max_frac_digits < n {
+            me.max_frac_digits = n
+        }
+        me
+    }
+
+    /// Sets the maximum number of fraction digits.
+    fn max_fraction_digits(self, n: usize): NumberFormat {
+        let mut me = self
+        me.max_frac_digits = n
+        if me.min_frac_digits > n {
+            me.min_frac_digits = n
+        }
+        me
+    }
+
+    /// Enables or disables thousands/grouping separators.
+    fn use_grouping(self, enabled: bool): NumberFormat {
+        let mut me = self
+        me.grouping = enabled
+        me
+    }
+
+    /// Always renders the locale's plus sign for non-negative numbers.
+    fn always_sign(self, enabled: bool): NumberFormat {
+        let mut me = self
+        me.show_plus = enabled
+        me
+    }
+
+    /// Selects the rounding mode used for fractional digits.
+    fn rounding(self, mode: RoundingMode): NumberFormat {
+        let mut me = self
+        me.rounding_mode = mode
+        me
+    }
+
+    /// Overrides the numbering system digits (e.g. `Arab`, `Deva`, `Latn`).
+    fn numbering(self, ns: NumberingSystem): NumberFormat {
+        let mut me = self
+        me.symbols.numbering = ns
+        me
+    }
+
+    /// Formats a signed 64-bit integer.
+    fn format_i64(&self, value: i64): String {
+        let neg = value < 0
+        let raw = if neg {
+            if value == (-9223372036854775807 - 1) {
+                "9223372036854775808".to_string()
+            } else {
+                format("{}", 0 - value)
+            }
+        } else {
+            format("{}", value)
+        }
+        let int_part = pad_int_digits(raw.as_str(), self.min_int_digits)
+        let mut frac = String.new()
+        let mut i: usize = 0
+        while i < self.min_frac_digits {
+            frac.push('0')
+            i = i + 1
+        }
+        apply_sign_and_symbols(neg, self.show_plus, int_part.as_str(), frac.as_str(), &self.symbols, self.grouping)
+    }
+
+    /// Formats an unsigned 64-bit integer.
+    fn format_u64(&self, value: u64): String {
+        let raw = format("{}", value)
+        let int_part = pad_int_digits(raw.as_str(), self.min_int_digits)
+        let mut frac = String.new()
+        let mut i: usize = 0
+        while i < self.min_frac_digits {
+            frac.push('0')
+            i = i + 1
+        }
+        apply_sign_and_symbols(false, self.show_plus, int_part.as_str(), frac.as_str(), &self.symbols, self.grouping)
+    }
+
+    /// Formats a floating-point number, handling `NaN`, `Infinity`, and `-0.0`.
+    fn format_f64(&self, value: f64): String {
+        if value.is_nan() {
+            return self.symbols.nan.clone()
+        }
+        if value.is_infinite() {
+            let mut out = if value < 0.0 {
+                self.symbols.minus.clone()
+            } else if self.show_plus {
+                self.symbols.plus.clone()
+            } else {
+                String.new()
+            }
+            out.push_str(self.symbols.infinity.as_str())
+            return out
+        }
+        let (neg, raw_int, raw_frac) = format_decimal_raw(value, self.max_frac_digits, self.rounding_mode)
+        let int_part = pad_int_digits(raw_int.as_str(), self.min_int_digits)
+        let frac_part = trim_trailing_zeros(raw_frac.as_str(), self.min_frac_digits)
+        apply_sign_and_symbols(neg, self.show_plus, int_part.as_str(), frac_part.as_str(), &self.symbols, self.grouping)
+    }
+
+    /// Formats a ratio as a percentage (`0.125 -> "12.5%"` in `en-US`).
+    fn format_percent(&self, ratio: f64): String {
+        if ratio.is_nan() {
+            return self.symbols.nan.clone()
+        }
+        if ratio.is_infinite() {
+            let neg = ratio < 0.0
+            let num = self.symbols.infinity.clone()
+            return format_percent_placement(
+                neg,
+                self.show_plus,
+                num.as_str(),
+                self.symbols.percent.as_str(),
+                &self.symbols,
+            )
+        }
+        let scaled = ratio * 100.0
+        let (neg, raw_int, raw_frac) = format_decimal_raw(scaled, self.max_frac_digits, self.rounding_mode)
+        let int_part = pad_int_digits(raw_int.as_str(), self.min_int_digits)
+        let frac_part = trim_trailing_zeros(raw_frac.as_str(), self.min_frac_digits)
+        let unsigned = apply_sign_and_symbols(
+            false,
+            false,
+            int_part.as_str(),
+            frac_part.as_str(),
+            &self.symbols,
+            self.grouping,
+        )
+        format_percent_placement(neg, self.show_plus, unsigned.as_str(), self.symbols.percent.as_str(), &self.symbols)
+    }
+
+    /// Formats a ratio as a permille value (`0.0125 -> "12.5‰"`).
+    fn format_permille(&self, ratio: f64): String {
+        if ratio.is_nan() {
+            return self.symbols.nan.clone()
+        }
+        if ratio.is_infinite() {
+            let neg = ratio < 0.0
+            let num = self.symbols.infinity.clone()
+            return format_percent_placement(
+                neg,
+                self.show_plus,
+                num.as_str(),
+                self.symbols.permille.as_str(),
+                &self.symbols,
+            )
+        }
+        let scaled = ratio * 1000.0
+        let (neg, raw_int, raw_frac) = format_decimal_raw(scaled, self.max_frac_digits, self.rounding_mode)
+        let int_part = pad_int_digits(raw_int.as_str(), self.min_int_digits)
+        let frac_part = trim_trailing_zeros(raw_frac.as_str(), self.min_frac_digits)
+        let unsigned = apply_sign_and_symbols(
+            false,
+            false,
+            int_part.as_str(),
+            frac_part.as_str(),
+            &self.symbols,
+            self.grouping,
+        )
+        format_percent_placement(neg, self.show_plus, unsigned.as_str(), self.symbols.permille.as_str(), &self.symbols)
+    }
+
+    /// Formats a number in compact notation (`1200.0 -> "1.2K"`, `3400000.0 -> "3.4M"`).
+    fn format_compact(&self, value: f64): String {
+        if value.is_nan() || value.is_infinite() {
+            return self.format_f64(value)
+        }
+        let abs_v = if value < 0.0 { 0.0 - value } else { value }
+        let (scaled, suffix) = if abs_v >= 1_000_000_000_000.0 {
+            (value / 1_000_000_000_000.0, "T")
+        } else if abs_v >= 1_000_000_000.0 {
+            (value / 1_000_000_000.0, "B")
+        } else if abs_v >= 1_000_000.0 {
+            (value / 1_000_000.0, "M")
+        } else if abs_v >= 1_000.0 {
+            (value / 1_000.0, "K")
+        } else {
+            return self.format_f64(value)
+        }
+        let max_frac: usize = if scaled.abs() >= 100.0 { 0 } else { 1 }
+        let compact_fmt = (*self).clone().max_fraction_digits(max_frac).min_fraction_digits(0).use_grouping(false)
+        let mut out = compact_fmt.format_f64(scaled)
+        out.push_str(suffix)
+        out
+    }
+
+    /// Formats a currency amount using the currency's ISO 4217 minor units and standard symbol.
+    ///
+    /// ```
+    /// use i18n.{Locale, NumberFormat}
+    /// let nf = NumberFormat.for_locale(&Locale.parse("en-US").unwrap())
+    /// assert_eq(nf.format_currency(1234.5, "USD").unwrap().as_str(), "$1,234.50")
+    /// ```
+    fn format_currency(&self, amount: f64, currency_code: str): Result<String, I18nError> {
+        self.format_currency_display(amount, currency_code, CurrencyDisplay.Symbol)
+    }
+
+    /// Formats a currency amount with an explicit `CurrencyDisplay` mode.
+    fn format_currency_display(
+        &self,
+        amount: f64,
+        currency_code: str,
+        display: CurrencyDisplay,
+    ): Result<String, I18nError> {
+        let info = currency_info(currency_code)?
+        let label = match display {
+            CurrencyDisplay.Symbol => info.symbol.as_str(),
+            CurrencyDisplay.NarrowSymbol => info.narrow_symbol.as_str(),
+            CurrencyDisplay.Code => info.code.as_str(),
+        }
+        if amount.is_nan() {
+            return Result.Ok(self.symbols.nan.clone())
+        }
+        if amount.is_infinite() {
+            let neg = amount < 0.0
+            return Result.Ok(
+                format_currency_placement(neg, self.show_plus, self.symbols.infinity.as_str(), label, &self.symbols),
+            )
+        }
+        let digits = info.minor_units as usize
+        let (neg, raw_int, raw_frac) = format_decimal_raw(amount, digits, self.rounding_mode)
+        let int_part = pad_int_digits(raw_int.as_str(), self.min_int_digits)
+        let unsigned = apply_sign_and_symbols(
+            false,
+            false,
+            int_part.as_str(),
+            raw_frac.as_str(),
+            &self.symbols,
+            self.grouping,
+        )
+        Result.Ok(format_currency_placement(neg, self.show_plus, unsigned.as_str(), label, &self.symbols))
+    }
+}
+
+/// Formats an integer with default locale settings.
+fn format_int(locale: &Locale, n: i64): String {
+    NumberFormat.for_locale(locale).format_i64(n)
+}
+
+/// Formats a float with default locale settings.
+fn format_number(locale: &Locale, n: f64): String {
+    NumberFormat.for_locale(locale).format_f64(n)
+}
+
+/// Formats a ratio as a percentage with default locale settings.
+fn format_percent(locale: &Locale, ratio: f64): String {
+    NumberFormat.for_locale(locale).format_percent(ratio)
+}
+
+/// Formats an ISO 4217 currency amount with default locale settings.
+fn format_currency(locale: &Locale, amount: f64, code: str): Result<String, I18nError> {
+    NumberFormat.for_locale(locale).format_currency(amount, code)
+}

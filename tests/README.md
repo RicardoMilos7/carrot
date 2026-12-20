@@ -74,6 +74,9 @@ tests/
   s3_proxy/            stage 3: the `proxy` package (spec/proxy.md): the `http` client over HTTP `CONNECT`, SOCKS5,
                        SOCKS4a, HTTPS through `CONNECT`, and `HTTP_PROXY`/`NO_PROXY`, against in-process servers;
                        its vectors are in `tests/proxy/` and run by `carrot_test_driver check_proxy`
+  s3_diff/             stage 3: the `diff` package (spec/diff.md): Myers, patience, and histogram diff, unified and
+                       inline word-level rendering with optional color, and patch parsing/application with fuzz and
+                       offset; its fixtures are in `tests/diff/` and run by `carrot_test_driver check_diff`
   s3_math/             stage 3: the `math` package (spec/math.md): `compile_shape` (E0003 for mismatched matrix
                        shapes); its end-to-end and panic cases are `test` items in `packages/math/src/math.ct`, and its
                        about 2,400 known-answer cases are in `tests/math/` and run by `carrot_test_driver check_math`
@@ -92,6 +95,9 @@ tests/
                        by `carrot_test_driver regen_tls`); needs OpenSSL's development files installed (`libssl-dev`,
                        `brew install openssl@3`)
   s3_tui/              stage 3: replay terminal input, render a selected row, and compare consecutive frames (spec/tui.md)
+  s3_kv/               stage 3: the `kv` package (spec/kv.md): `basic.ct` opens a database, writes raw keys and a
+                       typed table, commits, and checks ordered keys, an inclusive range, a prefix scan, and decoding;
+                       its fixtures are in `tests/kv/vectors.txt` and run by `carrot_test_driver check_kv`
   s3_db/               stage 3: the database packages (spec/databases.md): `s3_db/drivers` runs SQLite end to end
                        through a pool, and the postgres and mysql drivers against scripted servers in the same program
                        (logins with known password hashes, the extended protocol and its statement cache, result sets,

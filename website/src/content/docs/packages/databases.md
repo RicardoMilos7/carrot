@@ -48,3 +48,64 @@ Check the [SQLite API](/api/sqlite/index.html) for options such as read-only mod
 
 Use bind parameters for values rather than concatenating input into a query. Check the driver's own API for
 transaction, pooling, authentication, and TLS options before deploying a connection to a remote database.
+
+## Query builder and row decoding
+
+The `db` package includes a parameterized query builder (`select`, `select_for`, `insert`, `update`, `delete_from`)
+with dialects for `Dialect.Sqlite`, `Dialect.Postgres`, and `Dialect.Mysql`. Values are always bound as parameters
+(`?` or `$1`, `$2`, ...), never concatenated into SQL. Derive `FromRow` on a struct to decode query results through
+reflection, using `#[Table(name: "...")]` and `#[Column(name: "...", skip: true)]` to customize names:
+
+```carrot
+use db.{Column, Dialect, FromRow, Table, Value, insert, select_for}
+use sqlite
+
+#[Table(name: "notes")]
+struct Note : FromRow {
+    id: i64,
+    #[Column(name: "body")]
+    text: String,
+    tag: Option<String>,
+}
+
+fn main(): Result<()> {
+    let mut conn = sqlite.open(":memory:")?
+    conn.batch("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL, tag TEXT)")?
+    let _ = insert("notes")
+        .set("body", Value.from("Harvest at dawn"))
+        .set_null("tag")
+        .run(&mut conn, Dialect.Sqlite)?
+    let notes = select_for<Note>()
+        .order_asc("id")
+        .all<sqlite.Database, Note>(&mut conn, Dialect.Sqlite)?
+    println("notes: {}", notes.len())
+    Result.Ok(())
+}
+```
+
+## Schema migrations
+
+Use `load_migrations`, `Migrator`, and `run_migrate_cli` in `db` to manage versioned `<version>_<name>.up.sql` and
+`<version>_<name>.down.sql` scripts with SHA-256 checksums and a `schema_migrations` tracking table:
+
+```carrot
+use db.{Dialect, Migration, Migrator}
+use sqlite
+
+fn main(): Result<()> {
+    let mut conn = sqlite.open(":memory:")?
+    let migrations = [
+        Migration.new(1, "create_items", "CREATE TABLE items (id INTEGER PRIMARY KEY)", "DROP TABLE items"),
+    ]
+    let migrator = Migrator.new(Dialect.Sqlite)
+    let applied = migrator.up(&mut conn, migrations.to_list().as_slice())?
+    println("applied: {}", applied.len())
+    let reverted = migrator.down(&mut conn, migrations.to_list().as_slice(), 1)?
+    println("reverted: {}", reverted.len())
+    Result.Ok(())
+}
+```
+
+`run_migrate_cli` supports `up`, `down`, `reset`, `status`, `verify`, `new`, and `help` against any `db.Connection`.
+See the [database examples](/examples/databases/) for joins, `RETURNING`, PostgreSQL/MySQL dialect output, and the
+migration CLI runner. Compile-time checking of raw SQL against a schema snapshot is planned as a later step.
