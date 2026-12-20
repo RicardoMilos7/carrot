@@ -36,3 +36,21 @@ checks these before use rather than weakening verification.
 The smoke verifies `GET /health`, empty/feed list, with valid Unicode
 `POST /posts` returning 201, rejection of an empty author and overlong UTF-8
 body, and preservation of the accepted post.
+
+## Verification and timings
+
+On Linux x86-64 with JDK 21.0.13.1 and Kotlin 2.2.21, the example passed
+against a local mirror of the published Maven artifacts. For a vetted local
+mirror, add `--repository /path/to/maven-mirror` on both runs. The timings
+exclude downloading and verifying the mirror's initial contents.
+
+| Stage | Fresh work directory | Locked offline replay |
+| --- | ---: | ---: |
+| Maven resolution and static bindings | 1.932 s | 0.823 s |
+| Carrot export generation | 0.032 s | 0.016 s |
+| Carrot export runner build | 12.782 s | 0.032 s |
+| Kotlin/Ktor host build | 5.449 s | 5.514 s |
+
+Both runs passed the HTTP checks. The offline replay left the foreign lock
+byte-identical; it contained 60 pinned CIO artifacts and 12 serialization
+artifacts, including metadata. The Kotlin host was rebuilt both times.

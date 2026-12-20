@@ -54,6 +54,11 @@ def run(args, work):
     os.environ["JAVA_HOME"] = os.environ["CARROT_JAVA_HOME"] = str(args.java_home.resolve())
     project = work / "ktor"
     shutil.copytree(HERE, project, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
+    if args.repository:
+        manifest = project / "carrot.toml"
+        directory = json.dumps(args.repository.resolve().as_posix())
+        content = manifest.read_text()
+        manifest.write_text(content.replace('jdk = "21",', f'jdk = "21", repository = {directory},'))
     command([carrot, "fetch", ".", *(["--offline", "--locked"] if args.offline else [])], project,
             "Ktor Maven resolution and static bindings")
     class_path = classpath(project)
@@ -85,6 +90,7 @@ def main():
     parser.add_argument("--kotlin-home", type=Path, default=os.environ.get("KOTLIN_HOME"),
                         required=not os.environ.get("KOTLIN_HOME"))
     parser.add_argument("--work-dir", type=Path)
+    parser.add_argument("--repository", type=Path, help="use a vetted local Maven mirror instead of Central")
     parser.add_argument("--offline", action="store_true", help="reuse a prepopulated work directory")
     args = parser.parse_args()
     if args.offline and not args.work_dir:

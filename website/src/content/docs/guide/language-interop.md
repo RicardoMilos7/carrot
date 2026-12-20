@@ -98,6 +98,9 @@ Carrot name match, or an inline table to select a package and options.
 express = { version = "5.1.0", types = "@types/express@5.0.6" }
 ```
 
+For npm packages without bundled types, Carrot can select a matching-major
+`@types` package automatically. The example pins an exact types package.
+
 `carrot fetch` prepares verified inputs and generated declarations without
 running package code. Commit `carrot.foreign.lock` and use
 `carrot build --locked --offline` once the cache is populated. The language
@@ -187,7 +190,7 @@ On one Linux x86-64 test machine:
 | Express 5.1.0 (Node 24.24 / Bun 1.3.8) | 4.21 s | not measured | none for the JavaScript host |
 | FastAPI 0.115.12 / Uvicorn 0.34.3 (CPython 3.12.16) | 7.73 s | not measured | none for the Python host |
 | Axum 0.8.6 (Rust 1.100.0) | 27.89 s with verified archives cached | 2.24 s | included: rustdoc, shim compilation, and native link |
-| Ktor CIO 3.3.3 (Kotlin 2.2.21, JDK 21) | 4.69 s | not measured | 5.90 s with verified JARs already staged |
+| Ktor CIO 3.3.3 (Kotlin 2.2.21, JDK 21) | 12.78 s | 0.03 s | 5.45 s |
 
 These are observed debug wall times, not throughput comparisons. The Swift
 first successful host build reused compiled framework dependencies, so it
@@ -198,8 +201,9 @@ the first online run, and 0.58 s for offline replay. These are separate
 from Carrot compilation. In a separate run, the FastAPI graph took 138.50 s
 to resolve and stage with intermittent network access and one wheel already
 cached; Uvicorn took 39.20 s from a fresh alias. The scripts report each
-phase independently. Axum’s cached dependency-resolution step took 0.03 s. The Ktor
-run used a verified, staged classpath, so the timings exclude Maven resolution.
+phase independently. Axum’s cached dependency-resolution step took 0.03 s. Ktor’s
+Maven resolution and binding preparation took 1.93 s from a verified local mirror;
+the timings exclude downloads used to populate that mirror.
 
 ## Know which side owns the boundary
 
