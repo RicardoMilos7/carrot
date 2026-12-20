@@ -38,8 +38,8 @@ for native libraries, headers, callbacks, and ownership.
 
 `carrot interop` exports ordinary Carrot functions without writing a C shim.
 In `src/api.ct`, import the marker from the matching official package,
-for example `use python.{python}` or `use javascript.{javascript}`. Use
-editor completion after the import and apply `#[python]`, `#[javascript]`,
+for example `use python.{python}` or `use javascript.{javascript}`.
+Completion inside `#[...]` can add the import for you. Apply `#[python]`, `#[javascript]`,
 `#[csharp]`, `#[swift]`, or `#[kotlin]` to the functions you want to expose.
 The markers can be combined on one function:
 
