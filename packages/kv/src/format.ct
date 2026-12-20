@@ -1,0 +1,194 @@
+// The on-disk format of the key-value store (spec/kv.md, KV2-KV4): fixed 4096-byte pages, two alternating
+// checksummed meta pages (page 0 and page 1), and node records stored as a chain of pages. Every number is
+// little-endian. A meta page is chosen by the higher generation and rejected when its magic, version, or
+// checksum does not match. A node page carries a checksum over its header fields and its payload bytes.
+
+use errors.{KvError, corrupt}
+
+priv const PAGE_SIZE: usize = 4096
+priv const HEADER_SIZE: usize = 24
+priv const PAYLOAD_SIZE: usize = 4072
+priv const META_MAGIC: str = "CARROTKV"
+priv const FORMAT_VERSION: u32 = 1
+priv const META_CHECKSUM_OFFSET: usize = 40
+
+struct Meta : Copy, Clone, Eq, Debug {
+    generation: u64,
+    root_page: u64,
+    page_count: u64,
+}
+
+priv fn fnv_init(): u64 {
+    14695981039346656037
+}
+
+priv fn fnv_byte(h: u64, byte: u8): u64 {
+    (h ^ (byte as u64)).wrapping_mul(1099511628211)
+}
+
+priv fn hash_u32(h: u64, value: u32): u64 {
+    let mut out = h
+    out = fnv_byte(out, value as u8)
+    out = fnv_byte(out, (value >> 8) as u8)
+    out = fnv_byte(out, (value >> 16) as u8)
+    out = fnv_byte(out, (value >> 24) as u8)
+    out
+}
+
+priv fn hash_u64(h: u64, value: u64): u64 {
+    let lo = value as u32
+    let hi = (value >> 32) as u32
+    hash_u32(hash_u32(h, lo), hi)
+}
+
+priv fn read_u32_le(data: [u8], at: usize): u32 {
+    (data[at] as u32) | ((data[at + 1] as u32) << 8) | ((data[at + 2] as u32) << 16) | ((data[at + 3] as u32) << 24)
+}
+
+priv fn read_u64_le(data: [u8], at: usize): u64 {
+    (read_u32_le(data, at) as u64) | ((read_u32_le(data, at + 4) as u64) << 32)
+}
+
+priv fn write_u32_at(out: &mut List<u8>, at: usize, value: u32) {
+    out[at] = value as u8
+    out[at + 1] = (value >> 8) as u8
+    out[at + 2] = (value >> 16) as u8
+    out[at + 3] = (value >> 24) as u8
+}
+
+priv fn write_u64_at(out: &mut List<u8>, at: usize, value: u64) {
+    write_u32_at(out, at, value as u32)
+    write_u32_at(out, at + 4, (value >> 32) as u32)
+}
+
+priv fn push_u32_le(out: &mut List<u8>, value: u32) {
+    out.push(value as u8)
+    out.push((value >> 8) as u8)
+    out.push((value >> 16) as u8)
+    out.push((value >> 24) as u8)
+}
+
+priv fn push_u64_le(out: &mut List<u8>, value: u64) {
+    push_u32_le(out, value as u32)
+    push_u32_le(out, (value >> 32) as u32)
+}
+
+priv fn zero_page(): List<u8> {
+    let mut page = List<u8>.with_capacity(PAGE_SIZE)
+    let mut i: usize = 0
+    while i < PAGE_SIZE {
+        page.push(0)
+        i = i + 1
+    }
+    page
+}
+
+priv fn checksum_meta(page: [u8]): u64 {
+    let mut h = fnv_init()
+    let mut i: usize = 0
+    while i < page.len() {
+        if i < META_CHECKSUM_OFFSET || i >= META_CHECKSUM_OFFSET + 8 {
+            h = fnv_byte(h, page[i])
+        }
+        i = i + 1
+    }
+    h
+}
+
+priv fn encode_meta(meta: Meta): List<u8> {
+    let mut page = zero_page()
+    let magic = META_MAGIC.as_bytes()
+    let mut i: usize = 0
+    while i < magic.len() {
+        page[i] = magic[i]
+        i = i + 1
+    }
+    write_u32_at(&mut page, 8, FORMAT_VERSION)
+    write_u32_at(&mut page, 12, PAGE_SIZE as u32)
+    write_u64_at(&mut page, 16, meta.generation)
+    write_u64_at(&mut page, 24, meta.root_page)
+    write_u64_at(&mut page, 32, meta.page_count)
+    let sum = checksum_meta(page.as_slice())
+    write_u64_at(&mut page, META_CHECKSUM_OFFSET, sum)
+    page
+}
+
+/// Decodes a meta page, returning `None` when the magic, version, page size, or checksum does not match.
+priv fn decode_meta(page: [u8]): Option<Meta> {
+    if page.len() < PAGE_SIZE {
+        return Option.None
+    }
+    let magic = META_MAGIC.as_bytes()
+    let mut i: usize = 0
+    while i < magic.len() {
+        if page[i] != magic[i] {
+            return Option.None
+        }
+        i = i + 1
+    }
+    if read_u32_le(page, 8) != FORMAT_VERSION {
+        return Option.None
+    }
+    if read_u32_le(page, 12) != PAGE_SIZE as u32 {
+        return Option.None
+    }
+    let stored = read_u64_le(page, META_CHECKSUM_OFFSET)
+    if checksum_meta(page[0..PAGE_SIZE]) != stored {
+        return Option.None
+    }
+    Option.Some(Meta {
+        generation: read_u64_le(page, 16),
+        root_page: read_u64_le(page, 24),
+        page_count: read_u64_le(page, 32),
+    })
+}
+
+priv fn page_checksum(next_page: u64, chunk: [u8]): u64 {
+    let mut h = hash_u64(fnv_init(), next_page)
+    h = hash_u32(h, chunk.len() as u32)
+    let mut i: usize = 0
+    while i < chunk.len() {
+        h = fnv_byte(h, chunk[i])
+        i = i + 1
+    }
+    h
+}
+
+priv fn encode_page(next_page: u64, chunk: [u8]): List<u8> {
+    let mut page = zero_page()
+    write_u64_at(&mut page, 0, next_page)
+    write_u32_at(&mut page, 8, chunk.len() as u32)
+    write_u32_at(&mut page, 12, 0)
+    let sum = page_checksum(next_page, chunk)
+    write_u64_at(&mut page, 16, sum)
+    let mut i: usize = 0
+    while i < chunk.len() {
+        page[HEADER_SIZE + i] = chunk[i]
+        i = i + 1
+    }
+    page
+}
+
+/// Decodes one node page into `(next_page, payload)`, or an error when its length or checksum is wrong.
+priv fn decode_page(page: [u8], detail: str): Result<(u64, List<u8>), KvError> {
+    if page.len() < PAGE_SIZE {
+        return Result.Err(corrupt(format("{detail}: page is shorter than {PAGE_SIZE} bytes")))
+    }
+    let next_page = read_u64_le(page, 0)
+    let chunk_len = read_u32_le(page, 8) as usize
+    if chunk_len > PAYLOAD_SIZE {
+        return Result.Err(corrupt(format("{detail}: page chunk length {chunk_len} exceeds {PAYLOAD_SIZE}")))
+    }
+    let stored = read_u64_le(page, 16)
+    let chunk = page[HEADER_SIZE..HEADER_SIZE + chunk_len]
+    if page_checksum(next_page, chunk) != stored {
+        return Result.Err(corrupt(format("{detail}: page checksum does not match")))
+    }
+    let mut payload = List<u8>.with_capacity(chunk_len)
+    let mut i: usize = 0
+    while i < chunk_len {
+        payload.push(chunk[i])
+        i = i + 1
+    }
+    Result.Ok((next_page, payload))
+}

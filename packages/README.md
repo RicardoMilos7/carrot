@@ -100,6 +100,9 @@ Official packages today:
   (issue #557; `packages/oauth/README.md`, `spec/oauth.md`).
 - `bincode` — compact, fast, non-self-describing binary serialization (varint and fixed-width integers, endianness,
   safety limits, and trailing optional fields) on the serialization framework (issue #540; `packages/bincode/README.md`).
+- `kv` - a single-file, crash-safe embedded key-value store: a copy-on-write B-tree with checksummed alternating meta
+  pages, ACID transactions with one writer and many readers, ordered iteration, range and prefix scans, and typed
+  tables through `bincode` (issue #601; `spec/kv.md`, `packages/kv/README.md`).
 - `msgpack` — MessagePack reader and writer on the serialization framework: all MessagePack types including `ext` and
   `Timestamp`, compact and width-preserving encoding, zero-copy `str`/`bin` views, streaming with depth and size limits,
   and byte-offset + field-path errors (issue #537; `packages/msgpack/README.md`).
