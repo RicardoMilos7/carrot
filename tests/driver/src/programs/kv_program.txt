@@ -1,0 +1,196 @@
+use kv.{Database, Options, Table}
+use std.fs
+use std.io.read_to_string
+use std.serialize.{Deserialize, Serialize}
+
+struct State : Clone, Eq, Debug, Serialize, Deserialize {
+    generation: u64,
+    a: String,
+    b: String,
+}
+
+priv fn fields(line: str): List<String> {
+    let mut out = List<String>.new()
+    for part in line.split("\t") {
+        out.push(part.to_string())
+    }
+    out
+}
+
+priv fn bytes_text(bytes: &List<u8>): String {
+    String.from_utf8_lossy(bytes.as_slice())
+}
+
+fn main() {
+    let args = env.args()
+    let mode = args[1].as_str()
+    if mode == "put" {
+        let db = Database.open(args[2].as_str()).unwrap()
+        let mut tx = db.begin_write().unwrap()
+        let _ = tx.put(args[3].as_str(), args[4].as_bytes())
+        tx.commit().unwrap()
+        println("ok put")
+    } else if mode == "read" {
+        let mut options = Options.new()
+        options.create = false
+        let db = Database.open_with(args[2].as_str(), options).unwrap()
+        let snapshot = db.begin_read().unwrap()
+        match snapshot.get(args[3].as_str()) {
+            Option.Some(value) => println("value {}", bytes_text(&value)),
+            Option.None => println("value none"),
+        }
+    } else if mode == "hold" {
+        let db = Database.open(args[2].as_str()).unwrap()
+        let mut tx = db.begin_write().unwrap()
+        let _ = tx.put("staged", "yes".as_bytes())
+        println("locked")
+        io.stdout().flush().unwrap()
+        let _ = io.stdin().read_line()
+        tx.commit().unwrap()
+        println("ok hold")
+    } else if mode == "vectors" {
+        let text = read_to_string(args[2].as_str()).unwrap()
+        let db = Database.open(args[3].as_str()).unwrap()
+        let mut lines = List<String>.new()
+        for raw in text.split("\n") {
+            let line = raw.trim().to_string()
+            if line.len() > 0 && !line.starts_with("#") {
+                lines.push(line)
+            }
+        }
+        let mut tx = db.begin_write().unwrap()
+        let mut i: usize = 0
+        while i < lines.len() {
+            let cols = fields(lines[i].as_str())
+            let op = cols[0].as_str()
+            if op == "put" && cols.len() >= 3 {
+                let _ = tx.put(cols[1].as_str(), cols[2].as_bytes())
+            } else if op == "del" && cols.len() >= 2 {
+                let _ = tx.delete(cols[1].as_str())
+            }
+            i = i + 1
+        }
+        tx.commit().unwrap()
+        let reopened = Database.open(args[3].as_str()).unwrap()
+        let snapshot = reopened.begin_read().unwrap()
+        let mut checks: usize = 0
+        i = 0
+        while i < lines.len() {
+            let cols = fields(lines[i].as_str())
+            let op = cols[0].as_str()
+            if op == "get" && cols.len() >= 3 {
+                let got = match snapshot.get(cols[1].as_str()) {
+                    Option.Some(value) => bytes_text(&value),
+                    Option.None => String.from("none"),
+                }
+                if got.as_str() != cols[2].as_str() {
+                    panic(format("get {}: expected {}, got {}", cols[1], cols[2], got).as_str())
+                }
+                checks = checks + 1
+            } else if op == "range" && cols.len() >= 4 {
+                let mut keys = List<String>.new()
+                for (key, _value) in snapshot.range(cols[1].as_str(), cols[2].as_str()).iter() {
+                    keys.push(key.clone())
+                }
+                let actual = keys.join(",")
+                if actual.as_str() != cols[3].as_str() {
+                    panic(format("range {}..{}: expected {}, got {}", cols[1], cols[2], cols[3], actual).as_str())
+                }
+                checks = checks + 1
+            } else if op == "prefix" && cols.len() >= 3 {
+                let mut keys = List<String>.new()
+                for (key, _value) in snapshot.prefix(cols[1].as_str()).iter() {
+                    keys.push(key.clone())
+                }
+                let actual = keys.join(",")
+                if actual.as_str() != cols[2].as_str() {
+                    panic(format("prefix {}: expected {}, got {}", cols[1], cols[2], actual).as_str())
+                }
+                checks = checks + 1
+            }
+            i = i + 1
+        }
+        println("ok vectors {}", checks)
+    } else if mode == "stress" {
+        let db = Database.open(args[2].as_str()).unwrap()
+        let state_table = Table<State>.new("state")
+        let mut generation: u64 = 0
+        while generation < 100000 {
+            let mut tx = db.begin_write().unwrap()
+            let text = format("gen-{generation}")
+            let _ = tx.put("a", text.as_bytes())
+            let _ = tx.put("b", text.as_bytes())
+            let padding = "x".repeat(8192)
+            let large = format("payload-{generation}-{padding}")
+            let _ = tx.put("large", large.as_bytes())
+            let mut j: usize = 0
+            while j < 24 {
+                let key = format("item/{:02}", j)
+                let value = format("{generation}:{j}")
+                let _ = tx.put(key.as_str(), value.as_bytes())
+                j = j + 1
+            }
+            let state = State { generation: generation, a: text.clone(), b: text.clone() }
+            tx.put_table(&state_table, "current", &state).unwrap()
+            tx.commit().unwrap()
+            generation = generation + 1
+        }
+        println("ok stress")
+    } else if mode == "verify" {
+        let mut options = Options.new()
+        options.create = false
+        let db = Database.open_with(args[2].as_str(), options).unwrap()
+        let snapshot = db.begin_read().unwrap()
+        let state_table = Table<State>.new("state")
+        let a_value = snapshot.get("a")
+        let b_value = snapshot.get("b")
+        match (a_value, b_value) {
+            (Option.None, Option.None) => {
+                if snapshot.get_table(&state_table, "current").unwrap().is_some() {
+                    panic("table has a state while raw keys are absent")
+                }
+                println("ok verify empty")
+            }
+            (Option.Some(a_bytes), Option.Some(b_bytes)) => {
+                let a_text = bytes_text(&a_bytes)
+                let b_text = bytes_text(&b_bytes)
+                if a_text.as_str() != b_text.as_str() {
+                    panic(format("partial transaction: a={} b={}", a_text, b_text).as_str())
+                }
+                let state = match snapshot.get_table(&state_table, "current").unwrap() {
+                    Option.Some(value) => value,
+                    Option.None => panic("raw keys exist but the typed table is missing"),
+                }
+                if state.a.as_str() != a_text.as_str() || state.b.as_str() != b_text.as_str() {
+                    panic("typed table disagrees with raw keys")
+                }
+                let expected = format("gen-{}", state.generation)
+                if a_text.as_str() != expected.as_str() {
+                    panic(format("raw keys are {} but table is {}", a_text, expected).as_str())
+                }
+                let large = snapshot.get("large").unwrap()
+                let large_text = bytes_text(&large)
+                let prefix = format("payload-{}-", state.generation)
+                if !large_text.starts_with(prefix.as_str()) {
+                    panic(format("large value does not match generation {}", state.generation).as_str())
+                }
+                let mut j: usize = 0
+                while j < 24 {
+                    let key = format("item/{:02}", j)
+                    let value = snapshot.get(key.as_str()).unwrap()
+                    let actual = bytes_text(&value)
+                    let expected_item = format("{}:{}", state.generation, j)
+                    if actual.as_str() != expected_item.as_str() {
+                        panic(format("item {} is {} but expected {}", key, actual, expected_item).as_str())
+                    }
+                    j = j + 1
+                }
+                println("ok verify {}", state.generation)
+            }
+            _ => panic("partial transaction: only one of a and b exists"),
+        }
+    } else {
+        panic(format("unknown mode {}", mode).as_str())
+    }
+}
+

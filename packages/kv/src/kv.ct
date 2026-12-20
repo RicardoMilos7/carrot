@@ -1,0 +1,678 @@
+//! A single-file, crash-safe embedded key-value store (issue #601; spec/kv.md).
+//!
+//! The store is a copy-on-write B-tree in one page file, with two alternating checksummed meta pages for atomic
+//! commits. Every transaction sees a snapshot: many readers run concurrently with one writer, and a writer lock
+//! serializes committing transactions. Values are arbitrary bytes; typed tables encode values with `bincode`.
+//!
+//! ```carrot
+//! use kv.{Database, Table}
+//! use std.serialize.{Deserialize, Serialize}
+//!
+//! struct Profile : Clone, Eq, Debug, Serialize, Deserialize {
+//!     visits: u64,
+//! }
+//!
+//! fn main(): Result<()> {
+//!     let db = Database.open("app.kv")?
+//!     let profiles = Table<Profile>.new("profiles")
+//!     let mut tx = db.begin_write()?
+//!     let profile = Profile { visits: 1 }
+//!     tx.put_table(&profiles, "alice", &profile)?
+//!     tx.commit()?
+//!     let snapshot = db.begin_read()?
+//!     let alice = match snapshot.get_table(&profiles, "alice")? {
+//!         Option.Some(profile) => profile,
+//!         Option.None => panic("missing profile"),
+//!     }
+//!     assert_eq(alice.visits, 1)
+//!     Result.Ok(())
+//! }
+//! ```
+
+priv use bincode.{from_bytes, to_bytes}
+
+priv use errors.{encoding}
+use filelock.FileLock
+
+use errors.{KvError, KvErrorKind}
+priv use format.Meta
+use std.cmp.Ordering
+use std.serialize.{Deserialize, Serialize}
+priv use storage.{acquire_writer_lock, commit_entries, load_after_lock, load_snapshot, validate_or_create}
+
+/// How a database is opened.
+///
+/// ```carrot
+/// use kv.Options
+///
+/// let mut options = Options.new()
+/// options.create = false
+/// assert(!options.create)
+/// ```
+struct Options : Clone, Eq, Debug {
+    /// Create the database file (and its initial two meta pages) when it is missing.
+    create: bool,
+}
+
+Options {
+    /// The default options: create the file when it is missing.
+    fn new(): Options {
+        Options { create: true }
+    }
+}
+
+/// A handle to a single-file key-value database. Opening it validates the file; transactions are started from the
+/// handle. The handle holds only the path, so cloning it or opening the same path again refers to the same file.
+///
+/// ```carrot
+/// use kv.Database
+///
+/// let db = Database.open("notes.kv").unwrap()
+/// let mut tx = db.begin_write().unwrap()
+/// let _ = tx.put("hello", "world".as_bytes())
+/// tx.commit().unwrap()
+/// ```
+struct Database : Clone, Eq, Debug {
+    priv path: String,
+}
+
+Database {
+    /// Opens `path`, creating an empty database when it does not exist. An existing file must be a valid store.
+    fn open(path: str): Result<Database, KvError> {
+        Database.open_with(path, Options.new())
+    }
+
+    /// Opens `path` with `options`. With `create` false a missing or empty file is an error.
+    fn open_with(path: str, options: Options): Result<Database, KvError> {
+        validate_or_create(path, options.create)?
+        Result.Ok(Database { path: path.to_string() })
+    }
+
+    /// The path of the database file.
+    fn path(&self): str {
+        self.path.as_str()
+    }
+
+    /// Starts a read transaction over the latest committed snapshot. Readers never block a writer and never wait for
+    /// each other.
+    fn begin_read(&self): Result<ReadTransaction, KvError> {
+        let loaded = load_snapshot(self.path.as_str())?
+        Result.Ok(ReadTransaction { tree: MemTree.from_sorted(loaded.entries) })
+    }
+
+    /// Starts a write transaction, waiting until any other writer releases the file's writer lock. Changes become
+    /// visible to new readers only when `commit` succeeds; dropping the transaction rolls it back.
+    fn begin_write(&self): Result<WriteTransaction, KvError> {
+        let lock = acquire_writer_lock(self.path.as_str())?
+        let loaded = load_after_lock(self.path.as_str())?
+        Result.Ok(WriteTransaction {
+            tree: MemTree.from_sorted(loaded.entries),
+            path: self.path.clone(),
+            meta: loaded.meta,
+            slot: loaded.slot,
+            dirty: false,
+            lock: lock,
+        })
+    }
+}
+
+/// A typed table in a database. Table names and keys share the single file; entries of different tables are
+/// separate even when their keys are equal. Values are encoded with the compact `bincode` format.
+///
+/// ```carrot
+/// use kv.Database
+/// use kv.Table
+///
+/// let db = Database.open("table.kv").unwrap()
+/// let users = Table<String>.new("users")
+/// let value = String.from("engineer")
+/// let mut tx = db.begin_write().unwrap()
+/// tx.put_table(&users, "alice", &value).unwrap()
+/// tx.commit().unwrap()
+/// let snapshot = db.begin_read().unwrap()
+/// assert_eq(snapshot.get_table(&users, "alice").unwrap(), Option.Some(String.from("engineer")))
+/// ```
+struct Table<T> {
+    priv name: String,
+}
+
+Table<T> {
+    /// Names the table called `name`. The table is created by the first `put_table` into it.
+    fn new(name: str): Table<T> {
+        Table { name: name.to_string() }
+    }
+
+    /// The table's name.
+    fn name(&self): str {
+        self.name.as_str()
+    }
+}
+
+/// An ordered iterator over `(key, value)` pairs. It owns the snapshot entries, so advancing it or collecting it
+/// never reads the database again.
+struct KvIter {
+    priv items: List<(String, List<u8>)>,
+    priv index: usize,
+}
+
+KvIter : Iterator<(String, List<u8>)> {
+    fn next(&mut self): Option<(String, List<u8>)> {
+        if self.index >= self.items.len() {
+            return Option.None
+        }
+        let item = self.items[self.index].clone()
+        self.index = self.index + 1
+        Option.Some(item)
+    }
+}
+
+priv struct MemTree {
+    priv entries: List<(String, List<u8>)>,
+}
+
+MemTree {
+    priv fn from_sorted(entries: List<(String, List<u8>)>): MemTree {
+        MemTree { entries: entries }
+    }
+
+    priv fn is_empty(&self): bool {
+        self.entries.is_empty()
+    }
+
+    priv fn len(&self): usize {
+        self.entries.len()
+    }
+
+    priv fn get(&self, key: str): Option<List<u8>> {
+        let at = lower_bound(&self.entries, key)
+        if at < self.entries.len() && self.entries[at].0.as_str() == key {
+            return Option.Some(self.entries[at].1.clone())
+        }
+        Option.None
+    }
+
+    priv fn insert(&mut self, key: String, value: List<u8>): Option<List<u8>> {
+        let at = lower_bound(&self.entries, key.as_str())
+        let exists: bool = if at < self.entries.len() { self.entries[at].0.as_str() == key.as_str() } else { false }
+        if exists {
+            let old = self.entries[at].1.clone()
+            self.entries[at].1 = value
+            return Option.Some(old)
+        }
+        self.entries.insert(at, (key, value))
+        Option.None
+    }
+
+    priv fn remove(&mut self, key: str): Option<List<u8>> {
+        let at = lower_bound(&self.entries, key)
+        let exists: bool = if at < self.entries.len() { self.entries[at].0.as_str() == key } else { false }
+        if exists {
+            let (_, old) = self.entries.remove(at)
+            return Option.Some(old)
+        }
+        Option.None
+    }
+
+    priv fn entries(&self): List<(String, List<u8>)> {
+        self.entries.clone()
+    }
+
+    priv fn range(&self, low: str, high: str): List<(String, List<u8>)> {
+        let mut out = List<(String, List<u8>)>.new()
+        let mut i = lower_bound(&self.entries, low)
+        while i < self.entries.len() {
+            let key = self.entries[i].0.as_str()
+            if key.cmp(&high) == Ordering.Greater {
+                break
+            }
+            out.push((self.entries[i].0.clone(), self.entries[i].1.clone()))
+            i = i + 1
+        }
+        out
+    }
+}
+
+priv fn lower_bound(entries: &List<(String, List<u8>)>, key: str): usize {
+    let mut lo: usize = 0
+    let mut hi = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if entries[mid].0.as_str().cmp(&key) == Ordering.Less {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// A read-only snapshot of the database. It sees the state committed when it began, ignoring later commits.
+struct ReadTransaction {
+    priv tree: MemTree,
+}
+
+ReadTransaction {
+    /// Whether the database holds no entries.
+    fn is_empty(&self): bool {
+        raw_is_empty(&self.tree)
+    }
+
+    /// The number of raw key-value entries in the database (table entries are not counted).
+    fn len(&self): usize {
+        raw_len(&self.tree)
+    }
+
+    /// Returns a raw key's value, or `None` when the key is absent.
+    fn get(&self, key: str): Option<List<u8>> {
+        raw_get(&self.tree, key)
+    }
+
+    /// Whether a raw key is present.
+    fn contains(&self, key: str): bool {
+        raw_get(&self.tree, key).is_some()
+    }
+
+    /// Returns all raw keys in ascending order.
+    fn keys(&self): List<String> {
+        let entries = raw_entries(&self.tree)
+        let mut out = List<String>.with_capacity(entries.len())
+        let mut i: usize = 0
+        while i < entries.len() {
+            out.push(entries[i].0.clone())
+            i = i + 1
+        }
+        out
+    }
+
+    /// Returns all raw values in ascending key order.
+    fn values(&self): List<List<u8>> {
+        let entries = raw_entries(&self.tree)
+        let mut out = List<List<u8>>.with_capacity(entries.len())
+        let mut i: usize = 0
+        while i < entries.len() {
+            out.push(entries[i].1.clone())
+            i = i + 1
+        }
+        out
+    }
+
+    /// Returns all raw `(key, value)` pairs in ascending key order.
+    fn entries(&self): List<(String, List<u8>)> {
+        raw_entries(&self.tree)
+    }
+
+    /// Returns the raw entries whose keys lie between `low` and `high`, both inclusive, in ascending order.
+    fn range(&self, low: str, high: str): List<(String, List<u8>)> {
+        raw_range(&self.tree, low, high)
+    }
+
+    /// Returns the raw entries whose keys start with `prefix`, in ascending order.
+    fn prefix(&self, prefix: str): List<(String, List<u8>)> {
+        raw_prefix(&self.tree, prefix)
+    }
+
+    /// An ordered iterator over all raw entries in this snapshot.
+    fn iter(&self): KvIter {
+        KvIter { items: raw_entries(&self.tree), index: 0 }
+    }
+
+    /// Returns a typed table entry, decoding it with `bincode`.
+    fn get_table<T: Deserialize>(&self, table: &Table<T>, key: str): Result<Option<T>, KvError> {
+        table_get(&self.tree, table, key)
+    }
+
+    /// Returns all entries of a typed table in ascending key order.
+    fn entries_table<T: Deserialize>(&self, table: &Table<T>): Result<List<(String, T)>, KvError> {
+        table_entries(&self.tree, table)
+    }
+
+    /// Returns the typed table entries whose keys lie between `low` and `high`, both inclusive.
+    fn range_table<T: Deserialize>(
+        &self,
+        table: &Table<T>,
+        low: str,
+        high: str,
+    ): Result<List<(String, T)>, KvError> {
+        table_range(&self.tree, table, low, high)
+    }
+
+    /// Returns the typed table entries whose keys start with `prefix`.
+    fn prefix_table<T: Deserialize>(
+        &self,
+        table: &Table<T>,
+        prefix: str,
+    ): Result<List<(String, T)>, KvError> {
+        table_prefix(&self.tree, table, prefix)
+    }
+}
+
+/// A write transaction. It works on a private copy-on-write snapshot of the tree, sees its own staged changes,
+/// and commits them atomically; dropping it without `commit` discards the changes and releases the writer lock.
+struct WriteTransaction {
+    priv tree: MemTree,
+    priv path: String,
+    priv meta: Meta,
+    priv slot: u64,
+    priv dirty: bool,
+    priv lock: FileLock,
+}
+
+WriteTransaction {
+    /// Whether the transaction's tree holds no raw entries.
+    fn is_empty(&self): bool {
+        raw_is_empty(&self.tree)
+    }
+
+    /// The number of raw key-value entries visible in this transaction.
+    fn len(&self): usize {
+        raw_len(&self.tree)
+    }
+
+    /// Returns a raw key's value, including changes made earlier in this transaction.
+    fn get(&self, key: str): Option<List<u8>> {
+        raw_get(&self.tree, key)
+    }
+
+    /// Whether a raw key is present in the transaction's snapshot or staged changes.
+    fn contains(&self, key: str): bool {
+        raw_get(&self.tree, key).is_some()
+    }
+
+    /// Stores a raw byte value, returning the previous value when the key existed.
+    fn put(&mut self, key: str, value: [u8]): Option<List<u8>> {
+        let full = raw_key(key)
+        let old = self.tree.insert(full, value.to_list())
+        self.dirty = true
+        old
+    }
+
+    /// Removes a raw key, returning its previous value when it existed.
+    fn delete(&mut self, key: str): Option<List<u8>> {
+        let full = raw_key(key)
+        let old = self.tree.remove(full.as_str())
+        if old.is_some() {
+            self.dirty = true
+        }
+        old
+    }
+
+    /// Returns all raw keys in ascending order.
+    fn keys(&self): List<String> {
+        let entries = raw_entries(&self.tree)
+        let mut out = List<String>.with_capacity(entries.len())
+        let mut i: usize = 0
+        while i < entries.len() {
+            out.push(entries[i].0.clone())
+            i = i + 1
+        }
+        out
+    }
+
+    /// Returns all raw values in ascending key order.
+    fn values(&self): List<List<u8>> {
+        let entries = raw_entries(&self.tree)
+        let mut out = List<List<u8>>.with_capacity(entries.len())
+        let mut i: usize = 0
+        while i < entries.len() {
+            out.push(entries[i].1.clone())
+            i = i + 1
+        }
+        out
+    }
+
+    /// Returns all raw `(key, value)` pairs in ascending key order.
+    fn entries(&self): List<(String, List<u8>)> {
+        raw_entries(&self.tree)
+    }
+
+    /// An ordered iterator over all raw entries visible in this transaction.
+    fn iter(&self): KvIter {
+        KvIter { items: raw_entries(&self.tree), index: 0 }
+    }
+
+    /// Returns the raw entries whose keys lie between `low` and `high`, both inclusive, in ascending order.
+    fn range(&self, low: str, high: str): List<(String, List<u8>)> {
+        raw_range(&self.tree, low, high)
+    }
+
+    /// Returns the raw entries whose keys start with `prefix`, in ascending order.
+    fn prefix(&self, prefix: str): List<(String, List<u8>)> {
+        raw_prefix(&self.tree, prefix)
+    }
+
+    /// Decodes a typed table value visible to this transaction.
+    fn get_table<T: Deserialize>(&self, table: &Table<T>, key: str): Result<Option<T>, KvError> {
+        table_get(&self.tree, table, key)
+    }
+
+    /// Encodes and stores a typed table value with `bincode`.
+    fn put_table<T: Serialize>(&mut self, table: &Table<T>, key: str, value: &T): Result<(), KvError> {
+        let bytes = match to_bytes(value) {
+            Result.Ok(encoded) => encoded,
+            Result.Err(e) => return Result.Err(encoding(format("{}", e).as_str())),
+        }
+        let full = table_key(table.name.as_str(), key)
+        let _ = self.tree.insert(full, bytes)
+        self.dirty = true
+        Result.Ok(())
+    }
+
+    /// Removes a typed table entry, returning its previously stored decoded value when it existed.
+    fn delete_table<T: Deserialize>(&mut self, table: &Table<T>, key: str): Result<Option<T>, KvError> {
+        let full = table_key(table.name.as_str(), key)
+        let existing = self.tree.get(full.as_str())
+        match existing {
+            Option.None => Result.Ok(Option.None),
+            Option.Some(bytes) => {
+                let decoded = decode_typed<T>(bytes.as_slice())?
+                let _ = self.tree.remove(full.as_str())
+                self.dirty = true
+                Result.Ok(Option.Some(decoded))
+            }
+        }
+    }
+
+    /// Returns all entries of a typed table in ascending key order.
+    fn entries_table<T: Deserialize>(&self, table: &Table<T>): Result<List<(String, T)>, KvError> {
+        table_entries(&self.tree, table)
+    }
+
+    /// Returns the typed table entries whose keys lie between `low` and `high`, both inclusive.
+    fn range_table<T: Deserialize>(
+        &self,
+        table: &Table<T>,
+        low: str,
+        high: str,
+    ): Result<List<(String, T)>, KvError> {
+        table_range(&self.tree, table, low, high)
+    }
+
+    /// Returns the typed table entries whose keys start with `prefix`.
+    fn prefix_table<T: Deserialize>(
+        &self,
+        table: &Table<T>,
+        prefix: str,
+    ): Result<List<(String, T)>, KvError> {
+        table_prefix(&self.tree, table, prefix)
+    }
+
+    /// Commits the transaction atomically and releases the writer lock. The new tree's pages are written and
+    /// synchronized before the inactive meta page is switched and synchronized, so a crash leaves either the old
+    /// state or the new state.
+    fn commit(self): Result<(), KvError> {
+        let _held = &self.lock
+        if !self.dirty {
+            return Result.Ok(())
+        }
+        let entries = self.tree.entries()
+        commit_entries(self.path.as_str(), self.meta, self.slot, &entries)?
+        Result.Ok(())
+    }
+
+    /// Discards the transaction's changes and releases the writer lock.
+    fn rollback(self) {}
+
+    /// Returns all raw `(key, value)` pairs staged so far in this transaction, as the commit will see them.
+    fn staged_entries(&self): List<(String, List<u8>)> {
+        self.tree.entries()
+    }
+}
+
+// ---- tree helpers and key namespaces ----------------------------------------------------------------------------
+
+priv fn raw_key(key: str): String {
+    format("K{key}")
+}
+
+priv fn table_namespace(name: str): String {
+    format("D{}:{name}", name.len())
+}
+
+priv fn table_key(name: str, key: str): String {
+    format("D{}:{name}{key}", name.len())
+}
+
+priv fn raw_get(tree: &MemTree, key: str): Option<List<u8>> {
+    let full = raw_key(key)
+    tree.get(full.as_str())
+}
+
+priv fn raw_is_empty(tree: &MemTree): bool {
+    raw_len(tree) == 0
+}
+
+priv fn raw_len(tree: &MemTree): usize {
+    raw_entries(tree).len()
+}
+
+priv fn raw_entries(tree: &MemTree): List<(String, List<u8>)> {
+    let all = tree.entries()
+    let mut out = List<(String, List<u8>)>.new()
+    let mut i: usize = 0
+    while i < all.len() {
+        let key = all[i].0.as_str()
+        if key.starts_with("K") {
+            out.push((key[1..key.len()].to_string(), all[i].1.clone()))
+        }
+        i = i + 1
+    }
+    out
+}
+
+priv fn raw_range(tree: &MemTree, low: str, high: str): List<(String, List<u8>)> {
+    let low_key = raw_key(low)
+    let high_key = raw_key(high)
+    let all = tree.range(low_key.as_str(), high_key.as_str())
+    let mut out = List<(String, List<u8>)>.new()
+    let mut i: usize = 0
+    while i < all.len() {
+        let key = all[i].0.as_str()
+        if key.starts_with("K") {
+            out.push((key[1..key.len()].to_string(), all[i].1.clone()))
+        }
+        i = i + 1
+    }
+    out
+}
+
+priv fn raw_prefix(tree: &MemTree, prefix: str): List<(String, List<u8>)> {
+    let full_prefix = raw_key(prefix)
+    let all = tree.entries()
+    let mut out = List<(String, List<u8>)>.new()
+    let mut i: usize = 0
+    while i < all.len() {
+        let key = all[i].0.as_str()
+        if key.starts_with(full_prefix.as_str()) {
+            out.push((key[1..key.len()].to_string(), all[i].1.clone()))
+        }
+        i = i + 1
+    }
+    out
+}
+
+priv fn decode_typed<T: Deserialize>(bytes: [u8]): Result<T, KvError> {
+    match from_bytes<T>(bytes) {
+        Result.Ok(value) => Result.Ok(value),
+        Result.Err(e) => Result.Err(encoding(format("{}", e).as_str())),
+    }
+}
+
+priv fn table_get<T: Deserialize>(
+    tree: &MemTree,
+    table: &Table<T>,
+    key: str,
+): Result<Option<T>, KvError> {
+    let full = table_key(table.name.as_str(), key)
+    match tree.get(full.as_str()) {
+        Option.Some(value) => {
+            let decoded = decode_typed<T>(value.as_slice())?
+            Result.Ok(Option.Some(decoded))
+        }
+        Option.None => Result.Ok(Option.None),
+    }
+}
+
+priv fn table_entries<T: Deserialize>(
+    tree: &MemTree,
+    table: &Table<T>,
+): Result<List<(String, T)>, KvError> {
+    let prefix = table_namespace(table.name.as_str())
+    let all = tree.entries()
+    let mut out = List<(String, T)>.new()
+    let mut i: usize = 0
+    while i < all.len() {
+        let key = all[i].0.as_str()
+        if key.starts_with(prefix.as_str()) {
+            let user_key = key[prefix.len()..key.len()].to_string()
+            let decoded = decode_typed<T>(all[i].1.as_slice())?
+            out.push((user_key, decoded))
+        }
+        i = i + 1
+    }
+    Result.Ok(out)
+}
+
+priv fn table_range<T: Deserialize>(
+    tree: &MemTree,
+    table: &Table<T>,
+    low: str,
+    high: str,
+): Result<List<(String, T)>, KvError> {
+    let prefix = table_namespace(table.name.as_str())
+    let low_key = table_key(table.name.as_str(), low)
+    let high_key = table_key(table.name.as_str(), high)
+    let all = tree.range(low_key.as_str(), high_key.as_str())
+    let mut out = List<(String, T)>.new()
+    let mut i: usize = 0
+    while i < all.len() {
+        let key = all[i].0.as_str()
+        if key.starts_with(prefix.as_str()) {
+            let user_key = key[prefix.len()..key.len()].to_string()
+            let decoded = decode_typed<T>(all[i].1.as_slice())?
+            out.push((user_key, decoded))
+        }
+        i = i + 1
+    }
+    Result.Ok(out)
+}
+
+priv fn table_prefix<T: Deserialize>(
+    tree: &MemTree,
+    table: &Table<T>,
+    prefix: str,
+): Result<List<(String, T)>, KvError> {
+    let full_prefix = table_key(table.name.as_str(), prefix)
+    let all = tree.entries()
+    let mut out = List<(String, T)>.new()
+    let mut i: usize = 0
+    while i < all.len() {
+        let key = all[i].0.as_str()
+        if key.starts_with(full_prefix.as_str()) {
+            let user_key = key[full_prefix.len()..key.len()].to_string()
+            let decoded = decode_typed<T>(all[i].1.as_slice())?
+            out.push((user_key, decoded))
+        }
+        i = i + 1
+    }
+    Result.Ok(out)
+}

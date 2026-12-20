@@ -67,6 +67,7 @@ use checks69.check_ctlib
 use checks7.{check_datetime, check_dotenv, check_ini, check_log}
 use checks70.check_simd
 use checks71.check_proxy
+use checks72.check_kv
 use checks8.{
     check_audio,
     check_charset,
@@ -309,6 +310,9 @@ fn dispatch(name: str, args: &List<String>): i32 {
     }
     if name == "check_filelock" {
         return check_filelock(args)
+    }
+    if name == "check_kv" {
+        return check_kv(args)
     }
     if name == "check_repl" {
         return check_repl(args)
