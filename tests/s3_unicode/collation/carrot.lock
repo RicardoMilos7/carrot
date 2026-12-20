@@ -13,7 +13,7 @@ dependencies = []
 name = "unicode"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:2866fe7797acc3be825a47ad7ec227574c0e224313ef620262ec9a61926b2754"
+checksum = "sha256:7cbd933aece6db69ba2c412b19199dd0fcfcbfd4a217f430a619ae4a18be5701"
 dependencies = []
 
 [[package]]

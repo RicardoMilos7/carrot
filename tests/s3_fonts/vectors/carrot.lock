@@ -13,7 +13,7 @@ dependencies = []
 name = "fonts"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:f9813160aa08b2632f7dbf00cfde1fdbd2ef745758ba069ff4cb34471cfe0aaa"
+checksum = "sha256:05b74d85e8aa24a76ab6c685b7d97066cefef8cdcad7ec4a30669d5bcf761371"
 dependencies = ["collections", "unicode"]
 
 [[package]]
@@ -46,7 +46,7 @@ dependencies = ["linux", "macos", "windows"]
 name = "unicode"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:2866fe7797acc3be825a47ad7ec227574c0e224313ef620262ec9a61926b2754"
+checksum = "sha256:7cbd933aece6db69ba2c412b19199dd0fcfcbfd4a217f430a619ae4a18be5701"
 dependencies = []
 
 [[package]]

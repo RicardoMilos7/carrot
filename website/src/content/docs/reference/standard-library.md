@@ -28,7 +28,7 @@ prints the address (`carrot std --open` also opens a browser).
 
 - **Portable SIMD.** The official `simd` package provides `Simd<T, N>`, masks,
   wrapping and saturating arithmetic, ordered float reductions, lane math and
-  rearrangement. See [portable SIMD](/guide/simd/).
+  rearrangement. See [portable SIMD](/packages/simd/).
 
 - **Numbers and parsing.** Integer and float functions, checked and wrapping arithmetic, and `parse` on each numeric type.
   Parsing returns a `Result`.
@@ -230,7 +230,7 @@ fn main() {
 The serialization framework (`std.serialize`): `Serialize` and `Deserialize`, derives for structs and enums, and the
 format-side serializers. The `json` and `toml` official packages build on it. See
 [packages and modules](/guide/packages-and-modules/). For unknown-shape JSON, `json.Document` and `json.Value` provide
-a bounded owned tree with exact number text and read-only RFC 6901 pointers; see [working with JSON](/guide/json/).
+a bounded owned tree with exact number text and read-only RFC 6901 pointers; see [working with JSON](/packages/json/).
 
 Derived `Serialize` and `Deserialize` impls read annotations from `std.serialize`:
 
@@ -253,7 +253,7 @@ to a C function is `unsafe`. See [coming from C and C++](/coming-from/c-and-cpp/
 
 ## Terminal helpers
 
-For command-line programs that do not need the full [tui](/guide/tui/) library, the `console` official package provides
+For command-line programs that do not need the full [tui](/packages/tui/) library, the `console` official package provides
 ANSI styles (`Style`, `Color`), `NO_COLOR`/`CLICOLOR_FORCE` color selection, terminal width and tty checks, Unicode
 width and truncation (`width`, `truncate`), progress bars and spinners that redraw from a task (`ProgressBar`,
 `Spinner`, `MultiProgress`), interactive prompts (`confirm`, `input`, `input_with_default`, `password`, `select`,
@@ -315,19 +315,19 @@ packages are `json`, `bincode`, `toml`, `csv`, `yaml`, `xml`, `ini`, `dotenv`, `
 [databases](https://github.com/RicardoMilos7/carrot/blob/main/spec/databases.md), and
 [tls](https://github.com/RicardoMilos7/carrot/blob/main/spec/tls.md).
 
-Use [dns](/guide/dns/) for DNS messages, `/etc/resolv.conf`, caching, UDP/TCP, DNS over TLS and HTTPS, and Happy Eyeballs ordering.
+Use [dns](/packages/dns/) for DNS messages, `/etc/resolv.conf`, caching, UDP/TCP, DNS over TLS and HTTPS, and Happy Eyeballs ordering.
 
-Use [metrics](/guide/metrics/) for counters, gauges, histograms, Prometheus exposition, OTLP export, and process metrics.
+Use [metrics](/packages/metrics/) for counters, gauges, histograms, Prometheus exposition, OTLP export, and process metrics.
 
-Use [subprocess](/guide/subprocess/) for native pipelines, task-friendly child I/O, process deadlines, and PTYs.
+Use [subprocess](/packages/subprocess/) for native pipelines, task-friendly child I/O, process deadlines, and PTYs.
 
-Use [graphics](/guide/graphics/) to draw anti-aliased paths, strokes, gradients, and SVG documents into images.
+Use [graphics](/packages/graphics/) to draw anti-aliased paths, strokes, gradients, and SVG documents into images.
 
-Use [audio](/guide/audio/) to mix signed PCM16, read and write WAVE bytes, and seek or loop a clip in memory.
+Use [audio](/packages/audio/) to mix signed PCM16, read and write WAVE bytes, and seek or loop a clip in memory.
 
-For exact fractions and arbitrary-precision integer and decimal calculations, see the [bignum guide](/guide/bignum/).
+For exact fractions and arbitrary-precision integer and decimal calculations, see the [bignum guide](/packages/bignum/).
 
-Use [tui](/guide/tui/) for interactive terminal applications. The [package specification](https://github.com/RicardoMilos7/carrot/blob/main/spec/tui.md) describes the layout, rendering and event rules.
+Use [tui](/packages/tui/) for interactive terminal applications. The [package specification](https://github.com/RicardoMilos7/carrot/blob/main/spec/tui.md) describes the layout, rendering and event rules.
 
 ### CSV from files and pipes
 

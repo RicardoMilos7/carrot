@@ -77,7 +77,7 @@ fn main(): Result<()> {
 
 The event stream also carries changes in viewport size. Each call to
 `draw_on` reads the new dimensions before running the drawing closure.
-See [terminal input and events](/guide/tui-terminal/) for ticks, worker
+See [terminal input and events](/packages/tui-terminal/) for ticks, worker
 messages and mouse input. The [counter example](https://github.com/RicardoMilos7/carrot/blob/main/packages/tui/examples/counter.ct)
 redraws on keyboard input, timer ticks and messages from a worker. Try the
 [interactive explorer](https://github.com/RicardoMilos7/carrot/blob/main/packages/tui/examples/explorer.ct)
@@ -117,16 +117,16 @@ A custom `Backend` supplies dimensions and receives the completed buffer,
 ANSI changes and optional cursor. Use `try_draw` for a fallible render
 function. An error leaves the last completed frame intact.
 
-Continue with [buffers and styles](/guide/terminal-buffers/),
-[text and widgets](/guide/tui-widgets/) or [charts and calendars](/guide/tui-charts/).
+Continue with [buffers and styles](/packages/terminal-buffers/),
+[text and widgets](/packages/tui-widgets/) or [charts and calendars](/packages/tui-charts/).
 The [examples directory](https://github.com/RicardoMilos7/carrot/tree/main/packages/tui/examples)
 has runnable programs for each topic.
 
 ## Explore the library
 
-- [Port a Ratatui application](/guide/tui-migration/) and compare widget names.
-- [Arrange panels](/guide/tui-layout/) with overlap and cached splits.
-- [Style borders, tabs and scrollbars](/guide/tui-panels/) for a shared theme.
-- [Share colors and styles](/guide/tui-styles/) across text and widgets.
-- [Check terminal capabilities](/guide/tui-operations/) before scrolling or querying the cursor.
-- [Draw custom shapes and calendars](/guide/tui-maps/) with application data.
+- [Port a Ratatui application](/packages/tui-migration/) and compare widget names.
+- [Arrange panels](/packages/tui-layout/) with overlap and cached splits.
+- [Style borders, tabs and scrollbars](/packages/tui-panels/) for a shared theme.
+- [Share colors and styles](/packages/tui-styles/) across text and widgets.
+- [Check terminal capabilities](/packages/tui-operations/) before scrolling or querying the cursor.
+- [Draw custom shapes and calendars](/packages/tui-maps/) with application data.

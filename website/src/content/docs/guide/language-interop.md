@@ -8,6 +8,11 @@ an example of Carrot calling the other language and an example of that
 language calling Carrot. The setups use local tools and do not install a
 runtime for you.
 
+**Which guide should I read?** Use [foreign packages](/guide/foreign-packages/)
+for npm, PyPI, crates.io, and Maven dependencies; [Rust interop](/guide/rust-interop/)
+for local crates, native shims, and async calls; and [C interop](/guide/c-bridge/)
+for native libraries, headers, callbacks, and ownership.
+
 | Language | Carrot calls… | That language calls Carrot through… |
 | --- | --- | --- |
 | [Python](https://github.com/RicardoMilos7/carrot/tree/main/packages/python) | A named function in a trusted local module using an explicit CPython executable. | A local CPython Limited API wheel; its shim copies the result and releases Carrot-owned storage. |

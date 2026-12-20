@@ -421,7 +421,7 @@ carrot run website/native-examples/radish-counter.ct
 ```
 
 Set `CARROT_WGPU_LIBRARY` to an absolute provider path. See the
-[GPU API guide](../../../guide/gpu/) for buffer, pipeline and adapter details.
+[GPU API guide](../../../packages/gpu/) for buffer, pipeline and adapter details.
 Radish's graphics layer can select Vulkan, Metal, Direct3D 12, or an available
 GL provider. Which one can present depends on the OS, driver, native surface,
 and adapter.

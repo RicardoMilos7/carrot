@@ -4,7 +4,7 @@ Load the official package with `use subprocess.{Command, Stdio}`. It supports
 process builders, byte pipes, file redirection, pipelines, deadlines, process
 groups and jobs, and pseudo-terminals.
 
-The subprocess guide (`website/src/content/docs/guide/subprocess.md`) shows how
+The subprocess guide (`website/src/content/docs/packages/subprocess.md`) shows how
 to start a command and capture its output. The specification
 (`spec/subprocess.md`) records stream, deadline, and platform behavior.
 

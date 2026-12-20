@@ -1,0 +1,43 @@
+---
+import { getCollection, render } from 'astro:content';
+
+export async function getStaticPaths() {
+	const moved = [
+		'audio', 'bignum', 'dns', 'fonts', 'gpu', 'graphics', 'json', 'metrics',
+		'native-windows', 'platform-bindings', 'simd', 'subprocess', 'terminal-buffers',
+		'tui', 'tui-charts', 'tui-layout', 'tui-maps', 'tui-migration', 'tui-operations',
+		'tui-panels', 'tui-styles', 'tui-terminal', 'tui-widgets', 'unicode',
+	];
+	const docs = new Map((await getCollection('docs')).map((entry) => [entry.id, entry]));
+	return moved.map((legacy) => {
+		const entry = docs.get('packages/' + legacy);
+		if (!entry) throw new Error('Missing package guide for legacy route: ' + legacy);
+		return { params: { legacy }, props: { entry } };
+	});
+}
+const { entry } = Astro.props;
+const { headings } = await render(entry);
+const destination = import.meta.env.BASE_URL + entry.id + '/';
+const canonical = new URL(destination, Astro.site ?? Astro.url).href;
+---
+
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>{entry.data.title} has moved | Carrot</title>
+		<meta name="robots" content="noindex" />
+		<link rel="canonical" href={canonical} />
+		<script is:inline define:vars={{ destination }}>
+			window.location.replace(destination + window.location.search + window.location.hash);
+		</script>
+	</head>
+	<body>
+		<main data-pagefind-ignore>
+			<h1 id="_top">{entry.data.title} has moved</h1>
+			<p>Continue to <a href={destination}>{entry.data.title} in the Packages section</a>.</p>
+			{headings.map(({ slug }) => <span id={slug} hidden></span>)}
+		</main>
+	</body>
+</html>

@@ -6,7 +6,7 @@ description: Where the exact rules of Carrot are written, which file to read for
 Portable vector values, integer wrapping, masks, IEEE edge cases, fixed float
 reduction order, and the aggregate ABI are defined by
 [`spec/simd.md`](https://github.com/RicardoMilos7/carrot/blob/main/spec/simd.md).
-See the [SIMD guide](/guide/simd/) for examples.
+See the [SIMD guide](/packages/simd/) for examples.
 
 The DNS package's wire format, record codec, resolver configuration, cache, transports, and Happy Eyeballs ordering are
 defined by [`spec/dns.md`](https://github.com/RicardoMilos7/carrot/blob/main/spec/dns.md).

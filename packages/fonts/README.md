@@ -1,6 +1,6 @@
 # fonts
 
-See the [guide](https://github.com/RicardoMilos7/carrot/blob/main/website/src/content/docs/guide/fonts.md), [API](https://github.com/RicardoMilos7/carrot/blob/main/docs/packages/fonts.md) and
+See the [guide](https://github.com/RicardoMilos7/carrot/blob/main/website/src/content/docs/packages/fonts.md), [API](https://github.com/RicardoMilos7/carrot/blob/main/docs/packages/fonts.md) and
 [coordinate conventions](https://github.com/RicardoMilos7/carrot/blob/main/spec/fonts.md). The package depends on the official `unicode` package.
 
 `Font.fallback` embeds Carrot Mono, a compact set of grayscale masks derived from DejaVu Sans Mono and DejaVu

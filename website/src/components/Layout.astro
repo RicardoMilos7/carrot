@@ -5,7 +5,7 @@ import '@fontsource/schibsted-grotesk/latin-700.css';
 import '@fontsource/fragment-mono/latin-400.css';
 import '../styles/theme.css';
 import { getCollection } from 'astro:content';
-import { order, tuiGroups } from '../data/order';
+import { languageGroups, order, packageGroups, tuiGroups } from '../data/order';
 
 const {
 	frontmatter: { title, description },
@@ -24,7 +24,7 @@ const nightlyBase = stableBase + 'nightly/';
 const url = (slug: string) => base + slug + '/';
 const sections = [
 	['Docs', 'getting-started/introduction'],
-	['TUI', 'tui'],
+	['Packages', 'packages'],
 	['Radish', 'radish'],
 	['Examples', 'examples'],
 	['API', 'api'],
@@ -40,32 +40,40 @@ const chapters = {
 	errors: 'Error codes',
 	lints: 'Lints',
 };
-const tuiIds = Object.values(tuiGroups)
-	.flat()
-	.map((slug) => 'guide/' + slug);
-const tui = id === 'tui' || tuiIds.includes(id);
+const tuiSlugs = new Set(Object.values(tuiGroups).flat());
+const tui = id === 'tui' || (id.startsWith('packages/') && tuiSlugs.has(id.split('/')[1]));
 const group = tui ? 'tui' : id.split('/')[0];
 const active =
 	group === 'news'
 		? 'news'
-		: ['examples', 'api', 'tui'].includes(group)
-			? group
-			: ['reference', 'errors', 'lints'].includes(group)
-				? 'reference'
-				: 'getting-started';
+		: group === 'tui'
+			? 'packages'
+			: ['examples', 'api', 'packages'].includes(group)
+				? group
+				: ['reference', 'errors', 'lints'].includes(group)
+					? 'reference'
+					: 'getting-started';
 const rank = (key: string) => (order.includes(key) ? order.indexOf(key) : Infinity);
 const docs =
 	home && !import.meta.env.DEV
 		? []
 		: (await getCollection('docs')).sort((a, b) => rank(a.id) - rank(b.id) || a.id.localeCompare(b.id));
-const chapter = (key: string) => docs.filter((page) => page.id.split('/')[0] === key && !tuiIds.includes(page.id));
-const groups = tui
-	? Object.entries(tuiGroups).map(([label, slugs]) => ({
-			label,
-			entries: slugs.map((slug) => docs.find((page) => page.id === 'guide/' + slug)!),
-		}))
-	: Object.entries(chapters).map(([key, label]) => ({ label, entries: chapter(key) }));
-const pages = tui ? groups.flatMap((group) => group.entries) : chapter(group);
+const byId = new Map(docs.map((page) => [page.id, page] as const));
+const chapter = (key: string) => docs.filter((page) => page.id.split('/')[0] === key);
+const lists = (data: Record<string, string[]>, prefix = '') => Object.entries(data)
+	.map(([label, slugs]) => ({label, entries: slugs.flatMap((slug) => {
+		const page = byId.get(prefix + slug);
+		return page ? [page] : [];
+	})}))
+	.filter(({entries}) => entries.length);
+const common = Object.entries(chapters).flatMap(([key, label]) => key === 'guide'
+	? lists(languageGroups)
+	: [{ label, entries: chapter(key) }]);
+const groups = tui ? lists(tuiGroups, 'packages/') : group === 'packages' ? lists(packageGroups) : common;
+const pages = tui || group === 'packages' ? groups.flatMap((part) => part.entries) : group === 'guide'
+	? lists(languageGroups).flatMap((part) => part.entries)
+	: chapter(group);
+const packagePage = group === 'packages' || tui;
 const index = pages.findIndex((page) => page.id === id);
 const outline = headings.filter((h) => h.depth === 2);
 const image = new URL(base + 'social.png', Astro.site).href;
@@ -179,9 +187,10 @@ const image = new URL(base + 'social.png', Astro.site).href;
 			) : (
 				<>
 					<button hidden id="browse" aria-controls="chapters" aria-expanded="false">
-						{tui ? 'TUI guides' : 'Browse chapters'}
+						{tui ? 'TUI guides' : packagePage ? 'Browse packages' : 'Browse chapters'}
 					</button>
 					<nav class="chapters" id="chapters" aria-label="Chapters">
+						{packagePage && id !== 'packages' && <a href={url('packages')}>← Official packages</a>}
 						{tui && <a href={url('tui')}>Terminal interfaces</a>}
 						{groups.map(({ label, entries }) => (
 							<details open={tui || entries.some((page) => page.id === id)}>
@@ -198,7 +207,23 @@ const image = new URL(base + 'social.png', Astro.site).href;
 						data-pagefind-body
 						class:list={{ cheatsheet: group === 'coming-from', cli: id === 'reference/cli' }}
 					>
+						{packagePage && <nav class="doc-section-trail" aria-label="Section" data-pagefind-ignore>
+							<a href={url('packages')}>Packages</a>{tui && <> <span aria-hidden="true">/</span> <a href={url('tui')}>Terminal UI</a></>}
+						</nav>}
 						<h1 id="_top">{title}</h1>
+						{id === 'guide' && (
+							<nav class="doc-entry-points" aria-label="Start the language guide" data-pagefind-ignore>
+								<a href={url('getting-started/quickstart')}><strong>Run your first program</strong><span>Install, compile, and run in a few steps.</span></a>
+								<a href={url('guide/basics')}><strong>Start lesson one</strong><span>Learn bindings, types, and expressions.</span></a>
+							</nav>
+						)}
+						{id === 'packages' && (
+							<nav class="doc-entry-points" aria-label="Explore the ecosystem" data-pagefind-ignore>
+								<a href={url('packages/benchmarks')}><strong>Package benchmarks</strong><span>Measurements, environments, and repeatable commands.</span></a>
+								<a href={url('api')}><strong>API reference</strong><span>Module signatures generated from the source.</span></a>
+								<a href={url('radish')}><strong>Radish ↗</strong><span>Open the desktop UI framework's own site and docs.</span></a>
+							</nav>
+						)}
 						{outline.length > 0 && (
 							<details class="contents" data-pagefind-ignore>
 								<summary>{group === 'coming-from' ? 'Cheat sheet' : 'On this page'}</summary>

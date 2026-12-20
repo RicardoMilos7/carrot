@@ -16,7 +16,7 @@ const description = 'Build a terminal application in Carrot with the tui package
 		<section>
 			<h2>{label}</h2>
 			{slugs.map((slug) => {
-				const guide = docs.find((page) => page.id === 'guide/' + slug)!;
+				const guide = docs.find((page) => page.id === 'packages/' + slug)!;
 				return (
 					<a class="lesson" href={import.meta.env.BASE_URL + guide.id + '/'}>
 						<strong>{guide.data.title}</strong>

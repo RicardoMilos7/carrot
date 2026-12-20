@@ -1,34 +1,282 @@
 ---
 title: Calling C and loading shared libraries
-description: Typed callbacks, C records, foreign threads, and owned shared-library handles.
+description: Call and export C functions, generate bindings from a header, and manage native libraries and callbacks.
 ---
 
-Carrot calls the platform C ABI inside `unsafe`. Use `c { ... }` to group declarations, a bodyless `c fn` for one declaration, or `c fn` with a body to export a function to C. Use `c fn(A): R`
-for a nullable C function pointer. These pointers are Copy and occupy one machine
-word. A named C declaration or definition can be assigned to one. Capturing
-closures and generic functions cannot cross this boundary.
+C interop has two parts: **declare the types and calling rules** (the ABI),
+then **provide the compiled code**. A `c fn` declaration tells Carrot the
+symbol's name and type. It does not compile a C file, link a library, or make
+a pointer safe to use.
+
+| Goal | Start here |
+| --- | --- |
+| Call a few functions with simple signatures | [Write the declarations by hand](#call-c-in-a-single-file) and link the existing implementation. |
+| Use an existing or changing C header | [Generate the declarations](#generate-bindings-from-a-header), then link the same library. |
+| Let C call your Carrot code | [Build a Carrot library](#export-carrot-functions-to-c) and use its generated header. |
+| Select an optional library at runtime | [Open it with `std.dylib`](#load-an-existing-shared-library) and check symbol lookups. |
+
+## Call C in a single file
+
+Save this as `length.ct` and run `carrot run length.ct`. The native executable
+already links the platform C runtime, so this example needs no extra library.
 
 ```carrot
-type Callback = c fn(i32): i32
-c fn abs(value: i32): i32
-c fn increment(value: i32): i32 { value + 1 }
+use std.cstring.CString
+
+c fn strlen(text: CPtr<CChar>): usize
+
 fn main() {
+    let owned = CString.from("carrot")
+    let length = unsafe { strlen(owned.as_ptr()) }
+    assert_eq(length, 6 as usize)
+}
+```
+
+The C signature is `size_t strlen(const char *text)`: `usize` matches
+`size_t`, and `CPtr<CChar>` carries the address. `CString` owns the
+NUL-terminated bytes and stays alive through the call. `strlen` counts bytes,
+not characters, and stops at the first NUL. The raw pointer does not express
+C's `const` constraint; the caller must still honor it. Use a bodyless
+`c fn` for one declaration or `c { ... }` for a group.
+
+## Link your own C library
+
+This example makes the distinction between declaring a function and providing
+its implementation explicit. Create this layout:
+
+```text
+tiny-demo/
+├── carrot.toml
+├── c/
+│   ├── tiny.h
+│   └── tiny.c
+└── src/
+    └── main.ct
+```
+
+`carrot.toml`:
+
+```toml
+[package]
+name = "tiny_demo"
+version = "0.1.0"
+```
+
+`c/tiny.h`:
+
+```c
+#ifndef TINY_H
+#define TINY_H
+#include <stdint.h>
+uint32_t tiny_twice(uint32_t value);
+#endif
+```
+
+`c/tiny.c`:
+
+```c
+#include "tiny.h"
+
+uint32_t tiny_twice(uint32_t value) {
+    return value + value;
+}
+```
+
+`src/main.ct`:
+
+```carrot
+c fn tiny_twice(value: u32): u32
+
+fn main() {
+    assert_eq(unsafe { tiny_twice(21) }, 42)
+}
+```
+
+From `tiny-demo`, build the C archive and pass it to the Carrot link.
+These are the Linux and macOS commands:
+
+```sh
+cc -std=c11 -c c/tiny.c -o tiny.o
+ar rcs libtiny.a tiny.o
+carrot run . --link-lib ./libtiny.a
+```
+
+The assertion passes with no output. In an MSVC Developer Command Prompt,
+use `cl /nologo /c c\tiny.c /Fotiny.obj`,
+`lib /nologo /OUT:tiny.lib tiny.obj`, and
+`carrot run . --link-lib .\tiny.lib`.
+
+For a reusable package, put the link dependency in its manifest rather than
+requiring each caller to remember a flag. For example, a native zlib package
+can declare `[target.unix.link]` with `libs = ["z"]` if its Unix users have
+zlib installed. Use the actual library name for each platform. A bare name
+becomes a library lookup (`-lz` on Unix, the relevant `.lib` on MSVC);
+an object or archive path names that file directly. `carrot check` checks
+the declaration, but only a linking command can tell you whether the symbol
+is actually available.
+
+## Generate bindings from a header
+
+Use a handwritten declaration for a small, stable surface. If a library has
+many types, conditional layouts, or signatures you need to keep in sync with
+a header, generate the declarations instead. The generator needs libclang on
+the build machine; the resulting program does not need libclang.
+
+In the same example, run:
+
+```sh
+carrot bindgen c/tiny.h --out src/bindings.ct
+```
+
+Replace the handwritten declaration in `src/main.ct` with an import of the
+generated one:
+
+```carrot fragment
+use bindings.tiny_twice
+
+fn main() {
+    assert_eq(unsafe { tiny_twice(21) }, 42)
+}
+```
+
+Keep the same C archive and `carrot run . --link-lib ./libtiny.a` command.
+This block depends on `bindings.ct` from the preceding command, so it isn't a
+standalone program. Inspect the output before building a safe wrapper around
+it. Pass the same include paths, defines, and target SDK to bindgen and the
+C compiler.
+
+### Generate bindings from a package build script
+
+Instead of keeping `src/bindings.ct`, delete that generated file and add this
+`build.ct` beside `carrot.toml`. Keep the same import in `src/main.ct`.
+Do not keep both versions of the module.
+
+```carrot no-run
+fn main(): Result<()> {
+    build.Bindgen.new("c/tiny.h").module("bindings").generate()?
+    Result.Ok(())
+}
+```
+
+Building the package supplies the script's output directory and target; the
+same block on its own does not have that build context. The helper tracks
+headers actually included, and accepts include directories, defines, and
+extra clang arguments. It still **does not compile `tiny.c` or link anything**.
+Compile C separately, including any C files requested via a wrapper option,
+and link the result as above.
+
+## Export Carrot functions to C
+
+Use a separate package directory for this example. Put the library code in
+`src/lib.ct`, with no `src/main.ct`. A non-private `c fn` with a body
+exports its plain name. Use a prefix to avoid colliding with other libraries'
+symbols.
+
+`carrot.toml`:
+
+```toml
+[package]
+name = "carrot_demo"
+version = "0.1.0"
+
+[lib]
+kind = "static"
+c-header = "include/carrot_demo.h"
+```
+
+`src/lib.ct`:
+
+```carrot
+c fn carrot_demo_answer(): i32 {
+    42
+}
+```
+
+`client.c`, placed beside `carrot.toml`:
+
+```c
+#include "carrot_demo.h"
+
+int main(void) {
+    return carrot_demo_answer() == 42 ? 0 : 1;
+}
+```
+
+Build and run the C client using the generated header:
+
+```sh
+carrot build .
+cc -std=c11 -Iinclude client.c ./libcarrot_demo.a -lm -o client
+./client
+```
+
+A successful run exits with status zero. On MSVC the archive is
+`carrot_demo.lib`; link it from a Developer Command Prompt with
+`cl /nologo /Iinclude client.c carrot_demo.lib kernel32.lib ws2_32.lib /Fe:client.exe`
+and run `client.exe`. The C driver's normal runtime defaults still apply.
+If your library calls other native libraries, the static archive doesn't
+record them: also pass them on the client's link command.
+
+Use `kind = "shared"` instead for a `.so` on Linux, `.dylib` on macOS, or
+`.dll` with an import `.lib` on MSVC. A normally linked C client must be
+able to find the shared library at runtime. Use
+`carrot bindgen --export . --out include/carrot_demo.h` if you want to emit
+just the header. Header generation does not build the artifact.
+
+## Load an existing shared library
+
+Use runtime lookup when the library or symbol is optional, not to fix a
+missing build-time link dependency. Use `std.dylib.Library` with the shared
+artifact itself, not its static archive or import library. You don't need a
+`[link]` entry if you only resolve its symbols at runtime. `open` requires an
+absolute path; `open_system` accepts a basename. Windows system-name lookup searches System32,
+excluding the current directory. Unix uses the configured system loader path.
+Loading a library executes its initializers, so load trusted code.
+
+```carrot
+use std.dylib.Library
+use std.target
+fn main() {
+    let name = if target.os == target.Os.Windows { "ucrtbase.dll" }
+        else if target.os == target.Os.MacOs { "libSystem.B.dylib" }
+        else { "libc.so.6" }
+    let library = Library.open_system(name).unwrap()
     unsafe {
-        let callback: Callback = increment
-        assert_eq(callback(41), 42)
-        let native: Callback = abs
-        assert_eq(native(-7), 7)
-        let missing = CPtr<CVoid>.null() as Callback
-        assert((missing as CPtr<CVoid>).is_null())
+        let abs_fn = library.symbol("abs").unwrap() as c fn(i32): i32
+        assert_eq(abs_fn(-42), 42)
+        assert(library.symbol("carrot_missing_symbol_1768").is_err())
     }
 }
 ```
 
-Check for null before calling a pointer returned by C. An unsafe cast between
-`CPtr<CVoid>` and a function pointer preserves the address; it does not check the
-signature. A trailing `...` declares a variadic signature. Extra `f32` arguments
-promote to `f64`, and integers narrower than 32 bits promote to `i32`.
-The constant interpreter reports C calls as operations requiring native execution.
+`symbol` is unsafe because the caller states the symbol's type. Errors retain the
+library name, symbol name where applicable, and system message. Dropping the handle
+closes its loader reference. Every symbol, callback, and object destructor from
+the library must finish before that happens. `keep_loaded(&mut self)` retains the
+reference until process exit. The checker cannot track this lifetime through a raw pointer.
+
+## Keep ownership on the correct side
+
+Place raw calls in a small wrapper. That wrapper checks pointers, lengths,
+error returns, and ownership before accepting safe Carrot values.
+
+| What crosses the boundary | Rule |
+| --- | --- |
+| Text borrowed by C for one call | Keep the Carrot `CString` alive until the call returns. If the API stores the pointer, keep it alive until documented release, or give C a separately owned copy. |
+| A C string borrowed by Carrot | Check null and prove the bytes are readable through NUL before calling `CStr.to_string`; it copies the text. If C gives a pointer and a length, validate that bounded slice instead of searching for a terminator. |
+| A buffer or handle allocated by C | Use its matching release function. The C library might use a different allocator, especially across Windows runtime boundaries. |
+| A buffer or handle allocated by Carrot | Export a Carrot release function when transferring ownership. Never ask a C caller to guess an allocator. |
+| Status and out-parameters | Check the documented status or sentinel before reading an out-parameter. At the raw ABI use scalars and pointers; translate to Carrot `Result` in the wrapper. Don't let a panic cross the ABI. |
+| A callback and userdata | Hold the userdata and any library handles until the provider has unregistered the callback **and** all calls are finished. |
+
+Match the exact C type, calling convention, signedness, and layout. Prefer
+fixed-width C types such as `uint32_t` for an API you control. Do not spell C
+`long` as `i64` universally: it is 32 bits on Windows and 64 bits on the
+other supported 64-bit native targets. Likewise, C `_Bool` maps to `u8`
+in bindgen, not Carrot's one-bit `bool`. Use a C shim for C++ classes,
+compiler-specific types, or layout that you cannot express safely.
+
+### Records, packing, and unions
 
 C-compatible `: C` records can be passed and returned by value. Fields may be
 C scalars, pointers, nested C records, or arrays of these. Records with `Drop`,
@@ -63,64 +311,68 @@ Macro constants understand Microsoft's `i64`/`ui64` literal suffixes from Window
 headers as well as standard C suffixes, so generated modules match across hosts.
 `carrot bindgen --export` writes callback declarators and the matching C layouts.
 
-## Generate bindings from a package build script
+## Pass callbacks and userdata
 
-For a package with a C header, put the request in `build.ct`. The generated
-declarations are an ordinary Carrot module, not a loaded library:
-
-```carrot no_run
-fn main(): Result<()> {
-    build.Bindgen.new("c/strings.h").module("bindings").generate()?
-    Result.Ok(())
-}
-```
-
-Import the generated module in the package with `use bindings`. The helper
-tracks the included headers so an edit reruns generation, and accepts include
-directories, defines, or extra clang arguments. It needs libclang on the build
-machine. Compile generated C wrappers and configure native library linking
-separately. For a single-file program, generate the module with `carrot bindgen`
-instead; there is no implicit build script.
-
-## Load an existing shared library
-
-Load a native library with `std.dylib.Library`. `open` requires an absolute path;
-`open_system` accepts a basename. Windows system-name lookup searches System32,
-excluding the current directory. Unix uses the configured system loader path.
-Loading a library executes its initializers, so load trusted code.
+Use `c fn(A): R` for a nullable C function pointer. These pointers are Copy and occupy one machine
+word. A named C declaration or definition can be assigned to one. Capturing
+closures and generic functions cannot cross this boundary.
 
 ```carrot
-use std.dylib.Library
-use std.target
+type Callback = c fn(i32): i32
+c fn abs(value: i32): i32
+c fn increment(value: i32): i32 { value + 1 }
 fn main() {
-    let name = if target.os == target.Os.Windows { "ucrtbase.dll" }
-        else if target.os == target.Os.MacOs { "libSystem.B.dylib" }
-        else { "libc.so.6" }
-    let library = Library.open_system(name).unwrap()
     unsafe {
-        let abs_fn = library.symbol("abs").unwrap() as c fn(i32): i32
-        assert_eq(abs_fn(-42), 42)
-        assert(library.symbol("carrot_missing_symbol_1768").is_err())
+        let callback: Callback = increment
+        assert_eq(callback(41), 42)
+        let native: Callback = abs
+        assert_eq(native(-7), 7)
+        let missing = CPtr<CVoid>.null() as Callback
+        assert((missing as CPtr<CVoid>).is_null())
     }
 }
 ```
 
-`symbol` is unsafe because the caller states the symbol's type. Errors retain the
-library name, symbol name where applicable, and system message. Dropping the handle
-closes its loader reference. Every symbol, callback, and object destructor from
-the library must finish before that happens. `keep_loaded(&mut self)` retains the
-reference until process exit. The checker cannot track this lifetime through a raw pointer.
+Check for null before calling a pointer returned by C. An unsafe cast between
+`CPtr<CVoid>` and a function pointer preserves the address; it does not check the
+signature. A trailing `...` declares a variadic signature. Extra `f32` arguments
+promote to `f64`, and integers narrower than 32 bits promote to `i32`.
+The constant interpreter reports C calls as operations requiring native execution.
 
 C may call Carrot on a foreign OS thread. Allocation, printing, atomics, mutexes,
 channels, thread-local storage, and spawning or joining tasks are supported. A wait
 outside a Carrot task blocks the calling OS thread. A panic aborts and never unwinds
 into C. Sending through a channel can safely wake a Carrot task.
 
-Pass callback state through a separate userdata pointer. Keep it alive until C has
-stopped and joined every callback. The integration must provide `Send` when moving
-state between threads, `Sync` when sharing it, and exclusive access for mutation;
-raw pointers erase these properties. Reentrant callbacks must also preserve
-reference exclusivity, and locks are not recursive.
+Pass callback state through a separate userdata pointer (`void *` in C).
+This synchronous example shows the same pointer and function signature a C
+consumer would see. Only the caller's known, aligned `i32` address is valid
+for this callback:
+
+```carrot
+type Apply = c fn(i32, CPtr<CVoid>): i32
+
+c fn apply_offset(value: i32, context: CPtr<CVoid>): i32 {
+    let extra = unsafe { *(context as CPtr<i32>) }
+    value + extra
+}
+
+fn main() {
+    let offset: i32 = 2
+    unsafe {
+        let callback: Apply = apply_offset
+        let userdata = (&offset as CPtr<i32>) as CPtr<CVoid>
+        assert_eq(callback(40, userdata), 42)
+    }
+}
+```
+
+If C saves the callback, a local like `offset` is not sufficient. Store the
+state with a lifetime that lasts through unregistering and joining every
+callback. The integration must preserve `Send` for ownership transfers,
+`Sync` for sharing, and exclusive access for mutation; raw pointers erase
+these properties. Reentrant callbacks must also preserve reference
+exclusivity, and locks are not recursive.
 
 Foreign-thread TLS persists across callbacks. Its owner drops retained values,
 or the integration calls `unsafe std.thread.foreign_thread_exit()` after the final
@@ -128,3 +380,40 @@ callback and before the thread exits, with no active TLS borrows. Real-time
 callbacks must preallocate their state and avoid allocation, printing, locks,
 waits, TLS initialization, and scheduler operations; the compiler does not enforce
 a timing guarantee.
+
+## Portability and common errors
+
+- These examples link native C artifacts. The C compiler, header/SDK, and
+  library must match the Carrot **target**, not just the machine running
+  bindgen. A successful host build is not proof of a different target's ABI;
+  compile and run a small C caller or callback on each OS/architecture you ship.
+- WASI and browsers cannot load the host's native libraries, and Carrot
+  rejects these native C ABI declarations there. Use the browser's
+  [JavaScript bridge](/guide/language-interop/) where appropriate.
+- An unresolved symbol at link time means the declaration compiled but the
+  implementation was not found. Check the symbol spelling, export visibility,
+  library selection, and target architecture. A runtime loader error instead
+  calls for checking the absolute path or system name and its dependencies.
+- For an unsupported by-value signature (E0162), replace owning or non-C
+  types with a C-compatible record, fixed-width scalars, or an opaque handle
+  and explicit allocation/release functions.
+
+## Migrate older Carrot syntax
+
+Older Carrot forms are errors, not aliases. Replace the syntax in your
+Carrot sources and regenerate any checked-in bindings from their headers.
+For `repr(C...)`, the compiler points to the new marker with E0164.
+
+| Old Carrot spelling | Current spelling |
+| --- | --- |
+| `extern "C" { fn abs(value: i32): i32 }` | `c { fn abs(value: i32): i32 }` or `c fn abs(value: i32): i32` |
+| `extern "C" fn add(value: i32): i32 { value + 1 }` | `c fn add(value: i32): i32 { value + 1 }` |
+| `type Callback = extern "C" fn(i32): i32` | `type Callback = c fn(i32): i32` |
+| `struct Point repr(C) { x: i32, y: i32 }` | `struct Point: C { x: i32, y: i32 }` |
+| `struct Tag repr(C, packed(2)) { id: u32 }` | `struct Tag: C repr(packed(2)) { id: u32 }` |
+| `union Number repr(C) { integer: u32, real: f32 }` | `union Number: C { integer: u32, real: f32 }` |
+
+These changes are to Carrot syntax only. A C++ header may still need its
+normal `extern "C"` linkage guard. Packing still needs the `: C` marker,
+and neither the new syntax nor a generated declaration removes the need
+for `unsafe` at a foreign call.
