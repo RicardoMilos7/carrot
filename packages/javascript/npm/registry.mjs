@@ -183,7 +183,7 @@ export function unpack(bytes) {
   const tar = gunzipSync(bytes, {maxOutputLength: MAX_EXPANDED});
   const files = new Map();
   const canonical = new Set();
-  let end = false, entries = 0;
+  let end = false, entries = 0, root;
   for (let at = 0; at + 512 <= tar.length;) {
     if (tar.subarray(at, at + 512).every(b => b === 0)) {
       if (!tar.subarray(at).every(b => b === 0)) throw new Error("Trailing data in npm archive");
@@ -202,9 +202,14 @@ export function unpack(bytes) {
     const start = at + 512;
     at = start + Math.ceil(size / 512) * 512;
     if (at > tar.length) throw new Error("Truncated npm archive");
-    if (kind === 53 && (name === "package/" || name === "package") && size === 0) continue;
-    if (!name.startsWith("package/")) throw new Error("npm archive must contain a package/ prefix");
-    const path = archivePath(name.slice(8).replace(/\/$/, ""));
+    const slash = name.indexOf("/");
+    const folder = slash < 0 ? name : name.slice(0, slash);
+    if (!/^[a-z0-9][a-z0-9._-]*$/.test(folder)) throw new Error("Invalid npm archive directory");
+    if (root === undefined) root = folder;
+    if (folder !== root) throw new Error("npm archive has multiple root directories");
+    if (kind === 53 && (name === root || name === root + "/") && size === 0) continue;
+    if (slash < 0) throw new Error("npm archive entry is outside the package directory");
+    const path = archivePath(name.slice(slash + 1).replace(/\/$/, ""));
     if (kind === 53 && size === 0) continue;
     if (kind !== 0 && kind !== 48) throw new Error(`Unsupported entry type in npm archive: ${name}`);
     if (/\.node$/i.test(path)) throw new Error(`Native Node addons are unsupported: ${path}`);
@@ -216,6 +221,9 @@ export function unpack(bytes) {
   const manifest = JSON.parse(decode.decode(files.get("package.json")));
   if (!cleanObject(manifest)) throw new Error("Invalid archived npm package.json");
   packageName(manifest.name);
+  if (root !== "package" && root !== manifest.name.split("/").at(-1)) {
+    throw new Error("npm archive directory differs from its manifest name");
+  }
   if (!version(manifest.version)) throw new Error("Invalid archived npm version");
   return {files, manifest};
 }
