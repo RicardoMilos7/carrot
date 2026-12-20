@@ -71,6 +71,7 @@ use desktop_keys.IntoShortcutKey
 use dev_checkpoint.{DevCheckpoint, DevCheckpointError, DevRestore}
 use dev_diagnostic.{DevDiagnostic, DevDiagnosticAction, DevDiagnosticError, dev_diagnostic_overlay}
 use diagnostics.{DiagnosticHost, DiagnosticJournal, DiagnosticPhase, RunDiagnostic, RunDiagnostics}
+use document_scene.{DocumentScene, DocumentSceneError, DocumentSceneState, DocumentWrite}
 use drag.{
     Drag,
     DragDrop,
@@ -92,15 +93,18 @@ use events.{Input, Key, Modifiers, Pointer}
 use frame_gif.FrameGifError
 use frame_recording.{FrameRecordError, FrameRecorder, RecordedFrame, RecordedFrames}
 use history.{History, HistoryGroup}
+use host_lifecycle.{HostLifecycleEvent, HostLifecycleState, HostLifecycleSubscription}
 use inspect_dev.Inspector
 use inspect_overlay
 use inspect_overlay.{InspectedNode, inspect_at}
 use inspect_stats.{FrameSample, FrameStats}
 use inspect_theme.{ThemeFile, ThemeFileError, parse_theme}
+use keep_awake.{KeepAwakeError, KeepAwakeLease, KeepAwakeProvider, KeepAwakePurpose, KeepAwakeScope}
 use layout_spacing.Insets
 use markdown_view.{MarkdownDocument, MarkdownError, MarkdownLayout, MarkdownLink}
 use menu_mark.{MenuMark, MenuMarks}
 use motion_tokens.{MotionRole, MotionTokens}
+use native_child_view.{ChildViewError, ChildViewHost, ChildViewPlacement, ChildViewRect, NativeChildView}
 use native_gamepad.NativeGamepadEvent
 use native_run.NativeRunner
 use navigation.{ScreenId, ScreenMessage, ScreenStack}
@@ -191,6 +195,7 @@ use render_run.{Presentation, Presenter, RenderMode, Runner, run}
 use render_style.{Style, Theme}
 use render_text.{BaselinePositioning, TextAtlas, TextPositioning}
 use retained.{Change, Node, Phase, Tree}
+use rich_clipboard.{ClipboardFlavor, RichClipboard, RichClipboardError}
 use slider_range.{SliderRange, SliderRangeError}
 use spin_box.{SpinBox, SpinError, SpinEvent}
 use startup_font.AppFont

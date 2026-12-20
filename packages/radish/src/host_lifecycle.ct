@@ -1,0 +1,75 @@
+//! An opt-in application lifecycle feed. Window focus, occlusion and visibility
+//! are deliberately not inputs: only a host observing the entire application
+//! can claim it is entering the background.
+enum HostLifecycleState : Copy, Clone, Eq, Debug {
+    Foreground,
+    Background,
+}
+
+enum HostLifecycleEvent : Copy, Clone, Eq, Debug {
+    /// Best effort; the OS may suspend or terminate without an opportunity
+    /// to checkpoint. Do not start mandatory work in this callback.
+    EnteredBackground,
+    /// Resume app-owned work once for this transition, not once per window.
+    Resumed,
+}
+
+struct HostLifecycleSubscription<M> {
+    priv supported: bool,
+    priv state: Option<HostLifecycleState>,
+    priv on_change: Fn(HostLifecycleEvent): M,
+}
+
+HostLifecycleSubscription<M> {
+    /// The host explicitly declares whether it can observe app-wide state.
+    /// No notification is synthesized on platforms without a provider.
+    fn new(supported: bool, on_change: Fn(HostLifecycleEvent): M): HostLifecycleSubscription<M> {
+        HostLifecycleSubscription<M> { supported, state: Option.None, on_change }
+    }
+
+    fn supported(&self): bool {
+        self.supported
+    }
+
+    fn state(&self): Option<HostLifecycleState> {
+        self.state
+    }
+
+    /// The first observation establishes a baseline. Each later actual
+    /// transition returns one message for the owning application to dispatch.
+    fn observe(&mut self, next: HostLifecycleState): Option<M> {
+        if !self.supported {
+            return Option.None
+        }
+        let previous = self.state
+        self.state = Option.Some(next)
+        match (previous, next) {
+            (Option.Some(HostLifecycleState.Foreground), HostLifecycleState.Background) => Option.Some(
+                (self.on_change)(HostLifecycleEvent.EnteredBackground),
+            ),
+            (Option.Some(HostLifecycleState.Background), HostLifecycleState.Foreground) => Option.Some(
+                (self.on_change)(HostLifecycleEvent.Resumed),
+            ),
+            _ => Option.None,
+        }
+    }
+}
+
+test "app lifecycle checkpoints and resumes once even when several windows observe" {
+    let mut lifecycle = HostLifecycleSubscription<HostLifecycleEvent>.new(true, |event| event)
+    assert(lifecycle.supported())?
+    assert(lifecycle.observe(HostLifecycleState.Foreground).is_none())?
+    // Occluding one of two windows does not change the app-level observation.
+    assert(lifecycle.observe(HostLifecycleState.Foreground).is_none())?
+    assert_eq(lifecycle.observe(HostLifecycleState.Background), Option.Some(HostLifecycleEvent.EnteredBackground))?
+    assert(lifecycle.observe(HostLifecycleState.Background).is_none())?
+    assert_eq(lifecycle.observe(HostLifecycleState.Foreground), Option.Some(HostLifecycleEvent.Resumed))?
+    assert(lifecycle.observe(HostLifecycleState.Foreground).is_none())?
+}
+
+test "an unsupported lifecycle provider invents no observations" {
+    let mut lifecycle = HostLifecycleSubscription<HostLifecycleEvent>.new(false, |event| event)
+    assert(!lifecycle.supported())?
+    assert(lifecycle.observe(HostLifecycleState.Background).is_none())?
+    assert(lifecycle.state().is_none())?
+}

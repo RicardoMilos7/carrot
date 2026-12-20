@@ -53,3 +53,22 @@ Pass an `AbortSignal` as `signal` to clean up on route changes, even when the
 browser loader hasn't finished instantiating. Hidden documents suspend frames;
 elapsed timers advance by the actual time between visible frames, up to a
 one-hour safety limit, and do not replay time spent in a hidden tab.
+
+## Optional system share action
+
+An embedding page may explicitly import `canShareBrowser` and `shareBrowser`
+from `share.mjs` to offer Web Share where supported. It is not enabled by
+`mountRadish`. Call `shareBrowser(event, request)` directly in a trusted
+click handler before awaiting other operations. The tool accepts bounded
+text, an HTTP(S) URL without embedded credentials, or one app-provided
+`File`; it never opens or copies a path supplied as text. The capability
+check does not open the share sheet. A canceled or unsupported share does
+not copy anything to the clipboard.
+
+For manual verification, use a browser and operating system with Web
+Share enabled, click a share button with synthetic text (not private
+content), cancel the picker, and confirm the page reports `cancelled`
+where the browser signals cancellation. Verify an unsupported browser
+shows the feature as unavailable, and inspect that no clipboard or
+network action occurs before an OS target is selected. Actual share
+targets and confirmation behavior belong to the browser and OS.

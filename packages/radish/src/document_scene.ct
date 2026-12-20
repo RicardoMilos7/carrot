@@ -1,0 +1,245 @@
+//! Model-owned document coordination. A single scene can be shared by multiple
+//! window models. The host owns file identity, revision reads and actual writes.
+
+priv use std.fs
+
+priv use tempfile.{TempDir, TempFile}
+
+enum DocumentSceneState : Copy, Clone, Eq, Debug {
+    Clean,
+    Dirty,
+    Saving,
+    Conflict,
+}
+
+error enum DocumentSceneError : Copy, Clone, Eq, Debug {
+    InvalidIdentity "Use a nonempty stable identity for the opened document",
+    Busy "A save is already in progress",
+    Conflict "Resolve the external edit explicitly before saving",
+    Exhausted "Document save tickets are exhausted",
+}
+
+/// Host write instruction. A revision records the opened document contents,
+/// not just a path or modification timestamp. Save As has no expected revision:
+/// the target must not exist and must be created with no-clobber semantics.
+struct DocumentWrite {
+    priv id: String,
+    priv expected: Option<u64>,
+    priv text: String,
+    priv source: String,
+    priv serial: u64,
+}
+
+DocumentWrite {
+    fn destination(&self): str {
+        self.id.as_str()
+    }
+    fn expected(&self): Option<u64> {
+        self.expected
+    }
+    fn text(&self): str {
+        self.text.as_str()
+    }
+}
+
+priv struct DocumentConflict {
+    revision: u64,
+    text: String,
+}
+
+struct DocumentScene {
+    priv id: String,
+    priv base: String,
+    priv draft: String,
+    priv revision: u64,
+    priv external: Option<DocumentConflict>,
+    priv active: Option<u64>,
+    priv serial: u64,
+}
+
+DocumentScene {
+    /// Supply identity from the file actually opened, not a user-facing title.
+    /// Hosts should use a canonical path plus file identity or an equivalent
+    /// stable document handle, and report any replacement as a new revision.
+    fn open(id: str, revision: u64, text: str): Result<DocumentScene, DocumentSceneError> {
+        if id.is_empty() || id.contains("\0") {
+            return Result.Err(DocumentSceneError.InvalidIdentity)
+        }
+        Result.Ok(DocumentScene {
+            id: id.to_string(),
+            base: text.to_string(),
+            draft: text.to_string(),
+            revision,
+            external: Option.None,
+            active: Option.None,
+            serial: 0,
+        })
+    }
+
+    fn state(&self): DocumentSceneState {
+        if self.external.is_some() {
+            return DocumentSceneState.Conflict
+        }
+        if self.active.is_some() {
+            return DocumentSceneState.Saving
+        }
+        if self.draft != self.base {
+            return DocumentSceneState.Dirty
+        }
+        DocumentSceneState.Clean
+    }
+
+    fn draft(&self): str {
+        self.draft.as_str()
+    }
+
+    /// Keep a close guard dirty while a draft, unfinished save, or conflict remains.
+    fn needs_close_confirmation(&self): bool {
+        self.state() != DocumentSceneState.Clean
+    }
+
+    fn edit(&mut self, text: str) {
+        self.draft = text.to_string()
+    }
+
+    /// Ignore stale observations. Never overwrite a local draft if it was edited
+    /// or a write is in flight. A clean idle document can adopt the new contents.
+    fn observe(&mut self, revision: u64, text: str): bool {
+        if revision <= self.revision {
+            return false
+        }
+        if let Option.Some(other) = self.external {
+            if revision <= other.revision {
+                return false
+            }
+        }
+        if self.active.is_some() || self.draft != self.base {
+            self.external = Option.Some(DocumentConflict { revision, text: text.to_string() })
+        } else {
+            self.revision = revision
+            self.base = text.to_string()
+            self.draft = text.to_string()
+        }
+        true
+    }
+
+    /// Accept the externally changed contents, or explicitly keep the draft
+    /// for the next save. No write is triggered by either choice.
+    fn resolve_external(&mut self, keep_draft: bool): bool {
+        if self.active.is_some() {
+            return false
+        }
+        let other = self.external.take() orelse return false
+        self.revision = other.revision
+        if !keep_draft {
+            self.draft = other.text.clone()
+        }
+        self.base = other.text
+        true
+    }
+
+    fn save(&mut self): Result<DocumentWrite, DocumentSceneError> {
+        if self.external.is_some() {
+            return Result.Err(DocumentSceneError.Conflict)
+        }
+        let id = self.id.clone()
+        let revision = self.revision
+        self.start(id, Option.Some(revision))
+    }
+
+    /// A canceled chooser is a no-op, preserving the original identity and draft.
+    fn save_as(&mut self, destination: Option<str>): Result<Option<DocumentWrite>, DocumentSceneError> {
+        let id = destination orelse return Result.Ok(Option.None)
+        if id.is_empty() || id.contains("\0") || id == self.id.as_str() {
+            return Result.Err(DocumentSceneError.InvalidIdentity)
+        }
+        Result.Ok(Option.Some(self.start(id.to_string(), Option.None)?))
+    }
+
+    priv fn start(&mut self, id: String, expected: Option<u64>): Result<DocumentWrite, DocumentSceneError> {
+        if self.active.is_some() {
+            return Result.Err(DocumentSceneError.Busy)
+        }
+        if self.serial == u64.MAX {
+            return Result.Err(DocumentSceneError.Exhausted)
+        }
+        self.serial += 1
+        self.active = Option.Some(self.serial)
+        Result.Ok(
+            DocumentWrite { id, expected, text: self.draft.clone(), source: self.id.clone(), serial: self.serial },
+        )
+    }
+
+    /// Report only verified success. The writing adapter must compare/commit
+    /// with concurrency protection; a checked-then-rename outside a lock is
+    /// not a conditional write against another process. Report failure with
+    /// None and call observe with the conflicting contents if available.
+    fn finished(&mut self, write: DocumentWrite, written_revision: Option<u64>): bool {
+        if write.source != self.id || self.active != Option.Some(write.serial) {
+            return false
+        }
+        self.active = Option.None
+        let actual = written_revision orelse return true
+        if write.expected.is_none() {
+            self.external = Option.None
+        } else if let Option.Some(other) = self.external {
+            if other.revision <= actual {
+                self.external = Option.None
+            }
+        }
+        self.id = write.id
+        self.revision = actual
+        self.base = write.text
+        true
+    }
+}
+
+test "two views share a draft across external edits, failed writes and canceled Save As" {
+    let mut scene = DocumentScene.open("open-document-id", 1, "original")?
+    scene.edit("first window draft")
+    assert(scene.observe(2, "outside edit"))?
+    assert_eq(scene.state(), DocumentSceneState.Conflict)?
+    assert(scene.save().is_err())?
+    assert(scene.save_as(Option.None)?.is_none())?
+    assert(scene.needs_close_confirmation())?
+    assert_eq(scene.draft(), "first window draft")?
+    assert(scene.resolve_external(true))?
+    let write = scene.save()?
+    assert_eq(write.expected, Option.Some(2))?
+    scene.edit("second window draft")
+    assert(scene.finished(write, Option.Some(3)))?
+    assert_eq(scene.state(), DocumentSceneState.Dirty)?
+    assert_eq(scene.draft(), "second window draft")?
+    let canceled = scene.save()?
+    assert(scene.finished(canceled, Option.None))?
+    assert(scene.needs_close_confirmation())?
+    let export = scene.save_as(Option.Some("new-document-id"))?.unwrap()
+    assert(export.expected.is_none())?
+    assert(scene.finished(export, Option.Some(1)))?
+    assert_eq(scene.state(), DocumentSceneState.Clean)?
+}
+
+test "private temporary document saves atomically and preserves an external edit" {
+    let dir = TempDir.new()?
+    let path = dir.join("notes.txt")
+    fs.write(path.as_str(), "original".as_bytes())?
+    let mut scene = DocumentScene.open(path.as_str(), 1, "original")?
+    scene.edit("first window")
+    fs.write(path.as_str(), "outside".as_bytes())?
+    assert(scene.observe(2, "outside"))?
+    assert(scene.save().is_err())?
+    assert(scene.save_as(Option.None)?.is_none())?
+    assert(scene.needs_close_confirmation())?
+    assert_eq(String.from_utf8(fs.read(path.as_str())?).unwrap().as_str(), "outside")?
+    // The test owns this private temporary directory and all possible writers.
+    // The explicit conflict decision permits replacing this known revision.
+    assert(scene.resolve_external(true))?
+    let plan = scene.save()?
+    assert_eq(plan.expected(), Option.Some(2))?
+    let mut staged = TempFile.new_in(dir.path())?
+    staged.write_text(plan.text())?
+    staged.persist_closed(plan.destination())?
+    assert(scene.finished(plan, Option.Some(3)))?
+    assert_eq(String.from_utf8(fs.read(path.as_str())?).unwrap().as_str(), "first window")?
+    assert(!scene.needs_close_confirmation())?
+}

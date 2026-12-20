@@ -1,0 +1,127 @@
+//! Explicit, host-owned power requests. Nothing is acquired by a runner
+//! unless the app calls a provider in response to its own policy.
+
+priv use std.atomic.AtomicI32
+
+enum KeepAwakePurpose : Copy, Clone, Eq, Debug {
+    Display,
+    Application,
+}
+
+error enum KeepAwakeError : Eq, Debug {
+    Unsupported "This host does not support the requested keep-awake purpose",
+    Refused "The host refused the keep-awake request",
+    DuplicateKey "This keep-awake scope already has a lease with that key",
+    InvalidKey "A keep-awake lease key must be nonzero",
+}
+
+interface KeepAwakeProvider {
+    fn acquire(&mut self, purpose: KeepAwakePurpose): Result<KeepAwakeLease, KeepAwakeError>
+}
+
+/// A provider-owned inhibitor, released once whether explicitly disposed or
+/// simply dropped. Keep it on the UI/host thread that owns the provider.
+struct KeepAwakeLease {
+    priv release: Option<FnOnce()>,
+}
+
+KeepAwakeLease {
+    fn new(release: FnOnce()): KeepAwakeLease {
+        KeepAwakeLease { release: Option.Some(release) }
+    }
+
+    fn dispose(&mut self) {
+        if let Option.Some(release) = self.release.take() {
+            release()
+        }
+    }
+}
+
+KeepAwakeLease : Drop {
+    fn drop(&mut self) {
+        self.dispose()
+    }
+}
+
+/// A window or application should own its own scope; dropping the scope
+/// drops all its leases. Keys never address leases outside this scope.
+struct KeepAwakeScope {
+    priv leases: List<(usize, KeepAwakeLease)>,
+}
+
+KeepAwakeScope {
+    fn new(): KeepAwakeScope {
+        KeepAwakeScope { leases: List<(usize, KeepAwakeLease)>.new() }
+    }
+
+    fn acquire<P: KeepAwakeProvider>(
+        &mut self,
+        key: usize,
+        provider: &mut P,
+        purpose: KeepAwakePurpose,
+    ): Result<(), KeepAwakeError> {
+        if key == 0 {
+            return Result.Err(KeepAwakeError.InvalidKey)
+        }
+        for item in self.leases.iter() {
+            if item.0 == key {
+                return Result.Err(KeepAwakeError.DuplicateKey)
+            }
+        }
+        let lease = provider.acquire(purpose)?
+        self.leases.push((key, lease))
+        Result.Ok(())
+    }
+
+    fn release(&mut self, key: usize): bool {
+        for i in 0..self.leases.len() {
+            if self.leases[i].0 == key {
+                let _ = self.leases.remove(i)
+                return true
+            }
+        }
+        false
+    }
+
+    fn release_all(&mut self) {
+        self.leases.clear()
+    }
+}
+
+priv struct FakeInhibitor {
+    live: Shared<AtomicI32>,
+}
+
+FakeInhibitor : KeepAwakeProvider {
+    fn acquire(&mut self, purpose: KeepAwakePurpose): Result<KeepAwakeLease, KeepAwakeError> {
+        if purpose == KeepAwakePurpose.Application {
+            return Result.Err(KeepAwakeError.Unsupported)
+        }
+        let count = self.live.clone()
+        let _ = count.get().fetch_add(1)
+        Result.Ok(KeepAwakeLease.new(|| {
+                let _ = count.get().fetch_add(-1)
+            }))
+    }
+}
+
+test "independent keep-awake scopes release competing leases and reject unsupported modes" {
+    let count = Shared.new(AtomicI32.new(0))
+    let mut provider = FakeInhibitor { live: count.clone() }
+    let mut app = KeepAwakeScope.new()
+    app.acquire(1, &mut provider, KeepAwakePurpose.Display)?
+    {
+        let mut window = KeepAwakeScope.new()
+        assert(window.acquire(1, &mut provider, KeepAwakePurpose.Application).is_err())?
+        window.acquire(1, &mut provider, KeepAwakePurpose.Display)?
+        assert(window.acquire(1, &mut provider, KeepAwakePurpose.Display).is_err())?
+        assert_eq(count.get().load(), 2)?
+        assert(app.release(1))?
+        assert(!app.release(1))?
+        assert_eq(count.get().load(), 1)?
+    }
+    assert_eq(count.get().load(), 0)?
+    app.acquire(5, &mut provider, KeepAwakePurpose.Display)?
+    app.release_all()
+    assert_eq(count.get().load(), 0)?
+}
