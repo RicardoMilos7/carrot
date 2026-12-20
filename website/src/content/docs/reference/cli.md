@@ -4,7 +4,8 @@ description: Every carrot command, what it does, and where to read more. Output 
 ---
 
 The `carrot` program builds, runs, tests, checks, formats, and documents Carrot code. Every command takes a single `.ct`
-file or a package directory (one with a `carrot.toml`), unless it says otherwise.
+file or a package directory (one with a `carrot.toml`), unless it says otherwise. For Radish UI projects, use the
+[Radish CLI and `radish.toml`](/radish/docs/cli/) on top of the Carrot compiler.
 
 ```console
 $ carrot --help

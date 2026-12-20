@@ -1,35 +1,7 @@
 # Radish CLI
 
-## Build an annotated app
-
-Install the native CLI with `carrot install packages/radish-cli` from a
-Carrot checkout. For a standalone source that imports Radish’s
-`radish_app` annotation, use:
-
-```sh
-radish app counter.ct counter --target native
-radish app counter.ct dist/counter.wasm --target wasm32-browser --release
-```
-
-The annotation is declared in the Radish package. Write
-`#[radish_app(model: Counter, message: Msg)]` on your model factory.
-The model must implement `App<Msg>` and the message type must implement
-`Clone`. Pass a desktop config provider type or browser config function
-directly as `desktop:` or `browser:`, not as a string.
-The CLI generates the
-entry in a temporary file beside the source, preserving relative embeds
-and script imports, then deletes that file. Build from a writable source
-directory and create the output directory first. It invokes `carrot` from
-`PATH` (or the executable specified by `CARROT`) with no shell or network
-resolution. Use `--check` to validate without producing output. The browser
-build emits a Wasm binary and its JavaScript loader, using the same Radish
-host as manually wired apps.
-
-
-A standalone distribution command written in Carrot. From a checkout with
-a matching Carrot compiler and the official packages, install it offline
-from the local source. This example uses its own install root and leaves
-your shell configuration alone:
+Install Radish's CLI as the standard way to create, develop, and package
+a Radish app. From the root of a Carrot checkout, with a matching compiler:
 
 ```sh
 root="$PWD/.radish-cli"
@@ -38,9 +10,52 @@ CARROT_PACKAGES="$PWD/packages" carrot install --path packages/radish-cli \
 "$root/bin/radish" --help
 ```
 
-On Windows the installed binary is `bin/radish.exe`. The package does not
-require Python to build or to run. The repository's existing Python staging
-and installer commands remain available.
+Add the install root's `bin` to your `PATH` or call `bin/radish` directly
+(`bin/radish.exe` on Windows). This install does not modify shell startup
+files. The CLI itself is written in Carrot.
+
+## Work on a project
+
+```sh
+radish new counter
+cd counter
+radish check
+radish dev
+radish build --release
+radish bundle --target wasm32-browser
+```
+
+`radish.toml` holds app settings such as the entry point, renderer, assets,
+and target. It complements `carrot.toml`, which still holds package and
+dependency settings. To add configuration to an existing app,
+run `radish init`; it does not replace an existing manifest or source.
+Run `radish serve` to develop a browser app on loopback. Reload rebuilds
+and starts a fresh model; it does not preserve application memory.
+
+The [Radish CLI and radish.toml guide](https://ricardomilos7.github.io/carrot/radish/docs/cli/)
+covers the complete manifest schema, commands, platform requirements, and
+troubleshooting. Use `radish <command> --help` for the installed version.
+
+## Build a standalone annotated file
+
+A loose source file does not need a project manifest. Write
+`#[radish_app(model: Counter, message: Msg)]` on its model factory and
+build it directly:
+
+```sh
+radish app counter.ct counter --target native
+mkdir -p dist
+radish app counter.ct dist/counter.wasm --target wasm32-browser --release
+```
+
+The model implements `App<Msg>`; the message type implements `Clone`.
+Optional `desktop:` and `browser:` arguments are declarations, not
+quoted names. The CLI generates the entry in a temporary file beside the
+source, preserving relative embeds and script imports, then deletes that
+file. Build from a writable source directory. Use `--check` to validate
+without producing output. The browser build emits the Wasm and a
+JavaScript loader; the [browser guide](https://ricardomilos7.github.io/carrot/radish/docs/browser/)
+explains how to embed them with the Radish host.
 
 ## Verify a staged app
 
