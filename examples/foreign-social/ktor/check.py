@@ -52,6 +52,7 @@ def run(args, work):
     kotlinc = kotlin_home / "bin" / ("kotlinc.bat" if os.name == "nt" else "kotlinc")
     java = args.java_home.resolve() / "bin" / f"java{exe}"
     os.environ["JAVA_HOME"] = os.environ["CARROT_JAVA_HOME"] = str(args.java_home.resolve())
+    os.environ["CARROT_KOTLIN_HOME"] = str(kotlin_home)
     project = work / "ktor"
     shutil.copytree(HERE, project, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
     if args.repository:

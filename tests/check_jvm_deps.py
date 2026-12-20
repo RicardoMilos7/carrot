@@ -49,6 +49,11 @@ fun nextColor(input: Color): Color = if (input == Color.RED) Color.GREEN else Co
 fun doubleExact(n: Long): Long = n * 2
 fun reverseNumbers(items: List<Long?>): List<Long?> = items.reversed()
 fun echoUnicode(items: List<String>): List<String> = items
+fun optionalText(value: String?): String? = value?.uppercase()
+fun exactList(numbers: List<Long>): List<Long> = numbers
+@JvmRecord
+data class NullableEntry(val title: String?)
+fun echoNullableEntry(entry: NullableEntry): NullableEntry = entry
 suspend fun unsupportedCoroutine(): Int = 0
 """
 MAIN = """
@@ -70,6 +75,13 @@ fn smoke(): Result<()> {
     require(values.len() == 2 && values[0] == missing && values[1] == exact)
     let unicode = sample.echo_unicode(List<String>.from([String.from("🥕\\0"), String.from("café")]))?
     require(unicode.len() == 2 && unicode[0] == "🥕\\0" && unicode[1] == "café")
+    let blank: Option<String> = Option.None
+    require(sample.optional_text(blank)?.is_none())
+    require(sample.optional_text(Option.Some(String.from("café")))?.unwrap() == "CAFÉ")
+    let numbers = sample.exact_list(List<i64>.from([9007199254740993, 5]))?
+    require(numbers[0] == 9007199254740993)
+    let absent = sample.echo_nullable_entry(sample.JvmNullableEntry { title: Option.None })?
+    require(absent.title.is_none())
     let key = String.from("🌱")
     let mut groups = Map<String, List<Option<i64>>>.new()
     groups.insert(key.clone(), values)
@@ -112,6 +124,7 @@ def check(options, directory):
     env = os.environ | {
         "CARROT_HOME": str(base / "carrot-home"),
         "CARROT_JAVA_HOME": str(options.jdk),
+        "CARROT_KOTLIN_HOME": str(options.kotlinc.parent.parent),
         "JAVA_HOME": str(options.jdk),
         "CARROT_PACKAGES": str(ROOT / "packages"),
         "FIXTURE_INITIALIZED": str(base / "initialized"),
@@ -163,7 +176,7 @@ version = "0.1.0"
 edition = "2027"
 
 [foreign.maven]
-sample = { package = "sample:example", version = "1.0", repository = "FIXTURE_MIRROR_URL", classes = ["sample.Api", "sample.Color", "sample.Entry", "sample.FixtureKt", "sample.Tools"], jdk = "21" }
+sample = { package = "sample:example", version = "1.0", repository = "FIXTURE_MIRROR_URL", classes = ["sample.Api", "sample.Color", "sample.Entry", "sample.FixtureKt", "sample.NullableEntry", "sample.Tools"], jdk = "21" }
 '''
     initial = initial.replace("FIXTURE_MIRROR_URL", repository.as_uri())
     manifest.write_text(initial)

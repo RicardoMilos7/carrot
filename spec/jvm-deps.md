@@ -46,14 +46,24 @@ static methods and final static fields (including Kotlin top-level functions)
 and public methods on Kotlin's JVM singleton `INSTANCE` layout. It supports
 primitive values, `String`, single-dimensional arrays, nullable boxed
 primitives, public enums, and flat public JVM records (including Kotlin
-`@JvmRecord` data classes). `byte[]` maps to `List<u8>`; JVM signed scalar
+`@JvmRecord` data classes) and concrete `List<T>` and `Map<String, T>` values
+with supported nested types. Raw lists/maps, maps with non-string or nullable
+keys, unresolved generic parameters, and unbounded wildcards are not inferred.
+`byte[]` maps to `List<u8>`; JVM signed scalar
 `byte` maps to `i8`. Kotlin top-level methods omit the generated facade class
 prefix. Select both the API class and referenced enum/record classes in
 `classes` when you limit generation. Unbound declarations appear as stable
 notes. Calls do not represent persistent objects: constructors for arbitrary
 classes, opaque handles and close semantics, non-record Kotlin data classes,
-Java beans, general collections, suspend functions, Kotlin metadata
-nullability, and ambiguous overloads are not covered by this implementation. Use a small application-owned Kotlin facade for those
+Java beans, arbitrary collection types, suspend functions, and ambiguous
+overloads are not covered by this implementation. To preserve Kotlin's
+nullable reference and nested value types and stable parameter names, set
+`CARROT_KOTLIN_HOME` to an official Kotlin **2.2.21** compiler distribution
+(`KOTLIN_HOME` is the fallback). The scanner checks the expected SHA-256 for
+both tooling JARs before running the metadata reader. It reads classfile
+annotations as byte data; dependency JARs are never on the scanner classpath.
+Without that toolchain the Java descriptor binding remains available, but
+does not infer Kotlin nullability; boxed Java primitives remain optional. Use a small application-owned Kotlin facade for those
 APIs; the [Ktor example](../examples/foreign-social/ktor/README.md) shows Ktor
 hosting a Carrot export. This does not imply Kotlin's DSL can be generated.
 

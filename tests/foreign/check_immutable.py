@@ -84,6 +84,52 @@ def verify(carrot, work):
     print("PASS immutable Git/relative dependency pin refusal, nested cache integrity, and frozen offline replay")
 
 
+def verify_workspace(carrot, work):
+    mirror = work / "workspace-registry"
+    registry(mirror)
+    workspace = work / "workspaces"
+    workspace.mkdir()
+    (workspace / "carrot.toml").write_text('[workspace]\nmembers = ["alpha", "beta"]\n', encoding="utf-8")
+    alias = f'registry = "{mirror.as_uri()}/"'
+    both = ["alpha", "beta"]
+    paths = []
+    for name in both:
+        path = workspace / name
+        version = "1" if name == "alpha" else "99.0.0"
+        write_package(
+            path,
+            name,
+            'use hello.greeting\nfn main() { let _ = greeting("workspace") }\n',
+            f'[foreign.npm]\nhello = {{ package = "carrot-probe", version = "{version}", {alias} }}\n',
+        )
+        (path / "src" / "lib.ct").rename(path / "src" / "main.ct")
+        paths.append(path)
+    env = {
+        **os.environ,
+        "CARROT_HOME": str(work / "workspace-home"),
+        "CARROT_PACKAGES": str(ROOT / "packages"),
+        "CARROT_JOBS": "1",
+        "CARROT_FOREIGN_TEST_MARKER": str(work / "workspace-executed.txt"),
+    }
+    error = run([carrot, "fetch", "."], workspace, env, fails=True)
+    assert "beta" in error and "99.0.0" in error, error
+    lockfiles = [workspace / "carrot.lock", *(path / "carrot.foreign.lock" for path in paths)]
+    assert not any(lock.exists() for lock in lockfiles), "a failed member published a durable lock"
+    assert not any(list((p / "target").rglob("index.json")) for p in paths), "a failed member published a binding index"
+
+    manifest = workspace / "beta" / "carrot.toml"
+    manifest.write_text(manifest.read_text(encoding="utf-8").replace("99.0.0", "1"), encoding="utf-8")
+    run([carrot, "fetch", ".", "--workspace"], workspace / "alpha", env)
+    pinned = [lock.read_bytes() for lock in lockfiles]
+    mirror.rename(work / "workspace-registry-unavailable")
+    run([carrot, "fetch", ".", "--locked", "--offline"], workspace, env)
+    run([carrot, "check", ".", "--workspace", "--locked", "--offline"], workspace, env)
+    assert [lock.read_bytes() for lock in lockfiles] == pinned
+    assert not any((p / "carrot.lock").exists() for p in paths)
+    assert not (work / "workspace-executed.txt").exists()
+    print("PASS virtual workspace fetch, late-member rollback, member selection, and two-member frozen replay")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--carrot", default=os.environ.get("CARROT", "carrot"))
@@ -93,6 +139,7 @@ def main():
         carrot = str(Path(carrot).resolve())
     with tempfile.TemporaryDirectory(prefix="carrot-foreign-immutable-") as work:
         verify(carrot, Path(work).resolve())
+        verify_workspace(carrot, Path(work).resolve())
 
 
 if __name__ == "__main__":

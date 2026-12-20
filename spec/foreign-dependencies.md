@@ -87,7 +87,10 @@ carrot remove express --foreign npm
 ```
 
 `carrot fetch [<dir>]` prepares the declared target and editor bindings without a package build. Without `--target`,
-it prepares the host target. `carrot check` can prepare bindings as part of normal compilation without executing
+it prepares the host target. From a workspace root it prepares all members; from a member it only prepares that
+member unless `--workspace` is set. Both root forms preflight all selected members and the workspace's ordinary
+dependency graph before publishing lock changes. A failed member does not commit another member's changes. Large
+workspaces can fetch individual members to stay within the transaction size limit. `carrot check` can prepare bindings as part of normal compilation without executing
 foreign code. `build`, `run`, and `test` prepare bindings and link or stage the relevant runtime components.
 The declared artifacts and generated adapters are compilation dependencies. Changes have to invalidate subsequent builds.
 

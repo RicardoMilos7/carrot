@@ -881,19 +881,90 @@ pub(super) fn browser_modules(workspace: &carrot_query::package::Workspace) -> R
     Ok(sidecars)
 }
 
+fn fetch_selected(
+    dir: &Path,
+    target: &str,
+    mode: Mode,
+    whole_workspace: bool,
+    mut provider: impl FnMut(&Dependency, &Context<'_>) -> Result<Prepared, String>,
+) -> Result<Outcome, String> {
+    let dir = dir.canonicalize().map_err(|why| format!("opening {}: {why}", dir.display()))?;
+    let layout = carrot_query::workspace::layout_of(&dir)?;
+    if whole_workspace && layout.is_none() {
+        return Err("`carrot fetch --workspace` needs a Carrot workspace".into());
+    }
+    let members = layout.filter(|layout| whole_workspace || layout.root == dir);
+    let native_dir = members.as_ref().map_or_else(|| dir.clone(), |layout| layout.root.clone());
+    let root_manifest = native_dir.join("carrot.toml");
+    let before_root = read_bounded(&root_manifest, MANIFEST_LIMIT)?;
+    let mut projects: Vec<PathBuf> = members
+        .map_or_else(|| vec![dir.clone()], |layout| layout.members.into_iter().map(|member| member.dir).collect());
+    // Acquire project guards in a stable order even if the workspace's manifest lists its members differently.
+    projects.sort_unstable();
+    projects.dedup();
+    if projects.len() > 256 {
+        return Err("cannot prepare more than 256 workspace members at once; run `carrot fetch` in a member".into());
+    }
+    let mut plans = Vec::new();
+    let mut retained = 0usize;
+    for project in projects {
+        let manifest = carrot_query::package::parse_manifest(&project.join("carrot.toml"))?;
+        let member_mode =
+            Mode { offline: crate::effective_offline(mode.offline, &project), sync_native: false, ..mode };
+        if let Some(plan) = stage_project(&project, &manifest, target, member_mode, None, &mut provider)? {
+            retained = retained.saturating_add(plan.byte_len());
+            if retained > MAX_TRANSACTION_BYTES {
+                return Err(
+                    "workspace foreign metadata exceeds the transaction size limit; fetch members individually".into(),
+                );
+            }
+            plans.push(plan);
+        }
+    }
+    if plans.is_empty() {
+        return Ok(Outcome::default());
+    }
+    let native = if mode.sync_native {
+        Some(carrot_pkg::resolve::plan_sync(
+            &native_dir,
+            None,
+            carrot_pkg::resolve::Mode {
+                locked: mode.locked,
+                offline: crate::effective_offline(mode.offline, &native_dir),
+                quiet: false,
+            },
+        )?)
+    } else {
+        None
+    };
+    if read_bounded(&root_manifest, MANIFEST_LIMIT)? != before_root {
+        return Err("workspace manifest changed during foreign dependency preparation; retry the command".into());
+    }
+    prepare_txn::publish(plans, native)
+}
+
+struct FetchArgs {
+    dir: PathBuf,
+    target: carrot_tir::target::Target,
+    mode: Mode,
+    whole_workspace: bool,
+}
+
 pub(super) fn run_fetch(argv: &[String]) -> std::process::ExitCode {
     use std::process::ExitCode;
-    let parsed = || -> Result<Option<(PathBuf, carrot_tir::target::Target, Mode)>, String> {
+    let parsed = || -> Result<Option<FetchArgs>, String> {
         let mut dir = None;
         let mut target = None;
         let mut locked = false;
         let mut offline = false;
+        let mut whole_workspace = false;
         let mut args = argv.iter();
         while let Some(arg) = args.next() {
             let (opt, inline) = arg.split_once('=').map_or((arg.as_str(), None), |(key, value)| (key, Some(value)));
             match opt {
                 "-h" | "--help" if inline.is_none() => return Ok(None),
                 "--offline" if inline.is_none() => offline = true,
+                "--workspace" if inline.is_none() => whole_workspace = true,
                 "--locked" if inline.is_none() => locked = true,
                 "--target" => {
                     let triple = inline.or_else(|| args.next().map(String::as_str)).ok_or("--target needs a triple")?;
@@ -917,9 +988,9 @@ pub(super) fn run_fetch(argv: &[String]) -> std::process::ExitCode {
             sync_native: true,
             immutable: false,
         };
-        Ok(Some((dir, target, mode)))
+        Ok(Some(FetchArgs { dir, target, mode, whole_workspace }))
     };
-    let (dir, target, mode) = match parsed() {
+    let FetchArgs { dir, target, mode, whole_workspace } = match parsed() {
         Ok(Some(options)) => options,
         Ok(None) => {
             crate::cli::print_help("fetch");
@@ -927,8 +998,7 @@ pub(super) fn run_fetch(argv: &[String]) -> std::process::ExitCode {
         }
         Err(why) => return crate::cli::usage_error("fetch", &why),
     };
-    let result = carrot_query::package::parse_manifest(&dir.join("carrot.toml"))
-        .and_then(|manifest| prepare_project(&dir, &manifest, target.triple(), mode));
+    let result = fetch_selected(&dir, target.triple(), mode, whole_workspace, resolve_provider);
     match result {
         Ok(outcome) if outcome.aliases > 0 => {
             println!("Prepared {} foreign dependencies for {}", outcome.aliases, target_name(target.triple()));
@@ -1163,6 +1233,64 @@ mod tests {
         let (p, manifest) = project("[foreign.maven]\nktor = { package = \"g:a\", version = \"1\" }");
         let error = prepare_with(&p.path, &manifest, BROWSER, MODE, |_, _| unreachable!()).err().unwrap();
         assert!(error.contains("carrot.toml:4") && error.contains("wasm32-browser"));
+    }
+
+    #[test]
+    fn workspace_preflight_publishes_neither_members_lock_on_a_late_failure() {
+        let p = crate::TempDir::new().unwrap();
+        fs::write(p.path.join("carrot.toml"), "[workspace]\nmembers = [\"alpha\", \"beta\"]\n").unwrap();
+        let indices: Vec<_> = ["alpha", "beta"]
+            .iter()
+            .map(|name| {
+                let member = p.path.join(name);
+                fs::create_dir(&member).unwrap();
+                fs::write(
+                    member.join("carrot.toml"),
+                    format!("[package]\nname = \"{name}\"\n[foreign.npm]\nkit = \"1\"\n"),
+                )
+                .unwrap();
+                (member.join(LOCK), foreign_cache::index_path(&member, LINUX))
+            })
+            .collect();
+
+        let result = fetch_selected(&p.path, LINUX, MODE, false, |dep, cx| {
+            if cx.project.file_name().unwrap() == "beta" {
+                return Err("unavailable package for beta".into());
+            }
+            mock(dep, cx)
+        });
+        assert!(result.err().unwrap().contains("unavailable package for beta"));
+        assert!(indices.iter().all(|(lock, index)| !lock.exists() && !index.exists()));
+        let resolved = fetch_selected(&p.path, LINUX, MODE, false, mock).unwrap();
+        assert_eq!(resolved.aliases, 2);
+        assert!(indices.iter().all(|(lock, index)| lock.is_file() && index.is_file()));
+        let frozen = Mode { offline: true, locked: true, ..MODE };
+        assert_eq!(fetch_selected(&p.path.join("alpha"), LINUX, frozen, false, mock).unwrap().aliases, 1);
+        assert_eq!(fetch_selected(&p.path.join("alpha"), LINUX, frozen, true, mock).unwrap().aliases, 2);
+    }
+
+    #[test]
+    fn late_ordinary_lock_conflict_restores_previous_binding_snapshot() {
+        let (p, manifest) = project("[foreign.npm]\nkit = \"1\"");
+        prepare_with(&p.path, &manifest, LINUX, MODE, mock).unwrap();
+        let lock = p.path.join(LOCK);
+        let index = foreign_cache::index_path(&p.path, LINUX);
+        let before_lock = fs::read(&lock).unwrap();
+        let before_index = fs::read(&index).unwrap();
+        let staged = stage_project(&p.path, &manifest, LINUX, MODE, None, |dep, cx| {
+            let mut good = mock(dep, cx)?;
+            good.source.push_str("// generated during the conflicted command");
+            Ok(good)
+        })
+        .unwrap()
+        .unwrap();
+        let ordinary = carrot_pkg::resolve::plan_sync(&p.path, None, carrot_pkg::resolve::Mode::default()).unwrap();
+        let ordinary_path = p.path.join("carrot.lock");
+        fs::write(&ordinary_path, b"another command changed the native lock").unwrap();
+        assert!(prepare_txn::publish(vec![staged], Some(ordinary)).is_err());
+        assert_eq!(fs::read(index).unwrap(), before_index);
+        assert_eq!(fs::read(lock).unwrap(), before_lock);
+        assert_eq!(fs::read(ordinary_path).unwrap(), b"another command changed the native lock");
     }
 
     #[test]

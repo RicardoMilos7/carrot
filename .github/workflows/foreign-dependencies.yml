@@ -74,6 +74,7 @@ jobs:
           {
             echo "CARROT_WASM_LD=$RUNNER_TEMP/$sdk/bin/wasm-ld"
             echo "CARROT_KOTLINC=$RUNNER_TEMP/kotlinc/bin/kotlinc"
+            echo "CARROT_KOTLIN_HOME=$RUNNER_TEMP/kotlinc"
             echo "CARROT_FOREIGN_TEST_CHROMIUM=$RUNNER_TEMP/chrome-headless-shell-linux64/chrome-headless-shell"
           } >> "$GITHUB_ENV"
       - name: Build and verify editor support
@@ -170,6 +171,7 @@ jobs:
           curl -fsSL --retry 5 "https://github.com/JetBrains/kotlin/releases/download/v2.2.21/$kotlin" -o "$kotlin"
           python -c "import hashlib,sys; f=open(sys.argv[1],'rb'); sys.exit(hashlib.file_digest(f,'sha256').hexdigest() != 'a623871f1cd9c938946948b70ef9170879f0758043885bbd30c32f024e511714')" "$kotlin"
           python -m zipfile -e "$kotlin" .
+          echo "CARROT_KOTLIN_HOME=$RUNNER_TEMP/kotlinc" >> "$GITHUB_ENV"
           if [ "$RUNNER_OS" = Windows ]; then
             echo "CARROT_KOTLINC=$RUNNER_TEMP/kotlinc/bin/kotlinc.bat" >> "$GITHUB_ENV"
           else

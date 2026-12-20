@@ -1368,9 +1368,10 @@ fn vendor() -> Command {
 fn fetch() -> Command {
     Command::new("fetch")
         .about("Pin foreign registry dependencies and prepare offline editor bindings")
-        .override_usage("carrot fetch [<dir>] [--target <triple>] [--locked] [--offline]")
+        .override_usage("carrot fetch [<dir>] [--workspace] [--target <triple>] [--locked] [--offline]")
         .args([
             package_dir(),
+            flag("workspace", "Prepare all members of this workspace (also the default at its root)"),
             option("target", "triple", "Prepare bindings for this target (default: the host)"),
             flag("locked", "Use existing foreign pins; do not modify carrot.foreign.lock"),
             flag("offline", "Use only previously cached foreign registry metadata and artifacts"),

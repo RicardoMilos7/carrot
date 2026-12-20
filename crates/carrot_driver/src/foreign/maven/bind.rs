@@ -1,6 +1,9 @@
 //! Static javap-backed API discovery and compilation of the generated JVM bridge.
 //! Only javap, javac and jar run here, never a library's classes or processors.
 
+#[path = "metadata.rs"]
+mod metadata;
+
 use super::{Context, Dependency, atomic_write};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -164,6 +167,8 @@ enum Ty {
     Double,
     String,
     Boxed(Box<Ty>),
+    RequiredBoxed(Box<Ty>),
+    Nullable(Box<Ty>),
     Enum { jvm: String, carrot: String },
     Record { jvm: String, carrot: String, fields: Vec<(String, Ty)> },
     Array(Box<Ty>),
@@ -183,7 +188,8 @@ impl Ty {
             Self::Float => "f32",
             Self::Double => "f64",
             Self::String => "String",
-            Self::Boxed(item) => return format!("Option<{}>", item.carrot()),
+            Self::Boxed(item) | Self::Nullable(item) => return format!("Option<{}>", item.carrot()),
+            Self::RequiredBoxed(item) => return item.carrot(),
             Self::List(item) => return format!("List<{}>", item.carrot()),
             Self::Map(item) => return format!("Map<String, {}>", item.carrot()),
             Self::Enum { carrot, .. } | Self::Record { carrot, .. } => return carrot.clone(),
@@ -205,7 +211,8 @@ impl Ty {
             Self::Float => "float",
             Self::Double => "double",
             Self::String => "String",
-            Self::Boxed(item) => {
+            Self::Nullable(item) => return item.java(),
+            Self::Boxed(item) | Self::RequiredBoxed(item) => {
                 return match **item {
                     Self::Bool => "Boolean",
                     Self::Byte => "Byte",
@@ -224,6 +231,41 @@ impl Ty {
             Self::Map(item) => return format!("Map<String, {}>", item.java()),
         }
         .into()
+    }
+
+    fn refine(self, mask: &metadata::Mask) -> Option<Self> {
+        let lookup = |i| mask.children.get(i);
+        let refined = match self {
+            Self::Boxed(item) if mask.nullable == Some(false) => Self::RequiredBoxed(item),
+            Self::List(item) => Self::List(match lookup(0) {
+                Some(mask) => Box::new(item.refine(mask)?),
+                None => item,
+            }),
+            Self::Map(item) => {
+                if lookup(0).is_some_and(|key| key.nullable == Some(true)) {
+                    return None;
+                }
+                Self::Map(match lookup(1) {
+                    Some(mask) => Box::new(item.refine(mask)?),
+                    None => item,
+                })
+            }
+            Self::Array(item) => Self::Array(match lookup(0) {
+                Some(mask) => Box::new(item.refine(mask)?),
+                None => item,
+            }),
+            ty => ty,
+        };
+        if mask.nullable == Some(true)
+            && matches!(
+                refined,
+                Self::String | Self::List(_) | Self::Map(_) | Self::Array(_) | Self::Enum { .. } | Self::Record { .. }
+            )
+        {
+            Some(Self::Nullable(Box::new(refined)))
+        } else {
+            Some(refined)
+        }
     }
 
     fn argument(&self, expression: &str) -> String {
@@ -247,6 +289,12 @@ impl Ty {
                     self.java(),
                     item.argument_at(expression, depth + 1),
                 )
+            }
+            Self::RequiredBoxed(item) => {
+                format!("{}.valueOf({})", self.java(), item.argument_at(expression, depth + 1))
+            }
+            Self::Nullable(item) => {
+                format!("({expression} == null ? null : {})", item.argument_at(expression, depth + 1))
             }
             Self::Enum { jvm, .. } => format!("{jvm}.valueOf(string({expression}))"),
             Self::Record { jvm, fields, .. } => {
@@ -460,6 +508,7 @@ struct Member {
     name: String,
     signature: String,
     args: Vec<Ty>,
+    names: Vec<String>,
     result: Ty,
     field: bool,
     singleton: bool,
@@ -528,11 +577,15 @@ struct JvmRecord {
     fields: Vec<(String, Ty)>,
 }
 
-fn public_records(text: &str, enums: &BTreeMap<String, JvmEnum>) -> BTreeMap<String, JvmRecord> {
+fn public_records(
+    text: &str,
+    enums: &BTreeMap<String, JvmEnum>,
+    methods: Option<&metadata::Methods>,
+) -> BTreeMap<String, JvmRecord> {
     let mut records = BTreeMap::<String, JvmRecord>::new();
     let mut owner = "";
     let mut active = false;
-    let mut field = None;
+    let mut field: Option<String> = None;
     let mut invalid = BTreeSet::new();
     let empty = BTreeMap::new();
     for line in text.lines() {
@@ -559,7 +612,12 @@ fn public_records(text: &str, enums: &BTreeMap<String, JvmEnum>) -> BTreeMap<Str
         if let Some(mut kind) = trimmed.strip_prefix("descriptor: ")
             && let Some(name) = field.take()
         {
-            if let Some(ty) = descriptor(&mut kind, false, enums, &empty)
+            let signature = format!("(){kind}");
+            let mut ty = descriptor(&mut kind, false, enums, &empty);
+            if let Some(found) = methods.and_then(|table| table.get(&(owner.into(), name.clone(), signature))) {
+                ty = ty.and_then(|ty| ty.refine(&found.result));
+            }
+            if let Some(ty) = ty
                 && kind.is_empty()
             {
                 records.get_mut(owner).unwrap().fields.push((name, ty));
@@ -602,6 +660,7 @@ fn parse_members(
     text: &str,
     enums: &BTreeMap<String, JvmEnum>,
     records: &BTreeMap<String, JvmRecord>,
+    metadata: Option<&metadata::Methods>,
 ) -> Result<(Vec<Member>, Vec<String>), String> {
     let mut result = Vec::new();
     let mut notes = Vec::new();
@@ -633,6 +692,7 @@ fn parse_members(
                 .next()
                 .and_then(|prefix| prefix.split_ascii_whitespace().last())
                 .unwrap_or("");
+            let function = metadata.and_then(|table| table.get(&(class.into(), name.into(), kind.into())));
             let is_static = signature.split_ascii_whitespace().any(|w| w == "static");
             let singleton = !is_static && !field && objects.contains(class);
             let member = (|| {
@@ -641,6 +701,7 @@ fn parse_members(
                     || (!is_static && !singleton)
                     || signature.contains("...")
                     || name == "main"
+                    || function.is_some_and(|function| function.suspend)
                     || name.contains('$')
                 {
                     return None;
@@ -656,15 +717,31 @@ fn parse_members(
                 } else if !signature.split_ascii_whitespace().any(|w| w == "final") {
                     return None;
                 }
-                let return_ty = signature_descriptor(&mut kind, declared_result, !field, enums, records)?;
+                let mut return_ty = signature_descriptor(&mut kind, declared_result, !field, enums, records)?;
                 if !kind.is_empty() || args.len() > 24 {
                     return None;
+                }
+                let mut names = (0..args.len()).map(|i| format!("arg{i}")).collect::<Vec<_>>();
+                if let Some(function) = function.filter(|row| row.params.len() == args.len()) {
+                    return_ty = return_ty.refine(&function.result)?;
+                    let mut reserved = names.iter().cloned().collect::<BTreeSet<_>>();
+                    for (i, ((name, mask), ty)) in function.params.iter().zip(args.iter_mut()).enumerate() {
+                        *ty = ty.clone().refine(mask)?;
+                        if name != "_"
+                            && !matches!(name.as_str(), "module" | "request" | "reply" | "success" | "failure")
+                            && carrot_syntax::token::TokenKind::keyword(name).is_none()
+                            && reserved.insert(name.clone())
+                        {
+                            names[i].clone_from(name);
+                        }
+                    }
                 }
                 Some(Member {
                     class: class.into(),
                     name: name.into(),
                     signature: signature.into(),
                     args,
+                    names,
                     result: return_ty,
                     field,
                     singleton,
@@ -878,7 +955,7 @@ pub(super) fn generate(
             "-classpath".into(),
             class_path(jars)?,
         ];
-        args.extend(classes.into_iter().map(std::ffi::OsString::from));
+        args.extend(classes.iter().map(std::ffi::OsString::from));
         run(&tools.javap, args)?
     };
     let data_types = dump
@@ -904,13 +981,19 @@ pub(super) fn generate(
         run(&tools.javap, args)?
     };
     let enums = public_enums(&verbose);
-    let records = public_records(&verbose, &enums);
-    let (members, notes) = parse_members(&dump, &enums, &records)?;
+    let kotlin = metadata::inspect(&tools, cx.cache, first, &classes)?;
+    let records = public_records(&verbose, &enums, kotlin.as_ref());
+    let (members, notes) = parse_members(&dump, &enums, &records, kotlin.as_ref())?;
     let api = cx.cache.join("maven-api.txt");
     atomic_write(&api, dump.as_bytes())?;
     let adapter = cx.cache.join("maven-adapter.jar");
     let mut source = format!("//! Generated JVM declarations for {} {}.\n", dep.package, dep.version);
     use std::fmt::Write;
+    if kotlin.is_none() && dump.lines().any(|line| line.starts_with("Compiled from ") && line.ends_with(".kt\"")) {
+        source.push_str(
+            "//! Set CARROT_KOTLIN_HOME to Kotlin 2.2.21 to inspect nested Kotlin nullability and parameter names.\n",
+        );
+    }
     for note in notes {
         writeln!(source, "//! {note}").unwrap();
     }
@@ -994,22 +1077,27 @@ pub(super) fn generate(
         let parameters = member
             .args
             .iter()
-            .enumerate()
+            .zip(&member.names)
             .map(
-                |(i, t)| {
-                    if matches!(t, Ty::String) { format!("arg{i}: str") } else { format!("arg{i}: {}", t.carrot()) }
+                |(ty, name)| {
+                    if matches!(ty, Ty::String) { format!("{name}: str") } else { format!("{name}: {}", ty.carrot()) }
                 },
             )
             .collect::<Vec<_>>();
         let names = member
             .args
             .iter()
+            .zip(&member.names)
             .enumerate()
-            .map(
-                |(i, t)| {
-                    if matches!(t, Ty::String) { format!("arg{i}: arg{i}.to_string()") } else { format!("arg{i}") }
-                },
-            )
+            .map(|(i, (ty, name))| {
+                if matches!(ty, Ty::String) {
+                    format!("arg{i}: {name}.to_string()")
+                } else if name == &format!("arg{i}") {
+                    name.clone()
+                } else {
+                    format!("arg{i}: {name}")
+                }
+            })
             .collect::<Vec<_>>();
         let call_args = member
             .args
