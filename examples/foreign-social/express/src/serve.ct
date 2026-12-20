@@ -1,0 +1,56 @@
+use std.env
+use std.io
+use std.time.Duration
+
+use foreign_social_feed.api.{Post, make_post}
+
+use express
+
+struct Feed {
+    health: u16,
+    list: u16,
+    create: u16,
+    posts: List<Post>,
+}
+
+fn handle(feed: &mut Feed, request: &express.Request): Result<express.Response> {
+    if request.route == feed.health {
+        return Result.Ok(express.Response.text(200, "ok"))
+    }
+    if request.route == feed.list {
+        return express.Response.json(200, &feed.posts)
+    }
+    if request.route == feed.create {
+        let input = match request.decode_json<Post>() {
+            Result.Ok(post) => post,
+            Result.Err(_) => return Result.Ok(express.Response.text(400, "Invalid post")),
+        }
+        let post = match make_post(input.author, input.body) {
+            Option.Some(value) => value,
+            Option.None => return Result.Ok(express.Response.text(400, "Invalid post")),
+        }
+        if feed.posts.len() >= 128 {
+            return Result.Ok(express.Response.text(409, "Feed full"))
+        }
+        let response = express.Response.json(201, &post)?
+        feed.posts.push(post)
+        return Result.Ok(response)
+    }
+    Result.Ok(express.Response.text(404, "Not found"))
+}
+
+fn main(): Result<()> {
+    let args = env.args()
+    let port = if args.len() > 1 { u16.parse(args[args.len() - 1].as_str())? } else { 0 }
+    let mut app = if args.len() > 2 { express.application_with(args[1].as_str())? } else { express.application()? }
+    let health = app.get("/health")?
+    let list = app.get("/posts")?
+    let create = app.post("/posts")?
+    let mut feed = Feed { health, list, create, posts: List.new() }
+    let mut server = app.listen(port)?
+    println("Express listening on 127.0.0.1:{server.port()}")
+    io.stdout().flush()?
+    loop {
+        let _ = server.handle_next(&mut feed, handle, Duration.from_secs(30))?
+    }
+}

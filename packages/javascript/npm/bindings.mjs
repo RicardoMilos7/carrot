@@ -327,12 +327,21 @@ function ctLiteral(text) {
   return JSON.stringify(text.replaceAll("{", "{{").replaceAll("}", "}}"));
 }
 
-export function carrotBindings(bindings, {alias, browser, adapter, node, entryPath}) {
+export function carrotBindings(bindings, {alias, browser, adapter, node, entryPath, expressFacade = false}) {
   const out = ["//! Generated from locked npm declarations. Do not edit."];
   for (const note of bindings.notes) out.push("// " + note.replace(/[\r\n]/g, " "));
   if (entryPath) out.push("", "/// Entry of the locked npm dependency in the local build cache.",
     "/// Use a Node/Bun host adapter for APIs needing objects, callbacks or persistent state.",
     `fn npm_entry_path(): str { ${ctLiteral(entryPath)} }`, "");
+  if (expressFacade) out.push(
+    "use javascript.express.{Application, ExpressError, Method, NameValue, Request, Response, Server}",
+    "",
+    "/// Create a native Express 5 app using this locked package. Carrot owns callbacks and the listener lifecycle.",
+    `fn application(): Result<Application, ExpressError> { Application.new(${ctLiteral(node)}, npm_entry_path()) }`,
+    "/// Run the same verified Express package with an explicit absolute Node or Bun executable.",
+    "fn application_with(executable: str): Result<Application, ExpressError> { Application.new(executable, npm_entry_path()) }",
+    ""
+  );
   if (!bindings.records.length && !bindings.items.length) return out.join("\n") + "\n";
   if (bindings.items.length) {
     if (browser) out.push("use browser.{Pending, Ticket, request_text}", "use json");

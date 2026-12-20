@@ -127,8 +127,8 @@ def verify(carrot, root):
     mirror = root / "registry"
     digest = registry(mirror)
     marker = root / "loaded.txt"
-    env = {**os.environ, "CARROT_PACKAGES": os.fspath(ROOT / "packages"), "CARROT_JOBS": "1",
-           "CARROT_FOREIGN_TEST_MARKER": os.fspath(marker)}
+    env = {**os.environ, "CARROT_JOBS": "1", "CARROT_FOREIGN_TEST_MARKER": os.fspath(marker)}
+    env.setdefault("CARROT_PACKAGES", os.fspath(ROOT / "packages"))
     decl = f'\n[foreign.npm]\nhello = {{ package = "carrot-probe", version = "^1.2", registry = "{mirror.as_uri()}/" }}\n'
     native = project(root / "native", 'use hello.greeting\nfn main() { println("{}", greeting("café".to_string()).unwrap()) }\n', decl)
     manifest = (native / "carrot.toml").read_bytes()
@@ -179,6 +179,13 @@ def verify(carrot, root):
     run([carrot, "fetch", ".", "--locked", "--offline"], native, env)
     assert pinned == lock.read_bytes()
     assert generated == sorted((p.name, p.read_bytes()) for p in (native / "target").rglob("*.ct"))
+    report = native / "build-inputs.txt"
+    executable = native / ("probe.exe" if os.name == "nt" else "probe")
+    run([carrot, "build", ".", "--locked", "--offline", "--emit-deps", report, "-o", executable], native, env)
+    inputs = {Path(path).name: Path(path) for path in report.read_text(encoding="utf-8").splitlines()}
+    assert inputs["carrot.foreign.lock"].is_file()
+    assert hashlib.sha256(inputs[digest + ".tgz"].read_bytes()).hexdigest() == digest
+    assert not marker.exists(), "build executed the package"
     assert "Hello, café" in run([carrot, "run", ".", "--locked", "--offline"], native, env)
     assert marker.read_text(encoding="utf-8") == "runtime only"
     archives = list((native / "target").rglob(digest + ".tgz"))

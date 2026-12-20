@@ -19,7 +19,9 @@ mod file_uri;
 pub(crate) use file_uri::{file_path_url, file_url_path};
 mod maven;
 mod npm;
+mod prepare_txn;
 mod pypi;
+use prepare_txn::{Change, ProjectPlan, Refresh, read_optional};
 
 pub(super) struct Context<'a> {
     pub project: &'a Path,
@@ -86,6 +88,8 @@ const SCHEMA: u32 = 1;
 const CACHE: &str = "target/carrot/foreign/v1";
 const LOCK_LIMIT: usize = 4 * 1024 * 1024;
 const MANIFEST_LIMIT: usize = 2 * 1024 * 1024;
+const INDEX_LIMIT: usize = 2 * 1024 * 1024;
+const MAX_TRANSACTION_BYTES: usize = 64 * 1024 * 1024;
 const SOURCE_LIMIT: usize = 4 * 1024 * 1024;
 const TOTAL_SOURCE_LIMIT: usize = 32 * 1024 * 1024;
 const MAX_GROUPS: usize = 4096;
@@ -343,14 +347,6 @@ fn preparation_guard(cache: &Path) -> Result<File, String> {
     Ok(file)
 }
 
-fn read_lock_if_present(path: &Path) -> Result<Vec<u8>, String> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => read_bounded(path, LOCK_LIMIT),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(format!("reading {}: {e}", path.display())),
-    }
-}
-
 /// A provider-produced path must be under the target directory and all components must be regular local paths.
 fn local_file(path: &Path, target_cache: &Path, alias: &str) -> Result<(String, Vec<u8>), String> {
     let relative = path.strip_prefix(target_cache).map_err(|_| "generated file is outside the target cache")?;
@@ -438,6 +434,7 @@ pub(super) fn prepare_project(
     prepare_with(project, manifest, target, mode, resolve_provider)
 }
 
+#[derive(Clone, Copy)]
 struct Edit<'a> {
     before: &'a [u8],
     after: &'a [u8],
@@ -459,14 +456,38 @@ fn prepare_or_edit(
     target: &str,
     mode: Mode,
     edit: Option<Edit<'_>>,
-    mut provider: impl FnMut(&Dependency, &Context<'_>) -> Result<Prepared, String>,
+    provider: impl FnMut(&Dependency, &Context<'_>) -> Result<Prepared, String>,
 ) -> Result<Outcome, String> {
+    let Some(plan) = stage_project(project, manifest, target, mode, edit, provider)? else {
+        return Ok(Outcome::default());
+    };
+    let native_plan = if mode.sync_native {
+        let proposed = edit.map(|edit| std::str::from_utf8(edit.after).expect("parsed manifest UTF-8"));
+        Some(carrot_pkg::resolve::plan_sync(
+            project,
+            proposed,
+            carrot_pkg::resolve::Mode { locked: mode.locked, offline: mode.offline, quiet: false },
+        )?)
+    } else {
+        None
+    };
+    prepare_txn::publish(vec![plan], native_plan)
+}
+
+fn stage_project(
+    project: &Path,
+    manifest: &carrot_query::package::Manifest,
+    target: &str,
+    mode: Mode,
+    edit: Option<Edit<'_>>,
+    mut provider: impl FnMut(&Dependency, &Context<'_>) -> Result<Prepared, String>,
+) -> Result<Option<ProjectPlan>, String> {
     if let Some(dep) = manifest.foreign.iter().find(|dep| !dep.kind.supports_target(target)) {
         return Err(unsupported(&project.join("carrot.toml"), dep, target));
     }
     let declarations: Vec<&Dependency> = manifest.foreign.iter().collect();
     if declarations.is_empty() && edit.is_none() {
-        return Ok(Outcome::default());
+        return Ok(None);
     }
     if !component(target) || declarations.len() > 256 {
         return Err("invalid target or too many foreign dependencies (limit: 256)".into());
@@ -474,7 +495,7 @@ fn prepare_or_edit(
     let project = fs::canonicalize(project).map_err(|e| format!("opening {}: {e}", project.display()))?;
     let path = project.join("carrot.toml");
     let cache = cache_dir(&project, Path::new(CACHE))?;
-    let _guard = preparation_guard(&cache)?;
+    let guard = preparation_guard(&cache)?;
     let target_cache = cache_dir(&cache, Path::new(target))?;
     let disk_manifest = read_bounded(&path, MANIFEST_LIMIT)?;
     if let Some(edit) = &edit
@@ -491,12 +512,12 @@ fn prepare_or_edit(
         return Err("foreign dependency declarations changed during preparation; retry the command".into());
     }
     let lock_path = project.join(LOCK);
-    let previous_lock_exists = lock_path.exists();
-    let previous_bytes = read_lock_if_present(&lock_path)?;
+    let previous = read_optional(&lock_path, LOCK_LIMIT)?;
+    let previous_bytes = previous.as_deref().unwrap_or_default();
     let before = if previous_bytes.is_empty() {
         Lock::new()
     } else {
-        read_lock(&previous_bytes).map_err(|e| format!("{}: {e}", lock_path.display()))?
+        read_lock(previous_bytes).map_err(|e| format!("{}: {e}", lock_path.display()))?
     };
     let mut lock = before.clone();
     let mut configured = BTreeMap::new();
@@ -505,10 +526,12 @@ fn prepare_or_edit(
     }
     lock.retain(|key, pin| configured.get(&(key.kind, key.alias.as_str())) == Some(&pin.config));
     if mode.locked && before != lock {
-        return Err(format!(
-            "{} is out of sync with carrot.toml; prepare bindings without --locked",
-            lock_path.display()
-        ));
+        let remedy = if mode.immutable {
+            "ask the dependency maintainer to refresh and commit its foreign pins"
+        } else {
+            "prepare bindings without --locked"
+        };
+        return Err(format!("{} is out of sync with carrot.toml; {remedy}", lock_path.display()));
     }
 
     let mut requested = Vec::new();
@@ -609,7 +632,7 @@ fn prepare_or_edit(
         lock.insert(key, Pin { config: config.clone(), artifacts: prepared.artifacts });
     }
 
-    let lock_bytes = if mode.locked { previous_bytes.clone() } else { lock_text(&lock).into_bytes() };
+    let lock_bytes = if mode.locked { previous_bytes.to_vec() } else { lock_text(&lock).into_bytes() };
     if lock_bytes.len() > LOCK_LIMIT {
         return Err(format!("{} exceeds the size limit", lock_path.display()));
     }
@@ -622,93 +645,73 @@ fn prepare_or_edit(
         .with("lock_sha256", lock_sha256.as_str())
         .with("modules", Json::Arr(modules))
         .to_text();
-    if index.len() > 2 * 1024 * 1024 {
+    if index.len() > INDEX_LIMIT {
         return Err("foreign dependency binding index exceeds the size limit".into());
     }
-    // The ordinary lock is the workspace-wide potential graph, not the current target's binding-cache view.
-    // Stage its recursive resolution only after foreign validation, but before writing either durable lock.
-    let native_plan = if mode.sync_native {
-        let proposed = edit.as_ref().map(|edit| std::str::from_utf8(edit.after).expect("parsed manifest UTF-8"));
-        Some(carrot_pkg::resolve::plan_sync(
-            &project,
-            proposed,
-            carrot_pkg::resolve::Mode { locked: mode.locked, offline: mode.offline, quiet: false },
-        )?)
-    } else {
-        None
+    let index_path = target_cache.join("index.json");
+    let refresh = Refresh {
+        cache,
+        targets: unchanged_targets(target, &before, &lock),
+        manifest_sha256,
+        previous_sha256: digest(previous_bytes),
+        current_sha256: lock_sha256,
     };
-    if read_bounded(&path, MANIFEST_LIMIT)? != disk_manifest || read_lock_if_present(&lock_path)? != previous_bytes {
-        return Err("carrot.toml or carrot.foreign.lock changed during preparation; retry the command".into());
-    }
-    if edit.is_some() {
-        // Manifest and lock are the project data; the cache index remains a rebuildable derivative. No project
-        // file is published until all provider validation and generated-source preparation has succeeded.
-        atomic_write(&path, manifest_bytes)?;
-    }
-    if !mode.locked
-        && let Err(why) = atomic_write(&lock_path, &lock_bytes)
-    {
-        if edit.is_some()
-            && let Err(restore) = atomic_write(&path, &disk_manifest)
-        {
-            return Err(format!("{why}; restoring carrot.toml also failed: {restore}"));
-        }
-        return Err(why);
-    }
-    if let Some(native_plan) = native_plan
-        && let Err(why) = native_plan.publish()
-    {
-        if edit.is_some()
-            && let Err(restore) = atomic_write(&path, &disk_manifest)
-        {
-            return Err(format!("{why}; restoring carrot.toml also failed: {restore}"));
-        }
-        if !mode.locked && previous_bytes != lock_bytes {
-            let restored = if previous_lock_exists {
-                atomic_write(&lock_path, &previous_bytes)
-            } else {
-                fs::remove_file(&lock_path).map_err(|why| why.to_string())
-            };
-            if let Err(restore) = restored {
-                return Err(format!("{why}; restoring {LOCK} also failed: {restore}"));
-            }
-        }
-        return Err(why);
-    }
-    atomic_write(&target_cache.join("index.json"), index.as_bytes())?;
-    if before != lock && !previous_bytes.is_empty() {
-        refresh_unchanged_indexes(
-            &cache,
-            target,
-            &before,
-            &lock,
-            &manifest_sha256,
-            &digest(&previous_bytes),
-            &lock_sha256,
-        );
-    }
     push_unique(&mut outcome.inputs, [carrot_query::package::source_path_text(&lock_path)]);
-    Ok(outcome)
+    // Publish the derivative index before the durable metadata, so a failed cache write never commits an edit.
+    // The old index is restored if a later metadata write fails.
+    Ok(Some(ProjectPlan {
+        _guard: guard,
+        files: [
+            Change {
+                before: read_optional(&index_path, INDEX_LIMIT)?,
+                path: index_path,
+                after: Some(index.into_bytes()),
+                bound: INDEX_LIMIT,
+            },
+            Change {
+                path,
+                before: Some(disk_manifest),
+                after: edit.map(|edit| edit.after.to_vec()),
+                bound: MANIFEST_LIMIT,
+            },
+            Change {
+                path: lock_path,
+                before: previous,
+                after: (!mode.locked).then_some(lock_bytes),
+                bound: LOCK_LIMIT,
+            },
+        ],
+        refresh,
+        outcome,
+    }))
+}
+
+fn unchanged_targets(current: &str, before: &Lock, after: &Lock) -> Vec<String> {
+    if before == after {
+        return Vec::new();
+    }
+    let targets: BTreeSet<&str> = before.keys().map(|key| key.target.as_str()).filter(|t| *t != current).collect();
+    targets
+        .into_iter()
+        .filter(|target| {
+            let old = before.iter().filter(|(key, _)| key.target == *target);
+            let new = after.iter().filter(|(key, _)| key.target == *target);
+            old.eq(new)
+        })
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Preparing a new target updates the single lockfile. A still-valid binding snapshot of an unrelated,
 /// unchanged target need not be re-generated just because the lockfile grew.
 fn refresh_unchanged_indexes(
     cache: &Path,
-    current: &str,
-    before: &Lock,
-    after: &Lock,
+    targets: &[String],
     manifest_digest: &str,
     previous_digest: &str,
     new_digest: &str,
 ) {
-    let targets: BTreeSet<&str> = before.keys().map(|key| key.target.as_str()).filter(|t| *t != current).collect();
     for target in targets {
-        let old = before.iter().filter(|(key, _)| key.target == target);
-        let new = after.iter().filter(|(key, _)| key.target == target);
-        if !old.eq(new) {
-            continue;
-        }
         let dir = cache.join(target);
         if !fs::symlink_metadata(&dir).is_ok_and(|metadata| metadata.is_dir()) {
             continue;

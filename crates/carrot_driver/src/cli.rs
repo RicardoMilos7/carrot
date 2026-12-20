@@ -647,7 +647,7 @@ fn build() -> Command {
                     flag("intel", "With --emit asm: the Intel x86 dialect"),
                     flag("att", "With --emit asm: the AT&T x86 dialect (the default on x86)"),
                     option("emit-ir", "file.ll", "Write the generated LLVM IR to this file"),
-                    option("emit-deps", "file", "Write the files the build read besides the sources (`embed`)"),
+                    option("emit-deps", "file", "Write build input paths (embeds, foreign artifacts, and more)"),
                     Arg::new("timings")
                         .long("timings")
                         .value_name("json|chrome-trace")

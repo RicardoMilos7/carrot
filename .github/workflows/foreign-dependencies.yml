@@ -169,7 +169,7 @@ jobs:
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 5 "https://github.com/JetBrains/kotlin/releases/download/v2.2.21/$kotlin" -o "$kotlin"
           python -c "import hashlib,sys; f=open(sys.argv[1],'rb'); sys.exit(hashlib.file_digest(f,'sha256').hexdigest() != 'a623871f1cd9c938946948b70ef9170879f0758043885bbd30c32f024e511714')" "$kotlin"
-          unzip -q "$kotlin"
+          python -m zipfile -e "$kotlin" .
           if [ "$RUNNER_OS" = Windows ]; then
             echo "CARROT_KOTLINC=$RUNNER_TEMP/kotlinc/bin/kotlinc.bat" >> "$GITHUB_ENV"
           else

@@ -385,7 +385,8 @@ export async function prepare(request, out) {
   }
   const origin = definitions.get(dts) ?? null;
   const entryPath = !browser ? join(dest, "modules", "node_modules", name, entry) : null;
-  const generated = carrotBindings(bindings, {alias, browser, adapter, node: process.execPath, entryPath});
+  const expressFacade = !browser && name === "express" && sub === "." && semver(source.manifest.version)?.core[0] === 5;
+  const generated = carrotBindings(bindings, {alias, browser, adapter, node: process.execPath, entryPath, expressFacade});
   const inputs = lock.map(x => join(cache, x.sha256 + ".tgz"));
   inputs.push(...definitions.values());
   return {source: generated, artifacts: lock, origin, inputs, browser: browserAdapter,
