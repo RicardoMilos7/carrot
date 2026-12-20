@@ -1,0 +1,628 @@
+// Unified and inline (word-level) diff rendering with optional ANSI color (issue #585; spec/diff.md, DF4-DF5).
+
+use text.{diff_line_ops, intern_pair, split_lines_keep_ends, split_words}
+
+use algo.diff
+use types.{Algorithm, DiffOp, InlineSpan, Tag}
+
+priv fn esc_prefix(): String {
+    let mut s = String.new()
+    s.push((27 as u32).to_char().unwrap())
+    s
+}
+
+priv fn ansi_wrap(code: str, text: str): String {
+    let e = esc_prefix()
+    "{e}[{code}m{text}{e}[0m"
+}
+
+/// Options controlling unified diff formatting.
+///
+/// ```carrot
+/// use diff.{Algorithm, UnifiedOptions, unified_diff_with}
+///
+/// fn main() {
+///     let opts = UnifiedOptions.new("a/f.txt", "b/f.txt").with_context(1).with_algorithm(Algorithm.Patience)
+///     let out = unified_diff_with("1\n2\n3\n", "1\nX\n3\n", &opts)
+///     assert(out.contains("--- a/f.txt"))
+/// }
+/// ```
+struct UnifiedOptions : Clone, Eq, Debug {
+    /// Diff algorithm to use.
+    algorithm: Algorithm,
+    /// Number of unchanged context lines around each hunk.
+    context: usize,
+    /// Path label placed on the `---` header line.
+    from_file: String,
+    /// Path label placed on the `+++` header line.
+    to_file: String,
+    /// Whether to wrap headers, hunk headers, and changed lines in ANSI color codes.
+    color: bool,
+}
+
+UnifiedOptions {
+    /// Returns default options: Myers algorithm, 3 lines of context, headers `a` and `b`, and no color.
+    ///
+    /// ```carrot
+    /// use diff.{Algorithm, UnifiedOptions}
+    ///
+    /// fn main() {
+    ///     let opts = UnifiedOptions.default()
+    ///     assert_eq(opts.algorithm, Algorithm.Myers)
+    ///     assert_eq(opts.context, 3)
+    ///     assert(!opts.color)
+    /// }
+    /// ```
+    fn default(): UnifiedOptions {
+        UnifiedOptions {
+            algorithm: Algorithm.Myers,
+            context: 3,
+            from_file: "a".to_string(),
+            to_file: "b".to_string(),
+            color: false,
+        }
+    }
+
+    /// Creates options with custom `from_file` and `to_file` labels and default settings otherwise.
+    ///
+    /// ```carrot
+    /// use diff.UnifiedOptions
+    ///
+    /// fn main() {
+    ///     let opts = UnifiedOptions.new("old.txt", "new.txt")
+    ///     assert_eq(opts.from_file.as_str(), "old.txt")
+    ///     assert_eq(opts.to_file.as_str(), "new.txt")
+    /// }
+    /// ```
+    fn new(from_file: str, to_file: str): UnifiedOptions {
+        UnifiedOptions {
+            algorithm: Algorithm.Myers,
+            context: 3,
+            from_file: from_file.to_string(),
+            to_file: to_file.to_string(),
+            color: false,
+        }
+    }
+
+    /// Returns a copy configured to use `algorithm`.
+    ///
+    /// ```carrot
+    /// use diff.{Algorithm, UnifiedOptions}
+    ///
+    /// fn main() {
+    ///     let opts = UnifiedOptions.default().with_algorithm(Algorithm.Histogram)
+    ///     assert_eq(opts.algorithm, Algorithm.Histogram)
+    /// }
+    /// ```
+    fn with_algorithm(self, algorithm: Algorithm): UnifiedOptions {
+        UnifiedOptions { algorithm, ..self }
+    }
+
+    /// Returns a copy configured with `context` unchanged lines around each hunk.
+    ///
+    /// ```carrot
+    /// use diff.UnifiedOptions
+    ///
+    /// fn main() {
+    ///     let opts = UnifiedOptions.default().with_context(5)
+    ///     assert_eq(opts.context, 5)
+    /// }
+    /// ```
+    fn with_context(self, context: usize): UnifiedOptions {
+        UnifiedOptions { context, ..self }
+    }
+
+    /// Returns a copy configured to enable or disable ANSI color output.
+    ///
+    /// ```carrot
+    /// use diff.UnifiedOptions
+    ///
+    /// fn main() {
+    ///     let opts = UnifiedOptions.default().with_color(true)
+    ///     assert(opts.color)
+    /// }
+    /// ```
+    fn with_color(self, color: bool): UnifiedOptions {
+        UnifiedOptions { color, ..self }
+    }
+}
+
+/// Options controlling inline (word-level) diff rendering.
+///
+/// ```carrot
+/// use diff.{Algorithm, InlineOptions, inline_diff_with}
+///
+/// fn main() {
+///     let opts = InlineOptions.default().with_algorithm(Algorithm.Myers).with_color(false)
+///     let out = inline_diff_with("hello world\n", "hello carrot\n", &opts)
+///     assert(out.contains("[-world-]"))
+///     assert(out.contains("{{+carrot+}}"))
+/// }
+/// ```
+struct InlineOptions : Clone, Eq, Debug {
+    /// Diff algorithm to use for both line and word alignment.
+    algorithm: Algorithm,
+    /// Number of unchanged context lines around each changed group.
+    context: usize,
+    /// Whether to highlight changes with ANSI color codes instead of `[-...-]` / `{+...+}` markers.
+    color: bool,
+}
+
+InlineOptions {
+    /// Returns default options: Myers algorithm, 3 lines of context, and plain text markers (no color).
+    ///
+    /// ```carrot
+    /// use diff.{Algorithm, InlineOptions}
+    ///
+    /// fn main() {
+    ///     let opts = InlineOptions.default()
+    ///     assert_eq(opts.algorithm, Algorithm.Myers)
+    ///     assert_eq(opts.context, 3)
+    ///     assert(!opts.color)
+    /// }
+    /// ```
+    fn default(): InlineOptions {
+        InlineOptions { algorithm: Algorithm.Myers, context: 3, color: false }
+    }
+
+    /// Returns a copy configured to use `algorithm`.
+    ///
+    /// ```carrot
+    /// use diff.{Algorithm, InlineOptions}
+    ///
+    /// fn main() {
+    ///     let opts = InlineOptions.default().with_algorithm(Algorithm.Patience)
+    ///     assert_eq(opts.algorithm, Algorithm.Patience)
+    /// }
+    /// ```
+    fn with_algorithm(self, algorithm: Algorithm): InlineOptions {
+        InlineOptions { algorithm, ..self }
+    }
+
+    /// Returns a copy configured with `context` unchanged lines around each changed group.
+    ///
+    /// ```carrot
+    /// use diff.InlineOptions
+    ///
+    /// fn main() {
+    ///     let opts = InlineOptions.default().with_context(1)
+    ///     assert_eq(opts.context, 1)
+    /// }
+    /// ```
+    fn with_context(self, context: usize): InlineOptions {
+        InlineOptions { context, ..self }
+    }
+
+    /// Returns a copy configured to enable or disable ANSI color output.
+    ///
+    /// ```carrot
+    /// use diff.InlineOptions
+    ///
+    /// fn main() {
+    ///     let opts = InlineOptions.default().with_color(true)
+    ///     assert(opts.color)
+    /// }
+    /// ```
+    fn with_color(self, color: bool): InlineOptions {
+        InlineOptions { color, ..self }
+    }
+}
+
+priv struct FlatLine {
+    tag: Tag,
+    old_idx: usize,
+    new_idx: usize,
+}
+
+priv fn flatten_ops(ops: &List<DiffOp>): List<FlatLine> {
+    let mut flat = List<FlatLine>.new()
+    let mut oi: usize = 0
+    let mut ni: usize = 0
+    for op in ops.iter() {
+        match op {
+            DiffOp.Equal { old_start: _, new_start: _, len } => {
+                let mut k: usize = 0
+                while k < len {
+                    flat.push(FlatLine { tag: Tag.Equal, old_idx: oi, new_idx: ni })
+                    oi = oi + 1
+                    ni = ni + 1
+                    k = k + 1
+                }
+            }
+            DiffOp.Delete { old_start: _, len } => {
+                let mut k: usize = 0
+                while k < len {
+                    flat.push(FlatLine { tag: Tag.Delete, old_idx: oi, new_idx: ni })
+                    oi = oi + 1
+                    k = k + 1
+                }
+            }
+            DiffOp.Insert { new_start: _, len } => {
+                let mut k: usize = 0
+                while k < len {
+                    flat.push(FlatLine { tag: Tag.Insert, old_idx: oi, new_idx: ni })
+                    ni = ni + 1
+                    k = k + 1
+                }
+            }
+        }
+    }
+    flat
+}
+
+/// Groups changed flat-line indices into `(start, end)` hunk ranges with `context` lines around each group.
+priv fn group_hunks(flat: &List<FlatLine>, context: usize): List<(usize, usize)> {
+    let mut changed = List<usize>.new()
+    let mut i: usize = 0
+    while i < flat.len() {
+        if flat[i].tag != Tag.Equal {
+            changed.push(i)
+        }
+        i = i + 1
+    }
+    let mut groups = List<(usize, usize)>.new()
+    let mut n: usize = 0
+    while n < changed.len() {
+        let first = changed[n]
+        let mut last = first
+        n = n + 1
+        while n < changed.len() && changed[n] - last <= 2 * context + 1 {
+            last = changed[n]
+            n = n + 1
+        }
+        let start = if first > context { first - context } else { 0 }
+        let mut end = last + context + 1
+        if end > flat.len() {
+            end = flat.len()
+        }
+        groups.push((start, end))
+    }
+    groups
+}
+
+priv fn push_unified_line(out: &mut String, sign: str, line: str, color_code: str, color: bool) {
+    let body = match line.strip_suffix("\n") {
+        Option.Some(t) => t,
+        Option.None => line,
+    }
+    let raw = format("{}{}", sign, body)
+    if color && color_code.len() > 0 {
+        out.push_str(ansi_wrap(color_code, raw.as_str()).as_str())
+    } else {
+        out.push_str(raw.as_str())
+    }
+    out.push('\n')
+    if !line.ends_with("\n") {
+        out.push_str("\\ No newline at end of file\n")
+    }
+}
+
+/// Renders a unified diff between `old` and `new` with default options (Myers, 3 lines of context, no color).
+///
+/// Returns an empty string when `old == new`.
+///
+/// ```carrot
+/// use diff.unified_diff
+///
+/// fn main() {
+///     assert_eq(unified_diff("same\n", "same\n").as_str(), "")
+///     let out = unified_diff("a\nb\n", "a\nc\n")
+///     assert(out.contains("@@ -1,2 +1,2 @@"))
+///     assert(out.contains("-b\n"))
+///     assert(out.contains("+c\n"))
+/// }
+/// ```
+fn unified_diff(old: str, new: str): String {
+    let opts = UnifiedOptions.default()
+    unified_diff_with(old, new, &opts)
+}
+
+/// Renders a unified diff between `old` and `new` according to `opts`.
+///
+/// Returns an empty string when `old == new`.
+///
+/// ```carrot
+/// use diff.{UnifiedOptions, unified_diff_with}
+///
+/// fn main() {
+///     let opts = UnifiedOptions.new("a/hello.txt", "b/hello.txt").with_context(1)
+///     let out = unified_diff_with("1\n2\n3\n4\n", "1\ntwo\n3\n4\n", &opts)
+///     assert(out.contains("--- a/hello.txt\n"))
+///     assert(out.contains("+++ b/hello.txt\n"))
+///     assert(out.contains("@@ -1,3 +1,3 @@\n"))
+/// }
+/// ```
+fn unified_diff_with(old: str, new: str, opts: &UnifiedOptions): String {
+    if old == new {
+        return String.new()
+    }
+    let old_lines = split_lines_keep_ends(old)
+    let new_lines = split_lines_keep_ends(new)
+    let ops = diff_line_ops(old, new, opts.algorithm)
+    let flat = flatten_ops(&ops)
+    let groups = group_hunks(&flat, opts.context)
+
+    let mut out = String.new()
+    let from_hdr = format("--- {}", opts.from_file)
+    let to_hdr = format("+++ {}", opts.to_file)
+    if opts.color {
+        out.push_str(ansi_wrap("1", from_hdr.as_str()).as_str())
+        out.push('\n')
+        out.push_str(ansi_wrap("1", to_hdr.as_str()).as_str())
+        out.push('\n')
+    } else {
+        out.push_str(from_hdr.as_str())
+        out.push('\n')
+        out.push_str(to_hdr.as_str())
+        out.push('\n')
+    }
+
+    for grp in groups.iter() {
+        let start = grp.0
+        let end = grp.1
+        let mut old_count: usize = 0
+        let mut new_count: usize = 0
+        let mut body = String.new()
+        let mut idx = start
+        while idx < end {
+            let entry = &flat[idx]
+            match entry.tag {
+                Tag.Equal => {
+                    old_count = old_count + 1
+                    new_count = new_count + 1
+                    push_unified_line(&mut body, " ", old_lines[entry.old_idx].as_str(), "", false)
+                }
+                Tag.Delete => {
+                    old_count = old_count + 1
+                    push_unified_line(&mut body, "-", old_lines[entry.old_idx].as_str(), "31", opts.color)
+                }
+                Tag.Insert => {
+                    new_count = new_count + 1
+                    push_unified_line(&mut body, "+", new_lines[entry.new_idx].as_str(), "32", opts.color)
+                }
+            }
+            idx = idx + 1
+        }
+        let mut old_start = flat[start].old_idx + 1
+        let mut new_start = flat[start].new_idx + 1
+        if old_count == 0 {
+            old_start = old_start - 1
+        }
+        if new_count == 0 {
+            new_start = new_start - 1
+        }
+        let hdr = format("@@ -{},{} +{},{} @@", old_start, old_count, new_start, new_count)
+        if opts.color {
+            out.push_str(ansi_wrap("36", hdr.as_str()).as_str())
+        } else {
+            out.push_str(hdr.as_str())
+        }
+        out.push('\n')
+        out.push_str(body.as_str())
+    }
+    out
+}
+
+/// Computes merged word-level `InlineSpan`s between `old` and `new` using `algorithm`.
+///
+/// Concatenating all `Equal` and `Delete` spans reproduces `old`; concatenating all `Equal` and `Insert` spans
+/// reproduces `new`.
+///
+/// ```carrot
+/// use diff.{Algorithm, Tag, inline_spans}
+///
+/// fn main() {
+///     let spans = inline_spans("fast brown fox", "fast red fox", Algorithm.Myers)
+///     assert_eq(spans[0].tag, Tag.Equal)
+///     assert_eq(spans[0].text.as_str(), "fast ")
+///     assert_eq(spans[1].tag, Tag.Delete)
+///     assert_eq(spans[1].text.as_str(), "brown")
+///     assert_eq(spans[2].tag, Tag.Insert)
+///     assert_eq(spans[2].text.as_str(), "red")
+/// }
+/// ```
+fn inline_spans(old: str, new: str, algorithm: Algorithm): List<InlineSpan> {
+    let old_words = split_words(old)
+    let new_words = split_words(new)
+    let (old_ids, new_ids) = intern_pair(&old_words, &new_words)
+    let ops = diff(old_ids.as_slice(), new_ids.as_slice(), algorithm)
+    let mut spans = List<InlineSpan>.new()
+    for op in ops.iter() {
+        match op {
+            DiffOp.Equal { old_start, new_start: _, len } => {
+                let mut text = String.new()
+                let mut i: usize = 0
+                while i < len {
+                    text.push_str(old_words[old_start + i].as_str())
+                    i = i + 1
+                }
+                spans.push(InlineSpan { tag: Tag.Equal, text })
+            }
+            DiffOp.Delete { old_start, len } => {
+                let mut text = String.new()
+                let mut i: usize = 0
+                while i < len {
+                    text.push_str(old_words[old_start + i].as_str())
+                    i = i + 1
+                }
+                spans.push(InlineSpan { tag: Tag.Delete, text })
+            }
+            DiffOp.Insert { new_start, len } => {
+                let mut text = String.new()
+                let mut i: usize = 0
+                while i < len {
+                    text.push_str(new_words[new_start + i].as_str())
+                    i = i + 1
+                }
+                spans.push(InlineSpan { tag: Tag.Insert, text })
+            }
+        }
+    }
+    spans
+}
+
+priv fn strip_lf(s: str): str {
+    match s.strip_suffix("\n") {
+        Option.Some(t) => t,
+        Option.None => s,
+    }
+}
+
+priv fn render_inline_pair(old_line: str, new_line: str, algorithm: Algorithm, color: bool): (String, String) {
+    let old_body = strip_lf(old_line)
+    let new_body = strip_lf(new_line)
+    let spans = inline_spans(old_body, new_body, algorithm)
+    let mut del_out = if color { ansi_wrap("31", "- ") } else { "- ".to_string() }
+    let mut ins_out = if color { ansi_wrap("32", "+ ") } else { "+ ".to_string() }
+    for span in spans.iter() {
+        match span.tag {
+            Tag.Equal => {
+                if color {
+                    del_out.push_str(ansi_wrap("31", span.text.as_str()).as_str())
+                    ins_out.push_str(ansi_wrap("32", span.text.as_str()).as_str())
+                } else {
+                    del_out.push_str(span.text.as_str())
+                    ins_out.push_str(span.text.as_str())
+                }
+            }
+            Tag.Delete => {
+                if color {
+                    del_out.push_str(ansi_wrap("1;31;7", span.text.as_str()).as_str())
+                } else {
+                    del_out.push_str("[-")
+                    del_out.push_str(span.text.as_str())
+                    del_out.push_str("-]")
+                }
+            }
+            Tag.Insert => {
+                if color {
+                    ins_out.push_str(ansi_wrap("1;32;7", span.text.as_str()).as_str())
+                } else {
+                    ins_out.push_str("{{+")
+                    ins_out.push_str(span.text.as_str())
+                    ins_out.push_str("+}}")
+                }
+            }
+        }
+    }
+    del_out.push('\n')
+    ins_out.push('\n')
+    (del_out, ins_out)
+}
+
+/// Renders an inline word-level diff between `old` and `new` with default options (Myers, 3 context lines, plain
+/// `[-...-]` / `{{+...+}}` markers).
+///
+/// Returns an empty string when `old == new`.
+///
+/// ```carrot
+/// use diff.inline_diff
+///
+/// fn main() {
+///     let out = inline_diff("let x = 1\n", "let x = 2\n")
+///     assert(out.contains("[-1-]"))
+///     assert(out.contains("{{+2+}}"))
+/// }
+/// ```
+fn inline_diff(old: str, new: str): String {
+    let opts = InlineOptions.default()
+    inline_diff_with(old, new, &opts)
+}
+
+/// Renders an inline word-level diff between `old` and `new` according to `opts`.
+///
+/// Returns an empty string when `old == new`.
+///
+/// ```carrot
+/// use diff.{InlineOptions, inline_diff_with}
+///
+/// fn main() {
+///     let opts = InlineOptions.default().with_color(true)
+///     let out = inline_diff_with("alpha beta\n", "alpha gamma\n", &opts)
+///     assert(out.contains("[1;31;7mbeta"))
+///     assert(out.contains("[1;32;7mgamma"))
+/// }
+/// ```
+fn inline_diff_with(old: str, new: str, opts: &InlineOptions): String {
+    if old == new {
+        return String.new()
+    }
+    let old_lines = split_lines_keep_ends(old)
+    let new_lines = split_lines_keep_ends(new)
+    let ops = diff_line_ops(old, new, opts.algorithm)
+    let flat = flatten_ops(&ops)
+    let groups = group_hunks(&flat, opts.context)
+
+    let mut out = String.new()
+    let mut g_idx: usize = 0
+    while g_idx < groups.len() {
+        if g_idx > 0 {
+            out.push_str("...\n")
+        }
+        let start = groups[g_idx].0
+        let end = groups[g_idx].1
+        let mut i = start
+        while i < end {
+            match flat[i].tag {
+                Tag.Equal => {
+                    let body = strip_lf(old_lines[flat[i].old_idx].as_str())
+                    out.push_str("  ")
+                    out.push_str(body)
+                    out.push('\n')
+                    i = i + 1
+                }
+                _ => {
+                    // Collect a contiguous run of deletes followed by inserts so matching pairs get word-level markup.
+                    let mut dels = List<usize>.new()
+                    let mut inss = List<usize>.new()
+                    while i < end && flat[i].tag == Tag.Delete {
+                        dels.push(flat[i].old_idx)
+                        i = i + 1
+                    }
+                    while i < end && flat[i].tag == Tag.Insert {
+                        inss.push(flat[i].new_idx)
+                        i = i + 1
+                    }
+                    let paired = if dels.len() < inss.len() { dels.len() } else { inss.len() }
+                    let mut p: usize = 0
+                    while p < paired {
+                        let (d_str, i_str) = render_inline_pair(
+                            old_lines[dels[p]].as_str(),
+                            new_lines[inss[p]].as_str(),
+                            opts.algorithm,
+                            opts.color,
+                        )
+                        out.push_str(d_str.as_str())
+                        out.push_str(i_str.as_str())
+                        p = p + 1
+                    }
+                    while p < dels.len() {
+                        let body = strip_lf(old_lines[dels[p]].as_str())
+                        let raw = format("- {}", body)
+                        if opts.color {
+                            out.push_str(ansi_wrap("31", raw.as_str()).as_str())
+                        } else {
+                            out.push_str(raw.as_str())
+                        }
+                        out.push('\n')
+                        p = p + 1
+                    }
+                    let mut q = paired
+                    while q < inss.len() {
+                        let body = strip_lf(new_lines[inss[q]].as_str())
+                        let raw = format("+ {}", body)
+                        if opts.color {
+                            out.push_str(ansi_wrap("32", raw.as_str()).as_str())
+                        } else {
+                            out.push_str(raw.as_str())
+                        }
+                        out.push('\n')
+                        q = q + 1
+                    }
+                }
+            }
+        }
+        g_idx = g_idx + 1
+    }
+    out
+}

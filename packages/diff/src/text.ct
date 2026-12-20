@@ -1,0 +1,279 @@
+// Text-level helpers for line, word, and character diffs (issue #585; spec/diff.md, DF3).
+
+use algo.{diff, ops_to_changes}
+use types.{Algorithm, Change, DiffOp}
+
+/// Splits `text` into lines while keeping each line's trailing `\n` (if present).
+///
+/// An empty string returns an empty list. A final line without `\n` is preserved without adding one, so unified diffs
+/// detect missing trailing newlines accurately.
+///
+/// ```carrot
+/// use diff.split_lines_keep_ends
+///
+/// fn main() {
+///     let lines = split_lines_keep_ends("a\nb")
+///     assert_eq(lines.len(), 2)
+///     assert_eq(lines[0].as_str(), "a\n")
+///     assert_eq(lines[1].as_str(), "b")
+/// }
+/// ```
+fn split_lines_keep_ends(text: str): List<String> {
+    let mut lines = List<String>.new()
+    if text.len() == 0 {
+        return lines
+    }
+    let bytes = text.as_bytes()
+    let mut start: usize = 0
+    let mut i: usize = 0
+    while i < bytes.len() {
+        if bytes[i] == 10 {
+            lines.push(text.get(start, i + 1).unwrap().to_string())
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if start < bytes.len() {
+        lines.push(text.get(start, bytes.len()).unwrap().to_string())
+    }
+    lines
+}
+
+/// Splits `text` into lines with trailing `\n` and `\r\n` removed.
+///
+/// ```carrot
+/// use diff.split_lines
+///
+/// fn main() {
+///     let lines = split_lines("one\r\ntwo\n")
+///     assert_eq(lines.len(), 2)
+///     assert_eq(lines[0].as_str(), "one")
+///     assert_eq(lines[1].as_str(), "two")
+/// }
+/// ```
+fn split_lines(text: str): List<String> {
+    let raw = split_lines_keep_ends(text)
+    let mut out = List<String>.new()
+    for line in raw.iter() {
+        let mut s = line.as_str()
+        match s.strip_suffix("\n") {
+            Option.Some(t) => s = t,
+            Option.None => {}
+        }
+        match s.strip_suffix("\r") {
+            Option.Some(t) => s = t,
+            Option.None => {}
+        }
+        out.push(s.to_string())
+    }
+    out
+}
+
+priv fn is_word_char(c: char): bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+priv fn is_ws_char(c: char): bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+/// Splits `text` into lossless word-level tokens: alphanumeric/underscore runs, whitespace runs, and single
+/// punctuation characters.
+///
+/// Concatenating the returned tokens reproduces `text` verbatim.
+///
+/// ```carrot
+/// use diff.split_words
+///
+/// fn main() {
+///     let tokens = split_words("hi, world!")
+///     assert_eq(tokens.len(), 5)
+///     assert_eq(tokens[0].as_str(), "hi")
+///     assert_eq(tokens[1].as_str(), ",")
+///     assert_eq(tokens[2].as_str(), " ")
+///     assert_eq(tokens[3].as_str(), "world")
+///     assert_eq(tokens[4].as_str(), "!")
+/// }
+/// ```
+fn split_words(text: str): List<String> {
+    let mut out = List<String>.new()
+    let chars = text.to_char_list()
+    let mut i: usize = 0
+    while i < chars.len() {
+        let c = chars[i]
+        if is_word_char(c) {
+            let mut tok = String.new()
+            while i < chars.len() && is_word_char(chars[i]) {
+                tok.push(chars[i])
+                i = i + 1
+            }
+            out.push(tok)
+        } else if is_ws_char(c) {
+            let mut tok = String.new()
+            while i < chars.len() && is_ws_char(chars[i]) {
+                tok.push(chars[i])
+                i = i + 1
+            }
+            out.push(tok)
+        } else {
+            let mut tok = String.new()
+            tok.push(c)
+            out.push(tok)
+            i = i + 1
+        }
+    }
+    out
+}
+
+/// Interns two string lists into compact integer IDs so line and word diffs compare integers instead of strings.
+priv fn intern_pair(old: &List<String>, new: &List<String>): (List<usize>, List<usize>) {
+    let mut table = Map<String, usize>.new()
+    let mut next_id: usize = 0
+    let mut old_ids = List<usize>.new()
+    for s in old.iter() {
+        let existing = table.get(&s).map(|id: &usize|: usize { *id })
+        match existing {
+            Option.Some(id) => old_ids.push(id),
+            Option.None => {
+                let id = next_id
+                next_id = next_id + 1
+                table.insert(s.clone(), id)
+                old_ids.push(id)
+            }
+        }
+    }
+    let mut new_ids = List<usize>.new()
+    for s in new.iter() {
+        let existing = table.get(&s).map(|id: &usize|: usize { *id })
+        match existing {
+            Option.Some(id) => new_ids.push(id),
+            Option.None => {
+                let id = next_id
+                next_id = next_id + 1
+                table.insert(s.clone(), id)
+                new_ids.push(id)
+            }
+        }
+    }
+    (old_ids, new_ids)
+}
+
+/// Computes index-based line `DiffOp`s between `old` and `new` using `algorithm`.
+///
+/// Indices refer to `split_lines_keep_ends(old)` and `split_lines_keep_ends(new)`.
+///
+/// ```carrot
+/// use diff.{Algorithm, DiffOp, diff_line_ops}
+///
+/// fn main() {
+///     let ops = diff_line_ops("a\nb\n", "a\nc\n", Algorithm.Myers)
+///     assert_eq(ops[0], DiffOp.Equal { old_start: 0, new_start: 0, len: 1 })
+/// }
+/// ```
+fn diff_line_ops(old: str, new: str, algorithm: Algorithm): List<DiffOp> {
+    let old_lines = split_lines_keep_ends(old)
+    let new_lines = split_lines_keep_ends(new)
+    let (old_ids, new_ids) = intern_pair(&old_lines, &new_lines)
+    diff(old_ids.as_slice(), new_ids.as_slice(), algorithm)
+}
+
+/// Diffs `old` and `new` line by line using Myers diff (preserving trailing `\n` on each line).
+///
+/// ```carrot
+/// use diff.{Change, diff_lines}
+///
+/// fn main() {
+///     let items = diff_lines("a\nb\n", "a\nc\n")
+///     assert_eq(items.len(), 3)
+///     assert_eq(items[0], Change.Equal("a\n".to_string()))
+/// }
+/// ```
+fn diff_lines(old: str, new: str): List<Change<String>> {
+    diff_lines_with(old, new, Algorithm.Myers)
+}
+
+/// Diffs `old` and `new` line by line using `algorithm`.
+///
+/// ```carrot
+/// use diff.{Algorithm, Change, diff_lines_with}
+///
+/// fn main() {
+///     let items = diff_lines_with("a\nb\n", "a\nc\n", Algorithm.Histogram)
+///     assert_eq(items[1], Change.Delete("b\n".to_string()))
+///     assert_eq(items[2], Change.Insert("c\n".to_string()))
+/// }
+/// ```
+fn diff_lines_with(old: str, new: str, algorithm: Algorithm): List<Change<String>> {
+    let old_lines = split_lines_keep_ends(old)
+    let new_lines = split_lines_keep_ends(new)
+    let (old_ids, new_ids) = intern_pair(&old_lines, &new_lines)
+    let ops = diff(old_ids.as_slice(), new_ids.as_slice(), algorithm)
+    ops_to_changes(old_lines.as_slice(), new_lines.as_slice(), &ops)
+}
+
+/// Diffs `old` and `new` word by word using Myers diff.
+///
+/// ```carrot
+/// use diff.{Change, diff_words}
+///
+/// fn main() {
+///     let items = diff_words("red fox", "blue fox")
+///     assert_eq(items[0], Change.Delete("red".to_string()))
+///     assert_eq(items[1], Change.Insert("blue".to_string()))
+/// }
+/// ```
+fn diff_words(old: str, new: str): List<Change<String>> {
+    diff_words_with(old, new, Algorithm.Myers)
+}
+
+/// Diffs `old` and `new` word by word using `algorithm`.
+///
+/// ```carrot
+/// use diff.{Algorithm, Change, diff_words_with}
+///
+/// fn main() {
+///     let items = diff_words_with("a b", "a c", Algorithm.Patience)
+///     assert_eq(items[0], Change.Equal("a".to_string()))
+/// }
+/// ```
+fn diff_words_with(old: str, new: str, algorithm: Algorithm): List<Change<String>> {
+    let old_words = split_words(old)
+    let new_words = split_words(new)
+    let (old_ids, new_ids) = intern_pair(&old_words, &new_words)
+    let ops = diff(old_ids.as_slice(), new_ids.as_slice(), algorithm)
+    ops_to_changes(old_words.as_slice(), new_words.as_slice(), &ops)
+}
+
+/// Diffs `old` and `new` character by character (Unicode scalar values) using Myers diff.
+///
+/// ```carrot
+/// use diff.{Change, diff_chars}
+///
+/// fn main() {
+///     let items = diff_chars("cat", "cut")
+///     assert_eq(items[0], Change.Equal('c'))
+///     assert_eq(items[1], Change.Delete('a'))
+///     assert_eq(items[2], Change.Insert('u'))
+///     assert_eq(items[3], Change.Equal('t'))
+/// }
+/// ```
+fn diff_chars(old: str, new: str): List<Change<char>> {
+    diff_chars_with(old, new, Algorithm.Myers)
+}
+
+/// Diffs `old` and `new` character by character (Unicode scalar values) using `algorithm`.
+///
+/// ```carrot
+/// use diff.{Algorithm, Change, diff_chars_with}
+///
+/// fn main() {
+///     let items = diff_chars_with("ab", "ac", Algorithm.Histogram)
+///     assert_eq(items[0], Change.Equal('a'))
+/// }
+/// ```
+fn diff_chars_with(old: str, new: str, algorithm: Algorithm): List<Change<char>> {
+    let old_chars = old.to_char_list()
+    let new_chars = new.to_char_list()
+    let ops = diff(old_chars.as_slice(), new_chars.as_slice(), algorithm)
+    ops_to_changes(old_chars.as_slice(), new_chars.as_slice(), &ops)
+}

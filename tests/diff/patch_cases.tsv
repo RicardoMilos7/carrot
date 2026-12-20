@@ -1,0 +1,21 @@
+# Unified patch fixtures: name\tmode\tinput_escaped\tpatch_escaped\texpected_escaped\texpected_meta
+# Escapes: \n (newline), \t (tab), \\ (backslash). mode: apply, apply_strict, fuzz, offset, reverse, err.
+# meta for apply/fuzz/offset/reverse: line:offset:fuzz (of hunk 0); for err: error variant name.
+exact_single	apply	alpha\nbeta\ngamma\n	--- a\n+++ b\n@@ -1,3 +1,3 @@\n alpha\n-beta\n+BETA\n gamma\n	alpha\nBETA\ngamma\n	1:0:0
+offset_plus_three	offset	p1\np2\np3\nalpha\nbeta\ngamma\n	--- a\n+++ b\n@@ -1,3 +1,3 @@\n alpha\n-beta\n+BETA\n gamma\n	p1\np2\np3\nalpha\nBETA\ngamma\n	4:3:0
+offset_minus_two	offset	alpha\nbeta\ngamma\ntail\n	--- a\n+++ b\n@@ -3,3 +3,3 @@\n alpha\n-beta\n+BETA\n gamma\n	alpha\nBETA\ngamma\ntail\n	1:-2:0
+fuzz_one_edges	fuzz	CHANGED_TOP\nbeta\nCHANGED_BOT\n	--- a\n+++ b\n@@ -1,3 +1,3 @@\n top\n-beta\n+BETA\n bot\n	CHANGED_TOP\nBETA\nCHANGED_BOT\n	1:0:1
+fuzz_two_edges	fuzz	X1\nX2\nmid\nY1\nY2\n	--- a\n+++ b\n@@ -1,5 +1,5 @@\n a1\n a2\n-mid\n+MID\n b1\n b2\n	X1\nX2\nMID\nY1\nY2\n	1:0:2
+fuzz_rejected_strict	err	CHANGED_TOP\nbeta\nCHANGED_BOT\n	--- a\n+++ b\n@@ -1,3 +1,3 @@\n top\n-beta\n+BETA\n bot\n	-	HunkFailed
+empty_to_text	apply		--- a\n+++ b\n@@ -0,0 +1,2 @@\n+first\n+second\n	first\nsecond\n	1:0:0
+text_to_empty	apply	first\nsecond\n	--- a\n+++ b\n@@ -1,2 +0,0 @@\n-first\n-second\n		1:0:0
+no_newline_keep	apply	one\ntwo	--- a\n+++ b\n@@ -1,2 +1,2 @@\n one\n-two\n\\ No newline at end of file\n+TWO\n\\ No newline at end of file\n	one\nTWO	1:0:0
+no_newline_add_nl	apply	one\ntwo	--- a\n+++ b\n@@ -1,2 +1,3 @@\n one\n-two\n\\ No newline at end of file\n+two\n+three\n	one\ntwo\nthree\n	1:0:0
+omitted_count_one	apply	old\n	--- a\n+++ b\n@@ -1 +1 @@\n-old\n+new\n	new\n	1:0:0
+timestamp_header	apply	a\nb\n	--- a/f.txt\t2026-01-01 00:00:00\n+++ b/f.txt\t2026-01-02 00:00:00\n@@ -1,2 +1,2 @@ fn demo\n a\n-b\n+B\n	a\nB\n	1:0:0
+reverse_basic	reverse	alpha\nBETA\ngamma\n	--- a\n+++ b\n@@ -1,3 +1,3 @@\n alpha\n-beta\n+BETA\n gamma\n	alpha\nbeta\ngamma\n	1:0:0
+err_no_hunks	err	hello\n	just prose\n	-	NoHunks
+err_missing_plus_hdr	err	a\n	--- a\n@@ -1,1 +1,1 @@\n-a\n+b\n	-	InvalidHeader
+err_bad_hunk_hdr	err	a\n	--- a\n+++ b\n@@ nope @@\n	-	InvalidHunkHeader
+err_count_mismatch	err	a\n	--- a\n+++ b\n@@ -1,2 +1,1 @@\n-a\n+b\n	-	HunkCountMismatch
+err_bad_line_prefix	err	a\n	--- a\n+++ b\n@@ -1,1 +1,1 @@\n?bad\n	-	InvalidPatchLine

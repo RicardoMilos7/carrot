@@ -1,0 +1,105 @@
+// Core types for sequence diffing and inline rendering (issue #585; spec/diff.md, DF1).
+
+/// The diff algorithm used to compare two sequences.
+///
+/// ```carrot
+/// use diff.{Algorithm, diff}
+///
+/// fn main() {
+///     let a = List.from([1, 2, 3])
+///     let b = List.from([1, 4, 3])
+///     let ops = diff(a.as_slice(), b.as_slice(), Algorithm.Myers)
+///     assert_eq(ops.len(), 4)
+/// }
+/// ```
+enum Algorithm : Copy, Clone, Eq, Debug {
+    /// Myers O((N+M)D) shortest edit script using linear-space divide and conquer.
+    Myers,
+    /// Patience diff: anchors on elements unique in both sequences via longest increasing subsequence.
+    Patience,
+    /// Histogram diff: anchors on the longest run starting with the lowest-frequency common element.
+    Histogram,
+}
+
+/// The kind of edit represented by a `DiffOp` or `InlineSpan`.
+///
+/// ```carrot
+/// use diff.Tag
+///
+/// fn main() {
+///     assert_eq(Tag.Equal, Tag.Equal)
+///     assert_ne(Tag.Delete, Tag.Insert)
+/// }
+/// ```
+enum Tag : Copy, Clone, Eq, Debug {
+    /// Elements present and equal in both sequences.
+    Equal,
+    /// Elements present only in the old sequence.
+    Delete,
+    /// Elements present only in the new sequence.
+    Insert,
+}
+
+/// An index-based edit operation returned by the sequence diff algorithms.
+///
+/// Applying every `DiffOp` in order transforms `old` into `new`: `Equal` copies `len` items starting at
+/// `old_start` (matching `new_start`), `Delete` skips `len` items from `old` starting at `old_start`, and `Insert`
+/// emits `len` items from `new` starting at `new_start`.
+///
+/// ```carrot
+/// use diff.{Algorithm, DiffOp, diff}
+///
+/// fn main() {
+///     let a = List.from([10, 20])
+///     let b = List.from([10, 30])
+///     let ops = diff(a.as_slice(), b.as_slice(), Algorithm.Patience)
+///     assert_eq(ops[0], DiffOp.Equal { old_start: 0, new_start: 0, len: 1 })
+/// }
+/// ```
+enum DiffOp : Copy, Clone, Eq, Debug {
+    /// A contiguous run of equal elements.
+    Equal { old_start: usize, new_start: usize, len: usize },
+    /// A contiguous run of deleted elements from the old sequence.
+    Delete { old_start: usize, len: usize },
+    /// A contiguous run of inserted elements from the new sequence.
+    Insert { new_start: usize, len: usize },
+}
+
+/// A single element tagged as equal, deleted, or inserted.
+///
+/// ```carrot
+/// use diff.{Change, diff_chars}
+///
+/// fn main() {
+///     let items = diff_chars("ab", "ac")
+///     assert_eq(items[0], Change.Equal('a'))
+///     assert_eq(items[1], Change.Delete('b'))
+///     assert_eq(items[2], Change.Insert('c'))
+/// }
+/// ```
+enum Change<T> : Clone, Eq, Debug {
+    /// An element kept unchanged from `old` to `new`.
+    Equal(T),
+    /// An element removed from `old`.
+    Delete(T),
+    /// An element added in `new`.
+    Insert(T),
+}
+
+/// A tagged span of text produced by word-level inline diffing.
+///
+/// ```carrot
+/// use diff.{Algorithm, Tag, inline_spans}
+///
+/// fn main() {
+///     let spans = inline_spans("hello world", "hello carrot", Algorithm.Myers)
+///     assert(spans.len() >= 3)
+///     assert_eq(spans[0].tag, Tag.Equal)
+/// }
+/// ```
+struct InlineSpan : Clone, Eq, Debug {
+    /// Whether this span is equal, deleted, or inserted.
+    tag: Tag,
+    /// The text belonging to this span.
+    text: String,
+}
