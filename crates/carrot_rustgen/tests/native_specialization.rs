@@ -130,3 +130,222 @@ fn rustc_checks_real_type_and_const_monomorphizations() {
     assert!(!rustc.status.success());
     assert!(String::from_utf8_lossy(&rustc.stderr).contains("cannot add `bool` to `bool`"));
 }
+
+#[test]
+fn selects_a_generic_handle_and_only_its_requested_methods() {
+    let temp = Temp::new();
+    let json = fixture(
+        &temp.0,
+        r#"
+        /// Stores an owned value.
+        pub struct Holder<T> { value: T }
+        impl<T: Copy> Holder<T> {
+            pub fn new(value: T) -> Self { Self { value } }
+            pub fn get(&self) -> T { self.value }
+            pub fn retain_else(self, use_current: bool, other: Holder<T>) -> Holder<T> {
+                if use_current { self } else { other }
+            }
+        }
+        impl Holder<i32> {
+            pub fn positive(&self) -> bool { self.value > 0 }
+        }
+        impl Holder<u32> {
+            pub fn even(&self) -> bool { self.value % 2 == 0 }
+        }
+        pub fn seed() -> Holder<i32> { Holder::new(8) }
+        "#,
+    );
+    let shim = generated(
+        &json,
+        &[
+            "type IntHolder = Holder::<i32> { new, get, retain_else, positive }",
+            "type UnsignedHolder = Holder::<u32> { new, get, even }",
+        ],
+    )
+    .unwrap();
+    assert!(shim.module.contains("struct IntHolder: C"));
+    assert!(shim.module.contains("fn fixture_int_holder_new(value: i32): CPtr<IntHolder>"));
+    assert!(shim.module.contains("fn fixture_unsigned_holder_get(this: CPtr<UnsignedHolder>): u32"));
+    assert!(shim.module.contains("fn fixture_seed(): CPtr<IntHolder>"));
+    assert!(!shim.module.contains("fixture_unsigned_holder_positive"));
+    assert_ok(compile(
+        &temp.0,
+        &shim,
+        r#"
+        let first = fixture_int_holder_new(30);
+        let second = fixture_seed();
+        let retained = fixture_int_holder_retain_else(first, 0, second);
+        assert_eq!(fixture_int_holder_get(retained), 8);
+        assert_eq!(fixture_int_holder_positive(retained), 1);
+        fixture_int_holder_free(retained);
+        let unsigned = fixture_unsigned_holder_new(42);
+        assert_eq!(fixture_unsigned_holder_get(unsigned), 42);
+        assert_eq!(fixture_unsigned_holder_even(unsigned), 1);
+        fixture_unsigned_holder_free(unsigned);
+    "#,
+    ));
+    assert_ok(Command::new(temp.0.join(format!("generated{}", std::env::consts::EXE_SUFFIX))).output().unwrap());
+    assert!(generated(&json, &["type Wrong = Holder::<u32> { positive }"]).err().unwrap().contains("no single"));
+}
+
+#[test]
+#[ignore = "run with the real Axum 0.8.6 package cached locally"]
+fn real_axum_router_is_an_owned_direct_handle() {
+    let temp = Temp::new();
+    let facade = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/foreign-social/axum/facade/Cargo.toml")
+        .canonicalize()
+        .unwrap();
+    let target = temp.0.join("target");
+    assert_ok(
+        cargo_tool(&temp.0, "cargo")
+            .args(["doc", "--offline", "--locked", "--no-deps", "--lib", "--package", "axum@0.8.6", "--manifest-path"])
+            .arg(facade)
+            .arg("--target-dir")
+            .arg(&target)
+            .env("RUSTC_BOOTSTRAP", "1")
+            .env("RUSTDOCFLAGS", "-Z unstable-options --output-format json")
+            .output()
+            .unwrap(),
+    );
+    let json = fs::read_to_string(target.join("doc/axum.json")).unwrap();
+    let shim = generated(&json, &["type AppRouter = Router::<()> { new, has_routes }"]).unwrap();
+    assert!(shim.module.contains("fn axum_app_router_new(): CPtr<AppRouter>"));
+    assert!(shim.module.contains("fn axum_app_router_has_routes(this: CPtr<AppRouter>): u8"));
+    fs::create_dir(temp.0.join("src")).unwrap();
+    fs::write(
+        temp.0.join("Cargo.toml"),
+        r#"
+        [package]
+        name = "axum_handle_test"
+        version = "0.1.0"
+        edition = "2024"
+        [dependencies]
+        axum = { version = "=0.8.6", default-features = false, features = ["http1", "json", "tokio"] }
+        "#,
+    )
+    .unwrap();
+    fs::write(
+        temp.0.join("src/main.rs"),
+        format!("{}\nfn main() {{ let app = axum_app_router_new(); assert_eq!(axum_app_router_has_routes(app), 0); axum_app_router_free(app); }}\n", shim.shim_source),
+    ).unwrap();
+    assert_ok(cargo_tool(&temp.0, "cargo").args(["run", "--offline", "--target-dir"]).arg(&target).output().unwrap());
+}
+
+#[test]
+fn rust_async_handles_poll_wake_cancel_and_report_failure_explicitly() {
+    use carrot_rustgen::{AsyncBinding, generate_registry};
+
+    let temp = Temp::new();
+    let json = fixture(
+        &temp.0,
+        r#"
+        use std::{future::poll_fn, sync::{Mutex, atomic::{AtomicBool, Ordering}}, task::{Poll, Waker}};
+        static READY: AtomicBool = AtomicBool::new(false);
+        static CANCELED: AtomicBool = AtomicBool::new(false);
+        static SAVED: Mutex<Option<Waker>> = Mutex::new(None);
+        struct PendingResource;
+        impl Drop for PendingResource {
+            fn drop(&mut self) { CANCELED.store(true, Ordering::Release); }
+        }
+        /// Wait until the test signal wakes this Rust future.
+        pub async fn wait<T: Send>(value: T) -> T {
+            poll_fn(|cx| {
+                if READY.load(Ordering::Acquire) {
+                    Poll::Ready(())
+                } else {
+                    *SAVED.lock().unwrap() = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+            }).await;
+            value
+        }
+        pub fn wake() {
+            READY.store(true, Ordering::Release);
+            SAVED.lock().unwrap().take().unwrap().wake();
+        }
+        pub async fn forever() {
+            let resource = PendingResource;
+            std::future::pending::<()>().await;
+            drop(resource);
+        }
+        pub fn released() -> bool { CANCELED.load(Ordering::Acquire) }
+        pub async fn optional(ok: bool) -> Option<i32> { ok.then_some(42) }
+        pub async fn fallible(value: String) -> Result<u64, &'static str> {
+            if value.is_empty() { Err("empty café\0") } else { Ok(value.len() as u64) }
+        }
+        pub async fn doomed() -> i32 { panic!("fixture panic") }
+        pub async fn borrowed(value: &i32) -> i32 { *value }
+        "#,
+    );
+    let parse = |text| AsyncBinding::parse(text).unwrap();
+    let options = Options { dependency_path: ".".into(), package: "fixture".into(), toolchain: "1.100.0".into() };
+    let shim = generate_registry(
+        &json,
+        &options,
+        &[],
+        &[
+            parse("count = wait::<u64>"),
+            parse("cancellation = forever"),
+            parse("maybe = optional"),
+            parse("checked = fallible"),
+            parse("panic_case = doomed"),
+        ],
+    )
+    .unwrap();
+    assert!(shim.module.contains("fn fixture_count_start(value: u64): CPtr<fixture_count_future>"));
+    assert!(shim.module.contains("fn fixture_count_poll(state: CPtr<fixture_count_future>, result: CPtr<u64>): i32"));
+    assert!(shim.module.contains("/// Wait until") || shim.module.contains("Wait until the test signal"));
+    assert!(shim.origins.iter().any(|(symbol, _)| symbol == "fixture_count_start"));
+    assert_ok(compile(
+        &temp.0,
+        &shim,
+        r#"
+        let task = fixture_count_start(42);
+        assert_eq!(fixture_count_is_ready(task), 1);
+        let mut result = 5;
+        assert_eq!(fixture_count_poll(task, &mut result), 0);
+        assert_eq!(result, 5);
+        assert_eq!(fixture_count_is_ready(task), 0);
+        assert_eq!(fixture_count_poll(task, &mut result), 0);
+        fixture_wake();
+        assert_eq!(fixture_count_is_ready(task), 1);
+        assert_eq!(fixture_count_poll(task, ::core::ptr::null_mut()), -2);
+        assert_eq!(fixture_count_poll(task, &mut result), 1);
+        assert_eq!(result, 42);
+        assert_eq!(fixture_count_poll(task, &mut result), -2);
+        assert_eq!(fixture_count_free(task), 1);
+
+        let pending = fixture_cancellation_start();
+        assert_eq!(fixture_cancellation_poll(pending), 0);
+        assert_eq!(fixture_released(), 0);
+        assert_eq!(fixture_cancellation_free(pending), 1);
+        assert_eq!(fixture_released(), 1);
+
+        let maybe = fixture_maybe_start(0);
+        let mut optional = 7;
+        assert_eq!(fixture_maybe_poll(maybe, &mut optional), 2);
+        assert_eq!(optional, 7);
+        assert_eq!(fixture_maybe_free(maybe), 1);
+
+        let checked = fixture_checked_start(b"".as_ptr(), 0);
+        let mut message = ::core::ptr::null_mut();
+        assert_eq!(fixture_checked_poll(checked, &mut result, &mut message), -3);
+        assert_eq!(unsafe { ::std::ffi::CStr::from_ptr(message) }.to_str().unwrap(), "empty café�");
+        fixture_string_free(message);
+        assert_eq!(fixture_checked_free(checked), 1);
+        let checked = fixture_checked_start("café".as_ptr(), "café".len());
+        assert_eq!(fixture_checked_poll(checked, &mut result, ::core::ptr::null_mut()), 1);
+        assert_eq!(result, 5);
+        assert_eq!(fixture_checked_free(checked), 1);
+
+        let panicked = fixture_panic_case_start();
+        assert_eq!(fixture_panic_case_poll(panicked, &mut optional), -1);
+        assert_eq!(fixture_panic_case_free(panicked), 1);
+    "#,
+    ));
+    assert_ok(Command::new(temp.0.join(format!("generated{}", std::env::consts::EXE_SUFFIX))).output().unwrap());
+    assert!(
+        generate_registry(&json, &options, &[], &[parse("bad = borrowed")]).err().unwrap().contains("owned values")
+    );
+}

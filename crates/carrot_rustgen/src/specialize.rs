@@ -10,6 +10,7 @@ pub struct Instantiation {
     pub(crate) alias: String,
     pub(crate) item: String,
     pub(crate) args: Vec<Argument>,
+    pub(crate) methods: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -25,8 +26,24 @@ impl Instantiation {
             return Err("Rust instantiation exceeds 1024 bytes".into());
         }
         let (alias, call) = text.split_once('=').ok_or("expected an alias and a concrete Rust instantiation")?;
-        let (item, args) = call.trim().split_once("::<").ok_or("expected explicit Rust arguments in `::<...>`")?;
         let alias = alias.trim();
+        let (alias, call, methods) = if let Some(alias) = alias.strip_prefix("type ") {
+            let (call, methods) =
+                call.split_once('{').ok_or("expected `{ method, ... }` after the generic Rust type")?;
+            let methods = methods.trim().strip_suffix('}').ok_or("unterminated Rust method list")?;
+            let methods: Vec<_> = if methods.trim().is_empty() {
+                Vec::new()
+            } else {
+                methods.split(',').map(str::trim).map(str::to_string).collect()
+            };
+            if methods.len() > 32 || methods.iter().any(|m| !rust_ident(m)) {
+                return Err("invalid or oversized explicit Rust method list".into());
+            }
+            (alias.trim(), call, Some(methods))
+        } else {
+            (alias, call, None)
+        };
+        let (item, args) = call.trim().split_once("::<").ok_or("expected explicit Rust arguments in `::<...>`")?;
         let item = item.trim();
         let args = args.strip_suffix('>').ok_or("unterminated Rust instantiation arguments")?;
         if !is_carrot_ident(alias) || alias.len() > 96 || !item.split("::").all(rust_ident) {
@@ -36,7 +53,7 @@ impl Instantiation {
         if args.is_empty() || args.len() > 16 {
             return Err("a Rust instantiation needs between one and sixteen explicit arguments".into());
         }
-        Ok(Self { alias: alias.into(), item: item.into(), args })
+        Ok(Self { alias: alias.into(), item: item.into(), args, methods })
     }
 }
 
@@ -104,6 +121,31 @@ impl Substitution {
         Ok(Self { actual, names })
     }
 
+    pub fn match_impl(pattern: &[Ty], actual: &[Ty]) -> Option<Self> {
+        if pattern.len() != actual.len() {
+            return None;
+        }
+        let mut names = BTreeMap::new();
+        let mut values: Vec<Value> = Vec::new();
+        for (pattern, actual) in pattern.iter().zip(actual) {
+            match pattern {
+                Ty::Generic(name) => {
+                    if let Some(index) = names.get(name) {
+                        if !matches!(&values[*index], Value::Type(previous, _) if same_type(previous, actual)) {
+                            return None;
+                        }
+                    } else {
+                        names.insert(name.clone(), values.len());
+                        values.push(Value::Type(actual.clone(), String::new()));
+                    }
+                }
+                ty if same_type(ty, actual) => {}
+                _ => return None,
+            }
+        }
+        Some(Self { actual: values, names })
+    }
+
     pub fn apply(&self, ty: &Ty) -> Ty {
         match ty {
             Ty::Generic(name) => match self.names.get(name).and_then(|i| self.actual.get(*i)) {
@@ -126,6 +168,20 @@ impl Substitution {
             Ty::Tuple(items) => Ty::Tuple(items.iter().map(|item| self.apply(item)).collect()),
             _ => ty.clone(),
         }
+    }
+}
+
+/// Rustdoc path spellings can differ through reexports; if an id is
+/// present compare identity and its recursively resolved arguments.
+pub(crate) fn same_type(a: &Ty, b: &Ty) -> bool {
+    match (a, b) {
+        (Ty::Path { id: Some(a), args: left, .. }, Ty::Path { id: Some(b), args: right, .. }) => {
+            a == b && left.len() == right.len() && left.iter().zip(right).all(|(a, b)| same_type(a, b))
+        }
+        (Ty::Path { path: a, id: None, args: left }, Ty::Path { path: b, id: None, args: right }) => {
+            a == b && left.len() == right.len() && left.iter().zip(right).all(|(a, b)| same_type(a, b))
+        }
+        _ => a == b,
     }
 }
 
@@ -152,5 +208,32 @@ mod tests {
         ] {
             assert!(Instantiation::parse(bad).is_err(), "{bad}");
         }
+    }
+}
+
+/// Requests a nonblocking, explicitly-polled binding for a public async Rust function.
+#[derive(Clone, Debug)]
+pub struct AsyncBinding {
+    pub(crate) alias: String,
+    pub(crate) item: String,
+    pub(crate) args: Vec<Argument>,
+}
+
+impl AsyncBinding {
+    /// Parse `export_name = module::work`, optionally with explicit `::<...>` arguments.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        if text.contains("::<") {
+            let spec = Instantiation::parse(text)?;
+            if spec.methods.is_some() {
+                return Err("an async request needs a public free function, not a Rust type".into());
+            }
+            return Ok(Self { alias: spec.alias, item: spec.item, args: spec.args });
+        }
+        let (alias, item) = text.split_once('=').ok_or("expected an alias and a public async Rust function")?;
+        let (alias, item) = (alias.trim(), item.trim());
+        if !is_carrot_ident(alias) || alias.len() > 96 || text.len() > 1024 || !item.split("::").all(rust_ident) {
+            return Err("invalid export alias or Rust async function path".into());
+        }
+        Ok(Self { alias: alias.into(), item: item.into(), args: Vec::new() })
     }
 }

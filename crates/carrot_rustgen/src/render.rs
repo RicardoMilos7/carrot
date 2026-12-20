@@ -67,6 +67,9 @@ pub fn carrot_module(api: &Api, format_version: u32, docs: bool) -> String {
             }
         }
     }
+    for handle in &api.async_handles {
+        let _ = writeln!(out, "struct {handle}: C {{ }}");
+    }
     let has_functions = !api.wrappers.is_empty() || !api.direct.is_empty() || api.string_free.is_some();
     if has_functions {
         out.push_str("c {\n");
@@ -139,6 +142,10 @@ pub fn shim_source(api: &Api) -> String {
          // must not unwind into a caller that is not Rust.\n\
          #![allow(unused_unsafe, improper_ctypes_definitions, clippy::missing_safety_doc, clippy::not_unsafe_ptr_arg_deref)]\n\n",
     );
+    if !api.async_handles.is_empty() {
+        out.push_str(include_str!("async_support.rs.txt"));
+        out.push('\n');
+    }
     let mut checks = String::new();
     for def in &api.types {
         let path = &def.rust_path;

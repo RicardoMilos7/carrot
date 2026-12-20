@@ -76,13 +76,37 @@ pub enum StructKind {
 
 pub enum Kind {
     Module(Vec<u32>),
-    Struct { kind: StructKind, generic: bool, impls: Vec<u32> },
-    Enum { variants: Vec<u32>, stripped: bool, generic: bool, impls: Vec<u32> },
-    Variant { plain: bool, discriminant: Option<String> },
+    Struct {
+        kind: StructKind,
+        generic: bool,
+        impls: Vec<u32>,
+        params: Vec<GenericParam>,
+        borrowed: bool,
+    },
+    Enum {
+        variants: Vec<u32>,
+        stripped: bool,
+        generic: bool,
+        impls: Vec<u32>,
+        params: Vec<GenericParam>,
+        borrowed: bool,
+    },
+    Variant {
+        plain: bool,
+        discriminant: Option<String>,
+    },
     Field(Ty),
     Function(Func),
-    Constant { ty: Ty, expr: String, literal: bool },
-    Use { target: Option<u32>, name: String, glob: bool },
+    Constant {
+        ty: Ty,
+        expr: String,
+        literal: bool,
+    },
+    Use {
+        target: Option<u32>,
+        name: String,
+        glob: bool,
+    },
     Impl(ImplDef),
     Trait,
     TypeAlias,
@@ -139,6 +163,7 @@ pub struct ImplDef {
     pub drop_trait: bool,
     /// The type the block is for, when it is a local path.
     pub for_id: Option<u32>,
+    pub target: Ty,
     pub items: Vec<u32>,
 }
 
@@ -223,12 +248,16 @@ fn parse_item(id: u32, json: &Json) -> Item {
             kind: parse_struct_kind(body.get("kind")),
             generic: has_generics(body.get("generics")),
             impls: ids(body.get("impls")),
+            params: generic_params(body.get("generics")),
+            borrowed: has_lifetimes(body.get("generics")),
         },
         "enum" => Kind::Enum {
             variants: ids(body.get("variants")),
             stripped: body.get("has_stripped_variants").as_bool().unwrap_or(false),
             generic: has_generics(body.get("generics")),
             impls: ids(body.get("impls")),
+            params: generic_params(body.get("generics")),
+            borrowed: has_lifetimes(body.get("generics")),
         },
         "variant" => Kind::Variant {
             plain: body.get("kind").as_str() == Some("plain"),
@@ -255,6 +284,7 @@ fn parse_item(id: u32, json: &Json) -> Item {
                 generic: has_generics(body.get("generics")),
                 drop_trait: body.at(&["trait", "path"]).as_str().is_some_and(|p| p.rsplit("::").next() == Some("Drop")),
                 for_id,
+                target: parse_ty(body.get("for")),
                 items: ids(body.get("items")),
             })
         }
@@ -271,6 +301,10 @@ fn ids(json: &Json) -> Vec<u32> {
 
 /// Whether a `generics` object has a type or const parameter. Lifetime parameters do not count: a lifetime has no
 /// effect on the C signature.
+fn has_lifetimes(generics: &Json) -> bool {
+    generics.get("params").as_array().iter().any(|param| !param.get("kind").get("lifetime").is_null())
+}
+
 fn has_generics(generics: &Json) -> bool {
     generics.get("params").as_array().iter().any(|param| param.get("kind").get("lifetime").is_null())
 }

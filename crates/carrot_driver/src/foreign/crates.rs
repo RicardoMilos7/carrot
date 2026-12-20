@@ -16,7 +16,7 @@ use std::fs;
 use std::path::Path;
 
 const MAX_SOURCE: usize = 8 * 1024 * 1024;
-const CACHE_ABI: &str = "rust-registry-v4";
+const CACHE_ABI: &str = "rust-registry-v5";
 const DEFERRED: &str =
     "// The Rust dependency is pinned. Run a trusted native carrot build to generate its ABI binding.\n";
 
@@ -25,6 +25,7 @@ struct Options<'a> {
     features: BTreeSet<String>,
     default_features: bool,
     instances: Vec<carrot_rustgen::Instantiation>,
+    asynchronous: Vec<carrot_rustgen::AsyncBinding>,
 }
 
 impl<'a> Options<'a> {
@@ -32,7 +33,7 @@ impl<'a> Options<'a> {
         for (key, value) in &dep.options {
             match (key.as_str(), value) {
                 ("registry", OptionValue::Text(_))
-                | ("features" | "instantiate", OptionValue::List(_))
+                | ("features" | "instantiate" | "async", OptionValue::List(_))
                 | ("default-features", OptionValue::Flag(_)) => {}
                 _ => return Err(format!("unsupported Rust registry dependency option or type `{key}`")),
             }
@@ -55,6 +56,11 @@ impl<'a> Options<'a> {
                 .list("instantiate")
                 .iter()
                 .map(|request| carrot_rustgen::Instantiation::parse(request))
+                .collect::<Result<Vec<_>, _>>()?,
+            asynchronous: dep
+                .list("async")
+                .iter()
+                .map(|request| carrot_rustgen::AsyncBinding::parse(request))
                 .collect::<Result<Vec<_>, _>>()?,
         })
     }
@@ -230,7 +236,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
                     info.package, plan.root.name
                 ));
             }
-            let mut output = carrot_rustgen::generate_instantiated(
+            let mut output = carrot_rustgen::generate_registry(
                 &json,
                 &carrot_rustgen::Options {
                     dependency_path: rust_interop::relative_path(&shim, &info.dir),
@@ -238,6 +244,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
                     toolchain: toolchain.clone(),
                 },
                 &opts.instances,
+                &opts.asynchronous,
             )?;
             let old = output
                 .shim_manifest
