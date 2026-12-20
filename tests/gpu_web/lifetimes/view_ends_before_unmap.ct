@@ -1,6 +1,7 @@
 use gpu.Buffer
 
-fn end_view(mut buffer: Buffer) {
+fn end_view(buffer: Buffer) {
+    let mut buffer = buffer
     let view = buffer.mapped_range()
     println("{}", view[0])
     buffer.unmap().unwrap()
