@@ -223,7 +223,7 @@ priv unsafe fn web_streams(
         return false
     }
     out.push_str(",\"streams\":[")
-    let len = if slots == 0 && count != 0 { 1 } else { slots }
+    let len: usize = if slots == 0 && count != 0 { 1 } else { slots }
     let mut consumed: usize = 0
     let mut i: usize = 0
     while i < len {

@@ -195,7 +195,7 @@ Device {
                 options[2],
             )
         }
-        Result.Ok(Surface { handle: handle(surface, "Device.canvas_surface")? })
+        Result.Ok(Surface { handle: unsafe { handle(surface, "Device.canvas_surface") }? })
     }
 
     #[track_caller]
