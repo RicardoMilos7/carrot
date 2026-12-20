@@ -121,13 +121,11 @@ js fn radish_web_stop(): i32 {{
     } else if target.is_wasm() {
         fail(diags, "#[radish_app] supports native desktop and wasm32-browser, not wasm32-wasi");
         return Some(result);
+    } else if let Some(config) = desktop {
+        format!("fn main(): Result<()> {{\n    {alias}.run_with<{model}, {message}>({name}(), {config}())\n}}\n")
     } else {
         // Type names are lexer-validated identifiers, so they cannot escape the title string.
-        if let Some(config) = desktop {
-            format!("fn main(): Result<()> {{\n    {alias}.run_with<{model}, {message}>({name}(), {config}())\n}}\n")
-        } else {
-            format!("fn main(): Result<()> {{\n    {alias}.run<{model}, {message}>({name}(), \"{model}\")\n}}\n")
-        }
+        format!("fn main(): Result<()> {{\n    {alias}.run<{model}, {message}>({name}(), \"{model}\")\n}}\n")
     };
     if target.is_browser()
         && let Some(config) = browser
