@@ -8,6 +8,7 @@
 priv use std.cstring.CString
 priv use std.target.{Os, os}
 
+priv use ffi_web as web
 priv use shaders.{BLIT_SHADER, QUAD_SHADER, REPLACE_SHADER}
 priv use wgpu_bindings as wb
 priv use wgpu_procs as wp
@@ -919,55 +920,62 @@ priv unsafe fn release_raw(kind: u32, raw: CPtr<CVoid>) {
 }
 
 priv unsafe fn cgp_release(handle: CPtr<CVoid>) {
-    unsafe {
-        let p = procs_ptr()
-        let obj = handle as CPtr<Object>
-        if obj.is_null() || !dec_to_zero((&mut (*obj).refs) as CPtr<u32>) {
-            return
+    if web.WEBGPU {
+        if !handle.is_null() {
+            let header = format("{{\"op\":\"release\",\"id\":{}}}", web.web_id(handle))
+            let _ = web.web_call(header.as_str())
         }
-        let mut i: usize = 0
-        while i < (*obj).staged {
-            let staged_obj = *((*obj).staging + i)
-            (*staged_obj).pending -= 1
-            cgp_release(staged_obj as CPtr<CVoid>)
-            i += 1
-        }
-        free((*obj).staging as CPtr<u8>)
-        if !(*obj).mapping.is_null() {
-            (*p).BufferUnmap((*obj).raw as wb.WGPUBuffer)
-        }
-        i = 0
-        while i < 4 {
-            if !(*obj).paint[i].is_null() {
-                (*p).BindGroupRelease((*obj).paint[i])
+    } else {
+        unsafe {
+            let p = procs_ptr()
+            let obj = handle as CPtr<Object>
+            if obj.is_null() || !dec_to_zero((&mut (*obj).refs) as CPtr<u32>) {
+                return
             }
-            i += 1
+            let mut i: usize = 0
+            while i < (*obj).staged {
+                let staged_obj = *((*obj).staging + i)
+                (*staged_obj).pending -= 1
+                cgp_release(staged_obj as CPtr<CVoid>)
+                i += 1
+            }
+            free((*obj).staging as CPtr<u8>)
+            if !(*obj).mapping.is_null() {
+                (*p).BufferUnmap((*obj).raw as wb.WGPUBuffer)
+            }
+            i = 0
+            while i < 4 {
+                if !(*obj).paint[i].is_null() {
+                    (*p).BindGroupRelease((*obj).paint[i])
+                }
+                i += 1
+            }
+            if !(*obj).view.is_null() {
+                (*p).TextureViewRelease((*obj).view)
+            }
+            if !(*obj).source.is_null() {
+                (*p).BindGroupRelease((*obj).source)
+            }
+            if !(*obj).blit.is_null() {
+                (*p).RenderPipelineRelease((*obj).blit)
+            }
+            free((*obj).surface_state as CPtr<u8>)
+            release_raw((*obj).kind, (*obj).raw)
+            i = 0
+            while i < (*obj).layout_count {
+                cgp_release(*((*obj).layouts + i) as CPtr<CVoid>)
+                i += 1
+            }
+            free((*obj).layouts as CPtr<u8>)
+            free((*obj).dynamic_buffers as CPtr<u8>)
+            free((*obj).static_uniforms as CPtr<u8>)
+            free((*obj).additional_inputs as CPtr<u8>)
+            free((*obj).additional_vertex_bytes as CPtr<u8>)
+            cgp_release((*obj).vertex_pipeline as CPtr<CVoid>)
+            release_context((*obj).ctx)
+            cgp_release((*obj).parent as CPtr<CVoid>)
+            free(obj as CPtr<u8>)
         }
-        if !(*obj).view.is_null() {
-            (*p).TextureViewRelease((*obj).view)
-        }
-        if !(*obj).source.is_null() {
-            (*p).BindGroupRelease((*obj).source)
-        }
-        if !(*obj).blit.is_null() {
-            (*p).RenderPipelineRelease((*obj).blit)
-        }
-        free((*obj).surface_state as CPtr<u8>)
-        release_raw((*obj).kind, (*obj).raw)
-        i = 0
-        while i < (*obj).layout_count {
-            cgp_release(*((*obj).layouts + i) as CPtr<CVoid>)
-            i += 1
-        }
-        free((*obj).layouts as CPtr<u8>)
-        free((*obj).dynamic_buffers as CPtr<u8>)
-        free((*obj).static_uniforms as CPtr<u8>)
-        free((*obj).additional_inputs as CPtr<u8>)
-        free((*obj).additional_vertex_bytes as CPtr<u8>)
-        cgp_release((*obj).vertex_pipeline as CPtr<CVoid>)
-        release_context((*obj).ctx)
-        cgp_release((*obj).parent as CPtr<CVoid>)
-        free(obj as CPtr<u8>)
     }
 }
 
@@ -979,11 +987,15 @@ priv unsafe fn retain(obj: CPtr<Object>): CPtr<Object> {
 }
 
 priv unsafe fn cgp_raw(object: CPtr<CVoid>): CPtr<CVoid> {
-    unsafe {
-        if object.is_null() {
-            return CPtr.null()
+    if web.WEBGPU {
+        CPtr.null()
+    } else {
+        unsafe {
+            if object.is_null() {
+                return CPtr.null()
+            }
+            (*((object as CPtr<Object>))).raw
         }
-        (*((object as CPtr<Object>))).raw
     }
 }
 
@@ -1183,9 +1195,13 @@ priv unsafe fn adapter_info(obj: CPtr<Object>): (i32, i32) {
 }
 
 priv unsafe fn cgp_backend(object: CPtr<CVoid>): i32 {
-    unsafe {
-        let (backend, _software) = adapter_info(object as CPtr<Object>)
-        backend
+    if web.WEBGPU {
+        5
+    } else {
+        unsafe {
+            let (backend, _software) = adapter_info(object as CPtr<Object>)
+            backend
+        }
     }
 }
 
@@ -1362,39 +1378,44 @@ priv unsafe fn cgp_resource_limits(handle: CPtr<CVoid>, out: CPtr<u64>, count: u
 }
 
 priv unsafe fn cgp_instance(backend: i32, debug: i32): CPtr<CVoid> {
-    if !loaded() {
-        return CPtr.null()
-    }
-    if backend < 0 || backend >= 5 {
-        return fail("invalid backend")
-    }
-    unsafe {
-        let p = procs_ptr()
-        let extra = calloc(1, wb.WGPUInstanceExtras.size()) as CPtr<wb.WGPUInstanceExtras>
-        let desc = calloc(1, wb.WGPUInstanceDescriptor.size()) as CPtr<wb.WGPUInstanceDescriptor>
-        (*extra).chain.sType = wb.WGPUSType_InstanceExtras
-        if backend == 1 {
-            (*extra).backends = wb.WGPUInstanceBackend_Vulkan
-        } else if backend == 2 {
-            (*extra).backends = wb.WGPUInstanceBackend_Metal
-        } else if backend == 3 {
-            (*extra).backends = wb.WGPUInstanceBackend_DX12
-        } else if backend == 4 {
-            (*extra).backends = wb.WGPUInstanceBackend_GL
+    if web.WEBGPU {
+        let header = format("{{\"op\":\"instance\",\"backend\":{},\"validation\":{}}}", backend, debug != 0)
+        web.web_handle(header.as_str())
+    } else {
+        if !loaded() {
+            return CPtr.null()
         }
-        (*extra).flags = wb.WGPUInstanceFlag_ValidationIndirectCall
-        if debug != 0 {
-            (*extra).flags = (*extra).flags | wb.WGPUInstanceFlag_Debugging
+        if backend < 0 || backend >= 5 {
+            return fail("invalid backend")
         }
-        (*desc).nextInChain = extra as CPtr<wb.WGPUChainedStruct>
-        let raw = (*p).CreateInstance(desc) as CPtr<CVoid>
-        free(desc as CPtr<u8>)
-        free(extra as CPtr<u8>)
-        let instance = wrap(CPtr<Context>.null(), KIND_INSTANCE, raw)
-        if !instance.is_null() {
-            (*instance).flags = backend as u32
+        unsafe {
+            let p = procs_ptr()
+            let extra = calloc(1, wb.WGPUInstanceExtras.size()) as CPtr<wb.WGPUInstanceExtras>
+            let desc = calloc(1, wb.WGPUInstanceDescriptor.size()) as CPtr<wb.WGPUInstanceDescriptor>
+            (*extra).chain.sType = wb.WGPUSType_InstanceExtras
+            if backend == 1 {
+                (*extra).backends = wb.WGPUInstanceBackend_Vulkan
+            } else if backend == 2 {
+                (*extra).backends = wb.WGPUInstanceBackend_Metal
+            } else if backend == 3 {
+                (*extra).backends = wb.WGPUInstanceBackend_DX12
+            } else if backend == 4 {
+                (*extra).backends = wb.WGPUInstanceBackend_GL
+            }
+            (*extra).flags = wb.WGPUInstanceFlag_ValidationIndirectCall
+            if debug != 0 {
+                (*extra).flags = (*extra).flags | wb.WGPUInstanceFlag_Debugging
+            }
+            (*desc).nextInChain = extra as CPtr<wb.WGPUChainedStruct>
+            let raw = (*p).CreateInstance(desc) as CPtr<CVoid>
+            free(desc as CPtr<u8>)
+            free(extra as CPtr<u8>)
+            let instance = wrap(CPtr<Context>.null(), KIND_INSTANCE, raw)
+            if !instance.is_null() {
+                (*instance).flags = backend as u32
+            }
+            instance as CPtr<CVoid>
         }
-        instance as CPtr<CVoid>
     }
 }
 

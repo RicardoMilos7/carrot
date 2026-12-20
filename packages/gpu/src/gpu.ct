@@ -2,6 +2,7 @@
 priv use std.build
 
 priv use ffi
+priv use ffi_web.{WEBGPU, web_error}
 use bc1.Bc1Texture
 use commands.{Buffer, BufferUsage, CommandBuffer, CommandEncoder, MapMode}
 use drawing.{
@@ -66,6 +67,7 @@ use render.{
     VertexFormat,
 }
 use timing.TimestampQueries
+use webgpu.{AdapterRequest, DeviceRequest, WebGpuTextRequest}
 
 /// A provider, validation or device error with the failing operation.
 ///
@@ -100,7 +102,7 @@ priv fn invalid(operation: str, message: str): GpuError {
 
 #[track_caller]
 priv fn failed(operation: str): GpuError {
-    let message = unsafe { CStr.to_string(ffi.cgp_error()) }
+    let message = if WEBGPU { web_error() } else { unsafe { CStr.to_string(ffi.cgp_error()) } }
     invalid(operation, message.as_str())
 }
 
@@ -180,6 +182,7 @@ enum Backend : Copy, Clone, Eq, Debug {
     Metal,
     Dx12,
     GL,
+    WebGPU,
 }
 
 priv fn backend_id(backend: Backend): i32 {
@@ -189,6 +192,7 @@ priv fn backend_id(backend: Backend): i32 {
         Backend.Metal => 2,
         Backend.Dx12 => 3,
         Backend.GL => 4,
+        Backend.WebGPU => 5,
     }
 }
 
@@ -376,6 +380,7 @@ priv fn info(ptr: CPtr<CVoid>): AdapterInfo {
         2 => Backend.Metal,
         3 => Backend.Dx12,
         4 => Backend.GL,
+        5 => Backend.WebGPU,
         _ => Backend.Auto,
     }
     AdapterInfo {
@@ -407,6 +412,13 @@ Instance {
     /// ```
     #[track_caller]
     fn new(backend: Backend = Backend.Auto, validation: bool = build.debug): Result<Instance, GpuError> {
+        if WEBGPU {
+            if backend != Backend.Auto && backend != Backend.WebGPU {
+                return Result.Err(invalid("Instance.new", "the browser only supports Backend.WebGPU or Backend.Auto"))
+            }
+        } else if backend == Backend.WebGPU {
+            return Result.Err(invalid("Instance.new", "Backend.WebGPU requires wasm32-browser"))
+        }
         let raw = unsafe { ffi.cgp_instance(backend_id(backend), if validation { 1 } else { 0 }) }
         Result.Ok(
             Instance { handle: handle(unsafe { raw }, "Instance.new")?, backend: backend, validation: validation },

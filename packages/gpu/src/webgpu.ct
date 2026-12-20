@@ -1,0 +1,130 @@
+//! Browser-only asynchronous setup for the shared GPU owners.
+//!
+//! The browser's event loop must regain control before a Promise settles. A
+//! request does not park a native task or spin inside the WebAssembly instance.
+priv use ffi_web.{WebRequest, web_id, web_start}
+priv use gpu.{Adapter, Backend, Device, Features, GpuError, Instance, Power, Selection, handle}
+
+struct AdapterRequest {
+    priv request: WebRequest,
+    priv selection: Selection,
+}
+
+struct DeviceRequest {
+    priv request: WebRequest,
+    priv selection: Selection,
+    priv required: Features,
+    priv max_buffer_size: u64,
+}
+
+/// A browser GPU text result. An empty successful message means no error for
+/// error-scope and uncaptured-error queries; compilation messages are JSON.
+struct WebGpuTextRequest {
+    priv request: WebRequest,
+}
+
+Instance {
+    /// Start a browser adapter request. Return to JavaScript and await
+    /// `app.waitTask(request.ticket_id())` before polling again.
+    #[track_caller]
+    fn request_adapter_browser(&self, power: Power = Power.High, fallback: bool = false): Result<
+        AdapterRequest,
+        GpuError,
+    > {
+        let header = format(
+            "{{\"op\":\"request_adapter\",\"instance\":{},\"power\":{},\"fallback\":{}}}",
+            unsafe { web_id(self.handle.ptr) },
+            if power == Power.Low { 1 } else { 0 },
+            fallback,
+        )
+        Result.Ok(AdapterRequest {
+            request: web_start("Instance.request_adapter_browser", header.as_str())?,
+            selection: Selection {
+                backend: Backend.WebGPU,
+                validation: self.validation,
+                power,
+                fallback,
+            },
+        })
+    }
+}
+
+AdapterRequest {
+    /// Loader request ID. Wait for it without re-entering the Wasm instance.
+    fn ticket_id(&self): i32 {
+        self.request.id()
+    }
+
+    /// Take the adapter once ready; a pending Promise returns None.
+    fn poll(&mut self): Result<Option<Adapter>, GpuError> {
+        match self.request.poll_handle()? {
+            Option.None => Result.Ok(Option.None),
+            Option.Some(ptr) => Result.Ok(Option.Some(Adapter {
+                    handle: unsafe { handle(ptr, "Instance.request_adapter_browser") }?,
+                    selection: self.selection,
+                })),
+        }
+    }
+}
+
+Adapter {
+    /// Begin a browser device request. A zero max_buffer_size keeps the portable default.
+    #[track_caller]
+    fn request_device_browser(
+        &self,
+        required: Features = Features.none(),
+        max_buffer_size: u64 = 0,
+    ): Result<DeviceRequest, GpuError> {
+        let header = format(
+            "{{\"op\":\"request_device\",\"adapter\":{},\"required\":{},\"maxBufferSize\":{}}}",
+            unsafe { web_id(self.handle.ptr) },
+            required.flags(),
+            max_buffer_size,
+        )
+        Result.Ok(DeviceRequest {
+            request: web_start("Adapter.request_device_browser", header.as_str())?,
+            selection: self.selection,
+            required,
+            max_buffer_size,
+        })
+    }
+}
+
+DeviceRequest {
+    /// Loader request ID for app.waitTask.
+    fn ticket_id(&self): i32 {
+        self.request.id()
+    }
+
+    /// Take the device once ready; a pending Promise returns None.
+    fn poll(&mut self): Result<Option<Device>, GpuError> {
+        match self.request.poll_handle()? {
+            Option.None => Result.Ok(Option.None),
+            Option.Some(ptr) => Result.Ok(Option.Some(Device {
+                    handle: unsafe { handle(ptr, "Adapter.request_device_browser") }?,
+                    selection: self.selection,
+                    required: self.required,
+                    max_buffer_size: self.max_buffer_size,
+                    atlas_table: List<CPtr<CVoid>>.new(),
+                })),
+        }
+    }
+}
+
+WebGpuTextRequest {
+    /// Loader request ID for app.waitTask.
+    fn ticket_id(&self): i32 {
+        self.request.id()
+    }
+
+    /// Take the UTF-8 result when available.
+    fn poll(&mut self): Result<Option<String>, GpuError> {
+        match self.request.poll()? {
+            Option.None => Result.Ok(Option.None),
+            Option.Some(bytes) => match String.from_utf8(bytes) {
+                Result.Ok(text) => Result.Ok(Option.Some(text)),
+                Result.Err(_) => Result.Err(self.request.problem("invalid UTF-8 in the WebGPU response")),
+            }
+        }
+    }
+}
