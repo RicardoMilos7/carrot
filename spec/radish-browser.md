@@ -1,6 +1,6 @@
 # Radish browser applications
 
-This document specifies the browser app host for [Radish](radish.md)
+This document specifies the browser app host for [Radish](../packages/radish/README.md)
 ([#1972](https://github.com/RicardoMilos7/carrot/issues/1972)). It builds on
 [Carrot's browser WebAssembly target](wasm-browser.md) and
 [the gpu package's WebGPU backend](gpu-webgpu.md). This is separate from
