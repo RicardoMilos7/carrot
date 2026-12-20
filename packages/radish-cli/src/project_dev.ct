@@ -39,17 +39,21 @@ priv struct RunningApp {
     scratch: TempDir,
 }
 
-priv fn open_app(artifact: str, root: str): Result<RunningApp, String> {
+priv fn restart_app(artifact: str, root: str, running: &mut Option<RunningApp>): Result<(), String> {
     let scratch = TempDir.new().map_err(|why| format("Cannot stage a runnable development build: {why}"))?
     let previous = Path.new(artifact)
     let name = previous.file_name() orelse return Result.Err("Built artifact has no file name".to_string())
     let executable = scratch.join(name.as_str())
     fs.copy_file(artifact, executable.as_str()).map_err(|why| format("Cannot stage {artifact}: {why}"))?
+    // Finish copying while the old app runs, then release its native resources
+    // before starting the new process (for example singleton locks or a bound port).
+    *running = Option.None
     let mut command = Command.new(executable.as_str())
     command.cwd(root)
     command.stdin(Stdio.Null)
     let child = command.spawn().map_err(|why| format("Cannot launch the new build: {why}"))?
-    Result.Ok(RunningApp { child, scratch })
+    *running = Option.Some(RunningApp { child, scratch })
+    Result.Ok(())
 }
 
 priv struct DevPreview {
@@ -238,8 +242,7 @@ priv fn reload(
                 state.site = Option.Some(site)
             })
     } else {
-        // Open the new executable first so a launch failure does not kill the previous app.
-        *running = Option.Some(open_app(artifact.as_str(), config.root.as_str())?)
+        restart_app(artifact.as_str(), config.root.as_str(), running)?
     }
     println("Radish reloaded: {artifact}")
     Result.Ok(())

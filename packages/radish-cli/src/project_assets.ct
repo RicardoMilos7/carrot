@@ -2,28 +2,16 @@
 priv use std.fs
 priv use std.fs.{File, FileKind, WalkAction}
 priv use std.path.Path
+priv use unicode.{case_fold, nfd}
+
+priv use project_config.portable_path
 
 priv const FILE_LIMIT: usize = 4096
 priv const DIR_DEPTH: usize = 16
 const PROJECT_FILE_LIMIT: u64 = 64 * 1024 * 1024
 
 fn local_relative(path: str): bool {
-    if path.is_empty() || path.len() > 1024 || path.contains("\\") || path.contains(":") {
-        return false
-    }
-    for part in path.split("/") {
-        if part.is_empty()
-            || part == "."
-            || part == ".."
-            || part.ends_with(".")
-            || part.ends_with(" ")
-            || part
-                .chars()
-                .any(|c| c.is_control() || c == '<' || c == '>' || c == '|' || c == '?' || c == '*' || c == '"') {
-            return false
-        }
-    }
-    true
+    portable_path(path)
 }
 
 fn within_dir(relative: str, parent: str): bool {
@@ -108,9 +96,15 @@ fn asset_paths(root: str, inputs: [String], out_dir: str): Result<List<String>, 
     }
     paths.sort()
     let mut result = List<String>.new()
+    let mut folded = Map<String, String>.new()
     let mut last = String.new()
     for path in paths {
         if path != last {
+            let canonical = case_fold(nfd(path.as_str()).as_str())
+            if folded.contains_key(&canonical) {
+                return Result.Err(format("Asset path collides on case-insensitive filesystems: {path}"))
+            }
+            folded.insert(canonical, path.clone())
             last = path.clone()
             result.push(path.clone())
         }
