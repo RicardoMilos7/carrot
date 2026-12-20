@@ -200,3 +200,18 @@ capture images and their original source links remain as still previews;
 they are not used to simulate running the app. The site check verifies that
 the deployed modules and their source agree with the catalog and that
 URLs include the GitHub Pages prefix.
+
+### Stable and Nightly site navigation
+
+Pages at the project root come from the latest stable release tag. The site
+under `nightly/` follows `main`. On deployment the workflow inserts the
+Stable/Nightly dropdown into both copies, including older stable HTML that
+predates the dropdown, Radish, and the generated API docs. Links keep the
+current page when it exists in the other channel, or lead to that channel's
+section overview or homepage. A single-channel preview does not show the
+dropdown or link to a missing channel.
+
+To test a locally assembled two-channel artifact, run
+`node website/scripts/docs-channel-switcher.mjs site-out /carrot/` from the
+repository root. Run the fixture with
+`node --test website/scripts/docs-channel-switcher.test.mjs`.
