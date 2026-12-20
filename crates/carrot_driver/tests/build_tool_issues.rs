@@ -152,6 +152,262 @@ fn add_dev_and_optional_then_remove() {
 }
 
 #[test]
+fn add_target_dependencies_preserve_comments_and_activate_per_platform() {
+    let root = temp_dir("1795");
+    let home = root.join("home");
+    let app = root.join("app");
+    let host = if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    };
+    let other = if cfg!(windows) { "unix" } else { "windows" };
+
+    library(&root.join("common"), "common", "0.1.0", "fn base(): i64 { 10 }\n");
+    library(&root.join("hostdep"), "hostdep", "0.1.0", "fn bonus(): i64 { 32 }\n");
+    library(&root.join("hostdep2"), "hostdep", "0.2.0", "fn bonus(): i64 { 33 }\n");
+    library(&root.join("hostdev"), "hostdev", "0.1.0", "fn expected(): i64 { 43 }\n");
+    library(&root.join("otherdep"), "otherdep", "0.1.0", "fn broken( {\n");
+    library(&root.join("otherdev"), "otherdev", "0.1.0", "fn broken( {\n");
+    library(&root.join("optdep"), "optdep", "0.1.0", "fn opt(): i64 { 1 }\n");
+
+    let initial_manifest = "\
+[package]
+name = \"app\"
+version = \"0.1.0\"
+
+# shared dependency
+[dependencies]
+common = { path = \"../common\" } # keep inline comment
+
+# keep lint table untouched
+[lint]
+unused_variable = \"warn\"
+";
+    write_file(&app.join("carrot.toml"), initial_manifest);
+    write_file(
+        &app.join("src/main.ct"),
+        "use common.base\nuse hostdep.bonus\n\nfn main() { println(\"{base() + bonus()}\") }\n\n\
+         test \"host target deps active\" {\n    assert(base() + bonus() == hostdev.expected())?\n}\n",
+    );
+
+    // CLI help documents `--target`, the supported platform keys, and `--dev` composition.
+    let help = carrot(&["add", "--help"], &app, &home);
+    assert!(help.status.success(), "{}", stderr(&help));
+    let help_text = stdout(&help);
+    for needle in ["--target", "windows", "linux", "macos", "wasi", "browser", "unix", "--dev"] {
+        assert!(help_text.contains(needle), "missing `{needle}` in help:\n{help_text}");
+    }
+
+    // Add host dependency, replace it in place, add host dev-dep, and add broken non-host deps.
+    let out = carrot(&["add", "hostdep", "--path", "../hostdep", "--target", host], &app, &home);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("Added dependency `hostdep`"), "{}", stdout(&out));
+
+    let out = carrot(&["add", "hostdep", "--path", "../hostdep2", "--target", host], &app, &home);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("Replaced dependency `hostdep`"), "{}", stdout(&out));
+
+    let out = carrot(&["add", "hostdev", "--path", "../hostdev", "--target", host, "--dev"], &app, &home);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let out = carrot(&["add", "otherdep", "--path", "../otherdep", "--target", other], &app, &home);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let out = carrot(&["add", "otherdev", "--path", "../otherdev", "--target", other, "--dev"], &app, &home);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let out = carrot(&["add", "optdep", "--path", "../optdep", "--target", other, "--optional"], &app, &home);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let manifest = std::fs::read_to_string(app.join("carrot.toml")).unwrap();
+    assert!(
+        manifest
+            .contains("# shared dependency\n[dependencies]\ncommon = { path = \"../common\" } # keep inline comment"),
+        "{manifest}"
+    );
+    assert!(manifest.contains("# keep lint table untouched\n[lint]\nunused_variable = \"warn\""), "{manifest}");
+    assert!(
+        manifest.contains(&format!("[target.{host}.dependencies]\nhostdep = {{ path = \"../hostdep2\" }}")),
+        "{manifest}"
+    );
+    assert!(
+        manifest.contains(&format!("[target.{host}.dev-dependencies]\nhostdev = {{ path = \"../hostdev\" }}")),
+        "{manifest}"
+    );
+    assert!(manifest.contains(&format!("[target.{other}.dependencies]\notherdep = {{ path = \"../otherdep\" }}\noptdep = {{ path = \"../optdep\", optional = true }}")), "{manifest}");
+    assert!(
+        manifest.contains(&format!("[target.{other}.dev-dependencies]\notherdev = {{ path = \"../otherdev\" }}")),
+        "{manifest}"
+    );
+
+    // Invalid targets and validation/resolution failures leave both files unchanged.
+    let before_manifest = std::fs::read_to_string(app.join("carrot.toml")).unwrap();
+    let before_lock = std::fs::read_to_string(app.join("carrot.lock")).unwrap();
+    for (args, expected_code, needle) in [
+        (vec!["add", "x", "--path", "../optdep", "--target", "wasm"], 2, "unknown target platform"),
+        (vec!["add", "x", "--path", "../optdep", "--target", "Windows"], 2, "unknown target platform"),
+        (vec!["add", "x", "--path", "../optdep", "--target", "x86_64-unknown-linux-gnu"], 2, "unknown target platform"),
+        (vec!["add", "x", "--path", "../optdep", "--target"], 2, "needs a target platform"),
+        (vec!["add", "x", "--path", "../optdep", "--target", host, "--target", other], 2, "at most one `--target`"),
+        (vec!["add", "x", "--path", "../optdep", "--target", host, "--dev", "--optional"], 1, "cannot be optional"),
+        (vec!["add", "common", "--path", "../common", "--target", host], 1, "declared twice"),
+    ] {
+        let out = carrot(&args, &app, &home);
+        assert_eq!(out.status.code(), Some(expected_code), "{args:?}: {}", stderr(&out));
+        assert!(stderr(&out).contains(needle), "{args:?}: {}", stderr(&out));
+        assert_eq!(
+            std::fs::read_to_string(app.join("carrot.toml")).unwrap(),
+            before_manifest,
+            "{args:?} changed carrot.toml"
+        );
+        assert_eq!(
+            std::fs::read_to_string(app.join("carrot.lock")).unwrap(),
+            before_lock,
+            "{args:?} changed carrot.lock"
+        );
+    }
+
+    // Host target dependencies are active; broken non-host dependencies are not loaded.
+    let run = carrot(&["run"], &app, &home);
+    assert!(run.status.success(), "{}", stderr(&run));
+    assert_eq!(stdout(&run).trim(), "43");
+
+    let test = carrot(&["test"], &app, &home);
+    assert!(test.status.success(), "{}", stderr(&test));
+    assert!(stdout(&test).contains("1 passed, 0 failed"), "{}", stdout(&test));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn add_target_foreign_dependencies_preserve_comments_and_skip_inactive_targets() {
+    let root = temp_dir("1980-target");
+    let home = root.join("home");
+    let app = root.join("app");
+    let host = if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    };
+    let other = if cfg!(windows) { "unix" } else { "windows" };
+
+    let initial_manifest = "\
+[package]
+name = \"app\"
+version = \"0.1.0\"
+
+# keep lint table untouched
+[lint]
+unused_variable = \"warn\"
+";
+    write_file(&app.join("carrot.toml"), initial_manifest);
+    write_file(&app.join("src/main.ct"), "fn main() {}\n");
+
+    // Add target-scoped foreign dependencies for all four registries on a non-host platform.
+    // Because the platform does not match the host, no registry network request is made.
+    for args in [
+        vec!["add", "jslib", "--foreign", "npm", "--version", "^5.0.0", "--target", other, "--offline"],
+        vec![
+            "add",
+            "pylib",
+            "--foreign",
+            "pypi",
+            "--version",
+            "0.116.1",
+            "--foreign-option",
+            "python=\"3.12.16\"",
+            "--target",
+            other,
+            "--offline",
+        ],
+        vec!["add", "rslib", "--foreign", "crates", "--version", "^1.0", "--target", other, "--offline"],
+        vec![
+            "add",
+            "jvmlib",
+            "--foreign",
+            "maven",
+            "--package",
+            "io.ktor:ktor-server-core-jvm",
+            "--version",
+            "3.2.3",
+            "--target",
+            other,
+            "--offline",
+        ],
+    ] {
+        let out = carrot(&args, &app, &home);
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+    }
+
+    // Replace an existing entry in the same target foreign table in place.
+    let replace = carrot(
+        &["add", "jslib", "--foreign", "npm", "--version", "5.1.0", "--target", other, "--offline"],
+        &app,
+        &home,
+    );
+    assert!(replace.status.success(), "{}", stderr(&replace));
+    assert!(stdout(&replace).contains("Replaced foreign dependency `jslib`"), "{}", stdout(&replace));
+
+    let manifest = std::fs::read_to_string(app.join("carrot.toml")).unwrap();
+    assert!(manifest.contains("# keep lint table untouched\n[lint]\nunused_variable = \"warn\""), "{manifest}");
+    assert!(manifest.contains(&format!("[target.{other}.foreign.npm]\njslib = \"5.1.0\"")), "{manifest}");
+    assert!(
+        manifest.contains(&format!(
+            "[target.{other}.foreign.pypi]\npylib = {{ version = \"0.116.1\", python = \"3.12.16\" }}"
+        )),
+        "{manifest}"
+    );
+    assert!(manifest.contains(&format!("[target.{other}.foreign.crates]\nrslib = \"^1.0\"")), "{manifest}");
+    assert!(
+        manifest.contains(&format!(
+            "[target.{other}.foreign.maven]\njvmlib = {{ package = \"io.ktor:ktor-server-core-jvm\", version = \"3.2.3\" }}"
+        )),
+        "{manifest}"
+    );
+
+    // Invalid targets, repeated platform targets, and cross-table collisions leave files untouched.
+    let before_manifest = std::fs::read_to_string(app.join("carrot.toml")).unwrap();
+    let before_lock = std::fs::read_to_string(app.join("carrot.lock")).unwrap();
+    for (args, expected_code, needle) in [
+        (vec!["add", "bad", "--foreign", "npm", "--version", "1.0.0", "--target", "bogus"], 2, "unknown target"),
+        (
+            vec!["add", "bad", "--foreign", "npm", "--version", "1.0.0", "--target", host, "--target", other],
+            2,
+            "at most one platform `--target`",
+        ),
+        (
+            vec!["add", "jslib", "--foreign", "npm", "--version", "2.0.0", "--target", host],
+            1,
+            &format!("[target.{other}.foreign.npm]"),
+        ),
+    ] {
+        let out = carrot(&args, &app, &home);
+        assert_eq!(out.status.code(), Some(expected_code), "{args:?}: {}", stderr(&out));
+        assert!(stderr(&out).contains(needle), "{args:?}: {}", stderr(&out));
+        assert_eq!(std::fs::read_to_string(app.join("carrot.toml")).unwrap(), before_manifest);
+        assert_eq!(std::fs::read_to_string(app.join("carrot.lock")).unwrap(), before_lock);
+    }
+
+    // `carrot check` succeeds on the host because none of the non-host foreign dependencies are active.
+    let check = carrot(&["check", "--offline"], &app, &home);
+    assert!(check.status.success(), "{}", stderr(&check));
+
+    // Removing a target-scoped foreign dependency works and keeps unrelated tables and comments.
+    let removed = carrot(&["remove", "jslib", "--foreign", "npm", "--offline"], &app, &home);
+    assert!(removed.status.success(), "{}", stderr(&removed));
+    let after = std::fs::read_to_string(app.join("carrot.toml")).unwrap();
+    assert!(!after.contains("jslib ="), "{after}");
+    assert!(after.contains("# keep lint table untouched\n[lint]\nunused_variable = \"warn\""), "{after}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn target_selection_flags() {
     let root = temp_dir("355");
     let home = root.join("home");

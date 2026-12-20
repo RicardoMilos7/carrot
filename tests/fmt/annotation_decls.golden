@@ -1,0 +1,26 @@
+// Annotation fields and arguments that name declarations.
+annotation Component on struct {
+    message: type impl Clone + Debug,
+    model: struct impl App<message> | Page<message> + Named, // the state
+    init: fn(): i32,
+    view: Option<fn(i32, str): String> = Option.None,
+    kind: enum = Plain,
+    bare: type,
+    done: fn(i32) = finish,
+}
+
+annotation Long {
+    handler: struct impl FirstVeryLongInterfaceName + SecondVeryLongInterfaceName | ThirdVeryLongInterfaceName + FourthOne,
+    callback: fn(
+        FirstVeryLongTypeName,
+        SecondVeryLongTypeName,
+        ThirdVeryLongTypeName,
+        FourthVeryLongTypeName,
+    ): Outcome = run,
+}
+
+#[Component(Msg, model: Counter, init: make<i32>, view: shapes.draw, bare: Pair<i32, List<bool>>)]
+struct Home {}
+
+#[Component(Msg, make<i32>, bare: Option.Some(Counter))]
+struct Other {}

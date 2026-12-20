@@ -121,6 +121,16 @@ impl FnCx<'_> {
                 );
                 return error_expr(span);
             }
+            if name.name == "Type" && self.globals.std_adt_ty("TypeRef").as_ref() == Some(&base.ty) {
+                self.diags.error(
+                    Code::INVALID_COMPUTED_FIELD,
+                    name.span,
+                    "`Type` is known only for a field of `a` after `let a = X.get<A>().unwrap()`, where `X` carries \
+                     `A` and the field names a type; this `TypeRef` is a value of the running program \
+                     (spec/reflection.md, RFL22)",
+                );
+                return error_expr(span);
+            }
             self.diags.error(Code::UNKNOWN_NAME, name.span, format!("no field `{}` on type `{}`", name.name, base.ty));
             return error_expr(span);
         };

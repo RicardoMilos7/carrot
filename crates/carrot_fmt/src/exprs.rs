@@ -317,6 +317,11 @@ impl Fmt<'_> {
     /// `(args)`: the arguments of a call. The last one may stay on the line of the call when it is a closure or a
     /// literal that breaks inside itself.
     pub(crate) fn call_args(&mut self) -> R<D> {
+        self.args_list(|f| f.expr())
+    }
+
+    /// The `(...)` of a call or an annotation, with `value` reading each argument's expression.
+    pub(crate) fn args_list(&mut self, value: impl Fn(&mut Self) -> R<Ex>) -> R<D> {
         let mut hugs: Vec<bool> = Vec::new();
         let list = self.delimited(&TokenKind::LParen, &TokenKind::RParen, |f| {
             let mut parts = Vec::new();
@@ -329,7 +334,7 @@ impl Fmt<'_> {
                 parts.push(f.tok_doc());
                 parts.push(space());
             }
-            let value = f.expr()?;
+            let value = value(f)?;
             hugs.push(value.hug);
             parts.push(value.doc);
             if f.at(&TokenKind::If) {

@@ -1,5 +1,7 @@
 ---
 import RadishLayout from '../components/RadishLayout.astro';
+import Sparkle from '../components/radish/Sparkle.astro';
+import '../styles/radish-home.css';
 import LiveExample from '../components/radish/LiveExample.astro';
 const base = import.meta.env.BASE_URL;
 const title = 'Radish';
@@ -9,30 +11,11 @@ const guideHref = (doc: string) => {
     const [page, anchor] = doc.split('#');
     return radish('docs/' + (page ? page + '/' : '') + (anchor ? '#' + anchor : ''));
 };
-const highlights = [
-    'Typed messages',
-    'Retained layout',
-    'Stable keys',
-    'Software renderer',
-    'Headless tests',
-    'GPU ready',
-];
+const highlights = ['Desktop + browser', 'Typed messages', 'Headless tests', 'GPU rendering'];
 const principles = [
-    {
-        number: '01',
-        title: 'Own your state.',
-        copy: 'The app model holds the data. A view is an owned description, and only update handles messages.',
-    },
-    {
-        number: '02',
-        title: 'Keep what didn’t change.',
-        copy: 'Stable keys preserve focus and identity. The software renderer tracks damage instead of repainting every tile.',
-    },
-    {
-        number: '03',
-        title: 'Pick the right backend.',
-        copy: 'Desktop, GPU, and headless paths have separate checks. Start with headless tests; verify native behavior on your target OS.',
-    },
+    { number: 'Model', title: 'Keep the state.', copy: 'Pixel Peaks stores one value for the light over the lake.' },
+    { number: 'Message', title: 'Choose Night.', copy: 'The button sends Light.Night to the app’s update method.' },
+    { number: 'View', title: 'Watch the sky change.', copy: 'The same drawing code paints the mountains with a new palette.' },
 ];
 const featured = [
     {
@@ -148,51 +131,48 @@ const guides = [
 
 <RadishLayout {title} {description}>
     <div data-pagefind-body class="dui-home">
-        <section class="dui-hero" aria-labelledby="dui-title">
-            <div class="dui-intro">
-                <p class="dui-eyebrow"><span aria-hidden="true"></span> CARROT / DESKTOP + BROWSER <span class="dui-stage">IN DEVELOPMENT</span></p>
-                <h1 id="dui-title">{title}<span>.</span></h1>
-                <p class="dui-heading"><span>Desktop and browser.</span><span>One model.</span></p>
-                <p class="dui-lede">Build desktop and browser apps with Carrot values and typed messages. Radish keeps a retained view tree, with GPU rendering, a Canvas 2D fallback in the browser, and software rendering for headless tests.</p>
-                <div class="dui-actions">
-                    <a class="dui-primary" href={radish('docs/')}>Read the guide <span aria-hidden="true">↗</span></a>
-                    <a class="dui-secondary" href={radish('examples/')}>See it in action</a>
+        <section class="pop-hero" aria-labelledby="dui-title">
+            <div class="pitch">
+                <h1 class="pop-label" id="dui-title">Radish · A UI framework for Carrot</h1>
+                <p class="headline">One model.<br /><em>Two homes.</em></p>
+                <p class="summary">Build desktop and browser apps in Carrot. Radish keeps your state, messages and views in one place.</p>
+                <div class="pop-actions">
+                    <a href={radish('docs/')}>Get started <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></a>
+                    <a href={radish('examples/')}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg>Examples</a>
                 </div>
-                <dl class="dui-facts" aria-label="Radish at a glance">
-                    <div><dt>Rendering</dt><dd>GPU + software</dd></div>
-                    <div><dt>Testing</dt><dd>Headless pixels</dd></div>
-                    <div><dt>Model</dt><dd>Typed values</dd></div>
-                </dl>
             </div>
-
-            <figure class="dui-capture">
-                <div class="dui-window">
-                    <div class="dui-window-chrome">
-                        <span class="dui-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-                        <span>counter.ct</span>
-                        <span class="dui-native">CARROT RENDER</span>
+            <div class="toy">
+                <div class="dots"></div>
+                <img class="buddy" src={radish('mascot.svg')} alt="" width="260" height="206" />
+                <div class="flash"><Sparkle /><Sparkle /><Sparkle /></div>
+                <div class="pop-window">
+                    <div class="pop-bar">
+                        <span class="live">Preview</span><strong>Pixel Peaks</strong>
+                        <a href={radish('examples/?view=code#peaks')} aria-label="View Pixel Peaks source" title="View source">
+                            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg>
+                        </a>
+                        <a href={radish('examples/#peaks')} aria-label="Open Pixel Peaks full page" title="Open full page">
+                            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5m6 0h5v5M4 15v5h5m6 0h5v-5"/></svg>
+                        </a>
                     </div>
-                    <LiveExample id="counter" title="Radish counter" base={base}>
-                    <img class="dui-capture-day" src={radish('counter-day.png')} width="900" height="532" alt="The Carrot counter app in its light palette, showing count 6, minus and plus buttons, and a half-filled progress indicator." />
-                    <img class="dui-capture-night" src={radish('counter-night.png')} width="900" height="532" alt="The same Carrot counter app in its dark palette, rendered by the framework." />
+                    <LiveExample id="peaks" title="Pixel Peaks" base={base} autoplay>
+                        <img src={radish('peaks.png')} width="900" height="532" alt="Pixel Peaks at dusk with mountains reflected in a lake." />
                     </LiveExample>
                 </div>
-                <figcaption>Run the counter here or open its browser source in the examples. The still previews come from the software renderer.</figcaption>
-            </figure>
+                <div class="scribble">
+                    <svg class="sketch" aria-hidden="true" viewBox="0 0 145 65" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M3 9c47 72 109 33 86 13-21-19-67 42 51 24m-10-10 12 10-13 11"/></svg>
+                    Try changing the light!
+                </div>
+            </div>
         </section>
-
-        <section class="dui-highlights" aria-label="Framework highlights">
-            <ul>
-                {highlights.map((item) => <li>{item}</li>)}
-            </ul>
-        </section>
+        <div class="tape">{highlights.map((item) => <span><Sparkle />{item}</span>)}</div>
 
         <section class="dui-band-section" aria-labelledby="dui-principles-title">
             <header class="dui-section-head">
                 <p class="dui-eyebrow"><span aria-hidden="true"></span> 01 / THE MODEL</p>
                 <div class="dui-section-heading">
-                    <h2 id="dui-principles-title">Small ideas,<br />every frame.</h2>
-                    <p>Radish keeps the data flow honest and the rendering path observable, from the first message to the last pixel.</p>
+                    <h2 id="dui-principles-title">One trip through the update loop</h2>
+                    <p>Try changing the light in Pixel Peaks, then follow that change through the app.</p>
                 </div>
             </header>
             <div class="dui-band">
@@ -207,6 +187,28 @@ const guides = [
             <p class="dui-band-more">
                 <a class="dui-text-link" href={radish('architecture/')}>Explore the architecture <span aria-hidden="true">↗</span></a>
             </p>
+        </section>
+
+        <section class="dui-gallery" aria-labelledby="counter-title">
+            <div class="dui-gallery-copy">
+                <h2 id="counter-title">Start with a counter.</h2>
+                <p>Use a pair of buttons to explore the same update loop in a smaller app.</p>
+                <a class="dui-text-link" href={radish('examples/?view=code#counter')}>Read the Carrot source ↗</a>
+            </div>
+            <figure class="dui-capture">
+                <div class="dui-window">
+                    <div class="dui-window-chrome">
+                        <span class="dui-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                        <span>counter.ct</span>
+                        <span class="dui-native">CARROT RENDER</span>
+                    </div>
+                    <LiveExample id="counter" title="Radish counter" base={base}>
+                    <img class="dui-capture-day" src={radish('counter-day.png')} width="900" height="532" alt="The Carrot counter app in its light palette, showing count 6, minus and plus buttons, and a half-filled progress indicator." />
+                    <img class="dui-capture-night" src={radish('counter-night.png')} width="900" height="532" alt="The same Carrot counter app in its dark palette, rendered by the framework." />
+                    </LiveExample>
+                </div>
+                <figcaption>Run the counter here or open its browser source in the examples. The still previews come from the software renderer.</figcaption>
+            </figure>
         </section>
 
         <section class="dui-gallery" aria-labelledby="dui-gallery-title">

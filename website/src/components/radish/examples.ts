@@ -9,6 +9,7 @@ export interface RadishExampleGuide {
 
 interface RadishExampleDefinition {
 	id: string;
+	sourceFile?: string;
 	category: string;
 	title: string;
 	description: string;
@@ -29,6 +30,28 @@ export interface RadishExample extends RadishExampleDefinition {
 }
 
 const definitions: RadishExampleDefinition[] = [
+	{
+		id: 'peaks',
+		sourceFile: 'website/browser-examples/peaks.ct',
+		category: 'Drawing',
+		title: 'Pixel Peaks',
+		description: 'Switch the light over a mountain lake. One typed message changes the entire palette.',
+		points: ['One model holds the time of day', 'The canvas draws the same scene with three palettes'],
+		image: 'peaks.png',
+		imageAlt: 'A pink sunset reflected in a mountain lake, with Dawn, Dusk and Night buttons.',
+		guide: { label: 'Draw a custom view', href: 'docs/rendering/' },
+	},
+	{
+		id: 'loom',
+		sourceFile: 'website/browser-examples/loom.ct',
+		category: 'Drawing',
+		title: 'Print workshop',
+		description: 'Shuffle the tiles, change the inks or reset the print. Each motif uses the same clipped drawing area.',
+		points: ['The seed determines the pattern', 'Ink changes preserve the tile layout'],
+		image: 'loom.png',
+		imageAlt: 'A geometric print of circles, stripes and arcs with controls for changing the tiles and inks.',
+		guide: { label: 'Draw a custom view', href: 'docs/rendering/' },
+	},
 	{
 		id: 'counter',
 		category: 'Getting started',
@@ -230,7 +253,7 @@ const definitions: RadishExampleDefinition[] = [
 // The static generator, browser asset builder and example checker share this exact source.
 const root = new URL('../../../../', import.meta.url);
 export const examples: RadishExample[] = definitions.map((example) => {
-    const sourceFile = `packages/radish/browser-examples/${example.id}.ct`;
+    const sourceFile = example.sourceFile ?? `packages/radish/browser-examples/${example.id}.ct`;
     return {
         ...example,
         sourceFile,

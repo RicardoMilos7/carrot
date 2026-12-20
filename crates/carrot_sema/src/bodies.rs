@@ -236,6 +236,17 @@ impl Sema<'_> {
                     demand.note_ty(&local.ty);
                 }
                 demand.expr(&c.value);
+                // No body creates the closure of a constant (an annotation's function field, `spec/reflection.md`,
+                // RFL20), so one that an earlier round froze is walked from here.
+                let closures = closures.borrow();
+                let mut stack = closure_ids_in_expr(&c.value);
+                let mut seen: HashSet<usize> = HashSet::default();
+                while let Some(id) = stack.pop() {
+                    if seen.insert(id) {
+                        demand.walk_function(&closures[id].func);
+                        stack.extend(closure_ids(&closures[id].func.body));
+                    }
+                }
                 self.clean_const_deps[i] = Some(demand.take_recording());
             } else {
                 for local in &c.locals {
@@ -1116,10 +1127,10 @@ impl tir::visit::Visit for ClosureFinder {
     }
 }
 
-/// The closures an expression creates directly.
+/// The closures an expression creates directly, the expression itself included.
 fn closure_ids_in_expr(e: &tir::Expr) -> Vec<usize> {
     let mut finder = ClosureFinder(Vec::new());
-    tir::visit::walk_expr(&mut finder, e);
+    tir::visit::Visit::expr(&mut finder, e);
     finder.0
 }
 

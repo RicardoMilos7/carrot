@@ -250,8 +250,9 @@ features on the command line with `--features <list>`, `--no-default-features`, 
 
 ## Target-specific dependencies and libraries
 
-A target table applies only on one host platform. The platform is a plain name — `windows`, `linux`, `macos`, or
-`unix` (Linux and macOS) — followed by the table kind: `dependencies`, `dev-dependencies`, or `link`. For example a
+A target table applies only on one host platform. The platform is a plain name — `windows`, `linux`, `macos`,
+`wasi`, `browser`, or `unix` (Linux and macOS) — followed by the table kind: `dependencies`, `dev-dependencies`,
+`link`, or `foreign.<registry>` (`npm`, `pypi`, `crates`, or `maven`). For example a
 package can link `advapi32` on Windows and `dl` on Unix:
 
 ```toml
@@ -334,11 +335,15 @@ $ carrot uninstall colors
 ```console
 $ carrot add geo --path ../geo
 $ carrot add testkit --path ../testkit --dev
+$ carrot add winutil --path ../winutil --target windows
+$ carrot add unixtest --path ../unixtest --target unix --dev
 $ carrot add colors --git https://example.com/colors.git --tag v1 --version "^1.0" --features loud
 $ carrot remove geo
 ```
 
-`--dev` declares in `[dev-dependencies]`; `--optional`, `--version`, `--features`, and `--no-default-features`
+`--dev` declares in `[dev-dependencies]`; `--target <platform>` declares in `[target.<platform>.dependencies]` (or
+`[target.<platform>.dev-dependencies]` with `--dev`) for `windows`, `linux`, `macos`, `wasi`, `browser`, or `unix`;
+`--optional`, `--version`, `--features`, and `--no-default-features`
 write the same keys by hand. There is no `--build` table: a package's `build.ct` uses its normal
 `[dependencies]`. A failed `add` or `remove` changes neither file. Typos are answered with the closest name:
 removing `geoo` suggests `geo`, and a misspelled manifest key such as `versoin` suggests `version`.

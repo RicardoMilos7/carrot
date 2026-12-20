@@ -222,6 +222,8 @@ fn type_text(t: &Type) -> String {
         TypeKind::Fn { .. } => "Fn(..)".to_string(),
         TypeKind::Const(e) => expr_text(e),
         TypeKind::Never => "!".to_string(),
+        // Only an annotation field has one, and nothing is derived for an annotation.
+        TypeKind::Decl(_) => "type".to_string(),
     }
 }
 

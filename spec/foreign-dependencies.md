@@ -8,7 +8,9 @@ transitive packages for all supported targets, regardless of which generated bin
 
 ## FD1. Declaration and target
 
-In `carrot.toml`, use one of `[foreign.npm]`, `[foreign.pypi]`, `[foreign.crates]`, or `[foreign.maven]`.
+In `carrot.toml`, use one of `[foreign.npm]`, `[foreign.pypi]`, `[foreign.crates]`, or `[foreign.maven]` — or their
+target-specific forms `[target.<platform>.foreign.<registry>]` where `<platform>` is `windows`, `linux`, `macos`,
+`wasi`, `browser`, or `unix` (PKG27).
 The key is the Carrot module name. The short form uses that name as the registry package name. The inline form gives
 the external `package` name, a `version` requirement, and registry-specific options.
 
@@ -95,9 +97,13 @@ foreign code. `build`, `run`, and `test` prepare bindings and link or stage the 
 The declared artifacts and generated adapters are compilation dependencies. Changes have to invalidate subsequent builds.
 
 The foreign edit form is `carrot add <alias> --foreign <registry> --version <requirement>` with optional
-`--package <coordinate>`, repeated `--foreign-option <key=TOML-value>`, `--target <triple>`, `--offline`,
-and `--manifest-path <path>`. For registry crates, `--features` and `--no-default-features` are conveniences.
-`carrot remove <alias> --foreign <registry>` removes the declaration and its pins. Edits preserve surrounding
+`--package <coordinate>`, repeated `--foreign-option <key=TOML-value>`, `--target <platform|triple>`, `--offline`,
+and `--manifest-path <path>`. A platform key (`windows`, `linux`, `macos`, `wasi`, `browser`, or `unix`) declares into
+`[target.<platform>.foreign.<registry>]` (inactive platforms are validated without fetching on non-matching hosts); a
+build target triple prepares bindings for that target, and both forms may be given together. For registry crates,
+`--features` and `--no-default-features` are conveniences.
+`carrot remove <alias> --foreign <registry> [--target <platform|triple>]` removes the declaration (from `[foreign.<registry>]`
+or `[target.<platform>.foreign.<registry>]`) and its pins. Edits preserve surrounding
 comments and line endings, validate the proposed manifest in memory, and write neither manifest nor lock when
 validation, foreign or ordinary package resolution, or artifact integrity checking fails. Cache verification and staging are permitted before an
 edit succeeds.

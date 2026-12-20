@@ -99,7 +99,7 @@ pub(crate) fn decl_key(parts: &[&str]) -> u64 {
 }
 
 /// The kind `Type.kind` reports, as the name of a `TypeKind` variant.
-fn kind_name(ty: &Ty) -> &'static str {
+pub(super) fn kind_name(ty: &Ty) -> &'static str {
     match ty {
         Ty::Struct(_) => "Struct",
         Ty::Enum(_) => "Enum",
@@ -120,7 +120,7 @@ fn kind_name(ty: &Ty) -> &'static str {
 }
 
 impl FnCx<'_> {
-    fn text_lit(&self, s: &str, span: Span) -> tir::Expr {
+    pub(super) fn text_lit(&self, s: &str, span: Span) -> tir::Expr {
         let literal = mk(tir::ExprKind::Str(s.to_string()), Ty::Str, span);
         mk(tir::ExprKind::Builtin(tir::Builtin::StringFrom, vec![literal]), Ty::String, span)
     }
@@ -195,7 +195,7 @@ impl FnCx<'_> {
     }
 
     /// The `TypeKind` value of `ty` (RFL2).
-    fn kind_value(&mut self, ty: &Ty, span: Span) -> tir::Expr {
+    pub(super) fn kind_value(&mut self, ty: &Ty, span: Span) -> tir::Expr {
         let Some(ref kind_ty @ Ty::Enum(ref adt)) = self.globals.std_adt_ty("TypeKind") else {
             self.diags.error(Code::INVALID_REFLECTION, span, "`kind` needs the standard library's `TypeKind`");
             return error_expr(span);
@@ -249,7 +249,7 @@ impl FnCx<'_> {
 
     /// `Type.path` (RFL2): the package's name, then the type as the checker prints it, with its module path and
     /// its arguments (`shapes.geometry.Square`, `app.Pair<i32, app.Leaf>`). A built-in type has no package.
-    fn full_type_path(&self, ty: &Ty) -> String {
+    pub(super) fn full_type_path(&self, ty: &Ty) -> String {
         let package = match ty {
             Ty::Struct(a) => Some(self.globals.struct_pkg[a.id]),
             Ty::Enum(a) => Some(self.globals.enum_pkg[a.id]),
@@ -448,7 +448,10 @@ impl FnCx<'_> {
     pub(super) fn reflect_type_path(&mut self, e: &ast::Expr) -> Option<Ty> {
         let ast::ExprKind::Field(base, member) = &e.kind else { return None };
         match member.name.as_str() {
-            "Type" => self.reflect_var(base).and_then(ReflectItem::item_ty).cloned(),
+            "Type" => match self.reflect_var(base).and_then(ReflectItem::item_ty) {
+                Some(ty) => Some(ty.clone()),
+                None => self.annotation_field_type(base),
+            },
             "Element" => {
                 let base_ty = match self.type_path(base)? {
                     PathTy::Ty(ty) => ty,
@@ -771,6 +774,7 @@ impl FnCx<'_> {
                 ast::ExprKind::TypeArgs(base, _) => {
                     matches!(&base.kind, ast::ExprKind::Field(_, m) if m.name == "has")
                 }
+                ast::ExprKind::Field(..) => self.annotation_field_given(callee).is_some(),
                 _ => false,
             },
             _ => false,
@@ -841,6 +845,9 @@ impl FnCx<'_> {
             ast::ExprKind::Call(callee, args) if args.is_empty() => {
                 if let Some(answer) = self.implements_known(callee) {
                     return answer.map(Known::Bool);
+                }
+                if let Some(given) = self.annotation_field_given(callee) {
+                    return Some(Known::Bool(given));
                 }
                 self.annotation_has_known(callee).map(Known::Bool)
             }
@@ -935,7 +942,7 @@ fn element_ty(ty: &Ty, written: &str) -> Option<Ty> {
 }
 
 /// How a type path was written, for messages.
-fn e_name(e: &ast::Expr) -> String {
+pub(super) fn e_name(e: &ast::Expr) -> String {
     match &e.kind {
         ast::ExprKind::Name { name, .. } => name.name.clone(),
         ast::ExprKind::Field(base, member) => format!("{}.{}", e_name(base), member.name),

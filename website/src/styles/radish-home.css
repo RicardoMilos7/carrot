@@ -1,0 +1,354 @@
+.pop-hero {
+    width: min(89vw, 85rem);
+    margin: 0 auto;
+    display: grid;
+    grid-template-columns: 49% 49%;
+    gap: 2%;
+    align-items: center;
+    min-height: clamp(560px, calc(100svh - 168px), 870px);
+    padding: clamp(140px, 10.8vw, 180px) 0 90px;
+}
+.headline {
+    font: 780 clamp(60px, 6.64vw, 111px)/1 'Fraunces Variable';
+    letter-spacing: -0.052em;
+    margin: 22px 0;
+}
+.headline em {
+    color: #eb364e;
+    font-weight: 700;
+}
+.pop-label {
+    font: 800 14px 'Nunito Variable';
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+    gap: 10px;
+}
+
+.pitch .summary {
+    max-width: 39ch;
+}
+.pop-actions {
+    margin-top: 32px;
+}
+.pop-actions a:first-child,
+.pop-actions a:last-child {
+    border-radius: 100px;
+    font-size: 17px;
+    font-weight: 850;
+    font-family: 'Nunito Variable';
+}
+.pop-actions a:first-child {
+    background: #ff5867;
+    color: var(--outline);
+}
+.pop-actions a:last-child {
+    background: #fffdf6;
+}
+.toy {
+    position: relative;
+    margin: 14px 3% 0;
+}
+
+.pop-bar {
+    background: #ffdc75;
+    border-bottom: 3px solid;
+}
+.pop-bar strong {
+    font: 900 16px 'Nunito Variable';
+}
+.buddy {
+    position: absolute;
+    width: 34%;
+    left: 33%;
+    bottom: calc(100% - 15px);
+    z-index: 2;
+    pointer-events: none;
+    transform: rotate(3deg);
+    transform-origin: bottom;
+}
+.dots {
+    position: absolute;
+    inset: -14% -9% -14%;
+    border-radius: 50%;
+    background: radial-gradient(#ffab9a 1.45px, transparent 1.7px) 0 0/10px 10px;
+}
+.flash svg {
+    position: absolute;
+    width: 8%;
+    z-index: 2;
+}
+.flash svg:first-child {
+    top: -15%;
+    left: 13%;
+    transform: rotate(-12deg);
+}
+.flash svg:nth-child(2) {
+    right: -5%;
+    top: -10%;
+    width: 11%;
+    transform: rotate(12deg);
+}
+.flash svg:last-child {
+    left: -6%;
+    bottom: 6%;
+    width: 10%;
+    --star: #f89caa;
+}
+.scribble {
+    position: absolute;
+    right: 6%;
+    top: calc(100% + 17px);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    transform: rotate(-4deg);
+    font: italic 600 18px 'Fraunces Variable';
+}
+.sketch {
+    width: 80px;
+    transform: rotate(180deg);
+}
+.tape {
+    display: flex;
+    align-items: center;
+    justify-content: space-evenly;
+    gap: 16px;
+    border-block: 2.5px solid;
+    background: #ffb8c5;
+    padding: 20px 0;
+    font: 850 clamp(17px, 1.5vw, 26px) 'Nunito Variable';
+    letter-spacing: -0.03em;
+}
+.tape span {
+    display: flex;
+    align-items: center;
+    gap: 1.8vw;
+}
+.tape svg {
+    width: 1.25em;
+}
+
+#main .pop-hero {
+    --outline: #281a30;
+}
+.pop-label,
+.pop-label::before,
+.pop-actions,
+.pop-actions a,
+.pop-bar,
+.live {
+    display: flex;
+    align-items: center;
+}
+.pop-label::before,
+.live::before {
+    content: '';
+    border-radius: 50%;
+    background: #fa4057;
+    box-sizing: border-box;
+    width: 12px;
+    height: 12px;
+    border: 2px solid;
+}
+.pitch .summary {
+    font-size: clamp(17px, 1.35vw, 22px);
+    line-height: 1.55;
+}
+.pop-actions {
+    gap: 16px;
+    flex-wrap: wrap;
+}
+.pop-hero .pop-actions a {
+    padding: 15px 23px;
+    justify-content: center;
+    gap: 0.55em;
+    text-decoration: none;
+    border: 2.5px solid var(--outline);
+    box-shadow: 4px 4px var(--outline);
+    color: var(--outline);
+}
+.pop-actions a:hover {
+    transform: translateY(-2px);
+}
+.pop-actions svg,
+.pop-bar svg {
+    width: 1.2em;
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.9;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+.buddy {
+    height: auto;
+}
+.flash {
+    pointer-events: none;
+    color: var(--outline);
+}
+.pop-window {
+    position: relative;
+    overflow: hidden;
+    border: 3px solid var(--outline);
+    border-radius: 16px;
+    box-shadow: 7px 8px var(--outline);
+    color: var(--outline);
+}
+.pop-bar {
+    min-height: 46px;
+    padding: 0 16px;
+    gap: 15px;
+    font-size: 14px;
+}
+.pop-bar strong {
+    position: absolute;
+    left: 50%;
+    transform: translateX(-50%);
+}
+.pop-bar a:first-of-type {
+    margin-left: auto;
+}
+.live {
+    gap: 7px;
+    font:
+        12px 'Fragment Mono',
+        monospace;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+}
+.live::before {
+    background: #52d993;
+    width: 9px;
+    height: 9px;
+    border-width: 1px;
+}
+.pop-window [data-radish-still] img {
+    display: block;
+    width: 100%;
+    height: auto;
+    aspect-ratio: 1.7;
+}
+.tape {
+    color: #281a30;
+}
+.tape svg,
+.flash svg {
+    display: block;
+}
+html[data-theme='dark'] .headline em {
+    color: #ff8194;
+}
+html[data-theme='dark'] .dots {
+    opacity: 0.29;
+}
+
+@media (max-width: 1060px) {
+    .pop-actions a:first-child,
+    .pop-actions a:last-child {
+        padding: 13px 18px;
+        font-size: 15px;
+    }
+    .pop-label {
+        font-size: 12px;
+    }
+    .headline {
+        font-size: 6.7vw;
+    }
+}
+@media (max-width: 820px) {
+    .pop-hero {
+        display: flex;
+        flex-direction: column;
+        align-items: stretch;
+        max-width: 570px;
+        padding: 50px 0 90px;
+        gap: 0;
+    }
+    .pitch {
+        text-align: center;
+    }
+    .pop-label,
+    .pop-actions {
+        justify-content: center;
+    }
+    .headline {
+        font-size: clamp(50px, 11vw, 86px);
+        margin: 16px 0;
+    }
+    .pitch .summary {
+        margin: auto;
+    }
+    .pop-actions {
+        margin-top: 22px;
+    }
+    .toy {
+        margin: 31% 3% 0;
+    }
+    .tape {
+        flex-wrap: wrap;
+        padding: 16px;
+    }
+}
+@media (max-width: 620px) {
+    .pop-hero {
+        padding: 35px 0 90px;
+        width: 90vw;
+    }
+    .pop-label {
+        font-size: 11px;
+    }
+    .headline {
+        font-size: 12.3vw;
+    }
+    .pitch .summary {
+        max-width: 34ch;
+        font-size: 16px;
+    }
+    .pop-actions {
+        margin-top: 18px;
+        gap: 12px;
+    }
+    .pop-actions a:first-child,
+    .pop-actions a:last-child {
+        padding: 12px 14px;
+        font-size: 14px;
+    }
+    .pop-bar {
+        min-height: 38px;
+        gap: 9px;
+        padding: 0 10px;
+    }
+    .pop-bar strong {
+        font-size: 14px;
+    }
+    .buddy {
+        bottom: calc(100% - 10px);
+    }
+    .pop-window {
+        box-shadow: 4px 5px var(--outline);
+    }
+    .pop-window [data-radish-still] img {
+        aspect-ratio: 1.5;
+    }
+    .scribble {
+        font-size: 15px;
+        top: calc(100% + 10px);
+    }
+    .tape {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        font-size: 14px;
+        gap: 8px;
+    }
+}
+@media (prefers-reduced-motion: no-preference) {
+    .buddy {
+        animation: peek 0.42s ease-out;
+    }
+    @keyframes peek {
+        from {
+            transform: translateY(15%) rotate(-7deg);
+            opacity: 0;
+        }
+    }
+}

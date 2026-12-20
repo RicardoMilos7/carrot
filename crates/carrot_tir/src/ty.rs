@@ -354,7 +354,7 @@ impl Ty {
 /// The standard library types that used to be declared in the `std` root module. They are ordinary Carrot types, each
 /// now declared in the standard module of its subject (`std.list.List`, `std.io.IoError`), and messages and debuggers
 /// still show them by their plain name, as they did before the move.
-pub const STD_PLAIN_TYPES: [&str; 33] = [
+pub const STD_PLAIN_TYPES: [&str; 34] = [
     "AllocError",
     "AnyError",
     "ArrayIntoIter",
@@ -386,6 +386,7 @@ pub const STD_PLAIN_TYPES: [&str; 33] = [
     "SharedCell",
     "TraceFrame",
     "TryFromIntError",
+    "TypeRef",
     "VariantInfo",
     "Windows",
 ];

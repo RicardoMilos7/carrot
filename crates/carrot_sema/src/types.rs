@@ -170,6 +170,34 @@ impl Globals {
                 };
                 if c { Ty::CPtr(Box::new(value)) } else { value }
             }
+            // An annotation field that takes a declaration (RFL20): a type is held as a `TypeRef`, a function as a
+            // closure value that calls it.
+            ast::TypeKind::Decl(d) => match &d.kind {
+                ast::DeclKind::Fn { params, ret } => Ty::Fn {
+                    sig: std::sync::Arc::new(carrot_tir::FnSig {
+                        variadic: false,
+                        params: params
+                            .iter()
+                            .map(|p| self.resolve_type_bounded(p, self_ty, subst, bounds, module, diags))
+                            .collect(),
+                        ret: Box::new(match ret {
+                            Some(r) => self.resolve_type_bounded(r, self_ty, subst, bounds, module, diags),
+                            None => Ty::Unit,
+                        }),
+                    }),
+                    kind: carrot_tir::FnKind::Fn,
+                    borrowed: false,
+                    send: carrot_tir::FnSend::yes(),
+                },
+                _ => self.std_adt_ty("TypeRef").unwrap_or_else(|| {
+                    diags.error(
+                        Code::INVALID_ANNOTATION_DECL,
+                        ty.span,
+                        "a field that takes a type needs the standard library's `TypeRef`, which is not available",
+                    );
+                    Ty::Error
+                }),
+            },
             ast::TypeKind::Path(segments) if segments.len() == 1 => {
                 self.resolve_path_segment(module, &segments[0], ty.span, self_ty, subst, bounds, diags)
             }
@@ -192,6 +220,22 @@ impl Globals {
                     if let Some(ty) = self.resolve_shorthand_projection(segments, self_ty, subst, bounds, module, diags)
                     {
                         return ty;
+                    }
+                    // `a.model.Type` of an annotation's value the checker does not know (RFL22).
+                    if names.len() == 2 && segments.last().is_some_and(|s| s.name.name == "Type") {
+                        diags.error(
+                            Code::INVALID_COMPUTED_FIELD,
+                            ty.span,
+                            format!(
+                                "`{}.Type` is not known here: `{}` must be bound by `let {} = X.get<A>().unwrap()`, \
+                                 where `X` carries `A`, and its field `{}` must name a type",
+                                names.join("."),
+                                names[0],
+                                names[0],
+                                names[1]
+                            ),
+                        );
+                        return Ty::Error;
                     }
                     diags.error(Code::UNKNOWN_NAME, ty.span, format!("unknown module `{}`", names.join(".")));
                     return Ty::Error;
@@ -1116,6 +1160,10 @@ fn reflect_type_path(
     }
     let lookup = |name: &str| subst.iter().rev().find(|(n, _)| n == name).map(|(_, t)| t.clone());
     let (mut ty, rest) = match segments {
+        // `a.model.Type`: the type a field of the annotation value `a` names (RFL22).
+        [first, field, third, rest @ ..] if third.name.name == "Type" => {
+            (lookup(&format!("{}.{}.Type", first.name.name, field.name.name))?, rest)
+        }
         [first, second, rest @ ..] if second.name.name == "Type" => {
             (lookup(&format!("{}.Type", first.name.name))?, rest)
         }

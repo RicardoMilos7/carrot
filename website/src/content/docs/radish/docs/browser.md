@@ -7,19 +7,31 @@ The browser runner uses the same Radish `App`, typed messages, and views as the
 desktop runner. The browser owns the frame loop, canvas, and input. Mount the
 app explicitly instead of opening a desktop window. [Try the running examples](../../examples/).
 
+Use the menu or the previous and next arrows to switch apps. The examples
+try WebGPU first. The status below the preview shows which renderer is running.
+If WebGPU is unavailable, the app uses Canvas 2D. To force software rendering,
+select **Stop**, choose **Canvas 2D**, then select **Run example**.
+
+In [Pixel Peaks](../../examples/#peaks),
+choose **Night** to redraw the lake. In [Print workshop](../../examples/#loom),
+choose **Shuffle** to change the pattern or **Inks** to keep the layout and
+change its colors. Select **1:1** to use the original window size. **Save PNG**
+downloads the current frame. The **Carrot source** tab shows the program
+compiled for that example and lets you copy or download it.
+
 ## Build and serve an app
 
 Start from the [browser counter source](https://github.com/RicardoMilos7/carrot/blob/main/packages/radish/browser-examples/counter.ct).
 Its entry point is the initial-model factory:
 
 ```text
-#[radish_app(types: app_types<Counter, Msg>())]
+#[radish_app(model: Counter, message: Msg)]
 fn init(): Counter {
     Counter { count: 0 }
 }
 ```
 
-The annotation is declared by the Radish package. The Radish CLI reads its metadata and generates
+The annotation is declared by the Radish package. The Radish CLI generates a wrapper that reads the typed annotation and provides
 `main` and the browser start, resize, frame, input, and stop exports before invoking Carrot. The generated start export passes the viewport and renderer
 settings from the host to Radish. The counter, update, and view all run in
 compiled Carrot. The same factory works for a desktop build when the app
@@ -67,12 +79,12 @@ combine generated and manual entry points in the same executable.
 
 ## Configure the app from Carrot
 
-Add `browser: "browser_options"` to the annotation to set browser defaults
+Add `browser: browser_options` to the annotation to set browser defaults
 without editing the page. Add `BrowserOptions` and `BrowserRenderMode` to the
 Radish imports:
 
 ```carrot fragment
-#[radish_app(types: app_types<Counter, Msg>(), browser: "browser_options")]
+#[radish_app(model: Counter, message: Msg, browser: browser_options)]
 fn init(): Counter {
     Counter { count: 0 }
 }
@@ -83,7 +95,7 @@ fn browser_options(): BrowserOptions {
 ```
 
 See the [complete configurable counter](../desktop/#start-an-app) for
-both `desktop:` and `browser:` factories on one annotation.
+both the desktop provider and the browser factory on one annotation.
 Only the selected target calls its factory. The size is in CSS pixels;
 zero leaves that axis up to the host. A host can explicitly override
 the renderer, and can supply its own inline canvas sizing. Host capabilities

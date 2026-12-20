@@ -1,20 +1,7 @@
 // A typed civil-date field with a calendar popup. No browser Date conversion.
 use datetime.Date
 
-use radish.{
-    Align,
-    App,
-    DateChange,
-    DateEvent,
-    DatePicker,
-    Element,
-    Style,
-    app_types,
-    column,
-    radish_app,
-    stack_of,
-    text,
-}
+use radish.{Align, App, DateChange, DateEvent, DatePicker, Element, Style, column, radish_app, stack_of, text}
 
 struct Delivery {
     picker: DatePicker,
@@ -61,7 +48,7 @@ fn model(): Result<Delivery> {
     })
 }
 
-#[radish_app(types: app_types<Delivery, DateEvent>())]
+#[radish_app(model: Delivery, message: DateEvent)]
 fn init(): Delivery {
     model().unwrap()
 }

@@ -182,7 +182,10 @@ codec_enum!(TypeKind {
     11 => Ref { mutable, ty },
     12 => Never,
     13 => Infer,
+    14 => Decl(v),
 });
+codec_struct!(DeclType { kind, bounds });
+codec_enum!(DeclKind { 0 => Type, 1 => Struct, 2 => Enum, 3 => Fn { params, ret } });
 codec_struct!(ProjectionType { self_ty, iface, name });
 codec_struct!(Type { kind, span });
 codec_struct!(Block { stmts, span });

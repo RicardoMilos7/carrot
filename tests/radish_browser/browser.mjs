@@ -127,6 +127,21 @@ async function mounted(options, test) {
     }
 }
 
+async function configuredViewport() {
+    const canvas = document.createElement("canvas");
+    document.body.append(canvas);
+    let app;
+    try {
+        app = await mountRadish({canvas, module: source, renderer: "canvas2d"});
+        const rect = app.canvas.getBoundingClientRect();
+        assert(rect.width === 400 && rect.height === 240,
+            `Typed Radish options did not set the canvas size: ${rect.width}×${rect.height}`);
+    } finally {
+        app?.dispose();
+        canvas.remove();
+    }
+}
+
 async function exercise({app, root, snapshots}, expected) {
     await until("first nonblank frame", () => snapshots.size > 0);
     assert(app.renderer === expected || (expected === null && ["canvas2d", "webgpu"].includes(app.renderer)),
@@ -337,6 +352,7 @@ export async function verify() {
     await mounted({}, async state => {
         automatic = await exercise(state, requireWebGpu ? "webgpu" : null);
     });
+    await configuredViewport();
     await mounted({renderer: "canvas2d"}, state => exercise(state, "canvas2d"));
     await mounted({gpu: null}, state => exercise(state, "canvas2d"));
     await adapterRejection();

@@ -49,6 +49,19 @@ assert.match(carrot, /Explore Radish, the desktop and browser UI framework/);
 
 // The gallery leads with playable programs while keeping the original captures as fallbacks.
 assert.ok(examples.includes('WebGPU + Canvas 2D'));
+assert.match(html, /data-autoplay[^>]*data-example-id="peaks"/);
+assert.match(html, /href="[^"]*\/radish\/examples\/\?view=code#peaks"/);
+assert.match(examples, /<select id="example-picker"/);
+for (const page of [html, examples]) {
+    const selectors = [...page.matchAll(/<select data-radish-renderer[^>]*>(.*?)<\/select>/gs)];
+    assert.ok(selectors.length > 0);
+    for (const [, options] of selectors) {
+        assert.match(options, /<option value="auto" selected/, 'WebGPU should be tried first');
+    }
+}
+for (const id of ['peaks', 'loom']) {
+    assert.ok(examples.includes(`<option value="${id}"`), `missing example selector option for ${id}`);
+}
 assert.match(html, /data-radish-live[^>]*data-example-id="counter"/);
 assert.doesNotMatch(examples, /Day and night ready/);
 
@@ -58,6 +71,8 @@ assert.match(examples, /<a href="[^"]*\/radish\/examples\/" aria-current="page">
 assert.match(architecture, /<h1[^>]*>Architecture/);
 assert.match(architecture, /<a href="[^"]*\/radish\/architecture\/" aria-current="page">Architecture<\/a>/);
 assert.match(start, /<a href="[^"]*\/radish\/docs\/" aria-current="page">Docs<\/a>/);
+assert.match(start, /href="[^"]*\/radish\/docs\/audio\/"/);
+assert.match(start, /aria-label="Guide pagination"/);
 const docRoutes = readdirSync(new URL('../src/content/docs/radish/docs/', import.meta.url), { recursive: true })
     .filter((name) => /\.mdx?$/.test(name))
     .map((name) => ('docs/' + name.replaceAll('\\', '/').replace(/\.mdx?$/, '').replace(/(?:^|\/)index$/, '')).replace(/\/$/, ''));

@@ -82,6 +82,40 @@ export async function verify() {
             () => doc.defaultView.customElements.get("radish-live-example"));
         const cards = Array.from(doc.querySelectorAll("[data-radish-live]"));
         assert(cards.length === manifest.length, "Gallery and asset manifest counts differ");
+        assert(cards.every(card => card.querySelector("[data-radish-renderer]").value === "auto"),
+            "The gallery must try WebGPU before software rendering");
+        const picker = doc.querySelector("#example-picker");
+        assert(picker && picker.options.length === manifest.length, "Example menu and manifest differ");
+        const choose = id => {
+            picker.value = id;
+            picker.dispatchEvent(new frame.contentWindow.Event("change", {bubbles:true}));
+        };
+        const active = () => doc.querySelectorAll("[data-example-card]:not([hidden])");
+        await until("Pixel Peaks opens by default", () =>
+            active().length === 1 && active()[0].id === "peaks" && semantic(active()[0], "Night"));
+        if (requireWebGpu) {
+            await until("Pixel Peaks started on WebGPU", () =>
+                doc.querySelector("#peaks canvas")?.dataset.radishRenderer === "webgpu");
+        }
+        assert(active()[0].querySelector(".rdx-guide-link").getBoundingClientRect().bottom <= doc.defaultView.innerHeight,
+            "The default preview pushed the Pixel Peaks guide below the viewport");
+        doc.querySelector('[data-step="-1"]').click();
+        assert(picker.selectedIndex === picker.options.length - 1, "Previous should wrap to the last example");
+        doc.querySelector('[data-step="1"]').click();
+        assert(picker.value === "peaks", "Next should wrap to the first example");
+        choose("loom");
+        await until("Print workshop replaces Pixel Peaks", () =>
+            active().length === 1 && active()[0].id === "loom" && semantic(active()[0], "Inks"));
+        assert(!doc.querySelector("#peaks canvas"), "Changing examples retained the old app");
+        doc.querySelector("[data-size]").click();
+        await until("original canvas size", () => doc.querySelector("#loom canvas")?.getBoundingClientRect().width === 768);
+        doc.querySelector("[data-size]").click();
+        doc.querySelector('[data-view="code"]').click();
+        assert(!doc.querySelector("#loom [data-example-code]").hidden, "Missing Print workshop source");
+        assert(doc.querySelector("[data-size]").getClientRects().length === 0,
+            "The 1:1 control should only appear in the preview");
+        doc.querySelector('[data-view="preview"]').click();
+        stop(cards.find(node => node.dataset.exampleId === "loom"));
         for (const id of manifest) {
             assert(/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id), "Invalid example ID");
             const card = cards.find(node => node.dataset.exampleId === id);
@@ -135,6 +169,17 @@ export async function verify() {
         assert(canvas.getBoundingClientRect().width <= viewport.getBoundingClientRect().width + 1,
             "The live canvas overflows its narrow viewport");
         stop(counter);
+        frame.src = base + "radish/architecture/";
+        const loop = await until("architecture diagram", () => frame.contentDocument?.querySelector(".loop"));
+        await until("architecture page loaded", () => frame.contentDocument.readyState === "complete");
+        loop.querySelector('[data-change="1"]').click();
+        assert(loop.querySelector("[data-msg]").textContent === "Msg.Increment"
+            && loop.querySelector("[data-update]").textContent === "0 + 1 = 1"
+            && loop.querySelector("[data-model]").textContent === "count = 1"
+            && loop.querySelector("output").value === "1", "Increment did not complete the architecture loop");
+        loop.querySelector('[data-change="-1"]').click();
+        assert(loop.querySelector("[data-msg]").textContent === "Msg.Decrement"
+            && loop.querySelector("output").value === "0", "Decrement did not restore the count");
         return "Every live Radish website example rendered; counter interaction, restart and teardown passed";
     } finally {
         frame.remove();

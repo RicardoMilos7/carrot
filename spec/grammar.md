@@ -167,12 +167,19 @@ Field         = { AnnotationList } [ "priv" ] IDENT ":" Type ;
 Derives       = ":" TypePath { "," TypePath } ;
 Packing       = "repr" "(" "packed" [ "(" INT ")" ] ")" ;
 
-(* `annotation Name ...`: metadata declaration (`spec/reflection.md`, RFL16-RFL17). `annotation` is contextual. *)
+(* `annotation Name ...`: metadata declaration (`spec/reflection.md`, RFL16-RFL22). `annotation` is contextual. *)
 AnnotationItem = [ "priv" ] "annotation" IDENT { AnnotationClause } [ "{" [ AnnotationFieldList ] "}" ] ;
 AnnotationClause = ( "on" | "requires" | "conflicts" ) AnnotationClauseName { "," AnnotationClauseName } ;
 AnnotationClauseName = "struct" | "enum" | "fn" | "interface" | IDENT ;
 AnnotationFieldList = AnnotationField { Sep AnnotationField } [ Sep ] ;
-AnnotationField = IDENT ":" Type [ "=" Expr ] ;
+AnnotationField = IDENT ":" ( Type | DeclType | "Option" "<" DeclType ">" ) [ "=" AnnotationValue ] ;
+(* A field that takes a declaration (RFL20). These types are written only here. *)
+DeclType      = ( "type" | "struct" | "enum" ) [ "impl" DeclBounds { "|" DeclBounds } ]
+              | "fn" "(" [ Type { "," Type } [ "," ] ] ")" [ ":" Type ] ;
+DeclBounds    = TypePath { "+" TypePath } ;
+(* The arguments of an annotation and the defaults of its fields may also name an instance, `Pair<i32, bool>` or
+   `make<i32>`, with no call after it. *)
+AnnotationValue = Expr | TypePath ;
 AnnotationList = "#" "[" AnnotationEntry { "," AnnotationEntry } [ "," ] "]" ;
 AnnotationEntry = IDENT [ "(" [ ArgList ] ")" ] ;
 

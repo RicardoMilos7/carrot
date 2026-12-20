@@ -538,6 +538,49 @@ pub enum TypeKind {
     Never,
     /// `_`: a type placeholder inferred from context in local annotations and explicit type arguments.
     Infer,
+    /// `type`, `struct impl App<message>`, or `fn(i32): str`: an annotation field that takes a declaration
+    /// (`spec/reflection.md`, RFL20). The parser accepts it only as the type of an annotation field.
+    Decl(Box<DeclType>),
+}
+
+/// The payload of [`TypeKind::Decl`]: which declarations an annotation field takes.
+#[derive(Debug, Clone)]
+pub struct DeclType {
+    pub kind: DeclKind,
+    /// `impl A + B | C`: the interfaces a type must implement, as alternatives that each list every interface they
+    /// need. Empty when any type of the kind is allowed, and for a function.
+    pub bounds: Vec<Vec<Type>>,
+}
+
+/// The kind of declaration an annotation field takes.
+#[derive(Debug, Clone)]
+pub enum DeclKind {
+    /// `type`: any type.
+    Type,
+    /// `struct`: a struct type.
+    Struct,
+    /// `enum`: an enum type.
+    Enum,
+    /// `fn(A, B): R`: a function with this signature.
+    Fn { params: Vec<Type>, ret: Option<Type> },
+}
+
+impl Type {
+    /// The declaration this annotation field type takes, and whether it is wrapped in `Option<...>`. `None` for a
+    /// type that takes a plain value.
+    pub fn as_decl(&self) -> Option<(&DeclType, bool)> {
+        match &self.kind {
+            TypeKind::Decl(d) => Some((d, false)),
+            TypeKind::Path(segments) => match segments.as_slice() {
+                [segment] if segment.name.name == "Option" => match segment.args.as_slice() {
+                    [Type { kind: TypeKind::Decl(d), .. }] => Some((d, true)),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        }
+    }
 }
 
 /// The payload of [`TypeKind::Projection`], boxed so a type stays small.

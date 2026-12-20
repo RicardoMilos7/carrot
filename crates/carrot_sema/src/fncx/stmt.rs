@@ -8,6 +8,7 @@ use carrot_tir::{self as tir, Ty};
 impl FnCx<'_> {
     pub(super) fn block(&mut self, b: &ast::Block, expect: Option<&Ty>) -> (tir::Block, Ty) {
         self.scopes.push(Default::default());
+        let (outer_subst, outer_bounds) = (self.subst.len(), self.bounds.len());
         let mut stmts = Vec::new();
         let mut tail = None;
         let mut diverges = false;
@@ -15,6 +16,7 @@ impl FnCx<'_> {
             let last = i + 1 == b.stmts.len();
             match s {
                 ast::Stmt::Let { pattern, ty, init, else_block, .. } => {
+                    let source = init;
                     let (declared, infer_vars) = match ty.as_ref() {
                         Some(t) if matches!(t.kind, ast::TypeKind::Infer) => (None, Vec::new()),
                         Some(t) => {
@@ -101,6 +103,7 @@ impl FnCx<'_> {
                             "this pattern always matches, so `let` takes no `else` block",
                         );
                     }
+                    self.bind_annotation_types(pattern, source);
                     stmts.push(tir::Stmt::Let(pat, init, else_checked));
                 }
                 ast::Stmt::Expr(e) => {
@@ -115,6 +118,8 @@ impl FnCx<'_> {
             }
         }
         self.scopes.pop();
+        self.subst.truncate(outer_subst);
+        self.bounds.truncate(outer_bounds);
         let ty = match &tail {
             Some(e) if !(diverges && e.ty == Ty::Unit) => e.ty.clone(),
             _ if diverges => Ty::Never,

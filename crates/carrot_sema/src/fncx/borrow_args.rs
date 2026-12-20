@@ -82,7 +82,7 @@ impl FnCx<'_> {
     pub(super) fn deprecates(&self) -> bool {
         self.globals.edition_of(self.module) == crate::Edition::E2026
             && !self.generated
-            && (self.symbolic || self.subst.is_empty())
+            && (self.symbolic || !self.in_generic())
     }
 
     /// How edition 2027 writes a parameter of this function that is written in the pre-2027 forms: `Ref` when it
@@ -350,7 +350,7 @@ impl FnCx<'_> {
         // the written form is judged, and the borrow is dropped here.
         // A parameter written before edition 2027 that borrows (read-only) takes `&place` too: the borrow is the
         // internal convention whatever the call writes (the bridge, BP12 item 4, BP14).
-        if (!self.symbolic && !self.subst.is_empty()) || legacy_borrow(p) {
+        if (!self.symbolic && self.in_generic()) || legacy_borrow(p) {
             return self.expr_arg(inner, hint, false);
         }
         let d = self.diags.error(
@@ -370,7 +370,7 @@ impl FnCx<'_> {
     /// The same holds for any parameter written before edition 2027 that borrows: a 2027 body (an interface's default
     /// method in `std`, say) may pass a `&Self` value to a 2024 impl's read-only `Copy` parameter.
     fn instance_value_arg(&mut self, e: tir::Expr, p: &ParamSig) -> tir::Expr {
-        if (self.symbolic || self.subst.is_empty()) && !legacy_borrow(p) {
+        if (self.symbolic || !self.in_generic()) && !legacy_borrow(p) {
             return e;
         }
         match &e.ty {

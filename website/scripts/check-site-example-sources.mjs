@@ -15,7 +15,7 @@ assert.equal(documentationSource('test \"native\" {}', { radish: true, info: 'no
 assert.match(tests.source, /fn main\(\) \{\}/);
 assert.equal(documentationSource('fn helper() {}', { radish: true }).command, 'run');
 
-const annotated = '#[radish_app(Counter, Msg)]\nfn init(): Counter { Counter.new() }';
+const annotated = '#[radish_app(model: Counter, message: Msg)]\nfn init(): Counter { Counter.new() }';
 assert.deepEqual(documentationSource(annotated, { radish: true, info: 'no-run' }), { source: annotated, command: 'check' });
 assert.deepEqual(documentationSource(annotated, { radish: true }), { source: annotated, command: 'check' });
 

@@ -751,7 +751,7 @@ fn implicit_official_deps_with(
     let mut used = BTreeSet::new();
     let target = carrot_tir::target::current();
     // Common adapter dependencies must not appear/disappear when a generated source is (re)prepared.
-    for dependency in manifest.foreign.iter().filter(|dep| potential || dep.kind.supports_target(target.triple())) {
+    for dependency in manifest.foreign.iter().filter(|dep| potential || dep.active_on(target.triple())) {
         use foreign::Kind;
         let adapters: &[&str] = match dependency.kind {
             Kind::Npm if potential => &["browser", "javascript", "json"],
@@ -2395,7 +2395,9 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
             if section == "features" {
                 features_section = true;
             }
-            if let Some(table) = link_table(&section) {
+            if let Some(table) = foreign::parse_section(&section) {
+                table.map_err(|e| format!("{}: {e}", where_()))?;
+            } else if let Some(table) = link_table(&section) {
                 table.map_err(|e| format!("{}: {e}", where_()))?;
             } else if let Some(table) = dependency_table(&section) {
                 table.map_err(|e| format!("{}: {e}", where_()))?;
@@ -2409,8 +2411,9 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
             return Err(format!("{}: expected `key = value`", where_()));
         };
         let (key, value) = (key.trim(), value.trim());
-        if let Some(kind) = foreign::Kind::from_section(&section) {
-            let item = foreign::parse(kind, key, value, index + 1).map_err(|e| format!("{}: {e}", where_()))?;
+        if let Some(table) = foreign::parse_section(&section) {
+            let (target, kind) = table.map_err(|e| format!("{}: {e}", where_()))?;
+            let item = foreign::parse(kind, target, key, value, index + 1).map_err(|e| format!("{}: {e}", where_()))?;
             if let Some(previous) = foreign.iter().find(|d| d.alias == item.alias) {
                 return Err(format!(
                     "{}: foreign alias `{key}` was already declared on line {}",
@@ -2892,7 +2895,7 @@ fn target_table(section: &str) -> Option<Result<(Platform, TargetKind), String>>
     if platform_name.is_empty() || kind_name.is_empty() || parts.next().is_some() {
         return Some(Err(format!(
             "a target table is `[target.<platform>.<kind>]` with platform `windows`, `linux`, `macos`, `wasi`, `browser`, or `unix` \
-             and kind `dependencies`, `dev-dependencies`, or `link`, found `[{section}]`"
+             and kind `dependencies`, `dev-dependencies`, `link`, or `foreign.<registry>`, found `[{section}]`"
         )));
     }
     let kind = match kind_name {
@@ -2901,7 +2904,7 @@ fn target_table(section: &str) -> Option<Result<(Platform, TargetKind), String>>
         "link" => TargetKind::Link,
         other => {
             return Some(Err(format!(
-                "`[{section}]`: a target table kind is `dependencies`, `dev-dependencies`, or `link`, found `{other}`"
+                "`[{section}]`: a target table kind is `dependencies`, `dev-dependencies`, `link`, or `foreign.<registry>`, found `{other}`"
             )));
         }
     };

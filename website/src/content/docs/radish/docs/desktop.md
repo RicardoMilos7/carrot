@@ -23,7 +23,7 @@ A single model factory can start the app on desktop and in the
 needs a handwritten entry point.
 
 ```carrot no-run radish-app
-use radish.{App, BrowserOptions, BrowserRenderMode, Element, RenderMode, RunOptions, app_types, button, radish_app}
+use radish.{App, BrowserOptions, BrowserRenderMode, DesktopConfig, Element, RenderMode, RunOptions, button, radish_app}
 
 struct Counter { count: i32 }
 
@@ -39,10 +39,14 @@ Counter : App<Msg> {
     }
 }
 
-fn desktop_options(): RunOptions<Counter, Msg> {
-    RunOptions<Counter, Msg>.new("My Counter")
-        .logical_size(400, 240)
-        .render_mode(RenderMode.Gpu)
+struct Desktop {}
+
+Desktop : DesktopConfig<Counter, Msg> {
+    fn options(): RunOptions<Counter, Msg> {
+        RunOptions<Counter, Msg>.new("My Counter")
+            .logical_size(400, 240)
+            .render_mode(RenderMode.Gpu)
+    }
 }
 
 fn browser_options(): BrowserOptions {
@@ -51,7 +55,7 @@ fn browser_options(): BrowserOptions {
         .renderer(BrowserRenderMode.Canvas2d)
 }
 
-#[radish_app(types: app_types<Counter, Msg>(), desktop: "desktop_options", browser: "browser_options")]
+#[radish_app(model: Counter, message: Msg, desktop: Desktop, browser: browser_options)]
 fn new_counter(): Counter {
     Counter { count: 0 }
 }
@@ -75,9 +79,15 @@ not generate it. This desktop example requires a GPU; change
 Canvas 2D and a default 400×240 CSS-pixel viewport, unless its host overrides
 those defaults. Each target calls only its own config factory.
 
-The factory name is up to you, except `main`. Omit either config argument
+Pass declarations directly: `Counter` must implement `App<Msg>`, and
+`Msg` must implement `Clone`. Desktop options come from a
+`DesktopConfig<Counter, Msg>` provider, which keeps the full typed
+`RunOptions` API. Browser options come from a zero-argument function
+returning `BrowserOptions`. No names are passed as strings.
+
+The model factory name is up to you, except `main`. Omit either config argument
 for default settings on that target, or use
-`#[radish_app(types: app_types<Counter, Msg>())]` for defaults on both. Use a manual entry
+`#[radish_app(model: Counter, message: Msg)]` for defaults on both. Use a manual entry
 point only if you need to own the event loop.
 
 ## Choose a backend

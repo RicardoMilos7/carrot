@@ -11,7 +11,12 @@ radish app counter.ct counter --target native
 radish app counter.ct dist/counter.wasm --target wasm32-browser --release
 ```
 
-The annotation is declared in the Radish package. The CLI generates the
+The annotation is declared in the Radish package. Write
+`#[radish_app(model: Counter, message: Msg)]` on your model factory.
+The model must implement `App<Msg>` and the message type must implement
+`Clone`. Pass a desktop config provider type or browser config function
+directly as `desktop:` or `browser:`, not as a string.
+The CLI generates the
 entry in a temporary file beside the source, preserving relative embeds
 and script imports, then deletes that file. Build from a writable source
 directory and create the output directory first. It invokes `carrot` from

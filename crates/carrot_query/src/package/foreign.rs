@@ -1,6 +1,7 @@
 //! Static declarations for foreign registry dependencies. Reading a manifest never opens a registry.
 
 use super::{is_ident, parse_string, parse_string_array, split_table};
+use crate::platform::{Host, Platform};
 use carrot_syntax::token::TokenKind;
 use std::collections::BTreeMap;
 
@@ -41,6 +42,49 @@ impl Kind {
     }
 }
 
+/// Parses `[foreign.<registry>]` or `[target.<platform>.foreign.<registry>]` (FD1).
+/// Returns `None` for unrelated sections (including `[target.<platform>.dependencies]`,
+/// `[target.<platform>.dev-dependencies]`, `[target.<platform>.link]`, and quoted `cfg(...)` tables).
+pub fn parse_section(section: &str) -> Option<Result<(Option<Platform>, Kind), String>> {
+    if let Some(name) = section.strip_prefix("foreign.") {
+        return Kind::from_name(name).map(|kind| Ok((None, kind)));
+    }
+    let rest = section.strip_prefix("target.")?;
+    if rest.starts_with('\'') || rest.starts_with('"') {
+        return None;
+    }
+    let mut parts = rest.split('.');
+    let platform_name = parts.next().unwrap_or("");
+    let middle = parts.next().unwrap_or("");
+    if middle != "foreign" {
+        return None;
+    }
+    let kind_name = parts.next().unwrap_or("");
+    if kind_name.is_empty() || parts.next().is_some() {
+        return Some(Err(format!(
+            "`[{section}]`: a target foreign table is `[target.<platform>.foreign.<registry>]` with registry `npm`, `pypi`, `crates`, or `maven`"
+        )));
+    }
+    let platform = match Platform::parse(platform_name) {
+        Ok(platform) => platform,
+        Err(error) => return Some(Err(format!("`[{section}]`: {error}"))),
+    };
+    let Some(kind) = Kind::from_name(kind_name) else {
+        return Some(Err(format!(
+            "`[{section}]`: unknown foreign registry `{kind_name}`: expected `npm`, `pypi`, `crates`, or `maven`"
+        )));
+    };
+    Some(Ok((Some(platform), kind)))
+}
+
+/// The manifest table header (without brackets) for a foreign registry dependency (FD1).
+pub fn section_name(target: Option<Platform>, kind: Kind) -> String {
+    match target {
+        Some(platform) => format!("target.{}.foreign.{}", platform.as_str(), kind.name()),
+        None => format!("foreign.{}", kind.name()),
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum OptionValue {
     Text(String),
@@ -52,6 +96,8 @@ pub enum OptionValue {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Dependency {
     pub kind: Kind,
+    /// Optional `[target.<platform>.foreign.<registry>]` selector (`None` means all targets).
+    pub target: Option<Platform>,
     pub alias: String,
     pub package: String,
     pub version: String,
@@ -60,6 +106,21 @@ pub struct Dependency {
 }
 
 impl Dependency {
+    /// Whether this declaration's platform table (if any) applies to `triple`.
+    pub fn matches_target(&self, triple: &str) -> bool {
+        match self.target {
+            None => true,
+            Some(platform) => carrot_tir::target::Target::parse(triple)
+                .is_ok_and(|target| platform.matches(Host { os: target.os_name() })),
+        }
+    }
+
+    /// Whether this declaration applies to `triple` and its registry runtime supports `triple`.
+    pub fn active_on(&self, triple: &str) -> bool {
+        let canonical = carrot_tir::target::Target::parse(triple).map_or(triple, |target| target.triple());
+        self.matches_target(canonical) && self.kind.supports_target(canonical)
+    }
+
     pub fn text(&self, key: &str) -> Option<&str> {
         match self.options.get(key) {
             Some(OptionValue::Text(value)) => Some(value),
@@ -82,7 +143,13 @@ impl Dependency {
     }
 }
 
-pub(super) fn parse(kind: Kind, alias: &str, value: &str, line: usize) -> Result<Dependency, String> {
+pub(super) fn parse(
+    kind: Kind,
+    target: Option<Platform>,
+    alias: &str,
+    value: &str,
+    line: usize,
+) -> Result<Dependency, String> {
     if alias.len() > 96
         || !is_ident(alias)
         || TokenKind::keyword(alias).is_some()
@@ -147,7 +214,7 @@ pub(super) fn parse(kind: Kind, alias: &str, value: &str, line: usize) -> Result
     if version.is_empty() || version.len() > 256 || !valid_option(&version) || version.trim() != version {
         return Err("invalid foreign version requirement: expected a nonempty quoted requirement".into());
     }
-    Ok(Dependency { kind, alias: alias.into(), package, version, options, line })
+    Ok(Dependency { kind, target, alias: alias.into(), package, version, options, line })
 }
 
 fn valid_option(text: &str) -> bool {
@@ -209,7 +276,7 @@ mod tests {
     #[test]
     fn refuses_ambiguous_names_and_path_like_coordinates() {
         for alias in ["std", "fn", "../foo", "a-b"] {
-            assert!(parse(Kind::Npm, alias, "\"1.0.0\"", 1).is_err());
+            assert!(parse(Kind::Npm, None, alias, "\"1.0.0\"", 1).is_err());
         }
         for invalid in [
             "{package=\"@foo/../../bar\",version=\"1\"}",
@@ -217,7 +284,7 @@ mod tests {
             "{package=\"a\"}",
             "{version=\"1\\n2\"}",
         ] {
-            assert!(parse(Kind::Npm, "bound", invalid, 1).is_err(), "{invalid}");
+            assert!(parse(Kind::Npm, None, "bound", invalid, 1).is_err(), "{invalid}");
         }
     }
 
@@ -234,6 +301,56 @@ mod tests {
             assert!(kind.supports_target("x86_64-unknown-linux-gnu"));
             assert!(!kind.supports_target("wasm32-wasi"));
             assert_eq!(kind.supports_target("wasm32-unknown-unknown"), kind == Kind::Npm);
+        }
+    }
+
+    #[test]
+    fn target_foreign_tables_parse_validate_and_match_targets() {
+        let manifest = super::super::parse_manifest_text(
+            "[package]\nname = \"app\"\n\
+             [target.linux.foreign.npm]\nexpress = \"^5.0.0\"\n\
+             [target.unix.foreign.pypi]\nfastapi = { version = \"0.116.1\", python = \"3.12.16\" }\n\
+             [target.windows.foreign.crates]\nitoa = \"^1.0\"\n\
+             [target.browser.foreign.npm]\nescape = \"^5.0.0\"\n\
+             [target.macos.foreign.maven]\nktor = { package = \"io.ktor:ktor-server-core-jvm\", version = \"3.2.3\" }\n",
+            Path::new("carrot.toml"),
+        )
+        .unwrap();
+        assert_eq!(manifest.foreign.len(), 5);
+        assert_eq!(manifest.foreign[0].target, Some(Platform::Linux));
+        assert!(manifest.foreign[0].active_on("x86_64-unknown-linux-gnu"));
+        assert!(!manifest.foreign[0].active_on("x86_64-pc-windows-msvc"));
+        assert!(!manifest.foreign[0].active_on("aarch64-apple-darwin"));
+
+        assert_eq!(manifest.foreign[1].target, Some(Platform::Unix));
+        assert!(manifest.foreign[1].active_on("x86_64-unknown-linux-gnu"));
+        assert!(manifest.foreign[1].active_on("aarch64-apple-darwin"));
+        assert!(!manifest.foreign[1].active_on("x86_64-pc-windows-msvc"));
+
+        assert_eq!(manifest.foreign[2].target, Some(Platform::Windows));
+        assert!(manifest.foreign[2].active_on("x86_64-pc-windows-msvc"));
+        assert!(!manifest.foreign[2].active_on("x86_64-unknown-linux-gnu"));
+
+        assert_eq!(manifest.foreign[3].target, Some(Platform::Browser));
+        assert!(manifest.foreign[3].active_on("wasm32-unknown-unknown"));
+        assert!(manifest.foreign[3].active_on("wasm32-browser"));
+        assert!(!manifest.foreign[3].active_on("wasm32-wasi"));
+        assert!(!manifest.foreign[3].active_on("x86_64-unknown-linux-gnu"));
+
+        assert_eq!(manifest.foreign[4].target, Some(Platform::Macos));
+        assert!(manifest.foreign[4].active_on("aarch64-apple-darwin"));
+        assert!(!manifest.foreign[4].active_on("x86_64-unknown-linux-gnu"));
+
+        assert_eq!(section_name(None, Kind::Npm), "foreign.npm");
+        assert_eq!(section_name(Some(Platform::Unix), Kind::Pypi), "target.unix.foreign.pypi");
+
+        for bad in [
+            "[package]\nname = \"app\"\n[target.wasm.foreign.npm]\na = \"1\"\n",
+            "[package]\nname = \"app\"\n[target.linux.foreign.gem]\na = \"1\"\n",
+            "[package]\nname = \"app\"\n[target.linux.foreign]\na = \"1\"\n",
+            "[package]\nname = \"app\"\n[foreign.npm]\na = \"1\"\n[target.linux.foreign.npm]\na = \"2\"\n",
+        ] {
+            assert!(super::super::parse_manifest_text(bad, Path::new("carrot.toml")).is_err(), "{bad}");
         }
     }
 }

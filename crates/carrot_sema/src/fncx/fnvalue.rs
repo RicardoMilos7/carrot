@@ -30,7 +30,7 @@ impl Ctor {
 
 /// The type a function value gives a parameter: the reference an edition 2027 parameter was written as (BP10), and the
 /// parameter's type otherwise.
-fn value_param_ty(p: &tir::ParamSig) -> Ty {
+pub(super) fn value_param_ty(p: &tir::ParamSig) -> Ty {
     match p.written {
         tir::ParamSurface::Ref => Ty::Ref { mutable: false, inner: Box::new(p.ty.clone()) },
         tir::ParamSurface::RefMut => Ty::Ref { mutable: true, inner: Box::new(p.ty.clone()) },

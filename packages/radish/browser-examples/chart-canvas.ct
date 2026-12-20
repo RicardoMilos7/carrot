@@ -2,7 +2,7 @@
 use graphics.{Paint, Path}
 
 use radish
-use radish.{Align, App, DisplayList, Element, Justify, Rect, Style, TextAtlas, app_types, radish_app}
+use radish.{Align, App, DisplayList, Element, Justify, Rect, Style, TextAtlas, radish_app}
 
 enum Period : Copy, Clone, Eq {
     Spring,
@@ -109,7 +109,7 @@ Harvest : App<Period> {
     }
 }
 
-#[radish_app(types: app_types<Harvest, Period>())]
+#[radish_app(model: Harvest, message: Period)]
 fn init(): Harvest {
     Harvest { period: Period.Autumn }
 }

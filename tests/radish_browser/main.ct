@@ -2,10 +2,10 @@
 use radish.{
     App,
     BrowserOptions,
+    DesktopConfig,
     Effect,
     Element,
     RunOptions,
-    app_types,
     button,
     checkbox,
     column,
@@ -84,14 +84,18 @@ Model : App<Message> {
 }
 
 fn configure_browser(): BrowserOptions {
-    BrowserOptions.new()
+    BrowserOptions.new().size(400, 240)
 }
 
-fn configure_desktop(): RunOptions<Model, Message> {
-    RunOptions<Model, Message>.new("Radish fixture").logical_size(400, 240)
+struct Desktop {}
+
+Desktop : DesktopConfig<Model, Message> {
+    fn options(): RunOptions<Model, Message> {
+        RunOptions<Model, Message>.new("Radish fixture").logical_size(400, 240)
+    }
 }
 
-#[radish_app(types: app_types<Model, Message>(), desktop: "configure_desktop", browser: "configure_browser")]
+#[radish_app(model: Model, message: Message, desktop: Desktop, browser: configure_browser)]
 fn initial_model(): Model {
     Model {
         count: 0,

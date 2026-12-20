@@ -8,6 +8,7 @@
 //! declared with a generic parameter is resolved through the parameter's bounds before the analysis is asked, since
 //! the analysis types a generic body as one of its instances.
 
+use crate::edit::carried::{Names, carried_type, short_name};
 use crate::edit::{Answering, generic_receiver, with_required};
 use crate::index::{FileIndex, Item, Kind, Tk};
 use crate::json::Json;
@@ -186,7 +187,7 @@ impl<'a> Resolver<'a> {
     }
 
     /// The best item named `name` that `pred` accepts, as seen from `from`.
-    fn find(&mut self, from: &str, name: &str, pred: impl Fn(&Item) -> bool) -> Option<Symbol> {
+    pub(crate) fn find(&mut self, from: &str, name: &str, pred: impl Fn(&Item) -> bool) -> Option<Symbol> {
         let all = self.all_items();
         self.find_among(&all, from, name, pred)
     }
@@ -395,6 +396,29 @@ impl<'a> Resolver<'a> {
             _ => {}
         }
         let prev_dot = ti >= 2 && ix.tokens[ti - 1].kind == Tk::Dot;
+        // `a.field.Type`, where `a` holds an annotation, is the type its argument names, and what follows is that
+        // type's member (`spec/reflection.md`, RFL22).
+        if prev_dot && let Some(carried) = carried_type(self, path, &ix, ti) {
+            let Names::Type { from, ty } = carried.names else { return None };
+            return self.find(&from, &short_name(&ty), |i| i.kind.is_type());
+        }
+        if prev_dot && let Some(carried) = carried_type(self, path, &ix, ti - 2) {
+            let found = match carried.names {
+                Names::Type { from, ty } => self.member(&from, &short_name(&ty), &name),
+                Names::Bounds(bounds) => self.bound_member(path, &bounds, &name),
+            };
+            if found.is_some() {
+                return found;
+            }
+        }
+        // Another type field in a field's constraint (`model: struct impl App<message>`, RFL21).
+        if matches!(ti.checked_sub(1).map(|i| &ix.tokens[i].kind), Some(Tk::Lt | Tk::Comma))
+            && let Some(owner) =
+                ix.items.iter().find(|i| i.kind == Kind::Annotation && i.name_span.1 <= tok.lo && tok.hi <= i.span.1)
+            && let Some(field) = self.annotation_field(path, &owner.name, &name)
+        {
+            return Some(field);
+        }
         // A name after a leading dot (`.Green`, `.new(1, 2)`) is a member of the type its position expects, the same
         // member `Color.Green` names (`spec/lsp.md`, LS8).
         if prev_dot && leading_dot(&ix, ti - 1) {
@@ -948,6 +972,17 @@ fn renameable(package: &Package, symbol: &Symbol) -> Result<(), ReqError> {
     }
 }
 
+/// `a.field.Type` stands for a type and does not spell its name, so nothing there can be renamed.
+fn written_by_name(tok: &crate::index::Tok, symbol: &Symbol) -> Result<(), ReqError> {
+    if tok.ident() == Some("Type") && symbol.name != "Type" {
+        return Err(ReqError::failed(format!(
+            "`Type` stands for `{}` here; rename that type by its name",
+            symbol.name
+        )));
+    }
+    Ok(())
+}
+
 pub fn prepare_rename(server: &mut Server, params: &Json) -> Reply {
     let (i, path) = server.document(params, true)?;
     let offset = server.offset(i, &path, params.get("position"))?;
@@ -956,6 +991,7 @@ pub fn prepare_rename(server: &mut Server, params: &Json) -> Reply {
     renameable(r.p, &symbol)?;
     let ix = r.index(&path).ok_or_else(|| ReqError::failed("the file has no syntax tree"))?;
     let tok = ix.ident_at(offset).ok_or_else(|| ReqError::failed("there is no name here"))?;
+    written_by_name(tok, &symbol)?;
     let loc = Loc::new(&path, tok.lo, tok.hi);
     Ok(Json::obj().with("range", server.range_of(&loc)).with("placeholder", symbol.name.as_str()))
 }
@@ -965,9 +1001,15 @@ pub fn rename(server: &mut Server, params: &Json) -> Reply {
     if !crate::index::is_identifier(&new_name) {
         return Err(ReqError::params(format!("`{new_name}` is not a valid name")));
     }
-    let Some((i, _, symbol)) = symbol_for(server, params)? else {
+    let Some((i, path, symbol)) = symbol_for(server, params)? else {
         return Err(ReqError::failed("there is no name to rename here"));
     };
+    let offset = server.offset(i, &path, params.get("position"))?;
+    if let Some(ix) = server.packages[i].index(&path)
+        && let Some(tok) = ix.ident_at(offset)
+    {
+        written_by_name(tok, &symbol)?;
+    }
     renameable(&server.packages[i], &symbol)?;
     let mut edits: BTreeMap<String, Vec<(Loc, String)>> = BTreeMap::new();
     for loc in references_of(server, &symbol)? {

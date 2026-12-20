@@ -7,8 +7,9 @@ use crate::builtins;
 use crate::index::{FileIndex, Item};
 use carrot_diag::{Diagnostics, FileId};
 use carrot_query::EntryMode;
-use carrot_query::package;
+use carrot_query::lockfile::{self, GitSource, Lockfile};
 use carrot_query::{Analysis, Cancelled, Db, ModuleInfo, Options, PackageInfo, Parsed};
+use carrot_query::{package, workspace};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -126,6 +127,29 @@ impl ForeignProbe {
     }
 }
 
+/// What a package graph takes from `carrot.lock`: for each of its packages the lockfile pins, the name, the git source
+/// and commit, and whether it is official. The loader reads nothing else, so a lockfile with the same pins gives the
+/// same graph, whatever its formatting, versions, checksums, and records of other packages.
+type Pins = Vec<(String, Option<GitSource>, bool)>;
+
+/// The lockfile the graph of the package at `root` is loaded with: its workspace's, or its own (WS14). A file outside
+/// every package has none.
+fn read_lock(root: &Path) -> Result<Option<Lockfile>, String> {
+    if !root.is_dir() {
+        return Ok(None);
+    }
+    lockfile::read(&workspace::lock_dir(root)?)
+}
+
+fn pins(lock: Option<&Lockfile>, packages: &[PackageInfo]) -> Pins {
+    lock.iter()
+        .flat_map(|lock| &lock.packages)
+        .filter(|pin| pin.git.is_some() || pin.official)
+        .filter(|pin| packages.iter().any(|p| p.name == pin.name))
+        .map(|pin| (pin.name.clone(), pin.git.clone(), pin.official))
+        .collect()
+}
+
 /// One package root and its database.
 pub struct Package {
     /// The package directory, or the file itself for a file outside every package.
@@ -143,6 +167,8 @@ pub struct Package {
     pub packages: Vec<PackageInfo>,
     pub foreign: package::foreign_cache::Metadata,
     foreign_probe: ForeignProbe,
+    /// The lockfile pins the package graph was loaded with.
+    pins: Pins,
     /// The `[lint]` table of the entry package's manifest.
     pub lint: Vec<(String, String, usize)>,
     /// The files of the entry package whose diagnostics were published non-empty last time.
@@ -175,6 +201,9 @@ impl Package {
         // Feature selection applies to package directories only; standalone files outside any package use defaults.
         let default_features = package::FeatureRequest::default();
         let request = if root.is_dir() { features } else { &default_features };
+        // Read before the graph is: a lockfile replaced in between then differs from these pins, and its change
+        // notification loads the package again.
+        let lock = read_lock(root)?;
         let workspace = package::load_for_tests_with_texts_and_features(root, texts, request)?;
         let mut overrides: HashMap<PathBuf, String> = HashMap::new();
         for p in &workspace.packages {
@@ -190,7 +219,9 @@ impl Package {
         let name = workspace.packages[workspace.entry_package].name.clone();
         let lint = workspace.packages[workspace.entry_package].lint.clone();
         let db = Db::from_workspace(&workspace, &overrides, Options { mode: EntryMode::Lint, ..Options::default() })?;
-        Ok(Package::new(root, name, db, lint, shared_indexes, workspace.foreign))
+        let mut package = Package::new(root, name, db, lint, shared_indexes, workspace.foreign);
+        package.pins = pins(lock.as_ref(), &package.packages);
+        Ok(package)
     }
 
     fn new(
@@ -215,6 +246,7 @@ impl Package {
             packages,
             foreign,
             foreign_probe,
+            pins: Pins::new(),
             lint,
             published: Vec::new(),
             analyses: 0,
@@ -229,6 +261,11 @@ impl Package {
 
     pub fn foreign_inputs_changed(&mut self) -> bool {
         self.foreign_probe.changed()
+    }
+
+    /// Whether `carrot.lock` now pins this package's graph differently, or cannot be read.
+    pub fn pins_changed(&self) -> bool {
+        read_lock(&self.root).map_or(true, |lock| pins(lock.as_ref(), &self.packages) != self.pins)
     }
 
     pub fn has_file(&self, path: &str) -> bool {

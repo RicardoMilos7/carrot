@@ -1,4 +1,4 @@
-use radish.{App, Element, app_types, button, column, radish_app, text, text_input}
+use radish.{App, Element, button, column, radish_app, text, text_input}
 
 enum Msg : Clone {
     Edit(String),
@@ -44,7 +44,7 @@ Profile : App<Msg> {
     }
 }
 
-#[radish_app(types: app_types<Profile, Msg>())]
+#[radish_app(model: Profile, message: Msg)]
 fn init(): Profile {
     Profile { draft: String.new(), saved: String.new(), invalid: false }
 }

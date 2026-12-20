@@ -1,14 +1,18 @@
-//! Metadata consumed by the Radish CLI's app wrapper generator.
+//! Typed startup declarations consumed by the Radish CLI's app wrapper.
 
-/// Reflect the actual model and message types into annotation metadata.
-fn app_types<Model, Message>(): [str; 2] {
-    [Model.name, Message.name]
+priv use app.App
+priv use browser_options.BrowserOptions
+priv use startup_options.RunOptions
+
+/// Supplies desktop options for this exact model and message type.
+interface DesktopConfig<Model, Message> {
+    fn options(): RunOptions<Model, Message>
 }
 
-/// Describe a model factory for `radish app`. Optional configuration
-/// factories are named by source-local identifiers.
+/// Describe the initial model factory and optional launch settings for `radish app`.
 annotation radish_app on fn {
-    types: [str; 2],
-    desktop: str = "",
-    browser: str = "",
+    model: struct impl App<message>,
+    message: type impl Clone,
+    desktop: Option<struct impl DesktopConfig<model, message>> = Option.None,
+    browser: Option<fn(): BrowserOptions> = Option.None,
 }

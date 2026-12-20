@@ -3,24 +3,26 @@ interface Props {
     id: string;
     title: string;
     base: string;
+    autoplay?: boolean;
 }
 
 const { id, title, base } = Astro.props;
-const wide = ({
-    'asset-studio': 450,
-    'sprite-editor': 710,
-    'layout-and-styling': 490,
-    'screen-stack': 690,
-    'delivery-calendar': 420,
-    'chart-canvas': 465,
-} as Record<string, number>)[id];
-const tall = ['sprite-editor', 'screen-stack', 'delivery-calendar', 'chart-canvas', 'layout-and-styling'].includes(id);
+const sizes: Record<string, [number, number]> = {
+    peaks: [768, 438], loom: [768, 438], counter: [265, 150],
+    'asset-studio': [486, 267], 'sprite-editor': [724, 490], 'form-validation': [330, 190],
+    'layout-and-styling': [580, 455], 'screen-stack': [750, 480], 'delivery-calendar': [595, 490],
+    'chart-canvas': [670, 382], 'persisted-tasks': [485, 300], 'undo-notices': [665, 370],
+    'clipboard-notes': [360, 180], 'local-draft': [380, 225],
+};
+const [width, height] = sizes[id];
+const fluid = ['peaks','loom','chart-canvas'].includes(id);
 const live = base + 'radish/live/';
 ---
 
 <radish-live-example
     data-radish-live
     data-title={title}
+    data-autoplay={Astro.props.autoplay || undefined}
     data-example-id={id}
     data-host={live + 'packages/radish/browser/host.mjs'}
     data-module={live + id + '/app.mjs'}
@@ -29,8 +31,8 @@ const live = base + 'radish/live/';
 >
     <div class="radish-live-stage">
         <div data-radish-still><slot /></div>
-        <div class:list={['radish-live-viewport', { 'radish-live-tall': tall }]} data-radish-viewport hidden>
-            <div class="radish-live-mount" data-radish-mount style={wide ? `--radish-min-width: ${wide}px` : undefined}></div>
+        <div class="radish-live-viewport" data-radish-viewport hidden style={`--h: ${height}px`}>
+            <div class:list={['radish-live-mount', { fluid }]} data-radish-mount style={`--w: ${width}px`}></div>
         </div>
     </div>
     <div class="radish-live-controls">
@@ -39,11 +41,11 @@ const live = base + 'radish/live/';
         <label>
             <span>Renderer</span>
             <select data-radish-renderer>
-                <option value="auto">Auto</option>
+                <option value="auto" selected>Auto · WebGPU</option>
                 <option value="canvas2d">Canvas 2D</option>
             </select>
         </label>
-        {wide && (
+        {!Astro.props.autoplay && (
             <div class="radish-live-pan" data-radish-pan hidden>
                 <button type="button" data-pan="-1" aria-label="Scroll demo left">←</button>
                 <button type="button" data-pan="1" aria-label="Scroll demo right">→</button>
@@ -84,6 +86,8 @@ const live = base + 'radish/live/';
             const status = this.querySelector<HTMLElement>('[data-radish-status]');
             const { host, module, title, exampleId, capabilities, interop } = this.dataset;
             if (!run || !stop || !select || !still || !viewport || !mount || !status || !host || !module || !exampleId || !capabilities || !interop) return;
+            const autoplay = this.hasAttribute('data-autoplay');
+            const indicator = autoplay ? this.parentElement?.querySelector('.live') : null;
             const listeners = new AbortController();
             this.#listeners = listeners;
             let revision = 0;
@@ -104,6 +108,7 @@ const live = base + 'radish/live/';
 
             const reset = (announce = false) => {
                 ++revision;
+                if (indicator) indicator.textContent = 'Preview';
                 pending?.abort();
                 pending = undefined;
                 try { app?.dispose(); } catch (error) { console.error('Disposing Radish app failed', error); }
@@ -122,21 +127,23 @@ const live = base + 'radish/live/';
                 if (announce) run.focus();
             };
 
-            async function start() {
+            const start = async (interactive = false) => {
                 if (!run || !stop || !select || !still || !viewport || !mount || !status) return;
+                this.dispatchEvent(new CustomEvent('radish-start', { bubbles: true }));
+                if (pending || app) reset();
                 const current = ++revision;
                 const controller = new AbortController();
                 pending = controller;
                 run.disabled = true;
                 select.disabled = true;
                 stop.hidden = false;
-                stop.focus();
+                if (interactive) stop.focus({ preventScroll: true });
                 status.textContent = 'Loading Carrot WebAssembly…';
                 const canvas = document.createElement('canvas');
                 canvas.setAttribute('aria-label', title ?? 'Radish live example');
                 canvas.tabIndex = 0;
                 // The host may measure the viewport at startup. Make it visible before mounting.
-                still.hidden = true;
+                still.hidden = !autoplay;
                 viewport.hidden = false;
                 mount.replaceChildren(canvas);
                 updateScroll();
@@ -150,6 +157,10 @@ const live = base + 'radish/live/';
                 };
                 const reportRenderer = (renderer: Renderer | null) => {
                     if (revision !== current) return;
+                    if (renderer) {
+                        still.hidden = true;
+                        if (indicator) indicator.textContent = 'Live';
+                    }
                     status.textContent = renderer === 'webgpu' ? 'Running with WebGPU.'
                         : renderer === 'canvas2d' ? 'Running with Canvas 2D.' : 'Drawing the first frame…';
                 };
@@ -185,18 +196,24 @@ const live = base + 'radish/live/';
                     app = mounted;
                     run.hidden = true;
                     reportRenderer(app.renderer);
-                    if (document.activeElement === stop && app.canvas.isConnected) {
+                    if (interactive && document.activeElement === stop && app.canvas.isConnected) {
                         app.canvas.focus({ preventScroll: true });
                     }
                 } catch (error) {
                     reportError(error);
                 }
-            }
+            };
 
-            run.addEventListener('click', start, { signal: listeners.signal });
+            run.addEventListener('click', () => start(true), { signal: listeners.signal });
+            this.addEventListener('play-example', () => start(), { signal: listeners.signal });
+            this.addEventListener('reset-example', () => reset(), { signal: listeners.signal });
             stop.addEventListener('click', () => reset(true), { signal: listeners.signal });
             window.addEventListener('pagehide', () => reset(), { signal: listeners.signal });
             this.#stop = reset;
+            if (autoplay) {
+                window.addEventListener('pageshow', event => { if (event.persisted) start(); }, { signal: listeners.signal });
+                void start();
+            }
         }
 
         disconnectedCallback() {
@@ -221,11 +238,29 @@ const live = base + 'radish/live/';
         height: clamp(18rem, 52vw, 23rem);
         overflow: auto;
     }
-    .radish-live-viewport.radish-live-tall { height: 34rem; }
     .radish-live-mount {
         position: relative;
-        min-width: var(--radish-min-width, 0);
         height: 100%;
+    }
+    :global(.radish-examples) .radish-live-viewport {
+        display: flex;
+        height: var(--stage-height);
+        background: radial-gradient(var(--ui-line) .8px, transparent 1px) 0 0/16px 16px;
+    }
+    :global(.radish-examples) .radish-live-mount {
+        width:var(--w);
+        height:var(--h);
+        margin:auto;
+        flex:none;
+        box-shadow:0 10px 32px var(--ui-shadow);
+    }
+    :global(.radish-examples:not(.actual)) .fluid {
+        width:min(100%, calc(var(--stage-height) * 1.8));
+        height:100%;
+    }
+    :global(.radish-examples:not(.actual) #chart-canvas) .fluid { min-width: 580px; }
+    :global(.radish-examples.actual) .radish-live-viewport {
+        height: max(var(--stage-height), var(--h));
     }
     .radish-live-viewport :global(canvas) {
         display: block;
@@ -268,11 +303,60 @@ const live = base + 'radish/live/';
         font-weight: 700;
     }
     .radish-live-controls :disabled { opacity: 0.65; }
+    :global(.radish-examples) .radish-live-controls {
+        padding: .38rem 1rem;
+        background: var(--ui-paper);
+        font: 800 .85rem 'Nunito Variable', sans-serif;
+    }
+    :global(.radish-examples) .radish-live-controls :is(button,select) {
+        min-height: 2rem;
+        padding: .24rem .64rem;
+        border-radius: .55rem;
+    }
+    :global(.radish-examples) .radish-live-controls [data-radish-status] {
+        flex: 0 1 auto;
+        margin-left: auto;
+        font: .76rem 'Fragment Mono', monospace;
+    }
+    :global(.radish-examples) .radish-live-controls:has([data-radish-stop]:not([hidden])) [data-radish-status]::before {
+        content: '';
+        display: inline-block;
+        vertical-align: .04em;
+        width: .56rem;
+        height: .56rem;
+        margin-right: .55rem;
+        border-radius: 50%;
+        border: 1.5px solid #281a30;
+        background: #81dfa3;
+    }
     .radish-live-pan { display: inline-flex; gap: 0.25rem; }
     .radish-live-pan button { min-width: 2.4rem; }
     .radish-live-controls [data-radish-status] { flex: 1 1 10ch; }
     .radish-live-controls [hidden],
     .radish-live-stage [hidden] { display: none; }
+    [data-autoplay] .radish-live-controls { display: none; }
+    [data-autoplay] .radish-live-viewport { height: auto; aspect-ratio: 1.7; }
+    [data-autoplay] [data-radish-still] { position: absolute; inset: 0; z-index: 1; }
+    [data-autoplay] .radish-live-stage { aspect-ratio: 1.7; }
+    @media (max-width:620px) {
+        [data-autoplay] .radish-live-stage, [data-autoplay] .radish-live-viewport { aspect-ratio: 1.5; }
+    }
+    @media(max-width: 32rem) {
+        :global(.radish-examples) .radish-live-controls {
+            padding: .38rem .55rem;
+            gap: .35rem;
+        }
+        :global(.radish-examples) .radish-live-controls label span {
+            position: absolute;
+            width: 1px;
+            height: 1px;
+            overflow: hidden;
+            clip-path: inset(50%);
+        }
+        :global(.radish-examples) .radish-live-controls [data-radish-status] {
+            font-size: .71rem;
+        }
+    }
     .radish-live-no-script {
         margin: 0;
         padding: 0.68rem 0.9rem;

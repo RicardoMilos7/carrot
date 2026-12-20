@@ -1,0 +1,9 @@
+use lib.App
+
+struct Local {}
+
+Local: App {
+    fn total(self): i32 { 7 }
+}
+
+fn two(): i32 { 2 }

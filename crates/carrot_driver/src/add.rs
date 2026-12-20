@@ -15,6 +15,8 @@ struct AddArgs {
     manifest: Option<PathBuf>,
     /// `--dev`: declare in `[dev-dependencies]` (PKG55).
     dev: bool,
+    /// `--target <platform>`: declare in `[target.<platform>.<kind>]` (PKG27, PKG55).
+    target: Option<carrot_query::platform::Platform>,
     /// `--optional` (PKG55).
     optional: bool,
     /// `--version <req>` (PKG38).
@@ -62,6 +64,7 @@ pub(crate) fn run(argv: &[String]) -> ExitCode {
         name: args.name,
         source,
         dev: args.dev,
+        target: args.target,
         optional: args.optional,
         version: args.version,
         features: args.features,
@@ -106,6 +109,13 @@ fn parse(argv: &[String], official: &[String]) -> Result<Option<AddArgs>, String
             "--tag" => args.references.push(GitRef::Tag(value("a tag name")?)),
             "--rev" => args.references.push(GitRef::Rev(value("a commit")?)),
             "--dev" => args.dev = true,
+            "--target" => {
+                if args.target.is_some() {
+                    return Err("give at most one `--target`".to_string());
+                }
+                let platform = value("a target platform")?;
+                args.target = Some(carrot_query::platform::Platform::parse(&platform)?);
+            }
             "--optional" => args.optional = true,
             "--version" => args.version = Some(value("a version requirement")?),
             "--features" => {
@@ -245,6 +255,40 @@ mod tests {
         let error = parse_plain(&["--path", "../kit", "--build"]).unwrap_err();
         assert!(error.contains("`--build` is not supported"), "{error}");
         assert!(error.contains("`build.ct`"), "{error}");
+    }
+
+    #[test]
+    fn target_flag_parses_and_validates() {
+        use carrot_query::platform::Platform;
+        for (name, expected) in [
+            ("windows", Platform::Windows),
+            ("linux", Platform::Linux),
+            ("macos", Platform::Macos),
+            ("wasi", Platform::Wasi),
+            ("browser", Platform::Browser),
+            ("unix", Platform::Unix),
+        ] {
+            let args = parse_plain(&["helper", "--path", "../helper", "--target", name]).unwrap().unwrap();
+            assert_eq!(args.target, Some(expected));
+            assert!(!args.dev);
+        }
+        let args =
+            parse_plain(&["kit", "--path", "../kit", "--target=unix", "--dev", "--version", "^1.0"]).unwrap().unwrap();
+        assert_eq!(args.target, Some(Platform::Unix));
+        assert!(args.dev);
+        assert_eq!(args.version.as_deref(), Some("^1.0"));
+        let args =
+            parse_plain(&["opt", "--git", "https://x/opt.git", "--target", "wasi", "--optional"]).unwrap().unwrap();
+        assert_eq!(args.target, Some(Platform::Wasi));
+        assert!(args.optional);
+
+        for bad in ["wasm", "Windows", "", "x86_64-unknown-linux-gnu"] {
+            let error = parse_plain(&["helper", "--path", "../helper", "--target", bad]).unwrap_err();
+            assert!(error.contains("unknown target platform"), "{bad}: {error}");
+        }
+        assert!(parse_plain(&["--path", "../helper", "--target"]).unwrap_err().contains("needs a target platform"));
+        let error = parse_plain(&["--path", "../helper", "--target", "linux", "--target", "macos"]).unwrap_err();
+        assert!(error.contains("at most one `--target`"), "{error}");
     }
 
     #[test]

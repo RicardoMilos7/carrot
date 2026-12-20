@@ -1,0 +1,33 @@
+// An annotation, the types it takes, and its defaults, for another package.
+
+interface App {
+    fn total(self): i32
+}
+
+annotation Page {
+    model: struct impl App = Blank
+    init: fn(): i32 = zero
+}
+
+struct Blank {}
+
+Blank: App {
+    fn total(self): i32 { 0 }
+}
+
+struct Counter {
+    count: i32
+}
+
+Counter: App {
+    fn total(self): i32 { self.count }
+}
+
+priv fn zero(): i32 { 0 }
+
+fn one(): i32 { 1 }
+
+fn keep<T>(value: T): T { value }
+
+#[Page(Counter, one)]
+struct Home {}

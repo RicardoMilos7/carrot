@@ -47,7 +47,7 @@ impl FnCx<'_> {
         let moves_only = self.globals.modules[self.module].path == ["option"];
         // An instance of a generic body only moves a pointer when its type argument is one (`drop` of a
         // `CPtr`): the body was checked once with the parameter opaque, which is where a pointer use is caught.
-        let generic_instance = !self.symbolic && !self.subst.is_empty();
+        let generic_instance = !self.symbolic && self.in_generic();
         if !union_read
             && !boundary
             && !moves_only

@@ -56,6 +56,42 @@ def check_native_refusal(carrot, root, env):
     print("Reachable desktop service rejected on wasm32-browser (E0314)", flush=True)
 
 
+def check_annotated_entry(cli, root, env):
+    program = FIXTURES / "main.ct"
+    args = [cli, "app", program, root / "unused", "--check"]
+    native = run(args, cwd=root, env=env)
+    require(native.returncode == 0, f"annotated desktop entry did not type-check\n{describe(native)}")
+    print("Annotated desktop entry type-check passed", flush=True)
+
+    source = program.read_text(encoding="utf-8")
+    alias = source.replace(
+        "#[radish_app(model: Model, message: Message, desktop: Desktop, browser: configure_browser)]",
+        "type UIModel = Model\ntype UIMsg = Message\n"
+        "#[radish_app(message: UIMsg, browser: Option.Some(configure_browser), "
+        "desktop: Option.Some(Desktop), model: UIModel)]",
+    )
+    require(alias != source, "typed annotation test fixture changed")
+    cases = (
+        ("aliases and reordered fields", alias, None),
+        ("wrong kind", source.replace("model: Model", "model: Message"), "E0236"),
+        ("wrong interface", source.replace("message: Message, desktop", "message: i32, desktop"), "E0141"),
+        ("wrong desktop provider", source.replace("desktop: Desktop", "desktop: Model"), "E0141"),
+        ("wrong function signature", source.replace("browser: configure_browser", "browser: configure_desktop_wrong")
+         + "\nfn configure_desktop_wrong(): i32 { 0 }\n", "E0003"),
+        ("quoted function", source.replace("browser: configure_browser", 'browser: "configure_browser"'), "E0236"),
+    )
+    for index, (name, body, code) in enumerate(cases):
+        item = root / f"decl_{index}.ct"
+        item.write_text(body, encoding="utf-8")
+        check = run([cli, "app", item, root / "unused", "--check"], cwd=root, env=env)
+        if code is None:
+            require(check.returncode == 0, f"{name} did not type-check\n{describe(check)}")
+        else:
+            require(check.returncode == 1 and code in describe(check),
+                    f"{name} should fail with {code}\n{describe(check)}")
+    print("Typed annotation aliases, constraints and function signatures verified", flush=True)
+
+
 def run_profile(cli, engine, browser, mode, root, env, require_webgpu):
     folder = root / mode
     folder.mkdir()
@@ -146,9 +182,7 @@ def main():
             env["CARROT"] = os.fspath(carrot)
             cli_build = run([carrot, "build", "--offline", ROOT / "packages/radish-cli", "-o", cli], cwd=root, env=env)
             require(cli_build.returncode == 0, f"Radish CLI build failed\n{describe(cli_build)}")
-            native = run([cli, "app", FIXTURES / "main.ct", root / "unused", "--check"], cwd=root, env=env)
-            require(native.returncode == 0, f"annotated desktop entry did not type-check\n{describe(native)}")
-            print("Annotated desktop entry type-check passed", flush=True)
+            check_annotated_entry(cli, root, env)
             for mode in args.profile or ("debug", "release"):
                 run_profile(cli, engine, browser, mode, root, env, args.require_webgpu)
         if args.site_dir:
