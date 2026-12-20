@@ -177,6 +177,7 @@ async function exercise({app, root, snapshots}, expected) {
     assert(named(root, "Name: Ada"), "IME preedit was incorrectly committed");
     assert(!named(root, "Submitted: 1 Ada"), "Composing Enter incorrectly submitted the field");
     composition(ime, "compositionend", "日本");
+    textEvent(ime, "日本", "insertFromComposition");
     await model(root, "Name: Ada日本");
     key(document.activeElement, "Enter", {code: "Enter"});
     await model(root, "Submitted: 1 Ada日本");
@@ -244,6 +245,39 @@ async function lossFallback() {
     });
 }
 
+async function independentMounts() {
+    await mounted({renderer: "canvas2d"}, async left => {
+        await mounted({renderer: "canvas2d"}, async right => {
+            await model(left.root, "Count: 0");
+            await model(right.root, "Count: 0");
+            const leftButton = named(left.root, "Increment", "button");
+            assert(leftButton && named(right.root, "Increment", "button"), "A mount is missing its controls");
+            leftButton.click();
+            await model(left.root, "Count: 1");
+            assert(named(right.root, "Count: 0"), "Radish mounts share a guest model unexpectedly");
+            right.app.dispose();
+            assert(left.app.closed === false, "Disposing a sibling closed the live mount");
+            named(left.root, "Increment", "button").click();
+            await model(left.root, "Count: 2");
+        });
+    });
+}
+
+async function adapterRejection() {
+    let offered = false;
+    await mounted({gpu: {
+        async requestAdapter() {
+            offered = true;
+            throw new Error("Intentional browser adapter refusal");
+        },
+    }}, async ({app, root, snapshots}) => {
+        await until("Canvas 2D after adapter rejection", () => app.renderer === "canvas2d" && snapshots.has("canvas2d"));
+        assert(offered, "Rejected adapter path never attempted to initialize WebGPU");
+        named(root, "Increment", "button").click();
+        await model(root, "Count: 1");
+    });
+}
+
 export async function verify() {
     if (requireHighDpi) assert(devicePixelRatio >= 2, "Chromium did not exercise HiDPI");
     let automatic;
@@ -252,6 +286,8 @@ export async function verify() {
     });
     await mounted({renderer: "canvas2d"}, state => exercise(state, "canvas2d"));
     await mounted({gpu: null}, state => exercise(state, "canvas2d"));
+    await adapterRejection();
+    await independentMounts();
     if (automatic === "webgpu") {
         await lossFallback();
     }
