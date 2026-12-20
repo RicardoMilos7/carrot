@@ -75,10 +75,20 @@ def smoke(command_prefix, cwd, host):
 
 
 def run(work, host, carrot, swift, dotnet):
+    marker = work / (".carrot-social-" + host)
+    if not marker.is_file():
+        if any(work.iterdir()):
+            raise RuntimeError("Use an empty work directory; this command owns its generated files.")
+        marker.touch()
     fixture = work / "carrot"
     shutil.copytree(HERE / "carrot", fixture, dirs_exist_ok=True)
     name = "csharp" if host == "csharp" else "swift"
     runner = work / ("carrot-exports.exe" if os.name == "nt" else "carrot-exports")
+    generated = fixture / "src/generated"
+    if generated.is_symlink():
+        raise RuntimeError("Refusing to overwrite a symlink instead of the generated directory.")
+    if generated.is_dir():
+        shutil.rmtree(generated)
     command([carrot, "interop", "--lang", name, "--module", "api", "--source", "src/api.ct",
              "--out", "src/generated"], fixture, "Carrot binding generation")
     command([carrot, "build", ".", "--offline", "--bin", "exports", "-o", runner],
