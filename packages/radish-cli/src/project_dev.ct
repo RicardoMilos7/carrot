@@ -1,0 +1,361 @@
+//! Rebuild a trusted local project and restart the native child or reload a loopback browser preview.
+priv use std.channel.TryRecv
+priv use std.encoding.percent_decode
+priv use std.fs
+priv use std.path.Path
+priv use std.sync.Mutex
+priv use std.target.triple
+priv use std.thread.spawn
+priv use std.time.{Duration, Instant}
+
+priv use http.{Handler, HttpError, Method, Server, ServerConfig, ServerRequest, ServerResponse, ShutdownHandle}
+priv use subprocess.{Child, Command, Stdio}
+priv use tempfile.TempDir
+priv use watch.{Config, Event, WatchMode, Watcher}
+
+priv use project_assets.{PROJECT_FILE_LIMIT, local_relative, read_local_file, within_dir}
+priv use project_build.build_project
+priv use project_config.{ProjectConfig, load_config, target_triple}
+priv use project_preview.{PreviewSite, live_page, make_preview}
+
+// This pointer is initialized on the CLI thread before any handlers are installed and never replaced.
+priv static mut DEV_STOP: usize = 0
+
+c {
+    priv fn signal(signum: i32, handler: c fn(i32)): c fn(i32)
+}
+
+priv c fn request_dev_stop(_signum: i32) {
+    unsafe { __atomic_store_u32(DEV_STOP as CPtr<u32>, 1) }
+}
+
+priv fn dev_stopping(): bool {
+    unsafe { __atomic_load_u32(DEV_STOP as CPtr<u32>) != 0 }
+}
+
+priv struct RunningApp {
+    // Drop the child before deleting the executable copy, especially on Windows.
+    child: Child,
+    scratch: TempDir,
+}
+
+priv fn open_app(artifact: str, root: str): Result<RunningApp, String> {
+    let scratch = TempDir.new().map_err(|why| format("Cannot stage a runnable development build: {why}"))?
+    let previous = Path.new(artifact)
+    let name = previous.file_name() orelse return Result.Err("Built artifact has no file name".to_string())
+    let executable = scratch.join(name.as_str())
+    fs.copy_file(artifact, executable.as_str()).map_err(|why| format("Cannot stage {artifact}: {why}"))?
+    let mut command = Command.new(executable.as_str())
+    command.cwd(root)
+    command.stdin(Stdio.Null)
+    let child = command.spawn().map_err(|why| format("Cannot launch the new build: {why}"))?
+    Result.Ok(RunningApp { child, scratch })
+}
+
+priv struct DevPreview {
+    title: String,
+    revision: u64,
+    site: Option<PreviewSite>,
+}
+
+priv struct PreviewHandler {
+    state: Shared<Mutex<DevPreview>>,
+    authority: String,
+}
+
+priv fn mime_for(path: str): str {
+    let extension = path.rfind('.') orelse return "application/octet-stream"
+    match path[extension..path.len()] {
+        ".wasm" => "application/wasm",
+        ".mjs" | ".js" => "text/javascript; charset=utf-8",
+        ".css" => "text/css; charset=utf-8",
+        ".html" => "text/html; charset=utf-8",
+        ".json" => "application/json",
+        ".png" => "image/png",
+        ".jpg" | ".jpeg" => "image/jpeg",
+        ".webp" => "image/webp",
+        ".gif" => "image/gif",
+        ".woff2" => "font/woff2",
+        ".txt" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+priv fn serve_path(path: str, preview: &DevPreview): ServerResponse {
+    if path == "/" || path == "/index.html" {
+        return ServerResponse.bytes(200, "text/html; charset=utf-8", live_page(preview.title.as_str()).to_utf8())
+    }
+    if path == "/__radish/revision" {
+        return ServerResponse.text(200, format("{}", preview.revision).as_str())
+    }
+    match preview.site {
+        Option.Some(site) => serve_preview_file(path, preview.revision, &site),
+        Option.None => ServerResponse.error(404, "No successful build yet"),
+    }
+}
+
+priv fn serve_preview_file(path: str, revision: u64, site: &PreviewSite): ServerResponse {
+    let prefix = format("/__radish/build/{revision}/")
+    let start = if path.starts_with(prefix.as_str()) { prefix.len() } else { 1 }
+    if !path.starts_with("/") || path.len() > 4096 {
+        return ServerResponse.error(404, "Not found")
+    }
+    let encoded = path[start..path.len()]
+    let relative = match percent_decode(encoded) {
+        Result.Ok(bytes) => match String.from_utf8(bytes) {
+            Result.Ok(text) => text,
+            Result.Err(_) => return ServerResponse.error(404, "Not found"),
+        }
+        Result.Err(_) => return ServerResponse.error(404, "Not found"),
+    }
+    let request = relative.as_str()
+    if !local_relative(request) || !site.files.iter().any(|name| name.as_str() == request) {
+        return ServerResponse.error(404, "Not found")
+    }
+    let source = site.root.join(request)
+    match read_local_file(source.as_str(), PROJECT_FILE_LIMIT) {
+        Result.Ok(bytes) => ServerResponse.bytes(200, mime_for(request), bytes),
+        Result.Err(_) => ServerResponse.error(404, "Not found"),
+    }
+}
+
+PreviewHandler : Handler {
+    fn handle(&self, req: ServerRequest): Result<ServerResponse, HttpError> {
+        // Loopback binding plus Host validation prevents serving the project through a rebinding origin.
+        let host = req.header("host").unwrap_or(String.new())
+        if host != self.authority {
+            return Result.Ok(ServerResponse.error(403, "Use the printed loopback address"))
+        }
+        if req.method != Method.Get && req.method != Method.Head {
+            return Result.Ok(
+                ServerResponse.error(405, "Only GET and HEAD are supported").with_header("Allow", "GET, HEAD"),
+            )
+        }
+        let page_path = req.path.as_str()
+        Result.Ok(
+            self.state
+                .get()
+                .lock(|preview| serve_path(page_path, &*preview))
+                .with_header("Cache-Control", "no-store")
+                .with_header("X-Content-Type-Options", "nosniff"),
+        )
+    }
+}
+
+priv fn start_server(port: u16): Result<(Server, ShutdownHandle, String), String> {
+    let address = format("127.0.0.1:{port}")
+    let settings = ServerConfig
+        .new()
+        .max_body_bytes(0)
+        .max_header_bytes(8192)
+        .max_headers(40)
+        .max_requests_per_conn(32)
+        .header_read_timeout(Option.Some(Duration.from_secs(5)))
+        .idle_timeout(Option.Some(Duration.from_secs(5)))
+        .write_timeout(Option.Some(Duration.from_secs(5)))
+    let server = Server
+        .with_config(address.as_str(), settings)
+        .map_err(|why| format("Cannot bind loopback preview on {address}: {why}"))?
+    let addr = server.local_addr()
+    let stop = server.shutdown_handle()
+    Result.Ok((server, stop, addr))
+}
+
+priv fn relative_to(root: str, full: str): Option<String> {
+    let root = root.replace("\\", "/")
+    let path = full.replace("\\", "/")
+    let prefix = if root.ends_with("/") { root } else { format("{root}/") }
+    if path.starts_with(prefix.as_str()) {
+        Option.Some(path.as_str()[prefix.len()..path.len()].to_string())
+    } else {
+        Option.None
+    }
+}
+
+priv fn relevant(config: &ProjectConfig, full: str): bool {
+    let relative = relative_to(config.root.as_str(), full) orelse return false
+    let path = relative.as_str()
+    if within_dir(path, config.out_dir.as_str()) {
+        return false
+    }
+    if path == "radish.toml" || path == "carrot.toml" || path == config.entry.as_str() {
+        return true
+    }
+    for part in path.split("/") {
+        if part.starts_with(".") || part == "node_modules" || part == "target" || part.starts_with("radish_app_") {
+            return false
+        }
+    }
+    if path.ends_with(".ct") {
+        return true
+    }
+    for input in config.watch.iter() {
+        if within_dir(path, input.as_str()) || within_dir(input.as_str(), path) {
+            return true
+        }
+    }
+    for input in config.assets.iter() {
+        if within_dir(path, input.as_str()) || within_dir(input.as_str(), path) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn changed(config: &ProjectConfig, event: &Event): bool {
+    if relevant(config, event.path.as_str()) {
+        return true
+    }
+    match event.from {
+        Option.Some(from) => relevant(config, from.as_str()),
+        Option.None => false,
+    }
+}
+
+priv fn reload(
+    config: &ProjectConfig,
+    target: str,
+    release: bool,
+    running: &mut Option<RunningApp>,
+    preview: &Shared<Mutex<DevPreview>>,
+): Result<(), String> {
+    let artifact = build_project(config, target, release, false)?
+    if dev_stopping() {
+        return Result.Ok(())
+    }
+    if target == "wasm32-browser" {
+        let site = make_preview(
+            config.root.as_str(),
+            config.title.as_str(),
+            artifact.as_str(),
+            config.assets.as_slice(),
+            config.out_dir.as_str(),
+        )?
+        let title = config.title.clone()
+        preview.get().lock(|state| {
+                state.title = title
+                state.revision += 1
+                state.site = Option.Some(site)
+            })
+    } else {
+        // Open the new executable first so a launch failure does not kill the previous app.
+        *running = Option.Some(open_app(artifact.as_str(), config.root.as_str())?)
+    }
+    println("Radish reloaded: {artifact}")
+    Result.Ok(())
+}
+
+priv fn rebuild(
+    config: &ProjectConfig,
+    target: str,
+    release: bool,
+    running: &mut Option<RunningApp>,
+    preview: &Shared<Mutex<DevPreview>>,
+) {
+    if let Result.Err(why) = reload(config, target, release, running, preview) {
+        eprintln("radish: rebuild failed; keeping the last successful run: {why}")
+    }
+}
+
+priv fn watch_project(
+    initial: ProjectConfig,
+    target: str,
+    release: bool,
+    preview: &Shared<Mutex<DevPreview>>,
+): Result<(), String> {
+    let mut config = initial
+    let watcher = Watcher
+        .with_config(Config.default().with_debounce(Duration.zero()))
+        .map_err(|why| format("Cannot start change notifications: {why}"))?
+    watcher.watch(config.root.as_str(), WatchMode.Recursive).map_err(|why| format("Cannot watch the app: {why}"))?
+    let events = watcher.events()
+    let mut running: Option<RunningApp> = Option.None
+    println("Watching {} (Ctrl+C to stop)", config.root)
+    rebuild(&config, target, release, &mut running, preview)
+    let mut last_edit: Option<Instant> = Option.None
+    while !dev_stopping() {
+        match events.recv_timeout(Duration.from_millis(50)) {
+            TryRecv.Value(item) => {
+                if changed(&config, &item) {
+                    last_edit = Option.Some(Instant.now())
+                }
+            }
+            TryRecv.Empty => {}
+            TryRecv.Closed => return Result.Err("The filesystem watcher stopped".to_string()),
+        }
+        if let Option.Some(edit) = last_edit {
+            if edit.elapsed().as_millis() >= config.debounce_ms {
+                last_edit = Option.None
+                match load_config(config.manifest.as_str()) {
+                    Result.Ok(next) => {
+                        config = next
+                        rebuild(&config, target, release, &mut running, preview)
+                    }
+                    Result.Err(why) => {
+                        eprintln("radish: invalid project configuration; keeping the last successful run: {why}")
+                    }
+                }
+            }
+        }
+        if let Option.Some(mut app) = running.take() {
+            if let Option.Some(status) = app.child.try_wait().map_err(|why| format("Cannot wait for the app: {why}"))? {
+                println("Radish app exited ({status:?}); still watching")
+            } else {
+                running = Option.Some(app)
+            }
+        }
+    }
+    Result.Ok(())
+}
+
+/// Run a local, trusted project. Browser serving is bound exclusively to the IPv4 loopback address.
+fn dev_project(config_path: str, target: str, release: bool, port: Option<u16>): Result<(), String> {
+    let config = load_config(config_path)?
+    let selected = if target.is_empty() { config.target.clone() } else { target_triple(target)?.to_string() }
+    let browser = selected == "wasm32-browser"
+    if !browser && selected != "native" && selected.as_str() != triple {
+        return Result.Err("Dev mode cannot launch a foreign desktop target; use radish build".to_string())
+    }
+    if !browser && port.is_some() {
+        return Result.Err("A preview port is only used for wasm32-browser development".to_string())
+    }
+    unsafe {
+        if DEV_STOP == 0 {
+            DEV_STOP = __alloc(4, 4) as usize
+        }
+        __atomic_store_u32(DEV_STOP as CPtr<u32>, 0)
+    }
+    let on_int = unsafe { signal(2, request_dev_stop) }
+    let on_term = unsafe { signal(15, request_dev_stop) }
+    let state = Shared.new(Mutex.new(DevPreview { title: config.title.clone(), revision: 0, site: Option.None }))
+    let result = if browser {
+        let (server, stop, addr) = start_server(port.unwrap_or(config.port))?
+        let handler = PreviewHandler { state: state.clone(), authority: addr.clone() }
+        let thread = spawn(|| server.serve(handler))
+        println("Radish preview: http://{addr}/")
+        let watching = watch_project(config, selected.as_str(), release, &state)
+        stop.shutdown()
+        let serving = thread.join().map_err(|why| format("Browser preview stopped: {why}"))
+        if watching.is_err() {
+            watching
+        } else {
+            serving
+        }
+    } else {
+        watch_project(config, selected.as_str(), release, &state)
+    }
+    unsafe {
+        let _ = signal(2, on_int)
+        let _ = signal(15, on_term)
+    }
+    result
+}
+
+test "preview paths outside the active site are refused" {
+    let init = DevPreview { title: "Test".to_string(), revision: 0, site: Option.None }
+    assert_eq(serve_path("/", &init).status, 200)?
+    assert_eq(serve_path("/__radish/revision", &init).status, 200)?
+    assert_eq(serve_path("/.git/config", &init).status, 404)?
+    assert_eq(relative_to("/app", "/app-old/src/file.ct"), Option.None)?
+    assert_eq(relative_to("/app", "/app/src/file.ct").unwrap().as_str(), "src/file.ct")?
+}

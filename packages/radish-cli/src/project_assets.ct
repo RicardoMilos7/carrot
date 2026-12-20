@@ -1,0 +1,130 @@
+//! Bounded, project-owned files shared by the dev preview and release bundler.
+priv use std.fs
+priv use std.fs.{File, FileKind, WalkAction}
+priv use std.path.Path
+
+priv const FILE_LIMIT: usize = 4096
+priv const DIR_DEPTH: usize = 16
+const PROJECT_FILE_LIMIT: u64 = 64 * 1024 * 1024
+
+fn local_relative(path: str): bool {
+    if path.is_empty() || path.len() > 1024 || path.contains("\\") || path.contains(":") {
+        return false
+    }
+    for part in path.split("/") {
+        if part.is_empty()
+            || part == "."
+            || part == ".."
+            || part.ends_with(".")
+            || part.ends_with(" ")
+            || part
+                .chars()
+                .any(|c| c.is_control() || c == '<' || c == '>' || c == '|' || c == '?' || c == '*' || c == '"') {
+            return false
+        }
+    }
+    true
+}
+
+fn within_dir(relative: str, parent: str): bool {
+    parent.is_empty() || relative == parent || (relative.starts_with(parent) && relative.as_bytes()[parent.len()] == 47)
+}
+
+fn owned_path(root: str, relative: str): Result<String, String> {
+    if !local_relative(relative) {
+        return Result.Err(format("Expected a project-relative path: {relative}"))
+    }
+    let mut path = Path.new(root)
+    for part in relative.split("/") {
+        path = path.join(part)
+        let meta = fs.metadata(path.as_str()).map_err(|why| format("Cannot inspect {relative}: {why}"))?
+        if meta.is_symlink() {
+            return Result.Err(format("Symbolic links are not allowed in project inputs: {relative}"))
+        }
+    }
+    Result.Ok(path.as_str().to_string())
+}
+
+fn read_local_file(path: str, limit: u64): Result<List<u8>, String> {
+    let meta = fs.metadata(path).map_err(|why| format("Cannot inspect {path}: {why}"))?
+    if !meta.is_file() || meta.size > limit {
+        return Result.Err(format("Expected a regular file no larger than {limit} bytes: {path}"))
+    }
+    let mut input = File.open(path).map_err(|why| format("Cannot open {path}: {why}"))?
+    let mut bytes = List<u8>.with_capacity(meta.size as usize + 1)
+    input.read_exact(&mut bytes, meta.size as usize).map_err(|why| format("Cannot read {path}: {why}"))?
+    if input.read(&mut bytes, 1).map_err(|why| format("Cannot finish reading {path}: {why}"))? != 0 {
+        return Result.Err(format("File changed while reading: {path}"))
+    }
+    Result.Ok(bytes)
+}
+
+/// Expand only regular, local asset files. Paths are relative to the project root.
+fn asset_paths(root: str, inputs: [String], out_dir: str): Result<List<String>, String> {
+    let mut paths = List<String>.new()
+    let root_slash = root.replace("\\", "/")
+    let prefix = if root_slash.ends_with("/") { root_slash } else { format("{root_slash}/") }
+    for item in inputs {
+        let input = item.as_str()
+        if within_dir(input, out_dir) || within_dir(out_dir, input) {
+            return Result.Err(format("Asset path overlaps the build output: {input}"))
+        }
+        let source = owned_path(root, input)?
+        let meta = fs.metadata(source.as_str()).map_err(|why| format("Cannot inspect {input}: {why}"))?
+        if meta.is_file() {
+            paths.push(input.to_string())
+        } else if meta.is_dir() {
+            let mut refused: Option<String> = Option.None
+            fs
+                .walk_with(source.as_str(), |path, _, kind, depth| {
+                    let slash_path = path.replace("\\", "/")
+                    let rel = if slash_path.starts_with(prefix.as_str()) {
+                        slash_path.as_str()[prefix.len()..slash_path.len()]
+                    } else {
+                        ""
+                    }
+                    if depth > DIR_DEPTH || paths.len() >= FILE_LIMIT || !local_relative(rel) {
+                        refused = Option.Some(format("Asset tree exceeds path, depth or file limits: {path}"))
+                        return WalkAction.Stop
+                    }
+                    if kind == FileKind.File {
+                        paths.push(rel.to_string())
+                    } else if kind != FileKind.Dir {
+                        refused = Option.Some(format("Asset is not a regular file or directory: {path}"))
+                        return WalkAction.Stop
+                    }
+                    WalkAction.Continue
+                })
+                .map_err(|why| format("Cannot walk assets in {input}: {why}"))?
+            if let Option.Some(reason) = refused {
+                return Result.Err(reason)
+            }
+        } else {
+            return Result.Err(format("Asset is not a regular file or directory: {input}"))
+        }
+    }
+    if paths.len() > FILE_LIMIT {
+        return Result.Err("Too many project assets (maximum 4096)".to_string())
+    }
+    paths.sort()
+    let mut result = List<String>.new()
+    let mut last = String.new()
+    for path in paths {
+        if path != last {
+            last = path.clone()
+            result.push(path.clone())
+        }
+    }
+    Result.Ok(result)
+}
+
+test "project paths reject roots, parent traversals, Windows separators and device prefixes" {
+    assert(local_relative("assets/cat photo.png"))?
+    assert(!local_relative("/etc/hosts"))?
+    assert(!local_relative("../secret"))?
+    assert(!local_relative("x/../y"))?
+    assert(!local_relative("x\\y"))?
+    assert(!local_relative("C:secret"))?
+    assert(within_dir("build/release/a.wasm", "build"))?
+    assert(!within_dir("build-old/a.wasm", "build"))?
+}
