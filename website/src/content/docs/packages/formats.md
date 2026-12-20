@@ -52,6 +52,8 @@ Use `csv.StreamReader` instead when the source is a file or pipe that you don't 
 - [`charset`](/api/charset/index.html) — convert legacy encodings into UTF-8 before parsing or displaying the text.
 - [`unicode`](/api/unicode/index.html) — find grapheme boundaries, measure display columns, or resolve text direction.
   See the [Unicode guide](/packages/unicode/).
+- [`i18n`](/api/i18n/index.html) — format numbers, currencies, dates, plurals, and Fluent (`.ftl`) messages with
+  BCP 47 fallback chains and compile-time argument checking. See the [localization guide](/packages/i18n/).
 - [`parser`](/api/parser/index.html) — compose small parsers for a custom text or binary grammar.
 - [`regex`](/api/regex/index.html) — search, capture, or replace text that follows a regular-expression pattern.
 - [`markdown`](/api/markdown/index.html) — read CommonMark and GitHub-flavored Markdown for documentation or content.

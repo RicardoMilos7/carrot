@@ -1,0 +1,406 @@
+//! Translation bundles and multi-locale catalogs loaded from strings, `embed`, or files.
+
+use std.fs
+
+use datetime.{Date, DateTime}
+
+use data.LocaleData
+use date.{DateFormat, DateStyle}
+use errors.I18nError
+use locale.Locale
+use message.{Args, EvalCtx, FtlDoc, eval_pattern, find_attr_pattern, parse_ftl}
+use number.NumberFormat
+use plural.{PluralCategory, PluralRules, PluralType}
+
+priv fn read_utf8_file(path: str): Result<String, I18nError> {
+    let bytes = match fs.read(path) {
+        Result.Ok(b) => b,
+        Result.Err(e) => return Result.Err(I18nError.Io { path: path.to_string(), detail: format("{e}") }),
+    }
+    match String.from_utf8(bytes) {
+        Result.Ok(s) => Result.Ok(s),
+        Result.Err(e) => Result.Err(I18nError.Io { path: path.to_string(), detail: format("{e}") }),
+    }
+}
+
+/// A single-locale translation bundle backed by Fluent (FTL) resources and CLDR formatting data.
+///
+/// ```
+/// use i18n.{Args, Bundle, Locale}
+/// let bundle = Bundle.from_ftl(Locale.parse("en-US").unwrap(), "hi = Hello, {{ $name }}!").unwrap()
+/// let msg = bundle.format("hi", &Args.new().set_str("name", "Carrot")).unwrap()
+/// assert_eq(msg.as_str(), "Hello, Carrot!")
+/// ```
+struct Bundle : Clone, Debug {
+    priv loc: Locale,
+    priv data: LocaleData,
+    priv doc: FtlDoc,
+    priv use_isolating: bool,
+}
+
+Bundle {
+    /// Creates an empty bundle for `locale` using curated CLDR data.
+    fn new(locale: Locale): Bundle {
+        let data = LocaleData.for_locale(&locale)
+        Bundle {
+            loc: locale,
+            data,
+            doc: FtlDoc.new(),
+            use_isolating: false,
+        }
+    }
+
+    /// Creates a bundle for `locale` and parses an FTL source string (or `embed("...")`).
+    fn from_ftl(locale: Locale, source: str): Result<Bundle, I18nError> {
+        let mut bundle = Bundle.new(locale)
+        bundle.add_ftl(source)?
+        Result.Ok(bundle)
+    }
+
+    /// Loads a bundle for `locale` from a UTF-8 `.ftl` file on disk.
+    fn from_file(locale: Locale, path: str): Result<Bundle, I18nError> {
+        let source = read_utf8_file(path)?
+        Bundle.from_ftl(locale, source.as_str())
+    }
+
+    /// Enables or disables Unicode FSI/PDI bidi isolation marks around interpolated placeables.
+    fn with_isolating(self, enabled: bool): Bundle {
+        let mut me = self
+        me.use_isolating = enabled
+        me
+    }
+
+    /// Overrides the bundle's `LocaleData` (for custom or trimmed CLDR tables).
+    fn with_data(self, data: LocaleData): Bundle {
+        let mut me = self
+        me.data = data
+        me
+    }
+
+    /// Parses and merges additional FTL definitions into this bundle.
+    fn add_ftl(&mut self, source: str): Result<(), I18nError> {
+        let parsed = parse_ftl(source)?
+        self.doc.merge(parsed)
+        Result.Ok(())
+    }
+
+    /// Returns this bundle's locale.
+    fn locale(&self): &Locale {
+        &self.loc
+    }
+
+    /// Returns `true` if a message with identifier `id` exists in this bundle.
+    fn has_message(&self, id: str): bool {
+        let k = id.to_string()
+        self.doc.entries.contains_key(&k)
+    }
+
+    /// Returns `true` if message `id` defines attribute `attr`.
+    fn has_attribute(&self, id: str, attr: str): bool {
+        let k = id.to_string()
+        match self.doc.entries.get(&k) {
+            Option.Some(e) => find_attr_pattern(e, attr).is_some(),
+            Option.None => false,
+        }
+    }
+
+    /// Returns all message IDs in declaration order.
+    fn message_ids(&self): List<String> {
+        self.doc.entry_order.clone()
+    }
+
+    priv fn render_entry(
+        &self,
+        id: str,
+        attr: Option<str>,
+        args: &Args,
+        strict: bool,
+    ): Result<String, I18nError> {
+        let k = id.to_string()
+        let entry = match self.doc.entries.get(&k) {
+            Option.Some(e) => e,
+            Option.None => return Result.Err(
+                I18nError.MissingMessage { id: id.to_string(), locale: self.loc.to_tag() },
+            ),
+        }
+        let pat_idx = match attr {
+            Option.Some(a) => {
+                match find_attr_pattern(entry, a) {
+                    Option.Some(pi) => pi,
+                    Option.None => return Result.Err(
+                        I18nError.MissingAttribute {
+                            id: id.to_string(),
+                            attr: a.to_string(),
+                            locale: self.loc.to_tag(),
+                        },
+                    ),
+                }
+            }
+            Option.None => {
+                match entry.pattern_idx {
+                    Option.Some(pi) => pi,
+                    Option.None => return Result.Err(
+                        I18nError.MissingMessage { id: id.to_string(), locale: self.loc.to_tag() },
+                    ),
+                }
+            }
+        }
+        let mut visiting = Set<String>.new()
+        let visit_key = match attr {
+            Option.Some(a) => format("m:{id}.{a}"),
+            Option.None => format("m:{id}"),
+        }
+        visiting.insert(visit_key)
+        let mut ctx = EvalCtx {
+            locale: self.loc.clone(),
+            data: self.data.clone(),
+            use_isolating: self.use_isolating,
+            strict,
+            msg_id: id.to_string(),
+            visiting,
+        }
+        eval_pattern(&self.doc, pat_idx, args, &mut ctx)
+    }
+
+    /// Formats message `id` with `args`. Missing arguments render as `{{ $name }}`.
+    fn format(&self, id: str, args: &Args): Result<String, I18nError> {
+        self.render_entry(id, Option.None, args, false)
+    }
+
+    /// Formats message `id`, returning `I18nError.MissingArgument` if any referenced variable is omitted.
+    fn format_strict(&self, id: str, args: &Args): Result<String, I18nError> {
+        self.render_entry(id, Option.None, args, true)
+    }
+
+    /// Formats attribute `attr` of message `id` with `args`.
+    fn format_attr(&self, id: str, attr: str, args: &Args): Result<String, I18nError> {
+        self.render_entry(id, Option.Some(attr), args, false)
+    }
+
+    /// Formats message `id` with no arguments.
+    fn format_plain(&self, id: str): Result<String, I18nError> {
+        let empty = Args.new()
+        self.format(id, &empty)
+    }
+
+    /// Formats a number using this bundle's locale data.
+    fn format_number(&self, value: f64): String {
+        NumberFormat.with_symbols(self.data.numbers.clone()).format_f64(value)
+    }
+
+    /// Formats an ISO 4217 currency amount using this bundle's locale data.
+    fn format_currency(&self, amount: f64, code: str): Result<String, I18nError> {
+        NumberFormat.with_symbols(self.data.numbers.clone()).format_currency(amount, code)
+    }
+
+    /// Formats a date using this bundle's locale data.
+    fn format_date(&self, date: &Date, style: DateStyle): String {
+        DateFormat.with_data(self.data.clone(), Option.Some(style), Option.None).format_date(date)
+    }
+
+    /// Formats a date-time using this bundle's locale data.
+    fn format_datetime(&self, dt: &DateTime, date_style: DateStyle, time_style: DateStyle): String {
+        DateFormat.with_data(self.data.clone(), Option.Some(date_style), Option.Some(time_style)).format_datetime(dt)
+    }
+
+    /// Returns the CLDR cardinal plural category for `n` in this bundle's locale.
+    fn plural_category(&self, n: i64): PluralCategory {
+        PluralRules.for_locale(&self.loc, PluralType.Cardinal).select_i64(n)
+    }
+}
+
+/// Multi-locale translation catalog with CLDR fallback chain resolution and trimming.
+///
+/// ```
+/// use i18n.{Args, Catalog, Locale}
+/// let mut cat = Catalog.new(Locale.parse("en").unwrap())
+/// cat.add_ftl(Locale.parse("en").unwrap(), "greet = Hello!\nfarewell = Bye!").unwrap()
+/// cat.add_ftl(Locale.parse("es").unwrap(), "greet = Hola!").unwrap()
+/// let mx = Locale.parse("es-MX").unwrap()
+/// assert_eq(cat.format_plain(&mx, "greet").unwrap().as_str(), "Hola!")
+/// assert_eq(cat.format_plain(&mx, "farewell").unwrap().as_str(), "Bye!")
+/// ```
+struct Catalog : Clone, Debug {
+    priv default_locale: Locale,
+    priv bundles: Map<String, Bundle>,
+    priv locale_order: List<Locale>,
+    priv use_isolating: bool,
+}
+
+Catalog {
+    /// Creates an empty catalog with `default_locale` as the final fallback.
+    fn new(default_locale: Locale): Catalog {
+        Catalog {
+            default_locale,
+            bundles: Map<String, Bundle>.new(),
+            locale_order: List<Locale>.new(),
+            use_isolating: false,
+        }
+    }
+
+    /// Sets Unicode FSI/PDI isolation for future bundles added via `add_ftl`/`load_file`/`load_dir`.
+    fn with_isolating(self, enabled: bool): Catalog {
+        let mut me = self
+        me.use_isolating = enabled
+        me
+    }
+
+    /// Registers or replaces a `Bundle` in the catalog.
+    fn add_bundle(&mut self, bundle: Bundle) {
+        let tag = bundle.locale().to_tag()
+        if !self.bundles.contains_key(&tag) {
+            self.locale_order.push((*bundle.locale()).clone())
+        }
+        self.bundles.insert(tag, bundle)
+    }
+
+    /// Parses `source` for `locale` and merges it into the catalog.
+    fn add_ftl(&mut self, locale: Locale, source: str): Result<(), I18nError> {
+        let tag = locale.to_tag()
+        if let Option.Some(existing) = self.bundles.get_mut(&tag) {
+            return existing.add_ftl(source)
+        }
+        let bundle = Bundle.from_ftl(locale, source)?.with_isolating(self.use_isolating)
+        self.add_bundle(bundle)
+        Result.Ok(())
+    }
+
+    /// Loads an `.ftl` file from `path` for `locale` into the catalog.
+    fn load_file(&mut self, locale: Locale, path: str): Result<(), I18nError> {
+        let source = read_utf8_file(path)?
+        self.add_ftl(locale, source.as_str())
+    }
+
+    /// Loads every `<bcp47-tag>.ftl` file inside `dir` and returns the number of files loaded.
+    fn load_dir(&mut self, dir: str): Result<usize, I18nError> {
+        let entries = match fs.read_dir(dir) {
+            Result.Ok(e) => e,
+            Result.Err(e) => return Result.Err(I18nError.Io { path: dir.to_string(), detail: format("{e}") }),
+        }
+        let mut loaded: usize = 0
+        for entry in entries.iter() {
+            let full = entry.as_str()
+            if !full.ends_with(".ftl") {
+                continue
+            }
+            let file_name = match full.rfind('/') {
+                Option.Some(pos) => full[pos + 1..full.len()],
+                Option.None => match full.rfind('\\') {
+                    Option.Some(pos) => full[pos + 1..full.len()],
+                    Option.None => full,
+                }
+            }
+            let tag = file_name[0..file_name.len() - 4]
+            let loc = Locale.parse(tag)?
+            let full_path = if full.contains("/") || full.contains("\\") {
+                entry.clone()
+            } else {
+                format("{dir}/{full}")
+            }
+            self.load_file(loc, full_path.as_str())?
+            loaded = loaded + 1
+        }
+        Result.Ok(loaded)
+    }
+
+    /// Returns all locales currently loaded in the catalog.
+    fn available_locales(&self): List<Locale> {
+        self.locale_order.clone()
+    }
+
+    /// Negotiates the best loaded locale for `requested`, falling back to `default_locale`.
+    fn negotiate(&self, requested: [Locale]): Locale {
+        Locale.negotiate(requested, self.locale_order.as_slice(), &self.default_locale)
+    }
+
+    priv fn lookup_bundle_for(&self, locale: &Locale, id: str, attr: Option<str>): Option<&Bundle> {
+        for cand in locale.fallback_chain().iter() {
+            let tag = cand.to_tag()
+            if let Option.Some(b) = self.bundles.get(&tag) {
+                let ok = match attr {
+                    Option.Some(a) => b.has_attribute(id, a),
+                    Option.None => b.has_message(id),
+                }
+                if ok {
+                    return Option.Some(b)
+                }
+            }
+        }
+        for cand in self.default_locale.fallback_chain().iter() {
+            let tag = cand.to_tag()
+            if let Option.Some(b) = self.bundles.get(&tag) {
+                let ok = match attr {
+                    Option.Some(a) => b.has_attribute(id, a),
+                    Option.None => b.has_message(id),
+                }
+                if ok {
+                    return Option.Some(b)
+                }
+            }
+        }
+        Option.None
+    }
+
+    /// Formats message `id` using `locale`'s fallback chain (then `default_locale`).
+    fn format(&self, locale: &Locale, id: str, args: &Args): Result<String, I18nError> {
+        match self.lookup_bundle_for(locale, id, Option.None) {
+            Option.Some(b) => b.format(id, args),
+            Option.None => Result.Err(
+                I18nError.MissingMessage { id: id.to_string(), locale: locale.to_tag() },
+            ),
+        }
+    }
+
+    /// Strictly formats message `id`, returning `I18nError.MissingArgument` if any referenced variable is omitted.
+    fn format_strict(&self, locale: &Locale, id: str, args: &Args): Result<String, I18nError> {
+        match self.lookup_bundle_for(locale, id, Option.None) {
+            Option.Some(b) => b.format_strict(id, args),
+            Option.None => Result.Err(
+                I18nError.MissingMessage { id: id.to_string(), locale: locale.to_tag() },
+            ),
+        }
+    }
+
+    /// Formats attribute `attr` of message `id` using `locale`'s fallback chain.
+    fn format_attr(&self, locale: &Locale, id: str, attr: str, args: &Args): Result<String, I18nError> {
+        match self.lookup_bundle_for(locale, id, Option.Some(attr)) {
+            Option.Some(b) => b.format_attr(id, attr, args),
+            Option.None => Result.Err(
+                I18nError.MissingAttribute {
+                    id: id.to_string(),
+                    attr: attr.to_string(),
+                    locale: locale.to_tag(),
+                },
+            ),
+        }
+    }
+
+    /// Formats message `id` with no arguments using `locale`'s fallback chain.
+    fn format_plain(&self, locale: &Locale, id: str): Result<String, I18nError> {
+        let empty = Args.new()
+        self.format(locale, id, &empty)
+    }
+
+    /// Returns a trimmed copy retaining only `locales`, `default_locale`, and their CLDR fallback ancestors.
+    fn trim_to(&self, locales: [Locale]): Catalog {
+        let mut keep = Set<String>.new()
+        for cand in self.default_locale.fallback_chain().iter() {
+            keep.insert(cand.to_tag())
+        }
+        for loc in locales.iter() {
+            for cand in loc.fallback_chain().iter() {
+                keep.insert(cand.to_tag())
+            }
+        }
+        let mut trimmed = Catalog.new(self.default_locale.clone()).with_isolating(self.use_isolating)
+        for loc in self.locale_order.iter() {
+            let tag = loc.to_tag()
+            if keep.contains(&tag) {
+                if let Option.Some(b) = self.bundles.get(&tag) {
+                    trimmed.add_bundle((*b).clone())
+                }
+            }
+        }
+        trimmed
+    }
+}

@@ -1,0 +1,20 @@
+# locale	id	arg_kind	arg_val	expected
+en	hello	str	Ada	Hello, Ada!
+en	welcome	str	Ada	Welcome to Carrot, Ada!
+en	items	int	0	No items
+en	items	int	1	One item
+en	items	int	1234	1,234 items
+es-MX	hello	str	Ada	¡Hola, Ada!
+es-MX	items	int	1	Un elemento
+es-MX	items	int	12345	12.345 elementos
+es-MX	only-en	none	-	Fallback text
+pl	items	int	1	Jeden plik
+pl	items	int	3	3 pliki
+pl	items	int	5	5 plików
+ar	items	int	0	لا عناصر
+ar	items	int	2	عنصران
+ar	items	int	5	٥ عناصر
+ar	items	int	11	١١ عنصرا
+ar	items	int	100	١٠٠ عنصر
+ja	hello	str	Ada	こんにちは、Adaさん！
+ja	items	int	3	3件の項目

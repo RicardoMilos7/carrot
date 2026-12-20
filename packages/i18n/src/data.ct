@@ -1,0 +1,1414 @@
+//! Compact curated CLDR 45 locale data (number symbols, currencies, and calendar names/patterns).
+//!
+//! Locale tables are ordinary functions rather than a monolithic `embed(...)` blob so callers
+//! using `LocaleData.custom(...)` or `LocaleData.root()` can trim unused data cleanly.
+
+use datetime.Weekday
+
+use errors.I18nError
+use locale.Locale
+
+priv fn ch(code: u32): char {
+    code.to_char().unwrap()
+}
+
+priv fn ch_str(code: u32): String {
+    let mut s = String.new()
+    s.push(ch(code))
+    s
+}
+
+/// Numbering system used to render ASCII decimal digits `0`–`9`.
+enum NumberingSystem : Copy, Clone, Eq, Hash, Debug {
+    Latn,
+    Arab,
+    ArabExt,
+    Deva,
+    Beng,
+}
+
+NumberingSystem {
+    /// Parses a BCP 47 numbering system identifier (`"latn"`, `"arab"`, `"arabext"`, `"deva"`, `"beng"`).
+    fn from_str(s: str): Option<NumberingSystem> {
+        match s {
+            "latn" => Option.Some(NumberingSystem.Latn),
+            "arab" => Option.Some(NumberingSystem.Arab),
+            "arabext" => Option.Some(NumberingSystem.ArabExt),
+            "deva" => Option.Some(NumberingSystem.Deva),
+            "beng" => Option.Some(NumberingSystem.Beng),
+            _ => Option.None,
+        }
+    }
+
+    /// Returns the BCP 47 identifier for this numbering system.
+    fn as_str(self): str {
+        match self {
+            NumberingSystem.Latn => "latn",
+            NumberingSystem.Arab => "arab",
+            NumberingSystem.ArabExt => "arabext",
+            NumberingSystem.Deva => "deva",
+            NumberingSystem.Beng => "beng",
+        }
+    }
+
+    /// Translates ASCII digits `'0'`–`'9'` in `input` to this numbering system's digits.
+    fn translate_digits(self, input: str): String {
+        let base: u32 = match self {
+            NumberingSystem.Latn => return input.to_string(),
+            NumberingSystem.Arab => 0x0660,
+            NumberingSystem.ArabExt => 0x06F0,
+            NumberingSystem.Deva => 0x0966,
+            NumberingSystem.Beng => 0x09E6,
+        }
+        let mut out = String.new()
+        for c in input.chars() {
+            if c >= '0' && c <= '9' {
+                let offset = (c as u32) - ('0' as u32)
+                out.push(ch(base + offset))
+            } else {
+                out.push(c)
+            }
+        }
+        out
+    }
+}
+
+/// Locale placement of the currency symbol relative to the numeric value.
+enum CurrencyPattern : Copy, Clone, Eq, Debug {
+    /// `$1,234.56`
+    SymbolBefore,
+    /// `€ 1,234.56`
+    SymbolSpaceBefore,
+    /// `1.234,56€`
+    SymbolAfter,
+    /// `1.234,56 €`
+    SpaceSymbolAfter,
+}
+
+/// Locale placement of the percent/permille sign relative to the numeric value.
+enum PercentPattern : Copy, Clone, Eq, Debug {
+    /// `12%`
+    After,
+    /// `12 %`
+    SpaceAfter,
+    /// `%12`
+    Before,
+    /// `% 12`
+    SpaceBefore,
+}
+
+/// Locale-specific symbols and grouping rules for number, percent, and currency formatting.
+struct NumberSymbols : Clone, Eq, Debug {
+    decimal: String,
+    group: String,
+    minus: String,
+    plus: String,
+    percent: String,
+    permille: String,
+    infinity: String,
+    nan: String,
+    primary_group: usize,
+    secondary_group: usize,
+    min_group: usize,
+    currency_pattern: CurrencyPattern,
+    percent_pattern: PercentPattern,
+    numbering: NumberingSystem,
+}
+
+priv fn default_number_symbols(): NumberSymbols {
+    NumberSymbols {
+        decimal: ".".to_string(),
+        group: ",".to_string(),
+        minus: "-".to_string(),
+        plus: "+".to_string(),
+        percent: "%".to_string(),
+        permille: ch_str(0x2030),
+        infinity: ch_str(0x221E),
+        nan: "NaN".to_string(),
+        primary_group: 3,
+        secondary_group: 3,
+        min_group: 1,
+        currency_pattern: CurrencyPattern.SymbolBefore,
+        percent_pattern: PercentPattern.After,
+        numbering: NumberingSystem.Latn,
+    }
+}
+
+/// ISO 4217 currency metadata.
+struct CurrencyInfo : Clone, Eq, Debug {
+    code: String,
+    symbol: String,
+    narrow_symbol: String,
+    minor_units: u32,
+}
+
+priv fn make_currency(code: str, symbol: str, narrow_symbol: str, minor_units: u32): CurrencyInfo {
+    CurrencyInfo {
+        code: code.to_string(),
+        symbol: symbol.to_string(),
+        narrow_symbol: narrow_symbol.to_string(),
+        minor_units,
+    }
+}
+
+priv fn upper_ascii(s: str): String {
+    let mut out = String.new()
+    for b in s.as_bytes().iter() {
+        let c = if b >= ('a' as u8) && b <= ('z' as u8) { b - 32 } else { b }
+        out.push(c as char)
+    }
+    out
+}
+
+/// Looks up ISO 4217 currency metadata for a 3-letter currency code (case-insensitive).
+///
+/// ```
+/// use i18n.currency_info
+/// let jpy = currency_info("JPY").unwrap()
+/// assert_eq(jpy.minor_units, 0)
+/// ```
+fn currency_info(code: str): Result<CurrencyInfo, I18nError> {
+    let up = upper_ascii(code.trim())
+    if up.len() != 3 {
+        return Result.Err(I18nError.InvalidCurrency { code: code.to_string() })
+    }
+    let eur = ch_str(0x20AC)
+    let gbp = ch_str(0x00A3)
+    let jpy = ch_str(0x00A5)
+    let inr = ch_str(0x20B9)
+    let krw = ch_str(0x20A9)
+    let vnd = ch_str(0x20AB)
+    let rub = ch_str(0x20BD)
+    let try_s = ch_str(0x20BA)
+    let ils = ch_str(0x20AA)
+    let thb = ch_str(0x0E3F)
+    let php = ch_str(0x20B1)
+    let uah = ch_str(0x20B4)
+
+    match up.as_str() {
+        "USD" => Result.Ok(make_currency("USD", "$", "$", 2)),
+        "EUR" => Result.Ok(make_currency("EUR", eur.as_str(), eur.as_str(), 2)),
+        "GBP" => Result.Ok(make_currency("GBP", gbp.as_str(), gbp.as_str(), 2)),
+        "JPY" => Result.Ok(make_currency("JPY", jpy.as_str(), jpy.as_str(), 0)),
+        "CNY" => Result.Ok(make_currency("CNY", format("CN{}", jpy).as_str(), jpy.as_str(), 2)),
+        "CHF" => Result.Ok(make_currency("CHF", "CHF", "CHF", 2)),
+        "CAD" => Result.Ok(make_currency("CAD", "CA$", "$", 2)),
+        "AUD" => Result.Ok(make_currency("AUD", "A$", "$", 2)),
+        "NZD" => Result.Ok(make_currency("NZD", "NZ$", "$", 2)),
+        "HKD" => Result.Ok(make_currency("HKD", "HK$", "$", 2)),
+        "SGD" => Result.Ok(make_currency("SGD", "S$", "$", 2)),
+        "TWD" => Result.Ok(make_currency("TWD", "NT$", "$", 2)),
+        "MXN" => Result.Ok(make_currency("MXN", "MX$", "$", 2)),
+        "BRL" => Result.Ok(make_currency("BRL", "R$", "R$", 2)),
+        "ARS" => Result.Ok(make_currency("ARS", "ARS", "$", 2)),
+        "CLP" => Result.Ok(make_currency("CLP", "CLP", "$", 0)),
+        "COP" => Result.Ok(make_currency("COP", "COP", "$", 2)),
+        "INR" => Result.Ok(make_currency("INR", inr.as_str(), inr.as_str(), 2)),
+        "KRW" => Result.Ok(make_currency("KRW", krw.as_str(), krw.as_str(), 0)),
+        "VND" => Result.Ok(make_currency("VND", vnd.as_str(), vnd.as_str(), 0)),
+        "RUB" => Result.Ok(make_currency("RUB", rub.as_str(), rub.as_str(), 2)),
+        "TRY" => Result.Ok(make_currency("TRY", try_s.as_str(), try_s.as_str(), 2)),
+        "ILS" => Result.Ok(make_currency("ILS", ils.as_str(), ils.as_str(), 2)),
+        "THB" => Result.Ok(make_currency("THB", thb.as_str(), thb.as_str(), 2)),
+        "PHP" => Result.Ok(make_currency("PHP", php.as_str(), php.as_str(), 2)),
+        "UAH" => Result.Ok(make_currency("UAH", uah.as_str(), uah.as_str(), 2)),
+        "IDR" => Result.Ok(make_currency("IDR", "Rp", "Rp", 2)),
+        "MYR" => Result.Ok(make_currency("MYR", "RM", "RM", 2)),
+        "PLN" => Result.Ok(
+            make_currency("PLN", format("z{}", ch(0x0142)).as_str(), format("z{}", ch(0x0142)).as_str(), 2),
+        ),
+        "CZK" => Result.Ok(
+            make_currency("CZK", format("K{}", ch(0x010D)).as_str(), format("K{}", ch(0x010D)).as_str(), 2),
+        ),
+        "HUF" => Result.Ok(make_currency("HUF", "Ft", "Ft", 2)),
+        "RON" => Result.Ok(make_currency("RON", "RON", "lei", 2)),
+        "SEK" => Result.Ok(make_currency("SEK", "kr", "kr", 2)),
+        "NOK" => Result.Ok(make_currency("NOK", "kr", "kr", 2)),
+        "DKK" => Result.Ok(make_currency("DKK", "kr", "kr", 2)),
+        "ISK" => Result.Ok(make_currency("ISK", "kr", "kr", 0)),
+        "ZAR" => Result.Ok(make_currency("ZAR", "R", "R", 2)),
+        "SAR" => Result.Ok(make_currency("SAR", "SAR", "SAR", 2)),
+        "AED" => Result.Ok(make_currency("AED", "AED", "AED", 2)),
+        "EGP" => Result.Ok(make_currency("EGP", "EGP", "EGP", 2)),
+        "KWD" => Result.Ok(make_currency("KWD", "KWD", "KWD", 3)),
+        "BHD" => Result.Ok(make_currency("BHD", "BHD", "BHD", 3)),
+        "JOD" => Result.Ok(make_currency("JOD", "JOD", "JOD", 3)),
+        "OMR" => Result.Ok(make_currency("OMR", "OMR", "OMR", 3)),
+        "TND" => Result.Ok(make_currency("TND", "TND", "TND", 3)),
+        _ => Result.Err(I18nError.InvalidCurrency { code: code.to_string() }),
+    }
+}
+
+/// Returns the list of ISO 4217 currency codes with built-in metadata.
+fn supported_currencies(): List<String> {
+    List<String>.from([
+        "AED".to_string(),
+        "ARS".to_string(),
+        "AUD".to_string(),
+        "BHD".to_string(),
+        "BRL".to_string(),
+        "CAD".to_string(),
+        "CHF".to_string(),
+        "CLP".to_string(),
+        "CNY".to_string(),
+        "COP".to_string(),
+        "CZK".to_string(),
+        "DKK".to_string(),
+        "EGP".to_string(),
+        "EUR".to_string(),
+        "GBP".to_string(),
+        "HKD".to_string(),
+        "HUF".to_string(),
+        "IDR".to_string(),
+        "ILS".to_string(),
+        "INR".to_string(),
+        "ISK".to_string(),
+        "JOD".to_string(),
+        "JPY".to_string(),
+        "KRW".to_string(),
+        "KWD".to_string(),
+        "MXN".to_string(),
+        "MYR".to_string(),
+        "NOK".to_string(),
+        "NZD".to_string(),
+        "OMR".to_string(),
+        "PHP".to_string(),
+        "PLN".to_string(),
+        "RON".to_string(),
+        "RUB".to_string(),
+        "SAR".to_string(),
+        "SEK".to_string(),
+        "SGD".to_string(),
+        "THB".to_string(),
+        "TND".to_string(),
+        "TRY".to_string(),
+        "TWD".to_string(),
+        "UAH".to_string(),
+        "USD".to_string(),
+        "VND".to_string(),
+        "ZAR".to_string(),
+    ])
+}
+
+/// Returns the list of locale tags with built-in CLDR number/date tables.
+fn supported_locales(): List<String> {
+    List<String>.from([
+        "ar".to_string(),
+        "ar-EG".to_string(),
+        "ar-SA".to_string(),
+        "cs".to_string(),
+        "da".to_string(),
+        "de".to_string(),
+        "de-AT".to_string(),
+        "de-CH".to_string(),
+        "en".to_string(),
+        "en-AU".to_string(),
+        "en-CA".to_string(),
+        "en-GB".to_string(),
+        "en-IN".to_string(),
+        "en-US".to_string(),
+        "es".to_string(),
+        "es-419".to_string(),
+        "es-MX".to_string(),
+        "fi".to_string(),
+        "fr".to_string(),
+        "fr-CA".to_string(),
+        "he".to_string(),
+        "hi".to_string(),
+        "id".to_string(),
+        "it".to_string(),
+        "ja".to_string(),
+        "ko".to_string(),
+        "nb".to_string(),
+        "nl".to_string(),
+        "pl".to_string(),
+        "pt".to_string(),
+        "pt-BR".to_string(),
+        "pt-PT".to_string(),
+        "ru".to_string(),
+        "sv".to_string(),
+        "tr".to_string(),
+        "uk".to_string(),
+        "zh".to_string(),
+        "zh-Hans".to_string(),
+        "zh-Hant".to_string(),
+        "zh-Hant-TW".to_string(),
+    ])
+}
+
+/// Localized month names, weekday names, and AM/PM markers.
+struct CalendarNames : Clone, Eq, Debug {
+    months_wide: List<String>,
+    months_abbr: List<String>,
+    months_narrow: List<String>,
+    weekdays_wide: List<String>,
+    weekdays_abbr: List<String>,
+    weekdays_narrow: List<String>,
+    am: String,
+    pm: String,
+}
+
+/// Localized LDML date and time patterns for the four `DateStyle` tiers.
+struct DatePatternSet : Clone, Eq, Debug {
+    short_date: String,
+    medium_date: String,
+    long_date: String,
+    full_date: String,
+    short_time: String,
+    medium_time: String,
+    long_time: String,
+    full_time: String,
+    date_time_join: String,
+    hour_cycle_12: bool,
+    first_weekday: Weekday,
+}
+
+/// Complete CLDR formatting data for a single locale.
+struct LocaleData : Clone, Debug {
+    locale: Locale,
+    numbers: NumberSymbols,
+    calendar: CalendarNames,
+    patterns: DatePatternSet,
+}
+
+priv fn list_str<const N: usize>(items: [str; N]): List<String> {
+    let mut out = List<String>.new()
+    for s in items.iter() {
+        out.push(s.to_string())
+    }
+    out
+}
+
+priv fn en_calendar(): CalendarNames {
+    CalendarNames {
+        months_wide: list_str([
+            "January",
+            "February",
+            "March",
+            "April",
+            "May",
+            "June",
+            "July",
+            "August",
+            "September",
+            "October",
+            "November",
+            "December",
+        ]),
+        months_abbr: list_str([
+            "Jan",
+            "Feb",
+            "Mar",
+            "Apr",
+            "May",
+            "Jun",
+            "Jul",
+            "Aug",
+            "Sep",
+            "Oct",
+            "Nov",
+            "Dec",
+        ]),
+        months_narrow: list_str(["J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D"]),
+        weekdays_wide: list_str(["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]),
+        weekdays_abbr: list_str(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]),
+        weekdays_narrow: list_str(["M", "T", "W", "T", "F", "S", "S"]),
+        am: "AM".to_string(),
+        pm: "PM".to_string(),
+    }
+}
+
+priv fn es_calendar(): CalendarNames {
+    CalendarNames {
+        months_wide: list_str([
+            "enero",
+            "febrero",
+            "marzo",
+            "abril",
+            "mayo",
+            "junio",
+            "julio",
+            "agosto",
+            "septiembre",
+            "octubre",
+            "noviembre",
+            "diciembre",
+        ]),
+        months_abbr: list_str([
+            "ene",
+            "feb",
+            "mar",
+            "abr",
+            "may",
+            "jun",
+            "jul",
+            "ago",
+            "sept",
+            "oct",
+            "nov",
+            "dic",
+        ]),
+        months_narrow: list_str(["E", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D"]),
+        weekdays_wide: list_str(["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"]),
+        weekdays_abbr: list_str(["lun", "mar", "mié", "jue", "vie", "sáb", "dom"]),
+        weekdays_narrow: list_str(["L", "M", "X", "J", "V", "S", "D"]),
+        am: "a. m.".to_string(),
+        pm: "p. m.".to_string(),
+    }
+}
+
+priv fn fr_calendar(): CalendarNames {
+    CalendarNames {
+        months_wide: list_str([
+            "janvier",
+            "février",
+            "mars",
+            "avril",
+            "mai",
+            "juin",
+            "juillet",
+            "août",
+            "septembre",
+            "octobre",
+            "novembre",
+            "décembre",
+        ]),
+        months_abbr: list_str([
+            "janv.",
+            "févr.",
+            "mars",
+            "avr.",
+            "mai",
+            "juin",
+            "juil.",
+            "août",
+            "sept.",
+            "oct.",
+            "nov.",
+            "déc.",
+        ]),
+        months_narrow: list_str(["J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D"]),
+        weekdays_wide: list_str(["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]),
+        weekdays_abbr: list_str(["lun.", "mar.", "mer.", "jeu.", "ven.", "sam.", "dim."]),
+        weekdays_narrow: list_str(["L", "M", "M", "J", "V", "S", "D"]),
+        am: "AM".to_string(),
+        pm: "PM".to_string(),
+    }
+}
+
+priv fn de_calendar(): CalendarNames {
+    CalendarNames {
+        months_wide: list_str([
+            "Januar",
+            "Februar",
+            "März",
+            "April",
+            "Mai",
+            "Juni",
+            "Juli",
+            "August",
+            "September",
+            "Oktober",
+            "November",
+            "Dezember",
+        ]),
+        months_abbr: list_str([
+            "Jan.",
+            "Feb.",
+            "März",
+            "Apr.",
+            "Mai",
+            "Juni",
+            "Juli",
+            "Aug.",
+            "Sept.",
+            "Okt.",
+            "Nov.",
+            "Dez.",
+        ]),
+        months_narrow: list_str(["J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D"]),
+        weekdays_wide: list_str(["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"]),
+        weekdays_abbr: list_str(["Mo.", "Di.", "Mi.", "Do.", "Fr.", "Sa.", "So."]),
+        weekdays_narrow: list_str(["M", "D", "M", "D", "F", "S", "S"]),
+        am: "AM".to_string(),
+        pm: "PM".to_string(),
+    }
+}
+
+priv fn it_calendar(): CalendarNames {
+    CalendarNames {
+        months_wide: list_str([
+            "gennaio",
+            "febbraio",
+            "marzo",
+            "aprile",
+            "maggio",
+            "giugno",
+            "luglio",
+            "agosto",
+            "settembre",
+            "ottobre",
+            "novembre",
+            "dicembre",
+        ]),
+        months_abbr: list_str([
+            "gen",
+            "feb",
+            "mar",
+            "apr",
+            "mag",
+            "giu",
+            "lug",
+            "ago",
+            "set",
+            "ott",
+            "nov",
+            "dic",
+        ]),
+        months_narrow: list_str(["G", "F", "M", "A", "M", "G", "L", "A", "S", "O", "N", "D"]),
+        weekdays_wide: list_str(["lunedì", "martedì", "mercoledì", "giovedì", "venerdì", "sabato", "domenica"]),
+        weekdays_abbr: list_str(["lun", "mar", "mer", "gio", "ven", "sab", "dom"]),
+        weekdays_narrow: list_str(["L", "M", "M", "G", "V", "S", "D"]),
+        am: "AM".to_string(),
+        pm: "PM".to_string(),
+    }
+}
+
+priv fn pt_calendar(): CalendarNames {
+    CalendarNames {
+        months_wide: list_str([
+            "janeiro",
+            "fevereiro",
+            "março",
+            "abril",
+            "maio",
+            "junho",
+            "julho",
+            "agosto",
+            "setembro",
+            "outubro",
+            "novembro",
+            "dezembro",
+        ]),
+        months_abbr: list_str([
+            "jan.",
+            "fev.",
+            "mar.",
+            "abr.",
+            "mai.",
+            "jun.",
+            "jul.",
+            "ago.",
+            "set.",
+            "out.",
+            "nov.",
+            "dez.",
+        ]),
+        months_narrow: list_str(["J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D"]),
+        weekdays_wide: list_str([
+            "segunda-feira",
+            "terça-feira",
+            "quarta-feira",
+            "quinta-feira",
+            "sexta-feira",
+            "sábado",
+            "domingo",
+        ]),
+        weekdays_abbr: list_str(["seg.", "ter.", "qua.", "qui.", "sex.", "sáb.", "dom."]),
+        weekdays_narrow: list_str(["S", "T", "Q", "Q", "S", "S", "D"]),
+        am: "AM".to_string(),
+        pm: "PM".to_string(),
+    }
+}
+
+priv fn nl_calendar(): CalendarNames {
+    CalendarNames {
+        months_wide: list_str([
+            "januari",
+            "februari",
+            "maart",
+            "april",
+            "mei",
+            "juni",
+            "juli",
+            "augustus",
+            "september",
+            "oktober",
+            "november",
+            "december",
+        ]),
+        months_abbr: list_str([
+            "jan",
+            "feb",
+            "mrt",
+            "apr",
+            "mei",
+            "jun",
+            "jul",
+            "aug",
+            "sep",
+            "okt",
+            "nov",
+            "dec",
+        ]),
+        months_narrow: list_str(["J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D"]),
+        weekdays_wide: list_str(["maandag", "dinsdag", "woensdag", "donderdag", "vrijdag", "zaterdag", "zondag"]),
+        weekdays_abbr: list_str(["ma", "di", "wo", "do", "vr", "za", "zo"]),
+        weekdays_narrow: list_str(["M", "D", "W", "D", "V", "Z", "Z"]),
+        am: "a.m.".to_string(),
+        pm: "p.m.".to_string(),
+    }
+}
+
+priv fn pl_calendar(): CalendarNames {
+    CalendarNames {
+        months_wide: list_str([
+            "stycznia",
+            "lutego",
+            "marca",
+            "kwietnia",
+            "maja",
+            "czerwca",
+            "lipca",
+            "sierpnia",
+            "września",
+            "października",
+            "listopada",
+            "grudnia",
+        ]),
+        months_abbr: list_str([
+            "sty",
+            "lut",
+            "mar",
+            "kwi",
+            "maj",
+            "cze",
+            "lip",
+            "sie",
+            "wrz",
+            "paź",
+            "lis",
+            "gru",
+        ]),
+        months_narrow: list_str(["s", "l", "m", "k", "m", "c", "l", "s", "w", "p", "l", "g"]),
+        weekdays_wide: list_str([
+            "poniedziałek",
+            "wtorek",
+            "środa",
+            "czwartek",
+            "piątek",
+            "sobota",
+            "niedziela",
+        ]),
+        weekdays_abbr: list_str(["pon.", "wt.", "śr.", "czw.", "pt.", "sob.", "niedz."]),
+        weekdays_narrow: list_str(["p", "w", "ś", "c", "p", "s", "n"]),
+        am: "AM".to_string(),
+        pm: "PM".to_string(),
+    }
+}
+
+priv fn ru_calendar(): CalendarNames {
+    CalendarNames {
+        months_wide: list_str([
+            "января",
+            "февраля",
+            "марта",
+            "апреля",
+            "мая",
+            "июня",
+            "июля",
+            "августа",
+            "сентября",
+            "октября",
+            "ноября",
+            "декабря",
+        ]),
+        months_abbr: list_str([
+            "янв.",
+            "февр.",
+            "мар.",
+            "апр.",
+            "мая",
+            "июн.",
+            "июл.",
+            "авг.",
+            "сент.",
+            "окт.",
+            "нояб.",
+            "дек.",
+        ]),
+        months_narrow: list_str(["Я", "Ф", "М", "А", "М", "И", "И", "А", "С", "О", "Н", "Д"]),
+        weekdays_wide: list_str([
+            "понедельник",
+            "вторник",
+            "среда",
+            "четверг",
+            "пятница",
+            "суббота",
+            "воскресенье",
+        ]),
+        weekdays_abbr: list_str(["пн", "вт", "ср", "чт", "пт", "сб", "вс"]),
+        weekdays_narrow: list_str(["П", "В", "С", "Ч", "П", "С", "В"]),
+        am: "AM".to_string(),
+        pm: "PM".to_string(),
+    }
+}
+
+priv fn ja_calendar(): CalendarNames {
+    CalendarNames {
+        months_wide: list_str([
+            "1月",
+            "2月",
+            "3月",
+            "4月",
+            "5月",
+            "6月",
+            "7月",
+            "8月",
+            "9月",
+            "10月",
+            "11月",
+            "12月",
+        ]),
+        months_abbr: list_str([
+            "1月",
+            "2月",
+            "3月",
+            "4月",
+            "5月",
+            "6月",
+            "7月",
+            "8月",
+            "9月",
+            "10月",
+            "11月",
+            "12月",
+        ]),
+        months_narrow: list_str(["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"]),
+        weekdays_wide: list_str(["月曜日", "火曜日", "水曜日", "木曜日", "金曜日", "土曜日", "日曜日"]),
+        weekdays_abbr: list_str(["月", "火", "水", "木", "金", "土", "日"]),
+        weekdays_narrow: list_str(["月", "火", "水", "木", "金", "土", "日"]),
+        am: "午前".to_string(),
+        pm: "午後".to_string(),
+    }
+}
+
+priv fn zh_calendar(): CalendarNames {
+    CalendarNames {
+        months_wide: list_str([
+            "一月",
+            "二月",
+            "三月",
+            "四月",
+            "五月",
+            "六月",
+            "七月",
+            "八月",
+            "九月",
+            "十月",
+            "十一月",
+            "十二月",
+        ]),
+        months_abbr: list_str([
+            "1月",
+            "2月",
+            "3月",
+            "4月",
+            "5月",
+            "6月",
+            "7月",
+            "8月",
+            "9月",
+            "10月",
+            "11月",
+            "12月",
+        ]),
+        months_narrow: list_str(["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"]),
+        weekdays_wide: list_str(["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]),
+        weekdays_abbr: list_str(["周一", "周二", "周三", "周四", "周五", "周六", "周日"]),
+        weekdays_narrow: list_str(["一", "二", "三", "四", "五", "六", "日"]),
+        am: "上午".to_string(),
+        pm: "下午".to_string(),
+    }
+}
+
+priv fn zh_hant_calendar(): CalendarNames {
+    let mut cal = zh_calendar()
+    cal.weekdays_abbr = list_str(["週一", "週二", "週三", "週四", "週五", "週六", "週日"])
+    cal
+}
+
+priv fn ko_calendar(): CalendarNames {
+    CalendarNames {
+        months_wide: list_str([
+            "1월",
+            "2월",
+            "3월",
+            "4월",
+            "5월",
+            "6월",
+            "7월",
+            "8월",
+            "9월",
+            "10월",
+            "11월",
+            "12월",
+        ]),
+        months_abbr: list_str([
+            "1월",
+            "2월",
+            "3월",
+            "4월",
+            "5월",
+            "6월",
+            "7월",
+            "8월",
+            "9월",
+            "10월",
+            "11월",
+            "12월",
+        ]),
+        months_narrow: list_str(["1월", "2월", "3월", "4월", "5월", "6월", "7월", "8월", "9월", "10월", "11월", "12월"]),
+        weekdays_wide: list_str(["월요일", "화요일", "수요일", "목요일", "금요일", "토요일", "일요일"]),
+        weekdays_abbr: list_str(["월", "화", "수", "목", "금", "토", "일"]),
+        weekdays_narrow: list_str(["월", "화", "수", "목", "금", "토", "일"]),
+        am: "오전".to_string(),
+        pm: "오후".to_string(),
+    }
+}
+
+priv fn ar_calendar(): CalendarNames {
+    CalendarNames {
+        months_wide: list_str([
+            "يناير",
+            "فبراير",
+            "مارس",
+            "أبريل",
+            "مايو",
+            "يونيو",
+            "يوليو",
+            "أغسطس",
+            "سبتمبر",
+            "أكتوبر",
+            "نوفمبر",
+            "ديسمبر",
+        ]),
+        months_abbr: list_str([
+            "يناير",
+            "فبراير",
+            "مارس",
+            "أبريل",
+            "مايو",
+            "يونيو",
+            "يوليو",
+            "أغسطس",
+            "سبتمبر",
+            "أكتوبر",
+            "نوفمبر",
+            "ديسمبر",
+        ]),
+        months_narrow: list_str(["ي", "ف", "م", "أ", "و", "ن", "ل", "غ", "س", "ك", "ب", "د"]),
+        weekdays_wide: list_str(["الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد"]),
+        weekdays_abbr: list_str(["الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد"]),
+        weekdays_narrow: list_str(["ن", "ث", "ر", "خ", "ج", "س", "ح"]),
+        am: "ص".to_string(),
+        pm: "م".to_string(),
+    }
+}
+
+priv fn sv_calendar(): CalendarNames {
+    CalendarNames {
+        months_wide: list_str([
+            "januari",
+            "februari",
+            "mars",
+            "april",
+            "maj",
+            "juni",
+            "juli",
+            "augusti",
+            "september",
+            "oktober",
+            "november",
+            "december",
+        ]),
+        months_abbr: list_str([
+            "jan.",
+            "feb.",
+            "mars",
+            "apr.",
+            "maj",
+            "juni",
+            "juli",
+            "aug.",
+            "sep.",
+            "okt.",
+            "nov.",
+            "dec.",
+        ]),
+        months_narrow: list_str(["J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D"]),
+        weekdays_wide: list_str(["måndag", "tisdag", "onsdag", "torsdag", "fredag", "lördag", "söndag"]),
+        weekdays_abbr: list_str(["mån", "tis", "ons", "tors", "fre", "lör", "sön"]),
+        weekdays_narrow: list_str(["M", "T", "O", "T", "F", "L", "S"]),
+        am: "fm".to_string(),
+        pm: "em".to_string(),
+    }
+}
+
+priv fn en_us_patterns(): DatePatternSet {
+    DatePatternSet {
+        short_date: "M/d/yy".to_string(),
+        medium_date: "MMM d, yyyy".to_string(),
+        long_date: "MMMM d, yyyy".to_string(),
+        full_date: "EEEE, MMMM d, yyyy".to_string(),
+        short_time: "h:mm a".to_string(),
+        medium_time: "h:mm:ss a".to_string(),
+        long_time: "h:mm:ss a z".to_string(),
+        full_time: "h:mm:ss a z".to_string(),
+        date_time_join: "{{d}}, {{t}}".to_string(),
+        hour_cycle_12: true,
+        first_weekday: Weekday.Sunday,
+    }
+}
+
+priv fn numbers_for_tag(tag: str): Option<NumberSymbols> {
+    let nbsp = ch_str(0x00A0)
+    match tag {
+        "en" | "en-US" | "en-GB" | "en-CA" | "en-AU" | "zh" | "zh-Hans" | "zh-Hant" | "zh-Hant-TW" | "ja" | "ko" => {
+            Option.Some(default_number_symbols())
+        }
+        "en-IN" => {
+            let mut s = default_number_symbols()
+            s.primary_group = 3
+            s.secondary_group = 2
+            Option.Some(s)
+        }
+        "hi" => {
+            let mut s = default_number_symbols()
+            s.primary_group = 3
+            s.secondary_group = 2
+            s.numbering = NumberingSystem.Deva
+            Option.Some(s)
+        }
+        "es" => {
+            let mut s = default_number_symbols()
+            s.decimal = ",".to_string()
+            s.group = ".".to_string()
+            s.min_group = 2
+            s.currency_pattern = CurrencyPattern.SpaceSymbolAfter
+            s.percent_pattern = PercentPattern.SpaceAfter
+            Option.Some(s)
+        }
+        "es-419" | "es-MX" => {
+            let mut s = default_number_symbols()
+            s.decimal = ".".to_string()
+            s.group = ",".to_string()
+            s.currency_pattern = CurrencyPattern.SymbolBefore
+            s.percent_pattern = PercentPattern.After
+            Option.Some(s)
+        }
+        "fr" | "fr-CA" => {
+            let mut s = default_number_symbols()
+            s.decimal = ",".to_string()
+            s.group = nbsp.clone()
+            s.currency_pattern = CurrencyPattern.SpaceSymbolAfter
+            s.percent_pattern = PercentPattern.SpaceAfter
+            Option.Some(s)
+        }
+        "de" | "de-AT" | "it" | "pt" | "pt-BR" | "pt-PT" | "nl" | "da" | "tr" | "id" => {
+            let mut s = default_number_symbols()
+            s.decimal = ",".to_string()
+            s.group = ".".to_string()
+            s.currency_pattern = if tag == "pt-BR" {
+                CurrencyPattern.SymbolSpaceBefore
+            } else if tag == "nl" {
+                CurrencyPattern.SymbolSpaceBefore
+            } else if tag == "tr" || tag == "id" {
+                CurrencyPattern.SymbolBefore
+            } else {
+                CurrencyPattern.SpaceSymbolAfter
+            }
+            s.percent_pattern = if tag == "de" || tag == "de-AT" || tag == "da" {
+                PercentPattern.SpaceAfter
+            } else if tag == "tr" {
+                PercentPattern.Before
+            } else {
+                PercentPattern.After
+            }
+            Option.Some(s)
+        }
+        "de-CH" => {
+            let mut s = default_number_symbols()
+            s.decimal = ".".to_string()
+            s.group = ch_str(0x2019)
+            s.currency_pattern = CurrencyPattern.SymbolSpaceBefore
+            s.percent_pattern = PercentPattern.SpaceAfter
+            Option.Some(s)
+        }
+        "pl" | "cs" | "sv" | "nb" | "fi" | "ru" | "uk" => {
+            let mut s = default_number_symbols()
+            s.decimal = ",".to_string()
+            s.group = nbsp
+            s.currency_pattern = CurrencyPattern.SpaceSymbolAfter
+            s.percent_pattern = if tag == "sv" || tag == "fi" || tag == "nb" {
+                PercentPattern.SpaceAfter
+            } else {
+                PercentPattern.After
+            }
+            Option.Some(s)
+        }
+        "ar" | "ar-EG" => {
+            let mut s = default_number_symbols()
+            s.decimal = ch_str(0x066B)
+            s.group = ch_str(0x066C)
+            s.percent = ch_str(0x066A)
+            s.currency_pattern = CurrencyPattern.SpaceSymbolAfter
+            s.percent_pattern = PercentPattern.After
+            s.numbering = NumberingSystem.Arab
+            Option.Some(s)
+        }
+        "ar-SA" => {
+            let mut s = default_number_symbols()
+            s.decimal = ch_str(0x066B)
+            s.group = ch_str(0x066C)
+            s.percent = ch_str(0x066A)
+            s.currency_pattern = CurrencyPattern.SpaceSymbolAfter
+            s.numbering = NumberingSystem.Arab
+            Option.Some(s)
+        }
+        "he" => {
+            let mut s = default_number_symbols()
+            s.currency_pattern = CurrencyPattern.SpaceSymbolAfter
+            Option.Some(s)
+        }
+        _ => Option.None,
+    }
+}
+
+priv fn calendar_for_tag(tag: str): Option<CalendarNames> {
+    match tag {
+        "en" | "en-US" | "en-GB" | "en-CA" | "en-AU" | "en-IN" => Option.Some(en_calendar()),
+        "es" | "es-419" | "es-MX" => Option.Some(es_calendar()),
+        "fr" | "fr-CA" => Option.Some(fr_calendar()),
+        "de" | "de-AT" | "de-CH" => Option.Some(de_calendar()),
+        "it" => Option.Some(it_calendar()),
+        "pt" | "pt-BR" | "pt-PT" => Option.Some(pt_calendar()),
+        "nl" => Option.Some(nl_calendar()),
+        "pl" => Option.Some(pl_calendar()),
+        "ru" => Option.Some(ru_calendar()),
+        "ja" => Option.Some(ja_calendar()),
+        "zh" | "zh-Hans" => Option.Some(zh_calendar()),
+        "zh-Hant" | "zh-Hant-TW" => Option.Some(zh_hant_calendar()),
+        "ko" => Option.Some(ko_calendar()),
+        "ar" | "ar-EG" | "ar-SA" => Option.Some(ar_calendar()),
+        "sv" => Option.Some(sv_calendar()),
+        _ => Option.None,
+    }
+}
+
+priv fn patterns_for_tag(tag: str): Option<DatePatternSet> {
+    match tag {
+        "en" | "en-US" => Option.Some(en_us_patterns()),
+        "en-GB" | "en-AU" | "en-IN" => {
+            Option.Some(
+                DatePatternSet {
+                    short_date: "dd/MM/yyyy".to_string(),
+                    medium_date: "d MMM yyyy".to_string(),
+                    long_date: "d MMMM yyyy".to_string(),
+                    full_date: "EEEE, d MMMM yyyy".to_string(),
+                    short_time: "HH:mm".to_string(),
+                    medium_time: "HH:mm:ss".to_string(),
+                    long_time: "HH:mm:ss z".to_string(),
+                    full_time: "HH:mm:ss z".to_string(),
+                    date_time_join: "{{d}}, {{t}}".to_string(),
+                    hour_cycle_12: false,
+                    first_weekday: Weekday.Monday,
+                },
+            )
+        }
+        "en-CA" => {
+            let mut p = en_us_patterns()
+            p.short_date = "yyyy-MM-dd".to_string()
+            Option.Some(p)
+        }
+        "es" | "es-419" | "es-MX" => {
+            Option.Some(
+                DatePatternSet {
+                    short_date: "d/M/yy".to_string(),
+                    medium_date: "d MMM yyyy".to_string(),
+                    long_date: "d 'de' MMMM 'de' yyyy".to_string(),
+                    full_date: "EEEE, d 'de' MMMM 'de' yyyy".to_string(),
+                    short_time: "H:mm".to_string(),
+                    medium_time: "H:mm:ss".to_string(),
+                    long_time: "H:mm:ss z".to_string(),
+                    full_time: "H:mm:ss z".to_string(),
+                    date_time_join: "{{d}}, {{t}}".to_string(),
+                    hour_cycle_12: false,
+                    first_weekday: Weekday.Monday,
+                },
+            )
+        }
+        "fr" => {
+            Option.Some(
+                DatePatternSet {
+                    short_date: "dd/MM/yyyy".to_string(),
+                    medium_date: "d MMM yyyy".to_string(),
+                    long_date: "d MMMM yyyy".to_string(),
+                    full_date: "EEEE d MMMM yyyy".to_string(),
+                    short_time: "HH:mm".to_string(),
+                    medium_time: "HH:mm:ss".to_string(),
+                    long_time: "HH:mm:ss z".to_string(),
+                    full_time: "HH:mm:ss z".to_string(),
+                    date_time_join: "{{d}} {{t}}".to_string(),
+                    hour_cycle_12: false,
+                    first_weekday: Weekday.Monday,
+                },
+            )
+        }
+        "fr-CA" => {
+            Option.Some(
+                DatePatternSet {
+                    short_date: "yyyy-MM-dd".to_string(),
+                    medium_date: "d MMM yyyy".to_string(),
+                    long_date: "d MMMM yyyy".to_string(),
+                    full_date: "EEEE d MMMM yyyy".to_string(),
+                    short_time: "HH:mm".to_string(),
+                    medium_time: "HH:mm:ss".to_string(),
+                    long_time: "HH:mm:ss z".to_string(),
+                    full_time: "HH:mm:ss z".to_string(),
+                    date_time_join: "{{d}} {{t}}".to_string(),
+                    hour_cycle_12: false,
+                    first_weekday: Weekday.Sunday,
+                },
+            )
+        }
+        "de" | "de-AT" | "de-CH" => {
+            Option.Some(
+                DatePatternSet {
+                    short_date: "dd.MM.yy".to_string(),
+                    medium_date: "dd.MM.yyyy".to_string(),
+                    long_date: "d. MMMM yyyy".to_string(),
+                    full_date: "EEEE, d. MMMM yyyy".to_string(),
+                    short_time: "HH:mm".to_string(),
+                    medium_time: "HH:mm:ss".to_string(),
+                    long_time: "HH:mm:ss z".to_string(),
+                    full_time: "HH:mm:ss z".to_string(),
+                    date_time_join: "{{d}}, {{t}}".to_string(),
+                    hour_cycle_12: false,
+                    first_weekday: Weekday.Monday,
+                },
+            )
+        }
+        "it" | "pt" | "pt-BR" | "pt-PT" => {
+            Option.Some(
+                DatePatternSet {
+                    short_date: "dd/MM/yyyy".to_string(),
+                    medium_date: "d MMM yyyy".to_string(),
+                    long_date: "d MMMM yyyy".to_string(),
+                    full_date: "EEEE d MMMM yyyy".to_string(),
+                    short_time: "HH:mm".to_string(),
+                    medium_time: "HH:mm:ss".to_string(),
+                    long_time: "HH:mm:ss z".to_string(),
+                    full_time: "HH:mm:ss z".to_string(),
+                    date_time_join: "{{d}}, {{t}}".to_string(),
+                    hour_cycle_12: false,
+                    first_weekday: if tag == "pt-BR" { Weekday.Sunday } else { Weekday.Monday },
+                },
+            )
+        }
+        "nl" => {
+            Option.Some(
+                DatePatternSet {
+                    short_date: "dd-MM-yyyy".to_string(),
+                    medium_date: "d MMM yyyy".to_string(),
+                    long_date: "d MMMM yyyy".to_string(),
+                    full_date: "EEEE d MMMM yyyy".to_string(),
+                    short_time: "HH:mm".to_string(),
+                    medium_time: "HH:mm:ss".to_string(),
+                    long_time: "HH:mm:ss z".to_string(),
+                    full_time: "HH:mm:ss z".to_string(),
+                    date_time_join: "{{d}} {{t}}".to_string(),
+                    hour_cycle_12: false,
+                    first_weekday: Weekday.Monday,
+                },
+            )
+        }
+        "pl" | "ru" | "uk" | "cs" => {
+            Option.Some(
+                DatePatternSet {
+                    short_date: "dd.MM.yyyy".to_string(),
+                    medium_date: "d MMM yyyy".to_string(),
+                    long_date: "d MMMM yyyy".to_string(),
+                    full_date: "EEEE, d MMMM yyyy".to_string(),
+                    short_time: "HH:mm".to_string(),
+                    medium_time: "HH:mm:ss".to_string(),
+                    long_time: "HH:mm:ss z".to_string(),
+                    full_time: "HH:mm:ss z".to_string(),
+                    date_time_join: "{{d}}, {{t}}".to_string(),
+                    hour_cycle_12: false,
+                    first_weekday: Weekday.Monday,
+                },
+            )
+        }
+        "sv" => {
+            Option.Some(
+                DatePatternSet {
+                    short_date: "yyyy-MM-dd".to_string(),
+                    medium_date: "d MMM yyyy".to_string(),
+                    long_date: "d MMMM yyyy".to_string(),
+                    full_date: "EEEE d MMMM yyyy".to_string(),
+                    short_time: "HH:mm".to_string(),
+                    medium_time: "HH:mm:ss".to_string(),
+                    long_time: "HH:mm:ss z".to_string(),
+                    full_time: "HH:mm:ss z".to_string(),
+                    date_time_join: "{{d}} {{t}}".to_string(),
+                    hour_cycle_12: false,
+                    first_weekday: Weekday.Monday,
+                },
+            )
+        }
+        "ja" => {
+            Option.Some(
+                DatePatternSet {
+                    short_date: "yyyy/MM/dd".to_string(),
+                    medium_date: "yyyy/MM/dd".to_string(),
+                    long_date: "yyyy'年'M'月'd'日'".to_string(),
+                    full_date: "yyyy'年'M'月'd'日'EEEE".to_string(),
+                    short_time: "H:mm".to_string(),
+                    medium_time: "H:mm:ss".to_string(),
+                    long_time: "H:mm:ss z".to_string(),
+                    full_time: "H:mm:ss z".to_string(),
+                    date_time_join: "{{d}} {{t}}".to_string(),
+                    hour_cycle_12: false,
+                    first_weekday: Weekday.Sunday,
+                },
+            )
+        }
+        "zh" | "zh-Hans" | "zh-Hant" | "zh-Hant-TW" => {
+            Option.Some(
+                DatePatternSet {
+                    short_date: "yyyy/M/d".to_string(),
+                    medium_date: "yyyy'年'M'月'd'日'".to_string(),
+                    long_date: "yyyy'年'M'月'd'日'".to_string(),
+                    full_date: "yyyy'年'M'月'd'日'EEEE".to_string(),
+                    short_time: "HH:mm".to_string(),
+                    medium_time: "HH:mm:ss".to_string(),
+                    long_time: "HH:mm:ss z".to_string(),
+                    full_time: "HH:mm:ss z".to_string(),
+                    date_time_join: "{{d}} {{t}}".to_string(),
+                    hour_cycle_12: false,
+                    first_weekday: if tag == "zh-Hant-TW" { Weekday.Sunday } else { Weekday.Monday },
+                },
+            )
+        }
+        "ko" => {
+            Option.Some(
+                DatePatternSet {
+                    short_date: "yy. M. d.".to_string(),
+                    medium_date: "yyyy. M. d.".to_string(),
+                    long_date: "yyyy'년' M'월' d'일'".to_string(),
+                    full_date: "yyyy'년' M'월' d'일' EEEE".to_string(),
+                    short_time: "a h:mm".to_string(),
+                    medium_time: "a h:mm:ss".to_string(),
+                    long_time: "a h:mm:ss z".to_string(),
+                    full_time: "a h:mm:ss z".to_string(),
+                    date_time_join: "{{d}} {{t}}".to_string(),
+                    hour_cycle_12: true,
+                    first_weekday: Weekday.Sunday,
+                },
+            )
+        }
+        "ar" | "ar-EG" | "ar-SA" => {
+            Option.Some(
+                DatePatternSet {
+                    short_date: "d/M/yyyy".to_string(),
+                    medium_date: "dd/MM/yyyy".to_string(),
+                    long_date: "d MMMM yyyy".to_string(),
+                    full_date: "EEEE، d MMMM yyyy".to_string(),
+                    short_time: "h:mm a".to_string(),
+                    medium_time: "h:mm:ss a".to_string(),
+                    long_time: "h:mm:ss a z".to_string(),
+                    full_time: "h:mm:ss a z".to_string(),
+                    date_time_join: "{{d}} {{t}}".to_string(),
+                    hour_cycle_12: true,
+                    first_weekday: Weekday.Saturday,
+                },
+            )
+        }
+        _ => Option.None,
+    }
+}
+
+priv fn apply_extensions(loc: &Locale, data: &mut LocaleData) {
+    if let Option.Some(nu) = loc.unicode_extension("nu") {
+        if let Option.Some(ns) = NumberingSystem.from_str(nu.as_str()) {
+            data.numbers.numbering = ns
+        }
+    }
+    if let Option.Some(hc) = loc.unicode_extension("hc") {
+        match hc.as_str() {
+            "h11" | "h12" => { data.patterns.hour_cycle_12 = true }
+            "h23" | "h24" => { data.patterns.hour_cycle_12 = false }
+            _ => {}
+        }
+    }
+}
+
+LocaleData {
+    /// Returns the minimal root (English-like) locale data.
+    fn root(): LocaleData {
+        LocaleData {
+            locale: Locale.root(),
+            numbers: default_number_symbols(),
+            calendar: en_calendar(),
+            patterns: en_us_patterns(),
+        }
+    }
+
+    /// Constructs a custom or trimmed `LocaleData` without consulting the built-in CLDR tables.
+    fn custom(
+        locale: Locale,
+        numbers: NumberSymbols,
+        calendar: CalendarNames,
+        patterns: DatePatternSet,
+    ): LocaleData {
+        LocaleData { locale, numbers, calendar, patterns }
+    }
+
+    /// Looks up curated CLDR data for `locale`, walking its fallback chain and applying `-u-` extensions.
+    ///
+    /// ```
+    /// use i18n.{Locale, LocaleData}
+    /// let data = LocaleData.for_locale(&Locale.parse("de-DE").unwrap())
+    /// assert_eq(data.numbers.decimal.as_str(), ",")
+    /// assert_eq(data.numbers.group.as_str(), ".")
+    /// ```
+    fn for_locale(locale: &Locale): LocaleData {
+        let chain = locale.fallback_chain()
+        let mut numbers = Option<NumberSymbols>.None
+        let mut calendar = Option<CalendarNames>.None
+        let mut patterns = Option<DatePatternSet>.None
+
+        for cand in chain.iter() {
+            let tag = cand.base_tag()
+            if numbers.is_none() {
+                numbers = numbers_for_tag(tag.as_str())
+            }
+            if calendar.is_none() {
+                calendar = calendar_for_tag(tag.as_str())
+            }
+            if patterns.is_none() {
+                patterns = patterns_for_tag(tag.as_str())
+            }
+        }
+
+        let mut data = LocaleData {
+            locale: (*locale).clone(),
+            numbers: numbers.unwrap_or(default_number_symbols()),
+            calendar: calendar.unwrap_or(en_calendar()),
+            patterns: patterns.unwrap_or(en_us_patterns()),
+        }
+        apply_extensions(locale, &mut data)
+        data
+    }
+}

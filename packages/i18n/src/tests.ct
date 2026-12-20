@@ -1,0 +1,378 @@
+//! Unit tests for the `i18n` official package (issue #583).
+
+use std.fs
+use unicode.Direction
+
+use datetime.{Date, DateTime, Disambiguation, OffsetDateTime, Time, TimeZone, UtcOffset}
+
+use bundle.{Bundle, Catalog}
+use data.{LocaleData, NumberingSystem, currency_info, supported_currencies, supported_locales}
+use date.{DateFormat, DateStyle, format_date, format_datetime, format_time, format_zoned_datetime}
+use errors.I18nError
+use locale.Locale
+use message.{Args, check_ftl, check_message, message_args, message_ids, validate_ftl, validate_message}
+use number.{CurrencyDisplay, NumberFormat, RoundingMode}
+use plural.{PluralCategory, PluralOperands, PluralRules, PluralType, ordinal_category, plural_category}
+
+const SAMPLE_FTL: str = check_ftl(
+    r#"# Sample resource
+-brand = Carrot
+    .short = CT
+hello = Hello, { $name }!
+about = Built with { -brand } ({ -brand.short }).
+emails = { $count ->
+    [0] You have no emails.
+    [one] You have one email.
+   *[other] You have { NUMBER($count) } emails.
+}
+rank = You finished { $n ->
+    [one] { $n }st
+    [two] { $n }nd
+    [few] { $n }rd
+   *[other] { $n }th
+}!
+greeting-ref = { hello } Welcome back to { -brand }.
+login = Sign in
+    .title = Sign in as { $user }
+price-msg = Total: { CURRENCY($amount, currency: "EUR") }
+rate-msg = Progress: { PERCENT($ratio, maximumFractionDigits: 1) }
+when-msg = On { DATETIME($day, dateStyle: "medium") }
+"#,
+)
+
+const CHECKED_HELLO: str = check_message(SAMPLE_FTL, "hello", "name")
+const CHECKED_EMAILS: str = check_message(SAMPLE_FTL, "emails", "count")
+const CHECKED_REF: str = check_message(SAMPLE_FTL, "greeting-ref", "name")
+const CHECKED_ABOUT: str = check_message(SAMPLE_FTL, "about", "")
+
+test "compile-time const checks pass and reject mismatches" {
+    assert_eq(CHECKED_HELLO, "hello")?
+    assert_eq(CHECKED_EMAILS, "emails")?
+    assert_eq(CHECKED_REF, "greeting-ref")?
+    assert_eq(CHECKED_ABOUT, "about")?
+
+    assert(validate_ftl(SAMPLE_FTL))?
+    assert(validate_message(SAMPLE_FTL, "hello", "name"))?
+    assert(validate_message(SAMPLE_FTL, "hello", "$name"))?
+    assert(validate_message(SAMPLE_FTL, "greeting-ref", "name"))?
+    assert(!validate_message(SAMPLE_FTL, "hello", ""))?
+    assert(!validate_message(SAMPLE_FTL, "hello", "name, extra"))?
+    assert(!validate_message(SAMPLE_FTL, "does-not-exist", ""))?
+
+    assert(
+        !validate_ftl(
+            r#"bad = { $x ->
+    [one] missing default
+}"#,
+        ),
+    )?
+    assert(!validate_ftl("dup = first\ndup = second"))?
+    assert(!validate_ftl("empty = "))?
+    assert(!validate_ftl("unmatched = hello }} world"))?
+}
+
+test "BCP 47 parsing, canonicalization, and legacy aliases" {
+    assert_eq(Locale.parse("en-us").unwrap().to_tag().as_str(), "en-US")?
+    assert_eq(Locale.parse("SR-latn-rs").unwrap().to_tag().as_str(), "sr-Latn-RS")?
+    assert_eq(Locale.parse("zh-cn").unwrap().to_tag().as_str(), "zh-Hans-CN")?
+    assert_eq(Locale.parse("zh-tw").unwrap().to_tag().as_str(), "zh-Hant-TW")?
+    assert_eq(Locale.parse("iw-IL").unwrap().to_tag().as_str(), "he-IL")?
+    assert_eq(Locale.parse("in-ID").unwrap().to_tag().as_str(), "id-ID")?
+    assert_eq(Locale.parse("ji").unwrap().to_tag().as_str(), "yi")?
+    assert_eq(Locale.parse("es-419").unwrap().to_tag().as_str(), "es-419")?
+    assert_eq(Locale.parse("en-US-x-pirate").unwrap().to_tag().as_str(), "en-US-x-pirate")?
+    assert_eq(Locale.parse("x-custom-tag").unwrap().to_tag().as_str(), "und-x-custom-tag")?
+    assert_eq(Locale.parse("ar-EG-u-nu-latn-hc-h23").unwrap().unicode_extension("nu").unwrap().as_str(), "latn")?
+    assert_eq(Locale.parse("ar-EG-u-nu-latn-hc-h23").unwrap().unicode_extension("hc").unwrap().as_str(), "h23")?
+
+    assert_eq(Locale.parse_lenient("es_MX.UTF-8@modern").unwrap().to_tag().as_str(), "es-MX")?
+    assert_eq(Locale.parse_lenient("C").unwrap().to_tag().as_str(), "und")?
+    assert_eq(Locale.parse_lenient("POSIX").unwrap().to_tag().as_str(), "und")?
+
+    assert(Locale.parse("").is_err())?
+    assert(Locale.parse("en_US").is_err())?
+    assert(Locale.parse("en--US").is_err())?
+    assert(Locale.parse("en-").is_err())?
+    assert(Locale.parse("e").is_err())?
+    assert(Locale.parse("en-u-").is_err())?
+    assert(Locale.parse("en-x-").is_err())?
+    assert(Locale.parse("en-u-latn-u-arab").is_err())?
+}
+
+test "CLDR fallback chains, negotiation, and direction" {
+    let mx = Locale.parse("es-MX").unwrap()
+    let chain = mx.fallback_chain()
+    assert_eq(chain.len(), 3)?
+    assert_eq(chain[0].to_tag().as_str(), "es-MX")?
+    assert_eq(chain[1].to_tag().as_str(), "es-419")?
+    assert_eq(chain[2].to_tag().as_str(), "es")?
+
+    let tw = Locale.parse("zh-Hant-TW").unwrap()
+    let tw_chain = tw.fallback_chain()
+    assert_eq(tw_chain.len(), 2)?
+    assert_eq(tw_chain[0].to_tag().as_str(), "zh-Hant-TW")?
+    assert_eq(tw_chain[1].to_tag().as_str(), "zh-Hant")?
+
+    let in_loc = Locale.parse("en-IN").unwrap()
+    let in_chain = in_loc.fallback_chain()
+    assert_eq(in_chain[1].to_tag().as_str(), "en-GB")?
+    assert_eq(in_chain[2].to_tag().as_str(), "en")?
+
+    let req = List<Locale>.from([Locale.parse("es-MX-x-test").unwrap()])
+    let avail = List<Locale>.from([Locale.parse("en").unwrap(), Locale.parse("es").unwrap()])
+    let chosen = Locale.negotiate(req.as_slice(), avail.as_slice(), &Locale.parse("en").unwrap())
+    assert_eq(chosen.to_tag().as_str(), "es")?
+
+    assert(Locale.parse("ar-SA").unwrap().is_rtl())?
+    assert(Locale.parse("he").unwrap().is_rtl())?
+    assert(Locale.parse("fa-IR").unwrap().is_rtl())?
+    assert(Locale.parse("az-Arab").unwrap().direction() == Direction.RightToLeft)?
+    assert(!Locale.parse("en-US").unwrap().is_rtl())?
+    assert(Locale.parse("en-US").unwrap().direction() == Direction.LeftToRight)?
+}
+
+test "CLDR cardinal and ordinal plural rules" {
+    let en = Locale.parse("en").unwrap()
+    assert_eq(plural_category(&en, 0), PluralCategory.Other)?
+    assert_eq(plural_category(&en, 1), PluralCategory.One)?
+    assert_eq(plural_category(&en, 2), PluralCategory.Other)?
+    assert_eq(PluralRules.for_locale(&en, PluralType.Cardinal).select_str("1.0").unwrap(), PluralCategory.Other)?
+
+    assert_eq(ordinal_category(&en, 1), PluralCategory.One)?
+    assert_eq(ordinal_category(&en, 2), PluralCategory.Two)?
+    assert_eq(ordinal_category(&en, 3), PluralCategory.Few)?
+    assert_eq(ordinal_category(&en, 4), PluralCategory.Other)?
+    assert_eq(ordinal_category(&en, 11), PluralCategory.Other)?
+    assert_eq(ordinal_category(&en, 12), PluralCategory.Other)?
+    assert_eq(ordinal_category(&en, 13), PluralCategory.Other)?
+    assert_eq(ordinal_category(&en, 21), PluralCategory.One)?
+    assert_eq(ordinal_category(&en, 22), PluralCategory.Two)?
+    assert_eq(ordinal_category(&en, 23), PluralCategory.Few)?
+
+    let fr = Locale.parse("fr").unwrap()
+    assert_eq(plural_category(&fr, 0), PluralCategory.One)?
+    assert_eq(plural_category(&fr, 1), PluralCategory.One)?
+    assert_eq(plural_category(&fr, 2), PluralCategory.Other)?
+    assert_eq(plural_category(&fr, 1_000_000), PluralCategory.Many)?
+
+    let pl = Locale.parse("pl").unwrap()
+    assert_eq(plural_category(&pl, 1), PluralCategory.One)?
+    assert_eq(plural_category(&pl, 2), PluralCategory.Few)?
+    assert_eq(plural_category(&pl, 4), PluralCategory.Few)?
+    assert_eq(plural_category(&pl, 5), PluralCategory.Many)?
+    assert_eq(plural_category(&pl, 12), PluralCategory.Many)?
+    assert_eq(plural_category(&pl, 22), PluralCategory.Few)?
+    assert_eq(PluralRules.for_locale(&pl, PluralType.Cardinal).select_str("1.5").unwrap(), PluralCategory.Other)?
+
+    let ru = Locale.parse("ru").unwrap()
+    assert_eq(plural_category(&ru, 1), PluralCategory.One)?
+    assert_eq(plural_category(&ru, 2), PluralCategory.Few)?
+    assert_eq(plural_category(&ru, 5), PluralCategory.Many)?
+    assert_eq(plural_category(&ru, 11), PluralCategory.Many)?
+    assert_eq(plural_category(&ru, 21), PluralCategory.One)?
+
+    let ar = Locale.parse("ar").unwrap()
+    assert_eq(plural_category(&ar, 0), PluralCategory.Zero)?
+    assert_eq(plural_category(&ar, 1), PluralCategory.One)?
+    assert_eq(plural_category(&ar, 2), PluralCategory.Two)?
+    assert_eq(plural_category(&ar, 3), PluralCategory.Few)?
+    assert_eq(plural_category(&ar, 10), PluralCategory.Few)?
+    assert_eq(plural_category(&ar, 11), PluralCategory.Many)?
+    assert_eq(plural_category(&ar, 99), PluralCategory.Many)?
+    assert_eq(plural_category(&ar, 100), PluralCategory.Other)?
+
+    let ja = Locale.parse("ja").unwrap()
+    assert_eq(plural_category(&ja, 0), PluralCategory.Other)?
+    assert_eq(plural_category(&ja, 1), PluralCategory.Other)?
+    assert_eq(plural_category(&ja, 2), PluralCategory.Other)?
+
+    let op = PluralOperands.parse("12.30").unwrap()
+    assert_eq(op.i, 12)?
+    assert_eq(op.v, 2)?
+    assert_eq(op.w, 1)?
+    assert_eq(op.f, 30)?
+    assert_eq(op.t, 3)?
+}
+
+test "number, percent, compact, and currency formatting" {
+    let nbsp = (0x00A0 as u32).to_char().unwrap()
+    let eur = (0x20AC as u32).to_char().unwrap()
+    let jpy = (0x00A5 as u32).to_char().unwrap()
+    let inr = (0x20B9 as u32).to_char().unwrap()
+
+    let en = Locale.parse("en-US").unwrap()
+    let nf_en = NumberFormat.for_locale(&en)
+    assert_eq(nf_en.format_i64(1234567).as_str(), "1,234,567")?
+    assert_eq(nf_en.format_i64(-42).as_str(), "-42")?
+    assert_eq(nf_en.format_f64(1234.5678).as_str(), "1,234.568")?
+    assert_eq(nf_en.clone().min_fraction_digits(2).format_f64(3.5).as_str(), "3.50")?
+    assert_eq(nf_en.clone().min_integer_digits(4).use_grouping(false).format_i64(7).as_str(), "0007")?
+    assert_eq(nf_en.clone().always_sign(true).format_i64(5).as_str(), "+5")?
+    assert_eq(nf_en.clone().rounding(RoundingMode.Truncate).max_fraction_digits(0).format_f64(1.9).as_str(), "1")?
+    assert_eq(nf_en.clone().rounding(RoundingMode.HalfEven).max_fraction_digits(0).format_f64(2.5).as_str(), "2")?
+    assert_eq(nf_en.clone().rounding(RoundingMode.HalfEven).max_fraction_digits(0).format_f64(3.5).as_str(), "4")?
+    assert_eq(nf_en.format_percent(0.125).as_str(), "12.5%")?
+    assert_eq(nf_en.format_compact(1250.0).as_str(), "1.3K")?
+    assert_eq(nf_en.format_compact(3400000.0).as_str(), "3.4M")?
+    assert_eq(nf_en.format_currency(1234.5, "USD").unwrap().as_str(), "$1,234.50")?
+    assert_eq(nf_en.format_currency(1234.5, "JPY").unwrap(), format("{jpy}1,235"))?
+    assert_eq(nf_en.format_currency(12.3456, "KWD").unwrap().as_str(), "KWD12.346")?
+    assert_eq(
+        nf_en.format_currency_display(10.0, "CAD", CurrencyDisplay.NarrowSymbol).unwrap().as_str(),
+        "$10.00",
+    )?
+    assert_eq(nf_en.format_currency_display(10.0, "CAD", CurrencyDisplay.Code).unwrap().as_str(), "CAD10.00")?
+    assert(nf_en.format_currency(10.0, "ZZZ").is_err())?
+
+    let de = Locale.parse("de-DE").unwrap()
+    let nf_de = NumberFormat.for_locale(&de)
+    assert_eq(nf_de.format_f64(1234.56).as_str(), "1.234,56")?
+    assert_eq(nf_de.format_currency(1234.5, "EUR").unwrap(), format("1.234,50{nbsp}{eur}"))?
+
+    let es = Locale.parse("es-ES").unwrap()
+    let nf_es = NumberFormat.for_locale(&es)
+    assert_eq(nf_es.format_i64(1234).as_str(), "1234")?
+    assert_eq(nf_es.format_i64(12345).as_str(), "12.345")?
+
+    let fr = Locale.parse("fr-FR").unwrap()
+    let nf_fr = NumberFormat.for_locale(&fr)
+    assert_eq(nf_fr.format_i64(1234567), format("1{nbsp}234{nbsp}567"))?
+    assert_eq(nf_fr.format_percent(0.25), format("25{nbsp}%"))?
+
+    let en_in = Locale.parse("en-IN").unwrap()
+    let nf_in = NumberFormat.for_locale(&en_in)
+    assert_eq(nf_in.format_currency(1234567.89, "INR").unwrap(), format("{inr}12,34,567.89"))?
+
+    let ar = Locale.parse("ar-EG").unwrap()
+    let nf_ar = NumberFormat.for_locale(&ar)
+    let formatted_ar = nf_ar.format_i64(123)
+    assert_eq(formatted_ar, NumberingSystem.Arab.translate_digits("123"))?
+
+    let ar_latn = Locale.parse("ar-EG-u-nu-latn").unwrap()
+    assert_eq(NumberFormat.for_locale(&ar_latn).format_i64(123).as_str(), "123")?
+
+    assert_eq(NumberFormat.for_locale(&en).format_f64(0.0 / 0.0).as_str(), "NaN")?
+    assert_eq(NumberFormat.for_locale(&en).format_f64(-0.0).as_str(), "-0")?
+    assert(currency_info("EUR").is_ok())?
+    assert(supported_currencies().len() >= 40)?
+    assert(supported_locales().len() >= 35)?
+}
+
+test "locale-aware date and time formatting" {
+    let date = Date.new(2026, 3, 15).unwrap()
+    let time = Time.hms(14, 5, 9).unwrap()
+    let dt = DateTime.new(date, time)
+
+    let en_us = Locale.parse("en-US").unwrap()
+    assert_eq(format_date(&en_us, &date, DateStyle.Short).as_str(), "3/15/26")?
+    assert_eq(format_date(&en_us, &date, DateStyle.Medium).as_str(), "Mar 15, 2026")?
+    assert_eq(format_date(&en_us, &date, DateStyle.Long).as_str(), "March 15, 2026")?
+    assert_eq(format_date(&en_us, &date, DateStyle.Full).as_str(), "Sunday, March 15, 2026")?
+    assert_eq(format_time(&en_us, &time, DateStyle.Short).as_str(), "2:05 PM")?
+    assert_eq(format_datetime(&en_us, &dt, DateStyle.Medium, DateStyle.Short).as_str(), "Mar 15, 2026, 2:05 PM")?
+
+    let en_us_24 = Locale.parse("en-US-u-hc-h23").unwrap()
+    assert_eq(format_time(&en_us_24, &time, DateStyle.Short).as_str(), "14:05")?
+
+    let de = Locale.parse("de-DE").unwrap()
+    assert_eq(format_date(&de, &date, DateStyle.Medium).as_str(), "15.03.2026")?
+    assert_eq(format_date(&de, &date, DateStyle.Long).as_str(), "15. März 2026")?
+    assert_eq(format_time(&de, &time, DateStyle.Short).as_str(), "14:05")?
+
+    let es = Locale.parse("es-ES").unwrap()
+    assert_eq(format_date(&es, &date, DateStyle.Long).as_str(), "15 de marzo de 2026")?
+
+    let ja = Locale.parse("ja-JP").unwrap()
+    assert_eq(format_date(&ja, &date, DateStyle.Long).as_str(), "2026年3月15日")?
+
+    let custom = DateFormat.with_pattern(&en_us, "yyyy-MM-dd 'at' HH:mm")
+    assert_eq(custom.format_datetime(&dt).as_str(), "2026-03-15 at 14:05")?
+
+    let off = UtcOffset.from_hm(2, 0).unwrap()
+    let odt = OffsetDateTime.new(dt, off)
+    assert(DateFormat.with_pattern(&en_us, "HH:mm Z").format_offset_datetime(&odt).contains("+02:00"))?
+
+    let utc = TimeZone.get("UTC").unwrap()
+    let zdt = dt.in_tz(utc, Disambiguation.Compatible).unwrap()
+    assert(format_zoned_datetime(&en_us, &zdt, DateStyle.Medium, DateStyle.Long).contains("UTC"))?
+}
+
+test "Fluent bundles, terms, attributes, selectors, functions, and isolation" {
+    let en = Locale.parse("en-US").unwrap()
+    let bundle = Bundle.from_ftl(en, SAMPLE_FTL).unwrap()
+    let eur = (0x20AC as u32).to_char().unwrap()
+
+    assert_eq(bundle.format("hello", &Args.new().set_str("name", "Ada")).unwrap().as_str(), "Hello, Ada!")?
+    assert_eq(bundle.format_plain("about").unwrap().as_str(), "Built with Carrot (CT).")?
+    assert_eq(bundle.format("emails", &Args.new().set_i64("count", 0)).unwrap().as_str(), "You have no emails.")?
+    assert_eq(bundle.format("emails", &Args.new().set_i64("count", 1)).unwrap().as_str(), "You have one email.")?
+    assert_eq(bundle.format("emails", &Args.new().set_i64("count", 1234)).unwrap().as_str(), "You have 1,234 emails.")?
+    assert_eq(
+        bundle.format("greeting-ref", &Args.new().set_str("name", "Ada")).unwrap().as_str(),
+        "Hello, Ada! Welcome back to Carrot.",
+    )?
+    assert_eq(bundle.format_plain("login").unwrap().as_str(), "Sign in")?
+    assert_eq(
+        bundle.format_attr("login", "title", &Args.new().set_str("user", "Ada")).unwrap().as_str(),
+        "Sign in as Ada",
+    )?
+    assert_eq(bundle.format("rate-msg", &Args.new().set_percent("ratio", 0.256)).unwrap().as_str(), "Progress: 25.6%")?
+    assert_eq(bundle.format("price-msg", &Args.new().set_f64("amount", 19.99)).unwrap(), format("Total: {eur}19.99"))?
+    assert_eq(
+        bundle.format("when-msg", &Args.new().set_date("day", Date.new(2026, 3, 15).unwrap())).unwrap().as_str(),
+        "On Mar 15, 2026",
+    )?
+
+    let isolated = bundle.clone().with_isolating(true)
+    let iso_out = isolated.format("hello", &Args.new().set_str("name", "Ada")).unwrap()
+    let fsi = (0x2068 as u32).to_char().unwrap()
+    let pdi = (0x2069 as u32).to_char().unwrap()
+    assert(iso_out.contains(format("{fsi}").as_str()))?
+    assert(iso_out.contains(format("{pdi}").as_str()))?
+
+    // Strict mode errors on missing argument; non-strict renders placeholder.
+    assert(bundle.format_strict("hello", &Args.new()).is_err())?
+    assert_eq(bundle.format("hello", &Args.new()).unwrap().as_str(), "Hello, {{$name}}!")?
+
+    // Introspection.
+    let ids = message_ids(SAMPLE_FTL).unwrap()
+    assert(ids.len() >= 8)?
+    let ref_args = message_args(SAMPLE_FTL, "greeting-ref").unwrap()
+    assert_eq(ref_args.len(), 1)?
+    assert_eq(ref_args[0].as_str(), "name")?
+
+    // Cycle detection.
+    let cyc = Bundle.from_ftl(Locale.parse("en").unwrap(), "a = {{ b }}\nb = {{ a }}").unwrap()
+    match cyc.format_plain("a") {
+        Result.Err(I18nError.Cycle { id: _ }) => {}
+        other => panic("expected cycle error, got {other:?}"),
+    }
+}
+
+test "Catalog fallback, file/dir loading, and trimming" {
+    let dir = "i18n_test_catalog"
+    let _ = fs.create_dir_all(dir)
+    fs.write(format("{dir}/en.ftl").as_str(), "hello = Hello!\nonly-en = English only\n".as_bytes()).unwrap()
+    fs.write(format("{dir}/es.ftl").as_str(), "hello = ¡Hola!\n".as_bytes()).unwrap()
+    fs.write(format("{dir}/pl.ftl").as_str(), "hello = Cześć!\n".as_bytes()).unwrap()
+
+    let mut cat = Catalog.new(Locale.parse("en").unwrap())
+    let count = cat.load_dir(dir).unwrap()
+    assert_eq(count, 3)?
+
+    let mx = Locale.parse("es-MX").unwrap()
+    assert_eq(cat.format_plain(&mx, "hello").unwrap().as_str(), "¡Hola!")?
+    assert_eq(cat.format_plain(&mx, "only-en").unwrap().as_str(), "English only")?
+
+    let keep = List<Locale>.from([Locale.parse("es-MX").unwrap()])
+    let trimmed = cat.trim_to(keep.as_slice())
+    assert_eq(trimmed.available_locales().len(), 2)?
+    assert_eq(trimmed.format_plain(&mx, "hello").unwrap().as_str(), "¡Hola!")?
+    // Polish was trimmed out, so it falls back to default `en`.
+    assert_eq(trimmed.format_plain(&Locale.parse("pl").unwrap(), "hello").unwrap().as_str(), "Hello!")?
+
+    // Custom LocaleData check.
+    let base = LocaleData.root()
+    let custom_bundle = Bundle.from_ftl(Locale.root(), "hi = Hi").unwrap().with_data(base)
+    assert_eq(custom_bundle.format_plain("hi").unwrap().as_str(), "Hi")?
+}

@@ -1,0 +1,28 @@
+//! Error types returned by the `i18n` package.
+
+/// Errors produced when parsing locales, CLDR inputs, Fluent messages, or formatting values.
+error enum I18nError : Clone, Eq, Debug {
+    InvalidLocale { input: String, detail: String } "invalid locale '{input}': {detail}",
+    InvalidMessage {
+        line: usize,
+        column: usize,
+        detail: String,
+    } "invalid message at line {line}, column {column}: {detail}",
+    MissingMessage { id: String, locale: String } "missing message '{id}' for locale '{locale}'",
+    MissingAttribute {
+        id: String,
+        attr: String,
+        locale: String,
+    } "missing attribute '{id}.{attr}' for locale '{locale}'",
+    MissingArgument { id: String, name: String } "missing argument '${name}' for message '{id}'",
+    InvalidArgumentType {
+        id: String,
+        name: String,
+        expected: String,
+    } "argument '${name}' for message '{id}' expected {expected}",
+    DuplicateMessage { id: String, line: usize } "duplicate message '{id}' at line {line}",
+    Io { path: String, detail: String } "I/O error for '{path}': {detail}",
+    InvalidCurrency { code: String } "unknown or invalid ISO 4217 currency code '{code}'",
+    InvalidNumber { input: String } "invalid number '{input}'",
+    Cycle { id: String } "cyclic message or term reference involving '{id}'",
+}
