@@ -742,6 +742,7 @@ impl Server {
             let watchers = Json::Arr(vec![
                 Json::obj().with("globPattern", "**/*.ct"),
                 Json::obj().with("globPattern", "**/carrot.toml"),
+                Json::obj().with("globPattern", "**/carrot.lock"),
             ]);
             let registration = Json::obj()
                 .with("id", "carrot-watched-files")
@@ -1062,28 +1063,35 @@ impl Server {
 
     fn did_change_watched(&mut self, params: &Json) {
         let mut rediscover = false;
+        let mut reload = std::collections::BTreeSet::new();
         for change in params.get("changes").as_array() {
             let Some(path) = change.get("uri").as_str().and_then(text::uri_to_path) else { continue };
             let kind = change.get("type").as_u32().unwrap_or(2);
             let key = project::path_key(&path);
-            let is_manifest = path.file_name().is_some_and(|n| n == "carrot.toml");
-            if is_manifest {
-                rediscover = true;
+            let name = path.file_name().and_then(|n| n.to_str());
+            let is_manifest = name == Some("carrot.toml");
+            if is_manifest || name == Some("carrot.lock") {
+                rediscover |= is_manifest;
                 if let Some(dir) = path.parent() {
                     let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-                    let mut dependents: Vec<PathBuf> = self
-                        .packages
-                        .iter()
-                        .filter(|p| p.root == dir || p.packages.iter().any(|q| q.dir.as_deref() == Some(&dir)))
-                        .map(|p| p.root.clone())
-                        .collect();
-                    let has_open_doc = self.docs.keys().any(|p| project::root_of(Path::new(p)) == dir);
-                    if (self.broken.contains_key(&dir) || has_open_doc) && !dependents.contains(&dir) {
-                        dependents.push(dir);
-                    }
-                    for root in dependents {
-                        self.load_package(&root);
-                    }
+                    let owns_layout = |root: &Path| {
+                        root == dir
+                            || (root.starts_with(&dir)
+                                && carrot_query::workspace::lock_dir(root).as_deref() == Ok(dir.as_path()))
+                    };
+                    reload.extend(
+                        self.packages
+                            .iter()
+                            .filter(|p| {
+                                owns_layout(&p.root)
+                                    || p.packages.iter().any(|q| q.dir.as_deref().is_some_and(owns_layout))
+                            })
+                            .map(|p| p.root.clone()),
+                    );
+                    reload.extend(self.broken.keys().filter(|root| owns_layout(root)).cloned());
+                    reload.extend(
+                        self.docs.keys().map(|p| project::root_of(Path::new(p))).filter(|root| owns_layout(root)),
+                    );
                 }
             } else if kind == 2 {
                 self.workspace_symbols_cache.remove(&key);
@@ -1096,6 +1104,9 @@ impl Server {
                 self.workspace_symbols_cache.remove(&key);
                 self.reload_containing(&key);
             }
+        }
+        for root in reload {
+            self.load_package(&root);
         }
         if rediscover {
             self.rediscover_all();
