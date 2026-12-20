@@ -166,10 +166,10 @@ does not know are ignored. Tests: `lockfile.rs` (`malformed_lockfiles_are_reject
 ## `carrot add`
 
 ```text
-carrot add [<name>] --path <dir> [--dev] [--optional] [--version <req>] [--features <list>]
+carrot add [<name>] --path <dir> [--dev] [--optional] [--target <platform>] [--version <req>] [--features <list>]
              [--no-default-features] [--manifest-path <path>]
 carrot add [<name>] --git <url> [--subdir <dir>] [--branch <b> | --tag <t> | --rev <commit>] [--dev] [--optional]
-             [--version <req>] [--features <list>] [--no-default-features] [--manifest-path <path>]
+             [--target <platform>] [--version <req>] [--features <list>] [--no-default-features] [--manifest-path <path>]
 carrot remove <name> [--manifest-path <path>]
 ```
 
@@ -390,7 +390,7 @@ a dependency contributes. Tests: `carrot_test_driver check_features`.
 
 **PKG27. Target-specific dependencies.** A `[target.<platform>.<kind>]` table applies on the host the compiler runs on,
 which is the target it builds for (`std/src/target.ct`). `<platform>` is a plain unquoted name: `windows`, `linux`,
-`macos`, or `unix` (Linux and macOS). `<kind>` is `dependencies`, `dev-dependencies`, or `link`. Other target headers
+`macos`, `wasi`, `browser`, or `unix` (Linux and macOS). `<kind>` is `dependencies`, `dev-dependencies`, or `link`. Other target headers
 (a quoted `[target.'cfg(...)'.<kind>]` table, a bare target triple, an unknown platform, or an unknown kind) are errors
 reported with their manifest line; a quoted table that names one of the platforms suggests the plain header to write.
 A dependency whose platform does not hold is not loaded, and its features and optional-ness do not matter (PKG30).
@@ -687,9 +687,13 @@ other line, comment, and blank line and the file's line endings, then re-resolve
 [<section>])`. Removing a `[patch]` entry goes through the same edit. An undeclared name is an error listing the
 declared dependencies with the closest suggested (PKG58); an official package's error says to remove the `use`
 instead. A failed remove changes neither file. `carrot add` takes `--dev` (declare in `[dev-dependencies]`),
+`--target <platform>` (declare in `[target.<platform>.dependencies]`, or `[target.<platform>.dev-dependencies]` with
+`--dev`, for `windows`, `linux`, `macos`, `wasi`, `browser`, or `unix`; an invalid or repeated target is a usage error
+and leaves both files unchanged),
 `--optional`, `--version <req>`, `--features <list>` (repeatable), and `--no-default-features`, for both
 `--path` and `--git` sources; the extras are written into the one inline table. `--dev` with `--optional` is an
-error, and an unparsable `--version` is an error before anything is written. There is no `--build`: a package's
+error (with or without `--target`), and an unparsable `--version` is an error before anything is written. There is no
+`--build`: a package's
 `build.ct` is part of the package and uses its normal `[dependencies]`, so `--build` is refused with that
 explanation rather than inventing a build-dependency table. Tests: `add.rs` unit tests,
 `crates/carrot_driver/tests/build_tool_issues.rs`.
@@ -757,8 +761,6 @@ one with no non-yanked versions is an error. Tests: `crates/carrot_driver/tests/
 ## Not yet
 
 - Official packages in a script's inline manifest.
-- `carrot add --target <platform>`: declaring into a target table is by hand for now (the `--dev` table of
-  PKG55 is written for you).
 - Weak features (`dep?/feature`), and a resolver that does not unify features across the graph.
 - Compressed archives, and `--offline` for `carrot add`. Vendoring copies no path packages.
 - Doc tests build each example as its own package, so an example of a package with git dependencies resolves them

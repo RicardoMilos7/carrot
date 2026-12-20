@@ -3,12 +3,14 @@
 //!
 //! The command resolves the new dependency and the whole graph against the manifest it is about to write, and
 //! writes nothing until that succeeded, so a failed `add` leaves both files as they were. The manifest is edited as
-//! text: one line in `[dependencies]` is added or replaced and every other line, comment, and blank line stays.
+//! text: one line in `[dependencies]` (or `[dev-dependencies]` / `[target.<platform>.<kind>]`) is added or replaced
+//! and every other line, comment, and blank line stays.
 
 use crate::git;
 use crate::resolve;
 use carrot_query::lockfile::{self, GitRef, quote};
 use carrot_query::package::{self, is_ident, source_path_text};
+use carrot_query::platform::Platform;
 use carrot_query::workspace;
 use std::path::{Component, Path, PathBuf};
 
@@ -31,6 +33,8 @@ pub struct Request {
     pub source: Source,
     /// `--dev`: declare in `[dev-dependencies]` instead of `[dependencies]` (PKG55).
     pub dev: bool,
+    /// `--target <platform>`: declare in `[target.<platform>.dependencies]` (or `.dev-dependencies` with `--dev`) (PKG55).
+    pub target: Option<Platform>,
     /// `--optional`: declare `optional = true` (PKG55); only with a normal dependency.
     pub optional: bool,
     /// `--version <req>`: a SemVer requirement written beside the source (PKG38).
@@ -49,6 +53,7 @@ impl Request {
             name,
             source,
             dev: false,
+            target: None,
             optional: false,
             version: None,
             features: Vec::new(),
@@ -155,8 +160,8 @@ pub fn add(request: &Request) -> Result<Added, String> {
         return Err(format!("package `{}` cannot depend on itself", manifest.name));
     }
 
-    let section = if request.dev { "dev-dependencies" } else { "dependencies" };
-    let (new_text, replaced) = set_dependency_in(&text, &name, &value, section);
+    let section = dependency_section(request.target, request.dev);
+    let (new_text, replaced) = set_dependency_in(&text, &name, &value, &section);
     // Resolve the whole graph against the new manifest before writing either file. Every commit the lockfile pins
     // stays, except the added dependency's: it builds the commit just resolved, so adding a branch again moves it
     // to the branch's head (PKG13).
@@ -319,7 +324,17 @@ pub fn set_dependency(text: &str, name: &str, value: &str) -> (String, bool) {
     set_dependency_in(text, name, value, "dependencies")
 }
 
-/// [`set_dependency`] in the named dependency table (`dependencies` or `dev-dependencies`, PKG55).
+/// The manifest table header (without brackets) for a dependency request (PKG25, PKG27, PKG55).
+fn dependency_section(target: Option<Platform>, dev: bool) -> String {
+    let kind = if dev { "dev-dependencies" } else { "dependencies" };
+    match target {
+        Some(platform) => format!("target.{}.{kind}", platform.as_str()),
+        None => kind.to_string(),
+    }
+}
+
+/// [`set_dependency`] in the named dependency table (`dependencies`, `dev-dependencies`,
+/// `target.<platform>.dependencies`, or `target.<platform>.dev-dependencies`, PKG55).
 pub fn set_dependency_in(text: &str, name: &str, value: &str, section: &str) -> (String, bool) {
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let entry = format!("{name} = {value}{newline}");
@@ -418,6 +433,44 @@ mod tests {
         let (text, replaced) = set_dependency_in(before, "kit", "{ path = \"../kit2\" }", "dev-dependencies");
         assert_eq!(text, "[dev-dependencies]\nkit = { path = \"../kit2\" }\n[dependencies]\nlib = \"../lib\"\n");
         assert!(replaced);
+    }
+
+    #[test]
+    fn a_target_dependency_goes_in_its_target_table() {
+        assert_eq!(dependency_section(None, false), "dependencies");
+        assert_eq!(dependency_section(None, true), "dev-dependencies");
+        for name in ["windows", "linux", "macos", "wasi", "browser", "unix"] {
+            let platform = Platform::parse(name).unwrap();
+            assert_eq!(dependency_section(Some(platform), false), format!("target.{name}.dependencies"));
+            assert_eq!(dependency_section(Some(platform), true), format!("target.{name}.dev-dependencies"));
+        }
+
+        let section = dependency_section(Some(Platform::Unix), true);
+        let (text, replaced) =
+            set_dependency_in("[package]\nname = \"app\"\n", "kit", "{ path = \"../kit\" }", &section);
+        assert_eq!(text, "[package]\nname = \"app\"\n\n[target.unix.dev-dependencies]\nkit = { path = \"../kit\" }\n");
+        assert!(!replaced);
+
+        let before = "[package]\nname = \"app\"\n\n[dependencies]\ncommon = \"../common\"\n\n\
+                      [target.linux.dependencies]\n# linux helper\nold = \"../old\" # keep\n\n\
+                      # unrelated table\n[target.windows.dependencies]\nwin = \"../win\"\n";
+        let section = dependency_section(Some(Platform::Linux), false);
+        let (text, replaced) = set_dependency_in(before, "extra", "{ path = \"../extra\" }", &section);
+        assert!(!replaced);
+        assert_eq!(
+            text,
+            "[package]\nname = \"app\"\n\n[dependencies]\ncommon = \"../common\"\n\n\
+             [target.linux.dependencies]\n# linux helper\nold = \"../old\" # keep\nextra = { path = \"../extra\" }\n\n\
+             # unrelated table\n[target.windows.dependencies]\nwin = \"../win\"\n"
+        );
+        let (text, replaced) = set_dependency_in(&text, "old", "{ path = \"../old2\" }", &section);
+        assert!(replaced);
+        assert_eq!(
+            text,
+            "[package]\nname = \"app\"\n\n[dependencies]\ncommon = \"../common\"\n\n\
+             [target.linux.dependencies]\n# linux helper\nold = { path = \"../old2\" }\nextra = { path = \"../extra\" }\n\n\
+             # unrelated table\n[target.windows.dependencies]\nwin = \"../win\"\n"
+        );
     }
 
     #[test]

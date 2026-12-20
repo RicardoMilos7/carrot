@@ -52,6 +52,18 @@ impl Platform {
         }
     }
 
+    /// The canonical platform key used in `[target.<platform>.<kind>]` headers.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Platform::Unix => "unix",
+            Platform::Linux => "linux",
+            Platform::Macos => "macos",
+            Platform::Windows => "windows",
+            Platform::Wasi => "wasi",
+            Platform::Browser => "browser",
+        }
+    }
+
     /// Whether the platform holds on `host`.
     pub fn matches(&self, host: Host) -> bool {
         match self {
@@ -85,6 +97,9 @@ mod tests {
         assert!(Platform::Wasi.matches(WASI) && !Platform::Wasi.matches(LINUX));
         assert!(!Platform::Unix.matches(WASI));
         assert_eq!(Platform::parse("browser"), Ok(Platform::Browser));
+        for name in ["unix", "linux", "macos", "windows", "wasi", "browser"] {
+            assert_eq!(Platform::parse(name).unwrap().as_str(), name);
+        }
         assert!(Platform::Browser.matches(BROWSER) && !Platform::Browser.matches(WASI));
         assert!(!Platform::Unix.matches(BROWSER) && !Platform::Wasi.matches(BROWSER));
         assert!(Platform::Unix.matches(LINUX) && Platform::Unix.matches(MAC) && !Platform::Unix.matches(WINDOWS));

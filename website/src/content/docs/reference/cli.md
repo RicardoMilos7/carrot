@@ -158,7 +158,7 @@ $ carrot test --list .
 | --- | --- |
 | `new` | Create a new package in a new directory. |
 | `init` | Create a package in an existing directory. |
-| `add` | Add a path or git dependency to `carrot.toml`, for example `carrot add geo --path ../geo`; with `--git`, `--subdir <dir>` selects a monorepo subdirectory and `--branch`, `--tag`, or `--rev` pins the reference. `--dev`, `--optional`, `--version <req>`, `--features <list>`, and `--no-default-features` choose the table and extras. Official packages are not added: `use json` loads one. |
+| `add` | Add a path, git, or foreign registry dependency (`--foreign npm|pypi|crates|maven --version <req>`) to `carrot.toml`, for example `carrot add geo --path ../geo`; with `--git`, `--subdir <dir>` selects a monorepo subdirectory and `--branch`, `--tag`, or `--rev` pins the reference. `--dev`, `--target <platform>` (`windows`, `linux`, `macos`, `wasi`, `browser`, or `unix`), `--optional`, `--version <req>`, `--features <list>`, and `--no-default-features` choose the table and extras (with `--foreign`, `--target <platform>` selects `[target.<platform>.foreign.<registry>]` and `--target <triple>` prepares bindings for that build target). Official packages are not added: `use json` loads one. |
 | `remove` | Remove a dependency's line from `carrot.toml` and update `carrot.lock`, for example `carrot remove geo`. |
 | `vendor` | Copy the git dependencies into `vendor/` for offline builds. |
 | `update` | Update one or all dependencies in `carrot.lock` within their requirements. |
