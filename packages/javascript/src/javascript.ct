@@ -9,6 +9,8 @@ use json
 use subprocess.{Command, Stdio}
 use tempfile.TempDir
 
+use browser_interop.{BrowserError, BrowserPending, request_browser_bytes, request_browser_text}
+
 const LIMIT: usize = 1048576
 
 error enum JavascriptError {
