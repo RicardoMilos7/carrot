@@ -17,14 +17,10 @@ use radish.{
     Widget,
     WidgetInfo,
     WidgetState,
-    browser_event,
-    browser_frame,
-    browser_resize,
-    browser_stop,
     button,
     column,
     custom_local,
-    mount_browser,
+    radish_app,
     row,
     text,
 }
@@ -563,24 +559,7 @@ fn artwork(): Sprite {
     out
 }
 
-fn main() {}
-
-js fn radish_web_start(width: f64, height: f64, scale: f64, flags: i32): i32 {
-    mount_browser<Editor, Msg>(editor(artwork()), width, height, scale, flags)
-}
-
-js fn radish_web_resize(width: f64, height: f64, scale: f64): i32 {
-    browser_resize(width, height, scale)
-}
-
-js fn radish_web_frame(delta_ms: f64): i32 {
-    browser_frame(delta_ms)
-}
-
-js fn radish_web_event(kind: i32, x: f64, y: f64, a: i32, b: i32): i32 {
-    browser_event(kind, x, y, a, b)
-}
-
-js fn radish_web_stop(): i32 {
-    browser_stop()
+#[radish_app(model: Editor, message: Msg)]
+fn initial_model(): Editor {
+    editor(artwork())
 }

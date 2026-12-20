@@ -1,0 +1,206 @@
+//! Build a static site from a verified browser artifact; never serve the project tree.
+priv use std.env
+priv use std.fs
+priv use std.path.Path
+priv use std.target.{Os, os}
+
+priv use tempfile.TempDir
+
+priv use project_assets.{PROJECT_FILE_LIMIT, asset_paths, owned_path, read_local_file, within_dir}
+
+priv const MODULES: [str; 4] = [
+    "radish/browser/accessibility.mjs",
+    "radish/browser/host.mjs",
+    "radish/browser/input.mjs",
+    "javascript/browser/interop.mjs",
+]
+priv const SITE_LIMIT: u64 = 512 * 1024 * 1024
+
+struct PreviewSite {
+    root: TempDir,
+    files: List<String>,
+}
+
+priv fn has_modules(root: str): bool {
+    for name in MODULES {
+        if owned_path(root, name).is_err() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn official_root(): Result<String, String> {
+    if let Option.Some(path) = env.get("CARROT_PACKAGES") {
+        if !path.is_empty() {
+            let root = fs.canonicalize(path.as_str()).map_err(|why| format("Invalid CARROT_PACKAGES: {why}"))?
+            if has_modules(root.as_str()) {
+                return Result.Ok(root)
+            }
+            return Result.Err("CARROT_PACKAGES does not contain the Radish and JavaScript browser modules".to_string())
+        }
+    }
+    let tool = match env.get("CARROT") {
+        Option.Some(value) if !value.is_empty() => value,
+        _ => "carrot".to_string(),
+    }
+    let mut candidates = List<String>.new()
+    if tool.contains("/") || tool.contains("\\") {
+        candidates.push(tool.clone())
+    } else if let Option.Some(search) = env.get("PATH") {
+        let separator = if os == Os.Windows { ";" } else { ":" }
+        for directory in search.as_str().split(separator) {
+            if !directory.is_empty() && Path.new(directory).is_absolute() {
+                let executable = Path.new(directory).join(tool.as_str())
+                candidates.push(executable.as_str().to_string())
+                if os == Os.Windows && !tool.as_str().to_ascii_lowercase().ends_with(".exe") {
+                    let exe = executable.with_extension("exe")
+                    candidates.push(exe.as_str().to_string())
+                }
+            }
+        }
+    }
+    for candidate in candidates.iter() {
+        if let Result.Ok(executable) = fs.canonicalize(candidate.as_str()) {
+            if let Option.Some(directory) = Path.new(executable.as_str()).parent() {
+                let nearby = directory.join("packages")
+                if has_modules(nearby.as_str()) {
+                    return Result.Ok(nearby.as_str().to_string())
+                }
+                if let Option.Some(parent) = directory.parent() {
+                    let shared = parent.join("packages")
+                    if has_modules(shared.as_str()) {
+                        return Result.Ok(shared.as_str().to_string())
+                    }
+                }
+            }
+        }
+    }
+    Result.Err(
+        "Cannot locate Radish browser modules; set CARROT_PACKAGES to the compiler's packages directory".to_string(),
+    )
+}
+
+priv fn escape_title(title: str): String {
+    title.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+priv fn preview_html(title: str, live: bool): String {
+    let mut page = format(
+        "<!doctype html>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{escape_title(title)}</title>\n",
+    )
+    page.push_str(
+        r#"<style>body{margin:0}canvas{display:block;max-width:100%;max-height:100vh}</style>
+<canvas id="app" aria-label="Radish application"></canvas>
+<p id="status" role="status">Loading…</p>
+<script type="module">
+const status = document.getElementById("status");
+"#,
+    )
+    if live {
+        page.push_str(
+            r#"const revision = await fetch("./__radish/revision", {cache:"no-store"}).then(r => r.text());
+const path = /^\d+$/.test(revision) && revision !== "0" ? "./__radish/build/" + revision + "/" : null;
+setInterval(async () => {
+    try {
+        const next = await fetch("./__radish/revision", {cache:"no-store"}).then(r => r.text());
+        if (next !== revision && /^\d+$/.test(next)) location.reload();
+    } catch {}
+}, 700);
+"#,
+        )
+    } else {
+        page.push_str("const path = \"./\";\n")
+    }
+    page.push_str(
+        r#"if (path) {
+    try {
+        const {mountRadish} = await import(path + "packages/radish/browser/host.mjs");
+        const app = await mountRadish({
+            canvas: document.getElementById("app"),
+            module: new URL(path + "app.mjs", location.href),
+            onError: error => { status.textContent = String(error); }
+        });
+        status.textContent = "";
+        window.addEventListener("pagehide", () => app.dispose(), {once:true});
+    } catch (error) { status.textContent = String(error); }
+} else {
+    status.textContent = "Waiting for a successful build…";
+}
+</script>
+"#,
+    )
+    page
+}
+
+fn live_page(title: str): String {
+    preview_html(title, true)
+}
+
+priv fn publish_file(site: &mut PreviewSite, source: str, relative: str, total: &mut u64): Result<(), String> {
+    let bytes = read_local_file(source, PROJECT_FILE_LIMIT)?
+    if bytes.len() as u64 > SITE_LIMIT - *total {
+        return Result.Err("Browser site exceeds the 512 MiB input limit".to_string())
+    }
+    *total += bytes.len() as u64
+    let dest = Path.new(site.root.path()).join(relative)
+    let parent = dest.parent() orelse return Result.Err("Preview file has no parent".to_string())
+    fs.create_dir_all(parent.as_str()).map_err(|why| format("Cannot create preview directory: {why}"))?
+    let mut opts = fs.OpenOptions.new()
+    opts.write(true)
+    opts.create_new(true)
+    let mut file = opts.open(dest.as_str()).map_err(|why| format("Cannot stage {relative}: {why}"))?
+    file.write_all(bytes.as_slice()).map_err(|why| format("Cannot write {relative}: {why}"))?
+    file.close().map_err(|why| format("Cannot close {relative}: {why}"))?
+    site.files.push(relative.to_string())
+    Result.Ok(())
+}
+
+fn make_preview(root: str, title: str, artifact: str, assets: [String], out_dir: str): Result<PreviewSite, String> {
+    let mut site = PreviewSite {
+        root: TempDir.new().map_err(|why| format("Cannot create preview staging directory: {why}"))?,
+        files: List<String>.new(),
+    }
+    let mut total: u64 = 0
+    let modules = official_root()?
+    for module in MODULES {
+        let source = owned_path(modules.as_str(), module)?
+        publish_file(&mut site, source.as_str(), format("packages/{module}").as_str(), &mut total)?
+    }
+    let wasm = read_local_file(artifact, PROJECT_FILE_LIMIT)?
+    let magic: [u8; 8] = [0, 97, 115, 109, 1, 0, 0, 0]
+    if wasm.len() < 8 || (0..8).into_iter().any(|i| wasm[i as usize] != magic[i as usize]) {
+        return Result.Err("Browser build did not produce WebAssembly".to_string())
+    }
+    let artifact_path = Path.new(artifact)
+    let loader = artifact_path.with_extension("mjs")
+    publish_file(&mut site, artifact, "app.wasm", &mut total)?
+    publish_file(&mut site, loader.as_str(), "app.mjs", &mut total)?
+    let inputs = asset_paths(root, assets, out_dir)?
+    for relative in inputs {
+        // Keep generated entry points and the preview's private endpoints exclusive.
+        let rel = relative.as_str()
+        let key = rel.to_lowercase()
+        if ["app.wasm", "app.mjs", "index.html", "packages", "__radish"]
+            .into_iter()
+            .any(|reserved| within_dir(key.as_str(), reserved)) {
+            return Result.Err(format("Asset path is reserved by the browser host: {rel}"))
+        }
+        let source = owned_path(root, rel)?
+        publish_file(&mut site, source.as_str(), rel, &mut total)?
+    }
+    let index = site.root.join("index.html")
+    fs
+        .write(index.as_str(), preview_html(title, false).as_bytes())
+        .map_err(|why| format("Cannot stage index.html: {why}"))?
+    site.files.push("index.html".to_string())
+    site.files.sort()
+    Result.Ok(site)
+}
+
+test "preview page does not interpolate executable project content" {
+    let page = live_page("</title><script>unexpected</script>")
+    assert(!page.contains("<script>unexpected</script>"))?
+    assert(page.contains("./__radish/revision"))?
+    assert(page.contains("onError"))?
+}

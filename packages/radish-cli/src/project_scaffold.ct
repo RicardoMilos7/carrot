@@ -1,0 +1,156 @@
+//! Exclusive creation and inspection of Radish project manifests.
+
+priv use std.fs
+priv use std.path.Path
+
+priv use app_source.find_app
+priv use project_build.write_new
+priv use project_config.{ProjectConfig, app_name, portable_path, read_text_bounded}
+
+priv const MAIN: str = r#"
+use radish.{App, Element, button, radish_app}
+
+struct Counter { count: i32 }
+enum Msg : Clone { Increment, }
+
+Counter : App<Msg> {
+    fn view(&self): Element<Msg> {
+        button("Count: {self.count}").on_press(Msg.Increment)
+    }
+
+    fn update(&mut self, msg: Msg) {
+        match msg {
+            Msg.Increment => self.count += 1,
+        }
+    }
+}
+
+#[radish_app(model: Counter, message: Msg)]
+fn initial_counter(): Counter {
+    Counter { count: 0 }
+}
+"#
+
+priv fn checked_name(root: &Path, requested: str): Result<String, String> {
+    let name = if requested.is_empty() { root.file_name().unwrap_or(String.new()) } else { requested.to_string() }
+    if !app_name(name.as_str()) {
+        return Result.Err(
+            "choose a portable app name beginning with an ASCII letter; use --name if the folder name is not portable".to_string(),
+        )
+    }
+    Result.Ok(name)
+}
+
+priv fn manifest_for(name: str, entry: str): String {
+    format("[app]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[build]\nentry = \"{entry}\"\n")
+}
+
+fn new_project(location: str, requested_name: str): Result<String, String> {
+    let path = Path.new(location)
+    let name = checked_name(&path, requested_name)?
+    fs.create_dir(path.as_str()).map_err(|why| format("cannot create new project at {location}: {why}"))?
+    let src = path.join("src")
+    fs.create_dir(src.as_str()).map_err(|why| format("cannot create project source directory: {why}"))?
+    let source = src.join("main.ct")
+    write_new(source.as_str(), MAIN.trim_start())?
+    let package = path.join("carrot.toml")
+    let package_text = format("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n")
+    write_new(package.as_str(), package_text.as_str())?
+    let project = path.join("radish.toml")
+    let config = manifest_for(name.as_str(), "src/main.ct")
+    write_new(project.as_str(), config.as_str())?
+    Result.Ok(project.as_str().to_string())
+}
+
+fn init_project(location: str, requested_name: str, requested_entry: str): Result<String, String> {
+    let absolute = fs.canonicalize(location).map_err(|why| format("cannot resolve project directory: {why}"))?
+    let path = Path.new(absolute.as_str())
+    if !fs.metadata(path.as_str()).map_err(|why| format("cannot inspect project directory: {why}"))?.is_dir() {
+        return Result.Err("init requires an existing project directory".to_string())
+    }
+    let name = checked_name(&path, requested_name)?
+    let default_entry = path.join("src/main.ct")
+    let entry = if requested_entry.is_empty() {
+        let source = read_text_bounded(default_entry.as_str(), 4 * 1024 * 1024)?
+        if find_app(source.as_str()).is_ok() {
+            "src/main.ct"
+        } else {
+            "."
+        }
+    } else {
+        requested_entry
+    }
+    if entry != "." && (!portable_path(entry) || !entry.ends_with(".ct")) {
+        return Result.Err("--entry must be a portable project-relative .ct file or '.'".to_string())
+    }
+    let source = path.join(if entry == "." { "carrot.toml" } else { entry })
+    if !fs.metadata(source.as_str()).map_err(|why| format("entry {}: {why}", source.as_str()))?.is_file() {
+        return Result.Err("entry must be a regular file".to_string())
+    }
+    let manifest = path.join("radish.toml")
+    let config = manifest_for(name.as_str(), entry)
+    write_new(manifest.as_str(), config.as_str())?
+    Result.Ok(manifest.as_str().to_string())
+}
+
+priv fn quote_toml(value: str): String {
+    let mut text = String.from("\"")
+    for ch in value.chars() {
+        match ch {
+            '"' => text.push_str("\\\""),
+            '\\' => text.push_str("\\\\"),
+            _ => text.push(ch),
+        }
+    }
+    text.push('"')
+    text
+}
+
+priv fn array_toml(items: [String]): String {
+    let mut text = String.from("[")
+    for i in 0..items.len() {
+        if i > 0 {
+            text.push_str(", ")
+        }
+        text.push_str(quote_toml(items[i].as_str()).as_str())
+    }
+    text.push(']')
+    text
+}
+
+fn print_config(config: &ProjectConfig) {
+    println(
+        "[app]\nname = {}\ntitle = {}\nversion = {}\nidentifier = {}",
+        quote_toml(config.name.as_str()),
+        quote_toml(config.title.as_str()),
+        quote_toml(config.version.as_str()),
+        quote_toml(config.identifier.as_str()),
+    )
+    println(
+        "\n[build]\nentry = {}\nout-dir = {}\ntarget = {}",
+        quote_toml(config.entry.as_str()),
+        quote_toml(config.out_dir.as_str()),
+        quote_toml(config.target.as_str()),
+    )
+    println(
+        "\n[window]\nwidth = {}\nheight = {}\nrenderer = {}",
+        config.width,
+        config.height,
+        quote_toml(config.renderer.as_str()),
+    )
+    println("\n[assets]\npaths = {}", array_toml(config.assets.as_slice()))
+    println(
+        "\n[dev]\nwatch = {}\ndebounce-ms = {}\nport = {}",
+        array_toml(config.watch.as_slice()),
+        config.debounce_ms,
+        config.port,
+    )
+    println(
+        "\n[bundle]\nformat = {}\ndepends = {}",
+        quote_toml(config.bundle_format.as_str()),
+        array_toml(config.depends.as_slice()),
+    )
+    if let Option.Some(maintainer) = config.maintainer {
+        println("maintainer = {}", quote_toml(maintainer.as_str()))
+    }
+}

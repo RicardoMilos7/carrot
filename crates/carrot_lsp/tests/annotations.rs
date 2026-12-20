@@ -224,6 +224,18 @@ fn a_declaration_head_and_a_query_complete() {
 }
 
 #[test]
+fn interop_markers_complete_with_an_import_from_each_official_package() {
+    let mut s = open("#[]\nfn exported(): i32 { 42 }\nfn main() {}\n");
+    let completions = s.complete("#[");
+    for lang in ["python", "javascript", "csharp", "swift", "kotlin"] {
+        assert_eq!(imports(item(&completions, lang)), format!("use {lang}.{{{lang}}}\n\n"));
+    }
+    s.edit("use python.{python}\n\n#[]\nfn exported(): i32 { 42 }\nfn main() {}\n");
+    assert_eq!(imports(item(&s.complete("#["), "python")), "");
+    s.done();
+}
+
+#[test]
 fn quick_fixes_import_an_annotation_and_add_a_requirement() {
     let unimported = "struct Row {\n    #[Shown(label: \"a\")]\n    id: u32\n}\n\nfn main() {}\n";
     let unmet = "annotation Column on field\nannotation Key on field requires Column\n\nstruct Row {\n    #[Key]\n    id: u32\n}\n\nfn main() {}\n";

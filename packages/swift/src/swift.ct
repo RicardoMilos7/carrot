@@ -72,3 +72,6 @@ test "limits are enforced before loading" {
     }
     assert(transform("not-absolute", bytes.as_slice()).is_err())?
 }
+
+/// Mark a public Carrot function for `carrot interop --lang swift` to export to Swift.
+annotation swift on fn

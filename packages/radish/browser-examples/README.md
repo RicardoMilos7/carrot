@@ -1,7 +1,7 @@
 # Radish browser sample apps
 
-These stand-alone Carrot sources drive the live Radish website gallery. They
-render the same Radish views under WebGPU and Canvas 2D; the HTML shell does
+These stand-alone Carrot sources drive the live Radish website gallery. Each
+app declares its model factory with `#[radish_app(...)]`. They render the same Radish views under WebGPU and Canvas 2D; the HTML shell does
 not reconstruct the controls. The desktop originals remain available under
 `packages/radish/examples/` and `website/native-examples/`.
 
@@ -21,8 +21,9 @@ not reconstruct the controls. The desktop originals remain available under
 To build and serve all examples together, use the website preview described in
 [`website/README.md`](../../../website/README.md). To embed a single guest,
 build an annotated source with `radish app counter.ct counter.wasm --target wasm32-browser`
-(the CLI reads Radish’s declared annotation and generates the wrapper). For manual sources, use
-`carrot build --target wasm32-browser` as before. Deploy the generated ES module
+(the CLI reads Radish’s declared annotation and generates the wrapper). Only a
+custom host with an explicitly written guest entry uses
+`carrot build --target wasm32-browser` directly. Deploy the generated ES module
 beside its WebAssembly. Preserve the package layout for ES module imports:
 
 ```text

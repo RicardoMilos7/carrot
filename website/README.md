@@ -71,16 +71,18 @@ It runs five kinds of check:
    `name.status` exists, the exit status must match it, and if `name.in` exists, it is the standard input.
 2. **Snippets** in `snippets/`. Each `.ct` file must compile and run.
 3. **Native examples** in `native-examples/` and `packages/radish/examples/` are compiled without
-   opening a window; package examples are checked as one unit.
+   opening a window. Website apps are checked through `radish app --check`; the headless
+   screenshot utility is checked directly. Package examples are checked as one unit.
 4. **Doc blocks.** Each ` ```carrot ` block in `src/content/docs` is compiled. A block with `test` items is run with
    `carrot test`. Radish guide blocks run with `carrot run` so their assertions execute; a desktop
    main that opens a native window uses `carrot no-run` and is compiled only (a desktop
-   session is intentionally unavailable in this offline check). Other guides remain type-checked with
+   session is intentionally unavailable in this offline check). Annotated apps are checked through
+   the Radish CLI, including their generated entries. Other guides remain type-checked with
    `carrot check`, because their examples may start servers or access remote services. A block whose info string is
    ` ```carrot fragment ` is not checked. Use that for an illustration that depends on other files or that fails on
    purpose; show the compiler's real output in a ` ```text ` block next to it.
 5. **Embedded Radish sources.** Each gallery example in `src/components/radish/examples.ts` is
-   checked for `wasm32-browser`. Architecture imports its source from
+   checked through `radish app --check --target wasm32-browser`. Architecture imports its source from
    `src/components/radish/architecture-example.ts`; that shared headless program is executed.
    The checker imports those same strings rather than maintaining a second copy or parsing templates with a regex.
 

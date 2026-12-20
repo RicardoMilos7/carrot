@@ -73,6 +73,14 @@ assert.match(architecture, /<a href="[^"]*\/radish\/architecture\/" aria-current
 assert.match(start, /<a href="[^"]*\/radish\/docs\/" aria-current="page">Docs<\/a>/);
 assert.match(start, /href="[^"]*\/radish\/docs\/audio\/"/);
 assert.match(start, /aria-label="Guide pagination"/);
+
+const cli = read('radish/docs/cli/index.html');
+assert.match(start, /href="[^"]*\/radish\/docs\/cli\/"/);
+assert.match(cli, /href="[^"]*\/radish\/docs\/cli\/" aria-current="page"/);
+for (const section of ['install-the-cli', 'configure-radishtoml', 'develop-with-live-reload', 'bundle-a-release', 'project-commands', 'developer-utilities']) {
+    assert.ok(cli.includes(`id="${section}"`), `missing Radish CLI docs section: ${section}`);
+}
+
 const docRoutes = readdirSync(new URL('../src/content/docs/radish/docs/', import.meta.url), { recursive: true })
     .filter((name) => /\.mdx?$/.test(name))
     .map((name) => ('docs/' + name.replaceAll('\\', '/').replace(/\.mdx?$/, '').replace(/(?:^|\/)index$/, '')).replace(/\/$/, ''));

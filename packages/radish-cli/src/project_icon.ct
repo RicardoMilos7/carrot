@@ -1,0 +1,163 @@
+//! Produce a portable, deterministic icon set without platform SDKs.
+
+priv use std.fs
+priv use std.fs.File
+priv use std.path.Path
+
+priv use images.{Filter, Image, Limits, decode_png, encode_png, resize}
+priv use tempfile.TempDir
+
+priv const SOURCE_LIMIT: u64 = 16 * 1024 * 1024
+priv const PIXEL_LIMIT: u32 = 2048
+
+priv struct PngIcon {
+    size: u32,
+    bytes: List<u8>,
+}
+
+priv fn source_image(source: str): Result<Image, String> {
+    let meta = fs.metadata(source).map_err(|why| format("Cannot inspect icon source: {why}"))?
+    if !meta.is_file() || meta.size > SOURCE_LIMIT {
+        return Result.Err("Icon source must be a regular PNG file of at most 16 MiB".to_string())
+    }
+    let mut file = File.open(source).map_err(|why| format("Cannot open icon source: {why}"))?
+    let mut bytes = List<u8>.with_capacity(meta.size as usize + 1)
+    file.read_exact(&mut bytes, meta.size as usize).map_err(|why| format("Cannot read icon source: {why}"))?
+    if file.read(&mut bytes, 1).map_err(|why| format("Cannot finish reading icon source: {why}"))? != 0 {
+        return Result.Err("Icon source changed while reading".to_string())
+    }
+    let limits = Limits {
+        max_width: PIXEL_LIMIT,
+        max_height: PIXEL_LIMIT,
+        max_decoded_bytes: PIXEL_LIMIT as usize * PIXEL_LIMIT as usize * 4,
+    }
+    let image = decode_png(bytes.as_slice(), limits).map_err(|why| format("Invalid icon PNG: {why:?}"))?
+    if image.width != image.height {
+        return Result.Err("Icon source must be square".to_string())
+    }
+    Result.Ok(image.to_rgba8())
+}
+
+priv fn push_le(out: &mut List<u8>, value: u32) {
+    for shift in [0 as u32, 8, 16, 24] {
+        out.push((value >> shift) as u8)
+    }
+}
+
+priv fn push_be(out: &mut List<u8>, value: u32) {
+    for shift in [24 as u32, 16, 8, 0] {
+        out.push((value >> shift) as u8)
+    }
+}
+
+priv fn make_ico(icons: &List<PngIcon>): List<u8> {
+    let mut count: u32 = 0
+    for icon in icons.iter() {
+        if icon.size <= 256 {
+            count += 1
+        }
+    }
+    let mut out = List<u8>.from([0, 0, 1, 0, count as u8, 0])
+    let mut offset = 6 + count * 16
+    for icon in icons.iter() {
+        if icon.size <= 256 {
+            let axis: u8 = if icon.size == 256 { 0 } else { icon.size as u8 }
+            let entry = [axis, axis, 0, 0, 1, 0, 32, 0]
+            out.extend_from_slice(entry[0..8])
+            push_le(&mut out, icon.bytes.len() as u32)
+            push_le(&mut out, offset)
+            offset += icon.bytes.len() as u32
+        }
+    }
+    for icon in icons.iter() {
+        if icon.size <= 256 {
+            out.extend_from_slice(icon.bytes.as_slice())
+        }
+    }
+    out
+}
+
+priv fn mac_tag(size: u32): str {
+    match size {
+        128 => "ic07",
+        256 => "ic08",
+        512 => "ic09",
+        1024 => "ic10",
+        _ => "",
+    }
+}
+
+priv fn make_icns(icons: &List<PngIcon>): List<u8> {
+    let mut size: u32 = 8
+    for icon in icons.iter() {
+        if !mac_tag(icon.size).is_empty() {
+            size += 8 + icon.bytes.len() as u32
+        }
+    }
+    let mut out = List<u8>.with_capacity(size as usize)
+    out.extend_from_slice("icns".as_bytes())
+    push_be(&mut out, size)
+    for icon in icons.iter() {
+        let tag = mac_tag(icon.size)
+        if !tag.is_empty() {
+            out.extend_from_slice(tag.as_bytes())
+            push_be(&mut out, 8 + icon.bytes.len() as u32)
+            out.extend_from_slice(icon.bytes.as_slice())
+        }
+    }
+    out
+}
+
+fn utilities_icon(source: str, output: str): Result<(), String> {
+    let path = Path.new(output)
+    let parent = path.parent().ok_or_else(|| "Choose a new icon output directory".to_string())?
+    let leaf = path.file_name().ok_or_else(|| "Choose a new icon output directory".to_string())?
+    if leaf == "." || leaf == ".." {
+        return Result.Err("Choose a new icon output directory".to_string())
+    }
+    let base = fs
+        .canonicalize(if parent.as_str().is_empty() { "." } else { parent.as_str() })
+        .map_err(|why| format("Icon output needs an existing parent directory: {why}"))?
+    let dest = Path.new(base.as_str()).join(leaf.as_str())
+    if fs.metadata(dest.as_str()).is_ok() {
+        return Result.Err(format("Icon output already exists: {}", dest.as_str()))
+    }
+    let image = source_image(source)?
+    let staged = TempDir.new_in(base.as_str()).map_err(|why| format("Cannot stage icon output: {why}"))?
+    let mut icons = List<PngIcon>.new()
+    for size in [16 as u32, 32, 48, 64, 128, 192, 256, 512, 1024] {
+        let scaled = resize(&image, size, size, Filter.Lanczos3).map_err(
+            |why| format("Cannot resize icon to {size}px: {why:?}"),
+        )?
+        let bytes = encode_png(&scaled).map_err(|why| format("Cannot encode icon PNG: {why:?}"))?
+        let name = staged.join(format("icon-{size}.png").as_str())
+        fs.write(name.as_str(), bytes.as_slice()).map_err(|why| format("Cannot write icon PNG: {why}"))?
+        icons.push(PngIcon { size, bytes })
+    }
+    fs
+        .write(staged.join("icon.ico").as_str(), make_ico(&icons).as_slice())
+        .map_err(|why| format("Cannot write Windows icon: {why}"))?
+    fs
+        .write(staged.join("icon.icns").as_str(), make_icns(&icons).as_slice())
+        .map_err(|why| format("Cannot write macOS icon: {why}"))?
+    staged.persist_noclobber(dest.as_str()).map_err(|why| format("Cannot publish icons: {why}"))?
+    println("Generated PNG, ICO, and ICNS icons in {}", dest.as_str())
+    Result.Ok(())
+}
+
+test "portable icon containers have offsets to complete PNG chunks" {
+    let mut icons = List<PngIcon>.new()
+    icons.push(PngIcon { size: 16, bytes: List<u8>.from([1, 2, 3]) })
+    icons.push(PngIcon { size: 128, bytes: List<u8>.from([4, 5]) })
+    icons.push(PngIcon { size: 512, bytes: List<u8>.from([6]) })
+    let ico = make_ico(&icons)
+    assert_eq(ico.as_slice()[0..6].to_list(), List<u8>.from([0, 0, 1, 0, 2, 0]))?
+    assert_eq(ico[18], 38 as u8)?
+    assert_eq(ico[34], 41 as u8)?
+    assert_eq(ico.as_slice()[38..43].to_list(), List<u8>.from([1, 2, 3, 4, 5]))?
+    let icns = make_icns(&icons)
+    assert_eq(icns.as_slice()[0..4].to_list(), "icns".as_bytes().to_list())?
+    assert_eq(icns[7], 27 as u8)?
+    assert_eq(icns.as_slice()[8..12].to_list(), "ic07".as_bytes().to_list())?
+    assert_eq(icns.as_slice()[18..22].to_list(), "ic09".as_bytes().to_list())?
+}

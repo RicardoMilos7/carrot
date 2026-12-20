@@ -44,7 +44,9 @@ locally, set `CARROT` to your compiler and run
 `python tests/check_radish_examples.py` from the repository root. No display
 server or GPU driver is needed for this check.
 
-The last command runs the same renderer used by headless tests and writes
+The last command runs a screenshot utility, not an interactive annotated app.
+It keeps a manual `main` to read the output path, render, and exit. It runs
+the same renderer used by headless tests and writes
 exactly seven files: `counter-day.png`, `counter-night.png`, `controls.png`,
 `tasks.png`, `form.png`, `browser.png`, and `chart.png`. It uses the bundled
 deterministic font, not a system font or a browser simulation.

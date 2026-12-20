@@ -17,14 +17,15 @@ choose **Night** to redraw the lake. In [Print workshop](../../examples/#loom),
 choose **Shuffle** to change the pattern or **Inks** to keep the layout and
 change its colors. Select **1:1** to use the original window size. **Save PNG**
 downloads the current frame. The **Carrot source** tab shows the program
-compiled for that example and lets you copy or download it.
+compiled for that example and lets you copy or download it. All gallery apps
+use `#[radish_app(...)]`, including examples that use browser-only services.
 
 ## Build and serve an app
 
 Start from the [browser counter source](https://github.com/RicardoMilos7/carrot/blob/main/packages/radish/browser-examples/counter.ct).
-Its entry point is the initial-model factory:
+Its entry point is the initial-model factory, marked with the annotation:
 
-```text
+```carrot fragment
 #[radish_app(model: Counter, message: Msg)]
 fn init(): Counter {
     Counter { count: 0 }
@@ -38,13 +39,12 @@ compiled Carrot. The same factory works for a desktop build when the app
 doesn't rely on browser-only services.
 
 From a checkout with a current compiler and a WebAssembly linker on `PATH`
-(or set `CARROT_WASM_LD` to an installed `wasm-ld`), install the Radish CLI
-with `carrot install packages/radish-cli` and run:
+(or set `CARROT_WASM_LD` to an installed `wasm-ld`),
+[install the Radish CLI](../cli/) and run:
 
 ```sh
-mkdir -p dist/packages
-radish app packages/radish/browser-examples/counter.ct dist/counter.wasm --target wasm32-browser --release
 mkdir -p dist/packages/radish dist/packages/javascript
+radish app packages/radish/browser-examples/counter.ct dist/counter.wasm --target wasm32-browser --release
 cp -R packages/radish/browser dist/packages/radish/
 cp -R packages/javascript/browser dist/packages/javascript/
 ```
@@ -71,10 +71,11 @@ server that serves `.wasm` as `application/wasm`; don't open the HTML as a
 `file:` URL. Use relative URLs when deploying under a GitHub Pages project or
 version path.
 
-## Use a custom host
+## Advanced: Use a custom host
 
 Use explicit `main` and `js fn radish_web_*` entry points instead of the
-annotation when you need to control the browser lifecycle yourself. Do not
+annotation only when you need to own the browser lifecycle. Build a manual
+entry with `carrot build --target wasm32-browser`, not `radish app`. Do not
 combine generated and manual entry points in the same executable.
 
 ## Configure the app from Carrot

@@ -169,6 +169,11 @@ fn exported(
     None
 }
 
+/// A dotted import would select the module when an annotation shares its name.
+fn annotation_import(module: &str, name: &str) -> String {
+    if module.rsplit('.').next() == Some(name) { format!("{module}.{{{name}}}") } else { format!("{module}.{name}") }
+}
+
 /// The `use` path that names the public item `item` of `file` from package `from`.
 fn import_path(r: &mut Resolver, official: &OfficialIndex, from: usize, file: &str, item: &Item) -> Option<String> {
     let (module, package) = r.p.modules.iter().find(|m| m.path == file).map(|m| (m.module.clone(), m.package))?;
@@ -187,7 +192,7 @@ fn import_path(r: &mut Resolver, official: &OfficialIndex, from: usize, file: &s
                 || r.index(&root_file)
                     .is_some_and(|ix| ix.uses.iter().any(|u| u.items.iter().any(|(n, _)| *n == item.name))))
         {
-            return Some(format!("{dependency}.{}", item.name));
+            return Some(annotation_import(&dependency, &item.name));
         }
         if official.get(&dependency).is_some() {
             return None;
@@ -195,7 +200,8 @@ fn import_path(r: &mut Resolver, official: &OfficialIndex, from: usize, file: &s
         segments.push(dependency);
     }
     segments.extend(module);
-    (r.p.module_file(from, &segments).as_deref() == Some(file)).then(|| format!("{}.{}", segments.join("."), item.name))
+    (r.p.module_file(from, &segments).as_deref() == Some(file))
+        .then(|| annotation_import(&segments.join("."), &item.name))
 }
 
 /// Every annotation the file at `path` can name, nearest first. A name the file already has is not offered from
@@ -252,7 +258,7 @@ pub(crate) fn candidates(r: &mut Resolver, official: &OfficialIndex, path: &str,
             continue;
         }
         for item in api.items.iter().filter(|i| is_annotation(i)) {
-            let import = Some(format!("{package}.{}", item.name));
+            let import = Some(annotation_import(package, &item.name));
             add(&mut out, Candidate { item: item.clone(), import, origin: package.to_string(), rank: 4 });
         }
     }

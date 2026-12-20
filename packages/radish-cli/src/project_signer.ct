@@ -1,0 +1,146 @@
+//! Detached artifact signatures via the locally installed OpenSSL CLI.
+
+priv use std.fs
+priv use std.path.Path
+priv use std.time.Duration
+
+priv use subprocess.{Command, Stdio}
+priv use tempfile.TempFile
+
+priv const ARTIFACT_LIMIT: u64 = 128 * 1024 * 1024
+priv const KEY_LIMIT: u64 = 64 * 1024
+
+priv fn sign_input(path: str, label: str, max: u64): Result<String, String> {
+    if path.is_empty() {
+        return Result.Err(format("Missing {label} path"))
+    }
+    let meta = fs.metadata(path).map_err(|why| format("Cannot inspect {label}: {why}"))?
+    if !meta.is_file() || meta.size > max {
+        return Result.Err(format("{label} must be a regular file no larger than {max} bytes"))
+    }
+    // Absolute validated paths cannot be interpreted as OpenSSL URIs or stdin.
+    fs.canonicalize(path).map_err(|why| format("Cannot locate {label}: {why}"))
+}
+
+priv fn output_slot(path: str): Result<(TempFile, String), String> {
+    let candidate = Path.new(path)
+    let parent = candidate.parent().ok_or_else(|| "Choose a new output file".to_string())?
+    let leaf = candidate.file_name().ok_or_else(|| "Choose a new output file".to_string())?
+    if leaf == "." || leaf == ".." {
+        return Result.Err("Choose a new output file".to_string())
+    }
+    let dir = fs
+        .canonicalize(if parent.as_str().is_empty() { "." } else { parent.as_str() })
+        .map_err(|why| format("Output needs an existing parent directory: {why}"))?
+    let output = Path.new(dir.as_str()).join(leaf.as_str()).as_str().to_string()
+    if fs.metadata(output.as_str()).is_ok() {
+        return Result.Err(format("Output already exists: {output}"))
+    }
+    let staged = TempFile.new_in(dir.as_str()).map_err(|why| format("Cannot stage signing output: {why}"))?
+    Result.Ok((staged, output))
+}
+
+priv fn invoke_openssl(command: Command): Result<List<u8>, String> {
+    let mut command = command
+    command.stdin(Stdio.Null)
+    command.stdout(Stdio.Pipe)
+    command.stderr(Stdio.Pipe)
+    let mut child = command.spawn().map_err(|why| format("Cannot run openssl (OpenSSL 3.x required): {why}"))?
+    let result = child.capture(Duration.from_secs(60)).map_err(|why| format("OpenSSL did not finish: {why}"))?
+    if !result.status.success() {
+        // Do not echo command output from key operations. In particular,
+        // verify can be run in unattended scripts without leaking key data.
+        return Result.Err(
+            "OpenSSL rejected the request. Check the key, signature, and input paths and use OpenSSL 3.x".to_string(),
+        )
+    }
+    Result.Ok(result.stdout)
+}
+
+priv fn reject_extra(valid: bool, usage: str): Result<(), String> {
+    if !valid {
+        return Result.Err(format("Usage: radish signer {usage}"))
+    }
+    Result.Ok(())
+}
+
+priv fn publish_signing_output(command: Command, path: str): Result<(), String> {
+    let (mut staged, dest) = output_slot(path)?
+    let bytes = invoke_openssl(command)?
+    if bytes.is_empty() || bytes.len() > KEY_LIMIT as usize {
+        return Result.Err("OpenSSL returned an empty or unexpectedly large output".to_string())
+    }
+    staged.write_all(bytes.as_slice()).map_err(|why| format("Cannot write signing output: {why}"))?
+    staged.persist_noclobber_closed(dest.as_str()).map_err(|why| format("Cannot publish signing output: {why}"))?
+    println("Wrote {dest}")
+    Result.Ok(())
+}
+
+fn utilities_signer(action: str, input: str, key: str, output: str, signature: str): Result<(), String> {
+    let mut command = Command.new("openssl")
+    match action {
+        "generate" => {
+            reject_extra(
+                !key.is_empty() && input.is_empty() && output.is_empty() && signature.is_empty(),
+                "generate --key NEW-PRIVATE-KEY",
+            )?
+            command.arg("genpkey")
+            command.arg("-algorithm")
+            command.arg("ED25519")
+            return publish_signing_output(command, key)
+        }
+        "public" => {
+            reject_extra(
+                !key.is_empty() && !output.is_empty() && input.is_empty() && signature.is_empty(),
+                "public --key PRIVATE-KEY --output NEW-PUBLIC-KEY",
+            )?
+            let private = sign_input(key, "private key", KEY_LIMIT)?
+            command.arg("pkey")
+            command.arg("-in")
+            command.arg(private.as_str())
+            command.arg("-passin")
+            command.arg("pass:")
+            command.arg("-pubout")
+            return publish_signing_output(command, output)
+        }
+        "sign" => reject_extra(
+            !input.is_empty() && !key.is_empty() && !output.is_empty() && signature.is_empty(),
+            "sign --input ARTIFACT --key PRIVATE-KEY --output NEW-SIGNATURE",
+        )?,
+        "verify" => reject_extra(
+            !input.is_empty() && !key.is_empty() && !signature.is_empty() && output.is_empty(),
+            "verify --input ARTIFACT --key PUBLIC-KEY --signature SIGNATURE",
+        )?,
+        _ => return Result.Err("Choose signer generate, public, sign, or verify".to_string()),
+    }
+    let verify = action == "verify"
+    let artifact = sign_input(input, "artifact", ARTIFACT_LIMIT)?
+    let key_path = sign_input(key, if verify { "public key" } else { "private key" }, KEY_LIMIT)?
+    command.arg("pkeyutl")
+    command.arg(if verify { "-verify" } else { "-sign" })
+    command.arg("-rawin")
+    command.arg("-in")
+    command.arg(artifact.as_str())
+    command.arg("-inkey")
+    command.arg(key_path.as_str())
+    if !verify {
+        command.arg("-passin")
+        command.arg("pass:")
+        return publish_signing_output(command, output)
+    }
+    let signature_path = sign_input(signature, "signature", KEY_LIMIT)?
+    command.arg("-pubin")
+    command.arg("-sigfile")
+    command.arg(signature_path.as_str())
+    invoke_openssl(command)?
+    println("Signature verified")
+    Result.Ok(())
+}
+
+test "signer rejects missing, extra, and mismatched mode arguments before invoking a tool" {
+    assert(utilities_signer("generate", "", "", "", "").is_err())?
+    assert(utilities_signer("generate", "", "private.pem", "extra", "").is_err())?
+    assert(utilities_signer("sign", "file", "private.pem", "", "old.sig").is_err())?
+    assert(utilities_signer("verify", "file", "public.pem", "unneeded", "old.sig").is_err())?
+    assert(utilities_signer("encrypt", "", "", "", "").is_err())?
+}

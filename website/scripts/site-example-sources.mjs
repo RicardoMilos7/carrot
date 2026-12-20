@@ -1,13 +1,17 @@
 // Keep source selection and execution policy shared with the regression tests.
+export function hasRadishApp(source) {
+    return /^\s*#\[\s*radish_app\s*\(/m.test(source);
+}
+
 export function documentationSource(source, { info = '', radish = false } = {}) {
     const flags = info.trim().split(/\s+/);
     if (flags.includes('fragment')) return undefined;
     const hasMain = /\bfn\s+main\s*\(/.test(source);
-    const hasRadishApp = /^\s*#\[\s*radish_app\s*\(/m.test(source);
+    const annotated = hasRadishApp(source);
     const hasTests = /^\s*test\s+"/m.test(source);
     return {
-        source: hasMain || hasRadishApp ? source : `${source}\nfn main() {}\n`,
-        command: flags.includes('no-run') ? 'check' : hasTests ? 'test' : radish && !hasRadishApp ? 'run' : 'check',
+        source: hasMain || annotated ? source : `${source}\nfn main() {}\n`,
+        command: flags.includes('no-run') ? 'check' : hasTests ? 'test' : radish && !annotated ? 'run' : 'check',
     };
 }
 

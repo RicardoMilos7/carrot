@@ -141,7 +141,9 @@ fn main() {
 }
 ```
 
-In a desktop program, pass the same model to `radish.run` instead of `Driver`.
+For a desktop app, return the same model from an
+[annotated model factory](../desktop/#start-an-app) instead of passing it to
+the headless `Driver`.
 The channel producer can be a worker handling a socket, file watcher or other
 blocking source. Only its messages cross into the model. The UI side only
 uses nonblocking receives and yields at the existing per-frame poll budget.

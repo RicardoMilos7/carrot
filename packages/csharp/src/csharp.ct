@@ -174,3 +174,6 @@ priv fn invoke(dotnet: str, assembly: str, operation: str, input: [u8], timeout:
     }
     Result.Ok(bytes)
 }
+
+/// Mark a public Carrot function for `carrot interop --lang csharp` to export to C#.
+annotation csharp on fn

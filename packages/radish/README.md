@@ -1,3 +1,10 @@
+## Build and run an app
+
+Install the [Radish CLI](../radish-cli/) to create a project, develop with
+live reload, build for desktop and the browser, and bundle your app. See
+the [CLI and `radish.toml` guide](https://ricardomilos7.github.io/carrot/radish/docs/cli/)
+for the project workflow and installation instructions.
+
 
 ## Check the core API documentation
 

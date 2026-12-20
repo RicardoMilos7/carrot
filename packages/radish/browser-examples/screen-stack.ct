@@ -7,13 +7,9 @@ use radish.{
     ScreenMessage,
     ScreenStack,
     Style,
-    browser_event,
-    browser_frame,
-    browser_resize,
-    browser_stop,
     button,
     column,
-    mount_browser,
+    radish_app,
     row,
     spacer,
     text,
@@ -200,24 +196,7 @@ Catalog : App<ScreenMessage<Action>> {
     }
 }
 
-fn main() {}
-
-js fn radish_web_start(width: f64, height: f64, scale: f64, flags: i32): i32 {
-    mount_browser<Catalog, ScreenMessage<Action>>(Catalog.new(), width, height, scale, flags)
-}
-
-js fn radish_web_resize(width: f64, height: f64, scale: f64): i32 {
-    browser_resize(width, height, scale)
-}
-
-js fn radish_web_frame(delta_ms: f64): i32 {
-    browser_frame(delta_ms)
-}
-
-js fn radish_web_event(kind: i32, x: f64, y: f64, a: i32, b: i32): i32 {
-    browser_event(kind, x, y, a, b)
-}
-
-js fn radish_web_stop(): i32 {
-    browser_stop()
+#[radish_app(model: Catalog, message: ScreenMessage<Action>)]
+fn initial_model(): Catalog {
+    Catalog.new()
 }

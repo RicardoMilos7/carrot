@@ -1,0 +1,143 @@
+//! Clean only the build profiles claimed by Radish, never the output root.
+
+priv use std.fs
+priv use std.io.IoErrorKind
+priv use std.path.Path
+
+priv use project_config.ProjectConfig
+
+priv const MARKER: str = "radish-output-v1\n"
+priv const BUILD_TARGETS: [str; 8] = [
+    "native",
+    "wasm32-browser",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+]
+
+priv fn canonical_equal(path: str): Result<bool, String> {
+    let resolved = fs.canonicalize(path).map_err(|why| format("Cannot resolve {path}: {why}"))?
+    if target.os == Os.Windows {
+        Result.Ok(resolved.replace("\\", "/").to_ascii_lowercase() == path.replace("\\", "/").to_ascii_lowercase())
+    } else {
+        Result.Ok(resolved.as_str() == path)
+    }
+}
+
+priv fn plain_dir(path: str): Result<bool, String> {
+    let meta = match fs.metadata(path) {
+        Result.Ok(value) => value,
+        Result.Err(why) if why.kind() == IoErrorKind.NotFound => return Result.Ok(false),
+        Result.Err(why) => return Result.Err(format("Cannot inspect {path}: {why}")),
+    }
+    if !meta.is_dir() || !canonical_equal(path)? {
+        return Result.Err(format("Refusing to clean through a linked or non-directory path: {path}"))
+    }
+    Result.Ok(true)
+}
+
+priv fn is_owned_profile(path: str): Result<bool, String> {
+    let marker = Path.new(path).join(".radish-generated")
+    let info = match fs.metadata(marker.as_str()) {
+        Result.Ok(value) => value,
+        Result.Err(why) if why.kind() == IoErrorKind.NotFound => return Result.Ok(false),
+        Result.Err(why) => return Result.Err(format("Cannot inspect build marker: {why}")),
+    }
+    if !info.is_file() || info.size != MARKER.len() as u64 {
+        return Result.Ok(false)
+    }
+    let bytes = fs.read(marker.as_str()).map_err(|why| format("Cannot read build marker: {why}"))?
+    Result.Ok(bytes == MARKER.as_bytes().to_list())
+}
+
+priv fn check_tree(path: str, depth: usize, left: &mut usize): Result<(), String> {
+    if depth > 64 || *left == 0 {
+        return Result.Err("Build output tree is too large to clean safely".to_string())
+    }
+    *left -= 1
+    let mut entries = fs.read_dir_entries(path).map_err(|why| format("Cannot list {path}: {why}"))?
+    while let Option.Some(entry) = entries.next() {
+        let item = entry.map_err(|why| format("Cannot inspect an entry under {path}: {why}"))?
+        if item.is_dir() {
+            if !plain_dir(item.path.as_str())? {
+                return Result.Err(format("Build output changed during clean: {}", item.path))
+            }
+            check_tree(item.path.as_str(), depth + 1, left)?
+        } else {
+            if !item.is_file() || !canonical_equal(item.path.as_str())? {
+                return Result.Err(format("Refusing to remove a link or special file: {}", item.path))
+            }
+            if *left == 0 {
+                return Result.Err("Build output tree is too large to clean safely".to_string())
+            }
+            *left -= 1
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn clean_profiles(root: str, relative: str): Result<usize, String> {
+    let mut base = Path.new(fs.canonicalize(root).map_err(|why| format("Cannot locate project root: {why}"))?.as_str())
+    let out = Path.new(relative)
+    let pieces = out.components()
+    if out.is_absolute() || out.drive().is_some() || pieces.is_empty() {
+        return Result.Err("Build output must be a non-empty path inside the project".to_string())
+    }
+    for piece in pieces {
+        if piece == ".." {
+            return Result.Err("Build output must not leave the project".to_string())
+        }
+        base = base.join(piece.as_str())
+        if !plain_dir(base.as_str())? {
+            return Result.Ok(0)
+        }
+    }
+    let mut cleanup = List<String>.new()
+    let mut left: usize = 32768
+    for target_name in BUILD_TARGETS {
+        let lane = base.join(target_name)
+        if plain_dir(lane.as_str())? {
+            for profile in ["debug", "release"] {
+                let path = lane.join(profile)
+                if plain_dir(path.as_str())? && is_owned_profile(path.as_str())? {
+                    check_tree(path.as_str(), 0, &mut left)?
+                    cleanup.push(path.as_str().to_string())
+                }
+            }
+        }
+    }
+    for path in cleanup.iter() {
+        let name = path.as_str()
+        fs.remove_dir_all(name).map_err(|why| format("Cannot remove generated {name}: {why}"))?
+    }
+    Result.Ok(cleanup.len())
+}
+
+fn utilities_clean(config: &ProjectConfig): Result<(), String> {
+    let count = clean_profiles(config.root.as_str(), config.out_dir.as_str())?
+    println("Cleaned {count} Radish build profiles")
+    Result.Ok(())
+}
+
+test "clean removes only known profiles with an exact ownership marker" {
+    let temp = tempfile.TempDir.new().unwrap()
+    let owned = temp.join("build/wasm32-browser/debug")
+    let unowned = temp.join("build/wasm32-browser/release")
+    let invalid = temp.join("build/native/debug")
+    fs.create_dir_all(owned.as_str()).unwrap()
+    fs.create_dir_all(unowned.as_str()).unwrap()
+    fs.create_dir_all(invalid.as_str()).unwrap()
+    fs.write(temp.join("build/wasm32-browser/debug/.radish-generated").as_str(), MARKER.as_bytes()).unwrap()
+    fs.write(temp.join("build/native/debug/.radish-generated").as_str(), "unrecognized".as_bytes()).unwrap()
+    fs.write(temp.join("build/wasm32-browser/debug/app.wasm").as_str(), "binary".as_bytes()).unwrap()
+    fs.write(temp.join("build/wasm32-browser/release/notes.txt").as_str(), "keep".as_bytes()).unwrap()
+    assert_eq(clean_profiles(temp.path(), "build").unwrap(), 1)?
+    assert(!fs.exists(owned.as_str()))?
+    assert(fs.exists(unowned.as_str()))?
+    assert(fs.exists(invalid.as_str()))?
+    assert(clean_profiles(temp.path(), "../").is_err())?
+    assert(clean_profiles(temp.path(), ".").is_err())?
+}
