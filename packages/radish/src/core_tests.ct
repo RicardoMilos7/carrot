@@ -549,3 +549,32 @@ test "model announcements commit after view update and drop on window retirement
     assert_eq(scene.deliver_announcements(&mut host), announcements.AnnouncementDelivery.Empty)?
     assert_eq(host.seen.len(), 1)?
 }
+
+test "spanned grid diagnostics report aggregate then child minimum without mutating layout" {
+    let mut scene = Tree<i32>.new(60.0, 130.0)
+    scene.rebuild(
+        grid(
+            [Track.Fixed(70.0), Track.Fixed(20.0)],
+            [
+                text<i32>("").height(20.0).grid_span(2, 1),
+                text<i32>("").height(20.0).constrain(Limits.new(80.0, 0.0, 120.0, 30.0)),
+            ],
+        ).spacing(4.0),
+    )
+    let root = scene.nodes[0].id
+    let before = scene.nodes[2].bounds
+    let diagnostics = scene.grid_constraints(root)
+    assert_eq(diagnostics.len(), 2)?
+    assert_eq(diagnostics[0].child_id, Option.None)?
+    assert_eq(diagnostics[0].required_width, 94.0)?
+    assert_eq(diagnostics[0].available_width, 60.0)?
+    assert_eq(diagnostics[1].child_id, Option.Some(scene.nodes[2].id))?
+    assert_eq(diagnostics[1].required_width, 80.0)?
+    assert_eq(diagnostics[1].available_width, 70.0)?
+    assert_eq(scene.nodes[2].bounds.width, before.width)?
+    assert_eq(scene.nodes[2].bounds.height, before.height)?
+    scene.resize(100.0, 130.0)
+    let diagnostics = scene.grid_constraints(root)
+    assert_eq(diagnostics.len(), 1)?
+    assert_eq(diagnostics[0].child_id, Option.Some(scene.nodes[2].id))?
+}

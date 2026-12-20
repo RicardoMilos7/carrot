@@ -115,6 +115,7 @@ use keep_awake_windows.WindowsKeepAwake
 use key_projection.{KeyProjection, ProjectionOrder, ProjectionRequest}
 use keymap.{KeyChord, KeyRecorder, KeyStroke, Keymap, KeymapError, KeymapEvent}
 use layered_graph.{LayeredEdge, LayeredLayoutError, LayeredNode, LayeredPosition, layout_layers}
+use layout.GridConstraint
 use layout_spacing.Insets
 use markdown_view.{MarkdownDocument, MarkdownError, MarkdownLayout, MarkdownLink}
 use menu_mark.{MenuMark, MenuMarks}

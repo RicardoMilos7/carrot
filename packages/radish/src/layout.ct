@@ -9,6 +9,17 @@ priv use startup_font.{AppFont, StartupFace, same_startup_face}
 priv use text_overflow.first_line_end
 priv use tree.{Align, Element, Justify, Kind, Limits, Rect, Track}
 
+/// A logical size that could not fit in a spanned grid. A missing child ID
+/// identifies the complete grid's tracks; otherwise the assigned cell is too
+/// small for that child's minimum. Layout still deterministically clips.
+struct GridConstraint : Copy, Clone, Debug {
+    child_id: Option<usize>,
+    available_width: f64,
+    available_height: f64,
+    required_width: f64,
+    required_height: f64,
+}
+
 priv fn clamp(value: f64, low: f64, high: f64): f64 {
     value.max(low).min(high)
 }
@@ -865,7 +876,7 @@ priv fn place_grid_cell<M>(tree: &mut Tree<M>, child: usize, slot: Rect, area: R
 
 priv fn arrange_grid<M>(tree: &mut Tree<M>, parent: usize, area: Rect, clip: Rect) {
     if grid_has_spans(&tree.nodes, parent) {
-        let (cols, rows, slots) = spanned_grid(&tree.nodes, parent, area.width)
+        let (cols, rows, slots) = spanned_grid(&tree.nodes, parent, area.width.max(0.0))
         let rtl = tree.nodes[parent].element.rtl
         let gap = tree.nodes[parent].element.gap
         let left = track_offsets(&cols, gap)
@@ -1048,6 +1059,57 @@ priv fn place<M>(tree: &mut Tree<M>, index: usize, requested: Rect, ancestor: Re
 }
 
 Tree<M> {
+    /// Compute diagnostics for one laid-out spanned grid, by retained ID.
+    /// The aggregate track overflow comes first, then any child minimum
+    /// overflow in source order. Unknown IDs and ordinary non-spanned
+    /// layouts return an empty list. This does not mutate or relayout the tree.
+    fn grid_constraints(&self, grid_id: usize): List<GridConstraint> {
+        let mut out = List<GridConstraint>.new()
+        let index = match self.index_of(grid_id) {
+            Option.Some(found) => found,
+            Option.None => return out,
+        }
+        let node = &self.nodes[index]
+        let element = &node.element
+        if element.kind != Kind.Grid || element.tracks.is_empty() || !grid_has_spans(&self.nodes, index) {
+            return out
+        }
+        let padding = element.inset * 2.0
+        let width = (node.bounds.width - padding).max(0.0)
+        let height = (node.bounds.height - padding).max(0.0)
+        let gap = element.gap
+        let (cols, rows, slots) = spanned_grid(&self.nodes, index, width)
+        let required_width = extent(&cols, gap)
+        let required_height = extent(&rows, gap)
+        // Avoid reporting roundoff from distributing fractional space.
+        let epsilon = 0.000001
+        if required_width > width + epsilon || required_height > height + epsilon {
+            out.push(GridConstraint {
+                child_id: Option.None,
+                available_width: width,
+                available_height: height,
+                required_width,
+                required_height,
+            })
+        }
+        for slot in slots {
+            let child = &self.nodes[slot.node]
+            let limits = child.element.limits
+            let available_width = span_size(&cols, slot.col, slot.cols, gap)
+            let available_height = span_size(&rows, slot.row, slot.rows, gap)
+            if limits.min_width > available_width + epsilon || limits.min_height > available_height + epsilon {
+                out.push(GridConstraint {
+                    child_id: Option.Some(child.id),
+                    available_width,
+                    available_height,
+                    required_width: limits.min_width,
+                    required_height: limits.min_height,
+                })
+            }
+        }
+        out
+    }
+
     /// Match renderer font selection. The default embedded font is deterministic.
     fn use_system_fonts(&mut self, enabled: bool) {
         if self.system_fonts == enabled {
