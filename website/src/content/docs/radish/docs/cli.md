@@ -65,9 +65,11 @@ defaults do not rewrite that program. See the [desktop guide](../desktop/#start-
 for a complete annotated counter.
 
 Select an explicit project directory or `radish.toml` with `--project`.
-Without it, Radish uses the current directory; it doesn't walk up to an
-ancestor project. An ordinary project command validates the entire
-manifest even if it reads only a few of the settings.
+For `init`, select an existing directory instead of a manifest path.
+Without the flag, Radish uses the current directory; it doesn't walk up
+to an ancestor project. Project commands read the same validated
+manifest. Builds call Carrot in offline mode; prepare dependencies
+beforehand if your project needs them.
 
 ## Configure radish.toml
 
@@ -116,7 +118,7 @@ depends = []
 | `build.out-dir` | Project-relative root for generated output. |
 | `window.width`, `window.height` | Default logical window dimensions, from 1 through 8192 each. For a browser app these are CSS pixels. |
 | `window.renderer` | `auto`, `gpu`, or `software`. Browser GPU rendering still falls back when unavailable; software selects Canvas 2D. |
-| `assets.paths` | Local project-relative assets to include. |
+| `assets.paths` | Project-relative files or directories for the development preview and bundles. Do not include symlinks or an output directory. |
 | `dev.watch` | Extra project-relative paths to watch in development. |
 | `dev.debounce-ms` | Time to wait for edits to settle before rebuilding, from 25 through 10000 milliseconds. |
 | `dev.port` | Loopback port for the browser development server, from 1 through 65535. |
@@ -200,7 +202,9 @@ radish bundle --target wasm32-browser
 radish bundle --target native
 ```
 
-Bundling builds with the release profile. The browser bundle is a ZIP
+Bundling builds with the release profile, then puts the packaged artifact
+under the release directory's `bundle/` subdirectory. Existing bundles are
+not overwritten. The browser bundle is a ZIP
 for static hosting. Publish the contents from an HTTPS origin (loopback
 is also valid for local tests). Keep the loader, Wasm, launch page, and
 host modules together. Set the server to serve `.wasm` as
@@ -215,7 +219,9 @@ See [staging on the desktop](../desktop/) for providers and smoke testing.
 
 For an unsigned Debian package, request `--format deb` on a Linux target
 and supply `--maintainer "Name <mail@example.org>"`. Give literal Debian
-dependencies with repeatable `--depends` values. Generic portable
+dependencies with repeatable `--depends` values. You can also set these
+in `[bundle]`; flags take precedence, and supplying dependencies on the
+command line replaces, rather than appends to, the manifest list. Generic portable
 archives are not OS installers. Use your platform's release tooling for
 Windows code signing or macOS signing and notarization; the detached
 signature commands below do not replace either.
@@ -230,7 +236,7 @@ build wherever the command accepts it.
 
 | Command | Options and behavior |
 | --- | --- |
-| `radish new PATH` | Scaffold an app; optional `--name NAME` overrides the inferred name. |
+| `radish new PATH` | Scaffold an app in a new directory with an existing parent. Optional `--name NAME` overrides the inferred name. |
 | `radish init` | In a current or selected `--project PATH`, write a new manifest only. Override the defaults with `--name NAME` or `--entry FILE`. |
 | `radish config` | Validate and print the resolved configuration for `--project PATH`. |
 | `radish check` | Type-check without publishing output; accepts `--project PATH`, `--target TARGET`, and `--release`. |
@@ -245,7 +251,7 @@ build wherever the command accepts it.
 | --- | --- |
 | `radish info`, `radish doctor` | Report toolchain information or check prerequisites. Use `--target TARGET` to inspect another target. |
 | `radish icon SOURCE OUTPUT-DIR` | Create PNG, ICO, and ICNS icons from a square PNG of up to 2048 × 2048 and 16 MiB. Use a new directory with an existing parent. |
-| `radish clean` | Remove the configured build output for `--project PATH`, not project sources, assets, or the compiler cache. |
+| `radish clean` | Remove only Radish-marked build profiles for `--project PATH`. Leaves unmarked directories, the output root, and the compiler cache alone. |
 | `radish completions SHELL` | Print completions for `bash`, `zsh`, `fish`, or `powershell`. Redirect to a file and review it before loading it in your shell. |
 
 ```sh
@@ -255,14 +261,21 @@ radish completions bash > radish.bash
 ```
 
 `doctor` compiles and links a minimal probe; it does not run it or
-verify a window, GPU, or an app's dependencies. `icon` writes
-`icon-16.png` through `icon-1024.png` at selected platform sizes,
-plus `icon.ico` for Windows and `icon.icns` for macOS.
+verify a window, GPU, or an app's dependencies. `icon` writes PNGs at
+16, 32, 48, 64, 128, 192, 256, 512, and 1024 pixels. `icon.ico`
+packs the Windows sizes up to 256 px and `icon.icns` packs the macOS
+sizes from 128 to 1024 px.
+
+Do not run `clean` during a build or put files you want to keep under
+a marked `debug/` or `release/` directory. It removes the whole marked
+profile and refuses links or special entries.
 
 To make a detached signature for a local release artifact, use OpenSSL
 3.x through `radish signer`. This is not a platform code-signing tool.
-Keep private keys in an owner-only directory and distribute the public
-key through a channel your users already trust:
+Keep private keys out of the project and in an owner-only directory.
+In particular, protect the parent directory with the appropriate ACL on
+Windows. Distribute the public key through a channel your users already
+trust:
 
 ```sh
 radish signer generate --key private.pem
@@ -318,6 +331,9 @@ for the stage manifest, output limits, and low-level packaging examples.
   home-directory shorthands.
 - If two entry points are reported, keep either the typed annotation or the
   manual entry point, not both in the same standalone app source.
+- If the output directory exists but wasn't created by Radish, choose
+  an empty output location or set a different `[build].out-dir`. Radish
+  will not take over a nonempty directory it does not recognize.
 - If linking fails, check the target SDK and linker first. To separate a
   frontend error from a linker or runtime issue, try `radish check` for
   the same target.
