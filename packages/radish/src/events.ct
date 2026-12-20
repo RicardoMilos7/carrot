@@ -141,8 +141,6 @@ Modifiers {
 enum Input : Clone, Debug {
     Move(f64, f64),
     Down(f64, f64),
-    /// A primary-button press with event-time Shift held.
-    ShiftDown(f64, f64),
     Up(f64, f64),
     Scroll(f64, f64, f64, f64),
     KeyDown(Key, Modifiers),
@@ -180,7 +178,6 @@ Input {
         match self {
             Input.Move(x, y) => Input.Move(x - bounds.x, y - bounds.y),
             Input.Down(x, y) => Input.Down(x - bounds.x, y - bounds.y),
-            Input.ShiftDown(x, y) => Input.ShiftDown(x - bounds.x, y - bounds.y),
             Input.Up(x, y) => Input.Up(x - bounds.x, y - bounds.y),
             Input.Scroll(x, y, dx, dy) => Input.Scroll(x - bounds.x, y - bounds.y, dx, dy),
             Input.Drag(x, y) => Input.Drag(x - bounds.x, y - bounds.y),
@@ -302,52 +299,18 @@ priv fn caret_pan(bounds: Rect, viewport: Rect, caret: Rect, preferred: f64): f6
     pan.max(left).min(right)
 }
 
-/// Independent click timing and axis tolerances, expressed in logical pixels.
-struct DoubleClickSettings : Copy, Clone, Debug {
-    interval_ms: u64,
-    x: f64,
-    y: f64,
-}
-
-DoubleClickSettings {
-    /// Deterministic defaults for headless and backends without a system setting.
-    fn defaults(): DoubleClickSettings {
-        DoubleClickSettings { interval_ms: 400, x: 4.0, y: 4.0 }
-    }
-
-    /// Convert a physical-pixel rectangle centered on the preceding click.
-    fn physical_rect(interval_ms: u64, width: f64, height: f64, scale: f64): DoubleClickSettings {
-        if interval_ms == 0
-            || !width.is_finite()
-            || !height.is_finite()
-            || !scale.is_finite()
-            || width <= 0.0
-            || height <= 0.0
-            || scale <= 0.0 {
-            return DoubleClickSettings.defaults()
-        }
-        let x = width / scale * 0.5
-        let y = height / scale * 0.5
-        if !x.is_finite() || !y.is_finite() {
-            return DoubleClickSettings.defaults()
-        }
-        DoubleClickSettings { interval_ms, x, y }
-    }
-}
-
 /// Deterministic gesture state. Times are supplied by the owning event loop.
 struct Pointer : Copy, Clone, Debug {
     down_x: f64,
     down_y: f64,
     dragging: bool,
     selection_scroll: Option<(f64, f64, u64)>,
-    shift_selection: bool,
     drag_threshold: f64,
     last_id: usize,
     last_x: f64,
     last_y: f64,
     last_ms: u64,
-    double_click: DoubleClickSettings,
+    double_ms: u64,
     bar_hover: Option<(usize, Axis)>,
     bar_grab: Option<(usize, Axis, f64)>,
 }
@@ -360,35 +323,15 @@ Pointer {
             down_y: 0.0,
             dragging: false,
             selection_scroll: Option.None,
-            shift_selection: false,
             drag_threshold: 4.0,
             last_id: 0,
             last_x: 0.0,
             last_y: 0.0,
             last_ms: 0,
-            double_click: DoubleClickSettings.defaults(),
+            double_ms: 400,
             bar_hover: Option.None,
             bar_grab: Option.None,
         }
-    }
-
-    priv fn click(&mut self, id: usize, x: f64, y: f64, now: u64): bool {
-        let double =
-            id != 0
-            && id == self.last_id
-            && now >= self.last_ms
-            && now - self.last_ms <= self.double_click.interval_ms
-            && (x - self.last_x).abs() <= self.double_click.x
-            && (y - self.last_y).abs() <= self.double_click.y
-        self.last_id = if double { 0 } else { id }
-        self.last_ms = now
-        self.last_x = x
-        self.last_y = y
-        double
-    }
-
-    priv fn forget_click(&mut self) {
-        self.last_id = 0
     }
 
     priv fn beyond(&self, x: f64, y: f64, origin_x: f64, origin_y: f64): bool {
@@ -399,13 +342,6 @@ Pointer {
 }
 
 Tree<M> {
-    /// Controls click recognition without changing drag activation. Applying
-    /// settings also ends any pending double-click sequence.
-    fn set_double_click_settings(&mut self, settings: DoubleClickSettings) {
-        self.pointer.double_click = settings
-        self.pointer.forget_click()
-    }
-
     /// Hit test from front to back. Returns the current array index, not the stable ID.
     fn hit_test(&self, x: f64, y: f64): Option<usize> {
         let i = self.pointer_index(x, y) orelse return Option.None
@@ -759,7 +695,6 @@ Tree<M> {
         }
         self.capture_id = 0
         self.pointer.dragging = false
-        self.pointer.shift_selection = false
         self.pointer.selection_scroll = Option.None
     }
 
@@ -849,7 +784,6 @@ Tree<M> {
         if self.tooltip_id != id {
             let before = self.hinted_node().is_some()
             self.tooltip_id = id
-            self.tooltip_dismissed = false
             self.hover_since = self.now_ms
             // A disabled, unhinted control remains a complete visual no-op.
             // Only a real hint transition needs a paint/deadline update.
@@ -1003,11 +937,7 @@ Tree<M> {
             self.dirty = true
             // Resolve the pointer against what was actually visible before
             // requesting focus: focus alone reveals an editor's old caret.
-            if let Input.ShiftDown(_, _) = *event {
-                self.pointer.shift_selection = self.nodes[i].focused && !self.nodes[i].editing.is_empty()
-            }
-            let press = if self.pointer.shift_selection { Input.ShiftDown(x, y) } else { Input.Down(x, y) }
-            let _ = self.edit(i, &press)
+            let _ = self.edit(i, event)
             let mut current = i
             loop {
                 if self.nodes[current].element.focusable {
@@ -1021,7 +951,7 @@ Tree<M> {
                 }
                 current = self.nodes[current].parent
             }
-            let message = self.route(i, &Input.Down(x, y))
+            let message = self.route(i, event)
             if message.is_some() {
                 return message
             }
@@ -1170,7 +1100,6 @@ Tree<M> where M: Clone {
 
     priv fn handle_up(&mut self, x: f64, y: f64, event: &Input): Option<M> {
         if self.pointer.bar_grab.is_some() {
-            self.pointer.forget_click()
             let _ = self.handle_move(x, y, event)
             self.release()
             let _ = self.hover_bar(x, y)
@@ -1179,11 +1108,7 @@ Tree<M> where M: Clone {
         let hit = self.hover_at(x, y)
         let captured = self.index_of(self.capture_id)
         let dragged = self.pointer.dragging || self.pointer.beyond(x, y, self.pointer.down_x, self.pointer.down_y)
-        let shift_selection = self.pointer.shift_selection
         self.release()
-        if dragged || hit != captured || captured.is_none() {
-            self.pointer.forget_click()
-        }
         if let Option.Some(i) = captured {
             let result = self.route(i, event)
             if result.is_some() {
@@ -1191,12 +1116,15 @@ Tree<M> where M: Clone {
             }
             if !dragged && hit == captured {
                 let id = self.nodes[i].id
-                let double = if shift_selection {
-                    self.pointer.forget_click()
-                    false
-                } else {
-                    self.pointer.click(id, x, y, self.now_ms)
-                }
+                let double =
+                    id == self.pointer.last_id
+                    && self.now_ms >= self.pointer.last_ms
+                    && self.now_ms - self.pointer.last_ms <= self.pointer.double_ms
+                    && !self.pointer.beyond(x, y, self.pointer.last_x, self.pointer.last_y)
+                self.pointer.last_id = if double { 0 } else { id }
+                self.pointer.last_ms = self.now_ms
+                self.pointer.last_x = x
+                self.pointer.last_y = y
                 if double {
                     let _ = self.edit(i, &Input.DoubleClick(x, y))
                     let result = self.route(i, &Input.DoubleClick(x, y))
@@ -1333,11 +1261,6 @@ Tree<M> where M: Clone {
                 return dismissed
             }
         }
-        if key == Key.Escape && self.tooltip_target().is_some() {
-            self.tooltip_dismissed = true
-            self.dirty = true
-            return Option.None
-        }
         // Printable keys and Enter belong to the focused editable control,
         // not sibling accelerators. Shift remains a text modifier; explicit
         // Ctrl/Alt/Command app shortcuts keep their existing priority.
@@ -1454,7 +1377,7 @@ Tree<M> where M: Clone {
     fn dispatch(&mut self, input: Input): Option<M> {
         match input.clone() {
             Input.Move(x, y) => self.handle_move(x, y, &input),
-            Input.Down(x, y) | Input.ShiftDown(x, y) => {
+            Input.Down(x, y) => {
                 if !self.nodes.is_empty() {
                     let modal = self.modal()
                     if self.nodes[modal].modal_surface() && !self.nodes[modal].clip.contains(x, y) {
@@ -1512,19 +1435,4 @@ Tree<M> where M: Clone {
             }
         }
     }
-}
-
-test "double click timing and DPI tolerances are independent of drag" {
-    let mut p = Pointer.new()
-    p.double_click = DoubleClickSettings.physical_rect(900, 24.0, 16.0, 2.0)
-    assert(!p.click(1, 0.0, 0.0, 10))?
-    assert(p.beyond(5.9, 3.9, 0.0, 0.0))?
-    assert(p.click(1, 5.9, 3.9, 910))?
-    assert(!p.click(1, 0.0, 0.0, 1000))?
-    assert(!p.click(1, 6.01, 0.0, 1001))?
-    assert(!p.click(2, 6.01, 0.0, 1002))?
-    p.forget_click()
-    assert(!p.click(2, 6.01, 0.0, 1003))?
-    assert(!p.click(2, 6.01, 0.0, 1904))?
-    assert_eq(DoubleClickSettings.physical_rect(0, 24.0, 16.0, 2.0).interval_ms, 400)?
 }

@@ -145,9 +145,6 @@ priv fn same_measure<M>(a: &Element<M>, b: &Element<M>): bool {
         && a.gap == b.gap
         && a.preferred_width == b.preferred_width
         && a.preferred_height == b.preferred_height
-        && a.layout_ratio == b.layout_ratio
-        && a.grid_columns == b.grid_columns
-        && a.grid_rows == b.grid_rows
         && a.flex_grow == b.flex_grow
         && a.flex_shrink == b.flex_shrink
         && a.justify_items == b.justify_items
@@ -194,7 +191,6 @@ struct Tree<M> {
     hover_since: u64,
     tooltip_delay: u64,
     tooltip_id: usize,
-    tooltip_dismissed: bool,
     hover_id: usize,
     capture_id: usize,
     pointer: Pointer,
@@ -320,7 +316,6 @@ Tree<M> {
             hover_since: 0,
             tooltip_delay: 500,
             tooltip_id: 0,
-            tooltip_dismissed: false,
             hover_id: 0,
             capture_id: 0,
             pointer: Pointer.new(),

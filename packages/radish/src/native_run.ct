@@ -1,5 +1,4 @@
 //! Opt-in Radish presentation using the window package's native transport.
-priv use std.target.{Os, os}
 priv use std.time.{Duration, Instant, sleep}
 
 priv use gpu.{AdapterInfo, Backend, Device, FrameStatus, Surface, Texture}
@@ -24,7 +23,7 @@ priv use assets.Assets
 priv use close_guard.{CloseEvent, CloseGuard, ClosePhase}
 priv use diagnostics.{DiagnosticHost, DiagnosticPhase, RunDiagnostic, notify_failure}
 priv use editor_menu.EditorMenuClipboard
-priv use events.{DoubleClickSettings, Input}
+priv use events.Input
 priv use native_access.NativeAccess
 priv use native_gamepad.{NativeGamepadEvent, NativeGamepadHook, native_gamepad_scope}
 priv use platform_access.access_action
@@ -43,26 +42,6 @@ priv use render_run.{Presentation, RenderMode}
 priv use render_style.Theme
 priv use retained.Tree
 priv use startup_font.AppFont
-
-c {
-    priv fn GetDoubleClickTime(): u32
-    priv fn GetSystemMetricsForDpi(index: i32, dpi: u32): i32
-}
-
-priv fn platform_double_click(backend: BackendKind, scale: f64): DoubleClickSettings {
-    if os == Os.Windows && backend == BackendKind.Win32 {
-        if scale.is_finite() && scale > 0.0 && scale <= 16.0 {
-            let dpi = (scale * 96.0).round() as u32
-            return DoubleClickSettings.physical_rect(
-                unsafe { GetDoubleClickTime() } as u64,
-                unsafe { GetSystemMetricsForDpi(36, dpi) } as f64, // SM_CXDOUBLECLK
-                unsafe { GetSystemMetricsForDpi(37, dpi) } as f64, // SM_CYDOUBLECLK
-                scale,
-            )
-        }
-    }
-    DoubleClickSettings.defaults()
-}
 
 // Keep the window hidden until the adapter has attached, regardless of
 // the eventual visibility. Preserve every other backend configuration field.
@@ -107,76 +86,6 @@ NativePacing {
 
 priv const NATIVE_PREEDIT: u32 = 64
 priv const NATIVE_CLIPBOARD: u32 = 256
-
-/// What the current host can report without opening a device or requesting access.
-enum DesktopSupport : Copy, Clone, Eq, Debug {
-    Supported,
-    Unavailable,
-    Unknown,
-}
-
-/// The reason GPU presentation is not currently in use for this window.
-enum DesktopGpuReason : Copy, Clone, Eq, Debug {
-    SoftwarePolicy,
-    NoNativeSurface,
-    PresentationFailed,
-    NotYetObserved,
-}
-
-/// A read-only snapshot of a native window. Support is not a permission promise.
-struct DesktopCapabilities : Copy, Clone, Debug {
-    backend: BackendKind,
-    mounted: bool,
-    visible: bool,
-    gpu_policy: RenderMode,
-    gpu: DesktopSupport,
-    gpu_reason: Option<DesktopGpuReason>,
-    clipboard: DesktopSupport,
-    ime_preedit: DesktopSupport,
-    last_presentation: Option<Presentation>,
-}
-
-priv fn reported_support(caps: u32, bit: u32): DesktopSupport {
-    if (caps & bit) != 0 {
-        DesktopSupport.Supported
-    } else {
-        DesktopSupport.Unavailable
-    }
-}
-
-priv fn desktop_capabilities(
-    backend: BackendKind,
-    caps: u32,
-    mode: RenderMode,
-    mounted: bool,
-    visible: bool,
-    pipeline: bool,
-    failed: bool,
-    presentation: Option<Presentation>,
-): DesktopCapabilities {
-    let (gpu, gpu_reason) = if (caps & 2) == 0 {
-        (DesktopSupport.Unavailable, Option.Some(DesktopGpuReason.NoNativeSurface))
-    } else if pipeline {
-        (DesktopSupport.Supported, Option.None)
-    } else if failed {
-        (DesktopSupport.Unavailable, Option.Some(DesktopGpuReason.PresentationFailed))
-    } else if mode == RenderMode.Software {
-        (DesktopSupport.Unknown, Option.Some(DesktopGpuReason.SoftwarePolicy))
-    } else {
-        (DesktopSupport.Unknown, Option.Some(DesktopGpuReason.NotYetObserved))
-    }
-    DesktopCapabilities {
-        backend,
-        mounted,
-        visible: mounted && visible,
-        gpu_policy: mode,
-        gpu,
-        gpu_reason,
-        clipboard: reported_support(caps, NATIVE_CLIPBOARD),
-        ime_preedit: reported_support(caps, NATIVE_PREEDIT),
-        last_presentation: presentation,
-    }
-}
 
 priv struct NativePipeline {
     surface: Surface,
@@ -332,7 +241,6 @@ where
         }
         app.tree.use_system_fonts(true)
         app.tree.set_scale(metrics.scale)
-        app.tree.set_double_click_settings(platform_double_click(backend, metrics.scale))
         app.tree.resize((metrics.size.width as f64) / metrics.scale, (metrics.size.height as f64) / metrics.scale)
         let renderer = native_renderer(app.model.initial_assets())
         Result.Ok(NativeRunner<A, M> {
@@ -421,21 +329,6 @@ where
             return Result.Err(WindowError.Closed)
         }
         Result.Ok(self.host.desktop_position(self.window)?)
-    }
-
-    /// Reports already-observed support, app policy and mounted state. Does not
-    /// request clipboard access, open a provider, or present a frame.
-    fn desktop_capabilities(&self): DesktopCapabilities {
-        desktop_capabilities(
-            self.host.backend(),
-            self.capabilities,
-            self.mode,
-            !self.closed,
-            self.metrics.visible,
-            !self.pipeline.is_empty(),
-            self.fallback_reason.is_some(),
-            self.presentation,
-        )
     }
 
     /// Hide or show the existing native window without rebuilding the app.
@@ -796,9 +689,6 @@ where
 
     priv fn update_metrics(&mut self): Result<()> {
         let metrics = self.host.metrics(self.window)?
-        if self.metrics.scale != metrics.scale {
-            self.program.tree.set_double_click_settings(platform_double_click(self.host.backend(), metrics.scale))
-        }
         self.metrics = metrics
         if !metrics.visible {
             self.suspend_gamepad()
@@ -1151,39 +1041,4 @@ test "native GPU presentation pacing resets a deferred retry without changing re
     assert(pacing.ready(0))?
     pacing.defer(200)
     assert_eq(pacing.after, 216)?
-}
-
-test "native capability snapshots keep policy and observed support separate" {
-    let x = desktop_capabilities(
-        BackendKind.X11,
-        2 | 256,
-        RenderMode.Auto,
-        true,
-        true,
-        false,
-        true,
-        Option.Some(Presentation.Software),
-    )
-    assert_eq(x.gpu_reason, Option.Some(DesktopGpuReason.PresentationFailed))?
-    assert_eq(x.clipboard, DesktopSupport.Supported)?
-    assert_eq(x.ime_preedit, DesktopSupport.Unavailable)?
-    assert_eq(x.last_presentation, Option.Some(Presentation.Software))?
-    let w = desktop_capabilities(BackendKind.Wayland, 64, RenderMode.Auto, true, false, false, false, Option.None)
-    assert_eq(w.gpu_reason, Option.Some(DesktopGpuReason.NoNativeSurface))?
-    assert_eq(w.ime_preedit, DesktopSupport.Supported)?
-    let m = desktop_capabilities(BackendKind.Cocoa, 2, RenderMode.Software, true, true, false, false, Option.None)
-    assert_eq(m.gpu, DesktopSupport.Unknown)?
-    assert_eq(m.gpu_reason, Option.Some(DesktopGpuReason.SoftwarePolicy))?
-    let p = desktop_capabilities(
-        BackendKind.Win32,
-        2 | 64 | 256,
-        RenderMode.Gpu,
-        true,
-        true,
-        true,
-        false,
-        Option.Some(Presentation.GpuSurface),
-    )
-    assert_eq(p.gpu, DesktopSupport.Supported)?
-    assert(p.mounted && p.visible)?
 }

@@ -250,23 +250,6 @@ test "keyboard focus hints share the logical tooltip deadline and clear on blur 
     assert_eq(driver.program.tree.focus_id, first)?
 }
 
-test "Escape dismisses a focus tooltip until a new target without moving focus" {
-    let mut driver = Driver<FocusTips, i32>.new(FocusTips {}, 200.0, 100.0)
-    driver.program.tree.tooltip_delay = 10
-    assert(driver.focus("first"))?
-    let first = driver.find_key("first").unwrap()
-    driver.advance(10)
-    assert(driver.program.tree.tooltip_target().is_some())?
-    let _ = driver.input(Input.KeyDown(Key.Escape, Modifiers.none()))
-    assert(driver.program.tree.tooltip_target().is_none())?
-    assert_eq(driver.program.tree.focus_id, first)?
-    driver.advance(1000)
-    assert(driver.program.tree.tooltip_target().is_none())?
-    assert(driver.focus("second"))?
-    driver.advance(10)
-    assert(driver.program.tree.tooltip_target().is_some())?
-}
-
 test "disabled controls offer hint-only hover but still block pointer focus and activation" {
     let mut scene = Tree<i32>.new(200.0, 100.0)
     scene.tooltip_delay = 0

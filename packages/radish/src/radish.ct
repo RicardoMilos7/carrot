@@ -7,20 +7,7 @@
 use window.CursorIcon
 
 use animation.{Animation, AnimationSet, Easing, Motion, Timeline, lerp, mix_rect, mix_rgba}
-use app.{
-    App,
-    Derived,
-    Effect,
-    EffectPhase,
-    EffectTraceEvent,
-    FrameTime,
-    Poll,
-    Program,
-    Source,
-    Subscription,
-    Timer,
-    WindowRequest,
-}
+use app.{App, Derived, Effect, FrameTime, Poll, Program, Source, Subscription, Timer, WindowRequest}
 use app_annotation.{DesktopConfig, radish_app}
 use app_metadata.{BundleMetadata, BundleMetadataError, bundle_metadata, read_bundle_metadata}
 use app_preferences.{
@@ -101,7 +88,7 @@ use driver.{Driver, DriverOptions}
 use editor.{Editor, Revision}
 use editor_view.{EditorLine, EditorView}
 use editor_widget.{text_area, text_input}
-use events.{DoubleClickSettings, Input, Key, Modifiers, Pointer}
+use events.{Input, Key, Modifiers, Pointer}
 use frame_gif.FrameGifError
 use frame_recording.{FrameRecordError, FrameRecorder, RecordedFrame, RecordedFrames}
 use history.{History, HistoryGroup}
@@ -115,7 +102,7 @@ use markdown_view.{MarkdownDocument, MarkdownError, MarkdownLayout, MarkdownLink
 use menu_mark.{MenuMark, MenuMarks}
 use motion_tokens.{MotionRole, MotionTokens}
 use native_gamepad.NativeGamepadEvent
-use native_run.{DesktopCapabilities, DesktopGpuReason, DesktopSupport, NativeRunner}
+use native_run.NativeRunner
 use navigation.{ScreenId, ScreenMessage, ScreenStack}
 use notices.{Notice, NoticeAction, NoticeEvent, NoticeLevel, NoticeQueue}
 use paragraph.{ParagraphAlign, ParagraphOptions, ParagraphOverflow, paragraph}

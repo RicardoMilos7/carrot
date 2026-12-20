@@ -125,7 +125,6 @@ export function createInput(document, send, access, label) {
         canvasOn("keyup", e => key(e, 6));
         for (const [type, kind] of [["pointerenter", 10], ["pointerleave", 11], ["dblclick", 13], ["contextmenu", 14]]) {
             canvasOn(type, e => {
-                if (kind === 13 && e.shiftKey) return;
                 if (kind === 14) e.preventDefault();
                 send(kind, ...geometry(e));
             });
@@ -140,7 +139,7 @@ export function createInput(document, send, access, label) {
             try { canvas.setPointerCapture(e.pointerId); } catch { /* Synthetic and inactive pointers cannot be captured. */ }
             const [x, y] = geometry(e);
             focus(canvas);
-            send(2, x, y, modBits(e));
+            send(2, x, y);
             // Mobile virtual keyboards require a trusted user gesture. Use the
             // last semantic geometry to move the IME target synchronously.
             if (access.focusable.some(n => n.canEdit && x >= n.x && y >= n.y && x < n.x + n.width && y < n.y + n.height)) {

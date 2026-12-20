@@ -160,7 +160,7 @@ priv fn browser_input(kind: i32, x: f64, y: f64, a: i32, b: i32): Option<Input> 
     Option.Some(
         match kind {
             1 => Input.Move(x, y),
-            2 => if browser_modifiers(a).shift { Input.ShiftDown(x, y) } else { Input.Down(x, y) }
+            2 => Input.Down(x, y),
             3 => Input.Up(x, y),
             4 => Input.Scroll(x, y, a as f64 / 1000.0, b as f64 / 1000.0),
             5 => Input.KeyDown(

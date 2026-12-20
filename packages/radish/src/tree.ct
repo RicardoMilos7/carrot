@@ -297,9 +297,6 @@ struct Element<M> {
     limits: Limits,
     preferred_width: f64,
     preferred_height: f64,
-    layout_ratio: f64,
-    grid_columns: usize,
-    grid_rows: usize,
     flex_grow: f64,
     flex_shrink: f64,
     align_items: Align,
@@ -386,9 +383,6 @@ Element<M> {
             limits: Limits.new(0.0, 0.0, 1.0e12, 1.0e12),
             preferred_width: -1.0,
             preferred_height: -1.0,
-            layout_ratio: 0.0,
-            grid_columns: 1,
-            grid_rows: 1,
             flex_grow: 0.0,
             flex_shrink: 1.0,
             align_items: Align.Start,
@@ -543,30 +537,6 @@ Element<M> {
     fn height(self, amount: f64): Element<M> {
         let mut out = self
         out.preferred_height = amount.max(0.0)
-        out
-    }
-
-    /// Reserve height from the allocated logical width divided by this ratio
-    /// (width / height). An explicit height wins; limits and available flex
-    /// space can constrain the result. Invalid ratios clear this preference.
-    /// This does not change how an image is fitted inside its box.
-    fn aspect_ratio(self, width_over_height: f64): Element<M> {
-        let mut out = self
-        out.layout_ratio = if width_over_height > 0.0 && width_over_height.is_finite() {
-            width_over_height
-        } else {
-            0.0
-        }
-        out
-    }
-
-    /// Reserve consecutive columns and rows in an ordinary grid. Children
-    /// take the first unoccupied row-major slot in source order. The column
-    /// span is capped to the grid width and both spans are bounded to 1–64.
-    fn grid_span(self, columns: usize, rows: usize): Element<M> {
-        let mut out = self
-        out.grid_columns = columns.max(1).min(64)
-        out.grid_rows = rows.max(1).min(64)
         out
     }
 

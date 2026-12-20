@@ -8,10 +8,6 @@ priv use render_color.{ColorCache, ColorTile}
 priv use render_list.{DisplayList, Scissor}
 priv use startup_font.{AppFont, StartupFace, same_startup_face}
 
-priv const RESIDENT_FACE_LIMIT: usize = 16
-priv const RESIDENT_PAGE_LIMIT: usize = 24
-priv const RESIDENT_SLOT_LIMIT: usize = 8192
-
 priv fn glyph_key(face: usize, glyph: u32, phase_x: u32, phase_y: u32): u64 {
     ((face as u64) << 36) | ((glyph as u64) << 4) | ((phase_y as u64) << 2) | (phase_x as u64)
 }
@@ -470,7 +466,7 @@ TextAtlas {
             return Option.Some((*hit).clone())
         }
         let bitmap = self.faces[face].runs.font().rasterize_color(glyph, self.colors.limit) orelse return Option.None
-        self.colors.store(key, bitmap, phase_x, phase_y, face < RESIDENT_FACE_LIMIT)
+        self.colors.store(key, bitmap, phase_x, phase_y)
     }
 
     priv fn lookup(&mut self, face: usize, glyph: u32, phase_x: u32, phase_y: u32): Slot {
@@ -496,13 +492,7 @@ TextAtlas {
                 self.pages.push(page)
             }
         }
-        // Overflow placements are still emitted; the frame owns their frozen pages.
-        // Do not let a burst replace unrelated resident entries.
-        if self.slots.len() < RESIDENT_SLOT_LIMIT
-            && face < RESIDENT_FACE_LIMIT
-            && (slot.width == 0 || slot.page < RESIDENT_PAGE_LIMIT) {
-            self.slots.insert(key, slot)
-        }
+        self.slots.insert(key, slot)
         slot
     }
 
@@ -513,10 +503,13 @@ TextAtlas {
             self.pages[i].finish(frame)
             i += 1
         }
-        // A frame has its immutable page snapshots before the transient tail is
-        // discarded. Keep resident indices stable so existing keys keep working.
-        self.pages.truncate(RESIDENT_PAGE_LIMIT)
-        self.faces.truncate(RESIDENT_FACE_LIMIT)
+        // Never evict a page still being assembled. Frames own the final immutable copies.
+        if self.pages.len() > 24 || self.faces.len() > 16 || self.slots.len() > 8192 {
+            self.pages.clear()
+            self.faces.truncate(if self.pinned { 1 } else { 0 })
+            self.slots.clear()
+            self.colors.tiles.clear()
+        }
     }
 
     /// Draw one shaped line at the given baseline. Shaping advances remain fractional;
@@ -696,22 +689,4 @@ test "coverage shelves keep the final weighted row and column in their damage pa
     assert_eq(page.pixels.data[7], 96)?
     assert_eq(page.pixels.data[19], 32)?
     assert_eq(page.pixels.data[23], 32)?
-}
-
-test "temporary glyph overflow retains resident faces slots and pages" {
-    let mut atlas = TextAtlas.new()
-    let mut frame = DisplayList.new(64, 32, 0)
-    let face = atlas.face(16.0)
-    let _ = atlas.line(&mut frame, "Hot", 0.0, 16.0, 0.0, 0.0, 0.0, 16.0, 0xffffffff)
-    let hot = atlas.glyphs()
-    assert(hot > 0)?
-    for i in 0..24 {
-        let _ = atlas.face(20.0 + i as f64)
-        atlas.pages.push(Page.new(4))
-    }
-    atlas.finish(&mut frame)
-    assert_eq(atlas.faces.len(), 16)?
-    assert_eq(atlas.pages.len(), 24)?
-    assert_eq(atlas.face(16.0), face)?
-    assert_eq(atlas.glyphs(), hot)?
 }

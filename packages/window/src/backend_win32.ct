@@ -462,10 +462,6 @@ fn win32_message_to_event(msg: u32, wparam: u64, lparam: i64): Option<WindowEven
     let y_signed = if hi16 >= 32768 { hi16 - 65536 } else { hi16 }
     let basic_scan = ((lparam >> 16) & 0xFF) as u32
     let scan = if lparam & (1 << 24) != 0 { basic_scan | 0xE000 } else { basic_scan }
-    let mut mouse_mods = Modifiers.none()
-    // MK_SHIFT/MK_CONTROL are captured in the mouse message's wParam.
-    mouse_mods.shift = wparam & 4 != 0
-    mouse_mods.ctrl = wparam & 8 != 0
     match msg {
         0x0003 => Option.Some(WindowEvent.Moved(PhysicalPosition.new(x_signed, y_signed))),
         0x0005 => Option.Some(WindowEvent.Resized(PhysicalSize.new(lo16 as u32, hi16 as u32))),
@@ -498,32 +494,32 @@ fn win32_message_to_event(msg: u32, wparam: u64, lparam: i64): Option<WindowEven
         0x0201 => Option.Some(WindowEvent.MouseInput {
             button: MouseButton.Left,
             state: KeyState.Pressed,
-            modifiers: mouse_mods,
+            modifiers: Modifiers.none(),
         }),
         0x0202 => Option.Some(WindowEvent.MouseInput {
             button: MouseButton.Left,
             state: KeyState.Released,
-            modifiers: mouse_mods,
+            modifiers: Modifiers.none(),
         }),
         0x0204 => Option.Some(WindowEvent.MouseInput {
             button: MouseButton.Right,
             state: KeyState.Pressed,
-            modifiers: mouse_mods,
+            modifiers: Modifiers.none(),
         }),
         0x0205 => Option.Some(WindowEvent.MouseInput {
             button: MouseButton.Right,
             state: KeyState.Released,
-            modifiers: mouse_mods,
+            modifiers: Modifiers.none(),
         }),
         0x0207 => Option.Some(WindowEvent.MouseInput {
             button: MouseButton.Middle,
             state: KeyState.Pressed,
-            modifiers: mouse_mods,
+            modifiers: Modifiers.none(),
         }),
         0x0208 => Option.Some(WindowEvent.MouseInput {
             button: MouseButton.Middle,
             state: KeyState.Released,
-            modifiers: mouse_mods,
+            modifiers: Modifiers.none(),
         }),
         0x020A => {
             let raw_delta = ((wparam >> 16) & 0xFFFF) as i32

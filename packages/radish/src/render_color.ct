@@ -44,9 +44,7 @@ ColorCache {
         ColorCache { limit, tiles: LruCache<u64, ColorTile>.with_limits(512, limit) }
     }
 
-    fn store(&mut self, key: u64, bitmap: ColorBitmap, phase_x: u32, phase_y: u32 = 0, resident: bool = true): Option<
-        ColorTile,
-    > {
+    fn store(&mut self, key: u64, bitmap: ColorBitmap, phase_x: u32, phase_y: u32 = 0): Option<ColorTile> {
         let width = bitmap.width + if phase_x == 0 { 0 } else { 1 }
         let height = bitmap.height + if phase_y == 0 { 0 } else { 1 }
         let bytes = width * height * 4
@@ -63,9 +61,7 @@ ColorCache {
             shifted_rows(&bitmap, width, height, phase_x, phase_y)
         }
         let tile = ColorTile { image: Shared.new(image), left, top }
-        if resident {
-            let _ = self.tiles.put_weighted(key, tile.clone(), bytes)
-        }
+        let _ = self.tiles.put_weighted(key, tile.clone(), bytes)
         Option.Some(tile)
     }
 }

@@ -360,7 +360,7 @@ WindowInput {
                 Option.Some(DesktopAction.Input(Input.Move(self.x, self.y)))
             }
             WindowEvent.CursorLeft => Option.Some(DesktopAction.Input(Input.Move(-1.0, -1.0))),
-            WindowEvent.MouseInput { button, state, modifiers } => {
+            WindowEvent.MouseInput { button, state, .. } => {
                 if button == MouseButton.Right && state == KeyState.Pressed {
                     return Option.Some(DesktopAction.Input(Input.ContextMenu(self.x, self.y)))
                 }
@@ -368,12 +368,7 @@ WindowInput {
                     return Option.None
                 }
                 if state == KeyState.Pressed {
-                    let input = if modifiers.shift {
-                        Input.ShiftDown(self.x, self.y)
-                    } else {
-                        Input.Down(self.x, self.y)
-                    }
-                    Option.Some(DesktopAction.Input(input))
+                    Option.Some(DesktopAction.Input(Input.Down(self.x, self.y)))
                 } else {
                     Option.Some(DesktopAction.Input(Input.Up(self.x, self.y)))
                 }

@@ -546,37 +546,6 @@ Tree<M> {
     }
 }
 
-/// Lifecycle phases without any application-owned data.
-enum EffectPhase : Copy, Clone, Eq, Debug {
-    Started,
-    Canceled,
-    Superseded,
-    Settled,
-    Delivered,
-    Suppressed,
-}
-
-/// An opaque queue-local token and logical timestamp. No keys or payloads are exported.
-struct EffectTraceEvent : Copy, Clone, Eq, Debug {
-    id: usize,
-    time_ms: u64,
-    phase: EffectPhase,
-}
-
-priv struct EffectTrace {
-    limit: usize,
-    events: List<EffectTraceEvent>,
-}
-
-EffectTrace {
-    priv fn record(&mut self, time_ms: u64, id: usize, phase: EffectPhase) {
-        if self.events.len() == self.limit {
-            let _ = self.events.remove(0)
-        }
-        self.events.push(EffectTraceEvent { id, time_ms, phase })
-    }
-}
-
 /// Model, view, scheduled work and frame invalidation for one window.
 ///
 /// ```
@@ -604,7 +573,6 @@ struct Program<A: App<M>, M: Clone> {
     frames: u64,
     priv window_request: Option<WindowRequest>,
     priv focus_request: Option<ScopedFocus>,
-    priv trace: Option<EffectTrace>,
 }
 
 Program<A, M>
@@ -636,7 +604,6 @@ where
             frames: 0,
             window_request: Option.None,
             focus_request: Option.None,
-            trace: Option.None,
         }
         program.submit(initial)
         program
@@ -734,23 +701,6 @@ where
         }
     }
 
-    /// Keep up to 1024 recent source lifecycle events. Zero disables and clears tracing.
-    fn trace_effects(&mut self, capacity: usize) {
-        self.trace = if capacity == 0 {
-            Option.None
-        } else {
-            Option.Some(EffectTrace { limit: capacity.min(1024), events: List.new() })
-        }
-    }
-
-    /// Take and clear the current payload-free timeline in chronological order.
-    fn take_effect_trace(&mut self): List<EffectTraceEvent> {
-        if let Option.Some(trace) = &mut self.trace {
-            return mem.take(&mut trace.events)
-        }
-        List.new()
-    }
-
     // Program's public timers and subscriptions predate WindowSet. Move the
     // list headers, not their allocations, for a shared scheduling turn.
     // Idle frames and synchronous messages never enter this path.
@@ -764,7 +714,6 @@ where
             source_cursor: self.source_cursor,
             window_request: self.window_request.take(),
             focus_request: self.focus_request.take(),
-            trace: self.trace.take(),
         }
     }
 
@@ -777,7 +726,6 @@ where
         self.source_cursor = work.source_cursor
         self.window_request = work.window_request
         self.focus_request = work.focus_request
-        self.trace = work.trace
     }
 
     priv fn schedule(&mut self, delay: u64, period: u64, message: M): usize {
@@ -900,7 +848,6 @@ struct EffectQueue<M> {
     priv source_cursor: usize,
     priv window_request: Option<WindowRequest>,
     priv focus_request: Option<ScopedFocus>,
-    priv trace: Option<EffectTrace>,
 }
 
 EffectQueue<M> where M: Clone {
@@ -914,7 +861,6 @@ EffectQueue<M> where M: Clone {
             source_cursor: 0,
             window_request: Option.None,
             focus_request: Option.None,
-            trace: Option.None,
         }
     }
 
@@ -951,12 +897,6 @@ EffectQueue<M> where M: Clone {
         Option.None
     }
 
-    priv fn trace_source(&mut self, now: u64, id: usize, phase: EffectPhase) {
-        if let Option.Some(trace) = &mut self.trace {
-            trace.record(now, id, phase)
-        }
-    }
-
     fn submit(&mut self, now: u64, effect: Effect<M>) {
         for item in effect.operations.into_iter() {
             match item.action {
@@ -975,22 +915,18 @@ EffectQueue<M> where M: Clone {
                 }
                 Operation.Request(key, launch) => {
                     if key.is_some() {
-                        self.cancel_task(now, &key, item.scope.as_str(), EffectPhase.Superseded)
+                        self.cancel_task(&key, item.scope.as_str())
                     }
-                    let id = self.attach(launch(), key, true, item.scope)
-                    self.trace_source(now, id, EffectPhase.Started)
+                    let _ = self.attach(launch(), key, true, item.scope)
                 }
                 Operation.Stream(key, launch) => {
                     let key = Option.Some(key)
-                    self.cancel_task(now, &key, item.scope.as_str(), EffectPhase.Superseded)
-                    let id = self.attach(launch(), key, false, item.scope)
-                    self.trace_source(now, id, EffectPhase.Started)
+                    self.cancel_task(&key, item.scope.as_str())
+                    let _ = self.attach(launch(), key, false, item.scope)
                 }
                 Operation.CancelTimer(key) => { self.cancel_timer(&Option.Some(key), item.scope.as_str()) }
-                Operation.CancelTask(key) => {
-                    self.cancel_task(now, &Option.Some(key), item.scope.as_str(), EffectPhase.Canceled)
-                }
-                Operation.CancelScope => { self.discard_scope(now, item.scope.as_str()) }
+                Operation.CancelTask(key) => { self.cancel_task(&Option.Some(key), item.scope.as_str()) }
+                Operation.CancelScope => { self.discard_scope(item.scope.as_str()) }
                 Operation.Focus(request) => {
                     // Use the last requested target for this committed view.
                     self.focus_request = Option.Some(ScopedFocus { scope: item.scope, request })
@@ -1007,7 +943,7 @@ EffectQueue<M> where M: Clone {
 
     // Compact in token order. Cancellation from inside update may remove
     // many siblings of the triggering item; the pump resumes by ascending ID.
-    priv fn discard_scope(&mut self, now: u64, path: str) {
+    priv fn discard_scope(&mut self, path: str) {
         if self.focus_request.is_some_and(|pending| pending.scope.as_str().starts_with(path)) {
             self.focus_request = Option.None
         }
@@ -1040,11 +976,6 @@ EffectQueue<M> where M: Clone {
                 kept += 1
             }
         }
-        for i in kept..self.subscriptions.len() {
-            let id = self.subscriptions[i].id
-            self.trace_source(now, id, EffectPhase.Canceled)
-            self.trace_source(now, id, EffectPhase.Suppressed)
-        }
         self.subscriptions.truncate(kept)
     }
 
@@ -1067,13 +998,11 @@ EffectQueue<M> where M: Clone {
         }
     }
 
-    priv fn cancel_task(&mut self, now: u64, key: &Option<String>, scope: str, phase: EffectPhase) {
+    priv fn cancel_task(&mut self, key: &Option<String>, scope: str) {
         for i in 0..self.subscriptions.len() {
             let same = self.subscriptions[i].key == *key && self.subscriptions[i].scope.as_str() == scope
             if same {
-                let source = self.subscriptions.remove(i)
-                self.trace_source(now, source.id, phase)
-                self.trace_source(now, source.id, EffectPhase.Suppressed)
+                let _ = self.subscriptions.remove(i)
                 return
             }
         }
@@ -1323,9 +1252,7 @@ EffectQueue<M> where M: Clone {
                     // Retire first: an update may install another task under the same key.
                     if self.subscriptions[i].once {
                         let _ = self.subscriptions.remove(i)
-                        self.trace_source(now, id, EffectPhase.Settled)
                     }
-                    self.trace_source(now, id, EffectPhase.Delivered)
                     self.submit(now, update(model, message))
                     left -= 1
                     if left == 0 {
@@ -1339,7 +1266,6 @@ EffectQueue<M> where M: Clone {
                 }
                 Poll.Pending => { i += 1 }
                 Poll.Closed => {
-                    self.trace_source(now, id, EffectPhase.Settled)
                     let _ = self.subscriptions.remove(i)
                 }
             }
@@ -1466,59 +1392,4 @@ Derived<K, V> where K: Eq {
         self.revisions += 1
         true
     }
-}
-
-priv struct TraceModel {
-    observed: i32,
-}
-
-TraceModel : App<i32> {
-    fn view(&self): Element<i32> {
-        tree.text<i32>("trace")
-    }
-    fn update(&mut self, message: i32) {
-        self.observed = message
-    }
-}
-
-priv struct TraceSource {
-    delay: bool,
-    value: i32,
-}
-
-TraceSource : Source<i32> {
-    fn poll(&mut self): Poll<i32> {
-        if self.delay {
-            self.delay = false
-            return Poll.Pending
-        }
-        Poll.Ready(self.value)
-    }
-}
-
-test "effect trace correlates superseded requests without payloads" {
-    let mut program = Program<TraceModel, i32>.new(TraceModel { observed: 0 }, 120.0, 60.0)
-    program.trace_effects(6)
-    let slow: any Source<i32> = TraceSource { delay: true, value: 100001 }
-    program.submit(Effect<i32>.request("private://secret", slow))
-    program.poll_sources(1)
-    program.advance(7)
-    let fast: any Source<i32> = TraceSource { delay: false, value: 123456 }
-    program.submit(Effect<i32>.request("private://secret", fast))
-    program.poll_sources(1)
-    assert_eq(program.model.observed, 123456)?
-    let trace = program.take_effect_trace()
-    assert_eq(trace.len(), 6)?
-    assert_eq(trace[0].phase, EffectPhase.Started)?
-    assert_eq(trace[1].phase, EffectPhase.Superseded)?
-    assert_eq(trace[2].phase, EffectPhase.Suppressed)?
-    assert_eq(trace[0].id, trace[2].id)?
-    assert(trace[3].id != trace[0].id)?
-    assert_eq(trace[3].time_ms, 7)?
-    assert_eq(trace[4].phase, EffectPhase.Settled)?
-    assert_eq(trace[5].phase, EffectPhase.Delivered)?
-    let exported = "{trace:?}"
-    assert(!exported.contains("private://secret"))?
-    assert(!exported.contains("123456"))?
-    assert(program.take_effect_trace().is_empty())?
 }
