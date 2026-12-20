@@ -87,6 +87,76 @@ NativePacing {
 priv const NATIVE_PREEDIT: u32 = 64
 priv const NATIVE_CLIPBOARD: u32 = 256
 
+/// What the current host can report without opening a device or requesting access.
+enum DesktopSupport : Copy, Clone, Eq, Debug {
+    Supported,
+    Unavailable,
+    Unknown,
+}
+
+/// The reason GPU presentation is not currently in use for this window.
+enum DesktopGpuReason : Copy, Clone, Eq, Debug {
+    SoftwarePolicy,
+    NoNativeSurface,
+    PresentationFailed,
+    NotYetObserved,
+}
+
+/// A read-only snapshot of a native window. Support is not a permission promise.
+struct DesktopCapabilities : Copy, Clone, Debug {
+    backend: BackendKind,
+    mounted: bool,
+    visible: bool,
+    gpu_policy: RenderMode,
+    gpu: DesktopSupport,
+    gpu_reason: Option<DesktopGpuReason>,
+    clipboard: DesktopSupport,
+    ime_preedit: DesktopSupport,
+    last_presentation: Option<Presentation>,
+}
+
+priv fn reported_support(caps: u32, bit: u32): DesktopSupport {
+    if (caps & bit) != 0 {
+        DesktopSupport.Supported
+    } else {
+        DesktopSupport.Unavailable
+    }
+}
+
+priv fn desktop_capabilities(
+    backend: BackendKind,
+    caps: u32,
+    mode: RenderMode,
+    mounted: bool,
+    visible: bool,
+    pipeline: bool,
+    failed: bool,
+    presentation: Option<Presentation>,
+): DesktopCapabilities {
+    let (gpu, gpu_reason) = if (caps & 2) == 0 {
+        (DesktopSupport.Unavailable, Option.Some(DesktopGpuReason.NoNativeSurface))
+    } else if pipeline {
+        (DesktopSupport.Supported, Option.None)
+    } else if failed {
+        (DesktopSupport.Unavailable, Option.Some(DesktopGpuReason.PresentationFailed))
+    } else if mode == RenderMode.Software {
+        (DesktopSupport.Unknown, Option.Some(DesktopGpuReason.SoftwarePolicy))
+    } else {
+        (DesktopSupport.Unknown, Option.Some(DesktopGpuReason.NotYetObserved))
+    }
+    DesktopCapabilities {
+        backend,
+        mounted,
+        visible: mounted && visible,
+        gpu_policy: mode,
+        gpu,
+        gpu_reason,
+        clipboard: reported_support(caps, NATIVE_CLIPBOARD),
+        ime_preedit: reported_support(caps, NATIVE_PREEDIT),
+        last_presentation: presentation,
+    }
+}
+
 priv struct NativePipeline {
     surface: Surface,
     target: Texture,
@@ -329,6 +399,21 @@ where
             return Result.Err(WindowError.Closed)
         }
         Result.Ok(self.host.desktop_position(self.window)?)
+    }
+
+    /// Reports already-observed support, app policy and mounted state. Does not
+    /// request clipboard access, open a provider, or present a frame.
+    fn desktop_capabilities(&self): DesktopCapabilities {
+        desktop_capabilities(
+            self.host.backend(),
+            self.capabilities,
+            self.mode,
+            !self.closed,
+            self.metrics.visible,
+            !self.pipeline.is_empty(),
+            self.fallback_reason.is_some(),
+            self.presentation,
+        )
     }
 
     /// Hide or show the existing native window without rebuilding the app.
@@ -1041,4 +1126,39 @@ test "native GPU presentation pacing resets a deferred retry without changing re
     assert(pacing.ready(0))?
     pacing.defer(200)
     assert_eq(pacing.after, 216)?
+}
+
+test "native capability snapshots keep policy and observed support separate" {
+    let x = desktop_capabilities(
+        BackendKind.X11,
+        2 | 256,
+        RenderMode.Auto,
+        true,
+        true,
+        false,
+        true,
+        Option.Some(Presentation.Software),
+    )
+    assert_eq(x.gpu_reason, Option.Some(DesktopGpuReason.PresentationFailed))?
+    assert_eq(x.clipboard, DesktopSupport.Supported)?
+    assert_eq(x.ime_preedit, DesktopSupport.Unavailable)?
+    assert_eq(x.last_presentation, Option.Some(Presentation.Software))?
+    let w = desktop_capabilities(BackendKind.Wayland, 64, RenderMode.Auto, true, false, false, false, Option.None)
+    assert_eq(w.gpu_reason, Option.Some(DesktopGpuReason.NoNativeSurface))?
+    assert_eq(w.ime_preedit, DesktopSupport.Supported)?
+    let m = desktop_capabilities(BackendKind.Cocoa, 2, RenderMode.Software, true, true, false, false, Option.None)
+    assert_eq(m.gpu, DesktopSupport.Unknown)?
+    assert_eq(m.gpu_reason, Option.Some(DesktopGpuReason.SoftwarePolicy))?
+    let p = desktop_capabilities(
+        BackendKind.Win32,
+        2 | 64 | 256,
+        RenderMode.Gpu,
+        true,
+        true,
+        true,
+        false,
+        Option.Some(Presentation.GpuSurface),
+    )
+    assert_eq(p.gpu, DesktopSupport.Supported)?
+    assert(p.mounted && p.visible)?
 }
