@@ -87,6 +87,13 @@ flags do different jobs: `--locked` refuses to change dependency pins;
 `--offline` refuses to download missing registry files. A lockfile doesn't
 contain the archives themselves.
 
+On Windows, when the project cache is too deep for Cargo or the system
+linker, trusted builds compile the registry shim in a short directory
+under `TEMP`. Generated bindings and editor source locations stay in the
+project cache. Native Cargo outputs in the temporary workspace are not
+reused in later invocations. If the temporary path is also too long, set
+`TMP` and `TEMP` to a shorter local directory.
+
 ## Bind a local Rust crate
 
 Use the path table instead if you maintain the Rust crate. For a minimal

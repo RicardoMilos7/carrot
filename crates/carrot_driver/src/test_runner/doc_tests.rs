@@ -626,7 +626,9 @@ fn build_one(
         fuzz_target: None,
         verbose: false,
     };
-    let FrontEnd { loaded, files, sources, program: checked, diags, rust_libs, .. } = match &example.dep {
+    let FrontEnd {
+        loaded, files, sources, program: checked, diags, rust_libs, link_workspaces: _link_workspaces, ..
+    } = match &example.dep {
         Dep::Package(project_dir) => front_end_seeded(&dir, &doc_options, &SourceOverrides::new(), project_dir)?,
         Dep::File | Dep::None => front_end(&dir, &doc_options, &SourceOverrides::new())?,
     };

@@ -115,7 +115,7 @@ pub(crate) fn run(argv: &[String]) -> ExitCode {
         fuzz_target: None,
         verbose: false,
     };
-    let FrontEnd { loaded, sources, program, diags, rust_libs, .. } =
+    let FrontEnd { loaded, sources, program, diags, rust_libs, link_workspaces: _link_workspaces, .. } =
         match front_end(&args.target, &options, &SourceOverrides::new()) {
             Ok(front) => front,
             Err(code) => return code,

@@ -253,12 +253,15 @@ def smoke(carrot, root, toolchain):
     run(carrot, source, "build", ".", "--offline", "--locked", "-o", str(target), env=env)
     assert marker.read_text(encoding="utf-8") == "compiled"
     snapshot = next((source / "target/carrot/foreign/v1").glob("*/index.json"))
-    index_data = json.loads(snapshot.read_text(encoding="utf-8"))
+    snapshot_bytes = snapshot.read_bytes()
+    index_data = json.loads(snapshot_bytes)
     module = index_data["modules"][0]
     binding = snapshot.parent / module["file"]
     assert "/// The example answer, provided by the optional engine." in binding.read_text(encoding="utf-8")
     upstream = next(o for o in module["origins"] if o["item"] == "example_math_answer")
     upstream_file = snapshot.parent / upstream["file"]
+    if os.name == "nt":
+        assert len(str(upstream_file.parent.parent).encode("utf-16-le")) // 2 >= 260, upstream_file
     assert upstream["line"] == 2 and upstream["column"] == 1
     assert hashlib.sha256(upstream_file.read_bytes()).hexdigest() == upstream["sha256"]
     verify_lsp(carrot, source, upstream_file, env)
@@ -267,6 +270,7 @@ def smoke(carrot, root, toolchain):
     run(carrot, source, "check", ".", "--offline", "--locked", env=env)
     run(carrot, source, "build", ".", "--release", "--offline", "--locked", "-o", str(target), env=env)
     assert subprocess.check_output([target], cwd=source, text=True, timeout=10).strip() == "42"
+    assert snapshot.read_bytes() == snapshot_bytes, "a warm native build changed binding source links"
 
     specialization(carrot, root, index, toolchain, env)
 
@@ -322,7 +326,13 @@ def main():
     if carrot is None:
         parser.error("could not find the Carrot compiler")
     with tempfile.TemporaryDirectory(prefix="carrot crates-test-") as raw:
-        smoke(os.path.abspath(carrot), Path(raw).resolve(), args.toolchain)
+        root = Path(raw).resolve()
+        if os.name == "nt":
+            # Keep the application cwd short enough for subprocesses, but
+            # make the content-addressed Cargo vendor cwd exceed MAX_PATH.
+            root = root / "deep project tree with spaces" / "registry dependency regression"
+            root.mkdir(parents=True)
+        smoke(os.path.abspath(carrot), root, args.toolchain)
 
 
 if __name__ == "__main__":

@@ -7,15 +7,21 @@ mod registry;
 mod solve;
 
 use super::{Artifact, Context, Dependency, OptionValue, Origin, Prepared, cache_dir, read_bounded};
-use crate::rust_interop::{self, Vendor};
+use crate::{
+    TempDir,
+    rust_interop::{self, Vendor},
+};
 use carrot_lsp::json::Json;
 use carrot_query::semver::Version;
 use carrot_tir::target::Target;
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path};
 
 const MAX_SOURCE: usize = 8 * 1024 * 1024;
+// Leave space below the 260 UTF-16-unit Win32 path limit for vendor crate
+// names, Rust/Cargo output names and their trailing NUL.
+const WINDOWS_CARGO_WORK_LIMIT: usize = 160;
 const CACHE_ABI: &str = "rust-registry-v6";
 const DEFERRED: &str =
     "// The Rust dependency is pinned. Run a trusted native carrot build to generate its ABI binding.\n";
@@ -155,7 +161,8 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
     let work = cx.cache.join(carrot_sha256::hex(input_key.as_bytes()));
     let generated = work.join("generated.ct");
     let vendor_dest = work.join("vendor");
-    let root_dir = vendor_dest.join(format!("{}-{}", plan.root.name, plan.root.version));
+    let root_name = format!("{}-{}", plan.root.name, plan.root.version);
+    let root_dir = vendor_dest.join(&root_name);
     let origins_path = work.join("source-locations.json");
     let has_vendor = match fs::symlink_metadata(&vendor_dest) {
         Ok(info) if info.is_dir() => true,
@@ -170,6 +177,25 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
             format!("{name}-{}", artifact.version)
         })
         .collect::<BTreeSet<_>>();
+    // Cargo sets rustc's *working directory* to the vendored package root.
+    // Its child launch may pass that path without the verbatim prefix, even
+    // when Cargo itself received a verbatim --out-dir. Keep long-lived cache
+    // files and editor origins under the project, but execute short native
+    // builds on Windows from a fresh workspace populated by verified data.
+    let (short, cargo_work) = if cx.build && cfg!(windows) && !fits_windows_cargo(&work, &roots) {
+        let short = TempDir::new().map_err(|e| format!("creating temporary Rust build workspace: {e}"))?;
+        let absolute = short.path.canonicalize().map_err(|e| format!("opening temporary Rust build workspace: {e}"))?;
+        let absolute = rust_interop::plain_path(&absolute);
+        if !fits_windows_cargo(&absolute, &roots) {
+            return Err(
+                "the temporary Rust build workspace is too long; set TMP and TEMP to a shorter local directory".into(),
+            );
+        }
+        (Some(short), absolute)
+    } else {
+        (None, work.clone())
+    };
+    let cargo_vendor = cargo_work.join("vendor");
     if cx.build && has_vendor {
         for entry in fs::read_dir(&vendor_dest).map_err(|e| format!("reading {}: {e}", vendor_dest.display()))? {
             let entry = entry.map_err(|e| format!("reading {}: {e}", vendor_dest.display()))?;
@@ -195,6 +221,9 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
             let name = artifact.package.rsplit_once('@').expect("resolved crate identity").0;
             let root = format!("{name}-{}", artifact.version);
             let remaining = 512 * 1024 * 1024 - expand_total;
+            if short.is_some() {
+                archive::expand(&bytes, &root, &artifact.sha256, &cargo_vendor.join(&root), remaining)?;
+            }
             expand_total += if let Some(stage) = &stage {
                 archive::expand(&bytes, &root, &artifact.sha256, &stage.path.join(&root), remaining)?
             } else {
@@ -228,12 +257,13 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
 
     rust_interop::verify_toolchain(Some(&toolchain))?;
     let version = plan.root.version.to_string();
-    let vendor = Vendor { dir: &vendor_dest, target: cx.target };
+    let vendor = Vendor { dir: &cargo_vendor, target: cx.target };
     let shim = work.join("shim");
+    let cargo_shim = cargo_work.join("shim");
     let (source, shim_package) = match cached {
         Some(source) if shim.join("src/lib.rs").is_file() => (source, read_string(&work.join("shim-package"), 256)?),
         _ => {
-            let probe = work.join("probe");
+            let probe = cargo_work.join("probe");
             // Root manifest, docs and shim all depend on the exact same
             // registry package and feature set. The contents of Cargo.toml
             // from the archive don't become the workspace root.
@@ -249,7 +279,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
                 &version,
                 &toolchain,
                 &vendor,
-                &shim.join("target"),
+                &cargo_shim.join("target"),
             )?;
             let info = rust_interop::locate(&root_dir)?;
             if info.package != plan.root.name {
@@ -300,18 +330,34 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
                 return Err("generated Rust bindings exceed the source size limit".into());
             }
             rust_interop::write_shim(&shim, &output)?;
-            write_origins(&origins_path, &root_dir, &output.origins)?;
-            result.origins = load_origins(&origins_path, &root_dir);
+            write_origins(&origins_path, &cargo_vendor.join(&root_name), &output.origins)?;
             write_if_changed(&work.join("shim-package"), &output.shim_package)?;
             (output.module, output.shim_package)
         }
     };
-    let built = rust_interop::build_vendor_shim(&shim, &shim_package, cx.release, &toolchain, &vendor)?;
+    result.origins = load_origins(&origins_path, &root_dir);
+    if short.is_some() {
+        // Only generated build inputs are copied. The dependency sources above
+        // were expanded directly from the locked, digest-verified archives.
+        // Native Cargo outputs for this case are private to the invocation.
+        for file in ["Cargo.toml", "rust-toolchain.toml", "src/lib.rs"] {
+            registry::write_atomic(&cargo_shim.join(file), &read_bounded(&shim.join(file), 4 * MAX_SOURCE)?)?;
+        }
+    }
+    let built = rust_interop::build_vendor_shim(&cargo_shim, &shim_package, cx.release, &toolchain, &vendor)?;
     result.link_libs = std::iter::once(built.archive.display().to_string()).chain(built.native_libs).collect();
+    result.link_workspaces.extend(short);
     write_if_changed(&generated, &source)?;
     result.inputs.push(generated);
     result.source = source;
     Ok(result)
+}
+
+fn fits_windows_cargo(work: &Path, roots: &BTreeSet<String>) -> bool {
+    let ordinary = rust_interop::plain_path(work);
+    let width = |path: &Path| path.to_string_lossy().encode_utf16().count();
+    width(&ordinary) < WINDOWS_CARGO_WORK_LIMIT
+        && roots.iter().all(|root| width(&ordinary.join("vendor").join(root)) < 259)
 }
 
 fn read_string(path: &Path, max: usize) -> Result<String, String> {
@@ -333,18 +379,29 @@ fn write_origins(
     root: &Path,
     origins: &[(String, carrot_rustgen::rustdoc::SourceLocation)],
 ) -> Result<(), String> {
+    let plain_root = rust_interop::plain_path(root);
     let source_file = |item: &str, span: &carrot_rustgen::rustdoc::SourceLocation| {
-        let path = Path::new(&span.file);
-        let relative = if path.is_absolute() { path.strip_prefix(root).ok()? } else { path };
-        let text = relative.to_str()?;
-        if text.is_empty()
-            || text.contains(['\\', ':'])
-            || !relative.components().all(|c| matches!(c, std::path::Component::Normal(_)))
-            || !fs::symlink_metadata(root.join(relative)).is_ok_and(|m| m.is_file())
-        {
+        let path = rust_interop::plain_path(Path::new(&span.file));
+        let relative = if path.is_absolute() { path.strip_prefix(&plain_root).ok()? } else { &path };
+        let mut pieces = Vec::new();
+        for part in relative.components() {
+            let Component::Normal(part) = part else { return None };
+            let part = part.to_str()?;
+            if part.contains(['\\', ':']) {
+                return None;
+            }
+            pieces.push(part);
+        }
+        if pieces.is_empty() || !fs::symlink_metadata(root.join(relative)).is_ok_and(|m| m.is_file()) {
             return None;
         }
-        Some(Json::obj().with("item", item).with("file", text).with("line", span.line).with("column", span.column))
+        Some(
+            Json::obj()
+                .with("item", item)
+                .with("file", pieces.join("/"))
+                .with("line", span.line)
+                .with("column", span.column),
+        )
     };
     let origins = origins.iter().filter_map(|(name, span)| source_file(name, span)).take(256).collect();
     write_if_changed(output, &Json::Arr(origins).to_text())
@@ -372,4 +429,50 @@ fn load_origins(path: &Path, root: &Path) -> Vec<Origin> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_cargo_checks_utf16_width_and_vendored_package_cwd() {
+        let normal = BTreeSet::from(["example-1.0.0".to_string()]);
+        assert!(fits_windows_cargo(Path::new("C:/tmp/short"), &normal));
+        assert!(!fits_windows_cargo(Path::new(&"🌱".repeat(80)), &normal));
+        let near_limit = BTreeSet::from([format!("{}-1.0.0", "very-large-crate-name".repeat(6))]);
+        assert!(!fits_windows_cargo(Path::new(&"p".repeat(140)), &near_limit));
+    }
+
+    #[test]
+    fn rustdoc_source_links_survive_moving_the_cargo_workspace() {
+        let scratch = TempDir::new().unwrap();
+        let cargo = scratch.path.join("cargo-root");
+        let project = scratch.path.join("original-root");
+        for root in [&cargo, &project] {
+            fs::create_dir_all(root.join("src")).unwrap();
+            fs::write(root.join("src/lib.rs"), "pub fn example() {}\n").unwrap();
+        }
+        let cargo = cargo.canonicalize().unwrap();
+        let location = |file: String| carrot_rustgen::rustdoc::SourceLocation { file, line: 1, column: 8 };
+        let index = scratch.path.join("origins.json");
+        write_origins(
+            &index,
+            &cargo,
+            &[
+                (
+                    "example".to_string(),
+                    location(rust_interop::plain_path(&cargo.join("src/lib.rs")).display().to_string()),
+                ),
+                ("outside".to_string(), location(project.join("src/lib.rs").display().to_string())),
+            ],
+        )
+        .unwrap();
+        fs::remove_dir_all(&cargo).unwrap();
+        let origins = load_origins(&index, &project);
+        assert_eq!(origins.len(), 1);
+        assert_eq!(origins[0].item, "example");
+        assert_eq!(origins[0].path, project.join("src").join("lib.rs"));
+        assert_eq!((origins[0].line, origins[0].column), (1, 8));
+    }
 }

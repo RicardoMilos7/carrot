@@ -1877,6 +1877,8 @@ pub(crate) struct FrontEnd {
     pub(crate) script_inputs: Vec<String>,
     /// The shim libraries of the bound Rust crates, which the program links after `--link-lib`'s.
     pub(crate) rust_libs: Vec<String>,
+    /// Keep any temporary native shim libraries alive until all linking is done.
+    link_workspaces: Vec<TempDir>,
     /// Recorded front-end phase timings when `carrot build --timings` is active.
     pub(crate) phases: Vec<timings::PhaseTiming>,
 }
@@ -2081,6 +2083,7 @@ pub(crate) struct Opened {
     query_options: carrot_query::Options,
     script_inputs: Vec<String>,
     rust_libs: Vec<String>,
+    link_workspaces: Vec<TempDir>,
     phases: Phases,
 }
 
@@ -2172,6 +2175,7 @@ fn open_front_end_impl(
     // BS3-BS4). A script's own compilation sets this flag to false, so there is no recursion.
     let mut script_inputs = foreign.inputs;
     let mut rust_libs = foreign.link_libs;
+    let link_workspaces = foreign.link_workspaces;
     if options.run_build_scripts {
         match build::run(&mut loaded, options.profile.clone(), options) {
             Ok(outcome) => {
@@ -2245,7 +2249,16 @@ fn open_front_end_impl(
         query_options.no_cache = query_options.keep_in.is_none();
     }
     match carrot_query::Db::from_workspace(&loaded, overrides, query_options.clone()) {
-        Ok(db) => Ok(Opened { loaded, files: file_info, db, query_options, script_inputs, rust_libs, phases }),
+        Ok(db) => Ok(Opened {
+            loaded,
+            files: file_info,
+            db,
+            query_options,
+            script_inputs,
+            rust_libs,
+            link_workspaces,
+            phases,
+        }),
         Err(message) => {
             eprintln!("error: {message}");
             Err(ExitCode::from(1))
@@ -2256,7 +2269,16 @@ fn open_front_end_impl(
 impl Opened {
     /// Checks the program.
     fn check(self, options: &CompileOptions) -> Result<FrontEnd, ExitCode> {
-        let Opened { loaded, files: file_info, mut db, query_options: _, script_inputs, rust_libs, mut phases } = self;
+        let Opened {
+            loaded,
+            files: file_info,
+            mut db,
+            query_options: _,
+            script_inputs,
+            rust_libs,
+            link_workspaces,
+            mut phases,
+        } = self;
         // Nothing cancels a batch run, so the only failure here is a bug in the database itself.
         let analysis = match db.analyze() {
             Ok(analysis) => analysis,
@@ -2333,6 +2355,7 @@ impl Opened {
             diags: analysis.diagnostics,
             script_inputs,
             rust_libs,
+            link_workspaces,
             phases: phases.into_recorded(),
         })
     }
@@ -2425,6 +2448,7 @@ fn compile_bin_with_policy(
         diags,
         script_inputs,
         rust_libs,
+        link_workspaces: _link_workspaces,
         phases: front_phases,
     } = opened.check(options)?;
     if diags.has_errors() {

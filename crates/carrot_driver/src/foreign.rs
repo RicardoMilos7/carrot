@@ -55,6 +55,7 @@ pub(super) struct Prepared {
     pub diagnostic_note: Option<String>,
     pub inputs: Vec<PathBuf>,
     pub link_libs: Vec<String>,
+    pub link_workspaces: Vec<crate::TempDir>,
     pub browser: Option<PathBuf>,
 }
 
@@ -124,6 +125,7 @@ pub(super) struct Mode {
 pub(super) struct Outcome {
     pub inputs: Vec<String>,
     pub link_libs: Vec<String>,
+    pub link_workspaces: Vec<crate::TempDir>,
     pub aliases: usize,
     notes: Vec<(PathBuf, usize, String)>,
 }
@@ -132,6 +134,7 @@ impl Outcome {
     pub(super) fn extend(&mut self, other: Self) {
         push_unique(&mut self.inputs, other.inputs);
         push_unique(&mut self.link_libs, other.link_libs);
+        self.link_workspaces.extend(other.link_workspaces);
         self.aliases += other.aliases;
         self.notes.extend(other.notes);
     }
@@ -634,6 +637,7 @@ fn stage_project(
             prepared.inputs.iter().map(|path| carrot_query::package::source_path_text(path)),
         );
         push_unique(&mut outcome.link_libs, prepared.link_libs);
+        outcome.link_workspaces.extend(prepared.link_workspaces);
         outcome.aliases += 1;
         modules.push(module);
         lock.insert(key, Pin { config: config.clone(), artifacts: prepared.artifacts });
