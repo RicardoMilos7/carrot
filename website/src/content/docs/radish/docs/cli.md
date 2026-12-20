@@ -65,7 +65,7 @@ surrounding `carrot.toml` dependency graph is not loaded for that entry.
 For a conventional multi-file Carrot package with its own `main`, set
 `entry = "."` to build the package normally. Manual entry points own
 startup, so manifest window defaults do not rewrite them. A manual browser
-entry also needs the [Radish host lifecycle exports](../browser/#use-a-custom-host)
+entry also needs the [Radish host lifecycle exports](../browser/)
 if you want to use Radish's browser preview or bundle.
 See the [desktop guide](../desktop/#start-an-app) for a complete annotated counter.
 
@@ -250,7 +250,8 @@ build wherever the command accepts it.
 | `radish config` | Validate and print the resolved configuration for `--project PATH`. |
 | `radish check` | Type-check without publishing output; accepts `--project PATH`, `--target TARGET`, and `--release`. |
 | `radish build` | Compile and print the artifact path; accepts `--project PATH`, `--target TARGET`, and `--release`. |
-| `radish dev`, `radish serve` | Develop and rebuild after edits. Accept `--project PATH`, `--target TARGET`, `--release`, and `--port PORT`. `serve` is browser-only. |
+| `radish dev` | Develop and rebuild after edits. Accepts `--project PATH`, `--target TARGET`, and `--release`; `--port PORT` applies only to browser development. |
+| `radish serve` | Develop with the browser target. Accepts `--project PATH`, `--release`, and `--port PORT`. |
 | `radish bundle` | Build and package a release; accepts `--project PATH`, `--target TARGET`, `--format FORMAT`, `--maintainer CONTACT`, and repeatable `--depends RELATION`. |
 | `radish app SOURCE OUTPUT` | Build an individual annotated source without a project manifest. Accepts `--target native\|wasm32-browser`, `--release`, and `--check`. The output directory must already exist. |
 
