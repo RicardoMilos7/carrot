@@ -168,8 +168,10 @@ A release build is made reproducible rather than merely repeatable:
 - compiling `std` and the official packages twice gives the same files: nothing in them records a time, a path, or the
   installation (the packages' files have portable names, CL19), and the compiler they are for is named by its SHA-256;
 - `target/carrot_test_driver build_release --verify-reproducible` copies the tree to a second path, builds both copies into separate
-  target directories, and requires the two archives to have the same SHA-256. The release workflow's
-  `reproducible` job runs it on Linux for every release.
+  target directories, and requires the two archives to have the same SHA-256. In CI, the release workflow's
+  `reproducible` job avoids rebuilding twice serially on one runner by building once from a separate checkout path and
+  target directory in parallel with `build`, and the `release` job requires its SHA-256 (`repro.sha256`) to match the
+  `build` job's Linux x86-64 archive.
 
 The guarantee is **same pinned Rust, same LLVM, same system linker, same `Cargo.lock`, same target**. A different
 LLVM build or a different linker may still produce a different binary; the archive metadata is normalized on every

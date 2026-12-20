@@ -70,6 +70,9 @@ Official packages today:
   themes, display lists, and developer inspection helpers (issue #271; `spec/ui.md`).
 - [`unicode`](unicode/README.md) — grapheme boundaries, cluster-aware cursor navigation, width, and paragraph direction
   from pinned Unicode 15.1 data (issue #581; `spec/unicode.md`).
+- [`diff`](diff/README.md) — Myers, patience, and histogram diff over any `Eq` sequence, line/word/character diffs,
+  unified and inline (word-level) rendering with optional ANSI color, and unified patch parsing/application with fuzz
+  and offset (issue #585; `spec/diff.md`).
 - `websocket` — RFC 6455 WebSocket handshake and frame protocol on top of `http`, `crypto`, and tasks, with ping/pong
   and close handling (issue #263; `packages/websocket/README.md`).
 - `url` — WHATWG URL parsing and serializing: the full state machine with IDNA/punycode, IPv4/IPv6, and opaque

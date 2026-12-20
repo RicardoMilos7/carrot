@@ -1,0 +1,38 @@
+// Errors returned when parsing or applying unified patches (issue #585; spec/diff.md, DF7).
+
+/// An error raised while parsing or applying a unified diff patch.
+///
+/// ```carrot
+/// use diff.parse_patch
+///
+/// fn main() {
+///     match parse_patch("not a patch\n") {
+///         Result.Ok(_) => assert(false),
+///         Result.Err(e) => assert(format("{}", e).contains("no hunks")),
+///     }
+/// }
+/// ```
+error enum DiffError : Clone, Eq, Debug {
+    /// A malformed `---` or `+++` file header.
+    InvalidHeader { line: usize, reason: String } "invalid patch header at line {line}: {reason}",
+    /// A malformed `@@ -a,b +c,d @@` hunk header.
+    InvalidHunkHeader { line: usize, reason: String } "invalid hunk header at line {line}: {reason}",
+    /// A line inside a hunk that does not start with `' '`, `'-'`, `'+'`, or `\ No newline at end of file`.
+    InvalidPatchLine { line: usize, reason: String } "invalid patch line at line {line}: {reason}",
+    /// The lines inside a hunk did not match the counts declared in its header.
+    HunkCountMismatch {
+        line: usize,
+        expected_old: usize,
+        got_old: usize,
+        expected_new: usize,
+        got_new: usize,
+    } "hunk count mismatch at line {line}: expected -{expected_old} +{expected_new}, got -{got_old} +{got_new}",
+    /// Input patch text contained no hunks to apply.
+    NoHunks "patch contains no hunks",
+    /// A hunk could not be matched even with the allowed fuzz and offset.
+    HunkFailed {
+        hunk_index: usize,
+        old_start: usize,
+        reason: String,
+    } "hunk #{hunk_index} failed near line {old_start}: {reason}",
+}

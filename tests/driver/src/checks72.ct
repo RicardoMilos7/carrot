@@ -1,27 +1,22 @@
 use std.fs
 use std.process
-use std.process.{Command, Stdio}
-use std.rw.Write
-use std.thread
-use std.time.{Duration, sleep}
 
-// Driver checks, batch (issue #601): the embedded key-value store package.
+// Driver checks, batch (issue #1446): diff (the `diff` official package, issue #585).
 
 use harness.{
     Checker,
-    ProcOut,
-    checker_finish_dt,
+    checker_finish_counted,
     find_carrot,
     is_file,
-    kill_pid,
-    platform_name,
     read_text,
     repo_root,
     run_command,
     strip_cr,
     temp_dir,
+    text_lines,
     write_text,
 }
+use pkgcheck.executable_in
 
 fn carrot_or_exit72(root: str): String {
     let carrot = find_carrot(root)
@@ -32,298 +27,163 @@ fn carrot_or_exit72(root: str): String {
     carrot
 }
 
-fn exe_suffix72(): String {
-    if platform_name().as_str() == "windows" {
-        ".exe".to_string()
-    } else {
-        String.new()
+fn splitlines72(text: str): List<String> {
+    let clean = strip_cr(text)
+    let mut lines = text_lines(clean.as_str())
+    if !lines.is_empty() && lines[lines.len() - 1].len() == 0 {
+        let _ = lines.pop()
     }
+    lines
 }
 
-fn run_bin72(binary: str, args: &List<String>, cwd: str): ProcOut {
-    run_command(binary, args, cwd, &List<String>.new(), "", 1800)
-}
-
-struct KvWaiterOut {
-    code: Option<i32>,
-    stdout: String,
-    stderr: String,
-}
-
-/// `check_kv` (issue #601): the key-value package tests, the tests/kv fixtures, cross-process snapshot and writer
-/// isolation, and killing a writer at varied points while it commits many transactions.
-fn check_kv(_args: &List<String>): i32 {
+/// `check_diff` (issue #585; spec/diff.md): the package tests in debug and release, doc tests, the fixture
+/// vectors in `tests/diff/`, the implicit `use diff` official pin, and the conformance program in
+/// `tests/s3_diff/diff_conformance.ct`.
+fn check_diff(_args: &List<String>): i32 {
     let root = repo_root()
     let carrot = carrot_or_exit72(root.as_str())
-    let mut checker = Checker.new()
     let envs = List<String>.from([format("CARROT_PACKAGES={}/packages", root)])
-    let package_dir = format("{}/packages/kv", root)
+    let mut checker = Checker.new()
+
     for flags in [List<String>.new(), List<String>.from(["--release".to_string()])] {
         let label = if flags.is_empty() { "debug" } else { "release" }
-        let mut args = List<String>.from(["test".to_string(), package_dir.clone()])
+        let mut args = List<String>.from(["test".to_string(), format("{}/packages/diff", root)])
         for flag in flags.iter() {
             args.push(flag.clone())
         }
-        let res = run_command(carrot.as_str(), &args, root.as_str(), &envs, "", 1800)
+        let out = run_command(carrot.as_str(), &args, root.as_str(), &envs, "", 1800)
         checker.check(
-            res.code == Option.Some(0),
+            out.code == Option.Some(0),
             format(
-                "carrot test packages/kv ({}) failed:\n{}\n{}",
+                "carrot test packages/diff ({}) failed:\n{}\n{}",
                 label,
-                strip_cr(res.stdout.as_str()),
-                strip_cr(res.stderr.as_str()),
+                strip_cr(out.stdout.as_str()),
+                strip_cr(out.stderr.as_str()),
             ).as_str(),
         )
     }
+    let doc_args = List<String>.from(["test".to_string(), "--doc".to_string(), format("{}/packages/diff", root)])
+    let doc = run_command(carrot.as_str(), &doc_args, root.as_str(), &envs, "", 1800)
+    checker.check(
+        doc.code == Option.Some(0),
+        format(
+            "carrot test --doc packages/diff failed:\n{}\n{}",
+            strip_cr(doc.stdout.as_str()),
+            strip_cr(doc.stderr.as_str()),
+        ).as_str(),
+    )
 
     let work = temp_dir()
     let work_path = work.path().to_string()
-    let pkg = format("{}/kv_check", work_path)
+
+    // Fixture runner over tests/diff/ through implicit `use diff`, checking its official lockfile pin.
+    let fixture_dir = format("{}/tests/diff", root)
+    checker.check(is_file(format("{}/algo_cases.tsv", fixture_dir).as_str()), "tests/diff/algo_cases.tsv is missing")
+    checker.check(is_file(format("{}/patch_cases.tsv", fixture_dir).as_str()), "tests/diff/patch_cases.tsv is missing")
+    let app = format("{}/app", work_path)
+    let _ = fs.create_dir_all(format("{}/src", app).as_str())
     write_text(
-        format("{}/carrot.toml", pkg).as_str(),
-        "[package]\nname = \"kv_check\"\nversion = \"0.1.0\"\nedition = \"2027\"\n",
+        format("{}/carrot.toml", app).as_str(),
+        "[package]\nname = \"diff_fixture\"\nversion = \"0.1.0\"\nedition = \"2027\"\n",
     )
-    let program: str = embed("programs/kv_program.txt")
-    write_text(format("{}/src/main.ct", pkg).as_str(), program)
-    let binary = format("{}/kv_check_bin{}", work_path, exe_suffix72())
-    let build = run_command(
+    let program = read_text(format("{}/tests/driver/src/programs/diff.txt", root).as_str())
+    write_text(format("{}/src/main.ct", app).as_str(), program.as_str())
+    let built = run_command(
         carrot.as_str(),
-        &List<String>.from(["build".to_string(), pkg.clone(), "-o".to_string(), binary.clone()]),
-        root.as_str(),
+        &List<String>.from(["build".to_string(), ".".to_string()]),
+        app.as_str(),
         &envs,
         "",
         1800,
     )
+    let binary = executable_in(app.as_str(), "diff_fixture")
     checker.check(
-        build.code == Option.Some(0),
+        built.code == Option.Some(0) && is_file(binary.as_str()),
         format(
-            "the key-value fixture program failed to build:\n{}\n{}",
-            strip_cr(build.stdout.as_str()),
-            strip_cr(build.stderr.as_str()),
+            "building the diff fixture program failed:\n{}\n{}",
+            strip_cr(built.stdout.as_str()),
+            strip_cr(built.stderr.as_str()),
         ).as_str(),
     )
-    if build.code != Option.Some(0) {
-        return checker_finish_dt(&checker, "check_kv")
-    }
-    let lock_path = format("{}/carrot.lock", pkg)
-    let lock_text = if is_file(lock_path.as_str()) { read_text(lock_path.as_str()) } else { String.new() }
-    checker.check(
-        lock_text.contains("name = \"kv\"") && lock_text.contains("source = \"official\""),
-        format("carrot.lock does not pin `kv` as official:\n{}", lock_text).as_str(),
-    )
-
-    // Fixture-driven operations, ranges, and prefix scans (tests/kv/vectors.txt).
-    let fixture = format("{}/tests/kv/vectors.txt", root)
-    checker.check(is_file(fixture.as_str()), format("missing fixture {}", fixture).as_str())
-    let vector_db = format("{}/vectors.kv", work_path)
-    let vectors = run_bin72(
-        binary.as_str(),
-        &List<String>.from(["vectors".to_string(), fixture.clone(), vector_db.clone()]),
-        root.as_str(),
-    )
-    checker.check(
-        vectors.code == Option.Some(0) && strip_cr(vectors.stdout.as_str()).contains("ok vectors 7"),
-        format(
-            "vectors failed: {:?} {:?}",
-            strip_cr(vectors.stdout.as_str()),
-            strip_cr(vectors.stderr.as_str()),
-        ).as_str(),
-    )
-
-    // One writer and many readers across processes: a reader sees the old snapshot while a writer stages changes,
-    // and a second writer waits until the first commits.
-    let lock_db = format("{}/lock.kv", work_path)
-    let seed = run_bin72(
-        binary.as_str(),
-        &List<String>.from(["put".to_string(), lock_db.clone(), "before".to_string(), "one".to_string()]),
-        root.as_str(),
-    )
-    checker.check(
-        seed.code == Option.Some(0) && strip_cr(seed.stdout.as_str()).contains("ok put"),
-        format("seed put failed: {:?} {:?}", strip_cr(seed.stdout.as_str()), strip_cr(seed.stderr.as_str())).as_str(),
-    )
-    let mut holder_cmd = Command.new(binary.as_str())
-    holder_cmd.arg("hold")
-    holder_cmd.arg(lock_db.as_str())
-    holder_cmd.stdin(Stdio.Piped)
-    holder_cmd.stdout(Stdio.Piped)
-    holder_cmd.stderr(Stdio.Piped)
-    let mut holder = match holder_cmd.spawn() {
-        Result.Ok(child) => child,
-        Result.Err(e) => {
-            checker.problem(format("could not start the write holder: {}", e).as_str())
-            return checker_finish_dt(&checker, "check_kv")
+    if built.code == Option.Some(0) && is_file(binary.as_str()) {
+        let lock_path = format("{}/carrot.lock", app)
+        checker.check(is_file(lock_path.as_str()), "carrot.lock was not written")
+        if is_file(lock_path.as_str()) {
+            let lock_text = read_text(lock_path.as_str())
+            checker.check(lock_text.contains("name = \"diff\""), "carrot.lock missing `name = \"diff\"`")
+            checker.check(
+                lock_text.contains("source = \"official\""),
+                "carrot.lock missing `source = \"official\"`",
+            )
         }
-    }
-    let holder_pid = holder.id()
-    let holder_stdin = holder.stdin()
-    let holder_stderr = holder.stderr()
-    let holder_out = match holder.stdout() {
-        Option.Some(out) => out,
-        Option.None => {
-            checker.problem("the write holder has no stdout pipe")
-            kill_pid(holder_pid)
-            let _ = holder.wait()
-            return checker_finish_dt(&checker, "check_kv")
-        }
-    }
-    let mut first_line = String.new()
-    match holder_out.read_line() {
-        Result.Ok(Option.Some(line)) => { first_line = line }
-        _ => {}
-    }
-    checker.check(
-        first_line.as_str() == "locked",
-        format("the write holder did not report its lock: {:?}", first_line).as_str(),
-    )
-    let read_old = run_bin72(
-        binary.as_str(),
-        &List<String>.from(["read".to_string(), lock_db.clone(), "before".to_string()]),
-        root.as_str(),
-    )
-    checker.check(
-        read_old.code == Option.Some(0) && strip_cr(read_old.stdout.as_str()).trim().as_str() == "value one",
-        format("reader did not see the committed old snapshot: {:?}", strip_cr(read_old.stdout.as_str())).as_str(),
-    )
-    let read_staged = run_bin72(
-        binary.as_str(),
-        &List<String>.from(["read".to_string(), lock_db.clone(), "staged".to_string()]),
-        root.as_str(),
-    )
-    checker.check(
-        read_staged.code == Option.Some(0) && strip_cr(read_staged.stdout.as_str()).trim().as_str() == "value none",
-        format(
-            "reader saw an uncommitted change: {:?}",
-            strip_cr(read_staged.stdout.as_str()),
-        ).as_str(),
-    )
-    let mut waiter_cmd = Command.new(binary.as_str())
-    waiter_cmd.arg("put")
-    waiter_cmd.arg(lock_db.as_str())
-    waiter_cmd.arg("after")
-    waiter_cmd.arg("two")
-    waiter_cmd.stdout(Stdio.Piped)
-    waiter_cmd.stderr(Stdio.Piped)
-    let waiter_child = match waiter_cmd.spawn() {
-        Result.Ok(child) => child,
-        Result.Err(e) => {
-            checker.problem(format("could not start the second writer: {}", e).as_str())
-            kill_pid(holder_pid)
-            let _ = holder.wait()
-            return checker_finish_dt(&checker, "check_kv")
-        }
-    }
-    let mut waiter_handle = waiter_child
-    let mut handle = thread.spawn(|| {
-        match waiter_handle.wait_with_output() {
-            Result.Ok(out) => KvWaiterOut { code: out.status.code(), stdout: out.stdout, stderr: out.stderr },
-            Result.Err(e) => KvWaiterOut { code: Option.None, stdout: String.new(), stderr: format("{}", e) },
-        }
-    })
-    sleep(Duration.from_millis(400))
-    checker.check(
-        handle.join_timeout(Duration.from_millis(1)).is_none(),
-        "a second writer returned while the first writer held the lock",
-    )
-    match holder_stdin {
-        Option.Some(stream) => {
-            let _ = stream.write("\n")
-        }
-        Option.None => {}
-    }
-    let mut rest_line = String.new()
-    match holder_out.read_line() {
-        Result.Ok(Option.Some(line)) => { rest_line = line }
-        _ => {}
-    }
-    let holder_status = holder.wait()
-    let mut holder_err_text = String.new()
-    match holder_stderr {
-        Option.Some(stream) => match stream.read_to_string() {
-            Result.Ok(text) => { holder_err_text = text }
-            Result.Err(_) => {}
-        }
-        Option.None => {}
-    }
-    let holder_code = match holder_status {
-        Result.Ok(status) => status.code(),
-        Result.Err(_) => Option.None,
-    }
-    checker.check(
-        holder_code == Option.Some(0) && rest_line.as_str() == "ok hold",
-        format("the write holder failed: {:?} {:?}", rest_line, strip_cr(holder_err_text.as_str())).as_str(),
-    )
-    let waiter_out = handle.join()
-    checker.check(
-        waiter_out.code == Option.Some(0) && strip_cr(waiter_out.stdout.as_str()).contains("ok put"),
-        format(
-            "the second writer failed after the holder released the lock: {:?} {:?}",
-            strip_cr(waiter_out.stdout.as_str()),
-            strip_cr(waiter_out.stderr.as_str()),
-        ).as_str(),
-    )
-    for key in ["before", "staged", "after"] {
-        let expected = if key == "before" { "value one" } else if key == "staged" { "value yes" } else { "value two" }
-        let got = run_bin72(
+        let no_envs = List<String>.new()
+        let run = run_command(
             binary.as_str(),
-            &List<String>.from(["read".to_string(), lock_db.clone(), key.to_string()]),
+            &List<String>.from([fixture_dir.clone()]),
             root.as_str(),
+            &no_envs,
+            "",
+            1800,
         )
         checker.check(
-            got.code == Option.Some(0) && strip_cr(got.stdout.as_str()).trim().as_str() == expected,
+            run.code == Option.Some(0),
             format(
-                "after both writers committed, {} is {:?}, expected {:?}",
-                key,
-                strip_cr(got.stdout.as_str()),
-                expected,
+                "the diff fixture program failed:\n{}\n{}",
+                strip_cr(run.stdout.as_str()),
+                strip_cr(run.stderr.as_str()),
             ).as_str(),
         )
-    }
-
-    // Crash safety: kill a committing writer at varied points, then verify the file reopens to a complete
-    // transaction (the initial seed, or a whole committed generation with raw keys and typed table in agreement).
-    let crash_db = format("{}/crash.kv", work_path)
-    let init = run_bin72(
-        binary.as_str(),
-        &List<String>.from(["put".to_string(), crash_db.clone(), "seed".to_string(), "value".to_string()]),
-        root.as_str(),
-    )
-    checker.check(
-        init.code == Option.Some(0),
-        format("crash database initialization failed: {:?}", strip_cr(init.stderr.as_str())).as_str(),
-    )
-    for delay_ms in [12, 27, 55, 91, 140, 220, 340, 500] {
-        let mut stress_cmd = Command.new(binary.as_str())
-        stress_cmd.arg("stress")
-        stress_cmd.arg(crash_db.as_str())
-        stress_cmd.stdin(Stdio.Null)
-        stress_cmd.stdout(Stdio.Null)
-        stress_cmd.stderr(Stdio.Null)
-        let mut stress = match stress_cmd.spawn() {
-            Result.Ok(child) => child,
-            Result.Err(e) => {
-                checker.problem(format("could not start the stress writer: {}", e).as_str())
-                break
+        let mut saw_summary = false
+        for line in text_lines(run.stdout.as_str()).iter() {
+            if line.starts_with("cases=") {
+                saw_summary = true
+                checker.check(
+                    line.ends_with("failures=0"),
+                    format("diff fixture summary reports failures: {}", line).as_str(),
+                )
             }
         }
-        sleep(Duration.from_millis(delay_ms as u64))
-        kill_pid(stress.id())
-        let _ = stress.wait()
-        let verify = run_bin72(
-            binary.as_str(),
-            &List<String>.from(["verify".to_string(), crash_db.clone()]),
-            root.as_str(),
-        )
-        checker.check(
-            verify.code == Option.Some(0) && strip_cr(verify.stdout.as_str()).contains("ok verify"),
-            format(
-                "verify after killing the writer at {} ms failed: {:?} {:?}",
-                delay_ms,
-                strip_cr(verify.stdout.as_str()),
-                strip_cr(verify.stderr.as_str()),
-            ).as_str(),
-        )
+        checker.check(saw_summary, "the diff fixture program printed no cases= summary")
     }
 
-    checker_finish_dt(&checker, "check_kv")
+    // Standalone conformance program tests/s3_diff/diff_conformance.ct.
+    let conf_src = format("{}/tests/s3_diff/diff_conformance.ct", root)
+    checker.check(is_file(conf_src.as_str()), "tests/s3_diff/diff_conformance.ct is missing")
+    if is_file(conf_src.as_str()) {
+        let mut wanted = List<String>.new()
+        for line in splitlines72(read_text(conf_src.as_str()).as_str()).iter() {
+            if line.starts_with("//> ") {
+                wanted.push(line.get(4, line.len()).unwrap().to_string())
+            }
+        }
+        let conf_out = format("{}/diff_conformance", work_path)
+        let conf_built = run_command(
+            carrot.as_str(),
+            &List<String>.from(["build".to_string(), conf_src.clone(), "-o".to_string(), conf_out]),
+            root.as_str(),
+            &envs,
+            "",
+            1800,
+        )
+        let conf_bin = executable_in(work_path.as_str(), "diff_conformance")
+        checker.check(
+            conf_built.code == Option.Some(0) && is_file(conf_bin.as_str()),
+            format(
+                "tests/s3_diff/diff_conformance.ct did not build:\n{}\n{}",
+                strip_cr(conf_built.stdout.as_str()),
+                strip_cr(conf_built.stderr.as_str()),
+            ).as_str(),
+        )
+        if conf_built.code == Option.Some(0) && is_file(conf_bin.as_str()) {
+            let ran = run_command(conf_bin.as_str(), &List<String>.new(), root.as_str(), &envs, "", 180)
+            let got = splitlines72(ran.stdout.as_str())
+            checker.check(ran.code == Option.Some(0), "diff_conformance exited non-zero")
+            checker.check(
+                got == wanted,
+                format("diff_conformance mismatch: got {:?}, expected {:?}", got, wanted).as_str(),
+            )
+        }
+    }
+
+    checker_finish_counted(&checker, "diff")
 }

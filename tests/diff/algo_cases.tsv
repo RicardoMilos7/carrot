@@ -1,0 +1,36 @@
+# Sequence diff vectors: name\told\tnew\toptimal_edit_distance (issue #585; spec/diff.md)
+empty_empty			0
+empty_insert		abcdef	6
+delete_all	abcdef		6
+identical	carrot	carrot	0
+single_same	x	x	0
+single_diff	x	y	2
+prefix_only	abcdef	abcxyz	6
+suffix_only	xyzdef	abcdef	6
+myers_paper	ABCABBA	CBABAC	5
+shift_left	abcabca	bcabcab	2
+swap_blocks	aaabbb	bbbaaa	6
+alternating	abababab	babababa	2
+interleaved	axbycz	1a2b3c4	7
+repeated_chars	aaaaabaaaaa	aaaaacaaaaa	2
+no_unique_common	1123112399	1181123112399	3
+reordered_unique	PQRXYZ	XYZPQR	6
+unicode_latin	café résumé	cafe resume	6
+unicode_cjk	你好世界	你好胡萝卜世界	3
+unicode_emoji_bmp	αβγδεζηθ	αβΖδεηθι	4
+long_edit	the_quick_brown_fox_jumps_over_the_lazy_dog	a_quick_red_fox_leaps_over_two_lazy_cats	27
+rand_00	bdeccedd	bacdcbabde	10
+rand_01	igbjahigggehagdjhjjfihbfcjcgjdhbiifadfgc	igcagfdhhihihbjbjihhhcciddiafcefdfgfeefhfcj	43
+rand_02	abadbaca	ebced	9
+rand_03	addcedjbhdcjdcj	bfgafdjgci	17
+rand_04	babcaaebb	eceababebceabecaeeeacebebeeddbabeddeaea	30
+rand_05	efacjgbfjbffdgjdehig	fefdhddgghfhhjibfhedh	23
+rand_06	bcaccaecedbddaeedede	abececddaecd	14
+rand_07	iaaefag	icgehajghcgbejiebfjcjggcbbbjfddaadhheafa	35
+rand_08	babedeace	eacdbdddcadecd	13
+rand_09	ccighabebfdbeebficjf	faghiaigiihidhibaacchjgfigi	31
+rand_10	bcacbbbceebddbddebbcadbadeaedbebbececcdc	aebdebbbcdcab	31
+rand_11	egibcjbdceahecghahffijfdicibhgjbdef	djcefcjaeieigj	31
+rand_12	baeeecadeeaddcbaceedbccbcbcb	daaeecbcbdbabdccecebbeababcdcaacccda	30
+rand_13	bgajjahfcdjbbc	cbejha	14
+rand_14	ccbeeacdadbeaaddddeaaeabaeeaaccbdbcbadaddaaba	daacebecadcaee	39

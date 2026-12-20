@@ -1,0 +1,114 @@
+//@ run
+//> myers_dist=5
+//> patience_ok=true
+//> histogram_ok=true
+//> unified_roundtrip=true
+//> reverse_roundtrip=true
+//> inline_ok=true
+//> color_ok=true
+//> offset=4:3:0
+//> fuzz=1:0:1
+//> no_newline=true
+
+use diff.{
+    Algorithm,
+    ApplyOptions,
+    DiffOp,
+    InlineOptions,
+    UnifiedOptions,
+    apply_patch,
+    apply_patch_text,
+    apply_patch_with,
+    diff,
+    inline_diff,
+    inline_diff_with,
+    parse_patch,
+    unified_diff,
+    unified_diff_with,
+}
+
+fn edit_dist(ops: &List<DiffOp>): usize {
+    let mut d: usize = 0
+    for op in ops.iter() {
+        match op {
+            DiffOp.Equal { old_start: _, new_start: _, len: _ } => {}
+            DiffOp.Delete { old_start: _, len } => d = d + len,
+            DiffOp.Insert { new_start: _, len } => d = d + len,
+        }
+    }
+    d
+}
+
+fn rebuild(old: [char], new: [char], ops: &List<DiffOp>): String {
+    let mut out = String.new()
+    for op in ops.iter() {
+        match op {
+            DiffOp.Equal { old_start, new_start: _, len } => {
+                let mut i: usize = 0
+                while i < len {
+                    out.push(old[old_start + i])
+                    i = i + 1
+                }
+            }
+            DiffOp.Delete { old_start: _, len: _ } => {}
+            DiffOp.Insert { new_start, len } => {
+                let mut i: usize = 0
+                while i < len {
+                    out.push(new[new_start + i])
+                    i = i + 1
+                }
+            }
+        }
+    }
+    out
+}
+
+fn main() {
+    let a = "ABCABBA".to_char_list()
+    let b = "CBABAC".to_char_list()
+    let m = diff(a.as_slice(), b.as_slice(), Algorithm.Myers)
+    let p = diff(a.as_slice(), b.as_slice(), Algorithm.Patience)
+    let h = diff(a.as_slice(), b.as_slice(), Algorithm.Histogram)
+    println("myers_dist={}", edit_dist(&m))
+    println("patience_ok={}", rebuild(a.as_slice(), b.as_slice(), &p).as_str() == "CBABAC")
+    println("histogram_ok={}", rebuild(a.as_slice(), b.as_slice(), &h).as_str() == "CBABAC")
+
+    let old = "one\ntwo\nthree\nfour\n"
+    let new = "one\nTWO\nthree\nfour\nfive\n"
+    let u = unified_diff(old, new)
+    let patched = apply_patch_text(old, u.as_str()).unwrap()
+    println("unified_roundtrip={}", patched.as_str() == new)
+
+    let parsed = parse_patch(u.as_str()).unwrap()
+    let reverted = apply_patch_with(patched.as_str(), &parsed, &ApplyOptions.default().with_reverse(true)).unwrap()
+    println("reverse_roundtrip={}", reverted.text.as_str() == old)
+
+    let inl = inline_diff("hello old world\n", "hello new world\n")
+    println("inline_ok={}", inl.contains("[-old-]") && inl.contains("{{+new+}}"))
+
+    let esc = (27 as u32).to_char().unwrap()
+    let mut esc_s = String.new()
+    esc_s.push(esc)
+    let cu = unified_diff_with("a\n", "b\n", &UnifiedOptions.default().with_color(true))
+    let ci = inline_diff_with("a x\n", "a y\n", &InlineOptions.default().with_color(true))
+    println(
+        "color_ok={}",
+        cu.contains(format("{}[31m-a", esc_s).as_str()) && ci.contains(format("{}[1;32;7my", esc_s).as_str()),
+    )
+
+    let p_off = parse_patch("--- a\n+++ b\n@@ -1,3 +1,3 @@\n alpha\n-beta\n+BETA\n gamma\n").unwrap()
+    let r_off = apply_patch_with("p1\np2\np3\nalpha\nbeta\ngamma\n", &p_off, &ApplyOptions.default()).unwrap()
+    let h0 = &r_off.hunks[0]
+    println("offset={}:{}:{}", h0.line, h0.offset, h0.fuzz)
+
+    let p_fuzz = parse_patch("--- a\n+++ b\n@@ -1,3 +1,3 @@\n top\n-mid\n+MID\n bot\n").unwrap()
+    let r_fuzz = apply_patch_with("TOP\nmid\nBOT\n", &p_fuzz, &ApplyOptions.default()).unwrap()
+    let hf = &r_fuzz.hunks[0]
+    println("fuzz={}:{}:{}", hf.line, hf.offset, hf.fuzz)
+
+    let nn_old = "a\nb"
+    let nn_new = "a\nb\nc"
+    let nn_patch = unified_diff(nn_old, nn_new)
+    let nn_out = apply_patch(nn_old, &parse_patch(nn_patch.as_str()).unwrap()).unwrap()
+    println("no_newline={}", nn_patch.contains("\\ No newline at end of file") && nn_out.as_str() == nn_new)
+}
