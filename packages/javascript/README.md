@@ -188,8 +188,10 @@ preparation (`CARROT_NPM_NODE` overrides the executable).
 
 Generated calls cover simple exported functions and constants, primitives,
 labelled records, arrays, optional/null values, byte buffers, and promise
-results. Native calls are checked named JSON operations in a separate Node
-process; use a host adapter for a persistent process, callbacks, classes,
+results. Calls use finite JavaScript numbers, not exact 64-bit integer
+transport; use a string or byte buffer to preserve larger integers. Missing
+and null values both become Carrot None. Native calls are checked named JSON
+operations in a separate Node process; use a host adapter for a persistent process, callbacks, classes,
 and signatures that cannot be represented without semantic guessing. A
 non-browser alias provides `npm_entry_path()` to an explicit trusted host
 adapter, such as the

@@ -53,7 +53,12 @@ final class CarrotMavenAdapter {
         throw new IllegalArgumentException("expected list");
     }
 
-    private static void write(Object value, StringBuilder out) {
+    private static Map<?, ?> record(Object value, int fields) {
+        if (value instanceof Map<?, ?> result && result.size() == fields) return result;
+        throw new IllegalArgumentException("expected record argument");
+    }
+
+    private static void write(Object value, StringBuilder out) throws ReflectiveOperationException {
         if (out.length() > LIMIT) throw new IllegalArgumentException("response exceeds 1 MiB");
         if (value == null || value instanceof Boolean || value instanceof Byte || value instanceof Short
                 || value instanceof Integer || value instanceof Long) {
@@ -73,6 +78,19 @@ final class CarrotMavenAdapter {
                 if (out.length() > LIMIT) throw new IllegalArgumentException("response exceeds 1 MiB");
             }
             out.append('"');
+        } else if (value instanceof Enum<?> entry) {
+            write(entry.name(), out);
+        } else if (value instanceof Record record) {
+            out.append('{');
+            boolean first = true;
+            for (var field : record.getClass().getRecordComponents()) {
+                if (!first) out.append(',');
+                write(field.getName(), out);
+                out.append(':');
+                write(field.getAccessor().invoke(record), out);
+                first = false;
+            }
+            out.append('}');
         } else if (value.getClass().isArray()) {
             out.append('[');
             int length = Array.getLength(value);

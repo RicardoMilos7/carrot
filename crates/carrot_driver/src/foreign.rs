@@ -1111,6 +1111,24 @@ mod tests {
     }
 
     #[test]
+    fn editing_with_a_failed_ordinary_graph_keeps_both_locks_and_manifest_untouched() {
+        let (p, _) = project("");
+        let path = p.path.join("carrot.toml");
+        let before = fs::read(&path).unwrap();
+        let proposed = format!(
+            "{}\n[foreign.npm]\nkit = \"1\"\n[dependencies]\nmissing = {{path = \"no-such-package\"}}\n",
+            std::str::from_utf8(&before).unwrap()
+        );
+        let next = carrot_query::package::parse_manifest_text(&proposed, &path).unwrap();
+        let edit = Some(Edit { before: &before, after: proposed.as_bytes() });
+        let result = prepare_or_edit(&p.path, &next, LINUX, Mode { sync_native: true, ..MODE }, edit, mock);
+        assert!(result.err().unwrap().contains("no-such-package"));
+        assert_eq!(fs::read(path).unwrap(), before);
+        assert!(!p.path.join(LOCK).exists());
+        assert!(!p.path.join("carrot.lock").exists());
+    }
+
+    #[test]
     fn wasm_runtime_refusals_do_not_call_registry_providers() {
         let (p, manifest) = project("[foreign.npm]\nthing = \"^1\"");
         let error = prepare_with(&p.path, &manifest, "wasm32-wasi", MODE, |_, _| unreachable!()).err().unwrap();

@@ -30,7 +30,7 @@ def run(work, carrot, node, offline, lock):
         cache.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(offline, cache)
         shutil.copyfile(lock, host / "carrot.foreign.lock")
-    command([carrot, "fetch", ".", *(["--locked", "--offline"] if offline else [])], host, "npm dependency resolution")
+    command([carrot, "fetch", ".", *(["--offline"] if offline else [])], host, "npm dependency resolution")
     command([carrot, "build", ".", "--locked", "--offline", "-o", entry_runner], host, "Locked Carrot npm entry build")
     entry = subprocess.check_output([entry_runner], cwd=host, text=True, timeout=30).strip()
     smoke([node, host / "server.mjs", entry, REPO / "packages/javascript/src/carrot-client.mjs", runner,

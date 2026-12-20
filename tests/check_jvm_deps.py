@@ -37,6 +37,11 @@ package sample
 object Tools {
     fun reverse(value: String): String = value.reversed()
 }
+enum class Color { RED, GREEN }
+@JvmRecord
+data class Entry(val author: String, val id: Long)
+fun bump(input: Entry): Entry = input.copy(id = input.id + 1)
+fun nextColor(input: Color): Color = if (input == Color.RED) Color.GREEN else Color.RED
 fun doubleExact(n: Long): Long = n * 2
 suspend fun unsupportedCoroutine(): Int = 0
 """
@@ -52,6 +57,9 @@ fn main(): Result<()> {
     assert(sample.api_optional(exact)? == exact)
     assert(sample.double_exact(4503599627370497)? == 9007199254740994)
     assert(sample.tools_reverse("carrot")? == "torrac")
+    assert(sample.next_color(sample.JvmColor.RED)? == sample.JvmColor.GREEN)
+    let entry = sample.bump(sample.JvmEntry { author: String.from("Ari 🥕"), id: 9007199254740993 })?
+    assert(entry.author == "Ari 🥕" && entry.id == 9007199254740994)
     let bytes = sample.api_echo_bytes(List<u8>.from([0, 128, 255]))?
     assert(bytes.len() == 3 && bytes[0] == 0 && bytes[1] == 128 && bytes[2] == 255)
     sample.api_no_result()?
@@ -121,7 +129,7 @@ version = "0.1.0"
 edition = "2027"
 
 [foreign.maven]
-sample = { package = "sample:example", version = "1.0", repository = "mirror", classes = ["sample.Api", "sample.FixtureKt", "sample.Tools"], jdk = "21" }
+sample = { package = "sample:example", version = "1.0", repository = "mirror", classes = ["sample.Api", "sample.Color", "sample.Entry", "sample.FixtureKt", "sample.Tools"], jdk = "21" }
 '''
     manifest.write_text(initial)
     (source / "main.ct").write_text(MAIN, encoding="utf-8")
@@ -132,6 +140,10 @@ sample = { package = "sample:example", version = "1.0", repository = "mirror", c
     [(group_alias, rows)] = [(g["alias"], g["artifacts"]) for g in json.loads(lock_bytes)["groups"]]
     assert group_alias == "sample" and len(rows) == 2
     assert {row["package"].split("@")[-1] for row in rows} == {"jar", "pom"}
+    # The ordinary Carrot lock is independent of the foreign registry lock.
+    # Let the first source check create the ordinary lock for implicit runtime packages.
+    carrot("check", ".", "--offline")
+    assert lock_path.read_bytes() == lock_bytes
     carrot("check", ".", "--offline", "--locked")
     assert not (base / "initialized").exists()
     outputs = list((base / "target").rglob("maven-api.txt"))

@@ -44,14 +44,16 @@ without executing application code. The generator uses the pinned JDK's
 `javap`, not Java runtime reflection. Supported declarations are public
 static methods and final static fields (including Kotlin top-level functions)
 and public methods on Kotlin's JVM singleton `INSTANCE` layout. It supports
-primitive values, `String`, single-dimensional arrays, and nullable boxed
-primitive values. `byte[]` maps to `List<u8>`; JVM signed scalar `byte` maps
-to `i8`. Kotlin top-level methods omit the generated facade class prefix.
-Unbound declarations appear as stable notes in the generated module. Calls
-do not represent persistent objects: constructors, opaque handles and close
-semantics, arbitrary enums and records, general collections, suspend functions,
-Kotlin metadata nullability, and ambiguous overloads are not covered by this
-initial implementation. Use a small application-owned Kotlin facade for those
+primitive values, `String`, single-dimensional arrays, nullable boxed
+primitives, public enums, and flat public JVM records (including Kotlin
+`@JvmRecord` data classes). `byte[]` maps to `List<u8>`; JVM signed scalar
+`byte` maps to `i8`. Kotlin top-level methods omit the generated facade class
+prefix. Select both the API class and referenced enum/record classes in
+`classes` when you limit generation. Unbound declarations appear as stable
+notes. Calls do not represent persistent objects: constructors for arbitrary
+classes, opaque handles and close semantics, non-record Kotlin data classes,
+Java beans, general collections, suspend functions, Kotlin metadata
+nullability, and ambiguous overloads are not covered by this implementation. Use a small application-owned Kotlin facade for those
 APIs; the [Ktor example](../examples/foreign-social/ktor/README.md) shows Ktor
 hosting a Carrot export. This does not imply Kotlin's DSL can be generated.
 

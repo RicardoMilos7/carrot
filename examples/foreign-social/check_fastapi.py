@@ -28,6 +28,11 @@ def build(work, carrot, python, offline):
     artifact_suffix = ".exe" if os.name == "nt" else ""
     runner = work / ("carrot-exports" + artifact_suffix)
     probe = work / ("fastapi-probe" + artifact_suffix)
+    generated = fixture / "src/generated"
+    if generated.is_symlink() or not generated.parent.resolve().is_relative_to(work):
+        raise RuntimeError("Refusing to overwrite an external or symlinked generated directory.")
+    if generated.is_dir():
+        shutil.rmtree(generated)
 
     command([carrot, "interop", "--lang", "python", "--module", "api", "--source", "src/api.ct",
              "--out", "src/generated"], fixture, "Carrot export generation")

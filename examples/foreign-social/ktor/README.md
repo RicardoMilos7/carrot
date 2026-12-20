@@ -4,7 +4,7 @@ This uses Ktor CIO **3.3.3** on loopback. Ktor owns the HTTP loop, routing,
 and bounded in-memory feed. The verified Maven dependencies come from
 `carrot fetch`. Each create operation calls the same typed annotated Carrot
 domain function as the other hosts, using a generated Kotlin client.
-The Cocoa/JNI bridge is not involved, and Ktor's suspend routing DSL is not
+JNI is not involved, and Ktor's suspend routing DSL is not
 called through the generated Maven subset.
 
 Use an installed JDK **21**, Kotlin compiler **2.2.21**, a compiler built from

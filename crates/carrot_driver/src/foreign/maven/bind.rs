@@ -164,6 +164,8 @@ enum Ty {
     Double,
     String,
     Boxed(Box<Ty>),
+    Enum { jvm: String, carrot: String },
+    Record { jvm: String, carrot: String, fields: Vec<(String, Ty)> },
     Array(Box<Ty>),
 }
 
@@ -180,6 +182,7 @@ impl Ty {
             Self::Double => "f64",
             Self::String => "String",
             Self::Boxed(item) => return format!("Option<{}>", item.carrot()),
+            Self::Enum { carrot, .. } | Self::Record { carrot, .. } => return carrot.clone(),
             Self::Array(item) => {
                 return format!("List<{}>", if matches!(**item, Self::Byte) { "u8".into() } else { item.carrot() });
             }
@@ -211,6 +214,7 @@ impl Ty {
                 }
                 .into();
             }
+            Self::Enum { jvm, .. } | Self::Record { jvm, .. } => return jvm.clone(),
             Self::Array(item) => return format!("{}[]", item.java()),
         }
         .into()
@@ -230,6 +234,18 @@ impl Ty {
             Self::Boxed(item) => {
                 format!("({expression} == null ? null : {}.valueOf({}))", self.java(), item.argument(expression),)
             }
+            Self::Enum { jvm, .. } => format!("{jvm}.valueOf(string({expression}))"),
+            Self::Record { jvm, fields, .. } => {
+                let arguments = fields
+                    .iter()
+                    .map(|(name, ty)| ty.argument(&format!("record.get(\"{name}\")")))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "((java.util.function.Function<Object, {jvm}>) input -> {{ Map<?,?> record = record(input, {}); return new {jvm}({arguments}); }}).apply({expression})",
+                    fields.len()
+                )
+            }
             Self::Array(item) => {
                 let v = item.argument("list.get(i)");
                 let v = if matches!(**item, Self::Byte) { "(byte) integral(list.get(i), 0, 255)" } else { &v };
@@ -244,7 +260,12 @@ impl Ty {
     }
 }
 
-fn descriptor(text: &mut &str, allow_unit: bool) -> Option<Ty> {
+fn descriptor(
+    text: &mut &str,
+    allow_unit: bool,
+    enums: &BTreeMap<String, JvmEnum>,
+    records: &BTreeMap<String, JvmRecord>,
+) -> Option<Ty> {
     let (ch, rest) = text.split_at_checked(1)?;
     *text = rest;
     Some(match ch {
@@ -256,7 +277,7 @@ fn descriptor(text: &mut &str, allow_unit: bool) -> Option<Ty> {
         "J" => Ty::Long,
         "F" => Ty::Float,
         "D" => Ty::Double,
-        "[" if !rest.starts_with('[') => Ty::Array(Box::new(descriptor(text, false)?)),
+        "[" if !rest.starts_with('[') => Ty::Array(Box::new(descriptor(text, false, enums, records)?)),
         "L" => {
             let (class, tail) = rest.split_once(';')?;
             *text = tail;
@@ -269,7 +290,14 @@ fn descriptor(text: &mut &str, allow_unit: bool) -> Option<Ty> {
                 "java/lang/Long" => Ty::Long,
                 "java/lang/Float" => Ty::Float,
                 "java/lang/Double" => Ty::Double,
-                _ => return None,
+                _ => {
+                    let jvm = class.replace('/', ".");
+                    if let Some(shape) = enums.get(&jvm) {
+                        return Some(Ty::Enum { jvm, carrot: shape.name.clone() });
+                    }
+                    let shape = records.get(&jvm)?;
+                    return Some(Ty::Record { jvm, carrot: shape.name.clone(), fields: shape.fields.clone() });
+                }
             };
             Ty::Boxed(Box::new(boxed))
         }
@@ -288,7 +316,144 @@ struct Member {
     singleton: bool,
 }
 
-fn parse_members(text: &str) -> Result<(Vec<Member>, Vec<String>), String> {
+#[derive(Default)]
+struct JvmEnum {
+    name: String,
+    variants: Vec<String>,
+}
+
+fn class_name(line: &str) -> Option<&str> {
+    let mut tokens = line.split_ascii_whitespace();
+    while let Some(word) = tokens.next() {
+        if matches!(word, "class" | "interface" | "enum") {
+            return tokens.next()?.split('<').next().filter(|name| safe_class(name));
+        }
+    }
+    None
+}
+
+fn public_enums(text: &str) -> BTreeMap<String, JvmEnum> {
+    let mut enums = BTreeMap::<String, JvmEnum>::new();
+    let mut owner = "";
+    let mut candidate = None;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with("public ") {
+            if let Some(name) = class_name(line) {
+                owner = if line.contains(&format!("extends java.lang.Enum<{name}>")) { name } else { "" };
+            }
+            candidate = line
+                .strip_prefix("public static final ")
+                .and_then(|line| line.strip_suffix(';'))
+                .and_then(|fields| fields.split_once(' '))
+                .filter(|(ty, variant)| *ty == owner && !variant.contains('.') && safe_class(variant))
+                .map(|(_, variant)| variant);
+        }
+        if line.starts_with("flags: ")
+            && line.split_ascii_whitespace().any(|flag| flag.trim_end_matches(',') == "ACC_ENUM")
+            && let Some(variant) = candidate.take()
+        {
+            enums.entry(owner.to_string()).or_default().variants.push(variant.to_string());
+        }
+    }
+    let mut names = BTreeSet::new();
+    for (index, (owner, shape)) in enums.iter_mut().enumerate() {
+        let stem = owner.rsplit('.').next().unwrap();
+        let mut name = format!("Jvm{stem}");
+        let mut salt = 0;
+        while !names.insert(name.clone()) {
+            name = format!("Jvm{index}_{salt}_{stem}");
+            salt += 1;
+        }
+        shape.name = name;
+    }
+    // A caller must be able to represent every actual constant. Do not silently drop one.
+    enums.retain(|_, shape| {
+        shape.variants.iter().all(|variant| carrot_syntax::token::TokenKind::keyword(variant).is_none())
+    });
+    enums
+}
+
+#[derive(Default)]
+struct JvmRecord {
+    name: String,
+    fields: Vec<(String, Ty)>,
+}
+
+fn public_records(text: &str, enums: &BTreeMap<String, JvmEnum>) -> BTreeMap<String, JvmRecord> {
+    let mut records = BTreeMap::<String, JvmRecord>::new();
+    let mut owner = "";
+    let mut active = false;
+    let mut field = None;
+    let mut invalid = BTreeSet::new();
+    let empty = BTreeMap::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if line.starts_with("public ")
+            && let Some(name) = class_name(line)
+        {
+            owner = if line.contains("extends java.lang.Record") { name } else { "" };
+            active = false;
+            field = None;
+        }
+        if owner.is_empty() {
+            continue;
+        }
+        if line == "Record:" {
+            active = true;
+            records.insert(owner.to_string(), JvmRecord::default());
+        } else if active && !line.is_empty() && !line.starts_with(' ') {
+            active = false;
+        }
+        if !active {
+            continue;
+        }
+        if let Some(mut kind) = trimmed.strip_prefix("descriptor: ")
+            && let Some(name) = field.take()
+        {
+            if let Some(ty) = descriptor(&mut kind, false, enums, &empty)
+                && kind.is_empty()
+            {
+                records.get_mut(owner).unwrap().fields.push((name, ty));
+            } else {
+                invalid.insert(owner);
+            }
+        } else if line.starts_with("  ")
+            && !line.starts_with("   ")
+            && let Some(field_text) = trimmed.strip_suffix(';')
+        {
+            if let Some(name) = field_text.split_ascii_whitespace().last()
+                && safe_class(name)
+                && !name.contains('.')
+                && carrot_syntax::token::TokenKind::keyword(name).is_none()
+            {
+                field = Some(name.to_string());
+            } else {
+                invalid.insert(owner);
+            }
+        }
+    }
+    let mut names: BTreeSet<_> = enums.values().map(|shape| shape.name.clone()).collect();
+    records.retain(|owner, shape| {
+        !invalid.contains(owner.as_str()) && !shape.fields.is_empty() && shape.fields.len() <= 24
+    });
+    for (index, (owner, shape)) in records.iter_mut().enumerate() {
+        let stem = owner.rsplit('.').next().unwrap();
+        let mut name = format!("Jvm{stem}");
+        let mut salt = 0;
+        while !names.insert(name.clone()) {
+            name = format!("JvmRecord{index}_{salt}_{stem}");
+            salt += 1;
+        }
+        shape.name = name;
+    }
+    records
+}
+
+fn parse_members(
+    text: &str,
+    enums: &BTreeMap<String, JvmEnum>,
+    records: &BTreeMap<String, JvmRecord>,
+) -> Result<(Vec<Member>, Vec<String>), String> {
     let mut result = Vec::new();
     let mut notes = Vec::new();
     // Kotlin's standard JVM object layout exposes the shared object through a public static
@@ -305,13 +470,7 @@ fn parse_members(text: &str) -> Result<(Vec<Member>, Vec<String>), String> {
     let mut declaration = "";
     for line in text.lines().map(str::trim) {
         if line.ends_with('{') && line.starts_with("public ") {
-            let tokens: Vec<_> = line.split_ascii_whitespace().collect();
-            class = tokens
-                .windows(2)
-                .find_map(|pair| {
-                    matches!(pair[0], "class" | "interface" | "enum").then_some(pair[1].split('<').next().unwrap_or(""))
-                })
-                .unwrap_or("");
+            class = class_name(line).unwrap_or("");
             continue;
         }
         if let Some(mut kind) = line.strip_prefix("descriptor: ").filter(|_| !declaration.is_empty()) {
@@ -342,13 +501,13 @@ fn parse_members(text: &str) -> Result<(Vec<Member>, Vec<String>), String> {
                 if let Some(args_start) = kind.strip_prefix('(') {
                     kind = args_start;
                     while !kind.starts_with(')') {
-                        args.push(descriptor(&mut kind, false)?);
+                        args.push(descriptor(&mut kind, false, enums, records)?);
                     }
                     kind = kind.strip_prefix(')')?;
                 } else if !signature.split_ascii_whitespace().any(|w| w == "final") {
                     return None;
                 }
-                let return_ty = descriptor(&mut kind, !field)?;
+                let return_ty = descriptor(&mut kind, !field, enums, records)?;
                 if !kind.is_empty() || args.len() > 24 {
                     return None;
                 }
@@ -593,7 +752,31 @@ pub(super) fn generate(
         args.extend(classes.into_iter().map(std::ffi::OsString::from));
         run(&tools.javap, args)?
     };
-    let (members, notes) = parse_members(&dump)?;
+    let data_types = dump
+        .lines()
+        .filter(|line| {
+            line.starts_with("public ")
+                && (line.contains("extends java.lang.Enum<") || line.contains("extends java.lang.Record"))
+        })
+        .filter_map(class_name)
+        .collect::<BTreeSet<_>>();
+    let verbose = if data_types.is_empty() {
+        String::new()
+    } else {
+        let mut args = vec![
+            "-v".into(),
+            "-public".into(),
+            "--multi-release".into(),
+            "21".into(),
+            "-classpath".into(),
+            class_path(jars)?,
+        ];
+        args.extend(data_types.into_iter().map(std::ffi::OsString::from));
+        run(&tools.javap, args)?
+    };
+    let enums = public_enums(&verbose);
+    let records = public_records(&verbose, &enums);
+    let (members, notes) = parse_members(&dump, &enums, &records)?;
     let api = cx.cache.join("maven-api.txt");
     atomic_write(&api, dump.as_bytes())?;
     let adapter = cx.cache.join("maven-adapter.jar");
@@ -612,6 +795,22 @@ pub(super) fn generate(
              }\n\n\
              priv struct JvmFault : Deserialize { type_name: String, description: String }\n\n",
         );
+    }
+    for (jvm, shape) in &enums {
+        writeln!(source, "/// JVM enum \x60{jvm}\x60.").unwrap();
+        writeln!(source, "enum {} : Eq, Debug, Copy, Serialize, Deserialize {{", shape.name).unwrap();
+        for variant in &shape.variants {
+            writeln!(source, "    {variant},").unwrap();
+        }
+        source.push_str("}\n\n");
+    }
+    for (jvm, shape) in &records {
+        writeln!(source, "/// JVM record \x60{jvm}\x60.").unwrap();
+        writeln!(source, "struct {} : Serialize, Deserialize {{", shape.name).unwrap();
+        for (field, kind) in &shape.fields {
+            writeln!(source, "    {field}: {},", kind.carrot()).unwrap();
+        }
+        source.push_str("}\n\n");
     }
     let mut dispatch = Vec::new();
     let mut published = BTreeSet::new();

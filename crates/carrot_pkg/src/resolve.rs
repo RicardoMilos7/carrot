@@ -1076,6 +1076,24 @@ mod tests {
         assert_eq!(sync(&app, false).unwrap(), Synced::Wrote);
         assert_eq!(sync(&app, true).unwrap(), Synced::UpToDate);
 
+        // A foreign manifest pins the adapter graph even if its binding cache doesn't yet exist. Its potential
+        // graph includes adapters for both native and browser targets, not just for the host of this command.
+        for name in ["browser", "javascript", "python"] {
+            s.package(&format!("official/{name}"), &format!("[package]\nname = \"{name}\"\n"));
+        }
+        let foreign = s.package("foreign", "[package]\nname = \"foreign_app\"\n");
+        let text = "[package]\nname = \"foreign_app\"\n[foreign.npm]\nkit = \"1\"\n[foreign.pypi]\nwidgets = \"1\"\n";
+        let native_lock = foreign.join("carrot.lock");
+        let proposed = plan_sync(&foreign, Some(text), Mode { offline: true, ..Mode::default() }).unwrap();
+        assert!(!native_lock.exists(), "planning an edit must not write a lockfile");
+        fs::write(foreign.join("carrot.toml"), text).unwrap();
+        assert_eq!(proposed.publish().unwrap(), Synced::Wrote);
+        let lock = lockfile::read(&foreign).unwrap().unwrap();
+        assert_eq!(lock.package("foreign_app").unwrap().dependencies, ["browser", "javascript", "json", "python"]);
+        assert!(lock.package("text").unwrap().official, "transitive official imports are pinned");
+        assert_eq!(sync(&foreign, true).unwrap(), Synced::UpToDate);
+        assert!(plan_sync(&foreign, Some(text.replace("widgets", "other").as_str()), Mode::default()).is_ok());
+
         // An official package is not declared in the manifest.
         fs::write(app.join("carrot.toml"), "[package]\nname = \"app\"\n[dependencies]\nyaml = true\n").unwrap();
         let error = resolve(&app, None, None, false).unwrap_err();

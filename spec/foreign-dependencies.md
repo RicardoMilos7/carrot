@@ -3,7 +3,8 @@
 A Carrot package can declare libraries published to npm, PyPI, crates.io, or a Maven repository. The compiler
 prepares a generated Carrot module for each declaration, using the existing foreign-runtime bridges. These declarations
 are not Carrot package dependencies: they do not behave like `[dependencies]`, and the ordinary Carrot lock and
-feature selection remain independent.
+feature selection remain independent. The ordinary lock records bundled Carrot runtime adapters and their
+transitive packages for all supported targets, regardless of which generated bindings exist on this machine.
 
 ## FD1. Declaration and target
 
@@ -56,7 +57,8 @@ a different graph or artifact checksum is an error even without `--locked`. Chan
 the old pin. Different targets have independent pins. Resolving a new target does not invalidate an unchanged target
 when its declaration and pin are unchanged.
 
-`--locked` requires existing matching pins and never rewrites the foreign lockfile. `--offline` uses compatible sources
+`--locked` requires existing matching pins and never rewrites either lockfile. A normal fetch writes or updates
+the separate ordinary `carrot.lock` if its potential Carrot package graph requires it. `--offline` uses compatible sources
 already in the local cache or configured local mirrors; cache misses are errors, never opportunities to fetch remotely.
 The cache is under `target/carrot/foreign/v1/` in each declaring project, independent of the object output directory.
 Its generated artifacts are not package sources and are not shipped in `carrot package`. A package's foreign lockfile
@@ -88,7 +90,7 @@ The foreign edit form is `carrot add <alias> --foreign <registry> --version <req
 and `--manifest-path <path>`. For registry crates, `--features` and `--no-default-features` are conveniences.
 `carrot remove <alias> --foreign <registry>` removes the declaration and its pins. Edits preserve surrounding
 comments and line endings, validate the proposed manifest in memory, and write neither manifest nor lock when
-validation, resolution, or artifact integrity checking fails. Cache verification and staging are permitted before an
+validation, foreign or ordinary package resolution, or artifact integrity checking fails. Cache verification and staging are permitted before an
 edit succeeds.
 
 ## FD4. Generation and editor behavior
