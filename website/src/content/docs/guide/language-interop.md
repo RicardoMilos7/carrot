@@ -87,6 +87,33 @@ above. Keep the native adapters when you need in-process calls. See
 [the annotation reference](https://github.com/RicardoMilos7/carrot/blob/main/docs/annotated-interop.md)
 for the full contract and limits.
 
+## Serve a Carrot-backed feed over HTTP
+
+The [social-feed examples](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-social)
+put routing and JSON parsing in the HTTP framework and keep the post rules in
+one annotated Carrot module. The app binds to loopback, keeps at most 128 posts
+in memory, and rejects an empty or overlong UTF-8 body. It's a small local demo,
+not a hosted service with authentication or a database.
+
+Run the ASP.NET Core example with a local .NET 8 SDK and a built Carrot:
+
+```sh
+python3 examples/foreign-social/check.py csharp --carrot ./target/ci/carrot
+```
+
+The check generates the C# client, builds the Carrot runner and HTTP host,
+then sends real requests to `GET /posts` and `POST /posts`. The Swift variant
+uses Hummingbird and the same Carrot module; pass `swift` instead of `csharp`
+with a compatible Swift toolchain. These two examples call **into Carrot**
+through generated clients: they do not add a NuGet or SwiftPM registry to the
+Carrot package manager.
+
+On the Linux x86-64 test machine, the ASP.NET Core example took **12.10 s**
+to build the first Carrot runner and **3.24 s** to build the .NET host; a
+same-directory repeat took **0.03 s** and **2.98 s**, respectively. These
+are observed wall times, not framework throughput comparisons. The
+script reports binding generation, dependency resolution, and builds separately.
+
 ## Know which side owns the boundary
 
 A process-backed adapter starts trusted code with normal user permissions;
