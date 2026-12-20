@@ -102,6 +102,8 @@ website checker (`no-run`); launching it requires a desktop.
 | `RenderMode.Gpu` | Tests and deployments that require GPU | A missing provider or failure is reported rather than silently falling back. |
 | `RenderMode.Software` | Deterministic output or diagnosing a rendering difference | No GPU provider is loaded for drawing. The window still needs a desktop session. |
 
+### Configure startup without a custom event loop
+
 The default is automatic. For an explicit renderer, size or palette, pass a
 desktop provider to the annotation. It returns `RunOptions` before Radish
 creates the window, without a handwritten entry point:
