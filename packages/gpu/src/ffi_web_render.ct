@@ -1,6 +1,6 @@
 // Browser implementation of the private graphics bridge. The host owns the
 // WebGPU objects; never serialize a Carrot struct's in-memory representation.
-priv use ffi_web.{web_call, web_fail, web_handle, web_id, web_status}
+priv use ffi_web.{web_call, web_fail, web_handle, web_id, web_status, web_status_data}
 
 priv struct WebRenderOptions : C, Copy {
     color: u32,
@@ -88,7 +88,12 @@ priv unsafe fn web_texture(
 }
 
 priv unsafe fn cgp_texture_config(
-    device: CPtr<CVoid>, width: u32, height: u32, format: u32, usage: u32, alpha: u32,
+    device: CPtr<CVoid>,
+    width: u32,
+    height: u32,
+    format: u32,
+    usage: u32,
+    alpha: u32,
 ): CPtr<CVoid> {
     web_texture(device, width, height, format, usage, alpha, 1, 1)
 }
@@ -97,7 +102,9 @@ priv unsafe fn cgp_texture_mips(device: CPtr<CVoid>, width: u32, height: u32, le
     web_texture(device, width, height, 0, 7, alpha, levels, 1)
 }
 
-priv unsafe fn cgp_multisampled_color(device: CPtr<CVoid>, width: u32, height: u32, format: u32, alpha: u32): CPtr<CVoid> {
+priv unsafe fn cgp_multisampled_color(device: CPtr<CVoid>, width: u32, height: u32, format: u32, alpha: u32): CPtr<
+    CVoid,
+> {
     web_texture(device, width, height, format, 16, alpha, 1, 4)
 }
 
@@ -110,7 +117,11 @@ priv unsafe fn cgp_sampler(device: CPtr<CVoid>, linear: i32): CPtr<CVoid> {
 }
 
 priv unsafe fn cgp_sampler_config(
-    device: CPtr<CVoid>, options: CPtr<u32>, count: usize, lod_min: f32, lod_max: f32,
+    device: CPtr<CVoid>,
+    options: CPtr<u32>,
+    count: usize,
+    lod_min: f32,
+    lod_max: f32,
 ): CPtr<CVoid> {
     if options.is_null() || count != 8 || !lod_min.is_finite() || !lod_max.is_finite() {
         web_fail("invalid sampler configuration")
@@ -118,20 +129,32 @@ priv unsafe fn cgp_sampler_config(
     }
     let header = format(
         "{{\"op\":\"sampler\",\"device\":{},\"addressU\":{},\"addressV\":{},\"addressW\":{},\"min\":{},\"mag\":{},\"mip\":{},\"anisotropy\":{},\"compare\":{},\"lodMin\":{lod_min},\"lodMax\":{lod_max}}}",
-        web_id(device), *options, *(options + 1), *(options + 2), *(options + 3),
-        *(options + 4), *(options + 5), *(options + 6), *(options + 7),
+        web_id(device),
+        *options,
+        *(options + 1),
+        *(options + 2),
+        *(options + 3),
+        *(options + 4),
+        *(options + 5),
+        *(options + 6),
+        *(options + 7),
     )
     web_handle(header.as_str())
 }
 
 priv unsafe fn cgp_upload_mip(
-    device: CPtr<CVoid>, texture: CPtr<CVoid>, level: u32, bytes: CPtr<u8>, count: usize,
+    device: CPtr<CVoid>,
+    texture: CPtr<CVoid>,
+    level: u32,
+    bytes: CPtr<u8>,
+    count: usize,
 ): i32 {
     let header = format(
         "{{\"op\":\"write_texture\",\"device\":{},\"texture\":{},\"level\":{level}}}",
-        web_id(device), web_id(texture),
+        web_id(device),
+        web_id(texture),
     )
-    web_status(header.as_str(), __slice_raw(bytes, count))
+    web_status_data(header.as_str(), __slice_raw(bytes, count))
 }
 
 priv unsafe fn cgp_upload(device: CPtr<CVoid>, texture: CPtr<CVoid>, bytes: CPtr<u8>, count: usize): i32 {
@@ -139,25 +162,39 @@ priv unsafe fn cgp_upload(device: CPtr<CVoid>, texture: CPtr<CVoid>, bytes: CPtr
 }
 
 priv unsafe fn cgp_upload_region(
-    device: CPtr<CVoid>, texture: CPtr<CVoid>, x: u32, y: u32, width: u32, height: u32,
-    bytes: CPtr<u8>, count: usize, stride: u32,
+    device: CPtr<CVoid>,
+    texture: CPtr<CVoid>,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    bytes: CPtr<u8>,
+    count: usize,
+    stride: u32,
 ): i32 {
     let row = if stride == 0 { width as u64 * 4 } else { stride as u64 }
     let header = format(
         "{{\"op\":\"write_texture\",\"device\":{},\"texture\":{},\"x\":{x},\"y\":{y},\"width\":{width},\"height\":{height},\"bytesPerRow\":{row}}}",
-        web_id(device), web_id(texture),
+        web_id(device),
+        web_id(texture),
     )
-    web_status(header.as_str(), __slice_raw(bytes, count))
+    web_status_data(header.as_str(), __slice_raw(bytes, count))
 }
 
 priv unsafe fn cgp_copy_pixels(
-    encoder: CPtr<CVoid>, texture: CPtr<CVoid>, buffer: CPtr<CVoid>, offset: u64, upload: i32,
+    encoder: CPtr<CVoid>,
+    texture: CPtr<CVoid>,
+    buffer: CPtr<CVoid>,
+    offset: u64,
+    upload: i32,
 ): i32 {
     let op = if upload != 0 { "copy_buffer_to_texture" } else { "copy_texture_to_buffer" }
     web_status(
         format(
             "{{\"op\":\"{op}\",\"encoder\":{},\"texture\":{},\"buffer\":{},\"offset\":{offset}}}",
-            web_id(encoder), web_id(texture), web_id(buffer),
+            web_id(encoder),
+            web_id(texture),
+            web_id(buffer),
         ).as_str(),
     )
 }
@@ -166,7 +203,9 @@ priv unsafe fn cgp_copy_texture(encoder: CPtr<CVoid>, src: CPtr<CVoid>, dst: CPt
     web_status(
         format(
             "{{\"op\":\"copy_texture\",\"encoder\":{},\"source\":{},\"destination\":{}}}",
-            web_id(encoder), web_id(src), web_id(dst),
+            web_id(encoder),
+            web_id(src),
+            web_id(dst),
         ).as_str(),
     )
 }
@@ -194,21 +233,32 @@ priv unsafe fn web_streams(
             *(streams + i)
         }
         let length = stream.count as usize
-        if stream.reserved != 0 || stream.step > 1 || stream.first as usize != consumed || length == 0
+        if stream.reserved != 0
+            || stream.step > 1
+            || stream.first as usize != consumed
+            || length == 0
             || length > count - consumed {
             web_fail("invalid vertex stream range")
             return false
         }
-        if i != 0 { out.push_str(",") }
-        out.push_str(format("{{\"stride\":{},\"perInstance\":{},\"attributes\":[", stream.stride, stream.step != 0).as_str())
+        if i != 0 {
+            out.push_str(",")
+        }
+        out.push_str(
+            format("{{\"stride\":{},\"perInstance\":{},\"attributes\":[", stream.stride, stream.step != 0).as_str(),
+        )
         let end = consumed + length
         while consumed < end {
-            if consumed != stream.first as usize { out.push_str(",") }
+            if consumed != stream.first as usize {
+                out.push_str(",")
+            }
             let a = *(attributes + consumed)
-            out.push_str(format("{{\"location\":{},\"format\":{},\"offset\":{}}}", a.location, a.format, a.offset).as_str())
+            out.push_str(
+                format("{{\"location\":{},\"format\":{},\"offset\":{}}}", a.location, a.format, a.offset).as_str(),
+            )
             consumed += 1
         }
-        out.push_str("]}")
+        out.push_str("]}}")
         i += 1
     }
     out.push_str("]")
@@ -238,8 +288,14 @@ priv unsafe fn web_render_pipeline(
     bias: i32,
     slope: f32,
 ): CPtr<CVoid> {
-    if options.is_null() || vertex.is_null() || vertex_len == 0 || vertex_len > 4096 || fragment_len > 4096
-        || (fragment_len > 0 && fragment.is_null()) || !slope.is_finite() || alpha_to_coverage > 1 {
+    if options.is_null()
+        || vertex.is_null()
+        || vertex_len == 0
+        || vertex_len > 4096
+        || fragment_len > 4096
+        || (fragment_len > 0 && fragment.is_null())
+        || !slope.is_finite()
+        || alpha_to_coverage > 1 {
         web_fail("invalid browser render pipeline descriptor")
         return CPtr.null()
     }
@@ -247,8 +303,19 @@ priv unsafe fn web_render_pipeline(
     let vert = web_quote(__slice_raw(vertex, vertex_len))
     let mut header = format(
         "{{\"op\":\"render_pipeline\",\"device\":{},\"shader\":{},\"vertex\":{},\"format\":{},\"depth\":{},\"depthWrite\":{},\"compare\":{},\"stencil\":{},\"blend\":{},\"topology\":{},\"cull\":{},\"stripIndex\":{},\"sampleCount\":{samples},\"alphaToCoverage\":{},\"depthBias\":{bias},\"depthBiasSlopeScale\":{slope}",
-        web_id(device), web_id(shader), vert, o.color, o.depth, o.write != 0, o.compare, o.stencil,
-        o.blend, o.topology, o.cull, o.strip, alpha_to_coverage != 0,
+        web_id(device),
+        web_id(shader),
+        vert,
+        o.color,
+        o.depth,
+        o.write != 0,
+        o.compare,
+        o.stencil,
+        o.blend,
+        o.topology,
+        o.cull,
+        o.strip,
+        alpha_to_coverage != 0,
     )
     if !layout.is_null() {
         header.push_str(format(",\"layout\":{}", web_id(layout)).as_str())
@@ -264,14 +331,28 @@ priv unsafe fn web_render_pipeline(
         header.push_str(
             format(
                 ",\"color\":{{\"mask\":{},\"enabled\":{},\"rgb\":[{},{},{}],\"alpha\":[{},{},{}]}}",
-                c.mask, c.enabled != 0, c.rgb.src, c.rgb.dst, c.rgb.op, c.alpha.src, c.alpha.dst, c.alpha.op,
+                c.mask,
+                c.enabled != 0,
+                c.rgb.src,
+                c.rgb.dst,
+                c.rgb.op,
+                c.alpha.src,
+                c.alpha.dst,
+                c.alpha.op,
             ).as_str(),
         )
     }
-    if !web_streams(&mut header, o, attributes as CPtr<WebVertexAttribute>, count, streams as CPtr<WebVertexStream>, slots) {
+    if !web_streams(
+        &mut header,
+        o,
+        attributes as CPtr<WebVertexAttribute>,
+        count,
+        streams as CPtr<WebVertexStream>,
+        slots,
+    ) {
         return CPtr.null()
     }
-    header.push_str("}")
+    header.push_str("}}")
     web_handle(header.as_str())
 }
 
@@ -287,7 +368,25 @@ priv unsafe fn cgp_render_pipeline(
     attributes: CPtr<CVoid>,
     count: usize,
 ): CPtr<CVoid> {
-    web_render_pipeline(device, shader, layout, vertex, vertex_len, fragment, fragment_len, options, attributes, count, CPtr.null(), 0, CPtr.null(), 1, 0, 0, 0.0)
+    web_render_pipeline(
+        device,
+        shader,
+        layout,
+        vertex,
+        vertex_len,
+        fragment,
+        fragment_len,
+        options,
+        attributes,
+        count,
+        CPtr.null(),
+        0,
+        CPtr.null(),
+        1,
+        0,
+        0,
+        0.0,
+    )
 }
 
 priv unsafe fn cgp_render_pipeline_bias(
@@ -304,7 +403,25 @@ priv unsafe fn cgp_render_pipeline_bias(
     constant: i32,
     slope_scale: f32,
 ): CPtr<CVoid> {
-    web_render_pipeline(device, shader, CPtr.null(), vertex, vertex_len, if depth_only == 0 { fragment } else { CPtr.null() }, if depth_only == 0 { fragment_len } else { 0 }, options, attributes, count, CPtr.null(), 0, CPtr.null(), 1, 0, constant, slope_scale)
+    web_render_pipeline(
+        device,
+        shader,
+        CPtr.null(),
+        vertex,
+        vertex_len,
+        if depth_only == 0 { fragment } else { CPtr.null() },
+        if depth_only == 0 { fragment_len } else { 0 },
+        options,
+        attributes,
+        count,
+        CPtr.null(),
+        0,
+        CPtr.null(),
+        1,
+        0,
+        constant,
+        slope_scale,
+    )
 }
 
 priv unsafe fn cgp_render_pipeline_multisampled_options(
@@ -320,7 +437,25 @@ priv unsafe fn cgp_render_pipeline_multisampled_options(
     count: usize,
     alpha_to_coverage: u32,
 ): CPtr<CVoid> {
-    web_render_pipeline(device, shader, layout, vertex, vertex_len, fragment, fragment_len, options, attributes, count, CPtr.null(), 0, CPtr.null(), 4, alpha_to_coverage, 0, 0.0)
+    web_render_pipeline(
+        device,
+        shader,
+        layout,
+        vertex,
+        vertex_len,
+        fragment,
+        fragment_len,
+        options,
+        attributes,
+        count,
+        CPtr.null(),
+        0,
+        CPtr.null(),
+        4,
+        alpha_to_coverage,
+        0,
+        0.0,
+    )
 }
 
 priv unsafe fn cgp_render_pipeline_multisampled(
@@ -335,7 +470,25 @@ priv unsafe fn cgp_render_pipeline_multisampled(
     attributes: CPtr<CVoid>,
     count: usize,
 ): CPtr<CVoid> {
-    web_render_pipeline(device, shader, layout, vertex, vertex_len, fragment, fragment_len, options, attributes, count, CPtr.null(), 0, CPtr.null(), 4, 0, 0, 0.0)
+    web_render_pipeline(
+        device,
+        shader,
+        layout,
+        vertex,
+        vertex_len,
+        fragment,
+        fragment_len,
+        options,
+        attributes,
+        count,
+        CPtr.null(),
+        0,
+        CPtr.null(),
+        4,
+        0,
+        0,
+        0.0,
+    )
 }
 
 priv unsafe fn cgp_render_pipeline_streams(
@@ -352,7 +505,25 @@ priv unsafe fn cgp_render_pipeline_streams(
     streams: CPtr<CVoid>,
     slots: usize,
 ): CPtr<CVoid> {
-    web_render_pipeline(device, shader, layout, vertex, vertex_len, fragment, fragment_len, options, attributes, count, streams, slots, CPtr.null(), 1, 0, 0, 0.0)
+    web_render_pipeline(
+        device,
+        shader,
+        layout,
+        vertex,
+        vertex_len,
+        fragment,
+        fragment_len,
+        options,
+        attributes,
+        count,
+        streams,
+        slots,
+        CPtr.null(),
+        1,
+        0,
+        0,
+        0.0,
+    )
 }
 
 priv unsafe fn cgp_render_pipeline_color(
@@ -370,7 +541,25 @@ priv unsafe fn cgp_render_pipeline_color(
     slots: usize,
     color: CPtr<CVoid>,
 ): CPtr<CVoid> {
-    web_render_pipeline(device, shader, layout, vertex, vertex_len, fragment, fragment_len, options, attributes, count, streams, slots, color, 1, 0, 0, 0.0)
+    web_render_pipeline(
+        device,
+        shader,
+        layout,
+        vertex,
+        vertex_len,
+        fragment,
+        fragment_len,
+        options,
+        attributes,
+        count,
+        streams,
+        slots,
+        color,
+        1,
+        0,
+        0,
+        0.0,
+    )
 }
 
 priv unsafe fn cgp_render_pipeline_depth(
@@ -385,12 +574,37 @@ priv unsafe fn cgp_render_pipeline_depth(
     streams: CPtr<CVoid>,
     slots: usize,
 ): CPtr<CVoid> {
-    web_render_pipeline(device, shader, layout, vertex, vertex_len, CPtr.null(), 0, options, attributes, count, streams, slots, CPtr.null(), 1, 0, 0, 0.0)
+    web_render_pipeline(
+        device,
+        shader,
+        layout,
+        vertex,
+        vertex_len,
+        CPtr.null(),
+        0,
+        options,
+        attributes,
+        count,
+        streams,
+        slots,
+        CPtr.null(),
+        1,
+        0,
+        0,
+        0.0,
+    )
 }
 
 priv unsafe fn web_render_pass(
-    encoder: CPtr<CVoid>, color: CPtr<CVoid>, depth: CPtr<CVoid>, resolve: CPtr<CVoid>,
-    clear: u32, depth_clear: f32, stencil_clear: u32, load: bool, discard: bool,
+    encoder: CPtr<CVoid>,
+    color: CPtr<CVoid>,
+    depth: CPtr<CVoid>,
+    resolve: CPtr<CVoid>,
+    clear: u32,
+    depth_clear: f32,
+    stencil_clear: u32,
+    load: bool,
+    discard: bool,
 ): CPtr<CVoid> {
     if !depth_clear.is_finite() {
         web_fail("invalid depth clear value")
@@ -400,28 +614,46 @@ priv unsafe fn web_render_pass(
         "{{\"op\":\"begin_render\",\"encoder\":{},\"clear\":{clear},\"load\":{load},\"depthClear\":{depth_clear},\"depthLoad\":{load},\"depthDiscard\":{discard},\"stencilClear\":{stencil_clear}",
         web_id(encoder),
     )
-    if !color.is_null() { header.push_str(format(",\"target\":{}", web_id(color)).as_str()) }
-    if !depth.is_null() { header.push_str(format(",\"depth\":{}", web_id(depth)).as_str()) }
-    if !resolve.is_null() { header.push_str(format(",\"resolve\":{}", web_id(resolve)).as_str()) }
-    header.push_str("}")
+    if !color.is_null() {
+        header.push_str(format(",\"target\":{}", web_id(color)).as_str())
+    }
+    if !depth.is_null() {
+        header.push_str(format(",\"depth\":{}", web_id(depth)).as_str())
+    }
+    if !resolve.is_null() {
+        header.push_str(format(",\"resolve\":{}", web_id(resolve)).as_str())
+    }
+    header.push_str("}}")
     web_handle(header.as_str())
 }
 
 priv unsafe fn cgp_render_pass(
-    encoder: CPtr<CVoid>, color: CPtr<CVoid>, depth: CPtr<CVoid>, clear: u32,
-    depth_clear: f32, stencil_clear: u32, load: i32,
+    encoder: CPtr<CVoid>,
+    color: CPtr<CVoid>,
+    depth: CPtr<CVoid>,
+    clear: u32,
+    depth_clear: f32,
+    stencil_clear: u32,
+    load: i32,
 ): CPtr<CVoid> {
     web_render_pass(encoder, color, depth, CPtr.null(), clear, depth_clear, stencil_clear, load != 0, false)
 }
 
 priv unsafe fn cgp_render_pass_resolve(
-    encoder: CPtr<CVoid>, color: CPtr<CVoid>, resolve: CPtr<CVoid>, clear: u32,
+    encoder: CPtr<CVoid>,
+    color: CPtr<CVoid>,
+    resolve: CPtr<CVoid>,
+    clear: u32,
 ): CPtr<CVoid> {
     web_render_pass(encoder, color, CPtr.null(), resolve, clear, 1.0, 0, false, false)
 }
 
 priv unsafe fn cgp_render_pass_depth_only(
-    encoder: CPtr<CVoid>, depth: CPtr<CVoid>, clear: f32, load: u32, discard: u32,
+    encoder: CPtr<CVoid>,
+    depth: CPtr<CVoid>,
+    clear: f32,
+    load: u32,
+    discard: u32,
 ): CPtr<CVoid> {
     web_render_pass(encoder, CPtr.null(), depth, CPtr.null(), 0, clear, 0, load != 0, discard != 0)
 }
@@ -430,7 +662,8 @@ priv unsafe fn cgp_vertex_slot(pass: CPtr<CVoid>, slot: u32, buffer: CPtr<CVoid>
     web_status(
         format(
             "{{\"op\":\"vertex\",\"pass\":{},\"buffer\":{},\"slot\":{slot},\"offset\":{offset},\"size\":{size}}}",
-            web_id(pass), web_id(buffer),
+            web_id(pass),
+            web_id(buffer),
         ).as_str(),
     )
 }
@@ -443,7 +676,9 @@ priv unsafe fn cgp_index(pass: CPtr<CVoid>, buffer: CPtr<CVoid>, wide: i32, offs
     web_status(
         format(
             "{{\"op\":\"index\",\"pass\":{},\"buffer\":{},\"wide\":{},\"offset\":{offset},\"size\":{size_in}}}",
-            web_id(pass), web_id(buffer), wide != 0,
+            web_id(pass),
+            web_id(buffer),
+            wide != 0,
         ).as_str(),
     )
 }
@@ -458,10 +693,20 @@ priv unsafe fn cgp_scissor(pass: CPtr<CVoid>, x: u32, y: u32, width: u32, height
 }
 
 priv unsafe fn cgp_viewport(
-    pass: CPtr<CVoid>, x: f32, y: f32, width: f32, height: f32, near_value: f32, far_value: f32,
+    pass: CPtr<CVoid>,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    near_value: f32,
+    far_value: f32,
 ): i32 {
-    if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite()
-        || !near_value.is_finite() || !far_value.is_finite() {
+    if !x.is_finite()
+        || !y.is_finite()
+        || !width.is_finite()
+        || !height.is_finite()
+        || !near_value.is_finite()
+        || !far_value.is_finite() {
         web_fail("invalid viewport bounds or depth range")
         return 0
     }
@@ -478,8 +723,16 @@ priv unsafe fn cgp_stencil(pass: CPtr<CVoid>, value: u32): i32 {
 }
 
 priv unsafe fn cgp_blend_constant(pass: CPtr<CVoid>, red: f64, green: f64, blue: f64, alpha: f64): i32 {
-    if !(red >= 0.0 && red <= 1.0 && green >= 0.0 && green <= 1.0 && blue >= 0.0 && blue <= 1.0
-        && alpha >= 0.0 && alpha <= 1.0) {
+    if !(
+        red >= 0.0
+            && red <= 1.0
+            && green >= 0.0
+            && green <= 1.0
+            && blue >= 0.0
+            && blue <= 1.0
+            && alpha >= 0.0
+            && alpha <= 1.0
+    ) {
         web_fail("expected normalized RGBA blend constants")
         return 0
     }
@@ -492,7 +745,13 @@ priv unsafe fn cgp_blend_constant(pass: CPtr<CVoid>, red: f64, green: f64, blue:
 }
 
 priv unsafe fn cgp_vertices(
-    pass: CPtr<CVoid>, count: u32, instances: u32, first: u32, first_instance: u32, base: i32, indexed: i32,
+    pass: CPtr<CVoid>,
+    count: u32,
+    instances: u32,
+    first: u32,
+    first_instance: u32,
+    base: i32,
+    indexed: i32,
 ): i32 {
     let p = web_id(pass)
     let header = if indexed != 0 {
@@ -508,7 +767,12 @@ priv unsafe fn cgp_vertices(
 }
 
 priv unsafe fn create_canvas_surface(
-    device: CPtr<CVoid>, name: str, width: u32, height: u32, format_id: u32, alpha_id: u32,
+    device: CPtr<CVoid>,
+    name: str,
+    width: u32,
+    height: u32,
+    format_id: u32,
+    alpha_id: u32,
 ): CPtr<CVoid> {
     let name_json = web_quote(name.as_bytes())
     let pixel_format = match format_id {
@@ -518,7 +782,7 @@ priv unsafe fn create_canvas_surface(
         _ => {
             web_fail("browser canvas presentation requires an unorm color format")
             return CPtr.null()
-        },
+        }
     }
     let alpha = if alpha_id == 2 { "premultiplied" } else { "opaque" }
     let header = format(
@@ -531,10 +795,10 @@ priv unsafe fn create_canvas_surface(
 priv fn web_render_result(header: str): Option<List<u8>> {
     match web_call(header) {
         Result.Ok(bytes) => Option.Some(bytes),
-        Result.Err(error) => {
-            web_fail(error.message.as_str())
+        Result.Err(problem) => {
+            web_fail(problem.message.as_str())
             Option.None
-        },
+        }
     }
 }
 
@@ -560,13 +824,16 @@ priv unsafe fn cgp_surface_settings(handle: CPtr<CVoid>, out: CPtr<u32>, count: 
         web_fail("expected six browser canvas configuration fields")
         return 0
     }
-    let reply = web_render_result(format("{{\"op\":\"surface_settings\",\"surface\":{}}}", web_id(handle)).as_str())
+    let reply =
+        web_render_result(format("{{\"op\":\"surface_settings\",\"surface\":{}}}", web_id(handle)).as_str())
         orelse return 0
     if reply.len() != 24 {
         web_fail("invalid browser canvas configuration reply")
         return 0
     }
-    if web_render_u32(reply.as_slice(), 0) == 0 || web_render_u32(reply.as_slice(), 4) == 0 { return 2 }
+    if web_render_u32(reply.as_slice(), 0) == 0 || web_render_u32(reply.as_slice(), 4) == 0 {
+        return 2
+    }
     let mut i: usize = 0
     while i < 6 {
         *(out + i) = web_render_u32(reply.as_slice(), i * 4)
@@ -579,7 +846,8 @@ priv unsafe fn cgp_resize(surface: CPtr<CVoid>, device: CPtr<CVoid>, width: u32,
     web_status(
         format(
             "{{\"op\":\"surface_resize\",\"surface\":{},\"device\":{},\"width\":{width},\"height\":{height}}}",
-            web_id(surface), web_id(device),
+            web_id(surface),
+            web_id(device),
         ).as_str(),
     )
 }
@@ -587,7 +855,9 @@ priv unsafe fn cgp_resize(surface: CPtr<CVoid>, device: CPtr<CVoid>, width: u32,
 priv unsafe fn cgp_present(surface: CPtr<CVoid>, device: CPtr<CVoid>, target: CPtr<CVoid>): i32 {
     let header = format(
         "{{\"op\":\"present\",\"surface\":{},\"device\":{},\"texture\":{}}}",
-        web_id(surface), web_id(device), web_id(target),
+        web_id(surface),
+        web_id(device),
+        web_id(target),
     )
     let reply = web_render_result(header.as_str()) orelse return 0
     if reply.len() != 4 {
