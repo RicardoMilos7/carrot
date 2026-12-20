@@ -1,0 +1,146 @@
+//! Rarely used layout and navigation settings. They share one optional
+//! allocation, so an ordinary element carries a single empty field.
+priv use spatial_focus.Direction
+priv use tree.Element
+
+priv struct ElementExtra<M> {
+    // Zero means no ratio. Any other value is finite and positive.
+    ratio: f64,
+    sticky: bool,
+    spatial: bool,
+    neighbors: List<(Direction, String)>,
+    thresholds: List<f64>,
+    branches: Option<Fn(usize): Element<M>>,
+}
+
+ElementExtra<M> {
+    priv fn new(): ElementExtra<M> {
+        ElementExtra<M> {
+            ratio: 0.0,
+            sticky: false,
+            spatial: false,
+            neighbors: List<(Direction, String)>.new(),
+            thresholds: List<f64>.new(),
+            branches: Option.None,
+        }
+    }
+}
+
+Element<M> {
+    priv fn edit_extra(self, edit: FnOnce(&mut ElementExtra<M>)): Element<M> {
+        let mut out = self
+        let mut extra = match out.extra.take() {
+            Option.Some(existing) => existing,
+            Option.None => Heap.new(ElementExtra<M>.new()),
+        }
+        edit(&mut *extra)
+        out.extra = Option.Some(extra)
+        out
+    }
+
+    /// Reserve a box whose width divided by its height is `ratio`.
+    ///
+    /// The width comes from the parent, as for any other element, and the
+    /// height follows it. An explicit `.height()` without a width derives the
+    /// width instead. Two explicit dimensions win over the ratio, and
+    /// `.constrain()` limits win over both: a conflicting limit may distort the
+    /// box. A shortage of room shrinks the whole box instead of one edge.
+    /// Zero, negative, infinite and NaN ratios leave the element unchanged.
+    ///
+    /// Only the bounds change. An image inside still follows its own `Fit`.
+    ///
+    /// ```
+    /// # use radish.{Align, Tree, column, text}
+    /// let mut tree = Tree<i32>.new(320.0, 400.0)
+    /// let preview = text<i32>("Preview").key("preview").aspect_ratio(16.0 / 9.0)
+    /// tree.rebuild(column([preview]).align_children(Align.Stretch))
+    /// let bounds = tree.nodes[tree.find_key("preview").unwrap()].bounds
+    /// assert_eq((bounds.width, bounds.height), (320.0, 180.0))
+    /// ```
+    fn aspect_ratio(self, ratio: f64): Element<M> {
+        if !ratio.is_finite() || ratio <= 0.0 {
+            return self
+        }
+        self.edit_extra(|extra: &mut ElementExtra<M>| { extra.ratio = ratio })
+    }
+
+    /// Keep this child of a column visible at the top of its `scroll` view.
+    ///
+    /// The header takes its ordinary place in the flow. Once it would scroll
+    /// past the visible top it stays there, until the next sticky sibling or
+    /// the end of its own column pushes it out. Content passing below is
+    /// clipped, so the header is still painted, hit and announced once.
+    /// Outside a scroll view, or in a row or grid, this has no effect. Virtual
+    /// lists and tables own their rows and need their own headings.
+    ///
+    /// ```
+    /// # use radish.{Tree, column, scroll, text}
+    /// let mut tree = Tree<i32>.new(120.0, 40.0)
+    /// tree.rebuild(scroll(column([
+    ///     text<i32>("Fruit").key("heading").height(16.0).sticky_header(),
+    ///     text<i32>("Apples").height(200.0),
+    /// ])))
+    /// let _ = tree.scroll_by(0, 0.0, 60.0)
+    /// assert_eq(tree.nodes[tree.find_key("heading").unwrap()].bounds.y, 0.0)
+    /// ```
+    fn sticky_header(self, enabled: bool = true): Element<M> {
+        if !enabled && self.extra.is_none() {
+            return self
+        }
+        self.edit_extra(|extra: &mut ElementExtra<M>| { extra.sticky = enabled })
+    }
+
+    priv fn ratio(&self): f64 {
+        if let Option.Some(extra) = self.extra {
+            return (*extra).ratio
+        }
+        0.0
+    }
+
+    // The ratio only decides a dimension the application left open.
+    priv fn derives_height(&self): bool {
+        self.preferred_height < 0.0 && self.ratio() > 0.0
+    }
+
+    priv fn is_sticky(&self): bool {
+        if let Option.Some(extra) = self.extra {
+            return (*extra).sticky && self.position.is_none()
+        }
+        false
+    }
+
+    priv fn is_adaptive(&self): bool {
+        if let Option.Some(extra) = self.extra {
+            return (*extra).branches.is_some()
+        }
+        false
+    }
+
+    // How many thresholds the width reaches. The tolerance only undoes
+    // floating-point noise from dividing a parent; it is far below a pixel.
+    priv fn width_class(&self, width: f64): usize {
+        let mut class: usize = 0
+        if let Option.Some(extra) = self.extra {
+            for threshold in (*extra).thresholds {
+                if width + 0.000001 >= threshold {
+                    class += 1
+                }
+            }
+        }
+        class
+    }
+
+    priv fn build_branch(&self, class: usize): Option<Element<M>> {
+        if let Option.Some(extra) = self.extra {
+            if let Option.Some(build) = (*extra).branches {
+                return Option.Some(build(class))
+            }
+        }
+        Option.None
+    }
+
+    priv fn same_extra_measure(&self, other: &Element<M>): bool {
+        let sizing = self.ratio() == other.ratio() && self.is_sticky() == other.is_sticky()
+        sizing && self.is_adaptive() == other.is_adaptive()
+    }
+}

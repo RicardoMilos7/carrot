@@ -8,6 +8,7 @@ priv use window.WindowError
 priv use events.{Input, Key}
 priv use platform.{Desktop, checked, last_error}
 priv use platform_menu.valid_label
+priv use pointer_settings.PointerSettings
 priv use render_style.Theme
 priv use retained.Tree
 
@@ -15,6 +16,7 @@ c {
     priv fn carrot_ui_notify(id: u32, title: CPtr<CChar>, message: CPtr<CChar>): i32
     priv fn carrot_ui_notify_action(id: u32, command: u32, title: CPtr<CChar>, message: CPtr<CChar>): i32
     priv fn carrot_ui_preferences(id: u32): i32
+    priv fn carrot_ui_pointer_settings(out: CPtr<f64>): i32
     priv fn carrot_ui_set_text(id: u32, text: CPtr<CChar>): i32
     priv fn carrot_ui_text(id: u32): CPtr<CChar>
     priv fn carrot_ui_free(data: CPtr<u8>)
@@ -77,6 +79,32 @@ priv fn valid_text(value: str): Result<(), WindowError> {
 fn system_theme(host: &Desktop): Theme {
     let flags = unsafe { carrot_ui_preferences(host.id().raw as u32) }
     Theme.preferences(host.dark(), (flags & 1) != 0, (flags & 2) != 0)
+}
+
+// Runners call this when a window opens, gains focus or changes scale.
+priv fn desktop_pointer(scale: f64): PointerSettings {
+    let mut values = [0.0, 0.0, 0.0]
+    if unsafe { carrot_ui_pointer_settings((&mut values) as CPtr<[f64; 3]> as CPtr<f64>) } == 0 {
+        return PointerSettings.new()
+    }
+    PointerSettings.physical(values[0], values[1], values[2], scale)
+}
+
+Tree<M> {
+    priv fn follow_desktop_pointer(&mut self) {
+        if !self.pointer.custom {
+            self.pointer.click = desktop_pointer(self.scale)
+        }
+    }
+
+    // The distance is physical on some platforms, so it follows the monitor.
+    priv fn set_desktop_scale(&mut self, scale: f64) {
+        let before = self.scale
+        self.set_scale(scale)
+        if self.scale != before {
+            self.follow_desktop_pointer()
+        }
+    }
 }
 
 /// Request a system notification. The OS decides whether to display it

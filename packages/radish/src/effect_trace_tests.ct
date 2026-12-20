@@ -1,0 +1,162 @@
+//! Payload-free lifecycle tracing over the logical clock.
+
+priv use app.{App, Effect, Poll, Source}
+priv use driver.Driver
+priv use effect_trace.{EffectKind, EffectStage}
+priv use tree.{Element, text}
+
+// Replies after a fixed number of polls, like a slow service.
+priv struct Fake {
+    waits: usize,
+    reply: String,
+}
+
+Fake : Source<String> {
+    fn poll(&mut self): Poll<String> {
+        if self.waits == 0 {
+            return Poll.Ready(self.reply.clone())
+        }
+        self.waits -= 1
+        Poll.Pending
+    }
+}
+
+priv fn fake(waits: usize, reply: str): any Source<String> {
+    Fake { waits, reply: reply.to_string() }
+}
+
+priv struct Search {
+    shown: String,
+}
+
+Search : App<String> {
+    fn view(&self): Element<String> {
+        text<String>(self.shown.as_str())
+    }
+
+    fn update(&mut self, message: String) {
+        self.shown = message
+    }
+}
+
+priv fn opened(): Driver<Search, String> {
+    Driver<Search, String>.new(Search { shown: String.new() }, 200.0, 80.0)
+}
+
+priv fn stages(driver: &Driver<Search, String>): String {
+    let mut out = String.new()
+    for item in driver.program.effect_trace().unwrap().records().iter() {
+        out.push_str("{item.token}:{item.stage:?} ")
+    }
+    out
+}
+
+test "a superseded slow request settles as stale" {
+    let mut d = opened()
+    d.program.trace_effects(32, watch_late: true)
+    d.program.submit(Effect<String>.request("https://private.example/?q=1", fake(2, "old secret")))
+    d.advance(5)
+    d.program.submit(Effect<String>.request("https://private.example/?q=1", fake(0, "new secret")))
+    d.advance(5)
+    d.advance(5)
+    d.advance(5)
+    assert_eq(d.program.model.shown.as_str(), "new secret")?
+    let expected = [
+        "0 @0ms request #1 scope 0 slot 1 started",
+        "1 @5ms request #1 scope 0 slot 1 superseded",
+        "2 @5ms request #2 scope 0 slot 1 started",
+        "3 @10ms request #2 scope 0 slot 1 settled",
+        "4 @10ms request #2 scope 0 slot 1 delivered",
+        "5 @15ms request #1 scope 0 slot 1 settled",
+        "6 @15ms request #1 scope 0 slot 1 stale",
+    ]
+    let trace = d.program.effect_trace().unwrap().export()
+    let mut line: usize = 0
+    for found in trace.as_str().trim().split("\n") {
+        assert_eq(found, expected[line])?
+        line += 1
+    }
+    assert_eq(line, 7)?
+}
+
+test "exports hold no key, scope, path, message or payload" {
+    let mut d = opened()
+    d.program.trace_effects(64, watch_late: true)
+    let child = Effect<String>.batch([
+        Effect<String>.request("https://private.example/token", fake(1, "clipboard secret")),
+        Effect<String>.debounce("C:/Users/person/private.txt", 10, "model secret".to_string()),
+    ])
+    d.program.submit(child.map<String>("person@example.com", |m: String| m))
+    d.advance(5)
+    d.program.submit(Effect<String>.cancel_scope("person@example.com"))
+    d.advance(20)
+    let trace = d.program.effect_trace().unwrap()
+    let mut text = trace.export()
+    assert(text.as_str().contains("cancelled"))?
+    for item in trace.records().iter() {
+        text.push_str("{item:?}")
+    }
+    for secret in ["private", "secret", "person", "http", "C:/", "clipboard", "@example", "txt"] {
+        assert(!text.as_str().contains(secret))?
+    }
+}
+
+test "late replies are watched only on request" {
+    let mut d = opened()
+    d.program.trace_effects(32)
+    d.program.submit(Effect<String>.request("find", fake(5, "old")))
+    d.program.submit(Effect<String>.cancel_task("find"))
+    assert_eq(d.program.next_delay_ms(500), 500)?
+    for _ in 0..8 {
+        d.advance(1)
+    }
+    assert_eq(stages(&d).as_str(), "1:Started 1:Cancelled ")?
+    assert(d.program.model.shown.is_empty())?
+}
+
+test "timers, clocks and scopes have distinct handles" {
+    let mut d = opened()
+    d.program.trace_effects(32)
+    d.program.submit(Effect<String>.debounce("save", 10, "a".to_string()))
+    d.program.submit(Effect<String>.debounce("save", 10, "b".to_string()))
+    d.program.submit(Effect<String>.debounce("save", 10, "c".to_string()).map<String>("left", |m: String| m))
+    d.program.submit(Effect<String>.every_elapsed("play", 10, |time| "{time.ticks}"))
+    d.advance(10)
+    let records = d.program.effect_trace().unwrap().records()
+    assert_eq(records[0].slot, records[2].slot)?
+    assert_eq(records[1].stage, EffectStage.Superseded)?
+    assert(records[3].scope != 0 && records[3].slot != records[0].slot)?
+    assert_eq(records[4].kind, EffectKind.Clock)?
+    assert_eq(
+        stages(&d).as_str(),
+        "1:Started 1:Superseded 2:Started 3:Started 4:Started 2:Delivered 3:Delivered 4:Delivered ",
+    )?
+}
+
+test "a timeline keeps the newest records inside its capacity" {
+    let mut d = opened()
+    d.program.trace_effects(3)
+    let token = d.program.every(10, "tick".to_string())
+    for _ in 0..6 {
+        d.advance(10)
+    }
+    assert(d.program.cancel(token))?
+    let trace = d.program.effect_trace().unwrap()
+    assert_eq(trace.records().len(), 3)?
+    assert_eq(trace.dropped(), 5)?
+    assert(trace.export().as_str().starts_with("5 earlier records dropped\n"))?
+    assert_eq(trace.records()[2].stage, EffectStage.Cancelled)?
+}
+
+test "untraced programs keep nothing and tracing enrolls live work" {
+    let mut d = opened()
+    d.program.submit(Effect<String>.after(10, "ready".to_string()))
+    assert(d.program.effect_trace().is_none())?
+    d.program.trace_effects(8)
+    assert(d.program.effect_trace().unwrap().records().is_empty())?
+    d.advance(10)
+    assert_eq(stages(&d).as_str(), "1:Delivered ")?
+    d.program.stop_effect_trace()
+    assert(d.program.effect_trace().is_none())?
+    assert_eq(d.program.model.shown.as_str(), "ready")?
+}

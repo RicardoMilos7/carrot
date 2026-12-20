@@ -1,0 +1,785 @@
+//! In-app commands with scoped, remappable shortcuts of one or two strokes.
+//! Nothing here registers a shortcut with the operating system.
+priv use std.atomic.{AtomicBool, AtomicU64}
+priv use std.sync.Shared
+priv use std.target.{Os, os}
+
+priv use app.Effect
+priv use desktop_keys.{IntoShortcutKey, desktop_key_label, normalize_key, shortcut_wire, typing_key}
+priv use events.{Input, Key, Modifiers}
+priv use platform_menu.{MenuCommand, valid_label}
+priv use tree.{Align, Element, Kind}
+
+priv const HEADER: str = "radish-keymap-1"
+priv const LIMIT: usize = 65536
+priv const WAIT_MS: u64 = 1500
+
+/// One key press with its exact modifiers. The key is logical: it follows the
+/// character that the active keyboard layout produces, not a key's position.
+///
+/// ```
+/// # use radish.{Key, KeyStroke, Modifiers}
+/// let plain = KeyStroke.new('S', Modifiers.none())
+/// assert_eq(plain, KeyStroke.new(Key.Letter('s'), Modifiers.none()))
+/// assert_eq(plain.label().as_str(), "S")
+/// ```
+struct KeyStroke : Copy, Clone, Eq, Debug {
+    key: Key,
+    modifiers: Modifiers,
+}
+
+KeyStroke {
+    /// A key or printable character with exact modifiers.
+    fn new<K: IntoShortcutKey>(key: K, modifiers: Modifiers): KeyStroke {
+        KeyStroke { key: normalize_key(key.into_shortcut_key()), modifiers }
+    }
+
+    /// Cmd on macOS, Ctrl elsewhere.
+    fn primary<K: IntoShortcutKey>(key: K): KeyStroke {
+        let mut mods = Modifiers.none()
+        mods.meta = os == Os.MacOs
+        mods.ctrl = !mods.meta
+        KeyStroke.new(key, mods)
+    }
+
+    /// The stroke as a person reads it, such as `Ctrl+Shift+K`.
+    fn label(&self): String {
+        let mut out = String.new()
+        if self.modifiers.ctrl {
+            out.push_str("Ctrl+")
+        }
+        if self.modifiers.meta {
+            out.push_str(if os == Os.MacOs { "Cmd+" } else { "Super+" })
+        }
+        if self.modifiers.alt {
+            out.push_str("Alt+")
+        }
+        if self.modifiers.shift {
+            out.push_str("Shift+")
+        }
+        out.push_str(desktop_key_label(self.key).as_str())
+        out
+    }
+
+    // True when the stroke could type a character into a field.
+    priv fn types(&self): bool {
+        typing_key(self.key) && !self.modifiers.ctrl && !self.modifiers.alt && !self.modifiers.meta
+    }
+
+    // A focused text field uses these before any route sees them.
+    priv fn edits(&self): bool {
+        if !self.modifiers.ctrl && !self.modifiers.meta {
+            return false
+        }
+        match self.key {
+            Key.Letter(ch) => ch == 'a' || ch == 'c' || ch == 'v' || ch == 'x' || ch == 'z' || ch == 'y',
+            _ => false,
+        }
+    }
+
+    priv fn encode(&self): String {
+        let mut out = String.new()
+        let mods = self.modifiers
+        for (held, mark) in [(mods.shift, "s"), (mods.ctrl, "c"), (mods.alt, "a"), (mods.meta, "m")] {
+            if held {
+                out.push_str(mark)
+            }
+        }
+        out.push_str(":{shortcut_wire(self.key)}")
+        out
+    }
+
+    // One number for the stroke, never zero: the key's wire code, then a bit
+    // for each modifier.
+    priv fn packed(&self): u64 {
+        let mods = self.modifiers
+        let mut bits: u64 = 0
+        for (held, bit) in [(mods.shift, 1), (mods.ctrl, 2), (mods.alt, 4), (mods.meta, 8)] {
+            if held {
+                bits = bits | bit as u64
+            }
+        }
+        ((shortcut_wire(self.key) as u64) << 4 | bits) + 1
+    }
+
+    priv fn unpacked(value: u64): Option<KeyStroke> {
+        if value == 0 {
+            return Option.None
+        }
+        let bits = value - 1
+        let mut mods = Modifiers.none()
+        mods.shift = bits & 1 != 0
+        mods.ctrl = bits & 2 != 0
+        mods.alt = bits & 4 != 0
+        mods.meta = bits & 8 != 0
+        let key = wire_key((bits >> 4) as u32) orelse return Option.None
+        Option.Some(KeyStroke { key, modifiers: mods })
+    }
+
+    priv fn decode(text: str): Option<KeyStroke> {
+        let colon = text.find(':') orelse return Option.None
+        let mut mods = Modifiers.none()
+        for mark in text[0..colon].chars() {
+            match mark {
+                's' => mods.shift = true,
+                'c' => mods.ctrl = true,
+                'a' => mods.alt = true,
+                'm' => mods.meta = true,
+                _ => return Option.None,
+            }
+        }
+        let wire = u32.parse(text[(colon + 1)..text.len()]).ok() orelse return Option.None
+        let key = wire_key(wire) orelse return Option.None
+        Option.Some(KeyStroke { key, modifiers: mods })
+    }
+}
+
+priv fn wire_key(wire: u32): Option<Key> {
+    if wire > 32 && wire < 127 {
+        let key = normalize_key(Key.Letter(wire.to_char() orelse return Option.None))
+        return if shortcut_wire(key) == wire { Option.Some(key) } else { Option.None }
+    }
+    let named = [
+        Key.Tab,
+        Key.Enter,
+        Key.Space,
+        Key.Escape,
+        Key.Up,
+        Key.Down,
+        Key.Left,
+        Key.Right,
+        Key.Home,
+        Key.End,
+        Key.Backspace,
+        Key.Delete,
+        Key.PageUp,
+        Key.PageDown,
+        Key.F1,
+        Key.F2,
+        Key.F3,
+        Key.F4,
+        Key.F5,
+        Key.F6,
+        Key.F7,
+        Key.F8,
+        Key.F9,
+        Key.F10,
+        Key.F11,
+        Key.F12,
+        Key.F13,
+        Key.F14,
+        Key.F15,
+        Key.F16,
+        Key.F17,
+        Key.F18,
+        Key.F19,
+        Key.F20,
+        Key.F21,
+        Key.F22,
+        Key.F23,
+        Key.F24,
+        Key.Insert,
+        Key.PrintScreen,
+        Key.Pause,
+        Key.ContextMenu,
+        Key.Keypad0,
+        Key.Keypad1,
+        Key.Keypad2,
+        Key.Keypad3,
+        Key.Keypad4,
+        Key.Keypad5,
+        Key.Keypad6,
+        Key.Keypad7,
+        Key.Keypad8,
+        Key.Keypad9,
+        Key.KeypadEnter,
+        Key.KeypadAdd,
+        Key.KeypadSubtract,
+        Key.KeypadMultiply,
+        Key.KeypadDivide,
+        Key.KeypadDecimal,
+        Key.KeypadComma,
+        Key.KeypadEqual,
+        Key.KeypadClear,
+    ]
+    for key in named {
+        if shortcut_wire(key) == wire {
+            return Option.Some(key)
+        }
+    }
+    Option.None
+}
+
+/// A shortcut of one stroke, or of two strokes pressed one after the other.
+///
+/// ```
+/// # use radish.{KeyChord, KeyStroke, Modifiers}
+/// let mut ctrl = Modifiers.none()
+/// ctrl.ctrl = true
+/// let chord = KeyChord.new(KeyStroke.new('k', ctrl)).then(KeyStroke.new('s', Modifiers.none()))
+/// assert_eq(chord.label().as_str(), "Ctrl+K S")
+/// ```
+struct KeyChord : Copy, Clone, Eq, Debug {
+    first: KeyStroke,
+    second: Option<KeyStroke>,
+}
+
+KeyChord {
+    /// A one-stroke shortcut.
+    fn new(stroke: KeyStroke): KeyChord {
+        KeyChord { first: stroke, second: Option.None }
+    }
+
+    /// Require a second stroke after the first.
+    fn then(self, stroke: KeyStroke): KeyChord {
+        KeyChord { first: self.first, second: Option.Some(stroke) }
+    }
+
+    /// Both strokes as a person reads them, such as `Ctrl+K S`.
+    fn label(&self): String {
+        let mut out = self.first.label()
+        if let Option.Some(next) = self.second {
+            out.push_str(" ")
+            out.push_str(next.label().as_str())
+        }
+        out
+    }
+}
+
+/// Why a command or a shortcut was refused. A refusal changes nothing.
+/// Conflicts carry the ID of the command that already has the shortcut.
+error enum KeymapError : Copy, Clone, Eq, Debug {
+    InvalidId "A command ID is from 1 to 65535",
+    DuplicateId(u32) "Command {0} is already registered",
+    UnknownCommand(u32) "Command {0} is not registered",
+    InvalidLabel "A command needs a one-line label",
+    UnknownKey "This key cannot be part of a shortcut",
+    TypesText "The first stroke would type text. Add Ctrl, Alt or Cmd",
+    AltGraph "Ctrl+Alt with a character types text on many keyboard layouts",
+    EditsText "Text fields use this stroke to edit",
+    InUse(u32) "Command {0} already uses this shortcut",
+    HidesChord(u32) "Command {0} uses this stroke as the start of a longer shortcut",
+    StartsWith(u32) "Command {0} already uses the first stroke on its own",
+    InvalidData "These saved shortcuts are not valid",
+}
+
+/// What the keymap saw. Give it to `Keymap.update` and `Keymap.effect`. `Held`
+/// means that the keymap consumed text or a key that must not reach a field.
+///
+/// ```
+/// use radish.KeymapEvent
+/// assert(KeymapEvent.Command(1) != KeymapEvent.Command(2))
+/// ```
+enum KeymapEvent : Copy, Clone, Eq, Debug {
+    Waiting(u64),
+    Command(u32),
+    Cancelled,
+    TimedOut(u64),
+    Held,
+}
+
+priv struct Entry : Clone {
+    id: u32,
+    scope: String,
+    label: String,
+    preset: Option<KeyChord>,
+    chord: Option<KeyChord>,
+    enabled: bool,
+}
+
+// Shared with the routes of the mounted view. Two inputs can arrive before
+// the next view, so the route itself must remember the first stroke. `first`
+// is a packed stroke, or zero.
+priv struct Progress : Copy, Clone {
+    first: u64,
+    turn: u64,
+    swallow: bool,
+}
+
+// Atomics, unlike a lock, also build for WebAssembly. Only one input is routed
+// at a time, so the fields need not change together.
+priv struct ProgressCell {
+    first: AtomicU64,
+    turn: AtomicU64,
+    swallow: AtomicBool,
+}
+
+ProgressCell {
+    priv fn new(): ProgressCell {
+        ProgressCell { first: AtomicU64.new(0), turn: AtomicU64.new(0), swallow: AtomicBool.new(false) }
+    }
+
+    priv fn get(&self): Progress {
+        Progress { first: self.first.load(), turn: self.turn.load(), swallow: self.swallow.load() }
+    }
+
+    priv fn set(&self, state: Progress) {
+        self.first.store(state.first)
+        self.turn.store(state.turn)
+        self.swallow.store(state.swallow)
+    }
+}
+
+/// App commands and their shortcuts. Keep it in the model, wrap the app's view
+/// in `root`, and wrap a part with its own shortcuts in `scope`.
+///
+/// Rules: the innermost scope around the focus wins, and a command in it hides
+/// the same shortcut further out. In one scope a shortcut cannot start another
+/// one, so a timeout never has to guess. After a first stroke the next key
+/// either completes a shortcut or cancels, and it never types into a field.
+///
+/// ```
+/// # use radish.{KeyChord, KeyStroke, Keymap, KeymapError, Modifiers}
+/// let mut keymap = Keymap.new()
+/// let open = KeyChord.new(KeyStroke.primary('k')).then(KeyStroke.new('o', Modifiers.none()))
+/// keymap.register(1, "", "Open", Option.Some(open)).unwrap()
+/// let taken = keymap.register(2, "", "Go", Option.Some(KeyChord.new(KeyStroke.primary('k'))))
+/// assert_eq(taken, Result.Err(KeymapError.HidesChord(1)))
+/// ```
+struct Keymap {
+    /// How long a first stroke waits for the second, in milliseconds.
+    wait_ms: u64,
+    priv entries: List<Entry>,
+    priv progress: Shared<ProgressCell>,
+}
+
+Keymap {
+    /// An empty keymap with a 1.5 second wait.
+    fn new(): Keymap {
+        Keymap { wait_ms: WAIT_MS, entries: List<Entry>.new(), progress: Shared.new(ProgressCell.new()) }
+    }
+
+    /// Add a command to a scope; the empty scope is the whole app. The chord is
+    /// its default, and `None` leaves it without a shortcut.
+    fn register(
+        &mut self,
+        id: u32,
+        scope: str,
+        label: str,
+        chord: Option<KeyChord>,
+    ): Result<(), KeymapError> {
+        if id == 0 || id > 65535 {
+            return Result.Err(KeymapError.InvalidId)
+        }
+        if self.find(id).is_some() {
+            return Result.Err(KeymapError.DuplicateId(id))
+        }
+        if !valid_label(label) {
+            return Result.Err(KeymapError.InvalidLabel)
+        }
+        if let Option.Some(wanted) = chord {
+            self.accept(id, scope, wanted)?
+        }
+        self.entries.push(
+            Entry { id, scope: scope.to_string(), label: label.to_string(), preset: chord, chord, enabled: true },
+        )
+        Result.Ok(())
+    }
+
+    priv fn find(&self, id: u32): Option<usize> {
+        for i in 0..self.entries.len() {
+            if self.entries[i].id == id {
+                return Option.Some(i)
+            }
+        }
+        Option.None
+    }
+
+    priv fn accept(&self, id: u32, scope: str, chord: KeyChord): Result<(), KeymapError> {
+        let mut strokes = List<KeyStroke>.from([chord.first])
+        if let Option.Some(next) = chord.second {
+            strokes.push(next)
+        }
+        for stroke in strokes {
+            if shortcut_wire(stroke.key) == 0 || stroke.key == Key.Escape {
+                return Result.Err(KeymapError.UnknownKey)
+            }
+            if stroke.edits() {
+                return Result.Err(KeymapError.EditsText)
+            }
+            if stroke.modifiers.ctrl && stroke.modifiers.alt && typing_key(stroke.key) {
+                return Result.Err(KeymapError.AltGraph)
+            }
+        }
+        if chord.first.types() || chord.first.key == Key.Tab {
+            return Result.Err(KeymapError.TypesText)
+        }
+        for entry in self.entries {
+            if entry.id == id || entry.scope.as_str() != scope {
+                continue
+            }
+            let other = entry.chord orelse continue
+            if other == chord {
+                return Result.Err(KeymapError.InUse(entry.id))
+            }
+            if other.first == chord.first {
+                if chord.second.is_none() {
+                    return Result.Err(KeymapError.HidesChord(entry.id))
+                }
+                if other.second.is_none() {
+                    return Result.Err(KeymapError.StartsWith(entry.id))
+                }
+            }
+        }
+        Result.Ok(())
+    }
+
+    /// Whether `rebind` would accept this chord. Use it while the user records one.
+    fn check(&self, id: u32, chord: KeyChord): Result<(), KeymapError> {
+        let at = self.find(id) orelse return Result.Err(KeymapError.UnknownCommand(id))
+        self.accept(id, self.entries[at].scope.as_str(), chord)
+    }
+
+    /// Replace a command's shortcut, or remove it with `None`.
+    fn rebind(&mut self, id: u32, chord: Option<KeyChord>): Result<(), KeymapError> {
+        let at = self.find(id) orelse return Result.Err(KeymapError.UnknownCommand(id))
+        if let Option.Some(wanted) = chord {
+            self.accept(id, self.entries[at].scope.as_str(), wanted)?
+        }
+        self.entries[at].chord = chord
+        self.cancel()
+        Result.Ok(())
+    }
+
+    /// Return one command to its default, unless another command now uses it.
+    fn reset(&mut self, id: u32): Result<(), KeymapError> {
+        let at = self.find(id) orelse return Result.Err(KeymapError.UnknownCommand(id))
+        let preset = self.entries[at].preset
+        self.rebind(id, preset)
+    }
+
+    /// Turn a command off without giving its shortcut away. While it is off,
+    /// its shortcut does nothing and does not fall through to an outer scope.
+    fn set_enabled(&mut self, id: u32, enabled: bool): bool {
+        let at = self.find(id) orelse return false
+        self.entries[at].enabled = enabled
+        true
+    }
+
+    /// The command's current shortcut.
+    fn chord(&self, id: u32): Option<KeyChord> {
+        let at = self.find(id) orelse return Option.None
+        self.entries[at].chord
+    }
+
+    /// The command's label.
+    fn title(&self, id: u32): Option<str> {
+        let at = self.find(id) orelse return Option.None
+        Option.Some(self.entries[at].label.as_str())
+    }
+
+    /// Registered command IDs in registration order.
+    fn commands(&self): List<u32> {
+        let mut out = List<u32>.with_capacity(self.entries.len())
+        for entry in self.entries {
+            out.push(entry.id)
+        }
+        out
+    }
+
+    /// The first stroke of an unfinished shortcut, for a status line.
+    fn pending(&self): Option<KeyStroke> {
+        KeyStroke.unpacked(self.progress.get().get().first)
+    }
+
+    /// Forget an unfinished shortcut, such as when a window loses focus.
+    fn cancel(&mut self) {
+        let mut state = self.progress.get().get()
+        state.first = 0
+        state.swallow = false
+        state.turn += 1
+        self.progress.get().set(state)
+    }
+
+    /// A menu item that shows the current shortcut. One stroke becomes the
+    /// item's accelerator. Menus cannot hold two strokes, so a longer shortcut
+    /// becomes part of the label. Install the menu again after a change.
+    fn menu_command(&self, id: u32): Option<MenuCommand> {
+        let at = self.find(id) orelse return Option.None
+        let entry = &self.entries[at]
+        let mut item = MenuCommand.new(entry.label.as_str(), id).disabled(!entry.enabled)
+        if let Option.Some(chord) = entry.chord {
+            if chord.second.is_some() {
+                item.label.push_str(" ({chord.label()})")
+            } else {
+                item = item.shortcut(chord.first.key, chord.first.modifiers)
+            }
+        }
+        Option.Some(item)
+    }
+
+    /// Apply an event and return the command to run, if there is one.
+    fn update(&mut self, event: KeymapEvent): Option<u32> {
+        match event {
+            KeymapEvent.Command(id) => {
+                let at = self.find(id) orelse return Option.None
+                if self.entries[at].enabled {
+                    Option.Some(id)
+                } else {
+                    Option.None
+                }
+            }
+            KeymapEvent.TimedOut(turn) => {
+                let mut state = self.progress.get().get()
+                if state.turn == turn {
+                    state.first = 0
+                    self.progress.get().set(state)
+                }
+                Option.None
+            }
+            _ => Option.None,
+        }
+    }
+
+    /// The timer for a first stroke. Return it from `update_effect`. It uses the
+    /// program's logical clock, so tests and slow frames behave the same.
+    fn effect<M>(&self, event: KeymapEvent, wrap: Fn(KeymapEvent): M): Effect<M> {
+        if let KeymapEvent.Waiting(turn) = event {
+            return Effect<M>.debounce("radish.keymap", self.wait_ms, wrap(KeymapEvent.TimedOut(turn)))
+        }
+        Effect<M>.none()
+    }
+
+    /// Route the whole app's shortcuts. Use it once, around everything else.
+    fn root<M>(&self, content: Element<M>, wrap: Fn(KeymapEvent): M): Element<M> {
+        self.region("", true, content, wrap)
+    }
+
+    /// Route a scope's shortcuts while the focus is inside `content`. The
+    /// scope must be inside `root`, and scopes can nest.
+    fn scope<M>(&self, name: str, content: Element<M>, wrap: Fn(KeymapEvent): M): Element<M> {
+        self.region(name, false, content, wrap)
+    }
+
+    priv fn region<M>(&self, name: str, last: bool, content: Element<M>, wrap: Fn(KeymapEvent): M): Element<M> {
+        let mut bound = List<(u32, KeyChord)>.new()
+        for entry in self.entries {
+            if entry.scope.as_str() == name {
+                if let Option.Some(chord) = entry.chord {
+                    bound.push((entry.id, chord))
+                }
+            }
+        }
+        let progress = self.progress.clone()
+        let route = Shared.new(wrap)
+        Element<M>
+            .group(Kind.Stack, List<Element<M>>.from([content]))
+            .align_children(Align.Stretch)
+            .on_event(
+                |input: Input|: Option<M> {
+                    let mut state = progress.get().get()
+                    let event = state.route(&bound, last, &input)
+                    progress.get().set(state)
+                    if let Option.Some(found) = event {
+                        let send = route.get()
+                        return Option.Some(send(found))
+                    }
+                    Option.None
+                },
+            )
+    }
+
+    /// Save only the shortcuts that differ from their defaults.
+    fn encode(&self): String {
+        let mut out = String.from(HEADER)
+        out.push_str("\n")
+        for entry in self.entries {
+            if entry.chord == entry.preset {
+                continue
+            }
+            out.push_str("{entry.id}")
+            if let Option.Some(chord) = entry.chord {
+                out.push_str(" {chord.first.encode()}")
+                if let Option.Some(next) = chord.second {
+                    out.push_str(" {next.encode()}")
+                }
+            }
+            out.push_str("\n")
+        }
+        out
+    }
+
+    /// Restore saved shortcuts over the defaults. Commands that no longer exist
+    /// are skipped and counted. Any other problem changes nothing.
+    fn restore(&mut self, text: str): Result<usize, KeymapError> {
+        if text.len() > LIMIT {
+            return Result.Err(KeymapError.InvalidData)
+        }
+        let mut chords = List<Option<KeyChord>>.with_capacity(self.entries.len())
+        for entry in self.entries {
+            chords.push(entry.preset)
+        }
+        let mut missing: usize = 0
+        let mut line_number: usize = 0
+        for line in text.split("\n") {
+            line_number += 1
+            if line_number == 1 {
+                if line != HEADER {
+                    return Result.Err(KeymapError.InvalidData)
+                }
+                continue
+            }
+            if line.is_empty() {
+                continue
+            }
+            let mut id: u32 = 0
+            let mut strokes = List<KeyStroke>.new()
+            let mut part: usize = 0
+            for word in line.split(" ") {
+                if part == 0 {
+                    id = u32.parse(word).ok() orelse return Result.Err(KeymapError.InvalidData)
+                } else {
+                    strokes.push(KeyStroke.decode(word) orelse return Result.Err(KeymapError.InvalidData))
+                }
+                part += 1
+            }
+            if strokes.len() > 2 {
+                return Result.Err(KeymapError.InvalidData)
+            }
+            let at =
+                self.find(id)
+                orelse {
+                    missing += 1
+                    continue
+                }
+            chords[at] = if strokes.is_empty() {
+                Option.None
+            } else {
+                Option.Some(
+                    KeyChord {
+                        first: strokes[0],
+                        second: if strokes.len() == 2 { Option.Some(strokes[1]) } else { Option.None },
+                    },
+                )
+            }
+        }
+        // Check the complete result, so two commands can exchange shortcuts.
+        let mut next = Keymap.new()
+        for i in 0..self.entries.len() {
+            let entry = &self.entries[i]
+            next.register(entry.id, entry.scope.as_str(), entry.label.as_str(), chords[i])?
+        }
+        for i in 0..chords.len() {
+            self.entries[i].chord = chords[i]
+        }
+        self.cancel()
+        Result.Ok(missing)
+    }
+}
+
+Progress {
+    priv fn route(&mut self, bound: &List<(u32, KeyChord)>, last: bool, input: &Input): Option<KeymapEvent> {
+        match *input {
+            Input.KeyDown(Key.Other, _) => Option.None,
+            Input.KeyDown(key, mods) => {
+                let stroke = KeyStroke { key: normalize_key(key), modifiers: mods }
+                self.swallow = false
+                if self.first != 0 {
+                    let first = self.first
+                    for (id, chord) in *bound {
+                        if chord.first.packed() == first && chord.second == Option.Some(stroke) {
+                            self.finish(stroke)
+                            return Option.Some(KeymapEvent.Command(id))
+                        }
+                    }
+                    if !last {
+                        return Option.None
+                    }
+                    // A held key repeats its first stroke. Keep waiting.
+                    if stroke.packed() == first {
+                        return Option.Some(KeymapEvent.Held)
+                    }
+                    self.finish(stroke)
+                    return Option.Some(KeymapEvent.Cancelled)
+                }
+                for (id, chord) in *bound {
+                    if chord.first != stroke {
+                        continue
+                    }
+                    if chord.second.is_none() {
+                        return Option.Some(KeymapEvent.Command(id))
+                    }
+                    self.first = stroke.packed()
+                    self.turn += 1
+                    return Option.Some(KeymapEvent.Waiting(self.turn))
+                }
+                Option.None
+            }
+            // The character of the stroke that ended a shortcut.
+            Input.Text(_) if self.swallow => {
+                self.swallow = false
+                Option.Some(KeymapEvent.Held)
+            }
+            // Composition belongs to the field. It ends the shortcut.
+            Input.Preedit(_) | Input.Text(_) | Input.Blur => {
+                if last {
+                    self.first = 0
+                    self.swallow = false
+                }
+                Option.None
+            }
+            _ => Option.None,
+        }
+    }
+
+    priv fn finish(&mut self, stroke: KeyStroke) {
+        self.first = 0
+        self.turn += 1
+        self.swallow = stroke.types()
+    }
+}
+
+/// Records a new chord for one command in a settings view. The first accepted
+/// stroke starts it and a second one can follow. `commit` ends the recording.
+///
+/// ```
+/// # use radish.{KeyChord, KeyStroke, KeyRecorder, Modifiers}
+/// let mut recorder = KeyRecorder.new(7)
+/// recorder.press(KeyStroke.primary('k'))
+/// recorder.press(KeyStroke.new('s', Modifiers.none()))
+/// assert(recorder.chord().unwrap().second.is_some())
+/// ```
+struct KeyRecorder : Copy, Clone, Eq, Debug {
+    /// The command that gets the chord.
+    id: u32,
+    priv first: Option<KeyStroke>,
+    priv second: Option<KeyStroke>,
+}
+
+KeyRecorder {
+    /// Start recording for a command.
+    fn new(id: u32): KeyRecorder {
+        KeyRecorder { id, first: Option.None, second: Option.None }
+    }
+
+    /// Add a stroke. A third stroke starts over.
+    fn press(&mut self, stroke: KeyStroke) {
+        if self.first.is_none() || self.second.is_some() {
+            self.first = Option.Some(stroke)
+            self.second = Option.None
+        } else {
+            self.second = Option.Some(stroke)
+        }
+    }
+
+    /// The chord so far.
+    fn chord(&self): Option<KeyChord> {
+        let first = self.first orelse return Option.None
+        Option.Some(KeyChord { first, second: self.second })
+    }
+
+    /// Turn key presses on a focusable element into strokes. Enter, Escape,
+    /// and Tab stay free, so a keyboard can finish, cancel, or leave.
+    fn capture<M>(element: Element<M>, wrap: Fn(KeyStroke): M): Element<M> {
+        element.on_event(|input: Input|: Option<M> {
+            if let Input.KeyDown(key, mods) = input {
+                let plain = !mods.ctrl && !mods.alt && !mods.meta
+                let free = key == Key.Enter || key == Key.Escape || key == Key.Tab
+                if shortcut_wire(key) != 0 && !(plain && free) {
+                    return Option.Some(wrap(KeyStroke.new(key, mods)))
+                }
+            }
+            Option.None
+        })
+    }
+}

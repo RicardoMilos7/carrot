@@ -1,12 +1,25 @@
 //! Shaped glyphs are placements, not characters. Snap native UI glyphs without filtering their masks.
 //! Each mutable shelf has an immutable front image, shared by every frame until a glyph is added.
 
+priv use std.mem
+
 priv use fonts.{Bitmap, Font, LayoutCache, RasterOptions, WrappedLine}
 priv use graphics.{ColorType, Image}
 
 priv use render_color.{ColorCache, ColorTile}
 priv use render_list.{DisplayList, Scissor}
 priv use startup_font.{AppFont, StartupFace, same_startup_face}
+
+// What stays resident when a frame did not use it. Past any of these limits,
+// everything that the last frame did not paint is dropped.
+priv const IDLE_FACES: usize = 16
+priv const IDLE_PAGES: usize = 24
+priv const IDLE_SLOTS: usize = 8192
+// The glyphs on screen may need more than that. They stay up to these limits,
+// because dropping them would only rasterize them again for the next frame.
+priv const ACTIVE_FACES: usize = 64
+priv const ACTIVE_BYTES: usize = 67108864
+priv const ACTIVE_SLOTS: usize = 32768
 
 priv fn glyph_key(face: usize, glyph: u32, phase_x: u32, phase_y: u32): u64 {
     ((face as u64) << 36) | ((glyph as u64) << 4) | ((phase_y as u64) << 2) | (phase_x as u64)
@@ -22,6 +35,10 @@ priv fn quarter_baseline(physical: f64): (f64, u32) {
 }
 
 priv struct Face {
+    // Part of every glyph key, and never reused while the atlas lives. The
+    // position in the list changes when an older face is dropped.
+    id: usize,
+    painted: bool,
     pixels: f64,
     app_face: bool,
     runs: LayoutCache,
@@ -152,7 +169,12 @@ Page {
         id
     }
 
-    priv fn finish(&mut self, frame: &mut DisplayList) {
+    priv fn bytes(&self): usize {
+        self.pixels.data.len()
+    }
+
+    // Returns whether the frame painted anything from this page.
+    priv fn finish(&mut self, frame: &mut DisplayList): bool {
         if let Option.Some(id) = self.binding {
             if !self.changed.empty() {
                 self.front = Shared.new(self.pixels.clone())
@@ -160,7 +182,9 @@ Page {
                 self.changed = Scissor.new(0, 0, 0, 0)
             }
             self.binding = Option.None
+            return true
         }
+        false
     }
 }
 
@@ -214,6 +238,8 @@ struct TextAtlas {
     priv faces: List<Face>,
     priv slots: Map<u64, Slot>,
     priv pages: List<Page>,
+    priv next_face: usize,
+    priv rasterized: usize,
 }
 
 TextAtlas {
@@ -235,6 +261,8 @@ TextAtlas {
             faces: List<Face>.new(),
             slots: Map<u64, Slot>.new(),
             pages: List<Page>.new(),
+            next_face: 0,
+            rasterized: 0,
         }
     }
 
@@ -250,7 +278,7 @@ TextAtlas {
     fn with_font(font: Font): TextAtlas {
         let mut atlas = TextAtlas.new()
         let pixels = font.pixel_size()
-        atlas.faces.push(Face { pixels, app_face: false, runs: LayoutCache.new(font, 256, 262144) })
+        let _ = atlas.add_face(font, pixels, false)
         atlas.pinned = true
         atlas
     }
@@ -390,6 +418,22 @@ TextAtlas {
         self.slots.len() + self.colors.tiles.len()
     }
 
+    /// Glyph masks rasterized since this atlas was made. A redraw of unchanged
+    /// text adds nothing while its glyphs stay resident.
+    ///
+    /// ```
+    /// # use radish.{DisplayList, TextAtlas}
+    /// let mut atlas = TextAtlas.new()
+    /// for _ in 0..2 {
+    ///     let mut frame = DisplayList.new(80, 20, 0)
+    ///     let _ = atlas.text(&mut frame, "abba", 0.0, 16.0, 16.0, 0xffffffff)
+    /// }
+    /// assert_eq(atlas.rasterizations(), 2)
+    /// ```
+    fn rasterizations(&self): usize {
+        self.rasterized
+    }
+
     priv fn face(&mut self, pixels: f64, exact: bool = true): usize {
         // Undo only floating-point roundoff in logical size × scale.
         // Falling through here would change the typeface, not just its size.
@@ -425,8 +469,21 @@ TextAtlas {
             Option.None => if self.system { Font.system(pixels) } else { Font.fallback(pixels) }
         }
         // Keep the most frequently reused labels hot while bounding UTF-8 and glyph storage.
-        self.faces.push(Face { pixels, app_face: use_startup, runs: LayoutCache.new(font, 256, 262144) })
-        i
+        self.add_face(font, pixels, use_startup)
+    }
+
+    priv fn add_face(&mut self, font: Font, pixels: f64, app_face: bool): usize {
+        self.faces.push(
+            Face {
+                id: self.next_face,
+                painted: false,
+                pixels,
+                app_face,
+                runs: LayoutCache.new(font, 256, 262144),
+            },
+        )
+        self.next_face += 1
+        self.faces.len() - 1
     }
 
     /// Measure one line using the same cached font and shaping as painting. Both values use
@@ -458,7 +515,7 @@ TextAtlas {
     }
 
     priv fn color_tile(&mut self, face: usize, glyph: u32, phase_x: u32, phase_y: u32): Option<ColorTile> {
-        let key = glyph_key(face, glyph, phase_x, phase_y)
+        let key = glyph_key(self.faces[face].id, glyph, phase_x, phase_y)
         if self.slots.contains_key(&key) {
             return Option.None
         }
@@ -470,10 +527,11 @@ TextAtlas {
     }
 
     priv fn lookup(&mut self, face: usize, glyph: u32, phase_x: u32, phase_y: u32): Slot {
-        let key = glyph_key(face, glyph, phase_x, phase_y)
+        let key = glyph_key(self.faces[face].id, glyph, phase_x, phase_y)
         if let Option.Some(cached) = self.slots.get(&key) {
             return *cached
         }
+        self.rasterized += 1
         let mask = self.faces[face].runs.font().rasterize(glyph)
         let mut slot = Slot { page: 0, x: 0, y: 0, width: 0, height: 0, left: 0, top: 0 }
         if mask.width > 0 && mask.height > 0 {
@@ -498,18 +556,57 @@ TextAtlas {
 
     // Called after the last line to freeze each modified page once, not once per glyph.
     fn finish(&mut self, frame: &mut DisplayList) {
-        let mut i: usize = 0
-        while i < self.pages.len() {
-            self.pages[i].finish(frame)
-            i += 1
+        let mut painted = List<bool>.with_capacity(self.pages.len())
+        for i in 0..self.pages.len() {
+            painted.push(self.pages[i].finish(frame))
         }
         // Never evict a page still being assembled. Frames own the final immutable copies.
-        if self.pages.len() > 24 || self.faces.len() > 16 || self.slots.len() > 8192 {
-            self.pages.clear()
-            self.faces.truncate(if self.pinned { 1 } else { 0 })
-            self.slots.clear()
-            self.colors.tiles.clear()
+        if self.pages.len() > IDLE_PAGES || self.faces.len() > IDLE_FACES || self.slots.len() > IDLE_SLOTS {
+            self.evict(&painted)
         }
+        for i in 0..self.faces.len() {
+            self.faces[i].painted = false
+        }
+    }
+
+    // Keep what this frame painted, oldest first up to the active limits. A
+    // screen that needs even more keeps the same glyphs hot on every frame
+    // instead of replacing all of them in turn.
+    priv fn evict(&mut self, painted: &List<bool>) {
+        let mut faces = Set<usize>.new()
+        let mut kept = List<Face>.new()
+        for (i, face) in mem.take(&mut self.faces).into_iter().enumerate() {
+            if (self.pinned && i == 0) || (face.painted && kept.len() < ACTIVE_FACES) {
+                let _ = faces.insert(face.id)
+                kept.push(face)
+            }
+        }
+        self.faces = kept
+        let mut bytes: usize = 0
+        let mut places = List<Option<usize>>.with_capacity(painted.len())
+        let mut pages = List<Page>.new()
+        for (i, page) in mem.take(&mut self.pages).into_iter().enumerate() {
+            if painted[i] && bytes + page.bytes() <= ACTIVE_BYTES {
+                bytes += page.bytes()
+                places.push(Option.Some(pages.len()))
+                pages.push(page)
+            } else {
+                places.push(Option.None)
+            }
+        }
+        self.pages = pages
+        let mut slots = Map<u64, Slot>.new()
+        for (key, slot) in self.slots {
+            if slots.len() == ACTIVE_SLOTS || !faces.contains(&((key >> 36) as usize)) {
+                continue
+            }
+            let mut moved = slot
+            if slot.width > 0 {
+                moved.page = places[slot.page] orelse continue
+            }
+            let _ = slots.insert(key, moved)
+        }
+        self.slots = slots
     }
 
     /// Draw one shaped line at the given baseline. Shaping advances remain fractional;
@@ -586,11 +683,13 @@ TextAtlas {
                 }
                 if self.colors.limit > 0 {
                     if let Option.Some(tile) = self.color_tile(face, glyph.id, phase_x, phase_y) {
+                        self.faces[face].painted = true
                         tile.paint(frame, paint_x, paint_y, scale, color)
                         i += 1
                         continue
                     }
                 }
+                self.faces[face].painted = true
                 let slot = self.lookup(face, glyph.id, phase_x, phase_y)
                 if slot.width > 0 {
                     let id = self.pages[slot.page].bind(frame)

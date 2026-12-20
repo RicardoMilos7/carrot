@@ -17,6 +17,23 @@ priv fn equal(a: Rect, b: Rect): bool {
     a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height
 }
 
+// The largest box of the requested ratio inside a slot, or None for ordinary
+// sizing. Explicit limits win: the other dimension follows a limited one, and
+// only two conflicting limits can distort the box.
+priv fn ratio_box<M>(element: &Element<M>, width: f64, height: f64): Option<(f64, f64)> {
+    if !element.derives_height() {
+        return Option.None
+    }
+    let ratio = element.ratio()
+    let limits = element.limits
+    let w = clamp(width.min(height * ratio), limits.min_width, limits.max_width)
+    let h = clamp(w / ratio, limits.min_height, limits.max_height)
+    if h * ratio < w && element.preferred_width < 0.0 {
+        return Option.Some((clamp(h * ratio, limits.min_width, limits.max_width), h))
+    }
+    Option.Some((w, h))
+}
+
 priv fn cross_offset(align: Align, room: f64): f64 {
     match align {
         Align.Center => room / 2.0,
@@ -161,10 +178,24 @@ priv fn natural<M>(
         h = item.preferred_height
     }
     let limits = item.limits
+    let ratio = item.ratio()
+    if item.is_adaptive() && item.preferred_width < 0.0 {
+        // The chosen branch must not feed back into the width that chose it.
+        w = pad
+    }
+    if ratio > 0.0 && item.preferred_height < 0.0 {
+        h = clamp(w, limits.min_width, limits.max_width) / ratio
+        let limited = clamp(h, limits.min_height, limits.max_height)
+        if limited != h && item.preferred_width < 0.0 {
+            w = limited * ratio
+        }
+    } else if ratio > 0.0 && item.preferred_width < 0.0 {
+        w = clamp(h, limits.min_height, limits.max_height) * ratio
+    }
     (
         clamp(w, limits.min_width, limits.max_width),
         clamp(h, limits.min_height, limits.max_height),
-        responsive && item.preferred_height < 0.0,
+        (responsive || ratio > 0.0 || item.is_adaptive()) && item.preferred_height < 0.0,
     )
 }
 
@@ -264,7 +295,10 @@ priv fn grid_tracks<M>(nodes: &List<Node<M>>, index: usize, width: f64): (List<f
             }
             let row = seq / n
             responsive = responsive || c.width_sensitive
-            rows[row] = rows[row].max(c.natural_height)
+            // A ratio's height is only known once its track has a width.
+            if width < 0.0 || !c.element.derives_height() {
+                rows[row] = rows[row].max(c.natural_height)
+            }
             let auto = match item.tracks[column] {
                 Track.Auto => true,
                 Track.Fraction(_) => width < 0.0,
@@ -380,7 +414,10 @@ priv fn mirror(rect: Rect, box: Rect, rtl: bool): Rect {
 // Compute the allocated width before choosing a child's cross-axis height. Ordinary
 // subtrees take the fast path and reuse the bottom-up intrinsic measurement.
 priv fn child_width<M>(child: &Node<M>, available: f64, align: Align): f64 {
-    let desired = if align == Align.Stretch { available } else { available.min(child.natural_width) }
+    // An explicit dimension beside a ratio fixes the width, so it cannot stretch.
+    let el = &child.element
+    let fixed = el.ratio() > 0.0 && (el.preferred_width >= 0.0 || el.preferred_height >= 0.0)
+    let desired = if align == Align.Stretch && !fixed { available } else { available.min(child.natural_width) }
     clamp(desired, child.element.limits.min_width, child.element.limits.max_width)
 }
 
@@ -427,6 +464,9 @@ priv fn height_for_width<M>(nodes: &List<Node<M>>, index: usize, width: f64): f6
     let kind = item.kind
     let pad = 2.0 * item.inset
     let room = (width - pad).max(0.0)
+    if item.derives_height() {
+        return clamp(width / item.ratio(), item.limits.min_height, item.limits.max_height)
+    }
     if let Option.Some(options) = item.paragraph_options() {
         return clamp(node.paragraph_height(options, room) + pad, item.limits.min_height, item.limits.max_height)
     }
@@ -485,6 +525,38 @@ priv fn height_for_width<M>(nodes: &List<Node<M>>, index: usize, width: f64): f6
     clamp(height + pad, item.limits.min_height, item.limits.max_height)
 }
 
+// Where each sticky child of a column goes: its ordinary place, or the top of
+// the nearest scroll view, limited by the next sticky sibling and by the end of
+// the column. An outer view only clips the result.
+priv fn pinned_headers<M>(
+    nodes: &List<Node<M>>,
+    indices: &List<usize>,
+    sizes: &List<f64>,
+    area: Rect,
+    view: f64,
+    start: f64,
+    step: f64,
+): List<(usize, f64)> {
+    let mut pins = List<(usize, f64)>.new()
+    let mut top = area.y + start
+    for k in 0..indices.len() {
+        if nodes[indices[k]].element.is_sticky() {
+            pins.push((k, top))
+        }
+        top += sizes[k] + step
+    }
+    // The last header may stay until the column ends, not until its spacing.
+    let mut limit = (top - step).max(area.y + area.height)
+    let mut i = pins.len()
+    while i > 0 {
+        i -= 1
+        let (k, flow) = pins[i]
+        pins[i].1 = flow.max(view.min(limit - sizes[k]))
+        limit = flow
+    }
+    pins
+}
+
 priv fn flex_line<M>(
     tree: &mut Tree<M>,
     parent: usize,
@@ -530,6 +602,14 @@ priv fn flex_line<M>(
     let remainder = if scrolling { 0.0 } else { distribute(&tree.nodes, indices, &mut sizes, horizontal, space) }
     let (offset, extra) = spacing(justify, indices.len(), remainder)
     let mut pos = origin + offset
+    let mut pins = List<(usize, f64)>.new()
+    if let Option.Some(view) = tree.pin_top {
+        if !horizontal && !tree.nodes[parent].modal_menu() {
+            pins = pinned_headers(&tree.nodes, indices, &sizes, area, view, pos, gap + extra)
+        }
+    }
+    let mut pin: usize = 0
+    let mut below = clip
     for k in 0..indices.len() {
         let idx = indices[k]
         let (low, high) = main_limit(tree.nodes[idx].element.limits, !horizontal)
@@ -541,13 +621,41 @@ priv fn flex_line<M>(
         }
         let desired = if align == Align.Stretch { cross } else { basis.min(cross) }
         let size = clamp(desired, low, high)
-        let shift = cross_offset(align, cross - size)
-        let rect = if horizontal {
-            Rect.new(area.x + pos, area.y + shift, sizes[k], size)
+        let (slot_w, slot_h) = if horizontal {
+            (sizes[k], cross)
         } else {
-            Rect.new(area.x + shift, area.y + pos, size, sizes[k])
+            (child_width(&tree.nodes[idx], cross, align), sizes[k])
         }
-        place(tree, idx, mirror(rect, area, rtl), clip)
+        let (w, h) = if let Option.Some(box) = ratio_box(&tree.nodes[idx].element, slot_w, slot_h) {
+            box
+        } else if horizontal {
+            (sizes[k], size)
+        } else if tree.nodes[idx].element.ratio() > 0.0 {
+            (slot_w, sizes[k])
+        } else {
+            (size, sizes[k])
+        }
+        let shift = cross_offset(align, cross - if horizontal { h } else { w })
+        let rect = if horizontal {
+            Rect.new(area.x + pos, area.y + shift, w, h)
+        } else {
+            Rect.new(area.x + shift, area.y + pos, w, h)
+        }
+        if pin < pins.len() && pins[pin].0 == k {
+            let top = pins[pin].1
+            pin += 1
+            place(tree, idx, mirror(Rect.new(rect.x, top, w, h), area, rtl), clip)
+            // Clip what follows instead of painting over it. Pixels, hits and
+            // semantics then agree without a second copy of the header.
+            let edge = tree.nodes[idx].bounds.y + tree.nodes[idx].bounds.height
+            below = if edge > clip.y {
+                clip.intersection(Rect.new(clip.x, edge, clip.width, clip.height))
+            } else {
+                clip
+            }
+        } else {
+            place(tree, idx, mirror(rect, area, rtl), below)
+        }
         pos += sizes[k] + gap + extra
     }
 }
@@ -600,8 +708,16 @@ priv fn arrange_grid<M>(tree: &mut Tree<M>, parent: usize, area: Rect, clip: Rec
             let col = seq % cols.len()
             let row = seq / cols.len()
             let limits = tree.nodes[child].element.limits
-            let w = clamp(cols[col], limits.min_width, limits.max_width)
-            let h = clamp(rows[row], limits.min_height, limits.max_height)
+            let (w, h) =
+                ratio_box(
+                    &tree.nodes[child].element,
+                    child_width(&tree.nodes[child], cols[col], Align.Stretch),
+                    rows[row],
+                )
+                orelse (
+                    child_width(&tree.nodes[child], cols[col], Align.Stretch),
+                    clamp(rows[row], limits.min_height, limits.max_height),
+                )
             let cell = Rect.new(left, top, w, h)
             // Fixed tracks stay fixed even if a cell's explicit minimum is wider.
             // Its clipped paint and hit area must not cover an adjacent column.
@@ -655,10 +771,16 @@ priv fn place<M>(tree: &mut Tree<M>, index: usize, requested: Rect, ancestor: Re
     let clip = rect.intersection(ancestor)
     let paragraph_width = (requested.width - 2.0 * tree.nodes[index].element.inset).max(0.0)
     tree.nodes[index].arrange_paragraph(paragraph_width)
-    if !tree.nodes[index].layout_dirty && equal(tree.nodes[index].bounds, rect) && equal(tree.nodes[index].clip, clip) {
+    if tree.nodes[index].element.is_adaptive() {
+        // Its own snapping must not move a breakpoint with the DPI.
+        tree.nodes[index].content_width = paragraph_width
+    }
+    let same = equal(tree.nodes[index].bounds, rect) && equal(tree.nodes[index].clip, clip)
+    if same && !tree.nodes[index].layout_dirty && !tree.repin {
         return
     }
     tree.arranged += 1
+    let moved = tree.nodes[index].bounds.y != rect.y
     tree.nodes[index].bounds = rect
     tree.nodes[index].clip = clip
     tree.nodes[index].layout_dirty = false
@@ -730,7 +852,12 @@ priv fn place<M>(tree: &mut Tree<M>, index: usize, requested: Rect, ancestor: Re
             tree.nodes[index].content_width = w
             tree.nodes[index].content_height = h
             let bounds = Rect.new(area.x - sx, area.y - sy, w, h)
+            let outer = (tree.pin_top, tree.repin)
+            tree.pin_top = Option.Some(area.y)
+            tree.repin = moved
             place(tree, child, bounds, child_clip)
+            tree.pin_top = outer.0
+            tree.repin = outer.1
         } else if !flow && !grid {
             let limits = tree.nodes[child].element.limits
             let cw = child_width(&tree.nodes[child], area.width, align)
@@ -739,7 +866,9 @@ priv fn place<M>(tree: &mut Tree<M>, index: usize, requested: Rect, ancestor: Re
             } else {
                 area.height.min(height_for_width(&tree.nodes, child, cw))
             }
-            let ch = clamp(h, limits.min_height, limits.max_height)
+            let (cw, ch) =
+                ratio_box(&tree.nodes[child].element, cw, area.height)
+                orelse (cw, clamp(h, limits.min_height, limits.max_height))
             let x = area.x + cross_offset(align, area.width - cw)
             let y = area.y + cross_offset(align, area.height - ch)
             place(tree, child, mirror(Rect.new(x, y, cw, ch), area, rtl), child_clip)
@@ -787,6 +916,7 @@ Tree<M> {
         }
         self.dirty = true
         self.layout()
+        self.settle_branches()
     }
 
     // A wheel or assistive scroll may have deliberately left keyboard focus
@@ -859,9 +989,13 @@ Tree<M> {
             self.height = h
             self.dirty = true
             self.layout()
+            self.settle_branches()
             self.reveal_menu_focus()
-            if let Option.Some((index, id)) = focus {
-                self.reveal_hidden_focus(index, id)
+            if let Option.Some((_, id)) = focus {
+                // A new branch can move or remove the focused control.
+                if let Option.Some(index) = self.index_of(id) {
+                    self.reveal_hidden_focus(index, id)
+                }
             }
             self.reveal_resized()
         }
@@ -883,6 +1017,7 @@ Tree<M> {
             } else {
                 self.arrange()
             }
+            self.settle_branches()
             self.reveal_resized()
         }
     }
@@ -941,6 +1076,8 @@ Tree<M> {
             clamp(self.height, limits.min_height, limits.max_height),
         )
         let viewport = Rect.new(0.0, 0.0, self.width, self.height)
+        self.pin_top = Option.None
+        self.repin = false
         place(self, 0, rect, viewport)
         self.animations.set_viewport(viewport)
         self.animations.sync(&mut self.nodes, &self.changes, self.reduced_motion)
@@ -960,6 +1097,8 @@ Tree<M> {
         while slot < self.popovers.len() {
             let index = self.popovers[slot]
             let bounds = self.panel_rect(index, viewport)
+            self.pin_top = Option.None
+            self.repin = false
             place(self, index, bounds, viewport)
             slot += 1
         }

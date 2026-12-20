@@ -347,3 +347,139 @@ focus after deletion, independent windows, and scrolling to a hidden item.
 carrot test packages/radish/examples/focus_effects.ct
 carrot run packages/radish/examples/focus_effects.ct
 ```
+
+## Record and replay a session
+
+A `Replay` is a list of steps in a small text format: `click`, `focus`,
+`hover`, `press`, `type`, `resize`, `advance`, `reply` and `capture`. Running it
+drives a `Driver` and keeps the semantic tree and a screenshot at each
+`capture`, so a bug report can become a test. `FakeReplies` answers the app's
+requests by name, and `ReplayRun.difference` explains the first difference
+between two runs.
+
+```carrot
+use radish.{App, Driver, Element, FakeReplies, Replay, button}
+
+struct Counter {
+    count: i32,
+}
+
+Counter : App<i32> {
+    fn view(&self): Element<i32> {
+        button("Add to {self.count}").on_press(1).key("add")
+    }
+
+    fn update(&mut self, value: i32) {
+        self.count += value
+    }
+}
+
+fn main() {
+    let mut driver = Driver<Counter, i32>.new(Counter { count: 0 }, 160.0, 60.0)
+    let replay = Replay.parse("radish-replay-1\nclick add\nclick add\ncapture twice\n").unwrap()
+    let run = replay.run(&mut driver, &FakeReplies<i32>.none()).unwrap()
+    assert_eq(driver.program.model.count, 2)
+    assert(run.captures[0].tree.as_str().contains("Button \"Add to 2\""))
+}
+```
+
+## Keep a gallery of component stories
+
+`Stories` renders each component in every `StoryVariant` you add: a theme, a
+viewport and scale, and a locale. `capture()` returns the screenshots,
+`compare(golden, tolerance)` reports new, changed and missing images against a
+folder, and `approve` accepts the ones you name. `StoryReport.write` saves the
+differences for review. `packages/radish/examples/component_stories.ct` has a
+command line around them.
+
+```carrot fragment
+let mut stories = Stories<Msg>.new()
+stories.variant(StoryVariant.new("light", Theme.light())).unwrap()
+stories.variant(StoryVariant.new("dark", Theme.dark()).viewport(320.0, 200.0, 2.0)).unwrap()
+stories.add("save", "Save button", |variant| button("Save").on_press(Msg.Save)).unwrap()
+let report = stories.compare("stories/golden").unwrap()
+assert(report.passed())
+```
+
+## Audit color contrast
+
+`driver.contrast_audit(keys)` measures text, icons and focus rings against what
+is painted behind them, also hovered and focused, for the given keys or every
+widget when the list is empty. Text needs 4.5:1, or 3:1 from 24 logical pixels;
+icons and focus rings need 3:1. Content over images or custom drawing is
+reported as unknown, never as a pass. Nothing is sent to the app.
+
+```carrot
+use radish.{App, Driver, Element, Theme, button}
+
+struct Page {}
+
+Page : App<i32> {
+    fn view(&self): Element<i32> {
+        button("Save").on_press(1).key("save")
+    }
+}
+
+fn main() {
+    let mut driver = Driver<Page, i32>.new(Page {}, 120.0, 40.0)
+    for theme in [Theme.light(), Theme.dark()] {
+        driver.set_theme(theme)
+        assert(driver.contrast_audit(["save"]).failures().is_empty())
+    }
+}
+```
+
+## Trace effects and view updates
+
+`program.trace_effects(capacity)` records when each timer, request and stream
+is started, cancelled, replaced and delivered, on the logical clock, in a ring
+of `capacity` records. With `watch_late` set it also reports a request whose
+reply arrives after it was cancelled. `effect_trace().export()` gives the
+timeline as text.
+
+```carrot
+use radish.{App, Effect, EffectStage, Element, Program, text}
+
+struct Model {}
+
+Model : App<i32> {
+    fn view(&self): Element<i32> {
+        text<i32>("Ready")
+    }
+}
+
+fn main() {
+    let mut program = Program<Model, i32>.new(Model {}, 120.0, 60.0)
+    program.trace_effects(64)
+    program.submit(Effect<i32>.after(50, 1))
+    program.advance(50)
+    let trace = program.effect_trace().unwrap()
+    assert_eq(trace.records()[1].stage, EffectStage.Delivered)
+}
+```
+
+`tree.trace_reconciliation(limit)` explains the latest view commit: for each
+widget, whether it was mounted, reused, reordered, memoized or retired, and why.
+`losses()` lists retired widgets that held focus, a caret or undo history, or a
+scroll offset, which usually means a key is missing or changed.
+
+```carrot
+use radish.{Tree, text}
+
+fn main() {
+    let mut tree = Tree<i32>.new(100.0, 40.0)
+    tree.trace_reconciliation(32)
+    tree.rebuild(text<i32>("Ready"))
+    tree.rebuild(text<i32>("Done"))
+    let text = tree.reconcile_trace().unwrap().export()
+    assert_eq(text.as_str(), "generation 2\n#1 Text at 0 in #0 reused: same kind and key\n")
+}
+```
+
+## Test offline collaboration
+
+`packages/radish/examples/offline_collaboration.ct` runs two editors of one
+document without a network. Edits travel as operations that can be delayed,
+repeated and reordered; both sides converge, and concurrent edits to one field
+show as a conflict to resolve. Its tests compare the two windows' screenshots
+after delivering the same operations in different orders.

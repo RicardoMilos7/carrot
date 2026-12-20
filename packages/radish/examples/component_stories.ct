@@ -1,0 +1,124 @@
+//! Screenshots of three components across a small matrix of theme, language,
+//! direction, viewport and scale. Compare with approved images, write a static
+//! HTML report of the differences, and approve new images only on request:
+//!
+//!     carrot run component_stories.ct -- compare <golden directory> <report directory>
+//!     carrot run component_stories.ct -- approve <golden directory> [names...]
+//!
+//! Without names, `approve` takes every new or changed image. The images come
+//! from the embedded font and fixed data, so they are the same on every machine.
+use std.env
+use std.process
+
+use radish.{
+    Align,
+    LayoutDirection,
+    Replay,
+    Stories,
+    StoryVariant,
+    Theme,
+    UiLocale,
+    button,
+    checkbox,
+    column,
+    progress,
+    row,
+    text,
+}
+
+fn spanish(variant: &StoryVariant): bool {
+    variant.name.as_str().contains("es")
+}
+
+fn catalog(): Stories<i32> {
+    let mut rtl = UiLocale.english()
+    rtl.direction = LayoutDirection.Rtl
+    let mut stories = Stories<i32>.new()
+    stories.variant(StoryVariant.new("light-en", Theme.light()).viewport(240.0, 96.0, 1.0)).unwrap()
+    stories.variant(StoryVariant.new("dark-es-2x", Theme.dark()).viewport(240.0, 96.0, 2.0)).unwrap()
+    stories.variant(StoryVariant.new("light-rtl-wide", Theme.light()).viewport(360.0, 96.0, 1.0).locale(rtl)).unwrap()
+    stories
+        .add("save-button", "Save button", |variant: &StoryVariant| {
+            let label = if spanish(variant) { "Guardar cambios" } else { "Save changes" }
+            column([button(label).on_press(1).key("save")]).padding(12.0)
+        })
+        .unwrap()
+    let focus = Replay.parse("radish-replay-1\nfocus agree\n").unwrap()
+    stories
+        .add_after("terms-focused", "Focused checkbox", focus, |variant: &StoryVariant| {
+            let label = if spanish(variant) { "Acepto las condiciones" } else { "I accept the terms" }
+            column([checkbox(label, true).on_press(2).key("agree")]).padding(12.0)
+        })
+        .unwrap()
+    stories
+        .add("upload-progress", "Upload progress", |variant: &StoryVariant| {
+            let label = if spanish(variant) { "Subiendo 3 de 5" } else { "Uploading 3 of 5" }
+            column([row([text<i32>(label)]).align_children(Align.Center), progress<i32>(0.6, label).key("bar")])
+                .padding(12.0)
+                .spacing(8.0)
+        })
+        .unwrap()
+    stories
+}
+
+fn main(): Result<()> {
+    let args = env.args()
+    let stories = catalog()
+    if args.len() >= 4 && args[1].as_str() == "compare" {
+        let report = stories.compare(args[2].as_str())?
+        report.write(args[3].as_str())?
+        let pending = report.pending()
+        println("{report.results.len()} images, {pending.len()} to review: {pending.join(", ")}")
+        if !report.passed() {
+            process.exit(1)
+        }
+        return Result.Ok(())
+    }
+    if args.len() >= 3 && args[1].as_str() == "approve" {
+        let mut names = List<String>.new()
+        for i in 3..args.len() {
+            names.push(args[i].clone())
+        }
+        if names.is_empty() {
+            names = stories.compare(args[2].as_str())?.pending()
+        }
+        println("approved {stories.approve(args[2].as_str(), &names)?} images")
+        return Result.Ok(())
+    }
+    eprintln("usage: component_stories compare <golden> <report> | approve <golden> [names...]")
+    process.exit(2)
+}
+
+use std.fs
+use std.io.read_to_string
+use std.path.Path
+
+use graphics
+use tempfile.TempDir
+
+test "the matrix is nine images and the same on every run" {
+    let shots = catalog().capture().unwrap()
+    assert_eq(shots.len(), 9)?
+    assert_eq(shots[1].name.as_str(), "save-button.dark-es-2x")?
+    assert_eq(shots[1].image.width(), 480)?
+    let again = catalog().capture().unwrap()
+    for i in 0..shots.len() {
+        assert(graphics.compare_images(&shots[i].image, &again[i].image, 0).matches())?
+    }
+}
+
+test "review writes a bounded HTML report and approval is explicit" {
+    let root = TempDir.new().unwrap()
+    let golden = Path.new(root.path()).join("golden").as_str().to_string()
+    let output = Path.new(root.path()).join("report").as_str().to_string()
+    let stories = catalog()
+    let first = stories.compare(golden.as_str()).unwrap()
+    assert_eq(first.pending().len(), 9)?
+    first.write(output.as_str(), 4).unwrap()
+    let page = read_to_string(Path.new(output.as_str()).join("index.html").as_str()).unwrap()
+    assert(page.as_str().contains("save-button.light-en"))?
+    assert(!fs.exists(golden.as_str()))?
+    let one = List<String>.from(["save-button.light-en".to_string()])
+    assert_eq(stories.approve(golden.as_str(), &one).unwrap(), 1)?
+    assert_eq(stories.compare(golden.as_str()).unwrap().pending().len(), 8)?
+}

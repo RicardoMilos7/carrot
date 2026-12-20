@@ -1,0 +1,400 @@
+//! Opt-in explanation of the latest view commit: why each widget kept its
+//! state, moved, mounted, or retired. Records hold widget IDs, kinds, and
+//! positions. They never hold keys, labels, or editor text.
+
+priv use retained.{Node, Plan, Tree}
+priv use tree.Kind
+
+/// What happened to one widget in a commit. `Memoized` means that a whole
+/// unchanged subtree was kept; its descendants have no records of their own.
+///
+/// ```
+/// use radish.ReconcileOutcome
+/// assert(ReconcileOutcome.Reused != ReconcileOutcome.Mounted)
+/// ```
+enum ReconcileOutcome : Copy, Clone, Eq, Debug {
+    Mounted,
+    Reused,
+    Reordered,
+    Memoized,
+    Retired,
+}
+
+/// Why a widget had that outcome.
+///
+/// ```
+/// use radish.ReconcileReason
+/// assert(ReconcileReason.KindChanged != ReconcileReason.KeyChanged)
+/// ```
+enum ReconcileReason : Copy, Clone, Eq, Debug {
+    /// The same kind and key were found under the same parent.
+    Matched,
+    /// The subtree's revision did not change.
+    SameRevision,
+    /// An unkeyed widget appeared where there was none.
+    Inserted,
+    /// No sibling had this key in the previous view.
+    NewKey,
+    /// The widget at this place or with this key had another kind.
+    KindChanged,
+    /// The widget at this place had another key, or gained or lost one.
+    KeyChanged,
+    /// A popover moved to another anchor.
+    AnchorChanged,
+    /// The parent is new, so its content is new too.
+    NewParent,
+    /// The view no longer has this widget.
+    Removed,
+    /// The parent retired and took this widget with it.
+    ParentRetired,
+}
+
+/// One explained widget. `replaced` is the ID of the retired widget whose place
+/// this one took, or 0. The `lost_` fields are set on retired widgets only.
+///
+/// ```
+/// # use radish.{ReconcileOutcome, ReconcileReason, Tree, text}
+/// let mut tree = Tree<i32>.new(100.0, 40.0)
+/// tree.trace_reconciliation(32)
+/// tree.rebuild(text<i32>("Ready"))
+/// let decision = tree.reconcile_trace().unwrap().explain(1).unwrap()
+/// assert_eq(decision.outcome, ReconcileOutcome.Mounted)
+/// assert_eq(decision.reason, ReconcileReason.Inserted)
+/// ```
+struct ReconcileDecision : Copy, Clone, Eq, Debug {
+    id: usize,
+    parent: usize,
+    ordinal: usize,
+    kind: Kind,
+    outcome: ReconcileOutcome,
+    reason: ReconcileReason,
+    replaced: usize,
+    lost_focus: bool,
+    lost_caret: bool,
+    lost_scroll: bool,
+}
+
+/// A rejected view: two siblings shared a key. `parent` is the mounted parent,
+/// or 0 when the parent was new, and `ordinal` is the second sibling's place.
+///
+/// ```
+/// # use radish.{Tree, column, text}
+/// let mut tree = Tree<i32>.new(100.0, 40.0)
+/// tree.trace_reconciliation(32)
+/// assert(!tree.try_rebuild(column([text<i32>("A").key("same"), text<i32>("B").key("same")])))
+/// assert_eq(tree.reconcile_trace().unwrap().duplicate.unwrap().ordinal, 1)
+/// ```
+struct DuplicateKey : Copy, Clone, Eq, Debug {
+    parent: usize,
+    kind: Kind,
+    ordinal: usize,
+}
+
+/// The decisions of the latest commit, up to a fixed limit. Changes win over
+/// plain reuse when space runs out, and `omitted` counts what was left out.
+///
+/// ```
+/// # use radish.{Tree, text, text_input}
+/// let mut tree = Tree<i32>.new(100.0, 40.0)
+/// tree.trace_reconciliation(32)
+/// tree.rebuild(text<i32>("Ready"))
+/// tree.rebuild(text_input<i32>(""))
+/// let trace = tree.reconcile_trace().unwrap()
+/// assert_eq(trace.generation, 2)
+/// assert(trace.export().as_str().contains("kind changed, took the place of #1"))
+/// ```
+struct ReconcileTrace {
+    /// Commits since tracing began.
+    generation: u64,
+    /// Decisions that did not fit.
+    omitted: usize,
+    /// The rejected view since the latest commit, if there was one.
+    duplicate: Option<DuplicateKey>,
+    priv limit: usize,
+    priv entries: List<ReconcileDecision>,
+    // A mounted widget and the old position whose state it did not receive.
+    priv places: List<(usize, usize)>,
+}
+
+ReconcileTrace {
+    priv fn new(limit: usize): ReconcileTrace {
+        ReconcileTrace {
+            generation: 0,
+            omitted: 0,
+            duplicate: Option.None,
+            limit: limit.max(1),
+            entries: List<ReconcileDecision>.new(),
+            places: List<(usize, usize)>.new(),
+        }
+    }
+
+    /// Widgets in document order, then retired widgets with children first.
+    fn decisions(&self): &List<ReconcileDecision> {
+        &self.entries
+    }
+
+    /// The decision for one widget ID, also for one that retired.
+    fn explain(&self, id: usize): Option<ReconcileDecision> {
+        for item in self.entries {
+            if item.id == id {
+                return Option.Some(item)
+            }
+        }
+        Option.None
+    }
+
+    /// Widgets that retired with focus, an editor's caret and undo history, or
+    /// a scroll offset. An empty list means that the commit lost no such state.
+    fn losses(&self): List<ReconcileDecision> {
+        let mut found = List<ReconcileDecision>.new()
+        for item in self.entries {
+            if item.lost_focus || item.lost_caret || item.lost_scroll {
+                found.push(item)
+            }
+        }
+        found
+    }
+
+    /// One line per decision. It holds no keys, labels, or editor text.
+    fn export(&self): String {
+        let mut out = String.from("generation {self.generation}\n")
+        for item in self.entries {
+            let outcome = match item.outcome {
+                ReconcileOutcome.Mounted => "mounted",
+                ReconcileOutcome.Reused => "reused",
+                ReconcileOutcome.Reordered => "reordered",
+                ReconcileOutcome.Memoized => "memoized",
+                ReconcileOutcome.Retired => "retired",
+            }
+            let reason = match item.reason {
+                ReconcileReason.Matched => "same kind and key",
+                ReconcileReason.SameRevision => "same revision",
+                ReconcileReason.Inserted => "inserted",
+                ReconcileReason.NewKey => "new key",
+                ReconcileReason.KindChanged => "kind changed",
+                ReconcileReason.KeyChanged => "key changed",
+                ReconcileReason.AnchorChanged => "anchor changed",
+                ReconcileReason.NewParent => "new parent",
+                ReconcileReason.Removed => "removed",
+                ReconcileReason.ParentRetired => "parent retired",
+            }
+            out.push_str("#{item.id} {item.kind:?} at {item.ordinal} in #{item.parent} {outcome}: {reason}")
+            if item.replaced != 0 {
+                out.push_str(", took the place of #{item.replaced}")
+            }
+            if item.lost_focus {
+                out.push_str(", lost focus")
+            }
+            if item.lost_caret {
+                out.push_str(", lost caret and undo")
+            }
+            if item.lost_scroll {
+                out.push_str(", lost scroll offset")
+            }
+            out.push_str("\n")
+        }
+        if self.omitted != 0 {
+            out.push_str("{self.omitted} decisions omitted\n")
+        }
+        if let Option.Some(found) = self.duplicate {
+            out.push_str("rejected a view: duplicate key at {found.ordinal} in #{found.parent}\n")
+        }
+        out
+    }
+
+    priv fn begin(&mut self) {
+        self.generation += 1
+        self.omitted = 0
+        self.duplicate = Option.None
+        self.entries.clear()
+        self.places.clear()
+    }
+
+    priv fn push(&mut self, decision: ReconcileDecision) {
+        if self.entries.len() >= self.limit {
+            self.omitted += 1
+            if decision.reason == ReconcileReason.Matched {
+                return
+            }
+            for i in 0..self.entries.len() {
+                if self.entries[i].reason == ReconcileReason.Matched {
+                    let _ = self.entries.remove(i)
+                    self.entries.push(decision)
+                    return
+                }
+            }
+            return
+        }
+        self.entries.push(decision)
+    }
+}
+
+// Filled beside the match plan, only while a tree is traced.
+struct PlanReasons {
+    items: List<(ReconcileReason, usize)>,
+    // The old widget at the next child's place, if any.
+    near: usize,
+    new_parent: bool,
+    duplicate: Option<DuplicateKey>,
+}
+
+PlanReasons {
+    fn new(): PlanReasons {
+        PlanReasons {
+            items: List<(ReconcileReason, usize)>.new(),
+            near: usize.MAX,
+            new_parent: false,
+            duplicate: Option.None,
+        }
+    }
+}
+
+Tree<M> {
+    /// Start explaining view commits. Each commit replaces the last one's
+    /// records, up to `limit` of them. An untraced tree does no extra work.
+    ///
+    /// ```
+    /// # use radish.{Tree, text}
+    /// let mut tree = Tree<i32>.new(100.0, 40.0)
+    /// tree.trace_reconciliation(32)
+    /// tree.rebuild(text<i32>("Ready"))
+    /// tree.rebuild(text<i32>("Done"))
+    /// let text = tree.reconcile_trace().unwrap().export()
+    /// assert_eq(text.as_str(), "generation 2\n#1 Text at 0 in #0 reused: same kind and key\n")
+    /// ```
+    fn trace_reconciliation(&mut self, limit: usize) {
+        self.reconcile = Option.Some(Heap.new(ReconcileTrace.new(limit)))
+    }
+
+    /// Stop explaining commits and release the records.
+    fn stop_reconcile_trace(&mut self) {
+        self.reconcile = Option.None
+    }
+
+    /// The latest commit's decisions, or `None` when the tree is not traced.
+    fn reconcile_trace(&self): Option<&ReconcileTrace> {
+        if let Option.Some(trace) = self.reconcile {
+            return Option.Some(&*trace)
+        }
+        Option.None
+    }
+
+    priv fn trace_plan(&self, plan: &mut Plan) {
+        if self.reconcile.is_some() {
+            plan.reasons = Option.Some(Heap.new(PlanReasons.new()))
+        }
+    }
+
+    priv fn trace_commit(&mut self) {
+        if let Option.Some(mut trace) = self.reconcile {
+            (*trace).begin()
+        }
+    }
+
+    priv fn trace_memoized_root(&mut self) {
+        let id = self.nodes[0].id
+        let kind = self.nodes[0].element.kind
+        if let Option.Some(mut trace) = self.reconcile {
+            (*trace).begin()
+            (*trace).push(ReconcileDecision {
+                id,
+                parent: 0,
+                ordinal: 0,
+                kind,
+                outcome: ReconcileOutcome.Memoized,
+                reason: ReconcileReason.SameRevision,
+                replaced: 0,
+                lost_focus: false,
+                lost_caret: false,
+                lost_scroll: false,
+            })
+        }
+    }
+
+    priv fn trace_rejection(&mut self, plan: &Plan) {
+        if let Option.Some(mut trace) = self.reconcile {
+            if let Option.Some(reasons) = plan.reasons {
+                (*trace).duplicate = (*reasons).duplicate
+            }
+        }
+    }
+
+    // `kept` is how an old widget was matched; None means that it is new.
+    priv fn trace_mounted(
+        &mut self,
+        plan: &Plan,
+        slot: usize,
+        id: usize,
+        parent: usize,
+        ordinal: usize,
+        kind: Kind,
+        kept: Option<ReconcileOutcome>,
+    ) {
+        // The root is its own parent in the arena.
+        let owner: usize = if parent < self.nodes.len() { self.nodes[parent].id } else { 0 }
+        if let Option.Some(mut trace) = self.reconcile {
+            let mut reason = ReconcileReason.Matched
+            if let Option.Some(reasons) = plan.reasons {
+                let (found, place) = (*reasons).items[slot]
+                reason = if kept == Option.Some(ReconcileOutcome.Memoized) {
+                    ReconcileReason.SameRevision
+                } else {
+                    found
+                }
+                if kept.is_none() && place != usize.MAX {
+                    (*trace).places.push((id, place))
+                }
+            }
+            (*trace).push(ReconcileDecision {
+                id,
+                parent: owner,
+                ordinal,
+                kind,
+                outcome: kept orelse ReconcileOutcome.Mounted,
+                reason,
+                replaced: 0,
+                lost_focus: false,
+                lost_caret: false,
+                lost_scroll: false,
+            })
+        }
+    }
+
+    // Call after every surviving old widget gave up its ID.
+    priv fn trace_retired(&mut self, old: &List<Node<M>>, start: usize, end: usize) {
+        if let Option.Some(mut trace) = self.reconcile {
+            let mut i = end
+            while i > start {
+                i -= 1
+                let node = &old[i]
+                if node.id == 0 {
+                    continue
+                }
+                let owner: usize = if i == 0 { 0 } else { old[node.parent].id }
+                (*trace).push(ReconcileDecision {
+                    id: node.id,
+                    parent: owner,
+                    ordinal: node.ordinal,
+                    kind: node.element.kind,
+                    outcome: ReconcileOutcome.Retired,
+                    reason: if owner == 0 { ReconcileReason.Removed } else { ReconcileReason.ParentRetired },
+                    replaced: 0,
+                    lost_focus: node.focused,
+                    lost_caret: !node.editing.is_empty(),
+                    lost_scroll: node.scroll_x != 0.0 || node.scroll_y != 0.0,
+                })
+            }
+            for k in 0..(*trace).places.len() {
+                let (id, place) = (*trace).places[k]
+                if place >= start && place < end && old[place].id != 0 {
+                    for n in 0..(*trace).entries.len() {
+                        if (*trace).entries[n].id == id {
+                            (*trace).entries[n].replaced = old[place].id
+                        }
+                    }
+                }
+            }
+            (*trace).places.clear()
+        }
+    }
+}

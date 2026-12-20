@@ -3,9 +3,11 @@
 priv use std.mem
 
 priv use assets.Assets
+priv use effect_trace.{EffectKind, EffectStage, EffectTrace, EffectTracer}
 priv use events.Input
 priv use focus_request.{FocusRequest, ScopedFocus}
 priv use retained.Tree
+priv use spatial_focus.Direction
 priv use tree.Element
 
 /// The model owns all durable application data. A view is an owned, passive
@@ -371,6 +373,17 @@ Effect<M> {
         Effect<M>.one(Operation.Focus(FocusRequest.Blur))
     }
 
+    /// Move focus by position inside the current `spatial_focus` region, after
+    /// the next view is committed. This is how a D-pad handler moves focus.
+    ///
+    /// ```
+    /// # use radish.{Direction, Effect}
+    /// let _ = Effect<i32>.focus_direction(Direction.Left)
+    /// ```
+    fn focus_direction(direction: Direction): Effect<M> {
+        Effect<M>.one(Operation.Focus(FocusRequest.Toward(direction)))
+    }
+
     /// Install effects in order, including nested batches. Replies may arrive in any order.
     fn batch<const N: usize>(items: [Effect<M>; N]): Effect<M> {
         let mut effect = Effect<M>.none()
@@ -569,6 +582,7 @@ struct Program<A: App<M>, M: Clone> {
     frames: u64,
     priv window_request: Option<WindowRequest>,
     priv focus_request: Option<ScopedFocus>,
+    priv tracer: Option<Heap<EffectTracer<M>>>,
 }
 
 Program<A, M>
@@ -600,6 +614,7 @@ where
             frames: 0,
             window_request: Option.None,
             focus_request: Option.None,
+            tracer: Option.None,
         }
         program.submit(initial)
         program
@@ -615,7 +630,10 @@ where
     // A stopped runner keeps its model inspectable, not its effect queue.
     // Dropping unsubscribes sources and abandons already-started replies.
     priv fn abandon_work(&mut self) {
-        drop(self.take_work())
+        let mut work = self.take_work()
+        // A stopped program keeps its timeline for inspection.
+        self.tracer = work.trace_abandon(self.tree.now_ms)
+        drop(work)
         self.timer_cursor = 0
         self.source_cursor = 0
     }
@@ -710,6 +728,7 @@ where
             source_cursor: self.source_cursor,
             window_request: self.window_request.take(),
             focus_request: self.focus_request.take(),
+            tracer: self.tracer.take(),
         }
     }
 
@@ -722,10 +741,12 @@ where
         self.source_cursor = work.source_cursor
         self.window_request = work.window_request
         self.focus_request = work.focus_request
+        self.tracer = work.tracer
     }
 
     priv fn schedule(&mut self, delay: u64, period: u64, message: M): usize {
         let mut work = self.take_work()
+        work.trace_clock(self.tree.now_ms)
         let id = work.schedule(self.tree.now_ms, delay, period, message, Option.None, String.new())
         self.restore_work(work)
         id
@@ -761,6 +782,7 @@ where
 
     priv fn attach(&mut self, source: any Source<M>, once: bool): usize {
         let mut work = self.take_work()
+        work.trace_clock(self.tree.now_ms)
         let id = work.attach(source, Option.None, once, String.new())
         self.restore_work(work)
         id
@@ -771,20 +793,93 @@ where
         for i in 0..self.timers.len() {
             if self.timers[i].id == id {
                 let _ = self.timers.remove(i)
+                self.trace_cancelled(id)
                 return true
             }
         }
         for i in 0..self.clocks.len() {
             if self.clocks[i].id == id {
                 let _ = self.clocks.remove(i)
+                self.trace_cancelled(id)
                 return true
             }
         }
         for i in 0..self.subscriptions.len() {
             if self.subscriptions[i].id == id {
-                let _ = self.subscriptions.remove(i)
+                let source = self.subscriptions.remove(i)
+                if let Option.Some(mut tracer) = self.tracer {
+                    (*tracer).set_now(self.tree.now_ms)
+                    (*tracer).retire(source, EffectStage.Cancelled)
+                }
                 return true
             }
+        }
+        false
+    }
+
+    priv fn trace_cancelled(&mut self, id: usize) {
+        if let Option.Some(mut tracer) = self.tracer {
+            (*tracer).set_now(self.tree.now_ms)
+            (*tracer).finish(id, EffectStage.Cancelled)
+        }
+    }
+
+    /// Start recording a bounded, payload-free timeline of this program's
+    /// timers, requests and streams. A program that is never traced keeps no
+    /// records. Work that is already live is enrolled, but its start is not
+    /// recorded. Tracing again begins an empty timeline.
+    ///
+    /// A superseded or cancelled request is normally released at once, so its
+    /// late reply cannot be seen. `watch_late` keeps up to 32 such requests
+    /// until they settle, to record the suppressed reply. Use it for
+    /// development only: a source that stops its work on drop stops later.
+    ///
+    /// ```
+    /// # use radish.{App, Effect, EffectStage, Element, Program, text}
+    /// # struct Model {}
+    /// # Model : App<i32> { fn view(&self): Element<i32> { text<i32>("Ready") } }
+    /// let mut program = Program<Model, i32>.new(Model {}, 120.0, 60.0)
+    /// assert(program.effect_trace().is_none())
+    /// program.trace_effects(64)
+    /// program.submit(Effect<i32>.after(50, 1))
+    /// program.advance(50)
+    /// let trace = program.effect_trace().unwrap()
+    /// assert_eq(trace.records()[1].stage, EffectStage.Delivered)
+    /// assert_eq(trace.records()[1].at_ms, 50)
+    /// ```
+    fn trace_effects(&mut self, capacity: usize, watch_late: bool = false) {
+        let mut tracer = EffectTracer<M>.new(capacity, watch_late)
+        tracer.set_now(self.tree.now_ms)
+        for timer in self.timers {
+            tracer.enroll(timer.id, EffectKind.Timer, timer.scope.as_str(), &timer.key)
+        }
+        for clock in self.clocks {
+            let key = Option.Some(clock.key.clone())
+            tracer.enroll(clock.id, EffectKind.Clock, clock.scope.as_str(), &key)
+        }
+        for source in self.subscriptions {
+            let kind = if source.once { EffectKind.Request } else { EffectKind.Stream }
+            tracer.enroll(source.id, kind, source.scope.as_str(), &source.key)
+        }
+        self.tracer = Option.Some(Heap.new(tracer))
+    }
+
+    /// Stop tracing and release the timeline with any watched late requests.
+    fn stop_effect_trace(&mut self) {
+        self.tracer = Option.None
+    }
+
+    /// The effect timeline, or `None` when this program is not traced.
+    fn effect_trace(&self): Option<&EffectTrace> {
+        if let Option.Some(tracer) = self.tracer {
+            return Option.Some(&(*tracer).log)
+        }
+        Option.None
+    }
+
+    priv fn watches_late(&self): bool {
+        if let Option.Some(tracer) = self.tracer {
+            return (*tracer).watching()
         }
         false
     }
@@ -798,7 +893,7 @@ where
             || !self.tree.queued.is_empty() {
             return 0
         }
-        let mut delay = if self.subscriptions.is_empty() { idle_ms } else { idle_ms.min(16) }
+        let mut delay = if self.subscriptions.is_empty() && !self.watches_late() { idle_ms } else { idle_ms.min(16) }
         for timer in self.timers {
             delay = delay.min(timer.due.saturating_sub(self.tree.now_ms))
         }
@@ -823,7 +918,7 @@ where
     /// Process at most budget ready messages. Empty producers never block the UI thread.
     /// Rotate the starting point after a full budget so busy streams cannot starve peers.
     fn poll_sources(&mut self, budget: usize) {
-        if budget != 0 && !self.subscriptions.is_empty() {
+        if budget != 0 && (!self.subscriptions.is_empty() || self.watches_late()) {
             let mut work = self.take_work()
             let now = self.tree.now_ms
             let count = work.poll(now, &mut self.model, budget, |owner: &mut A, msg: M| owner.update_effect(msg))
@@ -844,6 +939,7 @@ struct EffectQueue<M> {
     priv source_cursor: usize,
     priv window_request: Option<WindowRequest>,
     priv focus_request: Option<ScopedFocus>,
+    priv tracer: Option<Heap<EffectTracer<M>>>,
 }
 
 EffectQueue<M> where M: Clone {
@@ -857,6 +953,7 @@ EffectQueue<M> where M: Clone {
             source_cursor: 0,
             window_request: Option.None,
             focus_request: Option.None,
+            tracer: Option.None,
         }
     }
 
@@ -893,7 +990,67 @@ EffectQueue<M> where M: Clone {
         Option.None
     }
 
+    priv fn trace_clock(&mut self, now: u64) {
+        if let Option.Some(mut tracer) = self.tracer {
+            (*tracer).set_now(now)
+        }
+    }
+
+    priv fn trace_start(&mut self, token: usize, kind: EffectKind, scope: str, key: &Option<String>) {
+        if let Option.Some(mut tracer) = self.tracer {
+            (*tracer).enroll(token, kind, scope, key)
+            (*tracer).mark(token, EffectStage.Started)
+        }
+    }
+
+    priv fn trace_mark(&mut self, token: usize, stage: EffectStage) {
+        if let Option.Some(mut tracer) = self.tracer {
+            (*tracer).mark(token, stage)
+        }
+    }
+
+    priv fn trace_finish(&mut self, token: usize, stage: EffectStage) {
+        if let Option.Some(mut tracer) = self.tracer {
+            (*tracer).finish(token, stage)
+        }
+    }
+
+    // Record what discard_scope is about to release. Requests move to the
+    // tracer, which may watch them for a late reply.
+    priv fn trace_discard(&mut self, path: str) {
+        if let Option.Some(mut tracer) = self.tracer {
+            for timer in self.timers {
+                if timer.scope.as_str().starts_with(path) {
+                    (*tracer).finish(timer.id, EffectStage.Cancelled)
+                }
+            }
+            for clock in self.clocks {
+                if clock.scope.as_str().starts_with(path) {
+                    (*tracer).finish(clock.id, EffectStage.Cancelled)
+                }
+            }
+            let mut i: usize = 0
+            while i < self.subscriptions.len() {
+                if self.subscriptions[i].scope.as_str().starts_with(path) {
+                    (*tracer).retire(self.subscriptions.remove(i), EffectStage.Cancelled)
+                } else {
+                    i += 1
+                }
+            }
+        }
+    }
+
+    priv fn trace_abandon(&mut self, now: u64): Option<Heap<EffectTracer<M>>> {
+        self.trace_clock(now)
+        self.trace_discard("")
+        if let Option.Some(mut tracer) = self.tracer {
+            (*tracer).drop_late()
+        }
+        self.tracer.take()
+    }
+
     fn submit(&mut self, now: u64, effect: Effect<M>) {
+        self.trace_clock(now)
         for item in effect.operations.into_iter() {
             match item.action {
                 Operation.Schedule(key, delay, period, message) => {
@@ -902,26 +1059,31 @@ EffectQueue<M> where M: Clone {
                 Operation.Clock(key, period, make) => {
                     let scope = item.scope
                     let lookup = Option.Some(key.clone())
-                    self.cancel_timer(&lookup, scope.as_str())
+                    self.cancel_timer(&lookup, scope.as_str(), EffectStage.Superseded)
                     let id = self.next_token
                     self.next_token += 1
+                    self.trace_start(id, EffectKind.Clock, scope.as_str(), &lookup)
                     self.clocks.push(
                         ClockTimer<M> { id, key, scope, due: now.saturating_add(period), period, last: now, make },
                     )
                 }
                 Operation.Request(key, launch) => {
                     if key.is_some() {
-                        self.cancel_task(&key, item.scope.as_str())
+                        self.cancel_task(&key, item.scope.as_str(), EffectStage.Superseded)
                     }
                     let _ = self.attach(launch(), key, true, item.scope)
                 }
                 Operation.Stream(key, launch) => {
                     let key = Option.Some(key)
-                    self.cancel_task(&key, item.scope.as_str())
+                    self.cancel_task(&key, item.scope.as_str(), EffectStage.Superseded)
                     let _ = self.attach(launch(), key, false, item.scope)
                 }
-                Operation.CancelTimer(key) => { self.cancel_timer(&Option.Some(key), item.scope.as_str()) }
-                Operation.CancelTask(key) => { self.cancel_task(&Option.Some(key), item.scope.as_str()) }
+                Operation.CancelTimer(key) => {
+                    self.cancel_timer(&Option.Some(key), item.scope.as_str(), EffectStage.Cancelled)
+                }
+                Operation.CancelTask(key) => {
+                    self.cancel_task(&Option.Some(key), item.scope.as_str(), EffectStage.Cancelled)
+                }
                 Operation.CancelScope => { self.discard_scope(item.scope.as_str()) }
                 Operation.Focus(request) => {
                     // Use the last requested target for this committed view.
@@ -940,6 +1102,7 @@ EffectQueue<M> where M: Clone {
     // Compact in token order. Cancellation from inside update may remove
     // many siblings of the triggering item; the pump resumes by ascending ID.
     priv fn discard_scope(&mut self, path: str) {
+        self.trace_discard(path)
         if self.focus_request.is_some_and(|pending| pending.scope.as_str().starts_with(path)) {
             self.focus_request = Option.None
         }
@@ -975,11 +1138,12 @@ EffectQueue<M> where M: Clone {
         self.subscriptions.truncate(kept)
     }
 
-    priv fn cancel_timer(&mut self, key: &Option<String>, scope: str) {
+    priv fn cancel_timer(&mut self, key: &Option<String>, scope: str, stage: EffectStage) {
         for i in 0..self.timers.len() {
             let same = self.timers[i].key == *key && self.timers[i].scope.as_str() == scope
             if same {
-                let _ = self.timers.remove(i)
+                let token = self.timers.remove(i).id
+                self.trace_finish(token, stage)
                 return
             }
         }
@@ -987,18 +1151,22 @@ EffectQueue<M> where M: Clone {
             for i in 0..self.clocks.len() {
                 let same = self.clocks[i].key.as_str() == name.as_str() && self.clocks[i].scope.as_str() == scope
                 if same {
-                    let _ = self.clocks.remove(i)
+                    let token = self.clocks.remove(i).id
+                    self.trace_finish(token, stage)
                     return
                 }
             }
         }
     }
 
-    priv fn cancel_task(&mut self, key: &Option<String>, scope: str) {
+    priv fn cancel_task(&mut self, key: &Option<String>, scope: str, stage: EffectStage) {
         for i in 0..self.subscriptions.len() {
             let same = self.subscriptions[i].key == *key && self.subscriptions[i].scope.as_str() == scope
             if same {
-                let _ = self.subscriptions.remove(i)
+                let source = self.subscriptions.remove(i)
+                if let Option.Some(mut tracer) = self.tracer {
+                    (*tracer).retire(source, stage)
+                }
                 return
             }
         }
@@ -1014,10 +1182,11 @@ EffectQueue<M> where M: Clone {
         scope: String,
     ): usize {
         if key.is_some() {
-            self.cancel_timer(&key, scope.as_str())
+            self.cancel_timer(&key, scope.as_str(), EffectStage.Superseded)
         }
         let id = self.next_token
         self.next_token += 1
+        self.trace_start(id, EffectKind.Timer, scope.as_str(), &key)
         self.timers.push(Timer<M> { id, key, scope, due: now.saturating_add(delay), period, message })
         id
     }
@@ -1025,6 +1194,8 @@ EffectQueue<M> where M: Clone {
     priv fn attach(&mut self, source: any Source<M>, key: Option<String>, once: bool, scope: String): usize {
         let id = self.next_token
         self.next_token += 1
+        let kind = if once { EffectKind.Request } else { EffectKind.Stream }
+        self.trace_start(id, kind, scope.as_str(), &key)
         self.subscriptions.push(Subscription<M> { id, key, scope, once, source })
         id
     }
@@ -1039,6 +1210,7 @@ EffectQueue<M> where M: Clone {
         if budget == 0 || (self.timers.is_empty() && self.clocks.is_empty()) {
             return 0
         }
+        self.trace_clock(now)
         // Only tokens live at entry are eligible this turn. A reply can
         // cancel other work or enqueue more work, including zero-delay timers.
         let cutoff = self.next_token
@@ -1125,8 +1297,10 @@ EffectQueue<M> where M: Clone {
                 let i = timer.unwrap()
                 let period = self.timers[i].period
                 if period == 0 {
+                    self.trace_finish(id, EffectStage.Delivered)
                     self.timers.remove(i).message
                 } else {
+                    self.trace_mark(id, EffectStage.Delivered)
                     let message = self.timers[i].message.clone()
                     let next = period - ((now - self.timers[i].due) % period)
                     self.timers[i].due = now.saturating_add(next)
@@ -1142,6 +1316,7 @@ EffectQueue<M> where M: Clone {
                     ticks: (late / period).saturating_add(1),
                 }
                 let message = self.clocks[i].make(sample)
+                self.trace_mark(id, EffectStage.Delivered)
                 if now == u64.MAX {
                     let _ = self.clocks.remove(i)
                 } else {
@@ -1180,11 +1355,13 @@ EffectQueue<M> where M: Clone {
             let period = self.timers[i].period
             if period == 0 {
                 let timer = self.timers.remove(i)
+                self.trace_finish(id, EffectStage.Delivered)
                 self.submit(now, update(model, timer.message))
             } else {
                 let message = self.timers[i].message.clone()
                 let next = period - ((now - self.timers[i].due) % period)
                 self.timers[i].due = now.saturating_add(next)
+                self.trace_mark(id, EffectStage.Delivered)
                 self.submit(now, update(model, message))
             }
             left -= 1
@@ -1209,6 +1386,10 @@ EffectQueue<M> where M: Clone {
         update: F,
     ): usize {
         let cutoff = self.next_token
+        if let Option.Some(mut tracer) = self.tracer {
+            (*tracer).set_now(now)
+            (*tracer).poll_late()
+        }
         let mut left = budget
         while left > 0 && !self.subscriptions.is_empty() {
             let before = left
@@ -1248,6 +1429,10 @@ EffectQueue<M> where M: Clone {
                     // Retire first: an update may install another task under the same key.
                     if self.subscriptions[i].once {
                         let _ = self.subscriptions.remove(i)
+                        self.trace_mark(id, EffectStage.Settled)
+                        self.trace_finish(id, EffectStage.Delivered)
+                    } else {
+                        self.trace_mark(id, EffectStage.Delivered)
                     }
                     self.submit(now, update(model, message))
                     left -= 1
@@ -1263,6 +1448,7 @@ EffectQueue<M> where M: Clone {
                 Poll.Pending => { i += 1 }
                 Poll.Closed => {
                     let _ = self.subscriptions.remove(i)
+                    self.trace_finish(id, EffectStage.Settled)
                 }
             }
         }

@@ -1,0 +1,145 @@
+//! Tooltips stay under the pointer, never block input, and close on Escape.
+priv use editor_widget.text_input
+priv use events.{Input, Key, Modifiers}
+priv use render.Renderer
+priv use retained.Tree
+priv use tree.{Element, button, column, stack}
+priv use widgets.dialog
+
+// The hint button sits above a wide button that its tooltip covers.
+priv fn view(): Element<i32> {
+    stack([
+        button("Hint").on_press(1).key("hint").tooltip("What this button does").width(60.0).height(20.0).at(70.0, 10.0),
+        button("Under").on_press(2).key("under").width(200.0).height(40.0).at(0.0, 35.0),
+        button("Away").on_press(3).key("away").width(40.0).height(20.0).at(0.0, 90.0),
+    ])
+}
+
+priv fn scene(): Tree<i32> {
+    let mut tree = Tree<i32>.new(200.0, 120.0)
+    tree.rebuild(view())
+    tree
+}
+
+priv fn paint(tree: &Tree<i32>) {
+    let mut renderer = Renderer.new()
+    renderer.paint(tree, 200, 120, 1.0)
+}
+
+priv fn shown(tree: &Tree<i32>): bool {
+    tree.tooltip_target().is_some() && tree.tooltip_target() == tree.find_key("hint")
+}
+
+priv fn hover_hint(tree: &mut Tree<i32>) {
+    let _ = tree.dispatch(Input.Move(100.0, 20.0))
+    tree.advance_visual(500)
+    paint(&*tree)
+}
+
+priv fn press(tree: &mut Tree<i32>, key: Key): Option<i32> {
+    tree.dispatch(Input.KeyDown(key, Modifiers.none()))
+}
+
+test "a hovered tooltip stays while the pointer crosses the gap and rests on it" {
+    let mut tree = scene()
+    hover_hint(&mut tree)
+    assert(shown(&tree))?
+    for y in [31.0, 33.0, 36.0, 45.0] {
+        let _ = tree.dispatch(Input.Move(100.0, y))
+        tree.advance_visual(700)
+        paint(&tree)
+        assert(shown(&tree))?
+    }
+    // The control below keeps its ordinary hover.
+    assert_eq(tree.hover_id, tree.nodes[tree.find_key("under").unwrap()].id)?
+    let _ = tree.dispatch(Input.Move(20.0, 100.0))
+    assert(!shown(&tree))?
+}
+
+test "a tooltip shown by focus also stays under the pointer" {
+    let mut tree = scene()
+    let _ = tree.next_focus(false)
+    tree.advance_visual(500)
+    paint(&tree)
+    assert(shown(&tree))?
+    let _ = tree.dispatch(Input.Move(100.0, 45.0))
+    assert(shown(&tree))?
+    let _ = tree.dispatch(Input.Move(20.0, 100.0))
+    assert(!shown(&tree))?
+    assert_eq(tree.focus_id, tree.nodes[tree.find_key("hint").unwrap()].id)?
+}
+
+test "a click on a tooltip reaches the control below it" {
+    let mut tree = scene()
+    hover_hint(&mut tree)
+    let _ = tree.dispatch(Input.Move(100.0, 45.0))
+    assert(shown(&tree))?
+    let _ = tree.dispatch(Input.Down(100.0, 45.0))
+    assert(!shown(&tree))?
+    assert_eq(tree.dispatch(Input.Up(100.0, 45.0)), Option.Some(2))?
+    assert(!shown(&tree))?
+}
+
+test "Escape closes the tooltip alone and it returns only after leaving the anchor" {
+    let mut tree = Tree<i32>.new(200.0, 120.0)
+    // Without the tooltip, Escape would activate the shortcut.
+    let build = || view().child(button("Quit").on_press(9).shortcut(Key.Escape, Modifiers.none()).at(150.0, 90.0))
+    tree.rebuild(build())
+    let away = tree.nodes[tree.find_key("away").unwrap()].id
+    let _ = tree.focus(away)
+    hover_hint(&mut tree)
+    let hovered = tree.hover_id
+    assert_eq(press(&mut tree, Key.Escape), Option.None)?
+    assert(!shown(&tree))?
+    assert_eq((tree.focus_id, tree.hover_id), (away, hovered))?
+    let _ = tree.dispatch(Input.Move(105.0, 22.0))
+    tree.advance_visual(2000)
+    tree.rebuild(build())
+    tree.advance_visual(2000)
+    assert(!shown(&tree))?
+    // A closed tooltip no longer takes the key.
+    assert_eq(press(&mut tree, Key.Escape), Option.Some(9))?
+    let _ = tree.dispatch(Input.Move(20.0, 100.0))
+    hover_hint(&mut tree)
+    assert(shown(&tree))?
+}
+
+test "a closed focus tooltip returns when focus comes back" {
+    let mut tree = scene()
+    let _ = tree.next_focus(false)
+    tree.advance_visual(500)
+    assert(shown(&tree))?
+    let _ = press(&mut tree, Key.Escape)
+    assert(!shown(&tree))?
+    let _ = tree.next_focus(false)
+    let _ = tree.next_focus(true)
+    tree.advance_visual(500)
+    assert(shown(&tree))?
+}
+
+test "a removed anchor takes its tooltip away even under the pointer" {
+    let mut tree = scene()
+    hover_hint(&mut tree)
+    let _ = tree.dispatch(Input.Move(100.0, 45.0))
+    tree.rebuild(stack([button("Under").on_press(2).key("under").width(200.0).height(40.0).at(0.0, 35.0)]))
+    assert(tree.tooltip_target().is_none())?
+    let _ = tree.dispatch(Input.Move(101.0, 45.0))
+    tree.advance_visual(1000)
+    assert(tree.tooltip_target().is_none())?
+}
+
+test "a dialog and an input method keep their Escape before a tooltip" {
+    let mut tree = Tree<i32>.new(300.0, 200.0)
+    tree.rebuild(stack([
+            dialog("Edit", column([text_input<i32>("ab").key("field").tooltip("Help").on_input(|_: String| 5)]), 7),
+        ]))
+    let field = tree.nodes[tree.find_key("field").unwrap()].id
+    let _ = tree.focus(field)
+    tree.advance_visual(500)
+    assert(tree.tooltip_target().is_some())?
+    let _ = tree.dispatch(Input.Preedit("x".to_string()))
+    assert_eq(press(&mut tree, Key.Escape), Option.None)?
+    assert(tree.tooltip_target().is_some())?
+    let _ = tree.dispatch(Input.Preedit(String.new()))
+    assert_eq(press(&mut tree, Key.Escape), Option.Some(7))?
+}

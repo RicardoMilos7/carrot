@@ -1,0 +1,114 @@
+// Warm redraws of text that needs more faces and pages than the idle budget.
+// Reports glyph rasterizations, texture bytes sent to the GPU and frame times,
+// and checks that the last GPU frame equals the CPU one.
+use std.time.Instant
+
+use gpu.{Device, Queue, Texture}
+use graphics.{ColorType, Image, compare_images}
+
+use radish.{DisplayList, GpuPainter, Software, TextAtlas}
+
+const WIDTH: u32 = 960
+const HEIGHT: u32 = 720
+const FRAMES: usize = 20
+
+// One line per size, and ideographs that are all different.
+priv fn sizes(frame: &mut DisplayList, atlas: &mut TextAtlas, count: usize) {
+    let mut y = 4.0
+    for i in 0..count {
+        let size = 10.0 + i as f64
+        let _ = atlas.line(frame, "Size {i} carrot", 4.0, y, 400.0, size + 2.0, 0.0, size, 0x202020ff)
+        y += size * 0.6 + 2.0
+    }
+}
+
+priv fn ideographs(frame: &mut DisplayList, atlas: &mut TextAtlas, rows: usize, size: f64, left: f64) {
+    for row in 0..rows {
+        let mut text = String.new()
+        for column in 0..(16 as usize) {
+            text.push((0x4e00 as u32 + (row * 16 + column) as u32 * 7).to_char().unwrap())
+        }
+        let y = 4.0 + row as f64 * (size + 4.0)
+        let _ = atlas.line(frame, text.as_str(), left, y, 540.0, size, 0.0, size, 0x104080ff)
+    }
+}
+
+// Distinct large letters fill pages even where no ideograph face is installed.
+priv fn letters(frame: &mut DisplayList, atlas: &mut TextAtlas) {
+    for size in [100.0, 118.0, 136.0] {
+        for row in 0..(6 as usize) {
+            let mut text = String.new()
+            for column in 0..(16 as usize) {
+                if row * 16 + column < 94 {
+                    text.push((33 as u32 + (row * 16 + column) as u32).to_char().unwrap())
+                }
+            }
+            let _ = atlas.line(frame, text.as_str(), 2.0, row as f64 * 116.0, 900.0, size, 0.0, size, 0x804020ff)
+        }
+    }
+}
+
+priv fn record(atlas: &mut TextAtlas, scene: usize, tick: usize): DisplayList {
+    let mut frame = DisplayList.new(WIDTH as i32, HEIGHT as i32, 0xffffffff)
+    match scene {
+        0 => sizes(&mut frame, atlas, 12),
+        1 => sizes(&mut frame, atlas, 30),
+        2 => ideographs(&mut frame, atlas, 20, 30.0, 410.0),
+        3 => letters(&mut frame, atlas),
+        _ => {
+            sizes(&mut frame, atlas, 30)
+            ideographs(&mut frame, atlas, 5, 120.0, 410.0)
+        }
+    }
+    // A blinking caret makes every frame different without new text.
+    frame.rect(2.0, 2.0, 1.0, 12.0, 0.0, if tick % 2 == 0 { 0x000000ff } else { 0xffffffff })
+    atlas.finish(&mut frame)
+    frame
+}
+
+priv fn run(name: str, scene: usize, system: bool, device: &mut Device, target: &Texture, queue: &Queue): Result<()> {
+    let mut atlas = TextAtlas.new()
+    atlas.use_system_fonts(system)
+    let mut painter = GpuPainter.new()
+    painter.paint(record(&mut atlas, scene, 0), device, target)?
+    queue.on_submitted_work_done()?
+    let cold = atlas.rasterizations()
+    let mut uploaded: usize = 0
+    let mut samples = List<u64>.new()
+    for tick in 1..(FRAMES + 1) {
+        let start = Instant.now()
+        painter.paint(record(&mut atlas, scene, tick), device, target)?
+        queue.on_submitted_work_done()?
+        samples.push(start.elapsed().as_micros())
+        uploaded += painter.stats.uploaded_bytes as usize
+    }
+    samples.sort()
+    let warm = atlas.rasterizations() - cold
+    println(
+        "{name}: cold {cold} glyphs; per warm frame {warm / FRAMES} glyphs, {uploaded / FRAMES} bytes uploaded, median {samples[FRAMES / 2]}us",
+    )
+    let mut software = Software.new()
+    let mut fresh = TextAtlas.new()
+    software.paint(record(&mut fresh, scene, FRAMES))
+    if !system {
+        let gpu = Image.from_raw(WIDTH, HEIGHT, ColorType.Rgba8, device.read_rgba(target)?).unwrap()
+        assert(compare_images(&gpu, &software.image().unwrap(), 2).matches())
+    }
+    Result.Ok(())
+}
+
+fn main(): Result<()> {
+    let mut device = Device.open()?
+    println("adapter {:?}", device.info())
+    let queue = device.queue()?
+    let target = device.render_target(WIDTH, HEIGHT)?
+    for system in [false, true] {
+        println(if system { "system font" } else { "embedded font" })
+        run("12 sizes", 0, system, &mut device, &target, &queue)?
+        run("30 sizes", 1, system, &mut device, &target, &queue)?
+        run("320 ideographs at 30 px", 2, system, &mut device, &target, &queue)?
+        run("282 letters at 100 to 136 px", 3, system, &mut device, &target, &queue)?
+        run("30 sizes and 80 ideographs at 120 px", 4, system, &mut device, &target, &queue)?
+    }
+    Result.Ok(())
+}

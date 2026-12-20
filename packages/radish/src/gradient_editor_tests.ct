@@ -1,0 +1,171 @@
+//! Gradient stops: preview and commit, order, identity and keyboard access.
+priv use graphics.Rgba
+
+priv use app.App
+priv use color_picker.ColorEvent
+priv use driver.Driver
+priv use events.{Input, Key, Modifiers}
+priv use gradient_editor.{ColorStop, GradientEditor, GradientError, GradientEvent}
+priv use platform_access.Role
+priv use tree.Element
+
+struct Sketch {
+    editor: GradientEditor,
+    saves: usize,
+}
+
+Sketch : App<GradientEvent> {
+    fn view(&self): Element<GradientEvent> {
+        self.editor.view<GradientEvent>(338.0, |event| event).padding(0.0)
+    }
+
+    fn update(&mut self, event: GradientEvent) {
+        if self.editor.update(event).is_some() {
+            self.saves += 1
+        }
+    }
+}
+
+priv fn three(): GradientEditor {
+    GradientEditor.new("Sky", List<ColorStop>.from([
+                ColorStop.new(7, 1.0, Rgba.rgb(0, 0, 255)),
+                ColorStop.new(3, 0.0, Rgba.rgb(255, 0, 0)),
+                ColorStop.new(5, 0.5, Rgba.new(0, 255, 0, 128)),
+            ])).unwrap()
+}
+
+priv fn ids(stops: &List<ColorStop>): String {
+    let mut out = String.new()
+    for stop in *stops {
+        out.push_str("{stop.id}@{(stop.offset * 100.0 + 0.5).floor() as i32} ")
+    }
+    out
+}
+
+priv fn opened(): Driver<Sketch, GradientEvent> {
+    Driver<Sketch, GradientEvent>.new(Sketch { editor: three(), saves: 0 }, 360.0, 420.0)
+}
+
+priv fn center(d: &Driver<Sketch, GradientEvent>, key: str): (f64, f64) {
+    d.point(d.find_key(key).unwrap()).unwrap()
+}
+
+test "a drag previews, saves once on release and keeps identity and focus" {
+    let mut d = opened()
+    let id = d.find_key("stop-5").unwrap()
+    let (x, y) = center(&d, "stop-5")
+    let _ = d.input(Input.Down(x, y))
+    let _ = d.input(Input.Move(x + 80.0, y))
+    assert_eq(ids(d.program.model.editor.preview()).as_str(), "3@0 5@75 7@100 ")?
+    assert_eq(ids(d.program.model.editor.stops()).as_str(), "3@0 5@50 7@100 ")?
+    let _ = d.input(Input.Move(x + 400.0, y))
+    let _ = d.input(Input.Move(x - 80.0, y))
+    assert_eq(d.program.model.saves, 0)?
+    let _ = d.input(Input.Up(x - 80.0, y))
+    assert_eq(ids(d.program.model.editor.stops()).as_str(), "3@0 5@25 7@100 ")?
+    assert_eq(d.program.model.saves, 1)?
+    assert_eq(d.find_key("stop-5"), Option.Some(id))?
+    assert_eq(d.focused_key(), Option.Some("stop-5"))?
+}
+
+test "Escape during a drag restores the saved stops" {
+    let mut d = opened()
+    let (x, y) = center(&d, "stop-3")
+    let _ = d.input(Input.Down(x, y))
+    let _ = d.input(Input.Move(x + 100.0, y))
+    assert(d.program.model.editor.editing())?
+    let _ = d.press(Key.Escape, Modifiers.none())
+    let _ = d.input(Input.Up(x + 100.0, y))
+    assert_eq(ids(d.program.model.editor.preview()).as_str(), "3@0 5@50 7@100 ")?
+    assert_eq(d.program.model.saves, 0)?
+}
+
+test "keys move, remove and select stops, and undo restores them" {
+    let mut d = opened()
+    assert(d.focus("stop-5"))?
+    let mut shift = Modifiers.none()
+    shift.shift = true
+    let _ = d.press(Key.Right, Modifiers.none())
+    let _ = d.press(Key.Left, shift)
+    assert_eq(ids(d.program.model.editor.stops()).as_str(), "3@0 5@41 7@100 ")?
+    let _ = d.press(Key.End, Modifiers.none())
+    assert_eq(ids(d.program.model.editor.stops()).as_str(), "3@0 5@100 7@100 ")?
+    let _ = d.press(Key.Delete, Modifiers.none())
+    assert_eq(ids(d.program.model.editor.stops()).as_str(), "3@0 7@100 ")?
+    assert_eq(d.program.model.editor.selection(), 7)?
+    // Two stops are the minimum.
+    assert(d.focus("stop-7"))?
+    let _ = d.press(Key.Delete, Modifiers.none())
+    assert_eq(d.program.model.editor.stops().len(), 2)?
+    for _ in 0..4 {
+        d.program.send(GradientEvent.Undo)
+    }
+    assert_eq(ids(d.program.model.editor.stops()).as_str(), "3@0 5@50 7@100 ")?
+    assert(d.program.model.editor.update(GradientEvent.Undo).is_none())?
+    d.program.send(GradientEvent.Redo)
+    assert_eq(ids(d.program.model.editor.stops()).as_str(), "3@0 5@51 7@100 ")?
+}
+
+test "equal offsets make a hard edge and keep their order" {
+    let mut editor = three()
+    let _ = editor.update(GradientEvent.Place(3, 0.5))
+    assert_eq(ids(editor.stops()).as_str(), "3@50 5@50 7@100 ")?
+    let _ = editor.update(GradientEvent.Place(7, 0.5))
+    assert_eq(ids(editor.stops()).as_str(), "3@50 5@50 7@50 ")?
+    let _ = editor.update(GradientEvent.Nudge(3, 0.1))
+    assert_eq(ids(editor.stops()).as_str(), "5@50 7@50 3@60 ")?
+}
+
+test "a click on the bar adds an interpolated stop with a new ID" {
+    let mut d = opened()
+    let bar = d.bounds(d.find_key("bar").unwrap()).unwrap()
+    let _ = d.input(Input.Down(bar.x + bar.width * 0.25, bar.y + 5.0))
+    let _ = d.input(Input.Up(bar.x + bar.width * 0.25, bar.y + 5.0))
+    let stops = d.program.model.editor.stops()
+    assert_eq(ids(stops).as_str(), "3@0 8@25 5@50 7@100 ")?
+    assert_eq(stops[1].color, Rgba.new(128, 128, 0, 192))?
+    assert_eq(d.program.model.editor.selection(), 8)?
+}
+
+test "a color is previewed while typing and saved on commit" {
+    let mut editor = three()
+    let _ = editor.update(GradientEvent.Select(5))
+    assert(editor.update(GradientEvent.Color(ColorEvent.Edit("#01020304".to_string()))).is_none())?
+    assert_eq(editor.preview()[1].color, Rgba.new(1, 2, 3, 4))?
+    assert_eq(editor.stops()[1].color, Rgba.new(0, 255, 0, 128))?
+    let saved = editor.update(GradientEvent.Color(ColorEvent.Commit)).unwrap()
+    assert_eq(saved[1].color, Rgba.new(1, 2, 3, 4))?
+    let _ = editor.update(GradientEvent.Color(ColorEvent.Edit("#FFFFFF".to_string())))
+    let _ = editor.update(GradientEvent.Cancel)
+    assert_eq(editor.preview()[1].color, Rgba.new(1, 2, 3, 4))?
+}
+
+test "stops have accessible names, values and adjustable positions" {
+    let d = opened()
+    let stop = d.find_role(Role.Slider, "Stop 2").unwrap()
+    assert_eq(stop, d.find_key("stop-5").unwrap())?
+    let tree = d.semantics()
+    let node = tree.get(stop).unwrap()
+    assert_eq(node.value.as_str(), "00FF0080")?
+    assert_eq(node.number, Option.Some(50.0))?
+    assert(node.can_adjust && node.can_set_number && node.can_focus)?
+}
+
+test "invalid lists are refused and the preview is repeatable" {
+    let one = List<ColorStop>.from([ColorStop.new(1, 0.0, Rgba.rgb(0, 0, 0))])
+    assert_eq(GradientEditor.new("Sky", one).err(), Option.Some(GradientError.Count))?
+    let twins = List<ColorStop>.from([
+        ColorStop.new(4, 0.0, Rgba.rgb(0, 0, 0)),
+        ColorStop.new(4, 1.0, Rgba.rgb(0, 0, 0)),
+    ])
+    assert_eq(GradientEditor.new("Sky", twins).err(), Option.Some(GradientError.DuplicateId(4)))?
+    let image = opened().screenshot().unwrap()
+    assert(opened().matches(&image))?
+    // The bar starts red and ends blue.
+    let d = opened()
+    let bar = d.bounds(d.find_key("bar").unwrap()).unwrap()
+    let left = image.get_pixel(bar.x as u32 + 1, bar.y as u32 + 4).unwrap()
+    let right = image.get_pixel((bar.x + bar.width) as u32 - 2, bar.y as u32 + 4).unwrap()
+    assert(left.r > 245 && left.b < 10)?
+    assert(right.b > 245 && right.r < 10)?
+}

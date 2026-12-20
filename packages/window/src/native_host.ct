@@ -47,6 +47,7 @@ priv use native_common.{
     CW_MESSAGE_BYTES,
     CW_MESSAGE_ERROR,
     CW_MESSAGE_INFO,
+    CW_PEN,
     CW_RUMBLE_MAX_MS,
     CW_TRAY_COMMAND,
     CW_TRAY_HIDE,
@@ -1477,7 +1478,7 @@ c fn carrot_window_poll(token: u64, values: CPtr<i64>, coords: CPtr<f64>, text: 
                 budget += 1
                 continue
             }
-            if event.kind < CW_CLOSE || event.kind > CW_TRAY_COMMAND || event.length >= 1024 {
+            if event.kind < CW_CLOSE || event.kind > CW_PEN || event.length >= 1024 {
                 let _ = cw_fail_str("Native backend produced an invalid event")
                 return -1
             }

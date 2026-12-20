@@ -69,7 +69,7 @@ dependencies = ["compress"]
 name = "javascript"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:5f5c73502dca35ee8c83ad1f5f3e4d805bf9a9369604f2998914e2c43d77765f"
+checksum = "sha256:1701c6d75e405b1553a383e119df98ceb77ac39346b37c72c9f911e8f2486c9f"
 dependencies = ["json", "subprocess", "tempfile"]
 
 [[package]]
@@ -111,7 +111,7 @@ dependencies = []
 name = "radish"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:ce693316dff8bd2bc31e1153d15e5c775c86e276cc8f835230ac6061a7757f13"
+checksum = "sha256:d86b46a098190421f52dae36d3a4ec2ae218180c2fd2e5047463d164ea077df5"
 dependencies = ["audio", "collections", "datetime", "fonts", "gpu", "graphics", "images", "javascript", "json", "markdown", "tempfile", "toml", "unicode", "url", "window"]
 
 [[package]]
@@ -158,7 +158,7 @@ dependencies = ["json"]
 name = "window"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:bcd5ed89ed165a3507318221f1c7774064394d2f6373d91dbfb4a4101222fc68"
+checksum = "sha256:5fb9134e5ff595227aa4be2879562b61dfbfd815542d3d59efb3cac704fc58b8"
 dependencies = ["window_handles"]
 
 [[package]]

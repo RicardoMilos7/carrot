@@ -180,6 +180,16 @@ CARROT_UI_REQUIRE_GPU=1 CARROT_UI_TEST_BACKEND=gl carrot run --release packages/
 Run from the repository root with local HarfBuzz/FreeType. A software GPU pass
 checks pixel correctness, not physical-GPU or native-window performance.
 
+## Keep glyphs across text sizes
+
+When a frame needs more faces, pages or glyphs than the idle budget, the text
+atlas evicts only what that frame did not paint, up to its active limits, so a
+view that shows text at many sizes stops rasterizing and uploading glyphs after
+its first frame. `TextAtlas.rasterizations()` counts the work. On the measurement machine, a warm
+frame with 30 sizes went from 348 uploaded glyphs and 20.8 ms to none and
+0.25 ms. The benchmark that measured it is
+`packages/radish/benchmarks/atlas_retention.ct`; it needs a GPU provider.
+
 ## Keep the colors in a native glyph
 
 Call `renderer.set_color_budget(1048576)` to let a window retain up to

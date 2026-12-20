@@ -1,0 +1,551 @@
+//! A viewer for a diff that the app computed. It shows the two sides next to
+//! each other or one after the other, moves between changes, and can collect a
+//! decision for each change. It does not compare texts itself.
+priv use std.sync.Shared
+priv use unicode
+
+priv use data_list.VirtualList
+priv use events.{Input, Key}
+priv use tree.{Element, button, column_of, row, row_of, text}
+
+priv const ROW: f64 = 22.0
+priv const NUMBER: f64 = 44.0
+priv const NARROW: f64 = 480.0
+priv const TOOLBAR: f64 = 36.0
+
+/// A changed run of lines. `before` or `after` may be empty for a pure
+/// insertion or deletion. The ID stays with the change when the app refreshes
+/// the diff, so a decision can follow it.
+struct DiffChange : Clone, Eq, Debug {
+    id: u32,
+    before: List<String>,
+    after: List<String>,
+}
+
+/// One part of a diff, in order. Each line is without its line break.
+///
+/// ```
+/// use radish.{DiffBlock, DiffChange}
+/// let lines = List<String>.from(["fn main() {{".to_string()])
+/// let change = DiffChange { id: 1, before: List<String>.new(), after: List<String>.from(["    print(1)".to_string()]) }
+/// let blocks = List<DiffBlock>.from([DiffBlock.Same(lines), DiffBlock.Change(change)])
+/// assert_eq(blocks.len(), 2)
+/// ```
+enum DiffBlock : Clone, Eq, Debug {
+    Same(List<String>),
+    Change(DiffChange),
+}
+
+/// How the two sides are shown.
+enum DiffMode : Copy, Clone, Eq, Debug {
+    /// The sides next to each other, falling back to unified below 480 pixels.
+    Split,
+    Unified,
+}
+
+/// A decision on one change.
+enum DiffDecision : Copy, Clone, Eq, Debug {
+    Accept,
+    Reject,
+}
+
+/// Why a diff was refused.
+error enum DiffError : Copy, Clone, Eq, Debug {
+    DuplicateChange(u32) "Two changes have the ID {0}",
+    EmptyChange(u32) "Change {0} has no lines on either side",
+}
+
+/// Wrap in the app's message.
+enum DiffEvent : Clone, Debug {
+    Mode(DiffMode),
+    Next,
+    Previous,
+    /// The viewer's new size in logical pixels.
+    Resize(f64, f64),
+    Scroll(f64),
+    /// Record a decision, or clear it with `None`.
+    Decide(u32, Option<DiffDecision>),
+}
+
+priv enum Side : Copy, Clone, Eq {
+    Both,
+    Before,
+    After,
+}
+
+priv struct Line : Clone {
+    side: Side,
+    // Line numbers from 1, or 0 for no line on that side.
+    old: usize,
+    new: usize,
+    before: String,
+    after: String,
+    // The change this row belongs to.
+    change: Option<usize>,
+    first: bool,
+}
+
+/// Expand tabs to the next multiple of `width` display columns. Wide
+/// characters count two columns, as in a terminal.
+///
+/// ```
+/// assert_eq(radish.expand_tabs("a\tb", 4).as_str(), "a   b")
+/// assert_eq(radish.expand_tabs("界\tb", 4).as_str(), "界  b")
+/// ```
+fn expand_tabs(text: str, width: usize): String {
+    let stop = width.max(1)
+    let mut out = String.with_capacity(text.len())
+    let mut column: usize = 0
+    let mut at: usize = 0
+    while at < text.len() {
+        let next = unicode.next_grapheme(text, at)
+        let part = text[at..next]
+        if part == "\t" {
+            let spaces = stop - column % stop
+            for _ in 0..spaces {
+                out.push(' ')
+            }
+            column += spaces
+        } else {
+            out.push_str(part)
+            column += unicode.display_width(part)
+        }
+        at = next
+    }
+    out
+}
+
+/// A diff in the model: the blocks, the mode, the current change, and the
+/// decisions. The rows are virtualized, and each row holds both sides, so the
+/// sides always scroll together.
+///
+/// ```
+/// # use radish.{DiffBlock, DiffChange, DiffDecision, DiffEvent, DiffView}
+/// let change = DiffChange { id: 7, before: List<String>.from(["a".to_string()]), after: List<String>.from(["b".to_string()]) }
+/// let mut view = DiffView.new(List<DiffBlock>.from([DiffBlock.Change(change)]), true).unwrap()
+/// view.update(DiffEvent.Next)
+/// view.update(DiffEvent.Decide(7, Option.Some(DiffDecision.Accept)))
+/// assert_eq(view.decision(7), Option.Some(DiffDecision.Accept))
+/// ```
+struct DiffView {
+    priv blocks: List<DiffBlock>,
+    priv mode: DiffMode,
+    priv decide: bool,
+    priv width: f64,
+    priv height: f64,
+    priv list: VirtualList,
+    priv current: Option<usize>,
+    priv decisions: List<(u32, DiffDecision)>,
+    /// Columns between tab stops.
+    tab_width: usize,
+}
+
+DiffView {
+    /// A viewer for the blocks. With `decide`, each change has Accept and
+    /// Reject buttons.
+    fn new(blocks: List<DiffBlock>, decide: bool): Result<DiffView, DiffError> {
+        let mut ids = List<u32>.new()
+        for block in blocks.iter() {
+            if let DiffBlock.Change(change) = block {
+                if ids.contains(&change.id) {
+                    return Result.Err(DiffError.DuplicateChange(change.id))
+                }
+                if change.before.is_empty() && change.after.is_empty() {
+                    return Result.Err(DiffError.EmptyChange(change.id))
+                }
+                ids.push(change.id)
+            }
+        }
+        let mut out = DiffView {
+            blocks,
+            mode: DiffMode.Split,
+            decide,
+            width: 800.0,
+            height: 480.0,
+            list: VirtualList.fixed(0, ROW, 480.0 - TOOLBAR),
+            current: Option.None,
+            decisions: List<(u32, DiffDecision)>.new(),
+            tab_width: 4,
+        }
+        out.refresh()
+        Result.Ok(out)
+    }
+
+    /// The mode in use at the current width.
+    fn mode(&self): DiffMode {
+        if self.width < NARROW {
+            DiffMode.Unified
+        } else {
+            self.mode
+        }
+    }
+
+    /// The number of changes.
+    fn changes(&self): usize {
+        let mut count: usize = 0
+        for block in self.blocks.iter() {
+            if let DiffBlock.Change(_) = block {
+                count += 1
+            }
+        }
+        count
+    }
+
+    /// The current change's ID.
+    fn current(&self): Option<u32> {
+        let at = self.current?
+        let mut seen: usize = 0
+        for block in self.blocks.iter() {
+            if let DiffBlock.Change(change) = block {
+                if seen == at {
+                    return Option.Some(change.id)
+                }
+                seen += 1
+            }
+        }
+        Option.None
+    }
+
+    /// The decision on a change.
+    fn decision(&self, id: u32): Option<DiffDecision> {
+        for (change, choice) in self.decisions.iter() {
+            if change == id {
+                return Option.Some(choice)
+            }
+        }
+        Option.None
+    }
+
+    /// The first row on screen.
+    fn first_row(&self): usize {
+        self.list.window().first
+    }
+
+    priv fn lines(&self): List<Line> {
+        let unified = self.mode() == DiffMode.Unified
+        let mut out = List<Line>.new()
+        let (mut old, mut new): (usize, usize) = (1, 1)
+        let mut index: usize = 0
+        for block in self.blocks.iter() {
+            match block {
+                DiffBlock.Same(lines) => {
+                    for line in lines.iter() {
+                        let shown = expand_tabs(line.as_str(), self.tab_width)
+                        out.push(Line {
+                            side: Side.Both,
+                            old,
+                            new,
+                            before: shown.clone(),
+                            after: shown,
+                            change: Option.None,
+                            first: false,
+                        })
+                        old += 1
+                        new += 1
+                    }
+                }
+                DiffBlock.Change(change) => {
+                    let start = out.len()
+                    if unified {
+                        for line in change.before.iter() {
+                            out.push(Line {
+                                side: Side.Before,
+                                old,
+                                new: 0,
+                                before: expand_tabs(line.as_str(), self.tab_width),
+                                after: String.new(),
+                                change: Option.Some(index),
+                                first: false,
+                            })
+                            old += 1
+                        }
+                        for line in change.after.iter() {
+                            out.push(Line {
+                                side: Side.After,
+                                old: 0,
+                                new,
+                                before: String.new(),
+                                after: expand_tabs(line.as_str(), self.tab_width),
+                                change: Option.Some(index),
+                                first: false,
+                            })
+                            new += 1
+                        }
+                    } else {
+                        let rows = change.before.len().max(change.after.len())
+                        for i in 0..rows {
+                            let has_old = i < change.before.len()
+                            let has_new = i < change.after.len()
+                            out.push(Line {
+                                side: Side.Both,
+                                old: if has_old { old + i } else { 0 },
+                                new: if has_new { new + i } else { 0 },
+                                before: if has_old {
+                                    expand_tabs(change.before[i].as_str(), self.tab_width)
+                                } else {
+                                    String.new()
+                                },
+                                after: if has_new {
+                                    expand_tabs(change.after[i].as_str(), self.tab_width)
+                                } else {
+                                    String.new()
+                                },
+                                change: Option.Some(index),
+                                first: false,
+                            })
+                        }
+                        old += change.before.len()
+                        new += change.after.len()
+                    }
+                    out[start].first = true
+                    index += 1
+                }
+            }
+        }
+        out
+    }
+
+    // The first row of each change, in the mode in use.
+    priv fn starts(&self): List<usize> {
+        let mut out = List<usize>.new()
+        let lines = self.lines()
+        for i in 0..lines.len() {
+            if lines[i].first {
+                out.push(i)
+            }
+        }
+        out
+    }
+
+    priv fn refresh(&mut self) {
+        let count = self.lines().len()
+        self.list.resize((self.height - TOOLBAR).max(ROW))
+        self.list.set_count(count)
+        if let Option.Some(at) = self.current {
+            let starts = self.starts()
+            if at < starts.len() {
+                let _ = self.list.reveal(starts[at])
+            }
+        }
+    }
+
+    /// Apply an event. `Next` and `Previous` wrap around.
+    fn update(&mut self, event: DiffEvent) {
+        match event {
+            DiffEvent.Mode(mode) => {
+                self.mode = mode
+                self.refresh()
+            }
+            DiffEvent.Next | DiffEvent.Previous => {
+                let count = self.changes()
+                if count == 0 {
+                    return
+                }
+                let forward = match event {
+                    DiffEvent.Next => true,
+                    _ => false,
+                }
+                self.current = Option.Some(
+                    match self.current {
+                        Option.None => if forward { 0 } else { count - 1 }
+                        Option.Some(at) => if forward { (at + 1) % count } else { (at + count - 1) % count }
+                    },
+                )
+                let at = self.current orelse 0
+                let starts = self.starts()
+                // Put the change near the top, with one line of context.
+                let _ = self.list.scroll_to((starts[at].max(1) - 1) as f64 * ROW)
+            }
+            DiffEvent.Resize(width, height) => {
+                if width.is_finite() && height.is_finite() {
+                    self.width = width.max(0.0)
+                    self.height = height.max(0.0)
+                    self.refresh()
+                }
+            }
+            DiffEvent.Scroll(dy) => {
+                let _ = self.list.scroll_by(dy)
+            }
+            DiffEvent.Decide(id, choice) => {
+                let mut kept = List<(u32, DiffDecision)>.new()
+                for (change, old) in self.decisions.iter() {
+                    if change != id {
+                        kept.push((change, old))
+                    }
+                }
+                if let Option.Some(value) = choice {
+                    kept.push((id, value))
+                }
+                self.decisions = kept
+            }
+        }
+    }
+
+    /// The viewer at the size of the last `DiffEvent.Resize`. F7 and Shift+F7,
+    /// or Alt+Down and Alt+Up, move to the next and previous change from
+    /// anywhere inside it.
+    fn view<M>(&self, wrap: Fn(DiffEvent): M): Element<M> {
+        let route = Shared.new(wrap)
+        let send = route.get()
+        let unified = self.mode() == DiffMode.Unified
+        let count = self.changes()
+        let status = if let Option.Some(at) = self.current {
+            let starts = self.starts()
+            let lines = self.lines()
+            let line = &lines[starts[at]]
+            let number = if line.old > 0 { "line {line.old}" } else { "new line {line.new}" }
+            "Change {at + 1} of {count}, {number}"
+        } else if count == 1 {
+            "1 change".to_string()
+        } else {
+            "{count} changes"
+        }
+        let other = if self.mode == DiffMode.Split { DiffMode.Unified } else { DiffMode.Split }
+        let bar = row([
+            button("Previous").on_press(send(DiffEvent.Previous)).key("previous").width(96.0).height(28.0),
+            button("Next").on_press(send(DiffEvent.Next)).key("next").width(80.0).height(28.0),
+            button(if self.mode == DiffMode.Split { "Unified" } else { "Side by side" })
+                .on_press(send(DiffEvent.Mode(other)))
+                .key("mode")
+                .width(120.0)
+                .height(28.0),
+            text<M>(status.as_str()).key("status").live_region().ellipsize(),
+        ]).spacing(8.0).height(TOOLBAR)
+        let lines = self.lines()
+        let width = self.width
+        let current = self.current
+        let scroll = route.clone()
+        let rows = self.list.view<M, _>(
+            width,
+            |i: usize| self.row_view(&lines[i], unified, width, current, &route),
+            |dy: f64| {
+                let send = scroll.get()
+                send(DiffEvent.Scroll(dy))
+            },
+        )
+        let keys = route.clone()
+        column_of(List<Element<M>>.from([bar, rows.key("rows")]))
+            .key("diff")
+            .named("Differences")
+            .width(width)
+            .height(self.height)
+            .on_event(|input: Input|: Option<M> {
+                if let Input.KeyDown(key, mods) = input {
+                    let event = if key == Key.F7 || (mods.alt && key == Key.Down) {
+                        if mods.shift && key == Key.F7 {
+                            DiffEvent.Previous
+                        } else {
+                            DiffEvent.Next
+                        }
+                    } else if mods.alt && key == Key.Up {
+                        DiffEvent.Previous
+                    } else {
+                        return Option.None
+                    }
+                    let send = keys.get()
+                    return Option.Some(send(event))
+                }
+                Option.None
+            })
+    }
+
+    priv fn row_view<M>(
+        &self,
+        line: &Line,
+        unified: bool,
+        width: f64,
+        current: Option<usize>,
+        route: &Shared<Fn(DiffEvent): M>,
+    ): Element<M> {
+        let mut cells = List<Element<M>>.new()
+        let changed = line.change.is_some()
+        let mark = |sign: str, present: bool|: String {
+            if present && changed {
+                sign.to_string()
+            } else {
+                " ".to_string()
+            }
+        }
+        let number = |value: usize|: String {
+            if value == 0 {
+                String.new()
+            } else {
+                value.to_string()
+            }
+        }
+        // Every row keeps the buttons' width, so the columns line up.
+        let tools = if self.decide { 168.0 } else { 0.0 }
+        if unified {
+            let (sign, body) = match line.side {
+                Side.Before => ("-", line.before.clone()),
+                Side.After => ("+", line.after.clone()),
+                Side.Both => (" ", line.before.clone()),
+            }
+            cells.push(text<M>(number(line.old).as_str()).width(NUMBER).key("old"))
+            cells.push(text<M>(number(line.new).as_str()).width(NUMBER).key("new"))
+            cells.push(
+                text<M>("{sign} {body}".as_str())
+                    .width((width - 2.0 * NUMBER - tools).max(0.0))
+                    .ellipsize()
+                    .key("text"),
+            )
+        } else {
+            let half = ((width - tools) * 0.5 - NUMBER).max(0.0)
+            // A side without a line stays blank, not a marker and a space.
+            let before = if line.old > 0 { "{mark("-", true)} {line.before}" } else { String.new() }
+            let after = if line.new > 0 { "{mark("+", true)} {line.after}" } else { String.new() }
+            cells.push(text<M>(number(line.old).as_str()).width(NUMBER).key("old"))
+            cells.push(text<M>(before.as_str()).width(half).ellipsize().key("before"))
+            cells.push(text<M>(number(line.new).as_str()).width(NUMBER).key("new"))
+            cells.push(text<M>(after.as_str()).width(half).ellipsize().key("after"))
+        }
+        if self.decide && line.first {
+            let at = line.change orelse 0
+            let id = self.id_at(at)
+            let chosen = self.decision(id)
+            let send = route.get()
+            let pick = |value: DiffDecision|: Option<DiffDecision> {
+                if chosen == Option.Some(value) {
+                    Option.None
+                } else {
+                    Option.Some(value)
+                }
+            }
+            cells.push(
+                button(if chosen == Option.Some(DiffDecision.Accept) { "Accepted" } else { "Accept" })
+                    .on_press(send(DiffEvent.Decide(id, pick(DiffDecision.Accept))))
+                    .key("accept-{id}".as_str())
+                    .named("Accept change {at + 1}")
+                    .width(80.0)
+                    .height(ROW),
+            )
+            cells.push(
+                button(if chosen == Option.Some(DiffDecision.Reject) { "Rejected" } else { "Reject" })
+                    .on_press(send(DiffEvent.Decide(id, pick(DiffDecision.Reject))))
+                    .key("reject-{id}".as_str())
+                    .named("Reject change {at + 1}")
+                    .width(80.0)
+                    .height(ROW),
+            )
+        }
+        let mut out = row_of(cells).spacing(4.0).height(ROW)
+        if line.change.is_some() {
+            let tone: u32 = if line.change == current { 0x2f72c633 } else { 0x8892a022 }
+            out = out.background(tone)
+        }
+        out
+    }
+
+    priv fn id_at(&self, index: usize): u32 {
+        let mut seen: usize = 0
+        for block in self.blocks.iter() {
+            if let DiffBlock.Change(change) = block {
+                if seen == index {
+                    return change.id
+                }
+                seen += 1
+            }
+        }
+        0
+    }
+}

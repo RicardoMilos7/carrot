@@ -1,0 +1,184 @@
+//! Pen contacts with optional pressure, tilt and tool.
+//!
+//! A widget sees one stroke once: as `Input.Pen` if it claims the contact, or as
+//! ordinary pointer input if it does not.
+priv use events.Input
+priv use retained.Tree
+
+/// Where a pen contact is in its life. A cancelled stroke is not finished: the
+/// system took the contact away, so an application should undo it.
+enum PenPhase : Copy, Clone, Eq, Debug {
+    Started,
+    Moved,
+    Ended,
+    Cancelled,
+}
+
+/// Which end of the pen touches the surface.
+enum PenTool : Copy, Clone, Eq, Debug {
+    Pen,
+    Eraser,
+}
+
+/// One sample of a pen contact, in logical pixels of the window, or of the
+/// element inside `on_local_event`.
+///
+/// `None` means that the platform did not report a value. It never stands for
+/// zero, so pick your own default, such as full width without pressure.
+///
+/// Return a message for `PenPhase.Started` to claim the stroke. Later samples
+/// then go to that element alone, also outside its bounds, and no pointer input
+/// follows. Without a claim the contact acts like the primary mouse button, so
+/// buttons, sliders and drags work with a pen unchanged.
+///
+/// ```
+/// # use radish.{Input, PenContact, PenPhase, Tree, stack, text}
+/// let mut tree = Tree<f64>.new(100.0, 100.0)
+/// tree.rebuild(stack([text<f64>("").width(100.0).height(100.0)]).on_event(|input: Input| match input {
+///     Input.Pen(contact) => Option.Some(contact.pressure orelse 1.0),
+///     _ => Option.None,
+/// }))
+/// let mut contact = PenContact.new(1, PenPhase.Started, 10.0, 10.0)
+/// assert_eq(tree.dispatch(Input.Pen(contact)), Option.Some(1.0))
+/// contact.phase = PenPhase.Moved
+/// assert_eq(tree.dispatch(Input.Pen(contact.with_pressure(0.25))), Option.Some(0.25))
+/// ```
+struct PenContact : Copy, Clone, Eq, Debug {
+    /// The same for every sample of one contact.
+    id: u64,
+    phase: PenPhase,
+    x: f64,
+    y: f64,
+    /// From 0 to 1.
+    pressure: Option<f64>,
+    /// Degrees from vertical, each from -90 to 90: positive to the right, and
+    /// positive toward the user.
+    tilt: Option<(f64, f64)>,
+    tool: Option<PenTool>,
+}
+
+PenContact {
+    /// A contact without pressure, tilt or tool.
+    ///
+    /// ```
+    /// # use radish.{PenContact, PenPhase}
+    /// let contact = PenContact.new(7, PenPhase.Started, 1.0, 2.0)
+    /// assert(contact.pressure.is_none() && contact.tilt.is_none() && contact.tool.is_none())
+    /// ```
+    fn new(id: u64, phase: PenPhase, x: f64, y: f64): PenContact {
+        PenContact { id, phase, x, y, pressure: Option.None, tilt: Option.None, tool: Option.None }
+    }
+
+    /// Set the pressure, clamped to 0 through 1. A value that is not a number
+    /// counts as unreported.
+    ///
+    /// ```
+    /// # use radish.{PenContact, PenPhase}
+    /// let contact = PenContact.new(7, PenPhase.Moved, 1.0, 2.0)
+    /// assert_eq(contact.with_pressure(3.0).pressure, Option.Some(1.0))
+    /// assert_eq(contact.with_pressure(0.0 / 0.0).pressure, Option.None)
+    /// ```
+    fn with_pressure(self, pressure: f64): PenContact {
+        let mut out = self
+        out.pressure = if pressure.is_nan() { Option.None } else { Option.Some(pressure.clamp(0.0, 1.0)) }
+        out
+    }
+
+    /// Set the tilt in degrees, each axis clamped to -90 through 90. If either
+    /// is not a number, the tilt counts as unreported.
+    ///
+    /// ```
+    /// # use radish.{PenContact, PenPhase}
+    /// let contact = PenContact.new(7, PenPhase.Moved, 1.0, 2.0)
+    /// assert_eq(contact.with_tilt(30.0, -200.0).tilt, Option.Some((30.0, -90.0)))
+    /// ```
+    fn with_tilt(self, x: f64, y: f64): PenContact {
+        let mut out = self
+        out.tilt = if x.is_nan() || y.is_nan() {
+            Option.None
+        } else {
+            Option.Some((x.clamp(-90.0, 90.0), y.clamp(-90.0, 90.0)))
+        }
+        out
+    }
+
+    /// Set the end of the pen that touches the surface.
+    ///
+    /// ```
+    /// # use radish.{PenContact, PenPhase, PenTool}
+    /// let contact = PenContact.new(7, PenPhase.Moved, 1.0, 2.0).with_tool(PenTool.Eraser)
+    /// assert_eq(contact.tool, Option.Some(PenTool.Eraser))
+    /// ```
+    fn with_tool(self, tool: PenTool): PenContact {
+        let mut out = self
+        out.tool = Option.Some(tool)
+        out
+    }
+}
+
+// The contact in progress. `owner` is the element that claimed it, or zero when
+// it acts as the pointer.
+struct PenStroke : Copy {
+    id: u64,
+    owner: usize,
+}
+
+Tree<M> {
+    priv fn handle_pen(&mut self, contact: PenContact): Option<M> {
+        let input = Input.Pen(contact)
+        let (x, y) = (contact.x, contact.y)
+        if contact.phase == PenPhase.Started {
+            // A second pen, or a lost end, must not splice two strokes.
+            if let Option.Some(stroke) = self.pen {
+                if stroke.id != contact.id {
+                    return Option.None
+                }
+            }
+            self.pen = Option.Some(PenStroke { id: contact.id, owner: 0 })
+            // Outside a dismissible surface, only the pointer path applies.
+            let inside =
+                !self.nodes.is_empty()
+                && {
+                    let modal = self.modal()
+                    !self.nodes[modal].modal_surface() || self.nodes[modal].clip.contains(x, y)
+                }
+            if inside {
+                if let Option.Some(index) = self.hit_test(x, y) {
+                    let id = self.nodes[index].id
+                    if let Option.Some(message) = self.route(index, &input) {
+                        self.release()
+                        self.pen = Option.Some(PenStroke { id: contact.id, owner: id })
+                        return Option.Some(message)
+                    }
+                }
+            }
+            return self.dispatch(Input.Down(x, y))
+        }
+        let stroke = self.pen orelse return Option.None
+        if stroke.id != contact.id {
+            return Option.None
+        }
+        if contact.phase != PenPhase.Moved {
+            self.pen = Option.None
+        }
+        if stroke.owner != 0 {
+            // A removed or disabled owner ends the stroke without a new target.
+            let index = self.index_of(stroke.owner) orelse return Option.None
+            let modal = self.modal()
+            if index < modal || index >= self.nodes[modal].end || !self.enabled_at(index) {
+                return Option.None
+            }
+            return self.route(index, &input)
+        }
+        match contact.phase {
+            PenPhase.Moved => self.dispatch(Input.Move(x, y)),
+            PenPhase.Ended => self.dispatch(Input.Up(x, y)),
+            _ => {
+                // Give up the press without activating anything or moving focus.
+                self.release()
+                self.hover(Option.None)
+                Option.None
+            }
+        }
+    }
+}

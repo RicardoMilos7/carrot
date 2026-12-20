@@ -1,0 +1,247 @@
+//! Scoped one- and two-stroke shortcuts beside text entry and composition.
+priv use app.{App, Effect}
+priv use driver.Driver
+priv use editor_widget.text_input
+priv use events.{Input, Key, Modifiers}
+priv use keymap.{KeyChord, KeyRecorder, KeyStroke, Keymap, KeymapError, KeymapEvent}
+priv use tree.{Element, column}
+
+priv fn held(ctrl: bool, shift: bool = false, alt: bool = false): Modifiers {
+    let mut mods = Modifiers.none()
+    mods.ctrl = ctrl
+    mods.shift = shift
+    mods.alt = alt
+    mods
+}
+
+priv fn ctrl(key: char): KeyStroke {
+    KeyStroke.new(key, held(true))
+}
+
+priv fn plain(key: char): KeyStroke {
+    KeyStroke.new(key, Modifiers.none())
+}
+
+priv fn one(key: char): Option<KeyChord> {
+    Option.Some(KeyChord.new(ctrl(key)))
+}
+
+priv fn two(first: char, second: char): Option<KeyChord> {
+    Option.Some(KeyChord.new(ctrl(first)).then(plain(second)))
+}
+
+enum Message : Clone {
+    Keys(KeymapEvent),
+    Typed(String),
+}
+
+struct Desk {
+    keymap: Keymap,
+    ran: List<u32>,
+    typed: String,
+}
+
+Desk : App<Message> {
+    fn view(&self): Element<Message> {
+        let field = text_input<Message>(self.typed.as_str()).key("field").on_input(|value| Message.Typed(value))
+        let other = text_input<Message>("").key("other")
+        self.keymap.root(column([self.keymap.scope("editor", field, Message.Keys), other]), Message.Keys)
+    }
+
+    fn update_effect(&mut self, message: Message): Effect<Message> {
+        match message {
+            Message.Typed(value) => { self.typed = value }
+            Message.Keys(event) => {
+                if let Option.Some(id) = self.keymap.update(event) {
+                    self.ran.push(id)
+                }
+                return self.keymap.effect(event, Message.Keys)
+            }
+        }
+        Effect<Message>.none()
+    }
+}
+
+priv fn desk(): Driver<Desk, Message> {
+    let mut keymap = Keymap.new()
+    keymap.register(1, "", "Save all", two('k', 's')).unwrap()
+    keymap.register(2, "", "Find", one('f')).unwrap()
+    keymap.register(3, "editor", "Find here", one('f')).unwrap()
+    keymap.register(4, "editor", "Fold", two('k', 'f')).unwrap()
+    let mut d = Driver<Desk, Message>.new(Desk { keymap, ran: List<u32>.new(), typed: String.new() }, 240.0, 120.0)
+    assert(d.focus("field"))
+    d
+}
+
+// The platform sends the key first and its character right after, before a frame.
+priv fn strike(d: &mut Driver<Desk, Message>, stroke: KeyStroke, text: str) {
+    let _ = d.program.dispatch(Input.KeyDown(stroke.key, stroke.modifiers))
+    if !text.is_empty() {
+        let _ = d.program.dispatch(Input.Text(text.to_string()))
+    }
+    let _ = d.input(Input.KeyUp(stroke.key, stroke.modifiers))
+}
+
+test "the inner scope wins and the outer scope completes its own chords" {
+    let mut d = desk()
+    strike(&mut d, ctrl('f'), "")
+    assert_eq(d.program.model.ran[0], 3)?
+    strike(&mut d, ctrl('k'), "")
+    strike(&mut d, plain('f'), "f")
+    assert_eq(d.program.model.ran[1], 4)?
+    // The first stroke matched in "editor", the chord exists only at the root.
+    strike(&mut d, ctrl('k'), "")
+    strike(&mut d, plain('s'), "s")
+    assert_eq(d.program.model.ran[2], 1)?
+    assert(d.focus("other"))?
+    strike(&mut d, ctrl('f'), "")
+    assert_eq(d.program.model.ran[3], 2)?
+    assert(d.program.model.typed.is_empty())?
+}
+
+test "a wrong second stroke cancels without typing and later text is normal" {
+    let mut d = desk()
+    strike(&mut d, ctrl('k'), "")
+    assert(d.program.model.keymap.pending().is_some())?
+    strike(&mut d, plain('q'), "q")
+    assert(d.program.model.keymap.pending().is_none())?
+    assert(d.program.model.typed.is_empty())?
+    strike(&mut d, plain('q'), "q")
+    assert_eq(d.program.model.typed.as_str(), "q")?
+    assert(d.program.model.ran.is_empty())?
+}
+
+test "Escape cancels and a held first stroke keeps waiting" {
+    let mut d = desk()
+    strike(&mut d, ctrl('k'), "")
+    strike(&mut d, ctrl('k'), "")
+    assert(d.program.model.keymap.pending().is_some())?
+    let _ = d.press(Key.Escape, Modifiers.none())
+    assert(d.program.model.keymap.pending().is_none())?
+    assert(d.program.model.ran.is_empty())?
+}
+
+test "the wait ends on the logical clock and an old timer cannot end a new one" {
+    let mut d = desk()
+    strike(&mut d, ctrl('k'), "")
+    d.advance(1499)
+    assert(d.program.model.keymap.pending().is_some())?
+    d.advance(1)
+    assert(d.program.model.keymap.pending().is_none())?
+    strike(&mut d, plain('s'), "s")
+    assert_eq(d.program.model.typed.as_str(), "s")?
+    strike(&mut d, ctrl('k'), "")
+    d.advance(1000)
+    strike(&mut d, plain('s'), "s")
+    strike(&mut d, ctrl('k'), "")
+    d.advance(1000)
+    assert(d.program.model.keymap.pending().is_some())?
+    assert_eq(d.program.model.ran.len(), 1)?
+}
+
+test "composition is never taken and ends a waiting shortcut" {
+    let mut d = desk()
+    strike(&mut d, ctrl('k'), "")
+    let _ = d.input(Input.Preedit("に".to_string()))
+    assert(d.program.model.keymap.pending().is_none())?
+    let _ = d.input(Input.KeyDown(Key.Letter('s'), Modifiers.none()))
+    let _ = d.input(Input.Text("日本".to_string()))
+    assert_eq(d.program.model.typed.as_str(), "日本")?
+    assert(d.program.model.ran.is_empty())?
+}
+
+test "shortcuts follow the character of the active layout" {
+    // The key to the right of Tab: Q on QWERTY, A on AZERTY.
+    let mut d = desk()
+    d.program.model.keymap.register(9, "", "Quit", two('q', 'q')).unwrap()
+    let _ = d.program.frame()
+    d.program.send(Message.Typed("".to_string()))
+    let _ = d.program.frame()
+    strike(&mut d, KeyStroke { key: Key.Letter('Q'), modifiers: held(true) }, "")
+    strike(&mut d, KeyStroke { key: Key.Letter('q'), modifiers: Modifiers.none() }, "q")
+    assert_eq(d.program.model.ran[0], 9)?
+    // Ctrl+Alt types characters such as @ and € through AltGr.
+    let at = KeyChord.new(KeyStroke.new('q', held(true, alt: true)))
+    assert_eq(d.program.model.keymap.check(9, at), Result.Err(KeymapError.AltGraph))?
+}
+
+test "ambiguous, typing and editing shortcuts are refused" {
+    let mut keymap = Keymap.new()
+    keymap.register(1, "", "One", one('k')).unwrap()
+    keymap.register(2, "", "Two", two('l', 'x')).unwrap()
+    assert_eq(keymap.register(3, "", "Same", one('k')), Result.Err(KeymapError.InUse(1)))?
+    assert_eq(keymap.register(3, "", "Longer", two('k', 'x')), Result.Err(KeymapError.StartsWith(1)))?
+    assert_eq(keymap.register(3, "", "Shorter", one('l')), Result.Err(KeymapError.HidesChord(2)))?
+    assert_eq(keymap.register(3, "", "Same two", two('l', 'x')), Result.Err(KeymapError.InUse(2)))?
+    assert_eq(keymap.register(3, "", "Copy", one('c')), Result.Err(KeymapError.EditsText))?
+    let typed = Option.Some(KeyChord.new(plain('s')))
+    assert_eq(keymap.register(3, "", "Types", typed), Result.Err(KeymapError.TypesText))?
+    assert_eq(keymap.register(1, "", "Again", Option.None), Result.Err(KeymapError.DuplicateId(1)))?
+    // Another scope and a different second stroke are not conflicts.
+    keymap.register(3, "list", "Other", one('k')).unwrap()
+    keymap.register(4, "", "Three", two('l', 'y')).unwrap()
+    assert_eq(keymap.commands().len(), 4)?
+}
+
+test "remapping updates menus, resets and survives a round trip" {
+    let mut d = desk()
+    let map = &mut d.program.model.keymap
+    assert_eq(map.rebind(1, one('f')), Result.Err(KeymapError.InUse(2)))?
+    assert_eq(map.chord(1), two('k', 's'))?
+    map.rebind(2, two('g', 'f')).unwrap()
+    map.rebind(1, one('f')).unwrap()
+    assert_eq(map.menu_command(1).unwrap().key, Option.Some(Key.Letter('f')))?
+    let two_stroke = map.menu_command(2).unwrap()
+    assert(two_stroke.key.is_none())?
+    assert_eq(two_stroke.label.as_str(), "Find (Ctrl+G F)")?
+    // The default of command 2 now belongs to command 1.
+    assert_eq(map.reset(2), Result.Err(KeymapError.InUse(1)))?
+    let saved = map.encode()
+    let mut fresh = desk()
+    assert_eq(fresh.program.model.keymap.restore(saved.as_str()), Result.Ok(0))?
+    assert_eq(fresh.program.model.keymap.chord(1), one('f'))?
+    assert_eq(fresh.program.model.keymap.chord(2), two('g', 'f'))?
+    assert_eq(fresh.program.model.keymap.encode(), saved)?
+}
+
+test "saved data can swap, remove and outlive commands, and is atomic" {
+    let mut keymap = Keymap.new()
+    keymap.register(1, "", "One", one('k')).unwrap()
+    keymap.register(2, "", "Two", one('l')).unwrap()
+    assert_eq(keymap.restore("radish-keymap-1\n1 c:108\n2 c:107\n77 c:109\n"), Result.Ok(1))?
+    assert_eq(keymap.chord(1), one('l'))?
+    assert_eq(keymap.chord(2), one('k'))?
+    for broken in [
+        "",
+        "radish-keymap-2\n",
+        "radish-keymap-1\n1 c:108\n2 c:108\n",
+        "radish-keymap-1\n1 q:108\n",
+        "radish-keymap-1\n1 c:108 :120 :121\n",
+        "radish-keymap-1\n1 c:0\n",
+        "radish-keymap-1\nx c:108\n",
+    ] {
+        assert(keymap.restore(broken).is_err())?
+        assert_eq(keymap.chord(1), one('l'))?
+    }
+    keymap.restore("radish-keymap-1\n1\n").unwrap()
+    assert(keymap.chord(1).is_none())?
+    assert_eq(keymap.chord(2), one('l'))?
+}
+
+test "disabled commands keep their shortcut and do not fall through" {
+    let mut d = desk()
+    assert(d.program.model.keymap.set_enabled(3, false))?
+    strike(&mut d, ctrl('f'), "")
+    assert(d.program.model.ran.is_empty())?
+    assert(!d.program.model.keymap.menu_command(3).unwrap().enabled)?
+}
+
+test "a recorder takes two strokes and starts over on the third" {
+    let mut recorder = KeyRecorder.new(5)
+    assert(recorder.chord().is_none())?
+    recorder.press(ctrl('k'))
+    recorder.press(plain('s'))
+    assert_eq(recorder.chord(), two('k', 's'))?
+    recorder.press(ctrl('p'))
+    assert_eq(recorder.chord(), one('p'))?
+}

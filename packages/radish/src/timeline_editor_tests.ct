@@ -1,0 +1,183 @@
+//! Timeline clips: exact times, trims inside the source, snapping, keys, undo
+//! and culling.
+priv use app.App
+priv use driver.Driver
+priv use events.{Input, Key, Modifiers}
+priv use platform_access.Role
+priv use timeline_editor.{
+    ClipPart,
+    TimelineClip,
+    TimelineEdit,
+    TimelineEditor,
+    TimelineError,
+    TimelineEvent,
+    TimelineTrack,
+}
+priv use tree.Element
+
+struct Cut {
+    timeline: TimelineEditor,
+    edits: List<TimelineEdit>,
+}
+
+Cut : App<TimelineEvent> {
+    fn view(&self): Element<TimelineEvent> {
+        self.timeline.view<TimelineEvent>(616.0, |event| event).padding(0.0)
+    }
+
+    fn update(&mut self, event: TimelineEvent) {
+        if let Option.Some(edit) = self.timeline.update(event) {
+            self.edits.push(edit)
+        }
+    }
+}
+
+// 24 ticks a second at 60 pixels a second: 2.5 pixels a tick.
+priv fn sample(): TimelineEditor {
+    let voice = List<TimelineClip>.from([
+        TimelineClip.new(1, "Intro", 0, 48),
+        TimelineClip.new(2, "Talk", 72, 96).with_source(24, 240),
+    ])
+    let music = List<TimelineClip>.from([TimelineClip.new(3, "Theme", 24, 120), TimelineClip.new(4, "Outro", 2400, 48)])
+    TimelineEditor.new(24, List<TimelineTrack>.from([
+                TimelineTrack.new(1, "Voice", voice),
+                TimelineTrack.new(2, "Music", music),
+            ])).unwrap()
+}
+
+priv fn opened(): Driver<Cut, TimelineEvent> {
+    Driver<Cut, TimelineEvent>.new(Cut { timeline: sample(), edits: List<TimelineEdit>.new() }, 640.0, 260.0)
+}
+
+priv fn times(t: &TimelineEditor, id: u32): (i64, i64, i64) {
+    let (_, clip) = t.clip(id).unwrap()
+    (clip.start, clip.length, clip.offset)
+}
+
+priv fn drag(d: &mut Driver<Cut, TimelineEvent>, key: str, from: f64, by: f64) {
+    let bounds = d.bounds(d.find_key(key).unwrap()).unwrap()
+    let (x, y) = (bounds.x + from, bounds.y + bounds.height * 0.5)
+    let _ = d.input(Input.Down(x, y))
+    let _ = d.input(Input.Move(x + by * 0.5, y))
+    let _ = d.input(Input.Move(x + by, y))
+    let _ = d.input(Input.Up(x + by, y))
+}
+
+test "a dragged clip previews, snaps to an edge and saves one edit" {
+    let mut d = opened()
+    let id = d.find_key("clip-2").unwrap()
+    let bounds = d.bounds(id).unwrap()
+    let (x, y) = (bounds.x + 40.0, bounds.y + 10.0)
+    let _ = d.input(Input.Down(x, y))
+    let _ = d.input(Input.Move(x + 30.0, y))
+    // 12 ticks later, and nothing to snap to within 8 pixels.
+    assert_eq(d.program.model.timeline.preview().unwrap().after.start, 84)?
+    assert_eq(times(&d.program.model.timeline, 2), (72, 96, 24))?
+    // Back to 47 ticks after zero: the start snaps to Intro's end at 48.
+    let _ = d.input(Input.Move(x - 62.0, y))
+    let _ = d.input(Input.Up(x - 62.0, y))
+    assert_eq(times(&d.program.model.timeline, 2), (48, 96, 24))?
+    assert_eq(d.program.model.edits.len(), 1)?
+    assert_eq(d.program.model.edits[0].before.start, 72)?
+    assert_eq(d.find_key("clip-2"), Option.Some(id))?
+    assert_eq(d.focused_key(), Option.Some("clip-2"))?
+}
+
+test "without snapping a drag keeps exact ticks and stops at a neighbour" {
+    let mut d = opened()
+    d.program.send(TimelineEvent.Snap(false))
+    drag(&mut d, "clip-2", 40.0, -5.0)
+    assert_eq(times(&d.program.model.timeline, 2), (70, 96, 24))?
+    drag(&mut d, "clip-2", 40.0, -400.0)
+    assert_eq(times(&d.program.model.timeline, 2), (48, 96, 24))?
+}
+
+test "trims stay inside the source and keep at least one tick" {
+    let mut d = opened()
+    d.program.send(TimelineEvent.Snap(false))
+    // The start edge: Talk has 24 ticks of source before it, and Intro ends at 48.
+    drag(&mut d, "clip-2", 2.0, -100.0)
+    assert_eq(times(&d.program.model.timeline, 2), (48, 120, 0))?
+    let mut t = TimelineEditor.new(24, (*d.program.model.timeline.tracks()).clone()).unwrap()
+    let _ = t.update(TimelineEvent.Nudge(2, ClipPart.End, 1000))
+    // The source has 240 ticks, so the end stops at 48 + 240.
+    assert_eq(times(&t, 2), (48, 240, 0))?
+    let _ = t.update(TimelineEvent.Nudge(2, ClipPart.Start, 1000))
+    assert_eq(times(&t, 2), (287, 1, 239))?
+    let _ = t.update(TimelineEvent.Nudge(2, ClipPart.End, -1000))
+    assert_eq(times(&t, 2), (287, 1, 239))?
+}
+
+test "keys move and trim the focused clip, and undo returns each edit" {
+    let mut d = opened()
+    assert(d.focus("clip-3"))?
+    let mut shift = Modifiers.none()
+    shift.shift = true
+    let mut alt = Modifiers.none()
+    alt.alt = true
+    let mut ctrl = Modifiers.none()
+    ctrl.ctrl = true
+    let _ = d.press(Key.Right, shift)
+    let _ = d.press(Key.Left, Modifiers.none())
+    assert_eq(times(&d.program.model.timeline, 3), (33, 120, 0))?
+    // The source has nothing before the clip, so the start cannot move back.
+    let _ = d.press(Key.Left, alt)
+    assert_eq(times(&d.program.model.timeline, 3), (33, 120, 0))?
+    let _ = d.press(Key.Left, ctrl)
+    assert_eq(times(&d.program.model.timeline, 3), (33, 119, 0))?
+    assert_eq(d.program.model.edits.len(), 3)?
+    d.program.send(TimelineEvent.Undo)
+    d.program.send(TimelineEvent.Undo)
+    assert_eq(times(&d.program.model.timeline, 3), (34, 120, 0))?
+    assert_eq(d.program.model.edits[4].after.start, 34)?
+    d.program.send(TimelineEvent.Redo)
+    assert_eq(times(&d.program.model.timeline, 3), (33, 120, 0))?
+    assert_eq(d.focused_key(), Option.Some("clip-3"))?
+}
+
+test "clips and the playhead are named with exact timestamps" {
+    let mut d = opened()
+    let talk = d.find_role(Role.Slider, "Talk, Voice").unwrap()
+    let tree = d.semantics()
+    let node = tree.get(talk).unwrap()
+    assert_eq(node.value.as_str(), "0:03:00 to 0:07:00")?
+    let _ = d.focus("playhead")
+    let _ = d.press(Key.Right, Modifiers.none())
+    assert_eq(d.program.model.timeline.playhead(), 1)?
+    assert_eq(d.program.model.timeline.timestamp(1449).as_str(), "1:00:09")?
+    let ms = TimelineEditor.new(1000, List<TimelineTrack>.new()).unwrap()
+    assert_eq(ms.timestamp(61005).as_str(), "1:01:005")?
+}
+
+test "only visible clips are built, and zoom keeps exact times" {
+    let mut d = opened()
+    // Outro starts at 100 s, far to the right.
+    assert(d.find_key("clip-4").is_none())?
+    d.program.send(TimelineEvent.Scroll(5800.0))
+    d.advance(0)
+    assert(d.find_key("clip-4").is_some())?
+    assert(d.find_key("clip-1").is_none())?
+    d.program.send(TimelineEvent.Scroll(0.0))
+    d.advance(0)
+    d.program.send(TimelineEvent.Zoom(90.0))
+    d.advance(0)
+    assert_eq(times(&d.program.model.timeline, 2), (72, 96, 24))?
+    // Talk starts 270 pixels into a 520 pixel lane and is cut at its end.
+    let lane = d.bounds(d.find_key("clip-2").unwrap()).unwrap()
+    assert_eq(lane.width, 250.0)?
+}
+
+test "invalid timelines are refused" {
+    let clips = List<TimelineClip>.from([TimelineClip.new(1, "A", 0, 48), TimelineClip.new(2, "B", 47, 10)])
+    let overlap = TimelineEditor.new(24, List<TimelineTrack>.from([TimelineTrack.new(1, "V", clips)]))
+    assert_eq(overlap.err(), Option.Some(TimelineError.Overlap(2)))?
+    let short = List<TimelineClip>.from([TimelineClip.new(1, "A", 0, 48).with_source(10, 50)])
+    let range = TimelineEditor.new(24, List<TimelineTrack>.from([TimelineTrack.new(1, "V", short)]))
+    assert_eq(range.err(), Option.Some(TimelineError.Range(1)))?
+    assert_eq(TimelineEditor.new(0, List<TimelineTrack>.new()).err(), Option.Some(TimelineError.Rate))?
+}
+
+test "the timeline renders the same image each time" {
+    let image = opened().screenshot().unwrap()
+    assert(opened().matches(&image))?
+}

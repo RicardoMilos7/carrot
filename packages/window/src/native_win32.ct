@@ -19,6 +19,7 @@ priv use native_common.{
     CW_CAP_LIFECYCLE,
     CW_CAP_MANAGE,
     CW_CAP_MESSAGE,
+    CW_CAP_PEN,
     CW_CAP_POINTER,
     CW_CAP_PREEDIT,
     CW_CAP_SOFTWARE,
@@ -58,6 +59,10 @@ priv use native_common.{
     CW_MESSAGE_WARNING,
     CW_MOTION,
     CW_MOVED,
+    CW_PEN,
+    CW_PEN_ERASER,
+    CW_PEN_PRESSURE,
+    CW_PEN_TILT,
     CW_PREEDIT,
     CW_REDRAW,
     CW_RESIZED,
@@ -134,6 +139,7 @@ const CW_WIN32_TOUCH_START: i32 = 0
 const CW_WIN32_TOUCH_MOVE: i32 = 1
 const CW_WIN32_TOUCH_END: i32 = 2
 const CW_WIN32_TOUCH_CANCEL: i32 = 3
+const CW_WIN32_PEN: i32 = 256
 const CW_WIN32_XUSER_MAX_COUNT: u32 = 4
 const CW_WIN32_MAX_EXTENT_U32: u32 = 32768
 
@@ -312,6 +318,13 @@ const UNICODE_NOCHAR: u32 = 65535
 const POINTER_MESSAGE_FLAG_CANCELED: usize = 0x8000
 const POINTER_FLAG_CANCELED: u32 = 0x8000
 const PT_TOUCH: i32 = 2
+const PT_PEN: i32 = 3
+const PEN_FLAG_BARREL: u32 = 1
+const PEN_FLAG_INVERTED: u32 = 2
+const PEN_FLAG_ERASER: u32 = 4
+const PEN_MASK_PRESSURE: u32 = 1
+const PEN_MASK_TILT_X: u32 = 4
+const PEN_MASK_TILT_Y: u32 = 8
 
 const GMEM_MOVEABLE: u32 = 2
 const CF_UNICODETEXT: u32 = 13
@@ -563,6 +576,16 @@ struct POINTER_INFO : C, Copy {
     ButtonChangeType: u32,
 }
 
+struct POINTER_PEN_INFO : C, Copy {
+    pointerInfo: POINTER_INFO,
+    penFlags: u32,
+    penMask: u32,
+    pressure: u32,
+    rotation: u32,
+    tiltX: i32,
+    tiltY: i32,
+}
+
 struct POINTER_TOUCH_INFO : C, Copy {
     pointerInfo: POINTER_INFO,
     touchFlags: u32,
@@ -675,6 +698,9 @@ struct CwWin32Touch : C, Copy {
     id: u32,
     x: i32,
     y: i32,
+    // Zero for a finger. A pen sets CW_WIN32_PEN and what it reported.
+    pen: i32,
+    detail: u32,
 }
 
 struct CwWin32Rumble : C, Copy {
@@ -796,6 +822,7 @@ struct CwWin32Loop : C, Copy {
     adjust_dpi: CPtr<CVoid>,
     context: isize,
     touch_info: CPtr<CVoid>,
+    pen_info: CPtr<CVoid>,
     next_touch: u32,
     gamepad_get: CPtr<CVoid>,
     gamepad_caps: CPtr<CVoid>,
@@ -1400,12 +1427,15 @@ priv unsafe fn cw_win32_enqueue(window: CPtr<CwWin32Window>, event: CwEvent, dro
                 || ev.kind == CW_RESIZED
                 || ev.kind == CW_MOVED
                 || (ev.kind == CW_TOUCH && ev.a == 1)
+                // A stroke keeps its samples until the application falls behind.
+                || (ev.kind == CW_PEN && ev.a == 1 && (*lp).event_count > CW_WIN32_QUEUE_CAPACITY / 2)
         ) {
         let tail = ((*lp).event_head + (*lp).event_count - 1) % CW_WIN32_QUEUE_CAPACITY
         if (*lp).events[tail].event.window == ev.window
             && (*lp).events[tail].event.kind == ev.kind
             && (
-                ev.kind != CW_TOUCH || ((*lp).events[tail].event.a == ev.a && (*lp).events[tail].event.code == ev.code)
+                (ev.kind != CW_TOUCH && ev.kind != CW_PEN)
+                    || ((*lp).events[tail].event.a == ev.a && (*lp).events[tail].event.code == ev.code)
             ) {
             (*lp).events[tail].event = ev
             return 1
@@ -2739,9 +2769,11 @@ priv unsafe fn cw_win32_touch_index(window: CPtr<CwWin32Window>, native: u32): u
 
 priv unsafe fn cw_win32_touch_emit(window: CPtr<CwWin32Window>, contact: CPtr<CwWin32Touch>, phase: i32) {
     let mut event = cw_win32_zero_event()
-    event.kind = CW_TOUCH
+    event.kind = if (*contact).pen != 0 { CW_PEN } else { CW_TOUCH }
     event.a = phase
+    event.b = (*contact).pen & (CW_WIN32_PEN - 1)
     event.code = (*contact).id
+    event.scan = (*contact).detail
     event.x = (*contact).x as f64
     event.y = (*contact).y as f64
     cw_win32_queue(window, event)
@@ -2768,6 +2800,8 @@ priv unsafe fn cw_win32_touch_sample(
     phase: i32,
     x: i32,
     y: i32,
+    pen: i32 = 0,
+    detail: u32 = 0,
 ) {
     let i = cw_win32_touch_index(window, native)
     if phase == CW_WIN32_TOUCH_START {
@@ -2783,11 +2817,13 @@ priv unsafe fn cw_win32_touch_sample(
         }
         (*lp).next_touch += 1
         let id = (*lp).next_touch
-        let contact = CwWin32Touch { native: native, id: id, x: x, y: y }
+        let contact = CwWin32Touch { native: native, id: id, x: x, y: y, pen: pen, detail: detail }
         let mut event = cw_win32_zero_event()
-        event.kind = CW_TOUCH
+        event.kind = if pen != 0 { CW_PEN } else { CW_TOUCH }
         event.a = phase
+        event.b = pen & (CW_WIN32_PEN - 1)
         event.code = id
+        event.scan = detail
         event.x = x as f64
         event.y = y as f64
         if cw_win32_enqueue(window, event, CPtr.null()) != 0 {
@@ -2802,12 +2838,91 @@ priv unsafe fn cw_win32_touch_sample(
     }
     (*window).touches[i].x = x
     (*window).touches[i].y = y
+    // A cancellation keeps the last sample, because it has no data of its own.
+    if pen != 0 && (*window).touches[i].pen != 0 {
+        (*window).touches[i].pen = pen
+        (*window).touches[i].detail = detail
+    }
     cw_win32_touch_emit(window, (&mut (*window).touches[i]) as CPtr<CwWin32Touch>, phase)
     if phase == CW_WIN32_TOUCH_END || phase == CW_WIN32_TOUCH_CANCEL {
         (*window).touch_count -= 1
         let last = (*window).touch_count
         (*window).touches[i] = (*window).touches[last]
     }
+}
+
+// Keep the packing in step with `native_pen`.
+priv fn cw_win32_pen_detail(info: &POINTER_PEN_INFO): (i32, u32) {
+    let mut flags = CW_WIN32_PEN
+    let mut detail: u32 = 0
+    if info.penMask & PEN_MASK_PRESSURE != 0 {
+        flags = flags | CW_PEN_PRESSURE
+        detail = info.pressure.min(1024)
+    }
+    // One axis alone does not say where the pen leans.
+    let axes = PEN_MASK_TILT_X | PEN_MASK_TILT_Y
+    if info.penMask & axes == axes {
+        flags = flags | CW_PEN_TILT
+        let x = (info.tiltX.max(-90).min(90) + 90) as u32
+        let y = (info.tiltY.max(-90).min(90) + 90) as u32
+        detail = detail | (x << 11) | (y << 19)
+    }
+    if info.penFlags & (PEN_FLAG_INVERTED | PEN_FLAG_ERASER) != 0 {
+        flags = flags | CW_PEN_ERASER
+    }
+    (flags, detail)
+}
+
+// Contacts only. Returning 0 lets DefWindowProc turn hover and a barrel-button
+// contact into the mouse movement and right click that they mean today.
+priv unsafe fn cw_win32_pen_message(window: CPtr<CwWin32Window>, message: u32, wparam: usize, native: u32): i32 {
+    let lp = (*window).lp
+    if (*lp).pen_info.is_null() {
+        return 0
+    }
+    let blank = cw_zalloc(1, POINTER_PEN_INFO.size()) as CPtr<POINTER_PEN_INFO>
+    if blank.is_null() {
+        return 0
+    }
+    let read = (*lp).pen_info as c fn(u32, CPtr<POINTER_PEN_INFO>): i32
+    let found = read(native, blank)
+    let info = *blank
+    cw_free_ptr(blank as CPtr<u8>)
+    // On failure the touch path below ends a contact that it knows.
+    if found == 0 || info.pointerInfo.pointerType != PT_PEN {
+        return 0
+    }
+    let i = cw_win32_touch_index(window, native)
+    let known = i < (*window).touch_count
+    let start = message == WM_POINTERDOWN
+    if !known && (!start || info.penFlags & PEN_FLAG_BARREL != 0) {
+        return 0
+    }
+    (*window).touch_recent = GetTickCount64() + 200
+    let cancelled =
+        (wparam >> 16) & POINTER_MESSAGE_FLAG_CANCELED != 0
+        || (info.pointerInfo.pointerFlags & POINTER_FLAG_CANCELED) != 0
+    let end = message == WM_POINTERUP || message == WM_NCPOINTERUP
+    let (flags, detail) = cw_win32_pen_detail(&info)
+    let mut position = info.pointerInfo.ptPixelLocation
+    let mut phase = if cancelled {
+        CW_WIN32_TOUCH_CANCEL
+    } else if end {
+        CW_WIN32_TOUCH_END
+    } else if start {
+        CW_WIN32_TOUCH_START
+    } else {
+        CW_WIN32_TOUCH_MOVE
+    }
+    if ScreenToClient((*window).hwnd, (&mut position) as CPtr<POINT>) == 0 {
+        if !known || !end {
+            return 1
+        }
+        position = POINT { x: (*window).touches[i].x, y: (*window).touches[i].y }
+        phase = CW_WIN32_TOUCH_CANCEL
+    }
+    cw_win32_touch_sample(window, native, phase, position.x, position.y, flags, detail)
+    1
 }
 
 priv unsafe fn cw_win32_touch_message(window: CPtr<CwWin32Window>, message: u32, wparam: usize): i32 {
@@ -2826,6 +2941,9 @@ priv unsafe fn cw_win32_touch_message(window: CPtr<CwWin32Window>, message: u32,
         let cy = (*window).touches[i].y
         cw_win32_touch_sample(window, native, CW_WIN32_TOUCH_CANCEL, cx, cy)
         (*window).touch_recent = GetTickCount64() + 200
+        return 1
+    }
+    if cw_win32_pen_message(window, message, wparam, native) != 0 {
         return 1
     }
     let start = message == WM_POINTERDOWN
@@ -2908,11 +3026,26 @@ priv unsafe fn cw_win32_touch_mouse(window: CPtr<CwWin32Window>): i32 {
         return 0
     }
     let extra = (GetMessageExtraInfo() as usize) as u32
+    cw_win32_emulated(window, extra)
+}
+
+// Windows marks mouse messages it made from a pen or a finger. Bit 7 tells them
+// apart. Pen movement is dropped during a contact only, so hover still works.
+priv unsafe fn cw_win32_emulated(window: CPtr<CwWin32Window>, extra: u32): i32 {
     if (extra & 0xffffff80) == 0xff515780 {
-        1
-    } else {
-        0
+        return 1
     }
+    if (extra & 0xffffff80) != 0xff515700 {
+        return 0
+    }
+    let mut i: usize = 0
+    while i < (*window).touch_count {
+        if (*window).touches[i].pen != 0 {
+            return 1
+        }
+        i += 1
+    }
+    0
 }
 
 priv unsafe fn cw_win32_load_gamepads(lp: CPtr<CwWin32Loop>) {
@@ -5639,7 +5772,7 @@ priv fn win32_capabilities(): u32 {
     let b = CW_CAP_KEYBOARD | CW_CAP_TEXT | CW_CAP_DROP | CW_CAP_CLIPBOARD | CW_CAP_PREEDIT
     let c = CW_CAP_DIALOGS | CW_CAP_CURSOR | CW_CAP_MANAGE | CW_CAP_TOUCH | CW_CAP_GAMEPAD
     let d = CW_CAP_TRAY | CW_CAP_IMAGE | CW_CAP_MESSAGE | CW_CAP_DRAG | CW_CAP_THEME
-    a | b | c | d | CW_CAP_HIT_REGIONS
+    a | b | c | d | CW_CAP_HIT_REGIONS | CW_CAP_PEN
 }
 
 priv fn win32_open(): CPtr<CVoid> {
@@ -5673,6 +5806,7 @@ priv fn win32_open(): CPtr<CVoid> {
             (*lp).system_dpi = cw_win32_symbol(user32, "GetDpiForSystem")
             (*lp).adjust_dpi = cw_win32_symbol(user32, "AdjustWindowRectExForDpi")
             (*lp).touch_info = cw_win32_symbol(user32, "GetPointerTouchInfo")
+            (*lp).pen_info = cw_win32_symbol(user32, "GetPointerPenInfo")
         }
         if !(*lp).set_context.is_null() && !(*lp).window_dpi.is_null() && !(*lp).adjust_dpi.is_null() {
             let set_context = (*lp).set_context as c fn(isize): isize

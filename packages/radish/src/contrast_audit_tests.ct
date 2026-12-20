@@ -1,0 +1,150 @@
+//! Contrast findings against the colors the renderer really records.
+priv use graphics.{Image, Rgba}
+
+priv use app.App
+priv use contrast_audit.{ContrastPart, ContrastReport, ContrastState, ContrastStatus, contrast_ratio}
+priv use driver.Driver
+priv use editor_widget.text_input
+priv use render_canvas.canvas
+priv use render_list.DisplayList
+priv use render_style.{Style, Theme}
+priv use tree.{Element, Kind, Rect, button, checkbox, column, image, stack, text}
+
+priv struct Page {
+    build: Fn(): Element<i32>,
+    messages: usize,
+}
+
+Page : App<i32> {
+    fn view(&self): Element<i32> {
+        self.build()
+    }
+
+    fn update(&mut self, value: i32) {
+        self.messages += 1
+    }
+}
+
+priv fn shown(build: Fn(): Element<i32>): Driver<Page, i32> {
+    Driver<Page, i32>.new(Page { build, messages: 0 }, 240.0, 200.0)
+}
+
+priv fn status(report: &ContrastReport, key: str, part: ContrastPart, state: ContrastState): Option<ContrastStatus> {
+    for item in report.findings {
+        if item.key.as_str() == key && item.part == part && item.state == state {
+            return Option.Some(item.status)
+        }
+    }
+    Option.None
+}
+
+test "built-in controls pass in light and dark, hovered and focused" {
+    let mut d = shown(|| column([
+        text<i32>("Private label").key("label"),
+        button("Save").on_press(1).key("save"),
+        checkbox("Remember", true).on_press(2).key("remember"),
+        text_input<i32>("typed secret").key("field"),
+    ]).spacing(8.0).padding(8.0))
+    for theme in [Theme.light(), Theme.dark(), Theme.preferences(false, true, false)] {
+        d.set_theme(theme)
+        let report = d.contrast_audit([])
+        assert_eq(report.dark, theme.is_dark)?
+        assert(report.failures().is_empty())?
+        assert(report.unknown().is_empty())?
+        for state in [ContrastState.Resting, ContrastState.Hovered, ContrastState.Focused] {
+            assert_eq(status(&report, "save", ContrastPart.Text, state), Option.Some(ContrastStatus.Pass))?
+        }
+        assert_eq(
+            status(&report, "save", ContrastPart.Focus, ContrastState.Focused),
+            Option.Some(ContrastStatus.Pass),
+        )?
+        assert_eq(
+            status(&report, "remember", ContrastPart.Icon, ContrastState.Resting),
+            Option.Some(ContrastStatus.Pass),
+        )?
+        let text = report.export()
+        assert(!text.as_str().contains("Private") && !text.as_str().contains("secret"))?
+    }
+    assert_eq(d.program.model.messages, 0)?
+    assert_eq(d.focused_key(), Option.None)?
+}
+
+test "a low pair names its widget, state and tokens" {
+    let mut d = shown(|| column([
+        button("Pale").on_press(1).styled(Style.new().background(0xffffffff).foreground(0xbbbbbbff)).key("pale"),
+        button("Fine").on_press(1).key("fine"),
+    ]))
+    let report = d.contrast_audit(["pale"])
+    let failures = report.failures()
+    assert(failures.len() >= 1)?
+    assert_eq(failures[0].key.as_str(), "pale")?
+    assert_eq(failures[0].kind, Kind.Button)?
+    assert_eq(failures[0].ink, 0xbbbbbbff)?
+    assert_eq(failures[0].ink_token.as_str(), "style")?
+    assert_eq(failures[0].backdrop_token.as_str(), "surface")?
+    assert((failures[0].ratio - contrast_ratio(0xbbbbbbff, 0xffffffff)).abs() < 0.001)?
+    for item in report.findings {
+        assert_eq(item.key.as_str(), "pale")?
+    }
+}
+
+test "known alpha is blended for both ink and backdrop" {
+    let mut d = shown(|| stack([
+        text<i32>("Overlay").styled(Style.new().background(0x00000080).foreground(0xffffff80)).key("overlay"),
+    ]).styled(Style.new().background(0xffffffff)))
+    let finding = d.contrast_audit(["overlay"]).findings[0].clone()
+    assert_eq(finding.backdrop, 0x7f7f7fff)?
+    assert_eq(finding.ink, 0xbfbfbfff)?
+    assert_eq(finding.status, ContrastStatus.Low)?
+}
+
+test "images, custom drawing and text over them are unknown" {
+    let mut d = shown(|| column([
+        stack([image<i32>("photo", 100.0, 40.0).key("photo"), text<i32>("Caption").key("caption")]),
+        canvas<i32>(40.0, 20.0, |frame: &mut DisplayList, area: Rect| {
+            frame.rect(0.0, 0.0, area.width, area.height, 0.0, 0xff0000ff)
+        }).key("chart"),
+    ]))
+    let photo = Image.filled(8, 8, Rgba.new(90, 120, 40, 255)).unwrap()
+    d.renderer.register_image("photo", photo)
+    let report = d.contrast_audit([])
+    assert_eq(report.unknown().len(), 3)?
+    assert_eq(
+        status(&report, "caption", ContrastPart.Text, ContrastState.Resting),
+        Option.Some(ContrastStatus.UnknownImage),
+    )?
+    assert_eq(
+        status(&report, "chart", ContrastPart.Icon, ContrastState.Resting),
+        Option.Some(ContrastStatus.UnknownCustom),
+    )?
+}
+
+test "disabled controls are exempt and large text needs three to one" {
+    let mut large = Style.new().foreground(0x888888ff)
+    large.font_size = 24.0
+    let mut d = shown(|| column([
+        button("Off").on_press(1).disabled(true).key("off"),
+        text<i32>("Big").styled(large).key("big"),
+    ]))
+    let report = d.contrast_audit([])
+    assert_eq(
+        status(&report, "off", ContrastPart.Text, ContrastState.Resting),
+        Option.Some(ContrastStatus.Exempt),
+    )?
+    assert(status(&report, "off", ContrastPart.Text, ContrastState.Focused).is_none())?
+    for item in report.findings {
+        if item.key.as_str() == "big" {
+            assert_eq(item.required, 3.0)?
+        }
+    }
+}
+
+test "an audit restores hover and focus" {
+    let mut d = shown(|| button("Save").on_press(1).key("save"))
+    assert(d.focus("save"))?
+    assert(d.hover("save"))?
+    let before = d.screenshot().unwrap()
+    let _ = d.contrast_audit([])
+    assert(d.matches(&before))?
+    assert_eq(d.focused_key(), Option.Some("save"))?
+}

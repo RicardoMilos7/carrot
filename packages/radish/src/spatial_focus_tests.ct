@@ -1,0 +1,187 @@
+//! Directional focus in card grids, scrolling content and nested scopes.
+priv use app.{App, Effect}
+priv use driver.Driver
+priv use editor_widget.text_input
+priv use events.{Input, Key, Modifiers}
+priv use retained.Tree
+priv use spatial_focus.Direction
+priv use tree.{Align, Element, Track, button, column, grid, row, scroll, stack, text}
+priv use widgets.dialog
+
+priv fn card(name: str): Element<i32> {
+    button(name).on_press(1).key(name)
+}
+
+priv fn cards(): Element<i32> {
+    grid([Track.Fraction(1.0), Track.Fraction(1.0), Track.Fraction(1.0)], [
+        card("a"),
+        card("b"),
+        card("c"),
+        card("d"),
+        card("e"),
+        card("f"),
+    ])
+}
+
+priv fn focused(tree: &Tree<i32>): String {
+    let index = tree.index_of(tree.focus_id) orelse return String.from("none")
+    tree.nodes[index].element.key_name.clone()
+}
+
+priv fn start(tree: &mut Tree<i32>, key: str) {
+    let id = tree.nodes[tree.find_key(key).unwrap()].id
+    assert(tree.focus(id))
+}
+
+priv fn arrow(tree: &mut Tree<i32>, key: Key) {
+    let _ = tree.dispatch(Input.KeyDown(key, Modifiers.none()))
+}
+
+test "arrows move focus through a card grid and stop at its edges" {
+    let mut tree = Tree<i32>.new(300.0, 100.0)
+    tree.rebuild(cards().spatial_focus())
+    start(&mut tree, "a")
+    arrow(&mut tree, Key.Right)
+    assert_eq(focused(&tree).as_str(), "b")?
+    arrow(&mut tree, Key.Down)
+    assert_eq(focused(&tree).as_str(), "e")?
+    arrow(&mut tree, Key.Left)
+    assert_eq(focused(&tree).as_str(), "d")?
+    arrow(&mut tree, Key.Left)
+    assert_eq(focused(&tree).as_str(), "d")?
+    arrow(&mut tree, Key.Up)
+    assert_eq(focused(&tree).as_str(), "a")?
+    assert(!tree.focus_direction(Direction.Up))?
+    // Tab still follows document order.
+    let _ = tree.next_focus(false)
+    assert_eq(focused(&tree).as_str(), "b")?
+}
+
+test "without the opt-in arrow keys do not move focus" {
+    let mut tree = Tree<i32>.new(300.0, 100.0)
+    tree.rebuild(cards())
+    start(&mut tree, "a")
+    arrow(&mut tree, Key.Right)
+    assert_eq(focused(&tree).as_str(), "a")?
+    assert(!tree.focus_direction(Direction.Right))?
+}
+
+test "hidden disabled and covered controls are never chosen" {
+    let mut tree = Tree<i32>.new(400.0, 60.0)
+    tree.rebuild(row([
+            card("a"),
+            card("off").disabled(),
+            text<i32>("label"),
+            card("gone").width(0.0),
+            card("z"),
+        ]).spatial_focus())
+    start(&mut tree, "a")
+    arrow(&mut tree, Key.Right)
+    assert_eq(focused(&tree).as_str(), "z")?
+}
+
+test "a tie goes to the earlier control in document order" {
+    let mut tree = Tree<i32>.new(200.0, 100.0)
+    // Both candidates are the same distance from the source, above and below.
+    tree.rebuild(stack([
+            card("from").at(0.0, 40.0).width(20.0).height(20.0),
+            card("below").at(60.0, 70.0).width(20.0).height(20.0),
+            card("above").at(60.0, 10.0).width(20.0).height(20.0),
+        ]).spatial_focus())
+    for _ in 0..3 {
+        start(&mut tree, "from")
+        assert(tree.focus_direction(Direction.Right))?
+        assert_eq(focused(&tree).as_str(), "below")?
+    }
+}
+
+test "a control in line beats a nearer one to the side" {
+    let mut tree = Tree<i32>.new(300.0, 100.0)
+    tree.rebuild(stack([
+            card("from").at(0.0, 40.0).width(20.0).height(20.0),
+            card("side").at(30.0, 70.0).width(20.0).height(20.0),
+            card("line").at(200.0, 45.0).width(20.0).height(20.0),
+        ]).spatial_focus())
+    start(&mut tree, "from")
+    assert(tree.focus_direction(Direction.Right))?
+    assert_eq(focused(&tree).as_str(), "line")?
+}
+
+test "a named neighbor wins and a missing one falls back to geometry" {
+    let mut tree = Tree<i32>.new(300.0, 60.0)
+    tree.rebuild(row([
+            card("a"),
+            card("b"),
+            card("c").focus_neighbor(Direction.Right, "a").focus_neighbor(Direction.Left, "nowhere"),
+        ]).spatial_focus())
+    start(&mut tree, "c")
+    arrow(&mut tree, Key.Right)
+    assert_eq(focused(&tree).as_str(), "a")?
+    start(&mut tree, "c")
+    arrow(&mut tree, Key.Left)
+    assert_eq(focused(&tree).as_str(), "b")?
+}
+
+test "a direction reveals a control that its scroll view hides" {
+    let mut tree = Tree<i32>.new(100.0, 50.0)
+    tree.rebuild(scroll(column([
+                card("a").height(40.0),
+                card("b").height(40.0),
+                card("c").height(40.0),
+            ]).align_children(Align.Stretch)).spatial_focus())
+    start(&mut tree, "a")
+    arrow(&mut tree, Key.Down)
+    arrow(&mut tree, Key.Down)
+    assert_eq(focused(&tree).as_str(), "c")?
+    let at = tree.nodes[tree.find_key("c").unwrap()].bounds
+    assert(at.y >= 0.0 && at.y + at.height <= 50.0)?
+}
+
+test "focus stays inside a modal and inside its own region" {
+    let mut tree = Tree<i32>.new(400.0, 300.0)
+    tree.rebuild(stack([
+            row([card("behind"), card("other")]).spatial_focus(),
+            dialog("Sure?", row([card("no"), card("yes")]).spatial_focus(), 9),
+        ]))
+    start(&mut tree, "no")
+    assert(tree.focus_direction(Direction.Right))?
+    assert_eq(focused(&tree).as_str(), "yes")?
+    assert(!tree.focus_direction(Direction.Right))?
+    assert(!tree.focus_direction(Direction.Up))?
+    assert_eq(focused(&tree).as_str(), "yes")?
+}
+
+test "a text input keeps its arrow keys inside a region" {
+    let mut tree = Tree<i32>.new(300.0, 60.0)
+    tree.rebuild(row([text_input<i32>("text").key("field"), card("next")]).spatial_focus())
+    start(&mut tree, "field")
+    arrow(&mut tree, Key.Right)
+    assert_eq(focused(&tree).as_str(), "field")?
+    // An explicit request, for example from a D-pad, still leaves it.
+    assert(tree.focus_direction(Direction.Right))?
+    assert_eq(focused(&tree).as_str(), "next")?
+}
+
+priv struct Pad {}
+
+Pad : App<Direction> {
+    fn view(&self): Element<Direction> {
+        row(
+            [button("One").on_press(Direction.Up).key("one"), button("Two").on_press(Direction.Up).key("two")],
+        ).spatial_focus()
+    }
+
+    fn update_effect(&mut self, message: Direction): Effect<Direction> {
+        Effect<Direction>.focus_direction(message)
+    }
+}
+
+test "a D-pad action moves focus through the effect and enters a region without focus" {
+    let mut driver = Driver<Pad, Direction>.new(Pad {}, 200.0, 40.0)
+    driver.program.send(Direction.Right)
+    let _ = driver.program.frame()
+    assert_eq(driver.focused_key(), Option.Some("one"))?
+    driver.program.send(Direction.Right)
+    let _ = driver.program.frame()
+    assert_eq(driver.focused_key(), Option.Some("two"))?
+}

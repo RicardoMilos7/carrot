@@ -1,0 +1,916 @@
+//! A docking layout of panels in one window. The app owns the panels and their
+//! content. The layout is a tree of splits and tab groups that it can save and
+//! restore; panels are never torn off into windows of their own.
+priv use std.sync.Shared
+
+priv use drag_handle.DragHandle
+priv use events.{Input, Key}
+priv use platform_access.Role
+priv use render_canvas.{WidgetState, canvas}
+priv use render_list.DisplayList
+priv use tree.{Element, Rect, stack_of, text}
+
+priv const HEADER: str = "radish-dock-1"
+priv const TAB_HEIGHT: f64 = 30.0
+priv const TAB_WIDTH: f64 = 132.0
+priv const GAP: f64 = 6.0
+
+/// A panel that the app can show. The ID is saved in layouts, so keep it the
+/// same between versions of the app.
+///
+/// ```
+/// use radish.DockPanel
+/// let panel = DockPanel.new("files", "Files")
+/// assert_eq(panel.id.as_str(), "files")
+/// ```
+struct DockPanel : Clone, Eq, Debug {
+    id: String,
+    title: String,
+}
+
+DockPanel {
+    fn new(id: str, title: str): DockPanel {
+        DockPanel { id: id.to_string(), title: title.to_string() }
+    }
+}
+
+/// Where a moved panel goes, next to the group that holds the target panel.
+enum DockPlace : Copy, Clone, Eq, Debug {
+    /// Into the target's group, after the target.
+    Tab,
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+/// Why panels or a layout were refused. A refused layout changes nothing.
+error enum DockError : Copy, Clone, Eq, Debug {
+    NoPanels "A dock needs at least one panel",
+    PanelId "Panel IDs use letters, digits, '-', '_' and '.', and each is unique",
+    Header "The layout is not a radish-dock-1 layout",
+    Syntax(usize) "Line {0} of the layout cannot be read",
+    Shape "The layout's splits do not form one tree",
+}
+
+/// What a restore did with the saved panels.
+struct DockRestore : Clone, Eq, Debug {
+    /// Saved IDs that the app no longer has. They were dropped.
+    unknown: List<String>,
+    /// Panels of the app that the layout did not place. They are closed, and
+    /// `DockEvent.Open` shows them.
+    missing: List<String>,
+    /// IDs that the layout placed twice. Only the first place was kept.
+    duplicates: List<String>,
+}
+
+/// Wrap in the app's message.
+///
+/// ```
+/// use radish.{DockEvent, DockPlace}
+/// let event = DockEvent.Move("files".to_string(), "editor".to_string(), DockPlace.Left)
+/// assert("{event:?}".as_str().contains("Left"))
+/// ```
+enum DockEvent : Clone, Debug {
+    Activate(String),
+    Close(String),
+    /// Show a closed panel in the group of the active panel.
+    Open(String),
+    Move(String, String, DockPlace),
+    /// Move a panel this many places along its tabs.
+    Reorder(String, i32),
+    /// Set the share of a split's first side, from 0.1 to 0.9.
+    Resize(u32, f64),
+    /// A dragged tab is over a drop target, or over none.
+    Hover(String, Option<(String, DockPlace)>),
+    Drop,
+    Cancel,
+}
+
+priv struct Node : Clone, Eq, Debug {
+    id: u32,
+    split: bool,
+    // Splits: the sides, the direction and the first side's share.
+    vertical: bool,
+    ratio: f64,
+    first: usize,
+    second: usize,
+    // Groups: the panels in tab order and the shown one.
+    panels: List<String>,
+    active: usize,
+}
+
+priv fn group(id: u32, panels: List<String>, active: usize): Node {
+    Node { id, split: false, vertical: false, ratio: 0.5, first: 0, second: 0, panels, active }
+}
+
+priv fn valid_id(id: str): bool {
+    if id.is_empty() || id.len() > 64 {
+        return false
+    }
+    for c in id.chars() {
+        if !(c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.') {
+            return false
+        }
+    }
+    true
+}
+
+/// A docking layout in the model. The view shows each group's tabs and its
+/// active panel. A tab drags to another group's tabs or to an edge of a group,
+/// and a splitter drags to resize. On a focused tab, Control+Shift+Left and
+/// Right reorder it, Alt+Shift and an arrow key split it out to that side,
+/// Control+W closes it, and Escape cancels a drag.
+///
+/// ```
+/// # use radish.{Dock, DockEvent, DockPanel, DockPlace}
+/// let panels = List<DockPanel>.from([DockPanel.new("files", "Files"), DockPanel.new("editor", "Editor")])
+/// let mut dock = Dock.new(panels).unwrap()
+/// let event = DockEvent.Move("files".to_string(), "editor".to_string(), DockPlace.Left)
+/// assert(dock.update(event))
+/// let saved = dock.encode()
+/// let mut again = Dock.new((*dock.panels()).clone()).unwrap()
+/// assert(again.restore(saved.as_str()).unwrap().missing.is_empty())
+/// assert_eq(again.encode(), saved)
+/// ```
+struct Dock {
+    priv panels: List<DockPanel>,
+    priv nodes: List<Node>,
+    priv next_id: u32,
+    priv focus: String,
+    priv dragging: Option<String>,
+    priv target: Option<(String, DockPlace)>,
+}
+
+Dock {
+    /// All panels in one group, in the given order.
+    fn new(panels: List<DockPanel>): Result<Dock, DockError> {
+        if panels.is_empty() {
+            return Result.Err(DockError.NoPanels)
+        }
+        let mut ids = List<String>.with_capacity(panels.len())
+        for panel in panels.iter() {
+            if !valid_id(panel.id.as_str()) || ids.contains(&panel.id) {
+                return Result.Err(DockError.PanelId)
+            }
+            ids.push(panel.id.clone())
+        }
+        let focus = ids[0].clone()
+        Result.Ok(Dock {
+            panels,
+            nodes: List<Node>.from([group(1, ids, 0)]),
+            next_id: 2,
+            focus,
+            dragging: Option.None,
+            target: Option.None,
+        })
+    }
+
+    /// The app's panels.
+    fn panels(&self): &List<DockPanel> {
+        &self.panels
+    }
+
+    /// The panels shown in groups, in layout order.
+    fn open_panels(&self): List<String> {
+        let mut out = List<String>.new()
+        for node in self.nodes.iter() {
+            if !node.split {
+                for id in node.panels.iter() {
+                    out.push(id.clone())
+                }
+            }
+        }
+        out
+    }
+
+    /// The panels in the group that holds `panel`, in tab order.
+    fn group_of(&self, panel: str): List<String> {
+        if let Option.Some(at) = self.holder(panel) {
+            return self.nodes[at].panels.clone()
+        }
+        List<String>.new()
+    }
+
+    /// Whether a panel is the shown tab of its group.
+    fn is_active(&self, panel: str): bool {
+        let at = self.holder(panel) orelse return false
+        let node = &self.nodes[at]
+        node.panels[node.active].as_str() == panel
+    }
+
+    /// The splits' IDs and shares, in layout order.
+    fn splits(&self): List<(u32, f64)> {
+        let mut out = List<(u32, f64)>.new()
+        self.walk_splits(0, &mut out)
+        out
+    }
+
+    /// The panel and place a dragged tab would drop at now.
+    fn drop_target(&self): Option<(String, DockPlace)> {
+        self.target.clone()
+    }
+
+    priv fn walk_splits(&self, at: usize, out: &mut List<(u32, f64)>) {
+        if self.nodes[at].split {
+            out.push((self.nodes[at].id, self.nodes[at].ratio))
+            self.walk_splits(self.nodes[at].first, out)
+            self.walk_splits(self.nodes[at].second, out)
+        }
+    }
+
+    priv fn known(&self, id: str): bool {
+        for panel in self.panels.iter() {
+            if panel.id.as_str() == id {
+                return true
+            }
+        }
+        false
+    }
+
+    priv fn title(&self, id: str): String {
+        for panel in self.panels.iter() {
+            if panel.id.as_str() == id {
+                return panel.title.clone()
+            }
+        }
+        id.to_string()
+    }
+
+    priv fn holder(&self, panel: str): Option<usize> {
+        for i in 0..self.nodes.len() {
+            if !self.nodes[i].split {
+                for id in self.nodes[i].panels.iter() {
+                    if id.as_str() == panel {
+                        return Option.Some(i)
+                    }
+                }
+            }
+        }
+        Option.None
+    }
+
+    priv fn parent(&self, child: usize): Option<usize> {
+        for i in 0..self.nodes.len() {
+            if self.nodes[i].split && (self.nodes[i].first == child || self.nodes[i].second == child) {
+                return Option.Some(i)
+            }
+        }
+        Option.None
+    }
+
+    // Take a panel out of its group. An empty group gives its place to its
+    // sibling, except the last group, which stays to show that nothing is open.
+    priv fn take(&mut self, panel: str): bool {
+        let at = self.holder(panel) orelse return false
+        let mut index: usize = 0
+        for i in 0..self.nodes[at].panels.len() {
+            if self.nodes[at].panels[i].as_str() == panel {
+                index = i
+            }
+        }
+        let _ = self.nodes[at].panels.remove(index)
+        let count = self.nodes[at].panels.len()
+        if index < self.nodes[at].active || self.nodes[at].active >= count.max(1) {
+            self.nodes[at].active = self.nodes[at].active.max(1) - 1
+        }
+        if count == 0 {
+            if let Option.Some(up) = self.parent(at) {
+                let other = if self.nodes[up].first == at { self.nodes[up].second } else { self.nodes[up].first }
+                self.nodes[up] = self.nodes[other].clone()
+            }
+        }
+        self.compact()
+        true
+    }
+
+    // Rebuild the arena in preorder from the root, without unreachable nodes.
+    priv fn compact(&mut self) {
+        let mut out = List<Node>.with_capacity(self.nodes.len())
+        self.copy_into(0, &mut out)
+        self.nodes = out
+    }
+
+    priv fn copy_into(&self, at: usize, out: &mut List<Node>): usize {
+        let place = out.len()
+        out.push(self.nodes[at].clone())
+        if self.nodes[at].split {
+            let first = self.copy_into(self.nodes[at].first, out)
+            let second = self.copy_into(self.nodes[at].second, out)
+            out[place].first = first
+            out[place].second = second
+        }
+        place
+    }
+
+    priv fn put(&mut self, panel: str, target: str, place: DockPlace): bool {
+        if !self.known(panel) {
+            return false
+        }
+        if panel == target {
+            // Split a panel out of its own group, next to the rest of it.
+            if place == DockPlace.Tab {
+                return false
+            }
+            let at = self.holder(panel) orelse return false
+            for other in self.nodes[at].panels.clone() {
+                if other.as_str() != panel {
+                    return self.put(panel, other.as_str(), place)
+                }
+            }
+            return false
+        }
+        if let Option.Some(from) = self.holder(panel) {
+            // A group cannot be split around its only panel.
+            if self.nodes[from].panels.len() == 1
+                && place != DockPlace.Tab
+                && self.holder(target) == Option.Some(from) {
+                return false
+            }
+        }
+        let _ = self.take(panel)
+        let at =
+            self.holder(target)
+            orelse {
+                // A closed target: show the panel where it was, or in the first group.
+                self.open_in(0, panel)
+                return true
+            }
+        match place {
+            DockPlace.Tab => {
+                let mut index = self.nodes[at].panels.len()
+                for i in 0..self.nodes[at].panels.len() {
+                    if self.nodes[at].panels[i].as_str() == target {
+                        index = i + 1
+                    }
+                }
+                self.nodes[at].panels.insert(index, panel.to_string())
+                self.nodes[at].active = index
+            }
+            _ => {
+                let vertical = place == DockPlace.Top || place == DockPlace.Bottom
+                let before = place == DockPlace.Left || place == DockPlace.Top
+                let moved = self.nodes.len()
+                self.nodes.push(group(self.next_id, List<String>.from([panel.to_string()]), 0))
+                let kept = self.nodes.len()
+                let copy = self.nodes[at].clone()
+                self.nodes.push(copy)
+                let (first, second) = if before { (moved, kept) } else { (kept, moved) }
+                let id = self.next_id + 1
+                self.next_id += 2
+                self.nodes[at] = Node {
+                    id,
+                    split: true,
+                    vertical,
+                    ratio: 0.5,
+                    first,
+                    second,
+                    panels: List<String>.new(),
+                    active: 0,
+                }
+                self.compact()
+            }
+        }
+        self.focus = panel.to_string()
+        true
+    }
+
+    priv fn open_in(&mut self, near: usize, panel: str) {
+        let mut at = near
+        while self.nodes[at].split {
+            at = self.nodes[at].first
+        }
+        self.nodes[at].panels.push(panel.to_string())
+        self.nodes[at].active = self.nodes[at].panels.len() - 1
+        self.focus = panel.to_string()
+    }
+
+    /// Apply an event. Returns whether the saved layout changed, which is the
+    /// time to call `encode`.
+    fn update(&mut self, event: DockEvent): bool {
+        match event {
+            DockEvent.Activate(panel) => {
+                let at = self.holder(panel.as_str()) orelse return false
+                for i in 0..self.nodes[at].panels.len() {
+                    if self.nodes[at].panels[i] == panel {
+                        let changed = self.nodes[at].active != i
+                        self.nodes[at].active = i
+                        self.focus = panel.clone()
+                        return changed
+                    }
+                }
+                false
+            }
+            DockEvent.Close(panel) => self.take(panel.as_str()),
+            DockEvent.Open(panel) => {
+                if !self.known(panel.as_str()) {
+                    return false
+                }
+                if self.holder(panel.as_str()).is_some() {
+                    return self.update(DockEvent.Activate(panel))
+                }
+                let near = self.holder(self.focus.as_str()) orelse 0
+                self.open_in(near, panel.as_str())
+                true
+            }
+            DockEvent.Move(panel, target, place) => {
+                self.dragging = Option.None
+                self.target = Option.None
+                self.put(panel.as_str(), target.as_str(), place)
+            }
+            DockEvent.Reorder(panel, by) => {
+                let at = self.holder(panel.as_str()) orelse return false
+                let count = self.nodes[at].panels.len() as i64
+                let mut from: i64 = 0
+                for i in 0..self.nodes[at].panels.len() {
+                    if self.nodes[at].panels[i] == panel {
+                        from = i as i64
+                    }
+                }
+                let to = (from + by as i64).min(count - 1).max(0)
+                if to == from {
+                    return false
+                }
+                let moved = self.nodes[at].panels.remove(from as usize)
+                self.nodes[at].panels.insert(to as usize, moved)
+                self.nodes[at].active = to as usize
+                true
+            }
+            DockEvent.Resize(id, ratio) => {
+                if !ratio.is_finite() {
+                    return false
+                }
+                for i in 0..self.nodes.len() {
+                    if self.nodes[i].split && self.nodes[i].id == id {
+                        let next = ratio.clamp(0.1, 0.9)
+                        let changed = next != self.nodes[i].ratio
+                        self.nodes[i].ratio = next
+                        return changed
+                    }
+                }
+                false
+            }
+            DockEvent.Hover(panel, target) => {
+                self.dragging = Option.Some(panel)
+                self.target = target
+                false
+            }
+            DockEvent.Drop => {
+                let panel = self.dragging.clone() orelse return false
+                self.dragging = Option.None
+                let (to, place) = self.target.clone() orelse return false
+                self.target = Option.None
+                self.put(panel.as_str(), to.as_str(), place)
+            }
+            DockEvent.Cancel => {
+                self.dragging = Option.None
+                self.target = Option.None
+                false
+            }
+        }
+    }
+
+    /// The layout as text that `restore` reads back. Panels hold only their
+    /// IDs, so the text has no content and no titles.
+    fn encode(&self): String {
+        let mut out = HEADER.to_string()
+        out.push('\n')
+        self.encode_node(0, &mut out)
+        out
+    }
+
+    priv fn encode_node(&self, at: usize, out: &mut String) {
+        let node = &self.nodes[at]
+        if node.split {
+            let way = if node.vertical { "v" } else { "h" }
+            let share = (node.ratio * 1000.0 + 0.5).floor() as i32
+            out.push_str("split {way} {share}\n")
+            self.encode_node(node.first, out)
+            self.encode_node(node.second, out)
+        } else {
+            out.push_str("tabs {node.active}")
+            for id in node.panels.iter() {
+                out.push(' ')
+                out.push_str(id.as_str())
+            }
+            out.push('\n')
+        }
+    }
+
+    /// Replace the layout with a saved one. Unknown panels are dropped, the
+    /// app's other panels stay closed, and a layout that shows no panel shows
+    /// them all in one group. A layout that cannot be read changes nothing.
+    fn restore(&mut self, text: str): Result<DockRestore, DockError> {
+        let mut lines = List<String>.new()
+        for line in text.lines() {
+            if !line.trim().is_empty() {
+                lines.push(line.trim().to_string())
+            }
+        }
+        if lines.is_empty() || lines[0].as_str() != HEADER {
+            return Result.Err(DockError.Header)
+        }
+        let mut nodes = List<Node>.new()
+        let mut next: usize = 1
+        let mut report = DockRestore {
+            unknown: List<String>.new(),
+            missing: List<String>.new(),
+            duplicates: List<String>.new(),
+        }
+        let mut seen = List<String>.new()
+        let mut id: u32 = 1
+        let root = self.read_node(&lines, &mut next, &mut nodes, &mut id, &mut seen, &mut report)?
+        if next != lines.len() || root != 0 {
+            return Result.Err(DockError.Shape)
+        }
+        let backup = (self.nodes.clone(), self.next_id)
+        self.nodes = nodes
+        self.next_id = id
+        // Groups emptied by dropped panels give their place to their siblings.
+        let mut empty = self.empty_group()
+        while let Option.Some(at) = empty {
+            if let Option.Some(up) = self.parent(at) {
+                let other = if self.nodes[up].first == at { self.nodes[up].second } else { self.nodes[up].first }
+                self.nodes[up] = self.nodes[other].clone()
+                self.compact()
+                empty = self.empty_group()
+            } else {
+                empty = Option.None
+            }
+        }
+        let _ = backup
+        if self.open_panels().is_empty() {
+            let mut all = List<String>.new()
+            for panel in self.panels.iter() {
+                all.push(panel.id.clone())
+            }
+            self.nodes = List<Node>.from([group(self.next_id, all, 0)])
+            self.next_id += 1
+        } else {
+            for panel in self.panels.iter() {
+                if !seen.contains(&panel.id) {
+                    report.missing.push(panel.id.clone())
+                }
+            }
+        }
+        let open = self.open_panels()
+        if !open.contains(&self.focus) {
+            self.focus = open[0].clone()
+        }
+        self.dragging = Option.None
+        self.target = Option.None
+        Result.Ok(report)
+    }
+
+    priv fn empty_group(&self): Option<usize> {
+        for i in 0..self.nodes.len() {
+            if !self.nodes[i].split && self.nodes[i].panels.is_empty() && i != 0 {
+                return Option.Some(i)
+            }
+        }
+        Option.None
+    }
+
+    priv fn read_node(
+        &self,
+        lines: &List<String>,
+        next: &mut usize,
+        nodes: &mut List<Node>,
+        id: &mut u32,
+        seen: &mut List<String>,
+        report: &mut DockRestore,
+    ): Result<usize, DockError> {
+        let at = *next
+        // Deep layouts cannot be shown anyway; this also bounds the recursion.
+        if at >= lines.len() || nodes.len() >= 256 {
+            return Result.Err(DockError.Shape)
+        }
+        *next += 1
+        let mut words = List<String>.new()
+        for word in lines[at].as_str().split(" ") {
+            words.push(word.to_string())
+        }
+        let place = nodes.len()
+        let number = *id
+        *id += 1
+        if words[0].as_str() == "split" && words.len() == 3 {
+            let share = u32.parse(words[2].as_str()).ok() orelse return Result.Err(DockError.Syntax(at + 1))
+            if words[1].as_str() != "h" && words[1].as_str() != "v" {
+                return Result.Err(DockError.Syntax(at + 1))
+            }
+            let ratio = (share as f64 / 1000.0).clamp(0.1, 0.9)
+            nodes.push(Node {
+                id: number,
+                split: true,
+                vertical: words[1].as_str() == "v",
+                ratio,
+                first: 0,
+                second: 0,
+                panels: List<String>.new(),
+                active: 0,
+            })
+            let first = self.read_node(lines, next, nodes, id, seen, report)?
+            let second = self.read_node(lines, next, nodes, id, seen, report)?
+            nodes[place].first = first
+            nodes[place].second = second
+            return Result.Ok(place)
+        }
+        if words[0].as_str() != "tabs" || words.len() < 2 {
+            return Result.Err(DockError.Syntax(at + 1))
+        }
+        let active = usize.parse(words[1].as_str()).ok() orelse return Result.Err(DockError.Syntax(at + 1))
+        let mut panels = List<String>.new()
+        let mut shown: usize = 0
+        for i in (2 as usize)..words.len() {
+            let name = words[i].clone()
+            if !valid_id(words[i].as_str()) {
+                return Result.Err(DockError.Syntax(at + 1))
+            }
+            if !self.known(words[i].as_str()) {
+                report.unknown.push(name)
+            } else if seen.contains(&name) {
+                report.duplicates.push(name)
+            } else {
+                if i - 2 == active {
+                    shown = panels.len()
+                }
+                seen.push(name.clone())
+                panels.push(name)
+            }
+        }
+        nodes.push(group(number, panels, shown))
+        Result.Ok(place)
+    }
+
+    priv fn areas(
+        &self,
+        at: usize,
+        area: Rect,
+        groups: &mut List<(usize, Rect)>,
+        splits: &mut List<(usize, Rect, f64)>,
+    ) {
+        let node = &self.nodes[at]
+        if !node.split {
+            groups.push((at, area))
+            return
+        }
+        if node.vertical {
+            let room = (area.height - GAP).max(0.0)
+            let top = (room * node.ratio).floor()
+            self.areas(node.first, Rect.new(area.x, area.y, area.width, top), groups, splits)
+            splits.push((at, Rect.new(area.x, area.y + top, area.width, GAP), area.height))
+            let rest = Rect.new(area.x, area.y + top + GAP, area.width, room - top)
+            self.areas(node.second, rest, groups, splits)
+        } else {
+            let room = (area.width - GAP).max(0.0)
+            let left = (room * node.ratio).floor()
+            self.areas(node.first, Rect.new(area.x, area.y, left, area.height), groups, splits)
+            splits.push((at, Rect.new(area.x + left, area.y, GAP, area.height), area.width))
+            let rest = Rect.new(area.x + left + GAP, area.y, room - left, area.height)
+            self.areas(node.second, rest, groups, splits)
+        }
+    }
+
+    /// The layout at a size. `content` builds a panel's element from its ID; it
+    /// is called only for shown panels. Every panel and tab is a keyed sibling
+    /// (`panel-{id}`, `tab-{id}`), so moving a panel keeps its state and focus.
+    fn view<M, F: Fn(str): Element<M>>(&self, width: f64, height: f64, content: F, wrap: Fn(DockEvent): M): Element<M> {
+        let w = if width.is_finite() { width.max(200.0) } else { 800.0 }
+        let h = if height.is_finite() { height.max(120.0) } else { 600.0 }
+        let route = Shared.new(wrap)
+        let mut groups = List<(usize, Rect)>.new()
+        let mut splits = List<(usize, Rect, f64)>.new()
+        self.areas(0, Rect.new(0.0, 0.0, w, h), &mut groups, &mut splits)
+        let mut zones = List<(Rect, String)>.new()
+        for (at, area) in groups.iter() {
+            if !self.nodes[at].panels.is_empty() {
+                zones.push((area, self.nodes[at].panels[self.nodes[at].active].clone()))
+            }
+        }
+        let zones = Shared.new(zones)
+        let mut layers = List<Element<M>>.new()
+        for (at, area) in groups.iter() {
+            let node = &self.nodes[at]
+            if node.panels.is_empty() {
+                layers.push(text<M>("No open panels").key("empty").at(area.x + 12.0, area.y + 12.0))
+                continue
+            }
+            let shown = node.panels[node.active].clone()
+            layers.push(
+                content(shown.as_str())
+                    .key("panel-{shown}".as_str())
+                    .named(self.title(shown.as_str()).as_str())
+                    .width(area.width)
+                    .height((area.height - TAB_HEIGHT).max(0.0))
+                    .at(area.x, area.y + TAB_HEIGHT),
+            )
+            let tab = TAB_WIDTH.min(area.width / node.panels.len() as f64)
+            for i in 0..node.panels.len() {
+                let x = area.x + tab * i as f64
+                layers.push(
+                    self.tab(
+                        node.panels[i].as_str(),
+                        i == node.active,
+                        Rect.new(x, area.y, tab, TAB_HEIGHT),
+                        &route,
+                        &zones,
+                    ),
+                )
+            }
+        }
+        for (at, area, size) in splits.iter() {
+            layers.push(self.splitter(at, area, size, &route))
+        }
+        if let Option.Some((panel, place)) = self.target.clone() {
+            if let Option.Some(at) = self.holder(panel.as_str()) {
+                for (index, area) in groups.iter() {
+                    if index == at {
+                        layers.push(hint<M>(area, place))
+                    }
+                }
+            }
+        }
+        stack_of(layers).key("dock").named("Workspace").width(w).height(h)
+    }
+
+    priv fn tab<M>(
+        &self,
+        panel: str,
+        shown: bool,
+        area: Rect,
+        route: &Shared<Fn(DockEvent): M>,
+        zones: &Shared<List<(Rect, String)>>,
+    ): Element<M> {
+        let id = panel.to_string()
+        let label = self.title(panel)
+        let owner = (*route).clone()
+        let places = (*zones).clone()
+        let (x0, y0) = (area.x, area.y)
+        let event: Fn(Input, Rect): Option<M> = |input: Input, _area: Rect|: Option<M> {
+            let message = match input {
+                Input.Down(_, _) | Input.Activate => DockEvent.Activate(id.clone()),
+                Input.Drag(x, y) => DockEvent.Hover(id.clone(), drop_at(places.get(), id.as_str(), x0 + x, y0 + y)),
+                Input.Up(_, _) => DockEvent.Drop,
+                Input.KeyDown(key, mods) => {
+                    if mods.ctrl && mods.shift && key == Key.Left {
+                        DockEvent.Reorder(id.clone(), -1)
+                    } else if mods.ctrl && mods.shift && key == Key.Right {
+                        DockEvent.Reorder(id.clone(), 1)
+                    } else if mods.alt && mods.shift {
+                        let place = match key {
+                            Key.Left => DockPlace.Left,
+                            Key.Right => DockPlace.Right,
+                            Key.Up => DockPlace.Top,
+                            Key.Down => DockPlace.Bottom,
+                            _ => return Option.None,
+                        }
+                        DockEvent.Move(id.clone(), id.clone(), place)
+                    } else if mods.ctrl && (key == Key.Letter('w') || key == Key.Letter('W')) {
+                        DockEvent.Close(id.clone())
+                    } else if key == Key.Escape {
+                        DockEvent.Cancel
+                    } else if !mods.ctrl && !mods.alt && (key == Key.Enter || key == Key.Space) {
+                        DockEvent.Activate(id.clone())
+                    } else {
+                        return Option.None
+                    }
+                }
+                _ => return Option.None,
+            }
+            let send = owner.get()
+            Option.Some(send(message))
+        }
+        let name = label.clone()
+        let handle = DragHandle<M> {
+            role: Role.Tab,
+            name: label,
+            value: String.new(),
+            number: 0.0,
+            minimum: 0.0,
+            maximum: 0.0,
+            step: 1.0,
+            selected: shown,
+            draw: |frame: &mut DisplayList, area: Rect, state: WidgetState| {
+                let theme = frame.paint_theme()
+                let fill = if shown { theme.surface } else if state.hovered { theme.hover } else { theme.background }
+                frame.rect(0.0, 0.0, area.width, area.height, 0.0, theme.border)
+                frame.rect(0.0, 0.0, area.width - 1.0, area.height - 1.0, 0.0, fill)
+                if shown {
+                    frame.rect(0.0, 0.0, area.width - 1.0, 3.0, 0.0, theme.accent)
+                }
+                if state.focused {
+                    frame.rect(2.0, area.height - 4.0, area.width - 5.0, 2.0, 0.0, theme.focus)
+                }
+            },
+            route: event,
+        }
+        let title = text<M>(name.as_str()).ellipsize().width((area.width - 20.0).max(0.0)).pointer_children_only()
+        stack_of(List<Element<M>>.from([handle.view(area.width, area.height).key("handle"), title.at(10.0, 7.0)]))
+            .pointer_children_only()
+            .key("tab-{panel}".as_str())
+            .at(area.x, area.y)
+    }
+
+    priv fn splitter<M>(&self, at: usize, area: Rect, size: f64, route: &Shared<Fn(DockEvent): M>): Element<M> {
+        let node = &self.nodes[at]
+        let (id, ratio, vertical) = (node.id, node.ratio, node.vertical)
+        let owner = (*route).clone()
+        let start = if vertical { area.y } else { area.x }
+        let origin = start - (size - GAP) * ratio
+        let room = (size - GAP).max(1.0)
+        let event: Fn(Input, Rect): Option<M> = |input: Input, _area: Rect|: Option<M> {
+            let next = match input {
+                Input.Drag(x, y) => (start + (if vertical { y } else { x }) - GAP * 0.5 - origin) / room,
+                Input.SetNumber(value) => value / 100.0,
+                Input.KeyDown(key, mods) if !mods.ctrl && !mods.alt => {
+                    let step = if mods.shift { 0.1 } else { 0.02 }
+                    match key {
+                        Key.Left | Key.Up => ratio - step,
+                        Key.Right | Key.Down => ratio + step,
+                        Key.Home => 0.1,
+                        Key.End => 0.9,
+                        _ => return Option.None,
+                    }
+                }
+                _ => return Option.None,
+            }
+            let send = owner.get()
+            Option.Some(send(DockEvent.Resize(id, next)))
+        }
+        let percent = (ratio * 100.0 + 0.5).floor()
+        DragHandle<M> {
+            role: Role.Splitter,
+            name: (if vertical { "Resize rows" } else { "Resize columns" }).to_string(),
+            value: "{percent as i32}%",
+            number: percent,
+            minimum: 10.0,
+            maximum: 90.0,
+            step: 2.0,
+            selected: false,
+            draw: |frame: &mut DisplayList, area: Rect, state: WidgetState| {
+                let theme = frame.paint_theme()
+                let color = if state.focused {
+                    theme.focus
+                } else if state.hovered || state.pressed {
+                    theme.accent
+                } else {
+                    theme.border
+                }
+                if vertical {
+                    frame.rect(0.0, area.height * 0.5 - 1.0, area.width, 2.0, 0.0, color)
+                } else {
+                    frame.rect(area.width * 0.5 - 1.0, 0.0, 2.0, area.height, 0.0, color)
+                }
+            },
+            route: event,
+        }
+            .view(area.width, area.height)
+            .key("split-{id}".as_str())
+            .at(area.x, area.y)
+    }
+}
+
+// The drop target under a point: a group's tabs make a tab, its outer quarters
+// a split, and its middle a tab.
+priv fn drop_at(zones: &List<(Rect, String)>, dragged: str, x: f64, y: f64): Option<(String, DockPlace)> {
+    for (area, shown) in zones.iter() {
+        if x < area.x || y < area.y || x >= area.x + area.width || y >= area.y + area.height {
+            continue
+        }
+        let fx = (x - area.x) / area.width
+        let fy = (y - area.y - TAB_HEIGHT) / (area.height - TAB_HEIGHT).max(1.0)
+        let place = if y < area.y + TAB_HEIGHT {
+            DockPlace.Tab
+        } else if fx < 0.25 {
+            DockPlace.Left
+        } else if fx > 0.75 {
+            DockPlace.Right
+        } else if fy < 0.25 {
+            DockPlace.Top
+        } else if fy > 0.75 {
+            DockPlace.Bottom
+        } else {
+            DockPlace.Tab
+        }
+        if shown.as_str() == dragged && place == DockPlace.Tab {
+            return Option.None
+        }
+        return Option.Some((shown.clone(), place))
+    }
+    Option.None
+}
+
+priv fn hint<M>(area: Rect, place: DockPlace): Element<M> {
+    let (x, y, w, h) = match place {
+        DockPlace.Tab => (area.x, area.y, area.width, area.height),
+        DockPlace.Left => (area.x, area.y, area.width * 0.5, area.height),
+        DockPlace.Right => (area.x + area.width * 0.5, area.y, area.width * 0.5, area.height),
+        DockPlace.Top => (area.x, area.y, area.width, area.height * 0.5),
+        DockPlace.Bottom => (area.x, area.y + area.height * 0.5, area.width, area.height * 0.5),
+    }
+    let marker = |frame: &mut DisplayList, area: Rect| {
+        let theme = frame.paint_theme()
+        frame.rect(0.0, 0.0, area.width, area.height, 4.0, (theme.accent & 0xffffff00) | 0x40)
+    }
+    canvas<M>(w, h, marker).pointer_children_only().key("drop-hint").at(x, y)
+}

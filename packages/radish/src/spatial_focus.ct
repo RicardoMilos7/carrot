@@ -1,0 +1,267 @@
+//! Opt-in directional focus for controllers, remotes and kiosks.
+priv use element_extra.ElementExtra
+priv use retained.Tree
+priv use tree.{Element, Kind, Rect}
+
+/// A direction on the screen. It does not mirror with right-to-left layout.
+///
+/// ```
+/// # use radish.{Direction, Tree, button, row}
+/// let mut tree = Tree<i32>.new(200.0, 40.0)
+/// tree.rebuild(row([button("One").on_press(1).key("one"), button("Two").on_press(2).key("two")]).spatial_focus())
+/// let _ = tree.next_focus(false)
+/// assert(tree.focus_direction(Direction.Right))
+/// assert_eq(tree.nodes[tree.index_of(tree.focus_id).unwrap()].element.key_name.as_str(), "two")
+/// ```
+enum Direction : Copy, Clone, Eq, Debug {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+Element<M> {
+    /// Let arrow keys and `Tree.focus_direction` move focus by position inside
+    /// this subtree.
+    ///
+    /// Tab order does not change. Text editors, sliders, splits, radio groups,
+    /// tabs, menus, lists, trees and tables keep their own arrow keys, and an
+    /// `on_event` handler that returns a message still comes first. The nearest
+    /// region around the focused control applies, and focus never leaves it.
+    ///
+    /// ```
+    /// # use radish.{button, row}
+    /// let _ = row([button("Play").on_press(1), button("Pause").on_press(2)]).spatial_focus()
+    /// ```
+    fn spatial_focus(self, enabled: bool = true): Element<M> {
+        if !enabled && self.extra.is_none() {
+            return self
+        }
+        self.edit_extra(|extra: &mut ElementExtra<M>| { extra.spatial = enabled })
+    }
+
+    /// Name the control that a direction leads to, instead of the geometric
+    /// choice. The key is looked up inside the same region. A key that is
+    /// missing, repeated, disabled or hidden falls back to the geometry.
+    ///
+    /// ```
+    /// # use radish.{Direction, button}
+    /// let _ = button("Last").on_press(1).focus_neighbor(Direction.Right, "first")
+    /// ```
+    fn focus_neighbor(self, direction: Direction, key: str): Element<M> {
+        let name = key.to_string()
+        self.edit_extra(|extra: &mut ElementExtra<M>| {
+            extra.neighbors.retain(|entry| entry.0 != direction)
+            extra.neighbors.push((direction, name))
+        })
+    }
+
+    priv fn is_spatial(&self): bool {
+        if let Option.Some(extra) = self.extra {
+            return (*extra).spatial
+        }
+        false
+    }
+
+    priv fn neighbor_key(&self, direction: Direction): Option<String> {
+        if let Option.Some(extra) = self.extra {
+            for (side, name) in (*extra).neighbors {
+                if side == direction {
+                    return Option.Some(name.clone())
+                }
+            }
+        }
+        Option.None
+    }
+}
+
+// Smaller is better. A candidate in line with the source beats any other, then
+// the nearer edge wins, then the nearer center. Equal scores keep the earlier
+// control in document order, so a tie never depends on hash or pointer order.
+priv struct Score : Copy {
+    aside: f64,
+    ahead: f64,
+    center: f64,
+}
+
+Score {
+    priv fn better(&self, other: &Score): bool {
+        if self.aside != other.aside {
+            return self.aside < other.aside
+        }
+        if self.ahead != other.ahead {
+            return self.ahead < other.ahead
+        }
+        self.center < other.center
+    }
+}
+
+// Turn every direction into "move right" once, then compare a single case.
+priv fn facing(rect: Rect, direction: Direction): Rect {
+    match direction {
+        Direction.Right => rect,
+        Direction.Left => Rect.new(-rect.x - rect.width, rect.y, rect.width, rect.height),
+        Direction.Down => Rect.new(rect.y, rect.x, rect.height, rect.width),
+        Direction.Up => Rect.new(-rect.y - rect.height, rect.x, rect.height, rect.width),
+    }
+}
+
+priv fn score(source: Rect, target: Rect, direction: Direction): Option<Score> {
+    let a = facing(source, direction)
+    let b = facing(target, direction)
+    // The far edge must advance, and so must the near one. This rejects boxes
+    // that contain the source or only overlap its trailing part.
+    if b.x <= a.x || b.x + b.width <= a.x + a.width {
+        return Option.None
+    }
+    let gap = (b.y - a.y - a.height).max(a.y - b.y - b.height).max(0.0)
+    // Touching edges only share a line, so they are beside the source.
+    let overlap = (a.y + a.height).min(b.y + b.height) - a.y.max(b.y)
+    let aside = if overlap > 0.0 { 0.0 } else { gap + 1.0 }
+    let ahead = (b.x - a.x - a.width).max(0.0)
+    let center = (a.y + a.height * 0.5 - b.y - b.height * 0.5).abs()
+    Option.Some(Score { aside, ahead, center })
+}
+
+Tree<M> {
+    /// Move focus to the best control in a direction, within the nearest
+    /// `spatial_focus` region and the active modal. Off-screen controls of an
+    /// ordinary scroll view count and are revealed. Without a focused control,
+    /// the first one in the topmost region takes focus. False means that
+    /// nothing qualified and focus stayed where it was.
+    ///
+    /// Arrow keys already call this. Use it for a D-pad or a remote.
+    ///
+    /// ```
+    /// # use radish.{Direction, Tree, button, column}
+    /// let mut tree = Tree<i32>.new(100.0, 80.0)
+    /// tree.rebuild(column([button("Top").on_press(1), button("End").on_press(2)]).spatial_focus())
+    /// assert(tree.focus_direction(Direction.Down))
+    /// assert(tree.focus_direction(Direction.Down))
+    /// assert(!tree.focus_direction(Direction.Down))
+    /// ```
+    fn focus_direction(&mut self, direction: Direction): bool {
+        if self.nodes.is_empty() {
+            return false
+        }
+        let modal = self.modal()
+        let source = self.index_of(self.focus_id) orelse return self.enter_region(modal)
+        if source < modal || source >= self.nodes[modal].end {
+            return self.enter_region(modal)
+        }
+        let region = self.spatial_region(source) orelse return false
+        if let Option.Some(name) = self.nodes[source].element.neighbor_key(direction) {
+            if let Option.Some(index) = self.unique_focus_key(region, self.nodes[region].end, name.as_str()) {
+                if self.spatial_target(index, region) {
+                    let id = self.nodes[index].id
+                    return self.focus(id)
+                }
+            }
+        }
+        let from = self.nodes[source].bounds
+        let mut best: Option<(usize, Score)> = Option.None
+        for i in region..self.nodes[region].end {
+            let inside = i > source && i < self.nodes[source].end
+            let around = i < source && self.nodes[i].end > source
+            if i == source || inside || around || !self.spatial_target(i, region) {
+                continue
+            }
+            let next = score(from, self.nodes[i].bounds, direction) orelse continue
+            let wins = match best {
+                Option.Some((_, kept)) => next.better(&kept),
+                Option.None => true,
+            }
+            if wins {
+                best = Option.Some((i, next))
+            }
+        }
+        let (index, _) = best orelse return false
+        let id = self.nodes[index].id
+        self.focus(id)
+    }
+
+    priv fn enter_region(&mut self, modal: usize): bool {
+        for region in modal..self.nodes[modal].end {
+            if self.nodes[region].element.is_spatial() {
+                for i in region..self.nodes[region].end {
+                    if self.spatial_target(i, region) {
+                        let id = self.nodes[i].id
+                        return self.focus(id)
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    priv fn spatial_region(&self, index: usize): Option<usize> {
+        let modal = self.modal()
+        let mut at = index
+        loop {
+            if self.nodes[at].element.is_spatial() {
+                return Option.Some(at)
+            }
+            if at == modal || at == 0 {
+                return Option.None
+            }
+            at = self.nodes[at].parent
+        }
+    }
+
+    // A clipped control counts only if a scroll view in between can show it.
+    // A modal above the region never leaks into it through this search.
+    priv fn spatial_target(&self, index: usize, region: usize): bool {
+        let node = &self.nodes[index]
+        if !node.element.focusable || !self.enabled_at(index) || node.bounds.width <= 0.0 || node.bounds.height <= 0.0 {
+            return false
+        }
+        let mut at = index
+        while at > region {
+            if self.nodes[at].element.popover.is_some() {
+                return false
+            }
+            at = self.nodes[at].parent
+        }
+        if node.clip.width > 0.0 && node.clip.height > 0.0 {
+            return true
+        }
+        at = node.parent
+        while at > 0 {
+            let owner = &self.nodes[at]
+            if owner.element.kind == Kind.Scroll {
+                return owner.clip.width > 0.0 && owner.clip.height > 0.0
+            }
+            if at == self.modal_index {
+                break
+            }
+            at = owner.parent
+        }
+        self.nodes[at].element.kind == Kind.Scroll
+    }
+
+    // Whether the focused control already gives arrow keys a meaning.
+    priv fn owns_arrows(&self, index: usize): bool {
+        let modal = self.modal()
+        let region = self.spatial_region(index) orelse return true
+        let mut at = index
+        loop {
+            match self.nodes[at].element.kind {
+                Kind.Radio
+                    | Kind.Slider
+                    | Kind.Split
+                    | Kind.Tabs
+                    | Kind.Menu
+                    | Kind.ListView
+                    | Kind.TreeView
+                    | Kind.Table
+                    | Kind.Input
+                    | Kind.TextArea => return true,
+                _ => {}
+            }
+            if at == region || at == modal || at == 0 {
+                return false
+            }
+            at = self.nodes[at].parent
+        }
+    }
+}

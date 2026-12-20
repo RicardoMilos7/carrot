@@ -1,0 +1,128 @@
+//! Double-click time, distance and identity, apart from the drag threshold.
+priv use app.App
+priv use driver.Driver
+priv use events.Input
+priv use platform_system.desktop_pointer
+priv use pointer_settings.PointerSettings
+priv use retained.Tree
+priv use tree.{Element, row, stack, text}
+
+priv struct Doubles {
+    count: i32,
+    clicks: i32,
+}
+
+priv fn target(key: str): Element<i32> {
+    stack([text<i32>("")]).width(100.0).height(60.0).on_press(1).key(key).on_event(|input: Input| match input {
+            Input.DoubleClick(_, _) => Option.Some(2),
+            _ => Option.None,
+        })
+}
+
+Doubles : App<i32> {
+    fn view(&self): Element<i32> {
+        row([target("left"), target("right")])
+    }
+
+    fn update(&mut self, message: i32) {
+        if message == 2 {
+            self.count += 1
+        } else {
+            self.clicks += 1
+        }
+    }
+}
+
+priv fn driver(): Driver<Doubles, i32> {
+    Driver<Doubles, i32>.new(Doubles { count: 0, clicks: 0 }, 200.0, 60.0)
+}
+
+priv fn click(ui: &mut Driver<Doubles, i32>, x: f64, y: f64) {
+    let _ = ui.input(Input.Down(x, y))
+    let _ = ui.input(Input.Up(x, y))
+}
+
+// The count after two clicks, `wait` milliseconds and (dx, dy) apart.
+priv fn pair(settings: PointerSettings, wait: u64, dx: f64, dy: f64): i32 {
+    let mut ui = driver()
+    ui.program.tree.set_pointer_settings(settings)
+    click(&mut ui, 30.0, 30.0)
+    ui.advance(wait)
+    click(&mut ui, 30.0 + dx, 30.0 + dy)
+    ui.program.model.count
+}
+
+test "the fallback interval is inclusive and an override accepts slower clicks" {
+    let usual = PointerSettings.new()
+    assert_eq(pair(usual, 400, 0.0, 0.0), 1)?
+    assert_eq(pair(usual, 401, 0.0, 0.0), 0)?
+    let mut slow = usual
+    slow.double_click_ms = 900
+    assert_eq(pair(slow, 900, 0.0, 0.0), 1)?
+    assert_eq(pair(slow, 901, 0.0, 0.0), 0)?
+    let mut quick = usual
+    quick.double_click_ms = 100
+    assert_eq(pair(quick, 101, 0.0, 0.0), 0)?
+}
+
+test "the distance limit has its chosen value on each axis" {
+    let mut settings = PointerSettings.new()
+    settings.double_click_x = 10.0
+    settings.double_click_y = 2.0
+    assert_eq(pair(settings, 50, 10.0, 2.0), 1)?
+    assert_eq(pair(settings, 50, -10.0, -2.0), 1)?
+    assert_eq(pair(settings, 50, 10.1, 0.0), 0)?
+    assert_eq(pair(settings, 50, 0.0, 2.1), 0)?
+    // The drag threshold stays at four pixels, so it did not decide any of them.
+    settings.double_click_x = 1.0
+    assert_eq(pair(settings, 50, 2.0, 0.0), 0)?
+    settings.double_click_x = 0.0 / 0.0
+    assert_eq(pair(settings, 50, 0.0, 0.0), 1)?
+    assert_eq(pair(settings, 50, 0.5, 0.0), 0)?
+}
+
+test "physical platform distances become logical half extents" {
+    let settings = PointerSettings.physical(500.0, 8.0, 4.0, 2.0)
+    assert_eq(settings, PointerSettings { double_click_ms: 500, double_click_x: 2.0, double_click_y: 1.0 })?
+    assert_eq(PointerSettings.physical(500.0, 8.0, 4.0, 1.0).double_click_x, 4.0)?
+    assert_eq(pair(settings, 500, 2.0, 1.0), 1)?
+    assert_eq(pair(settings, 500, 2.1, 0.0), 0)?
+    // An unknown value keeps the fallback for that value alone.
+    let partial = PointerSettings.physical(750.0, 0.0, 0.0 / 0.0, 1.5)
+    assert_eq(partial, PointerSettings { double_click_ms: 750, double_click_x: 4.0, double_click_y: 4.0 })?
+    assert_eq(PointerSettings.physical(0.0, 0.0, 0.0, 0.0), PointerSettings.new())?
+}
+
+test "clicks on two widgets or around a drag never become a double-click" {
+    let mut ui = driver()
+    click(&mut ui, 99.0, 30.0)
+    click(&mut ui, 101.0, 30.0)
+    assert_eq(ui.program.model.count, 0)?
+    assert_eq(ui.program.model.clicks, 2)?
+    // Back on the first one, the widget in between broke the pair.
+    click(&mut ui, 99.0, 30.0)
+    assert_eq(ui.program.model.count, 0)?
+    let mut dragged = driver()
+    click(&mut dragged, 30.0, 30.0)
+    dragged.drag(30.0, 30.0, 60.0, 30.0)
+    click(&mut dragged, 30.0, 30.0)
+    assert_eq(dragged.program.model.count, 0)?
+    click(&mut dragged, 30.0, 30.0)
+    assert_eq(dragged.program.model.count, 1)?
+    // A third click starts a new pair instead of doubling again.
+    click(&mut dragged, 30.0, 30.0)
+    assert_eq(dragged.program.model.count, 1)?
+}
+
+test "an application choice survives the desktop refresh and a headless tree never asks for one" {
+    let mut tree = Tree<i32>.new(100.0, 100.0)
+    assert_eq(tree.pointer_settings(), PointerSettings.new())?
+    let mut chosen = PointerSettings.new()
+    chosen.double_click_ms = 1234
+    tree.set_pointer_settings(chosen)
+    tree.follow_desktop_pointer()
+    tree.set_desktop_scale(2.0)
+    assert_eq(tree.pointer_settings(), chosen)?
+    let platform = desktop_pointer(1.0)
+    assert(platform.double_click_ms > 0 && platform.double_click_x > 0.0 && platform.double_click_y > 0.0)?
+}
