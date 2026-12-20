@@ -1,9 +1,14 @@
 // Tests of the pool, the transaction helper, and the statement cache against a fake driver (spec/databases.md, DB5-DB7).
 
 use conn.{Connection, Connector, Session, ok, transaction}
+use decode.{Column, FromRow, Table, column_names, decode_one, decode_opt, decode_rows, from_value, table_name}
+use dialect.{Dialect}
 use errors.{DbError}
+use migrate.{Migration, Migrator, create_migration_files, load_migrations, migration_checksum}
+use migrate_cli.{MigrateCommand, parse_migrate_args, run_migrate_cli}
 use pool.{Pool, PoolConfig}
-use row.{ExecResult, Rows}
+use query.{Expr, JoinKind, OrderDir, delete_from, insert, select, select_for, update}
+use row.{ExecResult, Row, Rows}
 use value.{Value}
 
 /// A connection that records what it was asked to run in a shared log.
@@ -310,4 +315,489 @@ test "pooled connections are shared by tasks" {
     })
     assert_eq(total.load(), 40)?
     assert(pool.status().open <= 3)?
+}
+
+// ---- dialects, query builder, reflection decoding, migrations, CLI ----
+
+#[Table(name: "accounts")]
+priv struct TestAccount : FromRow {
+    id: i64,
+    #[Column(name: "full_name")] name: String,
+    age: Option<i32>,
+    active: bool,
+    score: f64,
+    blob: List<u8>,
+    #[Column(skip: true)] cached: bool,
+}
+
+priv struct SimpleModel : FromRow {
+    id: i64,
+    label: String,
+}
+
+priv struct MigratingFake {
+    applied: List<(i64, String, String, String)>,
+    log: List<String>,
+    tx: bool,
+    snapshot: List<(i64, String, String, String)>,
+    fail_on_batch: String,
+}
+
+MigratingFake {
+    priv fn new(): MigratingFake {
+        MigratingFake {
+            applied: List<(i64, String, String, String)>.new(),
+            log: List<String>.new(),
+            tx: false,
+            snapshot: List<(i64, String, String, String)>.new(),
+            fail_on_batch: String.new(),
+        }
+    }
+}
+
+MigratingFake : Session {
+    fn ping(&mut self): Result<(), DbError> {
+        Result.Ok(())
+    }
+
+    fn is_broken(&self): bool {
+        false
+    }
+
+    fn reset(&mut self): Result<(), DbError> {
+        if self.tx {
+            return self.rollback()
+        }
+        Result.Ok(())
+    }
+}
+
+MigratingFake : Connection {
+    fn execute(&mut self, sql: str, params: [Value]): Result<ExecResult, DbError> {
+        self.log.push(sql.to_string())
+        if sql.starts_with("INSERT INTO ") && params.len() == 4 {
+            let ver = params[0].as_int().unwrap()
+            let name = params[1].as_text().unwrap()
+            let checksum = params[2].as_text().unwrap()
+            let ts = params[3].as_text().unwrap()
+            self.applied.push((ver, name, checksum, ts))
+            return Result.Ok(ExecResult { rows_affected: 1, last_insert_id: Option.Some(ver) })
+        }
+        if sql.starts_with("DELETE FROM ") && params.len() == 1 {
+            let ver = params[0].as_int().unwrap()
+            let mut next = List<(i64, String, String, String)>.new()
+            let mut removed: u64 = 0
+            for item in self.applied.iter() {
+                if item.0 == ver {
+                    removed = removed + 1
+                } else {
+                    next.push(item.clone())
+                }
+            }
+            self.applied = next
+            return Result.Ok(ExecResult { rows_affected: removed, last_insert_id: Option.None })
+        }
+        Result.Ok(ExecResult { rows_affected: 0, last_insert_id: Option.None })
+    }
+
+    fn query(&mut self, sql: str, _params: [Value]): Result<Rows, DbError> {
+        self.log.push(sql.to_string())
+        let mut sorted = self.applied.clone()
+        let mut i: usize = 1
+        while i < sorted.len() {
+            let mut j = i
+            while j > 0 && sorted[j].0 < sorted[j - 1].0 {
+                sorted.swap(j, j - 1)
+                j = j - 1
+            }
+            i = i + 1
+        }
+        let mut rows = Rows.new(
+            ["version".to_string(), "name".to_string(), "checksum".to_string(), "applied_at".to_string()].to_list(),
+        )
+        for item in sorted.into_iter() {
+            rows.push(
+                [Value.Int(item.0), Value.Text(item.1), Value.Text(item.2), Value.Text(item.3)].to_list(),
+            )
+        }
+        Result.Ok(rows)
+    }
+
+    fn batch(&mut self, sql: str): Result<(), DbError> {
+        self.log.push(sql.to_string())
+        if sql == "BEGIN" {
+            self.tx = true
+            self.snapshot = self.applied.clone()
+            return Result.Ok(())
+        }
+        if sql == "COMMIT" {
+            self.tx = false
+            self.snapshot.clear()
+            return Result.Ok(())
+        }
+        if sql == "ROLLBACK" {
+            self.tx = false
+            self.applied = self.snapshot.clone()
+            self.snapshot.clear()
+            return Result.Ok(())
+        }
+        if !self.fail_on_batch.is_empty() && sql.contains(self.fail_on_batch.as_str()) {
+            return Result.Err(DbError.Server { code: "FAIL".to_string(), message: "script failed".to_string() })
+        }
+        Result.Ok(())
+    }
+
+    fn in_transaction(&self): bool {
+        self.tx
+    }
+}
+
+test "dialect quoting, placeholders, returning, and ddl" {
+    assert_eq(Dialect.parse("sqlite3").unwrap(), Dialect.Sqlite)?
+    assert_eq(Dialect.parse("PostgreSQL").unwrap(), Dialect.Postgres)?
+    assert_eq(Dialect.parse("MariaDB").unwrap(), Dialect.Mysql)?
+    assert(Dialect.parse("oracle").is_err())?
+
+    assert_eq(Dialect.Sqlite.placeholder(0).as_str(), "?")?
+    assert_eq(Dialect.Mysql.placeholder(5).as_str(), "?")?
+    assert_eq(Dialect.Postgres.placeholder(0).as_str(), "$1")?
+    assert_eq(Dialect.Postgres.placeholder(4).as_str(), "$5")?
+
+    assert_eq(Dialect.Sqlite.quote_ident("users.id").unwrap().as_str(), "\"users\".\"id\"")?
+    assert_eq(Dialect.Postgres.quote_ident("a\"b").unwrap().as_str(), "\"a\"\"b\"")?
+    assert_eq(Dialect.Mysql.quote_ident("a`b").unwrap().as_str(), "`a``b`")?
+    assert(Dialect.Sqlite.quote_ident("").is_err())?
+    assert(Dialect.Sqlite.quote_ident("a..b").is_err())?
+    assert(Dialect.Sqlite.quote_ident(".id").is_err())?
+    assert(Dialect.Sqlite.quote_ident("a\0b").is_err())?
+
+    assert(Dialect.Sqlite.supports_returning())?
+    assert(Dialect.Postgres.supports_returning())?
+    assert(!Dialect.Mysql.supports_returning())?
+
+    assert(Dialect.Sqlite.migrations_table_ddl("mig").unwrap().contains("INTEGER PRIMARY KEY"))?
+    assert(Dialect.Postgres.migrations_table_ddl("mig").unwrap().contains("BIGINT PRIMARY KEY"))?
+    assert(Dialect.Mysql.migrations_table_ddl("mig").unwrap().contains("`mig`"))?
+}
+
+test "select query builder covers clauses and keeps values bound" {
+    let evil = "' OR '1'='1'; DROP TABLE users; --"
+    let cols = ["users.id", "users.name"]
+    let q = select("users")
+        .distinct()
+        .columns(cols)
+        .column_as("users.email", "email_addr")
+        .left_join("profiles", "users.id", "profiles.user_id")
+        .where_eq("users.name", Value.from(evil))
+        .where_expr(Expr.or(Expr.gt("users.age", Value.Int(20)), Expr.is_null("users.age")))
+        .where_in("users.role", [Value.from("admin"), Value.from("editor")].to_list())
+        .where_not_in("users.status", List<Value>.new())
+        .where_between("users.score", Value.Float(1.5), Value.Float(9.5))
+        .where_like("users.name", "A%")
+        .where_is_not_null("users.email")
+        .order_desc("users.score")
+        .order_asc("users.id")
+        .limit(10)
+        .offset(20)
+        .build(Dialect.Postgres)
+        .unwrap()
+    assert(!q.sql.contains("DROP TABLE"))?
+    assert(
+        q.sql.contains("SELECT DISTINCT \"users\".\"id\", \"users\".\"name\", \"users\".\"email\" AS \"email_addr\""),
+    )?
+    assert(q.sql.contains("LEFT JOIN \"profiles\" ON \"users\".\"id\" = \"profiles\".\"user_id\""))?
+    assert(q.sql.contains("\"users\".\"name\" = $1"))?
+    assert(q.sql.contains("(\"users\".\"age\" > $2 OR \"users\".\"age\" IS NULL)"))?
+    assert(q.sql.contains("\"users\".\"role\" IN ($3, $4)"))?
+    assert(q.sql.contains("1 = 1"))?
+    assert(q.sql.contains("\"users\".\"score\" BETWEEN $5 AND $6"))?
+    assert(q.sql.contains("LIMIT $8 OFFSET $9"))?
+    assert_eq(q.params.len(), 9)?
+    assert_eq(q.params[0], Value.from(evil))?
+
+    let empty_in = select("t").where_in("id", List<Value>.new()).build(Dialect.Sqlite).unwrap()
+    assert_eq(empty_in.sql.as_str(), "SELECT * FROM \"t\" WHERE 1 = 0")?
+
+    let pg_off = select("t").offset(5).build(Dialect.Postgres).unwrap()
+    assert_eq(pg_off.sql.as_str(), "SELECT * FROM \"t\" OFFSET $1")?
+    let sq_off = select("t").offset(5).build(Dialect.Sqlite).unwrap()
+    assert_eq(sq_off.sql.as_str(), "SELECT * FROM \"t\" LIMIT -1 OFFSET ?")?
+    let my_off = select("t").offset(5).build(Dialect.Mysql).unwrap()
+    assert_eq(my_off.sql.as_str(), "SELECT * FROM `t` LIMIT 18446744073709551615 OFFSET ?")?
+
+    let grp = select("orders")
+        .column("status")
+        .count_all("n")
+        .group_by("status")
+        .having(Expr.ge("status", Value.from("a")))
+        .build(Dialect.Mysql)
+        .unwrap()
+    assert_eq(
+        grp.sql.as_str(),
+        "SELECT `status`, COUNT(*) AS `n` FROM `orders` GROUP BY `status` HAVING `status` >= ?",
+    )?
+    let _ = select("t")
+        .inner_join("u", "t.u", "u.id")
+        .right_join("v", "u.v", "v.id")
+        .join(
+            JoinKind.Left,
+            "w",
+            "v.w",
+            "w.id",
+        )
+    let _ = select("t").order_by("a", OrderDir.Asc)
+}
+
+test "insert, update, and delete builders across dialects" {
+    let ins_pg = insert("users")
+        .set("name", Value.from("Ada"))
+        .set_null("bio")
+        .on_conflict_do_nothing()
+        .returning(["id"])
+        .build(Dialect.Postgres)
+        .unwrap()
+    assert_eq(
+        ins_pg.sql.as_str(),
+        "INSERT INTO \"users\" (\"name\", \"bio\") VALUES ($1, $2) ON CONFLICT DO NOTHING RETURNING \"id\"",
+    )?
+    assert_eq(ins_pg.params, [Value.from("Ada"), Value.Null].to_list())?
+
+    let ins_sq = insert("users")
+        .set("name", Value.from("Ada"))
+        .on_conflict_do_nothing()
+        .returning(["id"])
+        .build(Dialect.Sqlite)
+        .unwrap()
+    assert_eq(ins_sq.sql.as_str(), "INSERT OR IGNORE INTO \"users\" (\"name\") VALUES (?) RETURNING \"id\"")?
+
+    let ins_my = insert("users").set("name", Value.from("Ada")).on_conflict_do_nothing().build(Dialect.Mysql).unwrap()
+    assert_eq(ins_my.sql.as_str(), "INSERT IGNORE INTO `users` (`name`) VALUES (?)")?
+    assert(insert("users").set("name", Value.from("Ada")).returning(["id"]).build(Dialect.Mysql).is_err())?
+
+    let multi = insert("kv")
+        .columns(["k", "v"])
+        .values([Value.from("a"), Value.Int(1)].to_list())
+        .values([Value.from("b"), Value.Int(2)].to_list())
+        .build(Dialect.Postgres)
+        .unwrap()
+    assert_eq(multi.sql.as_str(), "INSERT INTO \"kv\" (\"k\", \"v\") VALUES ($1, $2), ($3, $4)")?
+    assert_eq(multi.params.len(), 4)?
+
+    assert(insert("kv").build(Dialect.Sqlite).is_err())?
+    assert(insert("kv").columns(["a", "b"]).values([Value.Int(1)].to_list()).build(Dialect.Sqlite).is_err())?
+    assert(insert("kv").set("a", Value.Int(1)).values([Value.Int(2)].to_list()).build(Dialect.Sqlite).is_err())?
+
+    let upd = update("users")
+        .set("name", Value.from("Grace"))
+        .set_null("bio")
+        .where_eq("id", Value.Int(3))
+        .returning(["id", "name"])
+        .build(Dialect.Postgres)
+        .unwrap()
+    assert_eq(
+        upd.sql.as_str(),
+        "UPDATE \"users\" SET \"name\" = $1, \"bio\" = $2 WHERE \"id\" = $3 RETURNING \"id\", \"name\"",
+    )?
+    assert(update("users").build(Dialect.Sqlite).is_err())?
+    assert(update("users").set("a", Value.Int(1)).returning(["id"]).build(Dialect.Mysql).is_err())?
+
+    let del = delete_from("users").where_ne("role", Value.from("root")).returning(["*"]).build(Dialect.Sqlite).unwrap()
+    assert_eq(del.sql.as_str(), "DELETE FROM \"users\" WHERE \"role\" <> ? RETURNING *")?
+    assert(delete_from("users").returning(["id"]).build(Dialect.Mysql).is_err())?
+}
+
+test "reflection row decoding and table metadata" {
+    assert_eq(table_name<TestAccount>().as_str(), "accounts")?
+    assert_eq(table_name<SimpleModel>().as_str(), "simplemodel")?
+    assert_eq(
+        column_names<TestAccount>(),
+        [
+            "id".to_string(),
+            "full_name".to_string(),
+            "age".to_string(),
+            "active".to_string(),
+            "score".to_string(),
+            "blob".to_string(),
+        ].to_list(),
+    )?
+    let q = select_for<TestAccount>().where_eq("active", Value.Bool(true)).build(Dialect.Sqlite).unwrap()
+    assert_eq(
+        q.sql.as_str(),
+        "SELECT \"id\", \"full_name\", \"age\", \"active\", \"score\", \"blob\" FROM \"accounts\" WHERE \"active\" = ?",
+    )?
+
+    let mut rows = Rows.new(
+        [
+            "id".to_string(),
+            "full_name".to_string(),
+            "age".to_string(),
+            "active".to_string(),
+            "score".to_string(),
+            "blob".to_string(),
+        ].to_list(),
+    )
+    rows.push(
+        [
+            Value.Int(1),
+            Value.from("Ada"),
+            Value.Int(36),
+            Value.Int(1),
+            Value.Float(9.5),
+            Value.Bytes([1 as u8, 2, 3].to_list()),
+        ].to_list(),
+    )
+    rows.push(
+        [
+            Value.Int(2),
+            Value.from("Grace"),
+            Value.Null,
+            Value.Bool(false),
+            Value.Int(10),
+            Value.Bytes(List<u8>.new()),
+        ].to_list(),
+    )
+    let accounts = decode_rows<TestAccount>(&rows).unwrap()
+    assert_eq(accounts.len(), 2)?
+    assert_eq(accounts[0].id, 1)?
+    assert_eq(accounts[0].name.as_str(), "Ada")?
+    assert_eq(accounts[0].age, Option.Some(36))?
+    assert(accounts[0].active)?
+    assert_eq(accounts[0].score, 9.5)?
+    assert_eq(accounts[0].blob, [1 as u8, 2, 3].to_list())?
+    assert(!accounts[0].cached)?
+    assert_eq(accounts[1].age, Option.None)?
+    assert(!accounts[1].active)?
+    assert_eq(accounts[1].score, 10.0)?
+
+    let one = decode_one<TestAccount>(&rows).unwrap()
+    assert_eq(one.id, 1)?
+    assert(decode_opt<TestAccount>(&rows).unwrap().is_some())?
+    assert(decode_opt<TestAccount>(&Rows.new(List<String>.new())).unwrap().is_none())?
+
+    assert(from_value<i8>("x", &Value.Int(128)).is_err())?
+    assert(from_value<u8>("x", &Value.Int(-1)).is_err())?
+    assert(from_value<u64>("x", &Value.Int(-5)).is_err())?
+    assert_eq(from_value<u64>("x", &Value.from("18446744073709551615")).unwrap(), 18446744073709551615)?
+    let bad = Row.new(Shared.new(["id".to_string()].to_list()), [Value.from("oops")].to_list())
+    assert(SimpleModel.from_row(&bad).is_err())?
+}
+
+test "migrator applies, verifies drift, rolls back, and handles failures" {
+    assert_eq(migration_checksum("SELECT 1;\r\n"), migration_checksum("SELECT 1;\n"))?
+    let m1 = Migration.new(1, "init", "CREATE TABLE a (id INT)", "DROP TABLE a")
+    let m2 = Migration.new(2, "add_b", "CREATE TABLE b (id INT)", "DROP TABLE b")
+    let m3 = Migration.new(3, "no_down", "CREATE TABLE c (id INT)", "")
+    let mig = Migrator.new(Dialect.Postgres).with_table("app_migrations")
+    let mut conn = MigratingFake.new()
+
+    assert_eq(mig.pending(&mut conn, [m2.clone(), m1.clone()].to_list().as_slice()).unwrap().len(), 2)?
+    let applied = mig.up_to(&mut conn, [m2.clone(), m1.clone()].to_list().as_slice(), 1).unwrap()
+    assert_eq(applied.len(), 1)?
+    assert_eq(applied[0].version, 1)?
+    assert_eq(mig.applied(&mut conn).unwrap().len(), 1)?
+
+    let st = mig.status(&mut conn, [m1.clone(), m2.clone()].to_list().as_slice()).unwrap()
+    assert(st[0].applied && st[0].checksum_match)?
+    assert(!st[1].applied)?
+
+    let more = mig.up(&mut conn, [m1.clone(), m2.clone(), m3.clone()].to_list().as_slice()).unwrap()
+    assert_eq(more.len(), 2)?
+    assert(mig.verify(&mut conn, [m1.clone(), m2.clone(), m3.clone()].to_list().as_slice()).is_ok())?
+
+    // Drift detection
+    let drifted = Migration.new(1, "init", "CREATE TABLE a (id BIGINT)", "DROP TABLE a")
+    assert(mig.verify(&mut conn, [drifted, m2.clone(), m3.clone()].to_list().as_slice()).is_err())?
+
+    // Missing down script is refused without corrupting applied state
+    assert(mig.down(&mut conn, [m1.clone(), m2.clone(), m3.clone()].to_list().as_slice(), 1).is_err())?
+    assert_eq(mig.applied(&mut conn).unwrap().len(), 3)?
+
+    // Down with valid down scripts
+    let m3_fix = Migration {
+        version: 3,
+        name: "no_down".to_string(),
+        up: m3.up.clone(),
+        down: "DROP TABLE c".to_string(),
+        checksum: m3.checksum.clone(),
+    }
+    let rev = mig.down_to(&mut conn, [m1.clone(), m2.clone(), m3_fix.clone()].to_list().as_slice(), 1).unwrap()
+    assert_eq(rev, [3 as i64, 2].to_list())?
+    assert_eq(
+        mig.reset(&mut conn, [m1.clone(), m2.clone(), m3_fix].to_list().as_slice()).unwrap(),
+        [1 as i64].to_list(),
+    )?
+
+    // Transaction rollback on failing up migration
+    conn.fail_on_batch = "CREATE TABLE b".to_string()
+    assert(mig.up(&mut conn, [m1, m2].to_list().as_slice()).is_err())?
+    assert_eq(mig.applied(&mut conn).unwrap().len(), 1)?
+    assert(!conn.in_transaction())?
+}
+
+test "migration loader and cli end to end" {
+    let tmp = "carrot_db_mig_cli_test"
+    let _ = fs.remove_dir_all(tmp)
+    let (up1, down1) = create_migration_files(tmp, "Create Users").unwrap()
+    assert(up1.contains("0001_create_users.up.sql"))?
+    assert(down1.contains("0001_create_users.down.sql"))?
+    io.write_file(up1.as_str(), "CREATE TABLE users (id INTEGER PRIMARY KEY);").unwrap()
+    io.write_file(down1.as_str(), "DROP TABLE users;").unwrap()
+
+    let loaded = load_migrations(tmp).unwrap()
+    assert_eq(loaded.len(), 1)?
+    assert_eq(loaded[0].version, 1)?
+    assert_eq(loaded[0].name.as_str(), "create_users")?
+
+    let parsed = parse_migrate_args(
+        ["down".to_string(), "--dir".to_string(), tmp.to_string(), "--steps".to_string(), "2".to_string()]
+            .to_list()
+            .as_slice(),
+    ).unwrap()
+    assert_eq(parsed, MigrateCommand.Down { dir: tmp.to_string(), steps: 2, target: Option.None, table: Option.None })?
+    assert(parse_migrate_args(["bogus".to_string()].to_list().as_slice()).is_err())?
+
+    let mut conn = MigratingFake.new()
+    assert(
+        run_migrate_cli(["help".to_string()].to_list().as_slice(), &mut conn, Dialect.Sqlite)
+            .unwrap()
+            .contains("Usage:"),
+    )?
+    assert(
+        run_migrate_cli(
+            ["status".to_string(), "--dir".to_string(), tmp.to_string()].to_list().as_slice(),
+            &mut conn,
+            Dialect.Sqlite,
+        )
+            .unwrap()
+            .contains("[pending] 1_create_users"),
+    )?
+    assert(
+        run_migrate_cli(
+            ["up".to_string(), "--dir".to_string(), tmp.to_string()].to_list().as_slice(),
+            &mut conn,
+            Dialect.Sqlite,
+        )
+            .unwrap()
+            .contains("applied 1_create_users"),
+    )?
+    assert_eq(
+        run_migrate_cli(
+            ["verify".to_string(), "--dir".to_string(), tmp.to_string()].to_list().as_slice(),
+            &mut conn,
+            Dialect.Sqlite,
+        )
+            .unwrap()
+            .as_str(),
+        "checksums verified",
+    )?
+    assert(
+        run_migrate_cli(
+            ["down".to_string(), "--dir".to_string(), tmp.to_string()].to_list().as_slice(),
+            &mut conn,
+            Dialect.Sqlite,
+        )
+            .unwrap()
+            .contains("reverted 1"),
+    )?
+    let _ = fs.remove_dir_all(tmp)
 }

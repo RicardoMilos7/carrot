@@ -33,3 +33,50 @@ What it has:
   reusing an idle connection, and `reset` (a rollback) when a connection comes back.
 - `StatementCache`: the per-connection LRU cache of prepared statements each SQL driver uses.
 - `DbUrl`: the `scheme://user:password@host:port/database?options` parser the drivers share.
+- `Dialect` (`Sqlite`, `Postgres`, `Mysql`): placeholders, safe identifier quoting, `RETURNING` support, and
+  migrations-table DDL.
+- `select`, `select_for<T>`, `insert`, `update`, `delete_from`, and `Expr`: parameterized query builders using bound
+  parameters only.
+- `FromValue`, `FromRow`, `#[Table]`, `#[Column]`: reflection-based row decoding into structs.
+- `Migration`, `Migrator`, `load_migrations`, `create_migration_files`, and `run_migrate_cli`: versioned up/down SQL
+  migrations with normalized SHA-256 checksums, a tracking table, and a CLI runner.
+
+## Query builder, `FromRow`, and migrations example
+
+```carrot
+use db.{Column, Dialect, FromRow, Migration, Migrator, Table, Value, insert, select_for}
+use sqlite
+
+#[Table(name: "notes")]
+struct Note : FromRow {
+    id: i64,
+    #[Column(name: "body")]
+    text: String,
+    tag: Option<String>,
+}
+
+fn main(): Result<()> {
+    let mut conn = sqlite.open(":memory:")?
+    let migrations = [
+        Migration.new(
+            1,
+            "create_notes",
+            "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL, tag TEXT)",
+            "DROP TABLE notes",
+        ),
+    ]
+    let migrator = Migrator.new(Dialect.Sqlite)
+    let _ = migrator.up(&mut conn, migrations.to_list().as_slice())?
+
+    let _ = insert("notes")
+        .set("body", Value.from("Harvest at dawn"))
+        .set_null("tag")
+        .run(&mut conn, Dialect.Sqlite)?
+
+    let notes = select_for<Note>()
+        .order_asc("id")
+        .all<sqlite.Database, Note>(&mut conn, Dialect.Sqlite)?
+    println("notes: {} ({})", notes.len(), notes[0].text)
+    Result.Ok(())
+}
+```

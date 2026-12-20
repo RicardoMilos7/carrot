@@ -1,0 +1,189 @@
+// End-to-end conformance case for the query builder, reflection row decoding, dialects, migrations, and CLI against
+// an in-memory SQLite database (spec/databases.md, QB1-QB4).
+
+use db.{
+    Column,
+    Dialect,
+    Expr,
+    FromRow,
+    Migrator,
+    Table,
+    Value,
+    delete_from,
+    insert,
+    load_migrations,
+    run_migrate_cli,
+    select,
+    select_for,
+    update,
+}
+use sqlite
+
+#[Table(name: "users")]
+priv struct UserRow : FromRow {
+    id: i64,
+    name: String,
+    age: Option<i32>,
+    #[Column(name: "email")] email_addr: Option<String>,
+    active: bool,
+}
+
+priv fn migrations_dir(): String {
+    match env.get("CARROT_TESTS_DIR") {
+        Option.Some(dir) => {
+            let p = Path.new(dir.as_str()).join("s3_db").join("migrations")
+            if fs.exists(p.as_str()) {
+                return p.as_str().to_string()
+            }
+        }
+        Option.None => {}
+    }
+    if fs.exists("../migrations") {
+        return "../migrations".to_string()
+    }
+    if fs.exists("tests/s3_db/migrations") {
+        return "tests/s3_db/migrations".to_string()
+    }
+    panic("cannot locate tests/s3_db/migrations")
+}
+
+fn run() {
+    let dir = migrations_dir()
+    let mut conn = sqlite.open(":memory:").unwrap()
+
+    // Migrations loaded from fixture files, applied up to v2, then v3 via CLI.
+    let migrations = load_migrations(dir.as_str()).unwrap()
+    println("qb migrations loaded: {}", migrations.len())
+
+    let migrator = Migrator.new(Dialect.Sqlite)
+    let first = migrator.up_to(&mut conn, migrations.as_slice(), 2).unwrap()
+    println("qb migrated to v2: {}", first.len())
+
+    let status_out = run_migrate_cli(
+        ["status".to_string(), "--dir".to_string(), dir.clone()].to_list().as_slice(),
+        &mut conn,
+        Dialect.Sqlite,
+    ).unwrap()
+    println("qb status:\n{}", status_out)
+
+    let up_out = run_migrate_cli(
+        ["up".to_string(), "--dir".to_string(), dir.clone()].to_list().as_slice(),
+        &mut conn,
+        Dialect.Sqlite,
+    ).unwrap()
+    println("qb cli up: {}", up_out)
+
+    let verify_out = run_migrate_cli(
+        ["verify".to_string(), "--dir".to_string(), dir.clone()].to_list().as_slice(),
+        &mut conn,
+        Dialect.Sqlite,
+    ).unwrap()
+    println("qb cli verify: {}", verify_out)
+
+    // Insert with bound parameters (including SQL injection attempt kept strictly bound).
+    let injected = "Eve'; DROP TABLE users; --"
+    let _ = insert("users")
+        .set("name", Value.from("Ada"))
+        .set("age", Value.Int(36))
+        .set("email", Value.from("ada@example.org"))
+        .set("active", Value.Bool(true))
+        .run(&mut conn, Dialect.Sqlite)
+        .unwrap()
+    let _ = insert("users")
+        .set("name", Value.from("Grace"))
+        .set_null("age")
+        .set("email", Value.from("grace@example.org"))
+        .set("active", Value.Bool(true))
+        .run(&mut conn, Dialect.Sqlite)
+        .unwrap()
+    let _ = insert("users")
+        .set("name", Value.from(injected))
+        .set("age", Value.Int(25))
+        .set_null("email")
+        .set("active", Value.Bool(false))
+        .run(&mut conn, Dialect.Sqlite)
+        .unwrap()
+
+    // Insert a post and join it.
+    let _ = insert("posts")
+        .set("user_id", Value.Int(1))
+        .set("title", Value.from("Analytical Engine"))
+        .run(&mut conn, Dialect.Sqlite)
+        .unwrap()
+
+    // Reflection-decoded SELECT.
+    let active_users = select_for<UserRow>()
+        .where_eq("active", Value.Bool(true))
+        .order_asc("id")
+        .all<sqlite.Database, UserRow>(&mut conn, Dialect.Sqlite)
+        .unwrap()
+    println("qb active count: {}", active_users.len())
+    for u in active_users.iter() {
+        println("qb user: id={} name={} age={:?} email={:?}", u.id, u.name, u.age, u.email_addr)
+    }
+
+    // Injection string stored verbatim; table still intact.
+    let found = select_for<UserRow>()
+        .where_eq("name", Value.from(injected))
+        .one<sqlite.Database, UserRow>(&mut conn, Dialect.Sqlite)
+        .unwrap()
+    println("qb bound injection safe: {}", found.name.as_str() == injected)
+
+    // JOIN + ORDER + bound parameter.
+    let joined = select("posts")
+        .column_as("users.name", "author")
+        .column("posts.title")
+        .inner_join("users", "posts.user_id", "users.id")
+        .where_expr(Expr.eq("users.active", Value.Bool(true)))
+        .fetch_rows(&mut conn, Dialect.Sqlite)
+        .unwrap()
+    println(
+        "qb join: {} - {}",
+        joined.rows[0].text_named("author").unwrap(),
+        joined.rows[0].text_named("title").unwrap(),
+    )
+
+    // UPDATE with RETURNING.
+    let updated = update("users")
+        .set("age", Value.Int(37))
+        .where_eq("name", Value.from("Ada"))
+        .returning(["age"])
+        .query(&mut conn, Dialect.Sqlite)
+        .unwrap()
+    println("qb update returning age: {}", updated.rows[0].int(0).unwrap())
+
+    // DELETE with RETURNING.
+    let deleted = delete_from("users")
+        .where_eq("active", Value.Bool(false))
+        .returning(["id"])
+        .query(&mut conn, Dialect.Sqlite)
+        .unwrap()
+    println("qb delete returning count: {}", deleted.len())
+
+    // Dialect SQL smoke check (PostgreSQL & MySQL rendering).
+    let pg_sql = select("users")
+        .columns(["id", "name"])
+        .where_eq("id", Value.Int(1))
+        .limit(5)
+        .build(Dialect.Postgres)
+        .unwrap()
+    println("qb pg: {}", pg_sql.sql)
+    let my_sql = insert("users").set("name", Value.from("Ada")).on_conflict_do_nothing().build(Dialect.Mysql).unwrap()
+    println("qb my: {}", my_sql.sql)
+
+    // Roll back v3 then reset all migrations.
+    let down_out = run_migrate_cli(
+        ["down".to_string(), "--dir".to_string(), dir.clone(), "--steps".to_string(), "1".to_string()]
+            .to_list()
+            .as_slice(),
+        &mut conn,
+        Dialect.Sqlite,
+    ).unwrap()
+    println("qb cli down: {}", down_out)
+    let reset_out = run_migrate_cli(
+        ["reset".to_string(), "--dir".to_string(), dir].to_list().as_slice(),
+        &mut conn,
+        Dialect.Sqlite,
+    ).unwrap()
+    println("qb cli reset:\n{}", reset_out)
+}

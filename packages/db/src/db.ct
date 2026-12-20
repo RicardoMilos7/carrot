@@ -5,10 +5,55 @@ use cache
 use cache.{StatementCache}
 use conn
 use conn.{Connection, Connector, Session, ok, transaction}
+use decode
+use decode.{
+    Column,
+    FromRow,
+    FromValue,
+    Table,
+    __decode_field,
+    column_names,
+    decode_column,
+    decode_one,
+    decode_opt,
+    decode_rows,
+    from_value,
+    table_name,
+}
+use dialect
+use dialect.{Dialect}
 use errors
 use errors.{DbError, io_error}
+use migrate
+use migrate.{
+    AppliedMigration,
+    Migration,
+    MigrationStatus,
+    Migrator,
+    create_migration_files,
+    load_migrations,
+    migration_checksum,
+}
+use migrate_cli
+use migrate_cli.{MigrateCommand, migrate_cli_help, parse_migrate_args, run_migrate_cli, run_migrate_command}
 use pool
 use pool.{Pool, PoolConfig, PoolStatus, PooledConn}
+use query
+use query.{
+    BuiltQuery,
+    Delete,
+    Expr,
+    Insert,
+    JoinKind,
+    OrderDir,
+    Select,
+    Update,
+    delete_from,
+    insert,
+    select,
+    select_for,
+    update,
+}
 use row
 use row.{ExecResult, Row, Rows}
 use url
