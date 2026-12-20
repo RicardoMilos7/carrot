@@ -111,7 +111,7 @@ dependencies = []
 name = "radish"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:2bca47ccbaffaaef939b1814e447d8af7bbd25ed34dd2a6d400412aa787783f3"
+checksum = "sha256:9bc022cc7698788369756a35fdec997d1fa5fde387e855ca7b6e09d2be66f3c9"
 dependencies = ["audio", "collections", "datetime", "fonts", "gpu", "graphics", "images", "javascript", "json", "markdown", "tempfile", "toml", "unicode", "url", "window"]
 
 [[package]]

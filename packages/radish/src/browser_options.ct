@@ -13,6 +13,16 @@ struct BrowserOptions : Copy, Clone, Eq, Debug {
     priv mode: BrowserRenderMode,
 }
 
+priv fn bounded_axis(value: i32): i32 {
+    if value < 0 {
+        0
+    } else if value > 8192 {
+        8192
+    } else {
+        value
+    }
+}
+
 BrowserOptions {
     /// Use the host canvas size and automatic rendering.
     fn new(): BrowserOptions {
@@ -22,7 +32,7 @@ BrowserOptions {
     /// Set default canvas dimensions in CSS pixels. Zero leaves an axis to
     /// the host; other values are bounded to 1–8192.
     fn size(self, width: i32, height: i32): BrowserOptions {
-        BrowserOptions { width: width.clamp(0, 8192), height: height.clamp(0, 8192), mode: self.mode }
+        BrowserOptions { width: bounded_axis(width), height: bounded_axis(height), mode: self.mode }
     }
 
     /// Set the preferred browser presentation mode.
