@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+"""Exercise the real Carrot CLI, Cargo, archive cache, trust, and native Rust ABI."""
+import argparse
+import gzip
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import tarfile
+import tempfile
+from urllib.parse import unquote
+
+from lsp_probe import verify_callable
+
+
+def package(index, download, name, version, files, *, dependencies=(), features=None,
+            yanked=False, links=None, extra_tar=None):
+    relative = f"{len(name)}/{name}" if len(name) < 3 else (
+        f"3/{name[0]}/{name}" if len(name) == 3 else f"{name[:2]}/{name[2:4]}/{name}"
+    )
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tar:
+        for path, text in sorted(files.items()):
+            body = text.encode()
+            header = tarfile.TarInfo(f"{name}-{version}/{path}")
+            header.size = len(body)
+            tar.addfile(header, io.BytesIO(body))
+        if extra_tar is not None:
+            tar.addfile(extra_tar)
+    data = gzip.compress(buf.getvalue(), mtime=0)
+    archive_path = download / f"{name}-{version}.crate"
+    archive_path.write_bytes(data)
+    artifact = {
+        "name": name, "vers": version, "deps": list(dependencies), "features": {},
+        "features2": features or {}, "cksum": hashlib.sha256(data).hexdigest(),
+        "v": 2, "yanked": yanked, "links": links,
+    }
+    sparse = index / relative
+    sparse.parent.mkdir(parents=True, exist_ok=True)
+    with sparse.open("a", encoding="utf-8") as file:
+        print(json.dumps(artifact, separators=(",", ":")), file=file)
+    return archive_path
+
+
+def run(carrot, project, *args, env=None, ok=True, diagnostic=None):
+    result = subprocess.run([carrot, *args], cwd=project, text=True, capture_output=True,
+                            timeout=300, env=env)
+    if (result.returncode == 0) != ok:
+        raise AssertionError(f"{args}: status {result.returncode}\n{result.stdout}\n{result.stderr}")
+    if diagnostic is not None and diagnostic not in " ".join(result.stderr.split()):
+        raise AssertionError(f"{args}: missing {diagnostic!r}\n{result.stdout}\n{result.stderr}")
+    return result.stdout.strip()
+
+
+def metadata(root):
+    index, download = root / "index", root / "download"
+    index.mkdir()
+    download.mkdir()
+    (index / "config.json").write_text(json.dumps({
+        "dl": f"{download.as_uri()}/{{crate}}-{{version}}.crate"
+    }), encoding="utf-8")
+    contents = {
+        "Cargo.toml": '[package]\nname="engine"\nversion="1.5.0"\nedition="2024"\n[features]\nsimd=[]\n',
+        "src/lib.rs": 'pub fn value() -> i32 { if cfg!(feature="simd") { 42 } else { -1 } }\n',
+    }
+    package(index, download, "engine", "1.5.0", contents, features={"simd": []})
+    package(index, download, "engine", "1.6.0", contents, features={"simd": []}, yanked=True)
+    deps = [{
+        "name": "backend", "package": "engine", "req": "^1.4", "features": [], "optional": True,
+        "default_features": False, "target": None, "kind": "normal", "registry": None,
+    }]
+    contents = {
+        "Cargo.toml": '[package]\nname="example-math"\nversion="1.0.0"\nedition="2024"\n'
+                      '[dependencies]\nbackend={package="engine",version="^1.4",optional=true,default-features=false}\n'
+                      '[features]\nfast=["dep:backend","backend/simd"]\n',
+        "src/lib.rs": '/// The example answer, provided by the optional engine.\n'
+                      'pub fn answer() -> i32 { backend::value() }\n'
+                      '/// Return the value with its concrete Rust type.\n'
+                      'pub fn identity<T>(value: T) -> T { value }\n'
+                      'pub struct Owned<T> { value: T }\n'
+                      'impl<T: Copy> Owned<T> { pub fn new(value: T) -> Self { Self { value } }\n'
+                      '/// Read without consuming the owned handle.\n'
+                      'pub fn read(&self) -> T { self.value } }\n'
+                      '/// Wake once before returning the requested value.\n'
+                      'pub async fn delayed(value: i32) -> i32 { let mut wake = false; '
+                      'std::future::poll_fn(|cx| if wake { std::task::Poll::Ready(value) } '
+                      'else { wake = true; cx.waker().wake_by_ref(); std::task::Poll::Pending }).await }\n',
+        "build.rs": 'fn main() { if let Some(path) = std::env::var_os("CARROT_CRATE_TEST_MARKER") { '
+                    'std::fs::write(path, "compiled").unwrap(); } }\n',
+    }
+    archive = package(index, download, "example-math", "1.0.0", contents, dependencies=deps,
+                      features={"fast": ["dep:backend", "backend/simd"]})
+    return index, archive
+
+
+def project(root, index, toolchain, package="example-math", features='["fast"]'):
+    root.mkdir()
+    (root / "src").mkdir()
+    (root / "src/main.ct").write_text(
+        "use arithmetic.example_math_answer\n"
+        "fn main() { println(\"{}\", unsafe { example_math_answer() }) }\n", encoding="utf-8")
+    source = f'''[package]
+name = "crates_smoke"
+version = "0.1.0"
+edition = "2027"
+[rust]
+toolchain = "{toolchain}"
+[foreign.crates]
+arithmetic = {{ package = "{package}", version = "=1.0.0", registry = "{index.as_uri()}",
+                features = {features}, default-features = false }}
+'''.replace(",\n                features", ", features")
+    (root / "carrot.toml").write_text(source, encoding="utf-8")
+    return root
+
+
+def verify_lsp(carrot, project, upstream, env):
+    """Check that the generated ABI is visible through the real stdio LSP."""
+    source = project / "src/main.ct"
+    text = source.read_text(encoding="utf-8")
+    doc = {"uri": source.as_uri()}
+    frames = bytearray()
+
+    def send(method, params=None, request=None):
+        msg = {"jsonrpc": "2.0", "method": method, "params": params}
+        if request is not None:
+            msg["id"] = request
+        payload = json.dumps(msg).encode("utf-8")
+        frames.extend(f"Content-Length: {len(payload)}\r\n\r\n".encode() + payload)
+
+    def at(mark, n):
+        prefix = text[:text.index(mark) + n]
+        return {"textDocument": doc, "position": {
+            "line": prefix.count("\n"), "character": len(prefix.rsplit("\n", 1)[-1].encode("utf-16-le")) // 2}}
+
+    send("initialize", {"rootUri": project.as_uri(), "capabilities": {}}, 1)
+    send("initialized", {})
+    send("textDocument/didOpen", {"textDocument": {**doc, "languageId": "carrot", "version": 1, "text": text}})
+    send("textDocument/completion", at("arithmetic.example_math_answer", len("arithmetic.")), 2)
+    send("textDocument/hover", at("example_math_answer()", 1), 3)
+    send("textDocument/definition", at("example_math_answer()", 1), 4)
+    send("shutdown", request=5)
+    send("exit")
+    result = subprocess.run([carrot, "lsp"], cwd=project, input=frames, capture_output=True, timeout=60, env=env)
+    assert result.returncode == 0, result.stderr.decode("utf-8", "replace")
+    wire, responses = io.BytesIO(result.stdout), {}
+    while line := wire.readline():
+        key, value = line.decode().strip().split(":", 1)
+        assert key.lower() == "content-length" and not wire.readline().strip(), line
+        message = json.loads(wire.read(int(value)))
+        if "id" in message:
+            assert "error" not in message, message
+            responses[message["id"]] = message["result"]
+    assert any(item["label"] == "example_math_answer" for item in responses[2]["items"]), responses[2]
+    hover = responses[3]["contents"]["value"]
+    assert "example_math_answer()" in hover and "i32" in hover and "The example answer" in hover, hover
+    want_uri = os.path.normcase(unquote(upstream.as_uri()))
+    match = next((loc for loc in responses[4] if os.path.normcase(unquote(loc["uri"])) == want_uri), None)
+    assert match is not None and match["range"]["start"] == {"line": 1, "character": 0}, responses[4]
+
+
+def specialization(carrot, root, index, toolchain, env):
+    """Compile and run the actual manifest-to-Carrot generic and async surface."""
+    app = project(root / "specialized", index, toolchain)
+    manifest = app / "carrot.toml"
+    content = manifest.read_text(encoding="utf-8").replace(
+        "default-features = false }",
+        'default-features = false, instantiate = ["copy_i32 = identity::<i32>", '
+        '"type BoxedInt = Owned::<i32> { new, read }"], async = ["later = delayed"] }',
+    )
+    manifest.write_text(content, encoding="utf-8")
+    (app / "src/main.ct").write_text(
+        """use arithmetic.{example_math_copy_i32, example_math_boxed_int_new, example_math_boxed_int_read,
+    example_math_boxed_int_free, example_math_later_start, example_math_later_is_ready,
+    example_math_later_poll, example_math_later_free}
+
+fn main() {
+    let a = unsafe { example_math_copy_i32(17) }
+    let h = unsafe { example_math_boxed_int_new(25) }
+    let b = unsafe { example_math_boxed_int_read(h) }
+    unsafe { example_math_boxed_int_free(h) }
+    let pending = unsafe { example_math_later_start(a + b) }
+    let mut result: i32 = 0
+    let before = unsafe { example_math_later_poll(pending, (&mut result) as CPtr<i32>) }
+    let notified = unsafe { example_math_later_is_ready(pending) }
+    let after = unsafe { example_math_later_poll(pending, (&mut result) as CPtr<i32>) }
+    let stale = unsafe { example_math_later_poll(pending, (&mut result) as CPtr<i32>) }
+    let released = unsafe { example_math_later_free(pending) }
+    println("{} {} {} {} {} {}", before, notified, after, stale, released, result)
+}
+""", encoding="utf-8",
+    )
+    exe = app / ("example" + (".exe" if os.name == "nt" else ""))
+    run(carrot, app, "fetch", ".", "--offline", env=env)
+    run(carrot, app, "build", ".", "--offline", "--locked", "-o", str(exe), env=env)
+    assert subprocess.check_output([exe], cwd=app, text=True, timeout=10).strip() == "0 1 1 -2 1 42"
+
+    text = """use arithmetic
+fn main() {
+    let a = unsafe { arithmetic.example_math_copy_i32(17) }
+    let h = unsafe { arithmetic.example_math_boxed_int_new(25) }
+    let b = unsafe { arithmetic.example_math_boxed_int_read(h) }
+    let future = unsafe { arithmetic.example_math_later_start(a + b) }
+    unsafe { arithmetic.example_math_later_free(future) }
+    unsafe { arithmetic.example_math_boxed_int_free(h) }
+}
+"""
+    airgap = index.rename(root / "disconnected-sparse-index")
+    try:
+        for name, types, docs in [
+            ("example_math_copy_i32", ("i32",), "Return the value with its concrete Rust type."),
+            ("example_math_boxed_int_read", ("BoxedInt", "i32"), "Read without consuming the owned handle."),
+            ("example_math_later_start", ("i32", "example_math_later_future"),
+             "Wake once before returning the requested value."),
+        ]:
+            verify_callable(carrot, app, env, alias="arithmetic", call=f"arithmetic.{name}(",
+                            name=name, types=types, docs=docs, upstream=(name, "src/lib.rs"), source_text=text)
+    finally:
+        airgap.rename(index)
+
+    no_runtime = project(root / "unbound-tokio", index, toolchain)
+    manifest = no_runtime / "carrot.toml"
+    content = manifest.read_text(encoding="utf-8").replace(
+        "default-features = false }",
+        'default-features = false, async-runtime = "tokio", async = ["later = delayed"] }',
+    )
+    manifest.write_text(content, encoding="utf-8")
+    run(carrot, no_runtime, "fetch", ".", "--offline", ok=False, env=env,
+        diagnostic="Tokio version in the pinned Rust crate graph")
+    assert not (no_runtime / "carrot.foreign.lock").exists()
+
+
+def smoke(carrot, root, toolchain):
+    index, archive = metadata(root)
+    source = project(root / "app", index, toolchain)
+    marker = root / "build-script-ran"
+    env = dict(os.environ, CARROT_CRATE_TEST_MARKER=str(marker))
+    run(carrot, source, "fetch", ".", "--offline", env=env)
+    assert not marker.exists(), "fetch ran a native build script"
+    lock_path = source / "carrot.foreign.lock"
+    lock = lock_path.read_bytes()
+    assert b"engine@1.5.0" in lock and b"1.6.0" not in lock
+    run(carrot, source, "fetch", ".", "--offline", "--locked", env=env)
+    assert lock_path.read_bytes() == lock and not marker.exists()
+    run(carrot, source, "check", ".", "--offline", "--locked", env=env, ok=False,
+        diagnostic="its bindings have not been generated")
+    assert not marker.exists(), "cold check ran a native build script"
+    title = "example" + (".exe" if os.name == "nt" else "")
+    target = source / title
+    run(carrot, source, "build", ".", "--offline", "--locked", "-o", str(target), env=env)
+    assert marker.read_text(encoding="utf-8") == "compiled"
+    snapshot = next((source / "target/carrot/foreign/v1").glob("*/index.json"))
+    snapshot_bytes = snapshot.read_bytes()
+    index_data = json.loads(snapshot_bytes)
+    module = index_data["modules"][0]
+    binding = snapshot.parent / module["file"]
+    assert "/// The example answer, provided by the optional engine." in binding.read_text(encoding="utf-8")
+    upstream = next(o for o in module["origins"] if o["item"] == "example_math_answer")
+    upstream_file = snapshot.parent / upstream["file"]
+    if os.name == "nt":
+        assert len(str(upstream_file.parent.parent).encode("utf-16-le")) // 2 >= 260, upstream_file
+    assert upstream["line"] == 2 and upstream["column"] == 1
+    assert hashlib.sha256(upstream_file.read_bytes()).hexdigest() == upstream["sha256"]
+    verify_lsp(carrot, source, upstream_file, env)
+    output = subprocess.check_output([target], cwd=source, text=True, timeout=10)
+    assert output.strip() == "42", output
+    run(carrot, source, "check", ".", "--offline", "--locked", env=env)
+    run(carrot, source, "build", ".", "--release", "--offline", "--locked", "-o", str(target), env=env)
+    assert subprocess.check_output([target], cwd=source, text=True, timeout=10).strip() == "42"
+    assert snapshot.read_bytes() == snapshot_bytes, "a warm native build changed binding source links"
+
+    specialization(carrot, root, index, toolchain, env)
+
+    # A transitive Carrot crate can never make the entry application's build
+    # run its Rust build scripts without an explicit allow entry.
+    untrusted = root / "untrusted-entry"
+    (untrusted / "src").mkdir(parents=True)
+    (untrusted / "src/main.ct").write_text("fn main() {}\n", encoding="utf-8")
+    (untrusted / "carrot.toml").write_text(
+        '[package]\nname="untrusted_entry"\nversion="0.1.0"\nedition="2027"\n'
+        '[dependencies]\ncrates_smoke={path="../app"}\n', encoding="utf-8")
+    marker.unlink()
+    run(carrot, untrusted, "build", ".", "--offline", ok=False, diagnostic="not trusted by the entry package", env=env)
+    assert not marker.exists()
+
+    # A cached directory source cannot replace an archived build script,
+    # even when the original verified .crate bytes still exist.
+    script = next(source.glob("target/carrot/foreign/v1/*/*/*/*/vendor/example-math-1.0.0/build.rs"))
+    saved = script.read_bytes()
+    script.write_bytes(saved.replace(b"compile", b"MUTATED"))
+    run(carrot, source, "build", ".", "--offline", "--locked", "-o", str(target), env=env, ok=False,
+        diagnostic="does not match the verified archive")
+    assert not marker.exists()
+    script.write_bytes(saved)
+
+    # Corrupted downloads are not admitted to a fresh cache; a source lock
+    # never silently allows archive substitution.
+    archive.write_bytes(b"not the indexed archive")
+    corrupt = project(root / "bad-archive", index, toolchain)
+    run(carrot, corrupt, "fetch", ".", "--offline", ok=False, diagnostic="SHA-256 mismatch", env=env)
+    assert not (corrupt / "carrot.foreign.lock").exists()
+
+    # Supply valid bytes and valid index SHA, but an invalid archive layout.
+    download = archive.parent
+    files = {"Cargo.toml": '[package]\nname="bad-layout"\nversion="1.0.0"\nedition="2024"\n'}
+    header = tarfile.TarInfo("bad-layout-1.0.0/escape")
+    header.type, header.linkname = tarfile.SYMTYPE, "../outside"
+    package(index, download, "bad-layout", "1.0.0", files, extra_tar=header)
+    layout = project(root / "bad-layout", index, toolchain, "bad-layout", features="[]")
+    run(carrot, layout, "build", ".", "--offline", ok=False, diagnostic="links and special files are not allowed", env=env)
+    assert not (layout / "carrot.foreign.lock").exists()
+    assert not (layout / "outside").exists()
+
+    print(f"PASS Cargo sparse resolution, checksums, trusted Rust FFI, and offline locked builds on {platform.system()}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--carrot", default=os.environ.get("CARROT", "carrot"))
+    parser.add_argument("--toolchain", default="1.100.0")
+    args = parser.parse_args()
+    carrot = shutil.which(args.carrot)
+    if carrot is None:
+        parser.error("could not find the Carrot compiler")
+    with tempfile.TemporaryDirectory(prefix="carrot crates-test-") as raw:
+        root = Path(raw).resolve()
+        if os.name == "nt":
+            # Keep the application cwd short enough for subprocesses, but
+            # make the content-addressed Cargo vendor cwd exceed MAX_PATH.
+            root = root / "deep project tree with spaces" / "registry dependency regression"
+            root.mkdir(parents=True)
+        smoke(os.path.abspath(carrot), root, args.toolchain)
+
+
+if __name__ == "__main__":
+    main()

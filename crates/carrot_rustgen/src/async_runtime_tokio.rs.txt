@@ -1,0 +1,11 @@
+// The application owns this runtime. Capturing a Tokio Handle neither
+// creates a runtime nor keeps it alive after its owner shuts it down.
+struct __CarrotRustRuntime(::tokio::runtime::Handle);
+impl __CarrotRustRuntime {
+    fn capture() -> Option<Self> {
+        ::tokio::runtime::Handle::try_current().ok().map(Self)
+    }
+    fn enter(&self) -> ::tokio::runtime::EnterGuard<'_> {
+        self.0.enter()
+    }
+}

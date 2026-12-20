@@ -74,6 +74,26 @@ const portable = await plain.instantiate(guest, {functions: {[name](...args) {
 assert.equal(await portable.waitTask(portable.callExport("request", 0)), 1);
 portable.dispose();
 
+const npmLoader = await load(`
+const CARROT_NPM_FUNCTIONS = [{
+    "${name}"(...args) {
+        if (args.length !== 3 || typeof args[2].onDiscard !== "function") {
+            throw new Error("npm callbacks need result cleanup authority");
+        }
+        args[2].onDiscard(() => { globalThis.npmLoaderDiscarded = true; });
+        return args[0];
+    }
+}];
+`);
+await assert.rejects(npmLoader.instantiate(guest, {functions: {[name]() {}}}), /Reserved npm host function/);
+const npmApp = await npmLoader.instantiate(guest);
+const npmId = npmApp.callExport("request", 0);
+assert.equal(await npmApp.waitTask(npmId), 1);
+assert.equal(npmApp.callExport("drop", npmId), 0);
+assert.equal(globalThis.npmLoaderDiscarded, true);
+delete globalThis.npmLoaderDiscarded;
+npmApp.dispose();
+
 const events = globalThis.webGpuTestEvents = [];
 const app = await bundled.instantiate(guest);
 assert.deepEqual(app.webgpuObject(9), {id: 9});

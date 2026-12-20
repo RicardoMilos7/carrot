@@ -1,7 +1,7 @@
 # `unicode`
 
 Official package, version 0.1.0. Import with `use unicode`. It has no native dependencies.
-See the [guide](../../website/src/content/docs/guide/unicode.md) and [specification](../../spec/unicode.md).
+See the [guide](../../website/src/content/docs/packages/unicode.md) and [specification](../../spec/unicode.md).
 
 | API | Result |
 | --- | --- |

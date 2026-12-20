@@ -1,8 +1,8 @@
 use images.{ColorType, Format, Image, ImageError, decode_format, encode}
 use images.Limits as ImageLimits
+
 // A 32 × 32 offline editor with browser file selection and download.
 use javascript.{BrowserPending, request_browser_bytes}
-
 use radish.{
     App,
     DisplayList,

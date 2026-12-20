@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
 /// Immutable syntax indexes shared by every package in a server session (`<std>/*.ct` and `<std>/builtins.ct`).
 pub type SharedIndexes = Rc<RefCell<HashMap<String, Rc<FileIndex>>>>;
@@ -45,6 +46,86 @@ impl From<&carrot_query::Location> for Loc {
 /// The text of each file of a package, by path, as an analysis saw them.
 pub type Texts = HashMap<String, Arc<str>>;
 
+const FOREIGN_PROBE_INTERVAL: Duration = Duration::from_millis(250);
+const FOREIGN_PROBE_BATCH: usize = 32;
+
+#[derive(PartialEq, Eq)]
+struct FileStamp {
+    size: u64,
+    modified: Option<SystemTime>,
+    // Atomic replacements with the same size and timestamp aren't the same file.
+    #[cfg(unix)]
+    identity: (u64, u64),
+}
+
+impl FileStamp {
+    fn read(path: &Path) -> Option<FileStamp> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let metadata = path.symlink_metadata().ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        Some(FileStamp {
+            size: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            identity: (metadata.dev(), metadata.ino()),
+        })
+    }
+}
+
+/// A cheap fallback for clients that do not send file watching events, or filter out `target/`.
+/// Only explicit editor requests probe file metadata. Reload still verifies the normal index and digests.
+struct ForeignProbe {
+    checked: Instant,
+    next: usize,
+    inputs: Vec<(PathBuf, Option<FileStamp>)>,
+}
+
+impl ForeignProbe {
+    fn new(root: &Path, foreign: &package::foreign_cache::Metadata) -> ForeignProbe {
+        use package::foreign_cache::{self, LOCK};
+        let target = carrot_tir::target::current().triple();
+        let mut paths = Vec::new();
+        if root.is_dir() {
+            // A previously dependency-free app can add its first foreign declaration from outside the editor.
+            paths.push(root.join("carrot.toml"));
+        }
+        for project in foreign.aliases.keys() {
+            if project != root {
+                paths.push(project.join("carrot.toml"));
+            }
+            paths.push(project.join(LOCK));
+            paths.push(foreign_cache::index_path(project, target));
+        }
+        paths.extend(foreign.modules.keys().map(PathBuf::from));
+        let inputs = paths
+            .into_iter()
+            .map(|path| {
+                let stamp = FileStamp::read(&path);
+                (path, stamp)
+            })
+            .collect();
+        ForeignProbe { checked: Instant::now(), next: 0, inputs }
+    }
+
+    fn changed(&mut self) -> bool {
+        if self.inputs.is_empty() || self.checked.elapsed() < FOREIGN_PROBE_INTERVAL {
+            return false;
+        }
+        self.checked = Instant::now();
+        for _ in 0..self.inputs.len().min(FOREIGN_PROBE_BATCH) {
+            let (path, stamp) = &self.inputs[self.next];
+            self.next = (self.next + 1) % self.inputs.len();
+            if FileStamp::read(path) != *stamp {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// One package root and its database.
 pub struct Package {
     /// The package directory, or the file itself for a file outside every package.
@@ -60,6 +141,8 @@ pub struct Package {
     pub dirty: bool,
     pub modules: Vec<ModuleInfo>,
     pub packages: Vec<PackageInfo>,
+    pub foreign: package::foreign_cache::Metadata,
+    foreign_probe: ForeignProbe,
     /// The `[lint]` table of the entry package's manifest.
     pub lint: Vec<(String, String, usize)>,
     /// The files of the entry package whose diagnostics were published non-empty last time.
@@ -96,7 +179,10 @@ impl Package {
         let mut overrides: HashMap<PathBuf, String> = HashMap::new();
         for p in &workspace.packages {
             for m in &p.modules {
-                if let Some(text) = texts.get(&package::source_path_text(&m.file)) {
+                let path = package::source_path_text(&m.file);
+                if !workspace.foreign.modules.contains_key(&path)
+                    && let Some(text) = texts.get(&path)
+                {
                     overrides.insert(m.file.clone(), text.clone());
                 }
             }
@@ -104,7 +190,7 @@ impl Package {
         let name = workspace.packages[workspace.entry_package].name.clone();
         let lint = workspace.packages[workspace.entry_package].lint.clone();
         let db = Db::from_workspace(&workspace, &overrides, Options { mode: EntryMode::Lint, ..Options::default() })?;
-        Ok(Package::new(root, name, db, lint, shared_indexes))
+        Ok(Package::new(root, name, db, lint, shared_indexes, workspace.foreign))
     }
 
     fn new(
@@ -113,9 +199,11 @@ impl Package {
         db: Db,
         lint: Vec<(String, String, usize)>,
         shared_indexes: SharedIndexes,
+        foreign: package::foreign_cache::Metadata,
     ) -> Package {
         let modules = db.modules();
         let packages = db.packages();
+        let foreign_probe = ForeignProbe::new(root, &foreign);
         Package {
             root: root.to_path_buf(),
             name,
@@ -125,6 +213,8 @@ impl Package {
             dirty: true,
             modules,
             packages,
+            foreign,
+            foreign_probe,
             lint,
             published: Vec::new(),
             analyses: 0,
@@ -135,6 +225,10 @@ impl Package {
             all_items_cache: None,
             last_used: 0,
         }
+    }
+
+    pub fn foreign_inputs_changed(&mut self) -> bool {
+        self.foreign_probe.changed()
     }
 
     pub fn has_file(&self, path: &str) -> bool {
@@ -164,7 +258,7 @@ impl Package {
 
     /// Sets a file's text. Returns whether it changed.
     pub fn set_text(&mut self, path: &str, text: &str) -> bool {
-        if self.has_file(path) && self.db.set_file(path, text) {
+        if self.has_file(path) && !self.foreign.modules.contains_key(path) && self.db.set_file(path, text) {
             self.dirty = true;
             self.all_items_cache = None;
             return true;
@@ -193,9 +287,11 @@ impl Package {
                     wanted.extend(package::official_uses(text));
                 }
             }
+            let foreign = package.dir.as_ref().and_then(|dir| self.foreign.aliases.get(dir));
             let missing = wanted.into_iter().any(|name| {
                 name != package.name
                     && !local.contains(name.as_str())
+                    && !foreign.is_some_and(|aliases| aliases.contains(&name))
                     && !package.deps.iter().any(|(dep, _)| dep == &name)
             });
             if missing {
@@ -336,6 +432,11 @@ impl Package {
         self.module(path).map(|m| m.package)
     }
 
+    /// Includes declared aliases whose verified sources have not been prepared yet.
+    pub fn foreign_aliases(&self, from: usize) -> Option<&std::collections::BTreeSet<String>> {
+        self.packages.get(from)?.dir.as_ref().and_then(|dir| self.foreign.aliases.get(dir))
+    }
+
     /// The file of module `segments` reached from a file of package `from`: a module of the same package, or a
     /// module of a dependency named by the first segment (the dependency's root module when nothing follows).
     pub fn module_file(&self, from: usize, segments: &[String]) -> Option<String> {
@@ -381,6 +482,7 @@ impl Package {
             let deps = self.packages[from].deps.clone();
             for name in package::official_names() {
                 let taken = name == package_name
+                    || self.foreign_aliases(from).is_some_and(|aliases| aliases.contains(&name))
                     || deps.iter().any(|(dep, _)| dep == &name)
                     || self.modules.iter().any(|m| m.package == from && m.module.first() == Some(&name))
                     || out.iter().any(|(path, _)| path.len() == 1 && path[0] == name);

@@ -332,6 +332,16 @@ export function f64Function(handler) {
  */
 export async function instantiate(source = DEFAULT_SOURCE, options = {}) {
     const registry = callbacks(options.functions);
+    const npmNames = new Set();
+    if (typeof CARROT_NPM_FUNCTIONS !== "undefined") {
+        for (const host of CARROT_NPM_FUNCTIONS) {
+            for (const [name, fn] of callbacks(host)) {
+                if (registry.has(name)) throw new TypeError(`Reserved npm host function: ${name}`);
+                registry.set(name, fn);
+                npmNames.add(name);
+            }
+        }
+    }
     const includesWebGpu = typeof CARROT_WEBGPU_FACTORY === "function";
     if (includesWebGpu && registry.has(WEBGPU_NAME)) {
         throw new TypeError(`The Carrot WebGPU loader reserves host function ${WEBGPU_NAME}`);
@@ -427,7 +437,10 @@ export async function instantiate(source = DEFAULT_SOURCE, options = {}) {
         entry.completion = new Promise(resolve => { entry.wake = resolve; });
         tasks.set(id, entry);
         try {
-            const value = gpuCall ? fn(request.slice(), objects, discardContext(entry)) : fn(request.slice(), objects);
+            const bytes = request.slice();
+            // The public callback ABI is exactly two arguments. Only internal adapters receive cleanup authority.
+            const value = gpuCall || npmNames.has(hostName)
+                ? fn(bytes, objects, discardContext(entry)) : fn(bytes, objects);
             if (value != null && typeof value.then === "function") {
                 Promise.resolve(value).then(
                     reply => { try { settle(id, entry, reply); } catch { settle(id, entry, null, true); } },

@@ -26,6 +26,7 @@ mod expand;
 mod export;
 mod fix;
 mod fmt;
+mod foreign;
 mod fuzz_runner;
 mod install;
 mod interop;
@@ -1126,6 +1127,7 @@ fn driver_main() -> ExitCode {
         "clean" => return clean::run(rest),
         "package" => return pack::run(rest),
         "vendor" => return vendor::run(rest),
+        "fetch" => return foreign::run_fetch(rest),
         "install" => return install::run(rest),
         "uninstall" => return install::run_uninstall(rest),
         "update" => return pkg_query::run_update(rest),
@@ -1875,6 +1877,8 @@ pub(crate) struct FrontEnd {
     pub(crate) script_inputs: Vec<String>,
     /// The shim libraries of the bound Rust crates, which the program links after `--link-lib`'s.
     pub(crate) rust_libs: Vec<String>,
+    /// Keep any temporary native shim libraries alive until all linking is done.
+    link_workspaces: Vec<TempDir>,
     /// Recorded front-end phase timings when `carrot build --timings` is active.
     pub(crate) phases: Vec<timings::PhaseTiming>,
 }
@@ -2079,6 +2083,7 @@ pub(crate) struct Opened {
     query_options: carrot_query::Options,
     script_inputs: Vec<String>,
     rust_libs: Vec<String>,
+    link_workspaces: Vec<TempDir>,
     phases: Phases,
 }
 
@@ -2120,6 +2125,27 @@ fn open_front_end_impl(
             return Err(ExitCode::from(1));
         }
     };
+    let foreign = match foreign::prepare_workspace(&loaded, options) {
+        Ok(foreign) => foreign,
+        Err(failure) => {
+            report_build_failure(&loaded, failure, options);
+            return Err(ExitCode::from(1));
+        }
+    };
+    if foreign.aliases > 0 {
+        // Generated import roots must be visible to the same query loader that serves the language server.
+        loaded = report_error(package::load_selected_bin(target, mode, &options.features, bin))?;
+        phases.mark("foreign dependencies");
+    }
+    if let Some(issue) = loaded.foreign.issues.first() {
+        let failure = build::Failure::new(Code::FOREIGN_DEPENDENCY, issue.message.clone()).with_manifest(
+            issue.manifest.clone(),
+            issue.line,
+            "foreign dependency declared here",
+        );
+        report_build_failure(&loaded, failure, options);
+        return Err(ExitCode::from(1));
+    }
     phases.mark("load");
     if platform::webassembly() {
         for package in &loaded.packages {
@@ -2147,13 +2173,22 @@ fn open_front_end_impl(
     }
     // Build scripts run first: a generated module must exist before the modules are read (`spec/build-scripts.md`,
     // BS3-BS4). A script's own compilation sets this flag to false, so there is no recursion.
-    let mut script_inputs: Vec<String> = Vec::new();
-    let mut rust_libs: Vec<String> = Vec::new();
+    let mut script_inputs = foreign.inputs;
+    let mut rust_libs = foreign.link_libs;
+    let link_workspaces = foreign.link_workspaces;
     if options.run_build_scripts {
         match build::run(&mut loaded, options.profile.clone(), options) {
             Ok(outcome) => {
-                script_inputs = outcome.inputs;
-                rust_libs = outcome.link_libs;
+                for input in outcome.inputs {
+                    if !script_inputs.contains(&input) {
+                        script_inputs.push(input);
+                    }
+                }
+                for lib in outcome.link_libs {
+                    if !rust_libs.contains(&lib) {
+                        rust_libs.push(lib);
+                    }
+                }
                 if platform::is_cross() && loaded.packages.iter().any(rust_build::has_crates) {
                     // The shim is built by `cargo` for the host (`spec/cross-compilation.md`, XC12).
                     eprintln!(
@@ -2214,7 +2249,16 @@ fn open_front_end_impl(
         query_options.no_cache = query_options.keep_in.is_none();
     }
     match carrot_query::Db::from_workspace(&loaded, overrides, query_options.clone()) {
-        Ok(db) => Ok(Opened { loaded, files: file_info, db, query_options, script_inputs, rust_libs, phases }),
+        Ok(db) => Ok(Opened {
+            loaded,
+            files: file_info,
+            db,
+            query_options,
+            script_inputs,
+            rust_libs,
+            link_workspaces,
+            phases,
+        }),
         Err(message) => {
             eprintln!("error: {message}");
             Err(ExitCode::from(1))
@@ -2225,7 +2269,16 @@ fn open_front_end_impl(
 impl Opened {
     /// Checks the program.
     fn check(self, options: &CompileOptions) -> Result<FrontEnd, ExitCode> {
-        let Opened { loaded, files: file_info, mut db, query_options: _, script_inputs, rust_libs, mut phases } = self;
+        let Opened {
+            loaded,
+            files: file_info,
+            mut db,
+            query_options: _,
+            script_inputs,
+            rust_libs,
+            link_workspaces,
+            mut phases,
+        } = self;
         // Nothing cancels a batch run, so the only failure here is a bug in the database itself.
         let analysis = match db.analyze() {
             Ok(analysis) => analysis,
@@ -2302,6 +2355,7 @@ impl Opened {
             diags: analysis.diagnostics,
             script_inputs,
             rust_libs,
+            link_workspaces,
             phases: phases.into_recorded(),
         })
     }
@@ -2394,6 +2448,7 @@ fn compile_bin_with_policy(
         diags,
         script_inputs,
         rust_libs,
+        link_workspaces: _link_workspaces,
         phases: front_phases,
     } = opened.check(options)?;
     if diags.has_errors() {
@@ -2993,6 +3048,7 @@ fn emit_program_cached(
         shared: product == Product::Library(library::Kind::Shared),
         drop_unused: opts.library_code == carrot_codegen::LibraryCode::Link,
         browser_webgpu: platform::browser() && browser_wasm::uses_webgpu(loaded),
+        foreign_browser: foreign::browser_modules(loaded).map_err(fail)?,
         version_script,
         ..program_options
     };
@@ -3373,6 +3429,8 @@ struct LinkOptions {
     version_script: Option<PathBuf>,
     /// Bundle the official WebGPU host into this browser program's generated loader.
     browser_webgpu: bool,
+    /// Target-local npm adapters verified against the foreign dependency index.
+    foreign_browser: Vec<PathBuf>,
 }
 
 impl LinkOptions {
@@ -3390,6 +3448,7 @@ impl LinkOptions {
             drop_unused: false,
             version_script: None,
             browser_webgpu: false,
+            foreign_browser: Vec::new(),
         }
     }
 }

@@ -120,7 +120,7 @@ recording blocks/levels. `AudioConfig.headless()` selects the Null backend for t
 | `BackendKind.CoreAudio` | macOS | Live (default on macOS) `AudioQueue` playback, capture, and HAL discovery loading `AudioToolbox`/`CoreAudio` dynamically via `std.dylib.Library`. |
 | `BackendKind.Null` | All | Paced OS-thread virtual backend for headless apps and CI. |
 
-For low-level platform constants, structs, and declarations, see [platform bindings](/guide/platform-bindings/).
+For low-level platform constants, structs, and declarations, see [platform bindings](/packages/platform-bindings/).
 
 ## Bounded PCM16 helpers
 

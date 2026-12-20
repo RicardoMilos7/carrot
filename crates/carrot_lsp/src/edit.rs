@@ -1083,6 +1083,9 @@ fn import_place(text: &str, ix: &FileIndex) -> ImportPlace {
 
 pub fn completion(server: &mut Server, params: &Json) -> Reply {
     let (i, path) = server.document(params, false)?;
+    if server.is_foreign_source(&path) {
+        return Ok(Json::obj().with("isIncomplete", false).with("items", Json::Arr(Vec::new())));
+    }
     server.analyzed(i)?;
     let offset = server.offset(i, &path, params.get("position"))?;
     let text = server.packages[i].text(&path).unwrap_or("").to_string();
@@ -1265,7 +1268,7 @@ pub fn completion(server: &mut Server, params: &Json) -> Reply {
         }
     }
     let mut items = out.items;
-    server.completion_docs = out.docs;
+    server.remember_completion_docs(i, &mut items, out.docs);
     items.sort_by(|a, b| a.get("sortText").as_str().cmp(&b.get("sortText").as_str()));
     Ok(Json::obj().with("isIncomplete", false).with("items", Json::Arr(items)))
 }
@@ -1288,6 +1291,13 @@ fn use_completions(r: &mut Resolver, path: &str, line: &str, out: &mut Completio
         }
     }
     if complete.is_empty() {
+        if let Some(aliases) = r.p.foreign_aliases(package) {
+            for alias in aliases {
+                if r.p.module_file(package, std::slice::from_ref(alias)).is_none() {
+                    out.add(alias, 9, "foreign dependency (bindings unavailable)", None, 1);
+                }
+            }
+        }
         out.add("std", 9, "the standard library", None, 1);
     } else if let Some(file) = r.p.module_file(package, &complete)
         && let Some(ix) = r.index(&file)
@@ -1355,7 +1365,16 @@ fn member_completions(
             // An official package's root is not in the graph until something imports it; the index holds the API
             // either way, the root's re-exports included. A local module or a path or git dependency of the same name
             // resolves to another file and wins.
-            if let Some(api) = official.get(name)
+            let declared_foreign =
+                r.p.package_of(path).and_then(|package| r.p.foreign_aliases(package)).is_some_and(|aliases| {
+                    aliases.contains(name)
+                        || ix.uses.iter().any(|u| {
+                            u.alias.as_ref().is_some_and(|(alias, _)| alias == name)
+                                && u.path.first().is_some_and(|(module, _)| aliases.contains(module))
+                        })
+                });
+            if !declared_foreign
+                && let Some(api) = official.get(name)
                 && file.as_deref().is_none_or(|file| official.is_root(name, file))
             {
                 // The package is not in the graph until this file loads it: accepting one of its names adds the `use`
@@ -2997,7 +3016,9 @@ fn official_completions(
 /// Whether the package itself, a local module, or a path or git dependency of the same name shadows the official
 /// package `name` (`spec/packages.md`, PKG15).
 fn shadows(p: &Package, official: &OfficialIndex, current: usize, name: &str) -> bool {
-    if p.packages.get(current).is_some_and(|package| package.name == name) {
+    if p.packages.get(current).is_some_and(|package| package.name == name)
+        || p.foreign_aliases(current).is_some_and(|aliases| aliases.contains(name))
+    {
         return true;
     }
     if p.modules.iter().any(|m| m.package == current && m.module.len() == 1 && m.module[0] == name) {
@@ -3050,6 +3071,21 @@ pub fn signature_help(server: &mut Server, params: &Json) -> Reply {
     };
     let dotted = open >= 3 && ix.tokens[open - 2].kind == Tk::Dot;
     let receiver = if dotted { Some(ix.tokens[open - 3].clone()) } else { None };
+    // These functions have a verified declaration even while an unfinished call has no typed program.
+    // Resolve the actual import instead of picking another function with the same spelling.
+    if let Some(symbol) = r.symbol_at(&path, callee.1)
+        && matches!(symbol.kind, SymKind::Item(kind) if kind.is_function())
+        && r.p.foreign.modules.contains_key(&symbol.def.path)
+        && let Some(label) = &symbol.detail
+    {
+        let skip_self = takes_self(label)
+            && receiver.as_ref().is_some_and(|t| {
+                t.ident().is_none_or(|name| {
+                    !name.starts_with(|c: char| c.is_ascii_uppercase()) && !BUILTIN_TYPES.contains(&name)
+                })
+            });
+        return Ok(signature_with_docs(label, commas + u32::from(skip_self), symbol.docs.as_deref()));
+    }
     let all = r.all_items();
     let Some(answer) = Answering::of(r.p, &path) else { return Ok(Json::Null) };
     let functions = answer.analysis.functions();
@@ -3153,8 +3189,12 @@ pub fn signature_help(server: &mut Server, params: &Json) -> Reply {
 
 /// The answer for one signature, its parameter `active` highlighted.
 fn signature_json(label: &str, active: u32) -> Json {
+    signature_with_docs(label, active, None)
+}
+
+fn signature_with_docs(label: &str, active: u32, docs: Option<&str>) -> Json {
     let parameters = parameter_labels(label);
-    let signature = Json::obj()
+    let mut signature = Json::obj()
         .with("label", label)
         .with(
             "parameters",
@@ -3166,6 +3206,9 @@ fn signature_json(label: &str, active: u32) -> Json {
             ),
         )
         .with("activeParameter", active);
+    if let Some(docs) = docs.filter(|text| !text.is_empty()) {
+        signature.set("documentation", Json::obj().with("kind", "markdown").with("value", docs));
+    }
     Json::obj()
         .with("signatures", Json::Arr(vec![signature]))
         .with("activeSignature", 0)
@@ -3557,6 +3600,9 @@ pub fn formatting(server: &mut Server, params: &Json, ranged: bool) -> Reply {
         return Ok(Json::Null);
     }
     let (i, path) = server.document(params, false)?;
+    if server.is_foreign_source(&path) {
+        return Ok(Json::Arr(Vec::new()));
+    }
     let text = server.packages[i].text(&path).unwrap_or("").to_string();
     let index = LineIndex::new(&text, server.encoding);
     let options = format_options(server, i);
@@ -3587,15 +3633,16 @@ pub fn formatting(server: &mut Server, params: &Json, ranged: bool) -> Reply {
     Ok(Json::Arr(vec![edit]))
 }
 
-/// `completionItem/resolve`: the documentation of an item of the latest completion (`spec/lsp.md`, LS23). An item the
-/// server does not know, or one that has its documentation, comes back as it is.
+/// `completionItem/resolve`: the documentation of a recent item, identified by its completion batch (LS23).
+/// An expired or unknown item, or one that already has documentation, comes back as it is.
 pub fn resolve_completion(server: &mut Server, params: &Json) -> Reply {
     let mut item = params.clone();
     if item.get("documentation").is_null()
+        && let Some(id) = item.at(&["data", "carrotCompletion"]).as_u32()
         && let Some(label) = item.get("label").as_str()
-        && let Some(docs) = server.completion_docs.get(label)
+        && let Some(docs) = server.resolve_completion_doc(id, label)
     {
-        let docs = Json::obj().with("kind", "markdown").with("value", docs.as_str());
+        let docs = Json::obj().with("kind", "markdown").with("value", docs);
         item.set("documentation", docs);
     }
     Ok(item)
@@ -3609,6 +3656,9 @@ pub fn on_type_formatting(server: &mut Server, params: &Json) -> Reply {
         return Ok(Json::Null);
     }
     let (i, path) = server.document(params, false)?;
+    if server.is_foreign_source(&path) {
+        return Ok(Json::Arr(Vec::new()));
+    }
     let text = server.packages[i].text(&path).unwrap_or("").to_string();
     let index = LineIndex::new(&text, server.encoding);
     let Some(at) = index.offset_of(params.get("position")) else { return Err(ReqError::params("missing position")) };

@@ -159,3 +159,30 @@ bash packages/kotlin/examples/jvm/smoke-annotated-linux.sh
 ```
 
 No dependency downloads happen during either smoke script.
+
+## Managed Maven objects
+
+For stateful Java or Kotlin APIs, explicitly list class names in the Maven
+dependency's `objects` option in addition to the binding selection. The
+generated module uses one JVM per session instead of one process per call:
+
+```carrot
+use sample
+use std.time.Duration
+
+fn increment_once(): Result<i64> {
+    let mut session = sample.open_session(Duration.from_secs(10))?
+    let mut counter = sample.JvmCounter.open(&mut session, 40)?
+    let result = counter.add(&mut session, 2)?
+    counter.close(&mut session)?
+    session.close()?
+    Result.Ok(result)
+}
+```
+
+A handle is valid only for the session that constructed it. Explicit close
+releases each resource; using a stale handle fails. Failed JVM operations
+return typed errors, and a timed-out or malformed transport reply terminates
+the session instead of replaying a mutation. Close a session explicitly if it
+needs to run `AutoCloseable` cleanup. Its dropped child is terminated as a
+safety net. This is not a sandbox for downloaded or untrusted code.

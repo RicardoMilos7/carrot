@@ -5,9 +5,10 @@ use crate::json::Json;
 use crate::project::{self, Loc, Package};
 use crate::rpc::{self, code};
 use crate::text::{self, Encoding, LineIndex};
-use carrot_query::CancelHandle;
+use carrot_query::{CancelHandle, package::foreign_cache};
+use carrot_tir::target::{self, Target};
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -83,6 +84,8 @@ pub struct Config {
     /// The `carrot` command the test lenses run; empty means this executable when it is `carrot`, else `carrot` on
     /// `PATH`.
     pub path: String,
+    /// Target analyzed by this server; absent means the host.
+    pub target: Option<Target>,
     /// Package features to enable (`--features`, LS5).
     pub features: Vec<String>,
     /// Disable the entry package's `default` feature (`--no-default-features`, LS5).
@@ -102,6 +105,7 @@ impl Default for Config {
             formatting: true,
             code_lens: true,
             path: String::new(),
+            target: None,
             features: Vec::new(),
             no_default_features: false,
             all_features: false,
@@ -125,6 +129,13 @@ impl Config {
         c.code_lens = flag(value.at(&["codeLens", "enabled"]), c.code_lens);
         if let Some(path) = value.get("path").as_str() {
             c.path = path.to_string();
+        }
+        if let Some(triple) = value.get("target").as_str() {
+            if triple.is_empty() {
+                c.target = None;
+            } else if let Ok(target) = Target::parse(triple) {
+                c.target = Some(target);
+            }
         }
         if let Json::Arr(items) = value.get("features") {
             c.features = items.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
@@ -205,6 +216,16 @@ pub struct TestResult {
     pub reason: Option<String>,
 }
 
+const MAX_COMPLETION_BATCHES: usize = 8;
+const MAX_COMPLETION_DOC_BYTES: usize = 4 * 1024 * 1024;
+
+struct CompletionDocs {
+    id: u32,
+    root: PathBuf,
+    bytes: usize,
+    entries: HashMap<String, String>,
+}
+
 /// A request the server sent to the client, waiting for its response.
 enum Pending {
     Configuration,
@@ -233,8 +254,9 @@ pub struct Server {
     broken: HashMap<PathBuf, String>,
     /// The official packages' public API, indexed on first use (`spec/lsp.md`, LS12).
     pub official: Option<Rc<crate::official::OfficialIndex>>,
-    /// The documentation of the items the latest completion left for `completionItem/resolve`, by label (LS23).
-    pub completion_docs: HashMap<String, String>,
+    /// Bounded documentation for recent completion responses, identified by opaque batch id and label (LS23).
+    completion_docs: VecDeque<CompletionDocs>,
+    completion_id: u32,
     /// Package directories discovered under workspace folders, loaded lazily on demand.
     pub discovered_roots: BTreeSet<PathBuf>,
     /// Shared immutable `<std>/*.ct` and `<std>/builtins.ct` syntax indexes across all packages in this session.
@@ -334,7 +356,8 @@ impl Server {
             published: HashMap::new(),
             broken: HashMap::new(),
             official: None,
-            completion_docs: HashMap::new(),
+            completion_docs: VecDeque::new(),
+            completion_id: 0,
             discovered_roots: BTreeSet::new(),
             shared_indexes: Rc::new(RefCell::new(HashMap::new())),
             workspace_symbols_cache: HashMap::new(),
@@ -619,6 +642,7 @@ impl Server {
             code_action_resolve: lists(&["textDocument", "codeAction", "resolveSupport", "properties"], "edit"),
         };
         self.config = self.config.apply(params.get("initializationOptions"));
+        target::set(self.config.target);
         let mut folders: Vec<PathBuf> = params
             .get("workspaceFolders")
             .as_array()
@@ -742,6 +766,9 @@ impl Server {
             let watchers = Json::Arr(vec![
                 Json::obj().with("globPattern", "**/*.ct"),
                 Json::obj().with("globPattern", "**/carrot.toml"),
+                Json::obj().with("globPattern", "**/carrot.lock"),
+                Json::obj().with("globPattern", "**/carrot.foreign.lock"),
+                Json::obj().with("globPattern", "**/target/carrot/foreign/v1/*/index.json"),
             ]);
             let registration = Json::obj()
                 .with("id", "carrot-watched-files")
@@ -827,6 +854,7 @@ impl Server {
 
     /// Loads (or reloads) the package at `root`. Returns its index.
     fn load_package(&mut self, root: &Path) -> Option<usize> {
+        self.completion_docs.retain(|batch| batch.root != root);
         let texts: HashMap<String, String> = self.docs.iter().map(|(k, d)| (k.clone(), d.text.clone())).collect();
         let features = self.config.feature_request();
         match Package::load(root, &texts, &features, self.shared_indexes.clone()) {
@@ -1062,28 +1090,39 @@ impl Server {
 
     fn did_change_watched(&mut self, params: &Json) {
         let mut rediscover = false;
+        let mut reload = std::collections::BTreeSet::new();
         for change in params.get("changes").as_array() {
             let Some(path) = change.get("uri").as_str().and_then(text::uri_to_path) else { continue };
             let kind = change.get("type").as_u32().unwrap_or(2);
             let key = project::path_key(&path);
-            let is_manifest = path.file_name().is_some_and(|n| n == "carrot.toml");
-            if is_manifest {
-                rediscover = true;
-                if let Some(dir) = path.parent() {
+            let name = path.file_name().and_then(|n| n.to_str());
+            let artifact = foreign_cache::project_for_artifact(&path);
+            let is_manifest = name == Some("carrot.toml") && artifact.is_none();
+            let workspace_lock = name == Some("carrot.lock") && artifact.is_none();
+            let project_lock = name == Some(foreign_cache::LOCK) && artifact.is_none();
+            if is_manifest || workspace_lock || project_lock || artifact.is_some() {
+                rediscover |= is_manifest;
+                if let Some(dir) = artifact.or_else(|| path.parent()) {
                     let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-                    let mut dependents: Vec<PathBuf> = self
-                        .packages
-                        .iter()
-                        .filter(|p| p.root == dir || p.packages.iter().any(|q| q.dir.as_deref() == Some(&dir)))
-                        .map(|p| p.root.clone())
-                        .collect();
-                    let has_open_doc = self.docs.keys().any(|p| project::root_of(Path::new(p)) == dir);
-                    if (self.broken.contains_key(&dir) || has_open_doc) && !dependents.contains(&dir) {
-                        dependents.push(dir);
-                    }
-                    for root in dependents {
-                        self.load_package(&root);
-                    }
+                    let owns_layout = |root: &Path| {
+                        root == dir
+                            || ((is_manifest || workspace_lock)
+                                && root.starts_with(&dir)
+                                && carrot_query::workspace::lock_dir(root).as_deref() == Ok(dir.as_path()))
+                    };
+                    reload.extend(
+                        self.packages
+                            .iter()
+                            .filter(|p| {
+                                owns_layout(&p.root)
+                                    || p.packages.iter().any(|q| q.dir.as_deref().is_some_and(owns_layout))
+                            })
+                            .map(|p| p.root.clone()),
+                    );
+                    reload.extend(self.broken.keys().filter(|root| owns_layout(root)).cloned());
+                    reload.extend(
+                        self.docs.keys().map(|p| project::root_of(Path::new(p))).filter(|root| owns_layout(root)),
+                    );
                 }
             } else if kind == 2 {
                 self.workspace_symbols_cache.remove(&key);
@@ -1096,6 +1135,9 @@ impl Server {
                 self.workspace_symbols_cache.remove(&key);
                 self.reload_containing(&key);
             }
+        }
+        for root in reload {
+            self.load_package(&root);
         }
         if rediscover {
             self.rediscover_all();
@@ -1150,8 +1192,12 @@ impl Server {
         let features_changed = new.features != self.config.features
             || new.no_default_features != self.config.no_default_features
             || new.all_features != self.config.all_features;
+        let target_changed = new.target != self.config.target;
         self.config = new;
-        if features_changed {
+        if target_changed {
+            target::set(self.config.target);
+        }
+        if features_changed || target_changed {
             self.reload_all();
         } else if lints_changed {
             // Publish again with or without the lints.
@@ -1258,6 +1304,36 @@ impl Server {
             }
             self.notify("textDocument/publishDiagnostics", params);
         }
+        // A missing binding is a manifest/action diagnostic, not a syntax error in a generated or unrelated file.
+        let mut manifests: std::collections::BTreeMap<String, Vec<Json>> = Default::default();
+        for issue in &self.packages[i].foreign.issues {
+            let path = project::path_key(&issue.manifest);
+            let line = issue.line.saturating_sub(1) as u32;
+            manifests.entry(path).or_default().push(
+                Json::obj()
+                    .with("range", text::range_json(line, 0, line, 0))
+                    .with("severity", if issue.code.starts_with('E') { 1 } else { 2 })
+                    .with("source", "carrot")
+                    .with("code", issue.code)
+                    .with("message", issue.message.as_str()),
+            );
+        }
+        for (path, diagnostics) in manifests {
+            self.notify(
+                "textDocument/publishDiagnostics",
+                Json::obj().with("uri", self.uri_of(&path)).with("diagnostics", Json::Arr(diagnostics)),
+            );
+            now_published.push(path);
+        }
+        let stale: Vec<String> = self.packages[i]
+            .published
+            .iter()
+            .filter(|path| !files.contains(path) && !now_published.contains(path))
+            .cloned()
+            .collect();
+        for path in stale {
+            self.publish_empty(&path);
+        }
         self.packages[i].published = now_published;
     }
 
@@ -1329,12 +1405,57 @@ impl Server {
         let uri =
             params.at(&["textDocument", "uri"]).as_str().ok_or_else(|| ReqError::params("missing textDocument.uri"))?;
         let path = self.key_of_uri(uri).ok_or_else(|| ReqError::params(format!("`{uri}` is not a file URI")))?;
-        let i =
-            self.owner(&path).ok_or_else(|| ReqError::failed(format!("`{uri}` is not a file of a Carrot package")))?;
+        let unavailable = || ReqError::failed(format!("`{uri}` is not a file of a Carrot package"));
+        let mut i = self.owner(&path).ok_or_else(unavailable)?;
+        if self.packages[i].foreign_inputs_changed() {
+            let root = self.packages[i].root.clone();
+            self.load_package(&root);
+            i = self.owner(&path).ok_or_else(unavailable)?;
+        }
         if analyze {
             self.analyzed(i)?;
         }
         Ok((i, path))
+    }
+
+    /// Ties lazy completion docs to the actual response; two `add` labels in different projects can name
+    /// completely different upstream packages. Opening/refreshing one package retires only its old batches.
+    pub fn remember_completion_docs(&mut self, i: usize, items: &mut [Json], docs: HashMap<String, String>) {
+        if docs.is_empty() {
+            return;
+        }
+        let bytes = docs.iter().map(|(label, text)| label.len() + text.len()).sum::<usize>();
+        if bytes > MAX_COMPLETION_DOC_BYTES {
+            // Don't retain oversized batches after the response, but still return their documentation.
+            for item in items {
+                if let Some(text) = item.get("label").as_str().and_then(|label| docs.get(label)) {
+                    item.set("documentation", Json::obj().with("kind", "markdown").with("value", text.as_str()));
+                }
+            }
+            return;
+        }
+        let mut total: usize = self.completion_docs.iter().map(|batch| batch.bytes).sum();
+        while self.completion_docs.len() >= MAX_COMPLETION_BATCHES || total + bytes > MAX_COMPLETION_DOC_BYTES {
+            if let Some(old) = self.completion_docs.pop_front() {
+                total -= old.bytes;
+            }
+        }
+        self.completion_id = self.completion_id.wrapping_add(1);
+        for item in items {
+            if item.get("label").as_str().is_some_and(|label| docs.contains_key(label)) {
+                item.set("data", Json::obj().with("carrotCompletion", self.completion_id));
+            }
+        }
+        self.completion_docs.push_back(CompletionDocs {
+            id: self.completion_id,
+            root: self.packages[i].root.clone(),
+            bytes,
+            entries: docs,
+        });
+    }
+
+    pub fn resolve_completion_doc(&self, id: u32, label: &str) -> Option<&str> {
+        self.completion_docs.iter().find(|batch| batch.id == id)?.entries.get(label).map(String::as_str)
     }
 
     /// The byte offset of a request's `position`.
@@ -1358,8 +1479,16 @@ impl Server {
         text::path_to_uri(Path::new(path))
     }
 
+    /// Generated foreign bindings are verified inputs, not editable project sources.
+    pub fn is_foreign_source(&self, path: &str) -> bool {
+        self.packages.iter().any(|package| package.foreign.modules.contains_key(path))
+    }
+
     /// The text of a file from any package that has it.
     pub fn text_of(&self, path: &str) -> Option<String> {
+        if let Some(package) = self.packages.iter().find(|p| p.foreign.modules.contains_key(path)) {
+            return package.text(path).map(str::to_string);
+        }
         if let Some(doc) = self.docs.get(path) {
             return Some(doc.text.clone());
         }

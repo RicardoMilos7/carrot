@@ -14,7 +14,11 @@ use std::path::{Path, PathBuf};
 
 /// The `quickfix` and refactoring actions for a range, and the `source.organizeImports` action for the file.
 pub fn code_actions(server: &mut Server, params: &Json) -> Reply {
-    let (i, path) = server.document(params, true)?;
+    let (i, path) = server.document(params, false)?;
+    if server.is_foreign_source(&path) {
+        return Ok(Json::Arr(Vec::new()));
+    }
+    server.analyzed(i)?;
     let text = server.packages[i].text(&path).unwrap_or("").to_string();
     let index = LineIndex::new(&text, server.encoding);
     let (lo, hi) = index.offsets(params.get("range")).unwrap_or((0, 0));
@@ -80,6 +84,9 @@ pub fn code_actions(server: &mut Server, params: &Json) -> Reply {
             let mut written = fixes::missing_derive(server, i, d);
             written.extend(fixes::missing_method(server, i, &path, &text, d));
             for fix in written {
+                if server.is_foreign_source(&fix.path) {
+                    continue;
+                }
                 let edit = edit_in_file(server, &fix.path, &fix.edits);
                 actions.push(
                     Json::obj()
@@ -93,6 +100,9 @@ pub fn code_actions(server: &mut Server, params: &Json) -> Reply {
     }
     if wanted("refactor.rewrite") {
         for fix in fixes::implement_interfaces(server, i, &path, lo, hi) {
+            if server.is_foreign_source(&fix.path) {
+                continue;
+            }
             let edit = edit_in_file(server, &fix.path, &fix.edits);
             actions.push(Json::obj().with("title", fix.title).with("kind", "refactor.rewrite").with("edit", edit));
         }
@@ -287,6 +297,9 @@ fn refactor_changes(server: &mut Server, data: &Json) -> Result<Vec<FileChange>,
     let uri = data.get("uri").as_str().ok_or("missing uri")?;
     let path = server.key_of_uri(uri).ok_or_else(|| format!("`{uri}` is not a file URI"))?;
     let i = server.owner(&path).ok_or_else(|| format!("`{uri}` is not a file of a Carrot package"))?;
+    if server.is_foreign_source(&path) {
+        return Err("foreign dependency bindings are generated and cannot be changed".into());
+    }
     let (lo, hi) = (data.get("lo").as_u32().unwrap_or(0), data.get("hi").as_u32().unwrap_or(0));
     let name = data.get("name").as_str().unwrap_or("");
     let mut engine = carrot_refactor::Engine::new(&mut server.packages[i].db).map_err(|r| r.0)?;
@@ -303,7 +316,16 @@ fn refactor_changes(server: &mut Server, data: &Json) -> Result<Vec<FileChange>,
         }
         other => return Err(format!("unknown refactoring {other:?}")),
     };
-    outcome.map_err(|r| r.0)
+    let changes = outcome.map_err(|r| r.0)?;
+    reject_foreign_edits(server, &changes).map_err(|e| e.message)?;
+    Ok(changes)
+}
+
+fn reject_foreign_edits(server: &Server, changes: &[FileChange]) -> Result<(), ReqError> {
+    if changes.iter().any(|file| server.is_foreign_source(&file.path)) {
+        return Err(ReqError::failed("the edit would change generated foreign dependency bindings"));
+    }
+    Ok(())
 }
 
 /// `{ "remove": [name], "reorder": [name], "add": [{name, type, default}], "rename": [{from, to}] }` as the engine's
@@ -651,7 +673,10 @@ fn structural_search_replace(server: &mut Server, argument: &Json) -> Reply {
     let result = carrot_refactor::Engine::new(&mut server.packages[index].db)
         .and_then(|mut engine| carrot_refactor::ssr::replace(&mut engine, &pattern, replacement));
     match result {
-        Ok(report) => Ok(workspace_edit(server, &report.changes)),
+        Ok(report) => {
+            reject_foreign_edits(server, &report.changes)?;
+            Ok(workspace_edit(server, &report.changes))
+        }
         Err(refusal) => {
             server.log(format!("search and replace: {refusal}"));
             Err(ReqError::failed(refusal.0))

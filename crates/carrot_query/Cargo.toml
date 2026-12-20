@@ -13,6 +13,7 @@ carrot_check.workspace = true
 carrot_interp.workspace = true
 carrot_ctlib.workspace = true
 carrot_sha256.workspace = true
+carrot_json.workspace = true
 
 [build-dependencies]
 # The build script packages `std/src` as the embedded `std.ctlib` (spec/ctlib.md, CL10).

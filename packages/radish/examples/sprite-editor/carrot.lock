@@ -34,14 +34,14 @@ dependencies = []
 name = "fonts"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:f47dc876db04ce4bfbf6fae24f1cc5fa0f70a98ee362c6731af71ba1aac4d3e4"
+checksum = "sha256:43e8776da3af6a8c2f8112070c3dd330ca68b2b5fc1c5c05aeee8a0079f75633"
 dependencies = ["collections", "unicode"]
 
 [[package]]
 name = "gpu"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:920230cb57edbaaf34534f1cb033f1e52e9c824e3f4170f21a783019d311082f"
+checksum = "sha256:0a14838b3fd6c38028dcf6214c98edaaccd1272f40198958dd7fa6279a364737"
 dependencies = ["window_handles"]
 
 [[package]]
@@ -69,7 +69,7 @@ dependencies = ["compress"]
 name = "javascript"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:db5dc8ae0643ab1334365689ae450235514d849ce31fc9327d38d9122a10d0cf"
+checksum = "sha256:5f5c73502dca35ee8c83ad1f5f3e4d805bf9a9369604f2998914e2c43d77765f"
 dependencies = ["json", "subprocess", "tempfile"]
 
 [[package]]
@@ -111,7 +111,7 @@ dependencies = []
 name = "radish"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:c7f534b8228fd438886eae6a4bb4cb5cae317cbf455f22da8a11d41e767d0fb9"
+checksum = "sha256:ce693316dff8bd2bc31e1153d15e5c775c86e276cc8f835230ac6061a7757f13"
 dependencies = ["audio", "collections", "datetime", "fonts", "gpu", "graphics", "images", "javascript", "json", "markdown", "tempfile", "toml", "unicode", "url", "window"]
 
 [[package]]
@@ -123,7 +123,7 @@ dependencies = ["images", "radish"]
 name = "subprocess"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:52c659eb16c25f6345f2034e03e485367c5c980b1e861ab3f3383fc379371dfe"
+checksum = "sha256:16eef5edd93be0b92da727acfe09d55b7ac6d0afa4deb788efec2e1990073c0d"
 dependencies = []
 
 [[package]]
@@ -144,7 +144,7 @@ dependencies = []
 name = "unicode"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:2866fe7797acc3be825a47ad7ec227574c0e224313ef620262ec9a61926b2754"
+checksum = "sha256:7cbd933aece6db69ba2c412b19199dd0fcfcbfd4a217f430a619ae4a18be5701"
 dependencies = []
 
 [[package]]
@@ -158,7 +158,7 @@ dependencies = ["json"]
 name = "window"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:cba883fa4c9dadc82053f38294b03a1c72c93f1b0cc2d77f4b223d9e934921bc"
+checksum = "sha256:bcd5ed89ed165a3507318221f1c7774064394d2f6373d91dbfb4a4101222fc68"
 dependencies = ["window_handles"]
 
 [[package]]

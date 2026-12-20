@@ -1,11 +1,11 @@
 //! Call a trusted local Kotlin/JVM JAR through an explicit, bounded byte adapter.
-use std.fs.{File, metadata, write}
+use std.fs.{File, metadata, remove_file, rename, write}
 use std.io.IoErrorKind
 use std.path.Path
-use std.time.Duration
+use std.time.{Duration, Instant, sleep}
 
 use json
-use subprocess.{Command, Stdio}
+use subprocess.{Child, Command, Stdio}
 use tempfile.TempDir
 
 const MAX_PAYLOAD: usize = 1024 * 1024
@@ -18,6 +18,10 @@ error enum CallError {
     Interrupted "Kotlin adapter did not exit normally",
     TimedOut "Kotlin adapter exceeded the execution deadline",
     InvalidMethod "expected a method identifier with 1–128 ASCII letters, digits or underscores, not starting with a digit",
+    Closed "the JVM session is closed",
+    WrongSession "the JVM handle or adapter belongs to a different session",
+    StaleHandle "the JVM handle has been released",
+    Cleanup { type_name: String, description: String } "JVM cleanup failed: {type_name}: {description}",
 }
 
 /// A one-call-per-process adapter. The caller must trust both paths.
@@ -32,6 +36,31 @@ Module {
             return Result.Err(CallError.Configuration)
         }
         Result.Ok(Module { java: java.to_string(), jar: jar.to_string() })
+    }
+
+    /// Starts a private, bounded session with a generated Maven adapter.
+    /// The session owns one Java process and must not be used concurrently.
+    fn open_session(&self, timeout: Duration): Result<Session> {
+        if timeout.as_nanos() == 0 || timeout > Duration.from_secs(300) {
+            return Result.Err(CallError.Configuration)
+        }
+        let scratch = TempDir.new()?
+        if !Path.new(scratch.path()).is_absolute() {
+            return Result.Err(CallError.Configuration)
+        }
+        let mut command = Command.new(self.java.as_str())
+        command.arg("-jar")
+        command.arg(self.jar.as_str())
+        command.arg("--session")
+        command.arg(scratch.path())
+        command.env_remove("JAVA_TOOL_OPTIONS")
+        command.env_remove("_JAVA_OPTIONS")
+        command.env_remove("JDK_JAVA_OPTIONS")
+        command.stdin(Stdio.Null)
+        command.stdout(Stdio.Null)
+        command.stderr(Stdio.Null)
+        let child = command.spawn()?
+        Result.Ok(Session { child, scratch, timeout, adapter: self.jar.clone(), closed: false })
     }
 
     /// The JAR receives request and response file paths, in that order.
@@ -115,6 +144,143 @@ Module {
             }
         }
         read_reply(reply.as_str())
+    }
+}
+
+/// A long-lived Maven adapter process. Requests are serialized through a private mailbox;
+/// library stdout/stderr cannot corrupt the protocol. Call `close` to run JVM resource
+/// cleanup. Dropping an unclosed session terminates its process group via the child owner.
+struct Session {
+    priv child: Child,
+    priv scratch: TempDir,
+    priv timeout: Duration,
+    priv adapter: String,
+    priv closed: bool,
+}
+
+priv struct SessionSuccess : Deserialize {
+    value: bool,
+}
+priv struct SessionFault : Deserialize {
+    type_name: String,
+    description: String,
+}
+priv struct SessionReply : Deserialize {
+    success: Option<SessionSuccess>,
+    failure: Option<SessionFault>,
+}
+
+Session {
+    /// An identity used by generated handles to reject calls through another session.
+    fn identity(&self): str {
+        self.scratch.path()
+    }
+
+    /// Generated constructors refuse a session started from a different adapter.
+    fn adapter_is(&self, expected: str): bool {
+        self.adapter == expected
+    }
+
+    /// Calls one operation with the per-session deadline and a one MiB payload limit.
+    /// Transport errors invalidate the session rather than attempting to replay a mutation.
+    fn invoke<Request: Serialize, Response: Deserialize>(&mut self, operation: str, request: &Request): Result<
+        Response,
+    > {
+        if self.closed {
+            return Result.Err(CallError.Closed)
+        }
+        if !valid_method(operation) || operation == "shutdown" {
+            return Result.Err(CallError.InvalidMethod)
+        }
+        let payload = json.to_string(request)?
+        if payload.len() > MAX_PAYLOAD {
+            return Result.Err(CallError.TooLarge)
+        }
+        match self.exchange(operation, payload.as_str()) {
+            Result.Ok(bytes) => {
+                let decoded = decode_reply<Response>(bytes.as_slice())
+                if decoded.is_err() {
+                    self.abort()
+                }
+                decoded
+            }
+            Result.Err(err) => {
+                self.abort()
+                Result.Err(err)
+            }
+        }
+    }
+
+    /// Idempotent. Explicit close asks the JVM to close every live resource. A timed-out
+    /// close kills the process group instead, so no additional callbacks are guaranteed.
+    fn close(&mut self): Result<()> {
+        if self.closed {
+            return Result.Ok(())
+        }
+        let exchange = self.exchange("shutdown", "{{}}")
+        if exchange.is_err() {
+            self.abort()
+            return Result.Err(exchange.unwrap_err())
+        }
+        self.closed = true
+        match self.child.wait_timeout(self.timeout) {
+            Result.Err(err) if err.kind() == IoErrorKind.TimedOut => return Result.Err(CallError.TimedOut),
+            Result.Err(err) => return Result.Err(err),
+            Result.Ok(status) if !status.success() => return remote_status<()>(status.code),
+            Result.Ok(_) => {}
+        }
+        let bytes = exchange.unwrap()
+        let reply = decode_reply<SessionReply>(bytes.as_slice())?
+        if let Option.Some(failure) = reply.failure {
+            return Result.Err(CallError.Cleanup { type_name: failure.type_name, description: failure.description })
+        }
+        if let Option.Some(success) = reply.success {
+            if success.value {
+                return Result.Ok(())
+            }
+        }
+        Result.Err(CallError.Protocol)
+    }
+
+    priv fn abort(&mut self) {
+        self.closed = true
+        let _ = self.child.kill()
+        let _ = self.child.wait_timeout(Duration.from_secs(1))
+    }
+
+    priv fn exchange(&mut self, operation: str, payload: str): Result<List<u8>> {
+        let start = Instant.now()
+        let staging = self.scratch.join("request.tmp")
+        let request = self.scratch.join("request.ready")
+        let response = self.scratch.join("response.ready")
+        let envelope = format("{}\n{}", operation, payload)
+        write(staging.as_str(), envelope.as_bytes())?
+        rename(staging.as_str(), request.as_str())?
+        loop {
+            match metadata(response.as_str()) {
+                Result.Ok(_) => {
+                    let result = read_reply(response.as_str())?
+                    remove_file(response.as_str())?
+                    return Result.Ok(result)
+                }
+                Result.Err(err) if err.kind() == IoErrorKind.NotFound => {}
+                Result.Err(err) => return Result.Err(err),
+            }
+            if let Option.Some(status) = self.child.try_wait()? {
+                return remote_status<List<u8>>(status.code)
+            }
+            if start.elapsed() >= self.timeout {
+                return Result.Err(CallError.TimedOut)
+            }
+            sleep(Duration.from_millis(2))
+        }
+    }
+}
+
+priv fn remote_status<T>(code: Option<i32>): Result<T> {
+    match code {
+        Option.Some(code) => Result.Err(CallError.Remote { code }),
+        Option.None => Result.Err(CallError.Interrupted),
     }
 }
 

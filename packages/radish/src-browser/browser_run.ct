@@ -17,12 +17,12 @@ priv use gpu.{
     Surface,
     Texture,
 }
-priv use javascript.{request_browser_bytes, request_browser_text}
 priv use json
 
 priv use app.{App, Program}
 priv use driver.Driver
 priv use events.{Input, Key, Modifiers}
+priv use javascript.{request_browser_bytes, request_browser_text}
 priv use platform_access.{AccessAction, AccessNode, Role, access_action}
 priv use render.Renderer
 priv use render_style.Theme

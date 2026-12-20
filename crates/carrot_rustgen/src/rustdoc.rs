@@ -29,10 +29,26 @@ pub struct Item {
     pub name: Option<String>,
     pub public: bool,
     pub attrs: Attrs,
+    pub docs: Option<String>,
     /// The file and line of the item's span, as rustdoc wrote them (relative to the crate).
     pub file: Option<String>,
     pub line: u32,
+    pub column: u32,
     pub kind: Kind,
+}
+
+/// A declaration span in the Rust source used by the documentation build.
+pub struct SourceLocation {
+    pub file: String,
+    pub line: u32,
+    pub column: u32,
+}
+
+impl Item {
+    pub fn location(&self) -> Option<SourceLocation> {
+        (self.line > 0 && self.column > 0).then_some(())?;
+        Some(SourceLocation { file: self.file.clone()?, line: self.line, column: self.column })
+    }
 }
 
 /// The attributes the generator cares about.
@@ -60,19 +76,44 @@ pub enum StructKind {
 
 pub enum Kind {
     Module(Vec<u32>),
-    Struct { kind: StructKind, generic: bool, impls: Vec<u32> },
-    Enum { variants: Vec<u32>, stripped: bool, generic: bool, impls: Vec<u32> },
-    Variant { plain: bool, discriminant: Option<String> },
+    Struct {
+        kind: StructKind,
+        generic: bool,
+        impls: Vec<u32>,
+        params: Vec<GenericParam>,
+        borrowed: bool,
+    },
+    Enum {
+        variants: Vec<u32>,
+        stripped: bool,
+        generic: bool,
+        impls: Vec<u32>,
+        params: Vec<GenericParam>,
+        borrowed: bool,
+    },
+    Variant {
+        plain: bool,
+        discriminant: Option<String>,
+    },
     Field(Ty),
     Function(Func),
-    Constant { ty: Ty, expr: String, literal: bool },
-    Use { target: Option<u32>, name: String, glob: bool },
+    Constant {
+        ty: Ty,
+        expr: String,
+        literal: bool,
+    },
+    Use {
+        target: Option<u32>,
+        name: String,
+        glob: bool,
+    },
     Impl(ImplDef),
     Trait,
     TypeAlias,
     Other(String),
 }
 
+#[derive(Clone)]
 pub struct Func {
     /// `(name, type)`; the receiver of a method is the first entry, named `self`.
     pub inputs: Vec<(String, Ty)>,
@@ -80,10 +121,38 @@ pub struct Func {
     pub variadic: bool,
     /// A type or const parameter (or an `impl Trait` argument): the function has no single C signature.
     pub generic: bool,
+    pub params: Vec<GenericParam>,
     pub is_async: bool,
     pub is_unsafe: bool,
     /// `extern "C"`.
     pub abi_c: bool,
+}
+
+/// Rust's lifetime parameters never get ABI arguments; type and const
+/// parameters must be instantiated explicitly in declaration order.
+#[derive(Clone, Debug)]
+pub enum GenericParam {
+    Type(String),
+    Const(String),
+}
+
+pub fn generic_params(generics: &Json) -> Vec<GenericParam> {
+    generics
+        .get("params")
+        .as_array()
+        .iter()
+        .filter_map(|param| {
+            let name = param.get("name").as_str()?.to_string();
+            let kind = param.get("kind");
+            if !kind.get("type").is_null() {
+                Some(GenericParam::Type(name))
+            } else if !kind.get("const").is_null() {
+                Some(GenericParam::Const(name))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 pub struct ImplDef {
@@ -94,6 +163,7 @@ pub struct ImplDef {
     pub drop_trait: bool,
     /// The type the block is for, when it is a local path.
     pub for_id: Option<u32>,
+    pub target: Ty,
     pub items: Vec<u32>,
 }
 
@@ -162,8 +232,11 @@ fn parse_item(id: u32, json: &Json) -> Item {
     let public = json.get("visibility").as_str() == Some("public");
     // Windows writes `src\lib.rs`; a note should read the same on every platform.
     let file = json.at(&["span", "filename"]).as_str().map(|name| name.replace('\\', "/"));
-    let line = json.at(&["span", "begin"]).as_array().first().and_then(Json::as_u32).unwrap_or(0);
+    let begin = json.at(&["span", "begin"]).as_array();
+    let line = begin.first().and_then(Json::as_u32).unwrap_or(0);
+    let column = begin.get(1).and_then(Json::as_u32).unwrap_or(0);
     let attrs = parse_attrs(json.get("attrs"));
+    let docs = json.get("docs").as_str().map(|text| text.chars().take(4096).collect());
     let inner = json.get("inner");
     let (key, body) = match inner.as_object().first() {
         Some((key, body)) => (key.as_str(), body),
@@ -175,12 +248,16 @@ fn parse_item(id: u32, json: &Json) -> Item {
             kind: parse_struct_kind(body.get("kind")),
             generic: has_generics(body.get("generics")),
             impls: ids(body.get("impls")),
+            params: generic_params(body.get("generics")),
+            borrowed: has_lifetimes(body.get("generics")),
         },
         "enum" => Kind::Enum {
             variants: ids(body.get("variants")),
             stripped: body.get("has_stripped_variants").as_bool().unwrap_or(false),
             generic: has_generics(body.get("generics")),
             impls: ids(body.get("impls")),
+            params: generic_params(body.get("generics")),
+            borrowed: has_lifetimes(body.get("generics")),
         },
         "variant" => Kind::Variant {
             plain: body.get("kind").as_str() == Some("plain"),
@@ -207,6 +284,7 @@ fn parse_item(id: u32, json: &Json) -> Item {
                 generic: has_generics(body.get("generics")),
                 drop_trait: body.at(&["trait", "path"]).as_str().is_some_and(|p| p.rsplit("::").next() == Some("Drop")),
                 for_id,
+                target: parse_ty(body.get("for")),
                 items: ids(body.get("items")),
             })
         }
@@ -214,7 +292,7 @@ fn parse_item(id: u32, json: &Json) -> Item {
         "type_alias" => Kind::TypeAlias,
         other => Kind::Other(other.to_string()),
     };
-    Item { id, name, public, attrs, file, line, kind }
+    Item { id, name, public, attrs, docs, file, line, column, kind }
 }
 
 fn ids(json: &Json) -> Vec<u32> {
@@ -223,6 +301,10 @@ fn ids(json: &Json) -> Vec<u32> {
 
 /// Whether a `generics` object has a type or const parameter. Lifetime parameters do not count: a lifetime has no
 /// effect on the C signature.
+fn has_lifetimes(generics: &Json) -> bool {
+    generics.get("params").as_array().iter().any(|param| !param.get("kind").get("lifetime").is_null())
+}
+
 fn has_generics(generics: &Json) -> bool {
     generics.get("params").as_array().iter().any(|param| param.get("kind").get("lifetime").is_null())
 }
@@ -298,6 +380,7 @@ fn parse_function(body: &Json) -> Func {
         output,
         variadic: sig.get("is_c_variadic").as_bool().unwrap_or(false),
         generic: has_generics(body.get("generics")),
+        params: generic_params(body.get("generics")),
         is_async: header.get("is_async").as_bool().unwrap_or(false),
         is_unsafe: header.get("is_unsafe").as_bool().unwrap_or(false),
         abi_c: abi.as_str() == Some("C") || !abi.get("C").is_null(),

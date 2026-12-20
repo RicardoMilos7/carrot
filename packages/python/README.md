@@ -1,6 +1,128 @@
 # Python interop for Carrot
 
-## Carrot calls Python
+## Importing a PyPI dependency
+
+Declare the distribution and a pinned CPython release in `carrot.toml`.
+The key is the Carrot import name; `module` is the actual Python import path.
+
+```toml
+[foreign.pypi]
+click = { version = "8.5.1", python = "3.12.16", module = "click.utils" }
+```
+
+```sh
+carrot fetch
+export CARROT_PYTHON=/absolute/path/to/python3.12
+carrot run --locked --offline
+```
+
+```carrot
+use click.get_app_dir
+
+fn main(): Result<()> {
+    println(get_app_dir("Carrot Docs".to_string(), roaming: false)?)
+    Result.Ok(())
+}
+```
+
+Check in `carrot.foreign.lock`. `carrot fetch` resolves wheel dependencies, checks
+SHA-256 and wheel RECORD hashes, and prepares generated types, hover documentation,
+and definition links for the editor. It neither runs the interpreter nor imports
+wheel code. Building checks or prepares the same files. Python is started only if
+the application calls Python. Set an absolute `CARROT_PYTHON` or configure an
+absolute `interpreter` path in the declaration. Before loading the adapter, it
+checks that the interpreter is the exact configured CPython patch release.
+Dependencies are staged under the project's generated cache, without installing
+them into the system interpreter or running wheel startup hooks. Keep that
+cache with the application, or prepare and build it in its deployment directory.
+
+The generated API covers public function declarations in selected `.pyi` stubs
+or inline `py.typed` modules: booleans, signed 64-bit integers, finite floats,
+strings, bytes, lists, string-keyed maps, nullable values, unit and async functions.
+Fixed Python tuples of two to four values map to Carrot tuples. Homogeneous
+`tuple[T, ...]`, `set[T]` and `frozenset[T]` use a Carrot list with the original
+Python collection shape restored before the call. Scalar set results are sorted
+deterministically, and duplicate elements in incoming sets are refused.
+Explicitly typed module `Final[T]` constants get readers such as `get_limit()`;
+the interpreter reads the value only at application runtime, never during binding
+generation.
+Unions of distinct runtime shapes use generated enums, for example
+`PyUnionIntOrString.Int(7)` for `int | str`. Results are tagged by their exact
+Python type, not coerced or tested in declaration order. Overlapping shapes such
+as `list[int] | list[str]` are not guessed. Supported `@overload` declarations
+get named entry points, for example `choose_by_int` and `choose_by_string`; each
+keeps its own return type and source location. Incompatible return types for the
+same arguments are skipped rather than chosen arbitrarily.
+Simple dataclass, required-field TypedDict and NamedTuple values map to Carrot
+records with typed fields. Constructors are used only during an explicit runtime
+call; only values cross the bridge. Trailing numeric/boolean and simple nullable
+defaults are projected when the declaration supplies a known literal. Unsupported
+declarations are noted in the generated source, not guessed. For a JSON-compatible public function typed as
+`Any` or absent from the stubs, use the generated `alias.call<Args, ResultType>`
+with explicitly declared Carrot types. Callbacks and generators do not cross the one-shot process bridge. Objects are
+not JSON values: live instance methods use a separate, owned session instead.
+
+Pure-Python wheels are supported by default on x86-64/ARM64 desktop targets.
+For native Linux/macOS wheels explicitly list compatible `wheel_tags` in
+preference order, followed by `py3-none-any`. A compiler cannot infer the target's
+deployed C library or macOS version. The initial resolver accepts stable numeric
+releases and evaluates version ranges, extras, and supported target markers.
+It rejects source distributions, package build scripts, direct URL dependencies,
+and metadata it cannot safely interpret. If a separate stub distribution ships
+your package's PEP 561 declarations, name it explicitly with
+`stubs = "types-project==1.2.3"`; its wheel and dependency graph are verified
+and pinned like the runtime distribution. `extras = ["name"]` selects optional
+dependencies. `exclusions = ["dependency-name"]` removes explicitly named
+transitive requirements; only do this if your code does not need those imports.
+The lock checks identity and integrity, not package safety: Python imports and
+calls still execute trusted code at runtime.
+
+The [FastAPI social-feed example](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-social/fastapi) calls
+FastAPI from Carrot, then uses a generated Python client to call Carrot from an
+actual ASGI endpoint. Run `python3 examples/foreign-social/check_fastapi.py
+--carrot /absolute/path/to/carrot --python /absolute/path/to/python3.12` from the
+repository root to verify both directions, HTTP, Unicode, and input validation.
+
+### Live Python classes
+
+For a statically declared constructor and methods, the generated class owns one
+CPython worker. Each method or property accesses the same object. There are no
+copyable integer handles or implicit transfers to other workers.
+
+```toml
+[foreign.pypi]
+packaging = { version = "25.0", python = "3.12.16", module = "packaging.version" }
+```
+
+```carrot
+use packaging.Version
+
+fn main(): Result<()> {
+    let mut version = Version.open("1!3.12.0rc1+platform".to_string())?
+    println(version.get_public()?) // 1!3.12.0rc1
+    version.close()?
+    Result.Ok(())
+}
+```
+
+A declared `@property name` maps to `get_name()` and an explicitly annotated
+setter to `set_name(value)`. Annotated attributes have getters. A class that
+declares both synchronous context hooks also exposes `enter(...)`; its
+`__enter__` must return the same instance and `close()` invokes `__exit__`
+exactly once. For `open(...)`, `close()` calls the declared zero-argument
+Python `close` method if available. Dropping the owner terminates its worker;
+call `close()` explicitly when Python cleanup needs to run. The default method
+deadline is ten seconds, adjustable with `set_timeout`. A timeout terminates the
+worker and the instance cannot be reused or replayed.
+
+Live objects are distinct from typed record values. Only directly declared,
+annotated synchronous methods and properties are projected; inheritance-only
+methods, object-returning methods, class/static methods, callbacks and async
+methods requiring a persistent event loop are not projected. Python code
+remains trusted; isolation controls Python startup and bridge resources, not
+what installed application code is allowed to do.
+
+## Carrot calls Python (local modules)
 
 Call ordinary Python functions with Carrot types. For a trusted local file
 `text_tools.py`:

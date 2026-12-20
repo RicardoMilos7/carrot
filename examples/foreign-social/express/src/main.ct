@@ -1,0 +1,7 @@
+use express
+
+// Hand the checked entry to a trusted Node/Bun host. Express app and HTTP
+// request/response objects remain in that host instead of crossing the wire.
+fn main() {
+    println(express.npm_entry_path())
+}

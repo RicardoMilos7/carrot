@@ -455,41 +455,54 @@ fn read_value(t: &Type, target: &str, wrap: &str, indent: &str) -> String {
         Some(Container::List) => {
             let elem = &path_args(t)[0];
             let ty = type_text(t);
+            // Recursive container readers emit into the surrounding block. A descendant's
+            // collector and path temporaries must not shadow the ones it is contributing to.
+            let scope = indent.len();
+            let items = format!("__items_{scope}");
+            let index = format!("__index_{scope}");
+            let more = format!("__more_{scope}");
+            let item = format!("__item_{scope}");
             let mut out = try_unit("d.begin_seq()", wrap, indent);
-            out.push_str(&format!("{indent}let mut __items: {ty} = {ty}.new()\n"));
-            out.push_str(&format!("{indent}let mut __index: usize = 0\n"));
+            out.push_str(&format!("{indent}let mut {items}: {ty} = {ty}.new()\n"));
+            out.push_str(&format!("{indent}let mut {index}: usize = 0\n"));
             out.push_str(&format!("{indent}loop {{\n"));
             let inner = format!("{indent}    ");
-            out.push_str(&try_value("d.has_next_seq_element()", "__more", wrap, &inner));
-            out.push_str(&format!("{inner}if !__more {{\n{inner}    break\n{inner}}}\n"));
-            let elem_wrap = format!(".index(__index){wrap}");
-            out.push_str(&read_value(elem, "__item", &elem_wrap, &inner));
-            out.push_str(&format!("{inner}__items.push(__item)\n"));
-            out.push_str(&format!("{inner}__index = __index + 1\n"));
+            out.push_str(&try_value("d.has_next_seq_element()", &more, wrap, &inner));
+            out.push_str(&format!("{inner}if !{more} {{\n{inner}    break\n{inner}}}\n"));
+            let elem_wrap = format!(".index({index}){wrap}");
+            out.push_str(&read_value(elem, &item, &elem_wrap, &inner));
+            out.push_str(&format!("{inner}{items}.push({item})\n"));
+            out.push_str(&format!("{inner}{index} = {index} + 1\n"));
             out.push_str(&format!("{indent}}}\n"));
             out.push_str(&try_unit("d.end_seq()", wrap, indent));
-            out.push_str(&format!("{indent}let {target}: {ty} = __items\n"));
+            out.push_str(&format!("{indent}let {target}: {ty} = {items}\n"));
             out
         }
         Some(Container::Map) => {
             let value_ty = &path_args(t)[1];
             let ty = type_text(t);
+            let scope = indent.len();
+            let items = format!("__items_{scope}");
+            let more = format!("__more_{scope}");
+            let key = format!("__key_{scope}");
+            let key_path = format!("__key_path_{scope}");
+            let item = format!("__item_{scope}");
             let mut out = try_unit("d.begin_map()", wrap, indent);
-            out.push_str(&format!("{indent}let mut __items: {ty} = {ty}.new()\n"));
+            out.push_str(&format!("{indent}let mut {items}: {ty} = {ty}.new()\n"));
             out.push_str(&format!("{indent}loop {{\n"));
             let inner = format!("{indent}    ");
-            out.push_str(&try_value("d.has_next_map_entry()", "__more", wrap, &inner));
-            out.push_str(&format!("{inner}if !__more {{\n{inner}    break\n{inner}}}\n"));
-            out.push_str(&try_value("d.map_key()", "__key", wrap, &inner));
-            // The key's text is needed only on an error path, but a borrow of `__key` in that arm is treated
+            out.push_str(&try_value("d.has_next_map_entry()", &more, wrap, &inner));
+            out.push_str(&format!("{inner}if !{more} {{\n{inner}    break\n{inner}}}\n"));
+            out.push_str(&try_value("d.map_key()", &key, wrap, &inner));
+            // The key's text is needed only on an error path, but the borrow in that arm is treated
             // as live where the key is moved into the map, so the path holds its own copy.
-            out.push_str(&format!("{inner}let __key_path = __key.clone()\n"));
-            let value_wrap = format!(".key(__key_path.as_str()){wrap}");
-            out.push_str(&read_value(value_ty, "__item", &value_wrap, &inner));
-            out.push_str(&format!("{inner}__items.insert(__key, __item)\n"));
+            out.push_str(&format!("{inner}let {key_path} = {key}.clone()\n"));
+            let value_wrap = format!(".key({key_path}.as_str()){wrap}");
+            out.push_str(&read_value(value_ty, &item, &value_wrap, &inner));
+            out.push_str(&format!("{inner}{items}.insert({key}, {item})\n"));
             out.push_str(&format!("{indent}}}\n"));
             out.push_str(&try_unit("d.end_map()", wrap, indent));
-            out.push_str(&format!("{indent}let {target}: {ty} = __items\n"));
+            out.push_str(&format!("{indent}let {target}: {ty} = {items}\n"));
             out
         }
         Some(Container::Option) => {

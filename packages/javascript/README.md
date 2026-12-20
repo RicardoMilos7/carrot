@@ -168,6 +168,84 @@ UTF-8/NUL and binary bytes, timeout of running code and open handles, and
 native ownership across repeated calls. It does not substitute for running on
 macOS/Windows or with worker threads.
 
+## npm dependencies (#1973)
+
+```toml
+[foreign.npm]
+text_utils = { package = "your-package", version = "1.2.3" }
+```
+
+Run `carrot fetch`, commit `carrot.foreign.lock`, and import `text_utils`
+from Carrot. Prepare a browser project with
+`carrot fetch --target wasm32-browser` and build that target. The LSP reads
+prepared bindings without contacting the registry or running JavaScript.
+Binding docs and definition links point to the original TypeScript declarations.
+If a package has no bundled declarations, Carrot can pin a matching-major
+`@types/...` package when one is available. You can override with an exact
+`types = "package@version"`, disable discovery with `types = false`, or
+select an exact `export = "./subpath"`. Node.js 20+ is required for static npm
+preparation (`CARROT_NPM_NODE` overrides the executable).
+
+Generated calls cover simple exported functions and constants, primitives,
+labelled records, arrays, optional/null values, byte buffers, and promise
+results. Calls use finite JavaScript numbers, not exact 64-bit integer
+transport; use a string or byte buffer to preserve larger integers. Missing
+and null values both become Carrot None. Native calls are checked named JSON
+operations in a separate Node process; use a host adapter for a persistent process, callbacks, classes,
+and signatures that cannot be represented without semantic guessing. A
+non-browser alias provides `npm_entry_path()` to an explicit trusted host
+adapter, such as the
+[Express social feed](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-social/express).
+The entry is a local cache path, not a redistributable runtime path.
+
+Browser calls return a typed `NpmPending<T>`; poll without blocking, or detach
+a browser ticket to carry it across Wasm entries and use
+`poll_npm_ticket<T>(ticket)`. Browser targets support freestanding ESM modules
+with literal relative imports. CommonJS, bare imports, Node builtins, dynamic
+imports, and `wasm32-wasi` are not silently treated as browser-compatible.
+Ship the generated `carrot-npm-*` web bundle alongside the `.wasm` and `.mjs`.
+Importing an npm package into your app executes that package, so use packages
+you trust; fetching, checking, and indexing do not execute package code.
+
+Run resolver and transport checks with `node --test packages/javascript/npm/test.mjs`.
+
+
+For Express 5, `[foreign.npm]` additionally provides a curated
+`express.application()` builder. `app.get("/posts")` returns a typed route ID;
+`app.listen(0)` owns an ephemeral loopback listener. Its `Server.handle_next`
+runs a normal Carrot callback against a persistent, caller-owned model.
+The callback never travels to JavaScript. For advanced dispatch, use
+`Server.next` and `Server.reply` with the specific `Request` ticket; the
+same ticket cannot be answered twice or from a different server. This is
+not an automatic bridge for arbitrary JS object graphs or callback APIs.
+See the [real native Express app in both directions](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-social/express).
+
+Distinct TypeScript overloads get names such as `format_number` and
+`format_string`, with their original documentation and source positions.
+A generic function with one type parameter limited to a closed union of
+primitives can get these same specializations. Indistinguishable
+signatures and unconstrained/conditional generics require an adapter.
+
+### Live browser objects
+
+On `wasm32-browser`, a representable exported ESM class gets a typed
+constructor and instance methods. The underlying JavaScript object stays in
+the Wasm instance's host table. `Counter.new(value)` yields a pending typed
+constructor; after completion, poll it to get the opaque `Counter`.
+`Counter.dispose()` revokes the capability, and an owned value releases it
+on drop. If an owned object needs to span Wasm entries, detach it into a
+`CounterHandle`, then attach or dispose it explicitly. An abandoned detached
+handle stays alive until its Wasm instance closes. Dropping an unclaimed
+constructor result removes its reserved entry.
+
+Public non-static methods use the same checked data arguments and results
+as function bindings, including promises. A live object accepts one active
+method at a time. Operations already started in JavaScript may have side
+effects even after disposal; release does not invoke a package-specific close
+method. Cross-instance and stale tokens are rejected. The generated bridge
+requires a browser secure context and does not expose arbitrary properties,
+inheritance, class-returning methods, or JS callback values.
+
 ## Call JavaScript from browser WebAssembly
 
 On `wasm32-browser`, use `request_browser_bytes` or `request_browser_text`

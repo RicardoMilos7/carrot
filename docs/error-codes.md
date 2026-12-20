@@ -2571,3 +2571,25 @@ fn main() {
 
 **How to fix:** have the JavaScript host pass bytes, settings, or an
 asynchronous timer result through the browser bridge.
+
+## E0316: foreign dependency cannot be prepared
+
+The target does not have the requested foreign runtime, or a foreign registry dependency cannot be
+resolved, verified, or bound. The diagnostic names the manifest declaration. A rejected download
+does not replace its lockfile pin (FD1–FD6).
+
+<!-- error-example: E0316 target=app mode=wasm-wasi -->
+```carrot
+// --- app/carrot.toml ---
+[package]
+name = "app"
+[foreign.npm]
+example = "1"
+
+// --- app/src/main.ct ---
+fn main() {} //~ E0316
+```
+<!-- /error-example -->
+
+**How to fix:** use a supported host target, or repair the declaration and run `carrot fetch` to prepare
+its verified bindings. With `--offline`, use the cache populated by an earlier fetch of the same pins.

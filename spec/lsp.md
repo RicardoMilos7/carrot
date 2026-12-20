@@ -109,10 +109,22 @@ compiler error (issue #1087): `csv_has_no_false_e0003_on_result_variants`,
 | `features` | `[]` | package features to enable when loading packages (`--features`, `spec/packages.md` PKG29) |
 | `noDefaultFeatures` | `false` | disable the entry package's `default` feature (`--no-default-features`, PKG29) |
 | `allFeatures` | `false` | enable every declared feature and optional dependency (`--all-features`, PKG29) |
+| `target` | `""` | target analyzed by this server process; empty means the host, or choose a supported target such as `wasm32-browser` |
 
 A change republishes the diagnostics and asks the client to refresh its inlay hints and lenses when it supports that.
 Changing `features`, `noDefaultFeatures`, or `allFeatures` reloads the open packages so optional dependencies and the
 generated `features` module reflect the new selection; standalone files outside any package ignore feature settings.
+Changing `target` likewise reloads live packages. Generated foreign dependency modules offer completion, hover,
+signature help, and navigation from the same verified snapshot the compiler reads. Definition can include an upstream
+declaration when a generated binding carries a verified source map. The server never resolves or installs foreign
+packages or runs generators. For a new dependency, `carrot add --foreign npm escape --package escape-string-regexp
+--version 5.0.0` updates the manifest and prepares its bindings together. For an existing manifest, refresh the local
+bindings with `carrot fetch` (using the same `--target`, if set). Native Rust bindings can require a trusted
+`carrot build` rather than a fetch. Manifest, lockfile, and binding-index changes refresh the open packages.
+Clients that miss watch events (for example by excluding `target/`) catch up on later editor requests using bounded
+file-metadata probes; the server still checks the snapshot and file digests before attachment. Generated sources are
+read-only: completion edits, formatting, rename, and refactoring cannot change verified files. Hover and navigation
+remain available, including upstream definitions of generated handle types and methods when mapped.
 Tests: `lints_are_published_unless_turned_off`, `configuration_is_pulled_when_the_client_only_says_it_changed`,
 `inlay_hints_for_types_and_parameter_names_can_be_turned_off`, `the_ownership_lens_shows_moves_and_drops_and_a_hover_lists_them`,
 `lenses_run_and_debug_tests_and_main_with_exact_command_lines`,
@@ -701,7 +713,9 @@ after `didRenameFiles`).
 **LS23. Resolving lazily** (issue #1045). Completion and code actions advertise `resolveProvider`. A client that
 lists `documentation` in `completionItem.resolveSupport.properties` gets completion items without their documentation
 (the doc comments of the package, the standard library, and the official packages), and `completionItem/resolve` of an
-item of the latest completion adds it; an item the server does not know, or that has it, comes back unchanged. A client
+item from a recent completion adds it. A response id and label select the original doc, so unrelated completions that
+share a label do not overwrite each other. Items from a reloaded package or an evicted response come back unchanged,
+as do items the server does not know or that already have documentation. A client
 that lists `edit` in `codeAction.resolveSupport.properties` gets the refactoring actions of LS18 without their edit but
 with `data`, and `codeAction/resolve` computes the edit (the engine runs when the user chooses, not on every cursor
 move). The quick fixes of diagnostics keep their edit: they cost nothing to compute. A client with no resolve support

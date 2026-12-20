@@ -1,0 +1,73 @@
+---
+title: Use npm, PyPI, Rust, and Maven packages
+description: Declare a foreign package, import its generated types, and reproduce the build offline.
+---
+
+Add an existing library to `carrot.toml`, run `carrot fetch`, and import it by the name you chose. You don't need a separate bindgen command for registry packages. Carrot generates a module for the part of the library it can map safely. Your editor uses that module for completion, hover, signatures, and navigating to available upstream declarations.
+
+If you're calling a local library instead, start with [language interop](/guide/language-interop/). For a C header or library, see [C interop](/guide/c-bridge/).
+
+## First import: a typed npm function
+
+Add this to a native Carrot package's manifest. `escape_js` is the import name in Carrot; `escape-string-regexp` is the published name on npm:
+
+```toml
+[foreign.npm]
+escape_js = { package = "escape-string-regexp", version = "5.0.0" }
+```
+
+With Node available, run `carrot fetch` from the directory containing `carrot.toml`. Then use the generated function in `src/main.ct`:
+
+```carrot fragment
+use escape_js
+
+fn main() {
+    let literal = escape_js.escapeStringRegexp("café.+".to_string()).unwrap()
+    assert_eq(literal, "café\\.\\+".to_string())
+}
+```
+
+Run it with `carrot run --locked --offline`. If the key and published package name match, the short form works too: for example, `express = "5.1.0"` beneath `[foreign.npm]`. Keep an explicit alias for names that aren't Carrot identifiers, including scoped npm names and Maven coordinates. Add a `types = "@types/express@5.0.6"` override when you need an exact declaration release. Otherwise Carrot can select matching-major DefinitelyTyped declarations when the npm package has none of its own.
+
+**Choose the right JavaScript target.** Node and Bun can host native npm calls. A web app selects `wasm32-browser` in the CLI and the editor; it needs browser-compatible modules, not a Node HTTP server. The browser bridge checks values and uses per-instance handles for supported classes. Dispose of live objects when finished. Browser promises complete cooperatively. See [the Express example](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-social/express) for the native path in both directions. WASI cannot host any of these registry bridges.
+
+## One manifest model, four runtimes
+
+| Registry table | Toolchain and useful starting point |
+| --- | --- |
+| `[foreign.npm]` | Node prepares declarations. Native code calls Node or Bun; browser builds use the JavaScript loader. See [JavaScript interop](https://github.com/RicardoMilos7/carrot/tree/main/packages/javascript). |
+| `[foreign.pypi]` | Pin a CPython version and choose the import module when it differs from the distribution. Carrot stages verified wheels privately; it doesn't install into system Python. Try [a real Python version object](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-social/packaging). |
+| `[foreign.crates]` | Pin `[rust] toolchain`. A native build compiles a Rust shim for selected features; there's no Rust shim for browser or WASI. See [the Rust walkthrough](/guide/rust-interop/). |
+| `[foreign.maven]` | Supply Maven coordinates and select classes on an installed JDK. Verified Kotlin 2.2.21 tooling can retain Kotlin parameter names and nullability. See [the Ktor project](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-social/ktor). |
+
+In the PyPI example, the distribution is named `packaging`; the public `Version` class lives in `packaging.version`:
+
+```toml
+[foreign.pypi]
+packaging = { version = "25.0", python = "3.12.16", module = "packaging.version" }
+```
+
+Set `CARROT_PYTHON` to the absolute path to the matching interpreter. `Version.open(...)` returns a live value tied to its Python session. Read the typed properties and call `close()` when you're done. By-value records and lists are copied; a live handle isn't a serializable record.
+
+Rust registry bindings use statically known concrete types. The [Axum example](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-social/axum) calls a registry crate directly and uses a small Rust shim for the async HTTP framework. For JVM bindings, the [Ktor manifest](https://github.com/RicardoMilos7/carrot/blob/main/examples/foreign-social/ktor/carrot.toml) shows exact Maven coordinates, selected classes, and reviewed pins where strong checksums aren't published. Set `CARROT_JAVA_HOME` to the JDK root. Selected live JVM objects belong to an explicit session; supported Kotlin data classes and selected Java beans can instead cross by value.
+
+## Fetch, commit, and replay
+
+1. **Prepare the selected target.** Run `carrot fetch` for the host, or `carrot fetch --target wasm32-browser` for browser npm. At a workspace root, fetch prepares all members together. In a member directory it normally prepares just that member; use `--workspace` to include the others.
+2. **Commit both lockfiles.** `carrot.lock` pins Carrot packages, including the bridge packages. `carrot.foreign.lock` pins each target's external graph, artifact hashes, and dependency edges. Commit both, not the generated files under `target/carrot/foreign/`. Each target needs its own foreign pins.
+3. **Prime the cache, then run offline.** On a new machine with network access, use `carrot fetch --locked` from the checked-out project to download the pinned inputs. Then use `carrot build --locked --offline`. A locked offline build can't download a missing artifact. Use `--emit-deps build-inputs.txt` if another build tool needs the verified files and locks.
+4. **Review changes to the manifest.** To update, change the requirement or options and fetch without `--locked`, then review the lock diff. For a CLI edit, `carrot add express --foreign npm --version 5.1.0` and `carrot remove express --foreign npm` preserve unrelated manifest content. Failed validation doesn't publish the proposed edits.
+
+If you distribute a Carrot library through Git or as an official package, prepare and commit pins for every target you support in the library checkout. Consumers can populate the cache; their builds don't modify that immutable checkout to add missing pins.
+
+## Troubleshoot without guessing
+
+| What you see | First thing to check |
+| --- | --- |
+| An import is missing in the editor | Run `carrot fetch` for the project's selected target. The editor uses verified local data; it neither downloads dependencies nor starts a host runtime. Rust may need an initial trusted build to generate its shim and bindings first. |
+| A function or class is absent | Read the generator's skip note. Dynamic properties, some overloads, and callbacks or object graphs that don't fit a supported bridge won't acquire guessed types. Use the runtime package or write a small explicit adapter. |
+| `E0316` points into `carrot.toml` | Read the alias and cause in the diagnostic. Common causes are an unsupported target, stale or absent pins, an unavailable runtime, and an incompatible or damaged archive. Don't remove checksum checks to get past it. |
+| The code checks but doesn't run | Verify the actual runtime path and version. Static generation doesn't test the library's behavior or install a runtime. |
+| Linux works but another platform doesn't | Fetch and test for the actual target; don't copy a Linux native cache to Windows or macOS and call it a port. Use the [release checklist](https://github.com/RicardoMilos7/carrot/blob/main/docs/foreign-dependency-release-checks.md) to separate unit tests, real runtime runs, and platform CI. |
+
+Fetching verifies artifacts and reads declarations without running npm lifecycle scripts, Python build backends, or Maven plugins. Running the library gives it the permissions of its host. A trusted Rust build can run the pinned crate's build scripts or procedural macros. Checksums make the build reproducible; they don't make untrusted code safe.

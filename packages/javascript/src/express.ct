@@ -1,0 +1,490 @@
+/// Out-of-process Express 5 applications, with callbacks and state kept in Carrot.
+use std.fs
+use std.io.IoErrorKind
+use std.path.Path
+use std.time.{Duration, Instant}
+
+use json
+use subprocess.{Child, Command, PipeReader, PipeWriter, Stdio}
+use tempfile.TempDir
+
+priv const FRAME_LIMIT: usize = 524288
+priv const CONTROL_LIMIT: usize = 192
+priv const BODY_LIMIT: usize = 65536
+
+error enum ExpressError {
+    Configuration "Express and its Node or Bun executable must use absolute paths",
+    Route "invalid, duplicate, or excessive Express routes",
+    Protocol "the private Express bridge did not return valid protocol data",
+    Start "Express could not start a local listener",
+    Closed "the Express server is closed",
+    InFlight "complete this request before reading the next Express request",
+    Stale "the Express response ticket is stale or belongs to another server",
+    Response "invalid or oversized Express response",
+}
+
+enum Method : Copy, Clone, Eq {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+}
+
+Method {
+    priv fn route_name(self): str {
+        match self {
+            Method.Get => "get",
+            Method.Post => "post",
+            Method.Put => "put",
+            Method.Patch => "patch",
+            Method.Delete => "delete",
+        }
+    }
+}
+
+priv struct Route : Serialize {
+    id: u16,
+    method: String,
+    path: String,
+}
+
+priv struct Config : Serialize {
+    version: u8,
+    port: u16,
+    routes: List<Route>,
+}
+
+/// One path or query value. Repeated query names arrive in request order.
+struct NameValue : Deserialize {
+    name: String,
+    value: String,
+}
+
+/// A borrowed view of the local callback's request data, not a Node object.
+/// A request value also carries one private, server-scoped response ticket.
+struct Request : Deserialize {
+    priv session: String,
+    priv id: u32,
+    route: u16,
+    method: String,
+    path: String,
+    params: List<NameValue>,
+    query: List<NameValue>,
+    body: String,
+    content_type: String,
+}
+
+Request {
+    fn decode_json<T: Deserialize>(&self): Result<T> {
+        Result.Ok(json.from_str<T>(self.body.as_str())?)
+    }
+
+    fn param(&self, name: str): Option<str> {
+        for entry in self.params.iter() {
+            if entry.name.as_str() == name {
+                return Option.Some(entry.value.as_str())
+            }
+        }
+        Option.None
+    }
+}
+
+struct Response {
+    priv status: u16,
+    priv kind: String,
+    priv body: String,
+}
+
+Response {
+    fn text(status: u16, body: str): Response {
+        Response { status, kind: "text".to_string(), body: body.to_string() }
+    }
+
+    fn json<T: Serialize>(status: u16, value: &T): Result<Response> {
+        Result.Ok(Response { status, kind: "json".to_string(), body: json.to_string(value)? })
+    }
+}
+
+priv fn route_char(byte: u8): bool {
+    (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95
+}
+
+priv fn route_path(path: str): bool {
+    if path == "/" {
+        return true
+    }
+    if path.len() < 2 || path.len() > 256 || !path.starts_with("/") {
+        return false
+    }
+    let rest = path[1..path.len()]
+    let mut names = List<String>.new()
+    for part in rest.split("/") {
+        if part.len() == 0 || part == "." || part == ".." {
+            return false
+        }
+        let bytes = part.as_bytes()
+        let parameter = bytes[0] == 58
+        let first: usize = if parameter { 1 } else { 0 }
+        if parameter {
+            if bytes.len() < 2 || !route_char(bytes[1]) {
+                return false
+            }
+            for prior in names.iter() {
+                if prior.as_str() == part {
+                    return false
+                }
+            }
+            names.push(part.to_string())
+        }
+        for i in first..bytes.len() {
+            let byte = bytes[i]
+            if !(route_char(byte) || (byte >= 48 && byte <= 57) || (!parameter && (byte == 45 || byte == 46))) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// A local route builder. Each listener owns exactly one live Express application.
+struct Application {
+    priv executable: String,
+    priv entry: String,
+    priv routes: List<Route>,
+}
+
+Application {
+    /// Normally constructed by the verified npm binding's application() function.
+    fn new(executable: str, entry: str): Result<Application, ExpressError> {
+        if !Path.new(executable).is_absolute() || !Path.new(entry).is_absolute() {
+            return Result.Err(ExpressError.Configuration)
+        }
+        Result.Ok(Application { executable: executable.to_string(), entry: entry.to_string(), routes: List.new() })
+    }
+
+    /// Register a literal path or a path with named segments, such as /posts/:id.
+    /// The returned identifier is delivered to the callback on this route.
+    fn route(&mut self, method: Method, path: str): Result<u16, ExpressError> {
+        if self.routes.len() >= 128 || !route_path(path) {
+            return Result.Err(ExpressError.Route)
+        }
+        let name = method.route_name()
+        for route in self.routes.iter() {
+            if route.method.as_str() == name && route.path.as_str().as_bytes().eq_ignore_ascii_case(path.as_bytes()) {
+                return Result.Err(ExpressError.Route)
+            }
+        }
+        let id = (self.routes.len() + 1) as u16
+        self.routes.push(Route { id, method: name.to_string(), path: path.to_string() })
+        Result.Ok(id)
+    }
+
+    fn get(&mut self, path: str): Result<u16, ExpressError> {
+        self.route(Method.Get, path)
+    }
+
+    fn post(&mut self, path: str): Result<u16, ExpressError> {
+        self.route(Method.Post, path)
+    }
+
+    /// Start the child and bind only to IPv4 loopback. Port zero requests a free port.
+    /// This consumes the builder; the child and its listener are owned by the Server.
+    fn listen(self, port: u16): Result<Server> {
+        if self.routes.len() == 0 {
+            return Result.Err(ExpressError.Route)
+        }
+        let work = TempDir.new()?
+        let host_path = "{work.path()}/express-host.mjs"
+        let config_path = "{work.path()}/express-config.json"
+        let config = Config { version: 1, port, routes: self.routes }
+        let encoded = json.to_string(&config)?
+        fs.write(config_path.as_str(), encoded.as_str().as_bytes())?
+        fs.write(host_path.as_str(), embed("express-host.mjs"))?
+        let mut command = Command.new(self.executable.as_str())
+        command.arg(host_path.as_str())
+        command.arg(self.entry.as_str())
+        command.arg(config_path.as_str())
+        command.env_remove("NODE_OPTIONS")
+        command.env_remove("NODE_PATH")
+        command.env_remove("NODE_V8_COVERAGE")
+        command.stdin(Stdio.Pipe)
+        command.stdout(Stdio.Pipe)
+        let mut child = command.spawn()?
+        let input = child.stdin().ok_or(ExpressError.Start)?
+        let output = child.stdout().ok_or(ExpressError.Start)?
+        let mut server = Server {
+            child,
+            input: Option.Some(input),
+            output,
+            work,
+            buffer: List.new(),
+            session: String.new(),
+            active: Option.None,
+            offered: Option.None,
+            pull_pending: false,
+            last_id: 0,
+            port: 0,
+        }
+        let ready = server.read_frame(Duration.from_secs(10))?.ok_or(ExpressError.Start)?
+        if ready.version != 1
+            || ready.event.as_str() != "ready"
+            || ready.port == 0
+            || ready.session.len() != 36
+            || ready.request.is_some() {
+            return Result.Err(ExpressError.Protocol)
+        }
+        server.port = ready.port
+        server.session = ready.session
+        Result.Ok(server)
+    }
+}
+
+priv struct Frame : Deserialize {
+    version: u8,
+    event: String,
+    session: String,
+    id: u32,
+    port: u16,
+    request: Option<Request>,
+}
+
+priv struct Reply : Serialize {
+    version: u8,
+    session: String,
+    id: u32,
+    status: u16,
+    kind: String,
+    body: String,
+}
+
+priv struct Control : Serialize {
+    version: u8,
+    session: String,
+    op: String,
+    id: u32,
+    bytes: usize,
+}
+
+/// Owns the child, pipes, private config, and at most one dispatched request.
+/// Drop terminates the child group/job; close gives it a bounded graceful stop.
+struct Server {
+    priv child: Child,
+    priv input: Option<PipeWriter>,
+    priv output: PipeReader,
+    priv work: TempDir,
+    priv buffer: List<u8>,
+    priv session: String,
+    priv active: Option<u32>,
+    priv offered: Option<Request>,
+    priv pull_pending: bool,
+    priv last_id: u32,
+    priv port: u16,
+}
+
+Server {
+    fn port(&self): u16 {
+        self.port
+    }
+
+    /// Obtain one request, or None when the deadline elapsed.
+    /// Request snapshots are bounded and strictly UTF-8. Reply before reading again.
+    fn next(&mut self, timeout: Duration): Result<Option<Request>> {
+        if self.input.is_none() {
+            return Result.Err(ExpressError.Closed)
+        }
+        if self.active.is_some() {
+            return Result.Err(ExpressError.InFlight)
+        }
+        let result = self.claim_next(timeout)
+        if result.is_err() {
+            let _ = self.close()
+        }
+        result
+    }
+
+    priv fn claim_next(&mut self, timeout: Duration): Result<Option<Request>> {
+        let start = Instant.now()
+        loop {
+            let elapsed = start.elapsed().as_nanos()
+            if elapsed >= timeout.as_nanos() {
+                return Result.Ok(Option.None)
+            }
+            if self.offered.is_none() && !self.pull_pending {
+                self.write_control("pull", 0, 0)?
+                self.pull_pending = true
+            }
+            let remaining = Duration.from_nanos(timeout.as_nanos() - elapsed)
+            let frame = match self.read_frame(remaining)? {
+                Option.Some(value) => value,
+                Option.None => return Result.Ok(Option.None),
+            }
+            if frame.version != 1 || frame.port != 0 || frame.session.as_str() != self.session.as_str() {
+                return Result.Err(ExpressError.Protocol)
+            }
+            if let Option.Some(offered) = self.offered.take() {
+                if frame.id != offered.id || frame.request.is_some() {
+                    return Result.Err(ExpressError.Protocol)
+                }
+                if frame.event.as_str() == "granted" {
+                    self.active = Option.Some(offered.id)
+                    return Result.Ok(Option.Some(offered))
+                }
+                if frame.event.as_str() != "expired" {
+                    return Result.Err(ExpressError.Protocol)
+                }
+                continue
+            }
+            if !self.pull_pending || frame.id <= self.last_id {
+                return Result.Err(ExpressError.Protocol)
+            }
+            self.pull_pending = false
+            self.last_id = frame.id
+            if frame.event.as_str() == "expired" && frame.request.is_none() {
+                continue
+            }
+            if frame.event.as_str() != "offer" {
+                return Result.Err(ExpressError.Protocol)
+            }
+            let request = frame.request.ok_or(ExpressError.Protocol)?
+            if request.session.as_str() != self.session.as_str() || request.id != frame.id || request.route == 0 {
+                return Result.Err(ExpressError.Protocol)
+            }
+            self.write_control("claim", request.id, 0)?
+            self.offered = Option.Some(request)
+        }
+    }
+
+    priv fn write_control(&mut self, operation: str, id: u32, bytes: usize): Result<()> {
+        let control = Control { version: 1, session: self.session.clone(), op: operation.to_string(), id, bytes }
+        let mut text = json.to_string(&control)?
+        text.push('\n')
+        // One pull/claim may be outstanding. A reply is followed by at most
+        // one pull before waiting for a frame. Even both controls together
+        // fit in the minimum supported pipe capacity; payloads are not piped.
+        if text.len() > CONTROL_LIMIT {
+            return Result.Err(ExpressError.Protocol)
+        }
+        let mut writer = self.input.take().ok_or(ExpressError.Closed)?
+        let written = writer.write(text.as_str().as_bytes())
+        self.input = Option.Some(writer)
+        if let Result.Err(err) = written {
+            return Result.Err(err)
+        }
+        Result.Ok(())
+    }
+
+    /// Completes the single active request. Its ticket cannot be replied to twice.
+    /// A disconnected client or expired request does not complete another ticket.
+    fn reply(&mut self, request: &Request, response: Response): Result<()> {
+        if self.input.is_none() {
+            return Result.Err(ExpressError.Closed)
+        }
+        if self.active != Option.Some(request.id) || request.session.as_str() != self.session.as_str() {
+            return Result.Err(ExpressError.Stale)
+        }
+        let valid = response.status >= 200 && response.status <= 599 && response.body.len() <= BODY_LIMIT
+        let outgoing = if valid { response } else { Response.text(500, "Invalid application response") }
+        let message = Reply {
+            version: 1,
+            session: request.session.clone(),
+            id: request.id,
+            status: outgoing.status,
+            kind: outgoing.kind,
+            body: outgoing.body,
+        }
+        let text = json.to_string(&message)?
+        if text.len() > FRAME_LIMIT {
+            let _ = self.close()
+            return Result.Err(ExpressError.Response)
+        }
+        let path = "{self.work.path()}/reply-{request.id}.json"
+        fs.write(path.as_str(), text.as_str().as_bytes())?
+        if let Result.Err(err) = self.write_control("reply", request.id, text.len()) {
+            let _ = self.close()
+            return Result.Err(err)
+        }
+        self.active = Option.None
+        if !valid {
+            return Result.Err(ExpressError.Response)
+        }
+        Result.Ok(())
+    }
+
+    /// Dispatch one request to a normal Carrot callback. The callback and its
+    /// model never enter Node. Errors become a 500 with no application details.
+    fn handle_next<M>(
+        &mut self,
+        model: &mut M,
+        handler: Fn(&mut M, &Request): Result<Response>,
+        timeout: Duration,
+    ): Result<bool> {
+        match self.next(timeout)? {
+            Option.Some(request) => {
+                let response = match handler(&mut *model, &request) {
+                    Result.Ok(value) => value,
+                    Result.Err(_) => Response.text(500, "Application handler failed"),
+                }
+                self.reply(&request, response)?
+                Result.Ok(true)
+            }
+            Option.None => Result.Ok(false),
+        }
+    }
+
+    /// Send EOF and wait at most two seconds, then terminate the child group/job.
+    fn close(&mut self): Result<()> {
+        let _ = self.input.take()
+        self.active = Option.None
+        let _ = self.offered.take()
+        self.pull_pending = false
+        let result = self.child.wait_timeout(Duration.from_secs(2))?
+        if !result.success() {
+            return Result.Err(ExpressError.Closed)
+        }
+        Result.Ok(())
+    }
+
+    priv fn read_frame(&mut self, timeout: Duration): Result<Option<Frame>> {
+        let start = Instant.now()
+        let mut scanned: usize = 0
+        loop {
+            while scanned < self.buffer.len() {
+                if self.buffer[scanned] == 10 {
+                    let mut line = List<u8>.with_capacity(scanned)
+                    for index in 0..scanned {
+                        line.push(self.buffer[index])
+                    }
+                    let _ = self.buffer.drain(0..(scanned + 1))
+                    let text = match String.from_utf8(line) {
+                        Result.Ok(value) => value,
+                        Result.Err(_) => return Result.Err(ExpressError.Protocol),
+                    }
+                    let frame = json.from_str<Frame>(text.as_str())?
+                    return Result.Ok(Option.Some(frame))
+                }
+                scanned += 1
+            }
+            if self.buffer.len() >= FRAME_LIMIT {
+                return Result.Err(ExpressError.Protocol)
+            }
+            let elapsed = start.elapsed().as_nanos()
+            if elapsed >= timeout.as_nanos() {
+                return Result.Ok(Option.None)
+            }
+            let remaining = Duration.from_nanos(timeout.as_nanos() - elapsed)
+            let space = FRAME_LIMIT - self.buffer.len()
+            let capacity = if space < 8192 { space } else { 8192 }
+            match self.output.read(&mut self.buffer, capacity, remaining) {
+                Result.Ok(0) => return Result.Err(ExpressError.Closed),
+                Result.Ok(_) => {}
+                Result.Err(err) => {
+                    if err.kind() == IoErrorKind.TimedOut {
+                        return Result.Ok(Option.None)
+                    }
+                    return Result.Err(err)
+                }
+            }
+        }
+    }
+}

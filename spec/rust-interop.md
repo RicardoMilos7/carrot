@@ -208,3 +208,122 @@ async functions, borrowed return values other than a primitive from a method, Ru
 crates through `[rust.crates]` rather than their own `Cargo.toml`, and a second Rust version in one program are
 skipped or refused today. The macOS and Windows paths of the build step (the system libraries, `crt-static`) follow the
 Linux design and have not been run.
+
+## RI11. Published crates
+
+Use `[foreign.crates]` for crates.io packages. This is separate from the
+existing path-based `[rust.crates]` table:
+
+```toml
+[rust]
+toolchain = "1.100.0"
+
+[foreign.crates]
+cpu_count = { package = "num_cpus", version = "=1.17.0" }
+```
+
+The left side is the module name in Carrot. `package` defaults to that
+name; an inline table also supports `features = ["..."]` and
+`default-features = false`. Use a quoted Cargo version requirement, or the
+same requirement as `version` in the inline table. A credential-free sparse
+HTTPS index can be selected with `registry`; an absolute `file://` index is
+available for offline fixtures. One declaration resolves one registry;
+dependencies on another registry are refused.
+
+`carrot fetch` reads sparse metadata and verifies the selected `.crate`
+archives without executing code. The graph records versions, URLs, SHA-256
+digests, and dependency edges in `carrot.foreign.lock`. Commit it; use
+`--locked` in CI. `--offline` uses the project's verified archive cache
+and does not contact the network. The resolver ignores development
+dependencies, respects the toolchain minimum, and only reuses a yanked
+release if it was already pinned with the same digest. It includes portable
+normal and build dependency edges from the index, including target-specific
+ones; Cargo then builds just the dependencies needed by the host target.
+Incompatible version lines can coexist in the verified graph.
+
+A trusted native build uses the pinned Rust toolchain, generates the same
+C-ABI shim as RI3–RI6, and links it from a Cargo directory source containing
+only verified archives. The subprocess runs offline. Like the path
+workflow, native Cargo build scripts and procedural macros may execute:
+only use crates you trust, and grant the entry package's `[build] allow`
+before a transitive Carrot dependency can compile its Rust crates. Fetching,
+checking, and language-server requests do not execute Cargo build scripts.
+On a cold cache, run one trusted build to generate the Rust bindings; the
+language server uses those cached signatures and public rustdoc comments
+thereafter. Install Cargo/Rust and curl before starting; the compiler does
+not install tools.
+
+```carrot
+use cpu_count.num_cpus_get
+
+fn main() {
+    println("Logical CPUs: {}", unsafe { num_cpus_get() })
+}
+```
+
+This projects C-compatible APIs, not every Rust signature. Unrepresentable
+items are noted in the binding and not called through unchecked casts.
+The `examples/foreign-social/axum` example combines a direct crates.io
+binding with a checked-in, typed native facade for Axum's generic and
+asynchronous server API.
+
+## Rust registry dependencies
+
+Use `[foreign.crates]` for crates.io or an explicitly configured compatible registry. It retains the required `[rust] toolchain` pin and the native trust rule; see [Foreign registry dependencies](foreign-dependencies.md) (FD1–FD6). `[rust.crates]` remains the path-only form.
+
+## RI12. Concrete generics and explicit async bindings
+
+A published crate can opt into a finite set of additional Rust bindings:
+
+```toml
+[foreign.crates]
+example = { version = "=1.2.3", instantiate = ["sum_i32 = math::sum::<i32>", "type IntBox = Boxed::<i32> { new, get }"], async = ["lookup = query::lookup", "next_count = next::<u32>"] }
+```
+
+With `instantiate`, a free function's type and integer const arguments appear
+in Rust declaration order. The generator substitutes types into the ABI
+signature; the pinned Rust compiler checks the actual call, including trait
+bounds. A `type` request creates an opaque, owned handle for a concrete generic
+struct or enum, with its normal `_free` function and only the explicitly
+listed public inherent methods. Type arguments are names of primitives,
+`String`, `()`, or public concrete types in that crate. Nested type expressions,
+trait inference, arbitrary const expressions, borrowed type handles, and
+const-generic type handles are not interpreted as Rust source.
+
+The async option binds public free `async fn` functions with owned, ABI-compatible
+arguments and results. The future must be `Send + 'static`, which Rust checks
+at compile time. The caller owns an opaque future handle:
+
+- `_start(...)` constructs the future without polling it. It returns null on
+  conversion failure or a caught unwind. Owned handle arguments transfer to
+  the Rust call; do not reuse them or free them on the Carrot side.
+- `_is_ready(handle)` reports whether a first poll or wake notification allows
+  another poll. It does not mean the result is complete.
+- `_poll(handle, result, ...)` polls at most once without waiting. Return
+  `0` for pending, `1` for ready, `2` for `Option.None`, `-1` for a Rust
+  unwind, `-2` for a null argument or a consumed future, or `-3` for Rust
+  `Result.Err`. Result storage is written only on success. A `Result` binding
+  accepts an optional error-string output pointer; free a returned string
+  with the generated crate string-free function.
+- `_free(handle)` consumes the handle, including after completion. For a
+  pending task this drops the future, not any detached tasks it spawned.
+  It returns `1` on success, `-1` on a caught destructor unwind, or `-2` for
+  null.
+
+Serialize operations on each handle and do not access it after `_free`. The
+bridge does not create a runtime, spawn a thread, or wait on a reactor. The
+default `async-runtime = "caller"` works with futures that can be manually
+polled without an executor-specific context. Rust panics built with
+`panic = "abort"` cannot be caught. All generated FFI calls remain `unsafe`
+in Carrot.
+
+Set `async-runtime = "tokio"` to capture a compatible, active Tokio runtime
+at `_start` and re-enter its context around each poll and destructor. The
+dependency graph must already pin exactly one Tokio version with its
+`rt` feature enabled. The shim uses only that verified version and does not
+activate optional Tokio transports or resolve a separate runtime. Call
+`_start` from inside the matching application-owned Rust runtime, usually
+inside a typed facade. It returns null without one. Keep the owner running
+and drive its timers and I/O until all handles are released; a captured
+Tokio handle does not keep its runtime alive and these bindings never wait
+for it.

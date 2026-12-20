@@ -1,0 +1,22 @@
+//@ run
+
+use json
+
+struct NestedMapLists : Serialize, Deserialize {
+    groups: Map<String, List<Option<i64>>>,
+}
+
+fn main(): Result<()> {
+    let source = "{{\"groups\":{{\"x\":[9007199254740993,null,45]}}}}"
+    let record = json.from_str<NestedMapLists>(source)?
+    let name = String.from("x")
+    let values = record.groups.get(&name).unwrap()
+    let exact: Option<i64> = Option.Some(9007199254740993)
+    let small: Option<i64> = Option.Some(45)
+    assert(values[0] == exact)
+    assert(values[1].is_none())
+    assert(values[2] == small)
+    let roundtrip = json.to_string(&record)?
+    assert(roundtrip == source)
+    Result.Ok(())
+}

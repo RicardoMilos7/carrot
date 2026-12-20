@@ -40,7 +40,7 @@ The full matrix, with the test behind each row, is in
 
 ## Known limitations
 
-- **Native typography selection.** The [fonts guide](/guide/fonts/) supports explicit TTC/OTC face indices,
+- **Native typography selection.** The [fonts guide](/packages/fonts/) supports explicit TTC/OTC face indices,
   primary metadata and baseline/underline metrics. Installed family/weight/style matching, synthetic styles,
   named variable instances/axes, cap-height/x-height/strikeout metrics, renderer font injection, text effects
   and public atlas packing hooks remain outside that slice of #1730. Native HarfBuzz/FreeType providers are
@@ -49,7 +49,7 @@ The full matrix, with the test behind each row, is in
 - **Portable SIMD.** `simd` provides LLVM vector operations for 1–64 power-of-two
   lanes. Runtime CPU dispatch is outside its scope. Stores accept arrays or Lists;
   borrowed slice stores are not exposed. Use `value.lanes()` for the count and an
-  ordinary checked index array for swizzles. See [portable SIMD](/guide/simd/).
+  ordinary checked index array for swizzles. See [portable SIMD](/packages/simd/).
 
 - **Not for production.** The compiler, the standard library, and the tools are an experiment and may change without
   notice.
@@ -78,9 +78,9 @@ The full matrix, with the test behind each row, is in
   tested platform. The Windows and macOS artifacts are not yet tested in CI, and a Carrot program cannot link a built
   artifact (it compiles the library's source). `--lto` and the sanitizers do not apply to a library, and there is no
   `root` key or per-profile `[lib]`. See [packages and modules](/guide/packages-and-modules/#libraries).
-- **Audio has playback, capture, mixing, and decoding/encoding.** The [audio package](/guide/audio/) decodes WAV, FLAC, Ogg Vorbis, and MP3, provides a polyphonic `Mixer`, high-level `Player`/`AudioRecorder` with seek/loop/volume/device-loss state, a polling `DeviceMonitor`, and live WASAPI/WinMM/PulseAudio/ALSA/Core Audio/Null backends. Radish exposes app-owned `AudioService` effects and events for music, sound effects, and explicit microphone recording; real hardware routing, OS permission prompts, and hotplug event streams beyond polling still need per-desktop verification.
-- **Terminal rendering varies by host.** The [tui package](/guide/tui/) uses an integer layout algorithm and native console backends. Its widget options differ from Ratatui's, and it does not include Rust backend adapters or Ratatui artwork. Complex emoji widths depend on the terminal. Windows hosts can deliver pasted text as individual keys.
-- **Audio backend linking and dynamic loading.** The [audio package](/guide/audio/) decodes WAV, FLAC, Ogg Vorbis, and MP3 in pure Carrot and ships live playback and capture backends on every desktop platform: WASAPI (default) and WinMM on Windows, PulseAudio/PipeWire (native `AF_UNIX` protocol) and dynamically loaded ALSA (`libasound.so.2`) on Linux, dynamically loaded Core Audio (`AudioQueue` via `AudioToolbox`/`CoreAudio`) on macOS, and the headless `Null` backend everywhere. Only Windows adds build-time link libraries (`winmm`, `ole32`); Linux and macOS load system audio libraries dynamically at run time with `std.dylib.Library` and return `AudioError.Unsupported` if missing.
+- **Audio has playback, capture, mixing, and decoding/encoding.** The [audio package](/packages/audio/) decodes WAV, FLAC, Ogg Vorbis, and MP3, provides a polyphonic `Mixer`, high-level `Player`/`AudioRecorder` with seek/loop/volume/device-loss state, a polling `DeviceMonitor`, and live WASAPI/WinMM/PulseAudio/ALSA/Core Audio/Null backends. Radish exposes app-owned `AudioService` effects and events for music, sound effects, and explicit microphone recording; real hardware routing, OS permission prompts, and hotplug event streams beyond polling still need per-desktop verification.
+- **Terminal rendering varies by host.** The [tui package](/packages/tui/) uses an integer layout algorithm and native console backends. Its widget options differ from Ratatui's, and it does not include Rust backend adapters or Ratatui artwork. Complex emoji widths depend on the terminal. Windows hosts can deliver pasted text as individual keys.
+- **Audio backend linking and dynamic loading.** The [audio package](/packages/audio/) decodes WAV, FLAC, Ogg Vorbis, and MP3 in pure Carrot and ships live playback and capture backends on every desktop platform: WASAPI (default) and WinMM on Windows, PulseAudio/PipeWire (native `AF_UNIX` protocol) and dynamically loaded ALSA (`libasound.so.2`) on Linux, dynamically loaded Core Audio (`AudioQueue` via `AudioToolbox`/`CoreAudio`) on macOS, and the headless `Null` backend everywhere. Only Windows adds build-time link libraries (`winmm`, `ole32`); Linux and macOS load system audio libraries dynamically at run time with `std.dylib.Library` and return `AudioError.Unsupported` if missing.
 - **LLVM 23 is required to build from source.** Prebuilt releases bundle or statically link LLVM 23, while building the
   compiler from source requires the LLVM 23 development libraries (development builds also load the LLVM 23 shared
   library at run time unless built with `CARROT_STATIC_LLVM=1`). The
@@ -94,7 +94,7 @@ A problem with a program, a message, or a missing feature is worth reporting in 
 
 ### Native desktop migration
 
-The [native window transport](/guide/native-windows/) is now the
+The [native window transport](/packages/native-windows/) is now the
 default Radish host (#1639) and runs directly on `packages/window`'s native OS
 backends (Wayland, X11, Win32, Cocoa, plus Headless for CI/tests); set `CARROT_WINDOW_BACKEND=wayland|x11|win32|cocoa|headless` to
 select one. Real desktop behavior on each platform remains separate from the

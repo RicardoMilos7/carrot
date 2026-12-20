@@ -1,0 +1,13 @@
+[package]
+name = "foreign_social_axum"
+version = "0.1.0"
+edition = "2027"
+
+[rust]
+toolchain = "1.100.0"
+
+[rust.crates]
+axum_feed = { path = "facade" }
+
+[foreign.crates]
+cpu_count = { package = "num_cpus", version = "=1.17.0" }

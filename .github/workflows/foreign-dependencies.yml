@@ -1,0 +1,214 @@
+name: Foreign dependencies
+on:
+  # Validate the integration branch before a PR is opened.
+  push:
+    branches: ['dot/carrot-foreign-deps-1973-1976']
+  pull_request:
+    paths:
+      - '.github/workflows/foreign-dependencies.yml'
+      - '.github/scripts/retry.sh'
+      - 'Cargo.*'
+      - 'rust-toolchain.toml'
+      - 'crates/**'
+      - 'std/**'
+      - 'packages/javascript/**'
+      - 'packages/python/**'
+      - 'packages/kotlin/**'
+      - 'tests/check_foreign_dependency_flow.py'
+      - 'tests/check_pypi_foreign.py'
+      - 'tests/check_jvm_deps.py'
+      - 'tests/foreign/**'
+permissions:
+  contents: read
+jobs:
+  offline-registries:
+    if: github.event.repository.visibility == 'public'
+    concurrency:
+      group: foreign-dependencies-${{ github.ref }}-linux
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      LLVM_SYS_231_PREFIX: /usr/lib/llvm-23
+      PYTHONDONTWRITEBYTECODE: '1'
+      CARROT_JOBS: '2'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.24.0'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install compiler prerequisites
+        run: |
+          bash .github/scripts/retry.sh sudo apt-get update
+          curl -fsSL --retry 5 https://apt.llvm.org/llvm.sh -o "$RUNNER_TEMP/llvm.sh"
+          bash .github/scripts/retry.sh sudo bash "$RUNNER_TEMP/llvm.sh" 23
+          bash .github/scripts/retry.sh sudo apt-get install -y llvm-23-dev libclang-23-dev libclang-rt-23-dev libpolly-23-dev lld libzstd-dev zlib1g-dev libssl-dev libsqlite3-dev
+          rustup toolchain install
+      - name: Verify the fixture toolchains
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk=wasi-sdk-35.0-x86_64-linux
+          kotlin=kotlin-compiler-2.2.21.zip
+          chrome_version=159.0.8154.112
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 5 "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-35/$sdk.tar.gz" -o "$sdk.tar.gz"
+          curl -fsSL --retry 5 "https://github.com/JetBrains/kotlin/releases/download/v2.2.21/$kotlin" -o "$kotlin"
+          curl -fsSL --retry 5 "https://storage.googleapis.com/chrome-for-testing-public/$chrome_version/linux64/chrome-headless-shell-linux64.zip" -o chrome.zip
+          printf '%s  %s\n' \
+            92848e3c1e3ba924d88489232ab916af7e7ff143ae9dd5f0e437ee0ba4e88d72 "$sdk.tar.gz" \
+            a623871f1cd9c938946948b70ef9170879f0758043885bbd30c32f024e511714 "$kotlin" \
+            698e182d4e1144476a76e1453057a7cd8b4a5532270ff8813942df620b02a802 chrome.zip \
+            | sha256sum --check
+          tar -xzf "$sdk.tar.gz"
+          unzip -q "$kotlin"
+          unzip -q chrome.zip
+          {
+            echo "CARROT_WASM_LD=$RUNNER_TEMP/$sdk/bin/wasm-ld"
+            echo "CARROT_KOTLINC=$RUNNER_TEMP/kotlinc/bin/kotlinc"
+            echo "CARROT_KOTLIN_HOME=$RUNNER_TEMP/kotlinc"
+            echo "CARROT_FOREIGN_TEST_CHROMIUM=$RUNNER_TEMP/chrome-headless-shell-linux64/chrome-headless-shell"
+          } >> "$GITHUB_ENV"
+      - name: Build and verify editor support
+        run: |
+          cargo build --locked --profile ci -p carrot_driver
+          cargo test --locked --profile ci -p carrot_query --test foreign_cache -p carrot_lsp --test foreign_dependencies
+      - name: Verify static resolution, typed bindings and runtime calls
+        env:
+          CARROT_PACKAGES: ${{ github.workspace }}/packages
+          CARROT_FOREIGN_TEST_COMPILER: ${{ github.workspace }}/target/ci/carrot
+        run: |
+          node --test packages/javascript/npm/test.mjs
+          python3 tests/check_foreign_dependency_flow.py --carrot target/ci/carrot
+          python3 tests/foreign/check_immutable.py --carrot target/ci/carrot
+          python3 tests/check_pypi_foreign.py --carrot target/ci/carrot
+          python3 tests/foreign/check_crates.py --carrot "$(pwd)/target/ci/carrot"
+          python3 tests/check_jvm_deps.py --carrot target/ci/carrot --jdk "$JAVA_HOME" --kotlinc "$CARROT_KOTLINC"
+
+  native-registries:
+    # Only public, standard hosted runners. Do not upload retained CI artifacts.
+    if: github.event.repository.visibility == 'public'
+    name: Native foreign dependencies (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    # Each platform can catch up independently while a slower job is building.
+    concurrency:
+      group: foreign-dependencies-${{ github.ref }}-${{ matrix.os }}
+      cancel-in-progress: false
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      CARROT_JOBS: '2'
+      CARROT_FOREIGN_TEST_NATIVE_ONLY: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.24.0'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Set up the MSVC environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Restore the existing Windows LLVM download
+        if: runner.os == 'Windows'
+        id: llvm-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: C:/llvm-cache/llvm.tar.xz
+          key: ${{ runner.os }}-llvm-23
+      - name: Install LLVM 23 on Windows
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          linker="${VCToolsInstallDir}bin\HostX64\x64\link.exe"
+          test -x "$(cygpath -u "$linker")"
+          archive=/c/llvm-cache/llvm.tar.xz
+          if [ "${{ steps.llvm-cache.outputs.cache-hit }}" != "true" ]; then
+            mkdir -p /c/llvm-cache
+            curl -fsSL --retry 5 -o "$archive" \
+              'https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/clang+llvm-23.1.7-x86_64-pc-windows-msvc.tar.xz'
+          fi
+          mkdir -p /c/llvm
+          tar -xJf "$archive" -C /c/llvm --strip-components=1
+          test -x C:/llvm/bin/llvm-config.exe
+          test -f C:/llvm/lib/LLVM-C.lib
+          echo 'C:/llvm/bin' >> "$GITHUB_PATH"
+          {
+            echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$linker"
+            echo 'LLVM_SYS_231_PREFIX=C:/llvm'
+          } >> "$GITHUB_ENV"
+      - name: Install LLVM 23 on macOS
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          brew install llvm@23
+          echo "LLVM_SYS_231_PREFIX=$(brew --prefix llvm@23)" >> "$GITHUB_ENV"
+          echo "$(brew --prefix llvm@23)/bin" >> "$GITHUB_PATH"
+      - name: Install pinned Rust and Kotlin fixture toolchains
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          kotlin=kotlin-compiler-2.2.21.zip
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 5 "https://github.com/JetBrains/kotlin/releases/download/v2.2.21/$kotlin" -o "$kotlin"
+          python -c "import hashlib,sys; f=open(sys.argv[1],'rb'); sys.exit(hashlib.file_digest(f,'sha256').hexdigest() != 'a623871f1cd9c938946948b70ef9170879f0758043885bbd30c32f024e511714')" "$kotlin"
+          python -m zipfile -e "$kotlin" .
+          echo "CARROT_KOTLIN_HOME=$RUNNER_TEMP/kotlinc" >> "$GITHUB_ENV"
+          if [ "$RUNNER_OS" = Windows ]; then
+            echo "CARROT_KOTLINC=$RUNNER_TEMP/kotlinc/bin/kotlinc.bat" >> "$GITHUB_ENV"
+          else
+            chmod +x kotlinc/bin/kotlinc
+            echo "CARROT_KOTLINC=$RUNNER_TEMP/kotlinc/bin/kotlinc" >> "$GITHUB_ENV"
+          fi
+      - name: Build and verify editor support
+        run: |
+          cargo build --locked --profile ci -p carrot_driver
+          cargo test --locked --profile ci -p carrot_query --test foreign_cache -p carrot_lsp --test foreign_dependencies
+      - name: Verify native dependency resolution and calls
+        env:
+          CARROT_PACKAGES: ${{ github.workspace }}/packages
+        run: |
+          set -euo pipefail
+          carrot=target/ci/carrot
+          [ "$RUNNER_OS" != Windows ] || carrot+=.exe
+          export CARROT_FOREIGN_TEST_COMPILER="$GITHUB_WORKSPACE/$carrot"
+          # Report independent registry failures from the same native build.
+          failed=0
+          suite() {
+            local name="$1"
+            shift
+            echo "::group::$name"
+            if ! "$@"; then
+              echo "::error title=$name::Native foreign-dependency suite failed"
+              failed=1
+            fi
+            echo "::endgroup::"
+          }
+          suite npm node --test packages/javascript/npm/test.mjs
+          suite foreign-cli python tests/check_foreign_dependency_flow.py --carrot "$carrot"
+          suite workspace python tests/foreign/check_immutable.py --carrot "$carrot"
+          suite pypi python tests/check_pypi_foreign.py --carrot "$carrot"
+          suite crates python tests/foreign/check_crates.py --carrot "$carrot"
+          suite maven python tests/check_jvm_deps.py --carrot "$carrot" --jdk "$JAVA_HOME" --kotlinc "$CARROT_KOTLINC"
+          exit "$failed"

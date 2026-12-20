@@ -289,6 +289,15 @@ target/carrot_test_driver check_build_scripts      # check build-script caching,
 target/carrot_test_driver check_check              # check `carrot check`: fixtures and goldens, the conformance suite, no codegen
 ```
 
+The dedicated foreign-dependency workflow also runs `tests/check_jvm_deps.py`
+against an isolated offline Maven repository. This exercises
+[JVM1–JVM5](../spec/jvm-deps.md): exact pins, JDK version rejection, generated
+bindings including enums and records, Kotlin/JVM runtime calls, lock replay and
+checksum corruption refusal. The resolver's Rust tests cover parent/BOM imports,
+nearest-wins, exclusions, variant selection, and bounded XML. The opt-in
+[Ktor example](../examples/foreign-social/ktor/README.md) checks a real loopback
+HTTP server and records separate build timings.
+
 CI runs every finished milestone in both profiles, so a milestone is done only when its folder passes in debug and
 release. The release run skips tests marked `//@ debug-only`, and a debug run skips tests marked `//@ release-only`.
 The `carrot test` features themselves (attributes,
@@ -497,6 +506,7 @@ unassigned, stale, or owned by a milestone that has shipped.
 | E0313 | A reachable native dynamic-library, terminal or memory-map operation on WebAssembly (WA6) |
 | E0314 | A native C ABI declaration, call, or library linkage on WebAssembly (WA6) |
 | E0315 | An OS file, environment, console input or synchronous sleep operation on browser WebAssembly (WB6) |
+| E0316 | A foreign registry dependency cannot be prepared or used on this target (FD1–FD6) |
 
 Target-typed initializers (`spec/target-typing.md`, TT12) add no code: their errors are E0001, E0002, and E0003, which
 are registered above.
@@ -514,6 +524,7 @@ here names an unknown code, a code that already has a test, or no reason.
 | E0263 | Reported by `carrot bindgen --export`, which checks a package after the compiler is done; the conformance runner only builds and runs programs. `carrot_test_driver check_bindgen` runs the fixture in `tests/bindgen/export_invalid` and checks every report. |
 | E0265 | Reported by `carrot build` and `carrot check` from the package's manifest, before any source is checked for a library (spec/library.md, LB1 and LB4). The conformance runner builds programs, not library packages. `carrot_test_driver check_library` runs the fixtures in `tests/library/with_main` and the invalid manifests and checks every report. |
 | E0301 | A warning, so compilation continues. `m24_stdlib/unimplemented_deprecated` asserts it with `//@ stderr: warning[E0301]`, and `carrot_test_driver check_fix` migrates a package that uses the deprecated form. At edition 2026 it is also the deprecation of the parameter and receiver conventions and of the call sites edition 2027 changes (`edition2027/deprecated_2026`, `edition2027/deprecated_2026_receivers`, `tests/fix/migrate_2027`). |
+| E0316 | A foreign dependency diagnostic points into `carrot.toml`, not a standalone Carrot source file. `tests/check_foreign_dependency_flow.py` checks the manifest and target refusal; the multi-file E0316 example is verified by `check_error_docs`. |
 
 ### Codes with suggestions
 

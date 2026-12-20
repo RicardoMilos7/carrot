@@ -139,7 +139,7 @@ retain their own immutable images. The default may intentionally change pixels
 in screenshots whose glyphs previously landed between physical pixels; prefer
 fresh reviewed captures over blindly accepting new references. `QuarterCoverage`
 is a compatibility filter, not true fractional-origin rasterization. Native
-hinting and grayscale gamma/contrast are separate [font options](../../../guide/fonts/#choose-native-grayscale-hinting).
+hinting and grayscale gamma/contrast are separate [font options](../../../packages/fonts/#choose-native-grayscale-hinting).
 
 ### Choose vertical baseline coverage
 
@@ -206,7 +206,7 @@ fn main() {
 
 Here 25.6 logical pixels at 1.25× select the 32-pixel face. Use
 `Font.from_bytes` instead of `Font.system` for reproducible artwork.
-The [native font path](../../../guide/fonts/#draw-a-native-color-glyph)
+The [native font path](../../../packages/fonts/#draw-a-native-color-glyph)
 targets FreeType's COLR v0/CPAL renderer, not bitmap-only emoji strikes,
 SVG or COLR v1 paint graphs. The cache counts up to 512 color tiles,
 including padding when legacy quarter-coverage placement is selected. It excludes coverage pages,

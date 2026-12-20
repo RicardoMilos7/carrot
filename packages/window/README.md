@@ -65,7 +65,7 @@ is checked: it returns a live handle only on Win32 and reports
 descriptors, not proof that a window exists. It cannot be sent/shared across threads. Capability bits distinguish
 missing services. Unsupported features return errors rather than synthetic state.
 The window example paints in software for up to 30 seconds; it does not install
-anything or prove GPU/native accessibility behavior. See the [native guide](https://github.com/RicardoMilos7/carrot/blob/main/website/src/content/docs/guide/native-windows.md)
+anything or prove GPU/native accessibility behavior. See the [native guide](https://github.com/RicardoMilos7/carrot/blob/main/website/src/content/docs/packages/native-windows.md)
 and [window contract](https://github.com/RicardoMilos7/carrot/blob/main/spec/window.md#staged-native-transport-1639).
 
 Portable transport checks (no graphical session or clipboard access; no C

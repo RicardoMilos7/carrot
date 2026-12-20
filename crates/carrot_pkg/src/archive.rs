@@ -78,7 +78,9 @@ pub fn selected_files(dir: &Path, manifest: &Manifest) -> Result<Vec<(String, Pa
 
 /// Whether the file at `relative` is in the archive (PKG21).
 fn keep(manifest: &Manifest, relative: &str) -> bool {
-    if relative == "carrot.toml" {
+    if relative == "carrot.toml"
+        || (!manifest.foreign.is_empty() && relative == carrot_query::package::foreign_cache::LOCK)
+    {
         return true;
     }
     if relative == OUTPUT_DIR || relative.starts_with(&format!("{OUTPUT_DIR}/")) {
@@ -96,6 +98,9 @@ fn keep(manifest: &Manifest, relative: &str) -> bool {
 
 /// Every file under `dir`, as `(relative path, path, is a symbolic link)`. Directories are walked, never listed.
 fn walk(dir: &Path, prefix: &str, found: &mut Vec<(String, PathBuf, bool)>) -> Result<(), String> {
+    if carrot_query::package::foreign_cache::cache_owner(dir).is_some_and(|owner| owner.join("carrot.toml").is_file()) {
+        return Ok(());
+    }
     let entries = std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", source_path_text(dir)))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("cannot read {}: {e}", source_path_text(dir)))?;
@@ -287,6 +292,25 @@ mod tests {
     /// The relative paths `selected_files` picks, in order.
     fn selected(s: &Scratch, extra: &str) -> Vec<String> {
         selected_files(&s.0, &manifest(extra)).unwrap().into_iter().map(|(relative, _)| relative).collect()
+    }
+
+    #[test]
+    fn foreign_lock_is_shipped_but_its_verified_cache_never_is() {
+        let s = Scratch::new("foreign-lock");
+        s.write("carrot.toml", "");
+        s.write("carrot.foreign.lock", "{schema1}");
+        s.write("src/main.ct", "fn main() {}");
+        s.write("target/carrot/foreign/v1/artifacts/npm/tarball.tgz", "not a package source");
+        let files = selected(
+            &s,
+            r#"
+include = ["src", "target/carrot/foreign/v1"]
+exclude = ["carrot.foreign.lock"]
+[foreign.npm]
+thing = "1"
+"#,
+        );
+        assert_eq!(files, ["carrot.foreign.lock", "carrot.toml", "src/main.ct"]);
     }
 
     #[test]

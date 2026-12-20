@@ -1,4 +1,5 @@
 use std.encoding
+use std.env
 use std.fs
 use std.io.IoErrorKind
 use std.path.Path
@@ -6,7 +7,7 @@ use std.rw.Read
 use std.time.Duration
 
 use json
-use subprocess.{Command, Stdio}
+use subprocess.{Child, Command, PipeReader, PipeWriter, Stdio}
 use tempfile.TempDir
 
 const MAX_BYTES: usize = 1048576
@@ -26,6 +27,8 @@ error enum PythonError : Eq, Debug {
     ResultEncoding "the Python result could not be encoded as JSON",
     ResultType "the Python result does not match the requested Carrot type",
     Protocol "the Python call did not produce a valid response",
+    InterpreterVersion "the Python interpreter is not the pinned CPython release",
+    ClosedSession "the Python object session is closed or unavailable",
 }
 
 /// A configured trusted local Python module. Opening it does not execute its code.
@@ -33,6 +36,7 @@ struct Module : Clone {
     priv interpreter: String,
     priv path: String,
     priv import_root: Option<String>,
+    priv expected_python: Option<String>,
 }
 
 Module {
@@ -44,7 +48,74 @@ Module {
             || path.contains("\0") {
             return Result.Err(PythonError.Configuration)
         }
-        Result.Ok(Module { interpreter: interpreter.to_string(), path: path.to_string(), import_root: Option.None })
+        Result.Ok(
+            Module {
+                interpreter: interpreter.to_string(),
+                path: path.to_string(),
+                import_root: Option.None,
+                expected_python: Option.None,
+            },
+        )
+    }
+
+    /// Open a registry binding with one isolated wheel import root and an exact CPython release.
+    /// An empty interpreter selects the absolute path configured in CARROT_PYTHON; it never consults PATH.
+    fn open_distribution(interpreter: str, adapter: str, root: str, expected: str): Result<Module> {
+        if expected.is_empty() || expected.contains("\0") {
+            return Result.Err(PythonError.Configuration)
+        }
+        let configured = if interpreter.is_empty() {
+            match env.get("CARROT_PYTHON") {
+                Option.Some(path) => path,
+                Option.None => return Result.Err(PythonError.Unavailable),
+            }
+        } else {
+            interpreter.to_string()
+        }
+        let mut module = Module.open(configured.as_str(), adapter)?
+        module.set_import_root(root)?
+        module.expected_python = Option.Some(expected.to_string())
+        Result.Ok(module)
+    }
+
+    /// Starts one owned CPython process for a generated object adapter.
+    /// No state is shared with another session or with a one-shot function.
+    fn start_session(&self): Result<Session> {
+        let expected = match self.expected_python.clone() {
+            Option.Some(expected) => expected,
+            Option.None => return Result.Err(PythonError.Configuration),
+        }
+        let root = self.import_root.clone().unwrap_or(String.new())
+        let dir = TempDir.new()?
+        let worker = dir.join("session-worker.py")
+        fs.write(worker.as_str(), embed("session_worker.py"))?
+        let mut command = Command.new(self.interpreter.as_str())
+        command.arg("-I")
+        command.arg("-B")
+        command.arg("-S")
+        command.arg(worker.as_str())
+        command.arg(self.path.as_str())
+        command.arg(dir.path())
+        command.arg(root.as_str())
+        command.arg(expected.as_str())
+        command.stdin(Stdio.Pipe)
+        command.stdout(Stdio.Pipe)
+        command.stderr(Stdio.Null)
+        let mut child = match command.spawn() {
+            Result.Ok(child) => child,
+            Result.Err(_) => return Result.Err(PythonError.Unavailable),
+        }
+        let sender = match child.stdin() {
+            Option.Some(pipe) => pipe,
+            Option.None => return Result.Err(PythonError.Protocol),
+        }
+        let receiver = match child.stdout() {
+            Option.Some(pipe) => pipe,
+            Option.None => return Result.Err(PythonError.Protocol),
+        }
+        let mut process = SessionProcess { child, sender, receiver, dir }
+        process.notified(Duration.from_secs(10))?
+        Result.Ok(Session { process: Option.Some(process) })
     }
 
     /// Binds a typed Python callable without starting CPython. Each call uses a fresh process.
@@ -79,6 +150,152 @@ Module {
     /// Restore the default stdlib-only import search.
     fn clear_import_root(&mut self) {
         self.import_root = Option.None
+    }
+}
+
+/// A serialized, owned connection to one trusted Python runtime object. It cannot
+/// be cloned or serialized. An unfinished child is killed and reaped on drop;
+/// call close explicitly to run the generated cleanup operation.
+struct Session {
+    priv process: Option<SessionProcess>,
+}
+
+priv struct SessionProcess {
+    child: Child,
+    sender: PipeWriter,
+    receiver: PipeReader,
+    dir: TempDir,
+}
+
+priv struct SessionCall<T> : Serialize {
+    operation: String,
+    arguments: T,
+}
+
+priv struct EmptySessionArgs : Serialize {}
+
+Session {
+    /// Exchange one bounded typed request with the generated adapter. A timeout,
+    /// process failure, or invalid frame invalidates the session instead of replaying.
+    fn invoke<I: Serialize, O: Deserialize>(&mut self, operation: str, arguments: I, timeout: Duration): Result<O> {
+        if operation.is_empty() || operation.len() > 128 || operation.contains("\0") {
+            return Result.Err(PythonError.Configuration)
+        }
+        let text = match json.to_string(&SessionCall<I> { operation: operation.to_string(), arguments }) {
+            Result.Ok(text) => text,
+            Result.Err(_) => return Result.Err(PythonError.ArgumentEncoding),
+        }
+        if text.len() > MAX_BYTES {
+            return Result.Err(PythonError.Oversize)
+        }
+        let mut process = match self.process.take() {
+            Option.Some(process) => process,
+            Option.None => return Result.Err(PythonError.ClosedSession),
+        }
+        let packet = match process.exchange(text.as_bytes(), timeout) {
+            Result.Ok(packet) => packet,
+            Result.Err(problem) => return Result.Err(problem),
+        }
+        let code = packet[0]
+        if code != 0 {
+            let failure = session_error(code as i32)
+            if failure != PythonError.Protocol && failure != PythonError.ClosedSession {
+                self.process = Option.Some(process)
+            }
+            return Result.Err(failure)
+        }
+        let text = decode_text(packet.as_slice()[1..packet.len()])?
+        self.process = Option.Some(process)
+        match json.from_str_strict_integers<O>(text.as_str()) {
+            Result.Ok(value) => Result.Ok(value),
+            Result.Err(_) => Result.Err(PythonError.ResultType),
+        }
+    }
+
+    /// Requests the class's declared cleanup, then closes the worker. Repeated
+    /// close calls are harmless; an object whose worker was stopped stays closed.
+    fn close(&mut self): Result<()> {
+        if self.process.is_none() {
+            return Result.Ok(())
+        }
+        let outcome = self.invoke<EmptySessionArgs, bool>("close", EmptySessionArgs {}, Duration.from_secs(10))
+        self.invalidate()
+        outcome?
+        Result.Ok(())
+    }
+
+    priv fn invalidate(&mut self) {
+        let _owned_process = self.process.take()
+    }
+}
+
+SessionProcess {
+    fn notified(&mut self, timeout: Duration): Result<(), PythonError> {
+        let mut signal = List<u8>.new()
+        match self.receiver.read(&mut signal, 1, timeout) {
+            Result.Ok(1) if signal[0] == 1 => Result.Ok(()),
+            Result.Err(err) if err.kind() == IoErrorKind.TimedOut => Result.Err(PythonError.TimedOut),
+            Result.Ok(0) => {
+                let code = match self.child.wait_timeout(Duration.from_secs(1)) {
+                    Result.Ok(status) => status.code.unwrap_or(-1),
+                    Result.Err(_) => -1,
+                }
+                Result.Err(session_error(code))
+            }
+            _ => Result.Err(PythonError.Protocol),
+        }
+    }
+
+    fn exchange(&mut self, request: [u8], timeout: Duration): Result<List<u8>, PythonError> {
+        let staged = self.dir.join("request.tmp")
+        let path = self.dir.join("request.json")
+        let reply = self.dir.join("reply.bin")
+        if fs.write(staged.as_str(), request).is_err() || fs.rename(staged.as_str(), path.as_str()).is_err() {
+            return Result.Err(PythonError.Protocol)
+        }
+        // Exactly one byte is written for each fully finished response. With
+        // one outstanding request this write never waits for a full pipe.
+        if self.sender.write([1 as u8][0..1]).is_err() {
+            return Result.Err(PythonError.ClosedSession)
+        }
+        self.notified(timeout)?
+        let mut file = match fs.File.open(reply.as_str()) {
+            Result.Ok(file) => file,
+            Result.Err(_) => return Result.Err(PythonError.Protocol),
+        }
+        let mut packet = List<u8>.new()
+        loop {
+            let remaining = MAX_BYTES + 2 - packet.len()
+            if remaining == 0 {
+                return Result.Err(PythonError.Oversize)
+            }
+            match file.read(&mut packet, remaining) {
+                Result.Ok(0) => break,
+                Result.Ok(_) => {}
+                Result.Err(_) => return Result.Err(PythonError.Protocol),
+            }
+        }
+        if file.close().is_err() || fs.remove_file(reply.as_str()).is_err() || packet.is_empty() {
+            return Result.Err(PythonError.Protocol)
+        }
+        if packet[0] != 0 && packet.len() != 1 {
+            return Result.Err(PythonError.Protocol)
+        }
+        Result.Ok(packet)
+    }
+}
+
+priv fn session_error(code: i32): PythonError {
+    match code {
+        21 => PythonError.MissingCallable,
+        22 => PythonError.Raised,
+        23 => PythonError.Oversize,
+        25 => PythonError.InvalidArguments,
+        26 => PythonError.ResultEncoding,
+        27 => PythonError.InterpreterVersion,
+        28 => PythonError.ResultType,
+        29 => PythonError.ClosedSession,
+        _ => PythonError.Protocol,
     }
 }
 
@@ -130,8 +347,12 @@ Function {
         command.arg(self.name.as_str())
         command.arg(request.as_str())
         command.arg(response.as_str())
-        if let Option.Some(root) = self.module.import_root.clone() {
-            command.arg(root.as_str())
+        match self.module.import_root.clone() {
+            Option.Some(root) => command.arg(root.as_str()),
+            Option.None => command.arg(""),
+        }
+        if let Option.Some(expected) = self.module.expected_python.clone() {
+            command.arg(expected.as_str())
         }
         command.stdin(Stdio.Null)
         command.stdout(Stdio.Null)
@@ -157,6 +378,8 @@ Function {
             24 => return Result.Err(PythonError.WrongType),
             25 => return Result.Err(PythonError.InvalidArguments),
             26 => return Result.Err(PythonError.ResultEncoding),
+            27 => return Result.Err(PythonError.InterpreterVersion),
+            28 => return Result.Err(PythonError.ResultType),
             _ => return Result.Err(PythonError.Protocol),
         }
         let mut file = match fs.File.open(response.as_str()) {
@@ -210,7 +433,12 @@ TypedFunction<I, O> {
         }
         let bytes = self.function.call_impl(request.as_bytes(), timeout, "json")?
         let text = decode_text(bytes.as_slice())?
-        match json.from_str<O>(text.as_str()) {
+        let result = if self.function.module.expected_python.is_some() {
+            json.from_str_strict_integers<O>(text.as_str())
+        } else {
+            json.from_str<O>(text.as_str())
+        }
+        match result {
             Result.Ok(value) => Result.Ok(value),
             Result.Err(_) => Result.Err(PythonError.ResultType),
         }

@@ -1,6 +1,6 @@
 # `fonts`
 
-Official package, version 0.1.0. Import with `use fonts.Font`. See the [drawing guide](../../website/src/content/docs/guide/fonts.md)
+Official package, version 0.1.0. Import with `use fonts.Font`. See the [drawing guide](../../website/src/content/docs/packages/fonts.md)
 and [coordinate conventions](../../spec/fonts.md).
 
 | API | Result |

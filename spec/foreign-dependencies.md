@@ -1,0 +1,139 @@
+# Foreign registry dependencies
+
+A Carrot package can declare libraries published to npm, PyPI, crates.io, or a Maven repository. The compiler
+prepares a generated Carrot module for each declaration, using the existing foreign-runtime bridges. These declarations
+are not Carrot package dependencies: they do not behave like `[dependencies]`, and the ordinary Carrot lock and
+feature selection remain independent. The ordinary lock records bundled Carrot runtime adapters and their
+transitive packages for all supported targets, regardless of which generated bindings exist on this machine.
+
+## FD1. Declaration and target
+
+In `carrot.toml`, use one of `[foreign.npm]`, `[foreign.pypi]`, `[foreign.crates]`, or `[foreign.maven]`.
+The key is the Carrot module name. The short form uses that name as the registry package name. The inline form gives
+the external `package` name, a `version` requirement, and registry-specific options.
+
+```toml
+[foreign.npm]
+express = "^5.0.0"
+
+[foreign.pypi]
+fastapi = { version = "0.116.1", python = "3.12.16" }
+
+[rust]
+toolchain = "1.100.0"
+
+[foreign.crates]
+itoa = { version = "^1.0", default-features = false }
+
+[foreign.maven]
+ktor = { package = "io.ktor:ktor-server-core-jvm", version = "3.2.3" }
+```
+
+These declarations illustrate the manifest format, not a promise that every API of the named library is representable.
+An alias must be a Carrot identifier and must not collide with another package dependency, a local module, the
+prelude, or a reserved module name. Registry names follow the respective registry spelling; for example, use
+`formatting = { package = "@scope/formatting", version = "^1" }` for a scoped npm package. The alias, not a spelling
+derived from the distribution name, is passed to `use`. Legacy path-only `[rust.crates]` still works as before.
+
+| Registry | Eligibility | Additional options |
+|---|---|---|
+| npm | Native Node.js or Bun; browser WebAssembly | `registry`, `types`, `export` |
+| PyPI | Native CPython | Required exact `python` version; optional `index`, `module`, `interpreter`, `extras`, `exclusions`, `stubs`, `wheel_tags` |
+| crates.io | Native Rust shims; same target as installed host toolchain | `registry`, `features`, `default-features`; exact `[rust] toolchain` |
+| Maven | Native JVM | `repository`, `classifier`, `variant`, `exclusions`, `classes`, `jdk` |
+
+WASI has no foreign runtime bridge. Browser WebAssembly only admits browser-compatible npm packages. A native npm
+package can use the native JavaScript bridge, but it does not thereby become browser compatible. Unsupported declarations
+are errors at their manifest site (E0316), not silently ignored.
+
+## FD2. Pinning, integrity, and cache
+
+Resolve each alias's graph for the exact target. Write a deterministic, versioned `carrot.foreign.lock` next to
+`carrot.toml`. Check it into version control. The lockfile records the target triple, registry kind, alias, digest of
+the semantic declaration, and each graph node's identity, exact release, canonical artifact source, SHA-256 digest,
+and sorted dependency edges. Node identities may include installation slots or artifact kinds, not only project names.
+The declaration digest includes registry options but excludes line numbers and comments. A matching pin must be used;
+a different graph or artifact checksum is an error even without `--locked`. Changing a requirement/option retires
+the old pin. Different targets have independent pins. Resolving a new target does not invalidate an unchanged target
+when its declaration and pin are unchanged.
+
+`--locked` requires existing matching pins and never rewrites either lockfile. A normal fetch writes or updates
+the separate ordinary `carrot.lock` if its potential Carrot package graph requires it. `--offline` uses compatible sources
+already in the local cache or configured local mirrors; cache misses are errors, never opportunities to fetch remotely.
+The cache is under `target/carrot/foreign/v1/` in each declaring project, independent of the object output directory.
+Its generated artifacts are not package sources and are not shipped in `carrot package`. A package's foreign lockfile
+is shipped even with an explicit include list. Generated module/index paths and their format are implementation details,
+not a public API.
+
+Carrot packages resolved from immutable Git or official sources (and the nested packages they depend on)
+must ship a foreign lock that already pins the requested target. A consumer's build can populate the derivative
+cache but never edits these source files to add pins. The package maintainer should run `carrot fetch` for each
+supported target in the source checkout and commit `carrot.foreign.lock`. Nested generated foreign caches are not
+included in a checkout's source checksum; committed foreign pins remain part of that checksum.
+
+The lock identifies bytes to reuse; it does not certify third-party code as secure. Verify downloaded artifacts before
+use and reject unsafe archive paths, unexpected artifact types, invalid checksums, and oversized inputs. Do not repair
+a wrong checksum by changing the pin.
+
+## FD3. Commands and edits
+
+```sh
+carrot fetch
+carrot fetch --target wasm32-browser
+carrot fetch --locked --offline
+carrot add express --foreign npm --version '^5.0.0'
+carrot add fastapi --foreign pypi --version 0.116.1 --foreign-option 'python="3.12.16"'
+carrot remove express --foreign npm
+```
+
+`carrot fetch [<dir>]` prepares the declared target and editor bindings without a package build. Without `--target`,
+it prepares the host target. From a workspace root it prepares all members; from a member it only prepares that
+member unless `--workspace` is set. Both root forms preflight all selected members and the workspace's ordinary
+dependency graph before publishing lock changes. A failed member does not commit another member's changes. Large
+workspaces can fetch individual members to stay within the transaction size limit. `carrot check` can prepare bindings as part of normal compilation without executing
+foreign code. `build`, `run`, and `test` prepare bindings and link or stage the relevant runtime components.
+The declared artifacts and generated adapters are compilation dependencies. Changes have to invalidate subsequent builds.
+
+The foreign edit form is `carrot add <alias> --foreign <registry> --version <requirement>` with optional
+`--package <coordinate>`, repeated `--foreign-option <key=TOML-value>`, `--target <triple>`, `--offline`,
+and `--manifest-path <path>`. For registry crates, `--features` and `--no-default-features` are conveniences.
+`carrot remove <alias> --foreign <registry>` removes the declaration and its pins. Edits preserve surrounding
+comments and line endings, validate the proposed manifest in memory, and write neither manifest nor lock when
+validation, foreign or ordinary package resolution, or artifact integrity checking fails. Cache verification and staging are permitted before an
+edit succeeds.
+
+## FD4. Generation and editor behavior
+
+Generate only types and call shapes the selected bridge can represent. Unsupported signatures receive stable notes;
+a skipped declaration must not generate a guessed wrapper. Existing explicit interop/export, C ABI, and package
+APIs continue to work. A generated module is part of the owning package, not automatically a public re-export.
+
+The CLI publishes a target-specific binding index after preparation. The editor loads verified module bytes and
+optional declaration coordinates from that index and does not spawn tools or wait for registries. A stale, missing, or
+corrupt index keeps the workspace available, reports the affected declaration and preparation command, and provides
+syntax services and completions for unaffected sources. Prepare new dependencies with `carrot fetch` (or build)
+and review `carrot.foreign.lock`. A cold Rust registry fetch resolves and verifies archives but cannot generate
+rustdoc bindings without compiling them; use a trusted build to populate complete Rust editor bindings.
+
+## FD5. Trust and runtime
+
+The compiler's metadata tooling is separate from application execution. Resolution, binding metadata generation, and
+editor loading do not run npm, Maven, Gradle or Python package installation/build scripts, import JavaScript or Python
+library code, initialize JVM library classes, or invoke Cargo for registry resolution. Only verified wheels are
+accepted in the initial PyPI bridge, not source distributions. Local runtime and toolchain dependencies remain
+explicit; the compiler does not install or upgrade them.
+
+A native Rust configured build uses Cargo/rustdoc for the C-ABI shim. Cargo can execute dependency build scripts and
+proc macros. The entry project's explicit configuration authorizes its own compilation. To compile registry Rust
+crates of a Carrot dependency, the entry project's `[build] allow` must name that dependency (E0260). Fetching,
+checking, or editing the project never grants that permission. The native shim links only for the supported host
+target. See [Rust interop](rust-interop.md) for what the C ABI can represent.
+
+At runtime, a foreign library runs with the selected host's permissions. Registry integrity, process boundaries,
+and typed marshalling are not a sandbox. Keep runtime-facing code and dependencies trusted.
+
+## FD6. Failures
+
+Report unsupported targets, incompatible selector/types, unavailable releases or matching artifacts, offline cache
+misses, lock drift, and invalid or unsupported generated bindings before running application code (E0316). Native
+Rust build grants remain E0260. Manifest syntax errors retain the ordinary manifest's file and line diagnostics.

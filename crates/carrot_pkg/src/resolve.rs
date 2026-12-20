@@ -66,26 +66,55 @@ pub fn sync(dir: &Path, locked: bool) -> Result<Synced, String> {
 /// Resolves the graph of the package in `dir` against its lockfile and writes the lockfile when it changed. With
 /// `locked`, a lockfile that would change is an error that names each difference, and nothing is written (PKG8).
 pub fn sync_with(dir: &Path, mode: Mode) -> Result<Synced, String> {
-    // The lockfile is the workspace root's when the package is a member (WS14), and its own otherwise.
+    plan_sync(dir, None, mode)?.publish()
+}
+
+/// Preflight the ordinary package lock of the complete workspace without writing it. A manifest edit may supply
+/// its proposed text instead of first publishing the edit to disk.
+pub fn plan_sync(dir: &Path, root_manifest: Option<&str>, mode: Mode) -> Result<SyncPlan, String> {
     let lock_dir = workspace::lock_dir(dir)?;
     let existing = lockfile::read(&lock_dir)?;
-    let resolution = resolve_with(dir, None, existing.as_ref(), mode)?;
+    let resolution = resolve_with(dir, root_manifest, existing.as_ref(), mode)?;
     if !mode.quiet {
         for warning in &resolution.warnings {
             eprintln!("warning: {warning}");
         }
     }
-    if existing.as_ref() == Some(&resolution.lock) {
-        return Ok(Synced::UpToDate);
-    }
-    if existing.is_none() && !resolution.has_pinned {
-        return Ok(Synced::NotNeeded);
-    }
-    if mode.locked {
+    let status = if existing.as_ref() == Some(&resolution.lock) {
+        Synced::UpToDate
+    } else if existing.is_none() && !resolution.has_pinned {
+        Synced::NotNeeded
+    } else if mode.locked {
         return Err(stale_message(&differences(existing.as_ref(), &resolution.lock)));
+    } else {
+        Synced::Wrote
+    };
+    Ok(SyncPlan { dir: lock_dir, existing, wanted: resolution.lock, status })
+}
+
+pub struct SyncPlan {
+    dir: PathBuf,
+    existing: Option<Lockfile>,
+    wanted: Lockfile,
+    status: Synced,
+}
+
+impl SyncPlan {
+    /// Refuse to overwrite a lockfile changed while this command was resolving or verifying other artifacts.
+    pub fn publish(self) -> Result<Synced, String> {
+        let current = lockfile::read(&self.dir)?;
+        // Parallel commands may have resolved the same graph and already published it.
+        if current.as_ref() == Some(&self.wanted) {
+            return Ok(Synced::UpToDate);
+        }
+        if current != self.existing {
+            return Err("carrot.lock changed during dependency preparation; retry the command".into());
+        }
+        if self.status == Synced::Wrote {
+            write(&self.dir, &self.wanted)?;
+        }
+        Ok(self.status)
     }
-    write(&lock_dir, &resolution.lock)?;
-    Ok(Synced::Wrote)
 }
 
 /// Writes `carrot.lock` in `dir` atomically: a concurrent reader sees either the old file or the complete new one.
@@ -462,7 +491,7 @@ impl Walker<'_> {
         if is_root {
             declared.extend(manifest.dev_deps.iter().cloned());
         }
-        declared.extend(package::implicit_official_deps(dir, &manifest).into_iter().map(|name| Dependency {
+        declared.extend(package::lock_official_deps(dir, &manifest).into_iter().map(|name| Dependency {
             name,
             source: DepSource::Official,
             version: None,
@@ -783,7 +812,7 @@ impl Walker<'_> {
 }
 
 /// `sha256:<hex>` of a package's files: every file under `dir` except the top-level `.git` and `target`
-/// directories (build output) and the `carrot.lock` of the package or of any nested package (generated metadata,
+/// directories (build output), nested generated foreign caches, and the `carrot.lock` of this or any nested package (generated metadata,
 /// not source), in byte order of their `/`-separated relative paths, each hashed as its path, a NUL, its length in
 /// decimal, a NUL, and its bytes (PKG7, PKG17).
 pub fn checksum(dir: &Path) -> Result<String, String> {
@@ -822,6 +851,9 @@ fn collect_files(
     include_lockfile: bool,
     files: &mut Vec<(String, PathBuf)>,
 ) -> Result<(), String> {
+    if carrot_query::package::foreign_cache::cache_owner(dir).is_some_and(|owner| owner.join("carrot.toml").is_file()) {
+        return Ok(());
+    }
     let entries = std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", source_path_text(dir)))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("cannot read {}: {e}", source_path_text(dir)))?;
@@ -972,6 +1004,24 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_lock_publication_accepts_only_the_same_graph() {
+        let s = Scratch::new("concurrent");
+        let app = s.package("app", "[package]\nname = \"app\"\nversion = \"1.0.0\"\n");
+        let wanted = resolve(&app, None, None, false).unwrap().lock;
+        let planned = || SyncPlan { dir: app.clone(), existing: None, wanted: wanted.clone(), status: Synced::Wrote };
+        let first = planned();
+        let same = planned();
+        let changed = planned();
+        assert_eq!(first.publish().unwrap(), Synced::Wrote);
+        assert_eq!(same.publish().unwrap(), Synced::UpToDate);
+        let mut other = wanted.clone();
+        other.packages[0].version = Some("2.0.0".into());
+        write(&app, &other).unwrap();
+        assert!(changed.publish().unwrap_err().contains("changed during dependency preparation"));
+        assert_eq!(lockfile::read(&app).unwrap(), Some(other));
+    }
+
+    #[test]
     fn differences_name_each_change() {
         let package = |name: &str, deps: &[&str]| LockedPackage {
             name: name.into(),
@@ -1022,6 +1072,10 @@ mod tests {
         fs::write(json.join("src").join("json.ct"), "use text.f\n\nfn f() {}\n").unwrap();
         let app = s.package("app", "[package]\nname = \"app\"\n");
         fs::write(app.join("src").join("app.ct"), "use json.f\n\nfn main() {}\n").unwrap();
+        // Populate the entire directory before the first cached enumeration; filesystem mtimes can be coarse.
+        for name in ["browser", "javascript", "python"] {
+            s.package(&format!("official/{name}"), &format!("[package]\nname = \"{name}\"\n"));
+        }
         // SAFETY: this is the only test of this crate that sets the variable, and it sets it once.
         unsafe { std::env::set_var(package::PACKAGES_ENV, s.0.join("official")) };
 
@@ -1051,6 +1105,21 @@ mod tests {
         );
         assert_eq!(sync(&app, false).unwrap(), Synced::Wrote);
         assert_eq!(sync(&app, true).unwrap(), Synced::UpToDate);
+
+        // A foreign manifest pins the adapter graph even if its binding cache doesn't yet exist. Its potential
+        // graph includes adapters for both native and browser targets, not just for the host of this command.
+        let foreign = s.package("foreign", "[package]\nname = \"foreign_app\"\n");
+        let text = "[package]\nname = \"foreign_app\"\n[foreign.npm]\nkit = \"1\"\n[foreign.pypi]\nwidgets = \"1\"\n";
+        let native_lock = foreign.join("carrot.lock");
+        let proposed = plan_sync(&foreign, Some(text), Mode { offline: true, ..Mode::default() }).unwrap();
+        assert!(!native_lock.exists(), "planning an edit must not write a lockfile");
+        fs::write(foreign.join("carrot.toml"), text).unwrap();
+        assert_eq!(proposed.publish().unwrap(), Synced::Wrote);
+        let lock = lockfile::read(&foreign).unwrap().unwrap();
+        assert_eq!(lock.package("foreign_app").unwrap().dependencies, ["browser", "javascript", "json", "python"]);
+        assert!(lock.package("text").unwrap().official, "transitive official imports are pinned");
+        assert_eq!(sync(&foreign, true).unwrap(), Synced::UpToDate);
+        assert!(plan_sync(&foreign, Some(text.replace("widgets", "other").as_str()), Mode::default()).is_ok());
 
         // An official package is not declared in the manifest.
         fs::write(app.join("carrot.toml"), "[package]\nname = \"app\"\n[dependencies]\nyaml = true\n").unwrap();

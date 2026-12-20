@@ -1,0 +1,30 @@
+use std.env
+use axum_feed.axum_feed_run
+use cpu_count.num_cpus_get
+
+/// Axum decodes JSON. Carrot decides whether the UTF-8 byte lengths are valid.
+c fn carrot_axum_accept_lengths(author_bytes: usize, body_bytes: usize): u8 {
+    if author_bytes > 0 && author_bytes <= 80 && body_bytes > 0 && body_bytes <= 280 {
+        return 1
+    }
+    0
+}
+
+fn main() {
+    let args = env.args()
+    if args.len() != 2 {
+        panic("Expected a loopback port")
+    }
+    let port = u16.parse(args[1].as_str()) orelse 0
+    if port == 0 {
+        panic("Port must be between 1 and 65535")
+    }
+    // A crates.io API imported directly from carrot.toml, without a handwritten binding.
+    let cpus = unsafe { num_cpus_get() }
+    println("Logical CPUs from num_cpus: {}", cpus)
+    // Axum's generic Router and async runtime stay behind a small C-ABI facade.
+    let status = unsafe { axum_feed_run(port) }
+    if status != 0 {
+        panic("Axum server could not start or stopped unexpectedly")
+    }
+}

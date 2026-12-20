@@ -1,0 +1,78 @@
+---
+title: Application tooling
+description: Build command-line applications, layer configuration, observe services, and work with files, subprocesses, or operating systems.
+---
+
+Start a CLI with [`args`](/api/args/index.html) and add [`console`](/api/console/index.html) if you only
+need styled terminal output. Choose [`tui`](/api/tui/index.html) when the application owns a full screen and needs
+layout, focus, and input handling. For application settings, use [`config`](/api/config/index.html) to combine
+sources instead of writing separate precedence rules in each executable.
+
+## Parse a command line
+
+`Args` derives a parser and help text from one struct. The example accepts `--count` and one positional name:
+
+```carrot
+use args.{Arg, Args, Command, Positional}
+
+#[Command(name: "greet", about: "Print a greeting")]
+struct Greet : Args, Deserialize {
+    #[Arg(short: 'n', default: "1", help: "Number of greetings")]
+    count: u32,
+    #[Positional(help: "Name to greet")]
+    name: String,
+}
+
+fn main() {
+    let options = Greet.parse_env()
+    for _i in 0..options.count {
+        println("Hello, {}", options.name)
+    }
+}
+```
+
+Save it as `greet.ct`, then run `carrot run greet.ct -- -n 2 Ada`. The `--` separates Carrot's options
+from your program's. Try `carrot run greet.ct -- --help` to see the generated help.
+
+## CLI and configuration
+
+- [`args`](/api/args/index.html) — define options, flags, positionals, and subcommands; produce help, completions,
+  or man pages from the same command definition.
+- [`console`](/api/console/index.html) — use color, style, progress indicators, and terminal helpers without taking over
+  the screen.
+- [`tui`](/api/tui/index.html) — draw interactive terminal interfaces with layouts, styled text, widgets, charts, and
+  an event loop. The [TUI guide](/packages/tui/) covers terminal setup and headless rendering.
+- [`config`](/api/config/index.html) — layer defaults, files, environment variables, and CLI flags into typed
+  settings. It can report which source supplied a bad value.
+- [`dotenv`](/api/dotenv/index.html) — read `.env` files for a development environment or explicitly load their
+  values into the process. Use `config` if you need more sources or typed precedence rules.
+
+## Processes and files
+
+- [`subprocess`](/api/subprocess/index.html) — run child commands with explicit arguments, pipes, redirection,
+  pipelines, and deadlines. See the [subprocess guide](/packages/subprocess/) for output and cleanup.
+- [`tempfile`](/api/tempfile/index.html) — create temporary files or directories for scratch output with explicit
+  lifetime and cleanup behavior.
+- [`filelock`](/api/filelock/index.html) — coordinate cooperating processes with an advisory file lock. It does not
+  prevent access by programs that don't take the lock.
+- [`mmap`](/api/mmap/index.html) — map a file into memory when you need random access without reading it into a
+  separate buffer first. Mind file lifetimes and concurrent modifications.
+- [`watch`](/api/watch/index.html) — receive filesystem change events for reloaders, development tools, and
+  folder monitors.
+
+## Observe and integrate
+
+- [`log`](/api/log/index.html) — emit structured events and traces. Use logs to investigate an individual request or
+  failure.
+- [`metrics`](/api/metrics/index.html) — record counters, gauges, and histograms for trends and alerts, with Prometheus
+  exposition and OTLP export. Start with the [metrics guide](/packages/metrics/).
+- [`datetime`](/api/datetime/index.html) — represent calendar dates and IANA time zones, including explicit handling
+  of ambiguous local times. Use `std.time` for elapsed time and deadlines.
+- [`linux`](/api/linux/index.html) — use raw POSIX and Linux-specific C ABI bindings when the portable APIs don't
+  expose an OS feature.
+- [`macos`](/api/macos/index.html) — use raw Darwin/BSD POSIX and kqueue bindings for macOS-specific integration.
+- [`windows`](/api/windows/index.html) — call raw Win32 APIs. Use the higher-level Carrot packages where they already
+  cover your operation.
+
+For native bindings, see [platform bindings](/packages/platform-bindings/). For actual desktop windows rather than
+terminal interfaces, see [graphics, audio, and windows](/packages/graphics-and-media/).

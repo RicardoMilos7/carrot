@@ -1,0 +1,100 @@
+// The bridge owns a Rust Future but does not choose or block on an executor.
+// Callers serialize all operations on a handle; only the Waker is shared.
+struct __CarrotRustWake(::std::sync::atomic::AtomicBool);
+
+impl ::std::task::Wake for __CarrotRustWake {
+    fn wake(self: ::std::sync::Arc<Self>) {
+        self.wake_by_ref();
+    }
+    fn wake_by_ref(self: &::std::sync::Arc<Self>) {
+        self.0.store(true, ::std::sync::atomic::Ordering::Release);
+    }
+}
+
+pub struct __CarrotRustFuture<T> {
+    runtime: __CarrotRustRuntime,
+    wake: ::std::sync::Arc<__CarrotRustWake>,
+    future: ::core::option::Option<
+        ::core::pin::Pin<::std::boxed::Box<dyn ::core::future::Future<Output = T> + Send + 'static>>
+    >,
+}
+
+fn __carrot_rust_future_new<T>(
+    future: impl ::core::future::Future<Output = T> + Send + 'static,
+    runtime: __CarrotRustRuntime,
+) -> *mut __CarrotRustFuture<T> {
+    ::std::boxed::Box::into_raw(::std::boxed::Box::new(__CarrotRustFuture {
+        runtime,
+        wake: ::std::sync::Arc::new(__CarrotRustWake(::std::sync::atomic::AtomicBool::new(true))),
+        future: Some(::std::boxed::Box::pin(future)),
+    }))
+}
+
+unsafe fn __carrot_rust_future_notified<T>(state: *const __CarrotRustFuture<T>) -> u8 {
+    u8::from(unsafe { state.as_ref() }.is_some_and(|s| {
+        s.future.is_some() && s.wake.0.load(::std::sync::atomic::Ordering::Acquire)
+    }))
+}
+
+fn __carrot_rust_future_catch<T>(run: impl FnOnce() -> T) -> Option<T> {
+    match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(run)) {
+        Ok(value) => Some(value),
+        Err(payload) => {
+            // An arbitrary Rust panic payload can itself have a panicking
+            // destructor. Do not let a second unwind cross the FFI boundary.
+            if let Err(secondary) = ::std::panic::catch_unwind(
+                ::std::panic::AssertUnwindSafe(|| drop(payload)),
+            ) {
+                ::std::mem::forget(secondary);
+            }
+            None
+        }
+    }
+}
+
+unsafe fn __carrot_rust_future_poll<T>(
+    state: *mut __CarrotRustFuture<T>,
+    complete: impl FnOnce(T) -> i32,
+) -> i32 {
+    let Some(state) = (unsafe { state.as_mut() }) else { return -2 };
+    if state.future.is_none() {
+        return -2;
+    }
+    if !state.wake.0.swap(false, ::std::sync::atomic::Ordering::AcqRel) {
+        return 0;
+    }
+    let waker = ::std::task::Waker::from(state.wake.clone());
+    let result = __carrot_rust_future_catch(|| {
+        let _entered = state.runtime.enter();
+        let future = state.future.as_mut().expect("future is live");
+        match future.as_mut().poll(&mut ::core::task::Context::from_waker(&waker)) {
+            ::core::task::Poll::Pending => 0,
+            ::core::task::Poll::Ready(value) => {
+                drop(state.future.take());
+                complete(value)
+            }
+        }
+    });
+    match result {
+        Some(status) => status,
+        None => {
+            let _ = __carrot_rust_future_catch(|| {
+                let _entered = state.runtime.enter();
+                drop(state.future.take());
+            });
+            -1
+        }
+    }
+}
+
+unsafe fn __carrot_rust_future_free<T>(state: *mut __CarrotRustFuture<T>) -> i32 {
+    if state.is_null() {
+        return -2;
+    }
+    let result = __carrot_rust_future_catch(|| {
+        let mut state = unsafe { ::std::boxed::Box::from_raw(state) };
+        let _entered = state.runtime.enter();
+        drop(state.future.take());
+    });
+    if result.is_some() { 1 } else { -1 }
+}

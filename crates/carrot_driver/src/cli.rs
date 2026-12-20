@@ -382,6 +382,7 @@ pub(crate) fn command() -> Command {
             // Packaging, bindings, and editor tooling.
             package(),
             vendor(),
+            fetch(),
             install(),
             update_cmd(),
             tree_cmd(),
@@ -646,7 +647,7 @@ fn build() -> Command {
                     flag("intel", "With --emit asm: the Intel x86 dialect"),
                     flag("att", "With --emit asm: the AT&T x86 dialect (the default on x86)"),
                     option("emit-ir", "file.ll", "Write the generated LLVM IR to this file"),
-                    option("emit-deps", "file", "Write the files the build read besides the sources (`embed`)"),
+                    option("emit-deps", "file", "Write build input paths (embeds, foreign artifacts, and more)"),
                     Arg::new("timings")
                         .long("timings")
                         .value_name("json|chrome-trace")
@@ -1261,10 +1262,11 @@ fn kind_flags() -> [Arg; 2] {
 
 fn add() -> Command {
     Command::new("add")
-        .about("Add a path or git dependency to carrot.toml")
+        .about("Add a Carrot or foreign registry dependency to carrot.toml")
         .override_usage(
             "carrot add [<name>] --path <dir> [--manifest-path <path>]\n       \
-             carrot add [<name>] --git <url> [--subdir <dir>] [--branch <branch> | --tag <tag> | --rev <commit>] [--manifest-path <path>]",
+             carrot add [<name>] --git <url> [--subdir <dir>] [--branch <branch> | --tag <tag> | --rev <commit>] [--manifest-path <path>]\n       \
+             carrot add <alias> --foreign <registry> --version <req> [--package <coordinate>] [--foreign-option <key=value>] [--target <triple>]",
         )
         .arg(
             Arg::new("name")
@@ -1273,6 +1275,12 @@ fn add() -> Command {
         )
         .args([
             option("path", "dir", "A package directory, relative to the working directory"),
+            option("foreign", "registry", "Use a foreign registry: npm, pypi, crates, or maven"),
+            option("package", "coordinate", "With --foreign: original package name or Maven coordinate (default: the alias)"),
+            option("foreign-option", "key=value", "With --foreign: a registry option as a TOML key-value pair; may repeat")
+                .action(ArgAction::Append),
+            option("target", "triple", "With --foreign: prepare foreign bindings for this build target"),
+            flag("offline", "With --foreign: prepare without downloading registry artifacts"),
             option("git", "url", "A git repository containing a package (at its root unless --subdir is set)"),
             option("subdir", "dir", "With --git: a repository-relative subdirectory containing carrot.toml"),
             option("branch", "branch", "With --git: the branch to pin (default: the repository's default branch)"),
@@ -1306,13 +1314,14 @@ fn add() -> Command {
 fn remove() -> Command {
     Command::new("remove")
         .about("Remove a dependency from carrot.toml and update carrot.lock")
-        .override_usage("carrot remove <name> [--manifest-path <path>]")
+        .override_usage("carrot remove <name> [--foreign <registry>] [--manifest-path <path>]")
         .arg(Arg::new("name").value_name("name").required(true).help("The name `use` reaches the dependency by"))
-        .args([option(
-            "manifest-path",
-            "path",
-            "The carrot.toml to edit, or its directory (default: the nearest one at or above the working directory)",
-        )])
+        .args([
+            option("manifest-path", "path", "The carrot.toml to edit, or its directory (default: nearest package)"),
+            option("foreign", "registry", "Select the foreign dependency table: npm, pypi, crates, or maven"),
+            option("target", "triple", "With --foreign: prepare remaining bindings for this target"),
+            flag("offline", "With --foreign: use the existing registry cache"),
+        ])
         .after_help(
             "Deletes the dependency's one line - in [dependencies], [dev-dependencies], a target table, or \
              [patch] - resolves the graph again, and rewrites carrot.lock. Every other line, comment, and blank \
@@ -1353,6 +1362,23 @@ fn vendor() -> Command {
         .after_help(
             "Resolves the graph, writing carrot.lock as a build does, then copies each git package into \
              vendor/<name>. A build with --offline then reads them without the network (spec/packages.md, PKG23-PKG24).",
+        )
+}
+
+fn fetch() -> Command {
+    Command::new("fetch")
+        .about("Pin foreign registry dependencies and prepare offline editor bindings")
+        .override_usage("carrot fetch [<dir>] [--workspace] [--target <triple>] [--locked] [--offline]")
+        .args([
+            package_dir(),
+            flag("workspace", "Prepare all members of this workspace (also the default at its root)"),
+            option("target", "triple", "Prepare bindings for this target (default: the host)"),
+            flag("locked", "Use existing foreign pins; do not modify carrot.foreign.lock"),
+            flag("offline", "Use only previously cached foreign registry metadata and artifacts"),
+        ])
+        .after_help(
+            "Prepares [foreign.npm], [foreign.pypi], [foreign.crates], and [foreign.maven] dependencies. \
+             No foreign package build or install script is run.",
         )
 }
 

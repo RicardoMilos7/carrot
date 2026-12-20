@@ -1,7 +1,7 @@
 # unicode
 
 Use `use unicode` to navigate UTF-8 by grapheme, measure terminal columns or determine paragraph direction.
-See the [guide](https://github.com/RicardoMilos7/carrot/blob/main/website/src/content/docs/guide/unicode.md) and [rules](https://github.com/RicardoMilos7/carrot/blob/main/spec/unicode.md).
+See the [guide](https://github.com/RicardoMilos7/carrot/blob/main/website/src/content/docs/packages/unicode.md) and [rules](https://github.com/RicardoMilos7/carrot/blob/main/spec/unicode.md).
 
 The checked-in tables use Unicode 15.1.0. No build step or runtime downloads are needed. To regenerate from
 [the UCD distribution](https://www.unicode.org/Public/15.1.0/ucd/), unpack UCD.zip and run from the repository root:

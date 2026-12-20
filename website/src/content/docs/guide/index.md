@@ -1,53 +1,41 @@
 ---
 title: Language guide
-description: A step-by-step tour of Carrot, from variables and control flow to ownership, error handling, generics, and concurrency.
+description: Learn Carrot in order, from expressions and functions to types, ownership, generics, and concurrency.
 ---
 
-The language guide teaches Carrot in reading order. Each chapter introduces one concept with short, runnable examples and
-explains why the language works that way.
+Start with [installation](/getting-started/installation/) and the [quickstart](/getting-started/quickstart/) if you haven't run a Carrot program yet. The chapters below teach the language itself. Find library documentation and tutorials in [Official packages](/packages/).
 
-If you have not installed the compiler yet, start with [installation](/getting-started/installation/) and the
-[quickstart](/getting-started/quickstart/).
+## 1. Start and build a program
 
-## Core language
+- [Basics](/guide/basics/) introduces bindings, primitive types, mutability, and expressions.
+- [Control flow](/guide/control-flow/) covers conditions, loops, `break`, and `continue`.
+- [Functions](/guide/functions/) explains parameters, return values, and default or named arguments.
+- [Strings and formatting](/guide/strings-and-formatting/) covers `String`, `str`, interpolation, and display.
 
-Read these chapters in order if you are new to Carrot:
+## 2. Model data and handle errors
 
-1. [Basics](/guide/basics/) — bindings, primitive types, mutability, and expressions.
-2. [Control flow](/guide/control-flow/) — `if` expressions, `while`, `for` loops, and `break`/`continue`.
-3. [Functions](/guide/functions/) — parameters, return values, default and named arguments.
-4. [Strings and formatting](/guide/strings-and-formatting/) — `String`, `str`, interpolation, and `Display`/`Debug`.
-5. [Structs and methods](/guide/structs-and-methods/) — defining data types, `impl` blocks, and extension methods.
-6. [Enums and match](/guide/enums-and-match/) — tagged unions, exhaustive pattern matching, and `Option`.
-7. [Ownership and borrowing](/guide/ownership/) — moves, copies, shared and mutable borrows, and call-site annotations.
-8. [Error handling](/guide/errors/) — `Result`, `?`, error enums, `AnyError`, and context.
+- [Structs and methods](/guide/structs-and-methods/) and [enums and matches](/guide/enums-and-match/) show how to model data and enumerate possible states.
+- [Ownership and borrowing](/guide/ownership/) explains when a value moves, copies, or can be borrowed.
+- [Errors](/guide/errors/) shows how to return, propagate, and handle a `Result`.
+- [Collections](/guide/collections/) covers `List`, `Map`, `Set`, and slices.
 
-## Abstraction and metaprogramming
+## 3. Reuse code and control execution
 
-9. [Generics and interfaces](/guide/generics-and-interfaces/) — parametric types, interface bounds, and `any`.
-10. [Constant evaluation](/guide/const-evaluation/) — compile-time `const` expressions and target checks.
-11. [Reflection and derives](/guide/reflection-and-derives/) — `@derive` and compile-time type metadata.
-12. [Global variables](/guide/globals/) — `const` and `static` bindings.
-13. [Closures and iterators](/guide/closures-and-iterators/) — anonymous functions, captures, and lazy iterator chains.
+- Learn [closures and iterators](/guide/closures-and-iterators/) and [generics and interfaces](/guide/generics-and-interfaces/) to reuse behavior without duplicating code.
+- Compare [globals](/guide/globals/), [constant evaluation](/guide/const-evaluation/), and [reflection and derives](/guide/reflection-and-derives/) to see what the compiler can do before your program starts.
+- Use [concurrency](/guide/concurrency/) for tasks, threads, and message passing.
 
-## Standard library, concurrency, and projects
+## 4. Build and maintain a project
 
-14. [Collections](/guide/collections/) — `List`, `Map`, `Set`, slices, and sorting.
-15. [Concurrency](/guide/concurrency/) — tasks, channels, `select`, threads, `ThreadLocal`, and parallel iteration.
-16. [Packages and modules](/guide/packages-and-modules/) — `carrot.toml`, dependencies, workspaces, and C interop.
-17. [Arbitrary precision with bignum](/guide/bignum/) — big integers, exact fractions, and decimal calculations.
-18. [Platform bindings](/guide/platform-bindings/) — OS-specific bindings (`linux`, `macos`, `windows`) and `c`.
-19. [Testing](/guide/testing/) — `test` items, `carrot test`, fuzzing, and mutation testing.
+- [Packages and modules](/guide/packages-and-modules/) covers source layout, `carrot.toml`, dependencies, and workspaces.
+- [Testing](/guide/testing/) explains `carrot test`, fuzzing, and checks for weak tests.
+- [Style guide](/guide/style-guide/) gives conventions for everyday code and reviews.
 
 ## Work with other languages
 
-[Language interop](/guide/language-interop/) explains how to call Python, JavaScript (Node and Bun), C#, Swift, or Kotlin from Carrot, and how to call back into Carrot.
+- [Language interop](/guide/language-interop/) helps you choose a bridge and call in either direction.
+- [Foreign packages](/guide/foreign-packages/) walks through npm, PyPI, crates.io, Maven, and offline builds.
+- [Rust interop](/guide/rust-interop/) covers local crates, registry shims, generics, and async calls.
+- [C interop](/guide/c-bridge/) covers headers, linking, ownership, and callbacks.
 
-## Where to go next
-
-- Prefer learning from complete programs? Browse the [examples](/examples/).
-- Coming from another language? Read the [comparison guides](/coming-from/).
-- Writing Carrot code for others to read? Follow the [style guide](/guide/style-guide/) for naming, module layout,
-  error handling, ownership conventions, and test organization.
-- Looking for a CLI flag, standard-library module, or error code? Open the [reference](/reference/).
-- Contributing to the compiler? Start with the [contributor architecture guide](/guide/contributor-architecture/).
+Looking for a complete program? Browse the [examples](/examples/). If you already know another language, start with the [comparison guides](/coming-from/). See [reference](/reference/) for command flags, the standard library, and diagnostics.

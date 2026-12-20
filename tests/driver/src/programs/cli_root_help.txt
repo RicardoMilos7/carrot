@@ -9,7 +9,7 @@ Commands:
   check        Type-check a program and run the memory checks, without generating code [alias: c]
   new          Create a new package [alias: n]
   init         Create a package in an existing directory [alias: i]
-  add          Add a path or git dependency to carrot.toml [alias: a]
+  add          Add a Carrot or foreign registry dependency to carrot.toml [alias: a]
   remove       Remove a dependency from carrot.toml and update carrot.lock [alias: rm]
   fmt          Format source files [alias: f]
   lint         Report common mistakes and style issues, and fix them [alias: l]
@@ -31,6 +31,7 @@ Commands:
   explain      Print the reference entry for an error code or lint [alias: ex]
   package      Write the package's reproducible archive to target/package [alias: pk]
   vendor       Copy the git dependencies into vendor/ for offline builds [alias: v]
+  fetch        Pin foreign registry dependencies and prepare offline editor bindings
   install      Build and install a package's binary targets into <root>/bin [alias: in]
   update       Update one or all dependencies in carrot.lock within their requirements [alias: up]
   tree         Print the dependency tree of a package [alias: tr]

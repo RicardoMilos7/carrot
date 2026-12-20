@@ -37,7 +37,7 @@ dependencies = []
 name = "subprocess"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:52c659eb16c25f6345f2034e03e485367c5c980b1e861ab3f3383fc379371dfe"
+checksum = "sha256:16eef5edd93be0b92da727acfe09d55b7ac6d0afa4deb788efec2e1990073c0d"
 dependencies = []
 
 [[package]]

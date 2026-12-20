@@ -1,0 +1,279 @@
+---
+title: Call Rust from Carrot
+description: Import crates.io packages and local Rust crates, then work with concrete generics and async futures.
+---
+
+Use **`[foreign.crates]`** for a crate published on crates.io and
+**`[rust.crates]`** for a local Rust crate. Both generate a Carrot module and
+link a Rust shim into your native program. Your program calls the shim
+through the C ABI, in the same process, without launching a Rust subprocess.
+
+You'll need Carrot, Cargo, the exact Rust toolchain named in your manifest,
+and your platform's native linker. An online crates.io fetch also needs
+`curl`. Carrot doesn't install these tools for you. The examples below pin
+Rust **1.100.0**, which writes the rustdoc JSON format this version of Carrot
+reads.
+
+## Import your first crates.io package
+
+Create a project with these two files. The key `cpu_count` is the module name
+in Carrot; `num_cpus` is the upstream package and the prefix of its generated
+functions.
+
+`carrot.toml`:
+
+```toml
+[package]
+name = "rust_cpu_demo"
+version = "0.1.0"
+edition = "2027"
+
+[rust]
+toolchain = "1.100.0"
+
+[foreign.crates]
+cpu_count = { package = "num_cpus", version = "=1.17.0" }
+```
+
+`src/main.ct`:
+
+```carrot fragment
+use cpu_count.num_cpus_get
+
+fn main() {
+    println("Logical CPUs: {}", unsafe { num_cpus_get() })
+}
+```
+
+From the project directory:
+
+```sh
+carrot fetch .
+carrot run . --offline --locked
+```
+
+The program prints your machine's logical CPU count. `=1.17.0` means that
+exact release. Cargo version requirements such as `^1.17` also work; check in
+the resulting lockfile to retain your selected versions. When the module
+and package names match, the declaration can be as short as
+`num_cpus = "=1.17.0"`. To control Cargo features, add
+`features = ["feature-name"]` and, if needed, `default-features = false` to the
+inline table. Those settings affect both the rustdoc API and the linked crate.
+Use features that the selected Rust crate actually exposes.
+
+### What gets run, and when?
+
+| Step | What it does |
+| --- | --- |
+| `carrot fetch .` | Resolves the sparse index, verifies crate archives against their SHA-256 digests, and records the graph in `carrot.foreign.lock`. It doesn't execute Rust build scripts or procedural macros. |
+| First trusted `carrot build`, `run`, or `test` | Runs the pinned Rust tools, generates bindings from rustdoc JSON, and builds and links the shim. For registry crates, Cargo works offline from the verified archives. |
+| `carrot check` and the language server | For a registry crate, use the prepared bindings without running Cargo. On a fresh checkout, build once before expecting Rust signatures in completion, hover, or go to definition. |
+
+**Build only Rust code you trust.** The trusted build can execute upstream
+`build.rs` scripts and procedural macros. When a *Carrot dependency* declares
+native Rust crates, the entry project's `[build] allow` must name that
+Carrot package before it can compile them. For example, to trust a Carrot
+package named `telemetry`:
+
+```toml
+[build]
+allow = ["telemetry"]
+```
+
+Commit `carrot.foreign.lock` and `carrot.lock` if generated. Don't commit
+the `target/` cache. On an empty CI cache, run `carrot fetch . --locked`
+with network access before `carrot build . --offline --locked`. The two
+flags do different jobs: `--locked` refuses to change dependency pins;
+`--offline` refuses to download missing registry files. A lockfile doesn't
+contain the archives themselves.
+
+On Windows, when the project cache is too deep for Cargo or the system
+linker, trusted builds compile the registry shim in a short directory
+under `TEMP`. Generated bindings and editor source locations stay in the
+project cache. Native Cargo outputs in the temporary workspace are not
+reused in later invocations. If the temporary path is also too long, set
+`TMP` and `TEMP` to a shorter local directory.
+
+## Bind a local Rust crate
+
+Use the path table instead if you maintain the Rust crate. For a minimal
+example, run `cargo new --lib rust/math --name math` in your Carrot project
+and put this in `rust/math/src/lib.rs`:
+
+```rust
+pub fn double(value: i32) -> i32 {
+    value * 2
+}
+```
+
+Add the local dependency to the Carrot manifest. The path is relative to
+`carrot.toml` and must identify a crate, not just a Cargo workspace:
+
+```toml
+[rust]
+toolchain = "1.100.0"
+
+[rust.crates]
+math = { path = "rust/math" }
+```
+
+```carrot fragment
+use math.math_double
+
+fn main() {
+    println("{}", unsafe { math_double(21) })
+}
+```
+
+Run `carrot run .` to get `42`. You don't need an extra binding-generation
+command: the native build generates and links the shim for you. Unlike a
+registry binding, a local crate's Cargo dependencies are managed by its
+own Cargo project. If you need that Cargo subprocess to stay offline,
+prepare its dependencies first and set `CARGO_NET_OFFLINE=true` when you run
+Carrot. You can check in and verify the local crate's own `Cargo.lock` with
+`cargo fetch --locked` in that crate, but the generated shim is a separate
+Cargo workspace with its own lock. Use `[foreign.crates]` when you need
+Carrot-managed dependency pins.
+
+To inspect the binding without adding it to a build:
+
+```sh
+carrot bindgen --rust rust/math --out math-bindings.ct --shim math-shim --rust-toolchain 1.100.0
+```
+
+This writes the Carrot declarations and the Rust shim project. Don't add the
+generated declarations to `src/` under an alias already generated by the
+manifest. For the other direction, a Rust consumer can call a Carrot
+`c fn` export through the [C ABI](/guide/c-bridge/).
+
+## Work with generics and owned values
+
+Rust generics don't have a single C ABI signature. In a registry manifest,
+`instantiate` lets you pick a concrete version by name. For example:
+
+- `"copy_i32 = identity::<i32>"` chooses an `i32`-to-`i32` version of a public
+  generic free function. Integer const arguments can also be explicit, as
+  in `"scale = numbers::scaled::<i16, 3>"`.
+- `"type AppRouter = Router::<()> { new, has_routes }"` chooses an owned
+  `Router<()>` handle and two methods. This was verified against Axum 0.8.6:
+  create the router, check that it has no routes, then free it.
+
+For the second example, with `[rust] toolchain` set as above:
+
+```toml
+[foreign.crates]
+ax = { package = "axum", version = "=0.8.6", default-features = false, features = ["http1", "json", "tokio"], instantiate = ["type AppRouter = Router::<()> { new, has_routes }"] }
+```
+
+```carrot fragment
+use ax.{axum_app_router_new, axum_app_router_has_routes, axum_app_router_free}
+
+fn main() {
+    unsafe {
+        let app = axum_app_router_new()
+        println("Has routes: {}", axum_app_router_has_routes(app) != 0)
+        axum_app_router_free(app)
+    }
+}
+```
+
+Use a small interface first. Carrot doesn't guess generic arguments, cross the
+ABI with trait objects, or expose lifetime-bearing Rust handles. Rust checks
+the instantiation's trait bounds when the shim compiles. This is how you
+get a concrete signature without accepting an unchecked cast.
+
+For every call, check who owns the value:
+
+- A Rust handle is an opaque `CPtr<T>`. Free an owned result with the generated
+  function, such as `axum_app_router_free`. Never use the handle again after
+  freeing it or passing it by value to a consuming Rust function.
+- A borrowed buffer is a pointer and a length. It must remain valid for the
+  call or for the documented lifetime of the borrow. Don't retain a pointer
+  into an object after changing or freeing it.
+- A returned Rust `String` is a NUL-terminated pointer to Rust-owned storage.
+  Copy it if you need to keep the value, then release the original pointer
+  with the generated `<crate>_string_free`. Don't release it with Carrot's
+  allocator. This form can't return embedded NUL bytes; use a byte buffer
+  with a length for binary data.
+- Use emitted `: C` records only at the layout the binding checks. Ordinary
+  synchronous Rust `Option` and `Result` signatures aren't flattened
+  automatically. Use a typed Rust facade for unsupported values and errors
+  instead of reinterpreting bytes.
+
+## Poll a Rust future when you own the schedule
+
+Add `async = ["lookup = query::lookup"]` to opt a supported public
+`async fn` into generation. A generic async function can take explicit
+arguments, such as `"lookup_u32 = query::lookup::<u32>"`. The future must satisfy
+`Send + 'static` and use owned arguments the ABI can pass. Calls still use
+`unsafe`.
+
+1. **Start:** `<crate>_lookup_start(...)` constructs the future without
+   polling it. Check for null before using the handle. Treat valid owned
+   handle arguments as transferred when you call it.
+2. **Check for a notification:** `<crate>_lookup_is_ready(handle)` means the
+   first poll or a wake notification is available. It doesn't mean the
+   result is complete.
+3. **Poll:** `<crate>_lookup_poll(handle, result, ...)` polls at most once.
+   Schedule another poll under your event loop instead of spinning.
+4. **Free:** `<crate>_lookup_free(handle)` consumes the handle after success,
+   failure, or cancellation. Dropping a pending future does not cancel
+   unrelated tasks it detached. Serialize operations on each handle.
+
+Poll status `0` is pending, `1` is success, and `2` is `Option.None`.
+Negative statuses distinguish a caught Rust unwind (`-1`), invalid or
+consumed state (`-2`), and a Rust error (`-3`). Output storage is written
+only on success. A returned error string uses the same Rust string release
+function. A Rust build configured to abort on panic can still terminate
+the program.
+
+The bridge doesn't start an executor, spawn threads, or wait on a reactor.
+Use the default `async-runtime = "caller"` for runtime-independent futures.
+With `async-runtime = "tokio"`, start from inside a compatible
+application-owned Tokio runtime. The graph must already contain a single
+pinned Tokio with `rt` enabled. The generated handle re-enters that runtime
+for poll and cleanup but doesn't own it or drive its timers and I/O. Use a
+Rust facade if you need to create and run an executor from Carrot.
+
+## Run the full Axum example
+
+The [Axum social-feed project](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-social/axum)
+combines both manifest tables. Carrot imports `num_cpus` directly and owns
+post validation. A local Rust facade owns the Axum 0.8.6 router, HTTP
+requests, and the Tokio runtime, and calls the Carrot validator through a
+C export.
+
+From a Carrot checkout with a built compiler and the pinned Rust toolchain:
+
+```sh
+python3 examples/foreign-social/check_axum.py --carrot ./target/ci/carrot
+```
+
+The smoke check starts a loopback server and exercises health, create,
+list, and invalid input requests. This is a runnable Carrot-to-Rust and
+Rust-to-Carrot boundary, not a claim that every Axum method is automatically
+bindable. On the verified Linux x86-64 run, the first build with archives
+cached took 27.89 s, including rustdoc, shim builds, and linking. A repeat
+on the same compiler took 2.24 s. These are build times, not HTTP throughput.
+
+## Release builds and common errors
+
+Use `carrot build . --release --offline --locked` after populating the
+registry cache. The release build uses a release Rust shim. Build each
+registry shim with the matching native Rust toolchain and linker on the
+target host. Native builds are the supported path: don't use this bridge
+for browser/WASI Wasm or to cross-link a Rust shim from a different host.
+The Axum example records pins for six native targets; its live run above
+was on Linux x86-64.
+
+| What you see | What to check |
+| --- | --- |
+| Binding missing or stale in the editor | Run a trusted native build once. After a manifest change, refresh the lock and build again. The language server doesn't run Cargo. |
+| `E0316` on a registry declaration | Read the cause after the alias: a missing target pin, missing offline cache, failed checksum, invalid feature, or failed shim build need different fixes. Fetch on the intended target with the manifest and lock you expect; never disable a checksum check. |
+| `E0264` on a local crate | Check the path, the exact `[rust] toolchain`, and the first Cargo or rustdoc error in the diagnostic. A toolchain channel such as `stable` isn't an exact pin. |
+| Rust compilation isn't trusted | Only if you trust the dependency's native code, add the **Carrot package name** to the entry manifest's `[build] allow`. |
+| A Rust item wasn't generated | Read the generation note. Select a valid Cargo feature or concrete instantiation, or expose a C-compatible function in a small Rust facade. Don't cast a function pointer to guess a signature. |
+
+See the [C interop guide](/guide/c-bridge/) for layout and pointer rules,
+or return to the [language interop overview](/guide/language-interop/) for
+other package registries.
