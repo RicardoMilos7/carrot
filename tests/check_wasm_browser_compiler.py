@@ -36,7 +36,7 @@ UNIT_TESTS = tuple(item for item in WASI_UNIT_TESTS if not item[0].startswith("w
 )
 
 
-def in_browser(engine, browser, folder, script, expected, cwd, env):
+def in_browser(engine, browser, folder, script, expected, cwd, env, *, chromium_gpu=False):
     # A dedicated ephemeral loopback directory, not the source tree or the
     # user's files. A real HTTP origin allows ESM + fetch of the wasm module.
     page = folder / "index.html"
@@ -97,9 +97,12 @@ await fetch("/__result", {{method: "POST", body: JSON.stringify(result)}});
                         cmd = [browser, "-headless", "-no-remote", "-profile", profile, url]
                     else:
                         cmd = [
-                            browser, "--headless", "--disable-gpu", "--disable-background-networking", "--no-first-run",
+                            browser, "--headless", "--disable-background-networking", "--no-first-run",
                             "--no-proxy-server", "--remote-debugging-port=0", f"--user-data-dir={profile}",
-                            "--no-sandbox", "--disable-dev-shm-usage", url,
+                            "--no-sandbox", "--disable-dev-shm-usage",
+                            *(("--enable-unsafe-webgpu", "--use-angle=swiftshader", "--enable-unsafe-swiftshader")
+                              if chromium_gpu else ("--disable-gpu",)),
+                            url,
                         ]
                     process = subprocess.Popen(cmd, cwd=cwd, env=browser_env, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
                     try:
@@ -122,7 +125,10 @@ await fetch("/__result", {{method: "POST", body: JSON.stringify(result)}});
             server.shutdown()
             thread.join()
     observed = json.loads(reports[0])
-    require(observed == {"ok": True, "text": expected}, f"{engine} {cwd.name}/{folder.name} conformance result: {observed!r}")
+    require(observed.get("ok") is True and isinstance(observed.get("text"), str)
+            and (expected is None or observed["text"] == expected),
+            f"{engine} {cwd.name}/{folder.name} conformance result: {observed!r}")
+    return observed["text"]
 
 
 def program_matrix(carrot, node, profile, cwd, env):
