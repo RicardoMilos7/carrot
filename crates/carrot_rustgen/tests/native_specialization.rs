@@ -153,6 +153,8 @@ fn selects_a_generic_handle_and_only_its_requested_methods() {
             pub fn even(&self) -> bool { self.value % 2 == 0 }
         }
         pub fn seed() -> Holder<i32> { Holder::new(8) }
+        pub struct Borrowed<'a> { pub bytes: &'a [u8] }
+        pub fn borrow(bytes: &[u8]) -> Borrowed<'_> { Borrowed { bytes } }
         "#,
     );
     let shim = generated(
@@ -168,6 +170,8 @@ fn selects_a_generic_handle_and_only_its_requested_methods() {
     assert!(shim.module.contains("fn fixture_unsigned_holder_get(this: CPtr<UnsignedHolder>): u32"));
     assert!(shim.module.contains("fn fixture_seed(): CPtr<IntHolder>"));
     assert!(!shim.module.contains("fixture_unsigned_holder_positive"));
+    assert!(!shim.module.contains("fn fixture_borrow"));
+    assert!(shim.notes.iter().any(|note| note.contains("lifetime would escape")));
     assert_ok(compile(
         &temp.0,
         &shim,
@@ -200,7 +204,7 @@ fn real_axum_router_is_an_owned_direct_handle() {
     assert_ok(
         cargo_tool(&temp.0, "cargo")
             .args(["doc", "--offline", "--locked", "--no-deps", "--lib", "--package", "axum@0.8.6", "--manifest-path"])
-            .arg(facade)
+            .arg(&facade)
             .arg("--target-dir")
             .arg(&target)
             .env("RUSTC_BOOTSTRAP", "1")
@@ -213,23 +217,19 @@ fn real_axum_router_is_an_owned_direct_handle() {
     assert!(shim.module.contains("fn axum_app_router_new(): CPtr<AppRouter>"));
     assert!(shim.module.contains("fn axum_app_router_has_routes(this: CPtr<AppRouter>): u8"));
     fs::create_dir(temp.0.join("src")).unwrap();
-    fs::write(
-        temp.0.join("Cargo.toml"),
-        r#"
-        [package]
-        name = "axum_handle_test"
-        version = "0.1.0"
-        edition = "2024"
-        [dependencies]
-        axum = { version = "=0.8.6", default-features = false, features = ["http1", "json", "tokio"] }
-        "#,
-    )
-    .unwrap();
+    fs::copy(&facade, temp.0.join("Cargo.toml")).unwrap();
+    fs::copy(facade.with_file_name("Cargo.lock"), temp.0.join("Cargo.lock")).unwrap();
     fs::write(
         temp.0.join("src/main.rs"),
         format!("{}\nfn main() {{ let app = axum_app_router_new(); assert_eq!(axum_app_router_has_routes(app), 0); axum_app_router_free(app); }}\n", shim.shim_source),
     ).unwrap();
-    assert_ok(cargo_tool(&temp.0, "cargo").args(["run", "--offline", "--target-dir"]).arg(&target).output().unwrap());
+    assert_ok(
+        cargo_tool(&temp.0, "cargo")
+            .args(["run", "--offline", "--locked", "--target-dir"])
+            .arg(&target)
+            .output()
+            .unwrap(),
+    );
 }
 
 #[test]
@@ -328,7 +328,7 @@ fn rust_async_handles_poll_wake_cancel_and_report_failure_explicitly() {
         assert_eq!(optional, 7);
         assert_eq!(fixture_maybe_free(maybe), 1);
 
-        let checked = fixture_checked_start(b"".as_ptr(), 0);
+        let checked = fixture_checked_start(::core::ptr::null(), 0);
         let mut message = ::core::ptr::null_mut();
         assert_eq!(fixture_checked_poll(checked, &mut result, &mut message), -3);
         assert_eq!(unsafe { ::std::ffi::CStr::from_ptr(message) }.to_str().unwrap(), "empty café�");

@@ -75,7 +75,14 @@ def metadata(root):
                       '[dependencies]\nbackend={package="engine",version="^1.4",optional=true,default-features=false}\n'
                       '[features]\nfast=["dep:backend","backend/simd"]\n',
         "src/lib.rs": '/// The example answer, provided by the optional engine.\n'
-                      'pub fn answer() -> i32 { backend::value() }\n',
+                      'pub fn answer() -> i32 { backend::value() }\n'
+                      'pub fn identity<T>(value: T) -> T { value }\n'
+                      'pub struct Owned<T> { value: T }\n'
+                      'impl<T: Copy> Owned<T> { pub fn new(value: T) -> Self { Self { value } } '
+                      'pub fn read(&self) -> T { self.value } }\n'
+                      'pub async fn delayed(value: i32) -> i32 { let mut wake = false; '
+                      'std::future::poll_fn(|cx| if wake { std::task::Poll::Ready(value) } '
+                      'else { wake = true; cx.waker().wake_by_ref(); std::task::Poll::Pending }).await }\n',
         "build.rs": 'fn main() { if let Some(path) = std::env::var_os("CARROT_CRATE_TEST_MARKER") { '
                     'std::fs::write(path, "compiled").unwrap(); } }\n',
     }
@@ -148,6 +155,43 @@ def verify_lsp(carrot, project, upstream, env):
     assert match is not None and match["range"]["start"] == {"line": 1, "character": 0}, responses[4]
 
 
+def specialization(carrot, root, index, toolchain, env):
+    """Compile and run the actual manifest-to-Carrot generic and async surface."""
+    app = project(root / "specialized", index, toolchain)
+    manifest = app / "carrot.toml"
+    content = manifest.read_text(encoding="utf-8").replace(
+        "default-features = false }",
+        'default-features = false, instantiate = ["copy_i32 = identity::<i32>", '
+        '"type BoxedInt = Owned::<i32> { new, read }"], async = ["later = delayed"] }',
+    )
+    manifest.write_text(content, encoding="utf-8")
+    (app / "src/main.ct").write_text(
+        """use arithmetic.{example_math_copy_i32, example_math_boxed_int_new, example_math_boxed_int_read,
+    example_math_boxed_int_free, example_math_later_start, example_math_later_is_ready,
+    example_math_later_poll, example_math_later_free}
+
+fn main() {
+    let a = unsafe { example_math_copy_i32(17) }
+    let h = unsafe { example_math_boxed_int_new(25) }
+    let b = unsafe { example_math_boxed_int_read(h) }
+    unsafe { example_math_boxed_int_free(h) }
+    let pending = unsafe { example_math_later_start(a + b) }
+    let mut result: i32 = 0
+    let before = unsafe { example_math_later_poll(pending, (&mut result) as CPtr<i32>) }
+    let notified = unsafe { example_math_later_is_ready(pending) }
+    let after = unsafe { example_math_later_poll(pending, (&mut result) as CPtr<i32>) }
+    let stale = unsafe { example_math_later_poll(pending, (&mut result) as CPtr<i32>) }
+    let released = unsafe { example_math_later_free(pending) }
+    println("{} {} {} {} {} {}", before, notified, after, stale, released, result)
+}
+""", encoding="utf-8",
+    )
+    exe = app / ("example" + (".exe" if os.name == "nt" else ""))
+    run(carrot, app, "fetch", ".", "--offline", env=env)
+    run(carrot, app, "build", ".", "--offline", "--locked", "-o", str(exe), env=env)
+    assert subprocess.check_output([exe], cwd=app, text=True, timeout=10).strip() == "0 1 1 -2 1 42"
+
+
 def smoke(carrot, root, toolchain):
     index, archive = metadata(root)
     source = project(root / "app", index, toolchain)
@@ -182,6 +226,8 @@ def smoke(carrot, root, toolchain):
     run(carrot, source, "check", ".", "--offline", "--locked", env=env)
     run(carrot, source, "build", ".", "--release", "--offline", "--locked", "-o", str(target), env=env)
     assert subprocess.check_output([target], cwd=source, text=True, timeout=10).strip() == "42"
+
+    specialization(carrot, root, index, toolchain, env)
 
     # A transitive Carrot crate can never make the entry application's build
     # run its Rust build scripts without an explicit allow entry.

@@ -52,8 +52,8 @@ call; only values cross the bridge. Trailing numeric/boolean and simple nullable
 defaults are projected when the declaration supplies a known literal. Unsupported
 declarations are noted in the generated source, not guessed. For a JSON-compatible public function typed as
 `Any` or absent from the stubs, use the generated `alias.call<Args, ResultType>`
-with explicitly declared Carrot types. Callbacks, class instances, generators,
-and persistent Python object state do not cross this process bridge.
+with explicitly declared Carrot types. Callbacks and generators do not cross the one-shot process bridge. Objects are
+not JSON values: live instance methods use a separate, owned session instead.
 
 Pure-Python wheels are supported by default on x86-64/ARM64 desktop targets.
 For native Linux/macOS wheels explicitly list compatible `wheel_tags` in
@@ -75,6 +75,45 @@ FastAPI from Carrot, then uses a generated Python client to call Carrot from an
 actual ASGI endpoint. Run `python3 examples/foreign-social/check_fastapi.py
 --carrot /absolute/path/to/carrot --python /absolute/path/to/python3.12` from the
 repository root to verify both directions, HTTP, Unicode, and input validation.
+
+### Live Python classes
+
+For a statically declared constructor and methods, the generated class owns one
+CPython worker. Each method or property accesses the same object. There are no
+copyable integer handles or implicit transfers to other workers.
+
+```toml
+[foreign.pypi]
+packaging = { version = "25.0", python = "3.12.16", module = "packaging.version" }
+```
+
+```carrot
+use packaging.Version
+
+fn main(): Result<()> {
+    let mut version = Version.open("1!3.12.0rc1+platform".to_string())?
+    println(version.get_public()?) // 1!3.12.0rc1
+    version.close()?
+    Result.Ok(())
+}
+```
+
+A declared `@property name` maps to `get_name()` and an explicitly annotated
+setter to `set_name(value)`. Annotated attributes have getters. A class that
+declares both synchronous context hooks also exposes `enter(...)`; its
+`__enter__` must return the same instance and `close()` invokes `__exit__`
+exactly once. For `open(...)`, `close()` calls the declared zero-argument
+Python `close` method if available. Dropping the owner terminates its worker;
+call `close()` explicitly when Python cleanup needs to run. The default method
+deadline is ten seconds, adjustable with `set_timeout`. A timeout terminates the
+worker and the instance cannot be reused or replayed.
+
+Live objects are distinct from typed record values. Only directly declared,
+annotated synchronous methods and properties are projected; inheritance-only
+methods, object-returning methods, class/static methods, callbacks and async
+methods requiring a persistent event loop are not projected. Python code
+remains trusted; isolation controls Python startup and bridge resources, not
+what installed application code is allowed to do.
 
 ## Carrot calls Python (local modules)
 

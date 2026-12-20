@@ -1,0 +1,13 @@
+use packaging.Version
+
+fn main(): Result<()> {
+    let mut version = Version.open("1!3.12.0rc1+platform".to_string())?
+    assert_eq(version.get_epoch()?, 1)
+    assert_eq(version.get_major()?, 3)
+    assert_eq(version.get_minor()?, 12)
+    assert(version.get_is_prerelease()?)
+    assert_eq(version.get_local()?.unwrap(), "platform".to_string())
+    println(version.get_public()?)
+    version.close()?
+    Result.Ok(())
+}

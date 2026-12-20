@@ -486,7 +486,13 @@ fn stage_project(
         return Err(unsupported(&project.join("carrot.toml"), dep, target));
     }
     let declarations: Vec<&Dependency> = manifest.foreign.iter().collect();
-    if declarations.is_empty() && edit.is_none() {
+    if declarations.is_empty()
+        && edit.is_none()
+        && matches!(
+            fs::symlink_metadata(project.join(LOCK)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        )
+    {
         return Ok(None);
     }
     if !component(target) || declarations.len() > 256 {
@@ -514,11 +520,12 @@ fn stage_project(
     let lock_path = project.join(LOCK);
     let previous = read_optional(&lock_path, LOCK_LIMIT)?;
     let previous_bytes = previous.as_deref().unwrap_or_default();
-    let before = if previous_bytes.is_empty() {
-        Lock::new()
-    } else {
-        read_lock(previous_bytes).map_err(|e| format!("{}: {e}", lock_path.display()))?
-    };
+    let before = previous
+        .as_deref()
+        .map(read_lock)
+        .transpose()
+        .map_err(|why| format!("{}: {why}", lock_path.display()))?
+        .unwrap_or_default();
     let mut lock = before.clone();
     let mut configured = BTreeMap::new();
     for dep in &manifest.foreign {
@@ -1081,6 +1088,30 @@ mod tests {
     fn ambiguous_pins_are_refused_instead_of_selecting_the_last_field() {
         let refuse = read_lock(br#"{"schema":0,"schema":1,"groups":[]}"#).err().unwrap();
         assert!(refuse.contains("duplicate JSON object key"));
+    }
+
+    #[test]
+    fn a_present_truncated_lock_cannot_silently_repin() {
+        let (p, manifest) = project("[foreign.npm]\nkit = \"1\"");
+        let lock = p.path.join(LOCK);
+        fs::write(&lock, b"").unwrap();
+        let result = prepare_with(&p.path, &manifest, LINUX, MODE, |_, _| unreachable!());
+        assert!(result.err().unwrap().contains(LOCK));
+        assert!(fs::read(lock).unwrap().is_empty());
+    }
+
+    #[test]
+    fn frozen_fetch_rejects_stale_pins_after_the_final_declaration_is_removed() {
+        let (p, manifest) = project("[foreign.npm]\nkit = \"1\"");
+        prepare_with(&p.path, &manifest, LINUX, MODE, mock).unwrap();
+        let path = p.path.join("carrot.toml");
+        fs::write(&path, "[package]\nname = \"app\"\n").unwrap();
+        let updated = parse_manifest(&path).unwrap();
+        let frozen = Mode { locked: true, ..MODE };
+        let result = prepare_with(&p.path, &updated, LINUX, frozen, |_, _| unreachable!());
+        assert!(result.err().unwrap().contains("out of sync"));
+        prepare_with(&p.path, &updated, LINUX, MODE, |_, _| unreachable!()).unwrap();
+        assert!(read_lock(&fs::read(p.path.join(LOCK)).unwrap()).unwrap().is_empty());
     }
 
     #[test]

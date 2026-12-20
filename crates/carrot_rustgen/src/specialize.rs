@@ -185,32 +185,6 @@ pub(crate) fn same_type(a: &Ty, b: &Ty) -> bool {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_a_structured_request_can_reach_generated_rust() {
-        let request = Instantiation::parse("fill_i32 = tools::fill::<i32, 4>").unwrap();
-        assert_eq!(request.alias, "fill_i32");
-        assert_eq!(request.item, "tools::fill");
-        assert_eq!(request.args.len(), 2);
-        for bad in [
-            "f = foo",
-            "x = foo::<{ side_effect() }>",
-            "x = foo::<line!()>",
-            "x = foo::<i32>; mod ex",
-            "x = foo::<Vec<i32>>",
-            "unsafe = foo::<i32>",
-            "f = crate::bad-arg::<i32>",
-            "f = foo::<>",
-            "f = foo::<i32,,u8>",
-        ] {
-            assert!(Instantiation::parse(bad).is_err(), "{bad}");
-        }
-    }
-}
-
 /// Requests a nonblocking, explicitly-polled binding for a public async Rust function.
 #[derive(Clone, Debug)]
 pub struct AsyncBinding {
@@ -235,5 +209,31 @@ impl AsyncBinding {
             return Err("invalid export alias or Rust async function path".into());
         }
         Ok(Self { alias: alias.into(), item: item.into(), args: Vec::new() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_structured_request_can_reach_generated_rust() {
+        let request = Instantiation::parse("fill_i32 = tools::fill::<i32, 4>").unwrap();
+        assert_eq!(request.alias, "fill_i32");
+        assert_eq!(request.item, "tools::fill");
+        assert_eq!(request.args.len(), 2);
+        for bad in [
+            "f = foo",
+            "x = foo::<{ side_effect() }>",
+            "x = foo::<line!()>",
+            "x = foo::<i32>; mod ex",
+            "x = foo::<Vec<i32>>",
+            "unsafe = foo::<i32>",
+            "f = crate::bad-arg::<i32>",
+            "f = foo::<>",
+            "f = foo::<i32,,u8>",
+        ] {
+            assert!(Instantiation::parse(bad).is_err(), "{bad}");
+        }
     }
 }

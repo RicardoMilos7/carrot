@@ -14,6 +14,58 @@ class _CarrotResultTypeError(TypeError):
     """The Python result did not match the statically selected binding schema."""
 
 
+class _CarrotInvalidHandle(RuntimeError):
+    """The operation requires the session's open instance."""
+
+
+class _CarrotMissingCallable(ValueError):
+    """The expected public Python class or binding is not available."""
+
+
+_session_state = None
+
+
+def _session_class(name):
+    value = vars(importlib.import_module(_module_name)).get(name)
+    if not isinstance(value, type):
+        raise _CarrotMissingCallable("expected a declared Python class")
+    return value
+
+
+def _session_open(name, mode, factory):
+    global _session_state
+    if _session_state is not None:
+        raise _CarrotInvalidHandle("session already owns an instance")
+    instance = factory()
+    if type(instance) is not _session_class(name):
+        raise _CarrotResultTypeError("constructor returned a different runtime type")
+    if mode == "context":
+        entered = type(instance).__enter__(instance)
+        if entered is not instance:
+            type(instance).__exit__(instance, None, None, None)
+            raise _CarrotResultTypeError("context returned a different object")
+    _session_state = (name, mode, instance)
+    return True
+
+
+def _session_object(name):
+    if _session_state is None or _session_state[0] != name:
+        raise _CarrotInvalidHandle("instance is missing or has a different type")
+    return _session_state[2]
+
+
+def _session_close():
+    global _session_state
+    state, _session_state = _session_state, None
+    if state is not None:
+        _, mode, instance = state
+        if mode == "context":
+            type(instance).__exit__(instance, None, None, None)
+        elif mode == "close":
+            instance.close()
+    return True
+
+
 def get_callable(name):
     if not name or not name.isascii() or not name.isidentifier() or name.startswith("_"):
         raise ValueError("not a public Python module function")

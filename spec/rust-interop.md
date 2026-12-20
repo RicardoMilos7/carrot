@@ -270,3 +270,48 @@ asynchronous server API.
 ## Rust registry dependencies
 
 Use `[foreign.crates]` for crates.io or an explicitly configured compatible registry. It retains the required `[rust] toolchain` pin and the native trust rule; see [Foreign registry dependencies](foreign-dependencies.md) (FD1–FD6). `[rust.crates]` remains the path-only form.
+
+## RI12. Concrete generics and explicit async bindings
+
+A published crate can opt into a finite set of additional Rust bindings:
+
+```toml
+[foreign.crates]
+example = { version = "=1.2.3", instantiate = ["sum_i32 = math::sum::<i32>", "type IntBox = Boxed::<i32> { new, get }"], async = ["lookup = query::lookup", "next_count = next::<u32>"] }
+```
+
+With `instantiate`, a free function's type and integer const arguments appear
+in Rust declaration order. The generator substitutes types into the ABI
+signature; the pinned Rust compiler checks the actual call, including trait
+bounds. A `type` request creates an opaque, owned handle for a concrete generic
+struct or enum, with its normal `_free` function and only the explicitly
+listed public inherent methods. Type arguments are names of primitives,
+`String`, `()`, or public concrete types in that crate. Nested type expressions,
+trait inference, arbitrary const expressions, borrowed type handles, and
+const-generic type handles are not interpreted as Rust source.
+
+The async option binds public free `async fn` functions with owned, ABI-compatible
+arguments and results. The future must be `Send + 'static`, which Rust checks
+at compile time. The caller owns an opaque future handle:
+
+- `_start(...)` constructs the future without polling it. It returns null on
+  conversion failure or a caught unwind. Owned handle arguments transfer to
+  the Rust call; do not reuse them or free them on the Carrot side.
+- `_is_ready(handle)` reports whether a first poll or wake notification allows
+  another poll. It does not mean the result is complete.
+- `_poll(handle, result, ...)` polls at most once without waiting. Return
+  `0` for pending, `1` for ready, `2` for `Option.None`, `-1` for a Rust
+  unwind, `-2` for a null argument or a consumed future, or `-3` for Rust
+  `Result.Err`. Result storage is written only on success. A `Result` binding
+  accepts an optional error-string output pointer; free a returned string
+  with the generated crate string-free function.
+- `_free(handle)` consumes the handle, including after completion. For a
+  pending task this drops the future, not any detached tasks it spawned.
+  It returns `1` on success, `-1` on a caught destructor unwind, or `-2` for
+  null.
+
+Serialize operations on each handle and do not access it after `_free`. The
+bridge does not create a runtime, spawn a thread, or wait on a reactor. A Rust
+function requiring Tokio or another runtime still needs that runtime in a
+typed Rust facade. Rust panics built with `panic = "abort"` cannot be caught.
+All generated FFI calls remain `unsafe` in Carrot.

@@ -33,6 +33,22 @@ unsafe fn __carrot_rust_future_notified<T>(state: *const __CarrotRustFuture<T>) 
     }))
 }
 
+fn __carrot_rust_future_catch<T>(run: impl FnOnce() -> T) -> Option<T> {
+    match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(run)) {
+        Ok(value) => Some(value),
+        Err(payload) => {
+            // An arbitrary Rust panic payload can itself have a panicking
+            // destructor. Do not let a second unwind cross the FFI boundary.
+            if let Err(secondary) = ::std::panic::catch_unwind(
+                ::std::panic::AssertUnwindSafe(|| drop(payload)),
+            ) {
+                ::std::mem::forget(secondary);
+            }
+            None
+        }
+    }
+}
+
 unsafe fn __carrot_rust_future_poll<T>(
     state: *mut __CarrotRustFuture<T>,
     complete: impl FnOnce(T) -> i32,
@@ -45,7 +61,7 @@ unsafe fn __carrot_rust_future_poll<T>(
         return 0;
     }
     let waker = ::std::task::Waker::from(state.wake.clone());
-    let result = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+    let result = __carrot_rust_future_catch(|| {
         let future = state.future.as_mut().expect("future is live");
         match future.as_mut().poll(&mut ::core::task::Context::from_waker(&waker)) {
             ::core::task::Poll::Pending => 0,
@@ -54,11 +70,11 @@ unsafe fn __carrot_rust_future_poll<T>(
                 complete(value)
             }
         }
-    }));
+    });
     match result {
-        Ok(status) => status,
-        Err(_) => {
-            let _ = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| drop(state.future.take())));
+        Some(status) => status,
+        None => {
+            let _ = __carrot_rust_future_catch(|| drop(state.future.take()));
             -1
         }
     }
@@ -68,8 +84,8 @@ unsafe fn __carrot_rust_future_free<T>(state: *mut __CarrotRustFuture<T>) -> i32
     if state.is_null() {
         return -2;
     }
-    let result = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+    let result = __carrot_rust_future_catch(|| {
         drop(unsafe { ::std::boxed::Box::from_raw(state) });
-    }));
-    if result.is_ok() { 1 } else { -1 }
+    });
+    if result.is_some() { 1 } else { -1 }
 }

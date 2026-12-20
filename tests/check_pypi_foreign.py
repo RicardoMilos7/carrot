@@ -14,6 +14,8 @@ import sys
 import tempfile
 import zipfile
 
+from foreign.lsp_probe import verify_callable
+
 
 REPO = Path(__file__).resolve().parents[1]
 PACKAGE = """[package]
@@ -23,6 +25,7 @@ edition = "2027"
 """
 
 MAIN = """use python.PythonError
+use std.time.Duration
 use fixture
 
 fn main(): Result<()> {
@@ -56,6 +59,31 @@ fn main(): Result<()> {
     assert_eq(fixture.choose_by_int(8)?, 10)
     assert_eq(fixture.choose_by_string("abc".to_string())?, "abc!".to_string())
     fixture.nothing()?
+    let mut counter = fixture.Counter.open(5)?
+    assert_eq(counter.increment()?, 6)
+    counter.set_value(120)?
+    assert_eq(counter.get_value()?, 120)
+    assert_eq(counter.get_revision()?, 2)
+    let mut isolated = fixture.Counter.open(700)?
+    assert_eq(isolated.get_value()?, 700)
+    assert_eq(counter.get_value()?, 120)
+    assert(!counter.in_context()?)
+    isolated.close()?
+    counter.close()?
+    counter.close()?
+    let stale = counter.get_value().unwrap_err().downcast<PythonError>().unwrap()
+    assert_eq(stale, PythonError.ClosedSession)
+    let mut scope = fixture.Counter.enter(3)?
+    assert(scope.in_context()?)
+    scope.close()?
+    let unexpected = fixture.UnexpectedContext.enter().unwrap_err().downcast<PythonError>().unwrap()
+    assert_eq(unexpected, PythonError.ResultType)
+    let mut late = fixture.Counter.open(1)?
+    late.set_timeout(Duration.from_millis(50))
+    let timed = late.slow().unwrap_err().downcast<PythonError>().unwrap()
+    assert_eq(timed, PythonError.TimedOut)
+    let expired = late.get_value().unwrap_err().downcast<PythonError>().unwrap()
+    assert_eq(expired, PythonError.ClosedSession)
     println("typed Python wheel fixture passed")
     Result.Ok(())
 }
@@ -193,6 +221,64 @@ def move_point(point: Point) -> Point:
 
 def name_point(names: Names, point: Point) -> LabeledPoint:
     return LabeledPoint(names["labels"][0], point)
+
+
+class Counter:
+    revision: int
+
+    def __init__(self, value: int) -> None:
+        self._value = value
+        self.revision = 0
+        self._entered = False
+
+    def increment(self, by: int = 1) -> int:
+        '''Increment one particular live object. Previous mutations persist.'''
+        print("ordinary Python output is not the session protocol")
+        self._value += by
+        self.revision += 1
+        return self._value
+
+    @property
+    def value(self) -> int:
+        return self._value
+
+    @value.setter
+    def value(self, value: int) -> None:
+        self._value = value
+        self.revision += 1
+
+    def in_context(self) -> bool:
+        return self._entered
+
+    def __enter__(self) -> Counter:
+        self._entered = True
+        return self
+
+    def __exit__(self, _ty, _value, _tb) -> None:
+        self._entered = False
+        with open({str(marker.with_suffix('.lifecycle'))!r}, "a", encoding="utf-8") as audit:
+            audit.write("exit:" + str(self._value) + "\\n")
+
+    def close(self) -> None:
+        with open({str(marker.with_suffix('.lifecycle'))!r}, "a", encoding="utf-8") as audit:
+            audit.write("close:" + str(self._value) + "\\n")
+
+    def slow(self) -> int:
+        import time
+        time.sleep(2)
+        return self._value
+
+
+class UnexpectedContext:
+    def __init__(self) -> None:
+        pass
+
+    def __enter__(self) -> int:
+        return 3
+
+    def __exit__(self, _ty, _value, _tb) -> None:
+        with open({str(marker.with_suffix('.lifecycle'))!r}, "a", encoding="utf-8") as audit:
+            audit.write("rejected-context-exit\\n")
 """
     digest = make_wheel(mirror, "carrot-fixture", "1.0", {
         "carrot_fixture/__init__.py": same,
@@ -221,8 +307,24 @@ def name_point(names: Names, point: Point) -> LabeledPoint:
     entries = json.loads(next((project / "target").glob("carrot/foreign/v1/*/index.json")).read_text())
     origins = entries["modules"][0]["origins"]
     assert any(o["item"] == "exact" and o["line"] == 9 and o["column"] == 5 and o["file"].endswith("carrot_fixture-stubs/__init__.pyi") for o in origins), origins
+    verify_callable(
+        carrot,
+        project,
+        env,
+        alias="fixture",
+        call="counter.increment(",
+        name="increment",
+        types=("by: i64", "Result<i64>"),
+        docs="Increment one particular live object.",
+        upstream=("Counter.increment", "carrot_fixture-stubs/__init__.pyi"),
+    )
+    assert not marker.exists() and not pth_marker.exists()
     assert "typed Python wheel fixture passed" in run(carrot, project, "run", env, "--offline", "--locked")
     assert marker.read_text(encoding="utf-8") == "runtime only" and not pth_marker.exists()
+    lifecycle = marker.with_suffix(".lifecycle").read_text(encoding="utf-8")
+    assert lifecycle.splitlines() == ["close:700", "close:120", "exit:3", "rejected-context-exit"], lifecycle
+    assert {o["item"] for o in origins} >= {"Counter", "Counter.open", "Counter.enter", "Counter.increment",
+                                             "Counter.get_value", "Counter.set_value", "Counter.close"}
 
     artifact = project / "target/carrot/foreign/v1/artifacts/pypi" / digest
     artifact.write_bytes(artifact.read_bytes() + b"oops")

@@ -672,7 +672,19 @@ impl<'a> Builder<'a> {
             }
             let name = param_name(name, i, &start.names);
             start.names.push(name.clone());
-            self.lower_param(&mut start, api, by_id, &name, &ty).map_err(|why| format!("parameter `{name}` {why}"))?;
+            if ty.tail() == Some("String") && self.is_external(&ty) {
+                let len = unique_name(&format!("{name}_len"), &start.names);
+                start.names.push(len.clone());
+                start.param(&name, "*const u8", "CPtr<u8>");
+                start.param(&len, "usize", "usize");
+                start.prelude.push(format!(
+                    "let {name} = if {len} == 0 {{ ::std::string::String::new() }} else {{ assert!(!{name}.is_null()); ::core::str::from_utf8(unsafe {{ ::core::slice::from_raw_parts({name}, {len}) }}).expect(\"valid UTF-8 input\").to_owned() }};"
+                ));
+                start.args.push(name);
+            } else {
+                self.lower_param(&mut start, api, by_id, &name, &ty)
+                    .map_err(|why| format!("parameter `{name}` {why}"))?;
+            }
         }
         let mut call = format!("{call_path}({})", start.args.join(", "));
         if func.is_unsafe {
@@ -724,10 +736,10 @@ impl<'a> Builder<'a> {
         } else {
             format!("async move {{ ({call}).await }}")
         };
-        let mut body = vec!["::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {".into()];
+        let mut body = vec!["__carrot_rust_future_catch(|| {".into()];
         body.append(&mut start.prelude);
         body.push(format!("__carrot_rust_future_new({future})"));
-        body.push("})).unwrap_or(::core::ptr::null_mut())".into());
+        body.push("}).unwrap_or(::core::ptr::null_mut())".into());
         let start_docs = format!(
             "Create a Rust future without waiting for it. Null means argument conversion failed or Rust panicked. {}",
             item.docs.as_deref().unwrap_or("")
@@ -961,11 +973,19 @@ impl<'a> Builder<'a> {
         by_id: &mut HashMap<u32, usize>,
     ) -> Option<usize> {
         let name = entry.name.clone();
-        let (kind_word, generic) = match &item.kind {
-            Kind::Struct { generic, .. } => ("struct", *generic),
-            Kind::Enum { generic, .. } => ("enum", *generic),
+        let (kind_word, generic, borrowed) = match &item.kind {
+            Kind::Struct { generic, borrowed, .. } => ("struct", *generic, *borrowed),
+            Kind::Enum { generic, borrowed, .. } => ("enum", *generic, *borrowed),
             _ => return None,
         };
+        if borrowed {
+            self.skipped(
+                item,
+                &format!("the {kind_word} `{name}`"),
+                "its Rust lifetime would escape through the C ABI",
+            );
+            return None;
+        }
         if generic {
             self.skipped(item, &format!("the {kind_word} `{name}`"), "it is generic, and C has no generics");
             return None;
