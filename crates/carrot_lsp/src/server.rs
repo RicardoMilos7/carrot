@@ -5,7 +5,7 @@ use crate::json::Json;
 use crate::project::{self, Loc, Package};
 use crate::rpc::{self, code};
 use crate::text::{self, Encoding, LineIndex};
-use carrot_query::{CancelHandle, package::foreign_cache};
+use carrot_query::{CancelHandle, lockfile, package::foreign_cache};
 use carrot_tir::target::{self, Target};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -887,7 +887,7 @@ impl Server {
                         self.publish_empty(&path);
                     }
                 }
-                self.publish_broken();
+                self.publish_broken(root);
                 None
             }
         }
@@ -988,7 +988,14 @@ impl Server {
             self.published.remove(&root);
         }
         if self.owner(&key).is_none() {
-            self.publish_broken();
+            let file = Path::new(&key);
+            let root = project::root_of(file);
+            if self.broken.contains_key(&root) {
+                self.publish_broken(&root);
+            } else {
+                let own = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+                self.publish_broken(&own);
+            }
         }
     }
 
@@ -1091,6 +1098,7 @@ impl Server {
     fn did_change_watched(&mut self, params: &Json) {
         let mut rediscover = false;
         let mut reload = std::collections::BTreeSet::new();
+        let mut locks = std::collections::BTreeSet::new();
         for change in params.get("changes").as_array() {
             let Some(path) = change.get("uri").as_str().and_then(text::uri_to_path) else { continue };
             let kind = change.get("type").as_u32().unwrap_or(2);
@@ -1098,15 +1106,18 @@ impl Server {
             let name = path.file_name().and_then(|n| n.to_str());
             let artifact = foreign_cache::project_for_artifact(&path);
             let is_manifest = name == Some("carrot.toml") && artifact.is_none();
-            let workspace_lock = name == Some("carrot.lock") && artifact.is_none();
             let project_lock = name == Some(foreign_cache::LOCK) && artifact.is_none();
-            if is_manifest || workspace_lock || project_lock || artifact.is_some() {
+            if name == Some(lockfile::FILE_NAME) && artifact.is_none() {
+                if let Some(dir) = path.parent() {
+                    locks.insert(dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()));
+                }
+            } else if is_manifest || project_lock || artifact.is_some() {
                 rediscover |= is_manifest;
                 if let Some(dir) = artifact.or_else(|| path.parent()) {
                     let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
                     let owns_layout = |root: &Path| {
                         root == dir
-                            || ((is_manifest || workspace_lock)
+                            || (is_manifest
                                 && root.starts_with(&dir)
                                 && carrot_query::workspace::lock_dir(root).as_deref() == Ok(dir.as_path()))
                     };
@@ -1135,6 +1146,16 @@ impl Server {
                 self.workspace_symbols_cache.remove(&key);
                 self.reload_containing(&key);
             }
+        }
+        // A graph is loaded with one lockfile, its own root's: a dependency's lockfile does not count. The files are
+        // compared after the whole batch, so a replacement reported as a deletion and a creation is one change.
+        if !locks.is_empty() {
+            let uses_lock =
+                |root: &Path| carrot_query::workspace::lock_dir(root).is_ok_and(|dir| locks.contains(dir.as_path()));
+            reload.extend(
+                self.packages.iter().filter(|p| uses_lock(&p.root) && p.pins_changed()).map(|p| p.root.clone()),
+            );
+            reload.extend(self.broken.keys().filter(|root| uses_lock(root)).cloned());
         }
         for root in reload {
             self.load_package(&root);
@@ -1346,24 +1367,24 @@ impl Server {
     }
 
     /// Shows a package that failed to load on its open files: one error at the start of each.
-    fn publish_broken(&mut self) {
-        let mut out = Vec::new();
-        for (path, doc) in &self.docs {
-            let root = project::root_of(Path::new(path));
-            if let Some(message) = self.broken.get(&root) {
-                let diagnostic = Json::obj()
-                    .with("range", text::range_json(0, 0, 0, 0))
-                    .with("severity", 1)
-                    .with("source", "carrot")
-                    .with("message", format!("cannot load the package: {message}"));
-                out.push(
-                    Json::obj()
-                        .with("uri", doc.uri.as_str())
-                        .with("version", doc.version)
-                        .with("diagnostics", Json::Arr(vec![diagnostic])),
-                );
-            }
-        }
+    fn publish_broken(&mut self, root: &Path) {
+        let Some(message) = self.broken.get(root) else { return };
+        let diagnostic = Json::obj()
+            .with("range", text::range_json(0, 0, 0, 0))
+            .with("severity", 1)
+            .with("source", "carrot")
+            .with("message", format!("cannot load the package: {message}"));
+        let out: Vec<Json> = self
+            .docs
+            .iter()
+            .filter(|(path, _)| project::root_of(Path::new(path)) == root)
+            .map(|(_, doc)| {
+                Json::obj()
+                    .with("uri", doc.uri.as_str())
+                    .with("version", doc.version)
+                    .with("diagnostics", Json::Arr(vec![diagnostic.clone()]))
+            })
+            .collect();
         for params in out {
             self.notify("textDocument/publishDiagnostics", params);
         }

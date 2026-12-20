@@ -9,6 +9,11 @@ with a Language Server Protocol client can use it. Completion after a type's nam
 associated functions, including those it gets from its interfaces, such as `Cli.parse_env` from `Args`. Make sure `carrot` is on your `PATH`, or point the editor at the
 binary by its full path.
 
+The server follows `carrot.lock`. When a command such as `carrot update`, or a Git checkout, changes a dependency's pin,
+completion, navigation, and errors use the new version in every open package that shares the lockfile, and your unsaved
+edits stay. If the new version is not downloaded yet, the error says to run `carrot build`. This needs an editor that
+reports changed files to the server.
+
 ## Visual Studio Code
 
 The repository has a VS Code extension in `editors/vscode`. It adds the Carrot language for `.ct` files, syntax
