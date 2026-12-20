@@ -2,6 +2,7 @@
 const MODULE_SUFFIX = typeof CARROT_CUSTOM_OUTPUT_NAME === "undefined" ? ".wasm" : "";
 const DEFAULT_SOURCE = new URL(import.meta.url.replace(/\.mjs(?:[?#].*)?$/, MODULE_SUFFIX));
 const NODE = typeof process !== "undefined" && Boolean(process.versions?.node);
+const WEBGPU_NAME = "carrot.gpu.webgpu";
 
 const BAD_ARGUMENT = -1;
 const MISSING_FUNCTION = -2;
@@ -278,10 +279,15 @@ export function f64Function(handler) {
 
 /**
  * Load an explicitly selected module. By default, load the .wasm beside this .mjs.
- * Host functions are opt-in, receive copied byte buffers, and have no implicit DOM or network authority.
+ * User host functions are opt-in and receive copied byte buffers. A loader built with the official
+ * GPU package grants browser WebGPU access, but no implicit canvas lookup or network authority.
  */
 export async function instantiate(source = DEFAULT_SOURCE, options = {}) {
     const registry = callbacks(options.functions);
+    const includesWebGpu = typeof CARROT_WEBGPU_FACTORY === "function";
+    if (includesWebGpu && registry.has(WEBGPU_NAME)) {
+        throw new TypeError(`The Carrot WebGPU loader reserves host function ${WEBGPU_NAME}`);
+    }
     const stdout = output(options.stdout, console.log.bind(console));
     const stderr = output(options.stderr, console.error.bind(console));
     const tasks = new Map();
@@ -289,6 +295,7 @@ export async function instantiate(source = DEFAULT_SOURCE, options = {}) {
     let nextTask = 1;
     let nextObject = 1;
     let instance;
+    let webgpu;
     let disposed = false;
     let inGuest = false;
     let started = false;
@@ -318,6 +325,30 @@ export async function instantiate(source = DEFAULT_SOURCE, options = {}) {
         return new Uint8Array(buffer, at, len);
     }
 
+    function cleanup(fn) {
+        // A failed destructor cannot leave the task table or the loader session half closed.
+        try { fn(); } catch { /* WebGPU cleanup is best effort after device loss. */ }
+    }
+
+    function discard(entry) {
+        const callbacks = entry.discards;
+        // Close before invoking callbacks; a late asynchronous registration must clean up at once.
+        entry.discards = null;
+        if (callbacks !== null) for (const fn of callbacks) cleanup(fn);
+    }
+
+    function discardContext(entry) {
+        entry.discards = [];
+        return Object.freeze({
+            onDiscard(fn) {
+                if (typeof fn !== "function") throw new TypeError("Expected WebGPU result cleanup callback");
+                if (entry.delivered) return;
+                if (entry.discards === null) cleanup(fn);
+                else entry.discards.push(fn);
+            },
+        });
+    }
+
     function settle(id, entry, value, failed = false) {
         if (tasks.get(id) !== entry) return; // A canceled task may complete later; never revive it.
         if (failed || !(value instanceof Uint8Array)) entry.status = JS_FAILURE;
@@ -327,6 +358,7 @@ export async function instantiate(source = DEFAULT_SOURCE, options = {}) {
             entry.result = new Uint8Array(value);
             entry.status = 1;
         }
+        if (entry.status !== 1) discard(entry);
         entry.wake();
     }
 
@@ -336,16 +368,18 @@ export async function instantiate(source = DEFAULT_SOURCE, options = {}) {
         const name = span(namePtr, nameLen);
         const request = span(reqPtr, reqLen);
         if (name === null || request === null) return BAD_ARGUMENT;
-        let fn;
-        try { fn = registry.get(utf8.decode(name)); } catch { return BAD_ARGUMENT; }
+        let hostName;
+        try { hostName = utf8.decode(name); } catch { return BAD_ARGUMENT; }
+        const gpuCall = webgpu !== undefined && hostName === WEBGPU_NAME;
+        const fn = gpuCall ? webgpu.invoke : registry.get(hostName);
         if (!fn) return MISSING_FUNCTION;
         if (tasks.size >= MAX_CALLS || nextTask > I32_MAX) return BUSY;
         const id = nextTask++;
-        const entry = {status: 0, result: null, wake: null, completion: null};
+        const entry = {status: 0, result: null, wake: null, completion: null, delivered: false, discards: null};
         entry.completion = new Promise(resolve => { entry.wake = resolve; });
         tasks.set(id, entry);
         try {
-            const value = fn(request.slice(), objects);
+            const value = gpuCall ? fn(request.slice(), objects, discardContext(entry)) : fn(request.slice(), objects);
             if (value != null && typeof value.then === "function") {
                 Promise.resolve(value).then(
                     reply => { try { settle(id, entry, reply); } catch { settle(id, entry, null, true); } },
@@ -410,12 +444,16 @@ export async function instantiate(source = DEFAULT_SOURCE, options = {}) {
             const out = span(dest, bytes.length);
             if (out === null) return BAD_ARGUMENT;
             out.set(bytes);
+            const entry = tasks.get(id);
+            entry.delivered = true;
+            entry.discards = null; // Ownership now belongs to the guest.
             return bytes.length;
         },
         drop(id) {
             const entry = tasks.get(id);
             if (!entry) return INVALID_HANDLE;
             tasks.delete(id);
+            discard(entry);
             entry.wake();
             return 0;
         },
@@ -429,6 +467,9 @@ export async function instantiate(source = DEFAULT_SOURCE, options = {}) {
     instance = await WebAssembly.instantiate(module, {carrot_host: host});
     if (!(instance.exports.memory instanceof WebAssembly.Memory) || typeof instance.exports.carrot_start !== "function") {
         throw new TypeError("Carrot Wasm must export memory and carrot_start");
+    }
+    if (includesWebGpu && options.webgpu !== false) {
+        webgpu = CARROT_WEBGPU_FACTORY(options.webgpu);
     }
 
     function invoke(name, ...args) {
@@ -519,12 +560,20 @@ export async function instantiate(source = DEFAULT_SOURCE, options = {}) {
             return host.poll(id);
         },
         objects,
+        ...(webgpu === undefined ? {} : {
+            /** Resolve an ID explicitly exported by the guest's unsafe WebGPU escape hatch. */
+            webgpuObject(id) {
+                if (disposed) throw new Error("Carrot Wasm session is closed");
+                return webgpu.unsafeObject(id);
+            },
+        }),
         dispose() {
             if (inGuest) throw new Error("Cannot close a running Carrot Wasm session");
             if (disposed) return;
             disposed = true;
-            for (const entry of tasks.values()) entry.wake();
+            for (const entry of tasks.values()) { discard(entry); entry.wake(); }
             tasks.clear();
+            if (webgpu !== undefined) cleanup(() => webgpu.dispose());
             objectTable.clear();
             registry.clear();
             stdout.flush();
