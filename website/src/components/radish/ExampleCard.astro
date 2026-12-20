@@ -75,7 +75,7 @@ const guideHref = example.guide ? base + 'radish/' + example.guide.href : undefi
 ---
 
 <article
-    class:list={['rdx-card', { 'rdx-card-wide': ['sprite-editor', 'screen-stack', 'chart-canvas'].includes(example.id) }]}
+    class="rdx-card"
     id={example.id}
     data-example-card
     data-example-source={example.sourceFile}
@@ -170,7 +170,15 @@ const guideHref = example.guide ? base + 'radish/' + example.guide.href : undefi
 </article>
 
 <style>
-    .rdx-card-wide { grid-column: 1 / -1; }
+    .rdx-card[hidden], .rdx-card.is-open .rdx-preview { display: none; }
+    .rdx-card.is-open .rdx-code { order: -1; }
+    .rdx-card.is-open .rdx-code pre { max-height: calc(100dvh - 17rem); font-size: .88rem; }
+    :global(.enhanced) .rdx-card .rdx-chrome,
+    :global(.enhanced) .rdx-card .rdx-code-toggle { display:none; }
+    .rdx-card .rdx-shot { height:var(--stage-height); margin:auto; }
+    .rdx-card .rdx-shot img { object-fit:contain; }
+    .rdx-card .rdx-provenance { text-align:center; }
+    .rdx-card .rdx-preview:has([data-radish-still][hidden]) .rdx-provenance { display:none; }
     .rdx-provenance {
         font-size: 0.8rem;
         line-height: 1.4;
@@ -187,15 +195,13 @@ const guideHref = example.guide ? base + 'radish/' + example.guide.href : undefi
 		flex-direction: column;
 		min-width: 0;
 		overflow: hidden;
-		border: 1px solid var(--ui-line);
-		border-radius: 1rem;
-		background: var(--ui-paper);
-		box-shadow: 0 0.5rem 1.8rem transparent;
-		transition:
-			border-color 160ms ease,
-			box-shadow 160ms ease;
-		scroll-margin-top: 5.5rem;
-	}
+        border: 2px solid #281a30;
+        border-top: 0;
+        border-radius: 0 0 1.1rem 1.1rem;
+        background: var(--ui-paper);
+        box-shadow: 4px 5px #281a30;
+        scroll-margin-top: 12rem;
+    }
 	:global(.desktop-ui[data-style='night']) .rdx-card,
 	:global(html[data-theme='dark']) .rdx-card {
 		--rdx-str: #9fe3ca;
@@ -204,12 +210,6 @@ const guideHref = example.guide ? base + 'radish/' + example.guide.href : undefi
 		--rdx-num: #ffc48a;
 		--rdx-com: #c99ba9;
 	}
-	.rdx-card:hover,
-	.rdx-card.is-open {
-		border-color: var(--ui-accent);
-		box-shadow: 0 0.9rem 2.4rem var(--ui-shadow);
-	}
-
 	.rdx-preview {
 		margin: 0;
 		border-bottom: 1px solid var(--ui-line);
@@ -254,7 +254,7 @@ const guideHref = example.guide ? base + 'radish/' + example.guide.href : undefi
 	}
 	.rdx-shot {
 		position: relative;
-		aspect-ratio: 900 / 532;
+
 		overflow: hidden;
 		background: var(--ui-bg);
 	}
@@ -385,7 +385,7 @@ const guideHref = example.guide ? base + 'radish/' + example.guide.href : undefi
 		border-radius: 0.55rem;
 		background: var(--ui-accent);
 		color: var(--ui-action-ink);
-		font: 700 0.86rem/1.2 'Schibsted Grotesk', sans-serif;
+		font: 700 0.86rem/1.2 'DM Sans Variable', sans-serif;
 		cursor: pointer;
 		transition:
 			filter 150ms ease,
@@ -450,7 +450,7 @@ const guideHref = example.guide ? base + 'radish/' + example.guide.href : undefi
 		border-radius: 0.4rem;
 		background: var(--ui-paper);
 		color: var(--ui-ink);
-		font: 700 0.72rem/1.3 'Schibsted Grotesk', sans-serif;
+		font: 700 0.72rem/1.3 'DM Sans Variable', sans-serif;
 		cursor: pointer;
 	}
 	.rdx-copy:hover {
@@ -496,6 +496,44 @@ const guideHref = example.guide ? base + 'radish/' + example.guide.href : undefi
 		color: var(--rdx-num);
 	}
 
+    @media (max-width: 32rem) {
+        .rdx-body {padding:.8rem 1rem;}
+        .rdx-meta {margin-bottom:.4rem;}
+        .rdx-points {margin:.55rem 0 .7rem;}
+    }
+    @media (min-width: 50rem) {
+        .rdx-body {
+            display:grid;
+            grid-template-columns: 1fr 1fr;
+            grid-template-areas: "title points" "description points" "actions points";
+            align-items:center;
+            column-gap:3rem;
+            padding:1.15rem 1.5rem;
+        }
+        .rdx-body h2 { grid-area:title; font:750 1.7rem/1.1 'Fraunces Variable',serif; }
+        .rdx-description { grid-area:description; margin:.42rem 0 .58rem; line-height:1.42; }
+        .rdx-points {
+            grid-area:points;
+            align-self:stretch;
+            align-content:center;
+            margin:0;
+            border-left:1px solid var(--ui-line);
+            padding-left:1.7rem;
+            font-size:.9rem;
+        }
+        .rdx-actions {grid-area:actions;}
+        .rdx-meta {grid-area:title;justify-self:end;margin:0;}
+        .rdx-body h2 {padding-right:8.5rem;}
+        .rdx-file {display:none;}
+        .rdx-tag {font-size:.64rem;}
+        .rdx-guide-link {font-size:.9rem;color:var(--ui-accent);}
+    }
+    @media (min-width: 50rem) and (max-width: 72rem) {
+        .rdx-body {padding:1rem;column-gap:1.5rem;}
+        .rdx-points {padding-left:1rem;}
+        .rdx-meta {display:none;}
+        .rdx-body h2 {padding-right:0;}
+    }
 	@media (prefers-reduced-motion: reduce) {
 		.rdx-card,
 		.rdx-code-toggle,

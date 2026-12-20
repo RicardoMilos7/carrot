@@ -7,6 +7,18 @@ The browser runner uses the same Radish `App`, typed messages, and views as the
 desktop runner. The browser owns the frame loop, canvas, and input. Mount the
 app explicitly instead of opening a desktop window. [Try the running examples](../../examples/).
 
+Use the menu or the previous and next arrows to switch apps. The examples
+try WebGPU first. The status below the preview shows which renderer is running.
+If WebGPU is unavailable, the app uses Canvas 2D. To force software rendering,
+select **Stop**, choose **Canvas 2D**, then select **Run example**.
+
+In [Pixel Peaks](../../examples/#peaks),
+choose **Night** to redraw the lake. In [Print workshop](../../examples/#loom),
+choose **Shuffle** to change the pattern or **Inks** to keep the layout and
+change its colors. Select **1:1** to use the original window size. **Save PNG**
+downloads the current frame. The **Carrot source** tab shows the program
+compiled for that example and lets you copy or download it.
+
 ## Build and serve an app
 
 Start from the [browser counter source](https://github.com/RicardoMilos7/carrot/blob/main/packages/radish/browser-examples/counter.ct).

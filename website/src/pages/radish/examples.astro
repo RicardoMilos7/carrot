@@ -7,224 +7,253 @@ const base = import.meta.env.BASE_URL;
 ---
 
 <RadishLayout
-	title="Examples"
-	description="Radish apps you can run in your browser, with the exact Carrot source."
-	page="examples"
+    title="Examples"
+    description="Radish apps you can run in your browser, with the exact Carrot source."
+    page="examples"
 >
-	<div class="radish-examples" data-pagefind-body>
-		<section class="rdx-hero" aria-labelledby="radish-examples-title">
-			<p class="dui-eyebrow"><span aria-hidden="true"></span> RADISH / EXAMPLES</p>
-			<h1 id="radish-examples-title">Examples<span>.</span></h1>
-			<p class="rdx-heading">Run the app.<br />Read the code.</p>
-			<p class="rdx-lede">
-                Run real Carrot WebAssembly, from a typed counter to a calendar and canvas chart. Each demo
-                shows its browser source. WebGPU is preferred; Canvas 2D runs the same app where WebGPU is unavailable.
-			</p>
-			<div class="rdx-chips" aria-label="Collection facts">
-				<span class="rdx-chip">{examples.length} runnable examples</span>
-				<span class="rdx-chip">Real Carrot source</span>
-				<span class="rdx-chip">WebGPU + Canvas 2D</span>
-			</div>
-		</section>
-
-		<section class="rdx-grid" aria-label="Radish examples">
-			{examples.map((example) => <ExampleCard example={example} base={base} />)}
-		</section>
-
-		<section class="rdx-closing" aria-labelledby="rdx-closing-title">
-			<div>
-				<p class="dui-eyebrow"><span aria-hidden="true"></span> KEEP GOING</p>
-				<h2 id="rdx-closing-title">Run them from the repository.</h2>
-				<p>
-					The source files above are built from the Radish package. Use the handbook to mount
-                    a browser app, run on the desktop, or test without a window.
-				</p>
-			</div>
-			<div class="rdx-closing-actions">
-				<a class="rdx-primary" href={base + 'radish/docs/browser/'}>Build for the browser <span aria-hidden="true">↗</span></a>
-				<a class="rdx-secondary" href={base + 'radish/#dui-screens-title'}>Browse screenshots</a>
-			</div>
-		</section>
-	</div>
+    <div class="radish-examples" data-pagefind-body>
+        <h1 id="radish-examples-title">Examples</h1>
+        <div class="example-toolbar">
+            <div class="browse">
+                <button data-step="-1" aria-label="Previous example" title="Previous example">
+                    <svg viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg>
+                </button>
+                <label class="picker">
+                    <svg viewBox="0 0 24 24"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg>
+                    <select id="example-picker" aria-label="Choose example" autocomplete="off">
+                        {examples.map(({id, title}) => <option value={id}>{title}</option>)}
+                    </select>
+                    <svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+                </label>
+                <button data-step="1" aria-label="Next example" title="Next example">
+                    <svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
+                </button>
+                <span data-position></span>
+            </div>
+            <div class="viewer-actions">
+                <button data-view="preview" aria-pressed="true">
+                    <svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="14" rx="2"/><path d="M8 21h8m-4-3v3"/></svg>
+                    Preview
+                </button>
+                <button data-view="code" aria-pressed="false">
+                    <svg viewBox="0 0 24 24"><path d="m6 7-5 5 5 5m12-10 5 5-5 5M14 3l-4 18"/></svg>
+                    Carrot source
+                </button>
+            </div>
+            <button data-size aria-pressed="false" title="Use original window size">1:1</button>
+            <button data-download title="Save PNG">
+                <svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M3 16v4h18v-4"/></svg>
+                <span>Save PNG</span>
+            </button>
+        </div>
+        <section class="rdx-grid" aria-label="Radish examples">
+            {examples.map((example) => <ExampleCard example={example} base={base} />)}
+        </section>
+        <p class="rdx-closing">
+            WebGPU + Canvas 2D · <a href={base + 'radish/docs/browser/'}>Build for the browser</a>
+            · <a href={base + 'radish/#dui-screens-title'}>Browse screenshots</a>
+        </p>
+    </div>
 </RadishLayout>
 
 <script>
-	import { installExampleCopy } from '../../scripts/example-copy';
-	const initExamples = () => {
-		const cards = document.querySelectorAll<HTMLElement>('[data-example-card]');
-		for (const card of cards) {
-			const toggle = card.querySelector<HTMLButtonElement>('[data-example-toggle]');
-			const panel = card.querySelector<HTMLElement>('[data-example-code]');
-			const clearCopy = panel ? installExampleCopy(panel) : undefined;
+    import { installExampleCopy } from '../../scripts/example-copy';
 
-			if (toggle && panel) {
-				toggle.addEventListener('click', () => {
-					const open = toggle.getAttribute('aria-expanded') !== 'true';
-					toggle.setAttribute('aria-expanded', String(open));
-					panel.hidden = !open;
-					if (!open) clearCopy?.();
-					card.classList.toggle('is-open', open);
-				});
-			}
-		}
-	};
+    const viewer = document.querySelector<HTMLElement>('.radish-examples')!;
+    const picker = viewer.querySelector<HTMLSelectElement>('#example-picker')!;
+    const cards = [...viewer.querySelectorAll<HTMLElement>('[data-example-card]')];
+    const size = viewer.querySelector<HTMLButtonElement>('[data-size]')!;
+    const download = viewer.querySelector<HTMLButtonElement>('[data-download]')!;
+    const tabs = viewer.querySelectorAll<HTMLButtonElement>('[data-view]');
+    let current: HTMLElement;
+    const live = (card: HTMLElement) => card.querySelector<HTMLElement>('[data-radish-live]')!;
 
-	if (document.readyState === 'loading') {
-		document.addEventListener('DOMContentLoaded', initExamples, { once: true });
-	} else {
-		initExamples();
-	}
+    function display(code: boolean) {
+        current.classList.toggle('is-open', code);
+        current.querySelector<HTMLElement>('[data-example-code]')!.hidden = !code;
+        current.querySelector<HTMLElement>('[data-example-toggle]')!.setAttribute('aria-expanded', String(code));
+        tabs.forEach(tab => tab.setAttribute('aria-pressed', String((tab.dataset.view === 'code') === code)));
+        size.hidden = code;
+        download.title = code ? 'Save .ct' : 'Save PNG';
+        download.setAttribute('aria-label', download.title);
+        download.querySelector('span')!.textContent = download.title;
+        const url = new URL(location.href);
+        if (code) url.searchParams.set('view', 'code');
+        else url.searchParams.delete('view');
+        url.hash = current.id;
+        history.replaceState(null, '', url);
+    }
+
+    function choose(card: HTMLElement, code = false, play = true) {
+        if (current && current !== card) live(current).dispatchEvent(new Event('reset-example'));
+        current = card;
+        picker.value = current.id;
+        viewer.querySelector('[data-position]')!.textContent =
+            String(picker.selectedIndex + 1).padStart(2, '0') + ' / ' + cards.length;
+        for (const other of cards) other.hidden = other !== current;
+        display(code);
+        if (play && !code) live(current).dispatchEvent(new Event('play-example'));
+    }
+
+    for (const card of cards) {
+        const clear = installExampleCopy(card.querySelector<HTMLElement>('[data-example-code]')!);
+        card.addEventListener('radish-start', () => {
+            if (current !== card) choose(card, false, false);
+        });
+        card.querySelector('[data-example-toggle]')!.addEventListener('click', () => {
+            display(!card.classList.contains('is-open'));
+        });
+        live(card).addEventListener('reset-example', () => clear?.());
+    }
+    tabs.forEach(tab => tab.addEventListener('click', () => {
+        const code = tab.dataset.view === 'code';
+        display(code);
+        if (!code && !live(current).querySelector('canvas')) live(current).dispatchEvent(new Event('play-example'));
+    }));
+    size.addEventListener('click', () => {
+        const actual = viewer.classList.toggle('actual');
+        size.setAttribute('aria-pressed', String(actual));
+        size.textContent = actual ? 'Fit' : '1:1';
+        size.title = actual ? 'Fit preview' : 'Use original window size';
+    });
+    download.addEventListener('click', () => {
+        const a = document.createElement('a');
+        const code = current.classList.contains('is-open');
+        if (code) {
+            a.href = URL.createObjectURL(new Blob([current.querySelector('code')!.textContent!], { type: 'text/plain' }));
+        } else {
+            const canvas = live(current).querySelector('canvas');
+            const image = live(current).querySelector<HTMLImageElement>('img');
+            if (!canvas && !image) return;
+            a.href = canvas ? canvas.toDataURL() : image!.src;
+        }
+        a.download = current.id + (code ? '.ct' : '.png');
+        a.click();
+        if (code) setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    });
+
+    function route() {
+        const card = cards.find(card => card.id === location.hash.slice(1)) ?? cards[0];
+        choose(card, new URL(location.href).searchParams.get('view') === 'code');
+    }
+    picker.addEventListener('change', () => choose(cards[picker.selectedIndex], current.classList.contains('is-open')));
+    for (const button of viewer.querySelectorAll<HTMLButtonElement>('[data-step]')) {
+        button.addEventListener('click', () => {
+            const index = (picker.selectedIndex + Number(button.dataset.step) + cards.length) % cards.length;
+            choose(cards[index], current.classList.contains('is-open'));
+        });
+    }
+    window.addEventListener('hashchange', route);
+    window.addEventListener('pageshow', event => { if (event.persisted) route(); });
+    customElements.whenDefined('radish-live-example').then(() => {
+        viewer.classList.add('enhanced');
+        route();
+    });
 </script>
 
 <style>
-	.radish-examples {
-		padding-bottom: clamp(3rem, 7vw, 5rem);
-	}
-	.rdx-hero {
-		position: relative;
-		isolation: isolate;
-		width: min(100% - 3rem, 76rem);
-		margin-inline: auto;
-		padding-block: clamp(2.75rem, 7vw, 5.25rem) clamp(2rem, 4vw, 3.25rem);
-	}
-	.rdx-hero h1 {
-		margin-top: 0.55rem;
-		color: var(--ui-ink);
-		font-size: clamp(3.1rem, 8vw, 6.6rem);
-		line-height: 0.95;
-		letter-spacing: -0.078em;
-		text-wrap: balance;
-	}
-	.rdx-hero h1 span {
-		color: var(--ui-accent);
-	}
-	.rdx-heading {
-		margin-top: 1rem;
-		color: var(--ui-ink);
-		font-size: clamp(1.4rem, 3.1vw, 2.4rem);
-		font-weight: 700;
-		line-height: 1.06;
-		letter-spacing: -0.045em;
-	}
-	.rdx-lede {
-		max-width: 58ch;
-		margin-top: 0.9rem;
-		color: var(--ui-muted);
-		font-size: 1.04rem;
-		line-height: 1.58;
-	}
-	.rdx-lede strong {
-		color: var(--ui-ink);
-	}
-	.rdx-chips {
-		display: flex;
-		flex-wrap: wrap;
-		gap: 0.45rem;
-		margin-top: 1.25rem;
-	}
-	.rdx-chip {
-		padding: 0.3rem 0.68rem;
-		border: 1px solid var(--ui-line);
-		border-radius: 99px;
-		background: var(--ui-paper);
-		color: var(--ui-muted);
-		font: 0.72rem/1.45 'Fragment Mono', monospace;
-		letter-spacing: 0.02em;
-	}
-	.rdx-grid {
-		display: grid;
-		grid-template-columns: repeat(2, minmax(0, 1fr));
-		align-items: start;
-		gap: 1.35rem;
-		width: min(100% - 3rem, 76rem);
-		margin-inline: auto;
-	}
-	.rdx-closing {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: end;
-		justify-content: space-between;
-		gap: 1.5rem 2rem;
-		width: min(100% - 3rem, 76rem);
-		margin: clamp(2.5rem, 6vw, 4.5rem) auto 0;
-		padding-top: clamp(1.6rem, 3vw, 2.4rem);
-		border-top: 1px solid var(--ui-line);
-	}
-	.rdx-closing > div:first-child {
-		max-width: 48ch;
-	}
-	.rdx-closing h2 {
-		margin: 0.5rem 0 0.55rem;
-		color: var(--ui-ink);
-		font-size: clamp(1.65rem, 3.4vw, 2.6rem);
-		line-height: 1.02;
-		letter-spacing: -0.052em;
-	}
-	.rdx-closing p:not(.dui-eyebrow) {
-		color: var(--ui-muted);
-		line-height: 1.58;
-	}
-	.rdx-closing-actions {
-		display: flex;
-		flex-wrap: wrap;
-		gap: 0.65rem;
-	}
-	.rdx-primary,
-	.rdx-secondary {
-		display: inline-flex;
-		align-items: center;
-		gap: 0.5rem;
-		min-height: 2.75rem;
-		padding: 0.7rem 0.95rem;
-		border: 1px solid var(--ui-line);
-		border-radius: 0.55rem;
-		font-size: 0.9rem;
-		font-weight: 700;
-		line-height: 1.2;
-		text-decoration: none;
-	}
-	.rdx-primary {
-		border-color: var(--ui-accent);
-		background: var(--ui-accent);
-		color: var(--ui-action-ink);
-	}
-	.rdx-secondary {
-		background: var(--ui-paper);
-		color: var(--ui-ink);
-	}
-	.rdx-primary:hover {
-		color: var(--ui-action-ink);
-		filter: brightness(0.94);
-		text-decoration: underline;
-		text-underline-offset: 0.2em;
-	}
-	.rdx-secondary:hover {
-		border-color: var(--ui-accent);
-		color: var(--ui-ink);
-		text-decoration: underline;
-		text-underline-offset: 0.2em;
-	}
-
-	@media (max-width: 54rem) {
-		.rdx-grid {
-			grid-template-columns: minmax(0, 1fr);
-			max-width: 42rem;
-		}
-	}
-	@media (max-width: 33rem) {
-		.rdx-hero,
-		.rdx-grid,
-		.rdx-closing {
-			width: calc(100% - 2rem);
-		}
-		.rdx-hero {
-			padding-block: 2.4rem 1.9rem;
-		}
-		.rdx-hero::before {
-			inset: 8% 0 10% 20%;
-		}
-		.rdx-closing {
-			align-items: start;
-		}
-	}
+    .radish-examples {
+        --stage-height: clamp(17rem, 100dvh - 25.75rem, 39rem);
+        width: min(89vw, 85rem);
+        margin: 1.4rem auto 0;
+        padding-bottom: 3rem;
+    }
+    h1 { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+    .example-toolbar,.browse,.picker,.viewer-actions,.example-toolbar button {
+        display:flex;
+        align-items:center;
+    }
+    .example-toolbar {
+        gap:.72rem;
+        padding:.62rem .9rem;
+        background:#ffdc75;
+        color:#281a30;
+        border:2px solid #281a30;
+        border-radius:1.1rem 1.1rem 0 0;
+        color-scheme:light;
+        box-shadow:4px 5px #281a30;
+    }
+    .example-toolbar button[hidden] {display:none;}
+    .example-toolbar svg {
+        width:1.1rem;
+        height:1.1rem;
+        fill:none;
+        stroke:currentColor;
+        stroke-width:2.2;
+        stroke-linejoin:round;
+        stroke-linecap:round;
+        pointer-events:none;
+    }
+    .browse { min-width:0; gap:.3rem; }
+    .browse span { font:.78rem 'Fragment Mono', monospace; margin-left:.45rem; white-space:nowrap; }
+    .picker { position:relative; min-width:0; }
+    .picker svg { position:absolute; left:.8rem; }
+    .picker svg:last-child {left:auto; right:.7rem;}
+    .example-toolbar :is(select,button) {
+        height:2.4rem;
+        color:inherit;
+        border:0;
+        border-radius:.6rem;
+        background:none;
+        font: 850 .93rem 'Nunito Variable',sans-serif;
+        cursor:pointer;
+        white-space:nowrap;
+        padding:0 .6rem;
+        gap:.46rem;
+        justify-content:center;
+    }
+    .example-toolbar :is(select,button):focus-visible {outline:3px solid #762445;outline-offset:2px;}
+    .example-toolbar select {
+        appearance:none;
+        width:100%;
+        min-width:0;
+        padding:0 2.4rem;
+        background:#fffdf6;
+        border:1.8px solid;
+        font-size:1rem;
+    }
+    .viewer-actions {
+        margin-left:auto;
+        border:1.8px solid;
+        border-radius:.7rem;
+        background:#fffdf6;
+        padding:2px;
+    }
+    .viewer-actions button {height:2rem;padding:0 .85rem;border-radius:.46rem;}
+    .viewer-actions button[aria-pressed=true], .example-toolbar button[data-size][aria-pressed=true] {
+        color:#fffdf6;
+        background:#281a30;
+    }
+    .example-toolbar [data-download] {
+        background:#ff7180;
+        border:1.8px solid;
+        box-shadow:2px 2px;
+        padding-inline:.85rem;
+    }
+    .example-toolbar [data-size] {width:2.5rem;}
+    .example-toolbar button:hover,.picker:hover select {background:#ffe5cf;}
+    .example-toolbar [data-download]:active {transform:translate(2px,2px);box-shadow:none;}
+    .rdx-closing {text-align:center; margin-top:1.75rem;color:var(--ui-muted);font-size:.9rem;}
+    @media(max-width: 67rem) {
+        .radish-examples {width:94%;}
+        .browse span {display:none;}
+    }
+    @media(max-width: 58rem) {
+        .example-toolbar {gap:.4rem;padding:.5rem;}
+        .example-toolbar [data-download] {padding-inline:.55rem;}
+        [data-download] span {display:none;}
+    }
+    @media(max-width: 49rem) {
+        .example-toolbar {flex-wrap:wrap;}
+        .browse {width:100%;}
+        .picker {flex:1;}
+        .viewer-actions {margin:0 auto 0 0;}
+        .viewer-actions button {font-size:.85rem;padding:0 .58rem;}
+        .radish-examples {margin-top:.85rem; --stage-height:clamp(17rem,58vw,26rem);}
+    }
+    @media(max-width: 24rem) {
+        .viewer-actions svg {display:none;}
+        .example-toolbar {gap:.25rem;}
+        .viewer-actions button {padding:0 .4rem;}
+    }
 </style>

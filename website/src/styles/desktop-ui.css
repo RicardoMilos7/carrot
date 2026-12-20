@@ -1,37 +1,37 @@
-/* Radish site: original day/night palette. */
+/* Radish site: Soda Pop day/night palette. */
 html {
-    background: #fff0ee;
+    background: #fff8e9;
 }
 html[data-theme='dark'] {
-    background: #28111c;
+    background: #21182b;
     color-scheme: dark;
 }
 body.radish-site {
-    --ui-bg: #fff0ee;
-    --ui-bg-deep: #ffe5e2;
-    --ui-paper: #fff8f4;
-    --ui-surface: #ffece8;
-    --ui-surface-strong: #f8dce0;
-    --ui-ink: #341221;
-    --ui-ink-strong: #341221;
-    --ui-muted: #67404e;
+    --ui-bg: #fff8e9;
+    --ui-bg-deep: #ffedcd;
+    --ui-paper: #fffdf6;
+    --ui-surface: #fff3db;
+    --ui-surface-strong: #ffdee3;
+    --ui-ink: #281a30;
+    --ui-ink-strong: #281a30;
+    --ui-muted: #61475b;
     --ui-line: #c999a3;
     --ui-line-strong: #b07a86;
-    --ui-accent: #9a1840;
+    --ui-accent: #b91f40;
     --ui-accent-strong: #7d1233;
     --ui-accent-contrast: #fff8f2;
     --ui-action-ink: #fff8f2;
     --ui-glow: #f8a5ae;
-    --ui-accent-2: #9a1840;
+    --ui-accent-2: #b91f40;
     --ui-accent-2-contrast: #fff8f2;
     --ui-accent-2-soft: #fde2e6;
-    --ui-amber: #9a1840;
+    --ui-amber: #b91f40;
     --ui-glow-a: rgba(248, 165, 174, 0.45);
     --ui-glow-b: rgba(248, 165, 174, 0.28);
     --ui-glow-c: rgba(201, 153, 163, 0.22);
     --ui-shadow: #4a162a33;
     --ui-shadow-strong: #4a162a4d;
-    --ui-code-bg: #28111c;
+    --ui-code-bg: #21182b;
     --ui-code-ink: #ffeef0;
     --ui-selection: rgba(154, 24, 64, 0.18);
     color-scheme: light;
@@ -39,15 +39,15 @@ body.radish-site {
     min-height: 100dvh;
     background: var(--ui-bg);
     color: var(--ui-ink);
-    font-family: 'Schibsted Grotesk', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+    font-family: 'DM Sans Variable', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
     transition: background-color 200ms ease, color 180ms ease;
 }
 html[data-theme='dark'] body.radish-site {
-    --ui-bg: #28111c;
-    --ui-bg-deep: #220e17;
-    --ui-paper: #42192c;
-    --ui-surface: #361525;
-    --ui-surface-strong: #4d1f35;
+    --ui-bg: #21182b;
+    --ui-bg-deep: #1a1223;
+    --ui-paper: #35253e;
+    --ui-surface: #2e2037;
+    --ui-surface-strong: #482b46;
     --ui-ink: #ffeef0;
     --ui-ink-strong: #ffeef0;
     --ui-muted: #e4bac5;
@@ -93,7 +93,7 @@ html[data-theme='dark'] body.radish-site {
     overflow-x: clip;
     background: var(--ui-bg);
     color: var(--ui-ink);
-    font-family: 'Schibsted Grotesk', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+    font-family: 'DM Sans Variable', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
     line-height: 1.5;
     transition: background-color 200ms ease, color 180ms ease;
 }
@@ -132,7 +132,7 @@ main.feature {
     color: var(--ui-ink);
     background: var(--ui-bg);
     background: color-mix(in srgb, var(--ui-bg) 86%, transparent);
-    border-bottom: 1px solid var(--ui-line);
+    border-bottom: 0;
     backdrop-filter: blur(18px) saturate(150%);
     -webkit-backdrop-filter: blur(18px) saturate(150%);
 }
@@ -140,27 +140,27 @@ main.feature {
     display: flex;
     align-items: center;
     gap: clamp(0.75rem, 2.4vw, 1.75rem);
-    width: min(100% - 2.5rem, 78rem);
+    width: min(89vw, 85rem);
     margin-inline: auto;
-    min-height: 4.4rem;
+    min-height: 5.75rem;
+    border-bottom: 2px solid;
+    justify-content: space-between;
 }
 .radish-brand {
     display: inline-flex;
     align-items: center;
-    gap: 0.55rem;
+    gap: .24em;
     flex: none;
-    font-size: 1.3rem;
-    font-weight: 700;
+    font: 1000 2.25rem/1 'Nunito Variable', sans-serif;
     letter-spacing: -0.045em;
     color: var(--ui-ink-strong);
     text-decoration: none;
 }
 .radish-brand img {
     display: block;
-    width: 2rem;
-    height: 2rem;
     flex: none;
-    filter: drop-shadow(0 0.2rem 0.4rem var(--ui-shadow));
+    height: auto;
+    width: 1.07em;
 }
 .radish-top .radish-brand:hover {
     color: var(--ui-ink-strong);
@@ -168,15 +168,14 @@ main.feature {
 .radish-top nav {
     display: flex;
     align-items: center;
-    gap: 0.15rem;
-    flex-wrap: wrap;
-    font-size: 0.9rem;
-    font-weight: 500;
+    gap: clamp(.25rem, 1.3vw, 1.5rem);
+    font-size: 1rem;
+    font-weight: 650;
 }
 .radish-top nav a {
     padding: 0.46rem 0.75rem;
     border-radius: 99px;
-    color: var(--ui-muted);
+    color: var(--ui-ink);
     text-decoration: none;
     white-space: nowrap;
     transition: color 150ms ease, background-color 150ms ease, box-shadow 150ms ease;
@@ -191,11 +190,20 @@ main.feature {
     box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ui-accent) 32%, transparent);
     text-decoration: none;
 }
+.pop-github {
+    padding: .5rem 1.2rem;
+    background: var(--ui-paper);
+    border: 2px solid;
+    border-radius: 2rem;
+    box-shadow: 4px 4px var(--ui-ink);
+    font-weight: 700;
+    text-decoration: none;
+    white-space: nowrap;
+}
 .radish-top-tools {
-    margin-left: auto;
     display: flex;
     align-items: center;
-    gap: 0.4rem;
+    gap: .9rem;
     flex: none;
 }
 .radish-theme {
@@ -246,21 +254,16 @@ main.feature {
     color: var(--ui-muted);
     transition: transform 150ms ease, color 150ms ease;
 }
-.desktop-ui .radish-top .radish-carrot:hover {
+.desktop-ui .radish-footer .radish-carrot:hover {
     color: var(--ui-accent);
     text-decoration: underline;
     text-underline-offset: 0.25em;
 }
-.desktop-ui .radish-top .radish-carrot:hover .radish-carrot-arrow {
+.desktop-ui .radish-footer .radish-carrot:hover .radish-carrot-arrow {
     color: var(--ui-accent);
     transform: translate(1px, -1px);
 }
-.radish-footer .radish-footer-carrot img {
-    width: 1.7rem;
-    height: 1.7rem;
-    margin-inline: -0.42rem -0.15rem;
-    display: block;
-}
+
 
 /* ---------- Shared primitives ---------- */
 .dui-eyebrow,
@@ -298,14 +301,11 @@ main.feature {
     font-size: 0.62rem;
     letter-spacing: 0.06em;
 }
-.dui-hero,
 .dui-band-section,
 .dui-gallery,
 .dui-screens,
 .dui-library,
-.dui-cta,
-.radish-page-head,
-.arch-section {
+.dui-cta {
     width: min(100% - 2.5rem, 78rem);
     margin-inline: auto;
 }
@@ -349,7 +349,7 @@ main.feature {
     padding: 0.75rem 1.15rem;
     border-radius: 0.7rem;
     border: 1px solid var(--ui-line);
-    font: 700 0.92rem/1.2 'Schibsted Grotesk', ui-sans-serif, system-ui, sans-serif;
+    font: 700 0.92rem/1.2 'DM Sans Variable', ui-sans-serif, system-ui, sans-serif;
     text-decoration: none;
     transition: transform 160ms ease, box-shadow 160ms ease, background-color 160ms ease, border-color 160ms ease, color 160ms ease;
 }
@@ -397,84 +397,6 @@ main.feature {
     line-height: 1.4;
 }
 
-/* ---------- Hero ---------- */
-.dui-hero {
-    position: relative;
-    isolation: isolate;
-    display: grid;
-    grid-template-columns: minmax(0, 1.02fr) minmax(0, 0.98fr);
-    gap: clamp(2rem, 5vw, 4.5rem);
-    align-items: center;
-    min-height: clamp(32rem, 72vh, 46rem);
-    padding-block: clamp(3.5rem, 8vw, 6.5rem) clamp(3rem, 6vw, 5.5rem);
-}
-.dui-intro h1 {
-    margin-top: 0.9rem;
-    font-size: clamp(3.8rem, 9vw, 8rem);
-    line-height: 0.86;
-    letter-spacing: -0.085em;
-    color: var(--ui-ink-strong);
-    text-wrap: balance;
-}
-.dui-intro h1 span {
-    color: var(--ui-accent);
-}
-.dui-heading {
-    margin-top: 1.35rem;
-    font-size: clamp(1.45rem, 3vw, 2.5rem);
-    line-height: 1.04;
-    letter-spacing: -0.05em;
-    font-weight: 700;
-}
-.dui-heading span {
-    display: block;
-}
-.dui-heading span + span {
-    color: var(--ui-accent);
-}
-.dui-lede {
-    margin-top: 1.1rem;
-    max-width: 44ch;
-    color: var(--ui-muted);
-    font-size: clamp(1rem, 1.4vw, 1.12rem);
-    line-height: 1.62;
-}
-.dui-facts,
-.radish-page-stats {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    margin-top: 2.2rem;
-    padding-top: 1rem;
-    border-top: 1px solid var(--ui-line);
-}
-.dui-facts {
-    max-width: 34rem;
-}
-.dui-facts div,
-.radish-page-stats div {
-    padding-right: 0.9rem;
-    min-width: 0;
-}
-.dui-facts div + div,
-.radish-page-stats div + div {
-    padding-left: 0.9rem;
-    border-left: 1px solid var(--ui-line);
-}
-.dui-facts dt,
-.radish-page-stats dt {
-    color: var(--ui-muted);
-    font: 0.64rem/1.4 'Fragment Mono', ui-monospace, monospace;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-}
-.dui-facts dd,
-.radish-page-stats dd {
-    margin: 0.22rem 0 0;
-    color: var(--ui-ink-strong);
-    font-size: 0.86rem;
-    font-weight: 700;
-    line-height: 1.32;
-}
 .dui-capture {
     position: relative;
     min-width: 0;
@@ -550,41 +472,6 @@ html[data-theme='dark'] .dui-capture .dui-capture-night {
 }
 
 /* ---------- Highlight strip ---------- */
-.dui-highlights {
-    border-block: 1px solid var(--ui-line);
-    background: color-mix(in srgb, var(--ui-surface) 55%, transparent);
-}
-.dui-highlights ul {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: center;
-    gap: 0.4rem 0.55rem;
-    width: min(100% - 2.5rem, 78rem);
-    margin: 0 auto;
-    padding: 0.85rem 0;
-    list-style: none;
-}
-.dui-highlights li {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.55rem;
-    color: var(--ui-muted);
-    font: 0.72rem/1.3 'Fragment Mono', ui-monospace, monospace;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    white-space: nowrap;
-}
-.dui-highlights li + li::before {
-    content: '';
-    width: 0.28rem;
-    height: 0.28rem;
-    border-radius: 50%;
-    background: var(--ui-accent);
-    opacity: 0.7;
-}
-
-/* ---------- Principles band ---------- */
 .dui-band-section {
     padding-block: clamp(3.5rem, 7vw, 6rem);
 }
@@ -837,248 +724,6 @@ html[data-theme='dark'] .dui-capture .dui-capture-night {
     max-width: 52ch;
     color: var(--ui-muted);
     line-height: 1.6;
-}
-
-/* ---------- Page headers (examples, architecture) ---------- */
-.radish-page-head {
-    position: relative;
-    padding-block: clamp(3rem, 7vw, 5.5rem) clamp(2.5rem, 5vw, 4rem);
-}
-.radish-page-head-grid {
-    display: grid;
-    grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr);
-    gap: clamp(1.5rem, 5vw, 4rem);
-    align-items: end;
-    margin-top: 0.9rem;
-}
-.radish-page-head h1 {
-    font-size: clamp(3.2rem, 8vw, 6.2rem);
-    line-height: 0.9;
-    letter-spacing: -0.075em;
-}
-.radish-page-head h1 span {
-    color: var(--ui-accent);
-}
-.radish-page-lede {
-    max-width: 48ch;
-    padding-bottom: 0.35rem;
-    color: var(--ui-muted);
-    font-size: clamp(1.05rem, 1.7vw, 1.3rem);
-    line-height: 1.55;
-}
-
-/* ---------- Architecture ---------- */
-.arch-section {
-    padding-block: clamp(2.5rem, 5.5vw, 4.5rem);
-}
-.arch-flow {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 0.9rem;
-    margin: 0;
-    padding: 0;
-    list-style: none;
-}
-.arch-flow li {
-    position: relative;
-    display: flex;
-    flex-direction: column;
-    gap: 0.55rem;
-    padding: 1.3rem;
-    border: 1px solid var(--ui-line);
-    border-radius: 1.1rem;
-    background: var(--ui-paper);
-    box-shadow: 0 0.3rem 0 var(--ui-line);
-}
-.arch-flow li:not(:last-child)::after {
-    content: '→';
-    position: absolute;
-    top: 50%;
-    right: -0.76rem;
-    z-index: 1;
-    display: grid;
-    place-items: center;
-    width: 1.45rem;
-    height: 1.45rem;
-    border-radius: 50%;
-    border: 1px solid var(--ui-line);
-    background: var(--ui-bg);
-    color: var(--ui-accent);
-    font-size: 0.82rem;
-    transform: translateY(-50%);
-}
-.arch-step {
-    color: var(--ui-accent);
-    font: 700 0.72rem/1 'Fragment Mono', ui-monospace, monospace;
-    letter-spacing: 0.08em;
-}
-.arch-flow h3 {
-    font-size: 1.2rem;
-    letter-spacing: -0.03em;
-}
-.arch-flow p {
-    color: var(--ui-muted);
-    font-size: 0.9rem;
-    line-height: 1.58;
-}
-.arch-flow-note {
-    margin-top: 1.25rem;
-    color: var(--ui-muted);
-    font-size: 0.88rem;
-    line-height: 1.55;
-}
-.arch-grid {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 1rem;
-}
-.arch-card {
-    padding: clamp(1.3rem, 3vw, 2rem);
-    border: 1px solid var(--ui-line);
-    border-radius: 1.2rem;
-    background: var(--ui-paper);
-    box-shadow: 0 0.35rem 0 var(--ui-line);
-}
-.arch-card-label {
-    color: var(--ui-accent);
-    font: 700 0.7rem/1.3 'Fragment Mono', ui-monospace, monospace;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-}
-.arch-card h3 {
-    margin-top: 0.55rem;
-    font-size: clamp(1.25rem, 2.2vw, 1.55rem);
-    letter-spacing: -0.04em;
-}
-.arch-card p:last-child {
-    margin-top: 0.65rem;
-    color: var(--ui-muted);
-    line-height: 1.62;
-    font-size: 0.94rem;
-}
-.arch-split {
-    display: grid;
-    grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.15fr);
-    gap: clamp(2rem, 5vw, 4.5rem);
-    align-items: center;
-}
-.arch-split-copy h2 {
-    margin-top: 0.7rem;
-    font-size: clamp(2rem, 4vw, 3.2rem);
-    line-height: 1;
-    letter-spacing: -0.06em;
-}
-.arch-split-copy > p:not(.dui-eyebrow) {
-    margin-top: 1rem;
-    color: var(--ui-muted);
-    line-height: 1.65;
-}
-.arch-checklist {
-    display: flex;
-    flex-direction: column;
-    gap: 0.55rem;
-    margin: 1.2rem 0 1.4rem;
-    padding: 0;
-    list-style: none;
-}
-.arch-checklist li {
-    position: relative;
-    padding-left: 1.4rem;
-    font-size: 0.94rem;
-    line-height: 1.45;
-}
-.arch-checklist li::before {
-    content: '✓';
-    position: absolute;
-    left: 0;
-    color: var(--ui-accent-2);
-    font-weight: 700;
-}
-.arch-code {
-    min-width: 0;
-}
-.arch-code figure {
-    margin: 0;
-    overflow: hidden;
-    border: 1px solid var(--ui-line);
-    border-radius: 1.1rem;
-    background: var(--ui-paper);
-    box-shadow: 0 1.25rem 3rem var(--ui-shadow);
-}
-.arch-code figcaption {
-    padding: 0.7rem 1rem;
-    border-bottom: 1px solid var(--ui-line);
-    background: var(--ui-surface);
-    color: var(--ui-muted);
-    font-family: 'Fragment Mono', ui-monospace, monospace;
-    font-size: 0.76rem;
-    letter-spacing: 0.04em;
-}
-.arch-code pre {
-    margin: 0;
-    padding: 1.2rem;
-    border-radius: 0;
-    font-size: 0.82rem;
-    line-height: 1.65;
-    overflow-x: auto;
-}
-.arch-backend-grid {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 1rem;
-}
-.arch-backend {
-    padding: 1.25rem;
-    border: 1px solid var(--ui-line);
-    border-radius: 1rem;
-    background: var(--ui-paper);
-    box-shadow: 0 0.3rem 0 var(--ui-line);
-}
-.arch-backend-head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.5rem;
-}
-.arch-backend-head code {
-    color: var(--ui-ink-strong);
-    font-family: 'Fragment Mono', ui-monospace, monospace;
-    font-size: 0.8rem;
-}
-.arch-backend-head span {
-    padding: 0.16rem 0.5rem;
-    border: 1px solid var(--ui-line);
-    border-radius: 99px;
-    background: color-mix(in srgb, var(--ui-accent) 10%, transparent);
-    color: var(--ui-accent);
-    font: 0.64rem/1.3 'Fragment Mono', ui-monospace, monospace;
-    letter-spacing: 0.05em;
-    text-transform: uppercase;
-}
-.arch-backend p {
-    margin-top: 0.75rem;
-    color: var(--ui-muted);
-    font-size: 0.9rem;
-    line-height: 1.58;
-}
-.arch-backend-note {
-    margin-top: 1.3rem;
-    max-width: 68ch;
-    color: var(--ui-muted);
-    font-size: 0.88rem;
-    line-height: 1.6;
-}
-.arch-backend-note a {
-    margin-left: 0.3rem;
-    color: var(--ui-accent);
-    font-weight: 700;
-    text-decoration: none;
-    white-space: nowrap;
-}
-.arch-backend-note a:hover {
-    text-decoration: underline;
-    text-underline-offset: 0.2em;
 }
 
 /* ---------- Documentation ---------- */
@@ -1357,24 +1002,14 @@ html[data-theme='dark'] .dui-capture .dui-capture-night {
 
 /* ---------- Responsive ---------- */
 @media (max-width: 66rem) {
-    .dui-hero,
-    .dui-gallery,
-    .arch-split,
-    .radish-page-head-grid {
+    .dui-gallery {
         grid-template-columns: minmax(0, 1fr);
-    }
-    .dui-hero {
-        min-height: 0;
-        padding-block: clamp(2.75rem, 7vw, 4.25rem) clamp(2.5rem, 5vw, 3.5rem);
     }
     .dui-capture {
         width: min(100%, 42rem);
     }
     .dui-gallery-copy > p:not(.dui-eyebrow) {
         max-width: 55ch;
-    }
-    .radish-page-lede {
-        padding-bottom: 0;
     }
     .dui-guide-grid {
         grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1386,20 +1021,12 @@ html[data-theme='dark'] .dui-capture .dui-capture-night {
         gap: 0.75rem;
     }
     .dui-band,
-    .arch-grid,
-    .arch-backend-grid,
     .dui-screens-grid {
         grid-template-columns: minmax(0, 1fr);
     }
     .dui-shot,
     .dui-shot-wide {
         grid-column: span 1;
-    }
-    .arch-flow {
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-    .arch-flow li::after {
-        display: none;
     }
     .radish-docs {
         grid-template-columns: minmax(0, 1fr);
@@ -1424,6 +1051,7 @@ html[data-theme='dark'] .dui-capture .dui-capture-night {
 }
 @media (max-width: 48rem) {
     .radish-top-inner {
+        min-height: 4rem;
         width: calc(100% - 1.5rem);
         flex-wrap: wrap;
         gap: 0.5rem 0.75rem;
@@ -1433,6 +1061,7 @@ html[data-theme='dark'] .dui-capture .dui-capture-night {
         font-size: 1.18rem;
     }
     .radish-top nav {
+        font-size: .92rem;
         order: 4;
         width: 100%;
         justify-content: flex-start;
@@ -1451,15 +1080,11 @@ html[data-theme='dark'] .dui-capture .dui-capture-night {
     .radish-carrot {
         padding: 0.2rem 0.1rem;
     }
-    .dui-hero,
-    .dui-highlights ul,
     .dui-band-section,
     .dui-gallery,
     .dui-screens,
     .dui-library,
     .dui-cta,
-    .radish-page-head,
-    .arch-section,
     .radish-footer-inner,
     .radish-footer-note {
         width: calc(100% - 2rem);
@@ -1470,9 +1095,6 @@ html[data-theme='dark'] .dui-capture .dui-capture-night {
     }
 }
 @media (max-width: 38rem) {
-    .dui-intro h1 {
-        font-size: clamp(3.2rem, 16vw, 4.8rem);
-    }
     .dui-actions {
         flex-direction: column;
         align-items: stretch;
@@ -1480,22 +1102,8 @@ html[data-theme='dark'] .dui-capture .dui-capture-night {
     .dui-actions :where(a, button) {
         width: 100%;
     }
-    .dui-facts,
-    .radish-page-stats {
-        grid-template-columns: minmax(0, 1fr);
-    }
-    .dui-facts div,
-    .radish-page-stats div {
-        padding: 0.55rem 0;
-    }
-    .dui-facts div + div,
-    .radish-page-stats div + div {
-        padding-left: 0;
-        border-left: 0;
-        border-top: 1px solid var(--ui-line);
-    }
-    .dui-guide-grid,
-    .arch-flow {
+
+    .dui-guide-grid {
         grid-template-columns: minmax(0, 1fr);
     }
     .dui-guide-grid a {
@@ -1535,4 +1143,28 @@ html[data-theme='dark'] .dui-capture .dui-capture-night {
         animation: none !important;
         scroll-behavior: auto;
     }
+}
+
+.dui-section-heading h2, .dui-gallery-copy h2, .dui-cta h2, .radish-docs article h1 {
+    font-family: 'Fraunces Variable', serif;
+}
+.dui-band-card h3, .dui-guide-grid strong { font-family: 'Nunito Variable', sans-serif; font-weight:900; }
+@media (max-width: 62rem) {
+    .radish-top-inner { width:94%; gap: .45rem; }
+    .radish-brand { font-size:1.75rem; }
+    .radish-top nav a { padding-inline:.4rem; }
+}
+@media (max-width:48rem) {
+    .radish-top-inner { justify-content:space-between; flex-wrap:nowrap; }
+    .radish-top nav { order:0; width:auto; gap:.3rem; }
+    .radish-top-tools { margin:0; gap:.3rem; }
+    .pop-github { display:none; }
+}
+@media (max-width: 31rem) {
+    .radish-top-inner { flex-wrap:wrap; }
+    .radish-top nav { order:3; width:100%; justify-content:center; gap:1.2rem; font-size:.85rem; }
+    .radish-top nav a { padding:.25rem; }
+    .pop-github { display:inline-flex; font-size:.8rem; padding:.3rem .8rem; box-shadow:2px 2px; }
+    .radish-brand { font-size:clamp(1.2rem,6.6vw,1.7rem); }
+    .radish-theme { width:2rem; }
 }
