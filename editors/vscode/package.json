@@ -77,6 +77,11 @@
           "default": "",
           "description": "The carrot executable: the language server is `<path> lsp`, and the lenses run it. Empty means `carrot` on PATH."
         },
+        "carrot.target": {
+          "type": "string",
+          "default": "",
+          "description": "Target analyzed by the language server, e.g. wasm32-browser. Empty means the current machine."
+        },
         "carrot.inlayHints.types": {
           "type": "boolean",
           "default": true,

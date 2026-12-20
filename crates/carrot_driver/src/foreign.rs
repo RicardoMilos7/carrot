@@ -29,6 +29,7 @@ pub(super) struct Context<'a> {
     pub previous: &'a [Artifact],
     /// Permits native compilation for an explicitly trusted project, not during checking or fetching.
     pub build: bool,
+    pub release: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -61,13 +62,633 @@ pub(super) fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, String>
         return Err(format!("{} is not a regular file within the size limit", path.display()));
     }
     let mut data = Vec::new();
-    File::open(path)
-        .map_err(path_error)?
-        .take(limit as u64 + 1)
-        .read_to_end(&mut data)
-        .map_err(path_error)?;
+    File::open(path).map_err(path_error)?.take(limit as u64 + 1).read_to_end(&mut data).map_err(path_error)?;
     if data.len() > limit {
         return Err(format!("{} exceeds the size limit", path.display()));
     }
     Ok(data)
+}
+
+const LOCK: &str = "carrot.foreign.lock";
+const SCHEMA: u32 = 1;
+const CACHE: &str = "target/carrot/foreign/v1";
+const LOCK_LIMIT: usize = 4 * 1024 * 1024;
+const MANIFEST_LIMIT: usize = 2 * 1024 * 1024;
+const SOURCE_LIMIT: usize = 4 * 1024 * 1024;
+const TOTAL_SOURCE_LIMIT: usize = 32 * 1024 * 1024;
+const MAX_GROUPS: usize = 4096;
+const MAX_ARTIFACTS: usize = 8192;
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct Key {
+    target: String,
+    kind: Kind,
+    alias: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Pin {
+    config: String,
+    artifacts: Vec<Artifact>,
+}
+
+type Lock = BTreeMap<Key, Pin>;
+
+#[derive(Clone, Copy)]
+pub(super) struct Mode {
+    pub offline: bool,
+    pub locked: bool,
+    pub build: bool,
+    pub release: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Outcome {
+    pub inputs: Vec<String>,
+    pub link_libs: Vec<String>,
+    pub aliases: usize,
+}
+
+impl Outcome {
+    pub(super) fn extend(&mut self, other: Self) {
+        push_unique(&mut self.inputs, other.inputs);
+        push_unique(&mut self.link_libs, other.link_libs);
+        self.aliases += other.aliases;
+    }
+}
+
+fn push_unique<T: Ord + Clone>(into: &mut Vec<T>, from: impl IntoIterator<Item = T>) {
+    let mut have: BTreeSet<T> = into.iter().cloned().collect();
+    into.extend(from.into_iter().filter(|item| have.insert(item.clone())));
+}
+
+fn fingerprint(dep: &Dependency) -> String {
+    let opts = dep
+        .options
+        .iter()
+        .map(|(key, value)| {
+            let value = match value {
+                OptionValue::Text(s) => Json::from(s.as_str()),
+                OptionValue::Flag(b) => Json::from(*b),
+                OptionValue::List(items) => Json::Arr(items.iter().map(|s| Json::from(s.as_str())).collect()),
+            };
+            (key.clone(), value)
+        })
+        .collect();
+    digest(
+        Json::obj()
+            .with("kind", dep.kind.name())
+            .with("alias", dep.alias.as_str())
+            .with("package", dep.package.as_str())
+            .with("requirement", dep.version.as_str())
+            .with("options", Json::Obj(opts))
+            .to_text()
+            .as_bytes(),
+    )
+}
+
+fn locked_artifact(a: &Artifact) -> Json {
+    Json::obj()
+        .with("package", a.package.as_str())
+        .with("version", a.version.as_str())
+        .with("source", a.source.as_str())
+        .with("sha256", a.sha256.as_str())
+        .with("dependencies", Json::Arr(a.dependencies.iter().map(|dep| Json::from(dep.as_str())).collect()))
+}
+
+fn lock_text(lock: &Lock) -> String {
+    let groups = lock
+        .iter()
+        .map(|(key, pin)| {
+            Json::obj()
+                .with("target", key.target.as_str())
+                .with("kind", key.kind.name())
+                .with("alias", key.alias.as_str())
+                .with("config_sha256", pin.config.as_str())
+                .with("artifacts", Json::Arr(pin.artifacts.iter().map(locked_artifact).collect()))
+        })
+        .collect();
+    format!("{}\n", Json::obj().with("schema", SCHEMA).with("groups", Json::Arr(groups)).to_pretty())
+}
+
+fn is_hex_hash(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn json_text<'a>(j: &'a Json, field: &str) -> Result<&'a str, String> {
+    j.get(field).as_str().filter(|s| !s.is_empty()).ok_or_else(|| format!("missing or invalid `{field}`"))
+}
+
+fn json_array<'a>(j: &'a Json, field: &str, limit: usize) -> Result<&'a [Json], String> {
+    match j.get(field) {
+        Json::Arr(a) if a.len() <= limit => Ok(a),
+        _ => Err(format!("missing or oversized array `{field}`")),
+    }
+}
+
+fn component(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value.as_bytes()[0].is_ascii_alphanumeric()
+        && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn canonical_graph(graph: &mut [Artifact]) -> Result<(), String> {
+    if graph.is_empty() || graph.len() > MAX_ARTIFACTS {
+        return Err("missing or oversized artifact graph".into());
+    }
+    let valid = |text: &str, max| !text.is_empty() && text.len() <= max && !text.chars().any(char::is_control);
+    let mut ids = BTreeSet::new();
+    for a in graph.iter() {
+        if !valid(&a.package, 2048)
+            || !valid(&a.version, 256)
+            || !valid(&a.source, 4096)
+            || !is_hex_hash(&a.sha256)
+            || !ids.insert(a.package.as_str())
+        {
+            return Err(format!("invalid or duplicate pinned artifact `{}`", a.package));
+        }
+    }
+    let mut edges = 0usize;
+    for a in graph.iter() {
+        edges = edges.saturating_add(a.dependencies.len());
+        if edges > 64 * 1024 {
+            return Err("artifact graph has too many edges".into());
+        }
+        if let Some(dep) = a.dependencies.iter().find(|dep| !ids.contains(dep.as_str())) {
+            return Err(format!("artifact `{}` has unpinned dependency `{dep}`", a.package));
+        }
+    }
+    for a in graph.iter_mut() {
+        a.dependencies.sort();
+        a.dependencies.dedup();
+    }
+    graph.sort_unstable_by(|a, b| a.package.cmp(&b.package));
+    Ok(())
+}
+
+fn read_lock(bytes: &[u8]) -> Result<Lock, String> {
+    let lock = Json::parse(std::str::from_utf8(bytes).map_err(|_| "invalid UTF-8")?)?;
+    if lock.get("schema").as_u32() != Some(SCHEMA) {
+        return Err("unsupported foreign lockfile schema".into());
+    }
+    let mut result = Lock::new();
+    for group in json_array(&lock, "groups", MAX_GROUPS)? {
+        let target = json_text(group, "target")?;
+        let alias = json_text(group, "alias")?;
+        let kind = Kind::from_name(json_text(group, "kind")?).ok_or("unknown foreign registry")?;
+        let config = json_text(group, "config_sha256")?;
+        if !component(target) || !carrot_query::package::is_ident(alias) || !is_hex_hash(config) {
+            return Err("invalid foreign lock group key".into());
+        }
+        let mut artifacts = Vec::new();
+        for row in json_array(group, "artifacts", MAX_ARTIFACTS)? {
+            let dependencies = json_array(row, "dependencies", MAX_ARTIFACTS)?
+                .iter()
+                .map(|d| d.as_str().map(str::to_string).ok_or("invalid artifact dependency"))
+                .collect::<Result<Vec<_>, _>>()?;
+            artifacts.push(Artifact {
+                package: json_text(row, "package")?.to_owned(),
+                version: json_text(row, "version")?.to_owned(),
+                source: json_text(row, "source")?.to_owned(),
+                sha256: json_text(row, "sha256")?.to_owned(),
+                dependencies,
+            });
+        }
+        canonical_graph(&mut artifacts)?;
+        let key = Key { target: target.to_owned(), kind, alias: alias.to_owned() };
+        if result.insert(key, Pin { config: config.to_owned(), artifacts }).is_some() {
+            return Err(format!("duplicate lock group for `{alias}` on `{target}`"));
+        }
+    }
+    Ok(result)
+}
+
+/// Creates precisely these plain subdirectories; existing symlinks and special files are never directories here.
+fn cache_dir(base: &Path, relative: &Path) -> Result<PathBuf, String> {
+    let mut path = base.to_owned();
+    for part in relative.components() {
+        let std::path::Component::Normal(part) = part else {
+            return Err("expected a safe relative cache path".into());
+        };
+        path.push(part);
+        match fs::create_dir(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("creating {}: {e}", path.display())),
+        }
+        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+            return Err(format!("{} is not a plain directory", path.display()));
+        }
+    }
+    Ok(path)
+}
+
+fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    // Unchanged reads don't perturb timestamps or trigger editor cache reloads.
+    if read_bounded(path, data.len()).is_ok_and(|previous| previous == data) {
+        return Ok(());
+    }
+    let tmp = path.with_extension(format!("tmp-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| format!("creating {}: {e}", tmp.display()))?;
+    let wrote = file.write_all(data);
+    drop(file);
+    let result = wrote.and_then(|()| fs::rename(&tmp, path));
+    if let Err(e) = result {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("writing {}: {e}", path.display()));
+    }
+    Ok(())
+}
+
+fn preparation_guard(cache: &Path) -> Result<File, String> {
+    let path = cache.join(".preparing");
+    let file = match OpenOptions::new().read(true).write(true).create_new(true).open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+                return Err(format!("{} is not a regular cache guard", path.display()));
+            }
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .map_err(|e| format!("opening {}: {e}", path.display()))?
+        }
+        Err(e) => return Err(format!("opening {}: {e}", path.display())),
+    };
+    file.try_lock()
+        .map_err(|e| format!("another carrot command is preparing foreign dependencies ({e}); retry shortly"))?;
+    Ok(file)
+}
+
+fn read_lock_if_present(path: &Path) -> Result<Vec<u8>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => read_bounded(path, LOCK_LIMIT),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("reading {}: {e}", path.display())),
+    }
+}
+
+/// A provider-produced path must be under the target directory and all components must be regular local paths.
+fn local_file(path: &Path, target_cache: &Path, alias: &str) -> Result<(String, Vec<u8>), String> {
+    let relative = path.strip_prefix(target_cache).map_err(|_| "generated file is outside the target cache")?;
+    let mut components = relative.components();
+    if components.next() != Some(std::path::Component::Normal(alias.as_ref())) {
+        return Err("generated file is outside the declared binding's directory".into());
+    }
+    let mut current = target_cache.join(alias);
+    let mut safe = vec![alias.to_owned()];
+    let parts: Vec<_> = components.collect();
+    if parts.is_empty() {
+        return Err("generated file name is missing".into());
+    }
+    for (i, part) in parts.iter().enumerate() {
+        let std::path::Component::Normal(part) = part else { return Err("unsafe generated file path".into()) };
+        let text = part.to_str().ok_or("generated path is not UTF-8")?;
+        if text.contains(['/', '\\', ':']) || text.chars().any(char::is_control) {
+            return Err("unsafe generated file path".into());
+        }
+        if !fs::symlink_metadata(&current).is_ok_and(|m| m.is_dir()) {
+            return Err(format!("{} is not a plain cache directory", current.display()));
+        }
+        safe.push(text.to_owned());
+        current.push(part);
+        if i + 1 == parts.len() {
+            let data = read_bounded(&current, SOURCE_LIMIT)?;
+            return Ok((safe.join("/"), data));
+        }
+    }
+    unreachable!()
+}
+
+pub(super) fn prepare_project(
+    project: &Path,
+    manifest: &carrot_query::package::Manifest,
+    target: &str,
+    mode: Mode,
+) -> Result<Outcome, String> {
+    let declarations: Vec<&Dependency> =
+        manifest.foreign.iter().filter(|dep| dep.kind.supports_target(target)).collect();
+    if declarations.is_empty() {
+        return Ok(Outcome::default());
+    }
+    if !component(target) || declarations.len() > 256 {
+        return Err("invalid target or too many foreign dependencies (limit: 256)".into());
+    }
+    let project = fs::canonicalize(project).map_err(|e| format!("opening {}: {e}", project.display()))?;
+    let path = project.join("carrot.toml");
+    let cache = cache_dir(&project, Path::new(CACHE))?;
+    let _guard = preparation_guard(&cache)?;
+    let target_cache = cache_dir(&cache, Path::new(target))?;
+    let manifest_bytes = read_bounded(&path, MANIFEST_LIMIT)?;
+    let authoritative = carrot_query::package::parse_manifest_text(
+        std::str::from_utf8(&manifest_bytes).map_err(|_| "invalid manifest UTF-8")?,
+        &path,
+    )?;
+    if authoritative.foreign != manifest.foreign {
+        return Err("foreign dependency declarations changed during preparation; retry the command".into());
+    }
+    let lock_path = project.join(LOCK);
+    let previous_bytes = read_lock_if_present(&lock_path)?;
+    let before = if previous_bytes.is_empty() {
+        Lock::new()
+    } else {
+        read_lock(&previous_bytes).map_err(|e| format!("{}: {e}", lock_path.display()))?
+    };
+    let mut lock = before.clone();
+    let mut configured = BTreeMap::new();
+    for dep in &manifest.foreign {
+        configured.insert((dep.kind, dep.alias.as_str()), fingerprint(dep));
+    }
+    lock.retain(|key, pin| configured.get(&(key.kind, key.alias.as_str())) == Some(&pin.config));
+    if mode.locked && before != lock {
+        return Err(format!(
+            "{} is out of sync with carrot.toml; prepare bindings without --locked",
+            lock_path.display()
+        ));
+    }
+
+    let mut requested = Vec::new();
+    for dep in declarations {
+        let key = Key { target: target.to_owned(), kind: dep.kind, alias: dep.alias.clone() };
+        let config = &configured[&(dep.kind, dep.alias.as_str())];
+        let pinned = lock.get(&key);
+        if mode.locked && pinned.is_none() {
+            return Err(format!(
+                "{}:{}: foreign dependency `{}` is not pinned for `{target}`; run `carrot fetch` without --locked",
+                path.display(),
+                dep.line,
+                dep.alias,
+            ));
+        }
+        requested.push((dep, key, config));
+    }
+
+    let mut modules = Vec::new();
+    let mut sources = 0usize;
+    let mut outcome = Outcome::default();
+    for (dep, key, config) in requested {
+        let previous = lock.get(&key).map(|p| p.artifacts.as_slice()).unwrap_or_default();
+        let scoped = Path::new(&dep.alias).join(config);
+        let artifacts_cache = cache_dir(&target_cache, &scoped)?;
+        let context = Context {
+            project: &project,
+            cache: &artifacts_cache,
+            target,
+            previous,
+            offline: mode.offline,
+            locked: mode.locked,
+            build: mode.build,
+            release: mode.release,
+        };
+        let prefix = |message| {
+            format!(
+                "{}:{}: foreign {} dependency `{}`: {message}",
+                path.display(),
+                dep.line,
+                dep.kind.name(),
+                dep.alias,
+            )
+        };
+        let mut prepared = match dep.kind {
+            Kind::Npm => npm::prepare(dep, &context),
+            Kind::Pypi => pypi::prepare(dep, &context),
+            Kind::Crates => crates::prepare(dep, &context),
+            Kind::Maven => maven::prepare(dep, &context),
+        }
+        .map_err(prefix)?;
+        canonical_graph(&mut prepared.artifacts).map_err(prefix)?;
+        if !previous.is_empty() && previous != prepared.artifacts {
+            return Err(prefix("resolved graph does not match the pinned lockfile graph".into()));
+        }
+        if prepared.source.is_empty()
+            || prepared.source.len() > SOURCE_LIMIT
+            || sources.saturating_add(prepared.source.len()) > TOTAL_SOURCE_LIMIT
+        {
+            return Err(prefix("missing or oversized binding source".into()));
+        }
+        sources += prepared.source.len();
+        let source_hash = digest(prepared.source.as_bytes());
+        let name = format!("binding-{source_hash}.ct");
+        let binding = artifacts_cache.join(&name);
+        atomic_write(&binding, prepared.source.as_bytes())?;
+        let mut module = Json::obj()
+            .with("alias", dep.alias.as_str())
+            .with("file", format!("{}/{config}/{name}", dep.alias))
+            .with("sha256", source_hash);
+        if let Some(origin) = prepared.origin {
+            module.set("origin", origin);
+        }
+        if let Some(browser) = prepared.browser {
+            let (relative, bytes) = local_file(&browser, &target_cache, &dep.alias).map_err(prefix)?;
+            module.set("browser", Json::obj().with("file", relative).with("sha256", digest(&bytes)));
+            push_unique(&mut outcome.inputs, [carrot_query::package::source_path_text(&browser)]);
+        }
+        push_unique(
+            &mut outcome.inputs,
+            prepared.inputs.iter().map(|path| carrot_query::package::source_path_text(path)),
+        );
+        push_unique(&mut outcome.link_libs, prepared.link_libs);
+        outcome.aliases += 1;
+        modules.push(module);
+        lock.insert(key, Pin { config: config.clone(), artifacts: prepared.artifacts });
+    }
+
+    let lock = if mode.locked { previous_bytes.clone() } else { lock_text(&lock).into_bytes() };
+    if lock.len() > LOCK_LIMIT {
+        return Err(format!("{} exceeds the size limit", lock_path.display()));
+    }
+    // Generated modules use content-addressed paths, so the prior index and lock survive a failed/partial prepare.
+    let index = Json::obj()
+        .with("schema", SCHEMA)
+        .with("manifest_sha256", digest(&manifest_bytes))
+        .with("lock_sha256", digest(&lock))
+        .with("modules", Json::Arr(modules))
+        .to_text();
+    if index.len() > 2 * 1024 * 1024 {
+        return Err("foreign dependency binding index exceeds the size limit".into());
+    }
+    if read_bounded(&path, MANIFEST_LIMIT)? != manifest_bytes || read_lock_if_present(&lock_path)? != previous_bytes {
+        return Err("carrot.toml or carrot.foreign.lock changed during preparation; retry the command".into());
+    }
+    if !mode.locked {
+        atomic_write(&lock_path, &lock)?;
+    }
+    atomic_write(&target_cache.join("index.json"), index.as_bytes())?;
+    push_unique(&mut outcome.inputs, [carrot_query::package::source_path_text(&lock_path)]);
+    Ok(outcome)
+}
+
+/// Resolve/build every declaring package. Native code from a Carrot dependency needs the same entry grant
+/// as a build script; check mode always resolves statically, even for granted dependencies.
+pub(super) fn prepare_workspace(
+    workspace: &carrot_query::package::Workspace,
+    options: &crate::CompileOptions,
+) -> Result<Outcome, crate::build::Failure> {
+    use carrot_diag::Code;
+    if workspace.foreign.aliases.is_empty() {
+        return Ok(Outcome::default());
+    }
+    let target = carrot_tir::target::current().triple();
+    let entry = &workspace.packages[workspace.entry_package];
+    let may_build = options.run_build_scripts && !options.check_only;
+    let configs = workspace
+        .packages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, pkg)| {
+            let dir = pkg.dir.as_deref()?;
+            workspace.foreign.aliases.contains_key(dir).then_some((i, pkg, dir))
+        })
+        .map(|(i, pkg, dir)| {
+            let path = dir.join("carrot.toml");
+            let manifest = carrot_query::package::parse_manifest(&path)
+                .map_err(|why| crate::build::Failure::new(Code::BUILD_CONFIG, why))?;
+            if may_build
+                && i != workspace.entry_package
+                && !entry.build_allow.contains(&pkg.name)
+                && let Some(dep) =
+                    manifest.foreign.iter().find(|dep| dep.kind == Kind::Crates && dep.kind.supports_target(target))
+            {
+                return Err(crate::build::Failure::new(
+                    Code::BUILD_CONFIG,
+                    format!(
+                        "native Rust crates of Carrot dependency `{}` are not trusted by the entry package",
+                        pkg.name
+                    ),
+                )
+                .with_manifest(path, dep.line, "native Rust build requested here")
+                .with_note(format!(
+                    "name `{}` in the entry package's [build] allow to grant native compilation",
+                    pkg.name
+                )));
+            }
+            Ok((dir, path, manifest))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut outcome = Outcome::default();
+    for (dir, path, manifest) in configs.into_iter().rev() {
+        let mode = Mode {
+            offline: crate::effective_offline(options.offline, dir),
+            locked: options.locked,
+            build: may_build,
+            release: options.profile.opt_level != crate::profile::OptLevel::O0,
+        };
+        let first = manifest.foreign.first().map_or(1, |dep| dep.line);
+        let prepared = prepare_project(dir, &manifest, target, mode).map_err(|why| {
+            crate::build::Failure::new(Code::BUILD_CONFIG, why).with_manifest(
+                path,
+                first,
+                "foreign dependencies declared here",
+            )
+        })?;
+        outcome.extend(prepared);
+    }
+    Ok(outcome)
+}
+
+/// Rechecks link sidecars against the immutable generated index. The editor never reads or runs this JS.
+pub(super) fn browser_modules(workspace: &carrot_query::package::Workspace) -> Result<Vec<PathBuf>, String> {
+    if !crate::platform::browser() {
+        return Ok(Vec::new());
+    }
+    let target = carrot_tir::target::current().triple();
+    let mut sidecars = Vec::new();
+    for (project, aliases) in &workspace.foreign.aliases {
+        let target_cache = project.join(CACHE).join(target);
+        let manifest = carrot_query::package::parse_manifest(&project.join("carrot.toml"))?;
+        if !manifest.foreign.iter().any(|dep| dep.kind.supports_target(target)) {
+            continue;
+        }
+        let bytes = read_bounded(&target_cache.join("index.json"), MANIFEST_LIMIT)?;
+        let index = Json::parse(std::str::from_utf8(&bytes).map_err(|_| "invalid foreign dependency index encoding")?)?;
+        let verified = index.get("schema").as_u32() == Some(SCHEMA)
+            && index.get("manifest_sha256").as_str()
+                == Some(&digest(&read_bounded(&project.join("carrot.toml"), MANIFEST_LIMIT)?))
+            && index.get("lock_sha256").as_str() == Some(&digest(&read_bounded(&project.join(LOCK), LOCK_LIMIT)?));
+        if !verified {
+            return Err("foreign dependency index is stale; run `carrot fetch --target wasm32-browser`".into());
+        }
+        for module in json_array(&index, "modules", 256)? {
+            let browser = module.get("browser");
+            if browser.is_null() {
+                continue;
+            }
+            let alias = json_text(module, "alias")?;
+            if !aliases.contains(alias) {
+                continue;
+            }
+            let relative = Path::new(json_text(browser, "file")?);
+            let path = target_cache.join(relative);
+            let (_, bytes) = local_file(&path, &target_cache, alias)?;
+            if json_text(browser, "sha256")? != digest(&bytes) {
+                return Err(format!("invalid browser adapter checksum for `{alias}`; run `carrot fetch` again"));
+            }
+            sidecars.push(path);
+        }
+    }
+    Ok(sidecars)
+}
+
+pub(super) fn run_fetch(argv: &[String]) -> std::process::ExitCode {
+    use std::process::ExitCode;
+    let parsed = || -> Result<Option<(PathBuf, carrot_tir::target::Target, Mode)>, String> {
+        let mut dir = None;
+        let mut target = None;
+        let mut locked = false;
+        let mut offline = false;
+        let mut args = argv.iter();
+        while let Some(arg) = args.next() {
+            let (opt, inline) = arg.split_once('=').map_or((arg.as_str(), None), |(key, value)| (key, Some(value)));
+            match opt {
+                "-h" | "--help" if inline.is_none() => return Ok(None),
+                "--offline" if inline.is_none() => offline = true,
+                "--locked" if inline.is_none() => locked = true,
+                "--target" => {
+                    let triple = inline.or_else(|| args.next().map(String::as_str)).ok_or("--target needs a triple")?;
+                    if target.is_some() {
+                        return Err("only one target may be requested".into());
+                    }
+                    target = Some(carrot_tir::target::Target::parse(triple)?);
+                }
+                _ if opt.starts_with('-') => return Err(format!("unknown option `{arg}`")),
+                _ if dir.is_some() => return Err(format!("unexpected argument `{arg}`")),
+                _ => dir = Some(PathBuf::from(arg)),
+            }
+        }
+        let dir = dir.unwrap_or_else(|| PathBuf::from("."));
+        let target = target.unwrap_or_else(carrot_tir::target::Target::host);
+        let mode = Mode { offline: crate::effective_offline(offline, &dir), locked, build: false, release: false };
+        Ok(Some((dir, target, mode)))
+    };
+    let (dir, target, mode) = match parsed() {
+        Ok(Some(options)) => options,
+        Ok(None) => {
+            crate::cli::print_help("fetch");
+            return ExitCode::SUCCESS;
+        }
+        Err(why) => return crate::cli::usage_error("fetch", &why),
+    };
+    let result = carrot_query::package::parse_manifest(&dir.join("carrot.toml"))
+        .and_then(|manifest| prepare_project(&dir, &manifest, target.triple(), mode));
+    match result {
+        Ok(outcome) if outcome.aliases > 0 => {
+            println!("Prepared {} foreign dependencies for {}", outcome.aliases, target.triple());
+            ExitCode::SUCCESS
+        }
+        Ok(_) => {
+            println!("No foreign dependencies for {}", target.triple());
+            ExitCode::SUCCESS
+        }
+        Err(why) => {
+            eprintln!("error: {why}");
+            ExitCode::from(1)
+        }
+    }
 }

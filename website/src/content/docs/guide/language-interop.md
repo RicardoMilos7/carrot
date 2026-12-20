@@ -108,11 +108,18 @@ with a compatible Swift toolchain. These two examples call **into Carrot**
 through generated clients: they do not add a NuGet or SwiftPM registry to the
 Carrot package manager.
 
-On the Linux x86-64 test machine, the ASP.NET Core example took **12.10 s**
-to build the first Carrot runner and **3.24 s** to build the .NET host; a
-same-directory repeat took **0.03 s** and **2.98 s**, respectively. These
-are observed wall times, not framework throughput comparisons. The
-script reports binding generation, dependency resolution, and builds separately.
+On one Linux x86-64 test machine:
+
+| Host | First Carrot runner build | Same-directory Carrot runner rebuild | Host build |
+| --- | ---: | ---: | ---: |
+| ASP.NET Core (.NET 8.0.419) | 12.10 s | 0.03 s | 3.24 s first build; 2.98 s repeat |
+| Hummingbird 2.17.0 (Swift 6.4.4) | 12.33 s | 0.03 s | 6.92 s with dependencies already compiled |
+
+These are observed debug wall times, not throughput comparisons. The Swift
+first successful host build reused compiled framework dependencies, so it
+is not a cold-build measurement. Initial SwiftPM dependency resolution took
+48.31 s including network fetches; it is not included in the host build
+time. The script reports all phases separately.
 
 ## Know which side owns the boundary
 

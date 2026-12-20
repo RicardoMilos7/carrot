@@ -5,7 +5,8 @@ use crate::json::Json;
 use crate::project::{self, Loc, Package};
 use crate::rpc::{self, code};
 use crate::text::{self, Encoding, LineIndex};
-use carrot_query::CancelHandle;
+use carrot_query::{CancelHandle, package::foreign_cache};
+use carrot_tir::target::{self, Target};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{BufReader, Read, Write};
@@ -83,6 +84,8 @@ pub struct Config {
     /// The `carrot` command the test lenses run; empty means this executable when it is `carrot`, else `carrot` on
     /// `PATH`.
     pub path: String,
+    /// Target analyzed by this server; absent means the host.
+    pub target: Option<Target>,
     /// Package features to enable (`--features`, LS5).
     pub features: Vec<String>,
     /// Disable the entry package's `default` feature (`--no-default-features`, LS5).
@@ -102,6 +105,7 @@ impl Default for Config {
             formatting: true,
             code_lens: true,
             path: String::new(),
+            target: None,
             features: Vec::new(),
             no_default_features: false,
             all_features: false,
@@ -125,6 +129,13 @@ impl Config {
         c.code_lens = flag(value.at(&["codeLens", "enabled"]), c.code_lens);
         if let Some(path) = value.get("path").as_str() {
             c.path = path.to_string();
+        }
+        if let Some(triple) = value.get("target").as_str() {
+            if triple.is_empty() {
+                c.target = None;
+            } else if let Ok(target) = Target::parse(triple) {
+                c.target = Some(target);
+            }
         }
         if let Json::Arr(items) = value.get("features") {
             c.features = items.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
@@ -619,6 +630,7 @@ impl Server {
             code_action_resolve: lists(&["textDocument", "codeAction", "resolveSupport", "properties"], "edit"),
         };
         self.config = self.config.apply(params.get("initializationOptions"));
+        target::set(self.config.target);
         let mut folders: Vec<PathBuf> = params
             .get("workspaceFolders")
             .as_array()
@@ -743,6 +755,8 @@ impl Server {
                 Json::obj().with("globPattern", "**/*.ct"),
                 Json::obj().with("globPattern", "**/carrot.toml"),
                 Json::obj().with("globPattern", "**/carrot.lock"),
+                Json::obj().with("globPattern", "**/carrot.foreign.lock"),
+                Json::obj().with("globPattern", "**/target/carrot/foreign/v1/*/index.json"),
             ]);
             let registration = Json::obj()
                 .with("id", "carrot-watched-files")
@@ -1069,14 +1083,18 @@ impl Server {
             let kind = change.get("type").as_u32().unwrap_or(2);
             let key = project::path_key(&path);
             let name = path.file_name().and_then(|n| n.to_str());
-            let is_manifest = name == Some("carrot.toml");
-            if is_manifest || name == Some("carrot.lock") {
+            let artifact = foreign_cache::project_for_artifact(&path);
+            let is_manifest = name == Some("carrot.toml") && artifact.is_none();
+            let workspace_lock = name == Some("carrot.lock") && artifact.is_none();
+            let project_lock = name == Some(foreign_cache::LOCK) && artifact.is_none();
+            if is_manifest || workspace_lock || project_lock || artifact.is_some() {
                 rediscover |= is_manifest;
-                if let Some(dir) = path.parent() {
+                if let Some(dir) = artifact.or_else(|| path.parent()) {
                     let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
                     let owns_layout = |root: &Path| {
                         root == dir
-                            || (root.starts_with(&dir)
+                            || ((is_manifest || workspace_lock)
+                                && root.starts_with(&dir)
                                 && carrot_query::workspace::lock_dir(root).as_deref() == Ok(dir.as_path()))
                     };
                     reload.extend(
@@ -1161,8 +1179,12 @@ impl Server {
         let features_changed = new.features != self.config.features
             || new.no_default_features != self.config.no_default_features
             || new.all_features != self.config.all_features;
+        let target_changed = new.target != self.config.target;
         self.config = new;
-        if features_changed {
+        if target_changed {
+            target::set(self.config.target);
+        }
+        if features_changed || target_changed {
             self.reload_all();
         } else if lints_changed {
             // Publish again with or without the lints.
@@ -1269,6 +1291,36 @@ impl Server {
             }
             self.notify("textDocument/publishDiagnostics", params);
         }
+        // A missing binding is a manifest/action diagnostic, not a syntax error in a generated or unrelated file.
+        let mut manifests: std::collections::BTreeMap<String, Vec<Json>> = Default::default();
+        for issue in &self.packages[i].foreign.issues {
+            let path = project::path_key(&issue.manifest);
+            let line = issue.line.saturating_sub(1) as u32;
+            manifests.entry(path).or_default().push(
+                Json::obj()
+                    .with("range", text::range_json(line, 0, line, 0))
+                    .with("severity", 2)
+                    .with("source", "carrot")
+                    .with("code", "foreign-cache")
+                    .with("message", issue.message.as_str()),
+            );
+        }
+        for (path, diagnostics) in manifests {
+            self.notify(
+                "textDocument/publishDiagnostics",
+                Json::obj().with("uri", self.uri_of(&path)).with("diagnostics", Json::Arr(diagnostics)),
+            );
+            now_published.push(path);
+        }
+        let stale: Vec<String> = self.packages[i]
+            .published
+            .iter()
+            .filter(|path| !files.contains(path) && !now_published.contains(path))
+            .cloned()
+            .collect();
+        for path in stale {
+            self.publish_empty(&path);
+        }
         self.packages[i].published = now_published;
     }
 
@@ -1371,6 +1423,9 @@ impl Server {
 
     /// The text of a file from any package that has it.
     pub fn text_of(&self, path: &str) -> Option<String> {
+        if let Some(package) = self.packages.iter().find(|p| p.foreign.modules.contains_key(path)) {
+            return package.text(path).map(str::to_string);
+        }
         if let Some(doc) = self.docs.get(path) {
             return Some(doc.text.clone());
         }

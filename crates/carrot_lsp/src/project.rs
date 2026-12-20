@@ -60,6 +60,7 @@ pub struct Package {
     pub dirty: bool,
     pub modules: Vec<ModuleInfo>,
     pub packages: Vec<PackageInfo>,
+    pub foreign: package::foreign_cache::Metadata,
     /// The `[lint]` table of the entry package's manifest.
     pub lint: Vec<(String, String, usize)>,
     /// The files of the entry package whose diagnostics were published non-empty last time.
@@ -96,7 +97,10 @@ impl Package {
         let mut overrides: HashMap<PathBuf, String> = HashMap::new();
         for p in &workspace.packages {
             for m in &p.modules {
-                if let Some(text) = texts.get(&package::source_path_text(&m.file)) {
+                let path = package::source_path_text(&m.file);
+                if !workspace.foreign.modules.contains_key(&path)
+                    && let Some(text) = texts.get(&path)
+                {
                     overrides.insert(m.file.clone(), text.clone());
                 }
             }
@@ -104,7 +108,7 @@ impl Package {
         let name = workspace.packages[workspace.entry_package].name.clone();
         let lint = workspace.packages[workspace.entry_package].lint.clone();
         let db = Db::from_workspace(&workspace, &overrides, Options { mode: EntryMode::Lint, ..Options::default() })?;
-        Ok(Package::new(root, name, db, lint, shared_indexes))
+        Ok(Package::new(root, name, db, lint, shared_indexes, workspace.foreign))
     }
 
     fn new(
@@ -113,6 +117,7 @@ impl Package {
         db: Db,
         lint: Vec<(String, String, usize)>,
         shared_indexes: SharedIndexes,
+        foreign: package::foreign_cache::Metadata,
     ) -> Package {
         let modules = db.modules();
         let packages = db.packages();
@@ -125,6 +130,7 @@ impl Package {
             dirty: true,
             modules,
             packages,
+            foreign,
             lint,
             published: Vec::new(),
             analyses: 0,
@@ -164,7 +170,7 @@ impl Package {
 
     /// Sets a file's text. Returns whether it changed.
     pub fn set_text(&mut self, path: &str, text: &str) -> bool {
-        if self.has_file(path) && self.db.set_file(path, text) {
+        if self.has_file(path) && !self.foreign.modules.contains_key(path) && self.db.set_file(path, text) {
             self.dirty = true;
             self.all_items_cache = None;
             return true;
@@ -193,9 +199,11 @@ impl Package {
                     wanted.extend(package::official_uses(text));
                 }
             }
+            let foreign = package.dir.as_ref().and_then(|dir| self.foreign.aliases.get(dir));
             let missing = wanted.into_iter().any(|name| {
                 name != package.name
                     && !local.contains(name.as_str())
+                    && !foreign.is_some_and(|aliases| aliases.contains(&name))
                     && !package.deps.iter().any(|(dep, _)| dep == &name)
             });
             if missing {

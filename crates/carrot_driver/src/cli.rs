@@ -382,6 +382,7 @@ pub(crate) fn command() -> Command {
             // Packaging, bindings, and editor tooling.
             package(),
             vendor(),
+            fetch(),
             install(),
             update_cmd(),
             tree_cmd(),
@@ -1353,6 +1354,22 @@ fn vendor() -> Command {
         .after_help(
             "Resolves the graph, writing carrot.lock as a build does, then copies each git package into \
              vendor/<name>. A build with --offline then reads them without the network (spec/packages.md, PKG23-PKG24).",
+        )
+}
+
+fn fetch() -> Command {
+    Command::new("fetch")
+        .about("Pin foreign registry dependencies and prepare offline editor bindings")
+        .override_usage("carrot fetch [<dir>] [--target <triple>] [--locked] [--offline]")
+        .args([
+            package_dir(),
+            option("target", "triple", "Prepare bindings for this target (default: the host)"),
+            flag("locked", "Use existing foreign pins; do not modify carrot.foreign.lock"),
+            flag("offline", "Use only previously cached foreign registry metadata and artifacts"),
+        ])
+        .after_help(
+            "Prepares [foreign.npm], [foreign.pypi], [foreign.crates], and [foreign.maven] dependencies. \
+             No foreign package build or install script is run.",
         )
 }
 

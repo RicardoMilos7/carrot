@@ -791,8 +791,20 @@ fn symbol_for(server: &mut Server, params: &Json) -> Result<Option<(usize, Strin
 }
 
 pub fn definition(server: &mut Server, params: &Json) -> Reply {
-    let Some((_, _, symbol)) = symbol_for(server, params)? else { return Ok(Json::Null) };
-    Ok(server.location(&symbol.def))
+    let Some((i, _, symbol)) = symbol_for(server, params)? else { return Ok(Json::Null) };
+    let declaration = server.location(&symbol.def);
+    let origin = server.packages[i].foreign.modules.get(&symbol.def.path).and_then(|origins| {
+        let item = match &symbol.owner {
+            Some(owner) => format!("{owner}.{}", symbol.name),
+            None => symbol.name.clone(),
+        };
+        origins.get(&item)?.location()
+    });
+    let Some((path, source, offset)) = origin else { return Ok(declaration) };
+    let upstream = Json::obj()
+        .with("uri", crate::text::path_to_uri(&path))
+        .with("range", LineIndex::new(&source, server.encoding).range(offset, offset));
+    Ok(Json::Arr(vec![declaration, upstream]))
 }
 
 /// `textDocument/typeDefinition`: the declaration of the type of the value under the cursor (`spec/lsp.md`, LS22). A
@@ -914,7 +926,10 @@ fn is_assigned(text: &str, end: u32) -> bool {
     ["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="].iter().any(|op| rest.starts_with(op))
 }
 
-fn renameable(symbol: &Symbol) -> Result<(), ReqError> {
+fn renameable(package: &Package, symbol: &Symbol) -> Result<(), ReqError> {
+    if package.foreign.modules.contains_key(&symbol.def.path) {
+        return Err(ReqError::failed("foreign dependency bindings are generated and cannot be renamed"));
+    }
     if symbol.is_std() {
         return Err(ReqError::failed(format!("`{}` is declared in the standard library", symbol.name)));
     }
@@ -930,7 +945,7 @@ pub fn prepare_rename(server: &mut Server, params: &Json) -> Reply {
     let offset = server.offset(i, &path, params.get("position"))?;
     let mut r = Resolver::new(&mut server.packages[i]);
     let Some(symbol) = r.symbol_at(&path, offset) else { return Ok(Json::Null) };
-    renameable(&symbol)?;
+    renameable(r.p, &symbol)?;
     let ix = r.index(&path).ok_or_else(|| ReqError::failed("the file has no syntax tree"))?;
     let tok = ix.ident_at(offset).ok_or_else(|| ReqError::failed("there is no name here"))?;
     let loc = Loc::new(&path, tok.lo, tok.hi);
@@ -942,10 +957,10 @@ pub fn rename(server: &mut Server, params: &Json) -> Reply {
     if !crate::index::is_identifier(&new_name) {
         return Err(ReqError::params(format!("`{new_name}` is not a valid name")));
     }
-    let Some((_, _, symbol)) = symbol_for(server, params)? else {
+    let Some((i, _, symbol)) = symbol_for(server, params)? else {
         return Err(ReqError::failed("there is no name to rename here"));
     };
-    renameable(&symbol)?;
+    renameable(&server.packages[i], &symbol)?;
     let mut edits: BTreeMap<String, Vec<(Loc, String)>> = BTreeMap::new();
     for loc in references_of(server, &symbol)? {
         // A field written in shorthand keeps its value: `Rect { w }` -> `Rect { width: w }`; a local used in

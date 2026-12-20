@@ -14,15 +14,15 @@ actor Feed {
         exports = try CarrotExports(executable: URL(fileURLWithPath: path))
     }
 
-    func list() -> [CarrotExports.Dto_Post] { posts }
+    func list() throws -> Data { try JSONEncoder().encode(posts) }
 
-    func add(_ request: NewPost) throws -> CarrotExports.Dto_Post {
+    func add(_ request: NewPost) throws -> Data {
         guard posts.count < 128 else { throw HTTPError(.conflict) }
         guard let post = try exports.make_post(author: request.author, body: request.body) else {
             throw HTTPError(.badRequest)
         }
         posts.append(post)
-        return post
+        return try JSONEncoder().encode(post)
     }
 }
 
@@ -36,15 +36,15 @@ router.get("health") { _, _ in "ok" }
 router.get("posts") { _, _ in
     Response(
         status: .ok, headers: [.contentType: "application/json"],
-        body: .init(byteBuffer: .init(bytes: try await JSONEncoder().encode(feed.list())))
+        body: .init(byteBuffer: .init(bytes: try await feed.list()))
     )
 }
 router.post("posts") { request, context in
     let input = try await request.decode(as: NewPost.self, context: context)
-    let post = try await feed.add(input)
+    let body = try await feed.add(input)
     return Response(
         status: .created, headers: [.contentType: "application/json"],
-        body: .init(byteBuffer: .init(bytes: try JSONEncoder().encode(post)))
+        body: .init(byteBuffer: .init(bytes: body))
     )
 }
 try await Application(router: router, configuration: .init(address: .hostname("127.0.0.1", port: port))).runService()
