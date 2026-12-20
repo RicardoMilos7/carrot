@@ -515,6 +515,7 @@ here names an unknown code, a code that already has a test, or no reason.
 | E0263 | Reported by `carrot bindgen --export`, which checks a package after the compiler is done; the conformance runner only builds and runs programs. `carrot_test_driver check_bindgen` runs the fixture in `tests/bindgen/export_invalid` and checks every report. |
 | E0265 | Reported by `carrot build` and `carrot check` from the package's manifest, before any source is checked for a library (spec/library.md, LB1 and LB4). The conformance runner builds programs, not library packages. `carrot_test_driver check_library` runs the fixtures in `tests/library/with_main` and the invalid manifests and checks every report. |
 | E0301 | A warning, so compilation continues. `m24_stdlib/unimplemented_deprecated` asserts it with `//@ stderr: warning[E0301]`, and `carrot_test_driver check_fix` migrates a package that uses the deprecated form. At edition 2026 it is also the deprecation of the parameter and receiver conventions and of the call sites edition 2027 changes (`edition2027/deprecated_2026`, `edition2027/deprecated_2026_receivers`, `tests/fix/migrate_2027`). |
+| E0316 | A foreign dependency diagnostic points into `carrot.toml`, not a standalone Carrot source file. `tests/check_foreign_dependency_flow.py` checks the manifest and target refusal; the multi-file E0316 example is verified by `check_error_docs`. |
 
 ### Codes with suggestions
 

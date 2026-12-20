@@ -48,7 +48,7 @@ def run(carrot, project, *args, env=None, ok=True, diagnostic=None):
                             timeout=300, env=env)
     if (result.returncode == 0) != ok:
         raise AssertionError(f"{args}: status {result.returncode}\n{result.stdout}\n{result.stderr}")
-    if diagnostic is not None and diagnostic not in result.stderr:
+    if diagnostic is not None and diagnostic not in " ".join(result.stderr.split()):
         raise AssertionError(f"{args}: missing {diagnostic!r}\n{result.stdout}\n{result.stderr}")
     return result.stdout.strip()
 
@@ -64,8 +64,8 @@ def metadata(root):
         "Cargo.toml": '[package]\nname="engine"\nversion="1.5.0"\nedition="2024"\n[features]\nsimd=[]\n',
         "src/lib.rs": 'pub fn value() -> i32 { if cfg!(feature="simd") { 42 } else { -1 } }\n',
     }
-    package(index, download, "engine", "1.5.0", contents)
-    package(index, download, "engine", "1.6.0", contents, yanked=True)
+    package(index, download, "engine", "1.5.0", contents, features={"simd": []})
+    package(index, download, "engine", "1.6.0", contents, features={"simd": []}, yanked=True)
     deps = [{
         "name": "backend", "package": "engine", "req": "^1.4", "features": [], "optional": True,
         "default_features": False, "target": None, "kind": "normal", "registry": None,

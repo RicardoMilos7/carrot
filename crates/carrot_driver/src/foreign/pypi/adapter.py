@@ -6,6 +6,14 @@ import inspect
 import math
 
 
+class _CarrotArgumentError(TypeError):
+    """The supplied values could not be represented by the agreed binding schema."""
+
+
+class _CarrotResultTypeError(TypeError):
+    """The Python result did not match the statically selected binding schema."""
+
+
 def get_callable(name):
     if not name or not name.isascii() or not name.isidentifier() or name.startswith("_"):
         raise ValueError("not a public Python module function")
@@ -22,34 +30,35 @@ def carrot_dynamic_call(name, arguments):
     elif type(arguments) is list:
         value = function(*arguments)
     else:
-        raise TypeError("expected named record or positional list")
+        raise _CarrotArgumentError("expected named record or positional list")
     return asyncio.run(value) if inspect.iscoroutine(value) else value
 
 
 def convert(schema, value, outbound):
     kind = schema[0]
+    shape_error = _CarrotResultTypeError if outbound else _CarrotArgumentError
     if kind == "record":
         name = schema[1]
         representation, fields = _records[name]
         keys = tuple(key for key, _ in fields)
         if representation == "dict":
             if type(value) is not dict or set(value) != set(keys):
-                raise TypeError("TypedDict keys do not match the verified declaration")
+                raise shape_error("TypedDict keys do not match the verified declaration")
             return {key: convert(spec, value[key], outbound) for key, spec in fields}
         cls = vars(importlib.import_module(_module_name)).get(name)
         if not isinstance(cls, type):
-            raise TypeError("Python class does not match the verified declaration")
+            raise shape_error("Python class does not match the verified declaration")
         if representation == "dataclass":
             if not dataclasses.is_dataclass(cls) or tuple(field.name for field in dataclasses.fields(cls)) != keys:
-                raise TypeError("dataclass fields do not match the verified declaration")
+                raise shape_error("dataclass fields do not match the verified declaration")
         elif not issubclass(cls, tuple) or getattr(cls, "_fields", None) != keys:
-            raise TypeError("NamedTuple fields do not match the verified declaration")
+            raise shape_error("NamedTuple fields do not match the verified declaration")
         if outbound:
             if type(value) is not cls:
-                raise TypeError("Python record value has an unexpected type")
+                raise shape_error("Python record value has an unexpected type")
             return {key: convert(spec, getattr(value, key), True) for key, spec in fields}
         if type(value) is not dict or set(value) != set(keys):
-            raise TypeError("Carrot record fields do not match the verified declaration")
+            raise shape_error("Carrot record fields do not match the verified declaration")
         return cls(**{key: convert(spec, value[key], False) for key, spec in fields})
     if kind == "optional":
         return None if value is None else convert(schema[1], value, outbound)
@@ -72,4 +81,4 @@ def convert(schema, value, outbound):
         return float(value)
     if kind == "str" and type(value) is str:
         return value
-    raise TypeError(f"Python result or argument does not satisfy {kind}")
+    raise shape_error(f"Python result or argument does not satisfy {kind}")

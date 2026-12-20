@@ -34,7 +34,9 @@ fn main(): Result<()> {
     assert_eq(fixture.optional(Option.None)?, Option.None)
     assert_eq(fixture.optional(Option.Some(7))?, Option.Some(7))
     let err = fixture.wrong().unwrap_err().downcast<PythonError>().unwrap()
-    assert_eq(err, PythonError.Raised)
+    assert_eq(err, PythonError.ResultType)
+    let raised = fixture.raises().unwrap_err().downcast<PythonError>().unwrap()
+    assert_eq(raised, PythonError.Raised)
     assert_eq(fixture.async_identity(-600)?, -600)
     let point = fixture.Point { x: 41, y: -2 }
     let shifted = fixture.move_point(point)?
@@ -141,6 +143,9 @@ def reverse(value: bytes) -> bytes:
 
 def wrong() -> int:
     return "not an integer"
+
+def raises() -> int:
+    raise RuntimeError("application error")
 
 async def async_identity(value: int) -> int:
     return value

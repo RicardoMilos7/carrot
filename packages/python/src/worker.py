@@ -45,6 +45,7 @@ def main():
 
     if import_root:
         sys.path.append(import_root)
+    module = None
     try:
         spec = importlib.util.spec_from_file_location("_carrot_python_module", module_path)
         if spec is None or spec.loader is None:
@@ -61,7 +62,12 @@ def main():
             output = fn(*arguments)
         else:
             output = fn(**arguments)
-    except Exception:
+    except Exception as failure:
+        if expected and module is not None:
+            if type(failure) is module.__dict__.get("_CarrotArgumentError"):
+                return 25
+            if type(failure) is module.__dict__.get("_CarrotResultTypeError"):
+                return 28
         return 22
     if mode == "json":
         return write_json(response, output, limit)

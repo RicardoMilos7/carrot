@@ -185,6 +185,7 @@ Function {
             25 => return Result.Err(PythonError.InvalidArguments),
             26 => return Result.Err(PythonError.ResultEncoding),
             27 => return Result.Err(PythonError.InterpreterVersion),
+            28 => return Result.Err(PythonError.ResultType),
             _ => return Result.Err(PythonError.Protocol),
         }
         let mut file = match fs.File.open(response.as_str()) {

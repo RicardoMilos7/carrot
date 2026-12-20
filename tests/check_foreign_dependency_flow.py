@@ -69,6 +69,59 @@ def project(root, source, extras):
     return root
 
 
+def verify_lsp(carrot, root, env):
+    """Talk to the actual compiler's language server using the index produced by fetch."""
+    source = root / "src/main.ct"
+    text = source.read_text(encoding="utf-8")
+    document = {"uri": source.as_uri()}
+    frames = bytearray()
+
+    def send(method, params=None, request=None):
+        msg = {"jsonrpc": "2.0", "method": method, "params": params}
+        if request is not None:
+            msg["id"] = request
+        payload = json.dumps(msg).encode("utf-8")
+        frames.extend(f"Content-Length: {len(payload)}\r\n\r\n".encode() + payload)
+
+    def at(mark, n):
+        prefix = text[:text.index(mark) + n]
+        return {"textDocument": document, "position": {
+            "line": prefix.count("\n"), "character": len(prefix.rsplit("\n", 1)[-1].encode("utf-16-le")) // 2}}
+
+    send("initialize", {"rootUri": root.as_uri(), "capabilities": {}}, 1)
+    send("initialized", {})
+    send("textDocument/didOpen", {"textDocument": {**document, "languageId": "carrot", "version": 1, "text": text}})
+    send("textDocument/completion", at("hello.greeting", len("hello.")), 2)
+    send("textDocument/hover", at('greeting("', 1), 3)
+    send("textDocument/signatureHelp", at('greeting("', len("greeting(")), 4)
+    send("textDocument/definition", at('greeting("', 1), 5)
+    send("shutdown", request=6)
+    send("exit")
+    result = subprocess.run([carrot, "lsp"], cwd=root, env=env, input=frames, capture_output=True, timeout=60)
+    if result.returncode:
+        raise AssertionError(f"carrot lsp: {result.returncode}\n{result.stderr.decode('utf-8', 'replace')}")
+
+    responses = {}
+    wire = io.BytesIO(result.stdout)
+    while line := wire.readline():
+        key, value = line.decode().strip().split(":", 1)
+        assert key.lower() == "content-length" and not wire.readline().strip(), line
+        message = json.loads(wire.read(int(value)))
+        if "id" in message:
+            assert "error" not in message, message
+            responses[message["id"]] = message["result"]
+
+    assert any(item["label"] == "greeting" for item in responses[2]["items"]), responses[2]
+    hover = responses[3]["contents"]["value"]
+    assert "greeting(name: String): Result<String>" in hover and "Greet a person" in hover, hover
+    signature = responses[4]["signatures"][0]
+    assert "greeting(name: String): Result<String>" in signature["label"], signature
+    assert "Greet a person" in signature["documentation"]["value"], signature
+    upstream = next((loc for loc in responses[5] if loc["uri"].endswith("/index.d.ts")), None)
+    # "export declare function " is 24 UTF-16 code units before the function name on line 2.
+    assert upstream is not None and upstream["range"]["start"] == {"line": 1, "character": 24}, responses[5]
+
+
 def verify(carrot, root):
     root = root.resolve()
     mirror = root / "registry"
@@ -91,6 +144,16 @@ def verify(carrot, root):
     pinned = lock.read_bytes()
     assert digest.encode() in pinned and b"1.2.3" in pinned
     assert (native / "carrot.toml").read_bytes() == manifest
+    indexes = list((native / "target").glob("carrot/foreign/v1/*/index.json"))
+    assert len(indexes) == 1
+    index = indexes[0].read_bytes()
+    unavailable = mirror.rename(root / "registry-unavailable-to-editor")
+    try:
+        verify_lsp(carrot, native, env)
+    finally:
+        unavailable.rename(mirror)
+    assert not marker.exists(), "the editor imported or ran the fetched package"
+    assert indexes[0].read_bytes() == index and lock.read_bytes() == pinned, "the editor rewrote the cache"
     bad_target = run([carrot, "check", ".", "--target", "wasm32-wasi", "--offline"], native, env, fails=True)
     assert "E0316" in bad_target and "carrot.toml" in bad_target and "hello" in bad_target
     unresolved = [carrot, "add", "missing", "--foreign", "npm", "--package", "carrot-probe",
@@ -123,7 +186,7 @@ def verify(carrot, root):
     archives[0].write_bytes(archives[0].read_bytes() + b"changed")
     run([carrot, "check", ".", "--locked", "--offline"], native, env, fails=True)
     assert pinned == lock.read_bytes(), "integrity failure rewrote the pin"
-    print("PASS foreign npm manifest, fetch/check isolation, deterministic locked replay, real call and integrity refusal")
+    print("PASS foreign npm manifest, offline LSP, fetch/check isolation, locked replay, real call and integrity refusal")
 
 
 def main():

@@ -7,7 +7,7 @@ The key is the Carrot import name; `module` is the actual Python import path.
 
 ```toml
 [foreign.pypi]
-click = { version = "8.1.8", python = "3.12.16", module = "click.utils" }
+click = { version = "8.5.1", python = "3.12.16", module = "click.utils" }
 ```
 
 ```sh
@@ -17,10 +17,10 @@ carrot run --locked --offline
 ```
 
 ```carrot
-use click.format_filename
+use click.get_app_dir
 
 fn main(): Result<()> {
-    println(format_filename("notes/café.txt".to_string(), shorten: true)?)
+    println(get_app_dir("Carrot Docs".to_string(), roaming: false)?)
     Result.Ok(())
 }
 ```
