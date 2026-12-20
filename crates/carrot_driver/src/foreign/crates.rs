@@ -16,7 +16,7 @@ use std::fs;
 use std::path::Path;
 
 const MAX_SOURCE: usize = 8 * 1024 * 1024;
-const CACHE_ABI: &str = "rust-registry-v3";
+const CACHE_ABI: &str = "rust-registry-v4";
 const DEFERRED: &str =
     "// The Rust dependency is pinned. Run a trusted native carrot build to generate its ABI binding.\n";
 
@@ -24,6 +24,7 @@ struct Options<'a> {
     registry: &'a str,
     features: BTreeSet<String>,
     default_features: bool,
+    instances: Vec<carrot_rustgen::Instantiation>,
 }
 
 impl<'a> Options<'a> {
@@ -31,7 +32,7 @@ impl<'a> Options<'a> {
         for (key, value) in &dep.options {
             match (key.as_str(), value) {
                 ("registry", OptionValue::Text(_))
-                | ("features", OptionValue::List(_))
+                | ("features" | "instantiate", OptionValue::List(_))
                 | ("default-features", OptionValue::Flag(_)) => {}
                 _ => return Err(format!("unsupported Rust registry dependency option or type `{key}`")),
             }
@@ -50,6 +51,11 @@ impl<'a> Options<'a> {
             registry: dep.text("registry").unwrap_or(registry::OFFICIAL_INDEX),
             features,
             default_features: dep.flag("default-features").unwrap_or(true),
+            instances: dep
+                .list("instantiate")
+                .iter()
+                .map(|request| carrot_rustgen::Instantiation::parse(request))
+                .collect::<Result<Vec<_>, _>>()?,
         })
     }
 
@@ -224,13 +230,14 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
                     info.package, plan.root.name
                 ));
             }
-            let mut output = carrot_rustgen::generate_documented(
+            let mut output = carrot_rustgen::generate_instantiated(
                 &json,
                 &carrot_rustgen::Options {
                     dependency_path: rust_interop::relative_path(&shim, &info.dir),
                     package: info.package,
                     toolchain: toolchain.clone(),
                 },
+                &opts.instances,
             )?;
             let old = output
                 .shim_manifest

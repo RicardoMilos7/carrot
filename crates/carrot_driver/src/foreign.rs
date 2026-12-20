@@ -15,6 +15,8 @@ use carrot_query::package::foreign::{Dependency, Kind, OptionValue};
 // Each provider owns just its resolver and generator, while the driver owns the durable lock and index.
 mod crates;
 pub(crate) mod edit;
+mod file_uri;
+pub(crate) use file_uri::{file_path_url, file_url_path};
 mod maven;
 mod npm;
 mod pypi;
@@ -241,7 +243,7 @@ fn canonical_graph(graph: &mut [Artifact]) -> Result<(), String> {
 }
 
 fn read_lock(bytes: &[u8]) -> Result<Lock, String> {
-    let lock = Json::parse(std::str::from_utf8(bytes).map_err(|_| "invalid UTF-8")?)?;
+    let lock = Json::parse_strict(std::str::from_utf8(bytes).map_err(|_| "invalid UTF-8")?)?;
     if lock.get("schema").as_u32() != Some(SCHEMA) {
         return Err("unsupported foreign lockfile schema".into());
     }
@@ -704,7 +706,7 @@ fn refresh_unchanged_indexes(
         let path = dir.join("index.json");
         let Ok(raw) = read_bounded(&path, MANIFEST_LIMIT) else { continue };
         let Ok(text) = std::str::from_utf8(&raw) else { continue };
-        let Ok(mut index) = Json::parse(text) else { continue };
+        let Ok(mut index) = Json::parse_strict(text) else { continue };
         if index.get("schema").as_u32() != Some(SCHEMA)
             || index.get("manifest_sha256").as_str() != Some(manifest_digest)
             || index.get("lock_sha256").as_str() != Some(previous_digest)
@@ -834,7 +836,8 @@ pub(super) fn browser_modules(workspace: &carrot_query::package::Workspace) -> R
             continue;
         }
         let bytes = read_bounded(&target_cache.join("index.json"), MANIFEST_LIMIT)?;
-        let index = Json::parse(std::str::from_utf8(&bytes).map_err(|_| "invalid foreign dependency index encoding")?)?;
+        let index =
+            Json::parse_strict(std::str::from_utf8(&bytes).map_err(|_| "invalid foreign dependency index encoding")?)?;
         let verified = index.get("schema").as_u32() == Some(SCHEMA)
             && index.get("manifest_sha256").as_str()
                 == Some(&digest(&read_bounded(&project.join("carrot.toml"), MANIFEST_LIMIT)?))
@@ -985,6 +988,12 @@ mod tests {
         assert_eq!(got.aliases, 1);
         assert_eq!(fs::read(p.path.join(LOCK)).unwrap(), bytes);
         assert!(prepare_with(&p.path, &manifest, BROWSER, locked, |_, _| unreachable!()).is_err());
+    }
+
+    #[test]
+    fn ambiguous_pins_are_refused_instead_of_selecting_the_last_field() {
+        let refuse = read_lock(br#"{"schema":0,"schema":1,"groups":[]}"#).err().unwrap();
+        assert!(refuse.contains("duplicate JSON object key"));
     }
 
     #[test]

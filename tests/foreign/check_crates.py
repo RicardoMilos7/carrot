@@ -58,7 +58,7 @@ def metadata(root):
     index.mkdir()
     download.mkdir()
     (index / "config.json").write_text(json.dumps({
-        "dl": f"file://{download.as_posix()}/{{crate}}-{{version}}.crate"
+        "dl": f"{download.as_uri()}/{{crate}}-{{version}}.crate"
     }), encoding="utf-8")
     contents = {
         "Cargo.toml": '[package]\nname="engine"\nversion="1.5.0"\nedition="2024"\n[features]\nsimd=[]\n',
@@ -97,7 +97,7 @@ edition = "2027"
 [rust]
 toolchain = "{toolchain}"
 [foreign.crates]
-arithmetic = {{ package = "{package}", version = "=1.0.0", registry = "file://{index.as_posix()}",
+arithmetic = {{ package = "{package}", version = "=1.0.0", registry = "{index.as_uri()}",
                 features = {features}, default-features = false }}
 '''.replace(",\n                features", ", features")
     (root / "carrot.toml").write_text(source, encoding="utf-8")
@@ -234,7 +234,7 @@ def main():
     carrot = shutil.which(args.carrot)
     if carrot is None:
         parser.error("could not find the Carrot compiler")
-    with tempfile.TemporaryDirectory(prefix="carrot-crates-test-") as raw:
+    with tempfile.TemporaryDirectory(prefix="carrot crates-test-") as raw:
         smoke(os.path.abspath(carrot), Path(raw).resolve(), args.toolchain)
 
 

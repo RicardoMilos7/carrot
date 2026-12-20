@@ -999,6 +999,9 @@ pub fn rename(server: &mut Server, params: &Json) -> Reply {
             }
         }
     }
+    if edits.keys().any(|path| server.is_foreign_source(path)) {
+        return Err(ReqError::failed("the rename would change generated foreign dependency bindings"));
+    }
     let mut changes = Json::obj();
     for (path, list) in edits {
         let text = server.text_of(&path).unwrap_or_default();

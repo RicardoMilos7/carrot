@@ -2,7 +2,7 @@
 //! pointing at it.
 
 use crate::json::Json;
-use crate::server::{Reply, Server};
+use crate::server::{Reply, ReqError, Server};
 use crate::text::LineIndex;
 use std::collections::BTreeMap;
 
@@ -49,6 +49,9 @@ pub fn will_rename(server: &mut Server, params: &Json) -> Reply {
                 }
             }
         }
+    }
+    if edits.keys().any(|path| server.is_foreign_source(path)) {
+        return Err(ReqError::failed("the move would change generated foreign dependency bindings"));
     }
     let mut changes = Json::obj();
     for (path, list) in edits {

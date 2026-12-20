@@ -607,6 +607,7 @@ pub fn dependency_names(dir: &Path) -> Vec<String> {
             // An official package a source imports is a dependency for `carrot fmt`'s import grouping and for a
             // tool's completion (PKG15).
             names.extend(implicit_official_deps(dir, &manifest));
+            names.extend(manifest.foreign.into_iter().map(|dependency| dependency.alias));
             names.sort();
             names.dedup();
             names

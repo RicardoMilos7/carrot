@@ -156,7 +156,7 @@ pub fn load(dir: &Path, manifest: &Manifest, target: &str) -> Snapshot {
     let index = || {
         let index = bounded_read(dir, &cache_dir.join(INDEX), INDEX_LIMIT).map_err(|_| "no readable binding index")?;
         let text = std::str::from_utf8(&index).map_err(|_| "invalid binding index encoding")?;
-        let index = Json::parse(text).map_err(|_| "invalid binding index JSON")?;
+        let index = Json::parse_strict(text).map_err(|_| "invalid binding index JSON")?;
         if index.get("schema").as_u32() != Some(SCHEMA) {
             return Err("unsupported binding index schema");
         }

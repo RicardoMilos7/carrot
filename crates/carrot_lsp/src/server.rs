@@ -1421,6 +1421,11 @@ impl Server {
         text::path_to_uri(Path::new(path))
     }
 
+    /// Generated foreign bindings are verified inputs, not editable project sources.
+    pub fn is_foreign_source(&self, path: &str) -> bool {
+        self.packages.iter().any(|package| package.foreign.modules.contains_key(path))
+    }
+
     /// The text of a file from any package that has it.
     pub fn text_of(&self, path: &str) -> Option<String> {
         if let Some(package) = self.packages.iter().find(|p| p.foreign.modules.contains_key(path)) {

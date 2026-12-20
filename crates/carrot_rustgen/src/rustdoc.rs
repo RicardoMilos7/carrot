@@ -89,6 +89,7 @@ pub enum Kind {
     Other(String),
 }
 
+#[derive(Clone)]
 pub struct Func {
     /// `(name, type)`; the receiver of a method is the first entry, named `self`.
     pub inputs: Vec<(String, Ty)>,
@@ -96,10 +97,38 @@ pub struct Func {
     pub variadic: bool,
     /// A type or const parameter (or an `impl Trait` argument): the function has no single C signature.
     pub generic: bool,
+    pub params: Vec<GenericParam>,
     pub is_async: bool,
     pub is_unsafe: bool,
     /// `extern "C"`.
     pub abi_c: bool,
+}
+
+/// Rust's lifetime parameters never get ABI arguments; type and const
+/// parameters must be instantiated explicitly in declaration order.
+#[derive(Clone, Debug)]
+pub enum GenericParam {
+    Type(String),
+    Const(String),
+}
+
+pub fn generic_params(generics: &Json) -> Vec<GenericParam> {
+    generics
+        .get("params")
+        .as_array()
+        .iter()
+        .filter_map(|param| {
+            let name = param.get("name").as_str()?.to_string();
+            let kind = param.get("kind");
+            if !kind.get("type").is_null() {
+                Some(GenericParam::Type(name))
+            } else if !kind.get("const").is_null() {
+                Some(GenericParam::Const(name))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 pub struct ImplDef {
@@ -317,6 +346,7 @@ fn parse_function(body: &Json) -> Func {
         output,
         variadic: sig.get("is_c_variadic").as_bool().unwrap_or(false),
         generic: has_generics(body.get("generics")),
+        params: generic_params(body.get("generics")),
         is_async: header.get("is_async").as_bool().unwrap_or(false),
         is_unsafe: header.get("is_unsafe").as_bool().unwrap_or(false),
         abi_c: abi.as_str() == Some("C") || !abi.get("C").is_null(),

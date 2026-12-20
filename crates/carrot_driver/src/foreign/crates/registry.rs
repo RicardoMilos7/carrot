@@ -2,6 +2,7 @@
 //! not start Cargo, load native libraries, or execute package code.
 
 use super::{archive, index};
+use crate::foreign::{file_path_url, file_url_path};
 use carrot_lsp::json::Json;
 use std::fs;
 use std::io::Read;
@@ -83,7 +84,12 @@ fn safe_location(url: &str) -> bool {
             && url.is_ascii()
             && !url.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace());
     }
-    url.strip_prefix("file://").is_some_and(|p| Path::new(p).is_absolute())
+    file_url_path(url).is_ok()
+}
+
+fn append_url(base: &str, relative: &str) -> String {
+    let slash = if base.ends_with('/') { "" } else { "/" };
+    format!("{base}{slash}{relative}")
 }
 
 fn remote(url: &str, max: usize) -> Result<Vec<u8>, String> {
@@ -138,8 +144,8 @@ fn fetch(url: &str, max: usize, offline: bool) -> Result<Vec<u8>, String> {
     if !safe_location(url) {
         return Err(format!("unsupported Rust registry location `{url}`"));
     }
-    if let Some(path) = url.strip_prefix("file://") {
-        return bounded_file(Path::new(path), max);
+    if url.starts_with("file://") {
+        return bounded_file(&file_url_path(url)?, max);
     }
     if offline {
         return Err(format!("Rust registry cache miss for {url} (offline)"));
@@ -157,17 +163,22 @@ pub(super) struct Registry {
 
 impl Registry {
     pub fn new(base: &str, cache: &Path, offline: bool, prefer_cache: bool) -> Result<Self, String> {
-        let base = base.strip_prefix("sparse+").unwrap_or(base).trim_end_matches('/');
-        if !safe_location(base) || base.split('/').any(|p| matches!(p, "." | "..")) {
+        let base = base.strip_prefix("sparse+").unwrap_or(base);
+        let base = if base.starts_with("file://") {
+            file_path_url(&file_url_path(base)?)?
+        } else {
+            base.trim_end_matches('/').to_string()
+        };
+        if !safe_location(&base) || base.split('/').any(|p| matches!(p, "." | "..")) {
             return Err("Rust registry must be a sparse HTTPS or absolute file:// index".into());
         }
         let cache = cache.join(carrot_sha256::hex(base.as_bytes()));
-        Ok(Self { base: base.into(), cache, offline, download: None, prefer_cache })
+        Ok(Self { base, cache, offline, download: None, prefer_cache })
     }
 
     fn metadata(&self, relative: &str, max: usize) -> Result<String, String> {
         let path = self.cache.join("sparse").join(relative);
-        let location = format!("{}/{relative}", self.base);
+        let location = append_url(&self.base, relative);
         let cached = || bounded_file(&path, max);
         let data = if !location.starts_with("file://") && (self.offline || self.prefer_cache && path.exists()) {
             cached().map_err(|error| format!("Rust registry cache miss or invalid cache for {location}: {error}"))?
@@ -219,7 +230,7 @@ impl Registry {
                 .replace("{lowerprefix}", lower_prefix)
                 .replace("{sha256-checksum}", &release.checksum)
         } else {
-            format!("{}/{}/{version}/download", template.trim_end_matches('/'), release.name)
+            append_url(template, &format!("{}/{version}/download", release.name))
         };
         if !safe_location(&url)
             || url.contains(['{', '}'])

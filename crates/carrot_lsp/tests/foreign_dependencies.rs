@@ -250,3 +250,63 @@ fn rust_placeholder_explains_a_trusted_build_instead_of_repeating_fetch() {
     assert!(client.diagnostics(&project.manifest(), |p| p.get("diagnostics").as_array().is_empty()).is_empty());
     assert_eq!(client.shutdown(), 0);
 }
+
+#[test]
+fn an_unprepared_alias_does_not_suggest_unrelated_official_members() {
+    let project = Project::new("crates");
+    let manifest = project.root().join("carrot.toml");
+    let text = fs::read_to_string(&manifest).unwrap().replace("foreign_math", "json");
+    fs::write(manifest, text).unwrap();
+    let mut client = Client::new(&[project.root()]);
+    let uri = project.open(&mut client);
+    let source = "use json\n\nfn main() {\n    json.\n}\n";
+    client.change(&uri, 2, source);
+
+    let import = client.call("textDocument/completion", client.at(&uri, source, "use json", 0, 7));
+    let choice = import.get("items").as_array().iter().find(|i| i.get("label").as_str() == Some("json")).unwrap();
+    assert_eq!(choice.get("detail").as_str(), Some("foreign dependency (bindings unavailable)"));
+    let members = client.call("textDocument/completion", client.at(&uri, source, "json.", 0, 5));
+    assert!(!labels(&members).contains(&"from_str"), "{}", members.to_text());
+    assert_eq!(client.shutdown(), 0);
+}
+
+#[test]
+fn editor_formatting_and_refactoring_cannot_rewrite_verified_binding_files() {
+    let project = Project::new("crates");
+    let source = "pub fn add(value:i32,offset:i32):i32 { value+offset }\n";
+    let index = project.publish(Target::host().triple(), source);
+    let binding = index.with_file_name("foreign_math").join("verified/binding.ct");
+    let mut client = Client::new(&[project.root()]);
+    project.open(&mut client);
+    let doc = client.open(&binding).0;
+    let position = client.at(&doc, source, "fn add", 0, 3);
+    let mut editing = position.clone();
+    editing.set("range", carrot_lsp::text::range_json(0, 0, 0, 54));
+    editing.set("ch", "}");
+    for method in [
+        "textDocument/formatting",
+        "textDocument/rangeFormatting",
+        "textDocument/onTypeFormatting",
+        "textDocument/codeAction",
+    ] {
+        let reply = client.call(method, editing.clone());
+        assert_eq!(reply, Json::Arr(Vec::new()), "{method}: {}", reply.to_text());
+    }
+    let completion = client.call("textDocument/completion", position.clone());
+    assert!(labels(&completion).is_empty());
+    let command = Json::obj().with("command", "carrot.changeSignature").with(
+        "arguments",
+        Json::Arr(vec![
+            Json::obj()
+                .with("uri", doc.as_str())
+                .with("position", position.get("position").clone())
+                .with("remove", Json::Arr(vec![Json::from("offset")])),
+        ]),
+    );
+    let refused = client.request("workspace/executeCommand", command);
+    assert!(refused.at(&["error", "message"]).as_str().unwrap_or("").contains("generated"), "{}", refused.to_text());
+    let hover = client.call("textDocument/hover", position);
+    assert!(hover.at(&["contents", "value"]).as_str().unwrap_or("").contains("fn add"));
+    assert_eq!(fs::read_to_string(binding).unwrap(), source);
+    assert_eq!(client.shutdown(), 0);
+}

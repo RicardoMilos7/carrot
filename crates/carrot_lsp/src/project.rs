@@ -344,6 +344,11 @@ impl Package {
         self.module(path).map(|m| m.package)
     }
 
+    /// Includes declared aliases whose verified sources have not been prepared yet.
+    pub fn foreign_aliases(&self, from: usize) -> Option<&std::collections::BTreeSet<String>> {
+        self.packages.get(from)?.dir.as_ref().and_then(|dir| self.foreign.aliases.get(dir))
+    }
+
     /// The file of module `segments` reached from a file of package `from`: a module of the same package, or a
     /// module of a dependency named by the first segment (the dependency's root module when nothing follows).
     pub fn module_file(&self, from: usize, segments: &[String]) -> Option<String> {
@@ -389,6 +394,7 @@ impl Package {
             let deps = self.packages[from].deps.clone();
             for name in package::official_names() {
                 let taken = name == package_name
+                    || self.foreign_aliases(from).is_some_and(|aliases| aliases.contains(&name))
                     || deps.iter().any(|(dep, _)| dep == &name)
                     || self.modules.iter().any(|m| m.package == from && m.module.first() == Some(&name))
                     || out.iter().any(|(path, _)| path.len() == 1 && path[0] == name);

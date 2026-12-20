@@ -8,6 +8,7 @@
 //! shapes of RI4; any other signature is skipped with a note that names the reason. Nothing is guessed.
 
 use crate::rustdoc::{Func, Item, Kind, Krate, StructKind, Ty};
+use crate::specialize::{Instantiation, Substitution, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// The words Carrot reserves. A Rust field or parameter that would need one gains a trailing underscore.
@@ -52,7 +53,7 @@ pub fn carrot_name(name: &str) -> String {
 }
 
 /// A name Carrot accepts for a type, constant, or function: not a keyword, not empty, ASCII.
-fn is_carrot_ident(name: &str) -> bool {
+pub(crate) fn is_carrot_ident(name: &str) -> bool {
     let mut chars = name.chars();
     let Some(first) = chars.next() else { return false };
     (first.is_ascii_alphabetic() || first == '_')
@@ -233,7 +234,7 @@ struct Found {
 }
 
 /// Reads the crate's public API.
-pub fn build(krate: &Krate) -> Result<Api, String> {
+pub fn build(krate: &Krate, instances: &[Instantiation]) -> Result<Api, String> {
     let pointer_bytes = pointer_bytes(&krate.triple)?;
     let long_bytes = if krate.triple.contains("windows") { 4 } else { pointer_bytes.min(8) };
     let mut builder = Builder {
@@ -246,7 +247,7 @@ pub fn build(krate: &Krate) -> Result<Api, String> {
         names: HashSet::new(),
     };
     let found = builder.walk_public();
-    Ok(builder.expose(found))
+    builder.expose(found, instances)
 }
 
 fn pointer_bytes(triple: &str) -> Result<u64, String> {
@@ -386,7 +387,7 @@ impl<'a> Builder<'a> {
         path
     }
 
-    fn expose(&mut self, found: Vec<Found>) -> Api {
+    fn expose(&mut self, found: Vec<Found>, instances: &[Instantiation]) -> Result<Api, String> {
         let mut api = Api {
             crate_name: self.krate.name.clone(),
             crate_version: self.krate.version.clone(),
@@ -436,6 +437,10 @@ impl<'a> Builder<'a> {
                 self.handle_free(&mut api, &prefix, index);
             }
         }
+        for instance in instances {
+            self.specialize_function(&mut api, &prefix, &found, &by_id, instance)
+                .map_err(|message| format!("Rust instantiation `{}`: {message}", instance.alias))?;
+        }
         if api.string_free.is_some() {
             let symbol = format!("{prefix}_string_free");
             if self.names.contains(&symbol) {
@@ -444,7 +449,67 @@ impl<'a> Builder<'a> {
             self.names.insert(symbol);
         }
         api.notes = std::mem::take(&mut self.notes);
-        api
+        Ok(api)
+    }
+
+    fn find<'b>(found: &'b [Found], name: &str) -> Option<&'b Found> {
+        let mut path = name.rsplit("::");
+        let tail = path.next()?;
+        found.iter().find(|f| f.name == tail && f.path.iter().rev().map(String::as_str).eq(path.clone()))
+    }
+
+    fn concrete_type(&self, found: &[Found], name: &str) -> Result<(Ty, String), String> {
+        if name == "()" {
+            return Ok((Ty::Tuple(Vec::new()), "()".into()));
+        }
+        if self.prim_layout(name).is_some() || matches!(name, "bool" | "str") {
+            return Ok((Ty::Prim(name.to_string()), name.to_string()));
+        }
+        if matches!(name, "String" | "std::string::String" | "alloc::string::String") {
+            let path = "::std::string::String".to_string();
+            return Ok((Ty::Path { path: path.clone(), id: None, args: Vec::new() }, path));
+        }
+        let entry = Self::find(found, name).ok_or_else(|| format!("unknown Rust type `{name}`"))?;
+        let item = self.krate.item(entry.id).expect("a found type is indexed");
+        if !matches!(item.kind, Kind::Struct { generic: false, .. } | Kind::Enum { generic: false, .. }) {
+            return Err(format!("`{name}` is not a public concrete Rust struct or enum"));
+        }
+        let path = self.rust_path(entry);
+        Ok((Ty::Path { path: path.clone(), id: Some(entry.id), args: Vec::new() }, path))
+    }
+
+    fn specialize_function(
+        &mut self,
+        api: &mut Api,
+        prefix: &str,
+        found: &[Found],
+        by_id: &HashMap<u32, usize>,
+        spec: &Instantiation,
+    ) -> Result<(), String> {
+        let entry = Self::find(found, &spec.item).ok_or_else(|| format!("no public Rust function `{}`", spec.item))?;
+        let item = self.krate.item(entry.id).expect("a found function is indexed");
+        let Kind::Function(original) = &item.kind else {
+            return Err(format!("`{}` is not a Rust function", spec.item));
+        };
+        if !original.generic {
+            return Err(format!("`{}` has no type or const parameters", spec.item));
+        }
+        let subst = Substitution::new(&original.params, &spec.args, |name| self.concrete_type(found, name))?;
+        let mut func = original.clone();
+        func.generic = false;
+        for (_, ty) in &mut func.inputs {
+            *ty = subst.apply(ty);
+        }
+        func.output = func.output.as_ref().map(|ty| subst.apply(ty));
+        let args = subst.actual.iter().map(Value::rust).collect::<Vec<_>>().join(", ");
+        let call = format!("{}::<{args}>", self.rust_path(entry));
+        let symbol = format!("{prefix}_{}", spec.alias);
+        let before = api.wrappers.len();
+        self.function_at(api, item, &func, &symbol, &spec.alias, None, &call, by_id);
+        if api.wrappers.len() == before {
+            return Err(self.notes.pop().unwrap_or_else(|| "cannot lower its Rust signature to C".into()));
+        }
+        Ok(())
     }
 
     /// Fills in the Carrot type of every field of every value struct.

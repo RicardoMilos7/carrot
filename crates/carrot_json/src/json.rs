@@ -3,6 +3,7 @@
 //! Both protocol servers share it: the language server and the Debug Adapter Protocol server (`spec/debug.md`,
 //! DBG11).
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -212,7 +213,17 @@ impl Json {
 
     /// Parses a JSON text. The error says what was expected and at which byte.
     pub fn parse(text: &str) -> Result<Json, String> {
-        let mut p = Parser { s: text.as_bytes(), at: 0, depth: 0 };
+        Self::parse_impl(text, false)
+    }
+
+    /// Parses verified metadata without permitting ambiguous object keys or invalid Unicode/number encodings.
+    /// Unlike `parse`, rejects duplicate keys instead of preserving the last value.
+    pub fn parse_strict(text: &str) -> Result<Json, String> {
+        Self::parse_impl(text, true)
+    }
+
+    fn parse_impl(text: &str, strict: bool) -> Result<Json, String> {
+        let mut p = Parser { s: text.as_bytes(), at: 0, depth: 0, strict };
         p.ws();
         let value = p.value()?;
         p.ws();
@@ -317,6 +328,7 @@ struct Parser<'a> {
     s: &'a [u8],
     at: usize,
     depth: usize,
+    strict: bool,
 }
 
 impl Parser<'_> {
@@ -341,7 +353,8 @@ impl Parser<'_> {
 
     fn value(&mut self) -> Result<Json, String> {
         self.depth += 1;
-        if self.depth > 512 {
+        let max_depth = if self.strict { 64 } else { 512 };
+        if self.depth > max_depth {
             return Err("the JSON value is nested too deeply".to_string());
         }
         let value = match self.s.get(self.at) {
@@ -361,6 +374,7 @@ impl Parser<'_> {
     fn object(&mut self) -> Result<Json, String> {
         self.at += 1;
         let mut fields = Vec::new();
+        let mut unique = self.strict.then(BTreeSet::new);
         self.ws();
         if self.eat("}") {
             return Ok(Json::Obj(fields));
@@ -371,15 +385,24 @@ impl Parser<'_> {
                 return self.err("a string key");
             }
             let key = self.string()?;
+            if let Some(keys) = &mut unique
+                && !keys.insert(key.clone())
+            {
+                return Err(format!("duplicate JSON object key before byte {}", self.at));
+            }
             self.ws();
             if !self.eat(":") {
                 return self.err("`:`");
             }
             self.ws();
             let value = self.value()?;
-            match fields.iter_mut().find(|(k, _): &&mut (String, Json)| *k == key) {
-                Some(slot) => slot.1 = value,
-                None => fields.push((key, value)),
+            if self.strict {
+                fields.push((key, value));
+            } else {
+                match fields.iter_mut().find(|(k, _): &&mut (String, Json)| *k == key) {
+                    Some(slot) => slot.1 = value,
+                    None => fields.push((key, value)),
+                }
             }
             self.ws();
             if self.eat(",") {
@@ -448,19 +471,26 @@ impl Parser<'_> {
                                 let lo = self.hex4()?;
                                 if (0xdc00..0xe000).contains(&lo) {
                                     0x10000 + ((hi - 0xd800) << 10) + (lo - 0xdc00)
+                                } else if self.strict {
+                                    return self.err("a Unicode low surrogate");
                                 } else {
                                     0xfffd
                                 }
                             } else {
                                 hi
                             };
-                            char::from_u32(code).unwrap_or('\u{fffd}')
+                            match char::from_u32(code) {
+                                Some(ch) => ch,
+                                None if self.strict => return self.err("a Unicode scalar value"),
+                                None => '\u{fffd}',
+                            }
                         }
                         _ => return self.err("a valid escape"),
                     };
                     let mut buf = [0u8; 4];
                     out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                 }
+                c if self.strict && c < 0x20 => return self.err("an escaped control character"),
                 c => out.push(c),
             }
         }
@@ -473,13 +503,65 @@ impl Parser<'_> {
             self.at += 1;
         }
         let text = std::str::from_utf8(&self.s[start..self.at]).unwrap_or("");
-        text.parse::<f64>().map(Json::Num).map_err(|_| format!("invalid number at byte {start}"))
+        let failed = || format!("invalid number at byte {start}");
+        if self.strict && !valid_json_number(text.as_bytes()) {
+            return Err(failed());
+        }
+        let number = text.parse::<f64>().map_err(|_| failed())?;
+        if self.strict && !number.is_finite() {
+            return Err(failed());
+        }
+        Ok(Json::Num(number))
     }
+}
+
+fn valid_json_number(mut bytes: &[u8]) -> bool {
+    fn digits(input: &[u8]) -> &[u8] {
+        let count = input.iter().take_while(|c| c.is_ascii_digit()).count();
+        &input[count..]
+    }
+    bytes = bytes.strip_prefix(b"-").unwrap_or(bytes);
+    bytes = match bytes.first() {
+        Some(b'0') => &bytes[1..],
+        Some(b'1'..=b'9') => digits(bytes),
+        _ => return false,
+    };
+    if let Some(fraction) = bytes.strip_prefix(b".") {
+        bytes = digits(fraction);
+        if bytes.len() == fraction.len() {
+            return false;
+        }
+    }
+    if matches!(bytes.first(), Some(b'e' | b'E')) {
+        let mut exponent = &bytes[1..];
+        if matches!(exponent.first(), Some(b'+' | b'-')) {
+            exponent = &exponent[1..];
+        }
+        bytes = digits(exponent);
+        if bytes.len() == exponent.len() {
+            return false;
+        }
+    }
+    bytes.is_empty()
 }
 
 #[cfg(test)]
 mod tests {
     use super::Json;
+
+    #[test]
+    fn strict_metadata_rejects_duplicate_and_invalid_values() {
+        assert_eq!(Json::parse(r#"{"schema":1,"schema":2}"#).unwrap().get("schema").as_u32(), Some(2));
+        for json in [
+            r#"{"schema":1,"schema":2}"#, r#"{"rows":[{"key":1,"ke\u0079":2}]}"#,
+            r#""\ud800""#, r#""\ud800\u0041""#, ""raw\ncontrol"",
+            "00", "-01", "1.", "1e", "1.e2", "1e999",
+        ] {
+            assert!(Json::parse_strict(json).is_err(), "{json}");
+        }
+        let valid = r#"{"rows":[{"key":0},{"key":-0.123e+2}],"emoji":"\ud83d\ude00"}"#;
+        assert_eq!(Json::parse_strict(valid).unwrap(), Json::parse(valid).unwrap());
+    }
 
     #[test]
     fn values_round_trip() {
