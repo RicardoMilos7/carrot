@@ -1,0 +1,3 @@
+// The HTTP loop runs in Ktor; its domain operations call the annotated Carrot
+// export compiled by check.py. This package owns the Maven dependency lock.
+fn main() {}

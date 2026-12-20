@@ -163,6 +163,7 @@ enum Ty {
     Float,
     Double,
     String,
+    Boxed(Box<Ty>),
     Array(Box<Ty>),
 }
 
@@ -178,6 +179,7 @@ impl Ty {
             Self::Float => "f32",
             Self::Double => "f64",
             Self::String => "String",
+            Self::Boxed(item) => return format!("Option<{}>", item.carrot()),
             Self::Array(item) => {
                 return format!("List<{}>", if matches!(**item, Self::Byte) { "u8".into() } else { item.carrot() });
             }
@@ -196,6 +198,19 @@ impl Ty {
             Self::Float => "float",
             Self::Double => "double",
             Self::String => "String",
+            Self::Boxed(item) => {
+                return match **item {
+                    Self::Bool => "Boolean",
+                    Self::Byte => "Byte",
+                    Self::Short => "Short",
+                    Self::Int => "Integer",
+                    Self::Long => "Long",
+                    Self::Float => "Float",
+                    Self::Double => "Double",
+                    _ => unreachable!("only boxed primitive descriptors"),
+                }
+                .into();
+            }
             Self::Array(item) => return format!("{}[]", item.java()),
         }
         .into()
@@ -212,6 +227,9 @@ impl Ty {
             Self::Float => format!("single({expression})"),
             Self::Double => format!("decimal({expression})"),
             Self::String => format!("string({expression})"),
+            Self::Boxed(item) => {
+                format!("({expression} == null ? null : {}.valueOf({}))", self.java(), item.argument(expression),)
+            }
             Self::Array(item) => {
                 let v = item.argument("list.get(i)");
                 let v = if matches!(**item, Self::Byte) { "(byte) integral(list.get(i), 0, 255)" } else { &v };
@@ -240,8 +258,20 @@ fn descriptor(text: &mut &str, allow_unit: bool) -> Option<Ty> {
         "D" => Ty::Double,
         "[" if !rest.starts_with('[') => Ty::Array(Box::new(descriptor(text, false)?)),
         "L" => {
-            *text = rest.strip_prefix("java/lang/String;")?;
-            Ty::String
+            let (class, tail) = rest.split_once(';')?;
+            *text = tail;
+            let boxed = match class {
+                "java/lang/String" => return Some(Ty::String),
+                "java/lang/Boolean" => Ty::Bool,
+                "java/lang/Byte" => Ty::Byte,
+                "java/lang/Short" => Ty::Short,
+                "java/lang/Integer" => Ty::Int,
+                "java/lang/Long" => Ty::Long,
+                "java/lang/Float" => Ty::Float,
+                "java/lang/Double" => Ty::Double,
+                _ => return None,
+            };
+            Ty::Boxed(Box::new(boxed))
         }
         _ => return None,
     })
@@ -255,11 +285,22 @@ struct Member {
     args: Vec<Ty>,
     result: Ty,
     field: bool,
+    singleton: bool,
 }
 
 fn parse_members(text: &str) -> Result<(Vec<Member>, Vec<String>), String> {
     let mut result = Vec::new();
     let mut notes = Vec::new();
+    // Kotlin's standard JVM object layout exposes the shared object through a public static
+    // INSTANCE of its own class. Read the field's declaration only, not its value.
+    let mut objects = BTreeSet::new();
+    for line in text.lines().map(str::trim) {
+        if let Some(name) = line.strip_prefix("public static final ").and_then(|line| line.strip_suffix(" INSTANCE;"))
+            && safe_class(name)
+        {
+            objects.insert(name);
+        }
+    }
     let mut class = "";
     let mut declaration = "";
     for line in text.lines().map(str::trim) {
@@ -284,10 +325,12 @@ fn parse_members(text: &str) -> Result<(Vec<Member>, Vec<String>), String> {
                 .next()
                 .and_then(|prefix| prefix.split_ascii_whitespace().last())
                 .unwrap_or("");
+            let is_static = signature.split_ascii_whitespace().any(|w| w == "static");
+            let singleton = !is_static && !field && objects.contains(class);
             let member = (|| {
                 if !safe_class(name)
                     || name.contains('.')
-                    || !signature.split_ascii_whitespace().any(|w| w == "static")
+                    || (!is_static && !singleton)
                     || signature.contains("...")
                     || signature.contains('<')
                     || name == "main"
@@ -316,6 +359,7 @@ fn parse_members(text: &str) -> Result<(Vec<Member>, Vec<String>), String> {
                     args,
                     result: return_ty,
                     field,
+                    singleton,
                 })
             })();
             if let Some(member) = member {
@@ -611,7 +655,26 @@ pub(super) fn generate(
             (0..).map(|salt| format!("jvm_{i}_{salt}_{preferred}")).find(|name| published.insert(name.clone())).unwrap()
         };
         let args = member.args.iter().enumerate().map(|(i, t)| format!("arg{i}: {}", t.carrot())).collect::<Vec<_>>();
-        let names = (0..args.len()).map(|i| format!("arg{i}")).collect::<Vec<_>>();
+        let parameters = member
+            .args
+            .iter()
+            .enumerate()
+            .map(
+                |(i, t)| {
+                    if matches!(t, Ty::String) { format!("arg{i}: str") } else { format!("arg{i}: {}", t.carrot()) }
+                },
+            )
+            .collect::<Vec<_>>();
+        let names = member
+            .args
+            .iter()
+            .enumerate()
+            .map(
+                |(i, t)| {
+                    if matches!(t, Ty::String) { format!("arg{i}: arg{i}.to_string()") } else { format!("arg{i}") }
+                },
+            )
+            .collect::<Vec<_>>();
         let call_args = member
             .args
             .iter()
@@ -626,7 +689,7 @@ pub(super) fn generate(
             writeln!(source, "priv struct {packet} : Serialize {{ {} }}\n", args.join(", ")).unwrap();
         }
         writeln!(source, "/// JVM API: `{}` ({}).", member.signature, member.class).unwrap();
-        writeln!(source, "fn {name}({}): Result<{result}> {{", args.join(", ")).unwrap();
+        writeln!(source, "fn {name}({}): Result<{result}> {{", parameters.join(", ")).unwrap();
         writeln!(
             source,
             "    let module = Module.new({}, {})?",
@@ -656,7 +719,8 @@ pub(super) fn generate(
         let expression = if member.field {
             format!("{}.{}", member.class, member.name)
         } else {
-            format!("{}.{}({})", member.class, member.name, call_args.join(", "))
+            let receiver = if member.singleton { format!("{}.INSTANCE", member.class) } else { member.class };
+            format!("{receiver}.{}({})", member.name, call_args.join(", "))
         };
         if matches!(member.result, Ty::Unit) {
             dispatch.push(format!("            case \"op_{i}\" -> {{ {expression}; yield true; }}"));

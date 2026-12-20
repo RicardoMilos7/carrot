@@ -1,0 +1,67 @@
+# JVM dependencies
+
+**JVM1 — Manifest.** A native Carrot package names an import and one published Maven release:
+
+```toml
+[foreign.maven]
+text = { package = "com.example:text-tools", version = "1.2.3", classes = ["com.example.TextToolsKt"] }
+```
+
+The version is exact; ranges, `LATEST`, `RELEASE`, and snapshots are refused.
+Optional fields are `repository` (one HTTPS repository, or an explicit local
+mirror), `classifier`, `exclusions` (an array of `group:artifact` pairs with
+optional whole-segment wildcards), `variant` (one named published JVM runtime
+variant), `classes` (fully qualified names from the root JAR), and `jdk`
+(`"21"`, or an exact JDK 21 release). Maven Central is the default.
+Set `CARROT_JAVA_HOME` to an installed full JDK; no toolchains are installed.
+Browser Wasm, WASI, Android, and cross-host execution are not supported.
+
+**JVM2 — Static resolution.** Carrot reads bounded POM XML and optional Gradle
+module JSON as data, and does not invoke Maven or Gradle. It follows compile
+and runtime dependencies, inherited properties and dependency-management
+entries, and imported BOMs. Conflicts use Maven nearest-wins: the first version
+at the shallowest dependency depth wins, with declaration order breaking ties.
+Explicit root and edge exclusions apply along paths. Optional, test, provided,
+and system dependencies are not added to the runtime classpath. Build plugins,
+profiles, POM repository declarations and POM parent filesystem hints are not
+executed or used to select repositories. Gradle variant selection is optional;
+externally redirected variants and Gradle constraints are not implemented. For
+multiplatform releases, use the actual published JVM coordinate.
+
+**JVM3 — Integrity and offline.** The foreign lock records the source, exact
+revision, SHA-256, and dependency edges for JARs and all used metadata. Initial
+acquisition requires a SHA-256 source checksum, a verified module checksum for
+its JAR, or an explicit reviewed `checksums = ["repository/path.ext=sha256"]`
+entry in the declaration. Some older releases publish only weaker checksums:
+either supply reviewed SHA-256 digests or use a vetted mirror. The resolver
+never silently substitutes weaker checksums. `--offline --locked` rechecks
+existing artifacts and does not use a network repository. A JAR with its own
+manifest `Class-Path` is refused; dependency JARs are selected by the lock, not
+discovered by Java at runtime. Checked data is stored by content hash.
+
+**JVM4 — Binding subset.** `carrot fetch` prepares importable generated source
+without executing application code. The generator uses the pinned JDK's
+`javap`, not Java runtime reflection. Supported declarations are public
+static methods and final static fields (including Kotlin top-level functions)
+and public methods on Kotlin's JVM singleton `INSTANCE` layout. It supports
+primitive values, `String`, single-dimensional arrays, and nullable boxed
+primitive values. `byte[]` maps to `List<u8>`; JVM signed scalar `byte` maps
+to `i8`. Kotlin top-level methods omit the generated facade class prefix.
+Unbound declarations appear as stable notes in the generated module. Calls
+do not represent persistent objects: constructors, opaque handles and close
+semantics, arbitrary enums and records, general collections, suspend functions,
+Kotlin metadata nullability, and ambiguous overloads are not covered by this
+initial implementation. Use a small application-owned Kotlin facade for those
+APIs; the [Ktor example](../examples/foreign-social/ktor/README.md) shows Ktor
+hosting a Carrot export. This does not imply Kotlin's DSL can be generated.
+
+**JVM5 — Adapter.** `carrot build`, `run` and `test` compile a generated
+Java adapter JAR with processor discovery disabled. Real library code runs
+only when a caller invokes a bound operation. Calls use `kotlin.Module` and
+the existing one-request-per-process transport, with private request and
+response files, at most 1 MiB per file, and a ten-second child deadline. Calls
+return `Result<T>`; an uncaught library exception is a remote nonzero exit,
+not a serialized Java exception object. This execution is not a sandbox.
+Only use JVM libraries and toolchains you trust. Warm calls still include a
+JVM startup; for interactive callbacks or high request rates, keep the HTTP
+server or other stateful runtime as the host and use generated Carrot exports.

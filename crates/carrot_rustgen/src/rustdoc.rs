@@ -33,7 +33,22 @@ pub struct Item {
     /// The file and line of the item's span, as rustdoc wrote them (relative to the crate).
     pub file: Option<String>,
     pub line: u32,
+    pub column: u32,
     pub kind: Kind,
+}
+
+/// A declaration span in the Rust source used by the documentation build.
+pub struct SourceLocation {
+    pub file: String,
+    pub line: u32,
+    pub column: u32,
+}
+
+impl Item {
+    pub fn location(&self) -> Option<SourceLocation> {
+        (self.line > 0 && self.column > 0).then_some(())?;
+        Some(SourceLocation { file: self.file.clone()?, line: self.line, column: self.column })
+    }
 }
 
 /// The attributes the generator cares about.
@@ -163,7 +178,9 @@ fn parse_item(id: u32, json: &Json) -> Item {
     let public = json.get("visibility").as_str() == Some("public");
     // Windows writes `src\lib.rs`; a note should read the same on every platform.
     let file = json.at(&["span", "filename"]).as_str().map(|name| name.replace('\\', "/"));
-    let line = json.at(&["span", "begin"]).as_array().first().and_then(Json::as_u32).unwrap_or(0);
+    let begin = json.at(&["span", "begin"]).as_array();
+    let line = begin.first().and_then(Json::as_u32).unwrap_or(0);
+    let column = begin.get(1).and_then(Json::as_u32).unwrap_or(0);
     let attrs = parse_attrs(json.get("attrs"));
     let docs = json.get("docs").as_str().map(|text| text.chars().take(4096).collect());
     let inner = json.get("inner");
@@ -216,7 +233,7 @@ fn parse_item(id: u32, json: &Json) -> Item {
         "type_alias" => Kind::TypeAlias,
         other => Kind::Other(other.to_string()),
     };
-    Item { id, name, public, attrs, docs, file, line, kind }
+    Item { id, name, public, attrs, docs, file, line, column, kind }
 }
 
 fn ids(json: &Json) -> Vec<u32> {

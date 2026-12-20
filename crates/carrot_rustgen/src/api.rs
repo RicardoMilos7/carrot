@@ -219,6 +219,7 @@ pub struct Api {
     /// Whether a wrapper returns a `String` as a C string, so the shim also exports `<crate>_string_free`.
     pub string_free: Option<String>,
     pub notes: Vec<String>,
+    pub origins: Vec<(String, crate::rustdoc::SourceLocation)>,
     /// The bytes of a pointer on the target; every `usize` field and pointer is this wide.
     pub pointer_bytes: u64,
 }
@@ -395,6 +396,7 @@ impl<'a> Builder<'a> {
             direct: Vec::new(),
             string_free: None,
             notes: Vec::new(),
+            origins: Vec::new(),
             pointer_bytes: self.pointer_bytes,
         };
         let prefix = snake(&self.krate.name);
@@ -410,6 +412,11 @@ impl<'a> Builder<'a> {
         }
         // Names of types are claimed before functions and constants, so a clash is reported against the later one.
         api.types = type_defs;
+        for def in &api.types {
+            if let Some(location) = self.krate.item(def.id).and_then(Item::location) {
+                api.origins.push((def.name.clone(), location));
+            }
+        }
         let by_id: HashMap<u32, usize> = api.types.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
         self.spell_fields(&mut api, &by_id);
         self.enum_constants(&mut api);
@@ -764,6 +771,9 @@ impl<'a> Builder<'a> {
         if !self.names.insert(name.clone()) {
             return skip(self, "another item has the name".into());
         }
+        if let Some(location) = item.location() {
+            api.origins.push((name.clone(), location));
+        }
         api.consts.push(ConstDef { name, carrot_ty, value, docs: item.docs.clone() });
     }
 
@@ -923,6 +933,9 @@ impl<'a> Builder<'a> {
         if !self.names.insert(symbol.clone()) {
             return skip(self, "another item has the name".into());
         }
+        if let Some(location) = item.location() {
+            api.origins.push((symbol.clone(), location));
+        }
         api.direct.push(DirectFn { symbol, params, ret, docs: item.docs.clone() });
     }
 
@@ -1040,6 +1053,9 @@ impl<'a> Builder<'a> {
         let Lowering { shim, carrot, prelude, shim_ret, carrot_ret, body, .. } = lowering;
         let mut statements = prelude;
         statements.extend(body);
+        if let Some(location) = item.location() {
+            api.origins.push((symbol.to_string(), location));
+        }
         api.wrappers.push(Wrapper {
             docs: item.docs.clone(),
             symbol: symbol.to_string(),

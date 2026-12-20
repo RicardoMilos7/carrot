@@ -116,6 +116,9 @@ def smoke(carrot, root, toolchain):
     assert b"engine@1.5.0" in lock and b"1.6.0" not in lock
     run(carrot, source, "fetch", ".", "--offline", "--locked", env=env)
     assert lock_path.read_bytes() == lock and not marker.exists()
+    run(carrot, source, "check", ".", "--offline", "--locked", env=env, ok=False,
+        diagnostic="its bindings have not been generated")
+    assert not marker.exists(), "cold check ran a native build script"
     title = "example" + (".exe" if os.name == "nt" else "")
     target = source / title
     run(carrot, source, "build", ".", "--offline", "--locked", "-o", str(target), env=env)

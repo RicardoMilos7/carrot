@@ -3,6 +3,9 @@
 
 #[path = "maven/bind.rs"]
 mod bind;
+#[cfg(test)]
+#[path = "maven/tests.rs"]
+mod tests;
 #[path = "maven/xml.rs"]
 mod xml;
 
@@ -444,7 +447,18 @@ impl Resolve<'_, '_> {
         }
         if let Some(props) = root.child("properties") {
             for property in props.all() {
-                if property.name.starts_with("project.") || property.name.starts_with("pom.") {
+                if matches!(
+                    property.name.as_str(),
+                    "project.groupId"
+                        | "project.artifactId"
+                        | "project.version"
+                        | "project.parent.groupId"
+                        | "project.parent.artifactId"
+                        | "project.parent.version"
+                        | "pom.groupId"
+                        | "pom.artifactId"
+                        | "pom.version"
+                ) {
                     return Err(format!("Maven property {} would override protected project metadata", property.name));
                 }
                 model.properties.insert(property.name.clone(), property.text().to_string());

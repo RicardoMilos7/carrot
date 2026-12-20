@@ -1,0 +1,79 @@
+name: Foreign dependencies
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/foreign-dependencies.yml'
+      - '.github/scripts/retry.sh'
+      - 'Cargo.*'
+      - 'rust-toolchain.toml'
+      - 'crates/**'
+      - 'std/**'
+      - 'packages/javascript/**'
+      - 'packages/python/**'
+      - 'packages/kotlin/**'
+      - 'tests/check_foreign_dependency_flow.py'
+      - 'tests/check_pypi_foreign.py'
+      - 'tests/check_jvm_deps.py'
+      - 'tests/foreign/**'
+permissions:
+  contents: read
+jobs:
+  offline-registries:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      LLVM_SYS_231_PREFIX: /usr/lib/llvm-23
+      PYTHONDONTWRITEBYTECODE: '1'
+      CARROT_JOBS: '2'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.24.0'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install compiler prerequisites
+        run: |
+          bash .github/scripts/retry.sh sudo apt-get update
+          curl -fsSL --retry 5 https://apt.llvm.org/llvm.sh -o "$RUNNER_TEMP/llvm.sh"
+          bash .github/scripts/retry.sh sudo bash "$RUNNER_TEMP/llvm.sh" 23
+          bash .github/scripts/retry.sh sudo apt-get install -y llvm-23-dev libclang-23-dev libclang-rt-23-dev libpolly-23-dev lld libzstd-dev zlib1g-dev libssl-dev libsqlite3-dev
+          rustup toolchain install
+      - name: Verify the fixture toolchains
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk=wasi-sdk-35.0-x86_64-linux
+          kotlin=kotlin-compiler-2.2.21.zip
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 5 "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-35/$sdk.tar.gz" -o "$sdk.tar.gz"
+          curl -fsSL --retry 5 "https://github.com/JetBrains/kotlin/releases/download/v2.2.21/$kotlin" -o "$kotlin"
+          printf '%s  %s\n' \
+            92848e3c1e3ba924d88489232ab916af7e7ff143ae9dd5f0e437ee0ba4e88d72 "$sdk.tar.gz" \
+            a623871f1cd9c938946948b70ef9170879f0758043885bbd30c32f024e511714 "$kotlin" \
+            | sha256sum --check
+          tar -xzf "$sdk.tar.gz"
+          unzip -q "$kotlin"
+          {
+            echo "CARROT_WASM_LD=$RUNNER_TEMP/$sdk/bin/wasm-ld"
+            echo "CARROT_KOTLINC=$RUNNER_TEMP/kotlinc/bin/kotlinc"
+          } >> "$GITHUB_ENV"
+      - name: Build and verify editor support
+        run: |
+          cargo build --locked --profile ci -p carrot_driver
+          cargo test --locked --profile ci -p carrot_query --test foreign_cache -p carrot_lsp --test foreign_dependencies
+      - name: Verify static resolution, typed bindings and runtime calls
+        env:
+          CARROT_PACKAGES: ${{ github.workspace }}/packages
+          CARROT_FOREIGN_TEST_COMPILER: ${{ github.workspace }}/target/ci/carrot
+        run: |
+          node --test packages/javascript/npm/test.mjs
+          python3 tests/check_foreign_dependency_flow.py --carrot target/ci/carrot
+          python3 tests/check_pypi_foreign.py --carrot target/ci/carrot
+          python3 tests/foreign/check_crates.py --carrot "$(pwd)/target/ci/carrot"
+          python3 tests/check_jvm_deps.py --carrot target/ci/carrot --jdk "$JAVA_HOME" --kotlinc "$CARROT_KOTLINC"

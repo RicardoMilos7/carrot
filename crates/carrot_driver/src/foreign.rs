@@ -48,6 +48,7 @@ pub(super) struct Prepared {
     pub artifacts: Vec<Artifact>,
     pub origin: Option<String>,
     pub origins: Vec<Origin>,
+    pub diagnostic_note: Option<String>,
     pub inputs: Vec<PathBuf>,
     pub link_libs: Vec<String>,
     pub browser: Option<PathBuf>,
@@ -116,6 +117,7 @@ pub(super) struct Outcome {
     pub inputs: Vec<String>,
     pub link_libs: Vec<String>,
     pub aliases: usize,
+    notes: Vec<(PathBuf, usize, String)>,
 }
 
 impl Outcome {
@@ -123,6 +125,7 @@ impl Outcome {
         push_unique(&mut self.inputs, other.inputs);
         push_unique(&mut self.link_libs, other.link_libs);
         self.aliases += other.aliases;
+        self.notes.extend(other.notes);
     }
 }
 
@@ -569,6 +572,10 @@ fn prepare_or_edit(
         if let Some(origin) = prepared.origin {
             module.set("origin", origin);
         }
+        if let Some(note) = prepared.diagnostic_note {
+            module.set("note", note.as_str());
+            outcome.notes.push((path.clone(), dep.line, note));
+        }
         if !prepared.origins.is_empty() {
             let origins = encode_origins(prepared.origins, &target_cache, &dep.alias).map_err(prefix)?;
             module.set("origins", Json::Arr(origins));
@@ -764,6 +771,15 @@ pub(super) fn prepare_workspace(
                 "foreign dependency declared here",
             )
         })?;
+        if options.check_only
+            && let Some((path, line, note)) = prepared.notes.first()
+        {
+            return Err(crate::build::Failure::new(Code::FOREIGN_DEPENDENCY, note.clone()).with_manifest(
+                path.clone(),
+                *line,
+                "foreign binding is not ready to check",
+            ));
+        }
         outcome.extend(prepared);
     }
     Ok(outcome)
@@ -856,6 +872,9 @@ pub(super) fn run_fetch(argv: &[String]) -> std::process::ExitCode {
     match result {
         Ok(outcome) if outcome.aliases > 0 => {
             println!("Prepared {} foreign dependencies for {}", outcome.aliases, target_name(target.triple()));
+            if let Some((_, _, note)) = outcome.notes.first() {
+                eprintln!("note: {note}");
+            }
             ExitCode::SUCCESS
         }
         Ok(_) => {

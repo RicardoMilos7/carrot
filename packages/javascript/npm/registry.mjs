@@ -7,6 +7,7 @@ import { gunzipSync } from "node:zlib";
 import { compare, range, version } from "./semver.mjs";
 
 const MAX_META = 8 * 1024 * 1024;
+const MAX_META_CACHED = 32;
 const MAX_ARCHIVE = 16 * 1024 * 1024;
 const MAX_EXPANDED = 64 * 1024 * 1024;
 const MAX_FILES = 8192;
@@ -120,14 +121,26 @@ export class Registry {
 
   async metadata(name) {
     packageName(name);
-    if (!this.meta.has(name)) {
+    if (this.meta.has(name)) {
+      const existing = this.meta.get(name);
+      this.meta.delete(name);
+      this.meta.set(name, existing);
+    } else {
+      if (this.meta.size >= MAX_META_CACHED) this.meta.delete(this.meta.keys().next().value);
       this.meta.set(name, (async () => {
         const endpoint = this.base.protocol === "file:" ? name : name.replace("/", "%2F");
         const json = JSON.parse(decode.decode(await this.read(endpoint, MAX_META, "application/vnd.npm.install-v1+json")));
         if (!cleanObject(json) || !cleanObject(json.versions) || json.name && json.name !== name) {
           throw new Error(`Invalid npm metadata for ${name}`);
         }
-        return json;
+        // Preserve only data needed to select and verify a release; npm
+        // descriptions and large dependency/body metadata are not needed.
+        const versions = Object.create(null);
+        for (const [key, record] of Object.entries(json.versions)) {
+          if (!version(key) || !cleanObject(record) || record.version !== key || record.name !== name) continue;
+          versions[key] = {name,version:key,os:record.os,cpu:record.cpu,dist:record.dist};
+        }
+        return {versions,"dist-tags":json["dist-tags"]};
       })());
     }
     return this.meta.get(name);

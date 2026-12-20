@@ -1,0 +1,8 @@
+[package]
+name = "ktor_feed"
+version = "0.1.0"
+edition = "2027"
+
+[foreign.maven]
+cio = { package = "io.ktor:ktor-server-cio-jvm", version = "3.3.3", jdk = "21", classes = ["io.ktor.server.cio.CIO"], checksums = ["org/slf4j/slf4j-api/2.0.17/slf4j-api-2.0.17.jar=7b751d952061954d5abfed7181c1f645d336091b679891591d63329c622eb832", "org/slf4j/slf4j-api/2.0.17/slf4j-api-2.0.17.pom=150c40287f7cecdc21b9380caac98e928c4f33c023db6b348df1c5ac977026bf", "org/slf4j/slf4j-bom/2.0.17/slf4j-bom-2.0.17.pom=f78d27b642b4b886eb839fc102b5cd9fe7f30f37599ffe68185be4e1609031e9", "org/slf4j/slf4j-parent/2.0.17/slf4j-parent-2.0.17.pom=95cd71e852dfdb29126e58b7b939d57ec2b2e6024391852e0b545dee082bbf3b"] }
+kjson = { package = "org.jetbrains.kotlinx:kotlinx-serialization-json-jvm", version = "1.9.0", jdk = "21", classes = ["kotlinx.serialization.json.Json"] }

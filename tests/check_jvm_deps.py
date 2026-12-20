@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Offline Java 21/Kotlin 2.2 Maven registry and generated bridge smoke."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+JAVA = """
+package sample;
+import java.nio.file.Files;
+import java.nio.file.Path;
+public final class Api {
+  static {
+    String marker = System.getenv("FIXTURE_INITIALIZED");
+    if (marker != null) {
+      try { Files.writeString(Path.of(marker), "runtime only"); }
+      catch (java.io.IOException error) { throw new ExceptionInInitializerError(error); }
+    }
+  }
+
+  public static byte[] echoBytes(byte[] value) { return value; }
+  public static final long VERSION = 42;
+  public static Long optional(Long value) { return value; }
+  public static void noResult() {}
+  public static String greet(String text) { return "hello " + text; }
+  public static int failing() { throw new IllegalStateException("fixture"); }
+  public static int overload(int a) { return a; }
+  public static long overload(long a) { return a; }
+}
+"""
+KOTLIN = """
+package sample
+object Tools {
+    fun reverse(value: String): String = value.reversed()
+}
+fun doubleExact(n: Long): Long = n * 2
+suspend fun unsupportedCoroutine(): Int = 0
+"""
+MAIN = """
+use sample
+
+fn main(): Result<()> {
+    assert(sample.api_version()? == 42)
+    assert(sample.api_greet("Ari 🥕\\0")? == "hello Ari 🥕\\0")
+    assert(sample.api_optional(Option.None)? == Option.None)
+    assert(sample.api_optional(Option.Some(9007199254740993))? == Option.Some(9007199254740993))
+    assert(sample.double_exact(4503599627370497)? == 9007199254740994)
+    assert(sample.tools_reverse("carrot")? == "torrac")
+    let bytes = sample.api_echo_bytes(List<u8>.from([0, 128, 255]))?
+    assert(bytes.len() == 3 && bytes[0] == 0 && bytes[1] == 128 && bytes[2] == 255)
+    sample.api_no_result()?
+    assert(sample.api_failing().is_err())
+    print("Maven bridge OK\\n")
+    Result.Ok(())
+}
+"""
+
+
+def write_pin(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    path.with_suffix(path.suffix + ".sha256").write_text(hashlib.sha256(data).hexdigest())
+
+
+def check(options, directory):
+    base = Path(directory)
+    source = base / "src"
+    source.mkdir()
+    compiled = base / "classes"
+    compiled.mkdir()
+    env = os.environ | {
+        "CARROT_HOME": str(base / "carrot-home"),
+        "CARROT_JAVA_HOME": str(options.jdk),
+        "JAVA_HOME": str(options.jdk),
+        "CARROT_PACKAGES": str(ROOT / "packages"),
+        "FIXTURE_INITIALIZED": str(base / "initialized"),
+    }
+
+    def run(*cmd, expect=None, overrides=None, timeout=600):
+        p = subprocess.run(cmd, check=False, cwd=base, env=env | (overrides or {}), text=True, capture_output=True,
+                           timeout=timeout)
+        log = p.stdout + p.stderr
+        if expect is None:
+            assert p.returncode == 0, (cmd, log)
+        else:
+            assert p.returncode != 0 and expect in log, (cmd, expect, log)
+        return log
+
+    def carrot(*cmd, **kwargs):
+        return run(options.carrot, *cmd, **kwargs)
+
+    exe = ".exe" if os.name == "nt" else ""
+    javac = options.jdk / "bin" / f"javac{exe}"
+    jar_tool = options.jdk / "bin" / f"jar{exe}"
+    java_file = base / "Api.java"
+    kotlin_file = base / "Fixture.kt"
+    java_file.write_text(JAVA, encoding="utf-8")
+    kotlin_file.write_text(KOTLIN, encoding="utf-8")
+    run(javac, "--release", "21", "-d", compiled, java_file)
+    # Include Kotlin's own stdlib in the fixture JAR. The build downloads no compiler or artifacts.
+    kotlin_jar = base / "kotlin-fixture.jar"
+    run(options.kotlinc, "-jvm-target", "21", "-include-runtime", "-d", kotlin_jar, kotlin_file)
+    run(jar_tool, "--update", "--file", kotlin_jar, "-C", compiled, "sample/Api.class")
+
+    mirror = base / "mirror/sample/example/1.0"
+    jar = mirror / "example-1.0.jar"
+    write_pin(jar, kotlin_jar.read_bytes())
+    write_pin(mirror / "example-1.0.pom", b"<project><version>1.0</version></project>")
+    manifest = base / "carrot.toml"
+    initial = '''
+[package]
+name = "maven_fixture"
+version = "0.1.0"
+edition = "2027"
+
+[foreign.maven]
+sample = { package = "sample:example", version = "1.0", repository = "mirror", classes = ["sample.Api", "sample.FixtureKt", "sample.Tools"], jdk = "21" }
+'''
+    manifest.write_text(initial)
+    (source / "main.ct").write_text(MAIN, encoding="utf-8")
+
+    carrot("fetch", "--offline")
+    lock_path = base / "carrot.foreign.lock"
+    lock_bytes = lock_path.read_bytes()
+    [(group_alias, rows)] = [(g["alias"], g["artifacts"]) for g in json.loads(lock_bytes)["groups"]]
+    assert group_alias == "sample" and len(rows) == 2
+    assert {row["package"].split("@")[-1] for row in rows} == {"jar", "pom"}
+    carrot("check", ".", "--offline", "--locked")
+    assert not (base / "initialized").exists()
+    outputs = list((base / "target").rglob("maven-api.txt"))
+    assert outputs and "unsupportedCoroutine" in outputs[0].read_text()
+    carrot("build", ".", "--offline", "--locked")
+    assert not (base / "initialized").exists()
+    adapter = next((base / "target").rglob("maven-adapter.jar"))
+    adapter_bytes = adapter.read_bytes()
+    assert "Maven bridge OK" in carrot("run", ".", "--offline", "--locked")
+    assert (base / "initialized").read_text() == "runtime only"
+    assert adapter_bytes == adapter.read_bytes()
+    assert lock_bytes == lock_path.read_bytes()
+
+    carrot("fetch", "--offline", "--locked", overrides={"CARROT_JAVA_HOME": str(base / "absent")}, expect="JDK")
+    manifest.write_text(initial.replace('version = "1.0"', 'version = "2.0-SNAPSHOT"'))
+    carrot("fetch", "--offline", expect="exact release")
+    manifest.write_text(initial)
+
+    cached_jar = next((base / "target/carrot/foreign/v1/artifacts/maven").glob("*.jar"))
+    cached_jar.write_bytes(b"corrupted")
+    carrot("fetch", "--offline", "--locked", expect="SHA-256 mismatch")
+    assert lock_path.read_bytes() == lock_bytes
+    print("PASS offline Maven, deterministic bindings, JVM transport, and fail-closed lock integrity")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--carrot", required=True, type=lambda s: Path(s).resolve())
+    parser.add_argument("--jdk", required=True, type=lambda s: Path(s).resolve())
+    parser.add_argument("--kotlinc", required=True, type=lambda s: Path(s).resolve())
+    options = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="carrot-maven-") as directory:
+        check(options, directory)
+
+
+if __name__ == "__main__":
+    main()

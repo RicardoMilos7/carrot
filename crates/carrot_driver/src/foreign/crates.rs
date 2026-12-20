@@ -6,7 +6,7 @@ mod index;
 mod registry;
 mod solve;
 
-use super::{Artifact, Context, Dependency, OptionValue, Prepared, cache_dir, read_bounded};
+use super::{Artifact, Context, Dependency, OptionValue, Origin, Prepared, cache_dir, read_bounded};
 use crate::rust_interop::{self, Vendor};
 use carrot_lsp::json::Json;
 use carrot_query::semver::Version;
@@ -16,7 +16,7 @@ use std::fs;
 use std::path::Path;
 
 const MAX_SOURCE: usize = 8 * 1024 * 1024;
-const CACHE_ABI: &str = "rust-registry-v2";
+const CACHE_ABI: &str = "rust-registry-v3";
 const DEFERRED: &str =
     "// The Rust dependency is pinned. Run a trusted native carrot build to generate its ABI binding.\n";
 
@@ -121,6 +121,8 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
     let work = cx.cache.join(carrot_sha256::hex(input_key.as_bytes()));
     let generated = work.join("generated.ct");
     let vendor_dest = work.join("vendor");
+    let root_dir = vendor_dest.join(format!("{}-{}", plan.root.name, plan.root.version));
+    let origins_path = work.join("source-locations.json");
     let has_vendor = match fs::symlink_metadata(&vendor_dest) {
         Ok(info) if info.is_dir() => true,
         Ok(_) => return Err(format!("{} is not a plain Cargo vendor directory", vendor_dest.display())),
@@ -159,6 +161,14 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
     let mut result = Prepared { artifacts, origin: Some(origin), inputs, ..Prepared::default() };
     let cached = read_bounded(&generated, MAX_SOURCE).ok().and_then(|bytes| String::from_utf8(bytes).ok());
     if !cx.build {
+        if cached.is_some() {
+            result.origins = load_origins(&origins_path, &root_dir);
+        } else {
+            result.diagnostic_note = Some(format!(
+                "Rust crate `{}` is pinned but its bindings have not been generated. Run a trusted native `carrot build` with Rust {toolchain}; `carrot check` never runs Cargo.",
+                plan.root.name,
+            ));
+        }
         result.source = cached.unwrap_or_else(|| DEFERRED.to_string());
         return Ok(result);
     }
@@ -188,7 +198,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
                 &vendor,
                 &shim.join("target"),
             )?;
-            let info = rust_interop::locate(&vendor_dest.join(format!("{}-{version}", plan.root.name)))?;
+            let info = rust_interop::locate(&root_dir)?;
             if info.package != plan.root.name {
                 return Err(format!(
                     "Rust archive manifest has package `{}`, expected `{}`",
@@ -223,6 +233,8 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
                 return Err("generated Rust bindings exceed the source size limit".into());
             }
             rust_interop::write_shim(&shim, &output)?;
+            write_origins(&origins_path, &root_dir, &output.origins)?;
+            result.origins = load_origins(&origins_path, &root_dir);
             write_if_changed(&work.join("shim-package"), &output.shim_package)?;
             (output.module, output.shim_package)
         }
@@ -244,4 +256,53 @@ fn write_if_changed(path: &Path, content: &str) -> Result<(), String> {
         return Ok(());
     }
     registry::write_atomic(path, content.as_bytes())
+}
+
+/// Prefer the package source as go-to-definition when rustdoc provided a
+/// usable span. Macro expansions pointing outside this verified crate do not
+/// become source links. Shared indexing verifies file checksums and paths.
+fn write_origins(
+    output: &Path,
+    root: &Path,
+    origins: &[(String, carrot_rustgen::rustdoc::SourceLocation)],
+) -> Result<(), String> {
+    let source_file = |item: &str, span: &carrot_rustgen::rustdoc::SourceLocation| {
+        let path = Path::new(&span.file);
+        let relative = if path.is_absolute() { path.strip_prefix(root).ok()? } else { path };
+        let text = relative.to_str()?;
+        if text.is_empty()
+            || text.contains(['\\', ':'])
+            || !relative.components().all(|c| matches!(c, std::path::Component::Normal(_)))
+            || !fs::symlink_metadata(root.join(relative)).is_ok_and(|m| m.is_file())
+        {
+            return None;
+        }
+        Some(Json::obj().with("item", item).with("file", text).with("line", span.line).with("column", span.column))
+    };
+    let origins = origins.iter().filter_map(|(name, span)| source_file(name, span)).take(256).collect();
+    write_if_changed(output, &Json::Arr(origins).to_text())
+}
+
+fn load_origins(path: &Path, root: &Path) -> Vec<Origin> {
+    let Ok(data) = read_string(path, 512 * 1024) else { return Vec::new() };
+    let Ok(data) = Json::parse(&data) else { return Vec::new() };
+    data.as_array()
+        .iter()
+        .take(256)
+        .filter_map(|row| {
+            let item = row.get("item").as_str()?.to_string();
+            let relative = Path::new(row.get("file").as_str()?);
+            if relative.as_os_str().is_empty()
+                || !relative.components().all(|c| matches!(c, std::path::Component::Normal(_)))
+            {
+                return None;
+            }
+            Some(Origin {
+                item,
+                path: root.join(relative),
+                line: row.get("line").as_u32()?,
+                column: row.get("column").as_u32()?,
+            })
+        })
+        .collect()
 }

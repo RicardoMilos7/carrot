@@ -83,8 +83,10 @@ def verify(carrot, root):
 
     run([carrot, "fetch", ".", "--locked"], native, env, fails=True)
     assert not lock.exists() and (native / "carrot.toml").read_bytes() == manifest
+    moved = mirror.rename(root / "registry-unavailable")
     run([carrot, "check", ".", "--offline"], native, env, fails=True)
     assert not lock.exists()
+    moved.rename(mirror)
     run([carrot, "fetch", "."], native, env)
     pinned = lock.read_bytes()
     assert digest.encode() in pinned and b"1.2.3" in pinned

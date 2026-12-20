@@ -37,6 +37,7 @@ pub struct Output {
     pub shim_package: String,
     /// What was skipped or changed, one line each.
     pub notes: Vec<String>,
+    pub origins: Vec<(String, rustdoc::SourceLocation)>,
 }
 
 /// Reads rustdoc's JSON and generates the module and the shim.
@@ -61,5 +62,6 @@ fn generate_impl(rustdoc_json: &str, options: &Options, docs: bool) -> Result<Ou
         shim_toolchain: render::shim_toolchain(&options.toolchain),
         shim_package,
         notes: api.notes,
+        origins: api.origins,
     })
 }

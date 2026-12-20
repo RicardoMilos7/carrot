@@ -324,6 +324,33 @@ mod tests {
     }
 
     #[test]
+    fn npm_bundle_copies_only_verified_inventory_and_rejects_mutated_runtime() {
+        let dir = crate::TempDir::new().unwrap();
+        let cache = dir.path.join("cache");
+        let web = dir.path.join("web");
+        std::fs::create_dir(&cache).unwrap();
+        std::fs::create_dir(&web).unwrap();
+        let loader = web.join("app.mjs");
+        let adapter = cache.join("adapter.mjs");
+        let child = cache.join("runtime.mjs");
+        let bytes = b"export const runtime = 1;\n";
+        let hash = carrot_sha256::hex(bytes);
+        std::fs::write(&child, bytes).unwrap();
+        std::fs::write(cache.join("not-listed.mjs"), "not sent to browser").unwrap();
+        std::fs::write(
+            &adapter,
+            format!("// carrot-npm-bundle [[\"runtime.mjs\",\"{hash}\"]]\nexport const functions = {{}};\n"),
+        )
+        .unwrap();
+        let bundle = npm_bundles(&loader, std::slice::from_ref(&adapter)).unwrap();
+        assert_eq!(std::fs::read(web.join(&bundle[0]).join("runtime.mjs")).unwrap(), bytes);
+        assert!(!web.join(&bundle[0]).join("not-listed.mjs").exists());
+        assert_eq!(npm_bundles(&loader, std::slice::from_ref(&adapter)).unwrap(), bundle);
+        std::fs::write(&child, "modified").unwrap();
+        assert!(npm_bundles(&loader, std::slice::from_ref(&adapter)).unwrap_err().contains("digest"));
+    }
+
+    #[test]
     fn only_gpu_loaders_bundle_the_official_host() {
         let dir = crate::TempDir::new().unwrap();
         let loader = dir.path.join("app.mjs");
