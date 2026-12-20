@@ -3,7 +3,8 @@
 
 priv use graphics.{Canvas, ColorType, Image, Paint, Path}
 
-priv use render_list.DisplayList
+priv use render_cpu.backdrop_pixels
+priv use render_list.{DisplayList, Scissor}
 
 // Summing premultiplied components avoids fringes from the RGB hidden in fully transparent pixels.
 // A 513-sample window is safely below the maximum signed 32-bit accumulator range.
@@ -194,6 +195,84 @@ ShadowCache {
                 }
             }
         }
+    }
+}
+
+DisplayList {
+    /// Approximate a translucent pane by blurring the already-recorded backdrop,
+    /// followed by a tint. This software prepass becomes an ordinary texture on
+    /// either painter. Only opaque scenes are supported; oversized regions and
+    /// reduced-transparency mode use the caller's opaque fallback color.
+    fn backdrop_blur(
+        &mut self,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        radius: f64,
+        tint: u32,
+        fallback: u32,
+        reduced_transparency: bool = false,
+    ) {
+        if width <= 0.0
+            || height <= 0.0
+            || !width.is_finite()
+            || !height.is_finite()
+            || !x.is_finite()
+            || !y.is_finite()
+            || !self.visible(x, y, width, height) {
+            return
+        }
+        let scale = self.device_scale()
+        let spread = if radius.is_finite() { (radius * scale).ceil().clamp(0.0, 32.0) as i32 } else { 0 }
+        if reduced_transparency || self.background & 255 != 255 {
+            self.rect(x, y, width, height, 0.0, fallback | 255)
+            return
+        }
+        if spread == 0 {
+            self.rect(x, y, width, height, 0.0, tint)
+            return
+        }
+        let (origin_x, origin_y) = self.device_point(0.0, 0.0)
+        let (left, top) = self.device_point(x, y)
+        let (right, bottom) = self.device_point(x + width, y + height)
+        let visible = Scissor
+            .new(left.floor() as i32, top.floor() as i32, right.ceil() as i32, bottom.ceil() as i32)
+            .intersect(self.effect_clip())
+        if visible.empty() {
+            return
+        }
+        // Pad *after* clipping: invisible output needs no raster work, but
+        // samples immediately outside the active clip still affect visible pixels.
+        let padded = Scissor
+            .new(
+                visible.left.saturating_sub(spread),
+                visible.top.saturating_sub(spread),
+                visible.right.saturating_add(spread),
+                visible.bottom.saturating_add(spread),
+            )
+            .intersect(Scissor.new(0, 0, self.width, self.height))
+        if padded.empty() {
+            return
+        }
+        let columns = padded.right - padded.left
+        let rows = padded.bottom - padded.top
+        if columns as u64 * rows as u64 > 262144 {
+            self.rect(x, y, width, height, 0.0, fallback | 255)
+            return
+        }
+        let blurred_layer = blurred(&backdrop_pixels(self, padded), spread as usize)
+        self.save()
+        self.clip(x, y, width, height)
+        self.image(
+            Shared.new(blurred_layer),
+            (padded.left as f64 - origin_x) / scale,
+            (padded.top as f64 - origin_y) / scale,
+            columns as f64 / scale,
+            rows as f64 / scale,
+        )
+        self.restore()
+        self.rect(x, y, width, height, 0.0, tint)
     }
 }
 

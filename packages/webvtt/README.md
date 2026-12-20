@@ -12,3 +12,17 @@ processing. It rejects STYLE, REGION, cue settings, and unsorted timings.
 The package does not interpret cue markup or open media resources.
 
 Run the fixture with `carrot test --offline --interpret packages/webvtt`.
+
+## Radish chapter and caption preview
+
+From the repository root:
+
+```sh
+preview=packages/webvtt/examples/radish-preview
+carrot run "$preview" -- "$preview/chapters.vtt" "$preview/captions.vtt"
+carrot run "$preview" -- "$preview/chapters.vtt" "$preview/captions.vtt" preview.png
+```
+
+The first command opens the interactive chapter controls; the second renders
+a 600×360 PNG headlessly at the second chapter, where both sample captions
+are active. Neither opens a video, audio device, or network connection.

@@ -1,14 +1,19 @@
 //! Deterministic interaction driver. No display, wall clock or OS event queue
 //! is used. Each operation runs the real Program dispatch and frame paths.
 
+priv use gpu.{Device, GpuError, Texture}
+
 priv use app.{App, Program, WindowRequest}
 priv use assets.Assets
 priv use editor_menu.EditorMenuClipboard
 priv use events.{Input, Key, Modifiers}
 priv use platform_access.{Accessibility, Role, accessibility}
 priv use render.Renderer
+priv use render_cpu.RendererStats
+priv use render_list.DisplayList
 priv use render_style.Theme
 priv use startup_font.AppFont
+priv use tree as host_tree
 priv use tree.Rect
 
 /// Explicit initial rendering and viewport settings for a headless window.
@@ -359,6 +364,76 @@ where
         let _ = self.program.frame()
     }
 
+    /// The delay before another host turn. None lets the host stop polling until
+    /// it delivers input, resizes the viewport, or explicitly requests work.
+    fn host_wake_delay(&self): Option<u64> {
+        let delay = self.program.next_delay_ms(u64.MAX)
+        if delay == u64.MAX {
+            Option.None
+        } else {
+            Option.Some(delay)
+        }
+    }
+
+    /// Take a backend-neutral frame after the host's last observed revision.
+    /// Pass None for first paint or after recreating the host surface. The host
+    /// owns presentation, so retain the revision only after accepting the frame.
+    fn host_frame(&mut self, since: Option<u64>): Option<(u64, DisplayList)> {
+        let _ = self.program.frame()
+        let revision = self.program.frames
+        if since == Option.Some(revision) {
+            return Option.None
+        }
+        let (width, height) = self.host_extent() orelse return Option.None
+        let tree = &self.program.tree
+        let display = self.renderer.record(tree, width, height, tree.scale)
+        Option.Some((revision, display))
+    }
+
+    /// The physical extent for the next externally presented frame.
+    fn host_extent(&self): Option<(i32, i32)> {
+        let tree = &self.program.tree
+        let width = (tree.width * tree.scale).ceil()
+        let height = (tree.height * tree.scale).ceil()
+        if !width.is_finite()
+            || !height.is_finite()
+            || width <= 0.0
+            || height <= 0.0
+            || width > 16384.0
+            || height > 16384.0 {
+            return Option.None
+        }
+        Option.Some((width as i32, height as i32))
+    }
+
+    /// Present into an in-process host-owned GPU texture. The returned damage
+    /// is in physical pixels. An idle unchanged target makes no submission.
+    /// Use a renderable texture created by this device. While Radish owns the
+    /// texture contents, the host may read or sample them, but must call
+    /// release_host_gpu before writing to it externally or abandoning a device.
+    fn paint_host_gpu(&mut self, device: &mut Device, target: &Texture): Result<RendererStats, GpuError> {
+        let (width, height) =
+            self.host_extent()
+            orelse return Result.Err(
+                GpuError {
+                    operation: "Driver.paint_host_gpu".to_string(),
+                    message: "no drawable host extent".to_string(),
+                },
+            )
+        let _ = self.program.frame()
+        let tree = &self.program.tree
+        if let Result.Err(err) = self.renderer.draw_gpu(tree, width, height, tree.scale, device, target) {
+            self.renderer.release_gpu()
+            return Result.Err(err)
+        }
+        Result.Ok(self.renderer.stats)
+    }
+
+    /// Drop GPU cache ownership without losing the model, focus, or layout.
+    fn release_host_gpu(&mut self) {
+        self.renderer.release_gpu()
+    }
+
     /// Observe and consume a requested close or quit without exiting the
     /// process. Driver has no native host or close prompt policy of its own.
     fn take_window_request(&mut self): Option<WindowRequest> {
@@ -402,4 +477,74 @@ fn prepare_driver<A: App<M>, M: Clone>(
         let _ = catalog.install(&mut renderer)
     }
     Driver<A, M> { program, renderer }
+}
+
+priv struct HostCounter {
+    count: i32,
+}
+HostCounter : App<i32> {
+    fn view(&self): host_tree.Element<i32> {
+        host_tree.button("Count: {self.count}").on_press(1).key("increment")
+    }
+    fn update(&mut self, value: i32) {
+        self.count += value
+    }
+}
+
+test "external host drives commands and stops repainting when idle" {
+    let mut driver = Driver<HostCounter, i32>.new(HostCounter { count: 0 }, 120.0, 60.0)
+    let (first, _) = driver.host_frame(Option.None).unwrap()
+    assert(driver.host_wake_delay().is_none())?
+    assert(driver.host_frame(Option.Some(first)).is_none())?
+    assert(driver.click("increment"))?
+    let (clicked, _) = driver.host_frame(Option.Some(first)).unwrap()
+    assert_eq(driver.program.model.count, 1)?
+    driver.resize(60.0, 40.0, 2.0)
+    let (resized, frame) = driver.host_frame(Option.Some(clicked)).unwrap()
+    assert_eq((frame.width, frame.height), (120, 80))?
+    assert_eq(driver.program.model.count, 1)?
+    assert(driver.host_frame(Option.Some(resized)).is_none())?
+}
+
+test "host GPU texture changes only on input or target replacement" {
+    let mut device = Device.open() orelse return Result.Ok(())
+    let mut driver = Driver<HostCounter, i32>.new(HostCounter { count: 0 }, 120.0, 60.0)
+    let target = device.render_target(120, 60)?
+    assert(driver.paint_host_gpu(&mut device, &target)?.submissions > 0)?
+    assert_eq(driver.paint_host_gpu(&mut device, &target)?.submissions, 0)?
+    let replacement = device.render_target(120, 60)?
+    assert(driver.paint_host_gpu(&mut device, &replacement)?.submissions > 0)?
+    assert_eq(driver.paint_host_gpu(&mut device, &replacement)?.submissions, 0)?
+    assert(driver.click("increment"))?
+    assert(driver.paint_host_gpu(&mut device, &replacement)?.submissions > 0)?
+    assert_eq(driver.paint_host_gpu(&mut device, &replacement)?.submissions, 0)?
+    assert_eq(driver.program.model.count, 1)?
+    driver.resize(60.0, 40.0, 2.0)
+    assert(driver.paint_host_gpu(&mut device, &target).is_err())?
+    let resized = device.render_target(120, 80)?
+    assert(driver.paint_host_gpu(&mut device, &resized)?.submissions > 0)?
+    driver.release_host_gpu()
+    assert(driver.paint_host_gpu(&mut device, &resized)?.submissions > 0)?
+    assert_eq(driver.program.model.count, 1)?
+}
+
+test "host GPU rejects a foreign target and can re-present the same model" {
+    let mut device = match Device.open() {
+        Result.Ok(value) => value,
+        Result.Err(_) => {
+            skip("No GPU adapter")
+            return Result.Ok(())
+        }
+    }
+    let mut alternate = Device.open()?
+    let mut driver = Driver<HostCounter, i32>.new(HostCounter { count: 0 }, 120.0, 60.0)
+    let target = device.render_target(120, 60)?
+    let foreign = alternate.render_target(120, 60)?
+    assert(driver.paint_host_gpu(&mut device, &target)?.submissions > 0)?
+    assert(driver.paint_host_gpu(&mut device, &foreign).is_err())?
+    assert(driver.click("increment"))?
+    assert(driver.paint_host_gpu(&mut alternate, &foreign)?.submissions > 0)?
+    assert_eq(driver.paint_host_gpu(&mut alternate, &foreign)?.submissions, 0)?
+    assert(driver.paint_host_gpu(&mut device, &target)?.submissions > 0)?
+    assert_eq(driver.program.model.count, 1)?
 }

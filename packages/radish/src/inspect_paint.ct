@@ -267,7 +267,8 @@ Inspector {
             let unit = if self.rebuilds == 1 { "rebuild" } else { "rebuilds" }
             format("Frame {}    {:.2} ms    {} {}", self.frames, self.elapsed_us as f64 / 1000.0, self.rebuilds, unit)
         } else {
-            format("Headless    {} commands    {} drawn", stats.commands, stats.drawn)
+            let status = if self.live { "Awaiting presentation" } else { "Headless" }
+            format("{}    {} commands    {} drawn", status, stats.commands, stats.drawn)
         }
         let unit = if stats.damage_regions == 1 { "region" } else { "regions" }
         let damage = format("{} {}    {} px repainted", stats.damage_regions, unit, stats.repainted_pixels)

@@ -260,6 +260,49 @@ For a concrete fixture run `carrot test packages/radish "headless driver"`. Its
 counter verifies role lookup, keyed clicks, disabled controls, keyboard input,
 focus, a timed message and a zero-size viewport.
 
+An externally owned event loop can use the same headless driver as a host
+adapter. Forward logical input (Input.Blur when focus leaves), use
+Driver.resize for logical size and scale, and pass the actual elapsed
+milliseconds to Driver.advance. host_wake_delay() reports the next
+relative scheduling deadline, or none when the host can sleep until external
+input. host_frame(last_revision) offers a new backend-neutral display
+list, or none at idle or for an invalid pixel extent. Supply none for initial
+paint or after recreating a surface. Only remember a revision after accepting
+its frame; the caller owns presentation and event dispatch in either case.
+
+An in-process GPU compositor can allocate a target from Driver.host_extent
+and use Driver.paint_host_gpu. Damage statistics are in physical pixels.
+The caller owns the texture and must keep it unchanged between draws or
+call release_host_gpu. On an error the driver's GPU cache is invalidated,
+so a replacement target can repaint without resetting the model. This
+contract does not share textures across processes.
+
+Small display adapters can instead pass an opaque display list and a dirty
+rectangle to paint_rgb565_rows. Radish replays only the requested scanlines,
+in order, and calls the sink with the left edge, row index, and borrowed RGB565
+words (device byte order is the adapter's choice). Scratch pixel storage is
+four bytes per frame column plus two bytes per dirty column rather than four
+bytes per frame pixel. The tradeoff is scanning the draw commands for each
+requested row; this is not a promise of broad MCU or no-OS support.
+
+The optional FontPicker transaction accepts an app-supplied catalog of
+FontChoice IDs, families, and weights. font_choices supplies bounded
+family/weight matches for a custom chooser. Use preview() to resolve a draft
+through the existing AppFont pipeline. Cancel leaves the applied choice
+untouched; apply revalidates the stable ID against the latest catalog and
+reports an unavailable choice without substituting a family. No catalog
+enumeration, native dialog, or font loading happens in the picker itself.
+
+VideoSurface accepts caller-owned, decoded RGBA8 frames from an optional
+local media provider. It keeps at most three queued frames and one displayed
+frame, each no larger than 4 MiB. The caller drives elapsed time and observes
+available queue capacity; a full queue does not discard an unseen frame.
+Seek returns a generation ticket and rejects results from prior generations.
+The provider supplies the frame covering the requested position, including
+when paused. An app can drive this from a monotonic or audio clock; the module
+does not ship codecs, access files, stream over the network, play audio, or
+make a hardware synchronization guarantee.
+
 ## UI8. Compound widgets
 
 Radish widgets are view values. `radio_group` consumes label/message choices.

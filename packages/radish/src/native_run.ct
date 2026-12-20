@@ -24,6 +24,7 @@ priv use close_guard.{CloseEvent, CloseGuard, ClosePhase}
 priv use diagnostics.{DiagnosticHost, DiagnosticPhase, RunDiagnostic, notify_failure}
 priv use editor_menu.EditorMenuClipboard
 priv use events.Input
+priv use inspect_stats.{FrameSample, FrameStats}
 priv use native_access.NativeAccess
 priv use native_gamepad.{NativeGamepadEvent, NativeGamepadHook, native_gamepad_scope}
 priv use platform_access.access_action
@@ -163,6 +164,8 @@ struct NativeRunner<A: App<M>, M: Clone> {
     priv startup_probe: Option<StartupProbe>,
     priv elapsed_ms: u64,
     priv pacing: NativePacing,
+    stats: FrameStats,
+    priv pending_rebuilds: usize,
     priv started_presenting: bool,
     priv dirty: bool,
     priv closed: bool,
@@ -267,6 +270,8 @@ where
             startup_probe: Option.None,
             elapsed_ms: 0,
             pacing: NativePacing.new(),
+            stats: FrameStats.new(),
+            pending_rebuilds: 0,
             started_presenting: visible && backend != BackendKind.Wayland,
             dirty: true,
             closed: false,
@@ -850,19 +855,20 @@ where
         Option.None
     }
 
-    priv fn present(&mut self, now: u64): Result<()> {
+    priv fn present(&mut self, now: u64): Result<bool> {
+        self.renderer.inspect_frame(&self.stats)
         if self.mode != RenderMode.Software && self.fallback_reason.is_none() {
             match self.gpu_frame() {
                 Result.Ok(FrameStatus.Presented) => {
                     self.presentation = Option.Some(Presentation.GpuSurface)
                     self.pacing.reset()
-                    return Result.Ok(())
+                    return Result.Ok(true)
                 }
                 Result.Ok(FrameStatus.TimedOut) => {
                     self.defer_presentation(now)
-                    return Result.Ok(())
+                    return Result.Ok(false)
                 }
-                Result.Ok(_) => return Result.Ok(()),
+                Result.Ok(_) => return Result.Ok(false),
                 Result.Err(err) => {
                     if self.mode == RenderMode.Gpu {
                         return Result.Err(err)
@@ -888,10 +894,13 @@ where
                 }
                 self.presentation = Option.Some(Presentation.Software)
                 self.pacing.reset()
+                Result.Ok(true)
             }
-            NativePresent.Deferred => self.defer_presentation(now),
+            NativePresent.Deferred => {
+                self.defer_presentation(now)
+                Result.Ok(false)
+            }
         }
-        Result.Ok(())
     }
 
     /// Poll input and draw at most one frame. False means this window is closed.
@@ -953,7 +962,12 @@ where
         if self.closed {
             return Result.Ok(false)
         }
+        let start = Instant.now()
+        let rebuild = self.program.view_dirty || self.program.frames == 0
         let changed = self.program.frame()
+        if rebuild {
+            self.pending_rebuilds = self.pending_rebuilds.saturating_add(1)
+        }
         self.model_close()?
         if self.closed {
             return Result.Ok(false)
@@ -989,7 +1003,14 @@ where
             && self.metrics.size.width > 0
             && self.metrics.size.height > 0 {
             self.dirty = false
-            self.present(now)?
+            if self.present(now)? {
+                self.stats.record(FrameSample {
+                    elapsed: start.elapsed(),
+                    rebuilt: self.pending_rebuilds,
+                    damaged_area: self.renderer.stats.damaged_area(self.metrics.scale),
+                })
+                self.pending_rebuilds = 0
+            }
         }
         Result.Ok(true)
     }

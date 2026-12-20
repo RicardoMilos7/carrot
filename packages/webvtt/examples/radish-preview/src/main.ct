@@ -1,0 +1,96 @@
+use std.env
+use std.io.read_to_string
+
+use images
+use radish.{App, Driver, Element, Style, button, column_of, run, text}
+use webvtt.{CaptionTrack, parse_webvtt}
+
+const WIDTH: f64 = 600.0
+const HEIGHT: f64 = 360.0
+
+struct Preview {
+    chapter_track: CaptionTrack,
+    captions: CaptionTrack,
+    position: u64,
+}
+
+Preview {
+    fn new(chapters: str, captions: str): Result<Preview, String> {
+        let chapter_track = parse_webvtt(chapters)?
+        let captions = parse_webvtt(captions)?
+        if chapter_track.cues().len() > 20 {
+            return Result.Err("the preview accepts up to 20 navigation chapters".to_string())
+        }
+        Result.Ok(Preview { chapter_track, captions, position: 0 })
+    }
+}
+
+Preview : App<u64> {
+    fn update(&mut self, time: u64) {
+        self.position = time
+    }
+
+    fn view(&self): Element<u64> {
+        let mut title = Style.new()
+        title.font_size = 30.0
+        let chapter = self.chapter_track.seek(self.position)
+        let chapters = self.chapter_track.cues()
+        let mut items = List<Element<u64>>.new()
+        items.push(text<u64>("RADISH / MEDIA LAB"))
+        items.push(text<u64>("Chapter & caption preview").styled(title))
+        items.push(text<u64>("Scrub a fixture without opening a media device."))
+        for i in 0..chapters.len() {
+            let item = &chapters[i]
+            items.push(button(item.text.as_str()).on_press(item.start_ms).key(format("chapter-{i}").as_str()))
+        }
+        if !chapter.is_empty() {
+            let item = &chapters[chapter[0]]
+            items.push(text<u64>(format("Now: {} · {} ms", item.text, self.position).as_str()))
+        }
+        let active = self.captions.seek(self.position)
+        if active.is_empty() {
+            items.push(text<u64>("No active captions"))
+        }
+        for index in active {
+            items.push(text<u64>(self.captions.cues()[index].text.as_str()))
+        }
+        column_of(items).spacing(8.0).padding(24.0)
+    }
+}
+
+error enum PreviewError : Copy, Clone, Eq, Debug {
+    Usage "usage: webvtt_radish_preview CHAPTERS.vtt CAPTIONS.vtt [CAPTURE.png]",
+    InvalidTrack "could not parse the chapter or subtitle fixture",
+    MissingFrame "could not capture the headless Radish preview",
+}
+
+fn main(): Result<()> {
+    let args = env.args()
+    if args.len() < 3 || args.len() > 4 {
+        return Result.Err(PreviewError.Usage)
+    }
+    let chapters = read_to_string(args[1].as_str())?
+    let captions = read_to_string(args[2].as_str())?
+    let preview = Preview.new(chapters.as_str(), captions.as_str()).map_err(|_| PreviewError.InvalidTrack)?
+    if args.len() == 4 {
+        let mut driver = Driver<Preview, u64>.new(preview, WIDTH, HEIGHT)
+        // Advance the supplied sample to its second chapter, if present.
+        let _ = driver.click("chapter-1")
+        let frame = driver.screenshot().ok_or(PreviewError.MissingFrame)?
+        images.save(&frame, args[3].as_str())?
+        return Result.Ok(())
+    }
+    run<Preview, u64>(preview, "Radish chapter and caption preview", WIDTH as i32, HEIGHT as i32)
+}
+
+test "headless chapter navigation shows overlapping subtitles and their exact end boundary" {
+    let chapters = "WEBVTT\n\n00:00.000 --> 00:01.000\nOpening\n\n00:01.000 --> 00:02.000\nOrchard\n\n00:02.000 --> 00:03.000\nClosing\n"
+    let captions = "WEBVTT\n\n00:00.000 --> 00:02.000\nFirst cue\n\n00:01.000 --> 00:02.000\nSecond cue\n"
+    let mut driver = Driver<Preview, u64>.new(Preview.new(chapters, captions).unwrap(), WIDTH, HEIGHT)
+    assert(driver.click("chapter-1"))?
+    assert(driver.find_text("First cue").is_some())?
+    assert(driver.find_text("Second cue").is_some())?
+    assert(driver.click("chapter-2"))?
+    assert(driver.find_text("First cue").is_none())?
+    assert(driver.find_text("No active captions").is_some())?
+}

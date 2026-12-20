@@ -28,6 +28,7 @@ struct Inspector : Copy, Clone {
     priv held_exit: bool,
     priv held_tree: bool,
     priv held_damage: bool,
+    priv live: bool,
     priv frames: u64,
     priv rebuilds: u64,
     priv elapsed_us: u64,
@@ -48,6 +49,7 @@ Inspector {
             held_exit: false,
             held_tree: false,
             held_damage: false,
+            live: false,
             frames: 0,
             rebuilds: 0,
             elapsed_us: 0,
@@ -261,12 +263,13 @@ Inspector {
 }
 
 priv use app.App
-priv use inspect_stats.FrameStats
+priv use inspect_stats.{FrameSample, FrameStats}
 priv use render.Renderer
 priv use render_run.Runner
 
 Inspector {
     priv fn observe(&mut self, stats: &FrameStats) {
+        self.live = true
         self.frames = stats.frames
         self.rebuilds = stats.rebuilds
         if let Option.Some(last) = stats.last {
@@ -295,7 +298,7 @@ Renderer {
         false
     }
 
-    priv fn inspect_frame(&mut self, stats: &FrameStats) {
+    fn inspect_frame(&mut self, stats: &FrameStats) {
         if let Option.Some(mut inspector) = self.inspector {
             if inspector.visible {
                 inspector.observe(stats)
@@ -316,4 +319,18 @@ where
         self.renderer.inspector = if enabled { Option.Some(Inspector.new()) } else { Option.None }
         self.program.tree.dirty = true
     }
+}
+
+test "live inspector distinguishes waiting from an observed presentation" {
+    let mut stats = FrameStats.new()
+    let mut inspector = Inspector.new()
+    assert(!inspector.live)?
+    inspector.observe(&stats)
+    assert(inspector.live)?
+    assert_eq(inspector.frames, 0)?
+    stats.record(FrameSample { elapsed: Duration.from_millis(3), rebuilt: 2, damaged_area: 40.0 })
+    inspector.observe(&stats)
+    assert_eq(inspector.frames, 1)?
+    assert_eq(inspector.rebuilds, 2)?
+    assert_eq(inspector.elapsed_us, 3000)?
 }

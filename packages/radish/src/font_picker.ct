@@ -1,0 +1,232 @@
+//! An app-supplied font catalog. No font enumeration, filesystem or provider
+//! calls happen in the picker: selection is metadata until the app resolves it.
+
+priv use editor_widget.text_input
+priv use render.Renderer
+priv use render_canvas.canvas
+priv use render_list.DisplayList
+priv use render_style.Style
+priv use retained.Tree
+priv use startup_font.AppFont
+priv use tree.{Element, Rect, Semantic, button, column, row, text}
+
+/// A stable choice supplied by the app's font catalog. Keep identifiers stable
+/// across refreshes; a family name alone does not identify a face.
+struct FontChoice : Clone, Eq, Debug {
+    id: String,
+    family: String,
+    weight: i32,
+}
+FontChoice {
+    fn new(id: str, family: str, weight: i32): FontChoice {
+        FontChoice { id: id.to_string(), family: family.to_string(), weight: weight.max(1).min(1000) }
+    }
+}
+
+/// A missing face is not silently replaced or forgotten; persisted applications
+/// can preserve the original choice and present their own fallback.
+enum FontApply : Clone, Eq, Debug {
+    Unchanged,
+    Applied(FontChoice),
+    Unavailable(FontChoice),
+}
+
+struct FontPicker {
+    priv current: Option<FontChoice>,
+    priv draft: Option<FontChoice>,
+    priv active: bool,
+}
+FontPicker {
+    fn new(current: Option<FontChoice>): FontPicker {
+        FontPicker { current, draft: Option.None, active: false }
+    }
+
+    /// Begin a transactional edit; previewing does not commit the choice.
+    fn open(&mut self) {
+        self.active = true
+        self.draft = self.current.clone()
+    }
+
+    fn preview(&self): Option<FontChoice> {
+        if self.active {
+            self.draft.clone()
+        } else {
+            self.current.clone()
+        }
+    }
+
+    fn pick(&mut self, choice: FontChoice): bool {
+        if !self.active || choice.id.is_empty() || choice.family.is_empty() {
+            return false
+        }
+        self.draft = Option.Some(choice)
+        true
+    }
+
+    fn cancel(&mut self) {
+        self.active = false
+        self.draft = Option.None
+    }
+
+    /// Revalidate the catalog at commit time, so removing an item while its
+    /// preview is visible cannot accidentally apply another face.
+    fn apply(&mut self, catalog: [FontChoice]): FontApply {
+        if !self.active {
+            return FontApply.Unchanged
+        }
+        let draft = self.draft.take()
+        self.active = false
+        let picked = draft orelse return FontApply.Unchanged
+        for candidate in catalog {
+            if candidate.id == picked.id {
+                if self.current == Option.Some(candidate.clone()) {
+                    return FontApply.Unchanged
+                }
+                self.current = Option.Some(candidate.clone())
+                return FontApply.Applied(candidate.clone())
+            }
+        }
+        FontApply.Unavailable(picked)
+    }
+}
+
+/// Events emitted by the portable chooser panel. Apps own the query and
+/// provider and choose whether to persist an applied face.
+enum FontPickerEvent : Clone {
+    Search(String),
+    Preview(FontChoice),
+    Apply,
+    Cancel,
+}
+
+FontPicker {
+    /// Build a small fallback chooser around a caller-owned preview element.
+    /// No widget enumerates or loads fonts. The preview can use an AppFont,
+    /// or describe the fallback family if the selected face is unavailable.
+    fn panel<M>(
+        &self,
+        catalog: [FontChoice],
+        query: str,
+        weight: Option<i32>,
+        preview: Element<M>,
+        wrap: Fn(FontPickerEvent): M,
+    ): Element<M> {
+        let search_route = Shared.new(wrap)
+        let send = search_route.get()
+        let edit_route = search_route.clone()
+        let search = text_input<M>(query, "Search font families")
+            .named("Search font families")
+            .key("font-search")
+            .on_input(|value| {
+                let edit = edit_route.get()
+                edit(FontPickerEvent.Search(value))
+            })
+        let mut out = column([search]).spacing(6.0)
+        let choices = font_choices(catalog, query, weight, 12)
+        if choices.is_empty() {
+            out = out.child(text<M>("No matching faces").live_region(true))
+        }
+        let current = self.preview()
+        let selected_id = current.clone().map(|candidate| candidate.id)
+        for choice in choices.into_iter() {
+            let caption = format("{} • {}", choice.family, choice.weight)
+            let selected = if let Option.Some(id) = selected_id.clone() {
+                id.as_str() == choice.id.as_str()
+            } else {
+                false
+            }
+            let key = format("font:{}", choice.id)
+            out = out.child(
+                button(caption.as_str())
+                    .on_press(send(FontPickerEvent.Preview(choice)))
+                    .key(key.as_str())
+                    .semantic(Semantic.ListItem(selected)),
+            )
+        }
+        out.child(preview).child(row([
+                    button("Apply").on_press(send(FontPickerEvent.Apply)).key("font-apply").disabled(current.is_none()),
+                    button("Cancel").on_press(send(FontPickerEvent.Cancel)).key("font-cancel"),
+                ]).spacing(6.0))
+    }
+}
+
+/// Render a bounded preview with a validated app-supplied face, without
+/// replacing the face used by the rest of the picker. Cache the element as
+/// desired instead of rendering it repeatedly while the same face is selected.
+/// Font loading and provider decisions remain with the caller.
+fn font_sample<M>(face: AppFont, sample: str, width: i32 = 360): Option<Element<M>> {
+    if sample.is_empty() || sample.len() > 512 || width < 4 || width > 1024 {
+        return Option.None
+    }
+    let size = face.logical_size()
+    let height = (size * 1.5).ceil() as i32 + 8
+    let mut preview = Tree<i32>.new(width as f64, height as f64)
+    preview.use_system_fonts(false)
+    let mut renderer = Renderer.new()
+    let _ = renderer.set_font(&mut preview, Option.Some(face))
+    let mut appearance = Style.new()
+    appearance.font_size = size
+    preview.rebuild(text<i32>(sample).styled(appearance))
+    renderer.paint(&preview, width, height, 1.0)
+    let pixels = Shared.new(renderer.image() orelse return Option.None)
+    Option.Some(
+        canvas<M>(width as f64, height as f64, |layer: &mut DisplayList, area: Rect| {
+            layer.image(pixels.clone(), 0.0, 0.0, area.width, area.height)
+        }).named(sample),
+    )
+}
+
+/// Header-only, bounded family/weight search for the fallback chooser.
+/// ASCII family matching ignores case; non-ASCII names match exactly.
+fn font_choices(catalog: [FontChoice], family: str, weight: Option<i32>, limit: usize = 64): List<FontChoice> {
+    let query = font_search_key(family.trim())
+    let cap = limit.min(128)
+    let mut result = List<FontChoice>.new()
+    for candidate in catalog {
+        if result.len() >= cap {
+            break
+        }
+        if !candidate.id.is_empty()
+            && !candidate.family.is_empty()
+            && font_search_key(candidate.family.as_str()).contains(query.as_str())
+            && (weight.is_none() || weight == Option.Some(candidate.weight)) {
+            result.push(candidate.clone())
+        }
+    }
+    result
+}
+
+priv fn font_search_key(input: str): String {
+    let mut bytes = List<u8>.with_capacity(input.len())
+    for b in input.as_bytes() {
+        bytes.push(if b >= 65 && b <= 90 { b + 32 } else { b })
+    }
+    String.from_utf8(bytes).unwrap()
+}
+
+test "font preview cancellation and removal do not change applied typography" {
+    let family = [FontChoice.new("regular", "Field Mono", 400), FontChoice.new("heavy", "Field Mono", 700)]
+    let found = font_choices(family[0..2], "FIELD", Option.Some(700))
+    assert_eq(found.len(), 1)?
+    assert_eq(found[0].id.as_str(), "heavy")?
+    let mut picker = FontPicker.new(Option.Some(family[0].clone()))
+    picker.open()
+    assert(picker.pick(family[1].clone()))?
+    assert_eq(picker.preview().unwrap().weight, 700)?
+    picker.cancel()
+    assert_eq(picker.preview().unwrap().weight, 400)?
+    picker.open()
+    assert(picker.pick(family[1].clone()))?
+    assert_eq(picker.apply(family[0..1]), FontApply.Unavailable(family[1].clone()))?
+    assert_eq(picker.preview().unwrap().weight, 400)?
+    picker.open()
+    assert(picker.pick(family[1].clone()))?
+    assert_eq(picker.apply(family[0..2]), FontApply.Applied(family[1].clone()))?
+}
+
+test "font sample accepts an embedded face and bounds the preview work" {
+    let face = AppFont.embedded(16.0)?
+    assert(font_sample<i32>(face.clone(), "Radish", 180).is_some())?
+    assert(font_sample<i32>(face.clone(), "", 180).is_none())?
+    assert(font_sample<i32>(face, "Radish", 1025).is_none())?
+}

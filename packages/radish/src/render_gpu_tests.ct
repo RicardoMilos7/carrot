@@ -694,6 +694,13 @@ priv fn verify_gpu(device: &mut Device) {
     assert_eq(context.stats.batches, 1)
     compare_frame(&*device, &new_target, software.image().unwrap())
 
+    let mut pane = DisplayList.new(64, 40, 0xff0000ff)
+    pane.rect(32.0, 0.0, 32.0, 40.0, 0.0, 0x0000ffff)
+    pane.backdrop_blur(8.0, 9.0, 48.0, 21.0, 3.0, 0x30304030, 0x303040ff)
+    software.paint(pane.clone())
+    context.paint(pane, device, &new_target).unwrap()
+    compare_frame(&*device, &new_target, software.image().unwrap())
+
     let mut atlas = TextAtlas.new()
     context.paint(labels(&mut atlas, "A"), device, &new_target).unwrap()
     assert_eq(context.stats.uploaded_bytes, 256 * 256 * 4)

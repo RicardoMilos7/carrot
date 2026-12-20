@@ -97,6 +97,7 @@ use editor_view.{EditorLine, EditorView}
 use editor_widget.{text_area, text_input}
 use effect_trace.{EffectKind, EffectRecord, EffectStage, EffectTrace}
 use events.{Input, Key, Modifiers, Pointer}
+use font_picker.{FontApply, FontChoice, FontPicker, FontPickerEvent, font_choices, font_sample}
 use frame_gif.FrameGifError
 use frame_recording.{FrameRecordError, FrameRecorder, RecordedFrame, RecordedFrames}
 use gradient_editor.{ColorStop, GradientEditor, GradientError, GradientEvent}
@@ -205,7 +206,7 @@ use raster_print.{RasterPrintBlock, RasterPrintError, RasterPrintPage, RasterPri
 use reconcile_trace.{DuplicateKey, ReconcileDecision, ReconcileOutcome, ReconcileReason, ReconcileTrace}
 use render.{CaptureError, GpuCaptureError, Renderer, SceneCapture}
 use render_canvas.{Widget, WidgetInfo, WidgetState, canvas, custom, custom_local, picture}
-use render_cpu.{RendererStats, Software}
+use render_cpu.{RendererStats, Software, paint_rgb565_rows}
 use render_effects.{ShadowCache, blurred}
 use render_gpu.GpuPainter
 use render_list.{DisplayList, Quad, Scissor}
@@ -274,6 +275,7 @@ use tree.{
 use tree_find.{TreeFind, TreeFindEvent}
 use ui_locale.{LayoutDirection, UiLocale, UiText}
 use update_preview.{ReleaseChannel, UpdatePreview, UpdatePreviewStatus}
+use video_surface.{VideoOffer, VideoSurface}
 use view_context.{ContextError, ViewContext}
 use widgets.{
     Choice,
