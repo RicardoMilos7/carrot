@@ -4,8 +4,9 @@ description: Set up native windowing, choose a renderer, and verify Radish on th
 ---
 
 The Radish package separates the model and layout from the native window.
-`radish.run` opens a window and drives a `Program`; the same view can run
-headlessly without a display or a GPU provider.
+Start a desktop app with `#[radish_app(...)]` and the Radish CLI. The generated
+entry opens a window and drives a `Program`; the same view can run headlessly
+without a display or a GPU provider.
 
 This guide covers the desktop side: choosing a renderer, setting up a GPU
 provider, diagnosing launch failures, handling native file and drag-and-drop
@@ -61,12 +62,12 @@ fn new_counter(): Counter {
 }
 ```
 
-Save it as `counter.ct`. Install the Radish CLI with
-`carrot install packages/radish-cli` from a Carrot checkout, then run:
+Save it as `counter.ct`. [Install the Radish CLI](../cli/), then run:
 
 ```sh
 radish app counter.ct counter --target native
 ./counter
+mkdir -p dist
 radish app counter.ct dist/counter.wasm --target wasm32-browser
 ```
 
@@ -88,7 +89,7 @@ returning `BrowserOptions`. No names are passed as strings.
 The model factory name is up to you, except `main`. Omit either config argument
 for default settings on that target, or use
 `#[radish_app(model: Counter, message: Msg)]` for defaults on both. Use a manual entry
-point only if you need to own the event loop.
+point only for [custom startup](#advanced-write-your-own-entry-point).
 
 ## Choose a backend
 
@@ -101,36 +102,14 @@ website checker (`no-run`); launching it requires a desktop.
 | `RenderMode.Gpu` | Tests and deployments that require GPU | A missing provider or failure is reported rather than silently falling back. |
 | `RenderMode.Software` | Deterministic output or diagnosing a rendering difference | No GPU provider is loaded for drawing. The window still needs a desktop session. |
 
-The default is automatic. This one-window example uses explicit software; use
-the same signature with `RenderMode.Gpu` for a strict test.
-
-```carrot no-run
-use radish.{App, Element, RenderMode, button, run}
-
-struct Board { taps: i32 }
-
-Board : App<i32> {
-    fn view(&self): Element<i32> {
-        button("Clicked {self.taps}").on_press(1)
-    }
-
-    fn update(&mut self, step: i32) {
-        self.taps += step
-    }
-}
-
-fn main(): Result<()> {
-    run<Board, i32>(Board { taps: 0 }, "Radish", 400, 260, mode: RenderMode.Software)
-}
-```
-
 ### Configure startup without a custom event loop
 
-Use `RunOptions` and `run_with` when defaults aren't enough. `run` stays the
-same short entry point and still uses `App.initial_assets` when the app provides it.
+The default is automatic. For an explicit renderer, size or palette, pass a
+desktop provider to the annotation. It returns `RunOptions` before Radish
+creates the window, without a handwritten entry point:
 
-```carrot no-run
-use radish.{App, Element, RenderMode, RunOptions, Theme, run_with, text}
+```carrot no-run radish-app
+use radish.{App, DesktopConfig, Element, RenderMode, RunOptions, Theme, radish_app, text}
 
 struct Board {}
 
@@ -138,13 +117,21 @@ Board : App<i32> {
     fn view(&self): Element<i32> { text<i32>("Configured before the first frame") }
 }
 
-fn main(): Result<()> {
-    let options = RunOptions<Board, i32>.new("Workspace")
-        .logical_size(600, 360)
-        .render_mode(RenderMode.Software)
-        .theme(Theme.dark())
-        .system_fonts(false)
-    run_with<Board, i32>(Board {}, options)
+struct Workspace {}
+
+Workspace : DesktopConfig<Board, i32> {
+    fn options(): RunOptions<Board, i32> {
+        RunOptions<Board, i32>.new("Workspace")
+            .logical_size(600, 360)
+            .render_mode(RenderMode.Software)
+            .theme(Theme.dark())
+            .system_fonts(false)
+    }
+}
+
+#[radish_app(model: Board, message: i32, desktop: Workspace)]
+fn initial_board(): Board {
+    Board {}
 }
 ```
 
@@ -180,14 +167,40 @@ fn main(): Result<()> {
   `options.open(model)` returns a configured `Runner` for advanced hosts.
 
 The `configured_window.ct` example includes an initial asset, a startup message,
-software or strict GPU selection, and a close guard for a temporary draft.
-Use `--font LOCAL.ttf` to try an app font, or capture a headless frame:
+software or strict GPU selection, and a close guard for a temporary draft. It
+uses a custom entry to parse flags and offer a headless capture. Use
+`--font LOCAL.ttf` to try an app font, or capture a frame:
 
 ```sh
 carrot run packages/radish/examples/configured_window.ct -- --capture startup.png
 ```
 
 ![Headless Radish startup preview showing a custom palette, image, and ready status](/radish/configured-window.png)
+
+## Advanced: Write your own entry point
+
+Use a normal Carrot `main` when you need fallible initialization before any
+window opens, a program that can switch between CLI and GUI modes, or a
+custom host. Remove the app annotation in that case, and build or run with
+`carrot` rather than asking `radish app` to generate an entry.
+
+- `radish.run(model, title, width, height)` is the short manual single-window
+  launcher.
+- `radish.run_with(model, options)` is the manual equivalent with typed
+  `RunOptions`. Using `DesktopConfig` gives an annotated app the same options.
+- `options.open(model)` returns a configured runner when the host needs
+  direct control instead of one of these launch helpers.
+
+For example, the `Board` and `Workspace` from the last snippet can use this
+entry instead of the annotated factory if a custom startup step is needed:
+
+```carrot fragment
+use radish.run_with
+
+fn main(): Result<()> {
+    run_with<Board, i32>(Board {}, Workspace.options())
+}
+```
 
 ## Manage the window
 
@@ -260,7 +273,7 @@ In a `Runner`, use `runner.desktop().set_size(...)` or import
 `WindowSet`, choose the application key with `windows.desktop(key)`, or
 import `radish.control_window` for `windows.control_window(key, request)`.
 A headless pane has no desktop window and returns `UnsupportedPlatform`; a missing
-key returns `InvalidHandle`. You don't need these APIs for ordinary `radish.run`.
+key returns `InvalidHandle`. You don't need these APIs for ordinary annotated apps.
 
 - **Live geometry:** `geometry()` reports the client size, optional
   desktop position, and observed maximized, minimized, fullscreen, always-on-top and
@@ -325,8 +338,9 @@ desktops you ship. The headless fixture only verifies the bridge contract.
 
 Keep a typed asset manifest in the app rather than passing filenames to views.
 Load it before opening a window. An `App` can return its catalog from
-`initial_assets`; ordinary `radish.run` then installs the images before its
-first frame. The same hook works in the headless `Driver`.
+`initial_assets`; the Radish runner then installs the images before its
+first frame. The same hook works in the headless `Driver`. This example opts
+into a manual entry to return a manifest-load error before opening a window.
 
 ```carrot no-run
 use radish.{App, AssetFile, Assets, Element, Fit, icon, image, row, run}
@@ -484,14 +498,16 @@ On a POSIX shell:
 
 ```shell
 export CARROT_WGPU_LIBRARY="$(python3 packages/gpu/tools/provider.py target/wgpu)"
-carrot run website/native-examples/radish-counter.ct
+radish app website/native-examples/radish-counter.ct radish-counter --target native
+./radish-counter
 ```
 
 On Windows PowerShell:
 
 ```powershell
 $env:CARROT_WGPU_LIBRARY = python packages/gpu/tools/provider.py target/wgpu
-carrot run website/native-examples/radish-counter.ct
+radish app website/native-examples/radish-counter.ct radish-counter.exe --target native
+.\radish-counter.exe
 ```
 
 Set `CARROT_WGPU_LIBRARY` to an absolute provider path. See the
@@ -746,21 +762,14 @@ manager to verify the behavior on each desktop.
 
 ## Start a Radish app
 
-Use a compiler from this checkout that bundles the Radish package and its window
-bridge. The starter provides a window, an Elm-style counter model, a
-headless `Driver` test, and local greeting and icon assets.
+Use the [Radish CLI quickstart](../cli/) to scaffold and build a project with an
+annotated model factory. Use a matching Carrot compiler; `use radish` loads
+the official package without a registry dependency.
 
-```shell
-carrot new field_notes --radish
-carrot test --offline field_notes
-carrot run field_notes
-```
-
-The test does not open a window. Running the app needs a desktop
-session, but no extra library. `use radish` loads the official package included with
-Carrot; you do not need a registry dependency. Unlike plain `carrot new`,
-the Radish template uses a portable app name that can be staged on all
-three desktop platforms.
+The older `carrot new --radish` compiler template remains available for a
+standalone Carrot package with a manual entry. It includes a headless
+`Driver` test and local greeting and icon assets. Its test needs no display;
+launching it on the desktop does.
 
 ## Preserve development state across a restart
 
@@ -1813,7 +1822,8 @@ or any file access.
 
 ### Observe terminal run errors
 
-Use `run_with_diagnostics(model, options, observer)` to observe a
+From a [manual entry](#advanced-write-your-own-entry-point), use
+`run_with_diagnostics(model, options, observer)` to observe a
 returned startup or frame error. An already opened `Runner` or
 `NativeRunner` also has `run_reported(observer)`. The observer receives a
 `RunDiagnostic` with the phase, host, timing, and last presentation

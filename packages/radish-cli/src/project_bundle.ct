@@ -1,0 +1,147 @@
+//! Package release builds with the existing verified desktop packager or a static web ZIP.
+priv use std.fs
+priv use std.io.IoErrorKind
+priv use std.path.Path
+priv use std.target.{Os, os, triple}
+
+priv use archive.ZipWriter
+priv use tempfile.{TempDir, TempFile}
+
+priv use distribution.{package_deb, package_stage}
+priv use project_assets.{PROJECT_FILE_LIMIT, asset_paths, read_local_file}
+priv use project_build.build_project
+priv use project_config.{ProjectConfig, target_triple}
+priv use project_preview.make_preview
+priv use staging.{NativeStageInput, read_project, stage_project_source}
+
+priv fn desktop_target(canonical: str): Result<str, String> {
+    match canonical {
+        "x86_64-unknown-linux-gnu" => Result.Ok("linux-x86_64"),
+        "aarch64-unknown-linux-gnu" => Result.Ok("linux-aarch64"),
+        "x86_64-apple-darwin" => Result.Ok("macos-x86_64"),
+        "aarch64-apple-darwin" => Result.Ok("macos-aarch64"),
+        "x86_64-pc-windows-msvc" => Result.Ok("windows-x86_64"),
+        "aarch64-pc-windows-msvc" => Result.Ok("windows-aarch64"),
+        _ => Result.Err(format("Radish cannot package desktop target {canonical}")),
+    }
+}
+
+priv fn bundle_directory(artifact: str): Result<String, String> {
+    let parent =
+        Path.new(artifact).parent() orelse return Result.Err("Build output has no parent directory".to_string())
+    let directory = parent.join("bundle")
+    let path = directory.as_str()
+    match fs.metadata(path) {
+        Result.Ok(info) if info.is_dir() => {}
+        Result.Err(why) if why.kind() == IoErrorKind.NotFound => {
+            fs.create_dir(path).map_err(|why| format("Cannot create bundle directory {path}: {why}"))?
+        }
+        _ => return Result.Err(format("Bundle output is not a real directory: {path}")),
+    }
+    Result.Ok(path.to_string())
+}
+
+priv fn browser_bundle(config: &ProjectConfig, artifact: str, directory: str): Result<String, String> {
+    let site = make_preview(
+        config.root.as_str(),
+        config.title.as_str(),
+        artifact,
+        config.assets.as_slice(),
+        config.out_dir.as_str(),
+    )?
+    let name = format("{}-{}-wasm32-browser.zip", config.name, config.version)
+    let target = Path.new(directory).join(name.as_str()).as_str().to_string()
+    let temp = TempFile.new_in(directory).map_err(|why| format("Cannot create a temporary browser archive: {why}"))?
+    let mut zip = ZipWriter.new(temp)
+    for name in site.files.iter() {
+        let path = site.root.join(name.as_str())
+        let content = read_local_file(path.as_str(), PROJECT_FILE_LIMIT)?
+        zip.add_file(name.as_str(), content.as_slice()).map_err(|why| format("Cannot write browser ZIP: {why}"))?
+    }
+    let finished = zip.finish().map_err(|why| format("Cannot finish browser ZIP: {why}"))?
+    if let Result.Err(why) = finished.persist_noclobber_closed(target.as_str()) {
+        return Result.Err(format("Cannot publish {target}: {why}"))
+    }
+    Result.Ok(target)
+}
+
+fn bundle_project(
+    config: &ProjectConfig,
+    target: str,
+    format_name: str,
+    maintainer: Option<String>,
+    depends: [String],
+): Result<String, String> {
+    let selected = if target.is_empty() { config.target.as_str() } else { target_triple(target)? }
+    let package_format = if format_name.is_empty() { config.bundle_format.as_str() } else { format_name }
+    let browser = selected == "wasm32-browser"
+    let native = if browser { "" } else { desktop_target(if selected == "native" { triple } else { selected })? }
+    if package_format != "archive" && package_format != "zip" && package_format != "deb" {
+        return Result.Err(format("Unknown Radish bundle format: {package_format}"))
+    }
+    if package_format == "deb" && !native.starts_with("linux-") {
+        return Result.Err("Debian bundles require a Linux desktop target".to_string())
+    }
+    if package_format == "zip" && !browser && !native.starts_with("windows-") {
+        return Result.Err("ZIP bundles target the browser or Windows; use archive on Linux and macOS".to_string())
+    }
+    let maintainer = match maintainer {
+        Option.Some(value) => Option.Some(value),
+        Option.None => config.maintainer.clone(),
+    }
+    let depends = if depends.is_empty() { config.depends.as_slice() } else { depends }
+    if package_format != "deb" && (maintainer.is_some() || !depends.is_empty()) {
+        return Result.Err("Set [bundle].maintainer and depends or their flags only for Debian bundles".to_string())
+    }
+    if package_format == "deb" && maintainer.is_none() {
+        return Result.Err("Debian bundles need [bundle].maintainer or --maintainer 'Name <email>'".to_string())
+    }
+    if !browser && os != Os.Linux {
+        return Result.Err(
+            "Native packaging currently requires a Linux host. Run radish build here or package a prebuilt executable on Linux with radish dist.".to_string(),
+        )
+    }
+    let artifact = build_project(config, selected, true, false)?
+    let directory = bundle_directory(artifact.as_str())?
+    if browser {
+        return browser_bundle(config, artifact.as_str(), directory.as_str())
+    }
+
+    let manifest = Path.new(config.root.as_str()).join("carrot.toml")
+    let source = match fs.metadata(manifest.as_str()) {
+        Result.Ok(_) => read_project(manifest.as_str())?,
+        Result.Err(why) if why.kind() == IoErrorKind.NotFound => String.new(),
+        Result.Err(why) => return Result.Err(format("Cannot inspect carrot.toml: {why}")),
+    }
+    let app = NativeStageInput {
+        name: config.name.clone(),
+        version: config.version.clone(),
+        identifier: config.identifier.clone(),
+        title: config.title.clone(),
+        assets: asset_paths(config.root.as_str(), config.assets.as_slice(), config.out_dir.as_str())?,
+    }
+    let temporary = TempDir.new().map_err(|why| format("Cannot create temporary desktop stage: {why}"))?
+    let staged = temporary.join("stage")
+    let stage = stage_project_source(
+        source.as_str(),
+        config.root.as_str(),
+        staged.as_str(),
+        native,
+        artifact.as_str(),
+        Option.Some(&app),
+    )?
+    let output = if let Option.Some(contact) = maintainer {
+        package_deb(staged.as_str(), directory.as_str(), contact.as_str(), depends, stage.manifest_sha256.as_str())?
+    } else {
+        package_stage(staged.as_str(), directory.as_str(), stage.manifest_sha256.as_str())?
+    }
+    Result.Ok(output.path)
+}
+
+test "desktop staging labels map all six supported triples and reject browser/WASI" {
+    assert_eq(desktop_target("aarch64-apple-darwin").unwrap(), "macos-aarch64")?
+    assert_eq(desktop_target("x86_64-pc-windows-msvc").unwrap(), "windows-x86_64")?
+    assert_eq(desktop_target("x86_64-unknown-linux-gnu").unwrap(), "linux-x86_64")?
+    assert(desktop_target("wasm32-browser").is_err())?
+    assert(desktop_target("wasm32-wasi").is_err())?
+}

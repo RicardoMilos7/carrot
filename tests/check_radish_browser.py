@@ -11,6 +11,7 @@ import sys
 import tempfile
 from time import monotonic
 
+from check_radish_project import check_project
 from check_wasm import ROOT, describe, executable, require, run
 from check_wasm_browser_compiler import TARGET, in_browser
 
@@ -183,6 +184,15 @@ def main():
             cli_build = run([carrot, "build", "--offline", ROOT / "packages/radish-cli", "-o", cli], cwd=root, env=env)
             require(cli_build.returncode == 0, f"Radish CLI build failed\n{describe(cli_build)}")
             check_annotated_entry(cli, root, env)
+            check_project(cli, root, env)
+            if sys.platform == "linux":
+                for test, options in (
+                    (ROOT / "packages/radish-cli/tests/check_dev_workflow.py", [cli]),
+                    (ROOT / "tests/radish_project/check_utilities.py", ["--radish", cli]),
+                ):
+                    result = run([sys.executable, test, *options], cwd=root, env=env)
+                    require(result.returncode == 0, describe(result))
+                    print(result.stdout.decode("utf-8", errors="replace"), end="", flush=True)
             for mode in args.profile or ("debug", "release"):
                 run_profile(cli, engine, browser, mode, root, env, args.require_webgpu)
         if args.site_dir:

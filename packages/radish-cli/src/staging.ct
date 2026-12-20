@@ -59,6 +59,15 @@ struct StageSummary {
     manifest_sha256: String,
 }
 
+/// Modern app metadata supplied by the Radish project CLI.
+struct NativeStageInput {
+    name: String,
+    version: String,
+    identifier: String,
+    title: String,
+    assets: List<String>,
+}
+
 priv enum InputKind : Copy, Clone, Eq {
     Program,
     Library,
@@ -520,6 +529,15 @@ priv fn add_runtime(plan: &mut StagePlan, entry: &toml.Entry, provider: bool): R
 }
 
 priv fn plan_project(source: str, target: str, executable: str): Result<StagePlan, String> {
+    plan_project_with(source, target, executable, Option.None)
+}
+
+priv fn plan_project_with(
+    source: str,
+    target: str,
+    executable: str,
+    app: Option<&NativeStageInput>,
+): Result<StagePlan, String> {
     require_stage(
         supported_target(target),
         "Native staging supports Linux, macOS and Windows targets: x86_64 or aarch64",
@@ -527,30 +545,64 @@ priv fn plan_project(source: str, target: str, executable: str): Result<StagePla
     require_stage(source.len() <= MANIFEST_LIMIT, "carrot.toml is larger than 1 MiB")?
     let document = toml.parse(source).map_err(|e| format("Invalid carrot.toml: {e}"))?
     let root = as_table(&document, "carrot.toml")?
-    let package = as_table(required_field(root, "package", "carrot.toml")?, "package")?
-    let tool = as_table(required_field(root, "tool", "carrot.toml")?, "tool")?
-    let radish = as_table(required_field(tool, "radish", "tool")?, "tool.radish")?
+    let empty: [toml.Entry; 0] = []
+    let empty_table = empty[0..0]
+    let package = match find_field(root, "package") {
+        Option.Some(value) => as_table(value, "package")?,
+        Option.None if app.is_some() => empty_table,
+        _ => return Result.Err("Missing package table in carrot.toml".to_string()),
+    }
+    let tool = match find_field(root, "tool") {
+        Option.Some(value) => as_table(value, "tool")?,
+        Option.None if app.is_some() => empty_table,
+        _ => return Result.Err("Missing tool table in carrot.toml".to_string()),
+    }
+    let radish = match find_field(tool, "radish") {
+        Option.Some(value) => as_table(value, "tool.radish")?,
+        Option.None if app.is_some() => empty_table,
+        _ => return Result.Err("Missing tool.radish table in carrot.toml".to_string()),
+    }
     strict_fields(
         radish,
         ["name", "version", "identifier", "title", "icon", "assets", "notices", "targets"][0..8],
         "tool.radish",
     )?
-    let targets = as_table(required_field(radish, "targets", "tool.radish")?, "tool.radish.targets")?
+    let targets = match find_field(radish, "targets") {
+        Option.Some(value) => as_table(value, "tool.radish.targets")?,
+        Option.None if app.is_some() => empty_table,
+        _ => return Result.Err("Missing tool.radish.targets table".to_string()),
+    }
     strict_fields(targets, KNOWN_TARGETS[0..6], "tool.radish.targets")?
-    let selected = as_table(required_field(targets, target, "tool.radish.targets")?, target)?
+    let selected = match find_field(targets, target) {
+        Option.Some(value) => as_table(value, target)?,
+        Option.None if app.is_some() => empty_table,
+        _ => return Result.Err(format("Missing Radish staging options for {target}")),
+    }
     strict_fields(selected, ["providers", "libraries"][0..2], target)?
 
-    let name = inherited(radish, package, "name")?
+    let name = match app {
+        Option.Some(value) => value.name.clone(),
+        Option.None => inherited(radish, package, "name")?,
+    }
     require_stage(app_name(name.as_str()), "Expected a portable app name (an ASCII slug)")?
-    let identifier = required_text(radish, "identifier", "tool.radish")?
+    let identifier = match app {
+        Option.Some(value) => value.identifier.clone(),
+        Option.None => required_text(radish, "identifier", "tool.radish")?,
+    }
     require_stage(app_identifier(identifier.as_str()), "Invalid bundle identifier")?
-    let version = inherited(radish, package, "version")?
+    let version = match app {
+        Option.Some(value) => value.version.clone(),
+        Option.None => inherited(radish, package, "version")?,
+    }
     let parts = version_parts(version.as_str())
     require_stage(
         parts > 0 && parts <= 3 && version.len() <= 64,
-        "Set a numeric [tool.radish] version if the package version is inherited or pre-release",
+        "Set a numeric Radish bundle version (at most three components)",
     )?
-    let title = optional_text(radish, "title")?
+    let title = match app {
+        Option.Some(value) => Option.Some(value.title.clone()),
+        Option.None => optional_text(radish, "title")?,
+    }
     require_stage(
         !title.is_some_and(|value|
             value.as_str().chars().count() > 128 || value.as_str().chars().any(|c| c.is_control())),
@@ -608,6 +660,12 @@ priv fn plan_project(source: str, target: str, executable: str): Result<StagePla
                 let source_path = as_text(&*entry.item.value, group)?
                 add_source(&mut plan, destination, source_path, kind)?
             }
+        }
+    }
+    if let Option.Some(app) = app {
+        for source in app.assets.iter() {
+            let destination = format("{}/assets/{source}", plan.layout.resources)
+            add_source(&mut plan, destination, source.clone(), InputKind.Asset)?
         }
     }
     if let Option.Some(value) = optional_text(radish, "icon")? {
@@ -732,7 +790,7 @@ priv fn resolve_file(base: str, raw: str): Result<String, String> {
     Result.Ok(actual)
 }
 
-priv fn read_project(path: str): Result<String, String> {
+fn read_project(path: str): Result<String, String> {
     let meta = fs.metadata(path).map_err(|e| format("Cannot stat carrot.toml: {e}"))?
     require_stage(
         meta.is_file() && meta.size <= MANIFEST_LIMIT as u64,
@@ -1121,16 +1179,34 @@ fn stage_project(manifest: str, output: str, target: str, executable: str): Resu
     require_stage(local_path(manifest) && local_path(executable), "Expected local carrot.toml and executable paths")?
     let requested = Path.unix(manifest)
     require_stage(requested.file_name().is_some_and(|name| name.as_str() == "carrot.toml"), "Expected carrot.toml")?
-    let (parent, destination) = staging_parent(output)?
     let manifest_path = fs.canonicalize(manifest).map_err(|e| format("Cannot resolve carrot.toml: {e}"))?
     let base =
         Path.unix(manifest_path.as_str()).parent()
         orelse return Result.Err("carrot.toml has no parent directory".to_string())
     let source = read_project(manifest_path.as_str())?
+    stage_project_source(source.as_str(), base.as_str(), output, target, executable, Option.None)
+}
+
+/// Stage a program described by an in-memory packaging manifest. `base` is the project directory.
+fn stage_project_source(
+    source: str,
+    base: str,
+    output: str,
+    target: str,
+    executable: str,
+    app: Option<&NativeStageInput>,
+): Result<StageSummary, String> {
+    require_stage(os == Os.Linux, "Prebuilt native staging currently requires a Linux host")?
+    require_stage(local_path(executable), "Expected a local executable path")?
+    let (parent, destination) = staging_parent(output)?
     let cwd = env.current_dir().map_err(|e| format("Cannot read the current directory: {e}"))?
     let executable_path = Path.unix(cwd.as_str()).join(executable)
-    let mut plan = plan_project(source.as_str(), target, executable_path.as_str())?
-    let input_bytes = prepare_inputs(&mut plan, base.as_str())?
+    let mut plan = if app.is_none() {
+        plan_project(source, target, executable_path.as_str())?
+    } else {
+        plan_project_with(source, target, executable_path.as_str(), app)?
+    }
+    let input_bytes = prepare_inputs(&mut plan, base)?
 
     let temporary = TempDir.new_in(parent.as_str()).map_err(|e| format("Cannot create private staging directory: {e}"))?
     let root = Path.unix(temporary.path())

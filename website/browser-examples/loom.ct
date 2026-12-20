@@ -1,21 +1,5 @@
 // A tile study in Radish. The seed changes the motifs independently of the inks.
-use radish.{
-    Align,
-    App,
-    DisplayList,
-    Element,
-    Rect,
-    Style,
-    browser_event,
-    browser_frame,
-    browser_resize,
-    browser_stop,
-    button,
-    canvas,
-    column,
-    mount_browser,
-    row,
-}
+use radish.{Align, App, DisplayList, Element, Rect, Style, button, canvas, column, radish_app, row}
 
 enum Msg : Clone {
     Shuffle,
@@ -111,24 +95,7 @@ Loom : App<Msg> {
     }
 }
 
-fn main() {}
-
-js fn radish_web_start(width: f64, height: f64, scale: f64, flags: i32): i32 {
-    mount_browser<Loom, Msg>(Loom { seed: 0, palette: 0 }, width, height, scale, flags)
-}
-
-js fn radish_web_resize(width: f64, height: f64, scale: f64): i32 {
-    browser_resize(width, height, scale)
-}
-
-js fn radish_web_frame(delta_ms: f64): i32 {
-    browser_frame(delta_ms)
-}
-
-js fn radish_web_event(kind: i32, x: f64, y: f64, a: i32, b: i32): i32 {
-    browser_event(kind, x, y, a, b)
-}
-
-js fn radish_web_stop(): i32 {
-    browser_stop()
+#[radish_app(model: Loom, message: Msg)]
+fn initial_model(): Loom {
+    Loom { seed: 0, palette: 0 }
 }

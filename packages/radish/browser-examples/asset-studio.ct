@@ -1,22 +1,6 @@
 // PNG and SVG bytes are supplied by the browser host, not written to a file.
 use javascript.request_browser_bytes
-use radish.{
-    App,
-    Assets,
-    Element,
-    Fit,
-    Style,
-    browser_event,
-    browser_frame,
-    browser_resize,
-    browser_stop,
-    button,
-    icon,
-    image,
-    mount_browser,
-    stack,
-    text,
-}
+use radish.{App, Assets, Element, Fit, Style, button, icon, image, radish_app, stack, text}
 
 struct Gallery {
     assets: Assets,
@@ -92,10 +76,9 @@ fn assets(): Result<Assets> {
     Result.Ok(catalog)
 }
 
-fn main() {}
-
-js fn radish_web_start(width: f64, height: f64, scale: f64, flags: i32): i32 {
-    let model = match assets() {
+#[radish_app(model: Gallery, message: i32)]
+fn initial_model(): Gallery {
+    match assets() {
         Result.Ok(catalog) => Gallery {
             assets: catalog,
             dark: false,
@@ -107,21 +90,4 @@ js fn radish_web_start(width: f64, height: f64, scale: f64, flags: i32): i32 {
             note: format("Assets unavailable: {reason}"),
         },
     }
-    mount_browser<Gallery, i32>(model, width, height, scale, flags)
-}
-
-js fn radish_web_resize(width: f64, height: f64, scale: f64): i32 {
-    browser_resize(width, height, scale)
-}
-
-js fn radish_web_frame(delta_ms: f64): i32 {
-    browser_frame(delta_ms)
-}
-
-js fn radish_web_event(kind: i32, x: f64, y: f64, a: i32, b: i32): i32 {
-    browser_event(kind, x, y, a, b)
-}
-
-js fn radish_web_stop(): i32 {
-    browser_stop()
 }

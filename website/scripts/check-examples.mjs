@@ -18,7 +18,7 @@
 import { spawnSync } from 'node:child_process';
 import './check-site-example-sources.mjs';
 import { radishAppCommand } from './radish-app-command.mjs';
-import { documentationSource, embeddedSources } from './site-example-sources.mjs';
+import { documentationSource, embeddedSources, hasRadishApp } from './site-example-sources.mjs';
 import { examples as radishCards } from '../src/components/radish/examples.ts';
 import { counterSource } from '../src/components/radish/architecture-example.ts';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -133,7 +133,10 @@ for (const file of listFiles(snippetsDir, (p) => extname(p) === '.ct')) {
 
 // Desktop examples are checked but not run here. A package target is checked
 // as one unit; its internal modules are not standalone applications.
-const nativeExamples = listFiles(join(root, 'native-examples'), (p) => extname(p) === '.ct');
+const nativeExampleDir = join(root, 'native-examples');
+const nativeExamples = listFiles(nativeExampleDir, (p) => extname(p) === '.ct');
+const websiteNative = new Set(nativeExamples);
+const headlessCapture = join(nativeExampleDir, 'radish-capture.ct');
 const radishExamples = join(root, '..', 'packages', 'radish', 'examples');
 for (const entry of readdirSync(radishExamples, { withFileTypes: true })) {
 	const target = join(radishExamples, entry.name);
@@ -145,7 +148,11 @@ for (const entry of readdirSync(radishExamples, { withFileTypes: true })) {
 }
 for (const target of nativeExamples.sort()) {
 	if (!selected(relative(root, target))) continue;
-	const result = runCarrot(['check', target]);
+	// The capture utility intentionally drives the renderer itself and exits.
+	const needsAppEntry = websiteNative.has(target) && target !== headlessCapture;
+	const result = needsAppEntry
+		? checkRadishApp(target, join(workDir, 'unused'), {check: true})
+		: runCarrot(['check', target]);
 	if (result.status !== 0) fail(relative(root, target), outputOf(result));
 	else pass();
 }
@@ -172,7 +179,7 @@ for (const file of listFiles(docsDir, (p) => /\.mdx?$/.test(p))) {
 		writeFileSync(path, block.source);
 		const timeout = radish && (block.command === 'run' || block.command === 'test')
 			? radishExecutableTimeoutMs : exampleTimeoutMs;
-		const result = info.split(/\s+/).includes('radish-app')
+		const result = hasRadishApp(block.source) || info.split(/\s+/).includes('radish-app')
 			? checkRadishApp(path, join(workDir, 'unused'), {check: true})
 			: runCarrot([block.command, path], undefined, timeout);
 		if (result.status !== 0) {
@@ -188,7 +195,7 @@ for (const { name, source, command, target } of embeddedSources(radishCards, cou
     if (!selected(name)) continue;
     const path = join(workDir, `embedded-${++blockIndex}.ct`);
     writeFileSync(path, source);
-    const result = /^\s*#\[\s*radish_app\s*\(/m.test(source)
+    const result = target === 'wasm32-browser' || hasRadishApp(source)
         ? checkRadishApp(path, join(workDir, 'unused'), {target, check: true})
         : runCarrot([command, ...(target ? ['--target', target] : []), path]);
     if (result.status !== 0) fail(name, `exit status ${result.status}\n${outputOf(result)}`);

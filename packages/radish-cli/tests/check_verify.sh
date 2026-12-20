@@ -51,7 +51,7 @@ cat >"$stage/bundle.json" <<JSON
 }
 JSON
 digest=$(sha "$stage/bundle.json")
-"$radish" --help | grep -F 'Offline Radish distribution tools' >/dev/null
+"$radish" --help | grep -F 'Usage: radish' >/dev/null
 "$radish" verify --help | grep -F -- '--sha256' >/dev/null
 "$radish" verify "$stage" --sha256 "$digest" | grep -F "bundle.json SHA-256: $digest" >/dev/null
 "$radish" verify "$stage" | grep -F 'Verified linux-x86_64: 5 files' >/dev/null

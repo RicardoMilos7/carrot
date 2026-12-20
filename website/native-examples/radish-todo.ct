@@ -1,4 +1,4 @@
-use radish.{App, Element, Kind, checkbox, run, text}
+use radish.{App, DesktopConfig, Element, Kind, RunOptions, checkbox, radish_app, text}
 
 struct Item : Serialize, Deserialize {
     id: i64,
@@ -38,10 +38,19 @@ Todo : App<Msg> {
     }
 }
 
-fn main(): Result<()> {
+struct Desktop {}
+
+Desktop : DesktopConfig<Todo, Msg> {
+    fn options(): RunOptions<Todo, Msg> {
+        RunOptions<Todo, Msg>.new("Tasks").logical_size(380, 260)
+    }
+}
+
+#[radish_app(model: Todo, message: Msg, desktop: Desktop)]
+fn initial_model(): Todo {
     let mut items = List<Item>.new()
     items.push(Item { id: 1, name: String.from("Test UI"), done: true })
     items.push(Item { id: 2, name: String.from("Write guide"), done: false })
     items.push(Item { id: 3, name: String.from("Ship desktop build"), done: false })
-    run<Todo, Msg>(Todo { items }, "Tasks", 380, 260)
+    Todo { items }
 }

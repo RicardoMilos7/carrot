@@ -1,6 +1,9 @@
-use radish.{App, Element, button, column, run, text, text_input}
+use radish.{App, DesktopConfig, Element, RunOptions, button, column, radish_app, text, text_input}
 
-enum Msg : Clone { Edit(String), Save }
+enum Msg : Clone {
+    Edit(String),
+    Save,
+}
 
 struct Profile {
     draft: String,
@@ -11,11 +14,7 @@ struct Profile {
 Profile : App<Msg> {
     fn view(&self): Element<Msg> {
         let detail = if self.invalid { "Enter a display name." } else { "" }
-        let status = if self.saved.is_empty() {
-            String.from("Not saved yet")
-        } else {
-            format("Saved as {self.saved}")
-        }
+        let status = if self.saved.is_empty() { String.from("Not saved yet") } else { format("Saved as {self.saved}") }
         column([
             text_input<Msg>(self.draft.as_str(), "e.g. Alex")
                 .key("name")
@@ -45,7 +44,15 @@ Profile : App<Msg> {
     }
 }
 
-fn main(): Result<()> {
-    let profile = Profile { draft: String.new(), saved: String.new(), invalid: false }
-    run<Profile, Msg>(profile, "Profile form", 420, 260)
+struct Desktop {}
+
+Desktop : DesktopConfig<Profile, Msg> {
+    fn options(): RunOptions<Profile, Msg> {
+        RunOptions<Profile, Msg>.new("Profile form").logical_size(420, 260)
+    }
+}
+
+#[radish_app(model: Profile, message: Msg, desktop: Desktop)]
+fn initial_model(): Profile {
+    Profile { draft: String.new(), saved: String.new(), invalid: false }
 }

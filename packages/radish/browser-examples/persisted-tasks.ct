@@ -2,22 +2,7 @@ use json
 
 // The same typed task state survives a refresh using a demo-scoped localStorage slot.
 use javascript.request_browser_text
-use radish.{
-    App,
-    Element,
-    Kind,
-    browser_event,
-    browser_frame,
-    browser_resize,
-    browser_stop,
-    button,
-    checkbox,
-    column,
-    mount_browser,
-    scroll,
-    text,
-    text_input,
-}
+use radish.{App, Element, Kind, button, checkbox, column, radish_app, scroll, text, text_input}
 
 struct Item : Serialize, Deserialize {
     id: i64,
@@ -122,9 +107,8 @@ Todo : App<Msg> {
     }
 }
 
-fn main() {}
-
-js fn radish_web_start(width: f64, height: f64, scale: f64, flags: i32): i32 {
+#[radish_app(model: Todo, message: Msg)]
+fn initial_model(): Todo {
     let (items, notice) = match restore() {
         Result.Ok(value) => (value, String.from("Toggle a task. Changes stay on this device.")),
         Result.Err(_) => (sample(), String.from("Could not read saved tasks. Showing the starter list.")),
@@ -133,21 +117,5 @@ js fn radish_web_start(width: f64, height: f64, scale: f64, flags: i32): i32 {
         Option.Some(item) => item.id + 1,
         Option.None => 1,
     }
-    mount_browser<Todo, Msg>(Todo { items, next_id, draft: String.new(), notice }, width, height, scale, flags)
-}
-
-js fn radish_web_resize(width: f64, height: f64, scale: f64): i32 {
-    browser_resize(width, height, scale)
-}
-
-js fn radish_web_frame(delta_ms: f64): i32 {
-    browser_frame(delta_ms)
-}
-
-js fn radish_web_event(kind: i32, x: f64, y: f64, a: i32, b: i32): i32 {
-    browser_event(kind, x, y, a, b)
-}
-
-js fn radish_web_stop(): i32 {
-    browser_stop()
+    Todo { items, next_id, draft: String.new(), notice }
 }

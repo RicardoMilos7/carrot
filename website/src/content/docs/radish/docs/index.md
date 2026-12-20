@@ -1,9 +1,9 @@
 ---
 title: Get started with Radish
-description: Build desktop interfaces from declarative Carrot views, typed messages, retained layout, and headless rendering.
+description: Build desktop and browser interfaces from declarative Carrot views, typed messages, retained layout, and headless rendering.
 ---
 
-Radish, imported as `radish`, builds desktop interfaces from ordinary Carrot
+Radish, imported as `radish`, builds desktop and browser interfaces from ordinary Carrot
 values. The application owns its model, a view describes the model, and a
 typed message is a request to update it. Native window handles, render
 resources, and focus belong to the runtime, not to the model.
@@ -35,6 +35,8 @@ navigation, and a native window as you need them.
 | [Style and inspect](./styling/) | Theme tokens, local styles, motion, the inspector, popovers, menus, and notices. |
 | [Drawing and custom widgets](./rendering/) | Canvas drawing, color glyphs, custom widgets, caching, and performance probes. |
 | [Test and capture](./testing/) | Headless drivers, accessibility assertions, image comparison, and snapshot baselines. |
+| [Radish CLI and configuration](./cli/) | Install the CLI, start a project, and see the command and configuration reference. |
+| [Run in the browser](./browser/) | Build WebAssembly, mount an app on a canvas, and grant browser services. |
 | [Run on the desktop](./desktop/) | Render modes, window backends, GPU providers, file dialogs, drag and drop, and app staging. |
 | [Connect to a service](./full-stack/) | Harvest Sync: a typed client, background HTTP requests, and SQLite. |
 | [Play and record audio](./audio/) | Music, sound effects, bounded microphone capture, and device enumeration. |
@@ -169,22 +171,39 @@ Keep these rules in mind when composing views:
 
 ## Open a window
 
-The native counter uses the same view and handles the same messages. Run it
-from the repository root with:
+Mark the function that creates your initial model with the typed app annotation.
+Use the same model, message enum and `App` implementation from the headless
+example above, import `radish_app` from `radish`, and use this entry **instead of**
+the headless `main`:
 
-```shell
-carrot run website/native-examples/radish-counter.ct
+```carrot fragment
+#[radish_app(model: Counter, message: Msg)]
+fn initial_counter(): Counter {
+    Counter { count: 0 }
+}
 ```
 
-It needs a desktop session. Automatic mode tries the GPU provider and
-uses software if it cannot initialize; headless tests need neither provider.
+[Install the Radish CLI](./cli/) to build the executable. The complete
+[native counter](https://github.com/RicardoMilos7/carrot/blob/main/website/native-examples/radish-counter.ct)
+also sets its title and window size. Build and launch it from the repository root:
+
+```shell
+radish app website/native-examples/radish-counter.ct radish-counter --target native
+./radish-counter
+```
+
+On Windows use `radish-counter.exe` as the output and run `.\radish-counter.exe`.
+The app needs a desktop session. The default renderer tries GPU and falls back
+to software; headless tests do not need a display. For window settings see the
+[desktop guide](./desktop/#start-an-app). For WebAssembly use the same annotation
+with the [browser workflow](./browser/).
 
 ## Return work from an update
 
 A synchronous app can implement `update` and stop there. For a search box,
 implement `update_effect` **instead**: update the model immediately and return
 an `Effect<Msg>`. Use `init_effect` for work needed before the first view.
-The ordinary `radish.run` loop takes care of launching the work and delivering
+The Radish runner takes care of launching the work and delivering
 the reply as another message. Workers own the data they need, not the model.
 
 Try the Market search example. It uses a local list, so you don't need a server.

@@ -80,7 +80,7 @@ and tests. A synchronous app that implements only `update` needs no changes.
    `Effect.perform` for independent work or `Effect.latest` to replace an
    earlier request under a stable key. Return a success or failure message.
 4. Remove the pending flag and manual polling code. A desktop app can use
-   `radish.run`; the [Market search example](../#return-work-from-an-update)
+   [an annotated model factory](../desktop/#start-an-app); the [Market search example](../#return-work-from-an-update)
    uses the same update path in a headless test.
 
 A batch installs its operations in order, **not** its replies. If a new edit

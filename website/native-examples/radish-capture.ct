@@ -1,3 +1,4 @@
+// This headless screenshot tool keeps main to accept an output path, render once, and exit.
 // Rebuild the website's real framework screenshots from the repository root:
 // carrot run website/native-examples/radish-capture.ct -- website/public/radish
 use images.encode_png

@@ -19,6 +19,8 @@ on:
       - 'packages/window/**'
       - 'packages/window_handles/**'
       - 'tests/check_wasm*.py'
+      - 'tests/check_radish_project.py'
+      - 'tests/radish_project/**'
       - 'tests/check_radish_browser.py'
       - 'tests/radish_browser/**'
   push:
@@ -38,6 +40,8 @@ on:
       - 'packages/window/**'
       - 'packages/window_handles/**'
       - 'tests/check_wasm*.py'
+      - 'tests/check_radish_project.py'
+      - 'tests/radish_project/**'
       - 'tests/check_radish_browser.py'
       - 'tests/radish_browser/**'
 
