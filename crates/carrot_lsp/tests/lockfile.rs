@@ -185,7 +185,8 @@ fn a_lockfile_can_be_deleted_broken_and_created_again() {
     client.inbox.clear();
     project.lock(V2, "");
     lock_changed(&mut client, &project.root(), &[1]);
-    assert_eq!(errors(&client.diagnostics(&app, |_| true)), 0);
+    let diags = client.diagnostics(&app, |_| true);
+    assert_eq!(errors(&diags), 0, "{diags:?}");
     assert_eq!(analyses(&mut client, "plain", &plain), 2);
 
     // A merge left its markers, and then the conflict is resolved.
@@ -196,7 +197,8 @@ fn a_lockfile_can_be_deleted_broken_and_created_again() {
     client.inbox.clear();
     project.lock(V2, "");
     lock_changed(&mut client, &project.root(), &[2]);
-    assert_eq!(errors(&client.diagnostics(&app, |_| true)), 0);
+    let diags = client.diagnostics(&app, |_| true);
+    assert_eq!(errors(&diags), 0, "{diags:?}");
     assert_eq!(client.shutdown(), 0);
 }
 
