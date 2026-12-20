@@ -117,8 +117,10 @@ generated `features` module reflect the new selection; standalone files outside 
 Changing `target` likewise reloads live packages. Generated foreign dependency modules offer completion, hover,
 signature help, and navigation from the same verified snapshot the compiler reads. Definition can include an upstream
 declaration when a generated binding carries a verified source map. The server never resolves or installs foreign
-packages or runs generators. Prepare (or refresh) the local bindings explicitly with `carrot fetch` (using the same
-`--target`, if set); manifest, lockfile, and binding-index changes refresh the open packages.
+packages or runs generators. For a new dependency, `carrot add --foreign npm escape --package escape-string-regexp
+--version 5.0.0` updates the manifest and prepares its bindings together. For an existing manifest, refresh the local
+bindings with `carrot fetch` (using the same `--target`, if set). Native Rust bindings can require a trusted
+`carrot build` rather than a fetch. Manifest, lockfile, and binding-index changes refresh the open packages.
 Tests: `lints_are_published_unless_turned_off`, `configuration_is_pulled_when_the_client_only_says_it_changed`,
 `inlay_hints_for_types_and_parameter_names_can_be_turned_off`, `the_ownership_lens_shows_moves_and_drops_and_a_hover_lists_them`,
 `lenses_run_and_debug_tests_and_main_with_exact_command_lines`,

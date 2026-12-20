@@ -55,7 +55,8 @@ fn main(): Result<()> {
     let bytes = sample.api_echo_bytes(List<u8>.from([0, 128, 255]))?
     assert(bytes.len() == 3 && bytes[0] == 0 && bytes[1] == 128 && bytes[2] == 255)
     sample.api_no_result()?
-    assert(sample.api_failing().is_err())
+    let failure = sample.api_failing().unwrap_err()
+    assert(failure.is<sample.JvmCallError>())
     print("Maven bridge OK\\n")
     Result.Ok(())
 }

@@ -121,7 +121,7 @@ function structFields(ts) {
     let type = rawType(bits.slice(colon + 1));
     if (!type) return null;
     if (optional && type.kind !== "option") type = {kind: "option", item: type};
-    fields.push({name, type, optional});
+    fields.push({name, type, optional, line: bits[0].line, column: bits[0].column, docs: bits[0].docs});
   }
   return fields.length <= 128 ? fields : null;
 }
@@ -259,7 +259,8 @@ export function declarations(text, {path = "index.d.ts"} = {}) {
       if (!record) return null;
       const fields = record.fields.map(f => ({...f, type: mapped(f.type, next)}));
       if (fields.some(f => !f.type || containsVoid(f.type))) return null;
-      return {kind: "record", name: record.name, fields};
+      return {kind: "record", name: record.name, fields, docs: record.docs,
+        origin: {file: record.file, line: record.line, column: record.column}};
     }
     const inner = mapped(t.item, seen);
     if (!inner || (t.kind !== "promise" && (containsVoid(inner) || inner.kind === "promise"))) return null;
@@ -339,8 +340,12 @@ export function carrotBindings(bindings, {alias, browser, adapter, node, entryPa
   }
   out.push("");
   for (const r of bindings.records) {
+    for (const line of r.docs.split("\n").filter(Boolean)) out.push("/// " + line.replaceAll("`", "'"));
     out.push(`struct ${declarationName(r.name)} : Serialize, Deserialize {`);
-    for (const field of r.fields) out.push(`    ${field.name}: ${ctType(field.type)},`);
+    for (const field of r.fields) {
+      for (const line of field.docs.split("\n").filter(Boolean)) out.push("    /// " + line.replaceAll("`", "'"));
+      out.push(`    ${field.name}: ${ctType(field.type)},`);
+    }
     out.push("}", "");
   }
   if (browser && bindings.items.length) {

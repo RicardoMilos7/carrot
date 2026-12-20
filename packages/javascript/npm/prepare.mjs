@@ -31,7 +31,20 @@ function exportValue(manifest, subpath, conditions) {
   const table = manifest.exports;
   if (table === undefined) return null;
   if (object(table) && Object.keys(table).some(k => k.startsWith("."))) {
-    return choose(own(table, subpath), conditions);
+    if (Object.hasOwn(table, subpath)) return choose(table[subpath], conditions);
+    // Restricted Node exports patterns: an exact subpath wins; otherwise the
+    // longest prefix and then the longest key selects one substitution.
+    const patterns = Object.keys(table).filter(pattern => pattern.startsWith("./") && pattern.split("*").length === 2)
+      .sort((a,b) => b.indexOf("*") - a.indexOf("*") || b.length - a.length);
+    for (const pattern of patterns) {
+      const [prefix,suffix] = pattern.split("*");
+      if (!subpath.startsWith(prefix) || !subpath.endsWith(suffix) || subpath.length <= prefix.length + suffix.length) continue;
+      const value = choose(table[pattern],conditions);
+      if (!value) return null;
+      const capture = subpath.slice(prefix.length,subpath.length - suffix.length);
+      return value.replaceAll("*",capture);
+    }
+    return null;
   }
   return subpath === "." ? choose(table, conditions) : null;
 }
@@ -50,7 +63,8 @@ function sourceEntry(record, subpath, browser) {
   let name = exportValue(m, subpath, conditions);
   if (!name && m.exports !== undefined) throw new Error(`No supported npm export for ${subpath}`);
   if (!name) {
-    name = subpath !== "." ? subpath : browser && typeof m.browser === "string" ? m.browser : m.module ?? m.main ?? "index.js";
+    name = subpath !== "." ? subpath : browser ?
+      (typeof m.browser === "string" ? m.browser : m.module ?? m.main ?? "index.js") : m.main ?? "index.js";
   }
   return archiveFile(name, files, "JavaScript", [".js", ".mjs", "/index.js"]);
 }
@@ -339,17 +353,26 @@ export async function prepare(request, out) {
   const adapter = join(dest, "adapter.mjs");
   if (!browser && bindings.items.length && request.build) {
     await ensureExact(join(dest, "runtime.mjs"), await readFile(new URL("adapter.mjs", import.meta.url)));
+    const commonJs = entry.endsWith(".cjs") || entry.endsWith(".js") && source.manifest.type !== "module";
     let js = `import * as module from ${JSON.stringify("./modules/node_modules/" + relUrl(name + "/" + entry))};\n`
       + `import {checkedOperations} from "./runtime.mjs";\n`
-      + `const ops = checkedOperations(module,${JSON.stringify(bindings.items)});\n`;
+      + `const ops = checkedOperations(module,${JSON.stringify(bindings.items)},${commonJs});\n`;
     for (const [i, op] of bindings.items.entries()) {
       js += `const f${i}=ops[${JSON.stringify(op.name)}]; export {f${i} as ${JSON.stringify(op.name)}};\n`;
     }
     await ensureExact(adapter, js);
   }
+  const declarations = [
+    ...bindings.items.map(item => [item.name,item.origin]),
+    ...bindings.records.flatMap(record => {
+      const name = declarationName(record.name);
+      return [[name,record.origin], ...record.fields.map(field => [`${name}.${field.name}`,
+        {file:record.origin.file,line:field.line,column:field.column}])];
+    }),
+  ].slice(0,8192);
   const definitions = new Map();
   if (dts) {
-    for (const path of new Set([dts,...bindings.items.map(item => item.origin.file)])) {
+    for (const path of new Set([dts,...declarations.map(([,source]) => source.file)])) {
       let parent = dest;
       for (const part of ["declarations", ...path.split("/").slice(0, -1)]) {
         parent = join(parent, part);
@@ -367,7 +390,7 @@ export async function prepare(request, out) {
   inputs.push(...definitions.values());
   return {source: generated, artifacts: lock, origin, inputs, browser: browserAdapter,
     runtime: !browser && request.build ? join(dest, "modules") : null, entry,
-    origins: origin ? bindings.items.map(item => ({item: item.name, file: definitions.get(item.origin.file), line: item.origin.line, column: item.origin.column})) : []};
+    origins: declarations.map(([item,source]) => ({item,file:definitions.get(source.file),line:source.line,column:source.column}))};
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

@@ -1,5 +1,6 @@
 """Generated runtime adapter. Only executed after an application calls a trusted wheel."""
 import asyncio
+import dataclasses
 import importlib
 import inspect
 import math
@@ -27,6 +28,29 @@ def carrot_dynamic_call(name, arguments):
 
 def convert(schema, value, outbound):
     kind = schema[0]
+    if kind == "record":
+        name = schema[1]
+        representation, fields = _records[name]
+        keys = tuple(key for key, _ in fields)
+        if representation == "dict":
+            if type(value) is not dict or set(value) != set(keys):
+                raise TypeError("TypedDict keys do not match the verified declaration")
+            return {key: convert(spec, value[key], outbound) for key, spec in fields}
+        cls = vars(importlib.import_module(_module_name)).get(name)
+        if not isinstance(cls, type):
+            raise TypeError("Python class does not match the verified declaration")
+        if representation == "dataclass":
+            if not dataclasses.is_dataclass(cls) or tuple(field.name for field in dataclasses.fields(cls)) != keys:
+                raise TypeError("dataclass fields do not match the verified declaration")
+        elif not issubclass(cls, tuple) or getattr(cls, "_fields", None) != keys:
+            raise TypeError("NamedTuple fields do not match the verified declaration")
+        if outbound:
+            if type(value) is not cls:
+                raise TypeError("Python record value has an unexpected type")
+            return {key: convert(spec, getattr(value, key), True) for key, spec in fields}
+        if type(value) is not dict or set(value) != set(keys):
+            raise TypeError("Carrot record fields do not match the verified declaration")
+        return cls(**{key: convert(spec, value[key], False) for key, spec in fields})
     if kind == "optional":
         return None if value is None else convert(schema[1], value, outbound)
     if kind == "list" and type(value) in (list, tuple):

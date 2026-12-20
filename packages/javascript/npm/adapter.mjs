@@ -57,7 +57,7 @@ function convert(value, t, input, budget, depth = 0) {
   throw new TypeError(`npm value does not match ${t.kind}`);
 }
 
-export function checkedOperations(module, items) {
+export function checkedOperations(module, items, commonJs = false) {
   const ops = Object.create(null);
   for (const item of items) {
     ops[item.name] = async (...provided) => {
@@ -69,6 +69,9 @@ export function checkedOperations(module, items) {
       let value = module;
       for (const key of item.path) {
         receiver = value;
+        if (commonJs && receiver === module && key !== "default" && module.default != null && Object.hasOwn(module.default,key)) {
+          receiver = module.default;
+        }
         if (receiver == null || !Object.hasOwn(receiver, key)) throw new TypeError(`Missing npm export ${item.path.join(".")}`);
         value = receiver[key];
       }

@@ -97,6 +97,7 @@ test("native npm aliases use hashed local archives; lock replays and host calls 
   assert.match(result.source, /npm_entry_path/);
   assert.match(result.source, /fn normalize\(post: Post, prepend: Option<String> = Option.None\): Result<Post>/);
   assert.equal(result.origins[0].column, 25);
+  assert.deepEqual(result.origins.filter(o => o.item.startsWith("Post.")).map(o => o.item), ["Post.author","Post.tags","Post.active"]);
   const adapter = await import(pathToFileURL(join(result.runtime,"..","adapter.mjs")).href);
   assert.deepEqual({...await adapter.normalize({author:"土🌱",tags:["first"],active:null},null)}, {author:"土🌱",tags:["first"],active:true});
   assert.deepEqual(await adapter.binary([0,2,255]), [255,2,0]);
@@ -138,13 +139,15 @@ test("follow relative TypeScript reexports with exact original positions", async
   const {request,out,registry} = await fixture(t);
   const name = "reexport", version = "1.0.0";
   const bytes = tar([
-    ["package/package.json", JSON.stringify({name,version,type:"module",exports:"./main.mjs",types:"index.d.ts"})],
+    ["package/package.json", JSON.stringify({name,version,type:"module",exports:{".":"./main.mjs","./feature/*":{"types":"./types/*.d.ts","import":"./modules/*.mjs"}},types:"index.d.ts"})],
     ["package/main.mjs", "export {sum as add} from './math.mjs'; export {title} from './labels.mjs';"],
     ["package/math.mjs", "export const sum = (a,b) => a+b;"],
     ["package/labels.mjs", "export const title = 'Carrot';"],
     ["package/index.d.ts", "export {sum as add} from './math.mjs'\nexport * from './labels.js'"],
     ["package/math.d.mts", "/** Sums two numbers. */\nexport declare function sum(a: number, b: number): number;"],
     ["package/labels.d.ts", "export declare const title: string;"],
+    ["package/modules/follow.mjs", "export const follow = (a) => '🥕' + a;"],
+    ["package/types/follow.d.ts", "export declare function follow(a: string): string;"],
   ]);
   await writeFile(join(registry, "reexport.tgz"), bytes);
   await writeFile(join(registry,name), JSON.stringify({name,versions:{[version]:{name,version,
@@ -155,6 +158,10 @@ test("follow relative TypeScript reexports with exact original positions", async
     [["add","math.d.mts",2,25],["title","labels.d.ts",1,22]]);
   const {functions} = await import(pathToFileURL(result.browser).href);
   assert.equal(Number(new TextDecoder().decode(await functions["npm.reexport.add"](Buffer.from("[40,2]")))), 42);
+  const sub = await prepare({...request,alias:name,package:name,target:"wasm32-browser",options:{...request.options,export:"./feature/follow"}},out);
+  assert.match(sub.source,/fn follow\(a: String\)/);
+  const adapted = await import(pathToFileURL(sub.browser).href);
+  assert.equal(JSON.parse(new TextDecoder().decode(await adapted.functions["npm.reexport.follow"](Buffer.from('["Hi"]')))), "🥕Hi");
 });
 
 // Exercise the real compiler, optional when installing just the JavaScript package.

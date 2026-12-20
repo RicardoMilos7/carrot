@@ -1,4 +1,5 @@
 //! Deliberately static PEP 561 projections for JSON-safe Python functions.
+mod records;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
@@ -22,9 +23,18 @@ enum Ty {
     List(Box<Ty>),
     Map(Box<Ty>),
     Option(Box<Ty>),
+    Named(String),
 }
 
 impl Ty {
+    fn has_only_known_records(&self, known: &BTreeMap<String, records::Record>) -> bool {
+        match self {
+            Self::Named(name) => known.contains_key(name),
+            Self::Option(v) | Self::List(v) | Self::Map(v) => v.has_only_known_records(known),
+            _ => true,
+        }
+    }
+
     fn ct(&self) -> String {
         match self {
             Self::Bool => "bool".into(),
@@ -36,6 +46,7 @@ impl Ty {
             Self::List(t) => format!("List<{}>", t.ct()),
             Self::Map(t) => format!("Map<String, {}>", t.ct()),
             Self::Option(t) => format!("Option<{}>", t.ct()),
+            Self::Named(name) => name.clone(),
         }
     }
 
@@ -50,6 +61,7 @@ impl Ty {
             Self::List(t) => format!("('list', {})", t.py()),
             Self::Map(t) => format!("('map', {})", t.py()),
             Self::Option(t) => format!("('optional', {})", t.py()),
+            Self::Named(name) => format!("('record', {})", literal(name)),
         }
     }
 }
@@ -100,7 +112,7 @@ fn literal(s: &str) -> String {
     Json::from(s).to_text()
 }
 
-fn parse_type(mut src: &str, depth: u8) -> Result<Ty, String> {
+fn parse_type(mut src: &str, depth: u8, known: &BTreeSet<String>) -> Result<Ty, String> {
     if depth > 12 {
         return Err("type nesting exceeds 12".into());
     }
@@ -114,7 +126,7 @@ fn parse_type(mut src: &str, depth: u8) -> Result<Ty, String> {
         } else {
             return Err("only a value-or-None union has an automatic Carrot representation".into());
         };
-        return Ok(Ty::Option(Box::new(parse_type(base, depth + 1)?)));
+        return Ok(Ty::Option(Box::new(parse_type(base, depth + 1, known)?)));
     }
     if union.len() > 2 {
         return Err("multi-variant union needs an explicit adapter".into());
@@ -126,6 +138,7 @@ fn parse_type(mut src: &str, depth: u8) -> Result<Ty, String> {
         "str" | "builtins.str" => Ok(Ty::Text),
         "bytes" | "builtins.bytes" => Ok(Ty::Bytes),
         "None" => Ok(Ty::None),
+        name if known.contains(name) => Ok(Ty::Named(name.to_owned())),
         _ => Err(format!("unsupported Python annotation {name:?}")),
     };
     let Some((head, args)) = src.split_once('[') else { return short(src) };
@@ -137,27 +150,27 @@ fn parse_type(mut src: &str, depth: u8) -> Result<Ty, String> {
         .unwrap_or(head.trim());
     match (name, args.as_slice()) {
         ("list" | "List" | "Sequence", [arg]) => {
-            let item = parse_type(arg, depth + 1)?;
+            let item = parse_type(arg, depth + 1, known)?;
             if matches!(item, Ty::None) {
                 return Err("list of None values needs an explicit adapter".into());
             }
             Ok(Ty::List(Box::new(item)))
         }
         ("dict" | "Dict" | "Mapping", [key, arg]) if key.trim() == "str" => {
-            let item = parse_type(arg, depth + 1)?;
+            let item = parse_type(arg, depth + 1, known)?;
             if matches!(item, Ty::None) {
                 return Err("map of None values needs an explicit adapter".into());
             }
             Ok(Ty::Map(Box::new(item)))
         }
         ("Optional", [arg]) => {
-            let item = parse_type(arg, depth + 1)?;
+            let item = parse_type(arg, depth + 1, known)?;
             if matches!(item, Ty::None | Ty::Option(_)) {
                 return Err("ambiguous nested nullable annotation".into());
             }
             Ok(Ty::Option(Box::new(item)))
         }
-        ("Annotated", [arg, ..]) => parse_type(arg, depth + 1),
+        ("Annotated", [arg, ..]) => parse_type(arg, depth + 1, known),
         _ => Err(format!("unsupported Python generic annotation {src:?}")),
     }
 }
@@ -229,7 +242,7 @@ fn carrot_default(t: &Ty, value: &str) -> Option<String> {
     }
 }
 
-fn signature(text: &str) -> Result<Function, String> {
+fn signature(text: &str, known: &BTreeSet<String>) -> Result<Function, String> {
     let (text, coroutine) = text
         .strip_prefix("async def ")
         .map_or_else(|| (text.strip_prefix("def ").unwrap_or(text), false), |t| (t, true));
@@ -246,15 +259,15 @@ fn signature(text: &str) -> Result<Function, String> {
     let mut end = None;
     for (i, _) in remaining.match_indices("->") {
         let prefix = remaining[..i].trim_end();
-        if let Some(prefix) = prefix.strip_suffix(')') {
-            if separate(prefix, ',').is_ok() {
-                end = Some((prefix, remaining[i + 2..].trim()));
-                break;
-            }
+        if let Some(prefix) = prefix.strip_suffix(')')
+            && separate(prefix, ',').is_ok()
+        {
+            end = Some((prefix, remaining[i + 2..].trim()));
+            break;
         }
     }
     let (parameters, output) = end.ok_or("every generated function must declare its return type")?;
-    let output = parse_type(output, 0)?;
+    let output = parse_type(output, 0, known)?;
     let mut args = Vec::<Parameter>::new();
     let mut names = BTreeSet::new();
     for param in separate(parameters, ',')? {
@@ -278,7 +291,7 @@ fn signature(text: &str) -> Result<Function, String> {
             return Err(format!("unsupported Python parameter {p:?}"));
         }
         let annotation = separate(annotated, '=')?;
-        let t = parse_type(annotation.first().copied().unwrap_or(""), 0)?;
+        let t = parse_type(annotation.first().copied().unwrap_or(""), 0, known)?;
         let default = annotation.get(1).and_then(|v| carrot_default(&t, v));
         if matches!(t, Ty::None) || args.len() >= 32 {
             return Err("unsupported None parameter or more than 32 parameters".into());
@@ -326,23 +339,17 @@ fn docs(lines: &[&str]) -> Vec<String> {
     docs
 }
 
-fn definitions(text: &str) -> (BTreeMap<String, Option<Function>>, Vec<String>) {
+fn definitions(text: &str, known: &BTreeSet<String>) -> (BTreeMap<String, Option<Function>>, Vec<String>) {
     let lines = text.lines().collect::<Vec<_>>();
     let mut found = BTreeMap::new();
     let mut skipped = Vec::new();
     let mut multiline = None;
     let mut decl_modifier = false;
     for (i, line) in lines.iter().enumerate() {
-        if let Some(q) = multiline {
-            if line.contains(q) {
-                multiline = None;
-            }
-            continue;
-        }
-        if let Some(q) = ["\"\"\"", "'''"].into_iter().find(|q| line.trim_start().starts_with(q)) {
-            if !line.trim_start()[3..].contains(q) {
-                multiline = Some(q);
-            }
+        let began_in_literal = multiline.is_some();
+        update_multiline(line, &mut multiline);
+        if began_in_literal || multiline.is_some() {
+            decl_modifier = false;
             continue;
         }
         if line.starts_with('@') {
@@ -378,7 +385,7 @@ fn definitions(text: &str) -> (BTreeMap<String, Option<Function>>, Vec<String>) 
             }
             sig.push_str(piece);
             sig.push(' ');
-            result = signature(sig.trim_end());
+            result = signature(sig.trim_end(), known);
             end = j;
             if body_without_colon(sig.split_once('(').map_or("", |(_, p)| p)).is_ok() {
                 break;
@@ -398,6 +405,47 @@ fn definitions(text: &str) -> (BTreeMap<String, Option<Function>>, Vec<String>) 
         }
     }
     (found, skipped)
+}
+
+/// Track Python triple-quoted strings anywhere in a file, without evaluating them.
+fn update_multiline(line: &str, active: &mut Option<u8>) {
+    let line = line.as_bytes();
+    let mut i = 0;
+    let mut quote = None;
+    while i < line.len() {
+        let c = line[i];
+        if let Some(q) = *active {
+            if c == b'\\' {
+                i = i.saturating_add(2);
+            } else if line.get(i..i + 3) == Some(&[q, q, q]) {
+                *active = None;
+                i += 3;
+            } else {
+                i += 1;
+            }
+        } else if let Some(q) = quote {
+            if c == b'\\' {
+                i = i.saturating_add(2);
+            } else {
+                if c == q {
+                    quote = None;
+                }
+                i += 1;
+            }
+        } else if c == b'#' {
+            break;
+        } else if matches!(c, b'\'' | b'"') {
+            if line.get(i..i + 3) == Some(&[c, c, c]) {
+                *active = Some(c);
+                i += 3;
+            } else {
+                quote = Some(c);
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
 }
 
 fn strip_comment(s: &str) -> &str {
@@ -468,14 +516,32 @@ pub(super) fn generate(
     python: &str,
 ) -> Result<Generated, String> {
     let chosen = select(module, sampled)?;
-    let (defs, skipped) = chosen.map_or_else(|| (BTreeMap::new(), Vec::new()), |(_, source)| definitions(source));
+    let (records, mut skipped) =
+        chosen.map_or_else(|| (BTreeMap::new(), Vec::new()), |(_, source)| records::parse(source));
+    let known = records.keys().cloned().collect::<BTreeSet<_>>();
+    let (defs, function_notes) =
+        chosen.map_or_else(|| (BTreeMap::new(), Vec::new()), |(_, source)| definitions(source, &known));
+    skipped.extend(function_notes);
+    if chosen.is_none() {
+        skipped.push(
+            "no statically usable PEP 561 declarations for this Python module; use call with an explicit schema".into(),
+        );
+    }
     let origin = chosen.map(|(file, _)| file.to_owned());
-    let origins = origin.as_ref().map_or_else(Vec::new, |file| {
+    let mut origins = origin.as_ref().map_or_else(Vec::new, |file| {
         defs.values()
             .filter_map(Option::as_ref)
             .map(|f| Origin { item: f.name.clone(), path: site.join(file), line: f.line, column: f.column })
             .collect()
     });
+    if let Some(file) = &origin {
+        origins.extend(records.values().map(|record| Origin {
+            item: record.name.clone(),
+            path: site.join(file),
+            line: record.line,
+            column: 7,
+        }));
+    }
     let site = carrot_query::package::source_path_text(site);
     let adapter = carrot_query::package::source_path_text(adapter);
     let locations = [interpreter, &adapter, &site, python];
@@ -516,6 +582,22 @@ pub(super) fn generate(
         }\n");
     let mut py = include_str!("adapter.py").to_owned();
     let _ = writeln!(py, "\n_module_name = {}", literal(module));
+    py.push_str("_records = {\n");
+    for record in records.values() {
+        let _ = writeln!(
+            ct,
+            "\n/// Value type projected from the Python declaration. Object identity is not retained.\nstruct {}: Serialize, Deserialize {{",
+            record.name
+        );
+        let _ = writeln!(py, "    {}: ({}, (", literal(&record.name), literal(record.kind.wire()));
+        for (field, ty) in &record.fields {
+            let _ = writeln!(ct, "    {field}: {},", ty.ct());
+            let _ = writeln!(py, "        ({}, {}),", literal(field), ty.py());
+        }
+        ct.push_str("}\n");
+        py.push_str("    )),\n");
+    }
+    py.push_str("}\n");
     for (i, f) in defs.values().filter_map(Option::as_ref).enumerate() {
         let ident = format!("CarrotWheelArgs{i}");
         let mut fields = Vec::new();
@@ -587,6 +669,7 @@ mod tests {
     fn exact_typed_signature_and_nested_optional() {
         let f = signature(
             "def greet(name: str, /, *, age: typing.Optional[int], data: list[dict[str, bytes]]) -> str: ...",
+            &BTreeSet::new(),
         )
         .unwrap();
         assert_eq!(f.name, "greet");
@@ -599,6 +682,7 @@ mod tests {
     fn definitions_ignore_overloads_and_capture_documentation() {
         let (f, skips) = definitions(
             "def main(\n    name: str,  # documented\n) -> None:\n    \"\"\"Does a thing.\n    More help.\n    \"\"\"\n    def nested() -> str: ...\n@overload\ndef other(x: str) -> str: ...\ndef other(x: int) -> int: ...\ndef bad(x: Any) -> Any: ...",
+            &BTreeSet::new(),
         );
         assert_eq!(f["main"].as_ref().unwrap().docs, ["Does a thing.", "More help."]);
         assert!(!f.contains_key("nested"));

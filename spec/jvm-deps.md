@@ -60,8 +60,9 @@ Java adapter JAR with processor discovery disabled. Real library code runs
 only when a caller invokes a bound operation. Calls use `kotlin.Module` and
 the existing one-request-per-process transport, with private request and
 response files, at most 1 MiB per file, and a ten-second child deadline. Calls
-return `Result<T>`; an uncaught library exception is a remote nonzero exit,
-not a serialized Java exception object. This execution is not a sandbox.
+return `Result<T>`. Java checked and runtime exceptions are represented by
+`JvmCallError.Exception` with the JVM exception class and a bounded message.
+Unexpected process or JVM failures retain the transport error. This execution is not a sandbox.
 Only use JVM libraries and toolchains you trust. Warm calls still include a
 JVM startup; for interactive callbacks or high request rates, keep the HTTP
 server or other stateful runtime as the host and use generated Carrot exports.

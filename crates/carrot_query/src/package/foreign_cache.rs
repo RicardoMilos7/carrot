@@ -117,7 +117,7 @@ pub fn load(dir: &Path, manifest: &Manifest, target: &str) -> Snapshot {
             manifest: manifest_path.clone(),
             line: dependency.line,
             alias: dependency.alias.clone(),
-            code: "E0316",
+            code: carrot_diag::Code::FOREIGN_DEPENDENCY.0,
             message: format!(
                 "Foreign {} dependency `{}` does not support target `{target}`.",
                 dependency.kind.name(),
@@ -193,15 +193,28 @@ pub fn load(dir: &Path, manifest: &Manifest, target: &str) -> Snapshot {
     }
     let mut budget = SOURCE_BUDGET;
     for alias in requested.keys().copied() {
-        let binding =
-            entries.get(alias).and_then(|entry| read_binding(dir, &cache_dir, alias, entry, budget.min(FILE_LIMIT)));
-        match binding {
-            Some(binding) => {
-                budget -= binding.source.len();
-                snapshot.bindings.push(binding);
-            }
-            None => snapshot.issues.push(report(alias, "no verified binding module")),
+        let Some(entry) = entries.get(alias) else {
+            snapshot.issues.push(report(alias, "no verified binding module"));
+            continue;
+        };
+        let Some(binding) = read_binding(dir, &cache_dir, alias, entry, budget.min(FILE_LIMIT)) else {
+            snapshot.issues.push(report(alias, "no verified binding module"));
+            continue;
+        };
+        // A provider can publish a verified stub before a trusted native build emits its declarations.
+        if let Some(note) =
+            entry.get("note").as_str().filter(|s| !s.is_empty() && s.len() <= 4096 && !s.chars().any(char::is_control))
+        {
+            snapshot.issues.push(Issue {
+                manifest: manifest_path.clone(),
+                alias: alias.to_string(),
+                line: requested[alias],
+                code: "foreign-deferred",
+                message: note.to_owned(),
+            });
         }
+        budget -= binding.source.len();
+        snapshot.bindings.push(binding);
     }
     snapshot
 }

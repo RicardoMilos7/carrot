@@ -98,9 +98,31 @@ final class CarrotMavenAdapter {
         parser.space();
         if (parser.at != text.length() || !(value instanceof Map<?, ?> arguments))
             throw new IllegalArgumentException("expected one argument object");
-        Object response = dispatch(args[0], arguments);
         StringBuilder json = new StringBuilder();
-        write(response, json);
+        Object response = null;
+        Exception failure = null;
+        try {
+            response = dispatch(args[0], arguments);
+        } catch (Exception exception) {
+            failure = exception;
+        }
+        if (failure == null) {
+            json.append("{\"success\":{\"value\":");
+            write(response, json);
+            json.append("},\"failure\":null}");
+        } else {
+            json.append("{\"success\":null,\"failure\":{\"type_name\":");
+            write(failure.getClass().getName(), json);
+            json.append(",\"description\":");
+            String message = failure.getMessage();
+            if (message == null) message = "";
+            if (message.length() > 512) {
+                int end = Character.isHighSurrogate(message.charAt(511)) ? 511 : 512;
+                message = message.substring(0, end);
+            }
+            write(message, json);
+            json.append("}}");
+        }
         byte[] bytes = json.toString().getBytes(StandardCharsets.UTF_8);
         if (bytes.length > LIMIT) throw new IOException("response exceeds 1 MiB");
         Files.write(Path.of(args[2]), bytes, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);

@@ -36,6 +36,13 @@ fn main(): Result<()> {
     let err = fixture.wrong().unwrap_err().downcast<PythonError>().unwrap()
     assert_eq(err, PythonError.Raised)
     assert_eq(fixture.async_identity(-600)?, -600)
+    let point = fixture.Point { x: 41, y: -2 }
+    let shifted = fixture.move_point(point)?
+    assert_eq(shifted.x, 42)
+    assert_eq(shifted.y, -2)
+    let named = fixture.name_point(fixture.Names { labels: List<String>.from(["sakura 🌸".to_string()]) }, shifted)?
+    assert_eq(named.label, "sakura 🌸".to_string())
+    assert_eq(named.position.x, 42)
     fixture.nothing()?
     println("typed Python wheel fixture passed")
     Result.Ok(())
@@ -89,12 +96,13 @@ def run(carrot, project, operation, env, *args, failure=None):
     return completed.stdout
 
 
-def project_init(project, python, version="1.0", package="carrot-fixture"):
+def project_init(project, python, version="1.0", package="carrot-fixture", stub=None):
     project.mkdir()
     (project / "src").mkdir()
     (project / "src/main.ct").write_text(MAIN, encoding="utf-8")
+    options = '' if stub is None else f', stubs = "{stub}", exclusions = ["dist-to-exclude"]'
     text = PACKAGE + (f'\n[foreign.pypi]\nfixture = {{ package = "{package}", module = "carrot_fixture", '
-                      f'version = "{version}", python = "{python}", index = "./mirror" }}\n')
+                      f'version = "{version}", python = "{python}", index = "./mirror"{options} }}\n')
     (project / "carrot.toml").write_text(text, encoding="utf-8")
 
 
@@ -102,7 +110,7 @@ def verify(carrot, root):
     cp = ".".join(map(str, sys.version_info[:3]))
     assert sys.implementation.name == "cpython" and sys.version_info >= (3, 9)
     project = root / "valid"
-    project_init(project, cp)
+    project_init(project, cp, stub="types-carrot-fixture==2.0")
     mirror = project / "mirror"
     mirror.mkdir()
     marker = root / "executed.txt"
@@ -113,6 +121,8 @@ def verify(carrot, root):
     same = f"""from __future__ import annotations
 from pathlib import Path
 from carrot_helper import PREFIX
+from dataclasses import dataclass
+from typing import NamedTuple, TypedDict
 
 Path({str(marker)!r}).write_text("runtime only", encoding="utf-8")
 
@@ -137,26 +147,52 @@ async def async_identity(value: int) -> int:
 
 def nothing() -> None:
     return None
+
+@dataclass(frozen=True)
+class Point:
+    x: int
+    y: int
+
+class Names(TypedDict):
+    labels: list[str]
+
+class LabeledPoint(NamedTuple):
+    label: str
+    position: Point
+
+def move_point(point: Point) -> Point:
+    return Point(point.x + 1, point.y)
+
+def name_point(names: Names, point: Point) -> LabeledPoint:
+    return LabeledPoint(names["labels"][0], point)
 """
     digest = make_wheel(mirror, "carrot-fixture", "1.0", {
         "carrot_fixture/__init__.py": same,
         "carrot_fixture/py.typed": "",
         "unexpected.pth": f"import pathlib; pathlib.Path({str(pth_marker)!r}).touch()\n",
-    }, requires=("carrot-helper>=1.1,<2", "never-an-index; python_version < '3.0'"))
+    }, requires=("carrot-helper>=1.1,<2", "never-an-index; python_version < '3.0'", "dist-to-exclude>=9"))
+    make_wheel(mirror, "types-carrot-fixture", "2.0", {
+        "carrot_fixture-stubs/__init__.pyi": same,
+    })
     lock = project / "carrot.foreign.lock"
     run(carrot, project, "fetch", env, "--locked", "--offline", failure="not pinned")
     assert not lock.exists()
     run(carrot, project, "fetch", env, "--offline")
     pinned = lock.read_bytes()
     assert all(term in pinned for term in (b"1.1", digest.encode()))
-    assert b"never-an-index" not in pinned and not marker.exists() and not pth_marker.exists()
+    assert all(term not in pinned for term in (b"never-an-index", b"dist-to-exclude"))
+    assert b"types-carrot-fixture" in pinned and not marker.exists() and not pth_marker.exists()
+    mismatch = subprocess.run([sys.executable, "-I", "-B", "-S", REPO / "packages/python/src/worker.py",
+                               "json", "does-not-exist.py", "nothing", "no-input", "no-output", "", "3.999.999"],
+                              timeout=10)
+    assert mismatch.returncode == 27 and not marker.exists()
     shutil.rmtree(mirror)
     run(carrot, project, "check", env, "--offline", "--locked")
     assert not marker.exists() and not pth_marker.exists()
     assert lock.read_bytes() == pinned
     entries = json.loads(next((project / "target").glob("carrot/foreign/v1/*/index.json")).read_text())
     origins = entries["modules"][0]["origins"]
-    assert any(o["item"] == "exact" and o["line"] == 7 and o["column"] == 5 for o in origins), origins
+    assert any(o["item"] == "exact" and o["line"] == 9 and o["column"] == 5 and o["file"].endswith("carrot_fixture-stubs/__init__.pyi") for o in origins), origins
     assert "typed Python wheel fixture passed" in run(carrot, project, "run", env, "--offline", "--locked")
     assert marker.read_text(encoding="utf-8") == "runtime only" and not pth_marker.exists()
 

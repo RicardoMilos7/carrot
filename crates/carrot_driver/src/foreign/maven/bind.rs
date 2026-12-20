@@ -603,7 +603,15 @@ pub(super) fn generate(
         writeln!(source, "//! {note}").unwrap();
     }
     if !members.is_empty() {
-        source.push_str("use std.time.Duration\n\nuse kotlin.Module\n\n");
+        source.push_str(
+            "use std.time.Duration\n\nuse kotlin.Module\n\n\
+             /// A checked or runtime exception thrown by the JVM call.\n\
+             error enum JvmCallError {\n\
+                 Exception { type_name: String, description: String } \"{type_name}: {description}\",\n\
+                 InvalidReply \"JVM reply did not contain exactly one outcome\",\n\
+             }\n\n\
+             priv struct JvmFault : Deserialize { type_name: String, description: String }\n\n",
+        );
     }
     let mut dispatch = Vec::new();
     let mut published = BTreeSet::new();
@@ -688,6 +696,13 @@ pub(super) fn generate(
         } else {
             writeln!(source, "priv struct {packet} : Serialize {{ {} }}\n", args.join(", ")).unwrap();
         }
+        let reply_value = if matches!(member.result, Ty::Unit) { "bool" } else { result.as_str() };
+        writeln!(source, "priv struct JvmValue{i} : Deserialize {{ value: {reply_value} }}").unwrap();
+        writeln!(
+            source,
+            "priv struct JvmReply{i} : Deserialize {{ success: Option<JvmValue{i}>, failure: Option<JvmFault> }}\n"
+        )
+        .unwrap();
         writeln!(source, "/// JVM API: `{}` ({}).", member.signature, member.class).unwrap();
         writeln!(source, "fn {name}({}): Result<{result}> {{", parameters.join(", ")).unwrap();
         writeln!(
@@ -703,19 +718,26 @@ pub(super) fn generate(
             if names.is_empty() { "noop: false".to_string() } else { names.join(", ") }
         )
         .unwrap();
+        writeln!(
+            source,
+            "    let reply = module.invoke_with_timeout<{packet}, JvmReply{i}>(\"op_{i}\", &request, Duration.from_secs(10))?"
+        ).unwrap();
+        source.push_str(
+            "    if let Option.Some(failure) = reply.failure {\n\
+                 if reply.success.is_some() { return Result.Err(JvmCallError.InvalidReply) }\n\
+                 return Result.Err(JvmCallError.Exception { type_name: failure.type_name, description: failure.description })\n\
+             }\n",
+        );
         if matches!(member.result, Ty::Unit) {
-            writeln!(
-                source,
-                "    let _ = module.invoke_with_timeout<{packet}, bool>(\"op_{i}\", &request, Duration.from_secs(10))?\n    Result.Ok(())\n}}\n",
-            )
-            .unwrap();
+            source.push_str(
+                "    if let Option.Some(success) = reply.success {\n\
+                     if success.value { return Result.Ok(()) }\n\
+                 }\n",
+            );
         } else {
-            writeln!(
-                source,
-                "    module.invoke_with_timeout<{packet}, {result}>(\"op_{i}\", &request, Duration.from_secs(10))\n}}\n",
-            )
-            .unwrap();
+            source.push_str("    if let Option.Some(success) = reply.success { return Result.Ok(success.value) }\n");
         }
+        source.push_str("    Result.Err(JvmCallError.InvalidReply)\n}\n\n");
         let expression = if member.field {
             format!("{}.{}", member.class, member.name)
         } else {

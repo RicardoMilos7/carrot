@@ -157,7 +157,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
         .map(|file| checked_file(file, cx.cache).map(|p| carrot_query::package::source_path_text(&p)))
         .transpose()?;
     let browser = response.get("browser").as_str().map(|file| checked_file(file, cx.cache)).transpose()?;
-    let origins = json_array(&response, "origins", 2048)?
+    let origins = json_array(&response, "origins", 8192)?
         .iter()
         .map(|record| {
             let item = json_text(record, "item")?.to_owned();

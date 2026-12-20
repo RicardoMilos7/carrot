@@ -39,9 +39,11 @@ cache with the application, or prepare and build it in its deployment directory.
 The generated API covers public function declarations in selected `.pyi` stubs
 or inline `py.typed` modules: booleans, signed 64-bit integers, finite floats,
 strings, bytes, lists, string-keyed maps, nullable values, unit and async functions.
-Trailing numeric/boolean and simple nullable defaults are projected when the
-declaration supplies a known literal. Unsupported declarations are noted in the
-generated source, not guessed. For a JSON-compatible public function typed as
+Simple dataclass, required-field TypedDict and NamedTuple values map to Carrot
+records with typed fields. Constructors are used only during an explicit runtime
+call; only values cross the bridge. Trailing numeric/boolean and simple nullable
+defaults are projected when the declaration supplies a known literal. Unsupported
+declarations are noted in the generated source, not guessed. For a JSON-compatible public function typed as
 `Any` or absent from the stubs, use the generated `alias.call<Args, ResultType>`
 with explicitly declared Carrot types. Callbacks, class instances, generators,
 overloads, and persistent Python object state do not cross this process bridge.
@@ -52,8 +54,14 @@ preference order, followed by `py3-none-any`. A compiler cannot infer the target
 deployed C library or macOS version. The initial resolver accepts stable numeric
 releases and evaluates version ranges, extras, and supported target markers.
 It rejects source distributions, package build scripts, direct URL dependencies,
-and metadata it cannot safely interpret. The lock checks identity and integrity,
-not package safety: Python imports and calls still execute trusted code at runtime.
+and metadata it cannot safely interpret. If a separate stub distribution ships
+your package's PEP 561 declarations, name it explicitly with
+`stubs = "types-project==1.2.3"`; its wheel and dependency graph are verified
+and pinned like the runtime distribution. `extras = ["name"]` selects optional
+dependencies. `exclusions = ["dependency-name"]` removes explicitly named
+transitive requirements; only do this if your code does not need those imports.
+The lock checks identity and integrity, not package safety: Python imports and
+calls still execute trusted code at runtime.
 
 The [FastAPI social-feed example](../../examples/foreign-social/fastapi/) calls
 FastAPI from Carrot, then uses a generated Python client to call Carrot from an

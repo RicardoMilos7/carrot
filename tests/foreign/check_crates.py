@@ -125,8 +125,13 @@ def smoke(carrot, root, toolchain):
     assert marker.read_text(encoding="utf-8") == "compiled"
     snapshot = next((source / "target/carrot/foreign/v1").glob("*/index.json"))
     index_data = json.loads(snapshot.read_text(encoding="utf-8"))
-    binding = snapshot.parent / index_data["modules"][0]["file"]
+    module = index_data["modules"][0]
+    binding = snapshot.parent / module["file"]
     assert "/// The example answer, provided by the optional engine." in binding.read_text(encoding="utf-8")
+    upstream = next(o for o in module["origins"] if o["item"] == "example_math_answer")
+    upstream_file = snapshot.parent / upstream["file"]
+    assert upstream["line"] == 2 and upstream["column"] == 1
+    assert hashlib.sha256(upstream_file.read_bytes()).hexdigest() == upstream["sha256"]
     output = subprocess.check_output([target], cwd=source, text=True, timeout=10)
     assert output.strip() == "42", output
     run(carrot, source, "check", ".", "--offline", "--locked", env=env)

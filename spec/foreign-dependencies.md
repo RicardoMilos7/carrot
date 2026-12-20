@@ -37,7 +37,7 @@ derived from the distribution name, is passed to `use`. Legacy path-only `[rust.
 | Registry | Eligibility | Additional options |
 |---|---|---|
 | npm | Native Node.js or Bun; browser WebAssembly | `registry`, `types`, `export` |
-| PyPI | Native CPython | Required exact `python` version; optional `index`, `module`, `interpreter`, `extras`, `wheel_tags` |
+| PyPI | Native CPython | Required exact `python` version; optional `index`, `module`, `interpreter`, `extras`, `exclusions`, `stubs`, `wheel_tags` |
 | crates.io | Native Rust shims; same target as installed host toolchain | `registry`, `features`, `default-features`; exact `[rust] toolchain` |
 | Maven | Native JVM | `repository`, `classifier`, `variant`, `exclusions`, `classes`, `jdk` |
 

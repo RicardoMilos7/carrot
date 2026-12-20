@@ -224,3 +224,29 @@ fn changing_target_uses_only_that_targets_modules() {
     assert!(doc(&client.call("textDocument/hover", position)).contains("native target"));
     assert_eq!(client.shutdown(), 0);
 }
+
+#[test]
+fn rust_placeholder_explains_a_trusted_build_instead_of_repeating_fetch() {
+    let project = Project::new("crates");
+    let host = Target::host();
+    let index = project.publish(host.triple(), "// Generated declarations require a trusted native build.\n");
+    let mut snapshot = Json::parse(&fs::read_to_string(&index).unwrap()).unwrap();
+    let mut modules = snapshot.get("modules").as_array().to_vec();
+    modules[0].set("note", "This Rust crate is pinned. Run a trusted native `carrot build` to generate bindings.");
+    snapshot.set("modules", Json::Arr(modules));
+    fs::write(&index, snapshot.to_text()).unwrap();
+
+    let mut client = Client::new(&[project.root()]);
+    project.open(&mut client);
+    let diagnostics = client.diagnostics(&project.manifest(), |_| true);
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].get("code").as_str(), Some("foreign-deferred"));
+    assert_eq!(line_char(diagnostics[0].at(&["range", "start"])).0, 5);
+    let message = diagnostics[0].get("message").as_str().unwrap();
+    assert!(message.contains("carrot build") && !message.contains("carrot fetch"), "{message}");
+
+    project.publish(host.triple(), BINDING);
+    watched(&mut client, &index);
+    assert!(client.diagnostics(&project.manifest(), |p| p.get("diagnostics").as_array().is_empty()).is_empty());
+    assert_eq!(client.shutdown(), 0);
+}

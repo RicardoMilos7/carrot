@@ -237,6 +237,7 @@ struct Solver {
     restrict: bool,
     listings: BTreeMap<String, Vec<Candidate>>,
     metadata: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    exclusions: BTreeSet<String>,
     steps: usize,
     transferred: usize,
     last_error: String,
@@ -371,7 +372,7 @@ impl Solver {
                 }
             }
             let Some((name, c, extras)) = expand else { break };
-            let deps = match self.dependencies(&name, &c, &extras) {
+            let mut deps = match self.dependencies(&name, &c, &extras) {
                 Ok(ds) => ds,
                 Err(e) if e.contains(" does not provide extra ") || e.contains(" requires Python ") => {
                     self.last_error = e;
@@ -379,6 +380,7 @@ impl Solver {
                 }
                 Err(e) => return Err(e),
             };
+            deps.retain(|d| !self.exclusions.contains(&d.name));
             let edges = state.edges.entry(name.clone()).or_default();
             edges.extend(deps.iter().map(|r| r.name.clone()));
             state.expanded.insert(name, extras);
@@ -410,8 +412,8 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
     for (key, value) in &dep.options {
         if !matches!(
             (key.as_str(), value),
-            ("python" | "module" | "index" | "interpreter", OptionValue::Text(_))
-                | ("extras" | "wheel_tags", OptionValue::List(_))
+            ("python" | "module" | "index" | "interpreter" | "stubs", OptionValue::Text(_))
+                | ("extras" | "wheel_tags" | "exclusions", OptionValue::List(_))
         ) {
             return Err(format!("unknown or mistyped PyPI option {key:?}"));
         }
@@ -420,6 +422,19 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
     let target = Target::new(cx.target, python, dep.list("wheel_tags"))?;
     let index = Index::new(dep.text("index").unwrap_or("https://pypi.org/simple"), cx.project)?;
     let name = spec::normalize(&dep.package)?;
+    let stub = dep.text("stubs").map(|v| spec::requirement(v, &target, &BTreeSet::new())).transpose()?.flatten();
+    if let Some(raw) = dep.text("stubs")
+        && (raw.contains(';')
+            || stub.as_ref().is_none_or(|r| r.name == name || r.needs.is_empty() || !r.extras.is_empty()))
+    {
+        return Err(
+            "stubs must name a distinct PEP 561 distribution and version requirement, without extras or markers".into(),
+        );
+    }
+    let exclusions = dep.list("exclusions").iter().map(|s| spec::normalize(s)).collect::<Result<BTreeSet<_>, _>>()?;
+    if exclusions.contains(&name) || stub.as_ref().is_some_and(|s| exclusions.contains(&s.name)) {
+        return Err("cannot exclude the declared Python distribution or its stubs".into());
+    }
     let module = dep.text("module").map(str::to_owned).unwrap_or_else(|| name.replace('-', "_"));
     binding::check_module(&module)?;
     let interpreter = dep.text("interpreter").unwrap_or("");
@@ -455,6 +470,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
         pins,
         listings: BTreeMap::new(),
         metadata: BTreeMap::new(),
+        exclusions,
         steps: 0,
         transferred: 0,
         last_error: String::new(),
@@ -465,7 +481,10 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
         needs: Constraint::parse_all(&dep.version)?,
         extras: dep.list("extras").iter().map(|e| spec::normalize(e)).collect::<Result<_, _>>()?,
     })?;
-    let state = solver.solve(state)?.ok_or(solver.last_error.clone())?;
+    if let Some(stub) = stub.as_ref() {
+        state.require(stub.clone())?;
+    }
+    let state = solver.solve(state)?.ok_or_else(|| solver.last_error.clone())?;
     if solver.restrict && solver.pins.len() != state.selected.len() {
         return Err("pinned PyPI graph contains an unrelated artifact or changed requirements".into());
     }
@@ -502,7 +521,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
             let relative = Path::new(f);
             let dir = cache_dir(&site, relative.parent().unwrap())?;
             atomic_write(&dir.join(relative.file_name().unwrap()), data)?;
-            if id == &name && binding::sample_path(&module, f) {
+            if (id == &name || stub.as_ref().is_some_and(|s| id == &s.name)) && binding::sample_path(&module, f) {
                 sample_bytes = sample_bytes.saturating_add(data.len());
                 if data.len() > 2 * 1024 * 1024 || sample_bytes > 16 * 1024 * 1024 {
                     return Err(format!("Python binding declaration exceeds 2 MiB: {f}"));
@@ -549,12 +568,13 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
         .with("python", python)
         .with("module", module);
     atomic_write(&cx.cache.join("python-site.json"), site_index.to_text().as_bytes())?;
+    let inputs = std::iter::once(adapter).chain(artifacts.iter().map(|a| solver.cache.join(&a.sha256))).collect();
     Ok(Prepared {
         source: generated.source,
         artifacts,
         origin: generated.origin,
         origins: generated.origins,
-        inputs: vec![adapter],
+        inputs,
         ..Prepared::default()
     })
 }
