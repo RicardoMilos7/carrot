@@ -2,6 +2,7 @@
 
 use crate::cursor::{D, Fmt, R};
 use crate::doc::{Doc, concat, group, space};
+use crate::exprs::Ex;
 use crate::layout::{Delimited, Elem, Member};
 use crate::trivia::Comment;
 use crate::uses::UseEntry;
@@ -913,7 +914,7 @@ impl Fmt<'_> {
     fn annotation_entry(&mut self) -> R<D> {
         let mut parts = vec![self.ident()?];
         if self.at(&TokenKind::LParen) {
-            parts.push(self.call_args()?);
+            parts.push(self.args_list(Self::annotation_value)?);
         }
         Ok(concat(parts))
     }
@@ -943,10 +944,10 @@ impl Fmt<'_> {
             self.depth += 1;
             let (members, close) = self.brace_entries(|f| {
                 let lead = f.start_of_line();
-                let mut parts = vec![lead, f.ident()?, f.take(&TokenKind::Colon)?, space(), f.ty()?];
+                let mut parts = vec![lead, f.ident()?, f.take(&TokenKind::Colon)?, space(), f.annotation_field_ty()?];
                 if f.at(&TokenKind::Eq) {
                     let eq = f.tok_doc();
-                    let default = f.expr()?;
+                    let default = f.annotation_value()?;
                     parts.push(space());
                     parts.push(eq);
                     parts.push(f.after_operator(default));
@@ -957,6 +958,21 @@ impl Fmt<'_> {
             parts.push(self.members_doc(open, members, close, ","));
         }
         Ok(concat(parts))
+    }
+
+    /// The type of an annotation's field: a type, or the declarations it takes (`struct impl App<message> | Other`,
+    /// `fn(i32): str`), on its own or in `Option<...>` (`spec/reflection.md`, RFL20).
+    fn annotation_field_ty(&mut self) -> R<D> {
+        let saved = std::mem::replace(&mut self.decl_types, true);
+        let ty = self.ty();
+        self.decl_types = saved;
+        ty
+    }
+
+    /// The value of an annotation's argument or field default: an expression, or a path with type arguments that
+    /// names a declaration.
+    pub(crate) fn annotation_value(&mut self) -> R<Ex> {
+        if lookahead::decl_ref_ahead(&self.raw, self.pos) { Ok(Ex::plain(self.type_path()?)) } else { self.expr() }
     }
 
     fn annotation_clause_name(&mut self) -> R<D> {

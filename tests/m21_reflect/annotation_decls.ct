@@ -1,0 +1,217 @@
+//@ run
+//> Msg Counter
+//> before
+//> initial_count runs
+//> 42 the counter
+//> Plain 42
+//> no owner
+//> no handler
+//> Grid 21
+//> owner Counter
+//> 7 handled
+//> Plain 42
+//> owner Msg
+//> 7 handled
+//> Pair<i32, bool> annotation_decls.Pair<i32, bool>
+//> i32 0
+//> String
+//> Msg
+//> Pair<i32, i32>
+
+// Annotation fields that take a type or a function (spec/reflection.md, RFL20-RFL22).
+
+use std.reflect.TypeKind
+
+interface App<M> {
+    fn update(&mut self, message: M)
+    fn total(self): i32
+}
+
+interface Named {
+    fn title(): String
+}
+
+interface Tagged {
+    fn tag(self): i32
+}
+
+annotation Component on struct {
+    message: type impl Clone + Debug
+    model: struct impl App<message> + Build
+    init: fn(): i32
+}
+
+enum Msg: Clone, Debug {
+    Add(i32)
+    Reset
+}
+
+struct Counter {
+    count: i32
+}
+
+Counter: App<Msg> {
+    fn update(&mut self, message: Msg) {
+        match message {
+            .Add(n) => self.count += n
+            .Reset => self.count = 0
+        }
+    }
+
+    fn total(self): i32 {
+        self.count
+    }
+}
+
+Counter: Named {
+    fn title(): String {
+        "the counter".to_string()
+    }
+}
+
+Msg: Tagged {
+    fn tag(self): i32 {
+        match self {
+            .Add(n) => n
+            .Reset => -1
+        }
+    }
+}
+
+fn initial_count(): i32 {
+    println("initial_count runs")
+    41
+}
+
+#[Component(message: Msg, model: Counter, init: initial_count)]
+struct Home {}
+
+// Defaults, `Option`, and alternatives.
+annotation Screen {
+    layout: enum = Plain
+    handler: Option<fn(i32, str): String> = Option.None
+    owner: Option<type impl Named | Tagged> = Option.None
+    make: fn(i32): i32 = double
+}
+
+enum Plain {
+    Row
+    Column
+}
+
+enum Grid {
+    Two
+}
+
+fn double(n: i32): i32 {
+    n * 2
+}
+
+fn twice<T: Clone>(value: T): T {
+    value.clone()
+}
+
+fn describe(n: i32, what: str): String {
+    "{n} {what}"
+}
+
+struct Pair<A, B> {
+    a: A
+    b: B
+}
+
+type Shorthand = Counter
+
+#[Screen]
+struct First {}
+
+#[Screen(layout: Grid, handler: describe, owner: Shorthand, make: twice<i32>)]
+struct Second {}
+
+#[Screen(owner: Option.Some(Msg), handler: .Some(describe))]
+struct Third {}
+
+annotation Holds {
+    ty: type
+}
+
+#[Holds(Pair<i32, bool>)]
+struct Generic {}
+
+#[Holds(i32)]
+struct Builtin {
+    #[Holds(String)]
+    text: i32
+}
+
+#[Holds(Msg)]
+fn marked() {}
+
+#[Holds(Pair<i32, i32>)]
+fn marked_generic<T>(value: T): T {
+    value
+}
+
+// The types of a known annotation are usable as types, also through a type parameter.
+fn run_component<C>(): i32 {
+    let c = C.get<Component>().unwrap()
+    let mut model = build<c.model.Type>((c.init)())
+    model.total()
+}
+
+interface Build {
+    fn build(count: i32): Self
+}
+
+Counter: Build {
+    fn build(count: i32): Counter {
+        Counter { count: count }
+    }
+}
+
+fn build<T: Build>(count: i32): T {
+    T.build(count)
+}
+
+fn show_screen<S>() {
+    let s = S.get<Screen>().unwrap()
+    println("{s.layout.name} {(s.make)(21)}")
+    if s.owner.is_some() {
+        println("owner {s.owner.unwrap().name}")
+    } else {
+        println("no owner")
+    }
+    match s.handler {
+        .Some(handler) => println(handler(7, "handled"))
+        .None => println("no handler")
+    }
+}
+
+fn main() {
+    let home = Home.get<Component>().unwrap()
+    println("{home.message.name} {home.model.name}")
+    assert(home.model.kind == TypeKind.Struct)
+    assert(home.message.kind == TypeKind.Enum)
+    // Reading the reference runs nothing; calling it does.
+    println("before")
+    let start = (home.init)()
+    let mut counter: home.model.Type = Counter { count: start }
+    counter.update(home.message.Type.Add(1))
+    println("{counter.total()} {home.model.Type.title()}")
+
+    show_screen<First>()
+    show_screen<Second>()
+    show_screen<Third>()
+
+    let g = Generic.get<Holds>().unwrap()
+    println("{g.ty.name} {g.ty.path}")
+    let b = Builtin.get<Holds>().unwrap()
+    println("{b.ty.name} {b.ty.decl}")
+    for field in Builtin.fields {
+        println(field.get<Holds>().unwrap().ty.name)
+    }
+    assert(marked.has<Holds>())
+    assert(!marked.has<Screen>())
+    println(marked.get<Holds>().unwrap().ty.name)
+    println(marked_generic.get<Holds>().unwrap().ty.name)
+}

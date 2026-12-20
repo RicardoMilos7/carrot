@@ -108,6 +108,12 @@ pub fn walk_type<V: Visit + ?Sized>(v: &mut V, t: &Type) {
                 v.ty(iface);
             }
         }
+        TypeKind::Decl(d) => {
+            if let DeclKind::Fn { params, ret } = &d.kind {
+                params.iter().chain(ret).for_each(|t| v.ty(t));
+            }
+            d.bounds.iter().flatten().for_each(|b| v.ty(b));
+        }
         TypeKind::SelfType | TypeKind::Unit | TypeKind::Never | TypeKind::Infer => {}
     }
 }

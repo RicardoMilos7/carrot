@@ -70,6 +70,33 @@ struct ParamInfo : Clone, Eq, Debug {
     index: usize,
 }
 
+/// A type an annotation names, as a `type`, `struct`, or `enum` field of the annotation holds it
+/// (`spec/reflection.md`, RFL20, RFL22). `name` and `path` are what `Type.name` and `Type.path` give, `kind` is the kind
+/// of type, and `decl` identifies its declaration: it is the same however the type was imported or aliased, and 0 for
+/// a built-in type, which has no declaration.
+///
+/// ```
+/// annotation Model on struct {
+///     message: enum
+/// }
+/// enum Msg {
+///     Increment
+/// }
+/// #[Model(message: Msg)]
+/// struct Counter {
+///     value: i32
+/// }
+/// let model = Counter.get<Model>().unwrap()
+/// assert_eq(model.message.name, String.from("Msg"))
+/// assert(model.message.kind == TypeKind.Enum)
+/// ```
+struct TypeRef : Clone, Eq, Debug {
+    name: String,
+    path: String,
+    kind: TypeKind,
+    decl: u64,
+}
+
 /// What kind of type a type is, as `Type.kind` reports it (`spec/reflection.md`, RFL2). `Other` is every built-in
 /// type the other variants do not name (`any`, `Heap`, `CPtr`, and the never type).
 ///

@@ -1,17 +1,36 @@
 //! Annotations in a body (`spec/reflection.md`, RFL17-RFL18): the value of a written annotation, which is the
 //! initializer of its hidden constant, and `has<A>()` and `get<A>()` on a field, a variant, or a type.
 
+use super::annotation_decls::FieldRef;
 use super::reflect::{Detail, ReflectItem};
 use super::{FnCx, PathTy, error_expr, mk};
+use crate::annotations::{AnnotationUse, DeclFieldKind};
+use crate::globals::Global;
 use carrot_diag::{Code, Span};
 use carrot_syntax::ast;
 use carrot_tir::{self as tir, IntTy, Ty};
 
+/// A declaration annotations are found by.
+#[derive(Clone, Copy)]
+enum DeclId {
+    /// A type, a field, or a variant, by its identity.
+    Key(u64),
+    /// A function, by the span of its name.
+    Func(Span),
+}
+
+/// What carries the annotation a `let` binds: a declaration, with the hidden constant of its annotation, or a type
+/// parameter of a symbolic check, by its name.
+pub(super) enum Carrier {
+    Declaration(tir::ConstId),
+    Param(String),
+}
+
 /// What `has<A>()` or `get<A>()` asks about.
 enum Subject {
-    /// A declaration the checker knows: a reflection loop variable or a type path. `None` for a type that carries
-    /// no annotations, or whose declaration is not known yet (a type parameter of a symbolic check).
-    Known(Option<u64>),
+    /// A declaration the checker knows: a reflection loop variable, a type path, or a function. `None` for a type that
+    /// carries no annotations, or whose declaration is not known yet (a type parameter of a symbolic check).
+    Known(Option<DeclId>),
     /// A `FieldInfo` or `VariantInfo` value, read at run time through its `decl` field (the field's index).
     Value(Box<tir::Expr>, usize),
 }
@@ -26,9 +45,11 @@ impl FnCx<'_> {
         let Some(&index) = self.globals.modules[self.module].annotations.get(&a.name.name) else {
             return error_expr(span);
         };
-        let info = &self.globals.annotations[index];
+        let globals = self.globals;
+        let info = &globals.annotations[index];
         let value = info.value;
         let defaults = info.defaults.clone();
+        let decl_fields = &info.decl_fields;
         let name = info.name.clone();
         let fields: Vec<(String, Ty)> =
             self.globals.structs[value].fields.iter().map(|f| (f.name.clone(), f.ty.clone())).collect();
@@ -79,11 +100,34 @@ impl FnCx<'_> {
         }
         let mut values = Vec::new();
         let mut ok = true;
+        let named = self.annotation_arg_types(index, &given);
+        let siblings: Vec<(String, Ty)> = named.iter().map(|(i, ty, _)| (fields[*i].0.clone(), ty.clone())).collect();
         for (i, (field, ty)) in fields.iter().enumerate() {
-            let e = match (given[i], defaults[i]) {
-                (Some(arg), _) => self.annotation_arg(arg, ty),
-                (None, Some(id)) => mk(tir::ExprKind::Const(id), ty.clone(), span),
-                (None, None) => {
+            let takes = decl_fields[i].as_ref().map(|takes| FieldRef { annotation: &name, name: field, takes });
+            let named = named.iter().find(|(at, _, _)| *at == i).map(|(_, ty, at)| (ty, *at));
+            let e = match (given[i], defaults[i], takes) {
+                (Some(arg), _, Some(takes)) if takes.takes.kind == DeclFieldKind::Fn => {
+                    self.annotation_fn_value(&takes, arg, ty)
+                }
+                (Some(arg), _, Some(takes)) => self.annotation_type_value(&takes, named, &siblings, ty, arg.span),
+                (Some(arg), _, None) => self.annotation_arg(arg, ty),
+                (None, Some(id), takes) => {
+                    // A default is checked where it is declared, except for what it must implement of another field.
+                    if let (Some(takes), Some((named, _))) = (takes, named)
+                        && takes
+                            .takes
+                            .bounds
+                            .iter()
+                            .flatten()
+                            .any(|b| siblings.iter().any(|(n, _)| n != field && self.globals.bound_mentions(b, n)))
+                        && !self.check_annotation_type(&takes, named, a.name.span, &siblings)
+                    {
+                        ok = false;
+                        continue;
+                    }
+                    mk(tir::ExprKind::Const(id), ty.clone(), span)
+                }
+                (None, None, _) => {
                     self.diags.error(
                         Code::ARG_COUNT,
                         a.name.span,
@@ -151,7 +195,7 @@ impl FnCx<'_> {
     /// or a type path a literal, on a `FieldInfo` or `VariantInfo` value a look-up of its `decl`. `None` when the
     /// call is not one, so it is checked as an ordinary method call.
     pub(super) fn annotation_query(&mut self, callee: &ast::Expr, args: &[ast::Arg], span: Span) -> Option<tir::Expr> {
-        let (base, get, annotation) = self.annotation_query_parts(callee)?;
+        let (base, get, annotation) = self.annotation_query_parts(callee, true)?;
         let Some(annotation) = annotation else {
             return Some(error_expr(span));
         };
@@ -200,28 +244,72 @@ impl FnCx<'_> {
     /// `has<A>()` on a declaration the checker knows, for the conditions of RFL11. `None` when the call is not one,
     /// or asks about a value read at run time or a type parameter of a symbolic check.
     pub(super) fn annotation_has_known(&mut self, callee: &ast::Expr) -> Option<bool> {
-        let (base, get, annotation) = self.annotation_query_parts(callee)?;
+        let (base, get, annotation) = self.annotation_query_parts(callee, true)?;
         if get {
             return None;
         }
         let annotation = annotation?;
         if let Some(item) = self.reflect_var(base) {
-            let decl = item_decl(item)?;
+            let decl = DeclId::Key(item_decl(item)?);
             return Some(self.annotation_on(annotation, decl).is_some());
         }
-        match self.type_path(base)? {
-            PathTy::Ty(ty) if !self.globals.ty_has_param(&ty) => {
-                let decl = self.type_decl(&ty);
-                Some(decl.is_some_and(|d| self.annotation_on(annotation, d).is_some()))
-            }
-            _ => None,
+        if let Some(func) = self.function_decl(base) {
+            return Some(self.annotation_on(annotation, func).is_some());
         }
+        let ty = self.queried_type(base)?;
+        if self.globals.ty_has_param(&ty) {
+            return None;
+        }
+        let decl = self.type_decl(&ty).map(DeclId::Key);
+        Some(decl.is_some_and(|d| self.annotation_on(annotation, d).is_some()))
+    }
+
+    /// The type a query's base names, through a module path too (`shapes.Square`).
+    fn queried_type(&mut self, base: &ast::Expr) -> Option<Ty> {
+        match self.type_path(base) {
+            Some(PathTy::Ty(ty)) => Some(ty),
+            Some(_) => None,
+            None => self.qualified_type(base),
+        }
+    }
+
+    /// The function a query's base names, by its declaration.
+    fn function_decl(&self, base: &ast::Expr) -> Option<DeclId> {
+        let func = match self.named_function(base)? {
+            Global::Func(f) => f,
+            Global::Generic(g) => self.globals.generic_fns[g].identity,
+            _ => return None,
+        };
+        Some(DeclId::Func(self.globals.fn_spans[func.0]))
+    }
+
+    /// For `X.get<A>` on a declaration the checker knows that carries `A`, or on a type parameter: `A` and what
+    /// carries it.
+    pub(super) fn known_annotation(&mut self, callee: &ast::Expr) -> Option<(usize, Carrier)> {
+        let (base, true, Some(annotation)) = self.annotation_query_parts(callee, false)? else { return None };
+        let decl = if let Some(item) = self.reflect_var(base) {
+            DeclId::Key(item_decl(item)?)
+        } else if let Some(func) = self.function_decl(base) {
+            func
+        } else {
+            let ty = self.queried_type(base)?;
+            if self.globals.ty_has_param(&ty) {
+                return Some((annotation, Carrier::Param(ty.to_string())));
+            }
+            DeclId::Key(self.type_decl(&ty)?)
+        };
+        Some((annotation, Carrier::Declaration(self.annotation_on(annotation, decl)?)))
     }
 
     /// The parts of `base.has<A>` or `base.get<A>`: the base, whether it is `get`, and the annotation, or `None`
     /// inside when `A` names no annotation (reported). `None` when the callee is not of that form, or `A` is not a
-    /// single name with no annotation of that name and the call can still be an ordinary method.
-    fn annotation_query_parts<'e>(&mut self, callee: &'e ast::Expr) -> Option<(&'e ast::Expr, bool, Option<usize>)> {
+    /// single name with no annotation of that name and the call can still be an ordinary method. `report` is false
+    /// when the same callee was already checked.
+    fn annotation_query_parts<'e>(
+        &mut self,
+        callee: &'e ast::Expr,
+        report: bool,
+    ) -> Option<(&'e ast::Expr, bool, Option<usize>)> {
         let ast::ExprKind::TypeArgs(inner, targs) = &callee.kind else { return None };
         let ast::ExprKind::Field(base, member) = &inner.kind else { return None };
         let get = match member.name.as_str() {
@@ -238,7 +326,11 @@ impl FnCx<'_> {
         match self.globals.modules[self.module].annotations.get(&segment.name.name) {
             Some(&annotation) => Some((base, get, Some(annotation))),
             // Not an annotation: an ordinary method, unless the base is something only annotations are read from.
-            None if self.reflect_var(base).is_some() || self.type_path(base).is_some() => {
+            None if report
+                && (self.reflect_var(base).is_some()
+                    || self.type_path(base).is_some()
+                    || self.function_decl(base).is_some()) =>
+            {
                 self.diags.error(
                     Code::INVALID_ANNOTATION,
                     segment.name.span,
@@ -254,12 +346,12 @@ impl FnCx<'_> {
     fn annotation_subject(&mut self, base: &ast::Expr, span: Span) -> Option<Subject> {
         if let Some(item) = self.reflect_var(base) {
             return match item_decl(item) {
-                Some(decl) => Some(Subject::Known(Some(decl))),
+                Some(decl) => Some(Subject::Known(Some(DeclId::Key(decl)))),
                 None => {
                     self.diags.error(
                         Code::INVALID_ANNOTATION,
                         span,
-                        "`has` and `get` read the annotations of a field, a variant, or a type; a type argument has none",
+                        "`has` and `get` read the annotations of a declaration; a type argument has none",
                     );
                     Some(Subject::Known(None))
                 }
@@ -267,9 +359,15 @@ impl FnCx<'_> {
         }
         if let Some(path) = self.type_path(base) {
             return Some(Subject::Known(match path {
-                PathTy::Ty(ty) if !self.globals.ty_has_param(&ty) => self.type_decl(&ty),
+                PathTy::Ty(ty) if !self.globals.ty_has_param(&ty) => self.type_decl(&ty).map(DeclId::Key),
                 _ => None,
             }));
+        }
+        if let Some(func) = self.function_decl(base) {
+            return Some(Subject::Known(Some(func)));
+        }
+        if let Some(ty) = self.qualified_type(base) {
+            return Some(Subject::Known(self.type_decl(&ty).map(DeclId::Key)));
         }
         let value = self.expr(base, None);
         let value = self.auto_deref(value);
@@ -289,7 +387,7 @@ impl FnCx<'_> {
             Code::INVALID_ANNOTATION,
             base.span,
             format!(
-                "`has` and `get` read annotations from a `FieldInfo`, a `VariantInfo`, or a type, not from a `{}`",
+                "`has` and `get` read annotations from a `FieldInfo`, a `VariantInfo`, a type, or a function, not from a `{}`",
                 value.ty
             ),
         );
@@ -297,13 +395,17 @@ impl FnCx<'_> {
     }
 
     /// The identity a struct or an enum carries its own annotations under; `None` for any other type.
-    fn type_decl(&self, ty: &Ty) -> Option<u64> {
+    pub(super) fn type_decl(&self, ty: &Ty) -> Option<u64> {
         matches!(ty, Ty::Struct(_) | Ty::Enum(_)).then(|| super::reflect::decl_key(&[&self.decl_name(ty)]))
     }
 
     /// The constant of the annotation `annotation` written on the declaration `decl`, if it carries it.
-    fn annotation_on(&self, annotation: usize, decl: u64) -> Option<tir::ConstId> {
-        self.globals.annotation_uses.iter().find(|u| u.annotation == annotation && u.decl == decl).map(|u| u.value)
+    fn annotation_on(&self, annotation: usize, decl: DeclId) -> Option<tir::ConstId> {
+        let on = |u: &&AnnotationUse| match decl {
+            DeclId::Key(key) => u.func.is_none() && u.decl == key,
+            DeclId::Func(name) => u.func == Some(name),
+        };
+        self.globals.annotation_uses.iter().find(|u| u.annotation == annotation && on(u)).map(|u| u.value)
     }
 }
 

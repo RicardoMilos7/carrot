@@ -10,6 +10,7 @@
 //! declaration's `decl` identity (`fncx::annotations`).
 
 use crate::fncx::reflect::decl_key;
+use crate::generics::Bound;
 use crate::session::{NamedSrc, Sema};
 use carrot_diag::{Code, Diagnostics, Span};
 use carrot_syntax::ast;
@@ -36,8 +37,32 @@ pub(crate) struct AnnotationInfo {
     pub(crate) conflicts: Vec<usize>,
     /// The hidden constant of each field's default, parallel to the value type's fields.
     pub(crate) defaults: Vec<Option<ConstId>>,
+    /// For each field, what declaration it takes; `None` for a field that holds a plain value (RFL20).
+    pub(crate) decl_fields: Vec<Option<DeclField>>,
     /// Whether the field types have been checked against the annotation field type rules (RFL16).
     pub(crate) fields_checked: bool,
+}
+
+/// The kind of declaration an annotation field takes (RFL20).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeclFieldKind {
+    Type,
+    Struct,
+    Enum,
+    Fn,
+}
+
+/// An annotation field that takes a declaration: `model: struct impl App<message>` (RFL20).
+#[derive(Clone)]
+pub(crate) struct DeclField {
+    pub(crate) kind: DeclFieldKind,
+    /// The field is written `Option<...>`, so it may name nothing.
+    pub(crate) optional: bool,
+    /// The interfaces the type must implement: alternatives, each listing every interface it needs. Another field's
+    /// type is the type parameter of that field's name.
+    pub(crate) bounds: Vec<Vec<Bound>>,
+    /// The field's type as written, where a diagnostic shows what the field asks for.
+    pub(crate) span: Span,
 }
 
 /// One annotation written on a declaration.
@@ -45,6 +70,8 @@ pub(crate) struct AnnotationUse {
     pub(crate) annotation: usize,
     /// The identity of the declaration it is written on, as `FieldInfo.decl` and `VariantInfo.decl` carry it.
     pub(crate) decl: u64,
+    /// For an annotation on a function, the span of the function's name, which finds it from a `FuncId` (RFL22).
+    pub(crate) func: Option<Span>,
     /// The hidden constant that holds its value.
     pub(crate) value: ConstId,
 }
@@ -60,6 +87,18 @@ fn mentions_str(ty: &ast::Type) -> bool {
         ast::TypeKind::Tuple(ts) => ts.iter().any(mentions_str),
         _ => false,
     }
+}
+
+/// What declaration a field written with the type `ty` takes, before its interfaces are resolved.
+fn decl_field(ty: &ast::Type) -> Option<DeclField> {
+    let (decl, optional) = ty.as_decl()?;
+    let kind = match decl.kind {
+        ast::DeclKind::Type => DeclFieldKind::Type,
+        ast::DeclKind::Struct => DeclFieldKind::Struct,
+        ast::DeclKind::Enum => DeclFieldKind::Enum,
+        ast::DeclKind::Fn { .. } => DeclFieldKind::Fn,
+    };
+    Some(DeclField { kind, optional, bounds: Vec::new(), span: ty.span })
 }
 
 impl<'t> Sema<'t> {
@@ -119,6 +158,7 @@ impl<'t> Sema<'t> {
             requires: Vec::new(),
             conflicts: Vec::new(),
             defaults: vec![None; a.value.fields.len()],
+            decl_fields: a.value.fields.iter().map(|f| decl_field(&f.ty)).collect(),
             fields_checked: false,
         });
         self.annotation_srcs.push(a);
@@ -147,6 +187,54 @@ impl<'t> Sema<'t> {
             let id = self.push_hidden_const(decl, name, module);
             self.globals.annotations[index].defaults[i] = Some(id);
         }
+    }
+
+    /// Resolves the interfaces the declaration fields of an annotation require (RFL21). Inside them the name of another
+    /// field that takes a type stands for the type that field is given. Gives whether there was no error.
+    pub(crate) fn resolve_decl_bounds(&mut self, index: usize, diags: &mut Diagnostics) -> bool {
+        let decl = self.annotation_srcs[index];
+        let info = &self.globals.annotations[index];
+        let module = info.module;
+        let before = diags.len();
+        let names: Vec<(&str, bool)> = decl
+            .value
+            .fields
+            .iter()
+            .zip(&info.decl_fields)
+            .filter_map(|(f, d)| d.as_ref().map(|d| (f.name.name.as_str(), d)))
+            .filter(|(_, d)| d.kind != DeclFieldKind::Fn)
+            .map(|(name, d)| (name, d.optional))
+            .collect();
+        let subst: Vec<(String, Ty)> =
+            names.iter().map(|(n, _)| (n.to_string(), crate::generics::param_ty(n))).collect();
+        let mut resolved: Vec<Vec<Vec<Bound>>> = Vec::new();
+        for field in &decl.value.fields {
+            let mut alternatives = Vec::new();
+            for written in field.ty.as_decl().map_or(&[][..], |(d, _)| &d.bounds) {
+                let mut all = Vec::new();
+                for ty in written {
+                    let Some(bound) = self.globals.resolve_bound(ty, &subst, module, diags) else { continue };
+                    for (name, _) in names.iter().filter(|(n, optional)| *optional && *n != field.name.name) {
+                        if self.globals.bound_mentions(&bound, name) {
+                            diags.error(
+                                Code::INVALID_ANNOTATION_DECL,
+                                ty.span,
+                                format!("`{name}` is optional, so it may name no type for this constraint to use"),
+                            );
+                        }
+                    }
+                    all.push(bound);
+                }
+                alternatives.push(all);
+            }
+            resolved.push(alternatives);
+        }
+        for (field, bounds) in self.globals.annotations[index].decl_fields.iter_mut().zip(resolved) {
+            if let Some(field) = field {
+                field.bounds = bounds;
+            }
+        }
+        diags.len() == before
     }
 
     /// A constant no program can name: a field default or an annotation's value.
@@ -294,11 +382,15 @@ impl<'t> Sema<'t> {
                     }
                 }
             }
-            // A function's and an interface's annotations are checked and evaluated, but reflection has no member
-            // that reads them yet (RFL18).
+            // A method's and an interface's annotations are checked and evaluated, but reflection has no member that
+            // reads them yet (RFL18).
             ast::Item::Fn(f) => {
                 let key = decl_key(&["fn", &owner(&f.name.name)]);
+                let first = self.globals.annotation_uses.len();
                 self.annotate(module, &f.annotations, "fn", key, diags);
+                for u in &mut self.globals.annotation_uses[first..] {
+                    u.func = Some(f.name.span);
+                }
             }
             ast::Item::Extension(e) => {
                 if !e.func.annotations.is_empty() {
@@ -398,7 +490,7 @@ impl<'t> Sema<'t> {
                 span: a.span,
             }));
             let value = self.push_hidden_const(decl_ast, const_name, module);
-            self.globals.annotation_uses.push(AnnotationUse { annotation: index, decl, value });
+            self.globals.annotation_uses.push(AnnotationUse { annotation: index, decl, func: None, value });
         }
         for (k, &(index, span)) in seen.iter().enumerate() {
             let info = &self.globals.annotations[index];
@@ -436,6 +528,23 @@ impl<'t> Sema<'t> {
 }
 
 impl crate::globals::Globals {
+    /// Whether a value of the annotation constant type `ty` can be copied into the program: an annotation's value type,
+    /// or the type of one of its fields, when every field has a type RFL16 or RFL20 allows. The value of a function
+    /// field is a closure that captures nothing, which is as constant as the function it names.
+    pub(crate) fn annotation_materializable(&self, ty: &Ty) -> bool {
+        let field_ok = |ty: &Ty| {
+            let inner = self.option_payload(ty);
+            let ty = inner.as_ref().unwrap_or(ty);
+            matches!(ty, Ty::Fn { .. }) || self.std_adt_ty("TypeRef").as_ref() == Some(ty)
+        };
+        match ty {
+            Ty::Struct(a) if self.annotations.iter().any(|info| info.value == a.id) => {
+                self.structs[a.id].fields.iter().all(|f| field_ok(&f.ty) || self.materializable(&f.ty))
+            }
+            _ => field_ok(ty) || self.materializable(ty),
+        }
+    }
+
     /// Whether `ty` is allowed as an annotation field (RFL16): integers, floats, `bool`, `char`, `str`, enums without
     /// payloads, arrays of these, and `Option` of any of these.
     pub(crate) fn is_annotation_field_ty(&self, ty: &Ty) -> bool {

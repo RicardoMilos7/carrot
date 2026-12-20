@@ -1,0 +1,52 @@
+//@ run
+//> Counter 1
+//> Counter 1
+//> Local 2
+//> Local 2
+//> Blank 0
+//> true true
+
+// References to declarations of other modules and packages keep the original declaration, through imports, renamed
+// imports, qualified names, and type aliases (spec/reflection.md, RFL20-RFL22).
+
+use lib
+use lib.Counter as Renamed
+use lib.one as first
+use lib.{Home, Page}
+use shapes
+use shapes.{Local, two}
+
+type Alias = Local
+
+#[Page(Renamed, first)]
+struct A {}
+
+#[Page(lib.Counter, lib.one)]
+struct B {}
+
+#[Page(Alias, two)]
+struct C {}
+
+#[Page(shapes.Local, shapes.two)]
+struct D {}
+
+#[Page]
+struct E {}
+
+fn show<T>() {
+    let page = T.get<Page>().unwrap()
+    println("{page.model.name} {(page.init)()}")
+}
+
+fn main() {
+    show<A>()
+    show<B>()
+    show<C>()
+    show<D>()
+    show<E>()
+    let a = A.get<Page>().unwrap()
+    let home = Home.get<Page>().unwrap()
+    let c = C.get<Page>().unwrap()
+    let d = D.get<Page>().unwrap()
+    println("{a.model == home.model} {c.model == d.model}")
+}

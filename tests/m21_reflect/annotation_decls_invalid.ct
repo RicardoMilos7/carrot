@@ -1,0 +1,129 @@
+//@ compile-fail
+
+// Errors on annotation fields that take a type or a function (spec/reflection.md, RFL20-RFL22).
+
+interface App<M> {
+    fn update(&mut self, message: M)
+}
+
+interface Named {
+    fn title(): String
+}
+
+interface Tagged {
+    fn tag(self): i32
+}
+
+// Declarations.
+annotation BadList {
+    types: [type; 2] //~ E0235
+}
+
+annotation BadSibling {
+    message: Option<type> = Option.None
+    model: type impl App<message> //~ E0235
+}
+
+annotation BadInterface {
+    model: type impl Missing //~ E0002
+}
+
+annotation BadDefaults {
+    a: struct = Msg //~ E0236
+    b: type impl Named = Msg //~ E0141
+    c: fn(): i32 = text //~ E0003
+    d: fn(): i32 = 3 //~ E0236
+}
+
+enum Msg {
+    Add(i32)
+}
+
+enum Other {
+    One
+}
+
+struct Counter {
+    count: i32
+}
+
+Counter: App<Msg> {
+    fn update(&mut self, message: Msg) {}
+}
+
+annotation Component {
+    message: type
+    model: struct impl App<message>
+    init: Option<fn(): i32> = Option.None
+}
+
+annotation Kinds {
+    s: Option<struct> = Option.None
+    e: Option<enum> = Option.None
+    either: Option<type impl Named | Tagged> = Option.None
+}
+
+annotation Make {
+    make: fn(i32): i32
+}
+
+const LIMIT: i32 = 3
+
+fn number(): i32 { 1 }
+fn text(): str { "one" }
+fn takes(n: i32): i32 { n }
+fn same<T>(value: T): T { value }
+fn sized<T: Named>(value: i32): i32 { value }
+
+#[Component(Msg, Msg)] //~ E0236
+struct A1 {}
+#[Component(Other, Counter)] //~ E0141
+struct A2 {}
+#[Component(Msg, Counter, text)] //~ E0003
+struct A3 {}
+#[Component(Msg, Counter, takes)] //~ E0003
+struct A4 {}
+#[Component(Msg, Counter, number())] //~ E0236
+struct A5 {}
+#[Component(Msg, Counter, || 1)] //~ E0236
+struct A6 {}
+#[Component(Msg, Counter, missing)] //~ E0002
+struct A7 {}
+#[Component(Msg, Counter, LIMIT)] //~ E0236
+struct A8 {}
+#[Component(Absent, Counter)] //~ E0002
+struct A9 {}
+
+#[Kinds(s: Msg)] //~ E0236
+struct B1 {}
+#[Kinds(e: Counter)] //~ E0236
+struct B2 {}
+#[Kinds(s: i32)] //~ E0236
+struct B3 {}
+#[Kinds(either: Counter)] //~ E0141
+struct B4 {}
+#[Kinds(s: 3)] //~ E0236
+struct B5 {}
+#[Kinds(s: number)] //~ E0236
+struct B6 {}
+
+#[Make(same)] //~ E0003
+struct C1 {}
+#[Make(same<str>)] //~ E0003
+struct C2 {}
+#[Make(same<i32, i32>)] //~ E0003
+struct C3 {}
+#[Make(sized<Msg>)] //~ E0141
+struct C4 {}
+#[Make(same<i32>)]
+struct C5 {}
+
+#[Component(Msg, Counter)]
+struct Good {}
+
+fn main() {
+    let c = Good.get<Component>().unwrap()
+    let m: c.init.Type = 1 //~ E0232
+    let dynamic = c.model
+    let n = dynamic.Type //~ E0232
+}

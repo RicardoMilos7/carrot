@@ -145,6 +145,26 @@ pub fn generic_args_ahead(toks: &[Token], pos: usize) -> bool {
     }
 }
 
+/// Whether a path with type arguments and nothing after it starts at `pos`: `Pair<i32, bool>` or `shapes.make<i32>`,
+/// ended by what ends an annotation's argument or a field default (`,`, `)`, `}`, or a line break). It names a
+/// declaration (`spec/reflection.md`, RFL20); `a < b` has no closing `>`.
+pub fn decl_ref_ahead(toks: &[Token], pos: usize) -> bool {
+    let mut at = pos;
+    loop {
+        if !matches!(kind_at(toks, at), Some(TokenKind::Ident(_))) {
+            return false;
+        }
+        match kind_at(toks, at + 1) {
+            Some(TokenKind::Dot) => at += 2,
+            Some(TokenKind::Lt) => break,
+            _ => return false,
+        }
+    }
+    type_list_end(toks, at + 1).and_then(|end| toks.get(end)).is_some_and(|t| {
+        t.nl_before || matches!(t.kind, TokenKind::Comma | TokenKind::RParen | TokenKind::RBrace | TokenKind::Eof)
+    })
+}
+
 /// Whether the `<` at `pos` (right after a member name) starts a type-argument list rather than a comparison: a
 /// type list parses and its `>` is followed by `(`, `.`, or `{`. Comparison operators do not chain
 /// (spec/grammar.md), so `a.b < c > (d)` is already invalid and cannot be made ambiguous by this rule.

@@ -1,0 +1,21 @@
+//@ compile-fail
+
+// Naming a declaration in an annotation gives it no more visibility: a `priv` type or function of another package is
+// refused (spec/reflection.md, RFL20).
+
+use lib
+use lib.Page
+
+#[Page(lib.Hidden, lib.open)] //~ E0150
+struct A {}
+
+#[Page(lib.Shown, lib.secret)] //~ E0150
+struct B {}
+
+#[Page(lib.Shown, lib.secret_generic<i32>)] //~ E0150
+struct C {}
+
+#[Page(lib.Shown, lib.open)]
+struct D {}
+
+fn main() {}

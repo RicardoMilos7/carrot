@@ -396,7 +396,7 @@ cursor's line), `completion_works_in_a_file_that_never_parsed` (`fixtures/partia
 `types_work_beside_a_syntax_error_elsewhere` (a name typed beside a syntax error, completed and hovered from the partial
 program alone).
 
-**Annotations** (`spec/reflection.md`, RFL16-RFL18). Annotations have a namespace of their own: they are not offered
+**Annotations** (`spec/reflection.md`, RFL16-RFL22). Annotations have a namespace of their own: they are not offered
 as values, types, or members of a module.
 
 - **Inside `#[`**, the annotations the declaration can take: the file's, the imported ones, and those of the package's
@@ -413,15 +413,36 @@ as values, types, or members of a module.
   variants of an enum without payloads, `Option.None` and `Option.Some` with the inner type's values, a string or an
   array literal), the default, and the file's constants; a leading dot offers the field type's variants. Signature
   help shows `Name(field: Ty = default, ...)` with the field being written active.
+- **For a field that takes a declaration** (RFL20), after `field: ` or at its position, the declarations of the package
+  and its dependencies with their `use`s: the types of the field's kind, those that implement what it requires first,
+  or the functions of exactly its signature, inserted without a call. A constraint's type arguments count: with
+  `message: Msg` written, `model: struct impl App<message>` puts a type that implements `App<Msg>` before one that
+  implements `App<Other>`; while `message` is not written, every `App` is equal. A generic function is offered when some
+  type arguments give it the signature, and is inserted with them (`twice<i32>`); one that the signature does not decide
+  is a tab stop.
+- **In an `annotation`'s body**, a field's type also offers `type`, `struct`, `enum`, and `fn`; after one of the first
+  three, `impl`; after `impl`, `+`, and `|`, the interfaces; and in an interface's `<...>`, the other type fields and the
+  types (RFL21).
+- **The type a field holds** (RFL22). After `let c = X.get<A>().unwrap()` (or `.expect(...)`), `c.field.` offers `Type`
+  first, and `c.field.Type.` the variants, associated functions, and reflection members of the type that `X`'s `#[A]`
+  names, or the field's default. Hover and definition on `Type` and on a member after it go to that type. When `X` is a
+  type parameter or a loop's variable, the type is not known: `c.field.Type.` offers the associated functions of the
+  field's constraint (none when it has alternatives), and hover shows the constraint. Rename is refused on `Type`, which
+  does not spell the type's name.
 - **In an `annotation` declaration's head**, the clauses `on`, `requires`, and `conflicts` not yet written, the
   positions not yet in the `on` list, and in `requires` and `conflicts` the annotations, with their `use`s. After
   `x.has<` and `x.get<`, the annotations.
 - Hover, definition, references, and rename read a name in `#[...]` and a named argument from the annotation's
-  declaration, not from a type of the same name.
+  declaration, not from a type of the same name. A type or a function an argument names is read as it is anywhere else,
+  so its references and rename reach the argument; a field's reach the constraints that use it.
 
 Tests: `names_follow_the_on_requires_and_conflicts_rules`,
 `annotations_of_other_modules_and_official_packages_bring_their_use`, `arguments_and_their_values_complete`,
-`a_declaration_head_and_a_query_complete`, `quick_fixes_import_an_annotation_and_add_a_requirement`
+`a_declaration_head_and_a_query_complete`, `a_field_that_takes_a_declaration_completes_what_meets_it`,
+`a_reference_in_an_annotation_hovers_and_goes_to_its_declaration`, `the_type_a_field_holds_completes`,
+`the_type_a_field_holds_hovers_and_goes_to_its_declaration`, `a_constraint_completes_interfaces_and_other_fields`,
+`interface_arguments_and_generic_functions_are_matched`, `references_and_rename_reach_annotation_arguments`,
+`an_unmet_constraint_is_a_diagnostic_at_the_argument`, `quick_fixes_import_an_annotation_and_add_a_requirement`
 (`crates/carrot_lsp/tests/annotations.rs`), `annotations_complete_names_arguments_and_definitions` (`completion.rs`).
 
 **Snippets.** When the client advertises `textDocument.completion.completionItem.snippetSupport`, the server adds

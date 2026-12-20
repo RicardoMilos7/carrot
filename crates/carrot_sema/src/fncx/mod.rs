@@ -2,6 +2,7 @@
 //! scopes, loops, module, and `unsafe` depth); its methods are split by what they check, one file per theme.
 
 mod aggregate;
+mod annotation_decls;
 mod annotations;
 mod any;
 mod borrow_args;
@@ -181,6 +182,9 @@ struct FnCx<'a> {
     /// The variables of the `for` loops over `Type.fields` and `Type.variants` that are being unrolled, and
     /// the item each one stands for (`spec/reflection.md`, RFL4).
     reflect: reflect::ReflectBindings,
+    /// The locals bound to a known annotation's value, with the fields that name a type and whether each names one
+    /// (`spec/reflection.md`, RFL22).
+    annotation_vars: HashMap<LocalId, Vec<(String, bool)>>,
     /// The body is checked to find the concrete type of an `impl Interface` return (`crate::opaque`): the result
     /// type is not declared, and the types of `return` values are collected in `returned`.
     infer_returns: bool,
@@ -248,6 +252,7 @@ impl<'a> FnCx<'a> {
             write_place: false,
             reflect_loop_barrier: None,
             reflect: Default::default(),
+            annotation_vars: Default::default(),
             infer_returns: false,
             returned: Vec::new(),
         }
@@ -407,6 +412,12 @@ impl<'a> FnCx<'a> {
         let local = &self.locals[root.0];
         (local.span.lo < local.span.hi && !local.mutable)
             .then(|| (local.span, format!("`{}` is declared here without `mut`", local.name)))
+    }
+
+    /// Whether the body has type parameters in scope. A name the annotation of a `let` puts in `subst`
+    /// (`a.model.Type`, `spec/reflection.md`, RFL22) is not one.
+    pub(super) fn in_generic(&self) -> bool {
+        self.subst.iter().any(|(name, _)| name.matches('.').count() < 2)
     }
 
     /// If `e` names a type (and no value hides it), that type: the left side of `Point.new` or `Shape.Circle`.
@@ -955,7 +966,7 @@ impl<'a> FnCx<'a> {
         }
         // A concrete instance knows more than the generic source it points to. Its actual type
         // being Clone doesn't prove the source has the required bound, so do not edit that source.
-        let generic_instance = !self.symbolic && !self.subst.is_empty();
+        let generic_instance = !self.symbolic && self.in_generic();
         let cloneable = (!generic_instance && !self.globals.ty_has_param(want))
             .then(|| self.globals.is_clone_in(want, &self.bounds));
         let d = self.type_mismatch_diagnostic(e.span, want, &e.ty, origin);
@@ -1201,6 +1212,7 @@ pub(super) fn ast_has_infer(ty: &ast::Type) -> bool {
         }
         ast::TypeKind::Projection(p) => ast_has_infer(&p.self_ty) || p.iface.as_deref().is_some_and(ast_has_infer),
         ast::TypeKind::SelfType | ast::TypeKind::Unit | ast::TypeKind::Never | ast::TypeKind::Const(_) => false,
+        ast::TypeKind::Decl(_) => false,
     }
 }
 
@@ -1258,9 +1270,11 @@ fn replace_infer(ty: &ast::Type, vars: &mut Vec<(String, Span)>) -> ast::Type {
             iface: p.iface.as_ref().map(|i| Box::new(replace_infer(i, vars))),
             name: p.name.clone(),
         })),
-        ast::TypeKind::SelfType | ast::TypeKind::Unit | ast::TypeKind::Never | ast::TypeKind::Const(_) => {
-            ty.kind.clone()
-        }
+        ast::TypeKind::SelfType
+        | ast::TypeKind::Unit
+        | ast::TypeKind::Never
+        | ast::TypeKind::Const(_)
+        | ast::TypeKind::Decl(_) => ty.kind.clone(),
     };
     ast::Type { kind, span: ty.span }
 }

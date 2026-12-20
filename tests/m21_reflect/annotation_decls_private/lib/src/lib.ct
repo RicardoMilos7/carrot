@@ -1,0 +1,14 @@
+annotation Page {
+    model: type
+    init: fn(): i32
+}
+
+priv struct Hidden {}
+
+struct Shown {}
+
+priv fn secret(): i32 { 1 }
+
+priv fn secret_generic<T>(): i32 { 1 }
+
+fn open(): i32 { 1 }

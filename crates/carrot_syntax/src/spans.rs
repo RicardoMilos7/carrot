@@ -310,6 +310,12 @@ impl Mapper<'_> {
                     self.ty(r);
                 }
             }
+            TypeKind::Decl(d) => {
+                if let DeclKind::Fn { params, ret } = &mut d.kind {
+                    params.iter_mut().chain(ret).for_each(|t| self.ty(t));
+                }
+                d.bounds.iter_mut().flatten().for_each(|b| self.ty(b));
+            }
             TypeKind::SelfType | TypeKind::Unit | TypeKind::Never | TypeKind::Infer => {}
             TypeKind::Projection(p) => {
                 self.ty(&mut p.self_ty);

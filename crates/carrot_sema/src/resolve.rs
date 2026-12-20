@@ -294,16 +294,19 @@ impl Sema<'_> {
             if !ready {
                 continue;
             }
-            let mut ok = true;
+            let mut ok = self.resolve_decl_bounds(ann, diags);
             if let Some(entry) = &self.src.structs[value_id] {
                 for (i, f) in self.globals.structs[value_id].fields.iter().enumerate() {
+                    if self.globals.annotations[ann].decl_fields[i].is_some() {
+                        continue;
+                    }
                     if !self.globals.is_annotation_field_ty(&f.ty) {
                         ok = false;
                         diags.error(
                             Code::INVALID_ANNOTATION_DECL,
                             entry.decl.fields[i].ty.span,
                             format!(
-                                "`{}` cannot be an annotation field: use an integer, float, `bool`, `char`, `str`, an enum without payloads, or an array or `Option` of those",
+                                "`{}` cannot be an annotation field: use an integer, float, `bool`, `char`, `str`, an enum without payloads, an array or `Option` of those, or a declaration (`type`, `struct`, `enum`, or `fn(...)`, or an `Option` of one)",
                                 f.ty
                             ),
                         );
@@ -749,6 +752,7 @@ fn alias_refs(ty: &ast::Type, module: usize, globals: &Globals, depth: usize, ou
                 alias_refs(iface, module, globals, depth, out);
             }
         }
+        ast::TypeKind::Decl(_) => {}
         ast::TypeKind::SelfType
         | ast::TypeKind::Unit
         | ast::TypeKind::Never
@@ -1003,6 +1007,7 @@ fn mentions_type_param(ty: &ast::Type, subst: &[(String, Ty)]) -> bool {
             mentions_type_param(e, subst)
         }
         ast::TypeKind::Unit | ast::TypeKind::Never | ast::TypeKind::Infer | ast::TypeKind::Const(_) => false,
+        ast::TypeKind::Decl(_) => false,
     }
 }
 
