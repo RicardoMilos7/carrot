@@ -2,7 +2,7 @@ import { strict as assert } from "node:assert";
 import { createHash } from "node:crypto";
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 import { test } from "node:test";
@@ -154,7 +154,7 @@ test("follow relative TypeScript reexports with exact original positions", async
     dist:{tarball:pathToFileURL(join(registry,"reexport.tgz")).href,integrity:"sha512-"+createHash("sha512").update(bytes).digest("base64")}}}}));
   const result = await prepare({...request,alias:name,package:name,target:"wasm32-browser"},out);
   assert.match(result.source, /fn add\(a: f64, b: f64\)/);
-  assert.deepEqual(result.origins.map(({item,file,line,column}) => [item,file.split("/").at(-1),line,column]),
+  assert.deepEqual(result.origins.map(({item,file,line,column}) => [item,basename(file),line,column]),
     [["add","math.d.mts",2,25],["title","labels.d.ts",1,22]]);
   const {functions} = await import(pathToFileURL(result.browser).href);
   assert.equal(Number(new TextDecoder().decode(await functions["npm.reexport.add"](Buffer.from("[40,2]")))), 42);
@@ -228,6 +228,7 @@ fn main() {
   run(compiler,["fetch",".","--locked","--offline"]);
   run(compiler,["build",".","--locked","--offline","-o",exe]);
   assert.match(run(exe,[]), /native npm ok/);
+  if (process.env.CARROT_FOREIGN_TEST_NATIVE_ONLY === "1") return;
   await writeFile(source, `use fixture
 use browser
 priv static mut WAITING: Option<browser.Ticket> = Option.None
