@@ -1,9 +1,10 @@
 # `i18n`
 
 Locale-aware formatting of numbers, currencies, dates, times, plurals, and Fluent (`.ftl`) messages (issue #583;
-[`spec/i18n.md`](../../spec/i18n.md)).
+[`spec/i18n.md`](https://github.com/RicardoMilos7/carrot/blob/main/spec/i18n.md)).
 
-Builds on [`datetime`](../datetime/README.md) (#566) and [`unicode`](../unicode/README.md) (#581) with compact,
+Builds on [`datetime`](https://github.com/RicardoMilos7/carrot/blob/main/packages/datetime/README.md) (#566) and
+[`unicode`](https://github.com/RicardoMilos7/carrot/blob/main/packages/unicode/README.md) (#581) with compact,
 pure-Carrot CLDR 45 data.
 
 ## Usage
