@@ -3,7 +3,7 @@
 Mark the functions you want to expose. These are normal Carrot functions, not C ABI functions:
 
 ```carrot
-annotation python on fn
+use python.{python}
 
 struct Report: Serialize, Deserialize {
     total: i64,
@@ -33,7 +33,9 @@ carrot build . --bin interop-python -o ./interop-python
 ```
 
 Choose the target annotation with `--lang python|javascript|csharp|swift|kotlin`.
-Annotations can be declared locally or explicitly imported. A function can
+Import the matching marker from the official package, for example
+`use javascript.{javascript}` or `use kotlin.{kotlin}`. Local marker
+declarations remain supported for projects that do not need the package. A function can
 carry more than one target marker. The generator parses, but never executes or
 rewrites, your source. The build remains responsible for Carrot's ordinary type
 and module checking. To regenerate, remove the generated output directory or

@@ -113,6 +113,29 @@ fn annotation_schema_is_deterministic_scoped_and_safe() {
 }
 
 #[test]
+fn official_package_markers_generate_bindings_without_local_declarations() {
+    let dir = fixture();
+    let packages = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages");
+    for lang in ["python", "javascript", "csharp", "swift", "kotlin"] {
+        let api =
+            format!("use {lang}.{{{lang}}}\n#[{lang}]\nfn add(a: i32, b: i32): i32 {{ a + b }}\nfn main() {{}}\n");
+        fs::write(dir.0.join("src/api.ct"), api).unwrap();
+        passes(
+            Command::new(env!("CARGO_BIN_EXE_carrot"))
+                .args(["check", "--offline", "src/api.ct"])
+                .current_dir(&dir.0)
+                .env("CARROT_PACKAGES", &packages)
+                .env("CARROT_HOME", dir.0.join("home"))
+                .output()
+                .unwrap(),
+        );
+        passes(dir.generate(lang, "api", lang));
+        let schema = fs::read_to_string(dir.0.join(lang).join("bindings.json")).unwrap();
+        assert!(schema.contains("\"name\":\"add\""), "{schema}");
+    }
+}
+
+#[test]
 fn annotation_rejects_unsupported_shapes_at_source_location() {
     let dir = fixture();
     for (source, error) in [

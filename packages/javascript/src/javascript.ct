@@ -196,3 +196,6 @@ Module {
         }
     }
 }
+
+/// Mark a public Carrot function for `carrot interop --lang javascript` to export to JavaScript.
+annotation javascript on fn

@@ -400,3 +400,6 @@ test "named replies reject invalid UTF-8, future fields too deep, and wrong resp
     }
     assert(!safe_json_depth(nested.as_slice()))?
 }
+
+/// Mark a public Carrot function for `carrot interop --lang kotlin` to export to Kotlin.
+annotation kotlin on fn

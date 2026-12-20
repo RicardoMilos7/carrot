@@ -460,3 +460,6 @@ test "invalid invocation is rejected without launching Python" {
     let f = Function.open(missing.as_str(), dir.join("local module.py").as_str(), "echo")?
     assert_eq(f.call("".as_bytes()).unwrap_err().downcast<PythonError>().unwrap(), PythonError.Unavailable)?
 }
+
+/// Mark a public Carrot function for `carrot interop --lang python` to export to Python.
+annotation python on fn
