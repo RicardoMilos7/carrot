@@ -1,0 +1,215 @@
+// Pixel Peaks. Each theme uses the same scene geometry and a different ramp.
+use radish.{
+    Align,
+    App,
+    DisplayList,
+    Element,
+    Justify,
+    Rect,
+    Style,
+    browser_event,
+    browser_frame,
+    browser_resize,
+    browser_stop,
+    button,
+    canvas,
+    column,
+    mount_browser,
+    row,
+}
+
+enum Light : Copy, Clone, Eq {
+    Dawn,
+    Dusk,
+    Night,
+}
+
+struct Peaks {
+    light: Light,
+}
+
+// Snap both edges so adjoining blocks share a boundary at any viewport size.
+fn block(frame: &mut DisplayList, area: Rect, x: i32, y: i32, w: i32, h: i32, ink: u32) {
+    let dx = area.width / 192.0
+    let dy = area.height / 96.0
+    let left = (x as f64 * dx).floor()
+    let top = (y as f64 * dy).floor()
+    frame.rect(left, top, ((x + w) as f64 * dx).floor() - left, ((y + h) as f64 * dy).floor() - top, 0.0, ink)
+}
+
+fn pine(frame: &mut DisplayList, area: Rect, x: i32, base: i32, size: i32, ink: u32) {
+    block(frame, area, x, base - size, 1, size, ink)
+    for i in 2..size {
+        let half = (i * 3 / 10 - (i % 5) / 2).max(0)
+        block(frame, area, x - half, base - size + i, half * 2 + 1, 1, ink)
+    }
+}
+
+fn draw(frame: &mut DisplayList, area: Rect, light: Light) {
+    let colors: [u32; 12] = match light {
+        Light.Dawn => [
+            0x439cd2ff,
+            0x62bee1ff,
+            0x8ddfeaff,
+            0xb9eee6ff,
+            0xffe6bcff,
+            0xfff7dbff,
+            0xffffffff,
+            0x72acc3ff,
+            0x4981a6ff,
+            0x28567eff,
+            0x16385cff,
+            0x0d2243ff,
+        ],
+        Light.Dusk => [
+            0x7550a4ff,
+            0xab60aeff,
+            0xdd70acff,
+            0xff9096ff,
+            0xffb184ff,
+            0xffda90ff,
+            0xfff5bcff,
+            0xd66a8cff,
+            0x994780ff,
+            0x633876ff,
+            0x392659ff,
+            0x1e183eff,
+        ],
+        Light.Night => [
+            0x101338ff,
+            0x1b2459ff,
+            0x293979ff,
+            0x36539aff,
+            0x5378b9ff,
+            0x769ce0ff,
+            0xe1fafbff,
+            0x4c5aabff,
+            0x353780ff,
+            0x252456ff,
+            0x18163fff,
+            0x0e0c29ff,
+        ],
+    }
+    block(frame, area, 0, 0, 192, 96, colors[0])
+    for i in 1..6 {
+        block(frame, area, 0, i * 10, 192, 96 - i * 10, colors[i as usize])
+    }
+    for i in 0..55 {
+        let x = (i * 71 + 4) % 192
+        let y = (i * i * 11 + i + 3) % 37
+        if light != Light.Dawn {
+            block(frame, area, x, y, 1, 1, colors[6])
+            if i % 11 == 0 {
+                block(frame, area, x - 1, y, 3, 1, colors[6])
+                block(frame, area, x, y - 1, 1, 3, colors[6])
+            }
+        }
+    }
+    let sun = if light == Light.Night { 23 } else { 41 }
+    for j in -15..16 {
+        let r = ((240 - j * j) as f64).sqrt() as i32
+        block(frame, area, 107 - r, sun + j, r * 2, 1, colors[6])
+        if light == Light.Night {
+            block(frame, area, 113 - r, sun + j - 4, r * 2, 1, colors[((sun + j - 4) / 10) as usize])
+        }
+    }
+    for i in 0..11 {
+        let x = (i * 79 + 14) % 192 - 16
+        let y = (i * 23 + 4) % 32 + 6
+        let ink = colors[(y / 10 + 1) as usize]
+        block(frame, area, x, y, 22, 1, ink)
+        block(frame, area, x + 6, y - 1, 11, 1, ink)
+        block(frame, area, x + 8, y - 2, 5, 1, ink)
+    }
+    // Successively darker ridges, mirrored in the lake.
+    for layer in 0..4 {
+        let ridge = match layer {
+            0 => [29, 41, 33, 45, 43, 51, 55, 50, 43, 46, 32, 38, 27],
+            1 => [24, 36, 26, 38, 50, 54, 60, 58, 51, 40, 47, 37, 29],
+            2 => [44, 48, 50, 55, 53, 60, 62, 64, 59, 57, 51, 49, 43],
+            _ => [49, 53, 61, 61, 64, 67, 68, 68, 67, 63, 61, 53, 54],
+        }
+        let ink = colors[(layer + 7) as usize]
+        for x in 0..192 {
+            let k = (x / 16) as usize
+            let y = (ridge[k] * (16 - x % 16) + ridge[k + 1] * (x % 16)) / 16 + (x * 23 + x * x) % 11 / 5
+            block(frame, area, x, y, 1, 70 - y, ink)
+            block(frame, area, x, 70, 1, (70 - y) / 3, ink)
+        }
+    }
+    for i in 0..25 {
+        let x = (i * 37 + 7) % 192
+        if x < 57 || x > 146 {
+            pine(frame, area, x, 70, ((x - 99).abs() - 38) / 4 + i % 5, colors[10])
+        }
+    }
+    for y in 72..96 {
+        let ink = colors[((95 - y) / 6 + 1) as usize]
+        block(frame, area, 0, y, 192, 1, ink)
+        let r = (y * 13) % 9 + 3
+        block(frame, area, 105 - r + y % 5, y, r * 2, 1, if y % 3 == 0 { colors[5] } else { colors[6] })
+    }
+    for i in 0..85 {
+        let y = 73 + (i * 19) % 23
+        block(frame, area, (i * 67 + i * i) % 192, y, i % 9 + 1, 1, colors[((95 - y) / 6 + 2) as usize])
+    }
+    for x in 0..192 {
+        let y = 80 + (x.min(191 - x) * 2 / 7) + (x * x) % 7 / 3
+        if y < 96 {
+            block(frame, area, x, y, 1, 96 - y, colors[11])
+        }
+    }
+    for i in 0..9 {
+        let size = [42, 56, 35, 20, 12, 16, 31, 50, 39]
+        let x = [0, 12, 26, 35, 47, 154, 166, 182, 191]
+        pine(frame, area, x[i as usize], 90, size[i as usize], colors[11])
+    }
+}
+
+fn preset(label: str, choice: Light, active: Light): Element<Light> {
+    let mut style = Style.new().background(0x36324aff).foreground(0xfaf5ffff).rounded(6.0)
+    if choice == active {
+        style = style.background(0xffab99ff).foreground(0x211c33ff)
+    }
+    style.hover = Option.Some(0x94609eff)
+    button(label).on_press(choice).height(34.0).styled(style).grow()
+}
+
+Peaks : App<Light> {
+    fn view(&self): Element<Light> {
+        let light = self.light
+        let scene = canvas<Light>(560.0, 280.0, |frame, area| draw(frame, area, light)).named("Mountain lake").grow()
+        let bar = row([
+            preset("Dawn", Light.Dawn, light),
+            preset("Dusk", Light.Dusk, light),
+            preset("Night", Light.Night, light),
+        ]).spacing(8.0).padding(10.0).justify(Justify.Center)
+        column([scene, bar]).align_children(Align.Stretch).styled(Style.new().background(0x211e33ff))
+    }
+
+    fn update(&mut self, message: Light) {
+        self.light = message
+    }
+}
+
+fn main() {}
+
+js fn radish_web_start(width: f64, height: f64, scale: f64, flags: i32): i32 {
+    mount_browser<Peaks, Light>(Peaks { light: Light.Dusk }, width, height, scale, flags)
+}
+
+js fn radish_web_resize(width: f64, height: f64, scale: f64): i32 {
+    browser_resize(width, height, scale)
+}
+
+js fn radish_web_frame(delta_ms: f64): i32 {
+    browser_frame(delta_ms)
+}
+
+js fn radish_web_event(kind: i32, x: f64, y: f64, a: i32, b: i32): i32 {
+    browser_event(kind, x, y, a, b)
+}
+
+js fn radish_web_stop(): i32 {
+    browser_stop()
+}

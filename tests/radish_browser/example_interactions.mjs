@@ -28,6 +28,16 @@ export async function verifyExample(id, card, { semantic, until }) {
     };
 
     switch (id) {
+        case "peaks":
+        case "loom": {
+            const canvas = card.querySelector("canvas");
+            const before = canvas.toDataURL();
+            await click(id === "peaks" ? "Night" : "Inks", "button");
+            await until(id + " palette changed", () => canvas.toDataURL() !== before);
+            await click(id === "peaks" ? "Dusk" : "Reset", "button");
+            await until(id + " palette restored", () => canvas.toDataURL() === before);
+            break;
+        }
         case "counter":
             // Restart and original click are checked by the gallery runner.
             break;

@@ -1,10 +1,12 @@
 ---
-import '@fontsource/schibsted-grotesk/latin-400.css';
-import '@fontsource/schibsted-grotesk/latin-500.css';
-import '@fontsource/schibsted-grotesk/latin-700.css';
+import '@fontsource-variable/dm-sans';
+import '@fontsource-variable/nunito';
+import '@fontsource-variable/fraunces';
+import '@fontsource-variable/fraunces/wght-italic.css';
 import '@fontsource/fragment-mono/latin-400.css';
 import '../styles/theme.css';
 import '../styles/desktop-ui.css';
+import '../styles/radish-docs.css';
 
 const { title, description, page = 'home', headings = [] } = Astro.props;
 const base = import.meta.env.BASE_URL;
@@ -14,13 +16,56 @@ const preview = new URL(base + 'social.png', Astro.site ?? Astro.url).href;
 const fromRadish = (path = '') => base + 'radish/' + path;
 const docs = page === 'docs';
 const nav = [
-    { id: 'home', label: 'Overview', href: fromRadish() },
     { id: 'examples', label: 'Examples', href: fromRadish('examples/') },
     { id: 'architecture', label: 'Architecture', href: fromRadish('architecture/') },
     { id: 'docs', label: 'Docs', href: fromRadish('docs/') },
 ];
 const docsPath = (path: string) => Astro.url.pathname.replace(/\/$/, '') === fromRadish(path).replace(/\/$/, '');
 const inDocs = (path: string) => Astro.url.pathname.includes(path);
+const docGroups = [
+    {
+        id: 'start',
+        label: 'Start',
+        items: [
+            { label: 'Get started', href: 'docs/', match: () => docsPath('docs/') },
+            { label: 'Migrate to Radish', href: 'docs/migration/', match: () => inDocs('/docs/migration') },
+        ],
+    },
+    {
+        id: 'build',
+        label: 'Build',
+        items: [
+            { label: 'Build typed forms', href: 'docs/forms/', match: () => inDocs('/docs/forms') },
+            { label: 'Use large data views', href: 'docs/data/', match: () => inDocs('/docs/data') },
+            { label: 'Rendering and custom widgets', href: 'docs/rendering/', match: () => inDocs('/docs/rendering') },
+            { label: 'Style and inspect', href: 'docs/styling/', match: () => inDocs('/docs/styling') },
+            { label: 'Play and record audio', href: 'docs/audio/', match: () => inDocs('/docs/audio') },
+        ],
+    },
+    {
+        id: 'run',
+        label: 'Run',
+        items: [
+            { label: 'Run on the desktop', href: 'docs/desktop/', match: () => inDocs('/docs/desktop') },
+            { label: 'Run in the browser', href: 'docs/browser/', match: () => inDocs('/docs/browser') },
+            { label: 'Connect to a service', href: 'docs/full-stack/', match: () => inDocs('/docs/full-stack') },
+        ],
+    },
+    {
+        id: 'ship',
+        label: 'Ship',
+        items: [
+            { label: 'Test and capture', href: 'docs/testing/', match: () => inDocs('/docs/testing') },
+            { label: 'Support status', href: 'docs/status/', match: () => inDocs('/docs/status') },
+        ],
+    },
+];
+const allDocs = docGroups.flatMap((group) => group.items.map((item) => ({ ...item, group })));
+const currentDocIndex = docs ? allDocs.findIndex((item) => item.match()) : -1;
+const currentDocGroup = currentDocIndex >= 0 ? allDocs[currentDocIndex].group : docGroups[0];
+const prevDoc = currentDocIndex > 0 ? allDocs[currentDocIndex - 1] : null;
+const nextDoc = currentDocIndex >= 0 && currentDocIndex < allDocs.length - 1 ? allDocs[currentDocIndex + 1] : null;
+const tocHeadings = headings.filter((h: { depth: number; slug: string; text: string }) => h.depth === 2);
 ---
 <!doctype html>
 <html lang="en" data-theme="light">
@@ -83,11 +128,8 @@ const inDocs = (path: string) => Astro.url.pathname.includes(path);
                                 <path fill="currentColor" d="M12 3a9 9 0 0 0 0 18Z" />
                             </svg>
                         </button>
-                        <a href={base} class="radish-carrot">
-                            <span>Carrot</span>
-                            <img src={base + 'logo.svg'} width="22" height="22" alt="" aria-hidden="true" />
-                            <span class="radish-carrot-arrow" aria-hidden="true">↗</span>
-                        </a>
+                        <a class="pop-github" href="https://github.com/RicardoMilos7/carrot/tree/main/packages/radish">GitHub ↗</a>
+
                     </div>
                 </div>
             </header>
@@ -96,32 +138,74 @@ const inDocs = (path: string) => Astro.url.pathname.includes(path);
                     <div class="radish-docs">
                         <aside class="radish-docs-side">
                             <nav class="radish-docs-nav" aria-label="Radish documentation">
-                                <p class="radish-docs-nav-title">Handbook</p>
-                                <a href={fromRadish('docs/')} aria-current={docsPath('docs/') ? 'page' : undefined}>Get started</a>
-                                <a href={fromRadish('docs/migration/')} aria-current={inDocs('/docs/migration') ? 'page' : undefined}>Migrate to Radish</a>
-                                <a href={fromRadish('docs/desktop/')} aria-current={inDocs('/docs/desktop') ? 'page' : undefined}>Run on the desktop</a>
-                                <a href={fromRadish('docs/browser/')} aria-current={inDocs('/docs/browser') ? 'page' : undefined}>Run in the browser</a>
-                                <a href={fromRadish('docs/full-stack/')} aria-current={inDocs('/docs/full-stack') ? 'page' : undefined}>Connect to a service</a>
-                                <a href={fromRadish('docs/forms/')} aria-current={inDocs('/docs/forms') ? 'page' : undefined}>Build typed forms</a>
-                                <a href={fromRadish('docs/data/')} aria-current={inDocs('/docs/data') ? 'page' : undefined}>Use large data views</a>
-                                <a href={fromRadish('docs/rendering/')} aria-current={inDocs('/docs/rendering') ? 'page' : undefined}>Rendering and custom widgets</a>
-                                <a href={fromRadish('docs/styling/')} aria-current={inDocs('/docs/styling') ? 'page' : undefined}>Style and inspect</a>
-                                <a href={fromRadish('docs/status/')} aria-current={inDocs('/docs/status') ? 'page' : undefined}>Support status</a>
-                                <a href={fromRadish('docs/testing/')} aria-current={inDocs('/docs/testing') ? 'page' : undefined}>Test and capture</a>
+                                <div class="radish-docs-nav-head">
+                                    <p class="radish-docs-nav-title">Handbook</p>
+                                    <span class="radish-docs-nav-count">{allDocs.length}</span>
+                                </div>
+                                <div class="radish-docs-nav-body">
+                                    {docGroups.map((group) => (
+                                        <div class="radish-docs-group" data-group={group.id}>
+                                            <span class="radish-docs-group-label">{group.label}</span>
+                                            {group.items.map((item) => (
+                                                <a href={fromRadish(item.href)} aria-current={item.match() ? 'page' : undefined}>
+                                                    {item.label}
+                                                </a>
+                                            ))}
+                                        </div>
+                                    ))}
+                                </div>
                             </nav>
                             <a class="radish-docs-back" href={fromRadish()}>← Radish overview</a>
                         </aside>
                         <article data-pagefind-body>
-                            <p class="dui-eyebrow"><span aria-hidden="true"></span> RADISH DOCS</p>
-                            <h1>{title}</h1>
-                            {headings.some((h) => h.depth === 2) && (
-                                <details class="radish-on-page">
-                                    <summary>On this page</summary>
-                                    <ul>{headings.filter((h) => h.depth === 2).map((h) => <li><a href={'#' + h.slug}>{h.text}</a></li>)}</ul>
-                                </details>
-                            )}
+                            <header class="radish-docs-header" data-group={currentDocGroup.id}>
+                                <p class="radish-docs-eyebrow">
+                                    <span class="radish-docs-eyebrow-dot" aria-hidden="true"></span>
+                                    <span>{currentDocGroup.label} · Radish docs</span>
+                                </p>
+                                <h1>{title}</h1>
+                                {description && <p class="radish-docs-lead">{description}</p>}
+                                {tocHeadings.length > 0 && (
+                                    <details class="radish-on-page">
+                                        <summary>On this page</summary>
+                                        <ul>{tocHeadings.map((h) => <li><a href={'#' + h.slug}>{h.text}</a></li>)}</ul>
+                                    </details>
+                                )}
+                            </header>
                             <slot />
+                            {(prevDoc || nextDoc) && (
+                                <nav class="radish-docs-pager" aria-label="Guide pagination">
+                                    {prevDoc && (
+                                        <a class="radish-docs-pager-link is-prev" href={fromRadish(prevDoc.href)}>
+                                            <span class="radish-docs-pager-kicker">← Previous</span>
+                                            <span class="radish-docs-pager-title">{prevDoc.label}</span>
+                                        </a>
+                                    )}
+                                    {nextDoc && (
+                                        <a class="radish-docs-pager-link is-next" href={fromRadish(nextDoc.href)}>
+                                            <span class="radish-docs-pager-kicker">Next →</span>
+                                            <span class="radish-docs-pager-title">{nextDoc.label}</span>
+                                        </a>
+                                    )}
+                                </nav>
+                            )}
                         </article>
+                        {tocHeadings.length > 0 && (
+                            <aside class="radish-docs-toc" aria-label="On this page">
+                                <div class="radish-docs-toc-card">
+                                    <p class="radish-docs-toc-title">On this page</p>
+                                    <ul>
+                                        {tocHeadings.map((h, index) => (
+                                            <li>
+                                                <a href={'#' + h.slug} data-toc-link={h.slug} class={index === 0 ? 'is-active' : undefined}>
+                                                    {h.text}
+                                                </a>
+                                            </li>
+                                        ))}
+                                    </ul>
+                                </div>
+                            </aside>
+                        )}
                     </div>
                 ) : <slot />}
             </main>
@@ -131,17 +215,18 @@ const inDocs = (path: string) => Astro.url.pathname.includes(path);
                         <img src={fromRadish('mark.svg')} width="30" height="30" alt="" />
                         <div>
                             <strong>Radish</strong>
-                            <p>Desktop UI for Carrot.</p>
+                            <p>Desktop and browser UI for Carrot.</p>
                         </div>
                     </div>
                     <nav class="radish-footer-nav" aria-label="Radish footer">
-                        <a href={fromRadish()}>Overview</a>
+                        <a href={fromRadish()} aria-current={page === 'home' ? 'page' : undefined}>Overview</a>
                         <a href={fromRadish('examples/')}>Examples</a>
                         <a href={fromRadish('architecture/')}>Architecture</a>
                         <a href={fromRadish('docs/')}>Docs</a>
-                        <a href={base} class="radish-footer-carrot">
-                            <img src={base + 'logo.svg'} width="26" height="26" alt="" />
+                        <a href={base} class="radish-carrot">
                             <span>Carrot</span>
+                            <img src={base + 'logo.svg'} width="22" height="22" alt="" aria-hidden="true" />
+                            <span class="radish-carrot-arrow" aria-hidden="true">↗</span>
                         </a>
                         <a href="https://github.com/RicardoMilos7/carrot">GitHub ↗</a>
                     </nav>
@@ -150,5 +235,45 @@ const inDocs = (path: string) => Astro.url.pathname.includes(path);
             </footer>
         </div>
         <script src="../scripts/desktop-ui.ts"></script>
+        {docs && tocHeadings.length > 0 && (
+            <script is:inline>
+                (() => {
+                    const links = [...document.querySelectorAll('[data-toc-link]')];
+                    if (!links.length) return;
+                    const targets = links
+                        .map((link) => document.getElementById(link.dataset.tocLink))
+                        .filter(Boolean);
+                    if (!targets.length) return;
+                    const setActive = (id) => {
+                        for (const link of links) {
+                            link.classList.toggle('is-active', link.dataset.tocLink === id);
+                        }
+                    };
+                    let scheduled = false;
+                    const update = () => {
+                        scheduled = false;
+                        let current = targets[0].id;
+                        if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 40) {
+                            current = targets[targets.length - 1].id;
+                        } else {
+                            for (const target of targets) {
+                                if (target.getBoundingClientRect().top <= 165) current = target.id;
+                                else break;
+                            }
+                        }
+                        setActive(current);
+                    };
+                    const onScroll = () => {
+                        if (!scheduled) {
+                            scheduled = true;
+                            requestAnimationFrame(update);
+                        }
+                    };
+                    update();
+                    window.addEventListener('scroll', onScroll, { passive: true });
+                    window.addEventListener('resize', onScroll, { passive: true });
+                })();
+            </script>
+        )}
     </body>
 </html>
