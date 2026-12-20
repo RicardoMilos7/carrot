@@ -808,6 +808,7 @@ mod tests {
             entry_package: 0,
             entry_module: 0,
             stem: "app".to_string(),
+            foreign: Default::default(),
         };
         assert!(check_grants(&workspace).is_ok(), "a dependency and the entry itself are both acceptable");
 
@@ -818,6 +819,7 @@ mod tests {
             entry_package: 0,
             entry_module: 0,
             stem: "app".to_string(),
+            foreign: Default::default(),
         };
         assert_eq!(check_grants(&workspace).err().unwrap().code, Code::BUILD_CONFIG);
     }

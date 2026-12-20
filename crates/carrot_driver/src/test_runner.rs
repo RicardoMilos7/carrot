@@ -1887,7 +1887,13 @@ mod tests {
     }
 
     fn workspace(entry: usize, packages: Vec<PackageFiles>) -> Workspace {
-        Workspace { packages, entry_package: entry, entry_module: 0, stem: "entry".to_string() }
+        Workspace {
+            packages,
+            entry_package: entry,
+            entry_module: 0,
+            stem: "entry".to_string(),
+            foreign: Default::default(),
+        }
     }
 
     fn attrs() -> Attrs {

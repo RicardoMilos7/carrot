@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 
 pub mod foreign;
+pub mod foreign_cache;
 
 /// One source file of a package.
 pub struct ModuleFile {
@@ -81,6 +82,8 @@ pub struct Workspace {
     pub entry_module: usize,
     /// The name for the object file and the executable.
     pub stem: String,
+    /// Immutable generated dependency sources and offline IDE diagnostics.
+    pub foreign: foreign_cache::Metadata,
 }
 
 /// What a command asks for beyond the manifests: the feature flags of the command line (PKG29, PKG31).
@@ -154,13 +157,13 @@ pub fn in_memory<'a>(files: impl IntoIterator<Item = (&'a str, &'a str)>) -> Res
     let mut loader = Loader::new(None);
     let root = loader.add_node(PathBuf::new(), PathBuf::from("<memory>"), manifest)?;
     loader.activate(root, false, &FeatureRequest::default())?;
-    let mut packages = loader.into_packages(Some(modules))?;
+    let (mut packages, foreign) = loader.into_packages(Some(modules))?;
     // The in-memory entry module answers `use <package>` itself, as the old in-memory package did.
     if let Some(entry) = packages.get_mut(root) {
         entry.root_module = Some(entry_module);
     }
     attach_std(&mut packages);
-    Ok(Workspace { packages, entry_package: root, entry_module, stem: "app".to_string() })
+    Ok(Workspace { packages, entry_package: root, entry_module, stem: "app".to_string(), foreign })
 }
 
 /// A manifest with a name and nothing else: no dependencies, features, or links.
@@ -278,13 +281,13 @@ pub fn load_members(dirs: &[PathBuf], mode: EntryMode, request: &FeatureRequest)
         roots.push(root);
     }
     let entry_package = roots[0];
-    let packages = loader.into_packages(None)?;
+    let (packages, foreign) = loader.into_packages(None)?;
     let entry = &packages[entry_package];
     let entry_module = entry.modules.iter().position(|m| m.path == ["main"]).or(entry.root_module).unwrap_or(0);
     let stem = entry.name.clone();
     let mut packages = packages;
     attach_std(&mut packages);
-    Ok(Workspace { packages, entry_package, entry_module, stem })
+    Ok(Workspace { packages, entry_package, entry_module, stem, foreign })
 }
 
 /// The manifest fragment of a script (`spec/scripts.md`, SC3): the dependency entries of the leading `//!` doc
@@ -415,7 +418,7 @@ fn load_impl(
             None => None,
         };
         loader.activate(root, dev, request)?;
-        let mut packages = loader.into_packages(None)?;
+        let (mut packages, foreign) = loader.into_packages(None)?;
         if let Some(selected) = &selected_bin {
             let entry_pkg = &mut packages[root];
             // Isolate the selected binary from `src/main.ct` and any other explicit `[[bin]]` entry files.
@@ -446,7 +449,7 @@ fn load_impl(
         };
         let stem = selected_bin.map(|b| b.name).unwrap_or_else(|| package.name.clone());
         attach_std(&mut packages);
-        Ok(Workspace { packages, entry_package: root, entry_module, stem })
+        Ok(Workspace { packages, entry_package: root, entry_module, stem, foreign })
     } else if target.is_file() {
         if bin.is_some() {
             return Err(format!("{}: a one-file target has no `[[bin]]` targets", source_path_text(target)));
@@ -517,9 +520,9 @@ fn load_impl(
         let mut loader = Loader::new(None);
         let root = loader.add_node(base.to_path_buf(), target.to_path_buf(), script_manifest)?;
         loader.activate(root, false, request)?;
-        let mut packages = loader.into_packages(Some(vec![script]))?;
+        let (mut packages, foreign) = loader.into_packages(Some(vec![script]))?;
         attach_std(&mut packages);
-        Ok(Workspace { packages, entry_package: root, entry_module: 0, stem })
+        Ok(Workspace { packages, entry_package: root, entry_module: 0, stem, foreign })
     } else {
         Err(format!("cannot open {}: no such file or directory", target.display()))
     }
@@ -706,20 +709,47 @@ pub fn official_names() -> Vec<String> {
 /// modules. The result is sorted. A module a build script produced is not on disk when the
 /// package is loaded, so it cannot bring one in on its own (PKG18).
 pub fn implicit_official_deps(dir: &Path, manifest: &Manifest) -> Vec<String> {
-    implicit_official_deps_with(dir, manifest, &HashMap::new())
+    let cached = foreign_cache::load(dir, manifest, carrot_tir::target::current().triple());
+    implicit_official_deps_with(dir, manifest, &HashMap::new(), &cached.bindings)
 }
 
 /// [`implicit_official_deps`] with the text of files an editor has open, which replaces the copy on disk: the LSP
 /// must see a `use json` that has not been saved (`spec/lsp.md`).
-fn implicit_official_deps_with(dir: &Path, manifest: &Manifest, texts: &HashMap<String, String>) -> Vec<String> {
+fn implicit_official_deps_with(
+    dir: &Path,
+    manifest: &Manifest,
+    texts: &HashMap<String, String>,
+    generated: &[foreign_cache::Binding],
+) -> Vec<String> {
     let official = official_names();
     if official.is_empty() {
         return Vec::new();
     }
     let src = dir.join("src");
-    let declared: BTreeSet<String> =
-        manifest.deps.iter().chain(&manifest.dev_deps).map(|dep| dep.name.clone()).collect();
+    let declared: BTreeSet<String> = manifest
+        .deps
+        .iter()
+        .chain(&manifest.dev_deps)
+        .map(|dep| dep.name.clone())
+        .chain(manifest.foreign.iter().map(|dep| dep.alias.clone()))
+        .collect();
     let mut used = BTreeSet::new();
+    let target = carrot_tir::target::current();
+    // Common adapter dependencies must not appear/disappear when a generated source is (re)prepared.
+    for dependency in manifest.foreign.iter().filter(|dep| dep.kind.supports_target(target.triple())) {
+        use foreign::Kind;
+        let adapters: &[&str] = match dependency.kind {
+            Kind::Npm if target.is_browser() => &["browser", "json"],
+            Kind::Npm => &["javascript"],
+            Kind::Pypi => &["python"],
+            Kind::Maven => &["kotlin"],
+            Kind::Crates => &[],
+        };
+        used.extend(adapters.iter().map(|name| (*name).to_string()));
+    }
+    for binding in generated {
+        used.extend(used_package_names(&binding.source));
+    }
     let mut files = Vec::new();
     collect_source_files(&src, &mut files);
     for file in files {
@@ -828,14 +858,6 @@ fn official_dependency(name: String) -> Dependency {
     }
 }
 
-/// Adds the official packages `manifest` imports to its dependencies before the graph is activated. `texts` are the
-/// open documents, which replace the files on disk for the scan.
-fn add_implicit_official_deps(manifest: &mut Manifest, dir: &Path, texts: &HashMap<String, String>) {
-    for name in implicit_official_deps_with(dir, manifest, texts) {
-        manifest.deps.push(official_dependency(name));
-    }
-}
-
 /// Adds the official packages a script imports (`use json`) to its manifest. A script has no directory to scan, so
 /// the script's own text is scanned instead.
 fn add_implicit_official_deps_in_text(manifest: &mut Manifest, text: &str) {
@@ -888,6 +910,7 @@ struct Node {
     dir: PathBuf,
     manifest_path: PathBuf,
     manifest: Manifest,
+    foreign: foreign_cache::Snapshot,
     state: Activation,
     /// The dependencies this package loads in this build: `(name used by use, node)`, in declaration order.
     edges: Vec<(String, usize)>,
@@ -941,9 +964,8 @@ impl Loader {
     /// Adds the entry package in `dir` (canonical), read from its `carrot.toml`.
     fn add_root(&mut self, dir: &Path) -> Result<usize, String> {
         let manifest_path = dir.join("carrot.toml");
-        let mut manifest = parse_manifest(&manifest_path)?;
+        let manifest = parse_manifest(&manifest_path)?;
         manifest.check_compiler_version(&manifest_path)?;
-        add_implicit_official_deps(&mut manifest, dir, &self.texts);
         let own_patches = manifest.patches.clone();
         let id = self.add_node(dir.to_path_buf(), manifest_path, manifest)?;
         self.register_patches(&own_patches, dir)?;
@@ -980,7 +1002,7 @@ impl Loader {
     }
 
     /// Adds a package whose manifest is already read. Its name must be unique in the build (PKG1).
-    fn add_node(&mut self, dir: PathBuf, manifest_path: PathBuf, manifest: Manifest) -> Result<usize, String> {
+    fn add_node(&mut self, dir: PathBuf, manifest_path: PathBuf, mut manifest: Manifest) -> Result<usize, String> {
         if let Some(previous) = self.names.get(&manifest.name)
             && *previous != dir
         {
@@ -994,7 +1016,20 @@ impl Loader {
         self.names.insert(manifest.name.clone(), dir.clone());
         let id = self.nodes.len();
         self.by_dir.insert(dir.clone(), id);
-        self.nodes.push(Node { dir, manifest_path, manifest, state: Activation::default(), edges: Vec::new() });
+        let foreign = foreign_cache::load(&dir, &manifest, carrot_tir::target::current().triple());
+        if manifest_path.file_name().is_some_and(|name| name == "carrot.toml") {
+            for name in implicit_official_deps_with(&dir, &manifest, &self.texts, &foreign.bindings) {
+                manifest.deps.push(official_dependency(name));
+            }
+        }
+        self.nodes.push(Node {
+            dir,
+            manifest_path,
+            manifest,
+            foreign,
+            state: Activation::default(),
+            edges: Vec::new(),
+        });
         Ok(id)
     }
 
@@ -1005,9 +1040,8 @@ impl Loader {
             return Ok(id);
         }
         let manifest_path = dir.join("carrot.toml");
-        let mut manifest = parse_manifest(&manifest_path)?;
+        let manifest = parse_manifest(&manifest_path)?;
         manifest.check_compiler_version(&manifest_path)?;
-        add_implicit_official_deps(&mut manifest, &dir, &self.texts);
         self.add_node(dir, manifest_path, manifest)
     }
 
@@ -1197,10 +1231,14 @@ impl Loader {
 
     /// The packages of the build, in node order (the entry package first). A script's or an in-memory program's
     /// package is `root_modules` (its files, and no manifest on disk), so its modules are not read from a directory.
-    fn into_packages(self, root_modules: Option<Vec<ModuleFile>>) -> Result<Vec<PackageFiles>, String> {
+    fn into_packages(
+        self,
+        root_modules: Option<Vec<ModuleFile>>,
+    ) -> Result<(Vec<PackageFiles>, foreign_cache::Metadata), String> {
         let mut root_modules = root_modules;
         let mut packages = Vec::with_capacity(self.nodes.len());
-        for (id, node) in self.nodes.iter().enumerate() {
+        let mut foreign = foreign_cache::Metadata::default();
+        for (id, mut node) in self.nodes.into_iter().enumerate() {
             let manifest = &node.manifest;
             // A script is the root of its build: its files are its only modules, and it has no directory.
             let script_modules = if id == 0 { root_modules.take() } else { None };
@@ -1237,6 +1275,39 @@ impl Loader {
                     text: Some(Cow::Owned(features::module_text(&entries))),
                 });
             }
+            if !manifest.foreign.is_empty() {
+                let declarations =
+                    manifest.foreign.iter().map(|dep| (dep.alias.as_str(), dep.line)).collect::<BTreeMap<_, _>>();
+                foreign
+                    .aliases
+                    .insert(node.dir.clone(), declarations.keys().map(|alias| (*alias).to_string()).collect());
+                foreign.issues.append(&mut node.foreign.issues);
+                for binding in node.foreign.bindings {
+                    if modules.iter().any(|m| m.path.first() == Some(&binding.alias))
+                        || node.edges.iter().any(|(name, _)| *name == binding.alias)
+                        || manifest.rust.crates.iter().any(|(name, _)| *name == binding.alias)
+                    {
+                        let line = declarations.get(binding.alias.as_str()).copied().unwrap_or(1);
+                        let message = format!(
+                            "Foreign dependency `{}` conflicts with an existing module or dependency. Choose a different alias.",
+                            binding.alias
+                        );
+                        foreign.issues.push(foreign_cache::Issue {
+                            manifest: node.manifest_path.clone(),
+                            alias: binding.alias,
+                            line,
+                            message,
+                        });
+                        continue;
+                    }
+                    foreign.modules.insert(source_path_text(&binding.path), binding.origins);
+                    modules.push(ModuleFile {
+                        path: vec![binding.alias],
+                        file: binding.path,
+                        text: Some(Cow::Owned(binding.source)),
+                    });
+                }
+            }
             packages.push(PackageFiles {
                 name: manifest.name.clone(),
                 dir: if is_script { None } else { Some(node.dir.clone()) },
@@ -1251,7 +1322,7 @@ impl Loader {
                 edition: manifest.edition,
             });
         }
-        Ok(packages)
+        Ok((packages, foreign))
     }
 
     /// The directory a dependency's package is in: its path, or the checkout of the commit the lockfile pins.

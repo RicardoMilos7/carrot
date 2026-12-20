@@ -231,6 +231,7 @@ dependencies = [
  "carrot_ctlib",
  "carrot_diag",
  "carrot_interp",
+ "carrot_json",
  "carrot_sema",
  "carrot_sha256",
  "carrot_syntax",

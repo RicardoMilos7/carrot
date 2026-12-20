@@ -49,6 +49,7 @@ pub fn standalone(files: &[(&str, &str)]) -> Db {
         entry_package: 0,
         entry_module: entry,
         stem: "app".to_string(),
+        foreign: Default::default(),
     };
     let texts: HashMap<PathBuf, String> =
         files.iter().map(|(path, text)| (PathBuf::from(path), (*text).to_string())).collect();
