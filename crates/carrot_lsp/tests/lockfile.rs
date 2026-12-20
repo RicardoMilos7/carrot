@@ -194,6 +194,17 @@ fn a_lockfile_can_be_deleted_broken_and_created_again() {
     fs::write(project.root().join("carrot.lock"), format!("<<<<<<< ours\n{}", lock_text(V2, ""))).unwrap();
     lock_changed(&mut client, &project.root(), &[2]);
     says(&client.diagnostics(&app, reported), "merge conflict marker");
+    // Flush anything else emitted while reloading the broken workspace and make sure `app` was not published twice.
+    client.call("carrot/status", Json::Null);
+    assert!(
+        !client.inbox.iter().any(|m| {
+            m.get("method").as_str() == Some("textDocument/publishDiagnostics")
+                && m.at(&["params", "uri"]).as_str() == Some(app.as_str())
+                && !m.at(&["params", "diagnostics"]).as_array().is_empty()
+        }),
+        "duplicate broken diagnostic for `app`: {:?}",
+        client.inbox.iter().map(Json::to_text).collect::<Vec<_>>()
+    );
     client.inbox.clear();
     project.lock(V2, "");
     lock_changed(&mut client, &project.root(), &[2]);

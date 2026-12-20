@@ -887,7 +887,7 @@ impl Server {
                         self.publish_empty(&path);
                     }
                 }
-                self.publish_broken();
+                self.publish_broken(root);
                 None
             }
         }
@@ -988,7 +988,14 @@ impl Server {
             self.published.remove(&root);
         }
         if self.owner(&key).is_none() {
-            self.publish_broken();
+            let file = Path::new(&key);
+            let root = project::root_of(file);
+            if self.broken.contains_key(&root) {
+                self.publish_broken(&root);
+            } else {
+                let own = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+                self.publish_broken(&own);
+            }
         }
     }
 
@@ -1360,24 +1367,24 @@ impl Server {
     }
 
     /// Shows a package that failed to load on its open files: one error at the start of each.
-    fn publish_broken(&mut self) {
-        let mut out = Vec::new();
-        for (path, doc) in &self.docs {
-            let root = project::root_of(Path::new(path));
-            if let Some(message) = self.broken.get(&root) {
-                let diagnostic = Json::obj()
-                    .with("range", text::range_json(0, 0, 0, 0))
-                    .with("severity", 1)
-                    .with("source", "carrot")
-                    .with("message", format!("cannot load the package: {message}"));
-                out.push(
-                    Json::obj()
-                        .with("uri", doc.uri.as_str())
-                        .with("version", doc.version)
-                        .with("diagnostics", Json::Arr(vec![diagnostic])),
-                );
-            }
-        }
+    fn publish_broken(&mut self, root: &Path) {
+        let Some(message) = self.broken.get(root) else { return };
+        let diagnostic = Json::obj()
+            .with("range", text::range_json(0, 0, 0, 0))
+            .with("severity", 1)
+            .with("source", "carrot")
+            .with("message", format!("cannot load the package: {message}"));
+        let out: Vec<Json> = self
+            .docs
+            .iter()
+            .filter(|(path, _)| project::root_of(Path::new(path)) == root)
+            .map(|(_, doc)| {
+                Json::obj()
+                    .with("uri", doc.uri.as_str())
+                    .with("version", doc.version)
+                    .with("diagnostics", Json::Arr(vec![diagnostic.clone()]))
+            })
+            .collect();
         for params in out {
             self.notify("textDocument/publishDiagnostics", params);
         }
