@@ -160,6 +160,17 @@ async function exercise({app, root, snapshots}, expected) {
     pointer(app.canvas, checkbox);
     await until("updated checkbox semantics",
         () => named(root, "Enabled", "checkbox")?.getAttribute("aria-checked") === "true");
+    const keyboardCheckbox = named(root, "Enabled", "checkbox");
+    keyboardCheckbox.focus();
+    await until("semantic focus reached the guest", () => named(root, "Enabled", "checkbox")
+        ?.dataset.radishFocused === "true");
+    key(keyboardCheckbox, " ", {code: "Space"});
+    await until("semantic keyboard activation",
+        () => named(root, "Enabled", "checkbox")?.getAttribute("aria-checked") === "false");
+    app.canvas.focus();
+    key(app.canvas, "Tab", {code: "Tab"});
+    await until("Tab navigated to the next Radish control", () => named(root, "Focus name", "button")
+        ?.dataset.radishFocused === "true");
 
     // Model-issued focus, ordinary text, IME pre-edit vs commit, and field-local Enter.
     pointer(app.canvas, named(root, "Focus name", "button"));
@@ -181,6 +192,19 @@ async function exercise({app, root, snapshots}, expected) {
     await model(root, "Name: Ada日本");
     key(document.activeElement, "Enter", {code: "Enter"});
     await model(root, "Submitted: 1 Ada日本");
+    const outsideFocus = document.createElement("button");
+    outsideFocus.textContent = "Outside Radish";
+    root.after(outsideFocus);
+    try {
+        outsideFocus.focus();
+        await until("focus leaving the mount disengaged its input", () => ime.hidden
+            && document.activeElement === outsideFocus);
+        key(outsideFocus, "Enter", {code: "Enter"});
+        await nextFrame();
+        assert(named(root, "Submitted: 1 Ada日本"), "An unrelated page key was delivered to Radish");
+    } finally {
+        outsideFocus.remove();
+    }
 
     const scroll = named(root, "Scrollable rows");
     const end = named(root, "Scroll end");

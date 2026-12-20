@@ -133,7 +133,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="carrot-radish-browser-") as directory:
         root = Path(directory).resolve()
         env["CARROT_TARGET_DIR"] = os.fspath(root / "target")
-        env["CARROT_HOME"] = os.fspath(root / "carrot-home")
+        env.setdefault("CARROT_HOME", os.fspath(root / "carrot-home"))
         if not args.site_only:
             check_host(engine, browser, root, env)
         if carrot is not None:

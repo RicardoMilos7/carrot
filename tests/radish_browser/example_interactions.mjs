@@ -94,7 +94,7 @@ export async function verifyExample(id, card, { semantic, until }) {
             await click("Remove Wash the radishes", "button");
             await seen("Task removed");
             await gone("Wash the radishes");
-            await click("Undo", "button");
+            await click("Undo: Task removed", "button");
             await seen("Wash the radishes");
             await gone("Task removed");
             break;
