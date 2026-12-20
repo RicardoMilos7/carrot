@@ -107,8 +107,8 @@ def run(work, host, carrot, swift, dotnet):
         shutil.copyfile(fixture / "src/generated/CarrotExports.swift", dst / "CarrotExports.swift")
         # SwiftPM is used only to build this opt-in example against the public Hummingbird release.
         # Neither Carrot's dependency resolver nor its language server uses SwiftPM here.
-        command([swift, "package", "resolve"], server, "SwiftPM dependency resolution")
-        command([swift, "build", "--jobs", "2"], server, "Swift host build")
+        command([swift, "package", "resolve", "--force-resolved-versions"], server, "SwiftPM dependency resolution")
+        command([swift, "build", "--force-resolved-versions", "--jobs", "2"], server, "Swift host build")
         smoke([server / ".build/debug/Feed", runner], server, "Hummingbird")
 
 
