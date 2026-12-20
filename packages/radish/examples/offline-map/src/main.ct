@@ -1,0 +1,138 @@
+use std.env
+
+use images.{Format, Image, Limits, decode_format, save}
+use radish.{Align, App, DisplayList, Driver, Element, Rect, Renderer, button, canvas, column, row, text}
+
+use mbtiles.{Archive, Coordinate, RasterFormat}
+
+error enum DemoError {
+    Usage "usage: offline_map ARCHIVE.mbtiles [CAPTURE.png]",
+    Archive "cannot open the local raster MBTiles archive",
+}
+
+enum Msg : Copy, Clone {
+    West,
+    East,
+    North,
+    South,
+    In,
+    Out,
+}
+
+struct Demo {
+    archive: Archive,
+    coord: Coordinate,
+    raster: Option<Shared<Image>>,
+    status: String,
+}
+
+Demo {
+    fn refresh(&mut self) {
+        self.raster = Option.None
+        self.status = match self.archive.raster(self.coord) {
+            Result.Ok(Option.Some(bytes)) => {
+                let format = match self.archive.format {
+                    RasterFormat.Png => Format.Png,
+                    RasterFormat.Jpeg => Format.Jpeg,
+                }
+                match decode_format(
+                    bytes.as_slice(),
+                    format,
+                    Limits { max_width: 1024, max_height: 1024, max_decoded_bytes: 4194304 },
+                ) {
+                    Result.Ok(image) => {
+                        self.raster = Option.Some(Shared.new(image))
+                        "Local raster tile"
+                    }
+                    Result.Err(_) => "Tile image is corrupt or exceeds decoded dimensions",
+                }
+            }
+            Result.Ok(Option.None) => "No tile at this coordinate",
+            Result.Err(_) => "Archive tile unavailable",
+        }.to_string()
+    }
+}
+
+fn paint(frame: &mut DisplayList, area: Rect, image: Option<Shared<Image>>) {
+    frame.rect(area.x, area.y, area.width, area.height, 0.0, 0x182637ff)
+    match image {
+        Option.Some(tile) => {
+            let side = area.width.min(area.height)
+            frame.image(tile, area.x + (area.width - side) / 2.0, area.y + (area.height - side) / 2.0, side, side)
+        }
+        Option.None => {}
+    }
+}
+
+Demo : App<Msg> {
+    fn view(&self): Element<Msg> {
+        let image = self.raster.clone()
+        let coordinate = format("XYZ {}/{}/{}  {}", self.coord.z, self.coord.x, self.coord.y, self.status)
+        column([
+            text<Msg>("Offline raster map"),
+            row([
+                button("West").on_press(Msg.West),
+                button("East").on_press(Msg.East),
+                button("North").on_press(Msg.North),
+                button("South").on_press(Msg.South),
+                button("Zoom +").on_press(Msg.In),
+                button("Zoom −").on_press(Msg.Out),
+            ]).spacing(6.0),
+            text<Msg>(coordinate.as_str()),
+            canvas<Msg>(360.0, 360.0, |frame, area| paint(frame, area, image.clone())).named("Raster map viewport"),
+            text<Msg>(self.archive.attribution.as_str()),
+        ]).padding(14.0).spacing(8.0).align_children(Align.Stretch)
+    }
+
+    fn update(&mut self, message: Msg) {
+        let last = ((1 as i64) << (self.coord.z as u32)) - 1
+        match message {
+            Msg.West => self.coord.x = (self.coord.x - 1).max(0),
+            Msg.East => self.coord.x = (self.coord.x + 1).min(last),
+            Msg.North => self.coord.y = (self.coord.y - 1).max(0),
+            Msg.South => self.coord.y = (self.coord.y + 1).min(last),
+            Msg.In => {
+                if self.coord.z < 30 {
+                    self.coord.z += 1
+                    self.coord.x *= 2
+                    self.coord.y *= 2
+                }
+            }
+            Msg.Out => {
+                if self.coord.z > 0 {
+                    self.coord.z -= 1
+                    self.coord.x /= 2
+                    self.coord.y /= 2
+                }
+            }
+        }
+        self.refresh()
+    }
+}
+
+fn main(): Result<()> {
+    let args = env.args()
+    if args.len() < 2 || args.len() > 3 {
+        return Result.Err(DemoError.Usage)
+    }
+    let archive = Archive.open(args[1].as_str()).map_err(|_| DemoError.Archive)?
+    let mut demo = Demo {
+        archive: archive,
+        coord: Coordinate { z: 0, x: 0, y: 0 },
+        raster: Option.None,
+        status: "".to_string(),
+    }
+    demo.refresh()
+    if args.len() == 3 {
+        // Verify the bounds and TMS flip by capturing the southeast tile at zoom 1.
+        demo.update(Msg.In)
+        demo.update(Msg.East)
+        demo.update(Msg.South)
+        let driver = Driver<Demo, Msg>.new(demo, 520.0, 510.0)
+        let mut renderer = Renderer.new()
+        let capture = renderer.capture_scene(&driver.program.tree, 520, 510, 1.0, Option.None)?
+        save(&capture.image, args[2].as_str())?
+        return Result.Ok(())
+    }
+    radish.run<Demo, Msg>(demo, "Radish offline raster map")
+}

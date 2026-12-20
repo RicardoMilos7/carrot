@@ -1,0 +1,141 @@
+// Local raster MBTiles 1.x reader. SQL never returns an oversized payload to the Carrot SQLite driver.
+use db.{DbError, Value}
+use sqlite.{Database, Options}
+
+enum TileError {
+    Database(DbError),
+    InvalidCoordinate,
+    InvalidPath,
+    UnsupportedFormat,
+    InvalidMetadata,
+    DuplicateTile,
+    InvalidTile,
+    TileTooLarge,
+}
+
+enum RasterFormat : Copy, Clone {
+    Png,
+    Jpeg,
+}
+
+struct Archive {
+    database: Database,
+    format: RasterFormat,
+    attribution: String,
+}
+
+struct Coordinate : Copy, Clone {
+    z: i32,
+    x: i64,
+    y: i64,
+}
+
+Coordinate {
+    /// Converts the public top-origin XYZ row into the bottom-origin MBTiles row.
+    fn tms_row(self): Result<i64, TileError> {
+        if self.z < 0 || self.z > 30 {
+            return Result.Err(TileError.InvalidCoordinate)
+        }
+        let size = (1 as i64) << (self.z as u32)
+        if self.x < 0 || self.x >= size || self.y < 0 || self.y >= size {
+            return Result.Err(TileError.InvalidCoordinate)
+        }
+        Result.Ok(size - 1 - self.y)
+    }
+}
+
+Archive {
+    /// Open an explicit local file, without creating it or accepting SQLite URI options.
+    fn open(path: str): Result<Archive, TileError> {
+        if path.is_empty() || path == ":memory:" || path.starts_with("file:") {
+            return Result.Err(TileError.InvalidPath)
+        }
+        let mut options = Options.new(path)
+        options.read_only = true
+        options.create = false
+        options.busy_timeout = Duration.from_millis(150)
+        options.init.clear()
+        options.init.push("PRAGMA trusted_schema = OFF".to_string())
+        Archive.from_database(options.open().map_err(|why| TileError.Database(why))?)
+    }
+
+    fn from_database(database: Database): Result<Archive, TileError> {
+        let mut database = database
+        let formats = database
+            .query(
+                "SELECT CASE WHEN typeof(value) = 'text' AND length(CAST(value AS BLOB)) <= 16 THEN value ELSE NULL END FROM metadata WHERE name = 'format' LIMIT 2",
+                List<Value>.new().as_slice(),
+            )
+            .map_err(|why| TileError.Database(why))?
+        if formats.len() != 1 {
+            return Result.Err(TileError.InvalidMetadata)
+        }
+        let value = formats.rows[0].text(0).map_err(|_| TileError.InvalidMetadata)?
+        let format = match value.as_str() {
+            "png" => RasterFormat.Png,
+            "jpg" => RasterFormat.Jpeg,
+            "jpeg" => RasterFormat.Jpeg,
+            _ => return Result.Err(TileError.UnsupportedFormat),
+        }
+        let attributions = database
+            .query(
+                "SELECT CASE WHEN typeof(value) = 'text' AND length(CAST(value AS BLOB)) <= 8192 THEN value ELSE NULL END FROM metadata WHERE name = 'attribution' LIMIT 2",
+                List<Value>.new().as_slice(),
+            )
+            .map_err(|why| TileError.Database(why))?
+        if attributions.len() > 1 {
+            return Result.Err(TileError.InvalidMetadata)
+        }
+        let attribution = if attributions.len() == 1 {
+            attributions.rows[0].text(0).map_err(|_| TileError.InvalidMetadata)?
+        } else {
+            "".to_string()
+        }
+        Result.Ok(Archive { database: database, format: format, attribution: attribution })
+    }
+
+    /// Missing coordinates return None. The archive is never assumed to have every tile.
+    /// Returned compressed bytes are capped at 2 MiB. The consumer must still bound decoded dimensions.
+    fn raster(&mut self, coord: Coordinate): Result<Option<List<u8>>, TileError> {
+        let y = coord.tms_row()?
+        let values = [Value.Int(coord.z as i64), Value.Int(coord.x), Value.Int(y)].to_list()
+        let rows = self.database
+            .query(
+                "SELECT CASE WHEN typeof(tile_data) = 'blob' THEN length(tile_data) ELSE -1 END, CASE WHEN typeof(tile_data) = 'blob' AND length(tile_data) BETWEEN 1 AND 2097152 THEN tile_data ELSE NULL END FROM tiles WHERE zoom_level = ? AND tile_column = ? AND tile_row = ? LIMIT 2",
+                values.as_slice(),
+            )
+            .map_err(|why| TileError.Database(why))?
+        if rows.len() == 0 {
+            return Result.Ok(Option.None)
+        }
+        if rows.len() > 1 {
+            return Result.Err(TileError.DuplicateTile)
+        }
+        let length = rows.rows[0].int(0).map_err(|why| TileError.Database(why))?
+        if length > 2097152 {
+            return Result.Err(TileError.TileTooLarge)
+        }
+        if length <= 0 {
+            return Result.Err(TileError.InvalidTile)
+        }
+        let bytes = rows.rows[0].bytes(1).map_err(|why| TileError.Database(why))?
+        let data = bytes.as_slice()
+        let matches = match self.format {
+            RasterFormat.Png =>
+                data.len() >= 8
+                && data[0] == 137
+                && data[1] == 80
+                && data[2] == 78
+                && data[3] == 71
+                && data[4] == 13
+                && data[5] == 10
+                && data[6] == 26
+                && data[7] == 10,
+            RasterFormat.Jpeg => data.len() >= 4 && data[0] == 255 && data[1] == 216 && data[2] == 255,
+        }
+        if !matches {
+            return Result.Err(TileError.InvalidTile)
+        }
+        Result.Ok(Option.Some(bytes))
+    }
+}

@@ -1,0 +1,44 @@
+use sqlite
+
+use mbtiles.{Archive, Coordinate, TileError}
+
+test "synthetic SQLite fixture flips XYZ rows and distinguishes missing, corrupt and oversized tiles" {
+    let mut database = sqlite.open(":memory:").unwrap()
+    database
+        .batch(
+            "CREATE TABLE metadata(name TEXT, value TEXT); CREATE TABLE tiles(zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB); CREATE INDEX tiles_key ON tiles(zoom_level,tile_column,tile_row); INSERT INTO metadata VALUES('format','png'),('attribution','Synthetic fixture'); INSERT INTO tiles VALUES(1,0,1,X'89504E470D0A1A0A01'),(1,0,0,X'00'),(1,1,1,zeroblob(2097153)),(2,0,3,X'01'),(2,0,3,X'02');",
+        )
+        .unwrap()
+    let mut archive = Archive.from_database(database).unwrap()
+    assert_eq(archive.attribution, "Synthetic fixture".to_string())?
+    let tile = archive.raster(Coordinate { z: 1, x: 0, y: 0 }).unwrap().unwrap()
+    assert_eq(tile[8], 1 as u8)?
+    assert(
+        match archive.raster(Coordinate { z: 1, x: 0, y: 1 }) {
+            Result.Err(TileError.InvalidTile) => true,
+            _ => false,
+        },
+    )?
+    assert(
+        match archive.raster(Coordinate { z: 1, x: 1, y: 0 }) {
+            Result.Err(TileError.TileTooLarge) => true,
+            _ => false,
+        },
+    )?
+    assert(archive.raster(Coordinate { z: 1, x: 1, y: 1 }).unwrap().is_none())?
+    assert(
+        match archive.raster(Coordinate { z: 2, x: 0, y: 0 }) {
+            Result.Err(TileError.DuplicateTile) => true,
+            _ => false,
+        },
+    )?
+}
+
+test "tile coordinates are bounded before shifting or subtracting" {
+    assert_eq(Coordinate { z: 0, x: 0, y: 0 }.tms_row().unwrap(), 0)?
+    assert_eq(Coordinate { z: 30, x: 0, y: 0 }.tms_row().unwrap(), 1073741823)?
+    assert(Coordinate { z: -1, x: 0, y: 0 }.tms_row().is_err())?
+    assert(Coordinate { z: 31, x: 0, y: 0 }.tms_row().is_err())?
+    assert(Coordinate { z: 2, x: 4, y: 0 }.tms_row().is_err())?
+    assert(Coordinate { z: 2, x: 0, y: -1 }.tms_row().is_err())?
+}
