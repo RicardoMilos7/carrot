@@ -1,0 +1,130 @@
+//! A two-track timeline at 24 frames a second. Drag a clip to move it, drag an
+//! edge to trim it, or focus a clip and use Left/Right (Shift for ten frames,
+//! Alt to trim the start, Control to trim the end). Control+Z and Control+Y
+//! undo and redo. The app keeps its own project and applies each finished edit
+//! to it; there is no media, decoding or playback here.
+use radish.{
+    App,
+    Driver,
+    Element,
+    Input,
+    Key,
+    Modifiers,
+    RunOptions,
+    TimelineClip,
+    TimelineEdit,
+    TimelineEditor,
+    TimelineEvent,
+    TimelineTrack,
+    column,
+    text,
+}
+
+struct Project {
+    timeline: TimelineEditor,
+    // The saved project: what the app would write to disk.
+    clips: List<TimelineClip>,
+    log: List<String>,
+}
+
+fn tracks(): List<TimelineTrack> {
+    List<TimelineTrack>.from([
+        TimelineTrack.new(1, "Voice", List<TimelineClip>.from([
+                TimelineClip.new(1, "Intro", 0, 48),
+                TimelineClip.new(2, "Interview", 72, 192).with_source(24, 480),
+            ])),
+        TimelineTrack.new(2, "Music", List<TimelineClip>.from([TimelineClip.new(3, "Theme", 24, 120)])),
+    ])
+}
+
+Project {
+    fn new(): Project {
+        let mut clips = List<TimelineClip>.new()
+        for track in tracks() {
+            for clip in track.clips {
+                clips.push(clip.clone())
+            }
+        }
+        Project { timeline: TimelineEditor.new(24, tracks()).unwrap(), clips, log: List<String>.new() }
+    }
+
+    fn apply(&mut self, edit: TimelineEdit) {
+        for i in 0..self.clips.len() {
+            // Apply only on top of the version the edit started from.
+            if self.clips[i] == edit.before {
+                self.clips[i] = edit.after.clone()
+                let from = self.timeline.timestamp(edit.after.start)
+                self.log.push("{edit.after.name} at {from}, {edit.after.length} frames")
+            }
+        }
+    }
+}
+
+Project : App<TimelineEvent> {
+    fn view(&self): Element<TimelineEvent> {
+        let last = if self.log.is_empty() { "No edits yet" } else { self.log[self.log.len() - 1].as_str() }
+        column([
+            self.timeline.view<TimelineEvent>(700.0, |event| event).key("timeline"),
+            text<TimelineEvent>(last).key("last"),
+        ]).padding(12.0).spacing(8.0).on_event(|input: Input|: Option<TimelineEvent> {
+                if let Input.KeyDown(Key.Letter(c), mods) = input {
+                    if mods.ctrl && (c == 'z' || c == 'Z') {
+                        return Option.Some(TimelineEvent.Undo)
+                    }
+                    if mods.ctrl && (c == 'y' || c == 'Y') {
+                        return Option.Some(TimelineEvent.Redo)
+                    }
+                }
+                Option.None
+            })
+    }
+
+    fn update(&mut self, event: TimelineEvent) {
+        if let Option.Some(edit) = self.timeline.update(event) {
+            self.apply(edit)
+        }
+    }
+}
+
+fn mods(ctrl: bool, alt: bool, shift: bool): Modifiers {
+    let mut out = Modifiers.none()
+    out.ctrl = ctrl
+    out.alt = alt
+    out.shift = shift
+    out
+}
+
+// The same pointer and key steps, run from a fresh start.
+fn edited(): Driver<Project, TimelineEvent> {
+    let mut ui = Driver<Project, TimelineEvent>.new(Project.new(), 724.0, 260.0)
+    let theme = ui.bounds(ui.find_key("clip-3").unwrap()).unwrap()
+    let (x, y) = (theme.x + theme.width * 0.5, theme.y + 10.0)
+    // 30 pixels at 60 pixels a second is 12 frames.
+    ui.drag(x, y, x + 30.0, y)
+    assert(ui.focus("clip-2"))
+    let _ = ui.press(Key.Right, mods(false, true, true))
+    let _ = ui.press(Key.Left, mods(true, false, false))
+    ui
+}
+
+test "pointer and keyboard edits reach the saved project exactly" {
+    let mut ui = edited()
+    let saved = &ui.program.model.clips
+    assert_eq((saved[2].start, saved[2].length), (36, 120))?
+    // The start trim moved the source offset with it.
+    assert_eq((saved[1].start, saved[1].length, saved[1].offset), (82, 181, 34))?
+    assert_eq(ui.program.model.log.len(), 3)?
+    let _ = ui.press(Key.Letter('z'), mods(true, false, false))
+    assert_eq(ui.program.model.clips[1].length, 182)?
+    let _ = ui.press(Key.Letter('y'), mods(true, false, false))
+    assert_eq(ui.program.model.clips[1].length, 181)?
+}
+
+test "the same edits give the same image" {
+    let image = edited().screenshot().unwrap()
+    assert(edited().matches(&image))?
+}
+
+fn main(): Result<()> {
+    RunOptions<Project, TimelineEvent>.new("Timeline").logical_size(724, 260).open(Project.new())?.run()
+}

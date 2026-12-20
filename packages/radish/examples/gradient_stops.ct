@@ -1,0 +1,122 @@
+//! A gradient editor with a large preview. Click the bar to add a stop, drag a
+//! stop to move it, or focus one and use Left/Right (Shift for 10%), Home/End
+//! and Delete. Escape cancels a drag, and Control+Z/Control+Y undo and redo.
+//! The preview changes while dragging; the saved gradient changes on release.
+use graphics.{LinearGradient, Paint, Path, Rgba}
+
+use radish.{
+    App,
+    ColorStop,
+    DisplayList,
+    Driver,
+    Element,
+    GradientEditor,
+    GradientEvent,
+    Input,
+    Key,
+    Modifiers,
+    Rect,
+    RunOptions,
+    canvas,
+    column,
+    text,
+}
+
+struct Studio {
+    editor: GradientEditor,
+    saved: List<ColorStop>,
+}
+
+fn sunset(): List<ColorStop> {
+    List<ColorStop>.from([
+        ColorStop.new(1, 0.0, Rgba.rgb(47, 114, 198)),
+        ColorStop.new(2, 0.55, Rgba.rgb(237, 113, 32)),
+        ColorStop.new(3, 1.0, Rgba.rgb(202, 44, 75)),
+    ])
+}
+
+Studio {
+    fn new(): Studio {
+        Studio { editor: GradientEditor.new("Sunset", sunset()).unwrap(), saved: sunset() }
+    }
+}
+
+Studio : App<GradientEvent> {
+    fn view(&self): Element<GradientEvent> {
+        let mut fill = LinearGradient.new(0.0, 0.0, 400.0, 0.0)
+        for stop in self.editor.preview().iter() {
+            fill = fill.stop(stop.offset, stop.color)
+        }
+        let preview = canvas<GradientEvent>(400.0, 120.0, |frame: &mut DisplayList, area: Rect| {
+            frame.path(&Path.rect(0.0, 0.0, area.width, area.height), &Paint.linear(fill.clone()))
+        })
+            .key("preview")
+            .named("Preview of the sunset gradient")
+        column([
+            preview,
+            self.editor.view<GradientEvent>(400.0, |event| event).key("editor"),
+            text<GradientEvent>("Saved stops: {self.saved.len()}").key("saved"),
+        ]).padding(12.0).spacing(10.0).on_event(|input: Input|: Option<GradientEvent> {
+                if let Input.KeyDown(Key.Letter(c), mods) = input {
+                    if mods.ctrl && (c == 'z' || c == 'Z') {
+                        return Option.Some(GradientEvent.Undo)
+                    }
+                    if mods.ctrl && (c == 'y' || c == 'Y') {
+                        return Option.Some(GradientEvent.Redo)
+                    }
+                }
+                Option.None
+            })
+    }
+
+    fn update(&mut self, event: GradientEvent) {
+        if let Option.Some(stops) = self.editor.update(event) {
+            self.saved = stops
+        }
+    }
+}
+
+fn edited(): Driver<Studio, GradientEvent> {
+    let mut ui = Driver<Studio, GradientEvent>.new(Studio.new(), 424.0, 640.0)
+    let bar = ui.bounds(ui.find_key("bar").unwrap()).unwrap()
+    let _ = ui.input(Input.Down(bar.x + bar.width * 0.25, bar.y + 4.0))
+    let _ = ui.input(Input.Up(bar.x + bar.width * 0.25, bar.y + 4.0))
+    assert(ui.focus("stop-3"))
+    let mut shift = Modifiers.none()
+    shift.shift = true
+    let _ = ui.press(Key.Left, shift)
+    ui
+}
+
+test "edits save sorted stops with stable IDs, and undo restores them" {
+    let mut ui = edited()
+    let saved = &ui.program.model.saved
+    assert_eq(saved.len(), 4)?
+    assert_eq(saved[1].id, 4)?
+    assert_eq((saved[3].id, (saved[3].offset * 100.0 + 0.5).floor()), (3, 90.0))?
+    // A drag that is cancelled leaves the saved stops alone.
+    let (x, y) = ui.point(ui.find_key("stop-2").unwrap()).unwrap()
+    let _ = ui.input(Input.Down(x, y))
+    let _ = ui.input(Input.Move(x + 60.0, y))
+    let _ = ui.press(Key.Escape, Modifiers.none())
+    let _ = ui.input(Input.Up(x + 60.0, y))
+    assert_eq(ui.program.model.saved[2].offset, 0.55)?
+    let mut ctrl = Modifiers.none()
+    ctrl.ctrl = true
+    let _ = ui.press(Key.Letter('z'), ctrl)
+    let _ = ui.press(Key.Letter('z'), ctrl)
+    assert_eq(ui.program.model.saved, sunset())?
+}
+
+test "the preview renders the same each time" {
+    let image = edited().screenshot().unwrap()
+    assert(edited().matches(&image))?
+    let ui = edited()
+    let preview = ui.bounds(ui.find_key("preview").unwrap()).unwrap()
+    let left = image.get_pixel(preview.x as u32 + 2, preview.y as u32 + 60).unwrap()
+    assert(left.b > 190 && left.r < 60)?
+}
+
+fn main(): Result<()> {
+    RunOptions<Studio, GradientEvent>.new("Gradient stops").logical_size(424, 640).open(Studio.new())?.run()
+}

@@ -57,7 +57,7 @@ Tree<M> {
         loop {
             if self.nodes[parent].scroll_surface() {
                 let bounds = self.nodes[index].bounds
-                let viewport = self.nodes[parent].scroll_viewport()
+                let viewport = self.reveal_viewport(parent, index)
                 let left = bounds.x - viewport.x
                 let right = bounds.x + bounds.width - viewport.x - viewport.width
                 let top = bounds.y - viewport.y

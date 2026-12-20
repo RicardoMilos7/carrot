@@ -319,6 +319,99 @@ immediately. Unkeyed elements and anchored popover trees do not use this
 entrance. Removal is immediate; this API does not provide exit, fade, or
 shared-element transitions.
 
+## Keep a box's proportions
+
+`.aspect_ratio(ratio)` reserves a box whose width divided by its height is
+`ratio`. The width comes from the parent and the height follows it; an
+explicit `.height()` alone derives the width instead. Two explicit dimensions
+win over the ratio, and `.constrain()` limits win over both. Zero, negative,
+infinite and NaN ratios leave the element unchanged. Only the bounds change:
+an image inside still follows its own `Fit`.
+
+```carrot
+use radish.{Align, Tree, column, text}
+
+fn main() {
+    let mut tree = Tree<i32>.new(320.0, 400.0)
+    let preview = text<i32>("Preview").key("preview").aspect_ratio(16.0 / 9.0)
+    tree.rebuild(column([preview]).align_children(Align.Stretch))
+    let bounds = tree.nodes[tree.find_key("preview").unwrap()].bounds
+    assert_eq((bounds.width, bounds.height), (320.0, 180.0))
+}
+```
+
+### Pin a section heading while it scrolls
+
+`.sticky_header()` on a child of a column inside `scroll` keeps that child at
+the top of the view once it would scroll past it, until the next sticky sibling
+or the end of its own column pushes it out. It is still painted, hit and
+announced once, and focus or reveal requests never leave their target under
+it. Outside a scroll view, or in a row or grid, it has no effect; virtual lists
+and tables own their rows.
+
+```carrot
+use radish.{Tree, column, scroll, text}
+
+fn main() {
+    let mut tree = Tree<i32>.new(120.0, 40.0)
+    tree.rebuild(scroll(column([
+        text<i32>("Fruit").key("heading").height(16.0).sticky_header(),
+        text<i32>("Apples").height(200.0),
+    ])))
+    let _ = tree.scroll_by(0, 0.0, 60.0)
+    assert_eq(tree.nodes[tree.find_key("heading").unwrap()].bounds.y, 0.0)
+}
+```
+
+### Choose content from the container's width
+
+`adaptive(thresholds, build)` picks a branch from the width its own container
+receives, not the window's, so two panes of one window can differ. `build`
+receives how many ascending thresholds the width reaches. The content never
+contributes to that width, so put the container in a stretching column, a
+fractional grid track or a split pane. A control with the same key and kind in
+both branches keeps its focus, selection and scroll offset when the branch
+switches. `build` can run after a resize without a new `view`, so it must own
+everything it reads.
+
+```carrot
+use radish.{Align, Tree, adaptive, column, text}
+
+fn main() {
+    let mut tree = Tree<i32>.new(300.0, 100.0)
+    tree.rebuild(column([adaptive([480.0], |size| {
+        text<i32>(if size == 0 { "Compact" } else { "Wide" }).key("card")
+    })]).align_children(Align.Stretch))
+    assert_eq(tree.nodes[tree.find_key("card").unwrap()].element.label.as_str(), "Compact")
+    tree.resize(480.0, 100.0)
+    assert_eq(tree.nodes[tree.find_key("card").unwrap()].element.label.as_str(), "Wide")
+}
+```
+
+### Move focus with arrow keys on a controller or kiosk
+
+`.spatial_focus()` lets the arrow keys, and `Tree.focus_direction`, move focus
+by position inside that subtree. Tab order does not change, and text editors,
+sliders, lists, menus, tabs and tables keep their own arrow keys. Focus never
+leaves the nearest region. `.focus_neighbor(Direction.Right, "first")` names
+an explicit target; a missing, repeated, disabled or hidden key falls back to
+the geometry. Directions do not mirror in right-to-left layouts.
+
+```carrot
+use radish.{Direction, Tree, button, row}
+
+fn main() {
+    let mut tree = Tree<i32>.new(200.0, 40.0)
+    tree.rebuild(row([button("One").on_press(1).key("one"), button("Two").on_press(2).key("two")]).spatial_focus())
+    let _ = tree.next_focus(false)
+    assert(tree.focus_direction(Direction.Right))
+    assert_eq(tree.nodes[tree.index_of(tree.focus_id).unwrap()].element.key_name.as_str(), "two")
+}
+```
+
+A visible tooltip stays open while the pointer moves from its anchor onto the
+tooltip to read it, and Escape dismisses it without moving focus.
+
 ## Reload a development theme
 
 [Run an app](../desktop/) in development, then poll a chosen local file from a

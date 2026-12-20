@@ -544,6 +544,76 @@ downloads a provider.
 > **An adapter report is not proof.** It does not establish hardware
 > acceleration or that a frame reached a real display.
 
+## Ask what the desktop supports
+
+`runner.desktop_capabilities()` reports what this window offers, from state the
+runner already holds: it never opens a device, reads the clipboard or starts an
+input method. `status(feature)` gives `Supported`, `Unavailable(reason)` or
+`Unknown(reason)` for each `DesktopFeature`, such as the clipboard, file
+dialogs, the tray, pen input or the GPU. The GPU stays unknown until the first
+frame. Use `without(feature)` to apply your own policy, and hide or disable a
+command instead of letting it fail.
+
+```carrot
+use radish.{App, DesktopFeature, FeatureStatus, NativeRunner}
+
+fn can_paste<A: App<M>, M: Clone>(runner: &NativeRunner<A, M>): bool {
+    runner.desktop_capabilities().status(DesktopFeature.Clipboard) == FeatureStatus.Supported
+}
+```
+
+`packages/radish/examples/capabilities.ct` prints the report for a window.
+
+## Follow the user's double-click setting
+
+Desktop runners read the platform's double-click time and distance when a
+window opens, gains focus or changes scale. Headless trees, and platforms that
+report nothing, use `PointerSettings.new()`: 400 ms and four logical pixels to
+each side. `Tree.set_pointer_settings` overrides both, which keeps tests
+independent of the machine.
+
+```carrot
+use radish.{PointerSettings, Tree, text}
+
+fn main() {
+    let mut tree = Tree<i32>.new(100.0, 40.0)
+    tree.rebuild(text<i32>("Ready"))
+    let mut slow = PointerSettings.new()
+    slow.double_click_ms = 900
+    tree.set_pointer_settings(slow)
+    assert_eq(tree.pointer_settings().double_click_ms, 900)
+}
+```
+
+## Draw with a pen
+
+On Windows, pen contacts arrive as `Input.Pen(PenContact)` with an ID, a phase,
+a position, and pressure, tilt and tool when the platform reports them. `None`
+means unknown, never zero. Return a message for `PenPhase.Started` to claim the
+stroke: later samples go only to that element, even outside it. An unclaimed
+contact acts as the primary mouse button, so buttons, sliders and drags work
+with a pen unchanged. A `Cancelled` stroke was taken away by the system and
+should be undone.
+
+```carrot
+use radish.{Input, PenContact, PenPhase, Tree, stack, text}
+
+fn main() {
+    let mut tree = Tree<f64>.new(100.0, 100.0)
+    tree.rebuild(stack([text<f64>("").width(100.0).height(100.0)]).on_event(|input: Input| match input {
+        Input.Pen(contact) => Option.Some(contact.pressure orelse 1.0),
+        _ => Option.None,
+    }))
+    let mut contact = PenContact.new(1, PenPhase.Started, 10.0, 10.0)
+    assert_eq(tree.dispatch(Input.Pen(contact)), Option.Some(1.0))
+    contact.phase = PenPhase.Moved
+    assert_eq(tree.dispatch(Input.Pen(contact.with_pressure(0.25))), Option.Some(0.25))
+}
+```
+
+Other platforms deliver a pen as the mouse for now. Pen input has been checked
+with synthetic events, not with a physical tablet.
+
 ## Report platform behavior accurately
 
 - Record the OS, architecture, window backend, adapter name, renderer mode, and
@@ -589,6 +659,36 @@ higher function keys depend on the platform and hardware; macOS reports
 the shared F13–F15 keys as Print Screen, Scroll Lock and Pause.
 Desktop-reserved chords such as Alt+F4 may go directly to the OS; binding them
 does not override that policy.
+
+### Let users change shortcuts
+
+A `Keymap` holds the app's commands and their shortcuts. A shortcut is a
+`KeyChord` of one or two strokes, such as Ctrl+K then S, and a command can
+belong to a scope that applies only while focus is inside it. Registering or
+rebinding a chord that would hide another command's chord in the same or an
+outer scope is refused with the command it conflicts with. A pending first
+stroke waits 1.5 seconds on the program's clock, so tests behave the same.
+
+```carrot
+use radish.{KeyChord, KeyStroke, Keymap, KeymapError, Modifiers}
+
+fn main() {
+    let mut keymap = Keymap.new()
+    let open = KeyChord.new(KeyStroke.primary('k')).then(KeyStroke.new('o', Modifiers.none()))
+    keymap.register(1, "", "Open", Option.Some(open)).unwrap()
+    let taken = keymap.register(2, "", "Go", Option.Some(KeyChord.new(KeyStroke.primary('k'))))
+    assert_eq(taken, Result.Err(KeymapError.HidesChord(1)))
+    assert_eq(keymap.chord(1).unwrap().label(), open.label())
+}
+```
+
+Wrap the view in `keymap.root(content, Msg.Keys)` and each scope in
+`keymap.scope(name, content, Msg.Keys)`. In `update`, `keymap.update(event)`
+returns the command to run, and `keymap.effect(event, Msg.Keys)` is the timer to
+return. `KeyRecorder.capture` records a new chord in a settings page;
+`encode` and `restore` save the user's changes, and `menu_command(id)` shows
+the current shortcut in a menu. `packages/radish/examples/shortcut_settings.ct`
+puts it together.
 
 ## Paste into a focused editor
 
@@ -1236,6 +1336,37 @@ Confirm the expected architecture, desktop entry, notices and libraries.
 Passing this check does not prove the application will run against a clean
 distribution's installed libraries. Verify your real desktop and intended
 Linux distribution separately before shipping.
+
+## Prepare a Flatpak
+
+Write a Flatpak manifest and its checksummed local inputs for a verified Linux
+stage. The app needs a reverse-DNS identifier with at least three parts, such
+as `org.example.field_notes`. Nothing is downloaded and nothing is built:
+the output directory holds the stage as an archive, a desktop entry, the icon,
+`IDENTIFIER.json` and `SHA256SUMS`, ready for `flatpak-builder`.
+
+```shell
+python3 packages/radish/tools/stage.py --flatpak dist/field_notes dist
+python3 packages/radish/tools/stage.py --dist flatpak carrot.toml dist \
+  --target linux-x86_64 --executable target/field_notes
+```
+
+The manifest uses the `org.freedesktop.Platform` 25.08 runtime and grants only
+a display (Wayland with an X11 fallback), IPC and the GPU. Add
+`--flatpak-permission network`, `home` or `audio` once per extra permission
+your app needs; there are no others. An SVG icon is installed as scalable and a
+PNG icon must be square. The tool refuses an existing output directory.
+
+```shell
+cd dist/org.example.field_notes-0.1.0-linux-x86_64-flatpak
+sha256sum -c SHA256SUMS
+flatpak-builder --user --install build org.example.field_notes.json
+flatpak run org.example.field_notes
+```
+
+Only the manifest is tested here. Build, install and launch it on the
+distributions you ship to before you publish it; the result is unsigned and
+not submitted to any repository.
 
 ## Prepare a macOS package
 

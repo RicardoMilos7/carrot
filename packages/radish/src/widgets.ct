@@ -300,12 +300,21 @@ Node<M> {
 
 Tree<M> {
     /// The visible tooltip target after a stable focus or pointer hint delay.
-    /// Disabled widgets can provide hints without becoming interactive.
+    /// Disabled widgets can provide hints without becoming interactive. The
+    /// tooltip stays while the pointer crosses to it or rests on it, although
+    /// hover and clicks still reach whatever lies below. Escape hides it, after
+    /// an input method, menu or dismissible surface had its turn. It then stays
+    /// hidden until the pointer or focus has been on something else.
     fn tooltip_target(&self): Option<usize> {
         if self.capture_id != 0 || self.now_ms.saturating_sub(self.hover_since) < self.tooltip_delay {
             return Option.None
         }
-        self.hinted_node()
+        let index = self.hinted_node() orelse return Option.None
+        if self.tooltip_closed(index) {
+            Option.None
+        } else {
+            Option.Some(index)
+        }
     }
 
     priv fn hinted_node(&self): Option<usize> {

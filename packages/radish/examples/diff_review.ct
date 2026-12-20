@@ -1,0 +1,128 @@
+//! Review a diff that the app computed: side by side when there is room and
+//! unified when the window is narrow. F7 and Shift+F7 (or Alt+Down and Alt+Up)
+//! move between changes, and each change can be accepted or rejected. The
+//! accepted changes make a new text.
+use radish.{
+    App,
+    DiffBlock,
+    DiffChange,
+    DiffDecision,
+    DiffEvent,
+    DiffView,
+    Driver,
+    Element,
+    Key,
+    Modifiers,
+    RunOptions,
+    column,
+    text,
+}
+
+struct Review {
+    diff: DiffView,
+    blocks: List<DiffBlock>,
+}
+
+fn lines<const N: usize>(items: [str; N]): List<String> {
+    let mut out = List<String>.new()
+    for item in items {
+        out.push(item.to_string())
+    }
+    out
+}
+
+fn blocks(): List<DiffBlock> {
+    List<DiffBlock>.from([
+        DiffBlock.Same(lines(["fn greet(name: str) {{"])),
+        DiffBlock.Change(
+            DiffChange { id: 1, before: lines(["\tprint(\"Hi\")"]), after: lines(["\tprint(\"Hello, {{name}}\")"]) },
+        ),
+        DiffBlock.Same(lines(["}}", "", "fn main() {{"])),
+        DiffBlock.Change(
+            DiffChange { id: 2, before: List<String>.new(), after: lines(["\t// 世界 means world", "\tgreet(\"世界\")"]) },
+        ),
+        DiffBlock.Same(lines(["\tgreet(\"Ada\")", "}}"])),
+    ])
+}
+
+Review {
+    fn new(): Review {
+        Review { diff: DiffView.new(blocks(), true).unwrap(), blocks: blocks() }
+    }
+
+    /// The text with the accepted changes applied.
+    fn result(&self): List<String> {
+        let mut out = List<String>.new()
+        for block in self.blocks.iter() {
+            match block {
+                DiffBlock.Same(same) => out.extend(same.clone()),
+                DiffBlock.Change(change) => {
+                    let take = self.diff.decision(change.id) == Option.Some(DiffDecision.Accept)
+                    out.extend(if take { change.after.clone() } else { change.before.clone() })
+                }
+            }
+        }
+        out
+    }
+}
+
+Review : App<DiffEvent> {
+    fn view(&self): Element<DiffEvent> {
+        column(
+            [
+                self.diff.view<DiffEvent>(|event| event).key("viewer"),
+                text<DiffEvent>("{self.result().len()} lines after review").key("summary"),
+            ],
+        )
+    }
+
+    fn update(&mut self, event: DiffEvent) {
+        self.diff.update(event)
+    }
+}
+
+fn review_at(width: f64): Driver<Review, DiffEvent> {
+    let mut ui = Driver<Review, DiffEvent>.new(Review.new(), width, 360.0)
+    ui.program.send(DiffEvent.Resize(width, 320.0))
+    ui.advance(0)
+    ui
+}
+
+test "keyboard review accepts one change and keeps the other" {
+    let mut ui = review_at(720.0)
+    assert(ui.focus("next"))?
+    let _ = ui.press(Key.F7, Modifiers.none())
+    assert(ui.focus("accept-1"))?
+    let _ = ui.press(Key.Space, Modifiers.none())
+    let _ = ui.press(Key.F7, Modifiers.none())
+    assert_eq(ui.program.model.diff.current(), Option.Some(2))?
+    assert(ui.click("reject-2"))?
+    let text = ui.program.model.result()
+    assert_eq(text[1].as_str(), "\tprint(\"Hello, {{name}}\")")?
+    assert_eq(text.len(), 7)?
+}
+
+test "a narrow window shows the unified view and a resize keeps the current change" {
+    let mut ui = review_at(720.0)
+    ui.program.send(DiffEvent.Next)
+    ui.program.send(DiffEvent.Next)
+    ui.resize(420.0, 360.0, 1.0)
+    ui.program.send(DiffEvent.Resize(420.0, 320.0))
+    ui.advance(0)
+    assert_eq(ui.program.model.diff.current(), Option.Some(2))?
+    assert(ui.find_key("accept-2").is_some())?
+    let image = ui.screenshot().unwrap()
+    let mut again = review_at(720.0)
+    again.program.send(DiffEvent.Next)
+    again.program.send(DiffEvent.Next)
+    again.resize(420.0, 360.0, 1.0)
+    again.program.send(DiffEvent.Resize(420.0, 320.0))
+    again.advance(0)
+    assert(again.matches(&image))?
+}
+
+fn main(): Result<()> {
+    let mut review = Review.new()
+    review.diff.update(DiffEvent.Resize(720.0, 360.0))
+    RunOptions<Review, DiffEvent>.new("Diff review").logical_size(720, 400).open(review)?.run()
+}

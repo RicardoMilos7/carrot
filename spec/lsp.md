@@ -94,7 +94,8 @@ An official package needs no manifest entry (`spec/packages.md`, PKG15), so the 
 does: it scans the package's sources for `use <name>`, and the text of an open document replaces the file on disk, so
 an unsaved `use json` counts. A database's package set is fixed when it opens, so when an edit adds an official import
 the server reopens that package; a `use` completion offers every official package the compiler has, not only the ones
-already loaded. Tests: `a_dependency_in_another_root_is_navigable_and_not_checked_again`,
+already loaded. Only the file that was opened or edited is scanned for such an import, since the others were current
+when the database opened, so opening every module of a large package stays linear in its size. Tests: `a_dependency_in_another_root_is_navigable_and_not_checked_again`,
 `folders_come_and_go_and_new_files_are_picked_up`, `workspace_symbols_match_fuzzily_across_files`,
 `a_new_official_use_reloads_the_package`, `a_use_offers_every_official_package`. Every official package, opened
 where it lives in `packages/` with each of its modules as a document, is analyzed within a minute and publishes no

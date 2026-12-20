@@ -1,0 +1,153 @@
+//! Container-width branches: thresholds, state, nesting and stability.
+priv use adaptive.adaptive
+priv use retained.Tree
+priv use tree.{Align, Element, Limits, Track, button, column, grid, row, stack, text}
+
+priv fn card(name: str): Element<i32> {
+    let key = name.to_string()
+    adaptive([200.0, 400.0], |class: usize|: Element<i32> {
+        let label = match class {
+            0 => "compact",
+            1 => "medium",
+            _ => "wide",
+        }
+        let action = button("Edit").on_press(1).key("edit")
+        let title = text<i32>(label).key("title")
+        if class == 0 {
+            column([title, action])
+        } else {
+            row([stack([action]), title])
+        }
+    }).key(key.as_str())
+}
+
+priv fn label(tree: &Tree<i32>, owner: str): String {
+    let start = tree.find_key(owner).unwrap()
+    for i in start..tree.nodes[start].end {
+        if tree.nodes[i].element.key_name.as_str() == "title" {
+            return tree.nodes[i].element.label.clone()
+        }
+    }
+    String.from("none")
+}
+
+priv fn alone(tree: &mut Tree<i32>) {
+    tree.rebuild(column([card("card")]).align_children(Align.Stretch))
+}
+
+test "sibling panes of one window choose branches from their own widths" {
+    let mut tree = Tree<i32>.new(600.0, 200.0)
+    tree.rebuild(grid([Track.Fixed(150.0), Track.Fixed(250.0), Track.Fixed(200.0)], [card("a"), card("b"), card("c")]))
+    assert_eq(label(&tree, "a").as_str(), "compact")?
+    assert_eq(label(&tree, "b").as_str(), "medium")?
+    // Exactly the threshold belongs to the wider class.
+    assert_eq(label(&tree, "c").as_str(), "medium")?
+    tree.rebuild(grid([Track.Fixed(400.0), Track.Fixed(199.0)], [card("a"), card("b")]))
+    assert_eq(label(&tree, "a").as_str(), "wide")?
+    assert_eq(label(&tree, "b").as_str(), "compact")?
+}
+
+test "exact logical thresholds hold at fractional scales" {
+    for scale in [1.0, 1.25, 1.5, 1.75] {
+        let mut tree = Tree<i32>.new(200.0, 100.0)
+        tree.set_scale(scale)
+        alone(&mut tree)
+        assert_eq(label(&tree, "card").as_str(), "medium")?
+        tree.resize(199.0, 100.0)
+        assert_eq(label(&tree, "card").as_str(), "compact")?
+        tree.resize(200.0, 100.0)
+        assert_eq(label(&tree, "card").as_str(), "medium")?
+    }
+}
+
+test "shared controls keep focus and identity across branches" {
+    let mut tree = Tree<i32>.new(180.0, 100.0)
+    alone(&mut tree)
+    let id = tree.nodes[tree.find_key("edit").unwrap()].id
+    assert(tree.focus(id))?
+    tree.resize(500.0, 100.0)
+    assert_eq(label(&tree, "card").as_str(), "wide")?
+    let edit = tree.find_key("edit").unwrap()
+    assert_eq(tree.nodes[edit].id, id)?
+    assert_eq(tree.focus_id, id)?
+    assert_eq(tree.hit_test(tree.nodes[edit].bounds.x + 2.0, tree.nodes[edit].bounds.y + 2.0), Option.Some(edit))?
+    // A rebuild of the same view keeps the branch and its state too.
+    alone(&mut tree)
+    assert_eq(label(&tree, "card").as_str(), "wide")?
+    assert_eq(tree.focus_id, id)?
+    tree.resize(100.0, 100.0)
+    assert_eq(tree.focus_id, id)?
+}
+
+test "focus leaves with a control that only one branch has" {
+    let mut tree = Tree<i32>.new(500.0, 100.0)
+    tree.rebuild(column([adaptive([300.0], |class: usize|: Element<i32> {
+                if class == 0 {
+                    text<i32>("small")
+                } else {
+                    button("Extra").on_press(1).key("extra")
+                }
+            }).key("pane")]).align_children(Align.Stretch))
+    let id = tree.nodes[tree.find_key("extra").unwrap()].id
+    assert(tree.focus(id))?
+    tree.resize(200.0, 100.0)
+    assert(tree.find_key("extra").is_none())?
+    assert(tree.index_of(tree.focus_id).is_none() || tree.focus_id != id)?
+}
+
+test "content wider than the container does not change its class" {
+    let mut tree = Tree<i32>.new(300.0, 200.0)
+    let view = || column([adaptive([250.0], |class: usize|: Element<i32> {
+            // Each branch asks for the width that the other one needs.
+            let width = if class == 0 { 280.0 } else { 100.0 }
+            text<i32>("").key("body").constrain(Limits.new(width, 0.0, width, 1000.0))
+        }).key("pane").width(260.0)])
+    tree.rebuild(view())
+    assert_eq(tree.nodes[tree.find_key("body").unwrap()].bounds.width, 100.0)?
+    for _ in 0..4 {
+        tree.rebuild(view())
+        assert_eq(tree.nodes[tree.find_key("body").unwrap()].bounds.width, 100.0)?
+    }
+}
+
+test "nested containers settle in one resize and parents stay consistent" {
+    let mut tree = Tree<i32>.new(600.0, 200.0)
+    let view = || column([adaptive([500.0], |class: usize|: Element<i32> {
+            if class == 0 {
+                card("inner")
+            } else {
+                grid([Track.Fraction(1.0), Track.Fraction(1.0)], [card("inner"), text<i32>("side")])
+            }
+        }).key("outer")]).align_children(Align.Stretch)
+    tree.rebuild(view())
+    assert_eq(label(&tree, "inner").as_str(), "medium")?
+    tree.resize(450.0, 200.0)
+    assert_eq(label(&tree, "inner").as_str(), "wide")?
+    tree.resize(150.0, 200.0)
+    assert_eq(label(&tree, "inner").as_str(), "compact")?
+    for i in 1..tree.nodes.len() {
+        let node = &tree.nodes[i]
+        assert(node.parent < i && node.end <= tree.nodes[node.parent].end && node.end > i)?
+    }
+}
+
+test "thresholds that are not finite never match and an empty list has one class" {
+    let mut tree = Tree<i32>.new(300.0, 100.0)
+    tree.rebuild(
+        column(
+            [
+                adaptive([0.0 / 0.0, 100.0, 1.0 / 0.0], |class: usize|: Element<i32> {
+                    text<i32>("{class}").key("title")
+                }).key("pane"),
+            ],
+        ).align_children(Align.Stretch),
+    )
+    assert_eq(label(&tree, "pane").as_str(), "1")?
+}
+
+test "mapped adaptive views keep their branches and route messages" {
+    let mut tree = Tree<String>.new(300.0, 100.0)
+    tree.rebuild(column([card("card").map<String>(|n| "edit {n}")]).align_children(Align.Stretch))
+    let edit = tree.find_key("edit").unwrap()
+    assert(tree.nodes[edit].element.message == Option.Some(String.from("edit 1")))?
+}

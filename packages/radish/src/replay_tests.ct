@@ -1,0 +1,161 @@
+//! Authored fixtures run the same way every time, without live effects.
+priv use app.{App, Effect}
+priv use driver.Driver
+priv use editor_widget.text_input
+priv use events.{Input, Key, Modifiers}
+priv use keymap.KeyStroke
+priv use popover.popover
+priv use replay.{FakeReplies, Replay, ReplayError, ReplayRun, ReplayStep}
+priv use tree.{Element, button, column, column_of, text}
+
+enum Message : Clone {
+    Open,
+    Close,
+    Query(String),
+    Submit,
+    Found(String),
+}
+
+struct Finder {
+    fakes: FakeReplies<Message>,
+    open: bool,
+    query: String,
+    status: String,
+}
+
+Finder : App<Message> {
+    fn view(&self): Element<Message> {
+        let mut parts = List<Element<Message>>.from([
+            button("Search").on_press(Message.Open).key("open"),
+            text<Message>(self.status.as_str()).key("status").live_region(),
+        ])
+        if self.open {
+            let field = text_input<Message>(self.query.as_str(), "Plant")
+                .key("query")
+                .named("Plant")
+                .width(140.0)
+                .on_input(|value| Message.Query(value))
+            let body = column([field]).key("body").on_event(|input: Input|: Option<Message> {
+                    if let Input.KeyDown(Key.Enter, _) = input {
+                        Option.Some(Message.Submit)
+                    } else {
+                        Option.None
+                    }
+                })
+            parts.push(popover("open", body, Message.Close).key("panel"))
+        }
+        column_of(parts).padding(10.0).spacing(8.0)
+    }
+
+    fn update_effect(&mut self, message: Message): Effect<Message> {
+        match message {
+            Message.Open => { self.open = true }
+            Message.Close => { self.open = false }
+            Message.Query(value) => { self.query = value }
+            Message.Found(value) => { self.status = value }
+            Message.Submit => {
+                self.open = false
+                self.status = "Searching {self.query}"
+                return Effect<Message>.request("search", self.fakes.source("search"))
+            }
+        }
+        Effect<Message>.none()
+    }
+}
+
+priv const FIXTURE: str = "radish-replay-1
+# Open the panel, search by keyboard, and answer.
+click open
+focus query
+type fern
+capture panel
+press Enter
+capture waiting
+reply search 3 ferns
+capture found
+resize 320 120 1.5
+capture wide
+"
+
+priv fn replies(): FakeReplies<Message> {
+    FakeReplies<Message>.new(|_name: str, text: str|: Option<Message> {
+        if text == "refuse" {
+            Option.None
+        } else {
+            Option.Some(Message.Found(text.to_string()))
+        }
+    })
+}
+
+priv fn run(source: str): Result<ReplayRun, ReplayError> {
+    let fakes = replies()
+    let model = Finder { fakes: fakes.share(), open: false, query: String.new(), status: "Ready".to_string() }
+    let mut driver = Driver<Finder, Message>.new(model, 240.0, 160.0)
+    Replay.parse(source)?.run(&mut driver, &fakes)
+}
+
+test "a popover, a keyboard submit and a fake reply replay identically" {
+    let first = run(FIXTURE).unwrap()
+    let second = run(FIXTURE).unwrap()
+    assert_eq(first.difference(&second), Option.None)?
+    assert_eq(first.captures.len(), 4)?
+    assert(first.captures[0].tree.as_str().contains("TextInput \"Plant\" value \"fern\" focused"))?
+    assert(first.captures[1].tree.as_str().contains("Searching fern"))?
+    assert(!first.captures[1].tree.as_str().contains("TextInput"))?
+    assert(first.captures[2].tree.as_str().contains("Label \"3 ferns\""))?
+    assert_eq(first.captures[3].image.width(), 480)?
+}
+
+test "a different reply is reported by capture name" {
+    let first = run(FIXTURE).unwrap()
+    let changed = FIXTURE.replace("3 ferns", "4 ferns")
+    let second = run(changed.as_str()).unwrap()
+    assert_eq(first.difference(&second).unwrap().as_str(), "found: the semantic trees differ")?
+}
+
+test "steps that cannot run name their line and stop" {
+    let missing = run("radish-replay-1\n\nclick nowhere\n").unwrap_err()
+    assert_eq(missing, ReplayError.NoWidget { line: 3, key: "nowhere".to_string() })?
+    let early = run("radish-replay-1\nreply search soon\n").unwrap_err()
+    assert_eq(early, ReplayError.NoRequest { line: 2, name: "search".to_string() })?
+    let label = run("radish-replay-1\nfocus status\n").unwrap_err()
+    assert_eq(label, ReplayError.NotActionable { line: 2, key: "status".to_string() })?
+    let refused = run("radish-replay-1\nclick open\nfocus query\npress Enter\nreply search refuse\n").unwrap_err()
+    assert_eq(refused, ReplayError.BadReply { line: 5, name: "search".to_string() })?
+}
+
+test "a superseded request closes and cannot be answered twice" {
+    let twice = "radish-replay-1\nclick open\nfocus query\npress Enter\nclick open\nfocus query\npress Enter\n"
+    let once = run("{twice}reply search new\ncapture end\n").unwrap()
+    assert(once.captures[0].tree.as_str().contains("\"new\""))?
+    let both = run("{twice}reply search new\nreply search old\n").unwrap_err()
+    assert_eq(both, ReplayError.NoRequest { line: 9, name: "search".to_string() })?
+}
+
+test "fixtures round-trip and refuse anything outside the vocabulary" {
+    let replay = Replay
+        .new()
+        .step(ReplayStep.Press(KeyStroke.new('k', Modifiers { ctrl: true, shift: true, alt: false, meta: false })))
+        .step(ReplayStep.Type("two words ".to_string()))
+        .step(ReplayStep.Resize(320.0, 200.5, 1.25))
+        .step(ReplayStep.Advance(250))
+        .step(ReplayStep.Press(KeyStroke.new('+', Modifiers.none())))
+        .step(ReplayStep.Reply("search".to_string(), "".to_string()))
+    let text = replay.text()
+    assert_eq(Replay.parse(text.as_str()).unwrap().steps(), replay.steps())?
+    for line in [
+        "jump a",
+        "click",
+        "click two words",
+        "press Hyper+K",
+        "press",
+        "advance -1",
+        "resize 10 10",
+        "resize 0 10 1",
+        "reply search",
+        "run calc.exe",
+    ] {
+        assert_eq(Replay.parse("radish-replay-1\n{line}\n").unwrap_err(), ReplayError.Syntax { line: 2 })?
+    }
+    assert_eq(Replay.parse("click a\n").unwrap_err(), ReplayError.Header)?
+}

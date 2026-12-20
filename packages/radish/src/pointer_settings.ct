@@ -1,0 +1,96 @@
+//! When two clicks become a double-click.
+//!
+//! The distance between two clicks is separate from the drag threshold, which
+//! decides whether one press is still a click.
+priv use retained.Tree
+
+/// The longest time and distance between the two clicks of a double-click.
+///
+/// Desktop runners read the platform's setting when a window opens, gains focus
+/// or changes scale. Headless trees, and platforms that report nothing, use
+/// `PointerSettings.new()`. `Tree.set_pointer_settings` overrides both.
+///
+/// ```
+/// # use radish.PointerSettings
+/// let settings = PointerSettings.new()
+/// assert_eq(settings.double_click_ms, 400)
+/// assert_eq((settings.double_click_x, settings.double_click_y), (4.0, 4.0))
+/// ```
+struct PointerSettings : Copy, Clone, Eq, Debug {
+    /// Milliseconds from the first click to the second one, inclusive.
+    double_click_ms: u64,
+    /// Logical pixels the second click may lie left or right of the first.
+    double_click_x: f64,
+    /// Logical pixels the second click may lie above or below the first.
+    double_click_y: f64,
+}
+
+PointerSettings {
+    /// The fixed fallback: 400 ms and four logical pixels to each side.
+    ///
+    /// ```
+    /// # use radish.PointerSettings
+    /// assert_eq(PointerSettings.new(), PointerSettings.new())
+    /// ```
+    fn new(): PointerSettings {
+        PointerSettings { double_click_ms: 400, double_click_x: 4.0, double_click_y: 4.0 }
+    }
+
+    // A platform reports the whole rectangle around the first click, in
+    // physical pixels. Zero or a nonsense value means that it knows nothing.
+    priv fn physical(interval: f64, width: f64, height: f64, scale: f64): PointerSettings {
+        let mut out = PointerSettings.new()
+        if interval.is_finite() && interval >= 1.0 {
+            out.double_click_ms = interval.min(60000.0) as u64
+        }
+        let factor = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
+        if width.is_finite() && width > 0.0 {
+            out.double_click_x = width / 2.0 / factor
+        }
+        if height.is_finite() && height > 0.0 {
+            out.double_click_y = height / 2.0 / factor
+        }
+        out
+    }
+
+    priv fn near(&self, dx: f64, dy: f64): bool {
+        dx.abs() <= self.double_click_x && dy.abs() <= self.double_click_y
+    }
+}
+
+Tree<M> {
+    /// Choose the double-click time and distance, for example from an
+    /// accessibility option of the application. A runner no longer replaces
+    /// them with the platform's setting. A negative or non-finite distance
+    /// counts as zero, which only accepts the same position.
+    ///
+    /// ```
+    /// # use radish.{PointerSettings, Tree}
+    /// let mut tree = Tree<i32>.new(100.0, 100.0)
+    /// let mut slow = PointerSettings.new()
+    /// slow.double_click_ms = 900
+    /// tree.set_pointer_settings(slow)
+    /// assert_eq(tree.pointer_settings(), slow)
+    /// ```
+    fn set_pointer_settings(&mut self, settings: PointerSettings) {
+        let mut value = settings
+        if !value.double_click_x.is_finite() || value.double_click_x < 0.0 {
+            value.double_click_x = 0.0
+        }
+        if !value.double_click_y.is_finite() || value.double_click_y < 0.0 {
+            value.double_click_y = 0.0
+        }
+        self.pointer.click = value
+        self.pointer.custom = true
+    }
+
+    /// Read the double-click time and distance in use.
+    ///
+    /// ```
+    /// # use radish.{PointerSettings, Tree}
+    /// assert_eq(Tree<i32>.new(100.0, 100.0).pointer_settings(), PointerSettings.new())
+    /// ```
+    fn pointer_settings(&self): PointerSettings {
+        self.pointer.click
+    }
+}

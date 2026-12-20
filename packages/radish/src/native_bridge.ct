@@ -49,6 +49,8 @@ c {
         size: i32,
     ): i32
     priv fn SystemParametersInfoW(action: u32, param: u32, data: CPtr<CVoid>, win_ini: u32): i32
+    priv fn GetDoubleClickTime(): u32
+    priv fn GetSystemMetrics(index: i32): i32
     priv fn GetWindowLongPtrW(window: CPtr<CVoid>, index: i32): isize
     priv fn SetWindowLongPtrW(window: CPtr<CVoid>, index: i32, value: isize): isize
     priv fn KillTimer(window: CPtr<CVoid>, timer: usize): i32
@@ -2494,13 +2496,21 @@ priv unsafe fn notify_windows(h: CPtr<Host>, command: u32, title: CPtr<CChar>, m
     1
 }
 
-priv unsafe fn desktop_setting(gio: CPtr<CVoid>, schema: str, key: str, fallback: i32): i32 {
+// `reader` names a GSettings getter that returns a C int, such as the one for
+// booleans or the one for 32-bit integers.
+priv unsafe fn desktop_setting(
+    gio: CPtr<CVoid>,
+    schema: str,
+    key: str,
+    fallback: i32,
+    reader: str = "g_settings_get_boolean",
+): i32 {
     let names = [
         "g_settings_schema_source_get_default",
         "g_settings_schema_source_lookup",
         "g_settings_schema_has_key",
         "g_settings_new_full",
-        "g_settings_get_boolean",
+        reader,
         "g_settings_schema_unref",
         "g_object_unref",
     ]
@@ -2543,6 +2553,53 @@ priv unsafe fn desktop_setting(gio: CPtr<CVoid>, schema: str, key: str, fallback
     result
 }
 
+priv unsafe fn load_gio() {
+    if GIO_LIB == 0 {
+        let name = CString.from("libgio-2.0.so.0")
+        GIO_LIB = open_library(name.as_ptr()) as usize
+    }
+}
+
+// Interval in milliseconds, then the physical size of the rectangle that is
+// centered on the first click. Zero means that the platform does not say.
+priv unsafe fn pointer_preferences(): (f64, f64, f64) {
+    if os == Os.Windows {
+        return (GetDoubleClickTime() as f64, GetSystemMetrics(36) as f64, GetSystemMetrics(37) as f64)
+    }
+    if os == Os.MacOs {
+        if !load_objc() {
+            return (0.0, 0.0, 0.0)
+        }
+        let event = objc_get_class("NSEvent")
+        if event.is_null() {
+            return (0.0, 0.0, 0.0)
+        }
+        // AppKit has no public distance.
+        let read_f = (*objc_api()).send as c fn(CPtr<CVoid>, CPtr<CVoid>): f64
+        return (read_f(event, objc_sel("doubleClickInterval")) * 1000.0, 0.0, 0.0)
+    }
+    load_gio()
+    if GIO_LIB == 0 {
+        return (0.0, 0.0, 0.0)
+    }
+    let schema = "org.gnome.desktop.peripherals.mouse"
+    (desktop_setting(GIO_LIB as CPtr<CVoid>, schema, "double-click", 0, "g_settings_get_int") as f64, 0.0, 0.0)
+}
+
+c fn carrot_ui_pointer_settings(out: CPtr<f64>): i32 {
+    unsafe {
+        let (interval, width, height) = pointer_preferences()
+        *out = interval
+        *(out + 1) = width
+        *(out + 2) = height
+        if interval > 0.0 || width > 0.0 {
+            1
+        } else {
+            0
+        }
+    }
+}
+
 priv unsafe fn preference_flags(): i32 {
     if os == Os.Windows {
         let mut flags: i32 = 0
@@ -2576,10 +2633,7 @@ priv unsafe fn preference_flags(): i32 {
         }
         flags
     } else {
-        if GIO_LIB == 0 {
-            let name = CString.from("libgio-2.0.so.0")
-            GIO_LIB = open_library(name.as_ptr()) as usize
-        }
+        load_gio()
         let mut flags: i32 = 0
         if let Option.Some(theme) = env.get("GTK_THEME") {
             if theme.contains("HighContrast") {

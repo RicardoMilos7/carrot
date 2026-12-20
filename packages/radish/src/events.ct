@@ -1,8 +1,11 @@
 //! Input values are independent of any desktop, device or native event loop.
 priv use desktop_keys.{desktop_key_label, normalize_key, typing_key}
 priv use editor_submit.{SubmitPolicy, replace_event}
+priv use pen.PenContact
+priv use pointer_settings.PointerSettings
 priv use scrollbar.{Axis, Bar}
 priv use slider_range.SLIDER_THUMB_RADIUS
+priv use spatial_focus.Direction
 
 /// Logical keys shared by the headless driver and the platform adapter.
 /// A top-row digit and its numeric keypad counterpart retain distinct
@@ -157,6 +160,9 @@ enum Input : Clone, Debug {
     /// A targeted assistive-technology request from WidgetInfo, in model units.
     /// It is delivered only by access_action, not broadcast through dispatch.
     SetNumber(f64),
+    /// A pen contact. An element that returns a message for its start keeps the
+    /// whole stroke. Otherwise the same contact arrives as Down, Move and Up.
+    Pen(PenContact),
 }
 
 priv use tree.{Element, Rect}
@@ -183,6 +189,12 @@ Input {
             Input.Drag(x, y) => Input.Drag(x - bounds.x, y - bounds.y),
             Input.DoubleClick(x, y) => Input.DoubleClick(x - bounds.x, y - bounds.y),
             Input.ContextMenu(x, y) => Input.ContextMenu(x - bounds.x, y - bounds.y),
+            Input.Pen(contact) => {
+                let mut moved = contact
+                moved.x -= bounds.x
+                moved.y -= bounds.y
+                Input.Pen(moved)
+            }
             other => other,
         }
     }
@@ -310,13 +322,15 @@ struct Pointer : Copy, Clone, Debug {
     last_x: f64,
     last_y: f64,
     last_ms: u64,
-    double_ms: u64,
+    priv click: PointerSettings,
+    // The application chose `click`, so a runner must not replace it.
+    priv custom: bool,
     bar_hover: Option<(usize, Axis)>,
     bar_grab: Option<(usize, Axis, f64)>,
 }
 
 Pointer {
-    /// A four-pixel drag threshold and a 400 ms double-click interval.
+    /// A four-pixel drag threshold and the fallback double-click settings.
     fn new(): Pointer {
         Pointer {
             down_x: 0.0,
@@ -328,7 +342,8 @@ Pointer {
             last_x: 0.0,
             last_y: 0.0,
             last_ms: 0,
-            double_ms: 400,
+            click: PointerSettings.new(),
+            custom: false,
             bar_hover: Option.None,
             bar_grab: Option.None,
         }
@@ -420,7 +435,7 @@ Tree<M> {
 
     priv fn reveal_in(&mut self, parent: usize, index: usize) {
         let bounds = self.nodes[index].bounds
-        let viewport = self.nodes[parent].scroll_viewport()
+        let viewport = self.reveal_viewport(parent, index)
         let left = bounds.x - viewport.x
         let right = bounds.x + bounds.width - viewport.x - viewport.width
         let mut dx = left.min(0.0) + right.max(0.0)
@@ -732,7 +747,9 @@ Tree<M> {
             let id = self.nodes[i].id
             self.set_bar_hover(Option.Some((id, bar.axis)))
             self.hover(Option.None)
-            self.tooltip_hint(Option.None)
+            if !self.over_tooltip(x, y) {
+                self.tooltip_hint(Option.None)
+            }
         } else {
             self.set_bar_hover(Option.None)
         }
@@ -785,6 +802,13 @@ Tree<M> {
             let before = self.hinted_node().is_some()
             self.tooltip_id = id
             self.hover_since = self.now_ms
+            if let Option.Some(index) = self.hinted_node() {
+                if !self.tooltip_closed(index) {
+                    self.tooltip_box.closed = 0
+                }
+            } else {
+                self.tooltip_box.closed = 0
+            }
             // A disabled, unhinted control remains a complete visual no-op.
             // Only a real hint transition needs a paint/deadline update.
             if before || self.hinted_node().is_some() {
@@ -795,7 +819,9 @@ Tree<M> {
 
     priv fn hover_at(&mut self, x: f64, y: f64): Option<usize> {
         let target = self.pointer_index(x, y)
-        self.tooltip_hint(target)
+        if !self.over_tooltip(x, y) {
+            self.tooltip_hint(target)
+        }
         let hit = match target {
             Option.Some(i) => if self.enabled_at(i) { Option.Some(i) } else { Option.None }
             Option.None => Option.None,
@@ -1109,6 +1135,10 @@ Tree<M> where M: Clone {
         let captured = self.index_of(self.capture_id)
         let dragged = self.pointer.dragging || self.pointer.beyond(x, y, self.pointer.down_x, self.pointer.down_y)
         self.release()
+        // A drag, or a click on something else, starts the count over.
+        if dragged || hit.is_none() || hit != captured {
+            self.pointer.last_id = 0
+        }
         if let Option.Some(i) = captured {
             let result = self.route(i, event)
             if result.is_some() {
@@ -1119,8 +1149,8 @@ Tree<M> where M: Clone {
                 let double =
                     id == self.pointer.last_id
                     && self.now_ms >= self.pointer.last_ms
-                    && self.now_ms - self.pointer.last_ms <= self.pointer.double_ms
-                    && !self.pointer.beyond(x, y, self.pointer.last_x, self.pointer.last_y)
+                    && self.now_ms - self.pointer.last_ms <= self.pointer.click.double_click_ms
+                    && self.pointer.click.near(x - self.pointer.last_x, y - self.pointer.last_y)
                 self.pointer.last_id = if double { 0 } else { id }
                 self.pointer.last_ms = self.now_ms
                 self.pointer.last_x = x
@@ -1261,6 +1291,11 @@ Tree<M> where M: Clone {
                 return dismissed
             }
         }
+        // Only a visible tooltip takes the key. It comes after everything that
+        // Escape already closed, and before application handlers.
+        if key == Key.Escape && !mods.ctrl && !mods.alt && !mods.meta && self.dismiss_tooltip() {
+            return Option.None
+        }
         // Printable keys and Enter belong to the focused editable control,
         // not sibling accelerators. Shift remains a text modifier; explicit
         // Ctrl/Alt/Command app shortcuts keep their existing priority.
@@ -1339,6 +1374,18 @@ Tree<M> where M: Clone {
                 if next {
                     return self.change_value(i, value + if reverse { -0.05 } else { 0.05 })
                 }
+            } else if (previous || next) && !mods.ctrl && !mods.alt && !mods.meta && !self.owns_arrows(i) {
+                // The region consumes its arrows at an edge too. Otherwise the
+                // last card would hand the key to an unrelated traversal.
+                let _ = self.focus_direction(
+                    match key {
+                        Key.Up => Direction.Up,
+                        Key.Down => Direction.Down,
+                        Key.Left => Direction.Left,
+                        _ => Direction.Right,
+                    },
+                )
+                return Option.None
             } else if previous || next {
                 let parent = self.nodes[i].parent
                 let owner = self.nodes[parent].element.kind
@@ -1402,6 +1449,7 @@ Tree<M> where M: Clone {
             }
             Input.KeyDown(key, mods) => self.handle_key(key, mods, &input),
             Input.SetNumber(_) => Option.None,
+            Input.Pen(contact) => self.handle_pen(contact),
             Input.Leave => {
                 self.set_bar_hover(Option.None)
                 self.hover(Option.None)

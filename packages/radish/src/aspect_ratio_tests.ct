@@ -1,0 +1,90 @@
+//! Aspect-ratio boxes in every container, at fractional scales and with bad input.
+priv use retained.Tree
+priv use tree.{Align, Element, Limits, Rect, Track, column, grid, row, scroll, stack, text}
+
+priv fn box(ratio: f64): Element<i32> {
+    text<i32>("").on_press(7).key("box").aspect_ratio(ratio)
+}
+
+priv fn bounds(scene: &Tree<i32>, key: str = "box"): Rect {
+    scene.nodes[scene.find_key(key).unwrap()].bounds
+}
+
+test "aspect ratio follows a stretched column width and the hit area follows the box" {
+    let mut scene = Tree<i32>.new(320.0, 400.0)
+    scene.rebuild(column([box(2.0), text<i32>("after").key("after")]).align_children(Align.Stretch))
+    assert_eq((bounds(&scene).width, bounds(&scene).height), (320.0, 160.0))?
+    assert_eq(bounds(&scene, "after").y, 160.0)?
+    assert_eq(scene.hit_test(319.0, 159.0), scene.find_key("box"))?
+    assert(scene.hit_test(10.0, 161.0) != scene.find_key("box"))?
+    scene.resize(200.0, 400.0)
+    assert_eq((bounds(&scene).width, bounds(&scene).height), (200.0, 100.0))?
+    assert_eq(bounds(&scene, "after").y, 100.0)?
+}
+
+test "aspect ratio derives a width from an explicit height and two dimensions win" {
+    let mut scene = Tree<i32>.new(320.0, 400.0)
+    scene.rebuild(column([
+            box(1.5).height(40.0),
+            text<i32>("").key("both").aspect_ratio(4.0).width(30.0).height(30.0),
+            text<i32>("").key("width").aspect_ratio(0.5).width(30.0),
+        ]).align_children(Align.Stretch))
+    assert_eq((bounds(&scene).width, bounds(&scene).height), (60.0, 40.0))?
+    assert_eq((bounds(&scene, "both").width, bounds(&scene, "both").height), (30.0, 30.0))?
+    assert_eq((bounds(&scene, "width").width, bounds(&scene, "width").height), (30.0, 60.0))?
+}
+
+test "aspect ratio shrinks the whole box in a short slot and limits may distort it" {
+    let mut scene = Tree<i32>.new(300.0, 50.0)
+    scene.rebuild(stack([box(2.0)]).align_children(Align.Stretch))
+    assert_eq((bounds(&scene).width, bounds(&scene).height), (100.0, 50.0))?
+    scene.rebuild(stack([box(2.0).constrain(Limits.new(150.0, 0.0, 1000.0, 20.0))]).align_children(Align.Stretch))
+    assert_eq((bounds(&scene).width, bounds(&scene).height), (150.0, 20.0))?
+}
+
+test "aspect ratio sets grid row heights and positioned and scrolled boxes" {
+    let mut scene = Tree<i32>.new(200.0, 300.0)
+    scene.rebuild(grid([Track.Fraction(1.0), Track.Fraction(1.0)], [
+            box(1.0),
+            text<i32>("side"),
+            text<i32>("next").key("next"),
+            text<i32>(""),
+        ]))
+    assert_eq((bounds(&scene).width, bounds(&scene).height), (100.0, 100.0))?
+    assert_eq(bounds(&scene, "next").y, 100.0)?
+    scene.rebuild(stack([box(2.0).width(80.0).at(10.0, 20.0)]))
+    assert_eq((bounds(&scene).x, bounds(&scene).y), (10.0, 20.0))?
+    assert_eq((bounds(&scene).width, bounds(&scene).height), (80.0, 40.0))?
+    scene.rebuild(scroll(column([box(0.25), text<i32>("end").key("end")]).align_children(Align.Stretch)))
+    let tall = bounds(&scene)
+    assert((tall.height - tall.width * 4.0).abs() < 0.001)?
+    assert_eq(bounds(&scene, "end").y, tall.height)?
+}
+
+test "aspect ratio keeps its shape to within one physical pixel at fractional scales" {
+    for scale in [1.0, 1.25, 1.5, 1.75] {
+        let mut scene = Tree<i32>.new(333.0, 400.0)
+        scene.set_scale(scale)
+        scene.rebuild(column([box(16.0 / 9.0)]).align_children(Align.Stretch))
+        let at = bounds(&scene)
+        assert((at.width / (16.0 / 9.0) - at.height).abs() <= 1.0 / scale + 0.001)?
+        let pixels = at.height * scale
+        assert((pixels - pixels.round()).abs() < 0.0001)?
+    }
+}
+
+test "invalid aspect ratios leave ordinary measurement alone" {
+    let mut plain = Tree<i32>.new(200.0, 200.0)
+    plain.rebuild(column([text<i32>("Word").key("box")]))
+    for ratio in [0.0, -1.0, 0.0 / 0.0, 1.0 / 0.0] {
+        let mut scene = Tree<i32>.new(200.0, 200.0)
+        scene.rebuild(column([text<i32>("Word").key("box").aspect_ratio(ratio)]))
+        assert_eq(bounds(&scene).width, bounds(&plain).width)?
+        assert_eq(bounds(&scene).height, bounds(&plain).height)?
+    }
+    let mut scene = Tree<i32>.new(200.0, 200.0)
+    scene.rebuild(column([row([box(0.0000000001)]), box(100000000000.0).key("thin")]).align_children(Align.Stretch))
+    for node in scene.nodes {
+        assert(node.bounds.width.is_finite() && node.bounds.height.is_finite())?
+    }
+}

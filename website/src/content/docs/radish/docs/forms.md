@@ -425,6 +425,36 @@ save it. `set_presets()` can replace the built-in palette with up to 16 named,
 unique `ColorPreset` values, or hide swatches with an empty list. This is a
 local widget, not a system dialog or an eyedropper.
 
+## Edit gradient stops
+
+`GradientEditor` edits up to 32 `ColorStop` values, each with a stable ID, an
+offset from 0 to 1 and an `Rgba` color. Each stop is a handle named "Stop N"
+whose value is its color: drag it, or use the arrow keys (Shift for larger
+steps). Press the bar to add a stop with the color the gradient already has
+there, and edit the selected stop with the embedded `ColorPicker`. Dragging
+only changes `preview()`. `update` returns the new committed list when an edit
+lands; Escape cancels a drag, and Undo and Redo keep 64 steps. Stops with
+equal offsets keep their order.
+
+```carrot
+use graphics.Rgba
+use radish.{ColorStop, GradientEditor, GradientEvent}
+
+fn main() {
+    let stops = List<ColorStop>.from([
+        ColorStop.new(1, 0.0, Rgba.rgb(0, 0, 0)),
+        ColorStop.new(2, 1.0, Rgba.rgb(255, 255, 255)),
+    ])
+    let mut editor = GradientEditor.new("Sky", stops).unwrap()
+    let saved = editor.update(GradientEvent.Add(0.5)).unwrap()
+    assert_eq(saved[1].color, Rgba.rgb(128, 128, 128))
+    assert_eq(editor.update(GradientEvent.Undo).unwrap().len(), 2)
+    let _ = editor.view(360.0, |event| event)
+}
+```
+
+`packages/radish/examples/gradient_stops.ct` saves a gradient and shows it.
+
 ## Show progress without a known total
 
 Use `indeterminate_progress("Loading shipments")` when work is in flight

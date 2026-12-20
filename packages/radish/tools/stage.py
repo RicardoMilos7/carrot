@@ -6,9 +6,11 @@ Usage: python packages/radish/tools/stage.py app.json NEW_DIRECTORY
        python packages/radish/tools/stage.py carrot.toml NEW_DIRECTORY --target TARGET --executable LOCAL_FILE
        python packages/radish/tools/stage.py --dist archive carrot.toml OUTPUT_DIRECTORY --target TARGET --executable LOCAL_FILE
        python packages/radish/tools/stage.py --dist deb carrot.toml OUTPUT_DIRECTORY --target TARGET --executable LOCAL_FILE --maintainer 'Name <email>'
+       python packages/radish/tools/stage.py --dist flatpak carrot.toml OUTPUT_DIRECTORY --target TARGET --executable LOCAL_FILE [--flatpak-permission network]
        python packages/radish/tools/stage.py --verify DIRECTORY [--sha256 DIGEST]
        python packages/radish/tools/stage.py --archive DIRECTORY OUTPUT_DIRECTORY [--sha256 DIGEST]
        python packages/radish/tools/stage.py --deb DIRECTORY OUTPUT_DIRECTORY --maintainer 'Name <email>'
+       python packages/radish/tools/stage.py --flatpak DIRECTORY OUTPUT_DIRECTORY [--flatpak-permission network|home|audio]
        python packages/radish/tools/stage.py --macos-pkg DIRECTORY OUTPUT_DIRECTORY [--sha256 DIGEST]
        python packages/radish/tools/stage.py --windows-msi DIRECTORY OUTPUT_DIRECTORY --wix LOCAL_WIX_EXE --manufacturer NAME
 Project TOML mode needs Python 3.11+. Building is explicit, offline, and for trusted projects only.
@@ -877,16 +879,130 @@ def deb(root, output_directory, expected_sha256=None, *, maintainer, depends=())
     return output, digest, manifest_sha256
 
 
+# Flatpak: a manifest and its local, checksummed inputs. flatpak-builder runs
+# later, on the packager's machine; nothing here downloads or builds.
+_FLATPAK_RUNTIME = ("org.freedesktop.Platform", "org.freedesktop.Sdk", "25.08")
+# A window, input methods, and the GPU. No network, home, devices or buses.
+_FLATPAK_BASE = ("--share=ipc", "--socket=wayland", "--socket=fallback-x11", "--device=dri")
+_FLATPAK_PERMISSIONS = {
+    "network": "--share=network",
+    "home": "--filesystem=home",
+    "audio": "--socket=pulseaudio",
+}
+
+
+def _flatpak_icon(files, report, identifier):
+    """The icon's file name and bytes under share/icons/hicolor, or None."""
+    if "icon" not in report:
+        return None
+    relative = report["icon"]
+    suffix = Path(relative).suffix.lower()
+    with open(files[relative], "rb", opener=_archive_open) as source:
+        info = os.fstat(source.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "Flatpak icon is not an owned regular file")
+        data = source.read(_DEB_ICON_LIMIT + 1)
+    require(len(data) <= _DEB_ICON_LIMIT, "Flatpak icon exceeds 2 MiB")
+    require(hashlib.sha256(data).hexdigest() == report["files"][relative].lower(), "staged icon changed while packaging")
+    if suffix == ".svg":
+        return "scalable", f"{identifier}.svg", data
+    require(suffix == ".png", "use a staged .png or .svg asset for a Flatpak icon")
+    data = _static_icon_png(data)
+    width, height = int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+    require(width == height, "a Flatpak PNG icon must be square")
+    return f"{width}x{height}", f"{identifier}.png", data
+
+
+def flatpak(root, output_directory, expected_sha256=None, *, permissions=()):
+    """Write a Flatpak manifest and its checksummed inputs for a Linux stage.
+
+    The result is a new directory holding the portable archive, a desktop
+    entry, the icon, `<identifier>.json` and `SHA256SUMS`. The sandbox gets a
+    window and the GPU; each extra permission must be named.
+    """
+    report, raw, files, _ = _verified_tree(root, expected_sha256, limits=_DEB_LIMITS)
+    system, arch, _, _, _, entry = layout(report)
+    require(system == "linux", "Flatpak manifests require a Linux stage")
+    identifier, name, version = report["identifier"], report["name"], report["version"]
+    require(len(identifier) <= 255 and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z][A-Za-z0-9_-]*){2,}", identifier),
+            "Flatpak needs a reverse-DNS identifier with at least three parts, such as org.example.App")
+    expected_launcher = hashlib.sha256(launcher(system, name, report["providers"])).hexdigest()
+    require(report["files"][entry].lower() == expected_launcher,
+            "Flatpak packaging requires Radish's generated launcher; stage the app again")
+    extra = []
+    for permission in permissions:
+        require(permission in _FLATPAK_PERMISSIONS,
+                f"unknown Flatpak permission {permission!r}; choose from {', '.join(sorted(_FLATPAK_PERMISSIONS))}")
+        if _FLATPAK_PERMISSIONS[permission] not in extra:
+            extra.append(_FLATPAK_PERMISSIONS[permission])
+    title = _metadata_line(report.get("title", name), "desktop title", 512).replace("\\", "\\\\")
+    icon = _flatpak_icon(files, report, identifier)
+    folder = f"{identifier}-{version}-{report['target']}-flatpak"
+    portable(folder)
+    output = _artifact_path(root, output_directory, folder)
+    with tempfile.TemporaryDirectory(prefix=".radish-flatpak-", dir=output.parent) as work:
+        inputs = Path(work) / folder
+        inputs.mkdir()
+        bundle, bundle_sha256, manifest_sha256 = archive(root, inputs, expected_sha256)
+        desktop = "\n".join(["[Desktop Entry]", "Type=Application", f"Name={title}", f"Exec={name}",
+                             f"Icon={identifier}", "Terminal=false"]) + "\n"
+        written = {bundle.name: bundle_sha256}
+        for filename, data in [(f"{identifier}.desktop", desktop.encode("utf-8"))] + (
+                [(icon[1], icon[2])] if icon else []):
+            (inputs / filename).write_bytes(data)
+            written[filename] = hashlib.sha256(data).hexdigest()
+        commands = [
+            f"mkdir -p /app/lib/{identifier}",
+            f"cp -a app/. /app/lib/{identifier}/",
+            # The launcher finds its files from its own path, so /app/bin runs it by name.
+            f"install -Dm755 {name} /app/bin/{name}",
+            f"install -Dm644 {identifier}.desktop /app/share/applications/{identifier}.desktop",
+        ]
+        sources = [
+            {"type": "archive", "path": bundle.name, "sha256": bundle_sha256, "dest": "app"},
+            {"type": "script", "dest-filename": name, "commands": [f'exec /app/lib/{identifier}/{entry} "$@"']},
+            {"type": "file", "path": f"{identifier}.desktop", "sha256": written[f"{identifier}.desktop"]},
+        ]
+        if icon:
+            commands.append(f"install -Dm644 {icon[1]} /app/share/icons/hicolor/{icon[0]}/apps/{icon[1]}")
+            sources.append({"type": "file", "path": icon[1], "sha256": written[icon[1]]})
+        runtime, sdk, branch = _FLATPAK_RUNTIME
+        manifest = {
+            "id": identifier,
+            "runtime": runtime,
+            "runtime-version": branch,
+            "sdk": sdk,
+            "command": name,
+            "finish-args": list(_FLATPAK_BASE) + extra,
+            "modules": [{"name": name, "buildsystem": "simple", "build-commands": commands, "sources": sources}],
+        }
+        text = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
+        (inputs / f"{identifier}.json").write_bytes(text)
+        written[f"{identifier}.json"] = hashlib.sha256(text).hexdigest()
+        sums = "".join(f"{digest}  {filename}\n" for filename, digest in sorted(written.items()))
+        (inputs / "SHA256SUMS").write_bytes(sums.encode("utf-8"))
+        # A rename could replace an empty directory made meanwhile; mkdir cannot.
+        try:
+            output.mkdir()
+        except FileExistsError as error:
+            raise ValueError(f"refusing to overwrite {output}") from error
+        for item in sorted(inputs.iterdir()):
+            item.rename(output / item.name)
+    return output, written[f"{identifier}.json"], manifest_sha256
+
+
 def dist_project(manifest, output_directory, target, *, executable, artifact_format,
-                 expected_sha256=None, maintainer=None, depends=()):
+                 expected_sha256=None, maintainer=None, depends=(), permissions=()):
     """Package one explicitly named prebuilt project without invoking any tools."""
     require(manifest.name == "carrot.toml", "--dist expects the package's carrot.toml")
     require(executable is not None, "--dist requires --executable")
-    require(artifact_format in ("archive", "deb"), "--dist supports archive or deb")
+    require(artifact_format in ("archive", "deb", "flatpak"), "--dist supports archive, deb or flatpak")
+    require(artifact_format == "flatpak" or not permissions, "--flatpak-permission is only for Flatpak packaging")
+    if artifact_format == "flatpak":
+        require(target.startswith("linux-"), "--dist flatpak requires a Linux target")
     if artifact_format == "deb":
         require(target.startswith("linux-"), "--dist deb requires a Linux target")
         require(maintainer is not None, "--dist deb requires --maintainer 'Name <email>'")
-    else:
+    if artifact_format != "deb":
         require(maintainer is None and not depends, "--maintainer and --depends are only for Debian packaging")
     if expected_sha256 is not None:
         expected_sha256 = valid_digest(expected_sha256, "bundle.json")
@@ -899,6 +1015,8 @@ def dist_project(manifest, output_directory, target, *, executable, artifact_for
         stage_project(manifest, staged, target, executable=executable, build=False)
         if artifact_format == "deb":
             return deb(staged, output_directory, expected_sha256, maintainer=maintainer, depends=depends)
+        if artifact_format == "flatpak":
+            return flatpak(staged, output_directory, expected_sha256, permissions=permissions)
         return archive(staged, output_directory, expected_sha256)
 
 
@@ -1212,10 +1330,11 @@ def windows_msi(root, output_directory, expected_sha256=None, *, wix, manufactur
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--dist", choices=("archive", "deb"), help="package a prebuilt carrot.toml project in one step")
+    mode.add_argument("--dist", choices=("archive", "deb", "flatpak"), help="package a prebuilt carrot.toml project in one step")
     mode.add_argument("--verify", action="store_true", help="check a staged directory without running it")
     mode.add_argument("--archive", action="store_true", help="package a verified stage into a new portable archive")
     mode.add_argument("--deb", action="store_true", help="package a verified Linux stage into an unsigned .deb")
+    mode.add_argument("--flatpak", action="store_true", help="write a Flatpak manifest and its inputs for a Linux stage")
     mode.add_argument("--macos-pkg", action="store_true", help="build an unsigned .pkg from a verified macOS stage")
     mode.add_argument("--windows-msi", action="store_true", help="build an unsigned per-user MSI from a Windows stage")
     parser.add_argument("--wix", type=Path, help="explicit trusted absolute path to preinstalled wix.exe for MSI packaging")
@@ -1223,6 +1342,8 @@ if __name__ == "__main__":
     parser.add_argument("--sha256", help="trusted digest of bundle.json for verification or packaging")
     parser.add_argument("--maintainer", help="Debian control contact, Name <email> (required for Debian packaging)")
     parser.add_argument("--depends", action="append", default=[], help="a literal Debian dependency (repeatable)")
+    parser.add_argument("--flatpak-permission", action="append", default=[], choices=sorted(_FLATPAK_PERMISSIONS),
+                        help="grant one more Flatpak permission (repeatable); none by default")
     parser.add_argument("--target", choices=TARGET_TRIPLES, help="target used for carrot.toml staging")
     parser.add_argument("--build", action="store_true", help="build a trusted carrot.toml project offline in release mode")
     parser.add_argument("--executable", type=Path, help="prebuilt target executable for carrot.toml staging")
@@ -1235,12 +1356,15 @@ if __name__ == "__main__":
                      "--verify takes one directory" if args.verify else
                      "--archive expects STAGED_DIRECTORY OUTPUT_DIRECTORY" if args.archive else
                      "--deb expects STAGED_DIRECTORY OUTPUT_DIRECTORY" if args.deb else
+                     "--flatpak expects STAGED_DIRECTORY OUTPUT_DIRECTORY" if args.flatpak else
                      "--macos-pkg expects STAGED_DIRECTORY OUTPUT_DIRECTORY" if args.macos_pkg else
                      "--windows-msi expects STAGED_DIRECTORY OUTPUT_DIRECTORY" if args.windows_msi else
                      "expected MANIFEST NEW_DIRECTORY")
     try:
         require(args.deb or args.dist == "deb" or (args.maintainer is None and not args.depends),
                 "--maintainer and --depends are for --deb or --dist deb")
+        require(args.flatpak or args.dist == "flatpak" or not args.flatpak_permission,
+                "--flatpak-permission is for --flatpak or --dist flatpak")
         require(args.windows_msi or (args.wix is None and args.manufacturer is None),
                 "--wix and --manufacturer are for --windows-msi")
         if args.dist:
@@ -1249,9 +1373,11 @@ if __name__ == "__main__":
             require(args.target is not None and args.executable is not None, "--dist requires --target and --executable")
             artifact, checksum, manifest_checksum = dist_project(
                 args.source, args.output, args.target, executable=args.executable, artifact_format=args.dist,
-                expected_sha256=args.sha256, maintainer=args.maintainer, depends=args.depends)
+                expected_sha256=args.sha256, maintainer=args.maintainer, depends=args.depends,
+                permissions=args.flatpak_permission)
             print(f"Packaged: {artifact}")
-            print(f"{'Archive' if args.dist == 'archive' else 'Debian package'} SHA-256: {checksum}")
+            kind = {"archive": "Archive", "deb": "Debian package", "flatpak": "Flatpak manifest"}[args.dist]
+            print(f"{kind} SHA-256: {checksum}")
             print(f"bundle.json SHA-256: {manifest_checksum}")
             sys.exit(0)
         elif args.windows_msi:
@@ -1270,6 +1396,15 @@ if __name__ == "__main__":
             artifact, checksum, manifest_checksum = macos_pkg(args.source, args.output, args.sha256)
             print(f"Packaged: {artifact}")
             print(f"macOS package SHA-256: {checksum}")
+            print(f"bundle.json SHA-256: {manifest_checksum}")
+            sys.exit(0)
+        elif args.flatpak:
+            require(args.output is not None, "--flatpak expects STAGED_DIRECTORY OUTPUT_DIRECTORY")
+            require(not (args.target or args.build or args.executable or args.carrot), "--flatpak does not take build options")
+            artifact, checksum, manifest_checksum = flatpak(args.source, args.output, args.sha256,
+                                                            permissions=args.flatpak_permission)
+            print(f"Packaged: {artifact}")
+            print(f"Flatpak manifest SHA-256: {checksum}")
             print(f"bundle.json SHA-256: {manifest_checksum}")
             sys.exit(0)
         elif args.deb:

@@ -508,6 +508,43 @@ contents; it does not install or run the fixture.
 Linux app with the headless window backend. These do not certify a native window,
 physical GPU or screen-reader session on any desktop.
 
+### Flatpak manifest (#1899)
+
+`python packages/radish/tools/stage.py --dist flatpak APP/carrot.toml
+OUTPUT_DIRECTORY --target linux-x86_64 --executable LOCAL_FILE`, or `--flatpak
+STAGED_DIRECTORY OUTPUT_DIRECTORY` for an existing stage, writes a new
+directory `IDENTIFIER-VERSION-TARGET-flatpak` with the inputs of a local
+Flatpak build: the verified portable archive, `IDENTIFIER.desktop`, the icon
+(a square PNG under `hicolor/WxH`, or an SVG under `scalable`),
+`IDENTIFIER.json` and `SHA256SUMS`. The identifier needs at least three
+reverse-DNS parts. The manifest names the `org.freedesktop.Platform` and
+`org.freedesktop.Sdk` 25.08 runtime, installs the stage in
+`/app/lib/IDENTIFIER` with a one-line `/app/bin/NAME` script that runs the
+checked Radish launcher, and pins every local source by SHA-256. No source has
+a URL. Byte-identical inputs give byte-identical outputs.
+
+Decision: the sandbox starts with a window and the GPU only
+(`--share=ipc`, `--socket=wayland`, `--socket=fallback-x11`, `--device=dri`),
+without network, home directory, other devices or session buses. Each extra
+permission is named with `--flatpak-permission network|home|audio`; unknown
+names are refused. The tool runs no `flatpak` or `flatpak-builder`, fetches
+nothing, signs nothing and publishes nothing; building, installing and
+publishing are explicit steps for the packager:
+
+```shell
+cd OUTPUT_DIRECTORY/IDENTIFIER-VERSION-TARGET-flatpak
+sha256sum -c SHA256SUMS
+flatpak-builder --disable-download --force-clean --user --install build IDENTIFIER.json
+flatpak run IDENTIFIER
+```
+
+`test_stage.py` checks the inputs, their digests, determinism, refusals and
+that no permission is added unasked. Its optional
+`test_optional_flatpak_builder_builds_and_launches_without_new_permissions`
+runs a real build and a headless first launch when
+`RADISH_FLATPAK_EXECUTABLE` names a Linux build of `examples/native_counter.ct`
+and the runtime and SDK are installed. That build was not run for this change.
+
 ### Offline signed release manifests (#1743)
 
 `packages/radish/tools/update_manifest.py` signs no files itself. It
@@ -658,3 +695,21 @@ messages through one `events(key, map)` subscription.
   `packages/radish/src/audio_service_tests.ct` use `AudioConfig.headless()` to cover load, play, pause, seek, loop,
   finish, two simultaneous sounds, bus volume, device loss, bounded recording, device enumeration/watch, and cleanup
   on drop.
+
+## Desktop capabilities (#1889)
+
+`NativeRunner.desktop_capabilities()` returns a `DesktopCapabilities` snapshot
+for one window. `status(feature)` answers each `DesktopFeature` (clipboard,
+image clipboard, input method, file dialogs, file drop, tray, message box,
+touch, pen, gamepad, system theme, hit regions and GPU) with a
+`FeatureStatus`: `Supported`, `Unavailable(reason)` or `Unknown(reason)`. The
+`CapabilityReason` is one of `Provider` (this backend does not implement it),
+`Policy` (the app switched it off), `NotMounted` (the window is closed or has
+not drawn), `Fallback` (it failed in this window; `NativeRunner.fallback_reason`
+keeps the local error text) or `NotReported`. Reports carry no paths, device
+names or error text, so they are safe to log or show. `Supported` does not mean
+a device is attached, and a single call can still fail. Windows of one app can
+differ, for example when one window's GPU surface fell back to software.
+`packages/radish/examples/capabilities.ct` shows the report for five fake
+windows, and its test checks each answer; the documentation examples in `desktop_capabilities.ct` cover every reason.
+

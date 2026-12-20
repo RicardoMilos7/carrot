@@ -1,0 +1,286 @@
+//! What a desktop window can do, read from state the runner already holds.
+//!
+//! Asking never opens a device, reads a clipboard or starts an input method.
+priv use window.BackendKind
+
+priv use app.App
+priv use native_run.NativeRunner
+priv use render_run.{Presentation, RenderMode}
+
+/// A desktop service that an application may want to offer.
+enum DesktopFeature : Copy, Clone, Eq, Debug {
+    Clipboard,
+    ImageClipboard,
+    /// Composition text from an input method, such as Japanese or accents.
+    InputMethod,
+    FileDialogs,
+    FileDrop,
+    Tray,
+    MessageBox,
+    Touch,
+    /// Pen contacts as `Input.Pen`.
+    Pen,
+    Gamepad,
+    SystemTheme,
+    /// Custom regions that move or resize a frameless window.
+    HitRegions,
+    /// Drawing on the GPU in this window.
+    Gpu,
+}
+
+/// Why a feature is not simply supported. The categories are fixed, so a report
+/// can leave the application without paths, device names or error text.
+enum CapabilityReason : Copy, Clone, Eq, Debug {
+    /// This platform backend does not implement the feature.
+    Provider,
+    /// The application switched it off.
+    Policy,
+    /// The window is closed, or has not drawn its first frame.
+    NotMounted,
+    /// It was tried in this window and failed. `NativeRunner.fallback_reason`
+    /// has the local error text.
+    Fallback,
+    /// The source of this report does not know.
+    NotReported,
+}
+
+/// Whether a feature can be offered now.
+enum FeatureStatus : Copy, Clone, Eq, Debug {
+    /// Implemented here and not switched off. A single call can still fail, and
+    /// touch, pen or gamepad support does not mean that a device is attached.
+    Supported,
+    Unavailable(CapabilityReason),
+    Unknown(CapabilityReason),
+}
+
+/// A snapshot for one window. Other windows of the same application can differ.
+///
+/// ```
+/// # use radish.{CapabilityReason, DesktopCapabilities, DesktopFeature, FeatureStatus, RenderMode}
+/// # use window.BackendKind
+/// // Bit 256 is the clipboard in NativeEventLoop.capabilities.
+/// let report = DesktopCapabilities.new(BackendKind.X11, 256).presenting(RenderMode.Auto, Option.None, true)
+/// assert_eq(report.status(DesktopFeature.Clipboard), FeatureStatus.Supported)
+/// assert_eq(report.status(DesktopFeature.Pen), FeatureStatus.Unavailable(CapabilityReason.Provider))
+/// assert_eq(report.status(DesktopFeature.Gpu), FeatureStatus.Unavailable(CapabilityReason.Fallback))
+/// ```
+struct DesktopCapabilities : Clone, Eq, Debug {
+    priv backend: BackendKind,
+    priv provider: Option<u32>,
+    priv disabled: List<DesktopFeature>,
+    priv mode: RenderMode,
+    priv presentation: Option<Presentation>,
+    priv gpu_failed: bool,
+    priv mounted: bool,
+}
+
+DesktopCapabilities {
+    /// Describe a backend by the bits of `NativeEventLoop.capabilities`. Use it
+    /// to preview another platform; a runner fills in its own.
+    ///
+    /// ```
+    /// # use radish.{DesktopCapabilities, DesktopFeature, FeatureStatus}
+    /// # use window.BackendKind
+    /// let report = DesktopCapabilities.new(BackendKind.Wayland, 64)
+    /// assert_eq(report.status(DesktopFeature.InputMethod), FeatureStatus.Supported)
+    /// ```
+    fn new(backend: BackendKind, provider: u32): DesktopCapabilities {
+        DesktopCapabilities {
+            backend,
+            provider: Option.Some(provider),
+            disabled: List<DesktopFeature>.new(),
+            mode: RenderMode.Auto,
+            presentation: Option.None,
+            gpu_failed: false,
+            mounted: true,
+        }
+    }
+
+    /// Describe a backend that reports nothing. Every feature except the GPU
+    /// is then unknown, not unavailable.
+    ///
+    /// ```
+    /// # use radish.{CapabilityReason, DesktopCapabilities, DesktopFeature, FeatureStatus}
+    /// # use window.BackendKind
+    /// let report = DesktopCapabilities.unreported(BackendKind.Cocoa)
+    /// assert_eq(report.status(DesktopFeature.Tray), FeatureStatus.Unknown(CapabilityReason.NotReported))
+    /// ```
+    fn unreported(backend: BackendKind): DesktopCapabilities {
+        let mut out = DesktopCapabilities.new(backend, 0)
+        out.provider = Option.None
+        out
+    }
+
+    /// Add how this window draws: the requested mode, the path of its last
+    /// frame, and whether the GPU was tried and given up.
+    ///
+    /// ```
+    /// # use radish.{DesktopCapabilities, DesktopFeature, FeatureStatus, Presentation, RenderMode}
+    /// # use window.BackendKind
+    /// let report = DesktopCapabilities.new(BackendKind.Win32, 0)
+    ///     .presenting(RenderMode.Gpu, Option.Some(Presentation.GpuSurface), false)
+    /// assert_eq(report.status(DesktopFeature.Gpu), FeatureStatus.Supported)
+    /// ```
+    fn presenting(self, mode: RenderMode, presentation: Option<Presentation>, gpu_failed: bool): DesktopCapabilities {
+        let mut out = self
+        out.mode = mode
+        out.presentation = presentation
+        out.gpu_failed = gpu_failed
+        out
+    }
+
+    /// Record that the application itself does not offer a feature.
+    ///
+    /// ```
+    /// # use radish.{CapabilityReason, DesktopCapabilities, DesktopFeature, FeatureStatus}
+    /// # use window.BackendKind
+    /// let report = DesktopCapabilities.new(BackendKind.X11, 256).without(DesktopFeature.Clipboard)
+    /// assert_eq(report.status(DesktopFeature.Clipboard), FeatureStatus.Unavailable(CapabilityReason.Policy))
+    /// ```
+    fn without(self, feature: DesktopFeature): DesktopCapabilities {
+        let mut out = self
+        if !out.disabled.contains(&feature) {
+            out.disabled.push(feature)
+        }
+        out
+    }
+
+    /// Record that the window is closed.
+    ///
+    /// ```
+    /// # use radish.{CapabilityReason, DesktopCapabilities, DesktopFeature, FeatureStatus}
+    /// # use window.BackendKind
+    /// let report = DesktopCapabilities.new(BackendKind.X11, 256).closed()
+    /// assert_eq(report.status(DesktopFeature.Clipboard), FeatureStatus.Unavailable(CapabilityReason.NotMounted))
+    /// ```
+    fn closed(self): DesktopCapabilities {
+        let mut out = self
+        out.mounted = false
+        out
+    }
+
+    /// The backend that this report describes.
+    fn backend(&self): BackendKind {
+        self.backend
+    }
+
+    /// Every feature, in a fixed order, for a diagnostics list.
+    ///
+    /// ```
+    /// # use radish.{DesktopCapabilities, DesktopFeature}
+    /// assert(DesktopCapabilities.features().contains(&DesktopFeature.Gpu))
+    /// ```
+    fn features(): List<DesktopFeature> {
+        List<DesktopFeature>.from([
+            DesktopFeature.Clipboard,
+            DesktopFeature.ImageClipboard,
+            DesktopFeature.InputMethod,
+            DesktopFeature.FileDialogs,
+            DesktopFeature.FileDrop,
+            DesktopFeature.Tray,
+            DesktopFeature.MessageBox,
+            DesktopFeature.Touch,
+            DesktopFeature.Pen,
+            DesktopFeature.Gamepad,
+            DesktopFeature.SystemTheme,
+            DesktopFeature.HitRegions,
+            DesktopFeature.Gpu,
+        ])
+    }
+
+    /// The state of one feature. A missing implementation is reported before
+    /// application policy, and policy before the state of the window.
+    ///
+    /// ```
+    /// # use radish.{CapabilityReason, DesktopCapabilities, DesktopFeature, FeatureStatus}
+    /// # use window.BackendKind
+    /// // Nothing was drawn yet, so nobody knows whether the GPU works.
+    /// let report = DesktopCapabilities.new(BackendKind.Win32, 0)
+    /// assert_eq(report.status(DesktopFeature.Gpu), FeatureStatus.Unknown(CapabilityReason.NotMounted))
+    /// ```
+    fn status(&self, feature: DesktopFeature): FeatureStatus {
+        let bit: u32 = match feature {
+            DesktopFeature.Clipboard => 256,
+            DesktopFeature.ImageClipboard => 65536,
+            DesktopFeature.InputMethod => 64,
+            DesktopFeature.FileDialogs => 512,
+            DesktopFeature.FileDrop => 1024,
+            DesktopFeature.Tray => 32768,
+            DesktopFeature.MessageBox => 131072,
+            DesktopFeature.Touch => 8192,
+            DesktopFeature.Pen => 2097152,
+            DesktopFeature.Gamepad => 16384,
+            DesktopFeature.SystemTheme => 524288,
+            DesktopFeature.HitRegions => 1048576,
+            DesktopFeature.Gpu => return self.gpu_status(),
+        }
+        if let Option.Some(provider) = self.provider {
+            if provider & bit == 0 {
+                return FeatureStatus.Unavailable(CapabilityReason.Provider)
+            }
+        }
+        if let Option.Some(stop) = self.stopped(feature) {
+            return stop
+        }
+        if self.provider.is_none() {
+            return FeatureStatus.Unknown(CapabilityReason.NotReported)
+        }
+        FeatureStatus.Supported
+    }
+
+    priv fn stopped(&self, feature: DesktopFeature): Option<FeatureStatus> {
+        if self.disabled.contains(&feature) {
+            return Option.Some(FeatureStatus.Unavailable(CapabilityReason.Policy))
+        }
+        if !self.mounted {
+            return Option.Some(FeatureStatus.Unavailable(CapabilityReason.NotMounted))
+        }
+        Option.None
+    }
+
+    priv fn gpu_status(&self): FeatureStatus {
+        if self.backend == BackendKind.Headless {
+            return FeatureStatus.Unavailable(CapabilityReason.Provider)
+        }
+        if self.mode == RenderMode.Software {
+            return FeatureStatus.Unavailable(CapabilityReason.Policy)
+        }
+        if let Option.Some(stop) = self.stopped(DesktopFeature.Gpu) {
+            return stop
+        }
+        if self.gpu_failed {
+            return FeatureStatus.Unavailable(CapabilityReason.Fallback)
+        }
+        match self.presentation {
+            Option.Some(Presentation.GpuSurface | Presentation.GpuReadback) => FeatureStatus.Supported,
+            Option.Some(Presentation.Software) => FeatureStatus.Unavailable(CapabilityReason.Fallback),
+            Option.None => FeatureStatus.Unknown(CapabilityReason.NotMounted),
+        }
+    }
+}
+
+NativeRunner<A, M>
+where
+    A: App<M>,
+    M: Clone,
+{
+    /// Report what this window supports, without trying anything. The GPU stays
+    /// unknown until the first frame. Add your own policy with `without`.
+    ///
+    /// ```
+    /// use radish.{App, DesktopFeature, FeatureStatus, NativeRunner}
+    /// fn can_paste<A: App<M>, M: Clone>(runner: &NativeRunner<A, M>): bool {
+    ///     runner.desktop_capabilities().status(DesktopFeature.Clipboard) == FeatureStatus.Supported
+    /// }
+    /// ```
+    fn desktop_capabilities(&self): DesktopCapabilities {
+        let report = DesktopCapabilities
+            .new(self.host.backend(), self.capabilities)
+            .presenting(self.mode, self.presentation, self.fallback_reason.is_some())
+        if self.closed {
+            report.closed()
+        } else {
+            report
+        }
+    }
+}

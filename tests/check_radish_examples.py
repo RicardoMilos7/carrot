@@ -41,6 +41,8 @@ def main():
         "doctor.ct", "multiple_windows.ct", "commands.ct", "filters.ct", "file_picker.ct",
         "reorder.ct", "navigation.ct", "dual_search.ct", "find_commands.ct", "inspector.ct",
         "preferences.ct", "unsaved_note.ct", "undo_notice.ct", "search-effects",
+        "capabilities.ct", "dock_workspace.ct", "timeline.ct", "gradient_stops.ct", "diff_review.ct",
+        "shortcut_settings.ct", "component_stories.ct", "offline_collaboration.ct", "image_browser.ct",
     )
     for demo in demos:
         run("test", examples / demo)

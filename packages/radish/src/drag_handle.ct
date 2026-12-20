@@ -1,0 +1,62 @@
+//! A focusable box with slider semantics, shared by the direct-manipulation
+//! editors. The owner decides what a drag or a key means.
+priv use events.Input
+priv use platform_access.Role
+priv use render_canvas.{Widget, WidgetInfo, WidgetState, custom_local}
+priv use render_list.DisplayList
+priv use tree.{Element, Limits, Rect}
+
+struct DragHandle<M> {
+    // A slider or splitter has a range; a tab has none.
+    role: Role,
+    name: String,
+    value: String,
+    // Current value, inclusive bounds and step, for assistive technology.
+    number: f64,
+    minimum: f64,
+    maximum: f64,
+    step: f64,
+    selected: bool,
+    draw: Fn(&mut DisplayList, Rect, WidgetState),
+    route: Fn(Input, Rect): Option<M>,
+}
+
+DragHandle<M> {
+    fn view(self, width: f64, height: f64): Element<M> {
+        custom_local<DragHandle<M>, M>(self, Limits.new(width, height, width, height)).width(width).height(height)
+    }
+}
+
+DragHandle<M> : Widget<M> {
+    fn measure(&self, limits: Limits): (f64, f64) {
+        (limits.min_width, limits.min_height)
+    }
+
+    fn layout(&self, available: Rect): Rect {
+        available
+    }
+
+    fn paint(&self, frame: &mut DisplayList, area: Rect, state: WidgetState) {
+        self.draw(frame, area, state)
+    }
+
+    fn event_local(&self, input: Input, area: Rect): Option<M> {
+        self.route(input, area)
+    }
+
+    fn accessibility(&self): WidgetInfo {
+        let ranged = self.role != Role.Tab
+        let mut info = WidgetInfo.new(self.name.as_str())
+        if ranged {
+            info = info.numeric_range(self.number, self.minimum, self.maximum, self.step)
+        }
+        info.role = self.role
+        info.value = self.value.clone()
+        info.focusable = true
+        info.selected = Option.Some(self.selected)
+        info.can_activate = !ranged
+        info.can_adjust = ranged
+        info.can_set_number = ranged
+        info
+    }
+}

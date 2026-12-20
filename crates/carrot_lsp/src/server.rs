@@ -1072,7 +1072,7 @@ impl Server {
         let roots: Vec<PathBuf> = self
             .packages
             .iter()
-            .filter(|p| p.has_file(path) && p.missing_official_import())
+            .filter(|p| p.has_file(path) && p.missing_official_import(path))
             .map(|p| p.root.clone())
             .collect();
         for root in roots {

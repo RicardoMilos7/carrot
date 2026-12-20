@@ -1,6 +1,7 @@
 //! Compose owned child views without adding indirection to ordinary elements.
 
 priv use editor_submit.map_submit
+priv use element_extra.ElementExtra
 priv use events.{EventHandler, Input}
 priv use reveal.DeferredView
 priv use tree.{Element, Rect}
@@ -161,5 +162,25 @@ priv fn map_item<M, N>(item: Element<M>, route: &Shared<Fn(M): N>): Element<N> {
         focus_scope: item.focus_scope,
         focus_on_mount: item.focus_on_mount,
         semantic_hint: item.semantic_hint,
+        extra: map_extra(item.extra, route),
     }
+}
+
+priv fn map_extra<M, N>(extra: Option<Heap<ElementExtra<M>>>, route: &Shared<Fn(M): N>): Option<Heap<ElementExtra<N>>> {
+    let item = *(extra orelse return Option.None)
+    let branches: Option<Fn(usize): Element<N>> = match item.branches {
+        Option.Some(build) => {
+            let route = (*route).clone()
+            Option.Some(|class: usize|: Element<N> { map_item(build(class), &route) })
+        }
+        Option.None => Option.None,
+    }
+    Option.Some(Heap.new(ElementExtra<N> {
+            ratio: item.ratio,
+            sticky: item.sticky,
+            spatial: item.spatial,
+            neighbors: item.neighbors,
+            thresholds: item.thresholds,
+            branches,
+        }))
 }

@@ -1,0 +1,285 @@
+//! Two people edit the same card while offline, then sync. Each save is an
+//! operation with a unique ID and the IDs of the values it replaced. Applying
+//! an operation twice, late, or out of order gives the same card, and two
+//! different values saved for one field without seeing each other are both
+//! kept and marked for review. Nothing is lost: every operation stays in the
+//! history. The network here is a list in the test; there is no server.
+use radish.{App, Driver, Element, Input, RunOptions, button, checkbox, column, column_of, row, text, text_input}
+
+/// One saved value. `replaces` holds the operations the editor saw.
+struct Op : Clone, Eq, Debug {
+    peer: u8,
+    seq: u32,
+    field: u8,
+    value: String,
+    replaces: List<(u8, u32)>,
+}
+
+const FIELDS: [str; 2] = ["Title", "Status"]
+
+enum Msg : Clone {
+    Draft(u8, String),
+    Save(u8),
+    Keep(u8, usize),
+    Online(bool),
+    /// An operation from the other peer.
+    Receive(Op),
+}
+
+struct Peer {
+    name: u8,
+    seq: u32,
+    // Every operation applied, in arrival order: the full history.
+    history: List<Op>,
+    // The current values of each field. Two or more need a review.
+    heads: List<List<Op>>,
+    // Operations that a later one already replaced, seen or not.
+    replaced: List<(u8, u32)>,
+    drafts: List<String>,
+    online: bool,
+    outbox: List<Op>,
+}
+
+Peer {
+    fn new(name: u8): Peer {
+        Peer {
+            name,
+            seq: 0,
+            history: List<Op>.new(),
+            heads: List<List<Op>>.from([List<Op>.new(), List<Op>.new()]),
+            replaced: List<(u8, u32)>.new(),
+            drafts: List<String>.from([String.new(), String.new()]),
+            online: false,
+            outbox: List<Op>.new(),
+        }
+    }
+
+    fn known(&self, id: (u8, u32)): bool {
+        for op in self.history.iter() {
+            if (op.peer, op.seq) == id {
+                return true
+            }
+        }
+        false
+    }
+
+    /// Apply an operation from anywhere. Repeats change nothing.
+    fn apply(&mut self, op: Op) {
+        if self.known((op.peer, op.seq)) {
+            return
+        }
+        for id in op.replaces.iter() {
+            if !self.replaced.contains(&id) {
+                self.replaced.push(id)
+            }
+        }
+        let field = op.field as usize
+        let mut kept = List<Op>.new()
+        for head in self.heads[field].iter() {
+            if !self.replaced.contains(&(head.peer, head.seq)) {
+                kept.push(head.clone())
+            }
+        }
+        // A late operation that something already replaced is history only.
+        if !self.replaced.contains(&(op.peer, op.seq)) {
+            kept.push(op.clone())
+        }
+        // The same order on every peer.
+        kept.sort_by(|a, b| (a.peer, a.seq).cmp(&(b.peer, b.seq)))
+        self.heads[field] = kept
+        self.history.push(op)
+    }
+
+    fn save(&mut self, field: u8, value: String) {
+        self.seq += 1
+        let mut replaces = List<(u8, u32)>.new()
+        for head in self.heads[field as usize].iter() {
+            replaces.push((head.peer, head.seq))
+        }
+        let op = Op { peer: self.name, seq: self.seq, field, value, replaces }
+        self.apply(op.clone())
+        self.outbox.push(op)
+    }
+
+    /// Operations to send now: none while offline.
+    fn send(&mut self): List<Op> {
+        if !self.online {
+            return List<Op>.new()
+        }
+        let out = self.outbox.clone()
+        self.outbox.clear()
+        out
+    }
+
+    fn value(&self, field: usize): String {
+        let heads = &self.heads[field]
+        if heads.is_empty() {
+            return String.new()
+        }
+        heads[0].value.clone()
+    }
+
+    fn conflicts(&self): usize {
+        let mut count: usize = 0
+        for heads in self.heads.iter() {
+            if heads.len() > 1 {
+                count += 1
+            }
+        }
+        count
+    }
+}
+
+Peer : App<Msg> {
+    fn view(&self): Element<Msg> {
+        let mut rows = List<Element<Msg>>.new()
+        for i in 0..FIELDS.len() {
+            let field = i as u8
+            let heads = &self.heads[i]
+            let key = FIELDS[i].to_lowercase()
+            if heads.len() > 1 {
+                // A conflict shows every value and lets either one win.
+                let mut choices = List<Element<Msg>>.from([text<Msg>("{FIELDS[i]} needs review:").width(150.0)])
+                for k in 0..heads.len() {
+                    let label = "Keep \"{heads[k].value}\""
+                    choices.push(
+                        button(label.as_str())
+                            .on_press(Msg.Keep(field, k))
+                            .key("keep-{k}".as_str())
+                            .width(170.0)
+                            .height(28.0),
+                    )
+                }
+                rows.push(row_of_list(choices).key(key.as_str()))
+            } else {
+                let current = self.value(i)
+                rows.push(row([
+                        text<Msg>("{FIELDS[i]}: {current}").width(250.0).key("value"),
+                        text_input<Msg>(self.drafts[i].as_str(), "New value")
+                            .on_input(|value| Msg.Draft(field, value))
+                            .key("draft")
+                            .width(140.0),
+                        button("Save").on_press(Msg.Save(field)).key("save").width(70.0).height(28.0),
+                    ]).spacing(8.0).key(key.as_str()))
+            }
+        }
+        rows.push(checkbox("Online", self.online).on_press(Msg.Online(!self.online)).key("online"))
+        rows.push(text<Msg>("{self.history.len()} edits in history, {self.conflicts()} to review").key("summary"))
+        column_of(rows).padding(12.0).spacing(8.0)
+    }
+
+    fn update(&mut self, message: Msg) {
+        match message {
+            Msg.Draft(field, value) => self.drafts[field as usize] = value,
+            Msg.Save(field) => {
+                let value = self.drafts[field as usize].clone()
+                self.drafts[field as usize] = String.new()
+                self.save(field, value)
+            }
+            Msg.Keep(field, index) => {
+                let value = self.heads[field as usize][index].value.clone()
+                self.save(field, value)
+            }
+            Msg.Online(on) => self.online = on,
+            Msg.Receive(op) => self.apply(op),
+        }
+    }
+}
+
+fn row_of_list(items: List<Element<Msg>>): Element<Msg> {
+    radish.row_of(items).spacing(8.0)
+}
+
+type Screen = Driver<Peer, Msg>
+
+fn open(name: u8): Screen {
+    Driver<Peer, Msg>.new(Peer.new(name), 520.0, 220.0)
+}
+
+fn edit(ui: &mut Screen, field: str, value: str) {
+    let at = ui.find_key(field).unwrap()
+    let draft = ui.find_key_in(at, "draft").unwrap()
+    assert(ui.focus_id(draft))
+    let _ = ui.type_text(value)
+    let save = ui.find_key_in(at, "save").unwrap()
+    assert(ui.click_id(save))
+}
+
+fn online(ui: &mut Screen, on: bool) {
+    if ui.program.model.online != on {
+        assert(ui.click("online"))
+    }
+}
+
+// Deliver a batch twice, the second time backwards: duplicates and reordering.
+fn deliver(ui: &mut Screen, ops: &List<Op>) {
+    for op in ops.iter() {
+        ui.program.send(Msg.Receive(op.clone()))
+    }
+    let mut i = ops.len()
+    while i > 0 {
+        i -= 1
+        ui.program.send(Msg.Receive(ops[i].clone()))
+    }
+    ui.advance(0)
+}
+
+test "offline edits merge, a same-field conflict waits for review, and both peers agree" {
+    let mut a = open(1)
+    let mut b = open(2)
+    edit(&mut a, "title", "Garden plan")
+    online(&mut a, true)
+    let first = a.program.model.send()
+    deliver(&mut b, &first)
+    // Both go offline and edit: different fields merge, the same field conflicts.
+    online(&mut a, false)
+    edit(&mut a, "title", "Spring garden")
+    edit(&mut a, "status", "Draft")
+    edit(&mut b, "title", "Vegetable garden")
+    assert(a.program.model.send().is_empty())?
+    online(&mut a, true)
+    online(&mut b, true)
+    let from_a = a.program.model.send()
+    let from_b = b.program.model.send()
+    deliver(&mut b, &from_a)
+    deliver(&mut a, &from_b)
+    deliver(&mut a, &first)
+    assert_eq(a.program.model.conflicts(), 1)?
+    assert_eq(a.program.model.value(1).as_str(), "Draft")?
+    assert_eq(a.program.model.history.len(), 4)?
+    assert(a.matches(&b.screenshot().unwrap()))?
+    // One person resolves; the other receives the choice.
+    let title = a.find_key("title").unwrap()
+    let keep = a.find_key_in(title, "keep-1").unwrap()
+    assert(a.click_id(keep))?
+    let choice = a.program.model.send()
+    deliver(&mut b, &choice)
+    assert_eq(b.program.model.conflicts(), 0)?
+    assert_eq(b.program.model.value(0).as_str(), "Vegetable garden")?
+    assert_eq(b.program.model.history.len(), 5)?
+    // Only the screen state differs: where the pointer and the focus are.
+    for ui in [&mut a, &mut b] {
+        let _ = ui.input(Input.Move(510.0, 210.0))
+        assert(ui.focus("online"))?
+    }
+    assert(b.matches(&a.screenshot().unwrap()))?
+}
+
+test "an operation that arrives before the one it replaced still wins" {
+    let mut a = Peer.new(1)
+    a.online = true
+    a.save(0, "One".to_string())
+    a.save(0, "Two".to_string())
+    let ops = a.send()
+    let mut b = Peer.new(2)
+    b.apply(ops[1].clone())
+    b.apply(ops[0].clone())
+    b.apply(ops[1].clone())
+    assert_eq(b.value(0).as_str(), "Two")?
+    assert_eq(b.conflicts(), 0)?
+    assert_eq(b.history.len(), 2)?
+}
+
+fn main(): Result<()> {
+    RunOptions<Peer, Msg>.new("Offline card").logical_size(520, 220).open(Peer.new(1))?.run()
+}

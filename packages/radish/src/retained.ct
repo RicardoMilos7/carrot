@@ -4,13 +4,17 @@ priv use std.mem
 
 priv use fonts.Font
 
+priv use adaptive.UNRESOLVED
 priv use animation.{AnimationSet, Entrance}
 priv use editor.Editor
 priv use editor_menu.{EditorMenu, EditorMenuClipboard}
 priv use events.Pointer
 priv use paragraph.ParagraphLayout
+priv use pen.PenStroke
+priv use reconcile_trace.{DuplicateKey, PlanReasons, ReconcileOutcome, ReconcileReason, ReconcileTrace}
 priv use reveal.RevealSetting
 priv use startup_font.StartupFace
+priv use tooltip_hover.TooltipBox
 priv use tree.{Element, Kind, Rect, Track}
 
 /// The identity transition of a mounted widget between two successful commits.
@@ -55,6 +59,8 @@ struct Node<M> {
     content_height: f64,
     layout_dirty: bool,
     width_sensitive: bool,
+    // The mounted branch of an adaptive container, else UNRESOLVED.
+    priv branch: usize,
 }
 
 Node<M> {
@@ -86,6 +92,7 @@ Node<M> {
             content_height: 0.0,
             layout_dirty: true,
             width_sensitive: false,
+            branch: UNRESOLVED,
         }
     }
 
@@ -104,6 +111,7 @@ Node<M> {
         self.natural_width = before.natural_width
         self.natural_height = before.natural_height
         self.width_sensitive = before.width_sensitive
+        self.branch = before.branch
         self.paragraph_layout = before.paragraph_layout.clone()
         self.content_width = before.content_width
         self.content_height = before.content_height
@@ -164,6 +172,7 @@ priv fn same_measure<M>(a: &Element<M>, b: &Element<M>): bool {
         && a.limits.max_height == b.limits.max_height
         && same_position(a.position, b.position)
         && same_tracks(&a.tracks, &b.tracks)
+        && a.same_extra_measure(b)
 }
 
 /// Preorder arena, viewport and input state. ID zero means "no widget".
@@ -185,15 +194,22 @@ struct Tree<M> {
     focus_id: usize,
     modal_index: usize,
     popovers: List<usize>,
+    priv has_adaptive: bool,
+    // Layout state: the top of the scroll view around the box being placed.
+    priv pin_top: Option<f64>,
+    // A moved scroll view changes pins even when its content did not move.
+    priv repin: bool,
     priv editor_menu: Option<EditorMenu>,
     priv editor_menu_clipboard: EditorMenuClipboard,
     reveals: Map<usize, RevealSetting>,
     hover_since: u64,
     tooltip_delay: u64,
     tooltip_id: usize,
+    priv tooltip_box: TooltipBox,
     hover_id: usize,
     capture_id: usize,
     pointer: Pointer,
+    priv pen: Option<PenStroke>,
     now_ms: u64,
     queued: List<M>,
     clipboard: String,
@@ -201,6 +217,7 @@ struct Tree<M> {
     measured: usize,
     arranged: usize,
     memo_hits: usize,
+    priv reconcile: Option<Heap<ReconcileTrace>>,
 }
 
 // Preparing the match plan is transactional. A single per-parent map does
@@ -214,6 +231,71 @@ priv struct Plan {
     entrances: Map<usize, Entrance>,
     next_reveals: Map<usize, RevealSetting>,
     pending_reveals: List<(usize, bool)>,
+    // Adaptive containers match a key anywhere in their previous content and
+    // must visit memoized spans, which a claimed descendant could have left.
+    whole_spans: bool,
+    adopt: Map<String, usize>,
+    claimed: Set<usize>,
+    reasons: Option<Heap<PlanReasons>>,
+}
+
+priv fn fresh_plan(capacity: usize): Plan {
+    Plan {
+        slots: List<usize>.with_capacity(capacity),
+        capacity: 0,
+        cursor: 0,
+        requests: Map<usize, RevealSetting>.new(),
+        entrances: Map<usize, Entrance>.new(),
+        next_reveals: Map<usize, RevealSetting>.new(),
+        pending_reveals: List<(usize, bool)>.new(),
+        whole_spans: true,
+        adopt: Map<String, usize>.new(),
+        claimed: Set<usize>.new(),
+        reasons: Option.None,
+    }
+}
+
+// Find state for an element that lost its place in the previous branch.
+priv fn adopted<M>(old: &List<Node<M>>, element: &Element<M>, plan: &Plan): Option<usize> {
+    if element.key_name.is_empty() {
+        return Option.None
+    }
+    if let Option.Some(slot) = plan.adopt.get(&element.key_name) {
+        let at = *slot
+        if at < old.len()
+            && !plan.claimed.contains(&at)
+            && old[at].element.kind == element.kind
+            && old[at].element.same_anchor(element) {
+            return Option.Some(at)
+        }
+    }
+    Option.None
+}
+
+// Explain the match that prepare just made. Runs only for a traced tree.
+priv fn explain<M>(old: &List<Node<M>>, candidate: usize, matched: bool, element: &Element<M>, plan: &mut Plan) {
+    if let Option.Some(mut reasons) = plan.reasons {
+        let near = (*reasons).near
+        let place = if candidate < old.len() { candidate } else { near }
+        let reason = if matched {
+            ReconcileReason.Matched
+        } else if (*reasons).new_parent {
+            ReconcileReason.NewParent
+        } else if candidate < old.len() {
+            if old[candidate].element.kind != element.kind {
+                ReconcileReason.KindChanged
+            } else if old[candidate].element.key_name != element.key_name {
+                ReconcileReason.KeyChanged
+            } else {
+                ReconcileReason.AnchorChanged
+            }
+        } else if element.key_name.is_empty() {
+            ReconcileReason.Inserted
+        } else {
+            ReconcileReason.NewKey
+        }
+        (*reasons).items.push((reason, if place < old.len() { place } else { usize.MAX }))
+    }
 }
 
 priv fn prepare<M>(old: &List<Node<M>>, candidate: usize, element: &mut Element<M>, plan: &mut Plan): bool {
@@ -222,11 +304,23 @@ priv fn prepare<M>(old: &List<Node<M>>, candidate: usize, element: &mut Element<
     if candidate < absent
         && old[candidate].element.kind == element.kind
         && old[candidate].element.key_name == element.key_name
-        && old[candidate].element.same_anchor(&*element) {
+        && old[candidate].element.same_anchor(&*element)
+        && (plan.whole_spans || !plan.claimed.contains(&candidate)) {
         previous = candidate
+    } else if !plan.whole_spans {
+        previous = adopted(old, &*element, &*plan) orelse absent
+    }
+    if !plan.whole_spans && previous < absent {
+        plan.claimed.insert(previous)
     }
     plan.slots.push(previous)
-    if previous < absent && element.revision.is_some() && element.revision == old[previous].element.revision {
+    if plan.reasons.is_some() {
+        explain(old, candidate, previous < absent, &*element, plan)
+    }
+    if plan.whole_spans
+        && previous < absent
+        && element.revision.is_some()
+        && element.revision == old[previous].element.revision {
         plan.capacity += old[previous].end - previous
         return true
     }
@@ -244,6 +338,16 @@ priv fn prepare<M>(old: &List<Node<M>>, candidate: usize, element: &mut Element<
         if previous == absent && !element.key_name.is_empty() {
             if let Option.Some(entrance) = built.entrance {
                 plan.entrances.insert(plan.slots.len() - 1, entrance)
+            }
+        }
+    }
+    if element.is_adaptive() {
+        // Keep the mounted branch until layout knows the new width. A fresh
+        // container mounts nothing first, so no branch flashes by.
+        element.children.clear()
+        if previous < absent && old[previous].branch != UNRESOLVED {
+            if let Option.Some(content) = element.build_branch(old[previous].branch) {
+                element.children.push(content)
             }
         }
     }
@@ -269,6 +373,12 @@ priv fn prepare<M>(old: &List<Node<M>>, candidate: usize, element: &mut Element<
         if !element.children[i].key_name.is_empty() {
             if let Option.Some(entry) = keys.get_mut(&element.children[i].key_name) {
                 if *entry == usize.MAX {
+                    if let Option.Some(mut reasons) = plan.reasons {
+                        let parent: usize = if previous < absent { old[previous].id } else { 0 }
+                        (*reasons).duplicate = Option.Some(
+                            DuplicateKey { parent, kind: element.children[i].kind, ordinal: i },
+                        )
+                    }
                     return false
                 }
                 slot = *entry
@@ -278,6 +388,10 @@ priv fn prepare<M>(old: &List<Node<M>>, candidate: usize, element: &mut Element<
             }
         } else if cursor < limit {
             slot = cursor
+        }
+        if let Option.Some(mut reasons) = plan.reasons {
+            (*reasons).near = if cursor < limit { cursor } else { usize.MAX }
+            (*reasons).new_parent = previous == absent
         }
         if !prepare(old, slot, &mut element.children[i], plan) {
             return false
@@ -310,15 +424,20 @@ Tree<M> {
             focus_id: 0,
             modal_index: 0,
             popovers: List<usize>.new(),
+            has_adaptive: false,
+            pin_top: Option.None,
+            repin: false,
             editor_menu: Option.None,
             editor_menu_clipboard: EditorMenuClipboard.Disabled,
             reveals: Map<usize, RevealSetting>.new(),
             hover_since: 0,
             tooltip_delay: 500,
             tooltip_id: 0,
+            tooltip_box: TooltipBox.new(),
             hover_id: 0,
             capture_id: 0,
             pointer: Pointer.new(),
+            pen: Option.None,
             now_ms: 0,
             queued: List<M>.new(),
             clipboard: String.new(),
@@ -326,6 +445,7 @@ Tree<M> {
             measured: 0,
             arranged: 0,
             memo_hits: 0,
+            reconcile: Option.None,
         }
     }
 
@@ -379,19 +499,14 @@ Tree<M> {
             self.memo_hits = 1
             self.measured = 0
             self.arranged = 0
+            self.trace_memoized_root()
             return true
         }
         let mut view = root
-        let mut plan = Plan {
-            slots: List<usize>.with_capacity(self.nodes.len()),
-            capacity: 0,
-            cursor: 0,
-            requests: Map<usize, RevealSetting>.new(),
-            entrances: Map<usize, Entrance>.new(),
-            next_reveals: Map<usize, RevealSetting>.new(),
-            pending_reveals: List<(usize, bool)>.new(),
-        }
+        let mut plan = fresh_plan(self.nodes.len())
+        self.trace_plan(&mut plan)
         if !prepare(&self.nodes, 0, &mut view, &mut plan) {
+            self.trace_rejection(&plan)
             return false
         }
         // The app's root span excludes an internal editor menu. Keep it alive
@@ -413,7 +528,10 @@ Tree<M> {
         self.changes.clear()
         self.memo_hits = 0
         self.popovers.clear()
+        self.has_adaptive = false
+        self.trace_commit()
         self.append(&mut old, view, &mut plan, 0, 0)
+        self.trace_retired(&old, 0, count)
         let mut index = count
         while index > 0 {
             index -= 1
@@ -426,6 +544,13 @@ Tree<M> {
         self.capture_id = 0
         // Visibility of a panel depends on the new anchor clip. Resolve it before modal selection.
         self.layout_pass(true, false)
+        // Later steps address nodes by ID because a branch can shift indices.
+        let mut reveals = List<(usize, bool)>.with_capacity(plan.pending_reveals.len())
+        for (index, selection_focus) in plan.pending_reveals.into_iter() {
+            reveals.push((self.nodes[index].id, selection_focus))
+        }
+        self.reveals = plan.next_reveals
+        reveals.extend(self.resolve_branches(false))
         self.retire_hidden_transients()
         self.modal_index = self.find_modal()
         let modal = self.modal()
@@ -484,8 +609,8 @@ Tree<M> {
         if active && self.focus_id == 0 {
             let _ = self.focus_in(modal, false)
         }
-        self.reveals = plan.next_reveals
-        for (index, selection_focus) in plan.pending_reveals.into_iter() {
+        for (id, selection_focus) in reveals.into_iter() {
+            let index = self.index_of(id) orelse continue
             if selection_focus {
                 self.focus_tree_selection(index)
             } else {
@@ -513,7 +638,19 @@ Tree<M> {
         let previous = plan.slots[slot]
         plan.cursor += 1
         let retain = previous < old.len()
-        if retain && element.revision.is_some() && element.revision == old[previous].element.revision {
+        if plan.whole_spans
+            && retain
+            && element.revision.is_some()
+            && element.revision == old[previous].element.revision {
+            if self.reconcile.is_some() {
+                let outcome = if old[previous].ordinal == ordinal {
+                    ReconcileOutcome.Memoized
+                } else {
+                    ReconcileOutcome.Reordered
+                }
+                let kind = element.kind
+                self.trace_mounted(&*plan, slot, old[previous].id, parent, ordinal, kind, Option.Some(outcome))
+            }
             self.reuse(old, previous, parent, ordinal, plan)
             return
         }
@@ -531,6 +668,14 @@ Tree<M> {
                     self.animations.request_entrance(id, *entrance)
                 }
             }
+        }
+        if self.reconcile.is_some() {
+            let kept = match phase {
+                Phase.Update => Option.Some(ReconcileOutcome.Reused),
+                Phase.Move => Option.Some(ReconcileOutcome.Reordered),
+                _ => Option.None,
+            }
+            self.trace_mounted(&*plan, slot, id, parent, ordinal, view.kind, kept)
         }
         let request = match plan.requests.get(&slot) {
             Option.Some(setting) => Option.Some(*setting),
@@ -560,6 +705,7 @@ Tree<M> {
             limit = old[previous].end
         }
         node.attach_editor()
+        self.has_adaptive = self.has_adaptive || node.element.is_adaptive()
         self.changes.push(Change { id, phase, kind: node.element.kind })
         if node.element.popover.is_some() {
             self.popovers.push(index)
@@ -612,6 +758,7 @@ Tree<M> {
             node.editing = mem.take(&mut old[i].editing)
             node.layout_dirty = old[i].layout_dirty
             node.end = base + (old[i].end - start)
+            self.has_adaptive = self.has_adaptive || node.element.is_adaptive()
             old[i].id = 0
             if node.element.popover.is_some() {
                 self.popovers.push(self.nodes.len())

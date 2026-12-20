@@ -19,6 +19,8 @@ priv use events.{
     KeyState,
     Modifiers,
     MouseButton,
+    PenEvent,
+    PenTool,
     ScrollDelta,
     TouchEvent,
     TouchPhase,
@@ -845,7 +847,7 @@ NativeEventLoop {
     /// pointer=8, keyboard=16, committed text=32, preedit=64, live HiDPI=128,
     /// clipboard=256, dialogs=512, file drops=1024, cursor=2048, window controls=4096, tray=32768,
     /// image clipboard=65536, message boxes=131072, drag position=262144, theme changes=524288,
-    /// hit regions=1048576. Missing bits mean missing
+    /// hit regions=1048576, pen contacts=2097152 (Win32 only). Missing bits mean missing
     /// implementation, not a successful no-op. They are not platform test claims.
     ///
     /// ```
@@ -1473,6 +1475,49 @@ fn decode_native_key(backend: BackendKind, code: u32, scan: u32): KeyCode {
     }
 }
 
+// The pen flags of `native_common`, which a browser build does not contain.
+const PEN_PRESSURE: i32 = 1
+const PEN_TILT: i32 = 2
+const PEN_ERASER: i32 = 4
+
+// The reported values travel in one word: pressure in 1/1024 from bit 0, then
+// tilt to the right and toward the user, each plus 90, from bits 11 and 19.
+priv fn native_pen(values: &[i64; 8], coords: &[f64; 2]): Option<PenEvent> {
+    if !coords[0].is_finite() || !coords[1].is_finite() {
+        return Option.None
+    }
+    let phase = match values[2] {
+        0 => TouchPhase.Started,
+        1 => TouchPhase.Moved,
+        2 => TouchPhase.Ended,
+        3 => TouchPhase.Cancelled,
+        _ => return Option.None,
+    }
+    let flags = values[3] as i32
+    let detail = values[6] as u32
+    let pressure = if flags & PEN_PRESSURE != 0 {
+        Option.Some(((detail & 2047) as f64 / 1024.0).min(1.0))
+    } else {
+        Option.None
+    }
+    let tilt = if flags & PEN_TILT != 0 {
+        Option.Some((((detail >> 11) & 255) as f64 - 90.0, ((detail >> 19) & 255) as f64 - 90.0))
+    } else {
+        Option.None
+    }
+    let tool = if flags & PEN_ERASER != 0 { PenTool.Eraser } else { PenTool.Pen }
+    Option.Some(
+        PenEvent {
+            id: values[5] as u64,
+            phase,
+            position: PhysicalPosition.new(coords[0] as i32, coords[1] as i32),
+            pressure,
+            tilt,
+            tool: Option.Some(tool),
+        },
+    )
+}
+
 priv fn native_event(backend: BackendKind, values: &[i64; 8], coords: &[f64; 2], text: String): Option<WindowEvent> {
     let flags = values[4] as u32
     let modifiers = Modifiers {
@@ -1577,6 +1622,7 @@ priv fn native_event(backend: BackendKind, values: &[i64; 8], coords: &[f64; 2],
             26 => WindowEvent.DragDrop(DragDropEvent.Left),
             27 => WindowEvent.ThemeChanged { dark: values[2] != 0 },
             28 => WindowEvent.TrayCommand(values[5] as u32),
+            29 => WindowEvent.Pen(native_pen(values, coords) orelse return Option.None),
             _ => return Option.None,
         },
     )
@@ -1613,6 +1659,45 @@ test "native input keeps IME commits touch identity and normalized gamepads" {
                 value: 0.0,
             })),
     )?
+}
+
+test "native pen contacts keep unreported values apart from zero" {
+    let mut values: [i64; 8] = [0; 8]
+    let coords: [f64; 2] = [12.0, 40.0]
+    values[1] = 29
+    values[2] = 1
+    values[5] = 7
+    let mut expected = PenEvent {
+        id: 7,
+        phase: TouchPhase.Moved,
+        position: PhysicalPosition.new(12, 40),
+        pressure: Option.None,
+        tilt: Option.None,
+        tool: Option.Some(PenTool.Pen),
+    }
+    assert_eq(
+        native_event(BackendKind.Win32, &values, &coords, String.new()),
+        Option.Some(WindowEvent.Pen(expected)),
+    )?
+    values[3] = (PEN_PRESSURE | PEN_TILT | PEN_ERASER) as i64
+    values[6] = (512 | (60 << 11) | (135 << 19)) as i64
+    expected.pressure = Option.Some(0.5)
+    expected.tilt = Option.Some((-30.0, 45.0))
+    expected.tool = Option.Some(PenTool.Eraser)
+    assert_eq(
+        native_event(BackendKind.Win32, &values, &coords, String.new()),
+        Option.Some(WindowEvent.Pen(expected)),
+    )?
+    // A pen that does report pressure can report zero.
+    values[6] = (90 << 11) | (90 << 19)
+    expected.pressure = Option.Some(0.0)
+    expected.tilt = Option.Some((0.0, 0.0))
+    assert_eq(
+        native_event(BackendKind.Win32, &values, &coords, String.new()),
+        Option.Some(WindowEvent.Pen(expected)),
+    )?
+    values[2] = 4
+    assert(native_event(BackendKind.Win32, &values, &coords, String.new()).is_none())?
 }
 
 test "native locked pointer deltas preserve sign and fraction without becoming positions" {
