@@ -1,0 +1,3 @@
+//! The native host implementation is not part of a browser build.
+//! Retain only the type-checking anchor used by the desktop API declaration.
+priv fn native_host_anchor() {}

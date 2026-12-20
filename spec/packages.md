@@ -398,6 +398,17 @@ Tests: the loader's unit tests (`platform::tests::the_platforms_match_their_host
 `platform::tests::unknown_platforms_are_errors`, `dependency_tables_are_parsed`,
 `target_and_dev_dependencies_are_not_read_by_a_build`), `carrot_test_driver check_features`.
 
+**Browser source overlays.** A package that needs a different browser implementation may add a
+`src-browser/` directory beside `src/`. Only on `wasm32-browser`, a regular `.ct` file under the
+overlay adds its logical module, or replaces the module of the same dotted path under `src/`.
+The optional `src-browser/exclude.txt` lists baseline modules to omit, one exact dotted module name per
+line; blank lines and `#` comments are ignored. Invalid, missing, or repeated module names are errors.
+Both paths use module identifiers, not filesystem paths. Overlays must not contain symlinks or
+select binaries. Native and WASI builds use the original `src/` unchanged. The lockfile describes
+implicit official imports from both source sets; each build loads only the imports of its selected
+set. This changes neither the native nor the WebAssembly ABI checks: a browser build still refuses a
+reachable native call.
+
 **PKG28. Declaring features.** The `[features]` table names the package's features: `name = ["item", ...]` lists what
 enabling the feature turns on. A feature name is an identifier that is not a keyword, because it names a constant of the
 `features` module (PKG32). An item is one of:
