@@ -135,7 +135,7 @@ fn excluded(set: &BTreeSet<Exclusion>, coord: &Coordinate) -> bool {
 
 #[derive(Clone)]
 enum Repository {
-    Local(PathBuf),
+    Local { directory: PathBuf, url: String },
     Https(String),
 }
 
@@ -153,24 +153,24 @@ impl Repository {
             }
             return Ok(Self::Https(value.trim_end_matches('/').into()));
         }
-        if value.contains("://") && !value.starts_with("file://") {
+        let path = if value.starts_with("file:") {
+            super::file_url_path(value)?
+        } else if value.contains("://") {
             return Err("Maven repository must be HTTPS or an explicit local directory".into());
-        }
-        let file = value.strip_prefix("file://").unwrap_or(value);
-        let path = Path::new(file);
-        if value.starts_with("file://") && !path.is_absolute() {
-            return Err("Maven file:// repository must be an absolute local path".into());
-        }
+        } else {
+            PathBuf::from(value)
+        };
         let canonical = project.join(path).canonicalize().map_err(|e| format!("Maven repository {value}: {e}"))?;
         if !canonical.is_dir() {
             return Err(format!("Maven repository {} is not a directory", canonical.display()));
         }
-        Ok(Self::Local(canonical))
+        let url = super::file_path_url(&canonical)?;
+        Ok(Self::Local { directory: canonical, url })
     }
 
     fn source(&self, relative: &str) -> String {
         match self {
-            Self::Local(path) => format!("file://{}", path.join(relative).display()),
+            Self::Local { url, .. } => format!("{}/{relative}", url.trim_end_matches('/')),
             Self::Https(url) => format!("{url}/{relative}"),
         }
     }
@@ -178,7 +178,7 @@ impl Repository {
     fn read(&self, relative: &str, limit: u64, offline: bool) -> Result<Option<Vec<u8>>, String> {
         let location = self.source(relative);
         match self {
-            Self::Local(base) => {
+            Self::Local { directory: base, .. } => {
                 let path = match base.join(relative).canonicalize() {
                     Ok(path) => path,
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),

@@ -383,3 +383,67 @@ fn lazy_completion_docs_belong_to_the_original_package_response() {
     );
     assert_eq!(client.shutdown(), 0);
 }
+
+#[test]
+fn generated_handle_methods_have_signatures_and_upstream_type_and_member_locations() {
+    let project = Project::new("crates");
+    let binding = concat!(
+        "struct Counter { priv value: i32 }\n",
+        "Counter {\n",
+        "    fn new(value: i32): Counter { Counter { value } }\n",
+        "    /// Advance the upstream counter by step.\n",
+        "    fn increment(&mut self, step: i32): i32 {\n",
+        "        self.value += step\n",
+        "        self.value\n",
+        "    }\n",
+        "}\n",
+    );
+    let index = project.publish(Target::host().triple(), binding);
+    let upstream = index.with_file_name("foreign_math").join("verified/counter.pyi");
+    let declarations =
+        "class Counter:\n    def __init__(self, value: int): ...\n    def increment(self, step: int) -> int: ...\n";
+    fs::write(&upstream, declarations).unwrap();
+    let mut snapshot = Json::parse(&fs::read_to_string(&index).unwrap()).unwrap();
+    let mut modules = snapshot.get("modules").as_array().to_vec();
+    let location = |name: &str, line: u32, column: u32| {
+        Json::obj()
+            .with("item", name)
+            .with("line", line)
+            .with("column", column)
+            .with("file", "foreign_math/verified/counter.pyi")
+            .with("sha256", hex(declarations.as_bytes()))
+    };
+    modules[0].set("origins", Json::Arr(vec![location("Counter", 1, 7), location("Counter.increment", 3, 9)]));
+    snapshot.set("modules", Json::Arr(modules));
+    fs::write(index, snapshot.to_text()).unwrap();
+
+    let mut client = Client::new(&[project.root()]);
+    let uri = project.open(&mut client);
+    let text = concat!(
+        "use foreign_math\n",
+        "fn main() {\n",
+        "    let mut counter = foreign_math.Counter.new(10)\n",
+        "    assert_eq(counter.increment(2), 12)\n",
+        "}\n",
+    );
+    client.change(&uri, 2, text);
+    let diagnostics = client.diagnostics(&uri, |p| p.get("version").as_i64() == Some(2));
+    assert!(diagnostics.iter().all(|d| d.get("severity").as_u32() != Some(1)), "{diagnostics:?}");
+    let completion = client.call("textDocument/completion", client.at(&uri, text, "counter.increment", 0, 8));
+    assert!(labels(&completion).contains(&"increment"), "{}", completion.to_text());
+    let signature = client.call("textDocument/signatureHelp", client.at(&uri, text, "increment(", 0, 10));
+    assert_eq!(signature.get("activeParameter").as_u32(), Some(1), "{}", signature.to_text());
+    let sig = &signature.get("signatures").as_array()[0];
+    assert!(sig.at(&["documentation", "value"]).as_str().unwrap_or("").contains("upstream counter"));
+    let member = client.call("textDocument/definition", client.at(&uri, text, "increment(", 0, 1));
+    let ty = client.call("textDocument/typeDefinition", client.at(&uri, text, "Counter.new", 0, 1));
+    for (reply, expected) in [(member, (2, 8)), (ty, (0, 6))] {
+        let definitions = reply.as_array();
+        let loc = definitions
+            .iter()
+            .find(|loc| loc.get("uri").as_str() == Some(common::uri(&upstream).as_str()))
+            .unwrap_or_else(|| panic!("no upstream location in {}", reply.to_text()));
+        assert_eq!(line_char(loc.at(&["range", "start"])), expected);
+    }
+    assert_eq!(client.shutdown(), 0);
+}

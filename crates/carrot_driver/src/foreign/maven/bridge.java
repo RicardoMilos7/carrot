@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 
 final class CarrotMavenAdapter {
     static final int LIMIT = 1024 * 1024;
@@ -58,8 +59,27 @@ final class CarrotMavenAdapter {
         throw new IllegalArgumentException("expected record argument");
     }
 
+    private static <T> List<T> typedList(Object value, Function<Object, T> convert) {
+        List<?> source = list(value);
+        List<T> result = new ArrayList<>(source.size());
+        for (Object element : source) result.add(convert.apply(element));
+        return result;
+    }
+
+    private static <T> Map<String, T> typedMap(Object value, Function<Object, T> convert) {
+        if (!(value instanceof Map<?, ?> source)) throw new IllegalArgumentException("expected string-keyed map");
+        Map<String, T> result = new LinkedHashMap<>();
+        for (var entry : source.entrySet()) result.put(string(entry.getKey()), convert.apply(entry.getValue()));
+        return result;
+    }
+
     private static void write(Object value, StringBuilder out) throws ReflectiveOperationException {
+        write(value, out, 0);
+    }
+
+    private static void write(Object value, StringBuilder out, int depth) throws ReflectiveOperationException {
         if (out.length() > LIMIT) throw new IllegalArgumentException("response exceeds 1 MiB");
+        if (depth > 64) throw new IllegalArgumentException("response exceeds maximum nesting");
         if (value == null || value instanceof Boolean || value instanceof Byte || value instanceof Short
                 || value instanceof Integer || value instanceof Long) {
             out.append(value);
@@ -79,15 +99,35 @@ final class CarrotMavenAdapter {
             }
             out.append('"');
         } else if (value instanceof Enum<?> entry) {
-            write(entry.name(), out);
+            write(entry.name(), out, depth + 1);
         } else if (value instanceof Record record) {
             out.append('{');
             boolean first = true;
             for (var field : record.getClass().getRecordComponents()) {
                 if (!first) out.append(',');
-                write(field.getName(), out);
+                write(field.getName(), out, depth + 1);
                 out.append(':');
-                write(field.getAccessor().invoke(record), out);
+                write(field.getAccessor().invoke(record), out, depth + 1);
+                first = false;
+            }
+            out.append('}');
+        } else if (value instanceof List<?> list) {
+            out.append('[');
+            boolean first = true;
+            for (Object item : list) {
+                if (!first) out.append(',');
+                write(item, out, depth + 1);
+                first = false;
+            }
+            out.append(']');
+        } else if (value instanceof Map<?, ?> map) {
+            out.append('{');
+            boolean first = true;
+            for (var entry : map.entrySet()) {
+                if (!first) out.append(',');
+                write(string(entry.getKey()), out, depth + 1);
+                out.append(':');
+                write(entry.getValue(), out, depth + 1);
                 first = false;
             }
             out.append('}');
@@ -96,7 +136,7 @@ final class CarrotMavenAdapter {
             int length = Array.getLength(value);
             for (int i = 0; i < length; i++) {
                 if (i > 0) out.append(',');
-                write(value instanceof byte[] bytes ? Byte.toUnsignedInt(bytes[i]) : Array.get(value, i), out);
+                write(value instanceof byte[] bytes ? Byte.toUnsignedInt(bytes[i]) : Array.get(value, i), out, depth + 1);
             }
             out.append(']');
         } else throw new IllegalArgumentException("unsupported return shape");

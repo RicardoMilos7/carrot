@@ -792,6 +792,10 @@ fn symbol_for(server: &mut Server, params: &Json) -> Result<Option<(usize, Strin
 
 pub fn definition(server: &mut Server, params: &Json) -> Reply {
     let Some((i, _, symbol)) = symbol_for(server, params)? else { return Ok(Json::Null) };
+    Ok(definition_locations(server, i, &symbol))
+}
+
+fn definition_locations(server: &Server, i: usize, symbol: &Symbol) -> Json {
     let declaration = server.location(&symbol.def);
     let origin = server.packages[i].foreign.modules.get(&symbol.def.path).and_then(|origins| {
         let item = match &symbol.owner {
@@ -800,11 +804,11 @@ pub fn definition(server: &mut Server, params: &Json) -> Reply {
         };
         origins.get(&item)?.location()
     });
-    let Some((path, source, offset)) = origin else { return Ok(declaration) };
+    let Some((path, source, offset)) = origin else { return declaration };
     let upstream = Json::obj()
         .with("uri", crate::text::path_to_uri(&path))
         .with("range", LineIndex::new(&source, server.encoding).range(offset, offset));
-    Ok(Json::Arr(vec![declaration, upstream]))
+    Json::Arr(vec![declaration, upstream])
 }
 
 /// `textDocument/typeDefinition`: the declaration of the type of the value under the cursor (`spec/lsp.md`, LS22). A
@@ -822,7 +826,7 @@ pub fn type_definition(server: &mut Server, params: &Json) -> Reply {
     };
     let ty = match &symbol {
         Some(s) => match s.kind {
-            SymKind::Item(kind) if kind.is_type() => return Ok(server.location(&s.def)),
+            SymKind::Item(kind) if kind.is_type() => return Ok(definition_locations(server, i, s)),
             SymKind::Local | SymKind::Parameter => s.ty.clone(),
             SymKind::Item(Kind::Field) => {
                 s.detail.as_deref().and_then(|d| d.split_once(':')).map(|(_, t)| t.to_string())
@@ -845,7 +849,7 @@ pub fn type_definition(server: &mut Server, params: &Json) -> Reply {
         .filter(|(_, item)| item.kind.is_type() && item.name == name)
         .min_by_key(|(file, _)| (*file != path, file.starts_with("<std>/") || file == crate::builtins::PATH));
     Ok(match found {
-        Some((file, item)) => server.location(&Loc::new(file, item.name_span.0, item.name_span.1)),
+        Some((file, item)) => definition_locations(server, i, &Symbol::of_item(file, item)),
         None => Json::Null,
     })
 }

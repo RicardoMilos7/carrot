@@ -87,6 +87,7 @@ jobs:
         run: |
           node --test packages/javascript/npm/test.mjs
           python3 tests/check_foreign_dependency_flow.py --carrot target/ci/carrot
+          python3 tests/foreign/check_immutable.py --carrot target/ci/carrot
           python3 tests/check_pypi_foreign.py --carrot target/ci/carrot
           python3 tests/foreign/check_crates.py --carrot "$(pwd)/target/ci/carrot"
           python3 tests/check_jvm_deps.py --carrot target/ci/carrot --jdk "$JAVA_HOME" --kotlinc "$CARROT_KOTLINC"
@@ -189,6 +190,7 @@ jobs:
           export CARROT_FOREIGN_TEST_COMPILER="$GITHUB_WORKSPACE/$carrot"
           node --test packages/javascript/npm/test.mjs
           python tests/check_foreign_dependency_flow.py --carrot "$carrot"
+          python tests/foreign/check_immutable.py --carrot "$carrot"
           python tests/check_pypi_foreign.py --carrot "$carrot"
           python tests/foreign/check_crates.py --carrot "$carrot"
           python tests/check_jvm_deps.py --carrot "$carrot" --jdk "$JAVA_HOME" --kotlinc "$CARROT_KOTLINC"

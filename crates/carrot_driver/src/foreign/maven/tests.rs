@@ -37,7 +37,7 @@ impl Fixture {
     fn resolve<'a, 'cx>(&self, cx: &'a Context<'cx>) -> Resolve<'a, 'cx> {
         Resolve {
             cx,
-            repository: Repository::Local(self.repository().canonicalize().unwrap()),
+            repository: Repository::parse("mirror", &self.0).unwrap(),
             cache: self.0.join("cache"),
             inputs: BTreeSet::new(),
             artifacts: BTreeMap::new(),
@@ -182,4 +182,20 @@ fn exact_coordinates_and_cycles_are_refused_before_any_runtime_spawn() {
     );
     let ctxt = f.context(&[]);
     assert!(f.resolve(&ctxt).graph(root, None, BTreeSet::new()).unwrap_err().contains("cyclic"));
+}
+
+#[test]
+fn encoded_local_repository_url_preserves_identity_and_refuses_authority() {
+    let f = Fixture::new();
+    let mirror = f.0.join("mirror space #1% vég");
+    fs::create_dir(&mirror).unwrap();
+    let url = crate::foreign::file_path_url(&mirror.canonicalize().unwrap()).unwrap();
+    let repository = Repository::parse(&url, &f.0).unwrap();
+    assert!(url.contains("mirror%20space%20%231%25%20v%C3%A9g"));
+    let file = "example/jvm/1.0/example-1.0.pom";
+    assert_eq!(repository.source(file), format!("{url}/{file}"));
+    atomic_write(&mirror.join(file), b"<project/>").unwrap();
+    assert!(repository.read(file, 64, true).unwrap().is_some());
+    assert!(Repository::parse("file://server/mirror", &f.0).is_err());
+    assert!(Repository::parse("file:///bad/%2e%2e/path", &f.0).is_err());
 }

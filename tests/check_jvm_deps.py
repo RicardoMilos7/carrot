@@ -30,6 +30,10 @@ public final class Api {
   public static int failing() { throw new IllegalStateException("fixture"); }
   public static int overload(int a) { return a; }
   public static long overload(long a) { return a; }
+  public static java.util.Map<String,java.util.List<Long>> map(java.util.Map<String,java.util.List<Long>> x) {
+    return x;
+  }
+  public static java.util.Map<Integer,String> nonStringKeys() { return java.util.Map.of(); }
 }
 """
 KOTLIN = """
@@ -43,6 +47,8 @@ data class Entry(val author: String, val id: Long)
 fun bump(input: Entry): Entry = input.copy(id = input.id + 1)
 fun nextColor(input: Color): Color = if (input == Color.RED) Color.GREEN else Color.RED
 fun doubleExact(n: Long): Long = n * 2
+fun reverseNumbers(items: List<Long?>): List<Long?> = items.reversed()
+fun echoUnicode(items: List<String>): List<String> = items
 suspend fun unsupportedCoroutine(): Int = 0
 """
 MAIN = """
@@ -60,6 +66,16 @@ fn smoke(): Result<()> {
     require(sample.api_optional(missing)? == missing)
     require(sample.api_optional(exact)? == exact)
     require(sample.double_exact(4503599627370497)? == 9007199254740994)
+    let values = sample.reverse_numbers(List<Option<i64>>.from([exact, missing]))?
+    require(values.len() == 2 && values[0] == missing && values[1] == exact)
+    let unicode = sample.echo_unicode(List<String>.from([String.from("🥕\\0"), String.from("café")]))?
+    require(unicode.len() == 2 && unicode[0] == "🥕\\0" && unicode[1] == "café")
+    let key = String.from("🌱")
+    let mut groups = Map<String, List<Option<i64>>>.new()
+    groups.insert(key.clone(), values)
+    let bridged = sample.api_map(groups)?
+    let result = bridged.get(&key).unwrap()
+    require(result.len() == 2 && result[0] == missing && result[1] == exact)
     require(sample.tools_reverse("carrot")? == "torrac")
     require(sample.next_color(sample.JvmColor.RED)? == sample.JvmColor.GREEN)
     let entry = sample.bump(sample.JvmEntry { author: String.from("Ari 🥕"), id: 9007199254740993 })?
@@ -124,10 +140,18 @@ def check(options, directory):
     run(javac, "--release", "21", "-d", compiled, java_file)
     # Include Kotlin's own stdlib in the fixture JAR. The build downloads no compiler or artifacts.
     kotlin_jar = base / "kotlin-fixture.jar"
-    run(options.kotlinc, "-jvm-target", "21", "-include-runtime", "-d", kotlin_jar, kotlin_file)
+    kotlin_cmd = [options.kotlinc]
+    if options.kotlinc.suffix.lower() in {".bat", ".cmd"}:
+        # Windows script launch implicitly uses cmd.exe, which would interpret metacharacters
+        # in a project path. Invoke the installed compiler's JVM entry point directly instead.
+        kotlin_home = options.kotlinc.parent.parent
+        kotlin_cmd = [options.jdk / "bin/java.exe", f"-Dkotlin.home={kotlin_home}", "-cp",
+                      str(kotlin_home / "lib/*"), "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler"]
+    run(*kotlin_cmd, "-jvm-target", "21", "-include-runtime", "-d", kotlin_jar, kotlin_file)
     run(jar_tool, "--update", "--file", kotlin_jar, "-C", compiled, "sample/Api.class")
 
-    mirror = base / "mirror/sample/example/1.0"
+    repository = base / "mirror space #1% café"
+    mirror = repository / "sample/example/1.0"
     jar = mirror / "example-1.0.jar"
     write_pin(jar, kotlin_jar.read_bytes())
     write_pin(mirror / "example-1.0.pom", b"<project><version>1.0</version></project>")
@@ -139,8 +163,9 @@ version = "0.1.0"
 edition = "2027"
 
 [foreign.maven]
-sample = { package = "sample:example", version = "1.0", repository = "mirror", classes = ["sample.Api", "sample.Color", "sample.Entry", "sample.FixtureKt", "sample.Tools"], jdk = "21" }
+sample = { package = "sample:example", version = "1.0", repository = "FIXTURE_MIRROR_URL", classes = ["sample.Api", "sample.Color", "sample.Entry", "sample.FixtureKt", "sample.Tools"], jdk = "21" }
 '''
+    initial = initial.replace("FIXTURE_MIRROR_URL", repository.as_uri())
     manifest.write_text(initial)
     (source / "main.ct").write_text(MAIN, encoding="utf-8")
 

@@ -99,6 +99,7 @@ impl ForeignProbe {
             paths.push(project.join(LOCK));
             paths.push(foreign_cache::index_path(project, target));
         }
+        paths.extend(foreign.modules.keys().map(PathBuf::from));
         let inputs = paths
             .into_iter()
             .map(|path| {

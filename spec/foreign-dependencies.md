@@ -65,6 +65,12 @@ Its generated artifacts are not package sources and are not shipped in `carrot p
 is shipped even with an explicit include list. Generated module/index paths and their format are implementation details,
 not a public API.
 
+Carrot packages resolved from immutable Git or official sources (and the nested packages they depend on)
+must ship a foreign lock that already pins the requested target. A consumer's build can populate the derivative
+cache but never edits these source files to add pins. The package maintainer should run `carrot fetch` for each
+supported target in the source checkout and commit `carrot.foreign.lock`. Nested generated foreign caches are not
+included in a checkout's source checksum; committed foreign pins remain part of that checksum.
+
 The lock identifies bytes to reuse; it does not certify third-party code as secure. Verify downloaded artifacts before
 use and reject unsafe archive paths, unexpected artifact types, invalid checksums, and oversized inputs. Do not repair
 a wrong checksum by changing the pin.

@@ -167,6 +167,8 @@ enum Ty {
     Enum { jvm: String, carrot: String },
     Record { jvm: String, carrot: String, fields: Vec<(String, Ty)> },
     Array(Box<Ty>),
+    List(Box<Ty>),
+    Map(Box<Ty>),
 }
 
 impl Ty {
@@ -182,6 +184,8 @@ impl Ty {
             Self::Double => "f64",
             Self::String => "String",
             Self::Boxed(item) => return format!("Option<{}>", item.carrot()),
+            Self::List(item) => return format!("List<{}>", item.carrot()),
+            Self::Map(item) => return format!("Map<String, {}>", item.carrot()),
             Self::Enum { carrot, .. } | Self::Record { carrot, .. } => return carrot.clone(),
             Self::Array(item) => {
                 return format!("List<{}>", if matches!(**item, Self::Byte) { "u8".into() } else { item.carrot() });
@@ -216,11 +220,17 @@ impl Ty {
             }
             Self::Enum { jvm, .. } | Self::Record { jvm, .. } => return jvm.clone(),
             Self::Array(item) => return format!("{}[]", item.java()),
+            Self::List(item) => return format!("List<{}>", item.java()),
+            Self::Map(item) => return format!("Map<String, {}>", item.java()),
         }
         .into()
     }
 
     fn argument(&self, expression: &str) -> String {
+        self.argument_at(expression, 0)
+    }
+
+    fn argument_at(&self, expression: &str, depth: usize) -> String {
         match self {
             Self::Unit => unreachable!(),
             Self::Bool => format!("truth({expression})"),
@@ -232,13 +242,17 @@ impl Ty {
             Self::Double => format!("decimal({expression})"),
             Self::String => format!("string({expression})"),
             Self::Boxed(item) => {
-                format!("({expression} == null ? null : {}.valueOf({}))", self.java(), item.argument(expression),)
+                format!(
+                    "({expression} == null ? null : {}.valueOf({}))",
+                    self.java(),
+                    item.argument_at(expression, depth + 1),
+                )
             }
             Self::Enum { jvm, .. } => format!("{jvm}.valueOf(string({expression}))"),
             Self::Record { jvm, fields, .. } => {
                 let arguments = fields
                     .iter()
-                    .map(|(name, ty)| ty.argument(&format!("record.get(\"{name}\")")))
+                    .map(|(name, ty)| ty.argument_at(&format!("record.get(\"{name}\")"), depth + 1))
                     .collect::<Vec<_>>()
                     .join(", ");
                 format!(
@@ -246,8 +260,14 @@ impl Ty {
                     fields.len()
                 )
             }
+            Self::List(item) | Self::Map(item) => {
+                let helper = if matches!(self, Self::List(_)) { "typedList" } else { "typedMap" };
+                let value = format!("element{depth}");
+                let element = item.argument_at(&value, depth + 1);
+                format!("{helper}({expression}, {value} -> {element})")
+            }
             Self::Array(item) => {
-                let v = item.argument("list.get(i)");
+                let v = item.argument_at("list.get(i)", depth + 1);
                 let v = if matches!(**item, Self::Byte) { "(byte) integral(list.get(i), 0, 255)" } else { &v };
                 format!(
                     "((java.util.function.Function<Object, {}>) array -> {{ List<?> list = list(array); {}[] out = new {}[list.size()]; for (int i=0;i<out.length;i++) out[i]={v}; return out; }}).apply({expression})",
@@ -303,6 +323,135 @@ fn descriptor(
         }
         _ => return None,
     })
+}
+
+/// javap prints concrete generic Signature attributes as Java types, but arguments may contain
+/// type-argument commas. Split only at angle-bracket depth zero and reject malformed signatures.
+fn split_types(source: &str) -> Option<Vec<&str>> {
+    if source.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut depth = 0_usize;
+    let mut start = 0;
+    let mut result = Vec::new();
+    for (at, ch) in source.char_indices() {
+        match ch {
+            '<' => {
+                depth += 1;
+                if depth > 12 {
+                    return None;
+                }
+            }
+            '>' => depth = depth.checked_sub(1)?,
+            ',' if depth == 0 => {
+                result.push(source[start..at].trim());
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    result.push(source[start..].trim());
+    if result.iter().any(|ty| ty.is_empty()) {
+        return None;
+    }
+    Some(result)
+}
+
+fn declaration_types<'a>(declaration: &'a str, name: &str) -> Option<(Vec<&'a str>, &'a str)> {
+    let (prefix, arguments) = if let Some((head, tail)) = declaration.split_once('(') {
+        (head.trim_end(), split_types(tail.split_once(')')?.0)?)
+    } else {
+        (declaration.strip_suffix(';')?.trim_end(), Vec::new())
+    };
+    let mut output = prefix.strip_suffix(name)?.trim_end();
+    while let Some((head, tail)) = output.split_once(' ') {
+        if matches!(
+            head,
+            "public"
+                | "static"
+                | "final"
+                | "abstract"
+                | "synchronized"
+                | "native"
+                | "strictfp"
+                | "default"
+                | "transient"
+                | "volatile"
+        ) {
+            output = tail.trim_start();
+        } else {
+            break;
+        }
+    }
+    // A type variable or method generic declaration does not describe a concrete wire type.
+    if output.is_empty() || output.starts_with('<') {
+        return None;
+    }
+    Some((arguments, output))
+}
+
+fn source_type(
+    source: &str,
+    enums: &BTreeMap<String, JvmEnum>,
+    records: &BTreeMap<String, JvmRecord>,
+    depth: usize,
+) -> Option<Ty> {
+    if depth > 12 {
+        return None;
+    }
+    let source = source.strip_prefix("? extends ").unwrap_or(source);
+    if let Some((base, rest)) = source.split_once('<') {
+        let arguments = split_types(rest.strip_suffix('>')?)?;
+        return match (base, arguments.as_slice()) {
+            ("java.util.List", [item]) => Some(Ty::List(Box::new(source_type(item, enums, records, depth + 1)?))),
+            ("java.util.Map", ["java.lang.String", item]) => {
+                Some(Ty::Map(Box::new(source_type(item, enums, records, depth + 1)?)))
+            }
+            _ => None,
+        };
+    }
+    let (element, array) = source.strip_suffix("[]").map_or((source, false), |element| (element, true));
+    let binary = match element {
+        "boolean" => "Z".to_string(),
+        "byte" => "B".to_string(),
+        "short" => "S".to_string(),
+        "int" => "I".to_string(),
+        "long" => "J".to_string(),
+        "float" => "F".to_string(),
+        "double" => "D".to_string(),
+        _ if safe_class(element) => format!("L{};", element.replace('.', "/")),
+        _ => return None,
+    };
+    let erased = if array { format!("[{binary}") } else { binary };
+    descriptor(&mut erased.as_str(), false, enums, records)
+}
+
+fn signature_descriptor(
+    text: &mut &str,
+    source: &str,
+    allow_unit: bool,
+    enums: &BTreeMap<String, JvmEnum>,
+    records: &BTreeMap<String, JvmRecord>,
+) -> Option<Ty> {
+    for (erased, map) in [("Ljava/util/List;", false), ("Ljava/util/Map;", true)] {
+        if let Some(tail) = text.strip_prefix(erased) {
+            let shape = source_type(source, enums, records, 0)?;
+            if !matches!((&shape, map), (Ty::List(_), false) | (Ty::Map(_), true)) {
+                return None;
+            }
+            *text = tail;
+            return Some(shape);
+        }
+    }
+    // Generic containers with an erased non-container descriptor, and generic arrays, must
+    // not silently acquire a shape with different Java type parameters.
+    if source.contains('<') {
+        return None;
+    }
+    descriptor(text, allow_unit, enums, records)
 }
 
 #[derive(Debug)]
@@ -491,23 +640,23 @@ fn parse_members(
                     || name.contains('.')
                     || (!is_static && !singleton)
                     || signature.contains("...")
-                    || signature.contains('<')
                     || name == "main"
                     || name.contains('$')
                 {
                     return None;
                 }
+                let (declared_args, declared_result) = declaration_types(signature, name)?;
                 let mut args = Vec::new();
                 if let Some(args_start) = kind.strip_prefix('(') {
                     kind = args_start;
-                    while !kind.starts_with(')') {
-                        args.push(descriptor(&mut kind, false, enums, records)?);
+                    for declared in declared_args {
+                        args.push(signature_descriptor(&mut kind, declared, false, enums, records)?);
                     }
                     kind = kind.strip_prefix(')')?;
                 } else if !signature.split_ascii_whitespace().any(|w| w == "final") {
                     return None;
                 }
-                let return_ty = descriptor(&mut kind, !field, enums, records)?;
+                let return_ty = signature_descriptor(&mut kind, declared_result, !field, enums, records)?;
                 if !kind.is_empty() || args.len() > 24 {
                     return None;
                 }
@@ -598,29 +747,9 @@ fn ct_string(value: &str) -> String {
     out
 }
 
-fn uri(path: &Path) -> Result<String, String> {
-    let name = portable(path)?.replace('\\', "/");
-    let (prefix, name) = if cfg!(windows) && name.starts_with("//") {
-        ("file://", name.trim_start_matches('/'))
-    } else if name.starts_with('/') {
-        ("file://", name.as_str())
-    } else {
-        ("file:///", name.as_str())
-    };
-    let mut out = prefix.to_string();
-    for byte in name.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/' | b':') {
-            out.push(char::from(byte));
-        } else {
-            use std::fmt::Write;
-            write!(out, "%{byte:02X}").unwrap();
-        }
-    }
-    Ok(out)
-}
-
 fn manifest(jars: &[PathBuf]) -> Result<String, String> {
-    let class_path = jars.iter().map(|path| uri(path)).collect::<Result<Vec<_>, _>>()?.join(" ");
+    let class_path =
+        jars.iter().map(|path| crate::foreign::file_path_url(path)).collect::<Result<Vec<_>, _>>()?.join(" ");
     let mut text = String::from("Manifest-Version: 1.0\nMain-Class: CarrotMavenAdapter\n");
     // UTF-8 is percent-encoded, so a fixed-width slice is also a byte width.
     let entry = format!("Class-Path: {class_path}");

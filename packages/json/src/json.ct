@@ -1799,7 +1799,7 @@ priv struct NestedMapLists : Serialize, Deserialize {
 }
 
 test "derived nested maps and lists keep distinct collectors" {
-    let source = "{\"groups\":{\"x\":[9007199254740993,null,45]}}"
+    let source = "{{\"groups\":{{\"x\":[9007199254740993,null,45]}}}}"
     let record = from_str<NestedMapLists>(source)?
     let name = String.from("x")
     let values = record.groups.get(&name).unwrap()
