@@ -1,0 +1,364 @@
+/** A conservative declaration reader. It never imports JavaScript or TypeScript package code. */
+const ident = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const reserved = new Set("as assert bench break c const continue defer else enum error false for fn if is js let match mut priv return self static struct test trait true type unsafe use where while".split(" "));
+const primitive = {string: "String", number: "f64", boolean: "bool", Uint8Array: "List<u8>", ArrayBuffer: "List<u8>"};
+const MAX_TEXT = 2 * 1024 * 1024;
+const MAX_TOKENS = 100_000;
+const MAX_ITEMS = 2048;
+
+export function declarationName(name) {
+  if (!ident.test(name)) return null;
+  return reserved.has(name) ? name + "_" : name;
+}
+
+function tokens(text) {
+  if (typeof text !== "string" || text.length > MAX_TEXT) throw new Error("npm declaration exceeds the binding limit");
+  const out = [];
+  let pos = 0, line = 1, docs = "";
+  const scan = /\s+|\/\*[^]*?\*\/|\/\/[^\n]*|"(?:[^"\\]|\\[^])*"|'(?:[^'\\]|\\[^])*'|`(?:[^`\\]|\\[^])*`|\.\.\.|=>|[A-Za-z_$][\w$]*|\d+(?:\.\d+)?|./gy;
+  for (;;) {
+    scan.lastIndex = pos;
+    const m = scan.exec(text);
+    if (!m) break;
+    const value = m[0];
+    const start = line;
+    for (let i = 0; i < value.length; i++) if (value[i] === "\n") line++;
+    pos = scan.lastIndex;
+    if (/^\s/.test(value) || value.startsWith("//")) continue;
+    if (value.startsWith("/*")) {
+      if (value.startsWith("/**")) {
+        docs = value.slice(3, -2).split("\n").map(x => x.trim().replace(/^\*\s?/, ""))
+          .filter(x => x && !x.startsWith("@")).join("\n").slice(0, 2048);
+      }
+      continue;
+    }
+    out.push({value, line: start, docs});
+    docs = "";
+    if (out.length > MAX_TOKENS) throw new Error("npm declaration exceeds the token limit");
+  }
+  if (pos !== text.length) throw new Error("Invalid npm declaration text");
+  return out;
+}
+
+const pair = {"(": ")", "[": "]", "{": "}", "<": ">"};
+const isOpening = x => Object.hasOwn(pair, x);
+const trim = xs => xs.map(x => x.value).join(" ");
+function split(xs, delimiter) {
+  const groups = [[]], stack = [];
+  for (const x of xs) {
+    if (isOpening(x.value)) stack.push(pair[x.value]);
+    else if (stack.at(-1) === x.value) stack.pop();
+    if (stack.length > 64) throw new Error("npm declaration nesting is too deep");
+    if (stack.length === 0 && delimiter.includes(x.value)) groups.push([]);
+    else groups.at(-1).push(x);
+  }
+  return groups;
+}
+function block(xs, at) {
+  const stack = [];
+  for (let i = at; i < xs.length; i++) {
+    const x = xs[i].value;
+    if (isOpening(x)) stack.push(pair[x]);
+    else if (stack.at(-1) === x) stack.pop();
+    if (stack.length > 64) throw new Error("npm declaration nesting is too deep");
+    if (!stack.length) return [xs.slice(at + 1, i), i + 1];
+  }
+  throw new Error("Unbalanced npm declaration block");
+}
+
+function rawType(ts) {
+  if (ts.length > 256) return null;
+  const alternatives = split(ts, ["|"]);
+  if (alternatives.length > 1) {
+    const values = alternatives.filter(x => !["null", "undefined"].includes(trim(x)));
+    if (values.length === 1 && values.length !== alternatives.length) {
+      const t = rawType(values[0]);
+      return t ? {kind: "option", item: t} : null;
+    }
+    return null;
+  }
+  const name = trim(ts);
+  if (Object.hasOwn(primitive, name)) return {kind: name};
+  if (name === "void" || name === "undefined" || name === "null") return {kind: "void"};
+  if (ts.at(-1)?.value === "]" && ts.at(-2)?.value === "[") {
+    const t = rawType(ts.slice(0, -2));
+    return t ? {kind: "array", item: t} : null;
+  }
+  if (ts.length > 3 && ts[1]?.value === "<" && ts.at(-1)?.value === ">" &&
+      ["Array", "ReadonlyArray", "Promise"].includes(ts[0].value)) {
+    const t = rawType(ts.slice(2, -1));
+    return t ? {kind: ts[0].value === "Promise" ? "promise" : "array", item: t} : null;
+  }
+  return ident.test(name) ? {kind: "named", name} : null;
+}
+
+function parameters(ts) {
+  const args = [];
+  for (const p of split(ts, [","])) {
+    if (!p.length) continue;
+    const name = p[0].value;
+    const optional = p[1]?.value === "?";
+    const colon = optional ? 2 : 1;
+    if (!declarationName(name) || p[colon]?.value !== ":" || args.some(a => a.name === name)) return null;
+    let type = rawType(p.slice(colon + 1));
+    if (!type) return null;
+    if (optional && type.kind !== "option") type = {kind: "option", item: type};
+    args.push({name, type, optional});
+  }
+  return args.length <= 64 ? args : null;
+}
+
+function structFields(ts) {
+  const fields = [];
+  for (let bits of split(ts, [";", ","])) {
+    if (!bits.length) continue;
+    if (bits[0].value === "readonly") bits = bits.slice(1);
+    const name = bits[0]?.value;
+    const optional = bits[1]?.value === "?";
+    const colon = optional ? 2 : 1;
+    if (!name || !declarationName(name) || reserved.has(name) || bits[colon]?.value !== ":" ||
+        fields.some(x => x.name === name)) return null;
+    let type = rawType(bits.slice(colon + 1));
+    if (!type) return null;
+    if (optional && type.kind !== "option") type = {kind: "option", item: type};
+    fields.push({name, type, optional});
+  }
+  return fields.length <= 128 ? fields : null;
+}
+
+function statementEnd(xs, at) {
+  const stack = [];
+  for (let i = at; i < xs.length; i++) {
+    const v = xs[i].value;
+    if (!stack.length && v === ";") return i;
+    if (!stack.length && i > at && ["export", "declare", "import"].includes(v) && xs[i].line > xs[i-1].line) return i;
+    if (isOpening(v)) stack.push(pair[v]);
+    else if (v === stack.at(-1)) stack.pop();
+    if (stack.length > 64) throw new Error("npm declaration nesting is too deep");
+  }
+  return xs.length;
+}
+
+export function declarations(text, {path = "index.d.ts"} = {}) {
+  const xs = tokens(text), notes = [], functions = [], records = new Map(), aliases = new Map();
+  const exportedAssignments = new Map();
+  const note = (line, name, reason) => notes.push(`${path}:${line}: ${name}: ${reason}`);
+  let exportEqual;
+  function collect(items, prefix = [], nested = false) {
+    if (prefix.length > 8) throw new Error("npm namespace nesting is too deep");
+    for (let i = 0; i < items.length;) {
+      const first = items[i];
+      let exported = nested, defaultExport = false;
+      if (first.value === "export") {
+        exported = true;
+        i++;
+        if (items[i]?.value === "default") { defaultExport = true; i++; }
+        if (items[i]?.value === "=") {
+          if (prefix.length === 0) exportEqual = items[i + 1]?.value;
+          i = statementEnd(items, i) + 1;
+          continue;
+        }
+        if (items[i]?.value === "{") {
+          const [members, next] = block(items, i);
+          if (items[next]?.value === "from") note(first.line, "re-exports", "external declarations are not traversed");
+          else {
+            for (const part of split(members, [","])) if (ident.test(part[0]?.value ?? "")) {
+              exportedAssignments.set(part[0].value, part[1]?.value === "as" ? part[2]?.value : part[0].value);
+            }
+          }
+          i = statementEnd(items, next) + 1;
+          continue;
+        }
+      }
+      if (items[i]?.value === "declare") i++;
+      const kind = items[i]?.value;
+      const nameToken = items[i + 1];
+      if (!nameToken) break;
+      const name = nameToken.value;
+      const local = [...prefix, name];
+      const origin = {line: first.line, file: path, docs: first.docs || items[i].docs || ""};
+      if (kind === "namespace" || kind === "module" || kind === "interface" || kind === "class" || kind === "enum") {
+        let start = i + 2;
+        while (start < items.length && !["{", ";"].includes(items[start].value)) start++;
+        if (items[start]?.value !== "{") { i = start + 1; continue; }
+        const [inner, next] = block(items, start);
+        if ((kind === "namespace" || kind === "module") && ident.test(name)) collect(inner, local, true);
+        else if (kind === "interface" && start === i + 2 && prefix.length === 0 && declarationName(name)) {
+          const fields = structFields(inner);
+          if (fields && !records.has(name)) records.set(name, {name, fields, ...origin});
+          else {
+            records.delete(name);
+            if (exported) note(first.line, name, "merged, inherited, or non-structural interface skipped");
+          }
+        } else if (exported) note(first.line, local.join("."), `unsupported ${kind} declaration`);
+        i = next;
+        continue;
+      }
+      if (kind === "function" || kind === "const" || kind === "let" || kind === "var" || kind === "type") {
+        const end = statementEnd(items, i + 2);
+        let args = [], type = null, reason = "unrepresentable signature";
+        if (kind === "function" && items[i + 2]?.value === "(") {
+          const [argsRaw, next] = block(items, i + 2);
+          args = parameters(argsRaw);
+          if (items[next]?.value === ":") type = rawType(items.slice(next + 1, end));
+        } else if (kind === "const" && items[i + 2]?.value === ":") {
+          type = rawType(items.slice(i + 3, end));
+        } else if (kind === "type" && items[i + 2]?.value === "=" && prefix.length === 0 && declarationName(name)) {
+          const body = items.slice(i + 3, end);
+          if (body[0]?.value === "{" && body.at(-1)?.value === "}") {
+            const fields = structFields(body.slice(1, -1));
+            if (fields) records.set(name, {name, fields, ...origin});
+          } else {
+            const v = rawType(body);
+            if (v) aliases.set(name, v);
+          }
+          if (exported && !records.has(name) && !aliases.has(name)) note(first.line, name, "unsupported type alias");
+        } else if (kind === "function") reason = "generic or overloaded declaration skipped";
+        if (kind !== "type") {
+          functions.push({local, name, exported, defaultExport, args, type, reason, constant: kind !== "function", ...origin});
+        }
+        i = end + (items[end]?.value === ";" ? 1 : 0);
+        continue;
+      }
+      if (kind === "*") note(first.line, "re-exports", "external declarations are not traversed");
+      if (kind === "import" || kind === "*" || kind === "{") { i = statementEnd(items, i + 1) + 1; continue; }
+      i += 1;
+    }
+  }
+  collect(xs);
+
+  function mapped(t, seen = new Set()) {
+    if (!t) return null;
+    if (Object.hasOwn(primitive, t.kind) || t.kind === "void") return t;
+    if (t.kind === "named") {
+      if (seen.has(t.name) || seen.size > 24) return null;
+      const next = new Set(seen).add(t.name);
+      if (aliases.has(t.name)) return mapped(aliases.get(t.name), next);
+      const record = records.get(t.name);
+      if (!record) return null;
+      const fields = record.fields.map(f => ({...f, type: mapped(f.type, next)}));
+      if (fields.some(f => !f.type || containsVoid(f.type))) return null;
+      return {kind: "record", name: record.name, fields};
+    }
+    const inner = mapped(t.item, seen);
+    if (!inner || (t.kind !== "promise" && (containsVoid(inner) || inner.kind === "promise"))) return null;
+    return {kind: t.kind, item: inner};
+  }
+
+  const items = [];
+  for (const f of functions) {
+    if (!f.exported && f.local.length === 1 && !exportedAssignments.has(f.name) && exportEqual !== f.name) continue;
+    const path = f.defaultExport || f.local[0] === exportEqual ? ["default", ...f.local.slice(1)] :
+      [exportedAssignments.get(f.local[0]) ?? f.local[0], ...f.local.slice(1)];
+    const name = declarationName(f.defaultExport || path.length === 1 && f.local[0] === exportEqual ? f.name : path.join("_"));
+    const same = functions.filter(g => g.local.join(".") === f.local.join("."));
+    const args = f.args?.map(a => ({...a, type: mapped(a.type)}));
+    const result = mapped(f.type);
+    if (!name || !result || !args || same.length !== 1 || args.some(a => !a.type || containsVoid(a.type) || a.type.kind === "promise")) {
+      note(f.line, f.local.join("."), same.length !== 1 ? "overloads require an explicit adapter" : f.reason);
+    } else if (items.some(g => g.name === name)) {
+      note(f.line, f.local.join("."), "binding name collision");
+    } else {
+      items.push({name, path, args, result: result.kind === "promise" ? result.item : result, constant: f.constant, docs: f.docs,
+        origin: {file: f.file, line: f.line}});
+    }
+    if (items.length > MAX_ITEMS) throw new Error("npm declaration exposes too many bindings");
+  }
+  const registered = new Map();
+  const collectRecords = t => {
+    if (t.kind === "record" && !registered.has(t.name)) {
+      registered.set(t.name, t);
+      t.fields.forEach(x => collectRecords(x.type));
+    } else if (t.item) collectRecords(t.item);
+  };
+  items.forEach(item => { item.args.forEach(a => collectRecords(a.type)); collectRecords(item.result); });
+  // Expose eligible record declarations even if not yet named in a bound function.
+  for (const name of records.keys()) {
+    const t = mapped({kind: "named", name});
+    if (t) collectRecords(t);
+  }
+  return {items, records: [...registered.values()], notes: [...new Set(notes)].sort()};
+}
+
+function containsVoid(t) {
+  return t.kind === "void" || (t.item && containsVoid(t.item));
+}
+function ctType(t) {
+  if (Object.hasOwn(primitive, t.kind)) return primitive[t.kind];
+  if (t.kind === "record") return declarationName(t.name);
+  if (t.kind === "array") return `List<${ctType(t.item)}>`;
+  if (t.kind === "option") return `Option<${ctType(t.item)}>`;
+  if (t.kind === "void") return "Option<u8>"; // Transport's JSON null; discarded by callers if desired.
+  throw new Error("Unknown npm binding type");
+}
+
+function ctLiteral(text) {
+  // All generated operation/import names are identifiers. Path values are
+  // separately quoted and escaped so a local filesystem name cannot add code.
+  if (/[\u0000-\u001f\u007f]/.test(text)) throw new Error("Control character in npm generated path");
+  return JSON.stringify(text.replaceAll("{", "{{").replaceAll("}", "}}"));
+}
+
+export function carrotBindings(bindings, {alias, browser, adapter, node}) {
+  const out = ["//! Generated from locked npm declarations. Do not edit."];
+  for (const note of bindings.notes) out.push("// " + note.replace(/[\r\n]/g, " "));
+  if (!bindings.records.length && !bindings.items.length) return out.join("\n") + "\n";
+  if (bindings.items.length) {
+    if (browser) out.push("use browser.{Pending, request_text}", "use json");
+    else out.push("use javascript.{Arguments, Module}");
+  }
+  out.push("");
+  for (const r of bindings.records) {
+    out.push(`struct ${declarationName(r.name)} : Serialize, Deserialize {`);
+    for (const field of r.fields) out.push(`    ${field.name}: ${ctType(field.type)},`);
+    out.push("}", "");
+  }
+  if (browser && bindings.items.length) {
+    out.push(
+      "struct NpmPending<T: Deserialize> {",
+      "    priv pending: Pending,",
+      "}",
+      "",
+      "NpmPending<T> {",
+      "    fn ticket_id(&self): i32 {",
+      "        self.pending.id()",
+      "    }",
+      "",
+      "    fn poll(&mut self): Result<Option<T>> {",
+      "        if let Option.Some(text) = self.pending.poll_text()? {",
+      "            return Result.Ok(Option.Some(json.from_str<T>(text.as_str())?))",
+      "        }",
+      "        Result.Ok(Option.None)",
+      "    }",
+      "}",
+      ""
+    );
+  }
+  for (const i of bindings.items) {
+    for (const l of i.docs.split("\n").filter(Boolean)) out.push("/// " + l.replaceAll("`", "'"));
+    out.push(`/// npm declaration: ${i.origin.file}:${i.origin.line}.`);
+    const args = i.args.map(a => `${declarationName(a.name)}: ${ctType(a.type)}${a.optional ? " = Option.None" : ""}`);
+    const result = ctType(i.result);
+    out.push(`fn ${i.name}(${args.join(", ")}): Result<${browser ? `NpmPending<${result}>` : result}> {`);
+    if (browser) {
+      if (i.args.length === 0) {
+        out.push(`    let pending = request_text(${ctLiteral("npm." + alias + "." + i.name)}, "[]")?`);
+      } else {
+        out.push('    let mut args = "[".to_string()');
+        for (const [j, a] of i.args.entries()) {
+          if (j) out.push('    args.push_str(",")');
+          out.push(`    args.push_str(json.to_string(&${declarationName(a.name)})?.as_str())`);
+        }
+        out.push('    args.push_str("]")',
+          `    let pending = request_text(${ctLiteral("npm." + alias + "." + i.name)}, args.as_str())?`);
+      }
+      out.push("    Result.Ok(NpmPending { pending })");
+    } else {
+      out.push("    let mut args = Arguments.new()");
+      for (const a of i.args) out.push(`    args.push(&${declarationName(a.name)})?`);
+      out.push(`    Module.new(${ctLiteral(node)}, ${ctLiteral(adapter)})?.call<${result}>(${ctLiteral(i.name)}, &args)`);
+    }
+    out.push("}", "");
+  }
+  return out.join("\n");
+}
