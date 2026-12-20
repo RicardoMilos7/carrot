@@ -140,7 +140,7 @@ function statementEnd(xs, at) {
 }
 
 export function declarations(text, {path = "index.d.ts"} = {}) {
-  const xs = tokens(text), notes = [], functions = [], records = new Map(), aliases = new Map();
+  const xs = tokens(text), notes = [], functions = [], records = new Map(), aliases = new Map(), reexports = [];
   const exportedAssignments = new Map();
   const note = (line, name, reason) => notes.push(`${path}:${line}: ${name}: ${reason}`);
   let exportEqual;
@@ -160,13 +160,20 @@ export function declarations(text, {path = "index.d.ts"} = {}) {
         }
         if (items[i]?.value === "{") {
           const [members, next] = block(items, i);
-          if (items[next]?.value === "from") note(first.line, "re-exports", "external declarations are not traversed");
-          else {
-            for (const part of split(members, [","])) if (ident.test(part[0]?.value ?? "")) {
-              exportedAssignments.set(part[0].value, part[1]?.value === "as" ? part[2]?.value : part[0].value);
+          const names = [];
+          for (const part of split(members, [","])) {
+            if (ident.test(part[0]?.value ?? "") && (part.length === 1 || part.length === 3 &&
+              part[1].value === "as" && ident.test(part[2].value))) {
+              names.push([part[0].value, part[2]?.value ?? part[0].value]);
             }
           }
-          i = statementEnd(items, next) + 1;
+          if (items[next]?.value === "from") {
+            if (prefix.length === 0) reexports.push({token: items[next + 1]?.value, names, line:first.line});
+            i = next + 2 + (items[next+2]?.value === ";" ? 1 : 0);
+          } else {
+            for (const [original, exported] of names) exportedAssignments.set(original, exported);
+            i = next + (items[next]?.value === ";" ? 1 : 0);
+          }
           continue;
         }
       }
@@ -220,7 +227,12 @@ export function declarations(text, {path = "index.d.ts"} = {}) {
         i = end + (items[end]?.value === ";" ? 1 : 0);
         continue;
       }
-      if (kind === "*") note(first.line, "re-exports", "external declarations are not traversed");
+      if (kind === "*" && items[i+1]?.value === "from" && prefix.length === 0) {
+        reexports.push({token: items[i + 2]?.value, names:null, line:first.line});
+        i += 3 + (items[i+3]?.value === ";" ? 1 : 0);
+        continue;
+      }
+      if (kind === "*") note(first.line, "re-exports", "namespace-star exports need an explicit adapter");
       if (kind === "import" || kind === "*" || kind === "{") { i = statementEnd(items, i + 1) + 1; continue; }
       i += 1;
     }
@@ -245,20 +257,25 @@ export function declarations(text, {path = "index.d.ts"} = {}) {
     return {kind: t.kind, item: inner};
   }
 
-  const items = [];
+  const items = [], names = new Set(), overloads = new Map();
+  for (const f of functions) {
+    const path = f.local.join(".");
+    overloads.set(path, (overloads.get(path) ?? 0) + 1);
+  }
   for (const f of functions) {
     if (!f.exported && f.local.length === 1 && !exportedAssignments.has(f.name) && exportEqual !== f.name) continue;
     const path = f.defaultExport || f.local[0] === exportEqual ? ["default", ...f.local.slice(1)] :
       [exportedAssignments.get(f.local[0]) ?? f.local[0], ...f.local.slice(1)];
     const name = declarationName(f.defaultExport || path.length === 1 && f.local[0] === exportEqual ? f.name : path.join("_"));
-    const same = functions.filter(g => g.local.join(".") === f.local.join("."));
+    const count = overloads.get(f.local.join("."));
     const args = f.args?.map(a => ({...a, type: mapped(a.type)}));
     const result = mapped(f.type);
-    if (!name || ["npm_entry_path", "NpmPending", "poll_npm_ticket"].includes(name) || !result || !args || same.length !== 1 || args.some(a => !a.type || containsVoid(a.type) || a.type.kind === "promise")) {
-      note(f.line, f.local.join("."), same.length !== 1 ? "overloads require an explicit adapter" : f.reason);
-    } else if (items.some(g => g.name === name)) {
+    if (!name || ["npm_entry_path", "NpmPending", "poll_npm_ticket"].includes(name) || !result || !args || count !== 1 || args.some(a => !a.type || containsVoid(a.type) || a.type.kind === "promise")) {
+      note(f.line, f.local.join("."), count !== 1 ? "overloads require an explicit adapter" : f.reason);
+    } else if (names.has(name)) {
       note(f.line, f.local.join("."), "binding name collision");
     } else {
+      names.add(name);
       items.push({name, path, args, result: result.kind === "promise" ? result.item : result, constant: f.constant, docs: f.docs,
         origin: {file: f.file, line: f.line, column: f.column}});
     }
@@ -277,7 +294,7 @@ export function declarations(text, {path = "index.d.ts"} = {}) {
     const t = mapped({kind: "named", name});
     if (t) collectRecords(t);
   }
-  return {items, records: [...registered.values()], notes: [...new Set(notes)].sort()};
+  return {items, records: [...registered.values()], notes: [...new Set(notes)].sort(), reexports};
 }
 
 function containsVoid(t) {

@@ -89,7 +89,22 @@ def verify(carrot, root):
     pinned = lock.read_bytes()
     assert digest.encode() in pinned and b"1.2.3" in pinned
     assert (native / "carrot.toml").read_bytes() == manifest
-    assert not marker.exists(), "fetch executed the package"
+    bad_target = run([carrot, "check", ".", "--target", "wasm32-wasi", "--offline"], native, env, fails=True)
+    assert "E0316" in bad_target and "carrot.toml" in bad_target and "hello" in bad_target
+    unresolved = [carrot, "add", "missing", "--foreign", "npm", "--package", "carrot-probe",
+                  "--version", "99.0.0", "--foreign-option", f'registry="{mirror.as_uri()}/"']
+    run(unresolved, native, env, fails=True)
+    assert (native / "carrot.toml").read_bytes() == manifest and lock.read_bytes() == pinned
+    editing = project(root / "editing", "fn main() {}\n", "# Retain this configuration comment.\n")
+    add = [carrot, "add", "hello", "--foreign", "npm", "--package", "carrot-probe",
+           "--version", "1.2.3", "--foreign-option", f'registry="{mirror.as_uri()}/"']
+    run(add, editing, env)
+    edits = (editing / "carrot.toml").read_text(encoding="utf-8")
+    assert "# Retain this configuration comment." in edits and "[foreign.npm]" in edits and "hello = " in edits
+    run([carrot, "remove", "hello", "--foreign", "npm"], editing, env)
+    edits = (editing / "carrot.toml").read_text(encoding="utf-8")
+    assert "# Retain this configuration comment." in edits and "hello = " not in edits
+    assert not marker.exists(), "fetch, add or remove executed the package"
     run([carrot, "check", ".", "--offline", "--locked"], native, env)
     assert not marker.exists(), "check executed the package"
     generated = sorted((p.name, p.read_bytes()) for p in (native / "target").rglob("*.ct"))

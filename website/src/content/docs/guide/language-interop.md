@@ -87,6 +87,32 @@ above. Keep the native adapters when you need in-process calls. See
 [the annotation reference](https://github.com/RicardoMilos7/carrot/blob/main/docs/annotated-interop.md)
 for the full contract and limits.
 
+## Declare a registry dependency
+
+A foreign dependency's key is the Carrot import name. Select the registry
+in the table name. Use a short version string when the registry name and
+Carrot name match, or an inline table to select a package and options.
+
+```toml
+[foreign.npm]
+express = { version = "5.1.0", types = "@types/express@5.0.6" }
+```
+
+`carrot fetch` prepares verified inputs and generated declarations without
+running package code. Commit `carrot.foreign.lock` and use
+`carrot build --locked --offline` once the cache is populated. The language
+server reads the prepared cache for the selected target; it does not fetch
+packages while you type. If the editor shows stale or missing bindings after
+a manifest change, run `carrot fetch` again. For a web project, select
+`wasm32-browser` in both the editor and CLI.
+
+Express is a **Node** server. Its callback-heavy application and
+request/response types do not automatically become first-class Carrot
+objects. The [Express example](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-social/express)
+uses the verified dependency's entry path and keeps those live objects in its
+JavaScript host, which calls Carrot's typed post validator. Browser-target
+npm packages instead need browser-compatible modules and host APIs.
+
 ## Serve a Carrot-backed feed over HTTP
 
 The [social-feed examples](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-social)
@@ -114,12 +140,15 @@ On one Linux x86-64 test machine:
 | --- | ---: | ---: | ---: |
 | ASP.NET Core (.NET 8.0.419) | 12.10 s | 0.03 s | 3.24 s first build; 2.98 s repeat |
 | Hummingbird 2.17.0 (Swift 6.4.4) | 12.33 s | 0.03 s | 6.92 s with dependencies already compiled |
+| Express 5.1.0 (Node 24.24) | 4.21 s | not measured | none for the JavaScript host |
 
 These are observed debug wall times, not throughput comparisons. The Swift
 first successful host build reused compiled framework dependencies, so it
 is not a cold-build measurement. Initial SwiftPM dependency resolution took
 48.31 s including network fetches; it is not included in the host build
-time. The script reports all phases separately.
+time. Express package resolution and 82 verified archives took 22.35 s on
+the first online run, and 0.58 s for offline replay. These are separate
+from Carrot compilation; the scripts report each phase independently.
 
 ## Know which side owns the boundary
 

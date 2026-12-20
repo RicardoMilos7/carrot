@@ -266,3 +266,7 @@ items are noted in the binding and not called through unchecked casts.
 The `examples/foreign-social/axum` example combines a direct crates.io
 binding with a checked-in, typed native facade for Axum's generic and
 asynchronous server API.
+
+## Rust registry dependencies
+
+Use `[foreign.crates]` for crates.io or an explicitly configured compatible registry. It retains the required `[rust] toolchain` pin and the native trust rule; see [Foreign registry dependencies](foreign-dependencies.md) (FD1–FD6). `[rust.crates]` remains the path-only form.

@@ -775,3 +775,7 @@ Build metadata is ignored; `0.10.1-nightly.20261219` is older than `0.10.1`, whi
 `0.10.2-nightly.20261219` is newer than `0.10.1`. An explicit prerelease floor is
 allowed. Use the toolchain configuration documented in [Toolchains](toolchain.md)
 to select an installed compiler instead.
+
+## Foreign registry packages
+
+See [Foreign registry dependencies](foreign-dependencies.md) (FD1–FD6) for the separate npm, PyPI, crates.io, and Maven declarations, artifact lock, and editor cache.

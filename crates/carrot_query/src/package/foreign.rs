@@ -222,6 +222,13 @@ mod tests {
     }
 
     #[test]
+    fn aliases_cannot_hide_any_required_adapter() {
+        let manifest = "[package]\nname = \"app\"\n[foreign.npm]\nfoo = \"1\"\n[foreign.pypi]\njson = \"1\"\n";
+        let why = super::super::parse_manifest_text(manifest, Path::new("carrot.toml")).err().unwrap();
+        assert!(why.contains("carrot.toml:6") && why.contains("shadows a generated runtime support package"));
+    }
+
+    #[test]
     fn native_helpers_are_not_eligible_for_wasm() {
         for kind in [Kind::Npm, Kind::Pypi, Kind::Crates, Kind::Maven] {
             assert!(kind.supports_target("x86_64-unknown-linux-gnu"));

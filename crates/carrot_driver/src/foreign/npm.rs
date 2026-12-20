@@ -137,7 +137,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
                 .collect::<Result<_, _>>()?,
         });
     }
-    let inputs = json_array(&response, "inputs", 513)?
+    let inputs = json_array(&response, "inputs", 769)?
         .iter()
         .map(|j| {
             let path = text_value(j)?;

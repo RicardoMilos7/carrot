@@ -2708,7 +2708,24 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
     if !is_ident(&name) {
         return Err(format!("{}: `{name}` is not a valid package name", path.display()));
     }
+    let mut adapter_names = BTreeSet::new();
+    for dep in &foreign {
+        match dep.kind {
+            foreign::Kind::Npm => adapter_names.extend(["browser", "javascript", "json"]),
+            foreign::Kind::Pypi => adapter_names.extend(["python"]),
+            foreign::Kind::Maven => adapter_names.extend(["kotlin"]),
+            foreign::Kind::Crates => {}
+        }
+    }
     for item in &foreign {
+        if adapter_names.contains(item.alias.as_str()) {
+            return Err(format!(
+                "{}:{}: foreign alias `{}` shadows a generated runtime support package; choose another alias",
+                path.display(),
+                item.line,
+                item.alias
+            ));
+        }
         if item.alias == name
             || deps.iter().chain(&dev_deps).any(|d| d.name == item.alias)
             || rust.crates.iter().any(|(alias, _)| alias == &item.alias)

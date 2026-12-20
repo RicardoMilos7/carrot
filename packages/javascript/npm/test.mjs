@@ -133,3 +133,78 @@ test("browser ESM installs checked promises without loading Node or lifecycle sc
   await assert.rejects(() => functions["npm.fixture.major"](Buffer.from("{}")), /argument array/);
   await assert.rejects(() => prepare({...request,target:"wasm32-wasi"},out), /unsupported/);
 });
+
+test("follow relative TypeScript reexports with exact original positions", async t => {
+  const {request,out,registry} = await fixture(t);
+  const name = "reexport", version = "1.0.0";
+  const bytes = tar([
+    ["package/package.json", JSON.stringify({name,version,type:"module",main:"main.mjs",types:"index.d.ts"})],
+    ["package/main.mjs", "export {sum as add} from './math.mjs'; export {title} from './labels.mjs';"],
+    ["package/math.mjs", "export const sum = (a,b) => a+b;"],
+    ["package/labels.mjs", "export const title = 'Carrot';"],
+    ["package/index.d.ts", "export {sum as add} from './math.mjs'\nexport * from './labels.js'"],
+    ["package/math.d.mts", "/** Sums two numbers. */\nexport declare function sum(a: number, b: number): number;"],
+    ["package/labels.d.ts", "export declare const title: string;"],
+  ]);
+  await writeFile(join(registry, "reexport.tgz"), bytes);
+  await writeFile(join(registry,name), JSON.stringify({name,versions:{[version]:{name,version,
+    dist:{tarball:pathToFileURL(join(registry,"reexport.tgz")).href,integrity:"sha512-"+createHash("sha512").update(bytes).digest("base64")}}}}));
+  const result = await prepare({...request,alias:name,package:name,target:"wasm32-browser"},out);
+  assert.match(result.source, /fn add\(a: f64, b: f64\)/);
+  assert.deepEqual(result.origins.map(({item,file,line,column}) => [item,file.split("/").at(-1),line,column]),
+    [["add","math.d.mts",2,25],["title","labels.d.ts",1,22]]);
+  const {functions} = await import(pathToFileURL(result.browser).href);
+  assert.equal(Number(new TextDecoder().decode(await functions["npm.reexport.add"](Buffer.from("[40,2]")))), 42);
+});
+
+// Exercise the real compiler, optional when installing just the JavaScript package.
+const compiler = process.env.CARROT_FOREIGN_TEST_COMPILER;
+test("real Carrot manifest, generated native executable and browser Wasm calls", {skip: !compiler}, async t => {
+  const {root, request} = await fixture(t);
+  const app = join(root, "app");
+  const {execFileSync} = await import("node:child_process");
+  const run = (binary,args) => execFileSync(binary,args,{cwd:app,encoding:"utf8",timeout:45000,stdio:["ignore","pipe","pipe"]});
+  await mkdir(join(app,"src"),{recursive:true});
+  await writeFile(join(app,"carrot.toml"), `[package]\nname="npm_app"\nversion="1.0.0"\nedition="2027"\n[foreign.npm]\nfixture = { version = "1.0.0", registry = ${JSON.stringify(request.options.registry)} }\n`);
+  const source = join(app,"src/main.ct");
+  await writeFile(source, `use fixture
+fn main() {
+    assert_eq(fixture.major().unwrap(), 9.0)
+    let post = fixture.Post { author: "🥕".to_string(), tags: List<String>.new(), active: Option.None }
+    let normalized = fixture.normalize(post).unwrap()
+    assert_eq(normalized.author, "🥕".to_string())
+    assert_eq(normalized.active, Option.Some(true))
+    assert_eq(fixture.binary(List<u8>.from([0 as u8, 2, 255])).unwrap(), List<u8>.from([255 as u8, 2, 0]))
+    println("native npm ok")
+}
+`);
+  const exe = join(app,process.platform === "win32" ? "native.exe" : "native");
+  run(compiler,["fetch",".","--offline"]);
+  run(compiler,["build",".","--locked","--offline","-o",exe]);
+  assert.match(run(exe,[]), /native npm ok/);
+  await writeFile(source, `use fixture
+use browser
+priv static mut WAITING: Option<browser.Ticket> = Option.None
+fn main() {}
+js fn begin(): i32 {
+    let mut pending = fixture.major().unwrap()
+    let ticket = pending.detach()
+    unsafe { WAITING = Option.Some(ticket) }
+    ticket.id()
+}
+js fn finish(): f64 {
+    let ticket = unsafe { WAITING.unwrap() }
+    fixture.poll_npm_ticket<f64>(ticket).unwrap().unwrap()
+}
+`);
+  run(compiler,["fetch",".","--offline","--target","wasm32-browser"]);
+  const wasm = join(app,"guest.wasm");
+  run(compiler,["build",".","--locked","--offline","--target","wasm32-browser","-o",wasm]);
+  const {instantiate} = await import(pathToFileURL(join(app,"guest.mjs")).href);
+  await assert.rejects(() => instantiate(undefined,{functions:{"npm.fixture.major": () => {}}}),/Reserved npm host function/);
+  const runner = await instantiate();
+  assert.equal(runner.run(),0);
+  assert.equal(await runner.waitTask(runner.callExport("begin")), 1);
+  assert.equal(runner.callExport("finish"),11);
+  runner.dispose();
+});

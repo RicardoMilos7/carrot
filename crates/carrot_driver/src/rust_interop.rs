@@ -213,7 +213,8 @@ pub(crate) fn rustdoc_vendor_json(
         .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
         .collect::<Vec<_>>();
     match files.as_slice() {
-        [one] => std::fs::read_to_string(one).map_err(|e| format!("cannot read {}: {e}", one.display())),
+        [one] => String::from_utf8(crate::foreign::read_bounded(one, 128 * 1024 * 1024)?)
+            .map_err(|_| format!("invalid rustdoc JSON encoding in {}", one.display())),
         _ => Err(format!("expected one rustdoc JSON library for `{package} {version}`; got {}", files.len())),
     }
 }
@@ -299,7 +300,9 @@ pub(crate) fn build_shim(
     release: bool,
     toolchain: &str,
 ) -> Result<BuiltShim, String> {
-    build_shim_command(shim_dir, shim_package, release, tool("cargo", Some(toolchain)), None)
+    let mut command = tool("cargo", Some(toolchain));
+    command.arg("rustc");
+    build_shim_inner(shim_dir, shim_package, release, &mut command, None)
 }
 
 /// Builds a registry-backed shim offline from only the verified Cargo directory source.
@@ -314,17 +317,6 @@ pub(crate) fn build_vendor_shim(
     let mut command = vendor_command(toolchain, vendor, &scratch.path);
     command.args(["rustc", "--target", vendor.target]);
     build_shim_inner(shim_dir, shim_package, release, &mut command, Some(vendor.target))
-}
-
-fn build_shim_command(
-    shim_dir: &Path,
-    shim_package: &str,
-    release: bool,
-    mut command: Command,
-    target_name: Option<&str>,
-) -> Result<BuiltShim, String> {
-    command.arg("rustc");
-    build_shim_inner(shim_dir, shim_package, release, &mut command, target_name)
 }
 
 fn build_shim_inner(
@@ -353,7 +345,10 @@ fn build_shim_inner(
         return Err(format!("building the shim crate in {} failed:\n{}", shim_dir.display(), stderr.trim_end()));
     }
     let profile = if release { "release" } else { "debug" };
-    let target = target_name.map_or(target.clone(), |name| target.join(name));
+    let target = match target_name {
+        Some(name) => target.join(name),
+        None => target,
+    };
     let archive = [format!("lib{shim_package}.a"), format!("{shim_package}.lib")]
         .into_iter()
         .map(|name| target.join(profile).join(name))

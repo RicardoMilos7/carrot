@@ -4,7 +4,7 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { version } from "./semver.mjs";
-import { declarations, carrotBindings } from "./bindings.mjs";
+import { declarations, declarationName, carrotBindings } from "./bindings.mjs";
 import { Registry, archivePath, resolveNpm, readLock, encodeLock, packageName, materializeNpm } from "./registry.mjs";
 
 const decoder = new TextDecoder("utf-8", {fatal: true});
@@ -70,6 +70,71 @@ function definitionEntry(record, subpath, jsEntry) {
     catch (e) { if (!e.message.startsWith("npm TypeScript entry not found:")) throw e; }
   }
   return null;
+}
+
+// Follow relative TypeScript re-exports within the checksum-verified package.
+// This pass does not resolve ambient modules, conditional types or imports
+// speculating about declarations in another package.
+function declarationClosure(first, files) {
+  const parsed = new Map();
+  const seen = new Set();
+  let bytes = 0;
+  function scan(path, depth = 0) {
+    if (depth > 32 || parsed.size > 256) throw new Error("npm TypeScript reexports exceed the scanning limit");
+    if (seen.has(path)) return {items:[],records:[],notes:[`${path}: cyclic TypeScript reexport skipped`]};
+    if (parsed.has(path)) return parsed.get(path);
+    seen.add(path);
+    const body = files.get(path);
+    bytes += body.length;
+    if (bytes > 16 * 1024 * 1024) throw new Error("npm TypeScript declarations exceed the size limit");
+    const current = declarations(decoder.decode(body), {path});
+    const names = new Map(current.items.map(item => [item.name, item]));
+    const records = new Map(current.records.map(r => [r.name, r]));
+    const collisions = new Set();
+    for (const {token,names:members,line} of current.reexports) {
+      const specifier = token && token.slice(1,-1);
+      if (!token || !/^['"]/.test(token) || !/^\.\.?\//.test(specifier) || /[\\%?#]/.test(specifier)) {
+        current.notes.push(`${path}:${line}: unresolved external TypeScript reexport`);
+        continue;
+      }
+      const local = resolve("/package", dirname(path), specifier);
+      const rel = relative("/package", local).split(sep).join("/");
+      try { archivePath(rel); } catch { current.notes.push(`${path}:${line}: unsafe TypeScript reexport path`); continue; }
+      const want = [rel.replace(/\.mjs$/, ".d.mts").replace(/\.cjs$/, ".d.cts"),
+        rel.replace(/\.[mc]?js$/, ".d.ts"), rel + ".d.ts", rel + "/index.d.ts"]
+        .find(file => /\.d\.[mc]?ts$/.test(file) && files.has(file));
+      if (!want) { current.notes.push(`${path}:${line}: missing TypeScript reexport ${specifier}`); continue; }
+      const nested = scan(want, depth+1);
+      current.notes.push(...nested.notes);
+      for (const record of nested.records) {
+        const existing = records.get(record.name);
+        if (existing && JSON.stringify(existing) !== JSON.stringify(record)) collisions.add(record.name);
+        else records.set(record.name, record);
+      }
+      const exports = new Map(nested.items.filter(item => item.path.length === 1).map(item => [item.path[0],item]));
+      const selected = members ?? [...exports.keys()].filter(name => name !== "default").map(name => [name,name]);
+      for (const [original,alias] of selected) {
+        const binding = exports.get(original), name = declarationName(alias);
+        if (!binding || !name || ["npm_entry_path", "NpmPending", "poll_npm_ticket"].includes(name)) continue;
+        if (names.has(name)) {
+          current.notes.push(`${path}:${line}: duplicate TypeScript reexport ${alias} skipped`);
+          // Do not guess which value an ambiguous star import denotes.
+          if (!current.items.some(local => local.name === name)) names.set(name, null);
+        } else names.set(name, {...binding,name,path:[alias]});
+      }
+      if (names.size > 2048) throw new Error("npm TypeScript reexports exceed binding limit");
+    }
+    const overlaps = type => type.kind === "record" ? collisions.has(type.name) || type.fields.some(field => overlaps(field.type)) :
+      type.item ? overlaps(type.item) : false;
+    current.items = [...names.values()].filter(item => item && !overlaps(item.result) && !item.args.some(arg => overlaps(arg.type)));
+    current.records = [...records.values()].filter(type => !overlaps(type));
+    for (const collision of collisions) current.notes.push(`${path}: colliding TypeScript record ${collision} skipped`);
+    current.notes = [...new Set(current.notes)].sort().slice(0, 2048);
+    seen.delete(path);
+    parsed.set(path,current);
+    return current;
+  }
+  return scan(first);
 }
 
 function typesRoot(option) {
@@ -189,7 +254,7 @@ export async function prepare(request, out) {
   const entry = sourceEntry(source, sub, browser);
   const defs = typed ? graph.get("node_modules/" + typed[0]) : source;
   const dts = definitionEntry(defs, typed ? "." : sub, typed ? null : entry);
-  const bindings = dts ? declarations(decoder.decode(defs.files.get(dts)), {path: dts}) :
+  const bindings = dts ? declarationClosure(dts, defs.files) :
     {items: [], records: [], notes: [`${name}: no TypeScript declarations; specify a pinned types package if available`]};
   const stamp = createHash("sha256").update(JSON.stringify([
     "npm-v1", lock, alias, target, sub, typed,
@@ -249,22 +314,27 @@ export async function prepare(request, out) {
     }
     await ensureExact(adapter, js);
   }
-  const origin = dts ? join(dest, "declarations", dts) : null;
-  if (origin) {
-    let parent = dest;
-    for (const part of ["declarations", ...dts.split("/").slice(0, -1)]) {
-      parent = join(parent, part);
-      await ensureDir(parent);
+  const definitions = new Map();
+  if (dts) {
+    for (const path of new Set([dts,...bindings.items.map(item => item.origin.file)])) {
+      let parent = dest;
+      for (const part of ["declarations", ...path.split("/").slice(0, -1)]) {
+        parent = join(parent, part);
+        await ensureDir(parent);
+      }
+      const origin = join(dest, "declarations", path);
+      await ensureExact(origin, defs.files.get(path));
+      definitions.set(path, origin);
     }
-    await ensureExact(origin, defs.files.get(dts));
   }
+  const origin = definitions.get(dts) ?? null;
   const entryPath = !browser ? join(dest, "modules", "node_modules", name, entry) : null;
   const generated = carrotBindings(bindings, {alias, browser, adapter, node: process.execPath, entryPath});
   const inputs = lock.map(x => join(cache, x.sha256 + ".tgz"));
-  if (origin) inputs.push(origin);
+  inputs.push(...definitions.values());
   return {source: generated, artifacts: lock, origin, inputs, browser: browserAdapter,
     runtime: !browser && request.build ? join(dest, "modules") : null, entry,
-    origins: origin ? bindings.items.map(item => ({item: item.name, file: origin, line: item.origin.line, column: item.origin.column})) : []};
+    origins: origin ? bindings.items.map(item => ({item: item.name, file: definitions.get(item.origin.file), line: item.origin.line, column: item.origin.column})) : []};
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

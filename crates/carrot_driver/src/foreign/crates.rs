@@ -6,7 +6,7 @@ mod index;
 mod registry;
 mod solve;
 
-use super::{Artifact, Context, Dependency, OptionValue, Prepared, read_bounded};
+use super::{Artifact, Context, Dependency, OptionValue, Prepared, cache_dir, read_bounded};
 use crate::rust_interop::{self, Vendor};
 use carrot_lsp::json::Json;
 use carrot_query::semver::Version;
@@ -81,13 +81,15 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
             Target::host().triple()
         ));
     }
-    let mut registry =
-        registry::Registry::new(opts.registry, &cx.cache.join("registry"), cx.offline, !cx.previous.is_empty())?;
+    let registry_cache = cache_dir(cx.project, Path::new("target/carrot/foreign/v1/crates-artifacts"))?;
+    let mut registry = registry::Registry::new(opts.registry, &registry_cache, cx.offline, !cx.previous.is_empty())?;
     let pins = cx
         .previous
         .iter()
-        .map(|a| (a.package.split('@').next().unwrap_or(&a.package).to_ascii_lowercase(), a.version.clone()))
-        .zip(cx.previous.iter().map(|a| a.sha256.clone()))
+        .map(|a| {
+            let name = a.package.split('@').next().unwrap_or(&a.package).to_ascii_lowercase();
+            ((name, a.version.clone()), a.sha256.clone())
+        })
         .collect();
     let plan = solve::resolve(
         solve::Root {
