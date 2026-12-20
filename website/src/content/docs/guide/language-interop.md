@@ -106,6 +106,29 @@ packages while you type. If the editor shows stale or missing bindings after
 a manifest change, run `carrot fetch` again. For a web project, select
 `wasm32-browser` in both the editor and CLI.
 
+For a typed import without an application object, start with this npm package:
+
+```toml
+[foreign.npm]
+escape_js = { package = "escape-string-regexp", version = "5.0.0" }
+```
+
+```carrot
+use escape_js
+
+fn main() {
+    println("{}", escape_js.escapeStringRegexp("café.+".to_string()).unwrap())
+}
+```
+
+Completion and hover show the generated signature; go to definition opens the
+verified TypeScript source when the upstream declaration is available. The same
+manifest model works for [PyPI](https://github.com/RicardoMilos7/carrot/tree/main/packages/python),
+[crates.io](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-social/axum),
+and [Maven](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-social/ktor):
+the table changes to `foreign.pypi`, `foreign.crates`, or `foreign.maven`.
+Some ecosystems need an installed runtime or a trusted native build.
+
 Express is a **Node** server. Its callback-heavy application and
 request/response types do not automatically become first-class Carrot
 objects. The [Express example](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-social/express)
@@ -141,6 +164,13 @@ user's Python environment. FastAPI's ASGI app and route callbacks stay in
 Python; this is separate from direct calls into typed wheel functions from
 Carrot.
 
+[The Axum example](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-social/axum)
+imports `num_cpus` directly from crates.io and links a small Rust facade for
+Axum 0.8.6. Carrot owns post validation; Axum owns async routing and Tokio's
+executor. This makes the boundary explicit instead of guessing bindings for
+async/generic Rust types. Only build trusted crates: Cargo compilation can
+run upstream build scripts and procedural macros.
+
 On one Linux x86-64 test machine:
 
 | Host | First Carrot runner build | Same-directory Carrot runner rebuild | Host build |
@@ -149,6 +179,7 @@ On one Linux x86-64 test machine:
 | Hummingbird 2.17.0 (Swift 6.4.4) | 12.33 s | 0.03 s | 6.92 s with dependencies already compiled |
 | Express 5.1.0 (Node 24.24 / Bun 1.3.8) | 4.21 s | not measured | none for the JavaScript host |
 | FastAPI 0.115.12 / Uvicorn 0.34.3 (CPython 3.12.16) | 7.73 s | not measured | none for the Python host |
+| Axum 0.8.6 (Rust 1.100.0) | 27.89 s with verified archives cached | 2.24 s | included: rustdoc, shim compilation, and native link |
 
 These are observed debug wall times, not throughput comparisons. The Swift
 first successful host build reused compiled framework dependencies, so it
@@ -159,7 +190,7 @@ the first online run, and 0.58 s for offline replay. These are separate
 from Carrot compilation. In a separate run, the FastAPI graph took 138.50 s
 to resolve and stage with intermittent network access and one wheel already
 cached; Uvicorn took 39.20 s from a fresh alias. The scripts report each
-phase independently.
+phase independently. Axum’s cached dependency-resolution step took 0.03 s.
 
 ## Know which side owns the boundary
 

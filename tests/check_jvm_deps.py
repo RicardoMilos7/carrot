@@ -48,23 +48,27 @@ suspend fun unsupportedCoroutine(): Int = 0
 MAIN = """
 use sample
 
+priv fn require(condition: bool) {
+    if !condition { panic("Maven binding fixture assertion failed") }
+}
+
 fn smoke(): Result<()> {
-    assert(sample.api_version()? == 42)
-    assert(sample.api_greet("Ari 🥕\\0")? == "hello Ari 🥕\\0")
+    require(sample.api_version()? == 42)
+    require(sample.api_greet("Ari 🥕\\0")? == "hello Ari 🥕\\0")
     let missing: Option<i64> = Option.None
     let exact: Option<i64> = Option.Some(9007199254740993)
-    assert(sample.api_optional(missing)? == missing)
-    assert(sample.api_optional(exact)? == exact)
-    assert(sample.double_exact(4503599627370497)? == 9007199254740994)
-    assert(sample.tools_reverse("carrot")? == "torrac")
-    assert(sample.next_color(sample.JvmColor.RED)? == sample.JvmColor.GREEN)
+    require(sample.api_optional(missing)? == missing)
+    require(sample.api_optional(exact)? == exact)
+    require(sample.double_exact(4503599627370497)? == 9007199254740994)
+    require(sample.tools_reverse("carrot")? == "torrac")
+    require(sample.next_color(sample.JvmColor.RED)? == sample.JvmColor.GREEN)
     let entry = sample.bump(sample.JvmEntry { author: String.from("Ari 🥕"), id: 9007199254740993 })?
-    assert(entry.author == "Ari 🥕" && entry.id == 9007199254740994)
+    require(entry.author == "Ari 🥕" && entry.id == 9007199254740994)
     let bytes = sample.api_echo_bytes(List<u8>.from([0, 128, 255]))?
-    assert(bytes.len() == 3 && bytes[0] == 0 && bytes[1] == 128 && bytes[2] == 255)
+    require(bytes.len() == 3 && bytes[0] == 0 && bytes[1] == 128 && bytes[2] == 255)
     sample.api_no_result()?
     let failure = sample.api_failing().unwrap_err()
-    assert(failure.is<sample.JvmCallError>())
+    require(failure.is<sample.JvmCallError>())
     print("Maven bridge OK\\n")
     Result.Ok(())
 }

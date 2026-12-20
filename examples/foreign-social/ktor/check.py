@@ -39,6 +39,8 @@ def classpath(project):
 
 
 def run(args, work):
+    if work.is_relative_to(HERE.parent):
+        raise RuntimeError("Place --work-dir outside the example source tree.")
     marker = work / ".carrot-social-ktor"
     if not marker.is_file():
         if any(work.iterdir()):

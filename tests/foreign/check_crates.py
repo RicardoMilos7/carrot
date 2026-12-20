@@ -104,6 +104,50 @@ arithmetic = {{ package = "{package}", version = "=1.0.0", registry = "file://{i
     return root
 
 
+def verify_lsp(carrot, project, upstream, env):
+    """Check that the generated ABI is visible through the real stdio LSP."""
+    source = project / "src/main.ct"
+    text = source.read_text(encoding="utf-8")
+    doc = {"uri": source.as_uri()}
+    frames = bytearray()
+
+    def send(method, params=None, request=None):
+        msg = {"jsonrpc": "2.0", "method": method, "params": params}
+        if request is not None:
+            msg["id"] = request
+        payload = json.dumps(msg).encode("utf-8")
+        frames.extend(f"Content-Length: {len(payload)}\r\n\r\n".encode() + payload)
+
+    def at(mark, n):
+        prefix = text[:text.index(mark) + n]
+        return {"textDocument": doc, "position": {
+            "line": prefix.count("\n"), "character": len(prefix.rsplit("\n", 1)[-1].encode("utf-16-le")) // 2}}
+
+    send("initialize", {"rootUri": project.as_uri(), "capabilities": {}}, 1)
+    send("initialized", {})
+    send("textDocument/didOpen", {"textDocument": {**doc, "languageId": "carrot", "version": 1, "text": text}})
+    send("textDocument/completion", at("arithmetic.example_math_answer", len("arithmetic.")), 2)
+    send("textDocument/hover", at("example_math_answer()", 1), 3)
+    send("textDocument/definition", at("example_math_answer()", 1), 4)
+    send("shutdown", request=5)
+    send("exit")
+    result = subprocess.run([carrot, "lsp"], cwd=project, input=frames, capture_output=True, timeout=60, env=env)
+    assert result.returncode == 0, result.stderr.decode("utf-8", "replace")
+    wire, responses = io.BytesIO(result.stdout), {}
+    while line := wire.readline():
+        key, value = line.decode().strip().split(":", 1)
+        assert key.lower() == "content-length" and not wire.readline().strip(), line
+        message = json.loads(wire.read(int(value)))
+        if "id" in message:
+            assert "error" not in message, message
+            responses[message["id"]] = message["result"]
+    assert any(item["label"] == "example_math_answer" for item in responses[2]["items"]), responses[2]
+    hover = responses[3]["contents"]["value"]
+    assert "example_math_answer()" in hover and "i32" in hover and "The example answer" in hover, hover
+    match = next((loc for loc in responses[4] if loc["uri"] == upstream.as_uri()), None)
+    assert match is not None and match["range"]["start"] == {"line": 1, "character": 0}, responses[4]
+
+
 def smoke(carrot, root, toolchain):
     index, archive = metadata(root)
     source = project(root / "app", index, toolchain)
@@ -132,6 +176,7 @@ def smoke(carrot, root, toolchain):
     upstream_file = snapshot.parent / upstream["file"]
     assert upstream["line"] == 2 and upstream["column"] == 1
     assert hashlib.sha256(upstream_file.read_bytes()).hexdigest() == upstream["sha256"]
+    verify_lsp(carrot, source, upstream_file, env)
     output = subprocess.check_output([target], cwd=source, text=True, timeout=10)
     assert output.strip() == "42", output
     run(carrot, source, "check", ".", "--offline", "--locked", env=env)
