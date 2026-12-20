@@ -186,7 +186,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
                 &version,
                 &toolchain,
                 &vendor,
-                &work.join("documentation"),
+                &shim.join("target"),
             )?;
             let info = rust_interop::locate(&vendor_dest.join(format!("{}-{version}", plan.root.name)))?;
             if info.package != plan.root.name {

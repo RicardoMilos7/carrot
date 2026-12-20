@@ -6,6 +6,8 @@ use std::path::Path;
 use carrot_lsp::json::Json;
 use carrot_syntax::token::TokenKind;
 
+use super::super::Origin;
+
 const MAX_SIGNATURE: usize = 8192;
 const MAX_CALLABLES: usize = 512;
 
@@ -80,6 +82,7 @@ struct Parameter {
     name: String,
     t: Ty,
     positional: bool,
+    default: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -89,6 +92,8 @@ struct Function {
     args: Vec<Parameter>,
     docs: Vec<String>,
     coroutine: bool,
+    line: u32,
+    column: u32,
 }
 
 fn literal(s: &str) -> String {
@@ -204,6 +209,26 @@ fn separate(text: &str, delimiter: char) -> Result<Vec<&str>, String> {
     Ok(result)
 }
 
+fn carrot_default(t: &Ty, value: &str) -> Option<String> {
+    let value = value.trim();
+    match (t, value) {
+        (Ty::Bool, "True") => Some("true".into()),
+        (Ty::Bool, "False") => Some("false".into()),
+        (Ty::Option(t), "None") if matches!(**t, Ty::Bool | Ty::Int | Ty::Float) => Some("Option.None".into()),
+        (Ty::Int, s) => s.parse::<i64>().ok().filter(|n| *n != i64::MIN).map(|n| n.to_string()),
+        (Ty::Float, s) => {
+            let n = s.parse::<f64>().ok()?;
+            // Keep a finite, plain ASCII literal; never splice Python expressions into Carrot.
+            if !n.is_finite() || !s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'+' | b'e' | b'E'))
+            {
+                return None;
+            }
+            Some(format!("{n:e}"))
+        }
+        _ => None,
+    }
+}
+
 fn signature(text: &str) -> Result<Function, String> {
     let (text, coroutine) = text
         .strip_prefix("async def ")
@@ -252,13 +277,15 @@ fn signature(text: &str) -> Result<Function, String> {
         {
             return Err(format!("unsupported Python parameter {p:?}"));
         }
-        let t = parse_type(separate(annotated, '=')?.first().copied().unwrap_or(""), 0)?;
+        let annotation = separate(annotated, '=')?;
+        let t = parse_type(annotation.first().copied().unwrap_or(""), 0)?;
+        let default = annotation.get(1).and_then(|v| carrot_default(&t, v));
         if matches!(t, Ty::None) || args.len() >= 32 {
             return Err("unsupported None parameter or more than 32 parameters".into());
         }
-        args.push(Parameter { name: p.to_owned(), t, positional: false });
+        args.push(Parameter { name: p.to_owned(), t, positional: false, default });
     }
-    Ok(Function { name: name.to_owned(), output, args, docs: Vec::new(), coroutine })
+    Ok(Function { name: name.to_owned(), output, args, docs: Vec::new(), coroutine, line: 0, column: 0 })
 }
 
 // The unpaired ')' closing this declaration is not ledgered as an inner annotation.
@@ -360,6 +387,8 @@ fn definitions(text: &str) -> (BTreeMap<String, Option<Function>>, Vec<String>) 
         match result {
             Ok(mut f) => {
                 f.docs = docs(&lines[end + 1..]);
+                f.line = (i + 1) as u32;
+                f.column = if f.coroutine { 11 } else { 5 };
                 found.insert(f.name.clone(), Some(f));
             }
             Err(e) => {
@@ -423,6 +452,13 @@ fn select<'a>(module: &str, sampled: &'a BTreeMap<String, Vec<u8>>) -> Result<Op
     Ok(None)
 }
 
+pub(super) struct Generated {
+    pub source: String,
+    pub adapter: String,
+    pub origin: Option<String>,
+    pub origins: Vec<Origin>,
+}
+
 pub(super) fn generate(
     module: &str,
     sampled: &BTreeMap<String, Vec<u8>>,
@@ -430,10 +466,16 @@ pub(super) fn generate(
     adapter: &Path,
     interpreter: &str,
     python: &str,
-) -> Result<(String, String, Option<String>), String> {
+) -> Result<Generated, String> {
     let chosen = select(module, sampled)?;
     let (defs, skipped) = chosen.map_or_else(|| (BTreeMap::new(), Vec::new()), |(_, source)| definitions(source));
     let origin = chosen.map(|(file, _)| file.to_owned());
+    let origins = origin.as_ref().map_or_else(Vec::new, |file| {
+        defs.values()
+            .filter_map(Option::as_ref)
+            .map(|f| Origin { item: f.name.clone(), path: site.join(file), line: f.line, column: f.column })
+            .collect()
+    });
     let site = carrot_query::package::source_path_text(site);
     let adapter = carrot_query::package::source_path_text(adapter);
     let locations = [interpreter, &adapter, &site, python];
@@ -479,10 +521,12 @@ pub(super) fn generate(
         let mut fields = Vec::new();
         let mut params = Vec::new();
         let mut field_init = Vec::new();
-        for p in &f.args {
+        let first_default = f.args.iter().rposition(|p| p.default.is_none()).map_or(0, |i| i + 1);
+        for (i, p) in f.args.iter().enumerate() {
             field_init.push(p.name.clone());
             fields.push(format!("    {}: {},\n", p.name, p.t.ct()));
-            params.push(format!("{}: {}", p.name, p.t.ct()));
+            let param = format!("{}: {}", p.name, p.t.ct());
+            params.push(if i >= first_default { format!("{param} = {}", p.default.as_ref().unwrap()) } else { param });
         }
         let _ = writeln!(ct, "\npriv struct {ident}: Serialize {{\n{}}}\n", fields.concat());
         for line in &f.docs {
@@ -533,7 +577,7 @@ pub(super) fn generate(
         }
         let _ = writeln!(py, "    return convert({}, output, True)", f.output.py());
     }
-    Ok((ct, py, origin))
+    Ok(Generated { source: ct, adapter: py, origin, origins })
 }
 
 #[cfg(test)]
@@ -558,6 +602,7 @@ mod tests {
         );
         assert_eq!(f["main"].as_ref().unwrap().docs, ["Does a thing.", "More help."]);
         assert!(!f.contains_key("nested"));
+        assert_eq!((f["main"].as_ref().unwrap().line, f["main"].as_ref().unwrap().column), (1, 5));
         assert!(f["other"].is_none());
         assert_eq!(skips.len(), 3);
     }

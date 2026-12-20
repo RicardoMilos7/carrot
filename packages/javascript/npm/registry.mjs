@@ -1,6 +1,6 @@
 /** npm packuments and SRI-verified archives. Resolution never evaluates package code. */
 import { createHash, timingSafeEqual } from "node:crypto";
-import { mkdir, mkdtemp, link, open, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, link, open, readFile, realpath, rename, rm, stat, writeFile, lstat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
@@ -46,6 +46,7 @@ function safeUrl(url, base) {
 }
 
 async function boundedFile(path, max) {
+  if (!(await lstat(path)).isFile()) throw new Error(`Not a plain npm file: ${path}`);
   const fd = await open(path, "r");
   try {
     const info = await fd.stat();
@@ -97,7 +98,9 @@ export class Registry {
       }
       if (!r.ok || Number(r.headers.get("content-length")) > max || !r.body) {
         await r.body?.cancel();
-        throw new Error(`npm registry response invalid or too large (${r.status}): ${next.href}`);
+        const e = new Error(`npm registry response invalid or too large (${r.status}): ${next.href}`);
+        if (r.status === 404) e.code = "NPM_NOT_FOUND";
+        throw e;
       }
       const reader = r.body.getReader();
       const parts = [];
@@ -119,7 +122,7 @@ export class Registry {
     packageName(name);
     if (!this.meta.has(name)) {
       this.meta.set(name, (async () => {
-        const endpoint = name.replace("/", "%2F");
+        const endpoint = this.base.protocol === "file:" ? name : name.replace("/", "%2F");
         const json = JSON.parse(decode.decode(await this.read(endpoint, MAX_META, "application/vnd.npm.install-v1+json")));
         if (!cleanObject(json) || !cleanObject(json.versions) || json.name && json.name !== name) {
           throw new Error(`Invalid npm metadata for ${name}`);
@@ -136,7 +139,11 @@ export class Registry {
     const require = range(tag ?? requirement);
     const versions = Object.keys(meta.versions).map(s => [s, version(s)]).filter(([,v]) => v && require(v));
     versions.sort(([a, x], [b, y]) => compare(y, x) || (a < b ? -1 : a === b ? 0 : 1));
-    if (!versions.length) throw new Error(`No npm version satisfies ${name}@${requirement}`);
+    if (!versions.length) {
+      const e = new Error(`No npm version satisfies ${name}@${requirement}`);
+      e.code = "NPM_NO_VERSION";
+      throw e;
+    }
     return meta.versions[versions[0][0]];
   }
 }
@@ -280,7 +287,7 @@ export async function lockedArchive(cache, sha256, registry, source) {
 function depTable(manifest, key) {
   const v = manifest[key];
   if (v === undefined) return {};
-  if (!cleanObject(v) || Object.entries(v).some(([name, requirement]) =>
+  if (!cleanObject(v) || Object.keys(v).length > MAX_GRAPH || Object.entries(v).some(([name, requirement]) =>
     !packageName(name) || typeof requirement !== "string" || requirement.length > 256)) {
     throw new Error(`Invalid npm ${key} declarations: ${manifest.name}`);
   }
@@ -318,11 +325,33 @@ function lookup(records, parent, name) {
 }
 
 /** Resolve without invoking npm; place conflicts under the requesting package. */
-export async function resolveNpm(registry, roots, cache, {platform = process.platform, arch = process.arch} = {}) {
+export async function resolveNpm(registry, roots, cache, {platform = process.platform, arch = process.arch, extraRoots} = {}) {
   const records = new Map();
   const queue = [];
   const selected = new Map();
+  const archives = new Map();
   let expanded = 0;
+  function select(name, requirement) {
+    const key = name + "\0" + requirement;
+    if (!selected.has(key)) {
+      selected.set(key, (async () => {
+        // Different sibling ranges can select identical bytes; keep a single
+        // verified archive in memory for that exact coordinate and digest.
+        const meta = await registry.select(name, requirement);
+        if (!platformAllowed(meta, platform, arch)) return null;
+        const archiveKey = JSON.stringify([meta.name,meta.version,meta.dist?.tarball,meta.dist?.integrity]);
+        if (!archives.has(archiveKey)) {
+          archives.set(archiveKey, archive(registry, meta, cache).then(result => {
+            expanded += result.expanded;
+            if (expanded > MAX_GRAPH_EXPANDED) throw new Error("npm graph exceeds expanded bytes limit");
+            return result;
+          }));
+        }
+        return archives.get(archiveKey);
+      })());
+    }
+    return selected.get(key);
+  }
   async function add(name, requirement, parent, required, peer = false) {
     packageName(name);
     const check = range(requirement);
@@ -332,20 +361,7 @@ export async function resolveNpm(registry, roots, cache, {platform = process.pla
     const path = !parent || records.has(installSlot("", name)) ? installSlot(parent, name) : installSlot("", name);
     if (records.has(path)) throw new Error(`Conflicting npm requirements for ${path}`);
     if (records.size >= MAX_GRAPH || path.length > 2048) throw new Error("npm dependency graph exceeds package/depth limit");
-    const key = name + "\0" + requirement;
-    if (!selected.has(key)) {
-      selected.set(key, (async () => {
-        // Optional here means not applicable to OS/CPU; don't hide content
-        // integrity, network errors, unsupported ranges, or broken metadata.
-        const meta = await registry.select(name, requirement);
-        if (!platformAllowed(meta, platform, arch)) return null;
-        const result = await archive(registry, meta, cache);
-        expanded += result.expanded;
-        if (expanded > MAX_GRAPH_EXPANDED) throw new Error("npm graph exceeds expanded bytes limit");
-        return result;
-      })());
-    }
-    const a = await selected.get(key);
+    const a = await select(name, requirement);
     if (!a || !platformAllowed(a.manifest, platform, arch)) {
       if (!required) return null;
       throw new Error(`npm package ${name}@${requirement} does not support ${platform}/${arch}`);
@@ -355,14 +371,17 @@ export async function resolveNpm(registry, roots, cache, {platform = process.pla
     return path;
   }
 
-  for (const [name, requirement] of [...roots].sort(([a],[b]) => a < b ? -1 : a === b ? 0 : 1)) {
+  const orderedRoots = [...roots].sort(([a],[b]) => a < b ? -1 : a === b ? 0 : 1);
+  for (const [name, requirement] of orderedRoots) {
     await add(name, requirement, "", true);
   }
+  if (extraRoots) for (const [name,requirement] of await extraRoots(records)) await add(name,requirement,"",true);
   for (let i = 0; i < queue.length; i++) {
     const path = queue[i], record = records.get(path), m = record.manifest;
     const optional = depTable(m, "optionalDependencies");
     const dependencies = {...depTable(m, "dependencies"), ...optional};
-    for (const name of sort(Object.keys(dependencies))) {
+    const dependencyNames = sort(Object.keys(dependencies));
+    for (const name of dependencyNames) {
       const dependency = await add(name, dependencies[name], path, !Object.hasOwn(optional, name));
       if (dependency) record.edges.push(dependency);
     }
@@ -419,7 +438,7 @@ export async function readLock(entries, roots, cache, registry, {platform = proc
   }
   const used = new Set();
   const queue = [];
-  for (const [name, requirement] of roots) {
+  for (const [name, requirement] of typeof roots === "function" ? roots(records) : roots) {
     const path = installSlot("", name);
     const a = records.get(path);
     if (!a || !range(requirement)(version(a.manifest.version))) {

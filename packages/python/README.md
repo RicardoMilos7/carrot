@@ -1,6 +1,67 @@
 # Python interop for Carrot
 
-## Carrot calls Python
+## Importing a PyPI dependency
+
+Declare the distribution and a pinned CPython release in `carrot.toml`.
+The key is the Carrot import name; `module` is the actual Python import path.
+
+```toml
+[foreign.pypi]
+click = { version = "8.1.8", python = "3.12.16", module = "click.utils" }
+```
+
+```sh
+carrot fetch
+export CARROT_PYTHON=/absolute/path/to/python3.12
+carrot run --locked --offline
+```
+
+```carrot
+use click.format_filename
+
+fn main(): Result<()> {
+    println(format_filename("notes/café.txt".to_string(), shorten: true)?)
+    Result.Ok(())
+}
+```
+
+Check in `carrot.foreign.lock`. `carrot fetch` resolves wheel dependencies, checks
+SHA-256 and wheel RECORD hashes, and prepares generated types, hover documentation,
+and definition links for the editor. It neither runs the interpreter nor imports
+wheel code. Building checks or prepares the same files. Python is started only if
+the application calls Python. Set an absolute `CARROT_PYTHON` or configure an
+absolute `interpreter` path in the declaration. Before loading the adapter, it
+checks that the interpreter is the exact configured CPython patch release.
+Dependencies are staged under the project's generated cache, without installing
+them into the system interpreter or running wheel startup hooks. Keep that
+cache with the application, or prepare and build it in its deployment directory.
+
+The generated API covers public function declarations in selected `.pyi` stubs
+or inline `py.typed` modules: booleans, signed 64-bit integers, finite floats,
+strings, bytes, lists, string-keyed maps, nullable values, unit and async functions.
+Trailing numeric/boolean and simple nullable defaults are projected when the
+declaration supplies a known literal. Unsupported declarations are noted in the
+generated source, not guessed. For a JSON-compatible public function typed as
+`Any` or absent from the stubs, use the generated `alias.call<Args, ResultType>`
+with explicitly declared Carrot types. Callbacks, class instances, generators,
+overloads, and persistent Python object state do not cross this process bridge.
+
+Pure-Python wheels are supported by default on x86-64/ARM64 desktop targets.
+For native Linux/macOS wheels explicitly list compatible `wheel_tags` in
+preference order, followed by `py3-none-any`. A compiler cannot infer the target's
+deployed C library or macOS version. The initial resolver accepts stable numeric
+releases and evaluates version ranges, extras, and supported target markers.
+It rejects source distributions, package build scripts, direct URL dependencies,
+and metadata it cannot safely interpret. The lock checks identity and integrity,
+not package safety: Python imports and calls still execute trusted code at runtime.
+
+The [FastAPI social-feed example](../../examples/foreign-social/fastapi/) calls
+FastAPI from Carrot, then uses a generated Python client to call Carrot from an
+actual ASGI endpoint. Run `python3 examples/foreign-social/check_fastapi.py
+--carrot /absolute/path/to/carrot --python /absolute/path/to/python3.12` from the
+repository root to verify both directions, HTTP, Unicode, and input validation.
+
+## Carrot calls Python (local modules)
 
 Call ordinary Python functions with Carrot types. For a trusted local file
 `text_tools.py`:

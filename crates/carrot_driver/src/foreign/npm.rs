@@ -73,10 +73,16 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
         if !matches!(key.as_str(), "registry" | "types" | "export") {
             return Err(format!("unknown npm dependency option `{key}`; expected registry, types or export"));
         }
-        let OptionValue::Text(value) = value else {
-            return Err(format!("npm option `{key}` must be a string"));
-        };
-        options.set(key, value.as_str());
+        match value {
+            OptionValue::Text(value) => options.set(key, value.as_str()),
+            OptionValue::Flag(false) if key == "types" => options.set(key, false),
+            _ => {
+                return Err(format!(
+                    "npm option `{key}` must be a string{}",
+                    if key == "types" { " or false" } else { "" }
+                ));
+            }
+        }
     }
     let artifacts_cache = cache_dir(cx.project, Path::new("target/carrot/foreign/v1/artifacts/npm"))?;
     let temp = crate::TempDir::new().map_err(|e| format!("staging npm manifest tools: {e}"))?;

@@ -510,10 +510,11 @@ fn prepare_or_edit(
         let pinned = lock.get(&key);
         if mode.locked && pinned.is_none() {
             return Err(format!(
-                "{}:{}: foreign dependency `{}` is not pinned for `{target}`; run `carrot fetch` without --locked",
+                "{}:{}: foreign dependency `{}` is not pinned for `{}`; run `carrot fetch` without --locked",
                 path.display(),
                 dep.line,
                 dep.alias,
+                target_name(target),
             ));
         }
         requested.push((dep, key, config));
@@ -675,7 +676,12 @@ fn refresh_unchanged_indexes(
     }
 }
 
+fn target_name(triple: &str) -> &str {
+    if triple == "wasm32-unknown-unknown" { "wasm32-browser" } else { triple }
+}
+
 fn unsupported(path: &Path, dependency: &Dependency, target: &str) -> String {
+    let target = target_name(target);
     format!(
         "{}:{}: foreign {} dependency `{}` is not supported on target `{target}`",
         path.display(),
@@ -849,11 +855,11 @@ pub(super) fn run_fetch(argv: &[String]) -> std::process::ExitCode {
         .and_then(|manifest| prepare_project(&dir, &manifest, target.triple(), mode));
     match result {
         Ok(outcome) if outcome.aliases > 0 => {
-            println!("Prepared {} foreign dependencies for {}", outcome.aliases, target.triple());
+            println!("Prepared {} foreign dependencies for {}", outcome.aliases, target_name(target.triple()));
             ExitCode::SUCCESS
         }
         Ok(_) => {
-            println!("No foreign dependencies for {}", target.triple());
+            println!("No foreign dependencies for {}", target_name(target.triple()));
             ExitCode::SUCCESS
         }
         Err(why) => {
@@ -1019,6 +1025,40 @@ mod tests {
             assert!(read_bounded(&link, 8).is_err());
             assert!(cache_dir(&cache, Path::new("symlink/escape")).is_err());
         }
+    }
+
+    #[test]
+    fn editing_with_an_invalid_provider_leaves_both_project_files_unchanged() {
+        let (p, _) = project("");
+        let path = p.path.join("carrot.toml");
+        let before = fs::read(&path).unwrap();
+        let proposed = format!("{}\n[foreign.npm]\nkit = \"1\"\n", std::str::from_utf8(&before).unwrap());
+        let next = carrot_query::package::parse_manifest_text(&proposed, &path).unwrap();
+        let edit = || Some(Edit { before: &before, after: proposed.as_bytes() });
+        let result = prepare_or_edit(&p.path, &next, LINUX, MODE, edit(), |_, _| Err("integrity mismatch".into()));
+        assert!(result.err().unwrap().contains("integrity mismatch"));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(!p.path.join(LOCK).exists());
+        prepare_or_edit(&p.path, &next, LINUX, MODE, edit(), mock).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), proposed);
+        assert!(p.path.join(LOCK).is_file());
+
+        let removed = carrot_query::package::parse_manifest_text(std::str::from_utf8(&before).unwrap(), &path).unwrap();
+        let remove = Some(Edit { before: proposed.as_bytes(), after: &before });
+        prepare_or_edit(&p.path, &removed, LINUX, MODE, remove, |_, _| unreachable!()).unwrap();
+        assert_eq!(fs::read(path).unwrap(), before);
+        assert!(read_lock(&fs::read(p.path.join(LOCK)).unwrap()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn wasm_runtime_refusals_do_not_call_registry_providers() {
+        let (p, manifest) = project("[foreign.npm]\nthing = \"^1\"");
+        let error = prepare_with(&p.path, &manifest, "wasm32-wasi", MODE, |_, _| unreachable!()).err().unwrap();
+        assert!(error.contains("carrot.toml:4") && error.contains("wasm32-wasi"));
+        assert!(!p.path.join(LOCK).exists());
+        let (p, manifest) = project("[foreign.maven]\nktor = { package = \"g:a\", version = \"1\" }");
+        let error = prepare_with(&p.path, &manifest, BROWSER, MODE, |_, _| unreachable!()).err().unwrap();
+        assert!(error.contains("carrot.toml:4") && error.contains("wasm32-browser"));
     }
 
     #[test]

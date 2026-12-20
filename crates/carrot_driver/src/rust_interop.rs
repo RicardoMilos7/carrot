@@ -361,7 +361,11 @@ fn build_shim_inner(
     let archive = plain_path(&archive);
     // When cargo finds the library up to date it does not run rustc, so the note is missing; the last run's answer
     // is kept beside the library.
-    let stored = shim_dir.join("native-libs.txt");
+    let stored = if target_name.is_some() {
+        shim_dir.join(format!("native-libs-{profile}.txt"))
+    } else {
+        shim_dir.join("native-libs.txt")
+    };
     let native_libs = match parse_native_libs(&stderr) {
         Some(libs) => {
             let _ = std::fs::write(&stored, libs.join("\n"));

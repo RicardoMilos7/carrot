@@ -138,7 +138,7 @@ test("follow relative TypeScript reexports with exact original positions", async
   const {request,out,registry} = await fixture(t);
   const name = "reexport", version = "1.0.0";
   const bytes = tar([
-    ["package/package.json", JSON.stringify({name,version,type:"module",main:"main.mjs",types:"index.d.ts"})],
+    ["package/package.json", JSON.stringify({name,version,type:"module",exports:"./main.mjs",types:"index.d.ts"})],
     ["package/main.mjs", "export {sum as add} from './math.mjs'; export {title} from './labels.mjs';"],
     ["package/math.mjs", "export const sum = (a,b) => a+b;"],
     ["package/labels.mjs", "export const title = 'Carrot';"],
@@ -207,4 +207,46 @@ js fn finish(): f64 {
   assert.equal(await runner.waitTask(runner.callExport("begin")), 1);
   assert.equal(runner.callExport("finish"),11);
   runner.dispose();
+});
+
+test("standalone resolver entry point uses argv data files without loading dependencies", async t => {
+  const {root, request, out} = await fixture(t);
+  const {readFile} = await import("node:fs/promises");
+  const {execFileSync} = await import("node:child_process");
+  const {fileURLToPath} = await import("node:url");
+  const input = join(root,"request.json"), output = join(root,"response.json");
+  await writeFile(input,JSON.stringify({...request,build:false,output:out}));
+  execFileSync(process.execPath,["--",fileURLToPath(new URL("prepare.mjs",import.meta.url)),input,output],{timeout:10000});
+  const result = JSON.parse(await readFile(output,"utf8"));
+  assert.match(result.source,/fn normalize/);
+  assert.equal(result.artifacts.length, 2);
+  assert.equal(result.runtime,null);
+});
+
+test("automatic DefinitelyTyped discovery pins same-major declarations without scripts", async t => {
+  const {request,out,registry} = await fixture(t);
+  async function publish(pkg, artifact, fields) {
+    const bytes = tar([["package/package.json",JSON.stringify(pkg)],...fields]);
+    const blob = join(registry,artifact);
+    await writeFile(blob,bytes);
+    await writeFile(join(registry,pkg.name),JSON.stringify({name:pkg.name,versions:{[pkg.version]:{
+      ...pkg,dist:{tarball:pathToFileURL(blob).href,integrity:"sha512-"+createHash("sha512").update(bytes).digest("base64")},
+    }}}));
+  }
+  await mkdir(join(registry,"@types"));
+  await publish({name:"onlyjs",version:"3.1.0"},"onlyjs.tgz",[["package/index.js","module.exports = x => '🥕' + x;"]]);
+  await publish({name:"@types/onlyjs",version:"3.2.0",types:"index.d.ts"},"types-onlyjs.tgz",[["package/index.d.ts","declare function paint(name: string): string; export = paint;"]]);
+  const spec = {...request,alias:"onlyjs",package:"onlyjs",version:"3.1.0"};
+  const first = await prepare(spec,out);
+  assert.match(first.source,/fn paint\(name: String\)/);
+  assert.equal(first.artifacts.length,2);
+  assert.equal(first.artifacts[0].version,"3.2.0");
+  const adapter = await import(pathToFileURL(join(first.runtime,"..","adapter.mjs")).href);
+  assert.equal(await adapter.paint("Carrot"),"🥕Carrot");
+  await rm(join(registry,"@types"),{recursive:true});
+  const replay = await prepare({...spec,locked:true,previous:first.artifacts},out);
+  assert.equal(replay.source,first.source);
+  const disabled = await prepare({...spec,options:{...spec.options,types:false}},out);
+  assert.equal(disabled.artifacts.length,1);
+  assert.doesNotMatch(disabled.source,/fn paint/);
 });

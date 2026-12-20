@@ -120,11 +120,27 @@ def smoke(carrot, root, toolchain):
     target = source / title
     run(carrot, source, "build", ".", "--offline", "--locked", "-o", str(target), env=env)
     assert marker.read_text(encoding="utf-8") == "compiled"
+    snapshot = next((source / "target/carrot/foreign/v1").glob("*/index.json"))
+    index_data = json.loads(snapshot.read_text(encoding="utf-8"))
+    binding = snapshot.parent / index_data["modules"][0]["file"]
+    assert "/// The example answer, provided by the optional engine." in binding.read_text(encoding="utf-8")
     output = subprocess.check_output([target], cwd=source, text=True, timeout=10)
     assert output.strip() == "42", output
     run(carrot, source, "check", ".", "--offline", "--locked", env=env)
     run(carrot, source, "build", ".", "--release", "--offline", "--locked", "-o", str(target), env=env)
     assert subprocess.check_output([target], cwd=source, text=True, timeout=10).strip() == "42"
+
+    # A transitive Carrot crate can never make the entry application's build
+    # run its Rust build scripts without an explicit allow entry.
+    untrusted = root / "untrusted-entry"
+    (untrusted / "src").mkdir(parents=True)
+    (untrusted / "src/main.ct").write_text("fn main() {}\n", encoding="utf-8")
+    (untrusted / "carrot.toml").write_text(
+        '[package]\nname="untrusted_entry"\nversion="0.1.0"\nedition="2027"\n'
+        '[dependencies]\ncrates_smoke={path="../app"}\n', encoding="utf-8")
+    marker.unlink()
+    run(carrot, untrusted, "build", ".", "--offline", ok=False, diagnostic="not trusted by the entry package", env=env)
+    assert not marker.exists()
 
     # Corrupted downloads are not admitted to a fresh cache; a source lock
     # never silently allows archive substitution.

@@ -485,6 +485,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
     let site = cache_dir(cx.cache, &Path::new("wheels").join(graph_hash).join("site"))?;
     let mut written = BTreeMap::<String, String>::new();
     let mut sampled = BTreeMap::new();
+    let mut sample_bytes = 0usize;
     let mut total_bytes = 0usize;
     for (id, c) in &state.selected {
         let wheel = solver.load(id, c)?;
@@ -502,7 +503,8 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
             let dir = cache_dir(&site, relative.parent().unwrap())?;
             atomic_write(&dir.join(relative.file_name().unwrap()), data)?;
             if id == &name && binding::sample_path(&module, f) {
-                if data.len() > 2 * 1024 * 1024 {
+                sample_bytes = sample_bytes.saturating_add(data.len());
+                if data.len() > 2 * 1024 * 1024 || sample_bytes > 16 * 1024 * 1024 {
                     return Err(format!("Python binding declaration exceeds 2 MiB: {f}"));
                 }
                 sampled.insert(f.to_owned(), data.to_vec());
@@ -540,12 +542,19 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
     }
 
     let adapter = site.parent().unwrap().join("adapter.py");
-    let (source, py, origin) = binding::generate(&module, &sampled, &site, &adapter, interpreter, python)?;
-    atomic_write(&adapter, py.as_bytes())?;
+    let generated = binding::generate(&module, &sampled, &site, &adapter, interpreter, python)?;
+    atomic_write(&adapter, generated.adapter.as_bytes())?;
     let site_index = Json::obj()
         .with("site", carrot_query::package::source_path_text(&site))
         .with("python", python)
         .with("module", module);
     atomic_write(&cx.cache.join("python-site.json"), site_index.to_text().as_bytes())?;
-    Ok(Prepared { source, artifacts, origin, inputs: vec![adapter], ..Prepared::default() })
+    Ok(Prepared {
+        source: generated.source,
+        artifacts,
+        origin: generated.origin,
+        origins: generated.origins,
+        inputs: vec![adapter],
+        ..Prepared::default()
+    })
 }

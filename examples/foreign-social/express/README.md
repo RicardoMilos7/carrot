@@ -8,8 +8,8 @@ running npm, npm scripts, or package code. Run the loopback smoke test:
 python3 examples/foreign-social/express/check.py --carrot ./target/ci/carrot
 ```
 
-The first run uses the registry; `--offline-cache DIRECTORY` reuses a
-previously populated archive cache. `carrot fetch` produces `carrot.foreign.lock`;
+The first run uses the registry; `--offline-cache DIRECTORY --lockfile PATH`
+reuses verified archives and the corresponding lockfile. `carrot fetch` produces `carrot.foreign.lock`;
 commit that file for applications. The second Carrot build is locked and offline.
 The demo is intentionally Node-only, not a browser example.
 

@@ -179,9 +179,11 @@ Run `carrot fetch`, commit `carrot.foreign.lock`, and import `text_utils`
 from Carrot. Prepare a browser project with
 `carrot fetch --target wasm32-browser` and build that target. The LSP reads
 prepared bindings without contacting the registry or running JavaScript.
-Binding docs include TypeScript source locations. Set `types` to a separate
-exact `package@version` when a library does not ship its own declarations,
-or `export` to an exact `"./subpath"`. Node.js 20+ is required for static npm
+Binding docs and definition links point to the original TypeScript declarations.
+If a package has no bundled declarations, Carrot can pin a matching-major
+`@types/...` package when one is available. You can override with an exact
+`types = "package@version"`, disable discovery with `types = false`, or
+select an exact `export = "./subpath"`. Node.js 20+ is required for static npm
 preparation (`CARROT_NPM_NODE` overrides the executable).
 
 Generated calls cover simple exported functions and constants, primitives,

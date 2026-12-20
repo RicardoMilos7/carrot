@@ -3,7 +3,7 @@ import { readFile, mkdir, writeFile, lstat, readdir } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
-import { version } from "./semver.mjs";
+import { version as semver } from "./semver.mjs";
 import { declarations, declarationName, carrotBindings } from "./bindings.mjs";
 import { Registry, archivePath, resolveNpm, readLock, encodeLock, packageName, materializeNpm } from "./registry.mjs";
 
@@ -57,16 +57,23 @@ function sourceEntry(record, subpath, browser) {
 
 function definitionEntry(record, subpath, jsEntry) {
   const {manifest: m, files} = record;
-  let name = exportValue(m, subpath, new Set(["types"]));
-  if (!name && subpath === ".") name = m.types ?? m.typings;
-  const choices = [
-    name,
-    subpath !== "." ? subpath.slice(2) + ".d.ts" : null,
-    jsEntry?.replace(/\.(?:[mc]?js)$/i, ".d.ts"),
-    subpath === "." ? "index.d.ts" : null,
-  ].filter(Boolean);
-  for (const file of choices) {
-    try { return archiveFile(file, files, "TypeScript", [".d.ts", "/index.d.ts"]); }
+  const exported = exportValue(m, subpath, new Set(["types"]));
+  const manifest = subpath === "." ? (m.types ?? m.typings) : null;
+  const declared = name => typeof name === "string" && /\.d\.[mc]?ts$/.test(name);
+  const sibling = entry => typeof entry === "string" ? [
+    entry.replace(/\.mjs$/i,".d.mts").replace(/\.cjs$/i,".d.cts"),
+    entry.replace(/\.[mc]?js$/i,".d.ts"),
+  ].filter(declared) : [];
+  const candidates = [
+    ...(declared(exported) ? [exported] : sibling(exported)),
+    ...(manifest ? (declared(manifest) ? [manifest] : [manifest + ".d.ts", manifest + "/index.d.ts"]) : []),
+    ...(subpath !== "." ? [subpath.slice(2) + ".d.ts"] : []),
+    ...sibling(jsEntry),
+    ...(subpath === "." ? ["index.d.ts"] : []),
+  ];
+  for (const file of candidates) {
+    if (!declared(file)) continue;
+    try { return archiveFile(file, files, "TypeScript"); }
     catch (e) { if (!e.message.startsWith("npm TypeScript entry not found:")) throw e; }
   }
   return null;
@@ -140,7 +147,7 @@ function declarationClosure(first, files) {
 function typesRoot(option) {
   if (typeof option !== "string") return null;
   const at = option.lastIndexOf("@");
-  if (at < 1 || !version(option.slice(at + 1))) throw new Error("npm types must be a pinned package@version");
+  if (at < 1 || !semver(option.slice(at + 1))) throw new Error("npm types must be a pinned package@version");
   return [packageName(option.slice(0, at)), option.slice(at + 1)];
 }
 
@@ -236,17 +243,43 @@ export async function prepare(request, out) {
   const registry = new Registry(request.options.registry, {offline});
   const sub = request.options.export ?? ".";
   if (sub !== "." && (!sub.startsWith("./") || !archivePath(sub.slice(2)))) throw new Error("Expected an exact npm export subpath");
-  const typed = typesRoot(request.options.types);
+  let typed = typesRoot(request.options.types);
   const roots = [[name, version], ...(typed ? [typed] : [])];
   const cache = resolve(request.artifacts);
+  const typeName = name.startsWith("@types/") ? null : "@types/" + name.replace(/^@/, "").replace("/", "__");
+  function needsTypes(records) {
+    if (typed || request.options.types === false || !typeName || typeName.length > 214 || sub !== ".") return null;
+    const pkg = records.get("node_modules/" + name);
+    if (!pkg || definitionEntry(pkg, sub, sourceEntry(pkg, sub, browser))) return null;
+    return semver(pkg.manifest.version)?.core[0];
+  }
   let graph;
   if (request.previous.length) {
     // Committed graphs are immutable until the user explicitly updates them.
     // In particular a missing cache should never silently upgrade versions.
-    graph = await readLock(request.previous, roots, cache, registry);
+    graph = await readLock(request.previous, records => {
+      const major = needsTypes(records);
+      const candidate = records.get("node_modules/" + typeName);
+      if (major != null && candidate && semver(candidate.manifest.version)?.core[0] === major) {
+        typed = [typeName, candidate.manifest.version];
+        return [...roots,typed];
+      }
+      return roots;
+    }, cache, registry);
   } else {
     if (locked) throw new Error("npm dependency has no lock entry");
-    graph = await resolveNpm(registry, roots, cache);
+    graph = await resolveNpm(registry, roots, cache, {extraRoots: async records => {
+      const major = needsTypes(records);
+      if (major == null || registry.offline && registry.base.protocol !== "file:") return [];
+      try {
+        const candidate = await registry.select(typeName, `${major}.x`);
+        typed = [typeName, candidate.version];
+        return [typed];
+      } catch (e) {
+        if (["NPM_NOT_FOUND", "NPM_NO_VERSION", "ENOENT"].includes(e.code)) return [];
+        throw e;
+      }
+    }});
   }
   const lock = encodeLock(graph);
   const source = graph.get("node_modules/" + name);
@@ -340,7 +373,7 @@ export async function prepare(request, out) {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     const [, , requestPath, responsePath] = process.argv;
-    const request = JSON.parse(decode.decode(await readFile(requestPath)));
+    const request = JSON.parse(decoder.decode(await readFile(requestPath)));
     const result = await prepare(request, request.output);
     await writeFile(responsePath, JSON.stringify(result), {flag: "wx", mode: 0o600});
   } catch (e) {

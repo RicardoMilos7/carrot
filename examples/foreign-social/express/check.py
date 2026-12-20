@@ -13,7 +13,7 @@ sys.path.insert(0, str(HERE.parent))
 from check import REPO, command, smoke  # noqa: E402
 
 
-def run(work, carrot, node, offline):
+def run(work, carrot, node, offline, lock):
     domain = work / "domain"
     shutil.copytree(HERE.parent / "carrot", domain)
     host = work / "host"
@@ -29,7 +29,8 @@ def run(work, carrot, node, offline):
         cache = host / "target/carrot/foreign/v1/artifacts/npm"
         cache.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(offline, cache)
-    command([carrot, "fetch", ".", *(["--offline"] if offline else [])], host, "npm dependency resolution")
+        shutil.copyfile(lock, host / "carrot.foreign.lock")
+    command([carrot, "fetch", ".", *(["--locked", "--offline"] if offline else [])], host, "npm dependency resolution")
     command([carrot, "build", ".", "--locked", "--offline", "-o", entry_runner], host, "Carrot npm entry build")
     entry = subprocess.check_output([entry_runner], cwd=host, text=True, timeout=30).strip()
     smoke([node, host / "server.mjs", entry, REPO / "packages/javascript/src/carrot-client.mjs", runner,
@@ -41,11 +42,14 @@ def main():
     parser.add_argument("--carrot", default=os.environ.get("CARROT", "carrot"))
     parser.add_argument("--node", default=os.environ.get("CARROT_NPM_NODE", "node"))
     parser.add_argument("--offline-cache", type=Path, help="Use these previously downloaded locked npm tarballs")
+    parser.add_argument("--lockfile", type=Path, help="Manifest-compatible lockfile for the offline cache")
     args = parser.parse_args()
+    if bool(args.offline_cache) != bool(args.lockfile):
+        parser.error("--offline-cache and --lockfile must be used together")
     carrot = shutil.which(args.carrot) or args.carrot
     node = shutil.which(args.node) or args.node
     with tempfile.TemporaryDirectory(prefix="carrot-social-express-") as temp:
-        run(Path(temp).resolve(), Path(carrot).absolute(), Path(node).absolute(), args.offline_cache)
+        run(Path(temp).resolve(), Path(carrot).absolute(), Path(node).absolute(), args.offline_cache, args.lockfile)
 
 
 if __name__ == "__main__":
