@@ -2,6 +2,7 @@ priv use std.process
 
 priv use args.{Arg, Args, Command, Positional, Subcommand}
 
+priv use app_build.build_app
 priv use distribution.{ArchiveBuilt, package_deb, package_stage}
 priv use project_distribution.{package_project, package_project_deb}
 priv use staging.stage_project
@@ -63,7 +64,16 @@ priv struct DistArgs : Args, Deserialize {
     sha256: Option<String>,
 }
 
+priv struct AppArgs : Args, Deserialize {
+    #[Positional(help: "Standalone annotated .ct application")] source: String,
+    #[Positional(help: "Executable or .wasm output path (ignored in --check mode)")] output: String,
+    #[Arg(default: "native", choices: "native,wasm32-browser", help: "Runtime target")] target: String,
+    #[Arg(help: "Build a release artifact")] release: bool,
+    #[Arg(help: "Type-check without emitting an artifact")] check: bool,
+}
+
 priv enum RadishCommand : Args, Deserialize {
+    #[Command(about: "Build an app declared with the Radish annotation")] App(AppArgs),
     #[Command(about: "Check a staged directory without launching the app or its providers")] Verify(VerifyArgs),
     #[Command(about: "Make a portable archive from a verified local stage")] Archive(ArchiveArgs),
     #[Command(about: "Make an unsigned Debian package from a verified Linux stage")] Deb(DebArgs),
@@ -79,12 +89,29 @@ priv struct RadishCli : Args, Deserialize {
 fn main() {
     let cli = RadishCli.parse_env()
     match cli.command {
+        Option.Some(RadishCommand.App(options)) => compile_app(options),
         Option.None => print("{}", RadishCli.command().help()),
         Option.Some(RadishCommand.Verify(options)) => verify(options),
         Option.Some(RadishCommand.Archive(options)) => archive_stage(options),
         Option.Some(RadishCommand.Deb(options)) => deb_stage(options),
         Option.Some(RadishCommand.Stage(options)) => stage_local(options),
         Option.Some(RadishCommand.Dist(options)) => dist_local(options),
+    }
+}
+
+priv fn compile_app(options: AppArgs) {
+    match build_app(
+        options.source.as_str(),
+        options.output.as_str(),
+        options.target.as_str(),
+        options.release,
+        options.check,
+    ) {
+        Result.Ok(()) => (),
+        Result.Err(why) => {
+            eprintln("radish: {why}")
+            process.exit(1)
+        }
     }
 }
 

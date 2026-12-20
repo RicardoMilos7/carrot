@@ -17,6 +17,7 @@
 
 import { spawnSync } from 'node:child_process';
 import './check-site-example-sources.mjs';
+import { radishAppCommand } from './radish-app-command.mjs';
 import { documentationSource, embeddedSources } from './site-example-sources.mjs';
 import { examples as radishCards } from '../src/components/radish/examples.ts';
 import { counterSource } from '../src/components/radish/architecture-example.ts';
@@ -77,6 +78,7 @@ const exampleTimeoutMs = 60_000;
 // Keep the ordinary check budget for type checks, snippets and other examples.
 const radishExecutableTimeoutMs = 180_000;
 
+const checkRadishApp = radishAppCommand(carrot, resolve(root, '..'), workDir);
 function runCarrot(args, input, timeout = exampleTimeoutMs) {
 	return spawnSync(carrot, args, { encoding: 'utf8', input: input ?? '', timeout });
 }
@@ -170,7 +172,9 @@ for (const file of listFiles(docsDir, (p) => /\.mdx?$/.test(p))) {
 		writeFileSync(path, block.source);
 		const timeout = radish && (block.command === 'run' || block.command === 'test')
 			? radishExecutableTimeoutMs : exampleTimeoutMs;
-		const result = runCarrot([block.command, path], undefined, timeout);
+		const result = info.split(/\s+/).includes('radish-app')
+			? checkRadishApp(path, join(workDir, 'unused'), {check: true})
+			: runCarrot([block.command, path], undefined, timeout);
 		if (result.status !== 0) {
 			fail(where, `exit status ${result.status}\n${outputOf(result)}`);
 		} else {
@@ -184,7 +188,9 @@ for (const { name, source, command, target } of embeddedSources(radishCards, cou
     if (!selected(name)) continue;
     const path = join(workDir, `embedded-${++blockIndex}.ct`);
     writeFileSync(path, source);
-    const result = runCarrot([command, ...(target ? ['--target', target] : []), path]);
+    const result = /^\s*#\[\s*radish_app\s*\(/m.test(source)
+        ? checkRadishApp(path, join(workDir, 'unused'), {target, check: true})
+        : runCarrot([command, ...(target ? ['--target', target] : []), path]);
     if (result.status !== 0) fail(name, `exit status ${result.status}\n${outputOf(result)}`);
     else pass();
 }

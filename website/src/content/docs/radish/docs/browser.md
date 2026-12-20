@@ -13,24 +13,25 @@ Start from the [browser counter source](https://github.com/RicardoMilos7/carrot/
 Its entry point is the initial-model factory:
 
 ```text
-#[radish_app(Counter, Msg)]
+#[radish_app(model: "Counter", message: "Msg")]
 fn init(): Counter {
     Counter { count: 0 }
 }
 ```
 
-The annotation generates `main` and the browser start, resize, frame, input,
-and stop exports. The generated start export passes the viewport and renderer
+The annotation is declared by the Radish package. The Radish CLI reads its metadata and generates
+`main` and the browser start, resize, frame, input, and stop exports before invoking Carrot. The generated start export passes the viewport and renderer
 settings from the host to Radish. The counter, update, and view all run in
 compiled Carrot. The same factory works for a desktop build when the app
 doesn't rely on browser-only services.
 
 From a checkout with a current compiler and a WebAssembly linker on `PATH`
-(or set `CARROT_WASM_LD` to an installed `wasm-ld`):
+(or set `CARROT_WASM_LD` to an installed `wasm-ld`), install the Radish CLI
+with `carrot install packages/radish-cli` and run:
 
 ```sh
 mkdir -p dist/packages
-carrot build --release --target wasm32-browser packages/radish/browser-examples/counter.ct -o dist/counter.wasm
+radish app packages/radish/browser-examples/counter.ct dist/counter.wasm --target wasm32-browser --release
 mkdir -p dist/packages/radish dist/packages/javascript
 cp -R packages/radish/browser dist/packages/radish/
 cp -R packages/javascript/browser dist/packages/javascript/
@@ -66,12 +67,12 @@ combine generated and manual entry points in the same executable.
 
 ## Configure the app from Carrot
 
-Add `browser: browser_options` to the annotation to set browser defaults
+Add `browser: "browser_options"` to the annotation to set browser defaults
 without editing the page. Add `BrowserOptions` and `BrowserRenderMode` to the
 Radish imports:
 
 ```carrot fragment
-#[radish_app(Counter, Msg, browser: browser_options)]
+#[radish_app(model: "Counter", message: "Msg", browser: "browser_options")]
 fn init(): Counter {
     Counter { count: 0 }
 }

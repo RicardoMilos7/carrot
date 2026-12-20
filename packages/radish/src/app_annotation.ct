@@ -1,0 +1,10 @@
+//! Metadata consumed by the Radish CLI's app wrapper generator.
+
+/// Describe a model factory for `radish app`. Types and configuration
+/// factories are named by source-local identifiers.
+annotation radish_app on fn {
+    model: str,
+    message: str,
+    desktop: str = "",
+    browser: str = "",
+}

@@ -15,6 +15,7 @@ use radish.{
     scroll,
     text,
 }
+use radish.radish_app
 
 struct Task {
     id: i32,
@@ -99,7 +100,7 @@ Model : App<Msg> {
     }
 }
 
-#[radish_app(Model, Msg)]
+#[radish_app(model: "Model", message: "Msg")]
 fn init(): Model {
     Model.new()
 }

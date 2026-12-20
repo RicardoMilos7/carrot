@@ -1,5 +1,26 @@
 # Radish CLI
 
+## Build an annotated app
+
+Install the native CLI with `carrot install packages/radish-cli` from a
+Carrot checkout. For a standalone source that imports Radish’s
+`radish_app` annotation, use:
+
+```sh
+radish app counter.ct counter --target native
+radish app counter.ct dist/counter.wasm --target wasm32-browser --release
+```
+
+The annotation is declared in the Radish package. The CLI generates the
+entry in a temporary file beside the source, preserving relative embeds
+and script imports, then deletes that file. Build from a writable source
+directory and create the output directory first. It invokes `carrot` from
+`PATH` (or the executable specified by `CARROT`) with no shell or network
+resolution. Use `--check` to validate without producing output. The browser
+build emits a Wasm binary and its JavaScript loader, using the same Radish
+host as manually wired apps.
+
+
 A standalone distribution command written in Carrot. From a checkout with
 a matching Carrot compiler and the official packages, install it offline
 from the local source. This example uses its own install root and leaves

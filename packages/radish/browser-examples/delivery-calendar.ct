@@ -2,6 +2,7 @@
 use datetime.Date
 
 use radish.{Align, App, DateChange, DateEvent, DatePicker, Element, Style, column, stack_of, text}
+use radish.radish_app
 
 struct Delivery {
     picker: DatePicker,
@@ -48,7 +49,7 @@ fn model(): Result<Delivery> {
     })
 }
 
-#[radish_app(Delivery, DateEvent)]
+#[radish_app(model: "Delivery", message: "DateEvent")]
 fn init(): Delivery {
     model().unwrap()
 }

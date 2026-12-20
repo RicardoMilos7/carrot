@@ -23,18 +23,22 @@ display-density changes must not allocate unbounded backing buffers. A
 zero-size or hidden view need not produce a frame. Animations and timers
 use elapsed time; the browser is permitted to throttle background frames.
 
-An entry-module factory may use `#[radish_app(Model, Msg)]`. The two
-arguments are type names in scope; use local aliases for compound types.
-The factory is a safe, non-generic, zero-argument function returning the
-model. On `wasm32-browser`, Carrot generates the empty Wasm entry and the
-five existing host exports; the factory runs when the host mounts the app,
-not at loader startup. On native desktop targets, Carrot generates an
-entry using Radish’s standard single-window runner with an 800×600 logical
-window, the model type name as its title, and automatic rendering.
-A manual entry point and the annotation cannot coexist. Existing manual
-entry points keep their behavior, including custom desktop startup options
-and custom browser hosts. The annotation is not available on WASI.
-Optional `desktop: configure` and `browser: configure` arguments name
+An app source may import `radish.radish_app` and annotate its initial model
+factory with `#[radish_app(model: "Model", message: "Msg")]`. Radish declares
+this ordinary Carrot annotation in the package. Its fields store source
+identifiers; use local type aliases for compound types. The factory is a
+safe, non-generic, zero-argument function returning the model.
+
+The `radish app` CLI, not the compiler, generates the entry point when building
+annotated standalone app sources. On `wasm32-browser` it generates the empty Wasm
+entry and the five existing host exports; the model factory runs on mount, not
+at loader startup. For native desktop it generates an entry using Radish’s
+standard single-window runner with an 800×600 logical window, the model type
+name as its title, and automatic rendering. Keep manual and generated entry
+points separate. Existing manual entries and custom hosts keep their behavior.
+The CLI does not support a WASI Radish runner.
+
+Optional `desktop: "configure"` and `browser: "configure"` arguments name
 zero-argument factories of `RunOptions<Model, Msg>` and `BrowserOptions`
 respectively. The browser host reads the optional configuration export
 before mounting, accepts explicit host renderer overrides, and never

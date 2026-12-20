@@ -9,8 +9,9 @@ import re
 import shutil
 import sys
 import tempfile
+from time import monotonic
 
-from check_wasm import Case, ROOT, build, describe, executable, require, run
+from check_wasm import ROOT, describe, executable, require, run
 from check_wasm_browser_compiler import TARGET, in_browser
 
 
@@ -55,13 +56,16 @@ def check_native_refusal(carrot, root, env):
     print("Reachable desktop service rejected on wasm32-browser (E0314)", flush=True)
 
 
-def run_profile(carrot, engine, browser, mode, root, env, require_webgpu):
+def run_profile(cli, engine, browser, mode, root, env, require_webgpu):
     folder = root / mode
     folder.mkdir()
     program = FIXTURES / "main.ct"
     profile = ("--release",) if mode == "release" else ()
     artifact = folder / "app.wasm"
-    elapsed = build(carrot, Case(program, program), profile, artifact, TARGET, root, env)
+    start = monotonic()
+    built = run([cli, "app", program, artifact, "--target", "wasm32-browser", *profile], cwd=root, env=env)
+    require(built.returncode == 0, f"annotated browser build failed\n{describe(built)}")
+    elapsed = monotonic() - start
     require(artifact.with_suffix(".mjs").is_file(), f"no ES module emitted for {mode}")
     shutil.copyfile(FIXTURES / "browser.mjs", folder / "browser.mjs")
     copy_browser_packages(folder)
@@ -138,11 +142,15 @@ def main():
             check_host(engine, browser, root, env)
         if carrot is not None:
             check_native_refusal(carrot, root, env)
-            native = run([carrot, "check", "--offline", FIXTURES / "main.ct"], cwd=root, env=env)
+            cli = root / ("radish.exe" if os.name == "nt" else "radish")
+            env["CARROT"] = os.fspath(carrot)
+            cli_build = run([carrot, "build", "--offline", ROOT / "packages/radish-cli", "-o", cli], cwd=root, env=env)
+            require(cli_build.returncode == 0, f"Radish CLI build failed\n{describe(cli_build)}")
+            native = run([cli, "app", FIXTURES / "main.ct", root / "unused", "--check"], cwd=root, env=env)
             require(native.returncode == 0, f"annotated desktop entry did not type-check\n{describe(native)}")
             print("Annotated desktop entry type-check passed", flush=True)
             for mode in args.profile or ("debug", "release"):
-                run_profile(carrot, engine, browser, mode, root, env, args.require_webgpu)
+                run_profile(cli, engine, browser, mode, root, env, args.require_webgpu)
         if args.site_dir:
             check_site(engine, browser, args.site_dir.resolve(strict=True), args.site_base, root, env, args.require_webgpu)
     return 0

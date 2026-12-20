@@ -22,8 +22,8 @@ A single model factory can start the app on desktop and in the
 [browser](../browser/). Set each target’s options in Carrot; neither target
 needs a handwritten entry point.
 
-```carrot no-run
-use radish.{App, BrowserOptions, BrowserRenderMode, Element, RenderMode, RunOptions, button}
+```carrot no-run radish-app
+use radish.{App, BrowserOptions, BrowserRenderMode, Element, RenderMode, RunOptions, button, radish_app}
 
 struct Counter { count: i32 }
 
@@ -49,22 +49,33 @@ fn browser_options(): BrowserOptions {
         .renderer(BrowserRenderMode.Canvas2d)
 }
 
-#[radish_app(Counter, i32, desktop: desktop_options, browser: browser_options)]
+#[radish_app(model: "Counter", message: "i32", desktop: "desktop_options", browser: "browser_options")]
 fn new_counter(): Counter {
     Counter { count: 0 }
 }
 ```
 
-Save it as `counter.ct`. Use `carrot run counter.ct` on desktop, or
-`carrot build --target wasm32-browser counter.ct -o dist/counter.wasm` for
-a [browser host](../browser/). This desktop example requires a GPU; change
+Save it as `counter.ct`. Install the Radish CLI with
+`carrot install packages/radish-cli` from a Carrot checkout, then run:
+
+```sh
+radish app counter.ct counter --target native
+./counter
+radish app counter.ct dist/counter.wasm --target wasm32-browser
+```
+
+On Windows, use `counter.exe` as the native output. The browser build needs
+a [browser host](../browser/). Radish declares the annotation with Carrot's
+`annotation` keyword. It records metadata; the Radish CLI generates the
+executable entry point before calling Carrot. Plain `carrot build` does
+not generate it. This desktop example requires a GPU; change
 `RenderMode.Gpu` to `RenderMode.Auto` for fallback. The browser build uses
 Canvas 2D and a default 400×240 CSS-pixel viewport, unless its host overrides
 those defaults. Each target calls only its own config factory.
 
 The factory name is up to you, except `main`. Omit either config argument
 for default settings on that target, or use
-`#[radish_app(Counter, i32)]` for defaults on both. Use a manual entry
+`#[radish_app(model: "Counter", message: "i32")]` for defaults on both. Use a manual entry
 point only if you need to own the event loop.
 
 ## Choose a backend

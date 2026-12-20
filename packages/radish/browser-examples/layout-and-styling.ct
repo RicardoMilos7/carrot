@@ -1,6 +1,7 @@
 // An anchored, keyboard-dismissible filter with explicit Apply and Cancel.
 use radish
 use radish.{Align, App, Element, Justify, Kind, Popover, Style, button, column, radio, row, stack, text}
+use radish.radish_app
 
 enum Stage : Copy, Clone, Eq {
     All,
@@ -144,7 +145,7 @@ Garden : App<Msg> {
     }
 }
 
-#[radish_app(Garden, Msg)]
+#[radish_app(model: "Garden", message: "Msg")]
 fn init(): Garden {
     Garden { applied: Stage.All, draft: Option.None }
 }
