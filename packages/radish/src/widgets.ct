@@ -302,7 +302,9 @@ Tree<M> {
     /// The visible tooltip target after a stable focus or pointer hint delay.
     /// Disabled widgets can provide hints without becoming interactive.
     fn tooltip_target(&self): Option<usize> {
-        if self.capture_id != 0 || self.now_ms.saturating_sub(self.hover_since) < self.tooltip_delay {
+        if self.tooltip_dismissed
+            || self.capture_id != 0
+            || self.now_ms.saturating_sub(self.hover_since) < self.tooltip_delay {
             return Option.None
         }
         self.hinted_node()

@@ -784,6 +784,7 @@ Tree<M> {
         if self.tooltip_id != id {
             let before = self.hinted_node().is_some()
             self.tooltip_id = id
+            self.tooltip_dismissed = false
             self.hover_since = self.now_ms
             // A disabled, unhinted control remains a complete visual no-op.
             // Only a real hint transition needs a paint/deadline update.
@@ -1260,6 +1261,11 @@ Tree<M> where M: Clone {
             if dismissed.is_some() {
                 return dismissed
             }
+        }
+        if key == Key.Escape && self.tooltip_target().is_some() {
+            self.tooltip_dismissed = true
+            self.dirty = true
+            return Option.None
         }
         // Printable keys and Enter belong to the focused editable control,
         // not sibling accelerators. Shift remains a text modifier; explicit
