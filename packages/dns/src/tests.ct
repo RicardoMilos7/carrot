@@ -3,7 +3,9 @@
 
 use std.encoding.{base64_url_decode, hex_decode, hex_encode}
 use std.fs
+use std.io.{IoError, IoErrorKind}
 use std.net.{TcpListener, UdpSocket}
+use std.random.Random
 use std.task
 use std.time.{Duration, Instant}
 
@@ -670,10 +672,44 @@ test "resolver udp query retries and caches" {
     })
 }
 
+// TCP and UDP have separate port namespaces. A port selected for TCP can already be occupied by UDP
+// (especially on Windows, where ephemeral allocation can fall inside a UDP exclusion range), so keep both
+// sockets only once both binds succeed.
+priv fn bind_mixed_listener(): Result<(TcpListener, UdpSocket), IoError> {
+    let mut candidate: u16 = 0
+    let mut random = Random.from_entropy()
+    let mut failure: Option<IoError> = Option.None
+    for _ in 0..32 {
+        match TcpListener.bind(format("127.0.0.1:{}", candidate).as_str()) {
+            Result.Ok(listener) => {
+                let port = listener.local_addr()?.port()
+                match UdpSocket.bind(format("127.0.0.1:{}", port).as_str()) {
+                    Result.Ok(socket) => return Result.Ok((listener, socket)),
+                    Result.Err(e) => {
+                        if e.kind() != IoErrorKind.AddrInUse && e.kind() != IoErrorKind.PermissionDenied {
+                            return Result.Err(e)
+                        }
+                        failure = Option.Some(e)
+                    }
+                }
+            }
+            Result.Err(e) => {
+                if e.kind() != IoErrorKind.AddrInUse && e.kind() != IoErrorKind.PermissionDenied {
+                    return Result.Err(e)
+                }
+                failure = Option.Some(e)
+            }
+        }
+        // Port-zero allocation can walk consecutive TCP ports inside a UDP exclusion range on Windows.
+        // Scatter retries through the ephemeral range instead of repeatedly selecting that reserved block.
+        candidate = (49152 + random.below(16384)) as u16
+    }
+    Result.Err(failure.unwrap())
+}
+
 test "resolver falls back to tcp on truncation" {
-    let listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    let (listener, mut socket) = bind_mixed_listener().unwrap()
     let port = listener.local_addr().unwrap().port()
-    let mut socket = UdpSocket.bind(format("127.0.0.1:{}", port).as_str()).unwrap()
     let mut config = ResolverConfig.new()
     config.nameservers.push(ServerAddr.new("127.0.0.1", port))
     config.timeout = Duration.from_millis(500)

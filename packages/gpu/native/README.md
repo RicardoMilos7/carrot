@@ -10,16 +10,17 @@ Nothing is downloaded when Carrot builds a program.
 shipped with Carrot releases: it looks beside the executable, in `lib/`, in
 `providers/`, in `CARROT_HOME/lib/`, in `~/.local/state/carrot/lib/`, and in
 installed toolchains. `CARROT_WGPU_LIBRARY` remains available as an explicit
-override that points at a specific library file.
+override that points at a specific library file. The library is loaded with
+platform loader calls from the pure Carrot bridge in `src/ffi.ct`.
 
-Regenerate from a Linux x86-64 checkout with:
+The headers remain the upstream bindgen inputs. Regenerate the checked-in
+modules from a Linux x86-64 checkout with:
 
     python3 packages/gpu/tools/bindgen.py --carrot target/ci/carrot
 
-Pass `--check` for the golden check or `--raw /tmp/wgpu.ct` to see the
-full output of `carrot bindgen`. C callbacks and by-value aggregate
-arguments cannot cross Carrot's C ABI. Instead of linking libwgpu into
-every application and exporting raw handles, the generator projects the
-standard WGPUProc bindings and required native extensions into a private
-typed runtime dispatch table. The SHA256 golden covers the complete raw
-module, including descriptors, layout checks and constants.
+This writes the typed declaration module `src/wgpu_bindings.ct` (from `wgpu.h`
+and `webgpu.h`) and the private runtime dispatch table `src/wgpu_procs.ct`.
+Pass `--check` to verify both checked-in modules, or `--raw /tmp/wgpu.ct` to
+inspect the full bindgen output. The loader resolves every dispatch entry with
+`GetProcAddress`/`dlsym`, checks the required version, and reports missing
+entry points before creating an instance. No C source remains in the package.

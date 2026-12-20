@@ -193,7 +193,7 @@ target/ci/carrot run packages/window/examples/native_initial_state.ct -- cocoa -
 
 ## #1719: native GPU surface policy
 
-Build the compiler from the branch and point `CARROT_WGPU_LIBRARY` at
+Build the compiler from this checkout and point `CARROT_WGPU_LIBRARY` at
 the matching pinned wgpu-native library. Run only the example for the
 actual desktop:
 
@@ -241,9 +241,9 @@ must not be reported as a successful native integration.
 
 ### Cloud evidence
 
-A Linux x64 source build automatically linked the native shims. That snapshot
+A Linux x64 source build automatically linked the native bridges. That snapshot
 passed 53 window-package tests, 7 native-runner doc tests, and a native AccessKit
-action decode test. The C fixtures exercised ownership, no-provider fallback
+action decode test. The fixture tests exercised ownership, no-provider fallback
 and mock accessibility; they did not use an actual screen reader. Win32
 transport/smoke source cross-compiled for x64 and ARM64. None of these checks
 establishes real desktop behavior or hardware GPU presentation.
@@ -306,17 +306,9 @@ Use the branch's Win32 compiler on a real Windows desktop:
   when the frame intersects no monitor; expect no area, not a fallback.
 
 Portable verification does not open a window or change monitor settings.
-`python3 tests/check_native_window.py` includes this standalone C fixture:
-
-```sh
-tmp="$(mktemp -d)"
-cc -std=c11 -Wall -Wextra -Werror -pedantic \
-  packages/window/native/tests/win32_work_area.c -o "$tmp/work-area"
-"$tmp/work-area"
-```
-
-The fixture injects Win32 calls, including query failure, and checks exact
-edges, show/minimize and off-monitor behavior, and DPI-context restoration.
+The pure-Carrot Win32 tests in `packages/window/src/native_win32_tests.ct`
+(also run by `python3 tests/check_native_window.py`) cover work-area validation
+and error paths, show/minimize state helpers, and DPI-context restoration.
 A real monitor, taskbar and mixed-DPI session still need the checks above.
 
 ### #1639: AppKit screen work area
@@ -339,18 +331,14 @@ target/ci/carrot run packages/window/examples/native.ct -- cocoa
   For an app managing its own window, query after hiding/minimizing and
   expect no area; a fully offscreen window with no AppKit screen also has none.
 
-Compile-only checks on Linux cover the unsupported bridge source and both
-mocked NSRect messenger signatures without opening a window:
+Pure-Carrot checks cover the AppKit geometry helpers and message/struct
+conversion without opening a window:
 
 ```sh
-cc -std=c11 -Wall -Wextra -Werror -fsyntax-only packages/window/tests/native_transport.c
-for stret in 0 1; do
-  cc -std=c11 -Wall -Wextra -Werror -DCW_COCOA_USE_STRET="$stret" \
-    -fsyntax-only tests/window/native/cocoa_transport.c
-done
+python3 tests/check_cocoa_native_transport.py
 ```
 
-The source fixture also covers flipped fractional/negative geometry, nil
+The Carrot fixture also covers flipped fractional/negative geometry, nil
 screens, current visible-frame reads, and rejection of nonfinite or collapsed
 edges. It does not verify WindowServer, real monitor arrangements or the Dock.
 

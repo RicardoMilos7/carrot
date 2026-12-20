@@ -45,7 +45,7 @@ assert.match(ci, /CARROT_FONTS_REQUIRE_NATIVE:\s*'1'/);
 assert.match(native, /check_gpu(?:_backends)?\.py[^\n]*--require-software[^\n]*--require-backend Vulkan/);
 assert.doesNotMatch(native, /--require-backend GL/);
 assert.match(native, /CARROT_FONTS_REQUIRE_COLOR=1[^\n]*CARROT_UI_TEST_BACKEND=vulkan/);
-assert.match(native, /cc [^\n]*packages\/radish\/tests\/desktop_keys\.c/);
+assert.match(native, /"\$compiler" test packages\/radish/);
 assert.match(native, /CARROT_WINDOW_BACKEND=headless \\\n\s*CARROT_UI_TEST_DESKTOP=1/);
 assert.match(native, /CARROT_WINDOW_BACKEND=x11 RADISH_STARTUP_GPU=1 xvfb-run/);
 assert.match(native, /Expected a direct Radish GPU surface/);

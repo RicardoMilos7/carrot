@@ -15,18 +15,18 @@ or wgpu_native.dll. Missing libraries, missing entry points and incompatible
 version numbers are errors when opening the instance. The module stays
 loaded for the process lifetime, not the lifetime of a particular instance.
 
-**GB2 — binding boundary.** Run
+**GB2 - binding boundary.** Run
 `python3 packages/gpu/tools/bindgen.py --carrot target/ci/carrot --check`
-on Linux x86-64. `carrot bindgen` processes both `wgpu.h` and `webgpu.h`.
-The golden is a digest of the complete generated module (use
-`--raw /tmp/wgpu.ct` to inspect it), plus the exact generated dispatch list.
-Carrot does not call foreign function pointers or pass C aggregates by value.
-The private C11 bridge uses the headers' typed procedure signatures, packs
-native descriptors, and owns foreign callback storage. The scalar declarations
-in `src/ffi.ct` are generated from `carrot_gpu.h` and marked private. The public
-resource, descriptor, error, and task-parking interfaces are Carrot. Importing
-the official package selects a compiler-embedded, allowlisted translation
-unit, not arbitrary package C code or a user-supplied build hook.
+on Linux x86-64. `carrot bindgen` processes both `wgpu.h` and `webgpu.h`
+and emits the checked-in `src/wgpu_bindings.ct` (records, unions, packed
+layouts, constants and C function-pointer types). The golden is a digest of
+the complete generated module (use `--raw /tmp/wgpu.ct` to inspect it), plus
+the generated private dispatch table `src/wgpu_procs.ct`. The pure-Carrot
+bridge in `src/ffi.ct` resolves the `wgpu*` procedure pointers with platform
+loader calls, fills native descriptors and owns callback storage. The public
+resource, descriptor, error, and task-parking interfaces are Carrot.
+Importing the official package builds ordinary Carrot sources; no C shim,
+compiler-embedded object or package-specific native build hook is used.
 
 **GB3 — selection.** `Instance.new(backend)` restricts the native instance to
 the selected backend. A forced backend never silently selects another one.

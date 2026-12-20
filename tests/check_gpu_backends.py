@@ -1,69 +1,68 @@
 #!/usr/bin/env python3
 """Check the pinned GPU ABI, provider failure path and backend matrix (#1351)."""
-import os
+import json
+from pathlib import Path
 import platform
 import re
-import shutil
 import sys
 import tempfile
-from pathlib import Path
 
 sys.dont_write_bytecode = True
 from check_gpu import EXE, FIXTURES, PACKAGE, build_example, environment, matrix, options, run
 
+PRESENTATION_TEST = "offscreen presentation converts BGRA and sRGB and keeps device loss sticky"
+BACKENDS = ("Auto", "Vulkan", "Metal", "Dx12", "GL")
+INTERNAL_SOURCES = {"ffi.ct", "wgpu_bindings.ct", "wgpu_procs.ct", "native_tests.ct", "shaders.ct"}
 
-def bindings(args, env):
-    for path in (PACKAGE / "src").glob("*.ct"):
+
+def check_sources(package=PACKAGE):
+    for path in (package / "native").glob("*.c"):
+        raise AssertionError(f"{path}: native C sources must not remain")
+    fixtures = package / "tests"
+    if fixtures.exists():
+        for path in fixtures.glob("*.c"):
+            raise AssertionError(f"{path}: C test fixtures must be ported to Carrot tests")
+    for path in (package / "src").glob("*.ct"):
+        if path.name in INTERNAL_SOURCES:
+            continue
         text = path.read_text(encoding="utf-8")
         if re.search(r"\b(?:WGPU[A-Za-z]+|wgpu[A-Z]\w+)", text):
             raise AssertionError(f"{path}: leaked provider declaration")
-        if path.name == "ffi.ct" and re.search(r"^\s*(?:blocking )?fn cgp_", text, re.MULTILINE):
-            raise AssertionError("scalar bindings must be package-private")
+    ffi_path = package / "src" / "ffi.ct"
+    if ffi_path.exists():
+        for number, line in enumerate(ffi_path.read_text(encoding="utf-8").splitlines(), 1):
+            if re.search(r"\bfn cgp_", line) and not re.match(r"\s*priv (?:unsafe )?fn cgp_", line):
+                raise AssertionError(f"{ffi_path}:{number}: cgp ABI functions must be package-private")
+
+
+def bindings(args, env):
+    check_sources()
     # Bindgen's layout diagnostics and macro spellings depend on the target
-    # ABI. The checked-in full-module digest uses one canonical generator.
+    # ABI. The checked-in generated modules use one canonical generator.
     if sys.platform == "linux" and platform.machine().lower() == "x86_64":
         run([sys.executable, PACKAGE / "tools/bindgen.py", "--carrot", args.carrot, "--check"], env)
-        print("PASS pinned headers, raw bindgen golden, dispatch table and private ABI")
+        print("PASS pinned headers and generated Carrot bindings and dispatch table")
     else:
         print("SKIP full bindgen golden: canonical target is Linux x86_64")
 
 
-def msvc_presentation_compiler(env):
-    # Windows variable names are case insensitive, even when env has been
-    # copied into a plain dict. Finding cl.exe by itself does not locate the
-    # SDK/CRT headers and link libraries supplied by VsDevCmd/vcvarsall.
-    values = {key.upper(): value for key, value in env.items()}
-    path = values.get("PATH", "")
-    compiler = shutil.which("cl.exe", path=path) if path else None
-    if not compiler:
-        return None, "cl.exe is not on PATH. Install Visual Studio Build Tools with Desktop development with C++."
-    missing = [key for key in ("INCLUDE", "LIB")
-               if not any(item.strip() for item in values.get(key, "").split(";"))]
-    if missing:
-        return None, f"cl.exe is available but the MSVC/Windows SDK environment is missing {', '.join(missing)}."
-    return compiler, None
-
-
-def presentation(tmp, env, available):
+def presentation(tmp, args, env, available):
     if not available:
         print("SKIP presentation shader: no adapter")
         return
-    exe = tmp / ("check_blit" + EXE)
-    source = PACKAGE / "tests/presentation.c"
-    if os.name == "nt":
-        compiler, unavailable = msvc_presentation_compiler(env)
-        if unavailable:
-            print(f"SKIP Windows presentation.c oracle: {unavailable} "
-                  "Open a Visual Studio Native Tools Command Prompt for your architecture "
-                  "and rerun. The GPU backend matrix already ran.")
-            return
-        run([compiler, "/nologo", "/std:c11", "/O2", source, f"/Fe{exe}", f"/Fo{tmp / 'blit.obj'}"], env)
-    else:
-        libs = ["-ldl", "-pthread"] if sys.platform == "linux" else []
-        run([os.getenv("CC", "cc"), "-std=c11", "-O2", source, *libs, "-o", exe], env)
-    for index, name in enumerate(("Auto", "Vulkan", "Metal", "Dx12", "GL")):
+    mode = ["--release"] if args.release else []
+    listed = run([args.carrot, "test", PACKAGE, "--lib", "--list", "--format", "json", *mode], env)
+    names = [json.loads(line)["name"] for line in listed.splitlines() if line.startswith("{")]
+    if PRESENTATION_TEST not in names:
+        raise AssertionError("missing Carrot offscreen presentation test")
+    index = str(names.index(PRESENTATION_TEST))
+    exe = tmp / ("gpu_presentation_tests" + EXE)
+    run([args.carrot, "build", "--tests", PACKAGE, "-o", exe, *mode], env)
+    for backend_index, name in enumerate(BACKENDS):
         if name in available:
-            print(f"{name}: {run([exe, index], env, timeout=90).strip()}")
+            case_env = {**env, "CARROT_GPU_PRESENTATION_BACKEND": str(backend_index)}
+            run([exe, index], case_env, timeout=90)
+            print(f"{name}: PASS offscreen presentation (BGRA/sRGB and straight alpha)")
 
 
 def setup_callers(args, env, tmp, missing):
@@ -92,7 +91,7 @@ def check():
         if available:
             run([setup, "valid"], env)
             print("PASS Device.open succeeds and subsequent validation still reports its caller")
-        presentation(tmp, env, available)
+        presentation(tmp, args, env, available)
 
 
 if __name__ == "__main__":

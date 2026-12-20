@@ -298,7 +298,7 @@ AccessProjection {
         let value = CString.from(n.value.as_str())
         let bounds = n.bounds
         let role = role_number(n.role)
-        // Bit 14 is the matching optional field state in host_access.h.
+        // Bit 14 is the matching optional field state in native_bridge.ct.
         let flags = properties(n) | (if invalid { 16384 } else { 0 })
         let number = n.number.unwrap_or(0.0)
         let level = n.level.unwrap_or(0)

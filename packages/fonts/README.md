@@ -48,7 +48,7 @@ See [LICENSE-DEJAVU.txt](https://github.com/RicardoMilos7/carrot/blob/main/packa
 
 ## Native fonts
 
-The official compiler embeds the bridge in `native/carrot_fonts.c`. Applications using `Font.system`, `Font.open`
+The `fonts` package loads HarfBuzz and FreeType 2 at runtime directly from Carrot (`src/native.ct`). Applications using `Font.system`, `Font.open`
 or `Font.from_bytes` can use dynamically loaded HarfBuzz and FreeType 2. On Linux the corresponding shared objects
 are `libharfbuzz.so.0` and `libfreetype.so.6`. Fontconfig is optional. On macOS the bridge checks the normal loader
 and Homebrew paths for `libharfbuzz.0.dylib` and `libfreetype.6.dylib`. On Windows put `harfbuzz.dll` and
@@ -74,7 +74,7 @@ required licenses. No Carrot build or runtime downloads these libraries. Radish'
 Use its allowlisted Windows `loader_name` aliases when dependencies import `libharfbuzz-0.dll`/`libfreetype-6.dll`;
 do not arbitrarily rename DLL dependencies. See the [desktop packaging guide](https://github.com/RicardoMilos7/carrot/blob/main/website/src/content/docs/radish/docs/desktop.md).
 
-Run from the repo root with a compiler built from this checkout:
+Run from the repo root:
 
 ```sh
 carrot test packages/fonts
@@ -113,13 +113,11 @@ without that optional export, and undeclared measurements return `None`. This qu
 rasterization, or the existing metrics API.
 
 Reproduce the deterministic two-face TTC from only the existing licensed subsets with
-`python3 tests/s3_fonts/vectors/generate_collection.py` (FontTools 4.61.1). Test with a compiler rebuilt from
-this checkout using the vectors command above, or run the safe native C probe from the repository root:
+`python3 tests/s3_fonts/vectors/generate_collection.py` (FontTools 4.61.1). Test with the vectors command above
+and require native shaping from the repository root:
 
 ```sh
-mkdir -p target
-cc -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror packages/fonts/tests/collection.c -ldl -o target/fonts-collection
-target/fonts-collection
+CARROT_FONTS_REQUIRE_NATIVE=1 carrot run tests/s3_fonts/vectors
 ```
 
 These metric APIs do not supply synthetic bold/italic, family/weight matching, outline/shadow text effects or
@@ -142,27 +140,24 @@ immutable 256-entry table, applying `a^(1/gamma)` then contrast around 0.5, with
 It does not change shaped metrics or intrinsic COLR colors/palette opacity and is not RGB display color management.
 RGB LCD antialiasing and fractional raster origins remain separate work under #1727 and the text-phase issues.
 
-A native coverage probe uses the existing licensed fixtures and reports all supported modes at 13/16/24/32px.
-From the repository root on Linux, with local HarfBuzz/FreeType:
+The vectors and color fixtures use the existing licensed fixtures and check hinting modes at 13/16/24/32px,
+exact load flags, family inheritance, unchanged shaping and COLR pixel channels. From the repository root,
+with local HarfBuzz/FreeType:
 
 ```sh
-mkdir -p target
-cc -std=c11 -O2 packages/fonts/benchmarks/hinting.c -ldl -o target/fonts-hinting
-target/fonts-hinting
 CARROT_FONTS_REQUIRE_NATIVE=1 carrot run tests/s3_fonts/vectors
 CARROT_FONTS_REQUIRE_COLOR=1 carrot run tests/s3_fonts/color
 ```
 
-The probe checks exact load flags, family inheritance, unchanged shaping and COLR pixel channels. Its counts
-are per-glyph masks, not assembled UI contrast or GPU/frame-rate measurements. See
+The checks cover per-glyph masks, not assembled UI contrast or GPU/frame-rate measurements. See
 [the recorded comparison](https://github.com/RicardoMilos7/carrot/blob/main/docs/packages/fonts-hinting-measurements.md) for all results and tradeoffs.
 
 ### Optional color rasterization
 
 `Font.rasterize_color` uses the existing HarfBuzz/FreeType bridge. Its first verified path is FreeType's
 [default COLR v0 rendering](https://freetype.org/freetype2/docs/reference/ft2-glyph_retrieval.html#ft_load_color)
-and CPAL. It requests no bitmap-only strikes or external SVG renderer. Rebuild the compiler after changing
-the embedded C bridge. From the repository root, require real native color output with:
+and CPAL. It requests no bitmap-only strikes or external SVG renderer. The bridge is implemented in Carrot
+(`src/native.ct`). From the repository root, require real native color output with:
 
 ```sh
 CARROT_FONTS_REQUIRE_COLOR=1 carrot run tests/s3_fonts/color

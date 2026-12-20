@@ -42,8 +42,10 @@ fn main(): Result<()> {
 
 `NativeEventLoop.open(BackendKind)` is the native OS transport. Existing
 `EventLoop` models/headless tests are unchanged; synthetic handles must never be
-passed to a GPU driver. Use a compiler built from the feature branch, because it
-embeds the trusted native bridge. Then run one transport appropriate to your OS:
+passed to a GPU driver. The transport is implemented directly in Carrot in
+`src/native_*.ct` (headless, Win32, X11, Wayland, and Cocoa/AppKit) and exports
+the same `carrot_window_*` C ABI for embedders; no C shim is compiled into the
+compiler. Run one transport appropriate to your OS:
 
 ```sh
 carrot run packages/window/examples/native.ct -- x11
@@ -66,15 +68,18 @@ The window example paints in software for up to 30 seconds; it does not install
 anything or prove GPU/native accessibility behavior. See the [native guide](https://github.com/RicardoMilos7/carrot/blob/main/website/src/content/docs/guide/native-windows.md)
 and [window contract](https://github.com/RicardoMilos7/carrot/blob/main/spec/window.md#staged-native-transport-1639).
 
-Portable transport checks (Unix; no graphical session or clipboard access):
+Portable transport checks (no graphical session or clipboard access; no C
+compiler needed):
 
 ```sh
 python3 tests/check_native_window.py
 ```
 
-Run that command from the repository root. Actual backend smoke programs are
-separate and opt-in. Passing these checks does not make #1639 complete:
-real desktop behavior on each platform still needs its own run.
+That script runs the pure Carrot transport tests in `packages/window/src` through
+the Carrot compiler (and `carrot test packages/window` runs the same suite).
+Actual backend smoke programs are separate and opt-in. Passing these checks does
+not make #1639 complete: real desktop behavior on each platform still needs its
+own run.
 
 ## Interpret two touch contacts
 

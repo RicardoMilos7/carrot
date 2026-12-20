@@ -24,6 +24,7 @@ priv use events.{
     TouchPhase,
     WindowEvent,
 }
+priv use native_host.native_host_anchor
 priv use types.{
     BackendKind,
     CursorGrabMode,
@@ -544,6 +545,7 @@ NativeEventLoop {
     /// assert(!NativeEventLoop.supported(BackendKind.Headless))
     /// ```
     fn supported(backend: BackendKind): bool {
+        native_host_anchor()
         unsafe { carrot_window_supported(backend_number(backend)) != 0 }
     }
 

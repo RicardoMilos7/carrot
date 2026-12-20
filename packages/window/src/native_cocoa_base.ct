@@ -1,0 +1,915 @@
+//! Shared AppKit transport ABI records, Objective-C runtime helpers, event queue,
+//! and geometry/string helpers. Pure Carrot port of the shared parts of
+//! `host_cocoa.h`.
+
+priv use std.cstring.CString
+priv use std.target.{Arch, arch}
+
+priv use native_common.{
+    CwDrag,
+    CwEvent,
+    CwHitMap,
+    CwTray,
+    cw_dlopen,
+    cw_dlsym,
+    cw_fail_str,
+    cw_memmove,
+    cw_realloc,
+    cw_strstr,
+    cw_zalloc,
+}
+
+const COCOA_QUEUE_LIMIT: usize = 4096
+const COCOA_TEXT_LIMIT: usize = 1048576
+const COCOA_NOT_FOUND: usize = usize.MAX
+const COCOA_RTLD_NOW_LOCAL: i32 = 6
+
+// 1 | 2 | 4 | 8 | 16 | 32 | 64 | 1024 | 256 | 128 | 512 | 2048 | 4096
+// | 32768 | 65536 | 131072 | 262144 | 524288 | 1048576
+static mut COCOA_API_CAPABILITIES: u32 = 2072575
+static mut COCOA_RUNTIME: usize = 0
+static mut COCOA_ACTIVE: usize = 0
+
+struct CwCocoaPoint : C, Copy {
+    x: f64,
+    y: f64,
+}
+
+struct CwCocoaSize : C, Copy {
+    width: f64,
+    height: f64,
+}
+
+struct CwCocoaRect : C, Copy {
+    origin: CwCocoaPoint,
+    size: CwCocoaSize,
+}
+
+struct CwCocoaRange : C, Copy {
+    location: usize,
+    length: usize,
+}
+
+struct CwCocoaSuper : C, Copy {
+    receiver: CPtr<CVoid>,
+    superclass: CPtr<CVoid>,
+}
+
+struct CwCocoaContact : C, Copy {
+    identity: CPtr<CVoid>,
+    last: CwCocoaPoint,
+    id: u32,
+    published: i32,
+    ending: i32,
+}
+
+struct CwCocoaTouchNote : C, Copy {
+    point: CwCocoaPoint,
+    id: u32,
+    phase: i32,
+}
+
+struct CwCocoaTouchState : C, Copy {
+    recognizer: CPtr<CVoid>,
+    slots: [CwCocoaContact; 32],
+    pending: [CwCocoaTouchNote; 128],
+    count: usize,
+    last_logical: CwCocoaPoint,
+}
+
+struct CwCocoaPadSample : C, Copy {
+    pressed: u32,
+    buttons: [f64; 17],
+    axes: [f64; 6],
+}
+
+struct CwCocoaPad : C, Copy {
+    controller: CPtr<CVoid>,
+    id: u32,
+    owner: u64,
+    previous: CwCocoaPadSample,
+    name: [CChar; 128],
+    seen: i32,
+}
+
+struct CwCocoaGamepads : C, Copy {
+    controller_class: CPtr<CVoid>,
+    focus: u64,
+    last_poll: f64,
+    slots: [CwCocoaPad; 16],
+}
+
+struct CwCocoaDialog : C, Copy {
+    lp: CPtr<CwCocoaLoop>,
+    next: CPtr<CwCocoaDialog>,
+    panel: CPtr<CVoid>,
+    owner: u64,
+    request: u32,
+    references: u32,
+    kind: i32,
+    listed: i32,
+    completed: i32,
+}
+
+struct CwCocoaLoop : C, Copy {
+    app: CPtr<CVoid>,
+    windows: CPtr<CwCocoaWindow>,
+    gamepads: CPtr<CwCocoaGamepads>,
+    dialogs: CPtr<CwCocoaDialog>,
+    events: CPtr<CwEvent>,
+    read: usize,
+    count: usize,
+    capacity: usize,
+    failed: i32,
+    closing: i32,
+    cursor_hidden: i32,
+    cursor_owner: u64,
+}
+
+struct CwCocoaWindow : C, Copy {
+    lp: CPtr<CwCocoaLoop>,
+    next: CPtr<CwCocoaWindow>,
+    touch: CPtr<CwCocoaTouchState>,
+    window: CPtr<CVoid>,
+    view: CPtr<CVoid>,
+    delegate: CPtr<CVoid>,
+    tracking: CPtr<CVoid>,
+    marked: CPtr<CVoid>,
+    metal: CPtr<CVoid>,
+    cursor: CPtr<CVoid>,
+    token: u64,
+    pixels: CPtr<u8>,
+    pixel_length: usize,
+    pixel_width: i32,
+    pixel_height: i32,
+    live: i32,
+    editing: i32,
+    cursor_visible: i32,
+    pointer_inside: i32,
+    fullscreen_desired: i32,
+    fullscreen_transition: i32,
+    initial_fullscreen: i32,
+    scale: f64,
+    selection: CwCocoaRange,
+    caret: CwCocoaRect,
+    minimum: CwCocoaSize,
+    maximum: CwCocoaSize,
+    keys: [u8; 128],
+    hits: CwHitMap,
+    drag: CwDrag,
+    dark: i32,
+    hit_role: i32,
+    hit_start: CwCocoaPoint,
+    hit_frame: CwCocoaRect,
+    tray: CPtr<CVoid>,
+    tray_model: CPtr<CwTray>,
+    tray_dirty: i32,
+}
+
+struct CwCocoaBlockDescriptor : C, Copy {
+    reserved: usize,
+    size: usize,
+    copy: CPtr<CVoid>,
+    dispose: CPtr<CVoid>,
+    signature: CPtr<CChar>,
+}
+
+struct CwCocoaDialogBlock : C, Copy {
+    isa: CPtr<CVoid>,
+    flags: i32,
+    reserved: i32,
+    invoke: CPtr<CVoid>,
+    descriptor: CPtr<CwCocoaBlockDescriptor>,
+    dialog: CPtr<CwCocoaDialog>,
+}
+
+struct CwCocoaAlertBlock : C, Copy {
+    isa: CPtr<CVoid>,
+    flags: i32,
+    reserved: i32,
+    invoke: CPtr<CVoid>,
+    descriptor: CPtr<CwCocoaBlockDescriptor>,
+}
+
+struct CwCocoaRuntime : C, Copy {
+    objc: CPtr<CVoid>,
+    appkit: CPtr<CVoid>,
+    quartz: CPtr<CVoid>,
+    stack_block: CPtr<CVoid>,
+    block_copy: CPtr<CVoid>,
+    block_release: CPtr<CVoid>,
+    get_class: CPtr<CVoid>,
+    selector: CPtr<CVoid>,
+    send: CPtr<CVoid>,
+    stret: CPtr<CVoid>,
+    allocate_class: CPtr<CVoid>,
+    add_ivar: CPtr<CVoid>,
+    add_method: CPtr<CVoid>,
+    register_class: CPtr<CVoid>,
+    dispose_class: CPtr<CVoid>,
+    get_ivar: CPtr<CVoid>,
+    set_ivar: CPtr<CVoid>,
+    get_protocol: CPtr<CVoid>,
+    add_protocol: CPtr<CVoid>,
+    window_class: CPtr<CVoid>,
+    view_class: CPtr<CVoid>,
+    delegate_class: CPtr<CVoid>,
+    run_mode: CPtr<CVoid>,
+    rgb: CPtr<CVoid>,
+    application_launched: i32,
+    dialog_descriptor: CPtr<CwCocoaBlockDescriptor>,
+    alert_descriptor: CPtr<CwCocoaBlockDescriptor>,
+}
+
+// Objective-C message-send shapes used by the AppKit host.
+type CocoaSendId0 = c fn(CPtr<CVoid>, CPtr<CVoid>): CPtr<CVoid>
+type CocoaSendId1 = c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>): CPtr<CVoid>
+type CocoaSendIdSize = c fn(CPtr<CVoid>, CPtr<CVoid>, usize): CPtr<CVoid>
+type CocoaSendIdId = c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>): CPtr<CVoid>
+type CocoaSendIdIdId = c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>): CPtr<CVoid>
+type CocoaSendBoolId = c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>): u8
+type CocoaSendBoolIdId = c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>): u8
+type CocoaSendVoid0 = c fn(CPtr<CVoid>, CPtr<CVoid>)
+type CocoaSendVoidId = c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>)
+type CocoaSendVoidIdId = c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>)
+type CocoaSendVoidBool = c fn(CPtr<CVoid>, CPtr<CVoid>, u8)
+type CocoaSendVoidDouble = c fn(CPtr<CVoid>, CPtr<CVoid>, f64)
+type CocoaSendVoidLong = c fn(CPtr<CVoid>, CPtr<CVoid>, isize)
+type CocoaSendVoidSize = c fn(CPtr<CVoid>, CPtr<CVoid>, usize)
+type CocoaSendVoidSizeArg = c fn(CPtr<CVoid>, CPtr<CVoid>, CwCocoaSize)
+type CocoaSendVoidPoint = c fn(CPtr<CVoid>, CPtr<CVoid>, CwCocoaPoint)
+type CocoaSendVoidRect = c fn(CPtr<CVoid>, CPtr<CVoid>, CwCocoaRect)
+type CocoaSendVoidRectId = c fn(CPtr<CVoid>, CPtr<CVoid>, CwCocoaRect, CPtr<CVoid>)
+type CocoaSendVoidRectBool = c fn(CPtr<CVoid>, CPtr<CVoid>, CwCocoaRect, u8)
+type CocoaSendBool = c fn(CPtr<CVoid>, CPtr<CVoid>): u8
+type CocoaSendNumber = c fn(CPtr<CVoid>, CPtr<CVoid>): usize
+type CocoaSendDouble = c fn(CPtr<CVoid>, CPtr<CVoid>): f64
+type CocoaSendRect0 = c fn(CPtr<CVoid>, CPtr<CVoid>): CwCocoaRect
+type CocoaSendRectRect = c fn(CPtr<CVoid>, CPtr<CVoid>, CwCocoaRect): CwCocoaRect
+type CocoaSendPoint0 = c fn(CPtr<CVoid>, CPtr<CVoid>): CwCocoaPoint
+type CocoaSendPointPoint = c fn(CPtr<CVoid>, CPtr<CVoid>, CwCocoaPoint): CwCocoaPoint
+type CocoaSendPointPointId = c fn(CPtr<CVoid>, CPtr<CVoid>, CwCocoaPoint, CPtr<CVoid>): CwCocoaPoint
+type CocoaSendIdRangeId = c fn(CPtr<CVoid>, CPtr<CVoid>, CwCocoaRange, CPtr<CVoid>): CPtr<CVoid>
+type CocoaSendVoidRange = c fn(CPtr<CVoid>, CPtr<CVoid>, CwCocoaRange)
+type CocoaSendVoidRangeId = c fn(CPtr<CVoid>, CPtr<CVoid>, CwCocoaRange, CPtr<CVoid>)
+type CocoaSendIdRangeRange = c fn(CPtr<CVoid>, CPtr<CVoid>, CwCocoaRange, CwCocoaRange): CPtr<CVoid>
+type CocoaSendIdRangeRangeRange = c fn(
+    CPtr<CVoid>,
+    CPtr<CVoid>,
+    CwCocoaRange,
+    CwCocoaRange,
+    CwCocoaRange,
+): CPtr<CVoid>
+type CocoaSendIdRangeRangeId = c fn(
+    CPtr<CVoid>,
+    CPtr<CVoid>,
+    CwCocoaRange,
+    CwCocoaRange,
+    CPtr<CVoid>,
+): CPtr<CVoid>
+type CocoaSendRange0 = c fn(CPtr<CVoid>, CPtr<CVoid>): CwCocoaRange
+type CocoaSendU16 = c fn(CPtr<CVoid>, CPtr<CVoid>): u16
+type CocoaSendF32 = c fn(CPtr<CVoid>, CPtr<CVoid>): f32
+type CocoaSendVoidPointId = c fn(CPtr<CVoid>, CPtr<CVoid>, CwCocoaPoint, CPtr<CVoid>)
+type CocoaSendRectPoint = c fn(CPtr<CVoid>, CPtr<CVoid>, CwCocoaRect, CPtr<CVoid>): CwCocoaRect
+
+priv unsafe fn cw_cocoa_rt(): CPtr<CwCocoaRuntime> {
+    let mut value = COCOA_RUNTIME
+    if value == 0 {
+        let fresh = cw_zalloc(1, CwCocoaRuntime.size()) as CPtr<CwCocoaRuntime>
+        if fresh.is_null() {
+            return CPtr.null()
+        }
+        COCOA_RUNTIME = fresh as usize
+        value = fresh as usize
+    }
+    value as CPtr<CwCocoaRuntime>
+}
+
+priv unsafe fn cw_cocoa_get_active(): CPtr<CwCocoaLoop> {
+    let value = COCOA_ACTIVE
+    value as CPtr<CwCocoaLoop>
+}
+
+priv unsafe fn cw_cocoa_set_active(loop_ptr: CPtr<CwCocoaLoop>) {
+    COCOA_ACTIVE = loop_ptr as usize
+}
+
+priv fn cw_cocoa_get_caps(): u32 {
+    unsafe { COCOA_API_CAPABILITIES }
+}
+
+priv unsafe fn cw_cocoa_set_caps(caps: u32) {
+    COCOA_API_CAPABILITIES = caps
+}
+
+priv unsafe fn cw_cocoa_get_class(name: str): CPtr<CVoid> {
+    let r = cw_cocoa_rt()
+    let f = ((*r).get_class) as c fn(CPtr<CChar>): CPtr<CVoid>
+    let cs = CString.from(name)
+    f(cs.as_ptr())
+}
+
+priv unsafe fn cw_cocoa_sel(name: str): CPtr<CVoid> {
+    let r = cw_cocoa_rt()
+    let f = ((*r).selector) as c fn(CPtr<CChar>): CPtr<CVoid>
+    let cs = CString.from(name)
+    f(cs.as_ptr())
+}
+
+priv unsafe fn cw_cocoa_dlsym_handle(handle: CPtr<CVoid>, name: str): CPtr<CVoid> {
+    let cs = CString.from(name)
+    cw_dlsym(handle as CPtr<u8>, cs.as_ptr() as CPtr<u8>) as CPtr<CVoid>
+}
+
+priv unsafe fn cw_cocoa_dlsym_default(name: str): CPtr<CVoid> {
+    let cs = CString.from(name)
+    let handle = (usize.MAX - 1) as CPtr<u8>
+    cw_dlsym(handle, cs.as_ptr() as CPtr<u8>) as CPtr<CVoid>
+}
+
+priv unsafe fn cw_cocoa_dlopen_path(path: str): CPtr<CVoid> {
+    let cs = CString.from(path)
+    cw_dlopen(cs.as_ptr() as CPtr<u8>, COCOA_RTLD_NOW_LOCAL) as CPtr<CVoid>
+}
+
+priv unsafe fn cw_cocoa_id(object: CPtr<CVoid>, name: str): CPtr<CVoid> {
+    let send = (*cw_cocoa_rt()).send
+    let f = send as CocoaSendId0
+    let sel = cw_cocoa_sel(name)
+    f(object, sel)
+}
+
+priv unsafe fn cw_cocoa_id1(object: CPtr<CVoid>, name: str, value: CPtr<CVoid>): CPtr<CVoid> {
+    let send = (*cw_cocoa_rt()).send
+    let f = send as CocoaSendId1
+    let sel = cw_cocoa_sel(name)
+    f(object, sel, value)
+}
+
+priv unsafe fn cw_cocoa_void(object: CPtr<CVoid>, name: str) {
+    let send = (*cw_cocoa_rt()).send
+    let f = send as CocoaSendVoid0
+    let sel = cw_cocoa_sel(name)
+    f(object, sel)
+}
+
+priv unsafe fn cw_cocoa_object(object: CPtr<CVoid>, name: str, value: CPtr<CVoid>) {
+    let send = (*cw_cocoa_rt()).send
+    let f = send as CocoaSendVoidId
+    let sel = cw_cocoa_sel(name)
+    f(object, sel, value)
+}
+
+priv unsafe fn cw_cocoa_bool(object: CPtr<CVoid>, name: str, value: i32) {
+    let send = (*cw_cocoa_rt()).send
+    let f = send as CocoaSendVoidBool
+    let sel = cw_cocoa_sel(name)
+    let flag: u8 = if value != 0 { 1 } else { 0 }
+    f(object, sel, flag)
+}
+
+priv unsafe fn cw_cocoa_boolean(object: CPtr<CVoid>, name: str): u8 {
+    let send = (*cw_cocoa_rt()).send
+    let f = send as CocoaSendBool
+    let sel = cw_cocoa_sel(name)
+    f(object, sel)
+}
+
+priv unsafe fn cw_cocoa_number(object: CPtr<CVoid>, name: str): usize {
+    let send = (*cw_cocoa_rt()).send
+    let f = send as CocoaSendNumber
+    let sel = cw_cocoa_sel(name)
+    f(object, sel)
+}
+
+priv unsafe fn cw_cocoa_double(object: CPtr<CVoid>, name: str): f64 {
+    let send = (*cw_cocoa_rt()).send
+    let f = send as CocoaSendDouble
+    let sel = cw_cocoa_sel(name)
+    f(object, sel)
+}
+
+priv unsafe fn cw_cocoa_rect(object: CPtr<CVoid>, name: str): CwCocoaRect {
+    let zero = CwCocoaRect {
+        origin: CwCocoaPoint { x: 0.0, y: 0.0 },
+        size: CwCocoaSize { width: 0.0, height: 0.0 },
+    }
+    if object.is_null() {
+        return zero
+    }
+    let r = cw_cocoa_rt()
+    let sel = cw_cocoa_sel(name)
+    if arch == Arch.X86_64 {
+        let mut result = zero
+        let stret = (*r).stret as c fn(CPtr<CwCocoaRect>, CPtr<CVoid>, CPtr<CVoid>)
+        stret((&mut result) as CPtr<CwCocoaRect>, object, sel)
+        result
+    } else {
+        let f = (*r).send as CocoaSendRect0
+        f(object, sel)
+    }
+}
+
+priv unsafe fn cw_cocoa_convert_rect(object: CPtr<CVoid>, name: str, rect: CwCocoaRect): CwCocoaRect {
+    let r = cw_cocoa_rt()
+    let sel = cw_cocoa_sel(name)
+    if arch == Arch.X86_64 {
+        let zero = CwCocoaRect {
+            origin: CwCocoaPoint { x: 0.0, y: 0.0 },
+            size: CwCocoaSize { width: 0.0, height: 0.0 },
+        }
+        let mut result = zero
+        let stret = (*r).stret as c fn(CPtr<CwCocoaRect>, CPtr<CVoid>, CPtr<CVoid>, CwCocoaRect)
+        stret((&mut result) as CPtr<CwCocoaRect>, object, sel, rect)
+        result
+    } else {
+        let f = (*r).send as CocoaSendRectRect
+        f(object, sel, rect)
+    }
+}
+
+priv unsafe fn cw_cocoa_convert_rect_view(
+    object: CPtr<CVoid>,
+    name: str,
+    rect: CwCocoaRect,
+    view: CPtr<CVoid>,
+): CwCocoaRect {
+    let r = cw_cocoa_rt()
+    let sel = cw_cocoa_sel(name)
+    if arch == Arch.X86_64 {
+        let zero = CwCocoaRect {
+            origin: CwCocoaPoint { x: 0.0, y: 0.0 },
+            size: CwCocoaSize { width: 0.0, height: 0.0 },
+        }
+        let mut result = zero
+        let stret = (*r).stret as c fn(
+            CPtr<CwCocoaRect>,
+            CPtr<CVoid>,
+            CPtr<CVoid>,
+            CwCocoaRect,
+            CPtr<CVoid>,
+        )
+        stret((&mut result) as CPtr<CwCocoaRect>, object, sel, rect, view)
+        result
+    } else {
+        let f = (*r).send as CocoaSendRectPoint
+        f(object, sel, rect, view)
+    }
+}
+
+priv unsafe fn cw_cocoa_allocate_class(superclass: CPtr<CVoid>, name: str, extra: usize): CPtr<CVoid> {
+    let r = cw_cocoa_rt()
+    let f = (*r).allocate_class as c fn(CPtr<CVoid>, CPtr<CChar>, usize): CPtr<CVoid>
+    let cs = CString.from(name)
+    f(superclass, cs.as_ptr(), extra)
+}
+
+priv unsafe fn cw_cocoa_add_ivar(
+    class: CPtr<CVoid>,
+    name: str,
+    size: usize,
+    alignment: u8,
+    types: str,
+): u8 {
+    let r = cw_cocoa_rt()
+    let f = (*r).add_ivar as c fn(CPtr<CVoid>, CPtr<CChar>, usize, u8, CPtr<CChar>): u8
+    let cs = CString.from(name)
+    let ts = CString.from(types)
+    f(class, cs.as_ptr(), size, alignment, ts.as_ptr())
+}
+
+priv unsafe fn cw_cocoa_add_method(
+    class: CPtr<CVoid>,
+    name: str,
+    imp: CPtr<CVoid>,
+    encoding: str,
+): u8 {
+    let r = cw_cocoa_rt()
+    let f = (*r).add_method as c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>, CPtr<CChar>): u8
+    let enc = CString.from(encoding)
+    f(class, cw_cocoa_sel(name), imp, enc.as_ptr())
+}
+
+priv unsafe fn cw_cocoa_register_class(class: CPtr<CVoid>) {
+    let r = cw_cocoa_rt()
+    let f = (*r).register_class as c fn(CPtr<CVoid>)
+    f(class)
+}
+
+priv unsafe fn cw_cocoa_dispose_class(class: CPtr<CVoid>) {
+    let r = cw_cocoa_rt()
+    let f = (*r).dispose_class as c fn(CPtr<CVoid>)
+    f(class)
+}
+
+priv unsafe fn cw_cocoa_get_ivar(
+    object: CPtr<CVoid>,
+    name: str,
+    out: CPtr<CPtr<CVoid>>,
+): CPtr<CVoid> {
+    let r = cw_cocoa_rt()
+    let f = (*r).get_ivar as c fn(CPtr<CVoid>, CPtr<CChar>, CPtr<CPtr<CVoid>>): CPtr<CVoid>
+    let cs = CString.from(name)
+    f(object, cs.as_ptr(), out)
+}
+
+priv unsafe fn cw_cocoa_set_ivar(object: CPtr<CVoid>, name: str, value: CPtr<CVoid>): CPtr<CVoid> {
+    let r = cw_cocoa_rt()
+    let f = (*r).set_ivar as c fn(CPtr<CVoid>, CPtr<CChar>, CPtr<CVoid>): CPtr<CVoid>
+    let cs = CString.from(name)
+    f(object, cs.as_ptr(), value)
+}
+
+priv unsafe fn cw_cocoa_get_protocol(name: str): CPtr<CVoid> {
+    let r = cw_cocoa_rt()
+    let f = (*r).get_protocol as c fn(CPtr<CChar>): CPtr<CVoid>
+    let cs = CString.from(name)
+    f(cs.as_ptr())
+}
+
+priv unsafe fn cw_cocoa_add_protocol(class: CPtr<CVoid>, protocol: CPtr<CVoid>): u8 {
+    let r = cw_cocoa_rt()
+    let f = (*r).add_protocol as c fn(CPtr<CVoid>, CPtr<CVoid>): u8
+    f(class, protocol)
+}
+
+priv unsafe fn cw_cocoa_pool(): CPtr<CVoid> {
+    let cls = cw_cocoa_get_class("NSAutoreleasePool")
+    cw_cocoa_id(cls, "new")
+}
+
+priv unsafe fn cw_cocoa_string(text: CPtr<CChar>, length: usize): CPtr<CVoid> {
+    let r = cw_cocoa_rt()
+    let cls = cw_cocoa_get_class("NSString")
+    let object = cw_cocoa_id(cls, "alloc")
+    let f = (*r).send as c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CChar>, usize, usize): CPtr<CVoid>
+    f(object, cw_cocoa_sel("initWithBytes:length:encoding:"), text, length, 4)
+}
+
+priv unsafe fn cw_cocoa_string_str(text: str): CPtr<CVoid> {
+    let cs = CString.from(text)
+    cw_cocoa_string(cs.as_ptr(), text.len())
+}
+
+priv unsafe fn cw_cocoa_host(object: CPtr<CVoid>): CPtr<CwCocoaWindow> {
+    let mut value: CPtr<CVoid> = CPtr.null()
+    if !object.is_null() {
+        let mut out: CPtr<CVoid> = CPtr.null()
+        let _ = cw_cocoa_get_ivar(object, "_carrotHost", (&mut out) as CPtr<CPtr<CVoid>>)
+        value = out
+    }
+    if value.is_null() {
+        return CPtr.null()
+    }
+    let host = value as CPtr<CwCocoaWindow>
+    if (*host).live != 0 {
+        host
+    } else {
+        CPtr.null()
+    }
+}
+
+priv unsafe fn cw_cocoa_responds(receiver: CPtr<CVoid>, name: str): u8 {
+    if receiver.is_null() {
+        return 0
+    }
+    let send = (*cw_cocoa_rt()).send
+    let f = send as CocoaSendBoolId
+    let arg = cw_cocoa_sel(name)
+    f(receiver, cw_cocoa_sel("respondsToSelector:"), arg)
+}
+
+priv unsafe fn cw_cocoa_error(loop_ptr: CPtr<CwCocoaLoop>, text: str): i32 {
+    if !loop_ptr.is_null() {
+        (*loop_ptr).failed = 1
+    }
+    cw_fail_str(text)
+}
+
+priv unsafe fn cw_cocoa_main(): i32 {
+    let cls = cw_cocoa_get_class("NSThread")
+    if cw_cocoa_boolean(cls, "isMainThread") == 0 {
+        return cw_fail_str("AppKit operations must run on the process main thread")
+    }
+    1
+}
+
+priv fn cw_cocoa_zero_event(): CwEvent {
+    CwEvent {
+        window: 0,
+        kind: 0,
+        a: 0,
+        b: 0,
+        modifiers: 0,
+        code: 0,
+        scan: 0,
+        x: 0.0,
+        y: 0.0,
+        length: 0,
+        text: [0; 1024],
+    }
+}
+
+priv fn cw_cocoa_zero_pad_sample(): CwCocoaPadSample {
+    CwCocoaPadSample {
+        pressed: 0,
+        buttons: [0.0; 17],
+        axes: [0.0; 6],
+    }
+}
+
+priv fn cw_cocoa_zero_point(): CwCocoaPoint {
+    CwCocoaPoint { x: 0.0, y: 0.0 }
+}
+
+priv fn cw_cocoa_zero_size(): CwCocoaSize {
+    CwCocoaSize {
+        width: 0.0,
+        height: 0.0,
+    }
+}
+
+priv fn cw_cocoa_zero_rect(): CwCocoaRect {
+    CwCocoaRect {
+        origin: cw_cocoa_zero_point(),
+        size: cw_cocoa_zero_size(),
+    }
+}
+
+priv fn cw_cocoa_fmin(a: f64, b: f64): f64 {
+    if a.is_nan() {
+        return b
+    }
+    if b.is_nan() {
+        return a
+    }
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+priv fn cw_cocoa_fmax(a: f64, b: f64): f64 {
+    if a.is_nan() {
+        return b
+    }
+    if b.is_nan() {
+        return a
+    }
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+priv fn cw_cocoa_base_utf8_prefix(text: CPtr<CChar>, length: usize, limit: usize): usize {
+    if limit >= length {
+        return length
+    }
+    unsafe {
+        let bytes = text as CPtr<u8>
+        let mut cut = limit
+        while cut > 0 && (*(bytes + cut) & 0xc0) == 0x80 {
+            cut -= 1
+        }
+        cut
+    }
+}
+
+priv fn cw_cocoa_base_utf16_byte(text: CPtr<CChar>, length: usize, offset: usize): i32 {
+    unsafe {
+        let bytes = text as CPtr<u8>
+        let mut index: usize = 0
+        let mut units: usize = 0
+        while index < length && units < offset {
+            let byte = *(bytes + index) as u32
+            let width: usize = if byte < 0x80 { 1 } else if byte < 0xe0 { 2 } else if byte < 0xf0 { 3 } else { 4 }
+            let step: usize = if width == 4 { 2 } else { 1 }
+            if width > length - index || offset - units < step {
+                break
+            }
+            index += width
+            units += step
+        }
+        index as i32
+    }
+}
+
+priv fn cw_cocoa_base_modifiers(flags: usize): u32 {
+    let mut out: u32 = 0
+    if (flags & (1 << 17)) != 0 {
+        out = out | 1
+    }
+    if (flags & (1 << 18)) != 0 {
+        out = out | 2
+    }
+    if (flags & (1 << 19)) != 0 {
+        out = out | 4
+    }
+    if (flags & (1 << 20)) != 0 {
+        out = out | 8
+    }
+    if (flags & (1 << 16)) != 0 {
+        out = out | 16
+    }
+    out
+}
+
+priv fn cw_cocoa_base_extent(value: f64): i32 {
+    if !value.is_finite() || value <= 0.0 {
+        return 0
+    }
+    if value >= 2147483647.0 {
+        return 2147483647
+    }
+    (value + 0.5).floor() as i32
+}
+
+priv fn cw_cocoa_base_position(value: f64): i32 {
+    if !value.is_finite() {
+        return 0
+    }
+    if value <= -2147483648.0 {
+        return -2147483648
+    }
+    if value >= 2147483647.0 {
+        return 2147483647
+    }
+    (value + 0.5).floor() as i32
+}
+
+priv fn cw_cocoa_base_frame_size(width: i32, height: i32, length: usize, bytes: CPtr<usize>): i32 {
+    if width <= 0 || height <= 0 {
+        return 0
+    }
+    let w = width as usize
+    let h = height as usize
+    if w > usize.MAX / 4 / h {
+        return 0
+    }
+    let computed = w * h * 4
+    unsafe { *bytes = computed }
+    if computed == length {
+        1
+    } else {
+        0
+    }
+}
+
+priv unsafe fn cw_cocoa_copy_frame(
+    host: CPtr<CwCocoaWindow>,
+    width: i32,
+    height: i32,
+    rgba: CPtr<u8>,
+    length: usize,
+): i32 {
+    let mut bytes: usize = 0
+    if rgba.is_null() || cw_cocoa_base_frame_size(width, height, length, (&mut bytes) as CPtr<usize>) == 0 {
+        return cw_fail_str("Invalid AppKit RGBA frame extent or byte count")
+    }
+    if (*host).pixel_length != bytes {
+        let fresh = cw_realloc((*host).pixels, bytes) as CPtr<u8>
+        if fresh.is_null() {
+            return cw_fail_str("Could not allocate AppKit RGBA frame")
+        }
+        (*host).pixels = fresh
+        (*host).pixel_length = bytes
+    }
+    let dst = (*host).pixels
+    let mut i: usize = 0
+    while i < bytes {
+        let alpha = *(rgba + i + 3) as u32
+        *(dst + i) = (((*(rgba + i) as u32) * alpha + 127) / 255) as u8
+        *(dst + i + 1) = (((*(rgba + i + 1) as u32) * alpha + 127) / 255) as u8
+        *(dst + i + 2) = (((*(rgba + i + 2) as u32) * alpha + 127) / 255) as u8
+        *(dst + i + 3) = 255
+        i += 4
+    }
+    (*host).pixel_width = width
+    (*host).pixel_height = height
+    1
+}
+
+priv unsafe fn cw_cocoa_backing_point(host: CPtr<CwCocoaWindow>, point: CwCocoaPoint): CwCocoaPoint {
+    let send = (*cw_cocoa_rt()).send
+    let f = send as CocoaSendPointPointId
+    let null_id: CPtr<CVoid> = CPtr.null()
+    let converted = f((*host).view, cw_cocoa_sel("convertPoint:fromView:"), point, null_id)
+    let g = send as CocoaSendPointPoint
+    g((*host).view, cw_cocoa_sel("convertPointToBacking:"), converted)
+}
+
+priv unsafe fn cw_cocoa_point(host: CPtr<CwCocoaWindow>, event: CPtr<CVoid>): CwCocoaPoint {
+    let send = (*cw_cocoa_rt()).send
+    let f = send as CocoaSendPoint0
+    let point = f(event, cw_cocoa_sel("locationInWindow"))
+    cw_cocoa_backing_point(host, point)
+}
+
+priv unsafe fn cw_cocoa_input(
+    host: CPtr<CwCocoaWindow>,
+    event: CPtr<CVoid>,
+    kind: i32,
+): CwEvent {
+    let mut output = cw_cocoa_zero_event()
+    let point = cw_cocoa_point(host, event)
+    output.kind = kind
+    output.modifiers = cw_cocoa_base_modifiers(cw_cocoa_number(event, "modifierFlags"))
+    output.x = point.x
+    output.y = point.y
+    output
+}
+
+priv unsafe fn cw_cocoa_first_screen(): CPtr<CVoid> {
+    let cls = cw_cocoa_get_class("NSScreen")
+    let screens = cw_cocoa_id(cls, "screens")
+    if screens.is_null() || cw_cocoa_number(screens, "count") == 0 {
+        return CPtr.null()
+    }
+    let send = (*cw_cocoa_rt()).send
+    let f = send as CocoaSendIdSize
+    f(screens, cw_cocoa_sel("objectAtIndex:"), 0)
+}
+
+priv unsafe fn cw_cocoa_screen_top(): f64 {
+    let screen = cw_cocoa_first_screen()
+    let frame = cw_cocoa_rect(screen, "frame")
+    frame.origin.y + frame.size.height
+}
+
+priv unsafe fn cw_cocoa_reserve(loop_ptr: CPtr<CwCocoaLoop>, additional: usize): i32 {
+    if additional > COCOA_QUEUE_LIMIT - (*loop_ptr).count {
+        return cw_cocoa_error(loop_ptr, "AppKit event queue is full; event batch was not accepted")
+    }
+    if (*loop_ptr).read != 0 && (*loop_ptr).read + (*loop_ptr).count + additional > (*loop_ptr).capacity {
+        cw_memmove(
+            (*loop_ptr).events as CPtr<u8>,
+            ((*loop_ptr).events + (*loop_ptr).read) as CPtr<u8>,
+            (*loop_ptr).count * CwEvent.size(),
+        )
+        (*loop_ptr).read = 0
+    }
+    if (*loop_ptr).read + (*loop_ptr).count + additional <= (*loop_ptr).capacity {
+        return 1
+    }
+    let needed = (*loop_ptr).count + additional
+    let mut capacity = if (*loop_ptr).capacity != 0 { (*loop_ptr).capacity * 2 } else { 32 }
+    if capacity < needed {
+        capacity = needed
+    }
+    if capacity > COCOA_QUEUE_LIMIT {
+        capacity = COCOA_QUEUE_LIMIT
+    }
+    let fresh = cw_realloc((*loop_ptr).events as CPtr<u8>, capacity * CwEvent.size()) as CPtr<CwEvent>
+    if fresh.is_null() {
+        return cw_cocoa_error(loop_ptr, "Could not allocate AppKit event queue")
+    }
+    (*loop_ptr).events = fresh
+    (*loop_ptr).capacity = capacity
+    1
+}
+
+priv unsafe fn cw_cocoa_queue(host: CPtr<CwCocoaWindow>, event: CwEvent) {
+    if host.is_null() || (*host).live == 0 {
+        return
+    }
+    let loop_ptr = (*host).lp
+    if loop_ptr.is_null() || (*loop_ptr).closing != 0 {
+        return
+    }
+    let mut ev = event
+    ev.window = (*host).token
+    if cw_cocoa_reserve(loop_ptr, 1) != 0 {
+        let index = (*loop_ptr).read + (*loop_ptr).count
+        *((*loop_ptr).events + index) = ev
+        (*loop_ptr).count = (*loop_ptr).count + 1
+    }
+}
+
+priv unsafe fn cw_cocoa_dark_mode_impl(loop_ptr: CPtr<CwCocoaLoop>): i32 {
+    if loop_ptr.is_null() || (*loop_ptr).app.is_null() || cw_cocoa_main() == 0 {
+        return -1
+    }
+    let pool = cw_cocoa_pool()
+    let appearance = cw_cocoa_id((*loop_ptr).app, "effectiveAppearance")
+    let name = if !appearance.is_null() { cw_cocoa_id(appearance, "name") } else { CPtr.null() }
+    let mut result: i32 = -1
+    if !name.is_null() {
+        let send = (*cw_cocoa_rt()).send
+        let f = send as c fn(CPtr<CVoid>, CPtr<CVoid>): CPtr<CChar>
+        let text = f(name, cw_cocoa_sel("UTF8String"))
+        if !text.is_null() {
+            let dark = CString.from("Dark")
+            if !cw_strstr(text, dark.as_ptr()).is_null() {
+                result = 1
+            } else {
+                result = 0
+            }
+        }
+    }
+    cw_cocoa_void(pool, "drain")
+    result
+}

@@ -1,0 +1,959 @@
+//! Deterministic in-memory native transport for headless/dummy testing.
+//! No OS APIs or headers are used, so it behaves the same on every target.
+//! Pure Carrot port of `host_headless.h`.
+
+priv use native_common.{
+    CW_CAP_CLIPBOARD,
+    CW_CAP_CURSOR,
+    CW_CAP_DIALOGS,
+    CW_CAP_DRAG,
+    CW_CAP_DROP,
+    CW_CAP_HIDPI,
+    CW_CAP_HIT_REGIONS,
+    CW_CAP_IMAGE,
+    CW_CAP_KEYBOARD,
+    CW_CAP_LIFECYCLE,
+    CW_CAP_MANAGE,
+    CW_CAP_MESSAGE,
+    CW_CAP_POINTER,
+    CW_CAP_PREEDIT,
+    CW_CAP_SOFTWARE,
+    CW_CAP_TEXT,
+    CW_CAP_THEME,
+    CW_CAP_TRAY,
+    CW_DIALOG,
+    CW_DROP_BEGIN,
+    CW_DROP_END,
+    CW_DROP_FILE,
+    CW_GEOM_DECORATED,
+    CW_GEOM_FULLSCREEN,
+    CW_GEOM_MAXIMIZED,
+    CW_GEOM_MINIMIZED,
+    CW_GEOM_POSITION,
+    CW_GEOM_TOPMOST,
+    CW_HIT_CLIENT,
+    CW_IMAGE_RGBA,
+    CW_INITIAL_FULLSCREEN,
+    CW_SUBMITTED,
+    CW_THEME,
+    CwConfig,
+    CwDrag,
+    CwEvent,
+    CwHitMap,
+    CwImage,
+    CwMetrics,
+    CwTray,
+    cw_alloc,
+    cw_drag_end,
+    cw_drag_next,
+    cw_drag_over,
+    cw_fail_str,
+    cw_free_ptr,
+    cw_hits_role,
+    cw_hits_set,
+    cw_memcpy,
+    cw_memset,
+    cw_strlen,
+    cw_text_valid,
+    cw_zalloc,
+}
+
+const CWH_EVENT_CAPACITY: usize = 64
+const CWH_CLIPBOARD_MAX: usize = 1048576
+
+struct CwhWindow : C, Copy {
+    next: CPtr<CwhWindow>,
+    token: u64,
+    title: CPtr<CChar>,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    min_width: i32,
+    min_height: i32,
+    max_width: i32,
+    max_height: i32,
+    visible: i32,
+    resizable: i32,
+    decorated: i32,
+    maximized: i32,
+    minimized: i32,
+    fullscreen: i32,
+    topmost: i32,
+    parent: u64,
+    scale: f64,
+    hits: CwHitMap,
+    drag: CwDrag,
+    dark: i32,
+}
+
+struct CwhLoop : C, Copy {
+    windows: CPtr<CwhWindow>,
+    events: [CwEvent; 64],
+    event_head: usize,
+    event_count: usize,
+    clipboard: CPtr<CChar>,
+    clipboard_length: usize,
+    image: CPtr<u8>,
+    image_width: i32,
+    image_height: i32,
+    dark: i32,
+    message_title: CPtr<CChar>,
+    message_text: CPtr<CChar>,
+    message_style: i32,
+}
+
+priv unsafe fn cwh_copy_title(title: CPtr<CChar>): CPtr<CChar> {
+    let length = cw_strlen(title) + 1
+    let copy = cw_alloc(length) as CPtr<CChar>
+    if !copy.is_null() {
+        cw_memcpy(copy as CPtr<u8>, title as CPtr<u8>, length)
+    }
+    copy
+}
+
+priv unsafe fn cwh_live(lp: CPtr<CwhLoop>, owner: CPtr<CVoid>): CPtr<CwhWindow> {
+    if lp.is_null() || owner.is_null() {
+        return CPtr.null()
+    }
+    let mut w = (*lp).windows
+    while !w.is_null() {
+        if (w as CPtr<CVoid>) == owner {
+            return w
+        }
+        w = (*w).next
+    }
+    CPtr.null()
+}
+
+priv unsafe fn cwh_token(lp: CPtr<CwhLoop>, token: u64): CPtr<CwhWindow> {
+    if lp.is_null() || token == 0 {
+        return CPtr.null()
+    }
+    let mut w = (*lp).windows
+    while !w.is_null() {
+        if (*w).token == token {
+            return w
+        }
+        w = (*w).next
+    }
+    CPtr.null()
+}
+
+priv unsafe fn cwh_push_event(lp: CPtr<CwhLoop>, event: CPtr<CwEvent>): i32 {
+    if (*lp).event_count >= CWH_EVENT_CAPACITY {
+        let _ = cw_fail_str("Headless event queue is full")
+        return 0
+    }
+    let index = ((*lp).event_head + (*lp).event_count) % CWH_EVENT_CAPACITY
+    let slots = (&mut (*lp).events[0]) as CPtr<CwEvent>
+    *(slots + index) = *event
+    (*lp).event_count += 1
+    1
+}
+
+priv fn headless_capabilities(): u32 {
+    let mut caps: u32 = CW_CAP_LIFECYCLE | CW_CAP_SOFTWARE | CW_CAP_POINTER
+    caps = caps | CW_CAP_KEYBOARD | CW_CAP_TEXT | CW_CAP_PREEDIT | CW_CAP_HIDPI
+    caps = caps | CW_CAP_CLIPBOARD | CW_CAP_DIALOGS | CW_CAP_DROP | CW_CAP_CURSOR | CW_CAP_MANAGE
+    caps = caps | CW_CAP_TRAY | CW_CAP_IMAGE | CW_CAP_MESSAGE | CW_CAP_DRAG
+    caps | CW_CAP_THEME | CW_CAP_HIT_REGIONS
+}
+
+priv fn headless_open(): CPtr<CVoid> {
+    unsafe {
+        let lp = cw_zalloc(1, CwhLoop.size()) as CPtr<CwhLoop>
+        if lp.is_null() {
+            let _ = cw_fail_str("Cannot allocate headless event lp")
+            return CPtr.null()
+        }
+        lp as CPtr<CVoid>
+    }
+}
+
+priv fn headless_close(ctx: CPtr<CVoid>) {
+    unsafe {
+        let lp = ctx as CPtr<CwhLoop>
+        if lp.is_null() {
+            return
+        }
+        let mut w = (*lp).windows
+        while !w.is_null() {
+            let next = (*w).next
+            cw_free_ptr((*w).title as CPtr<u8>)
+            cw_free_ptr(w as CPtr<u8>)
+            w = next
+        }
+        cw_free_ptr((*lp).clipboard as CPtr<u8>)
+        cw_free_ptr((*lp).image)
+        cw_free_ptr((*lp).message_title as CPtr<u8>)
+        cw_free_ptr((*lp).message_text as CPtr<u8>)
+        cw_free_ptr(lp as CPtr<u8>)
+    }
+}
+
+priv fn headless_create(ctx: CPtr<CVoid>, config: CPtr<CwConfig>): CPtr<CVoid> {
+    unsafe {
+        let lp = ctx as CPtr<CwhLoop>
+        if lp.is_null() || config.is_null() || (*config).title.is_null() {
+            let _ = cw_fail_str("Invalid headless window configuration")
+            return CPtr.null()
+        }
+        if (*config).width <= 0 || (*config).height <= 0 || (*config).width > 32768 || (*config).height > 32768 {
+            let _ = cw_fail_str("Invalid headless window dimensions")
+            return CPtr.null()
+        }
+        let w = cw_zalloc(1, CwhWindow.size()) as CPtr<CwhWindow>
+        if w.is_null() {
+            let _ = cw_fail_str("Cannot allocate headless window")
+            return CPtr.null()
+        }
+        (*w).title = cwh_copy_title((*config).title)
+        if (*w).title.is_null() {
+            cw_free_ptr(w as CPtr<u8>)
+            let _ = cw_fail_str("Cannot allocate headless window title")
+            return CPtr.null()
+        }
+        (*w).token = (*config).token
+        (*w).x = (*config).x
+        (*w).y = (*config).y
+        (*w).width = (*config).width
+        (*w).height = (*config).height
+        (*w).min_width = (*config).min_width
+        (*w).min_height = (*config).min_height
+        (*w).max_width = (*config).max_width
+        (*w).max_height = (*config).max_height
+        (*w).visible = if ((*config).flags & 1) != 0 { 1 } else { 0 }
+        (*w).resizable = if ((*config).flags & 2) != 0 { 1 } else { 0 }
+        (*w).decorated = if ((*config).flags & 4) != 0 { 1 } else { 0 }
+        (*w).maximized = if ((*config).flags & 16) != 0 { 1 } else { 0 }
+        (*w).minimized = 0
+        (*w).fullscreen = if ((*config).flags & CW_INITIAL_FULLSCREEN) != 0 { 1 } else { 0 }
+        (*w).topmost = if ((*config).flags & 32) != 0 { 1 } else { 0 }
+        (*w).parent = 0
+        (*w).scale = 1.0
+        (*w).dark = (*lp).dark
+        (*w).next = (*lp).windows
+        (*lp).windows = w
+        w as CPtr<CVoid>
+    }
+}
+
+priv fn headless_destroy(ctx: CPtr<CVoid>, window: CPtr<CVoid>) {
+    unsafe {
+        let lp = ctx as CPtr<CwhLoop>
+        if lp.is_null() || window.is_null() {
+            return
+        }
+        let mut prev: CPtr<CwhWindow> = CPtr.null()
+        let mut w = (*lp).windows
+        while !w.is_null() && (w as CPtr<CVoid>) != window {
+            prev = w
+            w = (*w).next
+        }
+        if w.is_null() {
+            return
+        }
+        if prev.is_null() {
+            (*lp).windows = (*w).next
+        } else {
+            (*prev).next = (*w).next
+        }
+        cw_free_ptr((*w).title as CPtr<u8>)
+        cw_free_ptr(w as CPtr<u8>)
+    }
+}
+
+priv fn headless_metrics(ctx: CPtr<CVoid>, window: CPtr<CVoid>, out: CPtr<CwMetrics>): i32 {
+    unsafe {
+        let lp = ctx as CPtr<CwhLoop>
+        let w = cwh_live(lp, window)
+        if w.is_null() || out.is_null() {
+            return cw_fail_str("Invalid headless window metrics request")
+        }
+        (*out).width = (*w).width
+        (*out).height = (*w).height
+        (*out).x = (*w).x
+        (*out).y = (*w).y
+        (*out).scale = (*w).scale
+        (*out).visible = (*w).visible
+        (*out).maximized = (*w).maximized
+        1
+    }
+}
+
+priv fn headless_native(ctx: CPtr<CVoid>, window: CPtr<CVoid>, out: CPtr<u64>): i32 {
+    unsafe {
+        let _ = ctx
+        let _ = window
+        let _ = out
+        cw_fail_str("Headless window has no native GPU handle")
+    }
+}
+
+priv fn headless_title(ctx: CPtr<CVoid>, window: CPtr<CVoid>, title: CPtr<CChar>): i32 {
+    unsafe {
+        let w = cwh_live(ctx as CPtr<CwhLoop>, window)
+        if w.is_null() || title.is_null() {
+            return cw_fail_str("Invalid headless window title request")
+        }
+        let copy = cwh_copy_title(title)
+        if copy.is_null() {
+            return cw_fail_str("Cannot allocate headless window title")
+        }
+        cw_free_ptr((*w).title as CPtr<u8>)
+        (*w).title = copy
+        1
+    }
+}
+
+priv fn headless_size(ctx: CPtr<CVoid>, window: CPtr<CVoid>, width: i32, height: i32): i32 {
+    unsafe {
+        let w = cwh_live(ctx as CPtr<CwhLoop>, window)
+        if w.is_null() {
+            return cw_fail_str("Invalid headless window size request")
+        }
+        if width <= 0 || height <= 0 || width > 32768 || height > 32768 {
+            return cw_fail_str("Invalid headless window dimensions")
+        }
+        let mut width2 = width
+        let mut height2 = height
+        if (*w).min_width > 0 && width2 < (*w).min_width {
+            width2 = (*w).min_width
+        }
+        if (*w).min_height > 0 && height2 < (*w).min_height {
+            height2 = (*w).min_height
+        }
+        if (*w).max_width > 0 && width2 > (*w).max_width {
+            width2 = (*w).max_width
+        }
+        if (*w).max_height > 0 && height2 > (*w).max_height {
+            height2 = (*w).max_height
+        }
+        (*w).width = width2
+        (*w).height = height2
+        1
+    }
+}
+
+priv fn headless_visible(ctx: CPtr<CVoid>, window: CPtr<CVoid>, visible: i32): i32 {
+    unsafe {
+        let w = cwh_live(ctx as CPtr<CwhLoop>, window)
+        if w.is_null() {
+            return cw_fail_str("Invalid headless window visibility request")
+        }
+        (*w).visible = if visible != 0 { 1 } else { 0 }
+        1
+    }
+}
+
+priv fn headless_present(
+    ctx: CPtr<CVoid>,
+    window: CPtr<CVoid>,
+    width: i32,
+    height: i32,
+    rgba: CPtr<u8>,
+    length: usize,
+): i32 {
+    unsafe {
+        let w = cwh_live(ctx as CPtr<CwhLoop>, window)
+        if w.is_null() {
+            return cw_fail_str("Invalid headless frame submission")
+        }
+        if rgba.is_null()
+            || width != (*w).width
+            || height != (*w).height
+            || length != (width as usize) * (height as usize) * 4 {
+            return cw_fail_str("Headless software frame does not match the window extent")
+        }
+        CW_SUBMITTED
+    }
+}
+
+priv fn headless_poll(ctx: CPtr<CVoid>, out: CPtr<CwEvent>): i32 {
+    unsafe {
+        let lp = ctx as CPtr<CwhLoop>
+        if lp.is_null() || out.is_null() {
+            let _ = cw_fail_str("Invalid headless event poll")
+            return -1
+        }
+        let mut w = (*lp).windows
+        while !w.is_null() {
+            if cw_drag_next((&mut (*w).drag) as CPtr<CwDrag>, (*w).token, out) != 0 {
+                return 1
+            }
+            if (*w).dark != (*lp).dark {
+                (*w).dark = (*lp).dark
+                cw_memset(out as CPtr<u8>, 0, CwEvent.size())
+                (*out).window = (*w).token
+                (*out).kind = CW_THEME
+                (*out).a = (*w).dark
+                return 1
+            }
+            w = (*w).next
+        }
+        if (*lp).event_count == 0 {
+            return 0
+        }
+        let slots = (&mut (*lp).events[0]) as CPtr<CwEvent>
+        let head = (*lp).event_head
+        *out = *(slots + head)
+        cw_memset((slots + head) as CPtr<u8>, 0, CwEvent.size())
+        (*lp).event_head = ((*lp).event_head + 1) % CWH_EVENT_CAPACITY
+        (*lp).event_count -= 1
+        1
+    }
+}
+
+priv fn headless_clipboard_get(
+    ctx: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    out: CPtr<CChar>,
+    capacity: usize,
+    written: CPtr<usize>,
+): i32 {
+    unsafe {
+        let lp = ctx as CPtr<CwhLoop>
+        if lp.is_null() || out.is_null() || written.is_null() {
+            let _ = cw_fail_str("Invalid headless clipboard output")
+            return -1
+        }
+        *written = 0
+        if cwh_live(lp, owner).is_null() {
+            let _ = cw_fail_str("Invalid headless clipboard window")
+            return -1
+        }
+        if (*lp).clipboard.is_null() {
+            return 0
+        }
+        if (*lp).clipboard_length > CWH_CLIPBOARD_MAX {
+            let _ = cw_fail_str("Headless clipboard snapshot exceeds 1 MiB")
+            return -1
+        }
+        if (*lp).clipboard_length >= capacity {
+            let _ = cw_fail_str("Headless clipboard output capacity is too small")
+            return -1
+        }
+        if (*lp).clipboard_length > 0 {
+            cw_memcpy(out as CPtr<u8>, (*lp).clipboard as CPtr<u8>, (*lp).clipboard_length)
+        }
+        *(out as CPtr<u8> + (*lp).clipboard_length) = 0
+        *written = (*lp).clipboard_length
+        1
+    }
+}
+
+priv fn headless_clipboard_set(
+    ctx: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    text: CPtr<CChar>,
+    length: usize,
+): i32 {
+    unsafe {
+        let lp = ctx as CPtr<CwhLoop>
+        if lp.is_null() || cwh_live(lp, owner).is_null() {
+            let _ = cw_fail_str("Invalid headless clipboard window")
+            return 0
+        }
+        if length > CWH_CLIPBOARD_MAX
+            || (text.is_null() && length > 0)
+            || (length > 0 && cw_text_valid(text, length) == 0) {
+            let _ = cw_fail_str("Headless clipboard text is invalid or too large")
+            return 0
+        }
+        let size = if length > 0 { length } else { 1 }
+        let copy = cw_alloc(size) as CPtr<CChar>
+        if copy.is_null() {
+            let _ = cw_fail_str("Cannot allocate headless clipboard buffer")
+            return 0
+        }
+        if length > 0 {
+            cw_memcpy(copy as CPtr<u8>, text as CPtr<u8>, length)
+        }
+        cw_free_ptr((*lp).clipboard as CPtr<u8>)
+        (*lp).clipboard = copy
+        (*lp).clipboard_length = length
+        cw_free_ptr((*lp).image)
+        (*lp).image = CPtr.null()
+        1
+    }
+}
+
+priv fn headless_image_set(
+    ctx: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    width: i32,
+    height: i32,
+    rgba: CPtr<u8>,
+    rgba_length: usize,
+    png: CPtr<u8>,
+    png_length: usize,
+): i32 {
+    unsafe {
+        let _ = png
+        let _ = png_length
+        let lp = ctx as CPtr<CwhLoop>
+        if cwh_live(lp, owner).is_null() {
+            return cw_fail_str("Invalid headless clipboard window")
+        }
+        let copy = cw_alloc(rgba_length)
+        if copy.is_null() {
+            return cw_fail_str("Cannot allocate headless clipboard image")
+        }
+        cw_memcpy(copy, rgba, rgba_length)
+        cw_free_ptr((*lp).image)
+        cw_free_ptr((*lp).clipboard as CPtr<u8>)
+        (*lp).clipboard = CPtr.null()
+        (*lp).clipboard_length = 0
+        (*lp).image = copy
+        (*lp).image_width = width
+        (*lp).image_height = height
+        1
+    }
+}
+
+priv fn headless_image_get(ctx: CPtr<CVoid>, owner: CPtr<CVoid>, out: CPtr<CwImage>): i32 {
+    unsafe {
+        let lp = ctx as CPtr<CwhLoop>
+        if cwh_live(lp, owner).is_null() {
+            let _ = cw_fail_str("Invalid headless clipboard window")
+            return -1
+        }
+        if (*lp).image.is_null() {
+            return 0
+        }
+        let length = ((*lp).image_width as usize) * ((*lp).image_height as usize) * 4
+        let copy = cw_alloc(length)
+        if copy.is_null() {
+            let _ = cw_fail_str("Cannot allocate headless clipboard image")
+            return -1
+        }
+        cw_memcpy(copy, (*lp).image, length)
+        (*out).format = CW_IMAGE_RGBA
+        (*out).width = (*lp).image_width
+        (*out).height = (*lp).image_height
+        (*out).bytes = copy
+        (*out).length = length
+        1
+    }
+}
+
+// No screen to show it on: keep the request and answer at once.
+priv fn headless_message(
+    ctx: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    style: i32,
+    title: CPtr<CChar>,
+    text: CPtr<CChar>,
+): i32 {
+    unsafe {
+        let lp = ctx as CPtr<CwhLoop>
+        if cwh_live(lp, owner).is_null() {
+            return cw_fail_str("Invalid headless message box parent")
+        }
+        let name = cwh_copy_title(title)
+        let body = cwh_copy_title(text)
+        if name.is_null() || body.is_null() {
+            cw_free_ptr(name as CPtr<u8>)
+            cw_free_ptr(body as CPtr<u8>)
+            return cw_fail_str("Cannot allocate headless message box")
+        }
+        cw_free_ptr((*lp).message_title as CPtr<u8>)
+        cw_free_ptr((*lp).message_text as CPtr<u8>)
+        (*lp).message_title = name
+        (*lp).message_text = body
+        (*lp).message_style = style
+        1
+    }
+}
+
+priv fn headless_tray(ctx: CPtr<CVoid>, owner: CPtr<CVoid>, tray: CPtr<CwTray>, change: i32): i32 {
+    unsafe {
+        let _ = tray
+        let _ = change
+        if cwh_live(ctx as CPtr<CwhLoop>, owner).is_null() {
+            cw_fail_str("Invalid headless tray window")
+        } else {
+            1
+        }
+    }
+}
+
+priv fn headless_set_theme(lp: CPtr<CVoid>, dark: i32): i32 {
+    unsafe {
+        let l = lp as CPtr<CwhLoop>
+        if l.is_null() {
+            return 0
+        }
+        (*l).dark = dark
+        1
+    }
+}
+
+// Replays what a desktop sends during an external file drag.
+priv fn headless_drag(
+    ctx: CPtr<CVoid>,
+    window: CPtr<CVoid>,
+    action: i32,
+    x: f64,
+    y: f64,
+    paths: CPtr<CChar>,
+    length: usize,
+): i32 {
+    unsafe {
+        let lp = ctx as CPtr<CwhLoop>
+        let w = cwh_live(lp, window)
+        if w.is_null() {
+            return cw_fail_str("Invalid headless drag window")
+        }
+        if action == 0 {
+            if !(x >= -10000000.0 && x <= 10000000.0 && y >= -10000000.0 && y <= 10000000.0) {
+                return cw_fail_str("Invalid headless drag position")
+            }
+            cw_drag_over((&mut (*w).drag) as CPtr<CwDrag>, x, y)
+            return 1
+        }
+        if action == 1 {
+            cw_drag_end((&mut (*w).drag) as CPtr<CwDrag>)
+            return 1
+        }
+        if action != 2 || paths.is_null() || length == 0 || *(paths as CPtr<u8> + length - 1) != 0 {
+            return cw_fail_str("Invalid headless drop")
+        }
+        let mut events: usize = 2
+        let mut i: usize = 0
+        while i < length {
+            let size = cw_strlen(paths + i)
+            if size == 0 || size >= 1024 || cw_text_valid(paths + i, size) == 0 {
+                return cw_fail_str("Headless drop paths need 1 to 1023 bytes of UTF-8")
+            }
+            events += 1
+            i += size + 1
+        }
+        if events > CWH_EVENT_CAPACITY - (*lp).event_count {
+            return cw_fail_str("Headless event queue is full")
+        }
+        cw_drag_end((&mut (*w).drag) as CPtr<CwDrag>)
+        let mut event: CwEvent = cw_zero_event()
+        event.window = (*w).token
+        event.kind = CW_DROP_BEGIN
+        let _ = cwh_push_event(lp, &mut event as CPtr<CwEvent>)
+        let mut i: usize = 0
+        while i < length {
+            let size = cw_strlen(paths + i)
+            let mut event: CwEvent = cw_zero_event()
+            event.window = (*w).token
+            event.kind = CW_DROP_FILE
+            event.length = size
+            cw_memcpy((&mut event.text[0]) as CPtr<u8>, (paths + i) as CPtr<u8>, size)
+            let _ = cwh_push_event(lp, &mut event as CPtr<CwEvent>)
+            i += size + 1
+        }
+        let mut event: CwEvent = cw_zero_event()
+        event.window = (*w).token
+        event.kind = CW_DROP_END
+        cwh_push_event(lp, &mut event as CPtr<CwEvent>)
+    }
+}
+
+priv fn headless_push_event(ctx: CPtr<CVoid>, event: CPtr<CwEvent>): i32 {
+    unsafe {
+        let lp = ctx as CPtr<CwhLoop>
+        if lp.is_null() || event.is_null() {
+            return 0
+        }
+        cwh_push_event(lp, event)
+    }
+}
+
+priv fn headless_edit(
+    ctx: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    active: i32,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+): i32 {
+    unsafe {
+        let _ = ctx as usize
+        let _ = owner as usize
+        let _ = active
+        let _ = x
+        let _ = y
+        let _ = width
+        let _ = height
+        1
+    }
+}
+
+priv fn headless_dialog(
+    ctx: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    request: u32,
+    kind: i32,
+    filters: CPtr<CChar>,
+    filters_length: usize,
+    location: CPtr<CChar>,
+): i32 {
+    unsafe {
+        let _ = kind
+        let _ = filters
+        let _ = filters_length
+        let _ = location
+        let lp = ctx as CPtr<CwhLoop>
+        let w = cwh_live(lp, owner)
+        if w.is_null() {
+            return cw_fail_str("Invalid headless dialog request")
+        }
+        let mut event: CwEvent = cw_zero_event()
+        event.window = (*w).token
+        event.kind = CW_DIALOG
+        event.a = 0
+        event.b = 0
+        event.code = request
+        if cwh_push_event(lp, &mut event as CPtr<CwEvent>) == 0 {
+            return 0
+        }
+        1
+    }
+}
+
+priv fn headless_cursor(ctx: CPtr<CVoid>, owner: CPtr<CVoid>, icon: i32, visible: i32, grab: i32): i32 {
+    unsafe {
+        let _ = ctx as usize
+        let _ = owner as usize
+        let _ = icon
+        let _ = visible
+        let _ = grab
+        1
+    }
+}
+
+priv fn headless_manage(ctx: CPtr<CVoid>, owner: CPtr<CVoid>, action: i32, a: i32, b: i32): i32 {
+    unsafe {
+        let lp = ctx as CPtr<CwhLoop>
+        let w = cwh_live(lp, owner)
+        if w.is_null() {
+            return cw_fail_str("Invalid headless window management request")
+        }
+        match action {
+            1 => {
+                (*w).x = a
+                (*w).y = b
+            }
+            2 => {
+                if a != 0 && a != 1 {
+                    return cw_fail_str("Headless only implements borderless fullscreen")
+                }
+                (*w).fullscreen = if a != 0 { 1 } else { 0 }
+            }
+            3 => {
+                if a != 0 && a != 1 {
+                    return cw_fail_str("Invalid headless maximize request")
+                }
+                (*w).maximized = if a != 0 { 1 } else { 0 }
+            }
+            4 => {
+                if a != 0 && a != 1 {
+                    return cw_fail_str("Invalid headless topmost request")
+                }
+                (*w).topmost = if a != 0 { 1 } else { 0 }
+            }
+            5 => {}
+            6 => {
+                let parent = (a as u32 as u64) | ((b as u32 as u64) << 32)
+                if parent != 0 {
+                    let p = cwh_token(lp, parent)
+                    if p.is_null() || p == w {
+                        return cw_fail_str("Invalid or cyclic headless modal parent")
+                    }
+                    let mut ancestor = p
+                    while !ancestor.is_null() {
+                        if ancestor == w {
+                            return cw_fail_str("Cyclic headless modal parent")
+                        }
+                        if (*ancestor).parent == 0 {
+                            break
+                        }
+                        ancestor = cwh_token(lp, (*ancestor).parent)
+                    }
+                }
+                (*w).parent = parent
+            }
+            7 => {
+                if a != 0 || b != 0 {
+                    return cw_fail_str("Invalid headless minimize request")
+                }
+                (*w).minimized = 1
+            }
+            8 => {
+                if a < 0 || b < 0 || a > 32768 || b > 32768 {
+                    return cw_fail_str("Invalid headless minimum size request")
+                }
+                (*w).min_width = a
+                (*w).min_height = b
+            }
+            9 => {
+                if a < 0 || b < 0 || a > 32768 || b > 32768 {
+                    return cw_fail_str("Invalid headless maximum size request")
+                }
+                (*w).max_width = a
+                (*w).max_height = b
+            }
+            10 => {
+                if a != 0 || b != 0 {
+                    return cw_fail_str("Invalid headless restore request")
+                }
+                (*w).minimized = 0
+                (*w).maximized = 0
+            }
+            11 => {
+                if a != 0 && a != 1 {
+                    return cw_fail_str("Invalid headless decorations request")
+                }
+                (*w).decorated = if a != 0 { 1 } else { 0 }
+            }
+            _ => return cw_fail_str("Invalid headless window management request"),
+        }
+        1
+    }
+}
+
+priv fn headless_dark_mode(ctx: CPtr<CVoid>): i32 {
+    unsafe {
+        let lp = ctx as CPtr<CwhLoop>
+        if lp.is_null() {
+            return 0
+        }
+        (*lp).dark
+    }
+}
+
+priv fn headless_geometry(ctx: CPtr<CVoid>, owner: CPtr<CVoid>, out: CPtr<i32>): i32 {
+    unsafe {
+        let lp = ctx as CPtr<CwhLoop>
+        let w = cwh_live(lp, owner)
+        if w.is_null() || out.is_null() {
+            return cw_fail_str("Invalid headless geometry request")
+        }
+        let mut flags: i32 = CW_GEOM_POSITION
+        if (*w).minimized != 0 {
+            flags |= CW_GEOM_MINIMIZED
+        }
+        if (*w).maximized != 0 {
+            flags |= CW_GEOM_MAXIMIZED
+        }
+        if (*w).fullscreen != 0 {
+            flags |= CW_GEOM_FULLSCREEN
+        }
+        if (*w).topmost != 0 {
+            flags |= CW_GEOM_TOPMOST
+        }
+        if (*w).decorated != 0 {
+            flags |= CW_GEOM_DECORATED
+        }
+        *out = (*w).x
+        *(out + 1) = (*w).y
+        *(out + 2) = (*w).width
+        *(out + 3) = (*w).height
+        *(out + 4) = flags
+        1
+    }
+}
+
+priv fn headless_set_icon(ctx: CPtr<CVoid>, owner: CPtr<CVoid>, size: i32, rgba: CPtr<u8>, length: usize): i32 {
+    unsafe {
+        let w = cwh_live(ctx as CPtr<CwhLoop>, owner)
+        if w.is_null() {
+            return cw_fail_str("Invalid headless window")
+        }
+        if size < 1 || size > 512 || rgba.is_null() || length != (size as usize) * (size as usize) * 4 {
+            return cw_fail_str("A headless window icon must be square RGBA8, 1 to 512 pixels per side")
+        }
+        1
+    }
+}
+
+priv fn headless_set_hit_regions(
+    ctx: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    regions: CPtr<i32>,
+    count: usize,
+): i32 {
+    unsafe {
+        let w = cwh_live(ctx as CPtr<CwhLoop>, owner)
+        if w.is_null() {
+            return cw_fail_str("Invalid headless window")
+        }
+        cw_hits_set((&mut (*w).hits) as CPtr<CwHitMap>, regions, count)
+        1
+    }
+}
+
+priv fn headless_wait(ctx: CPtr<CVoid>, timeout_ms: i32): i32 {
+    unsafe {
+        let _ = ctx as usize
+        let _ = timeout_ms
+        0
+    }
+}
+
+priv fn headless_message_title(ctx: CPtr<CVoid>): CPtr<CChar> {
+    unsafe {
+        let lp = ctx as CPtr<CwhLoop>
+        if lp.is_null() {
+            CPtr.null()
+        } else {
+            (*lp).message_title
+        }
+    }
+}
+
+priv fn headless_message_text(ctx: CPtr<CVoid>): CPtr<CChar> {
+    unsafe {
+        let lp = ctx as CPtr<CwhLoop>
+        if lp.is_null() {
+            CPtr.null()
+        } else {
+            (*lp).message_text
+        }
+    }
+}
+
+priv fn headless_message_style(ctx: CPtr<CVoid>): i32 {
+    unsafe {
+        let lp = ctx as CPtr<CwhLoop>
+        if lp.is_null() {
+            -1
+        } else {
+            (*lp).message_style
+        }
+    }
+}
+
+priv fn headless_role(window: CPtr<CVoid>, x: f64, y: f64): i32 {
+    unsafe {
+        let w = window as CPtr<CwhWindow>
+        if w.is_null() {
+            return CW_HIT_CLIENT
+        }
+        cw_hits_role((&mut (*w).hits) as CPtr<CwHitMap>, x, y)
+    }
+}
+
+priv fn cw_zero_event(): CwEvent {
+    CwEvent {
+        window: 0,
+        kind: 0,
+        a: 0,
+        b: 0,
+        modifiers: 0,
+        code: 0,
+        scan: 0,
+        x: 0.0,
+        y: 0.0,
+        length: 0,
+        text: [0; 1024],
+    }
+}

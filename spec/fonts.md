@@ -194,11 +194,11 @@ paragraphs or dictionary hyphenation.
 Hinting verification: `tests/s3_fonts/vectors/src/hinting.ct` checks all three modes at 13/16/24/32px, immutable
 shaping/carets and fallback inheritance; the existing COLR conformance runs its exact pixels in every mode.
 `tests/s3_fonts/hinting_cached_immutable.ct` requires E0101 when attempting to consume a cache's shared font.
-`packages/fonts/benchmarks/hinting.c` is a reproducible native coverage probe, not a UI or GPU timing benchmark.
+The vector checks cover hinting modes, load flags, fallback inheritance and COLR pixels without a C probe.
 
 Collection/metadata verification: `tests/s3_fonts/vectors/src/collection.ct` compares two indexed TTC faces
 to the original single-face shapes/masks, file replacement, owned labels, primary/decoration metrics and
 indexed fallback inheritance. `packages/fonts/src/metadata_tests.ct` covers deterministic embedded metadata,
-metric compatibility and index validation before provider access. The native `packages/fonts/tests/collection.c`
-probe independently checks both engines, bounded name copies and direct provider metrics; Windows object
-checks do not imply Windows execution. The TTC generator uses only committed, hash-checked licensed subsets.
+metric compatibility and index validation before provider access. The Carrot collection and vector checks
+cover indexed face selection, bounded metadata, fallback inheritance and provider metrics. The TTC generator
+uses only committed, hash-checked licensed subsets.

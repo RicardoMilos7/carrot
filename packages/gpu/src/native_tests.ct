@@ -1,0 +1,742 @@
+//! Tests for the private GPU bridge, including the behaviors formerly checked
+//! by the standalone C fixture programs under packages/gpu/tests.
+
+priv use std.cstring.{CStr, CString}
+priv use std.env
+
+priv use ffi
+priv use shaders
+priv use wgpu_bindings as wb
+
+c {
+    priv fn calloc(count: usize, size: usize): CPtr<u8>
+    priv fn free(pointer: CPtr<u8>)
+}
+
+priv unsafe fn test_context(): CPtr<ffi.Context> {
+    let ctx = calloc(1, ffi.Context.size()) as CPtr<ffi.Context>
+    (*ctx).refs = 1
+    (*ctx).validation = calloc(1, 4096)
+    (*ctx).lost = calloc(1, 4096)
+    ctx
+}
+
+priv unsafe fn test_object(ctx: CPtr<ffi.Context>, kind: u32): CPtr<ffi.Object> {
+    let obj = calloc(1, ffi.Object.size()) as CPtr<ffi.Object>
+    (*obj).refs = 1
+    (*obj).kind = kind
+    (*obj).ctx = ctx
+    (*obj).sample_count = 1
+    obj
+}
+
+test "sampler descriptor maps options and rejects invalid values" {
+    unsafe {
+        let mut options: [u32; 8] = [0, 1, 2, 0, 1, 0, 1, 0]
+        let mut desc = ffi.sampler_descriptor_init()
+        let desc_ptr = (&mut desc) as CPtr<wb.WGPUSamplerDescriptor>
+        let opt_ptr = (&mut options[0]) as CPtr<u32>
+        assert(ffi.sampler_descriptor(opt_ptr, 8, 1.0, 4.0, desc_ptr) != 0)?
+        assert_eq(desc.addressModeU, wb.WGPUAddressMode_ClampToEdge)?
+        assert_eq(desc.addressModeV, wb.WGPUAddressMode_Repeat)?
+        assert_eq(desc.addressModeW, wb.WGPUAddressMode_MirrorRepeat)?
+        assert_eq(desc.minFilter, wb.WGPUFilterMode_Nearest)?
+        assert_eq(desc.magFilter, wb.WGPUFilterMode_Linear)?
+        assert_eq(desc.mipmapFilter, wb.WGPUMipmapFilterMode_Nearest)?
+        assert_eq(desc.compare, wb.WGPUCompareFunction_Undefined)?
+        assert_eq(desc.lodMinClamp, 1.0)?
+        assert_eq(desc.lodMaxClamp, 4.0)?
+        assert_eq(desc.maxAnisotropy, 1)?
+        assert(ffi.sampler_descriptor(opt_ptr, 6, 0.0, 1.0, desc_ptr) == 0)?
+        assert(ffi.sampler_descriptor(opt_ptr, 8, -1.0, 1.0, desc_ptr) == 0)?
+        assert(ffi.sampler_descriptor(opt_ptr, 8, 2.0, 1.0, desc_ptr) == 0)?
+        assert(ffi.sampler_descriptor(opt_ptr, 8, f32.NAN, 1.0, desc_ptr) == 0)?
+        assert(ffi.sampler_descriptor(opt_ptr, 8, 0.0, f32.INFINITY, desc_ptr) == 0)?
+        options[0] = 3
+        assert(ffi.sampler_descriptor(opt_ptr, 8, 0.0, 1.0, desc_ptr) == 0)?
+        options[0] = 2
+        options[3] = 2
+        assert(ffi.sampler_descriptor(opt_ptr, 8, 0.0, 1.0, desc_ptr) == 0)?
+        options[3] = 0
+        options[6] = 2
+        assert(ffi.sampler_descriptor(opt_ptr, 8, 0.0, 1.0, desc_ptr) == 0)?
+        options[3] = 1
+        options[5] = 1
+        assert(ffi.sampler_descriptor(opt_ptr, 8, 0.0, 1.0, desc_ptr) != 0)?
+        assert_eq(desc.mipmapFilter, wb.WGPUMipmapFilterMode_Linear)?
+        assert_eq(desc.maxAnisotropy, 2)?
+        options[7] = wb.WGPUCompareFunction_Less as u32
+        assert(ffi.sampler_descriptor(opt_ptr, 8, 0.0, 1.0, desc_ptr) != 0)?
+        assert_eq(desc.compare, wb.WGPUCompareFunction_Less)?
+        options[7] = (wb.WGPUCompareFunction_Always + 1) as u32
+        assert(ffi.sampler_descriptor(opt_ptr, 8, 0.0, 1.0, desc_ptr) == 0)?
+        options[7] = wb.WGPUCompareFunction_Undefined as u32
+        options[6] = 17
+        assert(ffi.sampler_descriptor(opt_ptr, 8, 0.0, 1.0, desc_ptr) == 0)?
+    }
+}
+
+static mut BC1_ENABLED: u32 = 0
+static mut BC1_CREATES: u32 = 0
+static mut BC1_WRITES: u32 = 0
+static mut BC1_TEXTURE_RELEASES: u32 = 0
+static mut BC1_VIEW_RELEASES: u32 = 0
+static mut BC1_BAD: u32 = 0
+static mut BC1_TEXTURE_TOKEN: usize = 0
+static mut BC1_VIEW_TOKEN: usize = 0
+static mut BC1_DESC: usize = 0
+static mut BC1_DST: usize = 0
+static mut BC1_LAYOUT: usize = 0
+static mut BC1_SIZE: usize = 0
+static mut BC1_BYTES_WRITTEN: usize = 0
+
+priv c fn bc1_has_feature(_device: CPtr<wb.WGPUDeviceImpl>, feature: wb.WGPUFeatureName): wb.WGPUBool {
+    unsafe {
+        let _self_bc1_has_feature: wb.WGPUProcDeviceHasFeature = bc1_has_feature
+        let _ = _self_bc1_has_feature
+        if feature != wb.WGPUFeatureName_TextureCompressionBC {
+            BC1_BAD = 1
+        }
+        BC1_ENABLED
+    }
+}
+
+priv c fn bc1_new_texture(
+    _device: CPtr<wb.WGPUDeviceImpl>,
+    value: CPtr<wb.WGPUTextureDescriptor>,
+): CPtr<wb.WGPUTextureImpl> {
+    unsafe {
+        let _self_bc1_new_texture: wb.WGPUProcDeviceCreateTexture = bc1_new_texture
+        let _ = _self_bc1_new_texture
+        BC1_CREATES += 1
+        let target = BC1_DESC as CPtr<wb.WGPUTextureDescriptor>
+        *target = *value
+        BC1_TEXTURE_TOKEN as CPtr<wb.WGPUTextureImpl>
+    }
+}
+
+priv c fn bc1_new_view(
+    texture: CPtr<wb.WGPUTextureImpl>,
+    descriptor: CPtr<wb.WGPUTextureViewDescriptor>,
+): CPtr<wb.WGPUTextureViewImpl> {
+    unsafe {
+        let _self_bc1_new_view: wb.WGPUProcTextureCreateView = bc1_new_view
+        let _ = _self_bc1_new_view
+        if (texture as usize) != BC1_TEXTURE_TOKEN || !descriptor.is_null() {
+            BC1_BAD = 1
+        }
+        BC1_VIEW_TOKEN as CPtr<wb.WGPUTextureViewImpl>
+    }
+}
+
+priv c fn bc1_release_texture(texture: CPtr<wb.WGPUTextureImpl>) {
+    unsafe {
+        let _self_bc1_release_texture: wb.WGPUProcTextureRelease = bc1_release_texture
+        let _ = _self_bc1_release_texture
+        if (texture as usize) != BC1_TEXTURE_TOKEN {
+            BC1_BAD = 1
+        }
+        BC1_TEXTURE_RELEASES += 1
+    }
+}
+
+priv c fn bc1_release_view(view: CPtr<wb.WGPUTextureViewImpl>) {
+    unsafe {
+        let _self_bc1_release_view: wb.WGPUProcTextureViewRelease = bc1_release_view
+        let _ = _self_bc1_release_view
+        if (view as usize) != BC1_VIEW_TOKEN {
+            BC1_BAD = 1
+        }
+        BC1_VIEW_RELEASES += 1
+    }
+}
+
+priv c fn bc1_write_blocks(
+    _queue: CPtr<wb.WGPUQueueImpl>,
+    to: CPtr<wb.WGPUTexelCopyTextureInfo>,
+    bytes: CPtr<CVoid>,
+    count: u64,
+    from: CPtr<wb.WGPUTexelCopyBufferLayout>,
+    extent_value: CPtr<wb.WGPUExtent3D>,
+) {
+    unsafe {
+        let _self_bc1_write_blocks: wb.WGPUProcQueueWriteTexture = bc1_write_blocks
+        let _ = _self_bc1_write_blocks
+        BC1_WRITES += 1
+        if ((*to).texture as usize) != BC1_TEXTURE_TOKEN || bytes.is_null() {
+            BC1_BAD = 1
+        }
+        let dst = BC1_DST as CPtr<wb.WGPUTexelCopyTextureInfo>
+        *dst = *to
+        let layout = BC1_LAYOUT as CPtr<wb.WGPUTexelCopyBufferLayout>
+        *layout = *from
+        let size = BC1_SIZE as CPtr<wb.WGPUExtent3D>
+        *size = *extent_value
+        BC1_BYTES_WRITTEN = count as usize
+    }
+}
+
+test "BC1 mip creation validates features, extents and packed block uploads" {
+    unsafe {
+        let token_texture = calloc(1, 1)
+        let token_view = calloc(1, 1)
+        let desc_capture = calloc(1, wb.WGPUTextureDescriptor.size()) as CPtr<wb.WGPUTextureDescriptor>
+        let dst_capture = calloc(1, wb.WGPUTexelCopyTextureInfo.size()) as CPtr<wb.WGPUTexelCopyTextureInfo>
+        let layout_capture = calloc(1, wb.WGPUTexelCopyBufferLayout.size()) as CPtr<wb.WGPUTexelCopyBufferLayout>
+        let size_capture = calloc(1, wb.WGPUExtent3D.size()) as CPtr<wb.WGPUExtent3D>
+        BC1_ENABLED = 0
+        BC1_CREATES = 0
+        BC1_WRITES = 0
+        BC1_TEXTURE_RELEASES = 0
+        BC1_VIEW_RELEASES = 0
+        BC1_BAD = 0
+        BC1_TEXTURE_TOKEN = token_texture as usize
+        BC1_VIEW_TOKEN = token_view as usize
+        BC1_DESC = desc_capture as usize
+        BC1_DST = dst_capture as usize
+        BC1_LAYOUT = layout_capture as usize
+        BC1_SIZE = size_capture as usize
+        BC1_BYTES_WRITTEN = 0
+
+        let p = ffi.procs_ptr()
+        let old_has = (*p).DeviceHasFeature
+        let old_new_texture = (*p).DeviceCreateTexture
+        let old_new_view = (*p).TextureCreateView
+        let old_release_texture = (*p).TextureRelease
+        let old_release_view = (*p).TextureViewRelease
+        let old_write = (*p).QueueWriteTexture
+        (*p).DeviceHasFeature = bc1_has_feature
+        (*p).DeviceCreateTexture = bc1_new_texture
+        (*p).TextureCreateView = bc1_new_view
+        (*p).TextureRelease = bc1_release_texture
+        (*p).TextureViewRelease = bc1_release_view
+        (*p).QueueWriteTexture = bc1_write_blocks
+
+        let ctx = test_context()
+        (*ctx).limits.maxTextureDimension2D = 16
+        let device = test_object(ctx, ffi.KIND_DEVICE)
+
+        assert(ffi.cgp_bc1_mips(device as CPtr<CVoid>, 12, 8, 4).is_null())?
+        assert(BC1_CREATES == 0)?
+        assert(CStr.to_string(ffi.cgp_error()).contains("texture_compression_bc"))?
+        BC1_ENABLED = 1
+        assert(ffi.cgp_bc1_mips(device as CPtr<CVoid>, 7, 5, 3).is_null())?
+        assert(ffi.cgp_bc1_mips(device as CPtr<CVoid>, 12, 0, 4).is_null())?
+        assert(ffi.cgp_bc1_mips(device as CPtr<CVoid>, 20, 8, 4).is_null())?
+        assert(ffi.cgp_bc1_mips(device as CPtr<CVoid>, 12, 8, 5).is_null())?
+        assert(ffi.cgp_bc1_mips(device as CPtr<CVoid>, 12, 8, 0).is_null())?
+        assert(BC1_CREATES == 0)?
+
+        let texture_raw = ffi.cgp_bc1_mips(device as CPtr<CVoid>, 12, 8, 4)
+        assert(!texture_raw.is_null())?
+        assert(BC1_CREATES == 1)?
+        assert_eq((*desc_capture).format, wb.WGPUTextureFormat_BC1RGBAUnorm)?
+        assert_eq((*desc_capture).dimension, wb.WGPUTextureDimension_2D)?
+        assert_eq(
+            (*desc_capture).usage,
+            (wb.WGPUTextureUsage_TextureBinding | wb.WGPUTextureUsage_CopyDst) as wb.WGPUTextureUsage,
+        )?
+        assert_eq((*desc_capture).size.width, 12)?
+        assert_eq((*desc_capture).size.height, 8)?
+        assert_eq((*desc_capture).size.depthOrArrayLayers, 1)?
+        assert_eq((*desc_capture).mipLevelCount, 4)?
+        assert_eq((*desc_capture).sampleCount, 1)?
+        let texture = texture_raw as CPtr<ffi.Object>
+        assert_eq((*texture).width, 12)?
+        assert_eq((*texture).height, 8)?
+        assert_eq((*texture).flags, ffi.ALPHA_STRAIGHT)?
+
+        let blocks: [u8; 48] = [0; 48]
+        let block_ptr = (&blocks[0]) as CPtr<u8>
+        assert(ffi.cgp_upload_bc1_mip(device as CPtr<CVoid>, texture_raw, 4, block_ptr, 8) == 0)?
+        assert(ffi.cgp_upload_bc1_mip(device as CPtr<CVoid>, texture_raw, 1, block_ptr, 15) == 0)?
+        assert(ffi.cgp_upload_bc1_mip(device as CPtr<CVoid>, texture_raw, 1, block_ptr, 17) == 0)?
+        assert(BC1_WRITES == 0)?
+        let other_ctx = test_context()
+        let other_device = test_object(other_ctx, ffi.KIND_DEVICE)
+        assert(ffi.cgp_upload_bc1_mip(other_device as CPtr<CVoid>, texture_raw, 1, block_ptr, 16) == 0)?
+        assert(BC1_WRITES == 0)?
+
+        let expected: [[u32; 4]; 4] = [[12, 8, 24, 2], [8, 4, 16, 1], [4, 4, 8, 1], [4, 4, 8, 1]]
+        for i in 0..4 {
+            let level = expected[i as usize]
+            let count = level[2] as usize * level[3] as usize
+            assert(ffi.cgp_upload_bc1_mip(device as CPtr<CVoid>, texture_raw, i as u32, block_ptr, count) != 0)?
+            assert(BC1_WRITES == i as u32 + 1)?
+            assert_eq((*dst_capture).mipLevel, i as u32)?
+            assert(BC1_BYTES_WRITTEN == count)?
+            assert_eq((*dst_capture).aspect, wb.WGPUTextureAspect_All)?
+            assert_eq((*dst_capture).origin.x, 0)?
+            assert_eq((*dst_capture).origin.y, 0)?
+            assert_eq((*dst_capture).origin.z, 0)?
+            assert_eq((*layout_capture).offset, 0)?
+            assert_eq((*size_capture).width, level[0])?
+            assert_eq((*size_capture).height, level[1])?
+            assert_eq((*size_capture).depthOrArrayLayers, 1)?
+            assert_eq((*layout_capture).bytesPerRow, level[2])?
+            assert_eq((*layout_capture).rowsPerImage, level[3])?
+        }
+        ffi.cgp_release(texture_raw)
+        assert(BC1_TEXTURE_RELEASES == 1)?
+        assert(BC1_VIEW_RELEASES == 1)?
+        assert_eq((*ctx).refs, 1)?
+        assert(BC1_BAD == 0)?
+
+        (*p).DeviceHasFeature = old_has
+        (*p).DeviceCreateTexture = old_new_texture
+        (*p).TextureCreateView = old_new_view
+        (*p).TextureRelease = old_release_texture
+        (*p).TextureViewRelease = old_release_view
+        (*p).QueueWriteTexture = old_write
+        free(token_texture)
+        free(token_view)
+        free(desc_capture as CPtr<u8>)
+        free(dst_capture as CPtr<u8>)
+        free(layout_capture as CPtr<u8>)
+        free(size_capture as CPtr<u8>)
+    }
+}
+
+static mut SS_QUERIES: u32 = 0
+static mut SS_RELEASED: u32 = 0
+static mut SS_CONFIGURED: u32 = 0
+static mut SS_SUSPENDED: u32 = 0
+static mut SS_ACQUISITIONS: u32 = 0
+static mut SS_SUPPORTS_MAILBOX: u32 = 1
+static mut SS_CAPTURE: usize = 0
+static mut SS_LAST_LATENCY: u32 = 0
+static mut SS_BAD: u32 = 0
+
+priv c fn fake_surface_caps(
+    _surface: CPtr<wb.WGPUSurfaceImpl>,
+    _adapter: CPtr<wb.WGPUAdapterImpl>,
+    out: CPtr<wb.WGPUSurfaceCapabilities>,
+): wb.WGPUStatus {
+    unsafe {
+        let _self_fake_surface_caps: wb.WGPUProcSurfaceGetCapabilities = fake_surface_caps
+        let _ = _self_fake_surface_caps
+        SS_QUERIES += 1
+        let formats = calloc(3, 4) as CPtr<i32>
+        let modes = calloc(3, 4) as CPtr<i32>
+        let alpha = calloc(2, 4) as CPtr<i32>
+        *(formats + 0) = wb.WGPUTextureFormat_RGBA16Float
+        *(formats + 1) = wb.WGPUTextureFormat_RGBA8UnormSrgb
+        *(formats + 2) = wb.WGPUTextureFormat_BGRA8Unorm
+        *(modes + 0) = wb.WGPUPresentMode_Immediate
+        *(modes + 1) = wb.WGPUPresentMode_Fifo
+        *(modes + 2) = wb.WGPUPresentMode_Mailbox
+        *(alpha + 0) = wb.WGPUCompositeAlphaMode_Premultiplied
+        *(alpha + 1) = wb.WGPUCompositeAlphaMode_Opaque
+        (*out).usages = wb.WGPUTextureUsage_RenderAttachment
+        (*out).formats = formats
+        (*out).formatCount = 3
+        (*out).presentModes = modes
+        (*out).presentModeCount = if SS_SUPPORTS_MAILBOX != 0 { 3 } else { 2 }
+        (*out).alphaModes = alpha
+        (*out).alphaModeCount = 2
+        wb.WGPUStatus_Success
+    }
+}
+
+priv c fn fake_free_caps(caps: wb.WGPUSurfaceCapabilities) {
+    unsafe {
+        let _self_fake_free_caps: wb.WGPUProcSurfaceCapabilitiesFreeMembers = fake_free_caps
+        let _ = _self_fake_free_caps
+        SS_RELEASED += 1
+        free(caps.formats as CPtr<u8>)
+        free(caps.presentModes as CPtr<u8>)
+        free(caps.alphaModes as CPtr<u8>)
+    }
+}
+
+priv c fn fake_configure(
+    _surface: CPtr<wb.WGPUSurfaceImpl>,
+    value: CPtr<wb.WGPUSurfaceConfiguration>,
+) {
+    unsafe {
+        let _self_fake_configure: wb.WGPUProcSurfaceConfigure = fake_configure
+        let _ = _self_fake_configure
+        SS_CONFIGURED += 1
+        let target = SS_CAPTURE as CPtr<wb.WGPUSurfaceConfiguration>
+        *target = *value
+        SS_LAST_LATENCY = 0
+        if !(*value).nextInChain.is_null() {
+            let extra = (*value).nextInChain as CPtr<wb.WGPUSurfaceConfigurationExtras>
+            if (*extra).chain.sType != wb.WGPUSType_SurfaceConfigurationExtras {
+                SS_BAD = 1
+            }
+            SS_LAST_LATENCY = (*extra).desiredMaximumFrameLatency
+        }
+        (*target).nextInChain = CPtr.null()
+    }
+}
+
+priv c fn fake_unconfigure(_surface: CPtr<wb.WGPUSurfaceImpl>) {
+    unsafe {
+        let _self_fake_unconfigure: wb.WGPUProcSurfaceUnconfigure = fake_unconfigure
+        let _ = _self_fake_unconfigure
+        SS_SUSPENDED += 1
+    }
+}
+
+priv c fn fake_get_current_texture(
+    _surface: CPtr<wb.WGPUSurfaceImpl>,
+    result: CPtr<wb.WGPUSurfaceTexture>,
+) {
+    unsafe {
+        let _self_fake_get_current_texture: wb.WGPUProcSurfaceGetCurrentTexture = fake_get_current_texture
+        let _ = _self_fake_get_current_texture
+        SS_ACQUISITIONS += 1
+        (*result).texture = CPtr.null()
+        (*result).status = if SS_ACQUISITIONS == 1 {
+            wb.WGPUSurfaceGetCurrentTextureStatus_Outdated
+        } else {
+            wb.WGPUSurfaceGetCurrentTextureStatus_Timeout
+        }
+    }
+}
+
+test "surface settings copy capabilities and retain explicit policies through recovery" {
+    unsafe {
+        SS_QUERIES = 0
+        SS_RELEASED = 0
+        SS_CONFIGURED = 0
+        SS_SUSPENDED = 0
+        SS_ACQUISITIONS = 0
+        SS_SUPPORTS_MAILBOX = 1
+        SS_LAST_LATENCY = 0
+        SS_BAD = 0
+        let capture = calloc(1, wb.WGPUSurfaceConfiguration.size()) as CPtr<wb.WGPUSurfaceConfiguration>
+        SS_CAPTURE = capture as usize
+        let pipeline_token = calloc(1, 1)
+        let group_token = calloc(1, 1)
+
+        let p = ffi.procs_ptr()
+        let old_caps = (*p).SurfaceGetCapabilities
+        let old_free = (*p).SurfaceCapabilitiesFreeMembers
+        let old_configure = (*p).SurfaceConfigure
+        let old_unconfigure = (*p).SurfaceUnconfigure
+        let old_acquire = (*p).SurfaceGetCurrentTexture
+        (*p).SurfaceGetCapabilities = fake_surface_caps
+        (*p).SurfaceCapabilitiesFreeMembers = fake_free_caps
+        (*p).SurfaceConfigure = fake_configure
+        (*p).SurfaceUnconfigure = fake_unconfigure
+        (*p).SurfaceGetCurrentTexture = fake_get_current_texture
+
+        let ctx = test_context()
+        (*ctx).limits.maxTextureDimension2D = 500
+        let state = calloc(1, ffi.SurfaceState.size()) as CPtr<ffi.SurfaceState>
+        let surface = test_object(ctx, ffi.KIND_SURFACE)
+        (*surface).surface_state = state
+        (*surface).format = wb.WGPUTextureFormat_BGRA8Unorm
+        (*surface).blit = pipeline_token as CPtr<wb.WGPURenderPipelineImpl>
+        let device = test_object(ctx, ffi.KIND_DEVICE)
+        let image = test_object(ctx, ffi.KIND_TEXTURE)
+        (*image).format = wb.WGPUTextureFormat_RGBA8Unorm
+        (*image).width = 100
+        (*image).height = 94
+        (*image).flags = ffi.ALPHA_PREMULTIPLIED
+        (*image).usage = (wb.WGPUTextureUsage_RenderAttachment | wb.WGPUTextureUsage_TextureBinding) as u64
+
+        let mut caps: [u32; 4] = [0; 4]
+        let mut selected: [u32; 6] = [0; 6]
+        assert(ffi.cgp_surface_caps(surface as CPtr<CVoid>, (&mut caps[0]) as CPtr<u32>, 4) != 0)?
+        assert(SS_QUERIES == 1)?
+        assert(SS_RELEASED == 1)?
+        assert(caps[0] == ((1 as u32) << 1) | ((1 as u32) << 4))?
+        assert(
+            caps[1] ==
+                ((1 as u32) << wb.WGPUPresentMode_Fifo as u32) |
+                    ((1 as u32) << wb.WGPUPresentMode_Immediate as u32) |
+                    ((1 as u32) << wb.WGPUPresentMode_Mailbox as u32),
+        )?
+        assert(
+            caps[2] ==
+                ((1 as u32) << wb.WGPUCompositeAlphaMode_Opaque as u32) |
+                    ((1 as u32) << wb.WGPUCompositeAlphaMode_Premultiplied as u32),
+        )?
+        assert(caps[3] != 0)?
+        assert(ffi.cgp_surface_settings(surface as CPtr<CVoid>, (&mut selected[0]) as CPtr<u32>, 6) == 2)?
+
+        assert(ffi.configure(surface, 120, 80))?
+        assert_eq((*capture).format, wb.WGPUTextureFormat_BGRA8Unorm)?
+        assert_eq((*capture).presentMode, wb.WGPUPresentMode_Fifo)?
+        assert_eq((*capture).alphaMode, wb.WGPUCompositeAlphaMode_Opaque)?
+        assert(SS_LAST_LATENCY == 0)?
+
+        (*state).requested = ffi.SurfaceOptions {
+            format: 1,
+            present: wb.WGPUPresentMode_Mailbox as u32,
+            alpha: wb.WGPUCompositeAlphaMode_Premultiplied as u32,
+            latency: 3,
+        }
+        assert(ffi.configure(surface, 0, 0))?
+        assert(SS_SUSPENDED == 1)?
+        assert(SS_CONFIGURED == 1)?
+        assert(ffi.configure(surface, 0, 0))?
+        assert(SS_SUSPENDED == 1)?
+        assert(ffi.cgp_surface_settings(surface as CPtr<CVoid>, (&mut selected[0]) as CPtr<u32>, 6) == 2)?
+        assert(ffi.cgp_surface_caps(surface as CPtr<CVoid>, (&mut caps[0]) as CPtr<u32>, 4) != 0)?
+
+        assert(ffi.configure(surface, 100, 94))?
+        assert_eq((*capture).presentMode, wb.WGPUPresentMode_Mailbox)?
+        assert_eq((*capture).alphaMode, wb.WGPUCompositeAlphaMode_Premultiplied)?
+        assert_eq((*capture).width, 100)?
+        assert_eq((*capture).height, 94)?
+        assert(SS_LAST_LATENCY == 3)?
+        assert(ffi.cgp_surface_settings(surface as CPtr<CVoid>, (&mut selected[0]) as CPtr<u32>, 6) == 1)?
+        assert_eq(selected[0], 100)?
+        assert_eq(selected[1], 94)?
+        assert_eq(selected[2], 1)?
+        assert_eq(selected[3], wb.WGPUPresentMode_Mailbox as u32)?
+        assert_eq(selected[4], wb.WGPUCompositeAlphaMode_Premultiplied as u32)?
+        assert_eq(selected[5], 3)?
+
+        (*surface).source = group_token as CPtr<wb.WGPUBindGroupImpl>
+        (*surface).source_id = 0
+        assert(
+            ffi.cgp_present(surface as CPtr<CVoid>, device as CPtr<CVoid>, image as CPtr<CVoid>) ==
+                ffi.CGP_FRAME_TIMED_OUT,
+        )?
+        assert(SS_ACQUISITIONS == 2)?
+        assert(SS_CONFIGURED == 3)?
+        assert_eq((*capture).presentMode, wb.WGPUPresentMode_Mailbox)?
+        assert(SS_LAST_LATENCY == 3)?
+
+        SS_SUPPORTS_MAILBOX = 0
+        assert(!ffi.configure(surface, 90, 90))?
+        assert(SS_CONFIGURED == 3)?
+        assert_eq((*surface).width, 100)?
+        assert(CStr.to_string(ffi.cgp_error()).contains("present mode"))?
+        (*state).requested.present = wb.WGPUPresentMode_Fifo as u32
+        (*state).requested.format = 2
+        assert(!ffi.configure(surface, 90, 90))?
+        assert(SS_CONFIGURED == 3)?
+        assert(CStr.to_string(ffi.cgp_error()).contains("format"))?
+        (*state).requested.format = 1
+        (*state).requested.alpha = wb.WGPUCompositeAlphaMode_Unpremultiplied as u32
+        assert(!ffi.configure(surface, 90, 90))?
+        assert(SS_CONFIGURED == 3)?
+        assert(CStr.to_string(ffi.cgp_error()).contains("alpha mode"))?
+        assert(SS_QUERIES == SS_RELEASED)?
+        assert(SS_BAD == 0)?
+
+        (*p).SurfaceGetCapabilities = old_caps
+        (*p).SurfaceCapabilitiesFreeMembers = old_free
+        (*p).SurfaceConfigure = old_configure
+        (*p).SurfaceUnconfigure = old_unconfigure
+        (*p).SurfaceGetCurrentTexture = old_acquire
+        free(capture as CPtr<u8>)
+        free(pipeline_token)
+        free(group_token)
+    }
+}
+
+static mut PRES_NEXT_STATUS: i32 = 0
+static mut PRES_ACQUISITIONS: u32 = 0
+
+priv c fn inject_frame_status(
+    _surface: CPtr<wb.WGPUSurfaceImpl>,
+    frame: CPtr<wb.WGPUSurfaceTexture>,
+) {
+    unsafe {
+        let _self_inject_frame_status: wb.WGPUProcSurfaceGetCurrentTexture = inject_frame_status
+        let _ = _self_inject_frame_status
+        (*frame).status = PRES_NEXT_STATUS
+        (*frame).texture = CPtr.null()
+        PRES_ACQUISITIONS += 1
+    }
+}
+
+priv unsafe fn wait_job(job: CPtr<CVoid>): bool {
+    if job.is_null() {
+        return false
+    }
+    loop {
+        let status = ffi.cgp_check_job(job)
+        if status > 0 {
+            return true
+        }
+        if status < 0 {
+            return false
+        }
+        ffi.cgp_drive(job)
+    }
+}
+
+priv unsafe fn take_job(job: CPtr<CVoid>): CPtr<ffi.Object> {
+    if !wait_job(job) {
+        return CPtr.null()
+    }
+    let result = ffi.cgp_take(job) as CPtr<ffi.Object>
+    ffi.cgp_close_job(job)
+    result
+}
+
+priv unsafe fn check_skipped_frames(
+    device: CPtr<ffi.Object>,
+    image: CPtr<ffi.Object>,
+    out: CPtr<ffi.Object>,
+): Result<()> {
+    let p = ffi.procs_ptr()
+    let before = (*p).SurfaceGetCurrentTexture
+    (*p).SurfaceGetCurrentTexture = inject_frame_status
+    PRES_ACQUISITIONS = 0
+    let width = (*out).width
+    (*out).width = 0
+    assert(ffi.cgp_present(out as CPtr<CVoid>, device as CPtr<CVoid>, image as CPtr<CVoid>) == ffi.CGP_FRAME_SUSPENDED)?
+    (*out).width = width
+    assert(PRES_ACQUISITIONS == 0)?
+    PRES_NEXT_STATUS = wb.WGPUSurfaceGetCurrentTextureStatus_Occluded
+    assert(ffi.cgp_present(out as CPtr<CVoid>, device as CPtr<CVoid>, image as CPtr<CVoid>) == ffi.CGP_FRAME_OCCLUDED)?
+    PRES_NEXT_STATUS = wb.WGPUSurfaceGetCurrentTextureStatus_Timeout
+    assert(ffi.cgp_present(out as CPtr<CVoid>, device as CPtr<CVoid>, image as CPtr<CVoid>) == ffi.CGP_FRAME_TIMED_OUT)?
+    PRES_NEXT_STATUS = wb.WGPUSurfaceGetCurrentTextureStatus_Error
+    assert(ffi.cgp_present(out as CPtr<CVoid>, device as CPtr<CVoid>, image as CPtr<CVoid>) == 0)?
+    assert(CStr.to_string(ffi.cgp_error()).contains("surface frame unavailable"))?
+    assert(PRES_ACQUISITIONS == 3)?
+    (*p).SurfaceGetCurrentTexture = before
+    Result.Ok(())
+}
+
+priv unsafe fn check_blit(
+    device: CPtr<ffi.Object>,
+    format: i32,
+    alpha: i32,
+    rgba: u32,
+): Result<()> {
+    let ctx = (*device).ctx
+    let target_usage = (wb.WGPUTextureUsage_RenderAttachment | wb.WGPUTextureUsage_TextureBinding) as u32
+    let image_raw = ffi.cgp_texture_config(device as CPtr<CVoid>, 3, 2, 0, target_usage, ffi.ALPHA_PREMULTIPLIED)
+    let atlas_raw = ffi.cgp_texture_config(
+        device as CPtr<CVoid>,
+        1,
+        1,
+        0,
+        wb.WGPUTextureUsage_TextureBinding as u32,
+        ffi.ALPHA_STRAIGHT,
+    )
+    let image = image_raw as CPtr<ffi.Object>
+    let atlas = atlas_raw as CPtr<ffi.Object>
+    assert(!image.is_null() && !atlas.is_null())?
+    assert(ffi.cgp_draw(device as CPtr<CVoid>, image_raw, atlas_raw, CPtr.null(), 0, rgba, 1) != 0)?
+
+    let desc = calloc(1, wb.WGPUTextureDescriptor.size()) as CPtr<wb.WGPUTextureDescriptor>
+    (*desc).dimension = wb.WGPUTextureDimension_2D
+    (*desc).format = format
+    (*desc).usage = (wb.WGPUTextureUsage_RenderAttachment | wb.WGPUTextureUsage_CopySrc) as wb.WGPUTextureUsage
+    (*desc).mipLevelCount = 1
+    (*desc).sampleCount = 1
+    let size = ffi.extent(image)
+    (*desc).size = size
+    let flags = if alpha == wb.WGPUCompositeAlphaMode_Unpremultiplied {
+        ffi.ALPHA_STRAIGHT
+    } else {
+        ffi.ALPHA_PREMULTIPLIED
+    }
+    let out = ffi.make_texture(ctx, desc, flags)
+    free(desc as CPtr<u8>)
+    assert(!out.is_null())?
+    (*out).blit = ffi.ui_pipeline(ctx, format, shaders.BLIT_SHADER, ffi.surface_blit_entry(format, alpha), CPtr.null())
+    assert(!(*out).blit.is_null())?
+    assert(ffi.bind_source(out, image))?
+    check_skipped_frames(device, image, out)?
+    assert(ffi.blit_to_view(out, (*out).view))?
+    let staging = ffi.cgp_download(device as CPtr<CVoid>, out as CPtr<CVoid>)
+    assert(!staging.is_null())?
+    let mapping = ffi.cgp_map(staging, 0)
+    assert(wait_job(mapping))?
+    ffi.cgp_close_job(mapping)
+    let mut pixels: [u8; 24] = [0; 24]
+    assert(ffi.cgp_unpack(staging, (&mut pixels[0]) as CPtr<u8>, 24) != 0)?
+    let opacity = rgba as u8
+    let expected: [u8; 4] = [
+        if opacity != 0 { (rgba >> 24) as u8 } else { 0 },
+        if opacity != 0 { (rgba >> 16) as u8 } else { 0 },
+        if opacity != 0 { (rgba >> 8) as u8 } else { 0 },
+        opacity,
+    ]
+    let mut i: usize = 0
+    while i < 24 {
+        let diff = pixels[i] as i32 - expected[i % 4] as i32
+        let magnitude = if diff < 0 { -diff } else { diff }
+        assert(magnitude <= 1)?
+        i += 1
+    }
+    ffi.cgp_release(staging)
+    ffi.cgp_release(out as CPtr<CVoid>)
+    ffi.cgp_release(atlas_raw)
+    ffi.cgp_release(image_raw)
+    Result.Ok(())
+}
+
+#[pass_env("CARROT_WGPU_LIBRARY"), pass_env("CARROT_GPU_PRESENTATION_BACKEND")]
+test "offscreen presentation converts BGRA and sRGB and keeps device loss sticky" {
+    unsafe {
+        let requested = env.get("CARROT_GPU_PRESENTATION_BACKEND")
+        let required = requested.is_some()
+        let backend: i32 = match requested {
+            Option.Some(name) => match name.as_str() {
+                "1" => 1,
+                "2" => 2,
+                "3" => 3,
+                "4" => 4,
+                _ => 0,
+            }
+            Option.None => 0,
+        }
+        let instance = ffi.cgp_instance(backend, 1)
+        if instance.is_null() {
+            if required {
+                panic(format("GPU presentation provider unavailable: {}", CStr.to_string(ffi.cgp_error())).as_str())
+            }
+            skip("GPU provider unavailable")
+        }
+        let adapter = take_job(ffi.cgp_request_adapter(instance, 0, 0))
+        if adapter.is_null() {
+            ffi.cgp_release(instance)
+            if required {
+                panic(format("GPU presentation adapter unavailable: {}", CStr.to_string(ffi.cgp_error())).as_str())
+            }
+            skip("GPU adapter unavailable")
+        }
+        let device = take_job(ffi.cgp_request_device(adapter as CPtr<CVoid>, 0, 0))
+        if device.is_null() {
+            ffi.cgp_release(adapter as CPtr<CVoid>)
+            ffi.cgp_release(instance)
+            if required {
+                panic(format("GPU presentation device unavailable: {}", CStr.to_string(ffi.cgp_error())).as_str())
+            }
+            skip("GPU device unavailable")
+        }
+        check_blit(device, wb.WGPUTextureFormat_BGRA8Unorm, wb.WGPUCompositeAlphaMode_Opaque, 0x2781e0ff)?
+        check_blit(device, wb.WGPUTextureFormat_BGRA8UnormSrgb, wb.WGPUCompositeAlphaMode_Opaque, 0x2781e0ff)?
+        check_blit(device, wb.WGPUTextureFormat_RGBA8Unorm, wb.WGPUCompositeAlphaMode_Unpremultiplied, 0x4080c080)?
+        check_blit(device, wb.WGPUTextureFormat_RGBA8UnormSrgb, wb.WGPUCompositeAlphaMode_Unpremultiplied, 0x4080c080)?
+        check_blit(device, wb.WGPUTextureFormat_BGRA8UnormSrgb, wb.WGPUCompositeAlphaMode_Unpremultiplied, 0x4080c000)?
+
+        let ctx = (*device).ctx
+        let message = CString.from("test device lost")
+        let view = wb.WGPUStringView { data: message.as_ptr(), length: 16 }
+        ffi.on_lost(CPtr.null(), wb.WGPUDeviceLostReason_Destroyed, view, ctx as CPtr<CVoid>, CPtr.null())
+        assert(ffi.cgp_health(device as CPtr<CVoid>) == 0)?
+        assert_eq(CStr.to_string(ffi.cgp_lost(device as CPtr<CVoid>)).as_str(), "test device lost")?
+        assert(
+            ffi
+                .cgp_texture_config(
+                    device as CPtr<CVoid>,
+                    2,
+                    2,
+                    0,
+                    wb.WGPUTextureUsage_RenderAttachment as u32,
+                    ffi.ALPHA_PREMULTIPLIED,
+                )
+                .is_null(),
+        )?
+        assert(ffi.cgp_encoder(device as CPtr<CVoid>).is_null())?
+        assert_eq(CStr.to_string(ffi.cgp_error()).as_str(), "test device lost")?
+        ffi.cgp_release(device as CPtr<CVoid>)
+        ffi.cgp_release(adapter as CPtr<CVoid>)
+        ffi.cgp_release(instance)
+    }
+}

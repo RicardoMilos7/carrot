@@ -35,7 +35,6 @@ mod linker;
 mod lint;
 mod migrate;
 mod msvc;
-mod native;
 mod new;
 mod pack;
 mod pkg_query;
@@ -2599,7 +2598,6 @@ fn write_executable(
             Product::Program,
             Some(libraries),
             None,
-            None,
         );
     };
     let blocked = |error| antivirus_error(&plan.exe, error);
@@ -2627,7 +2625,6 @@ fn write_executable(
             Product::Program,
             Some(libraries),
             None,
-            None,
         );
     };
     let objects = carrot_codegen::ObjectCache { dir: plan.objects.clone(), identity: build::compiler_fingerprint() };
@@ -2643,7 +2640,6 @@ fn write_executable(
         Product::Program,
         Some(libraries),
         warnings.is_empty().then_some(&plan),
-        None,
     ) {
         let _ = std::fs::remove_file(&staged);
         return Err(code);
@@ -2707,7 +2703,6 @@ fn write_library(
         loaded,
         None,
         Product::Library(kind),
-        None,
         None,
         None,
     )
@@ -2848,37 +2843,7 @@ pub(crate) fn emit_program(
     loaded: &package::Workspace,
 ) -> Result<(), ExitCode> {
     let product = Product::Program;
-    emit_program_cached(program, sources, stem, output, options, rust_libs, loaded, None, product, None, None, None)
-}
-
-/// The same emission for a doc-test wrapper. Its documented test target was the entry package before wrapping;
-/// keep that package's permission to link a bundled native bridge even in a relocated source-test copy (#1729).
-/// Only that canonical target directory is carried forward, never an exception for other path dependencies.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_doc_test(
-    program: &carrot_tir::Program,
-    sources: &SourceMap,
-    stem: &str,
-    output: &Path,
-    options: &CompileOptions,
-    rust_libs: &[String],
-    loaded: &package::Workspace,
-    entry: Option<&Path>,
-) -> Result<(), ExitCode> {
-    emit_program_cached(
-        program,
-        sources,
-        stem,
-        output,
-        options,
-        rust_libs,
-        loaded,
-        None,
-        Product::Program,
-        None,
-        None,
-        entry,
-    )
+    emit_program_cached(program, sources, stem, output, options, rust_libs, loaded, None, product, None, None)
 }
 
 /// [`emit_program`] with the object cache of a cacheable build (`spec/target.md`, TG11), and for the product to link:
@@ -2896,7 +2861,6 @@ fn emit_program_cached(
     product: Product,
     libraries: Option<&library_code::Libraries<'_>>,
     relink: Option<&artifact::Plan>,
-    doc_test_entry: Option<&Path>,
 ) -> Result<(), ExitCode> {
     let fail = |msg: String| {
         eprintln!("error: {msg}");
@@ -3014,7 +2978,7 @@ fn emit_program_cached(
     }
     let link_start = if timings::is_active() { timings::session_elapsed() } else { std::time::Duration::ZERO };
     let linking = std::time::Instant::now();
-    let mut objects = match options.pgo_use {
+    let objects = match options.pgo_use {
         Some(profile) => {
             let ir = dir.path.join("program.pgo.ll");
             pgo_object(&dir.path, &ir, profile, options.profile.opt_level).map_err(fail)?;
@@ -3022,11 +2986,6 @@ fn emit_program_cached(
         }
         None => objects.into_iter().chain(archives.into_iter().flat_map(|a| a.paths)).collect(),
     };
-    // Reachable host foreign interfaces have already been diagnosed. Do not try to build the host
-    // shims of merely imported packages with the WASI SDK.
-    if !platform::webassembly() {
-        native::append_objects(&mut objects, loaded, &dir.path, doc_test_entry).map_err(fail)?;
-    }
     let program_options = LinkOptions::program(options);
     let link_opts = LinkOptions {
         // A library's exports are its C symbols already; only a program re-exports its symbols for backtraces.

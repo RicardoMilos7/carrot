@@ -1,0 +1,6348 @@
+//! Pure Carrot port of the Wayland native-window client transport
+//! (`native/host_wayland.h` and its included `host_wayland_*.h` headers).
+//! The system Wayland client library, xkbcommon, and libwayland-cursor are
+//! loaded dynamically and all protocol requests use the stable xdg-shell v1
+//! wire ABI.
+
+priv use std.cstring.CString
+
+priv use native_common.{
+    CW_BUTTON,
+    CW_CAP_CLIPBOARD,
+    CW_CAP_CURSOR,
+    CW_CAP_DIALOGS,
+    CW_CAP_DRAG,
+    CW_CAP_DROP,
+    CW_CAP_GAMEPAD,
+    CW_CAP_HANDLES,
+    CW_CAP_HIDPI,
+    CW_CAP_HIT_REGIONS,
+    CW_CAP_IMAGE,
+    CW_CAP_KEYBOARD,
+    CW_CAP_LIFECYCLE,
+    CW_CAP_MANAGE,
+    CW_CAP_MESSAGE,
+    CW_CAP_POINTER,
+    CW_CAP_PREEDIT,
+    CW_CAP_SOFTWARE,
+    CW_CAP_TEXT,
+    CW_CAP_THEME,
+    CW_CAP_TOUCH,
+    CW_CAP_TRAY,
+    CW_CLOSE,
+    CW_DEFERRED,
+    CW_DROP_BEGIN,
+    CW_DROP_END,
+    CW_DROP_FILE,
+    CW_ENTER,
+    CW_FOCUS,
+    CW_GEOM_FULLSCREEN,
+    CW_GEOM_MAXIMIZED,
+    CW_HIT_CLIENT,
+    CW_HIT_MOVE,
+    CW_IMAGE_PNG_BYTES,
+    CW_IME_COMMIT,
+    CW_INITIAL_FULLSCREEN,
+    CW_KEY,
+    CW_LEAVE,
+    CW_MANAGE_MAX_SIZE,
+    CW_MANAGE_MINIMIZE,
+    CW_MANAGE_MIN_SIZE,
+    CW_MANAGE_RESTORE,
+    CW_MOTION,
+    CW_PREEDIT,
+    CW_REDRAW,
+    CW_RELATIVE_MOTION,
+    CW_RESIZED,
+    CW_SCALE,
+    CW_SUBMITTED,
+    CW_TEXT,
+    CW_TOUCH,
+    CW_WHEEL,
+    CwConfig,
+    CwDrag,
+    CwEvent,
+    CwHitMap,
+    CwImage,
+    CwMetrics,
+    CwTray,
+    cw_alloc,
+    cw_dlclose,
+    cw_dlopen,
+    cw_dlsym,
+    cw_drag_end,
+    cw_drag_next,
+    cw_drag_over,
+    cw_fail_str,
+    cw_free_ptr,
+    cw_getenv,
+    cw_hits_role,
+    cw_hits_set,
+    cw_linux_dark_mode,
+    cw_memcpy,
+    cw_memset,
+    cw_png_image,
+    cw_realloc,
+    cw_zalloc,
+}
+priv use native_file_uri.{CW_URI_MAX_BYTES, CwUriBatch, cw_decode_uri_list, cw_file_utf8}
+priv use native_linux_services.{
+    CwDesktop,
+    CwGamepads,
+    CwPortal,
+    cw_desktop_close,
+    cw_desktop_dark,
+    cw_desktop_poll,
+    cw_desktop_retire,
+    cw_desktop_theme,
+    cw_desktop_tray,
+    cw_desktop_watch,
+    cw_linux_message,
+    cw_pad_close,
+    cw_pad_next,
+    cw_portal_close,
+    cw_portal_dialog,
+    cw_portal_poll,
+    cw_portal_retire,
+}
+
+const CWW_INPUT_CAP: usize = 256
+const CWW_OUTPUT_CAP: usize = 32
+const CWW_OFFER_CAP: usize = 32
+const CWW_CLIP_SEND_CAP: usize = 4
+const CWW_TOUCH_CAP: usize = 32
+const CWW_STRING_POOL: usize = 65536
+
+const CWW_GRAB_NONE: i32 = 0
+const CWW_GRAB_CONFINED: i32 = 1
+const CWW_GRAB_LOCKED: i32 = 2
+
+const CWW_INT_MAX: i64 = 2147483647
+const CWW_INT_MIN: i64 = -2147483648
+const CWW_U64_MAX: u64 = 18446744073709551615
+const CWW_U32_MAX: u32 = 4294967295
+
+const CWW_SIGPIPE: i32 = 13
+const CWW_SIG_BLOCK: i32 = 0
+const CWW_SIG_SETMASK: i32 = 2
+const CWW_EPIPE: i32 = 32
+const CWW_EAGAIN: i32 = 11
+const CWW_EINTR: i32 = 4
+const CWW_EWOULDBLOCK: i32 = 11
+const CWW_F_GETFL: i32 = 3
+const CWW_F_SETFL: i32 = 4
+const CWW_F_SETFD: i32 = 2
+const CWW_FD_CLOEXEC: i32 = 1
+const CWW_O_NONBLOCK: i32 = 2048
+const CWW_POLLIN: i32 = 1
+const CWW_POLLOUT: i32 = 4
+const CWW_POLLERR: i32 = 8
+const CWW_POLLHUP: i32 = 16
+const CWW_POLLNVAL: i32 = 32
+const CWW_PROT_READ: i32 = 1
+const CWW_PROT_WRITE: i32 = 2
+const CWW_MAP_SHARED: i32 = 1
+const CWW_MAP_PRIVATE: i32 = 2
+const CWW_RTLD_NOW_LOCAL: i32 = 2
+const CWW_CLOCK_MONOTONIC: i32 = 1
+const CWW_S_IFMT: u32 = 61440
+const CWW_S_IFREG: u32 = 32768
+
+const CWW_SHAPES: [u32; 22] = [
+    1,
+    4,
+    9,
+    8,
+    13,
+    15,
+    6,
+    5,
+    16,
+    17,
+    19,
+    22,
+    18,
+    25,
+    20,
+    21,
+    23,
+    24,
+    27,
+    26,
+    33,
+    34,
+]
+const CWW_EDGES: [u32; 10] = [0, 0, 5, 1, 9, 8, 10, 2, 6, 4]
+
+struct CwwMessage : C, Copy {
+    name: CPtr<CChar>,
+    signature: CPtr<CChar>,
+    types: CPtr<CPtr<CwwInterface>>,
+}
+
+struct CwwInterface : C, Copy {
+    name: CPtr<CChar>,
+    version: i32,
+    method_count: i32,
+    methods: CPtr<CwwMessage>,
+    event_count: i32,
+    events: CPtr<CwwMessage>,
+}
+
+struct CwwApi : C, Copy {
+    lib: CPtr<u8>,
+    connect: c fn(CPtr<CChar>): CPtr<CVoid>,
+    disconnect: c fn(CPtr<CVoid>),
+    fd: c fn(CPtr<CVoid>): i32,
+    roundtrip: c fn(CPtr<CVoid>): i32,
+    dispatch_pending: c fn(CPtr<CVoid>): i32,
+    prepare_read: c fn(CPtr<CVoid>): i32,
+    cancel_read: c fn(CPtr<CVoid>),
+    read_events: c fn(CPtr<CVoid>): i32,
+    flush: c fn(CPtr<CVoid>): i32,
+    listen: c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>): i32,
+    version: c fn(CPtr<CVoid>): u32,
+    destroy: c fn(CPtr<CVoid>),
+    marshal: c fn(CPtr<CVoid>, u32, CPtr<CwwInterface>, u32, u32, ...): CPtr<CVoid>,
+    registry: CPtr<CwwInterface>,
+    compositor: CPtr<CwwInterface>,
+    surface: CPtr<CwwInterface>,
+    shm: CPtr<CwwInterface>,
+    pool: CPtr<CwwInterface>,
+    buffer: CPtr<CwwInterface>,
+    seat: CPtr<CwwInterface>,
+    pointer: CPtr<CwwInterface>,
+    keyboard: CPtr<CwwInterface>,
+    touch: CPtr<CwwInterface>,
+    output: CPtr<CwwInterface>,
+    region: CPtr<CwwInterface>,
+    data_manager: CPtr<CwwInterface>,
+    data_device: CPtr<CwwInterface>,
+    data_source: CPtr<CwwInterface>,
+}
+
+struct CwwXkb : C, Copy {
+    lib: CPtr<u8>,
+    context: c fn(u32): CPtr<CVoid>,
+    context_unref: c fn(CPtr<CVoid>),
+    keymap: c fn(CPtr<CVoid>, CPtr<CChar>, usize, u32, u32): CPtr<CVoid>,
+    keymap_unref: c fn(CPtr<CVoid>),
+    state: c fn(CPtr<CVoid>): CPtr<CVoid>,
+    state_unref: c fn(CPtr<CVoid>),
+    mask: c fn(CPtr<CVoid>, u32, u32, u32, u32, u32, u32): u32,
+    sym: c fn(CPtr<CVoid>, u32): u32,
+    utf8: c fn(CPtr<CVoid>, u32, CPtr<CChar>, usize): i32,
+    active: c fn(CPtr<CVoid>, CPtr<CChar>, u32): i32,
+    state_keymap: c fn(CPtr<CVoid>): CPtr<CVoid>,
+    key_repeats: c fn(CPtr<CVoid>, u32): i32,
+    compose_table: c fn(CPtr<CVoid>, CPtr<CChar>, u32): CPtr<CVoid>,
+    compose_table_unref: c fn(CPtr<CVoid>),
+    compose_state: c fn(CPtr<CVoid>, u32): CPtr<CVoid>,
+    compose_unref: c fn(CPtr<CVoid>),
+    compose_feed: c fn(CPtr<CVoid>, u32): i32,
+    compose_status: c fn(CPtr<CVoid>): i32,
+    compose_utf8: c fn(CPtr<CVoid>, CPtr<CChar>, usize): i32,
+    compose_reset: c fn(CPtr<CVoid>),
+}
+
+struct CwwArray : C, Copy {
+    size: usize,
+    alloc: usize,
+    data: CPtr<CVoid>,
+}
+
+struct CwwOutput : C, Copy {
+    loop_ptr: CPtr<CwwLoop>,
+    proxy: CPtr<CVoid>,
+    name: u32,
+    scale: u32,
+    next_scale: u32,
+}
+
+struct CwwOffer : C, Copy {
+    proxy: CPtr<CVoid>,
+    actions: u32,
+    action: u32,
+    file: i32,
+    utf8: i32,
+    utf8_string: i32,
+    plain: i32,
+    png: i32,
+}
+
+struct CwwClipSend : C, Copy {
+    fd: i32,
+    bytes: CPtr<u8>,
+    size: usize,
+    sent: usize,
+}
+
+struct CwwTouch : C, Copy {
+    window: u64,
+    id: u32,
+    raw: i32,
+    used: i32,
+    x: f64,
+    y: f64,
+}
+
+struct CwwBuffer : C, Copy {
+    proxy: CPtr<CVoid>,
+    pixels: CPtr<u8>,
+    size: usize,
+    width: i32,
+    height: i32,
+    busy: i32,
+}
+
+struct CwwCursorImage : C, Copy {
+    width: u32,
+    height: u32,
+    hotspot_x: u32,
+    hotspot_y: u32,
+    delay: u32,
+}
+
+struct CwwCursor : C, Copy {
+    image_count: u32,
+    images: CPtr<CPtr<CwwCursorImage>>,
+    name: CPtr<CChar>,
+}
+
+struct CwwPollFd : C, Copy {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+struct CwwSigSet : C, Copy {
+    val: [u64; 16],
+}
+
+struct CwwTimespec : C, Copy {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+struct CwwStat : C, Copy {
+    st_dev: u64,
+    st_ino: u64,
+    st_nlink: u64,
+    st_mode: u32,
+    st_uid: u32,
+    st_gid: u32,
+    pad0: i32,
+    st_rdev: u64,
+    st_size: i64,
+    st_blksize: i64,
+    st_blocks: i64,
+    st_atim: [i64; 2],
+    st_mtim: [i64; 2],
+    st_ctim: [i64; 2],
+    reserved: [i64; 3],
+}
+
+struct CwwShellListener : C, Copy {
+    ping: c fn(CPtr<CVoid>, CPtr<CVoid>, u32),
+}
+
+struct CwwShmListener : C, Copy {
+    format: c fn(CPtr<CVoid>, CPtr<CVoid>, u32),
+}
+
+struct CwwRegistryListener : C, Copy {
+    global: c fn(CPtr<CVoid>, CPtr<CVoid>, u32, CPtr<CChar>, u32),
+    remove: c fn(CPtr<CVoid>, CPtr<CVoid>, u32),
+}
+
+struct CwwToplevelListener : C, Copy {
+    configure: c fn(CPtr<CVoid>, CPtr<CVoid>, i32, i32, CPtr<CwwArray>),
+    close: c fn(CPtr<CVoid>, CPtr<CVoid>),
+}
+
+struct CwwXdgSurfaceListener : C, Copy {
+    configure: c fn(CPtr<CVoid>, CPtr<CVoid>, u32),
+}
+
+struct CwwSurfaceListener : C, Copy {
+    enter: c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>),
+    leave: c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>),
+}
+
+struct CwwOutputListener : C, Copy {
+    geometry: c fn(CPtr<CVoid>, CPtr<CVoid>, i32, i32, i32, i32, i32, CPtr<CChar>, CPtr<CChar>, i32),
+    mode: c fn(CPtr<CVoid>, CPtr<CVoid>, u32, i32, i32, i32),
+    done: c fn(CPtr<CVoid>, CPtr<CVoid>),
+    scale: c fn(CPtr<CVoid>, CPtr<CVoid>, i32),
+}
+
+struct CwwFractionListener : C, Copy {
+    preferred: c fn(CPtr<CVoid>, CPtr<CVoid>, u32),
+}
+
+struct CwwBufferListener : C, Copy {
+    release: c fn(CPtr<CVoid>, CPtr<CVoid>),
+}
+
+struct CwwPointerListener : C, Copy {
+    enter: c fn(CPtr<CVoid>, CPtr<CVoid>, u32, CPtr<CVoid>, i32, i32),
+    leave: c fn(CPtr<CVoid>, CPtr<CVoid>, u32, CPtr<CVoid>),
+    motion: c fn(CPtr<CVoid>, CPtr<CVoid>, u32, i32, i32),
+    button: c fn(CPtr<CVoid>, CPtr<CVoid>, u32, u32, u32, u32),
+    axis: c fn(CPtr<CVoid>, CPtr<CVoid>, u32, u32, i32),
+    frame: c fn(CPtr<CVoid>, CPtr<CVoid>),
+    source: c fn(CPtr<CVoid>, CPtr<CVoid>, u32),
+    stop: c fn(CPtr<CVoid>, CPtr<CVoid>, u32, u32),
+    discrete: c fn(CPtr<CVoid>, CPtr<CVoid>, u32, i32),
+}
+
+struct CwwKeyboardListener : C, Copy {
+    keymap: c fn(CPtr<CVoid>, CPtr<CVoid>, u32, i32, u32),
+    enter: c fn(CPtr<CVoid>, CPtr<CVoid>, u32, CPtr<CVoid>, CPtr<CwwArray>),
+    leave: c fn(CPtr<CVoid>, CPtr<CVoid>, u32, CPtr<CVoid>),
+    key: c fn(CPtr<CVoid>, CPtr<CVoid>, u32, u32, u32, u32),
+    modifiers: c fn(CPtr<CVoid>, CPtr<CVoid>, u32, u32, u32, u32, u32),
+    repeat: c fn(CPtr<CVoid>, CPtr<CVoid>, i32, i32),
+}
+
+struct CwwTouchListener : C, Copy {
+    down: c fn(CPtr<CVoid>, CPtr<CVoid>, u32, u32, CPtr<CVoid>, i32, i32, i32),
+    up: c fn(CPtr<CVoid>, CPtr<CVoid>, u32, u32, i32),
+    motion: c fn(CPtr<CVoid>, CPtr<CVoid>, u32, i32, i32, i32),
+    frame: c fn(CPtr<CVoid>, CPtr<CVoid>),
+    cancel: c fn(CPtr<CVoid>, CPtr<CVoid>),
+}
+
+struct CwwSeatListener : C, Copy {
+    capabilities: c fn(CPtr<CVoid>, CPtr<CVoid>, u32),
+    name: c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CChar>),
+}
+
+struct CwwImeListener : C, Copy {
+    enter: c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>),
+    leave: c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>),
+    preedit: c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CChar>, i32, i32),
+    commit: c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CChar>),
+    delete_text: c fn(CPtr<CVoid>, CPtr<CVoid>, u32, u32),
+    done: c fn(CPtr<CVoid>, CPtr<CVoid>, u32),
+}
+
+struct CwwOfferListener : C, Copy {
+    offer: c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CChar>),
+    actions: c fn(CPtr<CVoid>, CPtr<CVoid>, u32),
+    action: c fn(CPtr<CVoid>, CPtr<CVoid>, u32),
+}
+
+struct CwwDataListener : C, Copy {
+    offer: c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>),
+    enter: c fn(CPtr<CVoid>, CPtr<CVoid>, u32, CPtr<CVoid>, i32, i32, CPtr<CVoid>),
+    leave: c fn(CPtr<CVoid>, CPtr<CVoid>),
+    motion: c fn(CPtr<CVoid>, CPtr<CVoid>, u32, i32, i32),
+    drop: c fn(CPtr<CVoid>, CPtr<CVoid>),
+    selection: c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>),
+}
+
+struct CwwClipListener : C, Copy {
+    target: c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CChar>),
+    send: c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CChar>, i32),
+    cancelled: c fn(CPtr<CVoid>, CPtr<CVoid>),
+    dnd_drop_performed: c fn(CPtr<CVoid>, CPtr<CVoid>),
+    dnd_finished: c fn(CPtr<CVoid>, CPtr<CVoid>),
+    action: c fn(CPtr<CVoid>, CPtr<CVoid>, u32),
+}
+
+struct CwwConfinedListener : C, Copy {
+    confined: c fn(CPtr<CVoid>, CPtr<CVoid>),
+    unconfined: c fn(CPtr<CVoid>, CPtr<CVoid>),
+}
+
+struct CwwLockedListener : C, Copy {
+    locked: c fn(CPtr<CVoid>, CPtr<CVoid>),
+    unlocked: c fn(CPtr<CVoid>, CPtr<CVoid>),
+}
+
+struct CwwRelativeListener : C, Copy {
+    motion: c fn(CPtr<CVoid>, CPtr<CVoid>, u32, u32, i32, i32, i32, i32),
+}
+
+struct CwwExportListener : C, Copy {
+    handle: c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CChar>),
+}
+
+struct CwwLoop : C, Copy {
+    api: CwwApi,
+    display: CPtr<CVoid>,
+    registry: CPtr<CVoid>,
+    compositor: CPtr<CVoid>,
+    shm: CPtr<CVoid>,
+    shell: CPtr<CVoid>,
+    shell_type: CwwInterface,
+    xdg_surface_type: CwwInterface,
+    toplevel_type: CwwInterface,
+    shell_methods: [CwwMessage; 4],
+    surface_methods: [CwwMessage; 5],
+    toplevel_methods: [CwwMessage; 14],
+    surface_constructor: [CPtr<CwwInterface>; 2],
+    toplevel_constructor: [CPtr<CwwInterface>; 1],
+    toplevel_parent: [CPtr<CwwInterface>; 1],
+    fullscreen_output: [CPtr<CwwInterface>; 1],
+    toplevel_seat: [CPtr<CwwInterface>; 3],
+    windows: CPtr<CwwWindow>,
+    viewporter: CPtr<CVoid>,
+    fraction_manager: CPtr<CVoid>,
+    viewporter_type: CwwInterface,
+    fraction_manager_type: CwwInterface,
+    viewporter_methods: [CwwMessage; 2],
+    fraction_manager_methods: [CwwMessage; 2],
+    viewport_constructor: [CPtr<CwwInterface>; 2],
+    fraction_constructor: [CPtr<CwwInterface>; 2],
+    outputs: [CwwOutput; CWW_OUTPUT_CAP],
+    seat: CPtr<CVoid>,
+    pointer: CPtr<CVoid>,
+    keyboard: CPtr<CVoid>,
+    touch: CPtr<CVoid>,
+    touch_next: u32,
+    touches: [CwwTouch; CWW_TOUCH_CAP],
+    seat_name: u32,
+    pointer_token: u64,
+    keyboard_token: u64,
+    repeat_at: u64,
+    repeat_token: u64,
+    repeat_scan: u32,
+    repeat_rate: i32,
+    repeat_delay: i32,
+    pointer_x: f64,
+    pointer_y: f64,
+    xkb: CwwXkb,
+    xkb_state: CPtr<CVoid>,
+    compose_state: CPtr<CVoid>,
+    input: [CwEvent; CWW_INPUT_CAP],
+    input_head: usize,
+    input_count: usize,
+    input_overflow: i32,
+    ime_manager: CPtr<CVoid>,
+    ime: CPtr<CVoid>,
+    ime_manager_type: CwwInterface,
+    ime_type: CwwInterface,
+    ime_manager_methods: [CwwMessage; 2],
+    ime_methods: [CwwMessage; 8],
+    ime_events: [CwwMessage; 6],
+    ime_surface: [CPtr<CwwInterface>; 1],
+    ime_constructor: [CPtr<CwwInterface>; 2],
+    ime_token: u64,
+    ime_enabled: i32,
+    ime_composing: i32,
+    ime_edit_overflow: i32,
+    ime_preedit_text: [CChar; 65536],
+    ime_commit: [CChar; 65536],
+    ime_preedit_length: usize,
+    ime_commit_length: usize,
+    ime_cursor_begin: i32,
+    ime_cursor_end: i32,
+    data_manager: CPtr<CVoid>,
+    data_device: CPtr<CVoid>,
+    offers: [CwwOffer; CWW_OFFER_CAP],
+    drag_offer: CPtr<CwwOffer>,
+    transfer_offer: CPtr<CwwOffer>,
+    selection_offer: CPtr<CwwOffer>,
+    drag_token: u64,
+    drop_token: u64,
+    drop_fd: i32,
+    drop_started: i32,
+    drop_bytes: CPtr<CChar>,
+    drop_size: usize,
+    drop_path: usize,
+    drop_offset: usize,
+    drop_batch: CwUriBatch,
+    gamepads: CwGamepads,
+    portal: CwPortal,
+    desktop: CwDesktop,
+    exporter: CPtr<CVoid>,
+    export_type: CwwInterface,
+    export_methods: [CwwMessage; 2],
+    export_constructor: [CPtr<CwwInterface>; 2],
+    clipboard_source: CPtr<CVoid>,
+    clipboard_serial_token: u64,
+    clipboard_serial: u32,
+    clipboard_bytes: CPtr<u8>,
+    clipboard_size: usize,
+    clipboard_image: i32,
+    clipboard_sends: [CwwClipSend; CWW_CLIP_SEND_CAP],
+    cursor_manager: CPtr<CVoid>,
+    cursor_device: CPtr<CVoid>,
+    cursor_surface: CPtr<CVoid>,
+    cursor_manager_type: CwwInterface,
+    cursor_manager_methods: [CwwMessage; 3],
+    cursor_constructor: [CPtr<CwwInterface>; 2],
+    pointer_enter_serial: u32,
+    dialog_manager: CPtr<CVoid>,
+    constraints: CPtr<CVoid>,
+    relative_manager: CPtr<CVoid>,
+    constraints_name: u32,
+    relative_manager_name: u32,
+    dialog_manager_type: CwwInterface,
+    constraints_type: CwwInterface,
+    relative_manager_type: CwwInterface,
+    dialog_manager_methods: [CwwMessage; 2],
+    constraints_methods: [CwwMessage; 3],
+    relative_manager_methods: [CwwMessage; 2],
+    dialog_constructor: [CPtr<CwwInterface>; 2],
+    confined_constructor: [CPtr<CwwInterface>; 5],
+    locked_constructor: [CPtr<CwwInterface>; 5],
+    relative_constructor: [CPtr<CwwInterface>; 2],
+    cursor_lib: CPtr<CVoid>,
+    cursor_theme: CPtr<CVoid>,
+    load_cursor_theme: c fn(CPtr<CChar>, i32, CPtr<CVoid>): CPtr<CVoid>,
+    destroy_cursor_theme: c fn(CPtr<CVoid>),
+    get_cursor: c fn(CPtr<CVoid>, CPtr<CChar>): CPtr<CwwCursor>,
+    cursor_image_get_buffer: c fn(CPtr<CwwCursorImage>): CPtr<CVoid>,
+    // Static tables kept per lp so their addresses stay valid.
+    strings: CPtr<u8>,
+    strings_used: usize,
+    file_mime: CPtr<CChar>,
+    clip_utf8: CPtr<CChar>,
+    clip_x11_utf8: CPtr<CChar>,
+    clip_plain: CPtr<CChar>,
+    clip_png: CPtr<CChar>,
+    mod_names: [CPtr<CChar>; 6],
+    shell_events: [CwwMessage; 1],
+    surface_events: [CwwMessage; 1],
+    toplevel_events: [CwwMessage; 2],
+    viewport_obj_type: CwwInterface,
+    fraction_obj_type: CwwInterface,
+    viewport_methods_obj: [CwwMessage; 3],
+    fraction_methods_obj: [CwwMessage; 1],
+    fraction_events_obj: [CwwMessage; 1],
+    cursor_device_type: CwwInterface,
+    cursor_device_methods: [CwwMessage; 2],
+    dialog_type: CwwInterface,
+    dialog_methods: [CwwMessage; 3],
+    confined_type: CwwInterface,
+    confined_methods: [CwwMessage; 2],
+    confined_events: [CwwMessage; 2],
+    locked_type: CwwInterface,
+    locked_methods: [CwwMessage; 3],
+    locked_events: [CwwMessage; 2],
+    relative_type: CwwInterface,
+    relative_methods: [CwwMessage; 1],
+    relative_events: [CwwMessage; 1],
+    exported_type: CwwInterface,
+    exported_methods: [CwwMessage; 1],
+    exported_events: [CwwMessage; 1],
+    shell_listener: CwwShellListener,
+    shm_listener: CwwShmListener,
+    registry_listener: CwwRegistryListener,
+    toplevel_listener: CwwToplevelListener,
+    xdg_surface_listener: CwwXdgSurfaceListener,
+    wl_surface_listener: CwwSurfaceListener,
+    output_listener: CwwOutputListener,
+    fraction_listener: CwwFractionListener,
+    buffer_listener: CwwBufferListener,
+    pointer_listener: CwwPointerListener,
+    keyboard_listener: CwwKeyboardListener,
+    touch_listener: CwwTouchListener,
+    seat_listener: CwwSeatListener,
+    ime_listener: CwwImeListener,
+    offer_listener: CwwOfferListener,
+    data_listener: CwwDataListener,
+    clip_listener: CwwClipListener,
+    confined_listener: CwwConfinedListener,
+    locked_listener: CwwLockedListener,
+    relative_listener: CwwRelativeListener,
+    export_listener: CwwExportListener,
+}
+
+struct CwwWindow : C, Copy {
+    fullscreen_request: i32,
+    loop_ptr: CPtr<CwwLoop>,
+    next: CPtr<CwwWindow>,
+    surface: CPtr<CVoid>,
+    xdg_surface: CPtr<CVoid>,
+    toplevel: CPtr<CVoid>,
+    viewport: CPtr<CVoid>,
+    fraction: CPtr<CVoid>,
+    outputs: u32,
+    scale_120: u32,
+    preferred_scale_120: u32,
+    buffers: [CwwBuffer; 3],
+    token: u64,
+    width: i32,
+    height: i32,
+    min_width: i32,
+    min_height: i32,
+    max_width: i32,
+    max_height: i32,
+    pending_width: i32,
+    pending_height: i32,
+    visible: i32,
+    configured: i32,
+    maximized: i32,
+    focused: i32,
+    pending_maximized: i32,
+    pending_focus: i32,
+    close_requested: i32,
+    resize: i32,
+    focus: i32,
+    redraw: i32,
+    scale_changed: i32,
+    edit_active: i32,
+    cursor_icon: i32,
+    cursor_visible: i32,
+    cursor_grab: i32,
+    pointer_locked: i32,
+    dialog: CPtr<CVoid>,
+    confinement: CPtr<CVoid>,
+    locked_pointer: CPtr<CVoid>,
+    relative_pointer: CPtr<CVoid>,
+    exported: CPtr<CVoid>,
+    modal_parent: u64,
+    portal_parent: [CChar; 256],
+    edit_x: f64,
+    edit_y: f64,
+    edit_width: f64,
+    edit_height: f64,
+    hits: CwHitMap,
+    drag: CwDrag,
+    dark: i32,
+    resizable: i32,
+    pressed: i32,
+    pressed_time: u32,
+    pressed_x: f64,
+    pressed_y: f64,
+}
+
+c {
+    fn close(fd: i32): i32
+    fn read(fd: i32, buf: CPtr<u8>, count: usize): isize
+    fn write(fd: i32, buf: CPtr<u8>, count: usize): isize
+    fn pipe(fds: CPtr<i32>): i32
+    fn fcntl(fd: i32, cmd: i32, ...): i32
+    fn poll(fds: CPtr<CVoid>, nfds: usize, timeout: i32): i32
+    fn mmap(addr: CPtr<CVoid>, length: usize, prot: i32, flags: i32, fd: i32, offset: i64): CPtr<CVoid>
+    fn munmap(addr: CPtr<CVoid>, length: usize): i32
+    fn ftruncate(fd: i32, length: i64): i32
+    fn fstat(fd: i32, buf: CPtr<u8>): i32
+    fn mkstemp(path: CPtr<CChar>): i32
+    fn unlink(path: CPtr<CChar>): i32
+    fn clock_gettime(clk_id: i32, tp: CPtr<CwwTimespec>): i32
+    fn __errno_location(): CPtr<i32>
+    fn sigemptyset(set: CPtr<CVoid>): i32
+    fn sigaddset(set: CPtr<CVoid>, signum: i32): i32
+    fn sigismember(set: CPtr<CVoid>, signum: i32): i32
+    fn sigpending(set: CPtr<CVoid>): i32
+    fn sigtimedwait(set: CPtr<CVoid>, info: CPtr<CVoid>, timeout: CPtr<CwwTimespec>): i32
+    fn pthread_sigmask(how: i32, set: CPtr<CVoid>, oldset: CPtr<CVoid>): i32
+}
+
+priv unsafe fn cww_intern(lp: CPtr<CwwLoop>, text: str): CPtr<CChar> {
+    let bytes = text.as_bytes()
+    let start = (*lp).strings_used
+    let base = (*lp).strings
+    if base.is_null() || start + bytes.len() + 1 > CWW_STRING_POOL {
+        return CPtr.null()
+    }
+    let mut i: usize = 0
+    while i < bytes.len() {
+        *(base + start + i) = bytes[i]
+        i += 1
+    }
+    *(base + start + bytes.len()) = 0
+    (*lp).strings_used = start + bytes.len() + 1
+    (base + start) as CPtr<CChar>
+}
+
+priv unsafe fn cww_streq(p: CPtr<CChar>, text: str): i32 {
+    if p.is_null() {
+        return 0
+    }
+    let bytes = text.as_bytes()
+    let raw = p as CPtr<u8>
+    let mut i: usize = 0
+    while i < bytes.len() {
+        if *(raw + i) != bytes[i] {
+            return 0
+        }
+        i += 1
+    }
+    if *(raw + bytes.len()) != 0 {
+        return 0
+    }
+    1
+}
+
+priv fn cww_zero_event(): CwEvent {
+    CwEvent {
+        window: 0,
+        kind: 0,
+        a: 0,
+        b: 0,
+        modifiers: 0,
+        code: 0,
+        scan: 0,
+        x: 0.0,
+        y: 0.0,
+        length: 0,
+        text: [0; 1024],
+    }
+}
+
+priv unsafe fn cww_event_copy(dst: CPtr<CwEvent>, src: CPtr<CwEvent>) {
+    cw_memcpy(dst as CPtr<u8>, src as CPtr<u8>, CwEvent.size())
+}
+
+priv unsafe fn cww_errno(): i32 {
+    *__errno_location()
+}
+
+priv unsafe fn cww_set_errno(value: i32) {
+    *__errno_location() = value
+}
+
+priv unsafe fn cww_dlsym_name(lib: CPtr<u8>, name: str): CPtr<CVoid> {
+    let key = CString.from(name)
+    cw_dlsym(lib, key.as_ptr() as CPtr<u8>) as CPtr<CVoid>
+}
+
+priv unsafe fn cww_dlopen_name(name: str, flags: i32): CPtr<u8> {
+    let key = CString.from(name)
+    cw_dlopen(key.as_ptr() as CPtr<u8>, flags)
+}
+
+priv unsafe fn cww_set_msg(slot: CPtr<CwwMessage>, lp: CPtr<CwwLoop>, name: str, signature: str) {
+    (*slot).name = cww_intern(lp, name)
+    (*slot).signature = cww_intern(lp, signature)
+    (*slot).types = CPtr.null()
+}
+
+priv unsafe fn cww_set_interface(
+    out: CPtr<CwwInterface>,
+    lp: CPtr<CwwLoop>,
+    name: str,
+    version: i32,
+    method_count: i32,
+    methods: CPtr<CwwMessage>,
+    event_count: i32,
+    events: CPtr<CwwMessage>,
+) {
+    (*out).name = cww_intern(lp, name)
+    (*out).version = version
+    (*out).method_count = method_count
+    (*out).methods = methods
+    (*out).event_count = event_count
+    (*out).events = events
+}
+
+priv unsafe fn cww_monotonic_ns(): u64 {
+    let mut ts = CwwTimespec { tv_sec: 0, tv_nsec: 0 }
+    if clock_gettime(CWW_CLOCK_MONOTONIC, (&mut ts) as CPtr<CwwTimespec>) != 0 || ts.tv_sec < 0 {
+        return 0
+    }
+    if (ts.tv_sec as u64) > CWW_U64_MAX / 1000000000 - 1 {
+        return 0
+    }
+    (ts.tv_sec as u64) * 1000000000 + (ts.tv_nsec as u64)
+}
+
+priv unsafe fn cww_protocol(lp: CPtr<CwwLoop>) {
+    (*lp).surface_constructor[0] = (&mut (*lp).xdg_surface_type) as CPtr<CwwInterface>
+    (*lp).surface_constructor[1] = (*lp).api.surface
+    (*lp).toplevel_constructor[0] = (&mut (*lp).toplevel_type) as CPtr<CwwInterface>
+    let sm = (&mut (*lp).shell_methods[0]) as CPtr<CwwMessage>
+    cww_set_msg(sm + 0, lp, "destroy", "")
+    cww_set_msg(sm + 1, lp, "create_positioner", "n")
+    cww_set_msg(sm + 2, lp, "get_xdg_surface", "no")
+    cww_set_msg(sm + 3, lp, "pong", "u")
+    (*(sm + 2)).types = (&mut (*lp).surface_constructor[0]) as CPtr<CPtr<CwwInterface>>
+    let xm = (&mut (*lp).surface_methods[0]) as CPtr<CwwMessage>
+    cww_set_msg(xm + 0, lp, "destroy", "")
+    cww_set_msg(xm + 1, lp, "get_toplevel", "n")
+    cww_set_msg(xm + 2, lp, "get_popup", "n?oo")
+    cww_set_msg(xm + 3, lp, "set_window_geometry", "iiii")
+    cww_set_msg(xm + 4, lp, "ack_configure", "u")
+    (*(xm + 1)).types = (&mut (*lp).toplevel_constructor[0]) as CPtr<CPtr<CwwInterface>>
+    let tm = (&mut (*lp).toplevel_methods[0]) as CPtr<CwwMessage>
+    cww_set_msg(tm + 0, lp, "destroy", "")
+    cww_set_msg(tm + 1, lp, "set_parent", "?o")
+    cww_set_msg(tm + 2, lp, "set_title", "s")
+    cww_set_msg(tm + 3, lp, "set_app_id", "s")
+    cww_set_msg(tm + 4, lp, "show_window_menu", "ouii")
+    cww_set_msg(tm + 5, lp, "move", "ou")
+    cww_set_msg(tm + 6, lp, "resize", "ouu")
+    cww_set_msg(tm + 7, lp, "set_max_size", "ii")
+    cww_set_msg(tm + 8, lp, "set_min_size", "ii")
+    cww_set_msg(tm + 9, lp, "set_maximized", "")
+    cww_set_msg(tm + 10, lp, "unset_maximized", "")
+    cww_set_msg(tm + 11, lp, "set_fullscreen", "?o")
+    cww_set_msg(tm + 12, lp, "unset_fullscreen", "")
+    cww_set_msg(tm + 13, lp, "set_minimized", "")
+    (*lp).toplevel_parent[0] = (&mut (*lp).toplevel_type) as CPtr<CwwInterface>
+    (*lp).fullscreen_output[0] = (*lp).api.output
+    (*(tm + 1)).types = (&mut (*lp).toplevel_parent[0]) as CPtr<CPtr<CwwInterface>>
+    (*(tm + 11)).types = (&mut (*lp).fullscreen_output[0]) as CPtr<CPtr<CwwInterface>>
+    (*lp).toplevel_seat[0] = (*lp).api.seat
+    let seat_types = (&mut (*lp).toplevel_seat[0]) as CPtr<CPtr<CwwInterface>>
+    (*(tm + 5)).types = seat_types
+    (*(tm + 6)).types = seat_types
+    let ev = (&mut (*lp).shell_events[0]) as CPtr<CwwMessage>
+    cww_set_msg(ev + 0, lp, "ping", "u")
+    let sv = (&mut (*lp).surface_events[0]) as CPtr<CwwMessage>
+    cww_set_msg(sv + 0, lp, "configure", "u")
+    let te = (&mut (*lp).toplevel_events[0]) as CPtr<CwwMessage>
+    cww_set_msg(te + 0, lp, "configure", "iia")
+    cww_set_msg(te + 1, lp, "close", "")
+    cww_set_interface(
+        (&mut (*lp).shell_type) as CPtr<CwwInterface>,
+        lp,
+        "xdg_wm_base",
+        1,
+        4,
+        sm,
+        1,
+        ev,
+    )
+    cww_set_interface(
+        (&mut (*lp).xdg_surface_type) as CPtr<CwwInterface>,
+        lp,
+        "xdg_surface",
+        1,
+        5,
+        xm,
+        1,
+        sv,
+    )
+    cww_set_interface(
+        (&mut (*lp).toplevel_type) as CPtr<CwwInterface>,
+        lp,
+        "xdg_toplevel",
+        1,
+        14,
+        tm,
+        2,
+        te,
+    )
+}
+
+priv unsafe fn cww_scale_protocol(lp: CPtr<CwwLoop>) {
+    (*lp).viewport_constructor[0] = (&mut (*lp).viewport_obj_type) as CPtr<CwwInterface>
+    (*lp).viewport_constructor[1] = (*lp).api.surface
+    (*lp).fraction_constructor[0] = (&mut (*lp).fraction_obj_type) as CPtr<CwwInterface>
+    (*lp).fraction_constructor[1] = (*lp).api.surface
+    let vm = (&mut (*lp).viewporter_methods[0]) as CPtr<CwwMessage>
+    cww_set_msg(vm + 0, lp, "destroy", "")
+    cww_set_msg(vm + 1, lp, "get_viewport", "no")
+    (*(vm + 1)).types = (&mut (*lp).viewport_constructor[0]) as CPtr<CPtr<CwwInterface>>
+    let fm = (&mut (*lp).fraction_manager_methods[0]) as CPtr<CwwMessage>
+    cww_set_msg(fm + 0, lp, "destroy", "")
+    cww_set_msg(fm + 1, lp, "get_fractional_scale", "no")
+    (*(fm + 1)).types = (&mut (*lp).fraction_constructor[0]) as CPtr<CPtr<CwwInterface>>
+    let vom = (&mut (*lp).viewport_methods_obj[0]) as CPtr<CwwMessage>
+    cww_set_msg(vom + 0, lp, "destroy", "")
+    cww_set_msg(vom + 1, lp, "set_source", "ffff")
+    cww_set_msg(vom + 2, lp, "set_destination", "ii")
+    let fom = (&mut (*lp).fraction_methods_obj[0]) as CPtr<CwwMessage>
+    cww_set_msg(fom + 0, lp, "destroy", "")
+    let foe = (&mut (*lp).fraction_events_obj[0]) as CPtr<CwwMessage>
+    cww_set_msg(foe + 0, lp, "preferred_scale", "u")
+    cww_set_interface(
+        (&mut (*lp).viewport_obj_type) as CPtr<CwwInterface>,
+        lp,
+        "wp_viewport",
+        1,
+        3,
+        vom,
+        0,
+        CPtr.null(),
+    )
+    cww_set_interface(
+        (&mut (*lp).fraction_obj_type) as CPtr<CwwInterface>,
+        lp,
+        "wp_fractional_scale_v1",
+        1,
+        1,
+        fom,
+        1,
+        foe,
+    )
+    cww_set_interface(
+        (&mut (*lp).viewporter_type) as CPtr<CwwInterface>,
+        lp,
+        "wp_viewporter",
+        1,
+        2,
+        vm,
+        0,
+        CPtr.null(),
+    )
+    cww_set_interface(
+        (&mut (*lp).fraction_manager_type) as CPtr<CwwInterface>,
+        lp,
+        "wp_fractional_scale_manager_v1",
+        1,
+        2,
+        fm,
+        0,
+        CPtr.null(),
+    )
+}
+
+priv unsafe fn cww_ime_protocol(lp: CPtr<CwwLoop>) {
+    (*lp).ime_surface[0] = (*lp).api.surface
+    (*lp).ime_constructor[0] = (&mut (*lp).ime_type) as CPtr<CwwInterface>
+    (*lp).ime_constructor[1] = (*lp).api.seat
+    let im = (&mut (*lp).ime_methods[0]) as CPtr<CwwMessage>
+    cww_set_msg(im + 0, lp, "destroy", "")
+    cww_set_msg(im + 1, lp, "enable", "")
+    cww_set_msg(im + 2, lp, "disable", "")
+    cww_set_msg(im + 3, lp, "set_surrounding_text", "sii")
+    cww_set_msg(im + 4, lp, "set_text_change_cause", "u")
+    cww_set_msg(im + 5, lp, "set_content_type", "uu")
+    cww_set_msg(im + 6, lp, "set_cursor_rectangle", "iiii")
+    cww_set_msg(im + 7, lp, "commit", "")
+    let ie = (&mut (*lp).ime_events[0]) as CPtr<CwwMessage>
+    cww_set_msg(ie + 0, lp, "enter", "o")
+    cww_set_msg(ie + 1, lp, "leave", "o")
+    cww_set_msg(ie + 2, lp, "preedit_string", "?sii")
+    cww_set_msg(ie + 3, lp, "commit_string", "?s")
+    cww_set_msg(ie + 4, lp, "delete_surrounding_text", "uu")
+    cww_set_msg(ie + 5, lp, "done", "u")
+    let surface_types = (&mut (*lp).ime_surface[0]) as CPtr<CPtr<CwwInterface>>
+    (*(ie + 0)).types = surface_types
+    (*(ie + 1)).types = surface_types
+    let mm = (&mut (*lp).ime_manager_methods[0]) as CPtr<CwwMessage>
+    cww_set_msg(mm + 0, lp, "destroy", "")
+    cww_set_msg(mm + 1, lp, "get_text_input", "no")
+    (*(mm + 1)).types = (&mut (*lp).ime_constructor[0]) as CPtr<CPtr<CwwInterface>>
+    cww_set_interface(
+        (&mut (*lp).ime_type) as CPtr<CwwInterface>,
+        lp,
+        "zwp_text_input_v3",
+        1,
+        8,
+        im,
+        6,
+        ie,
+    )
+    cww_set_interface(
+        (&mut (*lp).ime_manager_type) as CPtr<CwwInterface>,
+        lp,
+        "zwp_text_input_manager_v3",
+        1,
+        2,
+        mm,
+        0,
+        CPtr.null(),
+    )
+}
+
+priv unsafe fn cww_cursor_protocol(lp: CPtr<CwwLoop>) {
+    let cm = (&mut (*lp).cursor_manager_methods[0]) as CPtr<CwwMessage>
+    let cdm = (&mut (*lp).cursor_device_methods[0]) as CPtr<CwwMessage>
+    cww_set_msg(cdm + 0, lp, "destroy", "")
+    cww_set_msg(cdm + 1, lp, "set_shape", "uu")
+    cww_set_interface(
+        (&mut (*lp).cursor_device_type) as CPtr<CwwInterface>,
+        lp,
+        "wp_cursor_shape_device_v1",
+        1,
+        2,
+        cdm,
+        0,
+        CPtr.null(),
+    )
+    (*lp).cursor_constructor[0] = (&mut (*lp).cursor_device_type) as CPtr<CwwInterface>
+    (*lp).cursor_constructor[1] = (*lp).api.pointer
+    cww_set_msg(cm + 0, lp, "destroy", "")
+    cww_set_msg(cm + 1, lp, "get_pointer", "no")
+    cww_set_msg(cm + 2, lp, "get_tablet_tool_v2", "no")
+    (*(cm + 1)).types = (&mut (*lp).cursor_constructor[0]) as CPtr<CPtr<CwwInterface>>
+    cww_set_interface(
+        (&mut (*lp).cursor_manager_type) as CPtr<CwwInterface>,
+        lp,
+        "wp_cursor_shape_manager_v1",
+        1,
+        3,
+        cm,
+        0,
+        CPtr.null(),
+    )
+    let dm = (&mut (*lp).dialog_methods[0]) as CPtr<CwwMessage>
+    cww_set_msg(dm + 0, lp, "destroy", "")
+    cww_set_msg(dm + 1, lp, "set_modal", "")
+    cww_set_msg(dm + 2, lp, "unset_modal", "")
+    cww_set_interface(
+        (&mut (*lp).dialog_type) as CPtr<CwwInterface>,
+        lp,
+        "xdg_dialog_v1",
+        1,
+        3,
+        dm,
+        0,
+        CPtr.null(),
+    )
+    (*lp).dialog_constructor[0] = (&mut (*lp).dialog_type) as CPtr<CwwInterface>
+    (*lp).dialog_constructor[1] = (&mut (*lp).toplevel_type) as CPtr<CwwInterface>
+    let dmm = (&mut (*lp).dialog_manager_methods[0]) as CPtr<CwwMessage>
+    cww_set_msg(dmm + 0, lp, "destroy", "")
+    cww_set_msg(dmm + 1, lp, "get_xdg_dialog", "no")
+    (*(dmm + 1)).types = (&mut (*lp).dialog_constructor[0]) as CPtr<CPtr<CwwInterface>>
+    cww_set_interface(
+        (&mut (*lp).dialog_manager_type) as CPtr<CwwInterface>,
+        lp,
+        "xdg_wm_dialog_v1",
+        1,
+        2,
+        dmm,
+        0,
+        CPtr.null(),
+    )
+    let com = (&mut (*lp).confined_methods[0]) as CPtr<CwwMessage>
+    cww_set_msg(com + 0, lp, "destroy", "")
+    cww_set_msg(com + 1, lp, "set_region", "?o")
+    let coe = (&mut (*lp).confined_events[0]) as CPtr<CwwMessage>
+    cww_set_msg(coe + 0, lp, "confined", "")
+    cww_set_msg(coe + 1, lp, "unconfined", "")
+    cww_set_interface(
+        (&mut (*lp).confined_type) as CPtr<CwwInterface>,
+        lp,
+        "zwp_confined_pointer_v1",
+        1,
+        2,
+        com,
+        2,
+        coe,
+    )
+    let lm = (&mut (*lp).locked_methods[0]) as CPtr<CwwMessage>
+    cww_set_msg(lm + 0, lp, "destroy", "")
+    cww_set_msg(lm + 1, lp, "set_cursor_position_hint", "ff")
+    cww_set_msg(lm + 2, lp, "set_region", "?o")
+    let le = (&mut (*lp).locked_events[0]) as CPtr<CwwMessage>
+    cww_set_msg(le + 0, lp, "locked", "")
+    cww_set_msg(le + 1, lp, "unlocked", "")
+    cww_set_interface(
+        (&mut (*lp).locked_type) as CPtr<CwwInterface>,
+        lp,
+        "zwp_locked_pointer_v1",
+        1,
+        3,
+        lm,
+        2,
+        le,
+    )
+    let rm = (&mut (*lp).relative_methods[0]) as CPtr<CwwMessage>
+    cww_set_msg(rm + 0, lp, "destroy", "")
+    let re = (&mut (*lp).relative_events[0]) as CPtr<CwwMessage>
+    cww_set_msg(re + 0, lp, "relative_motion", "uuffff")
+    cww_set_interface(
+        (&mut (*lp).relative_type) as CPtr<CwwInterface>,
+        lp,
+        "zwp_relative_pointer_v1",
+        1,
+        1,
+        rm,
+        1,
+        re,
+    )
+    (*lp).confined_constructor[0] = (&mut (*lp).confined_type) as CPtr<CwwInterface>
+    (*lp).confined_constructor[1] = (*lp).api.surface
+    (*lp).confined_constructor[2] = (*lp).api.pointer
+    (*lp).confined_constructor[3] = (*lp).api.region
+    (*lp).confined_constructor[4] = CPtr.null()
+    (*lp).locked_constructor[0] = (&mut (*lp).locked_type) as CPtr<CwwInterface>
+    (*lp).locked_constructor[1] = (*lp).api.surface
+    (*lp).locked_constructor[2] = (*lp).api.pointer
+    (*lp).locked_constructor[3] = (*lp).api.region
+    (*lp).locked_constructor[4] = CPtr.null()
+    let ctm = (&mut (*lp).constraints_methods[0]) as CPtr<CwwMessage>
+    cww_set_msg(ctm + 0, lp, "destroy", "")
+    cww_set_msg(ctm + 1, lp, "lock_pointer", "noo?ou")
+    cww_set_msg(ctm + 2, lp, "confine_pointer", "noo?ou")
+    (*(ctm + 1)).types = (&mut (*lp).locked_constructor[0]) as CPtr<CPtr<CwwInterface>>
+    (*(ctm + 2)).types = (&mut (*lp).confined_constructor[0]) as CPtr<CPtr<CwwInterface>>
+    cww_set_interface(
+        (&mut (*lp).constraints_type) as CPtr<CwwInterface>,
+        lp,
+        "zwp_pointer_constraints_v1",
+        1,
+        3,
+        ctm,
+        0,
+        CPtr.null(),
+    )
+    (*lp).relative_constructor[0] = (&mut (*lp).relative_type) as CPtr<CwwInterface>
+    (*lp).relative_constructor[1] = (*lp).api.pointer
+    let rmm = (&mut (*lp).relative_manager_methods[0]) as CPtr<CwwMessage>
+    cww_set_msg(rmm + 0, lp, "destroy", "")
+    cww_set_msg(rmm + 1, lp, "get_relative_pointer", "no")
+    (*(rmm + 1)).types = (&mut (*lp).relative_constructor[0]) as CPtr<CPtr<CwwInterface>>
+    cww_set_interface(
+        (&mut (*lp).relative_manager_type) as CPtr<CwwInterface>,
+        lp,
+        "zwp_relative_pointer_manager_v1",
+        1,
+        2,
+        rmm,
+        0,
+        CPtr.null(),
+    )
+}
+
+priv unsafe fn cww_export_protocol(lp: CPtr<CwwLoop>) {
+    (*lp).export_constructor[0] = (&mut (*lp).exported_type) as CPtr<CwwInterface>
+    (*lp).export_constructor[1] = (*lp).api.surface
+    let em = (&mut (*lp).export_methods[0]) as CPtr<CwwMessage>
+    cww_set_msg(em + 0, lp, "destroy", "")
+    cww_set_msg(em + 1, lp, "export_toplevel", "no")
+    (*(em + 1)).types = (&mut (*lp).export_constructor[0]) as CPtr<CPtr<CwwInterface>>
+    cww_set_interface(
+        (&mut (*lp).export_type) as CPtr<CwwInterface>,
+        lp,
+        "zxdg_exporter_v2",
+        1,
+        2,
+        em,
+        0,
+        CPtr.null(),
+    )
+    let xm = (&mut (*lp).exported_methods[0]) as CPtr<CwwMessage>
+    cww_set_msg(xm + 0, lp, "destroy", "")
+    let xe = (&mut (*lp).exported_events[0]) as CPtr<CwwMessage>
+    cww_set_msg(xe + 0, lp, "handle", "s")
+    cww_set_interface(
+        (&mut (*lp).exported_type) as CPtr<CwwInterface>,
+        lp,
+        "zxdg_exported_v2",
+        1,
+        1,
+        xm,
+        1,
+        xe,
+    )
+}
+
+priv unsafe fn cww_init_static_strings(lp: CPtr<CwwLoop>) {
+    (*lp).file_mime = cww_intern(lp, "text/uri-list")
+    (*lp).clip_utf8 = cww_intern(lp, "text/plain;charset=utf-8")
+    (*lp).clip_x11_utf8 = cww_intern(lp, "UTF8_STRING")
+    (*lp).clip_plain = cww_intern(lp, "text/plain")
+    (*lp).clip_png = cww_intern(lp, "image/png")
+    (*lp).mod_names[0] = cww_intern(lp, "Shift")
+    (*lp).mod_names[1] = cww_intern(lp, "Control")
+    (*lp).mod_names[2] = cww_intern(lp, "Mod1")
+    (*lp).mod_names[3] = cww_intern(lp, "Mod4")
+    (*lp).mod_names[4] = cww_intern(lp, "Lock")
+    (*lp).mod_names[5] = cww_intern(lp, "Mod2")
+}
+
+priv unsafe fn cww_init_listeners(lp: CPtr<CwwLoop>) {
+    (*lp).shell_listener = CwwShellListener { ping: cww_ping }
+    (*lp).shm_listener = CwwShmListener { format: cww_shm_format }
+    (*lp).registry_listener = CwwRegistryListener { global: cww_global, remove: cww_global_remove }
+    (*lp).toplevel_listener = CwwToplevelListener { configure: cww_toplevel_configure, close: cww_toplevel_close }
+    (*lp).xdg_surface_listener = CwwXdgSurfaceListener { configure: cww_configure }
+    (*lp).wl_surface_listener = CwwSurfaceListener { enter: cww_wl_surface_enter, leave: cww_wl_surface_leave }
+    (*lp).output_listener = CwwOutputListener {
+        geometry: cww_output_geometry,
+        mode: cww_output_mode,
+        done: cww_output_done,
+        scale: cww_output_scale,
+    }
+    (*lp).fraction_listener = CwwFractionListener { preferred: cww_preferred_scale }
+    (*lp).buffer_listener = CwwBufferListener { release: cww_release }
+    (*lp).pointer_listener = CwwPointerListener {
+        enter: cww_pointer_enter,
+        leave: cww_pointer_leave,
+        motion: cww_pointer_motion,
+        button: cww_pointer_button,
+        axis: cww_pointer_axis,
+        frame: cww_pointer_frame,
+        source: cww_pointer_source,
+        stop: cww_pointer_stop,
+        discrete: cww_pointer_discrete,
+    }
+    (*lp).keyboard_listener = CwwKeyboardListener {
+        keymap: cww_keymap,
+        enter: cww_keyboard_enter,
+        leave: cww_keyboard_leave,
+        key: cww_keyboard_key,
+        modifiers: cww_keyboard_modifiers,
+        repeat: cww_keyboard_repeat,
+    }
+    (*lp).touch_listener = CwwTouchListener {
+        down: cww_touch_down,
+        up: cww_touch_up,
+        motion: cww_touch_motion,
+        frame: cww_touch_frame,
+        cancel: cww_touch_cancel,
+    }
+    (*lp).seat_listener = CwwSeatListener { capabilities: cww_seat_capabilities, name: cww_seat_name }
+    (*lp).ime_listener = CwwImeListener {
+        enter: cww_ime_enter,
+        leave: cww_ime_leave,
+        preedit: cww_ime_preedit,
+        commit: cww_ime_commit,
+        delete_text: cww_ime_delete,
+        done: cww_ime_done,
+    }
+    (*lp).offer_listener = CwwOfferListener {
+        offer: cww_offer_mime,
+        actions: cww_offer_actions,
+        action: cww_offer_action,
+    }
+    (*lp).data_listener = CwwDataListener {
+        offer: cww_data_offer,
+        enter: cww_drag_enter,
+        leave: cww_drag_leave,
+        motion: cww_drag_motion,
+        drop: cww_data_drop,
+        selection: cww_data_selection,
+    }
+    (*lp).clip_listener = CwwClipListener {
+        target: cww_clip_target,
+        send: cww_clip_send,
+        cancelled: cww_clip_cancelled,
+        dnd_drop_performed: cww_clip_noop,
+        dnd_finished: cww_clip_noop,
+        action: cww_clip_action,
+    }
+    (*lp).confined_listener = CwwConfinedListener { confined: cww_confined, unconfined: cww_unconfined }
+    (*lp).locked_listener = CwwLockedListener { locked: cww_locked, unlocked: cww_unlocked }
+    (*lp).relative_listener = CwwRelativeListener { motion: cww_relative_motion }
+    (*lp).export_listener = CwwExportListener { handle: cww_export_handle }
+}
+
+priv unsafe fn cww_load(api: CPtr<CwwApi>): i32 {
+    let lib = cww_dlopen_name("libwayland-client.so.0", CWW_RTLD_NOW_LOCAL)
+    (*api).lib = lib
+    if lib.is_null() {
+        return 0
+    }
+    let p = cww_dlsym_name(lib, "wl_display_connect")
+    if p.is_null() {
+        return 0
+    }
+    (*api).connect = p as c fn(CPtr<CChar>): CPtr<CVoid>
+    let p = cww_dlsym_name(lib, "wl_display_disconnect")
+    if p.is_null() {
+        return 0
+    }
+    (*api).disconnect = p as c fn(CPtr<CVoid>)
+    let p = cww_dlsym_name(lib, "wl_display_get_fd")
+    if p.is_null() {
+        return 0
+    }
+    (*api).fd = p as c fn(CPtr<CVoid>): i32
+    let p = cww_dlsym_name(lib, "wl_display_roundtrip")
+    if p.is_null() {
+        return 0
+    }
+    (*api).roundtrip = p as c fn(CPtr<CVoid>): i32
+    let p = cww_dlsym_name(lib, "wl_display_dispatch_pending")
+    if p.is_null() {
+        return 0
+    }
+    (*api).dispatch_pending = p as c fn(CPtr<CVoid>): i32
+    let p = cww_dlsym_name(lib, "wl_display_prepare_read")
+    if p.is_null() {
+        return 0
+    }
+    (*api).prepare_read = p as c fn(CPtr<CVoid>): i32
+    let p = cww_dlsym_name(lib, "wl_display_cancel_read")
+    if p.is_null() {
+        return 0
+    }
+    (*api).cancel_read = p as c fn(CPtr<CVoid>)
+    let p = cww_dlsym_name(lib, "wl_display_read_events")
+    if p.is_null() {
+        return 0
+    }
+    (*api).read_events = p as c fn(CPtr<CVoid>): i32
+    let p = cww_dlsym_name(lib, "wl_display_flush")
+    if p.is_null() {
+        return 0
+    }
+    (*api).flush = p as c fn(CPtr<CVoid>): i32
+    let p = cww_dlsym_name(lib, "wl_proxy_add_listener")
+    if p.is_null() {
+        return 0
+    }
+    (*api).listen = p as c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>): i32
+    let p = cww_dlsym_name(lib, "wl_proxy_get_version")
+    if p.is_null() {
+        return 0
+    }
+    (*api).version = p as c fn(CPtr<CVoid>): u32
+    let p = cww_dlsym_name(lib, "wl_proxy_destroy")
+    if p.is_null() {
+        return 0
+    }
+    (*api).destroy = p as c fn(CPtr<CVoid>)
+    let p = cww_dlsym_name(lib, "wl_proxy_marshal_flags")
+    if p.is_null() {
+        return 0
+    }
+    (*api).marshal = p as c fn(CPtr<CVoid>, u32, CPtr<CwwInterface>, u32, u32, ...): CPtr<CVoid>
+    let p = cww_dlsym_name(lib, "wl_registry_interface")
+    if p.is_null() {
+        return 0
+    }
+    (*api).registry = p as CPtr<CwwInterface>
+    let p = cww_dlsym_name(lib, "wl_compositor_interface")
+    if p.is_null() {
+        return 0
+    }
+    (*api).compositor = p as CPtr<CwwInterface>
+    let p = cww_dlsym_name(lib, "wl_surface_interface")
+    if p.is_null() {
+        return 0
+    }
+    (*api).surface = p as CPtr<CwwInterface>
+    let p = cww_dlsym_name(lib, "wl_shm_interface")
+    if p.is_null() {
+        return 0
+    }
+    (*api).shm = p as CPtr<CwwInterface>
+    let p = cww_dlsym_name(lib, "wl_shm_pool_interface")
+    if p.is_null() {
+        return 0
+    }
+    (*api).pool = p as CPtr<CwwInterface>
+    let p = cww_dlsym_name(lib, "wl_buffer_interface")
+    if p.is_null() {
+        return 0
+    }
+    (*api).buffer = p as CPtr<CwwInterface>
+    let p = cww_dlsym_name(lib, "wl_seat_interface")
+    if p.is_null() {
+        return 0
+    }
+    (*api).seat = p as CPtr<CwwInterface>
+    let p = cww_dlsym_name(lib, "wl_pointer_interface")
+    if p.is_null() {
+        return 0
+    }
+    (*api).pointer = p as CPtr<CwwInterface>
+    let p = cww_dlsym_name(lib, "wl_keyboard_interface")
+    if p.is_null() {
+        return 0
+    }
+    (*api).keyboard = p as CPtr<CwwInterface>
+    let p = cww_dlsym_name(lib, "wl_touch_interface")
+    if p.is_null() {
+        return 0
+    }
+    (*api).touch = p as CPtr<CwwInterface>
+    let p = cww_dlsym_name(lib, "wl_output_interface")
+    if p.is_null() {
+        return 0
+    }
+    (*api).output = p as CPtr<CwwInterface>
+    let p = cww_dlsym_name(lib, "wl_region_interface")
+    if p.is_null() {
+        return 0
+    }
+    (*api).region = p as CPtr<CwwInterface>
+    let p = cww_dlsym_name(lib, "wl_data_device_manager_interface")
+    if p.is_null() {
+        return 0
+    }
+    (*api).data_manager = p as CPtr<CwwInterface>
+    let p = cww_dlsym_name(lib, "wl_data_device_interface")
+    if p.is_null() {
+        return 0
+    }
+    (*api).data_device = p as CPtr<CwwInterface>
+    let p = cww_dlsym_name(lib, "wl_data_source_interface")
+    if p.is_null() {
+        return 0
+    }
+    (*api).data_source = p as CPtr<CwwInterface>
+    1
+}
+
+priv unsafe fn cww_close(lp: CPtr<CwwLoop>) {
+    if lp.is_null() {
+        return
+    }
+    cw_pad_close((&mut (*lp).gamepads) as CPtr<CwGamepads>)
+    cw_portal_close((&mut (*lp).portal) as CPtr<CwPortal>)
+    cw_desktop_close((&mut (*lp).desktop) as CPtr<CwDesktop>)
+    while !(*lp).windows.is_null() {
+        let w = (*lp).windows
+        (*lp).windows = (*w).next
+        cww_clear_window(lp, w)
+    }
+    if !(*lp).display.is_null() {
+        cww_clear_seat(lp)
+        cww_clear_cursor(lp)
+        cww_dispose(lp, (*lp).exporter, 0)
+        cww_dispose(lp, (*lp).dialog_manager, 0)
+        cww_dispose(lp, (*lp).relative_manager, 0)
+        cww_dispose(lp, (*lp).constraints, 0)
+        if !(*lp).data_manager.is_null() {
+            let api = (*lp).api
+            api.destroy((*lp).data_manager)
+        }
+        cww_dispose(lp, (*lp).ime_manager, 0)
+        let mut i: usize = 0
+        while i < CWW_OUTPUT_CAP {
+            cww_remove_output(lp, i)
+            i += 1
+        }
+        cww_dispose(lp, (*lp).fraction_manager, 0)
+        cww_dispose(lp, (*lp).viewporter, 0)
+        cww_dispose(lp, (*lp).shell, 0)
+        if !(*lp).shm.is_null() {
+            let api = (*lp).api
+            api.destroy((*lp).shm)
+        }
+        if !(*lp).compositor.is_null() {
+            let api = (*lp).api
+            api.destroy((*lp).compositor)
+        }
+        if !(*lp).registry.is_null() {
+            let api = (*lp).api
+            api.destroy((*lp).registry)
+        }
+        let api = (*lp).api
+        api.disconnect((*lp).display)
+    }
+    if !(*lp).xkb.lib.is_null() {
+        let _ = cw_dlclose((*lp).xkb.lib)
+    }
+    if !(*lp).api.lib.is_null() {
+        let _ = cw_dlclose((*lp).api.lib)
+    }
+    if !(*lp).strings.is_null() {
+        cw_free_ptr((*lp).strings)
+    }
+    cw_free_ptr(lp as CPtr<u8>)
+}
+
+priv unsafe fn cww_open(): CPtr<CVoid> {
+    let lp = cw_zalloc(1, CwwLoop.size()) as CPtr<CwwLoop>
+    if lp.is_null() {
+        let _ = cw_fail_str("could not allocate Wayland lp")
+        return CPtr.null()
+    }
+    (*lp).drop_fd = -1
+    (*lp).strings = cw_alloc(CWW_STRING_POOL)
+    if (*lp).strings.is_null() {
+        let _ = cw_fail_str("could not allocate Wayland lp")
+        cww_close(lp)
+        return CPtr.null()
+    }
+    (*lp).strings_used = 0
+    if cww_load((&mut (*lp).api) as CPtr<CwwApi>) == 0 {
+        let _ = cw_fail_str("system Wayland client library is missing required symbols")
+        cww_close(lp)
+        return CPtr.null()
+    }
+    cww_protocol(lp)
+    cww_scale_protocol(lp)
+    cww_ime_protocol(lp)
+    cww_cursor_protocol(lp)
+    cww_export_protocol(lp)
+    cww_init_listeners(lp)
+    cww_init_static_strings(lp)
+    let api = (*lp).api
+    (*lp).display = api.connect(CPtr<CChar>.null())
+    if (*lp).display.is_null() {
+        let _ = cw_fail_str("could not connect to Wayland compositor")
+        cww_close(lp)
+        return CPtr.null()
+    }
+    (*lp).registry = api.marshal((*lp).display, 1, api.registry, 1, 0, CPtr<CVoid>.null())
+    if (*lp).registry.is_null()
+        || api.listen(
+            (*lp).registry,
+            (&mut (*lp).registry_listener) as CPtr<CVoid>,
+            lp as CPtr<CVoid>,
+        ) <
+            0
+        || api.roundtrip((*lp).display) < 0
+        || (*lp).compositor.is_null()
+        || (*lp).shm.is_null()
+        || (*lp).shell.is_null() {
+        let _ = cw_fail_str("Wayland compositor lacks required wl_compositor, wl_shm, or xdg_wm_base")
+        cww_close(lp)
+        return CPtr.null()
+    }
+    cw_desktop_watch((&mut (*lp).desktop) as CPtr<CwDesktop>)
+    lp as CPtr<CVoid>
+}
+
+priv fn cww_bit(index: usize): u32 {
+    (1 as u32) << (index as u32)
+}
+
+priv unsafe fn cww_dispose(lp: CPtr<CwwLoop>, proxy: CPtr<CVoid>, opcode: u32) {
+    if !proxy.is_null() {
+        let api = (*lp).api
+        let version = api.version(proxy)
+        let _ = api.marshal(proxy, opcode, CPtr<CwwInterface>.null(), version, 1)
+    }
+}
+
+priv unsafe fn cww_request0(lp: CPtr<CwwLoop>, proxy: CPtr<CVoid>, opcode: u32) {
+    let api = (*lp).api
+    let version = api.version(proxy)
+    let _ = api.marshal(proxy, opcode, CPtr<CwwInterface>.null(), version, 0)
+}
+
+priv c fn cww_ping(data: CPtr<CVoid>, shell: CPtr<CVoid>, serial: u32) {
+    unsafe {
+        let lp = data as CPtr<CwwLoop>
+        let api = (*lp).api
+        let version = api.version(shell)
+        let _ = api.marshal(shell, 3, CPtr<CwwInterface>.null(), version, 0, serial)
+    }
+}
+priv c fn cww_shm_format(data: CPtr<CVoid>, shm: CPtr<CVoid>, format: u32) {
+    unsafe {
+        let _ = data
+        let _ = shm
+        let _ = format
+    }
+}
+priv c fn cww_global(
+    data: CPtr<CVoid>,
+    registry: CPtr<CVoid>,
+    name: u32,
+    iface: CPtr<CChar>,
+    version: u32,
+) {
+    unsafe {
+        let lp = data as CPtr<CwwLoop>
+        let api = (*lp).api
+        let mut type_ptr: CPtr<CwwInterface> = CPtr.null()
+        let mut slot: i32 = 0
+        if cww_streq(iface, "wl_compositor") != 0 {
+            type_ptr = api.compositor
+            slot = 1
+        } else if cww_streq(iface, "wl_shm") != 0 {
+            type_ptr = api.shm
+            slot = 2
+        } else if cww_streq(iface, "xdg_wm_base") != 0 {
+            type_ptr = (&mut (*lp).shell_type) as CPtr<CwwInterface>
+            slot = 3
+        }
+        if slot == 0 && cww_streq(iface, "wl_output") != 0 {
+            if version >= 1 {
+                cww_add_output(lp, registry, name, version)
+            }
+            return
+        }
+        if slot == 0 && cww_streq(iface, "wp_viewporter") != 0 {
+            type_ptr = (&mut (*lp).viewporter_type) as CPtr<CwwInterface>
+            slot = 4
+        } else if slot == 0 && cww_streq(iface, "wp_fractional_scale_manager_v1") != 0 {
+            type_ptr = (&mut (*lp).fraction_manager_type) as CPtr<CwwInterface>
+            slot = 5
+        }
+        if slot == 0 && cww_streq(iface, "zwp_text_input_manager_v3") != 0 {
+            type_ptr = (&mut (*lp).ime_manager_type) as CPtr<CwwInterface>
+            slot = 6
+        }
+        if slot == 0 && cww_streq(iface, "wp_cursor_shape_manager_v1") != 0 {
+            type_ptr = (&mut (*lp).cursor_manager_type) as CPtr<CwwInterface>
+            slot = 7
+        }
+        if slot == 0 && cww_streq(iface, "xdg_wm_dialog_v1") != 0 {
+            type_ptr = (&mut (*lp).dialog_manager_type) as CPtr<CwwInterface>
+            slot = 8
+        } else if slot == 0 && cww_streq(iface, "zwp_pointer_constraints_v1") != 0 {
+            type_ptr = (&mut (*lp).constraints_type) as CPtr<CwwInterface>
+            slot = 9
+        } else if slot == 0 && cww_streq(iface, "zwp_relative_pointer_manager_v1") != 0 {
+            type_ptr = (&mut (*lp).relative_manager_type) as CPtr<CwwInterface>
+            slot = 10
+        }
+        if slot == 0 && cww_streq(iface, "zxdg_exporter_v2") != 0 {
+            type_ptr = (&mut (*lp).export_type) as CPtr<CwwInterface>
+            slot = 11
+        }
+        if slot == 0 && cww_streq(iface, "wl_data_device_manager") != 0 {
+            type_ptr = api.data_manager
+            slot = 12
+        }
+        if slot == 0 && cww_streq(iface, "wl_seat") != 0 && (*lp).seat.is_null() && version >= 1 {
+            let bind_version: u32 = if version > 5 { 5 } else { version }
+            let seat_type = api.seat
+            let created = api.marshal(
+                registry,
+                0,
+                seat_type,
+                bind_version,
+                0,
+                name,
+                (*seat_type).name,
+                bind_version,
+                CPtr<CVoid>.null(),
+            )
+            (*lp).seat = created
+            if !created.is_null() {
+                (*lp).seat_name = name
+                if api.listen(
+                    created,
+                    (&mut (*lp).seat_listener) as CPtr<CVoid>,
+                    lp as CPtr<CVoid>,
+                ) <
+                    0 {
+                    cww_clear_seat(lp)
+                } else {
+                    cww_bind_ime(lp)
+                    cww_bind_data_device(lp)
+                }
+            }
+            return
+        }
+        if slot == 0 || version < 1 {
+            return
+        }
+        let mut already: bool = false
+        if slot == 1 {
+            already = !(*lp).compositor.is_null()
+        } else if slot == 2 {
+            already = !(*lp).shm.is_null()
+        } else if slot == 3 {
+            already = !(*lp).shell.is_null()
+        } else if slot == 4 {
+            already = !(*lp).viewporter.is_null()
+        } else if slot == 5 {
+            already = !(*lp).fraction_manager.is_null()
+        } else if slot == 6 {
+            already = !(*lp).ime_manager.is_null()
+        } else if slot == 7 {
+            already = !(*lp).cursor_manager.is_null()
+        } else if slot == 8 {
+            already = !(*lp).dialog_manager.is_null()
+        } else if slot == 9 {
+            already = !(*lp).constraints.is_null()
+        } else if slot == 10 {
+            already = !(*lp).relative_manager.is_null()
+        } else if slot == 11 {
+            already = !(*lp).exporter.is_null()
+        } else if slot == 12 {
+            already = !(*lp).data_manager.is_null()
+        }
+        if already {
+            return
+        }
+        let bound_version: u32 = if slot == 1 {
+            if version > 4 {
+                4
+            } else {
+                version
+            }
+        } else if slot == 12 {
+            if version > 3 {
+                3
+            } else {
+                version
+            }
+        } else {
+            1
+        }
+        let type_name = (*type_ptr).name
+        let created = api.marshal(
+            registry,
+            0,
+            type_ptr,
+            bound_version,
+            0,
+            name,
+            type_name,
+            bound_version,
+            CPtr<CVoid>.null(),
+        )
+        if slot == 1 {
+            (*lp).compositor = created
+        } else if slot == 2 {
+            (*lp).shm = created
+        } else if slot == 3 {
+            (*lp).shell = created
+        } else if slot == 4 {
+            (*lp).viewporter = created
+        } else if slot == 5 {
+            (*lp).fraction_manager = created
+        } else if slot == 6 {
+            (*lp).ime_manager = created
+        } else if slot == 7 {
+            (*lp).cursor_manager = created
+        } else if slot == 8 {
+            (*lp).dialog_manager = created
+        } else if slot == 9 {
+            (*lp).constraints = created
+        } else if slot == 10 {
+            (*lp).relative_manager = created
+        } else if slot == 11 {
+            (*lp).exporter = created
+        } else if slot == 12 {
+            (*lp).data_manager = created
+        }
+        if created.is_null() {
+            return
+        }
+        if slot == 9 {
+            (*lp).constraints_name = name
+        }
+        if slot == 10 {
+            (*lp).relative_manager_name = name
+        }
+        if slot == 6 {
+            cww_bind_ime(lp)
+        }
+        if slot == 12 {
+            cww_bind_data_device(lp)
+        }
+        if slot == 3
+            && api.listen(
+                created,
+                (&mut (*lp).shell_listener) as CPtr<CVoid>,
+                lp as CPtr<CVoid>,
+            ) <
+                0 {
+            cww_dispose(lp, created, 0)
+            (*lp).shell = CPtr.null()
+        } else if slot == 2
+            && api.listen(
+                created,
+                (&mut (*lp).shm_listener) as CPtr<CVoid>,
+                lp as CPtr<CVoid>,
+            ) <
+                0 {
+            api.destroy(created)
+            (*lp).shm = CPtr.null()
+        }
+    }
+}
+priv c fn cww_global_remove(data: CPtr<CVoid>, registry: CPtr<CVoid>, name: u32) {
+    unsafe {
+        let _ = registry
+        let lp = data as CPtr<CwwLoop>
+        if !(*lp).seat.is_null() && (*lp).seat_name == name {
+            cww_clear_seat(lp)
+        }
+        if !(*lp).constraints.is_null() && (*lp).constraints_name == name {
+            let mut w = (*lp).windows
+            while !w.is_null() {
+                cww_release_lock(w)
+                cww_release_confinement(w)
+                if (*w).cursor_grab == CWW_GRAB_CONFINED {
+                    (*w).cursor_grab = CWW_GRAB_NONE
+                }
+                w = (*w).next
+            }
+            cww_dispose(lp, (*lp).constraints, 0)
+            (*lp).constraints = CPtr.null()
+            (*lp).constraints_name = 0
+        }
+        if !(*lp).relative_manager.is_null() && (*lp).relative_manager_name == name {
+            let mut w = (*lp).windows
+            while !w.is_null() {
+                cww_release_lock(w)
+                w = (*w).next
+            }
+            cww_dispose(lp, (*lp).relative_manager, 0)
+            (*lp).relative_manager = CPtr.null()
+            (*lp).relative_manager_name = 0
+        }
+        let mut i: usize = 0
+        while i < CWW_OUTPUT_CAP {
+            let out = (&mut (*lp).outputs[i]) as CPtr<CwwOutput>
+            if !(*out).proxy.is_null() && (*out).name == name {
+                cww_remove_output(lp, i)
+            }
+            i += 1
+        }
+    }
+}
+priv c fn cww_toplevel_configure(
+    data: CPtr<CVoid>,
+    toplevel: CPtr<CVoid>,
+    width: i32,
+    height: i32,
+    states: CPtr<CwwArray>,
+) {
+    unsafe {
+        let _ = toplevel
+        let w = data as CPtr<CwwWindow>
+        (*w).pending_width = width
+        (*w).pending_height = height
+        (*w).pending_maximized = 0
+        (*w).pending_focus = 0
+        let size = (*states).size
+        if size % 4 == 0 {
+            let raw = (*states).data as CPtr<u8>
+            let mut offset: usize = 0
+            while offset < size {
+                let state = *((raw + offset) as CPtr<u32>)
+                if state == 1 {
+                    (*w).pending_maximized = 1
+                }
+                if state == 4 {
+                    (*w).pending_focus = 1
+                }
+                offset += 4
+            }
+        }
+    }
+}
+priv c fn cww_toplevel_close(data: CPtr<CVoid>, toplevel: CPtr<CVoid>) {
+    unsafe {
+        let _ = toplevel
+        let w = data as CPtr<CwwWindow>
+        (*w).close_requested = 1
+    }
+}
+priv c fn cww_configure(data: CPtr<CVoid>, xdg_surface: CPtr<CVoid>, serial: u32) {
+    unsafe {
+        let w = data as CPtr<CwwWindow>
+        let lp = (*w).loop_ptr
+        let api = (*lp).api
+        let version = api.version(xdg_surface)
+        let _ = api.marshal(xdg_surface, 4, CPtr<CwwInterface>.null(), version, 0, serial)
+        let width = if (*w).pending_width > 0 { (*w).pending_width } else { (*w).width }
+        let height = if (*w).pending_height > 0 { (*w).pending_height } else { (*w).height }
+        if width != (*w).width || height != (*w).height || (*w).configured == 0 {
+            (*w).width = width
+            (*w).height = height
+            (*w).resize = 1
+            cww_scale_geometry(w)
+        }
+        if (*w).focused != (*w).pending_focus {
+            (*w).focused = (*w).pending_focus
+            if (*w).focused == 0 {
+                cww_release_lock(w)
+            }
+            (*w).focus = 1
+        }
+        (*w).maximized = (*w).pending_maximized
+        (*w).configured = (*w).visible
+        (*w).redraw = (*w).visible
+    }
+}
+priv unsafe fn cww_limits(w: CPtr<CwwWindow>) {
+    let lp = (*w).loop_ptr
+    let api = (*lp).api
+    let version = api.version((*w).toplevel)
+    let _ = api.marshal(
+        (*w).toplevel,
+        7,
+        CPtr<CwwInterface>.null(),
+        version,
+        0,
+        (*w).max_width,
+        (*w).max_height,
+    )
+    let _ = api.marshal(
+        (*w).toplevel,
+        8,
+        CPtr<CwwInterface>.null(),
+        version,
+        0,
+        (*w).min_width,
+        (*w).min_height,
+    )
+}
+
+priv fn cww_pixels(units: i32, scale: u32): i32 {
+    let value = ((units as i64) * (scale as i64) + 60) / 120
+    if value > CWW_INT_MAX {
+        2147483647
+    } else if value > 0 {
+        value as i32
+    } else {
+        1
+    }
+}
+
+priv fn cww_logical(pixels: i32, scale: u32): i32 {
+    let value = ((pixels as i64) * 120 + (scale / 2) as i64) / (scale as i64)
+    if value > CWW_INT_MAX {
+        2147483647
+    } else if value > 0 {
+        value as i32
+    } else {
+        1
+    }
+}
+
+priv unsafe fn cww_scale_geometry(w: CPtr<CwwWindow>) {
+    let lp = (*w).loop_ptr
+    let api = (*lp).api
+    if !(*w).viewport.is_null() {
+        let version = api.version((*w).viewport)
+        let _ = api.marshal(
+            (*w).viewport,
+            2,
+            CPtr<CwwInterface>.null(),
+            version,
+            0,
+            (*w).width,
+            (*w).height,
+        )
+    }
+    if api.version((*w).surface) >= 3 {
+        let scale: i32 = if !(*w).viewport.is_null() { 1 } else { ((*w).scale_120 / 120) as i32 }
+        let version = api.version((*w).surface)
+        let _ = api.marshal((*w).surface, 8, CPtr<CwwInterface>.null(), version, 0, scale)
+    }
+}
+
+priv unsafe fn cww_update_scale(w: CPtr<CwwWindow>) {
+    let lp = (*w).loop_ptr
+    let api = (*lp).api
+    let mut scale: u32 = 120
+    if !(*w).viewport.is_null() && (*w).preferred_scale_120 != 0 {
+        scale = (*w).preferred_scale_120
+    } else if !(*w).viewport.is_null() || api.version((*w).surface) >= 3 {
+        let mut i: usize = 0
+        while i < CWW_OUTPUT_CAP {
+            if ((*w).outputs & cww_bit(i)) != 0 {
+                let outs = (&mut (*lp).outputs[0]) as CPtr<CwwOutput>
+                let output_scale = (*(outs + i)).scale * 120
+                if output_scale > scale {
+                    scale = output_scale
+                }
+            }
+            i += 1
+        }
+    }
+    if scale == (*w).scale_120 {
+        return
+    }
+    (*w).scale_120 = scale
+    cww_scale_geometry(w)
+    cww_ime_sync(w, 1)
+    (*w).scale_changed = 1
+    (*w).resize = 1
+    (*w).redraw = 1
+}
+
+priv c fn cww_output_geometry(
+    data: CPtr<CVoid>,
+    p: CPtr<CVoid>,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    subpixel: i32,
+    make: CPtr<CChar>,
+    model: CPtr<CChar>,
+    transform: i32,
+) {
+    unsafe {
+        let _ = data
+        let _ = p
+        let _ = x
+        let _ = y
+        let _ = width
+        let _ = height
+        let _ = subpixel
+        let _ = make
+        let _ = model
+        let _ = transform
+    }
+}
+priv c fn cww_output_mode(
+    data: CPtr<CVoid>,
+    p: CPtr<CVoid>,
+    flags: u32,
+    width: i32,
+    height: i32,
+    refresh: i32,
+) {
+    unsafe {
+        let _ = data
+        let _ = p
+        let _ = flags
+        let _ = width
+        let _ = height
+        let _ = refresh
+    }
+}
+priv c fn cww_output_done(data: CPtr<CVoid>, p: CPtr<CVoid>) {
+    unsafe {
+        let _ = p
+        let output = data as CPtr<CwwOutput>
+        if (*output).next_scale == 0 || (*output).scale == (*output).next_scale {
+            return
+        }
+        (*output).scale = (*output).next_scale
+        let lp = (*output).loop_ptr
+        let mut mask: u32 = 0
+        let outputs = (&mut (*lp).outputs[0]) as CPtr<CwwOutput>
+        let mut i: usize = 0
+        while i < CWW_OUTPUT_CAP {
+            if (outputs + i) == output {
+                mask = cww_bit(i)
+            }
+            i += 1
+        }
+        let mut w = (*lp).windows
+        while !w.is_null() {
+            if ((*w).outputs & mask) != 0 {
+                cww_update_scale(w)
+            }
+            w = (*w).next
+        }
+    }
+}
+priv c fn cww_output_scale(data: CPtr<CVoid>, p: CPtr<CVoid>, factor: i32) {
+    unsafe {
+        let _ = p
+        let output = data as CPtr<CwwOutput>
+        if factor >= 1 && factor <= 16 {
+            (*output).next_scale = factor as u32
+        }
+    }
+}
+priv unsafe fn cww_remove_output(lp: CPtr<CwwLoop>, index: usize) {
+    let output = (&mut (*lp).outputs[index]) as CPtr<CwwOutput>
+    if (*output).proxy.is_null() {
+        return
+    }
+    let api = (*lp).api
+    if api.version((*output).proxy) >= 3 {
+        cww_dispose(lp, (*output).proxy, 0)
+    } else {
+        api.destroy((*output).proxy)
+    }
+    cw_memset(output as CPtr<u8>, 0, CwwOutput.size())
+    let mask = cww_bit(index)
+    let mut w = (*lp).windows
+    while !w.is_null() {
+        if ((*w).outputs & mask) != 0 {
+            (*w).outputs = (*w).outputs & (CWW_U32_MAX ^ mask)
+            cww_update_scale(w)
+        }
+        w = (*w).next
+    }
+}
+
+priv unsafe fn cww_add_output(
+    lp: CPtr<CwwLoop>,
+    registry: CPtr<CVoid>,
+    name: u32,
+    version: u32,
+) {
+    let mut i: usize = 0
+    while i < CWW_OUTPUT_CAP {
+        let output = (&mut (*lp).outputs[i]) as CPtr<CwwOutput>
+        if !(*output).proxy.is_null() {
+            i += 1
+            continue
+        }
+        let mut v = version
+        if v > 3 {
+            v = 3
+        }
+        let api = (*lp).api
+        let out_type = api.output
+        (*output).proxy = api.marshal(
+            registry,
+            0,
+            out_type,
+            v,
+            0,
+            name,
+            (*out_type).name,
+            v,
+            CPtr<CVoid>.null(),
+        )
+        if (*output).proxy.is_null() {
+            return
+        }
+        (*output).loop_ptr = lp
+        (*output).name = name
+        (*output).scale = 1
+        if api.listen(
+            (*output).proxy,
+            (&mut (*lp).output_listener) as CPtr<CVoid>,
+            output as CPtr<CVoid>,
+        ) <
+            0 {
+            cww_remove_output(lp, i)
+        }
+        return
+    }
+}
+
+priv c fn cww_wl_surface_enter(data: CPtr<CVoid>, p: CPtr<CVoid>, output_proxy: CPtr<CVoid>) {
+    unsafe {
+        let _ = p
+        let w = data as CPtr<CwwWindow>
+        if output_proxy.is_null() {
+            return
+        }
+        let lp = (*w).loop_ptr
+        let outs = (&mut (*lp).outputs[0]) as CPtr<CwwOutput>
+        let mut i: usize = 0
+        while i < CWW_OUTPUT_CAP {
+            if (*(outs + i)).proxy == output_proxy {
+                (*w).outputs = (*w).outputs | cww_bit(i)
+                cww_update_scale(w)
+                break
+            }
+            i += 1
+        }
+    }
+}
+priv c fn cww_wl_surface_leave(data: CPtr<CVoid>, p: CPtr<CVoid>, output_proxy: CPtr<CVoid>) {
+    unsafe {
+        let _ = p
+        let w = data as CPtr<CwwWindow>
+        if output_proxy.is_null() {
+            return
+        }
+        let lp = (*w).loop_ptr
+        let outs = (&mut (*lp).outputs[0]) as CPtr<CwwOutput>
+        let mut i: usize = 0
+        while i < CWW_OUTPUT_CAP {
+            if (*(outs + i)).proxy == output_proxy {
+                (*w).outputs = (*w).outputs & (CWW_U32_MAX ^ cww_bit(i))
+                cww_update_scale(w)
+                break
+            }
+            i += 1
+        }
+    }
+}
+priv c fn cww_preferred_scale(data: CPtr<CVoid>, p: CPtr<CVoid>, scale: u32) {
+    unsafe {
+        let _ = p
+        let w = data as CPtr<CwwWindow>
+        if scale < 1 || scale > 1920 {
+            return
+        }
+        (*w).preferred_scale_120 = scale
+        cww_update_scale(w)
+    }
+}
+priv unsafe fn cww_attach_fractional_scale(w: CPtr<CwwWindow>) {
+    let lp = (*w).loop_ptr
+    if (*lp).viewporter.is_null() || (*lp).fraction_manager.is_null() {
+        return
+    }
+    let api = (*lp).api
+    let v = api.marshal(
+        (*lp).viewporter,
+        1,
+        (&mut (*lp).viewport_obj_type) as CPtr<CwwInterface>,
+        1,
+        0,
+        CPtr<CVoid>.null(),
+        (*w).surface,
+    )
+    (*w).viewport = v
+    if !v.is_null() {
+        let f = api.marshal(
+            (*lp).fraction_manager,
+            1,
+            (&mut (*lp).fraction_obj_type) as CPtr<CwwInterface>,
+            1,
+            0,
+            CPtr<CVoid>.null(),
+            (*w).surface,
+        )
+        (*w).fraction = f
+    }
+    if (*w).fraction.is_null()
+        || api.listen(
+            (*w).fraction,
+            (&mut (*lp).fraction_listener) as CPtr<CVoid>,
+            w as CPtr<CVoid>,
+        ) <
+            0 {
+        cww_dispose(lp, (*w).fraction, 0)
+        cww_dispose(lp, (*w).viewport, 0)
+        (*w).fraction = CPtr.null()
+        (*w).viewport = CPtr.null()
+    }
+}
+
+priv c fn cww_release(data: CPtr<CVoid>, buffer_proxy: CPtr<CVoid>) {
+    unsafe {
+        let _ = buffer_proxy
+        let buffer = data as CPtr<CwwBuffer>
+        (*buffer).busy = 0
+    }
+}
+priv unsafe fn cww_find_surface(lp: CPtr<CwwLoop>, surface: CPtr<CVoid>): CPtr<CwwWindow> {
+    if surface.is_null() {
+        return CPtr.null()
+    }
+    let mut w = (*lp).windows
+    while !w.is_null() {
+        if (*w).surface == surface {
+            return w
+        }
+        w = (*w).next
+    }
+    CPtr.null()
+}
+
+priv unsafe fn cww_find_token(lp: CPtr<CwwLoop>, token: u64): CPtr<CwwWindow> {
+    if token == 0 {
+        return CPtr.null()
+    }
+    let mut w = (*lp).windows
+    while !w.is_null() {
+        if (*w).token == token {
+            return w
+        }
+        w = (*w).next
+    }
+    CPtr.null()
+}
+
+priv fn cww_motion_kind(kind: i32): i32 {
+    if kind == CW_MOTION || kind == CW_RELATIVE_MOTION {
+        1
+    } else {
+        0
+    }
+}
+
+priv unsafe fn cww_discard_relative(lp: CPtr<CwwLoop>, token: u64) {
+    let mut kept: usize = 0
+    let mut i: usize = 0
+    let head = (*lp).input_head
+    let count = (*lp).input_count
+    while i < count {
+        let from = (head + i) % CWW_INPUT_CAP
+        let event = (&mut (*lp).input[from]) as CPtr<CwEvent>
+        if !((*event).kind == CW_RELATIVE_MOTION && (*event).window == token) {
+            if i != kept {
+                let to_index = (head + kept) % CWW_INPUT_CAP
+                let dst = (&mut (*lp).input[to_index]) as CPtr<CwEvent>
+                cww_event_copy(dst, event)
+            }
+            kept += 1
+        }
+        i += 1
+    }
+    (*lp).input_count = kept
+}
+
+priv unsafe fn cww_input_enqueue(lp: CPtr<CwwLoop>, event: CPtr<CwEvent>) {
+    if (*event).window == 0 {
+        return
+    }
+    if (*lp).input_count != 0 && cww_motion_kind((*event).kind) != 0 {
+        let tail_index = ((*lp).input_head + (*lp).input_count - 1) % CWW_INPUT_CAP
+        let tail = (&mut (*lp).input[tail_index]) as CPtr<CwEvent>
+        if (*tail).kind == (*event).kind && (*tail).window == (*event).window {
+            if (*event).kind == CW_RELATIVE_MOTION {
+                (*tail).x = (*tail).x + (*event).x
+                (*tail).y = (*tail).y + (*event).y
+            } else {
+                cww_event_copy(tail, event)
+            }
+            return
+        }
+    }
+    if (*lp).input_count == CWW_INPUT_CAP {
+        if cww_motion_kind((*event).kind) != 0 {
+            return
+        }
+        let head = (*lp).input_head
+        let count = (*lp).input_count
+        let mut index: usize = 0
+        while index < count {
+            let slot = (&mut (*lp).input[(head + index) % CWW_INPUT_CAP]) as CPtr<CwEvent>
+            if cww_motion_kind((*slot).kind) == 0 {
+                break
+            }
+            index += 1
+        }
+        if index == count {
+            (*lp).input_overflow = 1
+            return
+        }
+        let mut k = index + 1
+        while k < count {
+            let src_index = (head + k) % CWW_INPUT_CAP
+            let dst_index = (head + k - 1) % CWW_INPUT_CAP
+            let src = (&mut (*lp).input[src_index]) as CPtr<CwEvent>
+            let dst = (&mut (*lp).input[dst_index]) as CPtr<CwEvent>
+            cww_event_copy(dst, src)
+            k += 1
+        }
+        (*lp).input_count = count - 1
+    }
+    let tail_index = ((*lp).input_head + (*lp).input_count) % CWW_INPUT_CAP
+    (*lp).input_count = (*lp).input_count + 1
+    let tail = (&mut (*lp).input[tail_index]) as CPtr<CwEvent>
+    cww_event_copy(tail, event)
+}
+
+priv unsafe fn cww_modifiers(lp: CPtr<CwwLoop>): u32 {
+    if (*lp).xkb_state.is_null() {
+        return 0
+    }
+    let xkb = (*lp).xkb
+    let mut result: u32 = 0
+    let mut i: usize = 0
+    while i < 6 {
+        let name = (*lp).mod_names[i]
+        if xkb.active((*lp).xkb_state, name, 8 as u32) > 0 {
+            result = result | cww_bit(i)
+        }
+        i += 1
+    }
+    result
+}
+
+priv c fn cww_pointer_enter(
+    data: CPtr<CVoid>,
+    p: CPtr<CVoid>,
+    serial: u32,
+    surface: CPtr<CVoid>,
+    x: i32,
+    y: i32,
+) {
+    unsafe {
+        let _ = p
+        let lp = data as CPtr<CwwLoop>
+        let w = cww_find_surface(lp, surface)
+        let previous = cww_find_token(lp, (*lp).pointer_token)
+        if !previous.is_null() && previous != w {
+            cww_release_lock(previous)
+        }
+        (*lp).pointer_enter_serial = serial
+        (*lp).pointer_token = if !w.is_null() { (*w).token } else { 0 }
+        if !w.is_null() {
+            let _ = cww_show_cursor(w)
+        }
+        let pixels: f64 = if !w.is_null() { ((*w).scale_120 as f64) / (120.0 * 256.0) } else { 1.0 / 256.0 }
+        (*lp).pointer_x = (x as f64) * pixels
+        (*lp).pointer_y = (y as f64) * pixels
+        let mut ev = cww_zero_event()
+        ev.window = (*lp).pointer_token
+        ev.kind = CW_ENTER
+        ev.x = (*lp).pointer_x
+        ev.y = (*lp).pointer_y
+        cww_input_enqueue(lp, (&mut ev) as CPtr<CwEvent>)
+    }
+}
+priv c fn cww_pointer_leave(
+    data: CPtr<CVoid>,
+    p: CPtr<CVoid>,
+    serial: u32,
+    surface: CPtr<CVoid>,
+) {
+    unsafe {
+        let _ = p
+        let _ = serial
+        let lp = data as CPtr<CwwLoop>
+        let w = cww_find_surface(lp, surface)
+        if w.is_null() || (*w).token != (*lp).pointer_token {
+            return
+        }
+        cww_release_lock(w)
+        cww_release_confinement(w)
+        let mut ev = cww_zero_event()
+        ev.window = (*w).token
+        ev.kind = CW_LEAVE
+        cww_input_enqueue(lp, (&mut ev) as CPtr<CwEvent>)
+        (*lp).pointer_token = 0
+        (*lp).pointer_enter_serial = 0
+    }
+}
+priv c fn cww_pointer_motion(
+    data: CPtr<CVoid>,
+    p: CPtr<CVoid>,
+    time: u32,
+    x: i32,
+    y: i32,
+) {
+    unsafe {
+        let _ = p
+        let _ = time
+        let lp = data as CPtr<CwwLoop>
+        let w = cww_find_token(lp, (*lp).pointer_token)
+        if !w.is_null() && (*w).pointer_locked != 0 {
+            return
+        }
+        let pixels: f64 = if !w.is_null() { ((*w).scale_120 as f64) / (120.0 * 256.0) } else { 1.0 / 256.0 }
+        (*lp).pointer_x = (x as f64) * pixels
+        (*lp).pointer_y = (y as f64) * pixels
+        let mut ev = cww_zero_event()
+        ev.window = (*lp).pointer_token
+        ev.kind = CW_MOTION
+        ev.x = (*lp).pointer_x
+        ev.y = (*lp).pointer_y
+        ev.modifiers = cww_modifiers(lp)
+        cww_input_enqueue(lp, (&mut ev) as CPtr<CwEvent>)
+    }
+}
+priv c fn cww_pointer_button(
+    data: CPtr<CVoid>,
+    p: CPtr<CVoid>,
+    serial: u32,
+    time: u32,
+    code: u32,
+    state: u32,
+) {
+    unsafe {
+        let _ = p
+        let lp = data as CPtr<CwwLoop>
+        if state != 0 && (*lp).pointer_token != 0 {
+            (*lp).clipboard_serial = serial
+            (*lp).clipboard_serial_token = (*lp).pointer_token
+        }
+        let mut button: i32 = 0
+        if code == 0x110 {
+            button = 1
+        } else if code == 0x112 {
+            button = 2
+        } else if code == 0x111 {
+            button = 3
+        } else if code == 0x113 || code == 0x116 {
+            button = 4
+        } else if code == 0x114 || code == 0x115 {
+            button = 5
+        } else {
+            return
+        }
+        if state != 0 && button == 1 && cww_frame_press(lp, serial, time) != 0 {
+            return
+        }
+        let mut ev = cww_zero_event()
+        ev.window = (*lp).pointer_token
+        ev.kind = CW_BUTTON
+        ev.a = button
+        ev.b = if state != 0 { 1 } else { 0 }
+        ev.x = (*lp).pointer_x
+        ev.y = (*lp).pointer_y
+        ev.modifiers = cww_modifiers(lp)
+        cww_input_enqueue(lp, (&mut ev) as CPtr<CwEvent>)
+    }
+}
+priv c fn cww_pointer_axis(
+    data: CPtr<CVoid>,
+    p: CPtr<CVoid>,
+    time: u32,
+    axis: u32,
+    value: i32,
+) {
+    unsafe {
+        let _ = p
+        let _ = time
+        let lp = data as CPtr<CwwLoop>
+        let delta = (value as f64) / 256.0
+        if axis > 1 || delta == 0.0 {
+            return
+        }
+        let mut ev = cww_zero_event()
+        ev.window = (*lp).pointer_token
+        ev.kind = CW_WHEEL
+        ev.a = 1
+        ev.x = if axis == 1 { delta } else { 0.0 }
+        ev.y = if axis == 0 { delta } else { 0.0 }
+        ev.modifiers = cww_modifiers(lp)
+        cww_input_enqueue(lp, (&mut ev) as CPtr<CwEvent>)
+    }
+}
+priv c fn cww_pointer_frame(data: CPtr<CVoid>, p: CPtr<CVoid>) {
+    unsafe {
+        let _ = data
+        let _ = p
+    }
+}
+priv c fn cww_pointer_source(data: CPtr<CVoid>, p: CPtr<CVoid>, source: u32) {
+    unsafe {
+        let _ = data
+        let _ = p
+        let _ = source
+    }
+}
+priv c fn cww_pointer_stop(data: CPtr<CVoid>, p: CPtr<CVoid>, time: u32, axis: u32) {
+    unsafe {
+        let _ = data
+        let _ = p
+        let _ = time
+        let _ = axis
+    }
+}
+priv c fn cww_pointer_discrete(data: CPtr<CVoid>, p: CPtr<CVoid>, axis: u32, steps: i32) {
+    unsafe {
+        let _ = data
+        let _ = p
+        let _ = axis
+        let _ = steps
+    }
+}
+priv unsafe fn cww_xkb_load(xkb: CPtr<CwwXkb>): i32 {
+    let lib = cww_dlopen_name("libxkbcommon.so.0", CWW_RTLD_NOW_LOCAL)
+    (*xkb).lib = lib
+    if lib.is_null() {
+        return 0
+    }
+    let p = cww_dlsym_name(lib, "xkb_context_new")
+    if p.is_null() {
+        let _ = cw_dlclose(lib)
+        cw_memset(xkb as CPtr<u8>, 0, CwwXkb.size())
+        return 0
+    }
+    (*xkb).context = p as c fn(u32): CPtr<CVoid>
+    let p = cww_dlsym_name(lib, "xkb_context_unref")
+    if p.is_null() {
+        let _ = cw_dlclose(lib)
+        cw_memset(xkb as CPtr<u8>, 0, CwwXkb.size())
+        return 0
+    }
+    (*xkb).context_unref = p as c fn(CPtr<CVoid>)
+    let p = cww_dlsym_name(lib, "xkb_keymap_new_from_buffer")
+    if p.is_null() {
+        let _ = cw_dlclose(lib)
+        cw_memset(xkb as CPtr<u8>, 0, CwwXkb.size())
+        return 0
+    }
+    (*xkb).keymap = p as c fn(CPtr<CVoid>, CPtr<CChar>, usize, u32, u32): CPtr<CVoid>
+    let p = cww_dlsym_name(lib, "xkb_keymap_unref")
+    if p.is_null() {
+        let _ = cw_dlclose(lib)
+        cw_memset(xkb as CPtr<u8>, 0, CwwXkb.size())
+        return 0
+    }
+    (*xkb).keymap_unref = p as c fn(CPtr<CVoid>)
+    let p = cww_dlsym_name(lib, "xkb_state_new")
+    if p.is_null() {
+        let _ = cw_dlclose(lib)
+        cw_memset(xkb as CPtr<u8>, 0, CwwXkb.size())
+        return 0
+    }
+    (*xkb).state = p as c fn(CPtr<CVoid>): CPtr<CVoid>
+    let p = cww_dlsym_name(lib, "xkb_state_unref")
+    if p.is_null() {
+        let _ = cw_dlclose(lib)
+        cw_memset(xkb as CPtr<u8>, 0, CwwXkb.size())
+        return 0
+    }
+    (*xkb).state_unref = p as c fn(CPtr<CVoid>)
+    let p = cww_dlsym_name(lib, "xkb_state_update_mask")
+    if p.is_null() {
+        let _ = cw_dlclose(lib)
+        cw_memset(xkb as CPtr<u8>, 0, CwwXkb.size())
+        return 0
+    }
+    (*xkb).mask = p as c fn(CPtr<CVoid>, u32, u32, u32, u32, u32, u32): u32
+    let p = cww_dlsym_name(lib, "xkb_state_key_get_one_sym")
+    if p.is_null() {
+        let _ = cw_dlclose(lib)
+        cw_memset(xkb as CPtr<u8>, 0, CwwXkb.size())
+        return 0
+    }
+    (*xkb).sym = p as c fn(CPtr<CVoid>, u32): u32
+    let p = cww_dlsym_name(lib, "xkb_state_key_get_utf8")
+    if p.is_null() {
+        let _ = cw_dlclose(lib)
+        cw_memset(xkb as CPtr<u8>, 0, CwwXkb.size())
+        return 0
+    }
+    (*xkb).utf8 = p as c fn(CPtr<CVoid>, u32, CPtr<CChar>, usize): i32
+    let p = cww_dlsym_name(lib, "xkb_state_mod_name_is_active")
+    if p.is_null() {
+        let _ = cw_dlclose(lib)
+        cw_memset(xkb as CPtr<u8>, 0, CwwXkb.size())
+        return 0
+    }
+    (*xkb).active = p as c fn(CPtr<CVoid>, CPtr<CChar>, u32): i32
+    let p = cww_dlsym_name(lib, "xkb_state_get_keymap")
+    if p.is_null() {
+        let _ = cw_dlclose(lib)
+        cw_memset(xkb as CPtr<u8>, 0, CwwXkb.size())
+        return 0
+    }
+    (*xkb).state_keymap = p as c fn(CPtr<CVoid>): CPtr<CVoid>
+    let p = cww_dlsym_name(lib, "xkb_keymap_key_repeats")
+    if p.is_null() {
+        let _ = cw_dlclose(lib)
+        cw_memset(xkb as CPtr<u8>, 0, CwwXkb.size())
+        return 0
+    }
+    (*xkb).key_repeats = p as c fn(CPtr<CVoid>, u32): i32
+    let p = cww_dlsym_name(lib, "xkb_compose_table_new_from_locale")
+    if p.is_null() {
+        let _ = cw_dlclose(lib)
+        cw_memset(xkb as CPtr<u8>, 0, CwwXkb.size())
+        return 0
+    }
+    (*xkb).compose_table = p as c fn(CPtr<CVoid>, CPtr<CChar>, u32): CPtr<CVoid>
+    let p = cww_dlsym_name(lib, "xkb_compose_table_unref")
+    if p.is_null() {
+        let _ = cw_dlclose(lib)
+        cw_memset(xkb as CPtr<u8>, 0, CwwXkb.size())
+        return 0
+    }
+    (*xkb).compose_table_unref = p as c fn(CPtr<CVoid>)
+    let p = cww_dlsym_name(lib, "xkb_compose_state_new")
+    if p.is_null() {
+        let _ = cw_dlclose(lib)
+        cw_memset(xkb as CPtr<u8>, 0, CwwXkb.size())
+        return 0
+    }
+    (*xkb).compose_state = p as c fn(CPtr<CVoid>, u32): CPtr<CVoid>
+    let p = cww_dlsym_name(lib, "xkb_compose_state_unref")
+    if p.is_null() {
+        let _ = cw_dlclose(lib)
+        cw_memset(xkb as CPtr<u8>, 0, CwwXkb.size())
+        return 0
+    }
+    (*xkb).compose_unref = p as c fn(CPtr<CVoid>)
+    let p = cww_dlsym_name(lib, "xkb_compose_state_feed")
+    if p.is_null() {
+        let _ = cw_dlclose(lib)
+        cw_memset(xkb as CPtr<u8>, 0, CwwXkb.size())
+        return 0
+    }
+    (*xkb).compose_feed = p as c fn(CPtr<CVoid>, u32): i32
+    let p = cww_dlsym_name(lib, "xkb_compose_state_get_status")
+    if p.is_null() {
+        let _ = cw_dlclose(lib)
+        cw_memset(xkb as CPtr<u8>, 0, CwwXkb.size())
+        return 0
+    }
+    (*xkb).compose_status = p as c fn(CPtr<CVoid>): i32
+    let p = cww_dlsym_name(lib, "xkb_compose_state_get_utf8")
+    if p.is_null() {
+        let _ = cw_dlclose(lib)
+        cw_memset(xkb as CPtr<u8>, 0, CwwXkb.size())
+        return 0
+    }
+    (*xkb).compose_utf8 = p as c fn(CPtr<CVoid>, CPtr<CChar>, usize): i32
+    let p = cww_dlsym_name(lib, "xkb_compose_state_reset")
+    if p.is_null() {
+        let _ = cw_dlclose(lib)
+        cw_memset(xkb as CPtr<u8>, 0, CwwXkb.size())
+        return 0
+    }
+    (*xkb).compose_reset = p as c fn(CPtr<CVoid>)
+    1
+}
+
+priv unsafe fn cww_clear_keymap(lp: CPtr<CwwLoop>) {
+    (*lp).repeat_token = 0
+    let xkb = (*lp).xkb
+    if !(*lp).xkb_state.is_null() {
+        xkb.state_unref((*lp).xkb_state)
+    }
+    if !(*lp).compose_state.is_null() {
+        xkb.compose_unref((*lp).compose_state)
+    }
+    (*lp).xkb_state = CPtr.null()
+    (*lp).compose_state = CPtr.null()
+}
+
+priv unsafe fn cww_load_compose(lp: CPtr<CwwLoop>, context: CPtr<CVoid>) {
+    let k_all = CString.from("LC_ALL")
+    let k_ctype = CString.from("LC_CTYPE")
+    let k_lang = CString.from("LANG")
+    let c_locale = CString.from("C")
+    let mut locale = cw_getenv(k_all.as_ptr())
+    if locale.is_null() || *(locale as CPtr<u8>) == 0 {
+        locale = cw_getenv(k_ctype.as_ptr())
+    }
+    if locale.is_null() || *(locale as CPtr<u8>) == 0 {
+        locale = cw_getenv(k_lang.as_ptr())
+    }
+    if locale.is_null() || *(locale as CPtr<u8>) == 0 {
+        locale = c_locale.as_ptr()
+    }
+    let xkb = (*lp).xkb
+    let table = xkb.compose_table(context, locale, 0)
+    if !table.is_null() {
+        (*lp).compose_state = xkb.compose_state(table, 0)
+        xkb.compose_table_unref(table)
+    }
+}
+
+priv c fn cww_keymap(
+    data: CPtr<CVoid>,
+    keyboard: CPtr<CVoid>,
+    format: u32,
+    fd: i32,
+    size: u32,
+) {
+    unsafe {
+        let _ = keyboard
+        let lp = data as CPtr<CwwLoop>
+        cww_clear_keymap(lp)
+        let mut status = CwwStat {
+            st_dev: 0,
+            st_ino: 0,
+            st_nlink: 0,
+            st_mode: 0,
+            st_uid: 0,
+            st_gid: 0,
+            pad0: 0,
+            st_rdev: 0,
+            st_size: 0,
+            st_blksize: 0,
+            st_blocks: 0,
+            st_atim: [0; 2],
+            st_mtim: [0; 2],
+            st_ctim: [0; 2],
+            reserved: [0; 3],
+        }
+        if format != 1
+            || size < 2
+            || size > 16 * 1024 * 1024
+            || fstat(fd, (&mut status) as CPtr<CwwStat> as CPtr<u8>) != 0
+            || (status.st_mode & CWW_S_IFMT) != CWW_S_IFREG
+            || status.st_size < (size as i64)
+            || ((*lp).xkb.lib.is_null() && cww_xkb_load((&mut (*lp).xkb) as CPtr<CwwXkb>) == 0) {
+            let _ = close(fd)
+            return
+        }
+        let text = mmap(
+            CPtr.null(),
+            size as usize,
+            CWW_PROT_READ,
+            CWW_MAP_PRIVATE,
+            fd,
+            0 as i64,
+        )
+        let _ = close(fd)
+        if (text as isize) == -1 {
+            return
+        }
+        let xkb = (*lp).xkb
+        let context = xkb.context(0)
+        if !context.is_null() {
+            let raw = text as CPtr<u8>
+            if *(raw + (size as usize) - 1) == 0 {
+                let keymap = xkb.keymap(
+                    context,
+                    text as CPtr<CChar>,
+                    (size - 1) as usize,
+                    1,
+                    0,
+                )
+                if !keymap.is_null() {
+                    (*lp).xkb_state = xkb.state(keymap)
+                    xkb.keymap_unref(keymap)
+                    if !(*lp).xkb_state.is_null() {
+                        cww_load_compose(lp, context)
+                    }
+                }
+            }
+            xkb.context_unref(context)
+        }
+        let _ = munmap(text, size as usize)
+    }
+}
+priv c fn cww_keyboard_enter(
+    data: CPtr<CVoid>,
+    keyboard: CPtr<CVoid>,
+    serial: u32,
+    surface: CPtr<CVoid>,
+    keys: CPtr<CwwArray>,
+) {
+    unsafe {
+        let _ = keyboard
+        let _ = serial
+        let _ = keys
+        let lp = data as CPtr<CwwLoop>
+        let w = cww_find_surface(lp, surface)
+        (*lp).keyboard_token = if !w.is_null() { (*w).token } else { 0 }
+    }
+}
+priv c fn cww_keyboard_leave(
+    data: CPtr<CVoid>,
+    keyboard: CPtr<CVoid>,
+    serial: u32,
+    surface: CPtr<CVoid>,
+) {
+    unsafe {
+        let _ = keyboard
+        let _ = serial
+        let lp = data as CPtr<CwwLoop>
+        let w = cww_find_surface(lp, surface)
+        if !w.is_null() && (*w).token == (*lp).keyboard_token {
+            cww_release_lock(w)
+            (*lp).keyboard_token = 0
+            (*lp).repeat_token = 0
+            if (*lp).clipboard_serial_token == (*w).token {
+                (*lp).clipboard_serial_token = 0
+            }
+            if !(*lp).compose_state.is_null() {
+                let xkb = (*lp).xkb
+                xkb.compose_reset((*lp).compose_state)
+            }
+        }
+    }
+}
+priv unsafe fn cww_key_text(
+    lp: CPtr<CwwLoop>,
+    code: u32,
+    key: u32,
+    out: CPtr<CChar>,
+    capacity: usize,
+): i32 {
+    let xkb = (*lp).xkb
+    if !(*lp).compose_state.is_null() && code != 0 {
+        let _ = xkb.compose_feed((*lp).compose_state, code)
+        let status = xkb.compose_status((*lp).compose_state)
+        if status == 1 {
+            return 0
+        }
+        if status == 2 {
+            let length = xkb.compose_utf8((*lp).compose_state, out, capacity)
+            xkb.compose_reset((*lp).compose_state)
+            return length
+        }
+        if status == 3 {
+            xkb.compose_reset((*lp).compose_state)
+            return 0
+        }
+    }
+    xkb.utf8((*lp).xkb_state, key + 8, out, capacity)
+}
+
+priv unsafe fn cww_emit_key(lp: CPtr<CwwLoop>, key: u32, state: u32, repeat: i32) {
+    let mut code: u32 = 0
+    let modifiers = cww_modifiers(lp)
+    let xkb = (*lp).xkb
+    if !(*lp).xkb_state.is_null() {
+        code = xkb.sym((*lp).xkb_state, key + 8)
+    }
+    let mut ev = cww_zero_event()
+    ev.window = (*lp).keyboard_token
+    ev.kind = CW_KEY
+    ev.a = if state != 0 { 1 } else { 0 }
+    ev.b = repeat
+    ev.scan = key
+    ev.code = code
+    ev.modifiers = modifiers
+    cww_input_enqueue(lp, (&mut ev) as CPtr<CwEvent>)
+    if state != 0
+        && !(*lp).xkb_state.is_null()
+        && (modifiers & (2 | 4 | 8)) == 0
+        && !((*lp).ime_enabled != 0 && (*lp).ime_token == (*lp).keyboard_token) {
+        let mut text_ev = cww_zero_event()
+        text_ev.window = (*lp).keyboard_token
+        text_ev.kind = CW_TEXT
+        text_ev.modifiers = modifiers
+        let length = cww_key_text(
+            lp,
+            code,
+            key,
+            (&mut text_ev.text[0]) as CPtr<CChar>,
+            1024,
+        )
+        let first = *((&mut text_ev.text[0]) as CPtr<CChar> as CPtr<u8>)
+        if length > 0 && (length as usize) < 1024 && first >= 0x20 && first != 0x7f {
+            text_ev.length = length as usize
+            cww_input_enqueue(lp, (&mut text_ev) as CPtr<CwEvent>)
+        }
+    }
+}
+
+priv unsafe fn cww_repeat_key(lp: CPtr<CwwLoop>, now: u64) {
+    if now == 0
+        || (*lp).repeat_token == 0
+        || (*lp).keyboard_token != (*lp).repeat_token
+        || (*lp).repeat_rate <= 0
+        || now < (*lp).repeat_at {
+        return
+    }
+    cww_emit_key(lp, (*lp).repeat_scan, 1, 1)
+    let interval: u64 = 1000000000 / ((*lp).repeat_rate as u32 as u64)
+    if now <= CWW_U64_MAX - interval {
+        (*lp).repeat_at = now + interval
+    } else {
+        (*lp).repeat_at = CWW_U64_MAX
+    }
+}
+
+priv c fn cww_keyboard_key(
+    data: CPtr<CVoid>,
+    keyboard: CPtr<CVoid>,
+    serial: u32,
+    time: u32,
+    key: u32,
+    state: u32,
+) {
+    unsafe {
+        let _ = keyboard
+        let _ = time
+        let lp = data as CPtr<CwwLoop>
+        if key > CWW_U32_MAX - 8 || state > 1 || (*lp).keyboard_token == 0 {
+            return
+        }
+        if state != 0 {
+            (*lp).clipboard_serial = serial
+            (*lp).clipboard_serial_token = (*lp).keyboard_token
+            if (*lp).repeat_rate > 0 && !(*lp).xkb_state.is_null() {
+                let xkb = (*lp).xkb
+                let keymap = xkb.state_keymap((*lp).xkb_state)
+                if xkb.key_repeats(keymap, key + 8) != 0 {
+                    let now = cww_monotonic_ns()
+                    let delay: u64 = ((*lp).repeat_delay as u32 as u64) * 1000000
+                    (*lp).repeat_scan = key
+                    (*lp).repeat_token = if now != 0 { (*lp).keyboard_token } else { 0 }
+                    if now <= CWW_U64_MAX - delay {
+                        (*lp).repeat_at = now + delay
+                    } else {
+                        (*lp).repeat_at = CWW_U64_MAX
+                    }
+                }
+            }
+        } else if (*lp).repeat_scan == key {
+            (*lp).repeat_token = 0
+        }
+        cww_emit_key(lp, key, state, 0)
+    }
+}
+priv c fn cww_keyboard_modifiers(
+    data: CPtr<CVoid>,
+    keyboard: CPtr<CVoid>,
+    serial: u32,
+    depressed: u32,
+    latched: u32,
+    locked: u32,
+    group: u32,
+) {
+    unsafe {
+        let _ = keyboard
+        let _ = serial
+        let lp = data as CPtr<CwwLoop>
+        if !(*lp).xkb_state.is_null() {
+            let xkb = (*lp).xkb
+            let _ = xkb.mask((*lp).xkb_state, depressed, latched, locked, 0, 0, group)
+        }
+    }
+}
+priv c fn cww_keyboard_repeat(
+    data: CPtr<CVoid>,
+    keyboard: CPtr<CVoid>,
+    rate: i32,
+    delay: i32,
+) {
+    unsafe {
+        let _ = keyboard
+        let lp = data as CPtr<CwwLoop>
+        (*lp).repeat_rate = if rate > 0 {
+            if rate > 250 {
+                250
+            } else {
+                rate
+            }
+        } else {
+            0
+        }
+        (*lp).repeat_delay = if delay > 0 { delay } else { 0 }
+        if (*lp).repeat_rate == 0 {
+            (*lp).repeat_token = 0
+        }
+    }
+}
+priv unsafe fn cww_find_touch(lp: CPtr<CwwLoop>, raw: i32): CPtr<CwwTouch> {
+    let touches = (&mut (*lp).touches[0]) as CPtr<CwwTouch>
+    let mut i: usize = 0
+    while i < CWW_TOUCH_CAP {
+        let touch = touches + i
+        if (*touch).used != 0 && (*touch).raw == raw {
+            return touch
+        }
+        i += 1
+    }
+    CPtr.null()
+}
+
+priv unsafe fn cww_touch_position(lp: CPtr<CwwLoop>, touch: CPtr<CwwTouch>, x: i32, y: i32) {
+    let mut w = (*lp).windows
+    while !w.is_null() {
+        if (*w).token == (*touch).window {
+            let scale = ((*w).scale_120 as f64) / (120.0 * 256.0)
+            (*touch).x = (x as f64) * scale
+            (*touch).y = (y as f64) * scale
+            break
+        }
+        w = (*w).next
+    }
+}
+
+priv unsafe fn cww_send_touch(lp: CPtr<CwwLoop>, touch: CPtr<CwwTouch>, phase: i32) {
+    let mut ev = cww_zero_event()
+    ev.window = (*touch).window
+    ev.kind = CW_TOUCH
+    ev.a = phase
+    ev.code = (*touch).id
+    ev.x = (*touch).x
+    ev.y = (*touch).y
+    cww_input_enqueue(lp, (&mut ev) as CPtr<CwEvent>)
+}
+
+priv unsafe fn cww_cancel_touches(lp: CPtr<CwwLoop>, window: u64, notify: i32) {
+    let touches = (&mut (*lp).touches[0]) as CPtr<CwwTouch>
+    let mut i: usize = 0
+    while i < CWW_TOUCH_CAP {
+        let touch = touches + i
+        if (*touch).used != 0 && !(window != 0 && (*touch).window != window) {
+            if notify != 0 {
+                cww_send_touch(lp, touch, 3)
+            }
+            (*touch).used = 0
+        }
+        i += 1
+    }
+}
+
+priv c fn cww_touch_down(
+    data: CPtr<CVoid>,
+    p: CPtr<CVoid>,
+    serial: u32,
+    time: u32,
+    surface: CPtr<CVoid>,
+    raw: i32,
+    x: i32,
+    y: i32,
+) {
+    unsafe {
+        let _ = p
+        let _ = time
+        let lp = data as CPtr<CwwLoop>
+        let w = cww_find_surface(lp, surface)
+        if w.is_null() || (*w).visible == 0 || !cww_find_touch(lp, raw).is_null() {
+            return
+        }
+        if (*lp).touch_next == CWW_U32_MAX {
+            (*lp).input_overflow = 1
+            return
+        }
+        let touches = (&mut (*lp).touches[0]) as CPtr<CwwTouch>
+        let mut i: usize = 0
+        while i < CWW_TOUCH_CAP {
+            let touch = touches + i
+            if (*touch).used == 0 {
+                (*touch).used = 1
+                (*touch).raw = raw
+                (*touch).window = (*w).token
+                (*lp).touch_next = (*lp).touch_next + 1
+                (*touch).id = (*lp).touch_next
+                (*touch).x = 0.0
+                (*touch).y = 0.0
+                cww_touch_position(lp, touch, x, y)
+                cww_send_touch(lp, touch, 0)
+                (*lp).clipboard_serial = serial
+                (*lp).clipboard_serial_token = (*w).token
+                return
+            }
+            i += 1
+        }
+    }
+}
+priv c fn cww_touch_up(
+    data: CPtr<CVoid>,
+    p: CPtr<CVoid>,
+    serial: u32,
+    time: u32,
+    raw: i32,
+) {
+    unsafe {
+        let _ = p
+        let _ = serial
+        let _ = time
+        let lp = data as CPtr<CwwLoop>
+        let touch = cww_find_touch(lp, raw)
+        if touch.is_null() {
+            return
+        }
+        cww_send_touch(lp, touch, 2)
+        (*touch).used = 0
+    }
+}
+priv c fn cww_touch_motion(
+    data: CPtr<CVoid>,
+    p: CPtr<CVoid>,
+    time: u32,
+    raw: i32,
+    x: i32,
+    y: i32,
+) {
+    unsafe {
+        let _ = p
+        let _ = time
+        let lp = data as CPtr<CwwLoop>
+        let touch = cww_find_touch(lp, raw)
+        if touch.is_null() {
+            return
+        }
+        cww_touch_position(lp, touch, x, y)
+        cww_send_touch(lp, touch, 1)
+    }
+}
+priv c fn cww_touch_frame(data: CPtr<CVoid>, p: CPtr<CVoid>) {
+    unsafe {
+        let _ = data
+        let _ = p
+    }
+}
+priv c fn cww_touch_cancel(data: CPtr<CVoid>, p: CPtr<CVoid>) {
+    unsafe {
+        let _ = p
+        cww_cancel_touches(data as CPtr<CwwLoop>, 0, 1)
+    }
+}
+priv unsafe fn cww_drop_touch_device(lp: CPtr<CwwLoop>, notify: i32) {
+    cww_cancel_touches(lp, 0, notify)
+    if (*lp).touch.is_null() {
+        return
+    }
+    let api = (*lp).api
+    if api.version((*lp).touch) >= 3 {
+        cww_dispose(lp, (*lp).touch, 0)
+    } else {
+        api.destroy((*lp).touch)
+    }
+    (*lp).touch = CPtr.null()
+}
+
+priv unsafe fn cww_drop_pointer(lp: CPtr<CwwLoop>, release: u32) {
+    if !(*lp).pointer.is_null() {
+        let api = (*lp).api
+        if api.version((*lp).pointer) >= 3 {
+            cww_dispose(lp, (*lp).pointer, release)
+        } else {
+            api.destroy((*lp).pointer)
+        }
+        (*lp).pointer = CPtr.null()
+    }
+    (*lp).pointer_token = 0
+}
+
+priv unsafe fn cww_drop_keyboard(lp: CPtr<CwwLoop>, release: u32) {
+    if !(*lp).keyboard.is_null() {
+        let api = (*lp).api
+        if api.version((*lp).keyboard) >= 3 {
+            cww_dispose(lp, (*lp).keyboard, release)
+        } else {
+            api.destroy((*lp).keyboard)
+        }
+        (*lp).keyboard = CPtr.null()
+    }
+    (*lp).keyboard_token = 0
+}
+
+priv c fn cww_seat_capabilities(data: CPtr<CVoid>, seat: CPtr<CVoid>, flags: u32) {
+    unsafe {
+        let lp = data as CPtr<CwwLoop>
+        let api = (*lp).api
+        let version = api.version(seat)
+        if (flags & 1) != 0 && (*lp).pointer.is_null() {
+            (*lp).pointer = api.marshal(seat, 0, api.pointer, version, 0, CPtr<CVoid>.null())
+            if !(*lp).pointer.is_null()
+                && api.listen(
+                    (*lp).pointer,
+                    (&mut (*lp).pointer_listener) as CPtr<CVoid>,
+                    lp as CPtr<CVoid>,
+                ) <
+                    0 {
+                cww_drop_pointer(lp, 1)
+            }
+        } else if (flags & 1) == 0 {
+            if (*lp).pointer_token != 0 {
+                let mut ev = cww_zero_event()
+                ev.window = (*lp).pointer_token
+                ev.kind = CW_LEAVE
+                cww_input_enqueue(lp, (&mut ev) as CPtr<CwEvent>)
+            }
+            cww_clear_pointer_cursor(lp)
+            cww_drop_pointer(lp, 1)
+        }
+        if (flags & 2) != 0 && (*lp).keyboard.is_null() {
+            (*lp).keyboard = api.marshal(seat, 1, api.keyboard, version, 0, CPtr<CVoid>.null())
+            if !(*lp).keyboard.is_null()
+                && api.listen(
+                    (*lp).keyboard,
+                    (&mut (*lp).keyboard_listener) as CPtr<CVoid>,
+                    lp as CPtr<CVoid>,
+                ) <
+                    0 {
+                cww_drop_keyboard(lp, 0)
+            }
+        } else if (flags & 2) == 0 {
+            cww_drop_keyboard(lp, 0)
+            cww_clear_keymap(lp)
+        }
+        if (flags & 4) != 0 && (*lp).touch.is_null() {
+            (*lp).touch = api.marshal(seat, 2, api.touch, version, 0, CPtr<CVoid>.null())
+            if !(*lp).touch.is_null()
+                && api.listen(
+                    (*lp).touch,
+                    (&mut (*lp).touch_listener) as CPtr<CVoid>,
+                    lp as CPtr<CVoid>,
+                ) <
+                    0 {
+                cww_drop_touch_device(lp, 0)
+            }
+        } else if (flags & 4) == 0 {
+            cww_drop_touch_device(lp, 1)
+        }
+    }
+}
+priv c fn cww_seat_name(data: CPtr<CVoid>, seat: CPtr<CVoid>, name: CPtr<CChar>) {
+    unsafe {
+        let _ = data
+        let _ = seat
+        let _ = name
+    }
+}
+priv unsafe fn cww_clear_seat(lp: CPtr<CwwLoop>) {
+    cww_clear_data_device(lp)
+    cww_drop_touch_device(lp, 1)
+    cww_clear_ime(lp)
+    cww_clear_pointer_cursor(lp)
+    cww_drop_pointer(lp, 1)
+    cww_drop_keyboard(lp, 0)
+    if !(*lp).seat.is_null() {
+        let api = (*lp).api
+        if api.version((*lp).seat) >= 5 {
+            cww_dispose(lp, (*lp).seat, 3)
+        } else {
+            api.destroy((*lp).seat)
+        }
+    }
+    (*lp).seat = CPtr.null()
+    (*lp).seat_name = 0
+    cww_clear_keymap(lp)
+}
+
+priv unsafe fn cww_text_length(text: CPtr<CChar>, limit: usize): usize {
+    let mut i: usize = 0
+    if !text.is_null() {
+        let raw = text as CPtr<u8>
+        while i < limit && *(raw + i) != 0 {
+            i += 1
+        }
+    }
+    i
+}
+
+priv unsafe fn cww_utf8_index(text: CPtr<CChar>, length: usize, offset: i32): i32 {
+    if offset < 0 || (offset as usize) > length {
+        return 0
+    }
+    let at = offset as usize
+    if at == length {
+        return 1
+    }
+    let raw = text as CPtr<u8>
+    if (*(raw + at) & 0xc0) != 0x80 {
+        1
+    } else {
+        0
+    }
+}
+
+priv unsafe fn cww_ime_forget_edits(lp: CPtr<CwwLoop>) {
+    (*lp).ime_preedit_length = 0
+    (*lp).ime_cursor_begin = 0
+    (*lp).ime_cursor_end = 0
+    (*lp).ime_commit_length = 0
+    (*lp).ime_edit_overflow = 0
+}
+
+priv unsafe fn cww_ime_cancel(lp: CPtr<CwwLoop>) {
+    if (*lp).ime_composing != 0 {
+        let mut ev = cww_zero_event()
+        ev.window = (*lp).ime_token
+        ev.kind = CW_PREEDIT
+        cww_input_enqueue(lp, (&mut ev) as CPtr<CwEvent>)
+    }
+    (*lp).ime_composing = 0
+    cww_ime_forget_edits(lp)
+}
+
+priv fn cww_ime_coordinate(value: f64, scale: u32): i32 {
+    let logical = value * 120.0 / (scale as f64)
+    if logical <= -2147483648.0 {
+        return -2147483648
+    }
+    if logical >= 2147483647.0 {
+        return 2147483647
+    }
+    logical as i32
+}
+
+priv unsafe fn cww_ime_sync(w: CPtr<CwwWindow>, changed_in: i32) {
+    let lp = (*w).loop_ptr
+    if (*lp).ime.is_null() || (*lp).ime_token != (*w).token {
+        return
+    }
+    let mut changed = changed_in
+    if (*w).edit_active != (*lp).ime_enabled {
+        let api = (*lp).api
+        let version = api.version((*lp).ime)
+        if (*w).edit_active != 0 {
+            let _ = api.marshal((*lp).ime, 1, CPtr<CwwInterface>.null(), version, 0)
+            if !(*lp).compose_state.is_null() {
+                let xkb = (*lp).xkb
+                xkb.compose_reset((*lp).compose_state)
+            }
+        } else {
+            let _ = api.marshal((*lp).ime, 2, CPtr<CwwInterface>.null(), version, 0)
+            cww_ime_cancel(lp)
+        }
+        (*lp).ime_enabled = (*w).edit_active
+        changed = 1
+    }
+    if changed != 0 {
+        let api = (*lp).api
+        let version = api.version((*lp).ime)
+        if (*lp).ime_enabled != 0 {
+            let x = cww_ime_coordinate((*w).edit_x, (*w).scale_120)
+            let y = cww_ime_coordinate((*w).edit_y, (*w).scale_120)
+            let width = cww_ime_coordinate((*w).edit_width, (*w).scale_120)
+            let height = cww_ime_coordinate((*w).edit_height, (*w).scale_120)
+            let _ = api.marshal(
+                (*lp).ime,
+                6,
+                CPtr<CwwInterface>.null(),
+                version,
+                0,
+                x,
+                y,
+                if width > 0 { width } else { 1 },
+                if height > 0 { height } else { 1 },
+            )
+        }
+        let _ = api.marshal((*lp).ime, 7, CPtr<CwwInterface>.null(), version, 0)
+    }
+}
+
+priv c fn cww_ime_enter(data: CPtr<CVoid>, ime: CPtr<CVoid>, surface: CPtr<CVoid>) {
+    unsafe {
+        let _ = ime
+        let lp = data as CPtr<CwwLoop>
+        let w = cww_find_surface(lp, surface)
+        cww_ime_cancel(lp)
+        (*lp).ime_enabled = 0
+        (*lp).ime_token = if !w.is_null() { (*w).token } else { 0 }
+        if !w.is_null() {
+            cww_ime_sync(w, 0)
+        }
+    }
+}
+priv c fn cww_ime_leave(data: CPtr<CVoid>, ime: CPtr<CVoid>, surface: CPtr<CVoid>) {
+    unsafe {
+        let _ = ime
+        let lp = data as CPtr<CwwLoop>
+        let w = cww_find_surface(lp, surface)
+        if w.is_null() || (*lp).ime_token != (*w).token {
+            return
+        }
+        cww_ime_cancel(lp)
+        (*lp).ime_token = 0
+        (*lp).ime_enabled = 0
+    }
+}
+priv c fn cww_ime_preedit(
+    data: CPtr<CVoid>,
+    ime: CPtr<CVoid>,
+    text: CPtr<CChar>,
+    begin: i32,
+    end: i32,
+) {
+    unsafe {
+        let _ = ime
+        let lp = data as CPtr<CwwLoop>
+        let limit: usize = 65536
+        let length = cww_text_length(text, limit)
+        if length == limit || cw_file_utf8(text, length) == 0 {
+            (*lp).ime_edit_overflow = 1
+            return
+        }
+        if length > 0 {
+            cw_memcpy(
+                (&mut (*lp).ime_preedit_text[0]) as CPtr<u8>,
+                text as CPtr<u8>,
+                length,
+            )
+        }
+        (*lp).ime_preedit_length = length
+        (*lp).ime_cursor_begin = if cww_utf8_index(
+            (&mut (*lp).ime_preedit_text[0]) as CPtr<CChar>,
+            length,
+            begin,
+        ) !=
+            0 {
+            begin
+        } else {
+            -1
+        }
+        (*lp).ime_cursor_end = if cww_utf8_index(
+            (&mut (*lp).ime_preedit_text[0]) as CPtr<CChar>,
+            length,
+            end,
+        ) !=
+            0 {
+            end
+        } else {
+            -1
+        }
+    }
+}
+priv c fn cww_ime_commit(data: CPtr<CVoid>, ime: CPtr<CVoid>, text: CPtr<CChar>) {
+    unsafe {
+        let _ = ime
+        let lp = data as CPtr<CwwLoop>
+        let limit: usize = 65536
+        let length = cww_text_length(text, limit)
+        if length == limit || cw_file_utf8(text, length) == 0 {
+            (*lp).ime_edit_overflow = 1
+            return
+        }
+        if length > 0 {
+            cw_memcpy((&mut (*lp).ime_commit[0]) as CPtr<u8>, text as CPtr<u8>, length)
+        }
+        (*lp).ime_commit_length = length
+    }
+}
+priv c fn cww_ime_delete(
+    data: CPtr<CVoid>,
+    ime: CPtr<CVoid>,
+    before: u32,
+    after: u32,
+) {
+    unsafe {
+        let _ = data
+        let _ = ime
+        let _ = before
+        let _ = after
+    }
+}
+priv unsafe fn cww_ime_send(
+    lp: CPtr<CwwLoop>,
+    kind: i32,
+    text: CPtr<CChar>,
+    total: usize,
+    a: i32,
+    b: i32,
+) {
+    let mut offset: usize = 0
+    while offset < total {
+        let mut ev = cww_zero_event()
+        ev.window = (*lp).ime_token
+        ev.kind = kind
+        ev.a = a
+        ev.b = b
+        let mut length = total - offset
+        if length >= 1024 {
+            length = 1023
+            let raw = text as CPtr<u8>
+            while length > 0 && (*(raw + offset + length) & 0xc0) == 0x80 {
+                length -= 1
+            }
+            if length == 0 {
+                (*lp).input_overflow = 1
+                return
+            }
+        }
+        ev.code = if offset + length < total { 1 } else { 0 }
+        ev.length = length
+        cw_memcpy(
+            (&mut ev.text[0]) as CPtr<CChar> as CPtr<u8>,
+            (text as CPtr<u8>) + offset,
+            length,
+        )
+        cww_input_enqueue(lp, (&mut ev) as CPtr<CwEvent>)
+        offset += length
+    }
+}
+
+priv c fn cww_ime_done(data: CPtr<CVoid>, ime: CPtr<CVoid>, serial: u32) {
+    unsafe {
+        let _ = ime
+        let _ = serial
+        let lp = data as CPtr<CwwLoop>
+        if (*lp).ime_enabled == 0 || (*lp).ime_token == 0 {
+            cww_ime_forget_edits(lp)
+            return
+        }
+        if (*lp).ime_edit_overflow != 0 {
+            cww_ime_cancel(lp)
+            (*lp).input_overflow = 1
+            return
+        }
+        if (*lp).ime_composing != 0 && ((*lp).ime_commit_length != 0 || (*lp).ime_preedit_length == 0) {
+            let mut ev = cww_zero_event()
+            ev.window = (*lp).ime_token
+            ev.kind = CW_PREEDIT
+            cww_input_enqueue(lp, (&mut ev) as CPtr<CwEvent>)
+        }
+        cww_ime_send(
+            lp,
+            CW_IME_COMMIT,
+            (&mut (*lp).ime_commit[0]) as CPtr<CChar>,
+            (*lp).ime_commit_length,
+            0,
+            0,
+        )
+        (*lp).ime_composing = if (*lp).ime_preedit_length > 0 { 1 } else { 0 }
+        if (*lp).ime_composing != 0 {
+            cww_ime_send(
+                lp,
+                CW_PREEDIT,
+                (&mut (*lp).ime_preedit_text[0]) as CPtr<CChar>,
+                (*lp).ime_preedit_length,
+                (*lp).ime_cursor_begin,
+                (*lp).ime_cursor_end,
+            )
+        }
+        cww_ime_forget_edits(lp)
+    }
+}
+priv unsafe fn cww_bind_ime(lp: CPtr<CwwLoop>) {
+    if !(*lp).ime.is_null() || (*lp).seat.is_null() || (*lp).ime_manager.is_null() {
+        return
+    }
+    let api = (*lp).api
+    (*lp).ime = api.marshal(
+        (*lp).ime_manager,
+        1,
+        (&mut (*lp).ime_type) as CPtr<CwwInterface>,
+        1,
+        0,
+        CPtr<CVoid>.null(),
+        (*lp).seat,
+    )
+    if !(*lp).ime.is_null()
+        && api.listen(
+            (*lp).ime,
+            (&mut (*lp).ime_listener) as CPtr<CVoid>,
+            lp as CPtr<CVoid>,
+        ) <
+            0 {
+        cww_dispose(lp, (*lp).ime, 0)
+        (*lp).ime = CPtr.null()
+    }
+}
+
+priv unsafe fn cww_clear_ime(lp: CPtr<CwwLoop>) {
+    if !(*lp).ime.is_null() {
+        cww_ime_cancel(lp)
+        cww_dispose(lp, (*lp).ime, 0)
+        (*lp).ime = CPtr.null()
+    }
+    (*lp).ime_token = 0
+    (*lp).ime_enabled = 0
+}
+
+priv unsafe fn cww_edit(
+    ctx: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    active: i32,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+): i32 {
+    let _ = ctx
+    if !(
+        x >= -2147483648.0
+            && x <= 2147483647.0
+            && y >= -2147483648.0
+            && y <= 2147483647.0
+            && width >= 0.0
+            && width <= 2147483647.0
+            && height >= 0.0
+            && height <= 2147483647.0
+    ) {
+        return cw_fail_str("Invalid Wayland IME caret rectangle")
+    }
+    let w = owner as CPtr<CwwWindow>
+    let changed = if (*w).edit_x != x || (*w).edit_y != y || (*w).edit_width != width || (*w).edit_height != height {
+        1
+    } else {
+        0
+    }
+    (*w).edit_x = x
+    (*w).edit_y = y
+    (*w).edit_width = width
+    (*w).edit_height = height
+    (*w).edit_active = if active != 0 { 1 } else { 0 }
+    cww_ime_sync(w, changed)
+    1
+}
+
+priv unsafe fn cww_find_offer(lp: CPtr<CwwLoop>, p: CPtr<CVoid>): CPtr<CwwOffer> {
+    if !p.is_null() {
+        let offers = (&mut (*lp).offers[0]) as CPtr<CwwOffer>
+        let mut i: usize = 0
+        while i < CWW_OFFER_CAP {
+            let offer = offers + i
+            if (*offer).proxy == p {
+                return offer
+            }
+            i += 1
+        }
+    }
+    CPtr.null()
+}
+
+priv unsafe fn cww_drop_offer(lp: CPtr<CwwLoop>, slot: CPtr<CPtr<CwwOffer>>) {
+    let offer = *slot
+    *slot = CPtr<CwwOffer>.null()
+    if !offer.is_null()
+        && offer != (*lp).drag_offer
+        && offer != (*lp).transfer_offer
+        && offer != (*lp).selection_offer {
+        cww_dispose(lp, (*offer).proxy, 2)
+        cw_memset(offer as CPtr<u8>, 0, CwwOffer.size())
+    }
+}
+
+priv unsafe fn cww_reset_drop(lp: CPtr<CwwLoop>) {
+    if (*lp).drop_fd >= 0 {
+        let _ = close((*lp).drop_fd)
+    }
+    (*lp).drop_fd = -1
+    cww_drop_offer(lp, (&mut (*lp).transfer_offer) as CPtr<CPtr<CwwOffer>>)
+    cw_free_ptr((*lp).drop_bytes as CPtr<u8>)
+    (*lp).drop_bytes = CPtr.null()
+    (*lp).drop_size = 0
+    (*lp).drop_path = 0
+    (*lp).drop_offset = 0
+    (*lp).drop_token = 0
+    (*lp).drop_started = 0
+    (*lp).drop_batch.count = 0
+}
+
+priv c fn cww_offer_mime(data: CPtr<CVoid>, p: CPtr<CVoid>, mime: CPtr<CChar>) {
+    unsafe {
+        let _ = p
+        let offer = data as CPtr<CwwOffer>
+        if cww_streq(mime, "text/uri-list") != 0 {
+            (*offer).file = 1
+        } else if cww_streq(mime, "text/plain;charset=utf-8") != 0 {
+            (*offer).utf8 = 1
+        } else if cww_streq(mime, "UTF8_STRING") != 0 {
+            (*offer).utf8_string = 1
+        } else if cww_streq(mime, "text/plain") != 0 {
+            (*offer).plain = 1
+        } else if cww_streq(mime, "image/png") != 0 {
+            (*offer).png = 1
+        }
+    }
+}
+priv c fn cww_offer_actions(data: CPtr<CVoid>, p: CPtr<CVoid>, actions: u32) {
+    unsafe {
+        let _ = p
+        let offer = data as CPtr<CwwOffer>
+        (*offer).actions = actions
+    }
+}
+priv c fn cww_offer_action(data: CPtr<CVoid>, p: CPtr<CVoid>, action: u32) {
+    unsafe {
+        let _ = p
+        let offer = data as CPtr<CwwOffer>
+        (*offer).action = action
+    }
+}
+priv c fn cww_data_offer(data: CPtr<CVoid>, device: CPtr<CVoid>, p: CPtr<CVoid>) {
+    unsafe {
+        let _ = device
+        let lp = data as CPtr<CwwLoop>
+        if p.is_null() {
+            return
+        }
+        let offers = (&mut (*lp).offers[0]) as CPtr<CwwOffer>
+        let mut i: usize = 0
+        while i < CWW_OFFER_CAP {
+            let offer = offers + i
+            if !(*offer).proxy.is_null() {
+                i += 1
+                continue
+            }
+            (*offer).proxy = p
+            let api = (*lp).api
+            if api.listen(
+                p,
+                (&mut (*lp).offer_listener) as CPtr<CVoid>,
+                offer as CPtr<CVoid>,
+            ) <
+                0 {
+                cww_dispose(lp, p, 2)
+                (*offer).proxy = CPtr.null()
+            }
+            return
+        }
+        cww_dispose(lp, p, 2)
+    }
+}
+priv unsafe fn cww_drag_at(lp: CPtr<CwwLoop>, x: i32, y: i32) {
+    let w = cww_find_token(lp, (*lp).drag_token)
+    if w.is_null() {
+        return
+    }
+    let pixels = ((*w).scale_120 as f64) / (120.0 * 256.0)
+    cw_drag_over(
+        (&mut (*w).drag) as CPtr<CwDrag>,
+        (x as f64) * pixels,
+        (y as f64) * pixels,
+    )
+}
+
+priv unsafe fn cww_drag_done(lp: CPtr<CwwLoop>) {
+    let w = cww_find_token(lp, (*lp).drag_token)
+    if !w.is_null() {
+        cw_drag_end((&mut (*w).drag) as CPtr<CwDrag>)
+    }
+}
+
+priv c fn cww_drag_enter(
+    data: CPtr<CVoid>,
+    device: CPtr<CVoid>,
+    serial: u32,
+    surface: CPtr<CVoid>,
+    x: i32,
+    y: i32,
+    offer_proxy: CPtr<CVoid>,
+) {
+    unsafe {
+        let _ = device
+        let lp = data as CPtr<CwwLoop>
+        let w = cww_find_surface(lp, surface)
+        cww_drag_done(lp)
+        cww_drop_offer(lp, (&mut (*lp).drag_offer) as CPtr<CPtr<CwwOffer>>)
+        (*lp).drag_offer = cww_find_offer(lp, offer_proxy)
+        (*lp).drag_token = if !w.is_null() { (*w).token } else { 0 }
+        let offer = (*lp).drag_offer
+        if offer.is_null() {
+            return
+        }
+        let mut accept: i32 = 0
+        if (*offer).file != 0 && (*lp).drag_token != 0 && (*lp).drop_token == 0 {
+            accept = 1
+        }
+        let api = (*lp).api
+        let offer_version = api.version(offer_proxy)
+        if offer_version >= 3 {
+            if (*offer).actions != 0 && ((*offer).actions & 1) == 0 {
+                accept = 0
+            }
+            let actions_arg: u32 = if accept != 0 { 1 } else { 0 }
+            let _ = api.marshal(
+                offer_proxy,
+                4,
+                CPtr<CwwInterface>.null(),
+                offer_version,
+                0,
+                actions_arg,
+                actions_arg,
+            )
+        }
+        let mime: CPtr<CChar> = if accept != 0 { (*lp).file_mime } else { CPtr<CChar>.null() }
+        let _ = api.marshal(
+            offer_proxy,
+            0,
+            CPtr<CwwInterface>.null(),
+            offer_version,
+            0,
+            serial,
+            mime,
+        )
+        if accept == 0 {
+            (*lp).drag_token = 0
+        }
+        cww_drag_at(lp, x, y)
+    }
+}
+priv c fn cww_drag_leave(data: CPtr<CVoid>, device: CPtr<CVoid>) {
+    unsafe {
+        let _ = device
+        let lp = data as CPtr<CwwLoop>
+        cww_drag_done(lp)
+        cww_drop_offer(lp, (&mut (*lp).drag_offer) as CPtr<CPtr<CwwOffer>>)
+        (*lp).drag_token = 0
+    }
+}
+priv c fn cww_drag_motion(
+    data: CPtr<CVoid>,
+    device: CPtr<CVoid>,
+    time: u32,
+    x: i32,
+    y: i32,
+) {
+    unsafe {
+        let _ = device
+        let _ = time
+        cww_drag_at(data as CPtr<CwwLoop>, x, y)
+    }
+}
+priv unsafe fn cww_pipe(fds: CPtr<i32>): i32 {
+    if pipe(fds) != 0 {
+        return 0
+    }
+    let fd0 = *fds
+    let fd1 = *(fds + 1)
+    if fcntl(fd0, CWW_F_SETFD, CWW_FD_CLOEXEC) < 0
+        || fcntl(fd1, CWW_F_SETFD, CWW_FD_CLOEXEC) < 0
+        || fcntl(fd0, CWW_F_SETFL, CWW_O_NONBLOCK) < 0 {
+        let _ = close(fd0)
+        let _ = close(fd1)
+        return 0
+    }
+    1
+}
+
+priv c fn cww_data_drop(data: CPtr<CVoid>, device: CPtr<CVoid>) {
+    unsafe {
+        let _ = device
+        let lp = data as CPtr<CwwLoop>
+        let offer = (*lp).drag_offer
+        cww_drag_done(lp)
+        let api = (*lp).api
+        if offer.is_null()
+            || (*lp).drag_token == 0
+            || (*lp).drop_token != 0
+            || (api.version((*offer).proxy) >= 3 && (*offer).action != 1) {
+            return
+        }
+        let bytes = cw_alloc(CW_URI_MAX_BYTES + 1) as CPtr<CChar>
+        if bytes.is_null() {
+            return
+        }
+        let mut fds: [i32; 2] = [0; 2]
+        if cww_pipe((&mut fds[0]) as CPtr<i32>) == 0 {
+            cw_free_ptr(bytes as CPtr<u8>)
+            return
+        }
+        (*lp).drop_token = (*lp).drag_token
+        (*lp).transfer_offer = offer
+        (*lp).drop_fd = fds[0]
+        (*lp).drop_bytes = bytes
+        let offer_version = api.version((*offer).proxy)
+        let _ = api.marshal(
+            (*offer).proxy,
+            1,
+            CPtr<CwwInterface>.null(),
+            offer_version,
+            0,
+            (*lp).file_mime,
+            fds[1],
+        )
+        let _ = close(fds[1])
+    }
+}
+priv c fn cww_data_selection(data: CPtr<CVoid>, device: CPtr<CVoid>, offer_proxy: CPtr<CVoid>) {
+    unsafe {
+        let _ = device
+        let lp = data as CPtr<CwwLoop>
+        let next = cww_find_offer(lp, offer_proxy)
+        if (*lp).selection_offer != next {
+            cww_drop_offer(lp, (&mut (*lp).selection_offer) as CPtr<CPtr<CwwOffer>>)
+            (*lp).selection_offer = next
+        }
+    }
+}
+priv unsafe fn cww_clear_data_device(lp: CPtr<CwwLoop>) {
+    cww_clip_close(lp)
+    (*lp).clipboard_serial_token = 0
+    cww_reset_drop(lp)
+    cww_drag_leave(lp as CPtr<CVoid>, CPtr<CVoid>.null())
+    cww_drop_offer(lp, (&mut (*lp).selection_offer) as CPtr<CPtr<CwwOffer>>)
+    let offers = (&mut (*lp).offers[0]) as CPtr<CwwOffer>
+    let mut i: usize = 0
+    while i < CWW_OFFER_CAP {
+        let offer = offers + i
+        cww_dispose(lp, (*offer).proxy, 2)
+        cw_memset(offer as CPtr<u8>, 0, CwwOffer.size())
+        i += 1
+    }
+    if !(*lp).data_device.is_null() {
+        let api = (*lp).api
+        if api.version((*lp).data_device) >= 2 {
+            cww_dispose(lp, (*lp).data_device, 2)
+        } else {
+            api.destroy((*lp).data_device)
+        }
+        (*lp).data_device = CPtr.null()
+    }
+}
+
+priv unsafe fn cww_bind_data_device(lp: CPtr<CwwLoop>) {
+    if !(*lp).data_device.is_null() || (*lp).data_manager.is_null() || (*lp).seat.is_null() {
+        return
+    }
+    let api = (*lp).api
+    let version = api.version((*lp).data_manager)
+    (*lp).data_device = api.marshal(
+        (*lp).data_manager,
+        1,
+        api.data_device,
+        version,
+        0,
+        CPtr<CVoid>.null(),
+        (*lp).seat,
+    )
+    if !(*lp).data_device.is_null()
+        && api.listen(
+            (*lp).data_device,
+            (&mut (*lp).data_listener) as CPtr<CVoid>,
+            lp as CPtr<CVoid>,
+        ) <
+            0 {
+        cww_clear_data_device(lp)
+    }
+}
+
+priv unsafe fn cww_finish_transfer(lp: CPtr<CwwLoop>) {
+    let offer = (*lp).transfer_offer
+    let valid = cw_decode_uri_list(
+        (*lp).drop_bytes,
+        (*lp).drop_size,
+        (&mut (*lp).drop_batch) as CPtr<CwUriBatch>,
+    )
+    if valid != 0 && !offer.is_null() && (*lp).api.version((*offer).proxy) >= 3 && (*offer).action == 1 {
+        cww_request0(lp, (*offer).proxy, 3)
+    }
+    let _ = close((*lp).drop_fd)
+    (*lp).drop_fd = -1
+    cww_drop_offer(lp, (&mut (*lp).transfer_offer) as CPtr<CPtr<CwwOffer>>)
+    if valid == 0 {
+        cww_reset_drop(lp)
+    }
+}
+
+priv unsafe fn cww_read_drop(lp: CPtr<CwwLoop>): i32 {
+    if (*lp).drop_fd < 0 {
+        return 0
+    }
+    let mut i: u32 = 0
+    while i < 4 {
+        let mut remain = CW_URI_MAX_BYTES + 1 - (*lp).drop_size
+        if remain > 32768 {
+            remain = 32768
+        }
+        let count = read(
+            (*lp).drop_fd,
+            ((*lp).drop_bytes as CPtr<u8>) + (*lp).drop_size,
+            remain,
+        )
+        if count > 0 {
+            (*lp).drop_size = (*lp).drop_size + (count as usize)
+            if (*lp).drop_size > CW_URI_MAX_BYTES {
+                cww_reset_drop(lp)
+                break
+            }
+        } else if count == 0 {
+            cww_finish_transfer(lp)
+            break
+        } else {
+            let err = cww_errno()
+            if err == CWW_EAGAIN || err == CWW_EWOULDBLOCK {
+                break
+            } else if err != CWW_EINTR {
+                cww_reset_drop(lp)
+                break
+            }
+        }
+        i += 1
+    }
+    if (*lp).drop_batch.count != 0 {
+        1
+    } else {
+        0
+    }
+}
+
+priv unsafe fn cww_emit_drop(lp: CPtr<CwwLoop>, out: CPtr<CwEvent>): i32 {
+    if (*lp).drop_batch.count == 0 && cww_read_drop(lp) == 0 {
+        return 0
+    }
+    let mut ev = cww_zero_event()
+    ev.window = (*lp).drop_token
+    if (*lp).drop_started == 0 {
+        (*lp).drop_started = 1
+        ev.kind = CW_DROP_BEGIN
+    } else if (*lp).drop_path == (*lp).drop_batch.count {
+        ev.kind = CW_DROP_END
+        cww_reset_drop(lp)
+    } else {
+        let path_index = (*lp).drop_path
+        let path = ((*lp).drop_bytes as CPtr<u8>) + (*lp).drop_batch.start[path_index]
+        let mut length = (*lp).drop_batch.length[path_index] - (*lp).drop_offset
+        let bytes = path + (*lp).drop_offset
+        if length >= 1024 {
+            length = 1023
+            while (*(bytes + length) & 0xc0) == 0x80 {
+                length -= 1
+            }
+            ev.a = 1
+            (*lp).drop_offset = (*lp).drop_offset + length
+        } else {
+            (*lp).drop_path = path_index + 1
+            (*lp).drop_offset = 0
+        }
+        ev.kind = CW_DROP_FILE
+        ev.length = length
+        cw_memcpy((&mut ev.text[0]) as CPtr<u8>, bytes, length)
+    }
+    cww_event_copy(out, (&mut ev) as CPtr<CwEvent>)
+    1
+}
+
+priv unsafe fn cww_clip_send_close(send: CPtr<CwwClipSend>) {
+    if !(*send).bytes.is_null() {
+        let _ = close((*send).fd)
+        cw_free_ptr((*send).bytes)
+        cw_memset(send as CPtr<u8>, 0, CwwClipSend.size())
+    }
+}
+
+priv unsafe fn cww_clip_write(fd: i32, bytes: CPtr<u8>, length: usize): isize {
+    let mut pipe_only = CwwSigSet { val: [0; 16] }
+    let mut previous = CwwSigSet { val: [0; 16] }
+    let mut pending = CwwSigSet { val: [0; 16] }
+    let pipe_ptr = (&mut pipe_only) as CPtr<CwwSigSet> as CPtr<CVoid>
+    let prev_ptr = (&mut previous) as CPtr<CwwSigSet> as CPtr<CVoid>
+    let pend_ptr = (&mut pending) as CPtr<CwwSigSet> as CPtr<CVoid>
+    let _ = sigemptyset(pipe_ptr)
+    let _ = sigaddset(pipe_ptr, CWW_SIGPIPE)
+    let status = pthread_sigmask(CWW_SIG_BLOCK, pipe_ptr, prev_ptr)
+    if status != 0 {
+        cww_set_errno(status)
+        return -1
+    }
+    if sigpending(pend_ptr) != 0 {
+        let failure = cww_errno()
+        let _ = pthread_sigmask(CWW_SIG_SETMASK, prev_ptr, CPtr<CVoid>.null())
+        cww_set_errno(failure)
+        return -1
+    }
+    let was_pending = sigismember(pend_ptr, CWW_SIGPIPE)
+    let result = write(fd, bytes, length)
+    let failure = cww_errno()
+    if result < 0 && failure == CWW_EPIPE && was_pending == 0 {
+        let zero = CwwTimespec { tv_sec: 0, tv_nsec: 0 }
+        while sigtimedwait(pipe_ptr, CPtr<CVoid>.null(), (&zero) as CPtr<CwwTimespec>) < 0
+            && cww_errno() == CWW_EINTR {}
+    }
+    let _ = pthread_sigmask(CWW_SIG_SETMASK, prev_ptr, CPtr<CVoid>.null())
+    cww_set_errno(failure)
+    result
+}
+
+priv unsafe fn cww_clip_send_pending(lp: CPtr<CwwLoop>) {
+    let sends = (&mut (*lp).clipboard_sends[0]) as CPtr<CwwClipSend>
+    let mut i: usize = 0
+    while i < CWW_CLIP_SEND_CAP {
+        let send = sends + i
+        if (*send).bytes.is_null() {
+            i += 1
+            continue
+        }
+        let remain = (*send).size - (*send).sent
+        let count = cww_clip_write(
+            (*send).fd,
+            (*send).bytes + (*send).sent,
+            if remain > 65536 { 65536 } else { remain },
+        )
+        if count > 0 {
+            (*send).sent = (*send).sent + (count as usize)
+            if (*send).sent == (*send).size {
+                cww_clip_send_close(send)
+            }
+        } else if count == 0 {
+            cww_clip_send_close(send)
+        } else {
+            let err = cww_errno()
+            if err != CWW_EAGAIN && err != CWW_EWOULDBLOCK && err != CWW_EINTR {
+                cww_clip_send_close(send)
+            }
+        }
+        i += 1
+    }
+}
+
+priv unsafe fn cww_retire_source(lp: CPtr<CwwLoop>) {
+    cww_dispose(lp, (*lp).clipboard_source, 1)
+    (*lp).clipboard_source = CPtr.null()
+    cw_free_ptr((*lp).clipboard_bytes)
+    (*lp).clipboard_bytes = CPtr.null()
+    (*lp).clipboard_size = 0
+}
+
+priv unsafe fn cww_clip_close(lp: CPtr<CwwLoop>) {
+    cww_retire_source(lp)
+    let sends = (&mut (*lp).clipboard_sends[0]) as CPtr<CwwClipSend>
+    let mut i: usize = 0
+    while i < CWW_CLIP_SEND_CAP {
+        cww_clip_send_close(sends + i)
+        i += 1
+    }
+}
+
+priv c fn cww_clip_target(data: CPtr<CVoid>, p: CPtr<CVoid>, mime: CPtr<CChar>) {
+    unsafe {
+        let _ = data
+        let _ = p
+        let _ = mime
+    }
+}
+priv c fn cww_clip_send(
+    data: CPtr<CVoid>,
+    p: CPtr<CVoid>,
+    mime: CPtr<CChar>,
+    fd: i32,
+) {
+    unsafe {
+        let lp = data as CPtr<CwwLoop>
+        let mut matched = false
+        if !mime.is_null() {
+            if (*lp).clipboard_image != 0 {
+                matched = cww_streq(mime, "image/png") != 0
+            } else {
+                matched =
+                    cww_streq(mime, "text/plain;charset=utf-8") != 0
+                    || cww_streq(mime, "UTF8_STRING") != 0
+                    || cww_streq(mime, "text/plain") != 0
+            }
+        }
+        if p != (*lp).clipboard_source || mime.is_null() || (*lp).clipboard_size == 0 || !matched {
+            let _ = close(fd)
+            return
+        }
+        let sends = (&mut (*lp).clipboard_sends[0]) as CPtr<CwwClipSend>
+        let mut i: usize = 0
+        while i < CWW_CLIP_SEND_CAP {
+            let send = sends + i
+            if !(*send).bytes.is_null() {
+                i += 1
+                continue
+            }
+            let flags = fcntl(fd, CWW_F_GETFL)
+            if flags < 0
+                || fcntl(fd, CWW_F_SETFL, flags | CWW_O_NONBLOCK) < 0
+                || fcntl(fd, CWW_F_SETFD, CWW_FD_CLOEXEC) < 0 {
+                break
+            }
+            let bytes = cw_alloc((*lp).clipboard_size)
+            if bytes.is_null() {
+                break
+            }
+            cw_memcpy(bytes, (*lp).clipboard_bytes, (*lp).clipboard_size)
+            (*send).bytes = bytes
+            (*send).fd = fd
+            (*send).size = (*lp).clipboard_size
+            (*send).sent = 0
+            return
+        }
+        let _ = close(fd)
+    }
+}
+priv c fn cww_clip_cancelled(data: CPtr<CVoid>, p: CPtr<CVoid>) {
+    unsafe {
+        let lp = data as CPtr<CwwLoop>
+        if p == (*lp).clipboard_source {
+            cww_retire_source(lp)
+        }
+    }
+}
+priv c fn cww_clip_noop(data: CPtr<CVoid>, p: CPtr<CVoid>) {
+    unsafe {
+        let _ = data
+        let _ = p
+    }
+}
+priv c fn cww_clip_action(data: CPtr<CVoid>, p: CPtr<CVoid>, action: u32) {
+    unsafe {
+        let _ = data
+        let _ = p
+        let _ = action
+    }
+}
+priv unsafe fn cww_clip_own(
+    lp: CPtr<CwwLoop>,
+    w: CPtr<CwwWindow>,
+    text: CPtr<u8>,
+    length: usize,
+    image: i32,
+): i32 {
+    if (*lp).data_device.is_null() || (*lp).clipboard_serial_token != (*w).token {
+        return cw_fail_str("Wayland clipboard ownership requires an input event on this window")
+    }
+    let bytes = cw_alloc(if length != 0 { length } else { 1 })
+    if bytes.is_null() {
+        return cw_fail_str("Could not allocate Wayland clipboard selection")
+    }
+    if length != 0 {
+        cw_memcpy(bytes, text, length)
+    }
+    let api = (*lp).api
+    let manager_version = api.version((*lp).data_manager)
+    let source = api.marshal(
+        (*lp).data_manager,
+        0,
+        api.data_source,
+        manager_version,
+        0,
+        CPtr<CVoid>.null(),
+    )
+    if source.is_null()
+        || api.listen(
+            source,
+            (&mut (*lp).clip_listener) as CPtr<CVoid>,
+            lp as CPtr<CVoid>,
+        ) <
+            0 {
+        cww_dispose(lp, source, 1)
+        cw_free_ptr(bytes)
+        return cw_fail_str("Could not create Wayland clipboard source")
+    }
+    let source_version = api.version(source)
+    if image != 0 {
+        let _ = api.marshal(source, 0, CPtr<CwwInterface>.null(), source_version, 0, (*lp).clip_png)
+    } else {
+        let _ = api.marshal(source, 0, CPtr<CwwInterface>.null(), source_version, 0, (*lp).clip_utf8)
+        let _ = api.marshal(
+            source,
+            0,
+            CPtr<CwwInterface>.null(),
+            source_version,
+            0,
+            (*lp).clip_x11_utf8,
+        )
+        let _ = api.marshal(source, 0, CPtr<CwwInterface>.null(), source_version, 0, (*lp).clip_plain)
+    }
+    let device_version = api.version((*lp).data_device)
+    let _ = api.marshal(
+        (*lp).data_device,
+        1,
+        CPtr<CwwInterface>.null(),
+        device_version,
+        0,
+        source,
+        (*lp).clipboard_serial,
+    )
+    cww_retire_source(lp)
+    (*lp).clipboard_source = source
+    (*lp).clipboard_bytes = bytes
+    (*lp).clipboard_size = length
+    (*lp).clipboard_image = image
+    1
+}
+
+priv unsafe fn cww_clipboard_set(
+    ctx: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    text: CPtr<CChar>,
+    length: usize,
+): i32 {
+    if length > CW_URI_MAX_BYTES || (text.is_null() && length != 0) || cw_file_utf8(text, length) == 0 {
+        return cw_fail_str("Wayland clipboard text is invalid or too large")
+    }
+    cww_clip_own(ctx as CPtr<CwwLoop>, owner as CPtr<CwwWindow>, text as CPtr<u8>, length, 0)
+}
+
+priv unsafe fn cww_image_set(
+    ctx: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    width: i32,
+    height: i32,
+    rgba: CPtr<u8>,
+    rgba_length: usize,
+    png: CPtr<u8>,
+    png_length: usize,
+): i32 {
+    let _ = width
+    let _ = height
+    let _ = rgba
+    let _ = rgba_length
+    cww_clip_own(ctx as CPtr<CwwLoop>, owner as CPtr<CwwWindow>, png, png_length, 1)
+}
+
+priv unsafe fn cww_image_get(
+    ctx: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    image: CPtr<CwImage>,
+): i32 {
+    let lp = ctx as CPtr<CwwLoop>
+    let window = owner as CPtr<CwwWindow>
+    let offer = (*lp).selection_offer
+    if (*lp).keyboard_token != (*window).token || offer.is_null() || (*offer).png == 0 {
+        return 0
+    }
+    let mut fds: [i32; 2] = [0; 2]
+    if cww_pipe((&mut fds[0]) as CPtr<i32>) == 0 {
+        let _ = cw_fail_str("Could not create Wayland clipboard pipe")
+        return -1
+    }
+    let api = (*lp).api
+    let offer_version = api.version((*offer).proxy)
+    let _ = api.marshal(
+        (*offer).proxy,
+        1,
+        CPtr<CwwInterface>.null(),
+        offer_version,
+        0,
+        (*lp).clip_png,
+        fds[1],
+    )
+    let _ = close(fds[1])
+    let mut bytes: CPtr<u8> = CPtr.null()
+    let mut size: usize = 0
+    let mut capacity: usize = 0
+    let start = cww_monotonic_ns() / 1000000
+    let mut step = start
+    let mut err_text: str = "Wayland clipboard owner timed out"
+    let mut complete: i32 = 0
+    while complete == 0 {
+        let now = cww_monotonic_ns() / 1000000
+        if now - step >= 1500 || now - start >= 10000 {
+            break
+        }
+        if cww_pump(lp) == 0 {
+            err_text = "Wayland disconnected during clipboard transfer"
+            break
+        }
+        cww_clip_send_pending(lp)
+        if capacity - size < 65536 {
+            capacity = if capacity != 0 { capacity * 2 } else { 262144 }
+            let grown = cw_realloc(bytes, capacity)
+            if grown.is_null() {
+                err_text = "Cannot allocate Wayland clipboard image"
+                break
+            }
+            bytes = grown
+        }
+        let count = read(fds[0], bytes + size, capacity - size)
+        if count > 0 {
+            size = size + (count as usize)
+            step = now
+            if size > CW_IMAGE_PNG_BYTES {
+                err_text = "Wayland clipboard image exceeds 64 MiB"
+                break
+            }
+        } else if count == 0 {
+            complete = 1
+        } else {
+            let err = cww_errno()
+            if err == CWW_EAGAIN || err == CWW_EWOULDBLOCK || err == CWW_EINTR {
+                let vals = api.fd((*lp).display)
+                let mut waits: [CwwPollFd; 2] = [
+                    CwwPollFd { fd: fds[0], events: CWW_POLLIN as i16, revents: 0 },
+                    CwwPollFd { fd: vals, events: CWW_POLLIN as i16, revents: 0 },
+                ]
+                let wait_ptr = (&mut waits[0]) as CPtr<CwwPollFd> as CPtr<CVoid>
+                if poll(wait_ptr, 2, 4) < 0 && cww_errno() != CWW_EINTR {
+                    err_text = "Wayland clipboard pipe failed"
+                    break
+                }
+            } else {
+                err_text = "Wayland clipboard pipe failed"
+                break
+            }
+        }
+    }
+    let _ = close(fds[0])
+    let mut result: i32 = -1
+    if complete != 0 {
+        result = cw_png_image(bytes, size, image)
+    } else {
+        let _ = cw_fail_str(err_text)
+    }
+    cw_free_ptr(bytes)
+    result
+}
+
+priv unsafe fn cww_clipboard_get(
+    ctx: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    out: CPtr<CChar>,
+    capacity: usize,
+    written: CPtr<usize>,
+): i32 {
+    let lp = ctx as CPtr<CwwLoop>
+    let window = owner as CPtr<CwwWindow>
+    if out.is_null() || written.is_null() || capacity < CW_URI_MAX_BYTES + 1 {
+        let _ = cw_fail_str("Invalid Wayland clipboard destination")
+        return -1
+    }
+    *written = 0
+    if (*lp).keyboard_token != (*window).token || (*lp).selection_offer.is_null() {
+        return 0
+    }
+    let offer = (*lp).selection_offer
+    let mut mime: CPtr<CChar> = CPtr.null()
+    if (*offer).utf8 != 0 {
+        mime = (*lp).clip_utf8
+    } else if (*offer).utf8_string != 0 {
+        mime = (*lp).clip_x11_utf8
+    } else if (*offer).plain != 0 {
+        mime = (*lp).clip_plain
+    }
+    if mime.is_null() {
+        return 0
+    }
+    let mut fds: [i32; 2] = [0; 2]
+    if cww_pipe((&mut fds[0]) as CPtr<i32>) == 0 {
+        let _ = cw_fail_str("Could not create Wayland clipboard pipe")
+        return -1
+    }
+    let api = (*lp).api
+    let offer_version = api.version((*offer).proxy)
+    let _ = api.marshal(
+        (*offer).proxy,
+        1,
+        CPtr<CwwInterface>.null(),
+        offer_version,
+        0,
+        mime,
+        fds[1],
+    )
+    let _ = close(fds[1])
+    let mut result: i32 = -1
+    let mut size: usize = 0
+    let mut err_text: str = "Wayland clipboard owner timed out"
+    let mut attempt: u32 = 0
+    while attempt < 48 {
+        if cww_pump(lp) == 0 {
+            err_text = "Wayland disconnected during clipboard transfer"
+            break
+        }
+        cww_clip_send_pending(lp)
+        let count = read(
+            fds[0],
+            (out as CPtr<u8>) + size,
+            CW_URI_MAX_BYTES + 1 - size,
+        )
+        if count > 0 {
+            size = size + (count as usize)
+            if size > CW_URI_MAX_BYTES {
+                err_text = "Wayland clipboard exceeds 1 MiB"
+                break
+            }
+        } else if count == 0 {
+            if cw_file_utf8(out, size) != 0 {
+                *written = size
+                result = 1
+            } else {
+                err_text = "Wayland clipboard is not valid UTF-8"
+            }
+            break
+        } else {
+            let err = cww_errno()
+            if err == CWW_EAGAIN || err == CWW_EWOULDBLOCK || err == CWW_EINTR {
+                let vals = api.fd((*lp).display)
+                let mut waits: [CwwPollFd; 2] = [
+                    CwwPollFd { fd: fds[0], events: CWW_POLLIN as i16, revents: 0 },
+                    CwwPollFd { fd: vals, events: CWW_POLLIN as i16, revents: 0 },
+                ]
+                let wait_ptr = (&mut waits[0]) as CPtr<CwwPollFd> as CPtr<CVoid>
+                if poll(wait_ptr, 2, 4) < 0 && cww_errno() != CWW_EINTR {
+                    err_text = "Wayland clipboard pipe failed"
+                    break
+                }
+            } else {
+                err_text = "Wayland clipboard pipe failed"
+                break
+            }
+        }
+        attempt += 1
+    }
+    let _ = close(fds[0])
+    if result < 0 {
+        let _ = cw_fail_str(err_text)
+    }
+    result
+}
+
+priv c fn cww_export_handle(data: CPtr<CVoid>, p: CPtr<CVoid>, handle: CPtr<CChar>) {
+    unsafe {
+        let _ = p
+        let w = data as CPtr<CwwWindow>
+        let max: usize = 256 - 9
+        let length = cww_text_length(handle, max + 1)
+        (*w).portal_parent[0] = 0
+        if length == 0 || length > max || cw_file_utf8(handle, length) == 0 {
+            return
+        }
+        let raw = handle as CPtr<u8>
+        let mut i: usize = 0
+        while i < length {
+            let c = *(raw + i)
+            if c < 0x20 || c == 0x7f {
+                return
+            }
+            i += 1
+        }
+        let prefix = "wayland:".as_bytes()
+        i = 0
+        while i < prefix.len() {
+            (*w).portal_parent[i] = prefix[i] as CChar
+            i += 1
+        }
+        i = 0
+        while i < length {
+            (*w).portal_parent[i + 8] = (*(raw + i)) as CChar
+            i += 1
+        }
+        (*w).portal_parent[length + 8] = 0
+    }
+}
+priv unsafe fn cww_export_window(w: CPtr<CwwWindow>) {
+    let lp = (*w).loop_ptr
+    if (*lp).exporter.is_null() || !(*w).exported.is_null() {
+        return
+    }
+    let api = (*lp).api
+    (*w).exported = api.marshal(
+        (*lp).exporter,
+        1,
+        (&mut (*lp).exported_type) as CPtr<CwwInterface>,
+        1,
+        0,
+        CPtr<CVoid>.null(),
+        (*w).surface,
+    )
+    if !(*w).exported.is_null()
+        && api.listen(
+            (*w).exported,
+            (&mut (*lp).export_listener) as CPtr<CVoid>,
+            w as CPtr<CVoid>,
+        ) <
+            0 {
+        cww_dispose(lp, (*w).exported, 0)
+        (*w).exported = CPtr.null()
+    }
+}
+
+priv unsafe fn cww_dialog(
+    ctx: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    request: u32,
+    kind: i32,
+    filters: CPtr<CChar>,
+    filters_length: usize,
+    location: CPtr<CChar>,
+): i32 {
+    let lp = ctx as CPtr<CwwLoop>
+    let w = owner as CPtr<CwwWindow>
+    if (*w).visible == 0 {
+        return cw_fail_str("Show the Wayland window before requesting a file chooser")
+    }
+    cw_portal_dialog(
+        (&mut (*lp).portal) as CPtr<CwPortal>,
+        (*w).token,
+        (&mut (*w).portal_parent[0]) as CPtr<CChar>,
+        request,
+        kind,
+        filters,
+        filters_length,
+        location,
+    )
+}
+
+priv fn cww_shape(icon: i32): u32 {
+    if icon >= 0 && (icon as usize) < 22 {
+        CWW_SHAPES[icon as usize]
+    } else {
+        0
+    }
+}
+
+priv fn cww_cursor_name(icon: i32): str {
+    if icon == 0 {
+        "left_ptr"
+    } else if icon == 1 {
+        "hand2"
+    } else if icon == 2 {
+        "xterm"
+    } else if icon == 3 {
+        "crosshair"
+    } else if icon == 4 {
+        "fleur"
+    } else if icon == 5 {
+        "not-allowed"
+    } else if icon == 6 {
+        "watch"
+    } else if icon == 7 {
+        "left_ptr_watch"
+    } else if icon == 8 {
+        "grab"
+    } else if icon == 9 {
+        "grabbing"
+    } else if icon == 10 {
+        "top_side"
+    } else if icon == 11 {
+        "bottom_side"
+    } else if icon == 12 {
+        "right_side"
+    } else if icon == 13 {
+        "left_side"
+    } else if icon == 14 {
+        "top_right_corner"
+    } else if icon == 15 {
+        "top_left_corner"
+    } else if icon == 16 {
+        "bottom_right_corner"
+    } else if icon == 17 {
+        "bottom_left_corner"
+    } else if icon == 18 {
+        "sb_v_double_arrow"
+    } else if icon == 19 {
+        "sb_h_double_arrow"
+    } else if icon == 20 {
+        "zoom-in"
+    } else if icon == 21 {
+        "zoom-out"
+    } else {
+        "left_ptr"
+    }
+}
+
+priv unsafe fn cww_cursor_theme(lp: CPtr<CwwLoop>): i32 {
+    if !(*lp).cursor_theme.is_null() {
+        return 1
+    }
+    if (*lp).cursor_lib.is_null() {
+        (*lp).cursor_lib = cww_dlopen_name(
+            "libwayland-cursor.so.0",
+            CWW_RTLD_NOW_LOCAL,
+        ) as CPtr<CVoid>
+        if (*lp).cursor_lib.is_null() {
+            return 0
+        }
+        let lib = (*lp).cursor_lib as CPtr<u8>
+        let p = cww_dlsym_name(lib, "wl_cursor_theme_load")
+        if p.is_null() {
+            let _ = cw_dlclose(lib)
+            (*lp).cursor_lib = CPtr.null()
+            return 0
+        }
+        (*lp).load_cursor_theme = p as c fn(CPtr<CChar>, i32, CPtr<CVoid>): CPtr<CVoid>
+        let p = cww_dlsym_name(lib, "wl_cursor_theme_destroy")
+        if p.is_null() {
+            let _ = cw_dlclose(lib)
+            (*lp).cursor_lib = CPtr.null()
+            return 0
+        }
+        (*lp).destroy_cursor_theme = p as c fn(CPtr<CVoid>)
+        let p = cww_dlsym_name(lib, "wl_cursor_theme_get_cursor")
+        if p.is_null() {
+            let _ = cw_dlclose(lib)
+            (*lp).cursor_lib = CPtr.null()
+            return 0
+        }
+        (*lp).get_cursor = p as c fn(CPtr<CVoid>, CPtr<CChar>): CPtr<CwwCursor>
+        let p = cww_dlsym_name(lib, "wl_cursor_image_get_buffer")
+        if p.is_null() {
+            let _ = cw_dlclose(lib)
+            (*lp).cursor_lib = CPtr.null()
+            return 0
+        }
+        (*lp).cursor_image_get_buffer = p as c fn(CPtr<CwwCursorImage>): CPtr<CVoid>
+    }
+    let load = (*lp).load_cursor_theme
+    (*lp).cursor_theme = load(CPtr<CChar>.null(), 24, (*lp).shm)
+    if !(*lp).cursor_theme.is_null() {
+        1
+    } else {
+        0
+    }
+}
+
+priv unsafe fn cww_release_confinement(w: CPtr<CwwWindow>) {
+    if (*w).confinement.is_null() {
+        return
+    }
+    let lp = (*w).loop_ptr
+    cww_dispose(lp, (*w).confinement, 0)
+    (*w).confinement = CPtr.null()
+}
+
+priv c fn cww_confined(data: CPtr<CVoid>, p: CPtr<CVoid>) {
+    unsafe {
+        let _ = data
+        let _ = p
+    }
+}
+priv c fn cww_unconfined(data: CPtr<CVoid>, p: CPtr<CVoid>) {
+    unsafe {
+        let _ = data
+        let _ = p
+    }
+}
+priv unsafe fn cww_confine(w: CPtr<CwwWindow>): i32 {
+    let lp = (*w).loop_ptr
+    if (*w).cursor_grab != CWW_GRAB_CONFINED {
+        cww_release_confinement(w)
+        return 1
+    }
+    if !(*w).confinement.is_null()
+        || (*w).visible == 0
+        || (*lp).pointer.is_null()
+        || (*lp).pointer_token != (*w).token {
+        return 1
+    }
+    if (*lp).constraints.is_null() {
+        return cw_fail_str("Wayland compositor lacks the pointer constraints protocol")
+    }
+    let api = (*lp).api
+    (*w).confinement = api.marshal(
+        (*lp).constraints,
+        2,
+        (&mut (*lp).confined_type) as CPtr<CwwInterface>,
+        1,
+        0,
+        CPtr<CVoid>.null(),
+        (*w).surface,
+        (*lp).pointer,
+        CPtr<CVoid>.null(),
+        2 as u32,
+    )
+    if (*w).confinement.is_null()
+        || api.listen(
+            (*w).confinement,
+            (&mut (*lp).confined_listener) as CPtr<CVoid>,
+            w as CPtr<CVoid>,
+        ) <
+            0 {
+        cww_release_confinement(w)
+        return cw_fail_str("Could not request Wayland pointer confinement")
+    }
+    1
+}
+
+priv unsafe fn cww_lock_eligible(w: CPtr<CwwWindow>): i32 {
+    let lp = (*w).loop_ptr
+    if (*w).visible == 0
+        || (*w).configured == 0
+        || (*w).focused == 0
+        || (*w).surface.is_null()
+        || (*lp).pointer.is_null()
+        || (*w).token == 0
+        || (*lp).pointer_token != (*w).token {
+        return 0
+    }
+    let mut child = (*lp).windows
+    while !child.is_null() {
+        if (*child).visible != 0 && (*child).modal_parent == (*w).token {
+            return 0
+        }
+        child = (*child).next
+    }
+    1
+}
+
+priv unsafe fn cww_release_lock(w: CPtr<CwwWindow>) {
+    let locked = (*w).locked_pointer
+    let relative = (*w).relative_pointer
+    if locked.is_null() && relative.is_null() && (*w).cursor_grab != CWW_GRAB_LOCKED {
+        return
+    }
+    (*w).locked_pointer = CPtr.null()
+    (*w).relative_pointer = CPtr.null()
+    (*w).pointer_locked = 0
+    if (*w).cursor_grab == CWW_GRAB_LOCKED {
+        (*w).cursor_grab = CWW_GRAB_NONE
+    }
+    let lp = (*w).loop_ptr
+    cww_discard_relative(lp, (*w).token)
+    cww_dispose(lp, locked, 0)
+    cww_dispose(lp, relative, 0)
+}
+
+priv c fn cww_locked(data: CPtr<CVoid>, proxy: CPtr<CVoid>) {
+    unsafe {
+        let w = data as CPtr<CwwWindow>
+        if proxy.is_null() || proxy != (*w).locked_pointer || (*w).cursor_grab != CWW_GRAB_LOCKED {
+            return
+        }
+        if cww_lock_eligible(w) == 0 {
+            cww_release_lock(w)
+            return
+        }
+        (*w).pointer_locked = 1
+    }
+}
+priv c fn cww_unlocked(data: CPtr<CVoid>, proxy: CPtr<CVoid>) {
+    unsafe {
+        let w = data as CPtr<CwwWindow>
+        if !proxy.is_null() && proxy == (*w).locked_pointer {
+            cww_release_lock(w)
+        }
+    }
+}
+priv c fn cww_relative_motion(
+    data: CPtr<CVoid>,
+    proxy: CPtr<CVoid>,
+    high: u32,
+    low: u32,
+    dx: i32,
+    dy: i32,
+    unaccelerated_x: i32,
+    unaccelerated_y: i32,
+) {
+    unsafe {
+        let _ = high
+        let _ = low
+        let _ = unaccelerated_x
+        let _ = unaccelerated_y
+        let w = data as CPtr<CwwWindow>
+        let lp = (*w).loop_ptr
+        if (*w).pointer_locked == 0
+            || proxy.is_null()
+            || proxy != (*w).relative_pointer
+            || (*w).visible == 0
+            || (*w).focused == 0
+            || (*lp).pointer_token != (*w).token
+            || (dx == 0 && dy == 0) {
+            return
+        }
+        let pixels = ((*w).scale_120 as f64) / (120.0 * 256.0)
+        let mut ev = cww_zero_event()
+        ev.window = (*w).token
+        ev.kind = CW_RELATIVE_MOTION
+        ev.x = (dx as f64) * pixels
+        ev.y = (dy as f64) * pixels
+        cww_input_enqueue(lp, (&mut ev) as CPtr<CwEvent>)
+    }
+}
+priv unsafe fn cww_request_lock(w: CPtr<CwwWindow>): i32 {
+    let lp = (*w).loop_ptr
+    if (*lp).constraints.is_null() || (*lp).relative_manager.is_null() {
+        return cw_fail_str("Wayland pointer lock requires pointer constraints and relative pointer protocols")
+    }
+    if cww_lock_eligible(w) == 0 {
+        return cw_fail_str("Wayland pointer lock requires a visible, active, unblocked window with pointer focus")
+    }
+    if !(*w).confinement.is_null() {
+        return cw_fail_str("Release Wayland pointer confinement before requesting a lock")
+    }
+    if !(*w).locked_pointer.is_null() && !(*w).relative_pointer.is_null() {
+        return 1
+    }
+    let api = (*lp).api
+    let relative = api.marshal(
+        (*lp).relative_manager,
+        1,
+        (&mut (*lp).relative_type) as CPtr<CwwInterface>,
+        1,
+        0,
+        CPtr<CVoid>.null(),
+        (*lp).pointer,
+    )
+    (*w).relative_pointer = relative
+    if relative.is_null()
+        || api.listen(
+            relative,
+            (&mut (*lp).relative_listener) as CPtr<CVoid>,
+            w as CPtr<CVoid>,
+        ) <
+            0 {
+        cww_release_lock(w)
+        return cw_fail_str("Could not request Wayland pointer lock")
+    }
+    let locked = api.marshal(
+        (*lp).constraints,
+        1,
+        (&mut (*lp).locked_type) as CPtr<CwwInterface>,
+        1,
+        0,
+        CPtr<CVoid>.null(),
+        (*w).surface,
+        (*lp).pointer,
+        CPtr<CVoid>.null(),
+        1 as u32,
+    )
+    (*w).locked_pointer = locked
+    if locked.is_null()
+        || api.listen(
+            locked,
+            (&mut (*lp).locked_listener) as CPtr<CVoid>,
+            w as CPtr<CVoid>,
+        ) <
+            0 {
+        cww_release_lock(w)
+        return cw_fail_str("Could not request Wayland pointer lock")
+    }
+    1
+}
+
+priv unsafe fn cww_clear_pointer_cursor(lp: CPtr<CwwLoop>) {
+    let mut w = (*lp).windows
+    while !w.is_null() {
+        cww_release_lock(w)
+        cww_release_confinement(w)
+        w = (*w).next
+    }
+    cww_dispose(lp, (*lp).cursor_device, 0)
+    (*lp).cursor_device = CPtr.null()
+    (*lp).pointer_enter_serial = 0
+}
+
+priv unsafe fn cww_clear_cursor(lp: CPtr<CwwLoop>) {
+    cww_clear_pointer_cursor(lp)
+    cww_dispose(lp, (*lp).cursor_surface, 0)
+    (*lp).cursor_surface = CPtr.null()
+    if !(*lp).cursor_theme.is_null() {
+        let destroy = (*lp).destroy_cursor_theme
+        destroy((*lp).cursor_theme)
+    }
+    if !(*lp).cursor_lib.is_null() {
+        let _ = cw_dlclose((*lp).cursor_lib as CPtr<u8>)
+    }
+    (*lp).cursor_theme = CPtr.null()
+    (*lp).cursor_lib = CPtr.null()
+    cww_dispose(lp, (*lp).cursor_manager, 0)
+    (*lp).cursor_manager = CPtr.null()
+}
+
+priv unsafe fn cww_show_cursor(w: CPtr<CwwWindow>): i32 {
+    let lp = (*w).loop_ptr
+    if (*lp).pointer.is_null() || (*lp).pointer_token != (*w).token {
+        return 1
+    }
+    if cww_confine(w) == 0 {
+        return 0
+    }
+    let api = (*lp).api
+    if (*w).cursor_visible == 0 {
+        let version = api.version((*lp).pointer)
+        let _ = api.marshal(
+            (*lp).pointer,
+            0,
+            CPtr<CwwInterface>.null(),
+            version,
+            0,
+            (*lp).pointer_enter_serial,
+            CPtr<CVoid>.null(),
+            0,
+            0,
+        )
+        return 1
+    }
+    if !(*lp).cursor_manager.is_null() && (*lp).cursor_device.is_null() {
+        (*lp).cursor_device = api.marshal(
+            (*lp).cursor_manager,
+            1,
+            (&mut (*lp).cursor_device_type) as CPtr<CwwInterface>,
+            1,
+            0,
+            CPtr<CVoid>.null(),
+            (*lp).pointer,
+        )
+    }
+    if !(*lp).cursor_device.is_null() {
+        let version = api.version((*lp).cursor_device)
+        let _ = api.marshal(
+            (*lp).cursor_device,
+            1,
+            CPtr<CwwInterface>.null(),
+            version,
+            0,
+            (*lp).pointer_enter_serial,
+            cww_shape((*w).cursor_icon),
+        )
+        return 1
+    }
+    if cww_cursor_theme(lp) == 0 {
+        return cw_fail_str("Wayland compositor lacks cursor shape and theme support")
+    }
+    let name_str = cww_cursor_name((*w).cursor_icon)
+    let cursor_name = CString.from(name_str)
+    let get_cursor = (*lp).get_cursor
+    let cursor = get_cursor((*lp).cursor_theme, cursor_name.as_ptr())
+    if cursor.is_null() || (*cursor).image_count == 0 || (*cursor).images.is_null() || (*(*cursor).images).is_null() {
+        return cw_fail_str("Requested cursor is missing from the Wayland cursor theme")
+    }
+    let image = *(*cursor).images
+    let image_buffer = (*lp).cursor_image_get_buffer
+    let buffer = image_buffer(image)
+    if (*lp).cursor_surface.is_null() {
+        let version = api.version((*lp).compositor)
+        (*lp).cursor_surface = api.marshal(
+            (*lp).compositor,
+            0,
+            api.surface,
+            version,
+            0,
+            CPtr<CVoid>.null(),
+        )
+    }
+    let max: u32 = 2147483647
+    if buffer.is_null()
+        || (*lp).cursor_surface.is_null()
+        || (*image).width > max
+        || (*image).height > max
+        || (*image).hotspot_x > max
+        || (*image).hotspot_y > max {
+        return cw_fail_str("Invalid Wayland cursor theme image or surface")
+    }
+    let pointer_version = api.version((*lp).pointer)
+    let _ = api.marshal(
+        (*lp).pointer,
+        0,
+        CPtr<CwwInterface>.null(),
+        pointer_version,
+        0,
+        (*lp).pointer_enter_serial,
+        (*lp).cursor_surface,
+        (*image).hotspot_x as i32,
+        (*image).hotspot_y as i32,
+    )
+    let surface_version = api.version((*lp).cursor_surface)
+    let _ = api.marshal(
+        (*lp).cursor_surface,
+        1,
+        CPtr<CwwInterface>.null(),
+        surface_version,
+        0,
+        buffer,
+        0,
+        0,
+    )
+    let _ = api.marshal(
+        (*lp).cursor_surface,
+        2,
+        CPtr<CwwInterface>.null(),
+        surface_version,
+        0,
+        0,
+        0,
+        (*image).width as i32,
+        (*image).height as i32,
+    )
+    let _ = api.marshal((*lp).cursor_surface, 6, CPtr<CwwInterface>.null(), surface_version, 0)
+    1
+}
+
+priv unsafe fn cww_cursor(
+    ctx: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    icon: i32,
+    visible: i32,
+    grab: i32,
+): i32 {
+    let _ = ctx
+    if grab < CWW_GRAB_NONE || grab > CWW_GRAB_LOCKED {
+        return cw_fail_str("Invalid Wayland cursor grab mode")
+    }
+    if cww_shape(icon) == 0 {
+        return cw_fail_str("Invalid Wayland cursor icon")
+    }
+    let w = owner as CPtr<CwwWindow>
+    let lp = (*w).loop_ptr
+    let old_icon = (*w).cursor_icon
+    let old_visible = (*w).cursor_visible
+    let old_grab = (*w).cursor_grab
+    if old_grab != CWW_GRAB_NONE && grab != CWW_GRAB_NONE && old_grab != grab {
+        return cw_fail_str("Release the Wayland cursor grab before changing between Confined and Locked")
+    }
+    if grab == CWW_GRAB_CONFINED && (*lp).constraints.is_null() {
+        return cw_fail_str("Wayland compositor lacks the pointer constraints protocol")
+    }
+    if grab == CWW_GRAB_LOCKED && cww_request_lock(w) == 0 {
+        return 0
+    }
+    if grab == CWW_GRAB_NONE {
+        cww_release_lock(w)
+        cww_release_confinement(w)
+    }
+    (*w).cursor_icon = icon
+    (*w).cursor_visible = if visible != 0 { 1 } else { 0 }
+    (*w).cursor_grab = grab
+    if cww_show_cursor(w) != 0 {
+        return 1
+    }
+    (*w).cursor_icon = old_icon
+    (*w).cursor_visible = old_visible
+    if grab == CWW_GRAB_LOCKED && old_grab != CWW_GRAB_LOCKED {
+        cww_release_lock(w)
+    }
+    if old_grab == CWW_GRAB_LOCKED && grab == CWW_GRAB_NONE {
+        (*w).cursor_grab = CWW_GRAB_NONE
+    } else {
+        (*w).cursor_grab = old_grab
+    }
+    if (*w).cursor_grab == CWW_GRAB_NONE {
+        cww_release_confinement(w)
+    } else {
+        let _ = cww_confine(w)
+    }
+    0
+}
+
+priv unsafe fn cww_apply_fullscreen(lp: CPtr<CwwLoop>, w: CPtr<CwwWindow>) {
+    let api = (*lp).api
+    if (*w).fullscreen_request == 1 {
+        let version = api.version((*w).toplevel)
+        let _ = api.marshal(
+            (*w).toplevel,
+            11,
+            CPtr<CwwInterface>.null(),
+            version,
+            0,
+            CPtr<CVoid>.null(),
+        )
+    } else if (*w).fullscreen_request == 2 {
+        cww_request0(lp, (*w).toplevel, 12)
+    }
+}
+
+priv unsafe fn cww_manage(
+    ctx: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    action: i32,
+    a: i32,
+    b: i32,
+): i32 {
+    let lp = ctx as CPtr<CwwLoop>
+    let w = owner as CPtr<CwwWindow>
+    if action == CW_MANAGE_MINIMIZE {
+        if a != 0 || b != 0 || (*w).visible == 0 || (*w).configured == 0 || (*w).toplevel.is_null() {
+            return cw_fail_str("Minimize requires a visible, configured Wayland toplevel")
+        }
+        cww_release_lock(w)
+        cww_request0(lp, (*w).toplevel, 13)
+        return 1
+    }
+    if action == 6 {
+        let parent_token: u64 = (a as u32 as u64) | ((b as u32 as u64) << 32)
+        if parent_token == 0 {
+            let api = (*lp).api
+            let version = api.version((*w).toplevel)
+            let _ = api.marshal(
+                (*w).toplevel,
+                1,
+                CPtr<CwwInterface>.null(),
+                version,
+                0,
+                CPtr<CVoid>.null(),
+            )
+            if !(*w).dialog.is_null() {
+                cww_request0(lp, (*w).dialog, 2)
+            }
+            (*w).modal_parent = 0
+            return 1
+        }
+        let parent = cww_find_token(lp, parent_token)
+        if parent.is_null() || parent == w || (*lp).dialog_manager.is_null() {
+            return cw_fail_str("Wayland modality needs an owner and the compositor dialog protocol")
+        }
+        if (*w).dialog.is_null() {
+            let api = (*lp).api
+            (*w).dialog = api.marshal(
+                (*lp).dialog_manager,
+                1,
+                (&mut (*lp).dialog_type) as CPtr<CwwInterface>,
+                1,
+                0,
+                CPtr<CVoid>.null(),
+                (*w).toplevel,
+            )
+        }
+        if (*w).dialog.is_null() {
+            return cw_fail_str("Could not create Wayland modal dialog role")
+        }
+        (*w).modal_parent = parent_token
+        if (*w).visible != 0 {
+            cww_release_lock(parent)
+        }
+        let api = (*lp).api
+        let toplevel_version = api.version((*w).toplevel)
+        let _ = api.marshal(
+            (*w).toplevel,
+            1,
+            CPtr<CwwInterface>.null(),
+            toplevel_version,
+            0,
+            (*parent).toplevel,
+        )
+        cww_request0(lp, (*w).dialog, 1)
+        return 1
+    }
+    if action == 2 {
+        if a != 0 && a != 1 {
+            return cw_fail_str("Wayland does not support exclusive display modes")
+        }
+        (*w).fullscreen_request = if a != 0 { 1 } else { 2 }
+        if (*w).visible != 0 {
+            cww_apply_fullscreen(lp, w)
+        }
+    } else if action == 3 {
+        if a != 0 {
+            cww_request0(lp, (*w).toplevel, 9)
+        } else {
+            cww_request0(lp, (*w).toplevel, 10)
+        }
+    } else if action == CW_MANAGE_MIN_SIZE {
+        (*w).min_width = a
+        (*w).min_height = b
+        cww_limits(w)
+    } else if action == CW_MANAGE_MAX_SIZE {
+        (*w).max_width = a
+        (*w).max_height = b
+        cww_limits(w)
+    } else if action == CW_MANAGE_RESTORE {
+        if (*w).fullscreen_request == 1 {
+            (*w).fullscreen_request = 2
+            if (*w).visible != 0 {
+                cww_apply_fullscreen(lp, w)
+            }
+        }
+        if (*w).maximized != 0 {
+            cww_request0(lp, (*w).toplevel, 10)
+        }
+    } else {
+        return cw_fail_str("Requested global placement, focus or modality is unavailable on this Wayland host")
+    }
+    if (*w).visible != 0 {
+        cww_request0(lp, (*w).surface, 6)
+    }
+    1
+}
+
+priv unsafe fn cww_geometry(
+    ctx: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    out: CPtr<i32>,
+): i32 {
+    let _ = ctx
+    let w = owner as CPtr<CwwWindow>
+    let mut flags: i32 = 0
+    if (*w).maximized != 0 {
+        flags = flags | CW_GEOM_MAXIMIZED
+    }
+    if (*w).fullscreen_request == 1 {
+        flags = flags | CW_GEOM_FULLSCREEN
+    }
+    *out = 0
+    *(out + 1) = 0
+    *(out + 2) = (*w).width
+    *(out + 3) = (*w).height
+    *(out + 4) = flags
+    1
+}
+
+priv unsafe fn cww_set_hit_regions(
+    ctx: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    regions: CPtr<i32>,
+    count: usize,
+): i32 {
+    let _ = ctx
+    let w = owner as CPtr<CwwWindow>
+    cw_hits_set((&mut (*w).hits) as CPtr<CwHitMap>, regions, count)
+    1
+}
+
+priv unsafe fn cww_frame_press(lp: CPtr<CwwLoop>, serial: u32, time: u32): i32 {
+    let w = cww_find_token(lp, (*lp).pointer_token)
+    if w.is_null() || (*w).toplevel.is_null() || (*lp).seat.is_null() || (*w).hits.count == 0 {
+        return 0
+    }
+    let units = 120.0 / ((*w).scale_120 as f64)
+    let role = cw_hits_role(
+        (&mut (*w).hits) as CPtr<CwHitMap>,
+        (*lp).pointer_x * units,
+        (*lp).pointer_y * units,
+    )
+    if role == CW_HIT_CLIENT || (role != CW_HIT_MOVE && (*w).resizable == 0) {
+        return 0
+    }
+    let api = (*lp).api
+    if role != CW_HIT_MOVE {
+        let version = api.version((*w).toplevel)
+        let _ = api.marshal(
+            (*w).toplevel,
+            6,
+            CPtr<CwwInterface>.null(),
+            version,
+            0,
+            (*lp).seat,
+            serial,
+            CWW_EDGES[role as usize],
+        )
+        return 1
+    }
+    let dx = (*lp).pointer_x - (*w).pressed_x
+    let dy = (*lp).pointer_y - (*w).pressed_y
+    let elapsed: u64 = if time >= (*w).pressed_time {
+        (time - (*w).pressed_time) as u64
+    } else {
+        4294967296 + (time as u64) - ((*w).pressed_time as u64)
+    }
+    let twice = if (*w).pressed != 0 && elapsed <= 400 && dx * dx + dy * dy <= 25.0 { 1 } else { 0 }
+    (*w).pressed = if twice != 0 { 0 } else { 1 }
+    (*w).pressed_time = time
+    (*w).pressed_x = (*lp).pointer_x
+    (*w).pressed_y = (*lp).pointer_y
+    if twice == 0 {
+        let version = api.version((*w).toplevel)
+        let _ = api.marshal(
+            (*w).toplevel,
+            5,
+            CPtr<CwwInterface>.null(),
+            version,
+            0,
+            (*lp).seat,
+            serial,
+        )
+    } else if (*w).resizable != 0 {
+        if (*w).maximized != 0 {
+            cww_request0(lp, (*w).toplevel, 10)
+        } else {
+            cww_request0(lp, (*w).toplevel, 9)
+        }
+    }
+    1
+}
+
+priv c fn cww_message_service(data: CPtr<CVoid>) {
+    unsafe {
+        let lp = data as CPtr<CwwLoop>
+        let _ = cww_pump(lp)
+        cww_clip_send_pending(lp)
+        if (*lp).input_overflow == 0 {
+            return
+        }
+        (*lp).input_overflow = 0
+        (*lp).input_head = 0
+        (*lp).input_count = 0
+    }
+}
+
+priv unsafe fn cww_message(
+    ctx: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    style: i32,
+    title: CPtr<CChar>,
+    text: CPtr<CChar>,
+): i32 {
+    let _ = owner
+    cw_linux_message(style, 0, title, text, cww_message_service, ctx)
+}
+
+priv unsafe fn cww_tray(
+    ctx: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    model: CPtr<CwTray>,
+    change: i32,
+): i32 {
+    let lp = ctx as CPtr<CwwLoop>
+    let w = owner as CPtr<CwwWindow>
+    cw_desktop_tray(
+        (&mut (*lp).desktop) as CPtr<CwDesktop>,
+        (*w).token,
+        model,
+        change,
+    )
+}
+
+priv unsafe fn cww_clear_buffer(lp: CPtr<CwwLoop>, buffer: CPtr<CwwBuffer>) {
+    cww_dispose(lp, (*buffer).proxy, 0)
+    if !(*buffer).pixels.is_null() {
+        let _ = munmap((*buffer).pixels as CPtr<CVoid>, (*buffer).size)
+    }
+    cw_memset(buffer as CPtr<u8>, 0, CwwBuffer.size())
+}
+
+priv unsafe fn cww_clear_window(lp: CPtr<CwwLoop>, w: CPtr<CwwWindow>) {
+    cw_portal_retire((&mut (*lp).portal) as CPtr<CwPortal>, (*w).token)
+    cw_desktop_retire((&mut (*lp).desktop) as CPtr<CwDesktop>, (*w).token)
+    cww_cancel_touches(lp, (*w).token, 0)
+    if (*lp).clipboard_serial_token == (*w).token {
+        (*lp).clipboard_serial_token = 0
+    }
+    if (*lp).drop_token == (*w).token {
+        cww_reset_drop(lp)
+    }
+    if (*lp).drag_token == (*w).token {
+        cww_drag_leave(lp as CPtr<CVoid>, CPtr<CVoid>.null())
+    }
+    if (*lp).ime_token == (*w).token {
+        (*w).edit_active = 0
+        cww_ime_sync(w, 0)
+        (*lp).ime_token = 0
+    }
+    let buffers = (&mut (*w).buffers[0]) as CPtr<CwwBuffer>
+    let mut i: usize = 0
+    while i < 3 {
+        cww_clear_buffer(lp, buffers + i)
+        i += 1
+    }
+    cww_release_lock(w)
+    cww_release_confinement(w)
+    cww_dispose(lp, (*w).exported, 0)
+    cww_dispose(lp, (*w).dialog, 0)
+    cww_dispose(lp, (*w).fraction, 0)
+    cww_dispose(lp, (*w).viewport, 0)
+    cww_dispose(lp, (*w).toplevel, 0)
+    cww_dispose(lp, (*w).xdg_surface, 0)
+    cww_dispose(lp, (*w).surface, 0)
+    cw_free_ptr(w as CPtr<u8>)
+}
+
+priv unsafe fn cww_create(ctx: CPtr<CVoid>, config: CPtr<CwConfig>): CPtr<CVoid> {
+    let lp = ctx as CPtr<CwwLoop>
+    if ((*config).flags & 32) != 0 {
+        let _ = cw_fail_str("Wayland xdg-shell has no always-on-top request")
+        return CPtr.null()
+    }
+    let w = cw_zalloc(1, CwwWindow.size()) as CPtr<CwwWindow>
+    if w.is_null() {
+        let _ = cw_fail_str("could not allocate Wayland window")
+        return CPtr.null()
+    }
+    (*w).loop_ptr = lp
+    (*w).token = (*config).token
+    (*w).scale_120 = 120
+    (*w).dark = cww_dark_mode(lp as CPtr<CVoid>)
+    (*w).cursor_visible = 1
+    (*w).width = (*config).width
+    (*w).height = (*config).height
+    (*w).visible = if ((*config).flags & 1) != 0 { 1 } else { 0 }
+    let resize: i32 = if ((*config).flags & 2) != 0 { 1 } else { 0 }
+    (*w).resizable = resize
+    (*w).min_width = if resize != 0 { (*config).min_width } else { (*config).width }
+    (*w).min_height = if resize != 0 { (*config).min_height } else { (*config).height }
+    (*w).max_width = if resize != 0 { (*config).max_width } else { (*config).width }
+    (*w).max_height = if resize != 0 { (*config).max_height } else { (*config).height }
+    let api = (*lp).api
+    let surface_version = api.version((*lp).compositor)
+    (*w).surface = api.marshal(
+        (*lp).compositor,
+        0,
+        api.surface,
+        surface_version,
+        0,
+        CPtr<CVoid>.null(),
+    )
+    if !(*w).surface.is_null() {
+        (*w).xdg_surface = api.marshal(
+            (*lp).shell,
+            2,
+            (&mut (*lp).xdg_surface_type) as CPtr<CwwInterface>,
+            1,
+            0,
+            CPtr<CVoid>.null(),
+            (*w).surface,
+        )
+    }
+    if !(*w).xdg_surface.is_null() {
+        (*w).toplevel = api.marshal(
+            (*w).xdg_surface,
+            1,
+            (&mut (*lp).toplevel_type) as CPtr<CwwInterface>,
+            1,
+            0,
+            CPtr<CVoid>.null(),
+        )
+    }
+    if (*w).toplevel.is_null()
+        || api.listen(
+            (*w).surface,
+            (&mut (*lp).wl_surface_listener) as CPtr<CVoid>,
+            w as CPtr<CVoid>,
+        ) <
+            0
+        || api.listen(
+            (*w).xdg_surface,
+            (&mut (*lp).xdg_surface_listener) as CPtr<CVoid>,
+            w as CPtr<CVoid>,
+        ) <
+            0
+        || api.listen(
+            (*w).toplevel,
+            (&mut (*lp).toplevel_listener) as CPtr<CVoid>,
+            w as CPtr<CVoid>,
+        ) <
+            0 {
+        cww_clear_window(lp, w)
+        let _ = cw_fail_str("could not create Wayland xdg-shell window")
+        return CPtr.null()
+    }
+    cww_attach_fractional_scale(w)
+    cww_export_window(w)
+    let toplevel_version = api.version((*w).toplevel)
+    let _ = api.marshal(
+        (*w).toplevel,
+        2,
+        CPtr<CwwInterface>.null(),
+        toplevel_version,
+        0,
+        (*config).title,
+    )
+    cww_limits(w)
+    if ((*config).flags & 16) != 0 {
+        cww_request0(lp, (*w).toplevel, 9)
+    }
+    if ((*config).flags & CW_INITIAL_FULLSCREEN) != 0 {
+        (*w).fullscreen_request = 1
+    }
+    (*w).next = (*lp).windows
+    (*lp).windows = w
+    if (*w).visible != 0 {
+        cww_apply_fullscreen(lp, w)
+        cww_request0(lp, (*w).surface, 6)
+        let rt = api.roundtrip
+        if !(rt as CPtr<CVoid>).is_null() {
+            let _ = rt((*lp).display)
+        }
+    }
+    w as CPtr<CVoid>
+}
+
+priv unsafe fn cww_destroy(ctx: CPtr<CVoid>, window: CPtr<CVoid>) {
+    let lp = ctx as CPtr<CwwLoop>
+    let target = window as CPtr<CwwWindow>
+    if target.is_null() {
+        return
+    }
+    let mut w = (*lp).windows
+    if w.is_null() {
+        return
+    }
+    if w == target {
+        (*lp).windows = (*w).next
+    } else {
+        let mut prev = w
+        w = (*w).next
+        while !w.is_null() && w != target {
+            prev = w
+            w = (*w).next
+        }
+        if w.is_null() {
+            return
+        }
+        (*prev).next = (*w).next
+    }
+    if (*lp).pointer_token == (*w).token {
+        (*lp).pointer_token = 0
+        (*lp).pointer_enter_serial = 0
+    }
+    if (*lp).keyboard_token == (*w).token {
+        (*lp).keyboard_token = 0
+    }
+    cww_clear_window(lp, w)
+}
+
+priv unsafe fn cww_metrics(
+    ctx: CPtr<CVoid>,
+    window: CPtr<CVoid>,
+    out: CPtr<CwMetrics>,
+): i32 {
+    let _ = ctx
+    let w = window as CPtr<CwwWindow>
+    (*out).width = cww_pixels((*w).width, (*w).scale_120)
+    (*out).height = cww_pixels((*w).height, (*w).scale_120)
+    (*out).x = 0
+    (*out).y = 0
+    (*out).scale = ((*w).scale_120 as f64) / 120.0
+    (*out).visible = (*w).visible
+    (*out).maximized = (*w).maximized
+    1
+}
+
+priv unsafe fn cww_native(
+    ctx: CPtr<CVoid>,
+    window: CPtr<CVoid>,
+    out: CPtr<u64>,
+): i32 {
+    let lp = ctx as CPtr<CwwLoop>
+    let w = window as CPtr<CwwWindow>
+    *out = ((*lp).display as usize) as u64
+    *(out + 1) = ((*w).surface as usize) as u64
+    *(out + 2) = 0
+    *(out + 3) = 0
+    1
+}
+
+priv unsafe fn cww_title(
+    ctx: CPtr<CVoid>,
+    window: CPtr<CVoid>,
+    title: CPtr<CChar>,
+): i32 {
+    let lp = ctx as CPtr<CwwLoop>
+    let w = window as CPtr<CwwWindow>
+    let api = (*lp).api
+    let version = api.version((*w).toplevel)
+    let _ = api.marshal(
+        (*w).toplevel,
+        2,
+        CPtr<CwwInterface>.null(),
+        version,
+        0,
+        title,
+    )
+    1
+}
+
+priv unsafe fn cww_size(
+    ctx: CPtr<CVoid>,
+    window: CPtr<CVoid>,
+    width_in: i32,
+    height_in: i32,
+): i32 {
+    let _ = ctx
+    let w = window as CPtr<CwwWindow>
+    if (*w).maximized != 0 {
+        return cw_fail_str("Wayland compositor controls maximized window size")
+    }
+    let mut width = cww_logical(width_in, (*w).scale_120)
+    let mut height = cww_logical(height_in, (*w).scale_120)
+    if (*w).min_width > 0 && width < (*w).min_width {
+        width = (*w).min_width
+    }
+    if (*w).max_width > 0 && width > (*w).max_width {
+        width = (*w).max_width
+    }
+    if (*w).min_height > 0 && height < (*w).min_height {
+        height = (*w).min_height
+    }
+    if (*w).max_height > 0 && height > (*w).max_height {
+        height = (*w).max_height
+    }
+    if width != (*w).width || height != (*w).height {
+        (*w).width = width
+        (*w).height = height
+        if !(*w).surface.is_null() {
+            cww_scale_geometry(w)
+        }
+        (*w).resize = 1
+        (*w).redraw = 1
+    }
+    1
+}
+
+priv unsafe fn cww_visible(ctx: CPtr<CVoid>, window: CPtr<CVoid>, visible_in: i32): i32 {
+    let lp = ctx as CPtr<CwwLoop>
+    let w = window as CPtr<CwwWindow>
+    let visible = if visible_in != 0 { 1 } else { 0 }
+    if visible == (*w).visible {
+        return 1
+    }
+    (*w).visible = visible
+    (*w).configured = 0
+    (*w).redraw = 0
+    let api = (*lp).api
+    if visible == 0 {
+        cww_cancel_touches(lp, (*w).token, 1)
+        cww_release_lock(w)
+        cww_release_confinement(w)
+        let version = api.version((*w).surface)
+        let _ = api.marshal(
+            (*w).surface,
+            1,
+            CPtr<CwwInterface>.null(),
+            version,
+            0,
+            CPtr<CVoid>.null(),
+            0,
+            0,
+        )
+    } else {
+        let parent = cww_find_token(lp, (*w).modal_parent)
+        if !parent.is_null() {
+            cww_release_lock(parent)
+        }
+        cww_limits(w)
+        cww_apply_fullscreen(lp, w)
+    }
+    cww_request0(lp, (*w).surface, 6)
+    if visible != 0 {
+        let rt = api.roundtrip
+        if !(rt as CPtr<CVoid>).is_null() {
+            let _ = rt((*lp).display)
+        }
+    }
+    1
+}
+
+priv unsafe fn cww_allocate_buffer(
+    lp: CPtr<CwwLoop>,
+    buffer: CPtr<CwwBuffer>,
+    width: i32,
+    height: i32,
+    length: usize,
+): i32 {
+    cww_clear_buffer(lp, buffer)
+    let mut path: [CChar; 27] = [0; 27]
+    let template = "/tmp/carrot-wayland-XXXXXX".as_bytes()
+    let mut i: usize = 0
+    while i < template.len() {
+        path[i] = template[i] as CChar
+        i += 1
+    }
+    let fd = mkstemp((&mut path[0]) as CPtr<CChar>)
+    if fd < 0 {
+        return cw_fail_str("could not create Wayland buffer backing file")
+    }
+    if unlink((&path[0]) as CPtr<CChar>) != 0
+        || fcntl(fd, CWW_F_SETFD, CWW_FD_CLOEXEC) < 0
+        || ftruncate(fd, length as i64) != 0 {
+        let _ = close(fd)
+        return cw_fail_str("could not initialize Wayland buffer backing file")
+    }
+    let pixels = mmap(
+        CPtr.null(),
+        length,
+        CWW_PROT_READ | CWW_PROT_WRITE,
+        CWW_MAP_SHARED,
+        fd,
+        0 as i64,
+    )
+    if (pixels as isize) == -1 {
+        let _ = close(fd)
+        return cw_fail_str("could not map Wayland shared buffer")
+    }
+    let api = (*lp).api
+    let pool = api.marshal(
+        (*lp).shm,
+        0,
+        api.pool,
+        1,
+        0,
+        CPtr<CVoid>.null(),
+        fd,
+        length as i32,
+    )
+    let _ = close(fd)
+    if !pool.is_null() {
+        (*buffer).proxy = api.marshal(
+            pool,
+            0,
+            api.buffer,
+            1,
+            0,
+            CPtr<CVoid>.null(),
+            0,
+            width,
+            height,
+            width * 4,
+            1 as u32,
+        )
+        cww_dispose(lp, pool, 1)
+    }
+    if (*buffer).proxy.is_null()
+        || api.listen(
+            (*buffer).proxy,
+            (&mut (*lp).buffer_listener) as CPtr<CVoid>,
+            buffer as CPtr<CVoid>,
+        ) <
+            0 {
+        cww_dispose(lp, (*buffer).proxy, 0)
+        (*buffer).proxy = CPtr.null()
+        let _ = munmap(pixels, length)
+        return cw_fail_str("could not create Wayland shm buffer")
+    }
+    (*buffer).pixels = pixels as CPtr<u8>
+    (*buffer).size = length
+    (*buffer).width = width
+    (*buffer).height = height
+    1
+}
+
+priv unsafe fn cww_opaque_pixel(out: CPtr<u8>, rgba: CPtr<u8>) {
+    let alpha = *(rgba + 3) as u32
+    *(out + 0) = (((*(rgba + 2) as u32) * alpha + 127) / 255) as u8
+    *(out + 1) = (((*(rgba + 1) as u32) * alpha + 127) / 255) as u8
+    *(out + 2) = (((*(rgba + 0) as u32) * alpha + 127) / 255) as u8
+    *(out + 3) = 255
+}
+
+priv unsafe fn cww_present(
+    ctx: CPtr<CVoid>,
+    window: CPtr<CVoid>,
+    width: i32,
+    height: i32,
+    rgba: CPtr<u8>,
+    length: usize,
+): i32 {
+    let lp = ctx as CPtr<CwwLoop>
+    let w = window as CPtr<CwwWindow>
+    if (*w).configured == 0 || (*w).visible == 0 {
+        return CW_DEFERRED
+    }
+    if width <= 0
+        || height <= 0
+        || width > 536870911
+        || (height as usize) > 268435456 / ((width as usize) * 4)
+        || length != (width as usize) * (height as usize) * 4
+        || rgba.is_null()
+        || width != cww_pixels((*w).width, (*w).scale_120)
+        || height != cww_pixels((*w).height, (*w).scale_120) {
+        return cw_fail_str("Wayland software frame does not match the configured extent")
+    }
+    let buffers = (&mut (*w).buffers[0]) as CPtr<CwwBuffer>
+    let mut buffer: CPtr<CwwBuffer> = CPtr.null()
+    let mut i: usize = 0
+    while i < 3 {
+        let candidate = buffers + i
+        if (*candidate).busy != 0 {
+            i += 1
+            continue
+        }
+        if buffer.is_null() {
+            buffer = candidate
+        }
+        if (*candidate).width == width && (*candidate).height == height {
+            buffer = candidate
+            break
+        }
+        i += 1
+    }
+    if buffer.is_null() {
+        return CW_DEFERRED
+    }
+    if ((*buffer).width != width || (*buffer).height != height)
+        && cww_allocate_buffer(lp, buffer, width, height, length) == 0 {
+        return 0
+    }
+    let out = (*buffer).pixels
+    let mut i: usize = 0
+    while i < length {
+        cww_opaque_pixel(out + i, rgba + i)
+        i += 4
+    }
+    let api = (*lp).api
+    let surface_version = api.version((*w).surface)
+    let _ = api.marshal(
+        (*w).surface,
+        1,
+        CPtr<CwwInterface>.null(),
+        surface_version,
+        0,
+        (*buffer).proxy,
+        0,
+        0,
+    )
+    if surface_version >= 4 {
+        let _ = api.marshal(
+            (*w).surface,
+            9,
+            CPtr<CwwInterface>.null(),
+            surface_version,
+            0,
+            0,
+            0,
+            width,
+            height,
+        )
+    } else {
+        let _ = api.marshal(
+            (*w).surface,
+            2,
+            CPtr<CwwInterface>.null(),
+            surface_version,
+            0,
+            0,
+            0,
+            (*w).width,
+            (*w).height,
+        )
+    }
+    cww_request0(lp, (*w).surface, 6)
+    (*buffer).busy = 1
+    CW_SUBMITTED
+}
+
+priv unsafe fn cww_pump(lp: CPtr<CwwLoop>): i32 {
+    let api = (*lp).api
+    let mut ready: i32 = 0
+    let mut attempts: i32 = 0
+    while attempts < 4 {
+        if api.dispatch_pending((*lp).display) < 0 {
+            return 0
+        }
+        if api.prepare_read((*lp).display) == 0 {
+            ready = 1
+            break
+        }
+        attempts += 1
+    }
+    if ready == 0 {
+        return 1
+    }
+    let flushed = api.flush((*lp).display)
+    if flushed < 0 {
+        let err = cww_errno()
+        if err != CWW_EAGAIN && err != CWW_EINTR {
+            api.cancel_read((*lp).display)
+            return 0
+        }
+    }
+    let mut pfd = CwwPollFd {
+        fd: api.fd((*lp).display),
+        events: CWW_POLLIN as i16,
+        revents: 0,
+    }
+    if flushed < 0 {
+        pfd.events = pfd.events | (CWW_POLLOUT as i16)
+    }
+    let wait_ptr = (&mut pfd) as CPtr<CwwPollFd> as CPtr<CVoid>
+    let result = poll(wait_ptr, 1, 0)
+    let interrupted = result < 0 && cww_errno() == CWW_EINTR
+    if result <= 0 || (pfd.revents & (CWW_POLLIN as i16)) == 0 {
+        api.cancel_read((*lp).display)
+        if interrupted {
+            return 1
+        }
+        if result < 0 || (pfd.revents & ((CWW_POLLERR | CWW_POLLHUP | CWW_POLLNVAL) as i16)) != 0 {
+            return 0
+        }
+        if (pfd.revents & (CWW_POLLOUT as i16)) != 0 && api.flush((*lp).display) < 0 {
+            let err = cww_errno()
+            if err != CWW_EAGAIN && err != CWW_EINTR {
+                return 0
+            }
+        }
+        return 1
+    }
+    if api.read_events((*lp).display) < 0 {
+        let err = cww_errno()
+        if err != CWW_EAGAIN && err != CWW_EINTR {
+            return 0
+        }
+    }
+    if api.dispatch_pending((*lp).display) >= 0 {
+        1
+    } else {
+        0
+    }
+}
+
+priv unsafe fn cww_poll(ctx: CPtr<CVoid>, out: CPtr<CwEvent>): i32 {
+    let lp = ctx as CPtr<CwwLoop>
+    if cww_pump(lp) == 0 {
+        let _ = cw_fail_str("Wayland compositor disconnected or event dispatch failed")
+        return -1
+    }
+    cww_clip_send_pending(lp)
+    cww_repeat_key(lp, cww_monotonic_ns())
+    let mut w = (*lp).windows
+    while !w.is_null() {
+        if cw_drag_next((&mut (*w).drag) as CPtr<CwDrag>, (*w).token, out) != 0 {
+            return 1
+        }
+        if cw_desktop_theme(
+            (&mut (*lp).desktop) as CPtr<CwDesktop>,
+            (&mut (*w).dark) as CPtr<i32>,
+            (*w).token,
+            out,
+        ) !=
+            0 {
+            return 1
+        }
+        w = (*w).next
+    }
+    if cww_emit_drop(lp, out) != 0 {
+        return 1
+    }
+    if cw_desktop_poll((&mut (*lp).desktop) as CPtr<CwDesktop>, out) != 0 {
+        return 1
+    }
+    w = (*lp).windows
+    while !w.is_null() {
+        let mut ev = cww_zero_event()
+        ev.window = (*w).token
+        if (*w).close_requested != 0 {
+            (*w).close_requested = 0
+            ev.kind = CW_CLOSE
+        } else if (*w).scale_changed != 0 {
+            (*w).scale_changed = 0
+            ev.kind = CW_SCALE
+            ev.x = ((*w).scale_120 as f64) / 120.0
+            ev.a = cww_pixels((*w).width, (*w).scale_120)
+            ev.b = cww_pixels((*w).height, (*w).scale_120)
+        } else if (*w).resize != 0 {
+            (*w).resize = 0
+            ev.kind = CW_RESIZED
+            ev.a = cww_pixels((*w).width, (*w).scale_120)
+            ev.b = cww_pixels((*w).height, (*w).scale_120)
+        } else if (*w).focus != 0 {
+            (*w).focus = 0
+            ev.kind = CW_FOCUS
+            ev.a = (*w).focused
+        } else if (*w).redraw != 0 {
+            (*w).redraw = 0
+            ev.kind = CW_REDRAW
+        } else {
+            w = (*w).next
+            continue
+        }
+        cww_event_copy(out, (&mut ev) as CPtr<CwEvent>)
+        return 1
+    }
+    if (*lp).input_overflow != 0 {
+        (*lp).input_head = 0
+        (*lp).input_count = 0
+        (*lp).input_overflow = 0
+        let _ = cw_fail_str("Wayland input queue overflow")
+        return -1
+    }
+    while (*lp).input_count != 0 {
+        let mut ev = cww_zero_event()
+        let source = (&mut (*lp).input[(*lp).input_head]) as CPtr<CwEvent>
+        cww_event_copy((&mut ev) as CPtr<CwEvent>, source)
+        (*lp).input_head = ((*lp).input_head + 1) % CWW_INPUT_CAP
+        (*lp).input_count = (*lp).input_count - 1
+        let mut win = (*lp).windows
+        while !win.is_null() {
+            if (*win).token == ev.window {
+                cww_event_copy(out, (&mut ev) as CPtr<CwEvent>)
+                return 1
+            }
+            win = (*win).next
+        }
+    }
+    if cw_portal_poll((&mut (*lp).portal) as CPtr<CwPortal>, out) != 0 {
+        return 1
+    }
+    let mut focus: u64 = 0
+    let mut win = (*lp).windows
+    while !win.is_null() {
+        if (*win).visible != 0 && (*win).focused != 0 {
+            focus = (*win).token
+            break
+        }
+        win = (*win).next
+    }
+    cw_pad_next(
+        (&mut (*lp).gamepads) as CPtr<CwGamepads>,
+        cww_monotonic_ns(),
+        focus,
+        out,
+    )
+}
+
+priv unsafe fn cww_dark_mode(ctx: CPtr<CVoid>): i32 {
+    let lp = ctx as CPtr<CwwLoop>
+    cw_desktop_dark((&mut (*lp).desktop) as CPtr<CwDesktop>, cw_linux_dark_mode())
+}
+
+priv unsafe fn cww_wait(ctx: CPtr<CVoid>, timeout_in: i32): i32 {
+    let lp = ctx as CPtr<CwwLoop>
+    let mut timeout_ms = timeout_in
+    if timeout_ms <= 0 {
+        return 0
+    }
+    if (*lp).input_count > 0 {
+        return 1
+    }
+    let mut w = (*lp).windows
+    while !w.is_null() {
+        if (*w).close_requested != 0
+            || (*w).scale_changed != 0
+            || (*w).resize != 0
+            || (*w).focus != 0
+            || (*w).redraw != 0 {
+            return 1
+        }
+        w = (*w).next
+    }
+    let api = (*lp).api
+    let fd_fn = api.fd
+    if (fd_fn as CPtr<CVoid>).is_null() {
+        return 0
+    }
+    let fd = fd_fn((*lp).display)
+    if fd < 0 {
+        return 0
+    }
+    let flush_fn = api.flush
+    if !(flush_fn as CPtr<CVoid>).is_null() {
+        let _ = flush_fn((*lp).display)
+    }
+    if !(*lp).desktop.context.is_null() && timeout_ms > 50 {
+        timeout_ms = 50
+    }
+    let mut pfd = CwwPollFd { fd: fd, events: CWW_POLLIN as i16, revents: 0 }
+    let wait_ptr = (&mut pfd) as CPtr<CwwPollFd> as CPtr<CVoid>
+    let r = poll(wait_ptr, 1, timeout_ms)
+    if r > 0 {
+        1
+    } else {
+        0
+    }
+}
+
+priv fn wayland_capabilities(): u32 {
+    let mut caps: u32 = CW_CAP_LIFECYCLE | CW_CAP_HANDLES | CW_CAP_SOFTWARE
+    caps = caps | CW_CAP_POINTER | CW_CAP_KEYBOARD | CW_CAP_TEXT | CW_CAP_HIDPI | CW_CAP_PREEDIT
+    caps = caps | CW_CAP_DROP | CW_CAP_CLIPBOARD | CW_CAP_DIALOGS
+    caps = caps | CW_CAP_CURSOR | CW_CAP_MANAGE | CW_CAP_TOUCH | CW_CAP_GAMEPAD
+    caps = caps | CW_CAP_TRAY | CW_CAP_IMAGE | CW_CAP_MESSAGE | CW_CAP_DRAG | CW_CAP_THEME
+    caps | CW_CAP_HIT_REGIONS
+}
+
+priv fn wayland_open(): CPtr<CVoid> {
+    unsafe { cww_open() }
+}
+
+priv fn wayland_close(lp: CPtr<CVoid>) {
+    unsafe { cww_close(lp as CPtr<CwwLoop>) }
+}
+
+priv fn wayland_create(lp: CPtr<CVoid>, config: CPtr<CwConfig>): CPtr<CVoid> {
+    unsafe { cww_create(lp, config) }
+}
+
+priv fn wayland_destroy(lp: CPtr<CVoid>, window: CPtr<CVoid>) {
+    unsafe { cww_destroy(lp, window) }
+}
+
+priv fn wayland_metrics(lp: CPtr<CVoid>, window: CPtr<CVoid>, out: CPtr<CwMetrics>): i32 {
+    unsafe { cww_metrics(lp, window, out) }
+}
+
+priv fn wayland_handles(lp: CPtr<CVoid>, window: CPtr<CVoid>, out: CPtr<u64>): i32 {
+    unsafe { cww_native(lp, window, out) }
+}
+
+priv fn wayland_title(lp: CPtr<CVoid>, window: CPtr<CVoid>, title: CPtr<CChar>): i32 {
+    unsafe { cww_title(lp, window, title) }
+}
+
+priv fn wayland_size(lp: CPtr<CVoid>, window: CPtr<CVoid>, width: i32, height: i32): i32 {
+    unsafe { cww_size(lp, window, width, height) }
+}
+
+priv fn wayland_visible(lp: CPtr<CVoid>, window: CPtr<CVoid>, visible: i32): i32 {
+    unsafe { cww_visible(lp, window, visible) }
+}
+
+priv fn wayland_present(
+    lp: CPtr<CVoid>,
+    window: CPtr<CVoid>,
+    width: i32,
+    height: i32,
+    rgba: CPtr<u8>,
+    length: usize,
+): i32 {
+    unsafe { cww_present(lp, window, width, height, rgba, length) }
+}
+
+priv fn wayland_poll(lp: CPtr<CVoid>, out: CPtr<CwEvent>): i32 {
+    unsafe { cww_poll(lp, out) }
+}
+
+priv fn wayland_clipboard_get(
+    lp: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    out: CPtr<CChar>,
+    capacity: usize,
+    written: CPtr<usize>,
+): i32 {
+    unsafe { cww_clipboard_get(lp, owner, out, capacity, written) }
+}
+
+priv fn wayland_clipboard_set(
+    lp: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    text: CPtr<CChar>,
+    length: usize,
+): i32 {
+    unsafe { cww_clipboard_set(lp, owner, text, length) }
+}
+
+priv fn wayland_edit(
+    lp: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    active: i32,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+): i32 {
+    unsafe { cww_edit(lp, owner, active, x, y, width, height) }
+}
+
+priv fn wayland_dialog(
+    lp: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    request: u32,
+    kind: i32,
+    filters: CPtr<CChar>,
+    filters_length: usize,
+    location: CPtr<CChar>,
+): i32 {
+    unsafe { cww_dialog(lp, owner, request, kind, filters, filters_length, location) }
+}
+
+priv fn wayland_cursor(
+    lp: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    icon: i32,
+    visible: i32,
+    grab: i32,
+): i32 {
+    unsafe { cww_cursor(lp, owner, icon, visible, grab) }
+}
+
+priv fn wayland_manage(
+    lp: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    action: i32,
+    a: i32,
+    b: i32,
+): i32 {
+    unsafe { cww_manage(lp, owner, action, a, b) }
+}
+
+priv fn wayland_dark_mode(lp: CPtr<CVoid>): i32 {
+    unsafe { cww_dark_mode(lp) }
+}
+
+priv fn wayland_geometry(lp: CPtr<CVoid>, owner: CPtr<CVoid>, out: CPtr<i32>): i32 {
+    unsafe { cww_geometry(lp, owner, out) }
+}
+
+priv fn wayland_set_hit_regions(
+    lp: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    regions: CPtr<i32>,
+    count: usize,
+): i32 {
+    unsafe { cww_set_hit_regions(lp, owner, regions, count) }
+}
+
+priv fn wayland_wait(lp: CPtr<CVoid>, timeout_ms: i32): i32 {
+    unsafe { cww_wait(lp, timeout_ms) }
+}
+
+priv fn wayland_image_get(lp: CPtr<CVoid>, owner: CPtr<CVoid>, out: CPtr<CwImage>): i32 {
+    unsafe { cww_image_get(lp, owner, out) }
+}
+
+priv fn wayland_image_set(
+    lp: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    width: i32,
+    height: i32,
+    rgba: CPtr<u8>,
+    rgba_length: usize,
+    png: CPtr<u8>,
+    png_length: usize,
+): i32 {
+    unsafe { cww_image_set(lp, owner, width, height, rgba, rgba_length, png, png_length) }
+}
+
+priv fn wayland_message(
+    lp: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    style: i32,
+    title: CPtr<CChar>,
+    text: CPtr<CChar>,
+): i32 {
+    unsafe { cww_message(lp, owner, style, title, text) }
+}
+
+priv fn wayland_tray(
+    lp: CPtr<CVoid>,
+    owner: CPtr<CVoid>,
+    tray: CPtr<CwTray>,
+    change: i32,
+): i32 {
+    unsafe { cww_tray(lp, owner, tray, change) }
+}

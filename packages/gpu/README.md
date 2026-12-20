@@ -18,8 +18,9 @@ carrot run packages/gpu/examples/headless.ct -- Auto
 
 On Windows PowerShell, use
 `$env:CARROT_WGPU_LIBRARY = python packages/gpu/tools/provider.py target/wgpu`.
-A C11 compiler is needed for the official package's native bridge. The
-provider and a compatible driver are required at run time, not link time.
+The package bridge is pure Carrot over `std.dylib` runtime lookup and
+generated bindings; no C compiler is needed to build a program. The provider
+and a compatible driver are required at run time, not link time.
 The example prints the actual adapter, compares a WGSL matrix multiply
 with `math.Matrix`, reduces eight values and reads back two tiny images.
 For a software Vulkan adapter use `-- Vulkan software` with Mesa lavapipe.
@@ -188,9 +189,9 @@ conversion is performed. Applications importing legacy DDS can use
 buffer. If compression is unavailable or the base size is unaligned, use
 `images.decode_dds_bc1_mips` with `Device.rgba_mip_chain` instead.
 
-The standalone `tests/bc1_mips.c` fixture mocks the descriptor and queue
-writes. To require the offscreen shader oracle on an already provisioned
-adapter, set `CARROT_GPU_BC1_ORACLE` to `vulkan`, `gl`, `metal` or
+The package's `native_tests.ct` fixture mocks the descriptor and queue
+writes for BC1 mip uploads. To require the offscreen shader oracle on an
+already provisioned adapter, set `CARROT_GPU_BC1_ORACLE` to `vulkan`, `gl`, `metal` or
 `dx12` when running the GPU tests. It fails rather than skipping when the
 selected adapter cannot enable BC1.
 

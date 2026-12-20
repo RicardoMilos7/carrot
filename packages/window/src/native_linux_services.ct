@@ -1,0 +1,3934 @@
+//! Pure Carrot port of `host_portal.h`, `host_linux_desktop.h`, and
+//! `host_linux_gamepad.h`: the XDG FileChooser portal transport, shared Linux
+//! desktop services (tray, theme, message boxes), and evdev gamepads.
+//!
+//! These are Linux host services; GLib/GIO are loaded dynamically through the
+//! documented C ABI, so no GLib headers or link dependency are needed.
+
+priv use std.cstring.CString
+priv use std.target.{Arch, arch}
+
+priv use native_common.{
+    CW_DIALOG,
+    CW_GAMEPAD,
+    CW_THEME,
+    CW_TRAY_COMMAND,
+    CW_TRAY_HIDE,
+    CW_TRAY_ICON,
+    CW_TRAY_ITEM_LIMIT,
+    CW_TRAY_LABEL_BYTES,
+    CW_TRAY_SHOW,
+    CW_TRAY_TOOLTIP,
+    CwEvent,
+    CwTray,
+    CwTrayItem,
+    cw_alloc,
+    cw_dlclose,
+    cw_dlopen,
+    cw_dlsym,
+    cw_fail_str,
+    cw_free_ptr,
+    cw_getenv,
+    cw_getpid,
+    cw_memcpy,
+    cw_memmove,
+    cw_memset,
+    cw_realloc,
+    cw_strcmp,
+    cw_strlen,
+    cw_strstr,
+    cw_tray_square,
+    cw_zalloc,
+}
+priv use native_file_uri.{CW_URI_MAX_BYTES, CW_URI_MAX_PATHS, CwUriBatch, cw_file_hex, cw_file_path, cw_file_utf8}
+
+const CW_PORTAL_SERVICE: str = "org.freedesktop.portal.Desktop"
+const CW_PORTAL_OBJECT: str = "/org/freedesktop/portal/desktop"
+const CW_PORTAL_CHOOSER: str = "org.freedesktop.portal.FileChooser"
+const CW_PORTAL_REQUEST: str = "org.freedesktop.portal.Request"
+const CW_PORTAL_REQUEST_PREFIX: str = "/org/freedesktop/portal/desktop/request/"
+const CW_PORTAL_FILTER_BYTES: usize = 16384
+const CW_PORTAL_FILTER_COUNT: usize = 32
+const CW_PORTAL_LOCATION_BYTES: usize = 32768
+const CW_PORTAL_THREADS: u32 = 8
+const CW_PORTAL_PENDING: usize = 32
+const CW_PORTAL_CALL_TIMEOUT: i32 = 5000
+const CW_PORTAL_CONNECT_USEC: i64 = 5000000
+const CW_PORTAL_REPLY_USEC: i64 = 600000000
+const CW_PORTAL_CONNECTION_FLAGS: u32 = 9 // AUTHENTICATION_CLIENT | MESSAGE_BUS_CONNECTION
+
+const CW_TRAY_ITEM_PATH: str = "/StatusNotifierItem"
+const CW_TRAY_MENU_PATH: str = "/StatusNotifierItem/Menu"
+const CW_TRAY_ITEM_FACE: str = "org.kde.StatusNotifierItem"
+const CW_TRAY_MENU_FACE: str = "com.canonical.dbusmenu"
+const CW_TRAY_WATCHER: str = "org.kde.StatusNotifierWatcher"
+const CW_SETTINGS_FACE: str = "org.freedesktop.portal.Settings"
+const CW_TRAY_PRESSED: usize = 64
+const CW_DESKTOP_TIMEOUT: i32 = 2000
+
+const CW_MESSAGE_PLAIN: i32 = 0
+const CW_MESSAGE_ESCAPED: i32 = 1
+const CW_MESSAGE_HTML: i32 = 2
+
+const CW_PAD_LIMIT: usize = 16
+const CW_U64_MAX: u64 = 18446744073709551615
+
+// Linux evdev constants (`linux/input-event-codes.h`).
+const EV_SYN: u16 = 0
+const EV_KEY: u16 = 1
+const EV_ABS: u16 = 3
+const SYN_REPORT: u16 = 0
+const SYN_DROPPED: u16 = 3
+
+const ABS_X: u32 = 0
+const ABS_Y: u32 = 1
+const ABS_Z: u32 = 2
+const ABS_RX: u32 = 3
+const ABS_RY: u32 = 4
+const ABS_RZ: u32 = 5
+const ABS_HAT0X: u16 = 16
+const ABS_HAT0Y: u16 = 17
+const ABS_MAX: u32 = 63
+
+const BTN_GAMEPAD: u32 = 0x130
+const BTN_SOUTH: u32 = 0x130
+const BTN_EAST: u32 = 0x131
+const BTN_NORTH: u32 = 0x133
+const BTN_WEST: u32 = 0x134
+const BTN_TL: u32 = 0x136
+const BTN_TR: u32 = 0x137
+const BTN_TL2: u32 = 0x138
+const BTN_TR2: u32 = 0x139
+const BTN_SELECT: u32 = 0x13a
+const BTN_START: u32 = 0x13b
+const BTN_MODE: u32 = 0x13c
+const BTN_THUMBL: u32 = 0x13d
+const BTN_THUMBR: u32 = 0x13e
+const BTN_DPAD_UP: u32 = 0x220
+const BTN_DPAD_DOWN: u32 = 0x221
+const BTN_DPAD_LEFT: u32 = 0x222
+const BTN_DPAD_RIGHT: u32 = 0x223
+const KEY_MAX: u32 = 0x2ff
+
+const O_RDONLY: i32 = 0
+const O_NONBLOCK: i32 = 0x800
+const O_CLOEXEC: i32 = 0x80000
+const O_NOFOLLOW: i32 = 0x20000
+const X_OK: i32 = 1
+const WNOHANG: i32 = 1
+const EINTR: i32 = 4
+const EAGAIN: i32 = 11
+const EWOULDBLOCK: i32 = 11
+const POSIX_SPAWN_SETSIGMASK: i16 = 8
+
+// Opaque GLib/GIO objects, named as in the C headers.
+struct CwPortalContext : C, Copy {
+    unused: u8,
+}
+struct CwPortalVariant : C, Copy {
+    unused: u8,
+}
+struct CwPortalVariantType : C, Copy {
+    unused: u8,
+}
+struct CwPortalBuilder : C, Copy {
+    unused: u8,
+}
+struct CwPortalBus : C, Copy {
+    unused: u8,
+}
+struct CwPortalCancel : C, Copy {
+    unused: u8,
+}
+struct CwPortalAsync : C, Copy {
+    unused: u8,
+}
+struct CwPortalObserver : C, Copy {
+    unused: u8,
+}
+struct CwPortalError : C, Copy {
+    unused: u8,
+}
+struct CwPortalObject : C, Copy {
+    unused: u8,
+}
+struct CwPortalThread : C, Copy {
+    unused: u8,
+}
+struct CwDesktopNode : C, Copy {
+    unused: u8,
+}
+struct CwDesktopFace : C, Copy {
+    unused: u8,
+}
+struct CwDesktopCall : C, Copy {
+    unused: u8,
+}
+
+struct InputAbsinfo : C, Copy {
+    value: i32,
+    minimum: i32,
+    maximum: i32,
+    fuzz: i32,
+    flat: i32,
+    resolution: i32,
+}
+
+struct InputEvent : C, Copy {
+    time_sec: i64,
+    time_usec: i64,
+    ev_type: u16,
+    code: u16,
+    value: i32,
+}
+
+struct CwDirent : C, Copy {
+    d_ino: u64,
+    d_off: i64,
+    d_reclen: u16,
+    d_type: u8,
+    d_name: [CChar; 256],
+}
+
+type CwPortalReady = c fn(CPtr<CwPortalObject>, CPtr<CwPortalAsync>, CPtr<CVoid>)
+type CwPortalSignal = c fn(
+    CPtr<CwPortalBus>,
+    CPtr<CChar>,
+    CPtr<CChar>,
+    CPtr<CChar>,
+    CPtr<CChar>,
+    CPtr<CwPortalVariant>,
+    CPtr<CVoid>,
+)
+type CwPortalDestroy = c fn(CPtr<CVoid>)
+type CwPortalThreadFn = c fn(CPtr<CVoid>): CPtr<CVoid>
+
+struct CwPortalGio : C, Copy {
+    g_main_context_new: c fn(): CPtr<CwPortalContext>,
+    g_main_context_unref: c fn(CPtr<CwPortalContext>),
+    g_main_context_push_thread_default: c fn(CPtr<CwPortalContext>),
+    g_main_context_pop_thread_default: c fn(CPtr<CwPortalContext>),
+    g_main_context_iteration: c fn(CPtr<CwPortalContext>, i32): i32,
+    g_thread_try_new: c fn(CPtr<CChar>, CwPortalThreadFn, CPtr<CVoid>, CPtr<CPtr<CwPortalError>>): CPtr<CwPortalThread>,
+    g_thread_unref: c fn(CPtr<CwPortalThread>),
+    g_get_monotonic_time: c fn(): i64,
+    g_usleep: c fn(u64),
+    g_random_int: c fn(): u32,
+    g_object_unref: c fn(CPtr<CVoid>),
+    g_cancellable_new: c fn(): CPtr<CwPortalCancel>,
+    g_cancellable_cancel: c fn(CPtr<CwPortalCancel>),
+    g_dbus_connection_new_for_address: c fn(
+        CPtr<CChar>,
+        u32,
+        CPtr<CwPortalObserver>,
+        CPtr<CwPortalCancel>,
+        CwPortalReady,
+        CPtr<CVoid>,
+    ),
+    g_dbus_connection_new_for_address_finish: c fn(CPtr<CwPortalAsync>, CPtr<CPtr<CwPortalError>>): CPtr<CwPortalBus>,
+    g_dbus_connection_get_unique_name: c fn(CPtr<CwPortalBus>): CPtr<CChar>,
+    g_dbus_connection_is_closed: c fn(CPtr<CwPortalBus>): i32,
+    g_dbus_connection_close_sync: c fn(CPtr<CwPortalBus>, CPtr<CwPortalCancel>, CPtr<CPtr<CwPortalError>>): i32,
+    g_dbus_connection_call_sync: c fn(
+        CPtr<CwPortalBus>,
+        CPtr<CChar>,
+        CPtr<CChar>,
+        CPtr<CChar>,
+        CPtr<CChar>,
+        CPtr<CwPortalVariant>,
+        CPtr<CwPortalVariantType>,
+        u32,
+        i32,
+        CPtr<CwPortalCancel>,
+        CPtr<CPtr<CwPortalError>>,
+    ): CPtr<CwPortalVariant>,
+    g_dbus_connection_signal_subscribe: c fn(
+        CPtr<CwPortalBus>,
+        CPtr<CChar>,
+        CPtr<CChar>,
+        CPtr<CChar>,
+        CPtr<CChar>,
+        CPtr<CChar>,
+        u32,
+        CwPortalSignal,
+        CPtr<CVoid>,
+        CwPortalDestroy,
+    ): u32,
+    g_dbus_connection_signal_unsubscribe: c fn(CPtr<CwPortalBus>, u32),
+    g_variant_builder_new: c fn(CPtr<CwPortalVariantType>): CPtr<CwPortalBuilder>,
+    g_variant_builder_unref: c fn(CPtr<CwPortalBuilder>),
+    g_variant_builder_end: c fn(CPtr<CwPortalBuilder>): CPtr<CwPortalVariant>,
+    g_variant_builder_add: c fn(CPtr<CwPortalBuilder>, CPtr<CChar>, ...),
+    g_variant_new: c fn(CPtr<CChar>, ...): CPtr<CwPortalVariant>,
+    g_variant_new_string: c fn(CPtr<CChar>): CPtr<CwPortalVariant>,
+    g_variant_new_bytestring: c fn(CPtr<CChar>): CPtr<CwPortalVariant>,
+    g_variant_new_boolean: c fn(i32): CPtr<CwPortalVariant>,
+    g_variant_unref: c fn(CPtr<CwPortalVariant>),
+    g_variant_get_type_string: c fn(CPtr<CwPortalVariant>): CPtr<CChar>,
+    g_variant_get: c fn(CPtr<CwPortalVariant>, CPtr<CChar>, ...),
+    g_variant_get_string: c fn(CPtr<CwPortalVariant>, CPtr<usize>): CPtr<CChar>,
+    g_variant_get_uint32: c fn(CPtr<CwPortalVariant>): u32,
+    g_variant_n_children: c fn(CPtr<CwPortalVariant>): usize,
+    g_variant_get_child_value: c fn(CPtr<CwPortalVariant>, usize): CPtr<CwPortalVariant>,
+    g_variant_lookup_value: c fn(CPtr<CwPortalVariant>, CPtr<CChar>, CPtr<CwPortalVariantType>): CPtr<CwPortalVariant>,
+}
+
+type CwDesktopMethod = c fn(
+    CPtr<CwPortalBus>,
+    CPtr<CChar>,
+    CPtr<CChar>,
+    CPtr<CChar>,
+    CPtr<CChar>,
+    CPtr<CwPortalVariant>,
+    CPtr<CwDesktopCall>,
+    CPtr<CVoid>,
+)
+type CwDesktopProperty = c fn(
+    CPtr<CwPortalBus>,
+    CPtr<CChar>,
+    CPtr<CChar>,
+    CPtr<CChar>,
+    CPtr<CChar>,
+    CPtr<CPtr<CwPortalError>>,
+    CPtr<CVoid>,
+): CPtr<CwPortalVariant>
+
+struct CwDesktopTable : C, Copy {
+    method: CwDesktopMethod,
+    get: CwDesktopProperty,
+    set: c fn(),
+    reserved: [CPtr<CVoid>; 8],
+}
+
+struct CwDesktopGio : C, Copy {
+    g_dbus_node_info_new_for_xml: c fn(CPtr<CChar>, CPtr<CPtr<CwPortalError>>): CPtr<CwDesktopNode>,
+    g_dbus_node_info_lookup_interface: c fn(CPtr<CwDesktopNode>, CPtr<CChar>): CPtr<CwDesktopFace>,
+    g_dbus_node_info_unref: c fn(CPtr<CwDesktopNode>),
+    g_dbus_connection_register_object: c fn(
+        CPtr<CwPortalBus>,
+        CPtr<CChar>,
+        CPtr<CwDesktopFace>,
+        CPtr<CwDesktopTable>,
+        CPtr<CVoid>,
+        CwPortalDestroy,
+        CPtr<CPtr<CwPortalError>>,
+    ): u32,
+    g_dbus_connection_unregister_object: c fn(CPtr<CwPortalBus>, u32): i32,
+    g_dbus_connection_emit_signal: c fn(
+        CPtr<CwPortalBus>,
+        CPtr<CChar>,
+        CPtr<CChar>,
+        CPtr<CChar>,
+        CPtr<CChar>,
+        CPtr<CwPortalVariant>,
+        CPtr<CPtr<CwPortalError>>,
+    ): i32,
+    g_dbus_connection_call: c fn(
+        CPtr<CwPortalBus>,
+        CPtr<CChar>,
+        CPtr<CChar>,
+        CPtr<CChar>,
+        CPtr<CChar>,
+        CPtr<CwPortalVariant>,
+        CPtr<CwPortalVariantType>,
+        u32,
+        i32,
+        CPtr<CwPortalCancel>,
+        CwPortalReady,
+        CPtr<CVoid>,
+    ),
+    g_dbus_connection_call_finish: c fn(
+        CPtr<CwPortalBus>,
+        CPtr<CwPortalAsync>,
+        CPtr<CPtr<CwPortalError>>,
+    ): CPtr<CwPortalVariant>,
+    g_dbus_method_invocation_return_value: c fn(CPtr<CwDesktopCall>, CPtr<CwPortalVariant>),
+    g_dbus_method_invocation_return_dbus_error: c fn(CPtr<CwDesktopCall>, CPtr<CChar>, CPtr<CChar>),
+    g_variant_get_int32: c fn(CPtr<CwPortalVariant>): i32,
+    g_variant_get_boolean: c fn(CPtr<CwPortalVariant>): i32,
+    g_variant_new_fixed_array: c fn(CPtr<CwPortalVariantType>, CPtr<CVoid>, usize, usize): CPtr<CwPortalVariant>,
+}
+
+struct CwPortalJob : C, Copy {
+    next: CPtr<CwPortalJob>,
+    window: u64,
+    nonce: u64,
+    request: u32,
+    kind: i32,
+    parent: [CChar; 256],
+    filters: CPtr<CChar>,
+    location: CPtr<CChar>,
+    address: CPtr<CChar>,
+    filters_bytes: usize,
+    connect_cancel: CPtr<CwPortalCancel>,
+    refs: u32,
+    retired: i32,
+    finished: i32,
+    status: i32,
+    error_text: [CChar; 128],
+    result: CPtr<CChar>,
+    selection: CPtr<CwUriBatch>,
+    bytes: usize,
+    sent: usize,
+    path_index: usize,
+}
+
+struct CwPortal : C, Copy {
+    jobs: CPtr<CwPortalJob>,
+}
+
+struct CwPortalResponse : C, Copy {
+    job: CPtr<CwPortalJob>,
+    path: CPtr<CChar>,
+    received: i32,
+    released: i32,
+}
+
+struct CwPortalConnected : C, Copy {
+    bus: CPtr<CwPortalBus>,
+    done: i32,
+}
+
+struct CwDesktopPressed : C, Copy {
+    window: u64,
+    command: u32,
+}
+
+struct CwLinuxTray : C, Copy {
+    next: CPtr<CwLinuxTray>,
+    desktop: CPtr<CwDesktop>,
+    window: u64,
+    model: CPtr<CwTray>,
+    bus: CPtr<CwPortalBus>,
+    node: CPtr<CwDesktopNode>,
+    item: u32,
+    menu: u32,
+    watcher: u32,
+    revision: u32,
+}
+
+struct CwDesktop : C, Copy {
+    context: CPtr<CwPortalContext>,
+    trays: CPtr<CwLinuxTray>,
+    pressed: [CwDesktopPressed; CW_TRAY_PRESSED],
+    pressed_at: usize,
+    pressed_count: usize,
+    settings: CPtr<CwPortalBus>,
+    cancel: CPtr<CwPortalCancel>,
+    subscription: u32,
+    outstanding: u32,
+    known: i32,
+    dark: i32,
+}
+
+struct CwPad : C, Copy {
+    fd: i32,
+    id: u32,
+    announced: u64,
+    path: [CChar; 64],
+    name: [CChar; 256],
+    axes: [InputAbsinfo; 6],
+    axis_mask: u32,
+    hat: [i32; 2],
+    sync_lost: i32,
+}
+
+struct CwGamepads : C, Copy {
+    devices: [CwPad; CW_PAD_LIMIT],
+    next: u32,
+    cursor: usize,
+    scan_after: u64,
+    target: u64,
+    queue: [CwEvent; 64],
+    event_head: usize,
+    event_count: usize,
+}
+
+// Process-lifetime state that needs stable addresses for atomics and keeps
+// the loaded GIO function tables and DBus vtables alive for detached threads
+// and GIO's own callbacks.
+struct CwPortalState : C, Copy {
+    gio: CwPortalGio,
+    desktop_gio: CwDesktopGio,
+    provider: u32,
+    threads: u32,
+    nonce: u64,
+    desktop_loaded: i32,
+    item_table: CwDesktopTable,
+    menu_table: CwDesktopTable,
+}
+
+static mut CW_PORTAL_STATE: usize = 0
+
+static CSTR_ZENITY: [CChar; 7] = [122, 101, 110, 105, 116, 121, 0]
+static CSTR_KDIALOG: [CChar; 8] = [107, 100, 105, 97, 108, 111, 103, 0]
+static CSTR_PICKER_THREAD: [CChar; 19] = [
+    99,
+    97,
+    114,
+    114,
+    111,
+    116,
+    45,
+    102,
+    105,
+    108,
+    101,
+    45,
+    112,
+    105,
+    99,
+    107,
+    101,
+    114,
+    0,
+]
+
+// GVariantType strings stay at stable addresses for builders and pending calls.
+static CVT_A_SV: [CChar; 6] = [97, 123, 115, 118, 125, 0]
+static CVT_A_SA_US: [CChar; 10] = [97, 40, 115, 97, 40, 117, 115, 41, 41, 0]
+static CVT_A_US: [CChar; 6] = [97, 40, 117, 115, 41, 0]
+static CVT_AS: [CChar; 3] = [97, 115, 0]
+static CVT_V: [CChar; 4] = [40, 118, 41, 0]
+static CVT_EMPTY: [CChar; 3] = [40, 41, 0]
+static CVT_O: [CChar; 4] = [40, 111, 41, 0]
+static CVT_A_IIAY: [CChar; 8] = [97, 40, 105, 105, 97, 121, 41, 0]
+static CVT_Y: [CChar; 2] = [121, 0]
+static CVT_A_IA_SV: [CChar; 10] = [97, 40, 105, 97, 123, 115, 118, 125, 41, 0]
+static CVT_AI: [CChar; 3] = [97, 105, 0]
+static CVT_AV: [CChar; 3] = [97, 118, 0]
+
+c {
+    fn access(path: CPtr<CChar>, mode: i32): i32
+    fn getpid(): i32
+    fn open(path: CPtr<CChar>, flags: i32): i32
+    fn close(fd: i32): i32
+    fn read(fd: i32, buf: CPtr<u8>, count: usize): isize
+    fn fstat(fd: i32, buf: CPtr<u8>): i32
+    fn ioctl(fd: i32, request: u64, arg: CPtr<CVoid>): i32
+    fn opendir(name: CPtr<CChar>): CPtr<CVoid>
+    fn readdir(dir: CPtr<CVoid>): CPtr<CwDirent>
+    fn closedir(dir: CPtr<CVoid>): i32
+    fn posix_spawnattr_init(attr: CPtr<CVoid>): i32
+    fn posix_spawnattr_destroy(attr: CPtr<CVoid>): i32
+    fn posix_spawnattr_setsigmask(attr: CPtr<CVoid>, mask: CPtr<CVoid>): i32
+    fn posix_spawnattr_setflags(attr: CPtr<CVoid>, flags: i16): i32
+    fn sigemptyset(set: CPtr<CVoid>): i32
+    fn posix_spawnp(
+        pid: CPtr<i32>,
+        file: CPtr<CChar>,
+        file_actions: CPtr<CVoid>,
+        attrp: CPtr<CVoid>,
+        argv: CPtr<CPtr<CChar>>,
+        envp: CPtr<CPtr<CChar>>,
+    ): i32
+    fn waitpid(pid: i32, status: CPtr<i32>, options: i32): i32
+    fn poll(fds: CPtr<CVoid>, nfds: usize, timeout: i32): i32
+    fn __errno_location(): CPtr<i32>
+}
+
+priv unsafe fn cw_portal_state(): CPtr<CwPortalState> {
+    __spin_lock()
+    let mut state = CW_PORTAL_STATE as CPtr<CwPortalState>
+    if state.is_null() {
+        state = cw_zalloc(1, CwPortalState.size()) as CPtr<CwPortalState>
+        if !state.is_null() {
+            (*state).nonce = 1
+            CW_PORTAL_STATE = state as usize
+        }
+    }
+    __spin_unlock()
+    state
+}
+
+priv unsafe fn cw_portal_api(): CPtr<CwPortalGio> {
+    let state = cw_portal_state()
+    if state.is_null() {
+        return CPtr.null()
+    }
+    (&mut (*state).gio) as CPtr<CwPortalGio>
+}
+
+priv unsafe fn cw_desktop_api(): CPtr<CwDesktopGio> {
+    let state = cw_portal_state()
+    if state.is_null() {
+        return CPtr.null()
+    }
+    (&mut (*state).desktop_gio) as CPtr<CwDesktopGio>
+}
+
+priv unsafe fn cw_errno(): i32 {
+    *(__errno_location())
+}
+
+priv unsafe fn cw_bytes_match(text: CPtr<CChar>, literal: str): bool {
+    if text.is_null() {
+        return false
+    }
+    let bytes = text as CPtr<u8>
+    let lit = literal.as_bytes()
+    let mut i: usize = 0
+    while i < lit.len() {
+        if *(bytes + i) != lit[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv unsafe fn cw_cstr_prefixed(text: CPtr<CChar>, literal: str): bool {
+    if text.is_null() {
+        return false
+    }
+    let bytes = text as CPtr<u8>
+    let lit = literal.as_bytes()
+    let mut i: usize = 0
+    while i < lit.len() {
+        if *(bytes + i) != lit[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv unsafe fn cw_cstr_equals(text: CPtr<CChar>, literal: str): bool {
+    if !cw_cstr_prefixed(text, literal) {
+        return false
+    }
+    let bytes = text as CPtr<u8>
+    *(bytes + literal.as_bytes().len()) == 0
+}
+
+priv unsafe fn cw_cstr_starts_with(text: CPtr<CChar>, literal: str): i32 {
+    if cw_cstr_prefixed(text, literal) {
+        1
+    } else {
+        0
+    }
+}
+
+priv unsafe fn cw_portal_symbol(lib: CPtr<u8>, name: str): CPtr<u8> {
+    let cname = CString.from(name)
+    cw_dlsym(lib, cname.as_ptr() as CPtr<u8>)
+}
+
+priv unsafe fn cw_portal_symbol_missing(lib: CPtr<u8>, provider: CPtr<u32>, name: str): i32 {
+    let _ = cw_dlclose(lib)
+    __atomic_store_u32(provider, 0)
+    let message = format("Missing system GIO symbol for Linux file chooser: {}", name)
+    cw_fail_str(message.as_str())
+}
+
+priv unsafe fn cw_desktop_symbol_missing(name: str): i32 {
+    let message = format("Missing system GIO symbol for Linux desktop services: {}", name)
+    cw_fail_str(message.as_str())
+}
+
+priv unsafe fn cw_portal_load(): i32 {
+    let state = cw_portal_state()
+    if state.is_null() {
+        return cw_fail_str("Linux file chooser requires the system GIO runtime")
+    }
+    let provider = (&mut (*state).provider) as CPtr<u32>
+    let current = __atomic_load_u32(provider)
+    if current == 2 {
+        return 1
+    }
+    if current != 0 {
+        return cw_fail_str("Linux file chooser provider is being initialized")
+    }
+    let old = __atomic_cas_u32(provider, 0, 1)
+    if old != 0 {
+        if old == 2 {
+            return 1
+        }
+        return cw_fail_str("Linux file chooser provider is being initialized")
+    }
+    let lib_name = CString.from("libgio-2.0.so.0")
+    let library = cw_dlopen(lib_name.as_ptr() as CPtr<u8>, 2)
+    if library.is_null() {
+        __atomic_store_u32(provider, 0)
+        return cw_fail_str("Linux file chooser requires the system GIO runtime")
+    }
+    let api = (&mut (*state).gio) as CPtr<CwPortalGio>
+    let mut sym = cw_portal_symbol(library, "g_main_context_new")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_main_context_new")
+    }
+    (*api).g_main_context_new = sym as c fn(): CPtr<CwPortalContext>
+    sym = cw_portal_symbol(library, "g_main_context_unref")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_main_context_unref")
+    }
+    (*api).g_main_context_unref = sym as c fn(CPtr<CwPortalContext>)
+    sym = cw_portal_symbol(library, "g_main_context_push_thread_default")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_main_context_push_thread_default")
+    }
+    (*api).g_main_context_push_thread_default = sym as c fn(CPtr<CwPortalContext>)
+    sym = cw_portal_symbol(library, "g_main_context_pop_thread_default")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_main_context_pop_thread_default")
+    }
+    (*api).g_main_context_pop_thread_default = sym as c fn(CPtr<CwPortalContext>)
+    sym = cw_portal_symbol(library, "g_main_context_iteration")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_main_context_iteration")
+    }
+    (*api).g_main_context_iteration = sym as c fn(CPtr<CwPortalContext>, i32): i32
+    sym = cw_portal_symbol(library, "g_thread_try_new")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_thread_try_new")
+    }
+    (*api).g_thread_try_new = sym as c fn(CPtr<CChar>, CwPortalThreadFn, CPtr<CVoid>, CPtr<CPtr<CwPortalError>>): CPtr<
+        CwPortalThread,
+    >
+    sym = cw_portal_symbol(library, "g_thread_unref")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_thread_unref")
+    }
+    (*api).g_thread_unref = sym as c fn(CPtr<CwPortalThread>)
+    sym = cw_portal_symbol(library, "g_get_monotonic_time")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_get_monotonic_time")
+    }
+    (*api).g_get_monotonic_time = sym as c fn(): i64
+    sym = cw_portal_symbol(library, "g_usleep")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_usleep")
+    }
+    (*api).g_usleep = sym as c fn(u64)
+    sym = cw_portal_symbol(library, "g_random_int")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_random_int")
+    }
+    (*api).g_random_int = sym as c fn(): u32
+    sym = cw_portal_symbol(library, "g_object_unref")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_object_unref")
+    }
+    (*api).g_object_unref = sym as c fn(CPtr<CVoid>)
+    sym = cw_portal_symbol(library, "g_cancellable_new")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_cancellable_new")
+    }
+    (*api).g_cancellable_new = sym as c fn(): CPtr<CwPortalCancel>
+    sym = cw_portal_symbol(library, "g_cancellable_cancel")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_cancellable_cancel")
+    }
+    (*api).g_cancellable_cancel = sym as c fn(CPtr<CwPortalCancel>)
+    sym = cw_portal_symbol(library, "g_dbus_connection_new_for_address")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_dbus_connection_new_for_address")
+    }
+    (*api).g_dbus_connection_new_for_address = sym as c fn(
+        CPtr<CChar>,
+        u32,
+        CPtr<CwPortalObserver>,
+        CPtr<CwPortalCancel>,
+        CwPortalReady,
+        CPtr<CVoid>,
+    )
+    sym = cw_portal_symbol(library, "g_dbus_connection_new_for_address_finish")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_dbus_connection_new_for_address_finish")
+    }
+    (*api).g_dbus_connection_new_for_address_finish = sym as c fn(CPtr<CwPortalAsync>, CPtr<CPtr<CwPortalError>>): CPtr<
+        CwPortalBus,
+    >
+    sym = cw_portal_symbol(library, "g_dbus_connection_get_unique_name")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_dbus_connection_get_unique_name")
+    }
+    (*api).g_dbus_connection_get_unique_name = sym as c fn(CPtr<CwPortalBus>): CPtr<CChar>
+    sym = cw_portal_symbol(library, "g_dbus_connection_is_closed")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_dbus_connection_is_closed")
+    }
+    (*api).g_dbus_connection_is_closed = sym as c fn(CPtr<CwPortalBus>): i32
+    sym = cw_portal_symbol(library, "g_dbus_connection_close_sync")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_dbus_connection_close_sync")
+    }
+    (*api).g_dbus_connection_close_sync = sym as c fn(
+        CPtr<CwPortalBus>,
+        CPtr<CwPortalCancel>,
+        CPtr<CPtr<CwPortalError>>,
+    ): i32
+    sym = cw_portal_symbol(library, "g_dbus_connection_call_sync")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_dbus_connection_call_sync")
+    }
+    (*api).g_dbus_connection_call_sync = sym as c fn(
+        CPtr<CwPortalBus>,
+        CPtr<CChar>,
+        CPtr<CChar>,
+        CPtr<CChar>,
+        CPtr<CChar>,
+        CPtr<CwPortalVariant>,
+        CPtr<CwPortalVariantType>,
+        u32,
+        i32,
+        CPtr<CwPortalCancel>,
+        CPtr<CPtr<CwPortalError>>,
+    ): CPtr<CwPortalVariant>
+    sym = cw_portal_symbol(library, "g_dbus_connection_signal_subscribe")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_dbus_connection_signal_subscribe")
+    }
+    (*api).g_dbus_connection_signal_subscribe = sym as c fn(
+        CPtr<CwPortalBus>,
+        CPtr<CChar>,
+        CPtr<CChar>,
+        CPtr<CChar>,
+        CPtr<CChar>,
+        CPtr<CChar>,
+        u32,
+        CwPortalSignal,
+        CPtr<CVoid>,
+        CwPortalDestroy,
+    ): u32
+    sym = cw_portal_symbol(library, "g_dbus_connection_signal_unsubscribe")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_dbus_connection_signal_unsubscribe")
+    }
+    (*api).g_dbus_connection_signal_unsubscribe = sym as c fn(CPtr<CwPortalBus>, u32)
+    sym = cw_portal_symbol(library, "g_variant_builder_new")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_variant_builder_new")
+    }
+    (*api).g_variant_builder_new = sym as c fn(CPtr<CwPortalVariantType>): CPtr<CwPortalBuilder>
+    sym = cw_portal_symbol(library, "g_variant_builder_unref")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_variant_builder_unref")
+    }
+    (*api).g_variant_builder_unref = sym as c fn(CPtr<CwPortalBuilder>)
+    sym = cw_portal_symbol(library, "g_variant_builder_end")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_variant_builder_end")
+    }
+    (*api).g_variant_builder_end = sym as c fn(CPtr<CwPortalBuilder>): CPtr<CwPortalVariant>
+    sym = cw_portal_symbol(library, "g_variant_builder_add")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_variant_builder_add")
+    }
+    (*api).g_variant_builder_add = sym as c fn(CPtr<CwPortalBuilder>, CPtr<CChar>, ...)
+    sym = cw_portal_symbol(library, "g_variant_new")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_variant_new")
+    }
+    (*api).g_variant_new = sym as c fn(CPtr<CChar>, ...): CPtr<CwPortalVariant>
+    sym = cw_portal_symbol(library, "g_variant_new_string")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_variant_new_string")
+    }
+    (*api).g_variant_new_string = sym as c fn(CPtr<CChar>): CPtr<CwPortalVariant>
+    sym = cw_portal_symbol(library, "g_variant_new_bytestring")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_variant_new_bytestring")
+    }
+    (*api).g_variant_new_bytestring = sym as c fn(CPtr<CChar>): CPtr<CwPortalVariant>
+    sym = cw_portal_symbol(library, "g_variant_new_boolean")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_variant_new_boolean")
+    }
+    (*api).g_variant_new_boolean = sym as c fn(i32): CPtr<CwPortalVariant>
+    sym = cw_portal_symbol(library, "g_variant_unref")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_variant_unref")
+    }
+    (*api).g_variant_unref = sym as c fn(CPtr<CwPortalVariant>)
+    sym = cw_portal_symbol(library, "g_variant_get_type_string")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_variant_get_type_string")
+    }
+    (*api).g_variant_get_type_string = sym as c fn(CPtr<CwPortalVariant>): CPtr<CChar>
+    sym = cw_portal_symbol(library, "g_variant_get")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_variant_get")
+    }
+    (*api).g_variant_get = sym as c fn(CPtr<CwPortalVariant>, CPtr<CChar>, ...)
+    sym = cw_portal_symbol(library, "g_variant_get_string")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_variant_get_string")
+    }
+    (*api).g_variant_get_string = sym as c fn(CPtr<CwPortalVariant>, CPtr<usize>): CPtr<CChar>
+    sym = cw_portal_symbol(library, "g_variant_get_uint32")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_variant_get_uint32")
+    }
+    (*api).g_variant_get_uint32 = sym as c fn(CPtr<CwPortalVariant>): u32
+    sym = cw_portal_symbol(library, "g_variant_n_children")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_variant_n_children")
+    }
+    (*api).g_variant_n_children = sym as c fn(CPtr<CwPortalVariant>): usize
+    sym = cw_portal_symbol(library, "g_variant_get_child_value")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_variant_get_child_value")
+    }
+    (*api).g_variant_get_child_value = sym as c fn(CPtr<CwPortalVariant>, usize): CPtr<CwPortalVariant>
+    sym = cw_portal_symbol(library, "g_variant_lookup_value")
+    if sym.is_null() {
+        return cw_portal_symbol_missing(library, provider, "g_variant_lookup_value")
+    }
+    (*api).g_variant_lookup_value = sym as c fn(CPtr<CwPortalVariant>, CPtr<CChar>, CPtr<CwPortalVariantType>): CPtr<
+        CwPortalVariant,
+    >
+    __atomic_store_u32(provider, 2)
+    1
+}
+
+priv unsafe fn cw_portal_ticket(): u64 {
+    let state = cw_portal_state()
+    if state.is_null() {
+        return 0
+    }
+    let ptr = (&mut (*state).nonce) as CPtr<u64>
+    let mut next = __atomic_load_u64(ptr)
+    while next < CW_U64_MAX {
+        let old = __atomic_cas_u64(ptr, next, next + 1)
+        if old == next {
+            return next
+        }
+        next = old
+    }
+    0
+}
+
+priv unsafe fn cw_portal_token(token: CPtr<CChar>, nonce: u64, random: u32) {
+    let out = token as CPtr<u8>
+    let mut pos: usize = 0
+    pos = cw_write_literal(out, pos, "carrot_")
+    pos += cw_hex_fixed_write((out + pos) as CPtr<CChar>, nonce, 16)
+    *(out + pos) = 95
+    pos += 1
+    pos += cw_hex_fixed_write((out + pos) as CPtr<CChar>, random as u64, 8)
+    *(out + pos) = 0
+}
+
+priv unsafe fn cw_cstr_copy_bounded(dst: CPtr<CChar>, capacity: usize, src: CPtr<CChar>): usize {
+    if capacity == 0 || dst.is_null() {
+        return 0
+    }
+    let out = dst as CPtr<u8>
+    let input = src as CPtr<u8>
+    let mut i: usize = 0
+    if !src.is_null() {
+        while i + 1 < capacity && *(input + i) != 0 {
+            *(out + i) = *(input + i)
+            i += 1
+        }
+    }
+    *(out + i) = 0
+    i
+}
+
+priv unsafe fn cw_decimal_write(dst: CPtr<CChar>, value: u64): usize {
+    let mut digits: [u8; 20] = [0; 20]
+    let mut count: usize = 0
+    let mut v = value
+    if v == 0 {
+        digits[0] = 48
+        count = 1
+    } else {
+        while v > 0 {
+            digits[count] = (48 + (v % 10) as u8) as u8
+            count += 1
+            v = v / 10
+        }
+    }
+    let out = dst as CPtr<u8>
+    let mut i: usize = 0
+    while i < count {
+        *(out + i) = digits[count - 1 - i]
+        i += 1
+    }
+    *(out + count) = 0
+    count
+}
+
+priv unsafe fn cw_decimal_i64_write(dst: CPtr<CChar>, value: i64): usize {
+    if value < 0 {
+        let out = dst as CPtr<u8>
+        *out = 45
+        1 + cw_decimal_write((dst as CPtr<u8> + 1) as CPtr<CChar>, (0 - value) as u64)
+    } else {
+        cw_decimal_write(dst, value as u64)
+    }
+}
+
+priv unsafe fn cw_hex_fixed_write(dst: CPtr<CChar>, value: u64, digits: usize): usize {
+    let out = dst as CPtr<u8>
+    let mut i: usize = 0
+    while i < digits {
+        let shift = (digits - 1 - i) * 4
+        let d = ((value >> (shift as u32)) & 15) as u8
+        if d < 10 {
+            *(out + i) = 48 + d
+        } else {
+            *(out + i) = 87 + d
+        }
+        i += 1
+    }
+    digits
+}
+
+priv unsafe fn cw_write_literal(dst: CPtr<u8>, at: usize, text: str): usize {
+    let bytes = text.as_bytes()
+    let mut i: usize = 0
+    while i < bytes.len() {
+        *(dst + at + i) = bytes[i]
+        i += 1
+    }
+    at + bytes.len()
+}
+
+priv unsafe fn cw_portal_element(c: u8): bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+priv unsafe fn cw_portal_length(text: CPtr<CChar>, limit: usize): usize {
+    if text.is_null() {
+        return 0
+    }
+    let bytes = text as CPtr<u8>
+    let mut n: usize = 0
+    while n <= limit && *(bytes + n) != 0 {
+        n += 1
+    }
+    n
+}
+
+priv unsafe fn cw_portal_copy(text: CPtr<CChar>, n: usize): CPtr<CChar> {
+    let copy = cw_alloc(n + 1) as CPtr<CChar>
+    if !copy.is_null() {
+        if n > 0 {
+            cw_memcpy(copy as CPtr<u8>, text as CPtr<u8>, n)
+        }
+        *((copy as CPtr<u8>) + n) = 0
+    }
+    copy
+}
+
+priv unsafe fn cw_portal_path(out: CPtr<CChar>, capacity: usize, sender: CPtr<CChar>, token: CPtr<CChar>): i32 {
+    if sender.is_null() || *(sender as CPtr<u8>) != 58 || token.is_null() || *(token as CPtr<u8>) == 0 {
+        return 0
+    }
+    let mut encoded: [CChar; 128] = [0; 128]
+    let enc = (&mut encoded[0]) as CPtr<u8>
+    let sender_bytes = sender as CPtr<u8>
+    let mut n: usize = 0
+    let mut at: usize = 1
+    while *(sender_bytes + at) != 0 {
+        let c = *(sender_bytes + at)
+        if n == 127 || (!cw_portal_element(c) && c != 46) {
+            return 0
+        }
+        if c == 46 {
+            *(enc + n) = 95
+        } else {
+            *(enc + n) = c
+        }
+        n += 1
+        at += 1
+    }
+    if n == 0 {
+        return 0
+    }
+    *(enc + n) = 0
+    let token_bytes = token as CPtr<u8>
+    let mut token_len: usize = 0
+    while *(token_bytes + token_len) != 0 {
+        if !cw_portal_element(*(token_bytes + token_len)) {
+            return 0
+        }
+        token_len += 1
+    }
+    let prefix_bytes = CW_PORTAL_REQUEST_PREFIX.as_bytes()
+    let total = prefix_bytes.len() + n + 1 + token_len
+    if total >= capacity || out.is_null() {
+        return 0
+    }
+    let dst = out as CPtr<u8>
+    let mut pos: usize = 0
+    pos = cw_write_literal(dst, pos, CW_PORTAL_REQUEST_PREFIX)
+    cw_memcpy(dst + pos, enc, n)
+    pos += n
+    *(dst + pos) = 47
+    pos += 1
+    cw_memcpy(dst + pos, token_bytes, token_len)
+    pos += token_len
+    *(dst + pos) = 0
+    1
+}
+
+priv unsafe fn cw_portal_parent(parent: CPtr<CChar>): i32 {
+    let length = cw_portal_length(parent, 255)
+    if parent.is_null() || length > 255 {
+        return 0
+    }
+    if length == 0 {
+        return 1
+    }
+    if length > 4 && length <= 12 && cw_bytes_match(parent, "x11:") {
+        let bytes = parent as CPtr<u8>
+        let mut nonzero: i32 = 0
+        let mut i: usize = 4
+        while i < length {
+            let hex = cw_file_hex(*(bytes + i))
+            if hex < 0 {
+                return 0
+            }
+            nonzero |= hex
+            i += 1
+        }
+        return if nonzero != 0 { 1 } else { 0 }
+    }
+    if length > 8 && cw_bytes_match(parent, "wayland:") && cw_file_utf8(parent + 8, length - 8) != 0 {
+        1
+    } else {
+        0
+    }
+}
+
+priv unsafe fn cw_portal_patterns(pattern: CPtr<CChar>, bytes: usize, builder: CPtr<CwPortalBuilder>): i32 {
+    if bytes == 0 || bytes > 255 {
+        return 0
+    }
+    let p = pattern as CPtr<u8>
+    if bytes == 1 && *p == 42 {
+        if !builder.is_null() {
+            let api = cw_portal_api()
+            let fmt = CString.from("(us)")
+            let star = CString.from("*")
+            ((*api).g_variant_builder_add)(builder, fmt.as_ptr(), 0 as u32, star.as_ptr())
+        }
+        return 1
+    }
+    let mut offset: usize = 0
+    while offset < bytes {
+        let current = offset
+        let mut size: usize = 0
+        while current + size < bytes && *(p + current + size) != 59 {
+            size += 1
+        }
+        let has_sep = current + size < bytes
+        let mut component: i32 = 0
+        let mut i: usize = 0
+        while i < size {
+            let c = *(p + current + i)
+            if c == 46 && component != 0 {
+                component = 0
+            } else if cw_portal_element(c) || c == 45 {
+                component = 1
+            } else {
+                return 0
+            }
+            i += 1
+        }
+        if component == 0 {
+            return 0
+        }
+        if !builder.is_null() {
+            let api = cw_portal_api()
+            let mut glob: [CChar; 258] = [0; 258]
+            let g = (&mut glob[0]) as CPtr<u8>
+            *g = 42
+            *(g + 1) = 46
+            cw_memcpy(g + 2, p + current, size)
+            *(g + 2 + size) = 0
+            let fmt = CString.from("(us)")
+            ((*api).g_variant_builder_add)(builder, fmt.as_ptr(), 0 as u32, (&mut glob[0]) as CPtr<CChar>)
+        }
+        offset += size
+        if has_sep {
+            offset += 1
+            if offset == bytes {
+                return 0
+            }
+        }
+    }
+    1
+}
+
+priv unsafe fn cw_portal_filters(filters: CPtr<CChar>, bytes: usize, builder: CPtr<CwPortalBuilder>): i32 {
+    if bytes > CW_PORTAL_FILTER_BYTES || (bytes != 0 && filters.is_null()) {
+        return 0
+    }
+    let base = filters as CPtr<u8>
+    let mut at: usize = 0
+    let mut count: usize = 0
+    while at < bytes {
+        let mut label_len: usize = 0
+        while at + label_len < bytes && *(base + at + label_len) != 0 {
+            label_len += 1
+        }
+        if at + label_len >= bytes || label_len == 0 {
+            return 0
+        }
+        count += 1
+        if count > CW_PORTAL_FILTER_COUNT {
+            return 0
+        }
+        let pattern_at = at + label_len + 1
+        let mut pattern_len: usize = 0
+        while pattern_at + pattern_len < bytes && *(base + pattern_at + pattern_len) != 0 {
+            pattern_len += 1
+        }
+        if pattern_at + pattern_len >= bytes
+            || pattern_len == 0
+            || label_len > 255
+            || cw_file_utf8(filters + at, label_len) == 0 {
+            return 0
+        }
+        let patterns = if !builder.is_null() {
+            let api = cw_portal_api()
+            ((*api).g_variant_builder_new)((&CVT_A_US[0]) as CPtr<CwPortalVariantType>)
+        } else {
+            CPtr.null()
+        }
+        let valid = cw_portal_patterns(filters + pattern_at, pattern_len, patterns)
+        if !patterns.is_null() {
+            if valid != 0 {
+                let api = cw_portal_api()
+                let fmt = CString.from("(s@a(us))")
+                let end = ((*api).g_variant_builder_end)(patterns)
+                ((*api).g_variant_builder_add)(builder, fmt.as_ptr(), filters + at, end)
+            }
+            let api = cw_portal_api()
+            ((*api).g_variant_builder_unref)(patterns)
+        }
+        if valid == 0 {
+            return 0
+        }
+        at = pattern_at + pattern_len + 1
+    }
+    1
+}
+
+priv unsafe fn cw_portal_options(job: CPtr<CwPortalJob>, handle_token: CPtr<CChar>): CPtr<CwPortalVariant> {
+    let api = cw_portal_api()
+    let options = ((*api).g_variant_builder_new)((&CVT_A_SV[0]) as CPtr<CwPortalVariantType>)
+    if options.is_null() {
+        return CPtr.null()
+    }
+    let sv = CString.from("{{sv}}")
+    let handle_key = CString.from("handle_token")
+    ((*api).g_variant_builder_add)(
+        options,
+        sv.as_ptr(),
+        handle_key.as_ptr(),
+        ((*api).g_variant_new_string)(handle_token),
+    )
+    let modal_key = CString.from("modal")
+    let modal = if (*job).parent[0] != 0 { 1 } else { 0 }
+    ((*api).g_variant_builder_add)(
+        options,
+        sv.as_ptr(),
+        modal_key.as_ptr(),
+        ((*api).g_variant_new_boolean)(modal),
+    )
+    if (*job).kind != 2 {
+        let multiple_key = CString.from("multiple")
+        let multiple = if (*job).kind == 4 { 1 } else { 0 }
+        ((*api).g_variant_builder_add)(
+            options,
+            sv.as_ptr(),
+            multiple_key.as_ptr(),
+            ((*api).g_variant_new_boolean)(multiple),
+        )
+    }
+    if (*job).kind == 3 {
+        let directory_key = CString.from("directory")
+        ((*api).g_variant_builder_add)(
+            options,
+            sv.as_ptr(),
+            directory_key.as_ptr(),
+            ((*api).g_variant_new_boolean)(1),
+        )
+    }
+    if !(*job).location.is_null() {
+        let folder_key = CString.from("current_folder")
+        ((*api).g_variant_builder_add)(
+            options,
+            sv.as_ptr(),
+            folder_key.as_ptr(),
+            ((*api).g_variant_new_bytestring)((*job).location),
+        )
+    }
+    if (*job).filters_bytes != 0 {
+        let filters = ((*api).g_variant_builder_new)((&CVT_A_SA_US[0]) as CPtr<CwPortalVariantType>)
+        if cw_portal_filters((*job).filters, (*job).filters_bytes, filters) == 0 {
+            ((*api).g_variant_builder_unref)(filters)
+            ((*api).g_variant_builder_unref)(options)
+            return CPtr.null()
+        }
+        let filters_key = CString.from("filters")
+        let end = ((*api).g_variant_builder_end)(filters)
+        ((*api).g_variant_builder_add)(options, sv.as_ptr(), filters_key.as_ptr(), end)
+        ((*api).g_variant_builder_unref)(filters)
+    }
+    let value = ((*api).g_variant_builder_end)(options)
+    ((*api).g_variant_builder_unref)(options)
+    value
+}
+
+priv unsafe fn cw_portal_fail(job: CPtr<CwPortalJob>, message: CPtr<CChar>) {
+    (*job).status = -1
+    let dst = (&mut (*job).error_text[0]) as CPtr<CChar>
+    let _ = cw_cstr_copy_bounded(dst, 128, message)
+}
+
+priv unsafe fn cw_portal_release(job: CPtr<CwPortalJob>) {
+    let refs_ptr = (&mut (*job).refs) as CPtr<u32>
+    let old = __atomic_sub_u32(refs_ptr, 1)
+    if old != 1 {
+        return
+    }
+    if !(*job).connect_cancel.is_null() {
+        let api = cw_portal_api()
+        ((*api).g_object_unref)((*job).connect_cancel as CPtr<CVoid>)
+    }
+    cw_free_ptr((*job).filters as CPtr<u8>)
+    cw_free_ptr((*job).location as CPtr<u8>)
+    cw_free_ptr((*job).address as CPtr<u8>)
+    cw_free_ptr((*job).result as CPtr<u8>)
+    cw_free_ptr((*job).selection as CPtr<u8>)
+    cw_free_ptr(job as CPtr<u8>)
+}
+
+priv unsafe fn cw_portal_retired(job: CPtr<CwPortalJob>): i32 {
+    let retired = __atomic_load_u32((&mut (*job).retired) as CPtr<u32>)
+    if retired != 0 {
+        1
+    } else {
+        0
+    }
+}
+
+priv unsafe fn cw_portal_unpack_selection(job: CPtr<CwPortalJob>, uris: CPtr<CwPortalVariant>, count: usize): i32 {
+    if count == 0 || count > CW_URI_MAX_PATHS {
+        return 0
+    }
+    let api = cw_portal_api()
+    let selection = cw_alloc(CwUriBatch.size()) as CPtr<CwUriBatch>
+    if selection.is_null() {
+        return 0
+    }
+    (*selection).count = count
+    let mut packed: CPtr<CChar> = CPtr.null()
+    let mut capacity: usize = 0
+    let mut used: usize = 0
+    let mut i: usize = 0
+    let mut failed = false
+    while i < count && !failed {
+        let item = ((*api).g_variant_get_child_value)(uris, i)
+        let mut length: usize = 0
+        let uri = ((*api).g_variant_get_string)(item, (&mut length) as CPtr<usize>)
+        let path = if length != 0 && length <= CW_URI_MAX_BYTES {
+            cw_alloc(length + 1) as CPtr<CChar>
+        } else {
+            CPtr.null()
+        }
+        let mut written: usize = 0
+        let valid = !path.is_null() && cw_file_path(uri, length, path, (&mut written) as CPtr<usize>) != 0
+        ((*api).g_variant_unref)(item)
+        if !valid || written >= CW_URI_MAX_BYTES - used {
+            cw_free_ptr(path as CPtr<u8>)
+            failed = true
+        } else {
+            let need = used + written + 1
+            if need > capacity {
+                let mut next = if capacity != 0 { capacity } else { 256 }
+                while next < need {
+                    next *= 2
+                }
+                let grown = cw_realloc(packed as CPtr<u8>, next)
+                if grown.is_null() {
+                    cw_free_ptr(path as CPtr<u8>)
+                    failed = true
+                } else {
+                    packed = grown as CPtr<CChar>
+                    capacity = next
+                }
+            }
+            if !failed {
+                cw_memcpy((packed as CPtr<u8>) + used, path as CPtr<u8>, written)
+                *((packed as CPtr<u8>) + used + written) = 0
+                (*selection).start[i] = used
+                (*selection).length[i] = written
+                used = need
+                cw_free_ptr(path as CPtr<u8>)
+            }
+        }
+        i += 1
+    }
+    if failed {
+        cw_free_ptr(packed as CPtr<u8>)
+        cw_free_ptr(selection as CPtr<u8>)
+        return 0
+    }
+    (*job).result = packed
+    (*job).selection = selection
+    (*job).bytes = used
+    1
+}
+
+priv unsafe fn cw_portal_unpack(job: CPtr<CwPortalJob>, params: CPtr<CwPortalVariant>) {
+    let api = cw_portal_api()
+    let type_string = ((*api).g_variant_get_type_string)(params)
+    if !cw_cstr_equals(type_string, "(ua{{sv}})") {
+        let message = CString.from("Linux file chooser sent a malformed response")
+        cw_portal_fail(job, message.as_ptr())
+        return
+    }
+    let mut code: u32 = 0
+    let mut dict: CPtr<CwPortalVariant> = CPtr.null()
+    let format = CString.from("(u@a{{sv}})")
+    ((*api).g_variant_get)(
+        params,
+        format.as_ptr(),
+        (&mut code) as CPtr<u32>,
+        (&mut dict) as CPtr<CPtr<CwPortalVariant>>,
+    )
+    if code == 1 {
+        (*job).status = 0
+    } else if code != 0 {
+        let message = CString.from("Linux file chooser did not complete successfully")
+        cw_portal_fail(job, message.as_ptr())
+    } else {
+        let uris_key = CString.from("uris")
+        let uris = ((*api).g_variant_lookup_value)(
+            dict,
+            uris_key.as_ptr(),
+            (&CVT_AS[0]) as CPtr<CwPortalVariantType>,
+        )
+        let count = if !uris.is_null() { ((*api).g_variant_n_children)(uris) } else { 0 }
+        if (*job).kind == 4 {
+            if cw_portal_unpack_selection(job, uris, count) != 0 {
+                (*job).status = 1
+            } else {
+                let message = CString.from(
+                    "Linux file chooser must return 1 to 256 bounded local UTF-8 paths (1 MiB total)",
+                )
+                cw_portal_fail(job, message.as_ptr())
+            }
+        } else if count == 1 {
+            let item = ((*api).g_variant_get_child_value)(uris, 0)
+            let mut length: usize = 0
+            let uri = ((*api).g_variant_get_string)(item, (&mut length) as CPtr<usize>)
+            let path = if length != 0 && length <= CW_URI_MAX_BYTES {
+                cw_alloc(length + 1) as CPtr<CChar>
+            } else {
+                CPtr.null()
+            }
+            let mut written: usize = 0
+            if !path.is_null() && cw_file_path(uri, length, path, (&mut written) as CPtr<usize>) != 0 {
+                *((path as CPtr<u8>) + written) = 0
+                (*job).result = path
+                (*job).bytes = written
+                (*job).status = 1
+            } else {
+                cw_free_ptr(path as CPtr<u8>)
+                let message = CString.from("Linux file chooser must return a bounded local UTF-8 file path")
+                cw_portal_fail(job, message.as_ptr())
+            }
+            ((*api).g_variant_unref)(item)
+        } else {
+            let message = CString.from("Linux file chooser must return exactly one path")
+            cw_portal_fail(job, message.as_ptr())
+        }
+        if !uris.is_null() {
+            ((*api).g_variant_unref)(uris)
+        }
+    }
+    ((*api).g_variant_unref)(dict)
+}
+
+// C-ABI callbacks must be top-level `c fn` definitions.
+priv c fn cw_portal_response(
+    bus: CPtr<CwPortalBus>,
+    sender: CPtr<CChar>,
+    path: CPtr<CChar>,
+    interface_name: CPtr<CChar>,
+    signal: CPtr<CChar>,
+    params: CPtr<CwPortalVariant>,
+    data: CPtr<CVoid>,
+) {
+    unsafe {
+        let _ = bus
+        let _ = sender
+        let _ = interface_name
+        let _ = signal
+        let response = data as CPtr<CwPortalResponse>
+        if (*response).received != 0
+            || cw_portal_retired((*response).job) != 0
+            || cw_strcmp(path, (*response).path) != 0 {
+            return
+        }
+        (*response).received = 1
+        cw_portal_unpack((*response).job, params)
+    }
+}
+
+priv c fn cw_portal_unsubscribed(data: CPtr<CVoid>) {
+    unsafe {
+        let response = data as CPtr<CwPortalResponse>
+        (*response).released = 1
+    }
+}
+
+priv c fn cw_portal_connected(
+    source: CPtr<CwPortalObject>,
+    result: CPtr<CwPortalAsync>,
+    data: CPtr<CVoid>,
+) {
+    unsafe {
+        let _ = source
+        let connected = data as CPtr<CwPortalConnected>
+        let api = cw_portal_api()
+        (*connected).bus = ((*api).g_dbus_connection_new_for_address_finish)(result, CPtr.null())
+        (*connected).done = 1
+    }
+}
+
+priv unsafe fn cw_portal_pump(context: CPtr<CwPortalContext>) {
+    let api = cw_portal_api()
+    let mut i: u32 = 0
+    while i < 32 {
+        if ((*api).g_main_context_iteration)(context, 0) == 0 {
+            break
+        }
+        i += 1
+    }
+}
+
+priv unsafe fn cw_portal_folder_supported(bus: CPtr<CwPortalBus>): i32 {
+    let api = cw_portal_api()
+    let service = CString.from(CW_PORTAL_SERVICE)
+    let object = CString.from(CW_PORTAL_OBJECT)
+    let properties_face = CString.from("org.freedesktop.DBus.Properties")
+    let get_method = CString.from("Get")
+    let chooser = CString.from(CW_PORTAL_CHOOSER)
+    let version_key = CString.from("version")
+    let params_format = CString.from("(ss)")
+    let params = ((*api).g_variant_new)(
+        params_format.as_ptr(),
+        chooser.as_ptr(),
+        version_key.as_ptr(),
+    )
+    let reply = ((*api).g_dbus_connection_call_sync)(
+        bus,
+        service.as_ptr(),
+        object.as_ptr(),
+        properties_face.as_ptr(),
+        get_method.as_ptr(),
+        params,
+        (&CVT_V[0]) as CPtr<CwPortalVariantType>,
+        0 as u32,
+        CW_PORTAL_CALL_TIMEOUT,
+        CPtr.null(),
+        CPtr.null(),
+    )
+    if reply.is_null() {
+        return 0
+    }
+    let mut version: CPtr<CwPortalVariant> = CPtr.null()
+    let get_format = CString.from("(v)")
+    ((*api).g_variant_get)(reply, get_format.as_ptr(), (&mut version) as CPtr<CPtr<CwPortalVariant>>)
+    let version_type = ((*api).g_variant_get_type_string)(version)
+    let supported = cw_cstr_equals(version_type, "u") && ((*api).g_variant_get_uint32)(version) >= 3
+    ((*api).g_variant_unref)(version)
+    ((*api).g_variant_unref)(reply)
+    if supported {
+        1
+    } else {
+        0
+    }
+}
+
+priv unsafe fn cw_portal_cancel_request(bus: CPtr<CwPortalBus>, path: CPtr<CChar>) {
+    let api = cw_portal_api()
+    if ((*api).g_dbus_connection_is_closed)(bus) != 0 {
+        return
+    }
+    if cw_cstr_starts_with(path, CW_PORTAL_REQUEST_PREFIX) == 0 {
+        return
+    }
+    let service = CString.from(CW_PORTAL_SERVICE)
+    let request_face = CString.from(CW_PORTAL_REQUEST)
+    let close_method = CString.from("Close")
+    let reply = ((*api).g_dbus_connection_call_sync)(
+        bus,
+        service.as_ptr(),
+        path,
+        request_face.as_ptr(),
+        close_method.as_ptr(),
+        CPtr.null(),
+        (&CVT_EMPTY[0]) as CPtr<CwPortalVariantType>,
+        0 as u32,
+        1000,
+        CPtr.null(),
+        CPtr.null(),
+    )
+    if !reply.is_null() {
+        ((*api).g_variant_unref)(reply)
+    }
+}
+
+priv c fn cw_portal_worker(data: CPtr<CVoid>): CPtr<CVoid> {
+    unsafe {
+        let job = data as CPtr<CwPortalJob>
+        let api = cw_portal_api()
+        let mut context: CPtr<CwPortalContext> = CPtr.null()
+        if cw_portal_retired(job) == 0 {
+            if (*job).address.is_null() {
+                let message = CString.from("Linux file chooser has no desktop session D-Bus address")
+                cw_portal_fail(job, message.as_ptr())
+            } else {
+                context = ((*api).g_main_context_new)()
+                ((*api).g_main_context_push_thread_default)(context)
+                let mut connected = CwPortalConnected { bus: CPtr.null(), done: 0 }
+                ((*api).g_dbus_connection_new_for_address)(
+                    (*job).address,
+                    CW_PORTAL_CONNECTION_FLAGS,
+                    CPtr.null(),
+                    (*job).connect_cancel,
+                    cw_portal_connected,
+                    (&mut connected) as CPtr<CVoid>,
+                )
+                let mut deadline = ((*api).g_get_monotonic_time)() + CW_PORTAL_CONNECT_USEC
+                loop {
+                    if connected.done != 0 {
+                        break
+                    }
+                    if cw_portal_retired(job) != 0 || ((*api).g_get_monotonic_time)() >= deadline {
+                        ((*api).g_cancellable_cancel)((*job).connect_cancel)
+                    }
+                    cw_portal_pump(context)
+                    if connected.done == 0 {
+                        ((*api).g_usleep)(10000)
+                    }
+                }
+                let bus = connected.bus
+                if bus.is_null() {
+                    let message = CString.from("Cannot connect to the Linux desktop session bus")
+                    cw_portal_fail(job, message.as_ptr())
+                } else {
+                    let mut proceed: i32 = 1
+                    if cw_portal_retired(job) != 0 {
+                        proceed = 0
+                    }
+                    if proceed != 0 && (*job).kind == 3 && cw_portal_folder_supported(bus) == 0 {
+                        let message = CString.from(
+                            "Linux folder selection requires FileChooser portal version 3 or newer",
+                        )
+                        cw_portal_fail(job, message.as_ptr())
+                        proceed = 0
+                    }
+                    if proceed != 0 && cw_portal_retired(job) != 0 {
+                        proceed = 0
+                    }
+                    let mut subscription: u32 = 0
+                    let mut have_subscription: i32 = 0
+                    let mut response = CwPortalResponse {
+                        job: job,
+                        path: CPtr.null(),
+                        received: 0,
+                        released: 0,
+                    }
+                    if proceed != 0 {
+                        let mut token: [CChar; 64] = [0; 64]
+                        let token_ptr = (&mut token[0]) as CPtr<CChar>
+                        cw_portal_token(token_ptr, (*job).nonce, ((*api).g_random_int)())
+                        let mut path_buf: [CChar; 256] = [0; 256]
+                        let path_ptr = (&mut path_buf[0]) as CPtr<CChar>
+                        let unique_name = ((*api).g_dbus_connection_get_unique_name)(bus)
+                        if cw_portal_path(path_ptr, 256, unique_name, token_ptr) == 0 {
+                            let message = CString.from("Linux file chooser could not form a request path")
+                            cw_portal_fail(job, message.as_ptr())
+                            proceed = 0
+                        } else {
+                            let options = cw_portal_options(job, token_ptr)
+                            if options.is_null() {
+                                let message = CString.from("Cannot encode Linux file chooser options")
+                                cw_portal_fail(job, message.as_ptr())
+                                proceed = 0
+                            } else {
+                                response.path = path_ptr
+                                let service = CString.from(CW_PORTAL_SERVICE)
+                                let request_face = CString.from(CW_PORTAL_REQUEST)
+                                let response_signal = CString.from("Response")
+                                subscription = ((*api).g_dbus_connection_signal_subscribe)(
+                                    bus,
+                                    service.as_ptr(),
+                                    request_face.as_ptr(),
+                                    response_signal.as_ptr(),
+                                    path_ptr,
+                                    CPtr.null(),
+                                    0 as u32,
+                                    cw_portal_response,
+                                    (&mut response) as CPtr<CVoid>,
+                                    cw_portal_unsubscribed,
+                                )
+                                if subscription == 0 {
+                                    ((*api).g_variant_unref)(options)
+                                    let message = CString.from("Cannot subscribe to Linux file chooser response")
+                                    cw_portal_fail(job, message.as_ptr())
+                                    proceed = 0
+                                } else {
+                                    have_subscription = 1
+                                    if cw_portal_retired(job) != 0 {
+                                        ((*api).g_variant_unref)(options)
+                                        proceed = 0
+                                    } else {
+                                        let title = if (*job).kind == 4 {
+                                            "Open Files"
+                                        } else if (*job).kind == 2 {
+                                            "Save File"
+                                        } else if (*job).kind == 3 {
+                                            "Choose Folder"
+                                        } else {
+                                            "Open File"
+                                        }
+                                        let title_c = CString.from(title)
+                                        let params_format = CString.from("(ss@a{{sv}})")
+                                        let params = ((*api).g_variant_new)(
+                                            params_format.as_ptr(),
+                                            (&mut (*job).parent[0]) as CPtr<CChar>,
+                                            title_c.as_ptr(),
+                                            options,
+                                        )
+                                        let method = CString.from(
+                                            if (*job).kind == 2 { "SaveFile" } else { "OpenFile" },
+                                        )
+                                        let chooser = CString.from(CW_PORTAL_CHOOSER)
+                                        let object = CString.from(CW_PORTAL_OBJECT)
+                                        let service = CString.from(CW_PORTAL_SERVICE)
+                                        let reply = ((*api).g_dbus_connection_call_sync)(
+                                            bus,
+                                            service.as_ptr(),
+                                            object.as_ptr(),
+                                            chooser.as_ptr(),
+                                            method.as_ptr(),
+                                            params,
+                                            (&CVT_O[0]) as CPtr<CwPortalVariantType>,
+                                            0 as u32,
+                                            CW_PORTAL_CALL_TIMEOUT,
+                                            CPtr.null(),
+                                            CPtr.null(),
+                                        )
+                                        if reply.is_null() {
+                                            let message = CString.from(
+                                                "Linux desktop file chooser service is unavailable or did not accept the request",
+                                            )
+                                            cw_portal_fail(job, message.as_ptr())
+                                            if response.received == 0 {
+                                                cw_portal_cancel_request(bus, path_ptr)
+                                            }
+                                        } else {
+                                            let mut actual: CPtr<CChar> = CPtr.null()
+                                            let actual_format = CString.from("(&o)")
+                                            ((*api).g_variant_get)(
+                                                reply,
+                                                actual_format.as_ptr(),
+                                                (&mut actual) as CPtr<CPtr<CChar>>,
+                                            )
+                                            if cw_strcmp(path_ptr, actual) != 0 {
+                                                let message = CString.from(
+                                                    "Linux file chooser returned an unexpected request handle",
+                                                )
+                                                cw_portal_fail(job, message.as_ptr())
+                                                cw_portal_cancel_request(bus, actual)
+                                            } else {
+                                                deadline = ((*api).g_get_monotonic_time)() + CW_PORTAL_REPLY_USEC
+                                                while response.received == 0
+                                                    && cw_portal_retired(job) == 0
+                                                    && ((*api).g_dbus_connection_is_closed)(bus) == 0
+                                                    && ((*api).g_get_monotonic_time)() < deadline {
+                                                    cw_portal_pump(context)
+                                                    if response.received == 0 && cw_portal_retired(job) == 0 {
+                                                        ((*api).g_usleep)(10000)
+                                                    }
+                                                }
+                                                if response.received == 0 {
+                                                    if cw_portal_retired(job) == 0 {
+                                                        let message = CString.from(
+                                                            "Linux file chooser closed or timed out without a response",
+                                                        )
+                                                        cw_portal_fail(job, message.as_ptr())
+                                                    }
+                                                    cw_portal_cancel_request(bus, path_ptr)
+                                                }
+                                            }
+                                            ((*api).g_variant_unref)(reply)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if have_subscription != 0 {
+                        ((*api).g_dbus_connection_signal_unsubscribe)(bus, subscription)
+                        loop {
+                            if response.released != 0 {
+                                break
+                            }
+                            ((*api).g_main_context_iteration)(context, 1)
+                        }
+                    }
+                    let _ = ((*api).g_dbus_connection_close_sync)(bus, CPtr.null(), CPtr.null())
+                    ((*api).g_object_unref)(bus as CPtr<CVoid>)
+                }
+            }
+        }
+        if !context.is_null() {
+            ((*api).g_main_context_pop_thread_default)(context)
+            ((*api).g_main_context_unref)(context)
+        }
+        let state = cw_portal_state()
+        __atomic_sub_u32((&mut (*state).threads) as CPtr<u32>, 1)
+        __atomic_store_u32((&mut (*job).finished) as CPtr<u32>, 1)
+        cw_portal_release(job)
+        CPtr.null()
+    }
+}
+
+priv unsafe fn cw_portal_dialog(
+    portal: CPtr<CwPortal>,
+    window: u64,
+    parent: CPtr<CChar>,
+    request: u32,
+    kind: i32,
+    filters: CPtr<CChar>,
+    filters_bytes: usize,
+    location: CPtr<CChar>,
+): i32 {
+    let location_bytes = cw_portal_length(location, CW_PORTAL_LOCATION_BYTES)
+    let mut valid = !portal.is_null() && window != 0 && kind >= 1 && kind <= 4
+    if valid && cw_portal_parent(parent) == 0 {
+        valid = false
+    }
+    if valid && (location.is_null() || location_bytes > CW_PORTAL_LOCATION_BYTES) {
+        valid = false
+    }
+    if valid && cw_file_utf8(location, location_bytes) == 0 {
+        valid = false
+    }
+    if valid && kind == 3 && filters_bytes != 0 {
+        valid = false
+    }
+    if valid && cw_portal_filters(filters, filters_bytes, CPtr.null()) == 0 {
+        valid = false
+    }
+    if !valid {
+        return cw_fail_str("Invalid Linux file chooser request or filter hints")
+    }
+    let mut pending: usize = 0
+    let mut job_iter = (*portal).jobs
+    while !job_iter.is_null() {
+        if (*job_iter).window == window && (*job_iter).request == request {
+            return cw_fail_str("Duplicate Linux file chooser request")
+        }
+        pending += 1
+        if pending >= CW_PORTAL_PENDING {
+            return cw_fail_str("Too many pending Linux file chooser requests")
+        }
+        job_iter = (*job_iter).next
+    }
+    if cw_portal_load() == 0 {
+        return 0
+    }
+    let api = cw_portal_api()
+    let job = cw_zalloc(1, CwPortalJob.size()) as CPtr<CwPortalJob>
+    if job.is_null() {
+        return cw_fail_str("Cannot allocate Linux file chooser request")
+    }
+    (*job).refs = 1
+    (*job).retired = 0
+    (*job).finished = 0
+    (*job).window = window
+    (*job).request = request
+    (*job).kind = kind
+    (*job).nonce = cw_portal_ticket()
+    let parent_len = cw_portal_length(parent, 255)
+    cw_memcpy(
+        (&mut (*job).parent[0]) as CPtr<u8>,
+        parent as CPtr<u8>,
+        parent_len,
+    )
+    *((&mut (*job).parent[0]) as CPtr<u8> + parent_len) = 0
+    (*job).filters_bytes = filters_bytes
+    if filters_bytes != 0 {
+        (*job).filters = cw_portal_copy(filters, filters_bytes)
+    }
+    if *(location as CPtr<u8>) == 47 {
+        (*job).location = cw_portal_copy(location, location_bytes)
+    }
+    let env_name = CString.from("DBUS_SESSION_BUS_ADDRESS")
+    let address = cw_getenv(env_name.as_ptr())
+    let address_bytes = cw_portal_length(address, 4096)
+    if address_bytes != 0 && address_bytes <= 4096 {
+        (*job).address = cw_portal_copy(address, address_bytes)
+    }
+    let mut copy_failed = (*job).nonce == 0
+    if filters_bytes != 0 && (*job).filters.is_null() {
+        copy_failed = true
+    }
+    if *(location as CPtr<u8>) == 47 && (*job).location.is_null() {
+        copy_failed = true
+    }
+    if address_bytes > 4096 || (address_bytes != 0 && (*job).address.is_null()) {
+        copy_failed = true
+    }
+    if copy_failed {
+        cw_portal_release(job)
+        return cw_fail_str("Cannot copy bounded Linux file chooser configuration")
+    }
+    let state = cw_portal_state()
+    let old_threads = __atomic_add_u32((&mut (*state).threads) as CPtr<u32>, 1)
+    if old_threads >= CW_PORTAL_THREADS {
+        __atomic_sub_u32((&mut (*state).threads) as CPtr<u32>, 1)
+        cw_portal_release(job)
+        return cw_fail_str("Too many active Linux file chooser jobs")
+    }
+    (*job).connect_cancel = ((*api).g_cancellable_new)()
+    __atomic_add_u32((&mut (*job).refs) as CPtr<u32>, 1)
+    let worker = ((*api).g_thread_try_new)(
+        (&CSTR_PICKER_THREAD[0]) as CPtr<CChar>,
+        cw_portal_worker,
+        job as CPtr<CVoid>,
+        CPtr.null(),
+    )
+    if worker.is_null() {
+        __atomic_sub_u32((&mut (*state).threads) as CPtr<u32>, 1)
+        cw_portal_release(job)
+        cw_portal_release(job)
+        return cw_fail_str("Cannot start Linux file chooser worker")
+    }
+    ((*api).g_thread_unref)(worker)
+    (*job).next = (*portal).jobs
+    (*portal).jobs = job
+    1
+}
+
+priv unsafe fn cw_portal_retire(portal: CPtr<CwPortal>, window: u64) {
+    let api = cw_portal_api()
+    let mut prev: CPtr<CwPortalJob> = CPtr.null()
+    let mut job = (*portal).jobs
+    while !job.is_null() {
+        let next = (*job).next
+        if window == 0 || window == (*job).window {
+            if prev.is_null() {
+                (*portal).jobs = next
+            } else {
+                (*prev).next = next
+            }
+            __atomic_store_u32((&mut (*job).retired) as CPtr<u32>, 1)
+            if !(*job).connect_cancel.is_null() && !api.is_null() {
+                ((*api).g_cancellable_cancel)((*job).connect_cancel)
+            }
+            cw_portal_release(job)
+        } else {
+            prev = job
+        }
+        job = next
+    }
+}
+
+priv unsafe fn cw_portal_close(portal: CPtr<CwPortal>) {
+    cw_portal_retire(portal, 0)
+}
+
+priv unsafe fn cw_portal_poll(portal: CPtr<CwPortal>, out: CPtr<CwEvent>): i32 {
+    let mut prev: CPtr<CwPortalJob> = CPtr.null()
+    let mut job = (*portal).jobs
+    while !job.is_null() {
+        let finished = __atomic_load_u32((&mut (*job).finished) as CPtr<u32>) != 0
+        if !finished {
+            prev = job
+            job = (*job).next
+            continue
+        }
+        let status = (*job).status
+        let mut text: CPtr<CChar> = if status == 1 { (*job).result } else { (&mut (*job).error_text[0]) as CPtr<CChar> }
+        let mut bytes: usize = if status == 1 { (*job).bytes } else { cw_strlen(text) }
+        let selection: CPtr<CwUriBatch> = if status == 1 { (*job).selection } else { CPtr.null() }
+        if !selection.is_null() {
+            text = text + (*selection).start[(*job).path_index]
+            bytes = (*selection).length[(*job).path_index]
+        }
+        let remaining = bytes - (*job).sent
+        let mut length = remaining
+        let text_bytes = text as CPtr<u8>
+        if length >= 1024 {
+            length = 1023
+            while length > 0 && (*(text_bytes + (*job).sent + length) & 0xc0) == 0x80 {
+                length -= 1
+            }
+        }
+        let more = length < remaining
+        let more_paths = !more && !selection.is_null() && (*job).path_index + 1 < (*selection).count
+        cw_memset(out as CPtr<u8>, 0, CwEvent.size())
+        (*out).window = (*job).window
+        (*out).kind = CW_DIALOG
+        (*out).a = status
+        (*out).b = if more { 1 } else { 0 }
+        (*out).modifiers = if more_paths { 1 } else { 0 }
+        (*out).code = (*job).request
+        (*out).length = length
+        if length > 0 {
+            cw_memcpy(
+                (&mut (*out).text[0]) as CPtr<u8>,
+                text_bytes + (*job).sent,
+                length,
+            )
+        }
+        if more {
+            (*job).sent += length
+        } else if more_paths {
+            (*job).path_index += 1
+            (*job).sent = 0
+        } else {
+            let next = (*job).next
+            if prev.is_null() {
+                (*portal).jobs = next
+            } else {
+                (*prev).next = next
+            }
+            cw_portal_release(job)
+        }
+        return 1
+    }
+    0
+}
+
+priv unsafe fn cw_null_destroy(): CwPortalDestroy {
+    let null_void: CPtr<CVoid> = CPtr.null()
+    null_void as CwPortalDestroy
+}
+
+priv unsafe fn cw_null_ready(): CwPortalReady {
+    let null_void: CPtr<CVoid> = CPtr.null()
+    null_void as CwPortalReady
+}
+
+priv unsafe fn cw_desktop_load(): i32 {
+    let state = cw_portal_state()
+    if state.is_null() {
+        return cw_fail_str("Linux desktop services require the system GIO runtime")
+    }
+    if (*state).desktop_loaded != 0 {
+        return 1
+    }
+    if cw_portal_load() == 0 {
+        return 0
+    }
+    let lib_name = CString.from("libgio-2.0.so.0")
+    let library = cw_dlopen(lib_name.as_ptr() as CPtr<u8>, 2)
+    if library.is_null() {
+        return cw_fail_str("Linux desktop services require the system GIO runtime")
+    }
+    let api = (&mut (*state).desktop_gio) as CPtr<CwDesktopGio>
+    let mut sym = cw_portal_symbol(library, "g_dbus_node_info_new_for_xml")
+    if sym.is_null() {
+        return cw_desktop_symbol_missing("g_dbus_node_info_new_for_xml")
+    }
+    (*api).g_dbus_node_info_new_for_xml = sym as c fn(CPtr<CChar>, CPtr<CPtr<CwPortalError>>): CPtr<CwDesktopNode>
+    sym = cw_portal_symbol(library, "g_dbus_node_info_lookup_interface")
+    if sym.is_null() {
+        return cw_desktop_symbol_missing("g_dbus_node_info_lookup_interface")
+    }
+    (*api).g_dbus_node_info_lookup_interface = sym as c fn(CPtr<CwDesktopNode>, CPtr<CChar>): CPtr<CwDesktopFace>
+    sym = cw_portal_symbol(library, "g_dbus_node_info_unref")
+    if sym.is_null() {
+        return cw_desktop_symbol_missing("g_dbus_node_info_unref")
+    }
+    (*api).g_dbus_node_info_unref = sym as c fn(CPtr<CwDesktopNode>)
+    sym = cw_portal_symbol(library, "g_dbus_connection_register_object")
+    if sym.is_null() {
+        return cw_desktop_symbol_missing("g_dbus_connection_register_object")
+    }
+    (*api).g_dbus_connection_register_object = sym as c fn(
+        CPtr<CwPortalBus>,
+        CPtr<CChar>,
+        CPtr<CwDesktopFace>,
+        CPtr<CwDesktopTable>,
+        CPtr<CVoid>,
+        CwPortalDestroy,
+        CPtr<CPtr<CwPortalError>>,
+    ): u32
+    sym = cw_portal_symbol(library, "g_dbus_connection_unregister_object")
+    if sym.is_null() {
+        return cw_desktop_symbol_missing("g_dbus_connection_unregister_object")
+    }
+    (*api).g_dbus_connection_unregister_object = sym as c fn(CPtr<CwPortalBus>, u32): i32
+    sym = cw_portal_symbol(library, "g_dbus_connection_emit_signal")
+    if sym.is_null() {
+        return cw_desktop_symbol_missing("g_dbus_connection_emit_signal")
+    }
+    (*api).g_dbus_connection_emit_signal = sym as c fn(
+        CPtr<CwPortalBus>,
+        CPtr<CChar>,
+        CPtr<CChar>,
+        CPtr<CChar>,
+        CPtr<CChar>,
+        CPtr<CwPortalVariant>,
+        CPtr<CPtr<CwPortalError>>,
+    ): i32
+    sym = cw_portal_symbol(library, "g_dbus_connection_call")
+    if sym.is_null() {
+        return cw_desktop_symbol_missing("g_dbus_connection_call")
+    }
+    (*api).g_dbus_connection_call = sym as c fn(
+        CPtr<CwPortalBus>,
+        CPtr<CChar>,
+        CPtr<CChar>,
+        CPtr<CChar>,
+        CPtr<CChar>,
+        CPtr<CwPortalVariant>,
+        CPtr<CwPortalVariantType>,
+        u32,
+        i32,
+        CPtr<CwPortalCancel>,
+        CwPortalReady,
+        CPtr<CVoid>,
+    )
+    sym = cw_portal_symbol(library, "g_dbus_connection_call_finish")
+    if sym.is_null() {
+        return cw_desktop_symbol_missing("g_dbus_connection_call_finish")
+    }
+    (*api).g_dbus_connection_call_finish = sym as c fn(
+        CPtr<CwPortalBus>,
+        CPtr<CwPortalAsync>,
+        CPtr<CPtr<CwPortalError>>,
+    ): CPtr<CwPortalVariant>
+    sym = cw_portal_symbol(library, "g_dbus_method_invocation_return_value")
+    if sym.is_null() {
+        return cw_desktop_symbol_missing("g_dbus_method_invocation_return_value")
+    }
+    (*api).g_dbus_method_invocation_return_value = sym as c fn(CPtr<CwDesktopCall>, CPtr<CwPortalVariant>)
+    sym = cw_portal_symbol(library, "g_dbus_method_invocation_return_dbus_error")
+    if sym.is_null() {
+        return cw_desktop_symbol_missing("g_dbus_method_invocation_return_dbus_error")
+    }
+    (*api).g_dbus_method_invocation_return_dbus_error = sym as c fn(CPtr<CwDesktopCall>, CPtr<CChar>, CPtr<CChar>)
+    sym = cw_portal_symbol(library, "g_variant_get_int32")
+    if sym.is_null() {
+        return cw_desktop_symbol_missing("g_variant_get_int32")
+    }
+    (*api).g_variant_get_int32 = sym as c fn(CPtr<CwPortalVariant>): i32
+    sym = cw_portal_symbol(library, "g_variant_get_boolean")
+    if sym.is_null() {
+        return cw_desktop_symbol_missing("g_variant_get_boolean")
+    }
+    (*api).g_variant_get_boolean = sym as c fn(CPtr<CwPortalVariant>): i32
+    sym = cw_portal_symbol(library, "g_variant_new_fixed_array")
+    if sym.is_null() {
+        return cw_desktop_symbol_missing("g_variant_new_fixed_array")
+    }
+    (*api).g_variant_new_fixed_array = sym as c fn(CPtr<CwPortalVariantType>, CPtr<CVoid>, usize, usize): CPtr<
+        CwPortalVariant,
+    >
+    (*state).desktop_loaded = 1
+    (*state).item_table.method = cw_tray_item_method
+    (*state).item_table.get = cw_tray_item_get
+    (*state).menu_table.method = cw_tray_menu_method
+    (*state).menu_table.get = cw_tray_menu_get
+    1
+}
+
+priv unsafe fn cw_desktop_context(desktop: CPtr<CwDesktop>): i32 {
+    if cw_desktop_load() == 0 {
+        return 0
+    }
+    if (*desktop).context.is_null() {
+        let api = cw_portal_api()
+        (*desktop).context = ((*api).g_main_context_new)()
+    }
+    1
+}
+
+priv unsafe fn cw_desktop_pump(desktop: CPtr<CwDesktop>) {
+    let api = cw_portal_api()
+    ((*api).g_main_context_push_thread_default)((*desktop).context)
+    cw_portal_pump((*desktop).context)
+    ((*api).g_main_context_pop_thread_default)((*desktop).context)
+}
+
+priv unsafe fn cw_desktop_address(): CPtr<CChar> {
+    let name = CString.from("DBUS_SESSION_BUS_ADDRESS")
+    let address = cw_getenv(name.as_ptr())
+    let length = cw_portal_length(address, 4096)
+    if length != 0 && length <= 4096 {
+        address
+    } else {
+        CPtr.null()
+    }
+}
+
+priv unsafe fn cw_settings_value(desktop: CPtr<CwDesktop>, value: CPtr<CwPortalVariant>) {
+    let api = cw_portal_api()
+    let kind = ((*api).g_variant_get_type_string)(value)
+    if cw_cstr_equals(kind, "v") {
+        let inner = ((*api).g_variant_get_child_value)(value, 0)
+        cw_settings_value(desktop, inner)
+        ((*api).g_variant_unref)(inner)
+    } else if cw_cstr_equals(kind, "u") {
+        let dark = if ((*api).g_variant_get_uint32)(value) == 1 { 1 } else { 0 }
+        (*desktop).dark = dark
+        (*desktop).known = 1
+    }
+}
+
+priv c fn cw_settings_changed(
+    bus: CPtr<CwPortalBus>,
+    sender: CPtr<CChar>,
+    path: CPtr<CChar>,
+    face: CPtr<CChar>,
+    signal_name: CPtr<CChar>,
+    params: CPtr<CwPortalVariant>,
+    data: CPtr<CVoid>,
+) {
+    unsafe {
+        let _ = bus
+        let _ = sender
+        let _ = path
+        let _ = face
+        let _ = signal_name
+        let api = cw_portal_api()
+        let kind = ((*api).g_variant_get_type_string)(params)
+        if !cw_cstr_equals(kind, "(ssv)") {
+            return
+        }
+        let space = ((*api).g_variant_get_child_value)(params, 0)
+        let key = ((*api).g_variant_get_child_value)(params, 1)
+        let value = ((*api).g_variant_get_child_value)(params, 2)
+        let space_text = ((*api).g_variant_get_string)(space, CPtr.null())
+        let key_text = ((*api).g_variant_get_string)(key, CPtr.null())
+        if cw_cstr_equals(space_text, "org.freedesktop.appearance") && cw_cstr_equals(key_text, "color-scheme") {
+            cw_settings_value(data as CPtr<CwDesktop>, value)
+        }
+        ((*api).g_variant_unref)(value)
+        ((*api).g_variant_unref)(key)
+        ((*api).g_variant_unref)(space)
+    }
+}
+
+priv c fn cw_settings_read(source: CPtr<CwPortalObject>, result: CPtr<CwPortalAsync>, data: CPtr<CVoid>) {
+    unsafe {
+        let desktop = data as CPtr<CwDesktop>
+        (*desktop).outstanding -= 1
+        let more = cw_desktop_api()
+        let reply = ((*more).g_dbus_connection_call_finish)(source as CPtr<CwPortalBus>, result, CPtr.null())
+        if reply.is_null() {
+            return
+        }
+        let api = cw_portal_api()
+        let value = ((*api).g_variant_get_child_value)(reply, 0)
+        if (*desktop).known == 0 {
+            cw_settings_value(desktop, value)
+        }
+        ((*api).g_variant_unref)(value)
+        ((*api).g_variant_unref)(reply)
+    }
+}
+
+priv c fn cw_settings_connected(source: CPtr<CwPortalObject>, result: CPtr<CwPortalAsync>, data: CPtr<CVoid>) {
+    unsafe {
+        let _ = source
+        let desktop = data as CPtr<CwDesktop>
+        let api = cw_portal_api()
+        let more = cw_desktop_api()
+        (*desktop).outstanding -= 1
+        (*desktop).settings = ((*api).g_dbus_connection_new_for_address_finish)(result, CPtr.null())
+        if (*desktop).settings.is_null() {
+            return
+        }
+        let service = CString.from(CW_PORTAL_SERVICE)
+        let object = CString.from(CW_PORTAL_OBJECT)
+        let settings_face = CString.from(CW_SETTINGS_FACE)
+        let changed = CString.from("SettingChanged")
+        let appearance = CString.from("org.freedesktop.appearance")
+        (*desktop).subscription = ((*api).g_dbus_connection_signal_subscribe)(
+            (*desktop).settings,
+            service.as_ptr(),
+            settings_face.as_ptr(),
+            changed.as_ptr(),
+            object.as_ptr(),
+            appearance.as_ptr(),
+            0 as u32,
+            cw_settings_changed,
+            desktop as CPtr<CVoid>,
+            cw_null_destroy(),
+        )
+        (*desktop).outstanding += 1
+        let read_method = CString.from("Read")
+        let color_scheme = CString.from("color-scheme")
+        let params_format = CString.from("(ss)")
+        let params = ((*api).g_variant_new)(params_format.as_ptr(), appearance.as_ptr(), color_scheme.as_ptr())
+        ((*more).g_dbus_connection_call)(
+            (*desktop).settings,
+            service.as_ptr(),
+            object.as_ptr(),
+            settings_face.as_ptr(),
+            read_method.as_ptr(),
+            params,
+            (&CVT_V[0]) as CPtr<CwPortalVariantType>,
+            0 as u32,
+            CW_PORTAL_CALL_TIMEOUT,
+            (*desktop).cancel,
+            cw_settings_read,
+            desktop as CPtr<CVoid>,
+        )
+    }
+}
+
+priv unsafe fn cw_desktop_watch(desktop: CPtr<CwDesktop>) {
+    let address = cw_desktop_address()
+    let gtk_name = CString.from("GTK_THEME")
+    let pinned = cw_getenv(gtk_name.as_ptr())
+    if !(*desktop).cancel.is_null()
+        || address.is_null()
+        || (!pinned.is_null() && *(pinned as CPtr<u8>) != 0)
+        || cw_desktop_context(desktop) == 0 {
+        return
+    }
+    let api = cw_portal_api()
+    (*desktop).cancel = ((*api).g_cancellable_new)()
+    ((*api).g_main_context_push_thread_default)((*desktop).context)
+    (*desktop).outstanding += 1
+    ((*api).g_dbus_connection_new_for_address)(
+        address,
+        CW_PORTAL_CONNECTION_FLAGS,
+        CPtr.null(),
+        (*desktop).cancel,
+        cw_settings_connected,
+        desktop as CPtr<CVoid>,
+    )
+    ((*api).g_main_context_pop_thread_default)((*desktop).context)
+}
+
+priv unsafe fn cw_desktop_dark(desktop: CPtr<CwDesktop>, fallback: i32): i32 {
+    if (*desktop).known != 0 {
+        (*desktop).dark
+    } else {
+        fallback
+    }
+}
+
+priv unsafe fn cw_desktop_theme(desktop: CPtr<CwDesktop>, shown: CPtr<i32>, window: u64, out: CPtr<CwEvent>): i32 {
+    if (*desktop).known == 0 || *shown == (*desktop).dark {
+        return 0
+    }
+    *shown = (*desktop).dark
+    cw_memset(out as CPtr<u8>, 0, CwEvent.size())
+    (*out).window = window
+    (*out).kind = CW_THEME
+    (*out).a = (*desktop).dark
+    1
+}
+
+const CW_TRAY_XML: str = "<node><interface name='org.kde.StatusNotifierItem'><property name='Category' type='s' access='read'/><property name='Id' type='s' access='read'/><property name='Title' type='s' access='read'/><property name='Status' type='s' access='read'/><property name='WindowId' type='i' access='read'/><property name='IconName' type='s' access='read'/><property name='IconPixmap' type='a(iiay)' access='read'/><property name='ToolTip' type='(sa(iiay)ss)' access='read'/><property name='ItemIsMenu' type='b' access='read'/><property name='Menu' type='o' access='read'/><method name='ContextMenu'><arg type='i' direction='in'/><arg type='i' direction='in'/></method><method name='Activate'><arg type='i' direction='in'/><arg type='i' direction='in'/></method><method name='SecondaryActivate'><arg type='i' direction='in'/><arg type='i' direction='in'/></method><method name='Scroll'><arg type='i' direction='in'/><arg type='s' direction='in'/></method><signal name='NewTitle'/><signal name='NewIcon'/><signal name='NewToolTip'/><signal name='NewStatus'><arg type='s'/></signal></interface><interface name='com.canonical.dbusmenu'><property name='Version' type='u' access='read'/><property name='TextDirection' type='s' access='read'/><property name='Status' type='s' access='read'/><property name='IconThemePath' type='as' access='read'/><method name='GetLayout'><arg type='i' direction='in'/><arg type='i' direction='in'/><arg type='as' direction='in'/><arg type='u' direction='out'/><arg type='(ia{{sv}}av)' direction='out'/></method><method name='GetGroupProperties'><arg type='ai' direction='in'/><arg type='as' direction='in'/><arg type='a(ia{{sv}})' direction='out'/></method><method name='GetProperty'><arg type='i' direction='in'/><arg type='s' direction='in'/><arg type='v' direction='out'/></method><method name='Event'><arg type='i' direction='in'/><arg type='s' direction='in'/><arg type='v' direction='in'/><arg type='u' direction='in'/></method><method name='EventGroup'><arg type='a(isvu)' direction='in'/><arg type='ai' direction='out'/></method><method name='AboutToShow'><arg type='i' direction='in'/><arg type='b' direction='out'/></method><method name='AboutToShowGroup'><arg type='ai' direction='in'/><arg type='ai' direction='out'/><arg type='ai' direction='out'/></method><signal name='ItemsPropertiesUpdated'><arg type='a(ia{{sv}})'/><arg type='a(ias)'/></signal><signal name='LayoutUpdated'><arg type='u'/><arg type='i'/></signal><signal name='ItemActivationRequested'><arg type='i'/><arg type='u'/></signal></interface></node>"
+
+priv unsafe fn cw_tray_built(builder: CPtr<CwPortalBuilder>): CPtr<CwPortalVariant> {
+    let api = cw_portal_api()
+    let value = ((*api).g_variant_builder_end)(builder)
+    ((*api).g_variant_builder_unref)(builder)
+    value
+}
+
+priv unsafe fn cw_tray_pixmaps(model: CPtr<CwTray>): CPtr<CwPortalVariant> {
+    let api = cw_portal_api()
+    let more = cw_desktop_api()
+    let sizes: [i32; 4] = [22, 32, 48, 64]
+    let list = ((*api).g_variant_builder_new)((&CVT_A_IIAY[0]) as CPtr<CwPortalVariantType>)
+    let pixels = cw_alloc(64 * 64 * 4)
+    let mut i: usize = 0
+    while !pixels.is_null() && i < 4 {
+        let side = sizes[i]
+        let length = (side as usize) * (side as usize) * 4
+        cw_tray_square(model, side, pixels)
+        let mut at: usize = 0
+        while at < length {
+            let alpha = *(pixels + at + 3)
+            cw_memmove(pixels + at + 1, pixels + at, 3)
+            *(pixels + at) = alpha
+            at += 4
+        }
+        let fixed = ((*more).g_variant_new_fixed_array)(
+            (&CVT_Y[0]) as CPtr<CwPortalVariantType>,
+            pixels as CPtr<CVoid>,
+            length,
+            1,
+        )
+        let add_format = CString.from("(ii@ay)")
+        ((*api).g_variant_builder_add)(list, add_format.as_ptr(), side, side, fixed)
+        i += 1
+    }
+    cw_free_ptr(pixels)
+    cw_tray_built(list)
+}
+
+priv c fn cw_tray_item_get(
+    bus: CPtr<CwPortalBus>,
+    sender: CPtr<CChar>,
+    path: CPtr<CChar>,
+    face: CPtr<CChar>,
+    name: CPtr<CChar>,
+    error_out: CPtr<CPtr<CwPortalError>>,
+    data: CPtr<CVoid>,
+): CPtr<CwPortalVariant> {
+    unsafe {
+        let _ = bus
+        let _ = sender
+        let _ = path
+        let _ = face
+        let _ = error_out
+        let tray = data as CPtr<CwLinuxTray>
+        let api = cw_portal_api()
+        if cw_cstr_equals(name, "Category") {
+            let text = CString.from("ApplicationStatus")
+            return ((*api).g_variant_new_string)(text.as_ptr())
+        }
+        if cw_cstr_equals(name, "Status") {
+            let text = CString.from("Active")
+            return ((*api).g_variant_new_string)(text.as_ptr())
+        }
+        if cw_cstr_equals(name, "Title") {
+            return ((*api).g_variant_new_string)((*(*tray).model).tooltip)
+        }
+        if cw_cstr_equals(name, "WindowId") {
+            let fmt = CString.from("i")
+            return ((*api).g_variant_new)(fmt.as_ptr(), 0)
+        }
+        if cw_cstr_equals(name, "IconPixmap") {
+            return cw_tray_pixmaps((*tray).model)
+        }
+        if cw_cstr_equals(name, "ItemIsMenu") {
+            return ((*api).g_variant_new_boolean)(1)
+        }
+        if cw_cstr_equals(name, "Menu") {
+            let fmt = CString.from("o")
+            let menu_path = CString.from(CW_TRAY_MENU_PATH)
+            return ((*api).g_variant_new)(fmt.as_ptr(), menu_path.as_ptr())
+        }
+        if cw_cstr_equals(name, "ToolTip") {
+            let fmt = CString.from("(s@a(iiay)ss)")
+            let empty = CString.from("")
+            let list = ((*api).g_variant_builder_new)((&CVT_A_IIAY[0]) as CPtr<CwPortalVariantType>)
+            let built = cw_tray_built(list)
+            return ((*api).g_variant_new)(
+                fmt.as_ptr(),
+                empty.as_ptr(),
+                built,
+                (*(*tray).model).tooltip,
+                empty.as_ptr(),
+            )
+        }
+        if cw_cstr_equals(name, "Id") {
+            let mut id: [CChar; 48] = [0; 48]
+            let ip = (&mut id[0]) as CPtr<u8>
+            let mut pos: usize = 0
+            pos = cw_write_literal(ip, pos, "carrot-")
+            pos += cw_decimal_i64_write((ip + pos) as CPtr<CChar>, cw_getpid() as i64)
+            *(ip + pos) = 45
+            pos += 1
+            pos += cw_decimal_write((ip + pos) as CPtr<CChar>, (*tray).window)
+            *(ip + pos) = 0
+            return ((*api).g_variant_new_string)((&mut id[0]) as CPtr<CChar>)
+        }
+        let empty = CString.from("")
+        ((*api).g_variant_new_string)(empty.as_ptr())
+    }
+}
+
+priv c fn cw_tray_item_method(
+    bus: CPtr<CwPortalBus>,
+    sender: CPtr<CChar>,
+    path: CPtr<CChar>,
+    face: CPtr<CChar>,
+    method: CPtr<CChar>,
+    params: CPtr<CwPortalVariant>,
+    call: CPtr<CwDesktopCall>,
+    data: CPtr<CVoid>,
+) {
+    unsafe {
+        let _ = bus
+        let _ = sender
+        let _ = path
+        let _ = face
+        let _ = method
+        let _ = params
+        let _ = data
+        let more = cw_desktop_api()
+        let none: CPtr<CwPortalVariant> = CPtr.null()
+        ((*more).g_dbus_method_invocation_return_value)(call, none)
+    }
+}
+
+priv c fn cw_tray_menu_get(
+    bus: CPtr<CwPortalBus>,
+    sender: CPtr<CChar>,
+    path: CPtr<CChar>,
+    face: CPtr<CChar>,
+    name: CPtr<CChar>,
+    error_out: CPtr<CPtr<CwPortalError>>,
+    data: CPtr<CVoid>,
+): CPtr<CwPortalVariant> {
+    unsafe {
+        let _ = bus
+        let _ = sender
+        let _ = path
+        let _ = face
+        let _ = error_out
+        let _ = data
+        let api = cw_portal_api()
+        if cw_cstr_equals(name, "Version") {
+            let fmt = CString.from("u")
+            return ((*api).g_variant_new)(fmt.as_ptr(), 3 as u32)
+        }
+        if cw_cstr_equals(name, "TextDirection") {
+            let text = CString.from("ltr")
+            return ((*api).g_variant_new_string)(text.as_ptr())
+        }
+        if cw_cstr_equals(name, "IconThemePath") {
+            let list = ((*api).g_variant_builder_new)((&CVT_AS[0]) as CPtr<CwPortalVariantType>)
+            return cw_tray_built(list)
+        }
+        let text = CString.from("normal")
+        ((*api).g_variant_new_string)(text.as_ptr())
+    }
+}
+
+priv unsafe fn cw_tray_serial(model: CPtr<CwTray>, id: i32): CPtr<CwTrayItem> {
+    if id > 0 {
+        let base = (&mut (*model).items[0]) as CPtr<CwTrayItem>
+        let mut i: usize = 0
+        while i < (*model).count {
+            let item = base + i
+            if (*item).serial == id as u32 {
+                return item
+            }
+            i += 1
+        }
+    }
+    CPtr.null()
+}
+
+priv unsafe fn cw_tray_properties(item: CPtr<CwTrayItem>): CPtr<CwPortalVariant> {
+    let api = cw_portal_api()
+    let map = ((*api).g_variant_builder_new)((&CVT_A_SV[0]) as CPtr<CwPortalVariantType>)
+    let sv = CString.from("{{sv}}")
+    if item.is_null() {
+        let key = CString.from("children-display")
+        let value = CString.from("submenu")
+        ((*api).g_variant_builder_add)(
+            map,
+            sv.as_ptr(),
+            key.as_ptr(),
+            ((*api).g_variant_new_string)(value.as_ptr()),
+        )
+    } else {
+        let mut label: [CChar; 2 * CW_TRAY_LABEL_BYTES + 1] = [0; 2 * CW_TRAY_LABEL_BYTES + 1]
+        let lb = (&mut label[0]) as CPtr<u8>
+        let src = (*item).label as CPtr<u8>
+        let mut from: usize = 0
+        let mut to: usize = 0
+        while *(src + from) != 0 {
+            let c = *(src + from)
+            if c == 95 {
+                *(lb + to) = 95
+                to += 1
+            }
+            *(lb + to) = c
+            to += 1
+            from += 1
+        }
+        *(lb + to) = 0
+        let label_key = CString.from("label")
+        ((*api).g_variant_builder_add)(
+            map,
+            sv.as_ptr(),
+            label_key.as_ptr(),
+            ((*api).g_variant_new_string)((&mut label[0]) as CPtr<CChar>),
+        )
+        let enabled_key = CString.from("enabled")
+        let enabled = if (*item).enabled != 0 { 1 } else { 0 }
+        ((*api).g_variant_builder_add)(
+            map,
+            sv.as_ptr(),
+            enabled_key.as_ptr(),
+            ((*api).g_variant_new_boolean)(enabled),
+        )
+        if (*item).checked >= 0 {
+            let toggle_key = CString.from("toggle-type")
+            let checkmark = CString.from("checkmark")
+            ((*api).g_variant_builder_add)(
+                map,
+                sv.as_ptr(),
+                toggle_key.as_ptr(),
+                ((*api).g_variant_new_string)(checkmark.as_ptr()),
+            )
+            let state_key = CString.from("toggle-state")
+            let state_format = CString.from("i")
+            ((*api).g_variant_builder_add)(
+                map,
+                sv.as_ptr(),
+                state_key.as_ptr(),
+                ((*api).g_variant_new)(state_format.as_ptr(), (*item).checked),
+            )
+        }
+    }
+    cw_tray_built(map)
+}
+
+priv unsafe fn cw_tray_layout(tray: CPtr<CwLinuxTray>, id: i32, depth: i32): CPtr<CwPortalVariant> {
+    let api = cw_portal_api()
+    let children = ((*api).g_variant_builder_new)((&CVT_AV[0]) as CPtr<CwPortalVariantType>)
+    if id == 0 && depth != 0 {
+        let model = (*tray).model
+        let base = (&mut (*model).items[0]) as CPtr<CwTrayItem>
+        let mut i: usize = 0
+        while i < (*model).count {
+            let item = base + i
+            let tuple_format = CString.from("(i@a{{sv}}@av)")
+            let empty = cw_tray_built(
+                ((*api).g_variant_builder_new)((&CVT_AV[0]) as CPtr<CwPortalVariantType>),
+            )
+            let properties = cw_tray_properties(item)
+            let tuple = ((*api).g_variant_new)(
+                tuple_format.as_ptr(),
+                (*item).serial as i32,
+                properties,
+                empty,
+            )
+            let v_format = CString.from("v")
+            ((*api).g_variant_builder_add)(children, v_format.as_ptr(), tuple)
+            i += 1
+        }
+    }
+    let layout_format = CString.from("(i@a{{sv}}@av)")
+    let item = if id != 0 { cw_tray_serial((*tray).model, id) } else { CPtr.null() }
+    let properties = cw_tray_properties(item)
+    let built_children = cw_tray_built(children)
+    ((*api).g_variant_new)(layout_format.as_ptr(), id, properties, built_children)
+}
+
+priv unsafe fn cw_tray_press(tray: CPtr<CwLinuxTray>, id: i32, event_name: CPtr<CChar>): i32 {
+    let item = cw_tray_serial((*tray).model, id)
+    if item.is_null() {
+        return if id == 0 { 1 } else { 0 }
+    }
+    let desktop = (*tray).desktop
+    if cw_cstr_equals(event_name, "clicked") && (*item).enabled != 0 && (*desktop).pressed_count < CW_TRAY_PRESSED {
+        let at = ((*desktop).pressed_at + (*desktop).pressed_count) % CW_TRAY_PRESSED
+        (*desktop).pressed_count += 1
+        (*desktop).pressed[at].window = (*tray).window
+        (*desktop).pressed[at].command = (*item).command
+    }
+    1
+}
+
+priv unsafe fn cw_tray_number(tuple: CPtr<CwPortalVariant>, index: usize): i32 {
+    let api = cw_portal_api()
+    let more = cw_desktop_api()
+    let value = ((*api).g_variant_get_child_value)(tuple, index)
+    let number = ((*more).g_variant_get_int32)(value)
+    ((*api).g_variant_unref)(value)
+    number
+}
+
+priv unsafe fn cw_tray_event(tray: CPtr<CwLinuxTray>, tuple: CPtr<CwPortalVariant>): i32 {
+    let api = cw_portal_api()
+    let name = ((*api).g_variant_get_child_value)(tuple, 1)
+    let known = cw_tray_press(tray, cw_tray_number(tuple, 0), ((*api).g_variant_get_string)(name, CPtr.null()))
+    ((*api).g_variant_unref)(name)
+    known
+}
+
+priv c fn cw_tray_menu_method(
+    bus: CPtr<CwPortalBus>,
+    sender: CPtr<CChar>,
+    path: CPtr<CChar>,
+    face: CPtr<CChar>,
+    method: CPtr<CChar>,
+    params: CPtr<CwPortalVariant>,
+    call: CPtr<CwDesktopCall>,
+    data: CPtr<CVoid>,
+) {
+    unsafe {
+        let _ = bus
+        let _ = sender
+        let _ = path
+        let _ = face
+        let tray = data as CPtr<CwLinuxTray>
+        let api = cw_portal_api()
+        let more = cw_desktop_api()
+        let mut handled = false
+        if cw_cstr_equals(method, "GetLayout") {
+            let id = cw_tray_number(params, 0)
+            if id == 0 || !cw_tray_serial((*tray).model, id).is_null() {
+                let layout = cw_tray_layout(tray, id, cw_tray_number(params, 1))
+                let fmt = CString.from("(u@(ia{{sv}}av))")
+                let reply = ((*api).g_variant_new)(fmt.as_ptr(), (*tray).revision, layout)
+                ((*more).g_dbus_method_invocation_return_value)(call, reply)
+                handled = true
+            }
+        } else if cw_cstr_equals(method, "GetGroupProperties") {
+            let ids = ((*api).g_variant_get_child_value)(params, 0)
+            let list = ((*api).g_variant_builder_new)((&CVT_A_IA_SV[0]) as CPtr<CwPortalVariantType>)
+            let count = ((*api).g_variant_n_children)(ids)
+            let limit = if count != 0 { count } else { (*(*tray).model).count }
+            let add_fmt = CString.from("(i@a{{sv}})")
+            let model = (*tray).model
+            let base = (&mut (*model).items[0]) as CPtr<CwTrayItem>
+            let mut i: usize = 0
+            while i < limit && i < CW_TRAY_ITEM_LIMIT + 1 {
+                let id = if count != 0 {
+                    cw_tray_number(ids, i)
+                } else {
+                    (*((base + i) as CPtr<CwTrayItem>)).serial as i32
+                }
+                let item = cw_tray_serial(model, id)
+                if !item.is_null() || id == 0 {
+                    let properties = cw_tray_properties(item)
+                    ((*api).g_variant_builder_add)(list, add_fmt.as_ptr(), id, properties)
+                }
+                i += 1
+            }
+            ((*api).g_variant_unref)(ids)
+            let reply_fmt = CString.from("(@a(ia{{sv}}))")
+            let built = cw_tray_built(list)
+            let reply = ((*api).g_variant_new)(reply_fmt.as_ptr(), built)
+            ((*more).g_dbus_method_invocation_return_value)(call, reply)
+            handled = true
+        } else if cw_cstr_equals(method, "GetProperty") {
+            let id = cw_tray_number(params, 0)
+            let item = cw_tray_serial((*tray).model, id)
+            if id == 0 || !item.is_null() {
+                let name = ((*api).g_variant_get_child_value)(params, 1)
+                let map = cw_tray_properties(item)
+                let key = ((*api).g_variant_get_string)(name, CPtr.null())
+                let value = ((*api).g_variant_lookup_value)(map, key, CPtr.null())
+                ((*api).g_variant_unref)(map)
+                ((*api).g_variant_unref)(name)
+                if !value.is_null() {
+                    let fmt = CString.from("(v)")
+                    let reply = ((*api).g_variant_new)(fmt.as_ptr(), value)
+                    ((*more).g_dbus_method_invocation_return_value)(call, reply)
+                    ((*api).g_variant_unref)(value)
+                    handled = true
+                }
+            }
+        } else if cw_cstr_equals(method, "Event") {
+            if cw_tray_event(tray, params) != 0 {
+                let none: CPtr<CwPortalVariant> = CPtr.null()
+                ((*more).g_dbus_method_invocation_return_value)(call, none)
+                handled = true
+            }
+        } else if cw_cstr_equals(method, "EventGroup") {
+            let events = ((*api).g_variant_get_child_value)(params, 0)
+            let errors = ((*api).g_variant_builder_new)((&CVT_AI[0]) as CPtr<CwPortalVariantType>)
+            let count = ((*api).g_variant_n_children)(events)
+            let add_fmt = CString.from("i")
+            let mut i: usize = 0
+            while i < count && i < CW_TRAY_ITEM_LIMIT {
+                let event = ((*api).g_variant_get_child_value)(events, i)
+                if cw_tray_event(tray, event) == 0 {
+                    ((*api).g_variant_builder_add)(errors, add_fmt.as_ptr(), cw_tray_number(event, 0))
+                }
+                ((*api).g_variant_unref)(event)
+                i += 1
+            }
+            ((*api).g_variant_unref)(events)
+            let reply_fmt = CString.from("(@ai)")
+            let built = cw_tray_built(errors)
+            let reply = ((*api).g_variant_new)(reply_fmt.as_ptr(), built)
+            ((*more).g_dbus_method_invocation_return_value)(call, reply)
+            handled = true
+        } else if cw_cstr_equals(method, "AboutToShow") {
+            let fmt = CString.from("(b)")
+            let reply = ((*api).g_variant_new)(fmt.as_ptr(), 0)
+            ((*more).g_dbus_method_invocation_return_value)(call, reply)
+            handled = true
+        } else if cw_cstr_equals(method, "AboutToShowGroup") {
+            let first = ((*api).g_variant_builder_new)((&CVT_AI[0]) as CPtr<CwPortalVariantType>)
+            let second = ((*api).g_variant_builder_new)((&CVT_AI[0]) as CPtr<CwPortalVariantType>)
+            let fmt = CString.from("(@ai@ai)")
+            let reply = ((*api).g_variant_new)(fmt.as_ptr(), cw_tray_built(first), cw_tray_built(second))
+            ((*more).g_dbus_method_invocation_return_value)(call, reply)
+            handled = true
+        }
+        if !handled {
+            let error_name = CString.from("com.canonical.dbusmenu.Error.UnknownId")
+            let error_message = CString.from("No such tray menu entry or property")
+            ((*more).g_dbus_method_invocation_return_dbus_error)(
+                call,
+                error_name.as_ptr(),
+                error_message.as_ptr(),
+            )
+        }
+    }
+}
+
+priv unsafe fn cw_tray_signal(
+    tray: CPtr<CwLinuxTray>,
+    path: CPtr<CChar>,
+    face: CPtr<CChar>,
+    name: CPtr<CChar>,
+    params: CPtr<CwPortalVariant>,
+) {
+    let more = cw_desktop_api()
+    let _ = ((*more).g_dbus_connection_emit_signal)(
+        (*tray).bus,
+        CPtr.null(),
+        path,
+        face,
+        name,
+        params,
+        CPtr.null(),
+    )
+}
+
+priv c fn cw_tray_watcher(
+    bus: CPtr<CwPortalBus>,
+    sender: CPtr<CChar>,
+    path: CPtr<CChar>,
+    face: CPtr<CChar>,
+    signal_name: CPtr<CChar>,
+    params: CPtr<CwPortalVariant>,
+    data: CPtr<CVoid>,
+) {
+    unsafe {
+        let _ = sender
+        let _ = path
+        let _ = face
+        let _ = signal_name
+        let _ = data
+        let api = cw_portal_api()
+        let more = cw_desktop_api()
+        let kind = ((*api).g_variant_get_type_string)(params)
+        if !cw_cstr_equals(kind, "(sss)") {
+            return
+        }
+        let owner = ((*api).g_variant_get_child_value)(params, 2)
+        let owner_name = ((*api).g_variant_get_string)(owner, CPtr.null())
+        if !owner_name.is_null() && *(owner_name as CPtr<u8>) != 0 {
+            let service = CString.from(CW_TRAY_WATCHER)
+            let object = CString.from("/StatusNotifierWatcher")
+            let face_name = CString.from(CW_TRAY_WATCHER)
+            let method = CString.from("RegisterStatusNotifierItem")
+            let params_format = CString.from("(s)")
+            let item_path = CString.from(CW_TRAY_ITEM_PATH)
+            let parameters = ((*api).g_variant_new)(params_format.as_ptr(), item_path.as_ptr())
+            ((*more).g_dbus_connection_call)(
+                bus,
+                service.as_ptr(),
+                object.as_ptr(),
+                face_name.as_ptr(),
+                method.as_ptr(),
+                parameters,
+                CPtr.null(),
+                0 as u32,
+                CW_DESKTOP_TIMEOUT,
+                CPtr.null(),
+                cw_null_ready(),
+                CPtr.null(),
+            )
+        }
+        ((*api).g_variant_unref)(owner)
+    }
+}
+
+priv unsafe fn cw_tray_register(bus: CPtr<CwPortalBus>): i32 {
+    let api = cw_portal_api()
+    let service = CString.from(CW_TRAY_WATCHER)
+    let object = CString.from("/StatusNotifierWatcher")
+    let face = CString.from(CW_TRAY_WATCHER)
+    let method = CString.from("RegisterStatusNotifierItem")
+    let params_format = CString.from("(s)")
+    let item_path = CString.from(CW_TRAY_ITEM_PATH)
+    let params = ((*api).g_variant_new)(params_format.as_ptr(), item_path.as_ptr())
+    let reply = ((*api).g_dbus_connection_call_sync)(
+        bus,
+        service.as_ptr(),
+        object.as_ptr(),
+        face.as_ptr(),
+        method.as_ptr(),
+        params,
+        CPtr.null(),
+        0 as u32,
+        CW_DESKTOP_TIMEOUT,
+        CPtr.null(),
+        CPtr.null(),
+    )
+    if reply.is_null() {
+        return cw_fail_str(
+            "This desktop has no StatusNotifierItem tray (GNOME needs the AppIndicator extension)",
+        )
+    }
+    ((*api).g_variant_unref)(reply)
+    let properties_face = CString.from("org.freedesktop.DBus.Properties")
+    let get_method = CString.from("Get")
+    let get_format = CString.from("(ss)")
+    let host_key = CString.from("IsStatusNotifierHostRegistered")
+    let get_params = ((*api).g_variant_new)(get_format.as_ptr(), service.as_ptr(), host_key.as_ptr())
+    let second = ((*api).g_dbus_connection_call_sync)(
+        bus,
+        service.as_ptr(),
+        object.as_ptr(),
+        properties_face.as_ptr(),
+        get_method.as_ptr(),
+        get_params,
+        (&CVT_V[0]) as CPtr<CwPortalVariantType>,
+        0 as u32,
+        CW_DESKTOP_TIMEOUT,
+        CPtr.null(),
+        CPtr.null(),
+    )
+    if second.is_null() {
+        return 1
+    }
+    let mut value: CPtr<CwPortalVariant> = CPtr.null()
+    let value_format = CString.from("(v)")
+    ((*api).g_variant_get)(second, value_format.as_ptr(), (&mut value) as CPtr<CPtr<CwPortalVariant>>)
+    let value_type = ((*api).g_variant_get_type_string)(value)
+    let more = cw_desktop_api()
+    let shown = !cw_cstr_equals(value_type, "b") || ((*more).g_variant_get_boolean)(value) != 0
+    ((*api).g_variant_unref)(value)
+    ((*api).g_variant_unref)(second)
+    if shown {
+        1
+    } else {
+        cw_fail_str("No panel on this desktop shows StatusNotifierItem tray icons")
+    }
+}
+
+priv unsafe fn cw_tray_dispose(tray: CPtr<CwLinuxTray>) {
+    let api = cw_portal_api()
+    let more = cw_desktop_api()
+    let desktop = (*tray).desktop
+    let mut kept: usize = 0
+    let mut i: usize = 0
+    while i < (*desktop).pressed_count {
+        let from = ((*desktop).pressed_at + i) % CW_TRAY_PRESSED
+        if (*desktop).pressed[from].window != (*tray).window {
+            let to = ((*desktop).pressed_at + kept) % CW_TRAY_PRESSED
+            (*desktop).pressed[to] = (*desktop).pressed[from]
+            kept += 1
+        }
+        i += 1
+    }
+    (*desktop).pressed_count = kept
+    if !(*tray).bus.is_null() {
+        if (*tray).watcher != 0 {
+            ((*api).g_dbus_connection_signal_unsubscribe)((*tray).bus, (*tray).watcher)
+        }
+        if (*tray).menu != 0 {
+            ((*more).g_dbus_connection_unregister_object)((*tray).bus, (*tray).menu)
+        }
+        if (*tray).item != 0 {
+            ((*more).g_dbus_connection_unregister_object)((*tray).bus, (*tray).item)
+        }
+        let _ = ((*api).g_dbus_connection_close_sync)((*tray).bus, CPtr.null(), CPtr.null())
+        ((*api).g_object_unref)((*tray).bus as CPtr<CVoid>)
+    }
+    if !(*tray).node.is_null() {
+        ((*more).g_dbus_node_info_unref)((*tray).node)
+    }
+    cw_free_ptr(tray as CPtr<u8>)
+}
+
+priv unsafe fn cw_desktop_retire(desktop: CPtr<CwDesktop>, window: u64) {
+    let mut prev: CPtr<CwLinuxTray> = CPtr.null()
+    let mut tray = (*desktop).trays
+    while !tray.is_null() {
+        let next = (*tray).next
+        if window != 0 && (*tray).window != window {
+            prev = tray
+        } else {
+            if prev.is_null() {
+                (*desktop).trays = next
+            } else {
+                (*prev).next = next
+            }
+            cw_tray_dispose(tray)
+        }
+        tray = next
+    }
+}
+
+priv unsafe fn cw_tray_open(tray: CPtr<CwLinuxTray>, address: CPtr<CChar>): i32 {
+    let api = cw_portal_api()
+    let more = cw_desktop_api()
+    let state = cw_portal_state()
+    let mut connected = CwPortalConnected { bus: CPtr.null(), done: 0 }
+    let cancel = ((*api).g_cancellable_new)()
+    ((*api).g_dbus_connection_new_for_address)(
+        address,
+        CW_PORTAL_CONNECTION_FLAGS,
+        CPtr.null(),
+        cancel,
+        cw_portal_connected,
+        (&mut connected) as CPtr<CVoid>,
+    )
+    let deadline = ((*api).g_get_monotonic_time)() + (CW_DESKTOP_TIMEOUT as i64) * 1000
+    loop {
+        if connected.done != 0 {
+            break
+        }
+        if ((*api).g_get_monotonic_time)() >= deadline {
+            ((*api).g_cancellable_cancel)(cancel)
+        }
+        cw_portal_pump((*(*tray).desktop).context)
+        if connected.done == 0 {
+            ((*api).g_usleep)(1000)
+        }
+    }
+    ((*api).g_object_unref)(cancel as CPtr<CVoid>)
+    (*tray).bus = connected.bus
+    let xml = CString.from(CW_TRAY_XML)
+    if !(*tray).bus.is_null() {
+        (*tray).node = ((*more).g_dbus_node_info_new_for_xml)(xml.as_ptr(), CPtr.null())
+    } else {
+        (*tray).node = CPtr.null()
+    }
+    if (*tray).node.is_null() {
+        return cw_fail_str("Cannot connect to the Linux desktop session bus")
+    }
+    let item_path = CString.from(CW_TRAY_ITEM_PATH)
+    let menu_path = CString.from(CW_TRAY_MENU_PATH)
+    let item_face = CString.from(CW_TRAY_ITEM_FACE)
+    let menu_face = CString.from(CW_TRAY_MENU_FACE)
+    let item_iface = ((*more).g_dbus_node_info_lookup_interface)((*tray).node, item_face.as_ptr())
+    let item_table = (&mut (*state).item_table) as CPtr<CwDesktopTable>
+    (*tray).item = ((*more).g_dbus_connection_register_object)(
+        (*tray).bus,
+        item_path.as_ptr(),
+        item_iface,
+        item_table,
+        tray as CPtr<CVoid>,
+        cw_null_destroy(),
+        CPtr.null(),
+    )
+    let menu_iface = ((*more).g_dbus_node_info_lookup_interface)((*tray).node, menu_face.as_ptr())
+    let menu_table = (&mut (*state).menu_table) as CPtr<CwDesktopTable>
+    (*tray).menu = ((*more).g_dbus_connection_register_object)(
+        (*tray).bus,
+        menu_path.as_ptr(),
+        menu_iface,
+        menu_table,
+        tray as CPtr<CVoid>,
+        cw_null_destroy(),
+        CPtr.null(),
+    )
+    if (*tray).item == 0 || (*tray).menu == 0 {
+        return cw_fail_str("Cannot export the Linux tray item")
+    }
+    if cw_tray_register((*tray).bus) == 0 {
+        return 0
+    }
+    let dbus_name = CString.from("org.freedesktop.DBus")
+    let name_owner = CString.from("NameOwnerChanged")
+    let dbus_object = CString.from("/org/freedesktop/DBus")
+    let watcher = CString.from(CW_TRAY_WATCHER)
+    (*tray).watcher = ((*api).g_dbus_connection_signal_subscribe)(
+        (*tray).bus,
+        dbus_name.as_ptr(),
+        dbus_name.as_ptr(),
+        name_owner.as_ptr(),
+        dbus_object.as_ptr(),
+        watcher.as_ptr(),
+        0 as u32,
+        cw_tray_watcher,
+        tray as CPtr<CVoid>,
+        cw_null_destroy(),
+    )
+    1
+}
+
+priv unsafe fn cw_desktop_tray(
+    desktop: CPtr<CwDesktop>,
+    window: u64,
+    model: CPtr<CwTray>,
+    change: i32,
+): i32 {
+    if change == CW_TRAY_HIDE {
+        cw_desktop_retire(desktop, window)
+        return 1
+    }
+    if change == CW_TRAY_SHOW {
+        let address = cw_desktop_address()
+        if address.is_null() {
+            return cw_fail_str("A Linux tray icon needs a desktop session D-Bus address")
+        }
+        if cw_desktop_context(desktop) == 0 {
+            return 0
+        }
+        cw_desktop_retire(desktop, window)
+        let tray = cw_zalloc(1, CwLinuxTray.size()) as CPtr<CwLinuxTray>
+        if tray.is_null() {
+            return cw_fail_str("Cannot allocate Linux tray icon")
+        }
+        (*tray).desktop = desktop
+        (*tray).window = window
+        (*tray).model = model
+        (*tray).revision = 1
+        let api = cw_portal_api()
+        ((*api).g_main_context_push_thread_default)((*desktop).context)
+        let ok = cw_tray_open(tray, address)
+        ((*api).g_main_context_pop_thread_default)((*desktop).context)
+        if ok == 0 {
+            cw_tray_dispose(tray)
+            return 0
+        }
+        (*tray).next = (*desktop).trays
+        (*desktop).trays = tray
+        return 1
+    }
+    let mut tray = (*desktop).trays
+    while !tray.is_null() && (*tray).window != window {
+        tray = (*tray).next
+    }
+    if tray.is_null() {
+        return cw_fail_str("This window has no tray icon")
+    }
+    if change == CW_TRAY_ICON {
+        let path = CString.from(CW_TRAY_ITEM_PATH)
+        let face = CString.from(CW_TRAY_ITEM_FACE)
+        let name = CString.from("NewIcon")
+        cw_tray_signal(tray, path.as_ptr(), face.as_ptr(), name.as_ptr(), CPtr.null())
+    } else if change == CW_TRAY_TOOLTIP {
+        let path = CString.from(CW_TRAY_ITEM_PATH)
+        let face = CString.from(CW_TRAY_ITEM_FACE)
+        let tooltip = CString.from("NewToolTip")
+        cw_tray_signal(tray, path.as_ptr(), face.as_ptr(), tooltip.as_ptr(), CPtr.null())
+        let title = CString.from("NewTitle")
+        cw_tray_signal(tray, path.as_ptr(), face.as_ptr(), title.as_ptr(), CPtr.null())
+    } else {
+        let path = CString.from(CW_TRAY_MENU_PATH)
+        let face = CString.from(CW_TRAY_MENU_FACE)
+        let layout = CString.from("LayoutUpdated")
+        (*tray).revision += 1
+        let api = cw_portal_api()
+        let fmt = CString.from("(ui)")
+        let params = ((*api).g_variant_new)(fmt.as_ptr(), (*tray).revision, 0)
+        cw_tray_signal(tray, path.as_ptr(), face.as_ptr(), layout.as_ptr(), params)
+    }
+    1
+}
+
+priv unsafe fn cw_desktop_poll(desktop: CPtr<CwDesktop>, out: CPtr<CwEvent>): i32 {
+    if !(*desktop).context.is_null() && (*desktop).pressed_count == 0 {
+        cw_desktop_pump(desktop)
+    }
+    if (*desktop).pressed_count == 0 {
+        return 0
+    }
+    cw_memset(out as CPtr<u8>, 0, CwEvent.size())
+    (*out).window = (*desktop).pressed[(*desktop).pressed_at].window
+    (*out).kind = CW_TRAY_COMMAND
+    (*out).code = (*desktop).pressed[(*desktop).pressed_at].command
+    (*desktop).pressed_at = ((*desktop).pressed_at + 1) % CW_TRAY_PRESSED
+    (*desktop).pressed_count -= 1
+    1
+}
+
+priv unsafe fn cw_desktop_close(desktop: CPtr<CwDesktop>) {
+    if (*desktop).context.is_null() {
+        return
+    }
+    let api = cw_portal_api()
+    ((*api).g_main_context_push_thread_default)((*desktop).context)
+    cw_desktop_retire(desktop, 0)
+    if !(*desktop).cancel.is_null() {
+        ((*api).g_cancellable_cancel)((*desktop).cancel)
+        while (*desktop).outstanding != 0 {
+            cw_portal_pump((*desktop).context)
+            if (*desktop).outstanding != 0 {
+                ((*api).g_usleep)(1000)
+            }
+        }
+        ((*api).g_object_unref)((*desktop).cancel as CPtr<CVoid>)
+    }
+    if !(*desktop).settings.is_null() {
+        if (*desktop).subscription != 0 {
+            ((*api).g_dbus_connection_signal_unsubscribe)((*desktop).settings, (*desktop).subscription)
+        }
+        let _ = ((*api).g_dbus_connection_close_sync)((*desktop).settings, CPtr.null(), CPtr.null())
+        ((*api).g_object_unref)((*desktop).settings as CPtr<CVoid>)
+    }
+    cw_portal_pump((*desktop).context)
+    ((*api).g_main_context_pop_thread_default)((*desktop).context)
+    ((*api).g_main_context_unref)((*desktop).context)
+    cw_memset(desktop as CPtr<u8>, 0, CwDesktop.size())
+}
+
+priv unsafe fn cw_environ(): CPtr<CPtr<CChar>> {
+    let name = CString.from("environ")
+    let symbol = cw_dlsym(CPtr.null(), name.as_ptr() as CPtr<u8>)
+    if symbol.is_null() {
+        return CPtr.null()
+    }
+    *(symbol as CPtr<CPtr<CPtr<CChar>>>)
+}
+
+priv unsafe fn cw_message_put(out: CPtr<u8>, at: usize, literal: str): usize {
+    let bytes = literal.as_bytes()
+    let mut i: usize = 0
+    while i < bytes.len() {
+        *(out + at + i) = bytes[i]
+        i += 1
+    }
+    at + bytes.len()
+}
+
+priv unsafe fn cw_message_join(prefix: CPtr<CChar>, text: CPtr<CChar>, form: i32): CPtr<CChar> {
+    let joined = cw_alloc(cw_strlen(prefix) + cw_strlen(text) * 5 + 1)
+    if joined.is_null() {
+        return CPtr.null()
+    }
+    let out = joined
+    let mut pos: usize = 0
+    if !prefix.is_null() {
+        let prefix_bytes = prefix as CPtr<u8>
+        let mut pi: usize = 0
+        while *(prefix_bytes + pi) != 0 {
+            *(out + pos) = *(prefix_bytes + pi)
+            pos += 1
+            pi += 1
+        }
+    }
+    if !text.is_null() {
+        let text_bytes = text as CPtr<u8>
+        let mut ti: usize = 0
+        while *(text_bytes + ti) != 0 {
+            let c = *(text_bytes + ti)
+            if form == CW_MESSAGE_ESCAPED {
+                if c == 92 {
+                    pos = cw_message_put(out, pos, "\\\\")
+                } else {
+                    *(out + pos) = c
+                    pos += 1
+                }
+            } else if form == CW_MESSAGE_HTML {
+                if c == 92 {
+                    pos = cw_message_put(out, pos, "&#92;")
+                } else if c == 38 {
+                    pos = cw_message_put(out, pos, "&amp;")
+                } else if c == 60 {
+                    pos = cw_message_put(out, pos, "&lt;")
+                } else if c == 62 {
+                    pos = cw_message_put(out, pos, "&gt;")
+                } else if c == 10 {
+                    pos = cw_message_put(out, pos, "<br>")
+                } else {
+                    *(out + pos) = c
+                    pos += 1
+                }
+            } else {
+                *(out + pos) = c
+                pos += 1
+            }
+            ti += 1
+        }
+    }
+    *(out + pos) = 0
+    joined as CPtr<CChar>
+}
+
+priv unsafe fn cw_message_installed(name: CPtr<CChar>): i32 {
+    let path_name = CString.from("PATH")
+    let path = cw_getenv(path_name.as_ptr())
+    if path.is_null() {
+        return 0
+    }
+    let path_bytes = path as CPtr<u8>
+    let name_len = cw_strlen(name)
+    let mut at: usize = 0
+    while *(path_bytes + at) != 0 {
+        let mut length: usize = 0
+        while *(path_bytes + at + length) != 0 && *(path_bytes + at + length) != 58 {
+            length += 1
+        }
+        if length != 0 && length + name_len + 2 < 1024 {
+            let mut file: [CChar; 1024] = [0; 1024]
+            let fb = (&mut file[0]) as CPtr<u8>
+            cw_memcpy(fb, path_bytes + at, length)
+            *(fb + length) = 47
+            cw_memcpy(fb + length + 1, name as CPtr<u8>, name_len + 1)
+            if access((&mut file[0]) as CPtr<CChar>, X_OK) == 0 {
+                return 1
+            }
+        }
+        at += length
+        if *(path_bytes + at) != 0 {
+            at += 1
+        }
+    }
+    0
+}
+
+priv unsafe fn cw_message_arguments(
+    kde: i32,
+    style: i32,
+    window: u64,
+    title: CPtr<CChar>,
+    text: CPtr<CChar>,
+    argv: CPtr<CPtr<CChar>>,
+): i32 {
+    let mut i: usize = 0
+    while i < 8 {
+        *(argv + i) = CPtr.null()
+        i += 1
+    }
+    let mut count: usize = 0
+    *(argv + count) = if kde != 0 { (&CSTR_KDIALOG[0]) as CPtr<CChar> } else { (&CSTR_ZENITY[0]) as CPtr<CChar> }
+    count += 1
+    let title_prefix = CString.from("--title=")
+    *(argv + count) = cw_message_join(title_prefix.as_ptr(), title, CW_MESSAGE_PLAIN)
+    count += 1
+    if kde != 0 {
+        let option = if style == 0 {
+            "--msgbox=<html>"
+        } else if style == 1 {
+            "--sorry=<html>"
+        } else {
+            "--error=<html>"
+        }
+        let option_c = CString.from(option)
+        *(argv + count) = cw_message_join(option_c.as_ptr(), text, CW_MESSAGE_HTML)
+        count += 1
+    } else {
+        let option = if style == 0 { "--info" } else if style == 1 { "--warning" } else { "--error" }
+        let empty = CString.from("")
+        let option_c = CString.from(option)
+        *(argv + count) = cw_message_join(option_c.as_ptr(), empty.as_ptr(), CW_MESSAGE_PLAIN)
+        count += 1
+        let no_markup = CString.from("--no-markup")
+        *(argv + count) = cw_message_join(no_markup.as_ptr(), empty.as_ptr(), CW_MESSAGE_PLAIN)
+        count += 1
+        let text_prefix = CString.from("--text=")
+        *(argv + count) = cw_message_join(text_prefix.as_ptr(), text, CW_MESSAGE_ESCAPED)
+        count += 1
+    }
+    if window != 0 {
+        let mut attach: [CChar; 48] = [0; 48]
+        let ap = (&mut attach[0]) as CPtr<u8>
+        let mut pos = cw_write_literal(ap, 0, "--attach=")
+        pos += cw_decimal_write((ap + pos) as CPtr<CChar>, window)
+        *(ap + pos) = 0
+        let empty = CString.from("")
+        *(argv + count) = cw_message_join((&mut attach[0]) as CPtr<CChar>, empty.as_ptr(), CW_MESSAGE_PLAIN)
+        count += 1
+    }
+    let mut check: usize = 1
+    while check < count {
+        let entry = *(argv + check)
+        if entry.is_null() {
+            return 0
+        }
+        check += 1
+    }
+    1
+}
+
+priv unsafe fn cw_linux_message(
+    style: i32,
+    window: u64,
+    title: CPtr<CChar>,
+    text: CPtr<CChar>,
+    service: c fn(CPtr<CVoid>),
+    data: CPtr<CVoid>,
+): i32 {
+    let desktop_name = CString.from("XDG_CURRENT_DESKTOP")
+    let desktop = cw_getenv(desktop_name.as_ptr())
+    let kde_needle = CString.from("KDE")
+    let mut kde: i32 = if !desktop.is_null() && !cw_strstr(desktop, kde_needle.as_ptr()).is_null() { 1 } else { 0 }
+    let preferred = if kde != 0 { (&CSTR_KDIALOG[0]) as CPtr<CChar> } else { (&CSTR_ZENITY[0]) as CPtr<CChar> }
+    if cw_message_installed(preferred) == 0 {
+        kde = 1 - kde
+    }
+    let selected = if kde != 0 { (&CSTR_KDIALOG[0]) as CPtr<CChar> } else { (&CSTR_ZENITY[0]) as CPtr<CChar> }
+    if cw_message_installed(selected) == 0 {
+        return cw_fail_str("Linux message boxes need zenity or kdialog on PATH")
+    }
+    let mut argv: [CPtr<CChar>; 8] = [CPtr.null(); 8]
+    let ready = cw_message_arguments(kde, style, window, title, text, (&mut argv[0]) as CPtr<CPtr<CChar>>)
+    let mut status: i32 = 0
+    let mut child: i32 = 0
+    let mut spawned: i32 = 0
+    if ready != 0 {
+        let mut attributes: [u64; 128] = [0; 128]
+        let attr_ptr = (&mut attributes[0]) as CPtr<CVoid>
+        if posix_spawnattr_init(attr_ptr) == 0 {
+            let mut none: [u64; 32] = [0; 32]
+            let none_ptr = (&mut none[0]) as CPtr<CVoid>
+            let _ = sigemptyset(none_ptr)
+            let _ = posix_spawnattr_setsigmask(attr_ptr, none_ptr)
+            let _ = posix_spawnattr_setflags(attr_ptr, POSIX_SPAWN_SETSIGMASK)
+            let envp = cw_environ()
+            let rc = posix_spawnp(
+                (&mut child) as CPtr<i32>,
+                argv[0],
+                CPtr.null(),
+                attr_ptr,
+                (&mut argv[0]) as CPtr<CPtr<CChar>>,
+                envp,
+            )
+            spawned = if rc == 0 { 1 } else { 0 }
+            let _ = posix_spawnattr_destroy(attr_ptr)
+        }
+    }
+    let mut fi: usize = 1
+    while fi < 8 {
+        cw_free_ptr(argv[fi] as CPtr<u8>)
+        fi += 1
+    }
+    if spawned == 0 {
+        return cw_fail_str("Cannot start the Linux message box helper")
+    }
+    let mut waits: u32 = 0
+    let mut ended: i32 = 0
+    loop {
+        ended = waitpid(child, (&mut status) as CPtr<i32>, WNOHANG)
+        if ended == 0 || (ended < 0 && cw_errno() == EINTR) {
+            let service_ptr = service as CPtr<CVoid>
+            if !service_ptr.is_null() {
+                service(data)
+            }
+            let _ = poll(CPtr.null(), 0, 10)
+            waits += 1
+        } else {
+            break
+        }
+    }
+    if ended < 0 {
+        return 1
+    }
+    let status_u = status as u32
+    if (status_u & 0x7f) == 0 {
+        let code = (status_u >> 8) & 0xff
+        if code == 0 || (code == 1 && waits > 15) {
+            return 1
+        }
+    }
+    cw_fail_str("The Linux message box helper failed")
+}
+
+// Linux evdev gamepads.
+priv unsafe fn cw_pad_button(code: u32): i32 {
+    match code {
+        0x130 => 0, // BTN_SOUTH
+        0x131 => 1, // BTN_EAST
+        0x134 => 2, // BTN_WEST
+        0x133 => 3, // BTN_NORTH
+        0x136 => 4, // BTN_TL
+        0x137 => 5, // BTN_TR
+        0x138 => 6, // BTN_TL2
+        0x139 => 7, // BTN_TR2
+        0x13a => 8, // BTN_SELECT
+        0x13b => 9, // BTN_START
+        0x13c => 10, // BTN_MODE
+        0x13d => 11, // BTN_THUMBL
+        0x13e => 12, // BTN_THUMBR
+        0x220 => 13, // BTN_DPAD_UP
+        0x221 => 14, // BTN_DPAD_DOWN
+        0x222 => 15, // BTN_DPAD_LEFT
+        0x223 => 16, // BTN_DPAD_RIGHT
+        _ => -1,
+    }
+}
+
+const CW_PAD_AXES: [u32; 6] = [ABS_X, ABS_Y, ABS_RX, ABS_RY, ABS_Z, ABS_RZ]
+
+priv unsafe fn cw_pad_axis_value(info: CPtr<InputAbsinfo>, raw: i32, trigger: i32): f64 {
+    let min = (*info).minimum as f64
+    let max = (*info).maximum as f64
+    let mut value = raw as f64
+    if max <= min {
+        return 0.0
+    }
+    if value < min {
+        value = min
+    }
+    if value > max {
+        value = max
+    }
+    if trigger != 0 {
+        return (value - min) / (max - min)
+    }
+    let center = (max + min) * 0.5
+    let mut flat = if (*info).flat > 0 { (*info).flat as f64 } else { 0.0 }
+    if flat >= (max - min) * 0.5 {
+        flat = 0.0
+    }
+    if value > center + flat {
+        return (value - center - flat) / (max - center - flat)
+    }
+    if value < center - flat {
+        return (value - center + flat) / (center - min - flat)
+    }
+    0.0
+}
+
+priv unsafe fn cw_pad_enqueue(pads: CPtr<CwGamepads>, event: CwEvent) {
+    if event.window == 0 || (*pads).event_count == 64 {
+        return
+    }
+    let index = ((*pads).event_head + (*pads).event_count) % 64
+    let base = (&mut (*pads).queue[0]) as CPtr<CwEvent>
+    *(base + index) = event
+    (*pads).event_count += 1
+}
+
+priv unsafe fn cw_pad_connect(pads: CPtr<CwGamepads>, pad: CPtr<CwPad>, window: u64) {
+    if window == 0 {
+        return
+    }
+    let mut event = CwEvent {
+        window: 0,
+        kind: 0,
+        a: 0,
+        b: 0,
+        modifiers: 0,
+        code: 0,
+        scan: 0,
+        x: 0.0,
+        y: 0.0,
+        length: 0,
+        text: [0; 1024],
+    }
+    event.window = window
+    event.kind = CW_GAMEPAD
+    event.code = (*pad).id
+    event.a = 0
+    let name_ptr = (&mut (*pad).name[0]) as CPtr<CChar>
+    let length = cw_strlen(name_ptr)
+    event.length = length
+    if length > 0 {
+        cw_memcpy((&mut event.text[0]) as CPtr<u8>, name_ptr as CPtr<u8>, length)
+    }
+    cw_pad_enqueue(pads, event)
+    (*pad).announced = window
+}
+
+priv unsafe fn cw_pad_disconnect(pads: CPtr<CwGamepads>, pad: CPtr<CwPad>) {
+    if (*pad).announced == 0 {
+        return
+    }
+    let mut event = CwEvent {
+        window: 0,
+        kind: 0,
+        a: 0,
+        b: 0,
+        modifiers: 0,
+        code: 0,
+        scan: 0,
+        x: 0.0,
+        y: 0.0,
+        length: 0,
+        text: [0; 1024],
+    }
+    event.window = (*pad).announced
+    event.kind = CW_GAMEPAD
+    event.code = (*pad).id
+    event.a = 1
+    cw_pad_enqueue(pads, event)
+    (*pad).announced = 0
+}
+
+priv unsafe fn cw_pad_retire(pads: CPtr<CwGamepads>, pad: CPtr<CwPad>) {
+    if (*pad).path[0] == 0 {
+        return
+    }
+    cw_pad_disconnect(pads, pad)
+    let _ = close((*pad).fd)
+    cw_memset(pad as CPtr<u8>, 0, CwPad.size())
+}
+
+priv unsafe fn cw_pad_candidate(name: CPtr<CChar>): i32 {
+    if name.is_null() {
+        return 0
+    }
+    let n = name as CPtr<u8>
+    if *(n) != 101 || *(n + 1) != 118 || *(n + 2) != 101 || *(n + 3) != 110 || *(n + 4) != 116 {
+        return 0
+    }
+    if *(n + 5) == 0 {
+        return 0
+    }
+    let mut i: usize = 5
+    while *(n + i) >= 48 && *(n + i) <= 57 {
+        if i - 5 >= 5 {
+            return 0
+        }
+        i += 1
+    }
+    if *(n + i) == 0 {
+        1
+    } else {
+        0
+    }
+}
+
+priv fn cw_evioc_read(kind: u64, nr: u64, size: u64): u64 {
+    ((2 as u64) << 30) | (size << 16) | (kind << 8) | nr
+}
+
+priv fn cw_eviocgb(ev: u64, len: u64): u64 {
+    cw_evioc_read(69, 0x20 + ev, len)
+}
+
+priv fn cw_eviocgname(len: u64): u64 {
+    cw_evioc_read(69, 6, len)
+}
+
+priv fn cw_eviocgabs(abs_code: u32): u64 {
+    cw_evioc_read(69, 0x40 + abs_code as u64, 24)
+}
+
+priv unsafe fn cw_pad_isset(bits: CPtr<u8>, bit: u32): bool {
+    let byte = (*(bits + ((bit / 8) as usize)) as u32) & ((1 as u32) << (bit % 8))
+    byte != 0
+}
+
+priv unsafe fn cw_pad_probe(pads: CPtr<CwGamepads>, entry: CPtr<CChar>) {
+    if cw_pad_candidate(entry) == 0 || (*pads).next == 4294967295 {
+        return
+    }
+    let entry_bytes = entry as CPtr<u8>
+    let mut entry_len: usize = 0
+    while *(entry_bytes + entry_len) != 0 {
+        entry_len += 1
+    }
+    if 11 + entry_len >= 64 {
+        return
+    }
+    let mut path: [CChar; 64] = [0; 64]
+    let path_ptr = (&mut path[0]) as CPtr<CChar>
+    let pb = path_ptr as CPtr<u8>
+    let mut pos = cw_write_literal(pb, 0, "/dev/input/")
+    cw_memcpy(pb + pos, entry_bytes, entry_len)
+    pos += entry_len
+    *(pb + pos) = 0
+    let mut slot: CPtr<CwPad> = CPtr.null()
+    let base = (&mut (*pads).devices[0]) as CPtr<CwPad>
+    let mut i: usize = 0
+    while i < CW_PAD_LIMIT {
+        let pad = base + i
+        if cw_strcmp((&mut (*pad).path[0]) as CPtr<CChar>, path_ptr) == 0 {
+            return
+        }
+        if (*pad).path[0] == 0 && slot.is_null() {
+            slot = pad
+        }
+        i += 1
+    }
+    if slot.is_null() {
+        return
+    }
+    let fd = open(path_ptr, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
+    if fd < 0 {
+        return
+    }
+    let mut status_buf: [u64; 32] = [0; 32]
+    let sb = (&mut status_buf[0]) as CPtr<u8>
+    let mut failed = false
+    if fstat(fd, sb) != 0 {
+        failed = true
+    } else {
+        let mode_offset: usize = if arch == Arch.X86_64 { 24 } else { 16 }
+        let mode =
+            (*(sb + mode_offset) as u32) |
+            ((*(sb + mode_offset + 1) as u32) << 8) |
+            ((*(sb + mode_offset + 2) as u32) << 16) |
+            ((*(sb + mode_offset + 3) as u32) << 24)
+        if (mode & 0xf000) != 0x2000 {
+            failed = true
+        }
+    }
+    let mut keys: [u8; 96] = [0; 96]
+    let mut axes: [u8; 8] = [0; 8]
+    if !failed {
+        if ioctl(fd, cw_eviocgb(EV_KEY as u64, 96), (&mut keys[0]) as CPtr<CVoid>) < 0 {
+            failed = true
+        }
+    }
+    if !failed {
+        let keys_ptr = (&mut keys[0]) as CPtr<u8>
+        if !(
+            cw_pad_isset(keys_ptr, BTN_GAMEPAD) || cw_pad_isset(keys_ptr, BTN_EAST) || cw_pad_isset(keys_ptr, BTN_NORTH)
+        ) {
+            failed = true
+        }
+    }
+    if !failed {
+        if ioctl(fd, cw_eviocgb(EV_ABS as u64, 8), (&mut axes[0]) as CPtr<CVoid>) < 0 {
+            failed = true
+        }
+    }
+    if failed {
+        let _ = close(fd)
+        return
+    }
+    (*slot).fd = fd
+    (*pads).next += 1
+    (*slot).id = (*pads).next
+    let path_len = 11 + entry_len
+    cw_memcpy((&mut (*slot).path[0]) as CPtr<u8>, pb, path_len + 1)
+    let name_ptr = (&mut (*slot).name[0]) as CPtr<CChar>
+    let name_rc = ioctl(fd, cw_eviocgname(255), (&mut (*slot).name[0]) as CPtr<CVoid>)
+    (*slot).name[255] = 0
+    let mut valid_name = name_rc >= 0 && (*slot).name[0] != 0
+    if valid_name {
+        let nlen = cw_strlen(name_ptr)
+        if cw_file_utf8(name_ptr, nlen) == 0 {
+            valid_name = false
+        }
+    }
+    if !valid_name {
+        let fallback = CString.from("Game controller")
+        cw_memcpy((&mut (*slot).name[0]) as CPtr<u8>, fallback.as_ptr() as CPtr<u8>, 16)
+    }
+    let axes_ptr = (&mut axes[0]) as CPtr<u8>
+    let mut ai: usize = 0
+    while ai < 6 {
+        if cw_pad_isset(axes_ptr, CW_PAD_AXES[ai]) {
+            let abs_ptr = (&mut (*slot).axes[ai]) as CPtr<CVoid>
+            if ioctl(fd, cw_eviocgabs(CW_PAD_AXES[ai]), abs_ptr) == 0
+                && (*slot).axes[ai].maximum > (*slot).axes[ai].minimum {
+                (*slot).axis_mask |= (1 as u32) << (ai as u32)
+            }
+        }
+        ai += 1
+    }
+    cw_pad_connect(pads, slot, (*pads).target)
+}
+
+priv unsafe fn cw_pad_scan(pads: CPtr<CwGamepads>, ns: u64) {
+    if (*pads).scan_after != 0 && ns < (*pads).scan_after {
+        return
+    }
+    if ns <= CW_U64_MAX - 1500000000 {
+        (*pads).scan_after = ns + 1500000000
+    } else {
+        (*pads).scan_after = CW_U64_MAX
+    }
+    let dir_name = CString.from("/dev/input")
+    let input = opendir(dir_name.as_ptr())
+    if input.is_null() {
+        return
+    }
+    let mut budget: u32 = 0
+    while budget < 512 {
+        let entry = readdir(input)
+        if entry.is_null() {
+            break
+        }
+        cw_pad_probe(pads, (&mut (*entry).d_name[0]) as CPtr<CChar>)
+        budget += 1
+    }
+    let _ = closedir(input)
+}
+
+priv unsafe fn cw_pad_send_button(pads: CPtr<CwGamepads>, pad: CPtr<CwPad>, button: u32, pressed: i32) {
+    let mut event = CwEvent {
+        window: 0,
+        kind: 0,
+        a: 0,
+        b: 0,
+        modifiers: 0,
+        code: 0,
+        scan: 0,
+        x: 0.0,
+        y: 0.0,
+        length: 0,
+        text: [0; 1024],
+    }
+    event.window = (*pad).announced
+    event.kind = CW_GAMEPAD
+    event.code = (*pad).id
+    event.a = 2
+    event.scan = button
+    event.b = pressed
+    event.x = if pressed != 0 { 1.0 } else { 0.0 }
+    cw_pad_enqueue(pads, event)
+}
+
+priv unsafe fn cw_pad_input(pads: CPtr<CwGamepads>, pad: CPtr<CwPad>, event: CPtr<InputEvent>) {
+    if (*event).ev_type == EV_SYN {
+        if (*event).code == SYN_DROPPED {
+            (*pad).sync_lost = 1
+            cw_pad_disconnect(pads, pad)
+        } else if (*pad).sync_lost != 0 && (*event).code == SYN_REPORT {
+            (*pad).sync_lost = 0
+            (*pad).hat[0] = 0
+            (*pad).hat[1] = 0
+            cw_pad_connect(pads, pad, (*pads).target)
+        }
+        return
+    }
+    if (*pad).sync_lost != 0 || (*pad).announced == 0 {
+        return
+    }
+    if (*event).ev_type == EV_KEY {
+        let button = cw_pad_button((*event).code as u32)
+        if button >= 0 && ((*event).value == 0 || (*event).value == 1) {
+            cw_pad_send_button(pads, pad, button as u32, if (*event).value == 1 { 1 } else { 0 })
+        }
+    } else if (*event).ev_type == EV_ABS {
+        if (*event).code == ABS_HAT0X || (*event).code == ABS_HAT0Y {
+            let vertical = if (*event).code == ABS_HAT0Y { 1 } else { 0 }
+            let negative: u32 = if vertical != 0 { 13 } else { 15 }
+            let positive = negative + 1
+            let value: i32 = if (*event).value > 0 { 1 } else if (*event).value < 0 { -1 } else { 0 }
+            let before = (*pad).hat[vertical as usize]
+            if value == before {
+                return
+            }
+            if before != 0 {
+                cw_pad_send_button(pads, pad, if before < 0 { negative } else { positive }, 0)
+            }
+            if value != 0 {
+                cw_pad_send_button(pads, pad, if value < 0 { negative } else { positive }, 1)
+            }
+            (*pad).hat[vertical as usize] = value
+            return
+        }
+        let code = (*event).code as u32
+        let mut i: usize = 0
+        while i < 6 {
+            if ((*pad).axis_mask & ((1 as u32) << (i as u32))) != 0 && CW_PAD_AXES[i] == code {
+                let info = (&mut (*pad).axes[i]) as CPtr<InputAbsinfo>
+                let mut value = cw_pad_axis_value(info, (*event).value, if i >= 4 { 1 } else { 0 })
+                if i == 1 || i == 3 {
+                    value = -value
+                }
+                let mut out_event = CwEvent {
+                    window: 0,
+                    kind: 0,
+                    a: 0,
+                    b: 0,
+                    modifiers: 0,
+                    code: 0,
+                    scan: 0,
+                    x: 0.0,
+                    y: 0.0,
+                    length: 0,
+                    text: [0; 1024],
+                }
+                out_event.window = (*pad).announced
+                out_event.kind = CW_GAMEPAD
+                out_event.code = (*pad).id
+                out_event.a = 3
+                out_event.scan = i as u32
+                out_event.x = value
+                cw_pad_enqueue(pads, out_event)
+                break
+            }
+            i += 1
+        }
+    }
+}
+
+priv unsafe fn cw_pad_next(pads: CPtr<CwGamepads>, ns: u64, focus: u64, out: CPtr<CwEvent>): i32 {
+    let base = (&mut (*pads).devices[0]) as CPtr<CwPad>
+    if (*pads).target != focus {
+        (*pads).target = focus
+        (*pads).event_head = 0
+        (*pads).event_count = 0
+        let mut i: usize = 0
+        while i < CW_PAD_LIMIT {
+            let pad = base + i
+            if (*pad).path[0] != 0 {
+                cw_pad_disconnect(pads, pad)
+                (*pad).hat[0] = 0
+                (*pad).hat[1] = 0
+                if (*pad).sync_lost == 0 {
+                    cw_pad_connect(pads, pad, focus)
+                }
+            }
+            i += 1
+        }
+    }
+    if (*pads).event_count == 0 {
+        if focus != 0 {
+            cw_pad_scan(pads, ns)
+        }
+        let mut attempt: usize = 0
+        while attempt < CW_PAD_LIMIT {
+            let i = (*pads).cursor % CW_PAD_LIMIT
+            (*pads).cursor += 1
+            let pad = base + i
+            if (*pad).path[0] != 0 {
+                let mut events: [InputEvent; 4] = [
+                    InputEvent { time_sec: 0, time_usec: 0, ev_type: 0, code: 0, value: 0 },
+                    InputEvent { time_sec: 0, time_usec: 0, ev_type: 0, code: 0, value: 0 },
+                    InputEvent { time_sec: 0, time_usec: 0, ev_type: 0, code: 0, value: 0 },
+                    InputEvent { time_sec: 0, time_usec: 0, ev_type: 0, code: 0, value: 0 },
+                ]
+                let mut read_count: u32 = 0
+                while read_count < 2 {
+                    let length = read(
+                        (*pad).fd,
+                        (&mut events[0]) as CPtr<u8>,
+                        4 * InputEvent.size(),
+                    )
+                    if length <= 0 {
+                        let err = cw_errno()
+                        if length == 0 || (err != EAGAIN && err != EWOULDBLOCK && err != EINTR) {
+                            cw_pad_retire(pads, pad)
+                        }
+                        break
+                    }
+                    if (length as usize) % InputEvent.size() != 0 {
+                        cw_pad_retire(pads, pad)
+                        break
+                    }
+                    let count = (length as usize) / InputEvent.size()
+                    let events_base = (&mut events[0]) as CPtr<InputEvent>
+                    let mut j: usize = 0
+                    while j < count {
+                        cw_pad_input(pads, pad, events_base + j)
+                        j += 1
+                    }
+                    if (*pads).event_count > 32 {
+                        break
+                    }
+                    read_count += 1
+                }
+            }
+            if (*pads).event_count > 32 {
+                break
+            }
+            attempt += 1
+        }
+    }
+    if (*pads).event_count == 0 {
+        return 0
+    }
+    let queue_base = (&mut (*pads).queue[0]) as CPtr<CwEvent>
+    *out = *(queue_base + (*pads).event_head)
+    (*pads).event_head = ((*pads).event_head + 1) % 64
+    (*pads).event_count -= 1
+    1
+}
+
+priv unsafe fn cw_pad_close(pads: CPtr<CwGamepads>) {
+    let base = (&mut (*pads).devices[0]) as CPtr<CwPad>
+    let mut i: usize = 0
+    while i < CW_PAD_LIMIT {
+        let pad = base + i
+        if (*pad).path[0] != 0 {
+            cw_pad_retire(pads, pad)
+        }
+        i += 1
+    }
+    (*pads).event_count = 0
+}

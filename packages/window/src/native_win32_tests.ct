@@ -1,0 +1,162 @@
+//! Pure Carrot ports of the checked behavior in the former Win32 C fixtures
+//! (`win32_desktop.c`, `win32_rumble.c`, `win32_work_area.c`). No window,
+//! clipboard, device, or desktop is opened.
+
+priv use std.cstring.CString
+priv use std.target.{Os, os}
+
+priv use native_common.{CW_IMAGE_RGBA, CW_WORK_AREA_ERROR, CwImage, cw_free_ptr, cw_zalloc}
+priv use native_win32.{
+    CwWin32Loop,
+    CwWin32Rumble,
+    cw_win32_dib_decode,
+    cw_win32_monitor_work_area,
+    cw_win32_rumble_dispose,
+    cw_win32_rumble_running,
+    cw_win32_rumble_start,
+    cw_win32_rumble_stop,
+    cw_win32_tray_tip,
+}
+
+priv fn write_u32_le(out: CPtr<u8>, at: usize, value: u32) {
+    unsafe {
+        *(out + at) = (value & 0xff) as u8
+        *(out + at + 1) = ((value >> 8) & 0xff) as u8
+        *(out + at + 2) = ((value >> 16) & 0xff) as u8
+        *(out + at + 3) = ((value >> 24) & 0xff) as u8
+    }
+}
+
+test "native win32 DIB decoder validates headers palettes and transparent alpha" {
+    if os == Os.Windows {
+        unsafe {
+            // 24-bit top-down DIB: BGR rows padded to four bytes.
+            let mut dib: [u8; 52] = [0; 52]
+            write_u32_le((&mut dib[0]) as CPtr<u8>, 0, 40)
+            write_u32_le((&mut dib[0]) as CPtr<u8>, 4, 1)
+            write_u32_le((&mut dib[0]) as CPtr<u8>, 8, 0xfffffffe)
+            dib[12] = 1
+            dib[13] = 0
+            dib[14] = 24
+            dib[15] = 0
+            dib[40] = 3
+            dib[41] = 2
+            dib[42] = 1
+            dib[44] = 6
+            dib[45] = 5
+            dib[46] = 4
+            let mut image = CwImage {
+                format: 0,
+                width: 0,
+                height: 0,
+                bytes: unsafe { 0 as CPtr<u8> },
+                length: 0,
+            }
+            assert_eq(
+                unsafe { cw_win32_dib_decode((&mut dib[0]) as CPtr<u8>, 40 + 8, (&mut image) as CPtr<CwImage>) },
+                1,
+            )?
+            assert_eq(image.format, CW_IMAGE_RGBA)?
+            assert_eq(image.width, 1)?
+            assert_eq(image.height, 2)?
+            assert_eq(image.length, 8)?
+            assert_eq(unsafe { *(image.bytes) }, 1)?
+            assert_eq(unsafe { *(image.bytes + 1) }, 2)?
+            assert_eq(unsafe { *(image.bytes + 2) }, 3)?
+            assert_eq(unsafe { *(image.bytes + 3) }, 255)?
+            assert_eq(unsafe { *(image.bytes + 4) }, 4)?
+            assert_eq(unsafe { *(image.bytes + 6) }, 6)?
+            assert_eq(unsafe { *(image.bytes + 7) }, 255)?
+            unsafe { cw_free_ptr(image.bytes) }
+
+            // 32-bit bitmap whose unused alpha byte is zero everywhere becomes opaque.
+            write_u32_le((&mut dib[0]) as CPtr<u8>, 8, 1)
+            dib[14] = 32
+            dib[15] = 0
+            write_u32_le((&mut dib[0]) as CPtr<u8>, 40, 0x00010203)
+            assert_eq(
+                unsafe { cw_win32_dib_decode((&mut dib[0]) as CPtr<u8>, 44, (&mut image) as CPtr<CwImage>) },
+                1,
+            )?
+            assert_eq(unsafe { *(image.bytes) }, 1)?
+            assert_eq(unsafe { *(image.bytes + 1) }, 2)?
+            assert_eq(unsafe { *(image.bytes + 2) }, 3)?
+            assert_eq(unsafe { *(image.bytes + 3) }, 255)?
+            unsafe { cw_free_ptr(image.bytes) }
+
+            // One bit per pixel with a palette; then a palette larger than allowed.
+            dib[14] = 1
+            dib[15] = 0
+            write_u32_le((&mut dib[0]) as CPtr<u8>, 40, 0)
+            write_u32_le((&mut dib[0]) as CPtr<u8>, 44, 0x00ffffff)
+            dib[48] = 0x80
+            assert_eq(
+                unsafe { cw_win32_dib_decode((&mut dib[0]) as CPtr<u8>, 52, (&mut image) as CPtr<CwImage>) },
+                1,
+            )?
+            assert_eq(unsafe { *(image.bytes) }, 255)?
+            assert_eq(unsafe { *(image.bytes + 1) }, 255)?
+            assert_eq(unsafe { *(image.bytes + 2) }, 255)?
+            assert_eq(unsafe { *(image.bytes + 3) }, 255)?
+            unsafe { cw_free_ptr(image.bytes) }
+            write_u32_le((&mut dib[0]) as CPtr<u8>, 32, 3)
+            assert_eq(
+                unsafe { cw_win32_dib_decode((&mut dib[0]) as CPtr<u8>, 48, (&mut image) as CPtr<CwImage>) },
+                -1,
+            )?
+
+            // Unsupported/tiny headers and INT32_MIN height are rejected.
+            assert_eq(
+                unsafe { cw_win32_dib_decode((&mut dib[0]) as CPtr<u8>, 0, (&mut image) as CPtr<CwImage>) },
+                -1,
+            )?
+            write_u32_le((&mut dib[0]) as CPtr<u8>, 32, 0)
+            write_u32_le((&mut dib[0]) as CPtr<u8>, 8, 0x80000000)
+            assert_eq(
+                unsafe { cw_win32_dib_decode((&mut dib[0]) as CPtr<u8>, 48, (&mut image) as CPtr<CwImage>) },
+                -1,
+            )?
+        }
+    }
+}
+
+test "native win32 rumble validation and work-area error paths are safe" {
+    if os == Os.Windows {
+        let pulse = unsafe { cw_zalloc(1, CwWin32Rumble.size()) as CPtr<CwWin32Rumble> }
+        assert(unsafe { !pulse.is_null() })?
+        assert_eq(unsafe { cw_win32_rumble_running(pulse) }, 0)?
+        assert_eq(unsafe { cw_win32_rumble_stop(pulse) }, 1)?
+        let set = unsafe { pulse as CPtr<CVoid> }
+        assert_eq(unsafe { cw_win32_rumble_start(pulse, 0 as CPtr<CVoid>, 0, 10, 10, 100) }, 0)?
+        assert_eq(unsafe { cw_win32_rumble_start(pulse, set, 5, 10, 10, 100) }, 0)?
+        assert_eq(unsafe { cw_win32_rumble_start(pulse, set, 0, 0, 0, 100) }, 0)?
+        assert_eq(unsafe { cw_win32_rumble_start(pulse, set, 0, 10, 10, 0) }, 0)?
+        assert_eq(unsafe { cw_win32_rumble_start(pulse, set, 0, 10, 10, 2001) }, 0)?
+        unsafe { cw_win32_rumble_dispose(pulse) }
+        unsafe { cw_free_ptr(pulse as CPtr<u8>) }
+        let mut area: [i32; 4] = [0; 4]
+        let status = unsafe {
+            cw_win32_monitor_work_area(
+                0 as CPtr<CwWin32Loop>,
+                0 as CPtr<CVoid>,
+                (&mut area[0]) as CPtr<i32>,
+            )
+        }
+        assert_eq(status, CW_WORK_AREA_ERROR)?
+    }
+}
+
+test "native win32 tray tooltip truncates UTF-16 between complete characters" {
+    if os == Os.Windows {
+        let text = "🥕".repeat(100)
+        let ctext = CString.from(text.as_str())
+        let mut wide: [u16; 128] = [0; 128]
+        unsafe { cw_win32_tray_tip(ctext.as_ptr(), (&mut wide[0]) as CPtr<u16>) }
+        let mut length: usize = 0
+        while length < 128 && wide[length] != 0 {
+            length += 1
+        }
+        assert_eq(length, 126)?
+        assert(wide[125] >= 0xdc00 && wide[125] <= 0xdfff)?
+    }
+}

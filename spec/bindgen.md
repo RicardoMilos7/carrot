@@ -180,7 +180,8 @@ how C passes it: `values: CPtr<i32>`, `name: CPtr<CChar>`.
 ## BG7. Macros and constants
 
 An object-like macro whose body is a constant expression becomes a `const`. The body is evaluated with C's rules:
-integer literals with their suffixes (`u`, `l`, `ul`, `ll`, `ull`) and bases (`0x`, `0`, `0b`), character literals
+integer literals with their suffixes (`u`, `l`, `ul`, `ll`, `ull`, and the Microsoft `i8` ... `i64`, `ui8` ... `ui64`
+forms found in Windows system headers) and bases (`0x`, `0`, `0b`), character literals
 (as their value), adjacent string literals concatenated, casts, arithmetic with the usual conversions, comparisons,
 `?:`, and names resolved to other macros or to enumerators. A macro may name one declared later in the header; the
 header's macros are collected before any is evaluated.

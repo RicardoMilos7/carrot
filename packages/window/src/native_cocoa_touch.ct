@@ -1,0 +1,763 @@
+//! Direct AppKit contacts only. NSTouch trackpad normals are not window pixels.
+//! A bundle opts in with NSIsTouchNative; no mouse-to-touch conversion, private
+//! event taps, or changes to the ordinary AppKit pointer behavior.
+//! Pure Carrot port of `host_cocoa_touch.h`.
+
+priv use native_common.{CW_CAP_TOUCH, CW_TOUCH, cw_free_ptr, cw_zalloc}
+
+use native_cocoa_base.{
+    CwCocoaContact,
+    CwCocoaLoop,
+    CwCocoaPoint,
+    CwCocoaSuper,
+    CwCocoaTouchNote,
+    CwCocoaTouchState,
+    CwCocoaWindow,
+    cw_cocoa_add_ivar,
+    cw_cocoa_add_method,
+    cw_cocoa_add_protocol,
+    cw_cocoa_allocate_class,
+    cw_cocoa_bool,
+    cw_cocoa_boolean,
+    cw_cocoa_dispose_class,
+    cw_cocoa_dlopen_path,
+    cw_cocoa_dlsym_handle,
+    cw_cocoa_error,
+    cw_cocoa_get_caps,
+    cw_cocoa_get_class,
+    cw_cocoa_get_protocol,
+    cw_cocoa_host,
+    cw_cocoa_id,
+    cw_cocoa_id1,
+    cw_cocoa_number,
+    cw_cocoa_object,
+    cw_cocoa_queue,
+    cw_cocoa_register_class,
+    cw_cocoa_reserve,
+    cw_cocoa_responds,
+    cw_cocoa_rt,
+    cw_cocoa_sel,
+    cw_cocoa_set_ivar,
+    cw_cocoa_string_str,
+    cw_cocoa_void,
+    cw_cocoa_zero_event,
+}
+
+const CW_COCOA_CONTACTS: usize = 32
+const CW_COCOA_TOUCH_PENDING: usize = 128
+
+const CW_TOUCH_START: i32 = 0
+const CW_TOUCH_MOVE: i32 = 1
+const CW_TOUCH_END: i32 = 2
+const CW_TOUCH_CANCEL: i32 = 3
+
+static mut COCOA_TOUCH_CLASS: usize = 0
+static mut COCOA_TOUCH_SUPERCLASS: usize = 0
+static mut COCOA_SUPER_RESET: usize = 0
+static mut COCOA_TOUCH_FOUNDATION: usize = 0
+static mut COCOA_TOUCH_RUN_MODE: usize = 0
+static mut COCOA_TOUCH_RUN_MODE_ONCE: usize = 0
+static mut COCOA_LAST_TOUCH: u32 = 0
+
+priv unsafe fn cw_cocoa_touch_slot(state: CPtr<CwCocoaTouchState>, index: usize): CPtr<CwCocoaContact> {
+    (&mut (*state).slots[index]) as CPtr<CwCocoaContact>
+}
+
+priv unsafe fn cw_cocoa_touch_pump(loop_ptr: CPtr<CwCocoaLoop>) {
+    let caps = cw_cocoa_get_caps()
+    if (caps & CW_CAP_TOUCH) != 0 && !loop_ptr.is_null() && (*loop_ptr).closing == 0 && (*loop_ptr).failed == 0 {
+        let once_addr = COCOA_TOUCH_RUN_MODE_ONCE
+        let mode_addr = COCOA_TOUCH_RUN_MODE
+        if once_addr != 0 && mode_addr != 0 {
+            let once = once_addr as c fn(CPtr<CVoid>, f64, u8): i32
+            let _ = once(mode_addr as CPtr<CVoid>, 0.0, 1)
+        }
+    }
+}
+
+priv unsafe fn cw_cocoa_touch_stage(
+    host: CPtr<CwCocoaWindow>,
+    state: CPtr<CwCocoaTouchState>,
+    slot: CPtr<CwCocoaContact>,
+    phase: i32,
+    point_in: CwCocoaPoint,
+): i32 {
+    let mut point = point_in
+    if (*host).live == 0 || phase < CW_TOUCH_START || phase > CW_TOUCH_CANCEL || (*slot).ending != 0 {
+        return 0
+    }
+    if (phase == CW_TOUCH_START) != ((*slot).id == 0) {
+        return 0
+    }
+    if !point.x.is_finite() || !point.y.is_finite() || point.x.abs() > 10000000.0 || point.y.abs() > 10000000.0 {
+        if phase < CW_TOUCH_END {
+            return 0
+        }
+        point = (*slot).last
+    }
+    if phase == CW_TOUCH_MOVE && point.x == (*slot).last.x && point.y == (*slot).last.y {
+        return 0
+    }
+    if (*state).count == CW_COCOA_TOUCH_PENDING {
+        return cw_cocoa_error((*host).lp, "AppKit direct-touch staging limit reached")
+    }
+    if phase == CW_TOUCH_START {
+        if COCOA_LAST_TOUCH == u32.MAX {
+            return cw_cocoa_error((*host).lp, "AppKit contact IDs exhausted")
+        }
+        COCOA_LAST_TOUCH = COCOA_LAST_TOUCH + 1
+        (*slot).id = COCOA_LAST_TOUCH
+    }
+    (*slot).last = point
+    (*slot).ending = if phase >= CW_TOUCH_END { 1 } else { 0 }
+    (*state).pending[(*state).count] = CwCocoaTouchNote {
+        point: point,
+        id: (*slot).id,
+        phase: phase,
+    }
+    (*state).count = (*state).count + 1
+    1
+}
+
+priv unsafe fn cw_cocoa_touch_release(slot: CPtr<CwCocoaContact>) {
+    if !(*slot).identity.is_null() {
+        cw_cocoa_void((*slot).identity, "release")
+    }
+    (*slot).identity = CPtr.null()
+    (*slot).last = CwCocoaPoint { x: 0.0, y: 0.0 }
+    (*slot).id = 0
+    (*slot).published = 0
+    (*slot).ending = 0
+}
+
+priv unsafe fn cw_cocoa_touch_send(host: CPtr<CwCocoaWindow>, note: CwCocoaTouchNote) {
+    let mut event = cw_cocoa_zero_event()
+    event.kind = CW_TOUCH
+    event.a = note.phase
+    event.code = note.id
+    event.x = note.point.x
+    event.y = note.point.y
+    cw_cocoa_queue(host, event)
+}
+
+priv unsafe fn cw_cocoa_touch_publish(host: CPtr<CwCocoaWindow>, state: CPtr<CwCocoaTouchState>): i32 {
+    let loop_ptr = (*host).lp
+    if (*host).live == 0 || (*loop_ptr).closing != 0 || cw_cocoa_reserve(loop_ptr, (*state).count) == 0 {
+        return 0
+    }
+    let mut i: usize = 0
+    while i < (*state).count {
+        let note = (*state).pending[i]
+        cw_cocoa_touch_send(host, note)
+        let mut j: usize = 0
+        while j < CW_COCOA_CONTACTS {
+            let slot = cw_cocoa_touch_slot(state, j)
+            if (*slot).id == note.id {
+                if note.phase == CW_TOUCH_START {
+                    (*slot).published = 1
+                }
+                if note.phase >= CW_TOUCH_END {
+                    cw_cocoa_touch_release(slot)
+                }
+                break
+            }
+            j += 1
+        }
+        i += 1
+    }
+    (*state).count = 0
+    1
+}
+
+priv unsafe fn cw_cocoa_touch_cancel(host: CPtr<CwCocoaWindow>, notify: i32) {
+    let state = (*host).touch
+    if state.is_null() {
+        return
+    }
+    let mut published: usize = 0
+    let mut i: usize = 0
+    while i < CW_COCOA_CONTACTS {
+        let slot = cw_cocoa_touch_slot(state, i)
+        if (*slot).published != 0 {
+            published += 1
+        }
+        i += 1
+    }
+    let loop_ptr = (*host).lp
+    let mut send: i32 = 0
+    if notify != 0 && (*host).live != 0 && (*loop_ptr).closing == 0 && cw_cocoa_reserve(loop_ptr, published) != 0 {
+        send = 1
+    }
+    i = 0
+    while i < CW_COCOA_CONTACTS {
+        let slot = cw_cocoa_touch_slot(state, i)
+        if send != 0 && (*slot).published != 0 {
+            let note = CwCocoaTouchNote {
+                point: (*slot).last,
+                id: (*slot).id,
+                phase: CW_TOUCH_CANCEL,
+            }
+            cw_cocoa_touch_send(host, note)
+        }
+        cw_cocoa_touch_release(slot)
+        i += 1
+    }
+    (*state).count = 0
+    (*state).last_logical = CwCocoaPoint { x: 0.0, y: 0.0 }
+}
+
+priv unsafe fn cw_cocoa_touch_active(state: CPtr<CwCocoaTouchState>): i32 {
+    let mut i: usize = 0
+    while i < CW_COCOA_CONTACTS {
+        let slot = cw_cocoa_touch_slot(state, i)
+        if (*slot).id != 0 && (*slot).ending == 0 {
+            return 1
+        }
+        i += 1
+    }
+    0
+}
+
+priv unsafe fn cw_cocoa_touch_state(self_obj: CPtr<CVoid>, state: isize) {
+    let send = (*cw_cocoa_rt()).send
+    let f = send as c fn(CPtr<CVoid>, CPtr<CVoid>, isize)
+    f(self_obj, cw_cocoa_sel("setState:"), state)
+}
+
+priv c fn cw_cocoa_touch_reset(self_obj: CPtr<CVoid>, command: CPtr<CVoid>) {
+    unsafe {
+        let host = cw_cocoa_host(self_obj)
+        if !host.is_null() {
+            cw_cocoa_touch_cancel(host, 1)
+        }
+        let super_ref = CwCocoaSuper {
+            receiver: self_obj,
+            superclass: COCOA_TOUCH_SUPERCLASS as CPtr<CVoid>,
+        }
+        let reset = COCOA_SUPER_RESET as c fn(CPtr<CwCocoaSuper>, CPtr<CVoid>)
+        reset((&super_ref) as CPtr<CwCocoaSuper>, command)
+    }
+}
+
+priv c fn cw_cocoa_touch_action(self_obj: CPtr<CVoid>, command: CPtr<CVoid>, sender: CPtr<CVoid>) {
+    unsafe {
+        let _ = command
+        let _ = sender
+        let host = cw_cocoa_host(self_obj)
+        if !host.is_null() && !(*host).touch.is_null() && (*(*host).touch).count != 0 {
+            let _ = cw_cocoa_touch_publish(host, (*host).touch)
+        }
+    }
+}
+
+priv c fn cw_cocoa_touch_no_mouse(
+    self_obj: CPtr<CVoid>,
+    command: CPtr<CVoid>,
+    recognizer: CPtr<CVoid>,
+    event: CPtr<CVoid>,
+): u8 {
+    unsafe {
+        let _ = self_obj
+        let _ = command
+        let _ = recognizer
+        let _ = event
+        0
+    }
+}
+
+priv unsafe fn cw_cocoa_touch_is_direct(touch: CPtr<CVoid>): u8 {
+    if cw_cocoa_responds(touch, "type") != 0 && cw_cocoa_number(touch, "type") == 0 {
+        1
+    } else {
+        0
+    }
+}
+
+priv c fn cw_cocoa_touch_direct_only(
+    self_obj: CPtr<CVoid>,
+    command: CPtr<CVoid>,
+    recognizer: CPtr<CVoid>,
+    touch: CPtr<CVoid>,
+): u8 {
+    unsafe {
+        let _ = command
+        let _ = recognizer
+        if !cw_cocoa_host(self_obj).is_null() && cw_cocoa_touch_is_direct(touch) != 0 {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+priv c fn cw_cocoa_touch_location(
+    self_obj: CPtr<CVoid>,
+    command: CPtr<CVoid>,
+    view: CPtr<CVoid>,
+): CwCocoaPoint {
+    unsafe {
+        let _ = command
+        let host = cw_cocoa_host(self_obj)
+        if host.is_null() || (*host).touch.is_null() {
+            return CwCocoaPoint { x: 0.0, y: 0.0 }
+        }
+        let point = (*(*host).touch).last_logical
+        if view == (*host).view {
+            return point
+        }
+        let send = (*cw_cocoa_rt()).send
+        let f = send as c fn(
+            CPtr<CVoid>,
+            CPtr<CVoid>,
+            CwCocoaPoint,
+            CPtr<CVoid>,
+        ): CwCocoaPoint
+        f((*host).view, cw_cocoa_sel("convertPoint:toView:"), point, view)
+    }
+}
+
+priv unsafe fn cw_cocoa_touch_cancel_recognizer(host: CPtr<CwCocoaWindow>) {
+    if (*host).touch.is_null() {
+        return
+    }
+    let recognizer = (*(*host).touch).recognizer
+    let previous = cw_cocoa_number(recognizer, "state") as isize
+    cw_cocoa_touch_cancel(host, 1)
+    if previous == 1 || previous == 2 {
+        cw_cocoa_touch_state(recognizer, 4)
+    }
+}
+
+priv unsafe fn cw_cocoa_touch_feed(self_obj: CPtr<CVoid>, contacts: CPtr<CVoid>, phase: i32) {
+    let host = cw_cocoa_host(self_obj)
+    if host.is_null() || (*host).touch.is_null() {
+        return
+    }
+    if phase == CW_TOUCH_CANCEL {
+        let previous = cw_cocoa_number(self_obj, "state") as isize
+        cw_cocoa_touch_cancel_recognizer(host)
+        if previous == 0 {
+            cw_cocoa_touch_state(self_obj, 5)
+        }
+        return
+    }
+    let state = (*host).touch
+    let samples = if !contacts.is_null() { cw_cocoa_id(contacts, "objectEnumerator") } else { CPtr.null() }
+    let mut successes: i32 = 0
+    let mut j: usize = 0
+    while !samples.is_null() && j < CW_COCOA_CONTACTS * 2 {
+        j += 1
+        let touch = cw_cocoa_id(samples, "nextObject")
+        if touch.is_null() {
+            break
+        }
+        if cw_cocoa_touch_is_direct(touch) == 0 || cw_cocoa_responds(touch, "locationInView:") == 0 {
+            continue
+        }
+        let identity = cw_cocoa_id(touch, "identity")
+        if identity.is_null() {
+            continue
+        }
+        let mut slot: CPtr<CwCocoaContact> = CPtr.null()
+        let mut empty: CPtr<CwCocoaContact> = CPtr.null()
+        let mut i: usize = 0
+        while i < CW_COCOA_CONTACTS {
+            let candidate = cw_cocoa_touch_slot(state, i)
+            if (*candidate).id == 0 {
+                if empty.is_null() {
+                    empty = candidate
+                }
+                i += 1
+                continue
+            }
+            let send = (*cw_cocoa_rt()).send
+            let is_equal = send as c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>): u8
+            let equal = if (*candidate).identity == identity {
+                1 as u8
+            } else {
+                is_equal(
+                    (*candidate).identity,
+                    cw_cocoa_sel("isEqual:"),
+                    identity,
+                )
+            }
+            if equal != 0 {
+                slot = candidate
+                break
+            }
+            i += 1
+        }
+        if phase == CW_TOUCH_START {
+            if !slot.is_null() || empty.is_null() {
+                continue
+            }
+            slot = empty
+            (*slot).identity = cw_cocoa_id(identity, "copy")
+            if (*slot).identity.is_null() {
+                continue
+            }
+        } else if slot.is_null() {
+            continue
+        }
+        let send = (*cw_cocoa_rt()).send
+        let loc = send as c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>): CwCocoaPoint
+        let point = loc(touch, cw_cocoa_sel("locationInView:"), (*host).view)
+        let to_backing = send as c fn(CPtr<CVoid>, CPtr<CVoid>, CwCocoaPoint): CwCocoaPoint
+        let backing = to_backing(
+            (*host).view,
+            cw_cocoa_sel("convertPointToBacking:"),
+            point,
+        )
+        if cw_cocoa_touch_stage(host, state, slot, phase, backing) != 0 {
+            if point.x.is_finite() && point.y.is_finite() {
+                (*state).last_logical = point
+            }
+            successes += 1
+        } else if phase == CW_TOUCH_START {
+            cw_cocoa_touch_release(slot)
+        }
+    }
+    if (*(*host).lp).failed != 0 {
+        cw_cocoa_touch_cancel_recognizer(host)
+        return
+    }
+    if successes == 0 {
+        return
+    }
+    let previous = cw_cocoa_number(self_obj, "state") as isize
+    if previous == 0 && phase == CW_TOUCH_START {
+        cw_cocoa_touch_state(self_obj, 1)
+    } else if previous == 1 || previous == 2 {
+        let next_state: isize = if cw_cocoa_touch_active(state) != 0 { 2 } else { 3 }
+        cw_cocoa_touch_state(self_obj, next_state)
+    }
+}
+
+priv unsafe fn cw_cocoa_touch_event_phase(command: CPtr<CVoid>): i32 {
+    if command == cw_cocoa_sel("touchesBeganWithEvent:") || command == cw_cocoa_sel("touchesBegan:withEvent:") {
+        return CW_TOUCH_START
+    }
+    if command == cw_cocoa_sel("touchesMovedWithEvent:") || command == cw_cocoa_sel("touchesMoved:withEvent:") {
+        return CW_TOUCH_MOVE
+    }
+    if command == cw_cocoa_sel("touchesEndedWithEvent:") || command == cw_cocoa_sel("touchesEnded:withEvent:") {
+        return CW_TOUCH_END
+    }
+    CW_TOUCH_CANCEL
+}
+
+priv c fn cw_cocoa_touch_event(self_obj: CPtr<CVoid>, command: CPtr<CVoid>, event: CPtr<CVoid>) {
+    unsafe {
+        let host = cw_cocoa_host(self_obj)
+        if host.is_null() || (*host).touch.is_null() {
+            return
+        }
+        let phase = cw_cocoa_touch_event_phase(command)
+        let phases: [usize; 4] = [1, 2, 8, 16]
+        let mut touches: CPtr<CVoid> = CPtr.null()
+        if phase != CW_TOUCH_CANCEL {
+            let send = (*cw_cocoa_rt()).send
+            let f = send as c fn(CPtr<CVoid>, CPtr<CVoid>, usize, CPtr<CVoid>): CPtr<CVoid>
+            touches = f(
+                event,
+                cw_cocoa_sel("touchesMatchingPhase:inView:"),
+                phases[phase as usize],
+                (*host).view,
+            )
+        }
+        cw_cocoa_touch_feed(self_obj, touches, phase)
+    }
+}
+
+priv c fn cw_cocoa_touch_set(
+    self_obj: CPtr<CVoid>,
+    command: CPtr<CVoid>,
+    contacts: CPtr<CVoid>,
+    event: CPtr<CVoid>,
+) {
+    unsafe {
+        let _ = event
+        cw_cocoa_touch_feed(self_obj, contacts, cw_cocoa_touch_event_phase(command))
+    }
+}
+
+priv unsafe fn cw_cocoa_touch_instances(class: CPtr<CVoid>, name: str): u8 {
+    if class.is_null() {
+        return 0
+    }
+    let send = (*cw_cocoa_rt()).send
+    let f = send as c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>): u8
+    f(class, cw_cocoa_sel("instancesRespondToSelector:"), cw_cocoa_sel(name))
+}
+
+priv unsafe fn cw_cocoa_touch_opt_in(): i32 {
+    let bundle = cw_cocoa_id(cw_cocoa_get_class("NSBundle"), "mainBundle")
+    let key = cw_cocoa_string_str("NSIsTouchNative")
+    if key.is_null() {
+        return 0
+    }
+    let enabled = cw_cocoa_id1(bundle, "objectForInfoDictionaryKey:", key)
+    cw_cocoa_void(key, "release")
+    if cw_cocoa_responds(enabled, "boolValue") != 0 && cw_cocoa_boolean(enabled, "boolValue") != 0 {
+        1
+    } else {
+        0
+    }
+}
+
+priv unsafe fn cw_cocoa_touch_open(): i32 {
+    if cw_cocoa_touch_opt_in() == 0 {
+        return 0
+    }
+    if COCOA_TOUCH_CLASS != 0 {
+        return 1
+    }
+    if COCOA_TOUCH_FOUNDATION == 0 {
+        let found = cw_cocoa_dlopen_path(
+            "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+        )
+        COCOA_TOUCH_FOUNDATION = found as usize
+    }
+    let foundation = COCOA_TOUCH_FOUNDATION as CPtr<CVoid>
+    if foundation.is_null() {
+        return 0
+    }
+    let mode_symbol = cw_cocoa_dlsym_handle(foundation, "kCFRunLoopDefaultMode")
+    let run_symbol = cw_cocoa_dlsym_handle(foundation, "CFRunLoopRunInMode")
+    if mode_symbol.is_null() || run_symbol.is_null() {
+        return 0
+    }
+    let mode_value = *((mode_symbol as CPtr<usize>))
+    if mode_value == 0 {
+        return 0
+    }
+    COCOA_TOUCH_RUN_MODE_ONCE = run_symbol as usize
+    COCOA_TOUCH_RUN_MODE = mode_value
+    let base = cw_cocoa_get_class("NSGestureRecognizer")
+    let touch = cw_cocoa_get_class("NSTouch")
+    if cw_cocoa_touch_instances(base, "setAllowedTouchTypes:") == 0
+        || cw_cocoa_touch_instances(base, "setState:") == 0
+        || cw_cocoa_touch_instances(touch, "type") == 0
+        || cw_cocoa_touch_instances(touch, "locationInView:") == 0 {
+        return 0
+    }
+    let r = cw_cocoa_rt()
+    let super_symbol = cw_cocoa_dlsym_handle((*r).objc, "objc_msgSendSuper")
+    if super_symbol.is_null() {
+        return 0
+    }
+    COCOA_SUPER_RESET = super_symbol as usize
+    let class = cw_cocoa_allocate_class(base, "CarrotWindowHostDirectTouchV1", 0)
+    if class.is_null() {
+        return 0
+    }
+    let mut ok = 1
+    let protocol = cw_cocoa_get_protocol("NSGestureRecognizerDelegate")
+    if protocol.is_null()
+        || cw_cocoa_add_protocol(class, protocol) == 0
+        || cw_cocoa_add_ivar(class, "_carrotHost", 8, 3, "^v") == 0 {
+        ok = 0
+    }
+    if ok != 0 {
+        if cw_cocoa_add_method(class, "reset", cw_cocoa_touch_reset as CPtr<CVoid>, "v@:") == 0 {
+            ok = 0
+        }
+    }
+    if ok != 0 {
+        if cw_cocoa_add_method(
+            class,
+            "carrotDirectTouch:",
+            cw_cocoa_touch_action as CPtr<CVoid>,
+            "v@:@",
+        ) ==
+            0 {
+            ok = 0
+        }
+    }
+    if ok != 0 {
+        if cw_cocoa_add_method(
+            class,
+            "gestureRecognizer:shouldAttemptToRecognizeWithEvent:",
+            cw_cocoa_touch_no_mouse as CPtr<CVoid>,
+            "c@:@@",
+        ) ==
+            0 {
+            ok = 0
+        }
+    }
+    if ok != 0 {
+        if cw_cocoa_add_method(
+            class,
+            "gestureRecognizer:shouldReceiveTouch:",
+            cw_cocoa_touch_direct_only as CPtr<CVoid>,
+            "c@:@@",
+        ) ==
+            0 {
+            ok = 0
+        }
+    }
+    if ok != 0 {
+        if cw_cocoa_add_method(
+            class,
+            "locationInView:",
+            cw_cocoa_touch_location as CPtr<CVoid>,
+            "{{CGPoint=dd}}@:@",
+        ) ==
+            0 {
+            ok = 0
+        }
+    }
+    if ok != 0 {
+        if cw_cocoa_add_method(
+            class,
+            "touchesBeganWithEvent:",
+            cw_cocoa_touch_event as CPtr<CVoid>,
+            "v@:@",
+        ) ==
+            0 {
+            ok = 0
+        }
+    }
+    if ok != 0 {
+        if cw_cocoa_add_method(
+            class,
+            "touchesMovedWithEvent:",
+            cw_cocoa_touch_event as CPtr<CVoid>,
+            "v@:@",
+        ) ==
+            0 {
+            ok = 0
+        }
+    }
+    if ok != 0 {
+        if cw_cocoa_add_method(
+            class,
+            "touchesEndedWithEvent:",
+            cw_cocoa_touch_event as CPtr<CVoid>,
+            "v@:@",
+        ) ==
+            0 {
+            ok = 0
+        }
+    }
+    if ok != 0 {
+        if cw_cocoa_add_method(
+            class,
+            "touchesCancelledWithEvent:",
+            cw_cocoa_touch_event as CPtr<CVoid>,
+            "v@:@",
+        ) ==
+            0 {
+            ok = 0
+        }
+    }
+    if ok != 0 && cw_cocoa_touch_instances(base, "touchesBegan:withEvent:") != 0 {
+        if cw_cocoa_add_method(
+            class,
+            "touchesBegan:withEvent:",
+            cw_cocoa_touch_set as CPtr<CVoid>,
+            "v@:@@",
+        ) ==
+            0 {
+            ok = 0
+        }
+        if ok != 0 {
+            if cw_cocoa_add_method(
+                class,
+                "touchesMoved:withEvent:",
+                cw_cocoa_touch_set as CPtr<CVoid>,
+                "v@:@@",
+            ) ==
+                0 {
+                ok = 0
+            }
+        }
+        if ok != 0 {
+            if cw_cocoa_add_method(
+                class,
+                "touchesEnded:withEvent:",
+                cw_cocoa_touch_set as CPtr<CVoid>,
+                "v@:@@",
+            ) ==
+                0 {
+                ok = 0
+            }
+        }
+        if ok != 0 {
+            if cw_cocoa_add_method(
+                class,
+                "touchesCancelled:withEvent:",
+                cw_cocoa_touch_set as CPtr<CVoid>,
+                "v@:@@",
+            ) ==
+                0 {
+                ok = 0
+            }
+        }
+    }
+    if ok == 0 {
+        cw_cocoa_dispose_class(class)
+        return 0
+    }
+    COCOA_TOUCH_SUPERCLASS = base as usize
+    cw_cocoa_register_class(class)
+    COCOA_TOUCH_CLASS = class as usize
+    1
+}
+
+priv unsafe fn cw_cocoa_touch_attach(host: CPtr<CwCocoaWindow>) {
+    let caps = cw_cocoa_get_caps()
+    if (caps & CW_CAP_TOUCH) == 0 {
+        return
+    }
+    let state = cw_zalloc(1, CwCocoaTouchState.size()) as CPtr<CwCocoaTouchState>
+    if state.is_null() {
+        return
+    }
+    let recognizer = cw_cocoa_id(COCOA_TOUCH_CLASS as CPtr<CVoid>, "new")
+    if recognizer.is_null() {
+        cw_free_ptr(state as CPtr<u8>)
+        return
+    }
+    (*state).recognizer = recognizer
+    (*host).touch = state
+    let _ = cw_cocoa_set_ivar(recognizer, "_carrotHost", host as CPtr<CVoid>)
+    cw_cocoa_object(recognizer, "setTarget:", recognizer)
+    cw_cocoa_object(recognizer, "setDelegate:", recognizer)
+    let send = (*cw_cocoa_rt()).send
+    let set_action = send as c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>)
+    set_action(
+        recognizer,
+        cw_cocoa_sel("setAction:"),
+        cw_cocoa_sel("carrotDirectTouch:"),
+    )
+    let set_types = send as c fn(CPtr<CVoid>, CPtr<CVoid>, usize)
+    set_types(
+        recognizer,
+        cw_cocoa_sel("setAllowedTouchTypes:"),
+        1,
+    )
+    cw_cocoa_bool(recognizer, "setDelaysPrimaryMouseButtonEvents:", 0)
+    cw_cocoa_bool(recognizer, "setDelaysSecondaryMouseButtonEvents:", 0)
+    cw_cocoa_bool(recognizer, "setDelaysOtherMouseButtonEvents:", 0)
+    if cw_cocoa_responds(recognizer, "setCancellableByScrollGesture:") != 0 {
+        cw_cocoa_bool(recognizer, "setCancellableByScrollGesture:", 1)
+    }
+    cw_cocoa_object((*host).view, "addGestureRecognizer:", recognizer)
+}
+
+priv unsafe fn cw_cocoa_touch_detach(host: CPtr<CwCocoaWindow>) {
+    let state = (*host).touch
+    if state.is_null() {
+        return
+    }
+    let recognizer = (*state).recognizer
+    cw_cocoa_touch_cancel(host, 0)
+    (*host).touch = CPtr.null()
+    let _ = cw_cocoa_set_ivar(recognizer, "_carrotHost", CPtr.null())
+    cw_cocoa_object(recognizer, "setTarget:", CPtr.null())
+    cw_cocoa_object(recognizer, "setDelegate:", CPtr.null())
+    cw_cocoa_object((*host).view, "removeGestureRecognizer:", recognizer)
+    cw_cocoa_void(recognizer, "release")
+    cw_free_ptr(state as CPtr<u8>)
+}

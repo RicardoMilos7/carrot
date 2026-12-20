@@ -14,7 +14,7 @@
 use super::Outcome;
 use crate::package::{self, Workspace};
 use crate::{
-    CompileOptions, EntryMode, FrontEnd, SourceOverrides, emit_doc_test, front_end, front_end_seeded, render_options,
+    CompileOptions, EntryMode, FrontEnd, SourceOverrides, emit_program, front_end, front_end_seeded, render_options,
 };
 use carrot_diag::{Diagnostic, Diagnostics, FileId, Severity, SourceMap, Span};
 use carrot_doc::markdown::{self, Block, BlockLine};
@@ -667,14 +667,7 @@ fn build_one(
     }
     let checked = checked.expect("no errors means checking produced a program");
     let exe = dir.join("program").with_extension(crate::platform::exe_extension());
-    // The example links what the documented package and its dependencies link (`spec/packages.md`, PKG34).
-    // Wrapping moves the test target into a path dependency. Preserve the target's existing native-bridge
-    // permission by its canonical directory, not by accepting every dependency with an official name (#1729).
-    let entry = match &example.dep {
-        Dep::Package(dir) => Some(dir.as_path()),
-        Dep::File | Dep::None => None,
-    };
-    emit_doc_test(&checked, &sources, name, &exe, &doc_options, &rust_libs, &loaded, entry)?;
+    emit_program(&checked, &sources, name, &exe, &doc_options, &rust_libs, &loaded)?;
     Ok(Built::Exe(exe))
 }
 

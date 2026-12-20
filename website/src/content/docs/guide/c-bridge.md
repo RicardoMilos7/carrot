@@ -59,6 +59,8 @@ fn main() {
 `carrot bindgen` preserves typed function pointers, unions, packed records, and
 functions taking records by value. It still checks generated sizes and alignments.
 Bit-fields and unsupported anonymous layouts retain their byte representation.
+Macro constants understand Microsoft's `i64`/`ui64` literal suffixes from Windows
+headers as well as standard C suffixes, so generated modules match across hosts.
 `carrot bindgen --export` writes callback declarators and the matching C layouts.
 
 ## Generate bindings from a package build script

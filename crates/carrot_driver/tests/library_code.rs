@@ -171,10 +171,49 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).replace("\r\n", "\n")
 }
 
+/// Runs a freshly copied compiler. On Linux another test thread may fork while that copy is still open for
+/// writing, and its not-yet-exec'd child briefly holds the copy busy (`ETXTBSY`); wait for that child to exec.
+fn run_packaged_compiler(command: &mut Command) -> Output {
+    for _ in 0..200 {
+        match command.output() {
+            Ok(output) => return output,
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) => panic!("run the packaged compiler: {error}"),
+        }
+    }
+    panic!("run the packaged compiler: executable stayed busy");
+}
+
 fn run(exe: &Path) -> String {
     let out = Command::new(exe).output().expect("run the program");
     assert!(out.status.success(), "{}{}", text(&out.stdout), text(&out.stderr));
     text(&out.stdout)
+}
+
+#[test]
+fn exported_c_fn_in_a_library_dependency_is_defined_once() {
+    let dir = TempDir::new("exported-library");
+    dir.write("base/carrot.toml", "[package]\nname = \"base\"\nversion = \"0.1.0\"\nedition = \"2027\"\n");
+    dir.write(
+        "base/src/base.ct",
+        "c fn exported_answer(): i32 {\n    42\n}\n\nfn scaled(n: i64): i64 {\n    n * 2\n}\n",
+    );
+    dir.write(
+        "app/carrot.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nbase = { path = \"../base\" }\n",
+    );
+    dir.write(
+        "app/src/main.ct",
+        "use base.scaled\n\nc {\n    priv fn exported_answer(): i32\n}\n\nfn main() {\n    let answer = unsafe { exported_answer() }\n    println(\"{} {answer}\", scaled(5))\n}\n",
+    );
+    let exe = dir.0.join(if cfg!(windows) { "app.exe" } else { "app.out" });
+    let out = dir.carrot(&["build", "app", "-o", exe.to_str().expect("a UTF-8 path")], false);
+    let log = text(&out.stderr);
+    assert!(out.status.success(), "{log}");
+    assert!(!dir.archives().is_empty(), "the dependency archive was not built: {log}");
+    assert_eq!(run(&exe), "10 42\n");
 }
 
 #[test]
@@ -473,7 +512,7 @@ fn a_packaged_compiler_uses_the_std_it_came_with() {
             .env_remove("CARROT_NO_STD_CACHE")
             .env_remove("CARROT_STD_CACHE_DIR");
         command.env("CARROT_HOME", dir.0.join(release).join("home")).envs(variables.iter().cloned());
-        let out = command.output().expect("run the packaged compiler");
+        let out = run_packaged_compiler(&mut command);
         let log = text(&out.stderr);
         assert!(out.status.success(), "{log}");
         assert_eq!(run(&exe), "ok\n");
@@ -548,7 +587,7 @@ fn a_packaged_compiler_uses_the_official_packages_it_came_with() {
             .env_remove("CARROT_PACKAGES")
             .env_remove("CARROT_MAKE_BUNDLE");
         command.env("CARROT_HOME", dir.0.join(release).join("home")).envs(variables.iter().cloned());
-        let out = command.output().expect("run the packaged compiler");
+        let out = run_packaged_compiler(&mut command);
         let log = text(&out.stderr);
         assert!(out.status.success(), "{log}");
         (log.clone(), run(&exe))
@@ -658,11 +697,10 @@ fn parallel_library_and_program_builds_match_single_job() {
     }
 }
 
-/// Only a loaded official package gets its compiler-supplied object. An ordinary dependency called `gpu` cannot
-/// opt into it by name. Even a relocated official directory supplies no native code: the invalid C here must
-/// never be compiled by the installed driver.
+/// Official packages no longer embed compiler-compiled C shims. A `native/*.c` file in an official package
+/// directory (or an ordinary dependency named like one) must never be compiled by the installed driver.
 #[test]
-fn native_objects_belong_to_resolved_official_packages() {
+fn official_packages_do_not_embed_c_shims() {
     let dir = TempDir::new("official-native");
     let manifest = "[package]\nname = \"gpu\"\nversion = \"0.1.0\"\nedition = \"2027\"\n";
     for root in ["official", "other"] {
@@ -686,48 +724,26 @@ fn native_objects_belong_to_resolved_official_packages() {
             .expect("build a static library");
         assert!(out.status.success(), "{}", text(&out.stderr));
         let bytes = fs::read(&archive).expect("a static archive");
-        // ar and lib.exe both record the object member's name verbatim.
         let includes = |name: &str| {
             let member = format!("carrot_{name}.{}", if cfg!(windows) { "obj" } else { "o" });
             bytes.windows(member.len()).any(|window| window == member.as_bytes())
         };
-        assert_eq!(includes("gpu"), official);
-        assert!(!includes("fonts") && !includes("radish"));
+        assert!(!includes("gpu") && !includes("fonts") && !includes("radish") && !includes("window"));
     }
 }
 
 /// The test target can be a checkout or a source-test copy, neither matching the installed packages directory.
-/// Its wrapper must retain that exact entry's bundled bridge, with no display, font, or GPU provider required.
+/// Its wrapper must preserve doc and unit test identity for official and ordinary package names alike.
 #[test]
-fn native_doc_tests_keep_the_tested_entry_identity() {
-    let dir = TempDir::new("native-doc-entry");
-    let fixtures = [
-        ("fonts", "carrot_fonts_close(handle: CPtr<CVoid>)", "carrot_fonts_close(CPtr.null())"),
-        ("gpu", "cgp_release(handle: CPtr<CVoid>)", "cgp_release(CPtr.null())"),
-        ("radish", "carrot_ui_close(id: u32)", "carrot_ui_close(0)"),
-        // The extra link input must not change ordinary packages' doc or unit tests.
-        ("plain", "", ""),
-    ];
-    for (name, signature, call) in fixtures {
-        let manifest = format!(
-            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\
-             [target.linux.link]\nlibs = [\"dl\"]\n"
-        );
-        // Radish's shim calls the window package's, so its libraries are those of both manifests.
-        let manifest = if name == "radish" {
-            format!(
-                "{manifest}[target.windows.link]\n\
-                 libs = [\"user32\", \"gdi32\", \"shell32\", \"imm32\", \"ole32\", \"uuid\"]\n"
-            )
-        } else {
-            manifest
-        };
-        let native = if signature.is_empty() { String::new() } else { format!("c {{\n    priv fn {signature}\n}}\n") };
-        let probe = if call.is_empty() { String::new() } else { format!("    unsafe {{ {call} }}\n") };
+fn official_doc_tests_keep_the_tested_entry_identity() {
+    let dir = TempDir::new("official-doc-entry");
+    let fixtures = ["fonts", "gpu", "radish", "plain"];
+    for name in fixtures {
+        let manifest = format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n");
         let source = format!(
-            "//! ```\n//! use {name}.probe\n//! probe()\n//! ```\n\n\
-             {native}\nfn probe() {{\n{probe}}}\n\n\
-             test \"unit native bridge\" {{\n    probe()\n}}\n"
+            "//! ```\n//! use {name}.probe\n//! let _ = probe()\n//! ```\n\n\
+             fn probe(): i32 {{\n    42\n}}\n\n\
+             test \"unit official package\" {{\n    assert_eq(probe(), 42)?\n}}\n"
         );
         let original = format!("checkout/packages/{name}");
         let copied = format!("source-test-copy/{name}");
@@ -758,7 +774,7 @@ fn native_doc_tests_keep_the_tested_entry_identity() {
                         .env_remove("CARROT_NO_STD_CACHE")
                         .env_remove("CARROT_STD_CACHE_DIR")
                         .output()
-                        .expect("run native package tests with installed-style package lookup");
+                        .expect("run official package tests with installed-style package lookup");
                     let log = format!("{}\n{}", text(&out.stdout), text(&out.stderr));
                     assert!(out.status.success(), "{target}, release={release}, doc={doc_only}:\n{log}");
                     let expected = if doc_only { "1 passed" } else { "2 passed" };

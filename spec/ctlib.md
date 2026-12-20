@@ -194,6 +194,8 @@ archive of `std` also has the generated runtime and the task runtime. The object
   and then compiles it.
 - The runtime's functions and variables are in `std`'s archive, so a program has one standard-output buffer, one
   allocator, and one scheduler.
+- An exported `c fn` of a library package is not defined by its archive: the program that uses that package defines
+  its plain C symbol itself, so the archive stays declaration-only for it and the linked objects never define it twice.
 - A library's statics are the program's, whose static initializer sets them; the archives declare them.
 - A type's runtime identity in an `any` is a hash of the type, not its index in the program.
 
@@ -225,7 +227,7 @@ earlier library. A call that was not inlined goes to the optimized archive; copi
 whole libraries instead of the functions the program reaches, and hello world took about 1.4 times as long to build, for
 a program of the same size.
 
-Tests: `crates/carrot_driver/tests/library_code.rs`.
+Tests: `crates/carrot_driver/tests/library_code.rs` (including an exported `c fn` in a library dependency).
 
 **CL15. What a program takes from an archive.** An archive has up to 64 members, and each function has a section of
 its own (a COMDAT on Windows), so the linker leaves out what the program does not reach: the MSVC linker by default,

@@ -1,0 +1,219 @@
+//! Pure Carrot ports of the checked codec behavior in the former Linux C
+//! fixtures (`linux_desktop.c` and `portal.c`). No D-Bus, GIO, or desktop is
+//! opened.
+
+priv use std.cstring.{CStr, CString}
+
+priv use native_common.{
+    CW_MESSAGE_ERROR,
+    CW_MESSAGE_INFO,
+    CW_MESSAGE_WARNING,
+    CW_THEME,
+    CwEvent,
+    cw_free_ptr,
+    cw_zalloc,
+}
+priv use native_linux_services.{
+    CwDesktop,
+    cw_desktop_dark,
+    cw_desktop_theme,
+    cw_message_arguments,
+    cw_portal_filters,
+    cw_portal_parent,
+    cw_portal_path,
+}
+
+test "native linux portal path and parent and filter codecs match the C checks" {
+    let mut path: [CChar; 256] = [0; 256]
+    let sender = CString.from(":1.42")
+    let token = CString.from("carrot_9")
+    assert_eq(
+        unsafe { cw_portal_path((&mut path[0]) as CPtr<CChar>, 256, sender.as_ptr(), token.as_ptr()) },
+        1,
+    )?
+    let written = unsafe { CStr.to_string((&path[0]) as CPtr<CChar>) }
+    assert_eq(written.as_str(), "/org/freedesktop/portal/desktop/request/1_42/carrot_9")?
+    assert_eq(
+        unsafe { cw_portal_path((&mut path[0]) as CPtr<CChar>, 8, sender.as_ptr(), token.as_ptr()) },
+        0,
+    )?
+    let bad_sender = CString.from(":1/42")
+    let bad_sender2 = CString.from("org.example.App")
+    let bad_token = CString.from("bad/token")
+    assert_eq(
+        unsafe { cw_portal_path((&mut path[0]) as CPtr<CChar>, 256, bad_sender.as_ptr(), token.as_ptr()) },
+        0,
+    )?
+    assert_eq(
+        unsafe { cw_portal_path((&mut path[0]) as CPtr<CChar>, 256, bad_sender2.as_ptr(), token.as_ptr()) },
+        0,
+    )?
+    assert_eq(
+        unsafe { cw_portal_path((&mut path[0]) as CPtr<CChar>, 256, sender.as_ptr(), bad_token.as_ptr()) },
+        0,
+    )?
+
+    let empty = CString.from("")
+    let x11 = CString.from("x11:3f8a")
+    let wayland = CString.from("wayland:foreign_1")
+    let zero_x11 = CString.from("x11:0")
+    let bad_x11 = CString.from("x11:not-hex")
+    let empty_wayland = CString.from("wayland:")
+    assert_eq(unsafe { cw_portal_parent(empty.as_ptr()) }, 1)?
+    assert_eq(unsafe { cw_portal_parent(x11.as_ptr()) }, 1)?
+    assert_eq(unsafe { cw_portal_parent(wayland.as_ptr()) }, 1)?
+    assert_eq(unsafe { cw_portal_parent(zero_x11.as_ptr()) }, 0)?
+    assert_eq(unsafe { cw_portal_parent(bad_x11.as_ptr()) }, 0)?
+    assert_eq(unsafe { cw_portal_parent(empty_wayland.as_ptr()) }, 0)?
+
+    let valid = "Text and archives\0txt;tar.gz\0Image é雪\0png\0"
+    let mut bytes = valid.as_bytes().to_list()
+    assert_eq(
+        unsafe { cw_portal_filters((&mut bytes[0]) as CPtr<CChar>, bytes.len(), CPtr.null()) },
+        1,
+    )?
+    let trailing = "Text\0txt;\0"
+    let empty_pattern = "Text\0txt;;png\0"
+    let glob_input = "Text\0*.txt\0"
+    let bad_component = "Text\0tar..gz\0"
+    let all = "All\0*\0"
+    let invalid_utf8: [u8; 4] = [0xff, 0, 42, 0]
+    for bad in [trailing, empty_pattern, glob_input, bad_component] {
+        let mut data = bad.as_bytes().to_list()
+        assert_eq(
+            unsafe { cw_portal_filters((&mut data[0]) as CPtr<CChar>, data.len(), CPtr.null()) },
+            0,
+        )?
+    }
+    let mut data = all.as_bytes().to_list()
+    assert_eq(unsafe { cw_portal_filters((&mut data[0]) as CPtr<CChar>, data.len(), CPtr.null()) }, 1)?
+    assert_eq(
+        unsafe { cw_portal_filters((&invalid_utf8[0]) as CPtr<CChar>, invalid_utf8.len(), CPtr.null()) },
+        0,
+    )?
+}
+
+test "native linux desktop theme helper reports each known change once" {
+    let desktop = unsafe { cw_zalloc(1, CwDesktop.size()) as CPtr<CwDesktop> }
+    let event = unsafe { cw_zalloc(1, CwEvent.size()) as CPtr<CwEvent> }
+    assert(unsafe { !desktop.is_null() && !event.is_null() })?
+    assert_eq(unsafe { cw_desktop_dark(desktop, 0) }, 0)?
+    assert_eq(unsafe { cw_desktop_dark(desktop, 1) }, 1)?
+    unsafe {
+        (*desktop).known = 1
+        (*desktop).dark = 1
+    }
+    let mut shown: i32 = 0
+    assert_eq(unsafe { cw_desktop_dark(desktop, 0) }, 1)?
+    assert_eq(
+        unsafe { cw_desktop_theme(desktop, &mut shown as CPtr<i32>, 7, event) },
+        1,
+    )?
+    assert_eq(shown, 1)?
+    assert_eq(unsafe { (*event).kind }, CW_THEME)?
+    assert_eq(unsafe { (*event).window }, 7)?
+    assert_eq(unsafe { (*event).a }, 1)?
+    assert_eq(unsafe { cw_desktop_theme(desktop, &mut shown as CPtr<i32>, 7, event) }, 0)?
+    unsafe { (*desktop).dark = 0 }
+    assert_eq(
+        unsafe { cw_desktop_theme(desktop, &mut shown as CPtr<i32>, 9, event) },
+        1,
+    )?
+    assert_eq(shown, 0)?
+    assert_eq(unsafe { (*event).window }, 9)?
+    assert_eq(unsafe { (*event).a }, 0)?
+    assert_eq(unsafe { cw_desktop_theme(desktop, &mut shown as CPtr<i32>, 9, event) }, 0)?
+    unsafe {
+        cw_free_ptr(event as CPtr<u8>)
+        cw_free_ptr(desktop as CPtr<u8>)
+    }
+}
+
+test "native linux message box argument vectors quote text for zenity and kdialog" {
+    let mut argv: [CPtr<CChar>; 8] = unsafe { [CPtr.null(); 8] }
+    let title = CString.from("A & B")
+    let text = CString.from("a\\n<b> 🥕\nline")
+    assert_eq(
+        unsafe {
+            cw_message_arguments(
+                0,
+                CW_MESSAGE_WARNING,
+                77,
+                title.as_ptr(),
+                text.as_ptr(),
+                (&mut argv[0]) as CPtr<CPtr<CChar>>,
+            )
+        },
+        1,
+    )?
+    let expected: [String; 6] = [
+        String.from("zenity"),
+        String.from("--title=A & B"),
+        String.from("--warning"),
+        String.from("--no-markup"),
+        String.from("--text=a\\\\n<b> 🥕\nline"),
+        String.from("--attach=77"),
+    ]
+    let mut i: usize = 0
+    while i < 6 {
+        let actual = unsafe { CStr.to_string(argv[i]) }
+        assert_eq(actual.as_str(), expected[i].as_str())?
+        i += 1
+    }
+    assert(unsafe { argv[6].is_null() })?
+    for i in 1..6 {
+        unsafe { cw_free_ptr(argv[i as usize] as CPtr<u8>) }
+    }
+
+    let ktitle = CString.from("--title")
+    let ktext = CString.from("<b>&\\n\nend")
+    assert_eq(
+        unsafe {
+            cw_message_arguments(
+                1,
+                CW_MESSAGE_ERROR,
+                0,
+                ktitle.as_ptr(),
+                ktext.as_ptr(),
+                (&mut argv[0]) as CPtr<CPtr<CChar>>,
+            )
+        },
+        1,
+    )?
+    let kexpected: [String; 3] = [
+        String.from("kdialog"),
+        String.from("--title=--title"),
+        String.from("--error=<html>&lt;b&gt;&amp;&#92;n<br>end"),
+    ]
+    let mut j: usize = 0
+    while j < 3 {
+        let actual = unsafe { CStr.to_string(argv[j]) }
+        assert_eq(actual.as_str(), kexpected[j].as_str())?
+        j += 1
+    }
+    assert(unsafe { argv[3].is_null() })?
+    for j in 1..3 {
+        unsafe { cw_free_ptr(argv[j as usize] as CPtr<u8>) }
+    }
+
+    let empty = CString.from("")
+    assert_eq(
+        unsafe {
+            cw_message_arguments(
+                0,
+                CW_MESSAGE_INFO,
+                0,
+                empty.as_ptr(),
+                empty.as_ptr(),
+                (&mut argv[0]) as CPtr<CPtr<CChar>>,
+            )
+        },
+        1,
+    )?
+    let info = unsafe { CStr.to_string(argv[2]) }
+    assert_eq(info.as_str(), "--info")?
+    assert(unsafe { argv[5].is_null() })?
+    for i in 1..5 {
+        unsafe { cw_free_ptr(argv[i as usize] as CPtr<u8>) }
+    }
+}
