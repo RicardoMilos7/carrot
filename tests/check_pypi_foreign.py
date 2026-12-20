@@ -161,6 +161,10 @@ def verify(carrot, root):
     cp = ".".join(map(str, sys.version_info[:3]))
     assert sys.implementation.name == "cpython" and sys.version_info >= (3, 9)
     project = root / "valid"
+    if os.name == "nt":
+        # Exercise the native Win32 limit regardless of the runner's temp root.
+        padding = max(0, 100 - len(os.fspath(project)))
+        project = root / ("valid" + "p" * padding)
     project_init(project, cp, stub="types-carrot-fixture==2.0")
     mirror = project / "mirror"
     mirror.mkdir()
@@ -334,6 +338,12 @@ class UnexpectedContext:
     assert not marker.exists() and not pth_marker.exists()
     assert lock.read_bytes() == pinned
     entries = json.loads(next((project / "target").glob("carrot/foreign/v1/*/index.json")).read_text())
+    if os.name == "nt":
+        [manifest] = (project / "target").glob("carrot/foreign/v1/*/fixture/*/python-site.json")
+        site = json.loads(manifest.read_text(encoding="utf-8"))["site"]
+        namespace = '\\\\?\\'
+        assert site.startswith(namespace), site
+        assert len(site[len(namespace):]) > 260 and Path(site).is_dir(), site
     origins = entries["modules"][0]["origins"]
     assert any(o["item"] == "exact" and o["line"] == 9 and o["column"] == 5 and o["file"].endswith("carrot_fixture-stubs/__init__.pyi") for o in origins), origins
     verify_callable(

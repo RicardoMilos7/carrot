@@ -408,6 +408,13 @@ impl Solver {
     }
 }
 
+/// The staging directory comes from a canonicalized project path. On Windows,
+/// keep its verbatim prefix for actual filesystem access, not diagnostics:
+/// the isolated wheel layout can exceed MAX_PATH before any filename.
+fn runtime_path(path: &Path) -> Result<&str, String> {
+    path.to_str().ok_or_else(|| format!("Python runtime path is not representable as UTF-8: {}", path.display()))
+}
+
 pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, String> {
     for (key, value) in &dep.options {
         if !matches!(
@@ -563,10 +570,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
     let adapter = site.parent().unwrap().join("adapter.py");
     let generated = binding::generate(&module, &sampled, &site, &adapter, interpreter, python)?;
     atomic_write(&adapter, generated.adapter.as_bytes())?;
-    let site_index = Json::obj()
-        .with("site", carrot_query::package::source_path_text(&site))
-        .with("python", python)
-        .with("module", module);
+    let site_index = Json::obj().with("site", runtime_path(&site)?).with("python", python).with("module", module);
     atomic_write(&cx.cache.join("python-site.json"), site_index.to_text().as_bytes())?;
     let inputs = std::iter::once(adapter).chain(artifacts.iter().map(|a| solver.cache.join(&a.sha256))).collect();
     Ok(Prepared {

@@ -130,6 +130,12 @@ fn literal(s: &str) -> String {
     Json::from(s).to_text()
 }
 
+/// Unlike the adapter's Python string literal, a Carrot literal treats braces
+/// as interpolation, including when a workspace directory contains them.
+fn carrot_literal(s: &str) -> String {
+    literal(s).replace('{', "{{").replace('}', "}}")
+}
+
 fn parse_type(mut src: &str, depth: u8, known: &BTreeSet<String>) -> Result<Ty, String> {
     if depth > 12 {
         return Err("type nesting exceeds 12".into());
@@ -703,9 +709,9 @@ pub(super) fn generate(
             column: 7,
         }));
     }
-    let site = carrot_query::package::source_path_text(site);
-    let adapter = carrot_query::package::source_path_text(adapter);
-    let locations = [interpreter, &adapter, &site, python];
+    let site = super::runtime_path(site)?;
+    let adapter = super::runtime_path(adapter)?;
+    let locations = [interpreter, adapter, site, python];
     if locations.iter().any(|s| s.chars().any(|c| c.is_control())) {
         return Err("Python runtime path or pin contains control characters".into());
     }
@@ -725,15 +731,15 @@ pub(super) fn generate(
     let _ = writeln!(
         ct,
         "\n/// Open the exact pinned CPython runtime with the isolated dependency wheels.\nfn distribution(): Result<Module> {{\n    Module.open_distribution({}, {}, {}, {})\n}}",
-        literal(interpreter),
-        literal(&adapter),
-        literal(&site),
-        literal(python)
+        carrot_literal(interpreter),
+        carrot_literal(adapter),
+        carrot_literal(site),
+        carrot_literal(python)
     );
     let _ = writeln!(
         ct,
         "\n/// Directory containing the verified, isolated wheel import root.\nfn python_import_path(): str {{ {} }}",
-        literal(&site)
+        carrot_literal(site)
     );
     ct.push_str(
         "\npriv struct CarrotPythonCall<T>: Serialize {\n    name: String,\n    arguments: T,\n}\n\n\
@@ -925,6 +931,20 @@ mod tests {
         assert!(!f["get_clash"].as_ref().unwrap().constant);
         assert!(!f.contains_key("get_dynamic"));
         assert!(notes.iter().any(|note| note.contains("conflicts")));
+    }
+
+    #[test]
+    fn runtime_paths_keep_windows_namespace_and_escape_workspace_braces() {
+        let path = format!(r"\\?\C:\agent\{{work}}\{}\site", "x".repeat(252));
+        let adapter = format!("{path}\\adapter.py");
+        let generated =
+            generate("demo", &BTreeMap::new(), Path::new(&path), Path::new(&adapter), "", "3.12.16").unwrap();
+        assert!(path.len() > 260);
+        let escaped_site = literal(&path).replace("{work}", "{{work}}");
+        assert!(generated.source.contains(&escaped_site));
+        let escaped_adapter = literal(&adapter).replace("{work}", "{{work}}");
+        assert!(generated.source.contains(&escaped_adapter));
+        assert!(escaped_site.contains(r"\\\\?\\C:"));
     }
 
     #[test]
