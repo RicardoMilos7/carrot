@@ -74,6 +74,54 @@ function floatText(value, precision, single) {
     return sign + shortest;
 }
 
+// The guest float parser has already validated the Carrot decimal grammar.
+function parseFloat64(bytes) {
+    if (bytes.length <= 4096) {
+        const word = utf8.decode(bytes);
+        const lower = word.toLowerCase();
+        if (lower === "inf" || lower === "+inf" || lower === "infinity" || lower === "+infinity") return Infinity;
+        if (lower === "-inf" || lower === "-infinity") return -Infinity;
+        return Number(word); // ECMAScript rounds decimal input to binary64.
+    }
+
+    // Bound the host's temporary text for huge mantissas and exponents. A
+    // binary64 rounding midpoint needs at most 309 integer digits and 1075
+    // fractional digits. Retaining 1500 significant digits plus a sticky
+    // digit therefore leaves the result on the same side of every midpoint.
+    let at = 0;
+    const negative = bytes[0] === 45;
+    if (negative || bytes[0] === 43) at++;
+    let digits = "";
+    let integerDigits = 0;
+    let leadingZeroes = 0;
+    let fraction = false;
+    let sticky = false;
+    for (; at < bytes.length && (bytes[at] | 32) !== 101; at++) {
+        const c = bytes[at];
+        if (c === 46) { fraction = true; continue; }
+        if (!fraction) integerDigits++;
+        if (digits.length === 0 && c === 48) leadingZeroes++;
+        else if (digits.length < 1500) digits += String.fromCharCode(c);
+        else if (c !== 48) sticky = true;
+    }
+    if (digits.length === 0) return negative ? -0 : 0;
+    let exponent = 0;
+    if (at < bytes.length) {
+        at++;
+        const minus = bytes[at] === 45;
+        if (minus || bytes[at] === 43) at++;
+        // Excess magnitude cannot be cancelled by any in-range mantissa.
+        const limit = bytes.length + 4096;
+        for (; at < bytes.length && exponent < limit; at++) {
+            exponent = Math.min(limit, exponent * 10 + bytes[at] - 48);
+        }
+        if (minus) exponent = -exponent;
+    }
+    const scale = exponent + integerDigits - leadingZeroes - 1;
+    const tail = digits.slice(1) + (sticky ? "1" : "");
+    return Number((negative ? "-" : "") + digits[0] + "." + tail + "e" + scale);
+}
+
 // Correctly rounded IEEE fused multiply-add, for engines without a hardware
 // FMA API. Multiply the exact significands, add before rounding, then round
 // once to the target width. The largest intermediates are bounded by the
@@ -419,6 +467,11 @@ export async function instantiate(source = DEFAULT_SOURCE, options = {}) {
                 }
                 return 0;
             } catch { return BAD_ARGUMENT; }
+        },
+        parse_f64(ptr, len) {
+            const bytes = span(ptr, len);
+            if (bytes === null || len === 0) return NaN;
+            return parseFloat64(bytes);
         },
         format_float(value, precision, single, ptr, capacity) {
             if (precision < -1 || precision > 100 || capacity < 0) return BAD_ARGUMENT;

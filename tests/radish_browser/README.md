@@ -39,6 +39,9 @@ python3 tests/check_radish_browser.py --site-only \
   --site-dir website/dist --site-base /carrot/nightly/
 ```
 
+Add `--require-webgpu` to also start the counter and asset studio in Auto
+and verify their live WebGPU rendering paths and interaction.
+
 Manual checks still recommended: native screen-reader traversal with
 VoiceOver or NVDA, installation-specific IME and on-screen keyboards,
 hardware GPU and external monitor density changes. Record the browser

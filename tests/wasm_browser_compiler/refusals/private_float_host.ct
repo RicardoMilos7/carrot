@@ -1,0 +1,4 @@
+// Fixed runtime imports cannot be called directly from application code.
+fn main() {
+    let _ = unsafe { __browser_parse_f64(CPtr<u8>.null(), 0) } //~ E0002
+}

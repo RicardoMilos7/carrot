@@ -57,3 +57,8 @@ unavailable WebGPU adapter is not a GPU pass. Canvas 2D must still run in
 that case. Website examples should use built Carrot applications rather
 than matching JavaScript mockups, and show a useful fallback while assets
 are unavailable. Report tested browsers and any limitations separately.
+
+Browser builds linked with the official GPU package reserve a 1 MiB guest
+stack for normal UI layout and event dispatch, including when a Radish app
+selects Canvas 2D at runtime. Ordinary non-GPU browser builds keep the
+linker's default stack size.

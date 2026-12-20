@@ -33,6 +33,7 @@ LEGACY_TARGET = ("--target", "wasm32-unknown-unknown")
 PROGRAMS = tuple(item for item in WASI_PROGRAMS if item != "m24_stdlib/io_stdin_read_bytes.ct")
 UNIT_TESTS = tuple(item for item in WASI_UNIT_TESTS if not item[0].startswith("wasm/")) + (
     ("m24_stdlib/float_math_exact.ct", "", 4),
+    ("m24_stdlib/float_parse_binary64.ct", "", 4),
 )
 
 

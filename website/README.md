@@ -10,7 +10,8 @@ The site uses [Bun](https://bun.sh) as its package manager and script runner. Ha
 Carrot compiler built from this checkout and a WebAssembly linker available
 (`cargo build --profile ci` at the repository root; `wasm-ld` on `PATH` or
 `CARROT_WASM_LD` pointing to it). Set `CARROT` if using a compiler outside
-the checkout. Then:
+the checkout. Set `CARROT_HOME` to an external cache directory to reuse the
+standard-library artifacts across site builds. Then:
 
 ```console
 $ cd website

@@ -77,7 +77,7 @@ def run_profile(carrot, engine, browser, mode, root, env, require_webgpu):
     print(f"{mode} ({elapsed:.1f} s compile): {observed}", flush=True)
 
 
-def check_site(engine, browser, dist, base, root, env):
+def check_site(engine, browser, dist, base, root, env, require_webgpu):
     require((dist / "radish" / "examples" / "index.html").is_file(), f"no built Radish gallery in {dist}")
     segments = base.strip("/").split("/")
     require(all(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", part) for part in segments),
@@ -94,10 +94,14 @@ def check_site(engine, browser, dist, base, root, env):
         shutil.copytree(dist, mount)
     for script in ("site.mjs", "example_interactions.mjs"):
         shutil.copyfile(FIXTURES / script, folder / script)
-    (folder / "site-config.mjs").write_text("export const base = " + json.dumps(base) + ";\n", encoding="utf-8")
+    (folder / "site-config.mjs").write_text(
+        "export const base = " + json.dumps(base) + ";\n"
+        + f"export const requireWebGpu = {str(require_webgpu).lower()};\n",
+        encoding="utf-8",
+    )
     print(in_browser(engine, browser, folder, "site.mjs",
                      "Every live Radish website example rendered; counter interaction, restart and teardown passed",
-                     root, env), flush=True)
+                     root, env, chromium_gpu=require_webgpu), flush=True)
 
 
 def main():
@@ -137,7 +141,7 @@ def main():
             for mode in args.profile or ("debug", "release"):
                 run_profile(carrot, engine, browser, mode, root, env, args.require_webgpu)
         if args.site_dir:
-            check_site(engine, browser, args.site_dir.resolve(strict=True), args.site_base, root, env)
+            check_site(engine, browser, args.site_dir.resolve(strict=True), args.site_base, root, env, args.require_webgpu)
     return 0
 
 

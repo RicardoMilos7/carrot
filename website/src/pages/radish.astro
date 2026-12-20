@@ -46,6 +46,7 @@ const featured = [
     },
     {
         file: 'tasks',
+        live: 'persisted-tasks',
         tag: 'App · Capture',
         doc: 'testing',
         title: 'Persisted tasks',
@@ -55,6 +56,7 @@ const featured = [
     },
     {
         file: 'navigation',
+        live: 'screen-stack',
         tag: 'Screen history · Capture',
         doc: '#navigate-between-screens',
         title: 'Navigate back to a draft',
@@ -82,6 +84,7 @@ const featured = [
     },
     {
         file: 'delivery-date',
+        live: 'delivery-calendar',
         tag: 'Forms · Capture',
         doc: 'forms',
         title: 'Keyboard calendar',
@@ -239,6 +242,9 @@ const guides = [
                         <figcaption>
                             <a href={guideHref(capture.doc)}>{capture.title} <span aria-hidden="true">↗</span></a>
                             <p>{capture.desc}</p>
+                            {capture.live && (
+                                <a class="dui-text-link" href={radish(`examples/#${capture.live}`)}>Try the browser demo <span aria-hidden="true">↗</span></a>
+                            )}
                         </figcaption>
                     </figure>
                 ))}

@@ -74,6 +74,11 @@ fn link_arguments(objects: &[PathBuf], output: &Path, opts: &LinkOptions) -> Vec
     .to_vec();
     args.push(output.into());
     args.extend(objects.iter().map(OsString::from));
+    // UI render and event stacks are deeper than the linker's 64 KiB default.
+    // Keep freestanding programs without the GPU package on their existing memory budget.
+    if opts.browser_webgpu {
+        args.extend(["-z".into(), "stack-size=1048576".into()]);
+    }
     if opts.strip {
         args.push("--strip-all".into());
     }

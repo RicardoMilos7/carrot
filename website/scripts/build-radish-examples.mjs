@@ -65,7 +65,7 @@ try {
         ...process.env,
         CARROT_PACKAGES: resolve(repo, 'packages'),
         CARROT_TARGET_DIR: join(staging, 'target'),
-        CARROT_HOME: join(staging, 'home'),
+        CARROT_HOME: process.env.CARROT_HOME ? resolve(process.env.CARROT_HOME) : join(staging, 'home'),
         CARROT_JOBS: process.env.CARROT_JOBS || '2',
     };
     for (const entry of ['packages/radish/browser/host.mjs', 'packages/javascript/browser/interop.mjs']) {

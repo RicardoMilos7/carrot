@@ -358,8 +358,10 @@ The grammar is an optional sign, then `digits`, `digits.digits`, `.digits`, or `
 (`e` or `E`, an optional sign, digits); or `inf`, `infinity`, `nan` in any letter case after the optional sign. An empty
 text is `Empty`; everything else that does not match, including spaces around the number, a second point, a `0x`
 prefix, and an exponent without digits, is `Invalid`. A number past the range of the type is infinity and one below it is
-zero, as in C. The value is the correctly rounded one (it is computed by the C library's `strtod`/`strtof` after the
-grammar check), so a float written with `to_string`, which is the shortest text that reads back as the same number
+zero with its sign preserved. Native and WASI builds use the C library's `strtod`/`strtof` after the grammar check.
+On `wasm32-browser`, `f64.parse` uses the browser runtime's locale-independent decimal-to-binary64 conversion; it
+uses the same grammar and does not import a C library. A float written with `to_string`, which is the shortest text
+that reads back as the same number
 (`format.md`, FM7), parses back to the same float: `f64.parse(x.to_string()) == x` for every finite `x`.
 
 ### Float functions (issue #703)
