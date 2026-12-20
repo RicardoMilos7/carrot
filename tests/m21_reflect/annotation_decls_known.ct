@@ -1,0 +1,105 @@
+//@ run
+//> 12 runs
+//> skipped
+//> 30
+//> Left Right
+//> field i32 4
+
+// `a.field.Type` in generic bodies, behind the conditions the checker decides, and from functions and fields
+// (spec/reflection.md, RFL11, RFL18, RFL22).
+
+interface Make {
+    fn make(n: i32): Self
+    fn show(self): String
+}
+
+annotation Task {
+    input: Option<type impl Make> = Option.None
+    size: Option<type> = Option.None
+}
+
+struct Job {
+    n: i32
+}
+
+Job: Make {
+    fn make(n: i32): Job {
+        Job { n: n }
+    }
+
+    fn show(self): String {
+        "{self.n} runs"
+    }
+}
+
+#[Task(input: Job)]
+struct WithInput {}
+
+#[Task]
+struct WithoutInput {}
+
+// The constraint is all the symbolic check knows of the type, and it is enough for its methods.
+fn run<T>(): String {
+    let task = T.get<Task>().unwrap()
+    if task.input.is_some() {
+        let value = task.input.Type.make(12)
+        value.show()
+    } else {
+        "skipped".to_string()
+    }
+}
+
+fn size_of<T>(): usize {
+    let task = T.get<Task>().expect("a task")
+    if task.size.is_none() {
+        0
+    } else {
+        task.size.Type.size
+    }
+}
+
+annotation Both {
+    first: struct
+    second: struct impl Pair<first>
+}
+
+interface Pair<T> {
+    fn join(self, other: T): String
+}
+
+struct Left {}
+
+struct Right {}
+
+Right: Pair<Left> {
+    fn join(self, other: Left): String {
+        "Left Right".to_string()
+    }
+}
+
+#[Both(Left, Right)]
+fn linked(): i32 {
+    30
+}
+
+struct Row {
+    #[Task(size: i32)]
+    id: i32
+}
+
+fn main() {
+    println(run<WithInput>())
+    println(run<WithoutInput>())
+    println("{linked()}")
+    let both = linked.get<Both>().unwrap()
+    let first: both.first.Type = Left {}
+    let second: both.second.Type = Right {}
+    println(second.join(first))
+    for field in Row.fields {
+        if field.has<Task>() {
+            let task = field.get<Task>().unwrap()
+            println("field {task.size.unwrap().name} {task.size.Type.size}")
+        }
+    }
+    assert(size_of<WithInput>() == 0)
+}

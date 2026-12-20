@@ -182,6 +182,7 @@ fn names_opaque(ty: &ast::Type) -> bool {
         TypeKind::Projection(p) => names_opaque(&p.self_ty),
         TypeKind::Tuple(ts) => ts.iter().any(names_opaque),
         TypeKind::SelfType | TypeKind::Unit | TypeKind::Const(_) | TypeKind::Never | TypeKind::Infer => false,
+        TypeKind::Decl(_) => false,
     }
 }
 

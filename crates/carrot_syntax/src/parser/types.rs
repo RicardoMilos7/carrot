@@ -170,12 +170,80 @@ impl Parser<'_> {
                 self.bump();
                 Ok(Type { kind: TypeKind::Infer, span: start })
             }
+            TokenKind::Type | TokenKind::Struct | TokenKind::Enum | TokenKind::Fn if self.decl_types => {
+                let saved = std::mem::replace(&mut self.decl_types, false);
+                let parsed = self.decl_type();
+                self.decl_types = saved;
+                let kind = TypeKind::Decl(Box::new(parsed?));
+                Ok(Type { kind, span: start.to(self.prev_span()) })
+            }
             TokenKind::Reserved(_) => {
                 self.ident("a type")?;
                 unreachable!()
             }
             _ => Err(self.unexpected("a type")),
         }
+    }
+
+    /// What an annotation field that takes a declaration accepts (`spec/reflection.md`, RFL20): `type`, `struct`, or
+    /// `enum`, each with an optional `impl A + B | C`, or `fn(A): R`.
+    fn decl_type(&mut self) -> PResult<DeclType> {
+        let kind = match self.bump().kind {
+            TokenKind::Type => DeclKind::Type,
+            TokenKind::Struct => DeclKind::Struct,
+            TokenKind::Enum => DeclKind::Enum,
+            _ => {
+                self.open(&TokenKind::LParen, false)?;
+                let mut params = Vec::new();
+                while !self.at(&TokenKind::RParen) {
+                    params.push(self.ty()?);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.close(&TokenKind::RParen)?;
+                let ret = if self.eat(&TokenKind::Colon) { Some(self.ty()?) } else { None };
+                return Ok(DeclType { kind: DeclKind::Fn { params, ret }, bounds: Vec::new() });
+            }
+        };
+        let mut bounds = Vec::new();
+        if self.eat(&TokenKind::Impl) {
+            loop {
+                let mut all = vec![self.ty()?];
+                while self.eat(&TokenKind::Plus) {
+                    all.push(self.ty()?);
+                }
+                bounds.push(all);
+                if !self.eat(&TokenKind::Pipe) {
+                    break;
+                }
+            }
+        }
+        Ok(DeclType { kind, bounds })
+    }
+
+    /// The value of an annotation argument or field default. A path with type arguments (`Pair<i32, bool>`,
+    /// `shapes.make<i32>`) names a declaration there and needs no `(`, `.`, or `{` after it, as it does in any other
+    /// expression (`spec/reflection.md`, RFL20).
+    pub(super) fn annotation_value_expr(&mut self) -> PResult<Expr> {
+        if !crate::lookahead::decl_ref_ahead(&self.toks, self.pos) {
+            return self.expr();
+        }
+        let name = self.ident("a name")?;
+        let start = name.span;
+        let mut e = Expr { kind: ExprKind::Name { name, args: Vec::new() }, span: start };
+        while self.eat(&TokenKind::Dot) {
+            let name = self.ident("a name")?;
+            let span = start.to(name.span);
+            e = Expr { kind: ExprKind::Field(Box::new(e), name), span };
+        }
+        let types = self.expr_generic_args()?;
+        let span = start.to(self.prev_span());
+        let kind = match e.kind {
+            ExprKind::Name { name, .. } => ExprKind::Name { name, args: types },
+            _ => ExprKind::TypeArgs(Box::new(e), types),
+        };
+        Ok(Expr { kind, span })
     }
 
     /// Grammar rule 8.2 (`crate::lookahead::generic_args_ahead`).

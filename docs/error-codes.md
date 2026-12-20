@@ -1748,7 +1748,9 @@ program runs cannot choose a field, and the type must have a field of that name.
 named in a pattern `Type.{name}(p)` or a literal `Type.{name} { ... }`, and for the field named by a struct literal's
 `for f in Type.fields { .{f.name}: value }`, whose list must be `Type.fields` or a variant's `fields`. In the same
 way, `f.Type` names a type only for the variable of an unrolled loop, which stands for one known field while
-compiling; a `FieldInfo` of the running program has no type to name. `spec/reflection.md` RFL4, RFL5, RFL13, RFL14.
+compiling; a `FieldInfo` of the running program has no type to name. `a.field.Type` of an annotation's value is known
+only after `let a = X.get<A>().unwrap()`, for a field that names a type. `spec/reflection.md` RFL4, RFL5, RFL13, RFL14,
+RFL22.
 
 <!-- error-example: E0232 -->
 ```carrot
@@ -1792,7 +1794,9 @@ fn main() {}
 An `annotation` declaration has an invalid target in its `on` list (the valid targets are `struct`, `enum`, `field`,
 `variant`, `fn`, and `interface`), names something that is not an annotation in scope (or itself) in `requires` or
 `conflicts`, forms a cycle of `requires`, or declares a field whose type is not an integer, float, `bool`, `char`, `str`,
-an enum without payloads, or an array or `Option` of those. `spec/reflection.md`.
+an enum without payloads, an array or `Option` of those, or a declaration (`type`, `struct`, `enum`, or `fn(...)`, or an
+`Option` of one). It is also the error for a constraint that names a sibling field that is optional.
+`spec/reflection.md`.
 
 <!-- error-example: E0235 -->
 ```carrot
@@ -1805,12 +1809,14 @@ fn main() {}
 <!-- /error-example -->
 
 **How to fix:** use only allowed annotation targets, non-cyclic annotation names in `requires`/`conflicts`, and plain
-compile-time field types such as `str`, integers, `bool`, `char`, floats, payloadless enums, arrays, or `Option`.
+compile-time field types such as `str`, integers, `bool`, `char`, floats, payloadless enums, arrays, or `Option`. To take
+a type or a function, write `type`, `struct`, `enum`, or `fn(...)` as the field's type.
 
 ## E0236: Invalid annotation
 
 An annotation written as `#[Name(...)]` is not an annotation in scope (or names an ordinary struct or enum), is written
-on a declaration kind excluded by its `on` list, or is repeated on the same declaration; or a reflection query
+on a declaration kind excluded by its `on` list, or is repeated on the same declaration; an argument is not the kind of
+declaration its field takes (an enum for a `struct` field, a call for a `fn` field); or a reflection query
 `has<A>()` / `get<A>()` names something that is not an annotation. `spec/reflection.md`.
 
 <!-- error-example: E0236 -->
@@ -1827,7 +1833,8 @@ fn main() {}
 <!-- /error-example -->
 
 **How to fix:** import or declare the annotation, write it only on a target its `on` list allows, and write each
-annotation at most once per declaration.
+annotation at most once per declaration. For a field that takes a declaration, write the name of one of that kind: a
+function's name without calling it.
 
 ## E0237: Annotation rule violated
 

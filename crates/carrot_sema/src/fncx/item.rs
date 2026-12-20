@@ -157,9 +157,15 @@ pub(crate) fn check_const(
         FnCx::new(globals, diags, Ty::Unit, None, module, false, false, closures, sources, decl.name.name.clone());
     // The initializer is evaluated at compile time, so it may not name a static (`spec/globals.md`, GL1).
     cx.const_init = true;
-    let value = cx.expr(&decl.value, Some(ty));
-    let value = cx.expect_ty(value, ty);
-    if !globals.materializable(ty) {
+    let hidden = decl.name.name.starts_with('#');
+    let value = match decl.ty.as_decl() {
+        Some(_) if hidden => cx.annotation_field_default(&decl.name.name, &decl.value, ty),
+        _ => {
+            let value = cx.expr(&decl.value, Some(ty));
+            cx.expect_ty(value, ty)
+        }
+    };
+    if !(globals.materializable(ty) || hidden && globals.annotation_materializable(ty)) {
         cx.diags.error(
             Code::NOT_MATERIALIZABLE,
             decl.ty.span,
@@ -284,7 +290,7 @@ fn check_function_with(
     cx.bounds = item.bounds.clone();
     let params = cx.declare_params(f, sig);
     let (mut body, mut body_ty) = cx.block(&f.body, Some(&ret));
-    let generic_instance = !cx.symbolic && !cx.subst.is_empty();
+    let generic_instance = !cx.symbolic && cx.in_generic();
     if !cx.infer_returns && !generic_instance {
         cx.check_discarded_assert_results(&body);
     }

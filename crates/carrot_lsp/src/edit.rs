@@ -41,6 +41,9 @@ const BUILTIN_TYPES: &[&str] = &[
 ];
 
 pub(crate) mod annotations;
+pub(crate) mod carried;
+
+use carried::{Carried, Names, short_name};
 
 // ---- hover ------------------------------------------------------------------------------------------------------
 
@@ -220,6 +223,16 @@ fn generic_hover(r: &mut Resolver, path: &str, offset: u32) -> Option<String> {
         }
         let text = r.p.text(path).unwrap_or("");
         return Some(format!("```carrot\n{}\n```\n\ngeneric parameter", generic_text(text, &param)));
+    }
+    if let Some(carried) = carried::carried_type(r, path, &ix, ti) {
+        // A type a declaration names is an item, which the ordinary hover shows.
+        let shown = match &carried.names {
+            Names::Type { .. } if r.symbol_at(path, offset).is_some() => return None,
+            Names::Type { ty, .. } => ty.clone(),
+            Names::Bounds(_) => carried.ty.clone(),
+        };
+        let place = format!("the type field `{}` of `{}` holds", carried.field, carried.annotation);
+        return Some(format!("```carrot\n{shown}\n```\n\n{place}"));
     }
     let all = r.all_items();
     let param = generic_receiver(&ix, &all, ti.checked_sub(2)?)?;
@@ -690,6 +703,8 @@ enum Context {
     AnnotationValue { owner: String, field: String },
     /// In an `annotation` declaration's head.
     AnnotationHead(annotations::Head),
+    /// In the constraint of an `annotation` declaration's type field (RFL21).
+    Constraint(annotations::Constraint),
     /// After `x.has<` or `x.get<`: an annotation (RFL18).
     Query { get: bool },
     /// Where a type is written: a `let` annotation, a parameter's or a return type, a field's type (LS12).
@@ -969,6 +984,9 @@ fn context(text: &str, ix: &FileIndex, start: usize) -> Context {
             head => Context::AnnotationHead(head),
         };
     }
+    if let Some(constraint) = annotations::constraint_position(text, ix, end, start) {
+        return Context::Constraint(constraint);
+    }
     if let Some(get) = annotations::query_position(ix, end) {
         return Context::Query { get };
     }
@@ -1245,7 +1263,24 @@ pub fn completion(server: &mut Server, params: &Json) -> Reply {
             }
         }
         Context::NewName => {}
+        Context::Constraint(annotations::Constraint::Start) => {
+            out.add("impl", 14, "the interfaces the type must implement", None, 0);
+        }
+        Context::Constraint(annotations::Constraint::Interface) => {
+            scope_completions(&mut r, &official, &site, Scope::Interfaces, &mut out);
+        }
+        Context::Constraint(annotations::Constraint::Argument) => {
+            for field in annotations::sibling_fields(&text, &ix, place.end) {
+                out.add(&field, 5, "the type this field holds", None, 0);
+            }
+            scope_completions(&mut r, &official, &site, Scope::Types, &mut out);
+        }
         Context::Type => {
+            if annotations::in_declaration(&text, &ix, place.end) {
+                for (word, what) in annotations::DECLARATION_TYPES {
+                    out.add(word, 14, what, None, 0);
+                }
+            }
             scope_completions(&mut r, &official, &site, Scope::Types, &mut out);
         }
         Context::Bound => {
@@ -1341,6 +1376,19 @@ fn member_completions(
     let receiver = ix.tokens[ti].clone();
     // A name after a `.` is a member of the value before it, so it is never a local, a module, or a type.
     let member = dot_before(ix, ti);
+
+    // `a.field.Type.` and `a.field.`, where `a` holds an annotation (`spec/reflection.md`, RFL22).
+    if let Some(carried) = carried::carried_type(r, path, ix, ti) {
+        carried_type_members(r, &carried, out);
+        return;
+    }
+    if let Some(carried) = carried::carried(r, path, ix, ti) {
+        let held = if carried.optional { "Option<TypeRef>" } else { "TypeRef" };
+        let detail = format!("type {}", carried.ty);
+        out.add("Type", 25, &detail, Some("The type the field holds (`spec/reflection.md`, RFL22)."), 0);
+        value_members(&r.scoped_items(path, held), held, out);
+        return;
+    }
 
     if let Tk::Ident(name) = &receiver.kind
         && !member
@@ -2394,6 +2442,30 @@ fn type_members(all: &[(String, Item)], name: &str, out: &mut Completions) {
         }
         let detail = item.detail.replacen(&item.name, short, 1);
         out.add(short, completion_kind(item.kind), &detail, item.docs.as_deref(), 1);
+    }
+}
+
+/// What follows `a.field.Type.`: the members of the type the annotation names, or, when that is not known here, the
+/// associated functions of the interfaces the field asks for.
+fn carried_type_members(r: &mut Resolver, carried: &Carried, out: &mut Completions) {
+    match &carried.names {
+        Names::Type { from, ty } => {
+            let name = short_name(ty);
+            let all = r.scoped_items(from, &name);
+            type_members(&all, &name, out);
+            type_reflection_members(&all, &name, out);
+        }
+        Names::Bounds(bounds) => {
+            let all = r.all_items();
+            for iface in &with_required(&all, bounds) {
+                for (_, item) in all.iter().filter(|(_, i)| {
+                    i.kind == Kind::InterfaceMethod && i.owner.as_deref() == Some(iface) && !takes_self(&i.detail)
+                }) {
+                    out.item(item, 1);
+                }
+            }
+            reflection_members(ReflectKind::Any, out);
+        }
     }
 }
 

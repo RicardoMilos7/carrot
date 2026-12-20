@@ -29,6 +29,7 @@ pub fn parse_file(file: FileId, lexed: LexResult, diags: &mut Diagnostics) -> Fi
         pos: 0,
         diags,
         nl_stack: Vec::with_capacity(16),
+        decl_types: false,
         open_delims: Vec::with_capacity(16),
         truncated: lexed.truncated,
         test_count: 0,
@@ -53,6 +54,7 @@ pub fn parse_block(file: FileId, lexed: LexResult, diags: &mut Diagnostics) -> O
         pos: 0,
         diags,
         nl_stack: Vec::new(),
+        decl_types: false,
         open_delims: Vec::new(),
         truncated: false,
         test_count: 0,
@@ -74,6 +76,9 @@ pub(super) struct Parser<'a> {
     diags: &'a mut Diagnostics,
     /// Whether line breaks are significant, one entry per open bracket (spec/grammar.md, section 2).
     nl_stack: Vec<bool>,
+    /// Whether a type may be written `type`, `struct`, `enum`, or `fn(...)`: only in an annotation's field
+    /// (`spec/reflection.md`, RFL20).
+    decl_types: bool,
     /// Open delimiter stack for pairing unclosed-delimiter diagnostics.
     open_delims: Vec<(TokenKind, Span)>,
     truncated: bool,

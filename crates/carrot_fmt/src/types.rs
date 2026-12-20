@@ -106,8 +106,40 @@ impl Fmt<'_> {
                 Ok(concat(parts))
             }
             TokenKind::Bang | TokenKind::Underscore => Ok(self.tok_doc()),
+            TokenKind::Type | TokenKind::Struct | TokenKind::Enum | TokenKind::Fn if self.decl_types => {
+                let saved = std::mem::replace(&mut self.decl_types, false);
+                let doc = self.decl_ty();
+                self.decl_types = saved;
+                doc
+            }
             _ => Err(self.error("expected a type")),
         }
+    }
+
+    /// The declarations an annotation's field takes (`spec/reflection.md`, RFL20).
+    fn decl_ty(&mut self) -> R<D> {
+        let is_fn = self.at(&TokenKind::Fn);
+        let mut parts = vec![self.tok_doc()];
+        if is_fn {
+            let params = self.delimited(&TokenKind::LParen, &TokenKind::RParen, |f| f.ty())?;
+            parts.push(self.list_doc(params, false));
+            if self.at(&TokenKind::Colon) {
+                parts.push(self.tok_doc());
+                parts.push(space());
+                parts.push(self.ty()?);
+            }
+        } else if self.at(&TokenKind::Impl) {
+            loop {
+                parts.push(space());
+                parts.push(self.tok_doc());
+                parts.push(space());
+                parts.push(self.ty()?);
+                if !self.at(&TokenKind::Plus) && !self.at(&TokenKind::Pipe) {
+                    break;
+                }
+            }
+        }
+        Ok(concat(parts))
     }
 
     /// `Name<args>.Name<args>`.

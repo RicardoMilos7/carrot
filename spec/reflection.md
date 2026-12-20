@@ -1,7 +1,7 @@
 # Reflection and user derives
 
 Milestone 21 adds reflection over types and derives written in Carrot. This page is the exact behavior; the tests are
-`tests/m21_reflect/`. Rule IDs are RFL1-RFL18 and the later rules listed in the table of contents of each section.
+`tests/m21_reflect/`. Rule IDs are RFL1-RFL22 and the later rules listed in the table of contents of each section.
 The decisions it records (issue #167) are: the reflection API is a set of compile-time members of every type, the
 access to a field by a compile-time name is `x.{name}`, and interfaces with default implementations can use reflection directly. Issues
 #1209 and #1213 added field types as types, `kind`, `implements`, and the rest of the metadata.
@@ -194,7 +194,9 @@ the branch it selects is checked; the other one is not checked at all and genera
 - the members of the variable of an unrolled loop (`f.name`, `f.index`, `f.type_name`, `f.is_pub`, `v.arity`,
   `v.is_tuple`);
 - `Type.kind`, `Type.name`, `Type.path`, and `Type.len` of a type path (RFL2), and the variants of `TypeKind`;
-- `implements<T, I>()` (RFL12) and `has<A>()` (RFL19);
+- `implements<T, I>()` (RFL12) and `has<A>()` (RFL18);
+- `a.field.is_some()` and `a.field.is_none()` for an optional field that takes a type, of a known annotation value
+  (RFL22);
 - `!`, `&&`, `||`, `==`, `!=`, and the integer comparisons over these.
 
 A condition that mentions anything else, or asks about a type parameter of a symbolic check (whose facts are not known
@@ -373,7 +375,7 @@ annotation Positional on field conflicts Arg, Count
   violations are E0235.
 - **Fields and defaults.** An annotation without `{ ... }` is a marker (empty struct). Each field must have a plain
   compile-time type: an integer, float, `bool`, `char`, `str`, an enum without payloads, or an array or `Option` of
-  those (E0235 otherwise). A field with `= expr` takes that const expression as its default; a field without `=` is
+  those; or it takes a declaration (RFL20). Any other type is E0235. A field with `= expr` takes that const expression as its default; a field without `=` is
   required.
 
 ## RFL17. Annotating declarations (issue #1214)
@@ -395,10 +397,107 @@ Annotations are written before a declaration in `#[...]` lists (`#[A, B]` and `#
 ## RFL18. Reading annotations: `has<A>()` and `get<A>()` (issue #1214)
 
 - `item.has<A>(): bool` and `item.get<A>(): Option<A>` work on `FieldInfo` and `VariantInfo` values, as well as on
-  `Type.has<A>()` and `Type.get<A>()` for a struct or enum type `Type`. `A` must name an annotation in scope (E0236
+  `Type.has<A>()` and `Type.get<A>()` for a struct or enum type `Type`, and on the name of a function
+  (`initial_count.has<A>()`). `A` must name an annotation in scope (E0236
   otherwise).
 - Inside an unrolled reflection loop (`for f in Type.fields`) or on a concrete `Type`, `has<A>()` and `get<A>()` evaluate
   at compile time, so `if f.has<A>()` is a compile-time condition (RFL11).
 - On a `FieldInfo` or `VariantInfo` value read at run time (for example `let fields = User.fields`), `has<A>()` and
   `get<A>()` look up the annotation by the item's `decl` identity. Annotation values are stored as constant data only for
   declarations whose annotations are queried.
+
+## RFL20. Annotation fields that take a declaration (issue #1985)
+
+A field of an annotation can take a type or a function, named as it is anywhere else, not spelled in a string:
+
+```carrot
+annotation Component on struct {
+    message: type impl Clone
+    model: struct impl App<message>
+    init: fn(): i32
+    view: Option<fn(i32): String> = Option.None
+}
+
+#[Component(message: Msg, model: Counter, init: initial_count)]
+struct Home {}
+```
+
+| Field type | Takes |
+| --- | --- |
+| `type` | any type |
+| `struct` | a struct |
+| `enum` | an enum, with or without payloads |
+| `fn(A, B): R` | a function with exactly these parameter types and this result |
+
+- **Where they are written.** These types exist only as the type of an annotation's field, alone or as `Option<...>` of
+  one. In an array or a nested `Option` they are E0235. A `type`, `struct`, or `enum` can require interfaces (RFL21).
+- **Arguments are names.** The argument is resolved in the module it is written in, like any other name: through
+  imports, renamed imports, qualified names (`shapes.Square`), and type aliases, always to the original declaration. An
+  unknown name is the ordinary E0002, and a `priv` declaration of another package is E0150: naming one in an annotation
+  gives no access to it. A value where a type is expected, a type of another kind, or anything but a function's name
+  for a `fn` field (a call, a closure literal, a constant) is E0236.
+- **Functions.** The function's signature must be the field's; a difference is E0003 at the argument, with the field's
+  type and the function's declaration. A generic function names one function only with its type arguments
+  (`make<i32>`); without them, or with the wrong number, it is E0003, and type arguments that do not meet the function's
+  bounds are E0141. Carrot has no overloading, so a name is never ambiguous. A function that cannot be a function value
+  (an `unsafe fn`, one that returns a view of its argument) cannot be named either, with the same error.
+- **Nothing runs.** An annotation records which function it was given. The compiler never calls it: it runs when the
+  program calls it.
+- **Optional fields.** An `Option` field takes the bare name, `Option.Some(Name)`, or `Option.None`.
+- **Defaults.** A default is a name in the module that declares the annotation, and is checked there. It may be a
+  `priv` declaration: the module that uses the annotation does not name it.
+
+Tests: `annotation_decls.ct`, `annotation_decls_invalid.ct`, `annotation_decls_packages`, `annotation_decls_private`.
+
+## RFL21. Constraints on a type field (issue #1985)
+
+`impl` after `type`, `struct`, or `enum` lists the interfaces the type must implement:
+
+- `struct impl A + B` takes a struct that implements both `A` and `B`.
+- `type impl A | B` takes a type that implements `A` or `B`. `+` binds tighter: `A + B | C` is `A` and `B`, or `C`.
+- A constraint can name another field of the same annotation that takes a type, as a type: in
+  `model: struct impl App<message>`, `message` is the type that field is given. The order of the fields does not
+  matter. The other field may not be optional, because it may name no type (E0235).
+
+A type that meets no alternative is E0141 at the argument, with the constraint labeled. A constraint that names another
+field is checked at each use, for a default too, since the other field's type decides it. An unknown interface is the
+ordinary E0002.
+
+Tests: `annotation_decls.ct`, `annotation_decls_invalid.ct`.
+
+## RFL22. Reading a declaration field (issue #1985)
+
+In the annotation's value, a field that takes a type is a `TypeRef`, and a field that takes a function is a function
+value of the type `Fn(A, B): R`, called as `(a.init)()`. `TypeRef` is in `std.reflect`:
+
+```
+struct TypeRef: Clone, Eq, Debug {
+    name: String      // as `Type.name` (RFL2)
+    path: String      // as `Type.path`
+    kind: TypeKind    // as `Type.kind`
+    decl: u64         // the identity of the struct's or enum's declaration; 0 for any other type
+}
+```
+
+Two references to one type are equal, whatever names they were written with.
+
+**The type itself.** After `let a = X.get<A>().unwrap()` (or `.expect("...")`), where `X` is a type, a function, or an
+unrolled loop's variable that carries `A`, `a.field.Type` is the type the field was given, usable wherever a type is:
+
+```carrot
+fn run<C>(): i32 {
+    let c = C.get<Component>().unwrap()
+    let model = c.model.Type.new((c.init)())
+    model.total()
+}
+```
+
+- `a` must be bound by an immutable `let` of exactly this form. From any other value (`if let`, a `TypeRef` in a
+  variable, a `FieldInfo` read at run time) the type is not known while compiling, and `.Type` is E0232.
+- For an optional field, `a.field.is_some()` is a condition the checker decides (RFL11), so `a.field.Type` can be used in
+  the branch it selects. In a field that names no type, `.Type` is E0232.
+- In the symbolic check of a generic body (RFL7), where `X` is a type parameter, `a.field.Type` is a type of which only
+  the field's constraint is known: the body can call the methods of the interfaces it requires, and needs no bound of its
+  own. With alternatives (`A | B`), which one holds is not known, so neither gives the body anything.
+
+Tests: `annotation_decls.ct`, `annotation_decls_packages`, `annotation_decls_invalid.ct`.

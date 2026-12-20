@@ -91,6 +91,8 @@ pub struct Fmt<'a> {
     pub pos: usize,
     /// Whether line breaks are significant, one entry per open bracket (spec/grammar.md, section 2).
     pub nl_stack: Vec<bool>,
+    /// Whether a type may be written `type`, `struct`, `enum`, or `fn(...)`: only in an annotation's field.
+    pub decl_types: bool,
     /// The nesting depth of braces, for the width left to a code block in a doc comment.
     pub depth: usize,
     /// The index of the first token of the statement being parsed.
@@ -114,6 +116,7 @@ impl<'a> Fmt<'a> {
             raw,
             pos: 0,
             nl_stack: Vec::new(),
+            decl_types: false,
             depth: 0,
             stmt_start: usize::MAX,
             comments: 0,

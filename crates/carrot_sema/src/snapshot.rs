@@ -12,7 +12,7 @@
 //! read alone, so a program reads the entries it uses.
 
 use crate::aliases::GenericAlias;
-use crate::annotations::{AnnotationInfo, AnnotationUse};
+use crate::annotations::{AnnotationInfo, AnnotationUse, DeclField, DeclFieldKind};
 use crate::any::AnyState;
 use crate::consteval::ConstExpr;
 use crate::declare::ExternSrc;
@@ -48,9 +48,12 @@ carrot_ctlib::codec_struct!(AnnotationInfo {
     requires,
     conflicts,
     defaults,
+    decl_fields,
     fields_checked
 });
-carrot_ctlib::codec_struct!(AnnotationUse { annotation, decl, value });
+carrot_ctlib::codec_enum!(DeclFieldKind { 0 => Type, 1 => Struct, 2 => Enum, 3 => Fn });
+carrot_ctlib::codec_struct!(DeclField { kind, optional, bounds, span });
+carrot_ctlib::codec_struct!(AnnotationUse { annotation, decl, func, value });
 carrot_ctlib::codec_struct!(AnyState {
     ifaces,
     iface_index,

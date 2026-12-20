@@ -318,7 +318,7 @@ impl FnCx<'_> {
             let at = if open_return { block.tail.as_ref().map_or(body.span, |tail| tail.span) } else { body.span };
             child.mismatch(at, &ret_ty, &body_ty);
         }
-        let generic_instance = !child.symbolic && !child.subst.is_empty();
+        let generic_instance = !child.symbolic && child.in_generic();
         if !child.infer_returns && !generic_instance {
             child.check_discarded_assert_results(&block);
         }

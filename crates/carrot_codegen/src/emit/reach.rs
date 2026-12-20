@@ -237,7 +237,15 @@ fn refs_in(
     seen: &mut HashSet<(bool, usize)>,
 ) {
     let wasm = tir::target::current().is_wasm();
-    let mut walk = Walker { program, out: calls, closures, seen, bindings: Vec::new(), locals: wasm.then_some(locals) };
+    let mut walk = Walker {
+        program,
+        out: calls,
+        closures,
+        seen,
+        bindings: Vec::new(),
+        locals: wasm.then_some(locals),
+        consts: HashSet::new(),
+    };
     // Keep the conservative native walk. In WASM, a compile-time branch can leave native-only locals in this slot
     // table even after its statements are erased. Visit parameters here and surviving local bindings in the body.
     for local in locals {
@@ -258,6 +266,8 @@ struct Walker<'a> {
     /// On WASM, the types of lexical bindings are reachable only in the surviving block.
     locals: Option<&'a [tir::Local]>,
     bindings: Vec<tir::LocalId>,
+    /// The constants already walked.
+    consts: HashSet<usize>,
 }
 
 impl Walker<'_> {
@@ -466,11 +476,18 @@ impl Walker<'_> {
             | K::Str(_)
             | K::Bytes(_)
             | K::Local(_)
-            | K::Const(_)
             | K::Static(_)
             | K::Continue(_)
             | K::Return(None)
             | K::LayoutOf { .. } => {}
+            // The value is generated where the constant is used, and the one of an annotation's function field is a
+            // closure that calls the function (`spec/reflection.md`, RFL20).
+            K::Const(id) => {
+                if self.consts.insert(id.0) {
+                    let program = self.program;
+                    self.expr(&program.consts[id.0].value);
+                }
+            }
             K::Break { value, .. } => {
                 if let Some(value) = value {
                     self.expr(value);

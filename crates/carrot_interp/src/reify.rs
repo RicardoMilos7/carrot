@@ -66,6 +66,10 @@ pub(crate) fn reify(p: &Program, v: &Value, ty: &Ty, span: Span) -> Result<Expr,
             }
             mk(K::Array(out))
         }
+        // A function's name as a value is a closure that captures nothing (an annotation's function field, RFL20).
+        (Ty::Fn { .. }, Value::Closure(i, env)) if env.is_empty() => {
+            mk(K::Closure { closure: *i, captures: Vec::new() })
+        }
         (ty, v) => return Err(format!("a value of type `{ty}` cannot be materialized from {v:?}")),
     })
 }

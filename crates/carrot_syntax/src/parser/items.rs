@@ -208,7 +208,7 @@ impl Parser<'_> {
                         }
                         _ => None,
                     };
-                    let expr = self.expr()?;
+                    let expr = self.annotation_value_expr()?;
                     args.push(Arg { name: arg_name, mut_marker: false, synthetic: false, mut_span: None, expr });
                     if !self.eat(&TokenKind::Comma) {
                         break;
@@ -281,8 +281,11 @@ impl Parser<'_> {
                 loop {
                     let field = self.ident("a field name")?;
                     self.expect(&TokenKind::Colon)?;
-                    let ty = self.ty()?;
-                    let default = if self.eat(&TokenKind::Eq) { Some(self.expr()?) } else { None };
+                    self.decl_types = true;
+                    let ty = self.ty();
+                    self.decl_types = false;
+                    let ty = ty?;
+                    let default = if self.eat(&TokenKind::Eq) { Some(self.annotation_value_expr()?) } else { None };
                     fields.push(FieldDecl { is_priv: false, name: field, ty, annotations: Vec::new() });
                     defaults.push(default);
                     if !self.brace_list_sep("field")? {

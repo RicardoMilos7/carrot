@@ -284,3 +284,313 @@ fn main() {
     assert!(names.contains(&"day") && !names.contains(&"parse_env"), "{names:?}");
     s.done();
 }
+
+/// Declarations an annotation's fields can name, in the `marks` module of `open`.
+const PAGES: &str = "\
+/// What a page shows.
+interface App {
+    fn total(self): i32
+}
+
+annotation Page on struct {
+    model: struct impl App
+    init: Option<fn(): i32> = Option.None
+    other: type = i32
+}
+
+/// Counts.
+struct Counter {}
+
+Counter: App {
+    fn total(self): i32 { 0 }
+}
+
+struct Plain {}
+
+enum Msg { Add }
+
+/// Where counting starts.
+fn initial(): i32 { 1 }
+
+fn other(n: i32): i32 { n }
+";
+
+fn open_pages(main: &str) -> Session {
+    let mut s = open(main);
+    let marks = s.root.join("src/marks.ct");
+    std::fs::write(&marks, PAGES).unwrap();
+    let (uri, _) = s.client.open(&marks);
+    s.client.change(&uri, 2, PAGES);
+    s
+}
+
+#[test]
+fn a_field_that_takes_a_declaration_completes_what_meets_it() {
+    let main = "use marks.Page\n\n#[Page(model: )]\nstruct Home {}\n\nfn main() {}\n";
+    let mut s = open_pages(main);
+    let models = s.complete("model: ");
+    let names = labels(&models);
+    assert_eq!(names[0], "Counter", "{names:?}");
+    assert!(names.contains(&"Plain") && !names.contains(&"Msg") && !names.contains(&"initial"), "{names:?}");
+    assert_eq!(imports(item(&models, "Counter")), "use marks.Counter\n");
+    s.edit(&main.replace("model: ", "model: Counter, init: "));
+    let functions = s.complete("init: ");
+    let names = labels(&functions);
+    assert!(names.contains(&"initial") && names.contains(&"Option.None"), "{names:?}");
+    assert!(!names.contains(&"other") && !names.contains(&"main"), "{names:?}");
+    // The function is named, not called.
+    assert_eq!(item(&functions, "initial").get("insertText").as_str(), Some("initial"));
+    s.edit(&main.replace("model: ", "model: Counter, other: "));
+    let others = s.complete("other: ");
+    assert!(["Msg", "Counter", "i32"].iter().all(|n| labels(&others).contains(n)), "{:?}", labels(&others));
+    // By position.
+    s.edit(&main.replace("model: ", ""));
+    let positional = s.complete("#[Page(");
+    assert!(["Counter", "model", "init"].iter().all(|n| labels(&positional).contains(n)), "{:?}", labels(&positional));
+    // The field types that take a declaration, only inside an `annotation`.
+    s.edit("annotation Page {\n    model: \n}\n\nfn main() {}\n");
+    let types = s.complete("model: ");
+    assert!(["type", "struct", "enum", "fn"].iter().all(|n| labels(&types).contains(n)), "{:?}", labels(&types));
+    s.edit("struct Page {\n    model: \n}\n\nfn main() {}\n");
+    let types = s.complete("model: ");
+    assert!(!labels(&types).contains(&"struct"), "{:?}", labels(&types));
+    s.done();
+}
+
+#[test]
+fn a_reference_in_an_annotation_hovers_and_goes_to_its_declaration() {
+    let main = "use marks\nuse marks.{Counter, Page, initial}\n\n#[Page(Counter, init: initial, other: marks.Msg)]\nstruct Home {}\n\nfn main() {}\n";
+    let mut s = open_pages(main);
+    for (needle, at, declared, shown) in [
+        ("(Counter,", 1, "struct Counter", "Counts."),
+        ("init: initial", 6, "fn initial", "Where counting starts."),
+        ("marks.Msg)", 6, "enum Msg", "enum Msg"),
+    ] {
+        let params = s.client.at(&s.uri, &s.text, needle, 0, at + 1);
+        let hover = s.client.call("textDocument/hover", params.clone());
+        assert!(format!("{hover:?}").contains(shown), "{needle}: {hover:?}");
+        let found = s.client.call("textDocument/definition", params);
+        let found = found.as_array().first().cloned().unwrap_or(found);
+        let uri = found.get("uri").as_str().or_else(|| found.get("targetUri").as_str()).unwrap_or("").to_string();
+        assert!(uri.ends_with("/src/marks.ct"), "{needle}: {found:?}");
+        let line = ["range", "targetSelectionRange"]
+            .iter()
+            .find_map(|r| found.get(r).get("start").get("line").as_i64())
+            .unwrap() as usize;
+        assert!(PAGES.lines().nth(line).unwrap().starts_with(declared), "{needle}: line {line}");
+    }
+    s.done();
+}
+
+/// An annotation whose constraints have arguments, alternatives, and another field in them.
+const MODELS: &str = "\
+interface App<M> {
+    fn update(self, message: M): i32
+    fn start(): Self
+}
+
+interface Named {
+    fn title(): String
+}
+
+annotation Component on struct {
+    message: type
+    model: struct impl App<message>
+    init: fn(i32): i32
+    owner: Option<type impl Named> = Option.None
+    size: type = i32
+}
+
+enum Msg { Add }
+
+enum Other { Stop }
+
+/// Counts.
+struct Counter { count: i32 }
+
+Counter: App<Msg> {
+    fn update(self, message: Msg): i32 { self.count }
+    fn start(): Counter { Counter { count: 0 } }
+}
+
+Counter: Named {
+    fn title(): String { \"counter\".to_string() }
+}
+
+struct Clock {}
+
+Clock: App<Other> {
+    fn update(self, message: Other): i32 { 1 }
+    fn start(): Clock { Clock {} }
+}
+
+struct Bare {}
+
+fn same<T>(value: T): T { value }
+
+fn made<T>(n: i32): i32 { n }
+
+fn pair<T>(a: T, b: T): T { a }
+
+#[Component(message: Msg, model: Counter, init: same<i32>)]
+struct Home {}
+
+";
+
+fn models(rest: &str) -> String {
+    format!("{MODELS}{rest}")
+}
+
+#[test]
+fn the_type_a_field_holds_completes() {
+    let body =
+        |line: &str| models(&format!("fn main() {{\n    let c = Home.get<Component>().unwrap()\n    {line}\n}}\n"));
+    let mut s = open(&body("let m = c.model."));
+    let reference = s.complete("let m = c.model.");
+    assert_eq!(labels(&reference)[0], "Type", "{:?}", labels(&reference));
+    assert!(["name", "kind"].iter().all(|n| labels(&reference).contains(n)), "{:?}", labels(&reference));
+    // The members of the type the annotation names, where a value is written and where a type is.
+    s.edit(&body("let m = c.model.Type."));
+    let members = s.complete("c.model.Type.");
+    let names = labels(&members);
+    assert!(["start", "title", "fields"].iter().all(|n| names.contains(n)), "{names:?}");
+    assert!(!names.contains(&"update"), "{names:?}");
+    s.edit(&body("let m = c.message.Type."));
+    let variants = s.complete("c.message.Type.");
+    assert!(labels(&variants).contains(&"Add") && !labels(&variants).contains(&"Stop"), "{:?}", labels(&variants));
+    s.edit(&body("let m: c.model."));
+    assert!(labels(&s.complete("let m: c.model.")).contains(&"Type"));
+    // An optional field has `Option`'s members too, and a function field has no type.
+    s.edit(&body("c.owner."));
+    let owner = s.complete("    c.owner.");
+    assert!(["Type", "is_some"].iter().all(|n| labels(&owner).contains(n)), "{:?}", labels(&owner));
+    s.edit(&body("c.init."));
+    assert!(!labels(&s.complete("    c.init.")).contains(&"Type"));
+    // A default.
+    s.edit(&body("c.size.Type."));
+    assert!(labels(&s.complete("c.size.Type.")).contains(&"size"));
+    // Of a type parameter only the constraint is known.
+    s.edit(&models("fn run<C>() {\n    let c = C.get<Component>().unwrap()\n    c.model.Type.\n}\n\nfn main() {}\n"));
+    let bound = s.complete("c.model.Type.");
+    assert!(labels(&bound).contains(&"start") && !labels(&bound).contains(&"title"), "{:?}", labels(&bound));
+    s.done();
+}
+
+#[test]
+fn the_type_a_field_holds_hovers_and_goes_to_its_declaration() {
+    let main = models(
+        "fn run<C>() {\n    let g = C.get<Component>().unwrap()\n    println(g.model.Type.name)\n}\n\nfn main() {\n    let c = Home.get<Component>().unwrap()\n    let m = c.model.Type.start()\n    println(c.size.Type.name)\n    run<Home>()\n}\n",
+    );
+    let mut s = open(&main);
+    let hover = |s: &mut Session, needle: &str, delta: usize| {
+        let params = s.client.at(&s.uri, &s.text, needle, 0, delta);
+        s.client.call("textDocument/hover", params).to_text()
+    };
+    let model = hover(&mut s, "c.model.Type.start", 9);
+    assert!(model.contains("struct Counter") && model.contains("Counts."), "{model}");
+    let start = hover(&mut s, "c.model.Type.start", 14);
+    assert!(start.contains("fn start(): Counter"), "{start}");
+    let size = hover(&mut s, "c.size.Type.name", 8);
+    assert!(size.contains("i32"), "{size}");
+    let generic = hover(&mut s, "g.model.Type.name", 9);
+    assert!(generic.contains("struct impl App<message>"), "{generic}");
+    let params = s.client.at(&s.uri, &s.text, "c.model.Type.start", 0, 9);
+    let found = s.client.call("textDocument/definition", params.clone());
+    let line = found.get("range").get("start").get("line").as_i64().unwrap() as usize;
+    assert!(s.text.lines().nth(line).unwrap().starts_with("struct Counter"), "{found:?}");
+    // `Type` does not spell the name, so it cannot be renamed there.
+    let refused = s.client.request("textDocument/prepareRename", params);
+    assert!(refused.to_text().contains("`Type` stands for `Counter`"), "{}", refused.to_text());
+    s.done();
+}
+
+#[test]
+fn a_constraint_completes_interfaces_and_other_fields() {
+    let field =
+        |ty: &str| models(&format!("annotation Extra {{\n    first: type\n    second: {ty}\n}}\n\nfn main() {{}}\n"));
+    let mut s = open(&field("struct "));
+    assert_eq!(labels(&s.complete("second: struct ")), ["impl"]);
+    for ty in
+        ["struct impl ", "struct impl Named + ", "type impl Named | ", "type impl App<first> + ", "Option<type impl "]
+    {
+        s.edit(&field(ty));
+        let found = s.complete(&format!("second: {ty}"));
+        let names = labels(&found);
+        assert!(names.contains(&"App") && names.contains(&"Named"), "{ty}: {names:?}");
+        assert!(!names.contains(&"Counter"), "{ty}: {names:?}");
+    }
+    s.edit(&field("struct impl App<"));
+    let args = s.complete("second: struct impl App<");
+    let names = labels(&args);
+    assert!(["first", "Msg"].iter().all(|n| names.contains(n)) && !names.contains(&"second"), "{names:?}");
+    s.done();
+}
+
+#[test]
+fn interface_arguments_and_generic_functions_are_matched() {
+    let used = |args: &str| models(&format!("#[Component({args})]\nstruct Page {{}}\n\nfn main() {{}}\n"));
+    let sort = |items: &[Json], label: &str| item(items, label).get("sortText").as_str().unwrap()[..1].to_string();
+    let mut s = open(&used("message: Other, model: "));
+    let found = s.complete("message: Other, model: ");
+    assert_eq!(labels(&found)[0], "Clock", "{:?}", labels(&found));
+    assert!(sort(&found, "Clock") < sort(&found, "Counter"), "{:?}", labels(&found));
+    s.edit(&used("message: Msg, model: "));
+    let found = s.complete("message: Msg, model: ");
+    assert!(sort(&found, "Counter") < sort(&found, "Clock"), "{:?}", labels(&found));
+    // The message is not written yet: both are an `App`, and `Bare` is not.
+    s.edit(&used("model: "));
+    let found = s.complete("#[Component(model: ");
+    assert_eq!(sort(&found, "Counter"), sort(&found, "Clock"));
+    assert!(sort(&found, "Clock") < sort(&found, "Bare"));
+    // A generic function comes with the type arguments that give it the signature.
+    s.edit(&used("message: Msg, model: Counter, init: "));
+    let functions = s.complete("message: Msg, model: Counter, init: ");
+    assert_eq!(item(&functions, "same").get("insertText").as_str(), Some("same<i32>"));
+    assert_eq!(item(&functions, "made").get("insertText").as_str(), Some("made<${1:T}>"));
+    assert!(!labels(&functions).contains(&"pair"), "{:?}", labels(&functions));
+    s.done();
+}
+
+#[test]
+fn references_and_rename_reach_annotation_arguments() {
+    let main = models("fn main() {\n    let c = Home.get<Component>().unwrap()\n    println(c.message.name)\n}\n");
+    let mut s = open(&main);
+    let uri = s.uri.clone();
+    let clean = |p: &Json| p.get("diagnostics").as_array().iter().all(|d| d.get("severity").as_i64() != Some(1));
+    s.client.diagnostics(&uri, clean);
+    for (needle, delta, new, expected) in [
+        ("struct Counter", 8, "Tally", ["model: Tally", "Tally: App<Msg>"]),
+        ("fn same", 4, "keep", ["fn keep<T>", "init: keep<i32>"]),
+        ("model: Counter", 8, "Tally", ["struct Tally", "model: Tally"]),
+        // A field's name also stands in another field's constraint.
+        ("    message: type", 5, "event", ["impl App<event>", "Component(event: Msg"]),
+    ] {
+        let params = s.client.at(&uri, &main, needle, 0, delta);
+        let references = s.client.call(
+            "textDocument/references",
+            params.clone().with("context", Json::obj().with("includeDeclaration", true)),
+        );
+        let edit = s.client.call("textDocument/rename", params.with("newName", new));
+        let edits = edit.at(&["changes", &uri]).as_array();
+        assert_eq!(edits.len(), references.as_array().len(), "{needle}");
+        let renamed = apply(&main, edits, s.client.encoding);
+        assert!(expected.iter().all(|e| renamed.contains(e)), "{needle}: {renamed}");
+        // The renamed program still checks.
+        s.edit(&renamed);
+        s.client.diagnostics(&uri, clean);
+        s.edit(&main);
+    }
+    s.done();
+}
+
+#[test]
+fn an_unmet_constraint_is_a_diagnostic_at_the_argument() {
+    let bad = "#[Component(message: Msg, model: Clock, init: same<i32>)]\nstruct Page {}\n\nfn main() {}\n";
+    let mut s = open(&models(bad));
+    let uri = s.uri.clone();
+    let found = s.client.diagnostics(&uri, |p| !p.get("diagnostics").as_array().is_empty());
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].get("code").as_str(), Some("E0141"), "{found:?}");
+    assert_eq!(slice(&s.text, found[0].get("range"), s.client.encoding), "Clock");
+    s.done();
+}

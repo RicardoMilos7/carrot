@@ -192,3 +192,65 @@ fn main() {
     }
 }
 ```
+
+### Fields that take a type or a function
+
+A field can also take a declaration. Write `type`, `struct`, or `enum` to take a type of that kind, or `fn(...)` to take
+a function with that signature:
+
+```carrot
+interface App<Msg> {
+    fn update(&mut self, message: Msg)
+    fn total(self): i32
+}
+
+annotation Component on struct {
+    message: type impl Clone
+    model: struct impl App<message>
+    init: fn(): i32
+    label: Option<fn(i32): String> = Option.None
+}
+
+enum Msg: Clone {
+    Add(i32)
+}
+
+struct Counter {
+    count: i32
+}
+
+Counter: App<Msg> {
+    fn update(&mut self, message: Msg) {
+        match message {
+            .Add(n) => self.count += n
+        }
+    }
+
+    fn total(self): i32 {
+        self.count
+    }
+}
+
+fn initial_count(): i32 {
+    41
+}
+
+#[Component(message: Msg, model: Counter, init: initial_count)]
+struct Home {}
+
+fn main() {
+    let component = Home.get<Component>().unwrap()
+    println("{component.model.name} handles {component.message.name}")
+
+    let mut model: component.model.Type = Counter { count: (component.init)() }
+    model.update(component.message.Type.Add(1))
+    println("{model.total()}")
+}
+```
+
+- **Constraints**: `impl A + B` requires both interfaces, and `impl A | B` either one. A constraint can use another type
+  field of the same annotation, as `App<message>` does. A type that does not meet it is an error at the argument.
+- **Functions**: the signature must match exactly, and a generic function needs its type arguments (`make<i32>`). The
+  annotation only records the function; it runs when the program calls it.
+- **Reading them**: a type field is a `TypeRef` (`name`, `path`, `kind`, `decl`). After
+  `let a = X.get<A>().unwrap()`, `a.field.Type` is the type itself.
