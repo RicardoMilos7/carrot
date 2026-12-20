@@ -1,0 +1,591 @@
+//! Static javap-backed API discovery and compilation of the generated JVM bridge.
+//! Only javap, javac and jar run here, never a library's classes or processors.
+
+use super::{Context, Dependency, atomic_write};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const TOOL_OUTPUT: u64 = 4 * 1024 * 1024;
+const MAX_CLASSES: usize = 192;
+const MAX_MEMBERS: usize = 2000;
+
+pub(super) struct Generated {
+    pub source: String,
+    pub origin: Option<String>,
+    pub inputs: Vec<PathBuf>,
+}
+
+struct Tools {
+    java: PathBuf,
+    javap: PathBuf,
+    javac: PathBuf,
+    jar: PathBuf,
+}
+
+fn safe_class(name: &str) -> bool {
+    name.len() <= 240
+        && name.split('.').all(|segment| {
+            segment.as_bytes().first().is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+                && segment.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        })
+}
+
+fn find(binary: &str) -> Result<PathBuf, String> {
+    let binary = binary.to_string() + std::env::consts::EXE_SUFFIX;
+    for variable in ["CARROT_JAVA_HOME", "JAVA_HOME"] {
+        if let Some(home) = std::env::var_os(variable) {
+            let path = PathBuf::from(home).join("bin").join(&binary);
+            if path.is_file() {
+                return path.canonicalize().map_err(|e| format!("{}: {e}", path.display()));
+            }
+            return Err(format!("{variable} does not name a JDK with bin/{binary}"));
+        }
+    }
+    let candidates = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&candidates).filter(|p| p.is_absolute()) {
+        let path = dir.join(&binary);
+        if path.is_file() {
+            return path.canonicalize().map_err(|e| format!("{}: {e}", path.display()));
+        }
+    }
+    Err(format!("Maven bindings require JDK 21; set CARROT_JAVA_HOME (missing {binary})"))
+}
+
+fn run<I, S>(tool: &Path, args: I) -> Result<String, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut child = Command::new(tool)
+        .args(args)
+        .env_remove("JAVA_TOOL_OPTIONS")
+        .env_remove("_JAVA_OPTIONS")
+        .env_remove("JDK_JAVA_OPTIONS")
+        .env_remove("JDK_JAVAC_OPTIONS")
+        .env_remove("CLASSPATH")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot start JDK tool {}: {e}", tool.display()))?;
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let collect = |pipe: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            pipe.take(TOOL_OUTPUT + 1).read_to_end(&mut out)?;
+            Ok::<_, std::io::Error>(out)
+        })
+    };
+    let stdout = collect(Box::new(stdout));
+    let stderr = collect(Box::new(stderr));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|e| format!("cannot wait for JVM tool: {e}"))? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("JDK tool timed out: {}", tool.display()));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let collect = |task: std::thread::JoinHandle<std::io::Result<Vec<u8>>>| {
+        let out = task.join().map_err(|_| "JDK output reader panicked".to_string())?.map_err(|e| e.to_string())?;
+        if out.len() as u64 > TOOL_OUTPUT {
+            return Err("JDK tool output exceeded 4 MiB".into());
+        }
+        String::from_utf8(out).map_err(|_| "JDK tool output is not UTF-8".into())
+    };
+    let out = collect(stdout)?;
+    let err = collect(stderr)?;
+    if !status.success() {
+        return Err(format!(
+            "JDK tool {} failed ({status}): {}",
+            tool.display(),
+            err.chars().take(4000).collect::<String>()
+        ));
+    }
+    Ok(if out.is_empty() { err } else { out })
+}
+
+impl Tools {
+    fn new(required: Option<&str>, building: bool) -> Result<Self, String> {
+        let java = find("java")?;
+        let sibling = |name| -> Result<PathBuf, String> {
+            let bin = java.parent().ok_or("java has no bin directory")?;
+            let path = bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+            if path.is_file() {
+                Ok(path)
+            } else {
+                Err(format!("Maven bindings require a full JDK; no {} next to java", path.display()))
+            }
+        };
+        let version = run(&java, ["-version"])?;
+        let observed = version
+            .lines()
+            .next()
+            .and_then(|line| line.split('"').nth(1))
+            .ok_or("could not read the Maven JVM toolchain version")?;
+        let requested = required.unwrap_or("21");
+        if requested != "21"
+            && (!requested.starts_with("21.")
+                || !requested.split('.').all(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit())))
+        {
+            return Err("Maven jdk option must be 21 or an exact 21.x.y JDK release".into());
+        }
+        if observed.split('.').next() != Some("21") || (requested != "21" && observed != requested) {
+            return Err(format!("Maven bindings require JDK {requested}; java reported {observed}"));
+        }
+        let javap = sibling("javap")?;
+        let jar = sibling("jar")?;
+        let javac = if building { sibling("javac")? } else { PathBuf::new() };
+        Ok(Self { java, javap, javac, jar })
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Ty {
+    Unit,
+    Bool,
+    Byte,
+    Short,
+    Int,
+    Long,
+    Float,
+    Double,
+    String,
+    Array(Box<Ty>),
+}
+
+impl Ty {
+    fn carrot(&self) -> String {
+        match self {
+            Self::Unit => "()",
+            Self::Bool => "bool",
+            Self::Byte => "i8",
+            Self::Short => "i16",
+            Self::Int => "i32",
+            Self::Long => "i64",
+            Self::Float => "f32",
+            Self::Double => "f64",
+            Self::String => "String",
+            Self::Array(item) => {
+                return format!("List<{}>", if matches!(**item, Self::Byte) { "u8".into() } else { item.carrot() });
+            }
+        }
+        .into()
+    }
+
+    fn java(&self) -> String {
+        match self {
+            Self::Unit => "void",
+            Self::Bool => "boolean",
+            Self::Byte => "byte",
+            Self::Short => "short",
+            Self::Int => "int",
+            Self::Long => "long",
+            Self::Float => "float",
+            Self::Double => "double",
+            Self::String => "String",
+            Self::Array(item) => return format!("{}[]", item.java()),
+        }
+        .into()
+    }
+
+    fn argument(&self, expression: &str) -> String {
+        match self {
+            Self::Unit => unreachable!(),
+            Self::Bool => format!("truth({expression})"),
+            Self::Byte => format!("(byte) integral({expression}, Byte.MIN_VALUE, Byte.MAX_VALUE)"),
+            Self::Short => format!("(short) integral({expression}, Short.MIN_VALUE, Short.MAX_VALUE)"),
+            Self::Int => format!("(int) integral({expression}, Integer.MIN_VALUE, Integer.MAX_VALUE)"),
+            Self::Long => format!("integral({expression}, Long.MIN_VALUE, Long.MAX_VALUE)"),
+            Self::Float => format!("single({expression})"),
+            Self::Double => format!("decimal({expression})"),
+            Self::String => format!("string({expression})"),
+            Self::Array(item) => {
+                let v = item.argument("list.get(i)");
+                let v = if matches!(**item, Self::Byte) { "(byte) integral(list.get(i), 0, 255)" } else { &v };
+                format!(
+                    "((java.util.function.Function<Object, {}>) array -> {{ List<?> list = list(array); {}[] out = new {}[list.size()]; for (int i=0;i<out.length;i++) out[i]={v}; return out; }}).apply({expression})",
+                    self.java(),
+                    item.java(),
+                    item.java()
+                )
+            }
+        }
+    }
+}
+
+fn descriptor(text: &mut &str, allow_unit: bool) -> Option<Ty> {
+    let (ch, rest) = text.split_at_checked(1)?;
+    *text = rest;
+    Some(match ch {
+        "V" if allow_unit => Ty::Unit,
+        "Z" => Ty::Bool,
+        "B" => Ty::Byte,
+        "S" => Ty::Short,
+        "I" => Ty::Int,
+        "J" => Ty::Long,
+        "F" => Ty::Float,
+        "D" => Ty::Double,
+        "[" if !rest.starts_with('[') => Ty::Array(Box::new(descriptor(text, false)?)),
+        "L" => {
+            *text = rest.strip_prefix("java/lang/String;")?;
+            Ty::String
+        }
+        _ => return None,
+    })
+}
+
+#[derive(Debug)]
+struct Member {
+    class: String,
+    name: String,
+    signature: String,
+    args: Vec<Ty>,
+    result: Ty,
+    field: bool,
+}
+
+fn parse_members(text: &str) -> Result<(Vec<Member>, Vec<String>), String> {
+    let mut result = Vec::new();
+    let mut notes = Vec::new();
+    let mut class = "";
+    let mut declaration = "";
+    for line in text.lines().map(str::trim) {
+        if line.ends_with('{') && line.starts_with("public ") {
+            let tokens: Vec<_> = line.split_ascii_whitespace().collect();
+            class = tokens
+                .windows(2)
+                .find_map(|pair| {
+                    matches!(pair[0], "class" | "interface" | "enum").then_some(pair[1].split('<').next().unwrap_or(""))
+                })
+                .unwrap_or("");
+            continue;
+        }
+        if let Some(mut kind) = line.strip_prefix("descriptor: ").filter(|_| !declaration.is_empty()) {
+            let signature = std::mem::take(&mut declaration);
+            if !safe_class(class) {
+                continue;
+            }
+            let field = !kind.starts_with('(');
+            let name = signature
+                .split(['(', ';'])
+                .next()
+                .and_then(|prefix| prefix.split_ascii_whitespace().last())
+                .unwrap_or("");
+            let member = (|| {
+                if !safe_class(name)
+                    || name.contains('.')
+                    || !signature.split_ascii_whitespace().any(|w| w == "static")
+                    || signature.contains("...")
+                    || signature.contains('<')
+                    || name == "main"
+                    || name.contains('$')
+                {
+                    return None;
+                }
+                let mut args = Vec::new();
+                if let Some(args_start) = kind.strip_prefix('(') {
+                    kind = args_start;
+                    while !kind.starts_with(')') {
+                        args.push(descriptor(&mut kind, false)?);
+                    }
+                    kind = kind.strip_prefix(')')?;
+                } else if !signature.split_ascii_whitespace().any(|w| w == "final") {
+                    return None;
+                }
+                let return_ty = descriptor(&mut kind, !field)?;
+                if !kind.is_empty() || args.len() > 24 {
+                    return None;
+                }
+                Some(Member {
+                    class: class.into(),
+                    name: name.into(),
+                    signature: signature.into(),
+                    args,
+                    result: return_ty,
+                    field,
+                })
+            })();
+            if let Some(member) = member {
+                result.push(member);
+            } else {
+                notes.push(format!("Skipped {class}: {signature}"));
+            }
+            if result.len() + notes.len() > MAX_MEMBERS {
+                return Err("Maven binding has more than 2000 members; select fewer classes".into());
+            }
+        } else if line.starts_with("public ") && line.ends_with(';') {
+            declaration = line;
+        }
+    }
+    result.sort_by(|a, b| (&a.class, &a.name, &a.signature).cmp(&(&b.class, &b.name, &b.signature)));
+    let mut counts = BTreeMap::new();
+    for item in &result {
+        *counts.entry((item.class.clone(), item.name.clone())).or_insert(0_u32) += 1;
+    }
+    result.retain(|item| {
+        let unique = counts[&(item.class.clone(), item.name.clone())] == 1;
+        if !unique {
+            notes.push(format!("Skipped ambiguous overload {}: {}", item.class, item.signature));
+        }
+        unique
+    });
+    notes.sort();
+    notes.dedup();
+    Ok((result, notes))
+}
+
+fn snake(text: &str) -> String {
+    let mut out = String::new();
+    let mut previous_lowercase = false;
+    for ch in text.chars() {
+        if ch.is_ascii_uppercase() && previous_lowercase {
+            out.push('_');
+        }
+        out.push(ch.to_ascii_lowercase());
+        previous_lowercase = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+    }
+    out
+}
+
+fn ct_string(value: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '{' => out.push_str("{{"),
+            '}' => out.push_str("}}"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn uri(path: &Path) -> String {
+    let name = path.to_string_lossy().replace('\\', "/");
+    let mut out = if name.starts_with('/') { "file://".to_string() } else { "file:///".to_string() };
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/' | b':') {
+            out.push(char::from(byte));
+        } else {
+            use std::fmt::Write;
+            write!(out, "%{byte:02X}").unwrap();
+        }
+    }
+    out
+}
+
+fn manifest(jars: &[PathBuf]) -> Result<String, String> {
+    let class_path = jars.iter().map(|path| uri(path)).collect::<Vec<_>>().join(" ");
+    let mut text = String::from("Manifest-Version: 1.0\nMain-Class: CarrotMavenAdapter\n");
+    // UTF-8 is percent-encoded, so a fixed-width slice is also a byte width.
+    let entry = format!("Class-Path: {class_path}");
+    if entry.len() > 65_000 {
+        return Err("Maven runtime class path is longer than the JAR manifest format permits".into());
+    }
+    for (i, chunk) in entry.as_bytes().chunks(69).enumerate() {
+        if i != 0 {
+            text.push(' ');
+        }
+        text.push_str(std::str::from_utf8(chunk).unwrap());
+        text.push('\n');
+    }
+    text.push('\n');
+    Ok(text)
+}
+
+fn class_path(jars: &[PathBuf]) -> Result<std::ffi::OsString, String> {
+    std::env::join_paths(jars).map_err(|e| format!("invalid Maven JVM classpath: {e}"))
+}
+
+fn compile(tools: &Tools, jars: &[PathBuf], cache: &Path, adapter: &Path, dispatch: &[String]) -> Result<(), String> {
+    let start = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos();
+    let scratch = cache.join(format!(".jvm-build-{}-{start:X}", std::process::id()));
+    fs::create_dir(&scratch).map_err(|e| format!("cannot create JVM adapter scratch directory: {e}"))?;
+    let result = (|| {
+        let java = scratch.join("CarrotMavenAdapter.java");
+        let text = include_str!("bridge.java").replace("/*CARROT_DISPATCH*/", &dispatch.join("\n"));
+        atomic_write(&java, text.as_bytes())?;
+        let javac_args = [
+            "-proc:none".into(), // never discover annotation processors from artifact JARs
+            "-g:none".into(),
+            "--release".into(),
+            "21".into(),
+            "-encoding".into(),
+            "UTF-8".into(),
+            "-classpath".into(),
+            class_path(jars)?,
+            "-d".into(),
+            scratch.as_os_str().to_os_string(),
+            java.into_os_string(),
+        ];
+        run(&tools.javac, javac_args)?;
+        let mf = scratch.join("MANIFEST.MF");
+        atomic_write(&mf, manifest(jars)?.as_bytes())?;
+        let archive = scratch.join("adapter.jar");
+        run(
+            &tools.jar,
+            [
+                OsStr::new("--create"),
+                OsStr::new("--date=1980-01-01T00:00:02Z"),
+                OsStr::new("--file"),
+                archive.as_os_str(),
+                OsStr::new("--manifest"),
+                mf.as_os_str(),
+                OsStr::new("-C"),
+                scratch.as_os_str(),
+                OsStr::new("CarrotMavenAdapter.class"),
+                OsStr::new("-C"),
+                scratch.as_os_str(),
+                OsStr::new("CarrotMavenAdapter$Parser.class"),
+            ],
+        )?;
+        let data = fs::read(&archive).map_err(|e| format!("cannot read generated JVM adapter: {e}"))?;
+        atomic_write(adapter, &data)
+    })();
+    let _ = fs::remove_dir_all(&scratch);
+    result
+}
+
+pub(super) fn generate(
+    dep: &Dependency,
+    cx: &Context<'_>,
+    jars: &[PathBuf],
+    selected: &[String],
+    jdk: Option<&str>,
+) -> Result<Generated, String> {
+    let tools = Tools::new(jdk, cx.build)?;
+    let first = jars.first().ok_or("Maven resolution produced no JARs")?;
+    fs::create_dir_all(cx.cache).map_err(|e| format!("cannot create Maven adapter cache: {e}"))?;
+    let listing = run(&tools.jar, [OsStr::new("--list"), OsStr::new("--file"), first.as_os_str()])?;
+    let classes: BTreeSet<_> = listing
+        .lines()
+        .filter_map(|path| path.strip_suffix(".class"))
+        .filter(|path| !path.starts_with("META-INF/") && !path.contains('$'))
+        .map(|path| path.replace('/', "."))
+        .filter(|class| safe_class(class))
+        .collect();
+    let classes: BTreeSet<_> = if selected.is_empty() {
+        classes
+    } else {
+        for class in selected {
+            if !classes.contains(class) {
+                return Err(format!("Maven package {} does not contain requested public class {class:?}", dep.package));
+            }
+        }
+        selected.iter().cloned().collect()
+    };
+    if classes.len() > MAX_CLASSES {
+        return Err(format!(
+            "Maven package {} exposes {} classes; use classes = [...] to select at most {MAX_CLASSES}",
+            dep.package,
+            classes.len()
+        ));
+    }
+    let dump = if classes.is_empty() {
+        String::new()
+    } else {
+        let mut args = vec!["-public".into(), "-s".into(), "-classpath".into(), class_path(jars)?];
+        args.extend(classes.into_iter().map(std::ffi::OsString::from));
+        run(&tools.javap, args)?
+    };
+    let (members, notes) = parse_members(&dump)?;
+    let api = cx.cache.join("maven-api.txt");
+    atomic_write(&api, dump.as_bytes())?;
+    let adapter = cx.cache.join("maven-adapter.jar");
+    let mut source = format!("//! Generated JVM declarations for {} {}.\n", dep.package, dep.version);
+    use std::fmt::Write;
+    for note in notes {
+        writeln!(source, "//! {note}").unwrap();
+    }
+    if !members.is_empty() {
+        source.push_str("use std.time.Duration\n\nuse kotlin.Module\n\n");
+    }
+    let mut dispatch = Vec::new();
+    let mut published = BTreeSet::new();
+    for (i, member) in members.into_iter().enumerate() {
+        let owner = member.class.rsplit('.').next().unwrap();
+        // Keep Kotlin top-level functions as short as module-level Python/JavaScript bindings.
+        let preferred = if owner.ends_with("Kt") {
+            snake(&member.name)
+        } else {
+            format!("{}_{}", snake(owner), snake(&member.name))
+        };
+        let name = if published.insert(preferred.clone()) { preferred } else { format!("jvm_{i}_{preferred}") };
+        let args = member.args.iter().enumerate().map(|(i, t)| format!("arg{i}: {}", t.carrot())).collect::<Vec<_>>();
+        let names = (0..args.len()).map(|i| format!("arg{i}")).collect::<Vec<_>>();
+        let call_args = member
+            .args
+            .iter()
+            .enumerate()
+            .map(|(i, t)| t.argument(&format!("args.get(\"arg{i}\")")))
+            .collect::<Vec<_>>();
+        let packet = format!("JvmArgs{i}");
+        let result = member.result.carrot();
+        if args.is_empty() {
+            writeln!(source, "priv struct {packet} : Serialize {{ noop: bool }}\n").unwrap();
+        } else {
+            writeln!(source, "priv struct {packet} : Serialize {{ {} }}\n", args.join(", ")).unwrap();
+        }
+        writeln!(source, "/// JVM API: `{}` ({}).", member.signature, member.class).unwrap();
+        writeln!(source, "fn {name}({}): Result<{result}> {{", args.join(", ")).unwrap();
+        writeln!(
+            source,
+            "    let module = Module.new({}, {})?",
+            ct_string(&tools.java.to_string_lossy()),
+            ct_string(&adapter.to_string_lossy())
+        )
+        .unwrap();
+        writeln!(
+            source,
+            "    let request = {packet} {{ {} }}",
+            if names.is_empty() { "noop: false".to_string() } else { names.join(", ") }
+        )
+        .unwrap();
+        writeln!(
+            source,
+            "    module.invoke_with_timeout<{packet}, {result}>(\"op_{i}\", &request, Duration.from_secs(10))\n}}\n",
+        )
+        .unwrap();
+        let expression = if member.field {
+            format!("{}.{}", member.class, member.name)
+        } else {
+            format!("{}.{}({})", member.class, member.name, call_args.join(", "))
+        };
+        let body =
+            if matches!(member.result, Ty::Unit) { format!("{{ {expression}; yield null; }}") } else { expression };
+        dispatch.push(format!("            case \"op_{i}\" -> {body};"));
+    }
+    if cx.build && !dispatch.is_empty() {
+        let inputs = format!("{source}\n{}\n{}", carrot_sha256::hex(include_bytes!("bridge.java")), manifest(jars)?);
+        let fingerprint = carrot_sha256::hex(inputs.as_bytes());
+        let hash_path = cx.cache.join("maven-adapter.sha256");
+        let valid = fs::read_to_string(&hash_path).ok().is_some_and(|entry| {
+            entry.split_once(' ').is_some_and(|(key, digest)| {
+                key == fingerprint && fs::read(&adapter).ok().is_some_and(|data| carrot_sha256::hex(&data) == digest)
+            })
+        });
+        if !valid {
+            compile(&tools, jars, cx.cache, &adapter, &dispatch)?;
+            let bytes = fs::read(&adapter).map_err(|e| format!("cannot re-read generated Maven adapter: {e}"))?;
+            atomic_write(&hash_path, format!("{fingerprint} {}", carrot_sha256::hex(&bytes)).as_bytes())?;
+        }
+    }
+    Ok(Generated { source, origin: Some(api.to_string_lossy().into_owned()), inputs: vec![api] })
+}

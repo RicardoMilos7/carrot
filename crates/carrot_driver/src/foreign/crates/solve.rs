@@ -277,7 +277,7 @@ struct Forward {
 impl Forward {
     fn activate(&mut self, release: &Release, start: &str) -> Result<(), String> {
         let disabled_implicit =
-            |name| release.features.values().flatten().any(|s| s.strip_prefix("dep:") == Some(name));
+            |name: &str| release.features.values().flatten().any(|s| s.strip_prefix("dep:") == Some(name));
         let mut todo = vec![start.to_string()];
         while let Some(feature) = todo.pop() {
             if let Some(alias) = feature.strip_prefix("dep:") {

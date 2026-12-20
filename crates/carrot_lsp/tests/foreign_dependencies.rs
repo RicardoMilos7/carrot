@@ -1,0 +1,215 @@
+//! Exercise the real language server, without a registry, package manager or generated process on its PATH.
+
+mod common;
+
+use carrot_lsp::json::Json;
+use carrot_query::package::foreign_cache::{self, LOCK};
+use carrot_sha256::hex;
+use carrot_tir::target::Target;
+use common::*;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const BINDING: &str = "/// Adds two numbers, as declared by the upstream library.\npub fn add(value: i32, offset: i32): i32 {\n    value + offset\n}\n";
+const MAIN: &str = "fn main(): i32 {\n    0\n}\n";
+const EDIT: &str = "use foreign_math\n\nfn main(): i32 {\n    foreign_math.add(2, 3)\n}\n";
+const ORIGIN: &str =
+    "// Upstream package types.\n/* 🥕 */ export function add(value: number, offset: number): number;\n";
+
+struct Project(PathBuf);
+
+impl Project {
+    fn new(kind: &str) -> Self {
+        let root = fresh_dir("foreign");
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("src/main.ct"), MAIN).unwrap();
+        let package = if kind == "npm" { "foreign-math" } else { "foreign_math" };
+        fs::write(
+            root.join("carrot.toml"),
+            format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[foreign.{kind}]\nforeign_math = {{ package = \"{package}\", version = \"1.0.0\" }}\n"),
+        )
+        .unwrap();
+        Self(root)
+    }
+
+    fn root(&self) -> &Path {
+        &self.0
+    }
+
+    fn publish(&self, target: &str, binding: &str) -> PathBuf {
+        let index = foreign_cache::index_path(self.root(), target);
+        let dir = index.parent().unwrap();
+        let file = "foreign_math/verified/binding.ct";
+        let origin = "foreign_math/verified/source.d.ts";
+        fs::create_dir_all(dir.join("foreign_math/verified")).unwrap();
+        fs::write(dir.join(file), binding).unwrap();
+        fs::write(dir.join(origin), ORIGIN).unwrap();
+        let lock = self.0.join(LOCK);
+        if !lock.exists() {
+            fs::write(&lock, "test lock for version one\n").unwrap();
+        }
+        let start = ORIGIN.lines().nth(1).unwrap().split_once("add").unwrap().0;
+        let origins = Json::Arr(vec![
+            Json::obj()
+                .with("item", "add")
+                .with("file", origin)
+                .with("sha256", hex(ORIGIN.as_bytes()))
+                .with("line", 2)
+                .with("column", start.encode_utf16().count() + 1),
+        ]);
+        let module = Json::obj()
+            .with("alias", "foreign_math")
+            .with("file", file)
+            .with("sha256", hex(binding.as_bytes()))
+            .with("origins", origins);
+        let body = Json::obj()
+            .with("schema", foreign_cache::SCHEMA)
+            .with("manifest_sha256", hex(&fs::read(self.0.join("carrot.toml")).unwrap()))
+            .with("lock_sha256", hex(&fs::read(lock).unwrap()))
+            .with("modules", Json::Arr(vec![module]));
+        fs::write(&index, body.to_text()).unwrap();
+        index
+    }
+
+    fn open(&self, client: &mut Client) -> String {
+        let path = self.0.join("src/main.ct");
+        client.open(&path).0
+    }
+
+    fn manifest(&self) -> String {
+        uri(&self.0.join("carrot.toml"))
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn watched(client: &mut Client, path: &Path) {
+    let change = Json::obj().with("uri", uri(path)).with("type", 2);
+    client.notify("workspace/didChangeWatchedFiles", Json::obj().with("changes", Json::Arr(vec![change])));
+}
+
+fn labels(reply: &Json) -> Vec<&str> {
+    reply.get("items").as_array().iter().filter_map(|item| item.get("label").as_str()).collect()
+}
+
+fn doc(reply: &Json) -> &str {
+    reply.at(&["contents", "value"]).as_str().unwrap_or_default()
+}
+
+#[test]
+fn unsaved_imports_have_typed_completion_signature_docs_and_verified_definitions() {
+    let project = Project::new("crates");
+    let index = project.publish(Target::host().triple(), BINDING);
+    let binding = index.with_file_name("foreign_math").join("verified/binding.ct");
+    let source = binding.with_file_name("source.d.ts");
+    let mut caps = default_caps();
+    caps.set("general", Json::obj().with("positionEncodings", Json::Arr(vec![Json::from("utf-8")])));
+    let mut client = Client::with(&[project.root()], caps, Json::Null);
+    let uri = project.open(&mut client);
+    client.diagnostics(&uri, |_| true);
+    client.change(&uri, 2, EDIT);
+
+    let completion = client.call("textDocument/completion", client.at(&uri, EDIT, "foreign_math.add", 0, 13));
+    assert!(labels(&completion).contains(&"add"), "{}", completion.to_text());
+    let item = completion.get("items").as_array().iter().find(|i| i.get("label").as_str() == Some("add")).unwrap();
+    let item_docs = item.at(&["documentation", "value"]).as_str().unwrap_or_default();
+    assert!(item_docs.contains("upstream library"), "{}", item.to_text());
+
+    let position = client.at(&uri, EDIT, "add(2", 0, 1);
+    let hover = client.call("textDocument/hover", position.clone());
+    assert!(doc(&hover).contains("value: i32") && doc(&hover).contains("upstream library"), "{}", hover.to_text());
+    let help = client.call("textDocument/signatureHelp", client.at(&uri, EDIT, "add(2, 3", 0, 7));
+    assert_eq!(help.get("activeParameter").as_u32(), Some(1), "{}", help.to_text());
+    let label = help.get("signatures").as_array()[0].get("label").as_str().unwrap();
+    assert!(label.contains("fn add(value: i32, offset: i32): i32"), "{label}");
+
+    let result = client.call("textDocument/definition", position.clone());
+    let locations = result.as_array();
+    assert_eq!(locations.len(), 2, "{}", result.to_text());
+    assert_eq!(locations[0].get("uri").as_str(), Some(common::uri(&binding).as_str()));
+    assert_eq!(locations[1].get("uri").as_str(), Some(common::uri(&source).as_str()));
+    assert_eq!(
+        line_char(locations[1].at(&["range", "start"])),
+        line_char(&client.pos(ORIGIN, "add(", 0, 0)),
+        "upstream metadata is UTF-16, even when the editor uses UTF-8"
+    );
+
+    let mut rename = position.clone();
+    rename.set("newName", "adjust");
+    let rejected = client.request("textDocument/rename", rename);
+    assert!(rejected.at(&["error", "message"]).as_str().unwrap().contains("generated"));
+
+    // An open, unsaved generated file cannot replace the verified snapshot even after a package graph reload.
+    let generated = client.open(&binding).0;
+    client.change(&generated, 2, &BINDING.replace("i32", "bool"));
+    watched(&mut client, &index);
+    assert!(doc(&client.call("textDocument/hover", position.clone())).contains("value: i32"));
+
+    // Navigation falls back to the generated declaration if the upstream source no longer matches the digest.
+    fs::write(&source, ORIGIN.replace("add", "different")).unwrap();
+    let result = client.call("textDocument/definition", position);
+    assert_eq!(result.get("uri").as_str(), Some(common::uri(&binding).as_str()));
+    assert_eq!(client.shutdown(), 0);
+}
+
+#[test]
+fn an_offline_cache_can_be_published_invalidated_and_restored_while_editing() {
+    let project = Project::new("crates");
+    let mut client = Client::new(&[project.root()]);
+    let uri = project.open(&mut client);
+    assert!(client.diagnostics(&uri, |_| true).is_empty());
+    let manifest = project.manifest();
+    let diagnostics = client.diagnostics(&manifest, |_| true);
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].get("code").as_str(), Some("foreign-cache"));
+    assert_eq!(line_char(diagnostics[0].at(&["range", "start"])).0, 5);
+    assert!(diagnostics[0].get("message").as_str().unwrap().contains("carrot fetch"));
+    client.change(&uri, 2, EDIT);
+    let position = client.at(&uri, EDIT, "add(2", 0, 1);
+    assert!(client.call("textDocument/definition", position.clone()).is_null());
+
+    let index = project.publish(Target::host().triple(), BINDING);
+    watched(&mut client, &index);
+    assert!(!client.call("textDocument/definition", position.clone()).is_null());
+    assert!(client.diagnostics(&manifest, |p| p.get("diagnostics").as_array().is_empty()).is_empty());
+
+    let lock = project.root().join(LOCK);
+    fs::write(&lock, "version two\n").unwrap();
+    watched(&mut client, &lock);
+    assert!(client.call("textDocument/definition", position.clone()).is_null());
+    let diagnostics = client.diagnostics(&manifest, |p| !p.get("diagnostics").as_array().is_empty());
+    assert!(diagnostics[0].get("message").as_str().unwrap().contains("stale"));
+
+    project.publish(Target::host().triple(), BINDING);
+    watched(&mut client, &index);
+    assert!(!client.call("textDocument/definition", position.clone()).is_null());
+    let binding = index.with_file_name("foreign_math").join("verified/binding.ct");
+    fs::write(&binding, BINDING.replace("add", "evil")).unwrap();
+    watched(&mut client, &binding);
+    assert!(client.call("textDocument/definition", position).is_null());
+    assert_eq!(client.shutdown(), 0);
+}
+
+#[test]
+fn changing_target_uses_only_that_targets_modules() {
+    let project = Project::new("npm");
+    let host = Target::host();
+    let browser = Target::parse("wasm32-browser").unwrap();
+    project.publish(host.triple(), &BINDING.replace("upstream library", "native target"));
+    project.publish(browser.triple(), &BINDING.replace("upstream library", "browser target"));
+    fs::write(project.root().join("src/main.ct"), EDIT).unwrap();
+    let mut client = Client::with(&[project.root()], default_caps(), Json::obj().with("target", "wasm32-browser"));
+    let uri = project.open(&mut client);
+    let position = client.at(&uri, EDIT, "add(2", 0, 1);
+    assert!(doc(&client.call("textDocument/hover", position.clone())).contains("browser target"));
+    client.notify(
+        "workspace/didChangeConfiguration",
+        Json::obj().with("settings", Json::obj().with("carrot", Json::obj().with("target", ""))),
+    );
+    assert!(doc(&client.call("textDocument/hover", position)).contains("native target"));
+    assert_eq!(client.shutdown(), 0);
+}

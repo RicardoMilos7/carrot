@@ -156,6 +156,7 @@ dependencies = [
  "carrot_syntax",
  "carrot_tir",
  "clap",
+ "crc32fast",
  "miniz_oxide",
 ]
 
@@ -216,6 +217,7 @@ dependencies = [
  "carrot_lint",
  "carrot_query",
  "carrot_refactor",
+ "carrot_sha256",
  "carrot_syntax",
  "carrot_tir",
 ]

@@ -151,6 +151,73 @@ pub(crate) fn rustdoc_json(info: &CrateInfo, toolchain: Option<&str>) -> Result<
     }
 }
 
+/// A private Cargo directory source containing only checked registry archives.
+/// Cargo runs only in the trusted native build path, never during resolution.
+pub(crate) struct Vendor<'a> {
+    pub(crate) dir: &'a Path,
+    pub(crate) target: &'a str,
+}
+
+fn vendor_command(toolchain: &str, vendor: &Vendor<'_>, scratch: &Path) -> Command {
+    let path = carrot_lsp::json::Json::Str(vendor.dir.display().to_string()).to_text();
+    let mut command = tool("cargo", Some(toolchain));
+    command
+        .current_dir(scratch)
+        .env("CARGO_HOME", scratch.join("cargo-home"))
+        .env("CARGO_NET_OFFLINE", "true")
+        .args(["--offline", "--config", "source.crates-io.replace-with=\"carrot-verified\""])
+        .arg("--config")
+        .arg(format!("source.carrot-verified.directory={path}"));
+    command
+}
+
+/// Documents the selected leaf directly, from the synthetic probe workspace.
+/// It inherits the selected feature flags from the probe's dependency.
+pub(crate) fn rustdoc_vendor_json(
+    probe: &Path,
+    package: &str,
+    version: &str,
+    toolchain: &str,
+    vendor: &Vendor<'_>,
+    target_dir: &Path,
+) -> Result<String, String> {
+    let scratch = crate::TempDir::new().map_err(|e| format!("cannot isolate the Cargo invocation: {e}"))?;
+    let output = vendor_command(toolchain, vendor, &scratch.path)
+        .args(["doc", "--no-deps", "--lib", "--package"])
+        .arg(format!("{package}@{version}"))
+        .arg("--manifest-path")
+        .arg(probe.join("Cargo.toml"))
+        .arg("--target")
+        .arg(vendor.target)
+        .arg("--target-dir")
+        .arg(target_dir)
+        .env("RUSTC_BOOTSTRAP", "1")
+        .env("RUSTDOCFLAGS", "-Z unstable-options --output-format json")
+        .env_remove("CARGO_ENCODED_RUSTDOCFLAGS")
+        .output()
+        .map_err(|e| format!("cannot run Cargo to document `{package} {version}`: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "cargo doc failed for `{package} {version}`:\n{}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let dir = target_dir.join(vendor.target).join("doc");
+    let files = std::fs::read_dir(&dir)
+        .map_err(|e| format!("cargo doc produced no JSON in {}: {e}", dir.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("cannot inspect {}: {e}", dir.display()))?;
+    let files = files
+        .into_iter()
+        .map(|f| f.path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
+        .collect::<Vec<_>>();
+    match files.as_slice() {
+        [one] => std::fs::read_to_string(one).map_err(|e| format!("cannot read {}: {e}", one.display())),
+        _ => Err(format!("expected one rustdoc JSON library for `{package} {version}`; got {}", files.len())),
+    }
+}
+
 /// Generates the module and the shim for a crate from its rustdoc JSON.
 pub(crate) fn generate(
     info: &CrateInfo,
@@ -232,13 +299,43 @@ pub(crate) fn build_shim(
     release: bool,
     toolchain: &str,
 ) -> Result<BuiltShim, String> {
+    build_shim_command(shim_dir, shim_package, release, tool("cargo", Some(toolchain)), None)
+}
+
+/// Builds a registry-backed shim offline from only the verified Cargo directory source.
+pub(crate) fn build_vendor_shim(
+    shim_dir: &Path,
+    shim_package: &str,
+    release: bool,
+    toolchain: &str,
+    vendor: &Vendor<'_>,
+) -> Result<BuiltShim, String> {
+    let scratch = crate::TempDir::new().map_err(|e| format!("cannot isolate the Cargo invocation: {e}"))?;
+    let mut command = vendor_command(toolchain, vendor, &scratch.path);
+    command.args(["rustc", "--target", vendor.target]);
+    build_shim_inner(shim_dir, shim_package, release, &mut command, Some(vendor.target))
+}
+
+fn build_shim_command(
+    shim_dir: &Path,
+    shim_package: &str,
+    release: bool,
+    mut command: Command,
+    target_name: Option<&str>,
+) -> Result<BuiltShim, String> {
+    command.arg("rustc");
+    build_shim_inner(shim_dir, shim_package, release, &mut command, target_name)
+}
+
+fn build_shim_inner(
+    shim_dir: &Path,
+    shim_package: &str,
+    release: bool,
+    command: &mut Command,
+    target_name: Option<&str>,
+) -> Result<BuiltShim, String> {
     let target = shim_dir.join("target");
-    let mut command = tool("cargo", Some(toolchain));
-    command
-        .args(["rustc", "--lib", "--manifest-path"])
-        .arg(shim_dir.join("Cargo.toml"))
-        .arg("--target-dir")
-        .arg(&target);
+    command.args(["--lib", "--manifest-path"]).arg(shim_dir.join("Cargo.toml")).arg("--target-dir").arg(&target);
     if release {
         command.arg("--release");
     }
@@ -246,6 +343,9 @@ pub(crate) fn build_shim(
     if cfg!(all(windows, target_env = "msvc")) {
         // Carrot programs link the static C runtime; a Rust library built for the dynamic one would not link.
         command.env("RUSTFLAGS", "-C target-feature=+crt-static");
+        if target_name.is_some() {
+            command.env_remove("CARGO_ENCODED_RUSTFLAGS");
+        }
     }
     let output = command.output().map_err(|e| format!("cannot run `cargo`: {e}"))?;
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -253,6 +353,7 @@ pub(crate) fn build_shim(
         return Err(format!("building the shim crate in {} failed:\n{}", shim_dir.display(), stderr.trim_end()));
     }
     let profile = if release { "release" } else { "debug" };
+    let target = target_name.map_or(target.clone(), |name| target.join(name));
     let archive = [format!("lib{shim_package}.a"), format!("{shim_package}.lib")]
         .into_iter()
         .map(|name| target.join(profile).join(name))

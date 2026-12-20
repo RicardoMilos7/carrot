@@ -19,3 +19,6 @@ carrot_tir.workspace = true
 carrot_fmt.workspace = true
 carrot_lint.workspace = true
 carrot_refactor.workspace = true
+
+[dev-dependencies]
+carrot_sha256.workspace = true

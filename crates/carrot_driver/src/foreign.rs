@@ -46,9 +46,17 @@ pub(super) struct Prepared {
     pub source: String,
     pub artifacts: Vec<Artifact>,
     pub origin: Option<String>,
+    pub origins: Vec<Origin>,
     pub inputs: Vec<PathBuf>,
     pub link_libs: Vec<String>,
     pub browser: Option<PathBuf>,
+}
+
+pub(super) struct Origin {
+    pub item: String,
+    pub path: PathBuf,
+    pub line: u32,
+    pub column: u32,
 }
 
 pub(super) fn digest(bytes: &[u8]) -> String {
@@ -367,11 +375,63 @@ fn local_file(path: &Path, target_cache: &Path, alias: &str) -> Result<(String, 
     unreachable!()
 }
 
+fn encode_origins(origins: Vec<Origin>, target_cache: &Path, alias: &str) -> Result<Vec<Json>, String> {
+    if origins.len() > 8192 {
+        return Err("too many upstream binding locations".into());
+    }
+    let mut results = Vec::new();
+    let mut locations = BTreeMap::<PathBuf, (String, String)>::new();
+    let mut items = BTreeSet::new();
+    for origin in origins {
+        if origin.item.len() > 256
+            || !carrot_query::package::is_ident(&origin.item)
+            || origin.line == 0
+            || origin.column == 0
+        {
+            return Err("invalid upstream binding location".into());
+        }
+        if !items.insert(origin.item.clone()) {
+            continue;
+        }
+        let (file, hash) = match locations.entry(origin.path) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let (relative, bytes) = local_file(entry.key(), target_cache, alias)?;
+                entry.insert((relative, digest(&bytes)))
+            }
+        };
+        results.push(
+            Json::obj()
+                .with("item", origin.item)
+                .with("file", file.as_str())
+                .with("sha256", hash.as_str())
+                .with("line", origin.line)
+                .with("column", origin.column),
+        );
+    }
+    Ok(results)
+}
+
 pub(super) fn prepare_project(
     project: &Path,
     manifest: &carrot_query::package::Manifest,
     target: &str,
     mode: Mode,
+) -> Result<Outcome, String> {
+    prepare_with(project, manifest, target, mode, |dep, context| match dep.kind {
+        Kind::Npm => npm::prepare(dep, context),
+        Kind::Pypi => pypi::prepare(dep, context),
+        Kind::Crates => crates::prepare(dep, context),
+        Kind::Maven => maven::prepare(dep, context),
+    })
+}
+
+fn prepare_with(
+    project: &Path,
+    manifest: &carrot_query::package::Manifest,
+    target: &str,
+    mode: Mode,
+    mut provider: impl FnMut(&Dependency, &Context<'_>) -> Result<Prepared, String>,
 ) -> Result<Outcome, String> {
     let declarations: Vec<&Dependency> =
         manifest.foreign.iter().filter(|dep| dep.kind.supports_target(target)).collect();
@@ -456,13 +516,7 @@ pub(super) fn prepare_project(
                 dep.alias,
             )
         };
-        let mut prepared = match dep.kind {
-            Kind::Npm => npm::prepare(dep, &context),
-            Kind::Pypi => pypi::prepare(dep, &context),
-            Kind::Crates => crates::prepare(dep, &context),
-            Kind::Maven => maven::prepare(dep, &context),
-        }
-        .map_err(prefix)?;
+        let mut prepared = provider(dep, &context).map_err(prefix)?;
         canonical_graph(&mut prepared.artifacts).map_err(prefix)?;
         if !previous.is_empty() && previous != prepared.artifacts {
             return Err(prefix("resolved graph does not match the pinned lockfile graph".into()));
@@ -485,6 +539,10 @@ pub(super) fn prepare_project(
         if let Some(origin) = prepared.origin {
             module.set("origin", origin);
         }
+        if !prepared.origins.is_empty() {
+            let origins = encode_origins(prepared.origins, &target_cache, &dep.alias).map_err(prefix)?;
+            module.set("origins", Json::Arr(origins));
+        }
         if let Some(browser) = prepared.browser {
             let (relative, bytes) = local_file(&browser, &target_cache, &dep.alias).map_err(prefix)?;
             module.set("browser", Json::obj().with("file", relative).with("sha256", digest(&bytes)));
@@ -500,15 +558,17 @@ pub(super) fn prepare_project(
         lock.insert(key, Pin { config: config.clone(), artifacts: prepared.artifacts });
     }
 
-    let lock = if mode.locked { previous_bytes.clone() } else { lock_text(&lock).into_bytes() };
-    if lock.len() > LOCK_LIMIT {
+    let lock_bytes = if mode.locked { previous_bytes.clone() } else { lock_text(&lock).into_bytes() };
+    if lock_bytes.len() > LOCK_LIMIT {
         return Err(format!("{} exceeds the size limit", lock_path.display()));
     }
     // Generated modules use content-addressed paths, so the prior index and lock survive a failed/partial prepare.
+    let manifest_sha256 = digest(&manifest_bytes);
+    let lock_sha256 = digest(&lock_bytes);
     let index = Json::obj()
         .with("schema", SCHEMA)
-        .with("manifest_sha256", digest(&manifest_bytes))
-        .with("lock_sha256", digest(&lock))
+        .with("manifest_sha256", manifest_sha256.as_str())
+        .with("lock_sha256", lock_sha256.as_str())
         .with("modules", Json::Arr(modules))
         .to_text();
     if index.len() > 2 * 1024 * 1024 {
@@ -518,11 +578,60 @@ pub(super) fn prepare_project(
         return Err("carrot.toml or carrot.foreign.lock changed during preparation; retry the command".into());
     }
     if !mode.locked {
-        atomic_write(&lock_path, &lock)?;
+        atomic_write(&lock_path, &lock_bytes)?;
     }
     atomic_write(&target_cache.join("index.json"), index.as_bytes())?;
+    if before != lock && !previous_bytes.is_empty() {
+        refresh_unchanged_indexes(
+            &cache,
+            target,
+            &before,
+            &lock,
+            &manifest_sha256,
+            &digest(&previous_bytes),
+            &lock_sha256,
+        );
+    }
     push_unique(&mut outcome.inputs, [carrot_query::package::source_path_text(&lock_path)]);
     Ok(outcome)
+}
+
+/// Preparing a new target updates the single lockfile. A still-valid binding snapshot of an unrelated,
+/// unchanged target need not be re-generated just because the lockfile grew.
+fn refresh_unchanged_indexes(
+    cache: &Path,
+    current: &str,
+    before: &Lock,
+    after: &Lock,
+    manifest_digest: &str,
+    previous_digest: &str,
+    new_digest: &str,
+) {
+    let targets: BTreeSet<&str> = before.keys().map(|key| key.target.as_str()).filter(|t| *t != current).collect();
+    for target in targets {
+        let old = before.iter().filter(|(key, _)| key.target == target);
+        let new = after.iter().filter(|(key, _)| key.target == target);
+        if !old.eq(new) {
+            continue;
+        }
+        let dir = cache.join(target);
+        if !fs::symlink_metadata(&dir).is_ok_and(|metadata| metadata.is_dir()) {
+            continue;
+        }
+        let path = dir.join("index.json");
+        let Ok(raw) = read_bounded(&path, MANIFEST_LIMIT) else { continue };
+        let Ok(text) = std::str::from_utf8(&raw) else { continue };
+        let Ok(mut index) = Json::parse(text) else { continue };
+        if index.get("schema").as_u32() != Some(SCHEMA)
+            || index.get("manifest_sha256").as_str() != Some(manifest_digest)
+            || index.get("lock_sha256").as_str() != Some(previous_digest)
+        {
+            continue;
+        }
+        index.set("lock_sha256", new_digest);
+        // This is a cache-only repair. A failed write just requires an ordinary re-fetch for that other target.
+        let _ = atomic_write(&path, index.to_text().as_bytes());
+    }
 }
 
 /// Resolve/build every declaring package. Native code from a Carrot dependency needs the same entry grant
@@ -578,7 +687,7 @@ pub(super) fn prepare_workspace(
             offline: crate::effective_offline(options.offline, dir),
             locked: options.locked,
             build: may_build,
-            release: options.profile.opt_level != crate::profile::OptLevel::O0,
+            release: options.profile.opt_level != crate::profile::OptLevel::None,
         };
         let first = manifest.foreign.first().map_or(1, |dep| dep.line);
         let prepared = prepare_project(dir, &manifest, target, mode).map_err(|why| {
