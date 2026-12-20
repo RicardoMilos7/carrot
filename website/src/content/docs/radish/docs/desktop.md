@@ -45,8 +45,25 @@ fn init(): Counter {
 ```
 
 On desktop, the generated `main` opens the window and runs the app.
-If you need to configure the runner yourself, write a manual entry
-point with `run` or `run_with` instead.
+To customize it without writing a `main`, add `desktop: desktop_options`
+to the annotation and define a factory returning `RunOptions`. Add
+`RunOptions` and `RenderMode` to the Radish imports:
+
+```carrot fragment
+#[radish_app(Counter, i32, desktop: desktop_options)]
+fn init(): Counter {
+    Counter { count: 0 }
+}
+
+fn desktop_options(): RunOptions<Counter, i32> {
+    RunOptions<Counter, i32>.new("My Counter")
+        .logical_size(400, 240)
+        .render_mode(RenderMode.Software)
+}
+```
+
+This factory is called only on desktop. For a custom event loop, use a
+manual entry instead.
 
 ## Choose a backend
 

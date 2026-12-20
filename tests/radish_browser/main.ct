@@ -1,16 +1,5 @@
 //! Browser integration fixture driven by a real web page, not a mocked renderer.
-use radish.{
-    App,
-    Effect,
-    Element,
-    button,
-    checkbox,
-    column,
-    row,
-    scroll,
-    text,
-    text_input,
-}
+use radish.{App, BrowserOptions, Effect, Element, RunOptions, button, checkbox, column, row, scroll, text, text_input}
 
 enum Message : Clone {
     Increment,
@@ -79,7 +68,15 @@ Model : App<Message> {
     }
 }
 
-#[radish_app(Model, Message)]
+fn configure_browser(): BrowserOptions {
+    BrowserOptions.new()
+}
+
+fn configure_desktop(): RunOptions<Model, Message> {
+    RunOptions<Model, Message>.new("Radish fixture").logical_size(400, 240)
+}
+
+#[radish_app(Model, Message, desktop: configure_desktop, browser: configure_browser)]
 fn initial_model(): Model {
     Model {
         count: 0,

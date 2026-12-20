@@ -64,6 +64,29 @@ Use explicit `main` and `js fn radish_web_*` entry points instead of the
 annotation when you need to control the browser lifecycle yourself. Do not
 combine generated and manual entry points in the same executable.
 
+## Configure the app from Carrot
+
+Add `browser: browser_options` to the annotation to set browser defaults
+without editing the page. Add `BrowserOptions` and `BrowserRenderMode` to the
+Radish imports:
+
+```carrot fragment
+#[radish_app(Counter, Msg, browser: browser_options)]
+fn init(): Counter {
+    Counter { count: 0 }
+}
+
+fn browser_options(): BrowserOptions {
+    BrowserOptions.new().size(400, 240).renderer(BrowserRenderMode.Canvas2d)
+}
+```
+
+The same annotation can take both `desktop:` and `browser:` factories.
+Only the selected target calls its factory. The size is in CSS pixels;
+zero leaves that axis up to the host. A host can explicitly override
+the renderer, and can supply its own inline canvas sizing. Host capabilities
+and browser permissions are still controlled by the embedder.
+
 ## Choose a renderer
 
 The default, `renderer: "auto"`, tries WebGPU and uses Canvas 2D with the

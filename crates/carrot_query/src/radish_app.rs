@@ -5,8 +5,14 @@ use carrot_syntax::ast::{self, ExprKind, Item};
 use carrot_tir::target::Target;
 
 const NAME: &str = "radish_app";
-const EXPORTS: &[&str] =
-    &["radish_web_start", "radish_web_resize", "radish_web_frame", "radish_web_event", "radish_web_stop"];
+const EXPORTS: &[&str] = &[
+    "radish_web_start",
+    "radish_web_resize",
+    "radish_web_frame",
+    "radish_web_event",
+    "radish_web_stop",
+    "radish_web_config",
+];
 
 pub(crate) fn expand(source: &ast::File, target: Target, diags: &mut Diagnostics) -> Option<ast::File> {
     let mut applications = source
@@ -57,24 +63,41 @@ pub(crate) fn expand(source: &ast::File, target: Target, diags: &mut Diagnostics
         return Some(result);
     }
     let type_name = |arg: &ast::Arg| match &arg.expr.kind {
-        ExprKind::Name { name, args } if args.is_empty() && arg.name.is_none() && !arg.mut_marker => {
-            Some(name.name.clone())
-        }
+        ExprKind::Name { name, args } if args.is_empty() && !arg.mut_marker => Some(name.name.clone()),
         _ => None,
     };
-    let [model, message] = annotation.args.as_slice() else {
+    let [model, message, config @ ..] = annotation.args.as_slice() else {
         fail(diags, "write #[radish_app(Model, Msg)] with two type names");
         return Some(result);
     };
-    let (Some(model), Some(message)) = (type_name(model), type_name(message)) else {
+    let (Some(model), Some(message)) =
+        (type_name(model).filter(|_| model.name.is_none()), type_name(message).filter(|_| message.name.is_none()))
+    else {
         fail(diags, "write #[radish_app(Model, Msg)] with two type names; use local type aliases for compound types");
         return Some(result);
     };
+    let mut desktop = None;
+    let mut browser = None;
+    for arg in config {
+        let slot = match arg.name.as_ref().map(|name| name.name.as_str()) {
+            Some("desktop") => &mut desktop,
+            Some("browser") => &mut browser,
+            _ => {
+                fail(diags, "Radish config must be named desktop or browser");
+                return Some(result);
+            }
+        };
+        let Some(config) = type_name(arg).filter(|_| slot.is_none()) else {
+            fail(diags, "each Radish config must name one zero-argument factory, without duplicates");
+            return Some(result);
+        };
+        *slot = Some(config);
+    }
     let name = &factory.name.name;
     let alias = "__carrot_radish_entry";
     let import = format!("priv use radish as {alias}\n");
     // Generated spans select legacy parameter syntax. Explicit ownership keeps JS scalar exports by value.
-    let body = if target.is_browser() {
+    let mut body = if target.is_browser() {
         format!(
             r#"
 fn main() {{}}
@@ -100,8 +123,19 @@ js fn radish_web_stop(): i32 {{
         return Some(result);
     } else {
         // Type names are lexer-validated identifiers, so they cannot escape the title string.
-        format!("fn main(): Result<()> {{\n    {alias}.run<{model}, {message}>({name}(), \"{model}\")\n}}\n")
+        if let Some(config) = desktop {
+            format!("fn main(): Result<()> {{\n    {alias}.run_with<{model}, {message}>({name}(), {config}())\n}}\n")
+        } else {
+            format!("fn main(): Result<()> {{\n    {alias}.run<{model}, {message}>({name}(), \"{model}\")\n}}\n")
+        }
     };
+    if target.is_browser()
+        && let Some(config) = browser
+    {
+        body.push_str(&format!(
+            "js fn radish_web_config(): i32 {{\n    let options: {alias}.BrowserOptions = {config}()\n    options.host_config()\n}}\n"
+        ));
+    }
     let mut scratch = Diagnostics::default();
     let mut generated = carrot_syntax::parse(span.file, &(import + &body), &mut scratch);
     if scratch.has_errors() {
@@ -136,7 +170,7 @@ mod tests {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        assert_eq!(exports, EXPORTS);
+        assert_eq!(exports, &EXPORTS[..5]);
         assert!(!desktop.items.iter().any(|item| matches!(item, Item::ExternFn(_))));
         assert!(desktop.items.iter().any(|item| matches!(item, Item::Fn(f) if f.name.name == "main")));
         assert!(matches!(&file.items[0], Item::Fn(f) if f.annotations.len() == 1));

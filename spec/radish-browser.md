@@ -34,6 +34,11 @@ window, the model type name as its title, and automatic rendering.
 A manual entry point and the annotation cannot coexist. Existing manual
 entry points keep their behavior, including custom desktop startup options
 and custom browser hosts. The annotation is not available on WASI.
+Optional `desktop: configure` and `browser: configure` arguments name
+zero-argument factories of `RunOptions<Model, Msg>` and `BrowserOptions`
+respectively. The browser host reads the optional configuration export
+before mounting, accepts explicit host renderer overrides, and never
+treats a guest setting as a grant of browser capabilities.
 
 ## Rendering
 
