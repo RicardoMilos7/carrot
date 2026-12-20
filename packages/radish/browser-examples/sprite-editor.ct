@@ -482,7 +482,7 @@ Editor : App<Msg> {
             }
             Msg.Import => {
                 self.finish()
-                match request_browser_bytes("radish.demo.sprite.open", []) {
+                match request_browser_bytes("radish.demo.sprite.open", "".as_bytes()) {
                     Result.Ok(pending) => {
                         self.note = String.from("Choose a 32 × 32 PNG in the file picker.")
                         return Effect<Msg>.request("png-import", PngSelection { pending })

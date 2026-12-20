@@ -1,8 +1,9 @@
 ---
 import RadishLayout from '../components/RadishLayout.astro';
+import LiveExample from '../components/radish/LiveExample.astro';
 const base = import.meta.env.BASE_URL;
 const title = 'Radish';
-const description = 'Radish is the Elm-style, GPU-capable desktop UI framework built in Carrot.';
+const description = 'Radish is the Elm-style UI framework for desktop and browser apps, built in Carrot.';
 const radish = (path = '') => base + 'radish/' + path;
 const guideHref = (doc: string) => {
     const [page, anchor] = doc.split('#');
@@ -146,10 +147,10 @@ const guides = [
     <div data-pagefind-body class="dui-home">
         <section class="dui-hero" aria-labelledby="dui-title">
             <div class="dui-intro">
-                <p class="dui-eyebrow"><span aria-hidden="true"></span> CARROT / DESKTOP UI <span class="dui-stage">IN DEVELOPMENT</span></p>
+                <p class="dui-eyebrow"><span aria-hidden="true"></span> CARROT / DESKTOP + BROWSER <span class="dui-stage">IN DEVELOPMENT</span></p>
                 <h1 id="dui-title">{title}<span>.</span></h1>
-                <p class="dui-heading"><span>Native interfaces.</span><span>One model.</span></p>
-                <p class="dui-lede">Build desktop apps with Carrot values and typed messages. The framework reconciles your view into a retained tree, with GPU rendering and a software path for headless tests.</p>
+                <p class="dui-heading"><span>Desktop and browser.</span><span>One model.</span></p>
+                <p class="dui-lede">Build desktop and browser apps with Carrot values and typed messages. Radish keeps a retained view tree, with GPU rendering, a Canvas 2D fallback in the browser, and software rendering for headless tests.</p>
                 <div class="dui-actions">
                     <a class="dui-primary" href={radish('docs/')}>Read the guide <span aria-hidden="true">↗</span></a>
                     <a class="dui-secondary" href={radish('examples/')}>See it in action</a>
@@ -168,10 +169,12 @@ const guides = [
                         <span>counter.ct</span>
                         <span class="dui-native">CARROT RENDER</span>
                     </div>
+                    <LiveExample id="counter" title="Radish counter" base={base}>
                     <img class="dui-capture-day" src={radish('counter-day.png')} width="900" height="532" alt="The Carrot counter app in its light palette, showing count 6, minus and plus buttons, and a half-filled progress indicator." />
                     <img class="dui-capture-night" src={radish('counter-night.png')} width="900" height="532" alt="The same Carrot counter app in its dark palette, rendered by the framework." />
+                    </LiveExample>
                 </div>
-                <figcaption>Captured from the framework’s software renderer. Both palettes use the same Carrot program.</figcaption>
+                <figcaption>Run the counter here or open its browser source in the examples. The still previews come from the software renderer.</figcaption>
             </figure>
         </section>
 
@@ -223,7 +226,7 @@ const guides = [
                 <p class="dui-eyebrow"><span aria-hidden="true"></span> 03 / IN PRACTICE</p>
                 <div class="dui-section-heading">
                     <h2 id="dui-screens-heading">From a form<br />to a connected app.</h2>
-                    <p>Every image below is a real software capture from a running Carrot program, not a mockup.</p>
+                    <p>These screenshots document real Radish behavior. <a href={radish('examples/')}>Try the live browser examples</a> to interact with the app yourself.</p>
                 </div>
             </header>
             <div class="dui-screens-grid">
@@ -241,7 +244,7 @@ const guides = [
                 ))}
             </div>
             <p class="dui-screens-more">
-                <a class="dui-text-link" href={radish('examples/')}>Browse every capture <span aria-hidden="true">↗</span></a>
+                <a class="dui-text-link" href={radish('examples/')}>Run the browser examples <span aria-hidden="true">↗</span></a>
             </p>
         </section>
 

@@ -100,6 +100,7 @@ const inDocs = (path: string) => Astro.url.pathname.includes(path);
                                 <a href={fromRadish('docs/')} aria-current={docsPath('docs/') ? 'page' : undefined}>Get started</a>
                                 <a href={fromRadish('docs/migration/')} aria-current={inDocs('/docs/migration') ? 'page' : undefined}>Migrate to Radish</a>
                                 <a href={fromRadish('docs/desktop/')} aria-current={inDocs('/docs/desktop') ? 'page' : undefined}>Run on the desktop</a>
+                                <a href={fromRadish('docs/browser/')} aria-current={inDocs('/docs/browser') ? 'page' : undefined}>Run in the browser</a>
                                 <a href={fromRadish('docs/full-stack/')} aria-current={inDocs('/docs/full-stack') ? 'page' : undefined}>Connect to a service</a>
                                 <a href={fromRadish('docs/forms/')} aria-current={inDocs('/docs/forms') ? 'page' : undefined}>Build typed forms</a>
                                 <a href={fromRadish('docs/data/')} aria-current={inDocs('/docs/data') ? 'page' : undefined}>Use large data views</a>

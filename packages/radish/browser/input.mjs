@@ -166,8 +166,7 @@ export function createInput(document, send, access, label) {
             const dx = asDelta(e.deltaX * scale);
             const dy = asDelta(e.deltaY * scale);
             if (!dx && !dy) return;
-            e.preventDefault();
-            send(4, ...geometry(e), dx, dy);
+            if (send(4, ...geometry(e), dx, dy)) e.preventDefault();
         }, {passive: false});
     }
 

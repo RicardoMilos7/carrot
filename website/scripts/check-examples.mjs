@@ -180,11 +180,11 @@ for (const file of listFiles(docsDir, (p) => /\.mdx?$/.test(p))) {
 }
 
 // 5. Check the same embedded strings used by the Examples and Architecture pages.
-for (const { name, source, command } of embeddedSources(radishCards, counterSource)) {
+for (const { name, source, command, target } of embeddedSources(radishCards, counterSource)) {
     if (!selected(name)) continue;
     const path = join(workDir, `embedded-${++blockIndex}.ct`);
     writeFileSync(path, source);
-    const result = runCarrot([command, path]);
+    const result = runCarrot([command, ...(target ? ['--target', target] : []), path]);
     if (result.status !== 0) fail(name, `exit status ${result.status}\n${outputOf(result)}`);
     else pass();
 }

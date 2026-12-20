@@ -1,6 +1,6 @@
 /** Build the real Carrot/Wasm demos that the static Radish website serves. */
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,13 +9,19 @@ import { examples } from '../src/components/radish/examples.ts';
 const repo = fileURLToPath(new URL('../..', import.meta.url));
 const parent = join(repo, 'website/public/radish');
 const destination = join(parent, 'live');
-const carrot = process.env.CARROT || ['target/ci/carrot', 'target/release/carrot', 'target/debug/carrot']
+const configured = process.env.CARROT;
+const carrot = (configured && /[/\\]/.test(configured) ? resolve(configured) : configured) || ['target/ci/carrot', 'target/release/carrot', 'target/debug/carrot']
     .map((path) => resolve(repo, path + (process.platform === 'win32' ? '.exe' : '')))
     .find(existsSync) || 'carrot';
 
+const browserModules = (folder) => readdirSync(join(repo, folder), { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith('.mjs'))
+    .map(({ name }) => `${folder}/${name}`)
+    .sort();
 const hostModules = [
-    'packages/radish/browser/host.mjs',
-    'packages/javascript/browser/interop.mjs',
+    ...browserModules('packages/radish/browser'),
+    ...browserModules('packages/javascript/browser'),
+    'packages/radish/browser-examples/capabilities.mjs',
 ];
 
 function copyModule(name, staging) {
@@ -29,7 +35,7 @@ function buildExample(example, staging, environment) {
     if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(example.id)) {
         throw new Error(`Invalid example ID: ${example.id}`);
     }
-    const source = join(repo, 'packages/radish/browser-examples', `${example.id}.ct`);
+    const source = join(repo, example.sourceFile);
     const folder = join(staging, example.id);
     // Not recursive: duplicate IDs are an error, never a silently overwritten demo.
     mkdirSync(folder);
@@ -60,14 +66,22 @@ try {
         CARROT_TARGET_DIR: join(staging, 'target'),
         CARROT_JOBS: process.env.CARROT_JOBS || '2',
     };
+    for (const entry of ['packages/radish/browser/host.mjs', 'packages/javascript/browser/interop.mjs']) {
+        if (!hostModules.includes(entry)) throw new Error(`Required browser module is missing: ${entry}`);
+    }
     for (const module of hostModules) copyModule(module, output);
     for (const example of examples) buildExample(example, output, environment);
+    const artwork = ['orchard.png', 'pulse.svg'].map((name) => {
+        const path = `asset-studio/${name}`;
+        copyFileSync(join(repo, 'packages/radish/examples/assets/gallery', name), join(output, path));
+        return path;
+    });
     writeFileSync(join(output, 'manifest.json'), JSON.stringify(examples.map(({ id }) => id)) + '\n');
 
     // Keep compiler caches out of public content and only replace a generated preview after every build passes.
     const installed = mkdtempSync(join(parent, '.radish-install-'));
     try {
-        for (const module of [...hostModules, 'manifest.json', ...examples.flatMap(({ id }) => [`${id}/app.wasm`, `${id}/app.mjs`])]) {
+        for (const module of [...hostModules, ...artwork, 'manifest.json', ...examples.flatMap(({ id }) => [`${id}/app.wasm`, `${id}/app.mjs`])]) {
             const target = join(installed, module);
             mkdirSync(dirname(target), { recursive: true });
             copyFileSync(join(output, module), target);

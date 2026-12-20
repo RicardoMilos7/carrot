@@ -22,6 +22,7 @@ assert.equal(embedded[0].name, 'src/components/radish/examples.ts#card');
 assert.equal(embedded[0].source, syntaxError);
 assert.equal(embedded[0].command, 'check');
 assert.equal(embedded[1].source, brokenAssertion);
+assert.equal(embeddedSources([{ id: 'web', source: syntaxError, browser: true }], brokenAssertion)[0].target, 'wasm32-browser');
 assert.equal(embedded[1].command, 'run');
 assert.throws(() => embeddedSources([{ id: 'card', source: '' }], brokenAssertion), /Missing source/);
 assert.throws(() => embeddedSources([{ id: 'a', source: 'x' }, { id: 'a', source: 'y' }], 'z'), /duplicate/);

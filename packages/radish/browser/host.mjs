@@ -88,6 +88,7 @@ export async function mountRadish({
     let backend = null;
     let app, observer, raf, previous, lastSize, eventText = "", size, frames = 0;
     let stopped = false, started = false, inGuest = false;
+    const intrinsic = new Map();
     const life = new win.AbortController();
     const access = createAccessibility(document, dispatch, label);
     const input = createInput(document, dispatch, access, label);
@@ -122,13 +123,26 @@ export async function mountRadish({
     }
 
     function dispatch(kind, x = 0, y = 0, a = 0, b = 0, payload = "") {
-        if (stopped || !started || inGuest) return;
+        if (stopped || !started || inGuest) return false;
         try {
             eventText = payload;
-            expect(call("radish_web_event", kind, x, y, a, b), "event");
+            const result = call("radish_web_event", kind, x, y, a, b);
+            if (kind !== 4 || result !== 1) expect(result, "event");
             schedule();
-        } catch (error) { report(error); }
-        finally { eventText = ""; }
+            return result === 1;
+        } catch (error) {
+            report(error);
+            return false;
+        } finally { eventText = ""; }
+    }
+
+    function inheritLayout(from, to) {
+        to.style.cssText = from.style.cssText;
+        for (const name of ["class", "id", "tabindex", "aria-label", "dir", "title"]) {
+            const value = from.getAttribute(name);
+            if (value === null) to.removeAttribute(name);
+            else to.setAttribute(name, value);
+        }
     }
 
     function activate(next) {
@@ -136,6 +150,7 @@ export async function mountRadish({
         const old = active;
         const focus = document.activeElement === old;
         observer?.unobserve(old);
+        inheritLayout(old, next);
         old.replaceWith(next);
         active = next;
         input.attach(active);
@@ -149,8 +164,9 @@ export async function mountRadish({
         // HiDPI allocation would otherwise resize the layout every frame.
         const after = active.getBoundingClientRect();
         for (const [axis, field] of [["width", "widthStyle"], ["height", "heightStyle"]]) {
-            if (original[field] || !before[axis] || sameCanvasWidth(before[axis], after[axis])) continue;
+            if (original[field] || active.style[axis] || !before[axis] || sameCanvasWidth(before[axis], after[axis])) continue;
             canvas.style[axis] = `${before[axis]}px`;
+            intrinsic.set(axis, canvas.style[axis]);
             if (gpuCanvas) gpuCanvas.style[axis] = canvas.style[axis];
         }
     }
@@ -203,15 +219,19 @@ export async function mountRadish({
         finally {
             app?.dispose();
             cpu.close();
-            if (active !== canvas && active.isConnected) active.replaceWith(canvas);
+            if (active !== canvas && active.isConnected) {
+                inheritLayout(active, canvas);
+                active.replaceWith(canvas);
+            }
             active = canvas;
             for (const [key, value] of [["tabindex", original.tabIndex], ["aria-label", original.label],
                 ["data-radish-renderer", original.backend]]) {
                 if (value === null) canvas.removeAttribute(key);
                 else canvas.setAttribute(key, value);
             }
-            canvas.style.width = original.widthStyle;
-            canvas.style.height = original.heightStyle;
+            for (const [axis, field] of [["width", "widthStyle"], ["height", "heightStyle"]]) {
+                if (intrinsic.get(axis) === canvas.style[axis]) canvas.style[axis] = original[field];
+            }
             canvas.style.touchAction = original.touchAction;
             canvas.width = original.width;
             canvas.height = original.height;

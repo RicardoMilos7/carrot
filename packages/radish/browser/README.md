@@ -1,0 +1,50 @@
+# Running Radish in a browser
+
+Build a browser example with Carrot; the app's adjacent Wasm and generated
+module are both required. Serve over HTTPS or local loopback for WebGPU.
+Give the canvas a CSS layout size so device pixel ratio changes don't affect
+the layout.
+
+```sh
+carrot build --target wasm32-browser packages/radish/browser-examples/counter.ct -o counter.wasm
+```
+
+```html
+<canvas id="app" style="width: 100%; height: 18rem" aria-label="Counter"></canvas>
+<script type="module">
+  import {mountRadish} from "./packages/radish/browser/host.mjs";
+
+  const app = await mountRadish({
+    canvas: document.getElementById("app"),
+    module: new URL("./counter.mjs", import.meta.url),
+    onRendererChanged: renderer => console.log(renderer),
+  });
+
+  // On route changes or when the component unmounts: app.dispose();
+</script>
+```
+
+Copy `packages/radish/browser/{host,accessibility,input}.mjs` and
+`packages/javascript/browser/interop.mjs` together, preserving their relative
+paths. Only these browser modules are needed; the Node/Bun JavaScript adapter
+is not part of this deployment.
+
+The host attempts WebGPU by default. If it is unavailable or the device is lost,
+the same app state renders through Canvas 2D. To require Canvas 2D upfront, pass
+`renderer: "canvas2d"`. Do not acquire a context for the canvas before mounting.
+The host owns the canvas while mounted and can swap between two elements,
+since a canvas cannot change its context type. Style the canvas via its class or
+its containing layout; inspect `app.canvas` for the current element. Use
+`onCanvasChanged` to reattach app-specific listeners if needed. `app.renderer`
+is `null` before the first frame and then `"webgpu"` or `"canvas2d"`.
+
+Radish keeps its own logical viewport and uses the browser pixel ratio for
+the backing canvas, within an 8192-axis and 16-megapixel limit. For text entry
+it uses a browser IME field and projects widget semantics into HTML instead
+of relying on canvas pixels for accessibility. This is a separate backend,
+not a polyfill for desktop-only tray menus, native file dialogs or device
+services. If an app needs browser-specific capabilities, pass an explicit
+`functions` map when mounting and call its named functions via the Carrot
+`javascript` package. A capability may use a Promise, but the guest must
+return to the browser between polls. Do not mount unknown or untrusted
+applications with access to private callbacks.

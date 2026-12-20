@@ -6,18 +6,32 @@ interface Props {
 }
 
 const { id, title, base } = Astro.props;
+const wide = ({
+    'asset-studio': 390,
+    'sprite-editor': 710,
+    'layout-and-styling': 490,
+    'screen-stack': 600,
+    'delivery-calendar': 420,
+    'chart-canvas': 465,
+} as Record<string, number>)[id];
+const tall = ['sprite-editor', 'screen-stack', 'delivery-calendar', 'chart-canvas', 'layout-and-styling'].includes(id);
 const live = base + 'radish/live/';
 ---
 
 <radish-live-example
     data-radish-live
     data-title={title}
+    data-example-id={id}
     data-host={live + 'packages/radish/browser/host.mjs'}
     data-module={live + id + '/app.mjs'}
+    data-capabilities={live + 'packages/radish/browser-examples/capabilities.mjs'}
+    data-interop={live + 'packages/javascript/browser/interop.mjs'}
 >
     <div class="radish-live-stage">
         <div data-radish-still><slot /></div>
-        <div class="radish-live-viewport" data-radish-viewport hidden></div>
+        <div class:list={['radish-live-viewport', { 'radish-live-tall': tall }]} data-radish-viewport hidden>
+            <div class="radish-live-mount" data-radish-mount style={wide ? `--radish-min-width: ${wide}px` : undefined}></div>
+        </div>
     </div>
     <div class="radish-live-controls">
         <button type="button" class="radish-live-run" data-radish-run>Run example</button>
@@ -29,6 +43,12 @@ const live = base + 'radish/live/';
                 <option value="canvas2d">Canvas 2D</option>
             </select>
         </label>
+        {wide && (
+            <div class="radish-live-pan" data-radish-pan hidden>
+                <button type="button" data-pan="-1" aria-label="Scroll demo left">←</button>
+                <button type="button" data-pan="1" aria-label="Scroll demo right">→</button>
+            </div>
+        )}
         <span data-radish-status role="status" aria-live="polite" aria-atomic="true"></span>
     </div>
     <noscript><p class="radish-live-no-script">Enable JavaScript to run this Carrot WebAssembly example.</p></noscript>
@@ -36,12 +56,15 @@ const live = base + 'radish/live/';
 
 <script>
     type Renderer = 'webgpu' | 'canvas2d';
-    type App = { renderer: Renderer; dispose(): void };
+    type App = { renderer: Renderer | null; dispose(): void };
+    type ExampleCapabilities = { functions: object | Map<string, unknown>; dispose(): void };
     type MountOptions = {
         canvas: HTMLCanvasElement;
         module: URL;
         renderer: 'auto' | 'canvas2d';
+        functions: ExampleCapabilities['functions'];
         onRendererChanged(renderer: Renderer): void;
+        onError(error: unknown): void;
     };
 
     class RadishLiveExample extends HTMLElement {
@@ -55,20 +78,40 @@ const live = base + 'radish/live/';
             const select = this.querySelector<HTMLSelectElement>('[data-radish-renderer]');
             const still = this.querySelector<HTMLElement>('[data-radish-still]');
             const viewport = this.querySelector<HTMLElement>('[data-radish-viewport]');
+            const mount = this.querySelector<HTMLElement>('[data-radish-mount]');
+            const pan = this.querySelector<HTMLElement>('[data-radish-pan]');
             const status = this.querySelector<HTMLElement>('[data-radish-status]');
-            const { host, module, title } = this.dataset;
-            if (!run || !stop || !select || !still || !viewport || !status || !host || !module) return;
+            const { host, module, title, exampleId, capabilities, interop } = this.dataset;
+            if (!run || !stop || !select || !still || !viewport || !mount || !status || !host || !module || !exampleId || !capabilities || !interop) return;
             const listeners = new AbortController();
             this.#listeners = listeners;
             let revision = 0;
             let app: App | undefined;
+            let effects: ExampleCapabilities | undefined;
+            let pending: AbortController | undefined;
+            const updateScroll = () => {
+                if (pan) pan.hidden = viewport.hidden || viewport.scrollWidth <= viewport.clientWidth + 1;
+            };
+            const observer = pan && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateScroll) : undefined;
+            observer?.observe(viewport);
+            listeners.signal.addEventListener('abort', () => observer?.disconnect(), { once: true });
+            for (const button of pan?.querySelectorAll<HTMLButtonElement>('[data-pan]') ?? []) {
+                button.addEventListener('click', () => {
+                    viewport.scrollBy(viewport.clientWidth * 0.7 * Number(button.dataset.pan), 0);
+                }, { signal: listeners.signal });
+            }
 
             const reset = (announce = false) => {
                 ++revision;
-                app?.dispose();
+                pending?.abort();
+                pending = undefined;
+                try { app?.dispose(); } catch (error) { console.error('Disposing Radish app failed', error); }
+                try { effects?.dispose(); } catch (error) { console.error('Disposing Radish capabilities failed', error); }
                 app = undefined;
-                viewport.replaceChildren();
+                effects = undefined;
+                mount.replaceChildren();
                 viewport.hidden = true;
+                updateScroll();
                 still.hidden = false;
                 run.hidden = false;
                 run.disabled = false;
@@ -79,8 +122,10 @@ const live = base + 'radish/live/';
             };
 
             async function start() {
-                if (!run || !stop || !select || !still || !viewport || !status) return;
+                if (!run || !stop || !select || !still || !viewport || !mount || !status) return;
                 const current = ++revision;
+                const controller = new AbortController();
+                pending = controller;
                 run.disabled = true;
                 select.disabled = true;
                 stop.hidden = false;
@@ -92,20 +137,44 @@ const live = base + 'radish/live/';
                 // The host may measure the viewport at startup. Make it visible before mounting.
                 still.hidden = true;
                 viewport.hidden = false;
-                viewport.replaceChildren(canvas);
-                const reportRenderer = (renderer: Renderer) => {
+                mount.replaceChildren(canvas);
+                updateScroll();
+                const reportError = (error: unknown) => {
                     if (revision !== current) return;
-                    status.textContent = renderer === 'webgpu' ? 'Running with WebGPU.' : 'Running with Canvas 2D.';
+                    const restoreFocus = document.activeElement === stop || viewport.contains(document.activeElement);
+                    reset();
+                    status.textContent = 'Could not run this example. Try again or choose Canvas 2D.';
+                    if (restoreFocus) run.focus();
+                    console.error('Radish example could not run', error);
+                };
+                const reportRenderer = (renderer: Renderer | null) => {
+                    if (revision !== current) return;
+                    status.textContent = renderer === 'webgpu' ? 'Running with WebGPU.'
+                        : renderer === 'canvas2d' ? 'Running with Canvas 2D.' : 'Drawing the first frame…';
                 };
                 try {
-                    const { mountRadish }: { mountRadish(opts: MountOptions): Promise<App> } =
-                        await import(/* @vite-ignore */ host!);
+                    const [{ mountRadish }, { createExampleCapabilities }, { textFunction }] = await Promise.all([
+                        import(/* @vite-ignore */ host!) as Promise<{ mountRadish(opts: MountOptions): Promise<App> }>,
+                        import(/* @vite-ignore */ capabilities!),
+                        import(/* @vite-ignore */ interop!),
+                    ]);
+                    const demoURL = new URL(module!, document.baseURI);
+                    const assets = exampleId === 'asset-studio' ? Object.fromEntries(await Promise.all(
+                        [['orchard', 'orchard.png'], ['pulse', 'pulse.svg']].map(async ([name, file]) => {
+                            const response = await fetch(new URL(file, demoURL), { signal: controller.signal });
+                            if (!response.ok) throw new Error(`The ${name} example asset did not load.`);
+                            return [name, new Uint8Array(await response.arrayBuffer())];
+                        }),
+                    )) : undefined;
                     if (revision !== current) return;
+                    effects = createExampleCapabilities(exampleId!, { textFunction, assets, document });
                     const mounted = await mountRadish({
                         canvas,
-                        module: new URL(module!, document.baseURI),
+                        module: demoURL,
                         renderer: select.value === 'canvas2d' ? 'canvas2d' : 'auto',
+                        functions: effects!.functions,
                         onRendererChanged: reportRenderer,
+                        onError: reportError,
                     });
                     if (revision !== current) {
                         mounted.dispose();
@@ -115,11 +184,7 @@ const live = base + 'radish/live/';
                     run.hidden = true;
                     reportRenderer(app.renderer);
                 } catch (error) {
-                    if (revision !== current) return;
-                    reset();
-                    status.textContent = 'Could not start this example. Try again or choose Canvas 2D.';
-                    run.focus();
-                    console.error('Radish example could not start', error);
+                    reportError(error);
                 }
             }
 
@@ -149,7 +214,13 @@ const live = base + 'radish/live/';
     .radish-live-viewport {
         width: 100%;
         height: clamp(18rem, 52vw, 23rem);
-        overflow: hidden;
+        overflow: auto;
+    }
+    .radish-live-viewport.radish-live-tall { height: 34rem; }
+    .radish-live-mount {
+        position: relative;
+        min-width: var(--radish-min-width, 0);
+        height: 100%;
     }
     .radish-live-viewport :global(canvas) {
         display: block;
@@ -192,6 +263,8 @@ const live = base + 'radish/live/';
         font-weight: 700;
     }
     .radish-live-controls :disabled { opacity: 0.65; }
+    .radish-live-pan { display: inline-flex; gap: 0.25rem; }
+    .radish-live-pan button { min-width: 2.4rem; }
     .radish-live-controls [data-radish-status] { flex: 1 1 10ch; }
     .radish-live-controls [hidden],
     .radish-live-stage [hidden] { display: none; }

@@ -240,6 +240,8 @@ priv struct BrowserAccessNode : Serialize {
     can_activate: bool,
     can_edit: bool,
     can_set_number: bool,
+    live: bool,
+    multiline: bool,
     number: Option<f64>,
     minimum: Option<f64>,
     maximum: Option<f64>,
@@ -250,10 +252,11 @@ priv struct BrowserAccessNode : Serialize {
     height: f64,
 }
 
-priv fn browser_access_node(node: &AccessNode): BrowserAccessNode {
+priv fn browser_access_node(node: &AccessNode, parent: usize): BrowserAccessNode {
+    let visible = node.bounds.intersection(node.clip)
     BrowserAccessNode {
         id: node.id,
-        parent: node.parent,
+        parent,
         role: aria_role(node.role).to_string(),
         name: node.name.clone(),
         description: node.description.clone(),
@@ -268,14 +271,16 @@ priv fn browser_access_node(node: &AccessNode): BrowserAccessNode {
         can_activate: node.can_activate,
         can_edit: node.can_edit,
         can_set_number: node.can_set_number,
+        live: node.live,
+        multiline: node.role == Role.MultilineTextInput,
         number: node.number,
         minimum: node.minimum,
         maximum: node.maximum,
         step: node.step,
-        x: node.bounds.x,
-        y: node.bounds.y,
-        width: node.bounds.width,
-        height: node.bounds.height,
+        x: visible.x,
+        y: visible.y,
+        width: visible.width,
+        height: visible.height,
     }
 }
 
@@ -331,9 +336,13 @@ where
         let view = self.driver.semantics()
         let mut nodes = List<BrowserAccessNode>.new()
         let mut editing = false
-        for node in view.nodes {
+        for i in 0..view.nodes.len() {
+            let node = &view.nodes[i]
             editing = editing || (node.focused && node.enabled && node.can_edit)
-            nodes.push(browser_access_node(&node))
+            // Projection parents are preorder indices; the DOM retains
+            // stable widget IDs across reorder/layout changes.
+            let parent = if node.parent < i { view.nodes[node.parent].id } else { 0 }
+            nodes.push(browser_access_node(node, parent))
         }
         if let Result.Ok(value) = json.to_string(&BrowserAccess { nodes, editing }) {
             if let Result.Ok(mut reply) = request_browser_text("radish.present_accessibility", value.as_str()) {
@@ -529,6 +538,16 @@ where
     fn event(&mut self, kind: i32, x: f64, y: f64, a: i32, b: i32): i32 {
         if self.closed {
             return -1
+        }
+        if kind == 4 {
+            if !x.is_finite() || !y.is_finite() {
+                return -2
+            }
+            return if self.driver.program.dispatch_browser_wheel(x, y, a as f64 / 1000.0, b as f64 / 1000.0) {
+                1
+            } else {
+                0
+            }
         }
         if kind == 18 {
             self.page_visible = a != 0

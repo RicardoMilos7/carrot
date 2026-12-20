@@ -96,12 +96,15 @@ Todo : App<Msg> {
                 }
             }
             Msg.Add => {
-                let name = self.draft.as_str().trim()
-                if name.is_empty() || name.len() > 200 || self.items.len() >= 12 {
-                    self.notice = String.from("Use a short name and keep at most 12 tasks.")
-                    return
+                let name = {
+                    let trimmed = self.draft.as_str().trim()
+                    if trimmed.is_empty() || trimmed.len() > 200 || self.items.len() >= 12 {
+                        self.notice = String.from("Use a short name and keep at most 12 tasks.")
+                        return
+                    }
+                    trimmed.to_string()
                 }
-                self.items.push(Item { id: self.next_id, name: name.to_string(), done: false })
+                self.items.push(Item { id: self.next_id, name, done: false })
                 self.next_id += 1
                 self.draft = String.new()
             }

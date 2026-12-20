@@ -632,6 +632,20 @@ where
     /// Route input, then interpret synthesized and direct messages in delivery order.
     fn dispatch(&mut self, input: Input): bool {
         let result = self.tree.dispatch(input)
+        self.deliver_input(result)
+        self.view_dirty || self.tree.dirty
+    }
+
+    // Browser wheel delivery must tell the DOM whether to suppress native
+    // page scrolling, independently of any old damage awaiting a frame.
+    priv fn dispatch_browser_wheel(&mut self, x: f64, y: f64, dx: f64, dy: f64): bool {
+        let input = Input.Scroll(x, y, dx, dy)
+        let (message, consumed) = self.tree.handle_wheel(x, y, dx, dy, &input)
+        self.deliver_input(message)
+        consumed
+    }
+
+    priv fn deliver_input(&mut self, result: Option<M>) {
         let queued = mem.take(&mut self.tree.queued)
         for msg in queued.into_iter() {
             self.send(msg)
@@ -639,7 +653,6 @@ where
         if let Option.Some(message) = result {
             self.send(message)
         }
-        self.view_dirty || self.tree.dirty
     }
 
     /// Redraw at most once per presentation opportunity. False means no presentation is necessary.

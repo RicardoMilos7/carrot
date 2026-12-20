@@ -76,7 +76,7 @@ Gallery : App<i32> {
 }
 
 fn asset(name: str): Result<List<u8>> {
-    let mut pending = request_browser_bytes(name, [])?
+    let mut pending = request_browser_bytes(name, "".as_bytes())?
     match pending.poll_bytes()? {
         Option.Some(data) => Result.Ok(data),
         Option.None => panic("The mount must preload the demo assets"),

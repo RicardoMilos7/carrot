@@ -45,10 +45,11 @@ for (const page of [html, examples, architecture, start]) {
     assert.match(page, /data-radish-theme/);
 }
 const carrot = read('index.html');
-assert.match(carrot, /Explore Radish, the desktop UI framework/);
+assert.match(carrot, /Explore Radish, the desktop and browser UI framework/);
 
-// Only Counter currently ships both palette captures; don't imply collection-wide parity.
-assert.ok(examples.includes('Counter in day and night'));
+// The gallery leads with playable programs while keeping the original captures as fallbacks.
+assert.ok(examples.includes('WebGPU + Canvas 2D'));
+assert.match(html, /data-radish-live[^>]*data-example-id="counter"/);
 assert.doesNotMatch(examples, /Day and night ready/);
 
 // Multi-route navigation and active states.

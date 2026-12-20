@@ -44,6 +44,11 @@ jobs:
       PYTHONDONTWRITEBYTECODE: '1'
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.24.0'
+      - name: Verify the browser example capability helpers
+        run: node --test tests/radish_browser/example_capabilities.mjs
       - name: Install compiler prerequisites
         run: |
           bash .github/scripts/retry.sh sudo apt-get update
