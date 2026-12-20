@@ -498,3 +498,45 @@ test "menu bar arrows move between headers while Tab can leave the closed menu" 
     let _ = scene.dispatch(Input.KeyDown(Key.Tab, bare))
     assert_eq(scene.focus_id, scene.nodes[4].id)?
 }
+
+test "actions resolve differently by focus and an explicit block stops bubbling" {
+    let mut scene = Tree<i32>.new(250.0, 100.0)
+    scene.rebuild(column([button("A").key("a").on_press(1), button("B").key("b").on_press(2)]))
+    let a = scene.nodes[scene.find_key("a").unwrap()].id
+    let b = scene.nodes[scene.find_key("b").unwrap()].id
+    assert(scene.focus(a))?
+    let first = scene.resolve_action(|id| if id == a {
+        scoped_actions.ScopedAction.Enabled(10)
+    } else {
+        scoped_actions.ScopedAction.Enabled(20)
+    })
+    assert(
+        match first {
+            scoped_actions.ScopedAction.Enabled(10) => true,
+            _ => false,
+        },
+    )?
+    assert(scene.focus(b))?
+    let blocked = scene.resolve_action(|id| if id == b {
+        scoped_actions.ScopedAction<i32>.Blocked
+    } else {
+        scoped_actions.ScopedAction.Enabled(20)
+    })
+    assert(
+        match blocked {
+            scoped_actions.ScopedAction.Blocked => true,
+            _ => false,
+        },
+    )?
+    let second = scene.resolve_action(|id| if id == b {
+        scoped_actions.ScopedAction.Bubble
+    } else {
+        scoped_actions.ScopedAction.Enabled(20)
+    })
+    assert(
+        match second {
+            scoped_actions.ScopedAction.Enabled(20) => true,
+            _ => false,
+        },
+    )?
+}

@@ -1,4 +1,5 @@
 import {browserFunctions, encodeBrowserText} from "../../javascript/browser/interop.mjs";
+import {createAnnouncements} from "./announcements.mjs";
 import {createAccessibility} from "./accessibility.mjs";
 import {createInput} from "./input.mjs";
 
@@ -93,6 +94,7 @@ export async function mountRadish({
     const intrinsic = new Map();
     const life = new win.AbortController();
     const access = createAccessibility(document, dispatch, label);
+    const announcements = createAnnouncements(document, win);
     const input = createInput(document, dispatch, access, label);
 
     const mount = {
@@ -206,6 +208,7 @@ export async function mountRadish({
                 onFrame?.({canvas: active, renderer: backend, frame: frames, ...size, delta});
             }
             if (access.apply()) input.synchronize(active);
+            announcements.publish();
             schedule();
         } catch (error) { report(error); }
     }
@@ -218,6 +221,7 @@ export async function mountRadish({
         life.abort();
         input.close();
         access.clear();
+        announcements.clear();
         try { if (started && !inGuest) call("radish_web_stop"); }
         catch { /* A stopped or trapped guest still needs host cleanup. */ }
         finally {
@@ -253,6 +257,7 @@ export async function mountRadish({
             "radish.present_rgba": cpu.receive,
             "radish.read_event_text": () => encodeBrowserText(eventText),
             "radish.present_accessibility": access.receive,
+            "radish.announce": announcements.receive,
         }, functions);
         const loader = typeof module === "string" || module instanceof URL
             ? await import(new URL(module, document.baseURI)) : module;
@@ -304,7 +309,7 @@ export async function mountRadish({
             if (!target.hasAttribute("aria-label")) target.setAttribute("aria-label", label);
             if (!target.style.touchAction) target.style.touchAction = "none";
         }
-        canvas.after(input.editor, access.element);
+        canvas.after(input.editor, access.element, announcements.element);
         input.attach(canvas);
         const motion = win.matchMedia?.("(prefers-reduced-motion: reduce)");
         const flags = (webgpu ? 0 : 1) | (motion?.matches ? 2 : 0);
@@ -320,6 +325,7 @@ export async function mountRadish({
         win.addEventListener("resize", schedule, {signal: ownedSignal});
         document.addEventListener("visibilitychange", () => {
             previous = undefined;
+            if (document.hidden) announcements.reset();
             dispatch(18, 0, 0, document.visibilityState === "hidden" ? 0 : 1);
             if (document.visibilityState === "hidden" && raf !== undefined) {
                 win.cancelAnimationFrame(raf);

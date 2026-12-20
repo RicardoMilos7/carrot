@@ -19,6 +19,7 @@ priv use gpu.{
 }
 priv use json
 
+priv use announcements.{AnnouncementBackend, AnnouncementPriority}
 priv use app.{App, Program}
 priv use driver.Driver
 priv use events.{Input, Key, Modifiers}
@@ -32,6 +33,26 @@ priv const HEADER_BYTES: usize = 16
 priv const VISIBLE_PIXELS: u64 = 8388608
 priv const BROWSER_CANVAS: str = "radish"
 priv const GPU_WAIT_MS: f64 = 5000.0
+
+priv struct BrowserAnnouncements {}
+
+BrowserAnnouncements : AnnouncementBackend {
+    fn supported(&self): bool {
+        true
+    }
+
+    fn deliver(&mut self, priority: AnnouncementPriority, text: str) {
+        let prefix = match priority {
+            AnnouncementPriority.Polite => "p",
+            AnnouncementPriority.Urgent => "u",
+        }
+        let mut packet = prefix.to_string()
+        packet.push_str(text)
+        if let Result.Ok(mut reply) = request_browser_text("radish.announce", packet.as_str()) {
+            let _ = reply.poll_bytes()
+        }
+    }
+}
 
 priv struct Viewport : Copy, Clone, Eq {
     logical_width: f64,
@@ -524,6 +545,7 @@ where
             // Closing a browser app never closes a tab. Drop the model and
             // all live platform resources at the host's next stop call.
             self.closed = true
+            self.driver.program.abandon_work()
             return -1
         }
         if changed || self.first_frame {
@@ -534,6 +556,8 @@ where
         if !self.viewport.visible() || !self.page_visible {
             return 0
         }
+        let mut announcements = BrowserAnnouncements {}
+        let _ = self.driver.program.deliver_announcements(&mut announcements)
         // A static screen is still affected by a lost device. Check at
         // low frequency instead of copying a host packet on every idle RAF.
         self.gpu_health_ms += ms

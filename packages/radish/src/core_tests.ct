@@ -137,7 +137,7 @@ bench "mount_and_reverse_10000_keyed_rows" {
     black_box(scene.nodes[2].id)
 }
 
-priv use app.{App, Program}
+priv use app.{App, Effect, Program}
 priv use events.{Input, Key, Modifiers}
 priv use tree.{radio, slider}
 
@@ -504,4 +504,48 @@ test "spanned tracks keep merged aspect ratio measurement and placement consiste
     scene.resize(100.0, 180.0)
     assert_eq(scene.nodes[1].bounds.height, 50.0)?
     assert_eq(scene.nodes[2].bounds.y, 54.0)?
+}
+
+priv struct AnnouncingModel {
+    updates: i32,
+}
+
+AnnouncingModel : App<i32> {
+    fn view(&self): tree.Element<i32> {
+        text<i32>("Updates: {self.updates}")
+    }
+
+    fn update_effect(&mut self, message: i32): Effect<i32> {
+        self.updates += message
+        Effect<i32>.announce(7, announcements.AnnouncementPriority.Polite, "Update {self.updates}")
+    }
+}
+
+priv struct AnnouncementProbe {
+    seen: List<String>,
+}
+
+AnnouncementProbe : announcements.AnnouncementBackend {
+    fn supported(&self): bool {
+        true
+    }
+    fn deliver(&mut self, priority: announcements.AnnouncementPriority, text: str) {
+        self.seen.push(text.to_string())
+    }
+}
+
+test "model announcements commit after view update and drop on window retirement" {
+    let mut scene = Program<AnnouncingModel, i32>.new(AnnouncingModel { updates: 0 }, 140.0, 40.0)
+    let mut host = AnnouncementProbe { seen: List<String>.new() }
+    scene.send(1)
+    scene.send(2)
+    assert_eq(scene.deliver_announcements(&mut host), announcements.AnnouncementDelivery.Empty)?
+    assert(scene.frame())?
+    assert_eq(scene.deliver_announcements(&mut host), announcements.AnnouncementDelivery.Delivered(1))?
+    assert_eq(host.seen[0].as_str(), "Update 3")?
+    scene.send(3)
+    let _ = scene.frame()
+    scene.abandon_work()
+    assert_eq(scene.deliver_announcements(&mut host), announcements.AnnouncementDelivery.Empty)?
+    assert_eq(host.seen.len(), 1)?
 }

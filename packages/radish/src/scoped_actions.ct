@@ -1,0 +1,9 @@
+//! Typed action resolution independent of a particular shortcut vocabulary.
+
+/// What a context says about an action lookup. An explicit block prevents a
+/// less specific context from accidentally interpreting the same shortcut.
+enum ScopedAction<A> {
+    Bubble,
+    Blocked,
+    Enabled(A),
+}

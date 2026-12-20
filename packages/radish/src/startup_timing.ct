@@ -1,0 +1,66 @@
+//! Optional native startup telemetry. Clock zero is supplied before app initialization.
+
+priv use std.time.Instant
+
+/// Startup milestones relative to the app's first instruction, in milliseconds.
+/// A present marks submission to the platform, not compositor scanout.
+struct StartupTimings : Copy, Clone, Debug {
+    first_paint_ms: Option<u64>,
+    first_submit_ms: Option<u64>,
+    first_input_round_trip_ms: Option<u64>,
+}
+
+struct StartupProbe : Copy, Clone {
+    epoch: Instant,
+    values: StartupTimings,
+}
+
+StartupProbe {
+    fn new(epoch: Instant): StartupProbe {
+        StartupProbe {
+            epoch,
+            values: StartupTimings {
+                first_paint_ms: Option.None,
+                first_submit_ms: Option.None,
+                first_input_round_trip_ms: Option.None,
+            },
+        }
+    }
+
+    fn paint(&mut self) {
+        if self.values.first_paint_ms.is_none() {
+            self.values.first_paint_ms = Option.Some(self.epoch.elapsed().as_millis())
+        }
+    }
+
+    fn submit(&mut self) {
+        if self.values.first_submit_ms.is_none() {
+            self.values.first_submit_ms = Option.Some(self.epoch.elapsed().as_millis())
+        }
+    }
+
+    fn interaction(&mut self) {
+        if self.values.first_submit_ms.is_some() && self.values.first_input_round_trip_ms.is_none() {
+            self.values.first_input_round_trip_ms = Option.Some(self.epoch.elapsed().as_millis())
+        }
+    }
+}
+
+test "startup milestones ignore input before submission and keep first samples" {
+    let mut probe = StartupProbe.new(Instant.now())
+    probe.interaction()
+    assert(probe.values.first_input_round_trip_ms.is_none())?
+    probe.paint()
+    probe.submit()
+    probe.interaction()
+    let paint = probe.values.first_paint_ms.unwrap()
+    let submit = probe.values.first_submit_ms.unwrap()
+    let input = probe.values.first_input_round_trip_ms.unwrap()
+    assert(paint <= submit && submit <= input)?
+    probe.paint()
+    probe.submit()
+    probe.interaction()
+    assert_eq(probe.values.first_paint_ms, Option.Some(paint))?
+    assert_eq(probe.values.first_submit_ms, Option.Some(submit))?
+    assert_eq(probe.values.first_input_round_trip_ms, Option.Some(input))?
+}

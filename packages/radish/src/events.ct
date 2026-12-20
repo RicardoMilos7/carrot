@@ -3,6 +3,7 @@ priv use desktop_keys.{desktop_key_label, normalize_key, typing_key}
 priv use editor_submit.{SubmitPolicy, replace_event}
 priv use pen.PenContact
 priv use pointer_settings.PointerSettings
+priv use scoped_actions.ScopedAction
 priv use scrollbar.{Axis, Bar}
 priv use slider_range.SLIDER_THUMB_RADIUS
 priv use spatial_focus.Direction
@@ -650,6 +651,53 @@ Tree<M> {
             }
         }
         self.focus_in(scope, reverse)
+    }
+
+    /// Look up an app-owned typed action by walking the focused control,
+    /// enclosing panes, and the active root. ID zero represents the app
+    /// context and is only visited when no modal covers it. Reuse this same
+    /// resolver to compute a menu item's enablement. It does not fire actions.
+    fn resolve_action<A>(&self, lookup: Fn(usize): ScopedAction<A>): ScopedAction<A> {
+        if self.nodes.is_empty() {
+            return lookup(0)
+        }
+        let modal = self.modal()
+        let mut current = modal
+        if let Option.Some(index) = self.index_of(self.focus_id) {
+            if index >= modal && index < self.nodes[modal].end && self.enabled_at(index) {
+                current = index
+            }
+        }
+        let mut boundary = modal
+        let mut visited_anchor = false
+        loop {
+            match lookup(self.nodes[current].id) {
+                ScopedAction.Bubble => (),
+                ScopedAction.Blocked => return ScopedAction.Blocked,
+                ScopedAction.Enabled(action) => return ScopedAction.Enabled(action),
+            }
+            if current == boundary {
+                if visited_anchor {
+                    return ScopedAction.Bubble
+                }
+                if let Option.Some(anchor) = self.contextual_anchor(modal) {
+                    current = anchor
+                    boundary = anchor
+                    visited_anchor = true
+                    // The anchor, not the structural portal parent, sets
+                    // the outer limit of this lexical action lookup.
+                    while boundary != 0 && !self.nodes[boundary].modal_surface() {
+                        boundary = self.nodes[boundary].parent
+                    }
+                    continue
+                }
+                if self.nodes[modal].modal_surface() {
+                    return ScopedAction.Bubble
+                }
+                return lookup(0)
+            }
+            current = self.nodes[current].parent
+        }
     }
 
     priv fn focus_in(&mut self, scope: usize, reverse: bool): bool {

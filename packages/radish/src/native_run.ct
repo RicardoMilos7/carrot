@@ -42,6 +42,7 @@ priv use render_run.{Presentation, RenderMode}
 priv use render_style.Theme
 priv use retained.Tree
 priv use startup_font.AppFont
+priv use startup_timing.{StartupProbe, StartupTimings}
 
 // Keep the window hidden until the adapter has attached, regardless of
 // the eventual visibility. Preserve every other backend configuration field.
@@ -159,6 +160,7 @@ struct NativeRunner<A: App<M>, M: Clone> {
     priv adapter: WindowInput,
     priv gamepad: NativeGamepadHook<M>,
     priv started: Instant,
+    priv startup_probe: Option<StartupProbe>,
     priv elapsed_ms: u64,
     priv pacing: NativePacing,
     priv started_presenting: bool,
@@ -262,6 +264,7 @@ where
             adapter: WindowInput.new(metrics.scale),
             gamepad: NativeGamepadHook<M>.new(),
             started: Instant.now(),
+            startup_probe: Option.None,
             elapsed_ms: 0,
             pacing: NativePacing.new(),
             started_presenting: visible && backend != BackendKind.Wayland,
@@ -821,6 +824,32 @@ where
         self.dirty = true
     }
 
+    /// Enable startup benchmarks before stepping a software-rendered window.
+    /// The caller records the epoch before opening the window.
+    fn measure_startup(&mut self, epoch: Instant): bool {
+        if self.mode != RenderMode.Software || self.presentation.is_some() {
+            return false
+        }
+        self.startup_probe = Option.Some(StartupProbe.new(epoch))
+        true
+    }
+
+    /// The fixture calls this after its known input changed the model and a full step completed.
+    fn mark_startup_interaction(&mut self) {
+        if let Option.Some(probe) = self.startup_probe.take() {
+            let mut sample = probe
+            sample.interaction()
+            self.startup_probe = Option.Some(sample)
+        }
+    }
+
+    fn startup_timings(&self): Option<StartupTimings> {
+        if let Option.Some(probe) = self.startup_probe {
+            return Option.Some(probe.values)
+        }
+        Option.None
+    }
+
     priv fn present(&mut self, now: u64): Result<()> {
         if self.mode != RenderMode.Software && self.fallback_reason.is_none() {
             match self.gpu_frame() {
@@ -845,8 +874,18 @@ where
         }
         let m = self.metrics
         self.renderer.paint(&self.program.tree, m.size.width as i32, m.size.height as i32, m.scale)
+        if let Option.Some(probe) = self.startup_probe.take() {
+            let mut sample = probe
+            sample.paint()
+            self.startup_probe = Option.Some(sample)
+        }
         match self.host.try_present_rgba(self.window, m.size, self.renderer.bytes())? {
             NativePresent.Submitted => {
+                if let Option.Some(probe) = self.startup_probe.take() {
+                    let mut sample = probe
+                    sample.submit()
+                    self.startup_probe = Option.Some(sample)
+                }
                 self.presentation = Option.Some(Presentation.Software)
                 self.pacing.reset()
             }

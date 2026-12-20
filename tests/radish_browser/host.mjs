@@ -1,6 +1,7 @@
 // Direct host lifecycle tests using a fake scalar guest on a real browser DOM.
 import {mountRadish} from "./packages/radish/browser/host.mjs";
 const enc=new TextEncoder(), dec=new TextDecoder();
+let sentAnnouncement=false;
 let events=[], closed=false, width,height,dirty=true;
 const packet=()=>{
   const bytes=new Uint8Array(16+4*width*height); const v=new DataView(bytes.buffer);
@@ -24,6 +25,10 @@ const fixture={instantiate: async (_,opts)=>({
       opts.functions.get("radish.present_accessibility")(enc.encode(JSON.stringify({
        editing:true, nodes:[{id:1,parent:0,role:"textbox",name:"Draft",value:"draft",enabled:true,canFocus:true,canEdit:true,focused:true,x:0,y:0,width:30,height:30}]
       })));
+      if (!sentAnnouncement) {
+        sentAnnouncement = true;
+        opts.functions.get("radish.announce")(enc.encode("pDraft ready <safe>"));
+      }
       if(mode==="gpu") return 2;
       if(mode==="partial") {
         const bytes=packet().slice(0,16+width*4);
@@ -48,6 +53,9 @@ export async function verify(){
  if(canvas.getContext("2d").getImageData(0,0,1,1).data.join(",")!=="30,60,90,255") throw Error("wrong pixel");
  const textbox=document.querySelector("[role=textbox]");
  if(textbox.getAttribute("aria-label")!=="Draft") throw Error("wrong semantic role");
+ const polite=document.querySelector('[aria-live="polite"]');
+ await until(()=>polite?.textContent==="Draft ready <safe>");
+ if(polite.children.length || document.querySelector('[aria-live="assertive"]')?.textContent) throw Error("announcement inserted markup or used wrong priority");
  const rect=canvas.getBoundingClientRect();
  canvas.dispatchEvent(new PointerEvent("pointerdown",{clientX:rect.left+3,clientY:rect.top+4,button:0,pointerId:1,bubbles:true}));
  const proxy=document.querySelector("[data-radish-ime]");
@@ -74,7 +82,7 @@ export async function verify(){
  mode="partial";dirty=true;
  await until(()=>errors.length>0);
  if(!errors[0].includes("incomplete")) throw Error("invalid frame not refused");
- if(!closed||!instance.closed||document.querySelector("[data-radish-ime]"))throw Error("teardown");
+ if(!closed||!instance.closed||document.querySelector("[data-radish-ime], [aria-live]"))throw Error("teardown");
  const cancelled = new AbortController();
  let finishLoad;
  let staleGuestRan = false;

@@ -111,8 +111,15 @@ dependencies = []
 name = "radish"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:53854942f65f2bd876d206402de6b5352d119da3b4b36c011e2638a4f44d3cb8"
-dependencies = ["audio", "collections", "datetime", "fonts", "gpu", "graphics", "html", "images", "javascript", "json", "markdown", "subprocess", "tempfile", "toml", "unicode", "url", "window"]
+checksum = "sha256:e4bde0d2e1306a9c2e617b60468f769d020f7985a090262a06b73604a591cb94"
+dependencies = ["audio", "collections", "datetime", "fonts", "gpu", "graphics", "html", "images", "javascript", "json", "markdown", "semver", "subprocess", "tempfile", "toml", "unicode", "url", "window"]
+
+[[package]]
+name = "semver"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:883433133733db21393f25c4534e4fd0fcf667c0eb791c9238690b7467aeefab"
+dependencies = []
 
 [[package]]
 name = "sprite_editor"

@@ -72,3 +72,12 @@ where the browser signals cancellation. Verify an unsupported browser
 shows the feature as unavailable, and inspect that no clipboard or
 network action occurs before an OS target is selected. Actual share
 targets and confirmation behavior belong to the browser and OS.
+
+## Transient announcements
+
+Return `Effect.announce(key, AnnouncementPriority.Polite, text)` after an app
+update to announce a short status message. Use `Urgent` sparingly. A mounted
+browser publishes announcements after updating its accessibility projection.
+Pending speech is not serialized and is cleared when the mount closes or its
+document is hidden. Screen-reader delivery depends on the browser and assistive
+technology; publishing a message does not confirm that it was spoken.

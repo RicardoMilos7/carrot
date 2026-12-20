@@ -15,6 +15,7 @@ priv use project_scaffold.{init_project, new_project, print_config}
 priv use project_signer.utilities_signer
 priv use project_utilities.{utilities_completions, utilities_doctor, utilities_info}
 priv use staging.stage_project
+priv use translation_catalog.render_translation_catalog
 priv use verified.verify_stage
 
 priv struct DevArgs : Args, Deserialize {
@@ -145,6 +146,11 @@ priv struct AppArgs : Args, Deserialize {
     #[Arg(help: "Type-check without emitting an artifact")] check: bool,
 }
 
+priv struct CatalogArgs : Args, Deserialize {
+    #[Positional(help: "Local annotated Carrot source files")] sources: List<String>,
+    #[Arg(value_name: "PATH", help: "Localized Carrot source to validate; repeatable")] translation: List<String>,
+}
+
 priv enum RadishCommand : Args, Deserialize {
     #[Command(about: "Scaffold a typed Radish counter and radish.toml")] New(NewArgs),
     #[Command(about: "Add radish.toml to an existing project")] Init(InitArgs),
@@ -160,6 +166,7 @@ priv enum RadishCommand : Args, Deserialize {
     #[Command(about: "Generate a platform icon set from a PNG")] Icon(IconArgs),
     #[Command(about: "Generate shell completions")] Completions(ShellArgs),
     #[Command(about: "Manage local signing keys and detached signatures")] Signer(SignerArgs),
+    #[Command(about: "Export or validate a static translation catalog")] Catalog(CatalogArgs),
     #[Command(about: "Build an app declared with the Radish annotation")] App(AppArgs),
     #[Command(about: "Check a staged directory without launching the app or its providers")] Verify(VerifyArgs),
     #[Command(about: "Make a portable archive from a verified local stage")] Archive(ArchiveArgs),
@@ -224,6 +231,10 @@ fn main() {
                     signature.as_str(),
                 ),
             )
+        }
+        Option.Some(RadishCommand.Catalog(options)) => {
+            let catalog = required(render_translation_catalog(&options.sources, &options.translation))
+            println("{}", catalog.as_str())
         }
         Option.Some(RadishCommand.App(options)) => compile_app(options),
         Option.None => print("{}", RadishCli.command().help()),

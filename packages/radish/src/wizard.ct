@@ -1,0 +1,153 @@
+//! App-owned branching wizard navigation. Page inputs stay in the application
+//! model; this helper tracks steps, not a second store of view state.
+
+enum WizardAdvance<S> {
+    Next(S),
+    Finish,
+    /// Focus the keyed validation target after the app rebuilds its view.
+    Reject(String),
+    Pending,
+}
+
+enum WizardOutcome : Eq, Debug {
+    Moved,
+    Finished,
+    Rejected(String),
+    Waiting,
+    HistoryFull,
+    Ignored,
+}
+
+/// When `advance` or `resolve` returns `Rejected(key)`, render an error
+/// beside the keyed field and return `Effect<Msg>.focus(key.as_str())`
+/// from the app's update. Build the visible step heading from `progress`,
+/// so visual and accessibility labels describe the same current step.
+struct Wizard<S> {
+    priv current: S,
+    priv history: List<S>,
+    priv waiting: bool,
+    priv finished: bool,
+}
+
+Wizard<S> {
+    fn new(start: S): Wizard<S> {
+        Wizard { current: start, history: List<S>.new(), waiting: false, finished: false }
+    }
+
+    fn step(&self): &S {
+        &self.current
+    }
+
+    fn ordinal(&self): usize {
+        self.history.len() + 1
+    }
+
+    /// Build a visible and spoken progress label. An app with an unresolved
+    /// branch can omit the total until it knows the selected path.
+    fn progress(&self, total: Option<usize> = Option.None): String {
+        match total {
+            Option.Some(count) if count >= self.ordinal() => format("Step {} of {count}", self.ordinal()),
+            _ => format("Step {}", self.ordinal()),
+        }
+    }
+
+    fn can_back(&self): bool {
+        !self.history.is_empty()
+    }
+
+    fn waiting(&self): bool {
+        self.waiting
+    }
+
+    fn finished(&self): bool {
+        self.finished
+    }
+
+    fn advance(&mut self, decision: WizardAdvance<S>): WizardOutcome {
+        if self.waiting || self.finished {
+            return WizardOutcome.Ignored
+        }
+        self.apply(decision)
+    }
+
+    /// A result belongs to this wizard's pending step. Callers must also
+    /// match their async request token before submitting a result.
+    fn resolve(&mut self, decision: WizardAdvance<S>): WizardOutcome {
+        if !self.waiting || self.finished {
+            return WizardOutcome.Ignored
+        }
+        self.waiting = false
+        self.apply(decision)
+    }
+
+    /// Restore the previous step. Any pending validation for the old step
+    /// becomes stale; the model still owns all previously entered values.
+    fn back(&mut self): bool {
+        if let Option.Some(previous) = self.history.pop() {
+            self.current = previous
+            self.waiting = false
+            self.finished = false
+            return true
+        }
+        false
+    }
+
+    priv fn apply(&mut self, decision: WizardAdvance<S>): WizardOutcome {
+        match decision {
+            WizardAdvance.Next(next) => {
+                if self.history.len() >= 128 {
+                    return WizardOutcome.HistoryFull
+                }
+                let previous = std.mem.replace(&mut self.current, next)
+                self.history.push(previous)
+                WizardOutcome.Moved
+            }
+            WizardAdvance.Finish => {
+                self.finished = true
+                WizardOutcome.Finished
+            }
+            WizardAdvance.Reject(key) => WizardOutcome.Rejected(key),
+            WizardAdvance.Pending => {
+                self.waiting = true
+                WizardOutcome.Waiting
+            }
+        }
+    }
+}
+
+priv enum ExampleStep : Copy, Clone, Eq, Debug {
+    Choose,
+    Detail,
+    Review,
+}
+
+test "wizard follows a branch and Back leaves model input intact" {
+    let mut wizard = Wizard.new(ExampleStep.Choose)
+    let name = "retained in app".to_string()
+    assert_eq(wizard.progress(Option.Some(3)).as_str(), "Step 1 of 3")?
+    assert_eq(wizard.advance(WizardAdvance.Next(ExampleStep.Detail)), WizardOutcome.Moved)?
+    assert_eq(wizard.advance(WizardAdvance.Pending), WizardOutcome.Waiting)?
+    assert_eq(wizard.advance(WizardAdvance.Finish), WizardOutcome.Ignored)?
+    assert_eq(
+        wizard.resolve(WizardAdvance.Reject("name-error".to_string())),
+        WizardOutcome.Rejected("name-error".to_string()),
+    )?
+    assert_eq(*wizard.step(), ExampleStep.Detail)?
+    assert_eq(wizard.advance(WizardAdvance.Next(ExampleStep.Review)), WizardOutcome.Moved)?
+    assert(wizard.back())?
+    assert_eq(*wizard.step(), ExampleStep.Detail)?
+    assert_eq(name.as_str(), "retained in app")?
+    assert(wizard.back())?
+    assert_eq(wizard.advance(WizardAdvance.Next(ExampleStep.Review)), WizardOutcome.Moved)?
+    assert_eq(wizard.progress(Option.Some(2)).as_str(), "Step 2 of 2")?
+    assert_eq(wizard.advance(WizardAdvance.Finish), WizardOutcome.Finished)?
+}
+
+test "a pending result is ignored after Back" {
+    let mut wizard = Wizard.new(ExampleStep.Choose)
+    let _ = wizard.advance(WizardAdvance.Next(ExampleStep.Detail))
+    let _ = wizard.advance(WizardAdvance.Pending)
+    assert(wizard.back())?
+    assert_eq(wizard.resolve(WizardAdvance.Next(ExampleStep.Review)), WizardOutcome.Ignored)?
+    assert_eq(*wizard.step(), ExampleStep.Choose)?
+}

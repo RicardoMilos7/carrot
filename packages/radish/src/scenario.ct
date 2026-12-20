@@ -1,0 +1,143 @@
+//! Semantic in-process test scenarios. Failure text is intentionally payload-free.
+
+priv use app.App
+priv use driver.Driver
+priv use events.{Key, Modifiers}
+priv use platform_access.{Accessibility, Role}
+
+/// A selector must match exactly one accessible node. Names are author-provided,
+/// never copied into assertion results.
+struct ScenarioTarget {
+    role: Role,
+    name: String,
+}
+
+enum ScenarioStep {
+    Click(ScenarioTarget),
+    Focus(ScenarioTarget),
+    ExpectVisible(ScenarioTarget),
+    ExpectFocus(ScenarioTarget),
+    Type(String),
+    Press(Key, Modifiers),
+    Advance(u64),
+}
+
+priv fn resolve_target(snapshot: &Accessibility, selector: &ScenarioTarget): Result<usize, String> {
+    let mut found: usize = 0
+    for node in snapshot.nodes.iter() {
+        if node.role == selector.role && node.name == selector.name && node.clip.width > 0.0 && node.clip.height > 0.0 {
+            if found != 0 {
+                return Result.Err("semantic target is ambiguous".to_string())
+            }
+            found = node.id
+        }
+    }
+    if found == 0 {
+        return Result.Err("semantic target is missing or hidden".to_string())
+    }
+    Result.Ok(found)
+}
+
+/// Run authored setup and assertions against a headless driver with fake services.
+/// Failures identify the one-based step and reason, never entered values or labels.
+fn test_scenario<A: App<M>, M: Clone>(driver: &mut Driver<A, M>, steps: List<ScenarioStep>): Result<(), String> {
+    if steps.len() > 4096 {
+        return Result.Err("scenario exceeds 4096 steps".to_string())
+    }
+    let mut index: usize = 0
+    let mut virtual_ms: u64 = 0
+    for step in steps.into_iter() {
+        index += 1
+        match step {
+            ScenarioStep.Click(target) => {
+                let id = resolve_target(&driver.semantics(), &target).map_err(
+                    |why| format("scenario step {index}: {why}"),
+                )?
+                if !driver.click_id(id) {
+                    return Result.Err(format("scenario step {index}: target cannot be clicked"))
+                }
+            }
+            ScenarioStep.Focus(target) => {
+                let id = resolve_target(&driver.semantics(), &target).map_err(
+                    |why| format("scenario step {index}: {why}"),
+                )?
+                if !driver.focus_id(id) {
+                    return Result.Err(format("scenario step {index}: target cannot be focused"))
+                }
+            }
+            ScenarioStep.ExpectVisible(target) => {
+                let _ = resolve_target(&driver.semantics(), &target).map_err(
+                    |why| format("scenario step {index}: {why}"),
+                )?
+            }
+            ScenarioStep.ExpectFocus(target) => {
+                let snapshot = driver.semantics()
+                let id = resolve_target(&snapshot, &target).map_err(|why| format("scenario step {index}: {why}"))?
+                if snapshot.focus != id {
+                    return Result.Err(format("scenario step {index}: expected target to have focus"))
+                }
+            }
+            ScenarioStep.Type(text) => {
+                let _ = driver.type_text(text.as_str())
+            }
+            ScenarioStep.Press(key, mods) => {
+                let _ = driver.press(key, mods)
+            }
+            ScenarioStep.Advance(delta) => {
+                virtual_ms = virtual_ms.saturating_add(delta)
+                if virtual_ms > 600000 {
+                    return Result.Err(format("scenario step {index}: exceeds ten virtual minutes"))
+                }
+                driver.advance(delta)
+            }
+        }
+    }
+    Result.Ok(())
+}
+
+priv use editor_widget.text_input
+priv use tree.{Element, column, row, text}
+
+priv struct Checkout {
+    horizontal: bool,
+    submitted: bool,
+}
+
+Checkout : App<i32> {
+    fn view(&self): Element<i32> {
+        let field = text_input<i32>("").named("Name").on_submit(|_| 1)
+        let state = text<i32>(if self.submitted { "Confirmed" } else { "Checkout" })
+        if self.horizontal {
+            row([state, field])
+        } else {
+            column([field, state])
+        }
+    }
+
+    fn update(&mut self, _message: i32) {
+        self.submitted = true
+    }
+}
+
+priv fn name_field(): ScenarioTarget {
+    ScenarioTarget { role: Role.TextInput, name: "Name".to_string() }
+}
+
+test "checkout scenario survives layout changes without reporting private text" {
+    for horizontal in [false, true] {
+        let mut driver = Driver<Checkout, i32>.new(Checkout { horizontal, submitted: false }, 280.0, 100.0)
+        let actions = List.from([
+            ScenarioStep.Focus(name_field()),
+            ScenarioStep.ExpectFocus(name_field()),
+            ScenarioStep.Type("private-entry".to_string()),
+            ScenarioStep.Press(Key.Enter, Modifiers.none()),
+            ScenarioStep.ExpectVisible(ScenarioTarget { role: Role.Label, name: "Confirmed".to_string() }),
+        ])
+        test_scenario(&mut driver, actions).unwrap()
+        let invalid = List.from([
+            ScenarioStep.ExpectVisible(ScenarioTarget { role: Role.Label, name: "private-entry".to_string() }),
+        ])
+        let failure = test_scenario(&mut driver, invalid).unwrap_err()
+        assert_eq(failure.as_str(), "scenario step 1: semantic target is missing or hidden")?
+    }
+}

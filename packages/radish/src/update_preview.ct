@@ -1,0 +1,90 @@
+//! An update notice is a read-only comparison. Transport and installation are not part of this API.
+
+priv use json
+priv use semver.Version
+
+enum ReleaseChannel : Copy, Clone, Eq, Debug {
+    Stable,
+    Beta,
+}
+
+enum UpdatePreviewStatus : Clone, Eq, Debug {
+    Offline,
+    Malformed,
+    Current,
+    Newer(String),
+}
+
+priv struct PreviewManifest : Deserialize {
+    stable: String,
+    beta: String,
+}
+
+/// Owns the previous successful check independently of the most recent attempt.
+struct UpdatePreview {
+    priv current: Version,
+    priv channel: ReleaseChannel,
+    priv previous: Option<UpdatePreviewStatus>,
+}
+
+UpdatePreview {
+    fn new(installed: str, channel: ReleaseChannel): Result<UpdatePreview, String> {
+        if installed.len() > 128 {
+            return Result.Err("installed version exceeds 128 bytes".to_string())
+        }
+        let current = Version.parse(installed).map_err(|why| format("{why}"))?
+        Result.Ok(UpdatePreview { current, channel, previous: Option.None })
+    }
+
+    /// The last valid comparison, available while the app obtains a fresh manifest.
+    fn previous(&self): Option<UpdatePreviewStatus> {
+        self.previous.clone()
+    }
+
+    /// Compare a caller-supplied local manifest (at most 4096 bytes); no I/O is
+    /// performed. Offline or invalid responses do not erase the previous result.
+    fn check(&mut self, manifest: Option<str>): UpdatePreviewStatus {
+        if let Option.Some(data) = manifest {
+            if data.len() > 4096 {
+                return UpdatePreviewStatus.Malformed
+            }
+            if let Result.Ok(releases) = json.from_str<PreviewManifest>(data) {
+                let chosen = match self.channel {
+                    ReleaseChannel.Stable => releases.stable,
+                    ReleaseChannel.Beta => releases.beta,
+                }
+                if chosen.len() > 128 {
+                    return UpdatePreviewStatus.Malformed
+                }
+                if let Result.Ok(version) = Version.parse(chosen.as_str()) {
+                    if self.channel == ReleaseChannel.Stable && version.is_prerelease() {
+                        return UpdatePreviewStatus.Malformed
+                    }
+                    let result = if version > self.current {
+                        UpdatePreviewStatus.Newer(chosen.clone())
+                    } else {
+                        UpdatePreviewStatus.Current
+                    }
+                    self.previous = Option.Some(result.clone())
+                    return result
+                }
+            }
+            return UpdatePreviewStatus.Malformed
+        }
+        UpdatePreviewStatus.Offline
+    }
+}
+
+test "preview-only version notices retain the previous result through offline and malformed checks" {
+    let source = "{{\"stable\":\"1.2.0\",\"beta\":\"1.3.0-beta.2\"}}"
+    let mut stable = UpdatePreview.new("1.2.0", ReleaseChannel.Stable).unwrap()
+    assert(stable.previous().is_none())?
+    assert_eq(stable.check(Option.Some(source)), UpdatePreviewStatus.Current)?
+    assert_eq(stable.check(Option.Some("broken")), UpdatePreviewStatus.Malformed)?
+    assert_eq(stable.check(Option.None), UpdatePreviewStatus.Offline)?
+    assert_eq(stable.previous(), Option.Some(UpdatePreviewStatus.Current))?
+
+    let mut beta = UpdatePreview.new("1.2.0", ReleaseChannel.Beta).unwrap()
+    assert_eq(beta.check(Option.Some(source)), UpdatePreviewStatus.Newer("1.3.0-beta.2".to_string()))?
+    assert_eq(beta.previous(), Option.Some(UpdatePreviewStatus.Newer("1.3.0-beta.2".to_string())))?
+}
