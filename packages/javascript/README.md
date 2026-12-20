@@ -225,3 +225,23 @@ Distinct TypeScript overloads get names such as `format_number` and
 A generic function with one type parameter limited to a closed union of
 primitives can get these same specializations. Indistinguishable
 signatures and unconstrained/conditional generics require an adapter.
+
+### Live browser objects
+
+On `wasm32-browser`, a representable exported ESM class gets a typed
+constructor and instance methods. The underlying JavaScript object stays in
+the Wasm instance's host table. `Counter.new(value)` yields a pending typed
+constructor; after completion, poll it to get the opaque `Counter`.
+`Counter.dispose()` revokes the capability, and an owned value releases it
+on drop. If an owned object needs to span Wasm entries, detach it into a
+`CounterHandle`, then attach or dispose it explicitly. An abandoned detached
+handle stays alive until its Wasm instance closes. Dropping an unclaimed
+constructor result removes its reserved entry.
+
+Public non-static methods use the same checked data arguments and results
+as function bindings, including promises. A live object accepts one active
+method at a time. Operations already started in JavaScript may have side
+effects even after disposal; release does not invoke a package-specific close
+method. Cross-instance and stale tokens are rejected. The generated bridge
+requires a browser secure context and does not expose arbitrary properties,
+inheritance, class-returning methods, or JS callback values.

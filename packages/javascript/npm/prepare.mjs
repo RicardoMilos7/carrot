@@ -1,5 +1,5 @@
 /** Internal argv-only npm preparation tool. Input and output are private JSON files. */
-import { readFile, mkdir, writeFile, lstat, readdir } from "node:fs/promises";
+import { readFile, mkdir, writeFile, lstat, readdir, realpath } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
@@ -69,9 +69,9 @@ function sourceEntry(record, subpath, browser) {
   return archiveFile(name, files, "JavaScript", [".js", ".mjs", "/index.js"]);
 }
 
-function definitionEntry(record, subpath, jsEntry) {
+function definitionEntry(record, subpath, jsEntry, browser) {
   const {manifest: m, files} = record;
-  const exported = exportValue(m, subpath, new Set(["types"]));
+  const exported = exportValue(m, subpath, new Set(browser ? ["types","browser","import","default"] : ["types","node","import","require","default"]));
   const manifest = subpath === "." ? (m.types ?? m.typings) : null;
   const declared = name => typeof name === "string" && /\.d\.[mc]?ts$/.test(name);
   const sibling = entry => typeof entry === "string" ? [
@@ -79,10 +79,10 @@ function definitionEntry(record, subpath, jsEntry) {
     entry.replace(/\.[mc]?js$/i,".d.ts"),
   ].filter(declared) : [];
   const candidates = [
-    ...(declared(exported) ? [exported] : sibling(exported)),
+    ...(declared(exported) ? [exported] : []),
     ...(manifest ? (declared(manifest) ? [manifest] : [manifest + ".d.ts", manifest + "/index.d.ts"]) : []),
     ...(subpath !== "." ? [subpath.slice(2) + ".d.ts"] : []),
-    ...sibling(jsEntry),
+    ...sibling(exported), ...sibling(jsEntry),
     ...(subpath === "." ? ["index.d.ts"] : []),
   ];
   for (const file of candidates) {
@@ -102,30 +102,72 @@ function declarationClosure(first, files) {
   let bytes = 0;
   function scan(path, depth = 0) {
     if (depth > 32 || parsed.size > 256) throw new Error("npm TypeScript reexports exceed the scanning limit");
-    if (seen.has(path)) return {items:[],records:[],notes:[`${path}: cyclic TypeScript reexport skipped`]};
+    if (seen.has(path)) return {items:[],records:[],types:new Map(),classes:[],notes:[`${path}: cyclic TypeScript declaration skipped`]};
     if (parsed.has(path)) return parsed.get(path);
     seen.add(path);
     const body = files.get(path);
     bytes += body.length;
     if (bytes > 16 * 1024 * 1024) throw new Error("npm TypeScript declarations exceed the size limit");
-    const current = declarations(decoder.decode(body), {path});
-    const names = new Map(current.items.map(item => [item.name, item]));
-    const records = new Map(current.records.map(r => [r.name, r]));
-    const collisions = new Set();
-    for (const {token,names:members,line} of current.reexports) {
+    const resolutionNotes = [];
+    function nestedType({token,line},context) {
       const specifier = token && token.slice(1,-1);
       if (!token || !/^['"]/.test(token) || !/^\.\.?\//.test(specifier) || /[\\%?#]/.test(specifier)) {
-        current.notes.push(`${path}:${line}: unresolved external TypeScript reexport`);
-        continue;
+        resolutionNotes.push(`${path}:${line}: unresolved external TypeScript ${context}`);
+        return null;
       }
       const local = resolve("/package", dirname(path), specifier);
       const rel = relative("/package", local).split(sep).join("/");
-      try { archivePath(rel); } catch { current.notes.push(`${path}:${line}: unsafe TypeScript reexport path`); continue; }
+      try { archivePath(rel); } catch { resolutionNotes.push(`${path}:${line}: unsafe TypeScript ${context} path`); return null; }
       const want = [rel.replace(/\.mjs$/, ".d.mts").replace(/\.cjs$/, ".d.cts"),
         rel.replace(/\.[mc]?js$/, ".d.ts"), rel + ".d.ts", rel + "/index.d.ts"]
         .find(file => /\.d\.[mc]?ts$/.test(file) && files.has(file));
-      if (!want) { current.notes.push(`${path}:${line}: missing TypeScript reexport ${specifier}`); continue; }
-      const nested = scan(want, depth+1);
+      if (!want) { resolutionNotes.push(`${path}:${line}: missing TypeScript ${context} ${specifier}`); return null; }
+      return scan(want,depth+1);
+    }
+    const current = declarations(decoder.decode(body), {path,resolveTypes: imports => {
+      const linked = new Map(), linkedClasses = new Map(), layouts = new Map(), distinct = new Set(), duplicate = new Set();
+      function visit(type) {
+        if (type.kind === "record") {
+          const key = type.origin.file + ":" + type.origin.line + ":" + type.origin.column;
+          if (layouts.has(type.name) && layouts.get(type.name) !== key) distinct.add(type.name);
+          else layouts.set(type.name,key);
+          for (const field of type.fields) visit(field.type);
+        } else if (type.item) visit(type.item);
+      }
+      for (const descriptor of imports) {
+        const nested = nestedType(descriptor,"import");
+        if (!nested) continue;
+        for (const [exported,local] of descriptor.names) {
+          const cls = nested.classes.find(candidate => candidate.slot === exported);
+          if (cls) {
+            if (linkedClasses.has(local)) linkedClasses.set(local,null);
+            else linkedClasses.set(local,cls);
+          }
+          const type = nested.types.get(exported);
+          if (!type) continue;
+          if (linked.has(local)) duplicate.add(local);
+          visit(type);
+          linked.set(local,type);
+        }
+      }
+      const conflicts = type => type.kind === "record" ? distinct.has(type.name) || type.fields.some(field => conflicts(field.type)) :
+        type.item ? conflicts(type.item) : false;
+      for (const [name,value] of linked) if (duplicate.has(name) || conflicts(value)) {
+        resolutionNotes.push(`${path}: colliding imported TypeScript type ${name} skipped`);
+        linked.delete(name);
+      }
+      return {linked,linkedClasses};
+    }});
+    const names = new Map(current.items.map(item => [item.name, item]));
+    const records = new Map(current.records.map(r => [r.name, r]));
+    const localTypes = new Set(current.types.keys());
+    const classNames = new Map(current.classes.map(cls => [cls.name,cls]));
+    const localClasses = new Set(classNames.keys());
+    const collisions = new Set(), conflictingTypes = new Set();
+    for (const descriptor of current.reexports) {
+      const {names:members,line,typeOnly} = descriptor;
+      const nested = nestedType(descriptor,"reexport");
+      if (!nested) continue;
       current.notes.push(...nested.notes);
       for (const record of nested.records) {
         const existing = records.get(record.name);
@@ -139,9 +181,24 @@ function declarationClosure(first, files) {
         if (!exports.has(key)) exports.set(key,[]);
         exports.get(key).push(item);
       }
-      const selected = members ?? [...exports.keys()].filter(name => name !== "default").map(name => [name,name]);
+      const selected = members ?? [...new Set([...exports.keys(),...nested.types.keys(),...nested.classes.map(cls => cls.slot)])].filter(name => name !== "default").map(name => [name,name]);
       for (const [original,alias] of selected) {
-        for (const binding of exports.get(original) ?? []) {
+        if (!typeOnly && !localClasses.has(alias)) {
+          const cls = nested.classes.find(entry => entry.slot === original);
+          const name = declarationName(alias);
+          if (cls && name && name.length <= 72 && !["NpmPending","npm_entry_path"].includes(name)) {
+            if (classNames.has(name)) {
+              classNames.set(name,null);
+              current.notes.push(`${path}:${line}: ambiguous browser class reexport ${alias} skipped`);
+            } else classNames.set(name,{...cls,name,slot:alias});
+          }
+        }
+        const type = nested.types.get(original);
+        if (!localTypes.has(alias) && type) {
+          if (current.types.has(alias) && JSON.stringify(current.types.get(alias)) !== JSON.stringify(type)) conflictingTypes.add(alias);
+          else current.types.set(alias,type);
+        }
+        for (const binding of typeOnly ? [] : exports.get(original) ?? []) {
           const name = declarationName(binding.suffix ? alias + "_" + binding.suffix : alias);
           if (!name || name.length > 128 || ["npm_entry_path", "NpmPending", "poll_npm_ticket"].includes(name)) continue;
           if (names.has(name)) {
@@ -157,6 +214,17 @@ function declarationClosure(first, files) {
       type.item ? overlaps(type.item) : false;
     current.items = [...names.values()].filter(item => item && !overlaps(item.result) && !item.args.some(arg => overlaps(arg.type)));
     current.records = [...records.values()].filter(type => !overlaps(type));
+    const occupied = new Set([...current.items.map(item => item.name),...current.records.map(record => declarationName(record.name))]);
+    current.classes = [...classNames.values()].filter(cls => {
+      if (!cls || occupied.has(cls.name) || occupied.has(cls.name + "Pending") || occupied.has(cls.name + "Handle") || cls.construct.some(arg => overlaps(arg.type))
+          || cls.methods.some(method => overlaps(method.result) || method.args.some(arg => overlaps(arg.type)))) return false;
+      occupied.add(cls.name);
+      occupied.add(cls.name+"Pending");
+      occupied.add(cls.name+"Handle");
+      return true;
+    });
+    for (const [name,type] of current.types) if (conflictingTypes.has(name) || overlaps(type)) current.types.delete(name);
+    current.notes.push(...resolutionNotes);
     for (const collision of collisions) current.notes.push(`${path}: colliding TypeScript record ${collision} skipped`);
     current.notes = [...new Set(current.notes)].sort().slice(0, 2048);
     seen.delete(path);
@@ -272,7 +340,7 @@ export async function prepare(request, out) {
   function needsTypes(records) {
     if (typed || request.options.types === false || !typeName || typeName.length > 214 || sub !== ".") return null;
     const pkg = records.get("node_modules/" + name);
-    if (!pkg || definitionEntry(pkg, sub, sourceEntry(pkg, sub, browser))) return null;
+    if (!pkg || definitionEntry(pkg, sub, sourceEntry(pkg, sub, browser), browser)) return null;
     return semver(pkg.manifest.version)?.core[0];
   }
   let graph;
@@ -308,7 +376,7 @@ export async function prepare(request, out) {
   if (!source) throw new Error("npm root is absent from resolved graph");
   const entry = sourceEntry(source, sub, browser);
   const defs = typed ? graph.get("node_modules/" + typed[0]) : source;
-  const dts = definitionEntry(defs, typed ? "." : sub, typed ? null : entry);
+  const dts = definitionEntry(defs, typed ? "." : sub, typed ? null : entry, browser);
   const bindings = dts ? declarationClosure(dts, defs.files) :
     {items: [], records: [], notes: [`${name}: no TypeScript declarations; specify a pinned types package if available`]};
   const stamp = createHash("sha256").update(JSON.stringify([
@@ -332,7 +400,7 @@ export async function prepare(request, out) {
     }
   }
   let browserAdapter = null;
-  if (bindings.items.length && browser) {
+  if (browser && (bindings.items.length || bindings.classes?.length)) {
     const files = browserModules(entry, source);
     if (request.build) {
       browserAdapter = join(dest, "browser", "adapter.mjs");
@@ -346,7 +414,7 @@ export async function prepare(request, out) {
       copy.set("adapter.mjs", Buffer.from(`// carrot-npm-bundle ${JSON.stringify(inventory)}\n`
         + `import * as module from ${JSON.stringify("./module/" + relUrl(entry))};\n`
         + `import {checkedOperations,registryFunctions} from "./runtime.mjs";\n`
-        + `export const functions = registryFunctions(${JSON.stringify(alias)},checkedOperations(module,${JSON.stringify(bindings.items)}));\n`));
+        + `export const functions = registryFunctions(${JSON.stringify(alias)},checkedOperations(module,${JSON.stringify(bindings.items)}),module,${JSON.stringify(bindings.classes ?? [])});\n`));
       for (const [path, body] of copy) {
         let parent = runtime;
         for (const part of path.split("/").slice(0, -1)) {
@@ -370,8 +438,19 @@ export async function prepare(request, out) {
     }
     await ensureExact(adapter, js);
   }
+  const generatedNames = new Set([
+    ...bindings.items.map(item => item.name),
+    ...bindings.records.map(record => declarationName(record.name)),
+    "NpmPending","npm_entry_path",
+  ]);
   const declarations = [
     ...bindings.items.map(item => [item.name,item.origin]),
+    ...(browser ? (bindings.classes ?? []).flatMap(cls => [
+      [cls.name,cls.origin],
+      ...cls.methods.map(method => [cls.name + "." + method.name,method.origin]),
+    ]) : []),
+    ...[...bindings.types ?? []].filter(([name,type]) => name !== "default" && !generatedNames.has(declarationName(name)) && type.origin)
+      .map(([name,type]) => [declarationName(name),type.origin]),
     ...bindings.records.flatMap(record => {
       const name = declarationName(record.name);
       return [[name,record.origin], ...record.fields.map(field => [`${name}.${field.name}`,
@@ -402,7 +481,19 @@ export async function prepare(request, out) {
     origins: declarations.map(([item,source]) => ({item,file:definitions.get(source.file),line:source.line,column:source.column}))};
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Node can canonicalize its module URL while preserving the original argv
+// spelling (for example macOS /var -> /private/var, or a Windows junction).
+// Compare the actual files; importing from the compiler test runner must not
+// enter this argv-only code path.
+async function invokedDirectly() {
+  if (!process.argv[1]) return false;
+  try {
+    const [main,own] = await Promise.all([realpath(process.argv[1]),realpath(fileURLToPath(import.meta.url))]);
+    return main === own;
+  } catch { return false; }
+}
+
+if (await invokedDirectly()) {
   try {
     const [, , requestPath, responsePath] = process.argv;
     const request = JSON.parse(decoder.decode(await readFile(requestPath)));

@@ -220,6 +220,7 @@ pub struct Api {
     /// Whether a wrapper returns a `String` as a C string, so the shim also exports `<crate>_string_free`.
     pub string_free: Option<String>,
     pub async_handles: Vec<String>,
+    pub async_runtime: crate::AsyncRuntime,
     pub notes: Vec<String>,
     pub origins: Vec<(String, crate::rustdoc::SourceLocation)>,
     /// The bytes of a pointer on the target; every `usize` field and pointer is this wide.
@@ -235,7 +236,12 @@ struct Found {
 }
 
 /// Reads the crate's public API.
-pub fn build(krate: &Krate, instances: &[Instantiation], asynchronous: &[AsyncBinding]) -> Result<Api, String> {
+pub fn build(
+    krate: &Krate,
+    instances: &[Instantiation],
+    asynchronous: &[AsyncBinding],
+    runtime: crate::AsyncRuntime,
+) -> Result<Api, String> {
     let pointer_bytes = pointer_bytes(&krate.triple)?;
     let long_bytes = if krate.triple.contains("windows") { 4 } else { pointer_bytes.min(8) };
     let mut builder = Builder {
@@ -249,7 +255,7 @@ pub fn build(krate: &Krate, instances: &[Instantiation], asynchronous: &[AsyncBi
         concrete_handles: Vec::new(),
     };
     let found = builder.walk_public();
-    builder.expose(found, instances, asynchronous)
+    builder.expose(found, instances, asynchronous, runtime)
 }
 
 fn pointer_bytes(triple: &str) -> Result<u64, String> {
@@ -402,6 +408,7 @@ impl<'a> Builder<'a> {
         found: Vec<Found>,
         instances: &[Instantiation],
         asynchronous: &[AsyncBinding],
+        runtime: crate::AsyncRuntime,
     ) -> Result<Api, String> {
         let mut api = Api {
             crate_name: self.krate.name.clone(),
@@ -412,6 +419,7 @@ impl<'a> Builder<'a> {
             direct: Vec::new(),
             string_free: None,
             async_handles: Vec::new(),
+            async_runtime: runtime,
             notes: Vec::new(),
             origins: Vec::new(),
             pointer_bytes: self.pointer_bytes,
@@ -665,6 +673,7 @@ impl<'a> Builder<'a> {
         }
 
         let mut start = Lowering::default();
+        let mut take_owned = Vec::new();
         for (i, (name, ty)) in func.inputs.iter().enumerate() {
             let ty = self.recognized_handle(ty);
             if matches!(ty, Ty::Ref { .. } | Ty::Ptr { .. }) {
@@ -682,8 +691,14 @@ impl<'a> Builder<'a> {
                 ));
                 start.args.push(name);
             } else {
+                let setup_start = start.prelude.len();
                 self.lower_param(&mut start, api, by_id, &name, &ty)
                     .map_err(|why| format!("parameter `{name}` {why}"))?;
+                if matches!(&ty, Ty::Path { id: Some(id), .. } if by_id.get(id).is_some_and(|&index| {
+                    matches!(api.types[index].class, Class::Handle)
+                })) {
+                    take_owned.extend(start.prelude.split_off(setup_start));
+                }
             }
         }
         let mut call = format!("{call_path}({})", start.args.join(", "));
@@ -736,12 +751,19 @@ impl<'a> Builder<'a> {
         } else {
             format!("async move {{ ({call}).await }}")
         };
+        let runtime = unique_name("__carrot_runtime", &start.names);
         let mut body = vec!["__carrot_rust_future_catch(|| {".into()];
+        // Move all valid caller-owned handles before a missing runtime or
+        // another parameter's conversion can reject the start operation.
+        body.append(&mut take_owned);
+        body.push(format!(
+            "let Some({runtime}) = __CarrotRustRuntime::capture() else {{ return ::core::ptr::null_mut(); }};"
+        ));
         body.append(&mut start.prelude);
-        body.push(format!("__carrot_rust_future_new({future})"));
+        body.push(format!("__carrot_rust_future_new({future}, {runtime})"));
         body.push("}).unwrap_or(::core::ptr::null_mut())".into());
         let start_docs = format!(
-            "Create a Rust future without waiting for it. Null means argument conversion failed or Rust panicked. {}",
+            "Create a Rust future without waiting for it. Null means argument conversion failed, the required caller runtime was not active, or Rust panicked. {}",
             item.docs.as_deref().unwrap_or("")
         );
         let make = |name: &str, docs: String, args: Lowering, body: Vec<String>| Wrapper {
@@ -1630,7 +1652,9 @@ impl<'a> Builder<'a> {
     }
 
     fn is_external(&self, ty: &Ty) -> bool {
-        matches!(ty, Ty::Path { id, .. } if id.is_none_or(|id| self.krate.item(id).is_none()))
+        matches!(ty, Ty::Path { id, .. } if id.is_none_or(|id| {
+            self.krate.item(id).is_none() && !self.concrete_handles.iter().any(|entry| entry.synthetic == id)
+        }))
     }
 
     /// The shape of the result (RI4).

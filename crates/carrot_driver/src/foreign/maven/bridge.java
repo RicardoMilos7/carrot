@@ -59,9 +59,12 @@ final class CarrotMavenAdapter {
         throw new IllegalArgumentException("expected list");
     }
 
-    private static Map<?, ?> record(Object value, int fields) {
-        if (value instanceof Map<?, ?> result && result.size() == fields) return result;
-        throw new IllegalArgumentException("expected record argument");
+    private static Map<?, ?> record(Object value, String... fields) {
+        if (!(value instanceof Map<?, ?> result) || result.size() != fields.length)
+            throw new IllegalArgumentException("record fields differ from declared shape");
+        for (String field : fields)
+            if (!result.containsKey(field)) throw new IllegalArgumentException("missing record field: " + field);
+        return result;
     }
 
     private static <T> List<T> typedList(Object value, Function<Object, T> convert) {
@@ -105,17 +108,7 @@ final class CarrotMavenAdapter {
             out.append('"');
         } else if (value instanceof Enum<?> entry) {
             write(entry.name(), out, depth + 1);
-        } else if (value instanceof Record record) {
-            out.append('{');
-            boolean first = true;
-            for (var field : record.getClass().getRecordComponents()) {
-                if (!first) out.append(',');
-                write(field.getName(), out, depth + 1);
-                out.append(':');
-                write(field.getAccessor().invoke(record), out, depth + 1);
-                first = false;
-            }
-            out.append('}');
+/*CARROT_VALUE_WRITERS*/
         } else if (value instanceof List<?> list) {
             out.append('[');
             boolean first = true;
@@ -146,6 +139,8 @@ final class CarrotMavenAdapter {
             out.append(']');
         } else throw new IllegalArgumentException("unsupported return shape");
     }
+
+/*CARROT_SUSPEND*/
 
     private static Handles requireHandles(Handles handles) {
         if (handles == null) throw new IllegalStateException("operation requires a JVM session");

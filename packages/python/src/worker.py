@@ -68,6 +68,8 @@ def main():
                 return 25
             if type(failure) is module.__dict__.get("_CarrotResultTypeError"):
                 return 28
+            if type(failure) is module.__dict__.get("_CarrotMissingCallable"):
+                return 21
         return 22
     if mode == "json":
         return write_json(response, output, limit)

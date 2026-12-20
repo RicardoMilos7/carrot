@@ -58,6 +58,17 @@ fn main(): Result<()> {
     }
     assert_eq(fixture.choose_by_int(8)?, 10)
     assert_eq(fixture.choose_by_string("abc".to_string())?, "abc!".to_string())
+    let (tuple_id, label, active) = fixture.swap_tuple((9007199254740993, "🦦".to_string()))?
+    assert_eq(tuple_id, 9007199254740993)
+    assert_eq(label, "🦦".to_string())
+    assert(active)
+    assert_eq(fixture.reverse_tuple(List<i64>.from([1, 2, 3]))?, List<i64>.from([3, 2, 1]))
+    assert_eq(fixture.lower_set(List<String>.from(["Z".to_string(), "A".to_string()]))?,
+        List<String>.from(["a".to_string(), "z".to_string()]))
+    let duplicated = fixture.lower_set(List<String>.from(["Z".to_string(), "Z".to_string()])).unwrap_err().downcast<PythonError>().unwrap()
+    assert_eq(duplicated, PythonError.InvalidArguments)
+    assert_eq(fixture.frozen_numbers(List<i64>.from([4, 2]))?, List<i64>.from([2, 4]))
+    assert_eq(fixture.get_exact_limit()?, 9007199254740993)
     fixture.nothing()?
     let mut counter = fixture.Counter.open(5)?
     assert_eq(counter.increment()?, 6)
@@ -163,7 +174,7 @@ def verify(carrot, root):
 from pathlib import Path
 from carrot_helper import PREFIX
 from dataclasses import dataclass
-from typing import NamedTuple, TypedDict, overload
+from typing import Final, NamedTuple, TypedDict, overload
 
 Path({str(marker)!r}).write_text("runtime only", encoding="utf-8")
 
@@ -200,6 +211,24 @@ def choose(value: int) -> int: ...
 def choose(value: str) -> str: ...
 def choose(value):
     return value + (2 if isinstance(value, int) else "!")
+
+EXACT_LIMIT: Final[int] = 9007199254740993
+
+def swap_tuple(value: tuple[int, str]) -> tuple[int, str, bool]:
+    assert type(value) is tuple
+    return (*value, True)
+
+def reverse_tuple(value: tuple[int, ...]) -> tuple[int, ...]:
+    assert type(value) is tuple
+    return value[::-1]
+
+def lower_set(value: set[str]) -> set[str]:
+    assert type(value) is set
+    return {{element.lower() for element in value}}
+
+def frozen_numbers(value: frozenset[int]) -> frozenset[int]:
+    assert type(value) is frozenset
+    return value
 
 def nothing() -> None:
     return None

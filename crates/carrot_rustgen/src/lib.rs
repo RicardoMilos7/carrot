@@ -16,6 +16,16 @@ pub use specialize::{AsyncBinding, Instantiation};
 
 pub use api::{Api, Class, snake};
 
+/// Explicit runtime context for generated async shims. Neither mode creates
+/// a runtime or schedules tasks behind the caller's back.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AsyncRuntime {
+    /// Poll runtime-independent futures using the caller's wake loop.
+    Caller,
+    /// Capture the active, application-owned Tokio handle during start.
+    Tokio,
+}
+
 /// What to name things in the generated shim crate.
 pub struct Options {
     /// The path from the shim crate's directory to the Rust crate, as `Cargo.toml` should spell it.
@@ -45,13 +55,13 @@ pub struct Output {
 
 /// Reads rustdoc's JSON and generates the module and the shim.
 pub fn generate(rustdoc_json: &str, options: &Options) -> Result<Output, String> {
-    generate_impl(rustdoc_json, options, false, &[], &[])
+    generate_impl(rustdoc_json, options, false, &[], &[], AsyncRuntime::Caller)
 }
 
 /// The registry binding consumed by the editor includes upstream symbol
 /// documentation. The path-based command retains its previous output format.
 pub fn generate_documented(rustdoc_json: &str, options: &Options) -> Result<Output, String> {
-    generate_impl(rustdoc_json, options, true, &[], &[])
+    generate_impl(rustdoc_json, options, true, &[], &[], AsyncRuntime::Caller)
 }
 
 /// Generate registry bindings with explicitly selected Rust monomorphizations.
@@ -60,7 +70,7 @@ pub fn generate_instantiated(
     options: &Options,
     instances: &[Instantiation],
 ) -> Result<Output, String> {
-    generate_impl(rustdoc_json, options, true, instances, &[])
+    generate_impl(rustdoc_json, options, true, instances, &[], AsyncRuntime::Caller)
 }
 
 /// Generate registry bindings with explicit concrete and polled async APIs.
@@ -70,7 +80,18 @@ pub fn generate_registry(
     instances: &[Instantiation],
     asynchronous: &[AsyncBinding],
 ) -> Result<Output, String> {
-    generate_impl(rustdoc_json, options, true, instances, asynchronous)
+    generate_registry_with_runtime(rustdoc_json, options, instances, asynchronous, AsyncRuntime::Caller)
+}
+
+/// Like `generate_registry`, opting into a caller-owned runtime context.
+pub fn generate_registry_with_runtime(
+    rustdoc_json: &str,
+    options: &Options,
+    instances: &[Instantiation],
+    asynchronous: &[AsyncBinding],
+    runtime: AsyncRuntime,
+) -> Result<Output, String> {
+    generate_impl(rustdoc_json, options, true, instances, asynchronous, runtime)
 }
 
 fn generate_impl(
@@ -79,9 +100,10 @@ fn generate_impl(
     docs: bool,
     instances: &[Instantiation],
     asynchronous: &[AsyncBinding],
+    runtime: AsyncRuntime,
 ) -> Result<Output, String> {
     let krate = rustdoc::Krate::parse(rustdoc_json)?;
-    let api = api::build(&krate, instances, asynchronous)?;
+    let api = api::build(&krate, instances, asynchronous, runtime)?;
     let shim_package = format!("{}_carrot_shim", snake(&krate.name));
     Ok(Output {
         module: render::carrot_module(&api, krate.format_version, docs),

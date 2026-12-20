@@ -143,6 +143,11 @@ pub fn shim_source(api: &Api) -> String {
          #![allow(unused_unsafe, improper_ctypes_definitions, clippy::missing_safety_doc, clippy::not_unsafe_ptr_arg_deref)]\n\n",
     );
     if !api.async_handles.is_empty() {
+        let adapter = match api.async_runtime {
+            crate::AsyncRuntime::Caller => include_str!("async_runtime_caller.rs.txt"),
+            crate::AsyncRuntime::Tokio => include_str!("async_runtime_tokio.rs.txt"),
+        };
+        out.push_str(adapter);
         out.push_str(include_str!("async_support.rs.txt"));
         out.push('\n');
     }

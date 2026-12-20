@@ -349,3 +349,97 @@ fn rust_async_handles_poll_wake_cancel_and_report_failure_explicitly() {
         generate_registry(&json, &options, &[], &[parse("bad = borrowed")]).err().unwrap().contains("owned values")
     );
 }
+
+#[test]
+#[ignore = "requires the real pinned Tokio 1.48.0 package cached locally"]
+fn tokio_timer_runs_on_the_explicit_application_owned_runtime() {
+    use carrot_rustgen::{AsyncBinding, AsyncRuntime, generate_registry_with_runtime};
+    let temp = Temp::new();
+    fs::create_dir(temp.0.join("src")).unwrap();
+    fs::write(
+        temp.0.join("Cargo.toml"),
+        r#"
+[package]
+name = "fixture"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+tokio = { version = "=1.48.0", default-features = false, features = ["rt", "time"] }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        temp.0.join("src/lib.rs"),
+        r#"
+static DROPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub struct Token;
+impl Drop for Token {
+    fn drop(&mut self) { DROPPED.fetch_add(1, std::sync::atomic::Ordering::AcqRel); }
+}
+pub fn token() -> Token { Token }
+pub fn dropped() -> usize { DROPPED.load(std::sync::atomic::Ordering::Acquire) }
+pub async fn take(token: Token) { drop(token); }
+pub async fn delay(value: u64) -> u64 {
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    value
+}
+"#,
+    )
+    .unwrap();
+    let target = temp.0.join("target");
+    assert_ok(
+        cargo_tool(&temp.0, "cargo")
+            .args(["doc", "--offline", "--no-deps", "--lib", "--target-dir"])
+            .arg(&target)
+            .env("RUSTC_BOOTSTRAP", "1")
+            .env("RUSTDOCFLAGS", "-Z unstable-options --output-format json")
+            .output()
+            .unwrap(),
+    );
+    let json = fs::read_to_string(target.join("doc/fixture.json")).unwrap();
+    let shim = generate_registry_with_runtime(
+        &json,
+        &Options { dependency_path: ".".into(), package: "fixture".into(), toolchain: "1.100.0".into() },
+        &[],
+        &[AsyncBinding::parse("delay = delay").unwrap(), AsyncBinding::parse("take = take").unwrap()],
+        AsyncRuntime::Tokio,
+    )
+    .unwrap();
+    fs::write(
+        temp.0.join("src/main.rs"),
+        format!(
+            "{}\n{}",
+            shim.shim_source,
+            r#"
+fn main() {
+    assert!(fixture_delay_start(42).is_null());
+    let token = fixture_token();
+    assert!(fixture_take_start(token).is_null());
+    assert_eq!(fixture_dropped(), 1);
+    let owner = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let task = {
+        let _owned_runtime_context = owner.enter();
+        fixture_delay_start(42)
+    };
+    assert!(!task.is_null());
+    let mut value = 0;
+    assert_eq!(fixture_delay_poll(task, &mut value), 0);
+    assert_eq!(fixture_delay_is_ready(task), 0);
+    owner.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(20)).await; });
+    assert_eq!(fixture_delay_is_ready(task), 1);
+    assert_eq!(fixture_delay_poll(task, &mut value), 1);
+    assert_eq!(value, 42);
+    assert_eq!(fixture_delay_free(task), 1);
+}
+"#
+        ),
+    )
+    .unwrap();
+    assert_ok(
+        cargo_tool(&temp.0, "cargo")
+            .args(["run", "--offline", "--locked", "--target-dir"])
+            .arg(&target)
+            .output()
+            .unwrap(),
+    );
+}

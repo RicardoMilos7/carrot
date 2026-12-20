@@ -5,6 +5,8 @@
 mod metadata;
 #[path = "object.rs"]
 mod object;
+#[path = "value.rs"]
+mod value;
 
 use super::{Context, Dependency, atomic_write};
 use std::collections::{BTreeMap, BTreeSet};
@@ -172,7 +174,7 @@ enum Ty {
     RequiredBoxed(Box<Ty>),
     Nullable(Box<Ty>),
     Enum { jvm: String, carrot: String },
-    Record { jvm: String, carrot: String, fields: Vec<(String, Ty)> },
+    Record { jvm: String, carrot: String, fields: Vec<(String, Ty)>, setters: Vec<String> },
     Array(Box<Ty>),
     List(Box<Ty>),
     Map(Box<Ty>),
@@ -270,6 +272,19 @@ impl Ty {
         }
     }
 
+    fn value_nodes(&self) -> usize {
+        match self {
+            Self::Boxed(item)
+            | Self::RequiredBoxed(item)
+            | Self::Nullable(item)
+            | Self::Array(item)
+            | Self::List(item)
+            | Self::Map(item) => 1 + item.value_nodes(),
+            Self::Record { fields, .. } => 1 + fields.iter().map(|(_, item)| item.value_nodes()).sum::<usize>(),
+            _ => 1,
+        }
+    }
+
     fn argument(&self, expression: &str) -> String {
         self.argument_at(expression, 0)
     }
@@ -299,15 +314,27 @@ impl Ty {
                 format!("({expression} == null ? null : {})", item.argument_at(expression, depth + 1))
             }
             Self::Enum { jvm, .. } => format!("{jvm}.valueOf(string({expression}))"),
-            Self::Record { jvm, fields, .. } => {
+            Self::Record { jvm, fields, setters, .. } => {
+                let scope = format!("record{depth}");
+                let keys = fields.iter().map(|(name, _)| format!(", \"{name}\"")).collect::<String>();
                 let arguments = fields
                     .iter()
-                    .map(|(name, ty)| ty.argument_at(&format!("record.get(\"{name}\")"), depth + 1))
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                    .map(|(name, ty)| ty.argument_at(&format!("{scope}.get(\"{name}\")"), depth + 1))
+                    .collect::<Vec<_>>();
+                let construct = if setters.is_empty() {
+                    format!("return new {jvm}({});", arguments.join(", "))
+                } else {
+                    let bean = format!("bean{depth}");
+                    let mut code = format!("var {bean} = new {jvm}(); ");
+                    for (setter, argument) in setters.iter().zip(arguments) {
+                        use std::fmt::Write as _;
+                        write!(code, "{bean}.{setter}({argument}); ").unwrap();
+                    }
+                    code.push_str(&format!("return {bean};"));
+                    code
+                };
                 format!(
-                    "((java.util.function.Function<Object, {jvm}>) input -> {{ Map<?,?> record = record(input, {}); return new {jvm}({arguments}); }}).apply({expression})",
-                    fields.len()
+                    "((java.util.function.Function<Object, {jvm}>) input{depth} -> {{ Map<?,?> {scope} = record(input{depth}{keys}); {construct} }}).apply({expression})"
                 )
             }
             Self::List(item) | Self::Map(item) => {
@@ -317,10 +344,14 @@ impl Ty {
                 format!("{helper}({expression}, {value} -> {element})")
             }
             Self::Array(item) => {
-                let v = item.argument_at("list.get(i)", depth + 1);
-                let v = if matches!(**item, Self::Byte) { "(byte) integral(list.get(i), 0, 255)" } else { &v };
+                let slot = format!("list{depth}.get(i{depth})");
+                let v = if matches!(**item, Self::Byte) {
+                    format!("(byte) integral({slot}, 0, 255)")
+                } else {
+                    item.argument_at(&slot, depth + 1)
+                };
                 format!(
-                    "((java.util.function.Function<Object, {}>) array -> {{ List<?> list = list(array); {}[] out = new {}[list.size()]; for (int i=0;i<out.length;i++) out[i]={v}; return out; }}).apply({expression})",
+                    "((java.util.function.Function<Object, {}>) array{depth} -> {{ List<?> list{depth} = list(array{depth}); {}[] out{depth} = new {}[list{depth}.size()]; for (int i{depth}=0;i{depth}<out{depth}.length;i{depth}++) out{depth}[i{depth}]={v}; return out{depth}; }}).apply({expression})",
                     self.java(),
                     item.java(),
                     item.java()
@@ -366,7 +397,12 @@ fn descriptor(
                         return Some(Ty::Enum { jvm, carrot: shape.name.clone() });
                     }
                     let shape = records.get(&jvm)?;
-                    return Some(Ty::Record { jvm, carrot: shape.name.clone(), fields: shape.fields.clone() });
+                    return Some(Ty::Record {
+                        jvm,
+                        carrot: shape.name.clone(),
+                        fields: shape.fields.clone(),
+                        setters: shape.setters.clone(),
+                    });
                 }
             };
             Ty::Boxed(Box::new(boxed))
@@ -482,6 +518,33 @@ fn source_type(
     descriptor(&mut erased.as_str(), false, enums, records)
 }
 
+/// A Kotlin suspend declaration has one synthetic trailing Continuation parameter.
+fn continuation_type(
+    declaration: &str,
+    enums: &BTreeMap<String, JvmEnum>,
+    records: &BTreeMap<String, JvmRecord>,
+) -> Option<(Ty, String)> {
+    let source = declaration.strip_prefix("kotlin.coroutines.Continuation<")?.strip_suffix('>')?;
+    let source = source.strip_prefix("? super ").unwrap_or(source);
+    if source == "kotlin.Unit" {
+        return Some((Ty::Unit, "kotlin.Unit".into()));
+    }
+    let kind = source_type(source, enums, records, 0)?;
+    let java = kind.java();
+    Some((kind, java))
+}
+
+fn java_invocation(receiver: &str, name: &str, arguments: &str, continuation: Option<&str>) -> String {
+    if let Some(kind) = continuation {
+        let arguments =
+            if arguments.is_empty() { "continuation".to_string() } else { format!("{arguments}, continuation") };
+        return format!(
+            "awaitKotlin((kotlin.coroutines.Continuation<{kind}> continuation) -> {receiver}.{name}({arguments}))"
+        );
+    }
+    format!("{receiver}.{name}({arguments})")
+}
+
 fn signature_descriptor(
     text: &mut &str,
     source: &str,
@@ -519,6 +582,7 @@ struct Member {
     singleton: bool,
     object: Option<String>,
     constructor: bool,
+    continuation: Option<String>,
 }
 
 #[derive(Default)]
@@ -582,6 +646,8 @@ fn public_enums(text: &str) -> BTreeMap<String, JvmEnum> {
 struct JvmRecord {
     name: String,
     fields: Vec<(String, Ty)>,
+    getters: Vec<String>,
+    setters: Vec<String>,
 }
 
 fn public_records(
@@ -713,24 +779,43 @@ fn parse_members(
                     || (object.is_some() && name == "close")
                     || signature.contains("...")
                     || name == "main"
-                    || function.is_some_and(|function| function.suspend)
                     || name.contains('$')
                 {
                     return None;
                 }
-                let (declared_args, declared_result) = declaration_types(signature, name, constructor)?;
+                let (mut declared_args, declared_result) = declaration_types(signature, name, constructor)?;
+                let mut coroutine = None;
                 let mut args = Vec::new();
                 if let Some(args_start) = kind.strip_prefix('(') {
                     kind = args_start;
+                    if function.is_some_and(|function| function.suspend) {
+                        if constructor {
+                            return None;
+                        }
+                        coroutine = Some(continuation_type(declared_args.pop()?, enums, records)?);
+                    }
                     for declared in declared_args {
                         args.push(signature_descriptor(&mut kind, declared, false, enums, records)?);
+                    }
+                    if coroutine.is_some() {
+                        kind = kind.strip_prefix("Lkotlin/coroutines/Continuation;")?;
                     }
                     kind = kind.strip_prefix(')')?;
                 } else if object.is_none() && !signature.split_ascii_whitespace().any(|w| w == "final") {
                     return None;
                 }
-                let mut return_ty = signature_descriptor(&mut kind, declared_result, !field, enums, records)?;
-                if !kind.is_empty() || args.len() > 24 {
+                let mut continuation = None;
+                let mut return_ty = if let Some((result, java)) = coroutine {
+                    kind = kind.strip_prefix("Ljava/lang/Object;")?;
+                    continuation = Some(java);
+                    result
+                } else {
+                    signature_descriptor(&mut kind, declared_result, !field, enums, records)?
+                };
+                if !kind.is_empty()
+                    || args.len() > 24
+                    || return_ty.value_nodes() + args.iter().map(Ty::value_nodes).sum::<usize>() > 512
+                {
                     return None;
                 }
                 let mut names = (0..args.len()).map(|i| format!("arg{i}")).collect::<Vec<_>>();
@@ -762,6 +847,7 @@ fn parse_members(
                     singleton,
                     object: object.cloned(),
                     constructor,
+                    continuation,
                 })
             })();
             if let Some(member) = member {
@@ -865,13 +951,25 @@ fn class_path(jars: &[PathBuf]) -> Result<std::ffi::OsString, String> {
     std::env::join_paths(jars).map_err(|e| format!("invalid Maven JVM classpath: {e}"))
 }
 
-fn compile(tools: &Tools, jars: &[PathBuf], cache: &Path, adapter: &Path, dispatch: &[String]) -> Result<(), String> {
+fn compile(
+    tools: &Tools,
+    jars: &[PathBuf],
+    cache: &Path,
+    adapter: &Path,
+    dispatch: &[String],
+    suspend: bool,
+    shape_writers: &str,
+) -> Result<(), String> {
     let start = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos();
     let scratch = cache.join(format!(".jvm-build-{}-{start:X}", std::process::id()));
     fs::create_dir(&scratch).map_err(|e| format!("cannot create JVM adapter scratch directory: {e}"))?;
     let result = (|| {
         let java = scratch.join("CarrotMavenAdapter.java");
-        let text = include_str!("bridge.java").replace("/*CARROT_DISPATCH*/", &dispatch.join("\n"));
+        let helper = if suspend { include_str!("suspend.java") } else { "" };
+        let text = include_str!("bridge.java")
+            .replace("/*CARROT_DISPATCH*/", &dispatch.join("\n"))
+            .replace("/*CARROT_SUSPEND*/", helper)
+            .replace("/*CARROT_VALUE_WRITERS*/", shape_writers);
         atomic_write(&java, text.as_bytes())?;
         let javac_args = [
             "-proc:none".into(), // never discover annotation processors from artifact JARs
@@ -890,26 +988,21 @@ fn compile(tools: &Tools, jars: &[PathBuf], cache: &Path, adapter: &Path, dispat
         let mf = scratch.join("MANIFEST.MF");
         atomic_write(&mf, manifest(jars)?.as_bytes())?;
         let archive = scratch.join("adapter.jar");
-        run(
-            &tools.jar,
-            [
-                OsStr::new("--create"),
-                OsStr::new("--date=1980-01-01T00:00:02Z"),
-                OsStr::new("--file"),
-                archive.as_os_str(),
-                OsStr::new("--manifest"),
-                mf.as_os_str(),
-                OsStr::new("-C"),
-                scratch.as_os_str(),
-                OsStr::new("CarrotMavenAdapter.class"),
-                OsStr::new("-C"),
-                scratch.as_os_str(),
-                OsStr::new("CarrotMavenAdapter$Parser.class"),
-                OsStr::new("-C"),
-                scratch.as_os_str(),
-                OsStr::new("CarrotMavenAdapter$Handles.class"),
-            ],
-        )?;
+        let mut args = vec![
+            OsStr::new("--create"),
+            OsStr::new("--date=1980-01-01T00:00:02Z"),
+            OsStr::new("--file"),
+            archive.as_os_str(),
+            OsStr::new("--manifest"),
+            mf.as_os_str(),
+        ];
+        let classes =
+            ["CarrotMavenAdapter.class", "CarrotMavenAdapter$Parser.class", "CarrotMavenAdapter$Handles.class"];
+        let extra = ["CarrotMavenAdapter$KotlinSuspend.class", "CarrotMavenAdapter$KotlinCompletion.class"];
+        for file in classes.iter().chain(extra.iter().filter(|_| suspend)) {
+            args.extend([OsStr::new("-C"), scratch.as_os_str(), OsStr::new(file)]);
+        }
+        run(&tools.jar, args)?;
         let data = fs::read(&archive).map_err(|e| format!("cannot read generated JVM adapter: {e}"))?;
         atomic_write(adapter, &data)
     })();
@@ -923,6 +1016,7 @@ pub(super) fn generate(
     jars: &[PathBuf],
     selected: &[String],
     objects: &[String],
+    beans: &[String],
     jdk: Option<&str>,
 ) -> Result<Generated, String> {
     let tools = Tools::new(jdk, cx.build)?;
@@ -1003,7 +1097,8 @@ pub(super) fn generate(
     };
     let enums = public_enums(&verbose);
     let kotlin = metadata::inspect(&tools, cx.cache, first, &classes)?;
-    let records = public_records(&verbose, &enums, kotlin.as_ref());
+    let mut records = public_records(&verbose, &enums, kotlin.as_ref());
+    let refused_values = value::append_values(&dump, &enums, &mut records, kotlin.as_ref(), beans)?;
     let mut managed = BTreeMap::new();
     let mut used: BTreeSet<_> = enums
         .values()
@@ -1048,7 +1143,7 @@ pub(super) fn generate(
             "//! Set CARROT_KOTLIN_HOME to Kotlin 2.2.21 to inspect nested Kotlin nullability and parameter names.\n",
         );
     }
-    for note in notes {
+    for note in notes.into_iter().chain(refused_values) {
         writeln!(source, "//! {note}").unwrap();
     }
     if !members.is_empty() {
@@ -1071,13 +1166,21 @@ pub(super) fn generate(
         source.push_str("}\n\n");
     }
     for (jvm, shape) in &records {
-        writeln!(source, "/// JVM record \x60{jvm}\x60.").unwrap();
+        let kind = if !shape.setters.is_empty() {
+            "Java bean"
+        } else if !shape.getters.is_empty() {
+            "Kotlin data class"
+        } else {
+            "JVM record"
+        };
+        writeln!(source, "/// {kind} \x60{jvm}\x60.").unwrap();
         writeln!(source, "struct {} : Serialize, Deserialize {{", shape.name).unwrap();
         for (field, kind) in &shape.fields {
             writeln!(source, "    {field}: {},", kind.carrot()).unwrap();
         }
         source.push_str("}\n\n");
     }
+    let suspend = members.iter().any(|member| member.continuation.is_some());
     let mut object_scope = object::Scope::default();
     let adapter_name = portable(&adapter)?;
     if !managed.is_empty() {
@@ -1224,7 +1327,7 @@ pub(super) fn generate(
             format!("{}.{}", member.class, member.name)
         } else {
             let receiver = if member.singleton { format!("{}.INSTANCE", member.class) } else { member.class };
-            format!("{receiver}.{}({})", member.name, call_args.join(", "))
+            java_invocation(&receiver, &member.name, &call_args.join(", "), member.continuation.as_deref())
         };
         if matches!(member.result, Ty::Unit) {
             dispatch.push(format!("            case \"op_{i}\" -> {{ {expression}; yield true; }}"));
@@ -1237,7 +1340,7 @@ pub(super) fn generate(
         let inputs = format!(
             "{source}\n{}\n{}\n{}",
             tools.version,
-            carrot_sha256::hex(include_bytes!("bridge.java")),
+            carrot_sha256::hex(format!("{}{}", include_str!("bridge.java"), include_str!("suspend.java")).as_bytes()),
             manifest(jars)?
         );
         let fingerprint = carrot_sha256::hex(inputs.as_bytes());
@@ -1248,7 +1351,7 @@ pub(super) fn generate(
             })
         });
         if !valid {
-            compile(&tools, jars, cx.cache, &adapter, &dispatch)?;
+            compile(&tools, jars, cx.cache, &adapter, &dispatch, suspend, &value::writers(&records))?;
             let bytes = fs::read(&adapter).map_err(|e| format!("cannot re-read generated Maven adapter: {e}"))?;
             atomic_write(&hash_path, format!("{fingerprint} {}", carrot_sha256::hex(&bytes)).as_bytes())?;
         }

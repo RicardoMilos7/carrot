@@ -1,0 +1,6 @@
+struct __CarrotRustRuntime;
+struct __CarrotRustRuntimeGuard;
+impl __CarrotRustRuntime {
+    fn capture() -> Option<Self> { Some(Self) }
+    fn enter(&self) -> __CarrotRustRuntimeGuard { __CarrotRustRuntimeGuard }
+}

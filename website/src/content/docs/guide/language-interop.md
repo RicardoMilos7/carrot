@@ -116,7 +116,7 @@ For a typed import without an application object, start with this npm package:
 escape_js = { package = "escape-string-regexp", version = "5.0.0" }
 ```
 
-```carrot
+```carrot fragment
 use escape_js
 
 fn main() {
@@ -139,8 +139,10 @@ shows both directions: Carrot can create an app with
 listener. Or JavaScript can own routing and call Carrot's typed post
 validator. In either case, Express's live JavaScript objects stay in the
 runtime process; Carrot receives bounded request values, not the entire
-middleware object graph. Browser-target npm packages instead need
-browser-compatible modules and host APIs.
+middleware object graph. Browser-target npm packages need browser-compatible
+modules and host APIs. For supported TypeScript classes, browser bindings
+keep instances separate per Wasm module and expose typed methods and
+explicit disposal.
 
 ## Serve a Carrot-backed feed over HTTP
 
@@ -187,9 +189,10 @@ for the ownership and async rules.
 [The Ktor CIO example](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-social/ktor)
 uses locked Maven artifacts to compile a Kotlin host on JDK 21. The host
 handles suspend-based HTTP routing and calls the generated Carrot policy.
-Direct JVM imports support selected static methods and Kotlin singleton
-methods; live JVM objects and arbitrary suspend calls are not generated
-bindings.
+Direct JVM imports can use statically typed values, including Kotlin data
+classes and selected Java beans, or keep live objects in an explicitly owned
+JVM session. Supported Kotlin suspend signatures run with a deadline; an
+arbitrary callback or generic JVM type still needs an adapter.
 
 On one Linux x86-64 test machine:
 

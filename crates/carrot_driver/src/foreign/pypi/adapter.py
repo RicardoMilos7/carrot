@@ -66,6 +66,13 @@ def _session_close():
     return True
 
 
+def get_constant(name):
+    module = vars(importlib.import_module(_module_name))
+    if name not in module:
+        raise _CarrotMissingCallable("declared Python constant is unavailable")
+    return module[name]
+
+
 def get_callable(name):
     if not name or not name.isascii() or not name.isidentifier() or name.startswith("_"):
         raise ValueError("not a public Python module function")
@@ -98,6 +105,10 @@ def _union_match(schema, value):
         return isinstance(cls, type) and type(value) is cls
     if kind == "list":
         return type(value) in (list, tuple)
+    if kind in ("tuple", "tuple_of"):
+        return type(value) is tuple
+    if kind in ("set", "frozenset"):
+        return type(value) is (set if kind == "set" else frozenset)
     target = {"bool": bool, "int": int, "float": float, "str": str, "bytes": bytes, "map": dict}
     return type(value) is target.get(kind)
 
@@ -147,6 +158,29 @@ def convert(schema, value, outbound):
         return None if value is None else convert(schema[1], value, outbound)
     if kind == "list" and type(value) in (list, tuple):
         return [convert(schema[1], item, outbound) for item in value]
+    if kind in ("tuple", "tuple_of"):
+        expected = tuple if outbound else list
+        if type(value) is not expected:
+            raise shape_error("expected a tuple value")
+        if kind == "tuple":
+            fields = schema[1]
+            if len(fields) != len(value):
+                raise shape_error("wrong number of Python tuple elements")
+            converted = [convert(t, item, outbound) for t, item in zip(fields, value)]
+        else:
+            converted = [convert(schema[1], item, outbound) for item in value]
+        return converted if outbound else tuple(converted)
+    if kind in ("set", "frozenset"):
+        set_type = set if kind == "set" else frozenset
+        if type(value) is not (set_type if outbound else list):
+            raise shape_error("expected a homogeneous set value")
+        converted = [convert(schema[1], item, outbound) for item in value]
+        if outbound:
+            return sorted(converted)
+        out = set_type(converted)
+        if len(out) != len(converted):
+            raise shape_error("Carrot set values may not contain duplicates")
+        return out
     if kind == "map" and type(value) is dict and all(type(k) is str for k in value):
         return {key: convert(schema[1], item, outbound) for key, item in value.items()}
     if kind == "bytes":

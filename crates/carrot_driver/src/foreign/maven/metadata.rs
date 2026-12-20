@@ -16,6 +16,8 @@ pub(super) type Methods = BTreeMap<Key, Method>;
 
 pub(super) struct Method {
     pub suspend: bool,
+    pub data_constructor: bool,
+    pub property: Option<String>,
     pub result: Mask,
     pub params: Vec<(String, Mask)>,
 }
@@ -72,12 +74,14 @@ fn parse(output: &str) -> Result<Methods, String> {
             let class = columns.next()?;
             let method = columns.next()?;
             let descriptor = columns.next()?;
-            let suspend = match columns.next()? {
-                "S" => true,
-                "F" => false,
-                _ => return None,
-            };
+            let kind = columns.next()?;
+            if !matches!(kind, "S" | "F" | "D" | "G") {
+                return None;
+            }
+            let suspend = kind == "S";
+            let data_constructor = kind == "D";
             let result = mask(columns.next()?)?;
+            let property = if kind == "G" { Some(columns.next()?.to_string()) } else { None };
             let params: Vec<_> = columns
                 .map(|column| {
                     let (name, value) = column.split_once('=')?;
@@ -87,7 +91,10 @@ fn parse(output: &str) -> Result<Methods, String> {
             if !super::safe_class(class) || method.len() > 256 || descriptor.len() > 4096 || params.len() > 24 {
                 return None;
             }
-            Some(((class.into(), method.into(), descriptor.into()), Method { suspend, result, params }))
+            Some((
+                (class.into(), method.into(), descriptor.into()),
+                Method { suspend, data_constructor, property, result, params },
+            ))
         };
         let (key, method) = read().ok_or("invalid output from the pinned Kotlin metadata scanner")?;
         if rows.len() >= super::MAX_MEMBERS || rows.insert(key, method).is_some() {

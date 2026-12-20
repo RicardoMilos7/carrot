@@ -172,6 +172,7 @@ fn class_body(
                     getters.entry(field.to_owned()).or_insert_with(|| Function {
                         name: field.to_owned(),
                         python_name: field.to_owned(),
+                        constant: false,
                         args: Vec::new(),
                         output,
                         coroutine: false,

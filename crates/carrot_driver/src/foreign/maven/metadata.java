@@ -193,13 +193,16 @@ class CarrotKotlinMetadata {
             && value.chars().allMatch(c -> c >= 32 && c < 127);
     }
 
-    private static void row(StringBuilder output, String owner, JvmMethodSignature signature, boolean suspend,
-                            KmType result, List<KmValueParameter> parameters) throws IOException {
+    private static void row(StringBuilder output, String owner, JvmMethodSignature signature, char kind,
+                            String property, KmType result, List<KmValueParameter> parameters) throws IOException {
         if (signature == null || !safe(signature.getName()) || !safe(signature.getDescriptor())
                 || parameters.size() > 24) return;
         output.append(owner).append('\t').append(signature.getName()).append('\t')
-            .append(signature.getDescriptor()).append('\t').append(suspend ? 'S' : 'F').append('\t')
+            .append(signature.getDescriptor()).append('\t').append(kind).append('\t')
             .append(mask(result, 0));
+        if (kind == 'G') {
+            output.append('\t').append(property.matches("[A-Za-z_][A-Za-z0-9_]{0,80}") ? property : "_");
+        }
         for (KmValueParameter parameter : parameters) {
             String name = parameter.getName();
             if (!name.matches("[A-Za-z_][A-Za-z0-9_]{0,80}")) name = "_";
@@ -214,8 +217,8 @@ class CarrotKotlinMetadata {
             if (Attributes.getVisibility(item) == Visibility.PUBLIC
                     && item.getReceiverParameterType() == null && item.getContextReceiverTypes().isEmpty()
                     && item.getTypeParameters().isEmpty()) {
-                row(out, owner, JvmExtensionsKt.getSignature(item), Attributes.isSuspend(item),
-                    item.getReturnType(), item.getValueParameters());
+                row(out, owner, JvmExtensionsKt.getSignature(item), Attributes.isSuspend(item) ? 'S' : 'F',
+                    null, item.getReturnType(), item.getValueParameters());
             }
         }
     }
@@ -224,9 +227,9 @@ class CarrotKotlinMetadata {
         for (var item : properties) {
             if (Attributes.getVisibility(item) == Visibility.PUBLIC && item.getReceiverParameterType() == null
                     && item.getContextReceiverTypes().isEmpty() && item.getTypeParameters().isEmpty()) {
-                row(out, owner, JvmExtensionsKt.getGetterSignature(item), false, item.getReturnType(), List.of());
+                row(out, owner, JvmExtensionsKt.getGetterSignature(item), 'G', item.getName(), item.getReturnType(), List.of());
                 if (item.getSetterParameter() != null)
-                    row(out, owner, JvmExtensionsKt.getSetterSignature(item), false, null, List.of(item.getSetterParameter()));
+                    row(out, owner, JvmExtensionsKt.getSetterSignature(item), 'F', null, null, List.of(item.getSetterParameter()));
             }
         }
     }
@@ -254,7 +257,9 @@ class CarrotKotlinMetadata {
                     properties(result, owner, item.getProperties());
                     for (var constructor : item.getConstructors())
                         if (Attributes.getVisibility(constructor) == Visibility.PUBLIC)
-                            row(result, owner, JvmExtensionsKt.getSignature(constructor), false, null, constructor.getValueParameters());
+                            row(result, owner, JvmExtensionsKt.getSignature(constructor),
+                                Attributes.isData(item) && !Attributes.isSecondary(constructor) ? 'D' : 'F',
+                                null, null, constructor.getValueParameters());
                 } else if (decoded instanceof KotlinClassMetadata.FileFacade f) {
                     functions(result, owner, f.getKmPackage().getFunctions());
                     properties(result, owner, f.getKmPackage().getProperties());

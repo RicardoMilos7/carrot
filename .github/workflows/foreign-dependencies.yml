@@ -20,13 +20,12 @@ on:
       - 'tests/foreign/**'
 permissions:
   contents: read
-concurrency:
-  group: foreign-dependencies-${{ github.ref }}
-  # Keep a running validation alive across frequent branch checkpoints.
-  cancel-in-progress: false
 jobs:
   offline-registries:
     if: github.event.repository.visibility == 'public'
+    concurrency:
+      group: foreign-dependencies-${{ github.ref }}-linux
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -102,6 +101,10 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    # Each platform can catch up independently while a slower job is building.
+    concurrency:
+      group: foreign-dependencies-${{ github.ref }}-${{ matrix.os }}
+      cancel-in-progress: false
     timeout-minutes: 45
     defaults:
       run:

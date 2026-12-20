@@ -16,7 +16,7 @@ use std::fs;
 use std::path::Path;
 
 const MAX_SOURCE: usize = 8 * 1024 * 1024;
-const CACHE_ABI: &str = "rust-registry-v5";
+const CACHE_ABI: &str = "rust-registry-v6";
 const DEFERRED: &str =
     "// The Rust dependency is pinned. Run a trusted native carrot build to generate its ABI binding.\n";
 
@@ -26,13 +26,14 @@ struct Options<'a> {
     default_features: bool,
     instances: Vec<carrot_rustgen::Instantiation>,
     asynchronous: Vec<carrot_rustgen::AsyncBinding>,
+    async_runtime: carrot_rustgen::AsyncRuntime,
 }
 
 impl<'a> Options<'a> {
     fn new(dep: &'a Dependency) -> Result<Self, String> {
         for (key, value) in &dep.options {
             match (key.as_str(), value) {
-                ("registry", OptionValue::Text(_))
+                ("registry" | "async-runtime", OptionValue::Text(_))
                 | ("features" | "instantiate" | "async", OptionValue::List(_))
                 | ("default-features", OptionValue::Flag(_)) => {}
                 _ => return Err(format!("unsupported Rust registry dependency option or type `{key}`")),
@@ -48,6 +49,12 @@ impl<'a> Options<'a> {
                 return Err(format!("invalid Rust registry feature `{feature}`"));
             }
         }
+        let async_runtime = match dep.text("async-runtime").unwrap_or("caller") {
+            "caller" => carrot_rustgen::AsyncRuntime::Caller,
+            "tokio" if !dep.list("async").is_empty() => carrot_rustgen::AsyncRuntime::Tokio,
+            "tokio" => return Err("`async-runtime = \"tokio\"` requires at least one async binding".into()),
+            runtime => return Err(format!("unsupported Rust async runtime `{runtime}`; expected `caller` or `tokio`")),
+        };
         Ok(Self {
             registry: dep.text("registry").unwrap_or(registry::OFFICIAL_INDEX),
             features,
@@ -57,6 +64,7 @@ impl<'a> Options<'a> {
                 .iter()
                 .map(|request| carrot_rustgen::Instantiation::parse(request))
                 .collect::<Result<Vec<_>, _>>()?,
+            async_runtime,
             asynchronous: dep
                 .list("async")
                 .iter()
@@ -114,6 +122,20 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
         pins,
         |name| registry.releases(name),
     )?;
+    let tokio = if opts.async_runtime == carrot_rustgen::AsyncRuntime::Tokio {
+        let runtimes = plan.nodes.iter().filter(|n| n.release.name == "tokio").collect::<Vec<_>>();
+        let [runtime] = runtimes.as_slice() else {
+            return Err("caller-owned Tokio requires exactly one Tokio version in the pinned Rust crate graph".into());
+        };
+        if !runtime.features.contains("rt") && !runtime.features.contains("rt-multi-thread") {
+            return Err(
+                "caller-owned Tokio requires a pinned Tokio dependency with its rt feature already enabled".into()
+            );
+        }
+        Some(runtime.release.version.to_string())
+    } else {
+        None
+    };
     let mut artifacts = Vec::new();
     for item in &plan.nodes {
         artifacts.push(Artifact {
@@ -236,7 +258,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
                     info.package, plan.root.name
                 ));
             }
-            let mut output = carrot_rustgen::generate_registry(
+            let mut output = carrot_rustgen::generate_registry_with_runtime(
                 &json,
                 &carrot_rustgen::Options {
                     dependency_path: rust_interop::relative_path(&shim, &info.dir),
@@ -245,6 +267,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
                 },
                 &opts.instances,
                 &opts.asynchronous,
+                opts.async_runtime,
             )?;
             let old = output
                 .shim_manifest
@@ -252,7 +275,18 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
                 .find(|line| line.contains(" = { path = "))
                 .ok_or("generated shim has no dependency")?;
             let library = old.split_once(" = ").expect("generated dependency assignment").0;
-            output.shim_manifest = output.shim_manifest.replace(old, &opts.cargo(library, &plan.root.name, &version));
+            let mut dependency = opts.cargo(library, &plan.root.name, &version);
+            if let Some(tokio) = &tokio {
+                if library == "tokio" && plan.root.name != "tokio" {
+                    return Err("the Rust library name `tokio` collides with the caller runtime".into());
+                }
+                if library != "tokio" {
+                    dependency.push_str(&format!(
+                        "\ntokio = {{ version = \"={tokio}\", default-features = false, features = [\"rt\"] }}"
+                    ));
+                }
+            }
+            output.shim_manifest = output.shim_manifest.replace(old, &dependency);
             for note in output.notes.iter().take(20) {
                 eprintln!("warning: {note}");
             }

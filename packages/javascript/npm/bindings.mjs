@@ -118,6 +118,55 @@ function genericChoices(tokens) {
   return [...new Set(variants)].map(kind => new Map([[name,{kind}]]));
 }
 
+const classModifiers = new Set(["public","private","protected","static","readonly","abstract","override","declare"]);
+
+function memberEnd(items, at) {
+  const stack = [];
+  for (let i=at+1; i<items.length; i++) {
+    const value = items[i].value;
+    if (!stack.length) {
+      if (value === ";") return i;
+      const before = items[i-1];
+      if (items[i].line > before.line && (classModifiers.has(value) ||
+          ident.test(value) && ["(","?",":"].includes(items[i+1]?.value))) return i;
+    }
+    if (isOpening(value)) stack.push(pair[value]);
+    else if (value === stack.at(-1)) stack.pop();
+    if (stack.length > 64) throw new Error("npm class member declaration nesting is too deep");
+  }
+  return items.length;
+}
+
+function classMembers(items, origin) {
+  const constructors = [], methods = [];
+  for (let i = 0; i < items.length;) {
+    let at = i, blocked = false;
+    while (classModifiers.has(items[at]?.value)) {
+      blocked ||= items[at].value !== "public";
+      at++;
+    }
+    const token = items[at];
+    if (!token) break;
+    const end = memberEnd(items,at);
+    let next = end + (items[end]?.value === ";" ? 1 : 0);
+    // Unrecognized fields or signatures never become callable JavaScript.
+    if (items[at+1]?.value === "(") {
+      const [input,after] = block(items,at+1);
+      const args = parameters(input);
+      if (token.value === "constructor") constructors.push(blocked ? null : args);
+      else if (!blocked && args && items[after]?.value === ":" && declarationName(token.value)) {
+        const result = rawType(items.slice(after+1,end));
+        const first = items[i];
+        methods.push({js:token.value,args,result,docs:first.docs || token.docs,
+          origin:{file:origin.file,line:token.line,column:token.column}});
+      }
+    } else if (token.value === "constructor") constructors.push(null);
+    if (next <= i) next = i+1;
+    i = next;
+  }
+  return {constructors,methods};
+}
+
 function signatureSuffix(args) {
   function tag(type) {
     if (type.kind === "record") return declarationName(type.name);
@@ -159,16 +208,50 @@ function statementEnd(xs, at) {
   return xs.length;
 }
 
-export function declarations(text, {path = "index.d.ts"} = {}) {
-  const xs = tokens(text), notes = [], functions = [], records = new Map(), aliases = new Map(), reexports = [];
-  const exportedAssignments = new Map(), merged = new Set();
+function namedImports(items) {
+  const names = [];
+  for (let part of split(items, [","])) {
+    if (part[0]?.value === "type" && part.length > 1 && part[1]?.value !== "as") part = part.slice(1);
+    if (ident.test(part[0]?.value ?? "") && (part.length === 1 || part.length === 3 &&
+      part[1].value === "as" && ident.test(part[2].value))) {
+      names.push([part[0].value,part[2]?.value ?? part[0].value]);
+    }
+  }
+  return names;
+}
+
+export function declarations(text, {path = "index.d.ts", resolveTypes = () => ({linked:new Map(),linkedClasses:new Map()})} = {}) {
+  const xs = tokens(text), notes = [], functions = [], records = new Map(), aliases = new Map(), reexports = [], typeImports = [], classDeclarations = [];
+  const exportedAssignments = new Map(), publicTypes = new Map(), merged = new Set();
   const note = (line, name, reason) => notes.push(`${path}:${line}: ${name}: ${reason}`);
   let exportEqual;
   function collect(items, prefix = [], nested = false) {
     if (prefix.length > 8) throw new Error("npm namespace nesting is too deep");
     for (let i = 0; i < items.length;) {
       const first = items[i];
-      let exported = nested, defaultExport = false;
+      let exported = nested, defaultExport = false, typeOnly = false;
+      if (first.value === "import") {
+        let start = i + 1;
+        if (items[start]?.value === "type" && items[start+1]?.value !== "from") start++;
+        const names = [];
+        if (ident.test(items[start]?.value ?? "") && !["from","type"].includes(items[start].value)) {
+          names.push(["default",items[start++].value]);
+          if (items[start]?.value === ",") start++;
+        }
+        if (items[start]?.value === "{") {
+          const [members,next] = block(items,start);
+          names.push(...namedImports(members));
+          start = next;
+        }
+        if (prefix.length === 0 && names.length && items[start]?.value === "from") {
+          typeImports.push({token:items[start+1]?.value,names,line:first.line});
+          i = start + 2 + (items[start+2]?.value === ";" ? 1 : 0);
+        } else {
+          const end = statementEnd(items,i+1);
+          i = end + (items[end]?.value === ";" ? 1 : 0);
+        }
+        continue;
+      }
       if (first.value === "export") {
         exported = true;
         i++;
@@ -178,20 +261,24 @@ export function declarations(text, {path = "index.d.ts"} = {}) {
           i = statementEnd(items, i) + 1;
           continue;
         }
+        if (defaultExport && ident.test(items[i]?.value ?? "") && !["class","abstract","function","interface"].includes(items[i].value) &&
+          (!items[i+1] || items[i+1].value === ";" || items[i+1].line > items[i].line)) {
+          exportedAssignments.set(items[i].value,"default");
+          i += 1 + (items[i+1]?.value === ";" ? 1 : 0);
+          continue;
+        }
+        if (items[i]?.value === "type" && ["{","*"].includes(items[i+1]?.value)) { typeOnly = true; i++; }
         if (items[i]?.value === "{") {
           const [members, next] = block(items, i);
-          const names = [];
-          for (const part of split(members, [","])) {
-            if (ident.test(part[0]?.value ?? "") && (part.length === 1 || part.length === 3 &&
-              part[1].value === "as" && ident.test(part[2].value))) {
-              names.push([part[0].value, part[2]?.value ?? part[0].value]);
-            }
-          }
+          const names = namedImports(members);
           if (items[next]?.value === "from") {
-            if (prefix.length === 0) reexports.push({token: items[next + 1]?.value, names, line:first.line});
+            if (prefix.length === 0) reexports.push({token: items[next + 1]?.value, names, line:first.line,typeOnly});
             i = next + 2 + (items[next+2]?.value === ";" ? 1 : 0);
           } else {
-            for (const [original, exported] of names) exportedAssignments.set(original, exported);
+            for (const [original, exported] of names) {
+              if (typeOnly) publicTypes.set(exported,original);
+              else exportedAssignments.set(original,exported);
+            }
             i = next + (items[next]?.value === ";" ? 1 : 0);
           }
           continue;
@@ -212,12 +299,17 @@ export function declarations(text, {path = "index.d.ts"} = {}) {
         if ((kind === "namespace" || kind === "module") && ident.test(name)) collect(inner, local, true);
         else if (kind === "interface" && start === i + 2 && prefix.length === 0 && declarationName(name)) {
           const fields = structFields(inner);
-          if (fields && !records.has(name) && !merged.has(name)) records.set(name, {name, fields, public: exported, ...origin});
+          if (fields && !records.has(name) && !merged.has(name)) {
+            records.set(name, {name, fields, ...origin});
+            if (exported) publicTypes.set(defaultExport ? "default" : name,name);
+          }
           else {
             merged.add(name);
             records.delete(name);
             if (exported) note(first.line, name, "merged, inherited, or non-structural interface skipped");
           }
+        } else if (kind === "class" && prefix.length === 0 && start === i + 2 && declarationName(name)) {
+          classDeclarations.push({name,exported,defaultExport,origin,...classMembers(inner,origin)});
         } else if (exported) note(first.line, local.join("."), `unsupported ${kind} declaration`);
         i = next;
         continue;
@@ -252,13 +344,16 @@ export function declarations(text, {path = "index.d.ts"} = {}) {
           const body = items.slice(i + 3, end);
           if (body[0]?.value === "{" && body.at(-1)?.value === "}") {
             const fields = structFields(body.slice(1, -1));
-            if (fields && !merged.has(name) && !records.has(name)) records.set(name, {name, fields, public: exported, ...origin});
+            if (fields && !merged.has(name) && !records.has(name)) records.set(name, {name, fields, ...origin});
             else { merged.add(name); records.delete(name); }
           } else {
             const v = rawType(body);
             if (v) aliases.set(name, v);
           }
-          if (exported && !records.has(name) && !aliases.has(name)) note(first.line, name, "unsupported type alias");
+          if (exported) {
+            if (!records.has(name) && !aliases.has(name)) note(first.line, name, "unsupported type alias");
+            else publicTypes.set(defaultExport ? "default" : name,name);
+          }
         }
         if (kind !== "type") {
           functions.push({local, name, exported, defaultExport, args, type, reason, constant, choices, ...origin});
@@ -267,7 +362,7 @@ export function declarations(text, {path = "index.d.ts"} = {}) {
         continue;
       }
       if (kind === "*" && items[i+1]?.value === "from" && prefix.length === 0) {
-        reexports.push({token: items[i + 2]?.value, names:null, line:first.line});
+        reexports.push({token: items[i + 2]?.value, names:null, line:first.line,typeOnly});
         i += 3 + (items[i+3]?.value === ";" ? 1 : 0);
         continue;
       }
@@ -277,6 +372,7 @@ export function declarations(text, {path = "index.d.ts"} = {}) {
     }
   }
   collect(xs);
+  const {linked:imported,linkedClasses} = resolveTypes(typeImports);
 
   function mapped(t, seen = new Set(), substitutions = new Map()) {
     if (!t) return null;
@@ -287,7 +383,7 @@ export function declarations(text, {path = "index.d.ts"} = {}) {
       const next = new Set(seen).add(t.name);
       if (aliases.has(t.name)) return mapped(aliases.get(t.name), next);
       const record = records.get(t.name);
-      if (!record) return null;
+      if (!record) return merged.has(t.name) ? null : imported.get(t.name) ?? null;
       const fields = record.fields.map(f => ({...f, type: mapped(f.type, next)}));
       if (fields.some(f => !f.type || containsVoid(f.type))) return null;
       return {kind: "record", name: record.name, fields, docs: record.docs,
@@ -339,6 +435,57 @@ export function declarations(text, {path = "index.d.ts"} = {}) {
     note(item.origin.line, item.name, "indistinguishable overload or binding collision; use an explicit adapter");
     return false;
   });
+  const classes = [];
+  const occupied = new Set(items.map(item => item.name));
+  for (const candidate of classDeclarations) {
+    if (!candidate.exported && !exportedAssignments.has(candidate.name) && exportEqual !== candidate.name) continue;
+    const selected = exportedAssignments.get(candidate.name);
+    const name = declarationName(selected === "default" ? candidate.name : selected ?? candidate.name);
+    const slot = candidate.defaultExport || exportEqual === candidate.name ? "default" : exportedAssignments.get(candidate.name) ?? candidate.name;
+    if (!name || name.length > 72 || ["NpmPending","npm_entry_path"].includes(name) || occupied.has(name)
+        || occupied.has(name + "Pending") || occupied.has(name + "Handle") || records.has(candidate.name) || classes.length >= 32) {
+      note(candidate.origin.line,candidate.name,"unsupported or colliding browser class declaration");
+      continue;
+    }
+    const mappedArgs = args => args?.map(a => ({...a,type:mapped(a.type)}));
+    const validArgs = args => args && args.every(a => a.type && !containsVoid(a.type) && a.type.kind !== "promise");
+    const construct = candidate.constructors.length === 0 ? [] : candidate.constructors.length === 1 ?
+      mappedArgs(candidate.constructors[0]) : null;
+    if (!validArgs(construct)) {
+      note(candidate.origin.line,candidate.name,"browser class constructor requires an explicit adapter");
+      continue;
+    }
+    const used = new Set(), methods = [];
+    const counts = new Map();
+    for (const method of candidate.methods) counts.set(method.js,(counts.get(method.js) ?? 0)+1);
+    for (const method of candidate.methods) {
+      const name = declarationName(["new","dispose"].includes(method.js) ? "js_" + method.js : method.js);
+      const args = mappedArgs(method.args);
+      const result = mapped(method.result);
+      if (!name || name.length > 72 || used.has(name) || counts.get(method.js) !== 1 || !validArgs(args) || !result) {
+        note(method.origin.line,candidate.name + "." + method.js,"unsupported class method signature");
+        continue;
+      }
+      used.add(name);
+      methods.push({...method,name,args,result:result.kind === "promise" ? result.item : result});
+      if (methods.length >= 64) break;
+    }
+    if (!methods.length) continue;
+    occupied.add(name);
+    occupied.add(name + "Pending");
+    occupied.add(name + "Handle");
+    classes.push({name,slot,construct,methods,origin:candidate.origin});
+  }
+  for (const [importedName,exported] of exportedAssignments) {
+    const cls = linkedClasses.get(importedName);
+    const name = declarationName(exported === "default" ? cls?.name : exported);
+    if (!cls || !name || name.length > 72 || occupied.has(name) || occupied.has(name+"Pending") ||
+        occupied.has(name+"Handle") || records.has(name) || classes.length >= 32) continue;
+    classes.push({...cls,name,slot:exported});
+    occupied.add(name);
+    occupied.add(name+"Pending");
+    occupied.add(name+"Handle");
+  }
   const registered = new Map();
   const collectRecords = t => {
     if (t.kind === "record" && !registered.has(t.name)) {
@@ -347,13 +494,21 @@ export function declarations(text, {path = "index.d.ts"} = {}) {
     } else if (t.item) collectRecords(t.item);
   };
   items.forEach(item => { item.args.forEach(a => collectRecords(a.type)); collectRecords(item.result); });
-  // Expose eligible record declarations even if not yet named in a bound function.
-  for (const [name, record] of records) {
-    if (!record.public && !exportedAssignments.has(name)) continue;
-    const t = mapped({kind: "named", name});
-    if (t) collectRecords(t);
+  for (const cls of classes) {
+    cls.construct.forEach(arg => collectRecords(arg.type));
+    cls.methods.forEach(method => {method.args.forEach(arg => collectRecords(arg.type)); collectRecords(method.result);});
   }
-  return {items, records: [...registered.values()], notes: [...new Set(notes)].sort(), reexports};
+  // Expose published types and re-export aliases and retain their real record locations.
+  for (const [original,exported] of exportedAssignments) publicTypes.set(exported,original);
+  const types = new Map();
+  for (const [exported,original] of publicTypes) {
+    const value = mapped({kind:"named",name:original});
+    if (value) {
+      collectRecords(value);
+      types.set(exported,value);
+    }
+  }
+  return {items, records:[...registered.values()], notes:[...new Set(notes)].sort(), reexports, types, classes};
 }
 
 function containsVoid(t) {
@@ -375,6 +530,79 @@ function ctLiteral(text) {
   return JSON.stringify(text.replaceAll("{", "{{").replaceAll("}", "}}"));
 }
 
+function browserClass(out, alias, cls) {
+  const name = cls.name;
+  const pending = name + "Pending";
+  const handle = name + "Handle";
+  const prefix = "npm." + alias + "." + name;
+  const params = args => args.map(a => declarationName(a.name) + ": " + ctType(a.type) + (a.optional ? " = Option.None" : "")).join(", ");
+  function jsonArgs(args) {
+    out.push('        let mut args = "[".to_string()');
+    for (const [i,a] of args.entries()) {
+      if (i) out.push('        args.push_str(",")');
+      out.push("        args.push_str(json.to_string(&" + declarationName(a.name) + ")?.as_str())");
+    }
+    out.push('        args.push_str("]")');
+  }
+  for (const description of cls.origin.docs.split("\n").filter(Boolean)) out.push("/// " + description.replaceAll("`", "'"));
+  out.push("/// Owned, instance-local JavaScript object. Dispose drops its private capability.",
+    "struct " + name + " {", "    priv token: [u8; 20],", "    priv valid: bool,", "}", "",
+    "/// Detached instance capability for bridging separate Wasm entries without global destructors.",
+    "/// Attach or dispose explicitly; an abandoned handle lives until the Wasm instance closes.",
+    "struct " + handle + " {", "    priv token: [u8; 20],", "}", "",
+    handle + " {",
+    "    fn attach(self): " + name + " { " + name + " { token: self.token, valid: true } }",
+    "    fn dispose(self): Result<()> { let mut object = self.attach(); object.dispose() }",
+    "}", "",
+    "struct " + pending + " {", "    priv pending: Pending,", "}", "",
+    pending + " {", "    fn ticket_id(&self): i32 { self.pending.id() }",
+    "    fn detach(&mut self): Ticket { self.pending.detach() }",
+    "    fn poll(&mut self): Result<Option<" + name + ">> {",
+    "        " + name + ".decode(self.pending.poll_bytes()?)",
+    "    }", "}", "",
+    "fn poll_" + name + "_ticket(ticket: Ticket): Result<Option<" + name + ">> {",
+    "    " + name + ".decode(ticket.poll_bytes()?)", "}", "",
+    name + " {",
+    "    fn new(" + params(cls.construct) + "): Result<" + pending + "> {");
+  jsonArgs(cls.construct);
+  out.push("        let pending = request_text(" + ctLiteral(prefix + ".new") + ", args.as_str())?",
+    "        Result.Ok(" + pending + " { pending })", "    }", "",
+    "    priv fn decode(result: Option<List<u8>>): Result<Option<" + name + ">> {",
+    "        if let Option.Some(bytes) = result {",
+    "            if bytes.len() != 20 { return Result.Err(JsError.InvalidObject) }",
+    "            let mut token: [u8; 20] = [0; 20]",
+    "            for index in 0..20 { token[index as usize] = bytes[index as usize] }",
+    "            return Result.Ok(Option.Some(" + name + " { token, valid: true }))",
+    "        }",
+    "        Result.Ok(Option.None)", "    }", "");
+  for (const m of cls.methods) {
+    for (const description of m.docs.split("\n").filter(Boolean)) out.push("    /// " + description.replaceAll("`", "'"));
+    out.push("    /// npm declaration: " + m.origin.file + ":" + m.origin.line + ".",
+      "    fn " + m.name + "(&self" + (m.args.length ? ", " + params(m.args) : "") + "): Result<NpmPending<" + ctType(m.result) + ">> {",
+      "        if !self.valid { return Result.Err(JsError.InvalidObject) }");
+    jsonArgs(m.args);
+    out.push("        let mut data = List<u8>.with_capacity(args.len() + 20)",
+      "        for byte in self.token[0..20].iter() { data.push(byte) }",
+      "        for byte in args.as_str().as_bytes().iter() { data.push(byte) }",
+      "        let pending = request_bytes(" + ctLiteral(prefix + ".call." + m.name) + ", data.as_slice())?",
+      "        Result.Ok(NpmPending { pending })", "    }", "");
+  }
+  out.push("    /// Transfer the live capability into storage which has no destructor.",
+    "    fn detach(&mut self): Result<" + handle + "> {",
+    "        if !self.valid { return Result.Err(JsError.InvalidObject) }",
+    "        self.valid = false",
+    "        Result.Ok(" + handle + " { token: self.token })", "    }", "",
+    "    /// Release the opaque handle. In-flight JS work may already have side effects.",
+    "    fn dispose(&mut self): Result<()> {",
+    "        if !self.valid { return Result.Ok(()) }",
+    "        let mut pending = request_bytes(" + ctLiteral(prefix + ".release") + ", self.token[0..20])?",
+    "        if pending.poll_bytes()?.is_none() { return Result.Err(JsError.Protocol) }",
+    "        self.valid = false",
+    "        Result.Ok(())", "    }", "}", "",
+    name + " : Drop {",
+    "    fn drop(&mut self) { if self.valid { let _ = self.dispose() } }", "}", "");
+}
+
 export function carrotBindings(bindings, {alias, browser, adapter, node, entryPath, expressFacade = false}) {
   const out = ["//! Generated from locked npm declarations. Do not edit."];
   for (const note of bindings.notes) out.push("// " + note.replace(/[\r\n]/g, " "));
@@ -392,10 +620,13 @@ export function carrotBindings(bindings, {alias, browser, adapter, node, entryPa
     "fn application_with(executable: str): Result<Application, ExpressError> { Application.new(executable, npm_entry_path()) }",
     ""
   );
-  if (!bindings.records.length && !bindings.items.length) return out.join("\n") + "\n";
-  if (bindings.items.length) {
-    if (browser) out.push("use browser.{Pending, Ticket, request_text}", "use json");
-    else out.push("use javascript.{Arguments, Module}");
+  const classes = browser ? bindings.classes ?? [] : [];
+  if (!bindings.records.length && !bindings.items.length && !bindings.types?.size && !classes.length) return out.join("\n") + "\n";
+  if (bindings.items.length || classes.length) {
+    if (browser) {
+      out.push("use browser.{Pending, Ticket, request_text}", "use json");
+      if (classes.length) out.push("use browser.{JsError, request_bytes}");
+    } else out.push("use javascript.{Arguments, Module}");
   }
   out.push("");
   for (const r of bindings.records) {
@@ -407,7 +638,16 @@ export function carrotBindings(bindings, {alias, browser, adapter, node, entryPa
     }
     out.push("}", "");
   }
-  if (browser && bindings.items.length) {
+  const declared = new Set(bindings.records.map(r => declarationName(r.name)));
+  for (const [published,type] of bindings.types ?? []) {
+    const name = declarationName(published);
+    if (!name || published === "default" || declared.has(name) ||
+        bindings.items.some(item => item.name === name) || ["NpmPending","npm_entry_path"].includes(name)) continue;
+    if (type.kind === "void" || type.kind === "promise") continue;
+    const label = ctType(type);
+    if (label !== name) out.push("type " + name + " = " + label, "");
+  }
+  if (browser && (bindings.items.length || classes.length)) {
     out.push(
       "struct NpmPending<T: Deserialize> {",
       "    priv pending: Pending,",
@@ -465,5 +705,6 @@ export function carrotBindings(bindings, {alias, browser, adapter, node, entryPa
     }
     out.push("}", "");
   }
+  for (const cls of classes) browserClass(out,alias,cls);
   return out.join("\n");
 }

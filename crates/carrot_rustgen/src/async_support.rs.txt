@@ -12,6 +12,7 @@ impl ::std::task::Wake for __CarrotRustWake {
 }
 
 pub struct __CarrotRustFuture<T> {
+    runtime: __CarrotRustRuntime,
     wake: ::std::sync::Arc<__CarrotRustWake>,
     future: ::core::option::Option<
         ::core::pin::Pin<::std::boxed::Box<dyn ::core::future::Future<Output = T> + Send + 'static>>
@@ -20,8 +21,10 @@ pub struct __CarrotRustFuture<T> {
 
 fn __carrot_rust_future_new<T>(
     future: impl ::core::future::Future<Output = T> + Send + 'static,
+    runtime: __CarrotRustRuntime,
 ) -> *mut __CarrotRustFuture<T> {
     ::std::boxed::Box::into_raw(::std::boxed::Box::new(__CarrotRustFuture {
+        runtime,
         wake: ::std::sync::Arc::new(__CarrotRustWake(::std::sync::atomic::AtomicBool::new(true))),
         future: Some(::std::boxed::Box::pin(future)),
     }))
@@ -62,6 +65,7 @@ unsafe fn __carrot_rust_future_poll<T>(
     }
     let waker = ::std::task::Waker::from(state.wake.clone());
     let result = __carrot_rust_future_catch(|| {
+        let _entered = state.runtime.enter();
         let future = state.future.as_mut().expect("future is live");
         match future.as_mut().poll(&mut ::core::task::Context::from_waker(&waker)) {
             ::core::task::Poll::Pending => 0,
@@ -74,7 +78,10 @@ unsafe fn __carrot_rust_future_poll<T>(
     match result {
         Some(status) => status,
         None => {
-            let _ = __carrot_rust_future_catch(|| drop(state.future.take()));
+            let _ = __carrot_rust_future_catch(|| {
+                let _entered = state.runtime.enter();
+                drop(state.future.take());
+            });
             -1
         }
     }
@@ -85,7 +92,9 @@ unsafe fn __carrot_rust_future_free<T>(state: *mut __CarrotRustFuture<T>) -> i32
         return -2;
     }
     let result = __carrot_rust_future_catch(|| {
-        drop(unsafe { ::std::boxed::Box::from_raw(state) });
+        let mut state = unsafe { ::std::boxed::Box::from_raw(state) };
+        let _entered = state.runtime.enter();
+        drop(state.future.take());
     });
     if result.is_some() { 1 } else { -1 }
 }

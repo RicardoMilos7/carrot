@@ -39,6 +39,13 @@ cache with the application, or prepare and build it in its deployment directory.
 The generated API covers public function declarations in selected `.pyi` stubs
 or inline `py.typed` modules: booleans, signed 64-bit integers, finite floats,
 strings, bytes, lists, string-keyed maps, nullable values, unit and async functions.
+Fixed Python tuples of two to four values map to Carrot tuples. Homogeneous
+`tuple[T, ...]`, `set[T]` and `frozenset[T]` use a Carrot list with the original
+Python collection shape restored before the call. Scalar set results are sorted
+deterministically, and duplicate elements in incoming sets are refused.
+Explicitly typed module `Final[T]` constants get readers such as `get_limit()`;
+the interpreter reads the value only at application runtime, never during binding
+generation.
 Unions of distinct runtime shapes use generated enums, for example
 `PyUnionIntOrString.Int(7)` for `int | str`. Results are tagged by their exact
 Python type, not coerced or tested in declaration order. Overlapping shapes such

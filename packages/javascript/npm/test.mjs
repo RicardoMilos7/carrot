@@ -164,12 +164,16 @@ test("follow relative TypeScript reexports with exact original positions", async
   assert.equal(JSON.parse(new TextDecoder().decode(await adapted.functions["npm.reexport.follow"](Buffer.from('["Hi"]')))), "🥕Hi");
 });
 
-async function browserFixture(browser, app) {
+async function browserFixture(browser, app, classTest = false) {
   const {createServer} = await import("node:http");
   const {readFile} = await import("node:fs/promises");
   const {execFile} = await import("node:child_process");
   const {promisify} = await import("node:util");
-  const page = `<!doctype html><meta charset="utf-8"><p id="result">running</p><script type="module">
+  const page = classTest ? `<!doctype html><meta charset="utf-8"><p id="result">running</p><script type="module">
+    import {verify} from "./class-check.mjs";
+    try { document.querySelector("#result").textContent = await verify(); }
+    catch (error) { document.querySelector("#result").textContent = "FAIL " + error.stack; }
+    </script>` : `<!doctype html><meta charset="utf-8"><p id="result">running</p><script type="module">
     import {instantiate} from "./guest.mjs";
     try {
       const guest = await instantiate();
@@ -185,7 +189,7 @@ async function browserFixture(browser, app) {
       res.writeHead(200,{"Content-Type":"text/html; charset=utf-8"}).end(page);
       return;
     }
-    const asset = /^\/(?:guest\.(?:mjs|wasm)|carrot-npm-[a-f0-9]{64}\/[a-zA-Z0-9._/-]+\.m?js)$/.test(path) &&
+    const asset = /^\/(?:guest\.(?:mjs|wasm)|class-check\.mjs|carrot-npm-[a-f0-9]{64}\/[a-zA-Z0-9._/-]+\.m?js)$/.test(path) &&
       !path.split("/").includes("..");
     if (!asset) { res.writeHead(404).end(); return; }
     try {
@@ -197,7 +201,7 @@ async function browserFixture(browser, app) {
   try {
     const {stdout} = await promisify(execFile)(browser, ["--headless","--no-sandbox","--disable-dev-shm-usage",
       "--virtual-time-budget=5000","--dump-dom",`http://127.0.0.1:${server.address().port}/`],{timeout:20000});
-    assert.match(stdout, /<p id="result">PASS typed npm Wasm<\/p>/);
+    assert.match(stdout, classTest ? /<p id="result">PASS opaque npm Wasm handle ownership and isolation<\/p>/ : /<p id="result">PASS typed npm Wasm<\/p>/);
   } finally { server.close(); }
 }
 
@@ -409,4 +413,277 @@ test("real Express wire rejects abandoned offers and completes only the claimed 
   child.stdin.end();
   const exit = await Promise.race([once(child,"exit"),delay(5000,undefined,{ref:false}).then(() => { throw new Error("Express child did not exit"); })]);
   assert.equal(exit[0],0);
+});
+
+test("bind types imported from real sibling declarations and never execute type-only reexports", async t => {
+  const {request,out,registry} = await fixture(t);
+  const pkg = {name:"split-types",version:"1.0.0",type:"module",main:"index.mjs",types:"index.d.ts"};
+  const bytes = tar([
+    ["package/package.json", JSON.stringify(pkg)],
+    ["package/index.mjs", "export const total = a => a.limit * 2;"],
+    ["package/index.d.ts", `import type { Budget as Options } from "./options.mjs";
+      export type { Budget as Limits } from "./options.mjs";
+      export type { privateCall } from "./options.mjs";
+      export declare function total(input: Options): number;`],
+    ["package/options.d.mts", `/** Request budget that lives in a separate declaration. */
+      export interface Budget { limit: number; }
+      export declare function privateCall(input: string): string;`],
+  ]);
+  const blob = join(registry,pkg.name+".tgz");
+  await writeFile(blob,bytes);
+  await writeFile(join(registry,pkg.name),JSON.stringify({name:pkg.name,versions:{[pkg.version]:{
+    ...pkg,dist:{tarball:pathToFileURL(blob).href,integrity:"sha512-"+createHash("sha512").update(bytes).digest("base64")},
+  }}}));
+  const result = await prepare({...request,alias:"split_types",package:pkg.name},out);
+  assert.match(result.source,/struct Budget/);
+  assert.match(result.source,/type Limits = Budget/);
+  assert.match(result.source,/fn total\(input: Budget\): Result<f64>/);
+  assert.doesNotMatch(result.source,/fn privateCall/);
+  const {file,line} = result.origins.find(o => o.item === "Budget.limit");
+  assert.equal(basename(file),"options.d.mts");
+  assert.equal(line,2);
+  assert.equal(result.origins.find(o => o.item === "Limits").file,file);
+  const adapter = await import(pathToFileURL(join(result.runtime,"..","adapter.mjs")).href);
+  assert.equal(await adapter.total({limit:21}),42);
+});
+
+test("browser class operations retain only scoped live handles, revoke on drop and reject stale use", async () => {
+  const {registryFunctions} = await import("./adapter.mjs");
+  const typed = declarations(`
+    /** A JS instance with state. */
+    export declare class Counter {
+      constructor(start: number);
+      /** Add to this instance. */
+      add(delta: number): Promise<number>;
+      current(): number;
+    }
+  `);
+  class Counter {
+    constructor(start) { this.count = start; }
+    async add(delta) { this.count += delta; return this.count; }
+    current() { return this.count; }
+  }
+  assert.equal(typed.classes.length,1);
+  assert.match(typed.classes[0].methods[0].docs,/Add to this instance/);
+  const registry = registryFunctions("fixture",{}, {Counter}, typed.classes);
+  assert.equal(typeof registry["npm.fixture.Counter.new"],"function");
+  function instance() {
+    const table = new Map();
+    const cleanups = [];
+    let last = 0;
+    return {
+      objects:{
+        retain(o) { table.set(++last,o); return last; },
+        get(id) { if (!table.has(id)) throw new RangeError("unknown handle"); return table.get(id); },
+        release(id) { table.delete(id); },
+      },
+      context:{onDiscard(fn) {cleanups.push(fn);}},
+      drop() { for (const fn of cleanups.splice(0)) fn(); },
+      table,
+    };
+  }
+  const a=instance(), b=instance();
+  const construct = registry["npm.fixture.Counter.new"];
+  const release = registry["npm.fixture.Counter.release"];
+  const method = registry["npm.fixture.Counter.call.add"];
+  const grantA = construct(Buffer.from("[2]"),a.objects,a.context);
+  const grantB = construct(Buffer.from("[100]"),b.objects,b.context);
+  const args = (grant,delta) => Buffer.concat([grant,Buffer.from(JSON.stringify([delta]))]);
+  assert.equal(JSON.parse(new TextDecoder().decode(await method(args(grantA,5),a.objects))),7);
+  assert.equal(JSON.parse(new TextDecoder().decode(await method(args(grantB,1),b.objects))),101);
+  await assert.rejects(() => method(args(grantA,99),b.objects),/not from this Wasm instance/);
+  release(grantA,a.objects);
+  await assert.rejects(() => method(args(grantA,1),a.objects),/unknown handle/);
+  b.drop();
+  assert.equal(b.table.size,0);
+  await assert.rejects(() => method(args(grantB,1),b.objects),/unknown handle/);
+});
+
+test("real Carrot browser classes: async methods, instance isolation, cancel and dispose",
+  {skip:!compiler || process.env.CARROT_FOREIGN_TEST_NATIVE_ONLY === "1"}, async t => {
+  const {root, request, registry} = await fixture(t);
+  const pkg = {name:"counter-class",version:"1.0.0",type:"module",main:"index.mjs",types:"index.d.ts"};
+  const blob = join(registry,pkg.name+".tgz");
+  const bytes = tar([
+    ["package/package.json", JSON.stringify(pkg)],
+    ["package/index.mjs", "export class Counter { constructor(start){this.count=start}; async add(delta){this.count+=delta;return this.count}; value(){return this.count;} }"],
+    ["package/index.d.ts", "export declare class Counter { constructor(start: number); add(delta: number): Promise<number>; value(): number; }"],
+  ]);
+  await writeFile(blob,bytes);
+  await writeFile(join(registry,pkg.name),JSON.stringify({name:pkg.name,versions:{[pkg.version]:{
+    ...pkg,dist:{tarball:pathToFileURL(blob).href,integrity:"sha512-"+createHash("sha512").update(bytes).digest("base64")},
+  }}}));
+  const app = join(root,"classes");
+  const {execFileSync} = await import("node:child_process");
+  const run = args => execFileSync(compiler,args,{cwd:app,encoding:"utf8",timeout:180000,stdio:["ignore","pipe","pipe"]});
+  await mkdir(join(app,"src"),{recursive:true});
+  await writeFile(join(app,"carrot.toml"), `[package]\nname="npc_fixture"\nversion="1.0.0"\nedition="2027"\n[foreign.npm]\ncounter = { package = "counter-class", version = "1.0.0", registry = ${JSON.stringify(request.options.registry)} }\n`);
+  await writeFile(join(app,"src/main.ct"), `use counter
+use browser
+priv static mut WAITING: Option<browser.Ticket> = Option.None
+priv static mut COUNT: Option<counter.CounterHandle> = Option.None
+fn main() {}
+js fn construct(initial: f64): i32 {
+    let mut pending = counter.Counter.new(initial).unwrap()
+    let ticket = pending.detach()
+    unsafe { WAITING = Option.Some(ticket) }
+    ticket.id()
+}
+js fn retain(): i32 {
+    let ticket = unsafe { WAITING.unwrap() }
+    let mut instance = counter.poll_Counter_ticket(ticket).unwrap().unwrap()
+    unsafe { COUNT = Option.Some(instance.detach().unwrap()) }
+    1
+}
+js fn add(delta: f64): i32 {
+    let mut instance = (unsafe { COUNT.take().unwrap() }).attach()
+    let mut pending = instance.add(delta).unwrap()
+    let ticket = pending.detach()
+    unsafe {
+        WAITING = Option.Some(ticket)
+        COUNT = Option.Some(instance.detach().unwrap())
+    }
+    ticket.id()
+}
+js fn finish(): f64 {
+    let ticket = unsafe { WAITING.unwrap() }
+    counter.poll_npm_ticket<f64>(ticket).unwrap().unwrap()
+}
+js fn dispose(): i32 {
+    let mut instance = (unsafe { COUNT.take().unwrap() }).attach()
+    instance.dispose().unwrap()
+    assert(instance.value().is_err())
+    instance.dispose().unwrap()
+    1
+}
+js fn cancel_construct() {
+    let pending = counter.Counter.new(9.0).unwrap()
+    let _ = pending
+}
+js fn foreign_token(id: i32, a: u64, b: u64): i32 {
+    let marker = id.to_le_bytes()
+    let head = a.to_le_bytes()
+    let tail = b.to_le_bytes()
+    let mut data: [u8;22] = [0;22]
+    for i in 0..4 { data[i as usize] = marker[i as usize] }
+    for i in 0..8 {
+        data[(4+i) as usize] = head[i as usize]
+        data[(12+i) as usize] = tail[i as usize]
+    }
+    data[20] = 91
+    data[21] = 93
+    let mut pending = browser.request_bytes("npm.counter.Counter.call.value",data[0..22]).unwrap()
+    let ticket = pending.detach()
+    unsafe { WAITING = Option.Some(ticket) }
+    ticket.id()
+}
+js fn foreign_rejected(): i32 {
+    let ticket = unsafe { WAITING.unwrap() }
+    if counter.poll_npm_ticket<f64>(ticket).is_err() { 1 } else { 0 }
+}
+`);
+  await writeFile(join(app,"class-check.mjs"), `import {instantiate} from "./guest.mjs";
+const eq = (a,b) => {if (a !== b) throw new Error(String(a)+" != "+String(b));};
+async function setUp(value) {
+  const guest = await instantiate();
+  eq(guest.run(),0);
+  eq(await guest.waitTask(guest.callExport("construct",value)),1);
+  eq(guest.callExport("retain"),1);
+  return guest;
+}
+export async function verify() {
+  const a=await setUp(5), b=await setUp(100);
+  eq(await a.waitTask(a.callExport("add",3)),1);
+  eq(a.callExport("finish"),8);
+  eq(await a.waitTask(a.callExport("add",0.125)),1);
+  eq(a.callExport("finish"),8.125);
+  eq(await b.waitTask(b.callExport("add",2)),1);
+  eq(b.callExport("finish"),102);
+  const x = a.objects.get(1).token;
+  const data = new DataView(x.buffer,x.byteOffset,x.byteLength);
+  eq(await b.waitTask(b.callExport("foreign_token",data.getUint32(0,true),
+    data.getBigUint64(4,true),data.getBigUint64(12,true))),-3);
+  eq(b.callExport("foreign_rejected"),1);
+  a.callExport("cancel_construct");
+  let leaked = false;
+  try { a.objects.get(2); leaked = true; } catch {}
+  eq(leaked,false);
+  eq(a.callExport("dispose"),1);
+  let live = false;
+  try { a.objects.get(1); live = true; } catch {}
+  eq(live,false);
+  eq(b.callExport("dispose"),1);
+  a.dispose();
+  b.dispose();
+  return "PASS opaque npm Wasm handle ownership and isolation";
+}
+`);
+  const target = ["--target","wasm32-browser"];
+  run(["fetch",".","--offline",...target]);
+  run(["build",".","--locked","--offline",...target,"-o",join(app,"guest.wasm")]);
+  const {verify} = await import(pathToFileURL(join(app,"class-check.mjs")).href);
+  assert.equal(await verify(),"PASS opaque npm Wasm handle ownership and isolation");
+  if (process.env.CARROT_FOREIGN_TEST_CHROMIUM) await browserFixture(process.env.CARROT_FOREIGN_TEST_CHROMIUM,app,true);
+});
+
+test("browser class scan accepts newline-delimited public methods but refuses a private constructor", () => {
+  const parsed = declarations(`
+    export declare class Widget {
+      constructor(start: number)
+      getValue(): number
+      setValue(next: number): void
+      private resetState(): void
+    }
+    export declare class Hidden {
+      private constructor(value: number)
+      value(): number
+    }
+  `);
+  assert.deepEqual(parsed.classes.map(c => [c.name,c.methods.map(m => m.name)]),[["Widget",["getValue","setValue"]]]);
+  assert.match(parsed.notes.join("\n"),/Hidden: browser class constructor requires an explicit adapter/);
+});
+
+test("Mac-style symlinked staging path still executes the argv npm resolver", async t => {
+  const {root, request, out} = await fixture(t);
+  const {readFile,symlink} = await import("node:fs/promises");
+  const {execFileSync} = await import("node:child_process");
+  const {fileURLToPath} = await import("node:url");
+  const real = fileURLToPath(new URL(".",import.meta.url));
+  const link = join(root,"stage-link");
+  await symlink(real,link,process.platform === "win32" ? "junction" : "dir");
+  const input = join(root,"request.json"), output = join(root,"response.json");
+  await writeFile(input,JSON.stringify({...request,build:false,output:out}));
+  execFileSync(process.execPath,["--",join(link,"prepare.mjs"),input,output],{timeout:10000});
+  const result = JSON.parse(await readFile(output,"utf8"));
+  assert.equal(result.artifacts.length,2);
+  assert.match(result.source,/fn normalize/);
+});
+
+test("bind a browser default class imported through conditional ESM declarations", async t => {
+  const {request,out,registry} = await fixture(t);
+  const pkg = {name:"default-class",version:"1.0.0",type:"module",types:"umd/index.d.ts",
+    exports:{".":{import:{types:"./index.d.ts",default:"./index.mjs"}}}};
+  const bytes = tar([
+    ["package/package.json", JSON.stringify(pkg)],
+    ["package/index.mjs", "export default class Gauge { constructor(start){this.value=start} read(){return this.value} }"],
+    ["package/index.d.ts", 'import {Gauge} from "./types.js"; export default Gauge;'],
+    ["package/types.d.ts", "export declare class Gauge { constructor(start:number); read():number; }"],
+    ["package/umd/index.d.ts", "declare const unselected: boolean; export = unselected;"],
+  ]);
+  const blob = join(registry,pkg.name+".tgz");
+  await writeFile(blob,bytes);
+  await writeFile(join(registry,pkg.name),JSON.stringify({name:pkg.name,versions:{[pkg.version]:{
+    ...pkg,dist:{tarball:pathToFileURL(blob).href,integrity:"sha512-"+createHash("sha512").update(bytes).digest("base64")},
+  }}}));
+  const result = await prepare({...request,alias:"gauge",package:pkg.name,target:"wasm32-browser"},out);
+  assert.match(result.source,/struct Gauge/);
+  assert.equal(basename(result.origins.find(o => o.item === "Gauge.read").file),"types.d.ts");
+  const {functions} = await import(pathToFileURL(result.browser).href);
+  let live;
+  const objects={retain(value){live=value;return 1;},get(){return live;},release(){live=undefined;}};
+  const token=functions["npm.gauge.Gauge.new"](Buffer.from("[42]"),objects,{onDiscard(){}});
+  const resultBytes=await functions["npm.gauge.Gauge.call.read"](Buffer.concat([token,Buffer.from("[]")]),objects);
+  assert.equal(JSON.parse(new TextDecoder().decode(resultBytes)),42);
+  functions["npm.gauge.Gauge.release"](token,objects);
+  assert.equal(live,undefined);
 });

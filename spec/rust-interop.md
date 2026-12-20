@@ -311,7 +311,19 @@ at compile time. The caller owns an opaque future handle:
   null.
 
 Serialize operations on each handle and do not access it after `_free`. The
-bridge does not create a runtime, spawn a thread, or wait on a reactor. A Rust
-function requiring Tokio or another runtime still needs that runtime in a
-typed Rust facade. Rust panics built with `panic = "abort"` cannot be caught.
-All generated FFI calls remain `unsafe` in Carrot.
+bridge does not create a runtime, spawn a thread, or wait on a reactor. The
+default `async-runtime = "caller"` works with futures that can be manually
+polled without an executor-specific context. Rust panics built with
+`panic = "abort"` cannot be caught. All generated FFI calls remain `unsafe`
+in Carrot.
+
+Set `async-runtime = "tokio"` to capture a compatible, active Tokio runtime
+at `_start` and re-enter its context around each poll and destructor. The
+dependency graph must already pin exactly one Tokio version with its
+`rt` feature enabled. The shim uses only that verified version and does not
+activate optional Tokio transports or resolve a separate runtime. Call
+`_start` from inside the matching application-owned Rust runtime, usually
+inside a typed facade. It returns null without one. Keep the owner running
+and drive its timers and I/O until all handles are released; a captured
+Tokio handle does not keep its runtime alive and these bindings never wait
+for it.

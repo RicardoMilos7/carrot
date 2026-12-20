@@ -332,11 +332,13 @@ export function f64Function(handler) {
  */
 export async function instantiate(source = DEFAULT_SOURCE, options = {}) {
     const registry = callbacks(options.functions);
+    const npmNames = new Set();
     if (typeof CARROT_NPM_FUNCTIONS !== "undefined") {
         for (const host of CARROT_NPM_FUNCTIONS) {
             for (const [name, fn] of callbacks(host)) {
                 if (registry.has(name)) throw new TypeError(`Reserved npm host function: ${name}`);
                 registry.set(name, fn);
+                npmNames.add(name);
             }
         }
     }
@@ -435,7 +437,8 @@ export async function instantiate(source = DEFAULT_SOURCE, options = {}) {
         entry.completion = new Promise(resolve => { entry.wake = resolve; });
         tasks.set(id, entry);
         try {
-            const value = gpuCall ? fn(request.slice(), objects, discardContext(entry)) : fn(request.slice(), objects);
+            const context = gpuCall || npmNames.has(hostName) ? discardContext(entry) : undefined;
+            const value = fn(request.slice(), objects, context);
             if (value != null && typeof value.then === "function") {
                 Promise.resolve(value).then(
                     reply => { try { settle(id, entry, reply); } catch { settle(id, entry, null, true); } },

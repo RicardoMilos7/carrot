@@ -83,17 +83,97 @@ export function checkedOperations(module, items, commonJs = false) {
   return ops;
 }
 
-export function registryFunctions(alias, ops) {
+function decodeArgs(bytes) {
+  const values = JSON.parse(decoder.decode(bytes));
+  if (!Array.isArray(values)) throw new TypeError("npm request is not an argument array");
+  return values;
+}
+
+function encodeResult(value) {
+  const result = encoder.encode(JSON.stringify(value));
+  if (result.length > max) throw new RangeError("npm result exceeds 1 MiB");
+  return result;
+}
+
+function checkedArgs(args, parameters) {
+  if (args.length !== parameters.length) throw new TypeError("npm argument count mismatch");
+  const budget = {left:max};
+  return parameters.map((arg,i) => arg.optional && args[i] === null ? undefined : convert(args[i],arg.type,true,budget));
+}
+
+const TOKEN_BYTES = 20;
+function checkedToken(bytes, objects, brand) {
+  if (!(bytes instanceof Uint8Array) || bytes.length < TOKEN_BYTES || bytes.length > max) throw new TypeError("invalid npm object token");
+  const id = new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength).getUint32(0,true);
+  const object = objects.get(id);
+  if (!object || object.brand !== brand || !object.alive) throw new TypeError("released or wrong npm object");
+  let mismatch = 0;
+  for (let i=4; i<TOKEN_BYTES; i++) mismatch |= bytes[i] ^ object.token[i];
+  if (mismatch) throw new TypeError("npm object token is not from this Wasm instance");
+  return [id,object];
+}
+
+function registerClasses(out, alias, module, classes) {
+  for (const cls of classes) {
+    // All mutable objects live in the instantiation's private table. This
+    // declaration-only descriptor and brand are shared, never an instance.
+    const brand = Symbol(cls.name);
+    const prefix = "npm." + alias + "." + cls.name;
+    out[prefix+".new"] = (input,objects,context) => {
+      if (!(input instanceof Uint8Array) || input.length > max) throw new RangeError("npm request exceeds 1 MiB");
+      if (typeof context?.onDiscard !== "function" || typeof globalThis.crypto?.getRandomValues !== "function") {
+        throw new TypeError("npm object construction requires a scoped browser object table");
+      }
+      const ctor = module[cls.slot];
+      if (!Object.hasOwn(module,cls.slot) || typeof ctor !== "function") throw new TypeError("missing npm class constructor");
+      const args = checkedArgs(decodeArgs(input),cls.construct);
+      const token = new Uint8Array(TOKEN_BYTES);
+      globalThis.crypto.getRandomValues(token.subarray(4));
+      const object = {brand,token,alive:true,busy:false,value:undefined};
+      const id = objects.retain(object);
+      try { object.value = Reflect.construct(ctor,args); }
+      catch (error) {
+        objects.release(id);
+        throw error;
+      }
+      new DataView(token.buffer).setUint32(0,id,true);
+      // The result may be dropped before the guest reads the private token.
+      context.onDiscard(() => { object.alive = false; objects.release(id); });
+      return token;
+    };
+    out[prefix+".release"] = (input,objects) => {
+      if (input.length !== TOKEN_BYTES) throw new TypeError("invalid npm release token");
+      const [id,object] = checkedToken(input,objects,brand);
+      object.alive = false;
+      objects.release(id);
+      return new Uint8Array(0);
+    };
+    for (const method of cls.methods) {
+      out[prefix+".call."+method.name] = async (input,objects) => {
+        const [,object] = checkedToken(input,objects,brand);
+        if (object.busy) throw new TypeError("npm object already has an active method");
+        const fn = object.value[method.js];
+        if (typeof fn !== "function") throw new TypeError("missing npm class method");
+        const args = checkedArgs(decodeArgs(input.subarray(TOKEN_BYTES)),method.args);
+        object.busy = true;
+        try {
+          const value = await Reflect.apply(fn,object.value,args);
+          if (!object.alive) throw new TypeError("npm object was released during the method");
+          return encodeResult(convert(value,method.result,false,{left:max}));
+        } finally { object.busy = false; }
+      };
+    }
+  }
+}
+
+export function registryFunctions(alias, ops, module, classes = []) {
   const out = Object.create(null);
   for (const [name, op] of Object.entries(ops)) {
-    out[`npm.${alias}.${name}`] = async input => {
+    out["npm." + alias + "." + name] = async input => {
       if (!(input instanceof Uint8Array) || input.length > max) throw new RangeError("npm request exceeds 1 MiB");
-      const args = JSON.parse(decoder.decode(input));
-      if (!Array.isArray(args)) throw new TypeError("npm request is not an argument array");
-      const result = encoder.encode(JSON.stringify(await op(...args)));
-      if (result.length > max) throw new RangeError("npm result exceeds 1 MiB");
-      return result;
+      return encodeResult(await op(...decodeArgs(input)));
     };
   }
+  registerClasses(out,alias,module,classes);
   return out;
 }

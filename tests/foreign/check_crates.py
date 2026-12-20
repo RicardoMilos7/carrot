@@ -12,6 +12,9 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+from urllib.parse import unquote
+
+from lsp_probe import verify_callable
 
 
 def package(index, download, name, version, files, *, dependencies=(), features=None,
@@ -76,10 +79,13 @@ def metadata(root):
                       '[features]\nfast=["dep:backend","backend/simd"]\n',
         "src/lib.rs": '/// The example answer, provided by the optional engine.\n'
                       'pub fn answer() -> i32 { backend::value() }\n'
+                      '/// Return the value with its concrete Rust type.\n'
                       'pub fn identity<T>(value: T) -> T { value }\n'
                       'pub struct Owned<T> { value: T }\n'
-                      'impl<T: Copy> Owned<T> { pub fn new(value: T) -> Self { Self { value } } '
+                      'impl<T: Copy> Owned<T> { pub fn new(value: T) -> Self { Self { value } }\n'
+                      '/// Read without consuming the owned handle.\n'
                       'pub fn read(&self) -> T { self.value } }\n'
+                      '/// Wake once before returning the requested value.\n'
                       'pub async fn delayed(value: i32) -> i32 { let mut wake = false; '
                       'std::future::poll_fn(|cx| if wake { std::task::Poll::Ready(value) } '
                       'else { wake = true; cx.waker().wake_by_ref(); std::task::Poll::Pending }).await }\n',
@@ -151,7 +157,8 @@ def verify_lsp(carrot, project, upstream, env):
     assert any(item["label"] == "example_math_answer" for item in responses[2]["items"]), responses[2]
     hover = responses[3]["contents"]["value"]
     assert "example_math_answer()" in hover and "i32" in hover and "The example answer" in hover, hover
-    match = next((loc for loc in responses[4] if loc["uri"] == upstream.as_uri()), None)
+    want_uri = os.path.normcase(unquote(upstream.as_uri()))
+    match = next((loc for loc in responses[4] if os.path.normcase(unquote(loc["uri"])) == want_uri), None)
     assert match is not None and match["range"]["start"] == {"line": 1, "character": 0}, responses[4]
 
 
@@ -190,6 +197,40 @@ fn main() {
     run(carrot, app, "fetch", ".", "--offline", env=env)
     run(carrot, app, "build", ".", "--offline", "--locked", "-o", str(exe), env=env)
     assert subprocess.check_output([exe], cwd=app, text=True, timeout=10).strip() == "0 1 1 -2 1 42"
+
+    text = """use arithmetic
+fn main() {
+    let a = unsafe { arithmetic.example_math_copy_i32(17) }
+    let h = unsafe { arithmetic.example_math_boxed_int_new(25) }
+    let b = unsafe { arithmetic.example_math_boxed_int_read(h) }
+    let future = unsafe { arithmetic.example_math_later_start(a + b) }
+    unsafe { arithmetic.example_math_later_free(future) }
+    unsafe { arithmetic.example_math_boxed_int_free(h) }
+}
+"""
+    airgap = index.rename(root / "disconnected-sparse-index")
+    try:
+        for name, types, docs in [
+            ("example_math_copy_i32", ("i32",), "Return the value with its concrete Rust type."),
+            ("example_math_boxed_int_read", ("BoxedInt", "i32"), "Read without consuming the owned handle."),
+            ("example_math_later_start", ("i32", "example_math_later_future"),
+             "Wake once before returning the requested value."),
+        ]:
+            verify_callable(carrot, app, env, alias="arithmetic", call=f"arithmetic.{name}(",
+                            name=name, types=types, docs=docs, upstream=(name, "src/lib.rs"), source_text=text)
+    finally:
+        airgap.rename(index)
+
+    no_runtime = project(root / "unbound-tokio", index, toolchain)
+    manifest = no_runtime / "carrot.toml"
+    content = manifest.read_text(encoding="utf-8").replace(
+        "default-features = false }",
+        'default-features = false, async-runtime = "tokio", async = ["later = delayed"] }',
+    )
+    manifest.write_text(content, encoding="utf-8")
+    run(carrot, no_runtime, "fetch", ".", "--offline", ok=False, env=env,
+        diagnostic="Tokio version in the pinned Rust crate graph")
+    assert not (no_runtime / "carrot.foreign.lock").exists()
 
 
 def smoke(carrot, root, toolchain):

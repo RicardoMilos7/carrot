@@ -146,7 +146,7 @@ impl Scope {
             let expression = if member.field {
                 format!("{receiver}.{}", member.name)
             } else {
-                format!("{receiver}.{}({args})", member.name)
+                super::java_invocation(&receiver, &member.name, &args, member.continuation.as_deref())
             };
             if matches!(member.result, Ty::Unit) {
                 methods.push_str("        if let Option.Some(success) = reply.success { if success.value { return Result.Ok(()) } }\n");

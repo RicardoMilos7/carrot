@@ -53,9 +53,20 @@ keys, unresolved generic parameters, and unbounded wildcards are not inferred.
 `byte` maps to `i8`. Kotlin top-level methods omit the generated facade class
 prefix. Select both the API class and referenced enum/record classes in
 `classes` when you limit generation. Unbound declarations appear as stable
-notes. Non-record Kotlin data classes as structured wire values, Java beans,
-arbitrary collection types, suspend functions, and ambiguous overloads are
-not covered by the value bridge. For opaque, session-owned objects, opt in
+notes. With pinned Kotlin metadata, ordinary public Kotlin data classes
+become by-value Carrot records when their primary constructor parameters have
+matching public getters for supported types. List Java beans under
+`beans = ["com.example.User"]` to opt into their by-value shape; a bean needs
+a public no-argument constructor, no inherited state, and matching public
+getters and setters for each exposed property. Read-only or mismatched bean
+shapes are refused. Both forms copy values through the bridge rather than
+retaining object identity. Arbitrary collection interfaces, extension
+receivers, and ambiguous overloads remain unsupported. With pinned Kotlin
+metadata, concrete suspend functions are callable as deadline-bound `Result<T>` operations;
+the bridge supports immediate and resumed results, null values, `Unit`,
+and remote failures. The library's Kotlin standard library must be on the
+verified runtime classpath. Unsupported callbacks and flow values are not
+translated into synchronous values. For opaque, session-owned objects, opt in
 to explicit classes with `objects = ["com.example.Counter"]`; they must
 also be selected by `classes` when you limit generation. A public concrete
 class with a supported constructor gets a generated handle, typed member

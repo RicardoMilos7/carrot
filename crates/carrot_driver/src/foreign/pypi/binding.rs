@@ -1,4 +1,5 @@
 //! Deliberately static PEP 561 projections for JSON-safe Python functions.
+mod constants;
 mod handles;
 mod records;
 mod unions;
@@ -27,14 +28,19 @@ enum Ty {
     Option(Box<Ty>),
     Named(String),
     Union(Vec<Ty>),
+    Tuple(Vec<Ty>),
+    TupleOf(Box<Ty>),
+    Set(Box<Ty>, bool),
 }
 
 impl Ty {
     fn has_only_known_records(&self, known: &BTreeMap<String, records::Record>) -> bool {
         match self {
             Self::Named(name) => known.contains_key(name),
-            Self::Union(items) => items.iter().all(|t| t.has_only_known_records(known)),
-            Self::Option(v) | Self::List(v) | Self::Map(v) => v.has_only_known_records(known),
+            Self::Union(items) | Self::Tuple(items) => items.iter().all(|t| t.has_only_known_records(known)),
+            Self::Option(v) | Self::List(v) | Self::Map(v) | Self::TupleOf(v) | Self::Set(v, _) => {
+                v.has_only_known_records(known)
+            }
             _ => true,
         }
     }
@@ -47,7 +53,8 @@ impl Ty {
             Self::Text => "String".into(),
             Self::Bytes => "List<u8>".into(),
             Self::None => "()".into(),
-            Self::List(t) => format!("List<{}>", t.ct()),
+            Self::List(t) | Self::TupleOf(t) | Self::Set(t, _) => format!("List<{}>", t.ct()),
+            Self::Tuple(items) => format!("({})", items.iter().map(Self::ct).collect::<Vec<_>>().join(", ")),
             Self::Map(t) => format!("Map<String, {}>", t.ct()),
             Self::Option(t) => format!("Option<{}>", t.ct()),
             Self::Named(name) => name.clone(),
@@ -64,6 +71,9 @@ impl Ty {
             Self::Bytes => "('bytes',)".into(),
             Self::None => "('none',)".into(),
             Self::List(t) => format!("('list', {})", t.py()),
+            Self::TupleOf(t) => format!("('tuple_of', {})", t.py()),
+            Self::Tuple(items) => format!("('tuple', ({}))", items.iter().map(Self::py).collect::<Vec<_>>().join(", ")),
+            Self::Set(t, frozen) => format!("('{}', {})", if *frozen { "frozenset" } else { "set" }, t.py()),
             Self::Map(t) => format!("('map', {})", t.py()),
             Self::Option(t) => format!("('optional', {})", t.py()),
             Self::Named(name) => format!("('record', {})", literal(name)),
@@ -107,6 +117,7 @@ struct Parameter {
 struct Function {
     name: String,
     python_name: String,
+    constant: bool,
     output: Ty,
     args: Vec<Parameter>,
     docs: Vec<String>,
@@ -162,6 +173,27 @@ fn parse_type(mut src: &str, depth: u8, known: &BTreeSet<String>) -> Result<Ty, 
         }
         ("Union", args) if !args.is_empty() => {
             unions::joined(args.iter().map(|item| parse_type(item, depth + 1, known)).collect::<Result<_, _>>()?)
+        }
+        ("tuple" | "Tuple", [arg, "..."]) => {
+            let item = parse_type(arg, depth + 1, known)?;
+            if matches!(item, Ty::None) {
+                return Err("tuple of None values requires an explicit adapter".into());
+            }
+            Ok(Ty::TupleOf(Box::new(item)))
+        }
+        ("tuple" | "Tuple", items) if (2..=4).contains(&items.len()) => {
+            let items = items.iter().map(|arg| parse_type(arg, depth + 1, known)).collect::<Result<Vec<_>, _>>()?;
+            if items.iter().any(|t| matches!(t, Ty::None)) {
+                return Err("None-only tuple elements require an explicit adapter".into());
+            }
+            Ok(Ty::Tuple(items))
+        }
+        ("set" | "Set" | "frozenset" | "FrozenSet", [arg]) => {
+            let item = parse_type(arg, depth + 1, known)?;
+            if !matches!(item, Ty::Bool | Ty::Int | Ty::Float | Ty::Text | Ty::Bytes) {
+                return Err("only scalar homogeneous Python sets have a deterministic wire order".into());
+            }
+            Ok(Ty::Set(Box::new(item), matches!(name, "frozenset" | "FrozenSet")))
         }
         ("Optional", [arg]) => {
             let item = parse_type(arg, depth + 1, known)?;
@@ -301,6 +333,7 @@ fn signature(text: &str, known: &BTreeSet<String>) -> Result<Function, String> {
     Ok(Function {
         name: name.to_owned(),
         python_name: name.to_owned(),
+        constant: false,
         output,
         args,
         docs: Vec::new(),
@@ -394,6 +427,9 @@ fn overload_suffix(t: &Ty) -> String {
         Ty::Text => "string".into(),
         Ty::Bytes => "bytes".into(),
         Ty::List(t) => format!("list_{}", overload_suffix(t)),
+        Ty::TupleOf(t) => format!("tuple_of_{}", overload_suffix(t)),
+        Ty::Tuple(items) => format!("tuple_{}", items.iter().map(overload_suffix).collect::<Vec<_>>().join("_")),
+        Ty::Set(t, frozen) => format!("{}_{}", if *frozen { "frozenset" } else { "set" }, overload_suffix(t)),
         Ty::Map(t) => format!("map_{}", overload_suffix(t)),
         Ty::Option(t) => format!("optional_{}", overload_suffix(t)),
         Ty::Named(name) => name.to_ascii_lowercase(),
@@ -511,6 +547,16 @@ fn definitions(text: &str, known: &BTreeSet<String>) -> (BTreeMap<String, Option
             first.name = alias.clone();
             first.docs.push(format!("Typed overload of Python `{name}`."));
             found.insert(alias, Some(first));
+        }
+    }
+    for f in constants::parse(text, known) {
+        if found.len() >= MAX_CALLABLES {
+            break;
+        }
+        if reserved.contains(&f.name) {
+            skipped.push(format!("{}: generated getter conflicts with an existing callable", f.python_name));
+        } else {
+            found.insert(f.name.clone(), Some(f));
         }
     }
     (found, skipped)
@@ -787,7 +833,11 @@ pub(super) fn generate(
                 )
             })
             .collect::<Vec<_>>();
-        let _ = writeln!(py, "    output = get_callable({})({})", literal(&f.python_name), args.join(", "));
+        if f.constant {
+            let _ = writeln!(py, "    output = get_constant({})", literal(&f.python_name));
+        } else {
+            let _ = writeln!(py, "    output = get_callable({})({})", literal(&f.python_name), args.join(", "));
+        }
         if f.coroutine {
             py.push_str("    output = asyncio.run(output)\n");
         }
@@ -851,6 +901,30 @@ mod tests {
         assert!(!f.contains_key("format"));
         assert_eq!(f["format_by_string"].as_ref().unwrap().line, 6);
         assert!(notes.iter().any(|note| note.contains("same argument types")));
+    }
+
+    #[test]
+    fn collections_preserve_python_kinds_and_bound_serde_shapes() {
+        let known = BTreeSet::new();
+        assert_eq!(parse_type("tuple[int,str,bytes]", 0, &known).unwrap().ct(), "(i64, String, List<u8>)");
+        assert_eq!(parse_type("tuple[int,...]", 0, &known).unwrap().py(), "('tuple_of', ('int',))");
+        assert_eq!(parse_type("typing.FrozenSet[str]", 0, &known).unwrap().py(), "('frozenset', ('str',))");
+        assert!(parse_type("tuple[int,int,int,int,int]", 0, &known).is_err());
+        assert!(parse_type("list[int]|tuple[int,...]", 0, &known).is_err());
+        assert!(parse_type("set[list[int]]", 0, &known).is_err());
+        let alternatives = parse_type("set[int] | list[int]", 0, &known).unwrap();
+        assert!(alternatives.ct().starts_with("PyUnionListOrSet"));
+    }
+
+    #[test]
+    fn constants_are_explicit_and_never_shadow_a_callable() {
+        let source = "MAX_LIMIT: Final[int] = do_not_evaluate()\nNESTED: typing.Final[tuple[int,str]] = ...\nDYNAMIC: int = 0\nCLASH: Final[int] = 2\ndef get_clash() -> str: ...\n";
+        let (f, notes) = definitions(source, &BTreeSet::new());
+        assert!(f["get_max_limit"].as_ref().unwrap().constant);
+        assert_eq!(f["get_nested"].as_ref().unwrap().output.ct(), "(i64, String)");
+        assert!(!f["get_clash"].as_ref().unwrap().constant);
+        assert!(!f.contains_key("get_dynamic"));
+        assert!(notes.iter().any(|note| note.contains("conflicts")));
     }
 
     #[test]
