@@ -1,0 +1,144 @@
+use json
+
+// The same typed task state survives a refresh using a demo-scoped localStorage slot.
+use javascript.request_browser_text
+use radish.{
+    App,
+    Element,
+    Kind,
+    browser_event,
+    browser_frame,
+    browser_resize,
+    browser_stop,
+    button,
+    checkbox,
+    mount_browser,
+    text,
+    text_input,
+}
+
+struct Item : Serialize, Deserialize {
+    id: i64,
+    name: String,
+    done: bool,
+}
+
+enum Msg : Clone {
+    Toggle(i64),
+    Draft(String),
+    Add,
+}
+
+struct Todo {
+    items: List<Item>,
+    next_id: i64,
+    draft: String,
+    notice: String,
+}
+
+fn sample(): List<Item> {
+    List<Item>.from([
+        Item { id: 1, name: String.from("Test UI"), done: true },
+        Item { id: 2, name: String.from("Write guide"), done: false },
+        Item { id: 3, name: String.from("Publish browser demo"), done: false },
+    ])
+}
+
+fn restore(): Result<List<Item>> {
+    let mut request = request_browser_text("radish.demo.store.read", "")?
+    let saved = request.poll_text()?.unwrap_or(String.new())
+    if saved.is_empty() {
+        return Result.Ok(sample())
+    }
+    let items = json.from_str<List<Item>>(saved.as_str())?
+    let mut last_id: i64 = 0
+    for item in items {
+        // IDs remain ordered and unique and the UI has a finite storage bound.
+        if item.id <= last_id || item.id > 1_000_000_000 || item.name.len() > 200 || items.len() > 12 {
+            return Result.Ok(sample())
+        }
+        last_id = item.id
+    }
+    Result.Ok(items)
+}
+
+fn persist(items: &List<Item>): Result<bool> {
+    let encoded = json.to_string(items)?
+    let mut request = request_browser_text("radish.demo.store.write", encoded.as_str())?
+    Result.Ok(request.poll_text()?.is_some())
+}
+
+Todo : App<Msg> {
+    fn view(&self): Element<Msg> {
+        let mut rows = List<Element<Msg>>.new()
+        rows.push(text<Msg>("Tasks on this device"))
+        for item in self.items {
+            let key = format("task-{item.id}")
+            rows.push(checkbox(item.name.as_str(), item.done).on_press(Msg.Toggle(item.id)).key(key.as_str()))
+        }
+        rows.push(text_input<Msg>(self.draft.as_str(), "Next task").named("Next task").on_input(Msg.Draft).key("draft"))
+        rows.push(button("Add task").on_press(Msg.Add).key("add"))
+        rows.push(text<Msg>(self.notice.as_str()).key("notice").live_region())
+        Element<Msg>.group(Kind.Column, rows).padding(16.0).spacing(8.0)
+    }
+
+    fn update(&mut self, message: Msg) {
+        match message {
+            Msg.Draft(value) => {
+                self.draft = value
+                return
+            }
+            Msg.Toggle(id) => {
+                for i in 0..self.items.len() {
+                    if self.items[i].id == id {
+                        self.items[i].done = !self.items[i].done
+                    }
+                }
+            }
+            Msg.Add => {
+                let name = self.draft.as_str().trim()
+                if name.is_empty() || name.len() > 200 || self.items.len() >= 12 {
+                    self.notice = String.from("Use a short name and keep at most 12 tasks.")
+                    return
+                }
+                self.items.push(Item { id: self.next_id, name: name.to_string(), done: false })
+                self.next_id += 1
+                self.draft = String.new()
+            }
+        }
+        self.notice = match persist(&self.items) {
+            Result.Ok(true) => String.from("Saved to this browser."),
+            _ => String.from("Storage unavailable. Changes last only until reload."),
+        }
+    }
+}
+
+fn main() {}
+
+js fn radish_web_start(width: f64, height: f64, scale: f64, flags: i32): i32 {
+    let (items, notice) = match restore() {
+        Result.Ok(value) => (value, String.from("Toggle a task. Changes stay on this device.")),
+        Result.Err(_) => (sample(), String.from("Could not read saved tasks. Showing the starter list.")),
+    }
+    let next_id = match items.last() {
+        Option.Some(item) => item.id + 1,
+        Option.None => 1,
+    }
+    mount_browser<Todo, Msg>(Todo { items, next_id, draft: String.new(), notice }, width, height, scale, flags)
+}
+
+js fn radish_web_resize(width: f64, height: f64, scale: f64): i32 {
+    browser_resize(width, height, scale)
+}
+
+js fn radish_web_frame(delta_ms: f64): i32 {
+    browser_frame(delta_ms)
+}
+
+js fn radish_web_event(kind: i32, x: f64, y: f64, a: i32, b: i32): i32 {
+    browser_event(kind, x, y, a, b)
+}
+
+js fn radish_web_stop(): i32 {
+    browser_stop()
+}

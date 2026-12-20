@@ -1,0 +1,112 @@
+// A user-triggered, asynchronous browser clipboard write with success/failure messages.
+use javascript.{BrowserPending, request_browser_text}
+use radish.{
+    App,
+    Effect,
+    Element,
+    Poll,
+    Source,
+    browser_event,
+    browser_frame,
+    browser_resize,
+    browser_stop,
+    button,
+    column,
+    mount_browser,
+    text,
+    text_input,
+}
+
+enum Msg : Clone {
+    Edit(String),
+    Copy,
+    Copied(bool),
+}
+
+struct Note {
+    content: String,
+    status: String,
+}
+
+struct ClipboardWrite {
+    pending: BrowserPending,
+}
+
+ClipboardWrite : Source<Msg> {
+    fn poll(&mut self): Poll<Msg> {
+        match self.pending.poll_text() {
+            Result.Ok(Option.Some(_)) => Poll.Ready(Msg.Copied(true)),
+            Result.Ok(Option.None) => Poll.Pending,
+            Result.Err(_) => Poll.Ready(Msg.Copied(false)),
+        }
+    }
+}
+
+Note : App<Msg> {
+    fn view(&self): Element<Msg> {
+        column([
+            text<Msg>("Copy a planting note"),
+            text_input<Msg>(self.content.as_str(), "Write a note")
+                .named("Planting note")
+                .on_input(Msg.Edit)
+                .key("note"),
+            button("Copy to clipboard").on_press(Msg.Copy).key("copy"),
+            text<Msg>(self.status.as_str()).live_region().key("status"),
+        ]).padding(16.0).spacing(8.0)
+    }
+
+    fn update_effect(&mut self, msg: Msg): Effect<Msg> {
+        match msg {
+            Msg.Edit(value) => { self.content = value }
+            Msg.Copy => {
+                if self.content.is_empty() || self.content.len() > 8192 {
+                    self.status = String.from("Enter a short note first.")
+                } else {
+                    match request_browser_text("radish.demo.clipboard.write", self.content.as_str()) {
+                        Result.Ok(pending) => {
+                            self.status = String.from("Waiting for the clipboard…")
+                            return Effect<Msg>.request("clipboard", ClipboardWrite { pending })
+                        }
+                        Result.Err(_) => { self.status = String.from("Clipboard access is unavailable.") }
+                    }
+                }
+            }
+            Msg.Copied(ok) => {
+                self.status = if ok {
+                    String.from("Copied.")
+                } else {
+                    String.from("The browser denied clipboard access.")
+                }
+            }
+        }
+        Effect<Msg>.none()
+    }
+}
+
+fn main() {}
+
+js fn radish_web_start(width: f64, height: f64, scale: f64, flags: i32): i32 {
+    mount_browser<Note, Msg>(
+        Note { content: String.from("Sow radishes every two weeks."), status: String.new() },
+        width,
+        height,
+        scale,
+        flags,
+    )
+}
+
+js fn radish_web_resize(width: f64, height: f64, scale: f64): i32 {
+    browser_resize(width, height, scale)
+}
+
+js fn radish_web_frame(delta_ms: f64): i32 {
+    browser_frame(delta_ms)
+}
+
+js fn radish_web_event(kind: i32, x: f64, y: f64, a: i32, b: i32): i32 {
+    browser_event(kind, x, y, a, b)
+}
+
+js fn radish_web_stop(): i32 {
+    browser_stop()
+}
