@@ -176,4 +176,4 @@ with callbacks explicitly registered on the generated loader. The returned
 involved. For a Promise, return to the page and wait for its ticket before
 resuming the guest. The standalone `browser/interop.mjs` adapters register
 UTF-8 or JSON callbacks and combine capability maps without silently replacing
-an existing name. See the [browser ABI](../../spec/wasm-browser.md).
+an existing name. See the [browser ABI](https://github.com/RicardoMilos7/carrot/blob/main/spec/wasm-browser.md).

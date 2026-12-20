@@ -7163,6 +7163,7 @@ priv unsafe fn cgp_paint_regions_filtered(
     }
 }
 
+// lint: allow(dead_code)
 priv unsafe fn cgp_paint_regions(
     device: CPtr<CVoid>,
     target: CPtr<CVoid>,
@@ -7241,6 +7242,7 @@ priv unsafe fn cgp_surface_caps(handle: CPtr<CVoid>, out: CPtr<u32>, count: usiz
     }
 }
 
+// lint: allow(dead_code)
 priv unsafe fn cgp_surface(
     device: CPtr<CVoid>,
     platform: i32,
@@ -7727,6 +7729,7 @@ priv unsafe fn cgp_render_pipeline_multisampled_options(
     }
 }
 
+// lint: allow(dead_code)
 priv unsafe fn cgp_render_pipeline_multisampled(
     device: CPtr<CVoid>,
     shader: CPtr<CVoid>,
