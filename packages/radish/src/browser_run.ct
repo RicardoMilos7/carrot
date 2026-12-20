@@ -1,0 +1,40 @@
+//! Browser runner declarations for native builds. The wasm32-browser
+//! source overlay supplies the implementation and browser-only dependencies.
+priv use app.App
+
+/// Mount a Radish model in a browser WebAssembly instance. The host supplies
+/// logical CSS pixel dimensions and the device pixel ratio. Set the low flag
+/// bit to force Canvas 2D; set bit 1 for reduced motion.
+/// Returns -1 on unsupported targets.
+fn mount_browser<A: App<M>, M: Clone>(model: A, width: f64, height: f64, scale: f64, flags: i32): i32 {
+    let _ = (model, width, height, scale, flags)
+    -1
+}
+
+/// Forward the host's CSS size and device pixel ratio before the next browser
+/// frame. Returns -1 on unsupported targets.
+fn browser_resize(width: f64, height: f64, scale: f64): i32 {
+    let _ = (width, height, scale)
+    -1
+}
+
+/// Advance the browser app clock, apply effects and present a dirty frame.
+/// Returns 1 for Canvas 2D, 2 for WebGPU, 3 while WebGPU is pending, 0 when
+/// idle, or -1 on unsupported targets or when the app is closed.
+fn browser_frame(delta_ms: f64): i32 {
+    let _ = delta_ms
+    -1
+}
+
+/// Forward a typed host input packet for the mounted browser instance.
+/// Returns -1 on unsupported targets.
+fn browser_event(kind: i32, x: f64, y: f64, a: i32, b: i32): i32 {
+    let _ = (kind, x, y, a, b)
+    -1
+}
+
+/// Drop all app, rendering, and pending-request resources on the browser.
+/// Returns -1 on unsupported targets.
+fn browser_stop(): i32 {
+    -1
+}

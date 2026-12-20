@@ -2,6 +2,7 @@
 
 use std.encoding.base64_decode
 use std.fs
+priv use std.target.{Os, os}
 
 use images.{Image, Rgba}
 use images.decode as decode_image
@@ -1709,13 +1710,23 @@ priv fn decode_image_href(href: str): Result<Image, GraphicsError> {
             Result.Err(e) => return Result.Err(GraphicsError.Decode(format("{}", e))),
         }
     }
-    let bytes = match fs.read(t) {
-        Result.Ok(b) => b,
-        Result.Err(e) => { return Result.Err(GraphicsError.InvalidSvg(format("cannot read SVG image '{}': {}", t, e))) }
-    }
-    match decode_image(bytes.as_slice()) {
-        Result.Ok(img) => Result.Ok(img),
-        Result.Err(e) => Result.Err(GraphicsError.Decode(format("{}", e))),
+    if os == Os.Browser {
+        Result.Err(
+            GraphicsError.InvalidSvg(
+                "browser SVG images require embedded data or an explicitly supplied asset".to_string(),
+            ),
+        )
+    } else {
+        let bytes = match fs.read(t) {
+            Result.Ok(b) => b,
+            Result.Err(e) => {
+                return Result.Err(GraphicsError.InvalidSvg(format("cannot read SVG image '{}': {}", t, e)))
+            }
+        }
+        match decode_image(bytes.as_slice()) {
+            Result.Ok(img) => Result.Ok(img),
+            Result.Err(e) => Result.Err(GraphicsError.Decode(format("{}", e))),
+        }
     }
 }
 

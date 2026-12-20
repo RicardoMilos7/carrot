@@ -13,7 +13,7 @@ dependencies = []
 name = "graphics"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:a77aa30f15c0430e543018fd21039970c55175da3283bdac7c0cb41f5653e17b"
+checksum = "sha256:ccf6d32f867941530ca4cbe111bc224b28ae6d1ed01b7645a40c570e7f7c0217"
 dependencies = ["images", "math", "xml"]
 
 [[package]]

@@ -1,0 +1,2 @@
+# The browser runner never links the native desktop bridge.
+native_bridge

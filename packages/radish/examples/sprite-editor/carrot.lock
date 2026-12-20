@@ -34,28 +34,28 @@ dependencies = []
 name = "fonts"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:f9813160aa08b2632f7dbf00cfde1fdbd2ef745758ba069ff4cb34471cfe0aaa"
+checksum = "sha256:f47dc876db04ce4bfbf6fae24f1cc5fa0f70a98ee362c6731af71ba1aac4d3e4"
 dependencies = ["collections", "unicode"]
 
 [[package]]
 name = "gpu"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:7b427c2af8d7facdb5ed70b187cc80b7334d33e5fc8579e2473d954471fef7f0"
+checksum = "sha256:920230cb57edbaaf34534f1cb033f1e52e9c824e3f4170f21a783019d311082f"
 dependencies = ["window_handles"]
 
 [[package]]
 name = "graphics"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:a77aa30f15c0430e543018fd21039970c55175da3283bdac7c0cb41f5653e17b"
+checksum = "sha256:ccf6d32f867941530ca4cbe111bc224b28ae6d1ed01b7645a40c570e7f7c0217"
 dependencies = ["images", "math", "xml"]
 
 [[package]]
 name = "html"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:accf9b0218e4ef3729533a45e2c88cf039d6161bbffbc093d2d26cd61894f47a"
+checksum = "sha256:226823169aa29f97372ea190267dc6d40222c0b3989030b46c84e55a952f7ccb"
 dependencies = []
 
 [[package]]
@@ -64,6 +64,13 @@ version = "0.1.0"
 source = "official"
 checksum = "sha256:0b0d5cd61bcf3060008c4ded3a8a73895e347b14161286cec277e223c227c3d3"
 dependencies = ["compress"]
+
+[[package]]
+name = "javascript"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:db5dc8ae0643ab1334365689ae450235514d849ce31fc9327d38d9122a10d0cf"
+dependencies = ["json", "subprocess", "tempfile"]
 
 [[package]]
 name = "json"
@@ -90,7 +97,7 @@ dependencies = []
 name = "markdown"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:1529b6d40f7286a0fa7d5b32df27353a8fc04a2fe232148fc3526f12ecbe2aa7"
+checksum = "sha256:3b0c83b848d58057440f50ba38298055f82b34796a0ff44fdbb9b816dbe6e6ab"
 dependencies = ["html"]
 
 [[package]]
@@ -104,13 +111,20 @@ dependencies = []
 name = "radish"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:b756036f418419a9f0c4774544f6aea1e3b4dae25484033a8f5abab09030d218"
-dependencies = ["audio", "collections", "datetime", "fonts", "gpu", "graphics", "images", "json", "markdown", "tempfile", "toml", "unicode", "url", "window"]
+checksum = "sha256:c7f534b8228fd438886eae6a4bb4cb5cae317cbf455f22da8a11d41e767d0fb9"
+dependencies = ["audio", "collections", "datetime", "fonts", "gpu", "graphics", "images", "javascript", "json", "markdown", "tempfile", "toml", "unicode", "url", "window"]
 
 [[package]]
 name = "sprite_editor"
 version = "0.1.0"
 dependencies = ["images", "radish"]
+
+[[package]]
+name = "subprocess"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:52c659eb16c25f6345f2034e03e485367c5c980b1e861ab3f3383fc379371dfe"
+dependencies = []
 
 [[package]]
 name = "tempfile"
@@ -144,7 +158,7 @@ dependencies = ["json"]
 name = "window"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:4c42990a0d52dedddfc6ade8a12d0a0be93bae40af5f421681188b917d13e29e"
+checksum = "sha256:cba883fa4c9dadc82053f38294b03a1c72c93f1b0cc2d77f4b223d9e934921bc"
 dependencies = ["window_handles"]
 
 [[package]]

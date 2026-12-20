@@ -3,9 +3,9 @@
 // provide itself (issue #703; spec/stdlib.md, "Floats" and "Float functions").
 //
 // `f64.parse(s)` is the std function `f64_parse` (the compiler maps `T.name` on a float type to `T_name`, as it
-// does for the integer types). The text is checked against the grammar below and then handed to the C library's
-// `strtod`/`strtof`, which round correctly, so `f64.parse(x.to_string()) == x` for every finite `x`: `to_string`
-// writes the shortest text that reads back as the same number (spec/format.md, FM7).
+// does for the integer types). After checking the grammar, use the C library's `strtod`/`strtof` on native and
+// WASI targets, or the browser runtime's decimal-to-binary64 conversion for browser `f64.parse`. The conversion
+// rounds correctly, so `f64.parse(x.to_string()) == x` for every finite `x` (spec/format.md, FM7).
 //
 // The functions that lower to an LLVM intrinsic or a C math library call are compiler methods; the ones below are
 // extension methods (spec/extensions.md) written in Carrot, once per type because the language has no numeric
@@ -18,6 +18,7 @@ use cmp.Ordering
 use cstring.CString
 use fmt.{Debug, Display, Formatter}
 use sort.sort_by
+priv use target.{Os, os}
 use text.chars
 use unicode.{is_ascii_digit, to_ascii_lowercase}
 
@@ -48,6 +49,9 @@ c {
 
 /// Whether the text is `inf`, `infinity`, or `nan` in any letter case.
 priv fn is_special(text: str): bool {
+    if text.len() != 3 && text.len() != 8 {
+        return false
+    }
     let mut lower = String.new()
     for c in text.chars() {
         lower.push(c.to_ascii_lowercase())
@@ -99,6 +103,118 @@ priv fn is_float_text(text: str): bool {
     digits > 0
 }
 
+// A binary64 rounding midpoint has at most 752 significant decimal digits, so
+// keeping 760 digits plus a nonzero sticky digit preserves which side of every
+// midpoint the text is on. The Microsoft C runtime's strtod stops after 768
+// significant digits, so long mantissas are shortened before calling it.
+priv const PARSE_DIGITS: usize = 760
+
+/// Shorten a validated decimal float to at most `PARSE_DIGITS` significant digits, plus a trailing `1` when the
+/// dropped digits contain a nonzero digit. The exponent is adjusted so the value stays on the same side of every
+/// binary64 rounding midpoint.
+priv fn shorten_float_text(s: str): String {
+    let bytes = s.as_bytes()
+    let mut at: usize = 0
+    let negative = bytes[0] == 45
+    if negative || bytes[0] == 43 {
+        at = at + 1
+    }
+    let sign_end = at
+    let mut fraction = false
+    let mut integer_digits: usize = 0
+    let mut digits: usize = 0
+    let mut first: usize = 0
+    let mut found = false
+    while at < bytes.len() && bytes[at] != 101 && bytes[at] != 69 {
+        let c = bytes[at]
+        if c == 46 {
+            fraction = true
+        } else {
+            if !fraction {
+                integer_digits = integer_digits + 1
+            }
+            if !found && c != 48 {
+                found = true
+                first = digits
+            }
+            digits = digits + 1
+        }
+        at = at + 1
+    }
+    let exp_at = at
+    if !found {
+        if negative {
+            return "-0".to_string()
+        }
+        return "0".to_string()
+    }
+    let mut exponent: i64 = 0
+    if at < bytes.len() {
+        at = at + 1
+        let mut exp_negative = false
+        if bytes[at] == 45 {
+            exp_negative = true
+            at = at + 1
+        } else if bytes[at] == 43 {
+            at = at + 1
+        }
+        // An exponent beyond the input length plus a wide margin cannot be
+        // cancelled by any mantissa, so clamping keeps the arithmetic bounded.
+        let limit: i64 = (bytes.len() as i64) + 4096
+        while at < bytes.len() {
+            let d = (bytes[at] - 48) as i64
+            if exponent < limit {
+                let next = exponent * 10 + d
+                exponent = if next > limit { limit } else { next }
+            }
+            at = at + 1
+        }
+        if exp_negative {
+            exponent = -exponent
+        }
+    }
+    let scale: i64 = exponent + (integer_digits as i64) - (first as i64) - 1
+    let mut out = String.new()
+    if negative {
+        out.push('-')
+    }
+    let mut raw: usize = 0
+    let mut kept: usize = 0
+    let mut sticky = false
+    let mut i = sign_end
+    while i < exp_at {
+        let c = bytes[i]
+        i = i + 1
+        if c == 46 {
+            continue
+        }
+        if raw < first {
+            raw = raw + 1
+            continue
+        }
+        if kept < PARSE_DIGITS {
+            if kept == 1 {
+                out.push('.')
+            }
+            out.push(c as char)
+            kept = kept + 1
+        } else if c != 48 {
+            sticky = true
+        }
+        raw = raw + 1
+    }
+    if sticky {
+        if kept == 1 {
+            out.push('.')
+        }
+        out.push('1')
+    }
+    out.push('e')
+    let exp_text = scale.to_string()
+    out.push_str(exp_text.as_str())
+    out
+}
+
 /// The number in the text. The grammar is an optional sign, then `digits`, `digits.digits`, `.digits`, or `digits.`,
 /// then an optional exponent, or `inf`, `infinity`, `nan` in any case. Anything else, including surrounding spaces
 /// and a `0x` prefix, is `Invalid`, and an empty text is `Empty`. A number too large for the type is infinity.
@@ -109,9 +225,19 @@ priv fn f64_parse(s: str): Result<f64, ParseFloatError> {
     if !is_float_text(s) {
         return Result.Err(ParseFloatError.Invalid)
     }
-    let text = CString.from(s)
-    let value = unsafe { strtod(text.as_ptr(), CPtr<CPtr<CChar>>.null()) }
-    Result.Ok(value)
+    if os == Os.Browser {
+        let bytes = s.as_bytes()
+        Result.Ok(unsafe { __browser_parse_f64((&bytes[0]) as CPtr<u8>, bytes.len()) })
+    } else if s.len() > 512 {
+        let shortened = shorten_float_text(s)
+        let text = CString.from(shortened.as_str())
+        let value = unsafe { strtod(text.as_ptr(), CPtr<CPtr<CChar>>.null()) }
+        Result.Ok(value)
+    } else {
+        let text = CString.from(s)
+        let value = unsafe { strtod(text.as_ptr(), CPtr<CPtr<CChar>>.null()) }
+        Result.Ok(value)
+    }
 }
 
 /// The `f32` form of `f64.parse`: the same grammar, rounded once to `f32`.

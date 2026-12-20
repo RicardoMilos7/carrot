@@ -1,0 +1,18 @@
+//! Explicit named JavaScript calls in the browser, independent of Node and Bun.
+priv use std.browser_host
+
+/// An owned browser request. Poll only after returning control if a Promise is pending.
+type BrowserPending = browser_host.Pending
+
+/// A browser Host ABI error, distinct from a native JavaScript subprocess error.
+type BrowserError = browser_host.JsError
+
+/// Request a bounded byte payload from a named callback registered by the browser host.
+fn request_browser_bytes(name: str, bytes: [u8]): Result<BrowserPending, BrowserError> {
+    browser_host.request_bytes(name, bytes)
+}
+
+/// Request UTF-8 text from a named callback registered by the browser host.
+fn request_browser_text(name: str, text: str): Result<BrowserPending, BrowserError> {
+    browser_host.request_text(name, text)
+}

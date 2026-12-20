@@ -1,5 +1,5 @@
-import { existsSync, readFileSync } from 'node:fs';
-import { basename, resolve } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { basename } from 'node:path';
 
 export interface RadishExampleGuide {
 	label: string;
@@ -13,17 +13,18 @@ interface RadishExampleDefinition {
 	title: string;
 	description: string;
 	points: string[];
-	sourceFile: string;
-	captureFile: string;
-	image: string;
+	captureFile?: string;
+	image?: string;
 	/** Optional dark-palette capture for the same app. */
 	imageNight?: string;
-	imageAlt: string;
+	imageAlt?: string;
 	guide?: RadishExampleGuide;
 }
 
 export interface RadishExample extends RadishExampleDefinition {
     file: string;
+    sourceFile: string;
+    browser: true;
     source: string;
 }
 
@@ -33,13 +34,12 @@ const definitions: RadishExampleDefinition[] = [
 		category: 'Getting started',
 		title: 'Counter',
 		description:
-			'One owned model, a typed message enum and a pure view. The same app runs in a native desktop window or inside a headless test.',
+			'One owned model, a typed message enum and a pure view. Run the browser version and try each button, then open the code that handles its messages.',
 		points: [
 			'Messages describe intent instead of mutating the tree',
 			'Stable keys preserve widget identity across frames',
-			'Native desktop runner needs no JavaScript bridge',
+			'The browser adapter handles presentation, not the counter state',
 		],
-		sourceFile: 'website/native-examples/radish-counter.ct',
 		captureFile: 'website/native-examples/radish-capture.ct',
 		image: 'counter-day.png',
 		imageNight: 'counter-night.png',
@@ -52,13 +52,12 @@ const definitions: RadishExampleDefinition[] = [
 		category: 'Rendering',
 		title: 'Asset studio',
 		description:
-			'One named catalog loads a PNG illustration and a theme-tinted SVG icon. The simple run entry point uses the same view as these headless captures.',
+			'One named catalog loads a PNG illustration and a theme-tinted SVG icon. The browser supplies the bytes before the first frame; Radish decodes and displays them.',
 		points: [
 			'Assets are declared once and available before first paint',
 			'The same SVG mask follows the light and dark foreground colors',
-			'Bundle-relative lookup reports missing and invalid files',
+			'Artwork comes from the same site, with no external service',
 		],
-		sourceFile: 'packages/radish/examples/asset_gallery.ct',
 		captureFile: 'packages/radish/examples/asset_gallery.ct',
 		image: 'asset-studio-day.png',
 		imageNight: 'asset-studio-night.png',
@@ -71,13 +70,12 @@ const definitions: RadishExampleDefinition[] = [
 		category: 'Creative tools',
 		title: 'Sprite editor',
 		description:
-			'Paint a single-layer 32×32 sprite on a crisp zoomable canvas, step back one stroke at a time, and share the document as a PNG. It runs locally, without a service.',
+			'Paint a single-layer 32×32 sprite on a crisp zoomable canvas, step back one stroke at a time, and work directly in the browser without a service.',
 		points: [
 			'Brush, eraser and selectable palette on a pixel-aligned canvas',
 			'A stroke is one undo operation, even when it crosses many pixels',
-			'Explicit PNG import and export preserve every RGBA pixel',
+			'Pointer input is routed through the browser host',
 		],
-		sourceFile: 'packages/radish/examples/sprite-editor/src/main.ct',
 		captureFile: 'packages/radish/examples/sprite-editor/src/main.ct',
 		image: 'sprite-editor.png',
 		imageAlt:
@@ -93,9 +91,8 @@ const definitions: RadishExampleDefinition[] = [
 		points: [
 			'Validation never steals focus or rewrites the draft',
 			'Accessible name, hint and error travel with the field',
-			'A headless Driver test drives real typing and clicks',
+			'Type in the live draft and submit to see the validation state',
 		],
-		sourceFile: 'website/native-examples/radish-profile.ct',
 		captureFile: 'website/native-examples/radish-capture.ct',
 		image: 'form.png',
 		imageAlt:
@@ -113,7 +110,6 @@ const definitions: RadishExampleDefinition[] = [
 			'Local Style overrides inherit everything else from the theme',
 			'Radio controls and buttons share one explicit focus ring',
 		],
-		sourceFile: 'packages/radish/examples/filters.ct',
 		captureFile: 'packages/radish/examples/filters.ct',
 		image: 'filters.png',
 		imageAlt:
@@ -129,9 +125,8 @@ const definitions: RadishExampleDefinition[] = [
 		points: [
 			'push, replace, back and reset share one typed history',
 			'Stale messages from earlier visits are rejected by accept',
-			'Alt + Left maps to Back without extra browser routing',
+			'The app owns its history instead of replacing browser history',
 		],
-		sourceFile: 'packages/radish/examples/navigation.ct',
 		captureFile: 'packages/radish/examples/navigation.ct',
 		image: 'navigation.png',
 		imageAlt:
@@ -143,13 +138,12 @@ const definitions: RadishExampleDefinition[] = [
 		category: 'State & tasks',
 		title: 'Persisted task list',
 		description:
-			'A serializable task model rendered with checkboxes. Toggling a row updates the model, and the same list round-trips through JSON on disk.',
+			'A serializable task model rendered with checkboxes. Toggling a row updates the model, and the browser stores the list on this origin when storage is available.',
 		points: [
 			'Serialize and Deserialize keep model data portable',
 			'Each checkbox uses its item ID as a stable key',
-			'The headless test verifies state and persistence together',
+			'Reset this demo to clear its own data, not other site storage',
 		],
-		sourceFile: 'website/native-examples/radish-todo.ct',
 		captureFile: 'website/native-examples/radish-capture.ct',
 		image: 'tasks.png',
 		imageAlt:
@@ -167,7 +161,6 @@ const definitions: RadishExampleDefinition[] = [
 			'The undo payload lives in the model, not in a closure',
 			'Short windows keep every notice reachable by keyboard',
 		],
-		sourceFile: 'packages/radish/examples/undo_notice.ct',
 		captureFile: 'packages/radish/examples/undo_notice.ct',
 		image: 'undo-notice.png',
 		imageAlt:
@@ -176,16 +169,15 @@ const definitions: RadishExampleDefinition[] = [
 	},
 	{
 		id: 'delivery-calendar',
-		category: 'Desktop & inputs',
+		category: 'Forms & inputs',
 		title: 'Typed calendar input',
 		description:
 			'A DatePicker keeps its own popup, keyboard grid and draft text. The app only sees committed civil dates and can still capture the view headlessly.',
 		points: [
 			'DatePicker composes into any Element tree',
 			'Popup layers are declared by the app as stack children',
-			'A PNG capture path shares the same model and driver',
+			'Try the date grid with the keyboard',
 		],
-		sourceFile: 'packages/radish/examples/delivery_date.ct',
 		captureFile: 'packages/radish/examples/delivery_date.ct',
 		image: 'delivery-date.png',
 		imageAlt:
@@ -195,28 +187,55 @@ const definitions: RadishExampleDefinition[] = [
 	{
 		id: 'chart-canvas',
 		category: 'Rendering',
-		title: 'Chart canvas without a window',
+		title: 'Chart canvas',
 		description:
-			'Draw bars into a DisplayList and paint it with the software renderer. The test checks exact pixels and proves the second frame keeps existing damage empty.',
+			'Draw bars into a DisplayList and paint it with the software renderer. Change the season to repaint the chart live.',
 		points: [
 			'DisplayList primitives are clipped and scaled by the renderer',
-			'Software rendering runs with no GPU driver or display server',
+			'Canvas 2D works when browser WebGPU is unavailable',
 			'Damage tracking skips work when the scene has not changed',
 		],
-		sourceFile: 'packages/radish/examples/chart.ct',
 		captureFile: 'website/native-examples/radish-capture.ct',
 		image: 'chart.png',
 		imageAlt:
 			'Four light red bars at different heights, rendered on a dark radish-colored canvas.',
 		guide: { label: 'Guide: rendering and custom widgets', href: 'docs/rendering/' },
 	},
+    {
+        id: 'clipboard-notes',
+        category: 'Browser only',
+        title: 'Copy a note',
+        description: 'Ask the browser to copy a Radish draft only when you activate Copy. The app reports success or refusal alongside the text.',
+        points: [
+            'The JavaScript package exposes a named clipboard capability',
+            'No clipboard access on page load',
+            'A denied request stays visible in the app',
+        ],
+        guide: { label: 'Use browser capabilities', href: 'docs/browser/' },
+    },
+    {
+        id: 'local-draft',
+        category: 'Browser only',
+        title: 'Keep a local draft',
+        description: 'Save a draft to browser storage and restore it without a server. The demo owns a single bounded storage key.',
+        points: [
+            'Save and restore stay in the app’s typed update path',
+            'State is local to this browser and origin',
+            'Storage failure does not erase the editor’s current draft',
+        ],
+        guide: { label: 'Use browser capabilities', href: 'docs/browser/' },
+    },
 ];
 
-// This module is used only by the static generator and Node checks, never in
-// the browser. Our website scripts can be run from the repo or website root.
-const root = existsSync(resolve('website', 'package.json')) ? resolve('.') : resolve('..');
-export const examples: RadishExample[] = definitions.map((example) => ({
-    ...example,
-    file: basename(example.sourceFile),
-    source: readFileSync(resolve(root, example.sourceFile), 'utf8').replace(/\r\n/g, '\n'),
-}));
+// The static generator, browser asset builder and example checker share this exact source.
+const root = new URL('../../../../', import.meta.url);
+export const examples: RadishExample[] = definitions.map((example) => {
+    const sourceFile = `packages/radish/browser-examples/${example.id}.ct`;
+    return {
+        ...example,
+        sourceFile,
+        browser: true,
+        file: basename(sourceFile),
+        source: readFileSync(new URL(sourceFile, root), 'utf8').replace(/\r\n/g, '\n'),
+    };
+});

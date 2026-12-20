@@ -167,3 +167,13 @@ It checks exact-limit and oversized payloads, offset views, typed failures,
 UTF-8/NUL and binary bytes, timeout of running code and open handles, and
 native ownership across repeated calls. It does not substitute for running on
 macOS/Windows or with worker threads.
+
+## Call JavaScript from browser WebAssembly
+
+On `wasm32-browser`, use `request_browser_bytes` or `request_browser_text`
+with callbacks explicitly registered on the generated loader. The returned
+`BrowserPending` uses the browser's event loop; no Node or Bun subprocess is
+involved. For a Promise, return to the page and wait for its ticket before
+resuming the guest. The standalone `browser/interop.mjs` adapters register
+UTF-8 or JSON callbacks and combine capability maps without silently replacing
+an existing name. See the [browser ABI](https://github.com/RicardoMilos7/carrot/blob/main/spec/wasm-browser.md).

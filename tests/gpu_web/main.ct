@@ -14,6 +14,8 @@ use gpu.{
     IndexFormat,
     Instance,
     MapMode,
+    QuadBatch,
+    Region,
     RenderConfig,
     ShaderRequest,
     Surface,
@@ -294,5 +296,35 @@ js fn present(): i32 {
             handle as i32
         }
         _ => panic("WebGPU fixture is not ready to present"),
+    }
+}
+
+js fn paint_widget_quads(): i32 {
+    match take() {
+        State.Presented(mut device, mut canvas) => {
+            let rgba: [u8; 4] = [255, 0, 0, 255]
+            let blue: [u8; 4] = [0, 0, 255, 255]
+            let atlases = [
+                device.rgba_texture(1, 1, rgba[0..4]).unwrap(),
+                device.rgba_texture(1, 1, blue[0..4]).unwrap(),
+            ]
+            let target = device.render_target(8, 8).unwrap()
+            let mut quads = QuadBatch.new()
+            quads.bind(0)
+            for _ in 0..4100 {
+                quads.image(0.0, 0.0, 4.0, 8.0, 0.0, 0.0, 1.0, 1.0, 0xffffffff)
+            }
+            quads.bind(1)
+            quads.image(4.0, 0.0, 4.0, 8.0, 0.0, 0.0, 1.0, 1.0, 0xffffffff)
+            device.draw_batches(&target, &quads, atlases[0..2], 0x000000ff).unwrap()
+            quads.clear()
+            let damage = [Region { x: 2, y: 1, width: 4, height: 6 }]
+            device.draw_regions(&target, &quads, atlases[0..2], 0x00ff00ff, damage[0..1]).unwrap()
+            assert_eq(canvas.try_present(&mut device, &target).unwrap(), FrameStatus.Presented)
+            let handle = unsafe { canvas.browser_handle().unwrap() }
+            save(State.Presented(device, canvas))
+            handle as i32
+        }
+        _ => panic("WebGPU fixture is not ready to paint widget quads"),
     }
 }

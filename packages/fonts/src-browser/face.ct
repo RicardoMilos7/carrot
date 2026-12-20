@@ -1,0 +1,103 @@
+//! Browser font provider. Keep layout and rasterization on the shared embedded
+//! face; this target cannot access native font libraries or desktop font paths.
+priv use unicode
+
+priv use bitmap.empty_bitmap
+priv use fonts.{Bitmap, ColorBitmap, FontDesignMetrics, FontError, FontInfo, FontMetrics, GlyphRun, Hinting}
+
+priv struct Face {
+    basic_latin: bool,
+    hinting: Hinting,
+    ascent: f64,
+    descent: f64,
+}
+
+Face {
+    fn fallback(size: f64): Face {
+        Face {
+            basic_latin: true,
+            hinting: Hinting.Light,
+            ascent: size * 23.0 / 24.0,
+            descent: size / 4.0,
+        }
+    }
+
+    fn system(size: f64): Face {
+        Face.fallback(size)
+    }
+
+    fn system_checked(_size: f64): Result<Face, FontError> {
+        Result.Err(FontError.BackendUnavailable)
+    }
+
+    fn load_index(bytes: [u8], _size: f64, _face_index: u32): Result<Face, FontError> {
+        if bytes.len() < 12 || bytes.len() > 268435456 {
+            Result.Err(FontError.InvalidFont)
+        } else {
+            Result.Err(FontError.BackendUnavailable)
+        }
+    }
+
+    fn info(&self): FontInfo {
+        FontInfo {
+            family_name: String.from("Carrot Mono"),
+            style_name: String.from("Regular"),
+            face_index: 0,
+            face_count: 1,
+            native: false,
+        }
+    }
+
+    fn metrics(&self, _size: f64): FontMetrics {
+        FontMetrics {
+            ascent: self.ascent,
+            descent: self.descent,
+            line_gap: 0.0,
+            underline_position: Option.None,
+            underline_thickness: Option.None,
+        }
+    }
+
+    fn design_metrics(&self): FontDesignMetrics {
+        FontDesignMetrics {
+            cap_height: Option.None,
+            x_height: Option.None,
+            strikeout_top: Option.None,
+            strikeout_thickness: Option.None,
+        }
+    }
+
+    fn configure_hinting(&mut self, mode: Hinting) {
+        self.hinting = mode
+    }
+
+    fn available(&self): bool {
+        false
+    }
+
+    fn has_glyph(&self, _ch: char): bool {
+        false
+    }
+
+    fn add_fallback_index(&mut self, _data: [u8], face_index: u32): Result<(), FontError> {
+        if face_index > 65535 {
+            Result.Err(FontError.InvalidFaceIndex)
+        } else {
+            Result.Err(FontError.BackendUnavailable)
+        }
+    }
+
+    // These private paths are only used by Font when available() is true.
+    // Font's existing embedded shape and raster paths do all browser rendering.
+    fn append_run(&self, _text: str, _span: unicode.BidiRun, _result: &mut GlyphRun, _emit: bool) {}
+
+    fn append(&self, _text: str, _rtl: bool, _offset: usize, _slot: u32, _result: &mut GlyphRun, _emit: bool) {}
+
+    fn rasterize_color(&self, _id: u32, _limit: usize): Option<ColorBitmap> {
+        Option.None
+    }
+
+    fn rasterize(&self, _id: u32): Bitmap {
+        empty_bitmap()
+    }
+}

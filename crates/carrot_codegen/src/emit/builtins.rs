@@ -159,8 +159,14 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     tir::BrowserOp::ResultLen => ("result_len", vec![i32_ty.into()]),
                     tir::BrowserOp::ResultRead => ("result_read", vec![i32_ty.into(), ptr.into(), i32_ty.into()]),
                     tir::BrowserOp::Drop => ("drop", vec![i32_ty.into()]),
+                    tir::BrowserOp::ParseF64 => ("parse_f64", vec![ptr.into(), i32_ty.into()]),
                 };
-                let host = crate::browserrt::import(self.cx, self.module, name, i32_ty.fn_type(&params, false));
+                let signature = if op == tir::BrowserOp::ParseF64 {
+                    self.cx.f64_type().fn_type(&params, false)
+                } else {
+                    i32_ty.fn_type(&params, false)
+                };
+                let host = crate::browserrt::import(self.cx, self.module, name, signature);
                 let mut values = Vec::with_capacity(args.len());
                 for arg in args {
                     let value = self.expr_mode(arg, Mode::Use)?;

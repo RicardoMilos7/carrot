@@ -22,6 +22,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 
+mod browser_sources;
+
 /// One source file of a package.
 pub struct ModuleFile {
     /// The path inside `src/`, without the `.ct` suffix: `["geometry", "shapes"]`. Empty for a one-file target.
@@ -699,18 +701,32 @@ pub fn official_names() -> Vec<String> {
 /// The scan reads every `.ct` file under `dir/src` and keeps the first name of each `use` declaration (`use json`,
 /// `use json.{Value}`, `pub use json as j`) that names an official package, is not already declared (`deps`,
 /// `dev_deps`, and their target tables), is not the package itself, and is not one of the package's own top-level
-/// modules. The result is sorted. A module a build script produced is not on disk when the
-/// package is loaded, so it cannot bring one in on its own (PKG18).
+/// modules. A package with browser sources contributes both source sets to lock resolution, but a build
+/// activates only imports in its selected sources. The result is sorted. A module a build script produced
+/// is not on disk when the package is loaded, so it cannot bring one in on its own (PKG18).
 pub fn implicit_official_deps(dir: &Path, manifest: &Manifest) -> Vec<String> {
-    implicit_official_deps_with(dir, manifest, &HashMap::new())
+    let empty = HashMap::new();
+    let ordinary = implicit_official_deps_with(dir, manifest, &empty, false).unwrap_or_default();
+    if let Ok(true) = dir.join(browser_sources::DIRECTORY).try_exists()
+        && let Ok(browser) = implicit_official_deps_with(dir, manifest, &empty, true)
+    {
+        ordinary.into_iter().chain(browser).collect::<BTreeSet<_>>().into_iter().collect()
+    } else {
+        ordinary
+    }
 }
 
 /// [`implicit_official_deps`] with the text of files an editor has open, which replaces the copy on disk: the LSP
 /// must see a `use json` that has not been saved (`spec/lsp.md`).
-fn implicit_official_deps_with(dir: &Path, manifest: &Manifest, texts: &HashMap<String, String>) -> Vec<String> {
+fn implicit_official_deps_with(
+    dir: &Path,
+    manifest: &Manifest,
+    texts: &HashMap<String, String>,
+    browser: bool,
+) -> Result<Vec<String>, String> {
     let official = official_names();
     if official.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let src = dir.join("src");
     let declared: BTreeSet<String> =
@@ -718,6 +734,24 @@ fn implicit_official_deps_with(dir: &Path, manifest: &Manifest, texts: &HashMap<
     let mut used = BTreeSet::new();
     let mut files = Vec::new();
     collect_source_files(&src, &mut files);
+    let local = |file: &Path, root: &Path| {
+        file.strip_prefix(root)
+            .ok()
+            .map(|rel| rel.with_extension("").iter().filter_map(|s| s.to_str().map(str::to_string)).collect::<Vec<_>>())
+    };
+    if browser {
+        let overlay = browser_sources::Overlay::load(dir)?;
+        files.retain(|file| local(file, &src).is_none_or(|name| overlay.includes(&name)));
+        files.extend(overlay.files().cloned());
+    }
+    let overlay_dir = dir.join(browser_sources::DIRECTORY);
+    let local_modules: BTreeSet<String> = files
+        .iter()
+        .filter_map(|file| {
+            let parts = local(file, &src).or_else(|| local(file, &overlay_dir))?;
+            (parts.len() == 1).then(|| parts[0].clone())
+        })
+        .collect();
     for file in files {
         let text = match texts.get(&source_path_text(&file)) {
             Some(text) => text.clone(),
@@ -732,7 +766,7 @@ fn implicit_official_deps_with(dir: &Path, manifest: &Manifest, texts: &HashMap<
             used.extend(used_package_names(&text));
         }
     }
-    implicit_from_uses(used, &official, &declared, &manifest.name, |name| !src.join(format!("{name}.ct")).is_file())
+    Ok(implicit_from_uses(used, &official, &declared, &manifest.name, |name| !local_modules.contains(name)))
 }
 
 /// The official packages a source text imports with `use`, sorted. A caller whose package layout is fixed, such as
@@ -826,10 +860,15 @@ fn official_dependency(name: String) -> Dependency {
 
 /// Adds the official packages `manifest` imports to its dependencies before the graph is activated. `texts` are the
 /// open documents, which replace the files on disk for the scan.
-fn add_implicit_official_deps(manifest: &mut Manifest, dir: &Path, texts: &HashMap<String, String>) {
-    for name in implicit_official_deps_with(dir, manifest, texts) {
+fn add_implicit_official_deps(
+    manifest: &mut Manifest,
+    dir: &Path,
+    texts: &HashMap<String, String>,
+) -> Result<(), String> {
+    for name in implicit_official_deps_with(dir, manifest, texts, Host::current().os == "browser")? {
         manifest.deps.push(official_dependency(name));
     }
+    Ok(())
 }
 
 /// Adds the official packages a script imports (`use json`) to its manifest. A script has no directory to scan, so
@@ -939,7 +978,7 @@ impl Loader {
         let manifest_path = dir.join("carrot.toml");
         let mut manifest = parse_manifest(&manifest_path)?;
         manifest.check_compiler_version(&manifest_path)?;
-        add_implicit_official_deps(&mut manifest, dir, &self.texts);
+        add_implicit_official_deps(&mut manifest, dir, &self.texts)?;
         let own_patches = manifest.patches.clone();
         let id = self.add_node(dir.to_path_buf(), manifest_path, manifest)?;
         self.register_patches(&own_patches, dir)?;
@@ -1003,7 +1042,7 @@ impl Loader {
         let manifest_path = dir.join("carrot.toml");
         let mut manifest = parse_manifest(&manifest_path)?;
         manifest.check_compiler_version(&manifest_path)?;
-        add_implicit_official_deps(&mut manifest, &dir, &self.texts);
+        add_implicit_official_deps(&mut manifest, &dir, &self.texts)?;
         self.add_node(dir, manifest_path, manifest)
     }
 
@@ -3146,7 +3185,10 @@ fn discover_modules(dir: &Path) -> Result<Vec<ModuleFile>, String> {
     if !src.is_dir() {
         return Err(format!("package {} has no `src` directory", source_path_text(dir)));
     }
-    let modules = discover_modules_under(&src)?;
+    let mut modules = discover_modules_under(&src)?;
+    if Host::current().os == "browser" {
+        browser_sources::Overlay::load(dir)?.apply(&mut modules);
+    }
     if modules.is_empty() {
         return Err(format!("package {} has no `.ct` files under `src`", source_path_text(dir)));
     }

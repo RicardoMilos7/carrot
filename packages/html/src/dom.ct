@@ -7,7 +7,7 @@ use escape.{escape_attr, escape_text}
 const ROOT: usize = 0
 
 /// The parent of the root node, and of a node that has not been attached yet.
-const NO_NODE: usize = 18446744073709551615
+const NO_NODE: usize = usize.MAX
 
 /// What a node is.
 enum NodeKind : Copy, Eq, Debug {

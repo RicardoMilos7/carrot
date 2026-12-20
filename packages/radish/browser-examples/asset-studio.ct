@@ -1,0 +1,128 @@
+// PNG and SVG bytes are supplied by the browser host, not written to a file.
+use javascript.request_browser_bytes
+
+use radish.{
+    App,
+    Assets,
+    Element,
+    Fit,
+    Style,
+    browser_event,
+    browser_frame,
+    browser_resize,
+    browser_stop,
+    button,
+    icon,
+    image,
+    mount_browser,
+    stack,
+    text,
+}
+
+struct Gallery {
+    assets: Assets,
+    dark: bool,
+    note: String,
+}
+
+Gallery : App<i32> {
+    fn initial_assets(&self): Option<&Assets> {
+        Option.Some(&self.assets)
+    }
+
+    fn view(&self): Element<i32> {
+        let mut title = Style.new()
+        title.font_size = 27.0
+        let mut caption = Style.new()
+        caption.font_size = 11.0
+        let mut detail = Style.new()
+        detail.font_size = 13.0
+        let mut card_title = Style.new()
+        card_title.font_size = 15.0
+        let ink: u32 = if self.dark { 0xffe6f4ff } else { 0x4a1634ff }
+        let fill: u32 = if self.dark { 0x251323ff } else { 0xfff2f5ff }
+        title = title.foreground(ink)
+        caption = caption.foreground(ink)
+        detail = detail.foreground(ink)
+        card_title = card_title.foreground(ink)
+        let tint = Style.new().background(0xc02e5930).rounded(14.0)
+        let icon_card = stack([
+            icon<i32>("gallery/pulse", 40.0, 40.0)
+                .named("Signal pulse icon")
+                .styled(Style.new().foreground(ink))
+                .at(50.0, 14.0),
+            text<i32>("Signal pulse").styled(card_title).at(16.0, 66.0),
+            text<i32>("Follows theme").styled(caption).at(24.0, 96.0),
+        ]).width(140.0).height(130.0).styled(tint).border(1.0, 0xbc4a775c)
+        stack([
+            text<i32>("R A D I S H   /   R E S O U R C E S").styled(caption).at(18.0, 13.0),
+            text<i32>("Asset studio").styled(title).at(18.0, 31.0),
+            text<i32>(self.note.as_str()).styled(detail).at(18.0, 67.0),
+            button(if self.dark { "Light palette" } else { "Dark palette" }).on_press(1).key("palette").at(320.0, 32.0),
+            image<i32>("gallery/orchard", 260.0, 130.0)
+                .fit(Fit.Cover)
+                .named("Illustration of the orchard at sunset")
+                .at(18.0, 94.0),
+            icon_card.at(292.0, 94.0),
+            text<i32>("01   /   PNG  +  COVER").styled(caption).at(18.0, 236.0),
+            text<i32>("02   /   SVG  +  MASK").styled(caption).at(292.0, 236.0),
+        ]).background(fill)
+    }
+    fn update(&mut self, message: i32) {
+        if message == 1 {
+            self.dark = !self.dark
+        }
+    }
+}
+
+fn asset(name: str): Result<List<u8>> {
+    let mut pending = request_browser_bytes(name, "".as_bytes())?
+    match pending.poll_bytes()? {
+        Option.Some(data) => Result.Ok(data),
+        Option.None => panic("The mount must preload the demo assets"),
+    }
+}
+
+fn assets(): Result<Assets> {
+    let mut catalog = Assets.new()
+    let orchard = asset("radish.demo.asset.orchard")?
+    catalog.put_png("gallery/orchard", orchard.as_slice())?
+    let pulse = asset("radish.demo.asset.pulse")?
+    let svg = String.from_utf8(pulse)?
+    catalog.put_svg_icon("gallery/pulse", svg.as_str(), 64, 64)?
+    Result.Ok(catalog)
+}
+
+fn main() {}
+
+js fn radish_web_start(width: f64, height: f64, scale: f64, flags: i32): i32 {
+    let model = match assets() {
+        Result.Ok(catalog) => Gallery {
+            assets: catalog,
+            dark: false,
+            note: String.from("One catalog, two render paths"),
+        },
+        Result.Err(reason) => Gallery {
+            assets: Assets.new(),
+            dark: false,
+            note: format("Assets unavailable: {reason}"),
+        },
+    }
+    mount_browser<Gallery, i32>(model, width, height, scale, flags)
+}
+
+js fn radish_web_resize(width: f64, height: f64, scale: f64): i32 {
+    browser_resize(width, height, scale)
+}
+
+js fn radish_web_frame(delta_ms: f64): i32 {
+    browser_frame(delta_ms)
+}
+
+js fn radish_web_event(kind: i32, x: f64, y: f64, a: i32, b: i32): i32 {
+    browser_event(kind, x, y, a, b)
+}
+
+js fn radish_web_stop(): i32 {
+    browser_stop()
+}

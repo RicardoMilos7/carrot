@@ -10,6 +10,7 @@ pub(crate) fn builtin(name: &str) -> Option<Builtin> {
         "__browser_result_len" => Builtin::Browser(BrowserOp::ResultLen),
         "__browser_result_read" => Builtin::Browser(BrowserOp::ResultRead),
         "__browser_drop" => Builtin::Browser(BrowserOp::Drop),
+        "__browser_parse_f64" => Builtin::Browser(BrowserOp::ParseF64),
         "print" => Builtin::Print,
         "println" => Builtin::Println,
         "eprint" => Builtin::Eprint,
@@ -213,8 +214,10 @@ pub(crate) fn builtin_sig(b: Builtin, globals: &Globals) -> Signature {
             BrowserOp::Call => vec![ptr(), len(), ptr(), len()],
             BrowserOp::Poll | BrowserOp::ResultLen | BrowserOp::Drop => vec![handle()],
             BrowserOp::ResultRead => vec![handle(), ptr(), len()],
+            BrowserOp::ParseF64 => vec![ptr(), len()],
         };
-        return Signature::new(params, Ty::Int(IntTy::I32), false);
+        let result = if op == BrowserOp::ParseF64 { Ty::Float(FloatTy::F64) } else { Ty::Int(IntTy::I32) };
+        return Signature::new(params, result, false);
     }
     if let Builtin::Rt(op) = b {
         return rt_sig(op, globals);

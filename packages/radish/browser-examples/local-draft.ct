@@ -1,0 +1,101 @@
+// Reload this example to see a draft restored by browser-local storage; nothing is sent to a server.
+use javascript.request_browser_text
+
+use radish.{
+    App,
+    Element,
+    browser_event,
+    browser_frame,
+    browser_resize,
+    browser_stop,
+    button,
+    column,
+    mount_browser,
+    text,
+    text_input,
+}
+
+enum Msg : Clone {
+    Edit(String),
+    Save,
+    Clear,
+}
+
+struct Draft {
+    note: String,
+    status: String,
+}
+
+fn write(note: str): Result<bool> {
+    let mut request = request_browser_text("radish.demo.store.write", note)?
+    Result.Ok(request.poll_text()?.is_some())
+}
+
+fn read(): Result<String> {
+    let mut request = request_browser_text("radish.demo.store.read", "")?
+    Result.Ok(request.poll_text()?.unwrap_or(String.new()))
+}
+
+Draft : App<Msg> {
+    fn view(&self): Element<Msg> {
+        column([
+            text<Msg>("Browser draft"),
+            text_input<Msg>(self.note.as_str(), "Planting note").named("Planting note").on_input(Msg.Edit).key("note"),
+            button("Save on this device").on_press(Msg.Save).key("save"),
+            button("Clear saved draft").on_press(Msg.Clear).key("clear"),
+            text<Msg>(self.status.as_str()).live_region().key("status"),
+        ]).padding(16.0).spacing(8.0)
+    }
+
+    fn update(&mut self, msg: Msg) {
+        match msg {
+            Msg.Edit(note) => {
+                self.note = note
+                self.status = String.from("Unsaved")
+            }
+            Msg.Save => {
+                if self.note.len() > 8192 {
+                    self.status = String.from("Draft is too long to save.")
+                    return
+                }
+                self.status = match write(self.note.as_str()) {
+                    Result.Ok(true) => String.from("Saved. Reload to restore it."),
+                    _ => String.from("Browser storage is not available."),
+                }
+            }
+            Msg.Clear => match write("") {
+                Result.Ok(true) => {
+                    self.note = String.new()
+                    self.status = String.from("Cleared the saved draft.")
+                }
+                _ => { self.status = String.from("Browser storage is not available.") }
+            }
+        }
+    }
+}
+
+fn main() {}
+
+js fn radish_web_start(width: f64, height: f64, scale: f64, flags: i32): i32 {
+    let model = match read() {
+        Result.Ok(note) => Draft { note, status: String.from("Saved drafts stay in this browser.") },
+        Result.Err(_) => Draft { note: String.new(), status: String.from("Browser storage is not available.") },
+    }
+    mount_browser<Draft, Msg>(model, width, height, scale, flags)
+}
+
+js fn radish_web_resize(width: f64, height: f64, scale: f64): i32 {
+    browser_resize(width, height, scale)
+}
+
+js fn radish_web_frame(delta_ms: f64): i32 {
+    browser_frame(delta_ms)
+}
+
+js fn radish_web_event(kind: i32, x: f64, y: f64, a: i32, b: i32): i32 {
+    browser_event(kind, x, y, a, b)
+}
+
+js fn radish_web_stop(): i32 {
+    browser_stop()
+}

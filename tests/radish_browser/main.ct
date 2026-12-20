@@ -1,0 +1,120 @@
+//! Browser integration fixture driven by a real web page, not a mocked renderer.
+use radish.{
+    App,
+    Effect,
+    Element,
+    browser_event,
+    browser_frame,
+    browser_resize,
+    browser_stop,
+    button,
+    checkbox,
+    column,
+    mount_browser,
+    row,
+    scroll,
+    text,
+    text_input,
+}
+
+enum Message : Clone {
+    Increment,
+    Toggle,
+    FocusName,
+    EditName(String),
+    Submit(String),
+    Timer,
+}
+
+struct Model {
+    count: i32,
+    checked: bool,
+    name: String,
+    submitted: usize,
+    last_submitted: String,
+    timer_fired: bool,
+}
+
+Model : App<Message> {
+    fn view(&self): Element<Message> {
+        column([
+            text<Message>(format("Count: {}", self.count).as_str()).live_region(),
+            row([
+                button("Increment").on_press(Message.Increment).key("increment"),
+                checkbox("Enabled", self.checked).on_press(Message.Toggle).key("checked"),
+                button("Focus name").on_press(Message.FocusName).key("focus-name"),
+            ]).spacing(10.0),
+            text_input<Message>(self.name.as_str(), "Type here")
+                .named("Guest name")
+                .key("name")
+                .width(260.0)
+                .on_input(Message.EditName)
+                .on_submit(Message.Submit),
+            text<Message>(format("Name: {}", self.name).as_str()).live_region(),
+            text<Message>(format("Submitted: {} {}", self.submitted, self.last_submitted).as_str()).live_region(),
+            text<Message>(if self.timer_fired { "Timer settled" } else { "Timer pending" }).live_region(),
+            scroll(column([
+                    text<Message>("Scroll start").height(32.0),
+                    text<Message>("Scroll line 2").height(32.0),
+                    text<Message>("Scroll line 3").height(32.0),
+                    text<Message>("Scroll line 4").height(32.0),
+                    text<Message>("Scroll line 5").height(32.0),
+                    text<Message>("Scroll end").height(32.0),
+                ])).named("Scrollable rows").key("scroll").width(270.0).height(70.0),
+        ]).padding(10.0).spacing(5.0)
+    }
+
+    fn init_effect(&mut self): Effect<Message> {
+        Effect<Message>.after(36, Message.Timer)
+    }
+
+    fn update_effect(&mut self, message: Message): Effect<Message> {
+        match message {
+            Message.Increment => { self.count += 1 }
+            Message.Toggle => { self.checked = !self.checked }
+            Message.FocusName => { return Effect<Message>.focus("name") }
+            Message.EditName(value) => { self.name = value }
+            Message.Submit(value) => {
+                self.submitted += 1
+                self.last_submitted = value
+            }
+            Message.Timer => { self.timer_fired = true }
+        }
+        Effect<Message>.none()
+    }
+}
+
+fn main() {}
+
+js fn radish_web_start(width: f64, height: f64, scale: f64, flags: i32): i32 {
+    mount_browser<Model, Message>(
+        Model {
+            count: 0,
+            checked: false,
+            name: String.new(),
+            submitted: 0,
+            last_submitted: String.new(),
+            timer_fired: false,
+        },
+        width,
+        height,
+        scale,
+        flags,
+    )
+}
+
+js fn radish_web_resize(width: f64, height: f64, scale: f64): i32 {
+    browser_resize(width, height, scale)
+}
+
+js fn radish_web_frame(delta_ms: f64): i32 {
+    browser_frame(delta_ms)
+}
+
+js fn radish_web_event(kind: i32, x: f64, y: f64, a: i32, b: i32): i32 {
+    browser_event(kind, x, y, a, b)
+}
+
+js fn radish_web_stop(): i32 {
+    browser_stop()
+}
