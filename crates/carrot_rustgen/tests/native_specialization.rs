@@ -72,10 +72,19 @@ fn generated(json: &str, specs: &[&str]) -> Result<Output, String> {
 
 fn compile(dir: &Path, shim: &Output, assertion: &str) -> Process {
     fs::write(dir.join("generated.rs"), format!("{}\nfn main() {{ {assertion} }}\n", shim.shim_source)).unwrap();
-    cargo_tool(dir, "rustc")
-        .args(["--edition", "2024", "generated.rs", "--extern", "fixture=libfixture.rlib"])
-        .output()
-        .unwrap()
+    let mut rustc = cargo_tool(dir, "rustc");
+    rustc.args(["--edition", "2024", "generated.rs", "--extern", "fixture=libfixture.rlib"]);
+    // rustc is invoked directly, so it does not read Cargo's MSVC linker override.
+    // Forward it to avoid accidentally selecting Git for Windows' link.exe.
+    if cfg!(all(target_os = "windows", target_env = "msvc", target_arch = "x86_64"))
+        && let Some(linker) = std::env::var_os("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER")
+        && !linker.is_empty()
+    {
+        let mut option = std::ffi::OsString::from("linker=");
+        option.push(linker);
+        rustc.arg("-C").arg(option);
+    }
+    rustc.output().unwrap()
 }
 
 #[test]

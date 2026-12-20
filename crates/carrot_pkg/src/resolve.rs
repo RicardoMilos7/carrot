@@ -102,7 +102,12 @@ pub struct SyncPlan {
 impl SyncPlan {
     /// Refuse to overwrite a lockfile changed while this command was resolving or verifying other artifacts.
     pub fn publish(self) -> Result<Synced, String> {
-        if lockfile::read(&self.dir)? != self.existing {
+        let current = lockfile::read(&self.dir)?;
+        // Parallel commands may have resolved the same graph and already published it.
+        if current.as_ref() == Some(&self.wanted) {
+            return Ok(Synced::UpToDate);
+        }
+        if current != self.existing {
             return Err("carrot.lock changed during dependency preparation; retry the command".into());
         }
         if self.status == Synced::Wrote {
@@ -996,6 +1001,24 @@ mod tests {
         assert_eq!(fs::read_to_string(app.join("carrot.lock")).unwrap(), lock.render(), "--locked wrote the file");
         assert_eq!(sync(&app, false).unwrap(), Synced::Wrote);
         assert_eq!(sync(&app, true).unwrap(), Synced::UpToDate);
+    }
+
+    #[test]
+    fn concurrent_lock_publication_accepts_only_the_same_graph() {
+        let s = Scratch::new("concurrent");
+        let app = s.package("app", "[package]\nname = \"app\"\nversion = \"1.0.0\"\n");
+        let wanted = resolve(&app, None, None, false).unwrap().lock;
+        let planned = || SyncPlan { dir: app.clone(), existing: None, wanted: wanted.clone(), status: Synced::Wrote };
+        let first = planned();
+        let same = planned();
+        let changed = planned();
+        assert_eq!(first.publish().unwrap(), Synced::Wrote);
+        assert_eq!(same.publish().unwrap(), Synced::UpToDate);
+        let mut other = wanted.clone();
+        other.packages[0].version = Some("2.0.0".into());
+        write(&app, &other).unwrap();
+        assert!(changed.publish().unwrap_err().contains("changed during dependency preparation"));
+        assert_eq!(lockfile::read(&app).unwrap(), Some(other));
     }
 
     #[test]
