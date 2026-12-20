@@ -18,13 +18,12 @@ system, with no runtime to install.
 
 ## Start an app
 
-For a single-window app with default settings, annotate a zero-argument
-factory that returns your initial model. The same factory can serve as the
-entry point for a [browser build](../browser/) if the app uses portable
-services.
+A single model factory can start the app on desktop and in the
+[browser](../browser/). Set each target’s options in Carrot; neither target
+needs a handwritten entry point.
 
 ```carrot no-run
-use radish.{App, Element, button}
+use radish.{App, BrowserOptions, BrowserRenderMode, Element, RenderMode, RunOptions, button}
 
 struct Counter { count: i32 }
 
@@ -38,32 +37,35 @@ Counter : App<i32> {
     }
 }
 
-#[radish_app(Counter, i32)]
-fn init(): Counter {
-    Counter { count: 0 }
-}
-```
-
-On desktop, the generated `main` opens the window and runs the app.
-To customize it without writing a `main`, add `desktop: desktop_options`
-to the annotation and define a factory returning `RunOptions`. Add
-`RunOptions` and `RenderMode` to the Radish imports:
-
-```carrot fragment
-#[radish_app(Counter, i32, desktop: desktop_options)]
-fn init(): Counter {
-    Counter { count: 0 }
-}
-
 fn desktop_options(): RunOptions<Counter, i32> {
     RunOptions<Counter, i32>.new("My Counter")
         .logical_size(400, 240)
-        .render_mode(RenderMode.Software)
+        .render_mode(RenderMode.Gpu)
+}
+
+fn browser_options(): BrowserOptions {
+    BrowserOptions.new()
+        .size(400, 240)
+        .renderer(BrowserRenderMode.Canvas2d)
+}
+
+#[radish_app(Counter, i32, desktop: desktop_options, browser: browser_options)]
+fn new_counter(): Counter {
+    Counter { count: 0 }
 }
 ```
 
-This factory is called only on desktop. For a custom event loop, use a
-manual entry instead.
+Save it as `counter.ct`. Use `carrot run counter.ct` on desktop, or
+`carrot build --target wasm32-browser counter.ct -o dist/counter.wasm` for
+a [browser host](../browser/). This desktop example requires a GPU; change
+`RenderMode.Gpu` to `RenderMode.Auto` for fallback. The browser build uses
+Canvas 2D and a default 400×240 CSS-pixel viewport, unless its host overrides
+those defaults. Each target calls only its own config factory.
+
+The factory name is up to you, except `main`. Omit either config argument
+for default settings on that target, or use
+`#[radish_app(Counter, i32)]` for defaults on both. Use a manual entry
+point only if you need to own the event loop.
 
 ## Choose a backend
 

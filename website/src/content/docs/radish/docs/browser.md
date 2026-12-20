@@ -81,7 +81,8 @@ fn browser_options(): BrowserOptions {
 }
 ```
 
-The same annotation can take both `desktop:` and `browser:` factories.
+See the [complete configurable counter](../desktop/#start-an-app) for
+both `desktop:` and `browser:` factories on one annotation.
 Only the selected target calls its factory. The size is in CSS pixels;
 zero leaves that axis up to the host. A host can explicitly override
 the renderer, and can supply its own inline canvas sizing. Host capabilities
