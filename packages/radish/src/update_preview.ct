@@ -61,7 +61,7 @@ UpdatePreview {
                         return UpdatePreviewStatus.Malformed
                     }
                     let result = if version > self.current {
-                        UpdatePreviewStatus.Newer(chosen.clone())
+                        UpdatePreviewStatus.Newer(chosen)
                     } else {
                         UpdatePreviewStatus.Current
                     }

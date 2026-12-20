@@ -47,3 +47,18 @@ model tests, and host-only tests do not replace these suites.
 
 Record the platform, backend, and runtime version with each result. Do not
 mark an unavailable adapter or a killed test as passing.
+
+## Implementation still open
+
+- Native child views need real platform providers; the app-host API alone
+  does not embed a native view.
+- Desktop rich clipboard needs native adapters. Browser adapters are opt-in
+  and require a trusted user gesture.
+- The worker request ledger needs a host transport before it can dispatch
+  background work.
+- The video surface and WebVTT preview need a decoder and an audio pipeline
+  for standalone playback.
+- The PDF exporter covers bounded Latin text and vector primitives, not
+  general font embedding or document export.
+
+These are follow-up implementation items, not just missing test results.

@@ -197,7 +197,7 @@ Popover {
     ): Element<M> {
         let mut options = self
         options.inherit_anchor_actions = true
-        options.show(context.view(build), dismiss)
+        options.show(build(context.get()), dismiss)
     }
 
     // Keep composition inside the window-level panel, but let compound

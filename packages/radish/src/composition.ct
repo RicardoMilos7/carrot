@@ -146,6 +146,8 @@ priv fn map_item<M, N>(item: Element<M>, route: &Shared<Fn(M): N>): Element<N> {
         inset: item.inset,
         gap: item.gap,
         tracks: item.tracks,
+        grid_columns: item.grid_columns,
+        grid_rows: item.grid_rows,
         position: item.position,
         revision: item.revision,
         deferred: map_deferred(item.deferred, route),

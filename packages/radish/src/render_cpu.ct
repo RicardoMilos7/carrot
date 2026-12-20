@@ -418,13 +418,14 @@ fn paint_rgb565_rows(frame: &DisplayList, dirty: Scissor, sink: FnMut(i32, i32, 
     for y in region.top..region.bottom {
         let span = Scissor.new(region.left, y, region.right, y + 1)
         clear_region(&mut row, stride, Scissor.new(region.left, 0, region.right, 1), background)
-        for q in &frame.commands {
+        for slot in 0..frame.commands.len() {
+            let q = frame.commands[slot]
             let area = span.intersect(q.extent())
             if !area.empty() {
                 let color = unpack(q.color)
                 match q.image {
-                    Option.None => fill_rect(&mut row, stride, area, *q, color, y),
-                    Option.Some(slot) => blit(&mut row, stride, area, *q, color, frame.images[slot].get(), y),
+                    Option.None => fill_rect(&mut row, stride, area, q, color, y),
+                    Option.Some(slot) => blit(&mut row, stride, area, q, color, frame.images[slot].get(), y),
                 }
             }
         }
@@ -444,8 +445,8 @@ fn backdrop_pixels(frame: &DisplayList, area: Scissor): Image {
     let height = area.bottom - area.top
     let stride = width as usize * 4
     let mut image = Image.filled(width as u32, height as u32, unpack(frame.background)).unwrap()
-    for original in &frame.commands {
-        let q = *original
+    for slot in 0..frame.commands.len() {
+        let q = frame.commands[slot]
         let hit = q.extent().intersect(area)
         if !hit.empty() {
             let mut local = q

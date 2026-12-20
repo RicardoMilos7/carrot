@@ -261,7 +261,7 @@ DisplayList {
             self.rect(x, y, width, height, 0.0, fallback | 255)
             return
         }
-        let blurred_layer = blurred(&backdrop_pixels(self, padded), spread as usize)
+        let blurred_layer = blurred(&backdrop_pixels(&*self, padded), spread as usize)
         self.save()
         self.clip(x, y, width, height)
         self.image(
