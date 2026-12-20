@@ -1,0 +1,263 @@
+//! A local shortcut settings page. Commands have stable IDs and scopes, and a
+//! shortcut may take two strokes, such as Control+K then S. Choose Change,
+//! press the new shortcut in the recorder, and choose Save; a conflict is
+//! explained and nothing changes. The menu labels follow every change, and the
+//! settings are saved as text. Nothing here registers OS-wide shortcuts.
+use radish.{
+    App,
+    Driver,
+    Effect,
+    Element,
+    Input,
+    Key,
+    KeyChord,
+    KeyRecorder,
+    KeyStroke,
+    Keymap,
+    KeymapEvent,
+    Modifiers,
+    RunOptions,
+    button,
+    column,
+    column_of,
+    row,
+    text,
+    text_input,
+}
+
+enum Msg : Clone {
+    Keys(KeymapEvent),
+    Change(u32),
+    Stroke(KeyStroke),
+    Save,
+    Cancel,
+    Reset(u32),
+    Typed(String),
+}
+
+struct Settings {
+    keymap: Keymap,
+    recorder: Option<KeyRecorder>,
+    problem: String,
+    ran: List<String>,
+    note: String,
+    // What the app would write to its settings file.
+    saved: String,
+}
+
+const SAVE_ALL: u32 = 1
+const FIND: u32 = 2
+const FIND_HERE: u32 = 3
+const FOLD: u32 = 4
+
+fn primary(c: char): KeyStroke {
+    KeyStroke.primary(c)
+}
+
+fn plain(c: char): KeyStroke {
+    KeyStroke.new(c, Modifiers.none())
+}
+
+Settings {
+    fn new(saved: str): Settings {
+        let mut keymap = Keymap.new()
+        keymap.register(SAVE_ALL, "", "Save all", Option.Some(KeyChord.new(primary('k')).then(plain('s')))).unwrap()
+        keymap.register(FIND, "", "Find", Option.Some(KeyChord.new(primary('f')))).unwrap()
+        keymap.register(FIND_HERE, "note", "Find in note", Option.Some(KeyChord.new(primary('f')))).unwrap()
+        keymap.register(FOLD, "note", "Fold", Option.Some(KeyChord.new(primary('k')).then(plain('f')))).unwrap()
+        // A damaged file keeps the defaults.
+        let _ = keymap.restore(saved)
+        Settings {
+            saved: keymap.encode(),
+            keymap,
+            recorder: Option.None,
+            problem: String.new(),
+            ran: List<String>.new(),
+            note: String.new(),
+        }
+    }
+
+    fn name(&self, id: u32): String {
+        if let Option.Some(title) = self.keymap.title(id) {
+            title.to_string()
+        } else {
+            String.new()
+        }
+    }
+
+    /// The labels a menu would show now.
+    fn menu_labels(&self): List<String> {
+        let mut out = List<String>.new()
+        for id in self.keymap.commands() {
+            let item = self.keymap.menu_command(id).unwrap()
+            out.push(item.label.clone())
+        }
+        out
+    }
+
+    fn line(&self, id: u32): Element<Msg> {
+        let shortcut = if let Option.Some(chord) = self.keymap.chord(id) { chord.label() } else { "None".to_string() }
+        let title = self.keymap.title(id) orelse ""
+        row([
+            text<Msg>("{title}: {shortcut}").key("label").width(300.0),
+            button("Change")
+                .on_press(Msg.Change(id))
+                .key("change")
+                .named("Change shortcut for {title}")
+                .width(90.0)
+                .height(28.0),
+            button("Reset")
+                .on_press(Msg.Reset(id))
+                .key("reset")
+                .named("Reset shortcut for {title}")
+                .width(80.0)
+                .height(28.0),
+        ]).spacing(8.0).key("command-{id}".as_str())
+    }
+}
+
+Settings : App<Msg> {
+    fn view(&self): Element<Msg> {
+        let mut rows = List<Element<Msg>>.new()
+        for id in self.keymap.commands() {
+            rows.push(self.line(id))
+        }
+        if let Option.Some(recorder) = self.recorder {
+            let shown = if let Option.Some(chord) = recorder.chord() {
+                chord.label()
+            } else {
+                "Press a shortcut".to_string()
+            }
+            let field = KeyRecorder.capture<Msg>(
+                text<Msg>(shown.as_str()).key("recorder").named("New shortcut").tab_stop().autofocus(),
+                Msg.Stroke,
+            )
+            rows.push(
+                row(
+                    [
+                        field.width(300.0),
+                        button("Save").on_press(Msg.Save).key("save").width(90.0).height(28.0),
+                        button("Cancel").on_press(Msg.Cancel).key("cancel").width(80.0).height(28.0),
+                    ],
+                ).spacing(8.0),
+            )
+        }
+        rows.push(text<Msg>(self.problem.as_str()).key("problem").live_region())
+        let note = self.keymap.scope(
+            "note",
+            text_input<Msg>(self.note.as_str(), "Note").key("note").on_input(Msg.Typed),
+            Msg.Keys,
+        )
+        rows.push(note)
+        self.keymap.root(column_of(rows).padding(12.0).spacing(8.0), Msg.Keys)
+    }
+
+    fn update_effect(&mut self, message: Msg): Effect<Msg> {
+        match message {
+            Msg.Keys(event) => {
+                if let Option.Some(id) = self.keymap.update(event) {
+                    let name = self.name(id)
+                    self.ran.push(name)
+                }
+                return self.keymap.effect(event, Msg.Keys)
+            }
+            Msg.Change(id) => {
+                self.keymap.cancel()
+                self.recorder = Option.Some(KeyRecorder.new(id))
+                self.problem = String.new()
+            }
+            Msg.Stroke(stroke) => {
+                if let Option.Some(mut recorder) = self.recorder {
+                    recorder.press(stroke)
+                    self.recorder = Option.Some(recorder)
+                }
+            }
+            Msg.Save => {
+                let recorder = self.recorder orelse return Effect<Msg>.none()
+                match self.keymap.rebind(recorder.id, recorder.chord()) {
+                    Result.Ok(()) => {
+                        self.recorder = Option.None
+                        self.problem = String.new()
+                        self.saved = self.keymap.encode()
+                    }
+                    Result.Err(problem) => self.problem = "Not saved: {problem}",
+                }
+            }
+            Msg.Cancel => {
+                self.recorder = Option.None
+                self.problem = String.new()
+            }
+            Msg.Reset(id) => {
+                let _ = self.keymap.reset(id)
+                self.saved = self.keymap.encode()
+            }
+            Msg.Typed(value) => self.note = value,
+        }
+        Effect<Msg>.none()
+    }
+}
+
+fn mods(ctrl: bool): Modifiers {
+    let mut out = Modifiers.none()
+    out.ctrl = ctrl
+    out
+}
+
+// A key and, when it types, its character, as a platform sends them.
+fn strike(ui: &mut Driver<Settings, Msg>, key: char, ctrl: bool) {
+    let _ = ui.program.dispatch(Input.KeyDown(Key.Letter(key), mods(ctrl)))
+    if !ctrl {
+        let _ = ui.program.dispatch(Input.Text(key.to_string()))
+    }
+    let _ = ui.input(Input.KeyUp(Key.Letter(key), mods(ctrl)))
+}
+
+fn record(ui: &mut Driver<Settings, Msg>, id: u32, strokes: [(char, bool); 2]) {
+    let row = ui.find_key("command-{id}".as_str()).unwrap()
+    let change = ui.find_key_in(row, "change").unwrap()
+    assert(ui.click_id(change))
+    assert(ui.focus("recorder"))
+    for (key, ctrl) in strokes {
+        let _ = ui.press(Key.Letter(key), mods(ctrl))
+    }
+    assert(ui.click("save"))
+}
+
+test "a two-stroke shortcut is remapped, kept in the menu and saved" {
+    let mut ui = Driver<Settings, Msg>.new(Settings.new(""), 560.0, 420.0)
+    assert_eq(ui.program.model.menu_labels()[0].as_str(), "Save all (Ctrl+K S)")?
+    record(&mut ui, SAVE_ALL, [('j', true), ('s', false)])
+    assert_eq(ui.program.model.menu_labels()[0].as_str(), "Save all (Ctrl+J S)")?
+    assert(ui.program.model.problem.is_empty())?
+    assert(ui.focus("note"))?
+    strike(&mut ui, 'j', true)
+    strike(&mut ui, 's', false)
+    assert_eq(ui.program.model.ran, List<String>.from(["Save all".to_string()]))?
+    assert(ui.program.model.note.is_empty())?
+    // A restart reads the saved settings.
+    let again = Settings.new(ui.program.model.saved.as_str())
+    assert_eq(again.menu_labels()[0].as_str(), "Save all (Ctrl+J S)")?
+}
+
+test "a conflicting shortcut is explained and changes nothing" {
+    let mut ui = Driver<Settings, Msg>.new(Settings.new(""), 560.0, 420.0)
+    let before = ui.program.model.saved.clone()
+    record(&mut ui, FIND, [('k', true), ('k', true)])
+    record(&mut ui, FIND, [('j', true), ('k', true)])
+    // Control+K alone would hide Save all's first stroke.
+    let row = ui.find_key("command-2").unwrap()
+    let change = ui.find_key_in(row, "change").unwrap()
+    assert(ui.click_id(change))?
+    assert(ui.focus("recorder"))?
+    let _ = ui.press(Key.Letter('k'), mods(true))
+    assert(ui.click("save"))?
+    assert(ui.program.model.problem.as_str().starts_with("Not saved:"))?
+    assert(ui.find_key("recorder").is_some())?
+    assert(ui.click("cancel"))?
+    assert_eq(ui.program.model.menu_labels()[1].as_str(), "Find (Ctrl+J Ctrl+K)")?
+    assert(before != ui.program.model.saved)?
+}
+
+fn main(): Result<()> {
+    RunOptions<Settings, Msg>.new("Shortcut settings").logical_size(560, 420).open(Settings.new(""))?.run()
+}

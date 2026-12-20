@@ -1,0 +1,288 @@
+//! Opt-in, payload-free timeline of a program's effects. Records hold numbers
+//! and enums only, so no message, key, scope name, URL, path, or model value
+//! can reach an export.
+
+priv use std.mem
+
+priv use app.{Poll, Subscription}
+
+/// What kind of work a trace record describes. `Clock` is an elapsed-time timer.
+///
+/// ```
+/// use radish.EffectKind
+/// assert(EffectKind.Request != EffectKind.Stream)
+/// ```
+enum EffectKind : Copy, Clone, Eq, Debug {
+    Timer,
+    Clock,
+    Request,
+    Stream,
+}
+
+/// One step in the life of an effect. `Superseded` means that newer work took
+/// the same key. `Settled` means that a producer finished, and `Stale` that its
+/// late reply was dropped instead of reaching `update`.
+///
+/// ```
+/// use radish.EffectStage
+/// assert(EffectStage.Superseded != EffectStage.Cancelled)
+/// ```
+enum EffectStage : Copy, Clone, Eq, Debug {
+    Started,
+    Superseded,
+    Cancelled,
+    Settled,
+    Delivered,
+    Stale,
+}
+
+/// One record of an effect timeline. `step` orders records and `at_ms` is the
+/// program's logical clock, never wall time. `token` identifies the work,
+/// `scope` its child scope (0 is the root), and `slot` its key in that scope
+/// (0 has no key). Handles are counters and reveal no name.
+///
+/// ```
+/// # use radish.{App, Effect, EffectStage, Element, Program, text}
+/// # struct Model {}
+/// # Model : App<i32> { fn view(&self): Element<i32> { text<i32>("Ready") } }
+/// let mut program = Program<Model, i32>.new(Model {}, 120.0, 60.0)
+/// program.trace_effects(16)
+/// program.submit(Effect<i32>.debounce("save", 50, 1))
+/// let record = program.effect_trace().unwrap().records()[0]
+/// assert_eq(record.stage, EffectStage.Started)
+/// assert_eq(record.slot, 1)
+/// ```
+struct EffectRecord : Copy, Clone, Eq, Debug {
+    step: u64,
+    at_ms: u64,
+    token: usize,
+    scope: usize,
+    slot: usize,
+    kind: EffectKind,
+    stage: EffectStage,
+}
+
+priv struct Known {
+    scope: String,
+    key: Option<String>,
+    handle: usize,
+}
+
+priv struct Live {
+    token: usize,
+    scope: usize,
+    slot: usize,
+    kind: EffectKind,
+}
+
+/// A bounded effect timeline. The newest records stay; `dropped` counts the
+/// older ones. Read it with `Program.effect_trace`.
+///
+/// ```
+/// # use radish.{App, Effect, Element, Program, text}
+/// # struct Model {}
+/// # Model : App<i32> { fn view(&self): Element<i32> { text<i32>("Ready") } }
+/// let mut program = Program<Model, i32>.new(Model {}, 120.0, 60.0)
+/// program.trace_effects(16)
+/// program.submit(Effect<i32>.debounce("secret name", 50, 1))
+/// let text = program.effect_trace().unwrap().export()
+/// assert_eq(text.as_str(), "0 @0ms timer #1 scope 0 slot 1 started\n")
+/// ```
+struct EffectTrace {
+    priv capacity: usize,
+    priv entries: List<EffectRecord>,
+    priv lost: u64,
+    priv next_step: u64,
+    priv next_handle: usize,
+    priv now: u64,
+    priv names: List<Known>,
+    priv live: List<Live>,
+}
+
+EffectTrace {
+    priv fn new(capacity: usize): EffectTrace {
+        EffectTrace {
+            capacity: capacity.max(1),
+            entries: List<EffectRecord>.new(),
+            lost: 0,
+            next_step: 0,
+            next_handle: 1,
+            now: 0,
+            names: List<Known>.new(),
+            live: List<Live>.new(),
+        }
+    }
+
+    /// Records in delivery order, oldest first.
+    fn records(&self): &List<EffectRecord> {
+        &self.entries
+    }
+
+    /// Older records discarded to stay inside the capacity.
+    fn dropped(&self): u64 {
+        self.lost
+    }
+
+    /// One line per record, safe to attach to a bug report. It holds no keys,
+    /// scope names, messages, or other application text.
+    fn export(&self): String {
+        let mut out = String.new()
+        if self.lost != 0 {
+            out.push_str("{self.lost} earlier records dropped\n")
+        }
+        for item in self.entries {
+            let kind = match item.kind {
+                EffectKind.Timer => "timer",
+                EffectKind.Clock => "clock",
+                EffectKind.Request => "request",
+                EffectKind.Stream => "stream",
+            }
+            let stage = match item.stage {
+                EffectStage.Started => "started",
+                EffectStage.Superseded => "superseded",
+                EffectStage.Cancelled => "cancelled",
+                EffectStage.Settled => "settled",
+                EffectStage.Delivered => "delivered",
+                EffectStage.Stale => "stale",
+            }
+            out.push_str(
+                "{item.step} @{item.at_ms}ms {kind} #{item.token} scope {item.scope} slot {item.slot} {stage}\n",
+            )
+        }
+        out
+    }
+
+    // Handles are never reused. A forgotten name gets a new one if it returns.
+    priv fn handle(&mut self, scope: str, key: &Option<String>): usize {
+        for known in self.names {
+            if known.scope.as_str() == scope && known.key == *key {
+                return known.handle
+            }
+        }
+        if self.names.len() >= self.capacity.saturating_mul(2) {
+            let _ = self.names.remove(0)
+        }
+        let handle = self.next_handle
+        self.next_handle += 1
+        self.names.push(Known { scope: scope.to_string(), key: (*key).clone(), handle })
+        handle
+    }
+
+    priv fn enroll(&mut self, token: usize, kind: EffectKind, scope: str, key: &Option<String>) {
+        let place: usize = if scope.is_empty() { 0 } else { self.handle(scope, &Option.None) }
+        let slot: usize = if key.is_some() { self.handle(scope, key) } else { 0 }
+        self.live.push(Live { token, scope: place, slot, kind })
+    }
+
+    priv fn mark(&mut self, token: usize, stage: EffectStage) {
+        for item in self.live {
+            if item.token != token {
+                continue
+            }
+            let record = EffectRecord {
+                step: self.next_step,
+                at_ms: self.now,
+                token,
+                scope: item.scope,
+                slot: item.slot,
+                kind: item.kind,
+                stage,
+            }
+            self.next_step += 1
+            if self.entries.len() >= self.capacity {
+                let _ = self.entries.remove(0)
+                self.lost += 1
+            }
+            self.entries.push(record)
+            return
+        }
+    }
+
+    priv fn forget(&mut self, token: usize) {
+        for i in 0..self.live.len() {
+            if self.live[i].token == token {
+                let _ = self.live.remove(i)
+                return
+            }
+        }
+    }
+}
+
+// Late requests kept only to observe that their reply is suppressed.
+priv const LATE: usize = 32
+
+// The queue owns at most one of these, only while a program is traced.
+struct EffectTracer<M> {
+    log: EffectTrace,
+    priv watch: bool,
+    priv late: List<Subscription<M>>,
+}
+
+EffectTracer<M> {
+    fn new(capacity: usize, watch: bool): EffectTracer<M> {
+        EffectTracer<M> { log: EffectTrace.new(capacity), watch, late: List<Subscription<M>>.new() }
+    }
+
+    fn set_now(&mut self, now: u64) {
+        self.log.now = now
+    }
+
+    fn enroll(&mut self, token: usize, kind: EffectKind, scope: str, key: &Option<String>) {
+        self.log.enroll(token, kind, scope, key)
+    }
+
+    fn mark(&mut self, token: usize, stage: EffectStage) {
+        self.log.mark(token, stage)
+    }
+
+    fn finish(&mut self, token: usize, stage: EffectStage) {
+        self.log.mark(token, stage)
+        self.log.forget(token)
+    }
+
+    fn watching(&self): bool {
+        !self.late.is_empty()
+    }
+
+    // Streams close at once: their producers may wait for that.
+    fn retire(&mut self, source: Subscription<M>, stage: EffectStage) {
+        self.log.mark(source.id, stage)
+        if !self.watch || !source.once {
+            self.log.forget(source.id)
+            return
+        }
+        if self.late.len() >= LATE {
+            let oldest = self.late.remove(0)
+            self.log.forget(oldest.id)
+        }
+        self.late.push(source)
+    }
+
+    // A late reply is dropped here. It never reaches the model.
+    fn poll_late(&mut self) {
+        let mut i: usize = 0
+        while i < self.late.len() {
+            let settled = match self.late[i].source.poll() {
+                Poll.Ready(_) => Option.Some(true),
+                Poll.Closed => Option.Some(false),
+                Poll.Pending => Option.None,
+            }
+            if let Option.Some(replied) = settled {
+                let token = self.late.remove(i).id
+                self.log.mark(token, EffectStage.Settled)
+                if replied {
+                    self.log.mark(token, EffectStage.Stale)
+                }
+                self.log.forget(token)
+            } else {
+                i += 1
+            }
+        }
+    }
+
+    fn drop_late(&mut self) {
+        for source in mem.take(&mut self.late).into_iter() {
+            self.log.forget(source.id)
+        }
+    }
+}

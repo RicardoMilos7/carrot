@@ -355,3 +355,25 @@ WIN11 to WIN16 are tested by `packages/window/src/desktop_service_tests.ct`, by
 `CARROT_WINDOW_BACKEND=headless CARROT_UI_TEST_DESKTOP=1`, and by the pure-Carrot
 transport tests that `python3 tests/check_native_window.py` runs for the host. The
 manual checks are in `docs/desktop-verification-1639-1759.md`.
+
+## Pen contacts (#1884)
+
+**WIN17 (Pen contacts).** `WindowEvent.Pen(PenEvent)` reports one sample of a
+pen touching the surface: a stable `id` from `TouchPhase.Started` to `Ended` or
+`Cancelled`, a physical position, and optional `pressure` (0 to 1), `tilt`
+(degrees from vertical, each from -90 to 90: positive to the right and toward
+the user) and `PenTool` (`Pen` or `Eraser`). `None` means the device or the
+platform did not report the value, never zero. A pen event replaces the mouse
+events that the system would emulate for the same contact. Hovering, and a
+contact that starts with the barrel button held, stay mouse events, so right
+clicks and hover still work. Only the Win32 backend reports pens
+(`WM_POINTER*` with `POINTER_PEN_INFO`); it sets capability bit 2097152 in
+`NativeEventLoop.capabilities`. X11, Wayland and Cocoa report no pen events and
+leave the bit clear; their pens keep arriving as mouse input.
+
+Fixture coverage is in `native_win32_tests.ct` (decoding and the emulated mouse
+filter) and in Radish's `pen_tests.ct`. A real tablet is checked by hand: open
+`packages/radish/examples/capabilities.ct` or any app that claims pen strokes,
+draw with the tip and the eraser, hover, and press with the barrel button. The
+first two must arrive as pen contacts with pressure, the last two as mouse
+input. This was not verified with physical hardware for this change.

@@ -130,6 +130,7 @@ fn paint_overlay<M>(frame: &mut DisplayList, atlas: &mut TextAtlas, theme: &Them
         } else {
             tree.height - h
         }
+        tree.record_tooltip(index, Rect.new(x, y, w, h))
         frame.save()
         frame.clip(0.0, 0.0, tree.width, tree.height)
         frame.rect(x, y, w, h, theme.radius, theme.text)

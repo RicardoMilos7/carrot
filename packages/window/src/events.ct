@@ -310,6 +310,44 @@ struct TouchEvent : Copy, Clone, Eq, Debug {
     force: Option<f64>,
 }
 
+/// Which end of a pen touches the surface.
+enum PenTool : Copy, Clone, Eq, Debug {
+    Pen,
+    Eraser,
+}
+
+/// One pen contact sample. `None` means that the device or platform did not
+/// report the value. It does not mean zero.
+///
+/// The contact replaces the mouse events that the system would emulate for it.
+/// Hovering, and a contact that starts with the barrel button held, stay mouse
+/// events. Only Win32 reports pens; see `NativeEventLoop.capabilities`.
+///
+/// ```
+/// use window.{PenEvent, PhysicalPosition, TouchPhase}
+/// let sample = PenEvent {
+///     id: 1,
+///     phase: TouchPhase.Started,
+///     position: PhysicalPosition.new(10, 20),
+///     pressure: Option.Some(0.5),
+///     tilt: Option.None,
+///     tool: Option.None,
+/// }
+/// assert(sample.tilt.is_none())
+/// ```
+struct PenEvent : Copy, Clone, Eq, Debug {
+    /// Stays the same from `Started` to `Ended` or `Cancelled`.
+    id: u64,
+    phase: TouchPhase,
+    position: PhysicalPosition,
+    /// From 0 to 1.
+    pressure: Option<f64>,
+    /// Degrees from vertical, each from -90 to 90: positive to the right, and
+    /// positive toward the user.
+    tilt: Option<(f64, f64)>,
+    tool: Option<PenTool>,
+}
+
 /// Unique identifier for a connected gamepad.
 struct GamepadId : Copy, Clone, Eq, Hash, Debug {
     raw: u32,
@@ -419,6 +457,7 @@ enum WindowEvent : Clone, Eq, Debug {
         modifiers: Modifiers,
     },
     Touch(TouchEvent),
+    Pen(PenEvent),
     Gamepad(GamepadEvent),
     DragDrop(DragDropEvent),
     /// Signed, fractional physical-pixel movement while a native pointer lock

@@ -1139,6 +1139,120 @@ license = "GPU-LICENSE.txt"
                 self.assertEqual(artifact.read_bytes(), expected.read_bytes())
         self.assertEqual(len(list(self.output.iterdir())), 2)
 
+    def flatpak_inputs(self, folder):
+        names = sorted(path.name for path in folder.iterdir())
+        manifest = json.loads((folder / "org.example.field-notes.json").read_text(encoding="utf-8"))
+        sums = {}
+        for line in (folder / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+            digest, name = line.split("  ")
+            sums[name] = digest
+        for name in names:
+            if name != "SHA256SUMS":
+                self.assertEqual(hashlib.sha256((folder / name).read_bytes()).hexdigest(), sums[name], name)
+        return names, manifest, sums
+
+    def test_dist_flatpak_snapshots_its_inputs_and_grants_no_network_or_home(self):
+        explicit = self.root / "explicit flatpak"
+        explicit.mkdir()
+        self.output.mkdir()
+        stage_path = self.root / "stage"
+        stage.stage_project(self.manifest, stage_path, self.target, executable=self.artifact)
+        expected, checksum, manifest_digest = stage.flatpak(stage_path, explicit)
+        result = self.dist_cli("flatpak", "--sha256", manifest_digest)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"Flatpak manifest SHA-256: {checksum}", result.stdout)
+        folder = self.output / "org.example.field-notes-1.2.3-linux-x86_64-flatpak"
+        self.assertEqual(folder.name, expected.name)
+        names, manifest, sums = self.flatpak_inputs(folder)
+        self.assertEqual(names, ["SHA256SUMS", "field_notes-1.2.3-linux-x86_64.tar.gz", "org.example.field-notes.desktop",
+                                 "org.example.field-notes.json", "org.example.field-notes.svg"])
+        # The same inputs give the same bytes.
+        for name in names:
+            self.assertEqual((folder / name).read_bytes(), (expected / name).read_bytes(), name)
+        self.assertEqual(sums["org.example.field-notes.json"], checksum)
+        self.assertEqual(manifest["id"], "org.example.field-notes")
+        self.assertEqual(manifest["command"], "field_notes")
+        self.assertEqual(manifest["finish-args"], ["--share=ipc", "--socket=wayland", "--socket=fallback-x11", "--device=dri"])
+        module = manifest["modules"][0]
+        self.assertEqual(module["buildsystem"], "simple")
+        archive_source, script, desktop, icon = module["sources"]
+        self.assertEqual((archive_source["type"], archive_source["path"]), ("archive", "field_notes-1.2.3-linux-x86_64.tar.gz"))
+        self.assertEqual(archive_source["sha256"], sums[archive_source["path"]])
+        self.assertEqual(script["commands"], ['exec /app/lib/org.example.field-notes/run "$@"'])
+        self.assertEqual(desktop["sha256"], sums["org.example.field-notes.desktop"])
+        self.assertEqual(icon["path"], "org.example.field-notes.svg")
+        self.assertIn("install -Dm644 org.example.field-notes.svg /app/share/icons/hicolor/scalable/apps/"
+                      "org.example.field-notes.svg", module["build-commands"])
+        entry = (folder / "org.example.field-notes.desktop").read_text(encoding="utf-8")
+        self.assertIn("Exec=field_notes\n", entry)
+        self.assertIn("Name=Field Notes\n", entry)
+        # No source is fetched from the network.
+        for source in module["sources"]:
+            self.assertNotIn("url", source)
+        # A second run never overwrites.
+        result = self.dist_cli("flatpak")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("refusing to overwrite", result.stderr)
+
+    def test_flatpak_permissions_are_explicit_and_bounded(self):
+        self.output.mkdir()
+        result = self.dist_cli("flatpak", "--flatpak-permission", "network", "--flatpak-permission", "audio",
+                               "--flatpak-permission", "network")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        folder = self.output / "org.example.field-notes-1.2.3-linux-x86_64-flatpak"
+        _, manifest, _ = self.flatpak_inputs(folder)
+        self.assertEqual(manifest["finish-args"][4:], ["--share=network", "--socket=pulseaudio"])
+        self.assertNotIn("--filesystem=home", manifest["finish-args"])
+        for kind, flags, error in (
+            ("flatpak", ("--flatpak-permission", "devices"), "invalid choice"),
+            ("archive", ("--flatpak-permission", "network"), "is for --flatpak or --dist flatpak"),
+            ("flatpak", ("--maintainer", _DEB_CONTACT), "are for --deb"),
+        ):
+            with self.subTest(flags=flags):
+                result = self.dist_cli(kind, *flags)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(error, result.stderr)
+        with self.assertRaisesRegex(ValueError, "unknown Flatpak permission"):
+            stage.dist_project(self.manifest, self.output, self.target, executable=self.artifact,
+                               artifact_format="flatpak", permissions=("talk-name=org.freedesktop.secrets",))
+        self.fixture("windows")
+        result = self.dist_cli("flatpak")
+        self.assertIn("requires a Linux target", result.stderr)
+
+    def test_flatpak_png_icon_must_be_square_and_is_installed_by_size(self):
+        self.output.mkdir()
+        (self.project / "icon.png").write_bytes(fixture_png())
+        self.manifest.write_text(self.text.replace("app.svg", "app.png").replace("icon.svg", "icon.png"), encoding="utf-8")
+        result = self.dist_cli("flatpak")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        folder = self.output / "org.example.field-notes-1.2.3-linux-x86_64-flatpak"
+        _, manifest, _ = self.flatpak_inputs(folder)
+        self.assertIn("install -Dm644 org.example.field-notes.png /app/share/icons/hicolor/1x1/apps/"
+                      "org.example.field-notes.png", manifest["modules"][0]["build-commands"])
+        self.assertTrue((folder / "org.example.field-notes.png").read_bytes().startswith(b"\x89PNG"))
+
+    @unittest.skipUnless(os.environ.get("RADISH_FLATPAK_EXECUTABLE"),
+                         "set RADISH_FLATPAK_EXECUTABLE to a Linux build of examples/native_counter.ct to run flatpak-builder")
+    def test_optional_flatpak_builder_builds_and_launches_without_new_permissions(self):
+        """Needs flatpak-builder, the runtime and SDK installed, and a real executable."""
+        self.output.mkdir()
+        self.artifact.write_bytes(Path(os.environ["RADISH_FLATPAK_EXECUTABLE"]).read_bytes())
+        self.artifact.chmod(0o755)
+        self.manifest.write_text(self.text.replace('[tool.radish.targets.linux-x86_64.providers.wgpu]\n'
+                                                   'file = "local-gpu"\nversion = "29.0.1.1"\nlicense = "GPU-LICENSE.txt"\n', ""),
+                                 encoding="utf-8")
+        folder, _, _ = stage.dist_project(self.manifest, self.output, self.target, executable=self.artifact,
+                                          artifact_format="flatpak")
+        build, repo = self.root / "flatpak build", self.root / "flatpak repo"
+        subprocess.run(["flatpak-builder", "--disable-download", "--force-clean", f"--repo={repo}", str(build),
+                        "org.example.field-notes.json"], cwd=folder, check=True, timeout=1800)
+        metadata = (build / "metadata").read_text(encoding="utf-8")
+        self.assertNotIn("network", metadata)
+        self.assertNotIn("home", metadata)
+        # The first launch runs the counter's headless check inside the sandbox.
+        subprocess.run(["flatpak-builder", "--run", str(build), "org.example.field-notes.json", "field_notes",
+                        "--check-controls"], cwd=folder, check=True, timeout=120)
+
     def test_dist_cli_rejects_wrong_target_pin_and_mode_and_never_overwrites(self):
         self.output.mkdir()
         for kind, flags, error in (

@@ -338,3 +338,177 @@ input or animation damage.
 records. A rejected duplicate-key view publishes no callbacks, including when
 the duplicate came from a deferred builder. The old arena and its editor state
 remain alive during unmount callbacks; resources are released on return.
+
+## UI10. Layout helpers
+
+- **Aspect ratio (#1786).** `.aspect_ratio(r)` reserves a box whose width
+  divided by its height is `r`. The width comes from the parent and the height
+  follows it; an explicit `.height()` alone derives the width instead. Two
+  explicit dimensions win over the ratio, and `.constrain()` limits win over
+  both, even when they distort the box. A shortage of room shrinks the whole
+  box rather than one edge. Zero, negative, infinite and NaN ratios change
+  nothing. Only the bounds change: an image inside keeps its own `Fit`
+  (`aspect_ratio_tests.ct`).
+- **Sticky headers (#1812).** `.sticky_header()` on a child of a column inside
+  `scroll` keeps the child in its ordinary place until it would scroll past the
+  visible top; it then stays there until the next sticky sibling or the end of
+  its own column pushes it out. Content passing below is clipped, so the header
+  is painted, hit and announced once. Outside a scroll view, or in a row or a
+  grid, it has no effect. Virtual lists and tables own their rows and need
+  their own headings (`sticky_tests.ct`).
+- **Container widths (#1868).** `adaptive([t0, t1, ...], |class| element)`
+  chooses content from the container's own content width, not the window's.
+  `class` counts the thresholds reached: 0 below the first, 1 from exactly
+  that width. The container's width comes from its parent or an explicit width
+  or minimum, never from its content, so a branch cannot undo the choice that
+  produced it. A control with the same key and kind in both branches keeps its
+  focus, selection, scroll offset and editor state even when its parents
+  differ. The builder can run after a resize without a new `view`, so it must
+  own what it needs (`adaptive_tests.ct`).
+
+## UI11. Pointer, pen, keyboard and focus
+
+- **Double-click settings (#1811).** `PointerSettings {double_click_ms,
+  double_click_x, double_click_y}` holds the longest time and distance between
+  the clicks of a double-click. Desktop runners read the platform's setting
+  when a window opens, gains focus or changes scale: Win32
+  `GetDoubleClickTime` and `SM_CXDOUBLECLK`/`SM_CYDOUBLECLK`, Cocoa
+  `NSEvent.doubleClickInterval`, and GNOME's `double-click` setting. Headless
+  trees and platforms that report nothing use the fallback of 400 ms and four
+  logical pixels to each side. `Tree.set_pointer_settings` overrides both and
+  keeps the override; `Tree.pointer_settings` reads the values in use.
+- **Escape order (#1799).** One Escape press goes to the first owner in this
+  order and never to two: IME composition, an open editor menu, the active
+  modal or popover (through its dismissal policy), a visible tooltip, and
+  finally accelerators and app routes. A tooltip that Escape hides stays hidden
+  until the pointer leaves its anchor (`modal_escape_tests.ct`,
+  `tooltip_hover_tests.ct`).
+- **Spatial focus (#1869).** `.spatial_focus()` lets arrow keys and
+  `Tree.focus_direction(Direction)` move focus by position inside that subtree.
+  Tab order is unchanged. Editors, sliders, splits, radio groups, tabs, menus,
+  lists, trees and tables keep their own arrow keys, and an `on_event` handler
+  that returns a message comes first. The nearest region around the focused
+  control applies and focus never leaves it. Off-screen controls of an
+  ordinary scroll view count and are revealed. `.focus_neighbor(direction,
+  key)` names an explicit neighbour; a missing, repeated, disabled or hidden
+  key falls back to the geometry. `Effect.focus_direction` does the same from
+  `update`, for a D-pad or a remote. Directions do not mirror in right-to-left
+  layouts (`spatial_focus_tests.ct`).
+- **Pen input (#1884).** `Input.Pen(PenContact)` carries an `id`, a
+  `PenPhase` (`Started`, `Moved`, `Ended`, `Cancelled`), a position, and
+  optional pressure (0 to 1), tilt (degrees from vertical, each from -90 to
+  90) and `PenTool` (`Pen` or `Eraser`). `None` means unreported, never zero.
+  An element claims a stroke by returning a message for `Started`; later
+  samples then go to that element alone, also outside its bounds, and no
+  pointer input follows. Without a claim the contact acts as the primary mouse
+  button, so ordinary widgets work with a pen. A cancelled stroke means the
+  system took the contact away; undo it. Hover-only contacts and the barrel
+  button stay mouse input. Only Win32 reports pen contacts today; X11, Wayland
+  and Cocoa report none (`pen_tests.ct`).
+- **Scoped two-stroke shortcuts (#1859).** `Keymap.register(id, scope, label,
+  chord)` adds a command with a stable ID to a scope (the empty scope is the
+  whole app). A `KeyChord` has one or two `KeyStroke`s, such as Control+K then
+  S. `Keymap.root` and `Keymap.scope` wrap the view; the innermost scope around
+  focus wins. A second stroke must follow within `wait_ms` (1500 ms) of the
+  logical clock; a wrong stroke, Escape, the timeout, or IME preedit ends the
+  wait without typing, and composition is never consumed. Registration and
+  `rebind` refuse same-scope duplicates and a chord that would hide or start
+  another one, so a timeout never has to choose. Plain typing strokes,
+  Control+A/C/V/X/Z/Y and Control+Alt+character (AltGr) are refused as first
+  strokes. `menu_command(id)` gives a `MenuCommand` that shows the current
+  shortcut: one stroke as its accelerator, two in its label. `encode` and
+  `restore` keep user bindings as `radish-keymap-1` text, and `KeyRecorder`
+  captures a new chord in a settings page. Nothing registers OS-wide
+  shortcuts (`keymap_tests.ct`, `examples/shortcut_settings.ct`).
+
+## UI12. Editing components
+
+The four editors below own no files, media or text comparison. Each is a model
+value with `update(event)` and `view(...)`; drags preview and only a finished
+gesture or key returns a change to save. Their handles are keyed, focusable
+custom widgets with names, values and ranges for assistive technology.
+
+- **Gradient stops (#1883).** `GradientEditor.new(label, stops)` edits from 2
+  to 32 `ColorStop {id, offset, color}` with unique IDs and straight RGBA
+  colors. Stops stay sorted by offset; equal offsets are kept as a hard edge in
+  their previous order. A click on the bar adds a stop with an interpolated
+  color and a new ID. A drag previews (`preview()`) and saves once on release;
+  Escape cancels it. On a focused stop, Left/Right move by 1% (Shift 10%),
+  Home/End move to an end and Delete removes it, but never below two stops. The
+  selected stop's color is edited with the `ColorPicker` rules. Undo and redo
+  keep 64 steps. Each stop is keyed `stop-{id}` and named "Stop N" with its
+  color as its value (`gradient_editor_tests.ct`, `examples/gradient_stops.ct`).
+- **Timeline (#1861).** `TimelineEditor.new(rate, tracks)` edits clips on
+  tracks with exact integer ticks (`rate` ticks a second). A clip has a start,
+  a length, and an `offset` into a `source` of known length, so trims never
+  show more than the source has. Clips of one track never overlap: a move or a
+  trim stops at a neighbour, and a clip keeps at least one tick. A drag on a
+  clip moves it and a drag on an edge trims it; drags snap to clip edges, the
+  playhead and zero within 8 pixels unless snapping is off. Keys on a focused
+  clip: Left/Right move by a tick (Shift ten), with Alt they trim the start
+  and with Control the end. A finished change returns a `TimelineEdit {track,
+  before, after}`; undo and redo keep 100. Zoom keeps the first visible time;
+  clips outside the visible range are not built. There is no playback, media
+  or cross-track move (`timeline_editor_tests.ct`, `examples/timeline.ct`).
+- **Docking (#1858).** `Dock.new(panels)` lays out app-owned `DockPanel {id,
+  title}` values in a tree of splits and tab groups inside one window. A tab
+  drags onto another group's tabs or to an edge of a group, with a preview; a
+  splitter drags or uses arrow keys. On a focused tab, Control+Shift+Left/Right
+  reorder, Alt+Shift+arrow docks it to that side, Control+W closes and Escape
+  cancels a drag. Panels and tabs are keyed siblings (`panel-{id}`,
+  `tab-{id}`) of one stack, so moving a panel keeps its editor state and focus.
+  `encode` writes `radish-dock-1` text with IDs and shares only. `restore`
+  drops unknown IDs and later duplicates, leaves the app's other panels closed
+  and lists them, shows every panel when nothing is left, and changes nothing
+  for text it cannot read. There are no tear-off windows (`dock_tests.ct`,
+  `examples/dock_workspace.ct`).
+- **Diff viewer (#1886).** `DiffView.new(blocks, decide)` shows `DiffBlock`s
+  (`Same(lines)` or `Change {id, before, after}`) that the app computed. The
+  split view pairs both sides in one virtualized row, so they always scroll
+  together; below 480 pixels it falls back to unified rows. Tabs expand to
+  `tab_width` display columns, with wide characters counting two
+  (`expand_tabs`); alignment is exact with a monospace face, such as the
+  embedded one. F7 and Shift+F7, or Alt+Down and Alt+Up, move between changes
+  and wrap around, and a live status names the change and its line. With
+  `decide`, each change has keyed Accept and Reject buttons that toggle a typed
+  `DiffDecision`. The app sends `DiffEvent.Resize` when the viewer's size
+  changes (`diff_view_tests.ct`, `examples/diff_review.ct`).
+
+## UI13. Developer tools
+
+Each tool is opt-in and records nothing while off.
+
+- **Effect timeline (#1865).** `Program.trace_effects(capacity, watch_late)`
+  records the life of each effect (`Started`, `Superseded`, `Cancelled`,
+  `Settled`, `Delivered`, `Stale`) against the logical clock, keyed by opaque
+  handles. It never keeps URLs, paths, clipboard text, models, messages or
+  payloads. The buffer is bounded and counts what it dropped. Late replies to
+  replaced requests are watched only on request, at most 32; streams close at
+  once. A stopped program keeps its timeline. `export()` writes the same data
+  as text. Only the single-window `Program` offers it (`effect_trace_tests.ct`).
+- **Reconciliation trace (#1867).** `Tree.trace_reconciliation(limit)` records,
+  for each rebuild, whether every widget was `Mounted`, `Reused`, `Reordered`,
+  `Memoized` or `Retired`, and the `ReconcileReason`, such as a new key, a
+  changed kind or key, or the same revision. Duplicate sibling keys are listed
+  separately. `explain(id)` answers for one widget, and `losses()` lists the
+  widgets whose editor or focus state was dropped. The trace holds node IDs and
+  generations, never keys, labels or model text, and costs nothing while off
+  (`reconcile_trace_tests.ct`).
+- **Contrast audit (#1863).** `Driver.contrast_audit([keys])` checks the
+  colors the renderer actually recorded for text, icons and focus rings, in
+  the normal, hovered and focused states, with alpha blended over what lies
+  below. Text needs 4.5:1, or 3:1 from 24 pixels; icons and focus rings need
+  3:1. Images and custom painting are reported as unknown instead of passed.
+  The report names keys but no labels, and the audit sends nothing to the app
+  (`contrast_audit_tests.ct`).
+- **Replays (#1866).** A `Replay` is `radish-replay-1` text of keyed clicks,
+  focus, hovers, presses, typing, resizes, clock advances, fake replies and
+  captures. `run` drives a `Driver`; `FakeReplies` answers named sources so a
+  run needs no network. Two runs give the same semantic trees and screenshots,
+  and a failing step names its line (`replay_tests.ct`).
+- **Component stories (#1862).** `Stories` renders each story in every
+  `StoryVariant` (theme, `UiLocale`, viewport and scale), optionally after
+  replay steps. `compare(golden)` never writes goldens; `approve(golden,
+  names)` writes only the named images. `StoryReport.write(dir, limit)` writes
+  a static HTML page with at most `limit` differences
+  (`stories_tests.ct`, `examples/component_stories.ct`).

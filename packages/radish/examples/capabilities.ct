@@ -1,0 +1,137 @@
+//! A diagnostics card for desktop capabilities, shown for four fake windows.
+use window.BackendKind
+
+use radish.{
+    Align,
+    App,
+    CapabilityReason,
+    DesktopCapabilities,
+    DesktopFeature,
+    Driver,
+    Element,
+    FeatureStatus,
+    Presentation,
+    RenderMode,
+    RunOptions,
+    Track,
+    column,
+    grid_of,
+    text,
+}
+
+struct Card {
+    title: String,
+    report: DesktopCapabilities,
+}
+
+struct Diagnostics {
+    cards: List<Card>,
+}
+
+fn describe(status: FeatureStatus): str {
+    match status {
+        FeatureStatus.Supported => "available",
+        FeatureStatus.Unavailable(CapabilityReason.Provider) => "not on this platform",
+        FeatureStatus.Unavailable(CapabilityReason.Policy) => "switched off here",
+        FeatureStatus.Unavailable(CapabilityReason.Fallback) => "failed, using fallback",
+        FeatureStatus.Unavailable(CapabilityReason.NotMounted) => "window closed",
+        FeatureStatus.Unavailable(CapabilityReason.NotReported) => "unavailable",
+        FeatureStatus.Unknown(CapabilityReason.NotMounted) => "not tried yet",
+        FeatureStatus.Unknown(_) => "unknown",
+    }
+}
+
+fn card(item: &Card): Element<i32> {
+    let mut out = column([text<i32>(item.title).key("title")]).key(item.title).padding(10.0).spacing(4.0)
+    for (name, key, feature) in [
+        ("Clipboard", "clipboard", DesktopFeature.Clipboard),
+        ("Input method", "ime", DesktopFeature.InputMethod),
+        ("Pen", "pen", DesktopFeature.Pen),
+        ("GPU", "gpu", DesktopFeature.Gpu),
+    ] {
+        out = out.child(text<i32>("{name}: {describe(item.report.status(feature))}").key(key))
+    }
+    out
+}
+
+// The bits that NativeEventLoop.capabilities documents: composition is 64, the
+// clipboard is 256 and pens are 2097152.
+fn fakes(): Diagnostics {
+    let both: u32 = 64 | 256
+    Diagnostics {
+        cards: List<Card>.from([
+            Card {
+                title: "X11, main window".to_string(),
+                report: DesktopCapabilities
+                    .new(BackendKind.X11, both)
+                    .presenting(
+                        RenderMode.Auto,
+                        Option.Some(Presentation.GpuSurface),
+                        false,
+                    ),
+            },
+            Card {
+                title: "X11, second window".to_string(),
+                report: DesktopCapabilities
+                    .new(BackendKind.X11, both)
+                    .presenting(
+                        RenderMode.Auto,
+                        Option.Some(Presentation.Software),
+                        true,
+                    ),
+            },
+            Card {
+                title: "Wayland".to_string(),
+                report: DesktopCapabilities.new(BackendKind.Wayland, 64),
+            },
+            Card {
+                title: "macOS".to_string(),
+                report: DesktopCapabilities.unreported(BackendKind.Cocoa).without(DesktopFeature.Clipboard),
+            },
+            Card {
+                title: "Windows".to_string(),
+                report: DesktopCapabilities
+                    .new(BackendKind.Win32, both | 2097152)
+                    .presenting(
+                        RenderMode.Software,
+                        Option.Some(Presentation.Software),
+                        false,
+                    ),
+            },
+        ]),
+    }
+}
+
+Diagnostics : App<i32> {
+    fn view(&self): Element<i32> {
+        let mut cards = List<Element<i32>>.new()
+        for item in self.cards {
+            cards.push(card(&item))
+        }
+        let out = grid_of(List<Track>.from([Track.Fraction(1.0), Track.Fraction(1.0)]), cards).spacing(8.0)
+        column([text<i32>("Desktop capabilities"), out]).padding(12.0).spacing(8.0).align_children(Align.Stretch)
+    }
+}
+
+priv fn line(ui: &Driver<Diagnostics, i32>, owner: str, key: str): String {
+    let parent = ui.find_key(owner).unwrap()
+    let id = ui.find_key_in(parent, key).unwrap()
+    ui.program.tree.nodes[ui.program.tree.index_of(id).unwrap()].element.label.clone()
+}
+
+test "each fake window explains its own clipboard, input method and GPU" {
+    let ui = Driver<Diagnostics, i32>.new(fakes(), 560.0, 420.0)
+    assert_eq(line(&ui, "X11, main window", "gpu").as_str(), "GPU: available")?
+    assert_eq(line(&ui, "X11, second window", "gpu").as_str(), "GPU: failed, using fallback")?
+    assert_eq(line(&ui, "X11, second window", "clipboard").as_str(), "Clipboard: available")?
+    assert_eq(line(&ui, "Wayland", "clipboard").as_str(), "Clipboard: not on this platform")?
+    assert_eq(line(&ui, "Wayland", "gpu").as_str(), "GPU: not tried yet")?
+    assert_eq(line(&ui, "macOS", "clipboard").as_str(), "Clipboard: switched off here")?
+    assert_eq(line(&ui, "macOS", "ime").as_str(), "Input method: unknown")?
+    assert_eq(line(&ui, "Windows", "pen").as_str(), "Pen: available")?
+    assert_eq(line(&ui, "Windows", "gpu").as_str(), "GPU: switched off here")?
+}
+
+fn main(): Result<()> {
+    RunOptions<Diagnostics, i32>.new("Capabilities").logical_size(560, 420).open(fakes())?.run()
+}

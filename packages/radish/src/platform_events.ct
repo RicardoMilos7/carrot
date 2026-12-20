@@ -2,6 +2,7 @@
 //! logical input vocabulary used by the headless driver.
 priv use std.cstring.CString
 
+priv use window
 priv use window.{
     BackendKind,
     DragDropEvent,
@@ -24,6 +25,7 @@ priv use window.{
 
 priv use desktop_keys.shortcut_wire
 priv use events.{Input, Key, Modifiers}
+priv use pen.{PenContact, PenPhase, PenTool}
 priv use platform_access.AccessAction
 
 c {
@@ -379,6 +381,33 @@ WindowInput {
                     ScrollDelta.PixelDelta { x, y } => (x / self.scale, -y / self.scale),
                 }
                 Option.Some(DesktopAction.Input(Input.Scroll(self.x, self.y, dx, dy)))
+            }
+            WindowEvent.Pen(contact) => {
+                let phase = match contact.phase {
+                    TouchPhase.Started => PenPhase.Started,
+                    TouchPhase.Moved => PenPhase.Moved,
+                    TouchPhase.Ended => PenPhase.Ended,
+                    TouchPhase.Cancelled => PenPhase.Cancelled,
+                }
+                // Later mouse and wheel events start from where the pen was.
+                self.x = (contact.position.x as f64) / self.scale
+                self.y = (contact.position.y as f64) / self.scale
+                let mut out = PenContact.new(contact.id, phase, self.x, self.y)
+                if let Option.Some(pressure) = contact.pressure {
+                    out = out.with_pressure(pressure)
+                }
+                if let Option.Some((x, y)) = contact.tilt {
+                    out = out.with_tilt(x, y)
+                }
+                if let Option.Some(tool) = contact.tool {
+                    out = out.with_tool(
+                        match tool {
+                            window.PenTool.Pen => PenTool.Pen,
+                            window.PenTool.Eraser => PenTool.Eraser,
+                        },
+                    )
+                }
+                Option.Some(DesktopAction.Input(Input.Pen(out)))
             }
             WindowEvent.Touch(contact) => {
                 if contact.phase == TouchPhase.Started && self.touch.is_none() {

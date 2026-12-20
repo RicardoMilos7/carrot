@@ -3,6 +3,7 @@
 priv use std.sync.Shared
 
 priv use animation.{Entrance, Motion}
+priv use element_extra.ElementExtra
 priv use events.{EventHandler, Key, Modifiers}
 priv use menu_mark.MenuMark
 priv use paragraph.ParagraphOptions
@@ -322,6 +323,8 @@ struct Element<M> {
     focus_scope: bool,
     focus_on_mount: bool,
     semantic_hint: Semantic,
+    // Aspect ratio, sticky, adaptive and spatial-navigation settings.
+    priv extra: Option<Heap<ElementExtra<M>>>,
 }
 
 Element<M> {
@@ -406,6 +409,7 @@ Element<M> {
             focus_scope: kind == Kind.Dialog,
             focus_on_mount: false,
             semantic_hint: Semantic.Automatic,
+            extra: Option.None,
         }
     }
 

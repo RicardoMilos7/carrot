@@ -118,7 +118,7 @@ Pane<M> where M: Clone {
 
     priv fn apply_metrics(&mut self, metrics: DesktopMetrics) {
         self.metrics = metrics
-        self.tree.set_scale(metrics.scale)
+        self.tree.set_desktop_scale(metrics.scale)
         self.tree.resize(metrics.logical_width(), metrics.logical_height())
         self.tree.dirty = true
     }
@@ -476,6 +476,7 @@ where
             }
             tree.use_system_fonts(true)
             tree.set_scale(m.scale)
+            tree.follow_desktop_pointer()
         }
         let initial = self.model.init_effect(key)
         // init_effect can edit the shared model observed by existing views.
@@ -1039,6 +1040,7 @@ where
             }
             DesktopAction.Focused(focused) => {
                 if focused {
+                    self.panes[i].tree.follow_desktop_pointer()
                     self.panes[i].surface_changed(true)
                 } else {
                     let _ = self.dispatch(key, Input.Blur)?

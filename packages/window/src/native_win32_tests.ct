@@ -5,16 +5,38 @@
 priv use std.cstring.CString
 priv use std.target.{Os, os}
 
-priv use native_common.{CW_IMAGE_RGBA, CW_WORK_AREA_ERROR, CwImage, cw_free_ptr, cw_zalloc}
+priv use native_common.{
+    CW_IMAGE_RGBA,
+    CW_PEN,
+    CW_PEN_ERASER,
+    CW_PEN_PRESSURE,
+    CW_PEN_TILT,
+    CW_TOUCH,
+    CW_WORK_AREA_ERROR,
+    CwImage,
+    cw_free_ptr,
+    cw_zalloc,
+}
 priv use native_win32.{
+    CW_WIN32_PEN,
+    CW_WIN32_TOUCH_CANCEL,
+    CW_WIN32_TOUCH_END,
+    CW_WIN32_TOUCH_MOVE,
+    CW_WIN32_TOUCH_START,
     CwWin32Loop,
     CwWin32Rumble,
+    CwWin32Window,
+    POINTER_PEN_INFO,
     cw_win32_dib_decode,
+    cw_win32_emulated,
     cw_win32_monitor_work_area,
+    cw_win32_pen_detail,
     cw_win32_rumble_dispose,
     cw_win32_rumble_running,
     cw_win32_rumble_start,
     cw_win32_rumble_stop,
+    cw_win32_touch_cancel,
+    cw_win32_touch_sample,
     cw_win32_tray_tip,
 }
 
@@ -158,5 +180,68 @@ test "native win32 tray tooltip truncates UTF-16 between complete characters" {
         }
         assert_eq(length, 126)?
         assert(wide[125] >= 0xdc00 && wide[125] <= 0xdfff)?
+    }
+}
+
+test "native win32 pen contacts keep every sample, cancel once and suppress emulated mouse input" {
+    if os == Os.Windows {
+        unsafe {
+            let lp = cw_zalloc(1, CwWin32Loop.size()) as CPtr<CwWin32Loop>
+            let window = cw_zalloc(1, CwWin32Window.size()) as CPtr<CwWin32Window>
+            (*window).lp = lp
+            (*window).ready = 1
+            let pen = CW_WIN32_PEN | CW_PEN_PRESSURE
+            // Hover comes as marked mouse movement and stays usable.
+            assert_eq(cw_win32_emulated(window, 0xff515701), 0)?
+            cw_win32_touch_sample(window, 9, CW_WIN32_TOUCH_START, 10, 20, pen, 100)
+            cw_win32_touch_sample(window, 9, CW_WIN32_TOUCH_MOVE, 11, 21, pen, 200)
+            cw_win32_touch_sample(window, 9, CW_WIN32_TOUCH_MOVE, 12, 22, pen, 300)
+            assert_eq(cw_win32_emulated(window, 0xff515701), 1)?
+            assert_eq(cw_win32_emulated(window, 0), 0)?
+            assert_eq((*lp).event_count, 3)?
+            for i in 0..(3 as usize) {
+                let event = (*lp).events[i].event
+                assert_eq((event.kind, event.a, event.b), (CW_PEN, if i == 0 { 0 } else { 1 }, CW_PEN_PRESSURE))?
+                assert_eq(event.scan, (i as u32 + 1) * 100)?
+                assert_eq(event.code, (*lp).events[0].event.code)?
+            }
+            cw_win32_touch_cancel(window)
+            cw_win32_touch_cancel(window)
+            assert_eq((*lp).event_count, 4)?
+            let last = (*lp).events[3].event
+            assert_eq((last.a, last.scan, last.x), (CW_WIN32_TOUCH_CANCEL, 300, 12.0))?
+            assert_eq(cw_win32_emulated(window, 0xff515701), 0)?
+            // A finger still coalesces its moves and keeps its own event kind.
+            cw_win32_touch_sample(window, 3, CW_WIN32_TOUCH_START, 1, 1)
+            cw_win32_touch_sample(window, 3, CW_WIN32_TOUCH_MOVE, 2, 2)
+            cw_win32_touch_sample(window, 3, CW_WIN32_TOUCH_MOVE, 3, 3)
+            assert_eq((*lp).event_count, 6)?
+            assert_eq((*lp).events[5].event.kind, CW_TOUCH)?
+            cw_win32_touch_sample(window, 3, CW_WIN32_TOUCH_END, 3, 3)
+            assert_eq((*window).touch_count, 0)?
+            cw_free_ptr(window as CPtr<u8>)
+            cw_free_ptr(lp as CPtr<u8>)
+        }
+    }
+}
+
+test "native win32 pen data reports only what the device masks allow" {
+    if os == Os.Windows {
+        unsafe {
+            let raw = cw_zalloc(1, POINTER_PEN_INFO.size()) as CPtr<POINTER_PEN_INFO>
+            let mut info = *raw
+            cw_free_ptr(raw as CPtr<u8>)
+            info.pressure = 700
+            info.tiltX = 20
+            assert_eq(cw_win32_pen_detail(&info), (CW_WIN32_PEN, 0))?
+            info.penMask = 1 | 4
+            assert_eq(cw_win32_pen_detail(&info), (CW_WIN32_PEN | CW_PEN_PRESSURE, 700))?
+            info.penMask = 1 | 4 | 8
+            info.penFlags = 4
+            info.pressure = 5000
+            info.tiltY = -400
+            let flags = CW_WIN32_PEN | CW_PEN_PRESSURE | CW_PEN_TILT | CW_PEN_ERASER
+            assert_eq(cw_win32_pen_detail(&info), (flags, 1024 | (110 << 11)))?
+        }
     }
 }

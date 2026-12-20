@@ -1,0 +1,245 @@
+//! Container-width breakpoints. The tree chooses a branch from the width the
+//! container was given, so panes of one window can differ from each other.
+priv use std.mem
+
+priv use element_extra.ElementExtra
+priv use retained.{Change, Node, Phase, Tree, fresh_plan, prepare}
+priv use tree.{Align, Element, Kind}
+
+// No branch is mounted yet. The first layout picks one before anything paints.
+const UNRESOLVED: usize = usize.MAX
+
+/// Choose content from the width of this container instead of the window.
+///
+/// `build` receives the number of `thresholds` the container's content width
+/// reaches: 0 below the first one, 1 from exactly that width, and so on. Give
+/// the thresholds in ascending order; one that is not finite never matches.
+/// Widths are logical pixels, measured inside the parent's pixel-aligned box.
+///
+/// The container takes its width from its parent, or from an explicit
+/// `.width()` or minimum. Its content never contributes to that width, so a
+/// branch cannot undo the choice that produced it. Place it in a stretching
+/// column, a fractional grid track or a split pane, or let it `.grow()`.
+///
+/// Switching branches keeps the state of a control with the same key and kind
+/// in both branches, including focus, selection and scroll offset, even if its
+/// parents differ. The key must be unique within the container. `build` can run
+/// after a resize without a new `view`, so it must own everything it needs and
+/// depend on nothing else. Duplicate sibling keys in a branch panic, as they do
+/// in `Tree.rebuild`.
+///
+/// ```
+/// # use radish.{Align, Element, Tree, adaptive, column, text}
+/// let mut tree = Tree<i32>.new(300.0, 100.0)
+/// tree.rebuild(column([adaptive([480.0], |size| {
+///     text<i32>(if size == 0 { "Compact" } else { "Wide" }).key("card")
+/// })]).align_children(Align.Stretch))
+/// assert_eq(tree.nodes[tree.find_key("card").unwrap()].element.label.as_str(), "Compact")
+/// tree.resize(480.0, 100.0)
+/// assert_eq(tree.nodes[tree.find_key("card").unwrap()].element.label.as_str(), "Wide")
+/// ```
+fn adaptive<M, const N: usize>(thresholds: [f64; N], build: Fn(usize): Element<M>): Element<M> {
+    let mut limits = List<f64>.with_capacity(N)
+    for value in thresholds {
+        if value.is_finite() {
+            limits.push(value)
+        }
+    }
+    Element<M>.new(Kind.Column).align_children(Align.Stretch).edit_extra(|extra: &mut ElementExtra<M>| {
+            extra.thresholds = limits
+            extra.branches = Option.Some(build)
+        })
+}
+
+Tree<M> {
+    // Outermost containers whose mounted branch no longer fits their width.
+    // Nested ones wait for the layout that follows their parent's change.
+    priv fn stale_branches(&self): List<usize> {
+        let mut found = List<usize>.new()
+        let mut i: usize = 0
+        while i < self.nodes.len() {
+            let node = &self.nodes[i]
+            if node.element.is_adaptive() && node.element.width_class(node.content_width) != node.branch {
+                found.push(i)
+                i = node.end
+            } else {
+                i += 1
+            }
+        }
+        found
+    }
+
+    // Each pass settles one more nesting level, because a container's width
+    // never depends on its own content. The arena depth therefore bounds it.
+    // Returns reveal requests of new content by ID, for the caller to act on.
+    priv fn resolve_branches(&mut self, sync_scope: bool): List<(usize, bool)> {
+        let mut reveals = List<(usize, bool)>.new()
+        if !self.has_adaptive {
+            return reveals
+        }
+        let mut stale = self.stale_branches()
+        // The limit is a backstop against a layout rule that ever breaks this.
+        let mut passes: usize = 64
+        while !stale.is_empty() && passes > 0 {
+            passes -= 1
+            let modal: usize = if self.nodes.is_empty() { 0 } else { self.nodes[self.modal_index].id }
+            self.mount_branches(&stale, &mut reveals)
+            self.modal_index = self.index_of(modal) orelse 0
+            for id in [self.focus_id, self.hover_id, self.capture_id] {
+                if self.index_of(id).is_none() {
+                    self.forget_target(id)
+                }
+            }
+            self.layout_pass(true, sync_scope)
+            stale = self.stale_branches()
+        }
+        reveals
+    }
+
+    priv fn forget_target(&mut self, id: usize) {
+        if self.focus_id == id {
+            self.focus_id = 0
+        }
+        if self.hover_id == id {
+            self.hover_id = 0
+        }
+        if self.capture_id == id {
+            self.capture_id = 0
+        }
+    }
+
+    // After a layout that did not come from a view: settle the branches,
+    // then publish the mounts and unmounts as their own commit.
+    priv fn settle_branches(&mut self) {
+        if !self.has_adaptive || self.stale_branches().is_empty() {
+            return
+        }
+        let _ = self.close_editor_menu(true)
+        self.changes.clear()
+        self.trace_commit()
+        let reveals = self.resolve_branches(true)
+        self.sync_panel_scope()
+        for i in 0..self.nodes.len() {
+            self.nodes[i].focus_requested = false
+        }
+        self.dirty = true
+        for (id, _) in reveals.into_iter() {
+            if let Option.Some(index) = self.index_of(id) {
+                self.reveal_target(index)
+            }
+        }
+        if let Option.Some(notify) = self.lifecycle {
+            for i in 0..self.changes.len() {
+                notify(self.changes[i])
+            }
+        }
+    }
+
+    // Replace the content of the given containers in one walk over the arena.
+    // Every other node keeps its state and only moves to a new index.
+    priv fn mount_branches(&mut self, stale: &List<usize>, reveals: &mut List<(usize, bool)>) {
+        self.animations.restore(&mut self.nodes)
+        let count = self.nodes.len()
+        let mut old = mem.replace(&mut self.nodes, List<Node<M>>.with_capacity(count))
+        self.popovers.clear()
+        // The new index of each old position, with one entry past the end.
+        let mut moved = List<usize>.with_capacity(count + 1)
+        let mut kept = List<usize>.with_capacity(count)
+        let mut next: usize = 0
+        let mut i: usize = 0
+        while i < count {
+            let index = self.nodes.len()
+            moved.push(index)
+            kept.push(index)
+            let end = old[i].end
+            let blank = Node<M>.fresh(0, 0, 0, Element<M>.new(Kind.Spacer))
+            let mut node = mem.replace(&mut old[i], blank)
+            if i > 0 {
+                node.parent = moved[node.parent]
+            }
+            if next == stale.len() || stale[next] != i {
+                if node.element.popover.is_some() {
+                    self.popovers.push(index)
+                }
+                self.nodes.push(node)
+                i += 1
+                continue
+            }
+            next += 1
+            let class = node.element.width_class(node.content_width)
+            let branch = node.element.build_branch(class)
+            node.branch = class
+            node.layout_dirty = true
+            if node.element.popover.is_some() {
+                self.popovers.push(index)
+            }
+            self.nodes.push(node)
+            self.dirty_ancestors(index)
+            if let Option.Some(content) = branch {
+                self.mount_branch(&mut old, i, end, content, index, reveals)
+            }
+            for k in (i + 1)..end {
+                moved.push(self.nodes.len())
+                let _ = k
+            }
+            self.trace_retired(&old, i + 1, end)
+            let mut gone = end
+            while gone > i + 1 {
+                gone -= 1
+                if old[gone].id != 0 {
+                    self.changes.push(Change { id: old[gone].id, phase: Phase.Unmount, kind: old[gone].element.kind })
+                }
+            }
+            i = end
+        }
+        moved.push(self.nodes.len())
+        for index in kept {
+            let end = moved[self.nodes[index].end]
+            self.nodes[index].end = end
+        }
+    }
+
+    priv fn dirty_ancestors(&mut self, index: usize) {
+        let mut at = index
+        while at != 0 {
+            at = self.nodes[at].parent
+            self.nodes[at].layout_dirty = true
+        }
+    }
+
+    priv fn mount_branch(
+        &mut self,
+        old: &mut List<Node<M>>,
+        owner: usize,
+        end: usize,
+        content: Element<M>,
+        parent: usize,
+        reveals: &mut List<(usize, bool)>,
+    ) {
+        let mut view = content
+        let mut plan = fresh_plan(end - owner)
+        plan.whole_spans = false
+        self.trace_plan(&mut plan)
+        for k in (owner + 1)..end {
+            let name = old[k].element.key_name.as_str()
+            if name.is_empty() {
+                continue
+            }
+            let key = name.to_string()
+            // An ambiguous key never hands its state to an arbitrary match.
+            let slot = if plan.adopt.contains_key(&key) { UNRESOLVED } else { k }
+            plan.adopt.insert(key, slot)
+        }
+        let candidate = if owner + 1 < end { owner + 1 } else { old.len() }
+        if !prepare(&*old, candidate, &mut view, &mut plan) {
+            panic("duplicate UI key among siblings")
+        }
+        self.append(old, view, &mut plan, parent, 0)
+        for (id, setting) in plan.next_reveals.into_iter() {
+            self.reveals.insert(id, setting)
+        }
+        for (index, selection) in plan.pending_reveals.into_iter() {
+            reveals.push((self.nodes[index].id, selection))
+        }
+    }
+}

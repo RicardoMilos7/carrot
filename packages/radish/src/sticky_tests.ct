@@ -1,0 +1,167 @@
+//! Sticky section headers: flow, pinning, push-out, hits, clipping and reveal.
+priv use render.Renderer
+priv use render_style.Style
+priv use retained.Tree
+priv use tree.{Align, Element, Rect, button, column, scroll, text}
+
+// Two 100-pixel sections, each a 20-pixel heading over four 20-pixel rows.
+priv fn section(name: str, first: i32, sticky: bool): Element<i32> {
+    column([
+        text<i32>(name).on_press(first).key(name).height(20.0).sticky_header(sticky),
+        button(name).on_press(first + 1).key("{name}-1").height(20.0),
+        button(name).on_press(first + 2).key("{name}-2").height(20.0),
+        button(name).on_press(first + 3).key("{name}-3").height(20.0),
+        button(name).on_press(first + 4).key("{name}-4").height(20.0),
+    ]).align_children(Align.Stretch)
+}
+
+priv fn scene(sticky: bool = true, height: f64 = 60.0): Tree<i32> {
+    let mut tree = Tree<i32>.new(100.0, height)
+    tree.rebuild(
+        scroll(
+            column([section("a", 10, sticky), section("b", 20, sticky)]).align_children(Align.Stretch),
+        ).key("view"),
+    )
+    tree
+}
+
+priv fn bounds(tree: &Tree<i32>, key: str): Rect {
+    tree.nodes[tree.find_key(key).unwrap()].bounds
+}
+
+priv fn pressed(tree: &Tree<i32>, x: f64, y: f64): Option<i32> {
+    let index = tree.hit_test(x, y) orelse return Option.None
+    tree.nodes[index].element.message
+}
+
+test "a sticky header pins between its flow position and the end of its section" {
+    let mut tree = scene()
+    assert_eq(bounds(&tree, "a").y, 0.0)?
+    assert_eq(bounds(&tree, "b").y, 100.0)?
+    let _ = tree.scroll_by(0, 0.0, 50.0)
+    assert_eq(bounds(&tree, "a").y, 0.0)?
+    // Rows keep the place they had, so the header reserved its space.
+    assert_eq(bounds(&tree, "a-3").y, 10.0)?
+    let _ = tree.scroll_by(0, 0.0, 40.0)
+    // 90 scrolled: the section ends at 10, so its 20-pixel header is half out.
+    assert_eq(bounds(&tree, "a").y, -10.0)?
+    assert_eq(bounds(&tree, "b").y, 10.0)?
+    let _ = tree.scroll_by(0, 0.0, 30.0)
+    assert_eq(bounds(&tree, "b").y, 0.0)?
+    assert(bounds(&tree, "a").y + 20.0 <= 0.0)?
+    let _ = tree.scroll_by(0, 0.0, -120.0)
+    assert_eq(bounds(&tree, "a").y, 0.0)?
+    assert_eq(bounds(&tree, "b").y, 100.0)?
+}
+
+test "sibling sticky headers in one column push each other out" {
+    let mut tree = Tree<i32>.new(100.0, 50.0)
+    tree.rebuild(scroll(column([
+                text<i32>("one").key("one").height(20.0).sticky_header(),
+                text<i32>("").height(80.0),
+                text<i32>("two").key("two").height(20.0).sticky_header(),
+                text<i32>("").height(200.0),
+            ])))
+    let _ = tree.scroll_by(0, 0.0, 85.0)
+    assert_eq(bounds(&tree, "one").y, -5.0)?
+    assert_eq(bounds(&tree, "two").y, 15.0)?
+    let _ = tree.scroll_by(0, 0.0, 40.0)
+    assert_eq(bounds(&tree, "two").y, 0.0)?
+}
+
+test "a pinned header takes hits alone and rows below it stay clipped" {
+    let mut tree = scene()
+    let _ = tree.scroll_by(0, 0.0, 50.0)
+    // a-2 covers -10..10 in flow and a-3 covers 10..30.
+    assert_eq(pressed(&tree, 50.0, 5.0), Option.Some(10))?
+    assert_eq(pressed(&tree, 50.0, 19.0), Option.Some(10))?
+    assert_eq(pressed(&tree, 50.0, 21.0), Option.Some(13))?
+    let row = tree.nodes[tree.find_key("a-3").unwrap()].clip
+    assert_eq((row.y, row.height), (20.0, 10.0))?
+    let mut found = 0
+    for node in tree.nodes {
+        if node.element.label.as_str() == "a" && node.element.key_name.as_str() == "a" {
+            found += 1
+        }
+    }
+    assert_eq(found, 1)?
+}
+
+test "layout without sticky children is unchanged by scrolling" {
+    let mut tree = scene(false)
+    let _ = tree.scroll_by(0, 0.0, 50.0)
+    assert_eq(bounds(&tree, "a").y, -50.0)?
+    assert_eq(bounds(&tree, "b").y, 50.0)?
+    // Outside a scroll view the flag alone does nothing.
+    let mut plain = Tree<i32>.new(100.0, 60.0)
+    plain.rebuild(section("a", 10, true))
+    let mut other = Tree<i32>.new(100.0, 60.0)
+    other.rebuild(section("a", 10, false))
+    for i in 0..plain.nodes.len() {
+        assert_eq(plain.nodes[i].bounds.y, other.nodes[i].bounds.y)?
+        assert_eq(plain.nodes[i].clip.height, other.nodes[i].clip.height)?
+    }
+}
+
+test "a nested scroll pins within its own viewport and the outer view clips it" {
+    let mut tree = Tree<i32>.new(100.0, 100.0)
+    tree.rebuild(scroll(column([
+                text<i32>("").height(30.0),
+                scroll(section("a", 10, true)).key("inner").height(50.0),
+                text<i32>("").height(200.0),
+            ]).align_children(Align.Stretch)))
+    let inner = tree.find_key("inner").unwrap()
+    let _ = tree.scroll_by(inner, 0.0, 30.0)
+    assert_eq(bounds(&tree, "a").y, 30.0)?
+    let _ = tree.scroll_by(0, 0.0, 40.0)
+    assert_eq(bounds(&tree, "a").y, -10.0)?
+    let header = tree.nodes[tree.find_key("a").unwrap()].clip
+    assert_eq((header.y, header.height), (0.0, 10.0))?
+}
+
+test "focus reveal keeps a control below the pinned header" {
+    let mut tree = scene()
+    let _ = tree.scroll_by(0, 0.0, 90.0)
+    let id = tree.nodes[tree.find_key("a-2").unwrap()].id
+    let _ = tree.focus(id)
+    let at = bounds(&tree, "a-2")
+    assert(at.y >= 20.0)?
+    assert(at.y + at.height <= 60.0)?
+    assert_eq(bounds(&tree, "a").y, 0.0)?
+}
+
+test "pinned headers stay on physical pixels and leave no gap at fractional scales" {
+    for scale in [1.25, 1.5] {
+        let mut tree = scene()
+        tree.set_scale(scale)
+        for _ in 0..12 {
+            let _ = tree.scroll_by(0, 0.0, 7.3)
+            for key in ["a", "b"] {
+                let pixels = bounds(&tree, key).y * scale
+                assert((pixels - pixels.round()).abs() < 0.0001)?
+            }
+            let header = bounds(&tree, "a")
+            if header.y == 0.0 {
+                let hit = pressed(&tree, 50.0, header.height + 0.5 / scale)
+                assert(hit != Option.Some(10))?
+                assert(hit.is_some())?
+            }
+        }
+    }
+}
+
+test "a transparent pinned header never shows the row behind it" {
+    let mut tree = Tree<i32>.new(60.0, 40.0)
+    tree.rebuild(scroll(column([
+                text<i32>("").key("head").height(20.0).sticky_header(),
+                text<i32>("").height(200.0).styled(Style.new().background(0xff0000ff)),
+            ]).align_children(Align.Stretch)))
+    let _ = tree.scroll_by(0, 0.0, 30.0)
+    let mut renderer = Renderer.new()
+    renderer.paint(&tree, 60, 40, 1.0)
+    let image = renderer.image().unwrap()
+    let covered = image.get_pixel(20, 10).unwrap()
+    let below = image.get_pixel(20, 25).unwrap()
+    assert_eq((below.r, below.g, below.b), (255 as u8, 0 as u8, 0 as u8))?
+    assert((covered.r, covered.g, covered.b) != (255 as u8, 0 as u8, 0 as u8))?
+}

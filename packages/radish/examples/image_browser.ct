@@ -1,0 +1,518 @@
+//! An image browser over 500 generated samples, or over the PNG files of a
+//! directory you name: `carrot run image_browser.ct -- --dir PATH`.
+//!
+//! Only visible tiles are decoded, in background tasks; a tile that scrolls
+//! away cancels its task, and a late reply is ignored. Thumbnails are made on
+//! the CPU and kept in a cache of at most 96 entries. A tile shows a
+//! placeholder while loading and Retry after an error. Arrow keys move the
+//! selection, Enter or Space previews it, and Escape closes the preview. Each
+//! asset keeps its key, so the selection survives sorting.
+use std.env
+use std.path.Path
+use std.sync.Shared
+
+use images
+
+use radish.{
+    App,
+    DisplayList,
+    Driver,
+    Effect,
+    Element,
+    Input,
+    Key,
+    Modifiers,
+    Rect,
+    RunOptions,
+    Semantic,
+    VirtualGrid,
+    button,
+    canvas,
+    column,
+    row,
+    text,
+}
+
+const THUMB: u32 = 64
+const CACHE: usize = 96
+const IN_FLIGHT: usize = 24
+
+enum Origin : Clone {
+    // A generated sample; every 97th one fails on its first decode.
+    Sample(u32),
+    File(String),
+}
+
+struct Asset : Clone {
+    key: u32,
+    name: String,
+    bytes: u64,
+    origin: Origin,
+}
+
+enum SortBy : Copy, Clone, Eq {
+    Name,
+    Size,
+}
+
+enum Msg : Clone {
+    Scroll(f64),
+    Select(u32),
+    Move(Key),
+    Sort(SortBy),
+    Decoded(u32, Result<images.Image, String>),
+    Retry(u32),
+    Preview(bool),
+}
+
+struct Browser {
+    assets: List<Asset>,
+    // Indices into `assets` in the shown order.
+    order: List<usize>,
+    grid: VirtualGrid,
+    selected: u32,
+    preview: bool,
+    // Thumbnails by key, with the frame they were last shown.
+    cache: List<(u32, Shared<images.Image>, u64)>,
+    loading: List<u32>,
+    failed: List<(u32, String)>,
+    attempts: List<(u32, u32)>,
+    cancelled: usize,
+    decoded: usize,
+    clock: u64,
+}
+
+// FNV-1a, so a file keeps its key between runs.
+fn key_of(name: str): u32 {
+    let mut hash: u32 = 2166136261
+    for byte in name.as_bytes() {
+        hash = (hash ^ byte as u32).wrapping_mul(16777619)
+    }
+    hash
+}
+
+fn samples(count: u32): List<Asset> {
+    let mut out = List<Asset>.new()
+    for i in 0..count {
+        let bytes = (i as u64 * 7919) % 50000 + 2000
+        out.push(Asset { key: i + 1, name: "sample-{i + 1:03}", bytes, origin: Origin.Sample(i + 1) })
+    }
+    out
+}
+
+fn directory(path: str): Result<List<Asset>> {
+    let mut names = std.fs.read_dir(path)?
+    names.sort()
+    let mut out = List<Asset>.new()
+    let mut used = List<u32>.new()
+    for name in names {
+        if !name.as_str().to_lowercase().as_str().ends_with(".png") {
+            continue
+        }
+        let full = Path.new(path).join(name.as_str()).as_str().to_string()
+        let mut key = key_of(name.as_str())
+        while used.contains(&key) || key == 0 {
+            key = key.wrapping_add(1)
+        }
+        used.push(key)
+        let bytes = std.fs.metadata(full.as_str())?.size
+        out.push(Asset { key, name: name.clone(), bytes, origin: Origin.File(full) })
+    }
+    Result.Ok(out)
+}
+
+// Runs in a background task: decode or draw, then scale to a thumbnail.
+fn thumbnail(origin: Origin, attempt: u32): Result<images.Image, String> {
+    let full = match origin {
+        Origin.Sample(seed) => {
+            if seed % 97 == 13 && attempt == 1 {
+                return Result.Err("The sample could not be read".to_string())
+            }
+            let mut picture = images.Image.new(96, 96, images.ColorType.Rgba8).map_err(|e| "{e}")?
+            for y in 0..(96 as u32) {
+                for x in 0..(96 as u32) {
+                    let r = ((x * 2 + seed * 37) % 256) as u8
+                    let g = ((y * 2 + seed * 11) % 256) as u8
+                    let b = ((x + y + seed * 53) % 256) as u8
+                    picture.set_pixel(x, y, images.Rgba.new(r, g, b, 255))
+                }
+            }
+            picture
+        }
+        Origin.File(path) => images.open(path.as_str()).map_err(|e| "{e}")?,
+    }
+    let scale = (THUMB as f64 / full.width().max(full.height()).max(1) as f64).min(1.0)
+    let width = ((full.width() as f64 * scale).round() as u32).max(1)
+    let height = ((full.height() as f64 * scale).round() as u32).max(1)
+    images.resize(&full, width, height, images.Filter.Bilinear).map_err(|e| "{e}")
+}
+
+Browser {
+    fn new(assets: List<Asset>): Browser {
+        let mut order = List<usize>.new()
+        for i in 0..assets.len() {
+            order.push(i)
+        }
+        let selected: u32 = if assets.is_empty() { 0 } else { assets[0].key }
+        Browser {
+            grid: VirtualGrid.auto_fit(assets.len(), 120.0, 104.0, 640.0, 416.0),
+            assets,
+            order,
+            selected,
+            preview: false,
+            cache: List<(u32, Shared<images.Image>, u64)>.new(),
+            loading: List<u32>.new(),
+            failed: List<(u32, String)>.new(),
+            attempts: List<(u32, u32)>.new(),
+            cancelled: 0,
+            decoded: 0,
+            clock: 0,
+        }
+    }
+
+    fn position(&self, key: u32): Option<usize> {
+        for i in 0..self.order.len() {
+            if self.assets[self.order[i]].key == key {
+                return Option.Some(i)
+            }
+        }
+        Option.None
+    }
+
+    fn visible(&self): List<u32> {
+        let window = self.grid.window()
+        let columns = self.grid.columns()
+        let mut out = List<u32>.new()
+        for i in (window.first * columns)..(window.end * columns).min(self.order.len()) {
+            out.push(self.assets[self.order[i]].key)
+        }
+        out
+    }
+
+    fn cached(&self, key: u32): Option<Shared<images.Image>> {
+        for (owner, picture, _) in self.cache.iter() {
+            if owner == key {
+                return Option.Some(picture.clone())
+            }
+        }
+        Option.None
+    }
+
+    fn error(&self, key: u32): Option<String> {
+        for (owner, message) in self.failed.iter() {
+            if owner == key {
+                return Option.Some(message.clone())
+            }
+        }
+        Option.None
+    }
+
+    fn attempt(&mut self, key: u32): u32 {
+        for i in 0..self.attempts.len() {
+            if self.attempts[i].0 == key {
+                self.attempts[i].1 += 1
+                return self.attempts[i].1
+            }
+        }
+        self.attempts.push((key, 1))
+        1
+    }
+
+    // Cancel what scrolled away, then start what is visible and missing.
+    fn schedule(&mut self): Effect<Msg> {
+        let visible = self.visible()
+        let mut effects = List<Effect<Msg>>.new()
+        let mut kept = List<u32>.new()
+        for key in self.loading.iter() {
+            if visible.contains(&key) {
+                kept.push(key)
+            } else {
+                effects.push(Effect<Msg>.cancel_task("thumb-{key}".as_str()))
+                self.cancelled += 1
+            }
+        }
+        self.loading = kept
+        self.clock += 1
+        for i in 0..self.cache.len() {
+            if visible.contains(&self.cache[i].0) {
+                self.cache[i].2 = self.clock
+            }
+        }
+        for key in visible {
+            let busy = self.loading.contains(&key) || self.cached(key).is_some() || self.error(key).is_some()
+            if busy || self.loading.len() >= IN_FLIGHT {
+                continue
+            }
+            let at = self.position(key) orelse continue
+            let origin = self.assets[self.order[at]].origin.clone()
+            let attempt = self.attempt(key)
+            self.loading.push(key)
+            effects.push(Effect<Msg>.latest("thumb-{key}".as_str(), || Msg.Decoded(key, thumbnail(origin, attempt))))
+        }
+        let mut all = Effect<Msg>.none()
+        while !effects.is_empty() {
+            let effect = effects.remove(0)
+            all = Effect<Msg>.batch([all, effect])
+        }
+        all
+    }
+
+    fn store(&mut self, key: u32, picture: images.Image) {
+        if self.cache.len() >= CACHE {
+            // Drop the thumbnail shown longest ago.
+            let mut oldest: usize = 0
+            for i in 1..self.cache.len() {
+                if self.cache[i].2 < self.cache[oldest].2 {
+                    oldest = i
+                }
+            }
+            let _ = self.cache.remove(oldest)
+        }
+        self.cache.push((key, Shared.new(picture), self.clock))
+    }
+
+    fn tile(&self, index: usize): Element<Msg> {
+        let asset = &self.assets[self.order[index]]
+        let key = asset.key
+        let chosen = key == self.selected
+        let picture = self.cached(key)
+        let problem = self.error(key)
+        let state = if picture.is_some() { "loaded" } else if problem.is_some() { "failed" } else { "loading" }
+        let art = canvas<Msg>(THUMB as f64, THUMB as f64, |frame: &mut DisplayList, area: Rect| {
+            let theme = frame.paint_theme()
+            if let Option.Some(image) = picture.clone() {
+                let (w, h) = (image.get().width() as f64, image.get().height() as f64)
+                frame.image(image, (area.width - w) * 0.5, (area.height - h) * 0.5, w, h)
+            } else {
+                frame.rect(0.0, 0.0, area.width, area.height, 6.0, theme.border)
+            }
+        }).key("art")
+        let mut body = List<Element<Msg>>.from([art, text<Msg>(asset.name.as_str()).key("name").ellipsize()])
+        if problem.is_some() {
+            body.push(button("Retry").on_press(Msg.Retry(key)).key("retry").width(70.0).height(24.0))
+        }
+        let ring: u32 = if chosen { 0x2f72c6ff } else { 0x00000000 }
+        radish
+            .column_of(body)
+            .key("asset-{key}".as_str())
+            .named("{asset.name}, {state}")
+            .semantic(Semantic.ListItem(chosen))
+            .tab_stop()
+            .autofocus(chosen && !self.preview)
+            .border(2.0, ring)
+            .padding(4.0)
+            .spacing(4.0)
+            .on_event(|input: Input|: Option<Msg> {
+                match input {
+                    Input.Down(_, _) => Option.Some(Msg.Select(key)),
+                    Input.KeyDown(Key.Enter, _) | Input.KeyDown(Key.Space, _) => Option.Some(Msg.Preview(true)),
+                    Input.KeyDown(key, mods) if mods == Modifiers.none() => match key {
+                        Key.Left | Key.Right | Key.Up | Key.Down | Key.Home | Key.End => Option.Some(Msg.Move(key)),
+                        _ => Option.None,
+                    }
+                    _ => Option.None,
+                }
+            })
+    }
+}
+
+Browser : App<Msg> {
+    fn init_effect(&mut self): Effect<Msg> {
+        self.schedule()
+    }
+
+    fn view(&self): Element<Msg> {
+        let bar = row([
+            button("Sort by name").on_press(Msg.Sort(SortBy.Name)).key("by-name").width(130.0).height(28.0),
+            button("Sort by size").on_press(Msg.Sort(SortBy.Size)).key("by-size").width(130.0).height(28.0),
+            text<Msg>("{self.assets.len()} images, {self.cache.len()} thumbnails cached").key("status"),
+        ]).spacing(8.0)
+        if self.preview {
+            let at = self.position(self.selected) orelse 0
+            let asset = &self.assets[self.order[at]]
+            let picture = self.cached(asset.key)
+            let large = canvas<Msg>(256.0, 256.0, |frame: &mut DisplayList, area: Rect| {
+                if let Option.Some(image) = picture.clone() {
+                    frame.image(image, 0.0, 0.0, area.width, area.height)
+                }
+            }).key("large").named("Preview of {asset.name}")
+            return column([
+                bar,
+                large,
+                text<Msg>("{asset.name}, {asset.bytes} bytes").key("details"),
+                button("Close").on_press(Msg.Preview(false)).key("close").autofocus().width(80.0).height(28.0),
+            ]).padding(12.0).spacing(8.0).on_event(|input: Input|: Option<Msg> {
+                    if let Input.KeyDown(Key.Escape, _) = input {
+                        return Option.Some(Msg.Preview(false))
+                    }
+                    Option.None
+                })
+        }
+        let tiles = self.grid.view(|i: usize| self.tile(i), |dy: f64| Msg.Scroll(dy)).key("grid")
+        column([bar, tiles]).padding(12.0).spacing(8.0)
+    }
+
+    fn update_effect(&mut self, message: Msg): Effect<Msg> {
+        match message {
+            Msg.Scroll(dy) => {
+                let _ = self.grid.scroll_by(dy)
+            }
+            Msg.Select(key) => self.selected = key,
+            Msg.Move(key) => {
+                let at = self.position(self.selected) orelse return Effect<Msg>.none()
+                let columns = self.grid.columns()
+                let last = self.order.len() - 1
+                let next = match key {
+                    Key.Left => at.max(1) - 1,
+                    Key.Right => (at + 1).min(last),
+                    Key.Up => if at >= columns { at - columns } else { at }
+                    Key.Down => (at + columns).min(last),
+                    Key.Home => 0,
+                    _ => last,
+                }
+                self.selected = self.assets[self.order[next]].key
+                let _ = self.grid.reveal(next)
+            }
+            Msg.Sort(by) => {
+                let assets = self.assets.clone()
+                self.order.sort_by(|a, b| match by {
+                    SortBy.Name => assets[*a].name.cmp(&assets[*b].name),
+                    SortBy.Size => assets[*a].bytes.cmp(&assets[*b].bytes).then(assets[*a].name.cmp(&assets[*b].name)),
+                })
+                let at = self.position(self.selected) orelse 0
+                let _ = self.grid.reveal(at)
+            }
+            Msg.Decoded(key, result) => {
+                // A reply for a tile that is no longer loading is stale.
+                if !self.loading.contains(&key) {
+                    return Effect<Msg>.none()
+                }
+                self.loading.retain(|k| *k != key)
+                match result {
+                    Result.Ok(picture) => {
+                        self.decoded += 1
+                        self.store(key, picture)
+                    }
+                    Result.Err(problem) => self.failed.push((key, problem)),
+                }
+            }
+            Msg.Retry(key) => self.failed.retain(|item| item.0 != key),
+            Msg.Preview(open) => {
+                self.preview = open
+                if !open {
+                    return Effect<Msg>.focus("asset-{self.selected}".as_str())
+                }
+                return Effect<Msg>.none()
+            }
+        }
+        self.schedule()
+    }
+}
+
+fn main(): Result<()> {
+    let args = env.args()
+    let assets = if args.len() == 3 && args[1].as_str() == "--dir" {
+        directory(args[2].as_str())?
+    } else {
+        samples(500)
+    }
+    RunOptions<Browser, Msg>.new("Image browser").logical_size(664, 480).open(Browser.new(assets))?.run()
+}
+
+use std.task
+use std.time.Instant
+
+use tempfile.TempDir
+
+type Screen = Driver<Browser, Msg>
+
+fn open(assets: List<Asset>): Screen {
+    Driver<Browser, Msg>.new(Browser.new(assets), 664.0, 480.0)
+}
+
+// Let the background decodes reply, frame by frame.
+fn settle(ui: &mut Screen) {
+    let start = Instant.now()
+    while !ui.program.model.loading.is_empty() && start.elapsed().as_millis() < 20000 {
+        task.yield()
+        ui.advance(1)
+    }
+}
+
+test "visible tiles decode in the background and the cache stays bounded" {
+    let mut ui = open(samples(500))
+    let first = ui.program.model.loading.len()
+    assert(first > 0 && first <= IN_FLIGHT)?
+    settle(&mut ui)
+    assert(ui.program.model.cache.len() >= first)?
+    // Scroll through everything, waiting for each screen.
+    for _ in 0..40 {
+        ui.program.send(Msg.Scroll(416.0))
+        ui.advance(0)
+        settle(&mut ui)
+        assert(ui.program.model.cache.len() <= CACHE)?
+    }
+    assert(ui.find_key("asset-500").is_some())?
+}
+
+test "a tile that scrolls away cancels its decode and ignores a late reply" {
+    let mut ui = open(samples(500))
+    let started = ui.program.model.loading.clone()
+    ui.program.send(Msg.Scroll(4000.0))
+    ui.advance(0)
+    assert_eq(ui.program.model.cancelled, started.len())?
+    // A reply that arrives anyway changes nothing.
+    ui.program.send(Msg.Decoded(started[0], thumbnail(Origin.Sample(started[0]), 2)))
+    assert(ui.program.model.cached(started[0]).is_none())?
+    settle(&mut ui)
+}
+
+test "a failed decode shows Retry and the retry succeeds" {
+    let mut ui = open(samples(500))
+    settle(&mut ui)
+    let tile = ui.find_key("asset-13").unwrap()
+    assert(ui.program.model.error(13).is_some())?
+    let retry = ui.find_key_in(tile, "retry").unwrap()
+    assert(ui.click_id(retry))?
+    settle(&mut ui)
+    assert(ui.program.model.cached(13).is_some())?
+    assert(ui.find_key_in(ui.find_key("asset-13").unwrap(), "retry").is_none())?
+}
+
+test "keys move and preview the selection, and sorting keeps it" {
+    let mut ui = open(samples(500))
+    settle(&mut ui)
+    assert(ui.focus("asset-1"))?
+    let _ = ui.press(Key.Right, Modifiers.none())
+    let _ = ui.press(Key.Down, Modifiers.none())
+    let chosen = ui.program.model.selected
+    assert_eq(chosen, 2 + ui.program.model.grid.columns() as u32)?
+    assert(ui.click("by-size"))?
+    assert_eq(ui.program.model.selected, chosen)?
+    settle(&mut ui)
+    assert(ui.find_key("asset-{chosen}".as_str()).is_some())?
+    assert(ui.focus("asset-{chosen}".as_str()))?
+    let _ = ui.press(Key.Enter, Modifiers.none())
+    assert(ui.find_key("large").is_some())?
+    let _ = ui.press(Key.Escape, Modifiers.none())
+    assert(ui.find_key("large").is_none())?
+    assert_eq(ui.focused_key(), Option.Some("asset-{chosen}".as_str()))?
+}
+
+test "a directory gives stable keys and a broken file shows an error" {
+    let root = TempDir.new().unwrap()
+    for (name, seed) in [("b.png", 2), ("a.png", 1)] {
+        let picture = thumbnail(Origin.Sample(seed as u32), 2).unwrap()
+        images.save(&picture, Path.new(root.path()).join(name).as_str()).unwrap()
+    }
+    std.fs.write(Path.new(root.path()).join("broken.png").as_str(), "not a png".as_bytes()).unwrap()
+    std.fs.write(Path.new(root.path()).join("notes.txt").as_str(), "skip".as_bytes()).unwrap()
+    let assets = directory(root.path()).unwrap()
+    assert_eq(assets.len(), 3)?
+    assert_eq(assets[0].name.as_str(), "a.png")?
+    assert_eq(directory(root.path()).unwrap()[2].key, assets[2].key)?
+    let mut ui = open(assets)
+    settle(&mut ui)
+    assert_eq(ui.program.model.cache.len(), 2)?
+    assert_eq(ui.program.model.failed.len(), 1)?
+}

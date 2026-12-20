@@ -309,33 +309,36 @@ impl Package {
         self.good_texts.clear();
     }
 
-    /// Whether a current text of a package in the database imports an official package the database's layout does
-    /// not have. A database opens with a fixed package set, so the server reloads when this is true: a new `use json`
-    /// in an open file must load `json` (`spec/packages.md`, PKG15). A dependency's open file counts too.
-    pub fn missing_official_import(&self) -> bool {
-        for (index, package) in self.packages.iter().enumerate().filter(|(_, p)| !p.embedded) {
-            let mut wanted = std::collections::BTreeSet::new();
-            let mut local = std::collections::BTreeSet::new();
-            for module in self.modules.iter().filter(|m| m.package == index) {
-                if let Some(first) = module.module.first() {
-                    local.insert(first.as_str());
-                }
-                if let Some(text) = self.db.file_text(&module.path) {
-                    wanted.extend(package::official_uses(text));
-                }
-            }
-            let foreign = package.dir.as_ref().and_then(|dir| self.foreign.aliases.get(dir));
-            let missing = wanted.into_iter().any(|name| {
-                name != package.name
-                    && !local.contains(name.as_str())
-                    && !foreign.is_some_and(|aliases| aliases.contains(&name))
-                    && !package.deps.iter().any(|(dep, _)| dep == &name)
-            });
-            if missing {
-                return true;
-            }
+    /// Whether the current text of `path` imports an official package the database's layout does not have. A
+    /// database opens with a fixed package set, so the server reloads when this is true: a new `use json` in an open
+    /// file must load `json` (`spec/packages.md`, PKG15). A dependency's open file counts too. Only the file whose
+    /// text changed is read: the others were current when the database opened, so reading every module of every
+    /// package on each keystroke or open would make opening a large package quadratic.
+    pub fn missing_official_import(&self, path: &str) -> bool {
+        let Some(changed) = self.modules.iter().find(|m| m.path == path) else { return false };
+        let index = changed.package;
+        let package = &self.packages[index];
+        if package.embedded {
+            return false;
         }
-        false
+        let Some(text) = self.db.file_text(path) else { return false };
+        let wanted = package::official_uses(text);
+        if wanted.is_empty() {
+            return false;
+        }
+        let local: std::collections::BTreeSet<&str> = self
+            .modules
+            .iter()
+            .filter(|m| m.package == index)
+            .filter_map(|m| m.module.first().map(String::as_str))
+            .collect();
+        let foreign = package.dir.as_ref().and_then(|dir| self.foreign.aliases.get(dir));
+        wanted.into_iter().any(|name| {
+            name != package.name
+                && !local.contains(name.as_str())
+                && !foreign.is_some_and(|aliases| aliases.contains(&name))
+                && !package.deps.iter().any(|(dep, _)| dep == &name)
+        })
     }
 
     /// Analyzes the package if its inputs changed since the last analysis.

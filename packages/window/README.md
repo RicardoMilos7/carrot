@@ -30,7 +30,8 @@ fn main(): Result<()> {
 - **Window management:** creation, resize with min/max clamping, DPI scaling (`PhysicalSize`/`LogicalSize`), fullscreen
   (`None`, `Borderless`, `Exclusive`), cursor icons, cursor visibility, and cursor grab modes.
 - **Input events:** keyboard (`KeyCode`, `Modifiers`, `KeyEvent`), text input, IME (`Preedit`, `Commit`), mouse buttons
-  and scroll wheel, multi-touch, gamepad buttons and axes, and file drag-and-drop.
+  and scroll wheel, multi-touch, pen contacts with pressure, tilt and eraser (`WindowEvent.Pen`, Win32 only), gamepad
+  buttons and axes, and file drag-and-drop.
 - **Platform backends:** Win32 (`user32` clipboard/DPI/client-rect FFI + `VK_*` keycodes), Cocoa (`kVK_*` keycodes and
   `NSCursor` selectors), Wayland (`evdev` scancodes and `wp_cursor_shape_device_v1` names), X11 (`XK_*` keysyms and
   Xcursor names), and `Headless` for CI and UI test harnesses.

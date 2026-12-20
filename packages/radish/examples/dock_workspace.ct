@@ -1,0 +1,192 @@
+//! A single-window workspace with dockable panels. Drag a tab to an edge to
+//! dock it there, drag a splitter to resize, and use the keyboard on a focused
+//! tab: Control+Shift+Left/Right reorder, Alt+Shift+arrow docks to that side,
+//! Control+W closes. The layout is saved as text and restored at start; a saved
+//! layout from an older version that names a removed panel still opens.
+use radish.{
+    App,
+    Dock,
+    DockEvent,
+    DockPanel,
+    DockPlace,
+    Driver,
+    Element,
+    Key,
+    Modifiers,
+    RunOptions,
+    button,
+    column,
+    column_of,
+    row,
+    text,
+    text_area,
+}
+
+enum Msg : Clone {
+    Dock(DockEvent),
+    Notes(String),
+    Open(String),
+    Reset,
+}
+
+struct Workspace {
+    dock: Dock,
+    notes: String,
+    // The last saved layout, as the app would write it to its settings file.
+    saved: String,
+    report: String,
+}
+
+priv fn panels(): List<DockPanel> {
+    List<DockPanel>.from([
+        DockPanel.new("files", "Files"),
+        DockPanel.new("notes", "Notes"),
+        DockPanel.new("preview", "Preview"),
+        DockPanel.new("log", "Log"),
+    ])
+}
+
+// The first run's layout: files on the left, notes and preview as tabs, the log below.
+const DEFAULT: str = "radish-dock-1\nsplit h 250\ntabs 0 files\nsplit v 700\ntabs 0 notes preview\ntabs 0 log\n"
+
+Workspace {
+    fn new(saved: str): Workspace {
+        let mut dock = Dock.new(panels()).unwrap()
+        let _ = dock.restore(DEFAULT).unwrap()
+        let mut report = String.new()
+        if !saved.is_empty() {
+            match dock.restore(saved) {
+                Result.Ok(result) => {
+                    if !result.unknown.is_empty() {
+                        report = "Skipped removed panels: {result.unknown.len()}"
+                    }
+                }
+                Result.Err(problem) => report = "Saved layout ignored: {problem}",
+            }
+        }
+        Workspace { saved: dock.encode(), dock, notes: "Plan the week".to_string(), report }
+    }
+
+    fn panel(&self, id: str): Element<Msg> {
+        match id {
+            "files" => column([text<Msg>("notes.txt"), text<Msg>("plan.md"), text<Msg>("ideas.txt")])
+                .padding(8.0)
+                .spacing(4.0),
+            // The dock keys each panel, so the editor keeps its own key inside.
+            "notes" => column(
+                [text_area<Msg>(self.notes.as_str()).named("Notes").key("editor").on_input(Msg.Notes).grow()],
+            ).padding(8.0),
+            "preview" => text<Msg>(self.notes.as_str()).padding(8.0),
+            _ => text<Msg>(if self.report.is_empty() { "Layout restored" } else { self.report.as_str() }).padding(8.0),
+        }
+    }
+}
+
+Workspace : App<Msg> {
+    fn view(&self): Element<Msg> {
+        let mut closed = List<Element<Msg>>.new()
+        for panel in self.dock.panels().iter() {
+            if !self.dock.open_panels().contains(&panel.id) {
+                let id = panel.id.clone()
+                closed.push(
+                    button("Open {panel.title}")
+                        .on_press(Msg.Open(id.clone()))
+                        .key("open-{id}".as_str())
+                        .width(140.0)
+                        .height(28.0),
+                )
+            }
+        }
+        closed.push(button("Reset layout").on_press(Msg.Reset).key("reset").width(140.0).height(28.0))
+        let body = self.dock.view<Msg, _>(780.0, 440.0, |id: str| self.panel(id), |event| Msg.Dock(event))
+        column_of(List<Element<Msg>>.from([row([column_of(closed).spacing(4.0)]).padding(8.0), body]))
+    }
+
+    fn update(&mut self, message: Msg) {
+        let changed = match message {
+            Msg.Dock(event) => self.dock.update(event),
+            Msg.Notes(value) => {
+                self.notes = value
+                false
+            }
+            Msg.Open(id) => self.dock.update(DockEvent.Open(id)),
+            Msg.Reset => {
+                let _ = self.dock.restore(DEFAULT)
+                true
+            }
+        }
+        if changed {
+            self.saved = self.dock.encode()
+        }
+    }
+}
+
+priv fn mods(ctrl: bool, alt: bool, shift: bool): Modifiers {
+    let mut out = Modifiers.none()
+    out.ctrl = ctrl
+    out.alt = alt
+    out.shift = shift
+    out
+}
+
+priv fn tab(ui: &Driver<Workspace, Msg>, id: str): usize {
+    let at = ui.find_key("tab-{id}".as_str()).unwrap()
+    ui.find_key_in(at, "handle").unwrap()
+}
+
+test "docking, reordering and resizing are saved and restored" {
+    let mut ui = Driver<Workspace, Msg>.new(Workspace.new(""), 800.0, 520.0)
+    // Undock the preview tab to the right of the notes by keyboard.
+    let preview = tab(&ui, "preview")
+    assert(ui.focus_id(preview))?
+    let _ = ui.press(Key.Right, mods(false, true, true))
+    assert_eq(ui.program.model.dock.group_of("preview").len(), 1)?
+    // Drag the log tab onto the files group's tabs.
+    let (x, y) = ui.point(tab(&ui, "log")).unwrap()
+    let files = ui.bounds(tab(&ui, "files")).unwrap()
+    ui.drag(x, y, files.x + files.width - 4.0, files.y + 8.0)
+    assert_eq(ui.program.model.dock.group_of("files"), List<String>.from(["files".to_string(), "log".to_string()]))?
+    let log = tab(&ui, "log")
+    assert(ui.focus_id(log))?
+    let _ = ui.press(Key.Left, mods(true, false, true))
+    assert_eq(ui.program.model.dock.group_of("files")[0].as_str(), "log")?
+    let splitter = ui.program.model.dock.splits()[0].0
+    assert(ui.focus("split-{splitter}".as_str()))?
+    let _ = ui.press(Key.Right, mods(false, false, true))
+    let saved = ui.program.model.saved.clone()
+    assert_eq(
+        saved.as_str(),
+        "radish-dock-1\nsplit h 350\ntabs 0 log files\nsplit h 500\ntabs 0 notes\ntabs 0 preview\n",
+    )?
+    // A restart restores the same layout.
+    let mut again = Driver<Workspace, Msg>.new(Workspace.new(saved.as_str()), 800.0, 520.0)
+    assert_eq(again.program.model.dock.encode(), saved)?
+    assert(again.screenshot().unwrap().width() > 0)?
+}
+
+test "a layout naming a removed panel opens with the rest, and closed panels reopen" {
+    let old = "radish-dock-1\nsplit v 500\ntabs 0 notes terminal\ntabs 0 files\n"
+    let mut ui = Driver<Workspace, Msg>.new(Workspace.new(old), 800.0, 520.0)
+    assert_eq(ui.program.model.report.as_str(), "Skipped removed panels: 1")?
+    assert(ui.find_key("open-preview").is_some() && ui.find_key("open-log").is_some())?
+    assert(ui.click("open-log"))?
+    assert(ui.find_key("panel-log").is_some())?
+    let broken = Driver<Workspace, Msg>.new(Workspace.new("radish-dock-9\n"), 800.0, 520.0)
+    assert(broken.program.model.report.as_str().starts_with("Saved layout ignored"))?
+    assert_eq(broken.program.model.dock.encode().as_str(), DEFAULT)?
+}
+
+test "typing in a panel survives docking it elsewhere" {
+    let mut ui = Driver<Workspace, Msg>.new(Workspace.new(""), 800.0, 520.0)
+    assert(ui.focus("editor"))?
+    let _ = ui.type_text(" now")
+    ui.program.send(Msg.Dock(DockEvent.Move("notes".to_string(), "files".to_string(), DockPlace.Bottom)))
+    ui.advance(0)
+    assert_eq(ui.focused_key(), Option.Some("editor"))?
+    let _ = ui.type_text("!")
+    assert_eq(ui.program.model.notes.as_str(), "Plan the week now!")?
+}
+
+fn main(): Result<()> {
+    RunOptions<Workspace, Msg>.new("Dock workspace").logical_size(800, 520).open(Workspace.new(""))?.run()
+}

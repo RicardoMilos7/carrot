@@ -1,0 +1,87 @@
+//! Which glyph pages and faces stay resident, and that old frames still replay.
+priv use graphics.{Image, compare_images}
+
+priv use render_cpu.Software
+priv use render_list.DisplayList
+priv use render_text.{ACTIVE_FACES, IDLE_FACES, TextAtlas}
+
+// One label per size, starting at `first`.
+priv fn frame(atlas: &mut TextAtlas, first: usize, count: usize, text: str = "Ag"): DisplayList {
+    let mut list = DisplayList.new(400, 300, 0xffffffff)
+    for i in 0..count {
+        let size = (first + i) as f64
+        let x = (i % 8) as f64 * 50.0
+        let y = (i / 8) as f64 * 24.0
+        let _ = atlas.line(&mut list, text, x, y, 50.0, 22.0, 0.0, size, 0x000000ff)
+    }
+    atlas.finish(&mut list)
+    list
+}
+
+priv fn image(list: &DisplayList): Image {
+    let mut painter = Software.new()
+    painter.paint((*list).clone())
+    painter.image().unwrap()
+}
+
+test "a warm redraw beyond the idle budget rasterizes nothing and draws the same pixels" {
+    let mut atlas = TextAtlas.new()
+    let count = IDLE_FACES * 2
+    let first = image(&frame(&mut atlas, 8, count))
+    let cold = atlas.rasterizations()
+    assert(cold >= count)?
+    for _ in 0..5 {
+        let again = frame(&mut atlas, 8, count)
+        assert_eq(atlas.rasterizations(), cold)?
+        assert(compare_images(&image(&again), &first, 0).matches())?
+    }
+    let mut fresh = TextAtlas.new()
+    assert(compare_images(&image(&frame(&mut fresh, 8, count)), &first, 0).matches())?
+}
+
+test "faces and pages that left the screen go once the idle budget is passed" {
+    let mut atlas = TextAtlas.new()
+    let _ = frame(&mut atlas, 8, 10)
+    let _ = frame(&mut atlas, 40, 4)
+    // Within the budget, both sets stay.
+    assert_eq(atlas.faces.len(), 14)?
+    let _ = frame(&mut atlas, 60, 6)
+    assert_eq(atlas.faces.len(), 6)?
+    let before = atlas.rasterizations()
+    let _ = frame(&mut atlas, 60, 6)
+    assert_eq(atlas.rasterizations(), before)?
+    // A dropped size comes back with correct glyphs, not those of another face.
+    let mut fresh = TextAtlas.new()
+    let again = image(&frame(&mut atlas, 8, 10))
+    assert(atlas.rasterizations() > before)?
+    assert(compare_images(&again, &image(&frame(&mut fresh, 8, 10)), 0).matches())?
+}
+
+test "a display list replays unchanged after its pages were evicted" {
+    let mut atlas = TextAtlas.new()
+    let kept = frame(&mut atlas, 30, 6, "Old")
+    let expected = image(&kept)
+    for round in 0..(4 as usize) {
+        let _ = frame(&mut atlas, 60 + round * 20, 20, "New")
+    }
+    assert(!atlas.faces.iter().any(|face| face.pixels == 30.0))?
+    assert(compare_images(&image(&kept), &expected, 0).matches())?
+}
+
+test "residency stays bounded and a partial set stays hot past the active limit" {
+    let mut atlas = TextAtlas.new()
+    let count = ACTIVE_FACES + 10
+    let expected = image(&frame(&mut atlas, 8, count))
+    assert_eq(atlas.faces.len(), ACTIVE_FACES)?
+    let cold = atlas.rasterizations()
+    let again = frame(&mut atlas, 8, count)
+    let misses = atlas.rasterizations() - cold
+    assert(misses > 0 && misses < cold / 2)?
+    assert_eq(atlas.faces.len(), ACTIVE_FACES)?
+    assert(compare_images(&image(&again), &expected, 0).matches())?
+    // Scrolling through ever new content never grows without limit.
+    for step in 0..(40 as usize) {
+        let _ = frame(&mut atlas, 8 + step * 3, 12)
+        assert(atlas.faces.len() <= ACTIVE_FACES && atlas.pages.len() <= 64)?
+    }
+}

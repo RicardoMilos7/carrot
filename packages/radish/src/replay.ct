@@ -1,0 +1,572 @@
+//! Deterministic replay of authored interaction fixtures through `Driver`.
+//! A fixture names widgets by key. Nothing here records a person's input, and
+//! nothing starts real work: replies come only from the fixture.
+priv use std.mem
+priv use std.sync.{Mutex, Shared}
+
+priv use graphics.{Image, compare_images}
+
+priv use app.{App, Poll, Source}
+priv use driver.Driver
+priv use events.{Input, Key, Modifiers}
+priv use keymap.KeyStroke
+priv use platform_access.Role
+
+priv const HEADER: str = "radish-replay-1"
+priv const STEP_LIMIT: usize = 4096
+priv const CAPTURE_LIMIT: usize = 64
+
+/// One authored action. Keys name the first matching widget in document order.
+///
+/// ```
+/// use radish.ReplayStep
+/// let step = ReplayStep.Click("save".to_string())
+/// assert_eq(step.line().as_str(), "click save")
+/// ```
+enum ReplayStep : Clone, Eq, Debug {
+    Click(String),
+    Focus(String),
+    Hover(String),
+    /// A press and release with exact modifiers, sent to the focused widget.
+    Press(KeyStroke),
+    /// Committed text, sent to the focused widget.
+    Type(String),
+    /// Logical width and height, then device pixels for each logical pixel.
+    Resize(f64, f64, f64),
+    /// Milliseconds on the logical clock.
+    Advance(u64),
+    /// Answer the oldest open request with this name.
+    Reply(String, String),
+    /// Keep the semantic tree and a screenshot under this name.
+    Capture(String),
+}
+
+ReplayStep {
+    /// The step as one line of a fixture.
+    fn line(&self): String {
+        match *self {
+            ReplayStep.Click(key) => "click {key}",
+            ReplayStep.Focus(key) => "focus {key}",
+            ReplayStep.Hover(key) => "hover {key}",
+            ReplayStep.Press(stroke) => "press {press_name(stroke)}",
+            ReplayStep.Type(text) => "type {text}",
+            ReplayStep.Resize(width, height, scale) => "resize {width} {height} {scale}",
+            ReplayStep.Advance(milliseconds) => "advance {milliseconds}",
+            ReplayStep.Reply(name, text) => "reply {name} {text}",
+            ReplayStep.Capture(name) => "capture {name}",
+        }
+    }
+}
+
+/// Why a fixture did not parse or did not run. `line` counts from 1.
+error enum ReplayError : Clone, Eq, Debug {
+    Header "A replay fixture starts with radish-replay-1",
+    Syntax { line: usize } "Line {line}: this step is not valid",
+    TooLong "A replay fixture has at most 4096 steps and 64 captures",
+    NoWidget { line: usize, key: String } "Line {line}: no widget has the key {key}",
+    NotActionable { line: usize, key: String } "Line {line}: {key} is hidden, covered or disabled",
+    NoRequest { line: usize, name: String } "Line {line}: no request named {name} is open",
+    BadReply { line: usize, name: String } "Line {line}: the app did not accept this reply to {name}",
+    NoPixels { line: usize } "Line {line}: the window has no pixels to capture",
+}
+
+priv fn named_keys(): [(str, Key); 14] {
+    [
+        ("Enter", Key.Enter),
+        ("Escape", Key.Escape),
+        ("Tab", Key.Tab),
+        ("Space", Key.Space),
+        ("Backspace", Key.Backspace),
+        ("Delete", Key.Delete),
+        ("Up", Key.Up),
+        ("Down", Key.Down),
+        ("Left", Key.Left),
+        ("Right", Key.Right),
+        ("Home", Key.Home),
+        ("End", Key.End),
+        ("PageUp", Key.PageUp),
+        ("PageDown", Key.PageDown),
+    ]
+}
+
+// Unlike a label, this spelling does not depend on the platform.
+priv fn press_name(stroke: KeyStroke): String {
+    let mods = stroke.modifiers
+    let mut out = String.new()
+    for (held, name) in [(mods.ctrl, "Ctrl+"), (mods.meta, "Meta+"), (mods.alt, "Alt+"), (mods.shift, "Shift+")] {
+        if held {
+            out.push_str(name)
+        }
+    }
+    if let Key.Letter(ch) = stroke.key {
+        out.push(ch)
+    } else {
+        for (name, key) in named_keys() {
+            if key == stroke.key {
+                out.push_str(name)
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_press(text: str): Option<KeyStroke> {
+    let mut mods = Modifiers.none()
+    let mut rest = text
+    loop {
+        if let Option.Some(tail) = rest.strip_prefix("Ctrl+") {
+            mods.ctrl = true
+            rest = tail
+        } else if let Option.Some(tail) = rest.strip_prefix("Meta+") {
+            mods.meta = true
+            rest = tail
+        } else if let Option.Some(tail) = rest.strip_prefix("Alt+") {
+            mods.alt = true
+            rest = tail
+        } else if let Option.Some(tail) = rest.strip_prefix("Shift+") {
+            mods.shift = true
+            rest = tail
+        } else {
+            break
+        }
+    }
+    for (name, key) in named_keys() {
+        if name == rest {
+            return Option.Some(KeyStroke.new(key, mods))
+        }
+    }
+    if rest.chars().count() != 1 {
+        return Option.None
+    }
+    Option.Some(KeyStroke.new(rest.chars().next() orelse return Option.None, mods))
+}
+
+/// An ordered list of authored steps.
+///
+/// ```
+/// # use radish.{Replay, ReplayError}
+/// let replay = Replay.parse("radish-replay-1\n# Open and close.\nclick open\npress Escape\n").unwrap()
+/// assert_eq(replay.steps().len(), 2)
+/// assert_eq(replay.text().as_str(), "radish-replay-1\nclick open\npress Escape\n")
+/// assert_eq(Replay.parse("radish-replay-1\njump\n").unwrap_err(), ReplayError.Syntax { line: 2 })
+/// ```
+struct Replay : Clone, Debug {
+    priv items: List<(usize, ReplayStep)>,
+}
+
+Replay {
+    /// An empty replay.
+    fn new(): Replay {
+        Replay { items: List<(usize, ReplayStep)>.new() }
+    }
+
+    /// Append a step.
+    fn step(self, step: ReplayStep): Replay {
+        let mut out = self
+        let line = out.items.len() + 1
+        out.items.push((line, step))
+        out
+    }
+
+    /// The steps in order.
+    fn steps(&self): List<ReplayStep> {
+        let mut out = List<ReplayStep>.with_capacity(self.items.len())
+        for (_, step) in self.items {
+            out.push(step.clone())
+        }
+        out
+    }
+
+    /// Read a fixture: a header line, then one step per line. Blank lines and
+    /// lines that start with `#` are ignored. The steps are `click KEY`, `focus
+    /// KEY`, `hover KEY`, `press Ctrl+Enter`, `type TEXT`, `resize WIDTH HEIGHT
+    /// SCALE`, `advance MILLISECONDS`, `reply NAME TEXT`, and `capture NAME`.
+    fn parse(source: str): Result<Replay, ReplayError> {
+        let mut out = Replay.new()
+        let mut captures: usize = 0
+        let mut number: usize = 0
+        for raw in source.split("\n") {
+            number += 1
+            let line = raw.strip_suffix("\r") orelse raw
+            if number == 1 {
+                if line != HEADER {
+                    return Result.Err(ReplayError.Header)
+                }
+                continue
+            }
+            if line.trim().is_empty() || line.starts_with("#") {
+                continue
+            }
+            let step = parse_step(line) orelse return Result.Err(ReplayError.Syntax { line: number })
+            if let ReplayStep.Capture(_) = step {
+                captures += 1
+            }
+            out.items.push((number, step))
+            if out.items.len() > STEP_LIMIT || captures > CAPTURE_LIMIT {
+                return Result.Err(ReplayError.TooLong)
+            }
+        }
+        Result.Ok(out)
+    }
+
+    /// The fixture's text, without comments.
+    fn text(&self): String {
+        let mut out = String.from(HEADER)
+        out.push_str("\n")
+        for (_, step) in self.items {
+            out.push_str(step.line().as_str())
+            out.push_str("\n")
+        }
+        out
+    }
+
+    /// Run the steps against a headless app and collect its captures. The app
+    /// gets its fake sources from `fakes`. The first step that cannot run stops
+    /// the replay, because later steps would mean something else.
+    ///
+    /// ```
+    /// # use radish.{App, Driver, Element, FakeReplies, Replay, button}
+    /// # struct Counter { count: i32 }
+    /// # Counter : App<i32> {
+    /// #     fn view(&self): Element<i32> { button("Add to {self.count}").on_press(1).key("add") }
+    /// #     fn update(&mut self, value: i32) { self.count += value }
+    /// # }
+    /// let mut driver = Driver<Counter, i32>.new(Counter { count: 0 }, 160.0, 60.0)
+    /// let replay = Replay.parse("radish-replay-1\nclick add\nclick add\ncapture twice\n").unwrap()
+    /// let run = replay.run(&mut driver, &FakeReplies<i32>.none()).unwrap()
+    /// assert_eq(driver.program.model.count, 2)
+    /// assert(run.captures[0].tree.as_str().contains("Button \"Add to 2\""))
+    /// ```
+    fn run<A: App<M>, M: Clone>(
+        &self,
+        driver: &mut Driver<A, M>,
+        fakes: &FakeReplies<M>,
+    ): Result<ReplayRun, ReplayError> {
+        let mut run = ReplayRun { captures: List<ReplayCapture>.new() }
+        for (line, step) in self.items {
+            match step {
+                ReplayStep.Click(key) => {
+                    let id =
+                        driver.find_key(key.as_str())
+                        orelse return Result.Err(ReplayError.NoWidget { line, key: key.clone() })
+                    if !driver.click_id(id) {
+                        return Result.Err(ReplayError.NotActionable { line, key: key.clone() })
+                    }
+                }
+                ReplayStep.Focus(key) => {
+                    let id =
+                        driver.find_key(key.as_str())
+                        orelse return Result.Err(ReplayError.NoWidget { line, key: key.clone() })
+                    if !driver.focus_id(id) {
+                        return Result.Err(ReplayError.NotActionable { line, key: key.clone() })
+                    }
+                }
+                ReplayStep.Hover(key) => {
+                    let _ =
+                        driver.find_key(key.as_str())
+                        orelse return Result.Err(ReplayError.NoWidget { line, key: key.clone() })
+                    if !driver.hover(key.as_str()) {
+                        return Result.Err(ReplayError.NotActionable { line, key: key.clone() })
+                    }
+                }
+                ReplayStep.Press(stroke) => {
+                    let _ = driver.press(stroke.key, stroke.modifiers)
+                }
+                ReplayStep.Type(text) => {
+                    let _ = driver.input(Input.Text(text.clone()))
+                }
+                ReplayStep.Resize(width, height, scale) => driver.resize(width, height, scale),
+                ReplayStep.Advance(milliseconds) => driver.advance(milliseconds),
+                ReplayStep.Reply(name, text) => {
+                    match fakes.answer(name.as_str(), text.as_str()) {
+                        Answer.Sent => {
+                            let _ = driver.program.frame()
+                        }
+                        Answer.NoRequest => return Result.Err(ReplayError.NoRequest { line, name: name.clone() }),
+                        Answer.Refused => return Result.Err(ReplayError.BadReply { line, name: name.clone() }),
+                    }
+                }
+                ReplayStep.Capture(name) => {
+                    let image = driver.screenshot() orelse return Result.Err(ReplayError.NoPixels { line })
+                    run.captures.push(ReplayCapture { name: name.clone(), tree: semantic_text(&*driver), image })
+                }
+            }
+        }
+        Result.Ok(run)
+    }
+}
+
+priv fn parse_step(line: str): Option<ReplayStep> {
+    let space = line.find(' ') orelse return Option.None
+    let rest = line[(space + 1)..line.len()]
+    let word = rest.trim()
+    let token = !word.is_empty() && !word.contains(" ") && word == rest
+    match line[0..space] {
+        "click" if token => Option.Some(ReplayStep.Click(word.to_string())),
+        "focus" if token => Option.Some(ReplayStep.Focus(word.to_string())),
+        "hover" if token => Option.Some(ReplayStep.Hover(word.to_string())),
+        "capture" if token => Option.Some(ReplayStep.Capture(word.to_string())),
+        "press" if token => Option.Some(ReplayStep.Press(parse_press(word) orelse return Option.None)),
+        "type" if !rest.is_empty() => Option.Some(ReplayStep.Type(rest.to_string())),
+        "advance" if token => Option.Some(ReplayStep.Advance(u64.parse(word).ok() orelse return Option.None)),
+        "reply" => {
+            let gap = rest.find(' ') orelse return Option.None
+            if gap == 0 {
+                return Option.None
+            }
+            Option.Some(ReplayStep.Reply(rest[0..gap].to_string(), rest[(gap + 1)..rest.len()].to_string()))
+        }
+        "resize" => {
+            let mut sizes = List<f64>.new()
+            for part in rest.split(" ") {
+                let value = f64.parse(part).ok() orelse return Option.None
+                if !value.is_finite() || value <= 0.0 || value > 16384.0 {
+                    return Option.None
+                }
+                sizes.push(value)
+            }
+            if sizes.len() != 3 {
+                return Option.None
+            }
+            Option.Some(ReplayStep.Resize(sizes[0], sizes[1], sizes[2]))
+        }
+        _ => Option.None,
+    }
+}
+
+/// One named point of a run: the accessible tree as text, and the pixels.
+///
+/// ```
+/// use radish.ReplayRun
+/// fn names(run: &ReplayRun): List<String> {
+///     let mut out = List<String>.new()
+///     for item in run.captures {
+///         out.push(item.name.clone())
+///     }
+///     out
+/// }
+/// ```
+struct ReplayCapture {
+    name: String,
+    tree: String,
+    image: Image,
+}
+
+/// The captures of one run. Two runs of one fixture must not differ.
+///
+/// ```
+/// # use radish.{App, Driver, Element, FakeReplies, Replay, text}
+/// # struct Page {}
+/// # Page : App<i32> { fn view(&self): Element<i32> { text<i32>("Ready") } }
+/// let replay = Replay.parse("radish-replay-1\ncapture start\n").unwrap()
+/// let mut first = Driver<Page, i32>.new(Page {}, 80.0, 40.0)
+/// let mut second = Driver<Page, i32>.new(Page {}, 80.0, 40.0)
+/// let a = replay.run(&mut first, &FakeReplies<i32>.none()).unwrap()
+/// let b = replay.run(&mut second, &FakeReplies<i32>.none()).unwrap()
+/// assert(a.difference(&b).is_none())
+/// ```
+struct ReplayRun {
+    captures: List<ReplayCapture>,
+}
+
+ReplayRun {
+    /// The first difference from another run in one line, or `None`.
+    fn difference(&self, other: &ReplayRun): Option<String> {
+        if self.captures.len() != other.captures.len() {
+            return Option.Some("{self.captures.len()} captures instead of {other.captures.len()}")
+        }
+        for i in 0..self.captures.len() {
+            let a = &self.captures[i]
+            let b = &other.captures[i]
+            if a.name != b.name {
+                return Option.Some("capture {a.name} instead of {b.name}")
+            }
+            if a.tree != b.tree {
+                return Option.Some("{a.name}: the semantic trees differ")
+            }
+            let pixels = compare_images(&a.image, &b.image, 0)
+            if !pixels.matches() {
+                return Option.Some("{a.name}: {pixels.differing_pixels} pixels differ")
+            }
+        }
+        Option.None
+    }
+}
+
+priv fn semantic_text<A: App<M>, M: Clone>(driver: &Driver<A, M>): String {
+    let tree = driver.semantics()
+    let mut out = String.new()
+    for node in tree.nodes {
+        let mut depth: usize = 0
+        let mut at = node.parent
+        let mut from = tree.indices.get(&node.id).map(|index| *index) orelse 0
+        while at != from {
+            depth += 1
+            from = at
+            at = tree.nodes[at].parent
+        }
+        for _ in 0..depth {
+            out.push_str("  ")
+        }
+        out.push_str("{node.role:?} {node.name:?}")
+        if !node.value.is_empty() && node.role != Role.PasswordInput {
+            out.push_str(" value {node.value:?}")
+        }
+        if let Option.Some(number) = node.number {
+            out.push_str(" number {number}")
+        }
+        for (state, label) in [(node.checked, "checked"), (node.selected, "selected"), (node.expanded, "expanded")] {
+            if let Option.Some(on) = state {
+                out.push_str(if on { " {label}" } else { " not {label}" })
+            }
+        }
+        if !node.enabled {
+            out.push_str(" disabled")
+        }
+        if node.focused {
+            out.push_str(" focused")
+        }
+        out.push_str("\n")
+    }
+    out
+}
+
+priv enum Answer : Copy, Clone, Eq {
+    Sent,
+    NoRequest,
+    Refused,
+}
+
+priv struct Request<M> {
+    ticket: usize,
+    name: String,
+    reply: Option<M>,
+}
+
+priv struct Desk<M> {
+    next: usize,
+    open: List<Request<M>>,
+}
+
+/// Fake request sources for a replay. Give a source to `Effect.request`; it
+/// waits until a `reply` step answers it. A source that the app replaced or
+/// cancelled is closed, so a fixture cannot answer it.
+///
+/// ```
+/// # use radish.{Effect, FakeReplies}
+/// let fakes = FakeReplies<String>.new(|_name, text| Option.Some(text.to_string()))
+/// let effect = Effect<String>.request("search", fakes.source("search"))
+/// drop(effect)
+/// assert_eq(fakes.open(), 0)
+/// ```
+struct FakeReplies<M> {
+    priv desk: Shared<Mutex<Desk<M>>>,
+    priv decode: Shared<Fn(str, str): Option<M>>,
+}
+
+FakeReplies<M> {
+    /// `decode` turns a request name and the fixture's text into a message.
+    /// `None` refuses the reply and fails the step.
+    fn new(decode: Fn(str, str): Option<M>): FakeReplies<M> {
+        FakeReplies<M> {
+            desk: Shared.new(Mutex.new(Desk<M> { next: 1, open: List<Request<M>>.new() })),
+            decode: Shared.new(decode),
+        }
+    }
+
+    /// No fakes, for an app without requests.
+    fn none(): FakeReplies<M> {
+        FakeReplies<M>.new(|_name: str, _text: str|: Option<M> Option.None)
+    }
+
+    /// A handle to the same fakes, for the app's model.
+    fn share(&self): FakeReplies<M> {
+        FakeReplies<M> { desk: self.desk.clone(), decode: self.decode.clone() }
+    }
+
+    /// Open a named request. Nothing runs, and nothing arrives without a step.
+    fn source(&self, name: str): any Source<M> {
+        let label = name.to_string()
+        let ticket = self.desk.get().lock(|desk: &mut Desk<M>| {
+                let ticket = desk.next
+                desk.next += 1
+                desk.open.push(Request<M> { ticket, name: label, reply: Option.None })
+                ticket
+            })
+        FakeSource<M> { ticket, desk: self.desk.clone() }
+    }
+
+    /// Requests that are still waiting or not yet delivered.
+    fn open(&self): usize {
+        self.desk.get().lock(|desk: &mut Desk<M>| desk.open.len())
+    }
+
+    priv fn answer(&self, name: str, text: str): Answer {
+        let waiting = self.desk.get().lock(|desk: &mut Desk<M>| desk.waiting(name))
+        let ticket = waiting orelse return Answer.NoRequest
+        let decode = self.decode.get()
+        let message = decode(name, text) orelse return Answer.Refused
+        self.desk.get().lock(|desk: &mut Desk<M>| desk.settle(ticket, message))
+        Answer.Sent
+    }
+}
+
+Desk<M> {
+    priv fn waiting(&self, name: str): Option<usize> {
+        for request in self.open {
+            if request.name.as_str() == name && request.reply.is_none() {
+                return Option.Some(request.ticket)
+            }
+        }
+        Option.None
+    }
+
+    priv fn settle(&mut self, ticket: usize, message: M) {
+        for i in 0..self.open.len() {
+            if self.open[i].ticket == ticket {
+                self.open[i].reply = Option.Some(message)
+                return
+            }
+        }
+    }
+
+    priv fn take(&mut self, ticket: usize): Option<M> {
+        for i in 0..self.open.len() {
+            if self.open[i].ticket == ticket {
+                return mem.take(&mut self.open[i].reply)
+            }
+        }
+        Option.None
+    }
+
+    priv fn close(&mut self, ticket: usize) {
+        for i in 0..self.open.len() {
+            if self.open[i].ticket == ticket {
+                let _ = self.open.remove(i)
+                return
+            }
+        }
+    }
+}
+
+priv struct FakeSource<M> {
+    ticket: usize,
+    desk: Shared<Mutex<Desk<M>>>,
+}
+
+FakeSource<M> : Source<M> {
+    fn poll(&mut self): Poll<M> {
+        let ticket = self.ticket
+        match self.desk.get().lock(|desk: &mut Desk<M>| desk.take(ticket)) {
+            Option.Some(message) => Poll.Ready(message),
+            Option.None => Poll.Pending,
+        }
+    }
+}
+
+FakeSource<M> : Drop {
+    fn drop(&mut self) {
+        let ticket = self.ticket
+        self.desk.get().lock(|desk: &mut Desk<M>| desk.close(ticket))
+    }
+}

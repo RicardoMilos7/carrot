@@ -1,0 +1,36 @@
+//! Focus and reveal requests must not leave their target below a pinned header.
+priv use retained.Tree
+priv use tree.{Kind, Rect}
+
+Tree<M> {
+    // The part of a scroll view where a revealed descendant is readable: its
+    // viewport without the headers that will be pinned above that descendant.
+    priv fn reveal_viewport(&self, owner: usize, index: usize): Rect {
+        let view = self.nodes[owner].scroll_viewport()
+        if self.nodes[owner].element.kind != Kind.Scroll {
+            return view
+        }
+        let mut covered = 0.0
+        let mut at = index
+        while at > owner {
+            let parent = self.nodes[at].parent
+            if !self.nodes[at].element.is_sticky() && self.nodes[parent].element.kind == Kind.Column {
+                let mut sibling = parent + 1
+                let mut height = 0.0
+                while sibling < at {
+                    if self.nodes[sibling].element.is_sticky() {
+                        height = self.nodes[sibling].bounds.height
+                    }
+                    sibling = self.nodes[sibling].end
+                }
+                covered += height
+            }
+            at = parent
+        }
+        // A header that fills the view leaves no room to prefer.
+        if covered >= view.height {
+            return view
+        }
+        Rect.new(view.x, view.y + covered, view.width, view.height - covered)
+    }
+}

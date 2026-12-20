@@ -1,0 +1,509 @@
+//! A headless catalog of component states, with screenshots compared against
+//! reviewed golden images. A comparison never changes a golden image.
+priv use std.fs
+priv use std.io.{IoError, IoErrorKind}
+priv use std.path.Path
+
+priv use graphics.{Image, Rgba, compare_images}
+priv use images.{Limits, decode_png, encode_png}
+
+priv use app.App
+priv use assets.Assets
+priv use driver.{Driver, DriverOptions}
+priv use render_style.Theme
+priv use replay.{FakeReplies, Replay}
+priv use tree.Element
+priv use ui_locale.UiLocale
+
+priv const SHOT_LIMIT: usize = 512
+priv const PIXEL_LIMIT: u32 = 4096
+
+/// The settings that a story was built for.
+///
+/// ```
+/// # use radish.{StoryVariant, Theme, UiLocale}
+/// let variant = StoryVariant.new("dark", Theme.dark()).viewport(320.0, 200.0, 2.0).locale(UiLocale.english())
+/// assert_eq(variant.scale, 2.0)
+/// ```
+struct StoryVariant : Clone {
+    /// Part of the image's file name: lowercase letters, digits, and hyphens.
+    name: String,
+    theme: Theme,
+    language: UiLocale,
+    width: f64,
+    height: f64,
+    scale: f64,
+}
+
+StoryVariant {
+    /// A palette at 360 by 240 logical pixels, in English, at scale 1.
+    fn new(name: str, theme: Theme): StoryVariant {
+        StoryVariant {
+            name: name.to_string(),
+            theme,
+            language: UiLocale.english(),
+            width: 360.0,
+            height: 240.0,
+            scale: 1.0,
+        }
+    }
+
+    /// Set the logical size and the device pixels for each logical pixel.
+    fn viewport(self, width: f64, height: f64, scale: f64): StoryVariant {
+        let mut out = self
+        out.width = width
+        out.height = height
+        out.scale = scale
+        out
+    }
+
+    /// Set the locale that the story's builder receives.
+    fn locale(self, language: UiLocale): StoryVariant {
+        let mut out = self
+        out.language = language
+        out
+    }
+}
+
+/// Why a catalog or a golden image could not be used.
+error enum StoryError : Clone, Eq, Debug {
+    InvalidName(String) "Use lowercase letters, digits and hyphens in the name {0}",
+    DuplicateName(String) "Two stories or variants are named {0}",
+    TooMany "A catalog has at most 512 images",
+    Size(String) "{0} must be from 1 to 4096 device pixels in each direction",
+    Steps { name: String, reason: String } "{name}: {reason}",
+    UnknownImage(String) "The catalog has no image named {0}",
+    File { path: String, reason: IoError } "{path}: {reason}",
+    Image(String) "{0} is not a readable PNG image",
+}
+
+priv struct Story<M> {
+    name: String,
+    title: String,
+    steps: Replay,
+    build: Shared<Fn(&StoryVariant): Element<M>>,
+}
+
+/// Component states and the variants to show each one in. Views are built from
+/// app-authored sample data, with embedded glyphs, at logical time zero. Give
+/// images through `assets`, so nothing is read from a network or the desktop.
+///
+/// ```
+/// # use radish.{Replay, Stories, StoryVariant, Theme, button}
+/// let mut stories = Stories<i32>.new()
+/// stories.variant(StoryVariant.new("light", Theme.light()).viewport(120.0, 48.0, 1.0)).unwrap()
+/// stories.variant(StoryVariant.new("dark", Theme.dark()).viewport(120.0, 48.0, 1.0)).unwrap()
+/// stories.add("button", "Button", |_variant| button("Save").on_press(1).key("save")).unwrap()
+/// let shots = stories.capture().unwrap()
+/// assert_eq(shots.len(), 2)
+/// assert_eq(shots[0].name.as_str(), "button.light")
+/// ```
+struct Stories<M> {
+    /// Images that the stories use, if any.
+    assets: Option<Assets>,
+    priv variants: List<StoryVariant>,
+    priv items: List<Story<M>>,
+}
+
+/// One rendered story. `name` is `story.variant`, and also the file name.
+///
+/// ```
+/// use radish.StoryShot
+/// fn pixels(shot: &StoryShot): u32 {
+///     shot.image.width() * shot.image.height()
+/// }
+/// ```
+struct StoryShot {
+    name: String,
+    title: String,
+    image: Image,
+}
+
+// A story has no model. Its messages are dropped.
+priv struct Stage<M> {
+    variant: StoryVariant,
+    build: Shared<Fn(&StoryVariant): Element<M>>,
+}
+
+Stage<M> : App<M> {
+    fn view(&self): Element<M> {
+        let build = self.build.get()
+        build(&self.variant)
+    }
+}
+
+priv fn check_name(name: str): Result<(), StoryError> {
+    let mut good = !name.is_empty() && name.len() <= 64
+    for ch in name.chars() {
+        good = good && ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-')
+    }
+    if good {
+        Result.Ok(())
+    } else {
+        Result.Err(StoryError.InvalidName(name.to_string()))
+    }
+}
+
+Stories<M> where M: Clone {
+    /// An empty catalog.
+    fn new(): Stories<M> {
+        Stories<M> {
+            assets: Option.None,
+            variants: List<StoryVariant>.new(),
+            items: List<Story<M>>.new(),
+        }
+    }
+
+    /// Show every story in this variant too. Keep the list small: each one
+    /// adds an image per story that a person must review.
+    fn variant(&mut self, variant: StoryVariant): Result<(), StoryError> {
+        check_name(variant.name.as_str())?
+        for before in self.variants {
+            if before.name == variant.name {
+                return Result.Err(StoryError.DuplicateName(variant.name.clone()))
+            }
+        }
+        let (w, h) = ((variant.width * variant.scale).ceil(), (variant.height * variant.scale).ceil())
+        if !(w >= 1.0 && h >= 1.0 && w <= PIXEL_LIMIT as f64 && h <= PIXEL_LIMIT as f64) {
+            return Result.Err(StoryError.Size(variant.name.clone()))
+        }
+        self.variants.push(variant)
+        Result.Ok(())
+    }
+
+    /// Add a state of a component.
+    fn add(&mut self, name: str, title: str, build: Fn(&StoryVariant): Element<M>): Result<(), StoryError> {
+        self.add_after(name, title, Replay.new(), build)
+    }
+
+    /// Add a state that is reached by authored steps, such as an open menu, a
+    /// hovered button, or a focused field.
+    ///
+    /// ```
+    /// # use radish.{Replay, Stories, button}
+    /// let mut stories = Stories<i32>.new()
+    /// let hover = Replay.parse("radish-replay-1\nhover save\n").unwrap()
+    /// stories.add_after("hover", "Hovered", hover, |_variant| button("Save").on_press(1).key("save")).unwrap()
+    /// ```
+    fn add_after(
+        &mut self,
+        name: str,
+        title: str,
+        steps: Replay,
+        build: Fn(&StoryVariant): Element<M>,
+    ): Result<(), StoryError> {
+        check_name(name)?
+        for before in self.items {
+            if before.name.as_str() == name {
+                return Result.Err(StoryError.DuplicateName(name.to_string()))
+            }
+        }
+        self.items.push(Story<M> { name: name.to_string(), title: title.to_string(), steps, build: Shared.new(build) })
+        Result.Ok(())
+    }
+
+    /// Render the whole matrix, without a display or a GPU.
+    fn capture(&self): Result<List<StoryShot>, StoryError> {
+        if self.items.len() * self.variants.len() > SHOT_LIMIT {
+            return Result.Err(StoryError.TooMany)
+        }
+        let mut shots = List<StoryShot>.new()
+        for story in self.items {
+            for variant in self.variants {
+                let name = "{story.name}.{variant.name}"
+                let mut options = DriverOptions.new()
+                options.theme = variant.theme
+                options.scale = variant.scale
+                let stage = Stage<M> { variant: variant.clone(), build: story.build.clone() }
+                let mut driver = match self.assets {
+                    Option.Some(catalog) => Driver<Stage<M>, M>.with_assets(
+                        stage,
+                        variant.width,
+                        variant.height,
+                        &catalog,
+                        options,
+                    ),
+                    Option.None => Driver<Stage<M>, M>.with_options(stage, variant.width, variant.height, options),
+                }
+                if let Result.Err(reason) = story.steps.run(&mut driver, &FakeReplies<M>.none()) {
+                    return Result.Err(StoryError.Steps { name: name.clone(), reason: "{reason}" })
+                }
+                let image = driver.screenshot() orelse return Result.Err(StoryError.Size(name.clone()))
+                shots.push(StoryShot { name, title: story.title.clone(), image })
+            }
+        }
+        Result.Ok(shots)
+    }
+
+    /// Render the matrix and compare it with the PNG files in `golden`. This
+    /// reads that directory and never writes to it. `tolerance` is the largest
+    /// accepted difference of one 8-bit channel.
+    fn compare(&self, golden: str, tolerance: u8 = 0): Result<StoryReport, StoryError> {
+        let mut results = List<StoryResult>.new()
+        for shot in self.capture()?.into_iter() {
+            let path = file_path(golden, shot.name.as_str())
+            let bytes = match fs.read(path.as_str()) {
+                Result.Ok(found) => Option.Some(found),
+                Result.Err(reason) if reason.kind() == IoErrorKind.NotFound => Option.None,
+                Result.Err(reason) => return Result.Err(StoryError.File { path, reason }),
+            }
+            let mut expected: Option<Image> = Option.None
+            let mut status = StoryStatus.New
+            if let Option.Some(data) = bytes {
+                let limits = Limits { max_width: PIXEL_LIMIT, max_height: PIXEL_LIMIT, max_decoded_bytes: 67108864 }
+                let image = decode_png(data.as_slice(), limits).ok() orelse return Result.Err(StoryError.Image(path))
+                let diff = compare_images(&shot.image, &image, tolerance)
+                status = if diff.matches() {
+                    StoryStatus.Same
+                } else if !diff.same_size {
+                    StoryStatus.Resized
+                } else {
+                    StoryStatus.Changed(diff.differing_pixels)
+                }
+                if status != StoryStatus.Same {
+                    expected = Option.Some(image)
+                }
+            }
+            results.push(StoryResult { shot, status, expected })
+        }
+        Result.Ok(StoryReport { results, removed: self.unused(golden)? })
+    }
+
+    priv fn unused(&self, golden: str): Result<List<String>, StoryError> {
+        let mut out = List<String>.new()
+        let files = match fs.read_dir(golden) {
+            Result.Ok(found) => found,
+            Result.Err(reason) if reason.kind() == IoErrorKind.NotFound => return Result.Ok(out),
+            Result.Err(reason) => return Result.Err(StoryError.File { path: golden.to_string(), reason }),
+        }
+        for file in files {
+            let name = file.as_str().strip_suffix(".png") orelse continue
+            let mut known = false
+            for story in self.items {
+                for variant in self.variants {
+                    known = known || "{story.name}.{variant.name}".as_str() == name
+                }
+            }
+            if !known {
+                out.push(name.to_string())
+            }
+        }
+        out.sort()
+        Result.Ok(out)
+    }
+
+    /// Write the named images as golden images, after a person looked at the
+    /// report. This is the only way that golden images change. Every name must
+    /// be in the catalog, or nothing is written.
+    fn approve(&self, golden: str, names: &List<String>): Result<usize, StoryError> {
+        let shots = self.capture()?
+        for name in *names {
+            let mut known = false
+            for shot in shots {
+                known = known || shot.name == name
+            }
+            if !known {
+                return Result.Err(StoryError.UnknownImage(name.clone()))
+            }
+        }
+        make_dir(golden)?
+        let mut written: usize = 0
+        for shot in shots {
+            if names.contains(&shot.name) {
+                write_png(golden, shot.name.as_str(), &shot.image)?
+                written += 1
+            }
+        }
+        Result.Ok(written)
+    }
+}
+
+/// The state of one image. `New` has no golden image yet. `Changed` counts the
+/// pixels that differ.
+///
+/// ```
+/// use radish.StoryStatus
+/// assert(StoryStatus.Same != StoryStatus.Changed(1))
+/// ```
+enum StoryStatus : Copy, Clone, Eq, Debug {
+    Same,
+    New,
+    Changed(usize),
+    Resized,
+}
+
+/// One story image and its comparison. `expected` is the golden image when
+/// the two differ.
+///
+/// ```
+/// use radish.{StoryResult, StoryStatus}
+/// fn needs_review(result: &StoryResult): bool {
+///     result.status != StoryStatus.Same
+/// }
+/// ```
+struct StoryResult {
+    shot: StoryShot,
+    status: StoryStatus,
+    expected: Option<Image>,
+}
+
+/// The comparison of a catalog. Golden images without a story are in `removed`.
+///
+/// ```
+/// use radish.StoryReport
+/// fn exit_code(report: &StoryReport): i32 {
+///     if report.passed() {
+///         0
+///     } else {
+///         1
+///     }
+/// }
+/// ```
+struct StoryReport {
+    results: List<StoryResult>,
+    removed: List<String>,
+}
+
+StoryReport {
+    /// True when every image has an equal golden image and none is left over.
+    fn passed(&self): bool {
+        self.pending().is_empty() && self.removed.is_empty()
+    }
+
+    /// Names of the images that a person must review.
+    fn pending(&self): List<String> {
+        let mut out = List<String>.new()
+        for item in self.results {
+            if item.status != StoryStatus.Same {
+                out.push(item.shot.name.clone())
+            }
+        }
+        out
+    }
+
+    /// Write a static page with every image to `directory`. Images that
+    /// differ also get their golden image and a difference image, for the first
+    /// `limit` of them, so a broad change cannot fill a disk. The page has no
+    /// scripts and loads nothing from a network.
+    fn write(&self, directory: str, limit: usize = 50): Result<(), StoryError> {
+        make_dir(directory)?
+        let mut page = String.from(PAGE)
+        let mut pending: usize = 0
+        for item in self.results {
+            if item.status != StoryStatus.Same {
+                pending += 1
+            }
+        }
+        page.push_str("<h1>Component stories</h1>\n")
+        page.push_str(
+            "<p>{self.results.len()} images, {pending} to review, {self.removed.len()} without a story.</p>\n",
+        )
+        let mut detailed: usize = 0
+        for item in self.results {
+            let name = item.shot.name.as_str()
+            write_png(directory, name, &item.shot.image)?
+            let label = match item.status {
+                StoryStatus.Same => "Same".to_string(),
+                StoryStatus.New => "New".to_string(),
+                StoryStatus.Changed(pixels) => "Changed: {pixels} pixels",
+                StoryStatus.Resized => "Changed: another size".to_string(),
+            }
+            let class = if item.status == StoryStatus.Same { "same" } else { "review" }
+            page.push_str("<section class=\"{class}\">\n<h2>{escape(item.shot.title.as_str())}</h2>\n")
+            page.push_str("<p><code>{name}</code> {label}</p>\n<div>\n")
+            page.push_str(figure("Now", name, &item.shot.image).as_str())
+            if let Option.Some(before) = item.expected {
+                if detailed < limit {
+                    write_png(directory, "{name}.golden".as_str(), &before)?
+                    page.push_str(figure("Golden", "{name}.golden".as_str(), &before).as_str())
+                    if item.status != StoryStatus.Resized {
+                        let marked = mark_difference(&item.shot.image, &before)
+                        write_png(directory, "{name}.difference".as_str(), &marked)?
+                        page.push_str(figure("Difference", "{name}.difference".as_str(), &marked).as_str())
+                    }
+                } else {
+                    page.push_str("<p>The report limit left out the golden image.</p>\n")
+                }
+                detailed += 1
+            }
+            page.push_str("</div>\n</section>\n")
+        }
+        if !self.removed.is_empty() {
+            page.push_str("<section class=\"review\">\n<h2>Golden images without a story</h2>\n<ul>\n")
+            for name in self.removed {
+                page.push_str("<li><code>{escape(name.as_str())}</code></li>\n")
+            }
+            page.push_str("</ul>\n</section>\n")
+        }
+        page.push_str("</body>\n</html>\n")
+        let path = Path.new(directory).join("index.html").as_str().to_string()
+        fs.write(path.as_str(), page.as_bytes()).map_err(|reason| StoryError.File { path, reason })
+    }
+}
+
+priv const PAGE: str = "<!doctype html>
+<html lang=\"en\">
+<head>
+<meta charset=\"utf-8\">
+<meta name=\"viewport\" content=\"width=device-width\">
+<title>Component stories</title>
+<style>
+body {{ font: 16px/1.5 system-ui, sans-serif; margin: 2rem; color: #17223a; background: #f6f7fb; }}
+section {{ margin: 2rem 0; padding: 1rem; background: #fff; border-left: 4px solid #8a94a8; }}
+section.review {{ border-color: #b3261e; }}
+h2 {{ margin: 0; font-size: 1.125rem; }}
+div {{ display: flex; flex-wrap: wrap; gap: 1rem; }}
+figure {{ margin: 0; }}
+img {{ max-width: 100%; border: 1px solid #c3ccdd; }}
+</style>
+</head>
+<body>
+"
+
+priv fn escape(text: str): String {
+    text
+        .replace("&", "&amp;")
+        .as_str()
+        .replace("<", "&lt;")
+        .as_str()
+        .replace(">", "&gt;")
+        .as_str()
+        .replace("\"", "&quot;")
+}
+
+priv fn figure(caption: str, name: str, image: &Image): String {
+    let (w, h) = (image.width(), image.height())
+    "<figure><figcaption>{caption}</figcaption><img src=\"{name}.png\" alt=\"{caption}: {name}\" width=\"{w}\" height=\"{h}\"></figure>\n"
+}
+
+// Changed pixels in red over a pale copy, so a one-pixel shift is easy to see.
+priv fn mark_difference(actual: &Image, expected: &Image): Image {
+    let mut out = Image.filled(actual.width(), actual.height(), Rgba.new(255, 255, 255, 255)).unwrap()
+    for y in 0..actual.height() {
+        for x in 0..actual.width() {
+            let now = actual.get_pixel(x, y).unwrap()
+            if Option.Some(now) != expected.get_pixel(x, y) {
+                out.set_pixel(x, y, Rgba.new(200, 0, 40, 255))
+            } else {
+                let gray = ((now.r as u32 + now.g as u32 + now.b as u32) / 3) as u8
+                let pale = 255 - (255 - gray) / 4
+                out.set_pixel(x, y, Rgba.new(pale, pale, pale, 255))
+            }
+        }
+    }
+    out
+}
+
+priv fn file_path(directory: str, name: str): String {
+    Path.new(directory).join("{name}.png".as_str()).as_str().to_string()
+}
+
+priv fn make_dir(path: str): Result<(), StoryError> {
+    fs.create_dir_all(path).map_err(|reason| StoryError.File { path: path.to_string(), reason })
+}
+
+priv fn write_png(directory: str, name: str, image: &Image): Result<(), StoryError> {
+    let path = file_path(directory, name)
+    let bytes = encode_png(image).ok() orelse return Result.Err(StoryError.Image(path))
+    fs.write(path.as_str(), bytes.as_slice()).map_err(|reason| StoryError.File { path, reason })
+}

@@ -1,9 +1,11 @@
 //! Model-issued focus, resolved against the committed active scope.
 priv use retained.Tree
+priv use spatial_focus.Direction
 
 priv enum FocusRequest {
     Key(Option<String>, String),
     Blur,
+    Toward(Direction),
 }
 
 priv struct ScopedFocus {
@@ -60,6 +62,9 @@ Tree<M> {
             return
         }
         match request {
+            FocusRequest.Toward(direction) => {
+                let _ = self.focus_direction(direction)
+            }
             FocusRequest.Blur => {
                 let _ = self.focus(0)
             }

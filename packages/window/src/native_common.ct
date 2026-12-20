@@ -34,6 +34,12 @@ const CW_DRAG_MOVE: i32 = 25
 const CW_DRAG_LEAVE: i32 = 26
 const CW_THEME: i32 = 27
 const CW_TRAY_COMMAND: i32 = 28
+const CW_PEN: i32 = 29
+
+// `CwEvent.b` of a pen contact: which values the device reported, and its end.
+const CW_PEN_PRESSURE: i32 = 1
+const CW_PEN_TILT: i32 = 2
+const CW_PEN_ERASER: i32 = 4
 
 const CW_INITIAL_FULLSCREEN: u32 = 64
 
@@ -59,6 +65,7 @@ const CW_CAP_MESSAGE: u32 = 131072
 const CW_CAP_DRAG: u32 = 262144
 const CW_CAP_THEME: u32 = 524288
 const CW_CAP_HIT_REGIONS: u32 = 1048576
+const CW_CAP_PEN: u32 = 2097152
 
 const CW_SUBMITTED: i32 = 1
 const CW_DEFERRED: i32 = 2

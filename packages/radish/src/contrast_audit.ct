@@ -1,0 +1,560 @@
+//! A headless WCAG 2 contrast report. It reads the colors that the renderer
+//! records, so inherited tokens, overrides, and known alpha are all included.
+
+priv use graphics.Image
+
+priv use app.App
+priv use driver.Driver
+priv use render.Renderer
+priv use render_list.{DisplayList, Quad}
+priv use render_style.Theme
+priv use retained.Tree
+priv use tree.Kind
+
+/// The widget state that a finding was measured in.
+///
+/// ```
+/// use radish.ContrastState
+/// assert(ContrastState.Hovered != ContrastState.Resting)
+/// ```
+enum ContrastState : Copy, Clone, Eq, Debug {
+    Resting,
+    Hovered,
+    Focused,
+}
+
+/// What was compared with its backdrop: glyphs, a one-color icon, or the
+/// outer edge of the focus ring.
+///
+/// ```
+/// use radish.ContrastPart
+/// assert(ContrastPart.Text != ContrastPart.Focus)
+/// ```
+enum ContrastPart : Copy, Clone, Eq, Debug {
+    Text,
+    Icon,
+    Focus,
+}
+
+/// The result of one comparison. `Exempt` marks a disabled control. The
+/// `Unknown` results need a person: the audit cannot judge a picture, custom
+/// drawing, or a color glyph, or text in front of one.
+///
+/// ```
+/// use radish.ContrastStatus
+/// assert(ContrastStatus.UnknownImage != ContrastStatus.Pass)
+/// ```
+enum ContrastStatus : Copy, Clone, Eq, Debug {
+    Pass,
+    Low,
+    Exempt,
+    UnknownImage,
+    UnknownCustom,
+}
+
+/// One measured pair of colors. `ink` and `backdrop` are opaque RGBA after
+/// blending; they and `ratio` are 0 when the result is unknown. The token names
+/// say where to make a change: a theme field, `style`, or `blended`.
+///
+/// ```
+/// # use radish.{App, ContrastStatus, Driver, Element, text}
+/// # struct Page {}
+/// # Page : App<i32> { fn view(&self): Element<i32> { text<i32>("Total").key("total") } }
+/// let mut driver = Driver<Page, i32>.new(Page {}, 120.0, 40.0)
+/// let report = driver.contrast_audit(["total"])
+/// assert_eq(report.findings[0].status, ContrastStatus.Pass)
+/// assert_eq(report.findings[0].ink_token.as_str(), "text")
+/// assert_eq(report.findings[0].backdrop_token.as_str(), "background")
+/// ```
+struct ContrastFinding : Clone, Debug {
+    id: usize,
+    key: String,
+    kind: Kind,
+    part: ContrastPart,
+    state: ContrastState,
+    status: ContrastStatus,
+    ink: u32,
+    backdrop: u32,
+    ratio: f64,
+    required: f64,
+    ink_token: String,
+    backdrop_token: String,
+}
+
+/// The findings for one palette, in document order. A report without failures
+/// covers these pairs only. It is not a claim that an app conforms to a standard.
+///
+/// ```
+/// # use radish.{App, Driver, Element, Style, text}
+/// # struct Page {}
+/// # Page : App<i32> {
+/// #     fn view(&self): Element<i32> {
+/// #         text<i32>("Total").styled(Style.new().foreground(0xb0b0b0ff)).key("total")
+/// #     }
+/// # }
+/// let mut driver = Driver<Page, i32>.new(Page {}, 120.0, 40.0)
+/// let report = driver.contrast_audit([])
+/// assert_eq(report.failures().len(), 1)
+/// assert(report.export().as_str().contains("total Text resting text: low"))
+/// assert(!report.export().as_str().contains("Total"))
+/// ```
+struct ContrastReport : Clone, Debug {
+    dark: bool,
+    findings: List<ContrastFinding>,
+}
+
+ContrastReport {
+    /// Pairs under their required ratio.
+    fn failures(&self): List<ContrastFinding> {
+        let mut out = List<ContrastFinding>.new()
+        for item in self.findings {
+            if item.status == ContrastStatus.Low {
+                out.push(item.clone())
+            }
+        }
+        out
+    }
+
+    /// Pairs that a person must check.
+    fn unknown(&self): List<ContrastFinding> {
+        let mut out = List<ContrastFinding>.new()
+        for item in self.findings {
+            if item.status == ContrastStatus.UnknownImage || item.status == ContrastStatus.UnknownCustom {
+                out.push(item.clone())
+            }
+        }
+        out
+    }
+
+    /// One line per finding. It holds widget keys, kinds, colors, and token
+    /// names, but no labels, editor text, or other shown content.
+    fn export(&self): String {
+        let mut out = String.from(if self.dark { "palette dark\n" } else { "palette light\n" })
+        for item in self.findings {
+            let state = match item.state {
+                ContrastState.Resting => "resting",
+                ContrastState.Hovered => "hovered",
+                ContrastState.Focused => "focused",
+            }
+            let part = match item.part {
+                ContrastPart.Text => "text",
+                ContrastPart.Icon => "icon",
+                ContrastPart.Focus => "focus ring",
+            }
+            let status = match item.status {
+                ContrastStatus.Pass => "pass",
+                ContrastStatus.Low => "low",
+                ContrastStatus.Exempt => "exempt",
+                ContrastStatus.UnknownImage => "unknown, image",
+                ContrastStatus.UnknownCustom => "unknown, custom drawing",
+            }
+            if item.key.is_empty() {
+                out.push_str("#{item.id}")
+            } else {
+                out.push_str(item.key.as_str())
+            }
+            out.push_str(" {item.kind:?} {state} {part}: {status}")
+            if item.ratio > 0.0 {
+                out.push_str(" {item.ratio:.2} of {item.required:.1}, ")
+                out.push_str("{item.ink_token} {item.ink:08x} on {item.backdrop_token} {item.backdrop:08x}")
+            }
+            out.push_str("\n")
+        }
+        out
+    }
+}
+
+priv fn linear(color: u32, shift: u32): f64 {
+    let c = ((color >> shift) & 255) as f64 / 255.0
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+priv fn luminance(color: u32): f64 {
+    linear(color, 24) * 0.2126 + linear(color, 16) * 0.7152 + linear(color, 8) * 0.0722
+}
+
+/// The WCAG 2 contrast ratio of two opaque RGBA colors, from 1 to 21. The
+/// alpha channel is ignored; blend a translucent color first.
+///
+/// ```
+/// # use radish.contrast_ratio
+/// assert_eq(contrast_ratio(0x000000ff, 0xffffffff), 21.0)
+/// assert_eq(contrast_ratio(0x777777ff, 0x777777ff), 1.0)
+/// ```
+fn contrast_ratio(first: u32, second: u32): f64 {
+    let a = luminance(first)
+    let b = luminance(second)
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+// Straight-alpha source-over onto an opaque color, as both renderers blend.
+priv fn over(backdrop: u32, color: u32): u32 {
+    let alpha = color & 255
+    if alpha == 255 {
+        return color
+    }
+    let mut out: u32 = 255
+    for shift in [24 as u32, 16, 8] {
+        let top = (color >> shift) & 255
+        let below = (backdrop >> shift) & 255
+        out |= ((top * alpha + below * (255 - alpha) + 127) / 255) << shift
+    }
+    out
+}
+
+priv fn token(theme: &Theme, color: u32): str {
+    let named = [
+        ("text", theme.text),
+        ("background", theme.background),
+        ("surface", theme.surface),
+        ("accent", theme.accent),
+        ("on_accent", theme.on_accent),
+        ("muted", theme.muted),
+        ("border", theme.border),
+        ("hover", theme.hover),
+        ("active", theme.active),
+        ("focus", theme.focus),
+        ("disabled", theme.disabled),
+    ]
+    for (name, value) in named {
+        if value == color {
+            return name
+        }
+    }
+    "style"
+}
+
+// A tinted mask holds white pixels only. Anything else is a picture.
+priv fn is_mask(frame: &DisplayList, quad: &Quad): bool {
+    let slot = quad.image orelse return false
+    let image: &Image = frame.images[slot].get()
+    let left = quad.sx as u32
+    let top = quad.sy as u32
+    let right = ((quad.sx + quad.sw).ceil() as u32).min(image.width())
+    let bottom = ((quad.sy + quad.sh).ceil() as u32).min(image.height())
+    for y in top..bottom {
+        for x in left..right {
+            if let Option.Some(pixel) = image.get_pixel(x, y) {
+                if pixel.a != 0 && (pixel.r != 255 || pixel.g != 255 || pixel.b != 255) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn covers(quad: &Quad, x: f64, y: f64): bool {
+    if x < quad.x || y < quad.y || x >= quad.x + quad.width || y >= quad.y + quad.height {
+        return false
+    }
+    let clip = quad.clip
+    if x < clip.left as f64 || y < clip.top as f64 || x >= clip.right as f64 || y >= clip.bottom as f64 {
+        return false
+    }
+    let dx = (quad.x + quad.radius - x).max(x - quad.x - quad.width + quad.radius).max(0.0)
+    let dy = (quad.y + quad.radius - y).max(y - quad.y - quad.height + quad.radius).max(0.0)
+    quad.radius == 0.0 || dx * dx + dy * dy <= quad.radius * quad.radius
+}
+
+priv enum Backdrop : Copy, Clone {
+    Known(u32),
+    Picture,
+    Custom,
+}
+
+// Where each node's commands start, in paint order.
+priv struct Span : Copy, Clone {
+    node: usize,
+    start: usize,
+    end: usize,
+}
+
+priv struct Scene {
+    frame: DisplayList,
+    spans: List<Span>,
+}
+
+// The color under a point just before command `limit`.
+priv fn backdrop<M>(tree: &Tree<M>, scene: &Scene, frame: &DisplayList, limit: usize, x: f64, y: f64): Backdrop {
+    let mut found = Backdrop.Known(scene.frame.background)
+    for i in 0..limit {
+        let quad = &frame.commands[i]
+        if !covers(quad, x, y) {
+            continue
+        }
+        if quad.image.is_none() {
+            if (quad.color & 255) == 255 {
+                found = Backdrop.Known(quad.color)
+            } else if let Backdrop.Known(below) = found {
+                found = Backdrop.Known(over(below, quad.color))
+            }
+            continue
+        }
+        // Text and icons beneath text are part of the same run or control.
+        if is_mask(frame, quad) {
+            continue
+        }
+        found = Backdrop.Picture
+        for span in scene.spans {
+            if i >= span.start && i < span.end {
+                let kind = tree.nodes[span.node].element.kind
+                if kind == Kind.Canvas || kind == Kind.Custom {
+                    found = Backdrop.Custom
+                }
+            }
+        }
+    }
+    found
+}
+
+priv fn paint_order<M>(tree: &Tree<M>): List<usize> {
+    let mut order = List<usize>.new()
+    let mut i: usize = 0
+    while i < tree.nodes.len() {
+        if tree.nodes[i].element.popover.is_some() {
+            i = tree.nodes[i].end
+        } else {
+            order.push(i)
+            i += 1
+        }
+    }
+    if !tree.popovers.is_empty() {
+        let floor = tree.panel_floor()
+        for root in tree.popovers {
+            if tree.nodes[root].end <= floor || tree.nodes[root].popover_hidden() {
+                continue
+            }
+            let mut at = root
+            while at < tree.nodes[root].end {
+                if at != root && tree.nodes[at].element.popover.is_some() {
+                    at = tree.nodes[at].end
+                } else {
+                    order.push(at)
+                    at += 1
+                }
+            }
+        }
+    }
+    order
+}
+
+Renderer {
+    priv fn audit_scene<M>(&mut self, tree: &Tree<M>): Scene {
+        let width = tree.width.ceil().clamp(0.0, 16384.0) as i32
+        let height = tree.height.ceil().clamp(0.0, 16384.0) as i32
+        let _ = self.atlas.use_font_source(tree.system_fonts, &tree.startup_font, 1.0)
+        let mut frame = DisplayList.new(width, height, self.theme.background)
+        let mut spans = List<Span>.new()
+        for node in paint_order(tree) {
+            let start = frame.commands.len()
+            self.paint_node(&mut frame, tree, node)
+            spans.push(Span { node, start, end: frame.commands.len() })
+        }
+        self.atlas.finish(&mut frame)
+        Scene { frame, spans }
+    }
+
+    // Paint one node in its current state over everything painted before it.
+    priv fn audit_node<M>(&mut self, tree: &Tree<M>, scene: &Scene, span: Span): DisplayList {
+        let mut frame = scene.frame.clone()
+        frame.commands.truncate(span.start)
+        self.paint_node(&mut frame, tree, span.node)
+        self.atlas.finish(&mut frame)
+        frame
+    }
+
+    priv fn measure<M>(
+        &self,
+        tree: &Tree<M>,
+        scene: &Scene,
+        frame: &DisplayList,
+        span: Span,
+        state: ContrastState,
+        out: &mut List<ContrastFinding>,
+    ) {
+        let theme = &self.theme
+        let node = &tree.nodes[span.node]
+        let el = &node.element
+        let enabled = tree.enabled_at(span.node)
+        let size = el.style.text_size(theme)
+        let mut worst: [Option<ContrastFinding>; 3] = [Option.None, Option.None, Option.None]
+        let mut lowest = [f64.INFINITY, f64.INFINITY, f64.INFINITY]
+        let ring = el.style.focus orelse theme.focus
+        for i in span.start..frame.commands.len() {
+            let quad = frame.commands[i]
+            let mut part = ContrastPart.Focus
+            let mut x = quad.x + quad.width * 0.5
+            let y = quad.y + quad.height * 0.5
+            let mut known = true
+            if quad.image.is_none() {
+                if state != ContrastState.Focused || quad.color != ring {
+                    continue
+                }
+                x = quad.x + 1.0.min(quad.width * 0.5)
+            } else {
+                let glyphs =
+                    el.kind != Kind.VectorIcon
+                    && el.kind != Kind.Image
+                    && !(quad.sx == 0.0 && quad.sy == 0.0 && quad.sw == 32.0 && quad.sh == 32.0)
+                part = if glyphs { ContrastPart.Text } else { ContrastPart.Icon }
+                known = is_mask(frame, &quad)
+            }
+            let required = if part == ContrastPart.Text && size < 24.0 { 4.5 } else { 3.0 }
+            let mut finding = ContrastFinding {
+                id: node.id,
+                key: el.key_name.clone(),
+                kind: el.kind,
+                part,
+                state,
+                status: ContrastStatus.UnknownImage,
+                ink: 0,
+                backdrop: 0,
+                ratio: 0.0,
+                required,
+                ink_token: String.new(),
+                backdrop_token: String.new(),
+            }
+            match backdrop(tree, scene, frame, i, x, y) {
+                Backdrop.Known(below) if known => {
+                    let ink = over(below, quad.color)
+                    finding.ink = ink
+                    finding.backdrop = below
+                    finding.ratio = contrast_ratio(ink, below)
+                    finding.ink_token = token(theme, quad.color).to_string()
+                    finding.backdrop_token = token(theme, below).to_string()
+                    finding.status = if !enabled {
+                        ContrastStatus.Exempt
+                    } else if finding.ratio >= required {
+                        ContrastStatus.Pass
+                    } else {
+                        ContrastStatus.Low
+                    }
+                }
+                Backdrop.Custom => { finding.status = ContrastStatus.UnknownCustom }
+                _ => {}
+            }
+            let slot: usize = match part {
+                ContrastPart.Text => 0,
+                ContrastPart.Icon => 1,
+                ContrastPart.Focus => 2,
+            }
+            // Unknown wins, then the lowest ratio.
+            if finding.ratio < lowest[slot] {
+                lowest[slot] = finding.ratio
+                worst[slot] = Option.Some(finding)
+            }
+        }
+        for item in List<Option<ContrastFinding>>.from(worst).into_iter() {
+            if let Option.Some(finding) = item {
+                out.push(finding)
+            }
+        }
+    }
+
+    priv fn unseen<M>(&self, tree: &Tree<M>, index: usize, status: ContrastStatus): ContrastFinding {
+        let node = &tree.nodes[index]
+        ContrastFinding {
+            id: node.id,
+            key: node.element.key_name.clone(),
+            kind: node.element.kind,
+            part: ContrastPart.Icon,
+            state: ContrastState.Resting,
+            status,
+            ink: 0,
+            backdrop: 0,
+            ratio: 0.0,
+            required: 3.0,
+            ink_token: String.new(),
+            backdrop_token: String.new(),
+        }
+    }
+}
+
+Driver<A, M>
+where
+    A: App<M>,
+    M: Clone,
+{
+    /// Measure text, icons, and focus rings against what is painted behind them,
+    /// for the widgets with these keys, or for all when the list is empty. Each
+    /// enabled, focusable or pressable widget is also measured hovered and focused.
+    ///
+    /// Nothing is sent to the app and no state changes. Audit each palette you
+    /// ship with `set_theme`. Text needs 4.5:1, or 3:1 from 24 logical pixels;
+    /// icons and focus rings need 3:1. Images, custom drawing, and what is in
+    /// front of them are unknown, never a pass.
+    ///
+    /// ```
+    /// # use radish.{App, Driver, Element, Theme, button}
+    /// # struct Page {}
+    /// # Page : App<i32> {
+    /// #     fn view(&self): Element<i32> { button("Save").on_press(1).key("save") }
+    /// # }
+    /// let mut driver = Driver<Page, i32>.new(Page {}, 120.0, 40.0)
+    /// for theme in [Theme.light(), Theme.dark()] {
+    ///     driver.set_theme(theme)
+    ///     assert(driver.contrast_audit(["save"]).failures().is_empty())
+    /// }
+    /// ```
+    fn contrast_audit<const N: usize>(&mut self, keys: [str; N]): ContrastReport {
+        let mut findings = List<ContrastFinding>.new()
+        let dark = self.renderer.theme.is_dark
+        // Measure resting colors even where the pointer or focus is now.
+        let mut before = List<(bool, bool, bool)>.with_capacity(self.program.tree.nodes.len())
+        for i in 0..self.program.tree.nodes.len() {
+            let node = &mut self.program.tree.nodes[i]
+            before.push((node.hovered, node.pressed, node.focused))
+            node.hovered = false
+            node.pressed = false
+            node.focused = false
+        }
+        let scene = self.renderer.audit_scene(&self.program.tree)
+        for k in 0..scene.spans.len() {
+            let span = scene.spans[k]
+            let i = span.node
+            let mut wanted = N == 0
+            for key in keys {
+                wanted = wanted || key == self.program.tree.nodes[i].element.key_name.as_str()
+            }
+            let clip = self.program.tree.nodes[i].clip
+            if !wanted || clip.width <= 0.0 || clip.height <= 0.0 {
+                continue
+            }
+            let kind = self.program.tree.nodes[i].element.kind
+            if kind == Kind.Canvas || kind == Kind.Custom {
+                findings.push(self.renderer.unseen(&self.program.tree, i, ContrastStatus.UnknownCustom))
+                continue
+            }
+            if kind == Kind.Image && !self.program.tree.nodes[i].element.asset_icon {
+                findings.push(self.renderer.unseen(&self.program.tree, i, ContrastStatus.UnknownImage))
+                continue
+            }
+            let enabled = self.program.tree.enabled_at(i)
+            let focusable = enabled && self.program.tree.nodes[i].element.focusable
+            let hoverable = focusable || (enabled && self.program.tree.nodes[i].element.message.is_some())
+            for state in [ContrastState.Resting, ContrastState.Hovered, ContrastState.Focused] {
+                if (state == ContrastState.Hovered && !hoverable) || (state == ContrastState.Focused && !focusable) {
+                    continue
+                }
+                self.program.tree.nodes[i].hovered = state == ContrastState.Hovered
+                self.program.tree.nodes[i].focused = state == ContrastState.Focused
+                let frame = self.renderer.audit_node(&self.program.tree, &scene, span)
+                self.renderer.measure(&self.program.tree, &scene, &frame, span, state, &mut findings)
+            }
+            self.program.tree.nodes[i].hovered = false
+            self.program.tree.nodes[i].focused = false
+        }
+        for i in 0..before.len() {
+            let (hovered, pressed, focused) = before[i]
+            self.program.tree.nodes[i].hovered = hovered
+            self.program.tree.nodes[i].pressed = pressed
+            self.program.tree.nodes[i].focused = focused
+        }
+        ContrastReport { dark, findings }
+    }
+}

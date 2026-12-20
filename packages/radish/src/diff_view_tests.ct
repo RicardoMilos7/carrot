@@ -1,0 +1,155 @@
+//! Diff viewer: both modes, the narrow fallback, moving between changes,
+//! decisions, tabs and wide characters.
+priv use app.App
+priv use diff_view.{DiffBlock, DiffChange, DiffDecision, DiffError, DiffEvent, DiffMode, DiffView, expand_tabs}
+priv use driver.Driver
+priv use events.{Key, Modifiers}
+priv use tree.Element
+
+struct Review {
+    diff: DiffView,
+}
+
+Review : App<DiffEvent> {
+    fn view(&self): Element<DiffEvent> {
+        self.diff.view<DiffEvent>(|event| event)
+    }
+
+    fn update(&mut self, event: DiffEvent) {
+        self.diff.update(event)
+    }
+}
+
+priv fn same(from: usize, count: usize): DiffBlock {
+    let mut lines = List<String>.new()
+    for i in from..(from + count) {
+        lines.push("line {i}")
+    }
+    DiffBlock.Same(lines)
+}
+
+priv fn strings<const N: usize>(items: [str; N]): List<String> {
+    let mut out = List<String>.new()
+    for item in items {
+        out.push(item.to_string())
+    }
+    out
+}
+
+priv fn sample(decide: bool): DiffView {
+    DiffView.new(List<DiffBlock>.from([
+                same(1, 30),
+                DiffBlock.Change(DiffChange { id: 7, before: strings(["old a", "old b"]), after: strings(["new a"]) }),
+                same(33, 40),
+                DiffBlock.Change(DiffChange { id: 9, before: List<String>.new(), after: strings(["\tadded 界\tx"]) }),
+                same(73, 5),
+            ]), decide).unwrap()
+}
+
+priv fn opened(decide: bool, width: f64): Driver<Review, DiffEvent> {
+    let mut d = Driver<Review, DiffEvent>.new(Review { diff: sample(decide) }, width, 300.0)
+    d.program.send(DiffEvent.Resize(width, 300.0))
+    d.advance(0)
+    d
+}
+
+priv fn cell(d: &Driver<Review, DiffEvent>, row: str, part: str): Option<String> {
+    let at = d.find_key(row)?
+    let id = d.find_key_in(at, part)?
+    let tree = d.semantics()
+    Option.Some(tree.get(id)?.name.clone())
+}
+
+test "the side by side view pairs lines and numbers both sides" {
+    let mut d = opened(false, 640.0)
+    assert_eq(d.program.model.diff.mode(), DiffMode.Split)?
+    d.program.send(DiffEvent.Next)
+    d.advance(0)
+    assert_eq(cell(&d, "30", "before"), Option.Some("- old a".to_string()))?
+    assert_eq(cell(&d, "30", "after"), Option.Some("+ new a".to_string()))?
+    assert_eq(cell(&d, "31", "before"), Option.Some("- old b".to_string()))?
+    assert_eq(cell(&d, "31", "after"), Option.Some(String.new()))?
+    assert_eq(cell(&d, "32", "old"), Option.Some("33".to_string()))?
+    assert_eq(cell(&d, "32", "new"), Option.Some("32".to_string()))?
+    let status = d.find_key("status").unwrap()
+    assert_eq(d.semantics().get(status).unwrap().name.as_str(), "Change 1 of 2, line 31")?
+}
+
+test "a narrow viewer falls back to unified rows, and a wide one returns" {
+    let mut d = opened(false, 640.0)
+    d.resize(400.0, 300.0, 1.0)
+    d.program.send(DiffEvent.Resize(400.0, 300.0))
+    d.program.send(DiffEvent.Next)
+    d.advance(0)
+    assert_eq(d.program.model.diff.mode(), DiffMode.Unified)?
+    assert_eq(cell(&d, "30", "text"), Option.Some("- old a".to_string()))?
+    assert_eq(cell(&d, "32", "text"), Option.Some("+ new a".to_string()))?
+    assert_eq(cell(&d, "32", "new"), Option.Some("31".to_string()))?
+    d.resize(640.0, 300.0, 1.0)
+    d.program.send(DiffEvent.Resize(640.0, 300.0))
+    d.advance(0)
+    assert_eq(cell(&d, "31", "before"), Option.Some("- old b".to_string()))?
+    // The current change is still on screen after the resize.
+    assert(d.find_key("30").is_some())?
+}
+
+test "F7 and Alt+arrows move between changes and wrap around" {
+    let mut d = opened(false, 640.0)
+    assert(d.focus("mode"))?
+    let _ = d.press(Key.F7, Modifiers.none())
+    assert_eq(d.program.model.diff.current(), Option.Some(7))?
+    let mut alt = Modifiers.none()
+    alt.alt = true
+    let _ = d.press(Key.Down, alt)
+    assert_eq(d.program.model.diff.current(), Option.Some(9))?
+    // The far change is on screen in both columns of one row.
+    assert_eq(cell(&d, "72", "after"), Option.Some("+     added 界    x".to_string()))?
+    assert_eq(cell(&d, "72", "before"), Option.Some(String.new()))?
+    assert(d.find_key("30").is_none())?
+    let _ = d.press(Key.F7, Modifiers.none())
+    assert_eq(d.program.model.diff.current(), Option.Some(7))?
+    let mut shift = Modifiers.none()
+    shift.shift = true
+    let _ = d.press(Key.F7, shift)
+    let _ = d.press(Key.Up, alt)
+    assert_eq(d.program.model.diff.current(), Option.Some(7))?
+    let status = d.find_key("status").unwrap()
+    assert_eq(d.semantics().get(status).unwrap().name.as_str(), "Change 1 of 2, line 31")?
+    assert_eq(d.focused_key(), Option.Some("mode"))?
+}
+
+test "decisions are typed, toggle and keep keyboard focus" {
+    let mut d = opened(true, 640.0)
+    let _ = d.press(Key.F7, Modifiers.none())
+    assert(d.focus("accept-7"))?
+    let _ = d.press(Key.Space, Modifiers.none())
+    assert_eq(d.program.model.diff.decision(7), Option.Some(DiffDecision.Accept))?
+    assert_eq(d.focused_key(), Option.Some("accept-7"))?
+    assert(d.click("reject-7"))?
+    assert_eq(d.program.model.diff.decision(7), Option.Some(DiffDecision.Reject))?
+    assert(d.click("reject-7"))?
+    assert(d.program.model.diff.decision(7).is_none())?
+    assert(opened(false, 640.0).find_key("accept-7").is_none())?
+}
+
+test "tabs expand by display columns" {
+    assert_eq(expand_tabs("\tx", 4).as_str(), "    x")?
+    assert_eq(expand_tabs("ab\tx", 4).as_str(), "ab  x")?
+    assert_eq(expand_tabs("界界\tx", 4).as_str(), "界界    x")?
+    assert_eq(expand_tabs("e\u{301}\tx", 2).as_str(), "e\u{301} x")?
+    assert_eq(expand_tabs("a\tb", 0).as_str(), "a b")?
+}
+
+test "invalid diffs are refused and rendering is repeatable" {
+    let twice = List<DiffBlock>.from([
+        DiffBlock.Change(DiffChange { id: 1, before: strings(["a"]), after: List<String>.new() }),
+        DiffBlock.Change(DiffChange { id: 1, before: strings(["b"]), after: List<String>.new() }),
+    ])
+    assert_eq(DiffView.new(twice, false).err(), Option.Some(DiffError.DuplicateChange(1)))?
+    let empty = List<DiffBlock>.from(
+        [DiffBlock.Change(DiffChange { id: 3, before: List<String>.new(), after: List<String>.new() })],
+    )
+    assert_eq(DiffView.new(empty, false).err(), Option.Some(DiffError.EmptyChange(3)))?
+    let image = opened(true, 640.0).screenshot().unwrap()
+    assert(opened(true, 640.0).matches(&image))?
+}

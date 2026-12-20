@@ -45,6 +45,8 @@ use events.{
     KeyState,
     Modifiers,
     MouseButton,
+    PenEvent,
+    PenTool,
     ScrollDelta,
     TouchEvent,
     TouchPhase,

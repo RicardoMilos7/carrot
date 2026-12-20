@@ -6,6 +6,7 @@
 //! <!-- carrot-doc: public-reexports -->
 use window.CursorIcon
 
+use adaptive.adaptive
 use animation.{Animation, AnimationSet, Easing, Motion, Timeline, lerp, mix_rect, mix_rgba}
 use app.{App, Derived, Effect, FrameTime, Poll, Program, Source, Subscription, Timer, WindowRequest}
 use app_annotation.{DesktopConfig, radish_app}
@@ -31,6 +32,7 @@ use calendar_labels.CalendarLabels
 use close_guard.{CloseEvent, CloseGuard, ClosePhase, CloseTicket}
 use close_prompt.ClosePrompt
 use color_picker.{ColorEvent, ColorPicker, ColorPickerError, ColorPreset}
+use contrast_audit.{ContrastFinding, ContrastPart, ContrastReport, ContrastState, ContrastStatus, contrast_ratio}
 use data_combo.{ComboBox, ComboEvent}
 use data_combo.Choice as ComboChoice
 use data_grid.VirtualGrid
@@ -67,10 +69,13 @@ use design_tokens.{
     SurfaceColors,
     TypeScale,
 }
+use desktop_capabilities.{CapabilityReason, DesktopCapabilities, DesktopFeature, FeatureStatus}
 use desktop_keys.IntoShortcutKey
 use dev_checkpoint.{DevCheckpoint, DevCheckpointError, DevRestore}
 use dev_diagnostic.{DevDiagnostic, DevDiagnosticAction, DevDiagnosticError, dev_diagnostic_overlay}
 use diagnostics.{DiagnosticHost, DiagnosticJournal, DiagnosticPhase, RunDiagnostic, RunDiagnostics}
+use diff_view.{DiffBlock, DiffChange, DiffDecision, DiffError, DiffEvent, DiffMode, DiffView, expand_tabs}
+use dock.{Dock, DockError, DockEvent, DockPanel, DockPlace, DockRestore}
 use drag.{
     Drag,
     DragDrop,
@@ -88,15 +93,18 @@ use driver.{Driver, DriverOptions}
 use editor.{Editor, Revision}
 use editor_view.{EditorLine, EditorView}
 use editor_widget.{text_area, text_input}
+use effect_trace.{EffectKind, EffectRecord, EffectStage, EffectTrace}
 use events.{Input, Key, Modifiers, Pointer}
 use frame_gif.FrameGifError
 use frame_recording.{FrameRecordError, FrameRecorder, RecordedFrame, RecordedFrames}
+use gradient_editor.{ColorStop, GradientEditor, GradientError, GradientEvent}
 use history.{History, HistoryGroup}
 use inspect_dev.Inspector
 use inspect_overlay
 use inspect_overlay.{InspectedNode, inspect_at}
 use inspect_stats.{FrameSample, FrameStats}
 use inspect_theme.{ThemeFile, ThemeFileError, parse_theme}
+use keymap.{KeyChord, KeyRecorder, KeyStroke, Keymap, KeymapError, KeymapEvent}
 use layout_spacing.Insets
 use markdown_view.{MarkdownDocument, MarkdownError, MarkdownLayout, MarkdownLink}
 use menu_mark.{MenuMark, MenuMarks}
@@ -106,6 +114,7 @@ use native_run.NativeRunner
 use navigation.{ScreenId, ScreenMessage, ScreenStack}
 use notices.{Notice, NoticeAction, NoticeEvent, NoticeLevel, NoticeQueue}
 use paragraph.{ParagraphAlign, ParagraphOptions, ParagraphOverflow, paragraph}
+use pen.{PenContact, PenPhase, PenTool}
 use platform.{Desktop, DesktopMetrics, NativeSurface, WindowState}
 use platform_access.{
     AccessAction,
@@ -179,8 +188,10 @@ use platform_system.{
     update_tray_item,
 }
 use platform_windows.{RoutedWindowRetirement, WindowApp, WindowSet}
+use pointer_settings.PointerSettings
 use popover.{Popover, PopoverDismiss, Side, popover}
 use raster_print.{RasterPrintBlock, RasterPrintError, RasterPrintPage, RasterPrintPlan}
+use reconcile_trace.{DuplicateKey, ReconcileDecision, ReconcileOutcome, ReconcileReason, ReconcileTrace}
 use render.{CaptureError, GpuCaptureError, Renderer, SceneCapture}
 use render_canvas.{Widget, WidgetInfo, WidgetState, canvas, custom, custom_local, picture}
 use render_cpu.{RendererStats, Software}
@@ -190,8 +201,10 @@ use render_list.{DisplayList, Quad, Scissor}
 use render_run.{Presentation, Presenter, RenderMode, Runner, run}
 use render_style.{Style, Theme}
 use render_text.{BaselinePositioning, TextAtlas, TextPositioning}
+use replay.{FakeReplies, Replay, ReplayCapture, ReplayError, ReplayRun, ReplayStep}
 use retained.{Change, Node, Phase, Tree}
 use slider_range.{SliderRange, SliderRangeError}
+use spatial_focus.Direction
 use spin_box.{SpinBox, SpinError, SpinEvent}
 use startup_font.AppFont
 use startup_options.{
@@ -203,8 +216,10 @@ use startup_options.{
     run_with,
     run_with_diagnostics,
 }
+use stories.{Stories, StoryError, StoryReport, StoryResult, StoryShot, StoryStatus, StoryVariant}
 use tab_pages.{TabHeader, TabKeyError, keyed_tabs}
 use time_picker.{TimeEvent, TimePicker, TimePickerError}
+use timeline_editor.{ClipPart, TimelineClip, TimelineEdit, TimelineEditor, TimelineError, TimelineEvent, TimelineTrack}
 use tree.{
     Action,
     Align,

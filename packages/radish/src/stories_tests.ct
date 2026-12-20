@@ -1,0 +1,111 @@
+//! Golden images change only through an explicit approval.
+priv use std.fs
+priv use std.path.Path
+
+priv use graphics.compare_images
+priv use tempfile.TempDir
+
+priv use render_style.{Style, Theme}
+priv use replay.Replay
+priv use stories.{Stories, StoryError, StoryStatus, StoryVariant}
+priv use tree.{button, column, text}
+
+priv fn catalog(ink: u32): Stories<i32> {
+    let mut stories = Stories<i32>.new()
+    stories.variant(StoryVariant.new("light", Theme.light()).viewport(120.0, 60.0, 1.0)).unwrap()
+    stories.variant(StoryVariant.new("dark-2x", Theme.dark()).viewport(120.0, 60.0, 2.0)).unwrap()
+    stories
+        .add("label", "A <label>", |_variant: &StoryVariant| {
+            text<i32>("Total").styled(Style.new().foreground(ink)).padding(8.0)
+        })
+        .unwrap()
+    let hover = Replay.parse("radish-replay-1\nhover save\n").unwrap()
+    stories
+        .add_after("button-hover", "Hovered button", hover, |_variant: &StoryVariant| {
+            column([button("Save").on_press(1).key("save")]).padding(8.0)
+        })
+        .unwrap()
+    stories
+}
+
+priv fn inside(root: &TempDir, name: str): String {
+    Path.new(root.path()).join(name).as_str().to_string()
+}
+
+test "the matrix is complete, ordered and repeatable" {
+    let first = catalog(0x17223aff).capture().unwrap()
+    let second = catalog(0x17223aff).capture().unwrap()
+    let mut names = List<String>.new()
+    for i in 0..first.len() {
+        names.push(first[i].name.clone())
+        assert(compare_images(&first[i].image, &second[i].image, 0).matches())?
+    }
+    assert_eq(names.join(" ").as_str(), "label.light label.dark-2x button-hover.light button-hover.dark-2x")?
+    assert_eq(first[1].image.width(), 240)?
+}
+
+test "comparing never writes goldens and approval writes only named ones" {
+    let root = TempDir.new().unwrap()
+    let golden = inside(&root, "golden")
+    let stories = catalog(0x17223aff)
+    let report = stories.compare(golden.as_str()).unwrap()
+    assert(!report.passed())?
+    assert_eq(report.pending().len(), 4)?
+    assert_eq(report.results[0].status, StoryStatus.New)?
+    assert(!fs.exists(golden.as_str()))?
+    let wrong = List<String>.from(["label.light".to_string(), "label.missing".to_string()])
+    assert_eq(
+        stories.approve(golden.as_str(), &wrong).unwrap_err(),
+        StoryError.UnknownImage("label.missing".to_string()),
+    )?
+    assert(!fs.exists(golden.as_str()))?
+    let one = List<String>.from(["label.light".to_string()])
+    assert_eq(stories.approve(golden.as_str(), &one).unwrap(), 1)?
+    assert_eq(stories.compare(golden.as_str()).unwrap().pending().len(), 3)?
+    assert_eq(stories.approve(golden.as_str(), &report.pending()).unwrap(), 4)?
+    assert(stories.compare(golden.as_str()).unwrap().passed())?
+}
+
+test "a change is counted, drawn and bounded in a static page" {
+    let root = TempDir.new().unwrap()
+    let golden = inside(&root, "golden")
+    let output = inside(&root, "report")
+    let before = catalog(0x17223aff)
+    before.approve(golden.as_str(), &before.compare(golden.as_str()).unwrap().pending()).unwrap()
+    fs.write(Path.new(golden.as_str()).join("old-story.light.png").as_str(), "x".as_bytes()).unwrap()
+    let report = catalog(0xb3261eff).compare(golden.as_str()).unwrap()
+    assert_eq(report.pending().len(), 2)?
+    let changed = match report.results[0].status {
+        StoryStatus.Changed(pixels) => pixels,
+        _ => 0,
+    }
+    assert(changed > 0)?
+    assert_eq(report.results[2].status, StoryStatus.Same)?
+    assert_eq(report.removed[0].as_str(), "old-story.light")?
+    report.write(output.as_str(), limit: 1).unwrap()
+    let page = String.from_utf8(fs.read(Path.new(output.as_str()).join("index.html").as_str()).unwrap()).unwrap()
+    assert(page.as_str().contains("A &lt;label&gt;"))?
+    assert(page.as_str().contains("2 to review, 1 without a story"))?
+    assert(page.as_str().contains("The report limit left out the golden image."))?
+    assert(!page.as_str().contains("<script") && !page.as_str().contains("http"))?
+    let drawn = Path.new(output.as_str())
+    assert(fs.exists(drawn.join("label.light.difference.png").as_str()))?
+    assert(!fs.exists(drawn.join("label.dark-2x.difference.png").as_str()))?
+}
+
+test "names, sizes and steps are checked" {
+    let mut stories = Stories<i32>.new()
+    let odd = StoryVariant.new("../up", Theme.light())
+    assert_eq(stories.variant(odd).unwrap_err(), StoryError.InvalidName("../up".to_string()))?
+    let huge = StoryVariant.new("huge", Theme.light()).viewport(9000.0, 10.0, 1.0)
+    assert_eq(stories.variant(huge).unwrap_err(), StoryError.Size("huge".to_string()))?
+    stories.variant(StoryVariant.new("light", Theme.light())).unwrap()
+    let again = StoryVariant.new("light", Theme.dark())
+    assert_eq(stories.variant(again).unwrap_err(), StoryError.DuplicateName("light".to_string()))?
+    let steps = Replay.parse("radish-replay-1\nclick gone\n").unwrap()
+    stories.add_after("broken", "Broken", steps, |_variant: &StoryVariant| text<i32>("Here")).unwrap()
+    assert_eq(
+        "{stories.capture().unwrap_err()}".as_str(),
+        "broken.light: Line 2: no widget has the key gone",
+    )?
+}

@@ -1,0 +1,189 @@
+//! Docking: moves, drags, keys, splitters, saved layouts and their recovery.
+priv use app.App
+priv use dock.{Dock, DockError, DockEvent, DockPanel, DockPlace}
+priv use driver.Driver
+priv use events.{Input, Key, Modifiers}
+priv use platform_access.Role
+priv use tree.{Element, button, column}
+
+struct Desk {
+    dock: Dock,
+    saves: usize,
+}
+
+Desk : App<DockEvent> {
+    fn view(&self): Element<DockEvent> {
+        self.dock.view<DockEvent, _>(
+            600.0,
+            400.0,
+            |id: str| {
+                column([button(id).on_press(DockEvent.Cancel).key("btn").width(120.0).height(30.0)]).padding(8.0)
+            },
+            |event| event,
+        )
+    }
+
+    fn update(&mut self, event: DockEvent) {
+        if self.dock.update(event) {
+            self.saves += 1
+        }
+    }
+}
+
+priv fn panels(): List<DockPanel> {
+    List<DockPanel>.from(
+        [DockPanel.new("files", "Files"), DockPanel.new("editor", "Editor"), DockPanel.new("notes", "Notes")],
+    )
+}
+
+priv fn opened(): Driver<Desk, DockEvent> {
+    let mut dock = Dock.new(panels()).unwrap()
+    let _ = dock.update(DockEvent.Move("notes".to_string(), "editor".to_string(), DockPlace.Right))
+    Driver<Desk, DockEvent>.new(Desk { dock, saves: 0 }, 600.0, 400.0)
+}
+
+priv fn send(d: &mut Driver<Desk, DockEvent>, event: DockEvent) {
+    d.program.send(event)
+    d.advance(0)
+}
+
+priv fn handle(d: &Driver<Desk, DockEvent>, panel: str): usize {
+    let tab = d.find_key("tab-{panel}".as_str()).unwrap()
+    d.find_key_in(tab, "handle").unwrap()
+}
+
+priv fn mods(ctrl: bool, alt: bool, shift: bool): Modifiers {
+    let mut out = Modifiers.none()
+    out.ctrl = ctrl
+    out.alt = alt
+    out.shift = shift
+    out
+}
+
+test "a move splits a group and the layout reads back the same" {
+    let d = opened()
+    let saved = d.program.model.dock.encode()
+    assert_eq(saved.as_str(), "radish-dock-1\nsplit h 500\ntabs 0 files editor\ntabs 0 notes\n")?
+    let mut again = Dock.new(panels()).unwrap()
+    let report = again.restore(saved.as_str()).unwrap()
+    assert(report.missing.is_empty() && report.unknown.is_empty() && report.duplicates.is_empty())?
+    assert_eq(again.encode(), saved)?
+    // Both groups show their active panel; the hidden tab builds nothing.
+    assert(d.find_key("panel-files").is_some() && d.find_key("panel-notes").is_some())?
+    assert(d.find_key("panel-editor").is_none())?
+}
+
+test "a dragged tab previews its drop and docks at an edge" {
+    let mut d = opened()
+    let (x, y) = d.point(handle(&d, "files")).unwrap()
+    let _ = d.input(Input.Down(x, y))
+    let _ = d.input(Input.Move(x + 200.0, y + 200.0))
+    let _ = d.input(Input.Move(450.0, 380.0))
+    assert_eq(d.program.model.dock.drop_target(), Option.Some(("notes".to_string(), DockPlace.Bottom)))?
+    assert(d.find_key("drop-hint").is_some())?
+    let _ = d.input(Input.Up(450.0, 380.0))
+    let saved = d.program.model.dock.encode()
+    assert_eq(saved.as_str(), "radish-dock-1\nsplit h 500\ntabs 0 editor\nsplit v 500\ntabs 0 notes\ntabs 0 files\n")?
+    assert(d.find_key("drop-hint").is_none())?
+    assert_eq(d.program.model.saves, 1)?
+}
+
+test "Escape cancels a drag and a drop on its own tab does nothing" {
+    let mut d = opened()
+    let (x, y) = d.point(handle(&d, "files")).unwrap()
+    let _ = d.input(Input.Down(x, y))
+    let _ = d.input(Input.Move(450.0, 380.0))
+    let _ = d.press(Key.Escape, Modifiers.none())
+    let _ = d.input(Input.Up(450.0, 380.0))
+    assert_eq(d.program.model.saves, 0)?
+    let _ = d.input(Input.Down(x, y))
+    let _ = d.input(Input.Move(x + 30.0, y + 150.0))
+    assert(d.program.model.dock.drop_target().is_none())?
+    let _ = d.input(Input.Up(x + 30.0, y + 150.0))
+    assert_eq(d.program.model.saves, 0)?
+}
+
+test "a moved panel keeps its focused content" {
+    let mut d = opened()
+    let panel = d.find_key("panel-notes").unwrap()
+    let inner = d.find_key_in(panel, "btn").unwrap()
+    assert(d.focus_id(inner))?
+    send(&mut d, DockEvent.Move("notes".to_string(), "files".to_string(), DockPlace.Bottom))
+    assert_eq(d.program.model.dock.group_of("notes"), List<String>.from(["notes".to_string()]))?
+    assert_eq(d.focused_key(), Option.Some("btn"))?
+}
+
+test "keys reorder, split out, close and reopen panels" {
+    let mut d = opened()
+    let tab = handle(&d, "files")
+    assert(d.focus_id(tab))?
+    let _ = d.press(Key.Right, mods(true, false, true))
+    assert_eq(d.program.model.dock.group_of("files"), List<String>.from(["editor".to_string(), "files".to_string()]))?
+    assert(d.program.model.dock.is_active("files"))?
+    let _ = d.press(Key.Down, mods(false, true, true))
+    assert_eq(
+        d.program.model.dock.encode().as_str(),
+        "radish-dock-1\nsplit h 500\nsplit v 500\ntabs 0 editor\ntabs 0 files\ntabs 0 notes\n",
+    )?
+    // A group of one cannot split around its only panel.
+    assert(!d.program.model.dock.update(DockEvent.Move("files".to_string(), "files".to_string(), DockPlace.Left)))?
+    let tab = handle(&d, "notes")
+    assert(d.focus_id(tab))?
+    let _ = d.press(Key.Letter('w'), mods(true, false, false))
+    assert_eq(d.program.model.dock.encode().as_str(), "radish-dock-1\nsplit v 500\ntabs 0 editor\ntabs 0 files\n")?
+    send(&mut d, DockEvent.Open("notes".to_string()))
+    assert_eq(d.program.model.dock.group_of("notes").len(), 2)?
+    assert(!d.program.model.dock.update(DockEvent.Open("missing".to_string())))?
+}
+
+test "splitters resize by keys and by dragging" {
+    let mut d = opened()
+    let split = d.program.model.dock.splits()[0].0
+    let key = "split-{split}"
+    let bar = d.find_role(Role.Splitter, "Resize columns").unwrap()
+    assert_eq(d.find_key(key.as_str()), Option.Some(bar))?
+    assert(d.focus(key.as_str()))?
+    let _ = d.press(Key.Right, Modifiers.none())
+    assert((d.program.model.dock.splits()[0].1 - 0.52).abs() < 0.000001)?
+    let _ = d.press(Key.Home, Modifiers.none())
+    assert_eq(d.program.model.dock.splits()[0].1, 0.1)?
+    let (x, y) = d.point(bar).unwrap()
+    let _ = d.input(Input.Down(x, y))
+    let _ = d.input(Input.Move(x + 100.0, y))
+    let _ = d.input(Input.Move(x + 200.0, y))
+    let _ = d.input(Input.Up(x + 200.0, y))
+    let ratio = d.program.model.dock.splits()[0].1
+    assert((ratio - (59.0 + 200.0) / 594.0).abs() < 0.002)?
+}
+
+test "a restore drops unknown and duplicate panels and lists missing ones" {
+    let mut dock = Dock.new(panels()).unwrap()
+    let text = "radish-dock-1\nsplit v 300\ntabs 1 gone editor editor\ntabs 0 old\n"
+    let report = dock.restore(text).unwrap()
+    assert_eq(report.unknown, List<String>.from(["gone".to_string(), "old".to_string()]))?
+    assert_eq(report.duplicates, List<String>.from(["editor".to_string()]))?
+    assert_eq(report.missing, List<String>.from(["files".to_string(), "notes".to_string()]))?
+    assert_eq(dock.encode().as_str(), "radish-dock-1\ntabs 0 editor\n")?
+    // Nothing known: every panel in one group.
+    let _ = dock.restore("radish-dock-1\ntabs 0 gone\n").unwrap()
+    assert_eq(dock.open_panels().len(), 3)?
+}
+
+test "a broken layout changes nothing" {
+    let mut dock = Dock.new(panels()).unwrap()
+    let _ = dock.update(DockEvent.Move("notes".to_string(), "editor".to_string(), DockPlace.Top))
+    let before = dock.encode()
+    assert_eq(dock.restore("radish-dock-2\ntabs 0 files\n").err(), Option.Some(DockError.Header))?
+    assert_eq(dock.restore("radish-dock-1\nsplit h 500\ntabs 0 files\n").err(), Option.Some(DockError.Shape))?
+    assert_eq(dock.restore("radish-dock-1\ntabs x files\n").err(), Option.Some(DockError.Syntax(2)))?
+    assert_eq(dock.restore("radish-dock-1\ntabs 0 a/b\n").err(), Option.Some(DockError.Syntax(2)))?
+    assert_eq(dock.restore("radish-dock-1\ntabs 0 files\ntabs 0 notes\n").err(), Option.Some(DockError.Shape))?
+    assert_eq(dock.encode(), before)?
+    let twins = List<DockPanel>.from([DockPanel.new("a", "A"), DockPanel.new("a", "B")])
+    assert_eq(Dock.new(twins).err(), Option.Some(DockError.PanelId))?
+}
+
+test "the workspace renders the same image each time" {
+    let image = opened().screenshot().unwrap()
+    assert(opened().matches(&image))?
+}

@@ -1,0 +1,83 @@
+//! Keep a visible tooltip while the pointer reads it, and dismiss it on Escape.
+//!
+//! A tooltip never takes part in hit testing. Only the choice of its anchor
+//! looks at the box that was painted last.
+priv use std.atomic.AtomicU64
+
+priv use retained.Tree
+priv use tree.Rect
+
+// The anchor ID and window rectangle of the last painted tooltip. Painting
+// reads the tree, so the box is kept in atomics instead of a mutable borrow.
+// Atomics, unlike a lock, also build for WebAssembly.
+struct TooltipBox {
+    priv anchor: AtomicU64,
+    // The rectangle's x, y, width and height, as the bits of each f64.
+    priv bounds: [AtomicU64; 4],
+    // The anchor whose tooltip Escape closed, or zero.
+    priv closed: usize,
+}
+
+TooltipBox {
+    priv fn new(): TooltipBox {
+        TooltipBox {
+            anchor: AtomicU64.new(0),
+            bounds: [AtomicU64.new(0), AtomicU64.new(0), AtomicU64.new(0), AtomicU64.new(0)],
+            closed: 0,
+        }
+    }
+
+    priv fn painted(&self): (usize, Rect) {
+        let b = &self.bounds
+        let rect = Rect.new(
+            f64.from_bits(b[0].load()),
+            f64.from_bits(b[1].load()),
+            f64.from_bits(b[2].load()),
+            f64.from_bits(b[3].load()),
+        )
+        (self.anchor.load() as usize, rect)
+    }
+}
+
+Tree<M> {
+    priv fn record_tooltip(&self, index: usize, bounds: Rect) {
+        let b = &self.tooltip_box.bounds
+        b[0].store(bounds.x.to_bits())
+        b[1].store(bounds.y.to_bits())
+        b[2].store(bounds.width.to_bits())
+        b[3].store(bounds.height.to_bits())
+        self.tooltip_box.anchor.store(self.nodes[index].id as u64)
+    }
+
+    // Includes the strip between the anchor and its tooltip, so a pointer that
+    // crosses the gap does not lose the text on the way.
+    priv fn over_tooltip(&self, x: f64, y: f64): bool {
+        let index = self.tooltip_target() orelse return false
+        let (id, tip) = self.tooltip_box.painted()
+        if id != self.nodes[index].id {
+            return false
+        }
+        if tip.contains(x, y) {
+            return true
+        }
+        let anchor = self.nodes[index].clip
+        let left = anchor.x.min(tip.x)
+        let right = (anchor.x + anchor.width).max(tip.x + tip.width)
+        let top = (anchor.y + anchor.height).min(tip.y + tip.height)
+        let bottom = anchor.y.max(tip.y)
+        x >= left && x < right && y >= top && y < bottom
+    }
+
+    // Escape hides the text without touching focus, hover or any control. It
+    // shows again only after the hint moved to another anchor and back.
+    priv fn dismiss_tooltip(&mut self): bool {
+        let index = self.tooltip_target() orelse return false
+        self.tooltip_box.closed = self.nodes[index].id
+        self.dirty = true
+        true
+    }
+
+    priv fn tooltip_closed(&self, index: usize): bool {
+        self.tooltip_box.closed != 0 && self.nodes[index].id == self.tooltip_box.closed
+    }
+}

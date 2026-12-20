@@ -1,0 +1,135 @@
+//! Pen normalization, one stroke per contact, and the desktop adapter.
+priv use window
+
+priv use events.Input
+priv use pen.{PenContact, PenPhase, PenTool}
+priv use platform_events.{DesktopAction, WindowInput}
+priv use retained.Tree
+priv use tree.{Element, button, column, row, stack, text}
+
+priv fn sample(phase: PenPhase, x: f64, y: f64, id: u64 = 1): PenContact {
+    PenContact.new(id, phase, x, y)
+}
+
+// Records pens as 100 plus the phase, and pointer input as 1, 2 and 3.
+priv fn board(claims: bool): Element<i32> {
+    stack([text<i32>("")]).width(100.0).height(50.0).key("board").on_event(|input: Input| match input {
+            Input.Pen(contact) => if claims {
+                Option.Some(
+                    match contact.phase {
+                        PenPhase.Started => 100,
+                        PenPhase.Moved => 101,
+                        PenPhase.Ended => 102,
+                        PenPhase.Cancelled => 103,
+                    },
+                )
+            } else {
+                Option.None
+            }
+            Input.Down(_, _) => Option.Some(1),
+            Input.Move(_, _) => Option.Some(2),
+            Input.Up(_, _) => Option.Some(3),
+            _ => Option.None,
+        })
+}
+
+priv fn scene(claims: bool): Tree<i32> {
+    let mut tree = Tree<i32>.new(100.0, 100.0)
+    tree.rebuild(column([board(claims), button("Go").on_press(9).key("go").height(30.0)]))
+    tree
+}
+
+priv fn pen(tree: &mut Tree<i32>, contact: PenContact): Option<i32> {
+    tree.dispatch(Input.Pen(contact))
+}
+
+test "a claimed stroke arrives as pen samples only and stays with its element" {
+    let mut tree = scene(true)
+    assert_eq(pen(&mut tree, sample(PenPhase.Started, 10.0, 10.0)), Option.Some(100))?
+    assert_eq(pen(&mut tree, sample(PenPhase.Moved, 20.0, 10.0)), Option.Some(101))?
+    // Outside its bounds, and over another control.
+    assert_eq(pen(&mut tree, sample(PenPhase.Moved, 10.0, 60.0)), Option.Some(101))?
+    assert_eq(pen(&mut tree, sample(PenPhase.Ended, 10.0, 60.0)), Option.Some(102))?
+    assert_eq(pen(&mut tree, sample(PenPhase.Moved, 10.0, 10.0)), Option.None)?
+    assert_eq(tree.capture_id, 0)?
+}
+
+test "an unclaimed stroke is one ordinary pointer stroke" {
+    let mut tree = scene(false)
+    assert_eq(pen(&mut tree, sample(PenPhase.Started, 10.0, 10.0)), Option.Some(1))?
+    assert_eq(pen(&mut tree, sample(PenPhase.Moved, 12.0, 10.0)), Option.Some(2))?
+    assert_eq(pen(&mut tree, sample(PenPhase.Ended, 12.0, 10.0)), Option.Some(3))?
+    assert_eq(pen(&mut tree, sample(PenPhase.Started, 10.0, 60.0)), Option.None)?
+    assert_eq(pen(&mut tree, sample(PenPhase.Ended, 10.0, 60.0)), Option.Some(9))?
+}
+
+test "a cancelled contact activates nothing and a second pen cannot join a stroke" {
+    let mut tree = scene(false)
+    let _ = pen(&mut tree, sample(PenPhase.Started, 10.0, 60.0))
+    assert_eq(pen(&mut tree, sample(PenPhase.Cancelled, 10.0, 60.0)), Option.None)?
+    assert_eq(tree.capture_id, 0)?
+    let mut owned = scene(true)
+    let _ = pen(&mut owned, sample(PenPhase.Started, 10.0, 10.0))
+    assert_eq(pen(&mut owned, sample(PenPhase.Started, 10.0, 10.0, 2)), Option.None)?
+    assert_eq(pen(&mut owned, sample(PenPhase.Moved, 10.0, 10.0, 2)), Option.None)?
+    assert_eq(pen(&mut owned, sample(PenPhase.Cancelled, 10.0, 10.0)), Option.Some(103))?
+}
+
+test "a removed owner ends its stroke without giving it to another element" {
+    let mut tree = scene(true)
+    let _ = pen(&mut tree, sample(PenPhase.Started, 10.0, 10.0))
+    tree.rebuild(column([button("Go").on_press(9).key("go").width(100.0).height(50.0)]))
+    assert_eq(pen(&mut tree, sample(PenPhase.Moved, 10.0, 10.0)), Option.None)?
+    assert_eq(pen(&mut tree, sample(PenPhase.Ended, 10.0, 10.0)), Option.None)?
+}
+
+test "normalization clamps values and keeps missing apart from zero" {
+    let contact = sample(PenPhase.Moved, 0.0, 0.0)
+    assert_eq(contact.pressure, Option.None)?
+    assert_eq(contact.with_pressure(0.0).pressure, Option.Some(0.0))?
+    assert_eq(contact.with_pressure(-1.0).pressure, Option.Some(0.0))?
+    assert_eq(contact.with_pressure(1.0 / 0.0).pressure, Option.Some(1.0))?
+    assert_eq(contact.with_pressure(0.0 / 0.0).pressure, Option.None)?
+    assert_eq(contact.with_tilt(0.0, 0.0).tilt, Option.Some((0.0, 0.0)))?
+    assert_eq(contact.with_tilt(120.0, -120.0).tilt, Option.Some((90.0, -90.0)))?
+    assert_eq(contact.with_tilt(0.0 / 0.0, 10.0).tilt, Option.None)?
+}
+
+test "a local handler gets pen positions in its own coordinates" {
+    let mut tree = Tree<(f64, f64)>.new(100.0, 100.0)
+    tree.rebuild(row([stack([text<(f64, f64)>("")]).width(40.0).height(40.0).on_local_event(|input, _area| match input {
+                    Input.Pen(contact) => Option.Some((contact.x, contact.y)),
+                    _ => Option.None,
+                })]).padding(10.0))
+    assert_eq(
+        tree.dispatch(Input.Pen(PenContact.new(1, PenPhase.Started, 15.0, 30.0))),
+        Option.Some((5.0, 20.0)),
+    )?
+}
+
+priv fn native(phase: window.TouchPhase, pressure: Option<f64>): window.WindowEvent {
+    window.WindowEvent.Pen(window.PenEvent {
+        id: 4,
+        phase,
+        position: window.PhysicalPosition.new(30, 60),
+        pressure,
+        tilt: Option.None,
+        tool: Option.Some(window.PenTool.Eraser),
+    })
+}
+
+test "the desktop adapter converts pen contacts to logical pixels and keeps unknown values" {
+    let mut input = WindowInput.new(1.5)
+    let expected = PenContact.new(4, PenPhase.Started, 20.0, 40.0).with_tool(PenTool.Eraser)
+    match input.translate(&native(window.TouchPhase.Started, Option.None)) {
+        Option.Some(DesktopAction.Input(Input.Pen(contact))) => assert_eq(contact, expected)?,
+        _ => panic("expected a pen contact"),
+    }
+    match input.translate(&native(window.TouchPhase.Cancelled, Option.Some(0.5))) {
+        Option.Some(DesktopAction.Input(Input.Pen(contact))) => {
+            assert_eq(contact.phase, PenPhase.Cancelled)?
+            assert_eq(contact.pressure, Option.Some(0.5))?
+        }
+        _ => panic("expected a pen contact"),
+    }
+}

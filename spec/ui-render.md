@@ -53,8 +53,31 @@ and GPU; vertical placement/geometry work is separate (#1728). Both backends sam
 A face is selected by font source and physical size (1–512 pixels). Its layout LRU holds up to 256 lines and 256 KiB of label
 and glyph storage. A glyph atlas packs bitmaps onto shelves, freezes modified
 pages at the end of recording and shares unchanged images with previous frames.
-The atlas drops its working cache after a completed batch exceeds 24 pages,
-16 faces or 8,192 glyph slots. Already recorded frames retain their own images.
+When a completed batch exceeds the idle budget of 24 pages, 16 faces or 8,192
+glyph slots, the atlas evicts only what that batch did not paint (#1813). It
+keeps the faces, pages and glyphs that it painted, oldest first, up to the
+active limits of 64 faces, 64 MiB of pages and 32,768 slots, so a screen that
+needs more than the idle budget no longer rasterizes and uploads every glyph
+again on each frame. A screen beyond the active limits keeps the same glyphs
+hot on every frame instead of replacing all of them in turn. Already recorded
+frames retain their own images. `TextAtlas.rasterizations()` counts glyph
+rasterizations, for tests and benchmarks (`atlas_retention_tests.ct`).
+
+`packages/radish/benchmarks/atlas_retention.ct` redraws warm frames and
+reports glyph rasterizations, texture bytes sent to the GPU and frame time,
+and checks that the last GPU frame equals the software one. Measured on one
+Windows machine (Radeon RX 7800 XT, DirectX 12) before and after the change,
+per warm frame:
+
+| Screen | Before | After |
+| --- | --- | --- |
+| 30 sizes | 348 glyphs, 786,432 bytes, 20.8 ms | 0 glyphs, 0 bytes, 0.25 ms |
+| 282 large letters | 277 glyphs, 19,136,512 bytes, 59.2 ms | 0 glyphs, 0 bytes, 0.23 ms |
+| 30 sizes and 80 ideographs | 1,048,576 bytes, 21.1 ms | 0 glyphs, 0 bytes, 0.26 ms |
+| 12 sizes (within the idle budget) | about 0.2 ms | unchanged |
+
+That machine had no installed ideograph face, so the third row drew fallback
+boxes. Other GPUs and font sets were not measured.
 The bundled face is the deterministic headless default; system faces can vary
 with platform, font installation and shaping library. See the [horizontal mask
 comparison](../docs/packages/radish-text-positioning.md) for reproducible measurements

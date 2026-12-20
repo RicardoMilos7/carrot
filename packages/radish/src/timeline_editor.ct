@@ -1,0 +1,690 @@
+//! A timeline of tracks and clips with exact integer times. The app owns media,
+//! playback and storage; this component only edits where clips start and end.
+priv use std.mem
+priv use std.sync.Shared
+
+priv use drag_handle.DragHandle
+priv use events.{Input, Key}
+priv use platform_access.Role
+priv use render_canvas.{WidgetState}
+priv use render_list.DisplayList
+priv use tree.{Element, Rect, button, column_of, row, row_of, stack_of, text}
+
+priv const UNDO_LIMIT: usize = 100
+priv const HEADER: f64 = 96.0
+priv const RULER: f64 = 24.0
+priv const LANE: f64 = 44.0
+priv const EDGE: f64 = 7.0
+
+/// A clip. All times are ticks of the timeline's rate, so they are exact.
+/// `offset` is where the clip starts in its source, and `source` is the source's
+/// length. A trim cannot show more than the source has.
+///
+/// ```
+/// # use radish.TimelineClip
+/// let clip = TimelineClip.new(1, "Intro", 48, 24)
+/// assert_eq(clip.end(), 72)
+/// assert_eq(clip.with_source(12, 60).offset, 12)
+/// ```
+struct TimelineClip : Clone, Eq, Debug {
+    id: u32,
+    name: String,
+    start: i64,
+    length: i64,
+    offset: i64,
+    source: i64,
+}
+
+TimelineClip {
+    /// A clip that shows its whole source.
+    fn new(id: u32, name: str, start: i64, length: i64): TimelineClip {
+        TimelineClip { id, name: name.to_string(), start, length, offset: 0, source: length }
+    }
+
+    /// Show a part of a longer source.
+    fn with_source(self, offset: i64, source: i64): TimelineClip {
+        let mut clip = self
+        clip.offset = offset
+        clip.source = source
+        clip
+    }
+
+    /// The first tick after the clip.
+    fn end(&self): i64 {
+        self.start + self.length
+    }
+}
+
+/// A track with its clips. Clips of one track do not overlap.
+///
+/// ```
+/// # use radish.{TimelineClip, TimelineTrack}
+/// let track = TimelineTrack.new(1, "Voice", List<TimelineClip>.from([TimelineClip.new(1, "Intro", 0, 24)]))
+/// assert_eq(track.clips.len(), 1)
+/// ```
+struct TimelineTrack : Clone, Eq, Debug {
+    id: u32,
+    name: String,
+    clips: List<TimelineClip>,
+}
+
+TimelineTrack {
+    fn new(id: u32, name: str, clips: List<TimelineClip>): TimelineTrack {
+        TimelineTrack { id, name: name.to_string(), clips }
+    }
+}
+
+/// Why a timeline was refused.
+error enum TimelineError : Copy, Clone, Eq, Debug {
+    Rate "A timeline needs from 1 to 1000000 ticks per second",
+    DuplicateTrack(u32) "Two tracks have the ID {0}",
+    DuplicateClip(u32) "Two clips have the ID {0}",
+    Range(u32) "Clip {0} has a time outside its source or the timeline",
+    Overlap(u32) "Clip {0} overlaps another clip of its track",
+}
+
+/// The part of a clip that an edit changes.
+enum ClipPart : Copy, Clone, Eq, Debug {
+    Move,
+    Start,
+    End,
+}
+
+/// Wrap in the app's message. Pointer positions are logical pixels from the
+/// start of the timeline.
+///
+/// ```
+/// use radish.{ClipPart, TimelineEvent}
+/// let event = TimelineEvent.Nudge(1, ClipPart.End, -1)
+/// assert("{event:?}".as_str().contains("End"))
+/// ```
+enum TimelineEvent : Clone, Debug {
+    Select(u32),
+    Grab(u32, ClipPart, f64),
+    Drag(f64),
+    Release,
+    /// Move or trim a clip by ticks. This does not snap.
+    Nudge(u32, ClipPart, i64),
+    /// Move a clip to a tick.
+    Place(u32, i64),
+    Playhead(i64),
+    Zoom(f64),
+    Scroll(f64),
+    Snap(bool),
+    Cancel,
+    Undo,
+    Redo,
+}
+
+/// A finished change to one clip. Apply `after` to the saved project, or check
+/// `before` first when other code can also change it.
+struct TimelineEdit : Clone, Eq, Debug {
+    track: u32,
+    before: TimelineClip,
+    after: TimelineClip,
+}
+
+priv struct ClipGrab : Clone {
+    part: ClipPart,
+    x: f64,
+    edit: TimelineEdit,
+}
+
+/// Tracks, the playhead, zoom, selection and undo in the model.
+///
+/// ```
+/// # use radish.{ClipPart, TimelineEditor, TimelineClip, TimelineEvent, TimelineTrack}
+/// let clips = List<TimelineClip>.from([TimelineClip.new(1, "Intro", 0, 24), TimelineClip.new(2, "Talk", 48, 96)])
+/// let mut edit = TimelineEditor.new(24, List<TimelineTrack>.from([TimelineTrack.new(1, "Voice", clips)])).unwrap()
+/// let change = edit.update(TimelineEvent.Nudge(2, ClipPart.Move, -10)).unwrap()
+/// assert_eq(change.after.start, 38)
+/// assert_eq(edit.timestamp(change.after.start).as_str(), "0:01:14")
+/// ```
+struct TimelineEditor {
+    priv rate: i64,
+    priv tracks: List<TimelineTrack>,
+    priv selected: Option<u32>,
+    priv playhead: i64,
+    // Pixels for one second, and the pixels hidden at the start.
+    priv zoom: f64,
+    priv scroll: f64,
+    priv snap: bool,
+    priv grab: Option<ClipGrab>,
+    priv preview: Option<TimelineEdit>,
+    priv past: List<TimelineEdit>,
+    priv future: List<TimelineEdit>,
+}
+
+// Far below the i64 limit, so sums of two times cannot overflow.
+priv const LAST_TICK: i64 = 1_000_000_000_000_000
+
+priv fn check(track: &TimelineTrack): Result<(), TimelineError> {
+    for i in 0..track.clips.len() {
+        let clip = &track.clips[i]
+        let times = clip.start >= 0 && clip.start <= LAST_TICK && clip.length >= 1 && clip.length <= LAST_TICK
+        if !times || clip.offset < 0 || clip.source > LAST_TICK || clip.offset > clip.source - clip.length {
+            return Result.Err(TimelineError.Range(clip.id))
+        }
+        for other in track.clips[0..i].iter() {
+            if clip.start < other.end() && other.start < clip.end() {
+                return Result.Err(TimelineError.Overlap(clip.id))
+            }
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn clamp(value: i64, low: i64, high: i64): i64 {
+    value.min(high).max(low)
+}
+
+priv fn round(value: f64): i64 {
+    (value + 0.5).floor() as i64
+}
+
+TimelineEditor {
+    /// A timeline with `rate` ticks in each second: the frame rate of a video,
+    /// or 1000 for milliseconds. IDs are unique across the whole timeline.
+    fn new(rate: u32, tracks: List<TimelineTrack>): Result<TimelineEditor, TimelineError> {
+        if rate == 0 || rate > 1_000_000 {
+            return Result.Err(TimelineError.Rate)
+        }
+        let mut clips = List<u32>.new()
+        for i in 0..tracks.len() {
+            for k in 0..i {
+                if tracks[k].id == tracks[i].id {
+                    return Result.Err(TimelineError.DuplicateTrack(tracks[i].id))
+                }
+            }
+            for clip in tracks[i].clips.iter() {
+                if clips.contains(&clip.id) {
+                    return Result.Err(TimelineError.DuplicateClip(clip.id))
+                }
+                clips.push(clip.id)
+            }
+            check(&tracks[i])?
+        }
+        Result.Ok(TimelineEditor {
+            rate: rate as i64,
+            tracks,
+            selected: Option.None,
+            playhead: 0,
+            zoom: 60.0,
+            scroll: 0.0,
+            snap: true,
+            grab: Option.None,
+            preview: Option.None,
+            past: List<TimelineEdit>.new(),
+            future: List<TimelineEdit>.new(),
+        })
+    }
+
+    /// The saved tracks. A drag in progress does not change them.
+    fn tracks(&self): &List<TimelineTrack> {
+        &self.tracks
+    }
+
+    /// The selected clip's ID.
+    fn selection(&self): Option<u32> {
+        self.selected
+    }
+
+    /// The playhead's tick. The app moves it with `TimelineEvent.Playhead`.
+    fn playhead(&self): i64 {
+        self.playhead
+    }
+
+    /// Logical pixels for one second.
+    fn zoom(&self): f64 {
+        self.zoom
+    }
+
+    /// Whether drags snap to clip edges and the playhead.
+    fn snaps(&self): bool {
+        self.snap
+    }
+
+    /// The change that a drag shows now.
+    fn preview(&self): Option<TimelineEdit> {
+        self.preview.clone()
+    }
+
+    /// `minutes:seconds:ticks` for a tick.
+    fn timestamp(&self, tick: i64): String {
+        let seconds = tick / self.rate
+        let width = "{self.rate - 1}".as_str().len().max(2)
+        let rest = "{tick % self.rate}"
+        let mut out = "{seconds / 60}:{seconds % 60:02}:"
+        for _ in rest.as_str().len()..width {
+            out.push('0')
+        }
+        out.push_str(rest.as_str())
+        out
+    }
+
+    /// A clip as saved, with its track's ID.
+    fn clip(&self, id: u32): Option<(u32, TimelineClip)> {
+        for track in self.tracks.iter() {
+            for clip in track.clips.iter() {
+                if clip.id == id {
+                    return Option.Some((track.id, clip.clone()))
+                }
+            }
+        }
+        Option.None
+    }
+
+    priv fn begin(&self, id: u32): Option<TimelineEdit> {
+        let (track, clip) = self.clip(id)?
+        Option.Some(TimelineEdit { track, before: clip.clone(), after: clip })
+    }
+
+    // The free space around a saved clip: the end of the one before and the
+    // start of the one after.
+    priv fn room(&self, edit: &TimelineEdit): (i64, i64) {
+        let (mut low, mut high): (i64, i64) = (0, LAST_TICK)
+        for track in self.tracks.iter() {
+            if track.id == edit.track {
+                for clip in track.clips.iter() {
+                    if clip.id == edit.before.id {
+                        continue
+                    }
+                    if clip.end() <= edit.before.start {
+                        low = low.max(clip.end())
+                    } else {
+                        high = high.min(clip.start)
+                    }
+                }
+            }
+        }
+        (low, high)
+    }
+
+    // Change one part by ticks, inside the free space and the source.
+    priv fn changed(&self, edit: &TimelineEdit, part: ClipPart, by: i64): TimelineClip {
+        let (low, high) = self.room(edit)
+        let old = edit.before.clone()
+        let step = clamp(by, -LAST_TICK, LAST_TICK)
+        let mut clip = old.clone()
+        match part {
+            ClipPart.Move => { clip.start = clamp(old.start + step, low, high - old.length) }
+            ClipPart.Start => {
+                let start = clamp(old.start + step, low.max(old.start - old.offset), old.end() - 1)
+                clip.start = start
+                clip.length = old.end() - start
+                clip.offset = old.offset + start - old.start
+            }
+            ClipPart.End => {
+                let end = clamp(old.end() + step, old.start + 1, high.min(old.start + old.source - old.offset))
+                clip.length = end - old.start
+            }
+        }
+        clip
+    }
+
+    // The smallest shift that puts an edge on another edge or the playhead.
+    priv fn snapped(&self, edit: &TimelineEdit, part: ClipPart, by: i64): i64 {
+        if !self.snap {
+            return by
+        }
+        let reach = round(8.0 * self.rate as f64 / self.zoom)
+        let mut targets = List<i64>.from([0, self.playhead])
+        for track in self.tracks.iter() {
+            for clip in track.clips.iter() {
+                if clip.id != edit.before.id {
+                    targets.push(clip.start)
+                    targets.push(clip.end())
+                }
+            }
+        }
+        let mut best = reach + 1
+        let mut shift: i64 = 0
+        for target in targets {
+            for (edge, used) in [
+                (edit.before.start, part != ClipPart.End),
+                (edit.before.end(), part != ClipPart.Start),
+            ] {
+                let gap = target - edge - by
+                if used && gap.abs() < best {
+                    best = gap.abs()
+                    shift = gap
+                }
+            }
+        }
+        by + shift
+    }
+
+    priv fn put(&mut self, track: u32, value: &TimelineClip) {
+        for i in 0..self.tracks.len() {
+            if self.tracks[i].id == track {
+                for k in 0..self.tracks[i].clips.len() {
+                    if self.tracks[i].clips[k].id == value.id {
+                        self.tracks[i].clips[k] = (*value).clone()
+                    }
+                }
+            }
+        }
+    }
+
+    priv fn commit(&mut self, edit: TimelineEdit): Option<TimelineEdit> {
+        if edit.before == edit.after {
+            return Option.None
+        }
+        self.put(edit.track, &edit.after)
+        if self.past.len() == UNDO_LIMIT {
+            let _ = self.past.remove(0)
+        }
+        self.past.push(edit.clone())
+        self.future.clear()
+        Option.Some(edit)
+    }
+
+    priv fn stop(&mut self) {
+        self.grab = Option.None
+        self.preview = Option.None
+    }
+
+    /// Apply an event. A finished move or trim returns the edit, and undo and
+    /// redo return the edit that brings the other state back.
+    fn update(&mut self, event: TimelineEvent): Option<TimelineEdit> {
+        match event {
+            TimelineEvent.Select(id) => {
+                if self.clip(id).is_some() {
+                    self.selected = Option.Some(id)
+                }
+            }
+            TimelineEvent.Grab(id, part, x) => {
+                self.stop()
+                let edit = self.begin(id)?
+                self.selected = Option.Some(id)
+                self.grab = Option.Some(ClipGrab { part, x, edit })
+            }
+            TimelineEvent.Drag(x) => {
+                let grab = self.grab.clone()?
+                if x.is_finite() {
+                    let by = round((x - grab.x) * self.rate as f64 / self.zoom)
+                    let target = self.snapped(&grab.edit, grab.part, by)
+                    let mut edit = grab.edit.clone()
+                    edit.after = self.changed(&grab.edit, grab.part, target)
+                    self.preview = Option.Some(edit)
+                }
+            }
+            TimelineEvent.Release => {
+                let edit = mem.take(&mut self.preview)
+                self.stop()
+                return self.commit(edit?)
+            }
+            TimelineEvent.Nudge(id, part, by) => {
+                self.stop()
+                let mut edit = self.begin(id)?
+                self.selected = Option.Some(id)
+                edit.after = self.changed(&edit, part, by)
+                return self.commit(edit)
+            }
+            TimelineEvent.Place(id, start) => {
+                self.stop()
+                let mut edit = self.begin(id)?
+                self.selected = Option.Some(id)
+                let by = clamp(start, 0, LAST_TICK) - edit.before.start
+                edit.after = self.changed(&edit, ClipPart.Move, by)
+                return self.commit(edit)
+            }
+            TimelineEvent.Playhead(tick) => self.playhead = clamp(tick, 0, LAST_TICK),
+            TimelineEvent.Zoom(value) => {
+                if value.is_finite() {
+                    // Keep the first visible time in place.
+                    let next = value.clamp(2.0, 2000.0)
+                    self.scroll = self.scroll * next / self.zoom
+                    self.zoom = next
+                }
+            }
+            TimelineEvent.Scroll(value) => {
+                if value.is_finite() {
+                    self.scroll = value.max(0.0)
+                }
+            }
+            TimelineEvent.Snap(on) => self.snap = on,
+            TimelineEvent.Cancel => self.stop(),
+            TimelineEvent.Undo => {
+                self.stop()
+                let edit = self.past.pop()?
+                self.put(edit.track, &edit.before)
+                self.future.push(edit.clone())
+                return Option.Some(TimelineEdit { track: edit.track, before: edit.after, after: edit.before })
+            }
+            TimelineEvent.Redo => {
+                self.stop()
+                let edit = self.future.pop()?
+                self.put(edit.track, &edit.after)
+                self.past.push(edit.clone())
+                return Option.Some(edit)
+            }
+        }
+        Option.None
+    }
+
+    priv fn x(&self, tick: i64): f64 {
+        tick as f64 * self.zoom / self.rate as f64 - self.scroll
+    }
+
+    priv fn tick(&self, x: f64): i64 {
+        round((x + self.scroll) * self.rate as f64 / self.zoom).max(0)
+    }
+
+    /// The ruler, the playhead and a lane for each track. Drag a clip to move
+    /// it, and drag an edge to trim it. On a focused clip Left and Right move by
+    /// one tick and Shift makes it ten; Alt trims the start and Control the end.
+    /// Clips outside the visible range are not built.
+    fn view<M>(&self, width: f64, wrap: Fn(TimelineEvent): M): Element<M> {
+        let w = if width.is_finite() { width.max(320.0) } else { 640.0 }
+        let lane = w - HEADER
+        let route = Shared.new(wrap)
+        let send = route.get()
+        let mut rows = List<Element<M>>.with_capacity(self.tracks.len() + 2)
+        let status = if let Option.Some(edit) = self.preview.clone() {
+            "{edit.after.name}: {self.timestamp(edit.after.start)} to {self.timestamp(edit.after.end())}"
+        } else {
+            "Playhead {self.timestamp(self.playhead)}"
+        }
+        rows.push(row([
+                text<M>(status.as_str()).key("status").width(w - 208.0).ellipsize().live_region(),
+                button("-")
+                    .on_press(send(TimelineEvent.Zoom(self.zoom / 1.5)))
+                    .key("zoom-out")
+                    .named("Zoom out")
+                    .width(32.0)
+                    .height(28.0),
+                button("+")
+                    .on_press(send(TimelineEvent.Zoom(self.zoom * 1.5)))
+                    .key("zoom-in")
+                    .named("Zoom in")
+                    .width(32.0)
+                    .height(28.0),
+                button(if self.snap { "Snap on" } else { "Snap off" })
+                    .on_press(send(TimelineEvent.Snap(!self.snap)))
+                    .key("snap")
+                    .width(120.0)
+                    .height(28.0),
+            ]).key("bar").spacing(8.0))
+        rows.push(row([text<M>("").width(HEADER), self.ruler(lane, &route)]).key("time"))
+        for track in self.tracks.iter() {
+            let mut clips = List<Element<M>>.new()
+            for clip in track.clips.iter() {
+                let mut shown = clip.clone()
+                let mut dragged = false
+                if let Option.Some(edit) = self.preview.clone() {
+                    if edit.after.id == clip.id {
+                        shown = edit.after.clone()
+                        dragged = true
+                    }
+                }
+                // A captured clip must stay mounted until its release.
+                let held = if let Option.Some(grab) = self.grab.clone() {
+                    grab.edit.before.id == clip.id
+                } else {
+                    false
+                }
+                if held || dragged || (self.x(shown.end()) > 0.0 && self.x(shown.start) < lane) {
+                    self.clip_view(&track, &shown, lane, &route, &mut clips)
+                }
+            }
+            rows.push(row_of(List<Element<M>>.from([
+                        text<M>(track.name.as_str()).key("name").width(HEADER).padding(8.0).ellipsize(),
+                        stack_of(clips).key("lane").named(track.name.as_str()).width(lane).height(LANE),
+                    ])).key("track-{track.id}".as_str()).height(LANE))
+        }
+        let scroll = route.clone()
+        let pixels = self.scroll
+        column_of(rows).named("TimelineEditor").width(w).on_event(|input: Input|: Option<M> {
+                if let Input.Scroll(_, _, dx, dy) = input {
+                    let by = if dx != 0.0 { dx } else { dy }
+                    let send = scroll.get()
+                    return Option.Some(send(TimelineEvent.Scroll(pixels + by)))
+                }
+                Option.None
+            })
+    }
+
+    priv fn ruler<M>(&self, width: f64, route: &Shared<Fn(TimelineEvent): M>): Element<M> {
+        // The shortest step with room for a label.
+        let mut step: i64 = 1
+        for seconds in [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600] {
+            step = seconds as i64
+            if step as f64 * self.zoom >= 72.0 {
+                break
+            }
+        }
+        let mut marks = List<(f64, String)>.new()
+        let mut second = (self.scroll / self.zoom).floor() as i64 / step * step
+        while self.x(second * self.rate) < width && marks.len() < 400 {
+            marks.push((self.x(second * self.rate), "{second / 60}:{second % 60:02}"))
+            second += step
+        }
+        let at = self.x(self.playhead)
+        let mut layers = List<Element<M>>.with_capacity(marks.len() + 1)
+        let mut ticks = List<f64>.with_capacity(marks.len())
+        for (x, _) in marks.iter() {
+            ticks.push(x)
+        }
+        let owner = (*route).clone()
+        let (scroll, scale) = (self.scroll, self.rate as f64 / self.zoom)
+        let now = self.playhead
+        let event: Fn(Input, Rect): Option<M> = |input: Input, _area: Rect|: Option<M> {
+            let tick = match input {
+                Input.Down(x, _) | Input.Drag(x, _) => round((x + scroll) * scale),
+                Input.SetNumber(value) => round(value),
+                Input.KeyDown(Key.Left, mods) if !mods.ctrl && !mods.alt => now - (if mods.shift { 10 } else { 1 }),
+                Input.KeyDown(Key.Right, mods) if !mods.ctrl && !mods.alt => now + (if mods.shift { 10 } else { 1 }),
+                Input.KeyDown(Key.Home, _) => 0,
+                _ => return Option.None,
+            }
+            let send = owner.get()
+            Option.Some(send(TimelineEvent.Playhead(tick)))
+        }
+        let handle = DragHandle<M> {
+            role: Role.Slider,
+            name: "Playhead".to_string(),
+            value: self.timestamp(self.playhead),
+            number: self.playhead as f64,
+            minimum: 0.0,
+            maximum: LAST_TICK as f64,
+            step: 1.0,
+            selected: false,
+            draw: |frame: &mut DisplayList, area: Rect, state: WidgetState| {
+                let theme = frame.paint_theme()
+                frame.rect(0.0, area.height - 1.0, area.width, 1.0, 0.0, theme.border)
+                for x in ticks.iter() {
+                    frame.rect(x, area.height - 7.0, 1.0, 6.0, 0.0, theme.muted)
+                }
+                let color = if state.focused { theme.focus } else { theme.accent }
+                frame.rect(at - 1.0, 0.0, 3.0, area.height, 1.0, color)
+            },
+            route: event,
+        }
+        layers.push(handle.view(width, RULER).key("playhead"))
+        for (x, label) in marks {
+            // Labels let the pointer through to the playhead under them.
+            let name = "mark-{label}"
+            layers.push(text<M>(label.as_str()).key(name.as_str()).pointer_children_only().at(x + 3.0, 0.0))
+        }
+        stack_of(layers).width(width).height(RULER)
+    }
+
+    priv fn clip_view<M>(
+        &self,
+        track: &TimelineTrack,
+        clip: &TimelineClip,
+        lane: f64,
+        route: &Shared<Fn(TimelineEvent): M>,
+        out: &mut List<Element<M>>,
+    ) {
+        let chosen = self.selected == Option.Some(clip.id)
+        let id = clip.id
+        let start = self.x(clip.start)
+        // A very short clip keeps a box that a pointer can hit.
+        let end = start + (clip.length as f64 * self.zoom / self.rate as f64).max(6.0)
+        // Only the visible part is laid out; a cut side has no trim edge.
+        let left = start.max(0.0)
+        let wide = end.min(lane) - left
+        let (starts, ends) = (start >= 0.0, end <= lane)
+        let owner = (*route).clone()
+        let event: Fn(Input, Rect): Option<M> = |input: Input, area: Rect|: Option<M> {
+            let event = match input {
+                Input.Down(x, _) => {
+                    // The edges of a narrow clip leave a middle to move it by.
+                    let edge = EDGE.min(area.width * 0.25)
+                    let part = if starts && x < edge {
+                        ClipPart.Start
+                    } else if ends && x >= area.width - edge {
+                        ClipPart.End
+                    } else {
+                        ClipPart.Move
+                    }
+                    TimelineEvent.Grab(id, part, left + x)
+                }
+                Input.Drag(x, _) => TimelineEvent.Drag(left + x),
+                Input.Up(_, _) => TimelineEvent.Release,
+                Input.SetNumber(value) => TimelineEvent.Place(id, round(value)),
+                Input.KeyDown(key, mods) if !mods.meta => {
+                    let by: i64 = if mods.shift { 10 } else { 1 }
+                    let part = if mods.alt { ClipPart.Start } else if mods.ctrl { ClipPart.End } else { ClipPart.Move }
+                    match key {
+                        Key.Left => TimelineEvent.Nudge(id, part, -by),
+                        Key.Right => TimelineEvent.Nudge(id, part, by),
+                        Key.Enter | Key.Space => TimelineEvent.Select(id),
+                        Key.Escape => TimelineEvent.Cancel,
+                        _ => return Option.None,
+                    }
+                }
+                _ => return Option.None,
+            }
+            let send = owner.get()
+            Option.Some(send(event))
+        }
+        let handle = DragHandle<M> {
+            role: Role.Slider,
+            name: "{clip.name}, {track.name}",
+            value: "{self.timestamp(clip.start)} to {self.timestamp(clip.end())}",
+            number: clip.start as f64,
+            minimum: 0.0,
+            maximum: LAST_TICK as f64,
+            step: 1.0,
+            selected: chosen,
+            draw: |frame: &mut DisplayList, area: Rect, state: WidgetState| {
+                let theme = frame.paint_theme()
+                let edge = if state.focused { theme.focus } else if chosen { theme.accent } else { theme.border }
+                frame.rect(0.0, 0.0, area.width, area.height, 5.0, edge)
+                let line: f64 = if state.focused || chosen { 2.0 } else { 1.0 }
+                if area.width > 2.0 * line {
+                    frame.rect(line, line, area.width - 2.0 * line, area.height - 2.0 * line, 4.0, theme.surface)
+                }
+            },
+            route: event,
+        }
+        out.push(handle.view(wide, LANE - 8.0).key("clip-{id}".as_str()).at(left, 4.0))
+        if wide > 28.0 {
+            let name = text<M>(clip.name.as_str()).ellipsize().width(wide - 16.0).pointer_children_only()
+            out.push(name.key("label-{id}".as_str()).at(left + 8.0, (LANE - 16.0) * 0.5))
+        }
+    }
+}

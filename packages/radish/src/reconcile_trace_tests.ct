@@ -1,0 +1,157 @@
+//! Explanations of identity decisions and of the state a commit loses.
+priv use adaptive.adaptive
+priv use editor_widget.text_input
+priv use events.Input
+priv use reconcile_trace.{ReconcileOutcome, ReconcileReason}
+priv use retained.Tree
+priv use tree.{Element, button, column, row, text}
+
+priv fn form(first: str, second: str): Element<i32> {
+    column([text_input<i32>("private one").key(first), text_input<i32>("private two").key(second)])
+}
+
+priv fn traced(): Tree<i32> {
+    let mut tree = Tree<i32>.new(300.0, 200.0)
+    tree.trace_reconciliation(64)
+    tree
+}
+
+priv fn id(tree: &Tree<i32>, key: str): usize {
+    tree.nodes[tree.find_key(key).unwrap()].id
+}
+
+test "a keyed reorder keeps the editor and its caret" {
+    let mut tree = traced()
+    tree.rebuild(form("title", "body"))
+    let title = id(&tree, "title")
+    assert(tree.focus(title))?
+    let _ = tree.dispatch(Input.Text("typed".to_string()))
+    tree.rebuild(form("body", "title"))
+    let trace = tree.reconcile_trace().unwrap()
+    let decision = trace.explain(title).unwrap()
+    assert_eq(decision.outcome, ReconcileOutcome.Reordered)?
+    assert_eq(decision.reason, ReconcileReason.Matched)?
+    assert_eq(decision.ordinal, 1)?
+    assert(trace.losses().is_empty())?
+    assert_eq(tree.focus_id, title)?
+}
+
+test "a changed key replaces the editor and names the lost state" {
+    let mut tree = traced()
+    tree.rebuild(form("title", "body"))
+    let title = id(&tree, "title")
+    assert(tree.focus(title))?
+    tree.rebuild(form("title-2", "body"))
+    let fresh = id(&tree, "title-2")
+    let trace = tree.reconcile_trace().unwrap()
+    let mounted = trace.explain(fresh).unwrap()
+    assert_eq(mounted.outcome, ReconcileOutcome.Mounted)?
+    assert_eq(mounted.reason, ReconcileReason.NewKey)?
+    assert_eq(mounted.replaced, title)?
+    let losses = trace.losses()
+    assert_eq(losses.len(), 1)?
+    assert_eq(losses[0].id, title)?
+    assert(losses[0].lost_focus && losses[0].lost_caret)?
+    assert_eq(losses[0].reason, ReconcileReason.Removed)?
+    assert_eq(tree.focus_id, 0)?
+}
+
+test "kind, key and parent changes have their own reasons" {
+    let mut tree = traced()
+    tree.rebuild(column([text<i32>("A"), text<i32>("B").key("b"), column([text<i32>("inside")])]))
+    tree.rebuild(column([button("A").on_press(1), text<i32>("B"), row([text<i32>("inside")])]))
+    let trace = tree.reconcile_trace().unwrap()
+    let mut reasons = List<ReconcileReason>.new()
+    for item in trace.decisions().iter() {
+        reasons.push(item.reason)
+    }
+    let expected = [
+        ReconcileReason.Matched,
+        ReconcileReason.KindChanged,
+        ReconcileReason.KeyChanged,
+        ReconcileReason.KindChanged,
+        ReconcileReason.NewParent,
+        ReconcileReason.ParentRetired,
+        ReconcileReason.Removed,
+        ReconcileReason.Removed,
+        ReconcileReason.Removed,
+    ]
+    assert_eq(reasons.len(), 9)?
+    for i in 0..reasons.len() {
+        assert_eq(reasons[i], expected[i])?
+    }
+}
+
+test "a wrong kind under the same key is a kind change" {
+    let mut tree = traced()
+    tree.rebuild(column([text_input<i32>("").key("field")]))
+    let before = id(&tree, "field")
+    tree.rebuild(column([text<i32>("").key("field")]))
+    let decision = tree.reconcile_trace().unwrap().explain(id(&tree, "field")).unwrap()
+    assert_eq(decision.reason, ReconcileReason.KindChanged)?
+    assert_eq(decision.replaced, before)?
+}
+
+test "a reused old place is not reported as replaced" {
+    let mut tree = traced()
+    tree.rebuild(column([text<i32>("A").key("a")]))
+    tree.rebuild(column([text<i32>("B").key("b"), text<i32>("A").key("a")]))
+    let trace = tree.reconcile_trace().unwrap()
+    assert_eq(trace.explain(id(&tree, "b")).unwrap().replaced, 0)?
+    assert_eq(trace.explain(id(&tree, "a")).unwrap().outcome, ReconcileOutcome.Reordered)?
+}
+
+test "a duplicate key is located and the previous commit stays explained" {
+    let mut tree = traced()
+    tree.rebuild(form("a", "b"))
+    assert(!tree.try_rebuild(form("a", "a")))?
+    let trace = tree.reconcile_trace().unwrap()
+    assert_eq(trace.generation, 1)?
+    assert_eq(trace.decisions().len(), 3)?
+    let found = trace.duplicate.unwrap()
+    assert_eq(found.parent, tree.nodes[0].id)?
+    assert_eq(found.ordinal, 1)?
+    tree.rebuild(form("a", "c"))
+    assert(tree.reconcile_trace().unwrap().duplicate.is_none())?
+}
+
+test "memoized subtrees and adaptive branches are explained" {
+    let mut tree = traced()
+    tree.rebuild(column([text<i32>("Fixed").memo(1)]))
+    tree.rebuild(column([text<i32>("Fixed").memo(1)]))
+    assert_eq(tree.reconcile_trace().unwrap().decisions()[1].outcome, ReconcileOutcome.Memoized)?
+    let pane = adaptive([200.0], |class: usize|: Element<i32> {
+        if class == 0 {
+            text<i32>("narrow")
+        } else {
+            button("wide").on_press(1)
+        }
+    })
+    tree.rebuild(pane)
+    tree.resize(100.0, 100.0)
+    let trace = tree.reconcile_trace().unwrap()
+    assert_eq(trace.generation, 4)?
+    assert_eq(trace.decisions()[0].reason, ReconcileReason.KindChanged)?
+    assert_eq(trace.decisions()[0].replaced, trace.decisions()[1].id)?
+}
+
+test "reports are bounded, prefer changes and hold no application text" {
+    let mut tree = Tree<i32>.new(300.0, 200.0)
+    tree.trace_reconciliation(2)
+    tree.rebuild(form("secret-a", "secret-b"))
+    tree.rebuild(form("secret-a", "secret-c"))
+    let trace = tree.reconcile_trace().unwrap()
+    assert_eq(trace.decisions().len(), 2)?
+    assert_eq(trace.omitted, 2)?
+    assert_eq(trace.decisions()[1].outcome, ReconcileOutcome.Retired)?
+    let text = trace.export()
+    assert(!text.as_str().contains("secret") && !text.as_str().contains("private"))?
+}
+
+test "an untraced tree keeps no records" {
+    let mut tree = traced()
+    tree.rebuild(form("a", "b"))
+    tree.stop_reconcile_trace()
+    tree.rebuild(form("a", "b"))
+    assert(tree.reconcile_trace().is_none())?
+}

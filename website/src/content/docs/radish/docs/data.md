@@ -971,3 +971,99 @@ per turn in this workload). The probe starts from an empty retained tree,
 builds the visible 100,000-item gallery window and reconciles each scroll.
 It does not paint or present frames, and is not a GPU or desktop latency
 measurement.
+
+## Arrange clips on a timeline
+
+`TimelineEditor` shows tracks of `TimelineClip` values on a tick grid at a
+fixed rate. Drag a clip to move it, or its edges to trim it; trims keep the
+source offset in step. With the keyboard, arrows move the selected clip one
+tick (Shift for ten), Alt+arrows trim its start and Ctrl+arrows its end.
+Clips snap to the playhead and to other clips' edges within 8 pixels unless
+snapping is off. A move that would overlap another clip on the track is
+refused. `update` returns a `TimelineEdit` with the clip before and after,
+and Undo and Redo keep 100 steps. Clips outside the visible range are not
+built.
+
+```carrot
+use radish.{ClipPart, TimelineClip, TimelineEditor, TimelineEvent, TimelineTrack}
+
+fn main() {
+    let clips = List<TimelineClip>.from([TimelineClip.new(1, "Intro", 0, 24), TimelineClip.new(2, "Talk", 48, 96)])
+    let mut edit = TimelineEditor.new(24, List<TimelineTrack>.from([TimelineTrack.new(1, "Voice", clips)])).unwrap()
+    let change = edit.update(TimelineEvent.Nudge(2, ClipPart.Move, -10)).unwrap()
+    assert_eq(change.after.start, 38)
+    assert_eq(edit.timestamp(change.after.start).as_str(), "0:01:14")
+    let _ = edit.view(640.0, |event| event)
+}
+```
+
+`packages/radish/examples/timeline.ct` edits a two-track timeline.
+
+## Dock panels in tabs and splits
+
+`Dock` lays out `DockPanel`s in tab groups and resizable splits. Drag a tab onto
+another group's center to join it, or onto an edge to split beside it; a
+highlighted drop hint shows the target first, and Escape cancels. From the
+keyboard, Alt+Shift+arrows move the focused tab to a side, Ctrl+Shift+Left
+and Right reorder it, and Ctrl+W closes it. Closed panels stay in `panels()` and can be opened
+again. `encode()` writes a small text layout, and `restore` reads one back,
+reporting unknown, missing and duplicate panels instead of failing.
+
+```carrot
+use radish.{Dock, DockEvent, DockPanel, DockPlace, text}
+
+fn main() {
+    let panels = List<DockPanel>.from([DockPanel.new("files", "Files"), DockPanel.new("editor", "Editor")])
+    let mut dock = Dock.new(panels).unwrap()
+    assert(dock.update(DockEvent.Move("files".to_string(), "editor".to_string(), DockPlace.Left)))
+    let saved = dock.encode()
+    let mut again = Dock.new((*dock.panels()).clone()).unwrap()
+    assert(again.restore(saved.as_str()).unwrap().missing.is_empty())
+    assert_eq(again.encode(), saved)
+    let _ = dock.view(800.0, 600.0, |id| text<DockEvent>(id), |event| event)
+}
+```
+
+`packages/radish/examples/dock_workspace.ct` saves and restores a workspace.
+
+## Review a text diff
+
+`DiffView` shows `DiffBlock`s of unchanged lines and numbered changes,
+side by side, or unified below 480 pixels or on request. Rows are virtual, so
+long files stay fast. F7 and Shift+F7 (or Alt+Down and Alt+Up) move between
+changes and announce their position. With `decide` set, every change offers
+Accept and Reject buttons; your app applies the decisions. Tabs expand with
+`expand_tabs` at `tab_width` columns, and wide characters count as two.
+
+```carrot
+use radish.{DiffBlock, DiffChange, DiffDecision, DiffEvent, DiffView}
+
+fn main() {
+    let change = DiffChange { id: 7, before: List<String>.from(["a".to_string()]), after: List<String>.from(["b".to_string()]) }
+    let mut view = DiffView.new(List<DiffBlock>.from([DiffBlock.Change(change)]), true).unwrap()
+    view.update(DiffEvent.Next)
+    view.update(DiffEvent.Decide(7, Option.Some(DiffDecision.Accept)))
+    assert_eq(view.decision(7), Option.Some(DiffDecision.Accept))
+    let _ = view.view(|event| event)
+}
+```
+
+`packages/radish/examples/diff_review.ct` reviews a small patch.
+
+## Browse a folder of images
+
+`packages/radish/examples/image_browser.ct` is a complete image browser built
+from public pieces: a virtual grid, `Effect.latest` to decode the visible
+thumbnails, `Effect.cancel_task` for rows that scroll away, at most 24 decodes
+in flight, and a cache of 96 thumbnails evicted least recently used. A failed
+decode shows Retry, sorting keeps the selection, and Enter opens a preview that
+Escape closes with focus back on the thumbnail.
+
+```shell
+carrot run packages/radish/examples/image_browser.ct
+carrot run packages/radish/examples/image_browser.ct -- --dir ~/Pictures
+carrot test packages/radish/examples/image_browser.ct
+```
+
+Without `--dir` it generates 500 sample images. Decoding a real folder reads
+only the files it shows.

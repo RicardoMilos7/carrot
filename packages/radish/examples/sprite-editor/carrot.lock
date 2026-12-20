@@ -111,7 +111,7 @@ dependencies = []
 name = "radish"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:15265f5af86d3124e714974778053468b8fc9606d26ffc103efc8a634a7612b4"
+checksum = "sha256:8b423d71e903cada1acd1cc0a541c850d13025989a8b1d2adf7d5eea5ae675fd"
 dependencies = ["audio", "collections", "datetime", "fonts", "gpu", "graphics", "images", "javascript", "json", "markdown", "tempfile", "toml", "unicode", "url", "window"]
 
 [[package]]
@@ -158,7 +158,7 @@ dependencies = ["json"]
 name = "window"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:bcd5ed89ed165a3507318221f1c7774064394d2f6373d91dbfb4a4101222fc68"
+checksum = "sha256:5fb9134e5ff595227aa4be2879562b61dfbfd815542d3d59efb3cac704fc58b8"
 dependencies = ["window_handles"]
 
 [[package]]
