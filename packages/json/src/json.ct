@@ -1793,3 +1793,21 @@ test "parallel batch and NDJSON round-trip matches sequential" {
     let seq_err = from_str<TestPoint>(bad[4].as_str()).unwrap_err()
     assert_eq(format("{}", res.unwrap_err()), format("{}", seq_err))?
 }
+
+priv struct NestedMapLists : Serialize, Deserialize {
+    groups: Map<String, List<Option<i64>>>,
+}
+
+test "derived nested maps and lists keep distinct collectors" {
+    let source = "{\"groups\":{\"x\":[9007199254740993,null,45]}}"
+    let record = from_str<NestedMapLists>(source)?
+    let name = String.from("x")
+    let values = record.groups.get(&name).unwrap()
+    let exact: Option<i64> = Option.Some(9007199254740993)
+    let small: Option<i64> = Option.Some(45)
+    assert(values[0] == exact)?
+    assert(values[1].is_none())?
+    assert(values[2] == small)?
+    let roundtrip = to_string(&record)?
+    assert(roundtrip == source)?
+}

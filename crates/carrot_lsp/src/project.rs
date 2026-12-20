@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
 /// Immutable syntax indexes shared by every package in a server session (`<std>/*.ct` and `<std>/builtins.ct`).
 pub type SharedIndexes = Rc<RefCell<HashMap<String, Rc<FileIndex>>>>;
@@ -45,6 +46,85 @@ impl From<&carrot_query::Location> for Loc {
 /// The text of each file of a package, by path, as an analysis saw them.
 pub type Texts = HashMap<String, Arc<str>>;
 
+const FOREIGN_PROBE_INTERVAL: Duration = Duration::from_millis(250);
+const FOREIGN_PROBE_BATCH: usize = 32;
+
+#[derive(PartialEq, Eq)]
+struct FileStamp {
+    size: u64,
+    modified: Option<SystemTime>,
+    // Atomic replacements with the same size and timestamp aren't the same file.
+    #[cfg(unix)]
+    identity: (u64, u64),
+}
+
+impl FileStamp {
+    fn read(path: &Path) -> Option<FileStamp> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let metadata = path.symlink_metadata().ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        Some(FileStamp {
+            size: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            identity: (metadata.dev(), metadata.ino()),
+        })
+    }
+}
+
+/// A cheap fallback for clients that do not send file watching events, or filter out `target/`.
+/// Only explicit editor requests probe file metadata. Reload still verifies the normal index and digests.
+struct ForeignProbe {
+    checked: Instant,
+    next: usize,
+    inputs: Vec<(PathBuf, Option<FileStamp>)>,
+}
+
+impl ForeignProbe {
+    fn new(root: &Path, foreign: &package::foreign_cache::Metadata) -> ForeignProbe {
+        use package::foreign_cache::{self, LOCK};
+        let target = carrot_tir::target::current().triple();
+        let mut paths = Vec::new();
+        if root.is_dir() {
+            // A previously dependency-free app can add its first foreign declaration from outside the editor.
+            paths.push(root.join("carrot.toml"));
+        }
+        for project in foreign.aliases.keys() {
+            if project != root {
+                paths.push(project.join("carrot.toml"));
+            }
+            paths.push(project.join(LOCK));
+            paths.push(foreign_cache::index_path(project, target));
+        }
+        let inputs = paths
+            .into_iter()
+            .map(|path| {
+                let stamp = FileStamp::read(&path);
+                (path, stamp)
+            })
+            .collect();
+        ForeignProbe { checked: Instant::now(), next: 0, inputs }
+    }
+
+    fn changed(&mut self) -> bool {
+        if self.inputs.is_empty() || self.checked.elapsed() < FOREIGN_PROBE_INTERVAL {
+            return false;
+        }
+        self.checked = Instant::now();
+        for _ in 0..self.inputs.len().min(FOREIGN_PROBE_BATCH) {
+            let (path, stamp) = &self.inputs[self.next];
+            self.next = (self.next + 1) % self.inputs.len();
+            if FileStamp::read(path) != *stamp {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// One package root and its database.
 pub struct Package {
     /// The package directory, or the file itself for a file outside every package.
@@ -61,6 +141,7 @@ pub struct Package {
     pub modules: Vec<ModuleInfo>,
     pub packages: Vec<PackageInfo>,
     pub foreign: package::foreign_cache::Metadata,
+    foreign_probe: ForeignProbe,
     /// The `[lint]` table of the entry package's manifest.
     pub lint: Vec<(String, String, usize)>,
     /// The files of the entry package whose diagnostics were published non-empty last time.
@@ -121,6 +202,7 @@ impl Package {
     ) -> Package {
         let modules = db.modules();
         let packages = db.packages();
+        let foreign_probe = ForeignProbe::new(root, &foreign);
         Package {
             root: root.to_path_buf(),
             name,
@@ -131,6 +213,7 @@ impl Package {
             modules,
             packages,
             foreign,
+            foreign_probe,
             lint,
             published: Vec::new(),
             analyses: 0,
@@ -141,6 +224,10 @@ impl Package {
             all_items_cache: None,
             last_used: 0,
         }
+    }
+
+    pub fn foreign_inputs_changed(&mut self) -> bool {
+        self.foreign_probe.changed()
     }
 
     pub fn has_file(&self, path: &str) -> bool {

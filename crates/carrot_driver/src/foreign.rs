@@ -113,6 +113,7 @@ pub(super) struct Mode {
     pub build: bool,
     pub release: bool,
     pub sync_native: bool,
+    pub immutable: bool,
 }
 
 #[derive(Default)]
@@ -515,6 +516,15 @@ fn prepare_or_edit(
         let key = Key { target: target.to_owned(), kind: dep.kind, alias: dep.alias.clone() };
         let config = &configured[&(dep.kind, dep.alias.as_str())];
         let pinned = lock.get(&key);
+        if mode.immutable && pinned.is_none() {
+            return Err(format!(
+                "{}:{}: source-locked dependency must commit a verified pin for foreign dependency `{}` on `{}`; have the dependency maintainer run `carrot fetch` for that target and commit {LOCK}",
+                path.display(),
+                dep.line,
+                dep.alias,
+                target_name(target),
+            ));
+        }
         if mode.locked && pinned.is_none() {
             return Err(format!(
                 "{}:{}: foreign dependency `{}` is not pinned for `{}`; run `carrot fetch` without --locked",
@@ -787,12 +797,14 @@ pub(super) fn prepare_workspace(
         .collect::<Result<Vec<_>, _>>()?;
     let mut outcome = Outcome::default();
     for (dir, path, manifest) in configs.into_iter().rev() {
+        let immutable = workspace.foreign.immutable.contains(dir);
         let mode = Mode {
             offline: crate::effective_offline(options.offline, dir),
-            locked: options.locked,
+            locked: options.locked || immutable,
             build: may_build,
             release: options.profile.opt_level != crate::profile::OptLevel::None,
             sync_native: false,
+            immutable,
         };
         let first = manifest.foreign.first().map_or(1, |dep| dep.line);
         let prepared = prepare_project(dir, &manifest, target, mode).map_err(|why| {
@@ -900,6 +912,7 @@ pub(super) fn run_fetch(argv: &[String]) -> std::process::ExitCode {
             build: false,
             release: false,
             sync_native: true,
+            immutable: false,
         };
         Ok(Some((dir, target, mode)))
     };
@@ -939,7 +952,8 @@ mod tests {
 
     const LINUX: &str = "x86_64-unknown-linux-gnu";
     const BROWSER: &str = "wasm32-unknown-unknown";
-    const MODE: Mode = Mode { offline: false, locked: false, build: false, release: false, sync_native: false };
+    const MODE: Mode =
+        Mode { offline: false, locked: false, build: false, release: false, sync_native: false, immutable: false };
 
     fn project(deps: &str) -> (crate::TempDir, carrot_query::package::Manifest) {
         let project = crate::TempDir::new().unwrap();

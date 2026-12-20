@@ -22,7 +22,8 @@ permissions:
   contents: read
 concurrency:
   group: foreign-dependencies-${{ github.ref }}
-  cancel-in-progress: true
+  # Keep a running validation alive across frequent branch checkpoints.
+  cancel-in-progress: false
 jobs:
   offline-registries:
     if: github.event.repository.visibility == 'public'

@@ -45,6 +45,16 @@ fn main(): Result<()> {
     let named = fixture.name_point(fixture.Names { labels: List<String>.from(["sakura 🌸".to_string()]) }, shifted)?
     assert_eq(named.label, "sakura 🌸".to_string())
     assert_eq(named.position.x, 42)
+    match fixture.flip(fixture.PyUnionIntOrString.Int(9007199254740993))? {
+        Option.Some(fixture.PyUnionIntOrString.String(text)) => assert_eq(text, "9007199254740993".to_string()),
+        _ => panic("wrong union alternative"),
+    }
+    match fixture.flip(fixture.PyUnionIntOrString.String("🚲".to_string()))? {
+        Option.Some(fixture.PyUnionIntOrString.Int(size)) => assert_eq(size, 1),
+        _ => panic("wrong Unicode union alternative"),
+    }
+    assert_eq(fixture.choose_by_int(8)?, 10)
+    assert_eq(fixture.choose_by_string("abc".to_string())?, "abc!".to_string())
     fixture.nothing()?
     println("typed Python wheel fixture passed")
     Result.Ok(())
@@ -125,7 +135,7 @@ def verify(carrot, root):
 from pathlib import Path
 from carrot_helper import PREFIX
 from dataclasses import dataclass
-from typing import NamedTuple, TypedDict
+from typing import NamedTuple, TypedDict, overload
 
 Path({str(marker)!r}).write_text("runtime only", encoding="utf-8")
 
@@ -150,6 +160,18 @@ def raises() -> int:
 
 async def async_identity(value: int) -> int:
     return value
+
+def flip(value: int | str) -> int | str | None:
+    if isinstance(value, int):
+        return str(value)
+    return len(value)
+
+@overload
+def choose(value: int) -> int: ...
+@overload
+def choose(value: str) -> str: ...
+def choose(value):
+    return value + (2 if isinstance(value, int) else "!")
 
 def nothing() -> None:
     return None

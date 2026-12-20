@@ -1268,7 +1268,7 @@ pub fn completion(server: &mut Server, params: &Json) -> Reply {
         }
     }
     let mut items = out.items;
-    server.completion_docs = out.docs;
+    server.remember_completion_docs(i, &mut items, out.docs);
     items.sort_by(|a, b| a.get("sortText").as_str().cmp(&b.get("sortText").as_str()));
     Ok(Json::obj().with("isIncomplete", false).with("items", Json::Arr(items)))
 }
@@ -3633,15 +3633,16 @@ pub fn formatting(server: &mut Server, params: &Json, ranged: bool) -> Reply {
     Ok(Json::Arr(vec![edit]))
 }
 
-/// `completionItem/resolve`: the documentation of an item of the latest completion (`spec/lsp.md`, LS23). An item the
-/// server does not know, or one that has its documentation, comes back as it is.
+/// `completionItem/resolve`: the documentation of a recent item, identified by its completion batch (LS23).
+/// An expired or unknown item, or one that already has documentation, comes back as it is.
 pub fn resolve_completion(server: &mut Server, params: &Json) -> Reply {
     let mut item = params.clone();
     if item.get("documentation").is_null()
+        && let Some(id) = item.at(&["data", "carrotCompletion"]).as_u32()
         && let Some(label) = item.get("label").as_str()
-        && let Some(docs) = server.completion_docs.get(label)
+        && let Some(docs) = server.resolve_completion_doc(id, label)
     {
-        let docs = Json::obj().with("kind", "markdown").with("value", docs.as_str());
+        let docs = Json::obj().with("kind", "markdown").with("value", docs);
         item.set("documentation", docs);
     }
     Ok(item)

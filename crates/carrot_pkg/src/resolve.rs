@@ -807,7 +807,7 @@ impl Walker<'_> {
 }
 
 /// `sha256:<hex>` of a package's files: every file under `dir` except the top-level `.git` and `target`
-/// directories (build output) and the `carrot.lock` of the package or of any nested package (generated metadata,
+/// directories (build output), nested generated foreign caches, and the `carrot.lock` of this or any nested package (generated metadata,
 /// not source), in byte order of their `/`-separated relative paths, each hashed as its path, a NUL, its length in
 /// decimal, a NUL, and its bytes (PKG7, PKG17).
 pub fn checksum(dir: &Path) -> Result<String, String> {
@@ -846,6 +846,9 @@ fn collect_files(
     include_lockfile: bool,
     files: &mut Vec<(String, PathBuf)>,
 ) -> Result<(), String> {
+    if carrot_query::package::foreign_cache::cache_owner(dir).is_some_and(|owner| owner.join("carrot.toml").is_file()) {
+        return Ok(());
+    }
     let entries = std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", source_path_text(dir)))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("cannot read {}: {e}", source_path_text(dir)))?;

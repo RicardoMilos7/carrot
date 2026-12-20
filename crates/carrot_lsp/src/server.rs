@@ -8,7 +8,7 @@ use crate::text::{self, Encoding, LineIndex};
 use carrot_query::{CancelHandle, package::foreign_cache};
 use carrot_tir::target::{self, Target};
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -216,6 +216,16 @@ pub struct TestResult {
     pub reason: Option<String>,
 }
 
+const MAX_COMPLETION_BATCHES: usize = 8;
+const MAX_COMPLETION_DOC_BYTES: usize = 4 * 1024 * 1024;
+
+struct CompletionDocs {
+    id: u32,
+    root: PathBuf,
+    bytes: usize,
+    entries: HashMap<String, String>,
+}
+
 /// A request the server sent to the client, waiting for its response.
 enum Pending {
     Configuration,
@@ -244,8 +254,9 @@ pub struct Server {
     broken: HashMap<PathBuf, String>,
     /// The official packages' public API, indexed on first use (`spec/lsp.md`, LS12).
     pub official: Option<Rc<crate::official::OfficialIndex>>,
-    /// The documentation of the items the latest completion left for `completionItem/resolve`, by label (LS23).
-    pub completion_docs: HashMap<String, String>,
+    /// Bounded documentation for recent completion responses, identified by opaque batch id and label (LS23).
+    completion_docs: VecDeque<CompletionDocs>,
+    completion_id: u32,
     /// Package directories discovered under workspace folders, loaded lazily on demand.
     pub discovered_roots: BTreeSet<PathBuf>,
     /// Shared immutable `<std>/*.ct` and `<std>/builtins.ct` syntax indexes across all packages in this session.
@@ -345,7 +356,8 @@ impl Server {
             published: HashMap::new(),
             broken: HashMap::new(),
             official: None,
-            completion_docs: HashMap::new(),
+            completion_docs: VecDeque::new(),
+            completion_id: 0,
             discovered_roots: BTreeSet::new(),
             shared_indexes: Rc::new(RefCell::new(HashMap::new())),
             workspace_symbols_cache: HashMap::new(),
@@ -842,6 +854,7 @@ impl Server {
 
     /// Loads (or reloads) the package at `root`. Returns its index.
     fn load_package(&mut self, root: &Path) -> Option<usize> {
+        self.completion_docs.retain(|batch| batch.root != root);
         let texts: HashMap<String, String> = self.docs.iter().map(|(k, d)| (k.clone(), d.text.clone())).collect();
         let features = self.config.feature_request();
         match Package::load(root, &texts, &features, self.shared_indexes.clone()) {
@@ -1392,12 +1405,57 @@ impl Server {
         let uri =
             params.at(&["textDocument", "uri"]).as_str().ok_or_else(|| ReqError::params("missing textDocument.uri"))?;
         let path = self.key_of_uri(uri).ok_or_else(|| ReqError::params(format!("`{uri}` is not a file URI")))?;
-        let i =
-            self.owner(&path).ok_or_else(|| ReqError::failed(format!("`{uri}` is not a file of a Carrot package")))?;
+        let unavailable = || ReqError::failed(format!("`{uri}` is not a file of a Carrot package"));
+        let mut i = self.owner(&path).ok_or_else(unavailable)?;
+        if self.packages[i].foreign_inputs_changed() {
+            let root = self.packages[i].root.clone();
+            self.load_package(&root);
+            i = self.owner(&path).ok_or_else(unavailable)?;
+        }
         if analyze {
             self.analyzed(i)?;
         }
         Ok((i, path))
+    }
+
+    /// Ties lazy completion docs to the actual response; two `add` labels in different projects can name
+    /// completely different upstream packages. Opening/refreshing one package retires only its old batches.
+    pub fn remember_completion_docs(&mut self, i: usize, items: &mut [Json], docs: HashMap<String, String>) {
+        if docs.is_empty() {
+            return;
+        }
+        let bytes = docs.iter().map(|(label, text)| label.len() + text.len()).sum::<usize>();
+        if bytes > MAX_COMPLETION_DOC_BYTES {
+            // Don't retain oversized batches after the response, but still return their documentation.
+            for item in items {
+                if let Some(text) = item.get("label").as_str().and_then(|label| docs.get(label)) {
+                    item.set("documentation", Json::obj().with("kind", "markdown").with("value", text.as_str()));
+                }
+            }
+            return;
+        }
+        let mut total: usize = self.completion_docs.iter().map(|batch| batch.bytes).sum();
+        while self.completion_docs.len() >= MAX_COMPLETION_BATCHES || total + bytes > MAX_COMPLETION_DOC_BYTES {
+            if let Some(old) = self.completion_docs.pop_front() {
+                total -= old.bytes;
+            }
+        }
+        self.completion_id = self.completion_id.wrapping_add(1);
+        for item in items {
+            if item.get("label").as_str().is_some_and(|label| docs.contains_key(label)) {
+                item.set("data", Json::obj().with("carrotCompletion", self.completion_id));
+            }
+        }
+        self.completion_docs.push_back(CompletionDocs {
+            id: self.completion_id,
+            root: self.packages[i].root.clone(),
+            bytes,
+            entries: docs,
+        });
+    }
+
+    pub fn resolve_completion_doc(&self, id: u32, label: &str) -> Option<&str> {
+        self.completion_docs.iter().find(|batch| batch.id == id)?.entries.get(label).map(String::as_str)
     }
 
     /// The byte offset of a request's `position`.

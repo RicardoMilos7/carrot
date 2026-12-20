@@ -98,7 +98,7 @@ fn keep(manifest: &Manifest, relative: &str) -> bool {
 
 /// Every file under `dir`, as `(relative path, path, is a symbolic link)`. Directories are walked, never listed.
 fn walk(dir: &Path, prefix: &str, found: &mut Vec<(String, PathBuf, bool)>) -> Result<(), String> {
-    if prefix == "target/carrot/foreign/v1" {
+    if carrot_query::package::foreign_cache::cache_owner(dir).is_some_and(|owner| owner.join("carrot.toml").is_file()) {
         return Ok(());
     }
     let entries = std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", source_path_text(dir)))?;

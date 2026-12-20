@@ -39,6 +39,13 @@ cache with the application, or prepare and build it in its deployment directory.
 The generated API covers public function declarations in selected `.pyi` stubs
 or inline `py.typed` modules: booleans, signed 64-bit integers, finite floats,
 strings, bytes, lists, string-keyed maps, nullable values, unit and async functions.
+Unions of distinct runtime shapes use generated enums, for example
+`PyUnionIntOrString.Int(7)` for `int | str`. Results are tagged by their exact
+Python type, not coerced or tested in declaration order. Overlapping shapes such
+as `list[int] | list[str]` are not guessed. Supported `@overload` declarations
+get named entry points, for example `choose_by_int` and `choose_by_string`; each
+keeps its own return type and source location. Incompatible return types for the
+same arguments are skipped rather than chosen arbitrarily.
 Simple dataclass, required-field TypedDict and NamedTuple values map to Carrot
 records with typed fields. Constructors are used only during an explicit runtime
 call; only values cross the bridge. Trailing numeric/boolean and simple nullable
@@ -46,7 +53,7 @@ defaults are projected when the declaration supplies a known literal. Unsupporte
 declarations are noted in the generated source, not guessed. For a JSON-compatible public function typed as
 `Any` or absent from the stubs, use the generated `alias.call<Args, ResultType>`
 with explicitly declared Carrot types. Callbacks, class instances, generators,
-overloads, and persistent Python object state do not cross this process bridge.
+and persistent Python object state do not cross this process bridge.
 
 Pure-Python wheels are supported by default on x86-64/ARM64 desktop targets.
 For native Linux/macOS wheels explicitly list compatible `wheel_tags` in

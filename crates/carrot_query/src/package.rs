@@ -1247,6 +1247,24 @@ impl Loader {
         let mut root_modules = root_modules;
         let mut packages = Vec::with_capacity(self.nodes.len());
         let mut foreign = foreign_cache::Metadata::default();
+        // A Git/official tree is checked against the ordinary lock. Its own foreign pins must remain
+        // immutable, including relative Carrot dependencies in a nested/multi-package checkout.
+        let mut immutable = vec![false; self.nodes.len()];
+        let mut pending = Vec::new();
+        if let Some(lock) = &self.lock {
+            for (id, node) in self.nodes.iter().enumerate().skip(1) {
+                if lock.package(&node.manifest.name).is_some_and(|pin| pin.git.is_some() || pin.official) {
+                    pending.push(id);
+                }
+            }
+        }
+        while let Some(id) = pending.pop() {
+            if id == 0 || immutable[id] {
+                continue;
+            }
+            immutable[id] = true;
+            pending.extend(self.nodes[id].edges.iter().map(|(_, child)| *child));
+        }
         for (id, mut node) in self.nodes.into_iter().enumerate() {
             let manifest = &node.manifest;
             // A script is the root of its build: its files are its only modules, and it has no directory.
@@ -1285,6 +1303,9 @@ impl Loader {
                 });
             }
             if !manifest.foreign.is_empty() {
+                if immutable[id] {
+                    foreign.immutable.insert(node.dir.clone());
+                }
                 let declarations =
                     manifest.foreign.iter().map(|dep| (dep.alias.as_str(), dep.line)).collect::<BTreeMap<_, _>>();
                 foreign

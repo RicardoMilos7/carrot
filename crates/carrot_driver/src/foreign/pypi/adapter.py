@@ -34,9 +34,40 @@ def carrot_dynamic_call(name, arguments):
     return asyncio.run(value) if inspect.iscoroutine(value) else value
 
 
+def _union_match(schema, value):
+    """Select by exact runtime shape, never by coercion or declaration order."""
+    kind = schema[0]
+    if kind == "record":
+        name = schema[1]
+        representation, _ = _records[name]
+        if representation == "dict":
+            return type(value) is dict
+        cls = vars(importlib.import_module(_module_name)).get(name)
+        return isinstance(cls, type) and type(value) is cls
+    if kind == "list":
+        return type(value) in (list, tuple)
+    target = {"bool": bool, "int": int, "float": float, "str": str, "bytes": bytes, "map": dict}
+    return type(value) is target.get(kind)
+
+
 def convert(schema, value, outbound):
     kind = schema[0]
     shape_error = _CarrotResultTypeError if outbound else _CarrotArgumentError
+    if kind == "union":
+        alternatives = schema[1]
+        if outbound:
+            choices = [(tag, t) for tag, t in alternatives if _union_match(t, value)]
+            if len(choices) != 1:
+                raise shape_error("Python value has no unique union alternative")
+            tag, t = choices[0]
+            return {tag: convert(t, value, True)}
+        if type(value) is not dict or len(value) != 1:
+            raise shape_error("expected a single tagged Carrot union value")
+        tag, raw = next(iter(value.items()))
+        for candidate, t in alternatives:
+            if candidate == tag:
+                return convert(t, raw, False)
+        raise shape_error("unknown Carrot union alternative")
     if kind == "record":
         name = schema[1]
         representation, fields = _records[name]

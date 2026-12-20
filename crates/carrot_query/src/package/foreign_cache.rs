@@ -30,6 +30,8 @@ pub struct Snapshot {
 pub struct Metadata {
     pub modules: BTreeMap<String, BTreeMap<String, Origin>>,
     pub aliases: BTreeMap<PathBuf, BTreeSet<String>>,
+    /// A source-locked package checkout may cache generated artifacts but may not change its foreign lock.
+    pub immutable: BTreeSet<PathBuf>,
     pub issues: Vec<Issue>,
 }
 
@@ -89,19 +91,17 @@ pub fn index_path(dir: &Path, target: &str) -> PathBuf {
     dir.join(ROOT).join(target).join(INDEX)
 }
 
+/// The package directory that owns this reserved cache directory.
+pub fn cache_owner(path: &Path) -> Option<&Path> {
+    if !path.ends_with(Path::new(ROOT)) {
+        return None;
+    }
+    path.ancestors().nth(Path::new(ROOT).components().count())
+}
+
 /// The owning project of a watched generated file (including the index itself).
 pub fn project_for_artifact(path: &Path) -> Option<&Path> {
-    path.ancestors().skip(1).find_map(|ancestor| {
-        if ancestor.ends_with(Path::new(ROOT)) {
-            let mut project = ancestor;
-            for _ in Path::new(ROOT).components() {
-                project = project.parent()?;
-            }
-            Some(project)
-        } else {
-            None
-        }
-    })
+    path.ancestors().skip(1).find_map(cache_owner)
 }
 
 /// Reads the cache for one resolved manifest and canonical target triple. A missing/stale/corrupt cache keeps the

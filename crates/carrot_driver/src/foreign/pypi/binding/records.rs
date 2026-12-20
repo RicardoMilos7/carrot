@@ -34,6 +34,7 @@ fn class_head(line: &str, dataclass: bool) -> Option<(&str, Kind)> {
         || TokenKind::keyword(name).is_some()
         || matches!(name, "String" | "List" | "Map" | "Option" | "Module" | "Duration" | "Result" | "Self")
         || name.starts_with("Carrot")
+        || name.starts_with("PyUnion")
     {
         return None;
     }

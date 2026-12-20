@@ -310,3 +310,76 @@ fn editor_formatting_and_refactoring_cannot_rewrite_verified_binding_files() {
     assert_eq!(fs::read_to_string(binding).unwrap(), source);
     assert_eq!(client.shutdown(), 0);
 }
+
+#[test]
+fn editor_requests_refresh_without_a_watched_files_notification() {
+    let project = Project::new("crates");
+    let manifest = project.root().join("carrot.toml");
+    let requested = fs::read_to_string(&manifest).unwrap();
+    fs::write(&manifest, "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap();
+    let mut client = Client::with(&[project.root()], Json::obj(), Json::Null);
+    let uri = project.open(&mut client);
+    client.change(&uri, 2, EDIT);
+    let position = client.at(&uri, EDIT, "add(2", 0, 1);
+    assert!(client.call("textDocument/definition", position.clone()).is_null());
+
+    // Terminal installs don't necessarily reach a client's watcher (target is commonly excluded).
+    fs::write(&manifest, requested).unwrap();
+    project.publish(Target::host().triple(), BINDING);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while client.call("textDocument/definition", position.clone()).is_null() {
+        assert!(std::time::Instant::now() < until, "the new binding was never visible");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(doc(&client.call("textDocument/hover", position.clone())).contains("upstream library"));
+
+    fs::write(project.root().join(LOCK), "invalidated outside editor").unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !client.call("textDocument/definition", position.clone()).is_null() {
+        assert!(std::time::Instant::now() < until, "the stale binding was never removed");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(client.shutdown(), 0);
+}
+
+#[test]
+fn lazy_completion_docs_belong_to_the_original_package_response() {
+    let a = Project::new("crates");
+    let b = Project::new("crates");
+    let host = Target::host();
+    let first = a.publish(host.triple(), &BINDING.replace("upstream library", "first registry source"));
+    b.publish(host.triple(), &BINDING.replace("upstream library", "second registry source"));
+    let mut caps = default_caps();
+    caps.set(
+        "textDocument",
+        Json::parse(r#"{"completion":{"completionItem":{"resolveSupport":{"properties":["documentation"]}}}}"#)
+            .unwrap(),
+    );
+    let mut client = Client::with(&[a.root(), b.root()], caps, Json::Null);
+    let first_uri = a.open(&mut client);
+    let second_uri = b.open(&mut client);
+    let item = |client: &mut Client, uri: &str| {
+        client.change(uri, 2, EDIT);
+        let completion = client.call("textDocument/completion", client.at(uri, EDIT, "foreign_math.add", 0, 13));
+        completion.get("items").as_array().iter().find(|i| i.get("label").as_str() == Some("add")).unwrap().clone()
+    };
+    let first_choice = item(&mut client, &first_uri);
+    let second_choice = item(&mut client, &second_uri);
+    let resolve = |client: &mut Client, item: &Json| client.call("completionItem/resolve", item.clone());
+    let resolved = resolve(&mut client, &first_choice);
+    assert!(resolved.at(&["documentation", "value"]).as_str().unwrap_or("").contains("first registry source"));
+    let resolved = resolve(&mut client, &second_choice);
+    assert!(resolved.at(&["documentation", "value"]).as_str().unwrap_or("").contains("second registry source"));
+
+    a.publish(host.triple(), &BINDING.replace("upstream library", "updated registry source"));
+    watched(&mut client, &first);
+    assert!(resolve(&mut client, &first_choice).get("documentation").is_null());
+    assert!(
+        resolve(&mut client, &second_choice)
+            .at(&["documentation", "value"])
+            .as_str()
+            .unwrap_or("")
+            .contains("second registry source")
+    );
+    assert_eq!(client.shutdown(), 0);
+}

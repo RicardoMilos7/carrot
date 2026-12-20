@@ -1,5 +1,6 @@
 //! Deliberately static PEP 561 projections for JSON-safe Python functions.
 mod records;
+mod unions;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
@@ -24,12 +25,14 @@ enum Ty {
     Map(Box<Ty>),
     Option(Box<Ty>),
     Named(String),
+    Union(Vec<Ty>),
 }
 
 impl Ty {
     fn has_only_known_records(&self, known: &BTreeMap<String, records::Record>) -> bool {
         match self {
             Self::Named(name) => known.contains_key(name),
+            Self::Union(items) => items.iter().all(|t| t.has_only_known_records(known)),
             Self::Option(v) | Self::List(v) | Self::Map(v) => v.has_only_known_records(known),
             _ => true,
         }
@@ -47,6 +50,7 @@ impl Ty {
             Self::Map(t) => format!("Map<String, {}>", t.ct()),
             Self::Option(t) => format!("Option<{}>", t.ct()),
             Self::Named(name) => name.clone(),
+            Self::Union(items) => unions::name(items),
         }
     }
 
@@ -62,6 +66,7 @@ impl Ty {
             Self::Map(t) => format!("('map', {})", t.py()),
             Self::Option(t) => format!("('optional', {})", t.py()),
             Self::Named(name) => format!("('record', {})", literal(name)),
+            Self::Union(items) => unions::schema(items),
         }
     }
 }
@@ -100,6 +105,7 @@ struct Parameter {
 #[derive(Clone, Debug)]
 struct Function {
     name: String,
+    python_name: String,
     output: Ty,
     args: Vec<Parameter>,
     docs: Vec<String>,
@@ -118,18 +124,8 @@ fn parse_type(mut src: &str, depth: u8, known: &BTreeSet<String>) -> Result<Ty, 
     }
     src = src.trim().trim_matches(['\'', '"']).trim();
     let union = separate(src, '|')?;
-    if let [a, b] = union.as_slice() {
-        let base = if a.trim() == "None" {
-            b
-        } else if b.trim() == "None" {
-            a
-        } else {
-            return Err("only a value-or-None union has an automatic Carrot representation".into());
-        };
-        return Ok(Ty::Option(Box::new(parse_type(base, depth + 1, known)?)));
-    }
-    if union.len() > 2 {
-        return Err("multi-variant union needs an explicit adapter".into());
+    if union.len() > 1 {
+        return unions::joined(union.iter().map(|item| parse_type(item, depth + 1, known)).collect::<Result<_, _>>()?);
     }
     let short = |name| match name {
         "bool" | "builtins.bool" => Ok(Ty::Bool),
@@ -162,6 +158,9 @@ fn parse_type(mut src: &str, depth: u8, known: &BTreeSet<String>) -> Result<Ty, 
                 return Err("map of None values needs an explicit adapter".into());
             }
             Ok(Ty::Map(Box::new(item)))
+        }
+        ("Union", args) if !args.is_empty() => {
+            unions::joined(args.iter().map(|item| parse_type(item, depth + 1, known)).collect::<Result<_, _>>()?)
         }
         ("Optional", [arg]) => {
             let item = parse_type(arg, depth + 1, known)?;
@@ -298,7 +297,16 @@ fn signature(text: &str, known: &BTreeSet<String>) -> Result<Function, String> {
         }
         args.push(Parameter { name: p.to_owned(), t, positional: false, default });
     }
-    Ok(Function { name: name.to_owned(), output, args, docs: Vec::new(), coroutine, line: 0, column: 0 })
+    Ok(Function {
+        name: name.to_owned(),
+        python_name: name.to_owned(),
+        output,
+        args,
+        docs: Vec::new(),
+        coroutine,
+        line: 0,
+        column: 0,
+    })
 }
 
 // The unpaired ')' closing this declaration is not ledgered as an inner annotation.
@@ -339,69 +347,169 @@ fn docs(lines: &[&str]) -> Vec<String> {
     docs
 }
 
+fn read_signature(
+    lines: &[&str],
+    first: usize,
+    signature: impl Fn(&str) -> Result<Function, String>,
+) -> Result<Function, String> {
+    let mut sig = String::new();
+    let mut result = Err("could not statically read signature".into());
+    let mut end = first;
+    for (j, piece) in lines.iter().enumerate().skip(first).take(96) {
+        if j != first && !piece.starts_with([' ', '\t', '#', ')']) && !piece.trim().is_empty() {
+            break;
+        }
+        let piece = strip_comment(piece);
+        if sig.len() + piece.len() > MAX_SIGNATURE {
+            break;
+        }
+        sig.push_str(piece);
+        sig.push(' ');
+        result = signature(sig.trim_end());
+        end = j;
+        if body_without_colon(sig.split_once('(').map_or("", |(_, p)| p)).is_ok() {
+            break;
+        }
+    }
+    let mut f = result?;
+    f.docs = docs(&lines[end + 1..]);
+    f.line = (first + 1) as u32;
+    f.column = if f.coroutine { 11 } else { 5 };
+    Ok(f)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Decorator {
+    None,
+    Overload,
+    Unsupported,
+}
+
+fn overload_suffix(t: &Ty) -> String {
+    match t {
+        Ty::Bool => "bool".into(),
+        Ty::Int => "int".into(),
+        Ty::Float => "float".into(),
+        Ty::Text => "string".into(),
+        Ty::Bytes => "bytes".into(),
+        Ty::List(t) => format!("list_{}", overload_suffix(t)),
+        Ty::Map(t) => format!("map_{}", overload_suffix(t)),
+        Ty::Option(t) => format!("optional_{}", overload_suffix(t)),
+        Ty::Named(name) => name.to_ascii_lowercase(),
+        Ty::Union(items) => items.iter().map(overload_suffix).collect::<Vec<_>>().join("_or_"),
+        Ty::None => "none".into(),
+    }
+}
+
 fn definitions(text: &str, known: &BTreeSet<String>) -> (BTreeMap<String, Option<Function>>, Vec<String>) {
     let lines = text.lines().collect::<Vec<_>>();
     let mut found = BTreeMap::new();
+    let mut overloads = BTreeMap::<String, Vec<Function>>::new();
+    let mut reserved = BTreeSet::new();
     let mut skipped = Vec::new();
     let mut multiline = None;
-    let mut decl_modifier = false;
+    let mut declaration = Decorator::None;
     for (i, line) in lines.iter().enumerate() {
         let began_in_literal = multiline.is_some();
         update_multiline(line, &mut multiline);
         if began_in_literal || multiline.is_some() {
-            decl_modifier = false;
+            declaration = Decorator::None;
             continue;
         }
         if line.starts_with('@') {
-            decl_modifier = true;
+            declaration = match (declaration, strip_comment(line).trim_end()) {
+                (Decorator::None, "@overload" | "@typing.overload" | "@typing_extensions.overload") => {
+                    Decorator::Overload
+                }
+                _ => Decorator::Unsupported,
+            };
             continue;
         }
         let Some(head) = line.strip_prefix("def ").or_else(|| line.strip_prefix("async def ")) else {
             if !line.starts_with([' ', '\t', '#']) && !line.trim().is_empty() {
-                decl_modifier = false;
+                declaration = Decorator::None;
             }
             continue;
         };
-        let decorated = std::mem::take(&mut decl_modifier);
+        let decorated = std::mem::replace(&mut declaration, Decorator::None);
         let raw_name = head.split_once('(').map(|p| p.0.trim()).unwrap_or("");
-        if !identifier(raw_name) || found.len() >= MAX_CALLABLES {
+        if !identifier(raw_name) || (!reserved.contains(raw_name) && reserved.len() >= MAX_CALLABLES) {
             continue;
         }
-        if decorated || found.contains_key(raw_name) {
+        reserved.insert(raw_name.to_owned());
+        if decorated == Decorator::Overload {
+            let group = overloads.entry(raw_name.to_owned()).or_default();
+            if group.len() >= 32 {
+                continue;
+            }
+            match read_signature(&lines, i, |s| signature(s, known)) {
+                Ok(f) => group.push(f),
+                Err(e) => skipped.push(format!("{raw_name} overload on line {}: {e}", i + 1)),
+            }
+            continue;
+        }
+        // Inline PEP 561 modules pair overload declarations with one real Python implementation.
+        // Its broad annotation does not take precedence over the checked variants.
+        if overloads.contains_key(raw_name) {
+            continue;
+        }
+        if decorated == Decorator::Unsupported || found.contains_key(raw_name) {
             found.insert(raw_name.to_owned(), None);
-            skipped.push(format!("{raw_name}: overloaded or decorated declaration; use call with an explicit schema"));
+            skipped.push(format!("{raw_name}: decorated or redefined declaration; use call with an explicit schema"));
             continue;
         }
-        let mut sig = String::new();
-        let mut result = Err("could not statically read signature".into());
-        let mut end = i;
-        for (j, piece) in lines.iter().enumerate().skip(i).take(96) {
-            if j != i && !piece.starts_with([' ', '\t', '#', ')']) && !piece.trim().is_empty() {
-                break;
-            }
-            let piece = strip_comment(piece);
-            if sig.len() + piece.len() > MAX_SIGNATURE {
-                break;
-            }
-            sig.push_str(piece);
-            sig.push(' ');
-            result = signature(sig.trim_end(), known);
-            end = j;
-            if body_without_colon(sig.split_once('(').map_or("", |(_, p)| p)).is_ok() {
-                break;
-            }
-        }
-        match result {
-            Ok(mut f) => {
-                f.docs = docs(&lines[end + 1..]);
-                f.line = (i + 1) as u32;
-                f.column = if f.coroutine { 11 } else { 5 };
+        match read_signature(&lines, i, |s| signature(s, known)) {
+            Ok(f) => {
                 found.insert(f.name.clone(), Some(f));
             }
             Err(e) => {
                 found.insert(raw_name.to_owned(), None);
                 skipped.push(format!("{raw_name}: {e}"));
             }
+        }
+    }
+
+    for (name, variants) in overloads {
+        found.remove(&name);
+        let mut by_args = BTreeMap::<String, Vec<Function>>::new();
+        for f in variants {
+            // Fixed shapes get named entry points, not compile-time or dynamic overload guessing.
+            let key = f
+                .args
+                .iter()
+                .map(|p| format!("{}:{}:{}", p.name, p.t.ct(), p.positional))
+                .collect::<Vec<_>>()
+                .join(",");
+            by_args.entry(key).or_default().push(f);
+        }
+        for (key, mut group) in by_args {
+            let mut first = group.remove(0);
+            if group.iter().any(|f| {
+                f.output.ct() != first.output.ct()
+                    || f.coroutine != first.coroutine
+                    || f.args.iter().zip(&first.args).any(|(a, b)| a.default != b.default)
+            }) {
+                skipped.push(format!(
+                    "{name}: declarations with the same argument types disagree on return, defaults or async behavior"
+                ));
+                continue;
+            }
+            let suffix = if first.args.is_empty() {
+                "empty".to_owned()
+            } else {
+                first.args.iter().map(|p| overload_suffix(&p.t)).collect::<Vec<_>>().join("_")
+            };
+            let mut alias = format!("{name}_by_{suffix}");
+            if alias.len() > 96 || reserved.contains(&alias) {
+                alias = format!("{}_by_x{}", &name[..name.len().min(64)], &carrot_sha256::hex(key.as_bytes())[..14]);
+            }
+            if !reserved.insert(alias.clone()) || found.len() >= MAX_CALLABLES {
+                skipped.push(format!("{name}: overload alias collides or exceeds the binding limit"));
+                continue;
+            }
+            first.name = alias.clone();
+            first.docs.push(format!("Typed overload of Python `{name}`."));
+            found.insert(alias, Some(first));
         }
     }
     (found, skipped)
@@ -580,6 +688,19 @@ pub(super) fn generate(
             let request = CarrotPythonCall<I> { name: name.to_string(), arguments: input }\n\
             carrot_module.function<CarrotPythonCall<I>, O>(\"carrot_dynamic_call\")?.call_with_timeout(&request, Duration.from_secs(10))\n\
         }\n");
+    let mut generated_unions = BTreeMap::new();
+    for record in records.values() {
+        for (_, t) in &record.fields {
+            unions::collect(t, &mut generated_unions);
+        }
+    }
+    for f in defs.values().filter_map(Option::as_ref) {
+        unions::collect(&f.output, &mut generated_unions);
+        for p in &f.args {
+            unions::collect(&p.t, &mut generated_unions);
+        }
+    }
+    unions::emit(&mut ct, generated_unions);
     let mut py = include_str!("adapter.py").to_owned();
     let _ = writeln!(py, "\n_module_name = {}", literal(module));
     py.push_str("_records = {\n");
@@ -653,7 +774,7 @@ pub(super) fn generate(
                 )
             })
             .collect::<Vec<_>>();
-        let _ = writeln!(py, "    output = get_callable({})({})", literal(&f.name), args.join(", "));
+        let _ = writeln!(py, "    output = get_callable({})({})", literal(&f.python_name), args.join(", "));
         if f.coroutine {
             py.push_str("    output = asyncio.run(output)\n");
         }
@@ -679,7 +800,7 @@ mod tests {
         assert!(!f.args[1].positional);
     }
     #[test]
-    fn definitions_ignore_overloads_and_capture_documentation() {
+    fn definitions_bind_explicit_overloads_and_capture_documentation() {
         let (f, skips) = definitions(
             "def main(\n    name: str,  # documented\n) -> None:\n    \"\"\"Does a thing.\n    More help.\n    \"\"\"\n    def nested() -> str: ...\n@overload\ndef other(x: str) -> str: ...\ndef other(x: int) -> int: ...\ndef bad(x: Any) -> Any: ...",
             &BTreeSet::new(),
@@ -687,9 +808,37 @@ mod tests {
         assert_eq!(f["main"].as_ref().unwrap().docs, ["Does a thing.", "More help."]);
         assert!(!f.contains_key("nested"));
         assert_eq!((f["main"].as_ref().unwrap().line, f["main"].as_ref().unwrap().column), (1, 5));
-        assert!(f["other"].is_none());
-        assert_eq!(skips.len(), 3);
+        assert_eq!(f["other_by_string"].as_ref().unwrap().python_name, "other");
+        assert!(!f.contains_key("other"));
+        assert_eq!(skips.len(), 1);
     }
+    #[test]
+    fn union_selects_exact_distinct_wire_shapes_and_flattens_nulls() {
+        let known = BTreeSet::new();
+        let union = parse_type("str | int | None", 0, &known).unwrap();
+        assert_eq!(union.ct(), "Option<PyUnionIntOrString>");
+        assert_eq!(union.py(), "('optional', ('union', ((\"Int\", ('int',)), (\"String\", ('str',)))))");
+        assert_eq!(
+            parse_type("typing.Union[typing.Optional[typing.Union[int, str]], bool]", 0, &known).unwrap().ct(),
+            "Option<PyUnionBoolOrIntOrString>"
+        );
+        assert!(parse_type("list[int] | list[str]", 0, &known).is_err());
+        assert!(parse_type("str | object", 0, &known).is_err());
+        assert!(parse_type("str | bytes | int | bool | float | list[int] | dict[str,int]", 0, &known).is_err());
+    }
+
+    #[test]
+    fn overloads_never_pick_a_return_type_for_an_indistinguishable_declaration() {
+        let (f, notes) = definitions(
+            "@overload\ndef format(v: int) -> str: ...\n@overload\ndef format(v: int) -> bytes: ...\n@overload\ndef format(v: str) -> str: ...\ndef format(v: int|str): pass\n",
+            &BTreeSet::new(),
+        );
+        assert!(!f.contains_key("format_by_int"));
+        assert!(!f.contains_key("format"));
+        assert_eq!(f["format_by_string"].as_ref().unwrap().line, 6);
+        assert!(notes.iter().any(|note| note.contains("same argument types")));
+    }
+
     #[test]
     fn inline_sources_require_pep561_and_stubs_win() {
         let mut files = BTreeMap::from([("alpha/__init__.py".to_owned(), b"def foo() -> int: ...".to_vec())]);
