@@ -59,10 +59,15 @@ radish check --project my_app
 ```
 
 An annotated entry points at the source file with the model factory.
-A conventional Carrot package that defines its own `main` can set
-`entry = "."` instead. It owns startup itself, so the manifest's window
-defaults do not rewrite that program. See the [desktop guide](../desktop/#start-an-app)
-for a complete annotated counter.
+Radish builds this as a standalone Carrot file: official packages and
+leading `//! [dependencies]` script path imports work, but the
+surrounding `carrot.toml` dependency graph is not loaded for that entry.
+For a conventional multi-file Carrot package with its own `main`, set
+`entry = "."` to build the package normally. Manual entry points own
+startup, so manifest window defaults do not rewrite them. A manual browser
+entry also needs the [Radish host lifecycle exports](../browser/#use-a-custom-host)
+if you want to use Radish's browser preview or bundle.
+See the [desktop guide](../desktop/#start-an-app) for a complete annotated counter.
 
 Select an explicit project directory or `radish.toml` with `--project`.
 For `init`, select an existing directory instead of a manifest path.
@@ -191,9 +196,11 @@ browser after a successful build. A failed rebuild prints diagnostics
 and keeps the last successful app available. Reload starts a new model;
 it does not patch the old process or preserve in-memory state.
 
-Use the URL that `radish serve` prints. The development server binds to
-loopback and is not for deployment. Pick a different `--port` if one is
-already in use. For desktop dev, use a target the current machine can run.
+Open the exact loopback URL that `radish serve` prints. The development
+server only exposes staged app files and is not for deployment. Pick a
+different `--port` if one is already in use. Stop with Ctrl+C; restart
+the CLI to switch targets or ports. For desktop dev, use a target the
+current machine can run.
 
 ## Bundle a release
 
@@ -209,6 +216,8 @@ for static hosting. Publish the contents from an HTTPS origin (loopback
 is also valid for local tests). Keep the loader, Wasm, launch page, and
 host modules together. Set the server to serve `.wasm` as
 `application/wasm`; a `file:` URL is not a suitable test host.
+The browser preview and bundle accept up to 64 MiB per file and 512 MiB
+of input data. Only declare public assets; these files ship in the ZIP.
 
 Desktop bundle output depends on the target: Windows uses ZIP, while
 Linux and macOS use compressed tar (including the macOS `.app` layout).
