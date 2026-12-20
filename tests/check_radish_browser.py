@@ -138,6 +138,9 @@ def main():
             check_host(engine, browser, root, env)
         if carrot is not None:
             check_native_refusal(carrot, root, env)
+            native = run([carrot, "check", "--offline", FIXTURES / "main.ct"], cwd=root, env=env)
+            require(native.returncode == 0, f"annotated desktop entry did not type-check\n{describe(native)}")
+            print("Annotated desktop entry type-check passed", flush=True)
             for mode in args.profile or ("debug", "release"):
                 run_profile(carrot, engine, browser, mode, root, env, args.require_webgpu)
         if args.site_dir:

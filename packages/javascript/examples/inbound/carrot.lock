@@ -6,7 +6,7 @@ version = 1
 name = "javascript"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:5f5c73502dca35ee8c83ad1f5f3e4d805bf9a9369604f2998914e2c43d77765f"
+checksum = "sha256:1701c6d75e405b1553a383e119df98ceb77ac39346b37c72c9f911e8f2486c9f"
 dependencies = ["json", "subprocess", "tempfile"]
 
 [[package]]

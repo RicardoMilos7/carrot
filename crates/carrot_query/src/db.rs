@@ -838,7 +838,39 @@ impl Db {
                 package.library = Library::No;
             }
         }
-        let packages = sema_packages(&self.layout, |file| &parsed[file.0 as usize].ast);
+        let entry_file = self.layout.packages[self.layout.entry_package]
+            .modules
+            .get(self.layout.entry_module)
+            .map(|module| module.file);
+        let mut entry_diags = Diagnostics::default();
+        let generated_entry = entry_file.and_then(|file| {
+            let input = &parsed[file.0 as usize];
+            if input.text.contains("radish_app") && input.diags.is_empty() {
+                crate::radish_app::expand(&input.ast, carrot_tir::target::current(), &mut entry_diags)
+            } else {
+                None
+            }
+        });
+        if entry_diags.has_errors() {
+            diags.absorb(entry_diags);
+            self.check_cache.set_enabled(cache_wanted);
+            return Ok(Analysis {
+                program: None,
+                diagnostics: diags,
+                partial: None,
+                revision: self.revision,
+                files: self.paths(),
+            });
+        }
+        let packages = sema_packages(&self.layout, |file| {
+            if Some(file) == entry_file
+                && let Some(entry) = &generated_entry
+            {
+                entry
+            } else {
+                &parsed[file.0 as usize].ast
+            }
+        });
         self.check_cache.set_cancel(Some(self.cancel.0.clone()));
         // A debug build records error trace frames; `--release` records none (`spec/errors.md`, ERR7).
         let on_libraries = self.on_libraries();

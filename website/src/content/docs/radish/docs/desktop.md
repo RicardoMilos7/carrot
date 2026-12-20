@@ -16,6 +16,38 @@ system, with no runtime to install.
 > doesn't establish that system clipboard, IME, native menus, or a screen reader
 > works on your desktop. Verify those on the platforms and scales you ship.
 
+## Start an app
+
+For a single-window app with default settings, annotate a zero-argument
+factory that returns your initial model. The same factory can serve as the
+entry point for a [browser build](../browser/) if the app uses portable
+services.
+
+```carrot no-run
+use radish.{App, Element, button}
+
+struct Counter { count: i32 }
+
+Counter : App<i32> {
+    fn view(&self): Element<i32> {
+        button("Count: {self.count}").on_press(1)
+    }
+
+    fn update(&mut self, step: i32) {
+        self.count += step
+    }
+}
+
+#[radish_app(Counter, i32)]
+fn init(): Counter {
+    Counter { count: 0 }
+}
+```
+
+On desktop, the generated `main` opens the window and runs the app.
+If you need to configure the runner yourself, write a manual entry
+point with `run` or `run_with` instead.
+
 ## Choose a backend
 
 The window-opening snippet below is compiled but not executed by the offline

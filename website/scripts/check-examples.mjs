@@ -6,7 +6,7 @@
 //   2. snippets/*.ct: each program must compile and run without error.
 //   3. Native desktop examples are compiled without opening a window.
 //   4. The ```carrot code blocks in src/content/docs: each block must compile. A block without
-//      `fn main` gets an empty one appended, so a block of declarations is checked too. A block with
+//      `fn main` or `#[radish_app]` gets an empty main appended, so a block of declarations is checked too. A block with
 //      `test` items is run with `carrot test`; Radish blocks execute with `run` (or `check` for
 //      explicit `no-run` native-window snippets). Other guides are checked without execution.
 //      A block whose info string says `fragment` (```carrot fragment) is not checked.

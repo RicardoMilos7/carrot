@@ -69,7 +69,7 @@ dependencies = ["compress"]
 name = "javascript"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:5f5c73502dca35ee8c83ad1f5f3e4d805bf9a9369604f2998914e2c43d77765f"
+checksum = "sha256:1701c6d75e405b1553a383e119df98ceb77ac39346b37c72c9f911e8f2486c9f"
 dependencies = ["json", "subprocess", "tempfile"]
 
 [[package]]
@@ -111,7 +111,7 @@ dependencies = []
 name = "radish"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:ce693316dff8bd2bc31e1153d15e5c775c86e276cc8f835230ac6061a7757f13"
+checksum = "sha256:4f9b6cccc86eb90e92a4b17495cc526ce3950c876c7a4200ebfcff1685ebd39a"
 dependencies = ["audio", "collections", "datetime", "fonts", "gpu", "graphics", "images", "javascript", "json", "markdown", "tempfile", "toml", "unicode", "url", "window"]
 
 [[package]]

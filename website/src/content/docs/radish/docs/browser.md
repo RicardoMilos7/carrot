@@ -10,8 +10,20 @@ app explicitly instead of opening a desktop window. [Try the running examples](.
 ## Build and serve an app
 
 Start from the [browser counter source](https://github.com/RicardoMilos7/carrot/blob/main/packages/radish/browser-examples/counter.ct).
-Its exported `radish_web_start` gives the runner an initial model and the size
-of the viewport. The counter, update, and view all run in compiled Carrot.
+Its entry point is the initial-model factory:
+
+```text
+#[radish_app(Counter, Msg)]
+fn init(): Counter {
+    Counter { count: 0 }
+}
+```
+
+The annotation generates `main` and the browser start, resize, frame, input,
+and stop exports. The generated start export passes the viewport and renderer
+settings from the host to Radish. The counter, update, and view all run in
+compiled Carrot. The same factory works for a desktop build when the app
+doesn't rely on browser-only services.
 
 From a checkout with a current compiler and a WebAssembly linker on `PATH`
 (or set `CARROT_WASM_LD` to an installed `wasm-ld`):
@@ -45,6 +57,12 @@ Serve the directory over HTTPS, or from loopback for local development. Use a
 server that serves `.wasm` as `application/wasm`; don't open the HTML as a
 `file:` URL. Use relative URLs when deploying under a GitHub Pages project or
 version path.
+
+## Use a custom host
+
+Use explicit `main` and `js fn radish_web_*` entry points instead of the
+annotation when you need to control the browser lifecycle yourself. Do not
+combine generated and manual entry points in the same executable.
 
 ## Choose a renderer
 

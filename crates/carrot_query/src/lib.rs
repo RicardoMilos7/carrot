@@ -22,6 +22,7 @@ mod memory;
 pub mod navigate;
 pub mod package;
 pub mod platform;
+mod radish_app;
 mod reparse;
 pub mod semver;
 mod stats;
