@@ -104,6 +104,14 @@ priv fn intrinsic(kind: Kind, width: f64, height: f64): (f64, f64) {
     }
 }
 
+priv fn uses_ratio<M>(item: &Element<M>): bool {
+    item.layout_ratio > 0.0 && item.preferred_height < 0.0
+}
+
+priv fn ratio_height<M>(item: &Element<M>, width: f64): f64 {
+    clamp(width / item.layout_ratio, item.limits.min_height, item.limits.max_height)
+}
+
 priv fn natural<M>(
     nodes: &List<Node<M>>,
     index: usize,
@@ -161,10 +169,15 @@ priv fn natural<M>(
         h = item.preferred_height
     }
     let limits = item.limits
+    let resolved_width = clamp(w, limits.min_width, limits.max_width)
+    let ratio = uses_ratio(item)
+    if ratio {
+        h = ratio_height(item, resolved_width)
+    }
     (
-        clamp(w, limits.min_width, limits.max_width),
+        resolved_width,
         clamp(h, limits.min_height, limits.max_height),
-        responsive && item.preferred_height < 0.0,
+        (responsive || ratio) && item.preferred_height < 0.0,
     )
 }
 
@@ -264,7 +277,9 @@ priv fn grid_tracks<M>(nodes: &List<Node<M>>, index: usize, width: f64): (List<f
             }
             let row = seq / n
             responsive = responsive || c.width_sensitive
-            rows[row] = rows[row].max(c.natural_height)
+            if width < 0.0 || !uses_ratio(&c.element) {
+                rows[row] = rows[row].max(c.natural_height)
+            }
             let auto = match item.tracks[column] {
                 Track.Auto => true,
                 Track.Fraction(_) => width < 0.0,
@@ -424,6 +439,9 @@ priv fn height_for_width<M>(nodes: &List<Node<M>>, index: usize, width: f64): f6
         return node.natural_height
     }
     let item = &node.element
+    if uses_ratio(item) {
+        return ratio_height(item, width)
+    }
     let kind = item.kind
     let pad = 2.0 * item.inset
     let room = (width - pad).max(0.0)
@@ -539,7 +557,11 @@ priv fn flex_line<M>(
         } else {
             tree.nodes[idx].natural_width
         }
-        let desired = if align == Align.Stretch { cross } else { basis.min(cross) }
+        let desired = if align == Align.Stretch && !(horizontal && uses_ratio(&tree.nodes[idx].element)) {
+            cross
+        } else {
+            basis.min(cross)
+        }
         let size = clamp(desired, low, high)
         let shift = cross_offset(align, cross - size)
         let rect = if horizontal {
@@ -601,7 +623,11 @@ priv fn arrange_grid<M>(tree: &mut Tree<M>, parent: usize, area: Rect, clip: Rec
             let row = seq / cols.len()
             let limits = tree.nodes[child].element.limits
             let w = clamp(cols[col], limits.min_width, limits.max_width)
-            let h = clamp(rows[row], limits.min_height, limits.max_height)
+            let h = if uses_ratio(&tree.nodes[child].element) {
+                ratio_height(&tree.nodes[child].element, w)
+            } else {
+                clamp(rows[row], limits.min_height, limits.max_height)
+            }
             let cell = Rect.new(left, top, w, h)
             // Fixed tracks stay fixed even if a cell's explicit minimum is wider.
             // Its clipped paint and hit area must not cover an adjacent column.
@@ -729,12 +755,17 @@ priv fn place<M>(tree: &mut Tree<M>, index: usize, requested: Rect, ancestor: Re
             tree.nodes[index].scroll_y = sy
             tree.nodes[index].content_width = w
             tree.nodes[index].content_height = h
-            let bounds = Rect.new(area.x - sx, area.y - sy, w, h)
+            let body_height = if uses_ratio(&tree.nodes[child].element) {
+                height_for_width(&tree.nodes, child, w)
+            } else {
+                h
+            }
+            let bounds = Rect.new(area.x - sx, area.y - sy, w, body_height)
             place(tree, child, bounds, child_clip)
         } else if !flow && !grid {
             let limits = tree.nodes[child].element.limits
             let cw = child_width(&tree.nodes[child], area.width, align)
-            let h = if align == Align.Stretch {
+            let h = if align == Align.Stretch && !uses_ratio(&tree.nodes[child].element) {
                 area.height
             } else {
                 area.height.min(height_for_width(&tree.nodes, child, cw))
