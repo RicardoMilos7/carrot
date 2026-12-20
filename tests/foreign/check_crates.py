@@ -145,6 +145,16 @@ def smoke(carrot, root, toolchain):
     run(carrot, untrusted, "build", ".", "--offline", ok=False, diagnostic="not trusted by the entry package", env=env)
     assert not marker.exists()
 
+    # A cached directory source cannot replace an archived build script,
+    # even when the original verified .crate bytes still exist.
+    script = next(source.glob("target/carrot/foreign/v1/*/*/*/*/vendor/example-math-1.0.0/build.rs"))
+    saved = script.read_bytes()
+    script.write_bytes(saved.replace(b"compile", b"MUTATED"))
+    run(carrot, source, "build", ".", "--offline", "--locked", "-o", str(target), env=env, ok=False,
+        diagnostic="does not match the verified archive")
+    assert not marker.exists()
+    script.write_bytes(saved)
+
     # Corrupted downloads are not admitted to a fresh cache; a source lock
     # never silently allows archive substitution.
     archive.write_bytes(b"not the indexed archive")

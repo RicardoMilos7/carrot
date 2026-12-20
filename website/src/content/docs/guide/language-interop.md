@@ -134,13 +134,21 @@ with a compatible Swift toolchain. These two examples call **into Carrot**
 through generated clients: they do not add a NuGet or SwiftPM registry to the
 Carrot package manager.
 
+[The FastAPI example](https://github.com/RicardoMilos7/carrot/blob/main/examples/foreign-social/check_fastapi.py)
+starts a real Uvicorn loopback server from the verified wheel graph and
+calls the same generated Carrot policy. Installation does not change the
+user's Python environment. FastAPI's ASGI app and route callbacks stay in
+Python; this is separate from direct calls into typed wheel functions from
+Carrot.
+
 On one Linux x86-64 test machine:
 
 | Host | First Carrot runner build | Same-directory Carrot runner rebuild | Host build |
 | --- | ---: | ---: | ---: |
 | ASP.NET Core (.NET 8.0.419) | 12.10 s | 0.03 s | 3.24 s first build; 2.98 s repeat |
 | Hummingbird 2.17.0 (Swift 6.4.4) | 12.33 s | 0.03 s | 6.92 s with dependencies already compiled |
-| Express 5.1.0 (Node 24.24) | 4.21 s | not measured | none for the JavaScript host |
+| Express 5.1.0 (Node 24.24 / Bun 1.3.8) | 4.21 s | not measured | none for the JavaScript host |
+| FastAPI 0.115.12 / Uvicorn 0.34.3 (CPython 3.12.16) | 7.73 s | not measured | none for the Python host |
 
 These are observed debug wall times, not throughput comparisons. The Swift
 first successful host build reused compiled framework dependencies, so it
@@ -148,7 +156,10 @@ is not a cold-build measurement. Initial SwiftPM dependency resolution took
 48.31 s including network fetches; it is not included in the host build
 time. Express package resolution and 82 verified archives took 22.35 s on
 the first online run, and 0.58 s for offline replay. These are separate
-from Carrot compilation; the scripts report each phase independently.
+from Carrot compilation. In a separate run, the FastAPI graph took 138.50 s
+to resolve and stage with intermittent network access and one wheel already
+cached; Uvicorn took 39.20 s from a fresh alias. The scripts report each
+phase independently.
 
 ## Know which side owns the boundary
 

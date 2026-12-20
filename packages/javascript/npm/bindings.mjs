@@ -28,7 +28,7 @@ function tokens(text) {
     if (value.startsWith("/*")) {
       if (value.startsWith("/**")) {
         docs = value.slice(3, -2).split("\n").map(x => x.trim().replace(/^\*\s?/, ""))
-          .filter(x => x && !x.startsWith("@")).join("\n").slice(0, 2048);
+          .filter(Boolean).join("\n").slice(0, 2048);
       }
       continue;
     }
@@ -141,7 +141,7 @@ function statementEnd(xs, at) {
 
 export function declarations(text, {path = "index.d.ts"} = {}) {
   const xs = tokens(text), notes = [], functions = [], records = new Map(), aliases = new Map(), reexports = [];
-  const exportedAssignments = new Map();
+  const exportedAssignments = new Map(), merged = new Set();
   const note = (line, name, reason) => notes.push(`${path}:${line}: ${name}: ${reason}`);
   let exportEqual;
   function collect(items, prefix = [], nested = false) {
@@ -192,8 +192,9 @@ export function declarations(text, {path = "index.d.ts"} = {}) {
         if ((kind === "namespace" || kind === "module") && ident.test(name)) collect(inner, local, true);
         else if (kind === "interface" && start === i + 2 && prefix.length === 0 && declarationName(name)) {
           const fields = structFields(inner);
-          if (fields && !records.has(name)) records.set(name, {name, fields, ...origin});
+          if (fields && !records.has(name) && !merged.has(name)) records.set(name, {name, fields, public: exported, ...origin});
           else {
+            merged.add(name);
             records.delete(name);
             if (exported) note(first.line, name, "merged, inherited, or non-structural interface skipped");
           }
@@ -203,18 +204,26 @@ export function declarations(text, {path = "index.d.ts"} = {}) {
       }
       if (kind === "function" || kind === "const" || kind === "let" || kind === "var" || kind === "type") {
         const end = statementEnd(items, i + 2);
-        let args = [], type = null, reason = "unrepresentable signature";
+        let args = [], type = null, reason = "unrepresentable signature", constant = kind !== "function";
         if (kind === "function" && items[i + 2]?.value === "(") {
           const [argsRaw, next] = block(items, i + 2);
           args = parameters(argsRaw);
           if (items[next]?.value === ":") type = rawType(items.slice(next + 1, end));
         } else if (kind === "const" && items[i + 2]?.value === ":") {
-          type = rawType(items.slice(i + 3, end));
+          if (items[i + 3]?.value === "(") {
+            const [argsRaw,next] = block(items,i + 3);
+            if (items[next]?.value === "=>") {
+              args = parameters(argsRaw);
+              type = rawType(items.slice(next + 1,end));
+              constant = false;
+            }
+          } else type = rawType(items.slice(i + 3, end));
         } else if (kind === "type" && items[i + 2]?.value === "=" && prefix.length === 0 && declarationName(name)) {
           const body = items.slice(i + 3, end);
           if (body[0]?.value === "{" && body.at(-1)?.value === "}") {
             const fields = structFields(body.slice(1, -1));
-            if (fields) records.set(name, {name, fields, ...origin});
+            if (fields && !merged.has(name) && !records.has(name)) records.set(name, {name, fields, public: exported, ...origin});
+            else { merged.add(name); records.delete(name); }
           } else {
             const v = rawType(body);
             if (v) aliases.set(name, v);
@@ -222,7 +231,7 @@ export function declarations(text, {path = "index.d.ts"} = {}) {
           if (exported && !records.has(name) && !aliases.has(name)) note(first.line, name, "unsupported type alias");
         } else if (kind === "function") reason = "generic or overloaded declaration skipped";
         if (kind !== "type") {
-          functions.push({local, name, exported, defaultExport, args, type, reason, constant: kind !== "function", ...origin});
+          functions.push({local, name, exported, defaultExport, args, type, reason, constant, ...origin});
         }
         i = end + (items[end]?.value === ";" ? 1 : 0);
         continue;
@@ -290,7 +299,8 @@ export function declarations(text, {path = "index.d.ts"} = {}) {
   };
   items.forEach(item => { item.args.forEach(a => collectRecords(a.type)); collectRecords(item.result); });
   // Expose eligible record declarations even if not yet named in a bound function.
-  for (const name of records.keys()) {
+  for (const [name, record] of records) {
+    if (!record.public && !exportedAssignments.has(name)) continue;
     const t = mapped({kind: "named", name});
     if (t) collectRecords(t);
   }

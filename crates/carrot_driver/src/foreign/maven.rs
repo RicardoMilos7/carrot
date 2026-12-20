@@ -34,6 +34,7 @@ struct Coordinate {
 
 type Identity = (String, String, String);
 type Exclusion = (String, String);
+type ModuleEdges = (Vec<Edge>, Option<String>);
 
 fn component(s: &str) -> bool {
     !s.is_empty()
@@ -437,10 +438,11 @@ impl Resolve<'_, '_> {
             lineage.push(parent.package("pom"));
         }
         for (key, value) in [("groupId", &coord.group), ("artifactId", &coord.name), ("version", &coord.version)] {
-            if let Some(declared) = root.get(key) {
-                if !declared.contains("${") && declared != value {
-                    return Err(format!("Maven POM {key} {declared:?} does not match expected {value:?}"));
-                }
+            if let Some(declared) = root.get(key)
+                && !declared.contains("${")
+                && declared != value
+            {
+                return Err(format!("Maven POM {key} {declared:?} does not match expected {value:?}"));
             }
             model.properties.insert(format!("project.{key}"), value.clone());
             model.properties.insert(format!("pom.{key}"), value.clone());
@@ -519,11 +521,7 @@ impl Resolve<'_, '_> {
         Ok(model)
     }
 
-    fn module_edges(
-        &mut self,
-        coord: &Coordinate,
-        variant: Option<&str>,
-    ) -> Result<Option<(Vec<Edge>, Option<String>)>, String> {
+    fn module_edges(&mut self, coord: &Coordinate, variant: Option<&str>) -> Result<Option<ModuleEdges>, String> {
         let location = self.repository.source(&coord.file("module"));
         let known = self.cx.previous.iter().any(|row| row.source == location);
         // When offline without a lock, an absent optional file can only be inspected in a local repository.
@@ -557,10 +555,10 @@ impl Resolve<'_, '_> {
                 let platform = attrs.get("org.jetbrains.kotlin.platform.type").as_str();
                 let usage = attrs.get("org.gradle.usage").as_str();
                 let library = attrs.get("org.gradle.category").as_str();
-                if let Some(name) = variant {
-                    if entry.get("name").as_str() != Some(name) {
-                        return false;
-                    }
+                if let Some(name) = variant
+                    && entry.get("name").as_str() != Some(name)
+                {
+                    return false;
                 }
                 matches!(platform, None | Some("jvm"))
                     && usage == Some("java-runtime")
@@ -719,6 +717,9 @@ fn pom_edge(node: &xml::Node, model: &Model, managed: bool) -> Result<Edge, Stri
 }
 
 pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, String> {
+    if cx.target.contains("-android") {
+        return Err("Maven JVM adapters are not supported on Android".into());
+    }
     let allowed = ["repository", "classifier", "variant", "exclusions", "classes", "jdk", "checksums"];
     if let Some(key) = dep.options.keys().find(|name| !allowed.contains(&name.as_str())) {
         return Err(format!("unknown Maven dependency option {key:?}"));

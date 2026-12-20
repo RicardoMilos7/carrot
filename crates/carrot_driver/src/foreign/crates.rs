@@ -129,6 +129,21 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => return Err(format!("opening {}: {e}", vendor_dest.display())),
     };
+    let roots = artifacts
+        .iter()
+        .map(|artifact| {
+            let name = artifact.package.rsplit_once('@').expect("resolved crate identity").0;
+            format!("{name}-{}", artifact.version)
+        })
+        .collect::<BTreeSet<_>>();
+    if cx.build && has_vendor {
+        for entry in fs::read_dir(&vendor_dest).map_err(|e| format!("reading {}: {e}", vendor_dest.display()))? {
+            let entry = entry.map_err(|e| format!("reading {}: {e}", vendor_dest.display()))?;
+            if !entry.file_name().to_str().is_some_and(|name| roots.contains(name)) {
+                return Err(format!("unverified Rust crate directory {}", entry.path().display()));
+            }
+        }
+    }
     let build_vendor = cx.build && !has_vendor;
     let stage = build_vendor.then(|| registry::Stage::new(&work)).transpose()?;
     let mut inputs = Vec::new();
@@ -142,11 +157,15 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
         if download_total > 256 * 1024 * 1024 {
             return Err("Rust registry graph exceeds 256 MiB of compressed archives".into());
         }
-        if let Some(stage) = &stage {
+        if cx.build {
             let name = artifact.package.rsplit_once('@').expect("resolved crate identity").0;
             let root = format!("{name}-{}", artifact.version);
             let remaining = 512 * 1024 * 1024 - expand_total;
-            expand_total += archive::expand(&bytes, &root, &artifact.sha256, &stage.path.join(&root), remaining)?;
+            expand_total += if let Some(stage) = &stage {
+                archive::expand(&bytes, &root, &artifact.sha256, &stage.path.join(&root), remaining)?
+            } else {
+                archive::verify_expansion(&bytes, &root, &artifact.sha256, &vendor_dest.join(&root), remaining)?
+            };
         }
         inputs.push(archive_path);
     }

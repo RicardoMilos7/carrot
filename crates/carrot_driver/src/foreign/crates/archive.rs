@@ -223,19 +223,76 @@ fn entries<'a>(data: &'a [u8], root: &str) -> Result<BTreeMap<String, &'a [u8]>,
     Err(".crate has too many archive entries".into())
 }
 
+fn checksum_manifest(entries: &BTreeMap<String, &[u8]>, digest: &str) -> String {
+    use carrot_lsp::json::Json;
+    let files = entries.iter().map(|(name, body)| (name.clone(), Json::Str(carrot_sha256::hex(body)))).collect();
+    Json::obj().with("files", Json::Obj(files)).with("package", digest).to_text()
+}
+
 pub(super) fn expand(data: &[u8], root: &str, digest: &str, output: &Path, limit: usize) -> Result<usize, String> {
     let tar = gzip(data, limit)?;
     let entries = entries(&tar, root)?;
-    let mut checksums = Vec::with_capacity(entries.len());
+    let metadata = checksum_manifest(&entries, digest);
     for (name, body) in entries {
         let path = output.join(&name);
         fs::create_dir_all(path.parent().expect("crate stage parent")).map_err(|e| e.to_string())?;
         fs::write(&path, body).map_err(|e| format!("cannot write crate file {}: {e}", path.display()))?;
-        checksums.push((name, carrot_lsp::json::Json::Str(carrot_sha256::hex(body))));
     }
-    let metadata =
-        carrot_lsp::json::Json::obj().with("files", carrot_lsp::json::Json::Obj(checksums)).with("package", digest);
-    fs::write(output.join(".cargo-checksum.json"), metadata.to_text()).map_err(|e| e.to_string())?;
+    fs::write(output.join(".cargo-checksum.json"), metadata).map_err(|e| e.to_string())?;
+    Ok(tar.len())
+}
+
+/// Cargo must receive the checked archive's files, not just a cache
+/// directory claiming to have the archive's package checksum.
+pub(super) fn verify_expansion(
+    data: &[u8],
+    root: &str,
+    digest: &str,
+    output: &Path,
+    limit: usize,
+) -> Result<usize, String> {
+    let tar = gzip(data, limit)?;
+    let mut files = entries(&tar, root)?;
+    let metadata = checksum_manifest(&files, digest);
+    files.insert(".cargo-checksum.json".into(), metadata.as_bytes());
+    let mut dirs = vec![(String::new(), 0)];
+    let mut count = 0;
+    while let Some((relative, depth)) = dirs.pop() {
+        let dir = output.join(&relative);
+        if depth > 32 || !fs::symlink_metadata(&dir).is_ok_and(|info| info.is_dir()) {
+            return Err(format!("invalid cached Rust vendor directory {}", dir.display()));
+        }
+        let contents = fs::read_dir(&dir).map_err(|e| format!("reading {}: {e}", dir.display()))?;
+        for entry in contents {
+            count += 1;
+            if count > MAX_FILES * 4 {
+                return Err("oversized cached Rust vendor tree".into());
+            }
+            let entry = entry.map_err(|e| format!("reading {}: {e}", dir.display()))?;
+            let name = entry.file_name().into_string().map_err(|_| "non-UTF-8 cached Rust vendor file")?;
+            if !allowed_component(&name) {
+                return Err(format!("invalid cached Rust vendor entry `{name}`"));
+            }
+            let path = if relative.is_empty() { name } else { format!("{relative}/{name}") };
+            let info = entry.file_type().map_err(|e| format!("checking {}: {e}", entry.path().display()))?;
+            if info.is_dir() {
+                let prefix = format!("{path}/");
+                if !files.range(prefix.clone()..).next().is_some_and(|(key, _)| key.starts_with(&prefix)) {
+                    return Err(format!("unverified cached Rust vendor directory `{path}`"));
+                }
+                dirs.push((path, depth + 1));
+            } else {
+                let data =
+                    files.remove(&path).ok_or_else(|| format!("unverified cached Rust vendor entry `{path}`"))?;
+                if !info.is_file() || super::super::read_bounded(&entry.path(), data.len())? != data {
+                    return Err(format!("cached Rust vendor file `{path}` does not match the verified archive"));
+                }
+            }
+        }
+    }
+    if !files.is_empty() {
+        return Err(format!("cached Rust vendor directory is incomplete: {}", output.display()));
+    }
     Ok(tar.len())
 }
 

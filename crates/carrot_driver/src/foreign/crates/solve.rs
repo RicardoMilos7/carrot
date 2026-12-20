@@ -333,10 +333,9 @@ impl Forward {
     }
 }
 
-fn features(
-    release: &Release,
-    request: &FeatureRequest,
-) -> Result<(BTreeSet<String>, Vec<(usize, FeatureRequest)>), String> {
+type ActiveFeatures = (BTreeSet<String>, Vec<(usize, FeatureRequest)>);
+
+fn features(release: &Release, request: &FeatureRequest) -> Result<ActiveFeatures, String> {
     let mut forward = Forward::default();
     if request.defaults && release.features.contains_key("default") {
         forward.activate(release, "default")?;

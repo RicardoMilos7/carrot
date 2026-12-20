@@ -1,4 +1,4 @@
-# Express and Carrot on Node
+# Express and Carrot on Node or Bun
 
 `carrot.toml` pins Express 5.1.0 and its separately published TypeScript
 declarations. Carrot resolves and checksums the complete npm graph without
@@ -11,7 +11,8 @@ python3 examples/foreign-social/express/check.py --carrot ./target/ci/carrot
 The first run uses the registry; `--offline-cache DIRECTORY --lockfile PATH`
 reuses verified archives and the corresponding lockfile. `carrot fetch` produces `carrot.foreign.lock`;
 commit that file for applications. The second Carrot build is locked and offline.
-The demo is intentionally Node-only, not a browser example.
+The demo runs under Node 24.24.0 or Bun 1.3.8 (`--node /path/to/bun`).
+The resolver itself requires Node.js. The server is not a browser example.
 
 Express uses callbacks, overloaded request/response methods, and stateful app
 objects. These do not fit the generated JSON data-call ABI; do not model an

@@ -21,10 +21,13 @@ Repeat with `--offline` to exercise the exact prior lock and local JAR cache.
 The first run uses public Maven downloads; no Gradle project, compiler plugin
 from a dependency, install script, or billing is needed. The compiler plugin
 used to compile this application is the serializer bundled in the explicitly
-installed Kotlin toolchain. Some official SLF4J 2.0.17 uploads do not expose
-Maven SHA-256 sidecars. The example pins hashes independently recorded in
-[Flathub's Cryptomator dependency manifest](https://github.com/flathub/org.cryptomator.Cryptomator/blob/master/maven-dependencies.yaml);
-Carrot checks these before use rather than weakening verification.
+installed Kotlin toolchain. Some Central uploads lack SHA-256 sidecars.
+The example uses reviewed digests from
+[Flathub's Cryptomator dependency manifest](https://github.com/flathub/org.cryptomator.Cryptomator/blob/master/maven-dependencies.yaml)
+(SLF4J), [Tor Browser's build lock](https://archives.seul.org/tor/cvs/Mar-2026/msg00124.html)
+(Kotlin standard library, serialization, and annotations), and the checksum of
+the annotations 13.0 JAR distributed with Kotlin. Carrot checks these before
+use rather than weakening verification.
 
 The smoke verifies `GET /health`, empty/feed list, with valid Unicode
 `POST /posts` returning 201, rejection of an empty author and overlong UTF-8

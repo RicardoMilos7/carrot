@@ -250,3 +250,17 @@ test("automatic DefinitelyTyped discovery pins same-major declarations without s
   assert.equal(disabled.artifacts.length,1);
   assert.doesNotMatch(disabled.source,/fn paint/);
 });
+
+test("declaration bindgen recognizes callable constants and does not invent merged record layouts", () => {
+  const parsed = declarations(`interface InternalRecord { x: string; }
+    export interface Collided { x: string; }
+    export interface Collided { y: boolean; }
+    export interface Collided { z: number; }
+    /** Format a post. @param raw - plain text */
+    export declare const format: (raw: string) => Promise<string>;
+    export declare function excluded(input: Collided): void;`);
+  assert.deepEqual(parsed.items.map(item => [item.name,item.constant]),[["format",false]]);
+  assert.deepEqual(parsed.records,[]);
+  assert.match(parsed.items[0].docs, /@param raw/);
+  assert.match(parsed.notes.join("\n"), /excluded: unrepresentable/);
+});

@@ -46,8 +46,10 @@ use sample
 fn main(): Result<()> {
     assert(sample.api_version()? == 42)
     assert(sample.api_greet("Ari 🥕\\0")? == "hello Ari 🥕\\0")
-    assert(sample.api_optional(Option.None)? == Option.None)
-    assert(sample.api_optional(Option.Some(9007199254740993))? == Option.Some(9007199254740993))
+    let missing: Option<i64> = Option.None
+    let exact: Option<i64> = Option.Some(9007199254740993)
+    assert(sample.api_optional(missing)? == missing)
+    assert(sample.api_optional(exact)? == exact)
     assert(sample.double_exact(4503599627370497)? == 9007199254740994)
     assert(sample.tools_reverse("carrot")? == "torrac")
     let bytes = sample.api_echo_bytes(List<u8>.from([0, 128, 255]))?
