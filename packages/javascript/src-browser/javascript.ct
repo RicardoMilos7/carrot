@@ -1,3 +1,6 @@
 //! Named JavaScript capabilities for a browser WebAssembly guest.
 //! The Node/Bun subprocess adapter is intentionally absent from this target.
 use browser_interop.{BrowserError, BrowserPending, request_browser_bytes, request_browser_text}
+
+/// Mark a public Carrot function for `carrot interop --lang javascript` to export to JavaScript.
+annotation javascript on fn
