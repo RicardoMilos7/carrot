@@ -33,9 +33,32 @@
 //> my sent: query "INSERT INTO people (name) VALUES ('Grace')"
 //> my sent: query "INSERT INTO people (name) VALUES ('Ada')"
 //> my sent: quit
+//> == query_migrate
+//> qb migrations loaded: 3
+//> qb migrated to v2: 2
+//> qb status:
+//> [applied] 1_create_users
+//> [applied] 2_create_posts
+//> [pending] 3_add_email
+//> qb cli up: applied 3_add_email
+//> qb cli verify: checksums verified
+//> qb active count: 2
+//> qb user: id=1 name=Ada age=Some(36) email=Some("ada@example.org")
+//> qb user: id=2 name=Grace age=None email=Some("grace@example.org")
+//> qb bound injection safe: true
+//> qb join: Ada - Analytical Engine
+//> qb update returning age: 37
+//> qb delete returning count: 1
+//> qb pg: SELECT "id", "name" FROM "users" WHERE "id" = $1 LIMIT $2
+//> qb my: INSERT IGNORE INTO `users` (`name`) VALUES (?)
+//> qb cli down: reverted 3
+//> qb cli reset:
+//> reverted 2
+//> reverted 1
 
 use mycase
 use pgcase
+use querycase
 use sqlitecase
 
 fn main() {
@@ -46,4 +69,6 @@ fn main() {
     pgcase.run()
     println("== mysql")
     mycase.run()
+    println("== query_migrate")
+    querycase.run()
 }

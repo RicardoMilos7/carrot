@@ -1,0 +1,727 @@
+// Versioned schema migrations with up/down scripts, checksums, and a tracking table (spec/databases.md, QB3).
+
+use crypto.{sha256}
+
+use conn.{Connection, ok, transaction}
+use dialect.{Dialect}
+use errors.{DbError}
+use query.{delete_from, insert, select}
+use value.{Value}
+
+/// One versioned migration: its numeric version, human-readable name, up and down SQL scripts, and SHA-256 checksum of
+/// the normalized `up` script (line endings normalized to `\n` so checksums match across Linux, macOS, and Windows).
+///
+/// ```
+/// # use db.{Migration}
+/// let m = Migration.new(1, "create_users", "CREATE TABLE users (id INTEGER PRIMARY KEY)", "DROP TABLE users")
+/// assert_eq(m.version, 1)
+/// assert_eq(m.checksum.len(), 64)
+/// ```
+struct Migration : Clone, Debug, Eq {
+    version: i64,
+    name: String,
+    up: String,
+    down: String,
+    checksum: String,
+}
+
+Migration {
+    /// Creates a migration and computes the SHA-256 checksum of its normalized `up` script.
+    ///
+    /// ```
+    /// # use db.{Migration}
+    /// let m = Migration.new(2, "add_index", "CREATE INDEX idx ON t (a)", "DROP INDEX idx")
+    /// assert_eq(m.version, 2)
+    /// assert_eq(m.name.as_str(), "add_index")
+    /// ```
+    fn new(version: i64, name: str, up: str, down: str): Migration {
+        Migration {
+            version: version,
+            name: name.to_string(),
+            up: up.to_string(),
+            down: down.to_string(),
+            checksum: migration_checksum(up),
+        }
+    }
+}
+
+/// A migration recorded in the database's tracking table.
+///
+/// ```
+/// # use db.{AppliedMigration}
+/// let applied = AppliedMigration {
+///     version: 1,
+///     name: "init".to_string(),
+///     checksum: "abc".to_string(),
+///     applied_at: "1700000000".to_string(),
+/// }
+/// assert_eq(applied.version, 1)
+/// ```
+struct AppliedMigration : Clone, Debug, Eq {
+    version: i64,
+    name: String,
+    checksum: String,
+    applied_at: String,
+}
+
+/// Combined state of a local migration compared against the tracking table.
+///
+/// ```
+/// # use db.{MigrationStatus}
+/// let s = MigrationStatus { version: 1, name: "init".to_string(), applied: true, checksum_match: true }
+/// assert(s.applied && s.checksum_match)
+/// ```
+struct MigrationStatus : Clone, Debug, Eq {
+    version: i64,
+    name: String,
+    applied: bool,
+    checksum_match: bool,
+}
+
+/// Computes the lowercase hex SHA-256 checksum of `sql` after normalizing `\r\n` and `\r` line endings to `\n`.
+///
+/// ```
+/// # use db.{migration_checksum}
+/// assert_eq(migration_checksum("SELECT 1;\r\n"), migration_checksum("SELECT 1;\n"))
+/// assert_eq(migration_checksum("SELECT 1;\n").len(), 64)
+/// ```
+fn migration_checksum(sql: str): String {
+    let normalized = normalize_newlines(sql)
+    sha256(normalized.as_bytes()).to_hex()
+}
+
+priv fn normalize_newlines(text: str): String {
+    let bytes = text.as_bytes()
+    let mut out = List<u8>.new()
+    let mut i: usize = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 13 {
+            if i + 1 < bytes.len() && bytes[i + 1] == 10 {
+                out.push(10)
+                i = i + 2
+            } else {
+                out.push(10)
+                i = i + 1
+            }
+        } else {
+            out.push(b)
+            i = i + 1
+        }
+    }
+    match String.from_utf8(out) {
+        Result.Ok(s) => s,
+        Result.Err(_) => text.to_string(),
+    }
+}
+
+priv fn parse_filename(filename: str): Result<Option<(i64, String, bool)>, DbError> {
+    if !filename.ends_with(".sql") {
+        return Result.Ok(Option.None)
+    }
+    let (stem, is_up) = if filename.ends_with(".up.sql") {
+        (filename[0..filename.len() - 7], true)
+    } else if filename.ends_with(".down.sql") {
+        (filename[0..filename.len() - 9], false)
+    } else {
+        return Result.Err(
+            DbError.Param(format("migration file {:?} must end with .up.sql or .down.sql", filename)),
+        )
+    }
+    let sep = match stem.find('_') {
+        Option.Some(i) => i,
+        Option.None => return Result.Err(
+            DbError.Param(format("migration file {:?} must start with <version>_<name>", filename)),
+        ),
+    }
+    if sep == 0 || sep + 1 >= stem.len() {
+        return Result.Err(
+            DbError.Param(format("migration file {:?} must start with <version>_<name>", filename)),
+        )
+    }
+    let ver_str = stem[0..sep]
+    let name = stem[sep + 1..stem.len()]
+    let version = match i64.parse(ver_str) {
+        Result.Ok(v) => {
+            if v < 0 {
+                return Result.Err(DbError.Param(format("migration version in {:?} must be non-negative", filename)))
+            }
+            v
+        }
+        Result.Err(_) => return Result.Err(
+            DbError.Param(format("invalid migration version {:?} in {:?}", ver_str, filename)),
+        ),
+    }
+    Result.Ok(Option.Some((version, name.to_string(), is_up)))
+}
+
+priv fn sort_migrations(list: &mut List<Migration>) {
+    let mut i: usize = 1
+    while i < list.len() {
+        let mut j = i
+        while j > 0 && list[j].version < list[j - 1].version {
+            list.swap(j, j - 1)
+            j = j - 1
+        }
+        i = i + 1
+    }
+}
+
+priv fn join_path(dir: str, name: str): String {
+    Path.new(dir).join(name).as_str().to_string()
+}
+
+priv fn file_basename(path: str): String {
+    match path.rfind('/') {
+        Option.Some(i) => {
+            let after_slash = path[i + 1..path.len()]
+            match after_slash.rfind('\\') {
+                Option.Some(j) => after_slash[j + 1..after_slash.len()].to_string(),
+                Option.None => after_slash.to_string(),
+            }
+        }
+        Option.None => match path.rfind('\\') {
+            Option.Some(j) => path[j + 1..path.len()].to_string(),
+            Option.None => path.to_string(),
+        }
+    }
+}
+
+/// Loads all versioned migration scripts from `dir`.
+///
+/// Files must be named `<version>_<name>.up.sql` and optionally `<version>_<name>.down.sql` (non-`.sql` files are
+/// ignored). Rejects malformed `.sql` filenames, duplicate versions, and orphaned `.down.sql` files without a matching
+/// `.up.sql`. Returns migrations sorted ascending by numeric `version`.
+///
+/// ```
+/// # use db.{load_migrations}
+/// let missing = load_migrations("definitely_missing_migrations_dir_xyz")
+/// assert(missing.is_err())
+/// ```
+fn load_migrations(dir: str): Result<List<Migration>, DbError> {
+    let entries = match fs.read_dir(dir) {
+        Result.Ok(list) => list,
+        Result.Err(e) => return Result.Err(DbError.Io(format("reading migrations directory {:?}: {}", dir, e))),
+    }
+    let mut ups = List<(i64, String, String)>.new()
+    let mut downs = List<(i64, String, String)>.new()
+    for entry in entries {
+        let filename = file_basename(entry.as_str())
+        match parse_filename(filename.as_str())? {
+            Option.None => {}
+            Option.Some((version, name, is_up)) => {
+                let full_path = join_path(dir, filename.as_str())
+                let content = match io.read_to_string(full_path.as_str()) {
+                    Result.Ok(s) => s,
+                    Result.Err(e) => {
+                        return Result.Err(DbError.Io(format("reading migration {:?}: {}", full_path, e)))
+                    }
+                }
+                if is_up {
+                    for (v, _, _) in ups.iter() {
+                        if v == version {
+                            return Result.Err(DbError.Param(format("duplicate up migration for version {}", version)))
+                        }
+                    }
+                    ups.push((version, name, content))
+                } else {
+                    for (v, _, _) in downs.iter() {
+                        if v == version {
+                            return Result.Err(
+                                DbError.Param(format("duplicate down migration for version {}", version)),
+                            )
+                        }
+                    }
+                    downs.push((version, name, content))
+                }
+            }
+        }
+    }
+    for (dv, dname, _) in downs.iter() {
+        let mut found = false
+        for (uv, _, _) in ups.iter() {
+            if uv == dv {
+                found = true
+            }
+        }
+        if !found {
+            return Result.Err(
+                DbError.Param(format("orphaned down migration {}_{}.down.sql has no matching .up.sql", dv, dname)),
+            )
+        }
+    }
+    let mut migrations = List<Migration>.new()
+    for (uv, uname, ucontent) in ups {
+        let mut down_sql = String.new()
+        for (dv, _, dcontent) in downs.iter() {
+            if dv == uv {
+                down_sql = dcontent.clone()
+            }
+        }
+        migrations.push(Migration.new(uv, uname.as_str(), ucontent.as_str(), down_sql.as_str()))
+    }
+    sort_migrations(&mut migrations)
+    Result.Ok(migrations)
+}
+
+priv fn slugify(name: str): Result<String, DbError> {
+    let mut out = String.new()
+    let mut last_underscore = true
+    for ch in name.trim().chars() {
+        if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') {
+            out.push(ch)
+            last_underscore = false
+        } else if ch >= 'A' && ch <= 'Z' {
+            out.push(((ch as u32) + 32).to_char().unwrap_or(ch))
+            last_underscore = false
+        } else if !last_underscore {
+            out.push('_')
+            last_underscore = true
+        }
+    }
+    while out.ends_with("_") {
+        let _ = out.pop()
+    }
+    if out.is_empty() {
+        return Result.Err(DbError.Param(format("migration name {:?} produces an empty slug", name)))
+    }
+    Result.Ok(out)
+}
+
+priv fn pad_version(version: i64): String {
+    let s = version.to_string()
+    if s.len() >= 4 {
+        return s
+    }
+    let mut out = String.new()
+    let mut i = s.len()
+    while i < 4 {
+        out.push('0')
+        i = i + 1
+    }
+    out.push_str(s.as_str())
+    out
+}
+
+/// Creates the next numbered `<NNNN>_<slug>.up.sql` and `<NNNN>_<slug>.down.sql` pair in `dir` (creating `dir` if
+/// needed) and returns `(up_path, down_path)`.
+///
+/// ```
+/// # use db.{create_migration_files}
+/// let res = create_migration_files("", "init")
+/// assert(res.is_err())
+/// ```
+fn create_migration_files(dir: str, name: str): Result<(String, String), DbError> {
+    if dir.trim().is_empty() {
+        return Result.Err(DbError.Param("migrations directory cannot be empty".to_string()))
+    }
+    let slug = slugify(name)?
+    match fs.create_dir_all(dir) {
+        Result.Ok(_) => {}
+        Result.Err(e) => return Result.Err(DbError.Io(format("creating migrations directory {:?}: {}", dir, e))),
+    }
+    let existing = load_migrations(dir)?
+    let mut next_ver: i64 = 1
+    for m in existing.iter() {
+        if m.version >= next_ver {
+            next_ver = m.version + 1
+        }
+    }
+    let prefix = format("{}_{}", pad_version(next_ver), slug)
+    let up_path = join_path(dir, format("{}.up.sql", prefix).as_str())
+    let down_path = join_path(dir, format("{}.down.sql", prefix).as_str())
+    let up_template = format("-- Migration {} up\n", prefix)
+    let down_template = format("-- Migration {} down\n", prefix)
+    match io.write_file(up_path.as_str(), up_template.as_str()) {
+        Result.Ok(_) => {}
+        Result.Err(e) => return Result.Err(DbError.Io(format("writing {:?}: {}", up_path, e))),
+    }
+    match io.write_file(down_path.as_str(), down_template.as_str()) {
+        Result.Ok(_) => {}
+        Result.Err(e) => return Result.Err(DbError.Io(format("writing {:?}: {}", down_path, e))),
+    }
+    Result.Ok((up_path, down_path))
+}
+
+priv fn validate_migrations(migrations: [Migration]): Result<List<Migration>, DbError> {
+    let mut list = migrations.to_list()
+    sort_migrations(&mut list)
+    let mut i: usize = 1
+    while i < list.len() {
+        if list[i].version == list[i - 1].version {
+            return Result.Err(DbError.Param(format("duplicate migration version {}", list[i].version)))
+        }
+        i = i + 1
+    }
+    Result.Ok(list)
+}
+
+priv fn find_applied(applied: [AppliedMigration], version: i64): Option<AppliedMigration> {
+    for a in applied.iter() {
+        if a.version == version {
+            return Option.Some(a.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn find_migration(migrations: [Migration], version: i64): Option<Migration> {
+    for m in migrations.iter() {
+        if m.version == version {
+            return Option.Some(m.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn now_timestamp(): String {
+    SystemTime.now().unix_secs().to_string()
+}
+
+/// Runs versioned schema migrations against any `db.Connection`, tracking applied versions and checksums in a SQL
+/// table (default: `schema_migrations`).
+///
+/// ```
+/// # use db.{Dialect, Migrator}
+/// let migrator = Migrator.new(Dialect.Postgres).with_table("app_migrations")
+/// assert_eq(migrator.table.as_str(), "app_migrations")
+/// assert(migrator.verify_checksums)
+/// ```
+struct Migrator : Clone, Debug {
+    dialect: Dialect,
+    table: String,
+    verify_checksums: bool,
+}
+
+Migrator {
+    /// Creates a migrator for `dialect` using table `schema_migrations` and checksum verification enabled.
+    ///
+    /// ```
+    /// # use db.{Dialect, Migrator}
+    /// let m = Migrator.new(Dialect.Sqlite)
+    /// assert_eq(m.table.as_str(), "schema_migrations")
+    /// ```
+    fn new(dialect: Dialect): Migrator {
+        Migrator { dialect: dialect, table: "schema_migrations".to_string(), verify_checksums: true }
+    }
+
+    /// Uses a custom tracking table name.
+    ///
+    /// ```
+    /// # use db.{Dialect, Migrator}
+    /// let m = Migrator.new(Dialect.Sqlite).with_table("my_migrations")
+    /// assert_eq(m.table.as_str(), "my_migrations")
+    /// ```
+    fn with_table(self, table: str): Migrator {
+        let mut m = self
+        m.table = table.to_string()
+        m
+    }
+
+    /// Enables or disables SHA-256 checksum drift verification against applied migrations.
+    ///
+    /// ```
+    /// # use db.{Dialect, Migrator}
+    /// let m = Migrator.new(Dialect.Sqlite).with_verify_checksums(false)
+    /// assert(!m.verify_checksums)
+    /// ```
+    fn with_verify_checksums(self, verify: bool): Migrator {
+        let mut m = self
+        m.verify_checksums = verify
+        m
+    }
+
+    /// Ensures the migrations tracking table exists.
+    ///
+    /// ```
+    /// # use db.{Connection, DbError, Migrator}
+    /// fn init<C: Connection>(m: &Migrator, conn: &mut C): Result<(), DbError> {
+    ///     m.ensure_table(conn)
+    /// }
+    /// ```
+    fn ensure_table<C: Connection>(&self, conn: &mut C): Result<(), DbError> {
+        let ddl = self.dialect.migrations_table_ddl(self.table.as_str())?
+        conn.batch(ddl.as_str())
+    }
+
+    /// Lists every migration recorded in the tracking table, ordered ascending by version.
+    ///
+    /// ```
+    /// # use db.{AppliedMigration, Connection, DbError, Migrator}
+    /// fn list<C: Connection>(m: &Migrator, conn: &mut C): Result<List<AppliedMigration>, DbError> {
+    ///     m.applied(conn)
+    /// }
+    /// ```
+    fn applied<C: Connection>(&self, conn: &mut C): Result<List<AppliedMigration>, DbError> {
+        self.ensure_table(conn)?
+        let rows = select(self.table.as_str())
+            .column("version")
+            .column("name")
+            .column("checksum")
+            .column("applied_at")
+            .order_asc("version")
+            .fetch_rows(conn, self.dialect)?
+        let mut out = List<AppliedMigration>.new()
+        for row in rows.rows.iter() {
+            out.push(AppliedMigration {
+                version: row.int(0)?,
+                name: row.text(1)?,
+                checksum: row.text(2)?,
+                applied_at: row.text(3)?,
+            })
+        }
+        Result.Ok(out)
+    }
+
+    /// Returns migrations from `migrations` that have not yet been applied, sorted ascending by version.
+    ///
+    /// ```
+    /// # use db.{Connection, DbError, Migration, Migrator}
+    /// fn get_pending<C: Connection>(m: &Migrator, conn: &mut C, list: [Migration]): Result<List<Migration>, DbError> {
+    ///     m.pending(conn, list)
+    /// }
+    /// ```
+    fn pending<C: Connection>(&self, conn: &mut C, migrations: [Migration]): Result<List<Migration>, DbError> {
+        let sorted = validate_migrations(migrations)?
+        let applied_list = self.applied(conn)?
+        let mut out = List<Migration>.new()
+        for m in sorted.into_iter() {
+            if find_applied(applied_list.as_slice(), m.version).is_none() {
+                out.push(m)
+            }
+        }
+        Result.Ok(out)
+    }
+
+    /// Reports the applied state and checksum agreement of every migration in `migrations`.
+    ///
+    /// ```
+    /// # use db.{Connection, DbError, Migration, MigrationStatus, Migrator}
+    /// fn get_status<C: Connection>(m: &Migrator, conn: &mut C, list: [Migration]): Result<List<MigrationStatus>, DbError> {
+    ///     m.status(conn, list)
+    /// }
+    /// ```
+    fn status<C: Connection>(&self, conn: &mut C, migrations: [Migration]): Result<List<MigrationStatus>, DbError> {
+        let sorted = validate_migrations(migrations)?
+        let applied_list = self.applied(conn)?
+        let mut out = List<MigrationStatus>.new()
+        for m in sorted {
+            match find_applied(applied_list.as_slice(), m.version) {
+                Option.Some(a) => out.push(MigrationStatus {
+                    version: m.version,
+                    name: m.name.clone(),
+                    applied: true,
+                    checksum_match: a.checksum == m.checksum,
+                }),
+                Option.None => out.push(MigrationStatus {
+                    version: m.version,
+                    name: m.name.clone(),
+                    applied: false,
+                    checksum_match: true,
+                }),
+            }
+        }
+        Result.Ok(out)
+    }
+
+    /// Verifies that every applied migration matches the checksum of its corresponding local migration.
+    ///
+    /// ```
+    /// # use db.{Connection, DbError, Migration, Migrator}
+    /// fn check<C: Connection>(m: &Migrator, conn: &mut C, list: [Migration]): Result<(), DbError> {
+    ///     m.verify(conn, list)
+    /// }
+    /// ```
+    fn verify<C: Connection>(&self, conn: &mut C, migrations: [Migration]): Result<(), DbError> {
+        let sorted = validate_migrations(migrations)?
+        let applied_list = self.applied(conn)?
+        for a in applied_list.iter() {
+            match find_migration(sorted.as_slice(), a.version) {
+                Option.None => return Result.Err(
+                    DbError.Param(
+                        format("applied migration {}_{} is missing from local migrations", a.version, a.name),
+                    ),
+                ),
+                Option.Some(m) => if a.checksum != m.checksum {
+                    return Result.Err(
+                        DbError.Param(
+                            format(
+                                "checksum mismatch for migration {}_{}: database has {}, local has {}",
+                                a.version,
+                                a.name,
+                                a.checksum,
+                                m.checksum,
+                            ),
+                        ),
+                    )
+                }
+            }
+        }
+        Result.Ok(())
+    }
+
+    /// Applies every pending migration in ascending version order.
+    ///
+    /// ```
+    /// # use db.{AppliedMigration, Connection, DbError, Migration, Migrator}
+    /// fn migrate_up<C: Connection>(m: &Migrator, conn: &mut C, list: [Migration]): Result<List<AppliedMigration>, DbError> {
+    ///     m.up(conn, list)
+    /// }
+    /// ```
+    fn up<C: Connection>(&self, conn: &mut C, migrations: [Migration]): Result<List<AppliedMigration>, DbError> {
+        self.apply_up(conn, migrations, Option.None)
+    }
+
+    /// Applies pending migrations with `version <= target_version` in ascending version order.
+    ///
+    /// ```
+    /// # use db.{AppliedMigration, Connection, DbError, Migration, Migrator}
+    /// fn migrate_to<C: Connection>(m: &Migrator, conn: &mut C, list: [Migration], v: i64): Result<List<AppliedMigration>, DbError> {
+    ///     m.up_to(conn, list, v)
+    /// }
+    /// ```
+    fn up_to<C: Connection>(
+        &self,
+        conn: &mut C,
+        migrations: [Migration],
+        target_version: i64,
+    ): Result<List<AppliedMigration>, DbError> {
+        self.apply_up(conn, migrations, Option.Some(target_version))
+    }
+
+    priv fn apply_up<C: Connection>(
+        &self,
+        conn: &mut C,
+        migrations: [Migration],
+        target: Option<i64>,
+    ): Result<List<AppliedMigration>, DbError> {
+        let sorted = validate_migrations(migrations)?
+        if self.verify_checksums {
+            self.verify(conn, sorted.as_slice())?
+        } else {
+            self.ensure_table(conn)?
+        }
+        let applied_list = self.applied(conn)?
+        let mut newly_applied = List<AppliedMigration>.new()
+        let dialect = self.dialect
+        let table = self.table.clone()
+        for m in sorted {
+            if find_applied(applied_list.as_slice(), m.version).is_some() {
+                continue
+            }
+            match target {
+                Option.Some(limit) => if m.version > limit { continue }
+                Option.None => {}
+            }
+            let ts = now_timestamp()
+            let record = AppliedMigration {
+                version: m.version,
+                name: m.name.clone(),
+                checksum: m.checksum.clone(),
+                applied_at: ts.clone(),
+            }
+            let up_sql = m.up.clone()
+            let ver = m.version
+            let name = m.name.clone()
+            let checksum = m.checksum.clone()
+            let tbl = table.clone()
+            transaction(conn, |tx| {
+                if !up_sql.trim().is_empty() {
+                    tx.batch(up_sql.as_str())?
+                }
+                let _ = insert(tbl.as_str())
+                    .set("version", Value.Int(ver))
+                    .set("name", Value.from(name))
+                    .set("checksum", Value.from(checksum))
+                    .set("applied_at", Value.from(ts))
+                    .run(tx, dialect)?
+                ok(())
+            })?
+            newly_applied.push(record)
+        }
+        Result.Ok(newly_applied)
+    }
+
+    /// Rolls back up to `steps` applied migrations in descending version order. Returns the reverted versions.
+    ///
+    /// ```
+    /// # use db.{Connection, DbError, Migration, Migrator}
+    /// fn rollback_one<C: Connection>(m: &Migrator, conn: &mut C, list: [Migration]): Result<List<i64>, DbError> {
+    ///     m.down(conn, list, 1)
+    /// }
+    /// ```
+    fn down<C: Connection>(&self, conn: &mut C, migrations: [Migration], steps: usize): Result<List<i64>, DbError> {
+        let sorted = validate_migrations(migrations)?
+        if self.verify_checksums {
+            self.verify(conn, sorted.as_slice())?
+        } else {
+            self.ensure_table(conn)?
+        }
+        let applied_list = self.applied(conn)?
+        let mut reverted = List<i64>.new()
+        let mut i = applied_list.len()
+        while i > 0 && reverted.len() < steps {
+            i = i - 1
+            let a = applied_list[i].clone()
+            let m = match find_migration(sorted.as_slice(), a.version) {
+                Option.Some(found) => found,
+                Option.None => return Result.Err(
+                    DbError.Param(format("cannot roll back migration {}: script not found", a.version)),
+                ),
+            }
+            if m.down.trim().is_empty() {
+                return Result.Err(
+                    DbError.Param(format("migration {}_{} has no down script", m.version, m.name)),
+                )
+            }
+            let down_sql = m.down.clone()
+            let ver = m.version
+            let tbl = self.table.clone()
+            let dialect = self.dialect
+            transaction(conn, |tx| {
+                tx.batch(down_sql.as_str())?
+                let _ = delete_from(tbl.as_str()).where_eq("version", Value.Int(ver)).run(tx, dialect)?
+                ok(())
+            })?
+            reverted.push(ver)
+        }
+        Result.Ok(reverted)
+    }
+
+    /// Rolls back all applied migrations with `version > target_version` in descending version order.
+    ///
+    /// ```
+    /// # use db.{Connection, DbError, Migration, Migrator}
+    /// fn rollback_to<C: Connection>(m: &Migrator, conn: &mut C, list: [Migration], target: i64): Result<List<i64>, DbError> {
+    ///     m.down_to(conn, list, target)
+    /// }
+    /// ```
+    fn down_to<C: Connection>(
+        &self,
+        conn: &mut C,
+        migrations: [Migration],
+        target_version: i64,
+    ): Result<List<i64>, DbError> {
+        let applied_list = self.applied(conn)?
+        let mut count: usize = 0
+        for a in applied_list.iter() {
+            if a.version > target_version {
+                count = count + 1
+            }
+        }
+        self.down(conn, migrations, count)
+    }
+
+    /// Rolls back every applied migration in descending version order.
+    ///
+    /// ```
+    /// # use db.{Connection, DbError, Migration, Migrator}
+    /// fn rollback_all<C: Connection>(m: &Migrator, conn: &mut C, list: [Migration]): Result<List<i64>, DbError> {
+    ///     m.reset(conn, list)
+    /// }
+    /// ```
+    fn reset<C: Connection>(&self, conn: &mut C, migrations: [Migration]): Result<List<i64>, DbError> {
+        let applied_list = self.applied(conn)?
+        self.down(conn, migrations, applied_list.len())
+    }
+}

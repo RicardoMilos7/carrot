@@ -1,0 +1,162 @@
+// SQL dialect differences for query building and migrations (spec/databases.md, QB1).
+
+use errors.{DbError}
+
+/// The SQL dialect a query builder or migration runner targets. Dialects control placeholder syntax (`?` vs `$1`),
+/// identifier quoting (`"id"` vs `` `id` ``), `RETURNING` support, conflict clauses, and migrations-table DDL.
+///
+/// ```
+/// # use db.{Dialect}
+/// assert_eq(Dialect.Postgres.placeholder(0).as_str(), "$1")
+/// assert_eq(Dialect.Sqlite.placeholder(0).as_str(), "?")
+/// assert_eq(Dialect.Mysql.quote_ident("users").unwrap().as_str(), "`users`")
+/// ```
+enum Dialect : Copy, Clone, Debug, Eq {
+    Sqlite,
+    Postgres,
+    Mysql,
+}
+
+Dialect {
+    /// The canonical lowercase name of the dialect: `sqlite`, `postgres`, or `mysql`.
+    ///
+    /// ```
+    /// # use db.{Dialect}
+    /// assert_eq(Dialect.Postgres.name().as_str(), "postgres")
+    /// ```
+    fn name(&self): String {
+        match *self {
+            Dialect.Sqlite => "sqlite".to_string(),
+            Dialect.Postgres => "postgres".to_string(),
+            Dialect.Mysql => "mysql".to_string(),
+        }
+    }
+
+    /// Parses a dialect name or common alias (`sqlite`, `sqlite3`, `postgres`, `postgresql`, `pg`, `mysql`,
+    /// `mariadb`), ignoring ASCII case.
+    ///
+    /// ```
+    /// # use db.{Dialect}
+    /// assert_eq(Dialect.parse("PostgreSQL").unwrap(), Dialect.Postgres)
+    /// assert_eq(Dialect.parse("mariadb").unwrap(), Dialect.Mysql)
+    /// assert(Dialect.parse("unknown").is_err())
+    /// ```
+    fn parse(name: str): Result<Dialect, DbError> {
+        let lower = name.trim().to_lowercase()
+        if lower == "sqlite" || lower == "sqlite3" {
+            Result.Ok(Dialect.Sqlite)
+        } else if lower == "postgres" || lower == "postgresql" || lower == "pg" {
+            Result.Ok(Dialect.Postgres)
+        } else if lower == "mysql" || lower == "mariadb" {
+            Result.Ok(Dialect.Mysql)
+        } else {
+            Result.Err(DbError.Param(format("unknown SQL dialect {:?}", name)))
+        }
+    }
+
+    /// The bind-parameter placeholder for the zero-based parameter `index`: `?` for SQLite and MySQL, `$1`, `$2`, ...
+    /// for PostgreSQL.
+    ///
+    /// ```
+    /// # use db.{Dialect}
+    /// assert_eq(Dialect.Sqlite.placeholder(2).as_str(), "?")
+    /// assert_eq(Dialect.Mysql.placeholder(2).as_str(), "?")
+    /// assert_eq(Dialect.Postgres.placeholder(2).as_str(), "$3")
+    /// ```
+    fn placeholder(&self, index: usize): String {
+        match *self {
+            Dialect.Sqlite => "?".to_string(),
+            Dialect.Mysql => "?".to_string(),
+            Dialect.Postgres => format("${}", index + 1),
+        }
+    }
+
+    /// Whether the dialect supports `RETURNING` clauses on `INSERT`, `UPDATE`, and `DELETE`.
+    ///
+    /// ```
+    /// # use db.{Dialect}
+    /// assert(Dialect.Sqlite.supports_returning())
+    /// assert(Dialect.Postgres.supports_returning())
+    /// assert(!Dialect.Mysql.supports_returning())
+    /// ```
+    fn supports_returning(&self): bool {
+        match *self {
+            Dialect.Sqlite => true,
+            Dialect.Postgres => true,
+            Dialect.Mysql => false,
+        }
+    }
+
+    /// Quotes an SQL identifier (or dot-separated qualified identifier such as `users.id`) for this dialect.
+    /// Rejects empty identifiers, empty segments, and NUL bytes; embedded quote characters are doubled so an
+    /// identifier cannot break out of quotes.
+    ///
+    /// ```
+    /// # use db.{Dialect}
+    /// assert_eq(Dialect.Sqlite.quote_ident("users.id").unwrap().as_str(), "\"users\".\"id\"")
+    /// assert_eq(Dialect.Postgres.quote_ident("a\"b").unwrap().as_str(), "\"a\"\"b\"")
+    /// assert_eq(Dialect.Mysql.quote_ident("a`b").unwrap().as_str(), "`a``b`")
+    /// assert(Dialect.Sqlite.quote_ident("").is_err())
+    /// ```
+    fn quote_ident(&self, ident: str): Result<String, DbError> {
+        if ident.is_empty() {
+            return Result.Err(DbError.Param("SQL identifier cannot be empty".to_string()))
+        }
+        for b in ident.as_bytes() {
+            if b == 0 {
+                return Result.Err(DbError.Param("SQL identifier cannot contain a NUL byte".to_string()))
+            }
+        }
+        let q = match *self {
+            Dialect.Mysql => '`',
+            Dialect.Sqlite => '"',
+            Dialect.Postgres => '"',
+        }
+        let mut out = String.new()
+        let mut first = true
+        for part in ident.split(".") {
+            if part.is_empty() {
+                return Result.Err(DbError.Param(format("invalid SQL identifier {:?}", ident)))
+            }
+            if !first {
+                out.push('.')
+            }
+            first = false
+            out.push(q)
+            for ch in part.chars() {
+                if ch == q {
+                    out.push(q)
+                }
+                out.push(ch)
+            }
+            out.push(q)
+        }
+        Result.Ok(out)
+    }
+
+    /// The `CREATE TABLE IF NOT EXISTS` DDL for the schema-migrations tracking table in this dialect.
+    ///
+    /// ```
+    /// # use db.{Dialect}
+    /// let ddl = Dialect.Postgres.migrations_table_ddl("schema_migrations").unwrap()
+    /// assert(ddl.contains("BIGINT PRIMARY KEY"))
+    /// ```
+    fn migrations_table_ddl(&self, table: str): Result<String, DbError> {
+        let quoted = self.quote_ident(table)?
+        let ddl = match *self {
+            Dialect.Sqlite => format(
+                "CREATE TABLE IF NOT EXISTS {} (\"version\" INTEGER PRIMARY KEY, \"name\" TEXT NOT NULL, \"checksum\" TEXT NOT NULL, \"applied_at\" TEXT NOT NULL)",
+                quoted,
+            ),
+            Dialect.Postgres => format(
+                "CREATE TABLE IF NOT EXISTS {} (\"version\" BIGINT PRIMARY KEY, \"name\" TEXT NOT NULL, \"checksum\" TEXT NOT NULL, \"applied_at\" TEXT NOT NULL)",
+                quoted,
+            ),
+            Dialect.Mysql => format(
+                "CREATE TABLE IF NOT EXISTS {} (`version` BIGINT PRIMARY KEY, `name` VARCHAR(255) NOT NULL, `checksum` VARCHAR(64) NOT NULL, `applied_at` VARCHAR(64) NOT NULL)",
+                quoted,
+            ),
+        }
+        Result.Ok(ddl)
+    }
+}

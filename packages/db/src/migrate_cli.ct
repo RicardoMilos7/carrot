@@ -1,0 +1,225 @@
+// Command-line parser and runner for schema migrations (spec/databases.md, QB4).
+
+use conn.{Connection}
+use dialect.{Dialect}
+use errors.{DbError}
+use migrate.{Migrator, create_migration_files, load_migrations}
+
+/// A parsed migration CLI command.
+///
+/// ```
+/// # use db.{MigrateCommand, parse_migrate_args}
+/// let cmd = parse_migrate_args(["status".to_string(), "--dir".to_string(), "sql".to_string()].to_list().as_slice()).unwrap()
+/// assert_eq(cmd, MigrateCommand.Status { dir: "sql".to_string(), table: Option.None })
+/// ```
+enum MigrateCommand : Clone, Debug, Eq {
+    Up { dir: String, target: Option<i64>, table: Option<String> },
+    Down { dir: String, steps: usize, target: Option<i64>, table: Option<String> },
+    Reset { dir: String, table: Option<String> },
+    Status { dir: String, table: Option<String> },
+    Verify { dir: String, table: Option<String> },
+    New { dir: String, name: String },
+    Help,
+}
+
+/// Returns usage text for the migration CLI.
+///
+/// ```
+/// # use db.{migrate_cli_help}
+/// assert(migrate_cli_help().contains("up"))
+/// assert(migrate_cli_help().contains("down"))
+/// ```
+fn migrate_cli_help(): String {
+    "Usage: migrate <command> [options]\n\nCommands:\n  up [--dir <path>] [--to <version>] [--table <name>]       Apply pending migrations\n  down [--dir <path>] [--steps <n>] [--to <ver>] [--table <name>]\n                                                            Roll back migrations (default: 1 step)\n  reset [--dir <path>] [--table <name>]                     Roll back all applied migrations\n  status [--dir <path>] [--table <name>]                    Show applied/pending status\n  verify [--dir <path>] [--table <name>]                    Verify checksums of applied migrations\n  new <name> [--dir <path>]                                 Create next numbered up/down SQL files\n  help                                                      Show this help text".to_string()
+}
+
+priv fn take_value(args: [String], i: usize, flag: str): Result<String, DbError> {
+    if i + 1 >= args.len() {
+        return Result.Err(DbError.Param(format("flag {} requires a value", flag)))
+    }
+    Result.Ok(args[i + 1].clone())
+}
+
+/// Parses migration CLI arguments (excluding the program name).
+///
+/// ```
+/// # use db.{MigrateCommand, parse_migrate_args}
+/// let cmd = parse_migrate_args(["down".to_string(), "--steps".to_string(), "2".to_string()].to_list().as_slice()).unwrap()
+/// assert_eq(cmd, MigrateCommand.Down { dir: "migrations".to_string(), steps: 2, target: Option.None, table: Option.None })
+/// ```
+fn parse_migrate_args(args: [String]): Result<MigrateCommand, DbError> {
+    if args.is_empty() {
+        return Result.Ok(MigrateCommand.Help)
+    }
+    let verb = args[0].as_str()
+    if verb == "help" || verb == "--help" || verb == "-h" {
+        return Result.Ok(MigrateCommand.Help)
+    }
+    let mut dir = "migrations".to_string()
+    let mut table: Option<String> = Option.None
+    let mut target: Option<i64> = Option.None
+    let mut steps: usize = 1
+    let mut name: Option<String> = Option.None
+    let mut i: usize = 1
+    while i < args.len() {
+        let arg = args[i].as_str()
+        if arg == "--dir" {
+            dir = take_value(args, i, "--dir")?
+            i = i + 2
+        } else if arg == "--table" {
+            table = Option.Some(take_value(args, i, "--table")?)
+            i = i + 2
+        } else if arg == "--to" {
+            let raw = take_value(args, i, "--to")?
+            match i64.parse(raw.as_str()) {
+                Result.Ok(v) => target = Option.Some(v),
+                Result.Err(_) => return Result.Err(DbError.Param(format("invalid --to version {:?}", raw))),
+            }
+            i = i + 2
+        } else if arg == "--steps" {
+            let raw = take_value(args, i, "--steps")?
+            match usize.parse(raw.as_str()) {
+                Result.Ok(n) => steps = n,
+                Result.Err(_) => return Result.Err(DbError.Param(format("invalid --steps count {:?}", raw))),
+            }
+            i = i + 2
+        } else if arg.starts_with("-") {
+            return Result.Err(DbError.Param(format("unknown migration flag {:?}", arg)))
+        } else if verb == "new" && name.is_none() {
+            name = Option.Some(arg.to_string())
+            i = i + 1
+        } else {
+            return Result.Err(DbError.Param(format("unexpected argument {:?}", arg)))
+        }
+    }
+    if verb == "up" {
+        Result.Ok(MigrateCommand.Up { dir: dir, target: target, table: table })
+    } else if verb == "down" {
+        Result.Ok(MigrateCommand.Down { dir: dir, steps: steps, target: target, table: table })
+    } else if verb == "reset" {
+        Result.Ok(MigrateCommand.Reset { dir: dir, table: table })
+    } else if verb == "status" {
+        Result.Ok(MigrateCommand.Status { dir: dir, table: table })
+    } else if verb == "verify" {
+        Result.Ok(MigrateCommand.Verify { dir: dir, table: table })
+    } else if verb == "new" {
+        match name {
+            Option.Some(n) => Result.Ok(MigrateCommand.New { dir: dir, name: n }),
+            Option.None => Result.Err(DbError.Param("migrate new requires a migration name".to_string())),
+        }
+    } else {
+        Result.Err(DbError.Param(format("unknown migration command {:?}", verb)))
+    }
+}
+
+priv fn make_migrator(dialect: Dialect, table: &Option<String>): Migrator {
+    let base = Migrator.new(dialect)
+    match *table {
+        Option.Some(t) => base.with_table(t.as_str()),
+        Option.None => base,
+    }
+}
+
+/// Executes a parsed `MigrateCommand` against `conn` and returns human-readable output.
+///
+/// ```
+/// # use db.{Connection, DbError, Dialect, MigrateCommand, run_migrate_command}
+/// fn show_help<C: Connection>(conn: &mut C): Result<String, DbError> {
+///     run_migrate_command(&MigrateCommand.Help, conn, Dialect.Sqlite)
+/// }
+/// ```
+fn run_migrate_command<C: Connection>(cmd: &MigrateCommand, conn: &mut C, dialect: Dialect): Result<String, DbError> {
+    match *cmd {
+        MigrateCommand.Help => Result.Ok(migrate_cli_help()),
+        MigrateCommand.New { dir, name } => {
+            let (up_path, down_path) = create_migration_files(dir.as_str(), name.as_str())?
+            Result.Ok(format("created:\n  {}\n  {}", up_path, down_path))
+        }
+        MigrateCommand.Up { dir, target, table } => {
+            let migrator = make_migrator(dialect, &table)
+            let migrations = load_migrations(dir.as_str())?
+            let applied = match target {
+                Option.Some(v) => migrator.up_to(conn, migrations.as_slice(), v)?,
+                Option.None => migrator.up(conn, migrations.as_slice())?,
+            }
+            if applied.is_empty() {
+                return Result.Ok("no pending migrations".to_string())
+            }
+            let mut lines = List<String>.new()
+            for a in applied.iter() {
+                lines.push(format("applied {}_{}", a.version, a.name))
+            }
+            Result.Ok(lines.join("\n"))
+        }
+        MigrateCommand.Down { dir, steps, target, table } => {
+            let migrator = make_migrator(dialect, &table)
+            let migrations = load_migrations(dir.as_str())?
+            let reverted = match target {
+                Option.Some(v) => migrator.down_to(conn, migrations.as_slice(), v)?,
+                Option.None => migrator.down(conn, migrations.as_slice(), steps)?,
+            }
+            if reverted.is_empty() {
+                return Result.Ok("no migrations rolled back".to_string())
+            }
+            let mut lines = List<String>.new()
+            for v in reverted.iter() {
+                lines.push(format("reverted {}", v))
+            }
+            Result.Ok(lines.join("\n"))
+        }
+        MigrateCommand.Reset { dir, table } => {
+            let migrator = make_migrator(dialect, &table)
+            let migrations = load_migrations(dir.as_str())?
+            let reverted = migrator.reset(conn, migrations.as_slice())?
+            if reverted.is_empty() {
+                return Result.Ok("no migrations rolled back".to_string())
+            }
+            let mut lines = List<String>.new()
+            for v in reverted.iter() {
+                lines.push(format("reverted {}", v))
+            }
+            Result.Ok(lines.join("\n"))
+        }
+        MigrateCommand.Status { dir, table } => {
+            let migrator = make_migrator(dialect, &table)
+            let migrations = load_migrations(dir.as_str())?
+            let statuses = migrator.status(conn, migrations.as_slice())?
+            if statuses.is_empty() {
+                return Result.Ok("no migrations found".to_string())
+            }
+            let mut lines = List<String>.new()
+            for s in statuses.iter() {
+                let state = if s.applied {
+                    if s.checksum_match {
+                        "applied"
+                    } else {
+                        "drift"
+                    }
+                } else {
+                    "pending"
+                }
+                lines.push(format("[{}] {}_{}", state, s.version, s.name))
+            }
+            Result.Ok(lines.join("\n"))
+        }
+        MigrateCommand.Verify { dir, table } => {
+            let migrator = make_migrator(dialect, &table)
+            let migrations = load_migrations(dir.as_str())?
+            migrator.verify(conn, migrations.as_slice())?
+            Result.Ok("checksums verified".to_string())
+        }
+    }
+}
+
+/// Parses `args` and executes the migration command against `conn`, returning human-readable output.
+///
+/// ```
+/// # use db.{Connection, DbError, Dialect, run_migrate_cli}
+/// fn main_cli<C: Connection>(args: [String], conn: &mut C): Result<String, DbError> {
+///     run_migrate_cli(args, conn, Dialect.Sqlite)
+/// }
+/// ```
+fn run_migrate_cli<C: Connection>(args: [String], conn: &mut C, dialect: Dialect): Result<String, DbError> {
+    let cmd = parse_migrate_args(args)?
+    run_migrate_command(&cmd, conn, dialect)
+}
