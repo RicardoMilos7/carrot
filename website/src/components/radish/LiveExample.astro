@@ -1,0 +1,204 @@
+---
+interface Props {
+    id: string;
+    title: string;
+    base: string;
+}
+
+const { id, title, base } = Astro.props;
+const live = base + 'radish/live/';
+---
+
+<radish-live-example
+    data-radish-live
+    data-title={title}
+    data-host={live + 'packages/radish/browser/host.mjs'}
+    data-module={live + id + '/app.mjs'}
+>
+    <div class="radish-live-stage">
+        <div data-radish-still><slot /></div>
+        <div class="radish-live-viewport" data-radish-viewport hidden></div>
+    </div>
+    <div class="radish-live-controls">
+        <button type="button" class="radish-live-run" data-radish-run>Run example</button>
+        <button type="button" data-radish-stop hidden>Stop</button>
+        <label>
+            <span>Renderer</span>
+            <select data-radish-renderer>
+                <option value="auto">Auto</option>
+                <option value="canvas2d">Canvas 2D</option>
+            </select>
+        </label>
+        <span data-radish-status role="status" aria-live="polite" aria-atomic="true"></span>
+    </div>
+    <noscript><p class="radish-live-no-script">Enable JavaScript to run this Carrot WebAssembly example.</p></noscript>
+</radish-live-example>
+
+<script>
+    type Renderer = 'webgpu' | 'canvas2d';
+    type App = { renderer: Renderer; dispose(): void };
+    type MountOptions = {
+        canvas: HTMLCanvasElement;
+        module: URL;
+        renderer: 'auto' | 'canvas2d';
+        onRendererChanged(renderer: Renderer): void;
+    };
+
+    class RadishLiveExample extends HTMLElement {
+        #listeners?: AbortController;
+        #stop?: () => void;
+
+        connectedCallback() {
+            if (this.#listeners) return;
+            const run = this.querySelector<HTMLButtonElement>('[data-radish-run]');
+            const stop = this.querySelector<HTMLButtonElement>('[data-radish-stop]');
+            const select = this.querySelector<HTMLSelectElement>('[data-radish-renderer]');
+            const still = this.querySelector<HTMLElement>('[data-radish-still]');
+            const viewport = this.querySelector<HTMLElement>('[data-radish-viewport]');
+            const status = this.querySelector<HTMLElement>('[data-radish-status]');
+            const { host, module, title } = this.dataset;
+            if (!run || !stop || !select || !still || !viewport || !status || !host || !module) return;
+            const listeners = new AbortController();
+            this.#listeners = listeners;
+            let revision = 0;
+            let app: App | undefined;
+
+            const reset = (announce = false) => {
+                ++revision;
+                app?.dispose();
+                app = undefined;
+                viewport.replaceChildren();
+                viewport.hidden = true;
+                still.hidden = false;
+                run.hidden = false;
+                run.disabled = false;
+                stop.hidden = true;
+                select.disabled = false;
+                status.textContent = announce ? 'Example stopped.' : '';
+                if (announce) run.focus();
+            };
+
+            async function start() {
+                if (!run || !stop || !select || !still || !viewport || !status) return;
+                const current = ++revision;
+                run.disabled = true;
+                select.disabled = true;
+                stop.hidden = false;
+                stop.focus();
+                status.textContent = 'Loading Carrot WebAssembly…';
+                const canvas = document.createElement('canvas');
+                canvas.setAttribute('aria-label', title ?? 'Radish live example');
+                canvas.tabIndex = 0;
+                // The host may measure the viewport at startup. Make it visible before mounting.
+                still.hidden = true;
+                viewport.hidden = false;
+                viewport.replaceChildren(canvas);
+                const reportRenderer = (renderer: Renderer) => {
+                    if (revision !== current) return;
+                    status.textContent = renderer === 'webgpu' ? 'Running with WebGPU.' : 'Running with Canvas 2D.';
+                };
+                try {
+                    const { mountRadish }: { mountRadish(opts: MountOptions): Promise<App> } =
+                        await import(/* @vite-ignore */ host!);
+                    if (revision !== current) return;
+                    const mounted = await mountRadish({
+                        canvas,
+                        module: new URL(module!, document.baseURI),
+                        renderer: select.value === 'canvas2d' ? 'canvas2d' : 'auto',
+                        onRendererChanged: reportRenderer,
+                    });
+                    if (revision !== current) {
+                        mounted.dispose();
+                        return;
+                    }
+                    app = mounted;
+                    run.hidden = true;
+                    reportRenderer(app.renderer);
+                } catch (error) {
+                    if (revision !== current) return;
+                    reset();
+                    status.textContent = 'Could not start this example. Try again or choose Canvas 2D.';
+                    run.focus();
+                    console.error('Radish example could not start', error);
+                }
+            }
+
+            run.addEventListener('click', start, { signal: listeners.signal });
+            stop.addEventListener('click', () => reset(true), { signal: listeners.signal });
+            window.addEventListener('pagehide', () => reset(), { signal: listeners.signal });
+            this.#stop = reset;
+        }
+
+        disconnectedCallback() {
+            this.#stop?.();
+            this.#stop = undefined;
+            this.#listeners?.abort();
+            this.#listeners = undefined;
+        }
+    }
+
+    if (!customElements.get('radish-live-example')) customElements.define('radish-live-example', RadishLiveExample);
+</script>
+
+<style>
+    radish-live-example { display: block; min-width: 0; }
+    .radish-live-stage {
+        background: var(--ui-bg);
+        position: relative;
+    }
+    .radish-live-viewport {
+        width: 100%;
+        height: clamp(18rem, 52vw, 23rem);
+        overflow: hidden;
+    }
+    .radish-live-viewport :global(canvas) {
+        display: block;
+        width: 100%;
+        height: 100%;
+    }
+    .radish-live-viewport :global(canvas:focus-visible) {
+        outline: 2px solid var(--ui-accent);
+        outline-offset: -3px;
+    }
+    .radish-live-controls {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 0.4rem 0.65rem;
+        padding: 0.68rem 0.9rem;
+        border-top: 1px solid var(--ui-line);
+        color: var(--ui-muted);
+        font-size: 0.84rem;
+    }
+    .radish-live-controls label {
+        display: flex;
+        align-items: center;
+        gap: 0.36rem;
+    }
+    .radish-live-controls :is(button, select) {
+        color: var(--ui-ink);
+        background: var(--ui-paper);
+        border: 1px solid var(--ui-line);
+        padding: 0.35rem 0.52rem;
+        border-radius: 0.45rem;
+        min-height: 2.4rem;
+        font: inherit;
+    }
+    .radish-live-controls button:enabled { cursor: pointer; }
+    .radish-live-controls .radish-live-run {
+        color: var(--ui-action-ink);
+        background: var(--ui-accent);
+        border-color: var(--ui-accent);
+        font-weight: 700;
+    }
+    .radish-live-controls :disabled { opacity: 0.65; }
+    .radish-live-controls [data-radish-status] { flex: 1 1 10ch; }
+    .radish-live-controls [hidden],
+    .radish-live-stage [hidden] { display: none; }
+    .radish-live-no-script {
+        margin: 0;
+        padding: 0.68rem 0.9rem;
+        color: var(--ui-muted);
+        font-size: 0.84rem;
+    }
+</style>
