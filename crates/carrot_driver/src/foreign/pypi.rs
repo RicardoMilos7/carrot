@@ -146,41 +146,55 @@ impl Index {
         if offline {
             return Err(format!("offline cache missing PyPI artifact {source}; fetch it first"));
         }
-        let mut child = Command::new("curl")
-            .args([
-                "--disable",
-                "--silent",
-                "--show-error",
-                "--fail",
-                "--proto",
-                "=https",
-                "--connect-timeout",
-                "10",
-                "--max-time",
-                "25",
-                "--max-filesize",
-                &limit.to_string(),
-                "--header",
-                "Accept: application/vnd.pypi.simple.v1+json, application/octet-stream",
-                "--",
-                source,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("start HTTPS curl for PyPI: {e}"))?;
-        let mut data = Vec::new();
-        let result = child.stdout.take().unwrap().take(limit as u64 + 1).read_to_end(&mut data);
-        if result.is_err() || data.len() > limit {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!("PyPI fetch failed or exceeded its byte limit: {source}"));
+        let accept = if source.ends_with(".whl") {
+            "Accept: application/octet-stream"
+        } else {
+            "Accept: application/vnd.pypi.simple.v1+json"
+        };
+        let mut failure = String::new();
+        // A fresh process ensures partial data from a failed transfer never precedes a retry.
+        for _attempt in 0..3 {
+            let mut child = Command::new("curl")
+                .args([
+                    "--disable",
+                    "--silent",
+                    "--show-error",
+                    "--fail",
+                    "--proto",
+                    "=https",
+                    "--connect-timeout",
+                    "10",
+                    "--max-time",
+                    "25",
+                    "--max-filesize",
+                    &limit.to_string(),
+                    "--header",
+                    accept,
+                    "--",
+                    source,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("start HTTPS curl for PyPI: {e}"))?;
+            let mut data = Vec::new();
+            let result = child.stdout.take().unwrap().take(limit as u64 + 1).read_to_end(&mut data);
+            if result.is_err() || data.len() > limit {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("PyPI fetch failed or exceeded its byte limit: {source}"));
+            }
+            let status = child.wait().map_err(|e| format!("wait for PyPI transfer: {e}"))?;
+            if status.success() {
+                return Ok(data);
+            }
+            failure = format!("HTTPS GET failed for {source}: curl {status}");
+            if !matches!(status.code(), Some(5 | 6 | 7 | 18 | 28 | 35 | 52 | 55 | 56 | 92)) {
+                break;
+            }
         }
-        if !child.wait().is_ok_and(|s| s.success()) {
-            return Err(format!("HTTPS GET failed for {source}"));
-        }
-        Ok(data)
+        Err(failure)
     }
 }
 

@@ -242,6 +242,64 @@ pub(super) fn expand(data: &[u8], root: &str, digest: &str, output: &Path, limit
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn make_gzip(body: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![31, 139, 8, 0, 0, 0, 0, 0, 0, 255];
+        bytes.extend(miniz_oxide::deflate::compress_to_vec(body, 3));
+        bytes.extend(crc32fast::hash(body).to_le_bytes());
+        bytes.extend((body.len() as u32).to_le_bytes());
+        bytes
+    }
+
+    fn header(tar: &mut Vec<u8>, name: &str, body: &[u8], kind: u8) {
+        let mut row = [0; BLOCK];
+        row[..name.len()].copy_from_slice(name.as_bytes());
+        row[124..135].copy_from_slice(format!("{:011o}", body.len()).as_bytes());
+        row[148..156].fill(b' ');
+        row[156] = kind;
+        row[257..263].copy_from_slice(b"ustar\0");
+        let sum: usize = row.iter().map(|b| usize::from(*b)).sum();
+        row[148..154].copy_from_slice(format!("{sum:06o}").as_bytes());
+        row[154] = 0;
+        tar.extend(row);
+        tar.extend(body);
+        tar.resize(tar.len().next_multiple_of(BLOCK), 0);
+    }
+
+    #[test]
+    fn bounded_single_member_gzip_checks_footer_and_body() {
+        let body = b"data from a tar file";
+        let bytes = make_gzip(body);
+        assert_eq!(gzip(&bytes, body.len()).unwrap(), body);
+        assert!(gzip(&bytes, body.len() - 1).unwrap_err().contains("size limit"));
+        let mut corrupt = bytes.clone();
+        let crc = corrupt.len() - 8;
+        corrupt[crc] ^= 1;
+        assert!(gzip(&corrupt, MAX_TAR).unwrap_err().contains("CRC mismatch"));
+        let mut appended = bytes.clone();
+        appended.extend(bytes);
+        assert!(gzip(&appended, MAX_TAR).is_err());
+    }
+
+    #[test]
+    fn verifies_tar_checksum_members_and_ancestor_paths() {
+        let root = "test-1.0.0";
+        let mut tar = Vec::new();
+        header(&mut tar, "test-1.0.0/Cargo.toml", b"[package]\n", b'0');
+        let mut valid = tar.clone();
+        valid.resize(valid.len() + 2 * BLOCK, 0);
+        assert_eq!(entries(&valid, root).unwrap()["Cargo.toml"], b"[package]\n");
+        valid[1] ^= 1;
+        assert!(entries(&valid, root).unwrap_err().contains("header checksum"));
+        for (path, kind) in
+            [("test-1.0.0/cargo.toml/child", b'0'), ("test-1.0.0/Cargo.toml", b'0'), ("test-1.0.0/lib", b'2')]
+        {
+            let mut invalid = tar.clone();
+            header(&mut invalid, path, b"", kind);
+            invalid.resize(invalid.len() + 2 * BLOCK, 0);
+            assert!(entries(&invalid, root).is_err(), "{path}");
+        }
+    }
+
     #[test]
     fn path_boundaries_match_portable_directory_source() {
         assert_eq!(relative("lib-1.0.0/src/lib.rs", "lib-1.0.0").unwrap(), Some("src/lib.rs"));

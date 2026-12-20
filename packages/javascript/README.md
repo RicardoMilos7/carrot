@@ -167,3 +167,40 @@ It checks exact-limit and oversized payloads, offset views, typed failures,
 UTF-8/NUL and binary bytes, timeout of running code and open handles, and
 native ownership across repeated calls. It does not substitute for running on
 macOS/Windows or with worker threads.
+
+## npm dependencies (#1973)
+
+```toml
+[foreign.npm]
+text_utils = { package = "your-package", version = "1.2.3" }
+```
+
+Run `carrot fetch`, commit `carrot.foreign.lock`, and import `text_utils`
+from Carrot. Prepare a browser project with
+`carrot fetch --target wasm32-browser` and build that target. The LSP reads
+prepared bindings without contacting the registry or running JavaScript.
+Binding docs include TypeScript source locations. Set `types` to a separate
+exact `package@version` when a library does not ship its own declarations,
+or `export` to an exact `"./subpath"`. Node.js 20+ is required for static npm
+preparation (`CARROT_NPM_NODE` overrides the executable).
+
+Generated calls cover simple exported functions and constants, primitives,
+labelled records, arrays, optional/null values, byte buffers, and promise
+results. Native calls are checked named JSON operations in a separate Node
+process; use a host adapter for a persistent process, callbacks, classes,
+and signatures that cannot be represented without semantic guessing. A
+non-browser alias provides `npm_entry_path()` to an explicit trusted host
+adapter, such as the
+[Express social feed](../../examples/foreign-social/express/README.md).
+The entry is a local cache path, not a redistributable runtime path.
+
+Browser calls return a typed `NpmPending<T>`; poll without blocking, or detach
+a browser ticket to carry it across Wasm entries and use
+`poll_npm_ticket<T>(ticket)`. Browser targets support freestanding ESM modules
+with literal relative imports. CommonJS, bare imports, Node builtins, dynamic
+imports, and `wasm32-wasi` are not silently treated as browser-compatible.
+Ship the generated `carrot-npm-*` web bundle alongside the `.wasm` and `.mjs`.
+Importing an npm package into your app executes that package, so use packages
+you trust; fetching, checking, and indexing do not execute package code.
+
+Run resolver and transport checks with `node --test packages/javascript/npm/test.mjs`.

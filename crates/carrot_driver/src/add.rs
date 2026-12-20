@@ -28,6 +28,9 @@ struct AddArgs {
 /// `carrot add`. Exit status 2 for a usage error, 1 when the dependency cannot be added; on failure neither
 /// `carrot.toml` nor `carrot.lock` changes.
 pub(crate) fn run(argv: &[String]) -> ExitCode {
+    if crate::foreign::edit::handles(argv) {
+        return crate::foreign::edit::run(argv, true);
+    }
     let official = carrot_query::package::official_names();
     let args = match parse(argv, &official) {
         Ok(Some(args)) => args,

@@ -1,4 +1,4 @@
-//! Exercise the real language server, without a registry, package manager or generated process on its PATH.
+//! Exercise the real language server using local snapshots, without preparing or running a foreign dependency.
 
 mod common;
 
@@ -11,8 +11,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const BINDING: &str = "/// Adds two numbers, as declared by the upstream library.\npub fn add(value: i32, offset: i32): i32 {\n    value + offset\n}\n";
-const MAIN: &str = "fn main(): i32 {\n    0\n}\n";
-const EDIT: &str = "use foreign_math\n\nfn main(): i32 {\n    foreign_math.add(2, 3)\n}\n";
+const MAIN: &str = "fn main() {}\n";
+const EDIT: &str = "use foreign_math\n\nfn main() {\n    assert(foreign_math.add(2, 3) == 5)\n}\n";
 const ORIGIN: &str =
     "// Upstream package types.\n/* 🥕 */ export function add(value: number, offset: number): number;\n";
 
@@ -112,6 +112,11 @@ fn unsaved_imports_have_typed_completion_signature_docs_and_verified_definitions
     let uri = project.open(&mut client);
     client.diagnostics(&uri, |_| true);
     client.change(&uri, 2, EDIT);
+    let diagnostics = client.diagnostics(&uri, |p| p.get("version").as_i64() == Some(2));
+    assert!(
+        diagnostics.iter().all(|d| d.get("severity").as_u32() != Some(1)),
+        "verified bindings must also type-check: {diagnostics:?}"
+    );
 
     let completion = client.call("textDocument/completion", client.at(&uri, EDIT, "foreign_math.add", 0, 13));
     assert!(labels(&completion).contains(&"add"), "{}", completion.to_text());

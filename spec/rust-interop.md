@@ -208,3 +208,61 @@ async functions, borrowed return values other than a primitive from a method, Ru
 crates through `[rust.crates]` rather than their own `Cargo.toml`, and a second Rust version in one program are
 skipped or refused today. The macOS and Windows paths of the build step (the system libraries, `crt-static`) follow the
 Linux design and have not been run.
+
+## RI11. Published crates
+
+Use `[foreign.crates]` for crates.io packages. This is separate from the
+existing path-based `[rust.crates]` table:
+
+```toml
+[rust]
+toolchain = "1.100.0"
+
+[foreign.crates]
+cpu_count = { package = "num_cpus", version = "=1.17.0" }
+```
+
+The left side is the module name in Carrot. `package` defaults to that
+name; an inline table also supports `features = ["..."]` and
+`default-features = false`. Use a quoted Cargo version requirement, or the
+same requirement as `version` in the inline table. A credential-free sparse
+HTTPS index can be selected with `registry`; an absolute `file://` index is
+available for offline fixtures. One declaration resolves one registry;
+dependencies on another registry are refused.
+
+`carrot fetch` reads sparse metadata and verifies the selected `.crate`
+archives without executing code. The graph records versions, URLs, SHA-256
+digests, and dependency edges in `carrot.foreign.lock`. Commit it; use
+`--locked` in CI. `--offline` uses the project's verified archive cache
+and does not contact the network. The resolver ignores development
+dependencies, respects the toolchain minimum, and only reuses a yanked
+release if it was already pinned with the same digest. It includes portable
+normal and build dependency edges from the index, including target-specific
+ones; Cargo then builds just the dependencies needed by the host target.
+Incompatible version lines can coexist in the verified graph.
+
+A trusted native build uses the pinned Rust toolchain, generates the same
+C-ABI shim as RI3–RI6, and links it from a Cargo directory source containing
+only verified archives. The subprocess runs offline. Like the path
+workflow, native Cargo build scripts and procedural macros may execute:
+only use crates you trust, and grant the entry package's `[build] allow`
+before a transitive Carrot dependency can compile its Rust crates. Fetching,
+checking, and language-server requests do not execute Cargo build scripts.
+On a cold cache, run one trusted build to generate the Rust bindings; the
+language server uses those cached signatures and public rustdoc comments
+thereafter. Install Cargo/Rust and curl before starting; the compiler does
+not install tools.
+
+```carrot
+use cpu_count.num_cpus_get
+
+fn main() {
+    println("Logical CPUs: {}", unsafe { num_cpus_get() })
+}
+```
+
+This projects C-compatible APIs, not every Rust signature. Unrepresentable
+items are noted in the binding and not called through unchecked casts.
+The `examples/foreign-social/axum` example combines a direct crates.io
+binding with a checked-in, typed native facade for Axum's generic and
+asynchronous server API.

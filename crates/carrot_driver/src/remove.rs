@@ -6,6 +6,9 @@ use std::process::ExitCode;
 /// `carrot remove <name> [--manifest-path <path>]`. Exit status 2 for a usage error, 1 when the dependency
 /// cannot be removed; on failure neither `carrot.toml` nor `carrot.lock` changes.
 pub(crate) fn run(argv: &[String]) -> ExitCode {
+    if crate::foreign::edit::handles(argv) {
+        return crate::foreign::edit::run(argv, false);
+    }
     let mut name: Option<String> = None;
     let mut manifest: Option<PathBuf> = None;
     let mut it = argv.iter();

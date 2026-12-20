@@ -1,0 +1,135 @@
+import { strict as assert } from "node:assert";
+import { createHash } from "node:crypto";
+import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { gzipSync } from "node:zlib";
+import { test } from "node:test";
+import { version, range } from "./semver.mjs";
+import { unpack } from "./registry.mjs";
+import { declarations } from "./bindings.mjs";
+import { prepare } from "./prepare.mjs";
+
+function tar(rows) {
+  const blob = [];
+  for (const [name, text, type = "0"] of rows) {
+    const h = Buffer.alloc(512), b = Buffer.from(text);
+    h.write(name); h.write("0000600\0", 100); h.write("0000000\0", 108); h.write("0000000\0", 116);
+    h.write(b.length.toString(8).padStart(11, "0") + "\0", 124); h.fill(32, 148, 156);
+    h.write(type, 156); h.write("ustar\0", 257); h.write("00", 263);
+    h.write(h.reduce((a, x) => a + x, 0).toString(8).padStart(6, "0") + "\0 ", 148);
+    blob.push(h, b, Buffer.alloc((512 - (b.length % 512)) % 512));
+  }
+  return gzipSync(Buffer.concat([...blob, Buffer.alloc(1024)]));
+}
+
+const declaration = `export interface Post { author: string; tags: string[]; active?: boolean; }
+/** Sanitize and normalize a post before display. */
+export declare function normalize(post: Post, prepend?: string): Promise<Post>;
+export declare function binary(bytes: Uint8Array): Uint8Array;
+export declare const major: number;
+export declare function invalid(callback: (x: number) => void): void;
+`;
+
+async function fixture(t) {
+  const root = await mkdtemp(join(tmpdir(), "carrot-npm-test-"));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  const registry = join(root, "registry"), artifacts = join(root, "artifacts");
+  await mkdir(registry); await mkdir(artifacts);
+  const base = pathToFileURL(registry + "/").href;
+  async function publish(pkg, files) {
+    const bytes = tar([["package/package.json", JSON.stringify(pkg)],
+      ...Object.entries(files).map(([name, body]) => ["package/" + name, body])]);
+    await writeFile(join(registry, pkg.name + ".tgz"), bytes);
+    const dist = {tarball: base + pkg.name + ".tgz", integrity: "sha512-" + createHash("sha512").update(bytes).digest("base64")};
+    await writeFile(join(registry, pkg.name), JSON.stringify({name: pkg.name, versions: {[pkg.version]: {...pkg,dist}}}));
+  }
+  await publish({name: "leaf", version: "2.1.1", main: "index.cjs"}, {"index.cjs": "module.exports = true;"});
+  await publish({name: "fixture", version: "1.0.0", type: "module", types: "index.d.ts",
+    exports: {browser:"./web.mjs", default:"./index.mjs"},
+    scripts: {preinstall: "node -e 'process.exit(51)'"}, dependencies: {leaf: "^2.0.0"}}, {
+    "index.mjs": `import native from 'leaf';
+      export const major = native ? 9 : 0;
+      export const binary = b => Uint8Array.from(b).reverse();
+      export const normalize = async (p, prefix = '') => ({author: prefix + p.author, tags: p.tags, active: p.active ?? true});`,
+    "web.mjs": `export {active as major} from './version.mjs';
+      export const binary = b => Uint8Array.from(b).reverse();
+      export const normalize = async (p, prefix = '') => ({author: prefix + p.author, tags: p.tags, active: p.active ?? true});`,
+    "version.mjs": "export const active = 11;", "index.d.ts": declaration,
+  });
+  const request = {alias: "fixture", package: "fixture", version: "1.0.0", target: "x86_64-unknown-linux-gnu",
+    options: {registry: base}, previous: [], artifacts, locked: false, offline: true, build:true};
+  return {root, registry, request, out: join(root, "result")};
+}
+
+test("npm semver handles exact, range, wildcard, unions and prerelease exclusion", () => {
+  for (const [expr, value, expected] of [
+    ["1.2.3", "1.2.3", true], ["^0.2.1", "0.3.0", false], ["^1.2.3", "1.9.9", true],
+    ["1.1 - 2.0", "2.0.9", true], ["1.x || ~3.1", "3.1.8", true],
+    [">=1.0.0 <2.0.0", "1.5.0-rc.1", false], [">=1.0.0-rc.1", "1.0.0-rc.2", true],
+  ]) assert.equal(range(expr)(version(value)), expected, `${expr} ${value}`);
+});
+
+test("reject traversal and nonregular tar members", () => {
+  for (const row of [["package/../../x", "x"], ["package/link", "", "2"], ["package/name.node","x"],
+    ["package/aux.txt","x"], ["/absolute", "x"]]) {
+    assert.throws(() => unpack(tar([row])));
+  }
+  assert.throws(() => unpack(tar([["package/A", "x"],["package/a","y"]])));
+});
+
+test("conservative TS binds simple records/promises and reports complex signatures", () => {
+  const parsed = declarations(declaration);
+  assert.deepEqual(parsed.items.map(x => x.name), ["normalize","binary","major"]);
+  assert.deepEqual(parsed.items[0].origin, {file:"index.d.ts",line:3,column:25});
+  assert.match(parsed.items[0].docs, /normalize a post/);
+  assert.match(parsed.notes.join("\n"), /invalid: unrepresentable/);
+  assert.equal(parsed.records[0].fields[1].type.kind, "array");
+  assert.equal(parsed.records[0].fields[2].type.kind, "option");
+});
+
+test("native npm aliases use hashed local archives; lock replays and host calls are typed", async t => {
+  const {request, out} = await fixture(t);
+  const result = await prepare(request, out);
+  assert.equal(result.artifacts.length, 2);
+  assert.deepEqual(result.artifacts[0].dependencies, ["node_modules/leaf"]);
+  assert.match(result.source, /npm_entry_path/);
+  assert.match(result.source, /fn normalize\(post: Post, prepend: Option<String> = Option.None\): Result<Post>/);
+  assert.equal(result.origins[0].column, 25);
+  const adapter = await import(pathToFileURL(join(result.runtime,"..","adapter.mjs")).href);
+  assert.deepEqual({...await adapter.normalize({author:"土🌱",tags:["first"],active:null},null)}, {author:"土🌱",tags:["first"],active:true});
+  assert.deepEqual(await adapter.binary([0,2,255]), [255,2,0]);
+  assert.equal(await adapter.major(), 9);
+  await assert.rejects(() => adapter.binary([256]), /Uint8Array/);
+  await assert.rejects(() => adapter.normalize({author:"a",tags:6},null), /array/);
+  const locked = {...request, previous: result.artifacts, locked:true};
+  assert.equal((await prepare(locked,out)).source, result.source);
+  await writeFile(join(result.runtime,"injected.mjs"), "throw new Error('injected')");
+  await assert.rejects(() => prepare(locked,out), /tree content changed/);
+});
+
+test("verify locked artifact freshness and refuse edge drift", async t => {
+  const {request,out,registry} = await fixture(t);
+  const first = await prepare({...request,build:false},out);
+  await writeFile(join(registry,"leaf"),"unavailable");
+  const next = join(request.artifacts,"alt");
+  await mkdir(next);
+  await prepare({...request,artifacts:next,previous:first.artifacts,locked:true,build:false},out);
+  await assert.rejects(() => prepare({...request,previous:first.artifacts.map(a => ({...a, dependencies:[]})),locked:true,build:false},out), /edge drift/);
+  await writeFile(join(request.artifacts,first.artifacts[0].sha256+".tgz"), "bad archive");
+  await assert.rejects(() => prepare({...request,previous:first.artifacts,locked:true},out), /digest mismatch/);
+});
+
+test("browser ESM installs checked promises without loading Node or lifecycle scripts", async t => {
+  const {request,out} = await fixture(t);
+  const result = await prepare({...request,target:"wasm32-browser"},out);
+  assert.match(result.source, /NpmPending<Post>/);
+  assert.match(result.browser, /adapter\.mjs$/);
+  const {functions} = await import(pathToFileURL(result.browser).href);
+  assert.deepEqual(Object.keys(functions), ["npm.fixture.normalize","npm.fixture.binary","npm.fixture.major"]);
+  const response = await functions["npm.fixture.normalize"](Buffer.from('[{"author":"🌱","tags":[]},"post:"]'));
+  assert.deepEqual(JSON.parse(new TextDecoder().decode(response)), {author:"post:🌱",tags:[],active:true});
+  await assert.rejects(() => functions["npm.fixture.major"](Buffer.from("{}")), /argument array/);
+  await assert.rejects(() => prepare({...request,target:"wasm32-wasi"},out), /unsupported/);
+});

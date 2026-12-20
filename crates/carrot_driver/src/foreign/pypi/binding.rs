@@ -210,7 +210,10 @@ fn signature(text: &str) -> Result<Function, String> {
         .map_or_else(|| (text.strip_prefix("def ").unwrap_or(text), false), |t| (t, true));
     let (name, body) = text.split_once('(').ok_or("missing parameter list")?;
     let name = name.trim();
-    if !identifier(name) || TokenKind::keyword(name).is_some() || matches!(name, "call" | "distribution") {
+    if !identifier(name)
+        || TokenKind::keyword(name).is_some()
+        || matches!(name, "call" | "distribution" | "python_import_path")
+    {
         return Err("private, reserved or nonportable function name".into());
     }
     let remaining = body_without_colon(body)?.trim();
@@ -454,6 +457,11 @@ pub(super) fn generate(
         literal(&adapter),
         literal(&site),
         literal(python)
+    );
+    let _ = writeln!(
+        ct,
+        "\n/// Directory containing the verified, isolated wheel import root.\nfn python_import_path(): str {{ {} }}",
+        literal(&site)
     );
     ct.push_str(
         "\npriv struct CarrotPythonCall<T>: Serialize {\n    name: String,\n    arguments: T,\n}\n\n\

@@ -1,0 +1,9 @@
+[package]
+name = "foreign_social_fastapi"
+version = "0.1.0"
+edition = "2027"
+
+[foreign.pypi]
+# These explicit wheel tags describe the Linux x86_64 glibc deployment in this example.
+fastapi = { version = "0.115.12", python = "3.12.16", module = "fastapi.encoders", wheel_tags = ["cp312-cp312-manylinux_2_17_x86_64", "cp312-cp312-manylinux_2_28_x86_64", "cp312-abi3-manylinux_2_17_x86_64", "py3-none-any"] }
+uvicorn = { version = "0.34.3", python = "3.12.16" }

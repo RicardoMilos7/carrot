@@ -258,12 +258,13 @@ export async function prepare(request, out) {
     }
     await ensureExact(origin, defs.files.get(dts));
   }
-  const generated = carrotBindings(bindings, {alias, browser, adapter, node: process.execPath});
+  const entryPath = !browser ? join(dest, "modules", "node_modules", name, entry) : null;
+  const generated = carrotBindings(bindings, {alias, browser, adapter, node: process.execPath, entryPath});
   const inputs = lock.map(x => join(cache, x.sha256 + ".tgz"));
   if (origin) inputs.push(origin);
   return {source: generated, artifacts: lock, origin, inputs, browser: browserAdapter,
     runtime: !browser && request.build ? join(dest, "modules") : null, entry,
-    origins: origin ? bindings.items.map(item => ({item: item.name, file: origin, line: item.origin.line, column: 1})) : []};
+    origins: origin ? bindings.items.map(item => ({item: item.name, file: origin, line: item.origin.line, column: item.origin.column})) : []};
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

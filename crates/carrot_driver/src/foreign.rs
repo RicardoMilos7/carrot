@@ -14,6 +14,7 @@ use carrot_query::package::foreign::{Dependency, Kind, OptionValue};
 
 // Each provider owns just its resolver and generator, while the driver owns the durable lock and index.
 mod crates;
+pub(crate) mod edit;
 mod maven;
 mod npm;
 mod pypi;
@@ -412,18 +413,27 @@ fn encode_origins(origins: Vec<Origin>, target_cache: &Path, alias: &str) -> Res
     Ok(results)
 }
 
+fn resolve_provider(dep: &Dependency, context: &Context<'_>) -> Result<Prepared, String> {
+    match dep.kind {
+        Kind::Npm => npm::prepare(dep, context),
+        Kind::Pypi => pypi::prepare(dep, context),
+        Kind::Crates => crates::prepare(dep, context),
+        Kind::Maven => maven::prepare(dep, context),
+    }
+}
+
 pub(super) fn prepare_project(
     project: &Path,
     manifest: &carrot_query::package::Manifest,
     target: &str,
     mode: Mode,
 ) -> Result<Outcome, String> {
-    prepare_with(project, manifest, target, mode, |dep, context| match dep.kind {
-        Kind::Npm => npm::prepare(dep, context),
-        Kind::Pypi => pypi::prepare(dep, context),
-        Kind::Crates => crates::prepare(dep, context),
-        Kind::Maven => maven::prepare(dep, context),
-    })
+    prepare_with(project, manifest, target, mode, resolve_provider)
+}
+
+struct Edit<'a> {
+    before: &'a [u8],
+    after: &'a [u8],
 }
 
 fn prepare_with(
@@ -431,13 +441,24 @@ fn prepare_with(
     manifest: &carrot_query::package::Manifest,
     target: &str,
     mode: Mode,
+    provider: impl FnMut(&Dependency, &Context<'_>) -> Result<Prepared, String>,
+) -> Result<Outcome, String> {
+    prepare_or_edit(project, manifest, target, mode, None, provider)
+}
+
+fn prepare_or_edit(
+    project: &Path,
+    manifest: &carrot_query::package::Manifest,
+    target: &str,
+    mode: Mode,
+    edit: Option<Edit<'_>>,
     mut provider: impl FnMut(&Dependency, &Context<'_>) -> Result<Prepared, String>,
 ) -> Result<Outcome, String> {
     if let Some(dep) = manifest.foreign.iter().find(|dep| !dep.kind.supports_target(target)) {
         return Err(unsupported(&project.join("carrot.toml"), dep, target));
     }
     let declarations: Vec<&Dependency> = manifest.foreign.iter().collect();
-    if declarations.is_empty() {
+    if declarations.is_empty() && edit.is_none() {
         return Ok(Outcome::default());
     }
     if !component(target) || declarations.len() > 256 {
@@ -448,9 +469,15 @@ fn prepare_with(
     let cache = cache_dir(&project, Path::new(CACHE))?;
     let _guard = preparation_guard(&cache)?;
     let target_cache = cache_dir(&cache, Path::new(target))?;
-    let manifest_bytes = read_bounded(&path, MANIFEST_LIMIT)?;
+    let disk_manifest = read_bounded(&path, MANIFEST_LIMIT)?;
+    if let Some(edit) = &edit
+        && (edit.before != disk_manifest || edit.after.len() > MANIFEST_LIMIT)
+    {
+        return Err("carrot.toml changed during the edit or exceeds the size limit".into());
+    }
+    let manifest_bytes = edit.as_ref().map_or(disk_manifest.as_slice(), |edit| edit.after);
     let authoritative = carrot_query::package::parse_manifest_text(
-        std::str::from_utf8(&manifest_bytes).map_err(|_| "invalid manifest UTF-8")?,
+        std::str::from_utf8(manifest_bytes).map_err(|_| "invalid manifest UTF-8")?,
         &path,
     )?;
     if authoritative.foreign != manifest.foreign {
@@ -565,7 +592,7 @@ fn prepare_with(
         return Err(format!("{} exceeds the size limit", lock_path.display()));
     }
     // Generated modules use content-addressed paths, so the prior index and lock survive a failed/partial prepare.
-    let manifest_sha256 = digest(&manifest_bytes);
+    let manifest_sha256 = digest(manifest_bytes);
     let lock_sha256 = digest(&lock_bytes);
     let index = Json::obj()
         .with("schema", SCHEMA)
@@ -576,11 +603,23 @@ fn prepare_with(
     if index.len() > 2 * 1024 * 1024 {
         return Err("foreign dependency binding index exceeds the size limit".into());
     }
-    if read_bounded(&path, MANIFEST_LIMIT)? != manifest_bytes || read_lock_if_present(&lock_path)? != previous_bytes {
+    if read_bounded(&path, MANIFEST_LIMIT)? != disk_manifest || read_lock_if_present(&lock_path)? != previous_bytes {
         return Err("carrot.toml or carrot.foreign.lock changed during preparation; retry the command".into());
     }
-    if !mode.locked {
-        atomic_write(&lock_path, &lock_bytes)?;
+    if edit.is_some() {
+        // Manifest and lock are the project data; the cache index remains a rebuildable derivative. No project
+        // file is published until all provider validation and generated-source preparation has succeeded.
+        atomic_write(&path, manifest_bytes)?;
+    }
+    if !mode.locked
+        && let Err(why) = atomic_write(&lock_path, &lock_bytes)
+    {
+        if edit.is_some()
+            && let Err(restore) = atomic_write(&path, &disk_manifest)
+        {
+            return Err(format!("{why}; restoring carrot.toml also failed: {restore}"));
+        }
+        return Err(why);
     }
     atomic_write(&target_cache.join("index.json"), index.as_bytes())?;
     if before != lock && !previous_bytes.is_empty() {

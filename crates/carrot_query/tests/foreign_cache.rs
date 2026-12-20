@@ -31,7 +31,7 @@ impl Project {
         let manifest = dir.join("carrot.toml");
         fs::create_dir_all(index.parent().unwrap()).unwrap();
         fs::create_dir(dir.join("src")).unwrap();
-        fs::write(dir.join("src/main.ct"), "fn main(): i32 { 0 }\n").unwrap();
+        fs::write(dir.join("src/main.ct"), "fn main() {}\n").unwrap();
         fs::write(&lock, "test lock\n").unwrap();
         fs::write(&manifest, MANIFEST).unwrap();
         Self { dir, index, lock, manifest }

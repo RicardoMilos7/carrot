@@ -1,0 +1,226 @@
+//! Comment-preserving package-manager edits. Resolution always sees the proposed manifest in memory first.
+
+use std::{path::PathBuf, process::ExitCode};
+
+use carrot_query::package::{foreign::source_range, parse_manifest_text, strip_comment};
+use carrot_tir::target::Target;
+
+use super::*;
+
+pub(crate) fn handles(argv: &[String]) -> bool {
+    argv.iter().any(|arg| arg == "--foreign" || arg.starts_with("--foreign="))
+}
+
+#[derive(Default)]
+struct Args {
+    kind: Option<Kind>,
+    alias: Option<String>,
+    package: Option<String>,
+    version: Option<String>,
+    manifest: Option<PathBuf>,
+    target: Option<Target>,
+    options: Vec<(String, String)>,
+    features: Vec<String>,
+    default_features: Option<bool>,
+    offline: bool,
+}
+
+fn parse(argv: &[String], add: bool) -> Result<Option<Args>, String> {
+    let mut args = Args::default();
+    let mut iter = argv.iter();
+    while let Some(arg) = iter.next() {
+        let (opt, inline) = arg
+            .split_once('=')
+            .filter(|(opt, _)| opt.starts_with("--"))
+            .map_or((arg.as_str(), None), |(key, value)| (key, Some(value)));
+        let mut value =
+            || inline.or_else(|| iter.next().map(String::as_str)).ok_or_else(|| format!("`{opt}` requires a value"));
+        match opt {
+            "-h" | "--help" if inline.is_none() => return Ok(None),
+            "--foreign" if args.kind.is_none() => {
+                args.kind = Some(Kind::from_name(value()?).ok_or("expected npm, pypi, crates, or maven")?);
+            }
+            "--package" if add && args.package.is_none() => args.package = Some(value()?.into()),
+            "--version" if add && args.version.is_none() => args.version = Some(value()?.into()),
+            "--manifest-path" if args.manifest.is_none() => args.manifest = Some(PathBuf::from(value()?)),
+            "--target" if args.target.is_none() => args.target = Some(Target::parse(value()?)?),
+            "--offline" if inline.is_none() => args.offline = true,
+            "--features" if add => args.features.extend(carrot_query::features::split_request(value()?)),
+            "--no-default-features" if add && inline.is_none() => args.default_features = Some(false),
+            "--foreign-option" if add => {
+                let (key, value) = value()?.split_once('=').ok_or("expected --foreign-option key=TOML-value")?;
+                if !key.bytes().all(|c| c.is_ascii_lowercase() || c == b'-' || c == b'_')
+                    || key.is_empty()
+                    || matches!(key, "package" | "version")
+                    || value.is_empty()
+                    || value.chars().any(char::is_control)
+                    || strip_comment(value) != value
+                {
+                    return Err("invalid --foreign-option: expected a key and one uncommented TOML value".into());
+                }
+                args.options.push((key.into(), value.into()));
+            }
+            _ if opt.starts_with('-') => return Err(format!("unknown, repeated, or inapplicable option `{arg}`")),
+            _ if args.alias.is_none() => args.alias = Some(arg.clone()),
+            _ => return Err(format!("unexpected argument `{arg}`")),
+        }
+    }
+    let alias = args.alias.as_deref().ok_or("give the Carrot import alias")?;
+    if !carrot_query::package::is_ident(alias) {
+        return Err(format!("`{alias}` is not a Carrot module identifier"));
+    }
+    if args.kind.is_none() {
+        return Err("select a registry with --foreign npm|pypi|crates|maven".into());
+    }
+    if add && args.version.is_none() {
+        return Err("give a version requirement with --version".into());
+    }
+    Ok(Some(args))
+}
+
+fn entry(args: &Args) -> String {
+    use carrot_query::lockfile::quote;
+    let version = quote(args.version.as_deref().expect("checked add arguments"));
+    if args.package.is_none() && args.options.is_empty() && args.features.is_empty() && args.default_features.is_none()
+    {
+        return version;
+    }
+    let mut fields = Vec::new();
+    if let Some(package) = &args.package {
+        fields.push(format!("package = {}", quote(package)));
+    }
+    fields.push(format!("version = {version}"));
+    for (key, value) in &args.options {
+        fields.push(format!("{key} = {value}"));
+    }
+    if !args.features.is_empty() {
+        let items: Vec<_> = args.features.iter().map(|name| quote(name)).collect();
+        fields.push(format!("features = [{}]", items.join(", ")));
+    }
+    if args.default_features.is_some() {
+        fields.push("default-features = false".into());
+    }
+    format!("{{ {} }}", fields.join(", "))
+}
+
+fn edited_text(before: &str, path: &Path, args: &Args, add: bool) -> Result<(String, bool), String> {
+    let manifest = parse_manifest_text(before, path)?;
+    let kind = args.kind.expect("checked registry");
+    let alias = args.alias.as_deref().expect("checked alias");
+    let section = format!("foreign.{}", kind.name());
+    if let Some(previous) = manifest.foreign.iter().find(|d| d.alias == alias) {
+        if previous.kind != kind {
+            return Err(format!("`{alias}` is declared in [foreign.{}], not [{section}]", previous.kind.name()));
+        }
+        let span = source_range(before, previous.line).ok_or("cannot locate the declaration to edit")?;
+        let original = &before[span.clone()];
+        let indentation = &original[..original.len() - original.trim_start().len()];
+        let value = original.trim_end_matches(['\r', '\n']);
+        let without_comment = strip_comment(value);
+        let suffix = &value[without_comment.trim_end().len()..];
+        let line_end = &original[value.len()..];
+        let mut proposed = before[..span.start].to_owned();
+        if add {
+            proposed.push_str(indentation);
+            proposed.push_str(&format!("{alias} = {}", entry(args)));
+            proposed.push_str(suffix);
+            proposed.push_str(line_end);
+        } else if let Some(at) = suffix.find('#') {
+            proposed.push_str(indentation);
+            proposed.push_str(&suffix[at..]);
+            proposed.push_str(line_end);
+        }
+        proposed.push_str(&before[span.end..]);
+        return Ok((proposed, true));
+    }
+    if !add {
+        return Err(format!("[{section}] has no dependency called `{alias}`"));
+    }
+    if manifest.deps.iter().chain(&manifest.dev_deps).any(|dep| dep.name == alias)
+        || manifest.rust.crates.iter().any(|(name, _)| name == alias)
+    {
+        return Err(format!("`{alias}` already names another dependency"));
+    }
+    Ok(carrot_pkg::add::set_dependency_in(before, alias, &entry(args), &section))
+}
+
+pub(crate) fn run(argv: &[String], add: bool) -> ExitCode {
+    let command = if add { "add" } else { "remove" };
+    let args = match parse(argv, add) {
+        Ok(Some(args)) => args,
+        Ok(None) => {
+            crate::cli::print_help(command);
+            return ExitCode::SUCCESS;
+        }
+        Err(why) => return crate::cli::usage_error(command, &why),
+    };
+    let alias = args.alias.as_deref().expect("checked alias");
+    let result = (|| {
+        let project = crate::add::manifest_dir(args.manifest.as_deref())?;
+        let path = project.join("carrot.toml");
+        let before = read_bounded(&path, MANIFEST_LIMIT)?;
+        let text = std::str::from_utf8(&before).map_err(|_| "invalid manifest UTF-8")?;
+        let (proposed, replaced) = edited_text(text, &path, &args, add)?;
+        let manifest = parse_manifest_text(&proposed, &path)?;
+        let target = args.target.unwrap_or_else(Target::host);
+        let mode = Mode {
+            offline: crate::effective_offline(args.offline, &project),
+            locked: false,
+            build: false,
+            release: false,
+        };
+        let edit = Edit { before: &before, after: proposed.as_bytes() };
+        prepare_or_edit(&project, &manifest, target.triple(), mode, Some(edit), resolve_provider)?;
+        Ok::<bool, String>(replaced)
+    })();
+    match result {
+        Ok(replaced) => {
+            let action = if !add {
+                "Removed"
+            } else if replaced {
+                "Replaced"
+            } else {
+                "Added"
+            };
+            println!("{action} foreign dependency `{alias}`");
+            ExitCode::SUCCESS
+        }
+        Err(why) => {
+            eprintln!("error[{}]: {why}", carrot_diag::Code::FOREIGN_DEPENDENCY.0);
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edit_replaces_only_the_foreign_declaration_and_preserves_comments() {
+        let manifest = "[package]\r\nname = \"app\"\r\n\r\n[foreign.npm]\r\n# its own line\r\n  kit = {\r\n    package=\"@org/old\",\r\n    version=\"1\"\r\n  } # same line\r\n\r\n[lint]\r\n";
+        let args =
+            Args { kind: Some(Kind::Npm), alias: Some("kit".into()), version: Some("2".into()), ..Args::default() };
+        let (changed, already) = edited_text(manifest, Path::new("carrot.toml"), &args, true).unwrap();
+        assert!(already);
+        assert!(changed.contains("# its own line\r\n  kit = \"2\" # same line\r\n"));
+        assert!(changed.ends_with("\r\n[lint]\r\n"));
+        let (removed, _) = edited_text(&changed, Path::new("carrot.toml"), &args, false).unwrap();
+        assert!(removed.contains("# its own line\r\n  # same line\r\n"));
+    }
+
+    #[test]
+    fn option_parsing_does_not_permit_new_statements_or_override_the_package_selector() {
+        let cmd = |option: &str| {
+            ["kit", "--foreign=pypi", "--version=1", "--foreign-option", option]
+                .iter()
+                .map(|arg| (*arg).into())
+                .collect::<Vec<String>>()
+        };
+        for value in ["python=\"3.12.16\"\n[build]", "package=\"other\"", "python=\"version\" # comment"] {
+            assert!(parse(&cmd(value), true).is_err());
+        }
+        let args = parse(&cmd("python=\"3.12.16\""), true).unwrap().unwrap();
+        assert_eq!(entry(&args), "{ version = \"1\", python = \"3.12.16\" }");
+    }
+}

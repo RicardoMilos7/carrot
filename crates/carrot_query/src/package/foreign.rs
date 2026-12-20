@@ -176,6 +176,16 @@ fn valid_name(kind: Kind, name: &str) -> bool {
     }
 }
 
+/// Byte range of a parsed one-based declaration, preserving its original LF or CRLF bytes.
+pub fn source_range(text: &str, line: usize) -> Option<std::ops::Range<usize>> {
+    let source = super::logical_lines(text).into_iter().find(|(n, _)| *n == line)?.1;
+    let count = source.split('\n').count();
+    let mut lines = text.split_inclusive('\n');
+    let start = lines.by_ref().take(line.checked_sub(1)?).map(str::len).sum();
+    let length: usize = lines.take(count).map(str::len).sum();
+    Some(start..start + length)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

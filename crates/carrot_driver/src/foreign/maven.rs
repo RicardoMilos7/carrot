@@ -1,7 +1,9 @@
 //! Static Maven resolution and JVM bindgen (#1976).
 //! Maven/Gradle and artifact-provided build logic are never run.
 
+#[path = "maven/bind.rs"]
 mod bind;
+#[path = "maven/xml.rs"]
 mod xml;
 
 use super::{Artifact, Context, Dependency, OptionValue, Prepared};
@@ -59,9 +61,9 @@ impl Coordinate {
 
     fn package(&self, extension: &str) -> String {
         if extension != "jar" || self.classifier.is_empty() {
-            format!("{}:{}@{extension}", self.group, self.name)
+            format!("{}:{}:{}@{extension}", self.group, self.name, self.version)
         } else {
-            format!("{}:{}:{}@{extension}", self.group, self.name, self.classifier)
+            format!("{}:{}:{}:{}@{extension}", self.group, self.name, self.classifier, self.version)
         }
     }
 
@@ -217,6 +219,10 @@ impl Repository {
 }
 
 fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    let info = fs::symlink_metadata(path).map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
+    if !info.is_file() || info.len() > limit {
+        return Err(format!("{} is not a regular Maven file within its size limit ({limit} bytes)", path.display()));
+    }
     let file = File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut bytes = Vec::new();
     file.take(limit + 1).read_to_end(&mut bytes).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -228,6 +234,25 @@ fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
 
 fn sha256_valid(digest: &str) -> bool {
     digest.len() == 64 && digest.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+fn reviewed_checksums(entries: &[String]) -> Result<BTreeMap<String, String>, String> {
+    let mut checksums = BTreeMap::new();
+    for entry in entries {
+        let (relative, hash) = entry.split_once('=').ok_or("Maven checksums require repository/path.ext=sha256")?;
+        if relative.len() > 1024
+            || !relative.contains('/')
+            || !relative.split('/').all(component)
+            || ![".pom", ".module", ".jar"].iter().any(|extension| relative.ends_with(extension))
+            || !sha256_valid(hash)
+        {
+            return Err(format!("invalid reviewed Maven checksum entry {entry:?}"));
+        }
+        if checksums.insert(relative.into(), hash.to_ascii_lowercase()).is_some() {
+            return Err(format!("duplicate reviewed Maven checksum for {relative}"));
+        }
+    }
+    Ok(checksums)
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -270,6 +295,7 @@ struct Resolve<'a, 'cx> {
     models: BTreeMap<Coordinate, Model>,
     stack: BTreeSet<Coordinate>,
     cached_paths: BTreeMap<String, PathBuf>,
+    reviewed: BTreeMap<String, String>,
 }
 
 impl Resolve<'_, '_> {
@@ -289,10 +315,23 @@ impl Resolve<'_, '_> {
             .previous
             .iter()
             .find(|row| row.package == package && row.version == coord.version && row.source == source);
-        let mut digest = pinned.map(|row| row.sha256.to_ascii_lowercase()).or_else(|| expected.map(str::to_string));
+        let reviewed = self.reviewed.get(&relative);
+        let mut digest = pinned
+            .map(|row| row.sha256.to_ascii_lowercase())
+            .or_else(|| reviewed.cloned())
+            .or_else(|| expected.map(str::to_ascii_lowercase));
+        if let Some(already) = self.artifacts.get(&source) {
+            if digest.is_some_and(|pinned| pinned != already.sha256) {
+                return Err(format!("conflicting Maven SHA-256 values for {source}"));
+            }
+            return read_file(&self.cached_paths[&source], limit).map(Some);
+        }
         if let Some(value) = digest.as_deref() {
             if !sha256_valid(value) {
                 return Err(format!("invalid SHA-256 lock value for {source}"));
+            }
+            if reviewed.is_some_and(|reviewed| value != reviewed) {
+                return Err(format!("locked SHA-256 differs from reviewed Maven checksum for {source}"));
             }
             if expected.is_some_and(|expected| !value.eq_ignore_ascii_case(expected)) {
                 return Err(format!("locked SHA-256 differs from Maven module metadata for {source}"));
@@ -320,7 +359,7 @@ impl Resolve<'_, '_> {
                 let sidecar = self
                     .repository
                     .read(&format!("{relative}.sha256"), 1024, self.cx.offline)?
-                    .ok_or_else(|| format!("Maven SHA-256 sidecar missing for {source}; use a verified mirror"))?;
+                    .ok_or_else(|| format!("Maven SHA-256 sidecar missing for {source}; use a verified mirror or declare a reviewed digest in checksums"))?;
                 let text =
                     std::str::from_utf8(&sidecar).map_err(|_| format!("invalid SHA-256 sidecar for {source}"))?;
                 let value = text
@@ -527,6 +566,7 @@ impl Resolve<'_, '_> {
         if candidates.len() != 1 {
             return Err(format!("ambiguous runtime variants in {location}; specify a Maven variant"));
         }
+        let explicit = variant.is_some();
         let variant = candidates[0];
         let files = variant.get("files").as_array();
         let expected = files
@@ -537,7 +577,10 @@ impl Resolve<'_, '_> {
         // Preserve Maven POM resolution by default; only the explicitly selected Gradle variant
         // controls dependency selection. Use module file hashes for either mode where possible.
         let mut dependencies = Vec::new();
-        if variant.get("dependencyConstraints").as_array().len() > 0 {
+        if !explicit {
+            return Ok(Some((dependencies, expected)));
+        }
+        if !variant.get("dependencyConstraints").as_array().is_empty() {
             return Err(format!(
                 "Maven Gradle runtime variant dependency constraints are not supported: {location}; use the POM"
             ));
@@ -559,7 +602,6 @@ impl Resolve<'_, '_> {
             }
             dependencies.push(Edge { coord: Coordinate::new(group, name, pin, "")?, exclusions: excluded });
         }
-        self.deps_for(coord, "module", dependencies.iter().map(|edge| edge.coord.package("jar")).collect());
         Ok(Some((dependencies, expected)))
     }
 
@@ -592,6 +634,11 @@ impl Resolve<'_, '_> {
                 self.get(&chosen, "jar", false, expected)?;
                 let source = self.repository.source(&chosen.file("jar"));
                 paths.push(self.cached_paths[&source].clone());
+                let mut dependencies = vec![chosen.package("pom")];
+                if self.artifacts.contains_key(&self.repository.source(&chosen.file("module"))) {
+                    dependencies.push(chosen.package("module"));
+                }
+                self.deps_for(&chosen, "jar", dependencies);
             }
             if let Some(parent) = from {
                 self.deps_for(&parent, "jar", vec![chosen.package("jar")]);
@@ -658,7 +705,7 @@ fn pom_edge(node: &xml::Node, model: &Model, managed: bool) -> Result<Edge, Stri
 }
 
 pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, String> {
-    let allowed = ["repository", "classifier", "variant", "exclusions", "classes", "jdk"];
+    let allowed = ["repository", "classifier", "variant", "exclusions", "classes", "jdk", "checksums"];
     if let Some(key) = dep.options.keys().find(|name| !allowed.contains(&name.as_str())) {
         return Err(format!("unknown Maven dependency option {key:?}"));
     }
@@ -674,6 +721,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
         inputs: BTreeSet::new(),
         models: BTreeMap::new(),
         stack: BTreeSet::new(),
+        reviewed: reviewed_checksums(options(dep, "checksums")?)?,
     };
     let jars = resolver.graph(root, option(dep, "variant")?, exclusions(options(dep, "exclusions")?)?)?;
     let out = bind::generate(dep, cx, &jars, options(dep, "classes")?, option(dep, "jdk")?)?;

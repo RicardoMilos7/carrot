@@ -1,6 +1,6 @@
 /** A conservative declaration reader. It never imports JavaScript or TypeScript package code. */
 const ident = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const reserved = new Set("as assert bench break c const continue defer else enum error false for fn if is js let match mut priv return self static struct test trait true type unsafe use where while".split(" "));
+const reserved = new Set("any as assert bench break c const continue defer else enum error extern false for fn if impl in interface is js let loop match mut orelse own priv return self Self static struct test trait true type unsafe use where while".split(" "));
 const primitive = {string: "String", number: "f64", boolean: "bool", Uint8Array: "List<u8>", ArrayBuffer: "List<u8>"};
 const MAX_TEXT = 2 * 1024 * 1024;
 const MAX_TOKENS = 100_000;
@@ -14,15 +14,15 @@ export function declarationName(name) {
 function tokens(text) {
   if (typeof text !== "string" || text.length > MAX_TEXT) throw new Error("npm declaration exceeds the binding limit");
   const out = [];
-  let pos = 0, line = 1, docs = "";
+  let pos = 0, line = 1, lineStart = 0, docs = "";
   const scan = /\s+|\/\*[^]*?\*\/|\/\/[^\n]*|"(?:[^"\\]|\\[^])*"|'(?:[^'\\]|\\[^])*'|`(?:[^`\\]|\\[^])*`|\.\.\.|=>|[A-Za-z_$][\w$]*|\d+(?:\.\d+)?|./gy;
   for (;;) {
     scan.lastIndex = pos;
     const m = scan.exec(text);
     if (!m) break;
     const value = m[0];
-    const start = line;
-    for (let i = 0; i < value.length; i++) if (value[i] === "\n") line++;
+    const start = line, column = pos - lineStart + 1;
+    for (let i = 0; i < value.length; i++) if (value[i] === "\n") { line++; lineStart = pos + i + 1; }
     pos = scan.lastIndex;
     if (/^\s/.test(value) || value.startsWith("//")) continue;
     if (value.startsWith("/*")) {
@@ -32,7 +32,7 @@ function tokens(text) {
       }
       continue;
     }
-    out.push({value, line: start, docs});
+    out.push({value, line: start, column, docs});
     docs = "";
     if (out.length > MAX_TOKENS) throw new Error("npm declaration exceeds the token limit");
   }
@@ -176,7 +176,7 @@ export function declarations(text, {path = "index.d.ts"} = {}) {
       if (!nameToken) break;
       const name = nameToken.value;
       const local = [...prefix, name];
-      const origin = {line: first.line, file: path, docs: first.docs || items[i].docs || ""};
+      const origin = {line: nameToken.line, column: nameToken.column, file: path, docs: first.docs || items[i].docs || ""};
       if (kind === "namespace" || kind === "module" || kind === "interface" || kind === "class" || kind === "enum") {
         let start = i + 2;
         while (start < items.length && !["{", ";"].includes(items[start].value)) start++;
@@ -254,13 +254,13 @@ export function declarations(text, {path = "index.d.ts"} = {}) {
     const same = functions.filter(g => g.local.join(".") === f.local.join("."));
     const args = f.args?.map(a => ({...a, type: mapped(a.type)}));
     const result = mapped(f.type);
-    if (!name || !result || !args || same.length !== 1 || args.some(a => !a.type || containsVoid(a.type) || a.type.kind === "promise")) {
+    if (!name || ["npm_entry_path", "NpmPending", "poll_npm_ticket"].includes(name) || !result || !args || same.length !== 1 || args.some(a => !a.type || containsVoid(a.type) || a.type.kind === "promise")) {
       note(f.line, f.local.join("."), same.length !== 1 ? "overloads require an explicit adapter" : f.reason);
     } else if (items.some(g => g.name === name)) {
       note(f.line, f.local.join("."), "binding name collision");
     } else {
       items.push({name, path, args, result: result.kind === "promise" ? result.item : result, constant: f.constant, docs: f.docs,
-        origin: {file: f.file, line: f.line}});
+        origin: {file: f.file, line: f.line, column: f.column}});
     }
     if (items.length > MAX_ITEMS) throw new Error("npm declaration exposes too many bindings");
   }
@@ -299,12 +299,15 @@ function ctLiteral(text) {
   return JSON.stringify(text.replaceAll("{", "{{").replaceAll("}", "}}"));
 }
 
-export function carrotBindings(bindings, {alias, browser, adapter, node}) {
+export function carrotBindings(bindings, {alias, browser, adapter, node, entryPath}) {
   const out = ["//! Generated from locked npm declarations. Do not edit."];
   for (const note of bindings.notes) out.push("// " + note.replace(/[\r\n]/g, " "));
+  if (entryPath) out.push("", "/// Entry of the locked npm dependency in the local build cache.",
+    "/// Use a Node/Bun host adapter for APIs needing objects, callbacks or persistent state.",
+    `fn npm_entry_path(): str { ${ctLiteral(entryPath)} }`, "");
   if (!bindings.records.length && !bindings.items.length) return out.join("\n") + "\n";
   if (bindings.items.length) {
-    if (browser) out.push("use browser.{Pending, request_text}", "use json");
+    if (browser) out.push("use browser.{Pending, Ticket, request_text}", "use json");
     else out.push("use javascript.{Arguments, Module}");
   }
   out.push("");
@@ -324,12 +327,23 @@ export function carrotBindings(bindings, {alias, browser, adapter, node}) {
       "        self.pending.id()",
       "    }",
       "",
+      "    fn detach(&mut self): Ticket {",
+      "        self.pending.detach()",
+      "    }",
+      "",
       "    fn poll(&mut self): Result<Option<T>> {",
       "        if let Option.Some(text) = self.pending.poll_text()? {",
       "            return Result.Ok(Option.Some(json.from_str<T>(text.as_str())?))",
       "        }",
       "        Result.Ok(Option.None)",
       "    }",
+      "}",
+      "",
+      "fn poll_npm_ticket<T: Deserialize>(ticket: Ticket): Result<Option<T>> {",
+      "    if let Option.Some(text) = ticket.poll_text()? {",
+      "        return Result.Ok(Option.Some(json.from_str<T>(text.as_str())?))",
+      "    }",
+      "    Result.Ok(Option.None)",
       "}",
       ""
     );

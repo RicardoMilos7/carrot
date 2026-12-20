@@ -1,0 +1,15 @@
+use fastapi
+use uvicorn
+
+fn main(): Result<()> {
+    // Call a real FastAPI function through the generated module. Its Python API
+    // uses Any, so we choose an explicit wire-safe signature for this call.
+    let arguments = List<String>.from(["Carrot 🌱".to_string()])
+    let text = fastapi.call<List<String>, String>("jsonable_encoder", arguments)?
+    assert_eq(text, "Carrot 🌱".to_string())
+
+    // The full server runs in Python, so ASGI state stays in that process.
+    println(fastapi.python_import_path())
+    println(uvicorn.python_import_path())
+    Result.Ok(())
+}

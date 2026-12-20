@@ -1,5 +1,8 @@
 annotation swift on fn
 annotation csharp on fn
+annotation javascript on fn
+annotation python on fn
+annotation kotlin on fn
 
 struct Post : Serialize, Deserialize {
     author: String,
@@ -7,7 +10,7 @@ struct Post : Serialize, Deserialize {
 }
 
 /// Apply one shared UTF-8 byte limit in the HTTP servers' Carrot domain layer.
-#[swift, csharp]
+#[swift, csharp, javascript, python, kotlin]
 fn make_post(author: String, body: String): Option<Post> {
     if author.len() == 0 || author.len() > 80 || body.len() == 0 || body.len() > 280 {
         return Option.None

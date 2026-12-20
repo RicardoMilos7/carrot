@@ -22,6 +22,7 @@ pub(super) struct Generated {
 
 struct Tools {
     java: PathBuf,
+    version: String,
     javap: PathBuf,
     javac: PathBuf,
     jar: PathBuf,
@@ -97,7 +98,7 @@ where
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    let collect = |task: std::thread::JoinHandle<std::io::Result<Vec<u8>>>| {
+    let collect = |task: std::thread::JoinHandle<std::io::Result<Vec<u8>>>| -> Result<String, String> {
         let out = task.join().map_err(|_| "JDK output reader panicked".to_string())?.map_err(|e| e.to_string())?;
         if out.len() as u64 > TOOL_OUTPUT {
             return Err("JDK tool output exceeded 4 MiB".into());
@@ -147,7 +148,7 @@ impl Tools {
         let javap = sibling("javap")?;
         let jar = sibling("jar")?;
         let javac = if building { sibling("javac")? } else { PathBuf::new() };
-        Ok(Self { java, javap, javac, jar })
+        Ok(Self { java, version, javap, javac, jar })
     }
 }
 
@@ -359,6 +360,23 @@ fn snake(text: &str) -> String {
     out
 }
 
+fn portable(path: &Path) -> Result<String, String> {
+    let path = path.to_str().ok_or("Maven paths must be representable as UTF-8")?;
+    if path.chars().any(char::is_control) {
+        return Err("Maven paths must not contain control characters".into());
+    }
+    #[cfg(windows)]
+    {
+        if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+            return Ok(format!(r"\\{unc}"));
+        }
+        if let Some(disk) = path.strip_prefix(r"\\?\") {
+            return Ok(disk.to_string());
+        }
+    }
+    Ok(path.to_string())
+}
+
 fn ct_string(value: &str) -> String {
     let mut out = String::from("\"");
     for ch in value.chars() {
@@ -377,9 +395,16 @@ fn ct_string(value: &str) -> String {
     out
 }
 
-fn uri(path: &Path) -> String {
-    let name = path.to_string_lossy().replace('\\', "/");
-    let mut out = if name.starts_with('/') { "file://".to_string() } else { "file:///".to_string() };
+fn uri(path: &Path) -> Result<String, String> {
+    let name = portable(path)?.replace('\\', "/");
+    let (prefix, name) = if cfg!(windows) && name.starts_with("//") {
+        ("file://", name.trim_start_matches('/'))
+    } else if name.starts_with('/') {
+        ("file://", name.as_str())
+    } else {
+        ("file:///", name.as_str())
+    };
+    let mut out = prefix.to_string();
     for byte in name.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/' | b':') {
             out.push(char::from(byte));
@@ -388,11 +413,11 @@ fn uri(path: &Path) -> String {
             write!(out, "%{byte:02X}").unwrap();
         }
     }
-    out
+    Ok(out)
 }
 
 fn manifest(jars: &[PathBuf]) -> Result<String, String> {
-    let class_path = jars.iter().map(|path| uri(path)).collect::<Vec<_>>().join(" ");
+    let class_path = jars.iter().map(|path| uri(path)).collect::<Result<Vec<_>, _>>()?.join(" ");
     let mut text = String::from("Manifest-Version: 1.0\nMain-Class: CarrotMavenAdapter\n");
     // UTF-8 is percent-encoded, so a fixed-width slice is also a byte width.
     let entry = format!("Class-Path: {class_path}");
@@ -473,6 +498,18 @@ pub(super) fn generate(
     let tools = Tools::new(jdk, cx.build)?;
     let first = jars.first().ok_or("Maven resolution produced no JARs")?;
     fs::create_dir_all(cx.cache).map_err(|e| format!("cannot create Maven adapter cache: {e}"))?;
+    let archive_paths = jars.iter().map(|path| portable(path)).collect::<Result<Vec<_>, _>>()?.join("\n");
+    let verified = cx.cache.join("maven-verified");
+    let verifier = include_str!("verify.java");
+    let verification = carrot_sha256::hex(format!("{}\n{verifier}\n{archive_paths}", tools.version).as_bytes());
+    if fs::read_to_string(&verified).ok().as_deref() != Some(&verification) {
+        let verify_path = cx.cache.join("CarrotMavenVerify.java");
+        let archive_list = cx.cache.join("maven-archive-paths.txt");
+        atomic_write(&verify_path, verifier.as_bytes())?;
+        atomic_write(&archive_list, archive_paths.as_bytes())?;
+        run(&tools.java, [verify_path.as_os_str(), archive_list.as_os_str()])?;
+        atomic_write(&verified, verification.as_bytes())?;
+    }
     let listing = run(&tools.jar, [OsStr::new("--list"), OsStr::new("--file"), first.as_os_str()])?;
     let classes: BTreeSet<_> = listing
         .lines()
@@ -501,7 +538,14 @@ pub(super) fn generate(
     let dump = if classes.is_empty() {
         String::new()
     } else {
-        let mut args = vec!["-public".into(), "-s".into(), "-classpath".into(), class_path(jars)?];
+        let mut args = vec![
+            "-public".into(),
+            "-s".into(),
+            "--multi-release".into(),
+            "21".into(),
+            "-classpath".into(),
+            class_path(jars)?,
+        ];
         args.extend(classes.into_iter().map(std::ffi::OsString::from));
         run(&tools.javap, args)?
     };
@@ -527,7 +571,45 @@ pub(super) fn generate(
         } else {
             format!("{}_{}", snake(owner), snake(&member.name))
         };
-        let name = if published.insert(preferred.clone()) { preferred } else { format!("jvm_{i}_{preferred}") };
+        let fallback = matches!(
+            preferred.as_str(),
+            "as" | "break"
+                | "case"
+                | "const"
+                | "continue"
+                | "else"
+                | "enum"
+                | "error"
+                | "false"
+                | "fn"
+                | "for"
+                | "if"
+                | "impl"
+                | "is"
+                | "let"
+                | "loop"
+                | "match"
+                | "mod"
+                | "mut"
+                | "priv"
+                | "pub"
+                | "return"
+                | "self"
+                | "static"
+                | "struct"
+                | "trait"
+                | "true"
+                | "type"
+                | "use"
+                | "where"
+                | "while"
+        );
+        let name = if !fallback && published.insert(preferred.clone()) {
+            preferred
+        } else {
+            // Reserve every final spelling, including for collisions differing only in camel-case.
+            (0..).map(|salt| format!("jvm_{i}_{salt}_{preferred}")).find(|name| published.insert(name.clone())).unwrap()
+        };
         let args = member.args.iter().enumerate().map(|(i, t)| format!("arg{i}: {}", t.carrot())).collect::<Vec<_>>();
         let names = (0..args.len()).map(|i| format!("arg{i}")).collect::<Vec<_>>();
         let call_args = member
@@ -548,8 +630,8 @@ pub(super) fn generate(
         writeln!(
             source,
             "    let module = Module.new({}, {})?",
-            ct_string(&tools.java.to_string_lossy()),
-            ct_string(&adapter.to_string_lossy())
+            ct_string(&portable(&tools.java)?),
+            ct_string(&portable(&adapter)?)
         )
         .unwrap();
         writeln!(
@@ -558,22 +640,37 @@ pub(super) fn generate(
             if names.is_empty() { "noop: false".to_string() } else { names.join(", ") }
         )
         .unwrap();
-        writeln!(
-            source,
-            "    module.invoke_with_timeout<{packet}, {result}>(\"op_{i}\", &request, Duration.from_secs(10))\n}}\n",
-        )
-        .unwrap();
+        if matches!(member.result, Ty::Unit) {
+            writeln!(
+                source,
+                "    let _ = module.invoke_with_timeout<{packet}, bool>(\"op_{i}\", &request, Duration.from_secs(10))?\n    Result.Ok(())\n}}\n",
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                source,
+                "    module.invoke_with_timeout<{packet}, {result}>(\"op_{i}\", &request, Duration.from_secs(10))\n}}\n",
+            )
+            .unwrap();
+        }
         let expression = if member.field {
             format!("{}.{}", member.class, member.name)
         } else {
             format!("{}.{}({})", member.class, member.name, call_args.join(", "))
         };
-        let body =
-            if matches!(member.result, Ty::Unit) { format!("{{ {expression}; yield null; }}") } else { expression };
-        dispatch.push(format!("            case \"op_{i}\" -> {body};"));
+        if matches!(member.result, Ty::Unit) {
+            dispatch.push(format!("            case \"op_{i}\" -> {{ {expression}; yield true; }}"));
+        } else {
+            dispatch.push(format!("            case \"op_{i}\" -> {expression};"));
+        }
     }
     if cx.build && !dispatch.is_empty() {
-        let inputs = format!("{source}\n{}\n{}", carrot_sha256::hex(include_bytes!("bridge.java")), manifest(jars)?);
+        let inputs = format!(
+            "{source}\n{}\n{}\n{}",
+            tools.version,
+            carrot_sha256::hex(include_bytes!("bridge.java")),
+            manifest(jars)?
+        );
         let fingerprint = carrot_sha256::hex(inputs.as_bytes());
         let hash_path = cx.cache.join("maven-adapter.sha256");
         let valid = fs::read_to_string(&hash_path).ok().is_some_and(|entry| {

@@ -1,0 +1,7 @@
+[package]
+name = "foreign_express_host"
+version = "0.1.0"
+edition = "2027"
+
+[foreign.npm]
+express = { version = "5.1.0", types = "@types/express@5.0.6" }
