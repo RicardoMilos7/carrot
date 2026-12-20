@@ -553,9 +553,17 @@ mod tests {
     fn strict_metadata_rejects_duplicate_and_invalid_values() {
         assert_eq!(Json::parse(r#"{"schema":1,"schema":2}"#).unwrap().get("schema").as_u32(), Some(2));
         for json in [
-            r#"{"schema":1,"schema":2}"#, r#"{"rows":[{"key":1,"ke\u0079":2}]}"#,
-            r#""\ud800""#, r#""\ud800\u0041""#, ""raw\ncontrol"",
-            "00", "-01", "1.", "1e", "1.e2", "1e999",
+            r#"{"schema":1,"schema":2}"#,
+            r#"{"rows":[{"key":1,"ke\u0079":2}]}"#,
+            r#""\ud800""#,
+            r#""\ud800\u0041""#,
+            "\"raw\ncontrol\"",
+            "00",
+            "-01",
+            "1.",
+            "1e",
+            "1.e2",
+            "1e999",
         ] {
             assert!(Json::parse_strict(json).is_err(), "{json}");
         }
