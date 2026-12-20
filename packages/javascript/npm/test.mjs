@@ -164,6 +164,43 @@ test("follow relative TypeScript reexports with exact original positions", async
   assert.equal(JSON.parse(new TextDecoder().decode(await adapted.functions["npm.reexport.follow"](Buffer.from('["Hi"]')))), "🥕Hi");
 });
 
+async function browserFixture(browser, app) {
+  const {createServer} = await import("node:http");
+  const {readFile} = await import("node:fs/promises");
+  const {execFile} = await import("node:child_process");
+  const {promisify} = await import("node:util");
+  const page = `<!doctype html><meta charset="utf-8"><p id="result">running</p><script type="module">
+    import {instantiate} from "./guest.mjs";
+    try {
+      const guest = await instantiate();
+      if (guest.run() !== 0 || await guest.waitTask(guest.callExport("begin")) !== 1 ||
+          guest.callExport("finish") !== 11 || await guest.waitTask(guest.callExport("begin_record")) !== 1 ||
+          guest.callExport("finish_record") !== 1.125) throw new Error("npm value did not round-trip");
+      document.querySelector("#result").textContent = "PASS typed npm Wasm";
+    } catch (error) { document.querySelector("#result").textContent = "FAIL " + error; }
+    </script>`;
+  const server = createServer(async (req,res) => {
+    const path = new URL(req.url,"http://127.0.0.1").pathname;
+    if (path === "/") {
+      res.writeHead(200,{"Content-Type":"text/html; charset=utf-8"}).end(page);
+      return;
+    }
+    const asset = /^\/(?:guest\.(?:mjs|wasm)|carrot-npm-[a-f0-9]{64}\/[a-zA-Z0-9._/-]+\.m?js)$/.test(path) &&
+      !path.split("/").includes("..");
+    if (!asset) { res.writeHead(404).end(); return; }
+    try {
+      const data = await readFile(join(app,path.slice(1)));
+      res.writeHead(200,{"Content-Type":path.endsWith(".wasm") ? "application/wasm" : "text/javascript"}).end(data);
+    } catch { res.writeHead(404).end(); }
+  });
+  await new Promise(resolve => server.listen(0,"127.0.0.1",resolve));
+  try {
+    const {stdout} = await promisify(execFile)(browser, ["--headless","--no-sandbox","--disable-dev-shm-usage",
+      "--virtual-time-budget=5000","--dump-dom",`http://127.0.0.1:${server.address().port}/`],{timeout:20000});
+    assert.match(stdout, /<p id="result">PASS typed npm Wasm<\/p>/);
+  } finally { server.close(); }
+}
+
 // Exercise the real compiler, optional when installing just the JavaScript package.
 const compiler = process.env.CARROT_FOREIGN_TEST_COMPILER;
 test("real Carrot manifest, generated native executable and browser Wasm calls", {skip: !compiler}, async t => {
@@ -233,6 +270,7 @@ js fn finish_record(): f64 {
   assert.equal(await runner.waitTask(runner.callExport("begin_record")),1);
   assert.equal(runner.callExport("finish_record"),1.125);
   runner.dispose();
+  if (process.env.CARROT_FOREIGN_TEST_CHROMIUM) await browserFixture(process.env.CARROT_FOREIGN_TEST_CHROMIUM,app);
 });
 
 test("standalone resolver entry point uses argv data files without loading dependencies", async t => {

@@ -48,7 +48,7 @@ suspend fun unsupportedCoroutine(): Int = 0
 MAIN = """
 use sample
 
-fn main(): Result<()> {
+fn smoke(): Result<()> {
     assert(sample.api_version()? == 42)
     assert(sample.api_greet("Ari 🥕\\0")? == "hello Ari 🥕\\0")
     let missing: Option<i64> = Option.None
@@ -67,6 +67,12 @@ fn main(): Result<()> {
     assert(failure.is<sample.JvmCallError>())
     print("Maven bridge OK\\n")
     Result.Ok(())
+}
+
+fn main(): Result<()> { smoke() }
+
+test "generated Maven JVM binding" {
+    smoke()?
 }
 """
 
@@ -154,6 +160,9 @@ sample = { package = "sample:example", version = "1.0", repository = "mirror", c
     adapter_bytes = adapter.read_bytes()
     assert "Maven bridge OK" in carrot("run", ".", "--offline", "--locked")
     assert (base / "initialized").read_text() == "runtime only"
+    assert "1 passed" in carrot("test", ".", "--offline", "--locked")
+    adapter.unlink()
+    carrot("build", ".", "--offline", "--locked")
     assert adapter_bytes == adapter.read_bytes()
     assert lock_bytes == lock_path.read_bytes()
 

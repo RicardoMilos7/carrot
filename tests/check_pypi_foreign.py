@@ -117,7 +117,8 @@ def verify(carrot, root):
     mirror.mkdir()
     marker = root / "executed.txt"
     pth_marker = root / "pth_ran"
-    env = dict(os.environ, CARROT_PYTHON=sys.executable, CARROT_PACKAGES=str(REPO / "packages"), CARROT_JOBS="2")
+    env = dict(os.environ, CARROT_PYTHON=sys.executable, CARROT_PACKAGES=str(REPO / "packages"),
+               CARROT_JOBS=os.environ.get("CARROT_JOBS", "1"))
     make_wheel(mirror, "carrot-helper", "1.1", {"carrot_helper.py": 'PREFIX = "dependency:"\n'})
     make_wheel(mirror, "carrot-helper", "2.0", {"carrot_helper.py": 'raise RuntimeError("unselected wheel")\n'})
     same = f"""from __future__ import annotations

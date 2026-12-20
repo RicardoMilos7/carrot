@@ -2582,12 +2582,12 @@ does not replace its lockfile pin (FD1–FD6).
 ```carrot
 // --- app/carrot.toml ---
 [package]
-name = "example"
+name = "app"
 [foreign.npm]
-example = "1" # //~ E0316
+example = "1"
 
 // --- app/src/main.ct ---
-fn main() {}
+fn main() {} //~ E0316
 ```
 <!-- /error-example -->
 

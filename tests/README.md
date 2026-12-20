@@ -289,6 +289,15 @@ target/carrot_test_driver check_build_scripts      # check build-script caching,
 target/carrot_test_driver check_check              # check `carrot check`: fixtures and goldens, the conformance suite, no codegen
 ```
 
+The dedicated foreign-dependency workflow also runs `tests/check_jvm_deps.py`
+against an isolated offline Maven repository. This exercises
+[JVM1–JVM5](../spec/jvm-deps.md): exact pins, JDK version rejection, generated
+bindings including enums and records, Kotlin/JVM runtime calls, lock replay and
+checksum corruption refusal. The resolver's Rust tests cover parent/BOM imports,
+nearest-wins, exclusions, variant selection, and bounded XML. The opt-in
+[Ktor example](../examples/foreign-social/ktor/README.md) checks a real loopback
+HTTP server and records separate build timings.
+
 CI runs every finished milestone in both profiles, so a milestone is done only when its folder passes in debug and
 release. The release run skips tests marked `//@ debug-only`, and a debug run skips tests marked `//@ release-only`.
 The `carrot test` features themselves (attributes,
