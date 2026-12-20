@@ -2,6 +2,7 @@
 priv use std.fs
 priv use std.fs.{File, FileKind, WalkAction}
 priv use std.path.Path
+priv use std.target.{Os, os}
 priv use unicode.{case_fold, nfd}
 
 priv use project_config.portable_path
@@ -12,6 +13,14 @@ const PROJECT_FILE_LIMIT: u64 = 64 * 1024 * 1024
 
 fn local_relative(path: str): bool {
     portable_path(path)
+}
+
+fn slash_path(path: str): String {
+    if os == Os.Windows {
+        path.replace("\\", "/")
+    } else {
+        path.to_string()
+    }
 }
 
 fn within_dir(relative: str, parent: str): bool {
@@ -50,7 +59,7 @@ fn read_local_file(path: str, limit: u64): Result<List<u8>, String> {
 /// Expand only regular, local asset files. Paths are relative to the project root.
 fn asset_paths(root: str, inputs: [String], out_dir: str): Result<List<String>, String> {
     let mut paths = List<String>.new()
-    let root_slash = root.replace("\\", "/")
+    let root_slash = slash_path(root)
     let prefix = if root_slash.ends_with("/") { root_slash } else { format("{root_slash}/") }
     for item in inputs {
         let input = item.as_str()
@@ -65,9 +74,9 @@ fn asset_paths(root: str, inputs: [String], out_dir: str): Result<List<String>, 
             let mut refused: Option<String> = Option.None
             fs
                 .walk_with(source.as_str(), |path, _, kind, depth| {
-                    let slash_path = path.replace("\\", "/")
-                    let rel = if slash_path.starts_with(prefix.as_str()) {
-                        slash_path.as_str()[prefix.len()..slash_path.len()]
+                    let normalized = slash_path(path)
+                    let rel = if normalized.starts_with(prefix.as_str()) {
+                        normalized.as_str()[prefix.len()..normalized.len()]
                     } else {
                         ""
                     }

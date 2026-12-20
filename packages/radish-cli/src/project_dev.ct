@@ -13,7 +13,7 @@ priv use subprocess.{Child, Command, Stdio}
 priv use tempfile.TempDir
 priv use watch.{Config, Event, WatchMode, Watcher}
 
-priv use project_assets.{PROJECT_FILE_LIMIT, local_relative, read_local_file, within_dir}
+priv use project_assets.{PROJECT_FILE_LIMIT, local_relative, read_local_file, slash_path, within_dir}
 priv use project_build.build_project
 priv use project_config.{ProjectConfig, load_config, target_triple}
 priv use project_preview.{PreviewSite, live_page, make_preview}
@@ -166,8 +166,8 @@ priv fn start_server(port: u16): Result<(Server, ShutdownHandle, String), String
 }
 
 priv fn relative_to(root: str, full: str): Option<String> {
-    let root = root.replace("\\", "/")
-    let path = full.replace("\\", "/")
+    let root = slash_path(root)
+    let path = slash_path(full)
     let prefix = if root.ends_with("/") { root } else { format("{root}/") }
     if path.starts_with(prefix.as_str()) {
         Option.Some(path.as_str()[prefix.len()..path.len()].to_string())
