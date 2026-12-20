@@ -100,7 +100,8 @@ await fetch("/__result", {{method: "POST", body: JSON.stringify(result)}});
                             browser, "--headless", "--disable-background-networking", "--no-first-run",
                             "--no-proxy-server", "--remote-debugging-port=0", f"--user-data-dir={profile}",
                             "--no-sandbox", "--disable-dev-shm-usage",
-                            *(("--enable-unsafe-webgpu", "--use-angle=swiftshader", "--enable-unsafe-swiftshader")
+                            *(("--enable-unsafe-webgpu", "--use-angle=swiftshader", "--enable-unsafe-swiftshader",
+                               "--use-vulkan=swiftshader", "--enable-features=Vulkan")
                               if chromium_gpu else ("--disable-gpu",)),
                             url,
                         ]

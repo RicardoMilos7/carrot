@@ -2,10 +2,11 @@
 priv use std.build
 
 priv use ffi
-priv use ffi_web.{WEBGPU, web_error}
+priv use ffi_web.{WEBGPU, web_call, web_error, web_id, web_text}
 use bc1.Bc1Texture
 use commands.{Buffer, BufferUsage, CommandBuffer, CommandEncoder, MapMode}
 use drawing.{
+    BrowserTextureReadback,
     MultisampledColor,
     QuadBatch,
     QuadBlend,
@@ -67,7 +68,15 @@ use render.{
     VertexFormat,
 }
 use timing.TimestampQueries
-use webgpu.{AdapterRequest, DeviceRequest, WebGpuTextRequest}
+use webgpu.{
+    AdapterRequest,
+    BufferMap,
+    ComputePipelineRequest,
+    DeviceRequest,
+    ShaderRequest,
+    WebGpuCompletion,
+    WebGpuTextRequest,
+}
 
 /// A provider, validation or device error with the failing operation.
 ///
@@ -170,7 +179,8 @@ priv fn requested(ptr: CPtr<CVoid>, operation: str): Result<Handle, GpuError> {
     handle(unsafe { ffi.cgp_take(job.ptr) }, operation)
 }
 
-/// Backend preference. Auto prefers hardware, then a software adapter.
+/// Backend preference. Auto prefers hardware, then a software adapter on
+/// native platforms. A browser build uses WebGPU for both Auto and WebGPU.
 ///
 /// ```
 /// use gpu.Backend
@@ -383,8 +393,17 @@ priv fn info(ptr: CPtr<CVoid>): AdapterInfo {
         5 => Backend.WebGPU,
         _ => Backend.Auto,
     }
+    let name = if WEBGPU {
+        let header = format("{{\"op\":\"name\",\"id\":{}}}", unsafe { web_id(ptr) })
+        match web_call(header.as_str()) {
+            Result.Ok(bytes) => web_text(bytes.as_slice()),
+            Result.Err(_) => "WebGPU adapter".to_string(),
+        }
+    } else {
+        unsafe { CStr.to_string(ffi.cgp_name(ptr)) }
+    }
     AdapterInfo {
-        name: unsafe { CStr.to_string(ffi.cgp_name(ptr)) },
+        name,
         backend: backend,
         software: unsafe { ffi.cgp_software(ptr) != 0 },
     }
@@ -858,5 +877,17 @@ test "one scheduler worker can drive concurrent GPU requests" {
         })
         assert_eq(mapped.join(), 16)?
         assert(done.join())?
+    }
+}
+
+test "native backend selection rejects the browser-only WebGPU provider" {
+    if !WEBGPU {
+        match Instance.new(Backend.WebGPU) {
+            Result.Err(problem) => {
+                assert_eq(problem.operation.as_str(), "Instance.new")?
+                assert(problem.message.contains("requires wasm32-browser"))?
+            }
+            Result.Ok(_) => assert(false)?,
+        }
     }
 }

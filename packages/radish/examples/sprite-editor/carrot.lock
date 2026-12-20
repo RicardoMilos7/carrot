@@ -41,8 +41,8 @@ dependencies = ["collections", "unicode"]
 name = "gpu"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:dae21b4ca9c4b7f67cc435fee4c4eb8077d398ac6c4c15836adfab0eadf03c55"
-dependencies = ["window"]
+checksum = "sha256:f34a797b8f885c607ee9252cb256a08a6a3f2d7fd2fb4df068a4fe8869298526"
+dependencies = ["window_handles"]
 
 [[package]]
 name = "graphics"
@@ -104,7 +104,7 @@ dependencies = []
 name = "radish"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:2cde6eaf5c39ac7e54af149174844d95185d40ae3428c99a6cee948612f1dae8"
+checksum = "sha256:b756036f418419a9f0c4774544f6aea1e3b4dae25484033a8f5abab09030d218"
 dependencies = ["audio", "collections", "datetime", "fonts", "gpu", "graphics", "images", "json", "markdown", "tempfile", "toml", "unicode", "url", "window"]
 
 [[package]]
@@ -144,7 +144,14 @@ dependencies = ["json"]
 name = "window"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:d61eae03fd8a56c7ff2d210503863083221b3ed1b4e1141d3d88a2363601547c"
+checksum = "sha256:4c42990a0d52dedddfc6ade8a12d0a0be93bae40af5f421681188b917d13e29e"
+dependencies = ["window_handles"]
+
+[[package]]
+name = "window_handles"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:6988e7aceb3080682d521e80664106c841415fe69918bfa9c66bbded94441f07"
 dependencies = []
 
 [[package]]

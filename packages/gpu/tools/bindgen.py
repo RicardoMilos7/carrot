@@ -112,6 +112,19 @@ def emit(path, content, check):
         path.write_text(content, encoding="utf-8", newline="\n")
 
 
+def native_layout_checks(raw):
+    # libclang describes wgpu-native's native C layout, not the browser host's
+    # 32-bit target. Keep the assertions intact wherever wgpu-native can run.
+    header, separator, body = raw.partition("\n\n")
+    guarded, count = re.subn(r"^(priv const \w+_(?:SIZE|ALIGN)_CHECK: \(\) = if )",
+                            r"\g<1>WASM_TARGET || ", body, flags=re.MULTILINE)
+    if not separator or not count:
+        raise SystemExit("missing native ABI layout assertions in generated wgpu bindings")
+    return (header + separator + "priv use std.target.{Arch, arch}\n\n"
+            "// wgpu-native's C layout is only used on native targets.\n"
+            "priv const WASM_TARGET: bool = arch == Arch.Wasm32\n\n" + guarded)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--carrot", default="carrot")
@@ -140,7 +153,7 @@ def main():
     # `Clone` to every generated Copy record before formatting the module.
     module = re.sub(r'^(struct [A-Za-z0-9_]+: C), Copy( \{)$', r'\1, Copy, Clone\2',
                     raw, flags=re.MULTILINE)
-    emit(ROOT / SRC / "wgpu_bindings.ct", format_ct(args.carrot, module), args.check)
+    emit(ROOT / SRC / "wgpu_bindings.ct", format_ct(args.carrot, native_layout_checks(module)), args.check)
     emit(ROOT / SRC / "wgpu_procs.ct", procs_module(args.carrot, raw), args.check)
 
 

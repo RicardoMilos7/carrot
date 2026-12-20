@@ -35,8 +35,9 @@ references that can be transferred to another WebAssembly instance.
 **GW3.** WebGPU adapter and device requests, buffer mapping, queue completion,
 shader compilation information, and popping a provider error scope can
 require browser promises. The guest observes completion cooperatively
-(WB5). Do not spin while waiting or call a native task API to suspend the
-browser main thread. Return to JavaScript and resume the guest after
+(WB5), not through the native task parking in [IO1](io.md#io1-blocking-looking-calls-only-the-task-waits-decision-issue-221).
+Do not spin while waiting or try to block the browser main thread.
+Return to JavaScript and resume the guest after
 completion, or poll on a later animation frame. A pending result can be
 consumed once. Rejection, cancellation, and disposal do not produce a
 usable handle. WebGPU's adapter/device features and limits come from the
@@ -50,10 +51,16 @@ borrows of the buffer (GPU4): a view cannot outlive an unmap or a buffer
 drop. A mapped buffer is not available for GPU submission. Resource owners
 release their owned references; a recorded pass or a submitted command
 may retain the underlying resources for as long as WebGPU needs them.
-Closing an instance also retires its outstanding host references. A
-borrowed object obtained through an unsafe extension is not ownership.
-Do not destroy it, change its mapping or command state behind the safe
-wrapper, or keep it past the owning resource's lifetime.
+Closing an instance also retires its outstanding host references. The
+transport bounds individual request and reply messages to 1 MiB (WB4);
+this is not the buffer allocation limit reported by the provider.
+
+A raw handle obtained through the unsafe GPU API is an opaque browser
+ID on this target, not a dereferenceable address. If an app explicitly
+exports such an ID, JavaScript can resolve it through the same session's
+`app.webgpuObject(id)`. This borrows an object, not ownership. Do not
+destroy it, change its mapping or command state behind the safe wrapper,
+or keep it past the owning resource's lifetime.
 
 ## Commands, presentation and errors
 
@@ -89,7 +96,9 @@ software adapter used in Linux CI. Disabling WebGPU, using a mocked device,
 or compiling to WebAssembly without running it is not evidence that the GPU
 tests passed. The browser matrix should cover numerical compute readback,
 offscreen drawing and textured rendering, canvas presentation, and a
-validation failure. Specify a reason if WebGPU is unavailable. Test the
+validation failure. The harness reports why the capability probe skipped
+if WebGPU is unavailable. The strict `--require-webgpu` run treats that as
+a failure. Test the
 borrow rule separately with compile-fail fixtures for a mapped view held
 across unmap and buffer drop. See the [WebGPU specification](https://www.w3.org/TR/webgpu/)
 for host API and validation requirements.

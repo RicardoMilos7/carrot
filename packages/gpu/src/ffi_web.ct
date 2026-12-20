@@ -26,13 +26,23 @@ priv fn web_start(operation: str, header: str): Result<WebRequest, GpuError> {
 
 #[track_caller]
 priv fn web_start_data(operation: str, header: str, data: [u8]): Result<WebRequest, GpuError> {
+    let pending = web_begin(operation, header, data)?
+    let at = testing.caller()
+    Result.Ok(WebRequest {
+        pending,
+        operation: operation.to_string(),
+        site: format("{}:{}:{}", at.file, at.line, at.col),
+    })
+}
+
+#[track_caller]
+priv fn web_begin(operation: str, header: str, data: [u8]): Result<browser_host.Pending, GpuError> {
     if !WEBGPU {
         return Result.Err(invalid(operation, "requires the wasm32-browser target"))
     }
     if header.len() > MESSAGE_LIMIT - 4 || data.len() > MESSAGE_LIMIT - 4 - header.len() {
         return Result.Err(invalid(operation, "WebGPU request exceeds the browser transport limit"))
     }
-    let at = testing.caller()
     let mut packet = match List<u8>.try_with_capacity(4 + header.len() + data.len()) {
         Result.Ok(value) => value,
         Result.Err(_) => return Result.Err(invalid(operation, "could not allocate the WebGPU request")),
@@ -42,13 +52,26 @@ priv fn web_start_data(operation: str, header: str, data: [u8]): Result<WebReque
     packet.extend_from_slice(header.as_bytes())
     packet.extend_from_slice(data)
     match browser_host.request_bytes("carrot.gpu.webgpu", packet.as_slice()) {
-        Result.Ok(pending) => Result.Ok(WebRequest {
-            pending,
-            operation: operation.to_string(),
-            site: format("{}:{}:{}", at.file, at.line, at.col),
-        }),
+        Result.Ok(pending) => Result.Ok(pending),
         Result.Err(problem) => Result.Err(invalid(operation, format("{}", problem).as_str())),
     }
+}
+
+priv fn web_poll(pending: &mut browser_host.Pending): Result<Option<List<u8>>, String> {
+    let reply = match pending.poll_bytes() {
+        Result.Ok(Option.Some(value)) => value,
+        Result.Ok(Option.None) => return Result.Ok(Option.None),
+        Result.Err(problem) => return Result.Err(format("{}", problem)),
+    }
+    if reply.len() == 0 || reply[0] > 1 {
+        return Result.Err("invalid WebGPU response status".to_string())
+    }
+    if reply[0] == 1 {
+        return Result.Err(web_text(reply[1..reply.len()]))
+    }
+    let mut bytes = reply
+    let _ = bytes.remove(0)
+    Result.Ok(Option.Some(bytes))
 }
 
 WebRequest {
@@ -61,21 +84,10 @@ WebRequest {
     }
 
     priv fn poll(&mut self): Result<Option<List<u8>>, GpuError> {
-        let reply = match self.pending.poll_bytes() {
-            Result.Ok(Option.Some(value)) => value,
-            Result.Ok(Option.None) => return Result.Ok(Option.None),
-            Result.Err(problem) => return Result.Err(self.problem(format("{}", problem).as_str())),
+        match web_poll(&mut self.pending) {
+            Result.Ok(value) => Result.Ok(value),
+            Result.Err(problem) => Result.Err(self.problem(problem.as_str())),
         }
-        if reply.len() == 0 || reply[0] > 1 {
-            return Result.Err(self.problem("invalid WebGPU response status"))
-        }
-        if reply[0] == 1 {
-            let text = web_text(reply[1..reply.len()])
-            return Result.Err(self.problem(text.as_str()))
-        }
-        let mut bytes = reply
-        let _ = bytes.remove(0)
-        Result.Ok(Option.Some(bytes))
     }
 
     priv fn poll_handle(&mut self): Result<Option<CPtr<CVoid>>, GpuError> {
@@ -161,10 +173,15 @@ priv fn web_call(header: str): Result<List<u8>, GpuError> {
 
 #[track_caller]
 priv fn web_call_data(header: str, data: [u8]): Result<List<u8>, GpuError> {
-    let mut request = web_start_data("WebGPU", header, data)?
-    match request.poll()? {
-        Option.Some(bytes) => Result.Ok(bytes),
-        Option.None => Result.Err(invalid("WebGPU", "asynchronous operation requires the browser polling API")),
+    let mut pending = web_begin("WebGPU", header, data)?
+    match web_poll(&mut pending) {
+        Result.Ok(Option.Some(bytes)) => Result.Ok(bytes),
+        Result.Ok(Option.None) => Result.Err(
+            invalid("WebGPU", "asynchronous operation requires the browser polling API"),
+        ),
+        // The shared entry point attaches its own tracked caller to provider
+        // validation errors. Don't give the user the wire helper's location.
+        Result.Err(message) => Result.Err(GpuError { operation: "WebGPU".to_string(), message }),
     }
 }
 

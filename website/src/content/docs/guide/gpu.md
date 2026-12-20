@@ -260,10 +260,11 @@ The main change from desktop is **when you get a result**:
 1. Select the backend with `Instance.new(Backend.WebGPU)`. Start with
    `instance.request_adapter_browser()` rather than the blocking
    `Device.open()` shortcut.
-2. A request exposes its `ticket_id()`. If `poll()` returns `Ok(None)`,
-   let the guest return to JavaScript. The embedder can wait with
-   `await app.waitTask(ticketId)`, then call your next guest export to
-   poll the result. The loader never re-enters Carrot automatically.
+2. Keep the request alive until it completes. If `poll()` returns
+   `Ok(None)`, let the guest return to JavaScript. The embedder can wait
+   with `await app.waitTask(ticketId)` using the request's `ticket_id()`,
+   then call your next guest export to poll it. A completed ticket can
+   still hold a GPU error. The loader never re-enters Carrot automatically.
 3. Use the ready adapter's `request_device_browser()` and the same pattern
    to get a device. Buffer mapping and queue completion also need to let
    the browser run its event loop. Don't spin inside a guest export.

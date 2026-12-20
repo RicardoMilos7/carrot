@@ -1,0 +1,113 @@
+// Exercise transport chunking, row padding, and async readback through
+// the public GPU API rather than invoking WebGPU host packets directly.
+use gpu.{AdapterRequest, BrowserTextureReadback, Device, DeviceRequest, Instance}
+
+priv const WIDTH: u32 = 517
+priv const HEIGHT: u32 = 513
+priv const RGBA_BYTES: usize = WIDTH as usize * HEIGHT as usize * 4
+priv const PREMULTIPLIED: [u8; 4] = [64, 32, 16, 128]
+
+priv enum State {
+    Adapter(Instance, AdapterRequest),
+    Device(DeviceRequest),
+    RoundTrip(Device, BrowserTextureReadback),
+    Straight(BrowserTextureReadback),
+}
+
+priv static mut STATE: usize = 0
+
+priv fn save(state: State) {
+    unsafe {
+        assert_eq(STATE, 0)
+        let ptr = __alloc(State.size(), State.align()) as CPtr<State>
+        assert(!ptr.is_null())
+        __write(ptr, state)
+        STATE = ptr as usize
+    }
+}
+
+priv fn take(): State {
+    unsafe {
+        let ptr = STATE as CPtr<State>
+        assert(!ptr.is_null())
+        STATE = 0
+        let state = __read(ptr)
+        __dealloc(ptr as CPtr<u8>, State.size(), State.align())
+        state
+    }
+}
+
+priv fn test_byte(index: usize): u8 {
+    // Every row contains a different pattern; transparent bytes are not zero.
+    ((index * 17 + (index / (WIDTH as usize * 4)) * 29) & 255) as u8
+}
+
+priv fn advance_state(): Result<i32> {
+    match take() {
+        State.Adapter(instance, mut request) => {
+            let adapter = request.poll()?.unwrap()
+            let next = adapter.request_device_browser()?
+            let ticket = next.ticket_id()
+            drop(instance)
+            save(State.Device(next))
+            Result.Ok(ticket)
+        }
+        State.Device(mut request) => {
+            let device = request.poll()?.unwrap()
+            let mut data = List<u8>.with_capacity(RGBA_BYTES)
+            for i in 0..RGBA_BYTES {
+                data.push(test_byte(i))
+            }
+            // 1,060,884 bytes of data, more than the maximum host request;
+            // staging rows are 2,304 bytes rather than the 2,068 active bytes.
+            let tex = device.rgba_texture(WIDTH, HEIGHT, data.as_slice())?
+            assert(device.update_rgba_region(&tex, WIDTH, 0, 1, 1, data[0..4]).is_err())
+            let readback = device.begin_read_rgba_browser(&tex, true)?
+            let ticket = readback.ticket_id()
+            save(State.RoundTrip(device, readback))
+            Result.Ok(ticket)
+        }
+        State.RoundTrip(device, mut readback) => {
+            let bytes = readback.poll()?.unwrap()
+            assert_eq(bytes.len(), RGBA_BYTES)
+            for i in (0 as usize)..bytes.len() {
+                assert_eq(bytes[i], test_byte(i))
+            }
+            let tex = device.render_target(1, 1)?
+            device.update_rgba(&tex, PREMULTIPLIED[0..4])?
+            let straight = device.begin_read_rgba_browser(&tex)?
+            let ticket = straight.ticket_id()
+            save(State.Straight(straight))
+            Result.Ok(ticket)
+        }
+        State.Straight(mut readback) => {
+            let rgba = readback.poll()?.unwrap()
+            assert_eq(rgba.len(), 4)
+            assert_eq(rgba[0], 128)
+            assert_eq(rgba[1], 64)
+            assert_eq(rgba[2], 32)
+            assert_eq(rgba[3], 128)
+            Result.Ok(0)
+        }
+    }
+}
+
+fn main() {}
+
+js fn start(): i32 {
+    let instance = Instance.new().unwrap()
+    let request = instance.request_adapter_browser().unwrap()
+    let ticket = request.ticket_id()
+    save(State.Adapter(instance, request))
+    ticket
+}
+
+js fn advance(): i32 {
+    advance_state().unwrap()
+}
+
+js fn cleanup() {
+    if unsafe { STATE != 0 } {
+        drop(take())
+    }
+}

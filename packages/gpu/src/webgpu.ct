@@ -2,8 +2,25 @@
 //!
 //! The browser's event loop must regain control before a Promise settles. A
 //! request does not park a native task or spin inside the WebAssembly instance.
-priv use ffi_web.{WebRequest, web_id, web_start}
-priv use gpu.{Adapter, Backend, Device, Features, GpuError, Instance, Power, Selection, handle}
+priv use std.list.resize
+
+priv use commands.{Buffer, CommandBuffer, CommandEncoder, MapMode}
+priv use drawing.{MultisampledColor, Sampler, Texture, TextureView}
+priv use ffi_web.{WEBGPU, WebRequest, web_call, web_id, web_quote, web_start, web_start_data, web_text, web_u32}
+priv use gpu.{Adapter, Backend, Device, Features, GpuError, Instance, Power, Queue, Selection, handle, invalid}
+priv use mask.{R8Mask, Rg8Texture}
+priv use pipelines.{
+    BindGroup,
+    BindGroupBuilder,
+    BindGroupLayout,
+    ComputePass,
+    ComputePipeline,
+    PipelineLayout,
+    ShaderModule,
+}
+priv use presentation.Surface
+priv use render.{RenderPass, RenderPipeline}
+priv use timing.TimestampQueries
 
 struct AdapterRequest {
     priv request: WebRequest,
@@ -126,5 +143,446 @@ WebGpuTextRequest {
                 Result.Err(_) => Result.Err(self.request.problem("invalid UTF-8 in the WebGPU response")),
             }
         }
+    }
+}
+
+/// A pending browser buffer mapping. Poll only against its original Buffer.
+/// Dropping this request before finishing cancels or releases the host mapping.
+struct BufferMap {
+    priv request: WebRequest,
+    priv buffer: u32,
+}
+
+Buffer {
+    /// Start mapping without blocking the browser. The buffer must remain live
+    /// until finish_map_browser consumes the result or this request is dropped.
+    #[track_caller]
+    fn begin_map_browser(&self, mode: MapMode): Result<BufferMap, GpuError> {
+        if self.is_mapped() {
+            return Result.Err(invalid("Buffer.begin_map_browser", "buffer is already mapped"))
+        }
+        if self.bytes > usize.MAX as u64 {
+            return Result.Err(invalid("Buffer.begin_map_browser", "mapped buffer cannot fit in guest memory"))
+        }
+        let buffer = unsafe { web_id(self.handle.ptr) }
+        let header = format("{{\"op\":\"map_buffer\",\"buffer\":{},\"write\":{}}}", buffer, mode == MapMode.Write)
+        Result.Ok(BufferMap { request: web_start("Buffer.begin_map_browser", header.as_str())?, buffer })
+    }
+
+    /// Check completion and install the borrow-checked mapped_range. Returns
+    /// false while the Promise is pending. Do not retry a consumed result.
+    #[track_caller]
+    fn finish_map_browser(&mut self, pending: &mut BufferMap): Result<bool, GpuError> {
+        if !WEBGPU || pending.buffer != unsafe { web_id(self.handle.ptr) } {
+            return Result.Err(invalid("Buffer.finish_map_browser", "mapping belongs to a different buffer or target"))
+        }
+        if self.is_mapped() {
+            return Result.Err(invalid("Buffer.finish_map_browser", "buffer already has a live mapping"))
+        }
+        if let Option.None = pending.request.poll()? {
+            return Result.Ok(false)
+        }
+        match self.browser_read_mapping(pending.buffer) {
+            Result.Ok(()) => Result.Ok(true),
+            Result.Err(problem) => {
+                let header = format("{{\"op\":\"unmap_buffer\",\"buffer\":{}}}", pending.buffer)
+                let _ = web_call(header.as_str())
+                Result.Err(problem)
+            }
+        }
+    }
+
+    #[track_caller]
+    priv fn browser_read_mapping(&mut self, buffer: u32): Result<(), GpuError> {
+        let len = self.bytes as usize
+        let mut words = match List<u32>.try_with_capacity(len / 4) {
+            Result.Ok(value) => value,
+            Result.Err(_) => return Result.Err(
+                invalid("Buffer.finish_map_browser", "could not allocate the mapped range"),
+            ),
+        }
+        words.resize(len / 4, 0)
+        let mut start: usize = 0
+        while start < len {
+            let count = if len - start < 524288 { len - start } else { 524288 }
+            let header = format(
+                "{{\"op\":\"read_mapped\",\"buffer\":{},\"offset\":{},\"size\":{}}}",
+                buffer,
+                start,
+                count,
+            )
+            let bytes = web_call(header.as_str())?
+            if bytes.len() != count {
+                return Result.Err(invalid("Buffer.finish_map_browser", "invalid mapped range length"))
+            }
+            for i in 0..(count / 4) {
+                words[start / 4 + i] = web_u32(bytes[i * 4..i * 4 + 4])
+            }
+            start += count
+        }
+        self.browser_words = words
+        unsafe {
+            self.words = (&mut self.browser_words[0]) as CPtr<u32>
+            self.mapping = self.words as CPtr<u8>
+            self.floats = self.words as CPtr<f32>
+        }
+        Result.Ok(())
+    }
+}
+
+BufferMap {
+    /// Loader request ID for app.waitTask.
+    fn ticket_id(&self): i32 {
+        self.request.id()
+    }
+}
+
+/// A promise-backed browser GPU operation that has no result data.
+struct WebGpuCompletion {
+    priv request: WebRequest,
+}
+
+Queue {
+    /// Begin waiting for submitted work without blocking the browser.
+    #[track_caller]
+    fn on_submitted_work_done_browser(&self): Result<WebGpuCompletion, GpuError> {
+        let header = format("{{\"op\":\"submitted\",\"queue\":{}}}", unsafe { web_id(self.handle.ptr) })
+        Result.Ok(WebGpuCompletion { request: web_start("Queue.on_submitted_work_done_browser", header.as_str())? })
+    }
+}
+
+WebGpuCompletion {
+    /// Loader request ID for app.waitTask.
+    fn ticket_id(&self): i32 {
+        self.request.id()
+    }
+
+    /// True once the operation has completed successfully.
+    fn poll(&mut self): Result<bool, GpuError> {
+        match self.request.poll()? {
+            Option.None => Result.Ok(false),
+            Option.Some(_) => Result.Ok(true),
+        }
+    }
+}
+
+Device {
+    /// Start popping the most recent validation scope. Its result is an empty
+    /// string if no browser validation error was captured.
+    #[track_caller]
+    fn pop_error_scope_browser(&mut self): Result<WebGpuTextRequest, GpuError> {
+        let header = format("{{\"op\":\"pop_scope\",\"device\":{}}}", unsafe { web_id(self.handle.ptr) })
+        Result.Ok(WebGpuTextRequest { request: web_start("Device.pop_error_scope_browser", header.as_str())? })
+    }
+
+    /// Take one browser error outside any explicit scope, if available.
+    #[track_caller]
+    fn take_uncaptured_error_browser(&self): Result<Option<String>, GpuError> {
+        if !WEBGPU {
+            return Result.Err(invalid("Device.take_uncaptured_error_browser", "requires the wasm32-browser target"))
+        }
+        let header = format("{{\"op\":\"uncaptured_error\",\"device\":{}}}", unsafe { web_id(self.handle.ptr) })
+        let bytes = web_call(header.as_str())?
+        if bytes.is_empty() {
+            return Result.Ok(Option.None)
+        }
+        let message = web_text(bytes.as_slice())
+        Result.Ok(Option.Some(message))
+    }
+
+    /// Wait for actual shader compilation and preserve the browser's diagnostic.
+    #[track_caller]
+    fn shader_browser_checked(&self, source: str): Result<ShaderRequest, GpuError> {
+        let header = format("{{\"op\":\"shader_checked\",\"device\":{}}}", unsafe { web_id(self.handle.ptr) })
+        Result.Ok(ShaderRequest {
+            request: web_start_data("Device.shader_browser_checked", header.as_str(), source.as_bytes())?,
+        })
+    }
+
+    /// Create an automatic-layout compute pipeline and wait for validation.
+    #[track_caller]
+    fn compute_pipeline_browser_checked(&self, shader: &ShaderModule, entry: str = "main"): Result<
+        ComputePipelineRequest,
+        GpuError,
+    > {
+        self.browser_compute_checked(shader, 0, entry)
+    }
+
+    /// Create a compute pipeline with an explicit layout and wait for validation.
+    #[track_caller]
+    fn compute_pipeline_with_layout_browser_checked(
+        &self,
+        shader: &ShaderModule,
+        layout: &PipelineLayout,
+        entry: str = "main",
+    ): Result<ComputePipelineRequest, GpuError> {
+        self.browser_compute_checked(shader, unsafe { web_id(layout.handle.ptr) }, entry)
+    }
+
+    #[track_caller]
+    priv fn browser_compute_checked(&self, shader: &ShaderModule, layout: u32, entry: str): Result<
+        ComputePipelineRequest,
+        GpuError,
+    > {
+        let packet = format(
+            "{{\"op\":\"compute_pipeline_async\",\"device\":{},\"shader\":{},\"entry\":{},\"layout\":{}}}",
+            unsafe { web_id(self.handle.ptr) },
+            unsafe { web_id(shader.handle.ptr) },
+            web_quote(entry),
+            layout,
+        )
+        Result.Ok(
+            ComputePipelineRequest { request: web_start("Device.compute_pipeline_browser_checked", packet.as_str())? },
+        )
+    }
+}
+
+/// A checked browser shader compilation that can complete on a later guest entry.
+struct ShaderRequest {
+    priv request: WebRequest,
+}
+
+ShaderRequest {
+    fn ticket_id(&self): i32 {
+        self.request.id()
+    }
+
+    fn poll(&mut self): Result<Option<ShaderModule>, GpuError> {
+        match self.request.poll_handle()? {
+            Option.None => Result.Ok(Option.None),
+            Option.Some(id) => Result.Ok(Option.Some(ShaderModule {
+                    handle: unsafe { handle(id, "Device.shader_browser_checked") }?,
+                })),
+        }
+    }
+}
+
+/// A browser compute pipeline request that waits for validation.
+struct ComputePipelineRequest {
+    priv request: WebRequest,
+}
+
+ComputePipelineRequest {
+    fn ticket_id(&self): i32 {
+        self.request.id()
+    }
+
+    fn poll(&mut self): Result<Option<ComputePipeline>, GpuError> {
+        match self.request.poll_handle()? {
+            Option.None => Result.Ok(Option.None),
+            Option.Some(id) => Result.Ok(Option.Some(ComputePipeline {
+                    handle: unsafe { handle(id, "Device.compute_pipeline_browser_checked") }?,
+                })),
+        }
+    }
+}
+
+ShaderModule {
+    /// Browser compilation diagnostics as a JSON array, including WGSL line and
+    /// column offsets reported by the provider.
+    #[track_caller]
+    fn compilation_info_browser(&self): Result<WebGpuTextRequest, GpuError> {
+        let header = format("{{\"op\":\"compilation_info\",\"shader\":{}}}", unsafe { web_id(self.handle.ptr) })
+        Result.Ok(WebGpuTextRequest { request: web_start("ShaderModule.compilation_info_browser", header.as_str())? })
+    }
+}
+
+// Browser IDs are not pointers. Host code must not destroy or steal objects
+// returned by the loader, or retain them past the lifetime of the GPU owner.
+priv unsafe fn object_id(ptr: CPtr<CVoid>): Option<u32> {
+    if WEBGPU {
+        Option.Some(web_id(ptr))
+    } else {
+        Option.None
+    }
+}
+
+Instance {
+    /// Borrow the opaque ID for the instance's JavaScript WebGPU object.
+    /// Use only with the same loader and while the Carrot owner is live.
+    unsafe fn browser_handle(&self): Option<u32> {
+        object_id(self.handle.ptr)
+    }
+}
+
+Adapter {
+    /// Borrow the opaque ID for the instance's JavaScript WebGPU object.
+    /// Use only with the same loader and while the Carrot owner is live.
+    unsafe fn browser_handle(&self): Option<u32> {
+        object_id(self.handle.ptr)
+    }
+}
+
+Device {
+    /// Borrow the opaque ID for the instance's JavaScript WebGPU object.
+    /// Use only with the same loader and while the Carrot owner is live.
+    unsafe fn browser_handle(&self): Option<u32> {
+        object_id(self.handle.ptr)
+    }
+}
+
+Queue {
+    /// Borrow the opaque ID for the instance's JavaScript WebGPU object.
+    /// Use only with the same loader and while the Carrot owner is live.
+    unsafe fn browser_handle(&self): Option<u32> {
+        object_id(self.handle.ptr)
+    }
+}
+
+Buffer {
+    /// Borrow the opaque ID for the instance's JavaScript WebGPU object.
+    /// Use only with the same loader and while the Carrot owner is live.
+    unsafe fn browser_handle(&self): Option<u32> {
+        object_id(self.handle.ptr)
+    }
+}
+
+ShaderModule {
+    /// Borrow the opaque ID for the instance's JavaScript WebGPU object.
+    /// Use only with the same loader and while the Carrot owner is live.
+    unsafe fn browser_handle(&self): Option<u32> {
+        object_id(self.handle.ptr)
+    }
+}
+
+BindGroupLayout {
+    /// Borrow the opaque ID for the instance's JavaScript WebGPU object.
+    /// Use only with the same loader and while the Carrot owner is live.
+    unsafe fn browser_handle(&self): Option<u32> {
+        object_id(self.handle.ptr)
+    }
+}
+
+BindGroup {
+    /// Borrow the opaque ID for the instance's JavaScript WebGPU object.
+    /// Use only with the same loader and while the Carrot owner is live.
+    unsafe fn browser_handle(&self): Option<u32> {
+        object_id(self.handle.ptr)
+    }
+}
+
+BindGroupBuilder {
+    /// Borrow the opaque ID for the instance's JavaScript WebGPU object.
+    /// Use only with the same loader and while the Carrot owner is live.
+    unsafe fn browser_handle(&self): Option<u32> {
+        object_id(self.handle.ptr)
+    }
+}
+
+ComputePipeline {
+    /// Borrow the opaque ID for the instance's JavaScript WebGPU object.
+    /// Use only with the same loader and while the Carrot owner is live.
+    unsafe fn browser_handle(&self): Option<u32> {
+        object_id(self.handle.ptr)
+    }
+}
+
+ComputePass {
+    /// Borrow the opaque ID for the instance's JavaScript WebGPU object.
+    /// Use only with the same loader and while the Carrot owner is live.
+    unsafe fn browser_handle(&self): Option<u32> {
+        object_id(self.handle.ptr)
+    }
+}
+
+PipelineLayout {
+    /// Borrow the opaque ID for the instance's JavaScript WebGPU object.
+    /// Use only with the same loader and while the Carrot owner is live.
+    unsafe fn browser_handle(&self): Option<u32> {
+        object_id(self.handle.ptr)
+    }
+}
+
+CommandEncoder {
+    /// Borrow the opaque ID for the instance's JavaScript WebGPU object.
+    /// Use only with the same loader and while the Carrot owner is live.
+    unsafe fn browser_handle(&self): Option<u32> {
+        object_id(self.handle.ptr)
+    }
+}
+
+CommandBuffer {
+    /// Borrow the opaque ID for the instance's JavaScript WebGPU object.
+    /// Use only with the same loader and while the Carrot owner is live.
+    unsafe fn browser_handle(&self): Option<u32> {
+        object_id(self.handle.ptr)
+    }
+}
+
+Texture {
+    /// Borrow the opaque ID for the instance's JavaScript WebGPU object.
+    /// Use only with the same loader and while the Carrot owner is live.
+    unsafe fn browser_handle(&self): Option<u32> {
+        object_id(self.handle.ptr)
+    }
+}
+
+TextureView {
+    /// Borrow the opaque ID for the instance's JavaScript WebGPU object.
+    /// Use only with the same loader and while the Carrot owner is live.
+    unsafe fn browser_handle(&self): Option<u32> {
+        object_id(self.handle.ptr)
+    }
+}
+
+MultisampledColor {
+    /// Borrow the opaque ID for the instance's JavaScript WebGPU object.
+    /// Use only with the same loader and while the Carrot owner is live.
+    unsafe fn browser_handle(&self): Option<u32> {
+        object_id(self.handle.ptr)
+    }
+}
+
+Sampler {
+    /// Borrow the opaque ID for the instance's JavaScript WebGPU object.
+    /// Use only with the same loader and while the Carrot owner is live.
+    unsafe fn browser_handle(&self): Option<u32> {
+        object_id(self.handle.ptr)
+    }
+}
+
+RenderPipeline {
+    /// Borrow the opaque ID for the instance's JavaScript WebGPU object.
+    /// Use only with the same loader and while the Carrot owner is live.
+    unsafe fn browser_handle(&self): Option<u32> {
+        object_id(self.handle.ptr)
+    }
+}
+
+RenderPass {
+    /// Borrow the opaque ID for the instance's JavaScript WebGPU object.
+    /// Use only with the same loader and while the Carrot owner is live.
+    unsafe fn browser_handle(&self): Option<u32> {
+        object_id(self.handle.ptr)
+    }
+}
+
+Surface {
+    /// Borrow the opaque ID for the instance's JavaScript WebGPU object.
+    /// Use only with the same loader and while the Carrot owner is live.
+    unsafe fn browser_handle(&self): Option<u32> {
+        object_id(self.handle.ptr)
+    }
+}
+
+TimestampQueries {
+    /// Borrow the opaque ID for the instance's JavaScript WebGPU object.
+    /// Use only with the same loader and while the Carrot owner is live.
+    unsafe fn browser_handle(&self): Option<u32> {
+        object_id(self.handle.ptr)
+    }
+}
+
+R8Mask {
+    /// Borrow the opaque ID of the browser texture while this owner is live.
+    unsafe fn browser_handle(&self): Option<u32> {
+        object_id(self.handle.ptr)
+    }
+}
+
+Rg8Texture {
+    /// Borrow the opaque ID of the browser texture while this owner is live.
+    unsafe fn browser_handle(&self): Option<u32> {
+        object_id(self.handle.ptr)
     }
 }

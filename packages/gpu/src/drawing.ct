@@ -1,4 +1,6 @@
 priv use commands.{Buffer, MapMode}
+priv use ffi_web.{WEBGPU, web_handle, web_id}
+priv use webgpu.BufferMap
 use ffi
 use gpu.{Device, GpuError, Handle, Queue, checked, handle, invalid, wait}
 priv use render.{Compare, compare_id}
@@ -594,6 +596,9 @@ Device {
         if bytes.len() == 0 {
             return Result.Err(invalid("Device.update_rgba", "empty upload"))
         }
+        if WEBGPU {
+            return self.update_rgba_mip(texture, 0, bytes)
+        }
         let status = unsafe { ffi.cgp_upload(self.handle.ptr, texture.handle.ptr, &bytes[0] as CPtr<u8>, bytes.len()) }
         checked(status, "Device.update_rgba")
     }
@@ -604,6 +609,19 @@ Device {
     fn update_rgba_mip(&self, texture: &Texture, level: u32, bytes: [u8]): Result<(), GpuError> {
         if bytes.is_empty() {
             return Result.Err(invalid("Device.update_rgba_mip", "empty mip upload"))
+        }
+        if WEBGPU {
+            if level >= texture.levels || level >= 32 {
+                return Result.Err(invalid("Device.update_rgba_mip", "mip level is outside this texture"))
+            }
+            let w = web_mip_axis(texture.w, level)
+            let h = web_mip_axis(texture.h, level)
+            if w as u64 * h as u64 * 4 != bytes.len() as u64 {
+                return Result.Err(
+                    invalid("Device.update_rgba_mip", "upload requires exactly four bytes per mip-level pixel"),
+                )
+            }
+            return self.update_web_texture(texture, level, 0, 0, w, h, bytes, 0)
         }
         let status = unsafe {
             ffi.cgp_upload_mip(self.handle.ptr, texture.handle.ptr, level, (&bytes[0]) as CPtr<u8>, bytes.len())
@@ -635,6 +653,9 @@ Device {
     ): Result<(), GpuError> {
         if bytes.len() == 0 {
             return Result.Err(invalid("Device.update_rgba_region", "empty source region"))
+        }
+        if WEBGPU {
+            return self.update_web_texture(texture, 0, x, y, width, height, bytes, stride)
         }
         let status = unsafe {
             ffi.cgp_upload_region(
@@ -752,6 +773,144 @@ Device {
             )
         }?
         Result.Ok(Sampler { handle: ptr })
+    }
+}
+
+/// An in-flight browser GPU texture readback. The staging buffer belongs to
+/// the request and is released even when polling is abandoned.
+struct BrowserTextureReadback {
+    priv pending: BufferMap,
+    priv staging: Buffer,
+    priv width: u32,
+    priv height: u32,
+    priv pitch: u32,
+    priv bgra: bool,
+    priv unpremultiply: bool,
+}
+
+Device {
+    /// Start a WebGPU texture readback on wasm32-browser. Return control to
+    /// JavaScript and await the request's ticket before polling. The output is
+    /// tightly packed RGBA8; raw skips the alpha conversion, not the swizzle.
+    #[track_caller]
+    fn begin_read_rgba_browser(&self, texture: &Texture, raw: bool = false): Result<BrowserTextureReadback, GpuError> {
+        if !WEBGPU {
+            return Result.Err(invalid("Device.begin_read_rgba_browser", "requires the wasm32-browser target"))
+        }
+        if texture.kind != TextureFormat.Rgba8Unorm && texture.kind != TextureFormat.Bgra8Unorm {
+            return Result.Err(invalid("Device.begin_read_rgba_browser", "readback requires an RGBA8 or BGRA8 texture"))
+        }
+        let pitch = texture.row_pitch()
+        let size = pitch as u64 * texture.h as u64
+        if size > usize.MAX as u64 {
+            return Result.Err(invalid("Device.begin_read_rgba_browser", "readback cannot fit in guest memory"))
+        }
+        let header = format(
+            "{{\"op\":\"readback\",\"device\":{},\"texture\":{}}}",
+            unsafe { web_id(self.handle.ptr) },
+            unsafe { web_id(texture.handle.ptr) },
+        )
+        let owner = unsafe { handle(web_handle(header.as_str()), "Device.begin_read_rgba_browser") }?
+        let staging = Buffer.unmapped(owner, size)
+        let pending = staging.begin_map_browser(MapMode.Read)?
+        Result.Ok(BrowserTextureReadback {
+            pending,
+            staging,
+            width: texture.w,
+            height: texture.h,
+            pitch,
+            bgra: texture.kind == TextureFormat.Bgra8Unorm,
+            unpremultiply: !raw && texture.encoding == TextureAlpha.Premultiplied,
+        })
+    }
+
+    #[track_caller]
+    priv fn update_web_texture(
+        &self,
+        texture: &Texture,
+        level: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        bytes: [u8],
+        stride: u32,
+    ): Result<(), GpuError> {
+        let w = web_mip_axis(texture.w, level)
+        let h = web_mip_axis(texture.h, level)
+        if texture.kind != TextureFormat.Rgba8Unorm
+            || width == 0
+            || height == 0
+            || x >= w
+            || y >= h
+            || width > w - x
+            || height > h - y {
+            return Result.Err(invalid("Device.update_rgba", "expected a nonempty region within an RGBA8 texture"))
+        }
+        let row = width as u64 * 4
+        let pitch = if stride == 0 { row } else { stride as u64 }
+        if (pitch & 3) != 0 {
+            return Result.Err(invalid("Device.update_rgba", "upload requires a word-aligned byte stride"))
+        }
+        unsafe {
+            ffi_web_render.web_write_rows(
+                self.handle.ptr,
+                texture.handle.ptr,
+                level,
+                x,
+                y,
+                width,
+                height,
+                bytes,
+                pitch,
+                row,
+                "Device.update_rgba",
+            )
+        }
+    }
+}
+
+priv fn web_mip_axis(base: u32, level: u32): u32 {
+    let n = base >> level
+    if n == 0 {
+        1
+    } else {
+        n
+    }
+}
+
+BrowserTextureReadback {
+    /// Browser loader ticket to pass to app.waitTask.
+    fn ticket_id(&self): i32 {
+        self.pending.ticket_id()
+    }
+
+    /// Take the image once ready. A request can be taken only once.
+    #[track_caller]
+    fn poll(&mut self): Result<Option<List<u8>>, GpuError> {
+        if !self.staging.finish_map_browser(&mut self.pending)? {
+            return Result.Ok(Option.None)
+        }
+        let mut pixels = raw_color_rows(
+            self.staging.mapped_range(),
+            self.width as usize * 4,
+            self.height as usize,
+            self.pitch as usize,
+            self.bgra,
+        )
+        self.staging.unmap()?
+        if self.unpremultiply {
+            let mut i: usize = 0
+            while i < pixels.len() {
+                let alpha = pixels[i + 3] as u32
+                for channel in (0 as usize)..3 {
+                    let value: u32 = if alpha == 0 { 0 } else { (pixels[i + channel] as u32 * 255 + alpha / 2) / alpha }
+                    pixels[i + channel] = if value > 255 { 255 } else { value as u8 }
+                }
+                i += 4
+            }
+        }
+        Result.Ok(Option.Some(pixels))
     }
 }
 

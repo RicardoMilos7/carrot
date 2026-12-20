@@ -1,3 +1,4 @@
+priv use ffi_web.{WEBGPU, web_call, web_id, web_text}
 use commands.{Buffer, BufferUsage, CommandEncoder, MapMode}
 use drawing.{Sampler, TextureView}
 use ffi
@@ -214,12 +215,20 @@ Device {
     /// }
     /// ```
     fn lost_message(&self): Option<String> {
-        unsafe {
-            let text = ffi.cgp_lost(self.handle.ptr)
-            if text.is_null() {
-                return Option.None
+        if WEBGPU {
+            let header = format("{{\"op\":\"lost_message\",\"device\":{}}}", unsafe { web_id(self.handle.ptr) })
+            match web_call(header.as_str()) {
+                Result.Ok(bytes) if !bytes.is_empty() => Option.Some(web_text(bytes.as_slice())),
+                _ => Option.None,
             }
-            Option.Some(CStr.to_string(text))
+        } else {
+            unsafe {
+                let text = ffi.cgp_lost(self.handle.ptr)
+                if text.is_null() {
+                    return Option.None
+                }
+                Option.Some(CStr.to_string(text))
+            }
         }
     }
 

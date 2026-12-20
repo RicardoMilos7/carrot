@@ -1,4 +1,11 @@
 // Core geometry, configuration, cursor, error, and raw handle types for windowing.
+priv use window_handles
+
+/// The display descriptor re-export from the lightweight window_handles package.
+type RawDisplayHandle = window_handles.RawDisplayHandle
+
+/// The window descriptor re-export from the lightweight window_handles package.
+type RawWindowHandle = window_handles.RawWindowHandle
 
 /// Unique identifier for a window within an event loop.
 struct WindowId : Copy, Clone, Eq, Hash, Debug {
@@ -267,54 +274,6 @@ WindowConfig {
         cfg.scale_factor = if scale_factor > 0.0 { scale_factor } else { 1.0 }
         cfg
     }
-}
-
-/// Platform window descriptor. It can name a synthetic legacy window;
-/// obtain a checked live handle before passing it to a GPU or OS API.
-enum RawWindowHandle : Copy, Clone, Eq, Debug {
-    Win32 {
-        hwnd: u64,
-        hinstance: u64,
-    },
-    AppKit {
-        ns_window: u64,
-        ns_view: u64,
-    },
-    Wayland {
-        display: u64,
-        surface: u64,
-    },
-    Xlib {
-        display: u64,
-        window: u64,
-        visual_id: u64,
-    },
-    Xcb {
-        connection: u64,
-        window: u32,
-        visual_id: u32,
-    },
-    Headless {
-        id: u64,
-    },
-}
-
-/// Platform-native display connection handle for creating GPU surfaces.
-enum RawDisplayHandle : Copy, Clone, Eq, Debug {
-    Windows,
-    AppKit,
-    Wayland {
-        display: u64,
-    },
-    Xlib {
-        display: u64,
-        screen: i32,
-    },
-    Xcb {
-        connection: u64,
-        screen: i32,
-    },
-    Headless,
 }
 
 /// Errors returned by windowing and clipboard operations.

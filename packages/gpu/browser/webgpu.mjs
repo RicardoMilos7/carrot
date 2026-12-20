@@ -1,10 +1,11 @@
 // Package-private host for the browser WebGPU backend. Embedded in GPU-enabled Carrot loaders.
+const carrotWebGpuCanvases = new WeakMap();
+
 export function createWebGpuHost(options = {}) {
     const gpu = options.gpu ?? globalThis.navigator?.gpu;
     const canvases = new Map(options.canvases instanceof Map
         ? options.canvases : Object.entries(options.canvases ?? {}));
     const owners = new Map();
-    const canvasOwners = new WeakMap();
     let next = 1;
     let closed = false;
     const maxBytes = 1 << 20;
@@ -112,7 +113,7 @@ export function createWebGpuHost(options = {}) {
             try { record.value.unmap(); } catch { /* Lost or already unmapped. */ }
         }
         if (record.kind === "surface") {
-            canvasOwners.delete(record.canvas);
+            carrotWebGpuCanvases.delete(record.canvas);
             try { record.value.unconfigure(); } catch { /* Already detached. */ }
         }
         if (record.kind === "compute-pass" || record.kind === "render-pass") {
@@ -126,6 +127,13 @@ export function createWebGpuHost(options = {}) {
         const record = owner(id, "device");
         if (record.device.lost) throw new Error(record.device.lost);
         return record.device;
+    }
+    function transferRange(record, usage, offset, count, label) {
+        const {value, mapping} = record;
+        if (!(value.usage & usage) || mapping) throw new TypeError(`${label} has incompatible copy usage or is mapped`);
+        if (offset % 4 || count % 4 || offset > value.size || count > value.size - offset) {
+            throw new RangeError(`${label} requires an aligned range within the buffer`);
+        }
     }
     function activeEncoder(id) {
         const record = owner(id, "encoder");
@@ -143,10 +151,11 @@ export function createWebGpuHost(options = {}) {
         return Number.isSafeInteger(value) && value >= 0 ? value : 0;
     }
     function compilationInfo(shader) {
-        return shader.getCompilationInfo().then(info => Array.from(info.messages, item => ({
+        shader.compilation ??= shader.value.getCompilationInfo().then(info => Array.from(info.messages, item => ({
             type: item.type, message: item.message.slice(0, 8192), lineNum: item.lineNum,
             linePos: item.linePos, offset: item.offset, length: item.length,
         })));
+        return shader.compilation;
     }
     function span(mapping, offset, length) {
         if (!mapping?.bytes) throw new TypeError("Buffer is not mapped");
@@ -227,13 +236,18 @@ export function createWebGpuHost(options = {}) {
                 const forceFallbackAdapter = Boolean(req.fallback);
                 canRegister();
                 return (async () => {
+                    let fallback = forceFallbackAdapter;
                     let value = await gpu.requestAdapter({powerPreference, forceFallbackAdapter});
-                    if (value === null && !forceFallbackAdapter) {
+                    if (!value && !fallback) {
+                        fallback = true;
                         value = await gpu.requestAdapter({forceFallbackAdapter: true});
                     }
                     if (!value) throw new Error(forceFallbackAdapter
                         ? "No fallback WebGPU adapter is available" : "No WebGPU adapter is available");
-                    return add("adapter", value, undefined, {fallback: forceFallbackAdapter}, context);
+                    if (fallback && (value.info?.isFallbackAdapter ?? value.isFallbackAdapter) === false) {
+                        throw new Error("The browser did not provide a fallback WebGPU adapter");
+                    }
+                    return add("adapter", value, undefined, {fallback}, context);
                 })();
             }
             case "request_device": {
@@ -321,10 +335,7 @@ export function createWebGpuHost(options = {}) {
                 const queue = owner(req.queue, "queue");
                 const buffer = onDevice(req.buffer, queue, "buffer");
                 const offset = size(req.offset ?? 0, "buffer offset");
-                if (!(buffer.value.usage & 8) || buffer.mapping) throw new TypeError("Buffer is not available for a copy write");
-                if (offset % 4 || bytes.length % 4 || bytes.length > buffer.value.size - offset) {
-                    throw new RangeError("Buffer write requires a four-byte aligned range within the buffer");
-                }
+                transferRange(buffer, 8, offset, bytes.length, "Buffer write");
                 queue.value.writeBuffer(buffer.value, offset, bytes);
                 return empty;
             }
@@ -383,16 +394,17 @@ export function createWebGpuHost(options = {}) {
                 canRegister();
                 const value = device.value.createShaderModule({code});
                 if (req.op === "shader_checked") {
-                    return compilationInfo(value).then(info => {
+                    const meta = {value};
+                    return compilationInfo(meta).then(info => {
                         const errors = info.filter(item => item.type === "error");
                         if (errors.length) throw new TypeError(errors.map(
                             item => `WGSL ${item.lineNum}:${item.linePos}: ${item.message}`).join("\n"));
-                        return add("shader", value, device, undefined, context);
+                        return add("shader", value, device, {compilation: meta.compilation}, context);
                     });
                 }
                 return add("shader", value, device, undefined, context);
             }
-            case "compilation_info": return compilationInfo(owner(req.shader, "shader").value).then(json);
+            case "compilation_info": return compilationInfo(owner(req.shader, "shader")).then(json);
             case "bind_group_layout": {
                 const device = gpuDevice(req.device);
                 return add("bind-group-layout", device.value.createBindGroupLayout({
@@ -445,16 +457,23 @@ export function createWebGpuHost(options = {}) {
             case "clear_buffer": {
                 const cmd = activeEncoder(req.encoder);
                 const buffer = onDevice(req.buffer, cmd, "buffer");
-                cmd.value.clearBuffer(buffer.value, size(req.offset ?? 0, "clear offset"),
-                    req.size ? size(req.size, "clear size") : undefined);
+                const offset = size(req.offset ?? 0, "clear offset");
+                const count = req.size ? size(req.size, "clear size") : buffer.value.size - offset;
+                transferRange(buffer, 8, offset, count, "Buffer clear");
+                cmd.value.clearBuffer(buffer.value, offset, count);
                 return empty;
             }
             case "copy_buffer": {
                 const cmd = activeEncoder(req.encoder);
                 const source = onDevice(req.source, cmd, "buffer");
                 const destination = onDevice(req.destination, cmd, "buffer");
-                cmd.value.copyBufferToBuffer(source.value, size(req.sourceOffset ?? 0, "source offset"),
-                    destination.value, size(req.destinationOffset ?? 0, "destination offset"), size(req.size, "copy size"));
+                const sourceOffset = size(req.sourceOffset ?? 0, "source offset");
+                const destinationOffset = size(req.destinationOffset ?? 0, "destination offset");
+                const count = size(req.size, "copy size");
+                transferRange(source, 4, sourceOffset, count, "Buffer copy source");
+                transferRange(destination, 8, destinationOffset, count, "Buffer copy destination");
+                if (source.value === destination.value) throw new TypeError("Buffer copy cannot read and write the same buffer");
+                cmd.value.copyBufferToBuffer(source.value, sourceOffset, destination.value, destinationOffset, count);
                 return empty;
             }
             case "finish": {
@@ -493,10 +512,14 @@ export function createWebGpuHost(options = {}) {
                     uint(req.z ?? 1, "workgroup z"));
                 return empty;
             }
-            case "dispatch_indirect": {
-                const pass = owner(req.pass, "compute-pass");
+            case "indirect": case "dispatch_indirect": {
+                const pass = req.op === "dispatch_indirect"
+                    ? owner(req.pass, "compute-pass") : owner(req.pass, "compute-pass", "render-pass");
                 const buffer = onDevice(req.buffer, pass, "buffer");
-                pass.value.dispatchWorkgroupsIndirect(buffer.value, size(req.offset ?? 0, "indirect offset"));
+                const offset = size(req.offset ?? 0, "indirect offset");
+                if (pass.kind === "compute-pass") pass.value.dispatchWorkgroupsIndirect(buffer.value, offset);
+                else if (req.indexed) pass.value.drawIndexedIndirect(buffer.value, offset);
+                else pass.value.drawIndirect(buffer.value, offset);
                 return empty;
             }
             case "end_pass": {
@@ -570,7 +593,7 @@ export function createWebGpuHost(options = {}) {
             layout, primitive, vertex: {module: shader.value, entryPoint: req.vertex ?? "vs", buffers},
             multisample: {count: uint(req.sampleCount ?? 1, "sample count"), alphaToCoverageEnabled: Boolean(req.alphaToCoverage)},
         };
-        if (!req.depthOnly) {
+        if (!req.depthOnly && req.fragment !== null) {
             let blend;
             if (req.color?.enabled) blend = {color: blendComponent(req.color.rgb), alpha: blendComponent(req.color.alpha)};
             else if (req.blend) {
@@ -661,6 +684,9 @@ export function createWebGpuHost(options = {}) {
     function surfacePresent(surface, texture) {
         if (!surface.width || !surface.height) return u32(2);
         // A canvas layout/size change belongs to its owner. Refuse an inconsistent texture.
+        if (surface.canvas.width !== surface.width || surface.canvas.height !== surface.height) {
+            throw new RangeError("Canvas size changed; call surface resize before presenting");
+        }
         const source = texture.value;
         if (surface.width !== source.width || surface.height !== source.height || texture.straight
             || !["rgba8unorm", "bgra8unorm"].includes(source.format) || source.sampleCount !== 1
@@ -893,14 +919,14 @@ export function createWebGpuHost(options = {}) {
                 if (!canvas || typeof canvas.getContext !== "function") {
                     throw new TypeError("Unknown canvas; register it under options.webgpu.canvases");
                 }
-                if (canvasOwners.has(canvas)) throw new TypeError("Canvas already has a live WebGPU surface");
+                if (carrotWebGpuCanvases.has(canvas)) throw new TypeError("Canvas already has a live WebGPU surface");
                 const format = choice(req.format || gpu.getPreferredCanvasFormat(), canvasFormats, "canvas format");
                 const alpha = choice(req.alpha ?? "opaque", canvasAlpha, "canvas alpha mode");
                 const value = canvas.getContext("webgpu");
                 if (!value) throw new Error("Could not obtain a WebGPU canvas context");
                 canRegister();
                 const id = retain("surface", value, device, {canvas, format, alpha});
-                canvasOwners.set(canvas, id);
+                carrotWebGpuCanvases.set(canvas, id);
                 try {
                     const surface = owner(id, "surface");
                     surfaceDimensions(surface, req.width ?? canvas.width, req.height ?? canvas.height);
@@ -913,7 +939,11 @@ export function createWebGpuHost(options = {}) {
             }
             case "surface_settings": return surfaceSettings(owner(req.surface, "surface"));
             case "surface_resize": {
-                surfaceDimensions(owner(req.surface, "surface"), req.width, req.height);
+                const surface = owner(req.surface, "surface");
+                if (req.device && gpuDevice(req.device) !== surface.device) {
+                    throw new TypeError("Surface and resize device differ");
+                }
+                surfaceDimensions(surface, req.width, req.height);
                 return empty;
             }
             case "surface_texture": {
@@ -923,6 +953,9 @@ export function createWebGpuHost(options = {}) {
             }
             case "present": {
                 const surface = owner(req.surface, "surface");
+                if (req.device && gpuDevice(req.device) !== surface.device) {
+                    throw new TypeError("Surface and presentation device differ");
+                }
                 return surfacePresent(surface, onDevice(req.texture, surface, "texture"));
             }
             default: throw new TypeError(`Unknown WebGPU operation: ${String(req.op)}`);

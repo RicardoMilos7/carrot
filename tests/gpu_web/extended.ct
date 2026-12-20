@@ -1,0 +1,146 @@
+// Real WebGPU checks for explicit layout descriptors and a mapped upload larger
+// than one browser message. This also covers adapter/device limits, local mapped
+// view coherency, the queue completion Promise and final typed readback.
+use gpu.{
+    AdapterRequest,
+    Binding,
+    BindingType,
+    Buffer,
+    BufferMap,
+    BufferUsage,
+    Device,
+    DeviceRequest,
+    Instance,
+    MapMode,
+    ShaderStage,
+    WebGpuCompletion,
+}
+
+priv enum State {
+    Adapter(Instance, AdapterRequest),
+    Device(DeviceRequest),
+    Mapping(Device, Buffer, BufferMap),
+    Submitted(Buffer, WebGpuCompletion),
+    Read(Buffer, BufferMap),
+}
+// Keep owning state between guest entries without a nontrivial static value.
+priv static mut STATE: usize = 0
+
+priv fn save(value: State) {
+    unsafe {
+        assert_eq(STATE, 0)
+        let p = __alloc(State.size(), State.align()) as CPtr<State>
+        assert(!p.is_null())
+        __write(p, value)
+        STATE = p as usize
+    }
+}
+priv fn take(): State {
+    unsafe {
+        let raw = STATE as CPtr<State>
+        assert(!raw.is_null())
+        STATE = 0
+        let value = __read(raw)
+        __dealloc(raw as CPtr<u8>, State.size(), State.align())
+        value
+    }
+}
+
+fn main() {}
+
+js fn cleanup() {
+    if unsafe { STATE != 0 } {
+        drop(take())
+    }
+}
+
+js fn start(): i32 {
+    let instance = Instance.new().unwrap()
+    let pending = instance.request_adapter_browser().unwrap()
+    let ticket = pending.ticket_id()
+    save(State.Adapter(instance, pending))
+    ticket
+}
+
+js fn next(): i32 {
+    match take() {
+        State.Adapter(instance, pending) => {
+            let mut pending = pending
+            let adapter = pending.poll().unwrap().unwrap()
+            assert(adapter.info().name.len() != 0)
+            assert(adapter.limits().max_buffer_size >= 1048580)
+            drop(instance)
+            let pending = adapter.request_device_browser().unwrap()
+            let ticket = pending.ticket_id()
+            save(State.Device(pending))
+            ticket
+        }
+        State.Device(pending) => {
+            let mut pending = pending
+            let device = pending.poll().unwrap().unwrap()
+            assert(device.resource_limits().unwrap().min_uniform_buffer_offset_alignment > 0)
+            let upload = device.buffer(1048580, BufferUsage.upload()).unwrap()
+            let pending = upload.begin_map_browser(MapMode.Write).unwrap()
+            let ticket = pending.ticket_id()
+            save(State.Mapping(device, upload, pending))
+            ticket
+        }
+        State.Mapping(device, upload, pending) => {
+            let mut upload = upload
+            let mut pending = pending
+            assert(upload.finish_map_browser(&mut pending).unwrap())
+            let input: [u8; 4] = [41, 0, 0, 0]
+            upload.write_mapped(1048576, input[0..4]).unwrap()
+            assert_eq(upload.mapped_range()[1048576], 41)
+            upload.unmap().unwrap()
+            let buf = device.buffer(4, BufferUsage.storage()).unwrap()
+            let read = device.buffer(4, BufferUsage.readback()).unwrap()
+            let specs = [Binding.new(0, BindingType.Storage, ShaderStage.Compute)]
+            let layout = device.bind_group_layout(specs[0..1]).unwrap()
+            let mut builder = layout.bindings().unwrap()
+            builder.buffer(0, &buf).unwrap()
+            let group = builder.finish().unwrap()
+            let layouts = [layout]
+            let pipeline_layout = device.pipeline_layout(layouts[0..1]).unwrap()
+            let shader = device
+                .shader(
+                    "
+                @group(0) @binding(0) var<storage, read_write> state: array<u32>;
+                @compute @workgroup_size(1) fn main() {{ state[0] += 1u; }}
+            ",
+                )
+                .unwrap()
+            let pipeline = device.compute_pipeline_with_layout(&shader, &pipeline_layout).unwrap()
+            let mut encoder = device.command_encoder().unwrap()
+            encoder.copy_buffer(&upload, 1048576, &buf, 0, 4).unwrap()
+            let mut pass = encoder.begin_compute().unwrap()
+            pass.set_pipeline(&pipeline).unwrap()
+            pass.set_bind_group(0, &group).unwrap()
+            pass.dispatch(1).unwrap()
+            let mut encoder = pass.end().unwrap()
+            encoder.copy_buffer(&buf, 0, &read, 0, 4).unwrap()
+            let queue = device.queue().unwrap()
+            queue.submit(encoder.finish().unwrap()).unwrap()
+            let complete = queue.on_submitted_work_done_browser().unwrap()
+            let ticket = complete.ticket_id()
+            save(State.Submitted(read, complete))
+            ticket
+        }
+        State.Submitted(read, complete) => {
+            let mut complete = complete
+            assert(complete.poll().unwrap())
+            let pending = read.begin_map_browser(MapMode.Read).unwrap()
+            let ticket = pending.ticket_id()
+            save(State.Read(read, pending))
+            ticket
+        }
+        State.Read(read, pending) => {
+            let mut read = read
+            let mut pending = pending
+            assert(read.finish_map_browser(&mut pending).unwrap())
+            assert_eq(read.mapped_u32()[0], 42)
+            read.unmap().unwrap()
+            0
+        }
+    }
+}

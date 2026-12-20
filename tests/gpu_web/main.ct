@@ -1,0 +1,298 @@
+// Browser conformance against the same public GPU owners used by the
+// native headless example. See tests/check_gpu_web.py.
+use std.encoding.hex_encode
+
+use gpu.{
+    AdapterRequest,
+    Backend,
+    Buffer,
+    BufferMap,
+    BufferUsage,
+    Device,
+    DeviceRequest,
+    FrameStatus,
+    IndexFormat,
+    Instance,
+    MapMode,
+    RenderConfig,
+    ShaderRequest,
+    Surface,
+    Texture,
+    WebGpuTextRequest,
+}
+use math.Matrix
+
+priv enum State {
+    Adapter(Instance, AdapterRequest),
+    Device(DeviceRequest),
+    Compute(Device, Buffer, BufferMap),
+    Triangle(Device, Texture, Buffer, BufferMap),
+    Quad(Device, Texture, Buffer, BufferMap),
+    InvalidShader(Device, Texture, ShaderRequest),
+    ErrorScope(Device, Texture, WebGpuTextRequest),
+    Done(Device, Texture),
+    Presented(Device, Surface),
+}
+
+// Browser exports resume on separate JS entries. GL2 forbids destructible
+// static owners, so the scalar slot points to exactly one heap-owned phase.
+// Every transition empties it before reading; cleanup drops any saved phase.
+priv static mut STATE: usize = 0
+
+priv fn save(state: State) {
+    unsafe {
+        assert_eq(STATE, 0)
+        let ptr = __alloc(State.size(), State.align()) as CPtr<State>
+        assert(!ptr.is_null())
+        __write(ptr, state)
+        STATE = ptr as usize
+    }
+}
+
+priv fn take(): State {
+    unsafe {
+        let ptr = STATE as CPtr<State>
+        assert(!ptr.is_null())
+        STATE = 0
+        let state = __read(ptr)
+        __dealloc(ptr as CPtr<u8>, State.size(), State.align())
+        state
+    }
+}
+
+fn main() {}
+
+js fn start(automatic: i32): i32 {
+    let instance = Instance.new(if automatic != 0 { Backend.Auto } else { Backend.WebGPU }).unwrap()
+    let request = instance.request_adapter_browser().unwrap()
+    let ticket = request.ticket_id()
+    save(State.Adapter(instance, request))
+    ticket
+}
+
+js fn cleanup() {
+    if unsafe { STATE != 0 } {
+        drop(take())
+    }
+}
+
+priv fn begin_compute(device: &Device): Result<Buffer> {
+    let source = "
+        @group(0) @binding(0) var<storage, read> a: array<f32>;
+        @group(0) @binding(1) var<storage, read> b: array<f32>;
+        @group(0) @binding(2) var<storage, read_write> product: array<f32>;
+
+        @compute @workgroup_size(2, 2)
+        fn main(@builtin(global_invocation_id) id: vec3u) {{
+            var sum = 0.0;
+            for (var k = 0u; k < 3u; k++) {{
+                sum += a[3u * id.y + k] * b[2u * k + id.x];
+            }}
+            product[2u * id.y + id.x] = sum;
+        }}"
+    let left: [f32; 6] = [1.5, 2.0, -3.0, 4.0, 5.0, 6.0]
+    let right: [f32; 6] = [2.0, -4.0, 8.0, 1.0, 0.5, -2.0]
+    let queue = device.queue()?
+    let lhs = device.buffer(24, BufferUsage.storage())?
+    let rhs = device.buffer(24, BufferUsage.storage())?
+    let out = device.buffer(16, BufferUsage.storage())?
+    let stage = device.buffer(16, BufferUsage.readback())?
+    queue.write_f32(&lhs, 0, left[0..6])?
+    queue.write_f32(&rhs, 0, right[0..6])?
+
+    let shader = device.shader(source)?
+    let pipeline = device.compute_pipeline(&shader)?
+    let mut bindings = pipeline.bind_group_layout(0)?.bindings()?
+    bindings.buffer(0, &lhs)?
+    bindings.buffer(1, &rhs)?
+    bindings.buffer(2, &out)?
+    let group = bindings.finish()?
+    let mut pass = device.command_encoder()?.begin_compute()?
+    pass.set_pipeline(&pipeline)?
+    pass.set_bind_group(0, &group)?
+    pass.dispatch(1)?
+    let mut encoder = pass.end()?
+    encoder.copy_buffer(&out, 0, &stage, 0, 16)?
+    queue.submit(encoder.finish()?)?
+    Result.Ok(stage)
+}
+
+priv fn verify_compute(stage: &Buffer) {
+    let a = Matrix<2, 3>.from_array([1.5, 2.0, -3.0, 4.0, 5.0, 6.0])
+    let b = Matrix<3, 2>.from_array([2.0, -4.0, 8.0, 1.0, 0.5, -2.0])
+    let expected = a.times(&b)
+    let actual = stage.mapped_f32()
+    for i in 0..expected.data.len() {
+        assert((actual[i] as f64 - expected.data[i]).abs() <= 0.00001)
+    }
+    println("matmul {} {} {} {}", expected.data[0], expected.data[1], expected.data[2], expected.data[3])
+}
+
+priv fn begin_triangle(device: &Device): Result<(Texture, Buffer)> {
+    let source = "
+        @vertex fn vs(@builtin(vertex_index) n: u32) -> @builtin(position) vec4f {{
+            let corners = array<vec2f,3>(vec2f(-0.75,0.75), vec2f(0.75,0.75), vec2f(-0.75,-0.875));
+            return vec4f(corners[n], 0, 1);
+        }}
+        @fragment fn fs() -> @location(0) vec4f {{ return vec4f(0.25, 0.5, 0.75, 1.0); }}"
+    let target = device.render_target(8, 8)?
+    let stage = device.buffer(8 * target.row_pitch() as u64, BufferUsage.readback())?
+    let shader = device.shader(source)?
+    let pipeline = device.render_pipeline(&shader, &RenderConfig.new())?
+    let mut pass = device.command_encoder()?.begin_render(&target, 0x112233ff)?
+    pass.set_pipeline(&pipeline)?
+    pass.draw(3)?
+    let mut encoder = pass.end()?
+    encoder.copy_texture_to_buffer(&target, &stage)?
+    device.queue()?.submit(encoder.finish()?)?
+    Result.Ok((target, stage))
+}
+
+priv fn begin_quad(device: &Device): Result<Buffer> {
+    // Match the native nearest-sampled quad golden. The fragment applies
+    // the same 128/255 white overlay inside the two-pixel center clip.
+    let source = "
+        @group(0) @binding(0) var atlas: texture_2d<f32>;
+        @group(0) @binding(1) var nearest: sampler;
+        struct Vertex {{
+            @builtin(position) pos: vec4f,
+            @location(0) uv: vec2f,
+        }}
+        @vertex fn vs(@builtin(vertex_index) n: u32) -> Vertex {{
+            let uv = array<vec2f,4>(vec2f(0,0), vec2f(1,0), vec2f(0,1), vec2f(1,1))[n];
+            return Vertex(vec4f(uv.x * 1.5 - 0.75, 0.75 - uv.y * 1.5, 0, 1), uv);
+        }}
+        @fragment fn fs(i: Vertex) -> @location(0) vec4f {{
+            let color = textureSample(atlas, nearest, i.uv);
+            if i.pos.x >= 3.0 && i.pos.x < 5.0 && i.pos.y >= 3.0 && i.pos.y < 5.0 {{
+                return mix(color, vec4f(1), 128.0 / 255.0);
+            }}
+            return color;
+        }}"
+    let colors: [u8; 16] = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255]
+    let indices: [u32; 6] = [0, 1, 2, 2, 1, 3]
+    let image = device.rgba_texture(2, 2, colors[0..16])?
+    let view = image.view()?
+    let sampler = device.sampler()?
+    let target = device.render_target(8, 8)?
+    let stage = device.buffer(8 * target.row_pitch() as u64, BufferUsage.readback())?
+    let shader = device.shader(source)?
+    let pipeline = device.render_pipeline(&shader, &RenderConfig.new())?
+    let mut bindings = pipeline.bind_group_layout(0)?.bindings()?
+    bindings.texture(0, &view)?
+    bindings.sampler(1, &sampler)?
+    let group = bindings.finish()?
+    let index = device.buffer(24, BufferUsage.index())?
+    let queue = device.queue()?
+    queue.write_u32(&index, 0, indices[0..6])?
+    let mut pass = device.command_encoder()?.begin_render(&target, 0x112233ff)?
+    pass.set_pipeline(&pipeline)?
+    pass.set_bind_group(0, &group)?
+    pass.set_index_buffer(&index, IndexFormat.Uint32)?
+    pass.draw_indexed(6)?
+    let mut encoder = pass.end()?
+    encoder.copy_texture_to_buffer(&target, &stage)?
+    queue.submit(encoder.finish()?)?
+    Result.Ok(stage)
+}
+
+priv fn show_pixels(stage: &Buffer, name: str) {
+    let bytes = stage.mapped_range()
+    let mut packed = List<u8>.with_capacity(256)
+    for y in 0..8 {
+        for x in 0..32 {
+            packed.push(bytes[(y * 256 + x) as usize])
+        }
+    }
+    println("{} {}", name, hex_encode(packed.as_slice()))
+}
+
+priv fn advance_state(): Result<i32> {
+    match take() {
+        State.Adapter(instance, mut request) => {
+            let adapter = request.poll()?.unwrap()
+            assert_eq(adapter.info().backend, Backend.WebGPU)
+            assert(adapter.limits().max_buffer_size >= 2048)
+            let device = adapter.request_device_browser()?
+            let ticket = device.ticket_id()
+            drop(instance)
+            save(State.Device(device))
+            Result.Ok(ticket)
+        }
+        State.Device(mut request) => {
+            let device = request.poll()?.unwrap()
+            assert_eq(device.info().backend, Backend.WebGPU)
+            let mut stage = begin_compute(&device)?
+            let mapping = stage.begin_map_browser(MapMode.Read)?
+            let ticket = mapping.ticket_id()
+            save(State.Compute(device, stage, mapping))
+            Result.Ok(ticket)
+        }
+        State.Compute(device, mut stage, mut mapping) => {
+            assert(stage.finish_map_browser(&mut mapping)?)
+            verify_compute(&stage)
+            stage.unmap()?
+            let (target, mut next) = begin_triangle(&device)?
+            let mapping = next.begin_map_browser(MapMode.Read)?
+            let ticket = mapping.ticket_id()
+            save(State.Triangle(device, target, next, mapping))
+            Result.Ok(ticket)
+        }
+        State.Triangle(device, target, mut stage, mut mapping) => {
+            assert(stage.finish_map_browser(&mut mapping)?)
+            show_pixels(&stage, "triangle")
+            stage.unmap()?
+            let mut next = begin_quad(&device)?
+            let mapping = next.begin_map_browser(MapMode.Read)?
+            let ticket = mapping.ticket_id()
+            save(State.Quad(device, target, next, mapping))
+            Result.Ok(ticket)
+        }
+        State.Quad(mut device, target, mut stage, mut mapping) => {
+            assert(stage.finish_map_browser(&mut mapping)?)
+            show_pixels(&stage, "quad")
+            stage.unmap()?
+            device.push_error_scope()?
+            let invalid = device.shader_browser_checked("@compute @workgroup_size(1)\nfn main() {{ ??? }}")?
+            let ticket = invalid.ticket_id()
+            save(State.InvalidShader(device, target, invalid))
+            Result.Ok(ticket)
+        }
+        State.InvalidShader(mut device, target, mut request) => {
+            let problem = request.poll().unwrap_err()
+            assert(problem.message.contains("WGSL 2:"))
+            assert(problem.message.contains("main.ct:"))
+            let scope = device.pop_error_scope_browser()?
+            let ticket = scope.ticket_id()
+            save(State.ErrorScope(device, target, scope))
+            Result.Ok(ticket)
+        }
+        State.ErrorScope(device, target, mut scope) => {
+            assert(!scope.poll()?.unwrap().is_empty())
+            assert(device.lost_message().is_none())
+            println("PASS WebGPU")
+            save(State.Done(device, target))
+            Result.Ok(0)
+        }
+        State.Done(_, _) | State.Presented(_, _) => panic("WebGPU fixture is already done"),
+    }
+}
+
+js fn advance(): i32 {
+    advance_state().unwrap()
+}
+
+// Called immediately before the JavaScript snapshot. Awaiting a browser
+// frame can retire the canvas's current WebGPU drawing buffer.
+js fn present(): i32 {
+    match take() {
+        State.Done(mut device, target) => {
+            let mut canvas = device.canvas_surface("main", 8, 8).unwrap()
+            assert_eq(canvas.try_present(&mut device, &target).unwrap(), FrameStatus.Presented)
+            let handle = unsafe { canvas.browser_handle().unwrap() }
+            save(State.Presented(device, canvas))
+            handle as i32
+        }
+        _ => panic("WebGPU fixture is not ready to present"),
+    }
+}

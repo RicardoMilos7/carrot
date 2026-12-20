@@ -1,6 +1,7 @@
 // Browser implementation of the private graphics bridge. The host owns the
 // WebGPU objects; never serialize a Carrot struct's in-memory representation.
 priv use ffi_web.{web_call, web_fail, web_handle, web_id, web_status, web_status_data}
+priv use gpu.{GpuError, checked, invalid}
 
 priv struct WebRenderOptions : C, Copy {
     color: u32,
@@ -113,7 +114,9 @@ priv unsafe fn cgp_view(texture: CPtr<CVoid>): CPtr<CVoid> {
 }
 
 priv unsafe fn cgp_sampler(device: CPtr<CVoid>, linear: i32): CPtr<CVoid> {
-    web_handle(format("{{\"op\":\"sampler\",\"device\":{},\"linear\":{}}}", web_id(device), linear != 0).as_str())
+    web_handle(
+        format("{{\"op\":\"sampler\",\"device\":{},\"linear\":{},\"mip\":0}}", web_id(device), linear != 0).as_str(),
+    )
 }
 
 priv unsafe fn cgp_sampler_config(
@@ -140,6 +143,48 @@ priv unsafe fn cgp_sampler_config(
         *(options + 7),
     )
     web_handle(header.as_str())
+}
+
+// Copy uploads as complete row groups. Leave headroom for the header before
+// the browser protocol cap, including for large packed mask/atlas textures.
+#[track_caller]
+priv unsafe fn web_write_rows(
+    device: CPtr<CVoid>,
+    texture: CPtr<CVoid>,
+    level: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    bytes: [u8],
+    pitch: u64,
+    row: u64,
+    operation: str,
+): Result<(), GpuError> {
+    if height == 0 || row == 0 || row > 524288 || pitch < row || pitch > u32.MAX as u64 {
+        return Result.Err(invalid(operation, "upload has an invalid extent or stride"))
+    }
+    let required = (height as u64 - 1) * pitch + row
+    if required > bytes.len() as u64 {
+        return Result.Err(invalid(operation, "upload requires a complete source region"))
+    }
+    let max_rows = (524288 - row) / pitch + 1
+    let mut done: u32 = 0
+    while done < height {
+        let remaining = (height - done) as u64
+        let count = if remaining < max_rows { remaining } else { max_rows }
+        let start = (done as u64 * pitch) as usize
+        let end = start + ((count - 1) * pitch + row) as usize
+        let web_y = y + done
+        let header = format(
+            "{{\"op\":\"write_texture\",\"device\":{},\"texture\":{},\"level\":{level},\"x\":{x},\"y\":{web_y},\"width\":{width},\"height\":{count},\"bytesPerRow\":{pitch}}}",
+            web_id(device),
+            web_id(texture),
+        )
+        checked(web_status_data(header.as_str(), bytes[start..end]), operation)?
+        done += count as u32
+    }
+    Result.Ok(())
 }
 
 priv unsafe fn cgp_upload_mip(
@@ -646,6 +691,23 @@ priv unsafe fn cgp_render_pass_resolve(
     clear: u32,
 ): CPtr<CVoid> {
     web_render_pass(encoder, color, CPtr.null(), resolve, clear, 1.0, 0, false, false)
+}
+
+priv unsafe fn cgp_render_pass_timed(
+    encoder: CPtr<CVoid>,
+    color: CPtr<CVoid>,
+    clear: u32,
+    queries: CPtr<CVoid>,
+    first: u32,
+    last: u32,
+): CPtr<CVoid> {
+    let header = format(
+        "{{\"op\":\"begin_render\",\"encoder\":{},\"target\":{},\"queries\":{},\"first\":{first},\"last\":{last},\"clear\":{clear}}}",
+        web_id(encoder),
+        web_id(color),
+        web_id(queries),
+    )
+    web_handle(header.as_str())
 }
 
 priv unsafe fn cgp_render_pass_depth_only(

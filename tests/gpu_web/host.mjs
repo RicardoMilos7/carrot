@@ -1,0 +1,244 @@
+import {createWebGpuHost} from "./webgpu.mjs";
+
+const encode = new TextEncoder();
+const decode = new TextDecoder();
+const empty = new Uint8Array();
+const assert = (condition, message) => { if (!condition) throw new Error(message); };
+
+function request(header, bytes) {
+    const json = encode.encode(JSON.stringify(header));
+    const packet = new Uint8Array(4 + json.length + bytes.length);
+    new DataView(packet.buffer).setUint32(0, json.length, true);
+    packet.set(json, 4);
+    packet.set(bytes, 4 + json.length);
+    return packet;
+}
+
+async function timed(work, label) {
+    let timer;
+    try {
+        return await Promise.race([work, new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error(label + " did not settle")), 6000);
+        })]);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+function view(bytes) {
+    return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+
+const matrixShader = `
+@group(0) @binding(0) var<storage, read> a: array<f32>;
+@group(0) @binding(1) var<storage, read> b: array<f32>;
+@group(0) @binding(2) var<storage, read_write> product: array<f32>;
+@compute @workgroup_size(2, 2)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+    var sum = 0.0;
+    for (var k = 0u; k < 3u; k++) {
+        sum += a[3u * id.y + k] * b[2u * k + id.x];
+    }
+    product[2u * id.y + id.x] = sum;
+}`;
+
+function floats(values) {
+    const data = new Uint8Array(4 * values.length);
+    values.forEach((value, i) => view(data).setFloat32(i * 4, value, true));
+    return data;
+}
+
+export async function verify() {
+    const canvas = document.createElement("canvas");
+    document.body.append(canvas);
+    const host = createWebGpuHost({canvases: {main: canvas}});
+    const invoke = (op, args = {}, bytes = empty, context) =>
+        host.invoke(request({op, ...args}, bytes), undefined, context);
+    async function call(op, args, bytes, context) {
+        const response = await timed(invoke(op, args, bytes, context), op);
+        assert(response[0] === 0, op + ": " + decode.decode(response.subarray(1)));
+        return response.subarray(1);
+    }
+    async function id(...args) {
+        const handle = view(await call(...args)).getUint32(0, true);
+        assert(handle > 0, "WebGPU returned zero handle");
+        return handle;
+    }
+    async function refuses(result, pattern) {
+        const response = await timed(result, "expected refusal " + pattern);
+        const message = decode.decode(response.subarray(1));
+        assert(response[0] === 1 && pattern.test(message), "unexpected WebGPU error: " + message);
+    }
+    try {
+        await refuses(host.invoke(new Uint8Array(6)), /packet header size/);
+        await refuses(invoke("not-an-op"), /Unknown WebGPU operation/);
+        await refuses(invoke("instance", {backend: "Vulkan"}), /WebGPU and Auto/);
+
+        const instance = await id("instance", {backend: 5});
+        const adapter = await id("request_adapter", {instance});
+        const info = JSON.parse(decode.decode(await call("info", {id: adapter})));
+        const limits = JSON.parse(decode.decode(await call("limits", {id: adapter})));
+        assert(info.backend === 5 && typeof info.name === "string" && info.name.length > 0,
+            "wrong backend or missing adapter info");
+        assert(limits.maxBufferSize >= 1024 && limits.maxBindGroups >= 4, "incomplete limits");
+        assert(view(await call("features", {id: adapter})).byteLength === 4, "incorrect feature mask width");
+        await refuses(invoke("request_device", {adapter, maxBufferSize: limits.maxBufferSize + 1}), /limits/);
+        const device = await id("request_device", {adapter});
+        const queue = await id("queue", {device});
+        const setup = {device};
+        const rawDevice = host.unsafeObject(device);
+        assert(typeof rawDevice?.createCommandEncoder === "function", "unsafe escape hatch did not return GPUDevice");
+        const auto = await id("instance", {backend: 0});
+        const autoAdapter = await id("request_adapter", {instance: auto});
+        assert(JSON.parse(decode.decode(await call("info", {id: autoAdapter}))).backend === 5, "Auto did not select WebGPU");
+        const fallback = await timed(invoke("request_adapter", {instance, fallback: true}), "fallback adapter selection");
+        if (fallback[0] === 0) {
+            const fallbackId = view(fallback.subarray(1)).getUint32(0, true);
+            const about = JSON.parse(decode.decode(await call("info", {id: fallbackId})));
+            assert(about.backend === 5 && about.software, "fallback adapter was not reported as software");
+            await call("release", {id: fallbackId});
+        } else {
+            // A browser may expose only hardware. A precise unavailable result
+            // is permitted for this optional path, not for explicit WebGPU.
+            await refuses(fallback, /No fallback WebGPU adapter is available/);
+        }
+        const secondDevice = await id("request_device", {adapter: autoAdapter});
+        const otherQueue = await id("queue", {device: secondDevice});
+
+        await call("push_scope", setup);
+        await refuses(invoke("shader_checked", setup, encode.encode("@compute @workgroup_size(1)\nfn main() { ??? }")),
+            /WGSL 2:\d+: .+/);
+        assert(decode.decode(await call("pop_scope", setup)).length > 0, "browser validation scope lost WGSL error");
+
+        const shader = await id("shader_checked", setup, encode.encode(matrixShader));
+        const messages = JSON.parse(decode.decode(await call("compilation_info", {shader})));
+        assert(Array.isArray(messages) && !messages.some(item => item.type === "error"), "unexpected compilation error");
+        const pipeline = await id("compute_pipeline_async", {device, shader});
+
+        const a = await id("buffer", {device, size: 24, usage: 128 | 8});
+        const b = await id("buffer", {device, size: 24, usage: 128 | 8});
+        const out = await id("buffer", {device, size: 16, usage: 128 | 4});
+        const stage = await id("buffer", {device, size: 16, usage: 1 | 8});
+        await refuses(invoke("write_buffer", {queue: otherQueue, buffer: a}, floats([0])), /different devices/);
+        await call("write_buffer", {queue, buffer: a}, floats([1.5, 2, -3, 4, 5, 6]));
+        await call("write_buffer", {queue, buffer: b}, floats([2, -4, 8, 1, 0.5, -2]));
+
+        const layout = await id("pipeline_group", {pipeline, index: 0});
+        const builder = await id("bindings", {layout});
+        for (const [binding, resource] of [a, b, out].entries()) await call("bind", {builder, binding, resource});
+        const group = await id("bind_group", {builder});
+        const encoder = await id("encoder", setup);
+        const pass = await id("begin_compute", {encoder});
+        await refuses(invoke("finish", {encoder}), /active pass/);
+        await call("set_pipeline", {pass, pipeline});
+        await call("set_group", {pass, index: 0, group});
+        await call("dispatch", {pass, x: 1});
+        assert(await id("end_pass", {pass}) === encoder, "pass lost ownership of encoder");
+        await refuses(invoke("dispatch", {pass, x: 1}), /Stale or wrong-kind/);
+        await call("copy_buffer", {encoder, source: out, destination: stage, size: 16});
+        const commands = await id("finish", {encoder});
+        await refuses(invoke("finish", {encoder}), /Stale or wrong-kind/);
+        await call("submit", {queue, commands});
+        await refuses(invoke("submit", {queue, commands}), /Stale or wrong-kind/);
+        await call("submitted", {queue});
+
+        // Simulate cancellation by the real loader: its onDiscard callback
+        // must immediately undo a pending map, even while the GPU is busy.
+        let discard;
+        const canceled = invoke("map_buffer", {buffer: stage}, empty, {onDiscard: callback => { discard = callback; }});
+        assert(typeof discard === "function", "map did not register cancellation");
+        discard();
+        await refuses(canceled, /map|abort|destroy/i);
+        await call("map_buffer", {buffer: stage});
+        const got = view(await call("read_mapped", {buffer: stage}));
+        const expected = [17.5, 2, 51, -23];
+        expected.forEach((value, index) => {
+            assert(Math.abs(got.getFloat32(index * 4, true) - value) < 0.00001, "WebGPU host matrix result mismatch");
+        });
+        await refuses(invoke("map_buffer", {buffer: stage}), /already mapped/);
+        await refuses(invoke("read_mapped", {buffer: stage, offset: 16, size: 4}), /out of bounds/);
+        await call("unmap_buffer", {buffer: stage});
+        await refuses(invoke("read_mapped", {buffer: stage}), /not mapped/);
+        await call("release", {id: stage});
+        assert(host.unsafeObject(stage) === undefined, "released handle still exposes raw GPU object");
+        await refuses(invoke("map_buffer", {buffer: stage}), /Stale or wrong-kind/);
+
+        // An intentional browser validation error outside any explicit scope
+        // is delivered by WebGPU's real uncapturederror event bridge.
+        const uncaptured = new Promise(resolve => rawDevice.addEventListener("uncapturederror", resolve, {once: true}));
+        const invalid = await id("shader", setup, encode.encode("not valid WGSL;"));
+        await call("compilation_info", {shader: invalid});
+        await timed(uncaptured, "uncapturederror");
+        const eventMessage = decode.decode(await call("uncaptured_error", setup));
+        assert(eventMessage.length > 0, "missing uncaptured WebGPU validation error");
+        await call("release", {id: invalid});
+
+        const color = await id("texture", {device, width: 4, height: 4, usage: 1 | 4 | 16});
+        const depth = await id("texture", {device, width: 4, height: 4, usage: 16, format: "depth24plus"});
+        const graphics = await id("shader_checked", setup, encode.encode(`
+            struct Vertex {
+                @builtin(position) pos: vec4f,
+                @location(0) color: vec4f,
+            }
+            @vertex fn vs(@builtin(vertex_index) n: u32) -> Vertex {
+                let p = array(vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3));
+                let near = n < 3u;
+                return Vertex(vec4f(p[n % 3u], select(0.75, 0.25, near), 1),
+                    select(vec4f(0, 0, 1, 1), vec4f(1, 0, 0.5, 1), near));
+            }
+            @fragment fn fs(i: Vertex) -> @location(0) vec4f { return i.color; }
+        `));
+        const render = await id("render_pipeline_async", {device, shader: graphics, depth: "depth24plus"});
+        const drawEncoder = await id("encoder", setup);
+        const draw = await id("begin_render", {encoder: drawEncoder, target: color, depth});
+        await call("set_pipeline", {pass: draw, pipeline: render});
+        await call("draw", {pass: draw, vertices: 3});
+        await call("draw", {pass: draw, vertices: 3, firstVertex: 3});
+        await call("end_pass", {pass: draw});
+        await call("submit", {queue, commands: await id("finish", {encoder: drawEncoder})});
+
+        const readback = await id("readback", {device, texture: color});
+        await call("map_buffer", {buffer: readback});
+        const pixels = await call("read_mapped", {buffer: readback});
+        function magenta(image, stride) {
+            for (let y = 0; y < 4; y++) {
+                for (let x = 0; x < 4; x++) {
+                    const i = stride * y + 4 * x;
+                    assert(image[i] === 255 && image[i + 1] === 0 && Math.abs(image[i + 2] - 128) <= 1
+                        && image[i + 3] === 255, "wrong depth-rendered pixel " + x + "," + y + ": " + image.slice(i, i + 4));
+                }
+            }
+        }
+        magenta(pixels, 256);
+        await call("unmap_buffer", {buffer: readback});
+
+        await refuses(invoke("surface", {device, name: "missing"}), /Unknown canvas/);
+        const surface = await id("surface", {device, name: "main", width: 4, height: 4, format: "bgra8unorm"});
+        await refuses(invoke("surface", {device, name: "main"}), /live WebGPU surface/);
+        assert(view(await call("present", {surface, texture: color})).getUint32(0, true) === 1,
+            "canvas did not present");
+        // Snapshot synchronously after presenting, before the browser
+        // retires the WebGPU drawing buffer at a rendering update.
+        const canvasReadback = document.createElement("canvas");
+        canvasReadback.width = 4;
+        canvasReadback.height = 4;
+        const snapshot = canvasReadback.getContext("2d", {willReadFrequently: true});
+        snapshot.drawImage(canvas, 0, 0);
+        magenta(snapshot.getImageData(0, 0, 4, 4).data, 16);
+        await call("surface_resize", {surface, width: 0, height: 0});
+        assert(view(await call("present", {surface, texture: color})).getUint32(0, true) === 2,
+            "zero-size canvas did not suspend");
+        await call("release", {id: surface});
+        assert(await id("surface", {device, name: "main", width: 4, height: 4}) > surface,
+            "released canvas could not be configured again");
+
+        rawDevice.destroy();
+        await timed(rawDevice.lost, "device.lost");
+        assert(decode.decode(await call("lost", setup)).length > 0, "device-lost message was discarded");
+    } finally {
+        host.dispose();
+        canvas.remove();
+    }
+    await refuses(invoke("instance"), /closed/);
+    return "WebGPU host compute, depth, canvas, validation, cancellation and ownership passed";
+}

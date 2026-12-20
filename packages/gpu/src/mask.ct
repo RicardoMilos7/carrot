@@ -2,6 +2,8 @@
 
 priv use drawing.TextureView
 priv use ffi
+priv use ffi_web.WEBGPU
+priv use ffi_web_render.{web_texture, web_write_rows}
 priv use gpu.{Device, GpuError, Handle, checked, handle, invalid}
 
 priv const PACKED_SAMPLE_MAX_AXIS: u32 = 16384
@@ -119,6 +121,12 @@ Device {
     fn r8_mask(&self, width: u32, height: u32, bytes: [u8]): Result<R8Mask, GpuError> {
         let operation = "Device.r8_mask"
         validate_packed_sample(width, height, bytes.len(), operation, PackedSampleLayout.Mask)?
+        if WEBGPU {
+            let owner = unsafe { handle(web_texture(self.handle.ptr, width, height, 5, 6, 1, 1, 1), operation) }?
+            let row = width as u64 * 1
+            unsafe { web_write_rows(self.handle.ptr, owner.ptr, 0, 0, 0, width, height, bytes, row, row, operation) }?
+            return Result.Ok(R8Mask { handle: owner, w: width, h: height })
+        }
         let native = unsafe {
             handle(ffi.cgp_r8_mask(self.handle.ptr, width, height, &bytes[0] as CPtr<u8>, bytes.len()), operation)
         }?
@@ -131,6 +139,12 @@ Device {
     fn update_r8_mask(&self, mask: &R8Mask, bytes: [u8]): Result<(), GpuError> {
         let operation = "Device.update_r8_mask"
         validate_packed_sample(mask.w, mask.h, bytes.len(), operation, PackedSampleLayout.Mask)?
+        if WEBGPU {
+            let row = mask.w as u64 * 1
+            return unsafe {
+                web_write_rows(self.handle.ptr, mask.handle.ptr, 0, 0, 0, mask.w, mask.h, bytes, row, row, operation)
+            }
+        }
         let status = unsafe {
             ffi.cgp_upload_r8_mask(self.handle.ptr, mask.handle.ptr, &bytes[0] as CPtr<u8>, bytes.len())
         }
@@ -153,6 +167,12 @@ Device {
     fn rg8_texture(&self, width: u32, height: u32, bytes: [u8]): Result<Rg8Texture, GpuError> {
         let operation = "Device.rg8_texture"
         validate_packed_sample(width, height, bytes.len(), operation, PackedSampleLayout.RedGreen)?
+        if WEBGPU {
+            let owner = unsafe { handle(web_texture(self.handle.ptr, width, height, 6, 6, 1, 1, 1), operation) }?
+            let row = width as u64 * 2
+            unsafe { web_write_rows(self.handle.ptr, owner.ptr, 0, 0, 0, width, height, bytes, row, row, operation) }?
+            return Result.Ok(Rg8Texture { handle: owner, w: width, h: height })
+        }
         let native = unsafe {
             handle(ffi.cgp_rg8_texture(self.handle.ptr, width, height, &bytes[0] as CPtr<u8>, bytes.len()), operation)
         }?
@@ -165,6 +185,24 @@ Device {
     fn update_rg8_texture(&self, texture: &Rg8Texture, bytes: [u8]): Result<(), GpuError> {
         let operation = "Device.update_rg8_texture"
         validate_packed_sample(texture.w, texture.h, bytes.len(), operation, PackedSampleLayout.RedGreen)?
+        if WEBGPU {
+            let row = texture.w as u64 * 2
+            return unsafe {
+                web_write_rows(
+                    self.handle.ptr,
+                    texture.handle.ptr,
+                    0,
+                    0,
+                    0,
+                    texture.w,
+                    texture.h,
+                    bytes,
+                    row,
+                    row,
+                    operation,
+                )
+            }
+        }
         let status = unsafe {
             ffi.cgp_upload_rg8_texture(self.handle.ptr, texture.handle.ptr, &bytes[0] as CPtr<u8>, bytes.len())
         }
