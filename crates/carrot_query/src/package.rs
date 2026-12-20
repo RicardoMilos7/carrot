@@ -22,6 +22,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 
+pub mod foreign;
+
 /// One source file of a package.
 pub struct ModuleFile {
     /// The path inside `src/`, without the `.ct` suffix: `["geometry", "shapes"]`. Empty for a one-file target.
@@ -177,6 +179,7 @@ fn empty_manifest(name: &str) -> Manifest {
         lint: Vec::new(),
         lib: Vec::new(),
         rust: Default::default(),
+        foreign: Vec::new(),
         edition: Default::default(),
         carrot_version: None,
         profiles: Vec::new(),
@@ -490,6 +493,7 @@ fn load_impl(
             lint: Vec::new(),
             lib: Vec::new(),
             rust: Default::default(),
+            foreign: Vec::new(),
             edition: Default::default(),
             carrot_version: None,
             license: None,
@@ -1385,6 +1389,8 @@ pub struct Manifest {
     /// The `[lib]` entries: `(key, value, line)`, the value as written (`spec/library.md`, LB1).
     pub lib: Vec<(String, String, usize)>,
     pub rust: RustConfig,
+    /// Registry-backed foreign dependencies, in manifest order.
+    pub foreign: Vec<foreign::Dependency>,
     /// `[package] edition`; the default edition when the manifest names none.
     pub edition: carrot_sema::Edition,
     /// The minimum compiler version and the manifest line that declared it.
@@ -2173,6 +2179,7 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
     let mut lint: Vec<(String, String, usize)> = Vec::new();
     let mut lib: Vec<(String, String, usize)> = Vec::new();
     let mut rust = RustConfig::default();
+    let mut foreign: Vec<foreign::Dependency> = Vec::new();
     // Each dependency name with the line it was declared on: a name is declared once per manifest (PKG25).
     let mut declared: Vec<(String, usize)> = Vec::new();
     let mut profiles: Vec<ProfileEntry> = Vec::new();
@@ -2231,6 +2238,10 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
                     "lib",
                     "rust",
                     "rust.crates",
+                    "foreign.npm",
+                    "foreign.pypi",
+                    "foreign.crates",
+                    "foreign.maven",
                     "fmt",
                     "test",
                     "workspace",
@@ -2264,6 +2275,18 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
             return Err(format!("{}: expected `key = value`", where_()));
         };
         let (key, value) = (key.trim(), value.trim());
+        if let Some(kind) = foreign::Kind::from_section(&section) {
+            let item = foreign::parse(kind, key, value, index + 1).map_err(|e| format!("{}: {e}", where_()))?;
+            if let Some(previous) = foreign.iter().find(|d| d.alias == item.alias) {
+                return Err(format!(
+                    "{}: foreign alias `{key}` was already declared on line {}",
+                    where_(),
+                    previous.line
+                ));
+            }
+            foreign.push(item);
+            continue;
+        }
         if let Some(table) = link_table(&section) {
             let target = table.map_err(|e| format!("{}: {e}", where_()))?;
             if key != "libs" {
@@ -2613,6 +2636,20 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
     if !is_ident(&name) {
         return Err(format!("{}: `{name}` is not a valid package name", path.display()));
     }
+    for item in &foreign {
+        if item.alias == name
+            || deps.iter().chain(&dev_deps).any(|d| d.name == item.alias)
+            || rust.crates.iter().any(|(alias, _)| alias == &item.alias)
+            || features.iter().any(|feature| feature.name == item.alias)
+        {
+            return Err(format!(
+                "{}:{}: foreign alias `{}` conflicts with another package, feature or Rust binding",
+                path.display(),
+                item.line,
+                item.alias
+            ));
+        }
+    }
     let manifest = Manifest {
         name,
         version,
@@ -2627,6 +2664,7 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
         lint,
         lib,
         rust,
+        foreign,
         edition,
         carrot_version: match doc.fields.carrot_version {
             Some(Slot::Set(version, line)) => Some((version, line)),
@@ -2678,6 +2716,7 @@ fn is_known_section(section: &str) -> bool {
             | "patch"
     ) || section.starts_with("profile.")
         || section.starts_with("target.")
+        || foreign::Kind::from_section(section).is_some()
         || is_radish_tool_section(section)
 }
 

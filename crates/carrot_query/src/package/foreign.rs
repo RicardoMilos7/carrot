@@ -1,0 +1,222 @@
+//! Static declarations for foreign registry dependencies. Reading a manifest never opens a registry.
+
+use super::{is_ident, parse_string, parse_string_array, split_table};
+use carrot_syntax::token::TokenKind;
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Kind {
+    Npm,
+    Pypi,
+    Crates,
+    Maven,
+}
+
+impl Kind {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "npm" => Some(Self::Npm),
+            "pypi" => Some(Self::Pypi),
+            "crates" => Some(Self::Crates),
+            "maven" => Some(Self::Maven),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Npm => "npm",
+            Self::Pypi => "pypi",
+            Self::Crates => "crates",
+            Self::Maven => "maven",
+        }
+    }
+
+    pub fn from_section(section: &str) -> Option<Self> {
+        Self::from_name(section.strip_prefix("foreign.")?)
+    }
+
+    pub fn supports_target(self, triple: &str) -> bool {
+        !triple.starts_with("wasm32-") || self == Self::Npm && triple == "wasm32-unknown-unknown"
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum OptionValue {
+    Text(String),
+    Flag(bool),
+    List(Vec<String>),
+}
+
+/// An external dependency declaration. The alias is always one Carrot module.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Dependency {
+    pub kind: Kind,
+    pub alias: String,
+    pub package: String,
+    pub version: String,
+    pub options: BTreeMap<String, OptionValue>,
+    pub line: usize,
+}
+
+impl Dependency {
+    pub fn text(&self, key: &str) -> Option<&str> {
+        match self.options.get(key) {
+            Some(OptionValue::Text(value)) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub fn list(&self, key: &str) -> &[String] {
+        match self.options.get(key) {
+            Some(OptionValue::List(value)) => value,
+            _ => &[],
+        }
+    }
+
+    pub fn flag(&self, key: &str) -> Option<bool> {
+        match self.options.get(key) {
+            Some(OptionValue::Flag(value)) => Some(*value),
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn parse(kind: Kind, alias: &str, value: &str, line: usize) -> Result<Dependency, String> {
+    if alias.len() > 96
+        || !is_ident(alias)
+        || TokenKind::keyword(alias).is_some()
+        || matches!(alias, "std" | "features" | "main" | "bin")
+    {
+        return Err(format!("invalid foreign dependency alias `{alias}`: choose a Carrot module identifier"));
+    }
+
+    let mut options = BTreeMap::new();
+    let mut package = alias.to_string();
+    let version = if value.starts_with('"') {
+        parse_string(value)?
+    } else {
+        let table = value
+            .strip_prefix('{')
+            .and_then(|v| v.strip_suffix('}'))
+            .ok_or("a foreign dependency must be a quoted version or an inline table with `version`")?;
+        let mut fields = BTreeMap::new();
+        for field in split_table(table) {
+            let (key, value) = field.split_once('=').ok_or("expected `key = value` in foreign dependency")?;
+            let key = key.trim();
+            let value = value.trim();
+            if key.is_empty()
+                || key.len() > 64
+                || !key.bytes().all(|b| b.is_ascii_lowercase() || b == b'-' || b == b'_')
+            {
+                return Err(format!("invalid foreign dependency option `{key}`"));
+            }
+            if fields.insert(key, value).is_some() {
+                return Err(format!("foreign dependency option `{key}` is repeated"));
+            }
+        }
+        if let Some(value) = fields.remove("package") {
+            package = parse_string(value)?;
+        }
+        for (&key, &value) in &fields {
+            if key == "version" {
+                continue;
+            }
+            let option = if value.starts_with('[') {
+                OptionValue::List(parse_string_array(value)?)
+            } else if let "true" | "false" = value {
+                OptionValue::Flag(value == "true")
+            } else {
+                OptionValue::Text(parse_string(value)?)
+            };
+            let valid = match &option {
+                OptionValue::Text(value) => valid_option(value),
+                OptionValue::Flag(_) => true,
+                OptionValue::List(values) => values.len() <= 128 && values.iter().all(|value| valid_option(value)),
+            };
+            if !valid {
+                return Err(format!("foreign dependency option `{key}` is too long or contains control characters"));
+            }
+            options.insert(key.to_string(), option);
+        }
+        parse_string(fields.remove("version").ok_or("a foreign dependency requires a quoted `version`")?)?
+    };
+    if !valid_name(kind, &package) {
+        return Err(format!("invalid {} package name `{package}`", kind.name()));
+    }
+    if version.is_empty() || version.len() > 256 || !valid_option(&version) || version.trim() != version {
+        return Err("invalid foreign version requirement: expected a nonempty quoted requirement".into());
+    }
+    Ok(Dependency { kind, alias: alias.into(), package, version, options, line })
+}
+
+fn valid_option(text: &str) -> bool {
+    text.len() <= 4096 && !text.chars().any(char::is_control)
+}
+
+fn valid_name(kind: Kind, name: &str) -> bool {
+    let component = |s: &str| {
+        let bytes = s.as_bytes();
+        bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+            && bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    };
+    if name.len() > 214 {
+        return false;
+    }
+    match kind {
+        Kind::Npm => {
+            if let Some(rest) = name.strip_prefix('@') {
+                rest.split_once('/').is_some_and(|(scope, name)| component(scope) && component(name))
+            } else {
+                component(name)
+            }
+        }
+        Kind::Pypi | Kind::Crates => component(name),
+        Kind::Maven => name.split_once(':').is_some_and(|(group, artifact)| component(group) && component(artifact)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn parses_both_declaration_forms_with_tracked_locations() {
+        let manifest = super::super::parse_manifest_text(
+            "[package]\nname = \"app\"\n[foreign.npm]\nexpress = \"^5.0.0\"\n\
+             [foreign.maven]\nktor = { package = \"io.ktor:ktor-server-core-jvm\", version = \"3.4.0\", exclusions = [\"g:a\"], flag = false }\n",
+            Path::new("carrot.toml"),
+        ).unwrap();
+        assert_eq!(manifest.foreign.len(), 2);
+        assert_eq!(manifest.foreign[0].alias, "express");
+        assert_eq!(manifest.foreign[0].line, 4);
+        assert_eq!(manifest.foreign[1].package, "io.ktor:ktor-server-core-jvm");
+        assert_eq!(manifest.foreign[1].list("exclusions"), ["g:a"]);
+        assert_eq!(manifest.foreign[1].flag("flag"), Some(false));
+    }
+
+    #[test]
+    fn refuses_ambiguous_names_and_path_like_coordinates() {
+        for alias in ["std", "fn", "../foo", "a-b"] {
+            assert!(parse(Kind::Npm, alias, "\"1.0.0\"", 1).is_err());
+        }
+        for invalid in [
+            "{package=\"@foo/../../bar\",version=\"1\"}",
+            "{package=\"a\",version=\"1\",version=\"2\"}",
+            "{package=\"a\"}",
+            "{version=\"1\\n2\"}",
+        ] {
+            assert!(parse(Kind::Npm, "bound", invalid, 1).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn native_helpers_are_not_eligible_for_wasm() {
+        for kind in [Kind::Npm, Kind::Pypi, Kind::Crates, Kind::Maven] {
+            assert!(kind.supports_target("x86_64-unknown-linux-gnu"));
+            assert!(!kind.supports_target("wasm32-wasi"));
+            assert_eq!(kind.supports_target("wasm32-unknown-unknown"), kind == Kind::Npm);
+        }
+    }
+}
