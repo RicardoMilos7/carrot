@@ -127,13 +127,27 @@ priv fn bounded_int(entry: &toml.Entry, min: i64, max: i64): Result<i64, String>
     }
 }
 
+priv fn allowed_path(value: str, root_allowed: bool): bool {
+    portable_path(value) || (root_allowed && value == ".")
+}
+
 priv fn path_value(entry: &toml.Entry, root_allowed: bool): Result<String, String> {
     let value = string_value(entry)?
-    if portable_path(value.as_str()) || (root_allowed && value.as_str() == ".") {
-        Result.Ok(value.clone())
-    } else {
-        Result.Err("expected a portable, project-relative path without '..'".to_string())
+    if !allowed_path(value.as_str(), root_allowed) {
+        return Result.Err("expected a portable, project-relative path without '..'".to_string())
     }
+    Result.Ok(value)
+}
+
+priv fn valid_identifier(value: str): bool {
+    let mut labels: usize = 0
+    for label in value.split(".") {
+        if label.is_empty() || !label.as_bytes().iter().all(|b| alpha(b) || (b >= 48 && b <= 57) || b == 45) {
+            return false
+        }
+        labels += 1
+    }
+    labels >= 2 && value.len() <= 255
 }
 
 priv fn text_list(entry: &toml.Entry, paths_only: bool): Result<List<String>, String> {
@@ -178,17 +192,10 @@ priv fn set_field(config: &mut ProjectConfig, section: str, entry: &toml.Entry):
         }
         ("app", "identifier") => {
             let value = string_value(entry)?
-            let mut labels: usize = 0
-            for label in value.as_str().split(".") {
-                if label.is_empty() || !label.as_bytes().iter().all(|b| alpha(b) || (b >= 48 && b <= 57) || b == 45) {
-                    return Result.Err("expected a reverse-DNS identifier".to_string())
-                }
-                labels += 1
-            }
-            if labels < 2 || value.len() > 255 {
+            if !valid_identifier(value.as_str()) {
                 return Result.Err("expected a reverse-DNS identifier".to_string())
             }
-            config.identifier = value.clone()
+            config.identifier = value
         }
         ("app", "title") => config.title = string_value(entry)?,
         ("app", "version") => {
