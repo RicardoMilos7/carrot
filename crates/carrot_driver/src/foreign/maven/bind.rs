@@ -64,19 +64,42 @@ fn find(binary: &str) -> Result<PathBuf, String> {
     Err(format!("Maven bindings require JDK 21; set CARROT_JAVA_HOME (missing {binary})"))
 }
 
+fn tool_vm_options(tool: &Path) -> impl Iterator<Item = String> {
+    // JDK 21's UTF-8 default charset does not set the encoding for System.out/System.err.
+    // In particular, redirected JDK tools on Windows may still use the native code page.
+    // javap also emits localized labels that the binding scanner expects in English.
+    let prefix = if tool.file_stem() == Some(OsStr::new("java")) { "-D" } else { "-J-D" };
+    ["file.encoding=UTF-8", "stdout.encoding=UTF-8", "stderr.encoding=UTF-8", "user.language=en", "user.country=US"]
+        .into_iter()
+        .map(move |property| format!("{prefix}{property}"))
+}
+
+#[test]
+fn both_jdk_launcher_styles_pin_stream_encodings() {
+    for (tool, prefix) in [("java", "-D"), ("java.exe", "-D"), ("javap.exe", "-J-D"), ("jar", "-J-D")] {
+        let flags: Vec<_> = tool_vm_options(Path::new(tool)).collect();
+        for property in ["file.encoding", "stdout.encoding", "stderr.encoding"] {
+            assert!(flags.contains(&format!("{prefix}{property}=UTF-8")));
+        }
+        assert!(flags.contains(&format!("{prefix}user.language=en")));
+    }
+}
+
 fn run<I, S>(tool: &Path, args: I) -> Result<String, String>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
     let mut child = Command::new(tool)
+        .args(tool_vm_options(tool))
         .args(args)
         .env_remove("JAVA_TOOL_OPTIONS")
         .env_remove("_JAVA_OPTIONS")
         .env_remove("JDK_JAVA_OPTIONS")
         .env_remove("JDK_JAVAC_OPTIONS")
         .env_remove("CLASSPATH")
-        .env("LC_ALL", "C")
+        // Keep the host locale for decoding OS path arguments. The VM properties
+        // above make the textual tool protocol independent of that locale.
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -105,23 +128,27 @@ where
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    let collect = |task: std::thread::JoinHandle<std::io::Result<Vec<u8>>>| -> Result<String, String> {
+    let collect = |task: std::thread::JoinHandle<std::io::Result<Vec<u8>>>| -> Result<Vec<u8>, String> {
         let out = task.join().map_err(|_| "JDK output reader panicked".to_string())?.map_err(|e| e.to_string())?;
         if out.len() as u64 > TOOL_OUTPUT {
             return Err("JDK tool output exceeded 4 MiB".into());
         }
-        String::from_utf8(out).map_err(|_| "JDK tool output is not UTF-8".into())
+        Ok(out)
     };
     let out = collect(stdout)?;
     let err = collect(stderr)?;
     if !status.success() {
+        // Launcher errors can occur before Java sets its stream encodings. Preserve their
+        // diagnostic context without using lossy bytes to derive any binding metadata.
+        let detail = if err.is_empty() { &out } else { &err };
         return Err(format!(
             "JDK tool {} failed ({status}): {}",
             tool.display(),
-            err.chars().take(4000).collect::<String>()
+            String::from_utf8_lossy(detail).chars().take(4000).collect::<String>()
         ));
     }
-    Ok(if out.is_empty() { err } else { out })
+    let (stream, bytes) = if out.is_empty() { ("stderr", err) } else { ("stdout", out) };
+    String::from_utf8(bytes).map_err(|_| format!("JDK tool {} {stream} is not UTF-8", tool.display()))
 }
 
 impl Tools {

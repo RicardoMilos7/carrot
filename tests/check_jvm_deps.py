@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+from zipfile import ZipFile
 
 from foreign.lsp_probe import verify_callable
 
@@ -259,6 +260,10 @@ def check(options, directory):
     run(*kotlin_cmd, "-jvm-target", "21", "-classpath", compiled, "-include-runtime", "-d", kotlin_jar, kotlin_file)
     run(jar_tool, "--update", "--file", kotlin_jar, "-C", compiled, "sample/Api.class",
         "-C", compiled, "sample/Bean.class")
+    # jar --list emits all entry names, not just class names. Keep a known Unicode entry
+    # so a redirected Windows JDK using the native output code page fails this fetch.
+    with ZipFile(kotlin_jar, "a") as fixture:
+        fixture.writestr("META-INF/carrot-café-雪.txt", b"UTF-8 listing fixture\n")
 
     repository = base / "mirror space #1% café"
     mirror = repository / "sample/example/1.0"
