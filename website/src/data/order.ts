@@ -85,5 +85,5 @@ export const languageGroups = {
 
 export const packageGroups = {
 	'Official packages': ['packages', 'packages/application-tooling', 'packages/formats', 'packages/networking', 'packages/databases', 'packages/graphics-and-media', 'packages/math-and-data', 'packages/runtime-bridges', 'packages/benchmarks'],
-	'How-to guides': ['packages/json', 'packages/unicode', 'packages/dns', 'packages/metrics', 'packages/bignum', 'packages/simd', 'packages/audio', 'packages/graphics', 'packages/gpu', 'packages/fonts', 'packages/platform-bindings', 'packages/native-windows', 'packages/subprocess', 'packages/terminal-buffers', 'packages/tui'],
+	'How-to guides': ['packages/json', 'packages/unicode', 'packages/i18n', 'packages/dns', 'packages/metrics', 'packages/bignum', 'packages/simd', 'packages/audio', 'packages/graphics', 'packages/gpu', 'packages/fonts', 'packages/platform-bindings', 'packages/native-windows', 'packages/subprocess', 'packages/terminal-buffers', 'packages/tui'],
 };

@@ -69,6 +69,7 @@ use checks70.check_simd
 use checks71.check_proxy
 use checks72.check_diff
 use checks73.check_kv
+use checks74.check_i18n
 use checks8.{
     check_audio,
     check_charset,
@@ -215,6 +216,9 @@ fn dispatch(name: str, args: &List<String>): i32 {
     }
     if name == "check_diff" {
         return check_diff(args)
+    }
+    if name == "check_i18n" {
+        return check_i18n(args)
     }
     if name == "check_audio" {
         return check_audio(args)
@@ -469,6 +473,7 @@ fn dispatch(name: str, args: &List<String>): i32 {
         println("check_jwt                       jwt package: JWS, JWE, JWK/JWKS, JWT claims, RFC 7520 vectors (#558)")
         println("check_oauth                     oauth package: OAuth 2.0, PKCE, OIDC, loopback listener (#557)")
         println("check_proxy                     proxy package: HTTP CONNECT, SOCKS5/SOCKS4a, proxy env (#553)")
+        println("check_i18n                      i18n package: locales, plurals, numbers, dates, Fluent (#583)")
         println(
             "check_diff                      diff package: Myers/patience/histogram, unified/inline, patches (#585)",
         )

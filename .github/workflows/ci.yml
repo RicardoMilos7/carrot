@@ -540,6 +540,10 @@ jobs:
       - name: Check the datetime package
         if: matrix.part == 'tools-pkg-runtime'
         run: target/carrot_test_driver check_datetime
+      # The `i18n` official package (issue #583; spec/i18n.md): BCP 47 locales, CLDR plurals, numbers, currencies, dates, and Fluent messages.
+      - name: Check the i18n package
+        if: matrix.part == 'tools-pkg-runtime'
+        run: target/carrot_test_driver check_i18n
       # The `log` official package (issue #563): structured logging, spans, env filters, and sinks.
       - name: Check the log package
         if: matrix.part == 'tools-pkg-runtime'
@@ -1322,6 +1326,10 @@ jobs:
       - name: Check the datetime package
         if: matrix.part == 'tools-pkg-runtime'
         run: target/carrot_test_driver check_datetime
+      # The `i18n` official package (issue #583; spec/i18n.md): BCP 47 locales, CLDR plurals, numbers, currencies, dates, and Fluent messages.
+      - name: Check the i18n package
+        if: matrix.part == 'tools-pkg-runtime'
+        run: target/carrot_test_driver check_i18n
       # The `log` official package (issue #563): structured logging, spans, env filters, and sinks.
       - name: Check the log package
         if: matrix.part == 'tools-pkg-runtime'
@@ -2163,6 +2171,10 @@ jobs:
       - name: Check the datetime package
         if: matrix.part == 'tools-pkg-runtime'
         run: target/carrot_test_driver check_datetime
+      # The `i18n` official package (issue #583; spec/i18n.md): BCP 47 locales, CLDR plurals, numbers, currencies, dates, and Fluent messages.
+      - name: Check the i18n package
+        if: matrix.part == 'tools-pkg-runtime'
+        run: target/carrot_test_driver check_i18n
       # The `log` official package (issue #563): structured logging, spans, env filters, and sinks.
       - name: Check the log package
         if: matrix.part == 'tools-pkg-runtime'

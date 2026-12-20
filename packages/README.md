@@ -70,6 +70,9 @@ Official packages today:
   themes, display lists, and developer inspection helpers (issue #271; `spec/ui.md`).
 - [`unicode`](unicode/README.md) — grapheme boundaries, cluster-aware cursor navigation, width, and paragraph direction
   from pinned Unicode 15.1 data (issue #581; `spec/unicode.md`).
+- [`i18n`](i18n/README.md) — BCP 47 locales and CLDR fallback chains, cardinal/ordinal plural rules, number, currency,
+  and date formatting on `datetime`, and Fluent (`.ftl`) message bundles with compile-time argument checking
+  (issue #583; `spec/i18n.md`).
 - [`diff`](diff/README.md) — Myers, patience, and histogram diff over any `Eq` sequence, line/word/character diffs,
   unified and inline (word-level) rendering with optional ANSI color, and unified patch parsing/application with fuzz
   and offset (issue #585; `spec/diff.md`).

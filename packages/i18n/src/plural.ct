@@ -1,0 +1,686 @@
+//! CLDR 45 cardinal and ordinal plural rules.
+
+use errors.I18nError
+use locale.Locale
+
+/// A CLDR plural category.
+enum PluralCategory : Copy, Clone, Eq, Ord, Hash, Debug {
+    Zero,
+    One,
+    Two,
+    Few,
+    Many,
+    Other,
+}
+
+PluralCategory {
+    /// Returns the lowercase CLDR keyword (`"zero"`, `"one"`, `"two"`, `"few"`, `"many"`, `"other"`).
+    ///
+    /// ```
+    /// use i18n.PluralCategory
+    /// assert_eq(PluralCategory.Few.as_str(), "few")
+    /// ```
+    fn as_str(self): str {
+        match self {
+            PluralCategory.Zero => "zero",
+            PluralCategory.One => "one",
+            PluralCategory.Two => "two",
+            PluralCategory.Few => "few",
+            PluralCategory.Many => "many",
+            PluralCategory.Other => "other",
+        }
+    }
+
+    /// Parses a lowercase CLDR plural keyword.
+    fn from_str(s: str): Option<PluralCategory> {
+        match s {
+            "zero" => Option.Some(PluralCategory.Zero),
+            "one" => Option.Some(PluralCategory.One),
+            "two" => Option.Some(PluralCategory.Two),
+            "few" => Option.Some(PluralCategory.Few),
+            "many" => Option.Some(PluralCategory.Many),
+            "other" => Option.Some(PluralCategory.Other),
+            _ => Option.None,
+        }
+    }
+}
+
+/// Whether plural selection uses cardinal counts (`1 item`) or ordinal ranks (`1st item`).
+enum PluralType : Copy, Clone, Eq, Hash, Debug {
+    Cardinal,
+    Ordinal,
+}
+
+/// CLDR LDML Part 3 plural operands extracted from a formatted decimal number.
+///
+/// - `n`: absolute value of the source number
+/// - `i`: integer digits of `n`
+/// - `v`: count of visible fraction digits, with trailing zeros
+/// - `w`: count of visible fraction digits, without trailing zeros
+/// - `f`: visible fraction digits as an integer, with trailing zeros
+/// - `t`: visible fraction digits as an integer, without trailing zeros
+/// - `e`: compact decimal exponent (alias `c`)
+struct PluralOperands : Copy, Clone, Eq, Debug {
+    n: i64,
+    is_exact_int: bool,
+    i: u64,
+    v: u32,
+    w: u32,
+    f: u64,
+    t: u64,
+    e: u32,
+}
+
+priv fn pow10_u64(exp: u32): u64 {
+    let mut r: u64 = 1
+    let mut k: u32 = 0
+    while k < exp {
+        r = r * 10
+        k = k + 1
+    }
+    r
+}
+
+PluralOperands {
+    /// Constructs operands for a signed integer (`v = w = f = t = e = 0`).
+    fn from_i64(value: i64): PluralOperands {
+        let abs_val: u64 = if value < 0 { (0 - value) as u64 } else { value as u64 }
+        PluralOperands {
+            n: if value < 0 { 0 - value } else { value },
+            is_exact_int: true,
+            i: abs_val,
+            v: 0,
+            w: 0,
+            f: 0,
+            t: 0,
+            e: 0,
+        }
+    }
+
+    /// Constructs operands for an unsigned integer (`v = w = f = t = e = 0`).
+    fn from_u64(value: u64): PluralOperands {
+        PluralOperands {
+            n: value as i64,
+            is_exact_int: true,
+            i: value,
+            v: 0,
+            w: 0,
+            f: 0,
+            t: 0,
+            e: 0,
+        }
+    }
+
+    /// Constructs operands from a floating-point number formatted with `fraction_digits` visible decimal places.
+    ///
+    /// Trailing zeros are preserved in `v` and `f`, so `PluralOperands.from_f64(1.0, 1)` yields `v = 1, w = 0`.
+    fn from_f64(value: f64, fraction_digits: u32): PluralOperands {
+        let abs_v = if value < 0.0 { 0.0 - value } else { value }
+        let digits: u32 = if fraction_digits > 9 { 9 } else { fraction_digits }
+        let scale = pow10_u64(digits) as f64
+        let rounded = (abs_v * scale + 0.5).floor() as u64
+        let denom = pow10_u64(digits)
+        let i_part = rounded / denom
+        let f_part = rounded % denom
+        let mut w = digits
+        let mut t_part = f_part
+        while w > 0 && t_part % 10 == 0 {
+            t_part = t_part / 10
+            w = w - 1
+        }
+        PluralOperands {
+            n: i_part as i64,
+            is_exact_int: t_part == 0,
+            i: i_part,
+            v: digits,
+            w,
+            f: f_part,
+            t: t_part,
+            e: 0,
+        }
+    }
+
+    /// Parses an exact decimal string (such as `"1.0"`, `"1000000"`, or `"-2.50"`) into plural operands.
+    ///
+    /// ```
+    /// use i18n.PluralOperands
+    /// let op = PluralOperands.parse("1.20").unwrap()
+    /// assert_eq(op.i, 1)
+    /// assert_eq(op.v, 2)
+    /// assert_eq(op.w, 1)
+    /// assert_eq(op.f, 20)
+    /// assert_eq(op.t, 2)
+    /// ```
+    fn parse(decimal: str): Result<PluralOperands, I18nError> {
+        let s = decimal.trim()
+        if s.is_empty() {
+            return Result.Err(I18nError.InvalidNumber { input: decimal.to_string() })
+        }
+        let b = s.as_bytes()
+        let mut pos: usize = 0
+        if b[pos] == ('-' as u8) || b[pos] == ('+' as u8) {
+            pos = pos + 1
+        }
+        if pos >= b.len() {
+            return Result.Err(I18nError.InvalidNumber { input: decimal.to_string() })
+        }
+        let mut i_part: u64 = 0
+        let mut saw_int = false
+        while pos < b.len() && b[pos] >= ('0' as u8) && b[pos] <= ('9' as u8) {
+            saw_int = true
+            i_part = i_part * 10 + ((b[pos] - ('0' as u8)) as u64)
+            pos = pos + 1
+        }
+        let mut v: u32 = 0
+        let mut f_part: u64 = 0
+        if pos < b.len() && b[pos] == ('.' as u8) {
+            pos = pos + 1
+            let frac_start = pos
+            while pos < b.len() && b[pos] >= ('0' as u8) && b[pos] <= ('9' as u8) {
+                if v < 12 {
+                    f_part = f_part * 10 + ((b[pos] - ('0' as u8)) as u64)
+                }
+                v = v + 1
+                pos = pos + 1
+            }
+            if pos == frac_start && !saw_int {
+                return Result.Err(I18nError.InvalidNumber { input: decimal.to_string() })
+            }
+        } else if !saw_int {
+            return Result.Err(I18nError.InvalidNumber { input: decimal.to_string() })
+        }
+        let mut exp: u32 = 0
+        if pos < b.len() && (b[pos] == ('c' as u8) || b[pos] == ('e' as u8) || b[pos] == ('E' as u8)) {
+            pos = pos + 1
+            if pos < b.len() && b[pos] == ('+' as u8) {
+                pos = pos + 1
+            }
+            let exp_start = pos
+            while pos < b.len() && b[pos] >= ('0' as u8) && b[pos] <= ('9' as u8) {
+                exp = exp * 10 + ((b[pos] - ('0' as u8)) as u32)
+                pos = pos + 1
+            }
+            if pos == exp_start {
+                return Result.Err(I18nError.InvalidNumber { input: decimal.to_string() })
+            }
+        }
+        if pos != b.len() {
+            return Result.Err(I18nError.InvalidNumber { input: decimal.to_string() })
+        }
+        let mut w = v
+        let mut t_part = f_part
+        while w > 0 && t_part % 10 == 0 {
+            t_part = t_part / 10
+            w = w - 1
+        }
+        Result.Ok(
+            PluralOperands {
+                n: i_part as i64,
+                is_exact_int: t_part == 0,
+                i: i_part,
+                v,
+                w,
+                f: f_part,
+                t: t_part,
+                e: exp,
+            },
+        )
+    }
+
+    /// Returns `true` when `n` equals the exact integer `target` (no nonzero fractional digits).
+    fn equals(self, target: u64): bool {
+        self.is_exact_int && self.i == target
+    }
+}
+
+priv fn select_cardinal(lang: str, region: Option<String>, op: &PluralOperands): PluralCategory {
+    let i = op.i
+    let v = op.v
+    let w = op.w
+    let f = op.f
+    let t = op.t
+    let e = op.e
+    let exact = op.is_exact_int
+    let i10 = i % 10
+    let i100 = i % 100
+
+    match lang {
+        // No plural distinction.
+        "ja" | "zh" | "ko" | "vi" | "th" | "id" | "ms" | "lo" | "km" | "my" | "yo" | "yue" | "jv" | "su" => {
+            PluralCategory.Other
+        }
+        // English, German, Dutch, Scandinavian, Finnish, Greek, Turkish, Hungarian, etc.
+        "en"
+            | "de"
+            | "nl"
+            | "sv"
+            | "da"
+            | "nb"
+            | "nn"
+            | "no"
+            | "fi"
+            | "et"
+            | "el"
+            | "hu"
+            | "tr"
+            | "bg"
+            | "ca"
+            | "eu"
+            | "gl"
+            | "ur"
+            | "sw"
+            | "af"
+            | "sq"
+            | "ne"
+            | "ta"
+            | "te"
+            | "ml"
+            | "ka"
+            | "az"
+            | "kk"
+            | "ky"
+            | "uz"
+            | "mn" => {
+            if i == 1 && v == 0 {
+                PluralCategory.One
+            } else {
+                PluralCategory.Other
+            }
+        }
+        // Spanish.
+        "es" => {
+            if exact && i == 1 {
+                PluralCategory.One
+            } else if e == 0 && i != 0 && i % 1_000_000 == 0 && v == 0 {
+                PluralCategory.Many
+            } else {
+                PluralCategory.Other
+            }
+        }
+        // French and Italian.
+        "fr" => {
+            if i == 0 || i == 1 {
+                PluralCategory.One
+            } else if e == 0 && i != 0 && i % 1_000_000 == 0 && v == 0 {
+                PluralCategory.Many
+            } else {
+                PluralCategory.Other
+            }
+        }
+        "it" => {
+            if i == 1 && v == 0 {
+                PluralCategory.One
+            } else if e == 0 && i != 0 && i % 1_000_000 == 0 && v == 0 {
+                PluralCategory.Many
+            } else {
+                PluralCategory.Other
+            }
+        }
+        // Portuguese (pt-PT differs from pt / pt-BR).
+        "pt" => {
+            let is_eu = match region {
+                Option.Some(r) => r.as_str() == "PT",
+                Option.None => false,
+            }
+            if is_eu {
+                if i == 1 && v == 0 {
+                    PluralCategory.One
+                } else if e == 0 && i != 0 && i % 1_000_000 == 0 && v == 0 {
+                    PluralCategory.Many
+                } else {
+                    PluralCategory.Other
+                }
+            } else {
+                if i == 0 || i == 1 {
+                    PluralCategory.One
+                } else if e == 0 && i != 0 && i % 1_000_000 == 0 && v == 0 {
+                    PluralCategory.Many
+                } else {
+                    PluralCategory.Other
+                }
+            }
+        }
+        // Hindi, Bengali, Persian, Gujarati, Kannada, Marathi.
+        "hi" | "bn" | "fa" | "gu" | "kn" | "mr" | "am" => {
+            if i == 0 || (exact && i == 1) {
+                PluralCategory.One
+            } else {
+                PluralCategory.Other
+            }
+        }
+        // Polish.
+        "pl" => {
+            if i == 1 && v == 0 {
+                PluralCategory.One
+            } else if v == 0 && i10 >= 2 && i10 <= 4 && !(i100 >= 12 && i100 <= 14) {
+                PluralCategory.Few
+            } else if (v == 0 && i != 1 && i10 <= 1)
+                || (v == 0 && i10 >= 5 && i10 <= 9)
+                || (v == 0 && i100 >= 12 && i100 <= 14) {
+                PluralCategory.Many
+            } else {
+                PluralCategory.Other
+            }
+        }
+        // Russian, Ukrainian, Belarusian.
+        "ru" | "uk" | "be" => {
+            if v == 0 && i10 == 1 && i100 != 11 {
+                PluralCategory.One
+            } else if v == 0 && i10 >= 2 && i10 <= 4 && !(i100 >= 12 && i100 <= 14) {
+                PluralCategory.Few
+            } else if (v == 0 && i10 == 0) || (v == 0 && i10 >= 5 && i10 <= 9) || (v == 0 && i100 >= 11 && i100 <= 14) {
+                PluralCategory.Many
+            } else {
+                PluralCategory.Other
+            }
+        }
+        // Czech, Slovak.
+        "cs" | "sk" => {
+            if i == 1 && v == 0 {
+                PluralCategory.One
+            } else if i >= 2 && i <= 4 && v == 0 {
+                PluralCategory.Few
+            } else if v != 0 {
+                PluralCategory.Many
+            } else {
+                PluralCategory.Other
+            }
+        }
+        // Croatian, Serbian, Bosnian.
+        "hr" | "sr" | "bs" => {
+            let f10 = f % 10
+            let f100 = f % 100
+            if (v == 0 && i10 == 1 && i100 != 11) || (f10 == 1 && f100 != 11) {
+                PluralCategory.One
+            } else if (v == 0 && i10 >= 2 && i10 <= 4 && !(i100 >= 12 && i100 <= 14))
+                || (f10 >= 2 && f10 <= 4 && !(f100 >= 12 && f100 <= 14)) {
+                PluralCategory.Few
+            } else {
+                PluralCategory.Other
+            }
+        }
+        // Slovenian.
+        "sl" => {
+            if v == 0 && i100 == 1 {
+                PluralCategory.One
+            } else if v == 0 && i100 == 2 {
+                PluralCategory.Two
+            } else if (v == 0 && (i100 == 3 || i100 == 4)) || v != 0 {
+                PluralCategory.Few
+            } else {
+                PluralCategory.Other
+            }
+        }
+        // Romanian.
+        "ro" => {
+            if i == 1 && v == 0 {
+                PluralCategory.One
+            } else if v != 0 || (exact && (i == 0 || (i != 1 && i100 >= 1 && i100 <= 19))) {
+                PluralCategory.Few
+            } else {
+                PluralCategory.Other
+            }
+        }
+        // Arabic (all 6 CLDR categories).
+        "ar" => {
+            if exact && i == 0 {
+                PluralCategory.Zero
+            } else if exact && i == 1 {
+                PluralCategory.One
+            } else if exact && i == 2 {
+                PluralCategory.Two
+            } else if exact && i100 >= 3 && i100 <= 10 {
+                PluralCategory.Few
+            } else if exact && i100 >= 11 && i100 <= 99 {
+                PluralCategory.Many
+            } else {
+                PluralCategory.Other
+            }
+        }
+        // Hebrew.
+        "he" => {
+            if (i == 1 && v == 0) || (i == 0 && v != 0) {
+                PluralCategory.One
+            } else if i == 2 && v == 0 {
+                PluralCategory.Two
+            } else {
+                PluralCategory.Other
+            }
+        }
+        // Lithuanian.
+        "lt" => {
+            if exact && i10 == 1 && !(i100 >= 11 && i100 <= 19) {
+                PluralCategory.One
+            } else if exact && i10 >= 2 && i10 <= 9 && !(i100 >= 11 && i100 <= 19) {
+                PluralCategory.Few
+            } else if f != 0 {
+                PluralCategory.Many
+            } else {
+                PluralCategory.Other
+            }
+        }
+        // Latvian.
+        "lv" => {
+            let f10 = f % 10
+            let f100 = f % 100
+            if (exact && i10 == 0) || (exact && i100 >= 11 && i100 <= 19) || (v == 2 && f100 >= 11 && f100 <= 19) {
+                PluralCategory.Zero
+            } else if (exact && i10 == 1 && i100 != 11) || (v == 2 && f10 == 1 && f100 != 11) || (v != 2 && f10 == 1) {
+                PluralCategory.One
+            } else {
+                PluralCategory.Other
+            }
+        }
+        // Icelandic.
+        "is" => {
+            if (t == 0 && i10 == 1 && i100 != 11) || t != 0 {
+                PluralCategory.One
+            } else {
+                PluralCategory.Other
+            }
+        }
+        // Irish.
+        "ga" => {
+            if exact && i == 1 {
+                PluralCategory.One
+            } else if exact && i == 2 {
+                PluralCategory.Two
+            } else if exact && i >= 3 && i <= 6 {
+                PluralCategory.Few
+            } else if exact && i >= 7 && i <= 10 {
+                PluralCategory.Many
+            } else {
+                PluralCategory.Other
+            }
+        }
+        // Welsh.
+        "cy" => {
+            if exact && i == 0 {
+                PluralCategory.Zero
+            } else if exact && i == 1 {
+                PluralCategory.One
+            } else if exact && i == 2 {
+                PluralCategory.Two
+            } else if exact && i == 3 {
+                PluralCategory.Few
+            } else if exact && i == 6 {
+                PluralCategory.Many
+            } else {
+                PluralCategory.Other
+            }
+        }
+        // Default fallback (English-style one/other).
+        _ => {
+            let _ = w
+            if i == 1 && v == 0 {
+                PluralCategory.One
+            } else {
+                PluralCategory.Other
+            }
+        }
+    }
+}
+
+priv fn select_ordinal(lang: str, op: &PluralOperands): PluralCategory {
+    let i = op.i
+    let exact = op.is_exact_int
+    let i10 = i % 10
+    let i100 = i % 100
+
+    match lang {
+        "en" => {
+            if exact && i10 == 1 && i100 != 11 {
+                PluralCategory.One
+            } else if exact && i10 == 2 && i100 != 12 {
+                PluralCategory.Two
+            } else if exact && i10 == 3 && i100 != 13 {
+                PluralCategory.Few
+            } else {
+                PluralCategory.Other
+            }
+        }
+        "fr" => {
+            if exact && i == 1 {
+                PluralCategory.One
+            } else {
+                PluralCategory.Other
+            }
+        }
+        "sv" => {
+            if exact && (i10 == 1 || i10 == 2) && i100 != 11 && i100 != 12 {
+                PluralCategory.One
+            } else {
+                PluralCategory.Other
+            }
+        }
+        "it" => {
+            if exact && (i == 11 || i == 8 || i == 80 || i == 800) {
+                PluralCategory.Many
+            } else {
+                PluralCategory.Other
+            }
+        }
+        "ca" => {
+            if exact && (i == 1 || i == 3) {
+                PluralCategory.One
+            } else if exact && i == 2 {
+                PluralCategory.Two
+            } else if exact && i == 4 {
+                PluralCategory.Few
+            } else {
+                PluralCategory.Other
+            }
+        }
+        "cy" => {
+            if exact && (i == 0 || i == 7 || i == 8 || i == 9) {
+                PluralCategory.Zero
+            } else if exact && i == 1 {
+                PluralCategory.One
+            } else if exact && i == 2 {
+                PluralCategory.Two
+            } else if exact && (i == 3 || i == 4) {
+                PluralCategory.Few
+            } else if exact && (i == 5 || i == 6) {
+                PluralCategory.Many
+            } else {
+                PluralCategory.Other
+            }
+        }
+        "hu" => {
+            if exact && (i == 1 || i == 5) {
+                PluralCategory.One
+            } else {
+                PluralCategory.Other
+            }
+        }
+        "ga" => {
+            if exact && i == 1 {
+                PluralCategory.One
+            } else {
+                PluralCategory.Other
+            }
+        }
+        "uk" => {
+            if exact && i10 == 3 && i100 != 13 {
+                PluralCategory.Few
+            } else {
+                PluralCategory.Other
+            }
+        }
+        _ => PluralCategory.Other,
+    }
+}
+
+/// Locale-bound plural rule evaluator.
+struct PluralRules : Clone, Debug {
+    language: String,
+    region: Option<String>,
+    plural_type: PluralType,
+}
+
+PluralRules {
+    /// Creates plural rules for `locale` and `plural_type`.
+    ///
+    /// ```
+    /// use i18n.{Locale, PluralCategory, PluralRules, PluralType}
+    /// let rules = PluralRules.for_locale(&Locale.parse("pl").unwrap(), PluralType.Cardinal)
+    /// assert_eq(rules.select_i64(2), PluralCategory.Few)
+    /// assert_eq(rules.select_i64(5), PluralCategory.Many)
+    /// ```
+    fn for_locale(locale: &Locale, plural_type: PluralType): PluralRules {
+        PluralRules {
+            language: locale.language.clone(),
+            region: locale.region.clone(),
+            plural_type,
+        }
+    }
+
+    /// Selects the plural category for an exact `PluralOperands` value.
+    fn select_operands(&self, op: &PluralOperands): PluralCategory {
+        match self.plural_type {
+            PluralType.Cardinal => select_cardinal(self.language.as_str(), self.region.clone(), op),
+            PluralType.Ordinal => select_ordinal(self.language.as_str(), op),
+        }
+    }
+
+    /// Selects the plural category for a signed integer.
+    fn select_i64(&self, value: i64): PluralCategory {
+        self.select_operands(&PluralOperands.from_i64(value))
+    }
+
+    /// Selects the plural category for an unsigned integer.
+    fn select_u64(&self, value: u64): PluralCategory {
+        self.select_operands(&PluralOperands.from_u64(value))
+    }
+
+    /// Selects the plural category for a float formatted with `fraction_digits` visible fraction digits.
+    fn select_f64(&self, value: f64, fraction_digits: u32): PluralCategory {
+        self.select_operands(&PluralOperands.from_f64(value, fraction_digits))
+    }
+
+    /// Selects the plural category for an exact decimal string such as `"1.0"`.
+    fn select_str(&self, decimal: str): Result<PluralCategory, I18nError> {
+        let op = PluralOperands.parse(decimal)?
+        Result.Ok(self.select_operands(&op))
+    }
+}
+
+/// Returns the CLDR cardinal plural category for integer `n` in `locale`.
+///
+/// ```
+/// use i18n.{Locale, PluralCategory, plural_category}
+/// assert_eq(plural_category(&Locale.parse("ar").unwrap(), 2), PluralCategory.Two)
+/// ```
+fn plural_category(locale: &Locale, n: i64): PluralCategory {
+    PluralRules.for_locale(locale, PluralType.Cardinal).select_i64(n)
+}
+
+/// Returns the CLDR ordinal plural category for integer `n` in `locale`.
+///
+/// ```
+/// use i18n.{Locale, PluralCategory, ordinal_category}
+/// assert_eq(ordinal_category(&Locale.parse("en").unwrap(), 3), PluralCategory.Few)
+/// ```
+fn ordinal_category(locale: &Locale, n: i64): PluralCategory {
+    PluralRules.for_locale(locale, PluralType.Ordinal).select_i64(n)
+}

@@ -1,0 +1,800 @@
+//! BCP 47 locale identifiers, canonicalization, CLDR parent chains, and negotiation.
+
+use std.fmt.{Display, Formatter}
+use unicode.Direction
+
+use errors.I18nError
+
+/// A BCP 47 extension subtag sequence introduced by a single ASCII alphanumeric key (excluding `x`).
+struct Extension : Clone, Eq, Hash, Debug {
+    singleton: char,
+    subtags: List<String>,
+}
+
+/// A parsed and canonicalized BCP 47 locale identifier.
+///
+/// ```
+/// use i18n.Locale
+/// let loc = Locale.parse("en_us").unwrap_or(Locale.parse("en-us").unwrap())
+/// assert_eq(loc.to_tag().as_str(), "en-US")
+/// ```
+struct Locale : Clone, Eq, Hash, Debug {
+    language: String,
+    script: Option<String>,
+    region: Option<String>,
+    variants: List<String>,
+    extensions: List<Extension>,
+    private_use: List<String>,
+}
+
+priv fn is_ascii_alpha(b: u8): bool {
+    (b >= ('a' as u8) && b <= ('z' as u8)) || (b >= ('A' as u8) && b <= ('Z' as u8))
+}
+
+priv fn is_ascii_digit(b: u8): bool {
+    b >= ('0' as u8) && b <= ('9' as u8)
+}
+
+priv fn is_ascii_alnum(b: u8): bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+priv fn all_alpha(s: str): bool {
+    let bytes = s.as_bytes()
+    if bytes.is_empty() {
+        return false
+    }
+    for b in bytes.iter() {
+        if !is_ascii_alpha(b) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn all_digit(s: str): bool {
+    let bytes = s.as_bytes()
+    if bytes.is_empty() {
+        return false
+    }
+    for b in bytes.iter() {
+        if !is_ascii_digit(b) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn all_alnum(s: str): bool {
+    let bytes = s.as_bytes()
+    if bytes.is_empty() {
+        return false
+    }
+    for b in bytes.iter() {
+        if !is_ascii_alnum(b) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn to_lower_ascii(s: str): String {
+    let mut out = String.new()
+    for b in s.as_bytes().iter() {
+        let c = if b >= ('A' as u8) && b <= ('Z' as u8) { b + 32 } else { b }
+        out.push(c as char)
+    }
+    out
+}
+
+priv fn to_upper_ascii(s: str): String {
+    let mut out = String.new()
+    for b in s.as_bytes().iter() {
+        let c = if b >= ('a' as u8) && b <= ('z' as u8) { b - 32 } else { b }
+        out.push(c as char)
+    }
+    out
+}
+
+priv fn to_title_ascii(s: str): String {
+    let mut out = String.new()
+    let mut first = true
+    for b in s.as_bytes().iter() {
+        let c = if first {
+            if b >= ('a' as u8) && b <= ('z' as u8) {
+                b - 32
+            } else {
+                b
+            }
+        } else {
+            if b >= ('A' as u8) && b <= ('Z' as u8) {
+                b + 32
+            } else {
+                b
+            }
+        }
+        out.push(c as char)
+        first = false
+    }
+    out
+}
+
+priv fn is_variant_subtag(s: str): bool {
+    let len = s.len()
+    if len >= 5 && len <= 8 && all_alnum(s) {
+        return true
+    }
+    if len == 4 && all_alnum(s) {
+        let b = s.as_bytes()
+        return is_ascii_digit(b[0])
+    }
+    false
+}
+
+priv fn is_region_subtag(s: str): bool {
+    (s.len() == 2 && all_alpha(s)) || (s.len() == 3 && all_digit(s))
+}
+
+priv fn is_script_subtag(s: str): bool {
+    s.len() == 4 && all_alpha(s)
+}
+
+priv fn is_language_subtag(s: str): bool {
+    let len = s.len()
+    (len == 2 || len == 3) && all_alpha(s)
+}
+
+priv fn canonicalize_language(lang: str): String {
+    match lang {
+        "iw" => "he".to_string(),
+        "in" => "id".to_string(),
+        "ji" => "yi".to_string(),
+        "tl" => "fil".to_string(),
+        "mo" => "ro".to_string(),
+        _ => lang.to_string(),
+    }
+}
+
+priv fn canonicalize_legacy(loc: &mut Locale) {
+    loc.language = canonicalize_language(loc.language.as_str())
+    if loc.language.as_str() == "zh" && loc.script.is_none() {
+        let reg = loc.region.clone()
+        match reg {
+            Option.Some(r) => {
+                match r.as_str() {
+                    "CN" | "SG" | "MY" => { loc.script = Option.Some("Hans".to_string()) }
+                    "TW" | "HK" | "MO" => { loc.script = Option.Some("Hant".to_string()) }
+                    _ => {}
+                }
+            }
+            Option.None => {}
+        }
+    }
+}
+
+priv fn make_locale(language: str, script: Option<str>, region: Option<str>): Locale {
+    Locale {
+        language: language.to_string(),
+        script: script.map(|s| s.to_string()),
+        region: region.map(|r| r.to_string()),
+        variants: List<String>.new(),
+        extensions: List<Extension>.new(),
+        private_use: List<String>.new(),
+    }
+}
+
+priv fn cldr_parent_override(tag: str): Option<Locale> {
+    match tag {
+        "es-AR"
+            | "es-BO"
+            | "es-BR"
+            | "es-BZ"
+            | "es-CL"
+            | "es-CO"
+            | "es-CR"
+            | "es-CU"
+            | "es-DO"
+            | "es-EC"
+            | "es-GT"
+            | "es-HN"
+            | "es-MX"
+            | "es-NI"
+            | "es-PA"
+            | "es-PE"
+            | "es-PR"
+            | "es-PY"
+            | "es-SV"
+            | "es-US"
+            | "es-UY"
+            | "es-VE" => { Option.Some(make_locale("es", Option.None, Option.Some("419"))) }
+        "pt-AO" | "pt-CH" | "pt-CV" | "pt-GQ" | "pt-GW" | "pt-LU" | "pt-MO" | "pt-MZ" | "pt-ST" | "pt-TL" => {
+            Option.Some(make_locale("pt", Option.None, Option.Some("PT")))
+        }
+        "en-AU" | "en-NZ" | "en-SG" | "en-HK" | "en-IE" | "en-IN" | "en-ZA" => {
+            Option.Some(make_locale("en", Option.None, Option.Some("GB")))
+        }
+        "zh-Hant" => Option.None,
+        "zh-Hant-HK" | "zh-Hant-MO" | "zh-Hant-TW" => Option.Some(make_locale("zh", Option.Some("Hant"), Option.None)),
+        "zh-Hans-SG" | "zh-Hans-HK" | "zh-Hans-MO" | "zh-Hans-CN" => {
+            Option.Some(make_locale("zh", Option.Some("Hans"), Option.None))
+        }
+        "sr-Latn" => Option.None,
+        "nb" | "nn" => Option.Some(make_locale("no", Option.None, Option.None)),
+        _ => Option.None,
+    }
+}
+
+priv fn has_cldr_parent_override(tag: str): bool {
+    match tag {
+        "es-AR"
+            | "es-BO"
+            | "es-BR"
+            | "es-BZ"
+            | "es-CL"
+            | "es-CO"
+            | "es-CR"
+            | "es-CU"
+            | "es-DO"
+            | "es-EC"
+            | "es-GT"
+            | "es-HN"
+            | "es-MX"
+            | "es-NI"
+            | "es-PA"
+            | "es-PE"
+            | "es-PR"
+            | "es-PY"
+            | "es-SV"
+            | "es-US"
+            | "es-UY"
+            | "es-VE"
+            | "pt-AO"
+            | "pt-CH"
+            | "pt-CV"
+            | "pt-GQ"
+            | "pt-GW"
+            | "pt-LU"
+            | "pt-MO"
+            | "pt-MZ"
+            | "pt-ST"
+            | "pt-TL"
+            | "en-AU"
+            | "en-NZ"
+            | "en-SG"
+            | "en-HK"
+            | "en-IE"
+            | "en-IN"
+            | "en-ZA"
+            | "zh-Hant"
+            | "zh-Hant-HK"
+            | "zh-Hant-MO"
+            | "zh-Hant-TW"
+            | "zh-Hans-SG"
+            | "zh-Hans-HK"
+            | "zh-Hans-MO"
+            | "zh-Hans-CN"
+            | "sr-Latn" => true,
+        _ => false,
+    }
+}
+
+priv fn parse_parts(input: str, allow_underscore: bool): Result<Locale, I18nError> {
+    let trimmed = input.trim()
+    if trimmed.is_empty() {
+        return Result.Err(
+            I18nError.InvalidLocale {
+                input: input.to_string(),
+                detail: "empty locale tag".to_string(),
+            },
+        )
+    }
+
+    // Handle grandfathered tags mapped directly to modern equivalents.
+    let lowered_full = to_lower_ascii(trimmed)
+    let normalized_source = match lowered_full.as_str() {
+        "c" | "posix" => {
+            if allow_underscore {
+                return Result.Ok(Locale.root())
+            }
+            return Result.Err(
+                I18nError.InvalidLocale {
+                    input: input.to_string(),
+                    detail: "POSIX locale requires Locale.parse_lenient".to_string(),
+                },
+            )
+        }
+        "i-klingon" => "tlh",
+        "no-nyn" => "nn",
+        "no-bok" => "nb",
+        "zh-min-nan" => "nan",
+        "zh-xiang" => "hsn",
+        "zh-guoyu" => "cmn",
+        "zh-hakka" => "hak",
+        _ => trimmed,
+    }
+
+    // Split on '-' (and '_' when lenient).
+    let mut parts = List<String>.new()
+    let mut cur = String.new()
+    for b in normalized_source.as_bytes().iter() {
+        let is_sep = b == ('-' as u8) || (allow_underscore && b == ('_' as u8))
+        if is_sep {
+            if cur.is_empty() {
+                return Result.Err(
+                    I18nError.InvalidLocale {
+                        input: input.to_string(),
+                        detail: "empty subtag".to_string(),
+                    },
+                )
+            }
+            parts.push(cur)
+            cur = String.new()
+        } else {
+            if !is_ascii_alnum(b) {
+                return Result.Err(
+                    I18nError.InvalidLocale {
+                        input: input.to_string(),
+                        detail: format("invalid character '{}' in subtag", b as char),
+                    },
+                )
+            }
+            cur.push(b as char)
+        }
+    }
+    if cur.is_empty() {
+        return Result.Err(
+            I18nError.InvalidLocale {
+                input: input.to_string(),
+                detail: "trailing separator".to_string(),
+            },
+        )
+    }
+    parts.push(cur)
+
+    let mut idx: usize = 0
+    let first = parts[idx].as_str()
+    let language = if first.len() == 1 && (first == "x" || first == "X") {
+        // Pure private-use tag such as `x-custom`.
+        let mut private_use = List<String>.new()
+        idx = idx + 1
+        if idx >= parts.len() {
+            return Result.Err(
+                I18nError.InvalidLocale {
+                    input: input.to_string(),
+                    detail: "empty private-use subtag".to_string(),
+                },
+            )
+        }
+        while idx < parts.len() {
+            let sub = parts[idx].as_str()
+            if sub.len() < 1 || sub.len() > 8 || !all_alnum(sub) {
+                return Result.Err(
+                    I18nError.InvalidLocale {
+                        input: input.to_string(),
+                        detail: format("invalid private-use subtag '{sub}'"),
+                    },
+                )
+            }
+            private_use.push(to_lower_ascii(sub))
+            idx = idx + 1
+        }
+        return Result.Ok(
+            Locale {
+                language: "und".to_string(),
+                script: Option.None,
+                region: Option.None,
+                variants: List<String>.new(),
+                extensions: List<Extension>.new(),
+                private_use,
+            },
+        )
+    } else if is_language_subtag(first) {
+        idx = idx + 1
+        to_lower_ascii(first)
+    } else {
+        return Result.Err(
+            I18nError.InvalidLocale {
+                input: input.to_string(),
+                detail: format("invalid language subtag '{first}'"),
+            },
+        )
+    }
+
+    let mut script: Option<String> = Option.None
+    if idx < parts.len() && is_script_subtag(parts[idx].as_str()) {
+        script = Option.Some(to_title_ascii(parts[idx].as_str()))
+        idx = idx + 1
+    }
+
+    let mut region: Option<String> = Option.None
+    if idx < parts.len() && is_region_subtag(parts[idx].as_str()) {
+        region = Option.Some(to_upper_ascii(parts[idx].as_str()))
+        idx = idx + 1
+    }
+
+    let mut variants = List<String>.new()
+    while idx < parts.len() && is_variant_subtag(parts[idx].as_str()) {
+        variants.push(to_lower_ascii(parts[idx].as_str()))
+        idx = idx + 1
+    }
+
+    let mut extensions = List<Extension>.new()
+    let mut private_use = List<String>.new()
+    while idx < parts.len() {
+        let sub = parts[idx].as_str()
+        if sub.len() == 1 && all_alnum(sub) {
+            let singleton = to_lower_ascii(sub).as_bytes()[0] as char
+            idx = idx + 1
+            if singleton == 'x' {
+                if idx >= parts.len() {
+                    return Result.Err(
+                        I18nError.InvalidLocale {
+                            input: input.to_string(),
+                            detail: "empty private-use subtag".to_string(),
+                        },
+                    )
+                }
+                while idx < parts.len() {
+                    let p = parts[idx].as_str()
+                    if p.len() < 1 || p.len() > 8 || !all_alnum(p) {
+                        return Result.Err(
+                            I18nError.InvalidLocale {
+                                input: input.to_string(),
+                                detail: format("invalid private-use subtag '{p}'"),
+                            },
+                        )
+                    }
+                    private_use.push(to_lower_ascii(p))
+                    idx = idx + 1
+                }
+            } else {
+                // Reject duplicate extension singletons.
+                for ext in extensions.iter() {
+                    if ext.singleton == singleton {
+                        return Result.Err(
+                            I18nError.InvalidLocale {
+                                input: input.to_string(),
+                                detail: format("duplicate extension singleton '{singleton}'"),
+                            },
+                        )
+                    }
+                }
+                let mut ext_subs = List<String>.new()
+                while idx < parts.len() && parts[idx].len() >= 2 && parts[idx].len() <= 8 {
+                    let e = parts[idx].as_str()
+                    if !all_alnum(e) {
+                        return Result.Err(
+                            I18nError.InvalidLocale {
+                                input: input.to_string(),
+                                detail: format("invalid extension subtag '{e}'"),
+                            },
+                        )
+                    }
+                    ext_subs.push(to_lower_ascii(e))
+                    idx = idx + 1
+                }
+                if ext_subs.is_empty() {
+                    return Result.Err(
+                        I18nError.InvalidLocale {
+                            input: input.to_string(),
+                            detail: format("extension '{singleton}' has no subtags"),
+                        },
+                    )
+                }
+                extensions.push(Extension { singleton, subtags: ext_subs })
+            }
+        } else {
+            return Result.Err(
+                I18nError.InvalidLocale {
+                    input: input.to_string(),
+                    detail: format("unexpected subtag '{sub}'"),
+                },
+            )
+        }
+    }
+
+    // Sort extensions by singleton for canonical BCP 47 representation.
+    extensions.sort_by(|a: &Extension, b: &Extension|: Ordering { (a.singleton as u8).cmp(&(b.singleton as u8)) })
+
+    let mut loc = Locale { language, script, region, variants, extensions, private_use }
+    canonicalize_legacy(&mut loc)
+    Result.Ok(loc)
+}
+
+Locale {
+    /// Returns the root (undetermined) locale `"und"`.
+    ///
+    /// ```
+    /// use i18n.Locale
+    /// assert_eq(Locale.root().to_tag().as_str(), "und")
+    /// ```
+    fn root(): Locale {
+        make_locale("und", Option.None, Option.None)
+    }
+
+    /// Strictly parses a BCP 47 locale tag separated by `-`.
+    ///
+    /// ```
+    /// use i18n.Locale
+    /// let loc = Locale.parse("zh-tw").unwrap()
+    /// assert_eq(loc.to_tag().as_str(), "zh-Hant-TW")
+    /// ```
+    fn parse(tag: str): Result<Locale, I18nError> {
+        parse_parts(tag, false)
+    }
+
+    /// Parses a BCP 47 or POSIX locale string, accepting `_` separators and stripping `.UTF-8` / `@modifier`.
+    ///
+    /// ```
+    /// use i18n.Locale
+    /// let loc = Locale.parse_lenient("es_MX.UTF-8@modern").unwrap()
+    /// assert_eq(loc.to_tag().as_str(), "es-MX")
+    /// ```
+    fn parse_lenient(tag: str): Result<Locale, I18nError> {
+        let trimmed = tag.trim()
+        let end_at = match trimmed.find('@') {
+            Option.Some(at) => at,
+            Option.None => trimmed.len(),
+        }
+        let no_mod = trimmed[0..end_at]
+        let end_dot = match no_mod.find('.') {
+            Option.Some(dot) => dot,
+            Option.None => no_mod.len(),
+        }
+        parse_parts(no_mod[0..end_dot], true)
+    }
+
+    /// Formats the locale as its canonical BCP 47 tag.
+    fn to_tag(&self): String {
+        let mut out = self.language.clone()
+        if let Option.Some(sc) = self.script.clone() {
+            out.push('-')
+            out.push_str(sc.as_str())
+        }
+        if let Option.Some(rg) = self.region.clone() {
+            out.push('-')
+            out.push_str(rg.as_str())
+        }
+        for v in self.variants.iter() {
+            out.push('-')
+            out.push_str(v.as_str())
+        }
+        for ext in self.extensions.iter() {
+            out.push('-')
+            out.push(ext.singleton)
+            for s in ext.subtags.iter() {
+                out.push('-')
+                out.push_str(s.as_str())
+            }
+        }
+        if !self.private_use.is_empty() {
+            out.push('-')
+            out.push('x')
+            for p in self.private_use.iter() {
+                out.push('-')
+                out.push_str(p.as_str())
+            }
+        }
+        out
+    }
+
+    /// Returns a copy with `region` replaced.
+    fn with_region(&self, region: str): Result<Locale, I18nError> {
+        if !is_region_subtag(region) {
+            return Result.Err(
+                I18nError.InvalidLocale {
+                    input: region.to_string(),
+                    detail: "invalid region subtag".to_string(),
+                },
+            )
+        }
+        let mut copy = (*self).clone()
+        copy.region = Option.Some(to_upper_ascii(region))
+        Result.Ok(copy)
+    }
+
+    /// Returns a copy with `script` replaced.
+    fn with_script(&self, script: str): Result<Locale, I18nError> {
+        if !is_script_subtag(script) {
+            return Result.Err(
+                I18nError.InvalidLocale {
+                    input: script.to_string(),
+                    detail: "invalid script subtag".to_string(),
+                },
+            )
+        }
+        let mut copy = (*self).clone()
+        copy.script = Option.Some(to_title_ascii(script))
+        Result.Ok(copy)
+    }
+
+    /// Looks up a Unicode extension (`-u-`) keyword value such as `"nu"` or `"hc"`.
+    ///
+    /// ```
+    /// use i18n.Locale
+    /// let loc = Locale.parse("ar-EG-u-nu-latn-hc-h23").unwrap()
+    /// assert_eq(loc.unicode_extension("nu").unwrap().as_str(), "latn")
+    /// assert_eq(loc.unicode_extension("hc").unwrap().as_str(), "h23")
+    /// ```
+    fn unicode_extension(&self, key: str): Option<String> {
+        let want = to_lower_ascii(key)
+        for ext in self.extensions.iter() {
+            if ext.singleton == 'u' {
+                let mut i: usize = 0
+                while i + 1 < ext.subtags.len() {
+                    if ext.subtags[i].len() == 2 && ext.subtags[i].as_str() == want.as_str() {
+                        return Option.Some(ext.subtags[i + 1].clone())
+                    }
+                    i = i + 1
+                }
+            }
+        }
+        Option.None
+    }
+
+    /// Returns the immediate CLDR parent locale, or `None` at the root of the chain.
+    ///
+    /// ```
+    /// use i18n.Locale
+    /// let mx = Locale.parse("es-MX").unwrap()
+    /// assert_eq(mx.parent().unwrap().to_tag().as_str(), "es-419")
+    /// ```
+    fn parent(&self): Option<Locale> {
+        if self.language.as_str() == "und" {
+            return Option.None
+        }
+        if !self.private_use.is_empty() {
+            let mut p = (*self).clone()
+            p.private_use = List<String>.new()
+            return Option.Some(p)
+        }
+        if !self.extensions.is_empty() {
+            let mut p = (*self).clone()
+            p.extensions = List<Extension>.new()
+            return Option.Some(p)
+        }
+        if !self.variants.is_empty() {
+            let mut p = (*self).clone()
+            let _ = p.variants.pop()
+            return Option.Some(p)
+        }
+        let tag = self.to_tag()
+        if has_cldr_parent_override(tag.as_str()) {
+            return cldr_parent_override(tag.as_str())
+        }
+        if self.region.is_some() {
+            let mut p = (*self).clone()
+            p.region = Option.None
+            return Option.Some(p)
+        }
+        if self.script.is_some() {
+            let mut p = (*self).clone()
+            p.script = Option.None
+            return Option.Some(p)
+        }
+        Option.None
+    }
+
+    /// Returns the ordered fallback chain starting with `self` and walking CLDR parents.
+    ///
+    /// ```
+    /// use i18n.Locale
+    /// let loc = Locale.parse("es-MX").unwrap()
+    /// let chain = loc.fallback_chain()
+    /// assert_eq(chain.len(), 3)
+    /// assert_eq(chain[1].to_tag().as_str(), "es-419")
+    /// assert_eq(chain[2].to_tag().as_str(), "es")
+    /// ```
+    fn fallback_chain(&self): List<Locale> {
+        let mut chain = List<Locale>.new()
+        let mut cur = (*self).clone()
+        loop {
+            chain.push(cur.clone())
+            match cur.parent() {
+                Option.Some(next) => {
+                    if next == cur {
+                        break
+                    }
+                    cur = next
+                }
+                Option.None => break,
+            }
+        }
+        chain
+    }
+
+    /// Negotiates the best available locale for `requested` using CLDR fallback chains.
+    ///
+    /// ```
+    /// use i18n.Locale
+    /// let req = List<Locale>.from([Locale.parse("es-MX").unwrap()])
+    /// let avail = List<Locale>.from([Locale.parse("en").unwrap(), Locale.parse("es").unwrap()])
+    /// let chosen = Locale.negotiate(req.as_slice(), avail.as_slice(), &Locale.parse("en").unwrap())
+    /// assert_eq(chosen.to_tag().as_str(), "es")
+    /// ```
+    fn negotiate(requested: [Locale], available: [Locale], default_locale: &Locale): Locale {
+        for req in requested.iter() {
+            let chain = req.fallback_chain()
+            for candidate in chain.iter() {
+                for avail in available.iter() {
+                    if avail == candidate {
+                        return avail.clone()
+                    }
+                }
+            }
+            // Match stripped base (e.g. request `ar-EG-u-nu-latn` matches available `ar-EG`).
+            let base = Locale {
+                language: req.language.clone(),
+                script: req.script.clone(),
+                region: req.region.clone(),
+                variants: List<String>.new(),
+                extensions: List<Extension>.new(),
+                private_use: List<String>.new(),
+            }
+            let base_chain = base.fallback_chain()
+            for candidate in base_chain.iter() {
+                for avail in available.iter() {
+                    if avail == candidate {
+                        return avail.clone()
+                    }
+                }
+            }
+        }
+        (*default_locale).clone()
+    }
+
+    /// Returns the base language-script-region tag with variants, extensions, and private-use stripped.
+    fn base_tag(&self): String {
+        let mut out = self.language.clone()
+        if let Option.Some(sc) = self.script.clone() {
+            out.push('-')
+            out.push_str(sc.as_str())
+        }
+        if let Option.Some(rg) = self.region.clone() {
+            out.push('-')
+            out.push_str(rg.as_str())
+        }
+        out
+    }
+
+    /// Returns the writing direction (`LeftToRight` or `RightToLeft`) for this locale's script or language.
+    ///
+    /// ```
+    /// use i18n.Locale
+    /// assert(Locale.parse("ar-SA").unwrap().is_rtl())
+    /// assert(!Locale.parse("en-US").unwrap().is_rtl())
+    /// ```
+    fn direction(&self): Direction {
+        if let Option.Some(sc) = self.script.clone() {
+            return match sc.as_str() {
+                "Arab" | "Hebr" | "Syrc" | "Thaa" | "Nkoo" | "Adlm" | "Samr" | "Mand" => Direction.RightToLeft,
+                _ => Direction.LeftToRight,
+            }
+        }
+        match self.language.as_str() {
+            "ar" | "he" | "fa" | "ur" | "ps" | "sd" | "yi" | "dv" | "ug" | "ckb" => Direction.RightToLeft,
+            _ => Direction.LeftToRight,
+        }
+    }
+
+    /// Returns `true` when this locale is written right-to-left.
+    fn is_rtl(&self): bool {
+        self.direction() == Direction.RightToLeft
+    }
+
+    /// Returns `true` if `self` matches `other` directly or via its fallback chain.
+    fn matches(&self, other: &Locale): bool {
+        for cand in self.fallback_chain().iter() {
+            if cand == *other {
+                return true
+            }
+        }
+        false
+    }
+}
+
+Locale : Display {
+    fn fmt(&self, f: &mut Formatter) {
+        f.write_str(self.to_tag().as_str())
+    }
+}
