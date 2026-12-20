@@ -27,7 +27,10 @@ const packageChapters = links(nav(packages, 'Chapters'));
 for (const route of ['packages', 'packages/benchmarks', 'packages/formats', 'packages/graphics-and-media', 'packages/simd']) {
 	assert.ok(packageChapters.has(href(route)), 'Missing official package navigation: ' + route);
 }
-assert.ok(links(packages).has(href('radish')), 'The package section must link out to the Radish site');
+const packageContents = /<article\b[^>]*>([\s\S]*?)<\/article>/.exec(packages)?.[1];
+assert.ok(packageContents, 'Packages is missing its article');
+assert.ok(links(packageContents).has(href('radish')), 'The package catalog must link out to the Radish site');
+assert.ok(links(packageContents).has(href('radish/docs')), 'The package catalog must link into the Radish handbook');
 assert.ok(links(page('packages/tui')).has(href('tui')), 'TUI articles must keep their terminal guide navigation');
 assert.ok(page('radish/docs').includes('aria-label="Radish documentation"'), 'Radish must preserve its own docs navigation');
 console.log('Docs navigation separates language, official package, terminal UI, and Radish guides.');

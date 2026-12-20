@@ -9,7 +9,7 @@ import { test } from "node:test";
 import { version, range } from "./semver.mjs";
 import { unpack } from "./registry.mjs";
 import { declarations } from "./bindings.mjs";
-import { prepare } from "./prepare.mjs";
+import { archiveSpecifier, prepare } from "./prepare.mjs";
 
 function tar(rows) {
   const blob = [];
@@ -62,6 +62,13 @@ async function fixture(t) {
     options: {registry: base}, previous: [], artifacts, locked: false, offline: true, build:true};
   return {root, registry, request, out: join(root, "result")};
 }
+
+test("archive import specifiers encode components, never Windows-sensitive separators", () => {
+  assert.equal(archiveSpecifier("fixture/index.mjs"),"fixture/index.mjs");
+  assert.equal(archiveSpecifier("modules/follow.mjs"),"modules/follow.mjs");
+  assert.equal(archiveSpecifier("@scope/a b/hash#%.mjs"),"%40scope/a%20b/hash%23%25.mjs");
+  assert.throws(() => archiveSpecifier("modules\\follow.mjs"), /Unsafe path/);
+});
 
 test("npm semver handles exact, range, wildcard, unions and prerelease exclusion", () => {
   for (const [expr, value, expected] of [

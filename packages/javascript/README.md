@@ -195,7 +195,7 @@ operations in a separate Node process; use a host adapter for a persistent proce
 and signatures that cannot be represented without semantic guessing. A
 non-browser alias provides `npm_entry_path()` to an explicit trusted host
 adapter, such as the
-[Express social feed](../../examples/foreign-social/express/README.md).
+[Express social feed](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-social/express).
 The entry is a local cache path, not a redistributable runtime path.
 
 Browser calls return a typed `NpmPending<T>`; poll without blocking, or detach
@@ -218,7 +218,7 @@ The callback never travels to JavaScript. For advanced dispatch, use
 `Server.next` and `Server.reply` with the specific `Request` ticket; the
 same ticket cannot be answered twice or from a different server. This is
 not an automatic bridge for arbitrary JS object graphs or callback APIs.
-See the [real native Express app in both directions](../../examples/foreign-social/express/README.md).
+See the [real native Express app in both directions](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-social/express).
 
 Distinct TypeScript overloads get names such as `format_number` and
 `format_string`, with their original documentation and source positions.

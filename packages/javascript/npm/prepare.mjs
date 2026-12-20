@@ -1,6 +1,6 @@
 /** Internal argv-only npm preparation tool. Input and output are private JSON files. */
 import { readFile, mkdir, writeFile, lstat, readdir, realpath } from "node:fs/promises";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { dirname, join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { version as semver } from "./semver.mjs";
@@ -10,7 +10,11 @@ import { Registry, archivePath, resolveNpm, readLock, encodeLock, packageName, m
 const decoder = new TextDecoder("utf-8", {fatal: true});
 const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const own = (o,k) => Object.hasOwn(o,k) ? o[k] : undefined;
-const relUrl = path => path.split(sep).map(encodeURIComponent).join("/");
+// npm tar entries and import URLs are slash-delimited even when extraction
+// uses Windows filesystem paths. Encode segments, never their delimiters.
+export function archiveSpecifier(path) {
+  return archivePath(path).split("/").map(encodeURIComponent).join("/");
+}
 const hash = body => createHash("sha256").update(body).digest("hex");
 const MAX_JS = 2 * 1024 * 1024;
 
@@ -115,8 +119,8 @@ function declarationClosure(first, files) {
         resolutionNotes.push(`${path}:${line}: unresolved external TypeScript ${context}`);
         return null;
       }
-      const local = resolve("/package", dirname(path), specifier);
-      const rel = relative("/package", local).split(sep).join("/");
+      const local = posix.resolve("/package", posix.dirname(path), specifier);
+      const rel = posix.relative("/package", local);
       try { archivePath(rel); } catch { resolutionNotes.push(`${path}:${line}: unsafe TypeScript ${context} path`); return null; }
       const want = [rel.replace(/\.mjs$/, ".d.mts").replace(/\.cjs$/, ".d.cts"),
         rel.replace(/\.[mc]?js$/, ".d.ts"), rel + ".d.ts", rel + "/index.d.ts"]
@@ -274,8 +278,8 @@ function browserModules(entry, record) {
       if (!/^\.\.?\//.test(specifier) || /[\\%?#]/.test(specifier)) {
         throw new Error(`npm browser module requires an explicit bundler or uses a Node builtin: ${specifier}`);
       }
-      const local = resolve("/package", dirname(file), specifier);
-      const path = relative("/package", local).split(sep).join("/");
+      const local = posix.resolve("/package", posix.dirname(file), specifier);
+      const path = posix.relative("/package", local);
       archivePath(path);
       pending.push(path);
     }
@@ -412,7 +416,7 @@ export async function prepare(request, out) {
       copy.set("runtime.mjs", await readFile(new URL("adapter.mjs", import.meta.url)));
       const inventory = [...copy].map(([name, body]) => [name, hash(body)]);
       copy.set("adapter.mjs", Buffer.from(`// carrot-npm-bundle ${JSON.stringify(inventory)}\n`
-        + `import * as module from ${JSON.stringify("./module/" + relUrl(entry))};\n`
+        + `import * as module from ${JSON.stringify("./module/" + archiveSpecifier(entry))};\n`
         + `import {checkedOperations,registryFunctions} from "./runtime.mjs";\n`
         + `export const functions = registryFunctions(${JSON.stringify(alias)},checkedOperations(module,${JSON.stringify(bindings.items)}),module,${JSON.stringify(bindings.classes ?? [])});\n`));
       for (const [path, body] of copy) {
@@ -430,7 +434,7 @@ export async function prepare(request, out) {
   if (!browser && bindings.items.length && request.build) {
     await ensureExact(join(dest, "runtime.mjs"), await readFile(new URL("adapter.mjs", import.meta.url)));
     const commonJs = entry.endsWith(".cjs") || entry.endsWith(".js") && source.manifest.type !== "module";
-    let js = `import * as module from ${JSON.stringify("./modules/node_modules/" + relUrl(name + "/" + entry))};\n`
+    let js = `import * as module from ${JSON.stringify("./modules/node_modules/" + archiveSpecifier(name + "/" + entry))};\n`
       + `import {checkedOperations} from "./runtime.mjs";\n`
       + `const ops = checkedOperations(module,${JSON.stringify(bindings.items)},${commonJs});\n`;
     for (const [i, op] of bindings.items.entries()) {

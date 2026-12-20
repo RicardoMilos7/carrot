@@ -77,7 +77,7 @@ transitive requirements; only do this if your code does not need those imports.
 The lock checks identity and integrity, not package safety: Python imports and
 calls still execute trusted code at runtime.
 
-The [FastAPI social-feed example](../../examples/foreign-social/fastapi/) calls
+The [FastAPI social-feed example](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-social/fastapi) calls
 FastAPI from Carrot, then uses a generated Python client to call Carrot from an
 actual ASGI endpoint. Run `python3 examples/foreign-social/check_fastapi.py
 --carrot /absolute/path/to/carrot --python /absolute/path/to/python3.12` from the
