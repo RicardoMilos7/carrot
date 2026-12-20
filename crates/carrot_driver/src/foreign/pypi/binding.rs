@@ -1,0 +1,565 @@
+//! Deliberately static PEP 561 projections for JSON-safe Python functions.
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::path::Path;
+
+use carrot_lsp::json::Json;
+use carrot_syntax::token::TokenKind;
+
+const MAX_SIGNATURE: usize = 8192;
+const MAX_CALLABLES: usize = 512;
+
+#[derive(Clone, Debug)]
+enum Ty {
+    Bool,
+    Int,
+    Float,
+    Text,
+    Bytes,
+    None,
+    List(Box<Ty>),
+    Map(Box<Ty>),
+    Option(Box<Ty>),
+}
+
+impl Ty {
+    fn ct(&self) -> String {
+        match self {
+            Self::Bool => "bool".into(),
+            Self::Int => "i64".into(),
+            Self::Float => "f64".into(),
+            Self::Text => "String".into(),
+            Self::Bytes => "List<u8>".into(),
+            Self::None => "()".into(),
+            Self::List(t) => format!("List<{}>", t.ct()),
+            Self::Map(t) => format!("Map<String, {}>", t.ct()),
+            Self::Option(t) => format!("Option<{}>", t.ct()),
+        }
+    }
+
+    fn py(&self) -> String {
+        match self {
+            Self::Bool => "('bool',)".into(),
+            Self::Int => "('int',)".into(),
+            Self::Float => "('float',)".into(),
+            Self::Text => "('str',)".into(),
+            Self::Bytes => "('bytes',)".into(),
+            Self::None => "('none',)".into(),
+            Self::List(t) => format!("('list', {})", t.py()),
+            Self::Map(t) => format!("('map', {})", t.py()),
+            Self::Option(t) => format!("('optional', {})", t.py()),
+        }
+    }
+}
+
+fn identifier(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.as_bytes()[0].is_ascii_alphabetic()
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+pub(super) fn check_module(module: &str) -> Result<(), String> {
+    if module.len() > 256 || !module.split('.').all(identifier) {
+        return Err("Python module must be a dotted public import name".into());
+    }
+    Ok(())
+}
+
+pub(super) fn sample_path(module: &str, path: &str) -> bool {
+    let root = module.split('.').next().unwrap();
+    let stub_root = format!("{root}-stubs/");
+    path == format!("{root}.pyi")
+        || path == format!("{root}.py")
+        || (path.starts_with(&format!("{root}/")) || path.starts_with(&stub_root))
+            && (path.ends_with(".pyi") || path.ends_with(".py") || path.ends_with("/py.typed"))
+}
+
+#[derive(Clone, Debug)]
+struct Parameter {
+    name: String,
+    t: Ty,
+    positional: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Function {
+    name: String,
+    output: Ty,
+    args: Vec<Parameter>,
+    docs: Vec<String>,
+    coroutine: bool,
+}
+
+fn literal(s: &str) -> String {
+    Json::from(s).to_text()
+}
+
+fn parse_type(mut src: &str, depth: u8) -> Result<Ty, String> {
+    if depth > 12 {
+        return Err("type nesting exceeds 12".into());
+    }
+    src = src.trim().trim_matches(['\'', '"']).trim();
+    let union = separate(src, '|')?;
+    if let [a, b] = union.as_slice() {
+        let base = if a.trim() == "None" {
+            b
+        } else if b.trim() == "None" {
+            a
+        } else {
+            return Err("only a value-or-None union has an automatic Carrot representation".into());
+        };
+        return Ok(Ty::Option(Box::new(parse_type(base, depth + 1)?)));
+    }
+    if union.len() > 2 {
+        return Err("multi-variant union needs an explicit adapter".into());
+    }
+    let short = |name| match name {
+        "bool" | "builtins.bool" => Ok(Ty::Bool),
+        "int" | "builtins.int" => Ok(Ty::Int),
+        "float" | "builtins.float" => Ok(Ty::Float),
+        "str" | "builtins.str" => Ok(Ty::Text),
+        "bytes" | "builtins.bytes" => Ok(Ty::Bytes),
+        "None" => Ok(Ty::None),
+        _ => Err(format!("unsupported Python annotation {name:?}")),
+    };
+    let Some((head, args)) = src.split_once('[') else { return short(src) };
+    let args = separate(args.strip_suffix(']').ok_or("unfinished generic type")?, ',')?;
+    let name = head
+        .trim()
+        .strip_prefix("typing.")
+        .or_else(|| head.trim().strip_prefix("collections.abc."))
+        .unwrap_or(head.trim());
+    match (name, args.as_slice()) {
+        ("list" | "List" | "Sequence", [arg]) => {
+            let item = parse_type(arg, depth + 1)?;
+            if matches!(item, Ty::None) {
+                return Err("list of None values needs an explicit adapter".into());
+            }
+            Ok(Ty::List(Box::new(item)))
+        }
+        ("dict" | "Dict" | "Mapping", [key, arg]) if key.trim() == "str" => {
+            let item = parse_type(arg, depth + 1)?;
+            if matches!(item, Ty::None) {
+                return Err("map of None values needs an explicit adapter".into());
+            }
+            Ok(Ty::Map(Box::new(item)))
+        }
+        ("Optional", [arg]) => {
+            let item = parse_type(arg, depth + 1)?;
+            if matches!(item, Ty::None | Ty::Option(_)) {
+                return Err("ambiguous nested nullable annotation".into());
+            }
+            Ok(Ty::Option(Box::new(item)))
+        }
+        ("Annotated", [arg, ..]) => parse_type(arg, depth + 1),
+        _ => Err(format!("unsupported Python generic annotation {src:?}")),
+    }
+}
+
+fn separate(text: &str, delimiter: char) -> Result<Vec<&str>, String> {
+    let mut result = Vec::new();
+    let mut begin = 0;
+    let mut quote = None;
+    let mut escape = false;
+    let mut depth = Vec::new();
+    for (i, c) in text.char_indices() {
+        if let Some(q) = quote {
+            if escape {
+                escape = false;
+            } else if c == '\\' {
+                escape = true;
+            } else if c == q {
+                quote = None;
+            }
+        } else {
+            match c {
+                '"' | '\'' => quote = Some(c),
+                '(' | '[' | '{' => depth.push(c),
+                ')' | ']' | '}' => {
+                    let expected = match c {
+                        ')' => '(',
+                        ']' => '[',
+                        _ => '{',
+                    };
+                    if depth.pop() != Some(expected) {
+                        return Err("unbalanced Python annotation".into());
+                    }
+                }
+                c if c == delimiter && depth.is_empty() => {
+                    result.push(text[begin..i].trim());
+                    begin = i + c.len_utf8();
+                }
+                _ => {}
+            }
+        }
+        if depth.len() > 32 {
+            return Err("Python declaration exceeds nesting limit".into());
+        }
+    }
+    if quote.is_some() || !depth.is_empty() {
+        return Err("unbalanced Python signature".into());
+    }
+    result.push(text[begin..].trim());
+    Ok(result)
+}
+
+fn signature(text: &str) -> Result<Function, String> {
+    let (text, coroutine) = text
+        .strip_prefix("async def ")
+        .map_or_else(|| (text.strip_prefix("def ").unwrap_or(text), false), |t| (t, true));
+    let (name, body) = text.split_once('(').ok_or("missing parameter list")?;
+    let name = name.trim();
+    if !identifier(name) || TokenKind::keyword(name).is_some() || matches!(name, "call" | "distribution") {
+        return Err("private, reserved or nonportable function name".into());
+    }
+    let remaining = body_without_colon(body)?.trim();
+    // Strip the closing parameter parenthesis by locating the top-level result arrow.
+    let mut end = None;
+    for (i, _) in remaining.match_indices("->") {
+        let prefix = remaining[..i].trim_end();
+        if let Some(prefix) = prefix.strip_suffix(')') {
+            if separate(prefix, ',').is_ok() {
+                end = Some((prefix, remaining[i + 2..].trim()));
+                break;
+            }
+        }
+    }
+    let (parameters, output) = end.ok_or("every generated function must declare its return type")?;
+    let output = parse_type(output, 0)?;
+    let mut args = Vec::<Parameter>::new();
+    let mut names = BTreeSet::new();
+    for param in separate(parameters, ',')? {
+        if matches!(param, "" | "*") {
+            continue;
+        }
+        if param == "/" {
+            for p in &mut args {
+                p.positional = true;
+            }
+            continue;
+        }
+        let (p, annotated) = param.split_once(':').ok_or("all generated parameters must be annotated")?;
+        let p = p.trim();
+        if !identifier(p)
+            || p.starts_with('*')
+            || TokenKind::keyword(p).is_some()
+            || matches!(p, "carrot_input" | "carrot_module")
+            || !names.insert(p)
+        {
+            return Err(format!("unsupported Python parameter {p:?}"));
+        }
+        let t = parse_type(separate(annotated, '=')?.first().copied().unwrap_or(""), 0)?;
+        if matches!(t, Ty::None) || args.len() >= 32 {
+            return Err("unsupported None parameter or more than 32 parameters".into());
+        }
+        args.push(Parameter { name: p.to_owned(), t, positional: false });
+    }
+    Ok(Function { name: name.to_owned(), output, args, docs: Vec::new(), coroutine })
+}
+
+// The unpaired ')' closing this declaration is not ledgered as an inner annotation.
+// Prefix '(' for the top-level colon scan and discard it after finding the body boundary.
+fn body_without_colon(src: &str) -> Result<&str, String> {
+    let at = src.rfind(':').ok_or("missing Python declaration colon")?;
+    let mut at = at;
+    // A one-line stub or definition has a body after its signature. Scan past return annotation
+    // colons (e.g. Annotated metadata) by ensuring the left hand side has balanced brackets.
+    while let Some(left) = src.get(..at) {
+        if separate(&format!("({left}"), ':').is_ok() {
+            return Ok(left);
+        }
+        at = left.rfind(':').ok_or("unbalanced Python signature")?;
+    }
+    Err("invalid Python declaration".into())
+}
+
+fn docs(lines: &[&str]) -> Vec<String> {
+    let mut it = lines.iter().copied().skip_while(|line| line.trim().is_empty());
+    let Some(first) = it.next() else { return Vec::new() };
+    if !first.starts_with([' ', '\t']) {
+        return Vec::new();
+    }
+    let head = first.trim_start();
+    let Some(quote) = ["\"\"\"", "'''"].into_iter().find(|q| head.starts_with(q)) else { return Vec::new() };
+    let mut docs = Vec::new();
+    for line in std::iter::once(&head[3..]).chain(it).take(16) {
+        let (body, end) = line.split_once(quote).map_or((line, false), |(s, _)| (s, true));
+        let body = body.trim();
+        if !body.is_empty() {
+            docs.push(body.chars().filter(|ch| !ch.is_control()).take(200).collect());
+        }
+        if end {
+            break;
+        }
+    }
+    docs
+}
+
+fn definitions(text: &str) -> (BTreeMap<String, Option<Function>>, Vec<String>) {
+    let lines = text.lines().collect::<Vec<_>>();
+    let mut found = BTreeMap::new();
+    let mut skipped = Vec::new();
+    let mut multiline = None;
+    let mut decl_modifier = false;
+    for (i, line) in lines.iter().enumerate() {
+        if let Some(q) = multiline {
+            if line.contains(q) {
+                multiline = None;
+            }
+            continue;
+        }
+        if let Some(q) = ["\"\"\"", "'''"].into_iter().find(|q| line.trim_start().starts_with(q)) {
+            if !line.trim_start()[3..].contains(q) {
+                multiline = Some(q);
+            }
+            continue;
+        }
+        if line.starts_with('@') {
+            decl_modifier = true;
+            continue;
+        }
+        let Some(head) = line.strip_prefix("def ").or_else(|| line.strip_prefix("async def ")) else {
+            if !line.starts_with([' ', '\t', '#']) && !line.trim().is_empty() {
+                decl_modifier = false;
+            }
+            continue;
+        };
+        let decorated = std::mem::take(&mut decl_modifier);
+        let raw_name = head.split_once('(').map(|p| p.0.trim()).unwrap_or("");
+        if !identifier(raw_name) || found.len() >= MAX_CALLABLES {
+            continue;
+        }
+        if decorated || found.contains_key(raw_name) {
+            found.insert(raw_name.to_owned(), None);
+            skipped.push(format!("{raw_name}: overloaded or decorated declaration; use call with an explicit schema"));
+            continue;
+        }
+        let mut sig = String::new();
+        let mut result = Err("could not statically read signature".into());
+        let mut end = i;
+        for (j, piece) in lines.iter().enumerate().skip(i).take(96) {
+            if j != i && !piece.starts_with([' ', '\t', '#', ')']) && !piece.trim().is_empty() {
+                break;
+            }
+            let piece = strip_comment(piece);
+            if sig.len() + piece.len() > MAX_SIGNATURE {
+                break;
+            }
+            sig.push_str(piece);
+            sig.push(' ');
+            result = signature(sig.trim_end());
+            end = j;
+            if body_without_colon(sig.split_once('(').map_or("", |(_, p)| p)).is_ok() {
+                break;
+            }
+        }
+        match result {
+            Ok(mut f) => {
+                f.docs = docs(&lines[end + 1..]);
+                found.insert(f.name.clone(), Some(f));
+            }
+            Err(e) => {
+                found.insert(raw_name.to_owned(), None);
+                skipped.push(format!("{raw_name}: {e}"));
+            }
+        }
+    }
+    (found, skipped)
+}
+
+fn strip_comment(s: &str) -> &str {
+    let mut quote = None;
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+        } else if matches!(c, '\'' | '"') {
+            quote = Some(c);
+        } else if c == '#' {
+            return &s[..i];
+        }
+    }
+    s
+}
+
+fn source_candidates(module: &str) -> Vec<String> {
+    let path = module.replace('.', "/");
+    let (head, rest) = path.split_once('/').unwrap_or((&path, ""));
+    let stub_path = if rest.is_empty() { format!("{head}-stubs") } else { format!("{head}-stubs/{rest}") };
+    vec![
+        format!("{stub_path}.pyi"),
+        format!("{stub_path}/__init__.pyi"),
+        format!("{path}.pyi"),
+        format!("{path}/__init__.pyi"),
+        format!("{path}.py"),
+        format!("{path}/__init__.py"),
+    ]
+}
+
+fn select<'a>(module: &str, sampled: &'a BTreeMap<String, Vec<u8>>) -> Result<Option<(&'a str, &'a str)>, String> {
+    let path = module.replace('.', "/");
+    let root = path.split('/').next().unwrap();
+    let typed = sampled.contains_key(&format!("{root}/py.typed"));
+    for file in source_candidates(module) {
+        if file.ends_with(".py") && !typed {
+            continue;
+        }
+        if let Some((file, content)) = sampled.get_key_value(&file) {
+            let text =
+                std::str::from_utf8(content).map_err(|_| format!("binding declarations are not UTF-8: {file}"))?;
+            return Ok(Some((file, text)));
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn generate(
+    module: &str,
+    sampled: &BTreeMap<String, Vec<u8>>,
+    site: &Path,
+    adapter: &Path,
+    interpreter: &str,
+    python: &str,
+) -> Result<(String, String, Option<String>), String> {
+    let chosen = select(module, sampled)?;
+    let (defs, skipped) = chosen.map_or_else(|| (BTreeMap::new(), Vec::new()), |(_, source)| definitions(source));
+    let origin = chosen.map(|(file, _)| file.to_owned());
+    let site = carrot_query::package::source_path_text(site);
+    let adapter = carrot_query::package::source_path_text(adapter);
+    let locations = [interpreter, &adapter, &site, python];
+    if locations.iter().any(|s| s.chars().any(|c| c.is_control())) {
+        return Err("Python runtime path or pin contains control characters".into());
+    }
+    let mut ct = String::from(
+        "// Generated by Carrot from verified Python wheel declarations. Do not edit.\nuse python.Module\nuse std.time.Duration\n",
+    );
+    if let Some(file) = &origin {
+        let _ = writeln!(ct, "// Declarations: {file}");
+    }
+    for reason in skipped.iter().take(100) {
+        let reason = reason.chars().filter(|c| !c.is_control()).take(240).collect::<String>();
+        let _ = writeln!(ct, "// Skipped {reason}");
+    }
+    let _ = writeln!(
+        ct,
+        "\n/// Open the exact pinned CPython runtime with the isolated dependency wheels.\nfn distribution(): Result<Module> {{\n    Module.open_distribution({}, {}, {}, {})\n}}",
+        literal(interpreter),
+        literal(&adapter),
+        literal(&site),
+        literal(python)
+    );
+    ct.push_str(
+        "\npriv struct CarrotPythonCall<T>: Serialize {\n    name: String,\n    arguments: T,\n}\n\n\
+        /// Call a public module function with an explicit input and output schema.\n\
+        /// A record is passed as keywords; a list is passed positionally. Requires trusted wheel code.\n\
+        fn call<I: Serialize, O: Deserialize>(name: str, input: I): Result<O> {\n\
+            let carrot_module = distribution()?\n\
+            let request = CarrotPythonCall<I> { name: name.to_string(), arguments: input }\n\
+            carrot_module.function<CarrotPythonCall<I>, O>(\"carrot_dynamic_call\")?.call_with_timeout(&request, Duration.from_secs(10))\n\
+        }\n");
+    let mut py = include_str!("adapter.py").to_owned();
+    let _ = writeln!(py, "\n_module_name = {}", literal(module));
+    for (i, f) in defs.values().filter_map(Option::as_ref).enumerate() {
+        let ident = format!("CarrotWheelArgs{i}");
+        let mut fields = Vec::new();
+        let mut params = Vec::new();
+        let mut field_init = Vec::new();
+        for p in &f.args {
+            field_init.push(p.name.clone());
+            fields.push(format!("    {}: {},\n", p.name, p.t.ct()));
+            params.push(format!("{}: {}", p.name, p.t.ct()));
+        }
+        let _ = writeln!(ct, "\npriv struct {ident}: Serialize {{\n{}}}\n", fields.concat());
+        for line in &f.docs {
+            let _ = writeln!(ct, "/// {line}");
+        }
+        let _ = writeln!(ct, "/// Python callable from `{module}`. This call starts an isolated worker.");
+        let call_name = format!("carrot_typed_call_{i}");
+        let output = if matches!(f.output, Ty::None) { "bool".into() } else { f.output.ct() };
+        let _ = write!(
+            ct,
+            "fn {}({}): Result<{}> {{\n    let carrot_module = distribution()?\n    let carrot_input = {ident} {{ {} }}\n",
+            f.name,
+            params.join(", "),
+            f.output.ct(),
+            field_init.join(", ")
+        );
+        if matches!(f.output, Ty::None) {
+            ct.push_str("    let _carrot_done = ");
+        } else {
+            ct.push_str("    ");
+        }
+        let _ = write!(
+            ct,
+            "carrot_module.function<{ident}, {output}>(\"{call_name}\")?.call_with_timeout(&carrot_input, Duration.from_secs(10))"
+        );
+        if matches!(f.output, Ty::None) {
+            ct.push_str("?\n    Result.Ok(())");
+        }
+        ct.push_str("\n}\n");
+
+        let kwargs = f.args.iter().map(|p| format!("{}=None", p.name)).collect::<Vec<_>>();
+        let _ = writeln!(py, "\ndef {call_name}({}):", kwargs.join(", "));
+        let args = f
+            .args
+            .iter()
+            .map(|p| {
+                format!(
+                    "{}convert({}, {}, False)",
+                    if p.positional { String::new() } else { format!("{}=", p.name) },
+                    p.t.py(),
+                    p.name
+                )
+            })
+            .collect::<Vec<_>>();
+        let _ = writeln!(py, "    output = get_callable({})({})", literal(&f.name), args.join(", "));
+        if f.coroutine {
+            py.push_str("    output = asyncio.run(output)\n");
+        }
+        let _ = writeln!(py, "    return convert({}, output, True)", f.output.py());
+    }
+    Ok((ct, py, origin))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exact_typed_signature_and_nested_optional() {
+        let f = signature(
+            "def greet(name: str, /, *, age: typing.Optional[int], data: list[dict[str, bytes]]) -> str: ...",
+        )
+        .unwrap();
+        assert_eq!(f.name, "greet");
+        assert_eq!(f.args[1].t.ct(), "Option<i64>");
+        assert_eq!(f.args[2].t.ct(), "List<Map<String, List<u8>>>");
+        assert!(f.args[0].positional);
+        assert!(!f.args[1].positional);
+    }
+    #[test]
+    fn definitions_ignore_overloads_and_capture_documentation() {
+        let (f, skips) = definitions(
+            "def main(\n    name: str,  # documented\n) -> None:\n    \"\"\"Does a thing.\n    More help.\n    \"\"\"\n    def nested() -> str: ...\n@overload\ndef other(x: str) -> str: ...\ndef other(x: int) -> int: ...\ndef bad(x: Any) -> Any: ...",
+        );
+        assert_eq!(f["main"].as_ref().unwrap().docs, ["Does a thing.", "More help."]);
+        assert!(!f.contains_key("nested"));
+        assert!(f["other"].is_none());
+        assert_eq!(skips.len(), 3);
+    }
+    #[test]
+    fn inline_sources_require_pep561_and_stubs_win() {
+        let mut files = BTreeMap::from([("alpha/__init__.py".to_owned(), b"def foo() -> int: ...".to_vec())]);
+        assert!(select("alpha", &files).unwrap().is_none());
+        files.insert("alpha/py.typed".into(), Vec::new());
+        assert_eq!(select("alpha", &files).unwrap().unwrap().0, "alpha/__init__.py");
+        files.insert("alpha-stubs/__init__.pyi".into(), b"def foo() -> str: ...".to_vec());
+        assert_eq!(select("alpha", &files).unwrap().unwrap().0, "alpha-stubs/__init__.pyi");
+    }
+}

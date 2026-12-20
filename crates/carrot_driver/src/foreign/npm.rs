@@ -1,10 +1,17 @@
 //! The npm resolver runs only the compiler's embedded scanner in Node, never npm scripts.
 
-use std::{fs, path::{Path, PathBuf}, process::{Command, Stdio}};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
 
 use carrot_lsp::json::Json;
 
-use super::{Artifact, Context, Dependency, OptionValue, Prepared, cache_dir, json_array, json_text, locked_artifact, read_bounded};
+use super::{
+    Artifact, Context, Dependency, OptionValue, Origin, Prepared, cache_dir, json_array, json_text, locked_artifact,
+    read_bounded,
+};
 
 const SOURCES: &[(&str, &[u8])] = &[
     ("prepare.mjs", include_bytes!("../../../../packages/javascript/npm/prepare.mjs")),
@@ -26,7 +33,8 @@ fn node() -> Result<PathBuf, String> {
                 name.to_str().and_then(crate::linker::find_on_path)
             }
         }
-    }.ok_or("npm binding generation requires Node.js 20+ (set CARROT_NPM_NODE to its executable)")?;
+    }
+    .ok_or("npm binding generation requires Node.js 20+ (set CARROT_NPM_NODE to its executable)")?;
     std::path::absolute(program).map_err(|e| format!("resolving npm Node.js executable: {e}"))
 }
 
@@ -43,7 +51,9 @@ fn checked_file(path: &str, root: &Path) -> Result<PathBuf, String> {
     }
     let mut at = root.to_path_buf();
     for (i, part) in parts.iter().enumerate() {
-        let std::path::Component::Normal(name) = part else { return Err("unsafe npm generated path".into()); };
+        let std::path::Component::Normal(name) = part else {
+            return Err("unsafe npm generated path".into());
+        };
         at.push(name);
         let m = fs::symlink_metadata(&at).map_err(|err| format!("cannot inspect {}: {err}", at.display()))?;
         if if i + 1 == parts.len() { !m.is_file() } else { !m.is_dir() } {
@@ -63,12 +73,15 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
         if !matches!(key.as_str(), "registry" | "types" | "export") {
             return Err(format!("unknown npm dependency option `{key}`; expected registry, types or export"));
         }
-        let OptionValue::Text(value) = value else { return Err(format!("npm option `{key}` must be a string")); };
+        let OptionValue::Text(value) = value else {
+            return Err(format!("npm option `{key}` must be a string"));
+        };
         options.set(key, value.as_str());
     }
     let artifacts_cache = cache_dir(cx.project, Path::new("target/carrot/foreign/v1/artifacts/npm"))?;
     let temp = crate::TempDir::new().map_err(|e| format!("staging npm manifest tools: {e}"))?;
-    #[cfg(unix)] {
+    #[cfg(unix)]
+    {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&temp.path, fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("securing npm manifest tools: {e}"))?;
@@ -94,11 +107,17 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
     let node = node()?;
     let status = Command::new(&node)
         // Preloads may execute arbitrary code, defeating a static prepare/check.
-        .env_remove("NODE_OPTIONS").env_remove("NODE_PATH").env_remove("NODE_V8_COVERAGE")
+        .env_remove("NODE_OPTIONS")
+        .env_remove("NODE_PATH")
+        .env_remove("NODE_V8_COVERAGE")
         .current_dir(&temp.path)
         .stdin(Stdio::null())
-        .arg("--").arg(temp.path.join("prepare.mjs")).arg(&spec).arg(&answer)
-        .output().map_err(|e| format!("starting {}: {e}", node.display()))?;
+        .arg("--")
+        .arg(temp.path.join("prepare.mjs"))
+        .arg(&spec)
+        .arg(&answer)
+        .output()
+        .map_err(|e| format!("starting {}: {e}", node.display()))?;
     if !status.status.success() {
         let stderr = String::from_utf8_lossy(&status.stderr[..status.stderr.len().min(4096)]);
         return Err(format!("npm preparation failed ({}): {}", status.status, stderr.trim()));
@@ -112,17 +131,43 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
             version: json_text(item, "version")?.to_owned(),
             source: json_text(item, "source")?.to_owned(),
             sha256: json_text(item, "sha256")?.to_owned(),
-            dependencies: json_array(item, "dependencies", 512)?.iter().map(|j| text_value(j).map(str::to_owned)).collect::<Result<_, _>>()?,
+            dependencies: json_array(item, "dependencies", 512)?
+                .iter()
+                .map(|j| text_value(j).map(str::to_owned))
+                .collect::<Result<_, _>>()?,
         });
     }
-    let inputs = json_array(&response, "inputs", 513)?.iter().map(|j| {
-        let path = text_value(j)?;
-        let root = if Path::new(path).starts_with(&artifacts_cache) { &artifacts_cache } else { cx.cache };
-        checked_file(path, root)
-    }).collect::<Result<_, _>>()?;
-    let origin = response.get("origin").as_str().map(|file| {
-        checked_file(file, cx.cache).map(|p| carrot_query::package::source_path_text(&p))
-    }).transpose()?;
+    let inputs = json_array(&response, "inputs", 513)?
+        .iter()
+        .map(|j| {
+            let path = text_value(j)?;
+            let root = if Path::new(path).starts_with(&artifacts_cache) { &artifacts_cache } else { cx.cache };
+            checked_file(path, root)
+        })
+        .collect::<Result<_, _>>()?;
+    let origin = response
+        .get("origin")
+        .as_str()
+        .map(|file| checked_file(file, cx.cache).map(|p| carrot_query::package::source_path_text(&p)))
+        .transpose()?;
     let browser = response.get("browser").as_str().map(|file| checked_file(file, cx.cache)).transpose()?;
-    Ok(Prepared { source: json_text(&response, "source")?.to_owned(), artifacts, origin, inputs, browser, ..Prepared::default() })
+    let origins = json_array(&response, "origins", 512)?
+        .iter()
+        .map(|record| {
+            let item = json_text(record, "item")?.to_owned();
+            let path = checked_file(json_text(record, "file")?, cx.cache)?;
+            let line = record.get("line").as_u32().filter(|n| *n > 0).ok_or("invalid npm source line")?;
+            let column = record.get("column").as_u32().filter(|n| *n > 0).ok_or("invalid npm source column")?;
+            Ok::<_, String>(Origin { item, path, line, column })
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(Prepared {
+        source: json_text(&response, "source")?.to_owned(),
+        artifacts,
+        origin,
+        origins,
+        inputs,
+        browser,
+        ..Prepared::default()
+    })
 }

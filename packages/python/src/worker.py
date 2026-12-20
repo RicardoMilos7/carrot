@@ -23,7 +23,9 @@ def write_json(path, value, limit):
 
 
 def main():
-    mode, module_path, name, request, response, *import_root = sys.argv[1:]
+    mode, module_path, name, request, response, import_root, *expected = sys.argv[1:]
+    if expected and (sys.implementation.name != "cpython" or ".".join(map(str, sys.version_info[:3])) != expected[0]):
+        return 27
     limit = 1024 * 1024
     if not name.isascii() or not name.isidentifier() or name.startswith("_"):
         return 21
@@ -41,7 +43,8 @@ def main():
         if not isinstance(arguments, (list, dict)):
             return 25
 
-    sys.path.extend(import_root)
+    if import_root:
+        sys.path.append(import_root)
     try:
         spec = importlib.util.spec_from_file_location("_carrot_python_module", module_path)
         if spec is None or spec.loader is None:

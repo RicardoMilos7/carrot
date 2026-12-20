@@ -120,12 +120,18 @@ pub fn load(dir: &Path, manifest: &Manifest, target: &str) -> Snapshot {
     if requested.is_empty() {
         return snapshot;
     }
+    let fetch = if target == carrot_tir::target::Target::host().triple() {
+        "carrot fetch".to_string()
+    } else {
+        let spelling = if target == "wasm32-unknown-unknown" { "wasm32-browser" } else { target };
+        format!("carrot fetch --target {spelling}")
+    };
     let report = |alias: &str, message: &str| Issue {
         manifest: manifest_path.clone(),
         line: requested.get(alias).copied().unwrap_or(1),
         alias: alias.to_string(),
         message: format!(
-            "Foreign dependency `{alias}`: {message} for `{target}`. Prepare bindings with `carrot fetch` from this project."
+            "Foreign dependency `{alias}`: {message} for `{target}`. Prepare bindings with `{fetch}` from this project."
         ),
     };
     let Some(target_dir) = relative(target).filter(|path| path.components().count() == 1) else {

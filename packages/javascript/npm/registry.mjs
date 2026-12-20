@@ -1,6 +1,6 @@
 /** npm packuments and SRI-verified archives. Resolution never evaluates package code. */
 import { createHash, timingSafeEqual } from "node:crypto";
-import { mkdir, mkdtemp, open, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, link, open, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
@@ -11,6 +11,7 @@ const MAX_ARCHIVE = 16 * 1024 * 1024;
 const MAX_EXPANDED = 64 * 1024 * 1024;
 const MAX_FILES = 8192;
 const MAX_GRAPH = 512;
+const MAX_GRAPH_EXPANDED = 160 * 1024 * 1024;
 const decode = new TextDecoder("utf-8", {fatal: true});
 const bytesHash = bytes => createHash("sha256").update(bytes).digest("hex");
 const cleanObject = x => x !== null && typeof x === "object" && !Array.isArray(x);
@@ -225,7 +226,7 @@ export function unpack(bytes) {
     throw new Error("npm archive directory differs from its manifest name");
   }
   if (!version(manifest.version)) throw new Error("Invalid archived npm version");
-  return {files, manifest};
+  return {files, manifest, expanded: tar.length};
 }
 
 async function archive(registry, meta, cache) {
@@ -239,24 +240,41 @@ async function archive(registry, meta, cache) {
   }
   const sha256 = bytesHash(bytes);
   await mkdir(cache, {recursive: true, mode: 0o700});
-  const blob = join(cache, sha256 + ".tgz");
-  try { await writeFile(blob, bytes, {flag: "wx", mode: 0o600}); }
-  catch (e) {
-    if (e.code !== "EEXIST") throw e;
-    if (bytesHash(await boundedFile(blob, MAX_ARCHIVE)) !== sha256) throw new Error("npm cache integrity mismatch");
-  }
+  await cacheBlob(cache, sha256, bytes);
   return {source, sha256, ...unpacked};
 }
 
-export async function lockedArchive(cache, sha256) {
+async function cacheBlob(cache, sha256, bytes) {
+  const blob = join(cache, sha256 + ".tgz");
+  const staging = await mkdtemp(join(cache, ".npm-archive-"));
+  try {
+    const path = join(staging, "archive");
+    await writeFile(path, bytes, {flag: "wx", mode: 0o600});
+    // link publishes atomically without replacing a preexisting digest path.
+    try { await link(path, blob); }
+    catch (e) {
+      if (e.code !== "EEXIST") throw e;
+      if (bytesHash(await boundedFile(blob, MAX_ARCHIVE)) !== sha256) throw new Error("npm cache integrity mismatch");
+    }
+  } finally { await rm(staging, {recursive: true, force: true}); }
+}
+
+export async function lockedArchive(cache, sha256, registry, source) {
   if (!/^[0-9a-f]{64}$/.test(sha256)) throw new Error("Invalid locked npm archive digest");
   const path = join(cache, sha256 + ".tgz");
-  const bytes = await boundedFile(path, MAX_ARCHIVE).catch(e => {
-    if (e.code === "ENOENT") throw new Error(`Locked npm archive missing from cache: ${sha256}`);
-    throw e;
+  let fromCache = true;
+  const bytes = await boundedFile(path, MAX_ARCHIVE).catch(async e => {
+    if (e.code !== "ENOENT") throw e;
+    if (!registry || registry.offline && registry.base.protocol !== "file:") {
+      throw new Error(`Locked npm archive missing from cache: ${sha256}; run carrot fetch online`);
+    }
+    fromCache = false;
+    return registry.read(source, MAX_ARCHIVE, "application/octet-stream");
   });
   if (bytesHash(bytes) !== sha256) throw new Error(`Locked npm archive digest mismatch: ${sha256}`);
-  return unpack(bytes);
+  const result = unpack(bytes);
+  if (!fromCache) await cacheBlob(cache, sha256, bytes);
+  return result;
 }
 
 function depTable(manifest, key) {
@@ -304,6 +322,7 @@ export async function resolveNpm(registry, roots, cache, {platform = process.pla
   const records = new Map();
   const queue = [];
   const selected = new Map();
+  let expanded = 0;
   async function add(name, requirement, parent, required, peer = false) {
     packageName(name);
     const check = range(requirement);
@@ -320,7 +339,10 @@ export async function resolveNpm(registry, roots, cache, {platform = process.pla
         // integrity, network errors, unsupported ranges, or broken metadata.
         const meta = await registry.select(name, requirement);
         if (!platformAllowed(meta, platform, arch)) return null;
-        return archive(registry, meta, cache);
+        const result = await archive(registry, meta, cache);
+        expanded += result.expanded;
+        if (expanded > MAX_GRAPH_EXPANDED) throw new Error("npm graph exceeds expanded bytes limit");
+        return result;
       })());
     }
     const a = await selected.get(key);
@@ -374,6 +396,8 @@ function validateSlot(path) {
 export async function readLock(entries, roots, cache, registry, {platform = process.platform, arch = process.arch} = {}) {
   if (!Array.isArray(entries) || entries.length > MAX_GRAPH) throw new Error("Oversized npm lock graph");
   const records = new Map();
+  const contents = new Map();
+  let expanded = 0;
   for (const entry of entries) {
     const name = validateSlot(entry.package);
     if (records.has(entry.package)) throw new Error("Duplicate npm lock installation slot");
@@ -381,7 +405,13 @@ export async function readLock(entries, roots, cache, registry, {platform = proc
       throw new Error("Invalid npm lock entry");
     }
     const source = safeUrl(entry.source, registry.base).href;
-    const a = await lockedArchive(cache, entry.sha256);
+    if (!contents.has(entry.sha256)) {
+      const verified = await lockedArchive(cache, entry.sha256, registry, source);
+      expanded += verified.expanded;
+      if (expanded > MAX_GRAPH_EXPANDED) throw new Error("npm graph exceeds expanded bytes limit");
+      contents.set(entry.sha256, verified);
+    }
+    const a = contents.get(entry.sha256);
     if (a.manifest.name !== name || a.manifest.version !== entry.version || !platformAllowed(a.manifest, platform, arch)) {
       throw new Error("npm lock entry no longer matches cache identity or target");
     }

@@ -1,8 +1,9 @@
 /** Internal argv-only npm preparation tool. Input and output are private JSON files. */
-import { readFile, mkdir, writeFile, mkdtemp } from "node:fs/promises";
+import { readFile, mkdir, writeFile, lstat, readdir } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
+import { version } from "./semver.mjs";
 import { declarations, carrotBindings } from "./bindings.mjs";
 import { Registry, archivePath, resolveNpm, readLock, encodeLock, packageName, materializeNpm } from "./registry.mjs";
 
@@ -10,6 +11,7 @@ const decoder = new TextDecoder("utf-8", {fatal: true});
 const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const own = (o,k) => Object.hasOwn(o,k) ? o[k] : undefined;
 const relUrl = path => path.split(sep).map(encodeURIComponent).join("/");
+const hash = body => createHash("sha256").update(body).digest("hex");
 const MAX_JS = 2 * 1024 * 1024;
 
 function choose(value, conditions) {
@@ -73,7 +75,7 @@ function definitionEntry(record, subpath, jsEntry) {
 function typesRoot(option) {
   if (typeof option !== "string") return null;
   const at = option.lastIndexOf("@");
-  if (at < 1 || at + 1 === option.length) throw new Error("npm types must be a pinned package@version");
+  if (at < 1 || !version(option.slice(at + 1))) throw new Error("npm types must be a pinned package@version");
   return [packageName(option.slice(0, at)), option.slice(at + 1)];
 }
 
@@ -120,11 +122,43 @@ function browserModules(entry, record) {
   return [...found].sort();
 }
 
+async function ensureDir(path) {
+  try { await mkdir(path, {mode: 0o700}); }
+  catch (e) { if (e.code !== "EEXIST") throw e; }
+  if (!(await lstat(path)).isDirectory()) throw new Error(`Not a plain npm cache directory: ${path}`);
+}
+
+async function checkTree(root, expected) {
+  if (!(await lstat(root)).isDirectory()) throw new Error("npm cache is not a plain directory");
+  const dirs = new Set([""]);
+  for (const name of expected.keys()) {
+    let parent = name.split("/").slice(0, -1);
+    while (parent.length) {
+      dirs.add(parent.join("/"));
+      parent.pop();
+    }
+  }
+  let files = 0;
+  for (const dir of dirs) {
+    for (const entry of await readdir(join(root, dir), {withFileTypes: true})) {
+      const relative = dir ? `${dir}/${entry.name}` : entry.name;
+      if (entry.isDirectory() && dirs.has(relative)) continue;
+      const bytes = expected.get(relative), path = join(root, relative);
+      if (!entry.isFile() || !bytes || (await lstat(path)).size !== bytes.length || !bytes.equals(await readFile(path))) {
+        throw new Error(`Cached npm tree content changed: ${relative}`);
+      }
+      files++;
+    }
+  }
+  if (files !== expected.size) throw new Error("Cached npm tree is missing verified files");
+}
+
 async function ensureExact(path, body) {
   try { await writeFile(path, body, {flag: "wx", mode: 0o600}); }
   catch (e) {
     if (e.code !== "EEXIST") throw e;
-    if (!Buffer.from(body).equals(await readFile(path))) throw new Error(`npm generated cache content has changed: ${path}`);
+    const checked = await lstat(path);
+    if (!checked.isFile() || checked.size !== Buffer.byteLength(body) || !Buffer.from(body).equals(await readFile(path))) throw new Error(`npm generated cache content has changed: ${path}`);
   }
 }
 
@@ -164,19 +198,17 @@ export async function prepare(request, out) {
   ])).digest("hex");
   await mkdir(resolve(out), {recursive: true, mode: 0o700});
   const dest = resolve(out, stamp);
-  await mkdir(dest, {recursive: true, mode: 0o700});
+  await ensureDir(dest);
   // Always make a private, revalidated native module tree. Reusing the exact
   // path below is safe only after checking every generated file byte-for-byte.
   if (!browser && request.build) {
     try { await materializeNpm(graph, join(dest, "modules")); }
     catch (e) {
       if (!String(e.message).startsWith("npm tree already exists:")) throw e;
-      const generated = join(dest, "modules");
-      for (const [path, package_] of graph) {
-        for (const [file, bytes] of package_.files) {
-          if (!bytes.equals(await readFile(join(generated, path, file)))) throw new Error("Cached native npm tree has changed");
-        }
-      }
+      const expected = new Map();
+      for (const [slot, record] of graph)
+        for (const [name, bytes] of record.files) expected.set(`${slot}/${name}`, bytes);
+      await checkTree(join(dest, "modules"), expected);
     }
   }
   let browserAdapter = null;
@@ -185,18 +217,25 @@ export async function prepare(request, out) {
     if (request.build) {
       browserAdapter = join(dest, "browser", "adapter.mjs");
       const runtime = dirname(browserAdapter);
-      await mkdir(runtime, {recursive: true, mode: 0o700});
-      for (const path of files) {
-        const file = join(runtime, "module", path);
-        await mkdir(dirname(file), {recursive: true, mode: 0o700});
-        await ensureExact(file, source.files.get(path));
-      }
-      // Treat the copied .js ESM files as modules in Node as well as browser HTTP.
-      await ensureExact(join(runtime, "module", "package.json"), '{"type":"module"}\n');
-      await ensureExact(join(runtime, "runtime.mjs"), await readFile(new URL("adapter.mjs", import.meta.url)));
-      await ensureExact(browserAdapter, `import * as module from ${JSON.stringify("./module/" + relUrl(entry))};\n`
+      await ensureDir(runtime);
+      const copy = new Map(files.map(file => [`module/${file}`, source.files.get(file)]));
+      // Treat the copied .js files as modules in Node as well as browser HTTP.
+      copy.set("module/package.json", Buffer.from('{"type":"module"}\n'));
+      copy.set("runtime.mjs", await readFile(new URL("adapter.mjs", import.meta.url)));
+      const inventory = [...copy].map(([name, body]) => [name, hash(body)]);
+      copy.set("adapter.mjs", Buffer.from(`// carrot-npm-bundle ${JSON.stringify(inventory)}\n`
+        + `import * as module from ${JSON.stringify("./module/" + relUrl(entry))};\n`
         + `import {checkedOperations,registryFunctions} from "./runtime.mjs";\n`
-        + `export const functions = registryFunctions(${JSON.stringify(alias)},checkedOperations(module,${JSON.stringify(bindings.items)}));\n`);
+        + `export const functions = registryFunctions(${JSON.stringify(alias)},checkedOperations(module,${JSON.stringify(bindings.items)}));\n`));
+      for (const [path, body] of copy) {
+        let parent = runtime;
+        for (const part of path.split("/").slice(0, -1)) {
+          parent = join(parent, part);
+          await ensureDir(parent);
+        }
+        await ensureExact(join(runtime, path), body);
+      }
+      await checkTree(runtime, copy);
     }
   } else if (browser) { browserModules(entry, source); }
   const adapter = join(dest, "adapter.mjs");
@@ -212,14 +251,19 @@ export async function prepare(request, out) {
   }
   const origin = dts ? join(dest, "declarations", dts) : null;
   if (origin) {
-    await mkdir(dirname(origin), {recursive: true, mode: 0o700});
+    let parent = dest;
+    for (const part of ["declarations", ...dts.split("/").slice(0, -1)]) {
+      parent = join(parent, part);
+      await ensureDir(parent);
+    }
     await ensureExact(origin, defs.files.get(dts));
   }
   const generated = carrotBindings(bindings, {alias, browser, adapter, node: process.execPath});
   const inputs = lock.map(x => join(cache, x.sha256 + ".tgz"));
   if (origin) inputs.push(origin);
   return {source: generated, artifacts: lock, origin, inputs, browser: browserAdapter,
-    runtime: !browser && request.build ? join(dest, "modules") : null, entry};
+    runtime: !browser && request.build ? join(dest, "modules") : null, entry,
+    origins: origin ? bindings.items.map(item => ({item: item.name, file: origin, line: item.origin.line, column: 1})) : []};
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

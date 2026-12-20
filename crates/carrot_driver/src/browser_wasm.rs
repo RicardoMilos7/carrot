@@ -127,7 +127,114 @@ fn check_loader_output(loader: &Path) -> Result<(), String> {
     ))
 }
 
-fn write_loader(loader: &Path, module: &Path, webgpu: bool) -> Result<(), String> {
+/// A bundle lists every runtime file in the digest-verified adapter; the linker
+/// never enumerates or deploys extra files from this cache directory.
+fn npm_bundles(loader: &Path, adapters: &[PathBuf]) -> Result<Vec<String>, String> {
+    use crate::foreign::read_bounded;
+    use carrot_lsp::json::Json;
+    use std::{collections::BTreeMap, fs};
+
+    const PREFIX: &str = "// carrot-npm-bundle ";
+    const MAX_FILE: usize = 2 * 1024 * 1024;
+    const MAX_BYTES: usize = 32 * 1024 * 1024;
+    static STAGE: AtomicU64 = AtomicU64::new(0);
+    let mut bundles = Vec::new();
+    let mut total_bytes = 0usize;
+    let parent = loader.parent().unwrap_or_else(|| Path::new("."));
+    for adapter in adapters {
+        let fail = |msg: &str| format!("invalid npm browser bundle {}: {msg}", adapter.display());
+        let Some(root) = adapter.parent().filter(|_| adapter.file_name().is_some_and(|s| s == "adapter.mjs")) else {
+            return Err(fail("expected checked adapter.mjs"));
+        };
+        let code = read_bounded(adapter, MAX_FILE)?;
+        let head = code.split(|b| *b == b'\n').next().unwrap_or(&[]);
+        let entries = std::str::from_utf8(head)
+            .ok()
+            .and_then(|s| s.strip_prefix(PREFIX))
+            .ok_or_else(|| fail("missing inventory"))?;
+        let Ok(Json::Arr(entries)) = Json::parse(entries) else { return Err(fail("invalid inventory")) };
+        if entries.len() > 1024 {
+            return Err(fail("too many runtime files"));
+        }
+        let key = carrot_sha256::hex(&code);
+        let mut files = BTreeMap::new();
+        total_bytes += code.len();
+        files.insert("adapter.mjs".to_owned(), code);
+        for entry in entries {
+            let Json::Arr(pair) = entry else {
+                return Err(fail("invalid inventory row"));
+            };
+            let [Json::Str(name), Json::Str(hash)] = pair.as_slice() else {
+                return Err(fail("invalid inventory row"));
+            };
+            if name.is_empty() || name.len() > 1024 || files.contains_key(name) {
+                return Err(fail("duplicate or invalid runtime path"));
+            }
+            let mut source = root.to_path_buf();
+            for piece in name.split('/') {
+                if piece.is_empty()
+                    || matches!(piece, "." | "..")
+                    || piece.contains(['\\', ':'])
+                    || piece.chars().any(char::is_control)
+                {
+                    return Err(fail("invalid runtime path"));
+                }
+                if !fs::symlink_metadata(&source).is_ok_and(|m| m.is_dir()) {
+                    return Err(fail("runtime path is not a plain directory"));
+                }
+                source.push(piece);
+            }
+            let bytes = read_bounded(&source, MAX_FILE)?;
+            total_bytes += bytes.len();
+            if total_bytes > MAX_BYTES || carrot_sha256::hex(&bytes) != *hash {
+                return Err(fail("runtime digest or size limit mismatch"));
+            }
+            files.insert(name.clone(), bytes);
+        }
+        let name = format!("carrot-npm-{key}");
+        let output = parent.join(&name);
+        if fs::symlink_metadata(&output).is_err_and(|e| e.kind() == ErrorKind::NotFound) {
+            let stage =
+                parent.join(format!(".carrot-npm-{}-{}", std::process::id(), STAGE.fetch_add(1, Ordering::Relaxed)));
+            fs::create_dir(&stage).map_err(|e| fail(&e.to_string()))?;
+            let write = (|| -> std::io::Result<()> {
+                for (file, bytes) in &files {
+                    let to = stage.join(file);
+                    if let Some(dir) = to.parent() {
+                        fs::create_dir_all(dir)?;
+                    }
+                    fs::OpenOptions::new().create_new(true).write(true).open(to)?.write_all(bytes)?;
+                }
+                fs::rename(&stage, &output)
+            })();
+            if write.is_err() {
+                let _ = fs::remove_dir_all(&stage);
+            }
+            if let Err(e) = write {
+                // A concurrent link may have published the same directory.
+                if !fs::symlink_metadata(&output).is_ok_and(|m| m.is_dir()) {
+                    return Err(fail(&e.to_string()));
+                }
+            }
+        }
+        for (file, bytes) in files {
+            let mut path = output.clone();
+            for piece in file.split('/') {
+                if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                    return Err(fail("output path contains a symlink or non-directory"));
+                }
+                path.push(piece);
+            }
+            if read_bounded(&path, MAX_FILE)? != bytes {
+                return Err(fail("refusing to overwrite an existing runtime file"));
+            }
+        }
+        bundles.push(name);
+    }
+    Ok(bundles)
+}
+
+fn write_loader(loader: &Path, module: &Path, webgpu: bool, npm: &[String]) -> Result<(), String> {
     static NONCE: AtomicU64 = AtomicU64::new(0);
     let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
     let mut name = loader.as_os_str().to_os_string();
@@ -146,6 +253,13 @@ fn write_loader(loader: &Path, module: &Path, webgpu: bool) -> Result<(), String
         if webgpu {
             write_webgpu(&mut file)?;
         }
+        if !npm.is_empty() {
+            for (i, name) in npm.iter().enumerate() {
+                writeln!(file, "import {{functions as carrotNpm{i}}} from './{name}/adapter.mjs';")?;
+            }
+            let functions = (0..npm.len()).map(|i| format!("carrotNpm{i}")).collect::<Vec<_>>().join(", ");
+            writeln!(file, "const CARROT_NPM_FUNCTIONS = [{functions}];")?;
+        }
         file.write_all(include_bytes!("templates/wasm_browser.mjs"))?;
         drop(file);
         std::fs::rename(&staged, loader)
@@ -160,6 +274,7 @@ fn write_loader(loader: &Path, module: &Path, webgpu: bool) -> Result<(), String
 pub(crate) fn link(objects: &[PathBuf], output: &Path, opts: &LinkOptions) -> Result<(), String> {
     let loader = sidecar(output);
     check_loader_output(&loader)?;
+    let npm = npm_bundles(&loader, &opts.foreign_browser)?;
     let linker = tool("CARROT_WASM_LD", &["wasm-ld", "wasm-ld-23"])?;
     // Do not silence unresolved symbols. LLVM's explicit wasm import annotations admit only the intended hosts.
     let out = Command::new(&linker)
@@ -174,7 +289,7 @@ pub(crate) fn link(objects: &[PathBuf], output: &Path, opts: &LinkOptions) -> Re
             String::from_utf8_lossy(&out.stderr),
         ));
     }
-    write_loader(&loader, output, opts.browser_webgpu)
+    write_loader(&loader, output, opts.browser_webgpu, &npm)
 }
 
 #[cfg(test)]
@@ -213,11 +328,11 @@ mod tests {
         let dir = crate::TempDir::new().unwrap();
         let loader = dir.path.join("app.mjs");
         let wasm = dir.path.join("app.wasm");
-        write_loader(&loader, &wasm, false).unwrap();
+        write_loader(&loader, &wasm, false, &[]).unwrap();
         let portable = std::fs::read_to_string(&loader).unwrap();
         assert!(portable.starts_with(std::str::from_utf8(GENERATED).unwrap()));
         assert!(!portable.contains("const CARROT_WEBGPU_FACTORY ="));
-        write_loader(&loader, &wasm, true).unwrap();
+        write_loader(&loader, &wasm, true, &[]).unwrap();
         let gpu = std::fs::read_to_string(&loader).unwrap();
         assert!(gpu.contains("const CARROT_WEBGPU_FACTORY ="));
         assert!(gpu.contains("function createWebGpuHost("));

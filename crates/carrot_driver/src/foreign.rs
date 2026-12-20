@@ -801,3 +801,181 @@ pub(super) fn run_fetch(argv: &[String]) -> std::process::ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use carrot_query::package::{foreign_cache, parse_manifest};
+
+    const LINUX: &str = "x86_64-unknown-linux-gnu";
+    const BROWSER: &str = "wasm32-unknown-unknown";
+    const MODE: Mode = Mode { offline: false, locked: false, build: false, release: false };
+
+    fn project(deps: &str) -> (crate::TempDir, carrot_query::package::Manifest) {
+        let project = crate::TempDir::new().unwrap();
+        fs::write(project.path.join("carrot.toml"), format!("[package]\nname = \"app\"\n{deps}")).unwrap();
+        let manifest = parse_manifest(&project.path.join("carrot.toml")).unwrap();
+        (project, manifest)
+    }
+
+    fn asset(package: &str, dependencies: &[&str]) -> Artifact {
+        Artifact {
+            package: package.into(),
+            version: "1.2.3".into(),
+            source: format!("https://example.invalid/{package}.tgz"),
+            sha256: digest(package.as_bytes()),
+            dependencies: dependencies.iter().map(|name| (*name).into()).collect(),
+        }
+    }
+
+    fn mock(dep: &Dependency, context: &Context<'_>) -> Result<Prepared, String> {
+        assert!(!context.build);
+        Ok(Prepared {
+            source: format!("pub fn {}_version() -> i32 {{ return 1 }}\n", dep.alias),
+            artifacts: vec![asset("lib", &["child", "child"]), asset("child", &[])],
+            ..Prepared::default()
+        })
+    }
+
+    #[test]
+    fn frozen_lock_distinguishes_targets_and_rejects_missing_graph_before_provider() {
+        let (p, manifest) = project("[foreign.npm]\nthing = \"^1\"");
+        let locked = Mode { locked: true, ..MODE };
+        let missing = prepare_with(&p.path, &manifest, LINUX, locked, |_, _| unreachable!());
+        assert!(missing.err().unwrap().contains("not pinned"));
+        assert!(!p.path.join(LOCK).exists());
+        prepare_with(&p.path, &manifest, LINUX, MODE, mock).unwrap();
+        let bytes = fs::read(p.path.join(LOCK)).unwrap();
+        let pinned = read_lock(&bytes).unwrap();
+        assert_eq!(lock_text(&pinned).as_bytes(), bytes);
+        let got = prepare_with(&p.path, &manifest, LINUX, Mode { offline: true, ..locked }, |dep, cx| {
+            assert!(cx.locked && cx.offline);
+            assert_eq!(cx.previous[0].package, "child");
+            assert_eq!(cx.previous[1].dependencies, ["child"]);
+            mock(dep, cx)
+        })
+        .unwrap();
+        assert_eq!(got.aliases, 1);
+        assert_eq!(fs::read(p.path.join(LOCK)).unwrap(), bytes);
+        assert!(prepare_with(&p.path, &manifest, BROWSER, locked, |_, _| unreachable!()).is_err());
+    }
+
+    #[test]
+    fn target_addition_does_not_invalidate_the_other_targets_index() {
+        let (p, manifest) = project("[foreign.npm]\nthing = \"^1\"");
+        prepare_with(&p.path, &manifest, LINUX, MODE, mock).unwrap();
+        prepare_with(&p.path, &manifest, BROWSER, MODE, mock).unwrap();
+        for target in [LINUX, BROWSER] {
+            let cache = foreign_cache::load(&p.path, &manifest, target);
+            assert!(cache.issues.is_empty(), "{}", cache.issues.first().map_or("", |e| e.message.as_str()));
+            assert_eq!(cache.bindings[0].alias, "thing");
+        }
+        let lock = read_lock(&fs::read(p.path.join(LOCK)).unwrap()).unwrap();
+        assert_eq!(lock.len(), 2);
+    }
+
+    #[test]
+    fn provider_failure_does_not_publish_partial_lock_or_index() {
+        let (p, manifest) = project("[foreign.npm]\nalpha = \"1\"\nbeta = \"1\"");
+        prepare_with(&p.path, &manifest, LINUX, MODE, mock).unwrap();
+        let path = foreign_cache::index_path(&p.path, LINUX);
+        let old_index = fs::read(&path).unwrap();
+        let old_lock = fs::read(p.path.join(LOCK)).unwrap();
+        let result = prepare_with(&p.path, &manifest, LINUX, MODE, |dep, cx| {
+            if dep.alias == "beta" {
+                return Err("unavailable artifact".into());
+            }
+            let mut good = mock(dep, cx)?;
+            good.source.push_str("// replacement");
+            Ok(good)
+        });
+        assert!(result.err().unwrap().contains("unavailable artifact"));
+        assert_eq!(fs::read(&path).unwrap(), old_index);
+        assert_eq!(fs::read(p.path.join(LOCK)).unwrap(), old_lock);
+        let loaded = foreign_cache::load(&p.path, &manifest, LINUX);
+        assert_eq!(loaded.bindings.len(), 2);
+        assert!(!loaded.bindings[0].source.contains("replacement"));
+    }
+
+    #[test]
+    fn checksum_repinning_and_undeclared_edges_fail_closed() {
+        let (p, manifest) = project("[foreign.npm]\nthing = \"~1.2.0\"");
+        let invalid = prepare_with(&p.path, &manifest, LINUX, MODE, |dep, cx| {
+            let mut result = mock(dep, cx)?;
+            result.artifacts[0].dependencies.push("missing".into());
+            Ok(result)
+        });
+        assert!(invalid.err().unwrap().contains("unpinned dependency"));
+        assert!(!p.path.join(LOCK).exists());
+        prepare_with(&p.path, &manifest, LINUX, MODE, mock).unwrap();
+        let pinned = fs::read(p.path.join(LOCK)).unwrap();
+        let changed = prepare_with(&p.path, &manifest, LINUX, MODE, |dep, cx| {
+            let mut result = mock(dep, cx)?;
+            result.artifacts[0].sha256 = digest(b"tampered tar");
+            Ok(result)
+        });
+        assert!(changed.err().unwrap().contains("does not match the pinned"));
+        assert_eq!(fs::read(p.path.join(LOCK)).unwrap(), pinned);
+    }
+
+    #[test]
+    fn manifest_options_change_pins_but_comments_do_not() {
+        let (p, manifest) = project("[foreign.npm]\nthing = { version = \"1\", export = \"other\" }");
+        let path = p.path.join("carrot.toml");
+        prepare_with(&p.path, &manifest, LINUX, MODE, mock).unwrap();
+        let lock = fs::read(p.path.join(LOCK)).unwrap();
+        let existing = fs::read_to_string(&path).unwrap();
+        fs::write(&path, format!("# unrelated comment\n{existing}")).unwrap();
+        let fresh = parse_manifest(&path).unwrap();
+        let frozen = Mode { locked: true, ..MODE };
+        prepare_with(&p.path, &fresh, LINUX, frozen, mock).unwrap();
+        assert_eq!(fs::read(p.path.join(LOCK)).unwrap(), lock);
+        fs::write(&path, existing.replace("\"other\"", "\"after\"")).unwrap();
+        let changed = parse_manifest(&path).unwrap();
+        assert!(prepare_with(&p.path, &changed, LINUX, frozen, |_, _| unreachable!()).is_err());
+        assert_eq!(fs::read(p.path.join(LOCK)).unwrap(), lock);
+    }
+
+    #[test]
+    fn foreign_cache_uses_plain_bounded_files_and_an_exclusive_guard() {
+        let (p, _) = project("");
+        let cache = cache_dir(&p.path, Path::new(CACHE)).unwrap();
+        let first = preparation_guard(&cache).unwrap();
+        assert!(preparation_guard(&cache).is_err());
+        drop(first);
+        assert!(preparation_guard(&cache).is_ok());
+
+        let foo = cache.join("bounded");
+        fs::write(&foo, b"abcd").unwrap();
+        assert!(read_bounded(&foo, 3).is_err());
+        assert_eq!(read_bounded(&foo, 4).unwrap(), b"abcd");
+        assert!(cache_dir(&p.path, Path::new("safe/../unsafe")).is_err());
+        assert!(read_bounded(&cache, 64).is_err());
+        #[cfg(unix)]
+        {
+            let link = cache.join("symlink");
+            std::os::unix::fs::symlink(&foo, &link).unwrap();
+            assert!(read_bounded(&link, 8).is_err());
+            assert!(cache_dir(&cache, Path::new("symlink/escape")).is_err());
+        }
+    }
+
+    #[test]
+    fn generated_map_locations_are_bound_to_actual_upstream_files() {
+        let (p, manifest) = project("[foreign.npm]\nthing = \"1\"");
+        prepare_with(&p.path, &manifest, LINUX, MODE, |dep, cx| {
+            let mut got = mock(dep, cx)?;
+            let path = cx.cache.join("source.d.ts");
+            fs::write(&path, "export function thing_version(): number;\n").unwrap();
+            got.origins.push(Origin { item: "thing_version".into(), path, line: 1, column: 17 });
+            Ok(got)
+        })
+        .unwrap();
+        let snapshot = foreign_cache::load(&p.path, &manifest, LINUX);
+        let origin = &snapshot.bindings[0].origins["thing_version"];
+        let (path, body, offset) = origin.location().unwrap();
+        assert_eq!(&body[offset as usize..offset as usize + 13], "thing_version");
+        fs::write(path, "export function not_a_match(): number;\n").unwrap();
+        assert!(origin.location().is_none());
+    }
+}
