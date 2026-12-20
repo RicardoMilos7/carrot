@@ -2,8 +2,10 @@
 """Build a real Radish app for wasm32-browser and verify it in a real browser."""
 
 import argparse
+import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 import tempfile
@@ -47,6 +49,28 @@ def run_profile(carrot, engine, browser, mode, root, env, require_webgpu):
     print(f"{mode} ({elapsed:.1f} s compile): {observed}", flush=True)
 
 
+def check_site(engine, browser, dist, base, root, env):
+    require((dist / "radish" / "examples" / "index.html").is_file(), f"no built Radish gallery in {dist}")
+    segments = base.strip("/").split("/")
+    require(all(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", part) for part in segments),
+            "Use the site's non-root base, e.g. --site-base /carrot/nightly/")
+    base = "/" + "/".join(segments) + "/"
+    folder = root / "website"
+    mount = folder.joinpath(*segments)
+    mount.parent.mkdir(parents=True)
+    try:
+        # Keep the test HTML outside the output tree and serve only the built site.
+        mount.symlink_to(dist, target_is_directory=True)
+    except OSError:
+        # Windows can require separate permissions to create directory symlinks.
+        shutil.copytree(dist, mount)
+    shutil.copyfile(FIXTURES / "site.mjs", folder / "site.mjs")
+    (folder / "site-config.mjs").write_text("export const base = " + json.dumps(base) + ";\n", encoding="utf-8")
+    print(in_browser(engine, browser, folder, "site.mjs",
+                     "Every live Radish website example rendered; counter interaction, restart and teardown passed",
+                     root, env), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--carrot", default=os.environ.get("CARROT", ROOT / "target/ci/carrot"))
@@ -56,22 +80,30 @@ def main():
     browser.add_argument("--firefox", help="Path to installed Firefox; Canvas 2D still tested without WebGPU")
     browser.add_argument("--manual-browser", action="store_true", help="Open the ephemeral loopback URLs in a real browser")
     parser.add_argument("--require-webgpu", action="store_true", help="Fail if any profile does not use real WebGPU (CI)")
+    parser.add_argument("--site-dir", type=Path, help="Also test all live embeds in an already-built Astro dist directory")
+    parser.add_argument("--site-base", default="/carrot/", help="The non-root CARROT_SITE_BASE used to build that dist")
+    parser.add_argument("--site-only", action="store_true", help="Test the built website only; requires --site-dir")
     args = parser.parse_args()
+    if args.site_only and not args.site_dir:
+        parser.error("--site-only requires --site-dir")
     if args.manual_browser:
         engine, browser = "manual", None
     elif args.firefox:
         engine, browser = "firefox", executable(args.firefox)
     else:
         engine, browser = "chromium", executable(args.chromium or os.environ.get("CHROMIUM", "chromium"))
-    carrot = executable(args.carrot)
+    carrot = None if args.site_only else executable(args.carrot)
     env = dict(os.environ, CARROT_JOBS=os.environ.get("CARROT_JOBS", "2"),
                CARROT_PACKAGES=os.environ.get("CARROT_PACKAGES", os.fspath(ROOT / "packages")), NO_COLOR="1")
     with tempfile.TemporaryDirectory(prefix="carrot-radish-browser-") as directory:
         root = Path(directory).resolve()
         env["CARROT_TARGET_DIR"] = os.fspath(root / "target")
         env["CARROT_HOME"] = os.fspath(root / "carrot-home")
-        for mode in args.profile or ("debug", "release"):
-            run_profile(carrot, engine, browser, mode, root, env, args.require_webgpu)
+        if carrot is not None:
+            for mode in args.profile or ("debug", "release"):
+                run_profile(carrot, engine, browser, mode, root, env, args.require_webgpu)
+        if args.site_dir:
+            check_site(engine, browser, args.site_dir.resolve(strict=True), args.site_base, root, env)
     return 0
 
 

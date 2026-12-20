@@ -1,5 +1,21 @@
 //! Browser integration fixture driven by a real web page, not a mocked renderer.
-use radish.{App, Effect, Element, button, checkbox, column, mount_browser, row, scroll, text, text_input}
+use radish.{
+    App,
+    Effect,
+    Element,
+    browser_event,
+    browser_frame,
+    browser_resize,
+    browser_stop,
+    button,
+    checkbox,
+    column,
+    mount_browser,
+    row,
+    scroll,
+    text,
+    text_input,
+}
 
 enum Message : Clone {
     Increment,
