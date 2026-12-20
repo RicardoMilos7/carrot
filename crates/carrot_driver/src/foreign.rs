@@ -485,10 +485,12 @@ fn stage_project(
     edit: Option<Edit<'_>>,
     mut provider: impl FnMut(&Dependency, &Context<'_>) -> Result<Prepared, String>,
 ) -> Result<Option<ProjectPlan>, String> {
-    if let Some(dep) = manifest.foreign.iter().find(|dep| !dep.kind.supports_target(target)) {
+    if let Some(dep) =
+        manifest.foreign.iter().find(|dep| dep.matches_target(target) && !dep.kind.supports_target(target))
+    {
         return Err(unsupported(&project.join("carrot.toml"), dep, target));
     }
-    let declarations: Vec<&Dependency> = manifest.foreign.iter().collect();
+    let declarations: Vec<&Dependency> = manifest.foreign.iter().filter(|dep| dep.matches_target(target)).collect();
     if declarations.is_empty()
         && edit.is_none()
         && matches!(
@@ -783,15 +785,16 @@ pub(super) fn prepare_workspace(
             let path = dir.join("carrot.toml");
             let manifest = carrot_query::package::parse_manifest(&path)
                 .map_err(|why| crate::build::Failure::new(Code::BUILD_CONFIG, why))?;
-            if let Some(dep) = manifest.foreign.iter().find(|dep| !dep.kind.supports_target(target)) {
+            if let Some(dep) =
+                manifest.foreign.iter().find(|dep| dep.matches_target(target) && !dep.kind.supports_target(target))
+            {
                 return Err(crate::build::Failure::new(Code::FOREIGN_DEPENDENCY, unsupported(&path, dep, target))
                     .with_manifest(path, dep.line, "target does not support this foreign dependency"));
             }
             if may_build
                 && i != workspace.entry_package
                 && !entry.build_allow.contains(&pkg.name)
-                && let Some(dep) =
-                    manifest.foreign.iter().find(|dep| dep.kind == Kind::Crates && dep.kind.supports_target(target))
+                && let Some(dep) = manifest.foreign.iter().find(|dep| dep.kind == Kind::Crates && dep.active_on(target))
             {
                 return Err(crate::build::Failure::new(
                     Code::BUILD_CONFIG,
@@ -858,7 +861,7 @@ pub(super) fn browser_modules(workspace: &carrot_query::package::Workspace) -> R
     for (project, aliases) in &workspace.foreign.aliases {
         let target_cache = project.join(CACHE).join(target);
         let manifest = carrot_query::package::parse_manifest(&project.join("carrot.toml"))?;
-        if !manifest.foreign.iter().any(|dep| dep.kind.supports_target(target)) {
+        if !manifest.foreign.iter().any(|dep| dep.active_on(target)) {
             continue;
         }
         let bytes = read_bounded(&target_cache.join("index.json"), MANIFEST_LIMIT)?;

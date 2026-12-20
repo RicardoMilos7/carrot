@@ -112,7 +112,7 @@ pub fn load(dir: &Path, manifest: &Manifest, target: &str) -> Snapshot {
         return snapshot;
     }
     let manifest_path = dir.join("carrot.toml");
-    for dependency in manifest.foreign.iter().filter(|d| !d.kind.supports_target(target)) {
+    for dependency in manifest.foreign.iter().filter(|d| d.matches_target(target) && !d.kind.supports_target(target)) {
         snapshot.issues.push(Issue {
             manifest: manifest_path.clone(),
             line: dependency.line,
@@ -125,12 +125,8 @@ pub fn load(dir: &Path, manifest: &Manifest, target: &str) -> Snapshot {
             ),
         });
     }
-    let requested: BTreeMap<&str, usize> = manifest
-        .foreign
-        .iter()
-        .filter(|d| d.kind.supports_target(target))
-        .map(|d| (d.alias.as_str(), d.line))
-        .collect();
+    let requested: BTreeMap<&str, usize> =
+        manifest.foreign.iter().filter(|d| d.active_on(target)).map(|d| (d.alias.as_str(), d.line)).collect();
     if requested.is_empty() {
         return snapshot;
     }

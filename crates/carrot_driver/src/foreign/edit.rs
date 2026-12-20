@@ -2,7 +2,11 @@
 
 use std::{path::PathBuf, process::ExitCode};
 
-use carrot_query::package::{foreign::source_range, parse_manifest_text, strip_comment};
+use carrot_query::package::{
+    foreign::{section_name, source_range},
+    parse_manifest_text, strip_comment,
+};
+use carrot_query::platform::Platform;
 use carrot_tir::target::Target;
 
 use super::*;
@@ -18,6 +22,7 @@ struct Args {
     package: Option<String>,
     version: Option<String>,
     manifest: Option<PathBuf>,
+    platform: Option<Platform>,
     target: Option<Target>,
     options: Vec<(String, String)>,
     features: Vec<String>,
@@ -43,7 +48,26 @@ fn parse(argv: &[String], add: bool) -> Result<Option<Args>, String> {
             "--package" if add && args.package.is_none() => args.package = Some(value()?.into()),
             "--version" if add && args.version.is_none() => args.version = Some(value()?.into()),
             "--manifest-path" if args.manifest.is_none() => args.manifest = Some(PathBuf::from(value()?)),
-            "--target" if args.target.is_none() => args.target = Some(Target::parse(value()?)?),
+            "--target" => {
+                let raw = value()?;
+                if let Ok(platform) = Platform::parse(raw) {
+                    if args.platform.is_some() {
+                        return Err("give at most one platform `--target`".into());
+                    }
+                    args.platform = Some(platform);
+                } else if let Ok(target) = Target::parse(raw) {
+                    if args.target.is_some() {
+                        return Err("give at most one target triple `--target`".into());
+                    }
+                    args.target = Some(target);
+                } else {
+                    return Err(format!(
+                        "unknown target `{raw}`: use a platform key (`windows`, `linux`, `macos`, `wasi`, `browser`, or `unix`) \
+                         to select a `[target.<platform>.foreign.<registry>]` table, or a supported target triple to \
+                         prepare bindings for that target"
+                    ));
+                }
+            }
             "--offline" if inline.is_none() => args.offline = true,
             "--features" if add => args.features.extend(carrot_query::features::split_request(value()?)),
             "--no-default-features" if add && inline.is_none() => args.default_features = Some(false),
@@ -107,10 +131,14 @@ fn edited_text(before: &str, path: &Path, args: &Args, add: bool) -> Result<(Str
     let manifest = parse_manifest_text(before, path)?;
     let kind = args.kind.expect("checked registry");
     let alias = args.alias.as_deref().expect("checked alias");
-    let section = format!("foreign.{}", kind.name());
+    let section = section_name(args.platform, kind);
     if let Some(previous) = manifest.foreign.iter().find(|d| d.alias == alias) {
-        if previous.kind != kind {
-            return Err(format!("`{alias}` is declared in [foreign.{}], not [{section}]", previous.kind.name()));
+        if previous.kind != kind
+            || (add && previous.target != args.platform)
+            || (!add && args.platform.is_some() && previous.target != args.platform)
+        {
+            let previous_section = section_name(previous.target, previous.kind);
+            return Err(format!("`{alias}` is declared in [{previous_section}], not [{section}]"));
         }
         let span = source_range(before, previous.line).ok_or("cannot locate the declaration to edit")?;
         let original = &before[span.clone()];
@@ -224,5 +252,101 @@ mod tests {
         }
         let args = parse(&cmd("python=\"3.12.16\""), true).unwrap().unwrap();
         assert_eq!(entry(&args), "{ version = \"1\", python = \"3.12.16\" }");
+    }
+
+    #[test]
+    fn target_platform_and_triple_parse_and_edit_foreign_tables() {
+        let to_args = |items: &[&str]| items.iter().map(|s| (*s).into()).collect::<Vec<String>>();
+        let both = parse(
+            &to_args(&[
+                "escape",
+                "--foreign",
+                "npm",
+                "--version",
+                "5.0.0",
+                "--target",
+                "browser",
+                "--target",
+                "wasm32-browser",
+            ]),
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(both.platform, Some(Platform::Browser));
+        assert_eq!(both.target, Some(Target::parse("wasm32-browser").unwrap()));
+
+        let bad = parse(&to_args(&["kit", "--foreign", "npm", "--version", "1", "--target", "bogus"]), true);
+        assert!(bad.err().unwrap().contains("unknown target `bogus`"));
+        let dup_platform = parse(
+            &to_args(&["kit", "--foreign", "npm", "--version", "1", "--target", "linux", "--target", "macos"]),
+            true,
+        );
+        assert!(dup_platform.err().unwrap().contains("at most one platform `--target`"));
+        let dup_triple = parse(
+            &to_args(&[
+                "kit",
+                "--foreign",
+                "npm",
+                "--version",
+                "1",
+                "--target",
+                "x86_64-unknown-linux-gnu",
+                "--target",
+                "wasm32-browser",
+            ]),
+            true,
+        );
+        assert!(dup_triple.err().unwrap().contains("at most one target triple `--target`"));
+
+        let before = "[package]\nname = \"app\"\n\n# keep comment\n[dependencies]\nlib = \"../lib\"\n";
+        let add_unix = Args {
+            kind: Some(Kind::Npm),
+            alias: Some("express".into()),
+            version: Some("5.0.0".into()),
+            platform: Some(Platform::Unix),
+            ..Args::default()
+        };
+        let (added, replaced) = edited_text(before, Path::new("carrot.toml"), &add_unix, true).unwrap();
+        assert!(!replaced);
+        assert!(added.contains("# keep comment\n[dependencies]\nlib = \"../lib\"\n"), "{added}");
+        assert!(added.contains("[target.unix.foreign.npm]\nexpress = \"5.0.0\"\n"), "{added}");
+
+        // Cross-table collision is rejected.
+        let wrong_target = Args { platform: Some(Platform::Windows), ..add_unix.clone_for_test() };
+        let err = edited_text(&added, Path::new("carrot.toml"), &wrong_target, true).unwrap_err();
+        assert!(err.contains("[target.unix.foreign.npm]") && err.contains("[target.windows.foreign.npm]"), "{err}");
+
+        // Same-table update replaces in place.
+        let updated_args = Args { version: Some("5.1.0".into()), ..add_unix.clone_for_test() };
+        let (updated, replaced) = edited_text(&added, Path::new("carrot.toml"), &updated_args, true).unwrap();
+        assert!(replaced);
+        assert!(updated.contains("[target.unix.foreign.npm]\nexpress = \"5.1.0\"\n"), "{updated}");
+
+        // Removing without specifying `--target` finds the target table entry; wrong `--target` refuses.
+        let wrong_remove = Args { platform: Some(Platform::Windows), ..add_unix.clone_for_test() };
+        assert!(edited_text(&updated, Path::new("carrot.toml"), &wrong_remove, false).is_err());
+        let plain_remove = Args { platform: None, ..add_unix };
+        let (removed, _) = edited_text(&updated, Path::new("carrot.toml"), &plain_remove, false).unwrap();
+        assert!(!removed.contains("express ="), "{removed}");
+        assert!(removed.contains("# keep comment\n[dependencies]\nlib = \"../lib\"\n"), "{removed}");
+    }
+
+    impl Args {
+        fn clone_for_test(&self) -> Self {
+            Self {
+                kind: self.kind,
+                alias: self.alias.clone(),
+                package: self.package.clone(),
+                version: self.version.clone(),
+                manifest: self.manifest.clone(),
+                platform: self.platform,
+                target: self.target,
+                options: self.options.clone(),
+                features: self.features.clone(),
+                default_features: self.default_features,
+                offline: self.offline,
+            }
+        }
     }
 }

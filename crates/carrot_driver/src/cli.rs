@@ -1264,9 +1264,9 @@ fn add() -> Command {
     Command::new("add")
         .about("Add a Carrot or foreign registry dependency to carrot.toml")
         .override_usage(
-            "carrot add [<name>] --path <dir> [--manifest-path <path>]\n       \
-             carrot add [<name>] --git <url> [--subdir <dir>] [--branch <branch> | --tag <tag> | --rev <commit>] [--manifest-path <path>]\n       \
-             carrot add <alias> --foreign <registry> --version <req> [--package <coordinate>] [--foreign-option <key=value>] [--target <triple>]",
+            "carrot add [<name>] --path <dir> [--dev] [--optional] [--target <platform>] [--version <req>] [--features <list>] [--no-default-features] [--manifest-path <path>]\n       \
+             carrot add [<name>] --git <url> [--subdir <dir>] [--branch <branch> | --tag <tag> | --rev <commit>] [--dev] [--optional] [--target <platform>] [--version <req>] [--features <list>] [--no-default-features] [--manifest-path <path>]\n       \
+             carrot add <alias> --foreign <registry> --version <req> [--package <coordinate>] [--foreign-option <key=value>] [--target <platform|triple>] [--offline] [--manifest-path <path>]",
         )
         .arg(
             Arg::new("name")
@@ -1279,7 +1279,11 @@ fn add() -> Command {
             option("package", "coordinate", "With --foreign: original package name or Maven coordinate (default: the alias)"),
             option("foreign-option", "key=value", "With --foreign: a registry option as a TOML key-value pair; may repeat")
                 .action(ArgAction::Append),
-            option("target", "triple", "With --foreign: prepare foreign bindings for this build target"),
+            option(
+                "target",
+                "platform|triple",
+                "Declare in [target.<platform>.dependencies] (or .dev-dependencies with --dev, or [target.<platform>.foreign.<registry>] with --foreign): windows, linux, macos, wasi, browser, or unix; with --foreign, a build target triple prepares bindings for that target",
+            ),
             flag("offline", "With --foreign: prepare without downloading registry artifacts"),
             option("git", "url", "A git repository containing a package (at its root unless --subdir is set)"),
             option("subdir", "dir", "With --git: a repository-relative subdirectory containing carrot.toml"),
@@ -1319,7 +1323,11 @@ fn remove() -> Command {
         .args([
             option("manifest-path", "path", "The carrot.toml to edit, or its directory (default: nearest package)"),
             option("foreign", "registry", "Select the foreign dependency table: npm, pypi, crates, or maven"),
-            option("target", "triple", "With --foreign: prepare remaining bindings for this target"),
+            option(
+                "target",
+                "platform|triple",
+                "With --foreign: match a [target.<platform>.foreign.<registry>] table or prepare remaining bindings for a build target triple",
+            ),
             flag("offline", "With --foreign: use the existing registry cache"),
         ])
         .after_help(
