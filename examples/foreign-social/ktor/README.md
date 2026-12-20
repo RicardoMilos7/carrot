@@ -28,8 +28,10 @@ The example uses reviewed digests from
 (Kotlin standard library, serialization, and annotations), and the checksum of
 the annotations 13.0 JAR distributed with Kotlin. The Typesafe Config JAR
 uses the [IntelliJ Bazel dependency pin](https://android.googlesource.com/platform/tools/idea/%2B/7af791590659831aec3ced10c6a7369317f391dd/lib/MODULE.bazel#7734);
-its POM SHA-256 was checked against identical Maven Central and Google Mirror
-bytes. Carrot checks these before use rather than weakening verification.
+its POM, Kotlin reflection's POM, and Jansi and its parent POM were checked
+against identical bytes on Maven Central and Google Mirror. Kotlin reflection's
+JAR also matches the Kotlin compiler distribution's bundled JAR. Carrot
+checks these before use rather than weakening verification.
 
 The smoke verifies `GET /health`, empty/feed list, with valid Unicode
 `POST /posts` returning 201, rejection of an empty author and overlong UTF-8

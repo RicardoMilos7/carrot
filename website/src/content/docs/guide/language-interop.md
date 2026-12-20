@@ -171,6 +171,13 @@ executor. This makes the boundary explicit instead of guessing bindings for
 async/generic Rust types. Only build trusted crates: Cargo compilation can
 run upstream build scripts and procedural macros.
 
+[The Ktor CIO example](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-social/ktor)
+uses locked Maven artifacts to compile a Kotlin host on JDK 21. The host
+handles suspend-based HTTP routing and calls the generated Carrot policy.
+Direct JVM imports support selected static methods and Kotlin singleton
+methods; live JVM objects and arbitrary suspend calls are not generated
+bindings.
+
 On one Linux x86-64 test machine:
 
 | Host | First Carrot runner build | Same-directory Carrot runner rebuild | Host build |
@@ -180,6 +187,7 @@ On one Linux x86-64 test machine:
 | Express 5.1.0 (Node 24.24 / Bun 1.3.8) | 4.21 s | not measured | none for the JavaScript host |
 | FastAPI 0.115.12 / Uvicorn 0.34.3 (CPython 3.12.16) | 7.73 s | not measured | none for the Python host |
 | Axum 0.8.6 (Rust 1.100.0) | 27.89 s with verified archives cached | 2.24 s | included: rustdoc, shim compilation, and native link |
+| Ktor CIO 3.3.3 (Kotlin 2.2.21, JDK 21) | 4.69 s | not measured | 5.90 s with verified JARs already staged |
 
 These are observed debug wall times, not throughput comparisons. The Swift
 first successful host build reused compiled framework dependencies, so it
@@ -190,7 +198,8 @@ the first online run, and 0.58 s for offline replay. These are separate
 from Carrot compilation. In a separate run, the FastAPI graph took 138.50 s
 to resolve and stage with intermittent network access and one wheel already
 cached; Uvicorn took 39.20 s from a fresh alias. The scripts report each
-phase independently. Axum’s cached dependency-resolution step took 0.03 s.
+phase independently. Axum’s cached dependency-resolution step took 0.03 s. The Ktor
+run used a verified, staged classpath, so the timings exclude Maven resolution.
 
 ## Know which side owns the boundary
 

@@ -50,18 +50,23 @@ jobs:
           set -euo pipefail
           sdk=wasi-sdk-35.0-x86_64-linux
           kotlin=kotlin-compiler-2.2.21.zip
+          chrome_version=159.0.8154.112
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 5 "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-35/$sdk.tar.gz" -o "$sdk.tar.gz"
           curl -fsSL --retry 5 "https://github.com/JetBrains/kotlin/releases/download/v2.2.21/$kotlin" -o "$kotlin"
+          curl -fsSL --retry 5 "https://storage.googleapis.com/chrome-for-testing-public/$chrome_version/linux64/chrome-headless-shell-linux64.zip" -o chrome.zip
           printf '%s  %s\n' \
             92848e3c1e3ba924d88489232ab916af7e7ff143ae9dd5f0e437ee0ba4e88d72 "$sdk.tar.gz" \
             a623871f1cd9c938946948b70ef9170879f0758043885bbd30c32f024e511714 "$kotlin" \
+            698e182d4e1144476a76e1453057a7cd8b4a5532270ff8813942df620b02a802 chrome.zip \
             | sha256sum --check
           tar -xzf "$sdk.tar.gz"
           unzip -q "$kotlin"
+          unzip -q chrome.zip
           {
             echo "CARROT_WASM_LD=$RUNNER_TEMP/$sdk/bin/wasm-ld"
             echo "CARROT_KOTLINC=$RUNNER_TEMP/kotlinc/bin/kotlinc"
+            echo "CARROT_FOREIGN_TEST_CHROMIUM=$RUNNER_TEMP/chrome-headless-shell-linux64/chrome-headless-shell"
           } >> "$GITHUB_ENV"
       - name: Build and verify editor support
         run: |

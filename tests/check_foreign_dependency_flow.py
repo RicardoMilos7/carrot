@@ -130,7 +130,7 @@ def verify(carrot, root):
     env = {**os.environ, "CARROT_PACKAGES": os.fspath(ROOT / "packages"), "CARROT_JOBS": "1",
            "CARROT_FOREIGN_TEST_MARKER": os.fspath(marker)}
     decl = f'\n[foreign.npm]\nhello = {{ package = "carrot-probe", version = "^1.2", registry = "{mirror.as_uri()}/" }}\n'
-    native = project(root / "native", 'use hello.greeting\nfn main() { println("{}", greeting("café").unwrap()) }\n', decl)
+    native = project(root / "native", 'use hello.greeting\nfn main() { println("{}", greeting("café".to_string()).unwrap()) }\n', decl)
     manifest = (native / "carrot.toml").read_bytes()
     lock = native / "carrot.foreign.lock"
 
