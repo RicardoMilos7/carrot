@@ -1,0 +1,834 @@
+// Parsing, formatting, and applying unified diff patches with fuzz and offset (issue #585; spec/diff.md, DF6).
+
+use text.split_lines_keep_ends
+
+use errors.DiffError
+
+/// The kind of a single line inside a unified diff hunk.
+///
+/// ```carrot
+/// use diff.PatchLineKind
+///
+/// fn main() {
+///     assert_eq(PatchLineKind.Context, PatchLineKind.Context)
+///     assert_ne(PatchLineKind.Delete, PatchLineKind.Insert)
+/// }
+/// ```
+enum PatchLineKind : Copy, Clone, Eq, Debug {
+    /// An unchanged context line prefixed by `' '`.
+    Context,
+    /// A line removed from the old text prefixed by `'-'`.
+    Delete,
+    /// A line added to the new text prefixed by `'+'`.
+    Insert,
+}
+
+/// One line inside a parsed unified diff hunk.
+///
+/// ```carrot
+/// use diff.{PatchLine, PatchLineKind}
+///
+/// fn main() {
+///     let line = PatchLine { kind: PatchLineKind.Insert, text: "hello".to_string(), no_newline: false }
+///     assert_eq(line.kind, PatchLineKind.Insert)
+///     assert_eq(line.text.as_str(), "hello")
+/// }
+/// ```
+struct PatchLine : Clone, Eq, Debug {
+    /// Whether this line is context, delete, or insert.
+    kind: PatchLineKind,
+    /// Line contents without the leading prefix character or trailing `\n`.
+    text: String,
+    /// True if followed by `\ No newline at end of file` in the patch.
+    no_newline: bool,
+}
+
+/// One `@@ -old_start,old_count +new_start,new_count @@` hunk of a unified patch.
+///
+/// ```carrot
+/// use diff.parse_patch
+///
+/// fn main() {
+///     let text = "--- a\n+++ b\n@@ -1,2 +1,2 @@\n keep\n-old\n+new\n"
+///     let patch = parse_patch(text).unwrap()
+///     assert_eq(patch.hunks.len(), 1)
+///     assert_eq(patch.hunks[0].old_start, 1)
+///     assert_eq(patch.hunks[0].lines.len(), 3)
+/// }
+/// ```
+struct Hunk : Clone, Eq, Debug {
+    /// 1-based starting line in the old file (0 when `old_count == 0`).
+    old_start: usize,
+    /// Number of old lines covered by this hunk.
+    old_count: usize,
+    /// 1-based starting line in the new file (0 when `new_count == 0`).
+    new_start: usize,
+    /// Number of new lines covered by this hunk.
+    new_count: usize,
+    /// Optional trailing section heading after the closing `@@`.
+    section: String,
+    /// The context, delete, and insert lines of this hunk.
+    lines: List<PatchLine>,
+}
+
+/// A parsed unified diff for a single file.
+///
+/// ```carrot
+/// use diff.{format_patch, parse_patch}
+///
+/// fn main() {
+///     let raw = "--- a/f.txt\n+++ b/f.txt\n@@ -1,1 +1,1 @@\n-old\n+new\n"
+///     let patch = parse_patch(raw).unwrap()
+///     assert_eq(format_patch(&patch).as_str(), raw)
+/// }
+/// ```
+struct Patch : Clone, Eq, Debug {
+    /// Path label from the `---` header (without any trailing timestamp).
+    from_file: String,
+    /// Path label from the `+++` header (without any trailing timestamp).
+    to_file: String,
+    /// Ordered list of hunks in this patch.
+    hunks: List<Hunk>,
+}
+
+/// Options controlling patch application.
+///
+/// ```carrot
+/// use diff.ApplyOptions
+///
+/// fn main() {
+///     let opts = ApplyOptions.default().with_max_fuzz(1).with_max_offset(Option.Some(10))
+///     assert_eq(opts.max_fuzz, 1)
+///     assert_eq(opts.max_offset, Option.Some(10))
+/// }
+/// ```
+struct ApplyOptions : Copy, Clone, Eq, Debug {
+    /// Maximum number of leading and trailing context lines that may be trimmed when matching a hunk.
+    max_fuzz: usize,
+    /// Maximum absolute line offset allowed from a hunk's expected line, or `Option.None` for unlimited.
+    max_offset: Option<usize>,
+    /// When true, applies the patch in reverse (swapping deletes and inserts).
+    reverse: bool,
+}
+
+ApplyOptions {
+    /// Returns default options: `max_fuzz = 2`, unlimited offset, forward application.
+    ///
+    /// ```carrot
+    /// use diff.ApplyOptions
+    ///
+    /// fn main() {
+    ///     let opts = ApplyOptions.default()
+    ///     assert_eq(opts.max_fuzz, 2)
+    ///     assert_eq(opts.max_offset, Option.None)
+    ///     assert(!opts.reverse)
+    /// }
+    /// ```
+    fn default(): ApplyOptions {
+        ApplyOptions { max_fuzz: 2, max_offset: Option.None, reverse: false }
+    }
+
+    /// Returns a copy with `max_fuzz` set.
+    ///
+    /// ```carrot
+    /// use diff.ApplyOptions
+    ///
+    /// fn main() {
+    ///     let opts = ApplyOptions.default().with_max_fuzz(0)
+    ///     assert_eq(opts.max_fuzz, 0)
+    /// }
+    /// ```
+    fn with_max_fuzz(self, max_fuzz: usize): ApplyOptions {
+        ApplyOptions { max_fuzz, ..self }
+    }
+
+    /// Returns a copy with `max_offset` set.
+    ///
+    /// ```carrot
+    /// use diff.ApplyOptions
+    ///
+    /// fn main() {
+    ///     let opts = ApplyOptions.default().with_max_offset(Option.Some(5))
+    ///     assert_eq(opts.max_offset, Option.Some(5))
+    /// }
+    /// ```
+    fn with_max_offset(self, max_offset: Option<usize>): ApplyOptions {
+        ApplyOptions { max_offset, ..self }
+    }
+
+    /// Returns a copy with `reverse` set.
+    ///
+    /// ```carrot
+    /// use diff.ApplyOptions
+    ///
+    /// fn main() {
+    ///     let opts = ApplyOptions.default().with_reverse(true)
+    ///     assert(opts.reverse)
+    /// }
+    /// ```
+    fn with_reverse(self, reverse: bool): ApplyOptions {
+        ApplyOptions { reverse, ..self }
+    }
+}
+
+/// Describes where and how a single hunk was applied.
+///
+/// ```carrot
+/// use diff.{ApplyOptions, apply_patch_with, parse_patch}
+///
+/// fn main() {
+///     let p = parse_patch("--- a\n+++ b\n@@ -1,1 +1,1 @@\n-b\n+B\n").unwrap()
+///     let res = apply_patch_with("a\nb\nc\n", &p, &ApplyOptions.default()).unwrap()
+///     assert_eq(res.hunks[0].line, 2)
+///     assert_eq(res.hunks[0].offset, 1)
+///     assert_eq(res.hunks[0].fuzz, 0)
+/// }
+/// ```
+struct HunkResult : Clone, Eq, Debug {
+    /// Zero-based index of the hunk inside `patch.hunks`.
+    index: usize,
+    /// 1-based line where the hunk started matching in the input (before subtracting cumulative offsets).
+    line: usize,
+    /// Signed line offset between the actual match location and the expected line.
+    offset: isize,
+    /// Number of context lines trimmed from each edge to make the hunk match (0 for exact).
+    fuzz: usize,
+}
+
+/// Output of `apply_patch_with`, containing the patched text and per-hunk match statistics.
+///
+/// ```carrot
+/// use diff.{ApplyOptions, apply_patch_with, parse_patch}
+///
+/// fn main() {
+///     let p = parse_patch("--- a\n+++ b\n@@ -1,1 +1,1 @@\n-old\n+new\n").unwrap()
+///     let res = apply_patch_with("old\n", &p, &ApplyOptions.default()).unwrap()
+///     assert_eq(res.text.as_str(), "new\n")
+///     assert_eq(res.hunks.len(), 1)
+/// }
+/// ```
+struct ApplyResult : Clone, Eq, Debug {
+    /// The resulting text after applying every hunk.
+    text: String,
+    /// Match details for each applied hunk in order.
+    hunks: List<HunkResult>,
+}
+
+priv fn strip_header_label(line: str, prefix: str): String {
+    let rest = match line.strip_prefix(prefix) {
+        Option.Some(r) => r,
+        Option.None => line,
+    }
+    match rest.find('\t') {
+        Option.Some(idx) => rest.get(0, idx).unwrap().trim_end().to_string(),
+        Option.None => rest.trim_end().to_string(),
+    }
+}
+
+priv fn parse_usize_strict(s: str): Option<usize> {
+    if s.len() == 0 {
+        return Option.None
+    }
+    let mut val: usize = 0
+    for b in s.bytes() {
+        if b < 48 || b > 57 {
+            return Option.None
+        }
+        val = val * 10 + ((b - 48) as usize)
+    }
+    Option.Some(val)
+}
+
+priv fn parse_range(spec: str): Option<(usize, usize)> {
+    match spec.find(',') {
+        Option.Some(comma) => {
+            let start = match parse_usize_strict(spec.get(0, comma).unwrap()) {
+                Option.Some(n) => n,
+                Option.None => return Option.None,
+            }
+            let count = match parse_usize_strict(spec.get(comma + 1, spec.len()).unwrap()) {
+                Option.Some(n) => n,
+                Option.None => return Option.None,
+            }
+            Option.Some((start, count))
+        }
+        Option.None => {
+            match parse_usize_strict(spec) {
+                Option.Some(start) => Option.Some((start, 1)),
+                Option.None => Option.None,
+            }
+        }
+    }
+}
+
+priv fn parse_hunk_header(line: str, line_no: usize): Result<(usize, usize, usize, usize, String), DiffError> {
+    let rest = match line.strip_prefix("@@ -") {
+        Option.Some(r) => r,
+        Option.None => { return Result.Err(DiffError.InvalidHunkHeader {
+                line: line_no,
+                reason: "expected `@@ -<old> +<new> @@`".to_string(),
+            }) }
+    }
+    let close = match rest.find_str(" @@") {
+        Option.Some(i) => i,
+        Option.None => { return Result.Err(DiffError.InvalidHunkHeader {
+                line: line_no,
+                reason: "missing closing `@@`".to_string(),
+            }) }
+    }
+    let middle = rest.get(0, close).unwrap()
+    let after = rest.get(close + 3, rest.len()).unwrap()
+    let section = match after.strip_prefix(" ") {
+        Option.Some(s) => s.to_string(),
+        Option.None => after.to_string(),
+    }
+    let plus = match middle.find_str(" +") {
+        Option.Some(i) => i,
+        Option.None => { return Result.Err(DiffError.InvalidHunkHeader {
+                line: line_no,
+                reason: "missing `+` range".to_string(),
+            }) }
+    }
+    let old_part = middle.get(0, plus).unwrap()
+    let new_part = middle.get(plus + 2, middle.len()).unwrap()
+    let (old_start, old_count) = match parse_range(old_part) {
+        Option.Some(r) => r,
+        Option.None => { return Result.Err(DiffError.InvalidHunkHeader {
+                line: line_no,
+                reason: format("invalid old range `{}`", old_part),
+            }) }
+    }
+    let (new_start, new_count) = match parse_range(new_part) {
+        Option.Some(r) => r,
+        Option.None => { return Result.Err(DiffError.InvalidHunkHeader {
+                line: line_no,
+                reason: format("invalid new range `{}`", new_part),
+            }) }
+    }
+    Result.Ok((old_start, old_count, new_start, new_count, section))
+}
+
+priv fn strip_line_ending(raw: str): str {
+    let mut s = raw
+    match s.strip_suffix("\n") {
+        Option.Some(t) => s = t,
+        Option.None => {}
+    }
+    s
+}
+
+/// Parses one or more unified diff patches from `text`.
+///
+/// Optional preamble lines (such as `diff --git ...` or `index ...`) before a `--- ` / `+++ ` header pair are
+/// skipped.
+///
+/// ```carrot
+/// use diff.parse_patches
+///
+/// fn main() {
+///     let raw = "--- a/one\n+++ b/one\n@@ -1,1 +1,1 @@\n-1\n+one\n--- a/two\n+++ b/two\n@@ -1,1 +1,1 @@\n-2\n+two\n"
+///     let patches = parse_patches(raw).unwrap()
+///     assert_eq(patches.len(), 2)
+///     assert_eq(patches[1].to_file.as_str(), "b/two")
+/// }
+/// ```
+fn parse_patches(text: str): Result<List<Patch>, DiffError> {
+    let raw_lines = split_lines_keep_ends(text)
+    let mut lines = List<String>.new()
+    for l in raw_lines.iter() {
+        lines.push(strip_line_ending(l.as_str()).to_string())
+    }
+
+    let mut patches = List<Patch>.new()
+    let mut i: usize = 0
+    while i < lines.len() {
+        let line = lines[i].as_str()
+        if line.starts_with("--- ") {
+            let from_file = strip_header_label(line, "--- ")
+            i = i + 1
+            if i >= lines.len() || !lines[i].starts_with("+++ ") {
+                return Result.Err(DiffError.InvalidHeader {
+                    line: i + 1,
+                    reason: "expected `+++ ` line after `--- `".to_string(),
+                })
+            }
+            let to_file = strip_header_label(lines[i].as_str(), "+++ ")
+            i = i + 1
+            let mut hunks = List<Hunk>.new()
+            while i < lines.len() && lines[i].starts_with("@@ ") {
+                let hunk_res = parse_one_hunk(&lines, &mut i)
+                match hunk_res {
+                    Result.Ok(h) => hunks.push(h),
+                    Result.Err(e) => return Result.Err(e),
+                }
+            }
+            if hunks.is_empty() {
+                return Result.Err(DiffError.NoHunks)
+            }
+            patches.push(Patch { from_file, to_file, hunks })
+        } else if line.starts_with("@@ ") {
+            let mut hunks = List<Hunk>.new()
+            while i < lines.len() && lines[i].starts_with("@@ ") {
+                let hunk_res = parse_one_hunk(&lines, &mut i)
+                match hunk_res {
+                    Result.Ok(h) => hunks.push(h),
+                    Result.Err(e) => return Result.Err(e),
+                }
+            }
+            patches.push(Patch { from_file: String.new(), to_file: String.new(), hunks })
+        } else {
+            i = i + 1
+        }
+    }
+    Result.Ok(patches)
+}
+
+priv fn parse_one_hunk(lines: &List<String>, idx: &mut usize): Result<Hunk, DiffError> {
+    let hdr_line_no = *idx + 1
+    let (old_start, old_count, new_start, new_count, section) = match parse_hunk_header(
+        lines[*idx].as_str(),
+        hdr_line_no,
+    ) {
+        Result.Ok(v) => v,
+        Result.Err(e) => return Result.Err(e),
+    }
+    *idx = *idx + 1
+
+    let mut hunk_lines = List<PatchLine>.new()
+    let mut got_old: usize = 0
+    let mut got_new: usize = 0
+    while *idx < lines.len() {
+        let cur = lines[*idx].as_str()
+        if cur.starts_with("\\ No newline at end of file") {
+            if hunk_lines.is_empty() {
+                return Result.Err(DiffError.InvalidPatchLine {
+                    line: *idx + 1,
+                    reason: "unexpected `\\ No newline at end of file` before any hunk line".to_string(),
+                })
+            }
+            let last_i = hunk_lines.len() - 1
+            hunk_lines[last_i].no_newline = true
+            *idx = *idx + 1
+            continue
+        }
+        if got_old >= old_count && got_new >= new_count {
+            break
+        }
+        if cur.starts_with(" ") {
+            hunk_lines.push(PatchLine {
+                kind: PatchLineKind.Context,
+                text: cur.get(1, cur.len()).unwrap().to_string(),
+                no_newline: false,
+            })
+            got_old = got_old + 1
+            got_new = got_new + 1
+        } else if cur.starts_with("-") {
+            hunk_lines.push(PatchLine {
+                kind: PatchLineKind.Delete,
+                text: cur.get(1, cur.len()).unwrap().to_string(),
+                no_newline: false,
+            })
+            got_old = got_old + 1
+        } else if cur.starts_with("+") {
+            hunk_lines.push(PatchLine {
+                kind: PatchLineKind.Insert,
+                text: cur.get(1, cur.len()).unwrap().to_string(),
+                no_newline: false,
+            })
+            got_new = got_new + 1
+        } else if cur.len() == 0 && got_old < old_count && got_new < new_count {
+            // Some tools strip the single space prefix from empty context lines.
+            hunk_lines.push(PatchLine { kind: PatchLineKind.Context, text: String.new(), no_newline: false })
+            got_old = got_old + 1
+            got_new = got_new + 1
+        } else {
+            return Result.Err(DiffError.InvalidPatchLine {
+                line: *idx + 1,
+                reason: format("expected ` `, `-`, or `+`, found `{}`", cur),
+            })
+        }
+        *idx = *idx + 1
+    }
+
+    if got_old != old_count || got_new != new_count {
+        return Result.Err(DiffError.HunkCountMismatch {
+            line: hdr_line_no,
+            expected_old: old_count,
+            got_old,
+            expected_new: new_count,
+            got_new,
+        })
+    }
+
+    Result.Ok(Hunk { old_start, old_count, new_start, new_count, section, lines: hunk_lines })
+}
+
+/// Parses a single unified diff patch from `text`.
+///
+/// Returns `DiffError.NoHunks` when `text` contains no hunks.
+///
+/// ```carrot
+/// use diff.parse_patch
+///
+/// fn main() {
+///     let raw = "--- a/note.txt\n+++ b/note.txt\n@@ -1,2 +1,2 @@\n hello\n-world\n+carrot\n"
+///     let patch = parse_patch(raw).unwrap()
+///     assert_eq(patch.from_file.as_str(), "a/note.txt")
+///     assert_eq(patch.hunks.len(), 1)
+/// }
+/// ```
+fn parse_patch(text: str): Result<Patch, DiffError> {
+    let mut patches = match parse_patches(text) {
+        Result.Ok(ps) => ps,
+        Result.Err(e) => return Result.Err(e),
+    }
+    if patches.is_empty() {
+        return Result.Err(DiffError.NoHunks)
+    }
+    Result.Ok(patches.remove(0))
+}
+
+/// Serializes `patch` back into standard unified diff format.
+///
+/// ```carrot
+/// use diff.{format_patch, parse_patch}
+///
+/// fn main() {
+///     let raw = "--- a\n+++ b\n@@ -1,1 +1,1 @@\n-x\n+y\n"
+///     let patch = parse_patch(raw).unwrap()
+///     assert_eq(format_patch(&patch).as_str(), raw)
+/// }
+/// ```
+fn format_patch(patch: &Patch): String {
+    let mut out = String.new()
+    if patch.from_file.len() > 0 || patch.to_file.len() > 0 {
+        out.push_str("--- ")
+        out.push_str(patch.from_file.as_str())
+        out.push('\n')
+        out.push_str("+++ ")
+        out.push_str(patch.to_file.as_str())
+        out.push('\n')
+    }
+    for hunk in patch.hunks.iter() {
+        if hunk.section.len() > 0 {
+            out.push_str(
+                format(
+                    "@@ -{},{} +{},{} @@ {}\n",
+                    hunk.old_start,
+                    hunk.old_count,
+                    hunk.new_start,
+                    hunk.new_count,
+                    hunk.section,
+                ).as_str(),
+            )
+        } else {
+            out.push_str(
+                format(
+                    "@@ -{},{} +{},{} @@\n",
+                    hunk.old_start,
+                    hunk.old_count,
+                    hunk.new_start,
+                    hunk.new_count,
+                ).as_str(),
+            )
+        }
+        for line in hunk.lines.iter() {
+            match line.kind {
+                PatchLineKind.Context => out.push(' '),
+                PatchLineKind.Delete => out.push('-'),
+                PatchLineKind.Insert => out.push('+'),
+            }
+            out.push_str(line.text.as_str())
+            out.push('\n')
+            if line.no_newline {
+                out.push_str("\\ No newline at end of file\n")
+            }
+        }
+    }
+    out
+}
+
+priv struct LineRec : Clone {
+    text: String,
+    has_nl: bool,
+}
+
+priv fn split_line_recs(text: str): List<LineRec> {
+    let raw = split_lines_keep_ends(text)
+    let mut out = List<LineRec>.new()
+    for l in raw.iter() {
+        match l.strip_suffix("\n") {
+            Option.Some(body) => out.push(LineRec { text: body.to_string(), has_nl: true }),
+            Option.None => out.push(LineRec { text: l.clone(), has_nl: false }),
+        }
+    }
+    out
+}
+
+priv fn effective_kind(kind: PatchLineKind, reverse: bool): PatchLineKind {
+    if !reverse {
+        return kind
+    }
+    match kind {
+        PatchLineKind.Context => PatchLineKind.Context,
+        PatchLineKind.Delete => PatchLineKind.Insert,
+        PatchLineKind.Insert => PatchLineKind.Delete,
+    }
+}
+
+priv fn hunk_old_side(hunk: &Hunk, trim_lead: usize, trim_trail: usize, reverse: bool): List<LineRec> {
+    let mut out = List<LineRec>.new()
+    let end = hunk.lines.len() - trim_trail
+    let mut i = trim_lead
+    while i < end {
+        let pl = &hunk.lines[i]
+        let kind = effective_kind(pl.kind, reverse)
+        if kind == PatchLineKind.Context || kind == PatchLineKind.Delete {
+            out.push(LineRec { text: pl.text.clone(), has_nl: !pl.no_newline })
+        }
+        i = i + 1
+    }
+    out
+}
+
+priv fn hunk_new_side(hunk: &Hunk, trim_lead: usize, trim_trail: usize, reverse: bool): List<LineRec> {
+    let mut out = List<LineRec>.new()
+    let end = hunk.lines.len() - trim_trail
+    let mut i = trim_lead
+    while i < end {
+        let pl = &hunk.lines[i]
+        let kind = effective_kind(pl.kind, reverse)
+        if kind == PatchLineKind.Context || kind == PatchLineKind.Insert {
+            out.push(LineRec { text: pl.text.clone(), has_nl: !pl.no_newline })
+        }
+        i = i + 1
+    }
+    out
+}
+
+priv fn lines_match_at(input: &List<LineRec>, pos: usize, pattern: &List<LineRec>): bool {
+    if pos + pattern.len() > input.len() {
+        return false
+    }
+    let mut i: usize = 0
+    while i < pattern.len() {
+        if input[pos + i].text.as_str() != pattern[i].text.as_str() || input[pos + i].has_nl != pattern[i].has_nl {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+priv fn count_leading_context(hunk: &Hunk): usize {
+    let mut n: usize = 0
+    while n < hunk.lines.len() && hunk.lines[n].kind == PatchLineKind.Context {
+        n = n + 1
+    }
+    n
+}
+
+priv fn count_trailing_context(hunk: &Hunk): usize {
+    let mut n: usize = 0
+    let len = hunk.lines.len()
+    while n < len && hunk.lines[len - 1 - n].kind == PatchLineKind.Context {
+        n = n + 1
+    }
+    n
+}
+
+priv fn find_match_position(
+    input: &List<LineRec>,
+    pattern: &List<LineRec>,
+    min_pos: usize,
+    expected: usize,
+    max_offset: Option<usize>,
+): Option<usize> {
+    if pattern.is_empty() {
+        let pos = if expected < min_pos { min_pos } else if expected > input.len() { input.len() } else { expected }
+        let dist = if pos >= expected { pos - expected } else { expected - pos }
+        match max_offset {
+            Option.Some(limit) => {
+                if dist > limit {
+                    return Option.None
+                }
+            }
+            Option.None => {}
+        }
+        return Option.Some(pos)
+    }
+
+    if input.len() < pattern.len() || min_pos + pattern.len() > input.len() {
+        return Option.None
+    }
+    let max_pos = input.len() - pattern.len()
+    let clamped_exp = if expected < min_pos { min_pos } else if expected > max_pos { max_pos } else { expected }
+
+    // Search closest offsets first: 0, +1, -1, +2, -2, ...
+    let exp_i = expected as isize
+    let limit_i = match max_offset {
+        Option.Some(l) => l as isize,
+        Option.None => (input.len() + 1) as isize,
+    }
+    let mut dist: isize = 0
+    let max_search = input.len() as isize
+    while dist <= max_search && dist <= limit_i {
+        if dist == 0 {
+            if exp_i >= (min_pos as isize) && exp_i <= (max_pos as isize) {
+                if lines_match_at(input, clamped_exp, pattern) {
+                    return Option.Some(clamped_exp)
+                }
+            }
+        } else {
+            let plus = exp_i + dist
+            if plus >= (min_pos as isize) && plus <= (max_pos as isize) {
+                let p = plus as usize
+                if lines_match_at(input, p, pattern) {
+                    return Option.Some(p)
+                }
+            }
+            let minus = exp_i - dist
+            if minus >= (min_pos as isize) && minus <= (max_pos as isize) {
+                let m = minus as usize
+                if lines_match_at(input, m, pattern) {
+                    return Option.Some(m)
+                }
+            }
+        }
+        dist = dist + 1
+    }
+    Option.None
+}
+
+/// Applies `patch` to `input` with default options (`max_fuzz = 2`, unlimited offset, forward).
+///
+/// ```carrot
+/// use diff.{apply_patch, parse_patch}
+///
+/// fn main() {
+///     let raw = "--- a\n+++ b\n@@ -1,2 +1,2 @@\n keep\n-old\n+new\n"
+///     let patch = parse_patch(raw).unwrap()
+///     assert_eq(apply_patch("keep\nold\n", &patch).unwrap().as_str(), "keep\nnew\n")
+/// }
+/// ```
+fn apply_patch(input: str, patch: &Patch): Result<String, DiffError> {
+    let opts = ApplyOptions.default()
+    match apply_patch_with(input, patch, &opts) {
+        Result.Ok(res) => Result.Ok(res.text),
+        Result.Err(e) => Result.Err(e),
+    }
+}
+
+/// Parses `patch_text` and applies the resulting patch to `input` with default options.
+///
+/// ```carrot
+/// use diff.{apply_patch_text, unified_diff}
+///
+/// fn main() {
+///     let old = "one\ntwo\nthree\n"
+///     let new = "one\nTWO\nthree\n"
+///     let patch = unified_diff(old, new)
+///     assert_eq(apply_patch_text(old, patch.as_str()).unwrap().as_str(), new)
+/// }
+/// ```
+fn apply_patch_text(input: str, patch_text: str): Result<String, DiffError> {
+    let patch = match parse_patch(patch_text) {
+        Result.Ok(p) => p,
+        Result.Err(e) => return Result.Err(e),
+    }
+    apply_patch(input, &patch)
+}
+
+/// Applies `patch` to `input` according to `opts`, returning the patched text and per-hunk fuzz/offset reports.
+///
+/// ```carrot
+/// use diff.{ApplyOptions, apply_patch_with, parse_patch}
+///
+/// fn main() {
+///     let raw = "--- a\n+++ b\n@@ -1,3 +1,3 @@\n ctx1\n-old\n+new\n ctx2\n"
+///     let patch = parse_patch(raw).unwrap()
+///     let res = apply_patch_with("CHANGED\nold\nctx2\n", &patch, &ApplyOptions.default()).unwrap()
+///     assert_eq(res.text.as_str(), "CHANGED\nnew\nctx2\n")
+///     assert_eq(res.hunks[0].fuzz, 1)
+/// }
+/// ```
+fn apply_patch_with(input: str, patch: &Patch, opts: &ApplyOptions): Result<ApplyResult, DiffError> {
+    let mut lines = split_line_recs(input)
+    let mut results = List<HunkResult>.new()
+    let mut running_offset: isize = 0
+    let mut min_pos: usize = 0
+
+    let mut h_idx: usize = 0
+    while h_idx < patch.hunks.len() {
+        let hunk = &patch.hunks[h_idx]
+        let start_1 = if opts.reverse { hunk.new_start } else { hunk.old_start }
+        let base_0: isize = if start_1 == 0 { 0 } else { (start_1 as isize) - 1 }
+        let expected_hunk_i = base_0 + running_offset
+        let expected_hunk: usize = if expected_hunk_i < 0 { 0 } else { expected_hunk_i as usize }
+
+        let lead_ctx = count_leading_context(hunk)
+        let trail_ctx = count_trailing_context(hunk)
+        let max_ctx = if lead_ctx > trail_ctx { lead_ctx } else { trail_ctx }
+        let max_fuzz = if opts.max_fuzz < max_ctx { opts.max_fuzz } else { max_ctx }
+
+        let mut applied = false
+        let mut fuzz: usize = 0
+        while fuzz <= max_fuzz {
+            let trim_lead = if fuzz < lead_ctx { fuzz } else { lead_ctx }
+            let trim_trail = if fuzz < trail_ctx { fuzz } else { trail_ctx }
+            if trim_lead + trim_trail >= hunk.lines.len() && !hunk.lines.is_empty() {
+                break
+            }
+            let pattern = hunk_old_side(hunk, trim_lead, trim_trail, opts.reverse)
+            let expected_inner = expected_hunk + trim_lead
+            match find_match_position(&lines, &pattern, min_pos, expected_inner, opts.max_offset) {
+                Option.Some(pos) => {
+                    let replacement = hunk_new_side(hunk, trim_lead, trim_trail, opts.reverse)
+                    let mut next = List<LineRec>.new()
+                    let mut k: usize = 0
+                    while k < pos {
+                        next.push(lines[k].clone())
+                        k = k + 1
+                    }
+                    for r in replacement.iter() {
+                        next.push(r.clone())
+                    }
+                    k = pos + pattern.len()
+                    while k < lines.len() {
+                        next.push(lines[k].clone())
+                        k = k + 1
+                    }
+                    let offset = (pos as isize) - (expected_inner as isize)
+                    let reported_start: isize = (pos as isize) - (trim_lead as isize)
+                    let reported_line: usize = if reported_start < 0 { 1 } else { (reported_start as usize) + 1 }
+                    results.push(HunkResult { index: h_idx, line: reported_line, offset, fuzz })
+                    running_offset = running_offset + (replacement.len() as isize) - (pattern.len() as isize)
+                    min_pos = pos + replacement.len()
+                    lines = next
+                    applied = true
+                    break
+                }
+                Option.None => {}
+            }
+            fuzz = fuzz + 1
+        }
+
+        if !applied {
+            return Result.Err(DiffError.HunkFailed {
+                hunk_index: h_idx,
+                old_start: start_1,
+                reason: "context did not match within allowed fuzz and offset".to_string(),
+            })
+        }
+        h_idx = h_idx + 1
+    }
+
+    let mut out = String.new()
+    for rec in lines.iter() {
+        out.push_str(rec.text.as_str())
+        if rec.has_nl {
+            out.push('\n')
+        }
+    }
+    Result.Ok(ApplyResult { text: out, hunks: results })
+}

@@ -1,0 +1,47 @@
+// Text diffing and unified patches: Myers, patience, and histogram diff over any `Eq` sequence, unified and inline
+// (word-level) rendering with optional ANSI color, and unified patch parsing/application with fuzz and offset
+// (issue #585; spec/diff.md).
+//
+// ```carrot
+// use diff.{Algorithm, apply_patch_text, unified_diff}
+//
+// fn main() {
+//     let old = "alpha\nbeta\ngamma\n"
+//     let new = "alpha\nBETA\ngamma\n"
+//     let patch = unified_diff(old, new)
+//     assert_eq(apply_patch_text(old, patch.as_str()).unwrap().as_str(), new)
+// }
+// ```
+
+use text.{
+    diff_chars,
+    diff_chars_with,
+    diff_line_ops,
+    diff_lines,
+    diff_lines_with,
+    diff_words,
+    diff_words_with,
+    split_lines,
+    split_lines_keep_ends,
+    split_words,
+}
+
+use algo.{changes, diff, histogram, myers, patience}
+use errors.DiffError
+use patch.{
+    ApplyOptions,
+    ApplyResult,
+    Hunk,
+    HunkResult,
+    Patch,
+    PatchLine,
+    PatchLineKind,
+    apply_patch,
+    apply_patch_text,
+    apply_patch_with,
+    format_patch,
+    parse_patch,
+    parse_patches,
+}
+use render.{InlineOptions, UnifiedOptions, inline_diff, inline_diff_with, inline_spans, unified_diff, unified_diff_with}
+use types.{Algorithm, Change, DiffOp, InlineSpan, Tag}
