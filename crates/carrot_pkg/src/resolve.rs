@@ -66,26 +66,50 @@ pub fn sync(dir: &Path, locked: bool) -> Result<Synced, String> {
 /// Resolves the graph of the package in `dir` against its lockfile and writes the lockfile when it changed. With
 /// `locked`, a lockfile that would change is an error that names each difference, and nothing is written (PKG8).
 pub fn sync_with(dir: &Path, mode: Mode) -> Result<Synced, String> {
-    // The lockfile is the workspace root's when the package is a member (WS14), and its own otherwise.
+    plan_sync(dir, None, mode)?.publish()
+}
+
+/// Preflight the ordinary package lock of the complete workspace without writing it. A manifest edit may supply
+/// its proposed text instead of first publishing the edit to disk.
+pub fn plan_sync(dir: &Path, root_manifest: Option<&str>, mode: Mode) -> Result<SyncPlan, String> {
     let lock_dir = workspace::lock_dir(dir)?;
     let existing = lockfile::read(&lock_dir)?;
-    let resolution = resolve_with(dir, None, existing.as_ref(), mode)?;
+    let resolution = resolve_with(dir, root_manifest, existing.as_ref(), mode)?;
     if !mode.quiet {
         for warning in &resolution.warnings {
             eprintln!("warning: {warning}");
         }
     }
-    if existing.as_ref() == Some(&resolution.lock) {
-        return Ok(Synced::UpToDate);
-    }
-    if existing.is_none() && !resolution.has_pinned {
-        return Ok(Synced::NotNeeded);
-    }
-    if mode.locked {
+    let status = if existing.as_ref() == Some(&resolution.lock) {
+        Synced::UpToDate
+    } else if existing.is_none() && !resolution.has_pinned {
+        Synced::NotNeeded
+    } else if mode.locked {
         return Err(stale_message(&differences(existing.as_ref(), &resolution.lock)));
+    } else {
+        Synced::Wrote
+    };
+    Ok(SyncPlan { dir: lock_dir, existing, wanted: resolution.lock, status })
+}
+
+pub struct SyncPlan {
+    dir: PathBuf,
+    existing: Option<Lockfile>,
+    wanted: Lockfile,
+    status: Synced,
+}
+
+impl SyncPlan {
+    /// Refuse to overwrite a lockfile changed while this command was resolving or verifying other artifacts.
+    pub fn publish(self) -> Result<Synced, String> {
+        if lockfile::read(&self.dir)? != self.existing {
+            return Err("carrot.lock changed during dependency preparation; retry the command".into());
+        }
+        if self.status == Synced::Wrote {
+            write(&self.dir, &self.wanted)?;
+        }
+        Ok(self.status)
     }
-    write(&lock_dir, &resolution.lock)?;
-    Ok(Synced::Wrote)
 }
 
 /// Writes `carrot.lock` in `dir` atomically: a concurrent reader sees either the old file or the complete new one.
@@ -462,7 +486,7 @@ impl Walker<'_> {
         if is_root {
             declared.extend(manifest.dev_deps.iter().cloned());
         }
-        declared.extend(package::implicit_official_deps(dir, &manifest).into_iter().map(|name| Dependency {
+        declared.extend(package::lock_official_deps(dir, &manifest).into_iter().map(|name| Dependency {
             name,
             source: DepSource::Official,
             version: None,

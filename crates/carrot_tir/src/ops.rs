@@ -58,6 +58,7 @@ pub enum BrowserOp {
     ResultLen,
     ResultRead,
     Drop,
+    ParseF64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -3,9 +3,9 @@
 // provide itself (issue #703; spec/stdlib.md, "Floats" and "Float functions").
 //
 // `f64.parse(s)` is the std function `f64_parse` (the compiler maps `T.name` on a float type to `T_name`, as it
-// does for the integer types). The text is checked against the grammar below and then handed to the C library's
-// `strtod`/`strtof`, which round correctly, so `f64.parse(x.to_string()) == x` for every finite `x`: `to_string`
-// writes the shortest text that reads back as the same number (spec/format.md, FM7).
+// does for the integer types). After checking the grammar, use the C library's `strtod`/`strtof` on native and
+// WASI targets, or the browser runtime's decimal-to-binary64 conversion for browser `f64.parse`. The conversion
+// rounds correctly, so `f64.parse(x.to_string()) == x` for every finite `x` (spec/format.md, FM7).
 //
 // The functions that lower to an LLVM intrinsic or a C math library call are compiler methods; the ones below are
 // extension methods (spec/extensions.md) written in Carrot, once per type because the language has no numeric
@@ -18,6 +18,7 @@ use cmp.Ordering
 use cstring.CString
 use fmt.{Debug, Display, Formatter}
 use sort.sort_by
+priv use target.{Os, os}
 use text.chars
 use unicode.{is_ascii_digit, to_ascii_lowercase}
 
@@ -48,6 +49,9 @@ c {
 
 /// Whether the text is `inf`, `infinity`, or `nan` in any letter case.
 priv fn is_special(text: str): bool {
+    if text.len() != 3 && text.len() != 8 {
+        return false
+    }
     let mut lower = String.new()
     for c in text.chars() {
         lower.push(c.to_ascii_lowercase())
@@ -109,9 +113,14 @@ priv fn f64_parse(s: str): Result<f64, ParseFloatError> {
     if !is_float_text(s) {
         return Result.Err(ParseFloatError.Invalid)
     }
-    let text = CString.from(s)
-    let value = unsafe { strtod(text.as_ptr(), CPtr<CPtr<CChar>>.null()) }
-    Result.Ok(value)
+    if os == Os.Browser {
+        let bytes = s.as_bytes()
+        Result.Ok(unsafe { __browser_parse_f64((&bytes[0]) as CPtr<u8>, bytes.len()) })
+    } else {
+        let text = CString.from(s)
+        let value = unsafe { strtod(text.as_ptr(), CPtr<CPtr<CChar>>.null()) }
+        Result.Ok(value)
+    }
 }
 
 /// The `f32` form of `f64.parse`: the same grammar, rounded once to `f32`.

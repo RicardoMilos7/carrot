@@ -110,6 +110,7 @@ pub(super) struct Mode {
     pub locked: bool,
     pub build: bool,
     pub release: bool,
+    pub sync_native: bool,
 }
 
 #[derive(Default)]
@@ -487,6 +488,7 @@ fn prepare_or_edit(
         return Err("foreign dependency declarations changed during preparation; retry the command".into());
     }
     let lock_path = project.join(LOCK);
+    let previous_lock_exists = lock_path.exists();
     let previous_bytes = read_lock_if_present(&lock_path)?;
     let before = if previous_bytes.is_empty() {
         Lock::new()
@@ -611,6 +613,18 @@ fn prepare_or_edit(
     if index.len() > 2 * 1024 * 1024 {
         return Err("foreign dependency binding index exceeds the size limit".into());
     }
+    // The ordinary lock is the workspace-wide potential graph, not the current target's binding-cache view.
+    // Stage its recursive resolution only after foreign validation, but before writing either durable lock.
+    let native_plan = if mode.sync_native {
+        let proposed = edit.as_ref().map(|edit| std::str::from_utf8(edit.after).expect("parsed manifest UTF-8"));
+        Some(carrot_pkg::resolve::plan_sync(
+            &project,
+            proposed,
+            carrot_pkg::resolve::Mode { locked: mode.locked, offline: mode.offline, quiet: false },
+        )?)
+    } else {
+        None
+    };
     if read_bounded(&path, MANIFEST_LIMIT)? != disk_manifest || read_lock_if_present(&lock_path)? != previous_bytes {
         return Err("carrot.toml or carrot.foreign.lock changed during preparation; retry the command".into());
     }
@@ -626,6 +640,26 @@ fn prepare_or_edit(
             && let Err(restore) = atomic_write(&path, &disk_manifest)
         {
             return Err(format!("{why}; restoring carrot.toml also failed: {restore}"));
+        }
+        return Err(why);
+    }
+    if let Some(native_plan) = native_plan
+        && let Err(why) = native_plan.publish()
+    {
+        if edit.is_some()
+            && let Err(restore) = atomic_write(&path, &disk_manifest)
+        {
+            return Err(format!("{why}; restoring carrot.toml also failed: {restore}"));
+        }
+        if !mode.locked && previous_bytes != lock_bytes {
+            let restored = if previous_lock_exists {
+                atomic_write(&lock_path, &previous_bytes)
+            } else {
+                fs::remove_file(&lock_path).map_err(|why| why.to_string())
+            };
+            if let Err(restore) = restored {
+                return Err(format!("{why}; restoring {LOCK} also failed: {restore}"));
+            }
         }
         return Err(why);
     }
@@ -756,6 +790,7 @@ pub(super) fn prepare_workspace(
             locked: options.locked,
             build: may_build,
             release: options.profile.opt_level != crate::profile::OptLevel::None,
+            sync_native: false,
         };
         let first = manifest.foreign.first().map_or(1, |dep| dep.line);
         let prepared = prepare_project(dir, &manifest, target, mode).map_err(|why| {
@@ -856,7 +891,13 @@ pub(super) fn run_fetch(argv: &[String]) -> std::process::ExitCode {
         }
         let dir = dir.unwrap_or_else(|| PathBuf::from("."));
         let target = target.unwrap_or_else(carrot_tir::target::Target::host);
-        let mode = Mode { offline: crate::effective_offline(offline, &dir), locked, build: false, release: false };
+        let mode = Mode {
+            offline: crate::effective_offline(offline, &dir),
+            locked,
+            build: false,
+            release: false,
+            sync_native: true,
+        };
         Ok(Some((dir, target, mode)))
     };
     let (dir, target, mode) = match parsed() {
@@ -895,7 +936,7 @@ mod tests {
 
     const LINUX: &str = "x86_64-unknown-linux-gnu";
     const BROWSER: &str = "wasm32-unknown-unknown";
-    const MODE: Mode = Mode { offline: false, locked: false, build: false, release: false };
+    const MODE: Mode = Mode { offline: false, locked: false, build: false, release: false, sync_native: false };
 
     fn project(deps: &str) -> (crate::TempDir, carrot_query::package::Manifest) {
         let project = crate::TempDir::new().unwrap();

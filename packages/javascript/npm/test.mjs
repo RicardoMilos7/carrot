@@ -24,7 +24,7 @@ function tar(rows) {
   return gzipSync(Buffer.concat([...blob, Buffer.alloc(1024)]));
 }
 
-const declaration = `export interface Post { author: string; tags: string[]; active?: boolean; }
+const declaration = `export interface Post { author: string; tags: string[]; active?: boolean; score?: number; }
 /** Sanitize and normalize a post before display. */
 export declare function normalize(post: Post, prepend?: string): Promise<Post>;
 export declare function binary(bytes: Uint8Array): Uint8Array;
@@ -52,10 +52,10 @@ async function fixture(t) {
     "index.mjs": `import native from 'leaf';
       export const major = native ? 9 : 0;
       export const binary = b => Uint8Array.from(b).reverse();
-      export const normalize = async (p, prefix = '') => ({author: prefix + p.author, tags: p.tags, active: p.active ?? true});`,
+      export const normalize = async (p, prefix = '') => ({author: prefix + p.author, tags: p.tags, active: p.active ?? true, score: p.score ?? 1.25});`,
     "web.mjs": `export {active as major} from './version.mjs';
       export const binary = b => Uint8Array.from(b).reverse();
-      export const normalize = async (p, prefix = '') => ({author: prefix + p.author, tags: p.tags, active: p.active ?? true});`,
+      export const normalize = async (p, prefix = '') => ({author: prefix + p.author, tags: p.tags, active: p.active ?? true, score: p.score ?? 1.25});`,
     "version.mjs": "export const active = 11;", "index.d.ts": declaration,
   });
   const request = {alias: "fixture", package: "fixture", version: "1.0.0", target: "x86_64-unknown-linux-gnu",
@@ -97,9 +97,9 @@ test("native npm aliases use hashed local archives; lock replays and host calls 
   assert.match(result.source, /npm_entry_path/);
   assert.match(result.source, /fn normalize\(post: Post, prepend: Option<String> = Option.None\): Result<Post>/);
   assert.equal(result.origins[0].column, 25);
-  assert.deepEqual(result.origins.filter(o => o.item.startsWith("Post.")).map(o => o.item), ["Post.author","Post.tags","Post.active"]);
+  assert.deepEqual(result.origins.filter(o => o.item.startsWith("Post.")).map(o => o.item), ["Post.author","Post.tags","Post.active","Post.score"]);
   const adapter = await import(pathToFileURL(join(result.runtime,"..","adapter.mjs")).href);
-  assert.deepEqual({...await adapter.normalize({author:"土🌱",tags:["first"],active:null},null)}, {author:"土🌱",tags:["first"],active:true});
+  assert.deepEqual({...await adapter.normalize({author:"土🌱",tags:["first"],active:null},null)}, {author:"土🌱",tags:["first"],active:true,score:1.25});
   assert.deepEqual(await adapter.binary([0,2,255]), [255,2,0]);
   assert.equal(await adapter.major(), 9);
   await assert.rejects(() => adapter.binary([256]), /Uint8Array/);
@@ -130,7 +130,7 @@ test("browser ESM installs checked promises without loading Node or lifecycle sc
   const {functions} = await import(pathToFileURL(result.browser).href);
   assert.deepEqual(Object.keys(functions), ["npm.fixture.normalize","npm.fixture.binary","npm.fixture.major"]);
   const response = await functions["npm.fixture.normalize"](Buffer.from('[{"author":"🌱","tags":[]},"post:"]'));
-  assert.deepEqual(JSON.parse(new TextDecoder().decode(response)), {author:"post:🌱",tags:[],active:true});
+  assert.deepEqual(JSON.parse(new TextDecoder().decode(response)), {author:"post:🌱",tags:[],active:true,score:1.25});
   await assert.rejects(() => functions["npm.fixture.major"](Buffer.from("{}")), /argument array/);
   await assert.rejects(() => prepare({...request,target:"wasm32-wasi"},out), /unsupported/);
 });
@@ -177,16 +177,18 @@ test("real Carrot manifest, generated native executable and browser Wasm calls",
   await writeFile(source, `use fixture
 fn main() {
     assert_eq(fixture.major().unwrap(), 9.0)
-    let post = fixture.Post { author: "🥕".to_string(), tags: List<String>.new(), active: Option.None }
+    let post = fixture.Post { author: "🥕".to_string(), tags: List<String>.new(), active: Option.None, score: Option.Some(1.125) }
     let normalized = fixture.normalize(post).unwrap()
     assert_eq(normalized.author, "🥕".to_string())
     assert_eq(normalized.active, Option.Some(true))
+    assert_eq(normalized.score, Option.Some(1.125))
     assert_eq(fixture.binary(List<u8>.from([0 as u8, 2, 255])).unwrap(), List<u8>.from([255 as u8, 2, 0]))
     println("native npm ok")
 }
 `);
   const exe = join(app,process.platform === "win32" ? "native.exe" : "native");
   run(compiler,["fetch",".","--offline"]);
+  run(compiler,["fetch",".","--locked","--offline"]);
   run(compiler,["build",".","--locked","--offline","-o",exe]);
   assert.match(run(exe,[]), /native npm ok/);
   await writeFile(source, `use fixture
@@ -203,9 +205,24 @@ js fn finish(): f64 {
     let ticket = unsafe { WAITING.unwrap() }
     fixture.poll_npm_ticket<f64>(ticket).unwrap().unwrap()
 }
+js fn begin_record(): i32 {
+    let post = fixture.Post { author: "🥕".to_string(), tags: List<String>.new(), active: Option.None, score: Option.Some(1.125) }
+    let mut pending = fixture.normalize(post).unwrap()
+    let ticket = pending.detach()
+    unsafe { WAITING = Option.Some(ticket) }
+    ticket.id()
+}
+js fn finish_record(): f64 {
+    let ticket = unsafe { WAITING.unwrap() }
+    let normalized = fixture.poll_npm_ticket<fixture.Post>(ticket).unwrap().unwrap()
+    assert_eq(normalized.author, "🥕".to_string())
+    assert_eq(normalized.active, Option.Some(true))
+    normalized.score.unwrap()
+}
 `);
   run(compiler,["fetch",".","--offline","--target","wasm32-browser"]);
   const wasm = join(app,"guest.wasm");
+  run(compiler,["fetch",".","--locked","--offline","--target","wasm32-browser"]);
   run(compiler,["build",".","--locked","--offline","--target","wasm32-browser","-o",wasm]);
   const {instantiate} = await import(pathToFileURL(join(app,"guest.mjs")).href);
   await assert.rejects(() => instantiate(undefined,{functions:{"npm.fixture.major": () => {}}}),/Reserved npm host function/);
@@ -213,6 +230,8 @@ js fn finish(): f64 {
   assert.equal(runner.run(),0);
   assert.equal(await runner.waitTask(runner.callExport("begin")), 1);
   assert.equal(runner.callExport("finish"),11);
+  assert.equal(await runner.waitTask(runner.callExport("begin_record")),1);
+  assert.equal(runner.callExport("finish_record"),1.125);
   runner.dispose();
 });
 

@@ -710,7 +710,13 @@ pub fn official_names() -> Vec<String> {
 /// package is loaded, so it cannot bring one in on its own (PKG18).
 pub fn implicit_official_deps(dir: &Path, manifest: &Manifest) -> Vec<String> {
     let cached = foreign_cache::load(dir, manifest, carrot_tir::target::current().triple());
-    implicit_official_deps_with(dir, manifest, &HashMap::new(), &cached.bindings)
+    implicit_official_deps_with(dir, manifest, &HashMap::new(), &cached.bindings, false)
+}
+
+/// The ordinary lockfile covers the potential dependency graph for all supported targets and never depends on
+/// local binding caches. Pin the bundled adapters of each declared foreign registry up front.
+pub fn lock_official_deps(dir: &Path, manifest: &Manifest) -> Vec<String> {
+    implicit_official_deps_with(dir, manifest, &HashMap::new(), &[], true)
 }
 
 /// [`implicit_official_deps`] with the text of files an editor has open, which replaces the copy on disk: the LSP
@@ -720,6 +726,7 @@ fn implicit_official_deps_with(
     manifest: &Manifest,
     texts: &HashMap<String, String>,
     generated: &[foreign_cache::Binding],
+    potential: bool,
 ) -> Vec<String> {
     let official = official_names();
     if official.is_empty() {
@@ -736,9 +743,10 @@ fn implicit_official_deps_with(
     let mut used = BTreeSet::new();
     let target = carrot_tir::target::current();
     // Common adapter dependencies must not appear/disappear when a generated source is (re)prepared.
-    for dependency in manifest.foreign.iter().filter(|dep| dep.kind.supports_target(target.triple())) {
+    for dependency in manifest.foreign.iter().filter(|dep| potential || dep.kind.supports_target(target.triple())) {
         use foreign::Kind;
         let adapters: &[&str] = match dependency.kind {
+            Kind::Npm if potential => &["browser", "javascript", "json"],
             Kind::Npm if target.is_browser() => &["browser", "json"],
             Kind::Npm => &["javascript"],
             Kind::Pypi => &["python"],
@@ -1018,7 +1026,7 @@ impl Loader {
         self.by_dir.insert(dir.clone(), id);
         let foreign = foreign_cache::load(&dir, &manifest, carrot_tir::target::current().triple());
         if manifest_path.file_name().is_some_and(|name| name == "carrot.toml") {
-            for name in implicit_official_deps_with(&dir, &manifest, &self.texts, &foreign.bindings) {
+            for name in implicit_official_deps_with(&dir, &manifest, &self.texts, &foreign.bindings, false) {
                 manifest.deps.push(official_dependency(name));
             }
         }

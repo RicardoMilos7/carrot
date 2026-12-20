@@ -168,6 +168,7 @@ pub(crate) fn run(argv: &[String], add: bool) -> ExitCode {
             locked: false,
             build: false,
             release: false,
+            sync_native: true,
         };
         let edit = Edit { before: &before, after: proposed.as_bytes() };
         prepare_or_edit(&project, &manifest, target.triple(), mode, Some(edit), resolve_provider)?;

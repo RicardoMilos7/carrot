@@ -179,6 +179,7 @@ crate::codec_enum!(BrowserOp {
     2 => ResultLen,
     3 => ResultRead,
     4 => Drop,
+    5 => ParseF64,
 });
 crate::codec_enum!(SimdOp {
     0 => Validate, 1 => Add, 2 => Sub, 3 => Mul, 4 => Div, 5 => Rem, 6 => Neg,
