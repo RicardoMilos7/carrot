@@ -3,8 +3,6 @@
 use std.env
 use std.time.{Duration, Instant, sleep}
 
-use window.{BackendKind, KeyCode, KeyState, NativeEventLoop, WindowConfig, WindowEvent, WindowId}
-
 use gpu.{
     Backend,
     BindGroup,
@@ -21,6 +19,7 @@ use gpu.{
 use graphics.{ColorType, Image, Rgba}
 use images
 use math.{Mat4f, Vec3f}
+use window.{BackendKind, KeyCode, KeyState, NativeEventLoop, WindowConfig, WindowEvent, WindowId}
 
 const BACKGROUND: u32 = 0x20182aff
 

@@ -5,11 +5,11 @@ version = 1
 [[package]]
 name = "gpu"
 version = "0.1.0"
-dependencies = ["window"]
+dependencies = ["window_handles"]
 
 [[package]]
-name = "window"
+name = "window_handles"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:d61eae03fd8a56c7ff2d210503863083221b3ed1b4e1141d3d88a2363601547c"
+checksum = "sha256:6988e7aceb3080682d521e80664106c841415fe69918bfa9c66bbded94441f07"
 dependencies = []

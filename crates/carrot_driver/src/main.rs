@@ -2992,6 +2992,7 @@ fn emit_program_cached(
         export_dynamic: program_options.export_dynamic && product == Product::Program,
         shared: product == Product::Library(library::Kind::Shared),
         drop_unused: opts.library_code == carrot_codegen::LibraryCode::Link,
+        browser_webgpu: platform::browser() && browser_wasm::uses_webgpu(loaded),
         version_script,
         ..program_options
     };
@@ -3370,6 +3371,8 @@ struct LinkOptions {
     drop_unused: bool,
     /// Which functions `export_dynamic` exports, when the program links library archives.
     version_script: Option<PathBuf>,
+    /// Bundle the official WebGPU host into this browser program's generated loader.
+    browser_webgpu: bool,
 }
 
 impl LinkOptions {
@@ -3386,6 +3389,7 @@ impl LinkOptions {
             shared: false,
             drop_unused: false,
             version_script: None,
+            browser_webgpu: false,
         }
     }
 }

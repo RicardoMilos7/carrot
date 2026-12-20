@@ -3,11 +3,12 @@ title: GPU Rendering and Compute
 description: Draw a frame, run a WGSL compute shader, and move data safely between Carrot and a GPU.
 ---
 
-Import `gpu` directly. The same program can use Vulkan, Metal, Direct3D 12
-or OpenGL/GLES, depending on the installed provider and driver. You don't
-need a window to render an image or dispatch a compute shader.
+Import `gpu` directly. Desktop programs can use Vulkan, Metal, Direct3D 12
+or OpenGL/GLES, depending on the installed provider and driver. On
+`wasm32-browser`, use [browser WebGPU](#run-in-a-browser) instead. You don't
+need a window or canvas to render an image or dispatch a compute shader.
 
-## Pick an adapter
+## Pick a desktop adapter
 
 Install [wgpu-native v29.0.1.1](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1).
 Set `CARROT_WGPU_LIBRARY` to the absolute path of the library, or put it
@@ -215,7 +216,59 @@ site. To inspect provider validation errors across several calls, pair
 `device.push_error_scope()` with `device.pop_error_scope()`. Individual
 operations still return their errors.
 
-On device loss, inspect `device.lost_message()`. Try `device.recreate()`
+On device loss, inspect `device.lost_message()`. On desktop, try `device.recreate()`
 to repeat the original selection and feature requests. If it succeeds,
 rebuild the surface, targets, pipelines and bindings. Their old device
 identity no longer matches the replacement.
+
+## Run in a browser
+
+Build your app with `carrot build --target wasm32-browser`. Serve its
+`.wasm` and generated `.mjs` together over HTTPS, or over HTTP on loopback
+for development. Browser builds use `Backend.WebGPU` (also selected by
+`Backend.Auto`) and do not load wgpu-native. A browser may expose
+`navigator.gpu` but offer no adapter for your request. Report that case to
+the user; there is no automatic WebGL or CPU canvas fallback.
+
+For presentation, give the generated loader a canvas under an explicit
+name. For offscreen computation or rendering, omit the `webgpu` option.
+To run a GPU-capable module without granting it GPU access, set
+`webgpu: false`. This example assumes an HTML page with
+`<canvas id="output"></canvas>` and the generated files for an app named
+`app`:
+
+```javascript
+import { instantiate } from "./app.mjs";
+
+const app = await instantiate(undefined, {
+  webgpu: { canvases: { main: document.querySelector("#output") } },
+});
+if (app.run() !== 0) throw new Error("Carrot startup failed");
+```
+
+Keep the instance alive while you drive the app. Call `app.dispose()`
+when the app is done. From Carrot, use `device.canvas_surface("main", width,
+height)` and present a render target to the returned surface. A canvas's
+backing size is in pixels, not CSS units; reconfigure it for your drawable
+size. Browser-owned canvas textures belong to the current frame. Keep
+reusable rendering resources and intermediate textures outside the frame
+instead.
+
+Keep WGSL shaders, resource descriptions, and command recording in Carrot.
+The main change from desktop is **when you get a result**:
+
+1. Select the backend with `Instance.new(Backend.WebGPU)`. Start with
+   `instance.request_adapter_browser()` rather than the blocking
+   `Device.open()` shortcut.
+2. Keep the request alive until it completes. If `poll()` returns
+   `Ok(None)`, let the guest return to JavaScript. The embedder can wait
+   with `await app.waitTask(ticketId)` using the request's `ticket_id()`,
+   then call your next guest export to poll it. A completed ticket can
+   still hold a GPU error. The loader never re-enters Carrot automatically.
+3. Use the ready adapter's `request_device_browser()` and the same pattern
+   to get a device. Buffer mapping and queue completion also need to let
+   the browser run its event loop. Don't spin inside a guest export.
+
+Rebuild device-owned resources after device loss. The
+[browser WebGPU rules](https://github.com/RicardoMilos7/carrot/blob/main/spec/gpu-webgpu.md)
+describe target limits, ownership, and how to verify the backend.

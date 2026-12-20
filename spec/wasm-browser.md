@@ -92,3 +92,7 @@ include Unicode and binary edge cases, signed/numeric values, a real
 DOM effect, promise fulfillment and rejection, opaque handles and
 bounds validation. A loader-only fixture proves the JavaScript ABI,
 not that the Carrot compiler can emit callers for it.
+
+The [browser WebGPU backend](gpu-webgpu.md) uses the same loader and
+cooperative completion model. Its graphics and compute work is submitted
+to the browser's GPU implementation, not to WASI or a native provider.

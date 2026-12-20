@@ -2,9 +2,8 @@
 use std.env
 use std.time.{Duration, Instant, sleep}
 
-use window.{BackendKind, KeyCode, KeyState, NativeEventLoop, WindowConfig, WindowEvent, WindowId}
-
 use gpu.{Backend, Device, Surface, SurfaceAlphaMode, SurfaceConfig, SurfaceFormat, SurfacePresentMode}
+use window.{BackendKind, KeyCode, KeyState, NativeEventLoop, WindowConfig, WindowEvent, WindowId}
 
 fn drive(host: &mut NativeEventLoop, window: WindowId, device: &mut Device, surface: &mut Surface, wait: bool): Result<
     (),

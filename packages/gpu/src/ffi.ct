@@ -8,6 +8,9 @@
 priv use std.cstring.CString
 priv use std.target.{Os, os}
 
+priv use ffi_web as web
+priv use ffi_web_core as web_core
+priv use ffi_web_render as web_render
 priv use shaders.{BLIT_SHADER, QUAD_SHADER, REPLACE_SHADER}
 priv use wgpu_bindings as wb
 priv use wgpu_procs as wp
@@ -784,7 +787,7 @@ priv unsafe fn loaded(): bool {
     true
 }
 
-priv unsafe fn cgp_error(): CPtr<CChar> {
+priv unsafe fn native_cgp_error(): CPtr<CChar> {
     unsafe { error_buffer() as CPtr<CChar> }
 }
 
@@ -919,55 +922,62 @@ priv unsafe fn release_raw(kind: u32, raw: CPtr<CVoid>) {
 }
 
 priv unsafe fn cgp_release(handle: CPtr<CVoid>) {
-    unsafe {
-        let p = procs_ptr()
-        let obj = handle as CPtr<Object>
-        if obj.is_null() || !dec_to_zero((&mut (*obj).refs) as CPtr<u32>) {
-            return
+    if web.WEBGPU {
+        if !handle.is_null() {
+            let header = format("{{\"op\":\"release\",\"id\":{}}}", web.web_id(handle))
+            let _ = web.web_call(header.as_str())
         }
-        let mut i: usize = 0
-        while i < (*obj).staged {
-            let staged_obj = *((*obj).staging + i)
-            (*staged_obj).pending -= 1
-            cgp_release(staged_obj as CPtr<CVoid>)
-            i += 1
-        }
-        free((*obj).staging as CPtr<u8>)
-        if !(*obj).mapping.is_null() {
-            (*p).BufferUnmap((*obj).raw as wb.WGPUBuffer)
-        }
-        i = 0
-        while i < 4 {
-            if !(*obj).paint[i].is_null() {
-                (*p).BindGroupRelease((*obj).paint[i])
+    } else {
+        unsafe {
+            let p = procs_ptr()
+            let obj = handle as CPtr<Object>
+            if obj.is_null() || !dec_to_zero((&mut (*obj).refs) as CPtr<u32>) {
+                return
             }
-            i += 1
+            let mut i: usize = 0
+            while i < (*obj).staged {
+                let staged_obj = *((*obj).staging + i)
+                (*staged_obj).pending -= 1
+                cgp_release(staged_obj as CPtr<CVoid>)
+                i += 1
+            }
+            free((*obj).staging as CPtr<u8>)
+            if !(*obj).mapping.is_null() {
+                (*p).BufferUnmap((*obj).raw as wb.WGPUBuffer)
+            }
+            i = 0
+            while i < 4 {
+                if !(*obj).paint[i].is_null() {
+                    (*p).BindGroupRelease((*obj).paint[i])
+                }
+                i += 1
+            }
+            if !(*obj).view.is_null() {
+                (*p).TextureViewRelease((*obj).view)
+            }
+            if !(*obj).source.is_null() {
+                (*p).BindGroupRelease((*obj).source)
+            }
+            if !(*obj).blit.is_null() {
+                (*p).RenderPipelineRelease((*obj).blit)
+            }
+            free((*obj).surface_state as CPtr<u8>)
+            release_raw((*obj).kind, (*obj).raw)
+            i = 0
+            while i < (*obj).layout_count {
+                cgp_release(*((*obj).layouts + i) as CPtr<CVoid>)
+                i += 1
+            }
+            free((*obj).layouts as CPtr<u8>)
+            free((*obj).dynamic_buffers as CPtr<u8>)
+            free((*obj).static_uniforms as CPtr<u8>)
+            free((*obj).additional_inputs as CPtr<u8>)
+            free((*obj).additional_vertex_bytes as CPtr<u8>)
+            cgp_release((*obj).vertex_pipeline as CPtr<CVoid>)
+            release_context((*obj).ctx)
+            cgp_release((*obj).parent as CPtr<CVoid>)
+            free(obj as CPtr<u8>)
         }
-        if !(*obj).view.is_null() {
-            (*p).TextureViewRelease((*obj).view)
-        }
-        if !(*obj).source.is_null() {
-            (*p).BindGroupRelease((*obj).source)
-        }
-        if !(*obj).blit.is_null() {
-            (*p).RenderPipelineRelease((*obj).blit)
-        }
-        free((*obj).surface_state as CPtr<u8>)
-        release_raw((*obj).kind, (*obj).raw)
-        i = 0
-        while i < (*obj).layout_count {
-            cgp_release(*((*obj).layouts + i) as CPtr<CVoid>)
-            i += 1
-        }
-        free((*obj).layouts as CPtr<u8>)
-        free((*obj).dynamic_buffers as CPtr<u8>)
-        free((*obj).static_uniforms as CPtr<u8>)
-        free((*obj).additional_inputs as CPtr<u8>)
-        free((*obj).additional_vertex_bytes as CPtr<u8>)
-        cgp_release((*obj).vertex_pipeline as CPtr<CVoid>)
-        release_context((*obj).ctx)
-        cgp_release((*obj).parent as CPtr<CVoid>)
-        free(obj as CPtr<u8>)
     }
 }
 
@@ -979,11 +989,15 @@ priv unsafe fn retain(obj: CPtr<Object>): CPtr<Object> {
 }
 
 priv unsafe fn cgp_raw(object: CPtr<CVoid>): CPtr<CVoid> {
-    unsafe {
-        if object.is_null() {
-            return CPtr.null()
+    if web.WEBGPU {
+        CPtr.null()
+    } else {
+        unsafe {
+            if object.is_null() {
+                return CPtr.null()
+            }
+            (*((object as CPtr<Object>))).raw
         }
-        (*((object as CPtr<Object>))).raw
     }
 }
 
@@ -992,7 +1006,7 @@ priv unsafe fn next_id(): u64 {
     __atomic_add_u64((&mut (*state).next_id) as CPtr<u64>, 1) + 1
 }
 
-priv unsafe fn cgp_id(object: CPtr<CVoid>): usize {
+priv unsafe fn native_cgp_id(object: CPtr<CVoid>): usize {
     unsafe {
         if object.is_null() {
             return 0
@@ -1129,7 +1143,7 @@ priv c fn on_lost(
     }
 }
 
-priv unsafe fn cgp_health(device: CPtr<CVoid>): i32 {
+priv unsafe fn native_cgp_health(device: CPtr<CVoid>): i32 {
     unsafe {
         let obj = device as CPtr<Object>
         let ctx = (*obj).ctx
@@ -1183,27 +1197,31 @@ priv unsafe fn adapter_info(obj: CPtr<Object>): (i32, i32) {
 }
 
 priv unsafe fn cgp_backend(object: CPtr<CVoid>): i32 {
-    unsafe {
-        let (backend, _software) = adapter_info(object as CPtr<Object>)
-        backend
+    if web.WEBGPU {
+        5
+    } else {
+        unsafe {
+            let (backend, _software) = adapter_info(object as CPtr<Object>)
+            backend
+        }
     }
 }
 
-priv unsafe fn cgp_software(object: CPtr<CVoid>): i32 {
+priv unsafe fn native_cgp_software(object: CPtr<CVoid>): i32 {
     unsafe {
         let (_backend, software) = adapter_info(object as CPtr<Object>)
         software
     }
 }
 
-priv unsafe fn cgp_name(object: CPtr<CVoid>): CPtr<CChar> {
+priv unsafe fn native_cgp_name(object: CPtr<CVoid>): CPtr<CChar> {
     unsafe {
         let _ = adapter_info(object as CPtr<Object>)
         (*global_state()).adapter_name as CPtr<CChar>
     }
 }
 
-priv unsafe fn cgp_features(handle: CPtr<CVoid>): u32 {
+priv unsafe fn native_cgp_features(handle: CPtr<CVoid>): u32 {
     unsafe {
         let p = procs_ptr()
         let obj = handle as CPtr<Object>
@@ -1284,7 +1302,7 @@ priv unsafe fn limit_of(limits: wb.WGPULimits, field: u32): u64 {
     }
 }
 
-priv unsafe fn cgp_limit(handle: CPtr<CVoid>, field: u32): u64 {
+priv unsafe fn native_cgp_limit(handle: CPtr<CVoid>, field: u32): u64 {
     unsafe {
         let p = procs_ptr()
         let obj = handle as CPtr<Object>
@@ -1304,7 +1322,7 @@ priv unsafe fn write_limit(out: CPtr<u64>, index: usize, value: u64) {
     *(out + index) = value
 }
 
-priv unsafe fn cgp_resource_limits(handle: CPtr<CVoid>, out: CPtr<u64>, count: usize): i32 {
+priv unsafe fn native_cgp_resource_limits(handle: CPtr<CVoid>, out: CPtr<u64>, count: usize): i32 {
     unsafe {
         let p = procs_ptr()
         let obj = handle as CPtr<Object>
@@ -1362,39 +1380,44 @@ priv unsafe fn cgp_resource_limits(handle: CPtr<CVoid>, out: CPtr<u64>, count: u
 }
 
 priv unsafe fn cgp_instance(backend: i32, debug: i32): CPtr<CVoid> {
-    if !loaded() {
-        return CPtr.null()
-    }
-    if backend < 0 || backend >= 5 {
-        return fail("invalid backend")
-    }
-    unsafe {
-        let p = procs_ptr()
-        let extra = calloc(1, wb.WGPUInstanceExtras.size()) as CPtr<wb.WGPUInstanceExtras>
-        let desc = calloc(1, wb.WGPUInstanceDescriptor.size()) as CPtr<wb.WGPUInstanceDescriptor>
-        (*extra).chain.sType = wb.WGPUSType_InstanceExtras
-        if backend == 1 {
-            (*extra).backends = wb.WGPUInstanceBackend_Vulkan
-        } else if backend == 2 {
-            (*extra).backends = wb.WGPUInstanceBackend_Metal
-        } else if backend == 3 {
-            (*extra).backends = wb.WGPUInstanceBackend_DX12
-        } else if backend == 4 {
-            (*extra).backends = wb.WGPUInstanceBackend_GL
+    if web.WEBGPU {
+        let header = format("{{\"op\":\"instance\",\"backend\":{},\"validation\":{}}}", backend, debug != 0)
+        web.web_handle(header.as_str())
+    } else {
+        if !loaded() {
+            return CPtr.null()
         }
-        (*extra).flags = wb.WGPUInstanceFlag_ValidationIndirectCall
-        if debug != 0 {
-            (*extra).flags = (*extra).flags | wb.WGPUInstanceFlag_Debugging
+        if backend < 0 || backend >= 5 {
+            return fail("invalid backend")
         }
-        (*desc).nextInChain = extra as CPtr<wb.WGPUChainedStruct>
-        let raw = (*p).CreateInstance(desc) as CPtr<CVoid>
-        free(desc as CPtr<u8>)
-        free(extra as CPtr<u8>)
-        let instance = wrap(CPtr<Context>.null(), KIND_INSTANCE, raw)
-        if !instance.is_null() {
-            (*instance).flags = backend as u32
+        unsafe {
+            let p = procs_ptr()
+            let extra = calloc(1, wb.WGPUInstanceExtras.size()) as CPtr<wb.WGPUInstanceExtras>
+            let desc = calloc(1, wb.WGPUInstanceDescriptor.size()) as CPtr<wb.WGPUInstanceDescriptor>
+            (*extra).chain.sType = wb.WGPUSType_InstanceExtras
+            if backend == 1 {
+                (*extra).backends = wb.WGPUInstanceBackend_Vulkan
+            } else if backend == 2 {
+                (*extra).backends = wb.WGPUInstanceBackend_Metal
+            } else if backend == 3 {
+                (*extra).backends = wb.WGPUInstanceBackend_DX12
+            } else if backend == 4 {
+                (*extra).backends = wb.WGPUInstanceBackend_GL
+            }
+            (*extra).flags = wb.WGPUInstanceFlag_ValidationIndirectCall
+            if debug != 0 {
+                (*extra).flags = (*extra).flags | wb.WGPUInstanceFlag_Debugging
+            }
+            (*desc).nextInChain = extra as CPtr<wb.WGPUChainedStruct>
+            let raw = (*p).CreateInstance(desc) as CPtr<CVoid>
+            free(desc as CPtr<u8>)
+            free(extra as CPtr<u8>)
+            let instance = wrap(CPtr<Context>.null(), KIND_INSTANCE, raw)
+            if !instance.is_null() {
+                (*instance).flags = backend as u32
+            }
+            instance as CPtr<CVoid>
         }
-        instance as CPtr<CVoid>
     }
 }
 
@@ -1418,7 +1441,7 @@ priv unsafe fn set_job_status(job: CPtr<Job>, value: i32) {
     store_u32((&mut (*job).status) as CPtr<u32>, value as u32)
 }
 
-priv unsafe fn cgp_close_job(ptr: CPtr<CVoid>) {
+priv unsafe fn native_cgp_close_job(ptr: CPtr<CVoid>) {
     unsafe {
         if ptr.is_null() {
             return
@@ -1439,7 +1462,7 @@ priv unsafe fn complete(job: CPtr<Job>, ok: bool) {
     cgp_close_job(job as CPtr<CVoid>)
 }
 
-priv unsafe fn cgp_check_job(ptr: CPtr<CVoid>): i32 {
+priv unsafe fn native_cgp_check_job(ptr: CPtr<CVoid>): i32 {
     unsafe {
         let job = ptr as CPtr<Job>
         let ctx = (*(*job).owner).ctx
@@ -1465,7 +1488,7 @@ priv unsafe fn cgp_check_job(ptr: CPtr<CVoid>): i32 {
     }
 }
 
-priv unsafe fn cgp_take(ptr: CPtr<CVoid>): CPtr<CVoid> {
+priv unsafe fn native_cgp_take(ptr: CPtr<CVoid>): CPtr<CVoid> {
     unsafe {
         let job = ptr as CPtr<Job>
         let out = (*job).result
@@ -1561,7 +1584,7 @@ priv unsafe fn enumerate_adapters(job: CPtr<Job>) {
     }
 }
 
-priv unsafe fn cgp_adapter_count(list: CPtr<CVoid>): usize {
+priv unsafe fn native_cgp_adapter_count(list: CPtr<CVoid>): usize {
     unsafe {
         let owner = list as CPtr<Object>
         let adapters = (*owner).raw as CPtr<Adapters>
@@ -1569,7 +1592,7 @@ priv unsafe fn cgp_adapter_count(list: CPtr<CVoid>): usize {
     }
 }
 
-priv unsafe fn cgp_adapter_take(list: CPtr<CVoid>, index: usize): CPtr<CVoid> {
+priv unsafe fn native_cgp_adapter_take(list: CPtr<CVoid>, index: usize): CPtr<CVoid> {
     unsafe {
         let owner = list as CPtr<Object>
         let adapters = (*owner).raw as CPtr<Adapters>
@@ -1689,7 +1712,7 @@ priv unsafe fn open_device(job: CPtr<Job>) {
     release_context(ctx)
 }
 
-priv unsafe fn cgp_drive(ptr: CPtr<CVoid>) {
+priv unsafe fn native_cgp_drive(ptr: CPtr<CVoid>) {
     unsafe {
         let job = ptr as CPtr<Job>
         if job_status(job) != 0 {
@@ -1715,7 +1738,7 @@ priv unsafe fn cgp_drive(ptr: CPtr<CVoid>) {
     }
 }
 
-priv unsafe fn cgp_enumerate(instance: CPtr<CVoid>): CPtr<CVoid> {
+priv unsafe fn native_cgp_enumerate(instance: CPtr<CVoid>): CPtr<CVoid> {
     unsafe {
         let job = new_job(instance as CPtr<Object>)
         if job.is_null() {
@@ -1726,7 +1749,7 @@ priv unsafe fn cgp_enumerate(instance: CPtr<CVoid>): CPtr<CVoid> {
     }
 }
 
-priv unsafe fn cgp_request_adapter(instance: CPtr<CVoid>, power: i32, fallback: i32): CPtr<CVoid> {
+priv unsafe fn native_cgp_request_adapter(instance: CPtr<CVoid>, power: i32, fallback: i32): CPtr<CVoid> {
     unsafe {
         let job = new_job(instance as CPtr<Object>)
         if job.is_null() {
@@ -1738,7 +1761,7 @@ priv unsafe fn cgp_request_adapter(instance: CPtr<CVoid>, power: i32, fallback: 
     }
 }
 
-priv unsafe fn cgp_request_device(adapter: CPtr<CVoid>, required: u32, max_buffer: u64): CPtr<CVoid> {
+priv unsafe fn native_cgp_request_device(adapter: CPtr<CVoid>, required: u32, max_buffer: u64): CPtr<CVoid> {
     if (required & !cgp_features(adapter)) != 0 {
         return fail("requested feature not available on this adapter")
     }
@@ -1756,7 +1779,7 @@ priv unsafe fn cgp_request_device(adapter: CPtr<CVoid>, required: u32, max_buffe
     }
 }
 
-priv unsafe fn cgp_queue(device: CPtr<CVoid>): CPtr<CVoid> {
+priv unsafe fn native_cgp_queue(device: CPtr<CVoid>): CPtr<CVoid> {
     unsafe {
         let obj = device as CPtr<Object>
         let ctx = (*obj).ctx
@@ -1802,7 +1825,7 @@ priv unsafe fn shader(ctx: CPtr<Context>, code: CPtr<CChar>, count: usize): wb.W
     module
 }
 
-priv unsafe fn cgp_shader(device: CPtr<CVoid>, source: CPtr<u8>, count: usize): CPtr<CVoid> {
+priv unsafe fn native_cgp_shader(device: CPtr<CVoid>, source: CPtr<u8>, count: usize): CPtr<CVoid> {
     unsafe {
         let ctx = (*(device as CPtr<Object>)).ctx
         let module = shader(ctx, source as CPtr<CChar>, count)
@@ -1858,7 +1881,7 @@ priv c fn mapped(
     }
 }
 
-priv unsafe fn cgp_map(buffer: CPtr<CVoid>, write: i32): CPtr<CVoid> {
+priv unsafe fn native_cgp_map(buffer: CPtr<CVoid>, write: i32): CPtr<CVoid> {
     unsafe {
         let obj = buffer as CPtr<Object>
         let ctx = (*obj).ctx
@@ -1899,7 +1922,7 @@ priv unsafe fn cgp_map(buffer: CPtr<CVoid>, write: i32): CPtr<CVoid> {
     }
 }
 
-priv unsafe fn cgp_mapped(buffer: CPtr<CVoid>): CPtr<u8> {
+priv unsafe fn native_cgp_mapped(buffer: CPtr<CVoid>): CPtr<u8> {
     unsafe {
         let obj = buffer as CPtr<Object>
         if (*obj).mapping.is_null() {
@@ -1914,7 +1937,7 @@ priv unsafe fn cgp_mapped(buffer: CPtr<CVoid>): CPtr<u8> {
     }
 }
 
-priv unsafe fn cgp_unmap(buffer: CPtr<CVoid>): i32 {
+priv unsafe fn native_cgp_unmap(buffer: CPtr<CVoid>): i32 {
     unsafe {
         let obj = buffer as CPtr<Object>
         if (*obj).mapping.is_null() {
@@ -1949,7 +1972,7 @@ priv c fn submitted(
     }
 }
 
-priv unsafe fn cgp_submitted(queue: CPtr<CVoid>): CPtr<CVoid> {
+priv unsafe fn native_cgp_submitted(queue: CPtr<CVoid>): CPtr<CVoid> {
     unsafe {
         let obj = queue as CPtr<Object>
         let ctx = (*obj).ctx
@@ -2109,7 +2132,7 @@ priv unsafe fn texture_levels(
     }
 }
 
-priv unsafe fn cgp_texture_config(
+priv unsafe fn native_cgp_texture_config(
     device: CPtr<CVoid>,
     width: u32,
     height: u32,
@@ -2120,7 +2143,7 @@ priv unsafe fn cgp_texture_config(
     texture_levels(device, width, height, format, usage, alpha, 1, 1)
 }
 
-priv unsafe fn cgp_multisampled_color(
+priv unsafe fn native_cgp_multisampled_color(
     device: CPtr<CVoid>,
     width: u32,
     height: u32,
@@ -2142,7 +2165,7 @@ priv unsafe fn cgp_multisampled_color(
     )
 }
 
-priv unsafe fn cgp_texture_mips(
+priv unsafe fn native_cgp_texture_mips(
     device: CPtr<CVoid>,
     width: u32,
     height: u32,
@@ -2303,7 +2326,7 @@ priv unsafe fn upload_packed_sample(
     }
 }
 
-priv unsafe fn cgp_r8_mask(
+priv unsafe fn native_cgp_r8_mask(
     device: CPtr<CVoid>,
     width: u32,
     height: u32,
@@ -2313,7 +2336,7 @@ priv unsafe fn cgp_r8_mask(
     packed_sample_texture(device, width, height, bytes, count, false)
 }
 
-priv unsafe fn cgp_upload_r8_mask(
+priv unsafe fn native_cgp_upload_r8_mask(
     device: CPtr<CVoid>,
     texture: CPtr<CVoid>,
     bytes: CPtr<u8>,
@@ -2322,7 +2345,7 @@ priv unsafe fn cgp_upload_r8_mask(
     upload_packed_sample(device, texture, bytes, count, false)
 }
 
-priv unsafe fn cgp_rg8_texture(
+priv unsafe fn native_cgp_rg8_texture(
     device: CPtr<CVoid>,
     width: u32,
     height: u32,
@@ -2332,7 +2355,7 @@ priv unsafe fn cgp_rg8_texture(
     packed_sample_texture(device, width, height, bytes, count, true)
 }
 
-priv unsafe fn cgp_upload_rg8_texture(
+priv unsafe fn native_cgp_upload_rg8_texture(
     device: CPtr<CVoid>,
     texture: CPtr<CVoid>,
     bytes: CPtr<u8>,
@@ -2341,7 +2364,7 @@ priv unsafe fn cgp_upload_rg8_texture(
     upload_packed_sample(device, texture, bytes, count, true)
 }
 
-priv unsafe fn cgp_bc1_mips(device: CPtr<CVoid>, width: u32, height: u32, levels: u32): CPtr<CVoid> {
+priv unsafe fn native_cgp_bc1_mips(device: CPtr<CVoid>, width: u32, height: u32, levels: u32): CPtr<CVoid> {
     unsafe {
         let owner = device as CPtr<Object>
         if owner.is_null() || (*owner).kind != KIND_DEVICE || (*owner).ctx.is_null() {
@@ -2375,7 +2398,7 @@ priv unsafe fn cgp_bc1_mips(device: CPtr<CVoid>, width: u32, height: u32, levels
     }
 }
 
-priv unsafe fn cgp_view(texture: CPtr<CVoid>): CPtr<CVoid> {
+priv unsafe fn native_cgp_view(texture: CPtr<CVoid>): CPtr<CVoid> {
     unsafe {
         let tex = texture as CPtr<Object>
         let ctx = (*tex).ctx
@@ -2424,7 +2447,7 @@ priv unsafe fn sampler_new(ctx: CPtr<Context>, linear: i32): wb.WGPUSampler {
     (*p).DeviceCreateSampler((*ctx).device, (&mut desc) as CPtr<wb.WGPUSamplerDescriptor>) as wb.WGPUSampler
 }
 
-priv unsafe fn cgp_sampler(device: CPtr<CVoid>, linear: i32): CPtr<CVoid> {
+priv unsafe fn native_cgp_sampler(device: CPtr<CVoid>, linear: i32): CPtr<CVoid> {
     unsafe {
         let ctx = (*(device as CPtr<Object>)).ctx
         if !alive(ctx) {
@@ -2498,7 +2521,7 @@ priv unsafe fn sampler_descriptor(
     }
 }
 
-priv unsafe fn cgp_sampler_config(
+priv unsafe fn native_cgp_sampler_config(
     device: CPtr<CVoid>,
     options: CPtr<u32>,
     count: usize,
@@ -2599,7 +2622,7 @@ priv unsafe fn upload_level_region(
     }
 }
 
-priv unsafe fn cgp_upload_region(
+priv unsafe fn native_cgp_upload_region(
     device: CPtr<CVoid>,
     texture: CPtr<CVoid>,
     x: u32,
@@ -2613,7 +2636,7 @@ priv unsafe fn cgp_upload_region(
     upload_level_region(device, texture, 0, x, y, width, height, bytes, count, stride)
 }
 
-priv unsafe fn cgp_upload_mip(
+priv unsafe fn native_cgp_upload_mip(
     device: CPtr<CVoid>,
     texture: CPtr<CVoid>,
     level: u32,
@@ -2636,11 +2659,11 @@ priv unsafe fn cgp_upload_mip(
     }
 }
 
-priv unsafe fn cgp_upload(device: CPtr<CVoid>, texture: CPtr<CVoid>, bytes: CPtr<u8>, count: usize): i32 {
+priv unsafe fn native_cgp_upload(device: CPtr<CVoid>, texture: CPtr<CVoid>, bytes: CPtr<u8>, count: usize): i32 {
     cgp_upload_mip(device, texture, 0, bytes, count)
 }
 
-priv unsafe fn cgp_upload_bc1_mip(
+priv unsafe fn native_cgp_upload_bc1_mip(
     device: CPtr<CVoid>,
     texture: CPtr<CVoid>,
     level: u32,
@@ -2733,7 +2756,7 @@ priv unsafe fn pitch(width: u32): u32 {
     (width * 4 + 255) & 4294967040
 }
 
-priv unsafe fn cgp_download(device: CPtr<CVoid>, texture: CPtr<CVoid>): CPtr<CVoid> {
+priv unsafe fn native_cgp_download(device: CPtr<CVoid>, texture: CPtr<CVoid>): CPtr<CVoid> {
     unsafe {
         let ctx = (*(device as CPtr<Object>)).ctx
         let tex = texture as CPtr<Object>
@@ -2788,7 +2811,7 @@ priv unsafe fn unpremultiply(value: u8, alpha: u8): u8 {
     }
 }
 
-priv unsafe fn cgp_unpack(staging: CPtr<CVoid>, bytes: CPtr<u8>, count: usize): i32 {
+priv unsafe fn native_cgp_unpack(staging: CPtr<CVoid>, bytes: CPtr<u8>, count: usize): i32 {
     unsafe {
         let obj = staging as CPtr<Object>
         if count != (*obj).width as usize * (*obj).height as usize * 4 {
@@ -3146,7 +3169,7 @@ priv unsafe fn begin_color(
     pass
 }
 
-priv unsafe fn cgp_paint_regions_blended(
+priv unsafe fn native_cgp_paint_regions_blended(
     device: CPtr<CVoid>,
     target: CPtr<CVoid>,
     atlases: CPtr<CPtr<CVoid>>,
@@ -3340,7 +3363,7 @@ priv unsafe fn cgp_paint_regions_blended(
     }
 }
 
-priv unsafe fn cgp_paint_regions_filtered(
+priv unsafe fn native_cgp_paint_regions_filtered(
     device: CPtr<CVoid>,
     target: CPtr<CVoid>,
     atlases: CPtr<CPtr<CVoid>>,
@@ -3374,7 +3397,7 @@ priv unsafe fn cgp_paint_regions_filtered(
 }
 
 // lint: allow(dead_code)
-priv unsafe fn cgp_paint_regions(
+priv unsafe fn native_cgp_paint_regions(
     device: CPtr<CVoid>,
     target: CPtr<CVoid>,
     atlases: CPtr<CPtr<CVoid>>,
@@ -3405,7 +3428,7 @@ priv unsafe fn cgp_paint_regions(
     )
 }
 
-priv unsafe fn cgp_draw_filtered(
+priv unsafe fn native_cgp_draw_filtered(
     device: CPtr<CVoid>,
     target: CPtr<CVoid>,
     atlas: CPtr<CVoid>,
@@ -3433,7 +3456,7 @@ priv unsafe fn cgp_draw_filtered(
     )
 }
 
-priv unsafe fn cgp_draw(
+priv unsafe fn native_cgp_draw(
     device: CPtr<CVoid>,
     target: CPtr<CVoid>,
     atlas: CPtr<CVoid>,
@@ -3552,7 +3575,7 @@ priv unsafe fn get_surface_caps(surface: CPtr<Object>, caps: CPtr<wb.WGPUSurface
     true
 }
 
-priv unsafe fn cgp_surface_caps(handle: CPtr<CVoid>, out: CPtr<u32>, count: usize): i32 {
+priv unsafe fn native_cgp_surface_caps(handle: CPtr<CVoid>, out: CPtr<u32>, count: usize): i32 {
     unsafe {
         let surface = handle as CPtr<Object>
         if out.is_null() || count != 4 {
@@ -3815,7 +3838,7 @@ priv unsafe fn create_surface(
 }
 
 // lint: allow(dead_code)
-priv unsafe fn cgp_surface(
+priv unsafe fn native_cgp_surface(
     device: CPtr<CVoid>,
     platform: i32,
     display: u64,
@@ -3827,7 +3850,7 @@ priv unsafe fn cgp_surface(
     unsafe { create_surface(device, platform, display, window, width, height, options) }
 }
 
-priv unsafe fn cgp_surface_with(
+priv unsafe fn native_cgp_surface_with(
     device: CPtr<CVoid>,
     platform: i32,
     display: u64,
@@ -3851,7 +3874,7 @@ priv unsafe fn cgp_surface_with(
     }
 }
 
-priv unsafe fn cgp_surface_settings(handle: CPtr<CVoid>, out: CPtr<u32>, count: usize): i32 {
+priv unsafe fn native_cgp_surface_settings(handle: CPtr<CVoid>, out: CPtr<u32>, count: usize): i32 {
     unsafe {
         let surface = handle as CPtr<Object>
         if out.is_null() || count != 6 {
@@ -3879,7 +3902,7 @@ priv unsafe fn cgp_surface_settings(handle: CPtr<CVoid>, out: CPtr<u32>, count: 
     }
 }
 
-priv unsafe fn cgp_resize(surface: CPtr<CVoid>, device: CPtr<CVoid>, width: u32, height: u32): i32 {
+priv unsafe fn native_cgp_resize(surface: CPtr<CVoid>, device: CPtr<CVoid>, width: u32, height: u32): i32 {
     unsafe {
         if !same_device((*(device as CPtr<Object>)).ctx, surface as CPtr<Object>) {
             return 0
@@ -3933,7 +3956,7 @@ priv unsafe fn blit_to_view(dst: CPtr<Object>, view: wb.WGPUTextureView): bool {
     finish_submit(ctx, encoder)
 }
 
-priv unsafe fn cgp_present(surface: CPtr<CVoid>, device: CPtr<CVoid>, target: CPtr<CVoid>): i32 {
+priv unsafe fn native_cgp_present(surface: CPtr<CVoid>, device: CPtr<CVoid>, target: CPtr<CVoid>): i32 {
     unsafe {
         let dst = surface as CPtr<Object>
         let src = target as CPtr<Object>
@@ -4033,7 +4056,7 @@ priv unsafe fn range_ok(obj: CPtr<Object>, offset: u64, count: u64): bool {
     unsafe { offset <= (*obj).size && count <= (*obj).size - offset }
 }
 
-priv unsafe fn cgp_buffer(device: CPtr<CVoid>, size: u64, usage: u32): CPtr<CVoid> {
+priv unsafe fn native_cgp_buffer(device: CPtr<CVoid>, size: u64, usage: u32): CPtr<CVoid> {
     unsafe {
         let allowed: u32 = 511 | (wb.WGPUBufferUsage_QueryResolve as u32)
         if usage == 0 || (usage & !allowed) != 0 || (size % 4) != 0 {
@@ -4053,7 +4076,7 @@ priv unsafe fn cgp_buffer(device: CPtr<CVoid>, size: u64, usage: u32): CPtr<CVoi
     }
 }
 
-priv unsafe fn cgp_write(
+priv unsafe fn native_cgp_write(
     queue: CPtr<CVoid>,
     buffer: CPtr<CVoid>,
     offset: u64,
@@ -4085,7 +4108,7 @@ priv unsafe fn cgp_write(
     }
 }
 
-priv unsafe fn cgp_write_map(buffer: CPtr<CVoid>, offset: u64, data: CPtr<u8>, count: usize): i32 {
+priv unsafe fn native_cgp_write_map(buffer: CPtr<CVoid>, offset: u64, data: CPtr<u8>, count: usize): i32 {
     unsafe {
         let obj = buffer as CPtr<Object>
         if (*obj).mapping.is_null()
@@ -4101,7 +4124,7 @@ priv unsafe fn cgp_write_map(buffer: CPtr<CVoid>, offset: u64, data: CPtr<u8>, c
     }
 }
 
-priv unsafe fn cgp_encoder(device: CPtr<CVoid>): CPtr<CVoid> {
+priv unsafe fn native_cgp_encoder(device: CPtr<CVoid>): CPtr<CVoid> {
     unsafe {
         let ctx = (*(device as CPtr<Object>)).ctx
         if !alive(ctx) {
@@ -4142,7 +4165,7 @@ priv unsafe fn stage(encoder: CPtr<Object>, buffer: CPtr<Object>): bool {
     true
 }
 
-priv unsafe fn cgp_clear_buffer(encoder: CPtr<CVoid>, buffer: CPtr<CVoid>, offset: u64, size: u64): i32 {
+priv unsafe fn native_cgp_clear_buffer(encoder: CPtr<CVoid>, buffer: CPtr<CVoid>, offset: u64, size: u64): i32 {
     unsafe {
         let cmd = encoder as CPtr<Object>
         let dst = buffer as CPtr<Object>
@@ -4170,7 +4193,7 @@ priv unsafe fn cgp_clear_buffer(encoder: CPtr<CVoid>, buffer: CPtr<CVoid>, offse
     }
 }
 
-priv unsafe fn cgp_copy_buffer(
+priv unsafe fn native_cgp_copy_buffer(
     encoder: CPtr<CVoid>,
     src: CPtr<CVoid>,
     src_offset: u64,
@@ -4219,7 +4242,7 @@ priv unsafe fn cgp_copy_buffer(
     }
 }
 
-priv unsafe fn cgp_copy_pixels(
+priv unsafe fn native_cgp_copy_pixels(
     encoder: CPtr<CVoid>,
     texture: CPtr<CVoid>,
     buffer: CPtr<CVoid>,
@@ -4282,7 +4305,7 @@ priv unsafe fn cgp_copy_pixels(
     }
 }
 
-priv unsafe fn cgp_copy_texture(encoder: CPtr<CVoid>, src: CPtr<CVoid>, dst: CPtr<CVoid>): i32 {
+priv unsafe fn native_cgp_copy_texture(encoder: CPtr<CVoid>, src: CPtr<CVoid>, dst: CPtr<CVoid>): i32 {
     unsafe {
         let cmd = encoder as CPtr<Object>
         let a = src as CPtr<Object>
@@ -4324,7 +4347,7 @@ priv unsafe fn cgp_copy_texture(encoder: CPtr<CVoid>, src: CPtr<CVoid>, dst: CPt
     }
 }
 
-priv unsafe fn cgp_finish(encoder: CPtr<CVoid>): CPtr<CVoid> {
+priv unsafe fn native_cgp_finish(encoder: CPtr<CVoid>): CPtr<CVoid> {
     unsafe {
         let cmd = encoder as CPtr<Object>
         let ctx = (*cmd).ctx
@@ -4344,7 +4367,7 @@ priv unsafe fn cgp_finish(encoder: CPtr<CVoid>): CPtr<CVoid> {
     }
 }
 
-priv unsafe fn cgp_submit(queue: CPtr<CVoid>, commands: CPtr<CVoid>): i32 {
+priv unsafe fn native_cgp_submit(queue: CPtr<CVoid>, commands: CPtr<CVoid>): i32 {
     unsafe {
         let cmd = commands as CPtr<Object>
         let ctx = (*(queue as CPtr<Object>)).ctx
@@ -4362,7 +4385,7 @@ priv unsafe fn cgp_submit(queue: CPtr<CVoid>, commands: CPtr<CVoid>): i32 {
     }
 }
 
-priv unsafe fn cgp_push_scope(device: CPtr<CVoid>): i32 {
+priv unsafe fn native_cgp_push_scope(device: CPtr<CVoid>): i32 {
     unsafe {
         let ctx = (*(device as CPtr<Object>)).ctx
         if !healthy(ctx) {
@@ -4387,7 +4410,7 @@ priv unsafe fn cgp_push_scope(device: CPtr<CVoid>): i32 {
     }
 }
 
-priv unsafe fn cgp_pop_scope(device: CPtr<CVoid>): i32 {
+priv unsafe fn native_cgp_pop_scope(device: CPtr<CVoid>): i32 {
     unsafe {
         let ctx = (*(device as CPtr<Object>)).ctx
         if !alive(ctx) {
@@ -4415,7 +4438,7 @@ priv unsafe fn cgp_pop_scope(device: CPtr<CVoid>): i32 {
     }
 }
 
-priv unsafe fn cgp_lost(device: CPtr<CVoid>): CPtr<CChar> {
+priv unsafe fn native_cgp_lost(device: CPtr<CVoid>): CPtr<CChar> {
     unsafe {
         let ctx = (*(device as CPtr<Object>)).ctx
         if *((*ctx).lost) != 0 {
@@ -4426,14 +4449,14 @@ priv unsafe fn cgp_lost(device: CPtr<CVoid>): CPtr<CChar> {
     }
 }
 
-priv unsafe fn cgp_timestamp_period(raw_queue: CPtr<CVoid>): f32 {
+priv unsafe fn native_cgp_timestamp_period(raw_queue: CPtr<CVoid>): f32 {
     unsafe {
         let p = procs_ptr()
         (*p).QueueGetTimestampPeriod(raw_queue as wb.WGPUQueue)
     }
 }
 
-priv unsafe fn cgp_queue_timestamp_period(queue: CPtr<CVoid>): f32 {
+priv unsafe fn native_cgp_queue_timestamp_period(queue: CPtr<CVoid>): f32 {
     unsafe {
         let obj = queue as CPtr<Object>
         let ctx = (*obj).ctx
@@ -4458,7 +4481,7 @@ priv unsafe fn cgp_queue_timestamp_period(queue: CPtr<CVoid>): f32 {
     }
 }
 
-priv unsafe fn cgp_timestamp_queries(device: CPtr<CVoid>, count: u32): CPtr<CVoid> {
+priv unsafe fn native_cgp_timestamp_queries(device: CPtr<CVoid>, count: u32): CPtr<CVoid> {
     unsafe {
         let ctx = (*(device as CPtr<Object>)).ctx
         if !alive(ctx) {
@@ -4505,7 +4528,7 @@ priv unsafe fn timestamp_pair(
     true
 }
 
-priv unsafe fn cgp_resolve_timestamps(
+priv unsafe fn native_cgp_resolve_timestamps(
     encoder: CPtr<CVoid>,
     query_set: CPtr<CVoid>,
     first: u32,
@@ -4547,7 +4570,9 @@ priv unsafe fn cgp_resolve_timestamps(
     }
 }
 
-priv unsafe fn cgp_compute_pass_timed(encoder: CPtr<CVoid>, queries: CPtr<CVoid>, first: u32, last: u32): CPtr<CVoid> {
+priv unsafe fn native_cgp_compute_pass_timed(encoder: CPtr<CVoid>, queries: CPtr<CVoid>, first: u32, last: u32): CPtr<
+    CVoid,
+> {
     unsafe {
         let cmd = encoder as CPtr<Object>
         let query_obj = queries as CPtr<Object>
@@ -4621,7 +4646,7 @@ priv unsafe fn sort_u32(items: CPtr<u32>, count: usize) {
     }
 }
 
-priv unsafe fn cgp_layout(device: CPtr<CVoid>, bindings: CPtr<CVoid>, count: usize): CPtr<CVoid> {
+priv unsafe fn native_cgp_layout(device: CPtr<CVoid>, bindings: CPtr<CVoid>, count: usize): CPtr<CVoid> {
     unsafe {
         let ctx = (*(device as CPtr<Object>)).ctx
         if !alive(ctx) {
@@ -4776,7 +4801,7 @@ priv unsafe fn cgp_layout(device: CPtr<CVoid>, bindings: CPtr<CVoid>, count: usi
     }
 }
 
-priv unsafe fn cgp_pipeline_layout(device: CPtr<CVoid>, layouts: CPtr<CPtr<CVoid>>, count: usize): CPtr<CVoid> {
+priv unsafe fn native_cgp_pipeline_layout(device: CPtr<CVoid>, layouts: CPtr<CPtr<CVoid>>, count: usize): CPtr<CVoid> {
     unsafe {
         let ctx = (*(device as CPtr<Object>)).ctx
         if !alive(ctx) {
@@ -4849,7 +4874,7 @@ priv unsafe fn cgp_pipeline_layout(device: CPtr<CVoid>, layouts: CPtr<CPtr<CVoid
     }
 }
 
-priv unsafe fn cgp_bindings(layout: CPtr<CVoid>): CPtr<CVoid> {
+priv unsafe fn native_cgp_bindings(layout: CPtr<CVoid>): CPtr<CVoid> {
     unsafe {
         let group = layout as CPtr<Object>
         let list = calloc(1, Bindings.size()) as CPtr<Bindings>
@@ -5064,15 +5089,15 @@ priv unsafe fn bind_resource(
     }
 }
 
-priv unsafe fn cgp_bind(builder: CPtr<CVoid>, binding: u32, resource: CPtr<CVoid>, offset: u64, size: u64): i32 {
+priv unsafe fn native_cgp_bind(builder: CPtr<CVoid>, binding: u32, resource: CPtr<CVoid>, offset: u64, size: u64): i32 {
     bind_resource(builder, binding, resource, offset, size, false)
 }
 
-priv unsafe fn cgp_bind_storage_texture(builder: CPtr<CVoid>, binding: u32, view: CPtr<CVoid>): i32 {
+priv unsafe fn native_cgp_bind_storage_texture(builder: CPtr<CVoid>, binding: u32, view: CPtr<CVoid>): i32 {
     bind_resource(builder, binding, view, 0, 0, true)
 }
 
-priv unsafe fn cgp_bind_group(builder: CPtr<CVoid>): CPtr<CVoid> {
+priv unsafe fn native_cgp_bind_group(builder: CPtr<CVoid>): CPtr<CVoid> {
     unsafe {
         let obj = builder as CPtr<Object>
         let ctx = (*obj).ctx
@@ -5169,7 +5194,7 @@ priv unsafe fn cgp_bind_group(builder: CPtr<CVoid>): CPtr<CVoid> {
     }
 }
 
-priv unsafe fn cgp_compute_pipeline(
+priv unsafe fn native_cgp_compute_pipeline(
     device: CPtr<CVoid>,
     shader_handle: CPtr<CVoid>,
     entry: CPtr<u8>,
@@ -5199,7 +5224,7 @@ priv unsafe fn cgp_compute_pipeline(
     }
 }
 
-priv unsafe fn cgp_pipeline_group(pipeline: CPtr<CVoid>, index: u32): CPtr<CVoid> {
+priv unsafe fn native_cgp_pipeline_group(pipeline: CPtr<CVoid>, index: u32): CPtr<CVoid> {
     unsafe {
         let obj = pipeline as CPtr<Object>
         let ctx = (*obj).ctx
@@ -5231,7 +5256,7 @@ priv unsafe fn cgp_pipeline_group(pipeline: CPtr<CVoid>, index: u32): CPtr<CVoid
     }
 }
 
-priv unsafe fn cgp_compute_pass(encoder: CPtr<CVoid>): CPtr<CVoid> {
+priv unsafe fn native_cgp_compute_pass(encoder: CPtr<CVoid>): CPtr<CVoid> {
     unsafe {
         let cmd = encoder as CPtr<Object>
         let ctx = (*cmd).ctx
@@ -5248,7 +5273,7 @@ priv unsafe fn cgp_compute_pass(encoder: CPtr<CVoid>): CPtr<CVoid> {
     }
 }
 
-priv unsafe fn cgp_pipeline(pass: CPtr<CVoid>, pipeline: CPtr<CVoid>): i32 {
+priv unsafe fn native_cgp_pipeline(pass: CPtr<CVoid>, pipeline: CPtr<CVoid>): i32 {
     unsafe {
         let record = pass as CPtr<Object>
         let pipe = pipeline as CPtr<Object>
@@ -5290,7 +5315,7 @@ priv unsafe fn cgp_pipeline(pass: CPtr<CVoid>, pipeline: CPtr<CVoid>): i32 {
     }
 }
 
-priv unsafe fn cgp_group_offsets(
+priv unsafe fn native_cgp_group_offsets(
     pass: CPtr<CVoid>,
     index: u32,
     group: CPtr<CVoid>,
@@ -5374,11 +5399,11 @@ priv unsafe fn cgp_group_offsets(
     }
 }
 
-priv unsafe fn cgp_group(pass: CPtr<CVoid>, index: u32, group: CPtr<CVoid>): i32 {
+priv unsafe fn native_cgp_group(pass: CPtr<CVoid>, index: u32, group: CPtr<CVoid>): i32 {
     cgp_group_offsets(pass, index, group, CPtr<u32>.null(), 0)
 }
 
-priv unsafe fn cgp_dispatch(pass: CPtr<CVoid>, x: u32, y: u32, z: u32): i32 {
+priv unsafe fn native_cgp_dispatch(pass: CPtr<CVoid>, x: u32, y: u32, z: u32): i32 {
     unsafe {
         let record = pass as CPtr<Object>
         let ctx = (*record).ctx
@@ -5404,7 +5429,7 @@ priv unsafe fn cgp_dispatch(pass: CPtr<CVoid>, x: u32, y: u32, z: u32): i32 {
     }
 }
 
-priv unsafe fn cgp_end(pass: CPtr<CVoid>): i32 {
+priv unsafe fn native_cgp_end(pass: CPtr<CVoid>): i32 {
     unsafe {
         let record = pass as CPtr<Object>
         let ctx = (*record).ctx
@@ -5833,7 +5858,7 @@ priv unsafe fn render_pipeline_configured(
     }
 }
 
-priv unsafe fn cgp_render_pipeline(
+priv unsafe fn native_cgp_render_pipeline(
     device: CPtr<CVoid>,
     shader: CPtr<CVoid>,
     layout: CPtr<CVoid>,
@@ -5865,7 +5890,7 @@ priv unsafe fn cgp_render_pipeline(
     )
 }
 
-priv unsafe fn cgp_render_pipeline_bias(
+priv unsafe fn native_cgp_render_pipeline_bias(
     device: CPtr<CVoid>,
     shader: CPtr<CVoid>,
     vertex: CPtr<u8>,
@@ -5903,7 +5928,7 @@ priv unsafe fn cgp_render_pipeline_bias(
     )
 }
 
-priv unsafe fn cgp_render_pipeline_multisampled_options(
+priv unsafe fn native_cgp_render_pipeline_multisampled_options(
     device: CPtr<CVoid>,
     shader: CPtr<CVoid>,
     layout: CPtr<CVoid>,
@@ -5946,7 +5971,7 @@ priv unsafe fn cgp_render_pipeline_multisampled_options(
 }
 
 // lint: allow(dead_code)
-priv unsafe fn cgp_render_pipeline_multisampled(
+priv unsafe fn native_cgp_render_pipeline_multisampled(
     device: CPtr<CVoid>,
     shader: CPtr<CVoid>,
     layout: CPtr<CVoid>,
@@ -5973,7 +5998,7 @@ priv unsafe fn cgp_render_pipeline_multisampled(
     )
 }
 
-priv unsafe fn cgp_render_pipeline_streams(
+priv unsafe fn native_cgp_render_pipeline_streams(
     device: CPtr<CVoid>,
     shader: CPtr<CVoid>,
     layout: CPtr<CVoid>,
@@ -6010,7 +6035,7 @@ priv unsafe fn cgp_render_pipeline_streams(
     )
 }
 
-priv unsafe fn cgp_render_pipeline_color(
+priv unsafe fn native_cgp_render_pipeline_color(
     device: CPtr<CVoid>,
     shader: CPtr<CVoid>,
     layout: CPtr<CVoid>,
@@ -6048,7 +6073,7 @@ priv unsafe fn cgp_render_pipeline_color(
     )
 }
 
-priv unsafe fn cgp_render_pipeline_depth(
+priv unsafe fn native_cgp_render_pipeline_depth(
     device: CPtr<CVoid>,
     shader: CPtr<CVoid>,
     layout: CPtr<CVoid>,
@@ -6173,7 +6198,7 @@ priv unsafe fn render_pass(
     pass as CPtr<CVoid>
 }
 
-priv unsafe fn cgp_render_pass(
+priv unsafe fn native_cgp_render_pass(
     encoder: CPtr<CVoid>,
     color: CPtr<CVoid>,
     depth: CPtr<CVoid>,
@@ -6185,7 +6210,7 @@ priv unsafe fn cgp_render_pass(
     unsafe { render_pass(encoder, color, depth, clear, depth_clear, stencil_clear, load, CPtr.null(), CPtr.null()) }
 }
 
-priv unsafe fn cgp_render_pass_resolve(
+priv unsafe fn native_cgp_render_pass_resolve(
     encoder: CPtr<CVoid>,
     color: CPtr<CVoid>,
     resolve: CPtr<CVoid>,
@@ -6197,7 +6222,7 @@ priv unsafe fn cgp_render_pass_resolve(
     unsafe { render_pass(encoder, color, CPtr.null(), clear, 1.0, 0, 0, CPtr.null(), resolve as CPtr<Object>) }
 }
 
-priv unsafe fn cgp_render_pass_timed(
+priv unsafe fn native_cgp_render_pass_timed(
     encoder: CPtr<CVoid>,
     color: CPtr<CVoid>,
     clear: u32,
@@ -6217,7 +6242,7 @@ priv unsafe fn cgp_render_pass_timed(
     }
 }
 
-priv unsafe fn cgp_render_pass_depth_only(
+priv unsafe fn native_cgp_render_pass_depth_only(
     encoder: CPtr<CVoid>,
     depth: CPtr<CVoid>,
     clear: f32,
@@ -6265,7 +6290,13 @@ priv unsafe fn cgp_render_pass_depth_only(
     }
 }
 
-priv unsafe fn cgp_vertex_slot(pass: CPtr<CVoid>, slot: u32, buffer: CPtr<CVoid>, offset: u64, size_in: u64): i32 {
+priv unsafe fn native_cgp_vertex_slot(
+    pass: CPtr<CVoid>,
+    slot: u32,
+    buffer: CPtr<CVoid>,
+    offset: u64,
+    size_in: u64,
+): i32 {
     unsafe {
         let record = pass as CPtr<Object>
         let obj = buffer as CPtr<Object>
@@ -6313,11 +6344,11 @@ priv unsafe fn cgp_vertex_slot(pass: CPtr<CVoid>, slot: u32, buffer: CPtr<CVoid>
     }
 }
 
-priv unsafe fn cgp_vertex(pass: CPtr<CVoid>, buffer: CPtr<CVoid>, offset: u64, size: u64): i32 {
+priv unsafe fn native_cgp_vertex(pass: CPtr<CVoid>, buffer: CPtr<CVoid>, offset: u64, size: u64): i32 {
     cgp_vertex_slot(pass, 0, buffer, offset, size)
 }
 
-priv unsafe fn cgp_index(pass: CPtr<CVoid>, buffer: CPtr<CVoid>, wide: i32, offset: u64, size_in: u64): i32 {
+priv unsafe fn native_cgp_index(pass: CPtr<CVoid>, buffer: CPtr<CVoid>, wide: i32, offset: u64, size_in: u64): i32 {
     unsafe {
         let record = pass as CPtr<Object>
         let obj = buffer as CPtr<Object>
@@ -6351,7 +6382,7 @@ priv unsafe fn cgp_index(pass: CPtr<CVoid>, buffer: CPtr<CVoid>, wide: i32, offs
     }
 }
 
-priv unsafe fn cgp_scissor(pass: CPtr<CVoid>, x: u32, y: u32, width: u32, height: u32): i32 {
+priv unsafe fn native_cgp_scissor(pass: CPtr<CVoid>, x: u32, y: u32, width: u32, height: u32): i32 {
     unsafe {
         let record = pass as CPtr<Object>
         if !alive((*record).ctx) {
@@ -6371,7 +6402,7 @@ priv unsafe fn cgp_scissor(pass: CPtr<CVoid>, x: u32, y: u32, width: u32, height
     }
 }
 
-priv unsafe fn cgp_viewport(
+priv unsafe fn native_cgp_viewport(
     pass: CPtr<CVoid>,
     x: f32,
     y: f32,
@@ -6418,7 +6449,7 @@ priv unsafe fn cgp_viewport(
     }
 }
 
-priv unsafe fn cgp_stencil(pass: CPtr<CVoid>, value: u32): i32 {
+priv unsafe fn native_cgp_stencil(pass: CPtr<CVoid>, value: u32): i32 {
     unsafe {
         let record = pass as CPtr<Object>
         if !alive((*record).ctx) {
@@ -6438,7 +6469,7 @@ priv unsafe fn cgp_stencil(pass: CPtr<CVoid>, value: u32): i32 {
     }
 }
 
-priv unsafe fn cgp_blend_constant(pass: CPtr<CVoid>, red: f64, green: f64, blue: f64, alpha: f64): i32 {
+priv unsafe fn native_cgp_blend_constant(pass: CPtr<CVoid>, red: f64, green: f64, blue: f64, alpha: f64): i32 {
     unsafe {
         let record = pass as CPtr<Object>
         if !alive((*record).ctx) {
@@ -6515,7 +6546,7 @@ priv unsafe fn drawing_ready(record: CPtr<Object>, indexed: i32): bool {
     }
 }
 
-priv unsafe fn cgp_vertices(
+priv unsafe fn native_cgp_vertices(
     pass: CPtr<CVoid>,
     count: u32,
     instances: u32,
@@ -6598,7 +6629,7 @@ priv unsafe fn cgp_vertices(
     }
 }
 
-priv unsafe fn cgp_indirect(pass: CPtr<CVoid>, buffer: CPtr<CVoid>, offset: u64, indexed: i32): i32 {
+priv unsafe fn native_cgp_indirect(pass: CPtr<CVoid>, buffer: CPtr<CVoid>, offset: u64, indexed: i32): i32 {
     unsafe {
         let record = pass as CPtr<Object>
         let args = buffer as CPtr<Object>
@@ -6646,5 +6677,1377 @@ priv unsafe fn cgp_indirect(pass: CPtr<CVoid>, buffer: CPtr<CVoid>, offset: u64,
         } else {
             0
         }
+    }
+}
+
+// The target is a build fact (CE4). The browser must not reach any native C
+// callbacks, dynamic library calls, or blocking jobs. The shared owners call
+// one of these small, compile-time-dispatched provider operations.
+
+priv unsafe fn cgp_error(): CPtr<CChar> {
+    if web.WEBGPU {
+        CPtr.null()
+    } else {
+        native_cgp_error()
+    }
+}
+
+priv unsafe fn cgp_id(object: CPtr<CVoid>): usize {
+    if web.WEBGPU {
+        web.web_id(object) as usize
+    } else {
+        native_cgp_id(object)
+    }
+}
+
+priv unsafe fn cgp_health(device: CPtr<CVoid>): i32 {
+    if web.WEBGPU {
+        web_core.cgp_health(device)
+    } else {
+        native_cgp_health(device)
+    }
+}
+
+priv unsafe fn cgp_software(object: CPtr<CVoid>): i32 {
+    if web.WEBGPU {
+        web_core.cgp_software(object)
+    } else {
+        native_cgp_software(object)
+    }
+}
+
+priv unsafe fn cgp_name(object: CPtr<CVoid>): CPtr<CChar> {
+    if web.WEBGPU {
+        web.web_fail("name is unavailable on wasm32-browser")
+        CPtr.null()
+    } else {
+        native_cgp_name(object)
+    }
+}
+
+priv unsafe fn cgp_features(handle: CPtr<CVoid>): u32 {
+    if web.WEBGPU {
+        web_core.cgp_features(handle)
+    } else {
+        native_cgp_features(handle)
+    }
+}
+
+priv unsafe fn cgp_limit(handle: CPtr<CVoid>, field: u32): u64 {
+    if web.WEBGPU {
+        web_core.cgp_limit(handle, field)
+    } else {
+        native_cgp_limit(handle, field)
+    }
+}
+
+priv unsafe fn cgp_resource_limits(handle: CPtr<CVoid>, out: CPtr<u64>, count: usize): i32 {
+    if web.WEBGPU {
+        web_core.cgp_resource_limits(handle, out, count)
+    } else {
+        native_cgp_resource_limits(handle, out, count)
+    }
+}
+
+priv unsafe fn cgp_close_job(ptr: CPtr<CVoid>) {
+    if web.WEBGPU {} else {
+        native_cgp_close_job(ptr)
+    }
+}
+
+priv unsafe fn cgp_check_job(ptr: CPtr<CVoid>): i32 {
+    if web.WEBGPU {
+        -1
+    } else {
+        native_cgp_check_job(ptr)
+    }
+}
+
+priv unsafe fn cgp_take(ptr: CPtr<CVoid>): CPtr<CVoid> {
+    if web.WEBGPU {
+        web.web_fail("take is unavailable on wasm32-browser")
+        CPtr.null()
+    } else {
+        native_cgp_take(ptr)
+    }
+}
+
+priv unsafe fn cgp_adapter_count(list: CPtr<CVoid>): usize {
+    if web.WEBGPU {
+        web.web_fail("adapter count is unavailable on wasm32-browser")
+        0
+    } else {
+        native_cgp_adapter_count(list)
+    }
+}
+
+priv unsafe fn cgp_adapter_take(list: CPtr<CVoid>, index: usize): CPtr<CVoid> {
+    if web.WEBGPU {
+        web.web_fail("adapter take is unavailable on wasm32-browser")
+        CPtr.null()
+    } else {
+        native_cgp_adapter_take(list, index)
+    }
+}
+
+priv unsafe fn cgp_drive(ptr: CPtr<CVoid>) {
+    if web.WEBGPU {} else {
+        native_cgp_drive(ptr)
+    }
+}
+
+priv unsafe fn cgp_enumerate(instance: CPtr<CVoid>): CPtr<CVoid> {
+    if web.WEBGPU {
+        web.web_fail("enumerate is unavailable on wasm32-browser")
+        CPtr.null()
+    } else {
+        native_cgp_enumerate(instance)
+    }
+}
+
+priv unsafe fn cgp_request_adapter(instance: CPtr<CVoid>, power: i32, fallback: i32): CPtr<CVoid> {
+    if web.WEBGPU {
+        web.web_fail("use Instance.request_adapter_browser on wasm32-browser")
+        CPtr.null()
+    } else {
+        native_cgp_request_adapter(instance, power, fallback)
+    }
+}
+
+priv unsafe fn cgp_request_device(adapter: CPtr<CVoid>, required: u32, max_buffer: u64): CPtr<CVoid> {
+    if web.WEBGPU {
+        web.web_fail("use Adapter.request_device_browser on wasm32-browser")
+        CPtr.null()
+    } else {
+        native_cgp_request_device(adapter, required, max_buffer)
+    }
+}
+
+priv unsafe fn cgp_queue(device: CPtr<CVoid>): CPtr<CVoid> {
+    if web.WEBGPU {
+        web_core.cgp_queue(device)
+    } else {
+        native_cgp_queue(device)
+    }
+}
+
+priv unsafe fn cgp_shader(device: CPtr<CVoid>, source: CPtr<u8>, count: usize): CPtr<CVoid> {
+    if web.WEBGPU {
+        web_core.cgp_shader(device, source, count)
+    } else {
+        native_cgp_shader(device, source, count)
+    }
+}
+
+priv unsafe fn cgp_map(buffer: CPtr<CVoid>, write: i32): CPtr<CVoid> {
+    if web.WEBGPU {
+        web.web_fail("use Buffer.begin_map_browser and finish_map_browser on wasm32-browser")
+        CPtr.null()
+    } else {
+        native_cgp_map(buffer, write)
+    }
+}
+
+priv unsafe fn cgp_mapped(buffer: CPtr<CVoid>): CPtr<u8> {
+    if web.WEBGPU {
+        web.web_fail("mapped is unavailable on wasm32-browser")
+        CPtr.null()
+    } else {
+        native_cgp_mapped(buffer)
+    }
+}
+
+priv unsafe fn cgp_unmap(buffer: CPtr<CVoid>): i32 {
+    if web.WEBGPU {
+        web_core.cgp_unmap(buffer)
+    } else {
+        native_cgp_unmap(buffer)
+    }
+}
+
+priv unsafe fn cgp_submitted(queue: CPtr<CVoid>): CPtr<CVoid> {
+    if web.WEBGPU {
+        web.web_fail("use Queue.on_submitted_work_done_browser on wasm32-browser")
+        CPtr.null()
+    } else {
+        native_cgp_submitted(queue)
+    }
+}
+
+priv unsafe fn cgp_texture_config(
+    device: CPtr<CVoid>,
+    width: u32,
+    height: u32,
+    format: u32,
+    usage: u32,
+    alpha: u32,
+): CPtr<CVoid> {
+    if web.WEBGPU {
+        web_render.cgp_texture_config(device, width, height, format, usage, alpha)
+    } else {
+        native_cgp_texture_config(device, width, height, format, usage, alpha)
+    }
+}
+
+priv unsafe fn cgp_multisampled_color(
+    device: CPtr<CVoid>,
+    width: u32,
+    height: u32,
+    format: u32,
+    alpha: u32,
+): CPtr<CVoid> {
+    if web.WEBGPU {
+        web_render.cgp_multisampled_color(device, width, height, format, alpha)
+    } else {
+        native_cgp_multisampled_color(device, width, height, format, alpha)
+    }
+}
+
+priv unsafe fn cgp_texture_mips(
+    device: CPtr<CVoid>,
+    width: u32,
+    height: u32,
+    levels: u32,
+    alpha: u32,
+): CPtr<CVoid> {
+    if web.WEBGPU {
+        web_render.cgp_texture_mips(device, width, height, levels, alpha)
+    } else {
+        native_cgp_texture_mips(device, width, height, levels, alpha)
+    }
+}
+
+priv unsafe fn cgp_r8_mask(
+    device: CPtr<CVoid>,
+    width: u32,
+    height: u32,
+    bytes: CPtr<u8>,
+    count: usize,
+): CPtr<CVoid> {
+    if web.WEBGPU {
+        web.web_fail("r8 mask is unavailable on wasm32-browser")
+        CPtr.null()
+    } else {
+        native_cgp_r8_mask(device, width, height, bytes, count)
+    }
+}
+
+priv unsafe fn cgp_upload_r8_mask(
+    device: CPtr<CVoid>,
+    texture: CPtr<CVoid>,
+    bytes: CPtr<u8>,
+    count: usize,
+): i32 {
+    if web.WEBGPU {
+        web.web_fail("upload r8 mask is unavailable on wasm32-browser")
+        0
+    } else {
+        native_cgp_upload_r8_mask(device, texture, bytes, count)
+    }
+}
+
+priv unsafe fn cgp_rg8_texture(
+    device: CPtr<CVoid>,
+    width: u32,
+    height: u32,
+    bytes: CPtr<u8>,
+    count: usize,
+): CPtr<CVoid> {
+    if web.WEBGPU {
+        web.web_fail("rg8 texture is unavailable on wasm32-browser")
+        CPtr.null()
+    } else {
+        native_cgp_rg8_texture(device, width, height, bytes, count)
+    }
+}
+
+priv unsafe fn cgp_upload_rg8_texture(
+    device: CPtr<CVoid>,
+    texture: CPtr<CVoid>,
+    bytes: CPtr<u8>,
+    count: usize,
+): i32 {
+    if web.WEBGPU {
+        web.web_fail("upload rg8 texture is unavailable on wasm32-browser")
+        0
+    } else {
+        native_cgp_upload_rg8_texture(device, texture, bytes, count)
+    }
+}
+
+priv unsafe fn cgp_bc1_mips(device: CPtr<CVoid>, width: u32, height: u32, levels: u32): CPtr<CVoid> {
+    if web.WEBGPU {
+        web.web_fail("bc1 mips is unavailable on wasm32-browser")
+        CPtr.null()
+    } else {
+        native_cgp_bc1_mips(device, width, height, levels)
+    }
+}
+
+priv unsafe fn cgp_view(texture: CPtr<CVoid>): CPtr<CVoid> {
+    if web.WEBGPU {
+        web_render.cgp_view(texture)
+    } else {
+        native_cgp_view(texture)
+    }
+}
+
+priv unsafe fn cgp_sampler(device: CPtr<CVoid>, linear: i32): CPtr<CVoid> {
+    if web.WEBGPU {
+        web_render.cgp_sampler(device, linear)
+    } else {
+        native_cgp_sampler(device, linear)
+    }
+}
+
+priv unsafe fn cgp_sampler_config(
+    device: CPtr<CVoid>,
+    options: CPtr<u32>,
+    count: usize,
+    lod_min: f32,
+    lod_max: f32,
+): CPtr<CVoid> {
+    if web.WEBGPU {
+        web_render.cgp_sampler_config(device, options, count, lod_min, lod_max)
+    } else {
+        native_cgp_sampler_config(device, options, count, lod_min, lod_max)
+    }
+}
+
+priv unsafe fn cgp_upload_region(
+    device: CPtr<CVoid>,
+    texture: CPtr<CVoid>,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    bytes: CPtr<u8>,
+    count: usize,
+    stride: u32,
+): i32 {
+    if web.WEBGPU {
+        web_render.cgp_upload_region(device, texture, x, y, width, height, bytes, count, stride)
+    } else {
+        native_cgp_upload_region(device, texture, x, y, width, height, bytes, count, stride)
+    }
+}
+
+priv unsafe fn cgp_upload_mip(
+    device: CPtr<CVoid>,
+    texture: CPtr<CVoid>,
+    level: u32,
+    bytes: CPtr<u8>,
+    count: usize,
+): i32 {
+    if web.WEBGPU {
+        web_render.cgp_upload_mip(device, texture, level, bytes, count)
+    } else {
+        native_cgp_upload_mip(device, texture, level, bytes, count)
+    }
+}
+
+priv unsafe fn cgp_upload(device: CPtr<CVoid>, texture: CPtr<CVoid>, bytes: CPtr<u8>, count: usize): i32 {
+    if web.WEBGPU {
+        web_render.cgp_upload(device, texture, bytes, count)
+    } else {
+        native_cgp_upload(device, texture, bytes, count)
+    }
+}
+
+priv unsafe fn cgp_upload_bc1_mip(
+    device: CPtr<CVoid>,
+    texture: CPtr<CVoid>,
+    level: u32,
+    bytes: CPtr<u8>,
+    count: usize,
+): i32 {
+    if web.WEBGPU {
+        web.web_fail("upload bc1 mip is unavailable on wasm32-browser")
+        0
+    } else {
+        native_cgp_upload_bc1_mip(device, texture, level, bytes, count)
+    }
+}
+
+priv unsafe fn cgp_download(device: CPtr<CVoid>, texture: CPtr<CVoid>): CPtr<CVoid> {
+    if web.WEBGPU {
+        web.web_fail("on wasm32-browser, copy the texture to a readback buffer and map it asynchronously")
+        CPtr.null()
+    } else {
+        native_cgp_download(device, texture)
+    }
+}
+
+priv unsafe fn cgp_unpack(staging: CPtr<CVoid>, bytes: CPtr<u8>, count: usize): i32 {
+    if web.WEBGPU {
+        web.web_fail("unpack is unavailable on wasm32-browser")
+        0
+    } else {
+        native_cgp_unpack(staging, bytes, count)
+    }
+}
+
+priv unsafe fn cgp_paint_regions_blended(
+    device: CPtr<CVoid>,
+    target: CPtr<CVoid>,
+    atlases: CPtr<CPtr<CVoid>>,
+    atlas_count: usize,
+    runs: CPtr<CVoid>,
+    run_count: usize,
+    instances: CPtr<CVoid>,
+    count: usize,
+    background: u32,
+    clear: i32,
+    regions: CPtr<CVoid>,
+    region_count: usize,
+    filter: u32,
+    blend: u32,
+): i32 {
+    if web.WEBGPU {
+        web.web_fail("paint regions blended is unavailable on wasm32-browser")
+        0
+    } else {
+        native_cgp_paint_regions_blended(
+            device,
+            target,
+            atlases,
+            atlas_count,
+            runs,
+            run_count,
+            instances,
+            count,
+            background,
+            clear,
+            regions,
+            region_count,
+            filter,
+            blend,
+        )
+    }
+}
+
+priv unsafe fn cgp_paint_regions_filtered(
+    device: CPtr<CVoid>,
+    target: CPtr<CVoid>,
+    atlases: CPtr<CPtr<CVoid>>,
+    atlas_count: usize,
+    runs: CPtr<CVoid>,
+    run_count: usize,
+    instances: CPtr<CVoid>,
+    count: usize,
+    background: u32,
+    clear: i32,
+    regions: CPtr<CVoid>,
+    region_count: usize,
+    filter: u32,
+): i32 {
+    if web.WEBGPU {
+        web.web_fail("paint regions filtered is unavailable on wasm32-browser")
+        0
+    } else {
+        native_cgp_paint_regions_filtered(
+            device,
+            target,
+            atlases,
+            atlas_count,
+            runs,
+            run_count,
+            instances,
+            count,
+            background,
+            clear,
+            regions,
+            region_count,
+            filter,
+        )
+    }
+}
+
+priv unsafe fn cgp_paint_regions(
+    device: CPtr<CVoid>,
+    target: CPtr<CVoid>,
+    atlases: CPtr<CPtr<CVoid>>,
+    atlas_count: usize,
+    runs: CPtr<CVoid>,
+    run_count: usize,
+    instances: CPtr<CVoid>,
+    count: usize,
+    background: u32,
+    clear: i32,
+    regions: CPtr<CVoid>,
+    region_count: usize,
+): i32 {
+    if web.WEBGPU {
+        web.web_fail("paint regions is unavailable on wasm32-browser")
+        0
+    } else {
+        native_cgp_paint_regions(
+            device,
+            target,
+            atlases,
+            atlas_count,
+            runs,
+            run_count,
+            instances,
+            count,
+            background,
+            clear,
+            regions,
+            region_count,
+        )
+    }
+}
+
+priv unsafe fn cgp_draw_filtered(
+    device: CPtr<CVoid>,
+    target: CPtr<CVoid>,
+    atlas: CPtr<CVoid>,
+    instances: CPtr<CVoid>,
+    count: usize,
+    background: u32,
+    clear: i32,
+    filter: u32,
+): i32 {
+    if web.WEBGPU {
+        web.web_fail("draw filtered is unavailable on wasm32-browser")
+        0
+    } else {
+        native_cgp_draw_filtered(device, target, atlas, instances, count, background, clear, filter)
+    }
+}
+
+priv unsafe fn cgp_draw(
+    device: CPtr<CVoid>,
+    target: CPtr<CVoid>,
+    atlas: CPtr<CVoid>,
+    instances: CPtr<CVoid>,
+    count: usize,
+    background: u32,
+    clear: i32,
+): i32 {
+    if web.WEBGPU {
+        web.web_fail("draw is unavailable on wasm32-browser")
+        0
+    } else {
+        native_cgp_draw(device, target, atlas, instances, count, background, clear)
+    }
+}
+
+priv unsafe fn cgp_surface_caps(handle: CPtr<CVoid>, out: CPtr<u32>, count: usize): i32 {
+    if web.WEBGPU {
+        web_render.cgp_surface_caps(handle, out, count)
+    } else {
+        native_cgp_surface_caps(handle, out, count)
+    }
+}
+
+priv unsafe fn cgp_surface(
+    device: CPtr<CVoid>,
+    platform: i32,
+    display: u64,
+    window: u64,
+    width: u32,
+    height: u32,
+): CPtr<CVoid> {
+    if web.WEBGPU {
+        web.web_fail("surface is unavailable on wasm32-browser")
+        CPtr.null()
+    } else {
+        native_cgp_surface(device, platform, display, window, width, height)
+    }
+}
+
+priv unsafe fn cgp_surface_with(
+    device: CPtr<CVoid>,
+    platform: i32,
+    display: u64,
+    window: u64,
+    width: u32,
+    height: u32,
+    requested: CPtr<u32>,
+    count: usize,
+): CPtr<CVoid> {
+    if web.WEBGPU {
+        web.web_fail("surface with is unavailable on wasm32-browser")
+        CPtr.null()
+    } else {
+        native_cgp_surface_with(device, platform, display, window, width, height, requested, count)
+    }
+}
+
+priv unsafe fn cgp_surface_settings(handle: CPtr<CVoid>, out: CPtr<u32>, count: usize): i32 {
+    if web.WEBGPU {
+        web_render.cgp_surface_settings(handle, out, count)
+    } else {
+        native_cgp_surface_settings(handle, out, count)
+    }
+}
+
+priv unsafe fn cgp_resize(surface: CPtr<CVoid>, device: CPtr<CVoid>, width: u32, height: u32): i32 {
+    if web.WEBGPU {
+        web_render.cgp_resize(surface, device, width, height)
+    } else {
+        native_cgp_resize(surface, device, width, height)
+    }
+}
+
+priv unsafe fn cgp_present(surface: CPtr<CVoid>, device: CPtr<CVoid>, target: CPtr<CVoid>): i32 {
+    if web.WEBGPU {
+        web_render.cgp_present(surface, device, target)
+    } else {
+        native_cgp_present(surface, device, target)
+    }
+}
+
+priv unsafe fn cgp_buffer(device: CPtr<CVoid>, size: u64, usage: u32): CPtr<CVoid> {
+    if web.WEBGPU {
+        web_core.cgp_buffer(device, size, usage)
+    } else {
+        native_cgp_buffer(device, size, usage)
+    }
+}
+
+priv unsafe fn cgp_write(
+    queue: CPtr<CVoid>,
+    buffer: CPtr<CVoid>,
+    offset: u64,
+    data: CPtr<CVoid>,
+    count: usize,
+): i32 {
+    if web.WEBGPU {
+        web_core.cgp_write(queue, buffer, offset, data, count)
+    } else {
+        native_cgp_write(queue, buffer, offset, data, count)
+    }
+}
+
+priv unsafe fn cgp_write_map(buffer: CPtr<CVoid>, offset: u64, data: CPtr<u8>, count: usize): i32 {
+    if web.WEBGPU {
+        web_core.cgp_write_map(buffer, offset, data, count)
+    } else {
+        native_cgp_write_map(buffer, offset, data, count)
+    }
+}
+
+priv unsafe fn cgp_encoder(device: CPtr<CVoid>): CPtr<CVoid> {
+    if web.WEBGPU {
+        web_core.cgp_encoder(device)
+    } else {
+        native_cgp_encoder(device)
+    }
+}
+
+priv unsafe fn cgp_clear_buffer(encoder: CPtr<CVoid>, buffer: CPtr<CVoid>, offset: u64, size: u64): i32 {
+    if web.WEBGPU {
+        web_core.cgp_clear_buffer(encoder, buffer, offset, size)
+    } else {
+        native_cgp_clear_buffer(encoder, buffer, offset, size)
+    }
+}
+
+priv unsafe fn cgp_copy_buffer(
+    encoder: CPtr<CVoid>,
+    src: CPtr<CVoid>,
+    src_offset: u64,
+    dst: CPtr<CVoid>,
+    dst_offset: u64,
+    count: u64,
+): i32 {
+    if web.WEBGPU {
+        web_core.cgp_copy_buffer(encoder, src, src_offset, dst, dst_offset, count)
+    } else {
+        native_cgp_copy_buffer(encoder, src, src_offset, dst, dst_offset, count)
+    }
+}
+
+priv unsafe fn cgp_copy_pixels(
+    encoder: CPtr<CVoid>,
+    texture: CPtr<CVoid>,
+    buffer: CPtr<CVoid>,
+    offset: u64,
+    upload: i32,
+): i32 {
+    if web.WEBGPU {
+        web_render.cgp_copy_pixels(encoder, texture, buffer, offset, upload)
+    } else {
+        native_cgp_copy_pixels(encoder, texture, buffer, offset, upload)
+    }
+}
+
+priv unsafe fn cgp_copy_texture(encoder: CPtr<CVoid>, src: CPtr<CVoid>, dst: CPtr<CVoid>): i32 {
+    if web.WEBGPU {
+        web_render.cgp_copy_texture(encoder, src, dst)
+    } else {
+        native_cgp_copy_texture(encoder, src, dst)
+    }
+}
+
+priv unsafe fn cgp_finish(encoder: CPtr<CVoid>): CPtr<CVoid> {
+    if web.WEBGPU {
+        web_core.cgp_finish(encoder)
+    } else {
+        native_cgp_finish(encoder)
+    }
+}
+
+priv unsafe fn cgp_submit(queue: CPtr<CVoid>, commands: CPtr<CVoid>): i32 {
+    if web.WEBGPU {
+        web_core.cgp_submit(queue, commands)
+    } else {
+        native_cgp_submit(queue, commands)
+    }
+}
+
+priv unsafe fn cgp_push_scope(device: CPtr<CVoid>): i32 {
+    if web.WEBGPU {
+        web_core.cgp_push_scope(device)
+    } else {
+        native_cgp_push_scope(device)
+    }
+}
+
+priv unsafe fn cgp_pop_scope(device: CPtr<CVoid>): i32 {
+    if web.WEBGPU {
+        web.web_fail("use Device.pop_error_scope_browser on wasm32-browser")
+        -1
+    } else {
+        native_cgp_pop_scope(device)
+    }
+}
+
+priv unsafe fn cgp_lost(device: CPtr<CVoid>): CPtr<CChar> {
+    if web.WEBGPU {
+        web.web_fail("lost is unavailable on wasm32-browser")
+        CPtr.null()
+    } else {
+        native_cgp_lost(device)
+    }
+}
+
+priv unsafe fn cgp_timestamp_period(raw_queue: CPtr<CVoid>): f32 {
+    if web.WEBGPU {
+        1.0
+    } else {
+        native_cgp_timestamp_period(raw_queue)
+    }
+}
+
+priv unsafe fn cgp_queue_timestamp_period(queue: CPtr<CVoid>): f32 {
+    if web.WEBGPU {
+        1.0
+    } else {
+        native_cgp_queue_timestamp_period(queue)
+    }
+}
+
+priv unsafe fn cgp_timestamp_queries(device: CPtr<CVoid>, count: u32): CPtr<CVoid> {
+    if web.WEBGPU {
+        web_core.cgp_timestamp_queries(device, count)
+    } else {
+        native_cgp_timestamp_queries(device, count)
+    }
+}
+
+priv unsafe fn cgp_resolve_timestamps(
+    encoder: CPtr<CVoid>,
+    query_set: CPtr<CVoid>,
+    first: u32,
+    count: u32,
+    destination: CPtr<CVoid>,
+    offset: u64,
+): i32 {
+    if web.WEBGPU {
+        web_core.cgp_resolve_timestamps(encoder, query_set, first, count, destination, offset)
+    } else {
+        native_cgp_resolve_timestamps(encoder, query_set, first, count, destination, offset)
+    }
+}
+
+priv unsafe fn cgp_compute_pass_timed(encoder: CPtr<CVoid>, queries: CPtr<CVoid>, first: u32, last: u32): CPtr<CVoid> {
+    if web.WEBGPU {
+        web_core.cgp_compute_pass_timed(encoder, queries, first, last)
+    } else {
+        native_cgp_compute_pass_timed(encoder, queries, first, last)
+    }
+}
+
+priv unsafe fn cgp_layout(device: CPtr<CVoid>, bindings: CPtr<CVoid>, count: usize): CPtr<CVoid> {
+    if web.WEBGPU {
+        web_core.cgp_layout(device, bindings, count)
+    } else {
+        native_cgp_layout(device, bindings, count)
+    }
+}
+
+priv unsafe fn cgp_pipeline_layout(device: CPtr<CVoid>, layouts: CPtr<CPtr<CVoid>>, count: usize): CPtr<CVoid> {
+    if web.WEBGPU {
+        web_core.cgp_pipeline_layout(device, layouts, count)
+    } else {
+        native_cgp_pipeline_layout(device, layouts, count)
+    }
+}
+
+priv unsafe fn cgp_bindings(layout: CPtr<CVoid>): CPtr<CVoid> {
+    if web.WEBGPU {
+        web_core.cgp_bindings(layout)
+    } else {
+        native_cgp_bindings(layout)
+    }
+}
+
+priv unsafe fn cgp_bind(builder: CPtr<CVoid>, binding: u32, resource: CPtr<CVoid>, offset: u64, size: u64): i32 {
+    if web.WEBGPU {
+        web_core.cgp_bind(builder, binding, resource, offset, size)
+    } else {
+        native_cgp_bind(builder, binding, resource, offset, size)
+    }
+}
+
+priv unsafe fn cgp_bind_storage_texture(builder: CPtr<CVoid>, binding: u32, view: CPtr<CVoid>): i32 {
+    if web.WEBGPU {
+        web_core.cgp_bind_storage_texture(builder, binding, view)
+    } else {
+        native_cgp_bind_storage_texture(builder, binding, view)
+    }
+}
+
+priv unsafe fn cgp_bind_group(builder: CPtr<CVoid>): CPtr<CVoid> {
+    if web.WEBGPU {
+        web_core.cgp_bind_group(builder)
+    } else {
+        native_cgp_bind_group(builder)
+    }
+}
+
+priv unsafe fn cgp_compute_pipeline(
+    device: CPtr<CVoid>,
+    shader_handle: CPtr<CVoid>,
+    entry: CPtr<u8>,
+    count: usize,
+    layout: CPtr<CVoid>,
+): CPtr<CVoid> {
+    if web.WEBGPU {
+        web_core.cgp_compute_pipeline(device, shader_handle, entry, count, layout)
+    } else {
+        native_cgp_compute_pipeline(device, shader_handle, entry, count, layout)
+    }
+}
+
+priv unsafe fn cgp_pipeline_group(pipeline: CPtr<CVoid>, index: u32): CPtr<CVoid> {
+    if web.WEBGPU {
+        web_core.cgp_pipeline_group(pipeline, index)
+    } else {
+        native_cgp_pipeline_group(pipeline, index)
+    }
+}
+
+priv unsafe fn cgp_compute_pass(encoder: CPtr<CVoid>): CPtr<CVoid> {
+    if web.WEBGPU {
+        web_core.cgp_compute_pass(encoder)
+    } else {
+        native_cgp_compute_pass(encoder)
+    }
+}
+
+priv unsafe fn cgp_pipeline(pass: CPtr<CVoid>, pipeline: CPtr<CVoid>): i32 {
+    if web.WEBGPU {
+        web_core.cgp_pipeline(pass, pipeline)
+    } else {
+        native_cgp_pipeline(pass, pipeline)
+    }
+}
+
+priv unsafe fn cgp_group_offsets(
+    pass: CPtr<CVoid>,
+    index: u32,
+    group: CPtr<CVoid>,
+    offsets: CPtr<u32>,
+    count: usize,
+): i32 {
+    if web.WEBGPU {
+        web_core.cgp_group_offsets(pass, index, group, offsets, count)
+    } else {
+        native_cgp_group_offsets(pass, index, group, offsets, count)
+    }
+}
+
+priv unsafe fn cgp_group(pass: CPtr<CVoid>, index: u32, group: CPtr<CVoid>): i32 {
+    if web.WEBGPU {
+        web_core.cgp_group(pass, index, group)
+    } else {
+        native_cgp_group(pass, index, group)
+    }
+}
+
+priv unsafe fn cgp_dispatch(pass: CPtr<CVoid>, x: u32, y: u32, z: u32): i32 {
+    if web.WEBGPU {
+        web_core.cgp_dispatch(pass, x, y, z)
+    } else {
+        native_cgp_dispatch(pass, x, y, z)
+    }
+}
+
+priv unsafe fn cgp_end(pass: CPtr<CVoid>): i32 {
+    if web.WEBGPU {
+        web_core.cgp_end(pass)
+    } else {
+        native_cgp_end(pass)
+    }
+}
+
+priv unsafe fn cgp_render_pipeline(
+    device: CPtr<CVoid>,
+    shader: CPtr<CVoid>,
+    layout: CPtr<CVoid>,
+    vertex: CPtr<u8>,
+    vertex_len: usize,
+    fragment: CPtr<u8>,
+    fragment_len: usize,
+    options: CPtr<CVoid>,
+    attributes: CPtr<CVoid>,
+    count: usize,
+): CPtr<CVoid> {
+    if web.WEBGPU {
+        web_render.cgp_render_pipeline(
+            device,
+            shader,
+            layout,
+            vertex,
+            vertex_len,
+            fragment,
+            fragment_len,
+            options,
+            attributes,
+            count,
+        )
+    } else {
+        native_cgp_render_pipeline(
+            device,
+            shader,
+            layout,
+            vertex,
+            vertex_len,
+            fragment,
+            fragment_len,
+            options,
+            attributes,
+            count,
+        )
+    }
+}
+
+priv unsafe fn cgp_render_pipeline_bias(
+    device: CPtr<CVoid>,
+    shader: CPtr<CVoid>,
+    vertex: CPtr<u8>,
+    vertex_len: usize,
+    fragment: CPtr<u8>,
+    fragment_len: usize,
+    options: CPtr<CVoid>,
+    attributes: CPtr<CVoid>,
+    count: usize,
+    depth_only: u32,
+    constant: i32,
+    slope_scale: f32,
+): CPtr<CVoid> {
+    if web.WEBGPU {
+        web_render.cgp_render_pipeline_bias(
+            device,
+            shader,
+            vertex,
+            vertex_len,
+            fragment,
+            fragment_len,
+            options,
+            attributes,
+            count,
+            depth_only,
+            constant,
+            slope_scale,
+        )
+    } else {
+        native_cgp_render_pipeline_bias(
+            device,
+            shader,
+            vertex,
+            vertex_len,
+            fragment,
+            fragment_len,
+            options,
+            attributes,
+            count,
+            depth_only,
+            constant,
+            slope_scale,
+        )
+    }
+}
+
+priv unsafe fn cgp_render_pipeline_multisampled_options(
+    device: CPtr<CVoid>,
+    shader: CPtr<CVoid>,
+    layout: CPtr<CVoid>,
+    vertex: CPtr<u8>,
+    vertex_len: usize,
+    fragment: CPtr<u8>,
+    fragment_len: usize,
+    options: CPtr<CVoid>,
+    attributes: CPtr<CVoid>,
+    count: usize,
+    alpha_to_coverage: u32,
+): CPtr<CVoid> {
+    if web.WEBGPU {
+        web_render.cgp_render_pipeline_multisampled_options(
+            device,
+            shader,
+            layout,
+            vertex,
+            vertex_len,
+            fragment,
+            fragment_len,
+            options,
+            attributes,
+            count,
+            alpha_to_coverage,
+        )
+    } else {
+        native_cgp_render_pipeline_multisampled_options(
+            device,
+            shader,
+            layout,
+            vertex,
+            vertex_len,
+            fragment,
+            fragment_len,
+            options,
+            attributes,
+            count,
+            alpha_to_coverage,
+        )
+    }
+}
+
+priv unsafe fn cgp_render_pipeline_multisampled(
+    device: CPtr<CVoid>,
+    shader: CPtr<CVoid>,
+    layout: CPtr<CVoid>,
+    vertex: CPtr<u8>,
+    vertex_len: usize,
+    fragment: CPtr<u8>,
+    fragment_len: usize,
+    options: CPtr<CVoid>,
+    attributes: CPtr<CVoid>,
+    count: usize,
+): CPtr<CVoid> {
+    if web.WEBGPU {
+        web_render.cgp_render_pipeline_multisampled(
+            device,
+            shader,
+            layout,
+            vertex,
+            vertex_len,
+            fragment,
+            fragment_len,
+            options,
+            attributes,
+            count,
+        )
+    } else {
+        native_cgp_render_pipeline_multisampled(
+            device,
+            shader,
+            layout,
+            vertex,
+            vertex_len,
+            fragment,
+            fragment_len,
+            options,
+            attributes,
+            count,
+        )
+    }
+}
+
+priv unsafe fn cgp_render_pipeline_streams(
+    device: CPtr<CVoid>,
+    shader: CPtr<CVoid>,
+    layout: CPtr<CVoid>,
+    vertex: CPtr<u8>,
+    vertex_len: usize,
+    fragment: CPtr<u8>,
+    fragment_len: usize,
+    options: CPtr<CVoid>,
+    attributes: CPtr<CVoid>,
+    count: usize,
+    streams: CPtr<CVoid>,
+    slots: usize,
+): CPtr<CVoid> {
+    if web.WEBGPU {
+        web_render.cgp_render_pipeline_streams(
+            device,
+            shader,
+            layout,
+            vertex,
+            vertex_len,
+            fragment,
+            fragment_len,
+            options,
+            attributes,
+            count,
+            streams,
+            slots,
+        )
+    } else {
+        native_cgp_render_pipeline_streams(
+            device,
+            shader,
+            layout,
+            vertex,
+            vertex_len,
+            fragment,
+            fragment_len,
+            options,
+            attributes,
+            count,
+            streams,
+            slots,
+        )
+    }
+}
+
+priv unsafe fn cgp_render_pipeline_color(
+    device: CPtr<CVoid>,
+    shader: CPtr<CVoid>,
+    layout: CPtr<CVoid>,
+    vertex: CPtr<u8>,
+    vertex_len: usize,
+    fragment: CPtr<u8>,
+    fragment_len: usize,
+    options: CPtr<CVoid>,
+    attributes: CPtr<CVoid>,
+    count: usize,
+    streams: CPtr<CVoid>,
+    slots: usize,
+    color: CPtr<CVoid>,
+): CPtr<CVoid> {
+    if web.WEBGPU {
+        web_render.cgp_render_pipeline_color(
+            device,
+            shader,
+            layout,
+            vertex,
+            vertex_len,
+            fragment,
+            fragment_len,
+            options,
+            attributes,
+            count,
+            streams,
+            slots,
+            color,
+        )
+    } else {
+        native_cgp_render_pipeline_color(
+            device,
+            shader,
+            layout,
+            vertex,
+            vertex_len,
+            fragment,
+            fragment_len,
+            options,
+            attributes,
+            count,
+            streams,
+            slots,
+            color,
+        )
+    }
+}
+
+priv unsafe fn cgp_render_pipeline_depth(
+    device: CPtr<CVoid>,
+    shader: CPtr<CVoid>,
+    layout: CPtr<CVoid>,
+    vertex: CPtr<u8>,
+    vertex_len: usize,
+    options: CPtr<CVoid>,
+    attributes: CPtr<CVoid>,
+    count: usize,
+    streams: CPtr<CVoid>,
+    slots: usize,
+): CPtr<CVoid> {
+    if web.WEBGPU {
+        web_render.cgp_render_pipeline_depth(
+            device,
+            shader,
+            layout,
+            vertex,
+            vertex_len,
+            options,
+            attributes,
+            count,
+            streams,
+            slots,
+        )
+    } else {
+        native_cgp_render_pipeline_depth(
+            device,
+            shader,
+            layout,
+            vertex,
+            vertex_len,
+            options,
+            attributes,
+            count,
+            streams,
+            slots,
+        )
+    }
+}
+
+priv unsafe fn cgp_render_pass(
+    encoder: CPtr<CVoid>,
+    color: CPtr<CVoid>,
+    depth: CPtr<CVoid>,
+    clear: u32,
+    depth_clear: f32,
+    stencil_clear: u32,
+    load: i32,
+): CPtr<CVoid> {
+    if web.WEBGPU {
+        web_render.cgp_render_pass(encoder, color, depth, clear, depth_clear, stencil_clear, load)
+    } else {
+        native_cgp_render_pass(encoder, color, depth, clear, depth_clear, stencil_clear, load)
+    }
+}
+
+priv unsafe fn cgp_render_pass_resolve(
+    encoder: CPtr<CVoid>,
+    color: CPtr<CVoid>,
+    resolve: CPtr<CVoid>,
+    clear: u32,
+): CPtr<CVoid> {
+    if web.WEBGPU {
+        web_render.cgp_render_pass_resolve(encoder, color, resolve, clear)
+    } else {
+        native_cgp_render_pass_resolve(encoder, color, resolve, clear)
+    }
+}
+
+priv unsafe fn cgp_render_pass_timed(
+    encoder: CPtr<CVoid>,
+    color: CPtr<CVoid>,
+    clear: u32,
+    queries: CPtr<CVoid>,
+    first: u32,
+    last: u32,
+): CPtr<CVoid> {
+    if web.WEBGPU {
+        web_render.cgp_render_pass_timed(encoder, color, clear, queries, first, last)
+    } else {
+        native_cgp_render_pass_timed(encoder, color, clear, queries, first, last)
+    }
+}
+
+priv unsafe fn cgp_render_pass_depth_only(
+    encoder: CPtr<CVoid>,
+    depth: CPtr<CVoid>,
+    clear: f32,
+    load: u32,
+    discard: u32,
+): CPtr<CVoid> {
+    if web.WEBGPU {
+        web_render.cgp_render_pass_depth_only(encoder, depth, clear, load, discard)
+    } else {
+        native_cgp_render_pass_depth_only(encoder, depth, clear, load, discard)
+    }
+}
+
+priv unsafe fn cgp_vertex_slot(pass: CPtr<CVoid>, slot: u32, buffer: CPtr<CVoid>, offset: u64, size_in: u64): i32 {
+    if web.WEBGPU {
+        web_render.cgp_vertex_slot(pass, slot, buffer, offset, size_in)
+    } else {
+        native_cgp_vertex_slot(pass, slot, buffer, offset, size_in)
+    }
+}
+
+priv unsafe fn cgp_vertex(pass: CPtr<CVoid>, buffer: CPtr<CVoid>, offset: u64, size: u64): i32 {
+    if web.WEBGPU {
+        web_render.cgp_vertex(pass, buffer, offset, size)
+    } else {
+        native_cgp_vertex(pass, buffer, offset, size)
+    }
+}
+
+priv unsafe fn cgp_index(pass: CPtr<CVoid>, buffer: CPtr<CVoid>, wide: i32, offset: u64, size_in: u64): i32 {
+    if web.WEBGPU {
+        web_render.cgp_index(pass, buffer, wide, offset, size_in)
+    } else {
+        native_cgp_index(pass, buffer, wide, offset, size_in)
+    }
+}
+
+priv unsafe fn cgp_scissor(pass: CPtr<CVoid>, x: u32, y: u32, width: u32, height: u32): i32 {
+    if web.WEBGPU {
+        web_render.cgp_scissor(pass, x, y, width, height)
+    } else {
+        native_cgp_scissor(pass, x, y, width, height)
+    }
+}
+
+priv unsafe fn cgp_viewport(
+    pass: CPtr<CVoid>,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    near_value: f32,
+    far_value: f32,
+): i32 {
+    if web.WEBGPU {
+        web_render.cgp_viewport(pass, x, y, width, height, near_value, far_value)
+    } else {
+        native_cgp_viewport(pass, x, y, width, height, near_value, far_value)
+    }
+}
+
+priv unsafe fn cgp_stencil(pass: CPtr<CVoid>, value: u32): i32 {
+    if web.WEBGPU {
+        web_render.cgp_stencil(pass, value)
+    } else {
+        native_cgp_stencil(pass, value)
+    }
+}
+
+priv unsafe fn cgp_blend_constant(pass: CPtr<CVoid>, red: f64, green: f64, blue: f64, alpha: f64): i32 {
+    if web.WEBGPU {
+        web_render.cgp_blend_constant(pass, red, green, blue, alpha)
+    } else {
+        native_cgp_blend_constant(pass, red, green, blue, alpha)
+    }
+}
+
+priv unsafe fn cgp_vertices(
+    pass: CPtr<CVoid>,
+    count: u32,
+    instances: u32,
+    first: u32,
+    first_instance: u32,
+    base: i32,
+    indexed: i32,
+): i32 {
+    if web.WEBGPU {
+        web_render.cgp_vertices(pass, count, instances, first, first_instance, base, indexed)
+    } else {
+        native_cgp_vertices(pass, count, instances, first, first_instance, base, indexed)
+    }
+}
+
+priv unsafe fn cgp_indirect(pass: CPtr<CVoid>, buffer: CPtr<CVoid>, offset: u64, indexed: i32): i32 {
+    if web.WEBGPU {
+        web_core.cgp_indirect(pass, buffer, offset, indexed)
+    } else {
+        native_cgp_indirect(pass, buffer, offset, indexed)
     }
 }

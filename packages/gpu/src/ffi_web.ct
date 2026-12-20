@@ -1,0 +1,239 @@
+//! Transport for the browser WebGPU provider. The byte protocol owns no pointers;
+//! pointer-shaped slots used by the shared GPU layer hold opaque numeric IDs.
+priv use std.browser_host
+priv use std.int.to_le_bytes
+priv use std.target
+
+priv use gpu.{GpuError, invalid}
+
+priv const WEBGPU: bool = target.triple == "wasm32-unknown-unknown"
+priv const NO_DATA: [u8; 0] = []
+priv const MESSAGE_LIMIT: usize = 1048576
+priv const ERROR_LIMIT: usize = 4096
+priv static mut WEB_ERROR: [u8; ERROR_LIMIT] = [0; ERROR_LIMIT]
+priv static mut WEB_ERROR_LEN: usize = 0
+
+priv struct WebRequest {
+    priv pending: browser_host.Pending,
+    priv operation: String,
+    priv site: String,
+}
+
+#[track_caller]
+priv fn web_start(operation: str, header: str): Result<WebRequest, GpuError> {
+    web_start_data(operation, header, NO_DATA[0..0])
+}
+
+#[track_caller]
+priv fn web_start_data(operation: str, header: str, data: [u8]): Result<WebRequest, GpuError> {
+    let pending = web_begin(operation, header, data)?
+    let at = testing.caller()
+    Result.Ok(WebRequest {
+        pending,
+        operation: operation.to_string(),
+        site: format("{}:{}:{}", at.file, at.line, at.col),
+    })
+}
+
+#[track_caller]
+priv fn web_begin(operation: str, header: str, data: [u8]): Result<browser_host.Pending, GpuError> {
+    if !WEBGPU {
+        return Result.Err(invalid(operation, "requires the wasm32-browser target"))
+    }
+    if header.len() > MESSAGE_LIMIT - 4 || data.len() > MESSAGE_LIMIT - 4 - header.len() {
+        return Result.Err(invalid(operation, "WebGPU request exceeds the browser transport limit"))
+    }
+    let mut packet = match List<u8>.try_with_capacity(4 + header.len() + data.len()) {
+        Result.Ok(value) => value,
+        Result.Err(_) => return Result.Err(invalid(operation, "could not allocate the WebGPU request")),
+    }
+    let size = (header.len() as u32).to_le_bytes()
+    packet.extend_from_slice(size[0..4])
+    packet.extend_from_slice(header.as_bytes())
+    packet.extend_from_slice(data)
+    match browser_host.request_bytes("carrot.gpu.webgpu", packet.as_slice()) {
+        Result.Ok(pending) => Result.Ok(pending),
+        Result.Err(problem) => Result.Err(invalid(operation, format("{}", problem).as_str())),
+    }
+}
+
+priv fn web_poll(pending: &mut browser_host.Pending): Result<Option<List<u8>>, String> {
+    let reply = match pending.poll_bytes() {
+        Result.Ok(Option.Some(value)) => value,
+        Result.Ok(Option.None) => return Result.Ok(Option.None),
+        Result.Err(problem) => return Result.Err(format("{}", problem)),
+    }
+    if reply.len() == 0 || reply[0] > 1 {
+        return Result.Err("invalid WebGPU response status".to_string())
+    }
+    if reply[0] == 1 {
+        return Result.Err(web_text(reply[1..reply.len()]))
+    }
+    let mut bytes = reply
+    let _ = bytes.remove(0)
+    Result.Ok(Option.Some(bytes))
+}
+
+WebRequest {
+    priv fn id(&self): i32 {
+        self.pending.id()
+    }
+
+    priv fn problem(&self, detail: str): GpuError {
+        GpuError { operation: self.operation.clone(), message: format("{} ({})", detail, self.site) }
+    }
+
+    priv fn poll(&mut self): Result<Option<List<u8>>, GpuError> {
+        match web_poll(&mut self.pending) {
+            Result.Ok(value) => Result.Ok(value),
+            Result.Err(problem) => Result.Err(self.problem(problem.as_str())),
+        }
+    }
+
+    priv fn poll_handle(&mut self): Result<Option<CPtr<CVoid>>, GpuError> {
+        match self.poll()? {
+            Option.None => Result.Ok(Option.None),
+            Option.Some(bytes) => {
+                if bytes.len() != 4 || web_u32(bytes.as_slice()) == 0 {
+                    return Result.Err(self.problem("invalid WebGPU object ID"))
+                }
+                Result.Ok(Option.Some(unsafe { web_ptr(web_u32(bytes.as_slice())) }))
+            }
+        }
+    }
+}
+
+priv fn web_text(bytes: [u8]): String {
+    let mut text = List<u8>.with_capacity(bytes.len())
+    text.extend_from_slice(bytes)
+    match String.from_utf8(text) {
+        Result.Ok(value) => value,
+        Result.Err(_) => "invalid UTF-8 in the WebGPU response".to_string(),
+    }
+}
+
+priv fn web_u32(bytes: [u8]): u32 {
+    if bytes.len() < 4 {
+        return 0
+    }
+    (bytes[0] as u32) | ((bytes[1] as u32) << 8) | ((bytes[2] as u32) << 16) | ((bytes[3] as u32) << 24)
+}
+
+priv fn web_u64(bytes: [u8]): u64 {
+    if bytes.len() < 8 {
+        return 0
+    }
+    (web_u32(bytes[0..4]) as u64) | ((web_u32(bytes[4..8]) as u64) << 32)
+}
+
+priv unsafe fn web_id(ptr: CPtr<CVoid>): u32 {
+    (ptr as usize) as u32
+}
+
+priv unsafe fn web_ptr(id: u32): CPtr<CVoid> {
+    (id as usize) as CPtr<CVoid>
+}
+
+priv fn web_fail(message: str) {
+    // All guest entry points and host completion delivery are serialized by the
+    // browser loader. Asynchronous operations keep their own error and site.
+    if WEBGPU {
+        let bytes = message.as_bytes()
+        let mut len = bytes.len()
+        if len > ERROR_LIMIT {
+            len = ERROR_LIMIT
+            while bytes[len] & 192 == 128 {
+                len -= 1
+            }
+        }
+        unsafe {
+            for i in 0..len {
+                WEB_ERROR[i] = bytes[i]
+            }
+            WEB_ERROR_LEN = len
+        }
+    }
+}
+
+priv fn web_error(): String {
+    let len = unsafe { WEB_ERROR_LEN }
+    if len == 0 {
+        return "browser WebGPU operation failed".to_string()
+    }
+    unsafe {
+        WEB_ERROR_LEN = 0
+        web_text(WEB_ERROR[0..len])
+    }
+}
+
+#[track_caller]
+priv fn web_call(header: str): Result<List<u8>, GpuError> {
+    web_call_data(header, NO_DATA[0..0])
+}
+
+#[track_caller]
+priv fn web_call_data(header: str, data: [u8]): Result<List<u8>, GpuError> {
+    let mut pending = web_begin("WebGPU", header, data)?
+    match web_poll(&mut pending) {
+        Result.Ok(Option.Some(bytes)) => Result.Ok(bytes),
+        Result.Ok(Option.None) => Result.Err(
+            invalid("WebGPU", "asynchronous operation requires the browser polling API"),
+        ),
+        // The shared entry point attaches its own tracked caller to provider
+        // validation errors. Don't give the user the wire helper's location.
+        Result.Err(message) => Result.Err(GpuError { operation: "WebGPU".to_string(), message }),
+    }
+}
+
+priv unsafe fn web_handle(header: str): CPtr<CVoid> {
+    web_handle_data(header, NO_DATA[0..0])
+}
+
+priv unsafe fn web_handle_data(header: str, data: [u8]): CPtr<CVoid> {
+    match web_call_data(header, data) {
+        Result.Ok(bytes) => {
+            if bytes.len() == 4 && web_u32(bytes.as_slice()) != 0 {
+                return unsafe { web_ptr(web_u32(bytes.as_slice())) }
+            }
+            web_fail("invalid WebGPU object ID")
+        }
+        Result.Err(issue) => web_fail(issue.message.as_str()),
+    }
+    unsafe { CPtr.null() }
+}
+
+priv fn web_status(header: str): i32 {
+    web_status_data(header, NO_DATA[0..0])
+}
+
+priv fn web_status_data(header: str, data: [u8]): i32 {
+    match web_call_data(header, data) {
+        Result.Ok(_) => 1,
+        Result.Err(issue) => {
+            web_fail(issue.message.as_str())
+            0
+        }
+    }
+}
+
+// Encode a JSON string without relying on another package or interpolating
+// application-controlled text directly as JSON syntax.
+priv fn web_quote(value: str): String {
+    let mut data = List<u8>.with_capacity(value.len() + 2)
+    let hex = "0123456789abcdef".as_bytes()
+    data.push(34)
+    for byte in value.as_bytes().iter() {
+        if byte == 34 || byte == 92 {
+            data.push(92)
+            data.push(byte)
+        } else if byte < 32 {
+            data.extend_from_slice("\\u00".as_bytes())
+            data.push(hex[(byte >> 4) as usize])
+            data.push(hex[(byte & 15) as usize])
+        } else {
+            data.push(byte)
+        }
+    }
+    data.push(34)
+    String.from_utf8(data).unwrap()
+}

@@ -1,5 +1,6 @@
 use drawing.Texture
 use ffi
+priv use ffi_web.WEBGPU
 use gpu.{Device, GpuError, Handle, Queue, checked, handle, invalid, wait}
 
 /// Portable buffer usages. Ordinary GPU buffers include copy-source and
@@ -128,6 +129,9 @@ struct Buffer {
     priv mapping: CPtr<u8>,
     priv floats: CPtr<f32>,
     priv words: CPtr<u32>,
+    // Browser-owned JS memory cannot be borrowed by Wasm. Keep an aligned copy
+    // for the existing borrow-checked range methods. Empty on native builds.
+    priv browser_words: List<u32>,
 }
 
 /// A recording that cannot be submitted until it is finished.
@@ -195,6 +199,7 @@ Buffer {
             mapping: unsafe { CPtr.null() },
             floats: unsafe { CPtr.null() },
             words: unsafe { CPtr.null() },
+            browser_words: List<u32>.new(),
         }
     }
 
@@ -276,11 +281,24 @@ Buffer {
     /// ```
     #[track_caller]
     fn write_mapped(&mut self, offset: u64, data: [u8]): Result<(), GpuError> {
+        if WEBGPU {
+            if !self.is_mapped() || offset > self.bytes || data.len() as u64 > self.bytes - offset {
+                return Result.Err(invalid("Buffer.write_mapped", "no live mapping or write outside it"))
+            }
+        }
         let status = unsafe {
             let ptr: CPtr<u8> = if data.len() == 0 { CPtr.null() } else { &data[0] as CPtr<u8> }
             ffi.cgp_write_map(self.handle.ptr, offset, ptr, data.len())
         }
-        checked(status, "Buffer.write_mapped")
+        checked(status, "Buffer.write_mapped")?
+        if WEBGPU {
+            unsafe {
+                for i in 0..data.len() {
+                    *(self.mapping + (offset as usize) + i) = data[i]
+                }
+            }
+        }
+        Result.Ok(())
     }
 
     /// Stop mapping and return the buffer to the GPU.
@@ -301,11 +319,25 @@ Buffer {
             self.floats = CPtr.null()
             self.words = CPtr.null()
         }
+        if WEBGPU {
+            self.browser_words = List<u32>.new()
+        }
         checked(status, "Buffer.unmap")
     }
 }
 
 Queue {
+    #[track_caller]
+    priv fn validate_browser_write(&self, buffer: &Buffer, offset: u64, count: u64, operation: str): Result<
+        (),
+        GpuError,
+    > {
+        if offset % 4 != 0 || count % 4 != 0 || offset > buffer.bytes || count > buffer.bytes - offset {
+            return Result.Err(invalid(operation, "buffer write requires an aligned, in-bounds range"))
+        }
+        Result.Ok(())
+    }
+
     /// Upload bytes. The destination offset and byte count must both be multiples of four.
     ///
     /// ```
@@ -316,6 +348,9 @@ Queue {
     /// ```
     #[track_caller]
     fn write_buffer(&self, buffer: &Buffer, offset: u64, bytes: [u8]): Result<(), GpuError> {
+        if WEBGPU {
+            self.validate_browser_write(buffer, offset, bytes.len() as u64, "Queue.write_buffer")?
+        }
         let status = unsafe {
             let ptr: CPtr<CVoid> = if bytes.len() == 0 { CPtr.null() } else { &bytes[0] as CPtr<CVoid> }
             ffi.cgp_write(self.handle.ptr, buffer.handle.ptr, offset, ptr, bytes.len())
@@ -333,6 +368,9 @@ Queue {
     /// ```
     #[track_caller]
     fn write_f32(&self, buffer: &Buffer, offset: u64, values: [f32]): Result<(), GpuError> {
+        if WEBGPU {
+            self.validate_browser_write(buffer, offset, values.len() as u64 * 4, "Queue.write_f32")?
+        }
         let status = unsafe {
             let ptr: CPtr<CVoid> = if values.len() == 0 { CPtr.null() } else { &values[0] as CPtr<CVoid> }
             ffi.cgp_write(self.handle.ptr, buffer.handle.ptr, offset, ptr, values.len() * 4)
@@ -350,6 +388,9 @@ Queue {
     /// ```
     #[track_caller]
     fn write_u32(&self, buffer: &Buffer, offset: u64, values: [u32]): Result<(), GpuError> {
+        if WEBGPU {
+            self.validate_browser_write(buffer, offset, values.len() as u64 * 4, "Queue.write_u32")?
+        }
         let status = unsafe {
             let ptr: CPtr<CVoid> = if values.len() == 0 { CPtr.null() } else { &values[0] as CPtr<CVoid> }
             ffi.cgp_write(self.handle.ptr, buffer.handle.ptr, offset, ptr, values.len() * 4)

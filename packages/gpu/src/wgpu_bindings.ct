@@ -48,6 +48,11 @@
 // bindgen: the macro `WGPU_FRAGMENT_STATE_INIT` at webgpu.h:4807 was skipped: its value is not a constant expression Carrot can evaluate
 // bindgen: 2 function-like macros were skipped: a macro that takes arguments is not a constant
 
+priv use std.target.{Arch, arch}
+
+// wgpu-native's C layout is only used on native targets.
+priv const WASM_TARGET: bool = arch == Arch.Wasm32
+
 const WGPU_ARRAY_LAYER_COUNT_UNDEFINED: u32 = 4294967295
 const WGPU_COPY_STRIDE_UNDEFINED: u32 = 4294967295
 const WGPU_DEPTH_SLICE_UNDEFINED: u32 = 4294967295
@@ -62,10 +67,10 @@ struct WGPUStringView : C, Copy, Clone {
     data: CPtr<CChar>,
     length: usize,
 }
-priv const WGPUSTRING_VIEW_SIZE_CHECK: () = if WGPUStringView.size() == 16 {} else {
+priv const WGPUSTRING_VIEW_SIZE_CHECK: () = if WASM_TARGET || WGPUStringView.size() == 16 {} else {
     panic("`WGPUStringView` must have size 16, as in the C header")
 }
-priv const WGPUSTRING_VIEW_ALIGN_CHECK: () = if WGPUStringView.align() == 8 {} else {
+priv const WGPUSTRING_VIEW_ALIGN_CHECK: () = if WASM_TARGET || WGPUStringView.align() == 8 {} else {
     panic("`WGPUStringView` must have alignment 8, as in the C header")
 }
 type WGPUFlags = u64
@@ -138,10 +143,10 @@ struct WGPUChainedStruct : C, Copy, Clone {
     next: CPtr<WGPUChainedStruct>,
     sType: WGPUSType,
 }
-priv const WGPUCHAINED_STRUCT_SIZE_CHECK: () = if WGPUChainedStruct.size() == 16 {} else {
+priv const WGPUCHAINED_STRUCT_SIZE_CHECK: () = if WASM_TARGET || WGPUChainedStruct.size() == 16 {} else {
     panic("`WGPUChainedStruct` must have size 16, as in the C header")
 }
-priv const WGPUCHAINED_STRUCT_ALIGN_CHECK: () = if WGPUChainedStruct.align() == 8 {} else {
+priv const WGPUCHAINED_STRUCT_ALIGN_CHECK: () = if WASM_TARGET || WGPUChainedStruct.align() == 8 {} else {
     panic("`WGPUChainedStruct` must have alignment 8, as in the C header")
 }
 type WGPUBackendType = i32
@@ -174,10 +179,10 @@ struct WGPUAdapterInfo : C, Copy, Clone {
     subgroupMinSize: u32,
     subgroupMaxSize: u32,
 }
-priv const WGPUADAPTER_INFO_SIZE_CHECK: () = if WGPUAdapterInfo.size() == 96 {} else {
+priv const WGPUADAPTER_INFO_SIZE_CHECK: () = if WASM_TARGET || WGPUAdapterInfo.size() == 96 {} else {
     panic("`WGPUAdapterInfo` must have size 96, as in the C header")
 }
-priv const WGPUADAPTER_INFO_ALIGN_CHECK: () = if WGPUAdapterInfo.align() == 8 {} else {
+priv const WGPUADAPTER_INFO_ALIGN_CHECK: () = if WASM_TARGET || WGPUAdapterInfo.align() == 8 {} else {
     panic("`WGPUAdapterInfo` must have alignment 8, as in the C header")
 }
 type WGPUBlendOperation = i32
@@ -213,10 +218,10 @@ struct WGPUBlendComponent : C, Copy, Clone {
     srcFactor: WGPUBlendFactor,
     dstFactor: WGPUBlendFactor,
 }
-priv const WGPUBLEND_COMPONENT_SIZE_CHECK: () = if WGPUBlendComponent.size() == 12 {} else {
+priv const WGPUBLEND_COMPONENT_SIZE_CHECK: () = if WASM_TARGET || WGPUBlendComponent.size() == 12 {} else {
     panic("`WGPUBlendComponent` must have size 12, as in the C header")
 }
-priv const WGPUBLEND_COMPONENT_ALIGN_CHECK: () = if WGPUBlendComponent.align() == 4 {} else {
+priv const WGPUBLEND_COMPONENT_ALIGN_CHECK: () = if WASM_TARGET || WGPUBlendComponent.align() == 4 {} else {
     panic("`WGPUBlendComponent` must have alignment 4, as in the C header")
 }
 type WGPUBufferBindingType = i32
@@ -232,10 +237,10 @@ struct WGPUBufferBindingLayout : C, Copy, Clone {
     hasDynamicOffset: WGPUBool,
     minBindingSize: u64,
 }
-priv const WGPUBUFFER_BINDING_LAYOUT_SIZE_CHECK: () = if WGPUBufferBindingLayout.size() == 24 {} else {
+priv const WGPUBUFFER_BINDING_LAYOUT_SIZE_CHECK: () = if WASM_TARGET || WGPUBufferBindingLayout.size() == 24 {} else {
     panic("`WGPUBufferBindingLayout` must have size 24, as in the C header")
 }
-priv const WGPUBUFFER_BINDING_LAYOUT_ALIGN_CHECK: () = if WGPUBufferBindingLayout.align() == 8 {} else {
+priv const WGPUBUFFER_BINDING_LAYOUT_ALIGN_CHECK: () = if WASM_TARGET || WGPUBufferBindingLayout.align() == 8 {} else {
     panic("`WGPUBufferBindingLayout` must have alignment 8, as in the C header")
 }
 type WGPUBufferUsage = WGPUFlags
@@ -246,10 +251,10 @@ struct WGPUBufferDescriptor : C, Copy, Clone {
     size: u64,
     mappedAtCreation: WGPUBool,
 }
-priv const WGPUBUFFER_DESCRIPTOR_SIZE_CHECK: () = if WGPUBufferDescriptor.size() == 48 {} else {
+priv const WGPUBUFFER_DESCRIPTOR_SIZE_CHECK: () = if WASM_TARGET || WGPUBufferDescriptor.size() == 48 {} else {
     panic("`WGPUBufferDescriptor` must have size 48, as in the C header")
 }
-priv const WGPUBUFFER_DESCRIPTOR_ALIGN_CHECK: () = if WGPUBufferDescriptor.align() == 8 {} else {
+priv const WGPUBUFFER_DESCRIPTOR_ALIGN_CHECK: () = if WASM_TARGET || WGPUBufferDescriptor.align() == 8 {} else {
     panic("`WGPUBufferDescriptor` must have alignment 8, as in the C header")
 }
 struct WGPUColor : C, Copy, Clone {
@@ -258,30 +263,34 @@ struct WGPUColor : C, Copy, Clone {
     b: f64,
     a: f64,
 }
-priv const WGPUCOLOR_SIZE_CHECK: () = if WGPUColor.size() == 32 {} else {
+priv const WGPUCOLOR_SIZE_CHECK: () = if WASM_TARGET || WGPUColor.size() == 32 {} else {
     panic("`WGPUColor` must have size 32, as in the C header")
 }
-priv const WGPUCOLOR_ALIGN_CHECK: () = if WGPUColor.align() == 8 {} else {
+priv const WGPUCOLOR_ALIGN_CHECK: () = if WASM_TARGET || WGPUColor.align() == 8 {} else {
     panic("`WGPUColor` must have alignment 8, as in the C header")
 }
 struct WGPUCommandBufferDescriptor : C, Copy, Clone {
     nextInChain: CPtr<WGPUChainedStruct>,
     label: WGPUStringView,
 }
-priv const WGPUCOMMAND_BUFFER_DESCRIPTOR_SIZE_CHECK: () = if WGPUCommandBufferDescriptor.size() == 24 {} else {
+priv const WGPUCOMMAND_BUFFER_DESCRIPTOR_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUCommandBufferDescriptor.size() == 24 {} else {
     panic("`WGPUCommandBufferDescriptor` must have size 24, as in the C header")
 }
-priv const WGPUCOMMAND_BUFFER_DESCRIPTOR_ALIGN_CHECK: () = if WGPUCommandBufferDescriptor.align() == 8 {} else {
+priv const WGPUCOMMAND_BUFFER_DESCRIPTOR_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUCommandBufferDescriptor.align() == 8 {} else {
     panic("`WGPUCommandBufferDescriptor` must have alignment 8, as in the C header")
 }
 struct WGPUCommandEncoderDescriptor : C, Copy, Clone {
     nextInChain: CPtr<WGPUChainedStruct>,
     label: WGPUStringView,
 }
-priv const WGPUCOMMAND_ENCODER_DESCRIPTOR_SIZE_CHECK: () = if WGPUCommandEncoderDescriptor.size() == 24 {} else {
+priv const WGPUCOMMAND_ENCODER_DESCRIPTOR_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUCommandEncoderDescriptor.size() == 24 {} else {
     panic("`WGPUCommandEncoderDescriptor` must have size 24, as in the C header")
 }
-priv const WGPUCOMMAND_ENCODER_DESCRIPTOR_ALIGN_CHECK: () = if WGPUCommandEncoderDescriptor.align() == 8 {} else {
+priv const WGPUCOMMAND_ENCODER_DESCRIPTOR_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUCommandEncoderDescriptor.align() == 8 {} else {
     panic("`WGPUCommandEncoderDescriptor` must have alignment 8, as in the C header")
 }
 struct WGPUCompatibilityModeLimits : C, Copy, Clone {
@@ -291,10 +300,12 @@ struct WGPUCompatibilityModeLimits : C, Copy, Clone {
     maxStorageBuffersInFragmentStage: u32,
     maxStorageTexturesInFragmentStage: u32,
 }
-priv const WGPUCOMPATIBILITY_MODE_LIMITS_SIZE_CHECK: () = if WGPUCompatibilityModeLimits.size() == 32 {} else {
+priv const WGPUCOMPATIBILITY_MODE_LIMITS_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUCompatibilityModeLimits.size() == 32 {} else {
     panic("`WGPUCompatibilityModeLimits` must have size 32, as in the C header")
 }
-priv const WGPUCOMPATIBILITY_MODE_LIMITS_ALIGN_CHECK: () = if WGPUCompatibilityModeLimits.align() == 8 {} else {
+priv const WGPUCOMPATIBILITY_MODE_LIMITS_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUCompatibilityModeLimits.align() == 8 {} else {
     panic("`WGPUCompatibilityModeLimits` must have alignment 8, as in the C header")
 }
 type WGPUCompilationMessageType = i32
@@ -311,10 +322,10 @@ struct WGPUCompilationMessage : C, Copy, Clone {
     offset: u64,
     length: u64,
 }
-priv const WGPUCOMPILATION_MESSAGE_SIZE_CHECK: () = if WGPUCompilationMessage.size() == 64 {} else {
+priv const WGPUCOMPILATION_MESSAGE_SIZE_CHECK: () = if WASM_TARGET || WGPUCompilationMessage.size() == 64 {} else {
     panic("`WGPUCompilationMessage` must have size 64, as in the C header")
 }
-priv const WGPUCOMPILATION_MESSAGE_ALIGN_CHECK: () = if WGPUCompilationMessage.align() == 8 {} else {
+priv const WGPUCOMPILATION_MESSAGE_ALIGN_CHECK: () = if WASM_TARGET || WGPUCompilationMessage.align() == 8 {} else {
     panic("`WGPUCompilationMessage` must have alignment 8, as in the C header")
 }
 struct WGPUConstantEntry : C, Copy, Clone {
@@ -322,10 +333,10 @@ struct WGPUConstantEntry : C, Copy, Clone {
     key: WGPUStringView,
     value: f64,
 }
-priv const WGPUCONSTANT_ENTRY_SIZE_CHECK: () = if WGPUConstantEntry.size() == 32 {} else {
+priv const WGPUCONSTANT_ENTRY_SIZE_CHECK: () = if WASM_TARGET || WGPUConstantEntry.size() == 32 {} else {
     panic("`WGPUConstantEntry` must have size 32, as in the C header")
 }
-priv const WGPUCONSTANT_ENTRY_ALIGN_CHECK: () = if WGPUConstantEntry.align() == 8 {} else {
+priv const WGPUCONSTANT_ENTRY_ALIGN_CHECK: () = if WASM_TARGET || WGPUConstantEntry.align() == 8 {} else {
     panic("`WGPUConstantEntry` must have alignment 8, as in the C header")
 }
 struct WGPUExtent3D : C, Copy, Clone {
@@ -333,51 +344,52 @@ struct WGPUExtent3D : C, Copy, Clone {
     height: u32,
     depthOrArrayLayers: u32,
 }
-priv const WGPUEXTENT3_D_SIZE_CHECK: () = if WGPUExtent3D.size() == 12 {} else {
+priv const WGPUEXTENT3_D_SIZE_CHECK: () = if WASM_TARGET || WGPUExtent3D.size() == 12 {} else {
     panic("`WGPUExtent3D` must have size 12, as in the C header")
 }
-priv const WGPUEXTENT3_D_ALIGN_CHECK: () = if WGPUExtent3D.align() == 4 {} else {
+priv const WGPUEXTENT3_D_ALIGN_CHECK: () = if WASM_TARGET || WGPUExtent3D.align() == 4 {} else {
     panic("`WGPUExtent3D` must have alignment 4, as in the C header")
 }
 struct WGPUExternalTextureBindingEntry : C, Copy, Clone {
     chain: WGPUChainedStruct,
     externalTexture: WGPUExternalTexture,
 }
-priv const WGPUEXTERNAL_TEXTURE_BINDING_ENTRY_SIZE_CHECK: () = if WGPUExternalTextureBindingEntry.size() == 24 {} else {
+priv const WGPUEXTERNAL_TEXTURE_BINDING_ENTRY_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUExternalTextureBindingEntry.size() == 24 {} else {
     panic("`WGPUExternalTextureBindingEntry` must have size 24, as in the C header")
 }
-priv const WGPUEXTERNAL_TEXTURE_BINDING_ENTRY_ALIGN_CHECK: () = if WGPUExternalTextureBindingEntry.align() ==
-    8 {} else {
+priv const WGPUEXTERNAL_TEXTURE_BINDING_ENTRY_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUExternalTextureBindingEntry.align() == 8 {} else {
     panic("`WGPUExternalTextureBindingEntry` must have alignment 8, as in the C header")
 }
 struct WGPUExternalTextureBindingLayout : C, Copy, Clone {
     chain: WGPUChainedStruct,
 }
-priv const WGPUEXTERNAL_TEXTURE_BINDING_LAYOUT_SIZE_CHECK: () = if WGPUExternalTextureBindingLayout.size() ==
-    16 {} else {
+priv const WGPUEXTERNAL_TEXTURE_BINDING_LAYOUT_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUExternalTextureBindingLayout.size() == 16 {} else {
     panic("`WGPUExternalTextureBindingLayout` must have size 16, as in the C header")
 }
-priv const WGPUEXTERNAL_TEXTURE_BINDING_LAYOUT_ALIGN_CHECK: () = if WGPUExternalTextureBindingLayout.align() ==
-    8 {} else {
+priv const WGPUEXTERNAL_TEXTURE_BINDING_LAYOUT_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUExternalTextureBindingLayout.align() == 8 {} else {
     panic("`WGPUExternalTextureBindingLayout` must have alignment 8, as in the C header")
 }
 struct WGPUFuture : C, Copy, Clone {
     id: u64,
 }
-priv const WGPUFUTURE_SIZE_CHECK: () = if WGPUFuture.size() == 8 {} else {
+priv const WGPUFUTURE_SIZE_CHECK: () = if WASM_TARGET || WGPUFuture.size() == 8 {} else {
     panic("`WGPUFuture` must have size 8, as in the C header")
 }
-priv const WGPUFUTURE_ALIGN_CHECK: () = if WGPUFuture.align() == 8 {} else {
+priv const WGPUFUTURE_ALIGN_CHECK: () = if WASM_TARGET || WGPUFuture.align() == 8 {} else {
     panic("`WGPUFuture` must have alignment 8, as in the C header")
 }
 struct WGPUInstanceLimits : C, Copy, Clone {
     nextInChain: CPtr<WGPUChainedStruct>,
     timedWaitAnyMaxCount: usize,
 }
-priv const WGPUINSTANCE_LIMITS_SIZE_CHECK: () = if WGPUInstanceLimits.size() == 16 {} else {
+priv const WGPUINSTANCE_LIMITS_SIZE_CHECK: () = if WASM_TARGET || WGPUInstanceLimits.size() == 16 {} else {
     panic("`WGPUInstanceLimits` must have size 16, as in the C header")
 }
-priv const WGPUINSTANCE_LIMITS_ALIGN_CHECK: () = if WGPUInstanceLimits.align() == 8 {} else {
+priv const WGPUINSTANCE_LIMITS_ALIGN_CHECK: () = if WASM_TARGET || WGPUInstanceLimits.align() == 8 {} else {
     panic("`WGPUInstanceLimits` must have alignment 8, as in the C header")
 }
 struct WGPUMultisampleState : C, Copy, Clone {
@@ -386,10 +398,10 @@ struct WGPUMultisampleState : C, Copy, Clone {
     mask: u32,
     alphaToCoverageEnabled: WGPUBool,
 }
-priv const WGPUMULTISAMPLE_STATE_SIZE_CHECK: () = if WGPUMultisampleState.size() == 24 {} else {
+priv const WGPUMULTISAMPLE_STATE_SIZE_CHECK: () = if WASM_TARGET || WGPUMultisampleState.size() == 24 {} else {
     panic("`WGPUMultisampleState` must have size 24, as in the C header")
 }
-priv const WGPUMULTISAMPLE_STATE_ALIGN_CHECK: () = if WGPUMultisampleState.align() == 8 {} else {
+priv const WGPUMULTISAMPLE_STATE_ALIGN_CHECK: () = if WASM_TARGET || WGPUMultisampleState.align() == 8 {} else {
     panic("`WGPUMultisampleState` must have alignment 8, as in the C header")
 }
 struct WGPUOrigin3D : C, Copy, Clone {
@@ -397,10 +409,10 @@ struct WGPUOrigin3D : C, Copy, Clone {
     y: u32,
     z: u32,
 }
-priv const WGPUORIGIN3_D_SIZE_CHECK: () = if WGPUOrigin3D.size() == 12 {} else {
+priv const WGPUORIGIN3_D_SIZE_CHECK: () = if WASM_TARGET || WGPUOrigin3D.size() == 12 {} else {
     panic("`WGPUOrigin3D` must have size 12, as in the C header")
 }
-priv const WGPUORIGIN3_D_ALIGN_CHECK: () = if WGPUOrigin3D.align() == 4 {} else {
+priv const WGPUORIGIN3_D_ALIGN_CHECK: () = if WASM_TARGET || WGPUOrigin3D.align() == 4 {} else {
     panic("`WGPUOrigin3D` must have alignment 4, as in the C header")
 }
 struct WGPUPassTimestampWrites : C, Copy, Clone {
@@ -409,10 +421,10 @@ struct WGPUPassTimestampWrites : C, Copy, Clone {
     beginningOfPassWriteIndex: u32,
     endOfPassWriteIndex: u32,
 }
-priv const WGPUPASS_TIMESTAMP_WRITES_SIZE_CHECK: () = if WGPUPassTimestampWrites.size() == 24 {} else {
+priv const WGPUPASS_TIMESTAMP_WRITES_SIZE_CHECK: () = if WASM_TARGET || WGPUPassTimestampWrites.size() == 24 {} else {
     panic("`WGPUPassTimestampWrites` must have size 24, as in the C header")
 }
-priv const WGPUPASS_TIMESTAMP_WRITES_ALIGN_CHECK: () = if WGPUPassTimestampWrites.align() == 8 {} else {
+priv const WGPUPASS_TIMESTAMP_WRITES_ALIGN_CHECK: () = if WASM_TARGET || WGPUPassTimestampWrites.align() == 8 {} else {
     panic("`WGPUPassTimestampWrites` must have alignment 8, as in the C header")
 }
 struct WGPUPipelineLayoutDescriptor : C, Copy, Clone {
@@ -422,10 +434,12 @@ struct WGPUPipelineLayoutDescriptor : C, Copy, Clone {
     bindGroupLayouts: CPtr<WGPUBindGroupLayout>,
     immediateSize: u32,
 }
-priv const WGPUPIPELINE_LAYOUT_DESCRIPTOR_SIZE_CHECK: () = if WGPUPipelineLayoutDescriptor.size() == 48 {} else {
+priv const WGPUPIPELINE_LAYOUT_DESCRIPTOR_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUPipelineLayoutDescriptor.size() == 48 {} else {
     panic("`WGPUPipelineLayoutDescriptor` must have size 48, as in the C header")
 }
-priv const WGPUPIPELINE_LAYOUT_DESCRIPTOR_ALIGN_CHECK: () = if WGPUPipelineLayoutDescriptor.align() == 8 {} else {
+priv const WGPUPIPELINE_LAYOUT_DESCRIPTOR_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUPipelineLayoutDescriptor.align() == 8 {} else {
     panic("`WGPUPipelineLayoutDescriptor` must have alignment 8, as in the C header")
 }
 type WGPUPrimitiveTopology = i32
@@ -460,10 +474,10 @@ struct WGPUPrimitiveState : C, Copy, Clone {
     cullMode: WGPUCullMode,
     unclippedDepth: WGPUBool,
 }
-priv const WGPUPRIMITIVE_STATE_SIZE_CHECK: () = if WGPUPrimitiveState.size() == 32 {} else {
+priv const WGPUPRIMITIVE_STATE_SIZE_CHECK: () = if WASM_TARGET || WGPUPrimitiveState.size() == 32 {} else {
     panic("`WGPUPrimitiveState` must have size 32, as in the C header")
 }
-priv const WGPUPRIMITIVE_STATE_ALIGN_CHECK: () = if WGPUPrimitiveState.align() == 8 {} else {
+priv const WGPUPRIMITIVE_STATE_ALIGN_CHECK: () = if WASM_TARGET || WGPUPrimitiveState.align() == 8 {} else {
     panic("`WGPUPrimitiveState` must have alignment 8, as in the C header")
 }
 type WGPUQueryType = i32
@@ -476,30 +490,32 @@ struct WGPUQuerySetDescriptor : C, Copy, Clone {
     type_: WGPUQueryType,
     count: u32,
 }
-priv const WGPUQUERY_SET_DESCRIPTOR_SIZE_CHECK: () = if WGPUQuerySetDescriptor.size() == 32 {} else {
+priv const WGPUQUERY_SET_DESCRIPTOR_SIZE_CHECK: () = if WASM_TARGET || WGPUQuerySetDescriptor.size() == 32 {} else {
     panic("`WGPUQuerySetDescriptor` must have size 32, as in the C header")
 }
-priv const WGPUQUERY_SET_DESCRIPTOR_ALIGN_CHECK: () = if WGPUQuerySetDescriptor.align() == 8 {} else {
+priv const WGPUQUERY_SET_DESCRIPTOR_ALIGN_CHECK: () = if WASM_TARGET || WGPUQuerySetDescriptor.align() == 8 {} else {
     panic("`WGPUQuerySetDescriptor` must have alignment 8, as in the C header")
 }
 struct WGPUQueueDescriptor : C, Copy, Clone {
     nextInChain: CPtr<WGPUChainedStruct>,
     label: WGPUStringView,
 }
-priv const WGPUQUEUE_DESCRIPTOR_SIZE_CHECK: () = if WGPUQueueDescriptor.size() == 24 {} else {
+priv const WGPUQUEUE_DESCRIPTOR_SIZE_CHECK: () = if WASM_TARGET || WGPUQueueDescriptor.size() == 24 {} else {
     panic("`WGPUQueueDescriptor` must have size 24, as in the C header")
 }
-priv const WGPUQUEUE_DESCRIPTOR_ALIGN_CHECK: () = if WGPUQueueDescriptor.align() == 8 {} else {
+priv const WGPUQUEUE_DESCRIPTOR_ALIGN_CHECK: () = if WASM_TARGET || WGPUQueueDescriptor.align() == 8 {} else {
     panic("`WGPUQueueDescriptor` must have alignment 8, as in the C header")
 }
 struct WGPURenderBundleDescriptor : C, Copy, Clone {
     nextInChain: CPtr<WGPUChainedStruct>,
     label: WGPUStringView,
 }
-priv const WGPURENDER_BUNDLE_DESCRIPTOR_SIZE_CHECK: () = if WGPURenderBundleDescriptor.size() == 24 {} else {
+priv const WGPURENDER_BUNDLE_DESCRIPTOR_SIZE_CHECK: () = if WASM_TARGET
+    || WGPURenderBundleDescriptor.size() == 24 {} else {
     panic("`WGPURenderBundleDescriptor` must have size 24, as in the C header")
 }
-priv const WGPURENDER_BUNDLE_DESCRIPTOR_ALIGN_CHECK: () = if WGPURenderBundleDescriptor.align() == 8 {} else {
+priv const WGPURENDER_BUNDLE_DESCRIPTOR_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPURenderBundleDescriptor.align() == 8 {} else {
     panic("`WGPURenderBundleDescriptor` must have alignment 8, as in the C header")
 }
 type WGPUTextureFormat = i32
@@ -616,12 +632,12 @@ struct WGPURenderBundleEncoderDescriptor : C, Copy, Clone {
     depthReadOnly: WGPUBool,
     stencilReadOnly: WGPUBool,
 }
-priv const WGPURENDER_BUNDLE_ENCODER_DESCRIPTOR_SIZE_CHECK: () = if WGPURenderBundleEncoderDescriptor.size() ==
-    56 {} else {
+priv const WGPURENDER_BUNDLE_ENCODER_DESCRIPTOR_SIZE_CHECK: () = if WASM_TARGET
+    || WGPURenderBundleEncoderDescriptor.size() == 56 {} else {
     panic("`WGPURenderBundleEncoderDescriptor` must have size 56, as in the C header")
 }
-priv const WGPURENDER_BUNDLE_ENCODER_DESCRIPTOR_ALIGN_CHECK: () = if WGPURenderBundleEncoderDescriptor.align() ==
-    8 {} else {
+priv const WGPURENDER_BUNDLE_ENCODER_DESCRIPTOR_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPURenderBundleEncoderDescriptor.align() == 8 {} else {
     panic("`WGPURenderBundleEncoderDescriptor` must have alignment 8, as in the C header")
 }
 type WGPULoadOp = i32
@@ -646,32 +662,36 @@ struct WGPURenderPassDepthStencilAttachment : C, Copy, Clone {
     stencilClearValue: u32,
     stencilReadOnly: WGPUBool,
 }
-priv const WGPURENDER_PASS_DEPTH_STENCIL_ATTACHMENT_SIZE_CHECK: () = if WGPURenderPassDepthStencilAttachment.size() ==
-    48 {} else {
+priv const WGPURENDER_PASS_DEPTH_STENCIL_ATTACHMENT_SIZE_CHECK: () = if WASM_TARGET
+    || WGPURenderPassDepthStencilAttachment.size() == 48 {} else {
     panic("`WGPURenderPassDepthStencilAttachment` must have size 48, as in the C header")
 }
-priv const WGPURENDER_PASS_DEPTH_STENCIL_ATTACHMENT_ALIGN_CHECK: () = if WGPURenderPassDepthStencilAttachment.align() ==
-    8 {} else {
+priv const WGPURENDER_PASS_DEPTH_STENCIL_ATTACHMENT_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPURenderPassDepthStencilAttachment.align() == 8 {} else {
     panic("`WGPURenderPassDepthStencilAttachment` must have alignment 8, as in the C header")
 }
 struct WGPURenderPassMaxDrawCount : C, Copy, Clone {
     chain: WGPUChainedStruct,
     maxDrawCount: u64,
 }
-priv const WGPURENDER_PASS_MAX_DRAW_COUNT_SIZE_CHECK: () = if WGPURenderPassMaxDrawCount.size() == 24 {} else {
+priv const WGPURENDER_PASS_MAX_DRAW_COUNT_SIZE_CHECK: () = if WASM_TARGET
+    || WGPURenderPassMaxDrawCount.size() == 24 {} else {
     panic("`WGPURenderPassMaxDrawCount` must have size 24, as in the C header")
 }
-priv const WGPURENDER_PASS_MAX_DRAW_COUNT_ALIGN_CHECK: () = if WGPURenderPassMaxDrawCount.align() == 8 {} else {
+priv const WGPURENDER_PASS_MAX_DRAW_COUNT_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPURenderPassMaxDrawCount.align() == 8 {} else {
     panic("`WGPURenderPassMaxDrawCount` must have alignment 8, as in the C header")
 }
 struct WGPURequestAdapterWebXROptions : C, Copy, Clone {
     chain: WGPUChainedStruct,
     xrCompatible: WGPUBool,
 }
-priv const WGPUREQUEST_ADAPTER_WEB_XROPTIONS_SIZE_CHECK: () = if WGPURequestAdapterWebXROptions.size() == 24 {} else {
+priv const WGPUREQUEST_ADAPTER_WEB_XROPTIONS_SIZE_CHECK: () = if WASM_TARGET
+    || WGPURequestAdapterWebXROptions.size() == 24 {} else {
     panic("`WGPURequestAdapterWebXROptions` must have size 24, as in the C header")
 }
-priv const WGPUREQUEST_ADAPTER_WEB_XROPTIONS_ALIGN_CHECK: () = if WGPURequestAdapterWebXROptions.align() == 8 {} else {
+priv const WGPUREQUEST_ADAPTER_WEB_XROPTIONS_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPURequestAdapterWebXROptions.align() == 8 {} else {
     panic("`WGPURequestAdapterWebXROptions` must have alignment 8, as in the C header")
 }
 type WGPUSamplerBindingType = i32
@@ -685,10 +705,11 @@ struct WGPUSamplerBindingLayout : C, Copy, Clone {
     nextInChain: CPtr<WGPUChainedStruct>,
     type_: WGPUSamplerBindingType,
 }
-priv const WGPUSAMPLER_BINDING_LAYOUT_SIZE_CHECK: () = if WGPUSamplerBindingLayout.size() == 16 {} else {
+priv const WGPUSAMPLER_BINDING_LAYOUT_SIZE_CHECK: () = if WASM_TARGET || WGPUSamplerBindingLayout.size() == 16 {} else {
     panic("`WGPUSamplerBindingLayout` must have size 16, as in the C header")
 }
-priv const WGPUSAMPLER_BINDING_LAYOUT_ALIGN_CHECK: () = if WGPUSamplerBindingLayout.align() == 8 {} else {
+priv const WGPUSAMPLER_BINDING_LAYOUT_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUSamplerBindingLayout.align() == 8 {} else {
     panic("`WGPUSamplerBindingLayout` must have alignment 8, as in the C header")
 }
 type WGPUAddressMode = i32
@@ -732,10 +753,10 @@ struct WGPUSamplerDescriptor : C, Copy, Clone {
     compare: WGPUCompareFunction,
     maxAnisotropy: u16,
 }
-priv const WGPUSAMPLER_DESCRIPTOR_SIZE_CHECK: () = if WGPUSamplerDescriptor.size() == 64 {} else {
+priv const WGPUSAMPLER_DESCRIPTOR_SIZE_CHECK: () = if WASM_TARGET || WGPUSamplerDescriptor.size() == 64 {} else {
     panic("`WGPUSamplerDescriptor` must have size 64, as in the C header")
 }
-priv const WGPUSAMPLER_DESCRIPTOR_ALIGN_CHECK: () = if WGPUSamplerDescriptor.align() == 8 {} else {
+priv const WGPUSAMPLER_DESCRIPTOR_ALIGN_CHECK: () = if WASM_TARGET || WGPUSamplerDescriptor.align() == 8 {} else {
     panic("`WGPUSamplerDescriptor` must have alignment 8, as in the C header")
 }
 struct WGPUShaderSourceSPIRV : C, Copy, Clone {
@@ -743,20 +764,20 @@ struct WGPUShaderSourceSPIRV : C, Copy, Clone {
     codeSize: u32,
     code: CPtr<u32>,
 }
-priv const WGPUSHADER_SOURCE_SPIRV_SIZE_CHECK: () = if WGPUShaderSourceSPIRV.size() == 32 {} else {
+priv const WGPUSHADER_SOURCE_SPIRV_SIZE_CHECK: () = if WASM_TARGET || WGPUShaderSourceSPIRV.size() == 32 {} else {
     panic("`WGPUShaderSourceSPIRV` must have size 32, as in the C header")
 }
-priv const WGPUSHADER_SOURCE_SPIRV_ALIGN_CHECK: () = if WGPUShaderSourceSPIRV.align() == 8 {} else {
+priv const WGPUSHADER_SOURCE_SPIRV_ALIGN_CHECK: () = if WASM_TARGET || WGPUShaderSourceSPIRV.align() == 8 {} else {
     panic("`WGPUShaderSourceSPIRV` must have alignment 8, as in the C header")
 }
 struct WGPUShaderSourceWGSL : C, Copy, Clone {
     chain: WGPUChainedStruct,
     code: WGPUStringView,
 }
-priv const WGPUSHADER_SOURCE_WGSL_SIZE_CHECK: () = if WGPUShaderSourceWGSL.size() == 32 {} else {
+priv const WGPUSHADER_SOURCE_WGSL_SIZE_CHECK: () = if WASM_TARGET || WGPUShaderSourceWGSL.size() == 32 {} else {
     panic("`WGPUShaderSourceWGSL` must have size 32, as in the C header")
 }
-priv const WGPUSHADER_SOURCE_WGSL_ALIGN_CHECK: () = if WGPUShaderSourceWGSL.align() == 8 {} else {
+priv const WGPUSHADER_SOURCE_WGSL_ALIGN_CHECK: () = if WASM_TARGET || WGPUShaderSourceWGSL.align() == 8 {} else {
     panic("`WGPUShaderSourceWGSL` must have alignment 8, as in the C header")
 }
 type WGPUStencilOperation = i32
@@ -776,10 +797,10 @@ struct WGPUStencilFaceState : C, Copy, Clone {
     depthFailOp: WGPUStencilOperation,
     passOp: WGPUStencilOperation,
 }
-priv const WGPUSTENCIL_FACE_STATE_SIZE_CHECK: () = if WGPUStencilFaceState.size() == 16 {} else {
+priv const WGPUSTENCIL_FACE_STATE_SIZE_CHECK: () = if WASM_TARGET || WGPUStencilFaceState.size() == 16 {} else {
     panic("`WGPUStencilFaceState` must have size 16, as in the C header")
 }
-priv const WGPUSTENCIL_FACE_STATE_ALIGN_CHECK: () = if WGPUStencilFaceState.align() == 4 {} else {
+priv const WGPUSTENCIL_FACE_STATE_ALIGN_CHECK: () = if WASM_TARGET || WGPUStencilFaceState.align() == 4 {} else {
     panic("`WGPUStencilFaceState` must have alignment 4, as in the C header")
 }
 type WGPUStorageTextureAccess = i32
@@ -804,11 +825,12 @@ struct WGPUStorageTextureBindingLayout : C, Copy, Clone {
     format: WGPUTextureFormat,
     viewDimension: WGPUTextureViewDimension,
 }
-priv const WGPUSTORAGE_TEXTURE_BINDING_LAYOUT_SIZE_CHECK: () = if WGPUStorageTextureBindingLayout.size() == 24 {} else {
+priv const WGPUSTORAGE_TEXTURE_BINDING_LAYOUT_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUStorageTextureBindingLayout.size() == 24 {} else {
     panic("`WGPUStorageTextureBindingLayout` must have size 24, as in the C header")
 }
-priv const WGPUSTORAGE_TEXTURE_BINDING_LAYOUT_ALIGN_CHECK: () = if WGPUStorageTextureBindingLayout.align() ==
-    8 {} else {
+priv const WGPUSTORAGE_TEXTURE_BINDING_LAYOUT_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUStorageTextureBindingLayout.align() == 8 {} else {
     panic("`WGPUStorageTextureBindingLayout` must have alignment 8, as in the C header")
 }
 type WGPUFeatureName = i32
@@ -839,10 +861,10 @@ struct WGPUSupportedFeatures : C, Copy, Clone {
     featureCount: usize,
     features: CPtr<WGPUFeatureName>,
 }
-priv const WGPUSUPPORTED_FEATURES_SIZE_CHECK: () = if WGPUSupportedFeatures.size() == 16 {} else {
+priv const WGPUSUPPORTED_FEATURES_SIZE_CHECK: () = if WASM_TARGET || WGPUSupportedFeatures.size() == 16 {} else {
     panic("`WGPUSupportedFeatures` must have size 16, as in the C header")
 }
-priv const WGPUSUPPORTED_FEATURES_ALIGN_CHECK: () = if WGPUSupportedFeatures.align() == 8 {} else {
+priv const WGPUSUPPORTED_FEATURES_ALIGN_CHECK: () = if WASM_TARGET || WGPUSupportedFeatures.align() == 8 {} else {
     panic("`WGPUSupportedFeatures` must have alignment 8, as in the C header")
 }
 type WGPUInstanceFeatureName = i32
@@ -854,10 +876,12 @@ struct WGPUSupportedInstanceFeatures : C, Copy, Clone {
     featureCount: usize,
     features: CPtr<WGPUInstanceFeatureName>,
 }
-priv const WGPUSUPPORTED_INSTANCE_FEATURES_SIZE_CHECK: () = if WGPUSupportedInstanceFeatures.size() == 16 {} else {
+priv const WGPUSUPPORTED_INSTANCE_FEATURES_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUSupportedInstanceFeatures.size() == 16 {} else {
     panic("`WGPUSupportedInstanceFeatures` must have size 16, as in the C header")
 }
-priv const WGPUSUPPORTED_INSTANCE_FEATURES_ALIGN_CHECK: () = if WGPUSupportedInstanceFeatures.align() == 8 {} else {
+priv const WGPUSUPPORTED_INSTANCE_FEATURES_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUSupportedInstanceFeatures.align() == 8 {} else {
     panic("`WGPUSupportedInstanceFeatures` must have alignment 8, as in the C header")
 }
 type WGPUWGSLLanguageFeatureName = i32
@@ -876,12 +900,12 @@ struct WGPUSupportedWGSLLanguageFeatures : C, Copy, Clone {
     featureCount: usize,
     features: CPtr<WGPUWGSLLanguageFeatureName>,
 }
-priv const WGPUSUPPORTED_WGSLLANGUAGE_FEATURES_SIZE_CHECK: () = if WGPUSupportedWGSLLanguageFeatures.size() ==
-    16 {} else {
+priv const WGPUSUPPORTED_WGSLLANGUAGE_FEATURES_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUSupportedWGSLLanguageFeatures.size() == 16 {} else {
     panic("`WGPUSupportedWGSLLanguageFeatures` must have size 16, as in the C header")
 }
-priv const WGPUSUPPORTED_WGSLLANGUAGE_FEATURES_ALIGN_CHECK: () = if WGPUSupportedWGSLLanguageFeatures.align() ==
-    8 {} else {
+priv const WGPUSUPPORTED_WGSLLANGUAGE_FEATURES_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUSupportedWGSLLanguageFeatures.align() == 8 {} else {
     panic("`WGPUSupportedWGSLLanguageFeatures` must have alignment 8, as in the C header")
 }
 type WGPUTextureUsage = WGPUFlags
@@ -909,10 +933,10 @@ struct WGPUSurfaceCapabilities : C, Copy, Clone {
     alphaModeCount: usize,
     alphaModes: CPtr<WGPUCompositeAlphaMode>,
 }
-priv const WGPUSURFACE_CAPABILITIES_SIZE_CHECK: () = if WGPUSurfaceCapabilities.size() == 64 {} else {
+priv const WGPUSURFACE_CAPABILITIES_SIZE_CHECK: () = if WASM_TARGET || WGPUSurfaceCapabilities.size() == 64 {} else {
     panic("`WGPUSurfaceCapabilities` must have size 64, as in the C header")
 }
-priv const WGPUSURFACE_CAPABILITIES_ALIGN_CHECK: () = if WGPUSurfaceCapabilities.align() == 8 {} else {
+priv const WGPUSURFACE_CAPABILITIES_ALIGN_CHECK: () = if WASM_TARGET || WGPUSurfaceCapabilities.align() == 8 {} else {
     panic("`WGPUSurfaceCapabilities` must have alignment 8, as in the C header")
 }
 type WGPUPredefinedColorSpace = i32
@@ -928,10 +952,12 @@ struct WGPUSurfaceColorManagement : C, Copy, Clone {
     colorSpace: WGPUPredefinedColorSpace,
     toneMappingMode: WGPUToneMappingMode,
 }
-priv const WGPUSURFACE_COLOR_MANAGEMENT_SIZE_CHECK: () = if WGPUSurfaceColorManagement.size() == 24 {} else {
+priv const WGPUSURFACE_COLOR_MANAGEMENT_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUSurfaceColorManagement.size() == 24 {} else {
     panic("`WGPUSurfaceColorManagement` must have size 24, as in the C header")
 }
-priv const WGPUSURFACE_COLOR_MANAGEMENT_ALIGN_CHECK: () = if WGPUSurfaceColorManagement.align() == 8 {} else {
+priv const WGPUSURFACE_COLOR_MANAGEMENT_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUSurfaceColorManagement.align() == 8 {} else {
     panic("`WGPUSurfaceColorManagement` must have alignment 8, as in the C header")
 }
 struct WGPUSurfaceConfiguration : C, Copy, Clone {
@@ -946,32 +972,34 @@ struct WGPUSurfaceConfiguration : C, Copy, Clone {
     alphaMode: WGPUCompositeAlphaMode,
     presentMode: WGPUPresentMode,
 }
-priv const WGPUSURFACE_CONFIGURATION_SIZE_CHECK: () = if WGPUSurfaceConfiguration.size() == 64 {} else {
+priv const WGPUSURFACE_CONFIGURATION_SIZE_CHECK: () = if WASM_TARGET || WGPUSurfaceConfiguration.size() == 64 {} else {
     panic("`WGPUSurfaceConfiguration` must have size 64, as in the C header")
 }
-priv const WGPUSURFACE_CONFIGURATION_ALIGN_CHECK: () = if WGPUSurfaceConfiguration.align() == 8 {} else {
+priv const WGPUSURFACE_CONFIGURATION_ALIGN_CHECK: () = if WASM_TARGET || WGPUSurfaceConfiguration.align() == 8 {} else {
     panic("`WGPUSurfaceConfiguration` must have alignment 8, as in the C header")
 }
 struct WGPUSurfaceSourceAndroidNativeWindow : C, Copy, Clone {
     chain: WGPUChainedStruct,
     window: CPtr<CVoid>,
 }
-priv const WGPUSURFACE_SOURCE_ANDROID_NATIVE_WINDOW_SIZE_CHECK: () = if WGPUSurfaceSourceAndroidNativeWindow.size() ==
-    24 {} else {
+priv const WGPUSURFACE_SOURCE_ANDROID_NATIVE_WINDOW_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUSurfaceSourceAndroidNativeWindow.size() == 24 {} else {
     panic("`WGPUSurfaceSourceAndroidNativeWindow` must have size 24, as in the C header")
 }
-priv const WGPUSURFACE_SOURCE_ANDROID_NATIVE_WINDOW_ALIGN_CHECK: () = if WGPUSurfaceSourceAndroidNativeWindow.align() ==
-    8 {} else {
+priv const WGPUSURFACE_SOURCE_ANDROID_NATIVE_WINDOW_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUSurfaceSourceAndroidNativeWindow.align() == 8 {} else {
     panic("`WGPUSurfaceSourceAndroidNativeWindow` must have alignment 8, as in the C header")
 }
 struct WGPUSurfaceSourceMetalLayer : C, Copy, Clone {
     chain: WGPUChainedStruct,
     layer: CPtr<CVoid>,
 }
-priv const WGPUSURFACE_SOURCE_METAL_LAYER_SIZE_CHECK: () = if WGPUSurfaceSourceMetalLayer.size() == 24 {} else {
+priv const WGPUSURFACE_SOURCE_METAL_LAYER_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUSurfaceSourceMetalLayer.size() == 24 {} else {
     panic("`WGPUSurfaceSourceMetalLayer` must have size 24, as in the C header")
 }
-priv const WGPUSURFACE_SOURCE_METAL_LAYER_ALIGN_CHECK: () = if WGPUSurfaceSourceMetalLayer.align() == 8 {} else {
+priv const WGPUSURFACE_SOURCE_METAL_LAYER_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUSurfaceSourceMetalLayer.align() == 8 {} else {
     panic("`WGPUSurfaceSourceMetalLayer` must have alignment 8, as in the C header")
 }
 struct WGPUSurfaceSourceWaylandSurface : C, Copy, Clone {
@@ -979,11 +1007,12 @@ struct WGPUSurfaceSourceWaylandSurface : C, Copy, Clone {
     display: CPtr<CVoid>,
     surface: CPtr<CVoid>,
 }
-priv const WGPUSURFACE_SOURCE_WAYLAND_SURFACE_SIZE_CHECK: () = if WGPUSurfaceSourceWaylandSurface.size() == 32 {} else {
+priv const WGPUSURFACE_SOURCE_WAYLAND_SURFACE_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUSurfaceSourceWaylandSurface.size() == 32 {} else {
     panic("`WGPUSurfaceSourceWaylandSurface` must have size 32, as in the C header")
 }
-priv const WGPUSURFACE_SOURCE_WAYLAND_SURFACE_ALIGN_CHECK: () = if WGPUSurfaceSourceWaylandSurface.align() ==
-    8 {} else {
+priv const WGPUSURFACE_SOURCE_WAYLAND_SURFACE_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUSurfaceSourceWaylandSurface.align() == 8 {} else {
     panic("`WGPUSurfaceSourceWaylandSurface` must have alignment 8, as in the C header")
 }
 struct WGPUSurfaceSourceWindowsHWND : C, Copy, Clone {
@@ -991,10 +1020,12 @@ struct WGPUSurfaceSourceWindowsHWND : C, Copy, Clone {
     hinstance: CPtr<CVoid>,
     hwnd: CPtr<CVoid>,
 }
-priv const WGPUSURFACE_SOURCE_WINDOWS_HWND_SIZE_CHECK: () = if WGPUSurfaceSourceWindowsHWND.size() == 32 {} else {
+priv const WGPUSURFACE_SOURCE_WINDOWS_HWND_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUSurfaceSourceWindowsHWND.size() == 32 {} else {
     panic("`WGPUSurfaceSourceWindowsHWND` must have size 32, as in the C header")
 }
-priv const WGPUSURFACE_SOURCE_WINDOWS_HWND_ALIGN_CHECK: () = if WGPUSurfaceSourceWindowsHWND.align() == 8 {} else {
+priv const WGPUSURFACE_SOURCE_WINDOWS_HWND_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUSurfaceSourceWindowsHWND.align() == 8 {} else {
     panic("`WGPUSurfaceSourceWindowsHWND` must have alignment 8, as in the C header")
 }
 struct WGPUSurfaceSourceXCBWindow : C, Copy, Clone {
@@ -1002,10 +1033,12 @@ struct WGPUSurfaceSourceXCBWindow : C, Copy, Clone {
     connection: CPtr<CVoid>,
     window: u32,
 }
-priv const WGPUSURFACE_SOURCE_XCBWINDOW_SIZE_CHECK: () = if WGPUSurfaceSourceXCBWindow.size() == 32 {} else {
+priv const WGPUSURFACE_SOURCE_XCBWINDOW_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUSurfaceSourceXCBWindow.size() == 32 {} else {
     panic("`WGPUSurfaceSourceXCBWindow` must have size 32, as in the C header")
 }
-priv const WGPUSURFACE_SOURCE_XCBWINDOW_ALIGN_CHECK: () = if WGPUSurfaceSourceXCBWindow.align() == 8 {} else {
+priv const WGPUSURFACE_SOURCE_XCBWINDOW_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUSurfaceSourceXCBWindow.align() == 8 {} else {
     panic("`WGPUSurfaceSourceXCBWindow` must have alignment 8, as in the C header")
 }
 struct WGPUSurfaceSourceXlibWindow : C, Copy, Clone {
@@ -1013,10 +1046,12 @@ struct WGPUSurfaceSourceXlibWindow : C, Copy, Clone {
     display: CPtr<CVoid>,
     window: u64,
 }
-priv const WGPUSURFACE_SOURCE_XLIB_WINDOW_SIZE_CHECK: () = if WGPUSurfaceSourceXlibWindow.size() == 32 {} else {
+priv const WGPUSURFACE_SOURCE_XLIB_WINDOW_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUSurfaceSourceXlibWindow.size() == 32 {} else {
     panic("`WGPUSurfaceSourceXlibWindow` must have size 32, as in the C header")
 }
-priv const WGPUSURFACE_SOURCE_XLIB_WINDOW_ALIGN_CHECK: () = if WGPUSurfaceSourceXlibWindow.align() == 8 {} else {
+priv const WGPUSURFACE_SOURCE_XLIB_WINDOW_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUSurfaceSourceXlibWindow.align() == 8 {} else {
     panic("`WGPUSurfaceSourceXlibWindow` must have alignment 8, as in the C header")
 }
 type WGPUSurfaceGetCurrentTextureStatus = i32
@@ -1032,10 +1067,10 @@ struct WGPUSurfaceTexture : C, Copy, Clone {
     texture: WGPUTexture,
     status: WGPUSurfaceGetCurrentTextureStatus,
 }
-priv const WGPUSURFACE_TEXTURE_SIZE_CHECK: () = if WGPUSurfaceTexture.size() == 24 {} else {
+priv const WGPUSURFACE_TEXTURE_SIZE_CHECK: () = if WASM_TARGET || WGPUSurfaceTexture.size() == 24 {} else {
     panic("`WGPUSurfaceTexture` must have size 24, as in the C header")
 }
-priv const WGPUSURFACE_TEXTURE_ALIGN_CHECK: () = if WGPUSurfaceTexture.align() == 8 {} else {
+priv const WGPUSURFACE_TEXTURE_ALIGN_CHECK: () = if WASM_TARGET || WGPUSurfaceTexture.align() == 8 {} else {
     panic("`WGPUSurfaceTexture` must have alignment 8, as in the C header")
 }
 struct WGPUTexelCopyBufferLayout : C, Copy, Clone {
@@ -1043,10 +1078,12 @@ struct WGPUTexelCopyBufferLayout : C, Copy, Clone {
     bytesPerRow: u32,
     rowsPerImage: u32,
 }
-priv const WGPUTEXEL_COPY_BUFFER_LAYOUT_SIZE_CHECK: () = if WGPUTexelCopyBufferLayout.size() == 16 {} else {
+priv const WGPUTEXEL_COPY_BUFFER_LAYOUT_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUTexelCopyBufferLayout.size() == 16 {} else {
     panic("`WGPUTexelCopyBufferLayout` must have size 16, as in the C header")
 }
-priv const WGPUTEXEL_COPY_BUFFER_LAYOUT_ALIGN_CHECK: () = if WGPUTexelCopyBufferLayout.align() == 8 {} else {
+priv const WGPUTEXEL_COPY_BUFFER_LAYOUT_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUTexelCopyBufferLayout.align() == 8 {} else {
     panic("`WGPUTexelCopyBufferLayout` must have alignment 8, as in the C header")
 }
 type WGPUTextureSampleType = i32
@@ -1064,21 +1101,23 @@ struct WGPUTextureBindingLayout : C, Copy, Clone {
     viewDimension: WGPUTextureViewDimension,
     multisampled: WGPUBool,
 }
-priv const WGPUTEXTURE_BINDING_LAYOUT_SIZE_CHECK: () = if WGPUTextureBindingLayout.size() == 24 {} else {
+priv const WGPUTEXTURE_BINDING_LAYOUT_SIZE_CHECK: () = if WASM_TARGET || WGPUTextureBindingLayout.size() == 24 {} else {
     panic("`WGPUTextureBindingLayout` must have size 24, as in the C header")
 }
-priv const WGPUTEXTURE_BINDING_LAYOUT_ALIGN_CHECK: () = if WGPUTextureBindingLayout.align() == 8 {} else {
+priv const WGPUTEXTURE_BINDING_LAYOUT_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUTextureBindingLayout.align() == 8 {} else {
     panic("`WGPUTextureBindingLayout` must have alignment 8, as in the C header")
 }
 struct WGPUTextureBindingViewDimension : C, Copy, Clone {
     chain: WGPUChainedStruct,
     textureBindingViewDimension: WGPUTextureViewDimension,
 }
-priv const WGPUTEXTURE_BINDING_VIEW_DIMENSION_SIZE_CHECK: () = if WGPUTextureBindingViewDimension.size() == 24 {} else {
+priv const WGPUTEXTURE_BINDING_VIEW_DIMENSION_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUTextureBindingViewDimension.size() == 24 {} else {
     panic("`WGPUTextureBindingViewDimension` must have size 24, as in the C header")
 }
-priv const WGPUTEXTURE_BINDING_VIEW_DIMENSION_ALIGN_CHECK: () = if WGPUTextureBindingViewDimension.align() ==
-    8 {} else {
+priv const WGPUTEXTURE_BINDING_VIEW_DIMENSION_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUTextureBindingViewDimension.align() == 8 {} else {
     panic("`WGPUTextureBindingViewDimension` must have alignment 8, as in the C header")
 }
 type WGPUComponentSwizzle = i32
@@ -1096,10 +1135,12 @@ struct WGPUTextureComponentSwizzle : C, Copy, Clone {
     b: WGPUComponentSwizzle,
     a: WGPUComponentSwizzle,
 }
-priv const WGPUTEXTURE_COMPONENT_SWIZZLE_SIZE_CHECK: () = if WGPUTextureComponentSwizzle.size() == 16 {} else {
+priv const WGPUTEXTURE_COMPONENT_SWIZZLE_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUTextureComponentSwizzle.size() == 16 {} else {
     panic("`WGPUTextureComponentSwizzle` must have size 16, as in the C header")
 }
-priv const WGPUTEXTURE_COMPONENT_SWIZZLE_ALIGN_CHECK: () = if WGPUTextureComponentSwizzle.align() == 4 {} else {
+priv const WGPUTEXTURE_COMPONENT_SWIZZLE_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUTextureComponentSwizzle.align() == 4 {} else {
     panic("`WGPUTextureComponentSwizzle` must have alignment 4, as in the C header")
 }
 type WGPUVertexFormat = i32
@@ -1151,10 +1192,10 @@ struct WGPUVertexAttribute : C, Copy, Clone {
     offset: u64,
     shaderLocation: u32,
 }
-priv const WGPUVERTEX_ATTRIBUTE_SIZE_CHECK: () = if WGPUVertexAttribute.size() == 32 {} else {
+priv const WGPUVERTEX_ATTRIBUTE_SIZE_CHECK: () = if WASM_TARGET || WGPUVertexAttribute.size() == 32 {} else {
     panic("`WGPUVertexAttribute` must have size 32, as in the C header")
 }
-priv const WGPUVERTEX_ATTRIBUTE_ALIGN_CHECK: () = if WGPUVertexAttribute.align() == 8 {} else {
+priv const WGPUVERTEX_ATTRIBUTE_ALIGN_CHECK: () = if WASM_TARGET || WGPUVertexAttribute.align() == 8 {} else {
     panic("`WGPUVertexAttribute` must have alignment 8, as in the C header")
 }
 struct WGPUBindGroupEntry : C, Copy, Clone {
@@ -1166,10 +1207,10 @@ struct WGPUBindGroupEntry : C, Copy, Clone {
     sampler: WGPUSampler,
     textureView: WGPUTextureView,
 }
-priv const WGPUBIND_GROUP_ENTRY_SIZE_CHECK: () = if WGPUBindGroupEntry.size() == 56 {} else {
+priv const WGPUBIND_GROUP_ENTRY_SIZE_CHECK: () = if WASM_TARGET || WGPUBindGroupEntry.size() == 56 {} else {
     panic("`WGPUBindGroupEntry` must have size 56, as in the C header")
 }
-priv const WGPUBIND_GROUP_ENTRY_ALIGN_CHECK: () = if WGPUBindGroupEntry.align() == 8 {} else {
+priv const WGPUBIND_GROUP_ENTRY_ALIGN_CHECK: () = if WASM_TARGET || WGPUBindGroupEntry.align() == 8 {} else {
     panic("`WGPUBindGroupEntry` must have alignment 8, as in the C header")
 }
 type WGPUShaderStage = WGPUFlags
@@ -1183,20 +1224,22 @@ struct WGPUBindGroupLayoutEntry : C, Copy, Clone {
     texture: WGPUTextureBindingLayout,
     storageTexture: WGPUStorageTextureBindingLayout,
 }
-priv const WGPUBIND_GROUP_LAYOUT_ENTRY_SIZE_CHECK: () = if WGPUBindGroupLayoutEntry.size() == 120 {} else {
+priv const WGPUBIND_GROUP_LAYOUT_ENTRY_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUBindGroupLayoutEntry.size() == 120 {} else {
     panic("`WGPUBindGroupLayoutEntry` must have size 120, as in the C header")
 }
-priv const WGPUBIND_GROUP_LAYOUT_ENTRY_ALIGN_CHECK: () = if WGPUBindGroupLayoutEntry.align() == 8 {} else {
+priv const WGPUBIND_GROUP_LAYOUT_ENTRY_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUBindGroupLayoutEntry.align() == 8 {} else {
     panic("`WGPUBindGroupLayoutEntry` must have alignment 8, as in the C header")
 }
 struct WGPUBlendState : C, Copy, Clone {
     color: WGPUBlendComponent,
     alpha: WGPUBlendComponent,
 }
-priv const WGPUBLEND_STATE_SIZE_CHECK: () = if WGPUBlendState.size() == 24 {} else {
+priv const WGPUBLEND_STATE_SIZE_CHECK: () = if WASM_TARGET || WGPUBlendState.size() == 24 {} else {
     panic("`WGPUBlendState` must have size 24, as in the C header")
 }
-priv const WGPUBLEND_STATE_ALIGN_CHECK: () = if WGPUBlendState.align() == 4 {} else {
+priv const WGPUBLEND_STATE_ALIGN_CHECK: () = if WASM_TARGET || WGPUBlendState.align() == 4 {} else {
     panic("`WGPUBlendState` must have alignment 4, as in the C header")
 }
 struct WGPUCompilationInfo : C, Copy, Clone {
@@ -1204,10 +1247,10 @@ struct WGPUCompilationInfo : C, Copy, Clone {
     messageCount: usize,
     messages: CPtr<WGPUCompilationMessage>,
 }
-priv const WGPUCOMPILATION_INFO_SIZE_CHECK: () = if WGPUCompilationInfo.size() == 24 {} else {
+priv const WGPUCOMPILATION_INFO_SIZE_CHECK: () = if WASM_TARGET || WGPUCompilationInfo.size() == 24 {} else {
     panic("`WGPUCompilationInfo` must have size 24, as in the C header")
 }
-priv const WGPUCOMPILATION_INFO_ALIGN_CHECK: () = if WGPUCompilationInfo.align() == 8 {} else {
+priv const WGPUCOMPILATION_INFO_ALIGN_CHECK: () = if WASM_TARGET || WGPUCompilationInfo.align() == 8 {} else {
     panic("`WGPUCompilationInfo` must have alignment 8, as in the C header")
 }
 struct WGPUComputePassDescriptor : C, Copy, Clone {
@@ -1215,10 +1258,12 @@ struct WGPUComputePassDescriptor : C, Copy, Clone {
     label: WGPUStringView,
     timestampWrites: CPtr<WGPUPassTimestampWrites>,
 }
-priv const WGPUCOMPUTE_PASS_DESCRIPTOR_SIZE_CHECK: () = if WGPUComputePassDescriptor.size() == 32 {} else {
+priv const WGPUCOMPUTE_PASS_DESCRIPTOR_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUComputePassDescriptor.size() == 32 {} else {
     panic("`WGPUComputePassDescriptor` must have size 32, as in the C header")
 }
-priv const WGPUCOMPUTE_PASS_DESCRIPTOR_ALIGN_CHECK: () = if WGPUComputePassDescriptor.align() == 8 {} else {
+priv const WGPUCOMPUTE_PASS_DESCRIPTOR_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUComputePassDescriptor.align() == 8 {} else {
     panic("`WGPUComputePassDescriptor` must have alignment 8, as in the C header")
 }
 struct WGPUComputeState : C, Copy, Clone {
@@ -1228,10 +1273,10 @@ struct WGPUComputeState : C, Copy, Clone {
     constantCount: usize,
     constants: CPtr<WGPUConstantEntry>,
 }
-priv const WGPUCOMPUTE_STATE_SIZE_CHECK: () = if WGPUComputeState.size() == 48 {} else {
+priv const WGPUCOMPUTE_STATE_SIZE_CHECK: () = if WASM_TARGET || WGPUComputeState.size() == 48 {} else {
     panic("`WGPUComputeState` must have size 48, as in the C header")
 }
-priv const WGPUCOMPUTE_STATE_ALIGN_CHECK: () = if WGPUComputeState.align() == 8 {} else {
+priv const WGPUCOMPUTE_STATE_ALIGN_CHECK: () = if WASM_TARGET || WGPUComputeState.align() == 8 {} else {
     panic("`WGPUComputeState` must have alignment 8, as in the C header")
 }
 type WGPUOptionalBool = i32
@@ -1252,20 +1297,20 @@ struct WGPUDepthStencilState : C, Copy, Clone {
     depthBiasSlopeScale: f32,
     depthBiasClamp: f32,
 }
-priv const WGPUDEPTH_STENCIL_STATE_SIZE_CHECK: () = if WGPUDepthStencilState.size() == 72 {} else {
+priv const WGPUDEPTH_STENCIL_STATE_SIZE_CHECK: () = if WASM_TARGET || WGPUDepthStencilState.size() == 72 {} else {
     panic("`WGPUDepthStencilState` must have size 72, as in the C header")
 }
-priv const WGPUDEPTH_STENCIL_STATE_ALIGN_CHECK: () = if WGPUDepthStencilState.align() == 8 {} else {
+priv const WGPUDEPTH_STENCIL_STATE_ALIGN_CHECK: () = if WASM_TARGET || WGPUDepthStencilState.align() == 8 {} else {
     panic("`WGPUDepthStencilState` must have alignment 8, as in the C header")
 }
 struct WGPUFutureWaitInfo : C, Copy, Clone {
     future: WGPUFuture,
     completed: WGPUBool,
 }
-priv const WGPUFUTURE_WAIT_INFO_SIZE_CHECK: () = if WGPUFutureWaitInfo.size() == 16 {} else {
+priv const WGPUFUTURE_WAIT_INFO_SIZE_CHECK: () = if WASM_TARGET || WGPUFutureWaitInfo.size() == 16 {} else {
     panic("`WGPUFutureWaitInfo` must have size 16, as in the C header")
 }
-priv const WGPUFUTURE_WAIT_INFO_ALIGN_CHECK: () = if WGPUFutureWaitInfo.align() == 8 {} else {
+priv const WGPUFUTURE_WAIT_INFO_ALIGN_CHECK: () = if WASM_TARGET || WGPUFutureWaitInfo.align() == 8 {} else {
     panic("`WGPUFutureWaitInfo` must have alignment 8, as in the C header")
 }
 struct WGPUInstanceDescriptor : C, Copy, Clone {
@@ -1274,10 +1319,10 @@ struct WGPUInstanceDescriptor : C, Copy, Clone {
     requiredFeatures: CPtr<WGPUInstanceFeatureName>,
     requiredLimits: CPtr<WGPUInstanceLimits>,
 }
-priv const WGPUINSTANCE_DESCRIPTOR_SIZE_CHECK: () = if WGPUInstanceDescriptor.size() == 32 {} else {
+priv const WGPUINSTANCE_DESCRIPTOR_SIZE_CHECK: () = if WASM_TARGET || WGPUInstanceDescriptor.size() == 32 {} else {
     panic("`WGPUInstanceDescriptor` must have size 32, as in the C header")
 }
-priv const WGPUINSTANCE_DESCRIPTOR_ALIGN_CHECK: () = if WGPUInstanceDescriptor.align() == 8 {} else {
+priv const WGPUINSTANCE_DESCRIPTOR_ALIGN_CHECK: () = if WASM_TARGET || WGPUInstanceDescriptor.align() == 8 {} else {
     panic("`WGPUInstanceDescriptor` must have alignment 8, as in the C header")
 }
 struct WGPULimits : C, Copy, Clone {
@@ -1315,10 +1360,10 @@ struct WGPULimits : C, Copy, Clone {
     maxComputeWorkgroupsPerDimension: u32,
     maxImmediateSize: u32,
 }
-priv const WGPULIMITS_SIZE_CHECK: () = if WGPULimits.size() == 152 {} else {
+priv const WGPULIMITS_SIZE_CHECK: () = if WASM_TARGET || WGPULimits.size() == 152 {} else {
     panic("`WGPULimits` must have size 152, as in the C header")
 }
-priv const WGPULIMITS_ALIGN_CHECK: () = if WGPULimits.align() == 8 {} else {
+priv const WGPULIMITS_ALIGN_CHECK: () = if WASM_TARGET || WGPULimits.align() == 8 {} else {
     panic("`WGPULimits` must have alignment 8, as in the C header")
 }
 struct WGPURenderPassColorAttachment : C, Copy, Clone {
@@ -1330,10 +1375,12 @@ struct WGPURenderPassColorAttachment : C, Copy, Clone {
     storeOp: WGPUStoreOp,
     clearValue: WGPUColor,
 }
-priv const WGPURENDER_PASS_COLOR_ATTACHMENT_SIZE_CHECK: () = if WGPURenderPassColorAttachment.size() == 72 {} else {
+priv const WGPURENDER_PASS_COLOR_ATTACHMENT_SIZE_CHECK: () = if WASM_TARGET
+    || WGPURenderPassColorAttachment.size() == 72 {} else {
     panic("`WGPURenderPassColorAttachment` must have size 72, as in the C header")
 }
-priv const WGPURENDER_PASS_COLOR_ATTACHMENT_ALIGN_CHECK: () = if WGPURenderPassColorAttachment.align() == 8 {} else {
+priv const WGPURENDER_PASS_COLOR_ATTACHMENT_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPURenderPassColorAttachment.align() == 8 {} else {
     panic("`WGPURenderPassColorAttachment` must have alignment 8, as in the C header")
 }
 type WGPUFeatureLevel = i32
@@ -1354,40 +1401,44 @@ struct WGPURequestAdapterOptions : C, Copy, Clone {
     backendType: WGPUBackendType,
     compatibleSurface: WGPUSurface,
 }
-priv const WGPUREQUEST_ADAPTER_OPTIONS_SIZE_CHECK: () = if WGPURequestAdapterOptions.size() == 32 {} else {
+priv const WGPUREQUEST_ADAPTER_OPTIONS_SIZE_CHECK: () = if WASM_TARGET
+    || WGPURequestAdapterOptions.size() == 32 {} else {
     panic("`WGPURequestAdapterOptions` must have size 32, as in the C header")
 }
-priv const WGPUREQUEST_ADAPTER_OPTIONS_ALIGN_CHECK: () = if WGPURequestAdapterOptions.align() == 8 {} else {
+priv const WGPUREQUEST_ADAPTER_OPTIONS_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPURequestAdapterOptions.align() == 8 {} else {
     panic("`WGPURequestAdapterOptions` must have alignment 8, as in the C header")
 }
 struct WGPUShaderModuleDescriptor : C, Copy, Clone {
     nextInChain: CPtr<WGPUChainedStruct>,
     label: WGPUStringView,
 }
-priv const WGPUSHADER_MODULE_DESCRIPTOR_SIZE_CHECK: () = if WGPUShaderModuleDescriptor.size() == 24 {} else {
+priv const WGPUSHADER_MODULE_DESCRIPTOR_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUShaderModuleDescriptor.size() == 24 {} else {
     panic("`WGPUShaderModuleDescriptor` must have size 24, as in the C header")
 }
-priv const WGPUSHADER_MODULE_DESCRIPTOR_ALIGN_CHECK: () = if WGPUShaderModuleDescriptor.align() == 8 {} else {
+priv const WGPUSHADER_MODULE_DESCRIPTOR_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUShaderModuleDescriptor.align() == 8 {} else {
     panic("`WGPUShaderModuleDescriptor` must have alignment 8, as in the C header")
 }
 struct WGPUSurfaceDescriptor : C, Copy, Clone {
     nextInChain: CPtr<WGPUChainedStruct>,
     label: WGPUStringView,
 }
-priv const WGPUSURFACE_DESCRIPTOR_SIZE_CHECK: () = if WGPUSurfaceDescriptor.size() == 24 {} else {
+priv const WGPUSURFACE_DESCRIPTOR_SIZE_CHECK: () = if WASM_TARGET || WGPUSurfaceDescriptor.size() == 24 {} else {
     panic("`WGPUSurfaceDescriptor` must have size 24, as in the C header")
 }
-priv const WGPUSURFACE_DESCRIPTOR_ALIGN_CHECK: () = if WGPUSurfaceDescriptor.align() == 8 {} else {
+priv const WGPUSURFACE_DESCRIPTOR_ALIGN_CHECK: () = if WASM_TARGET || WGPUSurfaceDescriptor.align() == 8 {} else {
     panic("`WGPUSurfaceDescriptor` must have alignment 8, as in the C header")
 }
 struct WGPUTexelCopyBufferInfo : C, Copy, Clone {
     layout: WGPUTexelCopyBufferLayout,
     buffer: WGPUBuffer,
 }
-priv const WGPUTEXEL_COPY_BUFFER_INFO_SIZE_CHECK: () = if WGPUTexelCopyBufferInfo.size() == 24 {} else {
+priv const WGPUTEXEL_COPY_BUFFER_INFO_SIZE_CHECK: () = if WASM_TARGET || WGPUTexelCopyBufferInfo.size() == 24 {} else {
     panic("`WGPUTexelCopyBufferInfo` must have size 24, as in the C header")
 }
-priv const WGPUTEXEL_COPY_BUFFER_INFO_ALIGN_CHECK: () = if WGPUTexelCopyBufferInfo.align() == 8 {} else {
+priv const WGPUTEXEL_COPY_BUFFER_INFO_ALIGN_CHECK: () = if WASM_TARGET || WGPUTexelCopyBufferInfo.align() == 8 {} else {
     panic("`WGPUTexelCopyBufferInfo` must have alignment 8, as in the C header")
 }
 type WGPUTextureAspect = i32
@@ -1402,22 +1453,24 @@ struct WGPUTexelCopyTextureInfo : C, Copy, Clone {
     origin: WGPUOrigin3D,
     aspect: WGPUTextureAspect,
 }
-priv const WGPUTEXEL_COPY_TEXTURE_INFO_SIZE_CHECK: () = if WGPUTexelCopyTextureInfo.size() == 32 {} else {
+priv const WGPUTEXEL_COPY_TEXTURE_INFO_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUTexelCopyTextureInfo.size() == 32 {} else {
     panic("`WGPUTexelCopyTextureInfo` must have size 32, as in the C header")
 }
-priv const WGPUTEXEL_COPY_TEXTURE_INFO_ALIGN_CHECK: () = if WGPUTexelCopyTextureInfo.align() == 8 {} else {
+priv const WGPUTEXEL_COPY_TEXTURE_INFO_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUTexelCopyTextureInfo.align() == 8 {} else {
     panic("`WGPUTexelCopyTextureInfo` must have alignment 8, as in the C header")
 }
 struct WGPUTextureComponentSwizzleDescriptor : C, Copy, Clone {
     chain: WGPUChainedStruct,
     swizzle: WGPUTextureComponentSwizzle,
 }
-priv const WGPUTEXTURE_COMPONENT_SWIZZLE_DESCRIPTOR_SIZE_CHECK: () = if WGPUTextureComponentSwizzleDescriptor.size() ==
-    32 {} else {
+priv const WGPUTEXTURE_COMPONENT_SWIZZLE_DESCRIPTOR_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUTextureComponentSwizzleDescriptor.size() == 32 {} else {
     panic("`WGPUTextureComponentSwizzleDescriptor` must have size 32, as in the C header")
 }
-priv const WGPUTEXTURE_COMPONENT_SWIZZLE_DESCRIPTOR_ALIGN_CHECK: () = if WGPUTextureComponentSwizzleDescriptor.align() ==
-    8 {} else {
+priv const WGPUTEXTURE_COMPONENT_SWIZZLE_DESCRIPTOR_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUTextureComponentSwizzleDescriptor.align() == 8 {} else {
     panic("`WGPUTextureComponentSwizzleDescriptor` must have alignment 8, as in the C header")
 }
 type WGPUTextureDimension = i32
@@ -1438,10 +1491,10 @@ struct WGPUTextureDescriptor : C, Copy, Clone {
     viewFormatCount: usize,
     viewFormats: CPtr<WGPUTextureFormat>,
 }
-priv const WGPUTEXTURE_DESCRIPTOR_SIZE_CHECK: () = if WGPUTextureDescriptor.size() == 80 {} else {
+priv const WGPUTEXTURE_DESCRIPTOR_SIZE_CHECK: () = if WASM_TARGET || WGPUTextureDescriptor.size() == 80 {} else {
     panic("`WGPUTextureDescriptor` must have size 80, as in the C header")
 }
-priv const WGPUTEXTURE_DESCRIPTOR_ALIGN_CHECK: () = if WGPUTextureDescriptor.align() == 8 {} else {
+priv const WGPUTEXTURE_DESCRIPTOR_ALIGN_CHECK: () = if WASM_TARGET || WGPUTextureDescriptor.align() == 8 {} else {
     panic("`WGPUTextureDescriptor` must have alignment 8, as in the C header")
 }
 type WGPUVertexStepMode = i32
@@ -1456,10 +1509,10 @@ struct WGPUVertexBufferLayout : C, Copy, Clone {
     attributeCount: usize,
     attributes: CPtr<WGPUVertexAttribute>,
 }
-priv const WGPUVERTEX_BUFFER_LAYOUT_SIZE_CHECK: () = if WGPUVertexBufferLayout.size() == 40 {} else {
+priv const WGPUVERTEX_BUFFER_LAYOUT_SIZE_CHECK: () = if WASM_TARGET || WGPUVertexBufferLayout.size() == 40 {} else {
     panic("`WGPUVertexBufferLayout` must have size 40, as in the C header")
 }
-priv const WGPUVERTEX_BUFFER_LAYOUT_ALIGN_CHECK: () = if WGPUVertexBufferLayout.align() == 8 {} else {
+priv const WGPUVERTEX_BUFFER_LAYOUT_ALIGN_CHECK: () = if WASM_TARGET || WGPUVertexBufferLayout.align() == 8 {} else {
     panic("`WGPUVertexBufferLayout` must have alignment 8, as in the C header")
 }
 struct WGPUBindGroupDescriptor : C, Copy, Clone {
@@ -1469,10 +1522,10 @@ struct WGPUBindGroupDescriptor : C, Copy, Clone {
     entryCount: usize,
     entries: CPtr<WGPUBindGroupEntry>,
 }
-priv const WGPUBIND_GROUP_DESCRIPTOR_SIZE_CHECK: () = if WGPUBindGroupDescriptor.size() == 48 {} else {
+priv const WGPUBIND_GROUP_DESCRIPTOR_SIZE_CHECK: () = if WASM_TARGET || WGPUBindGroupDescriptor.size() == 48 {} else {
     panic("`WGPUBindGroupDescriptor` must have size 48, as in the C header")
 }
-priv const WGPUBIND_GROUP_DESCRIPTOR_ALIGN_CHECK: () = if WGPUBindGroupDescriptor.align() == 8 {} else {
+priv const WGPUBIND_GROUP_DESCRIPTOR_ALIGN_CHECK: () = if WASM_TARGET || WGPUBindGroupDescriptor.align() == 8 {} else {
     panic("`WGPUBindGroupDescriptor` must have alignment 8, as in the C header")
 }
 struct WGPUBindGroupLayoutDescriptor : C, Copy, Clone {
@@ -1481,10 +1534,12 @@ struct WGPUBindGroupLayoutDescriptor : C, Copy, Clone {
     entryCount: usize,
     entries: CPtr<WGPUBindGroupLayoutEntry>,
 }
-priv const WGPUBIND_GROUP_LAYOUT_DESCRIPTOR_SIZE_CHECK: () = if WGPUBindGroupLayoutDescriptor.size() == 40 {} else {
+priv const WGPUBIND_GROUP_LAYOUT_DESCRIPTOR_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUBindGroupLayoutDescriptor.size() == 40 {} else {
     panic("`WGPUBindGroupLayoutDescriptor` must have size 40, as in the C header")
 }
-priv const WGPUBIND_GROUP_LAYOUT_DESCRIPTOR_ALIGN_CHECK: () = if WGPUBindGroupLayoutDescriptor.align() == 8 {} else {
+priv const WGPUBIND_GROUP_LAYOUT_DESCRIPTOR_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUBindGroupLayoutDescriptor.align() == 8 {} else {
     panic("`WGPUBindGroupLayoutDescriptor` must have alignment 8, as in the C header")
 }
 type WGPUColorWriteMask = WGPUFlags
@@ -1494,10 +1549,10 @@ struct WGPUColorTargetState : C, Copy, Clone {
     blend: CPtr<WGPUBlendState>,
     writeMask: WGPUColorWriteMask,
 }
-priv const WGPUCOLOR_TARGET_STATE_SIZE_CHECK: () = if WGPUColorTargetState.size() == 32 {} else {
+priv const WGPUCOLOR_TARGET_STATE_SIZE_CHECK: () = if WASM_TARGET || WGPUColorTargetState.size() == 32 {} else {
     panic("`WGPUColorTargetState` must have size 32, as in the C header")
 }
-priv const WGPUCOLOR_TARGET_STATE_ALIGN_CHECK: () = if WGPUColorTargetState.align() == 8 {} else {
+priv const WGPUCOLOR_TARGET_STATE_ALIGN_CHECK: () = if WASM_TARGET || WGPUColorTargetState.align() == 8 {} else {
     panic("`WGPUColorTargetState` must have alignment 8, as in the C header")
 }
 struct WGPUComputePipelineDescriptor : C, Copy, Clone {
@@ -1506,10 +1561,12 @@ struct WGPUComputePipelineDescriptor : C, Copy, Clone {
     layout: WGPUPipelineLayout,
     compute: WGPUComputeState,
 }
-priv const WGPUCOMPUTE_PIPELINE_DESCRIPTOR_SIZE_CHECK: () = if WGPUComputePipelineDescriptor.size() == 80 {} else {
+priv const WGPUCOMPUTE_PIPELINE_DESCRIPTOR_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUComputePipelineDescriptor.size() == 80 {} else {
     panic("`WGPUComputePipelineDescriptor` must have size 80, as in the C header")
 }
-priv const WGPUCOMPUTE_PIPELINE_DESCRIPTOR_ALIGN_CHECK: () = if WGPUComputePipelineDescriptor.align() == 8 {} else {
+priv const WGPUCOMPUTE_PIPELINE_DESCRIPTOR_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUComputePipelineDescriptor.align() == 8 {} else {
     panic("`WGPUComputePipelineDescriptor` must have alignment 8, as in the C header")
 }
 type WGPUCallbackMode = i32
@@ -1537,10 +1594,12 @@ struct WGPUDeviceLostCallbackInfo : C, Copy, Clone {
     userdata1: CPtr<CVoid>,
     userdata2: CPtr<CVoid>,
 }
-priv const WGPUDEVICE_LOST_CALLBACK_INFO_SIZE_CHECK: () = if WGPUDeviceLostCallbackInfo.size() == 40 {} else {
+priv const WGPUDEVICE_LOST_CALLBACK_INFO_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUDeviceLostCallbackInfo.size() == 40 {} else {
     panic("`WGPUDeviceLostCallbackInfo` must have size 40, as in the C header")
 }
-priv const WGPUDEVICE_LOST_CALLBACK_INFO_ALIGN_CHECK: () = if WGPUDeviceLostCallbackInfo.align() == 8 {} else {
+priv const WGPUDEVICE_LOST_CALLBACK_INFO_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUDeviceLostCallbackInfo.align() == 8 {} else {
     panic("`WGPUDeviceLostCallbackInfo` must have alignment 8, as in the C header")
 }
 type WGPUErrorType = i32
@@ -1563,11 +1622,12 @@ struct WGPUUncapturedErrorCallbackInfo : C, Copy, Clone {
     userdata1: CPtr<CVoid>,
     userdata2: CPtr<CVoid>,
 }
-priv const WGPUUNCAPTURED_ERROR_CALLBACK_INFO_SIZE_CHECK: () = if WGPUUncapturedErrorCallbackInfo.size() == 32 {} else {
+priv const WGPUUNCAPTURED_ERROR_CALLBACK_INFO_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUUncapturedErrorCallbackInfo.size() == 32 {} else {
     panic("`WGPUUncapturedErrorCallbackInfo` must have size 32, as in the C header")
 }
-priv const WGPUUNCAPTURED_ERROR_CALLBACK_INFO_ALIGN_CHECK: () = if WGPUUncapturedErrorCallbackInfo.align() ==
-    8 {} else {
+priv const WGPUUNCAPTURED_ERROR_CALLBACK_INFO_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUUncapturedErrorCallbackInfo.align() == 8 {} else {
     panic("`WGPUUncapturedErrorCallbackInfo` must have alignment 8, as in the C header")
 }
 struct WGPUDeviceDescriptor : C, Copy, Clone {
@@ -1580,10 +1640,10 @@ struct WGPUDeviceDescriptor : C, Copy, Clone {
     deviceLostCallbackInfo: WGPUDeviceLostCallbackInfo,
     uncapturedErrorCallbackInfo: WGPUUncapturedErrorCallbackInfo,
 }
-priv const WGPUDEVICE_DESCRIPTOR_SIZE_CHECK: () = if WGPUDeviceDescriptor.size() == 144 {} else {
+priv const WGPUDEVICE_DESCRIPTOR_SIZE_CHECK: () = if WASM_TARGET || WGPUDeviceDescriptor.size() == 144 {} else {
     panic("`WGPUDeviceDescriptor` must have size 144, as in the C header")
 }
-priv const WGPUDEVICE_DESCRIPTOR_ALIGN_CHECK: () = if WGPUDeviceDescriptor.align() == 8 {} else {
+priv const WGPUDEVICE_DESCRIPTOR_ALIGN_CHECK: () = if WASM_TARGET || WGPUDeviceDescriptor.align() == 8 {} else {
     panic("`WGPUDeviceDescriptor` must have alignment 8, as in the C header")
 }
 struct WGPURenderPassDescriptor : C, Copy, Clone {
@@ -1595,10 +1655,11 @@ struct WGPURenderPassDescriptor : C, Copy, Clone {
     occlusionQuerySet: WGPUQuerySet,
     timestampWrites: CPtr<WGPUPassTimestampWrites>,
 }
-priv const WGPURENDER_PASS_DESCRIPTOR_SIZE_CHECK: () = if WGPURenderPassDescriptor.size() == 64 {} else {
+priv const WGPURENDER_PASS_DESCRIPTOR_SIZE_CHECK: () = if WASM_TARGET || WGPURenderPassDescriptor.size() == 64 {} else {
     panic("`WGPURenderPassDescriptor` must have size 64, as in the C header")
 }
-priv const WGPURENDER_PASS_DESCRIPTOR_ALIGN_CHECK: () = if WGPURenderPassDescriptor.align() == 8 {} else {
+priv const WGPURENDER_PASS_DESCRIPTOR_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPURenderPassDescriptor.align() == 8 {} else {
     panic("`WGPURenderPassDescriptor` must have alignment 8, as in the C header")
 }
 struct WGPUTextureViewDescriptor : C, Copy, Clone {
@@ -1613,10 +1674,12 @@ struct WGPUTextureViewDescriptor : C, Copy, Clone {
     aspect: WGPUTextureAspect,
     usage: WGPUTextureUsage,
 }
-priv const WGPUTEXTURE_VIEW_DESCRIPTOR_SIZE_CHECK: () = if WGPUTextureViewDescriptor.size() == 64 {} else {
+priv const WGPUTEXTURE_VIEW_DESCRIPTOR_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUTextureViewDescriptor.size() == 64 {} else {
     panic("`WGPUTextureViewDescriptor` must have size 64, as in the C header")
 }
-priv const WGPUTEXTURE_VIEW_DESCRIPTOR_ALIGN_CHECK: () = if WGPUTextureViewDescriptor.align() == 8 {} else {
+priv const WGPUTEXTURE_VIEW_DESCRIPTOR_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUTextureViewDescriptor.align() == 8 {} else {
     panic("`WGPUTextureViewDescriptor` must have alignment 8, as in the C header")
 }
 struct WGPUVertexState : C, Copy, Clone {
@@ -1628,10 +1691,10 @@ struct WGPUVertexState : C, Copy, Clone {
     bufferCount: usize,
     buffers: CPtr<WGPUVertexBufferLayout>,
 }
-priv const WGPUVERTEX_STATE_SIZE_CHECK: () = if WGPUVertexState.size() == 64 {} else {
+priv const WGPUVERTEX_STATE_SIZE_CHECK: () = if WASM_TARGET || WGPUVertexState.size() == 64 {} else {
     panic("`WGPUVertexState` must have size 64, as in the C header")
 }
-priv const WGPUVERTEX_STATE_ALIGN_CHECK: () = if WGPUVertexState.align() == 8 {} else {
+priv const WGPUVERTEX_STATE_ALIGN_CHECK: () = if WASM_TARGET || WGPUVertexState.align() == 8 {} else {
     panic("`WGPUVertexState` must have alignment 8, as in the C header")
 }
 struct WGPUFragmentState : C, Copy, Clone {
@@ -1643,10 +1706,10 @@ struct WGPUFragmentState : C, Copy, Clone {
     targetCount: usize,
     targets: CPtr<WGPUColorTargetState>,
 }
-priv const WGPUFRAGMENT_STATE_SIZE_CHECK: () = if WGPUFragmentState.size() == 64 {} else {
+priv const WGPUFRAGMENT_STATE_SIZE_CHECK: () = if WASM_TARGET || WGPUFragmentState.size() == 64 {} else {
     panic("`WGPUFragmentState` must have size 64, as in the C header")
 }
-priv const WGPUFRAGMENT_STATE_ALIGN_CHECK: () = if WGPUFragmentState.align() == 8 {} else {
+priv const WGPUFRAGMENT_STATE_ALIGN_CHECK: () = if WASM_TARGET || WGPUFragmentState.align() == 8 {} else {
     panic("`WGPUFragmentState` must have alignment 8, as in the C header")
 }
 struct WGPURenderPipelineDescriptor : C, Copy, Clone {
@@ -1659,10 +1722,12 @@ struct WGPURenderPipelineDescriptor : C, Copy, Clone {
     multisample: WGPUMultisampleState,
     fragment: CPtr<WGPUFragmentState>,
 }
-priv const WGPURENDER_PIPELINE_DESCRIPTOR_SIZE_CHECK: () = if WGPURenderPipelineDescriptor.size() == 168 {} else {
+priv const WGPURENDER_PIPELINE_DESCRIPTOR_SIZE_CHECK: () = if WASM_TARGET
+    || WGPURenderPipelineDescriptor.size() == 168 {} else {
     panic("`WGPURenderPipelineDescriptor` must have size 168, as in the C header")
 }
-priv const WGPURENDER_PIPELINE_DESCRIPTOR_ALIGN_CHECK: () = if WGPURenderPipelineDescriptor.align() == 8 {} else {
+priv const WGPURENDER_PIPELINE_DESCRIPTOR_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPURenderPipelineDescriptor.align() == 8 {} else {
     panic("`WGPURenderPipelineDescriptor` must have alignment 8, as in the C header")
 }
 type WGPUMapAsyncStatus = i32
@@ -1679,10 +1744,12 @@ struct WGPUBufferMapCallbackInfo : C, Copy, Clone {
     userdata1: CPtr<CVoid>,
     userdata2: CPtr<CVoid>,
 }
-priv const WGPUBUFFER_MAP_CALLBACK_INFO_SIZE_CHECK: () = if WGPUBufferMapCallbackInfo.size() == 40 {} else {
+priv const WGPUBUFFER_MAP_CALLBACK_INFO_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUBufferMapCallbackInfo.size() == 40 {} else {
     panic("`WGPUBufferMapCallbackInfo` must have size 40, as in the C header")
 }
-priv const WGPUBUFFER_MAP_CALLBACK_INFO_ALIGN_CHECK: () = if WGPUBufferMapCallbackInfo.align() == 8 {} else {
+priv const WGPUBUFFER_MAP_CALLBACK_INFO_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUBufferMapCallbackInfo.align() == 8 {} else {
     panic("`WGPUBufferMapCallbackInfo` must have alignment 8, as in the C header")
 }
 type WGPUCompilationInfoRequestStatus = i32
@@ -1702,11 +1769,12 @@ struct WGPUCompilationInfoCallbackInfo : C, Copy, Clone {
     userdata1: CPtr<CVoid>,
     userdata2: CPtr<CVoid>,
 }
-priv const WGPUCOMPILATION_INFO_CALLBACK_INFO_SIZE_CHECK: () = if WGPUCompilationInfoCallbackInfo.size() == 40 {} else {
+priv const WGPUCOMPILATION_INFO_CALLBACK_INFO_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUCompilationInfoCallbackInfo.size() == 40 {} else {
     panic("`WGPUCompilationInfoCallbackInfo` must have size 40, as in the C header")
 }
-priv const WGPUCOMPILATION_INFO_CALLBACK_INFO_ALIGN_CHECK: () = if WGPUCompilationInfoCallbackInfo.align() ==
-    8 {} else {
+priv const WGPUCOMPILATION_INFO_CALLBACK_INFO_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUCompilationInfoCallbackInfo.align() == 8 {} else {
     panic("`WGPUCompilationInfoCallbackInfo` must have alignment 8, as in the C header")
 }
 type WGPUCreatePipelineAsyncStatus = i32
@@ -1729,12 +1797,12 @@ struct WGPUCreateComputePipelineAsyncCallbackInfo : C, Copy, Clone {
     userdata1: CPtr<CVoid>,
     userdata2: CPtr<CVoid>,
 }
-priv const WGPUCREATE_COMPUTE_PIPELINE_ASYNC_CALLBACK_INFO_SIZE_CHECK: () = if WGPUCreateComputePipelineAsyncCallbackInfo.size() ==
-    40 {} else {
+priv const WGPUCREATE_COMPUTE_PIPELINE_ASYNC_CALLBACK_INFO_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUCreateComputePipelineAsyncCallbackInfo.size() == 40 {} else {
     panic("`WGPUCreateComputePipelineAsyncCallbackInfo` must have size 40, as in the C header")
 }
-priv const WGPUCREATE_COMPUTE_PIPELINE_ASYNC_CALLBACK_INFO_ALIGN_CHECK: () = if WGPUCreateComputePipelineAsyncCallbackInfo.align() ==
-    8 {} else {
+priv const WGPUCREATE_COMPUTE_PIPELINE_ASYNC_CALLBACK_INFO_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUCreateComputePipelineAsyncCallbackInfo.align() == 8 {} else {
     panic("`WGPUCreateComputePipelineAsyncCallbackInfo` must have alignment 8, as in the C header")
 }
 type WGPUCreateRenderPipelineAsyncCallback = c fn(
@@ -1751,12 +1819,12 @@ struct WGPUCreateRenderPipelineAsyncCallbackInfo : C, Copy, Clone {
     userdata1: CPtr<CVoid>,
     userdata2: CPtr<CVoid>,
 }
-priv const WGPUCREATE_RENDER_PIPELINE_ASYNC_CALLBACK_INFO_SIZE_CHECK: () = if WGPUCreateRenderPipelineAsyncCallbackInfo.size() ==
-    40 {} else {
+priv const WGPUCREATE_RENDER_PIPELINE_ASYNC_CALLBACK_INFO_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUCreateRenderPipelineAsyncCallbackInfo.size() == 40 {} else {
     panic("`WGPUCreateRenderPipelineAsyncCallbackInfo` must have size 40, as in the C header")
 }
-priv const WGPUCREATE_RENDER_PIPELINE_ASYNC_CALLBACK_INFO_ALIGN_CHECK: () = if WGPUCreateRenderPipelineAsyncCallbackInfo.align() ==
-    8 {} else {
+priv const WGPUCREATE_RENDER_PIPELINE_ASYNC_CALLBACK_INFO_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUCreateRenderPipelineAsyncCallbackInfo.align() == 8 {} else {
     panic("`WGPUCreateRenderPipelineAsyncCallbackInfo` must have alignment 8, as in the C header")
 }
 type WGPUPopErrorScopeStatus = i32
@@ -1778,10 +1846,12 @@ struct WGPUPopErrorScopeCallbackInfo : C, Copy, Clone {
     userdata1: CPtr<CVoid>,
     userdata2: CPtr<CVoid>,
 }
-priv const WGPUPOP_ERROR_SCOPE_CALLBACK_INFO_SIZE_CHECK: () = if WGPUPopErrorScopeCallbackInfo.size() == 40 {} else {
+priv const WGPUPOP_ERROR_SCOPE_CALLBACK_INFO_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUPopErrorScopeCallbackInfo.size() == 40 {} else {
     panic("`WGPUPopErrorScopeCallbackInfo` must have size 40, as in the C header")
 }
-priv const WGPUPOP_ERROR_SCOPE_CALLBACK_INFO_ALIGN_CHECK: () = if WGPUPopErrorScopeCallbackInfo.align() == 8 {} else {
+priv const WGPUPOP_ERROR_SCOPE_CALLBACK_INFO_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUPopErrorScopeCallbackInfo.align() == 8 {} else {
     panic("`WGPUPopErrorScopeCallbackInfo` must have alignment 8, as in the C header")
 }
 type WGPUQueueWorkDoneStatus = i32
@@ -1797,10 +1867,12 @@ struct WGPUQueueWorkDoneCallbackInfo : C, Copy, Clone {
     userdata1: CPtr<CVoid>,
     userdata2: CPtr<CVoid>,
 }
-priv const WGPUQUEUE_WORK_DONE_CALLBACK_INFO_SIZE_CHECK: () = if WGPUQueueWorkDoneCallbackInfo.size() == 40 {} else {
+priv const WGPUQUEUE_WORK_DONE_CALLBACK_INFO_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUQueueWorkDoneCallbackInfo.size() == 40 {} else {
     panic("`WGPUQueueWorkDoneCallbackInfo` must have size 40, as in the C header")
 }
-priv const WGPUQUEUE_WORK_DONE_CALLBACK_INFO_ALIGN_CHECK: () = if WGPUQueueWorkDoneCallbackInfo.align() == 8 {} else {
+priv const WGPUQUEUE_WORK_DONE_CALLBACK_INFO_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUQueueWorkDoneCallbackInfo.align() == 8 {} else {
     panic("`WGPUQueueWorkDoneCallbackInfo` must have alignment 8, as in the C header")
 }
 type WGPURequestAdapterStatus = i32
@@ -1823,10 +1895,12 @@ struct WGPURequestAdapterCallbackInfo : C, Copy, Clone {
     userdata1: CPtr<CVoid>,
     userdata2: CPtr<CVoid>,
 }
-priv const WGPUREQUEST_ADAPTER_CALLBACK_INFO_SIZE_CHECK: () = if WGPURequestAdapterCallbackInfo.size() == 40 {} else {
+priv const WGPUREQUEST_ADAPTER_CALLBACK_INFO_SIZE_CHECK: () = if WASM_TARGET
+    || WGPURequestAdapterCallbackInfo.size() == 40 {} else {
     panic("`WGPURequestAdapterCallbackInfo` must have size 40, as in the C header")
 }
-priv const WGPUREQUEST_ADAPTER_CALLBACK_INFO_ALIGN_CHECK: () = if WGPURequestAdapterCallbackInfo.align() == 8 {} else {
+priv const WGPUREQUEST_ADAPTER_CALLBACK_INFO_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPURequestAdapterCallbackInfo.align() == 8 {} else {
     panic("`WGPURequestAdapterCallbackInfo` must have alignment 8, as in the C header")
 }
 type WGPURequestDeviceStatus = i32
@@ -1848,10 +1922,12 @@ struct WGPURequestDeviceCallbackInfo : C, Copy, Clone {
     userdata1: CPtr<CVoid>,
     userdata2: CPtr<CVoid>,
 }
-priv const WGPUREQUEST_DEVICE_CALLBACK_INFO_SIZE_CHECK: () = if WGPURequestDeviceCallbackInfo.size() == 40 {} else {
+priv const WGPUREQUEST_DEVICE_CALLBACK_INFO_SIZE_CHECK: () = if WASM_TARGET
+    || WGPURequestDeviceCallbackInfo.size() == 40 {} else {
     panic("`WGPURequestDeviceCallbackInfo` must have size 40, as in the C header")
 }
-priv const WGPUREQUEST_DEVICE_CALLBACK_INFO_ALIGN_CHECK: () = if WGPURequestDeviceCallbackInfo.align() == 8 {} else {
+priv const WGPUREQUEST_DEVICE_CALLBACK_INFO_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPURequestDeviceCallbackInfo.align() == 8 {} else {
     panic("`WGPURequestDeviceCallbackInfo` must have alignment 8, as in the C header")
 }
 type WGPUBufferMapState = i32
@@ -2394,29 +2470,30 @@ struct WGPUXlibDisplayHandle : C, Copy, Clone {
     display: CPtr<CVoid>,
     screen: i32,
 }
-priv const WGPUXLIB_DISPLAY_HANDLE_SIZE_CHECK: () = if WGPUXlibDisplayHandle.size() == 16 {} else {
+priv const WGPUXLIB_DISPLAY_HANDLE_SIZE_CHECK: () = if WASM_TARGET || WGPUXlibDisplayHandle.size() == 16 {} else {
     panic("`WGPUXlibDisplayHandle` must have size 16, as in the C header")
 }
-priv const WGPUXLIB_DISPLAY_HANDLE_ALIGN_CHECK: () = if WGPUXlibDisplayHandle.align() == 8 {} else {
+priv const WGPUXLIB_DISPLAY_HANDLE_ALIGN_CHECK: () = if WASM_TARGET || WGPUXlibDisplayHandle.align() == 8 {} else {
     panic("`WGPUXlibDisplayHandle` must have alignment 8, as in the C header")
 }
 struct WGPUXcbDisplayHandle : C, Copy, Clone {
     connection: CPtr<CVoid>,
     screen: i32,
 }
-priv const WGPUXCB_DISPLAY_HANDLE_SIZE_CHECK: () = if WGPUXcbDisplayHandle.size() == 16 {} else {
+priv const WGPUXCB_DISPLAY_HANDLE_SIZE_CHECK: () = if WASM_TARGET || WGPUXcbDisplayHandle.size() == 16 {} else {
     panic("`WGPUXcbDisplayHandle` must have size 16, as in the C header")
 }
-priv const WGPUXCB_DISPLAY_HANDLE_ALIGN_CHECK: () = if WGPUXcbDisplayHandle.align() == 8 {} else {
+priv const WGPUXCB_DISPLAY_HANDLE_ALIGN_CHECK: () = if WASM_TARGET || WGPUXcbDisplayHandle.align() == 8 {} else {
     panic("`WGPUXcbDisplayHandle` must have alignment 8, as in the C header")
 }
 struct WGPUWaylandDisplayHandle : C, Copy, Clone {
     display: CPtr<CVoid>,
 }
-priv const WGPUWAYLAND_DISPLAY_HANDLE_SIZE_CHECK: () = if WGPUWaylandDisplayHandle.size() == 8 {} else {
+priv const WGPUWAYLAND_DISPLAY_HANDLE_SIZE_CHECK: () = if WASM_TARGET || WGPUWaylandDisplayHandle.size() == 8 {} else {
     panic("`WGPUWaylandDisplayHandle` must have size 8, as in the C header")
 }
-priv const WGPUWAYLAND_DISPLAY_HANDLE_ALIGN_CHECK: () = if WGPUWaylandDisplayHandle.align() == 8 {} else {
+priv const WGPUWAYLAND_DISPLAY_HANDLE_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUWaylandDisplayHandle.align() == 8 {} else {
     panic("`WGPUWaylandDisplayHandle` must have alignment 8, as in the C header")
 }
 union WGPUNativeDisplayHandle_data : C {
@@ -2424,20 +2501,22 @@ union WGPUNativeDisplayHandle_data : C {
     xcb: WGPUXcbDisplayHandle,
     wayland: WGPUWaylandDisplayHandle,
 }
-priv const WGPUNATIVE_DISPLAY_HANDLE_DATA_SIZE_CHECK: () = if WGPUNativeDisplayHandle_data.size() == 16 {} else {
+priv const WGPUNATIVE_DISPLAY_HANDLE_DATA_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUNativeDisplayHandle_data.size() == 16 {} else {
     panic("`WGPUNativeDisplayHandle_data` must have size 16, as in the C header")
 }
-priv const WGPUNATIVE_DISPLAY_HANDLE_DATA_ALIGN_CHECK: () = if WGPUNativeDisplayHandle_data.align() == 8 {} else {
+priv const WGPUNATIVE_DISPLAY_HANDLE_DATA_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUNativeDisplayHandle_data.align() == 8 {} else {
     panic("`WGPUNativeDisplayHandle_data` must have alignment 8, as in the C header")
 }
 struct WGPUNativeDisplayHandle : C, Copy, Clone {
     type_: WGPUNativeDisplayHandleType,
     data: WGPUNativeDisplayHandle_data,
 }
-priv const WGPUNATIVE_DISPLAY_HANDLE_SIZE_CHECK: () = if WGPUNativeDisplayHandle.size() == 24 {} else {
+priv const WGPUNATIVE_DISPLAY_HANDLE_SIZE_CHECK: () = if WASM_TARGET || WGPUNativeDisplayHandle.size() == 24 {} else {
     panic("`WGPUNativeDisplayHandle` must have size 24, as in the C header")
 }
-priv const WGPUNATIVE_DISPLAY_HANDLE_ALIGN_CHECK: () = if WGPUNativeDisplayHandle.align() == 8 {} else {
+priv const WGPUNATIVE_DISPLAY_HANDLE_ALIGN_CHECK: () = if WASM_TARGET || WGPUNativeDisplayHandle.align() == 8 {} else {
     panic("`WGPUNativeDisplayHandle` must have alignment 8, as in the C header")
 }
 struct WGPUInstanceExtras : C, Copy, Clone {
@@ -2454,20 +2533,20 @@ struct WGPUInstanceExtras : C, Copy, Clone {
     budgetForDeviceLoss: CPtr<u8>,
     displayHandle: WGPUNativeDisplayHandle,
 }
-priv const WGPUINSTANCE_EXTRAS_SIZE_CHECK: () = if WGPUInstanceExtras.size() == 112 {} else {
+priv const WGPUINSTANCE_EXTRAS_SIZE_CHECK: () = if WASM_TARGET || WGPUInstanceExtras.size() == 112 {} else {
     panic("`WGPUInstanceExtras` must have size 112, as in the C header")
 }
-priv const WGPUINSTANCE_EXTRAS_ALIGN_CHECK: () = if WGPUInstanceExtras.align() == 8 {} else {
+priv const WGPUINSTANCE_EXTRAS_ALIGN_CHECK: () = if WASM_TARGET || WGPUInstanceExtras.align() == 8 {} else {
     panic("`WGPUInstanceExtras` must have alignment 8, as in the C header")
 }
 struct WGPUDeviceExtras : C, Copy, Clone {
     chain: WGPUChainedStruct,
     tracePath: WGPUStringView,
 }
-priv const WGPUDEVICE_EXTRAS_SIZE_CHECK: () = if WGPUDeviceExtras.size() == 32 {} else {
+priv const WGPUDEVICE_EXTRAS_SIZE_CHECK: () = if WASM_TARGET || WGPUDeviceExtras.size() == 32 {} else {
     panic("`WGPUDeviceExtras` must have size 32, as in the C header")
 }
-priv const WGPUDEVICE_EXTRAS_ALIGN_CHECK: () = if WGPUDeviceExtras.align() == 8 {} else {
+priv const WGPUDEVICE_EXTRAS_ALIGN_CHECK: () = if WASM_TARGET || WGPUDeviceExtras.align() == 8 {} else {
     panic("`WGPUDeviceExtras` must have alignment 8, as in the C header")
 }
 struct WGPUNativeLimits : C, Copy, Clone {
@@ -2477,10 +2556,10 @@ struct WGPUNativeLimits : C, Copy, Clone {
     maxBindingArraySamplerElementsPerShaderStage: u32,
     maxMultiviewViewCount: u32,
 }
-priv const WGPUNATIVE_LIMITS_SIZE_CHECK: () = if WGPUNativeLimits.size() == 32 {} else {
+priv const WGPUNATIVE_LIMITS_SIZE_CHECK: () = if WASM_TARGET || WGPUNativeLimits.size() == 32 {} else {
     panic("`WGPUNativeLimits` must have size 32, as in the C header")
 }
-priv const WGPUNATIVE_LIMITS_ALIGN_CHECK: () = if WGPUNativeLimits.align() == 8 {} else {
+priv const WGPUNATIVE_LIMITS_ALIGN_CHECK: () = if WASM_TARGET || WGPUNativeLimits.align() == 8 {} else {
     panic("`WGPUNativeLimits` must have alignment 8, as in the C header")
 }
 type WGPUSubmissionIndex = u64
@@ -2488,10 +2567,10 @@ struct WGPUShaderDefine : C, Copy, Clone {
     name: WGPUStringView,
     value: WGPUStringView,
 }
-priv const WGPUSHADER_DEFINE_SIZE_CHECK: () = if WGPUShaderDefine.size() == 32 {} else {
+priv const WGPUSHADER_DEFINE_SIZE_CHECK: () = if WASM_TARGET || WGPUShaderDefine.size() == 32 {} else {
     panic("`WGPUShaderDefine` must have size 32, as in the C header")
 }
-priv const WGPUSHADER_DEFINE_ALIGN_CHECK: () = if WGPUShaderDefine.align() == 8 {} else {
+priv const WGPUSHADER_DEFINE_ALIGN_CHECK: () = if WASM_TARGET || WGPUShaderDefine.align() == 8 {} else {
     panic("`WGPUShaderDefine` must have alignment 8, as in the C header")
 }
 struct WGPUShaderSourceGLSL : C, Copy, Clone {
@@ -2501,10 +2580,10 @@ struct WGPUShaderSourceGLSL : C, Copy, Clone {
     defineCount: u32,
     defines: CPtr<WGPUShaderDefine>,
 }
-priv const WGPUSHADER_SOURCE_GLSL_SIZE_CHECK: () = if WGPUShaderSourceGLSL.size() == 56 {} else {
+priv const WGPUSHADER_SOURCE_GLSL_SIZE_CHECK: () = if WASM_TARGET || WGPUShaderSourceGLSL.size() == 56 {} else {
     panic("`WGPUShaderSourceGLSL` must have size 56, as in the C header")
 }
-priv const WGPUSHADER_SOURCE_GLSL_ALIGN_CHECK: () = if WGPUShaderSourceGLSL.align() == 8 {} else {
+priv const WGPUSHADER_SOURCE_GLSL_ALIGN_CHECK: () = if WASM_TARGET || WGPUShaderSourceGLSL.align() == 8 {} else {
     panic("`WGPUShaderSourceGLSL` must have alignment 8, as in the C header")
 }
 struct WGPUShaderModuleDescriptorSpirV : C, Copy, Clone {
@@ -2512,12 +2591,12 @@ struct WGPUShaderModuleDescriptorSpirV : C, Copy, Clone {
     sourceSize: u32,
     source: CPtr<u32>,
 }
-priv const WGPUSHADER_MODULE_DESCRIPTOR_SPIR_V_SIZE_CHECK: () = if WGPUShaderModuleDescriptorSpirV.size() ==
-    32 {} else {
+priv const WGPUSHADER_MODULE_DESCRIPTOR_SPIR_V_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUShaderModuleDescriptorSpirV.size() == 32 {} else {
     panic("`WGPUShaderModuleDescriptorSpirV` must have size 32, as in the C header")
 }
-priv const WGPUSHADER_MODULE_DESCRIPTOR_SPIR_V_ALIGN_CHECK: () = if WGPUShaderModuleDescriptorSpirV.align() ==
-    8 {} else {
+priv const WGPUSHADER_MODULE_DESCRIPTOR_SPIR_V_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUShaderModuleDescriptorSpirV.align() == 8 {} else {
     panic("`WGPUShaderModuleDescriptorSpirV` must have alignment 8, as in the C header")
 }
 struct WGPURegistryReport : C, Copy, Clone {
@@ -2526,10 +2605,10 @@ struct WGPURegistryReport : C, Copy, Clone {
     numReleasedFromUser: usize,
     elementSize: usize,
 }
-priv const WGPUREGISTRY_REPORT_SIZE_CHECK: () = if WGPURegistryReport.size() == 32 {} else {
+priv const WGPUREGISTRY_REPORT_SIZE_CHECK: () = if WASM_TARGET || WGPURegistryReport.size() == 32 {} else {
     panic("`WGPURegistryReport` must have size 32, as in the C header")
 }
-priv const WGPUREGISTRY_REPORT_ALIGN_CHECK: () = if WGPURegistryReport.align() == 8 {} else {
+priv const WGPUREGISTRY_REPORT_ALIGN_CHECK: () = if WASM_TARGET || WGPURegistryReport.align() == 8 {} else {
     panic("`WGPURegistryReport` must have alignment 8, as in the C header")
 }
 struct WGPUHubReport : C, Copy, Clone {
@@ -2551,32 +2630,32 @@ struct WGPUHubReport : C, Copy, Clone {
     textureViews: WGPURegistryReport,
     samplers: WGPURegistryReport,
 }
-priv const WGPUHUB_REPORT_SIZE_CHECK: () = if WGPUHubReport.size() == 544 {} else {
+priv const WGPUHUB_REPORT_SIZE_CHECK: () = if WASM_TARGET || WGPUHubReport.size() == 544 {} else {
     panic("`WGPUHubReport` must have size 544, as in the C header")
 }
-priv const WGPUHUB_REPORT_ALIGN_CHECK: () = if WGPUHubReport.align() == 8 {} else {
+priv const WGPUHUB_REPORT_ALIGN_CHECK: () = if WASM_TARGET || WGPUHubReport.align() == 8 {} else {
     panic("`WGPUHubReport` must have alignment 8, as in the C header")
 }
 struct WGPUGlobalReport : C, Copy, Clone {
     surfaces: WGPURegistryReport,
     hub: WGPUHubReport,
 }
-priv const WGPUGLOBAL_REPORT_SIZE_CHECK: () = if WGPUGlobalReport.size() == 576 {} else {
+priv const WGPUGLOBAL_REPORT_SIZE_CHECK: () = if WASM_TARGET || WGPUGlobalReport.size() == 576 {} else {
     panic("`WGPUGlobalReport` must have size 576, as in the C header")
 }
-priv const WGPUGLOBAL_REPORT_ALIGN_CHECK: () = if WGPUGlobalReport.align() == 8 {} else {
+priv const WGPUGLOBAL_REPORT_ALIGN_CHECK: () = if WASM_TARGET || WGPUGlobalReport.align() == 8 {} else {
     panic("`WGPUGlobalReport` must have alignment 8, as in the C header")
 }
 struct WGPUInstanceEnumerateAdapterOptions : C, Copy, Clone {
     nextInChain: CPtr<WGPUChainedStruct>,
     backends: WGPUInstanceBackend,
 }
-priv const WGPUINSTANCE_ENUMERATE_ADAPTER_OPTIONS_SIZE_CHECK: () = if WGPUInstanceEnumerateAdapterOptions.size() ==
-    16 {} else {
+priv const WGPUINSTANCE_ENUMERATE_ADAPTER_OPTIONS_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUInstanceEnumerateAdapterOptions.size() == 16 {} else {
     panic("`WGPUInstanceEnumerateAdapterOptions` must have size 16, as in the C header")
 }
-priv const WGPUINSTANCE_ENUMERATE_ADAPTER_OPTIONS_ALIGN_CHECK: () = if WGPUInstanceEnumerateAdapterOptions.align() ==
-    8 {} else {
+priv const WGPUINSTANCE_ENUMERATE_ADAPTER_OPTIONS_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUInstanceEnumerateAdapterOptions.align() == 8 {} else {
     panic("`WGPUInstanceEnumerateAdapterOptions` must have alignment 8, as in the C header")
 }
 struct WGPUBindGroupEntryExtras : C, Copy, Clone {
@@ -2588,20 +2667,24 @@ struct WGPUBindGroupEntryExtras : C, Copy, Clone {
     textureViews: CPtr<WGPUTextureView>,
     textureViewCount: usize,
 }
-priv const WGPUBIND_GROUP_ENTRY_EXTRAS_SIZE_CHECK: () = if WGPUBindGroupEntryExtras.size() == 64 {} else {
+priv const WGPUBIND_GROUP_ENTRY_EXTRAS_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUBindGroupEntryExtras.size() == 64 {} else {
     panic("`WGPUBindGroupEntryExtras` must have size 64, as in the C header")
 }
-priv const WGPUBIND_GROUP_ENTRY_EXTRAS_ALIGN_CHECK: () = if WGPUBindGroupEntryExtras.align() == 8 {} else {
+priv const WGPUBIND_GROUP_ENTRY_EXTRAS_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUBindGroupEntryExtras.align() == 8 {} else {
     panic("`WGPUBindGroupEntryExtras` must have alignment 8, as in the C header")
 }
 struct WGPUBindGroupLayoutEntryExtras : C, Copy, Clone {
     chain: WGPUChainedStruct,
     count: u32,
 }
-priv const WGPUBIND_GROUP_LAYOUT_ENTRY_EXTRAS_SIZE_CHECK: () = if WGPUBindGroupLayoutEntryExtras.size() == 24 {} else {
+priv const WGPUBIND_GROUP_LAYOUT_ENTRY_EXTRAS_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUBindGroupLayoutEntryExtras.size() == 24 {} else {
     panic("`WGPUBindGroupLayoutEntryExtras` must have size 24, as in the C header")
 }
-priv const WGPUBIND_GROUP_LAYOUT_ENTRY_EXTRAS_ALIGN_CHECK: () = if WGPUBindGroupLayoutEntryExtras.align() == 8 {} else {
+priv const WGPUBIND_GROUP_LAYOUT_ENTRY_EXTRAS_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUBindGroupLayoutEntryExtras.align() == 8 {} else {
     panic("`WGPUBindGroupLayoutEntryExtras` must have alignment 8, as in the C header")
 }
 struct WGPUQuerySetDescriptorExtras : C, Copy, Clone {
@@ -2609,32 +2692,36 @@ struct WGPUQuerySetDescriptorExtras : C, Copy, Clone {
     pipelineStatistics: CPtr<WGPUPipelineStatisticName>,
     pipelineStatisticCount: usize,
 }
-priv const WGPUQUERY_SET_DESCRIPTOR_EXTRAS_SIZE_CHECK: () = if WGPUQuerySetDescriptorExtras.size() == 32 {} else {
+priv const WGPUQUERY_SET_DESCRIPTOR_EXTRAS_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUQuerySetDescriptorExtras.size() == 32 {} else {
     panic("`WGPUQuerySetDescriptorExtras` must have size 32, as in the C header")
 }
-priv const WGPUQUERY_SET_DESCRIPTOR_EXTRAS_ALIGN_CHECK: () = if WGPUQuerySetDescriptorExtras.align() == 8 {} else {
+priv const WGPUQUERY_SET_DESCRIPTOR_EXTRAS_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUQuerySetDescriptorExtras.align() == 8 {} else {
     panic("`WGPUQuerySetDescriptorExtras` must have alignment 8, as in the C header")
 }
 struct WGPUSurfaceConfigurationExtras : C, Copy, Clone {
     chain: WGPUChainedStruct,
     desiredMaximumFrameLatency: u32,
 }
-priv const WGPUSURFACE_CONFIGURATION_EXTRAS_SIZE_CHECK: () = if WGPUSurfaceConfigurationExtras.size() == 24 {} else {
+priv const WGPUSURFACE_CONFIGURATION_EXTRAS_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUSurfaceConfigurationExtras.size() == 24 {} else {
     panic("`WGPUSurfaceConfigurationExtras` must have size 24, as in the C header")
 }
-priv const WGPUSURFACE_CONFIGURATION_EXTRAS_ALIGN_CHECK: () = if WGPUSurfaceConfigurationExtras.align() == 8 {} else {
+priv const WGPUSURFACE_CONFIGURATION_EXTRAS_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUSurfaceConfigurationExtras.align() == 8 {} else {
     panic("`WGPUSurfaceConfigurationExtras` must have alignment 8, as in the C header")
 }
 struct WGPUSurfaceSourceSwapChainPanel : C, Copy, Clone {
     chain: WGPUChainedStruct,
     panelNative: CPtr<CVoid>,
 }
-priv const WGPUSURFACE_SOURCE_SWAP_CHAIN_PANEL_SIZE_CHECK: () = if WGPUSurfaceSourceSwapChainPanel.size() ==
-    24 {} else {
+priv const WGPUSURFACE_SOURCE_SWAP_CHAIN_PANEL_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUSurfaceSourceSwapChainPanel.size() == 24 {} else {
     panic("`WGPUSurfaceSourceSwapChainPanel` must have size 24, as in the C header")
 }
-priv const WGPUSURFACE_SOURCE_SWAP_CHAIN_PANEL_ALIGN_CHECK: () = if WGPUSurfaceSourceSwapChainPanel.align() ==
-    8 {} else {
+priv const WGPUSURFACE_SOURCE_SWAP_CHAIN_PANEL_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUSurfaceSourceSwapChainPanel.align() == 8 {} else {
     panic("`WGPUSurfaceSourceSwapChainPanel` must have alignment 8, as in the C header")
 }
 type WGPUPolygonMode = i32
@@ -2646,10 +2733,11 @@ struct WGPUPrimitiveStateExtras : C, Copy, Clone {
     polygonMode: WGPUPolygonMode,
     conservative: WGPUBool,
 }
-priv const WGPUPRIMITIVE_STATE_EXTRAS_SIZE_CHECK: () = if WGPUPrimitiveStateExtras.size() == 24 {} else {
+priv const WGPUPRIMITIVE_STATE_EXTRAS_SIZE_CHECK: () = if WASM_TARGET || WGPUPrimitiveStateExtras.size() == 24 {} else {
     panic("`WGPUPrimitiveStateExtras` must have size 24, as in the C header")
 }
-priv const WGPUPRIMITIVE_STATE_EXTRAS_ALIGN_CHECK: () = if WGPUPrimitiveStateExtras.align() == 8 {} else {
+priv const WGPUPRIMITIVE_STATE_EXTRAS_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUPrimitiveStateExtras.align() == 8 {} else {
     panic("`WGPUPrimitiveStateExtras` must have alignment 8, as in the C header")
 }
 type WGPULogCallback = c fn(WGPULogLevel, WGPUStringView, CPtr<CVoid>): ()
@@ -2663,10 +2751,12 @@ struct WGPUImageSubresourceRange : C, Copy, Clone {
     baseArrayLayer: u32,
     arrayLayerCount: u32,
 }
-priv const WGPUIMAGE_SUBRESOURCE_RANGE_SIZE_CHECK: () = if WGPUImageSubresourceRange.size() == 20 {} else {
+priv const WGPUIMAGE_SUBRESOURCE_RANGE_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUImageSubresourceRange.size() == 20 {} else {
     panic("`WGPUImageSubresourceRange` must have size 20, as in the C header")
 }
-priv const WGPUIMAGE_SUBRESOURCE_RANGE_ALIGN_CHECK: () = if WGPUImageSubresourceRange.align() == 4 {} else {
+priv const WGPUIMAGE_SUBRESOURCE_RANGE_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUImageSubresourceRange.align() == 4 {} else {
     panic("`WGPUImageSubresourceRange` must have alignment 4, as in the C header")
 }
 type WGPUShaderRuntimeChecks = WGPUFlags
@@ -2690,10 +2780,12 @@ struct WGPUSamplerDescriptorExtras : C, Copy, Clone {
     chain: WGPUChainedStruct,
     samplerBorderColor: WGPUSamplerBorderColor,
 }
-priv const WGPUSAMPLER_DESCRIPTOR_EXTRAS_SIZE_CHECK: () = if WGPUSamplerDescriptorExtras.size() == 24 {} else {
+priv const WGPUSAMPLER_DESCRIPTOR_EXTRAS_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUSamplerDescriptorExtras.size() == 24 {} else {
     panic("`WGPUSamplerDescriptorExtras` must have size 24, as in the C header")
 }
-priv const WGPUSAMPLER_DESCRIPTOR_EXTRAS_ALIGN_CHECK: () = if WGPUSamplerDescriptorExtras.align() == 8 {} else {
+priv const WGPUSAMPLER_DESCRIPTOR_EXTRAS_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUSamplerDescriptorExtras.align() == 8 {} else {
     panic("`WGPUSamplerDescriptorExtras` must have alignment 8, as in the C header")
 }
 c {

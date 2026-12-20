@@ -1,0 +1,73 @@
+name: Browser WebGPU
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/webgpu.yml'
+      - '.github/scripts/retry.sh'
+      - 'Cargo.*'
+      - 'rust-toolchain.toml'
+      - 'crates/**'
+      - 'std/**'
+      - 'packages/gpu/**'
+      - 'packages/window_handles/**'
+      - 'tests/check_wasm*.py'
+      - 'tests/check_gpu_web.py'
+      - 'tests/gpu_web_lifetimes.py'
+      - 'tests/gpu_web/**'
+      - 'tests/gpu/*.rgba.hex'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/webgpu.yml'
+      - 'crates/**'
+      - 'std/**'
+      - 'packages/gpu/**'
+      - 'packages/window_handles/**'
+      - 'tests/check_gpu_web.py'
+      - 'tests/gpu_web/**'
+permissions:
+  contents: read
+jobs:
+  chromium:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      LLVM_SYS_231_PREFIX: /usr/lib/llvm-23
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.24.0'
+      - name: Install compiler prerequisites
+        run: |
+          bash .github/scripts/retry.sh sudo apt-get update
+          curl -fsSL --retry 5 https://apt.llvm.org/llvm.sh -o "$RUNNER_TEMP/llvm.sh"
+          bash .github/scripts/retry.sh sudo bash "$RUNNER_TEMP/llvm.sh" 23
+          bash .github/scripts/retry.sh sudo apt-get install -y llvm-23-dev libclang-23-dev libclang-rt-23-dev libpolly-23-dev lld libzstd-dev zlib1g-dev libssl-dev libsqlite3-dev
+          rustup toolchain install
+      - name: Build Carrot
+        run: cargo build --locked --profile ci -p carrot_driver
+      - name: Install pinned browser and Wasm linker
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk=wasi-sdk-35.0-x86_64-linux
+          chrome_version=159.0.8154.112
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 5 "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-35/$sdk.tar.gz" -o "$sdk.tar.gz"
+          curl -fsSL --retry 5 "https://storage.googleapis.com/chrome-for-testing-public/$chrome_version/linux64/chrome-headless-shell-linux64.zip" -o chrome.zip
+          printf '%s  %s\n' \
+            92848e3c1e3ba924d88489232ab916af7e7ff143ae9dd5f0e437ee0ba4e88d72 "$sdk.tar.gz" \
+            698e182d4e1144476a76e1453057a7cd8b4a5532270ff8813942df620b02a802 chrome.zip \
+            | sha256sum --check
+          tar -xzf "$sdk.tar.gz"
+          unzip -q chrome.zip
+          {
+            echo "CHROMIUM=$RUNNER_TEMP/chrome-headless-shell-linux64/chrome-headless-shell"
+            echo "CARROT_WASM_LD=$RUNNER_TEMP/$sdk/bin/wasm-ld"
+          } >> "$GITHUB_ENV"
+      - name: Verify the loader and browser WebGPU backend
+        run: |
+          node crates/carrot_driver/tests/browser_webgpu_loader.mjs
+          python3 tests/check_gpu_web.py --carrot target/ci/carrot --require-webgpu
