@@ -51,9 +51,11 @@ def check_icons(root, radish):
 
 
 def check_signer(root, radish, require_openssl):
-    if shutil.which("openssl") is None:
-        assert not require_openssl, "OpenSSL is required for the signer smoke test"
-        print("SKIP signer: OpenSSL is not installed")
+    tool = shutil.which("openssl")
+    version = subprocess.run([tool, "version"], capture_output=True, timeout=10) if tool else None
+    if not version or version.returncode or not version.stdout.startswith(b"OpenSSL 3."):
+        assert not require_openssl, "OpenSSL 3.x is required for the signer smoke test"
+        print("SKIP signer: OpenSSL 3.x is not installed")
         return
     (root / "artifact with spaces").write_text("disposable test artifact", encoding="utf-8")
     (root / "private").mkdir(mode=0o700)

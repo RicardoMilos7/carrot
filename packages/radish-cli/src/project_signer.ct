@@ -50,7 +50,9 @@ priv fn invoke_openssl(command: Command): Result<List<u8>, String> {
     if !result.status.success() {
         // Do not echo command output from key operations. In particular,
         // verify can be run in unattended scripts without leaking key data.
-        return Result.Err("OpenSSL rejected the request. Check the key, signature, and input paths".to_string())
+        return Result.Err(
+            "OpenSSL rejected the request. Check the key, signature, and input paths and use OpenSSL 3.x".to_string(),
+        )
     }
     Result.Ok(result.stdout)
 }
