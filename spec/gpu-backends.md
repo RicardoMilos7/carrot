@@ -42,8 +42,8 @@ no hardware exists. Within this policy its backend order is:
 
 Only backends compiled into the installed provider can be selected. A Vulkan
 translation layer alone does not add Vulkan to a Metal-only build. GL includes
-OpenGL ES where exposed by the provider. The WebAssembly/browser WebGPU target
-is separate (#1529); these rules describe native desktops.
+OpenGL ES where exposed by the provider. For the WebAssembly target, see
+[Browser WebGPU](gpu-webgpu.md); these rules describe native desktops.
 
 **GB4 — capabilities.** Prefer high performance by default; `Power.Low` requests
 low power. An explicit fallback request requires a software adapter. A CPU
