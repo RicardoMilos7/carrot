@@ -60,7 +60,7 @@ fn main(): Result<()> {
 The store uses a copy-on-write B-tree, not an LSM. Because the store is a single file, writing the new version's pages
 and switching between two checksummed meta pages gives atomic commits and crash safety without a write-ahead log or
 background compaction, while the B-tree still answers ordered iteration, range scans, and prefix scans directly.
-The full rules are in [`spec/kv.md`](../../spec/kv.md).
+The full rules are in `spec/kv.md`.
 
 ## Tests
 
