@@ -1,0 +1,42 @@
+use std.serialize.{Deserialize, Serialize}
+
+//@ run
+use kv.{Database, Table}
+
+struct Entry : Clone, Eq, Debug, Serialize, Deserialize {
+    n: i64,
+}
+
+fn main() {
+    let db = Database.open("s3_kv_basic.kv").unwrap()
+    let entries = Table<Entry>.new("entries")
+    let mut tx = db.begin_write().unwrap()
+    let _ = tx.put("q", "4".as_bytes())
+    let _ = tx.put("b", "2".as_bytes())
+    let _ = tx.put("a", "1".as_bytes())
+    let _ = tx.put("pre/2", "6".as_bytes())
+    let _ = tx.put("pre/1", "5".as_bytes())
+    let entry = Entry { n: 7 }
+    tx.put_table(&entries, "one", &entry).unwrap()
+    tx.commit().unwrap()
+
+    let snapshot = db.begin_read().unwrap()
+    println("keys={}", snapshot.keys().join(","))
+    let mut range_keys = List<String>.new()
+    for (key, _value) in snapshot.range("a", "b").iter() {
+        range_keys.push(key.clone())
+    }
+    println("range={}", range_keys.join(","))
+    let mut prefix_keys = List<String>.new()
+    for (key, _value) in snapshot.prefix("pre/").iter() {
+        prefix_keys.push(key.clone())
+    }
+    println("prefix={}", prefix_keys.join(","))
+    println("a={}", String.from_utf8_lossy(snapshot.get("a").unwrap().as_slice()))
+    println("table={}", snapshot.get_table(&entries, "one").unwrap().unwrap().n)
+}
+//> keys=a,b,pre/1,pre/2,q
+//> range=a,b
+//> prefix=pre/1,pre/2
+//> a=1
+//> table=7

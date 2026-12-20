@@ -1,0 +1,577 @@
+// Storage of the embedded key-value store (spec/kv.md, KV2-KV5): loading a committed B-tree from the page file,
+// building and writing a new copy-on-write tree for a transaction, and the two checksummed meta pages that make a
+// commit atomic. A commit appends its new tree pages after the previous committed pages, synchronizes them, and only
+// then writes the inactive meta page and synchronizes again. A crash at any point leaves either the old meta page
+// or the new one valid, and old pages are never overwritten.
+
+use std.cmp.Ordering
+use std.fs
+use std.io.IoErrorKind
+use std.rw.SeekFrom
+use std.set.Set
+
+use filelock.{FileLock, LockMode}
+
+use errors.{KvError, corrupt}
+use format.{
+    Meta,
+    PAGE_SIZE,
+    PAYLOAD_SIZE,
+    decode_meta,
+    decode_page,
+    encode_meta,
+    encode_page,
+    push_u32_le,
+    push_u64_le,
+    read_u32_le,
+    read_u64_le,
+    zero_page,
+}
+
+priv const MAX_KEYS: usize = 11
+priv const MAX_HEIGHT: usize = 64
+
+struct Loaded {
+    meta: Meta,
+    slot: u64,
+    entries: List<(String, List<u8>)>,
+}
+
+priv struct DecodedNode {
+    leaf: bool,
+    keys: List<String>,
+    values: List<List<u8>>,
+    children: List<u64>,
+}
+
+priv struct DiskNode {
+    leaf: bool,
+    keys: List<String>,
+    values: List<List<u8>>,
+    children: List<usize>,
+}
+
+priv struct NodePool {
+    nodes: List<DiskNode>,
+    root: Option<usize>,
+}
+
+priv struct PageWriter {
+    file: fs.File,
+    next_page: u64,
+}
+
+/// Locks the writer lock file beside `path` and waits until no other writer holds it.
+priv fn lock_writer(path: str): Result<FileLock, KvError> {
+    let lock_path = format("{path}.lock")
+    match FileLock.lock(lock_path.as_str(), LockMode.Exclusive) {
+        Result.Ok(lock) => Result.Ok(lock),
+        Result.Err(e) => Result.Err(KvError.Io(e)),
+    }
+}
+
+/// Creates a fresh two-page database at `path`: page 0 holds generation 0 with no root, and page 1 is zeroed.
+priv fn initialize_file(path: str): Result<(), KvError> {
+    let mut options = fs.OpenOptions.new()
+    options.read(true)
+    options.write(true)
+    options.create(true)
+    let mut file = options.open(path)?
+    file.set_len((PAGE_SIZE * 2) as u64)?
+    let meta = Meta { generation: 0, root_page: 0, page_count: 2 }
+    let page0 = encode_meta(meta)
+    file.seek(SeekFrom.Start(0))?
+    file.write_all(page0.as_slice())?
+    file.seek(SeekFrom.Start(PAGE_SIZE as u64))?
+    let blank = zero_page()
+    file.write_all(blank.as_slice())?
+    file.sync_all()?
+    Result.Ok(())
+}
+
+/// Loads `path` while the caller holds the writer lock; creates an empty database when allowed and the file is
+/// missing or empty.
+priv fn load_or_create_locked(path: str, create: bool): Result<Loaded, KvError> {
+    match fs.read(path) {
+        Result.Ok(data) => {
+            if data.len() == 0 {
+                if !create {
+                    return Result.Err(corrupt("database file is empty"))
+                }
+                initialize_file(path)?
+                return Result.Ok(
+                    Loaded {
+                        meta: Meta { generation: 0, root_page: 0, page_count: 2 },
+                        slot: 0,
+                        entries: List<(String, List<u8>)>.new(),
+                    },
+                )
+            }
+            load_bytes(data)
+        }
+        Result.Err(e) => {
+            if e.kind() == IoErrorKind.NotFound && create {
+                initialize_file(path)?
+                return Result.Ok(
+                    Loaded {
+                        meta: Meta { generation: 0, root_page: 0, page_count: 2 },
+                        slot: 0,
+                        entries: List<(String, List<u8>)>.new(),
+                    },
+                )
+            }
+            Result.Err(KvError.Io(e))
+        }
+    }
+}
+
+/// Opens or creates a database without holding the writer lock afterwards.
+fn validate_or_create(path: str, create: bool): Result<(), KvError> {
+    match fs.read(path) {
+        Result.Ok(data) => {
+            if data.len() > 0 {
+                let _ = load_bytes(data)?
+                return Result.Ok(())
+            }
+            if !create {
+                return Result.Err(corrupt("database file is empty"))
+            }
+            let lock = lock_writer(path)?
+            let _ = load_or_create_locked(path, true)?
+            drop(lock)
+            Result.Ok(())
+        }
+        Result.Err(e) => {
+            if e.kind() == IoErrorKind.NotFound && create {
+                let lock = lock_writer(path)?
+                let _ = load_or_create_locked(path, true)?
+                drop(lock)
+                return Result.Ok(())
+            }
+            Result.Err(KvError.Io(e))
+        }
+    }
+}
+
+/// Loads the latest committed snapshot of `path` without taking the writer lock.
+fn load_snapshot(path: str): Result<Loaded, KvError> {
+    match fs.read(path) {
+        Result.Ok(data) => load_bytes(data),
+        Result.Err(e) => Result.Err(KvError.Io(e)),
+    }
+}
+
+/// Loads `path` while the caller already holds the writer lock.
+fn load_after_lock(path: str): Result<Loaded, KvError> {
+    load_or_create_locked(path, false)
+}
+
+priv fn lock_path_for(path: str): String {
+    format("{path}.lock")
+}
+
+/// Acquires the writer lock and returns it so the write transaction can hold it until commit or rollback.
+fn acquire_writer_lock(path: str): Result<FileLock, KvError> {
+    let lock_path = lock_path_for(path)
+    match FileLock.lock(lock_path.as_str(), LockMode.Exclusive) {
+        Result.Ok(lock) => Result.Ok(lock),
+        Result.Err(e) => Result.Err(KvError.Io(e)),
+    }
+}
+
+priv fn load_bytes(data: List<u8>): Result<Loaded, KvError> {
+    if data.len() < PAGE_SIZE * 2 {
+        return Result.Err(corrupt("file is shorter than its two meta pages"))
+    }
+    let page0 = data[0..PAGE_SIZE]
+    let page1 = data[PAGE_SIZE..PAGE_SIZE * 2]
+    let meta0 = decode_meta(page0)
+    let meta1 = decode_meta(page1)
+    let mut chosen: Option<Meta> = Option.None
+    let mut slot: u64 = 0
+    match meta0 {
+        Option.Some(m) => {
+            chosen = Option.Some(m)
+            slot = 0
+        }
+        Option.None => {}
+    }
+    match meta1 {
+        Option.Some(m) => match chosen {
+            Option.None => {
+                chosen = Option.Some(m)
+                slot = 1
+            }
+            Option.Some(current) => {
+                if m.generation > current.generation {
+                    chosen = Option.Some(m)
+                    slot = 1
+                }
+            }
+        }
+        Option.None => {}
+    }
+    let meta = match chosen {
+        Option.Some(m) => m,
+        Option.None => return Result.Err(corrupt("neither meta page is valid")),
+    }
+    if meta.page_count < 2 {
+        return Result.Err(corrupt(format("meta page count {} is below 2", meta.page_count)))
+    }
+    if meta.page_count > (data.len() / PAGE_SIZE) as u64 {
+        return Result.Err(corrupt(format("meta names {} pages but the file has fewer", meta.page_count)))
+    }
+    let mut entries = List<(String, List<u8>)>.new()
+    if meta.root_page != 0 {
+        if meta.root_page < 2 || meta.root_page >= meta.page_count {
+            return Result.Err(corrupt(format("root page {} is out of range", meta.root_page)))
+        }
+        let mut visited = Set<u64>.new()
+        collect_entries(data.as_slice(), meta, meta.root_page, &mut visited, &mut entries, 0)?
+    }
+    let mut i: usize = 1
+    while i < entries.len() {
+        if entries[i - 1].0.cmp(&entries[i].0) != Ordering.Less {
+            return Result.Err(corrupt("keys in the tree are not strictly ordered"))
+        }
+        i = i + 1
+    }
+    Result.Ok(Loaded { meta: meta, slot: slot, entries: entries })
+}
+
+priv fn collect_entries(
+    data: [u8],
+    meta: Meta,
+    page_id: u64,
+    visited: &mut Set<u64>,
+    out: &mut List<(String, List<u8>)>,
+    depth: usize,
+): Result<(), KvError> {
+    if depth > MAX_HEIGHT {
+        return Result.Err(corrupt("tree is deeper than the supported limit"))
+    }
+    if visited.contains(&page_id) {
+        return Result.Err(corrupt(format("node page {page_id} is referenced more than once")))
+    }
+    visited.insert(page_id)
+    let blob = read_node_blob(data, meta, page_id)?
+    let node = decode_node(blob.as_slice(), page_id)?
+    if node.leaf {
+        let mut i: usize = 0
+        while i < node.keys.len() {
+            out.push((node.keys[i].clone(), node.values[i].clone()))
+            i = i + 1
+        }
+        return Result.Ok(())
+    }
+    if node.children.len() != node.keys.len() + 1 {
+        return Result.Err(corrupt(format("node page {page_id} has an inconsistent child count")))
+    }
+    let mut i: usize = 0
+    while i < node.keys.len() {
+        collect_entries(data, meta, node.children[i], visited, out, depth + 1)?
+        out.push((node.keys[i].clone(), node.values[i].clone()))
+        i = i + 1
+    }
+    collect_entries(data, meta, node.children[node.keys.len()], visited, out, depth + 1)?
+    Result.Ok(())
+}
+
+priv fn read_node_blob(data: [u8], meta: Meta, first_page: u64): Result<List<u8>, KvError> {
+    let mut out = List<u8>.new()
+    let mut page_id = first_page
+    let mut chain_pages: u64 = 0
+    loop {
+        if page_id < 2 || page_id >= meta.page_count {
+            return Result.Err(corrupt(format("node page {page_id} is out of range")))
+        }
+        if chain_pages > meta.page_count {
+            return Result.Err(corrupt("node page chain does not end"))
+        }
+        let start = (page_id as usize) * PAGE_SIZE
+        if start + PAGE_SIZE > data.len() {
+            return Result.Err(corrupt(format("node page {page_id} lies past the file end")))
+        }
+        let (next_page, payload) = decode_page(data[start..start + PAGE_SIZE], format("node page {page_id}"))?
+        out.extend_from_slice(payload.as_slice())
+        chain_pages = chain_pages + 1
+        if next_page == 0 {
+            break
+        }
+        page_id = next_page
+    }
+    Result.Ok(out)
+}
+
+priv fn decode_node(blob: [u8], page_id: u64): Result<DecodedNode, KvError> {
+    if blob.len() < 5 {
+        return Result.Err(corrupt(format("node page {page_id} is shorter than its header")))
+    }
+    let kind = blob[0]
+    let leaf = if kind == 0 {
+        true
+    } else if kind == 1 {
+        false
+    } else {
+        return Result.Err(corrupt(format("node page {page_id} has unknown kind {kind}")))
+    }
+    let count = read_u32_le(blob, 1) as usize
+    let mut off: usize = 5
+    let mut keys = List<String>.with_capacity(count)
+    let mut values = List<List<u8>>.with_capacity(count)
+    let mut i: usize = 0
+    while i < count {
+        if off > blob.len() || blob.len() - off < 4 {
+            return Result.Err(corrupt(format("node page {page_id} ended inside a key length")))
+        }
+        let key_len = read_u32_le(blob, off) as usize
+        off = off + 4
+        if off > blob.len() || blob.len() - off < key_len {
+            return Result.Err(corrupt(format("node page {page_id} ended inside a key")))
+        }
+        let mut key_bytes = List<u8>.with_capacity(key_len)
+        let mut j: usize = 0
+        while j < key_len {
+            key_bytes.push(blob[off + j])
+            j = j + 1
+        }
+        off = off + key_len
+        let key = match String.from_utf8(key_bytes) {
+            Result.Ok(text) => text,
+            Result.Err(_) => return Result.Err(corrupt(format("node page {page_id} has a key that is not UTF-8"))),
+        }
+        keys.push(key)
+        if off > blob.len() || blob.len() - off < 4 {
+            return Result.Err(corrupt(format("node page {page_id} ended inside a value length")))
+        }
+        let val_len = read_u32_le(blob, off) as usize
+        off = off + 4
+        if off > blob.len() || blob.len() - off < val_len {
+            return Result.Err(corrupt(format("node page {page_id} ended inside a value")))
+        }
+        let mut val = List<u8>.with_capacity(val_len)
+        let mut k: usize = 0
+        while k < val_len {
+            val.push(blob[off + k])
+            k = k + 1
+        }
+        off = off + val_len
+        values.push(val)
+        i = i + 1
+    }
+    let mut children = List<u64>.new()
+    if !leaf {
+        if off > blob.len() || blob.len() - off < 4 {
+            return Result.Err(corrupt(format("node page {page_id} ended inside a child count")))
+        }
+        let child_count = read_u32_le(blob, off) as usize
+        off = off + 4
+        if child_count != count + 1 {
+            return Result.Err(corrupt(format("node page {page_id} has an inconsistent child count")))
+        }
+        let mut c: usize = 0
+        while c < child_count {
+            if off > blob.len() || blob.len() - off < 8 {
+                return Result.Err(corrupt(format("node page {page_id} ended inside a child pointer")))
+            }
+            children.push(read_u64_le(blob, off))
+            off = off + 8
+            c = c + 1
+        }
+    }
+    if off != blob.len() {
+        return Result.Err(corrupt(format("node page {page_id} has trailing bytes")))
+    }
+    Result.Ok(DecodedNode { leaf: leaf, keys: keys, values: values, children: children })
+}
+
+priv fn capacity(height: usize): usize {
+    let mut cap: usize = MAX_KEYS
+    let mut h: usize = 0
+    while h < height {
+        cap = cap * (MAX_KEYS + 1) + MAX_KEYS
+        h = h + 1
+    }
+    cap
+}
+
+priv fn build_pool(entries: &List<(String, List<u8>)>): NodePool {
+    let mut pool = NodePool { nodes: List<DiskNode>.new(), root: Option.None }
+    if entries.is_empty() {
+        return pool
+    }
+    let mut height: usize = 0
+    let mut cap = MAX_KEYS
+    while cap < entries.len() {
+        height = height + 1
+        cap = cap * (MAX_KEYS + 1) + MAX_KEYS
+    }
+    let root = build_subtree(&mut pool, entries, 0, entries.len(), height)
+    pool.root = Option.Some(root)
+    pool
+}
+
+priv fn build_subtree(
+    pool: &mut NodePool,
+    entries: &List<(String, List<u8>)>,
+    lo: usize,
+    hi: usize,
+    height: usize,
+): usize {
+    let n = hi - lo
+    let mut keys = List<String>.new()
+    let mut values = List<List<u8>>.new()
+    let mut children = List<usize>.new()
+    if height == 0 {
+        let mut i = lo
+        while i < hi {
+            keys.push(entries[i].0.clone())
+            values.push(entries[i].1.clone())
+            i = i + 1
+        }
+        let idx = pool.nodes.len()
+        pool.nodes.push(DiskNode { leaf: true, keys: keys, values: values, children: children })
+        return idx
+    }
+    let child_cap = capacity(height - 1)
+    let mut r: usize = 0
+    if n > child_cap {
+        let extra = n - child_cap
+        r = (extra + child_cap) / (child_cap + 1)
+    }
+    if r == 0 {
+        r = 1
+    }
+    if r > MAX_KEYS {
+        r = MAX_KEYS
+    }
+    let nonsep = n - r
+    let base = nonsep / (r + 1)
+    let rem = nonsep % (r + 1)
+    let mut cursor = lo
+    let mut c: usize = 0
+    while c <= r {
+        let mut size = base
+        if c < rem {
+            size = size + 1
+        }
+        let child = build_subtree(pool, entries, cursor, cursor + size, height - 1)
+        children.push(child)
+        cursor = cursor + size
+        if c < r {
+            keys.push(entries[cursor].0.clone())
+            values.push(entries[cursor].1.clone())
+            cursor = cursor + 1
+        }
+        c = c + 1
+    }
+    let idx = pool.nodes.len()
+    pool.nodes.push(DiskNode { leaf: false, keys: keys, values: values, children: children })
+    idx
+}
+
+priv fn encode_node(node: &DiskNode, child_pages: &List<u64>): List<u8> {
+    let mut out = List<u8>.new()
+    if node.leaf {
+        out.push(0)
+    } else {
+        out.push(1)
+    }
+    push_u32_le(&mut out, node.keys.len() as u32)
+    let mut i: usize = 0
+    while i < node.keys.len() {
+        let key_bytes = node.keys[i].as_bytes()
+        push_u32_le(&mut out, key_bytes.len() as u32)
+        let mut j: usize = 0
+        while j < key_bytes.len() {
+            out.push(key_bytes[j])
+            j = j + 1
+        }
+        push_u32_le(&mut out, node.values[i].len() as u32)
+        out.extend_from_slice(node.values[i].as_slice())
+        i = i + 1
+    }
+    if !node.leaf {
+        push_u32_le(&mut out, child_pages.len() as u32)
+        let mut c: usize = 0
+        while c < child_pages.len() {
+            push_u64_le(&mut out, child_pages[c])
+            c = c + 1
+        }
+    }
+    out
+}
+
+PageWriter {
+    priv fn write_pool(&mut self, pool: &NodePool, idx: usize): Result<u64, KvError> {
+        let mut child_pages = List<u64>.new()
+        let leaf = pool.nodes[idx].leaf
+        if !leaf {
+            let children = pool.nodes[idx].children.clone()
+            let mut i: usize = 0
+            while i < children.len() {
+                let page = self.write_pool(pool, children[i])?
+                child_pages.push(page)
+                i = i + 1
+            }
+        }
+        let blob = encode_node(&pool.nodes[idx], &child_pages)
+        self.write_blob(blob)
+    }
+
+    priv fn write_blob(&mut self, blob: List<u8>): Result<u64, KvError> {
+        let first = self.next_page
+        let mut start: usize = 0
+        let mut page_index: u64 = 0
+        loop {
+            let remaining = blob.len() - start
+            let chunk_len = if remaining > PAYLOAD_SIZE { PAYLOAD_SIZE } else { remaining }
+            let next_page = if start + chunk_len < blob.len() { first + page_index + 1 } else { 0 }
+            let page = encode_page(next_page, blob[start..start + chunk_len])
+            self.file.write_all(page.as_slice())?
+            start = start + chunk_len
+            page_index = page_index + 1
+            if start >= blob.len() {
+                break
+            }
+        }
+        self.next_page = first + page_index
+        Result.Ok(first)
+    }
+}
+
+/// Commits `entries` as a new copy-on-write B-tree generation. The caller holds the writer lock.
+fn commit_entries(
+    path: str,
+    meta: Meta,
+    slot: u64,
+    entries: &List<(String, List<u8>)>,
+): Result<(), KvError> {
+    let mut options = fs.OpenOptions.new()
+    options.read(true)
+    options.write(true)
+    options.create(true)
+    let mut file = options.open(path)?
+    let start_page: u64 = if meta.page_count < 2 { 2 } else { meta.page_count }
+    file.seek(SeekFrom.Start(start_page * (PAGE_SIZE as u64)))?
+    let pool = build_pool(entries)
+    let mut writer = PageWriter { file: file, next_page: start_page }
+    let root_page = match pool.root {
+        Option.Some(idx) => writer.write_pool(&pool, idx)?,
+        Option.None => 0,
+    }
+    let new_page_count = writer.next_page
+    writer.file.set_len(new_page_count * (PAGE_SIZE as u64))?
+    writer.file.sync_all()?
+    let new_meta = Meta {
+        generation: meta.generation + 1,
+        root_page: root_page,
+        page_count: new_page_count,
+    }
+    let target_slot: u64 = if slot == 0 { 1 } else { 0 }
+    let target_page = encode_meta(new_meta)
+    writer.file.seek(SeekFrom.Start(target_slot * (PAGE_SIZE as u64)))?
+    writer.file.write_all(target_page.as_slice())?
+    writer.file.sync_all()?
+    Result.Ok(())
+}

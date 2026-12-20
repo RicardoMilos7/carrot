@@ -284,7 +284,7 @@ standard input; `password` turns terminal echo off and restores it before return
 ## Official packages
 
 Some libraries ship with the compiler. A `use` line loads one, with no entry in `carrot.toml`: `use json`. The official
-packages are `json`, `bincode`, `toml`, `csv`, `yaml`, `xml`, `ini`, `dotenv`, `charset`, `config`, `datetime`, `log`, `metrics`, `msgpack`, `cbor`, `protobuf`, `http`, `proxy`, `tls`, `websocket`, `url`, `mime`, `checksum`, `console`, `jwt`, `oauth`, `semver`, `diff`, `dns`, `regex`, `parser`, `crypto`, `x509`, `args`, `math`, `bignum`, `rand`, `uuid`, `watch`, `collections`, `compress`, `archive`, `tempfile`, `mmap`, `filelock`, `html`, `markdown`, `template`, `images`, `graphics`, `audio`, `tui`, `window`, `subprocess`, platform bindings (`linux`, `macos`, `windows`), and the database packages `db`, `sqlite`, `postgres`, `mysql`, `mssql`, `redis`, and `mongodb`. Their specifications are in the repository:
+packages are `json`, `bincode`, `toml`, `csv`, `yaml`, `xml`, `ini`, `dotenv`, `charset`, `config`, `datetime`, `log`, `metrics`, `msgpack`, `cbor`, `protobuf`, `http`, `proxy`, `tls`, `websocket`, `url`, `mime`, `checksum`, `console`, `jwt`, `oauth`, `semver`, `diff`, `dns`, `regex`, `parser`, `crypto`, `x509`, `args`, `math`, `bignum`, `rand`, `uuid`, `watch`, `collections`, `compress`, `archive`, `tempfile`, `mmap`, `filelock`, `kv`, `html`, `markdown`, `template`, `images`, `graphics`, `audio`, `tui`, `window`, `subprocess`, platform bindings (`linux`, `macos`, `windows`), and the database packages `db`, `sqlite`, `postgres`, `mysql`, `mssql`, `redis`, and `mongodb`. Their specifications are in the repository:
 [packages](https://github.com/RicardoMilos7/carrot/blob/main/spec/packages.md),
 [http](https://github.com/RicardoMilos7/carrot/blob/main/spec/http-client.md),
 [crypto](https://github.com/RicardoMilos7/carrot/blob/main/spec/crypto.md),
@@ -297,6 +297,7 @@ packages are `json`, `bincode`, `toml`, `csv`, `yaml`, `xml`, `ini`, `dotenv`, `
 [tempfile](https://github.com/RicardoMilos7/carrot/blob/main/spec/tempfile.md),
 [mmap](https://github.com/RicardoMilos7/carrot/blob/main/spec/mmap.md),
 [filelock](https://github.com/RicardoMilos7/carrot/blob/main/spec/filelock.md),
+[kv](https://github.com/RicardoMilos7/carrot/blob/main/spec/kv.md),
 [html](https://github.com/RicardoMilos7/carrot/blob/main/spec/html.md),
 [markdown](https://github.com/RicardoMilos7/carrot/blob/main/spec/markdown.md),
 [template](https://github.com/RicardoMilos7/carrot/blob/main/spec/template.md),
