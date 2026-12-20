@@ -1,5 +1,6 @@
 // PNG and SVG bytes are supplied by the browser host, not written to a file.
 use javascript.request_browser_bytes
+
 use radish.{
     App,
     Assets,

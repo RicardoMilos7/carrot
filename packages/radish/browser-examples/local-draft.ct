@@ -1,5 +1,6 @@
 // Reload this example to see a draft restored by browser-local storage; nothing is sent to a server.
 use javascript.request_browser_text
+
 use radish.{
     App,
     Element,

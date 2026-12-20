@@ -1,7 +1,7 @@
-use json
-
 // The same typed task state survives a refresh using a demo-scoped localStorage slot.
 use javascript.request_browser_text
+use json
+
 use radish.{
     App,
     Element,
