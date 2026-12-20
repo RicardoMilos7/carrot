@@ -81,3 +81,14 @@ browser publishes announcements after updating its accessibility projection.
 Pending speech is not serialized and is cleared when the mount closes or its
 document is hidden. Screen-reader delivery depends on the browser and assistive
 technology; publishing a message does not confirm that it was spoken.
+
+## Optional rich clipboard
+
+Import `createRichClipboard` from `rich-clipboard.mjs` to opt in on browsers
+that implement the Clipboard API. Call `read(event)` or
+`write(event, { plain, html })` directly from a trusted gesture while
+transient activation is still present. Plain text is required; optional HTML
+is restricted to inert formatting, with no attributes or resource loading.
+Unsupported and denied operations fail without a plain-text fallback. As
+with other browser capabilities, this adapter does not grant clipboard access
+to a guest on its own.
