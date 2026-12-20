@@ -1,0 +1,20 @@
+# Keep event/configuration types and API declarations; omit desktop implementations.
+native_cocoa
+native_cocoa_base
+native_cocoa_control
+native_cocoa_desktop
+native_cocoa_dialogs
+native_cocoa_gamepad
+native_cocoa_tests
+native_cocoa_touch
+native_common
+native_file_uri
+native_headless
+native_linux_services
+native_linux_tests
+native_transport_tests
+native_wayland
+native_win32
+native_win32_tests
+native_x11
+native_x11_tests

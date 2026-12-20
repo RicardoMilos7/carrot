@@ -245,3 +245,13 @@ effects even after disposal; release does not invoke a package-specific close
 method. Cross-instance and stale tokens are rejected. The generated bridge
 requires a browser secure context and does not expose arbitrary properties,
 inheritance, class-returning methods, or JS callback values.
+
+## Call JavaScript from browser WebAssembly
+
+On `wasm32-browser`, use `request_browser_bytes` or `request_browser_text`
+with callbacks explicitly registered on the generated loader. The returned
+`BrowserPending` uses the browser's event loop; no Node or Bun subprocess is
+involved. For a Promise, return to the page and wait for its ticket before
+resuming the guest. The standalone `browser/interop.mjs` adapters register
+UTF-8 or JSON callbacks and combine capability maps without silently replacing
+an existing name. See the [browser ABI](https://github.com/RicardoMilos7/carrot/blob/main/spec/wasm-browser.md).

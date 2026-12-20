@@ -3,7 +3,7 @@
 // works on. Every node carries a source span: byte offsets into the text that was parsed.
 
 /// The sentinel for "no node": the parent of the root, the child of a leaf, the sibling past the end.
-const NONE: usize = 18446744073709551615
+const NONE: usize = usize.MAX
 
 /// What a node is. Blocks come first, then the inline nodes.
 enum NodeKind : Copy, Clone, Eq, Debug {

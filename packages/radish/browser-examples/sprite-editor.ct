@@ -1,0 +1,586 @@
+use images.{ColorType, Format, Image, ImageError, decode_format, encode}
+use images.Limits as ImageLimits
+// A 32 × 32 offline editor with browser file selection and download.
+use javascript.{BrowserPending, request_browser_bytes}
+
+use radish.{
+    App,
+    DisplayList,
+    Effect,
+    Element,
+    Input,
+    Limits,
+    Poll,
+    Rect,
+    Source,
+    Style,
+    Widget,
+    WidgetInfo,
+    WidgetState,
+    browser_event,
+    browser_frame,
+    browser_resize,
+    browser_stop,
+    button,
+    column,
+    custom_local,
+    mount_browser,
+    row,
+    text,
+}
+
+// The 32x32 RGBA document, bounded undo history, and PNG round trip.
+const SIDE: i32 = 32
+priv const PIXELS: usize = 1024
+priv const UNDO_LIMIT: usize = 32
+/// File bytes are capped in addition to the decoder's dimensions and output limits.
+const MAX_PNG_BYTES: usize = 1024 * 1024
+
+/// The document stores straight-alpha RGBA, including RGB under zero alpha.
+struct Pixel : Copy, Clone, Eq, Debug {
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+}
+
+Pixel {
+    fn clear(): Pixel {
+        Pixel { r: 0, g: 0, b: 0, a: 0 }
+    }
+}
+
+struct Sprite {
+    priv pixels: List<Pixel>,
+    priv history: List<List<Pixel>>,
+    priv snapshot: Option<List<Pixel>>,
+    priv previous: Option<(i32, i32)>,
+    priv ink: Pixel,
+}
+
+priv fn inside(x: i32, y: i32): bool {
+    x >= 0 && x < SIDE && y >= 0 && y < SIDE
+}
+
+priv fn index(x: i32, y: i32): usize {
+    (y * SIDE + x) as usize
+}
+
+Sprite {
+    fn new(): Sprite {
+        let mut pixels = List<Pixel>.with_capacity(PIXELS)
+        for _ in 0..PIXELS {
+            pixels.push(Pixel.clear())
+        }
+        Sprite {
+            pixels,
+            history: List<List<Pixel>>.new(),
+            snapshot: Option.None,
+            previous: Option.None,
+            ink: Pixel.clear(),
+        }
+    }
+
+    fn pixel(&self, x: i32, y: i32): Pixel {
+        if inside(x, y) {
+            self.pixels[index(x, y)]
+        } else {
+            Pixel.clear()
+        }
+    }
+
+    fn begin_stroke(&mut self, x: i32, y: i32, ink: Pixel) {
+        self.end_stroke()
+        if inside(x, y) {
+            self.snapshot = Option.Some(self.pixels.clone())
+            self.ink = ink
+            self.continue_stroke(x, y)
+        }
+    }
+
+    /// Interpolate between sampled cells. Leaving the canvas breaks interpolation.
+    fn continue_stroke(&mut self, x: i32, y: i32) {
+        if self.snapshot.is_none() {
+            return
+        }
+        if !inside(x, y) {
+            self.previous = Option.None
+            return
+        }
+        let (mut sx, mut sy) = self.previous.unwrap_or((x, y))
+        let dx = if x > sx { x - sx } else { sx - x }
+        let dy = if y > sy { sy - y } else { y - sy }
+        let step_x = if sx < x { 1 } else { -1 }
+        let step_y = if sy < y { 1 } else { -1 }
+        let mut err = dx + dy
+        loop {
+            self.pixels[index(sx, sy)] = self.ink
+            if sx == x && sy == y {
+                break
+            }
+            let twice = 2 * err
+            if twice >= dy {
+                err = err + dy
+                sx = sx + step_x
+            }
+            if twice <= dx {
+                err = err + dx
+                sy = sy + step_y
+            }
+        }
+        self.previous = Option.Some((x, y))
+    }
+
+    fn end_stroke(&mut self) {
+        let snapshot = self.snapshot.take()
+        self.previous = Option.None
+        if let Option.Some(before) = snapshot {
+            if before != self.pixels {
+                self.remember(before)
+            }
+        }
+    }
+
+    fn undo(&mut self): bool {
+        self.end_stroke()
+        match self.history.pop() {
+            Option.Some(before) => {
+                self.pixels = before
+                true
+            }
+            Option.None => false,
+        }
+    }
+
+    priv fn remember(&mut self, before: List<Pixel>) {
+        if self.history.len() >= UNDO_LIMIT {
+            let _ = self.history.remove(0)
+        }
+        self.history.push(before)
+    }
+
+    fn encode_png(&self): Result<List<u8>, ImageError> {
+        let mut bytes = List<u8>.with_capacity(PIXELS * 4)
+        for pixel in self.pixels.iter() {
+            bytes.push(pixel.r)
+            bytes.push(pixel.g)
+            bytes.push(pixel.b)
+            bytes.push(pixel.a)
+        }
+        let image = Image.from_raw(SIDE as u32, SIDE as u32, ColorType.Rgba8, bytes)?
+        encode(&image, Format.Png)
+    }
+
+    /// A failed import changes neither the document nor its undo history.
+    fn load_png(&mut self, data: [u8]): Result<(), ImageError> {
+        if data.len() > MAX_PNG_BYTES {
+            return Result.Err(ImageError.LimitExceeded(String.from("sprite PNG exceeds 1 MiB")))
+        }
+        let image = decode_format(
+            data,
+            Format.Png,
+            ImageLimits { max_width: SIDE as u32, max_height: SIDE as u32, max_decoded_bytes: PIXELS * 4 },
+        )?
+        if image.width() != SIDE as u32 || image.height() != SIDE as u32 {
+            return Result.Err(ImageError.InvalidData(String.from("sprite PNG must be exactly 32 × 32")))
+        }
+        let rgba = image.to_rgba8()
+        let bytes = rgba.as_bytes()
+        let mut imported = List<Pixel>.with_capacity(PIXELS)
+        for i in 0..PIXELS {
+            let n = 4 * i
+            imported.push(Pixel { r: bytes[n], g: bytes[n + 1], b: bytes[n + 2], a: bytes[n + 3] })
+        }
+        self.end_stroke()
+        if self.pixels != imported {
+            let before = self.pixels.clone()
+            self.remember(before)
+            self.pixels = imported
+        }
+        Result.Ok(())
+    }
+}
+
+const SIZE: i32 = 32
+const SURFACE: f64 = 320.0
+
+enum Msg : Clone {
+    Begin(i32, i32),
+    Motion(i32, i32),
+    End(i32, i32),
+    Cancel,
+    Ink(i32),
+    Erase,
+    Undo,
+    Zoom(i32),
+    Pan(i32, i32),
+    Center,
+    Import,
+    Imported(Option<List<u8>>),
+    Export,
+}
+
+struct Board {
+    colors: List<u32>,
+    scale: i32,
+    left: i32,
+    top: i32,
+    painting: bool,
+}
+
+Board {
+    fn cell(&self, x: f64, y: f64): (i32, i32) {
+        let dx = x - self.left as f64
+        let dy = y - self.top as f64
+        if x < 0.0
+            || y < 0.0
+            || x >= SURFACE
+            || y >= SURFACE
+            || dx < 0.0
+            || dy < 0.0
+            || dx >= (SIZE * self.scale) as f64
+            || dy >= (SIZE * self.scale) as f64 {
+            return (-1, -1)
+        }
+        ((dx as i32) / self.scale, (dy as i32) / self.scale)
+    }
+}
+
+Board : Widget<Msg> {
+    fn measure(&self, _limits: Limits): (f64, f64) {
+        (SURFACE, SURFACE)
+    }
+    fn layout(&self, area: Rect): Rect {
+        area
+    }
+    fn paint(&self, frame: &mut DisplayList, area: Rect, _state: WidgetState) {
+        frame.rect(0.0, 0.0, area.width, area.height, 0.0, 0x232637ff)
+        let step = self.scale as f64
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                let left = (self.left + x * self.scale) as f64
+                let top = (self.top + y * self.scale) as f64
+                if left + step <= 0.0 || top + step <= 0.0 || left >= area.width || top >= area.height {
+                    continue
+                }
+                let bg: u32 = if (x + y) % 2 == 0 { 0xebe6d9ff } else { 0xd5cfbfff }
+                frame.rect(left, top, step, step, 0.0, bg)
+                let rgba = self.colors[(y * SIZE + x) as usize]
+                if (rgba & 255) != 0 {
+                    frame.rect(left, top, step, step, 0.0, rgba)
+                }
+            }
+        }
+    }
+    fn event_local(&self, input: Input, _area: Rect): Option<Msg> {
+        match input {
+            Input.Down(x, y) => {
+                let (px, py) = self.cell(x, y)
+                Option.Some(Msg.Begin(px, py))
+            }
+            Input.Move(x, y) | Input.Drag(x, y) if self.painting => {
+                let (px, py) = self.cell(x, y)
+                Option.Some(Msg.Motion(px, py))
+            }
+            Input.Up(x, y) if self.painting => {
+                let (px, py) = self.cell(x, y)
+                Option.Some(Msg.End(px, py))
+            }
+            Input.Blur => Option.Some(Msg.Cancel),
+            _ => Option.None,
+        }
+    }
+    fn accessibility(&self): WidgetInfo {
+        WidgetInfo.new("Sprite canvas, 32 by 32 pixels")
+    }
+}
+
+fn palette(i: i32): Pixel {
+    match i {
+        0 => Pixel { r: 126, g: 49, b: 78, a: 255 },
+        1 => Pixel { r: 234, g: 102, b: 116, a: 255 },
+        2 => Pixel { r: 255, g: 190, b: 113, a: 255 },
+        3 => Pixel { r: 103, g: 190, b: 146, a: 255 },
+        4 => Pixel { r: 68, g: 112, b: 129, a: 255 },
+        _ => Pixel { r: 255, g: 242, b: 206, a: 255 },
+    }
+}
+
+fn swatch(i: i32, active: bool): Element<Msg> {
+    let names = ["Berry", "Coral", "Honey", "Mint", "Slate", "Cream"]
+    let name = names[i as usize]
+    let ink: u32 = if i == 0 || i == 4 { 0xffffffff } else { 0x202235ff }
+    let label = if active { format("• {name}") } else { name.to_string() }
+    button(label.as_str())
+        .on_press(Msg.Ink(i))
+        .named(name)
+        .width(86.0)
+        .styled(Style.new().background(rgba(palette(i))).foreground(ink).rounded(6.0))
+}
+
+fn rgba(p: Pixel): u32 {
+    ((p.r as u32) << 24) | ((p.g as u32) << 16) | ((p.b as u32) << 8) | p.a as u32
+}
+
+struct Editor {
+    sprite: Sprite,
+    selection: i32,
+    eraser: bool,
+    painting: bool,
+    zoom: i32,
+    pan_x: i32,
+    pan_y: i32,
+    note: String,
+}
+
+fn editor(sprite: Sprite): Editor {
+    Editor {
+        sprite,
+        selection: 1,
+        eraser: false,
+        painting: false,
+        zoom: 10,
+        pan_x: 0,
+        pan_y: 0,
+        note: "Choose an ink and drag on the canvas.".to_string(),
+    }
+}
+
+fn heading(value: str, size: f64, color: u32): Element<Msg> {
+    let mut style = Style.new().foreground(color)
+    style.font_size = size
+    text<Msg>(value).styled(style)
+}
+Editor {
+    fn finish(&mut self) {
+        if self.painting {
+            self.sprite.end_stroke()
+            self.painting = false
+        }
+    }
+}
+
+Editor : App<Msg> {
+    fn view(&self): Element<Msg> {
+        let mut colors = List<u32>.with_capacity(1024)
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                colors.push(rgba(self.sprite.pixel(x, y)))
+            }
+        }
+        let inset = (SURFACE as i32 - SIZE * self.zoom) / 2
+        let board = Board {
+            colors,
+            scale: self.zoom,
+            left: inset + self.pan_x * self.zoom,
+            top: inset + self.pan_y * self.zoom,
+            painting: self.painting,
+        }
+        let image = custom_local<Board, Msg>(board, Limits.new(SURFACE, SURFACE, SURFACE, SURFACE)).key("board")
+        let side = column([
+            heading("TOOLS", 12.0, 0x716081ff),
+            row([
+                button(if self.eraser { "Brush" } else { "• Brush" }).on_press(Msg.Ink(self.selection)),
+                button(if self.eraser { "• Eraser" } else { "Eraser" }).on_press(Msg.Erase),
+                button("Undo").on_press(Msg.Undo),
+            ]).spacing(6.0),
+            heading("INK PALETTE", 12.0, 0x716081ff),
+            row(
+                [
+                    swatch(0, self.selection == 0 && !self.eraser),
+                    swatch(1, self.selection == 1 && !self.eraser),
+                    swatch(2, self.selection == 2 && !self.eraser),
+                ],
+            ).spacing(6.0),
+            row(
+                [
+                    swatch(3, self.selection == 3 && !self.eraser),
+                    swatch(4, self.selection == 4 && !self.eraser),
+                    swatch(5, self.selection == 5 && !self.eraser),
+                ],
+            ).spacing(6.0),
+            heading(format("VIEW   /   {}×", self.zoom).as_str(), 12.0, 0x716081ff),
+            row(
+                [
+                    button("−").on_press(Msg.Zoom(-2)).named("Zoom out"),
+                    button("+").on_press(Msg.Zoom(2)).named("Zoom in"),
+                    button("Center").on_press(Msg.Center),
+                ],
+            ).spacing(6.0),
+            row([
+                button("←").on_press(Msg.Pan(-2, 0)).named("Pan left"),
+                button("↑").on_press(Msg.Pan(0, -2)).named("Pan up"),
+                button("↓").on_press(Msg.Pan(0, 2)).named("Pan down"),
+                button("→").on_press(Msg.Pan(2, 0)).named("Pan right"),
+            ]).spacing(6.0),
+            heading("LOCAL PNG", 12.0, 0x716081ff),
+            row([
+                button("Choose PNG").on_press(Msg.Import).key("import"),
+                button("Download PNG").on_press(Msg.Export).key("export"),
+            ]).spacing(6.0),
+        ]).width(326.0).spacing(6.0).padding(10.0).styled(Style.new().background(0xfffbf4ff).rounded(10.0))
+        column([
+            heading("RADISH STUDIO  /  EXAMPLE 01", 12.0, 0x915070ff),
+            heading("Sprite editor", 30.0, 0x292039ff),
+            heading("32 × 32  •  ONE LAYER  •  OFFLINE", 12.0, 0x716081ff),
+            row([image, side]).spacing(14.0),
+            heading(self.note.as_str(), 13.0, 0x50495fff).live_region(),
+        ]).spacing(8.0).padding(20.0).styled(Style.new().background(0xf6f0e9ff))
+    }
+    fn update_effect(&mut self, message: Msg): Effect<Msg> {
+        match message {
+            Msg.Begin(x, y) => {
+                self.finish()
+                if x >= 0 && y >= 0 {
+                    self.sprite.begin_stroke(x, y, if self.eraser { Pixel.clear() } else { palette(self.selection) })
+                    self.painting = true
+                }
+            }
+            Msg.Motion(x, y) => {
+                if self.painting && x >= 0 && y >= 0 {
+                    self.sprite.continue_stroke(x, y)
+                }
+            }
+            Msg.End(x, y) => {
+                if self.painting && x >= 0 && y >= 0 {
+                    self.sprite.continue_stroke(x, y)
+                }
+                self.finish()
+            }
+            Msg.Cancel => self.finish(),
+            Msg.Ink(i) => {
+                self.finish()
+                self.selection = i
+                self.eraser = false
+            }
+            Msg.Erase => {
+                self.finish()
+                self.eraser = true
+            }
+            Msg.Undo => {
+                self.finish()
+                self.note = if self.sprite.undo() {
+                    "Undid the last change.".to_string()
+                } else {
+                    "Nothing to undo.".to_string()
+                }
+            }
+            Msg.Zoom(by) => {
+                self.finish()
+                self.zoom = (self.zoom + by).max(4).min(20)
+            }
+            Msg.Pan(x, y) => {
+                self.finish()
+                self.pan_x = (self.pan_x + x).max(-16).min(16)
+                self.pan_y = (self.pan_y + y).max(-16).min(16)
+            }
+            Msg.Center => {
+                self.finish()
+                self.pan_x = 0
+                self.pan_y = 0
+                self.zoom = 10
+            }
+            Msg.Import => {
+                self.finish()
+                match request_browser_bytes("radish.demo.sprite.open", "".as_bytes()) {
+                    Result.Ok(pending) => {
+                        self.note = String.from("Choose a 32 × 32 PNG in the file picker.")
+                        return Effect<Msg>.request("png-import", PngSelection { pending })
+                    }
+                    Result.Err(_) => { self.note = String.from("The browser could not open a file picker.") }
+                }
+            }
+            Msg.Imported(result) => {
+                self.finish()
+                self.note = match result {
+                    Option.Some(data) => match self.sprite.load_png(data.as_slice()) {
+                        Result.Ok(_) => String.from("Imported 32 × 32 PNG."),
+                        Result.Err(problem) => format("Import: {problem}"),
+                    }
+                    Option.None => String.from("No PNG imported. Choose a file no larger than 1 MiB."),
+                }
+            }
+            Msg.Export => {
+                self.finish()
+                self.note = match download(&self.sprite) {
+                    Result.Ok(true) => String.from("PNG download requested."),
+                    _ => String.from("Could not request the PNG download."),
+                }
+            }
+        }
+        Effect<Msg>.none()
+    }
+}
+
+struct PngSelection {
+    pending: BrowserPending,
+}
+
+PngSelection : Source<Msg> {
+    fn poll(&mut self): Poll<Msg> {
+        match self.pending.poll_bytes() {
+            Result.Ok(Option.Some(bytes)) => Poll.Ready(Msg.Imported(Option.Some(bytes))),
+            Result.Ok(Option.None) => Poll.Pending,
+            Result.Err(_) => Poll.Ready(Msg.Imported(Option.None)),
+        }
+    }
+}
+
+fn download(sprite: &Sprite): Result<bool> {
+    let image = sprite.encode_png()?
+    let mut pending = request_browser_bytes("radish.demo.sprite.download", image.as_slice())?
+    Result.Ok(pending.poll_bytes()?.is_some())
+}
+
+fn artwork(): Sprite {
+    let mut out = Sprite.new()
+    // Paint horizontal spans using the same model operations as the editor.
+    for y in 7..28 {
+        let (left, right, ink) = if y < 10 {
+            (13, 18, 0)
+        } else if y < 13 {
+            (10, 21, 0)
+        } else if y < 17 {
+            (7, 24, 1)
+        } else if y < 20 {
+            (5, 26, 1)
+        } else if y == 20 {
+            (6, 25, 0)
+        } else if y < 26 {
+            (13, 18, 5)
+        } else {
+            (11, 20, 2)
+        }
+        out.begin_stroke(left, y, palette(ink))
+        out.continue_stroke(right, y)
+        out.end_stroke()
+    }
+    for (x, y) in [(12, 14), (13, 14), (12, 15), (21, 17), (22, 17), (21, 18), (17, 12), (18, 12)] {
+        out.begin_stroke(x, y, palette(5))
+        out.end_stroke()
+    }
+    out.history.clear()
+    out
+}
+
+fn main() {}
+
+js fn radish_web_start(width: f64, height: f64, scale: f64, flags: i32): i32 {
+    mount_browser<Editor, Msg>(editor(artwork()), width, height, scale, flags)
+}
+
+js fn radish_web_resize(width: f64, height: f64, scale: f64): i32 {
+    browser_resize(width, height, scale)
+}
+
+js fn radish_web_frame(delta_ms: f64): i32 {
+    browser_frame(delta_ms)
+}
+
+js fn radish_web_event(kind: i32, x: f64, y: f64, a: i32, b: i32): i32 {
+    browser_event(kind, x, y, a, b)
+}
+
+js fn radish_web_stop(): i32 {
+    browser_stop()
+}

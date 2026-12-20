@@ -1011,12 +1011,12 @@ Tree<M> {
         }
     }
 
-    priv fn handle_wheel(&mut self, x: f64, y: f64, dx: f64, dy: f64, event: &Input): Option<M> {
-        let target = self.pointer_index(x, y) orelse return Option.None
+    priv fn handle_wheel(&mut self, x: f64, y: f64, dx: f64, dy: f64, event: &Input): (Option<M>, bool) {
+        let target = self.pointer_index(x, y) orelse return (Option.None, false)
         let scrolled = if self.enabled_at(target) {
             let message = self.route(target, event)
             if message.is_some() {
-                return message
+                return (message, true)
             }
             if !self.nodes[target].editing.is_empty() && dy != 0.0 {
                 let area = self.nodes[target].editor_area()
@@ -1025,7 +1025,7 @@ Tree<M> {
                 let rows = if dy > 0.0 { lines } else { -lines }
                 if self.nodes[target].editing[0].scroll_rows(area, rows) {
                     self.dirty = true
-                    return Option.None
+                    return (Option.None, true)
                 }
             }
             self.scroll_wheel_from(target, dx, dy)
@@ -1042,7 +1042,7 @@ Tree<M> {
                     if owner >= menu && self.nodes[owner].element.kind == Kind.ListView && self.enabled_at(owner) {
                         let message = self.route(owner, event)
                         if message.is_some() {
-                            return message
+                            return (message, true)
                         }
                     }
                 }
@@ -1061,7 +1061,7 @@ Tree<M> {
         if scrolled && self.hover_id != 0 {
             let _ = self.hover_at(x, y)
         }
-        Option.None
+        (Option.None, scrolled)
     }
 }
 
@@ -1382,7 +1382,7 @@ Tree<M> where M: Clone {
                 self.handle_down(x, y, &input)
             }
             Input.Up(x, y) => self.handle_up(x, y, &input),
-            Input.Scroll(x, y, dx, dy) => self.handle_wheel(x, y, dx, dy, &input),
+            Input.Scroll(x, y, dx, dy) => self.handle_wheel(x, y, dx, dy, &input).0,
             Input.ContextMenu(x, y) => {
                 if let Option.Some(i) = self.hit_test(x, y) {
                     let message = self.route(i, &input)

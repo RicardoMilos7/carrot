@@ -1,0 +1,127 @@
+// Remove an item and undo it through an in-window notice, with no OS notification.
+use radish.{
+    Align,
+    App,
+    Element,
+    Kind,
+    Notice,
+    NoticeEvent,
+    NoticeQueue,
+    Style,
+    Theme,
+    browser_event,
+    browser_frame,
+    browser_resize,
+    browser_stop,
+    button,
+    column,
+    mount_browser,
+    row,
+    scroll,
+    text,
+}
+
+struct Task {
+    id: i32,
+    name: String,
+}
+
+struct Undo {
+    at: usize,
+    task: Task,
+}
+
+enum Msg : Clone {
+    Remove(i32),
+    Notice(NoticeEvent),
+}
+
+struct Model {
+    tasks: List<Task>,
+    notices: NoticeQueue<Undo>,
+    theme: Theme,
+}
+
+Model {
+    fn new(): Model {
+        let mut tasks = List<Task>.new()
+        tasks.push(Task { id: 1, name: "Pick the first carrots".to_string() })
+        tasks.push(Task { id: 2, name: "Wash the radishes".to_string() })
+        tasks.push(Task { id: 3, name: "Label the market crates".to_string() })
+        Model { tasks, notices: NoticeQueue<Undo>.new(4), theme: Theme.light() }
+    }
+}
+
+Model : App<Msg> {
+    fn view(&self): Element<Msg> {
+        let mut rows = List<Element<Msg>>.new()
+        if self.tasks.is_empty() {
+            rows.push(text<Msg>("No tasks are left. Active notices can still undo a removal."))
+        }
+        for task in self.tasks {
+            let label = format("Remove {}", task.name)
+            let key = format("remove-{}", task.id)
+            rows.push(row([
+                    text<Msg>(task.name.as_str()).grow(),
+                    button("Remove").on_press(Msg.Remove(task.id)).key(key.as_str()).named(label.as_str()),
+                ]).spacing(10.0).height(44.0).align_children(Align.Center))
+        }
+        let mut headline = Style.new()
+        headline.font_size = 32.0
+        let cards = self.notices.view(self.theme, Msg.Notice).key("notices")
+        column([
+            text<Msg>("Market shortlist").styled(headline).height(44.0),
+            text<Msg>("Changes stay in the window. Use Undo to restore a task.").height(28.0),
+            scroll(cards).pointer_children_only(),
+            Element<Msg>.group(Kind.Column, rows).spacing(8.0).align_children(Align.Stretch),
+        ]).padding(36.0).spacing(10.0).align_children(Align.Stretch)
+    }
+
+    fn update(&mut self, message: Msg) {
+        match message {
+            Msg.Remove(id) => {
+                for i in 0..self.tasks.len() {
+                    if self.tasks[i].id == id {
+                        let task = self.tasks.remove(i)
+                        let _ = self.notices.enqueue(
+                            0,
+                            Notice<Undo>.new("Task removed").with_action("Undo", Undo { at: i, task }),
+                        )
+                        break
+                    }
+                }
+            }
+            Msg.Notice(NoticeEvent.Activate(id)) => {
+                if let Option.Some(undo) = self.notices.activate(id) {
+                    let position = undo.at.min(self.tasks.len())
+                    self.tasks.insert(position, undo.task)
+                }
+            }
+            Msg.Notice(NoticeEvent.Dismiss(id)) => {
+                let _ = self.notices.dismiss(id)
+            }
+        }
+    }
+}
+
+fn main() {}
+
+js fn radish_web_start(width: f64, height: f64, scale: f64, flags: i32): i32 {
+    mount_browser<Model, Msg>(Model.new(), width, height, scale, flags)
+}
+
+js fn radish_web_resize(width: f64, height: f64, scale: f64): i32 {
+    browser_resize(width, height, scale)
+}
+
+js fn radish_web_frame(delta_ms: f64): i32 {
+    browser_frame(delta_ms)
+}
+
+js fn radish_web_event(kind: i32, x: f64, y: f64, a: i32, b: i32): i32 {
+    browser_event(kind, x, y, a, b)
+}
+
+js fn radish_web_stop(): i32 {
+    browser_stop()
+}

@@ -46,6 +46,16 @@ be reviewed before refreshing any reference image.
 
 See [LICENSE-DEJAVU.txt](https://github.com/RicardoMilos7/carrot/blob/main/packages/fonts/LICENSE-DEJAVU.txt) for the font license and required notice.
 
+## Browser WebAssembly
+
+On `wasm32-browser`, `Font.system` uses embedded Carrot Mono, with the
+same metrics, grapheme layout, and glyph masks as `Font.fallback`. This
+does not load fonts from the browser or desktop. The embedded face covers
+printable ASCII, Latin-1, and selected extended symbols; absent glyphs use
+a replacement glyph. Explicit OpenType loading from bytes and strict
+system-font lookup return `FontError.BackendUnavailable`; reading a font
+from an OS path is not a browser capability.
+
 ## Native fonts
 
 The `fonts` package loads HarfBuzz and FreeType 2 at runtime directly from Carrot (`src/native.ct`). Applications using `Font.system`, `Font.open`

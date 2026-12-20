@@ -37,7 +37,7 @@ UNIT_TESTS = tuple(item for item in WASI_UNIT_TESTS if not item[0].startswith("w
 )
 
 
-def in_browser(engine, browser, folder, script, expected, cwd, env, *, chromium_gpu=False):
+def in_browser(engine, browser, folder, script, expected, cwd, env, *, chromium_gpu=False, chromium_args=()):
     # A dedicated ephemeral loopback directory, not the source tree or the
     # user's files. A real HTTP origin allows ESM + fetch of the wasm module.
     page = folder / "index.html"
@@ -104,6 +104,7 @@ await fetch("/__result", {{method: "POST", body: JSON.stringify(result)}});
                             *(("--enable-unsafe-webgpu", "--use-angle=swiftshader", "--enable-unsafe-swiftshader",
                                "--use-vulkan=swiftshader", "--enable-features=Vulkan")
                               if chromium_gpu else ("--disable-gpu",)),
+                            *chromium_args,
                             url,
                         ]
                     process = subprocess.Popen(cmd, cwd=cwd, env=browser_env, stdin=subprocess.DEVNULL, stdout=log, stderr=log)

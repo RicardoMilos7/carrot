@@ -6,7 +6,12 @@ Rust workspace at the repository root and is not touched by it.
 
 ## Running it
 
-The site uses [Bun](https://bun.sh) as its package manager and script runner. Install Bun, then:
+The site uses [Bun](https://bun.sh) as its package manager and script runner. Have a
+Carrot compiler built from this checkout and a WebAssembly linker available
+(`cargo build --profile ci` at the repository root; `wasm-ld` on `PATH` or
+`CARROT_WASM_LD` pointing to it). Set `CARROT` if using a compiler outside
+the checkout. Set `CARROT_HOME` to an external cache directory to reuse the
+standard-library artifacts across site builds. Then:
 
 ```console
 $ cd website
@@ -74,8 +79,8 @@ It runs five kinds of check:
    `carrot check`, because their examples may start servers or access remote services. A block whose info string is
    ` ```carrot fragment ` is not checked. Use that for an illustration that depends on other files or that fails on
    purpose; show the compiler's real output in a ` ```text ` block next to it.
-5. **Embedded Radish sources.** Every source string in `src/components/radish/examples.ts` is
-   compiled without launching a native window. Architecture imports its source from
+5. **Embedded Radish sources.** Each gallery example in `src/components/radish/examples.ts` is
+   checked for `wasm32-browser`. Architecture imports its source from
    `src/components/radish/architecture-example.ts`; that shared headless program is executed.
    The checker imports those same strings rather than maintaining a second copy or parsing templates with a regex.
 
@@ -83,7 +88,7 @@ To check one source quickly, pass a substring of its label, for example:
 
 ```console
 $ bun run check:examples --filter radish/docs/testing.md
-$ bun run check:examples --filter examples.ts#counter
+$ bun run check:examples --filter browser-examples/counter.ct
 ```
 
 The checker runs every check, prints each failing block with the compiler's messages, and exits with a non-zero status
@@ -180,12 +185,18 @@ Markdown, and a stale cache keeps the old colours on the docs pages.
 `crates/carrot_diag/src/lib.rs`). `dev`, `build`, and `build:pages` run it first; the generated pages in
 `src/content/docs/errors/` and `src/content/docs/lints/` are not committed. Edit the `docs/` files, never the pages.
 
-### Radish example card sources
+### Live Radish examples
 
-The example card manifest links directly to the maintained `.ct` programs; it
-contains no copied code strings. Keep the program path and capture generator
-path explicit. If they differ, the card labels the runnable file as companion
-code and links to the screenshot generator. `bun run check:examples` compiles
-the card programs without opening native windows. The Radish website check
-compares the rendered, highlighted code against the repository file and checks
-the capture image and provenance labels.
+`bun run build:radish` compiles the gallery's maintained
+`packages/radish/browser-examples/*.ct` programs for `wasm32-browser` and stages
+the paired `.wasm` and `.mjs` files in `public/radish/live/` (not committed).
+It also installs the browser modules from Radish and the official JavaScript
+package, plus the bundled example artwork. Normal development and production
+commands build these assets first. For layout-only editing you can run
+`bun run astro -- dev`, but starting an example still needs the generated assets.
+
+Every card displays the source that was compiled for that preview. The
+capture images and their original source links remain as still previews;
+they are not used to simulate running the app. The site check verifies that
+the deployed modules and their source agree with the catalog and that
+URLs include the GitHub Pages prefix.

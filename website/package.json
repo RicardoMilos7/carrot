@@ -5,14 +5,15 @@
   "private": true,
   "description": "The Carrot language website: documentation, guides, and examples, built with Astro.",
   "scripts": {
-    "dev": "node scripts/build-reference-pages.mjs && astro dev",
-    "build": "node scripts/build-reference-pages.mjs && astro build && pagefind --site dist",
+    "dev": "node scripts/build-reference-pages.mjs && node scripts/build-radish-examples.mjs && astro dev",
+    "build": "node scripts/build-reference-pages.mjs && node scripts/build-radish-examples.mjs && astro build && pagefind --site dist",
     "preview": "astro preview",
+    "build:radish": "node scripts/build-radish-examples.mjs",
     "check:examples": "node scripts/check-examples.mjs",
     "reference-pages": "node scripts/build-reference-pages.mjs",
     "api-docs": "node scripts/build-api-docs.mjs",
     "astro": "astro",
-    "build:pages": "node scripts/build-reference-pages.mjs && astro build && node scripts/apply-base.mjs && pagefind --site dist",
+    "build:pages": "node scripts/build-reference-pages.mjs && node scripts/build-radish-examples.mjs && astro build && node scripts/apply-base.mjs && pagefind --site dist",
     "check:links": "node scripts/check-theme.mjs && node scripts/check-links.mjs && node scripts/check-radish.mjs && node scripts/check-docs-navigation.mjs"
   },
   "dependencies": {

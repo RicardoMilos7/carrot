@@ -22,6 +22,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 
+mod browser_sources;
 pub mod foreign;
 pub mod foreign_cache;
 
@@ -707,17 +708,22 @@ pub fn official_names() -> Vec<String> {
 /// The scan reads every `.ct` file under `dir/src` and keeps the first name of each `use` declaration (`use json`,
 /// `use json.{Value}`, `pub use json as j`) that names an official package, is not already declared (`deps`,
 /// `dev_deps`, and their target tables), is not the package itself, and is not one of the package's own top-level
-/// modules. The result is sorted. A module a build script produced is not on disk when the
-/// package is loaded, so it cannot bring one in on its own (PKG18).
+/// modules. A package with browser sources contributes both source sets to lock resolution, but a build
+/// activates only imports in its selected sources. The result is sorted. A module a build script produced
+/// is not on disk when the package is loaded, so it cannot bring one in on its own (PKG18).
 pub fn implicit_official_deps(dir: &Path, manifest: &Manifest) -> Vec<String> {
-    let cached = foreign_cache::load(dir, manifest, carrot_tir::target::current().triple());
-    implicit_official_deps_with(dir, manifest, &HashMap::new(), &cached.bindings, false)
+    let target = carrot_tir::target::current();
+    let cached = foreign_cache::load(dir, manifest, target.triple());
+    implicit_official_deps_with(dir, manifest, &HashMap::new(), &cached.bindings, false, target.is_browser())
+        .unwrap_or_default()
 }
 
-/// The ordinary lockfile covers the potential dependency graph for all supported targets and never depends on
-/// local binding caches. Pin the bundled adapters of each declared foreign registry up front.
+/// Lock both native and browser source sets independently of local binding caches.
 pub fn lock_official_deps(dir: &Path, manifest: &Manifest) -> Vec<String> {
-    implicit_official_deps_with(dir, manifest, &HashMap::new(), &[], true)
+    let empty = HashMap::new();
+    let native = implicit_official_deps_with(dir, manifest, &empty, &[], true, false).unwrap_or_default();
+    let browser = implicit_official_deps_with(dir, manifest, &empty, &[], true, true).unwrap_or_default();
+    native.into_iter().chain(browser).collect::<BTreeSet<_>>().into_iter().collect()
 }
 
 /// [`implicit_official_deps`] with the text of files an editor has open, which replaces the copy on disk: the LSP
@@ -728,10 +734,11 @@ fn implicit_official_deps_with(
     texts: &HashMap<String, String>,
     generated: &[foreign_cache::Binding],
     potential: bool,
-) -> Vec<String> {
+    browser: bool,
+) -> Result<Vec<String>, String> {
     let official = official_names();
     if official.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let src = dir.join("src");
     let declared: BTreeSet<String> = manifest
@@ -761,6 +768,24 @@ fn implicit_official_deps_with(
     }
     let mut files = Vec::new();
     collect_source_files(&src, &mut files);
+    let local = |file: &Path, root: &Path| {
+        file.strip_prefix(root)
+            .ok()
+            .map(|rel| rel.with_extension("").iter().filter_map(|s| s.to_str().map(str::to_string)).collect::<Vec<_>>())
+    };
+    if browser {
+        let overlay = browser_sources::Overlay::load(dir)?;
+        files.retain(|file| local(file, &src).is_none_or(|name| overlay.includes(&name)));
+        files.extend(overlay.files().cloned());
+    }
+    let overlay_dir = dir.join(browser_sources::DIRECTORY);
+    let local_modules: BTreeSet<String> = files
+        .iter()
+        .filter_map(|file| {
+            let parts = local(file, &src).or_else(|| local(file, &overlay_dir))?;
+            (parts.len() == 1).then(|| parts[0].clone())
+        })
+        .collect();
     for file in files {
         let text = match texts.get(&source_path_text(&file)) {
             Some(text) => text.clone(),
@@ -775,7 +800,7 @@ fn implicit_official_deps_with(
             used.extend(used_package_names(&text));
         }
     }
-    implicit_from_uses(used, &official, &declared, &manifest.name, |name| !src.join(format!("{name}.ct")).is_file())
+    Ok(implicit_from_uses(used, &official, &declared, &manifest.name, |name| !local_modules.contains(name)))
 }
 
 /// The official packages a source text imports with `use`, sorted. A caller whose package layout is fixed, such as
@@ -1027,7 +1052,14 @@ impl Loader {
         self.by_dir.insert(dir.clone(), id);
         let foreign = foreign_cache::load(&dir, &manifest, carrot_tir::target::current().triple());
         if manifest_path.file_name().is_some_and(|name| name == "carrot.toml") {
-            for name in implicit_official_deps_with(&dir, &manifest, &self.texts, &foreign.bindings, false) {
+            for name in implicit_official_deps_with(
+                &dir,
+                &manifest,
+                &self.texts,
+                &foreign.bindings,
+                false,
+                Host::current().os == "browser",
+            )? {
                 manifest.deps.push(official_dependency(name));
             }
         }
@@ -3304,7 +3336,10 @@ fn discover_modules(dir: &Path) -> Result<Vec<ModuleFile>, String> {
     if !src.is_dir() {
         return Err(format!("package {} has no `src` directory", source_path_text(dir)));
     }
-    let modules = discover_modules_under(&src)?;
+    let mut modules = discover_modules_under(&src)?;
+    if Host::current().os == "browser" {
+        browser_sources::Overlay::load(dir)?.apply(&mut modules);
+    }
     if modules.is_empty() {
         return Err(format!("package {} has no `.ct` files under `src`", source_path_text(dir)));
     }

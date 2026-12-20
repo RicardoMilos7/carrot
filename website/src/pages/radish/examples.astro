@@ -8,23 +8,22 @@ const base = import.meta.env.BASE_URL;
 
 <RadishLayout
 	title="Examples"
-	description="Interactive Radish desktop UI examples and Carrot source code."
+	description="Radish apps you can run in your browser, with the exact Carrot source."
 	page="examples"
 >
 	<div class="radish-examples" data-pagefind-body>
 		<section class="rdx-hero" aria-labelledby="radish-examples-title">
 			<p class="dui-eyebrow"><span aria-hidden="true"></span> RADISH / EXAMPLES</p>
 			<h1 id="radish-examples-title">Examples<span>.</span></h1>
-			<p class="rdx-heading">See the model.<br />Read the code.</p>
+			<p class="rdx-heading">Run the app.<br />Read the code.</p>
 			<p class="rdx-lede">
-				Real Radish programs, from a typed counter to a calendar picker and a canvas chart. Each card
-				links to the capture source and shows the full runnable Carrot source. When a screenshot comes
-				from a separate capture program, the interactive example is labeled <strong>Companion code</strong>.
+                Run real Carrot WebAssembly, from a typed counter to a calendar and canvas chart. Each demo
+                shows its browser source. WebGPU is preferred; Canvas 2D runs the same app where WebGPU is unavailable.
 			</p>
 			<div class="rdx-chips" aria-label="Collection facts">
 				<span class="rdx-chip">{examples.length} runnable examples</span>
 				<span class="rdx-chip">Real Carrot source</span>
-				<span class="rdx-chip">Counter in day and night</span>
+				<span class="rdx-chip">WebGPU + Canvas 2D</span>
 			</div>
 		</section>
 
@@ -37,12 +36,12 @@ const base = import.meta.env.BASE_URL;
 				<p class="dui-eyebrow"><span aria-hidden="true"></span> KEEP GOING</p>
 				<h2 id="rdx-closing-title">Run them from the repository.</h2>
 				<p>
-					The examples above are drawn from the Radish package and its documentation. Start with the
-					handbook to run an app on your desktop, connect it to a service, or test it without a window.
+					The source files above are built from the Radish package. Use the handbook to mount
+                    a browser app, run on the desktop, or test without a window.
 				</p>
 			</div>
 			<div class="rdx-closing-actions">
-				<a class="rdx-primary" href={base + 'radish/docs/'}>Read the guide <span aria-hidden="true">↗</span></a>
+				<a class="rdx-primary" href={base + 'radish/docs/browser/'}>Build for the browser <span aria-hidden="true">↗</span></a>
 				<a class="rdx-secondary" href={base + 'radish/#dui-screens-title'}>Browse screenshots</a>
 			</div>
 		</section>

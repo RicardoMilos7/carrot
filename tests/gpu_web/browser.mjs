@@ -79,6 +79,17 @@ async function profile(automatic, triangle, quad) {
         const context = snapshot.getContext("2d", {willReadFrequently: true});
         context.drawImage(canvas, 0, 0);
         compare("canvas", context.getImageData(0, 0, 8, 8).data, triangle);
+        assert(app.callExport("paint_widget_quads") === surface, "quad paint changed the surface handle");
+        const expected = Uint8Array.from({length: 8 * 8 * 4}, (_, i) => {
+            const x = Math.floor(i / 4) % 8;
+            const y = Math.floor(i / 32);
+            const channel = i % 4;
+            const primary = x >= 2 && x < 6 && y >= 1 && y < 7 ? 1 : (x < 4 ? 0 : 2);
+            return channel === 3 || channel === primary ? 255 : 0;
+        });
+        context.clearRect(0, 0, 8, 8);
+        context.drawImage(canvas, 0, 0);
+        compare("widget quad batches and damage replacement", context.getImageData(0, 0, 8, 8).data, expected);
         app.callExport("cleanup");
         assert(app.webgpuObject(surface) === undefined, "dropped surface ID still resolved to a WebGPU object");
         assert(stderr === "", "unexpected stderr from WebGPU fixture: " + stderr);
