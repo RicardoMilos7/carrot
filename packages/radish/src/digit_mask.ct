@@ -1,0 +1,238 @@
+//! An opt-in application model for two-group ASCII decimal codes.
+//!
+//! The separator is presentation only. This model does not replace text_input
+//! or implement an IME. Wire it to app-owned committed text/edit commands.
+
+priv struct MaskDraft : Clone {
+    raw: String,
+    anchor: usize,
+    cursor: usize,
+}
+
+/// Two nonempty decimal groups, each at most 64 digits. The separator must
+/// be one printable, non-digit ASCII byte. No placeholders are inserted.
+struct DigitMask {
+    priv left: usize,
+    priv total: usize,
+    priv separator: char,
+    priv draft: MaskDraft,
+    priv saved: String,
+    priv undo_steps: List<MaskDraft>,
+    priv redo_steps: List<MaskDraft>,
+}
+
+DigitMask {
+    fn new(left: usize, right: usize, separator: char): Option<DigitMask> {
+        if left == 0
+            || left > 64
+            || right == 0
+            || right > 64
+            || separator < ' '
+            || separator > '~'
+            || (separator >= '0' && separator <= '9') {
+            return Option.None
+        }
+        Option.Some(DigitMask {
+            left: left,
+            total: left + right,
+            separator: separator,
+            draft: MaskDraft { raw: String.new(), anchor: 0, cursor: 0 },
+            saved: String.new(),
+            undo_steps: List<MaskDraft>.new(),
+            redo_steps: List<MaskDraft>.new(),
+        })
+    }
+
+    fn raw(&self): str {
+        self.draft.raw.as_str()
+    }
+    fn committed(&self): str {
+        self.saved.as_str()
+    }
+    fn complete(&self): bool {
+        self.raw().len() == self.total
+    }
+
+    fn display(&self): String {
+        let raw = self.raw()
+        if raw.len() <= self.left {
+            return raw.to_string()
+        }
+        let mut value = String.with_capacity(raw.len() + 1)
+        value.push_str(raw[0..self.left])
+        value.push(self.separator)
+        value.push_str(raw[self.left..raw.len()])
+        value
+    }
+
+    /// Byte positions just before and after the separator share a raw slot.
+    fn raw_offset(&self, visible: usize): usize {
+        let raw = if self.raw().len() > self.left && visible > self.left { visible - 1 } else { visible }
+        raw.min(self.raw().len())
+    }
+
+    /// Convert a raw caret to a visible offset; choose the right side at
+    /// the separator when trailing is true.
+    fn display_offset(&self, raw: usize, trailing: bool = false): usize {
+        let offset = raw.min(self.raw().len())
+        if self.raw().len() > self.left && (offset > self.left || (offset == self.left && trailing)) {
+            return offset + 1
+        }
+        offset
+    }
+
+    fn select_display(&mut self, anchor: usize, cursor: usize) {
+        self.draft.anchor = self.raw_offset(anchor)
+        self.draft.cursor = self.raw_offset(cursor)
+    }
+
+    /// In directional order so consumers can preserve the original anchor.
+    fn raw_carets(&self): (usize, usize) {
+        (self.draft.anchor, self.draft.cursor)
+    }
+
+    /// Ordered, half-open raw selection.
+    fn raw_selection(&self): (usize, usize) {
+        (self.draft.anchor.min(self.draft.cursor), self.draft.anchor.max(self.draft.cursor))
+    }
+
+    /// Filter non-ASCII digits and cap at available slots, as one undo step.
+    /// A paste with no accepted digits leaves the value and selection alone.
+    fn paste(&mut self, input: str): bool {
+        let (lo, hi) = self.raw_selection()
+        let capacity = self.total - (self.raw().len() - (hi - lo))
+        if capacity == 0 {
+            return false
+        }
+        let mut digits = String.with_capacity(capacity)
+        for digit in input.chars() {
+            if digit >= '0' && digit <= '9' {
+                digits.push(digit)
+                if digits.len() == capacity {
+                    break
+                }
+            }
+        }
+        if digits.is_empty() {
+            return false
+        }
+        self.replace(lo, hi, digits.as_str())
+    }
+
+    /// Erase a selection or the neighbouring raw digit, never the separator.
+    fn erase(&mut self, backwards: bool): bool {
+        let (lo, hi) = self.raw_selection()
+        if lo != hi {
+            return self.replace(lo, hi, "")
+        }
+        if backwards && lo > 0 {
+            return self.replace(lo - 1, lo, "")
+        }
+        let length = self.draft.raw.len()
+        if !backwards && hi < length {
+            return self.replace(hi, hi + 1, "")
+        }
+        false
+    }
+
+    priv fn replace(&mut self, lo: usize, hi: usize, digits: str): bool {
+        let old = self.raw()
+        let mut next = String.with_capacity(old.len() - (hi - lo) + digits.len())
+        next.push_str(old[0..lo])
+        next.push_str(digits)
+        next.push_str(old[hi..old.len()])
+        if lo == hi && digits.is_empty() {
+            return false
+        }
+        if self.undo_steps.len() == 32 {
+            let _ = self.undo_steps.remove(0)
+        }
+        self.undo_steps.push(self.draft.clone())
+        self.redo_steps.clear()
+        let cursor = lo + digits.len()
+        self.draft = MaskDraft { raw: next, anchor: cursor, cursor: cursor }
+        true
+    }
+
+    fn undo(&mut self): bool {
+        let prior = self.undo_steps.pop() orelse return false
+        self.redo_steps.push(self.draft.clone())
+        self.draft = prior
+        true
+    }
+
+    fn redo(&mut self): bool {
+        let next = self.redo_steps.pop() orelse return false
+        self.undo_steps.push(self.draft.clone())
+        self.draft = next
+        true
+    }
+
+    /// Commit only a full code; ordinary edits are not yet authoritative.
+    fn commit(&mut self): bool {
+        if !self.complete() {
+            return false
+        }
+        self.saved = self.draft.raw.clone()
+        true
+    }
+
+    /// Restore the committed raw value, reset history, and place caret at end.
+    fn cancel(&mut self) {
+        let end = self.saved.len()
+        self.draft = MaskDraft { raw: self.saved.clone(), anchor: end, cursor: end }
+        self.undo_steps.clear()
+        self.redo_steps.clear()
+    }
+}
+
+test "separator is not editable and both affinities round-trip" {
+    let mut mask = DigitMask.new(3, 3, '-').unwrap()
+    assert(mask.paste("12 3-456 x7"))?
+    assert_eq(mask.display().as_str(), "123-456")?
+    assert(mask.commit())?
+    for index in (0 as usize)..7 {
+        assert_eq(mask.raw_offset(mask.display_offset(index)), index)?
+        assert_eq(mask.raw_offset(mask.display_offset(index, true)), index)?
+    }
+    assert_eq(mask.display_offset(3), 3)?
+    assert_eq(mask.display_offset(3, true), 4)?
+    mask.select_display(4, 3)
+    assert_eq(mask.raw_carets(), (3, 3))?
+    assert(mask.erase(true))?
+    assert_eq(mask.raw(), "12456")?
+    assert(mask.undo())?
+    mask.select_display(5, 2)
+    assert_eq(mask.raw_carets(), (4, 2))?
+    assert(mask.paste("8-9"))?
+    assert_eq(mask.display().as_str(), "128-956")?
+    assert(mask.undo())?
+    assert_eq(mask.raw_carets(), (4, 2))?
+    assert(mask.redo())?
+    assert_eq(mask.raw_carets(), (4, 4))?
+    mask.cancel()
+    assert_eq(mask.raw(), "123456")?
+    assert_eq(mask.raw_selection(), (6, 6))?
+    assert(!mask.undo() && !mask.redo())?
+}
+
+test "partial drafts, invalid pastes and group widths stay bounded" {
+    assert(DigitMask.new(0, 3, '-').is_none())?
+    assert(DigitMask.new(1, usize.MAX, '-').is_none())?
+    assert(DigitMask.new(1, 2, '0').is_none())?
+    assert(DigitMask.new(1, 2, 'é').is_none())?
+    let mut mask = DigitMask.new(1, 2, ' ').unwrap()
+    assert(mask.paste("1"))?
+    assert(!mask.commit())?
+    assert(!mask.paste("٣🙂x"))?
+    assert_eq(mask.raw_carets(), (1, 1))?
+    assert(mask.paste("23"))?
+    assert(!mask.paste("9"))?
+    assert_eq(mask.display().as_str(), "1 23")?
+    mask.select_display(1, 2)
+    assert(mask.erase(false))?
+    assert_eq(mask.display().as_str(), "1 3")?
+    mask.cancel()
+    assert_eq(mask.raw(), "")?
+    assert_eq(mask.display_offset(usize.MAX), 0)?
+}

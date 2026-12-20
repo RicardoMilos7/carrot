@@ -14,7 +14,8 @@ priv use json
 priv use tempfile.TempDir
 priv use toml
 
-priv use verified.verify_stage
+priv use project_config.portable_path
+priv use verified.{helper_name, verify_stage}
 
 priv const MANIFEST_LIMIT: usize = 1048576
 priv const REPORT_LIMIT: usize = 512 * 1024
@@ -578,7 +579,7 @@ priv fn plan_project_with(
         Option.None if app.is_some() => empty_table,
         _ => return Result.Err(format("Missing Radish staging options for {target}")),
     }
-    strict_fields(selected, ["providers", "libraries"][0..2], target)?
+    strict_fields(selected, ["providers", "libraries", "helpers"][0..3], target)?
 
     let name = match app {
         Option.Some(value) => value.name.clone(),
@@ -649,6 +650,23 @@ priv fn plan_project_with(
         let libraries = as_table(value, "libraries")?
         for entry in libraries.iter() {
             add_runtime(&mut plan, &entry, false)?
+        }
+    }
+
+    if let Option.Some(value) = find_field(selected, "helpers") {
+        let helpers = as_table(value, "helpers")?
+        require_stage(helpers.len() <= 32, "At most 32 helpers may be bundled per target")?
+        for entry in helpers.iter() {
+            let name = entry.key.as_str()
+            require_stage(helper_name(name), "Expected an ASCII helper slug with no extension")?
+            let suffix = if windows_target(target) { ".exe" } else { "" }
+            let destination = format("{}/helpers/{name}{suffix}", plan.layout.resources)
+            let path = as_text(&*entry.item.value, "helper")?
+            require_stage(
+                portable_path(path.as_str()),
+                "A helper must be an explicit, project-relative local path",
+            )?
+            add_source(&mut plan, destination, path, InputKind.Program)?
         }
     }
 

@@ -100,6 +100,7 @@ use frame_gif.FrameGifError
 use frame_recording.{FrameRecordError, FrameRecorder, RecordedFrame, RecordedFrames}
 use gradient_editor.{ColorStop, GradientEditor, GradientError, GradientEvent}
 use graph_editor.{GraphDirection, GraphDocument, GraphEdge, GraphError, GraphNode, GraphPort}
+use helper_process.{HelperError, run_bundle_helper}
 use history.{History, HistoryGroup}
 use host_lifecycle.{HostLifecycleEvent, HostLifecycleState, HostLifecycleSubscription}
 use inspect_dev.Inspector
@@ -108,6 +109,7 @@ use inspect_overlay.{InspectedNode, inspect_at}
 use inspect_stats.{FrameSample, FrameStats}
 use inspect_theme.{ThemeFile, ThemeFileError, parse_theme}
 use keep_awake.{KeepAwakeError, KeepAwakeLease, KeepAwakeProvider, KeepAwakePurpose, KeepAwakeScope}
+use keep_awake_windows.WindowsKeepAwake
 use key_projection.{KeyProjection, ProjectionOrder, ProjectionRequest}
 use keymap.{KeyChord, KeyRecorder, KeyStroke, Keymap, KeymapError, KeymapEvent}
 use layered_graph.{LayeredEdge, LayeredLayoutError, LayeredNode, LayeredPosition, layout_layers}

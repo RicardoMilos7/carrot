@@ -471,3 +471,23 @@ test "Shift-click extends read-only right-to-left grapheme selection for copy" {
     let _ = scene.dispatch(Input.KeyDown(Key.Letter('c'), cmd))
     assert_eq(scene.clipboard.as_str(), source)?
 }
+
+test "Shift-click copies text across an actual soft wrap" {
+    let source = "0123456789abcdefghij"
+    let mut scene = Tree<i32>.new(66.0, 86.0)
+    scene.rebuild(text_area<i32>(source))
+    let body = scene.nodes[0].editor_area()
+    let x = body.x + 10.0
+    let top = body.y + 4.0
+    let second = body.y + 24.0
+    let _ = scene.dispatch(Input.Down(x, top))
+    let _ = scene.dispatch(Input.Up(x, top))
+    let _ = scene.dispatch(Input.ShiftDown(x, second))
+    let _ = scene.dispatch(Input.Up(x, second))
+    let (begin, end) = scene.nodes[0].editor().unwrap().selection()
+    assert(begin < 5 && end >= 5)?
+    let mut ctrl = Modifiers.none()
+    ctrl.ctrl = true
+    let _ = scene.dispatch(Input.KeyDown(Key.Letter('c'), ctrl))
+    assert_eq(scene.clipboard.as_str(), source[begin..end])?
+}

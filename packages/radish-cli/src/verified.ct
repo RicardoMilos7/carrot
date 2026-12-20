@@ -88,6 +88,34 @@ priv struct Layout {
     plist: Option<String>,
 }
 
+fn helper_name(name: str): bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name.chars().next().unwrap().is_ascii_alphabetic()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && portable_piece(name)
+}
+
+/// A helper is executable only inside the fixed, verified helper directory.
+fn staged_helper(stage: &VerifiedStage, relative: str): bool {
+    helper_path(stage.resources.as_str(), stage.target.as_str(), relative)
+}
+
+priv fn helper_path(resources: str, target: str, relative: str): bool {
+    let dir = format("{resources}/helpers/")
+    if !relative.starts_with(dir.as_str()) {
+        return false
+    }
+    let file = relative[dir.len()..relative.len()]
+    if target.starts_with("windows-") {
+        if !file.ends_with(".exe") {
+            return false
+        }
+        return helper_name(file[0..file.len() - 4])
+    }
+    helper_name(file)
+}
+
 priv fn normal_digest(digest: str): Result<String, String> {
     if digest.len() != 64 || !digest.chars().all(|c| c.is_ascii_hexdigit()) {
         return Result.Err("expected a 64-digit SHA-256 digest".to_string())
@@ -317,7 +345,8 @@ priv fn index_stage(
     reserve_path(&mut aliases, &mut directories, "bundle.json")?
     for (path, digest) in app.files.files.iter() {
         reserve_path(&mut aliases, &mut directories, path.as_str())?
-        if !required.contains_key(path) && !path.starts_with(assets.as_str()) && !path.starts_with(notices.as_str()) {
+        if !required.contains_key(path) && !path.starts_with(assets.as_str()) && !path.starts_with(notices.as_str())
+            && !helper_path(stage_layout.resources.as_str(), app.target.as_str(), path.as_str()) {
             return Result.Err(format("unexpected manifest file: {path}"))
         }
         let _ = normal_digest(digest.as_str())?

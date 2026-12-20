@@ -37,6 +37,12 @@ title = "Field & Notes <preview>"
 [tool.radish.assets]
 "hello.txt" = "assets/hello.txt"
 
+[tool.radish.targets.macos-x86_64.helpers]
+image-metadata = "built-x86_64"
+
+[tool.radish.targets.macos-aarch64.helpers]
+image-metadata = "built-aarch64"
+
 [tool.radish.targets.macos-x86_64.providers.wgpu]
 file = "x64-gpu"
 version = "29.0.1.1"
@@ -58,6 +64,8 @@ for arch in x86_64 aarch64; do
     stage="$work/stage-$arch"
     "$radish" stage "$src/carrot.toml" "$stage" --target "$target" --executable "$src/built-$arch" >"$work/staged"
     "$radish" verify "$stage" | grep -F "Verified $target" >/dev/null
+    cmp "$stage/Field.app/Contents/Resources/helpers/image-metadata" "$src/built-$arch"
+    test -x "$stage/Field.app/Contents/Resources/helpers/image-metadata"
     contents="$stage/Field.app/Contents"
     cmp "$contents/MacOS/Field" "$src/built-$arch"
     case "$arch" in

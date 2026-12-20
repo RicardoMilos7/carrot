@@ -1,82 +1,9 @@
-//! An editable six-digit inventory code; the formatting literal is never stored in the draft.
-use radish.{Editor}
-
-struct InventoryMask {
-    raw: Editor,
-    committed: String,
-}
-
-InventoryMask {
-    fn new(): InventoryMask {
-        InventoryMask { raw: Editor.new(""), committed: String.new() }
-    }
-
-    fn display(&self): String {
-        let value = self.raw.text.as_str()
-        if value.len() <= 3 {
-            return value.to_string()
-        }
-        "{value[0..3]}-{value[3..value.len()]}"
-    }
-
-    // Display carets just before and after the separator map to the same raw slot.
-    fn raw_offset(&self, display_position: usize): usize {
-        let after_separator = self.raw.text.len() > 3 && display_position > 3
-        (if after_separator { display_position - 1 } else { display_position }).min(self.raw.text.len())
-    }
-
-    fn select_display(&mut self, anchor: usize, cursor: usize) {
-        let start = self.raw_offset(anchor)
-        let end = self.raw_offset(cursor)
-        self.raw.select(start, end)
-    }
-
-    fn paste(&mut self, text: str): bool {
-        let (lo, hi) = self.raw.selection()
-        let capacity = 6 - (self.raw.text.len() - (hi - lo))
-        let mut valid = String.new()
-        for digit in text.chars() {
-            if valid.len() == capacity {
-                break
-            }
-            if digit >= '0' && digit <= '9' {
-                valid.push(digit)
-            }
-        }
-        !valid.is_empty() && self.raw.insert(valid.as_str())
-    }
-
-    fn commit(&mut self) {
-        self.committed = self.raw.text.clone()
-    }
-
-    fn cancel(&mut self) {
-        self.raw = Editor.new(self.committed.as_str())
-    }
-}
-
-test "separator mapped editing preserves raw slots through paste deletion undo and cancel" {
-    let mut field = InventoryMask.new()
-    assert(field.paste("12 3-456 x7"))?
-    assert_eq(field.display().as_str(), "123-456")?
-    field.commit()
-    field.select_display(4, 3)
-    assert_eq(field.raw.selection(), (3, 3))?
-    assert(field.raw.erase(true))?
-    assert_eq(field.raw.text.as_str(), "12456")?
-    assert(field.raw.undo())?
-    field.select_display(5, 2)
-    assert_eq(field.raw.selection(), (2, 4))?
-    assert(field.paste("8-9"))?
-    assert_eq(field.display().as_str(), "128-956")?
-    assert_eq(field.raw.selection(), (4, 4))?
-    field.cancel()
-    assert_eq(field.raw.text.as_str(), "123456")?
-    assert_eq(field.raw.selection(), (6, 6))?
-}
+//! Two groups of three inventory digits. The separator never enters the draft.
+use radish.DigitMask
 
 fn main() {
-    let mut code = InventoryMask.new()
+    let mut code = DigitMask.new(3, 3, '-').unwrap()
     let _ = code.paste("123 456")
+    let _ = code.commit()
     println(code.display().as_str())
 }

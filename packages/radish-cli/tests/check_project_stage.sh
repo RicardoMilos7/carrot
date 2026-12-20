@@ -41,6 +41,12 @@ title = "Field Notes"
 [tool.radish.assets]
 "hello.txt" = "assets/hello.txt"
 
+[tool.radish.targets.linux-x86_64.helpers]
+image-metadata = "built-x86_64"
+
+[tool.radish.targets.linux-aarch64.helpers]
+image-metadata = "built-aarch64"
+
 [tool.radish.targets.linux-x86_64.providers.wgpu]
 file = "x64-gpu"
 version = "29.0.1.1"
@@ -65,6 +71,8 @@ for arch in x86_64 aarch64; do
     stage="$work/stage-$arch"
     "$radish" stage "$src/carrot.toml" "$stage" --target "$target" --executable "$src/built-$arch" >"$work/staged"
     "$radish" verify "$stage" | grep -F "Verified $target" >/dev/null
+    cmp "$stage/resources/helpers/image-metadata" "$src/built-$arch"
+    test -x "$stage/resources/helpers/image-metadata"
     test -x "$stage/run"
     test -x "$stage/bin/Field"
     cmp "$stage/resources/assets/hello.txt" "$src/assets/hello.txt"
@@ -120,6 +128,16 @@ if "$radish" stage "$src/carrot.toml" "$work/invalid" --target linux-aarch64 --e
 fi
 test ! -e "$work/invalid"
 test -z "$(ls -A "$work/rejected")"
+for replacement in built-x86_64 absent-helper; do
+    sed "s/image-metadata = \"built-aarch64\"/image-metadata = \"$replacement\"/" \
+        "$src/carrot.toml" >"$src/bad-helper.toml"
+    if "$radish" stage "$src/bad-helper.toml" "$work/bad-helper" --target linux-aarch64 \
+        --executable "$src/built-aarch64" >/dev/null 2>&1; then
+        echo 'stage unexpectedly accepted a missing or wrong-target helper' >&2
+        exit 1
+    fi
+    test ! -e "$work/bad-helper"
+done
 printf 'Radish installed project stage and dist smoke passed for both Linux targets.\n'
 if [ "$deb_test" = "--deb" ]; then
     if "$radish" dist "$src/carrot.toml" "$work/rejected" --target linux-x86_64 \

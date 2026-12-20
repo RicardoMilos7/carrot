@@ -1,0 +1,128 @@
+//! Opt-in Windows power lease provider.
+
+priv use keep_awake.{KeepAwakeError, KeepAwakeLease, KeepAwakeProvider, KeepAwakePurpose}
+
+priv use std.target.{Os, os}
+
+// REASON_CONTEXT's detailed union alternative controls its size/alignment.
+// The first field of either alternative is a pointer. Its string stays live
+// until PowerCreateRequest has copied the caller's reason.
+priv struct WinReason : C {
+    version: u32,
+    flags: u32,
+    reason: CPtr<u16>,
+    unused_id: u32,
+    unused_count: u32,
+    unused_strings: usize,
+}
+
+c {
+    priv fn PowerCreateRequest(context: CPtr<WinReason>): usize
+    priv fn PowerSetRequest(handle: usize, request: u32): i32
+    priv fn PowerClearRequest(handle: usize, request: u32): i32
+    priv fn CloseHandle(handle: usize): i32
+}
+
+priv const DISPLAY_REQUIRED: u32 = 0
+priv const SYSTEM_REQUIRED: u32 = 1
+priv const EXECUTION_REQUIRED: u32 = 3
+
+priv fn win_requests(purpose: KeepAwakePurpose): (u32, Option<u32>) {
+    match purpose {
+        KeepAwakePurpose.Display => (SYSTEM_REQUIRED, Option.Some(DISPLAY_REQUIRED)),
+        KeepAwakePurpose.Application => (EXECUTION_REQUIRED, Option.None),
+    }
+}
+
+priv fn encode_power_reason(reason: str): Result<List<u16>, KeepAwakeError> {
+    if reason.is_empty() || reason.len() > 1024 || reason.chars().any(|ch| ch < ' ') {
+        return Result.Err(KeepAwakeError.Refused)
+    }
+    let mut wide = List<u16>.new()
+    for ch in reason.chars() {
+        let cp = ch as u32
+        if cp <= 0xffff {
+            wide.push(cp as u16)
+        } else {
+            let code = cp - 0x10000
+            wide.push((0xd800 + (code >> 10)) as u16)
+            wide.push((0xdc00 + (code & 0x3ff)) as u16)
+        }
+    }
+    wide.push(0)
+    Result.Ok(wide)
+}
+
+/// Explicit desktop power inhibitor. Acquiring on other operating systems
+/// returns Unsupported. No system setting is changed, and each lease owns a
+/// distinct Windows request handle; OS sleep and policy still take precedence.
+struct WindowsKeepAwake {
+    priv reason: List<u16>,
+}
+
+WindowsKeepAwake {
+    /// Supply a short, localized reason shown with Windows power requests.
+    /// This constructor does not make a request or need OS access.
+    fn new(reason: str): Result<WindowsKeepAwake, KeepAwakeError> {
+        Result.Ok(WindowsKeepAwake { reason: encode_power_reason(reason)? })
+    }
+}
+
+WindowsKeepAwake : KeepAwakeProvider {
+    fn acquire(&mut self, purpose: KeepAwakePurpose): Result<KeepAwakeLease, KeepAwakeError> {
+        if os != Os.Windows {
+            return Result.Err(KeepAwakeError.Unsupported)
+        }
+        let context = WinReason {
+            version: 0,
+            flags: 1,
+            reason: unsafe { (&self.reason[0]) as CPtr<u16> },
+            unused_id: 0,
+            unused_count: 0,
+            unused_strings: 0,
+        }
+        let handle = unsafe { PowerCreateRequest(&context as CPtr<WinReason>) }
+        if handle == 0 || handle == usize.MAX {
+            return Result.Err(KeepAwakeError.Refused)
+        }
+        let (first, second) = win_requests(purpose)
+        if unsafe { PowerSetRequest(handle, first) } == 0 {
+            let _ = unsafe { CloseHandle(handle) }
+            return Result.Err(KeepAwakeError.Refused)
+        }
+        if let Option.Some(request) = second {
+            if unsafe { PowerSetRequest(handle, request) } == 0 {
+                let _ = unsafe { PowerClearRequest(handle, first) }
+                let _ = unsafe { CloseHandle(handle) }
+                return Result.Err(KeepAwakeError.Refused)
+            }
+        }
+        Result.Ok(KeepAwakeLease.new(|| {
+                if os == Os.Windows {
+                    if let Option.Some(request) = second {
+                        let _ = unsafe { PowerClearRequest(handle, request) }
+                    }
+                    let _ = unsafe { PowerClearRequest(handle, first) }
+                    let _ = unsafe { CloseHandle(handle) }
+                }
+            }))
+    }
+}
+
+test "Win32 keep-awake plans and reasons use explicit, independent requests" {
+    assert_eq(win_requests(KeepAwakePurpose.Display), (SYSTEM_REQUIRED, Option.Some(DISPLAY_REQUIRED)))?
+    assert_eq(win_requests(KeepAwakePurpose.Application), (EXECUTION_REQUIRED, Option.None))?
+    assert_eq(WinReason.size(), if usize.size() == 8 { 32 } else { 24 })?
+    let wide = encode_power_reason("A🥕")?
+    let expected: [u16; 4] = [65, 0xd83e, 0xdd55, 0]
+    assert_eq(wide.len(), 4)?
+    for i in 0..wide.len() {
+        assert_eq(wide[i], expected[i])?
+    }
+    assert(WindowsKeepAwake.new("").is_err())?
+    assert(WindowsKeepAwake.new("A\0B").is_err())?
+    if os != Os.Windows {
+        let mut provider = WindowsKeepAwake.new("Presentation")?
+        assert_eq(provider.acquire(KeepAwakePurpose.Display).err(), Option.Some(KeepAwakeError.Unsupported))?
+    }
+}

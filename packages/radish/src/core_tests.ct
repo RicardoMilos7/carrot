@@ -475,7 +475,7 @@ test "grid spans reserve gaps and keep source-order focus and hit bounds" {
     assert_eq(scene.nodes[3].bounds.x, 74.0)?
     assert_eq(scene.nodes[4].bounds.y, 48.0)?
     assert_eq(scene.hit_test(100.0, 55.0), Option.Some(4))?
-    for i in 1..5 {
+    for i in 1 as usize..5 {
         assert(scene.next_focus(false))?
         assert_eq(scene.focus_id, scene.nodes[i].id)?
     }

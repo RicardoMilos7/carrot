@@ -1,0 +1,23 @@
+//! Browser targets never load subprocess or give a page process authority.
+
+error enum HelperError : Copy, Clone, Eq, Debug {
+    Unsupported "Bundle helpers require a supported desktop host",
+    InvalidName "Expected a portable ASCII helper name without an extension",
+    InvalidArguments "Helper arguments exceed the limit or contain a NUL",
+    InvalidLocation "Expected an absolute trusted bundle resources directory",
+    Missing "The named bundled helper was not found or was not a regular file",
+    TooMuchOutput "The helper returned more than the permitted output",
+    TimedOut "The helper exceeded its execution deadline",
+    Failed "The helper could not be run or returned an error status",
+}
+
+/// Browser targets do not run desktop bundle helpers.
+fn run_bundle_helper(
+    resources: str,
+    name: str,
+    argv: [String],
+    timeout_ms: u64 = 5000,
+    max_output: usize = 65536,
+): Result<List<u8>, HelperError> {
+    Result.Err(HelperError.Unsupported)
+}

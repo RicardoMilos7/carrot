@@ -1,0 +1,20 @@
+//! Browser builds expose the same API without loading native power bindings.
+
+priv use keep_awake.{KeepAwakeError, KeepAwakeLease, KeepAwakeProvider, KeepAwakePurpose}
+
+struct WindowsKeepAwake {}
+
+WindowsKeepAwake {
+    fn new(reason: str): Result<WindowsKeepAwake, KeepAwakeError> {
+        if reason.is_empty() || reason.len() > 1024 || reason.chars().any(|ch| ch < ' ') {
+            return Result.Err(KeepAwakeError.Refused)
+        }
+        Result.Ok(WindowsKeepAwake {})
+    }
+}
+
+WindowsKeepAwake : KeepAwakeProvider {
+    fn acquire(&mut self, _purpose: KeepAwakePurpose): Result<KeepAwakeLease, KeepAwakeError> {
+        Result.Err(KeepAwakeError.Unsupported)
+    }
+}

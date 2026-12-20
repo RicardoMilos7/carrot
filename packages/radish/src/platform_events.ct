@@ -1025,6 +1025,22 @@ test "native window input routes preserve separate pointer scale and IME identit
     } else {
         assert(false)?
     }
+    let mut modifiers = window.Modifiers.none()
+    modifiers.shift = true
+    let shift = WindowEvent.MouseInput {
+        button: MouseButton.Left,
+        state: KeyState.Pressed,
+        modifiers: modifiers,
+    }
+    if let Option.Some((id, DesktopSignal.Action(DesktopAction.Input(Input.ShiftDown(x, y))))) = routed_event(
+        &mut routes,
+        first,
+        shift,
+    ) {
+        assert_eq((id, x, y), (first, 5.25, 7.5))?
+    } else {
+        assert(false)?
+    }
     let preedit = WindowEvent.Ime(ImeEvent.Preedit {
         text: "café".to_string(),
         cursor_start: Option.None,

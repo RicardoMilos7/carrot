@@ -38,6 +38,12 @@ identifier = "org.example.field"
 [tool.radish.assets]
 "hello.txt" = "assets/hello.txt"
 
+[tool.radish.targets.windows-x86_64.helpers]
+image-metadata = "built-x86_64"
+
+[tool.radish.targets.windows-aarch64.helpers]
+image-metadata = "built-aarch64"
+
 [tool.radish.targets.windows-x86_64.providers.wgpu]
 file = "x64-gpu"
 version = "29.0.1.1"
@@ -66,6 +72,8 @@ for arch in x86_64 aarch64; do
     stage="$work/stage-$arch"
     "$radish" stage "$src/carrot.toml" "$stage" --target "$target" --executable "$src/built-$arch" >"$work/staged"
     "$radish" verify "$stage" | grep -F "Verified $target" >/dev/null
+    cmp "$stage/resources/helpers/image-metadata.exe" "$src/built-$arch"
+    test -x "$stage/resources/helpers/image-metadata.exe"
     cmp "$stage/Field.exe" "$src/built-$arch"
     case "$arch" in
         x86_64) cmp "$stage/wgpu_native.dll" "$src/x64-gpu"; cmp "$stage/libharfbuzz-0.dll" "$src/x64-text" ;;

@@ -162,3 +162,28 @@ sh packages/radish-cli/tests/check_project_stage.sh "$root/bin/radish" --deb
 sh packages/radish-cli/tests/check_windows_target.sh "$root/bin/radish"
 sh packages/radish-cli/tests/check_macos_target.sh "$root/bin/radish"
 ```
+
+## Bundle an explicit native helper
+
+Under the selected target in `carrot.toml`, map a portable helper name
+(without a file extension) to a prebuilt project-relative executable:
+
+```toml
+[tool.radish.targets.linux-x86_64.helpers]
+image-metadata = "helpers/linux-x86_64/image-metadata"
+```
+
+The same `helpers` table works for the six supported Linux, macOS and
+Windows targets. `radish stage`, `radish dist` and desktop `radish bundle`
+validate each selected helper's native executable header against the target,
+include it in the verified file inventory, and preserve its executable
+mode in archives. Helpers go under the bundle's resources directory:
+`helpers/<name>` on Linux/macOS, or `helpers/<name>.exe` on Windows.
+
+Helpers are neither downloaded nor launched as part of packaging. An app
+that trusts its installed bundle can call `radish.run_bundle_helper` with
+that bundle's absolute resources directory, a configured name and explicit
+arguments. The call has bounded runtime and output and must run off the UI
+thread. It does not interpret shell syntax, consult PATH, or inherit the
+host's environment. Authorship, platform code signatures and app-specific
+sandboxing remain the distributor's responsibility.
