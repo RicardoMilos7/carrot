@@ -1,5 +1,6 @@
 priv use commands.{Buffer, MapMode}
-priv use ffi_web.{WEBGPU, web_handle, web_id}
+priv use ffi_web.{WEBGPU, web_handle, web_id, web_quote, web_status_data}
+priv use shaders.{QUAD_SHADER, REPLACE_SHADER}
 priv use webgpu.BufferMap
 use ffi
 use gpu.{Device, GpuError, Handle, Queue, checked, handle, invalid, wait}
@@ -1221,6 +1222,11 @@ Device {
         if batch.runs.len() > 1 || (!batch.runs.is_empty() && batch.runs[0].slot != 0) {
             return Result.Err(invalid(operation, "multiple atlas slots require Device.draw_batches"))
         }
+        if WEBGPU {
+            let atlas_ids = [unsafe { web_id(atlas.handle.ptr) }]
+            let none: [Region; 0] = []
+            return self.paint_browser(target, batch, atlas_ids[0..1], background, clear, none[0..0], operation)
+        }
         let status = unsafe {
             let ptr: CPtr<CVoid> = if batch.len() == 0 { CPtr.null() } else { &batch.items[0] as CPtr<CVoid> }
             if batch.blend == 0 {
@@ -1367,6 +1373,13 @@ Device {
         if textures.is_empty() {
             return Result.Err(invalid(operation, "expected at least one atlas"))
         }
+        if WEBGPU {
+            let mut atlas_ids = List<u32>.with_capacity(textures.len())
+            for i in 0..textures.len() {
+                atlas_ids.push(unsafe { web_id(textures[i].handle.ptr) })
+            }
+            return self.paint_browser(target, batch, atlas_ids.as_slice(), background, clear, regions, operation)
+        }
         if !partial && batch.runs.is_empty() {
             return self.paint(target, batch, &textures[0], background, clear, operation)
         }
@@ -1398,6 +1411,84 @@ Device {
         }
         self.atlas_table.clear()
         checked(status, operation)
+    }
+
+    #[track_caller]
+    priv fn paint_browser(
+        &self,
+        target: &Texture,
+        batch: &QuadBatch,
+        atlases: [u32],
+        background: u32,
+        clear: bool,
+        regions: [Region],
+        operation: str,
+    ): Result<(), GpuError> {
+        // Leave headroom for the run table and shader text within the browser bridge's 1 MiB cap.
+        let chunk: usize = 4096
+        let mut start: usize = 0
+        let mut run: usize = 0
+        let mut first = true
+        for item in batch.runs.iter() {
+            if item.slot >= atlases.len() {
+                return Result.Err(invalid(operation, "quad uses an unavailable atlas slot"))
+            }
+        }
+        while first || start < batch.items.len() {
+            let end = start + (batch.items.len() - start).min(chunk)
+            while run + 1 < batch.runs.len() && batch.runs[run + 1].start <= start {
+                run += 1
+            }
+            let mut request = format(
+                "{{\"op\":\"quad_paint\",\"device\":{},\"target\":{},\"clear\":{},\"background\":{},\"filter\":{},\"blend\":{},\"quadShader\":{},\"replaceShader\":{},\"areas\":[",
+                unsafe { web_id(self.handle.ptr) },
+                unsafe { web_id(target.handle.ptr) },
+                first && clear,
+                background,
+                batch.filter,
+                batch.blend,
+                web_quote(QUAD_SHADER),
+                web_quote(REPLACE_SHADER),
+            )
+            if first {
+                for i in 0..regions.len() {
+                    if i != 0 {
+                        request.push_str(",")
+                    }
+                    let area = regions[i]
+                    request.push_str(format("[{},{},{},{}]", area.x, area.y, area.width, area.height).as_str())
+                }
+            }
+            request.push_str("],\"runs\":[")
+            let mut at = start
+            let mut separate = false
+            while at < end {
+                let slot: usize = if batch.runs.is_empty() { 0 } else { batch.runs[run].slot }
+                let stop = if run + 1 < batch.runs.len() { end.min(batch.runs[run + 1].start) } else { end }
+                if separate {
+                    request.push_str(",")
+                }
+                request.push_str(format("[{},{},{}]", at - start, stop - at, atlases[slot]).as_str())
+                separate = true
+                at = stop
+                if run + 1 < batch.runs.len() && at == batch.runs[run + 1].start {
+                    run += 1
+                }
+            }
+            request.push_str("]}}")
+            let empty: [u8; 0] = []
+            let status = if end == start {
+                web_status_data(request.as_str(), empty[0..0])
+            } else {
+                unsafe {
+                    web_status_data(request.as_str(), __slice_raw(&batch.items[start] as CPtr<u8>, (end - start) * 64))
+                }
+            }
+            checked(status, operation)?
+            first = false
+            start = end
+        }
+        Result.Ok(())
     }
 
     /// Clear then draw the entire batch in one GPU draw. Supply a 1x1 white image for a solid-only batch.

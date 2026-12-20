@@ -732,7 +732,131 @@ export function createWebGpuHost(options = {}) {
         return u32(1);
     }
 
+    // Radish's ordered quad batches use the same WGSL and instance format as the native provider.
+    // Upload at most one bounded packet at a time; presentation remains entirely on the GPU.
+    function quadPaint(req, bytes) {
+        const device = gpuDevice(req.device);
+        const gpu = device.value;
+        const target = onDevice(req.target, {device}, "texture");
+        const tex = target.value;
+        if (target.straight || tex.format !== "rgba8unorm" || tex.sampleCount !== 1 || !(tex.usage & 16)) {
+            throw new TypeError("Quad paint expects a single-sample premultiplied RGBA render target");
+        }
+        if (bytes.length > 4096 * 64 || bytes.length % 64 || !Array.isArray(req.runs)
+            || req.runs.length > bytes.length / 64 || !Array.isArray(req.areas) || req.areas.length > 8) {
+            throw new RangeError("Invalid browser quad packet");
+        }
+        const filter = choice(req.filter, ["nearest", "linear"], "quad filter");
+        const blend = uint(req.blend, "quad blend", 1);
+        const background = uint(req.background, "quad background");
+        let done = 0;
+        const runs = req.runs.map(([start, count, atlasId]) => {
+            if (start !== done || !uint(count, "quad count", bytes.length / 64 - done)) {
+                throw new RangeError("Quad runs must consecutively cover their vertices");
+            }
+            done += count;
+            const atlas = onDevice(atlasId, {device}, "texture");
+            if (atlas === target || atlas.value.sampleCount !== 1 || !(atlas.value.usage & 4)
+                || !["rgba8unorm", "bgra8unorm"].includes(atlas.value.format)) {
+                throw new TypeError("Quad atlas must be a distinct sampleable RGBA or BGRA texture");
+            }
+            return {start, count, atlas};
+        });
+        if (done * 64 !== bytes.length) throw new RangeError("Incomplete quad run table");
+        const areas = req.areas.map(([x, y, w, h]) => {
+            uint(x, "damage x", tex.width);
+            uint(y, "damage y", tex.height);
+            if (!uint(w, "damage width", tex.width - x) || !uint(h, "damage height", tex.height - y)) {
+                throw new RangeError("Empty paint damage");
+            }
+            return [x, y, w, h];
+        });
+
+        const paint = device.quadPaint ??= {
+            uniform: gpu.createBuffer({size: 16, usage: 64 | 8}),
+            vertices: undefined, capacity: 0, samplers: new Map(), pipelines: new Map(),
+        };
+        // Pack viewport floats and the RGBA word without viewing them through one numerical type.
+        const uniforms = new ArrayBuffer(16);
+        const data = new DataView(uniforms);
+        data.setFloat32(0, tex.width, true);
+        data.setFloat32(4, tex.height, true);
+        data.setUint32(8, background, true);
+        gpu.queue.writeBuffer(paint.uniform, 0, uniforms);
+        if (bytes.length > paint.capacity) {
+            const capacity = Math.max(4096, 2 ** Math.ceil(Math.log2(bytes.length)));
+            const fresh = gpu.createBuffer({size: capacity, usage: 32 | 8});
+            paint.vertices?.destroy();
+            paint.vertices = fresh;
+            paint.capacity = capacity;
+        }
+        if (bytes.length) gpu.queue.writeBuffer(paint.vertices, 0, bytes);
+        const alpha = (background & 255) / 255;
+        const rgba = {r: ((background >>> 24) / 255) * alpha, g: (((background >>> 16) & 255) / 255) * alpha,
+            b: (((background >>> 8) & 255) / 255) * alpha, a: alpha};
+        const encoder = gpu.createCommandEncoder();
+        const pass = encoder.beginRenderPass({colorAttachments: [{
+            view: tex.createView(), loadOp: req.clear ? "clear" : "load", storeOp: "store", clearValue: rgba,
+        }]});
+
+        if (areas.length) {
+            if (!paint.replace) {
+                const module = gpu.createShaderModule({code: String(req.replaceShader)});
+                paint.replace = gpu.createRenderPipeline({layout: "auto", vertex: {module, entryPoint: "vs"},
+                    fragment: {module, entryPoint: "fs", targets: [{format: "rgba8unorm"}]}});
+                paint.replaceGroup = gpu.createBindGroup({layout: paint.replace.getBindGroupLayout(0),
+                    entries: [{binding: 0, resource: {buffer: paint.uniform}}]});
+            }
+            pass.setPipeline(paint.replace);
+            pass.setBindGroup(0, paint.replaceGroup);
+            for (const area of areas) {
+                pass.setScissorRect(...area);
+                pass.draw(3);
+            }
+            pass.setScissorRect(0, 0, tex.width, tex.height);
+        }
+
+        if (runs.length) {
+            paint.module ??= gpu.createShaderModule({code: String(req.quadShader)});
+            if (!paint.samplers.has(filter)) {
+                paint.samplers.set(filter, gpu.createSampler({minFilter: filter, magFilter: filter}));
+            }
+            pass.setVertexBuffer(0, paint.vertices);
+            const component = {operation: "add", srcFactor: "one", dstFactor: blend ? "one" : "one-minus-src-alpha"};
+            for (const {start, count, atlas} of runs) {
+                const key = (atlas.straight ? 1 : 0) + blend * 2;
+                if (!paint.pipelines.has(key)) {
+                    const pipeline = gpu.createRenderPipeline({layout: "auto", vertex: {
+                        module: paint.module, entryPoint: "vs", buffers: [{arrayStride: 64, stepMode: "instance",
+                            attributes: ["float32x4", "float32x4", "float32x4", "float32", "uint32", "uint32"]
+                                .map((format, shaderLocation) => ({format, shaderLocation,
+                                    offset: shaderLocation < 3 ? shaderLocation * 16 : 48 + (shaderLocation - 3) * 4}))}],
+                    }, fragment: {module: paint.module, entryPoint: atlas.straight ? "fs" : "fs_premul",
+                        targets: [{format: "rgba8unorm", blend: {color: component, alpha: component}}]}});
+                    paint.pipelines.set(key, pipeline);
+                }
+                const pipeline = paint.pipelines.get(key);
+                const groups = atlas.quadGroups ??= new Map();
+                const groupKey = `${key}:${filter}`;
+                if (!groups.has(groupKey)) {
+                    groups.set(groupKey, gpu.createBindGroup({layout: pipeline.getBindGroupLayout(0), entries: [
+                        {binding: 0, resource: {buffer: paint.uniform}},
+                        {binding: 1, resource: atlas.value.createView()},
+                        {binding: 2, resource: paint.samplers.get(filter)},
+                    ]}));
+                }
+                pass.setPipeline(pipeline);
+                pass.setBindGroup(0, groups.get(groupKey));
+                pass.draw(6, count, 0, start);
+            }
+        }
+        pass.end();
+        gpu.queue.submit([encoder.finish()]);
+        return empty;
+    }
+
     function renderDispatch(req, bytes, context) {
+        if (req.op === "quad_paint") return quadPaint(req, bytes);
         switch (req.op) {
             case "texture": {
                 const device = gpuDevice(req.device);
