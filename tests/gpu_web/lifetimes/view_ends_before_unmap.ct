@@ -1,0 +1,10 @@
+use gpu.Buffer
+
+fn end_view(mut buffer: Buffer) {
+    let view = buffer.mapped_range()
+    println("{}", view[0])
+    buffer.unmap().unwrap()
+    drop(buffer)
+}
+
+fn main() {}
