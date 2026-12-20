@@ -111,7 +111,7 @@ fn utilities_completions(shell: str): Result<(), String> {
         "bash" => print(
             r#"_radish() {
     local words
-    case "${COMP_WORDS[1]}" in
+    case "${COMP_WORDS[1]-}" in
         signer) words='generate public sign verify --input --key --output --signature' ;;
         completions) words='bash zsh fish powershell' ;;
         *) words='--help --project --target --release' ;;
@@ -119,7 +119,7 @@ fn utilities_completions(shell: str): Result<(), String> {
     if (( COMP_CWORD == 1 )); then
         words='app new init dev serve build bundle config check clean icon info doctor signer completions verify archive deb stage dist --help --version'
     fi
-    COMPREPLY=( $(compgen -W "$words" -- "${COMP_WORDS[COMP_CWORD]}") )
+    COMPREPLY=( $(compgen -W "$words" -- "${COMP_WORDS[COMP_CWORD]-}") )
 }
 complete -F _radish radish
 "#,
@@ -142,6 +142,9 @@ esac
             }
             println("complete -c radish -n '__fish_seen_subcommand_from signer' -a '{SIGNER_MODES}'")
             println("complete -c radish -n '__fish_seen_subcommand_from completions' -a '{SHELLS}'")
+            for flag in ["input", "key", "output", "signature"] {
+                println("complete -c radish -n '__fish_seen_subcommand_from signer' -l {flag} -r")
+            }
             println(
                 "complete -c radish -n '__fish_seen_subcommand_from dev serve build bundle check clean config init' -l project -r",
             )
