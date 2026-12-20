@@ -76,19 +76,26 @@ struct ParamInfo : Clone, Eq, Debug {
 /// a built-in type, which has no declaration.
 ///
 /// ```
+/// use std.reflect.TypeKind
+///
 /// annotation Model on struct {
-///     message: enum
+///     message: enum,
 /// }
+///
 /// enum Msg {
-///     Increment
+///     Increment,
 /// }
+///
 /// #[Model(message: Msg)]
 /// struct Counter {
-///     value: i32
+///     value: i32,
 /// }
-/// let model = Counter.get<Model>().unwrap()
-/// assert_eq(model.message.name, String.from("Msg"))
-/// assert(model.message.kind == TypeKind.Enum)
+///
+/// fn main() {
+///     let model = Counter.get<Model>().unwrap()
+///     assert_eq(model.message.name, String.from("Msg"))
+///     assert(model.message.kind == TypeKind.Enum)
+/// }
 /// ```
 struct TypeRef : Clone, Eq, Debug {
     name: String,
