@@ -1295,6 +1295,7 @@ impl Loader {
                         foreign.issues.push(foreign_cache::Issue {
                             manifest: node.manifest_path.clone(),
                             alias: binding.alias,
+                            code: "foreign-cache",
                             line,
                             message,
                         });

@@ -3050,6 +3050,21 @@ pub fn signature_help(server: &mut Server, params: &Json) -> Reply {
     };
     let dotted = open >= 3 && ix.tokens[open - 2].kind == Tk::Dot;
     let receiver = if dotted { Some(ix.tokens[open - 3].clone()) } else { None };
+    // These functions have a verified declaration even while an unfinished call has no typed program.
+    // Resolve the actual import instead of picking another function with the same spelling.
+    if let Some(symbol) = r.symbol_at(&path, callee.1)
+        && matches!(symbol.kind, SymKind::Item(kind) if kind.is_function())
+        && r.p.foreign.modules.contains_key(&symbol.def.path)
+        && let Some(label) = &symbol.detail
+    {
+        let skip_self = takes_self(label)
+            && receiver.as_ref().is_some_and(|t| {
+                t.ident().is_none_or(|name| {
+                    !name.starts_with(|c: char| c.is_ascii_uppercase()) && !BUILTIN_TYPES.contains(&name)
+                })
+            });
+        return Ok(signature_with_docs(label, commas + u32::from(skip_self), symbol.docs.as_deref()));
+    }
     let all = r.all_items();
     let Some(answer) = Answering::of(r.p, &path) else { return Ok(Json::Null) };
     let functions = answer.analysis.functions();
@@ -3153,8 +3168,12 @@ pub fn signature_help(server: &mut Server, params: &Json) -> Reply {
 
 /// The answer for one signature, its parameter `active` highlighted.
 fn signature_json(label: &str, active: u32) -> Json {
+    signature_with_docs(label, active, None)
+}
+
+fn signature_with_docs(label: &str, active: u32, docs: Option<&str>) -> Json {
     let parameters = parameter_labels(label);
-    let signature = Json::obj()
+    let mut signature = Json::obj()
         .with("label", label)
         .with(
             "parameters",
@@ -3166,6 +3185,9 @@ fn signature_json(label: &str, active: u32) -> Json {
             ),
         )
         .with("activeParameter", active);
+    if let Some(docs) = docs.filter(|text| !text.is_empty()) {
+        signature.set("documentation", Json::obj().with("kind", "markdown").with("value", docs));
+    }
     Json::obj()
         .with("signatures", Json::Arr(vec![signature]))
         .with("activeSignature", 0)

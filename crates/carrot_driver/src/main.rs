@@ -2135,7 +2135,7 @@ fn open_front_end_impl(
         phases.mark("foreign dependencies");
     }
     if let Some(issue) = loaded.foreign.issues.first() {
-        let failure = build::Failure::new(Code::BUILD_CONFIG, issue.message.clone()).with_manifest(
+        let failure = build::Failure::new(Code::FOREIGN_DEPENDENCY, issue.message.clone()).with_manifest(
             issue.manifest.clone(),
             issue.line,
             "foreign dependency declared here",

@@ -87,7 +87,11 @@ fn target_and_current_manifest_and_lock_are_required_even_before_loading_source(
     let second = project.module("two", DRIVER_SOURCE.as_bytes());
     project.write(project.index(vec![first.clone(), second.clone()]));
     assert_eq!(project.verified().bindings.len(), 2);
-    assert!(project.load("wasm32-wasi").bindings.is_empty());
+    let unsupported = project.load("wasm32-wasi");
+    assert!(unsupported.bindings.is_empty());
+    assert_eq!(unsupported.issues.len(), 2);
+    assert_eq!(unsupported.issues[0].code, "E0316");
+    assert_eq!(unsupported.issues[0].line, 5);
 
     fs::write(&project.manifest, format!("{MANIFEST}\n# changed\n")).unwrap();
     let stale = project.verified();

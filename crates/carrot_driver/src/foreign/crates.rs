@@ -16,7 +16,7 @@ use std::fs;
 use std::path::Path;
 
 const MAX_SOURCE: usize = 8 * 1024 * 1024;
-const CACHE_ABI: &str = "rust-registry-v1";
+const CACHE_ABI: &str = "rust-registry-v2";
 const DEFERRED: &str =
     "// The Rust dependency is pinned. Run a trusted native carrot build to generate its ABI binding.\n";
 
@@ -193,7 +193,14 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
                     info.package, plan.root.name
                 ));
             }
-            let mut output = rust_interop::generate(&info, &toolchain, &json, &shim)?;
+            let mut output = carrot_rustgen::generate_documented(
+                &json,
+                &carrot_rustgen::Options {
+                    dependency_path: rust_interop::relative_path(&shim, &info.dir),
+                    package: info.package,
+                    toolchain: toolchain.clone(),
+                },
+            )?;
             let old = output
                 .shim_manifest
                 .lines()

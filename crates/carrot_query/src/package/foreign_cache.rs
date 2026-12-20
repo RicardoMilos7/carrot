@@ -45,6 +45,7 @@ pub struct Issue {
     /// The one-based line of the dependency declaration.
     pub line: usize,
     pub alias: String,
+    pub code: &'static str,
     pub message: String,
 }
 
@@ -111,6 +112,19 @@ pub fn load(dir: &Path, manifest: &Manifest, target: &str) -> Snapshot {
         return snapshot;
     }
     let manifest_path = dir.join("carrot.toml");
+    for dependency in manifest.foreign.iter().filter(|d| !d.kind.supports_target(target)) {
+        snapshot.issues.push(Issue {
+            manifest: manifest_path.clone(),
+            line: dependency.line,
+            alias: dependency.alias.clone(),
+            code: "E0316",
+            message: format!(
+                "Foreign {} dependency `{}` does not support target `{target}`.",
+                dependency.kind.name(),
+                dependency.alias
+            ),
+        });
+    }
     let requested: BTreeMap<&str, usize> = manifest
         .foreign
         .iter()
@@ -130,6 +144,7 @@ pub fn load(dir: &Path, manifest: &Manifest, target: &str) -> Snapshot {
         manifest: manifest_path.clone(),
         line: requested.get(alias).copied().unwrap_or(1),
         alias: alias.to_string(),
+        code: "foreign-cache",
         message: format!(
             "Foreign dependency `{alias}`: {message} for `{target}`. Prepare bindings with `{fetch}` from this project."
         ),

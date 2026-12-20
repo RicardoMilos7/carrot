@@ -171,6 +171,7 @@ pub enum Class {
 }
 
 pub struct TypeDef {
+    pub docs: Option<String>,
     pub id: u32,
     /// The Carrot name, which is the name Rust code uses for it (a re-export's name when it was renamed).
     pub name: String,
@@ -180,6 +181,7 @@ pub struct TypeDef {
 }
 
 pub struct ConstDef {
+    pub docs: Option<String>,
     pub name: String,
     pub carrot_ty: String,
     /// The Carrot literal.
@@ -188,6 +190,7 @@ pub struct ConstDef {
 
 /// One function of the shim, with everything both sides need.
 pub struct Wrapper {
+    pub docs: Option<String>,
     /// The exported symbol, which is also the Carrot name.
     pub symbol: String,
     pub shim_params: Vec<(String, String)>,
@@ -200,6 +203,7 @@ pub struct Wrapper {
 
 /// A `#[no_mangle] extern "C"` function of the crate: declared on the Carrot side as it is, with no shim.
 pub struct DirectFn {
+    pub docs: Option<String>,
     pub symbol: String,
     pub params: Vec<(String, String)>,
     pub ret: Option<String>,
@@ -550,7 +554,7 @@ impl<'a> Builder<'a> {
             _ => unreachable!(),
         };
         let index = defs.len();
-        defs.push(TypeDef { id: entry.id, name, rust_path, class });
+        defs.push(TypeDef { id: entry.id, name, rust_path, class, docs: item.docs.clone() });
         by_id.insert(entry.id, index);
         Some(index)
     }
@@ -760,7 +764,7 @@ impl<'a> Builder<'a> {
         if !self.names.insert(name.clone()) {
             return skip(self, "another item has the name".into());
         }
-        api.consts.push(ConstDef { name, carrot_ty, value });
+        api.consts.push(ConstDef { name, carrot_ty, value, docs: item.docs.clone() });
     }
 
     /// A constant's Carrot type and literal, from its Rust type and source text.
@@ -819,6 +823,7 @@ impl<'a> Builder<'a> {
         }
         let ty = def.rust_path.clone();
         api.wrappers.push(Wrapper {
+            docs: Some(format!("Release the Rust `{}` handle. Do not reuse it afterward.", def.name)),
             symbol,
             shim_params: vec![("this".into(), format!("*mut {ty}"))],
             shim_ret: None,
@@ -918,7 +923,7 @@ impl<'a> Builder<'a> {
         if !self.names.insert(symbol.clone()) {
             return skip(self, "another item has the name".into());
         }
-        api.direct.push(DirectFn { symbol, params, ret });
+        api.direct.push(DirectFn { symbol, params, ret, docs: item.docs.clone() });
     }
 
     /// The Carrot spelling of a type in the signature of a `#[no_mangle] extern "C"` function.
@@ -1036,6 +1041,7 @@ impl<'a> Builder<'a> {
         let mut statements = prelude;
         statements.extend(body);
         api.wrappers.push(Wrapper {
+            docs: item.docs.clone(),
             symbol: symbol.to_string(),
             shim_params: shim,
             shim_ret,

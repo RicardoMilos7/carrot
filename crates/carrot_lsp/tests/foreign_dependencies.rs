@@ -124,8 +124,10 @@ fn unsaved_imports_have_typed_completion_signature_docs_and_verified_definitions
     assert!(doc(&hover).contains("value: i32") && doc(&hover).contains("upstream library"), "{}", hover.to_text());
     let help = client.call("textDocument/signatureHelp", client.at(&uri, EDIT, "add(2, 3", 0, 7));
     assert_eq!(help.get("activeParameter").as_u32(), Some(1), "{}", help.to_text());
-    let label = help.get("signatures").as_array()[0].get("label").as_str().unwrap();
+    let signature = &help.get("signatures").as_array()[0];
+    let label = signature.get("label").as_str().unwrap();
     assert!(label.contains("fn add(value: i32, offset: i32): i32"), "{label}");
+    assert!(signature.at(&["documentation", "value"]).as_str().unwrap().contains("upstream library"));
 
     let result = client.call("textDocument/definition", position.clone());
     let locations = result.as_array();
@@ -153,6 +155,10 @@ fn unsaved_imports_have_typed_completion_signature_docs_and_verified_definitions
     fs::write(&source, ORIGIN.replace("add", "different")).unwrap();
     let result = client.call("textDocument/definition", position);
     assert_eq!(result.get("uri").as_str(), Some(common::uri(&binding).as_str()));
+    let incomplete = EDIT.replace("add(2, 3)", "add(2, ");
+    client.change(&uri, 3, &incomplete);
+    let help = client.call("textDocument/signatureHelp", client.at(&uri, &incomplete, "add(2, ", 0, 7));
+    assert_eq!(help.get("activeParameter").as_u32(), Some(1), "{}", help.to_text());
     assert_eq!(client.shutdown(), 0);
 }
 

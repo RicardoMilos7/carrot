@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""Exercise the real Carrot CLI, Cargo, archive cache, trust, and native Rust ABI."""
+import argparse
+import gzip
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import tarfile
+import tempfile
+
+
+def package(index, download, name, version, files, *, dependencies=(), features=None,
+            yanked=False, links=None, extra_tar=None):
+    relative = f"{len(name)}/{name}" if len(name) < 3 else (
+        f"3/{name[0]}/{name}" if len(name) == 3 else f"{name[:2]}/{name[2:4]}/{name}"
+    )
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tar:
+        for path, text in sorted(files.items()):
+            body = text.encode()
+            header = tarfile.TarInfo(f"{name}-{version}/{path}")
+            header.size = len(body)
+            tar.addfile(header, io.BytesIO(body))
+        if extra_tar is not None:
+            tar.addfile(extra_tar)
+    data = gzip.compress(buf.getvalue(), mtime=0)
+    archive_path = download / f"{name}-{version}.crate"
+    archive_path.write_bytes(data)
+    artifact = {
+        "name": name, "vers": version, "deps": list(dependencies), "features": {},
+        "features2": features or {}, "cksum": hashlib.sha256(data).hexdigest(),
+        "v": 2, "yanked": yanked, "links": links,
+    }
+    sparse = index / relative
+    sparse.parent.mkdir(parents=True, exist_ok=True)
+    with sparse.open("a", encoding="utf-8") as file:
+        print(json.dumps(artifact, separators=(",", ":")), file=file)
+    return archive_path
+
+
+def run(carrot, project, *args, env=None, ok=True, diagnostic=None):
+    result = subprocess.run([carrot, *args], cwd=project, text=True, capture_output=True,
+                            timeout=300, env=env)
+    if (result.returncode == 0) != ok:
+        raise AssertionError(f"{args}: status {result.returncode}\n{result.stdout}\n{result.stderr}")
+    if diagnostic is not None and diagnostic not in result.stderr:
+        raise AssertionError(f"{args}: missing {diagnostic!r}\n{result.stdout}\n{result.stderr}")
+    return result.stdout.strip()
+
+
+def metadata(root):
+    index, download = root / "index", root / "download"
+    index.mkdir()
+    download.mkdir()
+    (index / "config.json").write_text(json.dumps({
+        "dl": f"file://{download.as_posix()}/{{crate}}-{{version}}.crate"
+    }), encoding="utf-8")
+    contents = {
+        "Cargo.toml": '[package]\nname="engine"\nversion="1.5.0"\nedition="2024"\n[features]\nsimd=[]\n',
+        "src/lib.rs": 'pub fn value() -> i32 { if cfg!(feature="simd") { 42 } else { -1 } }\n',
+    }
+    package(index, download, "engine", "1.5.0", contents)
+    package(index, download, "engine", "1.6.0", contents, yanked=True)
+    deps = [{
+        "name": "backend", "package": "engine", "req": "^1.4", "features": [], "optional": True,
+        "default_features": False, "target": None, "kind": "normal", "registry": None,
+    }]
+    contents = {
+        "Cargo.toml": '[package]\nname="example-math"\nversion="1.0.0"\nedition="2024"\n'
+                      '[dependencies]\nbackend={package="engine",version="^1.4",optional=true,default-features=false}\n'
+                      '[features]\nfast=["dep:backend","backend/simd"]\n',
+        "src/lib.rs": '/// The example answer, provided by the optional engine.\n'
+                      'pub fn answer() -> i32 { backend::value() }\n',
+        "build.rs": 'fn main() { if let Some(path) = std::env::var_os("CARROT_CRATE_TEST_MARKER") { '
+                    'std::fs::write(path, "compiled").unwrap(); } }\n',
+    }
+    archive = package(index, download, "example-math", "1.0.0", contents, dependencies=deps,
+                      features={"fast": ["dep:backend", "backend/simd"]})
+    return index, archive
+
+
+def project(root, index, toolchain, package="example-math", features='["fast"]'):
+    root.mkdir()
+    (root / "src").mkdir()
+    (root / "src/main.ct").write_text(
+        "use arithmetic.example_math_answer\n"
+        "fn main() { println(\"{}\", unsafe { example_math_answer() }) }\n", encoding="utf-8")
+    source = f'''[package]
+name = "crates_smoke"
+version = "0.1.0"
+edition = "2027"
+[rust]
+toolchain = "{toolchain}"
+[foreign.crates]
+arithmetic = {{ package = "{package}", version = "=1.0.0", registry = "file://{index.as_posix()}",
+                features = {features}, default-features = false }}
+'''.replace(",\n                features", ", features")
+    (root / "carrot.toml").write_text(source, encoding="utf-8")
+    return root
+
+
+def smoke(carrot, root, toolchain):
+    index, archive = metadata(root)
+    source = project(root / "app", index, toolchain)
+    marker = root / "build-script-ran"
+    env = dict(os.environ, CARROT_CRATE_TEST_MARKER=str(marker))
+    run(carrot, source, "fetch", ".", "--offline", env=env)
+    assert not marker.exists(), "fetch ran a native build script"
+    lock_path = source / "carrot.foreign.lock"
+    lock = lock_path.read_bytes()
+    assert b"engine@1.5.0" in lock and b"1.6.0" not in lock
+    run(carrot, source, "fetch", ".", "--offline", "--locked", env=env)
+    assert lock_path.read_bytes() == lock and not marker.exists()
+    title = "example" + (".exe" if os.name == "nt" else "")
+    target = source / title
+    run(carrot, source, "build", ".", "--offline", "--locked", "-o", str(target), env=env)
+    assert marker.read_text(encoding="utf-8") == "compiled"
+    output = subprocess.check_output([target], cwd=source, text=True, timeout=10)
+    assert output.strip() == "42", output
+    run(carrot, source, "check", ".", "--offline", "--locked", env=env)
+    run(carrot, source, "build", ".", "--release", "--offline", "--locked", "-o", str(target), env=env)
+    assert subprocess.check_output([target], cwd=source, text=True, timeout=10).strip() == "42"
+
+    # Corrupted downloads are not admitted to a fresh cache; a source lock
+    # never silently allows archive substitution.
+    archive.write_bytes(b"not the indexed archive")
+    corrupt = project(root / "bad-archive", index, toolchain)
+    run(carrot, corrupt, "fetch", ".", "--offline", ok=False, diagnostic="SHA-256 mismatch", env=env)
+    assert not (corrupt / "carrot.foreign.lock").exists()
+
+    # Supply valid bytes and valid index SHA, but an invalid archive layout.
+    download = archive.parent
+    files = {"Cargo.toml": '[package]\nname="bad-layout"\nversion="1.0.0"\nedition="2024"\n'}
+    header = tarfile.TarInfo("bad-layout-1.0.0/escape")
+    header.type, header.linkname = tarfile.SYMTYPE, "../outside"
+    package(index, download, "bad-layout", "1.0.0", files, extra_tar=header)
+    layout = project(root / "bad-layout", index, toolchain, "bad-layout", features="[]")
+    run(carrot, layout, "build", ".", "--offline", ok=False, diagnostic="links and special files are not allowed", env=env)
+    assert not (layout / "carrot.foreign.lock").exists()
+    assert not (layout / "outside").exists()
+
+    print(f"PASS Cargo sparse resolution, checksums, trusted Rust FFI, and offline locked builds on {platform.system()}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--carrot", default=os.environ.get("CARROT", "carrot"))
+    parser.add_argument("--toolchain", default="1.100.0")
+    args = parser.parse_args()
+    carrot = shutil.which(args.carrot)
+    if carrot is None:
+        parser.error("could not find the Carrot compiler")
+    with tempfile.TemporaryDirectory(prefix="carrot-crates-test-") as raw:
+        smoke(os.path.abspath(carrot), Path(raw).resolve(), args.toolchain)
+
+
+if __name__ == "__main__":
+    main()

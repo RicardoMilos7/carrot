@@ -437,6 +437,8 @@ impl Code {
     pub const WASM_NATIVE_FFI: Code = Code("E0314");
     /// The browser has no synchronous OS file, environment, input, or sleep facility.
     pub const BROWSER_OS_SERVICE: Code = Code("E0315");
+    /// A foreign registry dependency cannot be prepared or used for the selected target (FD1–FD6).
+    pub const FOREIGN_DEPENDENCY: Code = Code("E0316");
     /// Not in the registry: a construct the language has but this compiler does not implement yet.
     /// Every remaining site is assigned to a milestone in `spec/e9000-audit.md`, and `carrot_test_driver check_e9000`
     /// fails when a site is unassigned, stale, or belongs to a milestone that has shipped.

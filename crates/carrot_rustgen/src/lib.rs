@@ -41,11 +41,21 @@ pub struct Output {
 
 /// Reads rustdoc's JSON and generates the module and the shim.
 pub fn generate(rustdoc_json: &str, options: &Options) -> Result<Output, String> {
+    generate_impl(rustdoc_json, options, false)
+}
+
+/// The registry binding consumed by the editor includes upstream symbol
+/// documentation. The path-based command retains its previous output format.
+pub fn generate_documented(rustdoc_json: &str, options: &Options) -> Result<Output, String> {
+    generate_impl(rustdoc_json, options, true)
+}
+
+fn generate_impl(rustdoc_json: &str, options: &Options, docs: bool) -> Result<Output, String> {
     let krate = rustdoc::Krate::parse(rustdoc_json)?;
     let api = api::build(&krate)?;
     let shim_package = format!("{}_carrot_shim", snake(&krate.name));
     Ok(Output {
-        module: render::carrot_module(&api, krate.format_version),
+        module: render::carrot_module(&api, krate.format_version, docs),
         shim_source: render::shim_source(&api),
         shim_manifest: render::shim_manifest(&shim_package, &krate.name, &options.package, &options.dependency_path),
         shim_toolchain: render::shim_toolchain(&options.toolchain),

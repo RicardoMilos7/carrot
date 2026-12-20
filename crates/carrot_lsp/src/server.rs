@@ -1299,9 +1299,9 @@ impl Server {
             manifests.entry(path).or_default().push(
                 Json::obj()
                     .with("range", text::range_json(line, 0, line, 0))
-                    .with("severity", 2)
+                    .with("severity", if issue.code.starts_with('E') { 1 } else { 2 })
                     .with("source", "carrot")
-                    .with("code", "foreign-cache")
+                    .with("code", issue.code)
                     .with("message", issue.message.as_str()),
             );
         }

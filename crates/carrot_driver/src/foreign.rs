@@ -384,7 +384,7 @@ fn encode_origins(origins: Vec<Origin>, target_cache: &Path, alias: &str) -> Res
     let mut items = BTreeSet::new();
     for origin in origins {
         if origin.item.len() > 256
-            || !carrot_query::package::is_ident(&origin.item)
+            || !origin.item.split('.').all(carrot_query::package::is_ident)
             || origin.line == 0
             || origin.column == 0
         {
@@ -433,8 +433,10 @@ fn prepare_with(
     mode: Mode,
     mut provider: impl FnMut(&Dependency, &Context<'_>) -> Result<Prepared, String>,
 ) -> Result<Outcome, String> {
-    let declarations: Vec<&Dependency> =
-        manifest.foreign.iter().filter(|dep| dep.kind.supports_target(target)).collect();
+    if let Some(dep) = manifest.foreign.iter().find(|dep| !dep.kind.supports_target(target)) {
+        return Err(unsupported(&project.join("carrot.toml"), dep, target));
+    }
+    let declarations: Vec<&Dependency> = manifest.foreign.iter().collect();
     if declarations.is_empty() {
         return Ok(Outcome::default());
     }
@@ -634,6 +636,16 @@ fn refresh_unchanged_indexes(
     }
 }
 
+fn unsupported(path: &Path, dependency: &Dependency, target: &str) -> String {
+    format!(
+        "{}:{}: foreign {} dependency `{}` is not supported on target `{target}`",
+        path.display(),
+        dependency.line,
+        dependency.kind.name(),
+        dependency.alias
+    )
+}
+
 /// Resolve/build every declaring package. Native code from a Carrot dependency needs the same entry grant
 /// as a build script; check mode always resolves statically, even for granted dependencies.
 pub(super) fn prepare_workspace(
@@ -659,6 +671,10 @@ pub(super) fn prepare_workspace(
             let path = dir.join("carrot.toml");
             let manifest = carrot_query::package::parse_manifest(&path)
                 .map_err(|why| crate::build::Failure::new(Code::BUILD_CONFIG, why))?;
+            if let Some(dep) = manifest.foreign.iter().find(|dep| !dep.kind.supports_target(target)) {
+                return Err(crate::build::Failure::new(Code::FOREIGN_DEPENDENCY, unsupported(&path, dep, target))
+                    .with_manifest(path, dep.line, "target does not support this foreign dependency"));
+            }
             if may_build
                 && i != workspace.entry_package
                 && !entry.build_allow.contains(&pkg.name)
@@ -691,10 +707,16 @@ pub(super) fn prepare_workspace(
         };
         let first = manifest.foreign.first().map_or(1, |dep| dep.line);
         let prepared = prepare_project(dir, &manifest, target, mode).map_err(|why| {
-            crate::build::Failure::new(Code::BUILD_CONFIG, why).with_manifest(
+            let path_text = format!("{}:", path.display());
+            let line = why
+                .strip_prefix(&path_text)
+                .and_then(|tail| tail.split_once(':'))
+                .and_then(|(raw, _)| raw.parse::<usize>().ok())
+                .unwrap_or(first);
+            crate::build::Failure::new(Code::FOREIGN_DEPENDENCY, why).with_manifest(
                 path,
-                first,
-                "foreign dependencies declared here",
+                line,
+                "foreign dependency declared here",
             )
         })?;
         outcome.extend(prepared);
@@ -796,7 +818,7 @@ pub(super) fn run_fetch(argv: &[String]) -> std::process::ExitCode {
             ExitCode::SUCCESS
         }
         Err(why) => {
-            eprintln!("error: {why}");
+            eprintln!("error[{}]: {why}", carrot_diag::Code::FOREIGN_DEPENDENCY.0);
             ExitCode::from(1)
         }
     }
