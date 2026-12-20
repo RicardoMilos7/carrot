@@ -21,7 +21,8 @@ adapter information is limited to what the browser exposes.
 
 **GW2.** A GPU-linked build ships its WebGPU shim in the adjacent generated
 ES module. The shim uses a reserved entry in the instance's browser function
-registry; app code does not install or replace it. The shim exposes only the
+registry; app code does not install or replace it. The embedder can disable
+WebGPU access with `webgpu: false`. The shim exposes only the
 operations in its protocol. There is no lookup of arbitrary global objects,
 property names, or DOM selectors supplied by the guest. Register a canvas
 explicitly in the loader options if the guest needs to present; an offscreen
