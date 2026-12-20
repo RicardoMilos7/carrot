@@ -31,6 +31,7 @@ carrot_repl.workspace = true
 carrot_inspect.workspace = true
 carrot_refactor.workspace = true
 clap.workspace = true
+miniz_oxide = "=0.9.1"
 
 [dev-dependencies]
 carrot_query.workspace = true
