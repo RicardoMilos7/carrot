@@ -162,6 +162,42 @@ struct Surface {
 }
 
 Device {
+    /// Configure an explicitly registered browser canvas. The name is a
+    /// host-provided registry key, not a document selector. Use an offscreen
+    /// render target for GPU work that never presents to the page.
+    #[track_caller]
+    fn canvas_surface(&self, name: str, width: u32, height: u32): Result<Surface, GpuError> {
+        self.canvas_surface_with(name, &SurfaceConfig.new(width, height))
+    }
+
+    /// Configure a registered browser canvas with explicit extent and alpha.
+    /// The browser controls scheduling; native latency, non-FIFO present
+    /// modes, and sRGB swapchain selection are not accepted here.
+    #[track_caller]
+    fn canvas_surface_with(&self, name: str, config: &SurfaceConfig): Result<Surface, GpuError> {
+        if std.target.os != std.target.Os.Browser {
+            return Result.Err(invalid("Device.canvas_surface", "canvas surfaces require wasm32-browser"))
+        }
+        if name.is_empty() || name.len() > 256 {
+            return Result.Err(invalid("Device.canvas_surface", "expected a canvas registry name of 1–256 bytes"))
+        }
+        let options = config.raw()
+        if options[0] > 2 || options[1] > 1 || options[2] > 2 || options[3] != 0 {
+            return Result.Err(invalid("Device.canvas_surface", "unsupported browser canvas presentation policy"))
+        }
+        let surface = unsafe {
+            ffi_web_render.create_canvas_surface(
+                self.handle.ptr,
+                name,
+                config.width,
+                config.height,
+                options[0],
+                options[2],
+            )
+        }
+        Result.Ok(Surface { handle: handle(surface, "Device.canvas_surface")? })
+    }
+
     #[track_caller]
     priv unsafe fn native_surface(
         &self,
