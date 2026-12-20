@@ -1,0 +1,39 @@
+use radish.{App, Element, button, column, mount_browser, row, text}
+
+enum Msg : Clone {
+    Decrement,
+    Increment,
+    Reset,
+}
+
+struct Counter {
+    count: i64,
+}
+
+Counter : App<Msg> {
+    fn view(&self): Element<Msg> {
+        column([
+            text<Msg>("Radish Counter").key("title"),
+            text<Msg>("Count: {self.count}").key("count").live_region(),
+            row([
+                button("−").on_press(Msg.Decrement).named("Decrement").key("down"),
+                button("+").on_press(Msg.Increment).named("Increment").key("up"),
+                button("Reset").on_press(Msg.Reset).key("reset"),
+            ]).spacing(8.0),
+        ]).padding(20.0).spacing(10.0)
+    }
+
+    fn update(&mut self, msg: Msg) {
+        match msg {
+            Msg.Decrement => self.count -= 1,
+            Msg.Increment => self.count += 1,
+            Msg.Reset => self.count = 0,
+        }
+    }
+}
+
+fn main() {}
+
+js fn radish_web_start(width: f64, height: f64, scale: f64, flags: i32): i32 {
+    mount_browser<Counter, Msg>(Counter { count: 0 }, width, height, scale, flags)
+}

@@ -1,0 +1,55 @@
+// A typed civil-date field with a calendar popup. No browser Date conversion.
+use datetime.Date
+
+use radish.{Align, App, DateChange, DateEvent, DatePicker, Element, Style, column, mount_browser, stack_of, text}
+
+struct Delivery {
+    picker: DatePicker,
+    confirmation: String,
+}
+
+Delivery : App<DateEvent> {
+    fn view(&self): Element<DateEvent> {
+        let field = self.picker.field("Delivery date", |event| event)
+        let mut title = Style.new()
+        title.font_size = 30.0
+        let content = column([
+            text<DateEvent>("Schedule a delivery").styled(title).height(44.0),
+            text<DateEvent>("Enter YYYY-MM-DD or choose a day from the calendar."),
+            field,
+            text<DateEvent>(self.confirmation.as_str()).live_region().key("confirmation"),
+        ]).padding(28.0).spacing(12.0).align_children(Align.Stretch)
+        let mut layers = List<Element<DateEvent>>.new()
+        layers.push(content)
+        if let Option.Some(popup) = self.picker.popup("Choose a delivery date", |event| event) {
+            layers.push(popup)
+        }
+        stack_of(layers).align_children(Align.Center)
+    }
+
+    fn update(&mut self, message: DateEvent) {
+        if let DateChange.Committed(value) = self.picker.update(message) {
+            self.confirmation = match value {
+                Option.Some(date) => format("Delivery saved for {date}"),
+                Option.None => String.from("No delivery date selected"),
+            }
+        }
+    }
+}
+
+fn model(): Result<Delivery> {
+    // Use a reproducible schedule for the demo. In an app inject today's local civil date.
+    let day = Date.new(2026, 12, 17)?
+    let min = Date.new(2026, 12, 14)?
+    let max = Date.new(2027, 1, 21)?
+    Result.Ok(Delivery {
+        picker: DatePicker.new(day, Option.Some(day), Option.Some(min), Option.Some(max))?,
+        confirmation: String.from("Delivery saved for 2026-12-17"),
+    })
+}
+
+fn main() {}
+
+js fn radish_web_start(width: f64, height: f64, scale: f64, flags: i32): i32 {
+    mount_browser<Delivery, DateEvent>(model().unwrap(), width, height, scale, flags)
+}
