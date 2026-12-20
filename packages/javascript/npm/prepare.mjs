@@ -132,16 +132,24 @@ function declarationClosure(first, files) {
         if (existing && JSON.stringify(existing) !== JSON.stringify(record)) collisions.add(record.name);
         else records.set(record.name, record);
       }
-      const exports = new Map(nested.items.filter(item => item.path.length === 1).map(item => [item.path[0],item]));
+      const exports = new Map();
+      for (const item of nested.items) {
+        if (item.path.length !== 1) continue;
+        const key = item.path[0];
+        if (!exports.has(key)) exports.set(key,[]);
+        exports.get(key).push(item);
+      }
       const selected = members ?? [...exports.keys()].filter(name => name !== "default").map(name => [name,name]);
       for (const [original,alias] of selected) {
-        const binding = exports.get(original), name = declarationName(alias);
-        if (!binding || !name || ["npm_entry_path", "NpmPending", "poll_npm_ticket"].includes(name)) continue;
-        if (names.has(name)) {
-          current.notes.push(`${path}:${line}: duplicate TypeScript reexport ${alias} skipped`);
-          // Do not guess which value an ambiguous star import denotes.
-          if (!current.items.some(local => local.name === name)) names.set(name, null);
-        } else names.set(name, {...binding,name,path:[alias]});
+        for (const binding of exports.get(original) ?? []) {
+          const name = declarationName(binding.suffix ? alias + "_" + binding.suffix : alias);
+          if (!name || name.length > 128 || ["npm_entry_path", "NpmPending", "poll_npm_ticket"].includes(name)) continue;
+          if (names.has(name)) {
+            current.notes.push(`${path}:${line}: duplicate TypeScript reexport ${alias} skipped`);
+            // Do not guess which value an ambiguous star import denotes.
+            if (!current.items.some(local => local.name === name)) names.set(name, null);
+          } else names.set(name, {...binding,name,path:[alias]});
+        }
       }
       if (names.size > 2048) throw new Error("npm TypeScript reexports exceed binding limit");
     }

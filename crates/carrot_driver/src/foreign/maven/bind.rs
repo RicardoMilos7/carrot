@@ -3,6 +3,8 @@
 
 #[path = "metadata.rs"]
 mod metadata;
+#[path = "object.rs"]
+mod object;
 
 use super::{Context, Dependency, atomic_write};
 use std::collections::{BTreeMap, BTreeSet};
@@ -408,13 +410,16 @@ fn split_types(source: &str) -> Option<Vec<&str>> {
     Some(result)
 }
 
-fn declaration_types<'a>(declaration: &'a str, name: &str) -> Option<(Vec<&'a str>, &'a str)> {
+fn declaration_types<'a>(declaration: &'a str, name: &str, constructor: bool) -> Option<(Vec<&'a str>, &'a str)> {
     let (prefix, arguments) = if let Some((head, tail)) = declaration.split_once('(') {
         (head.trim_end(), split_types(tail.split_once(')')?.0)?)
     } else {
         (declaration.strip_suffix(';')?.trim_end(), Vec::new())
     };
     let mut output = prefix.strip_suffix(name)?.trim_end();
+    if constructor {
+        return (output == "public").then_some((arguments, "void"));
+    }
     while let Some((head, tail)) = output.split_once(' ') {
         if matches!(
             head,
@@ -512,6 +517,8 @@ struct Member {
     result: Ty,
     field: bool,
     singleton: bool,
+    object: Option<String>,
+    constructor: bool,
 }
 
 #[derive(Default)]
@@ -661,6 +668,7 @@ fn parse_members(
     enums: &BTreeMap<String, JvmEnum>,
     records: &BTreeMap<String, JvmRecord>,
     metadata: Option<&metadata::Methods>,
+    managed: &BTreeMap<String, String>,
 ) -> Result<(Vec<Member>, Vec<String>), String> {
     let mut result = Vec::new();
     let mut notes = Vec::new();
@@ -692,13 +700,17 @@ fn parse_members(
                 .next()
                 .and_then(|prefix| prefix.split_ascii_whitespace().last())
                 .unwrap_or("");
-            let function = metadata.and_then(|table| table.get(&(class.into(), name.into(), kind.into())));
             let is_static = signature.split_ascii_whitespace().any(|w| w == "static");
-            let singleton = !is_static && !field && objects.contains(class);
+            let object = if is_static { None } else { managed.get(class) };
+            let constructor = object.is_some() && name == class && !field;
+            let method = if constructor { "<init>" } else { name };
+            let function = metadata.and_then(|table| table.get(&(class.into(), method.into(), kind.into())));
+            let singleton = !is_static && !field && objects.contains(class) && object.is_none();
             let member = (|| {
                 if !safe_class(name)
-                    || name.contains('.')
-                    || (!is_static && !singleton)
+                    || (!constructor && name.contains('.'))
+                    || (!is_static && !singleton && object.is_none())
+                    || (object.is_some() && name == "close")
                     || signature.contains("...")
                     || name == "main"
                     || function.is_some_and(|function| function.suspend)
@@ -706,7 +718,7 @@ fn parse_members(
                 {
                     return None;
                 }
-                let (declared_args, declared_result) = declaration_types(signature, name)?;
+                let (declared_args, declared_result) = declaration_types(signature, name, constructor)?;
                 let mut args = Vec::new();
                 if let Some(args_start) = kind.strip_prefix('(') {
                     kind = args_start;
@@ -714,7 +726,7 @@ fn parse_members(
                         args.push(signature_descriptor(&mut kind, declared, false, enums, records)?);
                     }
                     kind = kind.strip_prefix(')')?;
-                } else if !signature.split_ascii_whitespace().any(|w| w == "final") {
+                } else if object.is_none() && !signature.split_ascii_whitespace().any(|w| w == "final") {
                     return None;
                 }
                 let mut return_ty = signature_descriptor(&mut kind, declared_result, !field, enums, records)?;
@@ -728,7 +740,10 @@ fn parse_members(
                     for (i, ((name, mask), ty)) in function.params.iter().zip(args.iter_mut()).enumerate() {
                         *ty = ty.clone().refine(mask)?;
                         if name != "_"
-                            && !matches!(name.as_str(), "module" | "request" | "reply" | "success" | "failure")
+                            && !matches!(
+                                name.as_str(),
+                                "module" | "request" | "reply" | "success" | "failure" | "session"
+                            )
                             && carrot_syntax::token::TokenKind::keyword(name).is_none()
                             && reserved.insert(name.clone())
                         {
@@ -745,6 +760,8 @@ fn parse_members(
                     result: return_ty,
                     field,
                     singleton,
+                    object: object.cloned(),
+                    constructor,
                 })
             })();
             if let Some(member) = member {
@@ -888,6 +905,9 @@ fn compile(tools: &Tools, jars: &[PathBuf], cache: &Path, adapter: &Path, dispat
                 OsStr::new("-C"),
                 scratch.as_os_str(),
                 OsStr::new("CarrotMavenAdapter$Parser.class"),
+                OsStr::new("-C"),
+                scratch.as_os_str(),
+                OsStr::new("CarrotMavenAdapter$Handles.class"),
             ],
         )?;
         let data = fs::read(&archive).map_err(|e| format!("cannot read generated JVM adapter: {e}"))?;
@@ -902,6 +922,7 @@ pub(super) fn generate(
     cx: &Context<'_>,
     jars: &[PathBuf],
     selected: &[String],
+    objects: &[String],
     jdk: Option<&str>,
 ) -> Result<Generated, String> {
     let tools = Tools::new(jdk, cx.build)?;
@@ -983,7 +1004,40 @@ pub(super) fn generate(
     let enums = public_enums(&verbose);
     let kotlin = metadata::inspect(&tools, cx.cache, first, &classes)?;
     let records = public_records(&verbose, &enums, kotlin.as_ref());
-    let (members, notes) = parse_members(&dump, &enums, &records, kotlin.as_ref())?;
+    let mut managed = BTreeMap::new();
+    let mut used: BTreeSet<_> = enums
+        .values()
+        .map(|shape| shape.name.clone())
+        .chain(records.values().map(|shape| shape.name.clone()))
+        .collect();
+    for (i, object) in objects.iter().enumerate() {
+        let concrete = dump.lines().any(|line| {
+            line.starts_with("public ")
+                && line.ends_with('{')
+                && line.split_ascii_whitespace().any(|t| t == "class")
+                && !line.split_ascii_whitespace().any(|t| t == "abstract")
+                && class_name(line) == Some(object)
+        });
+        if !classes.contains(object) || !concrete || enums.contains_key(object) || records.contains_key(object) {
+            return Err(format!("Maven objects requires selected concrete, public non-record classes: {object:?}"));
+        }
+        let stem = object.rsplit('.').next().unwrap();
+        let mut name = format!("Jvm{stem}");
+        let mut salt = 0;
+        while !used.insert(name.clone()) {
+            name = format!("JvmObject{i}_{salt}_{stem}");
+            salt += 1;
+        }
+        if managed.insert(object.clone(), name).is_some() {
+            return Err(format!("Maven managed JVM class repeated: {object}"));
+        }
+    }
+    let (members, notes) = parse_members(&dump, &enums, &records, kotlin.as_ref(), &managed)?;
+    for class in managed.keys() {
+        if !members.iter().any(|member| member.class == *class && member.constructor) {
+            return Err(format!("Maven managed JVM class {class:?} has no unambiguous supported public constructor"));
+        }
+    }
     let api = cx.cache.join("maven-api.txt");
     atomic_write(&api, dump.as_bytes())?;
     let adapter = cx.cache.join("maven-adapter.jar");
@@ -1024,9 +1078,18 @@ pub(super) fn generate(
         }
         source.push_str("}\n\n");
     }
+    let mut object_scope = object::Scope::default();
+    let adapter_name = portable(&adapter)?;
+    if !managed.is_empty() {
+        object::Scope::header(&mut source, &managed, &portable(&tools.java)?, &adapter_name);
+    }
     let mut dispatch = Vec::new();
     let mut published = BTreeSet::new();
     for (i, member) in members.into_iter().enumerate() {
+        if let Some(owner) = &member.object {
+            dispatch.push(object_scope.method(&mut source, &member, owner, &adapter_name, i));
+            continue;
+        }
         let owner = member.class.rsplit('.').next().unwrap();
         // Keep Kotlin top-level functions as short as module-level Python/JavaScript bindings.
         let preferred = if owner.ends_with("Kt") {
@@ -1067,7 +1130,10 @@ pub(super) fn generate(
                 | "where"
                 | "while"
         );
-        let name = if !fallback && published.insert(preferred.clone()) {
+        let name = if !fallback
+            && (managed.is_empty() || preferred != "open_session")
+            && published.insert(preferred.clone())
+        {
             preferred
         } else {
             // Reserve every final spelling, including for collisions differing only in camel-case.
@@ -1166,6 +1232,7 @@ pub(super) fn generate(
             dispatch.push(format!("            case \"op_{i}\" -> {expression};"));
         }
     }
+    object_scope.end(&mut source);
     if cx.build && !dispatch.is_empty() {
         let inputs = format!(
             "{source}\n{}\n{}\n{}",

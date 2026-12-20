@@ -108,6 +108,26 @@ function parameters(ts) {
   return args.length <= 64 ? args : null;
 }
 
+function genericChoices(tokens) {
+  // Specialize a closed primitive bound rather than claiming the entire TS
+  // generic/conditional type system is representable on the JSON bridge.
+  const name = tokens[0]?.value;
+  if (!ident.test(name ?? "") || tokens[1]?.value !== "extends") return null;
+  const variants = split(tokens.slice(2), ["|"]).map(trim);
+  if (!variants.length || variants.length > 3 || variants.some(v => !["string","number","boolean"].includes(v))) return null;
+  return [...new Set(variants)].map(kind => new Map([[name,{kind}]]));
+}
+
+function signatureSuffix(args) {
+  function tag(type) {
+    if (type.kind === "record") return declarationName(type.name);
+    if (type.kind === "array" || type.kind === "option") return type.kind + "_" + tag(type.item);
+    if (type.kind === "Uint8Array" || type.kind === "ArrayBuffer") return "bytes";
+    return type.kind;
+  }
+  return args.length ? args.map(arg => tag(arg.type) + (arg.optional ? "_default" : "")).join("_") : "no_args";
+}
+
 function structFields(ts) {
   const fields = [];
   for (let bits of split(ts, [";", ","])) {
@@ -205,10 +225,20 @@ export function declarations(text, {path = "index.d.ts"} = {}) {
       if (kind === "function" || kind === "const" || kind === "let" || kind === "var" || kind === "type") {
         const end = statementEnd(items, i + 2);
         let args = [], type = null, reason = "unrepresentable signature", constant = kind !== "function";
-        if (kind === "function" && items[i + 2]?.value === "(") {
-          const [argsRaw, next] = block(items, i + 2);
-          args = parameters(argsRaw);
-          if (items[next]?.value === ":") type = rawType(items.slice(next + 1, end));
+        let choices = [new Map()];
+        if (kind === "function") {
+          let start = i + 2;
+          if (items[start]?.value === "<") {
+            const [generic,next] = block(items,start);
+            choices = genericChoices(generic);
+            start = next;
+            if (!choices) reason = "generic declaration is not a closed primitive bound";
+          }
+          if (choices && items[start]?.value === "(") {
+            const [argsRaw,next] = block(items,start);
+            args = parameters(argsRaw);
+            if (items[next]?.value === ":") type = rawType(items.slice(next + 1,end));
+          }
         } else if (kind === "const" && items[i + 2]?.value === ":") {
           if (items[i + 3]?.value === "(") {
             const [argsRaw,next] = block(items,i + 3);
@@ -229,9 +259,9 @@ export function declarations(text, {path = "index.d.ts"} = {}) {
             if (v) aliases.set(name, v);
           }
           if (exported && !records.has(name) && !aliases.has(name)) note(first.line, name, "unsupported type alias");
-        } else if (kind === "function") reason = "generic or overloaded declaration skipped";
+        }
         if (kind !== "type") {
-          functions.push({local, name, exported, defaultExport, args, type, reason, constant, ...origin});
+          functions.push({local, name, exported, defaultExport, args, type, reason, constant, choices, ...origin});
         }
         i = end + (items[end]?.value === ";" ? 1 : 0);
         continue;
@@ -248,10 +278,11 @@ export function declarations(text, {path = "index.d.ts"} = {}) {
   }
   collect(xs);
 
-  function mapped(t, seen = new Set()) {
+  function mapped(t, seen = new Set(), substitutions = new Map()) {
     if (!t) return null;
     if (Object.hasOwn(primitive, t.kind) || t.kind === "void") return t;
     if (t.kind === "named") {
+      if (substitutions.has(t.name)) return substitutions.get(t.name);
       if (seen.has(t.name) || seen.size > 24) return null;
       const next = new Set(seen).add(t.name);
       if (aliases.has(t.name)) return mapped(aliases.get(t.name), next);
@@ -262,35 +293,52 @@ export function declarations(text, {path = "index.d.ts"} = {}) {
       return {kind: "record", name: record.name, fields, docs: record.docs,
         origin: {file: record.file, line: record.line, column: record.column}};
     }
-    const inner = mapped(t.item, seen);
+    const inner = mapped(t.item, seen, substitutions);
     if (!inner || (t.kind !== "promise" && (containsVoid(inner) || inner.kind === "promise"))) return null;
     return {kind: t.kind, item: inner};
   }
 
-  const items = [], names = new Set(), overloads = new Map();
+  const candidates = [], overloads = new Map();
   for (const f of functions) {
     const path = f.local.join(".");
-    overloads.set(path, (overloads.get(path) ?? 0) + 1);
+    overloads.set(path, (overloads.get(path) ?? 0) + (f.choices?.length ?? 1));
   }
   for (const f of functions) {
     if (!f.exported && f.local.length === 1 && !exportedAssignments.has(f.name) && exportEqual !== f.name) continue;
     const path = f.defaultExport || f.local[0] === exportEqual ? ["default", ...f.local.slice(1)] :
       [exportedAssignments.get(f.local[0]) ?? f.local[0], ...f.local.slice(1)];
-    const name = declarationName(f.defaultExport || path.length === 1 && f.local[0] === exportEqual ? f.name : path.join("_"));
+    const base = declarationName(f.defaultExport || path.length === 1 && f.local[0] === exportEqual ? f.name : path.join("_"));
     const count = overloads.get(f.local.join("."));
-    const args = f.args?.map(a => ({...a, type: mapped(a.type)}));
-    const result = mapped(f.type);
-    if (!name || ["npm_entry_path", "NpmPending", "poll_npm_ticket"].includes(name) || !result || !args || count !== 1 || args.some(a => !a.type || containsVoid(a.type) || a.type.kind === "promise")) {
-      note(f.line, f.local.join("."), count !== 1 ? "overloads require an explicit adapter" : f.reason);
-    } else if (names.has(name)) {
-      note(f.line, f.local.join("."), "binding name collision");
-    } else {
-      names.add(name);
-      items.push({name, path, args, result: result.kind === "promise" ? result.item : result, constant: f.constant, docs: f.docs,
-        origin: {file: f.file, line: f.line, column: f.column}});
+    if (!base || ["npm_entry_path", "NpmPending", "poll_npm_ticket"].includes(base) || !f.choices) {
+      note(f.line, f.local.join("."), f.reason);
+      continue;
     }
-    if (items.length > MAX_ITEMS) throw new Error("npm declaration exposes too many bindings");
+    for (const substitutions of f.choices) {
+      const args = f.args?.map(a => ({...a, type: mapped(a.type, new Set(), substitutions)}));
+      const result = mapped(f.type, new Set(), substitutions);
+      if (!result || !args || args.some(a => !a.type || containsVoid(a.type) || a.type.kind === "promise")) {
+        note(f.line, f.local.join("."), f.reason);
+        continue;
+      }
+      const suffix = count > 1 ? signatureSuffix(args) : null;
+      const name = suffix ? base + "_" + suffix : base;
+      if (name.length > 128) {
+        note(f.line, f.local.join("."), "generated declaration name is too long");
+        continue;
+      }
+      const doc = [f.docs, suffix ? "TypeScript overload of `" + path.join(".") + "`." : ""].filter(Boolean).join("\n");
+      candidates.push({name, path, args, suffix, result:result.kind === "promise" ? result.item : result,
+        constant:f.constant, docs:doc, origin:{file:f.file,line:f.line,column:f.column}});
+      if (candidates.length > MAX_ITEMS) throw new Error("npm declaration exposes too many bindings");
+    }
   }
+  const occurrences = new Map();
+  for (const item of candidates) occurrences.set(item.name, (occurrences.get(item.name) ?? 0) + 1);
+  const items = candidates.filter(item => {
+    if (occurrences.get(item.name) === 1) return true;
+    note(item.origin.line, item.name, "indistinguishable overload or binding collision; use an explicit adapter");
+    return false;
+  });
   const registered = new Map();
   const collectRecords = t => {
     if (t.kind === "record" && !registered.has(t.name)) {
@@ -334,7 +382,9 @@ export function carrotBindings(bindings, {alias, browser, adapter, node, entryPa
     "/// Use a Node/Bun host adapter for APIs needing objects, callbacks or persistent state.",
     `fn npm_entry_path(): str { ${ctLiteral(entryPath)} }`, "");
   if (expressFacade) out.push(
-    "use javascript.express.{Application, ExpressError, Method, NameValue, Request, Response, Server}",
+    "use javascript.express as js_express",
+    ...["Application","ExpressError","Method","NameValue","Request","Response","Server"].map(t =>
+      "type " + t + " = js_express." + t),
     "",
     "/// Create a native Express 5 app using this locked package. Carrot owns callbacks and the listener lifecycle.",
     `fn application(): Result<Application, ExpressError> { Application.new(${ctLiteral(node)}, npm_entry_path()) }`,

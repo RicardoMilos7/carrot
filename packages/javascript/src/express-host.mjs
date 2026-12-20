@@ -1,12 +1,13 @@
 /** A private framed bridge. Live Express objects remain in this child only. */
 import { randomUUID } from "node:crypto";
-import { readFile, lstat } from "node:fs/promises";
-import { isAbsolute } from "node:path";
+import { readFile, lstat, unlink } from "node:fs/promises";
+import { dirname, isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Console } from "node:console";
 
 const BODY_LIMIT = 65536;
 const FRAME_LIMIT = 512 * 1024;
+const CONTROL_LIMIT = 192;
 const MAX_PENDING = 16;
 const DEADLINE = 10_000;
 const utf8 = new TextDecoder("utf-8", {fatal:true});
@@ -45,7 +46,7 @@ async function main(modulePath, configPath) {
   const app = express();
   const session = randomUUID();
   const queue = [];
-  let active, listener, shuttingDown = false, lastId = 0, pending = 0, admitted = 0;
+  let wire, listener, shuttingDown = false, demand = false, lastId = 0, pending = 0, admitted = 0;
   let pieces = [], frameBytes = 0;
 
   function send(frame) {
@@ -65,23 +66,25 @@ async function main(modulePath, configPath) {
       if (body === undefined || [204,304].includes(status)) item.response.end();
       else item.response.send(body);
     }
-    if (active === item) active = undefined;
-    else {
-      const queued = queue.indexOf(item);
-      if (queued >= 0) queue.splice(queued,1);
-    }
+    const queued = queue.indexOf(item);
+    if (queued >= 0) queue.splice(queued,1);
     pump();
   }
   function pump() {
-    if (shuttingDown || active || process.stdout.writableNeedDrain || !queue.length) return;
+    if (shuttingDown || !demand || wire || process.stdout.writableNeedDrain || !queue.length) return;
     const item = queue.shift();
-    active = item;
-    if (!send({version:1,event:"request",port:0,request:item.snapshot})) finish(item,413);
+    demand = false;
+    wire = {item,claimed:false};
+    if (!send({version:1,event:"offer",session,id:item.snapshot.id,port:0,request:item.snapshot})) {
+      wire = undefined;
+      finish(item,413);
+      send({version:1,event:"expired",session,id:item.snapshot.id,port:0,request:null});
+    }
   }
   function shutdown(code) {
     if (shuttingDown) return;
     shuttingDown = true;
-    if (active) finish(active,503);
+    if (wire) finish(wire.item,503);
     while (queue.length) finish(queue.shift(),503);
     if (!listener) return process.exit(code);
     listener.close(() => process.exit(code));
@@ -89,18 +92,72 @@ async function main(modulePath, configPath) {
     setTimeout(() => process.exit(code),250).unref();
   }
 
-  function reply(frame) {
-    if (frame?.version !== 1 || frame.session !== session || !Number.isInteger(frame.id) ||
-        frame.id < 1 || frame.id > lastId || !Number.isInteger(frame.status) ||
-        frame.status < 200 || frame.status > 599 || !contentTypes.has(frame.kind) ||
-        typeof frame.body !== "string" || Buffer.byteLength(frame.body) > BODY_LIMIT) {
-      throw new Error("invalid Express response frame");
+  async function control(frame) {
+    if (frame?.version !== 1 || frame.session !== session || !Number.isInteger(frame.id)
+        || frame.id < 0 || frame.id > lastId) throw new Error("invalid Express control frame");
+    if (frame.op === "pull" && frame.id === 0 && !demand && !wire) {
+      demand = true;
+      pump();
+      return;
     }
-    // Requests can be aborted or expire while their callback is running.
-    // A reply for such an old ticket cannot complete the current response.
-    if (!active || active.snapshot.id !== frame.id) return;
-    if (frame.kind === "json" && ![204,304].includes(frame.status)) JSON.parse(frame.body);
-    finish(active,frame.status,frame.kind,frame.body);
+    if (!wire || wire.item.snapshot.id !== frame.id) throw new Error("stale Express wire ticket");
+    const {item,claimed} = wire;
+    if (frame.op === "claim" && !claimed) {
+      // Only a successful claim permits application side effects. An offered
+      // request can be declined if its HTTP client expired before claiming it.
+      const granted = !item.finished && !item.response.destroyed;
+      if (granted) wire.claimed = true;
+      else {
+        wire = undefined;
+        finish(item,499);
+      }
+      send({version:1,event:granted ? "granted" : "expired",session,id:frame.id,port:0,request:null});
+      return;
+    }
+    if (frame.op !== "reply" || !claimed || !Number.isInteger(frame.bytes)
+        || frame.bytes < 1 || frame.bytes > FRAME_LIMIT) throw new Error("invalid Express reply control");
+    // All pipe controls are well below PIPE_BUF/the Windows pipe capacity.
+    // Response payloads aren't written into a pipe that a stopped child could stop draining.
+    const path = join(dirname(configPath),"reply-" + frame.id + ".json");
+    const info = await lstat(path);
+    if (!info.isFile() || info.size !== frame.bytes) throw new Error("invalid Express reply file");
+    const body = await readFile(path);
+    await unlink(path);
+    if (body.length !== frame.bytes) throw new Error("Express reply size changed during transfer");
+    const value = JSON.parse(utf8.decode(body));
+    if (value?.version !== 1 || value.session !== session || value.id !== frame.id || !Number.isInteger(value.status)
+        || value.status < 200 || value.status > 599 || !contentTypes.has(value.kind)
+        || typeof value.body !== "string" || Buffer.byteLength(value.body) > BODY_LIMIT) {
+      throw new Error("invalid Express response payload");
+    }
+    if (value.kind === "json" && ![204,304].includes(value.status)) JSON.parse(value.body);
+    wire = undefined;
+    finish(item,value.status,value.kind,value.body);
+  }
+
+  async function readControls() {
+    try {
+      for await (const chunk of process.stdin) {
+        for (let at = 0; at < chunk.length;) {
+          const atLf = chunk.indexOf(10,at);
+          const end = atLf === -1 ? chunk.length : atLf;
+          const segment = chunk.subarray(at,end);
+          frameBytes += segment.length;
+          if (frameBytes > CONTROL_LIMIT) throw new Error("oversized Express control frame");
+          pieces.push(segment);
+          if (atLf === -1) break;
+          const text = utf8.decode(Buffer.concat(pieces,frameBytes));
+          pieces = [];
+          frameBytes = 0;
+          await control(JSON.parse(text));
+          at = end + 1;
+        }
+      }
+      shutdown(frameBytes ? 1 : 0);
+    } catch (error) {
+      console.error("Express bridge:",error.message);
+      shutdown(1);
+    }
   }
 
   app.disable("x-powered-by");
@@ -147,40 +204,18 @@ async function main(modulePath, configPath) {
   });
   process.stdout.on("drain",pump);
   process.stdout.on("error",() => shutdown(1));
-  process.stdin.on("error",() => shutdown(1));
-  process.stdin.on("end",() => shutdown(frameBytes ? 1 : 0));
-  process.stdin.on("data",chunk => {
-    try {
-      for (let at = 0; at < chunk.length;) {
-        const atLf = chunk.indexOf(10,at);
-        const end = atLf === -1 ? chunk.length : atLf;
-        const segment = chunk.subarray(at,end);
-        frameBytes += segment.length;
-        if (frameBytes > FRAME_LIMIT) throw new Error("oversized Express response frame");
-        pieces.push(segment);
-        if (atLf === -1) return;
-        const text = utf8.decode(Buffer.concat(pieces,frameBytes));
-        pieces = [];
-        frameBytes = 0;
-        reply(JSON.parse(text));
-        at = end + 1;
-      }
-    } catch (error) {
-      console.error("Express bridge:",error.message);
-      shutdown(1);
-    }
-  });
   listener = app.listen({host:"127.0.0.1",port:config.port},() => {
     listener.maxConnections = 32;
     listener.requestTimeout = DEADLINE;
     listener.headersTimeout = DEADLINE;
     listener.setTimeout(DEADLINE);
-    send({version:1,event:"ready",port:listener.address().port,request:null});
+    send({version:1,event:"ready",session,id:0,port:listener.address().port,request:null});
   });
   listener.on("error",error => {
     console.error("Express listener:",error.code ?? error.message);
     shutdown(1);
   });
+  await readControls();
 }
 
 main(process.argv[2],process.argv[3]).catch(error => {

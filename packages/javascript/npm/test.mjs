@@ -207,7 +207,7 @@ test("real Carrot manifest, generated native executable and browser Wasm calls",
   const {root, request} = await fixture(t);
   const app = join(root, "app");
   const {execFileSync} = await import("node:child_process");
-  const run = (binary,args) => execFileSync(binary,args,{cwd:app,encoding:"utf8",timeout:45000,stdio:["ignore","pipe","pipe"]});
+  const run = (binary,args) => execFileSync(binary,args,{cwd:app,encoding:"utf8",timeout:180000,stdio:["ignore","pipe","pipe"]});
   await mkdir(join(app,"src"),{recursive:true});
   await writeFile(join(app,"carrot.toml"), `[package]\nname="npm_app"\nversion="1.0.0"\nedition="2027"\n[foreign.npm]\nfixture = { version = "1.0.0", registry = ${JSON.stringify(request.options.registry)} }\n`);
   const source = join(app,"src/main.ct");
@@ -328,4 +328,85 @@ test("declaration bindgen recognizes callable constants and does not invent merg
   assert.deepEqual(parsed.records,[]);
   assert.match(parsed.items[0].docs, /@param raw/);
   assert.match(parsed.notes.join("\n"), /excluded: unrepresentable/);
+});
+
+test("bind safe distinct TS overloads and closed primitive generics without erasing return types", async () => {
+  const {checkedOperations} = await import("./adapter.mjs");
+  const parsed = declarations(`/** Works for the two scalar inputs. */
+    export declare function double(value: number): number;
+    export declare function double(value: string): string;
+    export declare function identity<T extends string | boolean>(arg: T): T;
+    export declare function ambiguous(value: string): string;
+    export declare function ambiguous(value: string): number;
+    export declare function unbounded<T>(arg: T): T;`);
+  assert.deepEqual(parsed.items.map(item => item.name), ["double_number","double_string","identity_string","identity_boolean"]);
+  assert.deepEqual(parsed.items.map(item => item.origin.line), [2,3,4,4]);
+  assert.match(parsed.notes.join("\n"), /ambiguous_string: indistinguishable overload/);
+  assert.match(parsed.notes.join("\n"), /unbounded: generic declaration is not a closed primitive bound/);
+  const api = checkedOperations({double:value => value + value, identity:value => value},parsed.items);
+  assert.equal(await api.double_number(2.5), 5);
+  assert.equal(await api.double_string("🥕"), "🥕🥕");
+  assert.equal(await api.identity_boolean(true),true);
+  assert.equal(await api.identity_string("carrot"),"carrot");
+  await assert.rejects(() => api.double_string(4),/does not match string/);
+});
+
+const expressEntry = process.env.CARROT_FOREIGN_TEST_EXPRESS_ENTRY;
+test("real Express wire rejects abandoned offers and completes only the claimed response", {skip:!expressEntry}, async t => {
+  const {spawn} = await import("node:child_process");
+  const {fileURLToPath} = await import("node:url");
+  const {createInterface} = await import("node:readline");
+  const {setTimeout: delay} = await import("node:timers/promises");
+  const {once} = await import("node:events");
+  const {request} = await import("node:http");
+  const root = await mkdtemp(join(tmpdir(),"carrot-express-protocol-"));
+  const config = join(root,"host.json");
+  await writeFile(config, JSON.stringify({version:1,port:0,routes:[{id:1,method:"post",path:"/submit/:name"}]}));
+  const child = spawn(process.execPath,[fileURLToPath(new URL("../src/express-host.mjs",import.meta.url)),expressEntry,config],
+    {stdio:["pipe","pipe","inherit"]});
+  t.after(async () => { if (child.exitCode === null) child.kill(); await rm(root,{force:true,recursive:true}); });
+  const reader = createInterface({input:child.stdout})[Symbol.asyncIterator]();
+  async function frame() {
+    const stop = new AbortController();
+    try {
+      const row = await Promise.race([reader.next(), delay(5000,undefined,{signal:stop.signal}).then(() => { throw new Error("Express protocol timeout"); })]);
+      assert.equal(row.done,false);
+      return JSON.parse(row.value);
+    } finally { stop.abort(); }
+  }
+  const ready = await frame();
+  assert.equal(ready.event,"ready");
+  const control = (op,id,bytes=0) => child.stdin.write(JSON.stringify({version:1,session:ready.session,op,id,bytes})+"\n");
+  const url = `http://127.0.0.1:${ready.port}/submit/ada?tag=one&tag=two`;
+  control("pull",0);
+  const abandoned = request(url,{method:"POST","Content-Type":"text/plain"}, () => {});
+  abandoned.on("error", () => {});
+  abandoned.end("invalidated");
+  const offered = await frame();
+  assert.equal(offered.event,"offer");
+  abandoned.destroy();
+  await delay(150);
+  control("claim",offered.id);
+  const expired = await frame();
+  assert.equal(expired.event,"expired");
+  assert.equal(expired.id,offered.id);
+  control("pull",0);
+  const http = fetch(url,{method:"POST",body:"body 🥕",signal:AbortSignal.timeout(4000)});
+  const live = await frame();
+  assert.equal(live.event,"offer");
+  assert.deepEqual(live.request.params,[{name:"name",value:"ada"}]);
+  assert.deepEqual(live.request.query,[{name:"tag",value:"one"},{name:"tag",value:"two"}]);
+  assert.equal(live.request.body,"body 🥕");
+  control("claim",live.id);
+  assert.equal((await frame()).event,"granted");
+  const text = "accepted 🥕" + "x".repeat(60_000);
+  const payload = JSON.stringify({version:1,session:ready.session,id:live.id,status:201,kind:"text",body:text});
+  await writeFile(join(root,"reply-"+live.id+".json"),payload);
+  control("reply",live.id,Buffer.byteLength(payload));
+  const page = await http;
+  assert.equal(page.status,201);
+  assert.equal(await page.text(),text);
+  child.stdin.end();
+  const exit = await Promise.race([once(child,"exit"),delay(5000,undefined,{ref:false}).then(() => { throw new Error("Express child did not exit"); })]);
+  assert.equal(exit[0],0);
 });

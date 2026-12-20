@@ -720,7 +720,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
     if cx.target.contains("-android") {
         return Err("Maven JVM adapters are not supported on Android".into());
     }
-    let allowed = ["repository", "classifier", "variant", "exclusions", "classes", "jdk", "checksums"];
+    let allowed = ["repository", "classifier", "variant", "exclusions", "classes", "objects", "jdk", "checksums"];
     if let Some(key) = dep.options.keys().find(|name| !allowed.contains(&name.as_str())) {
         return Err(format!("unknown Maven dependency option {key:?}"));
     }
@@ -739,7 +739,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
         reviewed: reviewed_checksums(options(dep, "checksums")?)?,
     };
     let jars = resolver.graph(root, option(dep, "variant")?, exclusions(options(dep, "exclusions")?)?)?;
-    let out = bind::generate(dep, cx, &jars, options(dep, "classes")?, option(dep, "jdk")?)?;
+    let out = bind::generate(dep, cx, &jars, options(dep, "classes")?, options(dep, "objects")?, option(dep, "jdk")?)?;
     resolver.inputs.extend(out.inputs);
     Ok(Prepared {
         source: out.source,

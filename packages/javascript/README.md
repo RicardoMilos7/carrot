@@ -208,3 +208,20 @@ Importing an npm package into your app executes that package, so use packages
 you trust; fetching, checking, and indexing do not execute package code.
 
 Run resolver and transport checks with `node --test packages/javascript/npm/test.mjs`.
+
+
+For Express 5, `[foreign.npm]` additionally provides a curated
+`express.application()` builder. `app.get("/posts")` returns a typed route ID;
+`app.listen(0)` owns an ephemeral loopback listener. Its `Server.handle_next`
+runs a normal Carrot callback against a persistent, caller-owned model.
+The callback never travels to JavaScript. For advanced dispatch, use
+`Server.next` and `Server.reply` with the specific `Request` ticket; the
+same ticket cannot be answered twice or from a different server. This is
+not an automatic bridge for arbitrary JS object graphs or callback APIs.
+See the [real native Express app in both directions](../../examples/foreign-social/express/README.md).
+
+Distinct TypeScript overloads get names such as `format_number` and
+`format_string`, with their original documentation and source positions.
+A generic function with one type parameter limited to a closed union of
+primitives can get these same specializations. Indistinguishable
+signatures and unconstrained/conditional generics require an adapter.

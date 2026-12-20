@@ -5,8 +5,11 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.LinkOption;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -15,8 +18,10 @@ import java.util.function.Function;
 final class CarrotMavenAdapter {
     static final int LIMIT = 1024 * 1024;
 
-    private static Object dispatch(String operation, Map<?, ?> args) throws Throwable {
+    private static Object dispatch(Handles handles, String operation, Map<?, ?> args) throws Throwable {
         return switch (operation) {
+            case "release" -> requireHandles(handles).remove(args.get("arg0"));
+            case "shutdown" -> requireHandles(handles).closeAll();
 /*CARROT_DISPATCH*/
             default -> throw new IllegalArgumentException("unknown operation");
         };
@@ -142,13 +147,55 @@ final class CarrotMavenAdapter {
         } else throw new IllegalArgumentException("unsupported return shape");
     }
 
-    public static void main(String[] args) throws Throwable {
-        if (args.length != 3 || !args[0].matches("op_[0-9]+"))
-            throw new IllegalArgumentException("expected operation, input, and output");
-        byte[] raw;
-        try (var input = Files.newInputStream(Path.of(args[1]))) {
-            raw = input.readNBytes(LIMIT + 1);
+    private static Handles requireHandles(Handles handles) {
+        if (handles == null) throw new IllegalStateException("operation requires a JVM session");
+        return handles;
+    }
+
+    private static final class Handles {
+        private final Map<Long, Object> values = new LinkedHashMap<>();
+        private final IdentityHashMap<Object, Long> ids = new IdentityHashMap<>();
+        private long next = 1;
+
+        long add(Object value) {
+            if (value == null) throw new IllegalArgumentException("cannot create a null JVM handle");
+            Long existing = ids.get(value);
+            if (existing != null) return existing;
+            if (values.size() >= 256 || next == Long.MAX_VALUE)
+                throw new IllegalStateException("JVM live-handle limit reached");
+            long id = next++;
+            values.put(id, value);
+            ids.put(value, id);
+            return id;
         }
+
+        <T> T get(Object key, Class<T> type) {
+            Object value = values.get(integral(key, 1, Long.MAX_VALUE));
+            if (!type.isInstance(value)) throw new IllegalArgumentException("stale or wrong-type JVM handle");
+            return type.cast(value);
+        }
+
+        boolean remove(Object key) throws Exception {
+            Object value = values.remove(integral(key, 1, Long.MAX_VALUE));
+            if (value == null) throw new IllegalArgumentException("stale JVM handle");
+            ids.remove(value);
+            if (value instanceof AutoCloseable closeable) closeable.close();
+            return true;
+        }
+
+        boolean closeAll() throws Exception {
+            Exception failure = null;
+            List<Long> order = new ArrayList<>(values.keySet());
+            for (int i = order.size(); i > 0; i--) {
+                try { remove(order.get(i - 1)); }
+                catch (Exception exception) { if (failure == null) failure = exception; }
+            }
+            if (failure != null) throw failure;
+            return true;
+        }
+    }
+
+    private static byte[] reply(Handles handles, String operation, byte[] raw) throws Throwable {
         if (raw.length > LIMIT) throw new IOException("request exceeds 1 MiB");
         String text = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(raw)).toString();
         Parser parser = new Parser(text);
@@ -160,7 +207,7 @@ final class CarrotMavenAdapter {
         Object response = null;
         Exception failure = null;
         try {
-            response = dispatch(args[0], arguments);
+            response = dispatch(handles, operation, arguments);
         } catch (Exception exception) {
             failure = exception;
         }
@@ -183,7 +230,56 @@ final class CarrotMavenAdapter {
         }
         byte[] bytes = json.toString().getBytes(StandardCharsets.UTF_8);
         if (bytes.length > LIMIT) throw new IOException("response exceeds 1 MiB");
-        Files.write(Path.of(args[2]), bytes, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+        return bytes;
+    }
+
+    private static byte[] request(Path input, int limit) throws IOException {
+        try (var stream = Files.newInputStream(input, LinkOption.NOFOLLOW_LINKS)) {
+            return stream.readNBytes(limit + 1);
+        }
+    }
+
+    private static void session(Path directory) throws Throwable {
+        var handles = new Handles();
+        Path incoming = directory.resolve("request.ready");
+        Path outgoing = directory.resolve("response.ready");
+        Path publishing = directory.resolve("response.tmp");
+        int delay = 1;
+        try {
+            for (;;) {
+                if (!Files.isRegularFile(incoming, LinkOption.NOFOLLOW_LINKS)) {
+                    Thread.sleep(delay);
+                    delay = Math.min(delay * 2, 8);
+                    continue;
+                }
+                delay = 1;
+                byte[] raw = request(incoming, LIMIT + 129);
+                Files.delete(incoming);
+                int header = 0;
+                while (header < raw.length && raw[header] != 10 && header < 129) header++;
+                if (header >= 129 || header == raw.length) throw new IOException("invalid session request header");
+                String operation = new String(raw, 0, header, StandardCharsets.US_ASCII);
+                if (!operation.matches("op_[0-9]+|release|shutdown")) throw new IOException("unknown session operation");
+                byte[] data = java.util.Arrays.copyOfRange(raw, header + 1, raw.length);
+                byte[] response = reply(handles, operation, data);
+                Files.write(publishing, response, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+                Files.move(publishing, outgoing, StandardCopyOption.ATOMIC_MOVE);
+                if (operation.equals("shutdown")) return;
+            }
+        } finally {
+            handles.closeAll();
+        }
+    }
+
+    public static void main(String[] args) throws Throwable {
+        if (args.length == 2 && args[0].equals("--session")) {
+            session(Path.of(args[1]));
+            return;
+        }
+        if (args.length != 3 || !args[0].matches("op_[0-9]+"))
+            throw new IllegalArgumentException("expected operation, input, and output");
+        byte[] response = reply(null, args[0], request(Path.of(args[1]), LIMIT));
+        Files.write(Path.of(args[2]), response, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
     }
 
     private static final class Parser {

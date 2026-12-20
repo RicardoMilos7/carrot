@@ -39,7 +39,7 @@ def verify(carrot, work):
     write_package(
         transport,
         "transport",
-        'use hello.greeting\nfn reply(): String { greeting("hello").unwrap() }\n',
+        'use hello.greeting\nfn reply(): String { greeting("hello".to_string()).unwrap() }\n',
         f'[foreign.npm]\nhello = {{ package = "carrot-probe", version = "^1.2", registry = "{mirror.as_uri()}/" }}\n',
     )
     write_package(
@@ -56,7 +56,7 @@ def verify(carrot, work):
     env = {
         **os.environ,
         "CARROT_HOME": str(work / "carrot-home"),
-        "CARROT_PACKAGES": str(ROOT / "packages"),
+        "CARROT_PACKAGES": os.environ.get("CARROT_PACKAGES", str(ROOT / "packages")),
         "CARROT_JOBS": "1",
         "CARROT_FOREIGN_TEST_MARKER": str(work / "executed.txt"),
     }
@@ -99,7 +99,7 @@ def verify_workspace(carrot, work):
         write_package(
             path,
             name,
-            'use hello.greeting\nfn main() { let _ = greeting("workspace") }\n',
+            'use hello.greeting\nfn main() { let _ = greeting("workspace".to_string()) }\n',
             f'[foreign.npm]\nhello = {{ package = "carrot-probe", version = "{version}", {alias} }}\n',
         )
         (path / "src" / "lib.ct").rename(path / "src" / "main.ct")
@@ -107,7 +107,7 @@ def verify_workspace(carrot, work):
     env = {
         **os.environ,
         "CARROT_HOME": str(work / "workspace-home"),
-        "CARROT_PACKAGES": str(ROOT / "packages"),
+        "CARROT_PACKAGES": os.environ.get("CARROT_PACKAGES", str(ROOT / "packages")),
         "CARROT_JOBS": "1",
         "CARROT_FOREIGN_TEST_MARKER": str(work / "workspace-executed.txt"),
     }

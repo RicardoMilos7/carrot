@@ -253,21 +253,25 @@ fn rust_placeholder_explains_a_trusted_build_instead_of_repeating_fetch() {
 
 #[test]
 fn an_unprepared_alias_does_not_suggest_unrelated_official_members() {
-    let project = Project::new("crates");
-    let manifest = project.root().join("carrot.toml");
-    let text = fs::read_to_string(&manifest).unwrap().replace("foreign_math", "json");
-    fs::write(manifest, text).unwrap();
-    let mut client = Client::new(&[project.root()]);
-    let uri = project.open(&mut client);
-    let source = "use json\n\nfn main() {\n    json.\n}\n";
-    client.change(&uri, 2, source);
+    // `json` is official and `fs` is prelude. Neither is the declared external module.
+    for (alias, unrelated) in [("json", "from_str"), ("fs", "read")] {
+        let project = Project::new("crates");
+        let manifest = project.root().join("carrot.toml");
+        let text = fs::read_to_string(&manifest).unwrap().replace("foreign_math", alias);
+        fs::write(manifest, text).unwrap();
+        let mut client = Client::new(&[project.root()]);
+        let uri = project.open(&mut client);
+        let source = format!("use {alias}\n\nfn main() {{\n    {alias}.\n}}\n");
+        client.change(&uri, 2, &source);
 
-    let import = client.call("textDocument/completion", client.at(&uri, source, "use json", 0, 7));
-    let choice = import.get("items").as_array().iter().find(|i| i.get("label").as_str() == Some("json")).unwrap();
-    assert_eq!(choice.get("detail").as_str(), Some("foreign dependency (bindings unavailable)"));
-    let members = client.call("textDocument/completion", client.at(&uri, source, "json.", 0, 5));
-    assert!(!labels(&members).contains(&"from_str"), "{}", members.to_text());
-    assert_eq!(client.shutdown(), 0);
+        let import = client.call("textDocument/completion", client.at(&uri, &source, "use ", 0, 4));
+        let choice = import.get("items").as_array().iter().find(|i| i.get("label").as_str() == Some(alias)).unwrap();
+        assert_eq!(choice.get("detail").as_str(), Some("foreign dependency (bindings unavailable)"));
+        let qualifier = format!("{alias}.");
+        let members = client.call("textDocument/completion", client.at(&uri, &source, &qualifier, 0, qualifier.len()));
+        assert!(!labels(&members).contains(&unrelated), "{}", members.to_text());
+        assert_eq!(client.shutdown(), 0);
+    }
 }
 
 #[test]

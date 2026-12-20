@@ -646,8 +646,12 @@ pub fn known_type(ty: &str) -> bool {
 /// A module of the package or of a dependency named `name`, or else the standard-library module the prelude binds to
 /// that name (`env`, `fs`).
 pub fn std_module(p: &Package, package: usize, name: &str) -> Option<String> {
-    p.module_file(package, &[name.to_string()])
-        .or_else(|| p.module_file(package, &["std".to_string(), name.to_string()]))
+    p.module_file(package, &[name.to_string()]).or_else(|| {
+        if p.foreign_aliases(package).is_some_and(|aliases| aliases.contains(name)) {
+            return None;
+        }
+        p.module_file(package, &["std".to_string(), name.to_string()])
+    })
 }
 
 /// `List<i32>` -> `List`; `&mut Rect` -> `Rect`; `impl Iterator<i32>` -> `Iterator`.

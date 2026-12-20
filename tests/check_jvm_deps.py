@@ -8,6 +8,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from foreign.lsp_probe import verify_callable
+
 ROOT = Path(__file__).resolve().parents[1]
 JAVA = """
 package sample;
@@ -54,10 +56,27 @@ fun exactList(numbers: List<Long>): List<Long> = numbers
 @JvmRecord
 data class NullableEntry(val title: String?)
 fun echoNullableEntry(entry: NullableEntry): NullableEntry = entry
+class Counter(var value: Long) : AutoCloseable {
+    fun add(delta: Long): Long {
+        require(delta >= 0)
+        value = Math.addExact(value, delta)
+        return value
+    }
+    fun sleepThenRead(milliseconds: Long): Long {
+        Thread.sleep(milliseconds)
+        return value
+    }
+    override fun close() {
+        val marker = System.getenv("FIXTURE_COUNTER_CLOSED") ?: return
+        java.nio.file.Files.writeString(java.nio.file.Path.of(marker), "$value\\n",
+            java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND)
+    }
+}
 suspend fun unsupportedCoroutine(): Int = 0
 """
 MAIN = """
 use sample
+use std.time.Duration
 
 priv fn require(condition: bool) {
     if !condition { panic("Maven binding fixture assertion failed") }
@@ -97,6 +116,26 @@ fn smoke(): Result<()> {
     sample.api_no_result()?
     let failure = sample.api_failing().unwrap_err()
     require(failure.is<sample.JvmCallError>())
+    let mut scoped = sample.open_session(Duration.from_secs(10))?
+    let mut other = sample.open_session(Duration.from_secs(10))?
+    let mut counter = sample.JvmCounter.open(&mut scoped, 40)?
+    require(counter.add(&mut scoped, 2)? == 42)
+    require(counter.add(&mut scoped, -1).is_err())
+    require(counter.get_value(&mut scoped)? == 42)
+    require(counter.get_value(&mut other).is_err())
+    counter.close(&mut scoped)?
+    counter.close(&mut scoped)?
+    require(counter.get_value(&mut scoped).is_err())
+    let remaining = sample.JvmCounter.open(&mut scoped, 100)?
+    remaining.set_value(&mut scoped, 41)?
+    scoped.close()?
+    scoped.close()?
+    require(remaining.get_value(&mut scoped).is_err())
+    other.close()?
+    let mut timed = sample.open_session(Duration.from_secs(2))?
+    let timed_value = sample.JvmCounter.open(&mut timed, 5)?
+    require(timed_value.sleep_then_read(&mut timed, 5000).is_err())
+    require(timed_value.get_value(&mut timed).is_err())
     print("Maven bridge OK\\n")
     Result.Ok(())
 }
@@ -128,6 +167,7 @@ def check(options, directory):
         "JAVA_HOME": str(options.jdk),
         "CARROT_PACKAGES": str(ROOT / "packages"),
         "FIXTURE_INITIALIZED": str(base / "initialized"),
+        "FIXTURE_COUNTER_CLOSED": str(base / "closed-counters"),
     }
 
     def run(*cmd, expect=None, overrides=None, timeout=600):
@@ -176,7 +216,7 @@ version = "0.1.0"
 edition = "2027"
 
 [foreign.maven]
-sample = { package = "sample:example", version = "1.0", repository = "FIXTURE_MIRROR_URL", classes = ["sample.Api", "sample.Color", "sample.Entry", "sample.FixtureKt", "sample.NullableEntry", "sample.Tools"], jdk = "21" }
+sample = { package = "sample:example", version = "1.0", repository = "FIXTURE_MIRROR_URL", classes = ["sample.Api", "sample.Color", "sample.Counter", "sample.Entry", "sample.FixtureKt", "sample.NullableEntry", "sample.Tools"], objects = ["sample.Counter"], jdk = "21" }
 '''
     initial = initial.replace("FIXTURE_MIRROR_URL", repository.as_uri())
     manifest.write_text(initial)
@@ -193,6 +233,12 @@ sample = { package = "sample:example", version = "1.0", repository = "FIXTURE_MI
     carrot("check", ".", "--offline")
     assert lock_path.read_bytes() == lock_bytes
     carrot("check", ".", "--offline", "--locked")
+    unavailable = repository.rename(base / "registry-unavailable-to-editor")
+    try:
+        verify_callable(options.carrot, base, env, alias="sample", call="sample.api_greet(", name="api_greet",
+                        types=(": str", "Result<String>"), docs="JVM API:")
+    finally:
+        unavailable.rename(repository)
     assert not (base / "initialized").exists()
     outputs = list((base / "target").rglob("maven-api.txt"))
     assert outputs and "unsupportedCoroutine" in outputs[0].read_text()
@@ -202,6 +248,7 @@ sample = { package = "sample:example", version = "1.0", repository = "FIXTURE_MI
     adapter_bytes = adapter.read_bytes()
     assert "Maven bridge OK" in carrot("run", ".", "--offline", "--locked")
     assert (base / "initialized").read_text() == "runtime only"
+    assert (base / "closed-counters").read_text().splitlines() == ["42", "41"]
     assert "1 passed" in carrot("test", ".", "--offline", "--locked")
     adapter.unlink()
     carrot("build", ".", "--offline", "--locked")

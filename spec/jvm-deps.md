@@ -53,10 +53,14 @@ keys, unresolved generic parameters, and unbounded wildcards are not inferred.
 `byte` maps to `i8`. Kotlin top-level methods omit the generated facade class
 prefix. Select both the API class and referenced enum/record classes in
 `classes` when you limit generation. Unbound declarations appear as stable
-notes. Calls do not represent persistent objects: constructors for arbitrary
-classes, opaque handles and close semantics, non-record Kotlin data classes,
-Java beans, arbitrary collection types, suspend functions, and ambiguous
-overloads are not covered by this implementation. To preserve Kotlin's
+notes. Non-record Kotlin data classes as structured wire values, Java beans,
+arbitrary collection types, suspend functions, and ambiguous overloads are
+not covered by the value bridge. For opaque, session-owned objects, opt in
+to explicit classes with `objects = ["com.example.Counter"]`; they must
+also be selected by `classes` when you limit generation. A public concrete
+class with a supported constructor gets a generated handle, typed member
+calls, and explicit release. Kotlin/JVM getters and setters are ordinary
+typed methods; direct Java fields can be read. To preserve Kotlin's
 nullable reference and nested value types and stable parameter names, set
 `CARROT_KOTLIN_HOME` to an official Kotlin **2.2.21** compiler distribution
 (`KOTLIN_HOME` is the fallback). The scanner checks the expected SHA-256 for
@@ -78,3 +82,16 @@ Unexpected process or JVM failures retain the transport error. This execution is
 Only use JVM libraries and toolchains you trust. Warm calls still include a
 JVM startup; for interactive callbacks or high request rates, keep the HTTP
 server or other stateful runtime as the host and use generated Carrot exports.
+
+
+**JVM6 — Managed sessions.** Use the generated `open_session(time_limit)`
+for a selected Maven dependency. Its JVM process accepts one request at
+a time via a private atomic mailbox. A handle belongs to the adapter and
+session that created it; wrong-session and released handles are refused.
+Each session allows up to 256 live handles with monotonically assigned IDs.
+Explicit handle close invalidates it and calls `AutoCloseable.close()` if
+implemented. Explicit session close releases remaining handles in reverse
+order and waits for the JVM; timeout, protocol failure or dropping an
+unclosed session terminates its process group or job instead. Do not rely on
+callbacks after forced termination. This transport isolates process lifetime,
+not filesystem, network or other privileges.

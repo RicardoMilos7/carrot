@@ -132,12 +132,15 @@ and [Maven](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-s
 the table changes to `foreign.pypi`, `foreign.crates`, or `foreign.maven`.
 Some ecosystems need an installed runtime or a trusted native build.
 
-Express is a **Node** server. Its callback-heavy application and
-request/response types do not automatically become first-class Carrot
-objects. The [Express example](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-social/express)
-uses the verified dependency's entry path and keeps those live objects in its
-JavaScript host, which calls Carrot's typed post validator. Browser-target
-npm packages instead need browser-compatible modules and host APIs.
+Express servers run on **Node or Bun**, not in a browser. The
+[Express example](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-social/express)
+shows both directions: Carrot can create an app with
+`express.application()`, register a typed route callback, and own the
+listener. Or JavaScript can own routing and call Carrot's typed post
+validator. In either case, Express's live JavaScript objects stay in the
+runtime process; Carrot receives bounded request values, not the entire
+middleware object graph. Browser-target npm packages instead need
+browser-compatible modules and host APIs.
 
 ## Serve a Carrot-backed feed over HTTP
 
@@ -165,14 +168,21 @@ starts a real Uvicorn loopback server from the verified wheel graph and
 calls the same generated Carrot policy. Installation does not change the
 user's Python environment. FastAPI's ASGI app and route callbacks stay in
 Python; this is separate from direct calls into typed wheel functions from
-Carrot.
+Carrot. For an owned Python object, see the
+[packaging.Version example](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-social/packaging)
+from PyPI. It constructs a live instance, reads typed properties, and
+closes its session.
 
 [The Axum example](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-social/axum)
 imports `num_cpus` directly from crates.io and links a small Rust facade for
 Axum 0.8.6. Carrot owns post validation; Axum owns async routing and Tokio's
 executor. This makes the boundary explicit instead of guessing bindings for
 async/generic Rust types. Only build trusted crates: Cargo compilation can
-run upstream build scripts and procedural macros.
+run upstream build scripts and procedural macros. Explicitly instantiate
+supported Rust generics when the Rust API requires them; Carrot does not
+guess type arguments or run an async executor on your behalf.
+See [the Rust interop specification](https://github.com/RicardoMilos7/carrot/blob/main/spec/rust-interop.md)
+for the ownership and async rules.
 
 [The Ktor CIO example](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-social/ktor)
 uses locked Maven artifacts to compile a Kotlin host on JDK 21. The host
