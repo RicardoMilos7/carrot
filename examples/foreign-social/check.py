@@ -120,6 +120,12 @@ def main():
     parser.add_argument("--swift", default=os.environ.get("SWIFT", "swift"))
     parser.add_argument("--work-dir", type=Path, help="Keep a separate build directory for repeat timings.")
     args = parser.parse_args()
+    # Resolve relative executable paths against the invocation directory, not the
+    # temporary app. Do not follow symlinks: Swift's driver dispatches by argv[0].
+    for option in ("carrot", "dotnet", "swift"):
+        value = getattr(args, option)
+        if "/" in value or "\\" in value:
+            setattr(args, option, os.path.abspath(value))
     if args.work_dir:
         args.work_dir.mkdir(parents=True, exist_ok=True)
         run(args.work_dir.resolve(), args.host, args.carrot, args.swift, args.dotnet)
