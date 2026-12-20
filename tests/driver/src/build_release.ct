@@ -540,7 +540,7 @@ fn std_libraries_br(binary: str, stage: str, llvm_dll: str, target: str, package
     }
     names.sort()
     for name in names.iter() {
-        if is_file(format("{}/{}/carrot.toml", packages, name).as_str()) {
+        if is_official_bundle_package_br(packages, name.as_str()) {
             uses.push_str(format("use {}\n", name).as_str())
         }
     }
@@ -566,6 +566,32 @@ fn std_libraries_br(binary: str, stage: str, llvm_dll: str, target: str, package
         }
     }
     library_dir
+}
+
+/// Whether `name` is an official library package that `use <name>` can load (matches `list_official_names` in
+/// `carrot_query`, and skips CLI/binary-only packages such as `radish-cli`).
+fn is_official_bundle_package_br(packages: str, name: str): bool {
+    let bytes = name.as_bytes()
+    let n = bytes.len()
+    if n == 0 {
+        return false
+    }
+    let first = bytes[0]
+    let valid_first = (first >= 65 && first <= 90) || (first >= 97 && first <= 122) || first == 95
+    if !valid_first {
+        return false
+    }
+    let mut i: usize = 1
+    while i < n {
+        let b = bytes[i]
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+        if !ok {
+            return false
+        }
+        i = i + 1
+    }
+    is_file(format("{}/{}/carrot.toml", packages, name).as_str())
+        && is_file(format("{}/{}/src/{}.ct", packages, name, name).as_str())
 }
 
 /// Runs the staged compiler with the words of `line` in `work`; false, after saying why, when it fails.

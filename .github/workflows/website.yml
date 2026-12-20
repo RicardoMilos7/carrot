@@ -183,7 +183,7 @@ jobs:
         run: |
           bun run build:pages
           bun run check:links
-          node --test scripts/docs-channel-switcher.test.mjs
+          node --test scripts/docs-channel-switcher.test.mjs scripts/sync-news.test.mjs
 
       - name: Check documentation routes
         run: target/carrot_test_driver check_website
@@ -198,6 +198,7 @@ jobs:
             cp -a site-stable/. site-out/
             mkdir -p site-out/nightly
             cp -a website/dist/. site-out/nightly/
+            node website/scripts/sync-news.mjs site-out "/${{ github.event.repository.name }}/"
             node website/scripts/docs-channel-switcher.mjs site-out "/${{ github.event.repository.name }}/"
           else
             cp -a website/dist/. site-out/

@@ -244,14 +244,50 @@ routing keys by hash slot across a cluster are later steps (issue #556).
   code and `codeName: errmsg`.
 - **MG9.** `Config` is a `Connector`; a `Client` is a `Session` whose `reset` has nothing to undo.
 
+## Query builder, reflection decoding, and migrations (QB1-QB4)
+
+Stage 3, issue #603. Lives inside the existing `db` package (`use db`), layered directly on top of `db.Connection`.
+
+- **QB1.** `Dialect` (`Sqlite`, `Postgres`, `Mysql`) controls parameter placeholders (`?` for SQLite and MySQL, `$1`,
+  `$2`, ... for PostgreSQL), identifier quoting (`"` for SQLite and PostgreSQL, `` ` `` for MySQL, doubling embedded
+  quotes and rejecting empty identifiers, empty segments, and NUL bytes), `RETURNING` support (SQLite and PostgreSQL
+  only; MySQL returns `DbError.Unsupported`), conflict-ignore syntax (`INSERT OR IGNORE`, `INSERT IGNORE`,
+  `ON CONFLICT DO NOTHING`), offset-without-limit rendering, and migrations-table DDL. `Select`, `Insert`, `Update`,
+  and `Delete` compile to a `BuiltQuery { sql, params }` using bound parameters exclusively: values are never spliced
+  into SQL text. `Expr` builds composable `WHERE`/`HAVING` predicates (`Eq`, `Ne`, `Lt`, `Le`, `Gt`, `Ge`, `Like`,
+  `IsNull`, `IsNotNull`, `In`, `NotIn`, `Between`, `EqCol`, `And`, `Or`, `Not`); an empty `In` renders as `1 = 0` and
+  an empty `NotIn` as `1 = 1`.
+- **QB2.** `FromValue` decodes a `Value` into `Value`, `bool`, `i8`/`i16`/`i32`/`i64`/`isize`,
+  `u8`/`u16`/`u32`/`u64`/`usize`, `f32`/`f64`, `String`, `List<u8>`, and `Option<T>`, reporting `DbError.Type` on
+  mismatch or integer overflow. `FromRow` is a derivable interface (`spec/reflection.md`) that decodes each struct field
+  by column name. `#[Table(name: "...")]` overrides the table name (`table_name<T>()` and `select_for<T>()`), and
+  `#[Column(name: "...", skip: true)]` renames a column or skips it (filling the field with `Default.default()`).
+  `decode_rows`, `decode_one`, and `decode_opt` decode result sets, and `BuiltQuery`/`Select`/`Insert`/`Update`/
+  `Delete` provide `all`, `one`, and `opt` helpers.
+- **QB3.** `Migration` holds a numeric `version`, `name`, `up` and `down` SQL scripts, and a lowercase hex SHA-256
+  `checksum` computed over `up` with `\r\n` and `\r` normalized to `\n` so checksums agree across Linux, macOS, and
+  Windows. `load_migrations(dir)` reads `<version>_<name>.up.sql` and optional `<version>_<name>.down.sql` pairs
+  (ignoring non-`.sql` files), rejects malformed `.sql` names, duplicate versions, and orphaned `.down.sql` files, and
+  sorts ascending by numeric version. `create_migration_files(dir, name)` creates the next zero-padded pair.
+  `Migrator` ensures the tracking table (default `schema_migrations`), runs `up`, `up_to`, `down`, `down_to`, `reset`,
+  `pending`, `status`, and `verify`, and uses `db.transaction` around each migration script and its tracking-table
+  write. Checksum drift is rejected before applying or reverting when `verify_checksums` is enabled (the default), and
+  reverting a migration without a `down` script is refused.
+- **QB4.** `parse_migrate_args`, `run_migrate_command`, and `run_migrate_cli` expose the migration CLI surface:
+  `up [--dir <path>] [--to <version>] [--table <name>]`, `down [--dir <path>] [--steps <n>] [--to <ver>] [--table <name>]`,
+  `reset`, `status`, `verify`, `new <name> [--dir <path>]`, and `help`.
+- Compile-time checking of raw SQL against a schema snapshot is deferred to a later step.
+
 ## Tests
 
 - Each package's `test` items and documentation examples: `carrot test packages/<name>`, run by
   `carrot_test_driver check_databases` and `carrot_test_driver check_source_tests`. The network clients' `selftest.ct` run them against
   scripted servers in the same process.
-- `tests/s3_db/drivers`: SQLite end to end through a pool, and scripted PostgreSQL (cleartext and MD5, the extended
-  protocol, the cache, an error) and MySQL (native password, a text result set, an OK, an error) servers. The expected
-  password hashes were computed independently with Python's `hashlib`.
+- `tests/s3_db/drivers`: SQLite end to end through a pool, scripted PostgreSQL (cleartext and MD5, the extended
+  protocol, the cache, an error) and MySQL (native password, a text result set, an OK, an error) servers, and the
+  `querycase` end-to-end test covering the query builder, reflection decoding, dialects, fixture migrations in
+  `tests/s3_db/migrations`, and the migration CLI. The expected password hashes were computed independently with
+  Python's `hashlib`.
 - `tests/db_live/<name>`: each driver against a real server, compared with `tests/db_live/<name>.out`, when
   `CARROT_TEST_POSTGRES`, `CARROT_TEST_MYSQL`, `CARROT_TEST_MSSQL`, `CARROT_TEST_REDIS`, or `CARROT_TEST_MONGODB` is
   set. The MySQL test prints the same lines for MySQL 8.4 and MariaDB 11.

@@ -1,0 +1,302 @@
+use std.env
+use std.fs
+use std.process
+
+use diff.{
+    Algorithm,
+    ApplyOptions,
+    DiffError,
+    DiffOp,
+    UnifiedOptions,
+    apply_patch,
+    apply_patch_text,
+    apply_patch_with,
+    diff,
+    format_patch,
+    inline_diff,
+    parse_patch,
+    unified_diff_with,
+}
+
+fn read_utf8(path: str): String {
+    let bytes = fs.read(path).unwrap()
+    String.from_utf8(bytes).unwrap().replace("\r\n", "\n")
+}
+
+fn unescape(text: str): String {
+    let mut out = String.new()
+    let chars = text.to_char_list()
+    let mut i: usize = 0
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            let next = chars[i + 1]
+            if next == 'n' {
+                out.push('\n')
+                i = i + 2
+                continue
+            }
+            if next == 't' {
+                out.push('\t')
+                i = i + 2
+                continue
+            }
+            if next == '\\' {
+                out.push('\\')
+                i = i + 2
+                continue
+            }
+        }
+        out.push(chars[i])
+        i = i + 1
+    }
+    out
+}
+
+fn edit_dist(ops: &List<DiffOp>): usize {
+    let mut d: usize = 0
+    for op in ops.iter() {
+        match op {
+            DiffOp.Equal { old_start: _, new_start: _, len: _ } => {},
+            DiffOp.Delete { old_start: _, len } => d = d + len,
+            DiffOp.Insert { new_start: _, len } => d = d + len,
+        }
+    }
+    d
+}
+
+fn rebuild_chars(old: [char], new: [char], ops: &List<DiffOp>): Option<String> {
+    let mut oi: usize = 0
+    let mut ni: usize = 0
+    let mut out = String.new()
+    for op in ops.iter() {
+        match op {
+            DiffOp.Equal { old_start, new_start, len } => {
+                if old_start != oi || new_start != ni || len == 0 {
+                    return Option.None
+                }
+                let mut k: usize = 0
+                while k < len {
+                    if old[oi + k] != new[ni + k] {
+                        return Option.None
+                    }
+                    out.push(old[oi + k])
+                    k = k + 1
+                }
+                oi = oi + len
+                ni = ni + len
+            }
+            DiffOp.Delete { old_start, len } => {
+                if old_start != oi || len == 0 {
+                    return Option.None
+                }
+                oi = oi + len
+            }
+            DiffOp.Insert { new_start, len } => {
+                if new_start != ni || len == 0 {
+                    return Option.None
+                }
+                let mut k: usize = 0
+                while k < len {
+                    out.push(new[ni + k])
+                    k = k + 1
+                }
+                ni = ni + len
+            }
+        }
+    }
+    if oi != old.len() || ni != new.len() {
+        return Option.None
+    }
+    Option.Some(out)
+}
+
+fn err_variant_name(err: &DiffError): str {
+    match *err {
+        DiffError.InvalidHeader { line: _, reason: _ } => "InvalidHeader",
+        DiffError.InvalidHunkHeader { line: _, reason: _ } => "InvalidHunkHeader",
+        DiffError.InvalidPatchLine { line: _, reason: _ } => "InvalidPatchLine",
+        DiffError.HunkCountMismatch { line: _, expected_old: _, got_old: _, expected_new: _, got_new: _ } => "HunkCountMismatch",
+        DiffError.NoHunks => "NoHunks",
+        DiffError.HunkFailed { hunk_index: _, old_start: _, reason: _ } => "HunkFailed",
+    }
+}
+
+fn split_tab(line: str): List<String> {
+    let mut parts = List<String>.new()
+    for p in line.split_char('\t') {
+        parts.push(p.to_string())
+    }
+    parts
+}
+
+fn main() {
+    let args = env.args()
+    if args.len() < 2 {
+        eprintln("usage: diff_fixture <tests/diff>")
+        process.exit(2)
+    }
+    let dir = args[1].as_str()
+    let mut cases: usize = 0
+    let mut failures: usize = 0
+
+    // 1. Sequence algorithm known-answer vectors.
+    let algo_text = read_utf8(format("{}/algo_cases.tsv", dir).as_str())
+    for line in algo_text.lines() {
+        if line.len() == 0 || line.starts_with("#") {
+            continue
+        }
+        let cols = split_tab(line)
+        if cols.len() != 4 {
+            eprintln("bad algo row: {}", line)
+            failures = failures + 1
+            continue
+        }
+        let name = cols[0].as_str()
+        let old_s = cols[1].as_str()
+        let new_s = cols[2].as_str()
+        let expected_d: usize = usize.parse(cols[3].as_str()).unwrap()
+        let old_c = old_s.to_char_list()
+        let new_c = new_s.to_char_list()
+
+        for algo in [Algorithm.Myers, Algorithm.Patience, Algorithm.Histogram] {
+            cases = cases + 1
+            let ops = diff(old_c.as_slice(), new_c.as_slice(), algo)
+            match rebuild_chars(old_c.as_slice(), new_c.as_slice(), &ops) {
+                Option.Some(rebuilt) => {
+                    if rebuilt.as_str() != new_s {
+                        eprintln("FAIL algo {} {:?}: rebuilt {:?} != {:?}", name, algo, rebuilt, new_s)
+                        failures = failures + 1
+                    }
+                }
+                Option.None => {
+                    eprintln("FAIL algo {} {:?}: invalid ops", name, algo)
+                    failures = failures + 1
+                }
+            }
+            if algo == Algorithm.Myers {
+                let got_d = edit_dist(&ops)
+                if got_d != expected_d {
+                    eprintln("FAIL myers {} optimal dist: got {}, expected {}", name, got_d, expected_d)
+                    failures = failures + 1
+                }
+            }
+        }
+    }
+
+    // 2. Patch parsing, formatting, fuzz, offset, reverse, and error vectors.
+    let patch_text = read_utf8(format("{}/patch_cases.tsv", dir).as_str())
+    for line in patch_text.lines() {
+        if line.len() == 0 || line.starts_with("#") {
+            continue
+        }
+        let cols = split_tab(line)
+        if cols.len() != 6 {
+            eprintln("bad patch row: {}", line)
+            failures = failures + 1
+            continue
+        }
+        cases = cases + 1
+        let name = cols[0].as_str()
+        let mode = cols[1].as_str()
+        let input = unescape(cols[2].as_str())
+        let raw_patch = unescape(cols[3].as_str())
+        let expected = unescape(cols[4].as_str())
+        let meta = cols[5].as_str()
+
+        if mode == "err" {
+            let mut got_err = "ok".to_string()
+            match parse_patch(raw_patch.as_str()) {
+                Result.Err(e) => got_err = err_variant_name(&e).to_string(),
+                Result.Ok(p) => {
+                    match apply_patch_with(input.as_str(), &p, &ApplyOptions.default().with_max_fuzz(0)) {
+                        Result.Err(e) => got_err = err_variant_name(&e).to_string(),
+                        Result.Ok(_) => {},
+                    }
+                }
+            }
+            if got_err.as_str() != meta {
+                eprintln("FAIL patch {}: got err {}, expected {}", name, got_err, meta)
+                failures = failures + 1
+            }
+        } else {
+            let parsed = match parse_patch(raw_patch.as_str()) {
+                Result.Ok(p) => p,
+                Result.Err(e) => {
+                    eprintln("FAIL patch {}: parse error: {}", name, e)
+                    failures = failures + 1
+                    continue
+                }
+            }
+            let opts = if mode == "reverse" {
+                ApplyOptions.default().with_reverse(true)
+            } else {
+                ApplyOptions.default()
+            }
+            match apply_patch_with(input.as_str(), &parsed, &opts) {
+                Result.Ok(res) => {
+                    if res.text.as_str() != expected.as_str() {
+                        eprintln("FAIL patch {}: text {:?} != {:?}", name, res.text, expected)
+                        failures = failures + 1
+                    }
+                    let got_meta = format("{}:{}:{}", res.hunks[0].line, res.hunks[0].offset, res.hunks[0].fuzz)
+                    if got_meta.as_str() != meta {
+                        eprintln("FAIL patch {}: meta {} != {}", name, got_meta, meta)
+                        failures = failures + 1
+                    }
+                }
+                Result.Err(e) => {
+                    eprintln("FAIL patch {}: apply error: {}", name, e)
+                    failures = failures + 1
+                }
+            }
+            // Verify parse -> format -> parse round-trip.
+            let round = format_patch(&parsed)
+            match parse_patch(round.as_str()) {
+                Result.Ok(reparsed) => {
+                    if reparsed != parsed {
+                        eprintln("FAIL patch {}: format round-trip mismatch", name)
+                        failures = failures + 1
+                    }
+                }
+                Result.Err(e) => {
+                    eprintln("FAIL patch {}: reparse error: {}", name, e)
+                    failures = failures + 1
+                }
+            }
+        }
+    }
+
+    // 3. Multi-line golden unified and inline diff fixtures.
+    for case_name in ["multi_hunk", "no_newline", "unicode"] {
+        cases = cases + 1
+        let cdir = format("{}/cases/{}", dir, case_name)
+        let old = read_utf8(format("{}/old.txt", cdir).as_str())
+        let new = read_utf8(format("{}/new.txt", cdir).as_str())
+        let exp_patch = read_utf8(format("{}/expected.patch", cdir).as_str())
+        let opts = UnifiedOptions.new(format("a/{}", case_name).as_str(), format("b/{}", case_name).as_str())
+        let got_patch = unified_diff_with(old.as_str(), new.as_str(), &opts)
+        if got_patch.as_str() != exp_patch.as_str() {
+            eprintln("FAIL case {} unified diff:\ngot:\n{}\nexpected:\n{}", case_name, got_patch, exp_patch)
+            failures = failures + 1
+        }
+        let applied = apply_patch_text(old.as_str(), got_patch.as_str()).unwrap()
+        if applied.as_str() != new.as_str() {
+            eprintln("FAIL case {} apply round-trip", case_name)
+            failures = failures + 1
+        }
+        let inline_path = format("{}/expected.inline", cdir)
+        if fs.exists(inline_path.as_str()) {
+            let exp_inline = read_utf8(inline_path.as_str())
+            let got_inline = inline_diff(old.as_str(), new.as_str())
+            if got_inline.as_str() != exp_inline.as_str() {
+                eprintln("FAIL case {} inline diff:\ngot:\n{}\nexpected:\n{}", case_name, got_inline, exp_inline)
+                failures = failures + 1
+            }
+        }
+    }
+
+    println("cases={} failures={}", cases, failures)
+    if failures > 0 {
+        process.exit(1)
+    }
+}

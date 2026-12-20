@@ -1,0 +1,498 @@
+// Reflection-based row decoding (spec/databases.md, QB2; spec/reflection.md).
+
+use errors.{DbError}
+use row.{Row, Rows}
+use value.{Value}
+
+/// Overrides the SQL table name used by `select_for<T>()` and `table_name<T>()` for a struct.
+///
+/// ```
+/// # use db.{Table, table_name}
+/// #[Table(name: "people")]
+/// struct Person {
+///     id: i64,
+/// }
+/// assert_eq(table_name<Person>().as_str(), "people")
+/// ```
+annotation Table on struct {
+    name: str,
+}
+
+/// Configures how a struct field maps to a column when deriving `FromRow` or listing columns with `column_names<T>()`.
+/// `name` renames the column; `skip: true` omits the field from queries and fills it with `Default.default()` on decode.
+///
+/// ```
+/// # use db.{Column, FromRow, Row, Value}
+/// struct User : FromRow {
+///     id: i64,
+///     #[Column(name: "full_name")]
+///     name: String,
+/// }
+/// let row = Row.new(
+///     Shared.new(["id".to_string(), "full_name".to_string()].to_list()),
+///     [Value.Int(7), Value.from("Ada")].to_list(),
+/// )
+/// let user = User.from_row(&row).unwrap()
+/// assert_eq(user.id, 7)
+/// assert_eq(user.name.as_str(), "Ada")
+/// ```
+annotation Column on field {
+    name: Option<str> = Option.None,
+    skip: bool = false,
+}
+
+/// Decodes a single `Value` from a column into a typed Carrot value, reporting `DbError.Type` on mismatch or range
+/// overflow.
+///
+/// ```
+/// # use db.{Value, from_value}
+/// let n = from_value<i32>("age", &Value.Int(42)).unwrap()
+/// assert_eq(n, 42)
+/// assert(from_value<i8>("age", &Value.Int(200)).is_err())
+/// ```
+interface FromValue {
+    /// Decodes `value` for the column named `column` into `self`.
+    fn decode_value(&mut self, column: str, value: &Value): Result<(), DbError>
+}
+
+priv fn type_err(column: str, expected: str, value: &Value): DbError {
+    DbError.Type { column: column.to_string(), expected: expected.to_string(), found: value.kind() }
+}
+
+Value : Default {
+    fn default(): Value {
+        Value.Null
+    }
+}
+
+Value : FromValue {
+    fn decode_value(&mut self, _column: str, value: &Value): Result<(), DbError> {
+        *self = (*value).clone()
+        Result.Ok(())
+    }
+}
+
+bool : FromValue {
+    fn decode_value(&mut self, column: str, value: &Value): Result<(), DbError> {
+        match value.as_bool() {
+            Option.Some(b) => {
+                *self = b
+                Result.Ok(())
+            }
+            Option.None => Result.Err(type_err(column, "bool", value)),
+        }
+    }
+}
+
+i64 : FromValue {
+    fn decode_value(&mut self, column: str, value: &Value): Result<(), DbError> {
+        match value.as_int() {
+            Option.Some(n) => {
+                *self = n
+                Result.Ok(())
+            }
+            Option.None => Result.Err(type_err(column, "i64", value)),
+        }
+    }
+}
+
+i32 : FromValue {
+    fn decode_value(&mut self, column: str, value: &Value): Result<(), DbError> {
+        match value.as_int() {
+            Option.Some(n) => {
+                if n < -2147483648 || n > 2147483647 {
+                    return Result.Err(type_err(column, "i32", value))
+                }
+                *self = n as i32
+                Result.Ok(())
+            }
+            Option.None => Result.Err(type_err(column, "i32", value)),
+        }
+    }
+}
+
+i16 : FromValue {
+    fn decode_value(&mut self, column: str, value: &Value): Result<(), DbError> {
+        match value.as_int() {
+            Option.Some(n) => {
+                if n < -32768 || n > 32767 {
+                    return Result.Err(type_err(column, "i16", value))
+                }
+                *self = n as i16
+                Result.Ok(())
+            }
+            Option.None => Result.Err(type_err(column, "i16", value)),
+        }
+    }
+}
+
+i8 : FromValue {
+    fn decode_value(&mut self, column: str, value: &Value): Result<(), DbError> {
+        match value.as_int() {
+            Option.Some(n) => {
+                if n < -128 || n > 127 {
+                    return Result.Err(type_err(column, "i8", value))
+                }
+                *self = n as i8
+                Result.Ok(())
+            }
+            Option.None => Result.Err(type_err(column, "i8", value)),
+        }
+    }
+}
+
+isize : FromValue {
+    fn decode_value(&mut self, column: str, value: &Value): Result<(), DbError> {
+        match value.as_int() {
+            Option.Some(n) => {
+                *self = n as isize
+                Result.Ok(())
+            }
+            Option.None => Result.Err(type_err(column, "isize", value)),
+        }
+    }
+}
+
+u8 : FromValue {
+    fn decode_value(&mut self, column: str, value: &Value): Result<(), DbError> {
+        match value.as_int() {
+            Option.Some(n) => {
+                if n < 0 || n > 255 {
+                    return Result.Err(type_err(column, "u8", value))
+                }
+                *self = n as u8
+                Result.Ok(())
+            }
+            Option.None => Result.Err(type_err(column, "u8", value)),
+        }
+    }
+}
+
+u16 : FromValue {
+    fn decode_value(&mut self, column: str, value: &Value): Result<(), DbError> {
+        match value.as_int() {
+            Option.Some(n) => {
+                if n < 0 || n > 65535 {
+                    return Result.Err(type_err(column, "u16", value))
+                }
+                *self = n as u16
+                Result.Ok(())
+            }
+            Option.None => Result.Err(type_err(column, "u16", value)),
+        }
+    }
+}
+
+u32 : FromValue {
+    fn decode_value(&mut self, column: str, value: &Value): Result<(), DbError> {
+        match value.as_int() {
+            Option.Some(n) => {
+                if n < 0 || n > 4294967295 {
+                    return Result.Err(type_err(column, "u32", value))
+                }
+                *self = n as u32
+                Result.Ok(())
+            }
+            Option.None => Result.Err(type_err(column, "u32", value)),
+        }
+    }
+}
+
+u64 : FromValue {
+    fn decode_value(&mut self, column: str, value: &Value): Result<(), DbError> {
+        match *value {
+            Value.Int(n) => {
+                if n < 0 {
+                    return Result.Err(type_err(column, "u64", value))
+                }
+                *self = n as u64
+                Result.Ok(())
+            }
+            Value.Text(text) => match u64.parse(text.as_str()) {
+                Result.Ok(n) => {
+                    *self = n
+                    Result.Ok(())
+                }
+                Result.Err(_) => Result.Err(type_err(column, "u64", value)),
+            }
+            _ => Result.Err(type_err(column, "u64", value)),
+        }
+    }
+}
+
+usize : FromValue {
+    fn decode_value(&mut self, column: str, value: &Value): Result<(), DbError> {
+        match *value {
+            Value.Int(n) => {
+                if n < 0 {
+                    return Result.Err(type_err(column, "usize", value))
+                }
+                *self = n as usize
+                Result.Ok(())
+            }
+            Value.Text(text) => match usize.parse(text.as_str()) {
+                Result.Ok(n) => {
+                    *self = n
+                    Result.Ok(())
+                }
+                Result.Err(_) => Result.Err(type_err(column, "usize", value)),
+            }
+            _ => Result.Err(type_err(column, "usize", value)),
+        }
+    }
+}
+
+f64 : FromValue {
+    fn decode_value(&mut self, column: str, value: &Value): Result<(), DbError> {
+        match value.as_float() {
+            Option.Some(x) => {
+                *self = x
+                Result.Ok(())
+            }
+            Option.None => Result.Err(type_err(column, "f64", value)),
+        }
+    }
+}
+
+f32 : FromValue {
+    fn decode_value(&mut self, column: str, value: &Value): Result<(), DbError> {
+        match value.as_float() {
+            Option.Some(x) => {
+                *self = x as f32
+                Result.Ok(())
+            }
+            Option.None => Result.Err(type_err(column, "f32", value)),
+        }
+    }
+}
+
+String : FromValue {
+    fn decode_value(&mut self, column: str, value: &Value): Result<(), DbError> {
+        match value.as_text() {
+            Option.Some(t) => {
+                *self = t
+                Result.Ok(())
+            }
+            Option.None => Result.Err(type_err(column, "String", value)),
+        }
+    }
+}
+
+List<u8> : FromValue {
+    fn decode_value(&mut self, column: str, value: &Value): Result<(), DbError> {
+        match value.as_bytes() {
+            Option.Some(b) => {
+                *self = b
+                Result.Ok(())
+            }
+            Option.None => Result.Err(type_err(column, "List<u8>", value)),
+        }
+    }
+}
+
+Option<T> : FromValue
+where
+    T: FromValue,
+    T: Default,
+{
+    fn decode_value(&mut self, column: str, value: &Value): Result<(), DbError> {
+        if value.is_null() {
+            *self = Option.None
+            return Result.Ok(())
+        }
+        let mut inner = T.default()
+        inner.decode_value(column, value)?
+        *self = Option.Some(inner)
+        Result.Ok(())
+    }
+}
+
+/// Decodes a single `Value` for `column` into `T`.
+///
+/// ```
+/// # use db.{Value, from_value}
+/// assert_eq(from_value<Option<i64>>("x", &Value.Null).unwrap(), Option.None)
+/// assert_eq(from_value<Option<i64>>("x", &Value.Int(9)).unwrap(), Option.Some(9))
+/// ```
+fn from_value<T: FromValue + Default>(column: str, value: &Value): Result<T, DbError> {
+    let mut out = T.default()
+    out.decode_value(column, value)?
+    Result.Ok(out)
+}
+
+/// Decodes a single named column from `row` into `T`.
+///
+/// ```
+/// # use db.{Row, Value, decode_column}
+/// let row = Row.new(Shared.new(["name".to_string()].to_list()), [Value.from("Ada")].to_list())
+/// assert_eq(decode_column<String>(&row, "name").unwrap().as_str(), "Ada")
+/// ```
+fn decode_column<T: FromValue + Default>(row: &Row, column: str): Result<T, DbError> {
+    let val = row.get_named(column)?
+    from_value<T>(column, &val)
+}
+
+/// Helper called by `FromRow` to decode one field, using `Default.default()` when `skip` is true.
+fn __decode_field<T: FromValue + Default>(row: &Row, column: str, skip: bool): Result<T, DbError> {
+    if skip {
+        return Result.Ok(T.default())
+    }
+    decode_column<T>(row, column)
+}
+
+/// A struct that can be decoded from a database `Row` using compile-time reflection (`spec/reflection.md`).
+///
+/// Derive it directly on a struct (`struct User : FromRow { ... }`). Fields are matched to columns by name (or by
+/// `#[Column(name: "...")]`). Nullable columns decode into `Option<T>`. Fields marked `#[Column(skip: true)]` are
+/// filled with `Default.default()`.
+///
+/// ```
+/// # use db.{Column, FromRow, Row, Value}
+/// struct Person : FromRow {
+///     id: i64,
+///     name: String,
+///     nickname: Option<String>,
+/// }
+/// let row = Row.new(
+///     Shared.new(["id".to_string(), "name".to_string(), "nickname".to_string()].to_list()),
+///     [Value.Int(1), Value.from("Ada"), Value.Null].to_list(),
+/// )
+/// let person = Person.from_row(&row).unwrap()
+/// assert_eq(person.id, 1)
+/// assert_eq(person.name.as_str(), "Ada")
+/// assert_eq(person.nickname, Option.None)
+/// ```
+interface FromRow {
+    /// Decodes a value of `Self` from `row`.
+    fn from_row(row: &Row): Result<Self, DbError> {
+        const assert(Self.kind == TypeKind.Struct, "FromRow can only be derived for a struct")
+        Result.Ok(Self {
+            for f in Self.fields {
+                .{f.name}: {
+                    let col = match f.get<Column>() {
+                        Option.Some(c) => match c.name {
+                            Option.Some(n) => n.to_string(),
+                            Option.None => f.name.clone(),
+                        }
+                        Option.None => f.name.clone(),
+                    }
+                    let skip = match f.get<Column>() {
+                        Option.Some(c) => c.skip,
+                        Option.None => false,
+                    }
+                    __decode_field<f.Type>(row, col.as_str(), skip)?
+                },
+            },
+        })
+    }
+}
+
+/// Returns the SQL table name for struct `T`: its `#[Table(name: "...")]` annotation if present, otherwise `T.name`
+/// lowercased.
+///
+/// ```
+/// # use db.{Table, table_name}
+/// #[Table(name: "accounts")]
+/// struct Account {
+///     id: i64,
+/// }
+/// struct Note {
+///     id: i64,
+/// }
+/// assert_eq(table_name<Account>().as_str(), "accounts")
+/// assert_eq(table_name<Note>().as_str(), "note")
+/// ```
+fn table_name<T>(): String {
+    match T.get<Table>() {
+        Option.Some(t) => t.name.to_string(),
+        Option.None => T.name.to_lowercase(),
+    }
+}
+
+/// Returns the SQL column names for struct `T` in declaration order, omitting fields marked `#[Column(skip: true)]`
+/// and honoring `#[Column(name: "...")]`.
+///
+/// ```
+/// # use db.{Column, column_names}
+/// struct User {
+///     id: i64,
+///     #[Column(name: "email_addr")]
+///     email: String,
+///     #[Column(skip: true)]
+///     cached: bool,
+/// }
+/// assert_eq(column_names<User>(), ["id".to_string(), "email_addr".to_string()].to_list())
+/// ```
+fn column_names<T>(): List<String> {
+    let mut out = List<String>.new()
+    for f in T.fields {
+        let mut skip = false
+        let mut col = f.name.clone()
+        match f.get<Column>() {
+            Option.Some(c) => {
+                skip = c.skip
+                match c.name {
+                    Option.Some(n) => col = n.to_string(),
+                    Option.None => {}
+                }
+            }
+            Option.None => {}
+        }
+        if !skip {
+            out.push(col)
+        }
+    }
+    out
+}
+
+/// Decodes every row in `rows` into `T`.
+///
+/// ```
+/// # use db.{FromRow, Rows, Value, decode_rows}
+/// struct Item : FromRow {
+///     id: i64,
+/// }
+/// let mut rows = Rows.new(["id".to_string()].to_list())
+/// rows.push([Value.Int(1)].to_list())
+/// rows.push([Value.Int(2)].to_list())
+/// let items = decode_rows<Item>(&rows).unwrap()
+/// assert_eq(items.len(), 2)
+/// assert_eq(items[1].id, 2)
+/// ```
+fn decode_rows<T: FromRow>(rows: &Rows): Result<List<T>, DbError> {
+    let mut out = List<T>.new()
+    for row in rows.rows.iter() {
+        out.push(T.from_row(&row)?)
+    }
+    Result.Ok(out)
+}
+
+/// Decodes the first row of `rows` into `T`, or returns `DbError.NoRows` if empty.
+///
+/// ```
+/// # use db.{DbError, FromRow, Rows, decode_one}
+/// struct Item : FromRow {
+///     id: i64,
+/// }
+/// assert_eq(decode_one<Item>(&Rows.new(List<String>.new())).unwrap_err(), DbError.NoRows)
+/// ```
+fn decode_one<T: FromRow>(rows: &Rows): Result<T, DbError> {
+    let row = rows.first()?
+    T.from_row(&row)
+}
+
+/// Decodes the first row of `rows` into `Some(T)`, or returns `None` if empty.
+///
+/// ```
+/// # use db.{FromRow, Rows, decode_opt}
+/// struct Item : FromRow {
+///     id: i64,
+/// }
+/// assert(decode_opt<Item>(&Rows.new(List<String>.new())).unwrap().is_none())
+/// ```
+fn decode_opt<T: FromRow>(rows: &Rows): Result<Option<T>, DbError> {
+    if rows.is_empty() {
+        return Result.Ok(Option.None)
+    }
+    Result.Ok(Option.Some(T.from_row(&rows.rows[0])?))
+}

@@ -73,6 +73,9 @@ Official packages today:
 - [`i18n`](i18n/README.md) — BCP 47 locales and CLDR fallback chains, cardinal/ordinal plural rules, number, currency,
   and date formatting on `datetime`, and Fluent (`.ftl`) message bundles with compile-time argument checking
   (issue #583; `spec/i18n.md`).
+- [`diff`](diff/README.md) — Myers, patience, and histogram diff over any `Eq` sequence, line/word/character diffs,
+  unified and inline (word-level) rendering with optional ANSI color, and unified patch parsing/application with fuzz
+  and offset (issue #585; `spec/diff.md`).
 - `websocket` — RFC 6455 WebSocket handshake and frame protocol on top of `http`, `crypto`, and tasks, with ping/pong
   and close handling (issue #263; `packages/websocket/README.md`).
 - `url` — WHATWG URL parsing and serializing: the full state machine with IDNA/punycode, IPv4/IPv6, and opaque

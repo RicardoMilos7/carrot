@@ -1,0 +1,154 @@
+use std.fs
+use std.process
+
+// Driver checks, batch (issue #1446): i18n (the `i18n` official package, issue #583).
+
+use harness.{
+    Checker,
+    checker_finish_counted,
+    find_carrot,
+    is_file,
+    read_text,
+    repo_root,
+    run_command,
+    strip_cr,
+    temp_dir,
+    text_lines,
+    write_text,
+}
+use pkgcheck.executable_in
+
+fn carrot_or_exit73(root: str): String {
+    let carrot = find_carrot(root)
+    if carrot.len() == 0 {
+        eprintln("No driver found: build it with `cargo build` or set CARROT")
+        process.exit(1)
+    }
+    carrot
+}
+
+/// `check_i18n` (issue #583; spec/i18n.md): package unit and doc tests in debug and release, the official lockfile
+/// pin, compile-time `const` checking, and the fixture suite in `tests/i18n`.
+fn check_i18n(_args: &List<String>): i32 {
+    let root = repo_root()
+    let carrot = carrot_or_exit73(root.as_str())
+    let envs = List<String>.from([format("CARROT_PACKAGES={}/packages", root)])
+    let mut checker = Checker.new()
+
+    for flags in [List<String>.new(), List<String>.from(["--release".to_string()])] {
+        let label = if flags.is_empty() { "debug" } else { "release" }
+        let mut args = List<String>.from(["test".to_string(), format("{}/packages/i18n", root)])
+        for flag in flags.iter() {
+            args.push(flag.clone())
+        }
+        let out = run_command(carrot.as_str(), &args, root.as_str(), &envs, "", 1800)
+        checker.check(
+            out.code == Option.Some(0),
+            format(
+                "carrot test packages/i18n ({}) failed:\n{}\n{}",
+                label,
+                strip_cr(out.stdout.as_str()),
+                strip_cr(out.stderr.as_str()),
+            ).as_str(),
+        )
+    }
+
+    let doc_args = List<String>.from(["test".to_string(), "--doc".to_string(), format("{}/packages/i18n", root)])
+    let doc = run_command(carrot.as_str(), &doc_args, root.as_str(), &envs, "", 1800)
+    checker.check(
+        doc.code == Option.Some(0),
+        format(
+            "carrot test --doc packages/i18n failed:\n{}\n{}",
+            strip_cr(doc.stdout.as_str()),
+            strip_cr(doc.stderr.as_str()),
+        ).as_str(),
+    )
+
+    let work = temp_dir()
+    let app = format("{}/app", work.path())
+    let _ = fs.create_dir_all(format("{}/src", app).as_str())
+    let fixture_dir = format("{}/tests/i18n", root)
+    for name in [
+        "locales.tsv",
+        "plurals.tsv",
+        "numbers.tsv",
+        "currencies.tsv",
+        "dates.tsv",
+        "messages.tsv",
+        "en.ftl",
+        "es.ftl",
+        "pl.ftl",
+        "ar.ftl",
+        "ja.ftl",
+        "invalid.ftl",
+    ] {
+        let path = format("{}/{}", fixture_dir, name)
+        checker.check(is_file(path.as_str()), format("tests/i18n/{} is missing", name).as_str())
+    }
+
+    write_text(
+        format("{}/carrot.toml", app).as_str(),
+        "[package]\nname = \"i18n_fixture\"\nversion = \"0.1.0\"\nedition = \"2027\"\n",
+    )
+    let program = read_text(format("{}/tests/driver/src/programs/i18n.txt", root).as_str())
+    write_text(format("{}/src/main.ct", app).as_str(), program.as_str())
+    let built = run_command(
+        carrot.as_str(),
+        &List<String>.from(["build".to_string(), ".".to_string()]),
+        app.as_str(),
+        &envs,
+        "",
+        1800,
+    )
+    let binary = executable_in(app.as_str(), "i18n_fixture")
+    checker.check(
+        built.code == Option.Some(0) && is_file(binary.as_str()),
+        format(
+            "building the i18n fixture program failed:\n{}\n{}",
+            strip_cr(built.stdout.as_str()),
+            strip_cr(built.stderr.as_str()),
+        ).as_str(),
+    )
+    if built.code == Option.Some(0) && is_file(binary.as_str()) {
+        let lock_path = format("{}/carrot.lock", app)
+        checker.check(is_file(lock_path.as_str()), "carrot.lock was not written")
+        if is_file(lock_path.as_str()) {
+            let lock_text = read_text(lock_path.as_str())
+            checker.check(lock_text.contains("name = \"i18n\""), "carrot.lock missing `name = \"i18n\"`")
+            checker.check(
+                lock_text.contains("source = \"official\""),
+                "carrot.lock missing `source = \"official\"`",
+            )
+        }
+        let no_envs = List<String>.new()
+        let run = run_command(
+            binary.as_str(),
+            &List<String>.from([fixture_dir]),
+            root.as_str(),
+            &no_envs,
+            "",
+            1800,
+        )
+        checker.check(
+            run.code == Option.Some(0),
+            format(
+                "the i18n fixture program failed:\n{}\n{}",
+                strip_cr(run.stdout.as_str()),
+                strip_cr(run.stderr.as_str()),
+            ).as_str(),
+        )
+        let mut saw_summary = false
+        for line in text_lines(run.stdout.as_str()).iter() {
+            if line.starts_with("cases=") {
+                saw_summary = true
+                checker.check(
+                    line.ends_with("failures=0"),
+                    format("i18n fixture summary reports failures: {}", line).as_str(),
+                )
+            }
+        }
+        checker.check(saw_summary, "the i18n fixture program printed no cases= summary")
+    }
+
+    checker_finish_counted(&checker, "i18n")
+}

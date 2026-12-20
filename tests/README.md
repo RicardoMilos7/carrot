@@ -74,6 +74,9 @@ tests/
   s3_proxy/            stage 3: the `proxy` package (spec/proxy.md): the `http` client over HTTP `CONNECT`, SOCKS5,
                        SOCKS4a, HTTPS through `CONNECT`, and `HTTP_PROXY`/`NO_PROXY`, against in-process servers;
                        its vectors are in `tests/proxy/` and run by `carrot_test_driver check_proxy`
+  s3_diff/             stage 3: the `diff` package (spec/diff.md): Myers, patience, and histogram diff, unified and
+                       inline word-level rendering with optional color, and patch parsing/application with fuzz and
+                       offset; its fixtures are in `tests/diff/` and run by `carrot_test_driver check_diff`
   s3_math/             stage 3: the `math` package (spec/math.md): `compile_shape` (E0003 for mismatched matrix
                        shapes); its end-to-end and panic cases are `test` items in `packages/math/src/math.ct`, and its
                        about 2,400 known-answer cases are in `tests/math/` and run by `carrot_test_driver check_math`

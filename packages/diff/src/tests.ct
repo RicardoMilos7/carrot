@@ -1,0 +1,406 @@
+// Unit tests for the `diff` official package (issue #585; spec/diff.md).
+
+use text.{diff_chars, diff_lines_with, diff_words, split_lines, split_lines_keep_ends, split_words}
+
+use algo.{changes, diff, histogram, myers, patience}
+use errors.DiffError
+use patch.{
+    ApplyOptions,
+    PatchLineKind,
+    apply_patch,
+    apply_patch_text,
+    apply_patch_with,
+    format_patch,
+    parse_patch,
+    parse_patches,
+}
+use render.{InlineOptions, UnifiedOptions, inline_diff, inline_diff_with, inline_spans, unified_diff, unified_diff_with}
+use types.{Algorithm, Change, DiffOp, Tag}
+
+/// A custom `Eq` (non-`Hash`) element type proving all three algorithms require only `Eq`.
+priv struct Token : Clone, Eq, Debug {
+    id: i32,
+}
+
+priv fn check_ops_valid<T: Eq + Clone>(old: [T], new: [T], ops: &List<DiffOp>) {
+    let mut oi: usize = 0
+    let mut ni: usize = 0
+    let mut rebuilt = List<T>.new()
+    let mut prev_tag = Option<Tag>.None
+
+    for op in ops.iter() {
+        match op {
+            DiffOp.Equal { old_start, new_start, len } => {
+                if len == 0 || old_start != oi || new_start != ni {
+                    panic("invalid Equal op bounds")
+                }
+                match prev_tag {
+                    Option.Some(t) => {
+                        if t == Tag.Equal {
+                            panic("adjacent Equal ops were not coalesced")
+                        }
+                    }
+                    Option.None => {}
+                }
+                let mut k: usize = 0
+                while k < len {
+                    if !(old[oi + k] == new[ni + k]) {
+                        panic("Equal op elements do not match")
+                    }
+                    rebuilt.push(old[oi + k].clone())
+                    k = k + 1
+                }
+                oi = oi + len
+                ni = ni + len
+                prev_tag = Option.Some(Tag.Equal)
+            }
+            DiffOp.Delete { old_start, len } => {
+                if len == 0 || old_start != oi {
+                    panic("invalid Delete op bounds")
+                }
+                match prev_tag {
+                    Option.Some(t) => {
+                        if t == Tag.Delete {
+                            panic("adjacent Delete ops were not coalesced")
+                        }
+                        if t == Tag.Insert {
+                            panic("Insert preceded Delete in a change hunk")
+                        }
+                    }
+                    Option.None => {}
+                }
+                oi = oi + len
+                prev_tag = Option.Some(Tag.Delete)
+            }
+            DiffOp.Insert { new_start, len } => {
+                if len == 0 || new_start != ni {
+                    panic("invalid Insert op bounds")
+                }
+                match prev_tag {
+                    Option.Some(t) => {
+                        if t == Tag.Insert {
+                            panic("adjacent Insert ops were not coalesced")
+                        }
+                    }
+                    Option.None => {}
+                }
+                let mut k: usize = 0
+                while k < len {
+                    rebuilt.push(new[ni + k].clone())
+                    k = k + 1
+                }
+                ni = ni + len
+                prev_tag = Option.Some(Tag.Insert)
+            }
+        }
+    }
+
+    if oi != old.len() || ni != new.len() || rebuilt.len() != new.len() {
+        panic("diff ops did not cover full old/new sequences")
+    }
+    let mut i: usize = 0
+    while i < new.len() {
+        if !(rebuilt[i] == new[i]) {
+            panic("rebuilt sequence differs from new")
+        }
+        i = i + 1
+    }
+}
+
+priv fn edit_distance(ops: &List<DiffOp>): usize {
+    let mut d: usize = 0
+    for op in ops.iter() {
+        match op {
+            DiffOp.Equal { old_start: _, new_start: _, len: _ } => {}
+            DiffOp.Delete { old_start: _, len } => d = d + len,
+            DiffOp.Insert { new_start: _, len } => d = d + len,
+        }
+    }
+    d
+}
+
+priv fn all_algorithms(): List<Algorithm> {
+    List.from([Algorithm.Myers, Algorithm.Patience, Algorithm.Histogram])
+}
+
+priv fn make_tokens(ids: &List<i32>): List<Token> {
+    let mut out = List<Token>.new()
+    for id in ids.iter() {
+        out.push(Token { id })
+    }
+    out
+}
+
+test "empty and identical sequences across all algorithms" {
+    let empty: List<i32> = List.new()
+    let seq = List.from([1, 2, 3, 4])
+    for algo in all_algorithms().iter() {
+        let e_ops = diff(empty.as_slice(), empty.as_slice(), algo)
+        assert(e_ops.is_empty())?
+        check_ops_valid(empty.as_slice(), empty.as_slice(), &e_ops)
+
+        let ins = diff(empty.as_slice(), seq.as_slice(), algo)
+        check_ops_valid(empty.as_slice(), seq.as_slice(), &ins)
+        assert_eq(edit_distance(&ins), 4)?
+
+        let del = diff(seq.as_slice(), empty.as_slice(), algo)
+        check_ops_valid(seq.as_slice(), empty.as_slice(), &del)
+        assert_eq(edit_distance(&del), 4)?
+
+        let eq_ops = diff(seq.as_slice(), seq.as_slice(), algo)
+        check_ops_valid(seq.as_slice(), seq.as_slice(), &eq_ops)
+        assert_eq(edit_distance(&eq_ops), 0)?
+    }
+}
+
+test "custom Eq-only type without Hash works with all algorithms" {
+    let old = make_tokens(&List.from([10, 20, 30, 40, 20, 50]))
+    let new = make_tokens(&List.from([10, 99, 30, 20, 40, 50]))
+    for algo in all_algorithms().iter() {
+        let ops = diff(old.as_slice(), new.as_slice(), algo)
+        check_ops_valid(old.as_slice(), new.as_slice(), &ops)
+    }
+    let ch = changes(old.as_slice(), new.as_slice(), Algorithm.Myers)
+    assert(!ch.is_empty())?
+    assert_eq(ch[0], Change.Equal(Token { id: 10 }))?
+}
+
+test "myers produces shortest edit script on classic cases" {
+    let a = List.from([1, 2, 3, 4, 1, 2, 3])
+    let b = List.from([2, 3, 4, 1, 2, 3, 4])
+    let ops = myers(a.as_slice(), b.as_slice())
+    check_ops_valid(a.as_slice(), b.as_slice(), &ops)
+    assert_eq(edit_distance(&ops), 2)?
+
+    let x = List.from([1, 1, 1, 2, 2, 2])
+    let y = List.from([2, 2, 2, 1, 1, 1])
+    let ops2 = myers(x.as_slice(), y.as_slice())
+    check_ops_valid(x.as_slice(), y.as_slice(), &ops2)
+    assert_eq(edit_distance(&ops2), 6)?
+}
+
+test "patience anchors on unique lines in reordered blocks" {
+    let a = List.from([
+        "fn a() {{".to_string(),
+        "}}".to_string(),
+        "".to_string(),
+        "fn b() {{".to_string(),
+        "    return 2".to_string(),
+        "}}".to_string(),
+    ])
+    let b = List.from([
+        "fn c() {{".to_string(),
+        "    return 3".to_string(),
+        "}}".to_string(),
+        "".to_string(),
+        "fn a() {{".to_string(),
+        "}}".to_string(),
+        "".to_string(),
+        "fn b() {{".to_string(),
+        "    return 2".to_string(),
+        "}}".to_string(),
+    ])
+    let ops = patience(a.as_slice(), b.as_slice())
+    check_ops_valid(a.as_slice(), b.as_slice(), &ops)
+    // Unique headers keep the entire original body matched in one trailing Equal run.
+    assert_eq(ops[ops.len() - 1], DiffOp.Equal { old_start: 0, new_start: 4, len: 6 })?
+}
+
+test "histogram anchors on low-frequency common runs when no element is unique" {
+    let a = List.from([1, 1, 2, 3, 1, 1, 2, 3, 9, 9])
+    let b = List.from([1, 1, 8, 1, 1, 2, 3, 1, 1, 2, 3, 9, 9])
+    let ops = histogram(a.as_slice(), b.as_slice())
+    check_ops_valid(a.as_slice(), b.as_slice(), &ops)
+}
+
+test "text line, word, and char diffs are lossless" {
+    assert_eq(split_lines_keep_ends("").len(), 0)?
+    assert_eq(split_lines_keep_ends("a\nb").len(), 2)?
+    assert_eq(split_lines("a\r\nb\n").len(), 2)?
+
+    let text = "hello, world! 123\t\nfoo_bar;"
+    let words = split_words(text)
+    let mut joined = String.new()
+    for w in words.iter() {
+        joined.push_str(w.as_str())
+    }
+    assert_eq(joined.as_str(), text)?
+
+    let lc = diff_lines_with("a\nb\nc\n", "a\nB\nc\n", Algorithm.Patience)
+    assert_eq(lc.len(), 4)?
+    assert_eq(lc[1], Change.Delete("b\n".to_string()))?
+    assert_eq(lc[2], Change.Insert("B\n".to_string()))?
+
+    let wc = diff_words("the quick brown fox", "the slow brown fox")
+    assert(wc.contains(&Change.Delete("quick".to_string())))?
+    assert(wc.contains(&Change.Insert("slow".to_string())))?
+
+    let cc = diff_chars("café", "cafe")
+    assert_eq(cc[0], Change.Equal('c'))?
+    assert_eq(cc[3], Change.Delete('é'))?
+    assert_eq(cc[4], Change.Insert('e'))?
+}
+
+test "unified diff formatting, multiple hunks, no-newline, and color" {
+    assert_eq(unified_diff("abc\n", "abc\n").as_str(), "")?
+
+    let old = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n"
+    let new = "1\nTWO\n3\n4\n5\n6\n7\n8\nNINE\n10\n"
+    let opts = UnifiedOptions.new("a/num.txt", "b/num.txt").with_context(1)
+    let out = unified_diff_with(old, new, &opts)
+    assert(out.contains("--- a/num.txt\n"))?
+    assert(out.contains("+++ b/num.txt\n"))?
+    assert(out.contains("@@ -1,3 +1,3 @@\n"))?
+    assert(out.contains("@@ -8,3 +8,3 @@\n"))?
+    assert_eq(apply_patch_text(old, out.as_str()).unwrap().as_str(), new)?
+
+    // Missing trailing newline round-trips exactly.
+    let no_nl_old = "alpha\nbeta"
+    let no_nl_new = "alpha\nbeta\ngamma"
+    let u = unified_diff(no_nl_old, no_nl_new)
+    assert(u.contains("\\ No newline at end of file"))?
+    assert_eq(apply_patch_text(no_nl_old, u.as_str()).unwrap().as_str(), no_nl_new)?
+
+    // Empty to non-empty and non-empty to empty.
+    let ins = unified_diff("", "hello\n")
+    assert(ins.contains("@@ -0,0 +1,1 @@"))?
+    assert_eq(apply_patch_text("", ins.as_str()).unwrap().as_str(), "hello\n")?
+    let del = unified_diff("hello\n", "")
+    assert(del.contains("@@ -1,1 +0,0 @@"))?
+    assert_eq(apply_patch_text("hello\n", del.as_str()).unwrap().as_str(), "")?
+
+    // Color mode emits ANSI escape sequences.
+    let esc = (27 as u32).to_char().unwrap()
+    let mut esc_s = String.new()
+    esc_s.push(esc)
+    let c_opts = UnifiedOptions.default().with_color(true)
+    let colored = unified_diff_with("a\n", "b\n", &c_opts)
+    assert(colored.contains(format("{}[31m-a", esc_s).as_str()))?
+    assert(colored.contains(format("{}[32m+b", esc_s).as_str()))?
+    assert(colored.contains(format("{}[36m@@", esc_s).as_str()))?
+}
+
+test "inline word-level diff plain and colored" {
+    assert_eq(inline_diff("same\n", "same\n").as_str(), "")?
+
+    let plain = inline_diff("hello old world\n", "hello new world\n")
+    assert(plain.contains("- hello [-old-] world\n"))?
+    assert(plain.contains("+ hello {{+new+}} world\n"))?
+
+    let spans = inline_spans("a = 1 + 2", "a = 10 + 2", Algorithm.Myers)
+    let mut recon_old = String.new()
+    let mut recon_new = String.new()
+    for sp in spans.iter() {
+        if sp.tag != Tag.Insert {
+            recon_old.push_str(sp.text.as_str())
+        }
+        if sp.tag != Tag.Delete {
+            recon_new.push_str(sp.text.as_str())
+        }
+    }
+    assert_eq(recon_old.as_str(), "a = 1 + 2")?
+    assert_eq(recon_new.as_str(), "a = 10 + 2")?
+
+    let esc = (27 as u32).to_char().unwrap()
+    let mut esc_s = String.new()
+    esc_s.push(esc)
+    let colored = inline_diff_with("foo bar\n", "foo baz\n", &InlineOptions.default().with_color(true))
+    assert(colored.contains(format("{}[1;31;7mbar", esc_s).as_str()))?
+    assert(colored.contains(format("{}[1;32;7mbaz", esc_s).as_str()))?
+}
+
+test "parse and format multi-file patch with timestamps and section headers" {
+    let raw = "diff --git a/one.txt b/one.txt\nindex 111..222 100644\n--- a/one.txt\t2026-01-01\n+++ b/one.txt\t2026-01-02\n@@ -1 +1 @@ fn main\n-old\n+new\ndiff --git a/two.txt b/two.txt\n--- a/two.txt\n+++ b/two.txt\n@@ -1,2 +1,2 @@\n keep\n-x\n+y\n"
+    let patches = parse_patches(raw).unwrap()
+    assert_eq(patches.len(), 2)?
+    assert_eq(patches[0].from_file.as_str(), "a/one.txt")?
+    assert_eq(patches[0].to_file.as_str(), "b/one.txt")?
+    assert_eq(patches[0].hunks[0].old_count, 1)?
+    assert_eq(patches[0].hunks[0].section.as_str(), "fn main")?
+    assert_eq(patches[1].hunks[0].lines[0].kind, PatchLineKind.Context)?
+
+    let formatted = format_patch(&patches[1])
+    let reparsed = parse_patch(formatted.as_str()).unwrap()
+    assert_eq(reparsed, patches[1])?
+}
+
+test "patch application with offset, fuzz, reverse, and strict errors" {
+    // Offset: hunk says line 1, actual text is shifted down by 3 lines.
+    let p_off = parse_patch("--- a\n+++ b\n@@ -1,2 +1,2 @@\n anchor\n-target\n+TARGET\n").unwrap()
+    let res_off = apply_patch_with(
+        "pad1\npad2\npad3\nanchor\ntarget\ntail\n",
+        &p_off,
+        &ApplyOptions.default(),
+    ).unwrap()
+    assert_eq(res_off.text.as_str(), "pad1\npad2\npad3\nanchor\nTARGET\ntail\n")?
+    assert_eq(res_off.hunks[0].line, 4)?
+    assert_eq(res_off.hunks[0].offset, 3)?
+    assert_eq(res_off.hunks[0].fuzz, 0)?
+
+    // Limiting max_offset rejects it.
+    match apply_patch_with(
+        "pad1\npad2\npad3\nanchor\ntarget\n",
+        &p_off,
+        &ApplyOptions.default().with_max_offset(Option.Some(1)),
+    ) {
+        Result.Ok(_) => assert(false)?,
+        Result.Err(DiffError.HunkFailed { hunk_index: 0, old_start: 1, reason: _ }) => {}
+        Result.Err(_) => assert(false)?,
+    }
+
+    // Fuzz: outer context lines modified; fuzz=1 trims them and preserves them untouched.
+    let p_fuzz = parse_patch("--- a\n+++ b\n@@ -1,3 +1,3 @@\n top\n-mid\n+MID\n bot\n").unwrap()
+    let res_fuzz = apply_patch_with("TOP_MOD\nmid\nBOT_MOD\n", &p_fuzz, &ApplyOptions.default()).unwrap()
+    assert_eq(res_fuzz.text.as_str(), "TOP_MOD\nMID\nBOT_MOD\n")?
+    assert_eq(res_fuzz.hunks[0].fuzz, 1)?
+
+    // max_fuzz=0 rejects it.
+    match apply_patch_with(
+        "TOP_MOD\nmid\nBOT_MOD\n",
+        &p_fuzz,
+        &ApplyOptions.default().with_max_fuzz(0),
+    ) {
+        Result.Ok(_) => assert(false)?,
+        Result.Err(DiffError.HunkFailed { hunk_index: 0, old_start: 1, reason: _ }) => {}
+        Result.Err(_) => assert(false)?,
+    }
+
+    // Reverse patch restores the original text.
+    let old = "a\nb\nc\nd\ne\n"
+    let new = "a\nB\nc\nD\nE\n"
+    let patch_obj = parse_patch(unified_diff(old, new).as_str()).unwrap()
+    let applied = apply_patch(old, &patch_obj).unwrap()
+    assert_eq(applied.as_str(), new)?
+    let reverted = apply_patch_with(
+        applied.as_str(),
+        &patch_obj,
+        &ApplyOptions.default().with_reverse(true),
+    ).unwrap()
+    assert_eq(reverted.text.as_str(), old)?
+
+    // Error variants for invalid patches.
+    match parse_patch("hello\n") {
+        Result.Err(DiffError.NoHunks) => {}
+        _ => assert(false)?,
+    }
+    match parse_patch("--- a\n@@ -1,1 +1,1 @@\n-x\n+y\n") {
+        Result.Err(DiffError.InvalidHeader { line: _, reason: _ }) => {}
+        _ => assert(false)?,
+    }
+    match parse_patch("--- a\n+++ b\n@@ bad @@\n") {
+        Result.Err(DiffError.InvalidHunkHeader { line: _, reason: _ }) => {}
+        _ => assert(false)?,
+    }
+    match parse_patch("--- a\n+++ b\n@@ -1,2 +1,1 @@\n-x\n+y\n") {
+        Result.Err(
+            DiffError.HunkCountMismatch {
+                line: _,
+                expected_old: 2,
+                got_old: 1,
+                expected_new: 1,
+                got_new: 1,
+            },
+        ) => {}
+        _ => assert(false)?,
+    }
+}

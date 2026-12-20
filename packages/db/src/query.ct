@@ -1,0 +1,1929 @@
+// Typed SQL query builder using bound parameters only (spec/databases.md, QB1).
+
+use conn.{Connection}
+use decode.{FromRow, column_names, decode_one, decode_opt, decode_rows, table_name}
+use dialect.{Dialect}
+use errors.{DbError}
+use row.{ExecResult, Row, Rows}
+use value.{Value}
+
+/// A compiled SQL statement and its ordered bound parameters. Every user value lives in `params` and appears in `sql`
+/// only as a dialect placeholder (`?` or `$1`, `$2`, ...).
+///
+/// ```
+/// # use db.{BuiltQuery, Dialect, Value}
+/// let built = db.select("users").where_eq("id", Value.Int(7)).build(Dialect.Postgres).unwrap()
+/// assert_eq(built.sql.as_str(), "SELECT * FROM \"users\" WHERE \"id\" = $1")
+/// assert_eq(built.params, [Value.Int(7)].to_list())
+/// ```
+struct BuiltQuery : Clone, Debug, Eq {
+    /// The parameterized SQL text.
+    sql: String,
+    /// The bound parameter values, in placeholder order.
+    params: List<Value>,
+}
+
+BuiltQuery {
+    /// Runs the statement on `conn` and returns its execution summary.
+    ///
+    /// ```
+    /// # use db.{BuiltQuery, Connection, DbError, ExecResult}
+    /// fn run_built<C: Connection>(conn: &mut C, q: &BuiltQuery): Result<ExecResult, DbError> {
+    ///     q.execute(conn)
+    /// }
+    /// ```
+    fn execute<C: Connection>(&self, conn: &mut C): Result<ExecResult, DbError> {
+        conn.execute(self.sql.as_str(), self.params.as_slice())
+    }
+
+    /// Runs the query on `conn` and returns every row.
+    ///
+    /// ```
+    /// # use db.{BuiltQuery, Connection, DbError, Rows}
+    /// fn run_query<C: Connection>(conn: &mut C, q: &BuiltQuery): Result<Rows, DbError> {
+    ///     q.query(conn)
+    /// }
+    /// ```
+    fn query<C: Connection>(&self, conn: &mut C): Result<Rows, DbError> {
+        conn.query(self.sql.as_str(), self.params.as_slice())
+    }
+
+    /// Runs the query on `conn` and returns the first row (`NoRows` if empty).
+    ///
+    /// ```
+    /// # use db.{BuiltQuery, Connection, DbError, Row}
+    /// fn run_one<C: Connection>(conn: &mut C, q: &BuiltQuery): Result<Row, DbError> {
+    ///     q.query_one(conn)
+    /// }
+    /// ```
+    fn query_one<C: Connection>(&self, conn: &mut C): Result<Row, DbError> {
+        conn.query_one(self.sql.as_str(), self.params.as_slice())
+    }
+
+    /// Runs the query on `conn` and returns the first row, or `None`.
+    ///
+    /// ```
+    /// # use db.{BuiltQuery, Connection, DbError, Row}
+    /// fn run_opt<C: Connection>(conn: &mut C, q: &BuiltQuery): Result<Option<Row>, DbError> {
+    ///     q.query_opt(conn)
+    /// }
+    /// ```
+    fn query_opt<C: Connection>(&self, conn: &mut C): Result<Option<Row>, DbError> {
+        conn.query_opt(self.sql.as_str(), self.params.as_slice())
+    }
+
+    /// Runs the query on `conn` and decodes every row into `T`.
+    ///
+    /// ```
+    /// # use db.{BuiltQuery, Connection, DbError, FromRow}
+    /// fn fetch_all<C: Connection, T: FromRow>(conn: &mut C, q: &BuiltQuery): Result<List<T>, DbError> {
+    ///     q.all<C, T>(conn)
+    /// }
+    /// ```
+    fn all<C: Connection, T: FromRow>(&self, conn: &mut C): Result<List<T>, DbError> {
+        let rows = self.query(conn)?
+        decode_rows<T>(&rows)
+    }
+
+    /// Runs the query on `conn` and decodes the first row into `T` (`NoRows` if empty).
+    ///
+    /// ```
+    /// # use db.{BuiltQuery, Connection, DbError, FromRow}
+    /// fn fetch_one<C: Connection, T: FromRow>(conn: &mut C, q: &BuiltQuery): Result<T, DbError> {
+    ///     q.one<C, T>(conn)
+    /// }
+    /// ```
+    fn one<C: Connection, T: FromRow>(&self, conn: &mut C): Result<T, DbError> {
+        let rows = self.query(conn)?
+        decode_one<T>(&rows)
+    }
+
+    /// Runs the query on `conn` and decodes the first row into `Some(T)`, or `None`.
+    ///
+    /// ```
+    /// # use db.{BuiltQuery, Connection, DbError, FromRow}
+    /// fn fetch_opt<C: Connection, T: FromRow>(conn: &mut C, q: &BuiltQuery): Result<Option<T>, DbError> {
+    ///     q.opt<C, T>(conn)
+    /// }
+    /// ```
+    fn opt<C: Connection, T: FromRow>(&self, conn: &mut C): Result<Option<T>, DbError> {
+        let rows = self.query(conn)?
+        decode_opt<T>(&rows)
+    }
+}
+
+/// Sort direction for `ORDER BY`.
+///
+/// ```
+/// # use db.{Dialect, OrderDir}
+/// let q = db.select("users").order_by("name", OrderDir.Desc).build(Dialect.Sqlite).unwrap()
+/// assert(q.sql.contains("ORDER BY \"name\" DESC"))
+/// ```
+enum OrderDir : Copy, Clone, Debug, Eq {
+    Asc,
+    Desc,
+}
+
+/// Join kind for `SELECT ... JOIN`.
+///
+/// ```
+/// # use db.{Dialect, JoinKind}
+/// let q = db.select("posts").join(JoinKind.Left, "users", "posts.user_id", "users.id").build(Dialect.Sqlite).unwrap()
+/// assert(q.sql.contains("LEFT JOIN \"users\" ON \"posts\".\"user_id\" = \"users\".\"id\""))
+/// ```
+enum JoinKind : Copy, Clone, Debug, Eq {
+    Inner,
+    Left,
+    Right,
+}
+
+/// A structured boolean expression for `WHERE` and `HAVING`. Values are always bound as parameters, never concatenated
+/// into the SQL text.
+///
+/// ```
+/// # use db.{Dialect, Expr, Value}
+/// let cond = Expr.and(Expr.eq("active", Value.Bool(true)), Expr.gt("age", Value.Int(18)))
+/// let q = db.select("users").where_expr(cond).build(Dialect.Postgres).unwrap()
+/// assert_eq(q.sql.as_str(), "SELECT * FROM \"users\" WHERE (\"active\" = $1 AND \"age\" > $2)")
+/// ```
+enum Expr : Clone, Debug {
+    Eq(String, Value),
+    Ne(String, Value),
+    Lt(String, Value),
+    Le(String, Value),
+    Gt(String, Value),
+    Ge(String, Value),
+    Like(String, Value),
+    IsNull(String),
+    IsNotNull(String),
+    In(String, List<Value>),
+    NotIn(String, List<Value>),
+    Between(String, Value, Value),
+    EqCol(String, String),
+    And(Heap<Expr>, Heap<Expr>),
+    Or(Heap<Expr>, Heap<Expr>),
+    Not(Heap<Expr>),
+}
+
+Expr {
+    /// `col = value`.
+    ///
+    /// ```
+    /// # use db.{Expr, Value}
+    /// let _ = Expr.eq("id", Value.Int(1))
+    /// ```
+    fn eq(col: str, value: Value): Expr {
+        Expr.Eq(col.to_string(), value)
+    }
+
+    /// `col <> value`.
+    ///
+    /// ```
+    /// # use db.{Expr, Value}
+    /// let _ = Expr.ne("status", Value.from("deleted"))
+    /// ```
+    fn ne(col: str, value: Value): Expr {
+        Expr.Ne(col.to_string(), value)
+    }
+
+    /// `col < value`.
+    ///
+    /// ```
+    /// # use db.{Expr, Value}
+    /// let _ = Expr.lt("age", Value.Int(30))
+    /// ```
+    fn lt(col: str, value: Value): Expr {
+        Expr.Lt(col.to_string(), value)
+    }
+
+    /// `col <= value`.
+    ///
+    /// ```
+    /// # use db.{Expr, Value}
+    /// let _ = Expr.le("age", Value.Int(30))
+    /// ```
+    fn le(col: str, value: Value): Expr {
+        Expr.Le(col.to_string(), value)
+    }
+
+    /// `col > value`.
+    ///
+    /// ```
+    /// # use db.{Expr, Value}
+    /// let _ = Expr.gt("score", Value.Float(5.0))
+    /// ```
+    fn gt(col: str, value: Value): Expr {
+        Expr.Gt(col.to_string(), value)
+    }
+
+    /// `col >= value`.
+    ///
+    /// ```
+    /// # use db.{Expr, Value}
+    /// let _ = Expr.ge("score", Value.Float(5.0))
+    /// ```
+    fn ge(col: str, value: Value): Expr {
+        Expr.Ge(col.to_string(), value)
+    }
+
+    /// `col LIKE pattern`.
+    ///
+    /// ```
+    /// # use db.{Expr}
+    /// let _ = Expr.like("name", "A%")
+    /// ```
+    fn like(col: str, pattern: str): Expr {
+        Expr.Like(col.to_string(), Value.from(pattern))
+    }
+
+    /// `col IS NULL`.
+    ///
+    /// ```
+    /// # use db.{Expr}
+    /// let _ = Expr.is_null("deleted_at")
+    /// ```
+    fn is_null(col: str): Expr {
+        Expr.IsNull(col.to_string())
+    }
+
+    /// `col IS NOT NULL`.
+    ///
+    /// ```
+    /// # use db.{Expr}
+    /// let _ = Expr.is_not_null("email")
+    /// ```
+    fn is_not_null(col: str): Expr {
+        Expr.IsNotNull(col.to_string())
+    }
+
+    /// `col IN (v1, v2, ...)`. An empty list renders as `1 = 0`.
+    ///
+    /// ```
+    /// # use db.{Expr, Value}
+    /// let _ = Expr.in_list("id", [Value.Int(1), Value.Int(2)].to_list())
+    /// ```
+    fn in_list(col: str, values: List<Value>): Expr {
+        Expr.In(col.to_string(), values)
+    }
+
+    /// `col NOT IN (v1, v2, ...)`. An empty list renders as `1 = 1`.
+    ///
+    /// ```
+    /// # use db.{Expr, Value}
+    /// let _ = Expr.not_in_list("id", [Value.Int(3)].to_list())
+    /// ```
+    fn not_in_list(col: str, values: List<Value>): Expr {
+        Expr.NotIn(col.to_string(), values)
+    }
+
+    /// `col BETWEEN low AND high`.
+    ///
+    /// ```
+    /// # use db.{Expr, Value}
+    /// let _ = Expr.between("age", Value.Int(18), Value.Int(65))
+    /// ```
+    fn between(col: str, low: Value, high: Value): Expr {
+        Expr.Between(col.to_string(), low, high)
+    }
+
+    /// `left_col = right_col`.
+    ///
+    /// ```
+    /// # use db.{Expr}
+    /// let _ = Expr.eq_col("posts.user_id", "users.id")
+    /// ```
+    fn eq_col(left_col: str, right_col: str): Expr {
+        Expr.EqCol(left_col.to_string(), right_col.to_string())
+    }
+
+    /// `(left AND right)`.
+    ///
+    /// ```
+    /// # use db.{Expr, Value}
+    /// let _ = Expr.and(Expr.eq("a", Value.Int(1)), Expr.eq("b", Value.Int(2)))
+    /// ```
+    fn and(left: Expr, right: Expr): Expr {
+        Expr.And(Heap.new(left), Heap.new(right))
+    }
+
+    /// `(left OR right)`.
+    ///
+    /// ```
+    /// # use db.{Expr, Value}
+    /// let _ = Expr.or(Expr.eq("a", Value.Int(1)), Expr.eq("b", Value.Int(2)))
+    /// ```
+    fn or(left: Expr, right: Expr): Expr {
+        Expr.Or(Heap.new(left), Heap.new(right))
+    }
+
+    /// `NOT (inner)`.
+    ///
+    /// ```
+    /// # use db.{Expr, Value}
+    /// let _ = Expr.negate(Expr.eq("banned", Value.Bool(true)))
+    /// ```
+    fn negate(inner: Expr): Expr {
+        Expr.Not(Heap.new(inner))
+    }
+}
+
+priv fn push_param(dialect: Dialect, params: &mut List<Value>, value: &Value): String {
+    let placeholder = dialect.placeholder(params.len())
+    params.push((*value).clone())
+    placeholder
+}
+
+priv fn render_expr(expr: &Expr, dialect: Dialect, out: &mut String, params: &mut List<Value>): Result<(), DbError> {
+    match *expr {
+        Expr.Eq(col, val) => {
+            out.push_str(dialect.quote_ident(col.as_str())?.as_str())
+            out.push_str(" = ")
+            out.push_str(push_param(dialect, params, &val).as_str())
+        }
+        Expr.Ne(col, val) => {
+            out.push_str(dialect.quote_ident(col.as_str())?.as_str())
+            out.push_str(" <> ")
+            out.push_str(push_param(dialect, params, &val).as_str())
+        }
+        Expr.Lt(col, val) => {
+            out.push_str(dialect.quote_ident(col.as_str())?.as_str())
+            out.push_str(" < ")
+            out.push_str(push_param(dialect, params, &val).as_str())
+        }
+        Expr.Le(col, val) => {
+            out.push_str(dialect.quote_ident(col.as_str())?.as_str())
+            out.push_str(" <= ")
+            out.push_str(push_param(dialect, params, &val).as_str())
+        }
+        Expr.Gt(col, val) => {
+            out.push_str(dialect.quote_ident(col.as_str())?.as_str())
+            out.push_str(" > ")
+            out.push_str(push_param(dialect, params, &val).as_str())
+        }
+        Expr.Ge(col, val) => {
+            out.push_str(dialect.quote_ident(col.as_str())?.as_str())
+            out.push_str(" >= ")
+            out.push_str(push_param(dialect, params, &val).as_str())
+        }
+        Expr.Like(col, val) => {
+            out.push_str(dialect.quote_ident(col.as_str())?.as_str())
+            out.push_str(" LIKE ")
+            out.push_str(push_param(dialect, params, &val).as_str())
+        }
+        Expr.IsNull(col) => {
+            out.push_str(dialect.quote_ident(col.as_str())?.as_str())
+            out.push_str(" IS NULL")
+        }
+        Expr.IsNotNull(col) => {
+            out.push_str(dialect.quote_ident(col.as_str())?.as_str())
+            out.push_str(" IS NOT NULL")
+        }
+        Expr.In(col, vals) => {
+            if vals.is_empty() {
+                out.push_str("1 = 0")
+            } else {
+                out.push_str(dialect.quote_ident(col.as_str())?.as_str())
+                out.push_str(" IN (")
+                let mut i: usize = 0
+                while i < vals.len() {
+                    if i > 0 {
+                        out.push_str(", ")
+                    }
+                    out.push_str(push_param(dialect, params, &vals[i]).as_str())
+                    i = i + 1
+                }
+                out.push(')')
+            }
+        }
+        Expr.NotIn(col, vals) => {
+            if vals.is_empty() {
+                out.push_str("1 = 1")
+            } else {
+                out.push_str(dialect.quote_ident(col.as_str())?.as_str())
+                out.push_str(" NOT IN (")
+                let mut i: usize = 0
+                while i < vals.len() {
+                    if i > 0 {
+                        out.push_str(", ")
+                    }
+                    out.push_str(push_param(dialect, params, &vals[i]).as_str())
+                    i = i + 1
+                }
+                out.push(')')
+            }
+        }
+        Expr.Between(col, low, high) => {
+            out.push_str(dialect.quote_ident(col.as_str())?.as_str())
+            out.push_str(" BETWEEN ")
+            out.push_str(push_param(dialect, params, &low).as_str())
+            out.push_str(" AND ")
+            out.push_str(push_param(dialect, params, &high).as_str())
+        }
+        Expr.EqCol(left, right) => {
+            out.push_str(dialect.quote_ident(left.as_str())?.as_str())
+            out.push_str(" = ")
+            out.push_str(dialect.quote_ident(right.as_str())?.as_str())
+        }
+        Expr.And(left, right) => {
+            out.push('(')
+            render_expr(&*left, dialect, out, params)?
+            out.push_str(" AND ")
+            render_expr(&*right, dialect, out, params)?
+            out.push(')')
+        }
+        Expr.Or(left, right) => {
+            out.push('(')
+            render_expr(&*left, dialect, out, params)?
+            out.push_str(" OR ")
+            render_expr(&*right, dialect, out, params)?
+            out.push(')')
+        }
+        Expr.Not(inner) => {
+            out.push_str("NOT (")
+            render_expr(&*inner, dialect, out, params)?
+            out.push(')')
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn render_where(
+    clauses: &List<Expr>,
+    dialect: Dialect,
+    out: &mut String,
+    params: &mut List<Value>,
+): Result<(), DbError> {
+    if clauses.is_empty() {
+        return Result.Ok(())
+    }
+    out.push_str(" WHERE ")
+    let mut i: usize = 0
+    while i < clauses.len() {
+        if i > 0 {
+            out.push_str(" AND ")
+        }
+        render_expr(&clauses[i], dialect, out, params)?
+        i = i + 1
+    }
+    Result.Ok(())
+}
+
+priv fn render_returning(cols: &List<String>, dialect: Dialect, out: &mut String): Result<(), DbError> {
+    if cols.is_empty() {
+        return Result.Ok(())
+    }
+    if !dialect.supports_returning() {
+        return Result.Err(DbError.Unsupported(format("{} does not support RETURNING", dialect.name())))
+    }
+    out.push_str(" RETURNING ")
+    let mut i: usize = 0
+    while i < cols.len() {
+        if i > 0 {
+            out.push_str(", ")
+        }
+        let col = cols[i].as_str()
+        if col == "*" {
+            out.push('*')
+        } else {
+            out.push_str(dialect.quote_ident(col)?.as_str())
+        }
+        i = i + 1
+    }
+    Result.Ok(())
+}
+
+priv fn push_u64_param(dialect: Dialect, params: &mut List<Value>, count: u64, label: str): Result<String, DbError> {
+    if count > 9223372036854775807 {
+        return Result.Err(DbError.Param(format("{} value {} exceeds i64 max", label, count)))
+    }
+    let val = Value.Int(count as i64)
+    Result.Ok(push_param(dialect, params, &val))
+}
+
+priv enum SelectItem : Clone, Debug {
+    All,
+    Column(String),
+    ColumnAs(String, String),
+    CountAll(String),
+}
+
+priv struct JoinClause : Clone, Debug {
+    kind: JoinKind,
+    table: String,
+    left_col: String,
+    right_col: String,
+}
+
+priv struct OrderItem : Clone, Debug {
+    column: String,
+    dir: OrderDir,
+}
+
+/// Builder for parameterized `SELECT` queries.
+///
+/// ```
+/// # use db.{Dialect, Value}
+/// let q = db.select("users")
+///     .columns(["id", "name"])
+///     .where_eq("active", Value.Bool(true))
+///     .order_asc("name")
+///     .limit(10)
+///     .build(Dialect.Postgres)
+///     .unwrap()
+/// assert_eq(
+///     q.sql.as_str(),
+///     "SELECT \"id\", \"name\" FROM \"users\" WHERE \"active\" = $1 ORDER BY \"name\" ASC LIMIT $2",
+/// )
+/// assert_eq(q.params, [Value.Bool(true), Value.Int(10)].to_list())
+/// ```
+struct Select : Clone, Debug {
+    priv table: String,
+    priv distinct_flag: bool,
+    priv items: List<SelectItem>,
+    priv joins: List<JoinClause>,
+    priv wheres: List<Expr>,
+    priv groups: List<String>,
+    priv havings: List<Expr>,
+    priv orders: List<OrderItem>,
+    priv limit_val: Option<u64>,
+    priv offset_val: Option<u64>,
+}
+
+/// Starts a `SELECT` query against `table`.
+///
+/// ```
+/// # use db.{Dialect}
+/// assert_eq(db.select("users").build(Dialect.Sqlite).unwrap().sql.as_str(), "SELECT * FROM \"users\"")
+/// ```
+fn select(table: str): Select {
+    Select.from(table)
+}
+
+/// Starts a `SELECT` query for struct `T`, using `table_name<T>()` and selecting `column_names<T>()`.
+///
+/// ```
+/// # use db.{Dialect, Table}
+/// #[Table(name: "users")]
+/// struct User {
+///     id: i64,
+///     name: String,
+/// }
+/// assert_eq(
+///     db.select_for<User>().build(Dialect.Sqlite).unwrap().sql.as_str(),
+///     "SELECT \"id\", \"name\" FROM \"users\"",
+/// )
+/// ```
+fn select_for<T>(): Select {
+    let mut s = Select.from(table_name<T>().as_str())
+    for col in column_names<T>().into_iter() {
+        s.items.push(SelectItem.Column(col))
+    }
+    s
+}
+
+Select {
+    /// Starts a `SELECT` query against `table`.
+    ///
+    /// ```
+    /// # use db.{Dialect, Select}
+    /// assert_eq(Select.from("posts").build(Dialect.Mysql).unwrap().sql.as_str(), "SELECT * FROM `posts`")
+    /// ```
+    fn from(table: str): Select {
+        Select {
+            table: table.to_string(),
+            distinct_flag: false,
+            items: List<SelectItem>.new(),
+            joins: List<JoinClause>.new(),
+            wheres: List<Expr>.new(),
+            groups: List<String>.new(),
+            havings: List<Expr>.new(),
+            orders: List<OrderItem>.new(),
+            limit_val: Option.None,
+            offset_val: Option.None,
+        }
+    }
+
+    /// Adds `DISTINCT` to the query.
+    ///
+    /// ```
+    /// # use db.{Dialect}
+    /// let q = db.select("users").distinct().column("role").build(Dialect.Sqlite).unwrap()
+    /// assert_eq(q.sql.as_str(), "SELECT DISTINCT \"role\" FROM \"users\"")
+    /// ```
+    fn distinct(self): Select {
+        let mut s = self
+        s.distinct_flag = true
+        s
+    }
+
+    /// Adds a column to the `SELECT` list. Passing `"*"` selects all columns.
+    ///
+    /// ```
+    /// # use db.{Dialect}
+    /// let q = db.select("users").column("id").column("name").build(Dialect.Sqlite).unwrap()
+    /// assert_eq(q.sql.as_str(), "SELECT \"id\", \"name\" FROM \"users\"")
+    /// ```
+    fn column(self, col: str): Select {
+        let mut s = self
+        if col == "*" {
+            s.items.push(SelectItem.All)
+        } else {
+            s.items.push(SelectItem.Column(col.to_string()))
+        }
+        s
+    }
+
+    /// Adds `col AS alias` to the `SELECT` list.
+    ///
+    /// ```
+    /// # use db.{Dialect}
+    /// let q = db.select("users").column_as("name", "username").build(Dialect.Sqlite).unwrap()
+    /// assert_eq(q.sql.as_str(), "SELECT \"name\" AS \"username\" FROM \"users\"")
+    /// ```
+    fn column_as(self, col: str, alias: str): Select {
+        let mut s = self
+        s.items.push(SelectItem.ColumnAs(col.to_string(), alias.to_string()))
+        s
+    }
+
+    /// Adds several columns to the `SELECT` list.
+    ///
+    /// ```
+    /// # use db.{Dialect}
+    /// let q = db.select("users").columns(["id", "email"]).build(Dialect.Sqlite).unwrap()
+    /// assert_eq(q.sql.as_str(), "SELECT \"id\", \"email\" FROM \"users\"")
+    /// ```
+    fn columns<const N: usize>(self, cols: [str; N]): Select {
+        let mut s = self
+        for col in cols {
+            if col == "*" {
+                s.items.push(SelectItem.All)
+            } else {
+                s.items.push(SelectItem.Column(col.to_string()))
+            }
+        }
+        s
+    }
+
+    /// Adds `COUNT(*) AS alias` to the `SELECT` list.
+    ///
+    /// ```
+    /// # use db.{Dialect}
+    /// let q = db.select("users").count_all("total").build(Dialect.Sqlite).unwrap()
+    /// assert_eq(q.sql.as_str(), "SELECT COUNT(*) AS \"total\" FROM \"users\"")
+    /// ```
+    fn count_all(self, alias: str): Select {
+        let mut s = self
+        s.items.push(SelectItem.CountAll(alias.to_string()))
+        s
+    }
+
+    /// Adds a join of `kind` on `left_col = right_col`.
+    ///
+    /// ```
+    /// # use db.{Dialect, JoinKind}
+    /// let q = db.select("posts").join(JoinKind.Inner, "users", "posts.user_id", "users.id").build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains("INNER JOIN"))
+    /// ```
+    fn join(self, kind: JoinKind, table: str, left_col: str, right_col: str): Select {
+        let mut s = self
+        s.joins.push(JoinClause {
+            kind: kind,
+            table: table.to_string(),
+            left_col: left_col.to_string(),
+            right_col: right_col.to_string(),
+        })
+        s
+    }
+
+    /// Adds an `INNER JOIN`.
+    ///
+    /// ```
+    /// # use db.{Dialect}
+    /// let q = db.select("posts").inner_join("users", "posts.user_id", "users.id").build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains("INNER JOIN \"users\""))
+    /// ```
+    fn inner_join(self, table: str, left_col: str, right_col: str): Select {
+        self.join(JoinKind.Inner, table, left_col, right_col)
+    }
+
+    /// Adds a `LEFT JOIN`.
+    ///
+    /// ```
+    /// # use db.{Dialect}
+    /// let q = db.select("posts").left_join("users", "posts.user_id", "users.id").build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains("LEFT JOIN \"users\""))
+    /// ```
+    fn left_join(self, table: str, left_col: str, right_col: str): Select {
+        self.join(JoinKind.Left, table, left_col, right_col)
+    }
+
+    /// Adds a `RIGHT JOIN`.
+    ///
+    /// ```
+    /// # use db.{Dialect}
+    /// let q = db.select("posts").right_join("users", "posts.user_id", "users.id").build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains("RIGHT JOIN \"users\""))
+    /// ```
+    fn right_join(self, table: str, left_col: str, right_col: str): Select {
+        self.join(JoinKind.Right, table, left_col, right_col)
+    }
+
+    /// Appends a `WHERE` expression (joined with `AND`).
+    ///
+    /// ```
+    /// # use db.{Dialect, Expr, Value}
+    /// let q = db.select("users").where_expr(Expr.eq("id", Value.Int(1))).build(Dialect.Sqlite).unwrap()
+    /// assert_eq(q.sql.as_str(), "SELECT * FROM \"users\" WHERE \"id\" = ?")
+    /// ```
+    fn where_expr(self, expr: Expr): Select {
+        let mut s = self
+        s.wheres.push(expr)
+        s
+    }
+
+    /// Adds `col = value` to `WHERE`.
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.select("users").where_eq("name", Value.from("Ada")).build(Dialect.Sqlite).unwrap()
+    /// assert_eq(q.params, [Value.from("Ada")].to_list())
+    /// ```
+    fn where_eq(self, col: str, value: Value): Select {
+        self.where_expr(Expr.eq(col, value))
+    }
+
+    /// Adds `col <> value` to `WHERE`.
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.select("users").where_ne("role", Value.from("guest")).build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains("<>"))
+    /// ```
+    fn where_ne(self, col: str, value: Value): Select {
+        self.where_expr(Expr.ne(col, value))
+    }
+
+    /// Adds `col < value` to `WHERE`.
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.select("users").where_lt("age", Value.Int(30)).build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains("<"))
+    /// ```
+    fn where_lt(self, col: str, value: Value): Select {
+        self.where_expr(Expr.lt(col, value))
+    }
+
+    /// Adds `col <= value` to `WHERE`.
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.select("users").where_le("age", Value.Int(30)).build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains("<="))
+    /// ```
+    fn where_le(self, col: str, value: Value): Select {
+        self.where_expr(Expr.le(col, value))
+    }
+
+    /// Adds `col > value` to `WHERE`.
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.select("users").where_gt("age", Value.Int(18)).build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains(">"))
+    /// ```
+    fn where_gt(self, col: str, value: Value): Select {
+        self.where_expr(Expr.gt(col, value))
+    }
+
+    /// Adds `col >= value` to `WHERE`.
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.select("users").where_ge("age", Value.Int(18)).build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains(">="))
+    /// ```
+    fn where_ge(self, col: str, value: Value): Select {
+        self.where_expr(Expr.ge(col, value))
+    }
+
+    /// Adds `col LIKE pattern` to `WHERE`.
+    ///
+    /// ```
+    /// # use db.{Dialect}
+    /// let q = db.select("users").where_like("name", "A%").build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains("LIKE"))
+    /// ```
+    fn where_like(self, col: str, pattern: str): Select {
+        self.where_expr(Expr.like(col, pattern))
+    }
+
+    /// Adds `col IS NULL` to `WHERE`.
+    ///
+    /// ```
+    /// # use db.{Dialect}
+    /// let q = db.select("users").where_is_null("deleted_at").build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains("IS NULL"))
+    /// ```
+    fn where_is_null(self, col: str): Select {
+        self.where_expr(Expr.is_null(col))
+    }
+
+    /// Adds `col IS NOT NULL` to `WHERE`.
+    ///
+    /// ```
+    /// # use db.{Dialect}
+    /// let q = db.select("users").where_is_not_null("email").build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains("IS NOT NULL"))
+    /// ```
+    fn where_is_not_null(self, col: str): Select {
+        self.where_expr(Expr.is_not_null(col))
+    }
+
+    /// Adds `col IN (...)` to `WHERE`.
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.select("users").where_in("id", [Value.Int(1), Value.Int(2)].to_list()).build(Dialect.Postgres).unwrap()
+    /// assert(q.sql.contains("IN ($1, $2)"))
+    /// ```
+    fn where_in(self, col: str, values: List<Value>): Select {
+        self.where_expr(Expr.in_list(col, values))
+    }
+
+    /// Adds `col NOT IN (...)` to `WHERE`.
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.select("users").where_not_in("id", [Value.Int(3)].to_list()).build(Dialect.Postgres).unwrap()
+    /// assert(q.sql.contains("NOT IN ($1)"))
+    /// ```
+    fn where_not_in(self, col: str, values: List<Value>): Select {
+        self.where_expr(Expr.not_in_list(col, values))
+    }
+
+    /// Adds `col BETWEEN low AND high` to `WHERE`.
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.select("users").where_between("age", Value.Int(18), Value.Int(65)).build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains("BETWEEN ? AND ?"))
+    /// ```
+    fn where_between(self, col: str, low: Value, high: Value): Select {
+        self.where_expr(Expr.between(col, low, high))
+    }
+
+    /// Adds a column to `GROUP BY`.
+    ///
+    /// ```
+    /// # use db.{Dialect}
+    /// let q = db.select("orders").column("status").count_all("n").group_by("status").build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains("GROUP BY \"status\""))
+    /// ```
+    fn group_by(self, col: str): Select {
+        let mut s = self
+        s.groups.push(col.to_string())
+        s
+    }
+
+    /// Adds a `HAVING` condition (joined with `AND`).
+    ///
+    /// ```
+    /// # use db.{Dialect, Expr, Value}
+    /// let q = db.select("orders").group_by("user_id").having(Expr.gt("user_id", Value.Int(5))).build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains("HAVING"))
+    /// ```
+    fn having(self, expr: Expr): Select {
+        let mut s = self
+        s.havings.push(expr)
+        s
+    }
+
+    /// Adds a column to `ORDER BY` with the given direction.
+    ///
+    /// ```
+    /// # use db.{Dialect, OrderDir}
+    /// let q = db.select("users").order_by("id", OrderDir.Asc).build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains("ORDER BY \"id\" ASC"))
+    /// ```
+    fn order_by(self, col: str, dir: OrderDir): Select {
+        let mut s = self
+        s.orders.push(OrderItem { column: col.to_string(), dir: dir })
+        s
+    }
+
+    /// Adds `col ASC` to `ORDER BY`.
+    ///
+    /// ```
+    /// # use db.{Dialect}
+    /// let q = db.select("users").order_asc("name").build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains("ORDER BY \"name\" ASC"))
+    /// ```
+    fn order_asc(self, col: str): Select {
+        self.order_by(col, OrderDir.Asc)
+    }
+
+    /// Adds `col DESC` to `ORDER BY`.
+    ///
+    /// ```
+    /// # use db.{Dialect}
+    /// let q = db.select("users").order_desc("id").build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains("ORDER BY \"id\" DESC"))
+    /// ```
+    fn order_desc(self, col: str): Select {
+        self.order_by(col, OrderDir.Desc)
+    }
+
+    /// Sets `LIMIT` (bound as a parameter).
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.select("users").limit(25).build(Dialect.Sqlite).unwrap()
+    /// assert_eq(q.params, [Value.Int(25)].to_list())
+    /// ```
+    fn limit(self, count: u64): Select {
+        let mut s = self
+        s.limit_val = Option.Some(count)
+        s
+    }
+
+    /// Sets `OFFSET` (bound as a parameter).
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.select("users").limit(10).offset(20).build(Dialect.Postgres).unwrap()
+    /// assert(q.sql.ends_with("LIMIT $1 OFFSET $2"))
+    /// ```
+    fn offset(self, count: u64): Select {
+        let mut s = self
+        s.offset_val = Option.Some(count)
+        s
+    }
+
+    /// Renders this `SELECT` into a parameterized `BuiltQuery` for `dialect`.
+    ///
+    /// ```
+    /// # use db.{Dialect}
+    /// let q = db.select("users").build(Dialect.Mysql).unwrap()
+    /// assert_eq(q.sql.as_str(), "SELECT * FROM `users`")
+    /// ```
+    fn build(&self, dialect: Dialect): Result<BuiltQuery, DbError> {
+        let mut out = String.from("SELECT ")
+        let mut params = List<Value>.new()
+        if self.distinct_flag {
+            out.push_str("DISTINCT ")
+        }
+        if self.items.is_empty() {
+            out.push('*')
+        } else {
+            let mut i: usize = 0
+            while i < self.items.len() {
+                if i > 0 {
+                    out.push_str(", ")
+                }
+                match self.items[i] {
+                    SelectItem.All => out.push('*'),
+                    SelectItem.Column(col) => out.push_str(dialect.quote_ident(col.as_str())?.as_str()),
+                    SelectItem.ColumnAs(col, alias) => {
+                        out.push_str(dialect.quote_ident(col.as_str())?.as_str())
+                        out.push_str(" AS ")
+                        out.push_str(dialect.quote_ident(alias.as_str())?.as_str())
+                    }
+                    SelectItem.CountAll(alias) => {
+                        out.push_str("COUNT(*) AS ")
+                        out.push_str(dialect.quote_ident(alias.as_str())?.as_str())
+                    }
+                }
+                i = i + 1
+            }
+        }
+        out.push_str(" FROM ")
+        out.push_str(dialect.quote_ident(self.table.as_str())?.as_str())
+        for j in self.joins.iter() {
+            let kw = match j.kind {
+                JoinKind.Inner => " INNER JOIN ",
+                JoinKind.Left => " LEFT JOIN ",
+                JoinKind.Right => " RIGHT JOIN ",
+            }
+            out.push_str(kw)
+            out.push_str(dialect.quote_ident(j.table.as_str())?.as_str())
+            out.push_str(" ON ")
+            out.push_str(dialect.quote_ident(j.left_col.as_str())?.as_str())
+            out.push_str(" = ")
+            out.push_str(dialect.quote_ident(j.right_col.as_str())?.as_str())
+        }
+        render_where(&self.wheres, dialect, &mut out, &mut params)?
+        if !self.groups.is_empty() {
+            out.push_str(" GROUP BY ")
+            let mut i: usize = 0
+            while i < self.groups.len() {
+                if i > 0 {
+                    out.push_str(", ")
+                }
+                out.push_str(dialect.quote_ident(self.groups[i].as_str())?.as_str())
+                i = i + 1
+            }
+        }
+        if !self.havings.is_empty() {
+            out.push_str(" HAVING ")
+            let mut i: usize = 0
+            while i < self.havings.len() {
+                if i > 0 {
+                    out.push_str(" AND ")
+                }
+                render_expr(&self.havings[i], dialect, &mut out, &mut params)?
+                i = i + 1
+            }
+        }
+        if !self.orders.is_empty() {
+            out.push_str(" ORDER BY ")
+            let mut i: usize = 0
+            while i < self.orders.len() {
+                if i > 0 {
+                    out.push_str(", ")
+                }
+                out.push_str(dialect.quote_ident(self.orders[i].column.as_str())?.as_str())
+                let dir_kw = match self.orders[i].dir {
+                    OrderDir.Asc => " ASC",
+                    OrderDir.Desc => " DESC",
+                }
+                out.push_str(dir_kw)
+                i = i + 1
+            }
+        }
+        match self.limit_val {
+            Option.Some(limit_n) => {
+                out.push_str(" LIMIT ")
+                out.push_str(push_u64_param(dialect, &mut params, limit_n, "LIMIT")?.as_str())
+                match self.offset_val {
+                    Option.Some(offset_n) => {
+                        out.push_str(" OFFSET ")
+                        out.push_str(push_u64_param(dialect, &mut params, offset_n, "OFFSET")?.as_str())
+                    }
+                    Option.None => {}
+                }
+            }
+            Option.None => match self.offset_val {
+                Option.Some(offset_n) => {
+                    // SQLite and MySQL require LIMIT when OFFSET is specified.
+                    match dialect {
+                        Dialect.Sqlite => out.push_str(" LIMIT -1 OFFSET "),
+                        Dialect.Mysql => out.push_str(" LIMIT 18446744073709551615 OFFSET "),
+                        Dialect.Postgres => out.push_str(" OFFSET "),
+                    }
+                    out.push_str(push_u64_param(dialect, &mut params, offset_n, "OFFSET")?.as_str())
+                }
+                Option.None => {}
+            }
+        }
+        Result.Ok(BuiltQuery { sql: out, params: params })
+    }
+
+    /// Builds and executes this query on `conn`, returning raw `Rows`.
+    ///
+    /// ```
+    /// # use db.{Connection, DbError, Dialect, Rows}
+    /// fn run_select<C: Connection>(conn: &mut C): Result<Rows, DbError> {
+    ///     db.select("users").fetch_rows(conn, Dialect.Sqlite)
+    /// }
+    /// ```
+    fn fetch_rows<C: Connection>(&self, conn: &mut C, dialect: Dialect): Result<Rows, DbError> {
+        self.build(dialect)?.query(conn)
+    }
+
+    /// Builds and executes this query on `conn`, decoding every row into `T`.
+    ///
+    /// ```
+    /// # use db.{Connection, DbError, Dialect, FromRow}
+    /// fn list_users<C: Connection, T: FromRow>(conn: &mut C): Result<List<T>, DbError> {
+    ///     db.select("users").all<C, T>(conn, Dialect.Sqlite)
+    /// }
+    /// ```
+    fn all<C: Connection, T: FromRow>(&self, conn: &mut C, dialect: Dialect): Result<List<T>, DbError> {
+        self.build(dialect)?.all<C, T>(conn)
+    }
+
+    /// Builds and executes this query on `conn`, decoding the first row into `T` (`NoRows` if empty).
+    ///
+    /// ```
+    /// # use db.{Connection, DbError, Dialect, FromRow}
+    /// fn get_user<C: Connection, T: FromRow>(conn: &mut C): Result<T, DbError> {
+    ///     db.select("users").one<C, T>(conn, Dialect.Sqlite)
+    /// }
+    /// ```
+    fn one<C: Connection, T: FromRow>(&self, conn: &mut C, dialect: Dialect): Result<T, DbError> {
+        self.build(dialect)?.one<C, T>(conn)
+    }
+
+    /// Builds and executes this query on `conn`, decoding the first row into `Some(T)`, or `None`.
+    ///
+    /// ```
+    /// # use db.{Connection, DbError, Dialect, FromRow}
+    /// fn find_user<C: Connection, T: FromRow>(conn: &mut C): Result<Option<T>, DbError> {
+    ///     db.select("users").opt<C, T>(conn, Dialect.Sqlite)
+    /// }
+    /// ```
+    fn opt<C: Connection, T: FromRow>(&self, conn: &mut C, dialect: Dialect): Result<Option<T>, DbError> {
+        self.build(dialect)?.opt<C, T>(conn)
+    }
+}
+
+/// Builder for parameterized `INSERT` statements.
+///
+/// ```
+/// # use db.{Dialect, Value}
+/// let q = db.insert("users")
+///     .set("name", Value.from("Ada"))
+///     .set("age", Value.Int(36))
+///     .build(Dialect.Postgres)
+///     .unwrap()
+/// assert_eq(q.sql.as_str(), "INSERT INTO \"users\" (\"name\", \"age\") VALUES ($1, $2)")
+/// assert_eq(q.params, [Value.from("Ada"), Value.Int(36)].to_list())
+/// ```
+struct Insert : Clone, Debug {
+    priv table: String,
+    priv cols: List<String>,
+    priv rows: List<List<Value>>,
+    priv single_row: List<Value>,
+    priv ignore_conflict: bool,
+    priv returning_cols: List<String>,
+}
+
+/// Starts an `INSERT INTO table` statement.
+///
+/// ```
+/// # use db.{Dialect, Value}
+/// let q = db.insert("users").set("name", Value.from("Ada")).build(Dialect.Sqlite).unwrap()
+/// assert_eq(q.sql.as_str(), "INSERT INTO \"users\" (\"name\") VALUES (?)")
+/// ```
+fn insert(table: str): Insert {
+    Insert.into(table)
+}
+
+Insert {
+    /// Starts an `INSERT INTO table` statement.
+    ///
+    /// ```
+    /// # use db.{Dialect, Insert, Value}
+    /// let q = Insert.into("users").set("name", Value.from("Ada")).build(Dialect.Mysql).unwrap()
+    /// assert_eq(q.sql.as_str(), "INSERT INTO `users` (`name`) VALUES (?)")
+    /// ```
+    fn into(table: str): Insert {
+        Insert {
+            table: table.to_string(),
+            cols: List<String>.new(),
+            rows: List<List<Value>>.new(),
+            single_row: List<Value>.new(),
+            ignore_conflict: false,
+            returning_cols: List<String>.new(),
+        }
+    }
+
+    /// Sets a column and bound value for a single-row insert.
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.insert("users").set("id", Value.Int(1)).build(Dialect.Sqlite).unwrap()
+    /// assert_eq(q.params, [Value.Int(1)].to_list())
+    /// ```
+    fn set(self, col: str, value: Value): Insert {
+        let mut ins = self
+        ins.cols.push(col.to_string())
+        ins.single_row.push(value)
+        ins
+    }
+
+    /// Sets a column to `NULL` for a single-row insert.
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.insert("users").set_null("email").build(Dialect.Sqlite).unwrap()
+    /// assert_eq(q.params, [Value.Null].to_list())
+    /// ```
+    fn set_null(self, col: str): Insert {
+        self.set(col, Value.Null)
+    }
+
+    /// Declares the column list for a multi-row insert (pair with `values`).
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.insert("t")
+    ///     .columns(["a", "b"])
+    ///     .values([Value.Int(1), Value.Int(2)].to_list())
+    ///     .values([Value.Int(3), Value.Int(4)].to_list())
+    ///     .build(Dialect.Postgres)
+    ///     .unwrap()
+    /// assert_eq(q.sql.as_str(), "INSERT INTO \"t\" (\"a\", \"b\") VALUES ($1, $2), ($3, $4)")
+    /// ```
+    fn columns<const N: usize>(self, cols: [str; N]): Insert {
+        let mut ins = self
+        ins.cols.clear()
+        for col in cols {
+            ins.cols.push(col.to_string())
+        }
+        ins
+    }
+
+    /// Appends one row of bound values for a multi-row insert.
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.insert("t").columns(["x"]).values([Value.Int(1)].to_list()).build(Dialect.Sqlite).unwrap()
+    /// assert_eq(q.params.len(), 1)
+    /// ```
+    fn values(self, row: List<Value>): Insert {
+        let mut ins = self
+        ins.rows.push(row)
+        ins
+    }
+
+    /// Ignores conflicting rows (`INSERT OR IGNORE` on SQLite, `INSERT IGNORE` on MySQL, `ON CONFLICT DO NOTHING` on
+    /// PostgreSQL).
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.insert("t").set("id", Value.Int(1)).on_conflict_do_nothing().build(Dialect.Postgres).unwrap()
+    /// assert(q.sql.ends_with("ON CONFLICT DO NOTHING"))
+    /// ```
+    fn on_conflict_do_nothing(self): Insert {
+        let mut ins = self
+        ins.ignore_conflict = true
+        ins
+    }
+
+    /// Adds a `RETURNING` clause (supported on SQLite and PostgreSQL; MySQL returns `DbError.Unsupported`).
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.insert("t").set("name", Value.from("Ada")).returning(["id"]).build(Dialect.Postgres).unwrap()
+    /// assert(q.sql.ends_with("RETURNING \"id\""))
+    /// ```
+    fn returning<const N: usize>(self, cols: [str; N]): Insert {
+        let mut ins = self
+        for col in cols {
+            ins.returning_cols.push(col.to_string())
+        }
+        ins
+    }
+
+    /// Renders this `INSERT` into a parameterized `BuiltQuery` for `dialect`.
+    ///
+    /// ```
+    /// # use db.{Dialect}
+    /// assert(db.insert("t").build(Dialect.Sqlite).is_err())
+    /// ```
+    fn build(&self, dialect: Dialect): Result<BuiltQuery, DbError> {
+        if self.cols.is_empty() {
+            return Result.Err(DbError.Param("INSERT requires at least one column".to_string()))
+        }
+        let mut all_rows = self.rows.clone()
+        if !self.single_row.is_empty() {
+            if !all_rows.is_empty() {
+                return Result.Err(DbError.Param("INSERT cannot mix set() and values()".to_string()))
+            }
+            all_rows.push(self.single_row.clone())
+        }
+        if all_rows.is_empty() {
+            return Result.Err(DbError.Param("INSERT requires at least one row of values".to_string()))
+        }
+        let mut out = String.new()
+        if self.ignore_conflict {
+            match dialect {
+                Dialect.Sqlite => out.push_str("INSERT OR IGNORE INTO "),
+                Dialect.Mysql => out.push_str("INSERT IGNORE INTO "),
+                Dialect.Postgres => out.push_str("INSERT INTO "),
+            }
+        } else {
+            out.push_str("INSERT INTO ")
+        }
+        out.push_str(dialect.quote_ident(self.table.as_str())?.as_str())
+        out.push_str(" (")
+        let mut i: usize = 0
+        while i < self.cols.len() {
+            if i > 0 {
+                out.push_str(", ")
+            }
+            out.push_str(dialect.quote_ident(self.cols[i].as_str())?.as_str())
+            i = i + 1
+        }
+        out.push_str(") VALUES ")
+        let mut params = List<Value>.new()
+        let mut r: usize = 0
+        while r < all_rows.len() {
+            if all_rows[r].len() != self.cols.len() {
+                return Result.Err(
+                    DbError.Param(
+                        format("INSERT row {} has {} values, expected {}", r, all_rows[r].len(), self.cols.len()),
+                    ),
+                )
+            }
+            if r > 0 {
+                out.push_str(", ")
+            }
+            out.push('(')
+            let mut c: usize = 0
+            while c < all_rows[r].len() {
+                if c > 0 {
+                    out.push_str(", ")
+                }
+                out.push_str(push_param(dialect, &mut params, &all_rows[r][c]).as_str())
+                c = c + 1
+            }
+            out.push(')')
+            r = r + 1
+        }
+        if self.ignore_conflict {
+            match dialect {
+                Dialect.Postgres => out.push_str(" ON CONFLICT DO NOTHING"),
+                Dialect.Sqlite => {}
+                Dialect.Mysql => {}
+            }
+        }
+        render_returning(&self.returning_cols, dialect, &mut out)?
+        Result.Ok(BuiltQuery { sql: out, params: params })
+    }
+
+    /// Builds and executes this insert on `conn`.
+    ///
+    /// ```
+    /// # use db.{Connection, DbError, Dialect, ExecResult, Value}
+    /// fn run_insert<C: Connection>(conn: &mut C): Result<ExecResult, DbError> {
+    ///     db.insert("t").set("name", Value.from("Ada")).run(conn, Dialect.Sqlite)
+    /// }
+    /// ```
+    fn run<C: Connection>(&self, conn: &mut C, dialect: Dialect): Result<ExecResult, DbError> {
+        self.build(dialect)?.execute(conn)
+    }
+
+    /// Builds and runs this insert (with `RETURNING`) on `conn`, returning the rows.
+    ///
+    /// ```
+    /// # use db.{Connection, DbError, Dialect, Rows, Value}
+    /// fn run_insert_returning<C: Connection>(conn: &mut C): Result<Rows, DbError> {
+    ///     db.insert("t").set("name", Value.from("Ada")).returning(["id"]).query(conn, Dialect.Sqlite)
+    /// }
+    /// ```
+    fn query<C: Connection>(&self, conn: &mut C, dialect: Dialect): Result<Rows, DbError> {
+        self.build(dialect)?.query(conn)
+    }
+
+    /// Builds and runs this insert (with `RETURNING`) on `conn`, decoding the returned row into `T`.
+    ///
+    /// ```
+    /// # use db.{Connection, DbError, Dialect, FromRow, Value}
+    /// fn insert_one<C: Connection, T: FromRow>(conn: &mut C): Result<T, DbError> {
+    ///     db.insert("t").set("name", Value.from("Ada")).returning(["*"]).one<C, T>(conn, Dialect.Sqlite)
+    /// }
+    /// ```
+    fn one<C: Connection, T: FromRow>(&self, conn: &mut C, dialect: Dialect): Result<T, DbError> {
+        self.build(dialect)?.one<C, T>(conn)
+    }
+}
+
+/// Builder for parameterized `UPDATE` statements.
+///
+/// ```
+/// # use db.{Dialect, Value}
+/// let q = db.update("users")
+///     .set("name", Value.from("Grace"))
+///     .where_eq("id", Value.Int(2))
+///     .build(Dialect.Postgres)
+///     .unwrap()
+/// assert_eq(q.sql.as_str(), "UPDATE \"users\" SET \"name\" = $1 WHERE \"id\" = $2")
+/// assert_eq(q.params, [Value.from("Grace"), Value.Int(2)].to_list())
+/// ```
+struct Update : Clone, Debug {
+    priv table: String,
+    priv assignments: List<(String, Value)>,
+    priv wheres: List<Expr>,
+    priv returning_cols: List<String>,
+}
+
+/// Starts an `UPDATE table` statement.
+///
+/// ```
+/// # use db.{Dialect, Value}
+/// let q = db.update("users").set("active", Value.Bool(false)).build(Dialect.Sqlite).unwrap()
+/// assert_eq(q.sql.as_str(), "UPDATE \"users\" SET \"active\" = ?")
+/// ```
+fn update(table: str): Update {
+    Update.table(table)
+}
+
+Update {
+    /// Starts an `UPDATE table` statement.
+    ///
+    /// ```
+    /// # use db.{Dialect, Update, Value}
+    /// let q = Update.table("users").set("active", Value.Bool(true)).build(Dialect.Mysql).unwrap()
+    /// assert_eq(q.sql.as_str(), "UPDATE `users` SET `active` = ?")
+    /// ```
+    fn table(table: str): Update {
+        Update {
+            table: table.to_string(),
+            assignments: List<(String, Value)>.new(),
+            wheres: List<Expr>.new(),
+            returning_cols: List<String>.new(),
+        }
+    }
+
+    /// Adds `col = value` to the `SET` clause.
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.update("users").set("score", Value.Float(9.5)).build(Dialect.Sqlite).unwrap()
+    /// assert_eq(q.params, [Value.Float(9.5)].to_list())
+    /// ```
+    fn set(self, col: str, value: Value): Update {
+        let mut u = self
+        u.assignments.push((col.to_string(), value))
+        u
+    }
+
+    /// Adds `col = NULL` to the `SET` clause.
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.update("users").set_null("bio").build(Dialect.Sqlite).unwrap()
+    /// assert_eq(q.params, [Value.Null].to_list())
+    /// ```
+    fn set_null(self, col: str): Update {
+        self.set(col, Value.Null)
+    }
+
+    /// Appends a `WHERE` expression (joined with `AND`).
+    ///
+    /// ```
+    /// # use db.{Dialect, Expr, Value}
+    /// let q = db.update("users").set("active", Value.Bool(false)).where_expr(Expr.eq("id", Value.Int(1))).build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains("WHERE \"id\" = ?"))
+    /// ```
+    fn where_expr(self, expr: Expr): Update {
+        let mut u = self
+        u.wheres.push(expr)
+        u
+    }
+
+    /// Adds `col = value` to `WHERE`.
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.update("users").set("a", Value.Int(1)).where_eq("id", Value.Int(2)).build(Dialect.Sqlite).unwrap()
+    /// assert_eq(q.params.len(), 2)
+    /// ```
+    fn where_eq(self, col: str, value: Value): Update {
+        self.where_expr(Expr.eq(col, value))
+    }
+
+    /// Adds `col <> value` to `WHERE`.
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.update("users").set("a", Value.Int(1)).where_ne("id", Value.Int(2)).build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains("<>"))
+    /// ```
+    fn where_ne(self, col: str, value: Value): Update {
+        self.where_expr(Expr.ne(col, value))
+    }
+
+    /// Adds `col < value` to `WHERE`.
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.update("users").set("a", Value.Int(1)).where_lt("age", Value.Int(18)).build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains("<"))
+    /// ```
+    fn where_lt(self, col: str, value: Value): Update {
+        self.where_expr(Expr.lt(col, value))
+    }
+
+    /// Adds `col <= value` to `WHERE`.
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.update("users").set("a", Value.Int(1)).where_le("age", Value.Int(18)).build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains("<="))
+    /// ```
+    fn where_le(self, col: str, value: Value): Update {
+        self.where_expr(Expr.le(col, value))
+    }
+
+    /// Adds `col > value` to `WHERE`.
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.update("users").set("a", Value.Int(1)).where_gt("age", Value.Int(18)).build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains(">"))
+    /// ```
+    fn where_gt(self, col: str, value: Value): Update {
+        self.where_expr(Expr.gt(col, value))
+    }
+
+    /// Adds `col >= value` to `WHERE`.
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.update("users").set("a", Value.Int(1)).where_ge("age", Value.Int(18)).build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains(">="))
+    /// ```
+    fn where_ge(self, col: str, value: Value): Update {
+        self.where_expr(Expr.ge(col, value))
+    }
+
+    /// Adds `col LIKE pattern` to `WHERE`.
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.update("users").set("a", Value.Int(1)).where_like("name", "A%").build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains("LIKE"))
+    /// ```
+    fn where_like(self, col: str, pattern: str): Update {
+        self.where_expr(Expr.like(col, pattern))
+    }
+
+    /// Adds `col IS NULL` to `WHERE`.
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.update("users").set("a", Value.Int(1)).where_is_null("email").build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains("IS NULL"))
+    /// ```
+    fn where_is_null(self, col: str): Update {
+        self.where_expr(Expr.is_null(col))
+    }
+
+    /// Adds `col IS NOT NULL` to `WHERE`.
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.update("users").set("a", Value.Int(1)).where_is_not_null("email").build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains("IS NOT NULL"))
+    /// ```
+    fn where_is_not_null(self, col: str): Update {
+        self.where_expr(Expr.is_not_null(col))
+    }
+
+    /// Adds `col IN (...)` to `WHERE`.
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.update("users").set("a", Value.Int(1)).where_in("id", [Value.Int(1)].to_list()).build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains("IN (?)"))
+    /// ```
+    fn where_in(self, col: str, values: List<Value>): Update {
+        self.where_expr(Expr.in_list(col, values))
+    }
+
+    /// Adds `col NOT IN (...)` to `WHERE`.
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.update("users").set("a", Value.Int(1)).where_not_in("id", [Value.Int(1)].to_list()).build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains("NOT IN (?)"))
+    /// ```
+    fn where_not_in(self, col: str, values: List<Value>): Update {
+        self.where_expr(Expr.not_in_list(col, values))
+    }
+
+    /// Adds `col BETWEEN low AND high` to `WHERE`.
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.update("users").set("a", Value.Int(1)).where_between("id", Value.Int(1), Value.Int(9)).build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains("BETWEEN ? AND ?"))
+    /// ```
+    fn where_between(self, col: str, low: Value, high: Value): Update {
+        self.where_expr(Expr.between(col, low, high))
+    }
+
+    /// Adds a `RETURNING` clause (supported on SQLite and PostgreSQL; MySQL returns `DbError.Unsupported`).
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.update("t").set("n", Value.Int(1)).returning(["id"]).build(Dialect.Postgres).unwrap()
+    /// assert(q.sql.ends_with("RETURNING \"id\""))
+    /// ```
+    fn returning<const N: usize>(self, cols: [str; N]): Update {
+        let mut u = self
+        for col in cols {
+            u.returning_cols.push(col.to_string())
+        }
+        u
+    }
+
+    /// Renders this `UPDATE` into a parameterized `BuiltQuery` for `dialect`.
+    ///
+    /// ```
+    /// # use db.{Dialect}
+    /// assert(db.update("t").build(Dialect.Sqlite).is_err())
+    /// ```
+    fn build(&self, dialect: Dialect): Result<BuiltQuery, DbError> {
+        if self.assignments.is_empty() {
+            return Result.Err(DbError.Param("UPDATE requires at least one SET assignment".to_string()))
+        }
+        let mut out = String.from("UPDATE ")
+        out.push_str(dialect.quote_ident(self.table.as_str())?.as_str())
+        out.push_str(" SET ")
+        let mut params = List<Value>.new()
+        let mut i: usize = 0
+        while i < self.assignments.len() {
+            if i > 0 {
+                out.push_str(", ")
+            }
+            let (col, val) = self.assignments[i].clone()
+            out.push_str(dialect.quote_ident(col.as_str())?.as_str())
+            out.push_str(" = ")
+            out.push_str(push_param(dialect, &mut params, &val).as_str())
+            i = i + 1
+        }
+        render_where(&self.wheres, dialect, &mut out, &mut params)?
+        render_returning(&self.returning_cols, dialect, &mut out)?
+        Result.Ok(BuiltQuery { sql: out, params: params })
+    }
+
+    /// Builds and executes this update on `conn`.
+    ///
+    /// ```
+    /// # use db.{Connection, DbError, Dialect, ExecResult, Value}
+    /// fn run_update<C: Connection>(conn: &mut C): Result<ExecResult, DbError> {
+    ///     db.update("t").set("a", Value.Int(1)).run(conn, Dialect.Sqlite)
+    /// }
+    /// ```
+    fn run<C: Connection>(&self, conn: &mut C, dialect: Dialect): Result<ExecResult, DbError> {
+        self.build(dialect)?.execute(conn)
+    }
+
+    /// Builds and runs this update (with `RETURNING`) on `conn`, returning the rows.
+    ///
+    /// ```
+    /// # use db.{Connection, DbError, Dialect, Rows, Value}
+    /// fn run_update_returning<C: Connection>(conn: &mut C): Result<Rows, DbError> {
+    ///     db.update("t").set("a", Value.Int(1)).returning(["id"]).query(conn, Dialect.Sqlite)
+    /// }
+    /// ```
+    fn query<C: Connection>(&self, conn: &mut C, dialect: Dialect): Result<Rows, DbError> {
+        self.build(dialect)?.query(conn)
+    }
+
+    /// Builds and runs this update (with `RETURNING`) on `conn`, decoding the returned rows into `T`.
+    ///
+    /// ```
+    /// # use db.{Connection, DbError, Dialect, FromRow, Value}
+    /// fn update_all<C: Connection, T: FromRow>(conn: &mut C): Result<List<T>, DbError> {
+    ///     db.update("t").set("a", Value.Int(1)).returning(["*"]).all<C, T>(conn, Dialect.Sqlite)
+    /// }
+    /// ```
+    fn all<C: Connection, T: FromRow>(&self, conn: &mut C, dialect: Dialect): Result<List<T>, DbError> {
+        self.build(dialect)?.all<C, T>(conn)
+    }
+}
+
+/// Builder for parameterized `DELETE` statements.
+///
+/// ```
+/// # use db.{Dialect, Value}
+/// let q = db.delete_from("users").where_eq("id", Value.Int(9)).build(Dialect.Postgres).unwrap()
+/// assert_eq(q.sql.as_str(), "DELETE FROM \"users\" WHERE \"id\" = $1")
+/// assert_eq(q.params, [Value.Int(9)].to_list())
+/// ```
+struct Delete : Clone, Debug {
+    priv table: String,
+    priv wheres: List<Expr>,
+    priv returning_cols: List<String>,
+}
+
+/// Starts a `DELETE FROM table` statement.
+///
+/// ```
+/// # use db.{Dialect}
+/// assert_eq(db.delete_from("sessions").build(Dialect.Sqlite).unwrap().sql.as_str(), "DELETE FROM \"sessions\"")
+/// ```
+fn delete_from(table: str): Delete {
+    Delete.from(table)
+}
+
+Delete {
+    /// Starts a `DELETE FROM table` statement.
+    ///
+    /// ```
+    /// # use db.{Dialect, Delete}
+    /// assert_eq(Delete.from("sessions").build(Dialect.Mysql).unwrap().sql.as_str(), "DELETE FROM `sessions`")
+    /// ```
+    fn from(table: str): Delete {
+        Delete { table: table.to_string(), wheres: List<Expr>.new(), returning_cols: List<String>.new() }
+    }
+
+    /// Appends a `WHERE` expression (joined with `AND`).
+    ///
+    /// ```
+    /// # use db.{Dialect, Expr, Value}
+    /// let q = db.delete_from("users").where_expr(Expr.eq("id", Value.Int(1))).build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains("WHERE \"id\" = ?"))
+    /// ```
+    fn where_expr(self, expr: Expr): Delete {
+        let mut d = self
+        d.wheres.push(expr)
+        d
+    }
+
+    /// Adds `col = value` to `WHERE`.
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.delete_from("users").where_eq("id", Value.Int(1)).build(Dialect.Sqlite).unwrap()
+    /// assert_eq(q.params, [Value.Int(1)].to_list())
+    /// ```
+    fn where_eq(self, col: str, value: Value): Delete {
+        self.where_expr(Expr.eq(col, value))
+    }
+
+    /// Adds `col <> value` to `WHERE`.
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.delete_from("users").where_ne("role", Value.from("admin")).build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains("<>"))
+    /// ```
+    fn where_ne(self, col: str, value: Value): Delete {
+        self.where_expr(Expr.ne(col, value))
+    }
+
+    /// Adds `col < value` to `WHERE`.
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.delete_from("users").where_lt("id", Value.Int(5)).build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains("<"))
+    /// ```
+    fn where_lt(self, col: str, value: Value): Delete {
+        self.where_expr(Expr.lt(col, value))
+    }
+
+    /// Adds `col <= value` to `WHERE`.
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.delete_from("users").where_le("id", Value.Int(5)).build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains("<="))
+    /// ```
+    fn where_le(self, col: str, value: Value): Delete {
+        self.where_expr(Expr.le(col, value))
+    }
+
+    /// Adds `col > value` to `WHERE`.
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.delete_from("users").where_gt("id", Value.Int(5)).build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains(">"))
+    /// ```
+    fn where_gt(self, col: str, value: Value): Delete {
+        self.where_expr(Expr.gt(col, value))
+    }
+
+    /// Adds `col >= value` to `WHERE`.
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.delete_from("users").where_ge("id", Value.Int(5)).build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains(">="))
+    /// ```
+    fn where_ge(self, col: str, value: Value): Delete {
+        self.where_expr(Expr.ge(col, value))
+    }
+
+    /// Adds `col LIKE pattern` to `WHERE`.
+    ///
+    /// ```
+    /// # use db.{Dialect}
+    /// let q = db.delete_from("users").where_like("email", "%@example.com").build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains("LIKE"))
+    /// ```
+    fn where_like(self, col: str, pattern: str): Delete {
+        self.where_expr(Expr.like(col, pattern))
+    }
+
+    /// Adds `col IS NULL` to `WHERE`.
+    ///
+    /// ```
+    /// # use db.{Dialect}
+    /// let q = db.delete_from("users").where_is_null("email").build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains("IS NULL"))
+    /// ```
+    fn where_is_null(self, col: str): Delete {
+        self.where_expr(Expr.is_null(col))
+    }
+
+    /// Adds `col IS NOT NULL` to `WHERE`.
+    ///
+    /// ```
+    /// # use db.{Dialect}
+    /// let q = db.delete_from("users").where_is_not_null("deleted_at").build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains("IS NOT NULL"))
+    /// ```
+    fn where_is_not_null(self, col: str): Delete {
+        self.where_expr(Expr.is_not_null(col))
+    }
+
+    /// Adds `col IN (...)` to `WHERE`.
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.delete_from("users").where_in("id", [Value.Int(1)].to_list()).build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains("IN (?)"))
+    /// ```
+    fn where_in(self, col: str, values: List<Value>): Delete {
+        self.where_expr(Expr.in_list(col, values))
+    }
+
+    /// Adds `col NOT IN (...)` to `WHERE`.
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.delete_from("users").where_not_in("id", [Value.Int(1)].to_list()).build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains("NOT IN (?)"))
+    /// ```
+    fn where_not_in(self, col: str, values: List<Value>): Delete {
+        self.where_expr(Expr.not_in_list(col, values))
+    }
+
+    /// Adds `col BETWEEN low AND high` to `WHERE`.
+    ///
+    /// ```
+    /// # use db.{Dialect, Value}
+    /// let q = db.delete_from("users").where_between("id", Value.Int(1), Value.Int(5)).build(Dialect.Sqlite).unwrap()
+    /// assert(q.sql.contains("BETWEEN ? AND ?"))
+    /// ```
+    fn where_between(self, col: str, low: Value, high: Value): Delete {
+        self.where_expr(Expr.between(col, low, high))
+    }
+
+    /// Adds a `RETURNING` clause (supported on SQLite and PostgreSQL; MySQL returns `DbError.Unsupported`).
+    ///
+    /// ```
+    /// # use db.{Dialect}
+    /// let q = db.delete_from("t").returning(["id"]).build(Dialect.Postgres).unwrap()
+    /// assert(q.sql.ends_with("RETURNING \"id\""))
+    /// ```
+    fn returning<const N: usize>(self, cols: [str; N]): Delete {
+        let mut d = self
+        for col in cols {
+            d.returning_cols.push(col.to_string())
+        }
+        d
+    }
+
+    /// Renders this `DELETE` into a parameterized `BuiltQuery` for `dialect`.
+    ///
+    /// ```
+    /// # use db.{Dialect}
+    /// let q = db.delete_from("users").build(Dialect.Sqlite).unwrap()
+    /// assert_eq(q.sql.as_str(), "DELETE FROM \"users\"")
+    /// ```
+    fn build(&self, dialect: Dialect): Result<BuiltQuery, DbError> {
+        let mut out = String.from("DELETE FROM ")
+        out.push_str(dialect.quote_ident(self.table.as_str())?.as_str())
+        let mut params = List<Value>.new()
+        render_where(&self.wheres, dialect, &mut out, &mut params)?
+        render_returning(&self.returning_cols, dialect, &mut out)?
+        Result.Ok(BuiltQuery { sql: out, params: params })
+    }
+
+    /// Builds and executes this delete on `conn`.
+    ///
+    /// ```
+    /// # use db.{Connection, DbError, Dialect, ExecResult}
+    /// fn run_delete<C: Connection>(conn: &mut C): Result<ExecResult, DbError> {
+    ///     db.delete_from("t").run(conn, Dialect.Sqlite)
+    /// }
+    /// ```
+    fn run<C: Connection>(&self, conn: &mut C, dialect: Dialect): Result<ExecResult, DbError> {
+        self.build(dialect)?.execute(conn)
+    }
+
+    /// Builds and runs this delete (with `RETURNING`) on `conn`, returning the rows.
+    ///
+    /// ```
+    /// # use db.{Connection, DbError, Dialect, Rows}
+    /// fn run_delete_returning<C: Connection>(conn: &mut C): Result<Rows, DbError> {
+    ///     db.delete_from("t").returning(["id"]).query(conn, Dialect.Sqlite)
+    /// }
+    /// ```
+    fn query<C: Connection>(&self, conn: &mut C, dialect: Dialect): Result<Rows, DbError> {
+        self.build(dialect)?.query(conn)
+    }
+
+    /// Builds and runs this delete (with `RETURNING`) on `conn`, decoding the returned rows into `T`.
+    ///
+    /// ```
+    /// # use db.{Connection, DbError, Dialect, FromRow}
+    /// fn delete_all<C: Connection, T: FromRow>(conn: &mut C): Result<List<T>, DbError> {
+    ///     db.delete_from("t").returning(["*"]).all<C, T>(conn, Dialect.Sqlite)
+    /// }
+    /// ```
+    fn all<C: Connection, T: FromRow>(&self, conn: &mut C, dialect: Dialect): Result<List<T>, DbError> {
+        self.build(dialect)?.all<C, T>(conn)
+    }
+}
