@@ -1,0 +1,143 @@
+//! Offline builds of annotated Radish projects and existing Carrot packages.
+
+priv use std.fs
+priv use std.fs.OpenOptions
+priv use std.io.IoErrorKind
+priv use std.path.Path
+priv use std.target
+
+priv use app_build.{build_app_configured, invoke_carrot}
+priv use project_config.{ProjectConfig, portable_path, read_text_bounded, target_triple}
+
+priv const OUTPUT_MARKER: str = ".radish-generated"
+priv const OUTPUT_TOKEN: str = "radish-output-v1\n"
+
+fn write_new(path: str, text: str): Result<(), String> {
+    let mut flags = OpenOptions.new()
+    flags.write(true)
+    flags.create_new(true)
+    let mut file = flags.open(path).map_err(|why| format("cannot create {path}: {why}"))?
+    file.write_all(text.as_bytes()).map_err(|why| format("cannot write {path}: {why}"))?
+    file.close().map_err(|why| format("cannot close {path}: {why}"))
+}
+
+priv fn selected_target(config: &ProjectConfig, requested: str): Result<String, String> {
+    if requested.is_empty() {
+        Result.Ok(config.target.clone())
+    } else {
+        Result.Ok(target_triple(requested)?.to_string())
+    }
+}
+
+fn artifact_path(config: &ProjectConfig, requested: str, release: bool): Result<String, String> {
+    let target_name = selected_target(config, requested)?
+    let profile = if release { "release" } else { "debug" }
+    let extension = if target_name.as_str() == "wasm32-browser" {
+        ".wasm"
+    } else if target_name.ends_with("-windows-msvc") {
+        ".exe"
+    } else if target_name.as_str() == "native" {
+        target.exe_suffix
+    } else {
+        ""
+    }
+    let relative = format("{}/{target_name}/{profile}/{}{extension}", config.out_dir, config.name)
+    Result.Ok(Path.new(config.root.as_str()).join(relative.as_str()).as_str().to_string())
+}
+
+priv fn make_output_dirs(root: str, relative: str): Result<String, String> {
+    let mut current = Path.new(root)
+    for part in relative.split("/") {
+        current = current.join(part)
+        let path = current.as_str()
+        match fs.metadata(path) {
+            Result.Ok(info) if info.is_dir() && !info.is_symlink() => {}
+            Result.Err(why) if why.kind() == IoErrorKind.NotFound => {
+                fs.create_dir(path).map_err(|problem| format("cannot create output directory {path}: {problem}"))?
+            }
+            _ => return Result.Err(format("output path must be a real directory, not a symlink: {path}")),
+        }
+    }
+    Result.Ok(current.as_str().to_string())
+}
+
+priv fn refuse_special_output(path: str): Result<(), String> {
+    match fs.metadata(path) {
+        Result.Ok(info) if info.is_file() && !info.is_symlink() => Result.Ok(()),
+        Result.Err(why) if why.kind() == IoErrorKind.NotFound => Result.Ok(()),
+        _ => Result.Err(format("output must be a regular file, not a symlink: {path}")),
+    }
+}
+
+priv fn reserve_output(config: &ProjectConfig, target: str, release: bool): Result<(), String> {
+    let profile = if release { "release" } else { "debug" }
+    let relative = format("{}/{target}/{profile}", config.out_dir)
+    let dir = make_output_dirs(config.root.as_str(), relative.as_str())?
+    let marker = Path.new(dir.as_str()).join(OUTPUT_MARKER)
+    match fs.metadata(marker.as_str()) {
+        Result.Ok(_) => {
+            if read_text_bounded(marker.as_str(), 64)?.as_str() != OUTPUT_TOKEN {
+                return Result.Err(format("unrecognized Radish output marker: {}", marker.as_str()))
+            }
+        }
+        Result.Err(why) if why.kind() == IoErrorKind.NotFound => {
+            let path = dir.as_str()
+            if !fs.read_dir(path).map_err(|what| format("cannot read {path}: {what}"))?.is_empty() {
+                return Result.Err(format("will not overwrite a nonempty directory not created by Radish: {path}"))
+            }
+            write_new(marker.as_str(), OUTPUT_TOKEN)?
+        }
+        Result.Err(why) => return Result.Err(format("cannot inspect output marker: {why}")),
+    }
+    Result.Ok(())
+}
+
+priv fn project_entry(config: &ProjectConfig): Result<String, String> {
+    if config.entry.as_str() == "." {
+        let manifest = Path.new(config.root.as_str()).join("carrot.toml")
+        if !fs
+            .metadata(manifest.as_str())
+            .map_err(|why| format("[build].entry = '.' requires carrot.toml: {why}"))?
+            .is_file() {
+            return Result.Err("[build].entry = '.' requires a regular carrot.toml".to_string())
+        }
+        return Result.Ok(config.root.clone())
+    }
+    if !portable_path(config.entry.as_str()) {
+        return Result.Err("[build].entry must be project-relative".to_string())
+    }
+    let mut current = Path.new(config.root.as_str())
+    for part in config.entry.as_str().split("/") {
+        current = current.join(part)
+        let path = current.as_str()
+        let info = fs.metadata(path).map_err(|why| format("[build].entry: {path}: {why}"))?
+        if info.is_symlink() {
+            return Result.Err(format("[build].entry must not traverse symlinks: {path}"))
+        }
+    }
+    Result.Ok(current.as_str().to_string())
+}
+
+fn build_project(config: &ProjectConfig, requested: str, release: bool, check: bool): Result<String, String> {
+    let target = selected_target(config, requested)?
+    let entry = project_entry(config)?
+    let artifact = artifact_path(config, target.as_str(), release)?
+    if !check {
+        reserve_output(config, target.as_str(), release)?
+        refuse_special_output(artifact.as_str())?
+        if target.as_str() == "wasm32-browser" {
+            let loader = format("{}.mjs", artifact.as_str()[0..artifact.len() - 5])
+            refuse_special_output(loader.as_str())?
+        }
+    }
+    if config.entry.as_str() == "." {
+        invoke_carrot(entry.as_str(), entry.as_str(), artifact.as_str(), target.as_str(), release, check)?
+    } else {
+        build_app_configured(entry.as_str(), artifact.as_str(), target.as_str(), release, check, Option.Some(config))?
+    }
+    if check {
+        Result.Ok(String.new())
+    } else {
+        Result.Ok(artifact)
+    }
+}

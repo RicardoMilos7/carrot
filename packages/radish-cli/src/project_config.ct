@@ -1,0 +1,357 @@
+//! Strict schema for the settings owned by Radish rather than the Carrot package manager.
+
+priv use std.fs
+priv use std.fs.File
+priv use std.path.Path
+priv use unicode.case_fold
+
+priv use semver.Version
+priv use toml
+
+priv const CONFIG_LIMIT: u64 = 256 * 1024
+
+struct ProjectConfig {
+    root: String,
+    manifest: String,
+    name: String,
+    title: String,
+    identifier: String,
+    version: String,
+    entry: String,
+    out_dir: String,
+    target: String,
+    renderer: String,
+    width: i32,
+    height: i32,
+    watch: List<String>,
+    debounce_ms: u64,
+    port: u16,
+    bundle_format: String,
+    maintainer: Option<String>,
+    depends: List<String>,
+    assets: List<String>,
+}
+
+fn app_name(value: str): bool {
+    if value.is_empty() || value.len() > 64 || !alpha(value.as_bytes()[0]) || !portable_path(value) {
+        return false
+    }
+    value.as_bytes().iter().all(|b| alpha(b) || (b >= 48 && b <= 57) || b == 45 || b == 95)
+}
+
+priv fn alpha(b: u8): bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+/// Reject paths that cannot round-trip identically on Windows and POSIX.
+fn portable_path(value: str): bool {
+    if value.is_empty() || value.len() > 512 {
+        return false
+    }
+    for part in value.split("/") {
+        if part.is_empty()
+            || part.len() > 255
+            || part.ends_with(".")
+            || part.ends_with(" ")
+            || part.starts_with(" ")
+            || part.chars().any(|ch| ch.is_control())
+            || part
+                .as_bytes()
+                .iter()
+                .any(|b| b == 34 || b == 42 || b == 58 || b == 60 || b == 62 || b == 63 || b == 92 || b == 124) {
+            return false
+        }
+        let stem = case_fold(part[0..part.find('.').unwrap_or(part.len())])
+        let key = stem.as_str()
+        if key == "con" || key == "prn" || key == "aux" || key == "nul" || key == "conin$" || key == "conout$" {
+            return false
+        }
+        if (key.starts_with("com") || key.starts_with("lpt")) && (key.len() == 4 || key.len() == 5) {
+            match key[3..key.len()] {
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³" => return false,
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
+fn target_triple(target: str): Result<str, String> {
+    match target {
+        "native" => Result.Ok("native"),
+        "web" | "wasm32-browser" => Result.Ok("wasm32-browser"),
+        "linux-x86_64" | "x86_64-unknown-linux-gnu" => Result.Ok("x86_64-unknown-linux-gnu"),
+        "linux-aarch64" | "aarch64-unknown-linux-gnu" => Result.Ok("aarch64-unknown-linux-gnu"),
+        "macos-x86_64" | "x86_64-apple-darwin" => Result.Ok("x86_64-apple-darwin"),
+        "macos-aarch64" | "aarch64-apple-darwin" => Result.Ok("aarch64-apple-darwin"),
+        "windows-x86_64" | "x86_64-pc-windows-msvc" => Result.Ok("x86_64-pc-windows-msvc"),
+        "windows-aarch64" | "aarch64-pc-windows-msvc" => Result.Ok("aarch64-pc-windows-msvc"),
+        _ => Result.Err(
+            format(
+                "unsupported Radish target '{target}'; choose native, wasm32-browser, or a supported Linux/macOS/Windows target",
+            ),
+        ),
+    }
+}
+
+fn read_text_bounded(path: str, limit: u64): Result<String, String> {
+    let meta = fs.metadata(path).map_err(|why| format("cannot inspect {path}: {why}"))?
+    if !meta.is_file() || meta.size > limit {
+        return Result.Err(format("expected a regular file no larger than {limit} bytes: {path}"))
+    }
+    let mut file = File.open(path).map_err(|why| format("cannot open {path}: {why}"))?
+    let mut bytes = List<u8>.with_capacity(meta.size as usize + 1)
+    file.read_exact(&mut bytes, meta.size as usize).map_err(|why| format("cannot read {path}: {why}"))?
+    if file.read(&mut bytes, 1).map_err(|why| format("cannot finish reading {path}: {why}"))? != 0 {
+        return Result.Err(format("file changed while reading: {path}"))
+    }
+    String.from_utf8(bytes).map_err(|_| format("expected UTF-8: {path}"))
+}
+
+priv fn string_value(entry: &toml.Entry): Result<String, String> {
+    match *entry.item.value {
+        toml.Value.Str(value) => {
+            if value.len() > 512 || value.is_empty() || value.chars().any(|ch| ch.is_control()) {
+                return Result.Err("must be nonempty and contain no control characters (max 512 bytes)".to_string())
+            }
+            Result.Ok(value.clone())
+        }
+        _ => Result.Err("expected a string".to_string()),
+    }
+}
+
+priv fn bounded_int(entry: &toml.Entry, min: i64, max: i64): Result<i64, String> {
+    match *entry.item.value {
+        toml.Value.Int(value) if value >= min && value <= max => Result.Ok(value),
+        _ => Result.Err(format("expected an integer from {min} to {max}")),
+    }
+}
+
+priv fn path_value(entry: &toml.Entry, root_allowed: bool): Result<String, String> {
+    let value = string_value(entry)?
+    if portable_path(value.as_str()) || (root_allowed && value.as_str() == ".") {
+        Result.Ok(value.clone())
+    } else {
+        Result.Err("expected a portable, project-relative path without '..'".to_string())
+    }
+}
+
+priv fn text_list(entry: &toml.Entry, paths_only: bool): Result<List<String>, String> {
+    let items = match *entry.item.value {
+        toml.Value.Array(items) if items.len() <= 256 => items.as_slice(),
+        _ => return Result.Err("expected an array of at most 256 strings".to_string()),
+    }
+    let mut paths = List<String>.new()
+    for item in items.iter() {
+        match *item.value {
+            toml.Value.Str(value) if (paths_only && portable_path(value.as_str()))
+                || (
+                    !paths_only && !value.is_empty() && value.len() <= 512 && !value.chars().any(|ch| ch.is_control())
+                ) => {
+                if paths.iter().any(|path| path.as_str() == value.as_str()) {
+                    return Result.Err(format("repeated path '{value}'"))
+                }
+                paths.push(value.clone())
+            }
+            _ => return Result.Err(
+                if paths_only {
+                    "array items must be portable, project-relative paths".to_string()
+                } else {
+                    "array items must be nonempty strings with no control characters".to_string()
+                },
+            ),
+        }
+    }
+    Result.Ok(paths)
+}
+
+priv fn set_field(config: &mut ProjectConfig, section: str, entry: &toml.Entry): Result<(), String> {
+    match (section, entry.key.as_str()) {
+        ("app", "name") => {
+            let value = string_value(entry)?
+            if !app_name(value.as_str()) {
+                return Result.Err(
+                    "expected a portable name beginning with an ASCII letter; use letters, digits, '-' and '_' (max 64 bytes)".to_string(),
+                )
+            }
+            config.name = value
+        }
+        ("app", "identifier") => {
+            let value = string_value(entry)?
+            let mut labels: usize = 0
+            for label in value.as_str().split(".") {
+                if label.is_empty() || !label.as_bytes().iter().all(|b| alpha(b) || (b >= 48 && b <= 57) || b == 45) {
+                    return Result.Err("expected a reverse-DNS identifier".to_string())
+                }
+                labels += 1
+            }
+            if labels < 2 || value.len() > 255 {
+                return Result.Err("expected a reverse-DNS identifier".to_string())
+            }
+            config.identifier = value.clone()
+        }
+        ("app", "title") => config.title = string_value(entry)?,
+        ("app", "version") => {
+            let value = string_value(entry)?
+            Version.parse(value.as_str()).map_err(|why| format("expected a semantic version: {why}"))?
+            config.version = value
+        }
+        ("build", "entry") => {
+            let value = path_value(entry, true)?
+            if value.as_str() != "." && !value.ends_with(".ct") {
+                return Result.Err("expected a .ct file or '.' to use the Carrot package's entry point".to_string())
+            }
+            config.entry = value
+        }
+        ("build", "out-dir") => config.out_dir = path_value(entry, false)?,
+        ("build", "target") => {
+            let value = string_value(entry)?
+            config.target = target_triple(value.as_str())?.to_string()
+        }
+        ("window", "width") => config.width = bounded_int(entry, 1, 8192)? as i32,
+        ("window", "height") => config.height = bounded_int(entry, 1, 8192)? as i32,
+        ("window", "renderer") => {
+            let value = string_value(entry)?
+            if value.as_str() != "auto" && value.as_str() != "gpu" && value.as_str() != "software" {
+                return Result.Err("expected auto, gpu, or software".to_string())
+            }
+            config.renderer = value
+        }
+        ("assets", "paths") => config.assets = text_list(entry, true)?,
+        ("dev", "watch") => config.watch = text_list(entry, true)?,
+        ("dev", "debounce-ms") => config.debounce_ms = bounded_int(entry, 25, 10000)? as u64,
+        ("dev", "port") => config.port = bounded_int(entry, 1, 65535)? as u16,
+        ("bundle", "maintainer") => config.maintainer = Option.Some(string_value(entry)?),
+        ("bundle", "depends") => config.depends = text_list(entry, false)?,
+        ("bundle", "format") => {
+            let value = string_value(entry)?
+            if value.as_str() != "archive" && value.as_str() != "deb" && value.as_str() != "zip" {
+                return Result.Err("expected archive, deb, or zip".to_string())
+            }
+            config.bundle_format = value
+        }
+        _ => return Result.Err("unknown field".to_string()),
+    }
+    Result.Ok(())
+}
+
+priv fn parse_config(source: str, root: str, manifest: str): Result<ProjectConfig, String> {
+    let doc = toml.parse(source).map_err(|why| format("{manifest}: {why}"))?
+    let sections = match doc {
+        toml.Value.Table(entries) => entries,
+        _ => return Result.Err(format("{manifest}: expected a table")),
+    }
+    let mut config = ProjectConfig {
+        root: root.to_string(),
+        manifest: manifest.to_string(),
+        name: String.new(),
+        title: String.new(),
+        identifier: String.new(),
+        version: "0.1.0".to_string(),
+        entry: "src/main.ct".to_string(),
+        out_dir: "target/radish".to_string(),
+        target: "native".to_string(),
+        renderer: "auto".to_string(),
+        width: 800,
+        height: 600,
+        watch: List<String>.new(),
+        debounce_ms: 200,
+        port: 4173,
+        bundle_format: "archive".to_string(),
+        assets: List<String>.new(),
+        maintainer: Option.None,
+        depends: List<String>.new(),
+    }
+    for section in sections.iter() {
+        let name = section.key.as_str()
+        if name != "app"
+            && name != "build"
+            && name != "window"
+            && name != "assets"
+            && name != "dev"
+            && name != "bundle" {
+            return Result.Err(
+                format("{manifest}:{}:{}: unknown section [{name}]", section.key_span.line, section.key_span.column),
+            )
+        }
+        let fields = match *section.item.value {
+            toml.Value.Table(entries) => entries.as_slice(),
+            _ => return Result.Err(format("{manifest}: expected [{name}] to be a table")),
+        }
+        for field in fields.iter() {
+            if let Result.Err(why) = set_field(&mut config, name, &field) {
+                return Result.Err(
+                    format(
+                        "{manifest}:{}:{}: [{name}].{}: {why}",
+                        field.key_span.line,
+                        field.key_span.column,
+                        field.key.as_str(),
+                    ),
+                )
+            }
+        }
+    }
+    if config.name.is_empty() {
+        return Result.Err(format("{manifest}: [app].name is required"))
+    }
+    if config.title.is_empty() {
+        config.title = config.name.clone()
+    }
+    if config.identifier.is_empty() {
+        let mut slug = String.new()
+        for ch in config.name.as_str().chars() {
+            if ch == '_' {
+                slug.push('-')
+            } else {
+                slug.push(ch)
+            }
+        }
+        config.identifier = format("org.radish.{}", case_fold(slug.as_str()))
+    }
+    Result.Ok(config)
+}
+
+/// Read an exact project directory or a radish.toml configuration file.
+fn load_config(project: str): Result<ProjectConfig, String> {
+    let path = Path.new(project)
+    let manifest = match fs.metadata(project) {
+        Result.Ok(info) if info.is_dir() => path.join("radish.toml"),
+        _ if path.file_name().unwrap_or(String.new()) == "radish.toml" => path,
+        _ => return Result.Err(format("expected a project directory or radish.toml: {project}")),
+    }
+    let source = read_text_bounded(manifest.as_str(), CONFIG_LIMIT)?
+    let name = fs.canonicalize(manifest.as_str()).map_err(|why| format("cannot resolve {}: {why}", manifest.as_str()))?
+    let absolute = Path.new(name.as_str())
+    let root = absolute.parent().ok_or_else(|| "radish.toml has no parent directory".to_string())?
+    parse_config(source.as_str(), root.as_str(), name.as_str())
+}
+
+test "project configuration validates defaults and target aliases" {
+    let cfg = parse_config(
+        "[app]\nname = \"Counter\"\n[build]\ntarget = \"windows-aarch64\"\n",
+        ".",
+        "radish.toml",
+    ).unwrap()
+    assert_eq(cfg.title, "Counter".to_string())?
+    assert_eq(cfg.entry, "src/main.ct".to_string())?
+    assert_eq(cfg.target, "aarch64-pc-windows-msvc".to_string())?
+    assert_eq(cfg.width, 800)?
+    assert_eq(cfg.port, 4173)?
+}
+
+test "project configuration rejects unknown and non-portable fields" {
+    let root = "[app]\nname = \"Counter\"\n"
+    for extra in [
+        "[build]\nout-dir = \"../escape\"",
+        "[build]\nentry = \"C:/app.ct\"",
+        "[window]\nwidht = 400",
+        "[window]\nheight = 9000",
+        "[assets]\npaths = [\"art/COM1.png\"]",
+        "[assets]\npaths = [\"art/logo.png\", \"art/logo.png\"]",
+        "[dev]\nport = false",
+        "[pretend]\nhello = 1",
+    ] {
+        let source = format("{root}{extra}\n")
+        assert(parse_config(source.as_str(), ".", "radish.toml").is_err())?
+    }
+}
