@@ -73,20 +73,21 @@ pub(crate) fn expand(source: &ast::File, target: Target, diags: &mut Diagnostics
     let name = &factory.name.name;
     let alias = "__carrot_radish_entry";
     let import = format!("priv use radish as {alias}\n");
+    // Generated spans select legacy parameter syntax. Explicit ownership keeps JS scalar exports by value.
     let body = if target.is_browser() {
         format!(
             r#"
 fn main() {{}}
-js fn radish_web_start(width: f64, height: f64, scale: f64, flags: i32): i32 {{
+js fn radish_web_start(own width: f64, own height: f64, own scale: f64, own flags: i32): i32 {{
     {alias}.mount_browser<{model}, {message}>({name}(), width, height, scale, flags)
 }}
-js fn radish_web_resize(width: f64, height: f64, scale: f64): i32 {{
+js fn radish_web_resize(own width: f64, own height: f64, own scale: f64): i32 {{
     {alias}.browser_resize(width, height, scale)
 }}
-js fn radish_web_frame(delta_ms: f64): i32 {{
+js fn radish_web_frame(own delta_ms: f64): i32 {{
     {alias}.browser_frame(delta_ms)
 }}
-js fn radish_web_event(kind: i32, x: f64, y: f64, a: i32, b: i32): i32 {{
+js fn radish_web_event(own kind: i32, own x: f64, own y: f64, own a: i32, own b: i32): i32 {{
     {alias}.browser_event(kind, x, y, a, b)
 }}
 js fn radish_web_stop(): i32 {{
