@@ -3,16 +3,8 @@
 
 priv use std.testing.pass_env
 
-priv use blas.{Blas, BlasError, Diagonal, Layout, Matrix, Order, Side, Transpose, Triangle}
-
-priv fn oracle_blas(): Result<Blas, BlasError> {
-    let cblas = env.get("CARROT_TEST_BLAS_CBLAS") orelse return Blas.open()
-    if let Option.Some(lapacke) = env.get("CARROT_TEST_BLAS_LAPACKE") {
-        unsafe { Blas.open_path(cblas.as_str(), Option.Some(lapacke.as_str())) }
-    } else {
-        unsafe { Blas.open_path(cblas.as_str()) }
-    }
-}
+priv use blas.{Diagonal, Layout, Matrix, Order, Side, Transpose, Triangle}
+priv use provider_tests.optional_fixture_provider
 
 priv fn close_f64(actual: f64, expected: f64) {
     if !((actual - expected).abs() <= 2e-12 * expected.abs().max(1.0)) {
@@ -30,11 +22,13 @@ priv fn close_list_f64(actual: [f64], expected: List<f64>) {
 #[
     pass_env("LD_LIBRARY_PATH"),
     pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
     pass_env("CARROT_TEST_BLAS_CBLAS"),
     pass_env("CARROT_TEST_BLAS_LAPACKE"),
 ]
 test "NumPy SciPy CBLAS oracle f64" {
-    let blas = oracle_blas() orelse return skip("LP64 CBLAS is unavailable")
+    let blas = optional_fixture_provider() orelse return skip("LP64 CBLAS is unavailable")
     let x: List<f64> = List.from([2.0, -3.0, 5.0, 4.0])
     let y: List<f64> = List.from([-1.0, 2.0, -0.5, 3.0])
     close_f64(blas.dot(x.as_slice(), y.as_slice())?, 1.5)
@@ -95,11 +89,13 @@ test "NumPy SciPy CBLAS oracle f64" {
 #[
     pass_env("LD_LIBRARY_PATH"),
     pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
     pass_env("CARROT_TEST_BLAS_CBLAS"),
     pass_env("CARROT_TEST_BLAS_LAPACKE"),
 ]
 test "NumPy SciPy LAPACKE oracle f64" {
-    let blas = oracle_blas() orelse return skip("LP64 CBLAS is unavailable")
+    let blas = optional_fixture_provider() orelse return skip("LP64 CBLAS is unavailable")
     if unsafe { blas.lapack_symbol("LAPACKE_dgetrf").is_err() } {
         return skip("LP64 LAPACKE is unavailable")
     }
@@ -299,11 +295,13 @@ priv fn close_list_f32(actual: [f32], expected: List<f32>) {
 #[
     pass_env("LD_LIBRARY_PATH"),
     pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
     pass_env("CARROT_TEST_BLAS_CBLAS"),
     pass_env("CARROT_TEST_BLAS_LAPACKE"),
 ]
 test "NumPy SciPy CBLAS oracle f32" {
-    let blas = oracle_blas() orelse return skip("LP64 CBLAS is unavailable")
+    let blas = optional_fixture_provider() orelse return skip("LP64 CBLAS is unavailable")
     let x: List<f32> = List.from([2.0, -3.0, 5.0, 4.0])
     let y: List<f32> = List.from([-1.0, 2.0, -0.5, 3.0])
     close_f32(blas.dot_f32(x.as_slice(), y.as_slice())?, 1.5)
@@ -394,11 +392,13 @@ test "NumPy SciPy CBLAS oracle f32" {
 #[
     pass_env("LD_LIBRARY_PATH"),
     pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
     pass_env("CARROT_TEST_BLAS_CBLAS"),
     pass_env("CARROT_TEST_BLAS_LAPACKE"),
 ]
 test "NumPy SciPy LAPACKE oracle f32" {
-    let blas = oracle_blas() orelse return skip("LP64 CBLAS is unavailable")
+    let blas = optional_fixture_provider() orelse return skip("LP64 CBLAS is unavailable")
     if unsafe { blas.lapack_symbol("LAPACKE_sgetrf").is_err() } {
         return skip("LP64 LAPACKE is unavailable")
     }

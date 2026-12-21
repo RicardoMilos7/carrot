@@ -1,0 +1,43 @@
+name: Check pinned Stage 3 C binding ABI
+description: Compare Carrot and native C layouts against the pinned upstream headers
+inputs:
+  carrot:
+    description: Path to the Carrot executable built for this runner
+    required: true
+runs:
+  using: composite
+  steps:
+    # Headers only: none of these checkouts runs a vendor build or script.
+    - uses: actions/checkout@v4
+      with:
+        repository: raysan5/raylib
+        ref: c1ab645ca298a2801097931d1079b10ff7eb9df8 # 5.5
+        path: target/stage3-sdk/raylib
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      with:
+        repository: libsdl-org/SDL
+        ref: 877399b2b2cf21e67554ed9046410f268ce1d1b2 # release-3.2.10
+        path: target/stage3-sdk/sdl
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      with:
+        repository: erincatto/box2d
+        ref: 8c661469c9507d3ad6fbd2fea3f1aa71669c2fe3 # v3.1.1
+        path: target/stage3-sdk/box2d
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      with:
+        repository: glfw/glfw
+        ref: 7b6aead9fb88b3623e3b3725ebb42670cbe4c579 # 3.4
+        path: target/stage3-sdk/glfw
+        persist-credentials: false
+    - shell: bash
+      env:
+        STAGE3_CARROT: ${{ inputs.carrot }}
+      run: |
+        python tests/check_stage3_bindings.py --carrot "$STAGE3_CARROT" \
+          --sdk raylib=target/stage3-sdk/raylib/src \
+          --sdk sdl3=target/stage3-sdk/sdl/include \
+          --sdk box2d=target/stage3-sdk/box2d/include \
+          --sdk glfw=target/stage3-sdk/glfw/include

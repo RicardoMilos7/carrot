@@ -112,6 +112,44 @@ cc -std=gnu11 -pthread -I/path/to/miniaudio packages/miniaudio/tests/effect_allo
 /tmp/miniaudio-effect-allocation
 ```
 
+### Route effects in parallel
+
+For a dry/wet mix, use `effect_graph` with an explicit splitter. Its two
+outputs receive identical samples; send one directly to the graph output
+and the other through a delay or filter. Multiple routes to a node or the
+output are summed. Each output bus can be connected only once, and
+node-to-node edges must point to a later index.
+
+```carrot
+use miniaudio.{Audio, AudioError, Effect, EffectGraph, EffectNode, EffectRoute, EffectSource, EffectTarget}
+
+fn dry_wet(audio: &Audio): Result<EffectGraph, AudioError> {
+    let stages = [EffectNode.Split, EffectNode.Process(Effect.Delay(4800, 0.0))]
+    let routes = [
+        EffectRoute.new(EffectSource.Input, EffectTarget.Node(0)),
+        EffectRoute.new(EffectSource.Node(0, 0), EffectTarget.Output, gain: 0.75),
+        EffectRoute.new(EffectSource.Node(0, 1), EffectTarget.Node(1)),
+        EffectRoute.new(EffectSource.Node(1, 0), EffectTarget.Output, gain: 0.25),
+    ]
+    audio.effect_graph(48000, 2, stages[0..2], routes[0..4])
+}
+```
+
+This supports up to eight nodes and seventeen routes. Every node and
+output bus must be connected. The graph is fixed after construction
+and never runs a Carrot callback on an audio thread. An ordinary Carrot
+`Fn` bound controls capture ownership, not whether the body or a
+callee can allocate, block, or panic. Use `Pcm.generate` or produce blocks
+on the caller thread and queue them with `Audio.stream` instead.
+
+Verify the native dry/wet mix without hardware:
+
+```sh
+carrot run packages/miniaudio/examples/effect_routing.ct -- /tmp/libcarrot_miniaudio.so
+cc -std=c17 packages/miniaudio/tests/effect_routing.c /tmp/libcarrot_miniaudio.so -lm -o /tmp/miniaudio-routing
+/tmp/miniaudio-routing
+```
+
 ## Building the native bridge on Linux
 
 Obtain the trusted upstream `miniaudio.h` from release tag `0.11.23`.

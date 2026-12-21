@@ -347,7 +347,11 @@ assert_snapshot(value, @r#"Point { x: 1, y: 2 }"#)  // a raw inline snapshot hol
 - **SN5. Differences.** A snapshot whose file is missing, or whose stored text differs from the recorded one, fails
   the test. The reason heading names the snapshot (`snapshot src/snapshots/main__board.snap does not match`, `...
   is missing`, `inline snapshot at src/main.ct:46 does not match`), and the test's captured stderr gets a unified
-  diff from the stored text to the new one (only additions for a missing snapshot) and how to accept it. A file
+  diff from the stored text to the new one (only additions for a missing snapshot) and how to accept it. The
+  runner lazily interprets the official `diff` package (#585) built into the compiler. Snapshot contents are
+  passed as text, not source. The existing diagnostic renderer is a fallback when a compiler build lacks the
+  package or the interpreter cannot complete the bounded evaluation. Above 256 KiB or 2,048 lines combined,
+  the preview is omitted. Neither fallback changes a verdict or the full snapshot written on disk. A file
   snapshot also writes the new file, with its header, as `<name>.snap.new` next to the `.snap`; a later run that
   matches removes it. A test that failed for its own reason keeps that reason, followed by the snapshot's.
 - **SN6. `--bless`.** Every missing or different snapshot is accepted: the `.snap` file is written (and its

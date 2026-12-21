@@ -1,0 +1,90 @@
+//! Native acceptance loader shared by numerical, view, and provider checks.
+//! Ordinary package tests can skip an uninstalled provider; check_blas.py
+//! sets an explicit vendor contract and treats every absence as a failure.
+
+priv use std.testing.pass_env
+
+priv use blas.{Blas, BlasError, Provider}
+
+priv fn open_fixture_provider(): Result<Blas, BlasError> {
+    let selected = env.get("CARROT_TEST_BLAS_PROVIDER") orelse "auto".to_string()
+    let provider = match selected.as_str() {
+        "auto" => Provider.Auto,
+        "openblas" => Provider.OpenBlas,
+        "accelerate" => Provider.Accelerate,
+        "system" => Provider.System,
+        other => return Result.Err(BlasError.Library(format("unknown test BLAS provider {other}"))),
+    }
+    let blas = if let Option.Some(cblas) = env.get("CARROT_TEST_BLAS_CBLAS") {
+        if let Option.Some(lapacke) = env.get("CARROT_TEST_BLAS_LAPACKE") {
+            unsafe { Blas.open_path(cblas.as_str(), Option.Some(lapacke.as_str()))? }
+        } else {
+            unsafe { Blas.open_path(cblas.as_str())? }
+        }
+    } else if provider == Provider.Auto || env.get("CARROT_TEST_BLAS_FEATURE_DEFAULT").is_some() {
+        Blas.open()?
+    } else {
+        Blas.open_with(provider)?
+    }
+    if provider == Provider.OpenBlas && blas.threads().unwrap_or(0) <= 0 {
+        return Result.Err(BlasError.Library("the selected library does not expose OpenBLAS thread control".to_string()))
+    }
+    if provider == Provider.Accelerate && (!blas.accelerate_index || blas.threads().is_ok()) {
+        return Result.Err(BlasError.Library("the selected CBLAS handle is not system Accelerate".to_string()))
+    }
+    Result.Ok(blas)
+}
+
+priv fn optional_fixture_provider(): Option<Blas> {
+    match open_fixture_provider() {
+        Result.Ok(blas) => Option.Some(blas),
+        Result.Err(err) => {
+            if env.get("CARROT_TEST_BLAS_PROVIDER").is_some() || env.get("CARROT_TEST_BLAS_CBLAS").is_some() {
+                panic("required native BLAS provider: {err}")
+            }
+            Option.None
+        }
+    }
+}
+
+#[
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
+    pass_env("CARROT_TEST_BLAS_CBLAS"),
+    pass_env("CARROT_TEST_BLAS_LAPACKE"),
+]
+test "native BLAS IAMAX obeys the selected provider ABI and first-index ties" {
+    let blas = optional_fixture_provider() orelse return skip("LP64 CBLAS is unavailable")
+    let values: [f64; 4] = [1.0, -4.0, 4.0, 0.0]
+    let narrow: [f32; 4] = [1.0, 4.0, -4.0, 0.0]
+    assert_eq(blas.iamax(values[0..0])?, Option.None)?
+    assert_eq(blas.iamax_f32(narrow[0..0])?, Option.None)?
+    assert_eq(blas.iamax(values[0..4])?, Option.Some(1))?
+    assert_eq(blas.iamax_f32(narrow[0..4])?, Option.Some(1))?
+}
+
+#[
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
+    pass_env("CARROT_TEST_BLAS_CBLAS"),
+    pass_env("CARROT_TEST_BLAS_LAPACKE"),
+]
+test "pinned native OpenBLAS round trips the actual provider thread setting" {
+    let provider = env.get("CARROT_TEST_BLAS_PROVIDER") orelse return skip("no explicitly pinned OpenBLAS provider")
+    if provider.as_str() != "openblas" {
+        return skip("the pinned provider is not OpenBLAS")
+    }
+    let blas = optional_fixture_provider().unwrap()
+    let before = blas.threads()?
+    assert(before > 0)?
+    unsafe { blas.set_threads(1) }?
+    let observed = blas.threads()
+    // Restore the library's process-global setting before assertions.
+    unsafe { blas.set_threads(before) }?
+    assert_eq(observed?, 1)?
+    assert_eq(blas.threads()?, before)?
+}

@@ -77,10 +77,12 @@ priv fn {close_list}(actual: [{typ}], expected: List<{typ}>) {{
     cb = [
         '#[pass_env("LD_LIBRARY_PATH")]',
         '#[pass_env("OPENBLAS_NUM_THREADS")]',
+        '#[pass_env("CARROT_TEST_BLAS_PROVIDER")]',
+        '#[pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT")]',
         '#[pass_env("CARROT_TEST_BLAS_CBLAS")]',
         '#[pass_env("CARROT_TEST_BLAS_LAPACKE")]',
         f'test "NumPy SciPy CBLAS oracle {typ}" {{',
-        '    let blas = oracle_blas() orelse return skip("LP64 CBLAS is unavailable")',
+        '    let blas = optional_fixture_provider() orelse return skip("LP64 CBLAS is unavailable")',
         f"    let x: List<{typ}> = {list_(x)}",
         f"    let y: List<{typ}> = {list_(y)}",
         scalar(call("dot", "x.as_slice(), y.as_slice()"), np.dot(x, y)),
@@ -129,10 +131,12 @@ priv fn {close_list}(actual: [{typ}], expected: List<{typ}>) {{
     lpk = [
         '#[pass_env("LD_LIBRARY_PATH")]',
         '#[pass_env("OPENBLAS_NUM_THREADS")]',
+        '#[pass_env("CARROT_TEST_BLAS_PROVIDER")]',
+        '#[pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT")]',
         '#[pass_env("CARROT_TEST_BLAS_CBLAS")]',
         '#[pass_env("CARROT_TEST_BLAS_LAPACKE")]',
         f'test "NumPy SciPy LAPACKE oracle {typ}" {{',
-        '    let blas = oracle_blas() orelse return skip("LP64 CBLAS is unavailable")',
+        '    let blas = optional_fixture_provider() orelse return skip("LP64 CBLAS is unavailable")',
         f'    if unsafe {{ blas.lapack_symbol("LAPACKE_{typ == "f32" and "s" or "d"}getrf").is_err() }} {{',
         '        return skip("LP64 LAPACKE is unavailable")',
         '    }',
@@ -204,16 +208,8 @@ def main():
 //! Native vendor checks against committed values; Python is not needed to run them.
 
 priv use std.testing.pass_env
-priv use blas.{Blas, BlasError, Diagonal, Layout, Matrix, Order, Side, Transpose, Triangle}
-
-priv fn oracle_blas(): Result<Blas, BlasError> {
-    let cblas = env.get("CARROT_TEST_BLAS_CBLAS") orelse return Blas.open()
-    if let Option.Some(lapacke) = env.get("CARROT_TEST_BLAS_LAPACKE") {
-        unsafe { Blas.open_path(cblas.as_str(), Option.Some(lapacke.as_str())) }
-    } else {
-        unsafe { Blas.open_path(cblas.as_str()) }
-    }
-}
+priv use blas.{Diagonal, Layout, Matrix, Order, Side, Transpose, Triangle}
+priv use provider_tests.optional_fixture_provider
 
 """
     dest.write_text(header + call_lines(np.float64) + "\n" + call_lines(np.float32), encoding="utf-8")

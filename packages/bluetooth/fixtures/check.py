@@ -8,10 +8,24 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+
+from virtual_gate import EmulatorMissing, run_virtual
 
 FIXTURES = Path(__file__).resolve().parent
 ROOT = FIXTURES.parents[2]
+
+
+def check_virtual(tool, profile, work, env, required):
+    try:
+        run_virtual(tool, profile, work, env, FIXTURES)
+    except EmulatorMissing as why:
+        if required:
+            raise SystemExit(f"FAIL required virtual HCI: {why}") from why
+        print(f"SKIP virtual HCI: {why}", flush=True)
+    except (ValueError, RuntimeError) as why:
+        raise SystemExit(f"FAIL virtual HCI fixture: {why}") from why
 
 
 def main():
@@ -19,6 +33,8 @@ def main():
     parser.add_argument("--carrot", default="carrot", help="Carrot compiler executable")
     parser.add_argument("--release", action="store_true", help="check the release profile")
     parser.add_argument("--require-private-bus", action="store_true", help="fail rather than skip Linux's mock bus")
+    parser.add_argument("--virtual-hci-only", action="store_true", help="run only the Linux btvirt fixture")
+    parser.add_argument("--require-virtual-hci", action="store_true", help="fail instead of skipping missing btvirt provisioning")
     args = parser.parse_args()
     tool = shutil.which(args.carrot)
     if tool is None:
@@ -33,11 +49,17 @@ def main():
     profile = ["--release"] if args.release else []
     # All generated files inherit the caller's temp-directory choice.
     with tempfile.TemporaryDirectory(prefix="carrot-ble-validate-") as work:
+        if args.virtual_hci_only:
+            check_virtual(tool, profile, work, env, args.require_virtual_hci)
+            return
         subprocess.run(
             [tool, "run", "--offline", *profile, str(FIXTURES / "platform_probe.ct")],
             cwd=work, env=env, check=True,
         )
         if platform.system() == "Linux":
+            subprocess.run(
+                [sys.executable, str(FIXTURES / "test_virtual_gate.py")], cwd=work, env=env, check=True, timeout=10,
+            )
             missing = [exe for exe in ("bash", "cc", "dbus-daemon") if not shutil.which(exe)]
             if not ctypes.util.find_library("systemd"):
                 missing.append("libsystemd")
@@ -73,7 +95,7 @@ def main():
             )
             print("macOS: CoreBluetooth fixtures linked and delegate tests ran without opening a radio", flush=True)
 
-        print("SKIP virtual HCI: this check uses a private D-Bus service, not btvirt or a radio", flush=True)
+        check_virtual(tool, profile, work, env, args.require_virtual_hci)
         address = env.get("CARROT_TEST_BLUETOOTH") or env.get("BURDIN_TEST_BLUETOOTH")
         if not address:
             print("SKIP radio: no explicit CARROT_TEST_BLUETOOTH peripheral", flush=True)

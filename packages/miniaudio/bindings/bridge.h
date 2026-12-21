@@ -45,7 +45,7 @@ CMA_EXPORT int32_t cma_stream_write(cma_stream *stream, const float *samples, ui
 CMA_EXPORT uint32_t cma_stream_queued(cma_stream *stream);
 CMA_EXPORT uint64_t cma_stream_underrun(const cma_stream *stream);
 CMA_EXPORT void cma_stream_close(cma_stream *stream);
-/* Small stable ABI for a single-owner linear effect graph, no device. */
+/* Small stable ABI for a single-owner effect graph, no device. */
 #define CMA_FX_LOW_PASS 1
 #define CMA_FX_HIGH_PASS 2
 #define CMA_FX_BAND_PASS 3
@@ -54,12 +54,22 @@ CMA_EXPORT void cma_stream_close(cma_stream *stream);
 #define CMA_FX_LOW_SHELF 6
 #define CMA_FX_HIGH_SHELF 7
 #define CMA_FX_DELAY 8
+#define CMA_FX_SPLIT 9
 #define CMA_FX_MAX 8
+#define CMA_FX_MAX_ROUTES 17
 typedef struct cma_effect_chain cma_effect_chain;
 typedef struct cma_effect_spec {
     uint32_t kind, amount;
     double frequency, q, gain;
 } cma_effect_spec;
+typedef struct cma_effect_route {
+    /* 0 is input, 1..node_count are nodes, node_count+1 is output. */
+    uint32_t source, bus, destination;
+    float gain;
+} cma_effect_route;
+CMA_EXPORT int32_t cma_effect_graph_open(uint32_t rate, uint32_t channels, const cma_effect_spec *specs,
+                                         uint32_t node_count, const cma_effect_route *routes, uint32_t route_count,
+                                         cma_effect_chain **output);
 CMA_EXPORT int32_t cma_effect_open(uint32_t rate, uint32_t channels, const cma_effect_spec *specs,
                                    uint32_t count, cma_effect_chain **output);
 /* Synchronous: input and output are distinct complete interleaved buffers. */

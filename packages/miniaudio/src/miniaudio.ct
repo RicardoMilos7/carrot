@@ -89,6 +89,102 @@ priv fn eq_spec(kind: u32, hz: f64, q: f64, db: f64): raw.cma_effect_spec {
     raw.cma_effect_spec { kind, frequency: hz, amount: 0, q, gain: db }
 }
 
+/// A processing stage in a routed effect graph. A splitter duplicates its
+/// entire interleaved stream onto two buses, numbered 0 and 1.
+///
+/// ```
+/// use miniaudio.{Effect, EffectNode}
+/// let stages = [EffectNode.Split, EffectNode.Process(Effect.Delay(100, 0.6))]
+/// assert_eq(stages.len(), 2)
+/// ```
+enum EffectNode : Copy, Clone, Debug {
+    Process(Effect),
+    Split,
+}
+
+/// Where a route gets samples. Node indices are zero-based; only splitters
+/// have an output bus other than 0.
+///
+/// ```
+/// use miniaudio.EffectSource
+/// let wet_signal = EffectSource.Node(1, 0)
+/// assert(if let EffectSource.Node(1, 0) = wet_signal { true } else { false })
+/// ```
+enum EffectSource : Copy, Clone, Debug {
+    Input,
+    Node(usize, u32),
+}
+
+/// Where a route sends samples. Multiple routes to the same target are mixed.
+///
+/// ```
+/// use miniaudio.EffectTarget
+/// let master = EffectTarget.Output
+/// assert(if let EffectTarget.Output = master { true } else { false })
+/// ```
+enum EffectTarget : Copy, Clone, Debug {
+    Node(usize),
+    Output,
+}
+
+/// A forward connection and its gain, from 0 to 1 inclusive.
+///
+/// ```
+/// use miniaudio.{EffectRoute, EffectSource, EffectTarget}
+/// let dry = EffectRoute.new(EffectSource.Node(0, 0), EffectTarget.Output, gain: 0.75)
+/// assert_eq(dry.gain, 0.75 as f32)
+/// ```
+struct EffectRoute : Copy, Clone, Debug {
+    source: EffectSource,
+    target: EffectTarget,
+    gain: f32,
+}
+
+EffectRoute {
+    /// Connect a bus or the input signal to a graph node or the output.
+    ///
+    /// ```
+    /// use miniaudio.{EffectRoute, EffectSource, EffectTarget}
+    /// let input = EffectRoute.new(EffectSource.Input, EffectTarget.Node(0))
+    /// assert_eq(input.gain, 1.0 as f32)
+    /// ```
+    fn new(source: EffectSource, target: EffectTarget, gain: f32 = 1.0): EffectRoute {
+        EffectRoute { source, target, gain }
+    }
+
+    priv fn native_route(&self, count: usize): Result<raw.cma_effect_route, AudioError> {
+        let (source, bus) = match self.source {
+            EffectSource.Input => (0 as u32, 0 as u32),
+            EffectSource.Node(index, bus) => {
+                if index >= count {
+                    return Result.Err(AudioError.InvalidArgument)
+                }
+                (index as u32 + 1, bus)
+            }
+        }
+        let destination = match self.target {
+            EffectTarget.Output => count as u32 + 1,
+            EffectTarget.Node(index) => {
+                if index >= count {
+                    return Result.Err(AudioError.InvalidArgument)
+                }
+                index as u32 + 1
+            }
+        }
+        Result.Ok(raw.cma_effect_route { source, bus, destination, gain: self.gain })
+    }
+}
+
+/// A routed graph uses the same synchronous processing API as a linear chain.
+///
+/// ```
+/// use miniaudio.{AudioError, EffectGraph}
+/// fn mix(graph: &mut EffectGraph, input: [f32], output: &mut List<f32>): Result<(), AudioError> {
+///     graph.process_into(input, output)
+/// }
+/// ```
+type EffectGraph = EffectChain
+
 /// Sample rate, channel count, and owned interleaved float samples.
 ///
 /// ```
@@ -630,6 +726,86 @@ Audio {
             )?
             if handle.is_null() {
                 return Result.Err(AudioError.Native(-1, "null effect graph handle".to_string()))
+            }
+            Result.Ok(EffectChain { native: self.native.clone(), handle, rate, channels, run_native: process, close })
+        }
+    }
+
+    /// Build a bounded routed graph. Node-to-node routes must go forward in
+    /// index order. Connect each output bus exactly once and use a splitter
+    /// to fan out; inputs automatically sum their routes. Gain is linear.
+    ///
+    /// ```
+    /// use miniaudio.{Audio, AudioError, EffectGraph, EffectNode, EffectRoute, EffectSource, EffectTarget}
+    /// fn fade(audio: &Audio): Result<EffectGraph, AudioError> {
+    ///     let direct: [EffectNode; 0] = []
+    ///     let route = [EffectRoute.new(EffectSource.Input, EffectTarget.Output, gain: 0.5)]
+    ///     audio.effect_graph(48000, 2, direct[0..0], route[0..1])
+    /// }
+    /// ```
+    fn effect_graph(&self, rate: u32, channels: u32, nodes: [EffectNode], routes: [EffectRoute]): Result<
+        EffectGraph,
+        AudioError,
+    > {
+        if !valid_format(channels, rate) {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        if nodes.len() > raw.CMA_FX_MAX as usize || routes.len() > raw.CMA_FX_MAX_ROUTES as usize {
+            return Result.Err(AudioError.Limit)
+        }
+        if routes.is_empty() {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        let mut specs = List<raw.cma_effect_spec>.with_capacity(nodes.len())
+        for node in nodes {
+            let config = match node {
+                EffectNode.Process(effect) => effect.native_spec(),
+                EffectNode.Split => raw.cma_effect_spec {
+                    kind: raw.CMA_FX_SPLIT as u32,
+                    amount: 0,
+                    frequency: 0.0,
+                    q: 0.0,
+                    gain: 0.0,
+                },
+            }
+            specs.push(config)
+        }
+        let mut connections = List<raw.cma_effect_route>.with_capacity(routes.len())
+        for route in routes {
+            connections.push(route.native_route(nodes.len())?)
+        }
+        unsafe {
+            let native = self.native.get()
+            let open = native.library.symbol("cma_effect_graph_open").map_err(library_error)? as c fn(
+                u32,
+                u32,
+                CPtr<raw.cma_effect_spec>,
+                u32,
+                CPtr<raw.cma_effect_route>,
+                u32,
+                CPtr<CPtr<raw.cma_effect_chain>>,
+            ): i32
+            let process = native.library.symbol("cma_effect_process").map_err(library_error)? as EffectProcess
+            let close = native.library.symbol("cma_effect_close").map_err(library_error)? as EffectClose
+            let mut handle = CPtr<raw.cma_effect_chain>.null()
+            let config = if specs.is_empty() {
+                CPtr<raw.cma_effect_spec>.null()
+            } else {
+                (&specs[0]) as CPtr<raw.cma_effect_spec>
+            }
+            native.check(
+                open(
+                    rate,
+                    channels,
+                    config,
+                    specs.len() as u32,
+                    (&connections[0]) as CPtr<raw.cma_effect_route>,
+                    connections.len() as u32,
+                    (&mut handle) as CPtr<CPtr<raw.cma_effect_chain>>,
+                ),
+            )?
+            if handle.is_null() {
+                return Result.Err(AudioError.Native(-1, "null routed effect graph handle".to_string()))
             }
             Result.Ok(EffectChain { native: self.native.clone(), handle, rate, channels, run_native: process, close })
         }

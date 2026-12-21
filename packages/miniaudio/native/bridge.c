@@ -690,6 +690,7 @@ typedef union {
     ma_loshelf_node low;
     ma_hishelf_node high;
     ma_delay_node delay;
+    ma_splitter_node split;
 } cma_native_effect;
 
 // Track native allocations so a partially initialized upstream node cannot
@@ -706,6 +707,7 @@ struct cma_effect_chain {
     ma_data_source_node source;
     cma_native_effect nodes[CMA_FX_MAX];
     uint32_t kinds[CMA_FX_MAX], count, channels;
+    int has_split;
     cma_effect_alloc *allocations;
     ma_allocation_callbacks alloc;
 };
@@ -739,6 +741,7 @@ static void cma_effect_free_chain(cma_effect_chain *chain) {
 
 static int cma_effect_valid(const cma_effect_spec *spec, uint32_t rate, uint32_t channels,
                             size_t *delay_samples) {
+    if (spec->kind == CMA_FX_SPLIT) return 1;
     if (spec->kind == CMA_FX_DELAY) {
         if (spec->amount == 0 || spec->amount > rate * 2 || !(spec->gain >= 0 && spec->gain <= 0.99)) return 0;
         size_t samples = (size_t)spec->amount * channels;
@@ -781,6 +784,10 @@ static ma_result cma_effect_init_node(cma_effect_chain *chain, uint32_t index,
         CMA_FX_INIT(CMA_FX_LOW_SHELF, low, loshelf, spec->gain, spec->q, spec->frequency)
         CMA_FX_INIT(CMA_FX_HIGH_SHELF, high, hishelf, spec->gain, spec->q, spec->frequency)
         CMA_FX_INIT(CMA_FX_DELAY, delay, delay, spec->amount, (float)spec->gain)
+        case CMA_FX_SPLIT: {
+            const ma_splitter_node_config cfg = ma_splitter_node_config_init(channels);
+            return ma_splitter_node_init(&chain->graph, &cfg, &chain->alloc, &node->split);
+        }
         default: return MA_INVALID_ARGS;
     }
 #undef CMA_FX_INIT
@@ -799,15 +806,43 @@ static void cma_effect_close_nodes(cma_effect_chain *chain) {
             case CMA_FX_LOW_SHELF: ma_loshelf_node_uninit(&node->low, &chain->alloc); break;
             case CMA_FX_HIGH_SHELF: ma_hishelf_node_uninit(&node->high, &chain->alloc); break;
             case CMA_FX_DELAY: ma_delay_node_uninit(&node->delay, &chain->alloc); break;
+            case CMA_FX_SPLIT: ma_splitter_node_uninit(&node->split, &chain->alloc); break;
         }
     }
 }
 
-CMA_EXPORT int32_t cma_effect_open(uint32_t rate, uint32_t channels, const cma_effect_spec *specs,
-                                   uint32_t count, cma_effect_chain **output) {
+static int cma_effect_routes_valid(const cma_effect_spec *specs, uint32_t count,
+                                  const cma_effect_route *routes, uint32_t route_count) {
+    if (!routes || route_count == 0 || route_count > CMA_FX_MAX_ROUTES) return 0;
+    uint8_t outputs[CMA_FX_MAX + 1] = {0};
+    uint8_t has_input[CMA_FX_MAX + 2] = {0};
+    for (uint32_t i = 0; i < route_count; ++i) {
+        const cma_effect_route route = routes[i];
+        if (route.source > count || route.destination > count + 1 || route.source >= route.destination ||
+            !(route.gain >= 0.0f && route.gain <= 1.0f)) return 0;
+        const uint32_t buses = route.source > 0 && specs[route.source - 1].kind == CMA_FX_SPLIT ? 2 : 1;
+        if (route.bus >= buses) return 0;
+        const uint8_t bit = (uint8_t)(1U << route.bus);
+        if (outputs[route.source] & bit) return 0;
+        outputs[route.source] |= bit;
+        has_input[route.destination] = 1;
+    }
+    // With strictly forward edges, requiring a predecessor and a route for
+    // every output proves that each node lies on an input-to-output path.
+    if (outputs[0] != 1 || !has_input[count + 1]) return 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!has_input[i + 1] || outputs[i + 1] != (specs[i].kind == CMA_FX_SPLIT ? 3 : 1)) return 0;
+    }
+    return 1;
+}
+
+CMA_EXPORT int32_t cma_effect_graph_open(uint32_t rate, uint32_t channels, const cma_effect_spec *specs,
+                                         uint32_t count, const cma_effect_route *routes, uint32_t route_count,
+                                         cma_effect_chain **output) {
     if (!output) return MA_INVALID_ARGS;
     *output = NULL;
     if (!cma_format_ok(channels, rate) || count > CMA_FX_MAX || (count != 0 && !specs)) return MA_INVALID_ARGS;
+    if (!cma_effect_routes_valid(specs, count, routes, route_count)) return MA_INVALID_ARGS;
     size_t delay_samples = 0;
     for (uint32_t i = 0; i < count; ++i) {
         if (!cma_effect_valid(&specs[i], rate, channels, &delay_samples)) return MA_INVALID_ARGS;
@@ -826,17 +861,24 @@ CMA_EXPORT int32_t cma_effect_open(uint32_t rate, uint32_t channels, const cma_e
     result = ma_data_source_node_init(&chain->graph, &source_config, &chain->alloc, &chain->source);
     if (result != MA_SUCCESS) goto close_input;
 
-    ma_node *previous = &chain->source;
     for (uint32_t i = 0; i < count; ++i) {
         result = cma_effect_init_node(chain, i, &specs[i], rate);
         if (result != MA_SUCCESS) goto close_nodes;
         chain->kinds[chain->count++] = specs[i].kind;
-        result = ma_node_attach_output_bus(previous, 0, &chain->nodes[i], 0);
-        if (result != MA_SUCCESS) goto close_nodes;
-        previous = &chain->nodes[i];
+        if (specs[i].kind == CMA_FX_SPLIT) chain->has_split = 1;
     }
-    result = ma_node_attach_output_bus(previous, 0, ma_node_graph_get_endpoint(&chain->graph), 0);
-    if (result != MA_SUCCESS) goto close_nodes;
+    for (uint32_t i = 0; i < route_count; ++i) {
+        const cma_effect_route route = routes[i];
+        ma_node *source = route.source == 0 ? (ma_node *)&chain->source : (ma_node *)&chain->nodes[route.source - 1];
+        ma_node *dest = route.destination == count + 1 ? ma_node_graph_get_endpoint(&chain->graph)
+                                                       : (ma_node *)&chain->nodes[route.destination - 1];
+        result = ma_node_attach_output_bus(source, route.bus, dest, 0);
+        if (result != MA_SUCCESS) goto close_nodes;
+        if (route.gain != 1.0f) {
+            result = ma_node_set_output_bus_volume(source, route.bus, route.gain);
+            if (result != MA_SUCCESS) goto close_nodes;
+        }
+    }
     *output = chain;
     return MA_SUCCESS;
 
@@ -852,6 +894,19 @@ free_chain:
     return result;
 }
 
+CMA_EXPORT int32_t cma_effect_open(uint32_t rate, uint32_t channels, const cma_effect_spec *specs,
+                                   uint32_t count, cma_effect_chain **output) {
+    if (count > CMA_FX_MAX) {
+        if (output) *output = NULL;
+        return MA_INVALID_ARGS;
+    }
+    cma_effect_route routes[CMA_FX_MAX + 1];
+    for (uint32_t i = 0; i <= count; ++i) {
+        routes[i] = (cma_effect_route){i, 0, i + 1, 1.0f};
+    }
+    return cma_effect_graph_open(rate, channels, specs, count, routes, count + 1, output);
+}
+
 CMA_EXPORT int32_t cma_effect_process(cma_effect_chain *chain, const float *input, float *output,
                                       uint64_t frames) {
     if (!chain || frames > CMA_LIMIT / chain->channels || (frames != 0 && (!input || !output))) {
@@ -860,11 +915,22 @@ CMA_EXPORT int32_t cma_effect_process(cma_effect_chain *chain, const float *inpu
     if (frames == 0) return MA_SUCCESS;
     ma_result result = ma_audio_buffer_ref_set_data(&chain->input, input, frames);
     if (result != MA_SUCCESS) return result;
-    ma_uint64 read = 0;
-    result = ma_node_graph_read_pcm_frames(&chain->graph, output, frames, &read);
+    for (ma_uint64 done = 0; done < frames;) {
+        ma_uint64 count = frames - done;
+        // A stock splitter caches one chunk for all of its output buses.
+        // Pulling several chunks at once can consume one whole arm before
+        // another; drain every arm before advancing the shared source.
+        if (chain->has_split && count > MA_DEFAULT_NODE_CACHE_CAP_IN_FRAMES_PER_BUS) {
+            count = MA_DEFAULT_NODE_CACHE_CAP_IN_FRAMES_PER_BUS;
+        }
+        ma_uint64 read = 0;
+        result = ma_node_graph_read_pcm_frames(&chain->graph, output + done * chain->channels, count, &read);
+        if (result == MA_SUCCESS && read != count) result = MA_IO_ERROR;
+        if (result != MA_SUCCESS) break;
+        done += count;
+    }
     // The borrowed PCM must never remain reachable once the synchronous call returns.
     (void)ma_audio_buffer_ref_set_data(&chain->input, NULL, 0);
-    if (result == MA_SUCCESS && read != frames) return MA_IO_ERROR;
     return result;
 }
 

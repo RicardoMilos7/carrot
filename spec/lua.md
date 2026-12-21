@@ -49,5 +49,7 @@ can be carried in the opaque byte string without expanding the C ABI.
 The Linux native allocator fixture uses the real Lua allocator ABI, counts
 opens and closes, and checks that all blocks are released after dropping
 states that have encountered Lua errors and cyclic-table conversion errors.
-It feeds the positive per-package QA script and does not stand in for
-LeakSanitizer on a native target.
+The positive per-package QA script additionally runs that lifecycle
+executable and its allocator shim under AddressSanitizer and LeakSanitizer
+in the Linux native acceptance job. Provider setup and leak-check
+availability are requirements, not silent skips.

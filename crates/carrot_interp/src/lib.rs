@@ -91,6 +91,30 @@ pub fn interpret_test(program: &Program, func: FuncId, opts: Options) -> Interpr
     }
 }
 
+/// Calls a checked standalone function from host text without interpolating it into source. The pure
+/// interpreter refuses I/O and native calls; an unsupported operation or exhausted step budget returns `None`.
+/// The returned string is owned and must be valid UTF-8.
+pub fn eval_text_call(program: &Program, func: FuncId, texts: &[&str], opts: Options) -> Option<String> {
+    let signature = program.signatures.get(func.0)?;
+    if signature.ret != Ty::String
+        || signature.has_self
+        || signature.track_caller
+        || signature.params.len() != texts.len()
+        || signature.params.iter().any(|param| param.ty != Ty::Str)
+    {
+        return None;
+    }
+    let span = program.functions.get(func.0)?.span;
+    let args = texts.iter().map(|text| Expr { kind: K::Str((*text).to_owned()), ty: Ty::Str, span }).collect();
+    let call = Expr { kind: K::Call(func, args, Vec::new()), ty: Ty::String, span };
+    let mut consts = program.consts.iter().map(|_| ConstState::Pending).collect();
+    let mut interp = Interp::new(program, &mut consts, opts.steps, opts.overflow_checks, opts.debug_assertions);
+    match interp.eval_root(&[], &call).ok()? {
+        Value::String(bytes) => String::from_utf8(bytes).ok(),
+        _ => None,
+    }
+}
+
 /// The default step budget of one evaluation (CE8).
 pub const DEFAULT_STEPS: u64 = 10_000_000;
 

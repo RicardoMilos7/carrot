@@ -1,0 +1,31 @@
+use std.env.args
+
+use miniaudio.{Audio, Effect, EffectNode, EffectRoute, EffectSource, EffectTarget, Pcm}
+
+fn main(): Result<()> {
+    let argv = args()
+    assert_eq(argv.len(), 2)
+    let audio = unsafe { Audio.open_path(argv[1].as_str())? }
+    let stages = [EffectNode.Split, EffectNode.Process(Effect.Delay(3, 0.0))]
+    let routes = [
+        EffectRoute.new(EffectSource.Input, EffectTarget.Node(0)),
+        EffectRoute.new(EffectSource.Node(0, 0), EffectTarget.Output, gain: 0.75),
+        EffectRoute.new(EffectSource.Node(0, 1), EffectTarget.Node(1)),
+        EffectRoute.new(EffectSource.Node(1, 0), EffectTarget.Output, gain: 0.25),
+    ]
+    assert(audio.effect_graph(48000, 2, stages[0..2], routes[0..3]).is_err())
+    let bad = [EffectRoute.new(EffectSource.Node(usize.MAX, 0), EffectTarget.Output)]
+    assert(audio.effect_graph(48000, 2, stages[0..2], bad[0..1]).is_err())
+    let mut graph = audio.effect_graph(48000, 2, stages[0..2], routes[0..4])?
+    drop(audio)
+
+    let impulse = Pcm.new(48000, 2, List.from([0.5 as f32, -0.25, 0.0, 0.0]))?
+    let direct = graph.process(&impulse)?
+    assert_eq(direct.samples().to_list(), List.from([0.375 as f32, -0.1875, 0.0, 0.0]))
+    let silence = [0.0 as f32; 6]
+    let mut wet = List.from([9.0 as f32; 6])
+    graph.process_into(silence[0..6], &mut wet)?
+    assert_eq(wet, List.from([0.0 as f32, 0.0, 0.125, -0.0625, 0.0, 0.0]))
+    println("miniaudio native effect routing: stereo dry/wet mixture across PCM blocks")
+    Result.Ok(())
+}

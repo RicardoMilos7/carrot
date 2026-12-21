@@ -1,16 +1,24 @@
 //! Native vendor checks. A host without LAPACKE reports a skip rather than a passing arithmetic test.
 
 priv use blas.{Blas, BlasError, Layout, Matrix, Order, Transpose, Triangle}
+priv use provider_tests.optional_fixture_provider
 
 priv fn open_lapack(name: str): Option<Blas> {
-    let candidate = Blas.open().ok() orelse return Option.None
+    let candidate = optional_fixture_provider() orelse return Option.None
     if unsafe { candidate.lapack_symbol(name).is_err() } {
         return Option.None
     }
     Option.Some(candidate)
 }
 
-#[pass_env("LD_LIBRARY_PATH")]
+#[
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
+    pass_env("CARROT_TEST_BLAS_CBLAS"),
+    pass_env("CARROT_TEST_BLAS_LAPACKE"),
+]
 test "native LAPACKE pivoted LU solves both orientations and preserves padding" {
     let blas = open_lapack("LAPACKE_dgetrf") orelse return skip("LP64 LAPACKE is unavailable")
     let layout = Layout.new(2, 2, 3, Order.RowMajor)?
@@ -48,7 +56,14 @@ test "native LAPACKE pivoted LU solves both orientations and preserves padding" 
     blas.getrs(&empty_lu, Transpose.No, &mut empty_rhs)?
 }
 
-#[pass_env("LD_LIBRARY_PATH")]
+#[
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
+    pass_env("CARROT_TEST_BLAS_CBLAS"),
+    pass_env("CARROT_TEST_BLAS_LAPACKE"),
+]
 test "native LAPACKE f32 LU with column padding and Cholesky reuse" {
     let blas = open_lapack("LAPACKE_sgetrs") orelse return skip("LP64 LAPACKE is unavailable")
     let shape = Layout.new(2, 2, 3, Order.ColumnMajor)?
@@ -73,7 +88,14 @@ test "native LAPACKE f32 LU with column padding and Cholesky reuse" {
     assert((d.storage()[1] - 2.0).abs() < 0.0000000001)?
 }
 
-#[pass_env("LD_LIBRARY_PATH")]
+#[
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
+    pass_env("CARROT_TEST_BLAS_CBLAS"),
+    pass_env("CARROT_TEST_BLAS_LAPACKE"),
+]
 test "native LAPACKE QR returns checked Householder storage" {
     let blas = open_lapack("LAPACKE_dgeqrf") orelse return skip("LP64 LAPACKE is unavailable")
     let row = Layout.new(3, 2, 3, Order.RowMajor)?
@@ -90,7 +112,14 @@ test "native LAPACKE QR returns checked Householder storage" {
     assert((b.get(1, 1).unwrap().abs() - 1.2).abs() < 0.00001)?
 }
 
-#[pass_env("LD_LIBRARY_PATH")]
+#[
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
+    pass_env("CARROT_TEST_BLAS_CBLAS"),
+    pass_env("CARROT_TEST_BLAS_LAPACKE"),
+]
 test "native LAPACKE inverse and determinant handle pivots and singular inputs" {
     let blas = open_lapack("LAPACKE_dgetri") orelse return skip("LP64 LAPACKE is unavailable")
     let shape = Layout.new(2, 2, 3, Order.RowMajor)?
@@ -106,7 +135,14 @@ test "native LAPACKE inverse and determinant handle pivots and singular inputs" 
     assert_eq(blas.getri_f32(blas.getrf_f32(a32)?)?.get(0, 0), Option.Some(-1.5 as f32))?
 }
 
-#[pass_env("LD_LIBRARY_PATH")]
+#[
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
+    pass_env("CARROT_TEST_BLAS_CBLAS"),
+    pass_env("CARROT_TEST_BLAS_LAPACKE"),
+]
 test "native LAPACKE least squares and transposed minimum norm have known solutions" {
     let blas = open_lapack("LAPACKE_dgels") orelse return skip("LP64 LAPACKE is unavailable")
     let row = Layout.new(3, 2, 3, Order.RowMajor)?
@@ -132,7 +168,14 @@ test "native LAPACKE least squares and transposed minimum norm have known soluti
     assert_eq(padded.storage().to_list(), List.from([0.0, 81.0, 0.0]))?
 }
 
-#[pass_env("LD_LIBRARY_PATH")]
+#[
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
+    pass_env("CARROT_TEST_BLAS_CBLAS"),
+    pass_env("CARROT_TEST_BLAS_LAPACKE"),
+]
 test "native LAPACKE eigenvalue routines cover symmetric and conjugate pairs" {
     let blas = open_lapack("LAPACKE_dgeev") orelse return skip("LP64 LAPACKE is unavailable")
     let row = Layout.new(2, 2, 3, Order.RowMajor)?
@@ -163,7 +206,14 @@ test "native LAPACKE eigenvalue routines cover symmetric and conjugate pairs" {
     assert((spectrum32.imag[0] + spectrum32.imag[1]).abs() < 0.00001)?
 }
 
-#[pass_env("LD_LIBRARY_PATH")]
+#[
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
+    pass_env("CARROT_TEST_BLAS_CBLAS"),
+    pass_env("CARROT_TEST_BLAS_LAPACKE"),
+]
 test "native LAPACKE thin SVD reconstructs tall and wide matrices" {
     let blas = open_lapack("LAPACKE_dgesdd") orelse return skip("LP64 LAPACKE is unavailable")
     let row = Layout.new(3, 2, 3, Order.RowMajor)?

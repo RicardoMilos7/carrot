@@ -3,7 +3,10 @@
 A native LP64 dense linear algebra package. Open an installed CBLAS library
 with `Blas.open()`. It tries OpenBLAS on Linux and Windows, with a fallback
 to system CBLAS on Linux; on macOS it loads Accelerate. Linux can load a
-separately installed LAPACKE alongside either CBLAS provider. Choose an installed backend with
+separately installed LAPACKE alongside either CBLAS provider. On macOS,
+an explicitly selected OpenBLAS can use the separate Homebrew LAPACK keg
+for LAPACKE if needed. Accelerate itself is CBLAS-only in this package.
+Choose an installed backend with
 `Blas.open_with(Provider.OpenBlas)`, `Provider.Accelerate`, or
 `Provider.System`. An explicit choice never substitutes another CBLAS
 library. You can also use an explicit absolute path to a trusted LP64
@@ -76,8 +79,14 @@ Run `carrot test packages/blas` for bounds and arithmetic tests, including
 real LAPACKE tests that explicitly skip when the provider is unavailable.
 The suite checks both precisions against committed NumPy/SciPy oracles;
 `carrot test packages/blas oracle` selects those fixtures.
-Run `python3 tests/check_blas.py` from the repository root to verify
-that the tests ran against a native provider instead of skipping. See
+Run `python3 tests/check_blas.py --provider openblas --feature-default`
+from the repository root to require native OpenBLAS and LAPACKE in
+both profiles, including strided views and thread controls. On macOS,
+`--provider accelerate --cblas-only --feature-default` independently
+tests the Apple framework. Neither pinned check accepts a fallback
+or skipped case. For a trusted Windows DLL outside System32,
+`--provider openblas --cblas C:/absolute/path/libopenblas.dll` verifies
+that exact file instead of the default lookup. See
 `spec/blas.md` in the repository for tolerances and regeneration. Run
 `carrot run packages/blas/examples/smoke.ct` for a native CBLAS-required run.
 The checked-in raw ABI subset was generated with `carrot bindgen

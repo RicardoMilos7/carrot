@@ -60,6 +60,11 @@ def main():
         if args.emulator_only:
             check_emulator(carrot, work, env, args.require_emulator)
             return
+        if sys.platform == "linux":
+            subprocess.run(
+                [sys.executable, str(ROOT / "tests" / "test_usb_emulator_gate.py")],
+                cwd=work, env=env, check=True, timeout=10,
+            )
         for flags in ([], ["--release"]):
             subprocess.run(
                 [carrot, "test", "--offline", "--lib", "-j1", *flags, "packages/usb"],

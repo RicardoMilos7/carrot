@@ -45,6 +45,34 @@ explicitly set `CARROT_TEST_BLUETOOTH` to a test peripheral's six-octet address
 to scan for and read that device's Battery Level, if available. The private
 bus does not emulate a Bluetooth controller.
 
+## Linux virtual HCI end-to-end gate
+
+Use a disposable Linux runner with no physical Bluetooth adapters, two
+already powered btvirt adapters, and a private bluetoothd connected to a
+runner-owned Unix D-Bus socket. The socket must be immediately inside a
+private directory (mode 0700). The runner needs btvirt, a C compiler,
+libsystemd, Python D-Bus (dbus) and PyGObject (gi).
+
+Pass the names of the virtual central and peripheral in that order. For example:
+
+    CARROT_TEST_BLUETOOTH_VHCI=hci0:hci1 \
+      CARROT_TEST_BLUETOOTH_VHCI_BUS=/path/to/private/bus.sock \
+      python3 tests/check_bluetooth.py --carrot /path/to/carrot --virtual-hci-only --require-virtual-hci
+
+The harness refuses physical HCI devices and system bus sockets. It records
+an LE advertisement using the selected central, connects, discovers the
+fixture's GATT service and characteristic, verifies a binary read and
+write, and then compares a real notification byte-for-byte. The scripted
+peripheral only registers a GATT application and advertisement on the
+other virtual controller. The harness does not create HCI controllers, start
+or reconfigure bluetoothd, power adapters, or touch a host radio.
+
+Without explicit provisioning the check reports a skip.
+The --require-virtual-hci flag makes missing prerequisites fail. Once the fixture
+is present, build, registration, connection or data errors fail rather
+than skip. Add --release for the release profile. The topology/socket
+selection self-test runs without a radio or a daemon.
+
 ## Native Windows and macOS central
 
 - **Windows WinRT** (see `packages/bluetooth/winrt.md`): scan for advertisements, open an explicitly

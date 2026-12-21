@@ -30,3 +30,49 @@ On Windows use a native Visual Studio developer shell and `--cc cl`
 
 An ABI pass checks sizes and offsets, not physical devices, presentation,
 leaks, or native desktop behavior.
+
+## Run conformance with the matching libraries
+
+Add `--library NAME=/absolute/path/to/the/shared/library` for each SDK whose
+runtime you want to test. No display is used by default. Windows links the
+independent C programs with the matching `.lib`: also give
+`--link-lib NAME=PATH` for raylib, GLFW, and Box2D. SDL3's dummy-driver
+fixture does not need a C import library. If a library has additional
+dependencies, have them installed or configured in the native loader's
+search path. In particular, use a matching install-name or SONAME for the
+C reference programs, and keep each build of an SDK in its own directory.
+
+```sh
+python3 tests/check_stage3_bindings.py --carrot /path/to/carrot \
+  --sdk box2d=/path/to/box2d/include --library box2d=/path/to/box2d/lib/libbox2d.so.3 \
+  --sdk sdl3=/path/to/sdl3/include --library sdl3=/path/to/sdl3/lib/libSDL3.so.0 \
+  --sdk glfw=/path/to/glfw/include --library glfw=/path/to/glfw/lib/libglfw.so.3 \
+  --sdk raylib=/path/to/raylib/include --library raylib=/path/to/raylib/lib/libraylib.so
+```
+
+The runner compares raylib's native C PNG with the committed PNG and the
+Carrot output; compares Box2D's fixed-step, joint, and impact results with
+C fixtures built against the same SDK; and checks SDL3 dummy-driver pixels,
+BMP, events, renderer, native errors and PCM, plus GLFW Null sizing, input
+and error handling. It checks the library's reported version where possible.
+raylib 5.5 has no such runtime query, so supply the library from that SDK.
+Add `--raylib-display` to exercise hidden windows and textures on a
+preconfigured display (on Linux, Xvfb with software Mesa is sufficient).
+No example tests physical input, a physical GPU, or an audio device.
+
+## Audit resources and leaks
+
+On Linux, add `--audit-destructors` to run a small interposer backed by the same
+native libraries. It checks exact release counts for raylib images and (when
+requested) textures, SDL3 windows/surfaces/renderer/textures/audio streams, and
+GLFW windows. Box2D's native byte counter verifies allocation balance after
+world destruction. Counts are separate from LeakSanitizer.
+
+Add `--sanitize leak` for LeakSanitizer or `--sanitize address` for
+AddressSanitizer plus leak checking. The runner first proves that the native
+sanitizer detects a deliberately leaked allocation. Sandboxes that block
+LeakSanitizer fail that prerequisite, not silently pass it. For an explicit
+ASan-only smoke test in such an environment, use `--sanitize address-no-leaks`;
+it is not a leak check. ASan instruments Carrot code; a separately instrumented
+upstream build is required to instrument C library memory accesses. The
+sanitizer options currently need Linux and a matching Clang compiler-rt.

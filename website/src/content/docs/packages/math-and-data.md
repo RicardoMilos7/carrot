@@ -315,7 +315,10 @@ and writes into a caller-owned output window. With LAPACKE available,
 the same interface is supported by in-place linear solves and Cholesky
 factorization, QR, least squares, eigenvalues, and thin SVD, such as
 `gesv_view`, `geqrf_view`, and `gesdd_view`. On Linux, a separate system LAPACKE can
-be used alongside OpenBLAS. Append `_f32` for single precision. A reusable LU factor retains its own
+be used alongside OpenBLAS. On macOS, OpenBLAS also uses LAPACKE from a
+standard Homebrew LAPACK installation if its own library does not include
+the interface. The Accelerate provider supplies CBLAS, not LAPACKE.
+Append `_f32` for single precision. A reusable LU factor retains its own
 pivot data: inspect one swap with `pivot(i)` or copy the sequence with
 `pivots()`. Use `inverse_view` when you need the inverse itself in
 caller-owned storage, or `determinant_view` when you no longer need to

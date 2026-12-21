@@ -16,7 +16,9 @@ OpenBLAS. Accelerate supplies CBLAS; use a separate LP64 provider for
 LAPACKE on macOS when needed. `Blas.open_with` selects `Provider.OpenBlas`,
 `Provider.Accelerate`, or `Provider.System` explicitly without a substitute
 CBLAS backend. When explicitly selected, macOS OpenBLAS uses the
-architecture's conventional Homebrew keg path; Windows looks for
+architecture's conventional Homebrew keg path and uses the conventional
+Homebrew LAPACK keg for LAPACKE if the OpenBLAS library does not export
+it. This does not substitute a different CBLAS provider. Windows looks for
 `libopenblas.dll` or `openblas.dll` only in System32. Nonstandard paths
 require explicit trusted loading. When building this package directly,
 the `openblas` or `accelerate` feature selects that backend for
@@ -179,18 +181,40 @@ The [independent NumPy/SciPy fixtures](../packages/blas/src/oracle_tests.ct)
 exercise each of the 12 CBLAS and 12 LAPACKE-backed operations in both
 precisions against committed golden values. The checks use a mixed
 absolute/relative tolerance of `2e-12` for `f64` or `5e-5` for `f32`,
-scaled by `max(1, abs(expected))`. To require native passes in both
-build modes instead of accepting optional-driver skips, run
-`python3 tests/check_blas.py --carrot target/ci/carrot`; use
-`--cblas /absolute/path --lapacke /absolute/path` for explicit trusted
-providers, or `--cblas-only` for a CBLAS-only provider such as
-Accelerate. The general eigenvalue check ignores
+scaled by `max(1, abs(expected))`. The general eigenvalue check ignores
 vendor-dependent ordering; the existing SVD reconstruction test
 independently tests the vectors. The
 [generator](../packages/blas/bindings/make_oracles.py) needs NumPy 2.3.5,
 SciPy 1.17.0, and a Carrot formatter; running the checked-in tests
-requires no Python. A full multi-vendor native CI matrix is still
-separate from these tests.
+requires no Python.
+
+The [native acceptance gate](../tests/check_blas.py) uses the **same
+explicit provider** for the numerical, borrowed-window, error and
+thread-count checks. It fails on any skipped, missing or unexpected
+fixture in either build profile. For Linux with OpenBLAS and LAPACKE
+installed, or macOS with the conventional Homebrew `openblas` and
+`lapack` packages:
+
+```sh
+python3 tests/check_blas.py --carrot target/ci/carrot --provider openblas --feature-default
+```
+
+On macOS, Accelerate CBLAS has its own independent gate, without using
+another vendor to stand in for Accelerate:
+
+```sh
+python3 tests/check_blas.py --carrot target/ci/carrot --provider accelerate --cblas-only --feature-default
+```
+
+`--feature-default` selects the named package feature and verifies that
+`Blas.open()` reaches that native provider. Windows CI downloads a
+SHA-256-pinned x64 OpenBLAS release and passes its DLL as an absolute
+`--cblas` path to the `--provider openblas` gate. A missing provider does
+not fall back to another one. `--lapacke /absolute/path` is available
+with an explicit trusted CBLAS path for separately distributed LAPACKE.
+Accelerate does not expose the LAPACKE C interface through this package;
+its Apple LAPACK entry points are not bound here. macOS LAPACKE remains
+a separate native test using OpenBLAS and the installed LAPACKE library.
 
 [The GEMM harness](../benches/blas/gemm.ct) benchmarks identical
 deterministic row-major `f64` inputs using `math.DynMatrix.times` and

@@ -63,4 +63,8 @@ BlueZ central.
   and builds the native OS smoke examples without using a radio. Linux
   `--require-private-bus` also demands real sd-bus messaging against a
   synthetic BlueZ service on a private Unix socket, not a virtual HCI controller.
-  Physical tests are explicit and use the platform's documented fixture.
+  The separately provisioned Linux `--require-virtual-hci` gate selects two
+  explicit virtual controllers, refuses any physical HCI device, and runs an
+  LE advertisement/GATT read/write/notification against a private BlueZ daemon.
+  It does not configure controllers or the daemon. Physical tests are explicit
+  and use the platform's documented fixture.

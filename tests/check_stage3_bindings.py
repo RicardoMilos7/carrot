@@ -14,6 +14,7 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
+EXE = ".exe" if os.name == "nt" else ""
 PACKAGE_LAYOUT = {
     "raylib": "write_reference.c",
     "sdl3": "layout.c",
@@ -46,10 +47,10 @@ ARCH_GUARD = {
 }
 
 
-def run(argv, *, cwd, env=None, capture=False, timeout=300):
+def run(argv, *, cwd, env=None, capture=False, timeout=300, check=True):
     argv = [os.fspath(arg) for arg in argv]
     print("+", subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv), flush=True)
-    return subprocess.run(argv, cwd=cwd, env=env, text=True, check=True, timeout=timeout, capture_output=capture)
+    return subprocess.run(argv, cwd=cwd, env=env, text=True, check=check, timeout=timeout, capture_output=capture)
 
 
 def executable(spec):
@@ -104,6 +105,122 @@ def verify_sdk(name, include, arch, system, cc, msvc, cflags, work):
     c_syntax(cc, msvc, cflags, ROOT / "packages" / name / "tests" / PACKAGE_LAYOUT[name], include, work)
 
 
+
+def c_link(cc, msvc, cflags, source, include, library, output, work):
+    if msvc:
+        flags = ["/nologo", "/TC", "/std:c17", "/I", include, *cflags, "/UNDEBUG",
+                 source, library, f"/Fe:{output}"]
+    else:
+        flags = ["-std=c17", "-I", include, *cflags, "-UNDEBUG", source, library]
+        if os.name != "nt":
+            flags += ["-lm", f"-Wl,-rpath,{library.parent}"]
+        flags += ["-o", output]
+    run([cc, *flags], cwd=work)
+
+
+def runtime_env(env, library):
+    variable = {"Linux": "LD_LIBRARY_PATH", "Darwin": "DYLD_LIBRARY_PATH", "Windows": "PATH"}[platform.system()]
+    search = str(library.parent)
+    if env.get(variable):
+        search += os.pathsep + env[variable]
+    return env | {variable: search}
+
+
+def sanitizer_settings(mode, env):
+    if mode is None:
+        return [], env
+    # Keep leak detection explicit. A "leak" invocation must never report
+    # success for a sandbox where LeakSanitizer could not start.
+    if mode == "leak":
+        return ["--sanitize=leak"], env | {
+            "LSAN_OPTIONS": "exitcode=23",
+        }
+    if mode == "address-no-leaks":
+        return ["--sanitize=address,undefined"], env | {
+            "ASAN_OPTIONS": "detect_leaks=0:halt_on_error=1",
+        }
+    return ["--sanitize=address,undefined"], env | {
+        "ASAN_OPTIONS": "detect_leaks=1:halt_on_error=1",
+        "LSAN_OPTIONS": "exitcode=23",
+    }
+
+
+def verify_leak_detection(carrot, flags, work, env):
+    sentinel = work / ("leak-sentinel" + EXE)
+    run([carrot, "build", "--offline", "-j1", *flags, ROOT / "tests/sanitize/leak.ct",
+         "-o", sentinel], cwd=work, env=env)
+    result = run([sentinel], cwd=work, env=env, capture=True, check=False)
+    if result.returncode == 0 or "LeakSanitizer: detected memory leaks" not in result.stderr:
+        raise ValueError(f"LeakSanitizer did not detect the expected test leak: {result.stderr.strip()}")
+
+
+
+def destructor_provider(cc, cflags, tag, library, include, work):
+    output = work / (tag.lower() + ".so")
+    # Keep counters alive until process exit, even when the example drops
+    # every native session before opening a fresh one.
+    run([cc, "-std=c17", "-shared", "-fPIC", "-I", include, *cflags,
+         f"-DAUDIT_{tag}", ROOT / "tests/stage3_bindings/destructors.c",
+         "-Wl,-z,nodelete", "-Wl,--no-as-needed", library,
+         f"-Wl,-rpath,{library.parent}", "-ldl", "-o", output], cwd=work)
+    return output
+
+def verify_runtime(name, include, library, link_lib, cc, msvc, args, carrot, work, env, flags):
+    process_env = runtime_env(env, library)
+    if name != "raylib":
+        version_probe = work / ("runtime-version" + EXE)
+        if not version_probe.exists():
+            run([carrot, "build", "--offline", "-j1", *flags,
+                 ROOT / "tests/stage3_bindings/runtime_version.ct", "-o", version_probe],
+                cwd=work, env=process_env)
+        run([version_probe, name, library], cwd=work, env=process_env)
+    else:
+        print("NOTE raylib does not expose a runtime version query; use the library that matches the pinned 5.5 SDK.")
+
+    package = ROOT / "packages" / name
+    profile = ["--release"] if args.release else []
+
+    def fixture(example, *fixture_args, audit=None):
+        provider = library
+        if args.audit_destructors and audit is not None:
+            provider = destructor_provider(cc, args.cflag, audit, library, include, work)
+        binary = work / (name + "-" + example + EXE)
+        run([carrot, "build", "--offline", "-j1", *profile, *flags,
+             package / "examples" / (example + ".ct"), "-o", binary], cwd=work, env=process_env)
+        run([binary, provider, *fixture_args], cwd=work, env=process_env)
+
+    def reference(test, *test_args):
+        binary = work / (name + "-" + test + EXE)
+        c_link(cc, msvc, args.cflag, package / "tests" / (test + ".c"), include, link_lib, binary, work)
+        return run([binary, *test_args], cwd=work, env=process_env, capture=True).stdout
+
+    if name == "raylib":
+        output = work / "raylib-reference.png"
+        reference("write_reference", output)
+        if output.read_bytes() != (package / "tests/fixture.png").read_bytes():
+            raise ValueError("the upstream raylib reference PNG differs from the committed fixture")
+        fixture("headless", output, audit="RAYLIB_HEADLESS")
+        if args.raylib_display:
+            fixture("hidden", audit="RAYLIB_WINDOW")
+            fixture("scene", package / "tests/triangle.obj")
+        else:
+            print("NOT RUN raylib window/texture ownership: supply --raylib-display on an authorized display.")
+    elif name == "sdl3":
+        fixture("dummy", audit="SDL3")
+    elif name == "box2d":
+        for example, oracle in (
+            ("falling_box", "reference"), ("joints", "joints_reference"),
+            ("contact_hits", "contact_hits_reference"),
+        ):
+            output = work / (example + ".txt")
+            output.write_text(reference(oracle), encoding="utf-8")
+            fixture(example, output)
+        fixture("sensors")
+    else:
+        reference("null_reference")
+        fixture("null_platform", audit="GLFW")
+    print(f"PASS {name}: native fixtures ({args.sanitize or 'no sanitizer'})", flush=True)
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sdk", action="append", required=True, metavar="NAME=INCLUDE",
@@ -116,6 +233,16 @@ def main():
     parser.add_argument("--expect-arch", choices=ARCH_GUARD,
                         help="require this native architecture instead of taking it from Python")
     parser.add_argument("--release", action="store_true", help="run the Carrot tests in release mode")
+    parser.add_argument("--library", action="append", default=[], metavar="NAME=SHARED",
+                        help="also run conformance with this exact trusted native library; repeat as needed")
+    parser.add_argument("--link-lib", action="append", default=[], metavar="NAME=IMPORT_LIB",
+                        help="native import library for C fixtures; required with a Windows DLL for raylib, GLFW or Box2D")
+    parser.add_argument("--raylib-display", action="store_true",
+                        help="also run hidden raylib window/texture checks on your preconfigured display")
+    parser.add_argument("--audit-destructors", action="store_true",
+                        help="count actual native releases on Linux; Box2D checks its own allocation counter")
+    parser.add_argument("--sanitize", choices=("leak", "address", "address-no-leaks"),
+                        help="run Linux conformance with explicit LeakSanitizer or AddressSanitizer")
     args = parser.parse_args()
     system = platform.system()
     host_arch = platform.machine().lower()
@@ -124,6 +251,18 @@ def main():
         parser.error(f"unsupported native OS or architecture: {system} {arch}")
     try:
         includes = named_paths(args.sdk, directory=True)
+        libraries = named_paths(args.library, directory=False)
+        import_libs = named_paths(args.link_lib, directory=False)
+        if libraries.keys() - includes.keys() or import_libs.keys() - libraries.keys():
+            raise ValueError("each --library needs the matching --sdk; each --link-lib needs --library")
+        if args.raylib_display and "raylib" not in libraries:
+            raise ValueError("--raylib-display needs --library raylib=SHARED")
+        if args.audit_destructors and (system != "Linux" or not libraries):
+            raise ValueError("--audit-destructors requires Linux and at least one --library NAME=SHARED")
+        if args.sanitize and (system != "Linux" or not libraries):
+            raise ValueError("--sanitize requires Linux and at least one --library NAME=SHARED")
+        if os.name == "nt" and (libraries.keys() - {"sdl3"} - import_libs.keys()):
+            raise ValueError("provide --link-lib NAME=IMPORT_LIB for each raylib, Box2D or GLFW DLL")
         carrot = executable(args.carrot)
         # Keep the C compiler executable's name to preserve clang-cl mode.
         cc = shutil.which(args.cc)
@@ -147,16 +286,25 @@ def main():
         actual = run([carrot, "run", "--offline", probe], cwd=work, env=env, capture=True).stdout.strip()
         if actual != expected:
             raise ValueError(f"Carrot target {actual!r} is not the requested native target {expected!r}")
+        flags, env = sanitizer_settings(args.sanitize, env)
+        if args.sanitize in ("leak", "address"):
+            verify_leak_detection(carrot, flags, work, env)
         for name, include in includes.items():
             verify_sdk(name, include, arch, system, cc, msvc, args.cflag, work)
             run([carrot, "test", "--offline", ROOT / "packages" / name, "--lib", "-j1",
                  *(["--release"] if args.release else [])], cwd=work, env=env)
             print(f"PASS {name}: pinned native C headers and Carrot ABI checks on {expected}", flush=True)
+            if name in libraries:
+                library = libraries[name]
+                verify_runtime(name, include, library, import_libs.get(name, library),
+                               cc, msvc, args, carrot, work, env, flags)
 
 
 if __name__ == "__main__":
     try:
         main()
     except (OSError, ValueError, subprocess.SubprocessError) as error:
+        if isinstance(error, subprocess.CalledProcessError) and error.stderr:
+            print(error.stderr.rstrip(), file=sys.stderr)
         print(f"binding verification failed: {error}", file=sys.stderr)
         sys.exit(1)

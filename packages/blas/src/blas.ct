@@ -158,7 +158,20 @@ priv fn openblas_library(): Result<Library, LibraryError> {
 }
 
 priv fn system_lapacke(): Option<Library> {
-    Library.open_system("liblapacke.so.3").ok()
+    if os == Os.MacOs {
+        // The conventional Homebrew LAPACK keg is independent of the
+        // installed OpenBLAS provider. Do not search the working directory.
+        let path = if arch == Arch.Aarch64 {
+            "/opt/homebrew/opt/lapack/lib/liblapacke.dylib"
+        } else {
+            "/usr/local/opt/lapack/lib/liblapacke.dylib"
+        }
+        Library.open(path).ok()
+    } else if os == Os.Linux {
+        Library.open_system("liblapacke.so.3").ok()
+    } else {
+        Option.None
+    }
 }
 
 priv fn checked_iamax_index(index: usize, n: i32): Result<Option<usize>, BlasError> {
@@ -226,7 +239,9 @@ Blas {
     /// Opens a selected installed provider. Auto uses Accelerate on macOS
     /// and prefers OpenBLAS on Linux and Windows. On Linux, Auto can fall back
     /// to system CBLAS if OpenBLAS is absent, and both can use system LAPACKE.
-    /// Explicit choices never substitute another CBLAS backend.
+    /// Explicit OpenBLAS on macOS can use LAPACKE from the standard Homebrew
+    /// LAPACK keg when OpenBLAS does not bundle it. Explicit choices never
+    /// substitute another CBLAS backend.
     ///
     /// ```carrot
     /// use blas.{Blas, Provider}
@@ -255,7 +270,7 @@ Blas {
                 Result.Ok(library) => {
                     validate_lp64(&library)?
                     // Distributions may split LAPACKE out of their OpenBLAS package.
-                    let lapack = if os == Os.Linux && unsafe { optional_symbol(&library, "LAPACKE_dgetrf").is_null() } {
+                    let lapack = if unsafe { optional_symbol(&library, "LAPACKE_dgetrf").is_null() } {
                         system_lapacke()
                     } else {
                         Option.None
@@ -1043,7 +1058,13 @@ Blas {
         if la.rows() != n || la.cols() != n || la.order() != lb.order() {
             return Result.Err(
                 BlasError.Shape(
-                    format("trsm needs square A {n}x{n}, got {}x{}; orders must match", la.rows(), la.cols()),
+                    format(
+                        "trsm A {}x{}, B {}x{}; A must be {n}x{n} and orders must match",
+                        la.rows(),
+                        la.cols(),
+                        lb.rows(),
+                        lb.cols(),
+                    ),
                 ),
             )
         }
@@ -1916,7 +1937,13 @@ Blas {
         if la.rows() != n || la.cols() != n || la.order() != lb.order() {
             return Result.Err(
                 BlasError.Shape(
-                    format("trsm needs square A {n}x{n}, got {}x{}; orders must match", la.rows(), la.cols()),
+                    format(
+                        "trsm A {}x{}, B {}x{}; A must be {n}x{n} and orders must match",
+                        la.rows(),
+                        la.cols(),
+                        lb.rows(),
+                        lb.cols(),
+                    ),
                 ),
             )
         }

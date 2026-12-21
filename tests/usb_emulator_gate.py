@@ -41,12 +41,19 @@ def find_gadget(sysfs=Path("/sys")):
         try:
             vendor = (endpoint / "idVendor").read_text().strip().lower()
             product = (endpoint / "idProduct").read_text().strip().lower()
+        except FileNotFoundError:
+            continue
+        except OSError as why:
+            raise ValueError(f"cannot identify virtual USB device {entry.name}: {why}") from why
+        if (vendor, product) != ("0525", "a4a0"):
+            continue
+        try:
             name = (endpoint / "product").read_text().strip()
             bus = int((endpoint / "busnum").read_text().strip())
             address = int((endpoint / "devnum").read_text().strip())
-        except (OSError, ValueError):
-            continue
-        if (vendor, product, name) != ("0525", "a4a0", "Gadget Zero"):
+        except (OSError, ValueError) as why:
+            raise ValueError(f"incomplete Gadget Zero metadata for {entry.name}: {why}") from why
+        if name != "Gadget Zero":
             continue
         if not (1 <= bus <= 255 and 1 <= address <= 127 and parts[1] == f"usb{bus}"):
             raise ValueError(f"inconsistent Gadget Zero bus/address for {entry.name}")

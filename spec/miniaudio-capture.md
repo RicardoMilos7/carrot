@@ -90,9 +90,27 @@ Passing silent samples advances effects and produces their tail. The native
 graph clears its borrowed input reference before returning. A native error
 or nonfinite result requires discarding the output and recreating the graph.
 Dropping the graph unlinks and destroys all nodes before closing the retained
-library. The graph does not open a device, accept arbitrary node routing, or
-run user callbacks. Old ABI-1 bridges continue to work for original methods
-and report missing symbols for effects.
+library. The graph does not open a device or run user callbacks. Old ABI-1
+bridges continue to work for original methods and report missing symbols
+for effects.
+
+`Audio.effect_graph` adds explicit acyclic routing to the same processor.
+It accepts up to eight nodes and seventeen routes. Index nodes from zero
+and declare them in topological order: an edge may only go from the input
+or a lower node index to a higher index or the output. Every output bus
+must be connected exactly once, and each node must receive input. A native
+splitter duplicates all channels to buses 0 and 1; other sources have only
+bus 0. Multiple routes into a target are summed without clipping. A route
+has finite linear gain in [0, 1]. Malformed topology is rejected before
+allocation. State survives block boundaries just as for linear chains.
+When a splitter is present the bridge pulls at most one native cache
+chunk at a time, so all arms consume the same frames before the next
+chunk starts. Arbitrary caller block sizes do not change the result.
+
+There is no realtime Carrot closure entry point. The `Fn` capture and
+parameter checks (CL5–CL8) do not impose transitive no-allocation,
+no-blocking or no-panic rules, even for a fixed-array input. Device
+callbacks remain native copies or silence and never invoke Carrot.
 
 ## Optional in-memory FLAC encoding
 

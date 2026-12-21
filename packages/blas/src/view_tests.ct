@@ -4,6 +4,7 @@ priv use std.alloc.Arena
 priv use std.testing.{pass_env, should_not_compile}
 
 priv use blas.{Blas, BlasError, Diagonal, Layout, Matrix, MatrixView, MatrixViewMut, Order, Side, Transpose, Triangle}
+priv use provider_tests.optional_fixture_provider
 
 test "matrix windows respect bounds, padding, offsets, and adjacent columns" {
     let source = [99, 1, 2, 91, 3, 4, 92]
@@ -99,9 +100,16 @@ test "matrix views cannot escape into a collection" {
     stored.push(view)
 }
 
-#[pass_env("LD_LIBRARY_PATH")]
+#[
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
+    pass_env("CARROT_TEST_BLAS_CBLAS"),
+    pass_env("CARROT_TEST_BLAS_LAPACKE"),
+]
 test "native GEMM writes only borrowed row-major or column-major cells" {
-    let blas = Blas.open() orelse return skip("LP64 CBLAS is unavailable")
+    let blas = optional_fixture_provider() orelse return skip("LP64 CBLAS is unavailable")
     let row = Layout.new(2, 2, 3, Order.RowMajor)?
     let a_data: [f64; 7] = [99.0, 2.0, 1.0, 91.0, 0.0, 3.0, 92.0]
     let b_data: [f64; 7] = [89.0, 1.0, 2.0, 81.0, 3.0, 4.0, 82.0]
@@ -125,9 +133,16 @@ test "native GEMM writes only borrowed row-major or column-major cells" {
     assert_eq(buffer, List.from([88.0 as f32, 5.0, 9.0, 87.0, 86.0, 8.0, 12.0, 85.0]))?
 }
 
-#[pass_env("LD_LIBRARY_PATH")]
+#[
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
+    pass_env("CARROT_TEST_BLAS_CBLAS"),
+    pass_env("CARROT_TEST_BLAS_LAPACKE"),
+]
 test "GEMM rejects mixed orders and incompatible shapes before touching a window" {
-    let blas = Blas.open() orelse return skip("LP64 CBLAS is unavailable")
+    let blas = optional_fixture_provider() orelse return skip("LP64 CBLAS is unavailable")
     let mut buffer = List.from([99.0, 7.0, 8.0, 98.0])
     let mut out = MatrixViewMut<f64>.from_list(Layout.compact(2, 1)?, &mut buffer, 1)?
     let left = [1.0, 2.0, 3.0, 4.0]
@@ -156,9 +171,16 @@ test "GEMM rejects mixed orders and incompatible shapes before touching a window
     assert_eq(buffer, List.from([99.0, 14.0, 16.0, 98.0]))?
 }
 
-#[pass_env("LD_LIBRARY_PATH")]
+#[
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
+    pass_env("CARROT_TEST_BLAS_CBLAS"),
+    pass_env("CARROT_TEST_BLAS_LAPACKE"),
+]
 test "native borrowed Cholesky solves preserve factors and offset buffers" {
-    let blas = Blas.open() orelse return skip("LP64 CBLAS is unavailable")
+    let blas = optional_fixture_provider() orelse return skip("LP64 CBLAS is unavailable")
     if unsafe { blas.lapack_symbol("LAPACKE_dpotrf").is_err() } {
         return skip("LP64 LAPACKE is unavailable")
     }
@@ -217,9 +239,16 @@ test "native borrowed Cholesky solves preserve factors and offset buffers" {
     assert_eq(nonpositive[6], 92.0 as f32)?
 }
 
-#[pass_env("LD_LIBRARY_PATH")]
+#[
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
+    pass_env("CARROT_TEST_BLAS_CBLAS"),
+    pass_env("CARROT_TEST_BLAS_LAPACKE"),
+]
 test "native level 2 and 3 operations preserve neighboring elements of borrowed windows" {
-    let blas = Blas.open() orelse return skip("LP64 CBLAS is unavailable")
+    let blas = optional_fixture_provider() orelse return skip("LP64 CBLAS is unavailable")
     let shape = Layout.new(2, 2, 3, Order.RowMajor)?
     let source: [f64; 7] = [99.0, 2.0, 1.0, 91.0, 0.0, 3.0, 92.0]
     let a = MatrixView<f64>.from_slice(shape, source[0..source.len()], 1)?
@@ -245,9 +274,16 @@ test "native level 2 and 3 operations preserve neighboring elements of borrowed 
     assert_eq(rhs, List.from([99.0, 1.0, 85.0, 3.0, 92.0]))?
 }
 
-#[pass_env("LD_LIBRARY_PATH")]
+#[
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
+    pass_env("CARROT_TEST_BLAS_CBLAS"),
+    pass_env("CARROT_TEST_BLAS_LAPACKE"),
+]
 test "native LAPACKE dense and least-squares solves honor borrowed offsets" {
-    let blas = Blas.open() orelse return skip("LP64 CBLAS is unavailable")
+    let blas = optional_fixture_provider() orelse return skip("LP64 CBLAS is unavailable")
     if unsafe { blas.lapack_symbol("LAPACKE_dgetrf").is_err() } {
         return skip("LP64 LAPACKE is unavailable")
     }
@@ -280,9 +316,16 @@ test "native LAPACKE dense and least-squares solves honor borrowed offsets" {
     assert_eq(b_cells[2], 81.0 as f32)?
 }
 
-#[pass_env("LD_LIBRARY_PATH")]
+#[
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
+    pass_env("CARROT_TEST_BLAS_CBLAS"),
+    pass_env("CARROT_TEST_BLAS_LAPACKE"),
+]
 test "native LAPACKE factorizations leave borrowed padding and exterior intact" {
-    let blas = Blas.open() orelse return skip("LP64 CBLAS is unavailable")
+    let blas = optional_fixture_provider() orelse return skip("LP64 CBLAS is unavailable")
     if unsafe { blas.lapack_symbol("LAPACKE_dgetrf").is_err() } {
         return skip("LP64 LAPACKE is unavailable")
     }
@@ -362,9 +405,16 @@ test "a view of a fixed array prohibits owner writes" {
     assert_eq(read.get(0, 1), Option.Some(4))
 }
 
-#[pass_env("LD_LIBRARY_PATH")]
+#[
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
+    pass_env("CARROT_TEST_BLAS_CBLAS"),
+    pass_env("CARROT_TEST_BLAS_LAPACKE"),
+]
 test "native GEMM writes into a fixed stack array window without moving it" {
-    let blas = Blas.open() orelse return skip("LP64 CBLAS is unavailable")
+    let blas = optional_fixture_provider() orelse return skip("LP64 CBLAS is unavailable")
     let a_data: [f64; 4] = [2.0, 1.0, 0.0, 3.0]
     let identity: [f64; 4] = [1.0, 0.0, 0.0, 1.0]
     let shape = Layout.compact(2, 2)?
@@ -402,9 +452,16 @@ priv fn determinant_window_fixture(blas: &Blas, layout: Layout, wide: &mut [f64;
     Result.Ok(())
 }
 
-#[pass_env("LD_LIBRARY_PATH"), pass_env("OPENBLAS_NUM_THREADS")]
+#[
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
+    pass_env("CARROT_TEST_BLAS_CBLAS"),
+    pass_env("CARROT_TEST_BLAS_LAPACKE"),
+]
 test "borrowed LAPACKE inverse and determinant match both precisions and orders" {
-    let blas = Blas.open() orelse return skip("LP64 CBLAS is unavailable")
+    let blas = optional_fixture_provider() orelse return skip("LP64 CBLAS is unavailable")
     if unsafe { blas.lapack_symbol("LAPACKE_dgetrf").is_err() } {
         return skip("LP64 LAPACKE is unavailable")
     }
@@ -439,9 +496,16 @@ test "borrowed LAPACKE inverse and determinant match both precisions and orders"
     }
 }
 
-#[pass_env("LD_LIBRARY_PATH"), pass_env("OPENBLAS_NUM_THREADS")]
+#[
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
+    pass_env("CARROT_TEST_BLAS_CBLAS"),
+    pass_env("CARROT_TEST_BLAS_LAPACKE"),
+]
 test "borrowed LAPACKE inverse and determinant distinguish empty invalid and singular inputs" {
-    let blas = Blas.open() orelse return skip("LP64 CBLAS is unavailable")
+    let blas = optional_fixture_provider() orelse return skip("LP64 CBLAS is unavailable")
     let mut sentinel: [f64; 3] = [9.0, 1.0, 2.0]
     let mut invalid = MatrixViewMut<f64>.from_array(Layout.compact(1, 2)?, &mut sentinel, 1)?
     assert(

@@ -83,6 +83,12 @@ The positive native QA gate is `bash packages/lua/tests/verify_native.sh`.
 With Lua 5.4 development headers and `pkg-config`, it builds the bridge and
 checks exact output in both debug and release. On Linux it also checks
 one close and zero outstanding allocations per state with a custom
-allocator in the real Lua VM. This is separate from LeakSanitizer.
+allocator in the real Lua VM. Run the same resource fixture with Clang
+AddressSanitizer and LeakSanitizer on a supported Linux host:
+
+    CARROT=/path/to/carrot bash packages/lua/tests/verify_native.sh --sanitize address-leak
+
+The gate fails if LeakSanitizer cannot run; `--sanitize address` is an
+explicitly address-only check for restricted local environments.
 A missing runtime is a failure, not a skip. For a manually staged SDK, supply `LUA_LIBRARY`, `LUA_CFLAGS`, and
 `LUA_LDFLAGS`; `CARROT` can point to an existing compiler.

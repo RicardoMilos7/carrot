@@ -50,6 +50,12 @@ class UsbEmulatorSelectionTest(unittest.TestCase):
         with self.assertRaises(EmulatorMissing):
             find_gadget(self.root)
 
+    def test_identified_gadget_with_missing_metadata_fails(self):
+        expected = self.gadget(0, 7, 4)
+        (self.entries / expected.device / "busnum").unlink()
+        with self.assertRaisesRegex(ValueError, "incomplete Gadget Zero metadata"):
+            find_gadget(self.root)
+
     def test_ambiguity_fails_instead_of_choosing_an_arbitrary_gadget(self):
         self.gadget(0, 7, 4)
         self.gadget(1, 8, 4)
