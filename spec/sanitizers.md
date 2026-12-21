@@ -74,7 +74,7 @@ suite with `--sanitize=address`.
 | Behavior | Test |
 | --- | --- |
 | `address`: an `unsafe` out-of-bounds write, a C use after free; `leak` and `address`: a C leak | `tests/sanitize/heap_overflow.ct`, `use_after_free.ct`, `leak.ct`, `carrot_test_driver check_sanitizers` |
-| `thread`: a data race between two threads | `tests/sanitize/data_race.ct`, `carrot_test_driver check_sanitizers` |
+| `thread`: a data race between two threads, bracketed by separate startup and completion rendezvous | `tests/sanitize/data_race.ct`, `carrot_test_driver check_sanitizers` |
 | `undefined`: a null and a misaligned `CPtr` dereference, release-mode overflow | `tests/sanitize/null_deref.ct`, `misaligned.ct`, `overflow.ct`, `carrot_test_driver check_sanitizers` |
 | Statement temporaries a comparison, a borrowing method, a `for`, a closure call, or `hash` reads are freed (DR5): no leak under `address` or `leak` | `tests/sanitize/temporaries.ct`, `carrot_test_driver check_sanitizers` |
 | `carrot build` and `carrot test` with `--sanitize` | `tests/sanitize/tests.ct`, `carrot_test_driver check_sanitizers` |

@@ -1,6 +1,6 @@
 //! A local shortcut settings page. Commands have stable IDs and scopes, and a
-//! shortcut may take two strokes, such as Control+K then S. Choose Change,
-//! press the new shortcut in the recorder, and choose Save; a conflict is
+//! shortcut may take two strokes, such as Ctrl+K (Cmd+K on macOS) then S.
+//! Choose Change, press the new shortcut, and choose Save. A conflict is
 //! explained and nothing changes. The menu labels follow every change, and the
 //! settings are saved as text. Nothing here registers OS-wide shortcuts.
 use radish.{
@@ -197,65 +197,68 @@ Settings : App<Msg> {
     }
 }
 
-fn mods(ctrl: bool): Modifiers {
-    let mut out = Modifiers.none()
-    out.ctrl = ctrl
-    out
-}
-
 // A key and, when it types, its character, as a platform sends them.
-fn strike(ui: &mut Driver<Settings, Msg>, key: char, ctrl: bool) {
-    let _ = ui.program.dispatch(Input.KeyDown(Key.Letter(key), mods(ctrl)))
-    if !ctrl {
-        let _ = ui.program.dispatch(Input.Text(key.to_string()))
+fn strike(ui: &mut Driver<Settings, Msg>, stroke: KeyStroke) {
+    let _ = ui.program.dispatch(Input.KeyDown(stroke.key, stroke.modifiers))
+    if !stroke.modifiers.ctrl && !stroke.modifiers.meta && !stroke.modifiers.alt {
+        if let Key.Letter(key) = stroke.key {
+            let _ = ui.program.dispatch(Input.Text(key.to_string()))
+        }
     }
-    let _ = ui.input(Input.KeyUp(Key.Letter(key), mods(ctrl)))
+    let _ = ui.input(Input.KeyUp(stroke.key, stroke.modifiers))
 }
 
-fn record(ui: &mut Driver<Settings, Msg>, id: u32, strokes: [(char, bool); 2]) {
+fn record(ui: &mut Driver<Settings, Msg>, id: u32, strokes: [KeyStroke; 2]) {
     let row = ui.find_key("command-{id}".as_str()).unwrap()
     let change = ui.find_key_in(row, "change").unwrap()
     assert(ui.click_id(change))
     assert(ui.focus("recorder"))
-    for (key, ctrl) in strokes {
-        let _ = ui.press(Key.Letter(key), mods(ctrl))
+    for stroke in strokes {
+        let _ = ui.press(stroke.key, stroke.modifiers)
     }
     assert(ui.click("save"))
 }
 
+const PRIMARY_LABEL: str = if target.os == target.Os.MacOs { "Cmd" } else { "Ctrl" }
+
 test "a two-stroke shortcut is remapped, kept in the menu and saved" {
     let mut ui = Driver<Settings, Msg>.new(Settings.new(""), 560.0, 420.0)
-    assert_eq(ui.program.model.menu_labels()[0].as_str(), "Save all (Ctrl+K S)")?
-    record(&mut ui, SAVE_ALL, [('j', true), ('s', false)])
-    assert_eq(ui.program.model.menu_labels()[0].as_str(), "Save all (Ctrl+J S)")?
+    assert_eq(ui.program.model.menu_labels()[0].as_str(), "Save all ({PRIMARY_LABEL}+K S)")?
+    record(&mut ui, SAVE_ALL, [primary('j'), plain('s')])
+    assert_eq(ui.program.model.menu_labels()[0].as_str(), "Save all ({PRIMARY_LABEL}+J S)")?
     assert(ui.program.model.problem.is_empty())?
     assert(ui.focus("note"))?
-    strike(&mut ui, 'j', true)
-    strike(&mut ui, 's', false)
+    strike(&mut ui, primary('j'))
+    strike(&mut ui, plain('s'))
     assert_eq(ui.program.model.ran, List<String>.from(["Save all".to_string()]))?
     assert(ui.program.model.note.is_empty())?
     // A restart reads the saved settings.
     let again = Settings.new(ui.program.model.saved.as_str())
-    assert_eq(again.menu_labels()[0].as_str(), "Save all (Ctrl+J S)")?
+    assert_eq(again.menu_labels()[0].as_str(), "Save all ({PRIMARY_LABEL}+J S)")?
 }
 
 test "a conflicting shortcut is explained and changes nothing" {
     let mut ui = Driver<Settings, Msg>.new(Settings.new(""), 560.0, 420.0)
     let before = ui.program.model.saved.clone()
-    record(&mut ui, FIND, [('k', true), ('k', true)])
-    record(&mut ui, FIND, [('j', true), ('k', true)])
-    // Control+K alone would hide Save all's first stroke.
-    let row = ui.find_key("command-2").unwrap()
+    record(&mut ui, FIND, [primary('k'), primary('k')])
+    assert(ui.program.model.problem.is_empty())?
+    record(&mut ui, FIND, [primary('j'), primary('k')])
+    assert(ui.program.model.problem.is_empty())?
+    let saved = ui.program.model.saved.clone()
+    assert(before != saved)?
+    // The primary modifier plus K alone would hide Save all's first stroke.
+    let row = ui.find_key("command-{FIND}".as_str()).unwrap()
     let change = ui.find_key_in(row, "change").unwrap()
     assert(ui.click_id(change))?
     assert(ui.focus("recorder"))?
-    let _ = ui.press(Key.Letter('k'), mods(true))
+    let conflict = primary('k')
+    let _ = ui.press(conflict.key, conflict.modifiers)
     assert(ui.click("save"))?
     assert(ui.program.model.problem.as_str().starts_with("Not saved:"))?
     assert(ui.find_key("recorder").is_some())?
     assert(ui.click("cancel"))?
-    assert_eq(ui.program.model.menu_labels()[1].as_str(), "Find (Ctrl+J Ctrl+K)")?
-    assert(before != ui.program.model.saved)?
+    assert_eq(ui.program.model.menu_labels()[1].as_str(), "Find ({PRIMARY_LABEL}+J {PRIMARY_LABEL}+K)")?
+    assert_eq(ui.program.model.saved, saved)?
 }
 
 fn main(): Result<()> {
