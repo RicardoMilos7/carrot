@@ -614,7 +614,11 @@ priv fn sendfile_wait(fd: i64, started: Instant, timeout: Option<Duration>): Res
 }
 
 /// Prefer native sendfile on Linux/macOS or overlapped TransmitFile on
-/// Windows, using the deadline for socket readiness or completion waits. The portable fallback uses normal stream timeouts.
+/// Windows, using the deadline for socket readiness or completion waits. On
+/// Windows, ranges of at most 4 KiB after EOF clipping use buffered socket
+/// writes instead. Other portable fallbacks use the stream's normal timeouts.
+/// Close the Windows stream after a TransmitFile timeout; bytes might already
+/// have been sent, so restarting on the same connection is unsafe.
 /// Native disk work can still block the current OS thread; choose the
 /// portable `send_file` when task-safe disk reads are required.
 ///
@@ -777,7 +781,15 @@ test "portable file send honors explicit offsets on an in-process loopback" {
 test "kernel sendfile transfers an offset range without changing the source cursor" {
     let dir = tempfile.TempDir.new()?
     let path = dir.join("source")
-    write_file(path.as_str(), "0123456789")?
+    // Exceed the Windows tiny-range cutoff to require the native path.
+    let mut expected = List<u8>.with_capacity(4109)
+    for i in 0..4109 {
+        expected.push((i % 251) as u8)
+    }
+    let mut writer = File.create(path.as_str())?
+    writer.write_all("ignore".as_bytes())?
+    writer.write_all(expected[0..expected.len()])?
+    writer.close()?
     let mut source = File.open(path.as_str())?
     let _ = source.seek(SeekFrom.Start(2))?
     let listener = net.TcpListener.bind("127.0.0.1:0")?
@@ -787,21 +799,20 @@ test "kernel sendfile transfers an offset range without changing the source curs
     let reader = thread.spawn(|| {
         incoming.set_read_timeout(Option.Some(Duration.from_secs(5)))
         let mut data = List<u8>.new()
-        let received = incoming.read_exact(&mut data, 4)
+        let received = incoming.read_exact(&mut data, 4109)
         // Keep the peer open until completion has been collected on the sending side.
         (incoming, received.map(|_| data))
     })
-    let actual = send_file_kernel(&mut outgoing, &mut source, 6, 8, Option.Some(Duration.from_secs(5)))
+    let actual = send_file_kernel(&mut outgoing, &mut source, 6, 4116, Option.Some(Duration.from_secs(5)))
     let (_incoming, received) = reader.join()
     let actual = actual?
-    assert_eq(actual.bytes, 4)?
+    assert_eq(actual.bytes, 4109)?
     assert_eq(actual.zero_copy, os == Os.Linux || os == Os.MacOs || os == Os.Windows)?
-    let data = received?
-    assert_eq(data.to_text()?.as_str(), "6789")?
+    assert_eq(received?, expected)?
     assert_eq(source.seek(SeekFrom.Current(0))?, 2)?
 }
 
-test "Windows TransmitFile completes a small send before the peer reads" {
+test "Windows kernel-send API completes a buffered small range before the peer reads" {
     if os == Os.Windows {
         let dir = tempfile.TempDir.new()?
         let path = dir.join("source")
@@ -813,14 +824,39 @@ test "Windows TransmitFile completes a small send before the peer reads" {
         let (mut incoming, _) = listener.accept()?
         let timeout = Option.Some(Duration.from_secs(1))
 
-        // A four-byte write fits in the socket even if the peer has not called read.
+        // The clipped four-byte range fits in the socket even if the peer has
+        // not called read. The send must neither consume nor replay file bytes.
         let actual = send_file_kernel(&mut outgoing, &mut source, 6, 8, timeout)?
-        assert_eq(actual, Transfer { bytes: 4, zero_copy: true })?
+        assert_eq(actual, Transfer { bytes: 4, zero_copy: false })?
+        outgoing.write_all("done".as_bytes())?
+        outgoing.shutdown_write()?
         incoming.set_read_timeout(timeout)
         let mut data = List<u8>.new()
-        incoming.read_exact(&mut data, 4)?
-        assert_eq(data.to_text()?.as_str(), "6789")?
+        incoming.read_exact(&mut data, 8)?
+        assert_eq(data.to_text()?.as_str(), "6789done")?
+        assert_eq(incoming.read(&mut data, 1)?, 0)?
         assert_eq(source.seek(SeekFrom.Current(0))?, 0)?
+    }
+}
+
+test "Windows buffered small send with no time left neither writes nor changes the file position" {
+    if os == Os.Windows {
+        let dir = tempfile.TempDir.new()?
+        let path = dir.join("source")
+        write_file(path.as_str(), "0123456789")?
+        let mut source = File.open(path.as_str())?
+        let _ = source.seek(SeekFrom.Start(2))?
+        let listener = net.TcpListener.bind("127.0.0.1:0")?
+        let mut outgoing = TcpStream.connect(listener.local_addr()?.to_text().as_str())?
+        let (mut incoming, _) = listener.accept()?
+        let expired = Option.Some(Duration.from_millis(0))
+        let result = send_file_kernel(&mut outgoing, &mut source, 6, 8, expired)
+        assert_eq(result.err().unwrap().kind(), IoErrorKind.TimedOut)?
+        assert_eq(source.seek(SeekFrom.Current(0))?, 2)?
+        outgoing.shutdown_write()?
+        incoming.set_read_timeout(Option.Some(Duration.from_secs(1)))
+        let mut data = List<u8>.new()
+        assert_eq(incoming.read(&mut data, 1)?, 0)?
     }
 }
 

@@ -20,6 +20,12 @@ and socket paths from portable buffered transport.
   sendfile, or Windows overlapped TransmitFile. It honors the provided
   deadline for socket readiness or completion. Windows requests cancellation
   on deadline expiration and drains completion before releasing native state.
+  Windows ranges of at most 4 KiB after clamping to EOF use a single bounded
+  buffer before any native submission and report `zero_copy: false`. These
+  writes respect the remaining caller deadline and the stream's per-write
+  timeout without modifying that setting. Larger native requests can pend;
+  an operation that has already been submitted is never replayed through
+  the buffered path.
   Progress reported with Darwin interruption or backpressure advances the
   range before retrying. Native source-disk I/O can still block a worker.
   Linux SIGPIPE protection preserves preexisting pending signals and

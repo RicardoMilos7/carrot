@@ -16,8 +16,12 @@ struct WinGuid : C {
 
 type Transmit = c fn(i64, i64, u32, u32, CPtr<OVERLAPPED>, CPtr<CVoid>, u32): i32
 
-// Complete once Winsock accepts the bytes, like a normal socket write.
+// Request completion once Winsock accepts the bytes. This is not a guarantee
+// of immediate completion (for example, if the file is not cached).
 priv const TF_WRITE_BEHIND: u32 = 4
+// One small buffer avoids extension lookup, event setup, and an overlapped
+// file operation for tiny ranges. Ordinary writes can use socket buffering.
+priv const SMALL_SEND_LIMIT: u64 = 4096
 
 c {
     fn CloseHandle(handle: i64): i32
@@ -87,16 +91,57 @@ fn failure(kind: IoErrorKind, code: Option<i32>): IoError {
     IoError.Write { path: "TransmitFile socket".to_string(), kind, os_code: code }
 }
 
+priv fn time_left(start: Instant, limit: Duration): Result<Duration, IoError> {
+    let elapsed = start.elapsed()
+    if elapsed >= limit {
+        return Result.Err(failure(IoErrorKind.TimedOut, Option.None))
+    }
+    Result.Ok(limit.saturating_sub(elapsed))
+}
+
 fn remaining_timeout(start: Instant, timeout: Option<Duration>): Result<u32, IoError> {
     if let Option.Some(limit) = timeout {
-        let elapsed = start.elapsed()
-        if elapsed >= limit {
-            return Result.Err(failure(IoErrorKind.TimedOut, Option.None))
-        }
-        let left = limit.saturating_sub(elapsed)
+        let left = time_left(start, limit)?
         return Result.Ok(left.as_millis().max(1).min(u32.MAX as u64 - 1) as u32)
     }
     Result.Ok(u32.MAX)
+}
+
+priv fn send_small(
+    socket: &mut TcpStream,
+    file: &mut File,
+    offset: u64,
+    length: u64,
+    timeout: Option<Duration>,
+): Result<Option<Transfer>, IoError> {
+    let started = Instant.now()
+    let _ = file.seek(SeekFrom.Start(offset))?
+    let mut buffer = List<u8>.with_capacity(length as usize)
+    let mut total: u64 = 0
+    while total < length {
+        if let Option.Some(limit) = timeout {
+            let _ = time_left(started, limit)?
+        }
+        buffer.clear()
+        let count = file.read(&mut buffer, (length - total) as usize)?
+        if count == 0 {
+            break
+        }
+        let mut sent: usize = 0
+        while sent < count {
+            let amount = if let Option.Some(limit) = timeout {
+                socket.write_with_timeout(buffer[sent..count], time_left(started, limit)?)?
+            } else {
+                socket.write(buffer[sent..count])?
+            }
+            if amount == 0 {
+                return Result.Err(IoError.WriteZero)
+            }
+            sent += amount
+        }
+        total += count as u64
+    }
+    Result.Ok(Option.Some(Transfer { bytes: total, zero_copy: false }))
 }
 
 fn send_windows(
@@ -107,7 +152,6 @@ fn send_windows(
     timeout: Option<Duration>,
 ): Result<Option<Transfer>, IoError> {
     let descriptor = socket.as_raw_fd()
-    let transmit = unsafe { lookup(descriptor) orelse return Result.Ok(Option.None) }
     let handle = unsafe { _get_osfhandle(file.as_raw_fd() as i32) } as i64
     let mut size: i64 = 0
     if handle <= 0 || unsafe { GetFileSizeEx(handle, (&mut size) as CPtr<i64>) } == 0 || size < 0 {
@@ -121,7 +165,13 @@ fn send_windows(
     // The CRT handle was opened synchronously. TransmitFile ignores the
     // OVERLAPPED offset on these handles; set and restore their position.
     let original = file.seek(SeekFrom.Current(0))?
-    let result = unsafe { send_positioned(descriptor, handle, transmit, file, offset, remaining, timeout) }
+    let result = if remaining <= SMALL_SEND_LIMIT {
+        send_small(socket, file, offset, remaining, timeout)
+    } else if let Option.Some(transmit) = lookup(descriptor) {
+        unsafe { send_positioned(descriptor, handle, transmit, file, offset, remaining, timeout) }
+    } else {
+        Result.Ok(Option.None)
+    }
     let restored = file.seek(SeekFrom.Start(original))
     let transfer = result?
     let _ = restored?
