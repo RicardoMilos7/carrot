@@ -47,6 +47,15 @@ priv fn validate_range(offset: u64, length: u64): Result<(), IoError> {
 }
 
 priv fn buffered<W: Write>(source: &mut File, to: &mut W, length: u64): Result<u64, IoError> {
+    buffered_with(source, length, |data| to.write(data))
+}
+
+priv fn buffered_with<F: FnMut([u8]): Result<usize, IoError>>(source: &mut File, length: u64, write: F): Result<
+    u64,
+    IoError,
+> {
+    // lint: allow(unused_mut): a generic FnMut is called through a mutable place.
+    let mut output = write
     let mut buffer = List<u8>.with_capacity(CHUNK)
     let mut bytes: u64 = 0
     while bytes < length {
@@ -57,7 +66,7 @@ priv fn buffered<W: Write>(source: &mut File, to: &mut W, length: u64): Result<u
         }
         let mut sent: usize = 0
         while sent < count {
-            let wrote = to.write(buffer[sent..count])?
+            let wrote = output(buffer[sent..count])?
             if wrote == 0 {
                 return Result.Err(IoError.WriteZero)
             }
@@ -396,9 +405,23 @@ priv fn clone_file_impl<F: FnOnce(&File, str, str, u64): Result<Option<Transfer>
     Result.Ok(Transfer { bytes, zero_copy: false })
 }
 
-priv fn send_at(socket: &mut TcpStream, file: &mut File, offset: u64, length: u64): Result<u64, IoError> {
+priv fn send_at(
+    socket: &mut TcpStream,
+    file: &mut File,
+    offset: u64,
+    length: u64,
+    started: Instant,
+    timeout: Option<Duration>,
+): Result<u64, IoError> {
     let _ = file.seek(SeekFrom.Start(offset))?
-    buffered(file, socket, length)
+    if let Option.Some(limit) = timeout {
+        buffered_with(file, length, |bytes| {
+            let left = sendfile_remaining(started, limit)?
+            socket.write_with_timeout(bytes, left)
+        })
+    } else {
+        buffered(file, socket, length)
+    }
 }
 
 /// Send file contents with the stream's normal readiness/error handling.
@@ -412,11 +435,22 @@ priv fn send_at(socket: &mut TcpStream, file: &mut File, offset: u64, length: u6
 /// ```
 fn send_file(socket: &mut TcpStream, file: &mut File, offset: u64, length: u64): Result<Transfer, IoError> {
     validate_range(offset, length)?
+    send_file_buffered(socket, file, offset, length, Instant.now(), Option.None)
+}
+
+priv fn send_file_buffered(
+    socket: &mut TcpStream,
+    file: &mut File,
+    offset: u64,
+    length: u64,
+    started: Instant,
+    timeout: Option<Duration>,
+): Result<Transfer, IoError> {
     if length == 0 {
         return Result.Ok(Transfer { bytes: 0, zero_copy: false })
     }
     let old = file.seek(SeekFrom.Current(0))?
-    let result = send_at(socket, file, offset, length)
+    let result = send_at(socket, file, offset, length, started, timeout)
     let restored = file.seek(SeekFrom.Start(old))
     let bytes = result?
     let _ = restored?
@@ -592,21 +626,21 @@ priv fn linux_file_send(socket: i32, file: i32, offset: u64, count: usize): Nati
     }
 }
 
+priv fn sendfile_remaining(started: Instant, limit: Duration): Result<Duration, IoError> {
+    let elapsed = started.elapsed()
+    if elapsed >= limit {
+        return Result.Err(IoError.Write {
+            path: "sendfile socket".to_string(),
+            kind: IoErrorKind.TimedOut,
+            os_code: Option.None,
+        })
+    }
+    Result.Ok(limit.saturating_sub(elapsed))
+}
+
 priv fn sendfile_wait(fd: i64, started: Instant, timeout: Option<Duration>): Result<(), IoError> {
     let left = match timeout {
-        Option.Some(duration) => {
-            let elapsed = started.elapsed()
-            if elapsed >= duration {
-                return Result.Err(
-                    IoError.Write {
-                        path: "sendfile socket".to_string(),
-                        kind: IoErrorKind.TimedOut,
-                        os_code: Option.None,
-                    },
-                )
-            }
-            Option.Some(duration.saturating_sub(elapsed))
-        }
+        Option.Some(duration) => Option.Some(sendfile_remaining(started, duration)?),
         Option.None => Option.None,
     }
     let _ = wait_ready(fd, Interest.Writable, left)?
@@ -616,7 +650,8 @@ priv fn sendfile_wait(fd: i64, started: Instant, timeout: Option<Duration>): Res
 /// Prefer native sendfile on Linux/macOS or overlapped TransmitFile on
 /// Windows, using the deadline for socket readiness or completion waits. On
 /// Windows, ranges of at most 4 KiB after EOF clipping use buffered socket
-/// writes instead. Other portable fallbacks use the stream's normal timeouts.
+/// writes instead. Buffered fallbacks use the time left in this request
+/// and still respect the stream's configured write timeout.
 /// Close the Windows stream after a TransmitFile timeout; bytes might already
 /// have been sent, so restarting on the same connection is unsafe.
 /// Native disk work can still block the current OS thread; choose the
@@ -636,15 +671,16 @@ fn send_file_kernel(
     timeout: Option<Duration>,
 ): Result<Transfer, IoError> {
     validate_range(offset, length)?
+    let started = Instant.now()
     if length == 0 {
-        return send_file(socket, file, offset, length)
+        return Result.Ok(Transfer { bytes: 0, zero_copy: false })
     }
     if os == Os.Windows {
         let result = send_windows(socket, file, offset, length, timeout)?
         if let Option.Some(transfer) = result {
             return Result.Ok(transfer)
         }
-        return send_file(socket, file, offset, length)
+        return send_file_buffered(socket, file, offset, length, started, timeout)
     }
     if os == Os.MacOs {
         if let Option.Some(api) = open_darwin_send() {
@@ -653,12 +689,12 @@ fn send_file_kernel(
                 api.send(out, input, cursor, count)
             })
         }
-        return send_file(socket, file, offset, length)
+        return send_file_buffered(socket, file, offset, length, started, timeout)
     }
     if os == Os.Linux {
         return send_file_native(socket, file, offset, length, timeout, linux_file_send)
     }
-    send_file(socket, file, offset, length)
+    send_file_buffered(socket, file, offset, length, started, timeout)
 }
 
 priv fn send_file_native<F: FnMut(i32, i32, u64, usize): NativeSend>(
@@ -692,7 +728,7 @@ priv fn send_file_native<F: FnMut(i32, i32, u64, usize): NativeSend>(
             }
         } else if (os == Os.Linux && (progress.code == 22 || progress.code == 38 || progress.code == 95))
             || (os == Os.MacOs && (progress.code == 45 || progress.code == 78 || progress.code == 102)) {
-            let remaining = send_file(socket, file, offset + sent, length - sent)?
+            let remaining = send_file_buffered(socket, file, offset + sent, length - sent, started, timeout)?
             return Result.Ok(Transfer { bytes: sent + remaining.bytes, zero_copy: false })
         } else {
             return Result.Err(sendfile_error(progress.code))
@@ -1467,6 +1503,37 @@ test "partial native sends advance the cursor before retry and fallback" {
         peer.read_exact(&mut data, 5)?
         assert_eq(data.to_text()?.as_str(), "56789")?
         assert_eq(file.seek(SeekFrom.Current(0))?, 1)?
+    }
+}
+
+test "native sendfile fallback keeps the deadline and does not send an expired tail" {
+    if os == Os.Linux || os == Os.MacOs {
+        let temp = tempfile.TempDir.new()?
+        let path = temp.join("file")
+        write_file(path.as_str(), "0123456789")?
+        let mut file = File.open(path.as_str())?
+        let _ = file.seek(SeekFrom.Start(2))?
+        let listener = net.TcpListener.bind("127.0.0.1:0")?
+        let address = listener.local_addr()?.to_text()
+        let mut outgoing = TcpStream.connect(address.as_str())?
+        let (mut incoming, _) = listener.accept()?
+        let outcome = send_file_native(
+            &mut outgoing,
+            &mut file,
+            1,
+            9,
+            Option.Some(Duration.from_nanos(0)),
+            |_, _, _, _| NativeSend { bytes: 4, code: if os == Os.MacOs { 45 } else { 95 } },
+        )
+        assert_eq(outcome.err().unwrap().kind(), IoErrorKind.TimedOut)?
+        assert_eq(file.seek(SeekFrom.Current(0))?, 2)?
+        // The modeled native prefix was not put on the socket. Only the
+        // subsequent marker may be received; no buffered tail was written.
+        outgoing.write_all("!".as_bytes())?
+        incoming.set_read_timeout(Option.Some(Duration.from_secs(1)))
+        let mut data = List<u8>.new()
+        incoming.read_exact(&mut data, 1)?
+        assert_eq(data.to_text()?.as_str(), "!")?
     }
 }
 

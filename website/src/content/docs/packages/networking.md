@@ -58,8 +58,8 @@ Pass the resulting address to your client rather than inserting user input into 
 
 [`jsonrpc`](/api/jsonrpc/index.html) handles JSON-RPC 2.0 calls, notifications and responses. Its
 client correlates responses even when they arrive out of order. Use the Content-Length framing helpers over
-stdio, a socket or a pipe. Applications own the method registry, authorization and deadlines. The first
-version handles one call per message, not batch arrays.
+stdio, a socket or a pipe. Applications own the method registry, authorization and deadlines.
+The client and server also support batches of up to 64 entries.
 
 This example builds and frames a call, then matches a synthetic reply without opening a socket:
 
@@ -80,32 +80,6 @@ fn main(): Result<()> {
     let response = Response { id: decoded.id.unwrap(), outcome: Result.Ok(json.Value.Bool(true)) }
     assert_eq(client.accept(&response)?.as_str(), "status")
     assert_eq(client.pending_count(), 0)
-    Result.Ok(())
-}
-```
-
-## Test an HTTP client without reaching a service
-
-[`httpmock`](/api/httpmock/index.html) creates an ephemeral loopback server and records whether calls
-matched a rule. Match by method and path, then require header and body values if helpful. Call `verify()`
-to report too few, too many, or unexpected calls through the test runner. Opt-in response fixtures save status,
-content type and bounded body bytes, but never cookies or authorization headers.
-
-```carrot
-use http.{Client, Method, ServerResponse}
-use httpmock.{Mock, RequestMatch}
-
-fn main(): Result<()> {
-    let mock = Mock.new()
-    let route = RequestMatch.new(Method.Get, "/health")
-    let _ = mock.expect(route, ServerResponse.ok("ready"))?
-    let mut server = mock.start()?
-    let mut client = Client.new()
-    client.proxy_from_env = false
-    let mut response = client.get(format("{}/health", server.url).as_str())?
-    assert_eq(response.text()?.as_str(), "ready")
-    server.close()?
-    mock.verify()?
     Result.Ok(())
 }
 ```
@@ -134,6 +108,37 @@ fn main(): Result<()> {
     Result.Ok(())
 }
 ```
+
+The package includes `examples/stdio_echo.ct` for child-process stdio. On Linux,
+`examples/in_process_pipe.ct` runs the client and a server thread in one process
+over two anonymous OS pipes.
+
+## Test an HTTP client without reaching a service
+
+[`httpmock`](/api/httpmock/index.html) creates an ephemeral loopback server and records whether calls
+matched a rule. Match by method and path, then require header and body values if helpful. Call `verify()`
+to report too few, too many, or unexpected calls through the test runner. Opt-in response fixtures save status,
+content type and bounded body bytes, but never cookies or authorization headers.
+
+```carrot
+use http.{Client, Method, ServerResponse}
+use httpmock.{Mock, RequestMatch}
+
+fn main(): Result<()> {
+    let mock = Mock.new()
+    let route = RequestMatch.new(Method.Get, "/health")
+    let _ = mock.expect(route, ServerResponse.ok("ready"))?
+    let mut server = mock.start()?
+    let mut client = Client.new()
+    client.proxy_from_env = false
+    let mut response = client.get(format("{}/health", server.url).as_str())?
+    assert_eq(response.text()?.as_str(), "ready")
+    server.close()?
+    mock.verify()?
+    Result.Ok(())
+}
+```
+
 
 
 ## Compose and submit email

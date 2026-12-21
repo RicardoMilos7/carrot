@@ -207,48 +207,138 @@ struct LinearFit : Copy, Clone {
     r_squared: f64,
 }
 
-/// Least-squares fit, with online centered products. None for invalid input or singular x.
+// A finite shifted range can be scaled into [-1, 1] without overflowing
+// the subtraction. Shift toward zero for same-sign inputs to preserve their
+// smallest differences. Opposite signs could span more than f64.MAX; use
+// zero as the origin for that case.
+priv fn finite_axis_scale(xs: [f64]): (f64, f64) {
+    let mut low = xs[0]
+    let mut high = low
+    for value in xs {
+        if !value.is_finite() {
+            return (0.0, f64.NAN)
+        }
+        low = low.min(value)
+        high = high.max(value)
+    }
+    if low >= 0.0 {
+        (low, high - low)
+    } else if high <= 0.0 {
+        (high, high - low)
+    } else {
+        (0.0, (-low).max(high))
+    }
+}
+
+// Decompose a finite, nonzero binary64 as mantissa * 2^exponent,
+// with 1 <= abs(mantissa) < 2. Normalize subnormals first; multiplying
+// by 2^54 is exact and makes even the least subnormal a normal number.
+priv fn binary_parts(value: f64): (f64, i32) {
+    let raw = value.to_bits()
+    let subnormal = (raw & 0x7ff0000000000000) == 0
+    let bits = if subnormal { (value * 18014398509481984.0).to_bits() } else { raw }
+    let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023
+    let mantissa = f64.from_bits((bits & 0x800fffffffffffff) | 0x3ff0000000000000)
+    (mantissa, exponent - if subnormal { 54 } else { 0 })
+}
+
+priv fn normal_power_of_two(exponent: i32): f64 {
+    f64.from_bits(((exponent + 1023) as u64) << 52)
+}
+
+// Compute value * numerator / denominator without materializing a ratio
+// that might be infinite or zero even when the final slope is representable.
+priv fn rescale_slope(value: f64, numerator: f64, denominator: f64): f64 {
+    if value == 0.0 {
+        return value
+    }
+    let (a, ea) = binary_parts(value)
+    let (b, eb) = binary_parts(numerator)
+    let (c, ec) = binary_parts(denominator)
+    let (m, em) = binary_parts((a * b) / c)
+    let power = ea + eb - ec + em
+    if power > 1023 {
+        return f64.INFINITY.copysign(m)
+    }
+    if power < -1075 {
+        return (0.0).copysign(m)
+    }
+    if power < -1022 {
+        // Save subnormal rounding for the last operation.
+        return (m * normal_power_of_two(power + 1022)) * f64.MIN_POSITIVE
+    }
+    m * normal_power_of_two(power)
+}
+
+/// Least-squares fit using separately scaled, centered observations and
+/// compensated sums. Returns None for mismatched, nonfinite or insufficient
+/// input, constant x, or coefficients that overflow binary64.
+/// An intercept that extrapolates far from the observed x values can be
+/// sensitive to rounding; this does not guarantee small relative error.
 ///
 /// ```
 /// use math
-/// let x = [1.0, 2.0, 3.0]
-/// let y = [2.0, 4.0, 6.0]
+/// let x = [-f64.MAX, 0.0, f64.MAX]
+/// let y = [-f64.MAX, 0.0, f64.MAX]
 /// let fit = math.linear_fit(x[0..3], y[0..3]).unwrap()
-/// assert_eq(fit.slope, 2.0)
+/// assert_eq(fit.slope, 1.0)
 /// ```
 fn linear_fit(xs: [f64], ys: [f64]): Option<LinearFit> {
     if xs.len() != ys.len() || xs.len() < 2 {
         return Option.None
     }
-    let mut mx = 0.0
-    let mut my = 0.0
-    let mut xx = 0.0
-    let mut xy = 0.0
-    let mut yy = 0.0
+    let (x_origin, x_scale) = finite_axis_scale(xs)
+    let (y_origin, y_scale) = finite_axis_scale(ys)
+    if x_scale == 0.0 || x_scale.is_nan() || y_scale.is_nan() {
+        return Option.None
+    }
+    if y_scale == 0.0 {
+        return Option.Some(LinearFit { slope: 0.0, intercept: y_origin, r_squared: 1.0 })
+    }
+
+    let mut x_sum = CompensatedSum.new()
+    let mut y_sum = CompensatedSum.new()
     for i in 0..xs.len() {
-        let x = xs[i]
-        let y = ys[i]
-        if !x.is_finite() || !y.is_finite() {
-            return Option.None
-        }
-        let dx = x - mx
-        let dy = y - my
-        let count = (i + 1) as f64
-        mx += dx / count
-        my += dy / count
-        xx += dx * (x - mx)
-        xy += dx * (y - my)
-        yy += dy * (y - my)
+        x_sum.push((xs[i] - x_origin) / x_scale)
+        y_sum.push((ys[i] - y_origin) / y_scale)
     }
-    if !(xx > 0.0) || !xx.is_finite() || !xy.is_finite() || !yy.is_finite() {
+    let count = xs.len() as f64
+    let mx = x_sum.total() / count
+    let my = y_sum.total() / count
+
+    let mut xx = CompensatedSum.new()
+    let mut xy = CompensatedSum.new()
+    let mut yy = CompensatedSum.new()
+    for i in 0..xs.len() {
+        let x = (xs[i] - x_origin) / x_scale - mx
+        let y = (ys[i] - y_origin) / y_scale - my
+        xx.push(x * x)
+        xy.push(x * y)
+        yy.push(y * y)
+    }
+    let covariance = xy.total()
+    let variance = xx.total()
+    let normalized_slope = covariance / variance
+    let slope = rescale_slope(normalized_slope, y_scale, x_scale)
+    if !slope.is_finite() {
         return Option.None
     }
-    let slope = xy / xx
-    let intercept = my - slope * mx
-    if !slope.is_finite() || !intercept.is_finite() {
+    let intercept = if slope.abs() < f64.MIN_POSITIVE && normalized_slope != 0.0 {
+        // A slope rounded to a subnormal or zero can still contribute a
+        // normal value when multiplied by a large x. Undo the translation
+        // in normalized coordinates before rescaling the response.
+        let centered = (-normalized_slope).mul_add(mx, my)
+        let at_zero = (-normalized_slope).mul_add(x_origin / x_scale, centered)
+        at_zero.mul_add(y_scale, y_origin)
+    } else {
+        let mean_x = mx.mul_add(x_scale, x_origin)
+        let mean_y = my.mul_add(y_scale, y_origin)
+        (-slope).mul_add(mean_x, mean_y)
+    }
+    if !intercept.is_finite() {
         return Option.None
     }
-    let r = if yy <= 0.0 { 1.0 } else { ((xy / xx.sqrt()) / yy.sqrt()).abs().min(1.0) }
+    let r = (covariance / (variance.sqrt() * yy.total().sqrt())).abs().min(1.0)
     Option.Some(LinearFit { slope, intercept, r_squared: r * r })
 }
 
@@ -788,4 +878,62 @@ test "inverse real FFT rejects invalid lengths, bin counts and nonfinite endpoin
     assert(inverse_real_fft(infinite_nyquist[0..2], 2).is_none())?
     let infinite_real = [Complex.new(f64.INFINITY, 0.0)]
     assert(inverse_real_fft(infinite_real[0..1], 1).is_none())?
+}
+
+test "linear fit handles representable wide and subnormal series" {
+    let wide = [-f64.MAX, 0.0, f64.MAX]
+    let fit = linear_fit(wide[0..3], wide[0..3]).unwrap()
+    assert_eq(fit.slope, 1.0)?
+    assert_eq(fit.intercept, 0.0)?
+    assert((fit.r_squared - 1.0).abs() < 1e-14)?
+    let unit = f64.from_bits(1)
+    let tiny = [unit, 2.0 * unit, 3.0 * unit]
+    let twice = [2.0 * unit, 4.0 * unit, 6.0 * unit]
+    let fit = linear_fit(tiny[0..3], twice[0..3]).unwrap()
+    assert_eq(fit.slope, 2.0)?
+    assert_eq(fit.intercept, 0.0)?
+    assert((fit.r_squared - 1.0).abs() < 1e-14)?
+}
+
+test "linear fit restores slope without intermediate overflow or underflow" {
+    // Decimal reference: centered fit on x = [0, 1/4, 1/2] and
+    // y/MAX = [0, 1, 1/4] gives (slope/MAX, intercept/MAX, R²)
+    // = (1/2, 7/24, 3/52). Forming MAX / (1/2) would overflow.
+    let x = [0.0, 0.25, 0.5]
+    let y = [0.0, f64.MAX, f64.MAX * 0.25]
+    let fit = linear_fit(x[0..3], y[0..3]).unwrap()
+    assert_eq(fit.slope, f64.MAX * 0.5)?
+    assert((fit.intercept / f64.MAX - 7.0 / 24.0).abs() < 1e-14)?
+    assert((fit.r_squared - 3.0 / 52.0).abs() < 1e-14)?
+
+    // This slope is approximately 0.524 * the least positive subnormal,
+    // so rounding yields the least subnormal, not zero.
+    let x = [0.0, 0.88, 1.32, 2.2]
+    let unit = f64.from_bits(1)
+    let y = [0.0, 0.0, unit, unit]
+    assert_eq(linear_fit(x[0..4], y[0..4]).unwrap().slope.to_bits(), unit.to_bits())?
+
+    // Even when the reported slope underflows to zero, its contribution
+    // to the intercept need not be negligible for a very large mean x.
+    let x = [f64.MAX * 0.25, f64.MAX * 0.5, f64.MAX]
+    let y = [1e-100, 2e-100, 4e-100]
+    let fit = linear_fit(x[0..3], y[0..3]).unwrap()
+    assert_eq(fit.slope, 0.0)?
+    assert(fit.intercept.abs() < 1e-114)?
+}
+
+test "linear fit preserves constant responses and rejects invalid and unrepresentable fits" {
+    let x = [0.0, 0.5]
+    let constant = [f64.MAX, f64.MAX]
+    let fit = linear_fit(x[0..2], constant[0..2]).unwrap()
+    assert_eq(fit.slope, 0.0)?
+    assert_eq(fit.intercept, f64.MAX)?
+    assert_eq(fit.r_squared, 1.0)?
+    assert(linear_fit(constant[0..2], x[0..2]).is_none())?
+    assert(linear_fit(x[0..1], x[0..1]).is_none())?
+    assert(linear_fit(x[0..1], x[0..2]).is_none())?
+    let nonfinite = [1.0, f64.NAN]
+    assert(linear_fit(x[0..2], nonfinite[0..2]).is_none())?
+    let unbounded = [-f64.MAX, f64.MAX]
+    assert(linear_fit(x[0..2], unbounded[0..2]).is_none())?
 }

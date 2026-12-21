@@ -18,4 +18,6 @@
 
 `carrot test --offline --lib packages/jsonrpc` exercises the protocol and
 loopback server. `python3 tests/check_jsonrpc_stdio.py --carrot /absolute/path/to/carrot`
-checks RPC1–RPC4 through actual pipes in both compilation profiles.
+checks RPC1–RPC4 through child-process pipes in both compilation profiles.
+On Linux it also checks a client and server in the same process, with two
+anonymous OS pipes, exact UTF-8 reply bytes and orderly EOF.

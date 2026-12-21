@@ -25,9 +25,13 @@ dimension and a generic density.
 The `math` descriptive API follows MA5; correlation and quantiles handle
 opposite finite extremes without overflowing intermediate differences.
 `CompensatedSum` uses
-Neumaier compensation and `OnlineMoments` uses Welford updates. The least
-squares function uses centered online products rather than a difference of
-sums of squares. A uniform histogram includes its upper edge in the last
+Neumaier compensation and `OnlineMoments` uses Welford updates. Least
+squares uses independently scaled and centered axes with compensated
+products. It rescales the slope before rounding and computes a normalized
+intercept when the dimensional slope rounds to zero or a subnormal.
+Exact-arithmetic fixtures cover finite extremes, a nearly unrepresentable
+slope, and explicitly invalid input. No relative error bound is claimed
+for extrapolated intercepts. A uniform histogram includes its upper edge in the last
 bin. Complex FFTs use an unscaled forward transform and a 1/n-scaled
 inverse. Radix 2 handles powers of two, factors 2/3/5/7 are decomposed, and
 Bluestein handles other lengths. A real transform returns only the
@@ -82,8 +86,11 @@ nonnegative weights and rejects total overflow before editing counters.
 Neither arbitrary bit interchange nor a serialized sketch format is
 specified. Source tests pin every output word, register and counter for
 reference-libxxhash UTF-8, embedded-NUL and long keys after merging.
-Three seeded permutations vary the empirical Bloom occupancy and HLL error
-checks; fixed payload and rollback checks are exact.
+Three seeded permutations vary the empirical Bloom occupancy, HLL error,
+and count-min weighted-frequency error checks. The count-min fixture
+compares seen and unseen keys with exact counts after merging and checks
+the observed failure rate for two shapes; it does not establish a bound
+for arbitrary inputs. Fixed payload and rollback checks are exact.
 
 ## D3N5. Geographic positions and projections (#1310)
 

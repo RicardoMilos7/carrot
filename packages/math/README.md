@@ -109,8 +109,12 @@ are outside these helpers.
 uses Welford's centered updates for mean and population/sample variance.
 `histogram` includes the maximum endpoint in its last equal-width bin and
 reports underflow/overflow bins separately. `linear_fit` returns the slope,
-intercept and coefficient of determination; it rejects mismatched lengths,
-nonfinite inputs and a constant independent variable.
+intercept and coefficient of determination. It scales each axis separately
+and uses compensated sums so intermediate squares do not overflow or
+underflow on very large or very small finite data. It rejects mismatched
+lengths, nonfinite inputs, a constant independent variable and
+coefficients that overflow binary64. An intercept evaluated far outside
+the sampled x range can still be sensitive to rounding.
 
 `fft` is an unscaled forward transform, with a 1/n-scaled inverse. It
 combines radix 2 with mixed radices 2/3/5/7 and Bluestein for the remaining

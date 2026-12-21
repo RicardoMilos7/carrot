@@ -30,8 +30,9 @@ and socket paths from portable buffered transport.
   range before retrying. Native source-disk I/O can still block a worker.
   Linux SIGPIPE protection preserves preexisting pending signals and
   changes only the calling thread's mask. Darwin enables the socket's
-  SO_NOSIGPIPE option. Unsupported native transfer uses the portable path
-  and its normal stream timeouts. Zero-copy here refers to avoiding a
+  SO_NOSIGPIPE option. If native transfer is unsupported, the portable
+  fallback resumes after any confirmed progress and uses the time left in
+  the original request, in addition to the configured per-write timeout. Zero-copy here refers to avoiding a
   userspace payload copy, not the kernel's internal implementation.
 - **ZC4. Whole-file clone.** `clone_file` tries Linux FICLONE when enabled.
   Windows attempts extent cloning for an aligned whole-file range in a

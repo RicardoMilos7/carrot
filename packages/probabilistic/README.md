@@ -26,4 +26,6 @@ Verification: `carrot test packages/probabilistic` exercises the standard
 xxHash64 empty-string vector, exact bit/register/counter payloads for a
 mixed UTF-8/embedded-NUL/long-key corpus generated with the reference
 libxxhash XXH64 implementation, merge compatibility/rollback, and
-empirical Bloom and HyperLogLog errors across three seeded corpora.
+empirical error across three seeded corpora. Count-min compares exact
+weighted frequencies for both seen and unseen keys under two different
+error configurations, including after merges.

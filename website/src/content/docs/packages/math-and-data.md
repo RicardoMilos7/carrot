@@ -44,6 +44,26 @@ fn main() {
 }
 ```
 
+## Fit a line to very large or small observations
+
+`math.linear_fit` scales each axis separately before computing a line.
+This avoids overflowing intermediate sums of squares when the inputs are
+finite and the fit can be represented. It still rejects invalid samples,
+a constant x series, and coefficients that overflow. If zero lies far
+outside the observed x range, the intercept can be sensitive to rounding.
+
+```carrot
+use math
+
+fn main() {
+    let xs = [-f64.MAX, 0.0, f64.MAX]
+    let ys = [-f64.MAX, 0.0, f64.MAX]
+    let fit = math.linear_fit(xs[0..3], ys[0..3]).unwrap()
+    assert_eq(fit.slope, 1.0)
+    assert_eq(fit.intercept, 0.0)
+}
+```
+
 ## Transform a real signal and reconstruct it
 
 `math.real_fft` keeps only the nonredundant frequency bins of a real

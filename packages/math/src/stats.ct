@@ -1,7 +1,7 @@
 // Statistics over a slice of `f64` (spec/math.md, MA5). A statistic with no values, or with too few, is `None`.
 
 use num.approx_eq
-priv use signal.CompensatedSum
+priv use signal.{CompensatedSum, finite_axis_scale}
 
 /// The sum of the values, added left to right. Zero for no values.
 ///
@@ -222,29 +222,6 @@ fn covariance(xs: [f64], ys: [f64]): Option<f64> {
     Option.Some(total / (xs.len() as f64))
 }
 
-// A finite shifted range can be scaled into [-1, 1] without overflowing
-// the subtraction. Shift toward zero for same-sign inputs to preserve their
-// smallest differences. Opposite signs could span more than f64.MAX; use
-// zero as the origin for that case.
-priv fn correlation_scale(xs: [f64]): (f64, f64) {
-    let mut low = xs[0]
-    let mut high = low
-    for value in xs {
-        if !value.is_finite() {
-            return (0.0, f64.NAN)
-        }
-        low = low.min(value)
-        high = high.max(value)
-    }
-    if low >= 0.0 {
-        (low, high - low)
-    } else if high <= 0.0 {
-        (high, high - low)
-    } else {
-        (0.0, (-low).max(high))
-    }
-}
-
 /// The Pearson correlation coefficient, computed with separate scales for the two inputs.
 /// Returns `None` if either side is empty or finite and constant; otherwise a nonfinite input
 /// yields `Some(NaN)`. Panics when the input lengths differ.
@@ -269,8 +246,8 @@ fn correlation(xs: [f64], ys: [f64]): Option<f64> {
     if xs.len() == 0 {
         return Option.None
     }
-    let (x_origin, x_scale) = correlation_scale(xs)
-    let (y_origin, y_scale) = correlation_scale(ys)
+    let (x_origin, x_scale) = finite_axis_scale(xs)
+    let (y_origin, y_scale) = finite_axis_scale(ys)
     if x_scale == 0.0 || y_scale == 0.0 {
         return Option.None
     }

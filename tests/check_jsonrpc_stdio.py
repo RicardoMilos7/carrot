@@ -1,10 +1,11 @@
-"""Verify the documented JSON-RPC server through actual child-process pipes."""
+"""Verify JSON-RPC framing through child-process pipes and same-process Linux pipes."""
 
 import argparse
 import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 
@@ -59,7 +60,8 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="carrot-jsonrpc-stdio-") as work:
         env = os.environ | {"CARROT_PACKAGES": str(ROOT / "packages"), "CARROT_TARGET_DIR": str(Path(work) / "target")}
-        example = ROOT / "packages" / "jsonrpc" / "examples" / "stdio_echo.ct"
+        examples = ROOT / "packages" / "jsonrpc" / "examples"
+        example = examples / "stdio_echo.ct"
         for profile in ("debug", "release"):
             target = Path(work) / f"rpc-{profile}{SUFFIX}"
             flags = ["--release"] if profile == "release" else []
@@ -69,6 +71,15 @@ def main():
             )
             verify(str(target))
             print(f"JSON-RPC stdio ({profile}): Unicode, mixed batches, notification silence, errors, and EOF passed")
+            if sys.platform == "linux":
+                pipe_target = Path(work) / f"rpc-in-process-{profile}"
+                subprocess.run(
+                    [str(args.carrot.resolve()), "build", "--offline", str(examples / "in_process_pipe.ct"),
+                     "-o", str(pipe_target), *flags],
+                    cwd=ROOT, env=env, timeout=180, check=True,
+                )
+                subprocess.run([str(pipe_target)], env=env, timeout=15, check=True)
+                print(f"JSON-RPC same-process anonymous pipes ({profile}): call, notification, EOF passed")
 
 
 if __name__ == "__main__":

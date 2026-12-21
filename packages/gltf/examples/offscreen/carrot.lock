@@ -44,7 +44,7 @@ dependencies = []
 name = "math"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:bdbed005e8d651e6ba913373a36596d49d646a1763ce5e7f47cc82a39fec1c76"
+checksum = "sha256:bff4332b62dcf4f048f01a8874f4a63d23f93f73a564e739ebdf381268ba6101"
 dependencies = []
 
 [[package]]
