@@ -15,6 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SUFFIX = ".exe" if os.name == "nt" else ""
 MANDATORY = {
     "core ranges preserve sparse bit positions and reject overflow",
+    "Linux NUMA distance axes use sparse online IDs and retain memory-only nodes",
+    "Linux NUMA snapshots reject bad sysfs rows and retry a changing online axis",
     "NUMA memory parsing keeps sparse node IDs, byte units, and unknown values",
     "native NUMA memory snapshots never invent a missing count",
     "Windows NUMA mask projection preserves several processor groups",
@@ -50,6 +52,7 @@ INTERLEAVE_TEST = "Linux NUMA interleave installs the requested regional policy 
 STRIPE_TEST = "Windows advisory NUMA memory spans stripes and preserves bytes on resize"
 EVIDENCE = {
     "linux-hard-affinity": ("Linux", HARD_TEST),
+    "linux-numa-topology": ("Linux", "native NUMA memory snapshots never invent a missing count"),
     "linux-numa-bind": ("Linux", "Linux NUMA allocator binds and preserves resized contents when allowed"),
     "linux-numa-interleave-policy": ("Linux", INTERLEAVE_TEST),
     "linux-numa-release": ("Linux", INTERLEAVE_TEST),

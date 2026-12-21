@@ -439,9 +439,73 @@ priv fn darwin_memory(): NodeMemory {
     NodeMemory { total_bytes: total, free_bytes: Option.None }
 }
 
+priv const LINUX_NODE_ROOT: str = "/sys/devices/system/node"
+
+priv fn linux_online_ids<F: FnMut(str): Option<String>>(read: &mut F): Result<List<usize>, AffinityError> {
+    let path = format("{LINUX_NODE_ROOT}/online")
+    let text = read(path.as_str()).ok_or(AffinityError.System)?
+    let online = CoreSet.parse(text.as_str()).map_err(|_| AffinityError.System)?
+    if online.is_empty() {
+        return Result.Err(AffinityError.System)
+    }
+    Result.Ok(online.ids())
+}
+
+priv fn linux_snapshot<F: FnMut(str): Option<String>>(read: &mut F): Result<List<Node>, AffinityError> {
+    let ids = linux_online_ids(read)?
+    let mut out = List<Node>.with_capacity(ids.len())
+    for slot in ids.iter() {
+        let id = slot as u32
+        let cpu_path = format("{LINUX_NODE_ROOT}/node{id}/cpulist")
+        let dist_path = format("{LINUX_NODE_ROOT}/node{id}/distance")
+        let cpus = read(cpu_path.as_str()).ok_or(AffinityError.System)?
+        let row = read(dist_path.as_str()).ok_or(AffinityError.System)?
+        let cores = CoreSet.parse(cpus.as_str()).map_err(|_| AffinityError.System)?
+        let mut distances = List<u32>.with_capacity(ids.len())
+        // Linux emits one column per online node, in ascending node order.
+        // Never associate a short or oversized row with a different axis.
+        for value in row.as_str().split_whitespace() {
+            if distances.len() == ids.len() {
+                return Result.Err(AffinityError.System)
+            }
+            let distance = u32.parse(value).map_err(|_| AffinityError.System)?
+            if distance == 0 {
+                return Result.Err(AffinityError.System)
+            }
+            distances.push(distance)
+        }
+        if distances.len() != ids.len() {
+            return Result.Err(AffinityError.System)
+        }
+        let mem_path = format("{LINUX_NODE_ROOT}/node{id}/meminfo")
+        let memory = match read(mem_path.as_str()) {
+            Option.Some(text) => parse_linux_memory(text.as_str(), id),
+            Option.None => NodeMemory { total_bytes: Option.None, free_bytes: Option.None },
+        }
+        out.push(Node { id, cores, distances, memory })
+    }
+    if linux_online_ids(read)? != ids {
+        return Result.Err(AffinityError.System)
+    }
+    Result.Ok(out)
+}
+
+priv fn linux_nodes<F: FnMut(str): Option<String>>(read: F): Result<List<Node>, AffinityError> {
+    let mut read = read
+    // A node may disappear while its attributes are read. Retry the
+    // entire observation once instead of retaining a partial matrix.
+    for _ in 0..2 {
+        if let Result.Ok(snapshot) = linux_snapshot(&mut read) {
+            return Result.Ok(snapshot)
+        }
+    }
+    Result.Err(AffinityError.System)
+}
+
 /// Enumerate NUMA nodes in ascending node order. Node and CPU IDs can be
-/// sparse. Linux distance columns retain kernel order; Windows reports an
-/// optional firmware snapshot and macOS has one synthetic node.
+/// sparse. Each available distance row uses the returned node order.
+/// Linux retries an inconsistent online-node snapshot once; Windows
+/// reports an optional firmware snapshot and macOS has one synthetic node.
 ///
 /// ```
 /// # use affinity
@@ -462,40 +526,112 @@ fn nodes(): Result<List<Node>, AffinityError> {
                 Node { id: 0, cores: core_set, distances: List.from([10 as u32]), memory: darwin_memory() },
             ]))
     }
-    if os != Os.Linux {
-        return Result.Err(AffinityError.Unsupported)
+    if os == Os.Linux {
+        return linux_nodes(|path| read_to_string(path).ok())
     }
-    let base = "/sys/devices/system/node"
-    let entries = fs.read_dir(base).map_err(|_| AffinityError.System)?
-    let mut ids = List<u32>.new()
-    for entry in entries {
-        let name = entry.as_str()
-        if name.starts_with("node") {
-            if let Result.Ok(id) = u32.parse(name[4..name.len()]) {
-                ids.push(id)
+    Result.Err(AffinityError.Unsupported)
+}
+
+/// Look up a directional distance by node ID in a complete `nodes()`
+/// snapshot. A missing node or unavailable distance row returns `None`.
+/// Keep the snapshot's original order: row columns are not node IDs.
+///
+/// ```
+/// use affinity
+/// if let Result.Ok(topology) = affinity.nodes() {
+///     if !topology.is_empty() {
+///         let local = topology[0].id
+///         let _ = affinity.distance_between(topology.as_slice(), local, local)
+///     }
+/// }
+/// ```
+fn distance_between(topology: [Node], from: u32, to: u32): Option<u32> {
+    let mut source: Option<usize> = Option.None
+    let mut destination: Option<usize> = Option.None
+    for i in 0..topology.len() {
+        if i > 0 && topology[i - 1].id >= topology[i].id {
+            return Option.None
+        }
+        if topology[i].id == from {
+            source = Option.Some(i)
+        }
+        if topology[i].id == to {
+            destination = Option.Some(i)
+        }
+    }
+    let row = source?
+    let column = destination?
+    if topology[row].distances.len() != topology.len() {
+        return Option.None
+    }
+    Option.Some(topology[row].distances[column])
+}
+
+priv fn sparse_node_report(path: str): Option<String> {
+    let value = match path {
+        "/sys/devices/system/node/online" => "2,7\n",
+        "/sys/devices/system/node/node2/cpulist" => "40-41\n",
+        "/sys/devices/system/node/node7/cpulist" => "\n",
+        "/sys/devices/system/node/node2/distance" => " 10 21\n",
+        "/sys/devices/system/node/node7/distance" => " 33 10\n",
+        "/sys/devices/system/node/node7/meminfo" => "Node 7 MemTotal: 7 kB\nNode 7 MemFree: 2 kB\n",
+        _ => return Option.None,
+    }
+    Option.Some(value.to_string())
+}
+
+test "Linux NUMA distance axes use sparse online IDs and retain memory-only nodes" {
+    let topology = linux_nodes(sparse_node_report)?
+    assert_eq(topology.len(), 2)?
+    assert_eq(topology[0].id, 2)?
+    assert_eq(topology[1].id, 7)?
+    assert_eq(topology[0].cores.ids(), List.from([40 as usize, 41]))?
+    assert(topology[1].cores.is_empty())?
+    assert_eq(topology[0].memory.total_bytes, Option.None)?
+    assert_eq(topology[1].memory.total_bytes, Option.Some(7168))?
+    assert_eq(distance_between(topology.as_slice(), 2, 7), Option.Some(21))?
+    assert_eq(distance_between(topology.as_slice(), 7, 2), Option.Some(33))?
+    assert_eq(distance_between(topology.as_slice(), 2, 2), Option.Some(10))?
+    assert_eq(distance_between(topology.as_slice(), 0, 7), Option.None)?
+    assert_eq(distance_between(topology.as_slice(), 2, 1), Option.None)?
+    assert_eq(distance_between(topology[0..1], 2, 2), Option.None)?
+}
+
+test "Linux NUMA snapshots reject bad sysfs rows and retry a changing online axis" {
+    for row in ["10", "10 21 32", "10 bogus", "10 0", ""] {
+        let result = linux_nodes(|path| {
+            if path == "/sys/devices/system/node/node2/distance" {
+                Option.Some(row.to_string())
+            } else {
+                sparse_node_report(path)
+            }
+        })
+        assert_eq(result.err(), Option.Some(AffinityError.System))?
+    }
+    let mut reads = 0
+    let recovered = linux_nodes(|path| {
+        if path == "/sys/devices/system/node/online" {
+            reads += 1
+            if reads == 2 {
+                return Option.Some("2,8".to_string())
             }
         }
-    }
-    ids.sort()
-    let mut out = List<Node>.new()
-    for id in ids {
-        let cpu_path = format("{base}/node{id}/cpulist")
-        let dist_path = format("{base}/node{id}/distance")
-        let cpu = read_to_string(cpu_path.as_str()).map_err(|_| AffinityError.System)?
-        let distance = read_to_string(dist_path.as_str()).map_err(|_| AffinityError.System)?
-        let cores = CoreSet.parse(cpu.as_str())?
-        let mut distances = List<u32>.new()
-        for value in distance.as_str().split_whitespace() {
-            distances.push(u32.parse(value).map_err(|_| AffinityError.System)?)
+        sparse_node_report(path)
+    })?
+    assert_eq(reads, 4)?
+    assert_eq(distance_between(recovered.as_slice(), 2, 7), Option.Some(21))?
+    let mut reads = 0
+    let unstable = linux_nodes(|path| {
+        if path == "/sys/devices/system/node/online" {
+            reads += 1
+            if reads % 2 == 0 {
+                return Option.Some("2,8".to_string())
+            }
         }
-        let mem_path = format("{base}/node{id}/meminfo")
-        let memory = match read_to_string(mem_path.as_str()) {
-            Result.Ok(text) => parse_linux_memory(text.as_str(), id),
-            Result.Err(_) => NodeMemory { total_bytes: Option.None, free_bytes: Option.None },
-        }
-        out.push(Node { id, cores, distances, memory })
-    }
-    Result.Ok(out)
+        sparse_node_report(path)
+    })
+    assert_eq(reads, 4)?
+    assert_eq(unstable.err(), Option.Some(AffinityError.System))?
 }
 
 test "NUMA memory parsing keeps sparse node IDs, byte units, and unknown values" {
@@ -520,6 +656,14 @@ test "native NUMA memory snapshots never invent a missing count" {
         let topology = nodes()?
         assert(!topology.is_empty())?
         if os == Os.Linux {
+            let online = read_to_string("/sys/devices/system/node/online")?
+            let online_cpus = CoreSet.parse(online.as_str())?.ids()
+            assert_eq(online_cpus.len(), topology.len())?
+            for i in 0..topology.len() {
+                assert_eq(topology[i].id as usize, online_cpus[i])?
+                assert_eq(topology[i].distances.len(), topology.len())?
+                assert(distance_between(topology.as_slice(), topology[i].id, topology[i].id).unwrap() > 0)?
+            }
             for node in topology.iter() {
                 if let Option.Some(total) = node.memory.total_bytes {
                     if let Option.Some(free) = node.memory.free_bytes {
@@ -527,6 +671,7 @@ test "native NUMA memory snapshots never invent a missing count" {
                     }
                 }
             }
+            println("VERIFY linux-numa-topology")
         } else if os == Os.Windows {
             for node in topology.iter() {
                 assert(node.memory.total_bytes.is_none())?

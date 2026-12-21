@@ -14,8 +14,16 @@ Stage 3 issue #1354. This describes the `affinity` package and its scheduler int
   `current_thread()` to observe the effective result. No task is pinned:
   a scheduler may move it between native threads.
 - **AF3. Sampling.** Linux `current_cpu()` and `current_node()` are instantaneous
-  scheduler samples, not reservations. NUMA topology uses sysfs, orders nodes
-  by ID, and retains the kernel's distance-column ordering. `Node.memory`
+  scheduler samples, not reservations. Linux NUMA topology uses the sysfs
+  online-node list for both rows and columns, including sparse IDs and
+  memory-only nodes. The kernel's rows enumerate online nodes in ascending
+  order. The package checks each row's width and samples the online list
+  again; a missing, malformed, or detectably changing snapshot is retried
+  once, then returns `System` rather than a partial matrix. This is a
+  best-effort snapshot, not an OS-atomic hotplug transaction.
+  `distance_between(snapshot, from, to)` uses IDs in the original
+  `nodes()` list and returns `None` if an ID or full distance row is absent.
+  `Node.memory`
   reports Linux `MemTotal` and `MemFree` in bytes (not reclaimable memory),
   Windows available free/zero pages, and total physical memory for the
   macOS synthetic node zero. Unavailable counts are `None`, not zero;
@@ -146,6 +154,7 @@ For example, on a native Linux ARM64 runner:
 python3 tests/check_affinity.py --carrot /absolute/path/to/carrot \
   --expect-platform Linux --expect-arch aarch64 \
   --require linux-hard-affinity --require linux-numa-bind \
+  --require linux-numa-topology \
   --require linux-numa-interleave-policy --require linux-numa-release
 ```
 

@@ -6,6 +6,10 @@ and supports setting the calling thread's mask. The package also reports
 `sched_getcpu`/`getcpu` samples and Linux sysfs CPU/NUMA distance topology.
 `nodes()` reports optional node memory counts in bytes: Linux total and free,
 Windows free or zeroed pages, and macOS total physical memory for node zero.
+Use `distance_between(topology.as_slice(), from_id, to_id)` with the full,
+unchanged snapshot to look up a directional distance without confusing
+sparse node IDs with row offsets. Linux rejects an inconsistent online-node
+snapshot rather than returning partial distances.
 
 The portable `CoreSet` represents up to 4,096 CPUs and parses Linux range lists.
 A task can migrate between native threads: pinning is a thread operation only.
