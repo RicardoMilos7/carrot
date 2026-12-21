@@ -1,4 +1,4 @@
-//@ carrot-test passed=3 failed=0
+//@ carrot-test passed=5 failed=0
 
 use std.testing.{Arbitrary, Gen}
 
@@ -6,6 +6,10 @@ struct Sample : Arbitrary, Clone, Debug {
     count: u8,
     values: List<i32>,
     label: String,
+}
+
+struct WithoutClone : Arbitrary {
+    count: u8,
 }
 
 enum Choice : Arbitrary, Clone, Debug {
@@ -40,4 +44,34 @@ test "all reflected enum shapes generated deterministically" {
         }
     }
     assert_eq(flags, 7)?
+}
+
+test "default record shrinking changes one field at a time" {
+    let source = Sample { count: 8, values: List.from([3]), label: "abc".to_string() }
+    let candidates = source.shrink()
+    assert(candidates.len() > 3)?
+    assert_eq(candidates[0].count, 0)?
+    assert_eq(candidates[0].values[0], 3)?
+    assert_eq(candidates[0].label.as_str(), "abc")?
+    assert_eq(source.count, 8)?
+    assert_eq(source.values[0], 3)?
+    assert_eq(source.label.as_str(), "abc")?
+    assert(WithoutClone { count: 8 }.shrink().is_empty())?
+}
+
+test "default enum shrinking preserves the selected variant" {
+    let choices = Choice.Pair(8, true).shrink()
+    if let Choice.Pair(n, b) = choices[0] {
+        assert_eq(n, 0)?
+        assert_eq(b, true)?
+    } else {
+        panic("wrong variant")
+    }
+    let named = Choice.Text { content: "abc".to_string() }.shrink()
+    if let Choice.Text { content } = named[0] {
+        assert(content.is_empty())?
+    } else {
+        panic("wrong variant")
+    }
+    assert(Choice.Empty.shrink().is_empty())?
 }

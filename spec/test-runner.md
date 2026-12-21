@@ -568,8 +568,10 @@ example is an ordinary program with no dispatcher to return an error.
 - **Flaky tests & seeds (#1222):** `--repeat N`, `--repeat-until-fail`, `#[retries(n)]` reporting retry-passing tests as `flaky`, `--no-retries`, `--fail-on-flaky`, and `--seed <n>` exposed as `CARROT_TEST_SEED` / `testing.seed()`.
 - **Property tests (#1223, #608):** `#[property(cases: N)]`, `std.testing.Gen`, and `interface Arbitrary` with
   `arbitrary` and `shrink` implementations. `struct T : Arbitrary, Clone, Debug` and
-  `enum T : Arbitrary, Clone, Debug` derive the generator through field and variant reflection. The property runner
-  reports a failing case seed and a greedily reduced counterexample. It replays seeds saved in the source file's
+  `enum T : Arbitrary, Clone, Debug` derive the generator through field and variant reflection. Their default
+  shrinker tries one field at a time in declaration order, keeping the other fields and, for enums, the variant.
+  Override `shrink` for types with application-specific invariants. The property runner reports a failing case
+  seed and a greedily reduced counterexample. It replays seeds saved in the source file's
   sibling `regressions/` directory before trying new cases, even when the run's `--seed` changes.
   `tests/m10_test_runner/property_derived.ct` exercises reflection; `carrot_test_driver check_testing_features`
   checks a failing shrink and regression replay.

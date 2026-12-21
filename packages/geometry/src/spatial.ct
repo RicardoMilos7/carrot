@@ -1,0 +1,428 @@
+//! Rebuild-on-query point and rectangle indexes, storing stable application IDs.
+
+priv use primitives.{Point2, Rect}
+
+priv enum Mode : Copy, Clone {
+    Kd,
+    Quad,
+    Packed,
+}
+
+priv struct Item : Copy, Clone {
+    id: usize,
+    bounds: Rect,
+}
+
+priv struct Node {
+    bounds: Rect,
+    slots: List<usize>,
+    children: List<usize>,
+}
+
+struct Neighbor : Copy, Clone, Eq, Debug {
+    id: usize,
+    distance: f64,
+}
+
+priv struct Index {
+    items: List<Item>,
+    positions: Map<usize, usize>,
+    nodes: List<Node>,
+    root: Option<usize>,
+    dirty: bool,
+    mode: Mode,
+}
+
+Index {
+    fn new(mode: Mode): Index {
+        Index {
+            items: List<Item>.new(),
+            positions: Map<usize, usize>.new(),
+            nodes: List<Node>.new(),
+            root: Option.None,
+            dirty: false,
+            mode,
+        }
+    }
+
+    fn insert(&mut self, id: usize, bounds: Rect): bool {
+        if !bounds.valid() || self.positions.contains_key(&id) {
+            return false
+        }
+        let at = self.items.len()
+        self.items.push(Item { id, bounds })
+        let _ = self.positions.insert(id, at)
+        self.dirty = true
+        true
+    }
+
+    fn remove(&mut self, id: usize): bool {
+        let at = self.positions.remove(&id) orelse return false
+        let _ = self.items.swap_remove(at)
+        if at < self.items.len() {
+            let moved = self.items[at].id
+            let _ = self.positions.insert(moved, at)
+        }
+        self.dirty = true
+        true
+    }
+
+    fn rebuild(&mut self) {
+        if !self.dirty {
+            return
+        }
+        self.nodes.clear()
+        if self.items.is_empty() {
+            self.root = Option.None
+        } else {
+            let mut ids = List<usize>.with_capacity(self.items.len())
+            for i in 0..self.items.len() {
+                ids.push(i)
+            }
+            let root = match self.mode {
+                Mode.Kd => build_kd(&self.items, &mut self.nodes, ids, 0),
+                Mode.Quad => build_quad(&self.items, &mut self.nodes, ids, 0),
+                Mode.Packed => build_packed(&self.items, &mut self.nodes, ids),
+            }
+            self.root = Option.Some(root)
+        }
+        self.dirty = false
+    }
+
+    fn range(&mut self, bounds: Rect): List<usize> {
+        let mut result = List<usize>.new()
+        if !bounds.valid() {
+            return result
+        }
+        self.rebuild()
+        if let Option.Some(root) = self.root {
+            let mut work = List<usize>.new()
+            work.push(root)
+            while let Option.Some(at) = work.pop() {
+                let node = &self.nodes[at]
+                if !node.bounds.intersects(bounds) {
+                    continue
+                }
+                for id in node.slots.iter() {
+                    let item = self.items[id]
+                    if item.bounds.intersects(bounds) {
+                        result.push(item.id)
+                    }
+                }
+                for child in node.children.iter() {
+                    work.push(child)
+                }
+            }
+        }
+        result.sort()
+        result
+    }
+
+    fn nearest(&mut self, point: Point2): Option<Neighbor> {
+        if !point.valid() {
+            return Option.None
+        }
+        self.rebuild()
+        let root = self.root?
+        let mut answer: Option<Neighbor> = Option.None
+        let mut work = List<usize>.new()
+        work.push(root)
+        while let Option.Some(at) = work.pop() {
+            let node = &self.nodes[at]
+            let min = node.bounds.distance(point)
+            if answer.is_some_and(|best| min > best.distance) {
+                continue
+            }
+            for id in node.slots.iter() {
+                let item = self.items[id]
+                let distance = item.bounds.distance(point)
+                if answer.is_none_or(|best|
+                    distance < best.distance || (distance == best.distance && item.id < best.id)) {
+                    answer = Option.Some(Neighbor { id: item.id, distance })
+                }
+            }
+            let mut closest: Option<usize> = Option.None
+            let mut distance = f64.INFINITY
+            // Process the closest child first so its result can prune siblings.
+            for child in node.children.iter() {
+                let bound = self.nodes[child].bounds.distance(point)
+                if answer.is_some_and(|best| bound > best.distance) {
+                    continue
+                }
+                if bound < distance {
+                    if let Option.Some(old) = closest {
+                        work.push(old)
+                    }
+                    closest = Option.Some(child)
+                    distance = bound
+                } else {
+                    work.push(child)
+                }
+            }
+            if let Option.Some(child) = closest {
+                work.push(child)
+            }
+        }
+        answer
+    }
+}
+
+priv fn bounds_of(items: &List<Item>, ids: &List<usize>): Rect {
+    let mut bounds = items[ids[0]].bounds
+    for at in ids.iter() {
+        bounds = bounds.union(items[at].bounds)
+    }
+    bounds
+}
+
+priv fn leaf(nodes: &mut List<Node>, slots: List<usize>, bounds: Rect): usize {
+    let at = nodes.len()
+    nodes.push(Node { bounds, slots, children: List<usize>.new() })
+    at
+}
+
+priv fn branch(nodes: &mut List<Node>, children: List<usize>, bounds: Rect): usize {
+    let at = nodes.len()
+    nodes.push(Node { bounds, slots: List<usize>.new(), children })
+    at
+}
+
+priv fn build_kd(items: &List<Item>, nodes: &mut List<Node>, ids: List<usize>, depth: usize): usize {
+    let bounds = bounds_of(items, &ids)
+    if ids.len() <= 8 {
+        return leaf(nodes, ids, bounds)
+    }
+    let mut sorted = ids
+    sorted.sort_by(|a, b| {
+        let x = items[*a].bounds.center()
+        let y = items[*b].bounds.center()
+        let order = if depth % 2 == 0 { x.x.total_cmp(y.x) } else { x.y.total_cmp(y.y) }
+        if order == Ordering.Equal {
+            items[*a].id.cmp(&items[*b].id)
+        } else {
+            order
+        }
+    })
+    let mid = sorted.len() / 2
+    let mut left = List<usize>.with_capacity(mid)
+    let mut right = List<usize>.with_capacity(sorted.len() - mid)
+    for i in 0..sorted.len() {
+        if i < mid {
+            left.push(sorted[i])
+        } else {
+            right.push(sorted[i])
+        }
+    }
+    let a = build_kd(items, nodes, left, depth + 1)
+    let b = build_kd(items, nodes, right, depth + 1)
+    branch(nodes, List.from([a, b]), bounds)
+}
+
+priv fn build_quad(items: &List<Item>, nodes: &mut List<Node>, ids: List<usize>, depth: usize): usize {
+    let bounds = bounds_of(items, &ids)
+    if ids.len() <= 8 || depth >= 24 || bounds.low == bounds.high {
+        return leaf(nodes, ids, bounds)
+    }
+    let middle = bounds.center()
+    let mut bins = List<List<usize>>.with_capacity(4)
+    for _ in 0..4 {
+        bins.push(List<usize>.new())
+    }
+    for at in ids.into_iter() {
+        let point = items[at].bounds.low
+        let mut quadrant: usize = 0
+        if point.x >= middle.x {
+            quadrant += 1
+        }
+        if point.y >= middle.y {
+            quadrant += 2
+        }
+        bins[quadrant].push(at)
+    }
+    let mut children = List<usize>.new()
+    for bin in bins.into_iter() {
+        if !bin.is_empty() {
+            children.push(build_quad(items, nodes, bin, depth + 1))
+        }
+    }
+    branch(nodes, children, bounds)
+}
+
+priv fn build_packed(items: &List<Item>, nodes: &mut List<Node>, ids: List<usize>): usize {
+    let mut sorted = ids
+    sorted.sort_by(|a, b| {
+        let x = items[*a].bounds.center()
+        let y = items[*b].bounds.center()
+        let order = x.x.total_cmp(y.x)
+        if order == Ordering.Equal {
+            x.y.total_cmp(y.y)
+        } else {
+            order
+        }
+    })
+    let mut level = List<usize>.new()
+    let mut at: usize = 0
+    while at < sorted.len() {
+        let end = (at + 8).min(sorted.len())
+        let mut group = List<usize>.with_capacity(end - at)
+        for i in at..end {
+            group.push(sorted[i])
+        }
+        let bounds = bounds_of(items, &group)
+        level.push(leaf(nodes, group, bounds))
+        at = end
+    }
+    while level.len() > 1 {
+        let mut current = List<usize>.new()
+        at = 0
+        while at < level.len() {
+            let end = (at + 8).min(level.len())
+            let mut group = List<usize>.with_capacity(end - at)
+            let mut bounds = nodes[level[at]].bounds
+            for i in at..end {
+                let id = level[i]
+                group.push(id)
+                bounds = bounds.union(nodes[id].bounds)
+            }
+            current.push(branch(nodes, group, bounds))
+            at = end
+        }
+        level = current
+    }
+    level[0]
+}
+
+struct KdTree {
+    priv index: Index,
+}
+struct Quadtree {
+    priv index: Index,
+}
+struct RTree {
+    priv index: Index,
+}
+
+KdTree {
+    fn new(): KdTree {
+        KdTree { index: Index.new(Mode.Kd) }
+    }
+    fn insert(&mut self, id: usize, point: Point2): bool {
+        self.index.insert(id, Rect { low: point, high: point })
+    }
+    fn remove(&mut self, id: usize): bool {
+        self.index.remove(id)
+    }
+    fn range(&mut self, bounds: Rect): List<usize> {
+        self.index.range(bounds)
+    }
+    fn nearest(&mut self, point: Point2): Option<Neighbor> {
+        self.index.nearest(point)
+    }
+    fn len(&self): usize {
+        self.index.items.len()
+    }
+}
+
+Quadtree {
+    fn new(): Quadtree {
+        Quadtree { index: Index.new(Mode.Quad) }
+    }
+    fn insert(&mut self, id: usize, point: Point2): bool {
+        self.index.insert(id, Rect { low: point, high: point })
+    }
+    fn remove(&mut self, id: usize): bool {
+        self.index.remove(id)
+    }
+    fn range(&mut self, bounds: Rect): List<usize> {
+        self.index.range(bounds)
+    }
+    fn nearest(&mut self, point: Point2): Option<Neighbor> {
+        self.index.nearest(point)
+    }
+    fn len(&self): usize {
+        self.index.items.len()
+    }
+}
+
+RTree {
+    fn new(): RTree {
+        RTree { index: Index.new(Mode.Packed) }
+    }
+    fn insert(&mut self, id: usize, bounds: Rect): bool {
+        self.index.insert(id, bounds)
+    }
+    fn remove(&mut self, id: usize): bool {
+        self.index.remove(id)
+    }
+    fn range(&mut self, bounds: Rect): List<usize> {
+        self.index.range(bounds)
+    }
+    fn nearest(&mut self, point: Point2): Option<Neighbor> {
+        self.index.nearest(point)
+    }
+    fn len(&self): usize {
+        self.index.items.len()
+    }
+}
+
+test "all three indexes match a seeded brute force scan after insert and remove" {
+    let mut kd = KdTree.new()
+    let mut quad = Quadtree.new()
+    let mut rt = RTree.new()
+    let mut points = List<Point2>.new()
+    let mut state: u64 = 222
+    for i in 0 as usize..256 {
+        state = (state * 48271) % 2147483647
+        let x = (state % 501) as f64
+        state = (state * 48271) % 2147483647
+        let y = (state % 501) as f64
+        let point = Point2.new(x, y)
+        points.push(point)
+        assert(kd.insert(i, point))?
+        assert(quad.insert(i, point))?
+        assert(rt.insert(i, Rect.new(point, Point2.new(x + 2.0, y + 3.0))))?
+    }
+    assert(!kd.insert(3, points[0]))?
+    for i in 0 as usize..points.len() {
+        if i % 7 == 0 {
+            assert(kd.remove(i))?
+            assert(rt.remove(i))?
+            assert(quad.remove(i))?
+        }
+    }
+    for i in 0 as usize..40 {
+        let start = Point2.new((i * 13 % 450) as f64, (i * 41 % 450) as f64)
+        let bounds = Rect.new(start, Point2.new(start.x + 55.0, start.y + 55.0))
+        let mut expected = List<usize>.new()
+        let mut rectangles = List<usize>.new()
+        let mut closest = Neighbor { id: usize.MAX, distance: f64.INFINITY }
+        let mut closest_box = closest
+        for id in 0..points.len() {
+            if id % 7 == 0 {
+                continue
+            }
+            let point = points[id]
+            let rect = Rect.new(point, Point2.new(point.x + 2.0, point.y + 3.0))
+            if bounds.contains(point) {
+                expected.push(id)
+            }
+            if bounds.intersects(rect) {
+                rectangles.push(id)
+            }
+            let distance = start.distance(point)
+            let rectangle_distance = rect.distance(start)
+            if distance < closest.distance {
+                closest = Neighbor { id, distance }
+            }
+            if rectangle_distance < closest_box.distance {
+                closest_box = Neighbor { id, distance: rectangle_distance }
+            }
+        }
+        assert_eq(kd.range(bounds), expected)?
+        assert_eq(quad.range(bounds), expected)?
+        assert_eq(rt.range(bounds), rectangles)?
+        assert_eq(kd.nearest(start).unwrap(), closest)?
+        assert_eq(quad.nearest(start).unwrap(), closest)?
+        assert_eq(rt.nearest(start).unwrap(), closest_box)?
+    }
+}

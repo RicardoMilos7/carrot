@@ -1,0 +1,11 @@
+use std.testing.Arbitrary
+
+struct Sample : Arbitrary, Clone, Debug {
+    count: u64,
+    active: bool,
+}
+
+#[property(cases: 1)]
+test "shrinks record inputs" (sample: Sample) {
+    assert(sample.count < 10)?
+}

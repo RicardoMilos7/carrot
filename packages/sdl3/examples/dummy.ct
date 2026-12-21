@@ -1,0 +1,60 @@
+use std.env
+
+use sdl3.{Color, Config, Event, Session}
+use sdl3.raw.SDL_FRect
+use tempfile.TempDir
+
+fn main(): Result<()> {
+    env.set("SDL_VIDEO_DRIVER", "dummy")?
+    env.set("SDL_AUDIO_DRIVER", "dummy")?
+    let argv = env.args()
+    let mut sdl = unsafe {
+        if argv.len() > 1 {
+            Session.open_path(argv[1].as_str(), Config.new(audio: true))?
+        } else {
+            Session.open(Config.new(audio: true))?
+        }
+    }
+    let surface = sdl.create_surface(4, 3)?
+    let color = Color.rgba(31, 123, 194)
+    sdl.fill_surface(surface, color)?
+    assert_eq(sdl.pixel(surface, 3, 2)?, color)
+    assert(sdl.pixel(surface, 9, 9).is_err())
+    let temporary = TempDir.new()?
+    let file = temporary.join("test.bmp")
+    sdl.save_bmp(surface, file.as_str())?
+    let decoded = sdl.load_bmp(file.as_str())?
+    assert_eq(sdl.pixel(decoded, 0, 0)?, color)
+    let w = sdl.create_window("SDL3 dummy", 32, 24, hidden: true)?
+    assert_eq(sdl.size(w)?, (32, 24))
+    sdl.create_renderer(w, software: true)?
+    sdl.clear(w, Color.rgba(0, 0, 0))?
+    let rect = SDL_FRect { x: 1.0, y: 1.0, w: 4.0, h: 3.0 }
+    sdl.draw_rect(w, rect, color)?
+    let texture = sdl.texture(w, decoded)?
+    sdl.draw_texture(texture, rect)?
+    sdl.present(w)?
+    sdl.close_window(w)?
+    assert(sdl.size(w).is_err())
+    assert(sdl.close_texture(texture).is_err())
+    sdl.push_wake(73)?
+    let mut wake = false
+    for _ in 0..64 {
+        if let Option.Some(Event.Wake(code)) = sdl.next_event() {
+            wake = code == 73
+            break
+        }
+    }
+    assert(wake)
+    let stream = sdl.audio_stream(48000, 1, 48000, 1)?
+    let pcm = List.from([0 as u8, 0, 1, 0, 255, 255, 236, 127])
+    sdl.write_audio(stream, pcm.as_slice())?
+    sdl.flush_audio(stream)?
+    assert_eq(sdl.take_audio(stream, pcm.len())?, pcm)
+    sdl.close_audio(stream)?
+    assert(sdl.close_audio(stream).is_err())
+    sdl.close_surface(surface)?
+    assert(sdl.close_surface(surface).is_err())
+    println("SDL3 dummy: pixels, BMP, events, renderer and PCM")
+    Result.Ok(())
+}

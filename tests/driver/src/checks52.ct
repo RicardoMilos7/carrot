@@ -409,6 +409,23 @@ fn check_testing_features(_args: &List<String>): i32 {
                 && read_text(reg_file.as_str()).trim() == "42",
             format("expected the saved failure to replay without a duplicate seed:\n{}", replay_output).as_str(),
         )
+
+        let record = format("{}/prop_record.ct", work_path)
+        let record_src: str = embed("programs/tf_property_record.txt")
+        write_text(record.as_str(), record_src)
+        let reduced = run52(
+            carrot.as_str(),
+            &List<String>.from(["test".to_string(), record, "--seed".to_string(), "41".to_string()]),
+            &no_envs,
+        )
+        let reduced_output = both52(&reduced)
+        checker.check(
+            reduced.code == Option.Some(1)
+                && reduced_output.contains("seed=42, shrinks=")
+                && !reduced_output.contains("shrinks=0)")
+                && reduced_output.contains(r"Sample { count: 10, active: false }"),
+            format("expected the default shrinker to reduce both record fields:\n{}", reduced_output).as_str(),
+        )
     }
 
     if !checker.problems.is_empty() {

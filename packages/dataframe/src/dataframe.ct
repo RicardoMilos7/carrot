@@ -1,0 +1,722 @@
+//! Eager, nullable columnar tables. Names and lengths are checked when columns are attached.
+use std.sort.sort_by
+
+priv const MAX_ROWS: usize = 1000000
+priv const MAX_COLUMNS: usize = 256
+priv const MAX_CELLS: usize = 8000000
+
+/// Errors for invalid schemas, conversions, and bounded operations.
+error enum FrameError {
+    Missing(String) "unknown column '{0}'",
+    Duplicate(String) "duplicate column '{0}'",
+    WrongType(String) "column '{0}' has a different type",
+    Length "columns must have the same number of rows",
+    InvalidName "column names must not be empty",
+    InvalidNumber "numeric cells and aggregate results must be finite",
+    NotNumeric(String) "column '{0}' is not numeric",
+    Overflow "integer aggregate does not fit in i64",
+    TooLarge "table exceeds its row, column, or cell limit",
+    Schema "tables have different schemas",
+    Null(String) "column '{0}' has a null in a required field",
+    NoColumns "cannot encode a nonempty table with no columns",
+}
+
+/// Homogeneous buffers; each cell is an inline optional value, not a boxed scalar.
+enum Storage : Clone {
+    Int(List<Option<i64>>),
+    Float(List<Option<f64>>),
+    Bool(List<Option<bool>>),
+    Text(List<Option<String>>),
+}
+
+/// Scalars supported by typed column keys.
+interface Scalar {
+    fn pack(values: List<Option<Self>>): Storage
+    fn snapshot(column: &Storage): Option<List<Option<Self>>>
+    fn at(column: &Storage, row: usize): Option<Option<Self>>
+}
+
+i64 : Scalar {
+    fn pack(values: List<Option<i64>>): Storage {
+        Storage.Int(values)
+    }
+
+    fn snapshot(column: &Storage): Option<List<Option<i64>>> {
+        if let Storage.Int(values) = *column {
+            return Option.Some(values.clone_compact())
+        }
+        Option.None
+    }
+
+    fn at(column: &Storage, row: usize): Option<Option<i64>> {
+        if let Storage.Int(values) = *column {
+            if row < values.len() {
+                return Option.Some(values[row])
+            }
+        }
+        Option.None
+    }
+}
+
+f64 : Scalar {
+    fn pack(values: List<Option<f64>>): Storage {
+        Storage.Float(values)
+    }
+
+    fn snapshot(column: &Storage): Option<List<Option<f64>>> {
+        if let Storage.Float(values) = *column {
+            return Option.Some(values.clone_compact())
+        }
+        Option.None
+    }
+
+    fn at(column: &Storage, row: usize): Option<Option<f64>> {
+        if let Storage.Float(values) = *column {
+            if row < values.len() {
+                return Option.Some(values[row])
+            }
+        }
+        Option.None
+    }
+}
+
+bool : Scalar {
+    fn pack(values: List<Option<bool>>): Storage {
+        Storage.Bool(values)
+    }
+
+    fn snapshot(column: &Storage): Option<List<Option<bool>>> {
+        if let Storage.Bool(values) = *column {
+            return Option.Some(values.clone_compact())
+        }
+        Option.None
+    }
+
+    fn at(column: &Storage, row: usize): Option<Option<bool>> {
+        if let Storage.Bool(values) = *column {
+            if row < values.len() {
+                return Option.Some(values[row])
+            }
+        }
+        Option.None
+    }
+}
+
+String : Scalar {
+    fn pack(values: List<Option<String>>): Storage {
+        Storage.Text(values)
+    }
+
+    fn snapshot(column: &Storage): Option<List<Option<String>>> {
+        if let Storage.Text(values) = *column {
+            return Option.Some(values.clone_compact())
+        }
+        Option.None
+    }
+
+    fn at(column: &Storage, row: usize): Option<Option<String>> {
+        if let Storage.Text(values) = *column {
+            if row < values.len() {
+                return Option.Some(values[row].clone())
+            }
+        }
+        Option.None
+    }
+}
+
+/// A name paired with a scalar type. A fabricated key of the wrong type is rejected against the table schema.
+///
+/// ```
+/// # use dataframe.{Key, Table}
+/// let mut frame = Table.new()
+/// let id = Key<i64>.new("id")
+/// frame.add(&id, List.from([Option.Some(7)])).unwrap()
+/// assert_eq(frame.column(&id).unwrap()[0], Option.Some(7))
+/// ```
+struct Key<T> : Clone {
+    priv name: String,
+}
+
+Key<T> {
+    /// Names a column whose non-null cells have type `T`.
+    fn new(name: str): Key<T> {
+        Key { name: name.to_string() }
+    }
+
+    /// The column name.
+    fn name(&self): str {
+        self.name.as_str()
+    }
+}
+
+priv struct NamedColumn : Clone {
+    name: String,
+    values: Storage,
+}
+
+/// An owned columnar table. Operations are eager and preserve input order unless sorting is requested.
+struct Table : Clone {
+    priv columns: List<NamedColumn>,
+    priv rows: usize,
+}
+
+priv fn gather<T: Clone>(values: &List<Option<T>>, rows: [Option<usize>]): List<Option<T>> {
+    let mut out = List<Option<T>>.with_capacity(rows.len())
+    for row in rows {
+        if let Option.Some(index) = row {
+            out.push(values[index].clone())
+        } else {
+            out.push(Option.None)
+        }
+    }
+    out
+}
+
+priv fn append<T: Clone>(lhs: &List<Option<T>>, rhs: &List<Option<T>>): List<Option<T>> {
+    let mut out = List<Option<T>>.with_capacity(lhs.len() + rhs.len())
+    out.extend_from_slice(lhs.as_slice())
+    out.extend_from_slice(rhs.as_slice())
+    out
+}
+
+// Compare nulls last in either direction, without converting exact integers to floats.
+priv fn compare<T: Ord>(a: &Option<T>, b: &Option<T>, descending: bool): Ordering {
+    match *a {
+        Option.None => if b.is_none() { Ordering.Equal } else { Ordering.Greater }
+        Option.Some(lhs) => match *b {
+            Option.None => Ordering.Less,
+            Option.Some(rhs) => if descending { rhs.cmp(&lhs) } else { lhs.cmp(&rhs) }
+        }
+    }
+}
+
+priv fn compare_float(a: Option<f64>, b: Option<f64>, descending: bool): Ordering {
+    match a {
+        Option.None => if b.is_none() { Ordering.Equal } else { Ordering.Greater }
+        Option.Some(lhs) => match b {
+            Option.None => Ordering.Less,
+            Option.Some(rhs) => if descending { rhs.total_cmp(lhs) } else { lhs.total_cmp(rhs) }
+        }
+    }
+}
+
+Storage {
+    priv fn len(&self): usize {
+        match *self {
+            Storage.Int(values) => values.len(),
+            Storage.Float(values) => values.len(),
+            Storage.Bool(values) => values.len(),
+            Storage.Text(values) => values.len(),
+        }
+    }
+
+    priv fn kind(&self): i32 {
+        match *self {
+            Storage.Int(_) => 0,
+            Storage.Float(_) => 1,
+            Storage.Bool(_) => 2,
+            Storage.Text(_) => 3,
+        }
+    }
+
+    priv fn take_rows(&self, rows: [Option<usize>]): Storage {
+        match *self {
+            Storage.Int(values) => Storage.Int(gather(&values, rows)),
+            Storage.Float(values) => Storage.Float(gather(&values, rows)),
+            Storage.Bool(values) => Storage.Bool(gather(&values, rows)),
+            Storage.Text(values) => Storage.Text(gather(&values, rows)),
+        }
+    }
+
+    priv fn compare_at(&self, a: usize, b: usize, descending: bool): Ordering {
+        match *self {
+            Storage.Int(values) => compare(&values[a], &values[b], descending),
+            Storage.Float(values) => compare_float(values[a], values[b], descending),
+            Storage.Bool(values) => compare(&values[a], &values[b], descending),
+            Storage.Text(values) => compare(&values[a], &values[b], descending),
+        }
+    }
+
+    priv fn concatenated(&self, right: &Storage): Result<Storage, FrameError> {
+        match *self {
+            Storage.Int(left) => if let Storage.Int(values) = *right {
+                return Result.Ok(Storage.Int(append(&left, &values)))
+            }
+            Storage.Float(left) => if let Storage.Float(values) = *right {
+                return Result.Ok(Storage.Float(append(&left, &values)))
+            }
+            Storage.Bool(left) => if let Storage.Bool(values) = *right {
+                return Result.Ok(Storage.Bool(append(&left, &values)))
+            }
+            Storage.Text(left) => if let Storage.Text(values) = *right {
+                return Result.Ok(Storage.Text(append(&left, &values)))
+            }
+        }
+        Result.Err(FrameError.Schema)
+    }
+
+    priv fn valid(&self): bool {
+        if let Storage.Float(values) = *self {
+            for cell in values.iter() {
+                if let Option.Some(value) = cell {
+                    if !value.is_finite() {
+                        return false
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+priv fn fits(rows: usize, cols: usize): bool {
+    rows <= MAX_ROWS && cols <= MAX_COLUMNS && (cols == 0 || rows <= MAX_CELLS / cols)
+}
+
+Table {
+    /// Starts with no columns and no rows.
+    fn new(): Table {
+        Table { columns: List.new(), rows: 0 }
+    }
+
+    /// Number of rows, including rows of an empty projection.
+    fn len(&self): usize {
+        self.rows
+    }
+
+    /// Column names, in projection order.
+    fn names(&self): List<String> {
+        let mut names = List<String>.with_capacity(self.columns.len())
+        for col in self.columns.iter() {
+            names.push(col.name.clone())
+        }
+        names
+    }
+
+    priv fn find(&self, name: str): Result<usize, FrameError> {
+        for i in 0..self.columns.len() {
+            if self.columns[i].name.as_str() == name {
+                return Result.Ok(i)
+            }
+        }
+        Result.Err(FrameError.Missing(name.to_string()))
+    }
+
+    priv fn push_column(&mut self, name: str, values: Storage): Result<(), FrameError> {
+        if name.len() == 0 {
+            return Result.Err(FrameError.InvalidName)
+        }
+        if self.find(name).is_ok() {
+            return Result.Err(FrameError.Duplicate(name.to_string()))
+        }
+        let count = values.len()
+        if (!self.columns.is_empty() || self.rows != 0) && count != self.rows {
+            return Result.Err(FrameError.Length)
+        }
+        if !fits(count, self.columns.len() + 1) {
+            return Result.Err(FrameError.TooLarge)
+        }
+        if !values.valid() {
+            return Result.Err(FrameError.InvalidNumber)
+        }
+        self.columns.push(NamedColumn { name: name.to_string(), values })
+        self.rows = count
+        Result.Ok(())
+    }
+
+    /// Attaches a new column of exactly the scalar type of its key.
+    fn add<T: Scalar>(&mut self, key: &Key<T>, values: List<Option<T>>): Result<(), FrameError> {
+        self.push_column(key.name(), T.pack(values))
+    }
+
+    /// Copies the nullable cells into a typed list. Unknown names and mismatched types return errors.
+    fn column<T: Scalar>(&self, key: &Key<T>): Result<List<Option<T>>, FrameError> {
+        let id = self.find(key.name())?
+        if let Option.Some(values) = T.snapshot(&self.columns[id].values) {
+            return Result.Ok(values)
+        }
+        Result.Err(FrameError.WrongType(key.name.clone()))
+    }
+
+    /// Projects columns into the requested order; repeated names are not allowed.
+    fn select(&self, names: [String]): Result<Table, FrameError> {
+        let mut out = Table { columns: List.new(), rows: self.rows }
+        for name in names {
+            let id = self.find(name.as_str())?
+            if out.find(name.as_str()).is_ok() {
+                return Result.Err(FrameError.Duplicate(name.clone()))
+            }
+            out.columns.push(self.columns[id].clone())
+        }
+        Result.Ok(out)
+    }
+
+    priv fn take_rows(&self, rows: [Option<usize>]): Table {
+        let mut out = Table { columns: List.new(), rows: rows.len() }
+        for col in self.columns.iter() {
+            out.columns.push(NamedColumn { name: col.name.clone(), values: col.values.take_rows(rows) })
+        }
+        out
+    }
+
+    /// Keeps rows for which the typed predicate returns true. The predicate also sees nulls.
+    fn filter<T: Scalar, F: FnMut(&Option<T>): bool>(&self, key: &Key<T>, keep: F): Result<Table, FrameError> {
+        let values = self.column(key)?
+        let mut rows = List<Option<usize>>.new()
+        // The callback may have mutable captures even if this particular instance does not.
+        // lint: allow(unused_mut)
+        let mut predicate = keep
+        for i in 0..values.len() {
+            if predicate(&values[i]) {
+                rows.push(Option.Some(i))
+            }
+        }
+        Result.Ok(self.take_rows(rows.as_slice()))
+    }
+
+    /// Sorts stably by a named column. Nulls always sort last.
+    fn sorted(&self, name: str, descending: bool = false): Result<Table, FrameError> {
+        let id = self.find(name)?
+        let mut ids = List<usize>.with_capacity(self.rows)
+        for i in 0..self.rows {
+            ids.push(i)
+        }
+        let values = &self.columns[id].values
+        ids.sort_by(|a, b| values.compare_at(*a, *b, descending))
+        let mut rows = List<Option<usize>>.with_capacity(ids.len())
+        for row in ids.iter() {
+            rows.push(Option.Some(row))
+        }
+        Result.Ok(self.take_rows(rows.as_slice()))
+    }
+
+    /// Vertically concatenates equal schemas, preserving left rows before right rows.
+    fn concat(&self, right: &Table): Result<Table, FrameError> {
+        if self.columns.len() != right.columns.len() {
+            return Result.Err(FrameError.Schema)
+        }
+        let rows = self.rows + right.rows
+        if !fits(rows, self.columns.len()) {
+            return Result.Err(FrameError.TooLarge)
+        }
+        let mut out = Table { columns: List.new(), rows }
+        for i in 0..self.columns.len() {
+            let left = &self.columns[i]
+            let other = &right.columns[i]
+            if left.name != other.name || left.values.kind() != other.values.kind() {
+                return Result.Err(FrameError.Schema)
+            }
+            out.columns.push(NamedColumn { name: left.name.clone(), values: left.values.concatenated(&other.values)? })
+        }
+        Result.Ok(out)
+    }
+}
+
+/// The numeric operations; Count is also available on text and boolean columns.
+enum Aggregate : Copy, Clone, Eq, Debug {
+    Sum,
+    Mean,
+    Min,
+    Max,
+    Count,
+}
+
+/// One requested summary column, with a source and a distinct output name.
+struct Measure {
+    column: String,
+    output: String,
+    operation: Aggregate,
+}
+
+Measure {
+    /// Summarizes one column and gives the result a distinct name.
+    fn new(column: str, operation: Aggregate, output: str): Measure {
+        Measure { column: column.to_string(), output: output.to_string(), operation }
+    }
+}
+
+priv struct IntStats : Copy, Clone {
+    count: i64,
+    sum: i128,
+    min: i64,
+    max: i64,
+}
+
+priv struct FloatStats : Copy, Clone {
+    count: i64,
+    sum: f64,
+    mean: f64,
+    min: f64,
+    max: f64,
+}
+
+priv fn count_cells<T: Clone>(values: &List<Option<T>>, at: [usize], groups: usize): Storage {
+    let mut counts = List<i64>.with_capacity(groups)
+    for _ in 0..groups {
+        counts.push(0)
+    }
+    for i in 0..values.len() {
+        if values[i].is_some() {
+            counts[at[i]] += 1
+        }
+    }
+    let mut out = List<Option<i64>>.with_capacity(groups)
+    for count in counts.iter() {
+        out.push(Option.Some(count))
+    }
+    Storage.Int(out)
+}
+
+priv fn aggregate_int(values: &List<Option<i64>>, at: [usize], groups: usize, op: Aggregate): Result<
+    Storage,
+    FrameError,
+> {
+    let mut all = List<IntStats>.with_capacity(groups)
+    for _ in 0..groups {
+        all.push(IntStats { count: 0, sum: 0, min: i64.MAX, max: i64.MIN })
+    }
+    for i in 0..values.len() {
+        if let Option.Some(value) = values[i] {
+            let item = &mut all[at[i]]
+            item.count += 1
+            item.sum += value as i128
+            item.min = item.min.min(value)
+            item.max = item.max.max(value)
+        }
+    }
+    if op == Aggregate.Mean {
+        let mut means = List<Option<f64>>.with_capacity(groups)
+        for item in all.iter() {
+            means.push(if item.count == 0 { Option.None } else { Option.Some(item.sum as f64 / item.count as f64) })
+        }
+        return Result.Ok(Storage.Float(means))
+    }
+    let mut out = List<Option<i64>>.with_capacity(groups)
+    for item in all.iter() {
+        if item.count == 0 {
+            out.push(Option.None)
+        } else {
+            let value = match op {
+                Aggregate.Sum => {
+                    if item.sum < i64.MIN as i128 || item.sum > i64.MAX as i128 {
+                        return Result.Err(FrameError.Overflow)
+                    }
+                    item.sum as i64
+                }
+                Aggregate.Min => item.min,
+                Aggregate.Max => item.max,
+                _ => item.count,
+            }
+            out.push(Option.Some(value))
+        }
+    }
+    Result.Ok(Storage.Int(out))
+}
+
+priv fn aggregate_float(values: &List<Option<f64>>, at: [usize], groups: usize, op: Aggregate): Result<
+    Storage,
+    FrameError,
+> {
+    let mut all = List<FloatStats>.with_capacity(groups)
+    for _ in 0..groups {
+        all.push(FloatStats { count: 0, sum: 0.0, mean: 0.0, min: f64.MAX, max: -f64.MAX })
+    }
+    for i in 0..values.len() {
+        if let Option.Some(value) = values[i] {
+            let item = &mut all[at[i]]
+            item.count += 1
+            item.sum += value
+            let count = item.count as f64
+            // Weight each term before addition so two maximum finite values still have a finite mean.
+            item.mean = item.mean * ((count - 1.0) / count) + value / count
+            item.min = item.min.min(value)
+            item.max = item.max.max(value)
+        }
+    }
+    let mut out = List<Option<f64>>.with_capacity(groups)
+    for item in all.iter() {
+        if item.count == 0 {
+            out.push(Option.None)
+        } else {
+            let value = match op {
+                Aggregate.Sum => item.sum,
+                Aggregate.Mean => item.mean,
+                Aggregate.Min => item.min,
+                Aggregate.Max => item.max,
+                _ => item.count as f64,
+            }
+            if !value.is_finite() {
+                return Result.Err(FrameError.InvalidNumber)
+            }
+            out.push(Option.Some(value))
+        }
+    }
+    Result.Ok(Storage.Float(out))
+}
+
+Storage {
+    priv fn reduce(&self, measure: &Measure, at: [usize], groups: usize): Result<Storage, FrameError> {
+        if measure.operation == Aggregate.Count {
+            return Result.Ok(
+                match *self {
+                    Storage.Int(values) => count_cells(&values, at, groups),
+                    Storage.Float(values) => count_cells(&values, at, groups),
+                    Storage.Bool(values) => count_cells(&values, at, groups),
+                    Storage.Text(values) => count_cells(&values, at, groups),
+                },
+            )
+        }
+        match *self {
+            Storage.Int(values) => aggregate_int(&values, at, groups, measure.operation),
+            Storage.Float(values) => aggregate_float(&values, at, groups, measure.operation),
+            _ => Result.Err(FrameError.NotNumeric(measure.column.clone())),
+        }
+    }
+}
+
+Table {
+    /// Groups equal keys in first-seen order, with all null keys forming one group.
+    /// Aggregates ignore null cells; Count returns zero and other operations return null for an all-null group.
+    fn group_by<T: Scalar + Clone + Eq + Hash>(&self, key: &Key<T>, measures: [Measure]): Result<Table, FrameError> {
+        let values = self.column(key)?
+        let mut groups = Map<Option<T>, usize>.new()
+        let mut first = List<Option<usize>>.new()
+        let mut at = List<usize>.with_capacity(values.len())
+        for i in 0..values.len() {
+            let id = *groups.get_or_insert(values[i].clone(), first.len())
+            if id == first.len() {
+                first.push(Option.Some(i))
+            }
+            at.push(id)
+        }
+        if !fits(first.len(), measures.len() + 1) {
+            return Result.Err(FrameError.TooLarge)
+        }
+        let id = self.find(key.name())?
+        let mut out = Table.new()
+        out.push_column(key.name(), self.columns[id].values.take_rows(first.as_slice()))?
+        for measure in measures {
+            let value_id = self.find(measure.column.as_str())?
+            let result = self.columns[value_id].values.reduce(&measure, at.as_slice(), first.len())?
+            out.push_column(measure.output.as_str(), result)?
+        }
+        Result.Ok(out)
+    }
+
+    /// Inner join on two typed keys. Null keys never match. Duplicates multiply in left then right input order.
+    /// The right key is omitted; a prefix can distinguish the other right columns.
+    fn inner_join<T: Scalar + Clone + Eq + Hash>(
+        &self,
+        right: &Table,
+        left_key: &Key<T>,
+        right_key: &Key<T>,
+        prefix: str = "",
+    ): Result<Table, FrameError> {
+        self.join_rows(right, left_key, right_key, prefix, false)
+    }
+
+    /// Left join. Unmatched right cells are null, and every left row is kept once or for each right match.
+    fn left_join<T: Scalar + Clone + Eq + Hash>(
+        &self,
+        right: &Table,
+        left_key: &Key<T>,
+        right_key: &Key<T>,
+        prefix: str = "",
+    ): Result<Table, FrameError> {
+        self.join_rows(right, left_key, right_key, prefix, true)
+    }
+
+    priv fn join_rows<T: Scalar + Clone + Eq + Hash>(
+        &self,
+        right: &Table,
+        left_key: &Key<T>,
+        right_key: &Key<T>,
+        prefix: str,
+        keep_left: bool,
+    ): Result<Table, FrameError> {
+        let left_keys = self.column(left_key)?
+        let right_keys = right.column(right_key)?
+        let width = self.columns.len() + right.columns.len() - 1
+        if !fits(0, width) {
+            return Result.Err(FrameError.TooLarge)
+        }
+        for col in right.columns.iter() {
+            if col.name.as_str() != right_key.name() {
+                let name = format("{}{}", prefix, col.name)
+                if self.find(name.as_str()).is_ok() {
+                    return Result.Err(FrameError.Duplicate(name))
+                }
+            }
+        }
+        let mut lookup = Map<T, List<usize>>.new()
+        for i in 0..right_keys.len() {
+            if let Option.Some(value) = right_keys[i].clone() {
+                lookup.get_or_insert(value, List.new()).push(i)
+            }
+        }
+        let mut left_rows = List<Option<usize>>.new()
+        let mut right_rows = List<Option<usize>>.new()
+        for i in 0..left_keys.len() {
+            if let Option.Some(value) = left_keys[i].clone() {
+                if let Option.Some(matches) = lookup.get(&value) {
+                    if !fits(left_rows.len() + matches.len(), width) {
+                        return Result.Err(FrameError.TooLarge)
+                    }
+                    for row in matches.iter() {
+                        left_rows.push(Option.Some(i))
+                        right_rows.push(Option.Some(row))
+                    }
+                    continue
+                }
+            }
+            if keep_left {
+                if !fits(left_rows.len() + 1, width) {
+                    return Result.Err(FrameError.TooLarge)
+                }
+                left_rows.push(Option.Some(i))
+                right_rows.push(Option.None)
+            }
+        }
+        let mut out = self.take_rows(left_rows.as_slice())
+        for col in right.columns.iter() {
+            if col.name.as_str() != right_key.name() {
+                let name = format("{}{}", prefix, col.name)
+                out.push_column(name.as_str(), col.values.take_rows(right_rows.as_slice()))?
+            }
+        }
+        Result.Ok(out)
+    }
+}
+
+test "group order and left join distinguish null from duplicate keys" {
+    let key = Key<i64>.new("id")
+    let units = Key<i64>.new("units")
+    let mut t = Table.new()
+    t.add(&key, List.from([Option.Some(7), Option.None, Option.Some(7), Option.Some(2)]))?
+    t.add(&units, List.from([Option.Some(3), Option.None, Option.Some(5), Option.Some(8)]))?
+    let groups = t.group_by(
+        &key,
+        [Measure.new("units", Aggregate.Sum, "total"), Measure.new("units", Aggregate.Count, "count")][0..2],
+    )?
+    assert_eq(groups.column(&key)?, List.from([Option.Some(7), Option.None, Option.Some(2)]))?
+    assert_eq(groups.column(&Key<i64>.new("total"))?, List.from([Option.Some(8), Option.None, Option.Some(8)]))?
+    assert_eq(groups.column(&Key<i64>.new("count"))?, List.from([Option.Some(2), Option.Some(0), Option.Some(1)]))?
+    let left = t.left_join(&t, &key, &key, "rhs_")?
+    assert_eq(left.len(), 6)?
+    assert(left.column(&Key<i64>.new("rhs_units"))?[2].is_none())?
+    assert_eq(t.inner_join(&t, &key, &key, "rhs_")?.len(), 5)?
+    assert(t.inner_join(&t, &key, &key).is_err())?
+}
+
+test "typed columns and schema errors" {
+    let score = Key<i64>.new("score")
+    let mut t = Table.new()
+    t.add(&score, List.from([Option.Some(3), Option.None, Option.Some(2)]))?
+    assert_eq(t.column(&score)?[0], Option.Some(3))?
+    assert(t.column(&Key<String>.new("score")).is_err())?
+    assert(t.add(&Key<bool>.new("active"), List.new()).is_err())?
+    let picked = t.filter(&score, |cell| cell.is_some())?.sorted("score")?
+    assert_eq(picked.len(), 2)?
+    assert_eq(picked.column(&score)?, List.from([Option.Some(2), Option.Some(3)]))?
+    assert_eq(t.concat(&picked)?.len(), 5)?
+}

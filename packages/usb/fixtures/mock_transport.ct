@@ -1,0 +1,24 @@
+//! Run with an absolute path to the mock_libusb fixture, not a real USB backend.
+use usb
+
+fn main(): Result<()> {
+    let args = env.args()
+    assert_eq(args.len(), 2)
+    let ctx = unsafe { usb.Context.open_library(args[1].as_str()) }?
+    let devices = ctx.devices()?
+    assert_eq(devices.len(), 1)
+    assert_eq((devices[0].bus, devices[0].address, devices[0].descriptor.vendor_id), (1, 2, 0xcafe))
+    let mut handle = ctx.open_by_ids(0xcafe, 0xf00d)?
+    handle.configure(1)?
+    handle.claim(0)?
+    handle.alternate(0, 1)?
+    handle.clear_halt(0x81)?
+    assert_eq(handle.string_descriptor(3, 0x0409, 20)?.as_str(), "Z")
+    assert_eq(handle.bulk_read(0x81, 8, 20)?[0], 0x42)
+    assert_eq(handle.interrupt_write(1, "X".as_bytes(), 20)?, 1)
+    assert(handle.bulk_read(0x82, 8, 20).err().unwrap() == usb.UsbError.Stall)
+    handle.release(0)?
+    handle.reset()?
+    println("mock USB transport passed")
+    Result.Ok(())
+}

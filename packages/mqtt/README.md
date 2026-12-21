@@ -1,0 +1,43 @@
+# MQTT client
+
+`use mqtt` for MQTT 3.1.1 and MQTT 5.0 over a caller-owned byte transport.
+Start `Client<TcpStream>.new(ConnectOptions.new(Version.V311, "device"))`,
+then call `connect(mqtt.tcp(address)?)`. For verified TLS use `tls_tcp`
+and a client instantiated for its returned TLS stream. For a WebSocket broker
+use `Client<WsTransport>` and `WsTransport.open`, which requires the
+negotiated `mqtt` subprotocol and only exchanges binary messages.
+The underlying WebSocket package currently supports `ws://`, not `wss://`.
+Use a verified TCP/TLS stream where confidentiality is required.
+
+- Configure through the public fields of `ConnectOptions`: protocol
+  version, clean start, keep alive, MQTT 5 expiry and topic alias limits,
+  property pairs, and optional last will.
+- `publish`, `subscribe`, `unsubscribe`, `ping` initiate operations;
+  `poll` drives replies and inbound messages. Distinguish broker reason
+  codes from transport failures. The caller schedules pings alongside
+  the returned negotiated `keep_alive` and sets stream read deadlines.
+- QoS 0 delivers without acknowledgement; QoS 1 supports acknowledgement
+  and replay; QoS 2 follows PUBREC/PUBREL/PUBCOMP and suppresses duplicate
+  delivery within a live process. Set `Publish.retain` for retained publishes.
+  MQTT 5 inbound topic aliases resolve per connection; outbound aliases
+  are validated against the peer and replays send full topic names.
+- `poll_with_reconnect` retries transport failures using a caller-supplied
+  opener and bounded exponential backoff. A reconnect keeps in-flight
+  IDs for a resumed broker session, or reestablishes subscriptions and
+  republishes pending messages if the broker lost the session. That
+  fresh-session policy can redeliver an application message. State is
+  held in memory; no state file, broker discovery, or authentication
+  exchange runs automatically.
+- Packets, topic aliases, properties, and pending work are bounded.
+  A protocol error terminates the transport instead of resynchronizing
+  untrusted bytes.
+
+Run the fixture-driven TCP and WebSocket broker exchanges, v5 properties and
+QoS 2, v3.1.1 session replay, and negative framing tests:
+
+```sh
+carrot test --offline --lib packages/mqtt
+```
+
+[MQTT v3.1.1](https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html)
+| [MQTT v5.0](https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html)

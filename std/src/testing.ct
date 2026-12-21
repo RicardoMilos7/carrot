@@ -2557,7 +2557,8 @@ fn save_regression_seed(dir: str, name: str, seed: u64) {
 
 /// Property-based generator & shrinker interface (#1223).
 /// Structs and enums implementing `Arbitrary` without a custom `arbitrary` body automatically use reflection
-/// over `Self.fields` / `Self.variants`.
+/// over `Self.fields` / `Self.variants`. The default shrinker for clonable types tries one field at a time,
+/// keeping the other fields and the active enum variant unchanged.
 ///
 /// ```carrot,no_run
 /// let _ = std.testing.seed()
@@ -2589,17 +2590,50 @@ interface Arbitrary {
             Self { for f in Self.fields { .{f.name}: f.Type.arbitrary(g) } }
         }
     }
-    /// Testing helper shrink.
-    ///
-    /// `ignore
-    /// // See std.testing.shrink
-    /// `
+    /// Produces smaller inputs for a failing property. The default tries fields in declaration order, retaining
+    /// the input's other fields and, for an enum, its current variant. A custom invariant may require an override.
     ///
     /// ```carrot,no_run
     /// let _ = std.testing.seed()
     /// ```
     fn shrink(&self): List<Self> {
-        List.new()
+        let mut out: List<Self> = List.new()
+        if Self.kind == TypeKind.Struct && implements<Self, Clone>() {
+            for field in Self.fields {
+                if implements<field.Type, Arbitrary>() {
+                    for smaller in self.{field.name}.shrink().into_iter() {
+                        let mut candidate: Self = (*self).clone()
+                        candidate.{field.name} = smaller
+                        out.push(candidate)
+                    }
+                }
+            }
+        }
+        if Self.kind == TypeKind.Enum && implements<Self, Clone>() {
+            for v in Self.variants {
+                if let Self.{v.name}(payload) = *self {
+                    for field in v.fields {
+                        if implements<field.Type, Arbitrary>() {
+                            for smaller in payload.{field.name}.shrink().into_iter() {
+                                let candidate = Self.{v.name} {
+                                    for member in v.fields {
+                                        .{member.name}: if member.index == field.index {
+                                            smaller
+                                        } else if implements<member.Type, Clone>() {
+                                            payload.{member.name}.clone()
+                                        } else {
+                                            return out
+                                        },
+                                    },
+                                }
+                                out.push(candidate)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 }
 

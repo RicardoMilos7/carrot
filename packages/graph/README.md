@@ -29,7 +29,8 @@ fn main(): Result<()> {
     let b = routes.add_node("B".to_string())
     let _ = routes.add_edge(a, b, 3.0, ())?
     let path = routes.dijkstra(a)?.path_to(b)
-    assert(path.is_some())?
+    assert(path.is_some())
+    Result.Ok(())
 }
 ```
 
