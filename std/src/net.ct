@@ -1520,9 +1520,9 @@ TcpStream {
     ///
     /// ```
     /// # use std.net.TcpStream
-    /// unsafe fn take_verified(fd: i64): Result<TcpStream, IoError> {
-    ///     unsafe { TcpStream.adopt_linux_connected(fd) }
-    /// }
+    /// // An invalid descriptor is rejected without taking ownership.
+    /// let rejected = unsafe { TcpStream.adopt_linux_connected(-1) }
+    /// assert(rejected.is_err())
     /// ```
     unsafe fn adopt_linux_connected(fd: RawFd): Result<TcpStream, IoError> {
         if target.os != Os.Linux {

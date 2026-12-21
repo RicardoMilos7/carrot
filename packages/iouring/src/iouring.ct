@@ -176,11 +176,15 @@ priv fn errno(): i32 {
 }
 
 priv fn connect_map(fd: i32, size: usize, offset: i64): Result<Mapping, RingError> {
-    let pointer = unsafe { mmap(CPtr.null(), size, 3, 1, fd, offset) }
-    if unsafe { pointer as usize == usize.MAX } {
-        return Result.Err(RingError.Kernel(errno()))
+    if os == Os.Linux {
+        let pointer = unsafe { mmap(CPtr.null(), size, 3, 1, fd, offset) }
+        if unsafe { pointer as usize == usize.MAX } {
+            return Result.Err(RingError.Kernel(errno()))
+        }
+        Result.Ok(unsafe { Mapping { pointer, size } })
+    } else {
+        Result.Err(RingError.Unsupported)
     }
-    Result.Ok(unsafe { Mapping { pointer, size } })
 }
 
 priv unsafe fn word(pointer: CPtr<u8>, offset: u32): CPtr<u32> {
@@ -1357,11 +1361,15 @@ Ring {
     }
 
     priv fn unpin_buffers(&self): Result<(), RingError> {
-        let result = unsafe { syscall(REGISTER, self.fd.value, 1 as u32, CPtr<u8>.null(), 0 as u32) }
-        if result < 0 {
-            return Result.Err(RingError.Kernel(errno()))
+        if os == Os.Linux {
+            let result = unsafe { syscall(REGISTER, self.fd.value, 1 as u32, CPtr<u8>.null(), 0 as u32) }
+            if result < 0 {
+                return Result.Err(RingError.Kernel(errno()))
+            }
+            Result.Ok(())
+        } else {
+            Result.Err(RingError.Unsupported)
         }
-        Result.Ok(())
     }
 
     /// Copy bytes into an idle registered slot without resizing it.
@@ -1642,51 +1650,55 @@ Ring {
     }
 
     priv fn drain_payloads(&mut self): Result<(), RingError> {
-        self.discard_unpublished()
-        let mut requested = Set<u64>.new()
-        let mut cancel_key = u64.MAX
-        while self.buffers_pending() {
-            while let Option.Some(result) = self.pop()? {
-                drop(result)
-            }
-            if !self.buffers_pending() {
-                break
-            }
-            if let Option.Some(key) = self.next_payload_for_cancel(&requested) {
-                while self.keys.contains(&cancel_key) || self.cancelling.contains(&cancel_key) {
-                    cancel_key = cancel_key.wrapping_sub(1)
+        if os == Os.Linux {
+            self.discard_unpublished()
+            let mut requested = Set<u64>.new()
+            let mut cancel_key = u64.MAX
+            while self.buffers_pending() {
+                while let Option.Some(result) = self.pop()? {
+                    drop(result)
                 }
-                match self.cancel(cancel_key, key) {
-                    Result.Ok(()) => {
-                        let _ = requested.insert(key)
+                if !self.buffers_pending() {
+                    break
+                }
+                if let Option.Some(key) = self.next_payload_for_cancel(&requested) {
+                    while self.keys.contains(&cancel_key) || self.cancelling.contains(&cancel_key) {
+                        cancel_key = cancel_key.wrapping_sub(1)
                     }
-                    Result.Err(RingError.QueueFull) => {}
+                    match self.cancel(cancel_key, key) {
+                        Result.Ok(()) => {
+                            let _ = requested.insert(key)
+                        }
+                        Result.Err(RingError.QueueFull) => {}
+                        Result.Err(reason) => return Result.Err(reason),
+                    }
+                }
+                match self.submit() {
+                    Result.Ok(progress) => {
+                        if progress > 0 {
+                            continue
+                        }
+                    }
+                    Result.Err(RingError.Kernel(4)) => continue,
                     Result.Err(reason) => return Result.Err(reason),
                 }
-            }
-            match self.submit() {
-                Result.Ok(progress) => {
-                    if progress > 0 {
-                        continue
+                // GETEVENTS waits for the completion even if another CPU
+                // completed it after the last pop. No Carrot reactor state
+                // is borrowed by this destructor.
+                let status = unsafe {
+                    syscall(ENTER, self.fd.value, 0 as u32, 1 as u32, 1 as u32, CPtr<u8>.null(), 0 as usize)
+                }
+                if status < 0 {
+                    let code = errno()
+                    if code != 4 {
+                        return Result.Err(RingError.Kernel(code))
                     }
                 }
-                Result.Err(RingError.Kernel(4)) => continue,
-                Result.Err(reason) => return Result.Err(reason),
             }
-            // GETEVENTS waits for the completion even if another CPU
-            // completed it after the last pop. No Carrot reactor state
-            // is borrowed by this destructor.
-            let status = unsafe {
-                syscall(ENTER, self.fd.value, 0 as u32, 1 as u32, 1 as u32, CPtr<u8>.null(), 0 as usize)
-            }
-            if status < 0 {
-                let code = errno()
-                if code != 4 {
-                    return Result.Err(RingError.Kernel(code))
-                }
-            }
+            Result.Ok(())
+        } else {
+            Result.Err(RingError.Unsupported)
         }
-        Result.Ok(())
     }
 }
 

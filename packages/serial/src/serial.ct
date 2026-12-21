@@ -729,69 +729,66 @@ test "serial PTY traffic, settings, and read timeout" {
 }
 
 test "Linux PTY accepts exact custom output and input baud and returns to a standard rate" {
-    if os != Os.Linux {
-        return Result.Ok(())
+    if os == Os.Linux {
+        assert_eq(LinuxTermios2.size(), 44)?
+        let pair = std.pty.PtyPair.open()?
+        let path = pair.slave_name()?
+        let mut settings = Settings.new(123457)
+        settings.exclusive = false
+        let mut port = SerialPort.open(path.as_str(), settings)?
+        let custom = kernel_termios2(port.fd, path.as_str())?
+        assert_eq(custom.control & 0x100f, LINUX_BOTHER)?
+        assert_eq((custom.input_speed, custom.output_speed), (123457, 123457))?
+        settings.baud = 115200
+        port.configure(settings)?
+        let standard = kernel_termios2(port.fd, path.as_str())?
+        assert_eq(standard.control & 0x100f, 4098)?
+        assert_eq((standard.input_speed, standard.output_speed), (115200, 115200))?
     }
-    assert_eq(LinuxTermios2.size(), 44)?
-    let pair = std.pty.PtyPair.open()?
-    let path = pair.slave_name()?
-    let mut settings = Settings.new(123457)
-    settings.exclusive = false
-    let mut port = SerialPort.open(path.as_str(), settings)?
-    let custom = kernel_termios2(port.fd, path.as_str())?
-    assert_eq(custom.control & 0x100f, LINUX_BOTHER)?
-    assert_eq((custom.input_speed, custom.output_speed), (123457, 123457))?
-    settings.baud = 115200
-    port.configure(settings)?
-    let standard = kernel_termios2(port.fd, path.as_str())?
-    assert_eq(standard.control & 0x100f, 4098)?
-    assert_eq((standard.input_speed, standard.output_speed), (115200, 115200))?
 }
 
 test "Darwin custom baud applies or reports refusal without changing the saved configuration" {
-    if os != Os.MacOs {
-        return Result.Ok(())
+    if os == Os.MacOs {
+        let pair = std.pty.PtyPair.open()?
+        let path = pair.slave_name()?
+        let mut settings = Settings.new(9600)
+        settings.exclusive = false
+        let mut port = SerialPort.open(path.as_str(), settings)?
+        settings.baud = 123457
+        match port.configure(settings) {
+            Result.Ok(()) => assert_eq(port.settings().baud, 123457)?,
+            Result.Err(_) => assert_eq(port.settings().baud, 9600)?,
+        }
+        settings.baud = 19200
+        port.configure(settings)?
+        assert_eq(port.settings().baud, 19200)?
     }
-    let pair = std.pty.PtyPair.open()?
-    let path = pair.slave_name()?
-    let mut settings = Settings.new(9600)
-    settings.exclusive = false
-    let mut port = SerialPort.open(path.as_str(), settings)?
-    settings.baud = 123457
-    match port.configure(settings) {
-        Result.Ok(()) => assert_eq(port.settings().baud, 123457)?,
-        Result.Err(_) => assert_eq(port.settings().baud, 9600)?,
-    }
-    settings.baud = 19200
-    port.configure(settings)?
-    assert_eq(port.settings().baud, 19200)?
 }
 
 test "a waiting serial PTY read parks one worker for the writer" {
-    if !unix() {
-        return Result.Ok(())
+    if os == Os.Linux || os == Os.MacOs {
+        task.set_workers(1)
+        let pair = std.pty.PtyPair.open()?
+        let path = pair.slave_name()?
+        let mut settings = Settings.new(9600)
+        settings.exclusive = false
+        settings.read_timeout = Duration.from_millis(500)
+        let mut port = SerialPort.open(path.as_str(), settings)?
+        let master = pair.master_fd()
+        let receiver = task.spawn(|| {
+            let mut bytes = List<u8>.new()
+            port.read_exact(&mut bytes, 2).unwrap()
+            assert_eq(bytes.to_text().unwrap().as_str(), "go")
+        })
+        let sender = task.spawn(|| {
+            time.sleep(Duration.from_millis(15))
+            let bytes = "go".as_bytes()
+            assert_eq(unsafe { write(master, (&bytes[0]) as CPtr<u8>, 2) }, 2)
+        })
+        sender.join()
+        receiver.join()
+        drop(pair)
     }
-    task.set_workers(1)
-    let pair = std.pty.PtyPair.open()?
-    let path = pair.slave_name()?
-    let mut settings = Settings.new(9600)
-    settings.exclusive = false
-    settings.read_timeout = Duration.from_millis(500)
-    let mut port = SerialPort.open(path.as_str(), settings)?
-    let master = pair.master_fd()
-    let receiver = task.spawn(|| {
-        let mut bytes = List<u8>.new()
-        port.read_exact(&mut bytes, 2).unwrap()
-        assert_eq(bytes.to_text().unwrap().as_str(), "go")
-    })
-    let sender = task.spawn(|| {
-        time.sleep(Duration.from_millis(15))
-        let bytes = "go".as_bytes()
-        assert_eq(unsafe { write(master, (&bytes[0]) as CPtr<u8>, 2) }, 2)
-    })
-    sender.join()
-    receiver.join()
-    drop(pair)
 }
 
 priv struct WinDcb : C {
@@ -1355,7 +1352,7 @@ priv fn read_usb_ids(directory: str, entry: &mut PortInfo): bool {
 fn port_info(): Result<List<PortInfo>, IoError> {
     let mut output = List<PortInfo>.new()
     for path in ports()?.into_iter() {
-        let mut entry = PortInfo {
+        let entry = PortInfo {
             path,
             vendor_id: Option.None,
             product_id: Option.None,
@@ -1363,9 +1360,12 @@ fn port_info(): Result<List<PortInfo>, IoError> {
             description: Option.None,
         }
         if os == Os.Linux {
+            let mut entry = entry
             linux_metadata(&mut entry)
+            output.push(entry)
+        } else {
+            output.push(entry)
         }
-        output.push(entry)
     }
     if os == Os.MacOs {
         enrich_macos(&mut output)
