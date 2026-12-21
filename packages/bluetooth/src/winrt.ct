@@ -2,14 +2,17 @@
 //! metadata (windows-rs Windows/Devices/Bluetooth and Storage/Streams).
 //! Session objects never leave the dedicated MTA. Only owned Carrot values cross
 //! the task boundary; OS callbacks are separately reference-counted.
+priv use std.alloc.Global
+priv use std.atomic.{AtomicBool, AtomicU32}
+priv use std.channel.{TryRecv, TrySend}
 priv use std.dylib.Library
 priv use std.target.{Os, os}
 priv use std.thread.spawn
 priv use std.time.{Duration, Instant, sleep}
 
 priv use adapters.{AdapterInfo, AdapterState}
-priv use bluetooth.Uuid
-priv use bluez.BluetoothError
+priv use bluetooth.{Advertisement, ManufacturerData, Uuid, parse_advertisement}
+priv use bluez.{BluetoothError, ScanFilter}
 
 priv type Raw = CPtr<CVoid>
 
@@ -91,6 +94,63 @@ priv const IID_CLOSABLE: Guid = Guid {
     d4: [0x83, 0xbb, 0xd7, 0x5b, 0xae, 0x4e, 0xa9, 0x9e],
 }
 
+// The delegate IIDs use the standard WinRT TypedEventHandler parameterized
+// form over each sender and event-argument runtime class.
+priv const IID_WATCHER: Guid = Guid {
+    d1: 0xa6ac336f,
+    d2: 0xf3d3,
+    d3: 0x4297,
+    d4: [0x8d, 0x6c, 0xc8, 0x1e, 0xa6, 0x62, 0x3f, 0x40],
+}
+priv const IID_WATCHER_EXT: Guid = Guid {
+    d1: 0x01bf26bc,
+    d2: 0xb164,
+    d3: 0x5805,
+    d4: [0x90, 0xa3, 0xe8, 0xa7, 0x99, 0x7f, 0xf2, 0x25],
+}
+priv const IID_RECEIVED_EXT: Guid = Guid {
+    d1: 0x12d9c87b,
+    d2: 0x0399,
+    d3: 0x5f0e,
+    d4: [0xa3, 0x48, 0x53, 0xb0, 0x2b, 0x6b, 0x16, 0x2e],
+}
+priv const IID_DELEGATE_RECEIVED: Guid = Guid {
+    d1: 0x90eb4eca,
+    d2: 0xd465,
+    d3: 0x5ea0,
+    d4: [0xa6, 0x1c, 0x03, 0x3c, 0x8c, 0x5e, 0xce, 0xf2],
+}
+priv const IID_DELEGATE_STOPPED: Guid = Guid {
+    d1: 0x9936a4db,
+    d2: 0xdc99,
+    d3: 0x55c3,
+    d4: [0x9e, 0x9b, 0xbf, 0x48, 0x54, 0xbd, 0x9e, 0xab],
+}
+priv const IID_DELEGATE_VALUE: Guid = Guid {
+    d1: 0xc1f420f6,
+    d2: 0x6292,
+    d3: 0x5760,
+    d4: [0xa2, 0xc9, 0x9d, 0xdf, 0x98, 0x68, 0x3c, 0xfc],
+}
+priv const IID_DELEGATE_CONNECTION: Guid = Guid {
+    d1: 0xa90661e2,
+    d2: 0x372e,
+    d3: 0x5d1e,
+    d4: [0xbb, 0xbb, 0xb8, 0xa2, 0xce, 0x0e, 0x7c, 0x4d],
+}
+priv const IID_UNKNOWN: Guid = Guid {
+    d1: 0x00000000,
+    d2: 0x0000,
+    d3: 0x0000,
+    d4: [0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+}
+priv const IID_AGILE: Guid = Guid {
+    d1: 0x94ea2b94,
+    d2: 0xe9cc,
+    d3: 0x49e0,
+    d4: [0xc0, 0xff, 0xee, 0x64, 0xca, 0x8f, 0x5b, 0x90],
+}
+
 priv const DENIED: u32 = 0x80070005
 
 priv struct WinRt : Copy {
@@ -99,6 +159,8 @@ priv struct WinRt : Copy {
     make_string: c fn(CPtr<u16>, u32, CPtr<Raw>): i32,
     delete_string: c fn(Raw): i32,
     get_factory: c fn(Raw, CPtr<Guid>, CPtr<Raw>): i32,
+    activate_instance: c fn(Raw, CPtr<Raw>): i32,
+    string_buffer: c fn(Raw, CPtr<u32>): CPtr<u16>,
 }
 
 priv struct Apartment {
@@ -153,6 +215,8 @@ priv unsafe fn load_winrt(library: &Library): Result<WinRt, BluetoothError> {
         make_string: entry(library, "WindowsCreateString")? as c fn(CPtr<u16>, u32, CPtr<Raw>): i32,
         delete_string: entry(library, "WindowsDeleteString")? as c fn(Raw): i32,
         get_factory: entry(library, "RoGetActivationFactory")? as c fn(Raw, CPtr<Guid>, CPtr<Raw>): i32,
+        activate_instance: entry(library, "RoActivateInstance")? as c fn(Raw, CPtr<Raw>): i32,
+        string_buffer: entry(library, "WindowsGetStringRawBuffer")? as c fn(Raw, CPtr<u32>): CPtr<u16>,
     })
 }
 
@@ -342,9 +406,8 @@ priv fn winrt_probe(timeout_ms: u32): Result<Option<AdapterInfo>, BluetoothError
 ///
 /// ```carrot
 /// use bluetooth.{AdapterInfo, BluetoothError}
-/// use bluetooth.adapters
 /// fn inspect(): Result<List<AdapterInfo>, BluetoothError> {
-///     adapters(1000)
+///     bluetooth.adapters(1000)
 /// }
 /// ```
 fn winrt_default_adapter(timeout_ms: u32): Result<Option<AdapterInfo>, BluetoothError> {
@@ -525,6 +588,13 @@ priv unsafe fn connect_device(api: WinRt, address: WinrtAddress, deadline: Insta
     Result.Ok(Closable { object: device })
 }
 
+priv fn before_deadline(deadline: Instant): Result<(), BluetoothError> {
+    if Instant.now() >= deadline {
+        return Result.Err(BluetoothError.NativeUnavailable("Windows Bluetooth operation timed out".to_string()))
+    }
+    Result.Ok(())
+}
+
 priv fn guid_uuid(guid: Guid): Uuid {
     let mut lower: u64 = 0
     for octet in guid.d4 {
@@ -579,6 +649,7 @@ priv unsafe fn check_gatt(status: &Com): Result<(), BluetoothError> {
 }
 
 priv unsafe fn discover_services(device: &Com, deadline: Instant): Result<List<Closable>, BluetoothError> {
+    before_deadline(deadline)?
     let extended = as_interface(device.value, IID_DEVICE3)?
     // Uncached service discovery triggers the physical link attempt on Windows.
     let op = enum_call(extended.value, 9, 1, "Windows GATT services")?
@@ -603,6 +674,7 @@ priv unsafe fn get_gatt_vector(
     deadline: Instant,
     action: str,
 ): Result<Com, BluetoothError> {
+    before_deadline(deadline)?
     let applicable = as_interface(object, iface)?
     // The device and its services are already open; Windows may reuse its cache.
     let op = enum_call(applicable.value, slot, 0, action)?
@@ -665,6 +737,7 @@ priv unsafe fn read_bytes(buffer: &Com, maximum: u32): Result<List<u8>, Bluetoot
 }
 
 priv unsafe fn read_gatt(target: &Com, slot: usize, deadline: Instant): Result<List<u8>, BluetoothError> {
+    before_deadline(deadline)?
     let op = enum_call(target.value, slot, 1, "Windows uncached GATT read")?
     let result = await_call(&op, deadline)?
     if result.value.is_null() {
@@ -707,6 +780,7 @@ priv unsafe fn write_gatt(
     without_response: Option<bool>,
     deadline: Instant,
 ): Result<(), BluetoothError> {
+    before_deadline(deadline)?
     let buffer = write_buffer(api, bytes)?
     let mut out = Raw.null()
     if let Option.Some(command) = without_response {
@@ -903,7 +977,8 @@ WinrtDevice {
     /// ```carrot
     /// use bluetooth.{BluetoothError, WinrtDevice}
     /// fn write(device: &WinrtDevice, service: u16, char_handle: u16): Result<(), BluetoothError> {
-    ///     device.write_characteristic(service, char_handle, [1 as u8], false)
+    ///     let bytes: [u8; 1] = [1]
+    ///     device.write_characteristic(service, char_handle, bytes[0..1], false)
     /// }
     /// ```
     fn write_characteristic(&self, service: u16, characteristic: u16, bytes: [u8], without_response: bool): Result<
@@ -943,7 +1018,8 @@ WinrtDevice {
     /// ```carrot
     /// use bluetooth.{BluetoothError, WinrtDevice}
     /// fn write(device: &WinrtDevice, s: u16, c: u16, d: u16): Result<(), BluetoothError> {
-    ///     device.write_descriptor(s, c, d, [1 as u8])
+    ///     let bytes: [u8; 1] = [1]
+    ///     device.write_descriptor(s, c, d, bytes[0..1])
     /// }
     /// ```
     fn write_descriptor(&self, service: u16, characteristic: u16, descriptor: u16, bytes: [u8]): Result<
@@ -969,4 +1045,793 @@ test "WinRT GATT address, GUID, and result translations" {
     assert(gatt_status(0).is_ok())?
     assert_eq(gatt_status(3).err(), Option.Some(BluetoothError.AccessDenied("Windows GATT operation".to_string())))?
     assert_eq(gatt_status(4).err(), Option.Some(BluetoothError.InvalidReply))?
+}
+
+/// One Windows BLE advertisement. The fields own their data; no platform
+/// pointer or borrowed buffer crosses the callback boundary.
+///
+/// ```carrot
+/// use bluetooth.WinrtAdvertisement
+/// fn address(ad: &WinrtAdvertisement): String {
+///     ad.address.text()
+/// }
+/// ```
+struct WinrtAdvertisement {
+    address: WinrtAddress,
+    rssi: i16,
+    tx_power_dbm: Option<i16>,
+    advertising: Advertisement,
+}
+
+/// An owned notification or a Windows device link transition.
+///
+/// ```carrot
+/// use bluetooth.WinrtGattEvent
+/// fn is_disconnect(event: WinrtGattEvent): bool {
+///     if let WinrtGattEvent.Connection(false) = event {
+///         return true
+///     }
+///     false
+/// }
+/// ```
+enum WinrtGattEvent {
+    Value(List<u8>),
+    Connection(bool),
+}
+
+/// Which kind of peer update to enable at the characteristic CCCD.
+///
+/// ```carrot
+/// use bluetooth.WinrtWatchMode
+/// let _ = WinrtWatchMode.Indication
+/// ```
+enum WinrtWatchMode : Copy {
+    Notification,
+    Indication,
+}
+
+/// A bounded scan backed by the system's Windows LE advertisement watcher.
+/// Dropping the stream signals its worker to stop; use `stop` to wait for
+/// cleanup and see any asynchronous failure.
+///
+/// ```carrot
+/// use bluetooth.{BluetoothError, ScanFilter, WinrtScan}
+/// fn start(): Result<WinrtScan, BluetoothError> {
+///     WinrtScan.start(ScanFilter.new(), 64)
+/// }
+/// ```
+struct WinrtScan {
+    priv output: Channel<WinrtAdvertisement>,
+    priv control: Channel<()>,
+    priv finished: Channel<Result<(), BluetoothError>>,
+}
+
+WinrtScan : Drop {
+    fn drop(&mut self) {
+        self.control.close()
+        self.output.close()
+    }
+}
+
+priv enum EventOutput {
+    Advertisement { api: WinRt, library: Library, filter: ScanFilter, queue: Channel<WinrtAdvertisement> },
+    ScanEnded,
+    Gatt { value: bool, queue: Channel<WinrtGattEvent> },
+}
+
+priv struct DelegateState {
+    refs: AtomicU32,
+    active: AtomicBool,
+    iid: Guid,
+    output: EventOutput,
+    faults: Channel<BluetoothError>,
+}
+
+priv struct DelegateVtable : C {
+    query: c fn(Raw, CPtr<Guid>, CPtr<Raw>): i32,
+    add: c fn(Raw): u32,
+    release: c fn(Raw): u32,
+    invoke: c fn(Raw, Raw, Raw): i32,
+}
+
+// Explicit C layout for the ABI header only. Carrot owns a separately
+// allocated state (struct, channels, atomics). COM reference counting covers
+// both allocations even if Windows holds an in-flight call after removal.
+priv struct DelegateHeader : C {
+    table: CPtr<DelegateVtable>,
+    functions: DelegateVtable,
+    state: Raw,
+}
+
+priv fn equal_guid(a: Guid, b: Guid): bool {
+    if a.d1 != b.d1 || a.d2 != b.d2 || a.d3 != b.d3 {
+        return false
+    }
+    for i in 0..8 {
+        if a.d4[i as usize] != b.d4[i as usize] {
+            return false
+        }
+    }
+    true
+}
+
+priv unsafe fn callback_state(raw: Raw): CPtr<DelegateState> {
+    (*(raw as CPtr<DelegateHeader>)).state as CPtr<DelegateState>
+}
+
+priv c fn winrt_delegate_add(raw: Raw): u32 {
+    unsafe { (*callback_state(raw)).refs.fetch_add(1) + 1 }
+}
+
+priv c fn winrt_delegate_release(raw: Raw): u32 {
+    unsafe {
+        let state = callback_state(raw)
+        let remaining = (*state).refs.fetch_sub(1) - 1
+        if remaining == 0 {
+            drop(__read(state))
+            let mut heap = Global {}
+            heap.deallocate(state as CPtr<u8>, DelegateState.size(), 16)
+            heap.deallocate(raw as CPtr<u8>, DelegateHeader.size(), 16)
+        }
+        remaining
+    }
+}
+
+priv c fn winrt_delegate_query(raw: Raw, iid: CPtr<Guid>, out: CPtr<Raw>): i32 {
+    unsafe {
+        if out.is_null() || iid.is_null() {
+            return -2147467261 // E_POINTER
+        }
+        *out = CPtr.null()
+        let input = *iid
+        let expected = (*callback_state(raw)).iid
+        if equal_guid(input, IID_UNKNOWN) || equal_guid(input, IID_AGILE) || equal_guid(input, expected) {
+            let _ = winrt_delegate_add(raw)
+            *out = raw
+            return 0
+        }
+        -2147467262 // E_NOINTERFACE
+    }
+}
+
+priv fn scan_filter_valid(filter: &ScanFilter): bool {
+    if filter.services.len() > 64 {
+        return false
+    }
+    if let Option.Some(prefix) = filter.name_prefix {
+        return prefix.len() <= 248 && !prefix.as_bytes().contains(&0)
+    }
+    true
+}
+
+priv fn scan_matches(filter: &ScanFilter, advertisement: &Advertisement): bool {
+    if let Option.Some(prefix) = filter.name_prefix {
+        if !prefix.is_empty() {
+            if let Option.Some(name) = advertisement.name {
+                if !name.starts_with(prefix.as_str()) {
+                    return false
+                }
+            } else {
+                return false
+            }
+        }
+    }
+    filter.services.is_empty() || filter.services.iter().any(|id| advertisement.service_uuids.contains(&id))
+}
+
+priv unsafe fn hstring_text(api: WinRt, object: Raw, slot: usize): Result<Option<String>, BluetoothError> {
+    let get = method(object, slot) as c fn(Raw, CPtr<Raw>): i32
+    let mut handle = Raw.null()
+    checked_hresult(get(object, (&mut handle) as CPtr<Raw>), "WinRT advertisement name")?
+    if handle.is_null() {
+        return Result.Ok(Option.None)
+    }
+    let text = WinString { value: handle, dispose: api.delete_string }
+    let mut size: u32 = 0
+    let wide = (api.string_buffer)(text.value, (&mut size) as CPtr<u32>)
+    if size > 248 {
+        return Result.Err(BluetoothError.Limit)
+    }
+    if size == 0 {
+        return Result.Ok(Option.None)
+    }
+    if wide.is_null() {
+        return Result.Err(BluetoothError.InvalidReply)
+    }
+    let mut name = String.new()
+    let mut i: usize = 0
+    while i < size as usize {
+        let a = *(wide + i) as u32
+        i += 1
+        if a >= 0xd800 && a <= 0xdbff && i < size as usize {
+            let b = *(wide + i) as u32
+            if b >= 0xdc00 && b <= 0xdfff {
+                name.push((0x10000 + ((a - 0xd800) << 10) + b - 0xdc00) as char)
+                i += 1
+                continue
+            }
+        }
+        name.push(if a >= 0xd800 && a <= 0xdfff { '�' } else { a as char })
+    }
+    Result.Ok(Option.Some(name))
+}
+
+priv unsafe fn advertisement_sections(ad: &Com): Result<Option<Advertisement>, BluetoothError> {
+    let sections = get_object(ad.value, 12, "Windows advertisement data")?
+    let count = vector_size(&sections, 7)?
+    let mut packet = List<u8>.new()
+    for i in 0..count {
+        let section = vector_at(&sections, i)?
+        let kindfn = method(section.value, 6) as c fn(Raw, CPtr<u8>): i32
+        let mut section_type: u8 = 0
+        checked_hresult(kindfn(section.value, (&mut section_type) as CPtr<u8>), "Windows advertisement data type")?
+        let data = get_object(section.value, 8, "Windows advertisement data section")?
+        let bytes = match read_bytes(&data, 254) {
+            Result.Ok(bytes) => bytes,
+            Result.Err(BluetoothError.Limit) => return Result.Ok(Option.None),
+            Result.Err(why) => return Result.Err(why),
+        }
+        if packet.len() + bytes.len() + 2 > 1650 {
+            return Result.Ok(Option.None)
+        }
+        packet.push((bytes.len() + 1) as u8)
+        packet.push(section_type)
+        packet.extend_from_slice(bytes.as_slice())
+    }
+    // A bad peer data element does not terminate a local scan.
+    Result.Ok(parse_advertisement(packet.as_slice()).ok())
+}
+
+priv unsafe fn advertisement_metadata(ad: &Com, api: WinRt, result: &mut Advertisement): Result<(), BluetoothError> {
+    // WinRT exposes both parsed fields and raw sections; some radio drivers
+    // do not include every parsed field in DataSections.
+    if result.name.is_none() {
+        result.name = hstring_text(api, ad.value, 8)?
+    }
+    if result.service_uuids.is_empty() {
+        let uuids = get_object(ad.value, 10, "Windows advertising service UUIDs")?
+        let get = method(uuids.value, 6) as c fn(Raw, u32, CPtr<Guid>): i32
+        let count = vector_size(&uuids, 7)?
+        if count > 128 {
+            return Result.Err(BluetoothError.Limit)
+        }
+        for index in 0..count {
+            let mut guid = Guid { d1: 0, d2: 0, d3: 0, d4: [0; 8] }
+            checked_hresult(get(uuids.value, index, (&mut guid) as CPtr<Guid>), "Windows advertising service UUID")?
+            result.service_uuids.push(guid_uuid(guid))
+        }
+    }
+    if result.manufacturer_data.is_empty() {
+        let manufacturers = get_object(ad.value, 11, "Windows advertising manufacturer data")?
+        let count = vector_size(&manufacturers, 7)?
+        if count > 64 {
+            return Result.Err(BluetoothError.Limit)
+        }
+        let mut total: usize = 0
+        for index in 0..count {
+            let entry = vector_at(&manufacturers, index)?
+            let company = get_u16(entry.value, 6, "Windows advertising company ID")?
+            let data = get_object(entry.value, 8, "Windows advertising manufacturer payload")?
+            let payload = read_bytes(&data, 252)?
+            total += payload.len() + 4
+            if total > 1650 {
+                return Result.Err(BluetoothError.Limit)
+            }
+            result.manufacturer_data.push(ManufacturerData { company, payload })
+        }
+    }
+    Result.Ok(())
+}
+
+priv unsafe fn received(args: Raw, api: WinRt): Result<Option<WinrtAdvertisement>, BluetoothError> {
+    let read_address = method(args, 7) as c fn(Raw, CPtr<u64>): i32
+    let mut address: u64 = 0
+    checked_hresult(read_address(args, (&mut address) as CPtr<u64>), "Windows advertising address")?
+    if address == 0 || address > 0xffffffffffff {
+        // Anonymous advertisements have no selectable Windows device address.
+        return Result.Ok(Option.None)
+    }
+    let read_rssi = method(args, 6) as c fn(Raw, CPtr<i16>): i32
+    let mut rssi: i16 = 0
+    checked_hresult(read_rssi(args, (&mut rssi) as CPtr<i16>), "Windows advertising RSSI")?
+    let native = get_object(args, 10, "Windows advertisement")?
+    let mut result = advertisement_sections(&native)? orelse return Result.Ok(Option.None)
+    advertisement_metadata(&native, api, &mut result)?
+    let mut kind = WinrtAddressType.Unknown
+    let mut tx_power_dbm = result.tx_power_dbm.map(|power| power as i16)
+    if let Result.Ok(extended) = as_interface(args, IID_RECEIVED_EXT) {
+        kind = match get_i32(extended.value, 6, "Windows advertising address type")? {
+            0 => WinrtAddressType.Public,
+            1 => WinrtAddressType.Random,
+            _ => WinrtAddressType.Unknown,
+        }
+        if let Result.Ok(reference) = get_object(extended.value, 7, "Windows advertising transmit power") {
+            let read = method(reference.value, 6) as c fn(Raw, CPtr<i16>): i32
+            let mut power: i16 = 0
+            checked_hresult(read(reference.value, (&mut power) as CPtr<i16>), "Windows advertising transmit power")?
+            tx_power_dbm = Option.Some(power)
+        }
+    }
+    Result.Ok(
+        Option.Some(
+            WinrtAdvertisement {
+                address: WinrtAddress { value: address, kind },
+                rssi,
+                tx_power_dbm,
+                advertising: result,
+            },
+        ),
+    )
+}
+
+priv fn enqueue<T>(queue: &Channel<T>, value: T): Result<(), BluetoothError> {
+    match queue.try_send(value) {
+        TrySend.Full(_) => Result.Err(BluetoothError.Limit),
+        _ => Result.Ok(()),
+    }
+}
+
+priv unsafe fn handle_event(output: &EventOutput, sender: Raw, args: Raw): Result<(), BluetoothError> {
+    match *output {
+        EventOutput.Advertisement { api, filter, queue, .. } => {
+            if args.is_null() {
+                return Result.Err(BluetoothError.InvalidReply)
+            }
+            match received(args, api) {
+                Result.Ok(Option.Some(found)) => {
+                    if scan_matches(&filter, &found.advertising) {
+                        enqueue(&queue, found)?
+                    }
+                }
+                Result.Ok(Option.None) | Result.Err(BluetoothError.Limit) => {}
+                Result.Err(why) => return Result.Err(why),
+            }
+        }
+        EventOutput.ScanEnded => {
+            if args.is_null() {
+                return Result.Err(BluetoothError.InvalidReply)
+            }
+            let status = get_i32(args, 6, "Windows scan stopped status")?
+            if status == 5 || status == 7 || status == 8 {
+                return Result.Err(BluetoothError.AccessDenied(format("Windows scan stopped ({status})")))
+            }
+            return Result.Err(BluetoothError.NativeUnavailable(format("Windows scan stopped ({status})")))
+        }
+        EventOutput.Gatt { value, queue } => {
+            if value {
+                if args.is_null() {
+                    return Result.Err(BluetoothError.InvalidReply)
+                }
+                let buffer = get_object(args, 6, "Windows notification")?
+                enqueue(&queue, WinrtGattEvent.Value(read_bytes(&buffer, 512)?))?
+            } else {
+                if sender.is_null() {
+                    return Result.Err(BluetoothError.InvalidReply)
+                }
+                let state = get_i32(sender, 9, "Windows BLE link status")?
+                if state != 0 && state != 1 {
+                    return Result.Err(BluetoothError.InvalidReply)
+                }
+                enqueue(&queue, WinrtGattEvent.Connection(state == 1))?
+            }
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn close_event_output(output: &EventOutput) {
+    match *output {
+        EventOutput.Advertisement { queue, .. } => queue.close(),
+        EventOutput.Gatt { queue, .. } => queue.close(),
+        _ => {}
+    }
+}
+
+priv c fn winrt_delegate_invoke(raw: Raw, sender: Raw, args: Raw): i32 {
+    unsafe {
+        let state = callback_state(raw)
+        if (*state).active.load() {
+            if let Result.Err(why) = handle_event(&(*state).output, sender, args) {
+                (*state).active.store(false)
+                let _ = (*state).faults.try_send(why)
+                close_event_output(&(*state).output)
+            }
+        }
+        // An event failed in this receiver, not in the Windows publisher.
+        0
+    }
+}
+
+priv unsafe fn delegate(iid: Guid, output: EventOutput, faults: Channel<BluetoothError>): Result<Com, BluetoothError> {
+    let mut heap = Global {}
+    let state = heap.allocate(DelegateState.size(), 16) as CPtr<DelegateState>
+    if state.is_null() {
+        return Result.Err(BluetoothError.NativeUnavailable("Windows callback state allocation".to_string()))
+    }
+    let hdr = heap.allocate(DelegateHeader.size(), 16) as CPtr<DelegateHeader>
+    if hdr.is_null() {
+        heap.deallocate(state as CPtr<u8>, DelegateState.size(), 16)
+        return Result.Err(BluetoothError.NativeUnavailable("Windows callback vtable allocation".to_string()))
+    }
+    __write(state, DelegateState { refs: AtomicU32.new(1), active: AtomicBool.new(true), iid, output, faults })
+    __write(hdr, DelegateHeader {
+        table: CPtr.null(),
+        functions: DelegateVtable {
+            query: winrt_delegate_query,
+            add: winrt_delegate_add,
+            release: winrt_delegate_release,
+            invoke: winrt_delegate_invoke,
+        },
+        state: state as Raw,
+    })
+    let ptr = (&(*hdr).functions) as CPtr<DelegateVtable>
+    (*hdr).table = ptr
+    Result.Ok(Com { value: hdr as Raw })
+}
+
+priv struct Registration {
+    source: Com,
+    callback: Com,
+    token: i64,
+    remove: usize,
+    registered: bool,
+}
+
+Registration {
+    fn close(&mut self): Result<(), BluetoothError> {
+        if self.registered {
+            self.registered = false
+            unsafe {
+                (*callback_state(self.callback.value)).active.store(false)
+                let forget = method(self.source.value, self.remove) as c fn(Raw, i64): i32
+                checked_hresult(forget(self.source.value, self.token), "Windows BLE callback removal")?
+            }
+        }
+        Result.Ok(())
+    }
+}
+
+Registration : Drop {
+    fn drop(&mut self) {
+        let _ = self.close()
+    }
+}
+
+priv unsafe fn register(source: &Com, slot: usize, callback: Com): Result<Registration, BluetoothError> {
+    let addref = method(source.value, 1) as c fn(Raw): u32
+    let enroll = method(source.value, slot) as c fn(Raw, Raw, CPtr<i64>): i32
+    let mut token: i64 = 0
+    checked_hresult(
+        enroll(source.value, callback.value, (&mut token) as CPtr<i64>),
+        "Windows BLE callback registration",
+    )?
+    let _ = addref(source.value)
+    Result.Ok(Registration { source: Com { value: source.value }, callback, token, remove: slot + 1, registered: true })
+}
+
+priv unsafe fn watcher(api: WinRt): Result<Com, BluetoothError> {
+    let name = class_name(api, "Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcher")?
+    let mut instance = Raw.null()
+    checked_hresult((api.activate_instance)(name.value, (&mut instance) as CPtr<Raw>), "Windows BLE watcher")?
+    let inspectable = owned_com(instance)?
+    as_interface(inspectable.value, IID_WATCHER)
+}
+
+priv struct Watcher {
+    native: Com,
+    running: bool,
+}
+
+Watcher {
+    fn stop(&mut self): Result<(), BluetoothError> {
+        if self.running {
+            self.running = false
+            unsafe {
+                let stop = method(self.native.value, 18) as c fn(Raw): i32
+                checked_hresult(stop(self.native.value), "stop Windows LE scan")?
+            }
+        }
+        Result.Ok(())
+    }
+}
+
+Watcher : Drop {
+    fn drop(&mut self) {
+        let _ = self.stop()
+    }
+}
+
+priv fn scan_worker(
+    filter: ScanFilter,
+    output: &Channel<WinrtAdvertisement>,
+    control: &Channel<()>,
+    ready: &Channel<()>,
+): Result<(), BluetoothError> {
+    let library = Library.open_system("combase.dll").map_err(|why| BluetoothError.NativeUnavailable(format("{why}")))?
+    let api = unsafe { load_winrt(&library) }?
+    let _apartment = unsafe { new_apartment(api) }?
+    let faults = Channel<BluetoothError>.bounded(1)
+    let mut watcher = Watcher { native: unsafe { watcher(api) }?, running: false }
+    // A racing callback can retain this independent module reference. Keep
+    // the worker's own library alive through RoUninitialize and watcher Drop.
+    let callback_library = Library
+        .open_system("combase.dll")
+        .map_err(|why| BluetoothError.NativeUnavailable(format("{why}")))?
+    let mut received = unsafe {
+        let set_mode = method(watcher.native.value, 12) as c fn(Raw, i32): i32
+        checked_hresult(set_mode(watcher.native.value, 1), "Windows active LE scan")?
+        if let Result.Ok(extended) = as_interface(watcher.native.value, IID_WATCHER_EXT) {
+            let allow = method(extended.value, 7) as c fn(Raw, u8): i32
+            let _ = allow(extended.value, 1)
+        }
+        register(
+            &watcher.native,
+            19,
+            delegate(
+                IID_DELEGATE_RECEIVED,
+                EventOutput.Advertisement { api, library: callback_library, filter, queue: (*output).clone() },
+                faults.clone(),
+            )?,
+        )?
+    }
+    let mut stopped = unsafe {
+        register(&watcher.native, 21, delegate(IID_DELEGATE_STOPPED, EventOutput.ScanEnded, faults.clone())?)?
+    }
+    unsafe {
+        let start = method(watcher.native.value, 17) as c fn(Raw): i32
+        checked_hresult(start(watcher.native.value), "start Windows LE scan")?
+    }
+    watcher.running = true
+    let _ = ready.try_send(())
+    ready.close()
+    let result: Result<(), BluetoothError> = loop {
+        if control.is_closed() {
+            break match faults.try_recv() {
+                TryRecv.Value(why) => Result.Err(why),
+                _ => Result.Ok(()),
+            }
+        }
+        if let TryRecv.Value(why) = faults.recv_timeout(Duration.from_millis(25)) {
+            break Result.Err(why)
+        }
+    }
+    output.close()
+    let close_received = received.close()
+    let close_stopped = stopped.close()
+    let stop = watcher.stop()
+    result?
+    close_received?
+    close_stopped?
+    stop
+}
+
+WinrtScan {
+    /// Start active scanning. Names match a case-sensitive prefix and a
+    /// non-empty service list matches any advertised UUID. A full queue is
+    /// reported by `stop` rather than silently dropping advertisements.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, ScanFilter, WinrtScan}
+    /// fn scan(filter: ScanFilter): Result<WinrtScan, BluetoothError> {
+    ///     WinrtScan.start(filter, 64)
+    /// }
+    /// ```
+    fn start(filter: ScanFilter, capacity: usize): Result<WinrtScan, BluetoothError> {
+        if os != Os.Windows {
+            return Result.Err(BluetoothError.Unsupported)
+        }
+        if !scan_filter_valid(&filter) || capacity == 0 || capacity > 1024 {
+            return Result.Err(BluetoothError.InvalidInput)
+        }
+        let output = Channel<WinrtAdvertisement>.bounded(capacity)
+        let control = Channel<()>.bounded(1)
+        let ready = Channel<()>.bounded(1)
+        let finished = Channel<Result<(), BluetoothError>>.bounded(1)
+        let worker_output = output.clone()
+        let worker_control = control.clone()
+        let worker_ready = ready.clone()
+        let worker_finished = finished.clone()
+        let _worker = spawn(|| {
+            let result = scan_worker(filter, &worker_output, &worker_control, &worker_ready)
+            let _ = worker_finished.try_send(result)
+            worker_finished.close()
+            worker_ready.close()
+            worker_output.close()
+        })
+        if ready.recv().is_none() {
+            match finished.recv() {
+                Option.Some(Result.Err(why)) => return Result.Err(why),
+                _ => return Result.Err(BluetoothError.InvalidReply),
+            }
+        }
+        Result.Ok(WinrtScan { output, control, finished })
+    }
+
+    /// Wait for one advertisement; None means the stream is closed.
+    ///
+    /// ```carrot
+    /// use bluetooth.{WinrtAdvertisement, WinrtScan}
+    /// fn observe(scan: &WinrtScan): Option<WinrtAdvertisement> {
+    ///     scan.next()
+    /// }
+    /// ```
+    fn next(&self): Option<WinrtAdvertisement> {
+        self.output.recv()
+    }
+
+    /// Wait for an advertisement or a finite timeout.
+    ///
+    /// ```carrot
+    /// use bluetooth.{WinrtAdvertisement, WinrtScan}
+    /// fn observe(scan: &WinrtScan): Option<WinrtAdvertisement> {
+    ///     scan.next_for(250)
+    /// }
+    /// ```
+    fn next_for(&self, timeout_ms: u32): Option<WinrtAdvertisement> {
+        match self.output.recv_timeout(Duration.from_millis(timeout_ms as u64)) {
+            TryRecv.Value(value) => Option.Some(value),
+            _ => Option.None,
+        }
+    }
+
+    /// Stop the watcher and report its final asynchronous status.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, WinrtScan}
+    /// fn stop(scan: WinrtScan): Result<(), BluetoothError> {
+    ///     scan.stop()
+    /// }
+    /// ```
+    fn stop(self): Result<(), BluetoothError> {
+        self.control.close()
+        self.output.close()
+        self.finished.recv() orelse Result.Err(BluetoothError.InvalidReply)
+    }
+}
+
+priv unsafe fn cccd(characteristic: &Com, mode: i32, deadline: Instant): Result<(), BluetoothError> {
+    let extended = as_interface(characteristic.value, IID_CHARACTERISTIC3)?
+    let op = enum_call(extended.value, 12, mode, "Windows GATT client configuration")?
+    let reply = await_call(&op, deadline)?
+    if reply.value.is_null() {
+        return Result.Err(BluetoothError.InvalidReply)
+    }
+    check_gatt(&reply)
+}
+
+WinrtDevice {
+    /// Subscribe to notifications or indications for the duration of a
+    /// callback. Only one subscription to the same characteristic per
+    /// device should be used at a time. The queue is closed on an
+    /// asynchronous failure, and the final result reports that failure.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, WinrtDevice, WinrtGattEvent, WinrtWatchMode}
+    /// fn one(device: &WinrtDevice, s: u16, c: u16): Result<
+    ///     Option<WinrtGattEvent>,
+    ///     BluetoothError,
+    /// > {
+    ///     device.notifications(
+    ///         s,
+    ///         c,
+    ///         WinrtWatchMode.Notification,
+    ///         32,
+    ///         |events: &Channel<WinrtGattEvent>|: Result<Option<WinrtGattEvent>, BluetoothError> {
+    ///             Result.Ok(events.recv())
+    ///         },
+    ///     )
+    /// }
+    /// ```
+    fn notifications<T, F: FnOnce(&Channel<WinrtGattEvent>): Result<T, BluetoothError>>(
+        &self,
+        service: u16,
+        characteristic: u16,
+        mode: WinrtWatchMode,
+        capacity: usize,
+        receive: F,
+    ): Result<T, BluetoothError> {
+        if capacity == 0 || capacity > 1024 {
+            return Result.Err(BluetoothError.InvalidInput)
+        }
+        let deadline = expires(self.timeout_ms)
+        let target = unsafe { self.character(service, characteristic, deadline) }?
+        let queue = Channel<WinrtGattEvent>.bounded(capacity)
+        let faults = Channel<BluetoothError>.bounded(1)
+        let mut notify = unsafe {
+            register(
+                &target,
+                20,
+                delegate(IID_DELEGATE_VALUE, EventOutput.Gatt { value: true, queue: queue.clone() }, faults.clone())?,
+            )?
+        }
+        let mut connection = unsafe {
+            register(
+                &self.device.object,
+                16,
+                delegate(
+                    IID_DELEGATE_CONNECTION,
+                    EventOutput.Gatt { value: false, queue: queue.clone() },
+                    faults.clone(),
+                )?,
+            )?
+        }
+        let config: i32 = if let WinrtWatchMode.Indication = mode { 2 } else { 1 }
+        unsafe { cccd(&target, config, deadline) }?
+        let result = receive(&queue)
+        // Close before unregister so racing final callbacks cannot queue more.
+        queue.close()
+        let close_connection = connection.close()
+        let close_notify = notify.close()
+        let clear = unsafe { cccd(&target, 0, expires(self.timeout_ms)) }
+        if let TryRecv.Value(why) = faults.try_recv() {
+            return Result.Err(why)
+        }
+        let value = result?
+        close_connection?
+        close_notify?
+        clear?
+        Result.Ok(value)
+    }
+}
+
+// Zero-based Windows connection-status slot, exercised without loading WinRT.
+priv struct MockLinkVtable : C {
+    before_status: [Raw; 9],
+    status: c fn(Raw, CPtr<i32>): i32,
+}
+priv struct MockLink : C {
+    table: CPtr<MockLinkVtable>,
+    status: i32,
+}
+priv c fn winrt_fixture_link(raw: Raw, status: CPtr<i32>): i32 {
+    unsafe {
+        *status = (*(raw as CPtr<MockLink>)).status
+        0
+    }
+}
+
+test "WinRT delegates honor COM identity, ownership, and queue overflow" {
+    let queue = Channel<WinrtGattEvent>.bounded(1)
+    let faults = Channel<BluetoothError>.bounded(1)
+    unsafe {
+        let callback = delegate(
+            IID_DELEGATE_CONNECTION,
+            EventOutput.Gatt { value: false, queue: queue.clone() },
+            faults.clone(),
+        )?
+        let unknown = as_interface(callback.value, IID_UNKNOWN)?
+        let agile = as_interface(callback.value, IID_AGILE)?
+        let exact = as_interface(callback.value, IID_DELEGATE_CONNECTION)?
+        assert(unknown.value == agile.value && agile.value == exact.value)?
+        assert(as_interface(callback.value, IID_DELEGATE_VALUE).is_err())?
+        let mut table = MockLinkVtable { before_status: [Raw.null(); 9], status: winrt_fixture_link }
+        let mut sender = MockLink { table: (&mut table) as CPtr<MockLinkVtable>, status: 1 }
+        let native = (&mut sender) as Raw
+        let this = callback.value
+        let invoke = method(this, 3) as c fn(Raw, Raw, Raw): i32
+        assert_eq(invoke(this, native, Raw.null()), 0)?
+        assert_eq(invoke(this, native, Raw.null()), 0)?
+        assert_eq(invoke(this, native, Raw.null()), 0)?
+        assert(queue.is_closed())?
+        if let Option.Some(WinrtGattEvent.Connection(up)) = queue.recv() {
+            assert(up)?
+        } else {
+            assert(false)?
+        }
+        assert(queue.recv().is_none())?
+        assert_eq(faults.recv(), Option.Some(BluetoothError.Limit))?
+    }
+}
+
+test "WinRT advertisement filter applies name and any service locally" {
+    let data: [u8; 12] = [3, 0x03, 0x0f, 0x18, 7, 0x09, 83, 101, 110, 115, 111, 114]
+    let ad = parse_advertisement(data[0..12])?
+    let mut filter = ScanFilter.new()
+    filter.name_prefix = Option.Some("Sens".to_string())
+    filter.services.push(bluetooth.uuid16(0x1800))
+    assert(!scan_matches(&filter, &ad))?
+    filter.services.push(bluetooth.uuid16(0x180f))
+    assert(scan_matches(&filter, &ad))?
+    filter.name_prefix = Option.Some("sens".to_string())
+    assert(!scan_matches(&filter, &ad))?
 }

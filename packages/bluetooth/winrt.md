@@ -45,3 +45,32 @@ fn battery(address: WinrtAddress): Result<Option<u8>, BluetoothError> {
 The WinRT ABI uses the [Microsoft Bluetooth metadata bindings](https://github.com/microsoft/windows-rs/tree/master/crates/libs/windows/src/Windows/Devices/Bluetooth)
 and [Windows buffer contract](https://learn.microsoft.com/en-us/windows/win32/api/robuffer/nn-robuffer-ibufferbyteaccess).
 Native Bluetooth hardware verification is separate from target compilation.
+
+## Advertisements and notifications
+
+Use `WinrtScan.start(filter, capacity)` for active discovery and
+`next` or `next_for` for owned advertisements. A name prefix is
+case-sensitive; the service list matches any advertised UUID. A discovery
+event is one OS advertisement callback, not a joined inventory entry: a scan
+response can carry different data than its original report. Anonymous
+advertisements without a selectable Windows address are omitted. Call
+`stop` to surface asynchronous failures, including a full queue.
+
+`WinrtDevice.notifications(service, characteristic, mode, capacity, work)`
+delivers owned value updates and Windows connection transitions to a bounded
+channel while `work` is active. The callback runs on the same connection
+worker. Use a receive timeout when the peripheral may be quiet. The stream
+selects notification or indication explicitly, closes the queue and removes
+handlers on return, and then clears the characteristic configuration. Do
+not overlap subscriptions to the same characteristic. The package never
+initiates pairing.
+
+To run the read-only radio smoke test, provide a known peripheral address:
+
+```powershell
+carrot run packages/bluetooth/fixtures/live_winrt.ct -- 01:23:45:67:89:AB
+```
+
+With a peripheral that emits Battery Level notifications, append `--watch`
+to enable that specific subscription and require a value within 15 seconds.
+No characteristic or descriptor values are written by this fixture.

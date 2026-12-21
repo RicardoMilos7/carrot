@@ -326,21 +326,90 @@ fn current_node(): Result<u32, AffinityError> {
     Result.Err(AffinityError.Unsupported)
 }
 
-/// A Linux NUMA node and its CPU set and distances.
+/// Physical memory reported for a NUMA node, in bytes. Missing counts are
+/// unknown, not zero; these are OS snapshots, not allocation guarantees.
 ///
 /// ```
 /// # use affinity
-/// let node = affinity.Node { id: 0, cores: affinity.CoreSet.new(), distances: List.from([10 as u32]) }
-/// assert_eq(node.distances[0], 10)
+/// let memory = affinity.NodeMemory { total_bytes: Option.Some(8 * 1024), free_bytes: Option.None }
+/// assert_eq(memory.total_bytes.unwrap(), 8192)
+/// ```
+struct NodeMemory : Copy, Clone, Eq, Debug {
+    /// Installed node capacity when the platform exposes it.
+    total_bytes: Option<u64>,
+    /// Free memory at the time of the query, excluding reclaimable pages on Linux.
+    free_bytes: Option<u64>,
+}
+
+/// A NUMA node and its reported CPU set, distances, and physical memory.
+///
+/// ```
+/// # use affinity
+/// if let Result.Ok(topology) = affinity.nodes() {
+///     if !topology.is_empty() {
+///         let _ = topology[0].memory.total_bytes
+///     }
+/// }
 /// ```
 struct Node {
     id: u32,
     cores: CoreSet,
     distances: List<u32>,
+    memory: NodeMemory,
 }
 
-/// Enumerate Linux NUMA nodes in ascending node order. Node and CPU IDs can
-/// be sparse; distance columns retain the kernel's exported order.
+priv fn linux_meminfo_field(text: str, prefix: str): Option<u64> {
+    let mut result: Option<u64> = Option.None
+    for line in text.split_char('\n') {
+        if line.starts_with(prefix) {
+            if result.is_some() {
+                return Option.None
+            }
+            let value = line[prefix.len()..line.len()].trim()
+            if !value.ends_with(" kB") {
+                return Option.None
+            }
+            let count = u64.parse(value[0..value.len() - 3].trim()).ok()?
+            if count > u64.MAX / 1024 {
+                return Option.None
+            }
+            result = Option.Some(count * 1024)
+        }
+    }
+    result
+}
+
+priv fn parse_linux_memory(text: str, node: u32): NodeMemory {
+    let total = format("Node {node} MemTotal:")
+    let free = format("Node {node} MemFree:")
+    NodeMemory {
+        total_bytes: linux_meminfo_field(text, total.as_str()),
+        free_bytes: linux_meminfo_field(text, free.as_str()),
+    }
+}
+
+priv fn darwin_memory(): NodeMemory {
+    let mut bytes: u64 = 0
+    let mut size = u64.size()
+    let total = if os == Os.MacOs {
+        let name = CString.from("hw.memsize")
+        let rc = unsafe {
+            sysctlbyname(name.as_ptr(), (&mut bytes) as CPtr<CVoid>, (&mut size) as CPtr<usize>, CPtr.null(), 0)
+        }
+        if rc == 0 && size == u64.size() {
+            Option.Some(bytes)
+        } else {
+            Option.None
+        }
+    } else {
+        Option.None
+    }
+    NodeMemory { total_bytes: total, free_bytes: Option.None }
+}
+
+/// Enumerate NUMA nodes in ascending node order. Node and CPU IDs can be
+/// sparse. Linux distance columns retain kernel order; Windows reports
+/// free memory but not a total or distances, and macOS has one synthetic node.
 ///
 /// ```
 /// # use affinity
@@ -357,7 +426,9 @@ fn nodes(): Result<List<Node>, AffinityError> {
         for i in 0..std.thread.available_parallelism().min(CAPACITY) {
             let _ = core_set.add(i)
         }
-        return Result.Ok(List.from([Node { id: 0, cores: core_set, distances: List.from([10 as u32]) }]))
+        return Result.Ok(List.from([
+                Node { id: 0, cores: core_set, distances: List.from([10 as u32]), memory: darwin_memory() },
+            ]))
     }
     if os != Os.Linux {
         return Result.Err(AffinityError.Unsupported)
@@ -385,9 +456,57 @@ fn nodes(): Result<List<Node>, AffinityError> {
         for value in distance.as_str().split_whitespace() {
             distances.push(u32.parse(value).map_err(|_| AffinityError.System)?)
         }
-        out.push(Node { id, cores, distances })
+        let mem_path = format("{base}/node{id}/meminfo")
+        let memory = match read_to_string(mem_path.as_str()) {
+            Result.Ok(text) => parse_linux_memory(text.as_str(), id),
+            Result.Err(_) => NodeMemory { total_bytes: Option.None, free_bytes: Option.None },
+        }
+        out.push(Node { id, cores, distances, memory })
     }
     Result.Ok(out)
+}
+
+test "NUMA memory parsing keeps sparse node IDs, byte units, and unknown values" {
+    let report = "Node 0 MemTotal: 7 kB\nNode 3 MemTotal:  1048576 kB\nNode 3 MemFree: 0 kB\nNode 3 MemUsed: 1048576 kB\n"
+    let bytes = parse_linux_memory(report, 3)
+    assert_eq(bytes.total_bytes, Option.Some(1_073_741_824))?
+    assert_eq(bytes.free_bytes, Option.Some(0))?
+    assert_eq(parse_linux_memory(report, 0).free_bytes, Option.None)?
+    assert_eq(parse_linux_memory(report, 2).total_bytes, Option.None)?
+    let bad = "Node 3 MemTotal: 18014398509481984 kB\nNode 3 MemFree: 7 MB\n"
+    assert_eq(parse_linux_memory(bad, 3), NodeMemory { total_bytes: Option.None, free_bytes: Option.None })?
+    let dup = "Node 3 MemTotal: 4 kB\nNode 3 MemTotal: 5 kB\n"
+    assert_eq(parse_linux_memory(dup, 3).total_bytes, Option.None)?
+}
+
+test "native NUMA memory snapshots never invent a missing count" {
+    if os == Os.Linux && !fs.exists("/sys/devices/system/node") {
+        println("SKIP NUMA sysfs topology is unavailable to this container")
+        return Result.Ok(())
+    }
+    if os == Os.Linux || os == Os.Windows || os == Os.MacOs {
+        let topology = nodes()?
+        assert(!topology.is_empty())?
+        if os == Os.Linux {
+            for node in topology.iter() {
+                if let Option.Some(total) = node.memory.total_bytes {
+                    if let Option.Some(free) = node.memory.free_bytes {
+                        assert(free <= total)?
+                    }
+                }
+            }
+        } else if os == Os.Windows {
+            for node in topology.iter() {
+                assert(node.memory.total_bytes.is_none())?
+            }
+            let here = current_node()?
+            assert(topology.iter().any(|node| node.id == here && node.memory.free_bytes.is_some()))?
+        } else {
+            assert_eq(topology.len(), 1)?
+            assert(topology[0].memory.total_bytes.unwrap() > 0)?
+            assert(topology[0].memory.free_bytes.is_none())?
+        }
+    }
 }
 
 test "core ranges preserve sparse bit positions and reject overflow" {
@@ -505,6 +624,8 @@ c {
     priv fn GetCurrentProcessorNumberEx(out: CPtr<WinProcessor>)
     priv fn GetNumaProcessorNodeEx(processor: CPtr<WinProcessor>, node: CPtr<u16>): i32
     priv fn GetNumaHighestNodeNumber(node: CPtr<u32>): i32
+    priv fn GetNumaAvailableMemoryNodeEx(node: u16, bytes: CPtr<u64>): i32
+    priv fn sysctlbyname(name: CPtr<CChar>, out: CPtr<CVoid>, size: CPtr<usize>, value: CPtr<CVoid>, length: usize): i32
     priv fn GetNumaNodeProcessorMaskEx(node: u16, result: CPtr<WinGroup>): i32
     priv fn pthread_self(): CPtr<CVoid>
     priv fn pthread_mach_thread_np(thread: CPtr<CVoid>): u32
@@ -592,7 +713,18 @@ priv fn win_nodes(): Result<List<Node>, AffinityError> {
             let cores = from_group(group)?
             // The one-group legacy API doesn't expose distances or the rest
             // of a node spanning processor groups.
-            result.push(Node { id, cores, distances: List.new() })
+            let mut free_bytes: u64 = 0
+            let free = if unsafe { GetNumaAvailableMemoryNodeEx(id as u16, (&mut free_bytes) as CPtr<u64>) } != 0 {
+                Option.Some(free_bytes)
+            } else {
+                Option.None
+            }
+            result.push(Node {
+                id,
+                cores,
+                distances: List.new(),
+                memory: NodeMemory { total_bytes: Option.None, free_bytes: free },
+            })
         }
     }
     Result.Ok(result)

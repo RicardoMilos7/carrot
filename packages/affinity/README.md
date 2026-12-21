@@ -4,6 +4,8 @@ A native-thread affinity checkpoint for #1354. Linux snapshots CPU masks
 through `sched_getaffinity`, including sparse IDs and cgroup restrictions,
 and supports setting the calling thread's mask. The package also reports
 `sched_getcpu`/`getcpu` samples and Linux sysfs CPU/NUMA distance topology.
+`nodes()` reports optional node memory counts in bytes: Linux total and free,
+Windows free or zeroed pages, and macOS total physical memory for node zero.
 
 The portable `CoreSet` represents up to 4,096 CPUs and parses Linux range lists.
 A task can migrate between native threads: pinning is a thread operation only.

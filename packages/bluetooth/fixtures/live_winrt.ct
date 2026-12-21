@@ -1,0 +1,91 @@
+//! Opt-in Windows radio smoke test. It connects only to the supplied device.
+//! The default path performs read-only GATT discovery and Battery Level read.
+use std.time.{Duration, Instant}
+
+use bluetooth.{BluetoothError, ScanFilter, WinrtAddress, WinrtDevice, WinrtGattEvent, WinrtScan, WinrtWatchMode, uuid16}
+
+fn find_address(text: str): Result<WinrtAddress, BluetoothError> {
+    let scan = WinrtScan.start(ScanFilter.new(), 256)?
+    let end = Instant.now().checked_add(Duration.from_secs(10)).unwrap()
+    let mut found: Option<WinrtAddress> = Option.None
+    while Instant.now() < end {
+        if let Option.Some(ad) = scan.next_for(100) {
+            if ad.address.text().eq_ignore_ascii_case(text) {
+                found = Option.Some(ad.address)
+                break
+            }
+        }
+    }
+    scan.stop()?
+    if let Option.Some(address) = found {
+        return Result.Ok(address)
+    }
+    Result.Err(BluetoothError.NativeUnavailable("Selected Windows BLE device was not advertising".to_string()))
+}
+
+fn check_device(device: &WinrtDevice, watch: bool): Result<(), BluetoothError> {
+    let services = device.services()?
+    assert(!services.is_empty())
+    let mtu = device.mtu()?
+    let connected = device.connected()?
+    println("Windows BLE: found {services.len()} GATT services (connected={connected}, MTU={mtu:?})")
+    for service in services.iter() {
+        for characteristic in device.characteristics(service.handle)?.into_iter() {
+            let descriptors = device.descriptors(service.handle, characteristic.handle)?
+            if characteristic.uuid != uuid16(0x2a19) {
+                continue
+            }
+            let bytes = device.read_characteristic(service.handle, characteristic.handle)?
+            assert_eq(bytes.len(), 1)
+            assert(bytes[0] <= 100)
+            println("Windows BLE: Battery Level read; {descriptors.len()} descriptors")
+            if watch {
+                if characteristic.properties & 0x10 == 0 {
+                    return Result.Err(
+                        BluetoothError.NativeUnavailable("Battery Level does not support notification".to_string()),
+                    )
+                }
+                device.notifications(
+                    service.handle,
+                    characteristic.handle,
+                    WinrtWatchMode.Notification,
+                    32,
+                    |events: &Channel<WinrtGattEvent>|: Result<(), BluetoothError> {
+                        if let channel.TryRecv.Value(WinrtGattEvent.Value(value)) = events.recv_timeout(
+                            Duration.from_secs(15),
+                        ) {
+                            assert_eq(value.len(), 1)
+                            assert(value[0] <= 100)
+                            println("Windows BLE: received Battery Level notification")
+                            Result.Ok(())
+                        } else {
+                            Result.Err(
+                                BluetoothError.NativeUnavailable(
+                                    "No Battery Level notification within 15 seconds".to_string(),
+                                ),
+                            )
+                        }
+                    },
+                )?
+            }
+            return Result.Ok(())
+        }
+    }
+    if watch {
+        return Result.Err(BluetoothError.NativeUnavailable("Battery Level characteristic not present".to_string()))
+    }
+    println("Windows BLE: Battery Level characteristic unavailable; no value read")
+    Result.Ok(())
+}
+
+fn main(): Result<()> {
+    let args = env.args()
+    assert(args.len() == 2 || args.len() == 3)
+    let watch = args.len() == 3
+    if watch {
+        assert_eq(args[2].as_str(), "--watch")
+    }
+    let address = find_address(args[1].as_str())?
+    WinrtDevice.with_device(address, 5000, |device| check_device(device, watch))?
+    Result.Ok(())
+}

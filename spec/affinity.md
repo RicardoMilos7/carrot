@@ -15,8 +15,11 @@ Stage 3 issue #1354. This describes the `affinity` package and its scheduler int
   a scheduler may move it between native threads.
 - **AF3. Sampling.** Linux `current_cpu()` and `current_node()` are instantaneous
   scheduler samples, not reservations. NUMA topology uses sysfs, orders nodes
-  by ID, and retains the kernel's distance-column ordering. macOS reports
-  node zero; other unsupported native operations return `Unsupported`.
+  by ID, and retains the kernel's distance-column ordering. `Node.memory`
+  reports Linux `MemTotal` and `MemFree` in bytes (not reclaimable memory),
+  Windows available free/zero pages, and total physical memory for the
+  macOS synthetic node zero. Unavailable counts are `None`, not zero;
+  other unsupported native operations return `Unsupported`.
 - **AF4. Linux allocations.** A `NodeAllocator` requests either a one-node
   bind or interleave across explicitly chosen nodes. It owns anonymous
   mappings governed by the selected kernel policy. A constructor probe

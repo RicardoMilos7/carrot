@@ -53,19 +53,32 @@ def main():
         else:
             print("SKIP private-bus BlueZ: Linux-only fixture", flush=True)
 
+        host = platform.system()
+        native = Path(work) / "ble-probe.exe"
+        if host == "Windows":
+            subprocess.run(
+                [tool, "build", "--offline", *profile, str(FIXTURES / "live_winrt.ct"), "-o", str(native)],
+                cwd=work, env=env, check=True, timeout=180,
+            )
+            print("Windows: native WinRT scan and GATT fixture built without opening a radio", flush=True)
+
         print("SKIP virtual HCI: this check uses a private D-Bus service, not btvirt or a radio", flush=True)
         address = env.get("CARROT_TEST_BLUETOOTH") or env.get("BURDIN_TEST_BLUETOOTH")
         if not address:
             print("SKIP radio: no explicit CARROT_TEST_BLUETOOTH peripheral", flush=True)
-        elif platform.system() != "Linux":
-            print("SKIP radio: no non-Linux BLE provider", flush=True)
-        else:
+        elif host in {"Linux", "Windows"}:
             if not re.fullmatch(r"[a-fA-F0-9]{2}(?::[a-fA-F0-9]{2}){5}", address):
                 parser.error("CARROT_TEST_BLUETOOTH must be an explicit six-octet device address")
-            subprocess.run(
-                [tool, "run", "--offline", *profile, str(FIXTURES / "live_central.ct"), "--", address],
-                cwd=work, env=env, check=True, timeout=120,
+            command = (
+                [str(native), address]
+                if host == "Windows"
+                else [tool, "run", "--offline", *profile, str(FIXTURES / "live_central.ct"), "--", address]
             )
+            subprocess.run(command, cwd=work, env=env, check=True, timeout=120)
+        elif host == "Darwin":
+            print("SKIP radio: use the signed macOS smoke app and peripheral identifier, not a MAC address", flush=True)
+        else:
+            print("SKIP radio: no fixture for this platform", flush=True)
 
 
 if __name__ == "__main__":
