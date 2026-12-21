@@ -39,12 +39,25 @@ Stage 3 issue #1354. This describes the `affinity` package and its scheduler int
   native thread before it runs a task. A later OS refusal aborts instead
   of starting an unrestricted worker. The scheduler still moves tasks
   between its workers. macOS does not support hard scheduler affinity.
-- **AF8. Not shipped.** Operating on an existing native thread handle,
-  Windows interleave/distance parity, and macOS hard affinity are not
-  supplied.
+  Before startup a successful install replaces and releases any previous native
+  worker plan. A failed allocation reports `AllocationFailed` and leaves the
+  previous plan intact.
+- **AF8. Dedicated handles.** `thread_affinity(&handle)` and
+  `set_thread_affinity(&handle, &set)` operate on a dedicated, running
+  `thread.spawn` handle on Linux and Win64. If it is still starting, the
+  call waits for OS-thread initialization (not completion). On supported
+  platforms a finished or joined dedicated thread returns `Finished`.
+  Pooled jobs and unsupported platforms return `Unsupported`. No
+  native identifier is exposed. Windows queries report the primary
+  processor group, and setting affinity restricts the thread to one
+  group; Linux may intersect it with the allowed CPUs.
+- **AF9. Not shipped.** Windows interleave/distance parity and macOS hard
+  affinity are not supplied.
 
 Verification: `carrot test packages/affinity` runs the sparse-mask fixtures and
 checks actual pinning and restoration on the calling Linux test thread.
+A gated dedicated worker also verifies that a handle pins only that worker,
+that completion prevents further operations, and that pool jobs are refused.
 It also samples a one-worker shared scheduler, verifies two separate
 workers are pinned to distinct cores, and checks startup-only configuration.
 

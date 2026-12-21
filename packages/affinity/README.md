@@ -12,6 +12,39 @@ legacy per-group NUMA node masks and single-group process masks. macOS
 returns one synthetic node and offers the native affinity-tag hint, not
 hard pinning.
 
+Use `thread_affinity(&worker)` and `set_thread_affinity(&worker, &set)` on
+a live dedicated `thread.spawn` handle on Linux or Win64. The worker must
+still be running when pinned; for deterministic startup, have it wait on
+a channel until the caller applies the mask. Pooled jobs do not own a native
+thread. Finished dedicated handles return `Finished` without attempting
+to open an OS thread.
+
+```carrot
+use affinity
+use std.channel.Channel
+
+fn main(): Result<()> {
+    let gate: Channel<()> = Channel.bounded(1)
+    let signal = gate.clone()
+    let worker = thread.spawn(|| {
+        let _ = signal.recv()
+        affinity.current_cpu()
+    })
+    let applied = affinity.thread_affinity(&worker).and_then(|current| {
+        let mut selected = affinity.CoreSet.new()
+        let _ = selected.add(current.ids()[0])
+        affinity.set_thread_affinity(&worker, &selected)
+    })
+    gate.send(()).unwrap()
+    let cpu = worker.join()
+    if applied.is_ok() {
+        let sampled = cpu?
+        println("Worker ran on CPU {sampled}")
+    }
+    Result.Ok(())
+}
+```
+
 Call `pin_scheduler_workers` before using the task scheduler. On Linux and
 Win64, SharedSet restricts all workers to the chosen set and keeps the
 configured worker count. OnePerCore creates and pins exactly one worker per

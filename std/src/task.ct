@@ -31,6 +31,7 @@ priv struct Timespec : C {
 
 c {
     priv fn calloc(count: usize, size: usize): CPtr<u8>
+    priv fn free(address: CPtr<u8>)
     // Timed condition-variable wait primitives per OS, selected behind a compile-time `target.os` check.
     priv fn SleepConditionVariableSRW(cv: CPtr<u8>, lock: CPtr<u8>, ms: u32, flags: u32): i32
     priv fn pthread_cond_timedwait_relative_np(cv: CPtr<u8>, lock: CPtr<u8>, rel: CPtr<Timespec>): i32
@@ -169,7 +170,9 @@ priv type WorkerInitializer = c fn(usize, CPtr<u16>, usize, u32): i32
 // Accessed only under the scheduler configuration lock until the worker
 // threads are started; those threads then use one immutable snapshot.
 priv static mut WORKER_SETUP: usize = 0
-priv static mut WORKER_VALUES: [u16; MAX_WORKER_PLAN] = [0; MAX_WORKER_PLAN]
+// Allocate only when a caller configures a native worker plan. Other builds
+// do not spend their compile-time step budget materializing an unused table.
+priv static mut WORKER_VALUES: usize = 0
 priv static mut WORKER_VALUE_COUNT: usize = 0
 priv static mut WORKER_SPREAD: bool = false
 
@@ -182,6 +185,7 @@ error enum WorkerSetupError : Copy, Clone, Eq, Debug {
     InvalidPlan "invalid scheduler worker initialization plan",
     AlreadyRunning "the task scheduler is already running",
     Deterministic "native worker plans are not available in deterministic mode",
+    AllocationFailed "could not allocate the native worker plan",
 }
 
 /// Install a low-level OS-thread initialization hook, before tasks start.
@@ -217,12 +221,22 @@ unsafe fn set_native_worker_initializer(
             __spin_unlock()
             return Result.Err(WorkerSetupError.Deterministic)
         }
+        // The size is bounded by MAX_WORKER_PLAN and u16 occupies two bytes.
+        let values = calloc(plan.len(), 2) as CPtr<u16>
+        if values.is_null() {
+            __spin_unlock()
+            return Result.Err(WorkerSetupError.AllocationFailed)
+        }
+        for index in 0..plan.len() {
+            *(values + index) = plan[index]
+        }
+        // No worker exists yet, so the previous process-owned plan can be
+        // released. From startup onward the plan is immutable.
+        free(WORKER_VALUES as CPtr<u8>)
+        WORKER_VALUES = values as usize
         WORKER_SETUP = initialize as CPtr<CVoid> as usize
         WORKER_VALUE_COUNT = plan.len()
         WORKER_SPREAD = one_each
-        for index in 0..plan.len() {
-            WORKER_VALUES[index] = plan[index]
-        }
         if one_each {
             __config_set(plan.len())
         }
@@ -492,10 +506,9 @@ priv fn worker_start() {
         __mutex_unlock((*s).state_lock)
         if WORKER_VALUE_COUNT > 0 {
             let initialize = WORKER_SETUP as CPtr<CVoid> as WorkerInitializer
-            let values = WORKER_VALUES
             let code = initialize(
                 (*w).id,
-                (&values[0]) as CPtr<u16>,
+                WORKER_VALUES as CPtr<u16>,
                 WORKER_VALUE_COUNT,
                 if WORKER_SPREAD { 1 } else { 0 },
             )

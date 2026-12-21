@@ -1,6 +1,8 @@
 //! Native thread affinity and NUMA topology snapshots. Tasks are not threads.
+priv use std.channel.{Channel, TryRecv}
 priv use std.fs
 priv use std.target.{Os, os}
+priv use std.thread.{NativeAffinityError, Thread}
 use numa.NodeAllocator
 
 priv const WORDS: usize = 64
@@ -15,6 +17,7 @@ priv const CAPACITY: usize = WORDS * 64
 error enum AffinityError : Copy, Clone, Eq, Debug {
     Unsupported "this host has no compatible affinity operation",
     InvalidSet "invalid or empty CPU set",
+    Finished "the thread already finished",
     System "the operating system refused the affinity request",
 }
 
@@ -239,6 +242,44 @@ fn set_current_thread(set: &CoreSet): Result<(), AffinityError> {
     }
 }
 
+priv fn from_native_error(why: NativeAffinityError): AffinityError {
+    match why {
+        NativeAffinityError.Unsupported => AffinityError.Unsupported,
+        NativeAffinityError.Finished => AffinityError.Finished,
+        NativeAffinityError.InvalidMask => AffinityError.InvalidSet,
+        NativeAffinityError.System => AffinityError.System,
+    }
+}
+
+/// Read the effective mask of a running dedicated `thread.spawn` handle. On
+/// Windows this is its primary processor group; thread-pool jobs and hosts
+/// without hard affinity report `Unsupported`. A returned thread reports `Finished`.
+///
+/// ```
+/// # use affinity
+/// fn mask_of(worker: &thread.Thread<i32>): Result<affinity.CoreSet, affinity.AffinityError> {
+///     affinity.thread_affinity(worker)
+/// }
+/// ```
+fn thread_affinity<T>(worker: &Thread<T>): Result<CoreSet, AffinityError> {
+    let mask = worker.read_native_affinity().map_err(from_native_error)?
+    Result.Ok(CoreSet { mask })
+}
+
+/// Pin another running dedicated `thread.spawn` handle. The request must be
+/// nonempty and fit one CPU group on Windows. The OS may intersect it with the
+/// allowed mask; read `thread_affinity` to see the result.
+///
+/// ```
+/// # use affinity
+/// fn pin(worker: &thread.Thread<i32>, cores: &affinity.CoreSet): Result<(), affinity.AffinityError> {
+///     affinity.set_thread_affinity(worker, cores)
+/// }
+/// ```
+fn set_thread_affinity<T>(worker: &Thread<T>, set: &CoreSet): Result<(), AffinityError> {
+    worker.set_native_affinity(&set.mask).map_err(from_native_error)
+}
+
 /// The CPU on which this native thread was running when sampled.
 ///
 /// ```
@@ -375,6 +416,65 @@ test "current thread may be restricted to one of its native CPU IDs" {
     } else {
         assert(set_current_thread(&CoreSet.new()).err() == Option.Some(AffinityError.Unsupported))?
     }
+}
+
+test "pin a live dedicated thread without changing the caller's affinity" {
+    let gate: Channel<()> = Channel.bounded(1)
+    let signal = gate.clone()
+    let mut worker = thread.spawn(|| {
+        if let TryRecv.Value(_) = signal.recv_timeout(Duration.from_secs(10)) {
+            let mut observed = CoreSet.new()
+            for _ in 0..64 {
+                if let Result.Ok(core) = current_cpu() {
+                    let _ = observed.add(core)
+                }
+                thread.yield_now()
+            }
+            observed
+        } else {
+            CoreSet.new()
+        }
+    })
+    let original = thread_affinity(&worker)
+    let empty = set_thread_affinity(&worker, &CoreSet.new())
+    let chosen: usize = if let Result.Ok(mask) = original.clone() { mask.ids()[0] } else { 0 }
+    let mut selected = CoreSet.new()
+    let _ = selected.add(chosen)
+    let caller_before = current_thread()
+    let pin = set_thread_affinity(&worker, &selected)
+    let applied = thread_affinity(&worker)
+    let caller_after = current_thread()
+    gate.send(()).unwrap()
+    while !worker.is_finished() {
+        thread.yield_now()
+    }
+    let exited = thread_affinity(&worker)
+    let exited_write = set_thread_affinity(&worker, &selected)
+    let observed = worker.try_join().unwrap()
+    let joined = thread_affinity(&worker)
+    if os == Os.Linux || os == Os.Windows {
+        assert(original.is_ok())?
+        assert_eq(empty.err(), Option.Some(AffinityError.InvalidSet))?
+        pin?
+        assert_eq(applied?.ids(), List.from([chosen]))?
+        assert_eq(observed.ids(), List.from([chosen]))?
+        assert_eq(caller_before?.ids(), caller_after?.ids())?
+        assert_eq(exited.err(), Option.Some(AffinityError.Finished))?
+        assert_eq(exited_write.err(), Option.Some(AffinityError.Finished))?
+        assert_eq(joined.err(), Option.Some(AffinityError.Finished))?
+    } else {
+        assert_eq(original.err(), Option.Some(AffinityError.Unsupported))?
+        assert_eq(pin.err(), Option.Some(AffinityError.Unsupported))?
+        assert_eq(joined.err(), Option.Some(AffinityError.Unsupported))?
+    }
+}
+
+test "thread pool jobs cannot change worker affinity via a result handle" {
+    let pool = thread.pool(1)
+    let job = pool.submit(|| 7)
+    assert_eq(thread_affinity(&job).err(), Option.Some(AffinityError.Unsupported))?
+    assert_eq(set_thread_affinity(&job, &CoreSet.parse("0")?).err(), Option.Some(AffinityError.Unsupported))?
+    assert_eq(job.join(), 7)?
 }
 
 priv struct WinGroup : C {
@@ -553,6 +653,7 @@ error enum WorkerAffinityError : Copy, Clone, Eq, Debug {
     Unsupported "scheduler affinity is unavailable on this platform",
     AlreadyRunning "the task scheduler is already running",
     Deterministic "scheduler affinity is unavailable in deterministic mode",
+    AllocationFailed "could not allocate the native scheduler affinity plan",
 }
 
 priv c fn pin_worker(index: usize, values: CPtr<u16>, count: usize, spread: u32): i32 {
@@ -628,6 +729,7 @@ fn pin_scheduler_workers(cores: &CoreSet, placement: WorkerPlacement): Result<()
             task.WorkerSetupError.AlreadyRunning => WorkerAffinityError.AlreadyRunning,
             task.WorkerSetupError.InvalidPlan => WorkerAffinityError.InvalidSet,
             task.WorkerSetupError.Deterministic => WorkerAffinityError.Deterministic,
+            task.WorkerSetupError.AllocationFailed => WorkerAffinityError.AllocationFailed,
         },
     )
 }
@@ -661,6 +763,21 @@ test "scheduler shared set pins a single worker without changing its count" {
             pin_scheduler_workers(&single, WorkerPlacement.SharedSet).err().unwrap() ==
                 WorkerAffinityError.AlreadyRunning,
         )?
+    }
+}
+
+test "scheduler only applies the last plan installed before startup" {
+    if os == Os.Linux || os == Os.Windows {
+        let ids = current_thread()?.ids()
+        let first = CoreSet.parse(ids[0].to_string())?
+        let last = ids[ids.len() - 1]
+        let final_plan = CoreSet.parse(last.to_string())?
+        pin_scheduler_workers(&first, WorkerPlacement.SharedSet)?
+        pin_scheduler_workers(&final_plan, WorkerPlacement.OnePerCore)?
+        assert_eq(task.workers(), 1)?
+        // pin_scheduler_workers's temporary native values are gone by now.
+        let worker = task.spawn(|| current_cpu().unwrap())
+        assert_eq(worker.join(), last)?
     }
 }
 

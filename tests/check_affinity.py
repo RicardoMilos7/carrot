@@ -15,8 +15,11 @@ SUFFIX = ".exe" if os.name == "nt" else ""
 MANDATORY = {
     "core ranges preserve sparse bit positions and reject overflow",
     "current thread may be restricted to one of its native CPU IDs",
+    "pin a live dedicated thread without changing the caller's affinity",
+    "thread pool jobs cannot change worker affinity via a result handle",
     "scheduler shared set pins a single worker without changing its count",
     "scheduler one per core sets distinct native workers before tasks run",
+    "scheduler only applies the last plan installed before startup",
     "Linux NUMA allocator binds and preserves resized contents when allowed",
 }
 
