@@ -50,7 +50,8 @@ The filesystem side can still block. Unsupported targets return Unsupported;
 tee has no buffered fallback because reading would consume the source.
 
 A temp file fixture and in-process IPv4 loopback cover the offset, EOF,
-bounded fallback and cursor guarantees:
+bounded fallback and cursor guarantees. On Linux and macOS, a separate
+one-worker test checks that a blocked native send lets its reader run:
 
     carrot test packages/zerocopy
 

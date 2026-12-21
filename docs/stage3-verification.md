@@ -75,11 +75,11 @@ every native backend or every proposed extension is complete.
 | #1311 | `jsonrpc` | Bounded batches and real stdio framing, errors, truncation and notification-only silence. |
 | #1312 | `state_machine` | Typed transitions, stable escaped DOT and compile-time exhaustiveness. |
 | #1313 | `color` | Modern literal CSS color spaces and independent reference controls. |
-| #1344 | `iouring` | Owned positional, vectored and fixed buffers, socket sends/receives and accept, timers and cancellation. Synthetic ring tests passed; the kernel refused native ring setup. Connect, message socket I/O, file metadata SQEs, and native ring performance remain open. |
+| #1344 | `iouring` | Owned positional, vectored and fixed buffers, TCP accept/connect/send/receive and message I/O, directory-relative open/statx, linked timers and cancellation. Typed SQE fixtures exercise real syscalls with synthetic completions; actual ring setup was denied on the development kernel. |
 | #1345 | `usb` | USB hotplug, owned asynchronous isochronous transfers and driver restoration exercised by a native libusb mock, not real hardware. |
-| #1346 | `bluetooth` | Filtered BlueZ discovery, advertisement/GATT metadata, and private D-Bus tests. Windows/macOS have adapter-state probes, not native scanning or GATT. |
+| #1346 | `bluetooth` | Filtered BlueZ discovery, advertisement/GATT metadata, and private D-Bus tests. Windows has compile-checked WinRT device sessions and GATT operations. Native non-Linux radio behavior still needs verification. |
 | #1347 | `serial` | Linux custom baud readback, both-way PTY I/O and a parked one-worker read. Physical loopback and Windows virtual ports are opt-in. |
 | #1349 | `cpu` | Native x86 CPUID/XGETBV and OS topology/identity checks, plus a shared process-wide feature mask for dispatch. |
 | #1352 | `blas` | Borrowed array/list matrix windows and immutable validated factors. Netlib and OpenBLAS with LAPACKE were verified on Linux; new Windows/macOS CI gates must pass natively. |
-| #1353 | `zerocopy` | Linux sendfile, copy range, reflink, splice and tee, plus Darwin clone and partial-progress sendfile. Windows overlapped send and extent copies were cross-checked. Native Windows/Darwin behaviors remain unverified. |
-| #1354 | `affinity` | Linux pinning and NUMA placement, Windows group and macOS hint APIs; startup worker pinning is implemented on Linux and Windows. Existing thread-handle operations and Windows interleave/distance parity are not shipped; macOS hard affinity is unsupported. |
+| #1353 | `zerocopy` | Linux sendfile, copy range, reflink, splice and tee, plus Darwin clone and partial-progress sendfile. Windows overlapped send and extent copies were cross-checked. Linux verified that a blocked native socket send parks the only worker. Native Windows/Darwin behaviors remain unverified. |
+| #1354 | `affinity` | Linux pinning and NUMA placement, Windows group and macOS hint APIs; startup worker pinning is implemented on Linux and Windows. Live dedicated thread handles support affinity on Linux and Windows; pooled jobs do not. Windows interleave/distance parity and macOS hard affinity are unsupported. |

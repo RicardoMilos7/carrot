@@ -1430,3 +1430,55 @@ test "native sendfile backpressure obeys the readiness timeout without moving th
         peer.close()?
     }
 }
+
+test "a backpressured native send parks the only worker for its reader" {
+    if os == Os.Linux || os == Os.MacOs {
+        task.set_workers(1)
+        let temp = tempfile.TempDir.new()?
+        let path = temp.join("file")
+        let bytes: u64 = 2 * 1024 * 1024
+        let mut writer = File.create(path.as_str())?
+        writer.set_len(bytes)?
+        writer.close()?
+        let mut source = File.open(path.as_str())?
+        let listener = net.TcpListener.bind("127.0.0.1:0")?
+        let address = listener.local_addr()?.to_text()
+        let mut outgoing = TcpStream.connect(address.as_str())?
+        let (mut incoming, _) = listener.accept()?
+        let level = if os == Os.MacOs { 0xffff } else { 1 }
+        let send_buffer = if os == Os.MacOs { 0x1001 } else { 7 }
+        let small: i32 = 4096
+        assert_eq(
+            unsafe { setsockopt(outgoing.as_raw_fd() as i32, level, send_buffer, (&small) as CPtr<CVoid>, 4) },
+            0,
+        )?
+        let deadline = Option.Some(Duration.from_secs(10))
+        incoming.set_read_timeout(deadline)
+        let sender = task.spawn(|| {
+            let sent = send_file_kernel(&mut outgoing, &mut source, 0, bytes, deadline).unwrap()
+            assert_eq(sent, Transfer { bytes, zero_copy: true })
+            assert_eq(source.seek(SeekFrom.Current(0)).unwrap(), 0)
+            outgoing.shutdown_write().unwrap()
+        })
+        let reader = task.spawn(|| {
+            // Let the sender fill the kernel buffer and reach its readiness wait
+            // before this task starts draining. A blocking wait holds the only worker.
+            time.sleep(Duration.from_millis(15))
+            let mut chunk = List<u8>.new()
+            let mut received: u64 = 0
+            loop {
+                chunk.clear()
+                let n = incoming.read(&mut chunk, CHUNK).unwrap()
+                if n == 0 {
+                    break
+                }
+                assert_eq(n, chunk.len())
+                assert(chunk.iter().all(|byte| byte == 0))
+                received += n as u64
+            }
+            received
+        })
+        sender.join()
+        assert_eq(reader.join(), bytes)?
+    }
+}

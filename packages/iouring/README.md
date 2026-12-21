@@ -89,3 +89,8 @@ success, take the file from the completion, not the numeric descriptor.
 does not confine traversal to that directory. `OpenMode.CreateNew`
 makes a read/write owner-only file and never truncates an existing path.
 NUL-containing, empty and oversized paths are rejected before submission.
+
+`stat_path` and `stat_at` queue STATX and return metadata in
+`Completion.stat`. Missing fields are `None` according to the kernel
+result mask. Set `follow_symlinks` to false for information on the final
+symbolic link rather than its target.

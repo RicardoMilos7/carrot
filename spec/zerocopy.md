@@ -63,4 +63,6 @@ write to the new file, refusing to replace an existing destination,
 pipe duplication and consumption, and a file–pipe–TCP loop through
 127.0.0.1. Tests inject native clone errors to exercise real fallback and
 the no-replacement policy. macOS tests additionally check a dangling
-destination symlink and metadata behavior where the filesystem supports it.
+destination symlink and metadata behavior where the filesystem supports it. A
+separate Linux/macOS test fills the sender's small socket buffer and verifies
+that the one scheduler worker can run the reader before the send expires.

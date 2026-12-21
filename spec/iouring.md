@@ -76,7 +76,12 @@ select it as the I/O backend.
   File on success, including teardown when not collected by the caller.
   Exclusive create never truncates and limits the initial mode to owner
   read/write. Directory-relative resolution is not path confinement.
-- **UR10. Not shipped.** Close/stat,
+- **UR10. Metadata.** STATX owns the same path and directory resources
+  and a full kernel-layout output buffer until its CQE. A request can
+  choose not to follow a final symbolic link. Metadata exposes fields
+  selected by the kernel's returned mask and preserves full signed Unix
+  seconds with validated fractional nanoseconds.
+- **UR11. Not shipped.** Close,
   raw submission, SQPOLL, and benchmarking remain separate.
 
 Verification: `carrot test packages/iouring -v` checks the open and bounds

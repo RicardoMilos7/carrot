@@ -133,6 +133,34 @@ priv struct LinuxSockAddrV4 : C {
     zero: [u8; 8],
 }
 
+priv struct LinuxStatxTime : C, Copy {
+    seconds: i64,
+    nanos: u32,
+    reserved: i32,
+}
+
+// The stable basic fields end at 128; reserve the full kernel output size
+// for device numbers and future fields without interpreting them.
+priv struct LinuxStatx : C {
+    mask: u32,
+    block_size: u32,
+    attributes: u64,
+    links: u32,
+    uid: u32,
+    gid: u32,
+    mode: u16,
+    reserved: u16,
+    inode: u64,
+    size: u64,
+    blocks: u64,
+    attributes_mask: u64,
+    access: LinuxStatxTime,
+    birth: LinuxStatxTime,
+    status: LinuxStatxTime,
+    modified: LinuxStatxTime,
+    tail: [u64; 16],
+}
+
 priv struct ProbeItem : C, Copy {
     opcode: u8,
     reserved: u8,
@@ -153,6 +181,8 @@ priv const ABI_CHECK: () = if Setup.size() == 120
     && Sqe.size() == 64
     && Cqe.size() == 16
     && LinuxSockAddrV4.size() == 16
+    && LinuxStatxTime.size() == 16
+    && LinuxStatx.size() == 256
     && (os != Os.Linux || UserMsgHdr.size() == 56)
     && ProbeItem.size() == 8 {} else {
     panic("io_uring UAPI structure size mismatch")
@@ -263,6 +293,8 @@ struct Completion {
     /// Original buffers returned by positional or TCP vectored I/O. Reads return
     /// the received prefix across the same buffers, in submission order.
     buffers: Option<List<List<u8>>>,
+    /// Metadata from a successful STATX operation.
+    stat: Option<FileStat>,
     /// The registered slot used by a fixed-buffer request, when present.
     fixed_slot: Option<u16>,
 }
@@ -273,7 +305,7 @@ Completion {
     ///
     /// ```
     /// # use iouring
-    /// let done = iouring.Completion { user_data: 7, result: 3, flags: 0, file: Option.None, stream: Option.None, listener: Option.None, buffer: Option.None, buffers: Option.None, fixed_slot: Option.None }
+    /// let done = iouring.Completion { user_data: 7, result: 3, flags: 0, file: Option.None, stream: Option.None, listener: Option.None, buffer: Option.None, buffers: Option.None, stat: Option.None, fixed_slot: Option.None }
     /// assert_eq(done.io_result().unwrap(), 3)
     /// ```
     fn io_result(&self): Result<i32, IoError> {
@@ -302,6 +334,51 @@ enum OpenMode : Copy, Clone, Eq, Debug {
     ReadWrite,
     /// Create a new read/write file as owner-only; never truncate an existing path.
     CreateNew,
+}
+
+/// A timestamp from Linux file metadata, measured from the Unix epoch.
+/// Negative seconds represent pre-epoch values and nanos is always below
+/// 1,000,000,000. Neither field is truncated to a narrower epoch range.
+///
+/// ```
+/// # use iouring
+/// let epoch = iouring.StatTime { seconds: 0, nanos: 0 }
+/// assert_eq(epoch.nanos, 0)
+/// ```
+struct StatTime : Copy, Clone, Eq, Debug {
+    seconds: i64,
+    nanos: u32,
+}
+
+/// File metadata reported by STATX. Missing fields are None even if the
+/// kernel filled in an approximate value in its native compatibility data.
+///
+/// ```
+/// # use iouring
+/// fn size(done: &iouring.Completion): Option<u64> {
+///     if let Option.Some(stat) = done.stat { stat.size } else { Option.None }
+/// }
+/// ```
+struct FileStat : Copy, Clone, Eq, Debug {
+    /// Linux S_IFMT type bits (not permissions).
+    kind_bits: Option<u16>,
+    /// Permissions and special mode bits, excluding the file type.
+    mode_bits: Option<u16>,
+    links: Option<u32>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    inode: Option<u64>,
+    size: Option<u64>,
+    blocks: Option<u64>,
+    access: Option<StatTime>,
+    birth: Option<StatTime>,
+    status: Option<StatTime>,
+    modified: Option<StatTime>,
+}
+
+priv struct StatRequest {
+    path: PathRequest,
+    output: Heap<LinuxStatx>,
 }
 
 priv struct PathRequest {
@@ -381,6 +458,7 @@ struct Ring {
     priv streams: Map<u64, TcpStream>,
     priv accepting: Map<u64, TcpListener>,
     priv opening: Map<u64, PathRequest>,
+    priv stating: Map<u64, StatRequest>,
     priv connecting: Map<u64, ConnectRequest>,
     priv timers: Map<u64, Heap<KernelTimespec>>,
     priv payloads: Map<u64, Payload>,
@@ -521,6 +599,7 @@ Ring {
             streams: Map.new(),
             accepting: Map.new(),
             opening: Map.new(),
+            stating: Map.new(),
             connecting: Map.new(),
             timers: Map.new(),
             payloads: Map.new(),
@@ -789,6 +868,54 @@ Ring {
         self.payload_bytes += request.retained
         let _ = self.opening.insert(key, request)
         Result.Ok(())
+    }
+
+    /// Queue STATX for an absolute or process-relative path. If
+    /// follow_symlinks is false, report the final link itself.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn stat(ring: &mut iouring.Ring): Result<(), iouring.RingError> {
+    ///     ring.stat_path(422, "notes.txt", true)
+    /// }
+    /// ```
+    fn stat_path(&mut self, key: u64, path: str, follow_symlinks: bool): Result<(), RingError> {
+        self.queue_stat(key, path, follow_symlinks, Option.None)
+    }
+
+    /// Queue STATX relative to a duplicated directory descriptor.
+    /// The completion owns its metadata; no borrowed kernel buffer escapes.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn stat(ring: &mut iouring.Ring, directory: &File): Result<(), iouring.RingError> {
+    ///     ring.stat_at(423, &*directory, "notes.txt", false)
+    /// }
+    /// ```
+    fn stat_at(&mut self, key: u64, directory: &File, relative: str, follow_symlinks: bool): Result<(), RingError> {
+        self.queue_stat(key, relative, follow_symlinks, Option.Some(directory.as_raw_fd() as i32))
+    }
+
+    priv fn queue_stat(&mut self, key: u64, path: str, follow: bool, directory: Option<i32>): Result<(), RingError> {
+        let request = self.make_path(path, directory, LinuxStatx.size())?
+        let mut output = Heap.new(empty_statx())
+        let flags: u32 = if follow { 0 } else { 0x100 } // AT_SYMLINK_NOFOLLOW
+        let address = unsafe { request.path.as_ptr() as usize as u64 }
+        let mut sqe = submission(key, 21, path_directory(&request), 0, address, flags)
+        sqe.offset = unsafe { (&mut *output) as CPtr<LinuxStatx> as usize as u64 }
+        sqe.length = 0xfff // STATX_BASIC_STATS | STATX_BTIME
+        self.queue_sqe(sqe)?
+        self.payload_bytes += request.retained
+        let _ = self.stating.insert(key, StatRequest { path: request, output })
+        Result.Ok(())
+    }
+
+    priv fn take_stat(&mut self, key: u64): Option<StatRequest> {
+        if let Option.Some(request) = self.stating.remove(&key) {
+            self.payload_bytes -= request.path.retained
+            return Option.Some(request)
+        }
+        Option.None
     }
 
     priv fn make_path(&self, path: str, directory: Option<i32>, extra: usize): Result<PathRequest, RingError> {
@@ -1364,6 +1491,17 @@ Ring {
         } else {
             self.files.remove(&value.data)
         }
+        let stat = if let Option.Some(request) = self.take_stat(value.data) {
+            if value.result == 0 {
+                Option.Some(read_statx(&*request.output)?)
+            } else if value.result < 0 {
+                Option.None
+            } else {
+                return Result.Err(RingError.BadLayout)
+            }
+        } else {
+            Option.None
+        }
         Result.Ok(Option.Some(Completion {
                 user_data: value.data,
                 result: value.result,
@@ -1373,6 +1511,7 @@ Ring {
                 listener,
                 buffer,
                 buffers,
+                stat,
                 fixed_slot,
             }))
     }
@@ -1832,6 +1971,65 @@ priv fn descriptors(files: [File]): List<i32> {
     result
 }
 
+priv fn empty_statx(): LinuxStatx {
+    let time = LinuxStatxTime { seconds: 0, nanos: 0, reserved: 0 }
+    LinuxStatx {
+        mask: 0,
+        block_size: 0,
+        attributes: 0,
+        links: 0,
+        uid: 0,
+        gid: 0,
+        mode: 0,
+        reserved: 0,
+        inode: 0,
+        size: 0,
+        blocks: 0,
+        attributes_mask: 0,
+        access: time,
+        birth: time,
+        status: time,
+        modified: time,
+        tail: [0; 16],
+    }
+}
+
+priv fn stat_value<T>(mask: u32, bit: u32, value: T): Option<T> {
+    if mask & bit != 0 {
+        Option.Some(value)
+    } else {
+        Option.None
+    }
+}
+
+priv fn stat_time(mask: u32, bit: u32, value: LinuxStatxTime): Result<Option<StatTime>, RingError> {
+    if mask & bit == 0 {
+        return Result.Ok(Option.None)
+    }
+    if value.nanos >= 1000000000 {
+        return Result.Err(RingError.BadLayout)
+    }
+    Result.Ok(Option.Some(StatTime { seconds: value.seconds, nanos: value.nanos }))
+}
+
+priv fn read_statx(raw: &LinuxStatx): Result<FileStat, RingError> {
+    let mask = raw.mask
+    Result.Ok(FileStat {
+        kind_bits: stat_value(mask, 1, raw.mode & 0xf000),
+        mode_bits: stat_value(mask, 2, raw.mode & 0x0fff),
+        links: stat_value(mask, 4, raw.links),
+        uid: stat_value(mask, 8, raw.uid),
+        gid: stat_value(mask, 0x10, raw.gid),
+        inode: stat_value(mask, 0x100, raw.inode),
+        size: stat_value(mask, 0x200, raw.size),
+        blocks: stat_value(mask, 0x400, raw.blocks),
+        access: stat_time(mask, 0x20, raw.access)?,
+        modified: stat_time(mask, 0x40, raw.modified)?,
+        status: stat_time(mask, 0x80, raw.status)?,
+        birth: stat_time(mask, 0x800, raw.birth)?,
+    })
+}
+
 priv fn path_directory(request: &PathRequest): i32 {
     if let Option.Some(fd) = request.directory {
         fd.value
@@ -1892,6 +2090,7 @@ Ring {
             || !self.timers.is_empty()
             || !self.accepting.is_empty()
             || !self.opening.is_empty()
+            || !self.stating.is_empty()
             || !self.connecting.is_empty()
     }
 
@@ -1907,6 +2106,7 @@ Ring {
             self.keys.remove(&key)
             let _ = self.take_payload(key)
             let _ = self.take_open(key)
+            let _ = self.take_stat(key)
             let _ = self.take_vectored(key)
             let _ = self.take_fixed(key)
             let _ = self.files.remove(&key)
@@ -1948,6 +2148,11 @@ Ring {
             }
         }
         for (key, _) in self.opening.iter() {
+            if !requested.contains(key) && !self.cancelling.contains(key) {
+                return Option.Some(*key)
+            }
+        }
+        for (key, _) in self.stating.iter() {
             if !requested.contains(key) && !self.cancelling.contains(key) {
                 return Option.Some(*key)
             }
@@ -2157,6 +2362,7 @@ priv fn test_ring(): Ring {
         streams: Map.new(),
         accepting: Map.new(),
         opening: Map.new(),
+        stating: Map.new(),
         connecting: Map.new(),
         timers: Map.new(),
         payloads: Map.new(),
@@ -3063,5 +3269,108 @@ test "live Linux io_uring OPENAT returns a new file without overwriting existing
         assert_eq(existing.result, -17)?
         let path = dir.join("turnip.txt")
         assert_eq(read_to_string(path.as_str())?.as_str(), "turnip")?
+    }
+}
+
+c {
+    priv fn statx(directory: i32, path: CStr, flags: i32, mask: u32, output: CPtr<LinuxStatx>): i32
+    priv fn symlink(target_path: CStr, link_path: CStr): i32
+}
+
+test "io_uring STATX layout and link flags work with real Linux directory-relative metadata" {
+    if os == Os.Linux {
+        let dir = tempfile.TempDir.new()?
+        let regular = dir.join("full")
+        let symlink_path = dir.join("link")
+        write_file(regular.as_str(), "carrot")?
+        let target_path = CString.from("full")
+        let link_path = CString.from(symlink_path.as_str())
+        assert_eq(unsafe { symlink(target_path.as_ptr(), link_path.as_ptr()) }, 0)?
+        let directory = File.open(dir.path())?
+        let mut ring = test_ring()
+        ring.stat_at(224, &directory, "link", false)?
+        ring.stat_at(225, &directory, "link", true)?
+        drop(directory)
+        let (first, second) = unsafe {
+            let entries = ring.entries.pointer as CPtr<Sqe>
+            (*entries, *(entries + 1))
+        }
+        assert_eq((first.opcode, first.op_flags, first.length), (21, 0x100, 0xfff))?
+        assert_eq((second.opcode, second.op_flags, second.length), (21, 0, 0xfff))?
+        for entry in [first, second] {
+            let result = unsafe {
+                statx(
+                    entry.fd,
+                    entry.address as usize as CStr,
+                    entry.op_flags as i32,
+                    entry.length,
+                    entry.offset as usize as CPtr<LinuxStatx>,
+                )
+            }
+            assert_eq(result, 0)?
+        }
+        complete_mock(&ring, 0, 224, 0)
+        complete_mock(&ring, 1, 225, 0)
+        let link = ring.pop()?.unwrap().stat.unwrap()
+        let file = ring.pop()?.unwrap().stat.unwrap()
+        assert_eq(link.kind_bits, Option.Some(0xa000))?
+        assert_eq(link.size, Option.Some(4))?
+        assert_eq(file.kind_bits, Option.Some(0x8000))?
+        assert_eq(file.size, Option.Some(6))?
+        assert(file.modified.is_some())?
+        assert_eq(ring.payload_bytes, 0)?
+    }
+}
+
+test "io_uring STATX only exposes reported fields and validates present nanoseconds" {
+    if os == Os.Linux {
+        let mut native = empty_statx()
+        native.size = 850
+        native.modified = LinuxStatxTime { seconds: -5, nanos: 1000000000, reserved: 0 }
+        let missing = read_statx(&native)?
+        assert(missing.size.is_none())?
+        assert(missing.modified.is_none())?
+        native.mask = 0x240
+        assert(read_statx(&native).err() == Option.Some(RingError.BadLayout))?
+        native.modified.nanos = 998
+        let actual = read_statx(&native)?
+        assert_eq(actual.size, Option.Some(850))?
+        assert_eq(actual.modified, Option.Some(StatTime { seconds: -5, nanos: 998 }))?
+        let mut ring = test_ring()
+        ring.stat_path(226, "not-present", false)?
+        complete_mock(&ring, 0, 226, -2)
+        assert(ring.pop()?.unwrap().stat.is_none())?
+        assert_eq(ring.payload_bytes, 0)?
+    }
+}
+
+test "live Linux io_uring STATX returns file size and reports missing paths" {
+    if os == Os.Linux {
+        let mut ring = match Ring.new(8) {
+            Result.Ok(open) => open,
+            Result.Err(RingError.Blocked | RingError.Unsupported) => {
+                println("SKIP live io_uring STATX: kernel or sandbox policy")
+                return Result.Ok(())
+            }
+            Result.Err(reason) => panic(format("{reason}").as_str()),
+        }
+        let supported = ring.probe()?
+        if !supported.contains(&(21 as u8)) {
+            println("SKIP live io_uring STATX: kernel opcode missing")
+            return Result.Ok(())
+        }
+        let dir = tempfile.TempDir.new()?
+        let file = dir.join("stats.txt")
+        write_file(file.as_str(), "abcd")?
+        let directory = File.open(dir.path())?
+        let deadline = Option.Some(Duration.from_secs(1))
+        ring.stat_path(227, file.as_str(), true)?
+        let output = ring.wait_timeout(deadline)?
+        assert_eq(output.io_result()?, 0)?
+        assert_eq(output.stat.unwrap().size, Option.Some(4))?
+        ring.stat_at(228, &directory, "missing.txt", false)?
+        let absent = ring.wait_timeout(deadline)?
+        assert_eq(absent.result, -2)?
+        assert(absent.stat.is_none())?
     }
 }
