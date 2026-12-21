@@ -1,0 +1,113 @@
+//! Compare equal matrices using both the checked GEMM and portable math APIs.
+use std.time.Instant
+
+use blas.{Blas, Layout, Matrix, Transpose, from_math}
+use math.DynMatrix
+
+priv fn input(n: usize, first: bool): DynMatrix {
+    let count = n * n
+    let mut values = List<f64>.with_capacity(count)
+    for i in 0..count {
+        let v = if first { ((i * 43 + 7) % 97) as f64 / 97.0 } else { ((i * 29 + 13) % 89) as f64 / 89.0 }
+        values.push(v - 0.5)
+    }
+    DynMatrix.from_list(n, n, values)
+}
+
+priv fn time_math(a: &DynMatrix, b: &DynMatrix, repeats: usize): u64 {
+    let start = Instant.now()
+    for _ in 0..repeats {
+        black_box(a.times(b))
+    }
+    start.elapsed().as_nanos()
+}
+
+priv fn time_fresh(blas: &Blas, a: &Matrix<f64>, b: &Matrix<f64>, repeats: usize): Result<u64> {
+    let layout = a.layout()
+    let start = Instant.now()
+    for _ in 0..repeats {
+        let mut out = Matrix.filled(layout, 0.0)?
+        blas.gemm(1.0, a, Transpose.No, b, Transpose.No, 0.0, &mut out)?
+        black_box(out)
+    }
+    Result.Ok(start.elapsed().as_nanos())
+}
+
+priv fn time_reuse(blas: &Blas, a: &Matrix<f64>, b: &Matrix<f64>, out: &mut Matrix<f64>, repeats: usize): Result<u64> {
+    let start = Instant.now()
+    for i in 0..repeats {
+        blas.gemm(1.0, a, Transpose.No, b, Transpose.No, 0.0, out)?
+        black_box(out.get(0, i % a.layout().cols()).unwrap())
+    }
+    Result.Ok(start.elapsed().as_nanos())
+}
+
+priv fn median_us(samples: &mut List<u64>, repeats: usize): f64 {
+    samples.sort()
+    samples[samples.len() / 2] as f64 / repeats as f64 / 1000.0
+}
+
+priv fn compare(blas: &Blas, n: usize, repeats: usize): Result<()> {
+    let a_math = input(n, true)
+    let b_math = input(n, false)
+    let a = from_math(&a_math)?
+    let b = from_math(&b_math)?
+    let mut out = Matrix.filled(Layout.compact(n, n)?, 0.0)?
+    let expected = a_math.times(&b_math)
+    blas.gemm(1.0, &a, Transpose.No, &b, Transpose.No, 0.0, &mut out)?
+    let mut worst: f64 = 0.0
+    for i in 0..expected.data.len() {
+        let v = expected.data[i]
+        let relative = (out.storage()[i] - v).abs() / v.abs().max(1.0)
+        assert(relative <= 1e-10)
+        worst = worst.max(relative)
+    }
+
+    // Warm up each path outside the samples. Setup, validation, and printing are not timed.
+    black_box(time_math(&a_math, &b_math, 1))
+    black_box(time_fresh(blas, &a, &b, 1)?)
+    black_box(time_reuse(blas, &a, &b, &mut out, 1)?)
+
+    let mut portable = List<u64>.new()
+    let mut fresh = List<u64>.new()
+    let mut reuse = List<u64>.new()
+    // Rotate the order so none of the paths always runs first or last.
+    for sample in 0..9 {
+        match sample % 3 {
+            0 => {
+                portable.push(time_math(&a_math, &b_math, repeats))
+                fresh.push(time_fresh(blas, &a, &b, repeats)?)
+                reuse.push(time_reuse(blas, &a, &b, &mut out, repeats)?)
+            }
+            1 => {
+                fresh.push(time_fresh(blas, &a, &b, repeats)?)
+                reuse.push(time_reuse(blas, &a, &b, &mut out, repeats)?)
+                portable.push(time_math(&a_math, &b_math, repeats))
+            }
+            _ => {
+                reuse.push(time_reuse(blas, &a, &b, &mut out, repeats)?)
+                portable.push(time_math(&a_math, &b_math, repeats))
+                fresh.push(time_fresh(blas, &a, &b, repeats)?)
+            }
+        }
+    }
+    let math_us = median_us(&mut portable, repeats)
+    let fresh_us = median_us(&mut fresh, repeats)
+    let reuse_us = median_us(&mut reuse, repeats)
+    println("{n},{repeats},{math_us},{fresh_us},{reuse_us},{worst}")
+    Result.Ok(())
+}
+
+fn main(): Result<()> {
+    let blas = if let Option.Some(path) = env.get("CARROT_BLAS_GEMM_LIBRARY") {
+        // This explicitly supplied path must be a trusted LP64 vendor library.
+        unsafe { Blas.open_path(path.as_str()) }?
+    } else {
+        Blas.open()?
+    }
+    println("matrix_n,operations_per_sample,math_fresh_us,blas_fresh_us,blas_reused_us,max_scaled_error")
+    compare(&blas, 32, 200)?
+    compare(&blas, 128, 16)?
+    compare(&blas, 384, 3)?
+    Result.Ok(())
+}

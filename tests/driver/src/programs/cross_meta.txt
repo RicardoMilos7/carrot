@@ -1,13 +1,24 @@
+use std.env
 use std.fs
 
 fn main(): Result<()> {
     fs.create_dir("settings")?
     let mut file = fs.File.create("settings/first")?
+    file.write_all("abcdef".as_bytes())?
     file.sync_all()?
     file.close()?
     fs.rename("settings/first", "settings/second")?
     let result = fs.metadata("settings/second")
     println(result.is_ok().to_string())
+    // A runtime flag keeps the fast-path choice live in unoptimized IR.
+    let mut source = fs.File.open("settings/second")?
+    let mut destination = fs.File.create("settings/range")?
+    let kernel = env.args().len() > 1
+    let (bytes, native) = source.copy_range_to(1, &mut destination, 2, 3, kernel: kernel)?
+    println("{bytes} {native}")
+    source.close()?
+    destination.close()?
+    fs.remove_file("settings/range")?
     fs.remove_file("settings/second")?
     fs.remove_dir("settings")?
     Result.Ok(())

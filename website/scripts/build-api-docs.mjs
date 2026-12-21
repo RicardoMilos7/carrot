@@ -7,14 +7,31 @@
 // Usage: node scripts/build-api-docs.mjs
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const packagesDir = resolve(root, '..', 'packages');
 const out = join(root, 'public', 'api');
 const carrot = process.env.CARROT || 'carrot';
+
+// The API overview renders the package README. Keep its relative links to
+// companion files usable on both the generated site and the source checkout.
+// Only publish these reviewed documentation assets, not entire package trees.
+const companionFiles = new Map([
+	['bluetooth', ['corebluetooth.md']],
+	['miniaudio', ['examples/stream_routed.ct']],
+	['usb', ['bindings/libusb10.h']],
+]);
+
+function publishCompanionFiles(name) {
+	for (const file of companionFiles.get(name) ?? []) {
+		const dest = join(out, name, file);
+		mkdirSync(dirname(dest), { recursive: true });
+		copyFileSync(join(packagesDir, name, file), dest);
+	}
+}
 
 // The output is regenerated from scratch, so a package that was removed leaves no pages behind.
 rmSync(out, { recursive: true, force: true });
@@ -85,6 +102,7 @@ for (const name of packages) {
 	if (result.status === 0) {
 		try {
 			if (name === 'radish') verifyRadishReference(join(out, name));
+			publishCompanionFiles(name);
 			console.log(`${name}: documented`);
 		} catch (error) {
 			failures += 1;

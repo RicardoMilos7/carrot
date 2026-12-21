@@ -1,0 +1,11 @@
+//@ compile-fail
+
+fn reject_float(x: u128): f64 {
+    f64.from(x) //~ E0003
+}
+
+fn reject_integer(x: u128): i128 {
+    i128.from(x) //~ E0003
+}
+
+fn main() {}

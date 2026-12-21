@@ -189,6 +189,18 @@ Use `#[values(...)]` on parameters for Cartesian matrices, `#[cases_from("cases.
   `should_be_some`, `Matcher<T>`, `eventually`, `continually`) and `Calls<Args>` / `Answers<Args, Ret>` for
   hand-written fakes.
 
+## Review snapshot changes
+
+A changed or missing snapshot fails `carrot test`. For file snapshots, the
+runner leaves the full replacement beside the original as `.snap.new`.
+Use `carrot test --review` to see each change and choose what to accept, or
+`carrot test --bless` to accept them all.
+
+The runner uses the official [`diff`](/api/diff/index.html) package for
+unified previews. A preview is omitted if the two texts total more than
+256 KiB or 2,048 lines. This doesn't affect the snapshot verdict or truncate
+the full pending file.
+
 ## Scheduling, skips, flaky tests, property tests, virtual time, and mutation testing
 
 - **Selection & scheduling:** `--tag`, `--exclude-tag`, `#[only]` (rejected under `--ci`), `#[resource("name")]`,
@@ -201,3 +213,34 @@ Use `#[values(...)]` on parameters for Cartesian matrices, `#[cases_from("cases.
   `#[deterministic]` + `--explore N`, `#[should_not_compile(code: "...")]`, `// Output:` / `// Unordered output:`
   in doc tests, and `carrot test --mutate` (with `#[no_mutate]` and `--mutate-baseline`).
 
+
+
+### Generate nested inputs
+
+Reflected structs can contain built-in arbitrary values such as `Option<String>`.
+`List<i32>` and `List<String>` generate and shrink automatically.
+For another element type, use `arbitrary_list` in your generator and
+`shrink_list` in your shrinker. List elements must implement `Clone` for
+shrinking so the candidates can preserve the unchanged entries.
+
+```carrot
+use std.testing.Arbitrary
+
+struct Labels : Arbitrary, Clone, Debug {
+    names: List<String>,
+    fallback: Option<String>,
+}
+
+#[property(cases: 32)]
+test "label inputs stay within the default generator bounds" (labels: Labels) {
+    assert(labels.names.len() <= 12)?
+    if let Option.Some(text) = labels.fallback {
+        assert(text.len() <= 16)?
+    }
+}
+```
+
+On failure, the runner tries shorter lists and simpler values. An option can
+shrink to `None`; a result keeps its `Ok` or `Err` branch. String prefixes end
+at a Unicode character boundary. Replay the printed seed with `--seed`, or
+keep a failing seed in the test's `regressions/` directory.

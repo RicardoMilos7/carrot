@@ -584,6 +584,34 @@ fn check_cross(_args: &List<String>): i32 {
             stat_words37(windows_ir.as_str()).as_str() == "7",
             format("windows: `struct _stat64` is {} words, not 7", stat_words37(windows_ir.as_str())).as_str(),
         )
+
+        // Non-Linux std objects must not contain a reference to the Linux libc
+        // symbol, even when the caller can request a kernel-assisted copy.
+        let arm_windows = declared37(
+            &mut checker,
+            carrot.as_str(),
+            work_path.as_str(),
+            "aarch64-pc-windows-msvc",
+            &base_envs,
+            &removals,
+        )
+        for (target, ir, linux) in [
+            ("x86-64 Linux", x86_linux.as_str(), true),
+            ("arm64 Linux", linux_ir.as_str(), true),
+            ("x86-64 macOS", intel_mac.as_str(), false),
+            ("arm64 macOS", arm_mac.as_str(), false),
+            ("x86-64 Windows", windows_ir.as_str(), false),
+            ("arm64 Windows", arm_windows.as_str(), false),
+        ] {
+            checker.check(
+                ir.contains("@carrot.std.fs.File.copy_range_to("),
+                format("{}: missing the range-copy fixture in the IR", target).as_str(),
+            )
+            checker.check(
+                ir.contains("call i64 @copy_file_range(") == linux,
+                format("{}: wrong target for a libc copy_file_range call", target).as_str(),
+            )
+        }
     }
 
     {

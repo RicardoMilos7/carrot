@@ -1,0 +1,78 @@
+//! Cached descriptors never open a device, send USB commands, or expose pointers.
+use std.dylib.Library
+
+use usb.{Context, Endpoint, UsbError}
+
+fn main() {
+    let args = env.args()
+    let path = args[1].as_str()
+    let library = Library.open(path).unwrap()
+    let behavior = unsafe { library.symbol("mock_config_behavior").unwrap() as c fn(i32) }
+    let gets = unsafe { library.symbol("mock_config_gets").unwrap() as c fn(): i32 }
+    let frees = unsafe { library.symbol("mock_config_frees").unwrap() as c fn(): i32 }
+    let opens = unsafe { library.symbol("mock_opens").unwrap() as c fn(): i32 }
+    let context = unsafe { Context.open_library(path) }.unwrap()
+    let device = context.devices().unwrap()[0]
+
+    if args.len() == 3 {
+        assert_eq(args[2].as_str(), "missing-free")
+        assert_eq(context.configuration_descriptor(device, 0).err().unwrap(), UsbError.Unsupported)
+        assert_eq(unsafe { gets() }, 0)
+        assert_eq(unsafe { frees() }, 0)
+        assert_eq(unsafe { opens() }, 0)
+        println("USB cached descriptors: missing free function refused before allocation")
+        return
+    }
+
+    let mut stale = device
+    stale.address = 99
+    assert_eq(context.configuration_descriptor(stale, 0).err().unwrap(), UsbError.NotFound)
+    assert_eq(context.configuration_descriptor(device, 1).err().unwrap(), UsbError.NotFound)
+    assert_eq(unsafe { gets() }, 0)
+    assert_eq(unsafe { frees() }, 0)
+
+    unsafe { behavior(1) }
+    assert_eq(context.configuration_descriptor(device, 0).err().unwrap(), UsbError.AccessDenied)
+    unsafe { behavior(2) }
+    assert_eq(context.configuration_descriptor(device, 0).err().unwrap(), UsbError.BadDescriptor)
+    assert_eq(unsafe { gets() }, 2)
+    assert_eq(unsafe { frees() }, 0)
+
+    for mode in 3..14 {
+        unsafe { behavior(mode) }
+        assert_eq(context.configuration_descriptor(device, 0).err().unwrap(), UsbError.BadDescriptor)
+        assert_eq(unsafe { frees() }, mode - 2)
+    }
+
+    unsafe { behavior(0) }
+    let snapshot = context.configuration_descriptor(device, 0).unwrap()
+    assert_eq(unsafe { gets() }, 14)
+    assert_eq(unsafe { frees() }, 12)
+    drop(context)
+    assert_eq(unsafe { opens() }, 0)
+
+    // Read every field after the native tree and context have both gone.
+    assert_eq(snapshot.value, 7)
+    assert_eq(snapshot.attributes, 0xa0)
+    assert_eq(snapshot.maximum_power, 75)
+    assert_eq(snapshot.interfaces.len(), 3)
+    assert_eq(snapshot.interfaces[0].number, 3)
+    assert_eq(snapshot.interfaces[0].alternate, 0)
+    assert(snapshot.interfaces[0].endpoints.is_empty())
+    let second = &snapshot.interfaces[1]
+    assert_eq(second.number, 3)
+    assert_eq(second.alternate, 2)
+    assert_eq(second.class_code, 1)
+    assert_eq(second.subclass, 2)
+    assert_eq(second.protocol, 3)
+    assert_eq(second.endpoints.len(), 2)
+    assert_eq(second.endpoints[0], Endpoint { address: 0x85, attributes: 1, max_packet_size: 0x1234, interval: 4 })
+    assert_eq(second.endpoints[1], Endpoint { address: 0x05, attributes: 2, max_packet_size: 512, interval: 0 })
+    assert_eq(snapshot.interfaces[2].number, 8)
+    assert_eq(snapshot.interfaces[2].alternate, 0)
+    assert_eq(
+        snapshot.interfaces[2].endpoints[0],
+        Endpoint { address: 0x81, attributes: 3, max_packet_size: 64, interval: 10 },
+    )
+    println("USB cached descriptors: snapshot, bounds, no handle, exact release")
+}

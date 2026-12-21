@@ -26,6 +26,12 @@ The standard library already has the scalar float functions (`sqrt`, `powi`, `ln
   `mul_vector`, `scale`, `+`, `-`, `det`, `inverse`, `solve`, and `trace`.
 - **`DynMatrix`**: a heap-backed matrix whose shape is known only when the program runs, with the same operations.
 
+Pearson `correlation` scales each series independently, so a valid coefficient
+does not depend on either series having a representable unscaled variance.
+It returns `None` for empty or finite constant input; otherwise nonfinite
+observations give `Some(NaN)`. Quantiles interpolate safely between opposite
+finite extremes and sort NaNs of either sign after all numeric values.
+
 A slice is passed as a range of an array or a list, such as `values[0..values.len()]` or `list.as_slice()`. An array
 literal is not a slice, so bind it to a name first.
 
@@ -96,3 +102,41 @@ projection. `turn.times(&other)` checks and renormalizes the product,
 applying `other` first. `turn.inverse()` undoes the rotation. Quaternion
 interpolation, normal matrices, matrix inverse, and left-handed constructors
 are outside these helpers.
+
+## Streaming statistics and signals
+
+`CompensatedSum` uses Neumaier compensated summation and `OnlineMoments`
+uses Welford's centered updates for mean and population/sample variance.
+`histogram` includes the maximum endpoint in its last equal-width bin and
+reports underflow/overflow bins separately. `linear_fit` returns the slope,
+intercept and coefficient of determination. It scales each axis separately
+and uses compensated sums so intermediate squares do not overflow or
+underflow on very large or very small finite data. It rejects mismatched
+lengths, nonfinite inputs, a constant independent variable and
+coefficients that overflow binary64. An intercept evaluated far outside
+the sampled x range can still be sensitive to rounding.
+
+`fft` is an unscaled forward transform, with a 1/n-scaled inverse. It
+combines radix 2 with mixed radices 2/3/5/7 and Bluestein for the remaining
+factors. `real_fft` returns the floor(n/2)+1 nonredundant bins with real-only
+DC and (at even lengths) Nyquist. After inspecting or editing the bins,
+`inverse_real_fft(bins, n)` reconstructs n real samples. Use the original
+length n rather than deriving it from the bin count: a length-6 and
+length-7 signal both produce four bins. The inverse rejects nonfinite
+components and ignores the finite imaginary parts of real-only bins.
+`convolution` is linear (zero padded, no wrap), and `window` builds
+symmetric rectangular, Hann, Hamming and Blackman sample weights.
+
+All arithmetic uses binary64. Compensated summation reduces first-order
+roundoff to the scale of machine epsilon times the sum of input magnitudes
+under finite, non-overflowing arithmetic; relative error can still be large
+under cancellation. Centered moments avoid subtracting two large raw
+squares but cannot recover input precision already lost by rounding. FFT
+roundoff grows with the number of butterfly stages and signal scale; the
+fixed fixtures use absolute tolerances of 1e-10 for direct DFT comparison
+and 1e-12 for inverse/convolution checks. No global relative error guarantee
+is made near zero. Signal buffers and histogram bins are capped at 2^20.
+
+Verification: `carrot test packages/math` exercises both the previous
+descriptive suite and the embedded high-offset variance, regression,
+direct-DFT, inverse, convolution and window fixtures.

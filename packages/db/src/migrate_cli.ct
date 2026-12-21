@@ -4,6 +4,7 @@ use conn.{Connection}
 use dialect.{Dialect}
 use errors.{DbError}
 use migrate.{Migrator, create_migration_files, load_migrations}
+use schema.capture_schema
 
 /// A parsed migration CLI command.
 ///
@@ -11,6 +12,7 @@ use migrate.{Migrator, create_migration_files, load_migrations}
 /// # use db.{MigrateCommand, parse_migrate_args}
 /// let cmd = parse_migrate_args(["status".to_string(), "--dir".to_string(), "sql".to_string()].to_list().as_slice()).unwrap()
 /// assert_eq(cmd, MigrateCommand.Status { dir: "sql".to_string(), table: Option.None })
+/// assert_eq(parse_migrate_args(["schema".to_string()].to_list().as_slice()).unwrap(), MigrateCommand.Schema)
 /// ```
 enum MigrateCommand : Clone, Debug, Eq {
     Up { dir: String, target: Option<i64>, table: Option<String> },
@@ -19,6 +21,7 @@ enum MigrateCommand : Clone, Debug, Eq {
     Status { dir: String, table: Option<String> },
     Verify { dir: String, table: Option<String> },
     New { dir: String, name: String },
+    Schema,
     Help,
 }
 
@@ -28,9 +31,10 @@ enum MigrateCommand : Clone, Debug, Eq {
 /// # use db.{migrate_cli_help}
 /// assert(migrate_cli_help().contains("up"))
 /// assert(migrate_cli_help().contains("down"))
+/// assert(migrate_cli_help().contains("schema"))
 /// ```
 fn migrate_cli_help(): String {
-    "Usage: migrate <command> [options]\n\nCommands:\n  up [--dir <path>] [--to <version>] [--table <name>]       Apply pending migrations\n  down [--dir <path>] [--steps <n>] [--to <ver>] [--table <name>]\n                                                            Roll back migrations (default: 1 step)\n  reset [--dir <path>] [--table <name>]                     Roll back all applied migrations\n  status [--dir <path>] [--table <name>]                    Show applied/pending status\n  verify [--dir <path>] [--table <name>]                    Verify checksums of applied migrations\n  new <name> [--dir <path>]                                 Create next numbered up/down SQL files\n  help                                                      Show this help text".to_string()
+    "Usage: migrate <command> [options]\n\nCommands:\n  up [--dir <path>] [--to <version>] [--table <name>]       Apply pending migrations\n  down [--dir <path>] [--steps <n>] [--to <ver>] [--table <name>]\n                                                            Roll back migrations (default: 1 step)\n  reset [--dir <path>] [--table <name>]                     Roll back all applied migrations\n  status [--dir <path>] [--table <name>]                    Show applied/pending status\n  verify [--dir <path>] [--table <name>]                    Verify checksums of applied migrations\n  new <name> [--dir <path>]                                 Create next numbered up/down SQL files\n  schema                                                    Write a schema snapshot to stdout\n  help                                                      Show this help text".to_string()
 }
 
 priv fn take_value(args: [String], i: usize, flag: str): Result<String, DbError> {
@@ -54,6 +58,12 @@ fn parse_migrate_args(args: [String]): Result<MigrateCommand, DbError> {
     let verb = args[0].as_str()
     if verb == "help" || verb == "--help" || verb == "-h" {
         return Result.Ok(MigrateCommand.Help)
+    }
+    if verb == "schema" {
+        if args.len() != 1 {
+            return Result.Err(DbError.Param("migrate schema takes no arguments".to_string()))
+        }
+        return Result.Ok(MigrateCommand.Schema)
     }
     let mut dir = "migrations".to_string()
     let mut table: Option<String> = Option.None
@@ -131,6 +141,7 @@ priv fn make_migrator(dialect: Dialect, table: &Option<String>): Migrator {
 fn run_migrate_command<C: Connection>(cmd: &MigrateCommand, conn: &mut C, dialect: Dialect): Result<String, DbError> {
     match *cmd {
         MigrateCommand.Help => Result.Ok(migrate_cli_help()),
+        MigrateCommand.Schema => capture_schema(conn, dialect),
         MigrateCommand.New { dir, name } => {
             let (up_path, down_path) = create_migration_files(dir.as_str(), name.as_str())?
             Result.Ok(format("created:\n  {}\n  {}", up_path, down_path))

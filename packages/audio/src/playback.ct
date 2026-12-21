@@ -1,12 +1,12 @@
 // High-level playback controller: pause/resume/seek/loop/volume/finished/device-loss
 // on top of the zero-allocation OutputStream callback backend.
 
+use realtime.{BackendKind, CallbackContext, RtBuffer, StreamConfig, StreamState}
 use std.atomic.{AtomicBool, AtomicU32, AtomicU64, AtomicUsize}
 use std.sync.Shared
 
 use backends.OutputStream
 use errors.AudioError
-use realtime.{BackendKind, CallbackContext, RtBuffer, StreamConfig, StreamState}
 use types.{AudioBuffer, AudioSpec}
 
 priv const STATE_STOPPED: u32 = 0

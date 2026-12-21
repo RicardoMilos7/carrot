@@ -178,8 +178,9 @@ impl Sema<'_> {
             // The facts of the `target` and `build` modules are lowercase constants (`target.os`, `build.debug`;
             // issue #398), and `testing` holds test helpers (`testing.seed()`, `testing.caller()`). Copied
             // everywhere they could shadow user names, so their values are reached through their module (or a
-            // `use`) instead — while `testing`'s annotations are always exported into the prelude.
-            let qualified_only = matches!(self.globals.modules[src].path.as_slice(), [m] if m == "target" || m == "build" || m == "testing");
+            // `use`) instead — while `testing`'s annotations are always exported into the prelude. Keep explicit
+            // realtime verification separate from the prelude for the same reason.
+            let qualified_only = carrot_ctlib::Visibility::std_module(&self.globals.modules[src].path).values_qualified;
             let values = self.globals.modules[src]
                 .values
                 .keys()

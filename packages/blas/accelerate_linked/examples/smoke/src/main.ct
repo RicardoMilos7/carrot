@@ -1,0 +1,27 @@
+use blas.{LapackBackend, Layout, Matrix, Order}
+use blas_accelerate_linked
+
+fn main(): Result<()> {
+    // This example links against the system framework through the SDK bridge.
+    let backend = unsafe { blas_accelerate_linked.open()? }
+    assert(backend.is_linked())
+    assert_eq(backend.lapack_backend(), Option.Some(LapackBackend.Accelerate))
+    let vector = [3.0, -4.0, 4.0]
+    assert_eq(backend.dot(vector[0..3], vector[0..3])?, 41.0)
+    assert_eq(backend.iamax(vector[0..3])?, Option.Some(1))
+    let vector32: [f32; 3] = [3.0, -4.0, 4.0]
+    assert_eq(backend.dot_f32(vector32[0..3], vector32[0..3])?, 41.0)
+    assert_eq(backend.iamax_f32(vector32[0..3])?, Option.Some(1))
+
+    // Row-major padding is not an output location.
+    let padded = Layout.new(2, 2, 3, Order.RowMajor)?
+    let mut a = Matrix.from_list(padded, List.from([2.0, 1.0, -99.0, 1.0, 2.0]))?
+    let mut b = Matrix.from_list(Layout.compact(2, 1)?, List.from([4.0, 5.0]))?
+    backend.gesv(&mut a, &mut b)?
+    assert_eq(b.get(0, 0), Option.Some(1.0))
+    assert_eq(b.get(1, 0), Option.Some(2.0))
+    assert_eq(a.storage()[2], -99.0)
+    assert(backend.threads().is_err())
+    println("linked Accelerate: CBLAS and LAPACK")
+    Result.Ok(())
+}

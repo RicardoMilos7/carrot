@@ -256,7 +256,7 @@ impl FnCx<'_> {
                             let sig = builtin_sig(b, self.globals);
                             (sig.params, sig.ret, Callee::Builtin(b))
                         }
-                        Some(b @ (Builtin::ProcessPipe | Builtin::ProcessFork)) => {
+                        Some(b @ (Builtin::ProcessPipe | Builtin::ProcessFork | Builtin::Xgetbv)) => {
                             if self.unsafe_depth == 0 {
                                 self.diags.error(
                                     Code::UNSAFE_REQUIRED,

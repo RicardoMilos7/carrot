@@ -3,7 +3,7 @@
 /// Every way a WebSocket handshake, frame, or connection operation can fail.
 error enum WsError : Clone, Debug {
     InvalidUrl(String) "invalid WebSocket URL: {0}",
-    UnsupportedScheme(String) "unsupported WebSocket scheme '{0}': only ws is supported",
+    UnsupportedScheme(String) "unsupported WebSocket scheme '{0}': only ws and wss are supported",
     HandshakeFailed(String) "WebSocket handshake failed: {0}",
     InvalidFrame(String) "invalid WebSocket frame: {0}",
     Protocol(String) "WebSocket protocol error: {0}",

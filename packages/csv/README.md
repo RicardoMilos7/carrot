@@ -190,3 +190,15 @@ Measured with `carrot run --release` on 20,000 `Record` rows (`u64`, `String` na
 | --- | ---: | ---: | ---: | ---: |
 | Single-threaded (`to_string` / `from_str`) | 43.20 ms | 1.00x | 15.92 ms | 1.00x |
 | Multithreaded (`to_string_par` / `from_str_par`) | **6.27 ms** | **6.89x** | **5.11 ms** | **3.11x** |
+
+
+### Lossless one-column nulls
+
+The in-memory `Reader` and `Writer` default to skipping blank records,
+which makes a lone quoted empty field the spelling for a null. Call
+`use_blank_single_nulls()` on both when you control the CSV dialect and
+need to retain the distinction: a blank line then represents a null
+record and a quoted empty field represents an empty string. Headers and
+multi-column data keep their existing behavior. Other CSV tools may skip
+these blank records, so use a schema-aware format if the reader cannot
+opt in.

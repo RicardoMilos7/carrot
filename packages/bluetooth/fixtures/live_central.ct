@@ -1,0 +1,82 @@
+//! Explicit opt-in local radio test. Only the supplied peripheral is connected
+//! and only the standardized Battery Level characteristic is read, if present.
+use std.time.Duration
+
+use bluetooth.{BluetoothError, Bluez, Object, uuid16}
+
+fn find_device(central: &Bluez, target_address: str): Result<Object, BluetoothError> {
+    let adapters = central.adapters()?
+    for adapter in adapters.iter() {
+        if adapter.powered != Option.Some(true) {
+            continue
+        }
+        let adapter_path = adapter.path.as_str()
+        central.start_scan(adapter_path)?
+        let found = wait_for_device(central, target_address)
+        let stopped = central.stop_scan(adapter_path)
+        let device = found?
+        stopped?
+        if let Option.Some(device) = device {
+            return Result.Ok(device)
+        }
+    }
+    Result.Err(BluetoothError.System(110))
+}
+
+fn wait_for_device(central: &Bluez, address: str): Result<Option<Object>, BluetoothError> {
+    for _ in 0..30 {
+        for device in central.devices()?.into_iter() {
+            if let Option.Some(candidate) = device.address.clone() {
+                if address.eq_ignore_ascii_case(candidate.as_str()) {
+                    return Result.Ok(Option.Some(device))
+                }
+            }
+        }
+        time.sleep(Duration.from_millis(100))
+    }
+    Result.Ok(Option.None)
+}
+
+fn gatt_smoke(central: &Bluez, path: str): Result<(), BluetoothError> {
+    for _ in 0..30 {
+        let services = central.services(path)?
+        if !services.is_empty() {
+            for service in services.iter() {
+                for characteristic in central.characteristics(service.path.as_str())?.iter() {
+                    if characteristic.uuid == Option.Some(uuid16(0x2a19)) {
+                        let value = central.read_characteristic(characteristic.path.as_str())?
+                        assert_eq(value.len(), 1)
+                        assert(value[0] <= 100)
+                        println("BLE hardware: connected, discovered GATT and read the Battery Level characteristic")
+                        return Result.Ok(())
+                    }
+                }
+            }
+            println("BLE hardware: connected and discovered GATT; Battery Level was unavailable")
+            return Result.Ok(())
+        }
+        time.sleep(Duration.from_millis(100))
+    }
+    Result.Err(BluetoothError.System(110))
+}
+
+fn inspect(central: &Bluez, target_address: String): Result<(), BluetoothError> {
+    let device = find_device(central, target_address.as_str())?
+    let path = device.path.as_str()
+    let needs_connection = device.connected != Option.Some(true)
+    if needs_connection {
+        central.connect(path)?
+    }
+    let status = gatt_smoke(central, path)
+    let disconnected = if needs_connection { central.disconnect(path) } else { Result.Ok(()) }
+    status?
+    disconnected
+}
+
+fn main(): Result<()> {
+    let args = env.args()
+    assert_eq(args.len(), 2)
+    let address = args[1].clone()
+    Bluez.on_worker(5000, |central| inspect(central, address))?
+    Result.Ok(())
+}

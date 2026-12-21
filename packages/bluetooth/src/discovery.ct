@@ -1,0 +1,411 @@
+//! An OS-neutral view of the existing task-parking LE scan streams.
+priv use std.channel.TryRecv
+priv use std.target.{Os, os}
+priv use std.time.Duration
+
+priv use adapters.AdapterInfo
+priv use bluetooth.{Advertisement, ManufacturerData, ServiceData, Uuid}
+priv use bluez.{BluetoothError, Bluez, DeviceEvent, DeviceStream, ScanFilter}
+priv use corebluetooth.{CoreBluetooth, CoreBluetoothAdvertisement, CoreBluetoothScan}
+priv use winrt.{WinrtAddress, WinrtAdvertisement, WinrtScan}
+
+/// The exact native identifier required by the matching GATT provider. CoreBluetooth
+/// identifiers are not hardware addresses. Addresses can change between scans.
+///
+/// ```carrot
+/// use bluetooth.{PeripheralId, WinrtAddress, WinrtAddressType}
+/// let id = PeripheralId.Winrt(WinrtAddress { value: 1, kind: WinrtAddressType.Random })
+/// assert(id != PeripheralId.Bluez("/org/bluez/hci0/dev_00_00_00_00_00_01".to_string()))
+/// ```
+enum PeripheralId : Clone, Eq {
+    Bluez(String),
+    CoreBluetooth(Uuid),
+    Winrt(WinrtAddress),
+}
+
+/// An owned advertising observation. Missing OS properties are not invented,
+/// and reports may be coalesced by the native provider.
+///
+/// ```carrot
+/// use bluetooth.ScanReport
+/// fn signal(report: &ScanReport): Option<i16> {
+///     report.rssi
+/// }
+/// ```
+struct ScanReport : Clone {
+    id: PeripheralId,
+    name: Option<String>,
+    rssi: Option<i16>,
+    tx_power_dbm: Option<i16>,
+    connectable: Option<bool>,
+    service_uuids: List<Uuid>,
+    manufacturer_data: List<ManufacturerData>,
+    service_data: List<ServiceData>,
+    priv bluez_address: Option<String>,
+}
+
+ScanReport {
+    /// A reported hardware address, if the platform exposes one. For WinRT,
+    /// format the native address only when the caller asks for it.
+    ///
+    /// ```carrot
+    /// use bluetooth.ScanReport
+    /// fn address(report: &ScanReport): Option<String> {
+    ///     report.address()
+    /// }
+    /// ```
+    fn address(&self): Option<String> {
+        if let PeripheralId.Winrt(address) = self.id {
+            return Option.Some(address.text())
+        }
+        self.bluez_address.clone()
+    }
+}
+
+/// Advertisement observations and, on Linux, adapter-local link transitions.
+/// Windows and macOS expose link transitions through their GATT sessions.
+///
+/// ```carrot
+/// use bluetooth.ScanEvent
+/// fn is_discovery(event: &ScanEvent): bool {
+///     if let ScanEvent.Advertisement(_) = *event {
+///         return true
+///     }
+///     false
+/// }
+/// ```
+enum ScanEvent {
+    Advertisement(ScanReport),
+    Connection { id: PeripheralId, connected: bool },
+}
+
+priv enum ScanProvider {
+    Bluez(DeviceStream),
+    CoreBluetooth(CoreBluetoothScan),
+    Winrt(WinrtScan),
+}
+
+/// A bounded, task-parking scan from a selected local adapter. Open a
+/// `GattConnection` or a provider-specific session using the report's `PeripheralId`.
+///
+/// ```carrot
+/// use bluetooth.{AdapterInfo, BluetoothError, Scan, ScanFilter}
+/// fn start(adapter: &AdapterInfo): Result<Scan, BluetoothError> {
+///     Scan.start(adapter, ScanFilter.new(), 2000, 64)
+/// }
+/// ```
+struct Scan {
+    priv provider: ScanProvider,
+}
+
+priv fn valid_request(adapter: &AdapterInfo, filter: &ScanFilter, timeout_ms: u32, capacity: usize): bool {
+    if !filter.valid() || timeout_ms == 0 || timeout_ms > 30000 || capacity == 0 || capacity > 256 {
+        return false
+    }
+    valid_adapter_id(os, adapter.id.as_str())
+}
+
+priv fn valid_adapter_id(host: Os, id: str): bool {
+    if host == Os.MacOs {
+        return id == "corebluetooth:central"
+    }
+    if host == Os.Windows {
+        if id == "winrt:default" {
+            return true
+        }
+        if id.len() != 23 || !id.starts_with("winrt:") {
+            return false
+        }
+        let bytes = id.as_bytes()
+        for i in 0..17 {
+            let byte = bytes[(i + 6) as usize]
+            if i % 3 == 2 {
+                if byte != 58 {
+                    return false
+                }
+            } else if !(byte >= 48 && byte <= 57 || byte >= 65 && byte <= 70) {
+                return false
+            }
+        }
+        return true
+    }
+    // BlueZ accepts canonical adapter paths from the kernel's HCI index.
+    let prefix = "/org/bluez/hci"
+    if host != Os.Linux || !id.starts_with(prefix) {
+        return false
+    }
+    let index = id[prefix.len()..id.len()]
+    !index.is_empty() && index.len() <= 10 && index.as_bytes().iter().all(|byte| byte >= 48 && byte <= 57)
+}
+
+Scan {
+    /// Start discovery using an adapter returned by `bluetooth.adapters`.
+    /// Capacity is 1–256 events; timeout is 1–30,000 milliseconds. The
+    /// timeout applies to startup calls, not the lifetime of the scan. On
+    /// Windows and macOS the native watcher uses the OS-managed adapter;
+    /// the provided adapter record does not pin physical hardware.
+    ///
+    /// ```carrot
+    /// use bluetooth.{AdapterInfo, BluetoothError, Scan, ScanFilter, uuid16}
+    /// fn batteries(adapter: &AdapterInfo): Result<Scan, BluetoothError> {
+    ///     let filter = ScanFilter { name_prefix: Option.None, services: List.from([uuid16(0x180f)]) }
+    ///     Scan.start(adapter, filter, 2000, 32)
+    /// }
+    /// ```
+    fn start(adapter: &AdapterInfo, filter: ScanFilter, timeout_ms: u32, capacity: usize): Result<
+        Scan,
+        BluetoothError,
+    > {
+        if os != Os.Linux && os != Os.MacOs && os != Os.Windows {
+            return Result.Err(BluetoothError.Unsupported)
+        }
+        if !valid_request(adapter, &filter, timeout_ms, capacity) {
+            return Result.Err(BluetoothError.InvalidInput)
+        }
+        if os == Os.MacOs {
+            return Result.Ok(
+                Scan { provider: ScanProvider.CoreBluetooth(CoreBluetooth.scan_events(filter, timeout_ms, capacity)?) },
+            )
+        }
+        if os == Os.Windows {
+            return Result.Ok(
+                Scan { provider: ScanProvider.Winrt(WinrtScan.start_with_timeout(filter, capacity, timeout_ms)?) },
+            )
+        }
+        Result.Ok(Scan.from_bluez(Bluez.scan_events(adapter.id.as_str(), filter, timeout_ms, capacity)?))
+    }
+
+    /// Adapt an already open BlueZ stream, for example one using an
+    /// explicitly selected native library. Does not start a second scan.
+    ///
+    /// ```carrot
+    /// use bluetooth.{DeviceStream, Scan}
+    /// fn adapt(stream: DeviceStream): Scan {
+    ///     Scan.from_bluez(stream)
+    /// }
+    /// ```
+    fn from_bluez(stream: DeviceStream): Scan {
+        Scan { provider: ScanProvider.Bluez(stream) }
+    }
+
+    /// Wait for one event. None means the stream is closed and drained.
+    ///
+    /// ```carrot
+    /// use bluetooth.{Scan, ScanEvent}
+    /// fn receive(scan: &Scan): Option<ScanEvent> {
+    ///     scan.recv()
+    /// }
+    /// ```
+    fn recv(&self): Option<ScanEvent> {
+        match self.provider {
+            ScanProvider.Bluez(stream) => stream.recv().map(|value| bluez_event(value)),
+            ScanProvider.CoreBluetooth(stream) => stream.recv().map(|value| core_event(value)),
+            ScanProvider.Winrt(stream) => stream.next().map(|value| winrt_event(value)),
+        }
+    }
+
+    /// Wait for a bounded interval. `Empty` means the interval elapsed;
+    /// `Closed` means the provider will not deliver any more events.
+    ///
+    /// ```carrot
+    /// use std.channel.TryRecv
+    ///
+    /// use bluetooth.{Scan, ScanEvent}
+    /// fn receive(scan: &Scan): TryRecv<ScanEvent> {
+    ///     scan.recv_timeout(time.Duration.from_millis(250))
+    /// }
+    /// ```
+    fn recv_timeout(&self, timeout: Duration): TryRecv<ScanEvent> {
+        match self.provider {
+            ScanProvider.Bluez(stream) => convert(stream.recv_timeout(timeout), |value| bluez_event(value)),
+            ScanProvider.CoreBluetooth(stream) => convert(stream.recv_timeout(timeout), |value| core_event(value)),
+            ScanProvider.Winrt(stream) => convert(stream.recv_timeout(timeout), |value| winrt_event(value)),
+        }
+    }
+
+    /// Stop discovery and preserve the provider's final error, including
+    /// overflow. Drop also requests that the provider stop, without waiting.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, Scan}
+    /// fn finish(scan: Scan): Result<(), BluetoothError> {
+    ///     scan.stop()
+    /// }
+    /// ```
+    fn stop(self): Result<(), BluetoothError> {
+        match self.provider {
+            ScanProvider.Bluez(stream) => stream.stop(),
+            ScanProvider.CoreBluetooth(stream) => stream.stop(),
+            ScanProvider.Winrt(stream) => stream.stop(),
+        }
+    }
+}
+
+priv fn convert<T, F: FnOnce(T): ScanEvent>(outcome: TryRecv<T>, lift: F): TryRecv<ScanEvent> {
+    match outcome {
+        TryRecv.Value(value) => TryRecv.Value(lift(value)),
+        TryRecv.Empty => TryRecv.Empty,
+        TryRecv.Closed => TryRecv.Closed,
+    }
+}
+
+priv fn bluez_event(event: DeviceEvent): ScanEvent {
+    match event {
+        DeviceEvent.Advertisement(item) => ScanEvent.Advertisement(ScanReport {
+            id: PeripheralId.Bluez(item.path),
+            name: item.name,
+            rssi: item.rssi,
+            tx_power_dbm: item.tx_power_dbm,
+            connectable: Option.None,
+            service_uuids: item.service_uuids,
+            manufacturer_data: item.manufacturer_data,
+            service_data: item.service_data,
+            bluez_address: item.address,
+        }),
+        DeviceEvent.Connection { path, connected } => ScanEvent.Connection { id: PeripheralId.Bluez(path), connected },
+    }
+}
+
+priv fn core_event(report: CoreBluetoothAdvertisement): ScanEvent {
+    native_event(PeripheralId.CoreBluetooth(report.id), report.rssi, Option.None, report.connectable, report.data)
+}
+
+priv fn winrt_event(report: WinrtAdvertisement): ScanEvent {
+    native_event(
+        PeripheralId.Winrt(report.address),
+        Option.Some(report.rssi),
+        report.tx_power_dbm,
+        Option.None,
+        report.advertising,
+    )
+}
+
+priv fn native_event(
+    id: PeripheralId,
+    rssi: Option<i16>,
+    tx: Option<i16>,
+    connectable: Option<bool>,
+    data: Advertisement,
+): ScanEvent {
+    let tx_power_dbm = if tx.is_some() { tx } else { data.tx_power_dbm.map(|value| value as i16) }
+    ScanEvent.Advertisement(ScanReport {
+        id,
+        rssi,
+        tx_power_dbm,
+        connectable,
+        name: data.name,
+        service_uuids: data.service_uuids,
+        manufacturer_data: data.manufacturer_data,
+        service_data: data.service_data,
+        bluez_address: Option.None,
+    })
+}
+
+test "portable scan validates canonical adapter and bounded startup before I/O" {
+    assert(valid_adapter_id(Os.Linux, "/org/bluez/hci0"))?
+    assert(valid_adapter_id(Os.Linux, "/org/bluez/hci12345"))?
+    assert(!valid_adapter_id(Os.Linux, "/org/bluez/hci0/dev_00_00_00_00_00_01"))?
+    assert(!valid_adapter_id(Os.Linux, "/org/bluez/hci"))?
+    assert(valid_adapter_id(Os.Windows, "winrt:default"))?
+    assert(valid_adapter_id(Os.Windows, "winrt:AA:BB:01:02:03:04"))?
+    assert(!valid_adapter_id(Os.Windows, "winrt:AA-BB:01:02:03:04"))?
+    assert(!valid_adapter_id(Os.Windows, "winrt:AA:BB:01:02:03:4☃"))?
+    assert(valid_adapter_id(Os.MacOs, "corebluetooth:central"))?
+    assert(!valid_adapter_id(Os.MacOs, "winrt:default"))?
+    let adapter = AdapterInfo { id: "invalid".to_string(), address: Option.None, state: adapters.AdapterState.Unknown }
+    let expected = if os == Os.Linux || os == Os.MacOs || os == Os.Windows {
+        BluetoothError.InvalidInput
+    } else {
+        BluetoothError.Unsupported
+    }
+    assert(Scan.start(&adapter, ScanFilter.new(), 2000, 64).err() == Option.Some(expected))?
+}
+
+priv fn test_advertising(): Advertisement {
+    let bytes: [u8; 12] = [3, 0x03, 0x0f, 0x18, 3, 0x09, 65, 66, 2, 0x0a, 0xf4, 0]
+    bluetooth.parse_advertisement(bytes[0..12]).unwrap()
+}
+
+test "portable scan retains native identity and reported advertisement properties" {
+    let path = "/org/bluez/hci0/dev_00_00_00_00_00_01"
+    let mut device = bluez.empty_object(path.to_string(), "org.bluez.Device1".to_string())
+    device.name = Option.Some("BlueZ fixture".to_string())
+    device.address = Option.Some("00:00:00:00:00:01".to_string())
+    device.rssi = Option.Some(-60)
+    device.service_data.push(ServiceData { uuid: bluetooth.uuid16(0x180f), payload: List.from([73 as u8]) })
+    device.manufacturer_data.push(ManufacturerData { company: 0x004c, payload: List.from([255 as u8]) })
+    device.flags.push("unprojected".to_string())
+    let ScanEvent.Advertisement(linux) = bluez_event(DeviceEvent.Advertisement(device)) else {
+        panic("no BlueZ report")
+    }
+    assert(linux.id == PeripheralId.Bluez(path.to_string()))?
+    assert_eq(linux.address(), Option.Some("00:00:00:00:00:01".to_string()))?
+    assert_eq(linux.rssi, Option.Some(-60))?
+    assert_eq(linux.connectable, Option.None)?
+    assert_eq(linux.tx_power_dbm, Option.None)?
+    assert_eq(linux.service_data[0].payload, List.from([73 as u8]))?
+    assert_eq(linux.manufacturer_data[0].payload, List.from([255 as u8]))?
+    let id = Uuid.from_u64_pair(1, 2)
+    let apple = CoreBluetoothAdvertisement {
+        id,
+        rssi: Option.None,
+        connectable: Option.Some(false),
+        data: test_advertising(),
+    }
+    let ScanEvent.Advertisement(apple) = core_event(apple) else {
+        panic("no Apple report")
+    }
+    assert(apple.id == PeripheralId.CoreBluetooth(id))?
+    assert_eq(apple.address(), Option.None)?
+    assert_eq(apple.rssi, Option.None)?
+    assert_eq(apple.connectable, Option.Some(false))?
+    assert_eq(apple.tx_power_dbm, Option.Some(-12))?
+    assert_eq(apple.name, Option.Some(String.from("AB")))?
+    assert(apple.service_uuids == List.from([bluetooth.uuid16(0x180f)]))?
+    let address = WinrtAddress { value: 0x123456789abc, kind: winrt.WinrtAddressType.Random }
+    let windows = WinrtAdvertisement {
+        address,
+        rssi: -30,
+        tx_power_dbm: Option.Some(-150),
+        advertising: test_advertising(),
+    }
+    let ScanEvent.Advertisement(windows) = winrt_event(windows) else {
+        panic("no Windows report")
+    }
+    assert(windows.id == PeripheralId.Winrt(address))?
+    assert_eq(windows.address(), Option.Some("12:34:56:78:9A:BC".to_string()))?
+    assert_eq(windows.rssi, Option.Some(-30))?
+    assert_eq(windows.tx_power_dbm, Option.Some(-150))?
+    assert_eq(windows.connectable, Option.None)?
+    assert_eq(windows.name, Option.Some(String.from("AB")))?
+}
+
+test "portable scan distinguishes timeouts and drained closure and preserves terminal error" {
+    let path = "/org/bluez/hci1/dev_00_00_00_00_00_01"
+    let events = Channel<DeviceEvent>.bounded(2)
+    let finished = Channel<Result<(), BluetoothError>>.bounded(1)
+    let scan = Scan.from_bluez(DeviceStream { events: events.clone(), finished: finished.clone(), native: Option.None })
+    assert(if let TryRecv.Empty = scan.recv_timeout(Duration.zero()) { true } else { false })?
+    assert(events.send(DeviceEvent.Connection { path: path.to_string(), connected: true }).is_ok())?
+    assert(events.send(DeviceEvent.Connection { path: path.to_string(), connected: false }).is_ok())?
+    events.close()
+    match scan.recv() {
+        Option.Some(ScanEvent.Connection { id, connected }) => {
+            assert(id == PeripheralId.Bluez(path.to_string()))?
+            assert(connected)?
+        }
+        _ => panic("lost queued link event"),
+    }
+    match scan.recv_timeout(Duration.zero()) {
+        TryRecv.Value(ScanEvent.Connection { id, connected }) => {
+            assert(id == PeripheralId.Bluez(path.to_string()))?
+            assert(!connected)?
+        }
+        _ => panic("lost queued unlink event"),
+    }
+    assert(if let TryRecv.Closed = scan.recv_timeout(Duration.zero()) { true } else { false })?
+    assert(scan.recv().is_none())?
+    assert(finished.send(Result.Err(BluetoothError.Limit)).is_ok())?
+    finished.close()
+    assert(scan.stop().err() == Option.Some(BluetoothError.Limit))?
+}

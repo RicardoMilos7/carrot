@@ -114,14 +114,28 @@ only block until the helper finished, while the round trip through the pool and 
 #1021). The borrows are checked the same way either way.
 A panic in a helper aborts the process, like a panic in a task (TK8).
 
+Packages can batch synchronous native operations with
+`std.reactor.run_blocking<T: Send, F: FnOnce(): T + Send>(job: F): T`.
+It moves the job into the bounded helper pool and waits for the result when
+called from a task; outside a task or on WebAssembly it runs inline.
+A job must not wait for other work queued to the same pool, including
+`blocking` extern thunks. Use ordinary native calls inside the job.
+`s2_io/unit/src/blocking_batch` checks native worker identity, owned result
+delivery, and inline nested calls; `s2_io/blocking_batch_non_send` rejects a
+non-`Send` capture.
+
 The wrapped operations are file and directory handling: `fs.read`, `fs.write`, `fs.append`, `File.open`, `File.read`,
 `File.write`, `File.seek`, `File.sync_all`, `File.set_len`, `read_dir`, `create_dir`, `remove_dir`, `remove_file`,
 `rename`, `metadata`, `canonicalize`, `read_dir_iter` and `read_dir_entries` (each one's open and each step), and the whole-file
-`__read_to_string`/`__write_file` primitives. Dropping a `File` closes it inline: closing a descriptor does not wait
+`__read_to_string`/`__write_file` primitives and `File.copy_range_to`. Dropping a `File` closes it inline: closing a descriptor does not wait
 for data. An operation that makes many system calls runs as one `offload` and calls the primitives directly on the
 helper, so it pays one round trip rather than one per call: `fs.read` (open, descriptor-based size hint, reads through EOF,
 and close), `walk` and `walk_glob` (every directory, and an
-entry's metadata when the listing did not report its kind), and `copy_file`'s read and write loop (issue #1021). Dropping a `ReadDir` closes the directory
+entry's metadata when the listing did not report its kind), and `copy_file`'s read and write loop (issue #1021).
+`File.copy_range_to` likewise offloads native copy attempts, buffered reads/writes, and cursor restoration together.
+Native file error slots are thread-local. Offloaded callers return the system error code in the helper result,
+before other operations can overwrite it; the parked task does not read its own worker's error slot.
+Dropping a `ReadDir` closes the directory
 inline too.
 
 Tests: `std/src/fs.ct` (`file in task` and `whole file read in task`: correctness), `s2_io/file_fifo_offload` (a blocking `open` on a FIFO parks the task while
@@ -261,7 +275,8 @@ Tests: `std/src/time.ct` (`sleep parks the task`, `sleep lasts at least the requ
   Packages reach the reactor only through the readiness wait of IO9.
 * **The file pool is FIFO and unbounded.** A job for every pending file operation, on the same few threads. A very
   large file is copied through the caller's buffer as the stages read it. Only `fs.copy_file` asks the system to copy
-  (`copy_file_range` on Linux, `fcopyfile` on macOS); other code has no `sendfile`-style zero copy.
+  (`copy_file_range` on Linux, `fcopyfile` on macOS) in the standard library.
+  The official [zerocopy package](zerocopy.md) provides explicit native file-to-socket transfers.
 * **Windows' readiness path is `WSAPoll`**, not overlapped completion per operation (IO2); the completion port is used
   for the helper calls and the wakeup.
 
@@ -297,6 +312,11 @@ The decisions:
 * **`RawFd` is an `i64` on every system.** It holds a Unix descriptor and a Windows `SOCKET` alike, which is what
   `std.net` already stores, so a socket's `as_raw_fd` is its own field. `File.as_raw_fd` is the C runtime's
   descriptor (on Windows a `_open` descriptor, not a `HANDLE`). The object that returned it still owns it.
+* **Linux TCP adoption is a separate, unsafe ownership transfer.** `TcpStream.adopt_linux_connected(fd)`
+  accepts a uniquely owned, live, connected TCP descriptor with nonblocking and close-on-exec already set.
+  On success the stream owns the descriptor; the caller must not close it or adopt it again. A checked failure
+  leaves ownership with the caller. This is for native adapters such as an `io_uring` accept completion, not a
+  way to adopt the borrowed number returned by `as_raw_fd`.
 * **The call is safe, with a documented rule.** The caller must not close a descriptor while a wait on it is pending.
   Breaking the rule cannot corrupt memory: the wait record lives on the waiting task's stack until the wait ends, and
   `std` never touches a descriptor after the wait returns. What breaks is the wait itself: closing a descriptor

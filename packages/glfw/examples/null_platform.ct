@@ -1,0 +1,74 @@
+use std.env.args
+
+use glfw.{ButtonState, ClientApi, GlContextConfig, GlProfile, GlfwError, Platform, Session}
+
+fn main(): Result<()> {
+    let argv = args()
+    let mut session = unsafe {
+        if argv.len() > 1 {
+            Session.open_path(argv[1].as_str(), Platform.Null)?
+        } else {
+            Session.open(Platform.Null)?
+        }
+    }
+    let second = unsafe {
+        if argv.len() > 1 {
+            Session.open_path(argv[1].as_str(), Platform.Null)
+        } else {
+            Session.open(Platform.Null)
+        }
+    }
+    assert(if let Result.Err(GlfwError.Active) = second { true } else { false })
+    let modes = session.monitor_modes()?
+    assert_eq(modes.len(), 1)
+    let primary = session.primary_monitor()?.expect("Null platform's virtual monitor")
+    let mode = modes[0]
+    assert_eq((mode.width, mode.height), (primary.width, primary.height))
+    let id = session.create_window(240, 160, "Null platform", ClientApi.None, false)?
+    assert_eq(session.size(id)?, (240, 160))
+    session.resize(id, 320, 200)?
+    session.poll()?
+    assert_eq(session.size(id)?, (320, 200))
+    assert_eq(session.framebuffer_size(id)?, (320, 200))
+    assert(if let Result.Err(GlfwError.OpenGlWindow) = session.gl_version(id) { true } else { false })
+    let malformed = session.create_gl_window(32, 32, "Invalid", GlContextConfig.new(3, 1, GlProfile.Core), false)
+    assert(if let Result.Err(GlfwError.InvalidArgument) = malformed { true } else { false })
+    let interval = session.swap_interval(1)
+    assert(if let Result.Err(GlfwError.Native(code, _)) = interval { code == 0x00010002 } else { false })
+    unsafe {
+        let missing = session.gl_proc_address("glClear")
+        assert(if let Result.Err(GlfwError.Native(code, _)) = missing { code == 0x00010002 } else { false })
+        let malformed = session.gl_proc_address("glé")
+        assert(if let Result.Err(GlfwError.InvalidArgument) = malformed { true } else { false })
+    }
+
+    assert_eq(session.key(id, 65)?, ButtonState.Released)
+    let invalid = session.key(id, 4096)
+    assert(
+        if let Result.Err(GlfwError.Native(code, text)) = invalid {
+            code == 0x00010003 && !text.is_empty()
+        } else {
+            false
+        },
+    )
+    assert(!session.should_close(id)?)
+    session.request_close(id)?
+    assert(session.should_close(id)?)
+    session.close_window(id)?
+    assert(session.size(id).is_err())
+    let _auto_closed = session.create_window(1, 1, "drop", ClientApi.None, false)?
+    std.mem.drop(session)
+    let mut again = unsafe {
+        if argv.len() > 1 {
+            Session.open_path(argv[1].as_str(), Platform.Null)?
+        } else {
+            Session.open(Platform.Null)?
+        }
+    }
+    let fresh = again.create_window(40, 30, "reopen", ClientApi.None, false)?
+    assert(again.size(id).is_err())
+    assert_eq(again.size(fresh)?, (40, 30))
+    println("GLFW null platform: 320 x 200")
+    println(format("Monitor: {mode.width} x {mode.height}, {mode.refreshRate} Hz"))
+    Result.Ok(())
+}

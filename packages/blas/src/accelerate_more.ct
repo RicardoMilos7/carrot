@@ -1,0 +1,363 @@
+//! Workspace-query Accelerate LAPACK routines over checked matrix windows.
+priv use accelerate.{accelerate_info, pack_columns, unpack_columns, workspace_length}
+priv use blas.{Blas, Triangle}
+priv use matrix.{BlasError, Matrix, Order, Transpose}
+priv use view.MatrixViewMut
+
+// LAPACK workspace queries read scalars and write one result, but do not
+// mutate the input windows. Allocate only after validating that result.
+priv unsafe fn run_workspace<T: Copy>(
+    minimum: i32,
+    zero: T,
+    real: Fn(T): f64,
+    run: Fn(CPtr<T>, CPtr<i32>, CPtr<i32>),
+): Result<i32, BlasError> {
+    let request: i32 = -1
+    let mut query = zero
+    let mut info: i32 = 0
+    run((&mut query) as CPtr<T>, (&request) as CPtr<i32>, (&mut info) as CPtr<i32>)
+    if info != 0 {
+        return Result.Ok(info)
+    }
+    let count = workspace_length(real(query), minimum, T.size())?
+    let mut work = List<T>.new()
+    work.resize(count as usize, zero)
+    run((&mut work[0]) as CPtr<T>, (&count) as CPtr<i32>, (&mut info) as CPtr<i32>)
+    Result.Ok(info)
+}
+
+priv unsafe fn column_matrix<T: Copy>(
+    a: &mut MatrixViewMut<T>,
+    run: FnOnce(CPtr<T>, i32): Result<i32, BlasError>,
+): Result<i32, BlasError> {
+    let layout = a.layout()
+    if layout.order() == Order.ColumnMajor {
+        run(a.pointer_mut(), layout.leading_dimension() as i32)
+    } else {
+        let mut packed = pack_columns(&*a)?
+        let info = run(packed.pointer_mut(), layout.rows() as i32)?
+        if info >= 0 {
+            unpack_columns(&packed, a)
+        }
+        Result.Ok(info)
+    }
+}
+
+priv unsafe fn column_pair<T: Copy>(
+    a: &mut MatrixViewMut<T>,
+    b: &mut MatrixViewMut<T>,
+    run: FnOnce(CPtr<T>, i32, CPtr<T>, i32): Result<i32, BlasError>,
+): Result<i32, BlasError> {
+    let la = a.layout()
+    let lb = b.layout()
+    if la.order() == Order.ColumnMajor {
+        run(a.pointer_mut(), la.leading_dimension() as i32, b.pointer_mut(), lb.leading_dimension() as i32)
+    } else {
+        let mut packed_a = pack_columns(&*a)?
+        let mut packed_b = pack_columns(&*b)?
+        let info = run(packed_a.pointer_mut(), la.rows() as i32, packed_b.pointer_mut(), lb.rows() as i32)?
+        if info >= 0 {
+            unpack_columns(&packed_a, a)
+            unpack_columns(&packed_b, b)
+        }
+        Result.Ok(info)
+    }
+}
+
+// Thin GESDD documents 4*k*k + 7*k real elements as sufficient and
+// requires exactly 8*k integer elements. Test the linear bound before the
+// quadratic expression, keeping both calculations within signed LP64 ranges.
+priv fn accelerate_svd_iwork(k: usize): Result<usize, BlasError> {
+    if k > i32.MAX as usize / 8 {
+        return Result.Err(BlasError.Workspace)
+    }
+    let factor = k as i64
+    if 4 * factor * factor + 7 * factor > i32.MAX as i64 {
+        return Result.Err(BlasError.Workspace)
+    }
+    Result.Ok(8 * k)
+}
+
+test "Accelerate thin SVD rejects workspace dimension overflow before allocation" {
+    assert_eq(accelerate_svd_iwork(0)?, 0)?
+    assert_eq(accelerate_svd_iwork(3)?, 24)?
+    assert_eq(accelerate_svd_iwork(23169)?, 185352)?
+    assert(accelerate_svd_iwork(23170).is_err())?
+    assert(accelerate_svd_iwork(usize.MAX).is_err())?
+}
+
+Blas {
+    priv fn accelerate_geqrf<T: Copy>(
+        &self,
+        name: str,
+        a: &mut MatrixViewMut<T>,
+        tau: &mut List<T>,
+        zero: T,
+        real: Fn(T): f64,
+    ): Result<i32, BlasError> {
+        let shape = a.layout()
+        let m = shape.rows() as i32
+        let n = shape.cols() as i32
+        unsafe {
+            let native = self.lapack_symbol(name)? as c fn(
+                CPtr<i32>,
+                CPtr<i32>,
+                CPtr<T>,
+                CPtr<i32>,
+                CPtr<T>,
+                CPtr<T>,
+                CPtr<i32>,
+                CPtr<i32>,
+            )
+            let tau_ptr = (&mut tau[0]) as CPtr<T>
+            let info = column_matrix(a, |data: CPtr<T>, lda: i32|: Result<i32, BlasError> {
+                run_workspace(n, zero, real, |work: CPtr<T>, len: CPtr<i32>, status: CPtr<i32>| {
+                    native((&m) as CPtr<i32>, (&n) as CPtr<i32>, data, (&lda) as CPtr<i32>, tau_ptr, work, len, status)
+                })
+            })?
+            Result.Ok(accelerate_info(info))
+        }
+    }
+
+    priv fn accelerate_gels<T: Copy>(
+        &self,
+        name: str,
+        op: Transpose,
+        a: &mut MatrixViewMut<T>,
+        b: &mut MatrixViewMut<T>,
+        zero: T,
+        real: Fn(T): f64,
+    ): Result<i32, BlasError> {
+        let m = a.layout().rows() as i32
+        let n = a.layout().cols() as i32
+        let nrhs = b.layout().cols() as i32
+        let k = m.min(n)
+        let minimum = k as i64 + k.max(nrhs) as i64
+        if minimum > i32.MAX as i64 {
+            return Result.Err(BlasError.Workspace)
+        }
+        let trans = if op == Transpose.No { 78 as CChar } else { 84 as CChar } // N or T
+        unsafe {
+            let native = self.lapack_symbol(name)? as c fn(
+                CPtr<CChar>,
+                CPtr<i32>,
+                CPtr<i32>,
+                CPtr<i32>,
+                CPtr<T>,
+                CPtr<i32>,
+                CPtr<T>,
+                CPtr<i32>,
+                CPtr<T>,
+                CPtr<i32>,
+                CPtr<i32>,
+            )
+            let info = column_pair(a, b, |left: CPtr<T>, lda: i32, right: CPtr<T>, ldb: i32|: Result<i32, BlasError> {
+                run_workspace(minimum as i32, zero, real, |work: CPtr<T>, len: CPtr<i32>, status: CPtr<i32>| {
+                    native(
+                        (&trans) as CPtr<CChar>,
+                        (&m) as CPtr<i32>,
+                        (&n) as CPtr<i32>,
+                        (&nrhs) as CPtr<i32>,
+                        left,
+                        (&lda) as CPtr<i32>,
+                        right,
+                        (&ldb) as CPtr<i32>,
+                        work,
+                        len,
+                        status,
+                    )
+                })
+            })?
+            Result.Ok(accelerate_info(info))
+        }
+    }
+    priv fn accelerate_syev<T: Copy>(
+        &self,
+        name: str,
+        triangle: Triangle,
+        vectors: bool,
+        a: &mut MatrixViewMut<T>,
+        values: &mut List<T>,
+        zero: T,
+        real: Fn(T): f64,
+    ): Result<i32, BlasError> {
+        let n = a.layout().rows() as i32
+        let minimum = (n as i64 * 3 - 1).max(1)
+        if minimum > i32.MAX as i64 {
+            return Result.Err(BlasError.Workspace)
+        }
+        let job = if vectors { 86 as CChar } else { 78 as CChar } // V or N
+        let uplo = if triangle == Triangle.Upper { 85 as CChar } else { 76 as CChar } // U or L
+        unsafe {
+            let native = self.lapack_symbol(name)? as c fn(
+                CPtr<CChar>,
+                CPtr<CChar>,
+                CPtr<i32>,
+                CPtr<T>,
+                CPtr<i32>,
+                CPtr<T>,
+                CPtr<T>,
+                CPtr<i32>,
+                CPtr<i32>,
+            )
+            let spectrum = (&mut values[0]) as CPtr<T>
+            // Keep column eigenvectors in logical order when copying the
+            // overwritten row-major window back to its owner.
+            let info = column_matrix(a, |data: CPtr<T>, lda: i32|: Result<i32, BlasError> {
+                run_workspace(minimum as i32, zero, real, |work: CPtr<T>, len: CPtr<i32>, status: CPtr<i32>| {
+                    native(
+                        (&job) as CPtr<CChar>,
+                        (&uplo) as CPtr<CChar>,
+                        (&n) as CPtr<i32>,
+                        data,
+                        (&lda) as CPtr<i32>,
+                        spectrum,
+                        work,
+                        len,
+                        status,
+                    )
+                })
+            })?
+            Result.Ok(accelerate_info(info))
+        }
+    }
+
+    priv fn accelerate_geev<T: Copy>(
+        &self,
+        name: str,
+        a: &mut MatrixViewMut<T>,
+        re: &mut List<T>,
+        im: &mut List<T>,
+        zero: T,
+        real: Fn(T): f64,
+    ): Result<i32, BlasError> {
+        let n = a.layout().rows() as i32
+        let minimum = (n as i64 * 3).max(1)
+        if minimum > i32.MAX as i64 {
+            return Result.Err(BlasError.Workspace)
+        }
+        let job = 78 as CChar // N: neither left nor right eigenvectors are requested.
+        let stride: i32 = 1
+        let mut unused_left = zero
+        let mut unused_right = zero
+        unsafe {
+            let native = self.lapack_symbol(name)? as c fn(
+                CPtr<CChar>,
+                CPtr<CChar>,
+                CPtr<i32>,
+                CPtr<T>,
+                CPtr<i32>,
+                CPtr<T>,
+                CPtr<T>,
+                CPtr<T>,
+                CPtr<i32>,
+                CPtr<T>,
+                CPtr<i32>,
+                CPtr<T>,
+                CPtr<i32>,
+                CPtr<i32>,
+            )
+            let out_real = (&mut re[0]) as CPtr<T>
+            let out_imag = (&mut im[0]) as CPtr<T>
+            // Valid distinct scalars keep the unused outputs non-null. The
+            // documented N flag guarantees neither scalar is referenced.
+            let left = (&mut unused_left) as CPtr<T>
+            let right = (&mut unused_right) as CPtr<T>
+            let info = column_matrix(a, |data: CPtr<T>, lda: i32|: Result<i32, BlasError> {
+                run_workspace(minimum as i32, zero, real, |work: CPtr<T>, len: CPtr<i32>, status: CPtr<i32>| {
+                    native(
+                        (&job) as CPtr<CChar>,
+                        (&job) as CPtr<CChar>,
+                        (&n) as CPtr<i32>,
+                        data,
+                        (&lda) as CPtr<i32>,
+                        out_real,
+                        out_imag,
+                        left,
+                        (&stride) as CPtr<i32>,
+                        right,
+                        (&stride) as CPtr<i32>,
+                        work,
+                        len,
+                        status,
+                    )
+                })
+            })?
+            Result.Ok(accelerate_info(info))
+        }
+    }
+    priv fn accelerate_gesdd<T: Copy>(
+        &self,
+        name: str,
+        iwork_count: usize,
+        a: &mut MatrixViewMut<T>,
+        values: &mut List<T>,
+        left: &mut Matrix<T>,
+        right_transpose: &mut Matrix<T>,
+        zero: T,
+        real: Fn(T): f64,
+    ): Result<i32, BlasError> {
+        let shape = a.layout()
+        let rows = shape.rows() as i32
+        let cols = shape.cols() as i32
+        let job = 83 as CChar // S: only the thin factors are requested.
+        let lda = shape.leading_dimension() as i32
+        let ldleft = left.layout().leading_dimension() as i32
+        let ldright = right_transpose.layout().leading_dimension() as i32
+        unsafe {
+            let native = self.lapack_symbol(name)? as c fn(
+                CPtr<CChar>,
+                CPtr<i32>,
+                CPtr<i32>,
+                CPtr<T>,
+                CPtr<i32>,
+                CPtr<T>,
+                CPtr<T>,
+                CPtr<i32>,
+                CPtr<T>,
+                CPtr<i32>,
+                CPtr<T>,
+                CPtr<i32>,
+                CPtr<i32>,
+                CPtr<i32>,
+            )
+            let mut iwork = List<i32>.new()
+            iwork.resize(iwork_count, 0)
+            let iwork_ptr = (&mut iwork[0]) as CPtr<i32>
+            let input = a.pointer_mut()
+            let spectrum = (&mut values[0]) as CPtr<T>
+            let left_ptr = left.pointer_mut()
+            let right_ptr = right_transpose.pointer_mut()
+            // Bytes of a row-major m x n window are a column-major n x m
+            // window of A transpose. Its thin factors V and U transpose
+            // occupy exactly the row-major V transpose and U buffers.
+            let (m, n, u, ldu, vt, ldvt) = if shape.order() == Order.ColumnMajor {
+                (rows, cols, left_ptr, ldleft, right_ptr, ldright)
+            } else {
+                (cols, rows, right_ptr, ldright, left_ptr, ldleft)
+            }
+            // The documented sufficient bound above can exceed the provider's
+            // actual optimal recommendation for a particular path; use its
+            // checked query instead of needlessly allocating that upper bound.
+            let info = run_workspace(1, zero, real, |work: CPtr<T>, len: CPtr<i32>, status: CPtr<i32>| {
+                native(
+                    (&job) as CPtr<CChar>,
+                    (&m) as CPtr<i32>,
+                    (&n) as CPtr<i32>,
+                    input,
+                    (&lda) as CPtr<i32>,
+                    spectrum,
+                    u,
+                    (&ldu) as CPtr<i32>,
+                    vt,
+                    (&ldvt) as CPtr<i32>,
+                    work,
+                    len,
+                    iwork_ptr,
+                    status,
+                )
+            })?
+            Result.Ok(accelerate_info(info))
+        }
+    }
+}

@@ -1,0 +1,130 @@
+//! Central side of the Linux btvirt fixture; the sd-bus shim routes only to
+//! the explicitly verified private socket and all BlueZ requests are real.
+use std.channel.TryRecv
+use std.fs
+use std.target.{Os, os}
+use std.time.Duration
+
+use bluetooth.{
+    BluetoothError,
+    Bluez,
+    DeviceEvent,
+    GattAttribute,
+    GattConnection,
+    GattWriteMode,
+    Object,
+    ScanFilter,
+    parse_uuid,
+}
+
+priv const SERVICE: str = "cc63040f-4189-4746-a3b0-a6c161c71c72"
+priv const VALUE: str = "cc630410-4189-4746-a3b0-a6c161c71c72"
+priv const TIMEOUT: u32 = 3000
+
+priv fn discover(shim: str, adapter: str): Result<Object, BluetoothError> {
+    let filter = ScanFilter {
+        name_prefix: Option.Some("CTBT".to_string()),
+        services: List.from([parse_uuid(SERVICE).unwrap()]),
+    }
+    let scan = unsafe { Bluez.scan_events_library(shim, adapter, filter, TIMEOUT, 32) }?
+    let mut device: Option<Object> = Option.None
+    for _ in 0..3 {
+        match scan.recv_timeout(Duration.from_secs(3)) {
+            TryRecv.Value(DeviceEvent.Advertisement(found)) => {
+                device = Option.Some(found)
+                break
+            }
+            TryRecv.Value(_) => {}
+            _ => break,
+        }
+    }
+    scan.stop()?
+    Result.Ok(device orelse return Result.Err(BluetoothError.System(110)))
+}
+
+priv fn characteristic(link: &mut GattConnection): Result<GattAttribute, BluetoothError> {
+    let service_uuid = parse_uuid(SERVICE).unwrap()
+    let value_uuid = parse_uuid(VALUE).unwrap()
+    for service in link.services()?.into_iter() {
+        if service.uuid() == service_uuid {
+            for value in link.characteristics(&service)?.into_iter() {
+                if value.uuid() == value_uuid {
+                    return Result.Ok(value)
+                }
+            }
+        }
+    }
+    Result.Err(BluetoothError.InvalidReply)
+}
+
+priv fn exchange(shim: str, target: str): Result<(), BluetoothError> {
+    let mut link = unsafe { GattConnection.connect_bluez_library(shim, target, TIMEOUT) }?
+    let value = characteristic(&mut link)?
+    let baseline: List<u8> = List.from([0x11, 0x00, 0xf1])
+    let written: List<u8> = List.from([0x22, 0x00, 0xf2])
+    let notified: List<u8> = List.from([0x33, 0x00, 0xf3])
+    if link.read_characteristic(&value)? != baseline {
+        return Result.Err(BluetoothError.InvalidReply)
+    }
+    link.write_characteristic(&value, written.as_slice(), GattWriteMode.Request)?
+    if link.read_characteristic(&value)? != written {
+        return Result.Err(BluetoothError.InvalidReply)
+    }
+    let stream = link.bluez_notifications(&value, 8)?
+    // Closing a portable session must not disconnect the physical link or
+    // its independently owned subscription. Use a second session to write.
+    link.close()?
+    let mut next = unsafe { GattConnection.open_bluez_library(shim, target, TIMEOUT) }?
+    if next.read_characteristic(&value).err() != Option.Some(BluetoothError.InvalidInput) {
+        return Result.Err(BluetoothError.InvalidReply)
+    }
+    let fresh = characteristic(&mut next)?
+    let write = next.write_characteristic(&fresh, notified.as_slice(), GattWriteMode.Request)
+    let received: Result<(), BluetoothError> = if write.is_ok() {
+        match stream.recv_timeout(Duration.from_secs(4)) {
+            TryRecv.Value(bytes) if bytes == notified => Result.Ok(()),
+            TryRecv.Value(_) => Result.Err(BluetoothError.InvalidReply),
+            _ => Result.Err(BluetoothError.System(110)),
+        }
+    } else {
+        Result.Ok(())
+    }
+    let stopped = stream.stop()
+    write?
+    received?
+    stopped?
+    next.close()
+}
+
+priv fn connect_and_exchange(central: &Bluez, shim: str, target: str): Result<(), BluetoothError> {
+    let result = exchange(shim, target)
+    let disconnected = central.disconnect(target)
+    result?
+    disconnected
+}
+
+fn main(): Result<()> {
+    assert(os == Os.Linux && env.get("CARROT_TEST_BT_VHCI_ACTIVE") == Option.Some("1".to_string()))
+    let args = env.args()
+    assert_eq(args.len(), 3)
+    let shim = args[1].as_str()
+    let name = args[2].as_str()
+    assert(name.starts_with("hci") && u32.parse(name[3..name.len()]).is_ok())
+    let controller = fs.canonicalize(format("/sys/class/bluetooth/{name}").as_str())?
+    assert_eq(controller.as_str(), format("/sys/devices/virtual/bluetooth/{name}").as_str())
+    let adapter = format("/org/bluez/{name}")
+    let central = unsafe { Bluez.open_library(shim, TIMEOUT) }?
+    let mut matched: usize = 0
+    for item in central.adapters()?.iter() {
+        if item.path == adapter {
+            assert_eq(item.powered, Option.Some(true))
+            matched += 1
+        }
+    }
+    assert_eq(matched, 1)
+    let selected = discover(shim, adapter.as_str())?
+    assert(selected.path.starts_with(format("{adapter}/dev_").as_str()))
+    connect_and_exchange(&central, shim, selected.path.as_str())?
+    println("BLE btvirt: LE discovery, portable GATT read/write, independent notification and handle ownership passed")
+    Result.Ok(())
+}

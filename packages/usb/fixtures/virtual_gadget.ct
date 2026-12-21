@@ -1,0 +1,145 @@
+//! Dedicated test for a preprovisioned dummy_hcd + g_zero instance. It cannot
+//! select physical USB devices by vendor/product ID alone.
+use std.fs
+use std.target.{Os, os}
+
+use usb.{Configuration, Context, Control, DeviceHandle, PortPath, UsbError}
+
+priv const USB_TIMEOUT: u32 = 2000
+
+priv fn word_file(path: str): Result<String> {
+    let bytes = fs.read(path)?
+    let text = String.from_utf8(bytes)?
+    Result.Ok(text.as_str().trim().to_string())
+}
+
+priv fn check_origin(controller: str, device: str, bus: u8, address: u8): Result<PortPath> {
+    assert(os == Os.Linux && env.get("CARROT_TEST_USB_EMULATOR") == Option.Some("1".to_string()))
+    assert(controller.starts_with("dummy_hcd.") && u32.parse(controller[10..controller.len()]).is_ok())
+    let prefix = format("{bus}-")
+    assert(device.starts_with(prefix.as_str()) && device.len() > prefix.len())
+    let bound = fs.canonicalize(format("/sys/bus/platform/drivers/dummy_hcd/{controller}").as_str())?
+    assert_eq(bound.as_str(), format("/sys/devices/platform/{controller}").as_str())
+    let mut expected = format("{bound}/usb{bus}")
+    let mut node = format("{bus}")
+    let mut ports = List<u8>.new()
+    for part in device[prefix.len()..device.len()].split(".") {
+        let port = u8.parse(part)?
+        assert(part == format("{port}").as_str() && port != 0 && ports.len() < 7)
+        let sep = if ports.is_empty() { "-" } else { "." }
+        node = format("{node}{sep}{port}")
+        expected = format("{expected}/{node}")
+        ports.push(port)
+    }
+    let entry = fs.canonicalize(format("/sys/bus/usb/devices/{device}").as_str())?
+    assert_eq(entry.as_str(), expected.as_str())
+    assert_eq(word_file(format("{entry}/product").as_str())?.as_str(), "Gadget Zero")
+    assert_eq(word_file(format("{entry}/idVendor").as_str())?.as_str(), "0525")
+    assert_eq(word_file(format("{entry}/idProduct").as_str())?.as_str(), "a4a0")
+    assert_eq(u8.parse(word_file(format("{entry}/busnum").as_str())?.as_str())?, bus)
+    assert_eq(u8.parse(word_file(format("{entry}/devnum").as_str())?.as_str())?, address)
+    Result.Ok(PortPath.new(ports.as_slice())?)
+}
+
+priv fn mismatch(message: str): Result<(), UsbError> {
+    eprintln("Gadget Zero: {message}")
+    Result.Err(UsbError.BadDescriptor)
+}
+
+priv fn control_round_trip(device: &mut DeviceHandle): Result<(), UsbError> {
+    // The upstream source/sink configuration accepts this paired vendor
+    // OUT/IN exchange. Do not send other requests between the two transfers.
+    let bytes: [u8; 19] = [19, 0, 0xff, 5, 6, 7, 8, 9, 0, 0xaa, 73, 17, 74, 3, 94, 1, 21, 33, 39]
+    let out = Control { request_type: 0x40, request: 0x5b, value: 0, index: 0 }
+    let input = Control { request_type: 0x40, request: 0x5c, value: 0, index: 0 }
+    let sent = device.control_out(out, bytes[0..bytes.len()], USB_TIMEOUT)?
+    let echo = device.control_in(input, bytes.len() as u16, USB_TIMEOUT)?
+    if sent != bytes.len() || echo != bytes[0..bytes.len()].to_list() {
+        return mismatch("control bytes did not come back intact")
+    }
+    Result.Ok(())
+}
+
+priv fn bulk_round_trip(device: &mut DeviceHandle, config: &Configuration): Result<(), UsbError> {
+    if config.interfaces.len() != 1 || config.interfaces[0].alternate != 0 {
+        return mismatch("loopback configuration does not have one default interface")
+    }
+    let iface = &config.interfaces[0]
+    let mut input: u8 = 0
+    let mut output: u8 = 0
+    for ep in iface.endpoints.iter() {
+        if ep.attributes & 3 == 2 {
+            if ep.address & 128 != 0 {
+                input = ep.address
+            } else {
+                output = ep.address
+            }
+        }
+    }
+    if input == 0 || output == 0 {
+        return mismatch("missing bulk IN and OUT endpoint pair")
+    }
+    device.claim(iface.number)?
+    let result = bulk_exchange(device, input, output)
+    let released = device.release(iface.number)
+    result?
+    released
+}
+
+priv fn bulk_exchange(device: &mut DeviceHandle, input: u8, output: u8): Result<(), UsbError> {
+    // Use a short packet rather than relying on a host-speed packet boundary.
+    let bytes: [u8; 15] = [0xff, 7, 0x81, 31, 0, 5, 7, 41, 12, 14, 33, 18, 19, 11, 0x80]
+    let sent = device.bulk_write(output, bytes[0..bytes.len()], USB_TIMEOUT)?
+    let echo = device.bulk_read(input, bytes.len(), USB_TIMEOUT)?
+    if sent != bytes.len() || echo != bytes[0..bytes.len()].to_list() {
+        return mismatch("bulk loopback bytes did not come back intact")
+    }
+    Result.Ok(())
+}
+
+priv fn exercise(device: &mut DeviceHandle): Result<(), UsbError> {
+    let header = device.device_descriptor(USB_TIMEOUT)?
+    if header.vendor_id != 0x0525 || header.product_id != 0xa4a0 || header.configurations != 2 {
+        return mismatch("device descriptor is not the standard two-configuration g_zero fixture")
+    }
+    let first = device.configuration_descriptor(0, USB_TIMEOUT)?
+    let second = device.configuration_descriptor(1, USB_TIMEOUT)?
+    let (loopback, source) = if first.value == 2 { (first, second) } else { (second, first) }
+    if loopback.value != 2 || source.value != 3 {
+        return mismatch("g_zero has an unexpected configuration layout")
+    }
+    device.configure(source.value)?
+    control_round_trip(device)?
+    device.configure(loopback.value)?
+    bulk_round_trip(device, &loopback)
+}
+
+fn main(): Result<()> {
+    let args = env.args()
+    assert_eq(args.len(), 5)
+    let bus = u8.parse(args[3].as_str())?
+    let address = u8.parse(args[4].as_str())?
+    let route = check_origin(args[1].as_str(), args[2].as_str(), bus, address)?
+    let context = Context.open()?
+    let mut selected = context
+        .devices()?
+        .into_iter()
+        .filter(|device|
+            device.bus == bus
+            && device.address == address
+            && device.descriptor.vendor_id == 0x0525
+            && device.descriptor.product_id == 0xa4a0)
+        .collect<List<usb.Device>>()
+    assert_eq(selected.len(), 1)
+    assert_eq(check_origin(args[1].as_str(), args[2].as_str(), bus, address)?, route)
+    let mut device = context.open_device_at(selected.pop().unwrap(), route)?
+    let get_configuration = Control { request_type: 0, request: 8, value: 0, index: 0 }
+    let original = device.control_in(get_configuration, 1, USB_TIMEOUT)?
+    assert(original.len() == 1 && (original[0] == 2 || original[0] == 3))
+    let result = exercise(&mut device)
+    let restored = device.configure(original[0])
+    result?
+    restored?
+    println("USB dummy_hcd/g_zero: device/configuration descriptors, control OUT/IN and bulk loopback passed")
+    Result.Ok(())
+}

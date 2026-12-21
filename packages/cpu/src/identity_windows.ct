@@ -1,0 +1,116 @@
+//! Optional Windows processor identity strings; never use them to enable instructions.
+
+priv use cpu.CpuInfo
+
+c {
+    priv fn RegGetValueW(
+        root: u64,
+        key: CPtr<u16>,
+        name: CPtr<u16>,
+        flags: u32,
+        value_type: CPtr<u32>,
+        data: CPtr<CVoid>,
+        size: CPtr<u32>,
+    ): i32
+}
+
+// The Windows header sign-extends the predefined LONG HKEY to a pointer.
+priv const HKEY_LOCAL_MACHINE: u64 = 0xffffffff80000002
+priv const REG_SZ_ONLY: u32 = 2
+priv const MAX_WORDS: usize = 256
+
+priv fn ascii_wide(value: str): List<u16> {
+    let mut units = List<u16>.with_capacity(value.len() + 1)
+    for byte in value.as_bytes() {
+        units.push(byte as u16)
+    }
+    units.push(0)
+    units
+}
+
+priv fn registry_text(units: [u16], bytes: u32): Option<String> {
+    if bytes < 2 || bytes % 2 != 0 || bytes as usize / 2 > units.len() {
+        return Option.None
+    }
+    let count = bytes as usize / 2
+    if units[count - 1] != 0 {
+        return Option.None
+    }
+    let mut at: usize = 0
+    let mut out = String.new()
+    while at + 1 < count {
+        let first = units[at] as u32
+        at += 1
+        let scalar = if first >= 0xd800 && first <= 0xdbff {
+            if at + 1 >= count {
+                return Option.None
+            }
+            let second = units[at] as u32
+            if second < 0xdc00 || second > 0xdfff {
+                return Option.None
+            }
+            at += 1
+            0x10000 + ((first - 0xd800) << 10) + second - 0xdc00
+        } else {
+            first
+        }
+        // Reject controls, stray low surrogates, and embedded NUL rather
+        // than converting a truncated or malformed value into an identity.
+        if scalar < 32 || scalar == 127 {
+            return Option.None
+        }
+        out.push(scalar.to_char()?)
+    }
+    let trimmed = out.as_str().trim()
+    if trimmed.is_empty() {
+        Option.None
+    } else {
+        Option.Some(trimmed.to_string())
+    }
+}
+
+priv fn cpu_registry(name: str): Option<String> {
+    let key = ascii_wide(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0")
+    let name = ascii_wide(name)
+    let mut units: [u16; MAX_WORDS] = [0; MAX_WORDS]
+    let mut bytes = (MAX_WORDS * 2) as u32
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            (&key[0]) as CPtr<u16>,
+            (&name[0]) as CPtr<u16>,
+            REG_SZ_ONLY,
+            CPtr<u32>.null(),
+            (&mut units[0]) as CPtr<CVoid>,
+            (&mut bytes) as CPtr<u32>,
+        )
+    }
+    if status != 0 {
+        return Option.None
+    }
+    registry_text(units[0..MAX_WORDS], bytes)
+}
+
+priv fn windows_identity(out: &mut CpuInfo) {
+    if out.vendor.is_none() {
+        out.vendor = cpu_registry("VendorIdentifier")
+    }
+    if out.brand.is_none() {
+        out.brand = cpu_registry("ProcessorNameString")
+    }
+}
+
+test "Windows identity accepts bounded REG_SZ UTF-16 and rejects corrupt values" {
+    let pair: [u16; 5] = [32, 0xd83e, 0xdd55, 32, 0]
+    assert_eq(registry_text(pair[0..5], 10).unwrap().as_str(), "🥕")?
+    assert(registry_text(pair[0..5], 9).is_none())?
+    assert(registry_text(pair[0..5], 12).is_none())?
+    let unpaired: [u16; 2] = [0xd83e, 0]
+    assert(registry_text(unpaired[0..2], 4).is_none())?
+    let leading_low: [u16; 2] = [0xdd55, 0]
+    assert(registry_text(leading_low[0..2], 4).is_none())?
+    let embedded_zero: [u16; 3] = [0, 65, 0]
+    assert(registry_text(embedded_zero[0..3], 6).is_none())?
+    let whitespace: [u16; 2] = [32, 0]
+    assert(registry_text(whitespace[0..2], 4).is_none())?
+}

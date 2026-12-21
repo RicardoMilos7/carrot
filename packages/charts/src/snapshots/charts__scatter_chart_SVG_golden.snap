@@ -1,0 +1,38 @@
+---
+test: charts.scatter chart SVG golden
+source: charts.ct:535
+expression: assert_snapshot(fixture(Kind.Scatter)?.as_str(), display: true)
+---
+<svg xmlns="http://www.w3.org/2000/svg" width="360" height="240" viewBox="0 0 360 240" role="img" aria-label="Sales &lt;&amp;&gt; &quot;2026&quot;">
+<title>Sales &lt;&amp;&gt; &quot;2026&quot;</title>
+<rect width="100%" height="100%" fill="white"/>
+<text x="180.000" y="23.000" text-anchor="middle" font-family="sans-serif" font-size="17" fill="#172331">Sales &lt;&amp;&gt; &quot;2026&quot;</text>
+<path d="M 65.000 185.000 v 4" stroke="#536476"/>
+<text x="65.000" y="204.000" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#172331">0</text>
+<path d="M 103.750 185.000 v 4" stroke="#536476"/>
+<text x="103.750" y="204.000" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#172331">0.5</text>
+<path d="M 142.500 185.000 v 4" stroke="#536476"/>
+<text x="142.500" y="204.000" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#172331">1</text>
+<path d="M 181.250 185.000 v 4" stroke="#536476"/>
+<text x="181.250" y="204.000" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#172331">1.5</text>
+<path d="M 220.000 185.000 v 4" stroke="#536476"/>
+<text x="220.000" y="204.000" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#172331">2</text>
+<path d="M 65.000 185.000 H 220.000" stroke="#e6ebf0"/>
+<text x="58.000" y="189.000" text-anchor="end" font-family="sans-serif" font-size="11" fill="#172331">-1</text>
+<path d="M 65.000 149.250 H 220.000" stroke="#e6ebf0"/>
+<text x="58.000" y="153.250" text-anchor="end" font-family="sans-serif" font-size="11" fill="#172331">0</text>
+<path d="M 65.000 113.500 H 220.000" stroke="#e6ebf0"/>
+<text x="58.000" y="117.500" text-anchor="end" font-family="sans-serif" font-size="11" fill="#172331">1</text>
+<path d="M 65.000 77.750 H 220.000" stroke="#e6ebf0"/>
+<text x="58.000" y="81.750" text-anchor="end" font-family="sans-serif" font-size="11" fill="#172331">2</text>
+<path d="M 65.000 42.000 H 220.000" stroke="#e6ebf0"/>
+<text x="58.000" y="46.000" text-anchor="end" font-family="sans-serif" font-size="11" fill="#172331">3</text>
+<path fill="none" d="M 65.000 42.000 V 185.000 H 220.000" stroke="#536476"/>
+<text x="142.500" y="228.000" text-anchor="middle" font-family="sans-serif" font-size="13" fill="#172331">Week</text>
+<text x="8.000" y="27.000" text-anchor="start" font-family="sans-serif" font-size="13" fill="#172331">Units</text>
+<rect x="231.000" y="37.000" width="9" height="9" fill="#572464"/>
+<text x="244.000" y="45.000" text-anchor="start" font-family="sans-serif" font-size="11" fill="#172331">Company</text>
+<circle cx="65.000" cy="77.750" r="3" fill="#572464"/>
+<circle cx="142.500" cy="185.000" r="3" fill="#572464"/>
+<circle cx="220.000" cy="42.000" r="3" fill="#572464"/>
+</svg>

@@ -24,6 +24,7 @@ mod literals;
 mod opaque;
 mod operators;
 mod pattern;
+mod realtime;
 pub(crate) mod reflect;
 mod serial;
 mod simd;

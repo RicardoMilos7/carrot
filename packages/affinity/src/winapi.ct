@@ -1,0 +1,28 @@
+//! Resolve optional APIs without making binaries require newer Windows DLL exports.
+priv use std.target.{Os, os}
+
+c {
+    priv fn GetModuleHandleA(name: CPtr<CChar>): CPtr<CVoid>
+    priv fn GetProcAddress(module: CPtr<CVoid>, name: CPtr<CChar>): CPtr<CVoid>
+}
+
+fn loaded_kernel_export(symbol: str): CPtr<CVoid> {
+    if os == Os.Windows {
+        let name = CString.from(symbol)
+        // These system modules are already loaded. Never search the current
+        // directory or load a library by an unqualified file name.
+        for library in ["kernel32.dll", "kernelbase.dll"] {
+            let kernel = CString.from(library)
+            unsafe {
+                let module = GetModuleHandleA(kernel.as_ptr())
+                if !module.is_null() {
+                    let raw = GetProcAddress(module, name.as_ptr())
+                    if !raw.is_null() {
+                        return raw
+                    }
+                }
+            }
+        }
+    }
+    unsafe { CPtr.null() }
+}

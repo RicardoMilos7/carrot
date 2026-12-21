@@ -1,0 +1,16 @@
+---
+test: charts.pie chart SVG golden
+source: charts.ct:541
+expression: assert_snapshot(fixture(Kind.Pie)?.as_str(), display: true)
+---
+<svg xmlns="http://www.w3.org/2000/svg" width="360" height="240" viewBox="0 0 360 240" role="img" aria-label="Sales &lt;&amp;&gt; &quot;2026&quot;">
+<title>Sales &lt;&amp;&gt; &quot;2026&quot;</title>
+<rect width="100%" height="100%" fill="white"/>
+<text x="180.000" y="23.000" text-anchor="middle" font-family="sans-serif" font-size="17" fill="#172331">Sales &lt;&amp;&gt; &quot;2026&quot;</text>
+<rect x="232.000" y="34.000" width="9" height="9" fill="#572464"/>
+<text x="245.000" y="42.000" text-anchor="start" font-family="sans-serif" font-size="11" fill="#172331">Left&apos;s</text>
+<path fill="#572464" d="M 117.000 138.000 L 117.000 38.000 A 100.000 100.000 0 0 1 217.000 138.000 Z"/>
+<rect x="232.000" y="50.000" width="9" height="9" fill="#993311"/>
+<text x="245.000" y="58.000" text-anchor="start" font-family="sans-serif" font-size="11" fill="#172331">Right&apos;s</text>
+<path fill="#993311" d="M 117.000 138.000 L 217.000 138.000 A 100.000 100.000 0 1 1 117.000 38.000 Z"/>
+</svg>

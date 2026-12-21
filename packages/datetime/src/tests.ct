@@ -380,3 +380,36 @@ test "compile-time checked strftime and strptime" {
 
     assert(z.format_with("%Y-%Q").is_err())?
 }
+
+test "offset spans end at exact POSIX transitions and civil year boundaries" {
+    let zone = TimeZone.from_posix("Eastern", "EST5EDT,M3.2.0,M11.1.0")?
+    let start: i64 = 1710054000
+    let end: i64 = 1730613600
+    assert_eq(zone.offset_span(start - 1, start + 1), Option.Some((-18000, start)))?
+    assert_eq(zone.offset_span(start, end + 1), Option.Some((-14400, end)))?
+    assert_eq(zone.offset_span(end, end + 1), Option.Some((-18000, end + 1)))?
+    let year_boundary: i64 = 18000
+    assert_eq(zone.offset_span(year_boundary - 1, year_boundary + 1), Option.Some((-18000, year_boundary)))?
+    assert_eq(zone.offset_span(year_boundary, year_boundary + 1), Option.Some((-18000, year_boundary + 1)))?
+    assert_eq(zone.offset_span(1, 0), Option.None)?
+    assert_eq(TimeZone.utc().offset_span(i64.MIN, i64.MAX), Option.Some((0, i64.MAX)))?
+}
+
+test "all embedded zones partition the historical and future UTC range" {
+    let names = TimeZone.embedded_zone_names()
+    assert(!names.is_empty())?
+    let first = Date.new(1850, 1, 1)?.to_unix_days() * 86400
+    let end = Date.new(2125, 1, 1)?.to_unix_days() * 86400
+    for name in names.iter() {
+        let zone = TimeZone.get_embedded(name.as_str())?
+        let mut start = first
+        while let Option.Some((seconds, next)) = zone.offset_span(start, end) {
+            assert(next > start && next <= end)?
+            assert_eq(zone.offset_at(start).offset_secs, seconds)?
+            assert_eq(zone.offset_at(start + (next - start) / 2).offset_secs, seconds)?
+            assert_eq(zone.offset_at(next - 1).offset_secs, seconds)?
+            start = next
+        }
+        assert_eq(start, end)?
+    }
+}

@@ -1,0 +1,523 @@
+//! Generated with NumPy 2.3.5 and SciPy 1.17.0 by bindings/make_oracles.py.
+//! Native vendor checks against committed values; Python is not needed to run them.
+
+priv use std.testing.pass_env
+
+priv use blas.{Diagonal, Layout, Matrix, Order, Side, Transpose, Triangle}
+priv use provider_tests.{fixture_lapack_available, optional_fixture_provider}
+
+priv fn close_f64(actual: f64, expected: f64) {
+    if !((actual - expected).abs() <= 2e-12 * expected.abs().max(1.0)) {
+        panic("oracle mismatch: actual {actual}, expected {expected}")
+    }
+}
+
+priv fn close_list_f64(actual: [f64], expected: List<f64>) {
+    assert_eq(actual.len(), expected.len())
+    for i in 0..actual.len() {
+        close_f64(actual[i], expected[i])
+    }
+}
+
+#[
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
+    pass_env("CARROT_TEST_BLAS_CBLAS"),
+    pass_env("CARROT_TEST_BLAS_LAPACKE"),
+]
+test "NumPy SciPy CBLAS oracle f64" {
+    let blas = optional_fixture_provider() orelse return skip("LP64 CBLAS is unavailable")
+    let x: List<f64> = List.from([2.0, -3.0, 5.0, 4.0])
+    let y: List<f64> = List.from([-1.0, 2.0, -0.5, 3.0])
+    close_f64(blas.dot(x.as_slice(), y.as_slice())?, 1.5)
+    close_f64(blas.nrm2(x.as_slice())?, 7.348469228349535)
+    close_f64(blas.asum(x.as_slice())?, 14.0)
+    assert_eq(blas.iamax(x.as_slice())?, Option.Some(2))?
+    let mut y_edit = y
+    blas.axpy(0.6, x.as_slice(), &mut y_edit)?
+    close_list_f64(y_edit.as_slice(), List.from([0.2, 0.2000000000000002, 2.5, 5.4]))
+    blas.scal(0.3, &mut y_edit)?
+    close_list_f64(y_edit.as_slice(), List.from([0.05999999999999998, 0.06000000000000005, 0.75, 1.62]))
+    let a = Matrix<f64>.from_list(Layout.compact(2, 3, Order.RowMajor)?, List.from([1.25, 2.4, -3.3, 3.1, -0.4, 1.8]))?
+    let input: List<f64> = List.from([1.2, -2.5])
+    let mut out: List<f64> = List.from([0.75, -1.25, 1.5])
+    blas.gemv(0.6, &a, Transpose.Yes, input.as_slice(), 0.3, &mut out)?
+    close_list_f64(out.as_slice(), List.from([-3.525, 1.953, -4.625999999999999]))
+    let mut ger = a.clone()
+    let original: List<f64> = List.from([0.75, -1.25, 1.5])
+    blas.ger(0.6, input.as_slice(), original.as_slice(), &mut ger)?
+    close_list_f64(ger.storage(), List.from([1.79, 1.5, -2.22, 1.975, 1.475, -0.45]))
+    let tri = Matrix<f64>.from_list(
+        Layout.compact(3, 3, Order.RowMajor)?,
+        List.from([1.5, -0.4, 2.1, 0.0, 3.2, 1.25, 0.0, 0.0, -2.7]),
+    )?
+    let mut tri_rhs = original
+    blas.trsv(&tri, Triangle.Upper, Transpose.Yes, Diagonal.NonUnit, &mut tri_rhs)?
+    close_list_f64(tri_rhs.as_slice(), List.from([0.5, -0.328125, -0.3185763888888888]))
+    let product_b = Matrix<f64>.from_list(
+        Layout.compact(4, 3, Order.RowMajor)?,
+        List.from([2.1, -3.2, 5.2, 4.1, 2.8, -2.6, 0.25, 1.7, -3.1, -9.199999999999999, 1.1, 4.2]),
+    )?
+    let mut product = Matrix<f64>.from_list(
+        Layout.compact(2, 4, Order.RowMajor)?,
+        List.from([0.5, 1.25, -2.1, 0.25, -3.1, 2.8, 3.3, -1.1]),
+    )?
+    blas.gemm(0.6, &a, Transpose.No, &product_b, Transpose.Yes, 0.3, &mut product)?
+    close_list_f64(
+        product.storage(),
+        List.from([-13.179, 12.63, 8.1435, -13.557, 9.360000000000001, 4.985999999999999, -2.301, -13.17]),
+    )
+    let mut rank_k = Matrix<f64>.from_list(
+        Layout.compact(3, 3, Order.RowMajor)?,
+        List.from([2.1, -1.2, 1.3, 5.4, 2.5, -3.6, -6.4, -1.0, 2.6]),
+    )?
+    blas.syrk(Triangle.Lower, Transpose.Yes, 0.6, &a, 0.3, &mut rank_k)?
+    close_list_f64(
+        rank_k.storage(),
+        List.from([7.333500000000001, -1.2, 1.3, 2.676, 4.302, -3.6, -1.047, -5.483999999999999, 9.257999999999999]),
+    )
+    let mut matrix_rhs = a
+    blas.trsm(Side.Right, Triangle.Upper, Transpose.No, Diagonal.NonUnit, 0.6, &tri, &mut matrix_rhs)?
+    close_list_f64(
+        matrix_rhs.storage(),
+        List.from([0.5, 0.5125, 1.359490740740741, 1.24, 0.07999999999999999, 0.6014814814814813]),
+    )
+}
+
+#[
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
+    pass_env("CARROT_TEST_BLAS_CBLAS"),
+    pass_env("CARROT_TEST_BLAS_LAPACKE"),
+]
+test "NumPy SciPy LAPACK oracle f64" {
+    let blas = optional_fixture_provider() orelse return skip("LP64 CBLAS is unavailable")
+    if !fixture_lapack_available(&blas, "LAPACKE_dgesdd", "dgesdd$NEWLAPACK") {
+        return skip("required LP64 LAPACK routines unavailable")
+    }
+    let a = Matrix<f64>.from_list(
+        Layout.compact(3, 3, Order.ColumnMajor)?,
+        List.from([0.1, 2.5, 1.75, 2.5, -1.0, 4.2, -1.0, 3.0, 2.2]),
+    )?
+    let rhs = Matrix<f64>.from_list(
+        Layout.compact(3, 2, Order.ColumnMajor)?,
+        List.from([1.2, 0.25, -1.6, -2.1, 2.7, 4.1]),
+    )?
+    let mut original = a.clone()
+    let mut direct = rhs.clone()
+    blas.gesv(&mut original, &mut direct)?
+    close_list_f64(
+        direct.storage(),
+        List.from(
+            [
+                2.130616509926855,
+                -0.325496342737722,
+                -1.80067920585162,
+                -2.197143852316266,
+                0.3926158133054683,
+                2.861825148032044,
+            ],
+        ),
+    )
+    let factor = blas.getrf(a.clone())?
+    close_list_f64(
+        factor.factors().copy_storage().as_slice(),
+        List.from(
+            [
+                2.5,
+                0.7000000000000001,
+                0.04000000000000001,
+                -1.0,
+                4.9,
+                0.5183673469387755,
+                3.0,
+                0.1000000000000001,
+                -1.171836734693878,
+            ],
+        ),
+    )
+    assert_eq(factor.pivots(), List.from([2, 3, 3]))?
+    let mut reused = rhs.clone()
+    blas.getrs(&factor, Transpose.Yes, &mut reused)?
+    close_list_f64(
+        reused.storage(),
+        List.from(
+            [
+                2.606931382793451,
+                1.2173807035876,
+                -1.20236851271334,
+                -5.616858237547893,
+                -2.919157088122605,
+                3.291187739463601,
+            ],
+        ),
+    )
+    let inverse = blas.getri(factor)?
+    close_list_f64(
+        inverse.storage(),
+        List.from(
+            [
+                1.030999651689307,
+                0.01741553465691398,
+                -0.8533611981887843,
+                0.675722744688262,
+                -0.1372344130964821,
+                -0.275513758272379,
+                -0.4528039010797631,
+                0.1950539881574364,
+                0.4423545802856147,
+            ],
+        ),
+    )
+    close_f64(blas.determinant(a)?, -14.35500000000001)
+    let mut positive = Matrix<f64>.from_list(
+        Layout.compact(3, 3, Order.ColumnMajor)?,
+        List.from([6.0, -2.5, 1.0, -2.5, 5.2, -0.9, 1.0, -0.9, 3.5]),
+    )?
+    blas.potrf(Triangle.Lower, &mut positive)?
+    close_list_f64(
+        positive.storage(),
+        List.from(
+            [
+                2.449489742783178,
+                -1.020620726159658,
+                0.4082482904638631,
+                -2.5,
+                2.039199189224371,
+                -0.2370211482465201,
+                1.0,
+                -0.9,
+                1.81029122204612,
+            ],
+        ),
+    )
+    let mut positive_rhs = rhs
+    blas.potrs(Triangle.Lower, &positive, &mut positive_rhs)?
+    close_list_f64(
+        positive_rhs.storage(),
+        List.from(
+            [
+                0.3369473491102549,
+                0.1196110805356815,
+                -0.5226563933223262,
+                -0.3353390815140952,
+                0.6042316394545344,
+                1.422613587720907,
+            ],
+        ),
+    )
+    let tall = Matrix<f64>.from_list(
+        Layout.compact(4, 2, Order.ColumnMajor)?,
+        List.from([2.1, 1.0, -3.0, 4.0, 1.0, -0.5, 2.2, 0.3]),
+    )?
+    let mut qr = tall.clone()
+    let tau = blas.geqrf(&mut qr)?
+    close_list_f64(tau.as_slice(), List.from([1.380812402838812, 1.226426908009983]))
+    close_list_f64(
+        qr.storage(),
+        List.from(
+            [
+                -5.514526271584894,
+                0.1313279335224959,
+                -0.3939838005674878,
+                0.5253117340899838,
+                0.6890891098988031,
+                2.388546880138398,
+                -0.79282828075656,
+                -0.04665661225091788,
+            ],
+        ),
+    )
+    let mut least = tall.clone()
+    let mut least_rhs = Matrix<f64>.from_list(
+        Layout.compact(4, 1, Order.ColumnMajor)?,
+        List.from([2.3, 0.25, -1.6, 4.1]),
+    )?
+    blas.gels(Transpose.No, &mut least, &mut least_rhs)?
+    let actual = least_rhs.storage()
+    close_list_f64(actual[0..2], List.from([0.9335976271198162, 0.5554483791351621]))
+    let mut symmetric = Matrix<f64>.from_list(
+        Layout.compact(3, 3, Order.ColumnMajor)?,
+        List.from([6.0, -2.5, 1.0, -2.5, 5.2, -0.9, 1.0, -0.9, 3.5]),
+    )?
+    let eigen = blas.syev(Triangle.Lower, &mut symmetric)?
+    close_list_f64(eigen.as_slice(), List.from([3.053819779642136, 3.152188774399278, 8.493991445958585]))
+    let mut general = Matrix<f64>.from_list(
+        Layout.compact(3, 3, Order.ColumnMajor)?,
+        List.from([1.0, 2.0, 0.0, -2.0, 1.0, 0.0, 0.9, -1.6, 2.7]),
+    )?
+    let general = blas.geev(&mut general)?
+    assert_eq(general.real.len(), 3)?
+    assert_eq(general.imag.len(), 3)?
+    let mut seen = 0
+    for j in 0..general.real.len() {
+        if (general.real[j] - (1.0)).abs() <= 2e-12 && (general.imag[j] - (2.0)).abs() <= 2e-12 {
+            seen = seen + 1
+        }
+    }
+    assert_eq(seen, 1)?
+    let mut seen = 0
+    for j in 0..general.real.len() {
+        if (general.real[j] - (1.0)).abs() <= 2e-12 && (general.imag[j] - (-2.0)).abs() <= 2e-12 {
+            seen = seen + 1
+        }
+    }
+    assert_eq(seen, 1)?
+    let mut seen = 0
+    for j in 0..general.real.len() {
+        if (general.real[j] - (2.7)).abs() <= 2e-12 && (general.imag[j] - (0.0)).abs() <= 2e-12 {
+            seen = seen + 1
+        }
+    }
+    assert_eq(seen, 1)?
+    let mut tall = tall
+    let svd = blas.gesdd(&mut tall)?
+    close_list_f64(svd.singular_values.as_slice(), List.from([5.567043829755671, 2.366014158364084]))
+}
+
+priv fn close_f32(actual: f32, expected: f32) {
+    if !((actual - expected).abs() <= 5e-5 * expected.abs().max(1.0)) {
+        panic("oracle mismatch: actual {actual}, expected {expected}")
+    }
+}
+
+priv fn close_list_f32(actual: [f32], expected: List<f32>) {
+    assert_eq(actual.len(), expected.len())
+    for i in 0..actual.len() {
+        close_f32(actual[i], expected[i])
+    }
+}
+
+#[
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
+    pass_env("CARROT_TEST_BLAS_CBLAS"),
+    pass_env("CARROT_TEST_BLAS_LAPACKE"),
+]
+test "NumPy SciPy CBLAS oracle f32" {
+    let blas = optional_fixture_provider() orelse return skip("LP64 CBLAS is unavailable")
+    let x: List<f32> = List.from([2.0, -3.0, 5.0, 4.0])
+    let y: List<f32> = List.from([-1.0, 2.0, -0.5, 3.0])
+    close_f32(blas.dot_f32(x.as_slice(), y.as_slice())?, 1.5)
+    close_f32(blas.nrm2_f32(x.as_slice())?, 7.34846926)
+    close_f32(blas.asum_f32(x.as_slice())?, 14.0)
+    assert_eq(blas.iamax_f32(x.as_slice())?, Option.Some(2))?
+    let mut y_edit = y
+    blas.axpy_f32(0.6, x.as_slice(), &mut y_edit)?
+    close_list_f32(y_edit.as_slice(), List.from([0.200000048, 0.199999928, 2.5, 5.4000001]))
+    blas.scal_f32(0.3, &mut y_edit)?
+    close_list_f32(y_edit.as_slice(), List.from([0.0600000173, 0.05999998, 0.75, 1.62000012]))
+    let a = Matrix<f32>.from_list(
+        Layout.compact(2, 3, Order.RowMajor)?,
+        List.from([1.25, 2.4000001, -3.29999995, 3.0999999, -0.400000006, 1.79999995]),
+    )?
+    let input: List<f32> = List.from([1.20000005, -2.5])
+    let mut out: List<f32> = List.from([0.75, -1.25, 1.5])
+    blas.gemv_f32(0.6, &a, Transpose.Yes, input.as_slice(), 0.3, &mut out)?
+    close_list_f32(out.as_slice(), List.from([-3.52500033, 1.95300007, -4.6260004]))
+    let mut ger = a.clone()
+    let original: List<f32> = List.from([0.75, -1.25, 1.5])
+    blas.ger_f32(0.6, input.as_slice(), original.as_slice(), &mut ger)?
+    close_list_f32(ger.storage(), List.from([1.78999996, 1.5, -2.21999979, 1.9749999, 1.47500014, -0.450000048]))
+    let tri = Matrix<f32>.from_list(
+        Layout.compact(3, 3, Order.RowMajor)?,
+        List.from([1.5, -0.400000006, 2.0999999, 0.0, 3.20000005, 1.25, 0.0, 0.0, -2.70000005]),
+    )?
+    let mut tri_rhs = original
+    blas.trsv_f32(&tri, Triangle.Upper, Transpose.Yes, Diagonal.NonUnit, &mut tri_rhs)?
+    close_list_f32(tri_rhs.as_slice(), List.from([0.5, -0.32812497, -0.318576366]))
+    let product_b = Matrix<f32>.from_list(
+        Layout.compact(4, 3, Order.RowMajor)?,
+        List.from(
+            [
+                2.0999999,
+                -3.20000005,
+                5.19999981,
+                4.0999999,
+                2.79999995,
+                -2.5999999,
+                0.25,
+                1.70000005,
+                -3.0999999,
+                -9.19999981,
+                1.10000002,
+                4.19999981,
+            ],
+        ),
+    )?
+    let mut product = Matrix<f32>.from_list(
+        Layout.compact(2, 4, Order.RowMajor)?,
+        List.from([0.5, 1.25, -2.0999999, 0.25, -3.0999999, 2.79999995, 3.29999995, -1.10000002]),
+    )?
+    blas.gemm_f32(0.6, &a, Transpose.No, &product_b, Transpose.Yes, 0.3, &mut product)?
+    close_list_f32(
+        product.storage(),
+        List.from([-13.1790009, 12.6300001, 8.14350033, -13.5570002, 9.35999966, 4.98600006, -2.30099988, -13.1700001]),
+    )
+    let mut rank_k = Matrix<f32>.from_list(
+        Layout.compact(3, 3, Order.RowMajor)?,
+        List.from([2.0999999, -1.20000005, 1.29999995, 5.4000001, 2.5, -3.5999999, -6.4000001, -1.0, 2.5999999]),
+    )?
+    blas.syrk_f32(Triangle.Lower, Transpose.Yes, 0.6, &a, 0.3, &mut rank_k)?
+    close_list_f32(
+        rank_k.storage(),
+        List.from(
+            [
+                7.33350039,
+                -1.20000005,
+                1.29999995,
+                2.67600012,
+                4.30200005,
+                -3.5999999,
+                -1.04700017,
+                -5.48400068,
+                9.25799942,
+            ],
+        ),
+    )
+    let mut matrix_rhs = a
+    blas.trsm_f32(Side.Right, Triangle.Upper, Transpose.No, Diagonal.NonUnit, 0.6, &tri, &mut matrix_rhs)?
+    close_list_f32(
+        matrix_rhs.storage(),
+        List.from([0.5, 0.512500048, 1.35949063, 1.24000001, 0.0800000057, 0.601481378]),
+    )
+}
+
+#[
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
+    pass_env("CARROT_TEST_BLAS_CBLAS"),
+    pass_env("CARROT_TEST_BLAS_LAPACKE"),
+]
+test "NumPy SciPy LAPACK oracle f32" {
+    let blas = optional_fixture_provider() orelse return skip("LP64 CBLAS is unavailable")
+    if !fixture_lapack_available(&blas, "LAPACKE_sgesdd", "sgesdd$NEWLAPACK") {
+        return skip("required LP64 LAPACK routines unavailable")
+    }
+    let a = Matrix<f32>.from_list(
+        Layout.compact(3, 3, Order.ColumnMajor)?,
+        List.from([0.100000001, 2.5, 1.75, 2.5, -1.0, 4.19999981, -1.0, 3.0, 2.20000005]),
+    )?
+    let rhs = Matrix<f32>.from_list(
+        Layout.compact(3, 2, Order.ColumnMajor)?,
+        List.from([1.20000005, 0.25, -1.60000002, -2.0999999, 2.70000005, 4.0999999]),
+    )?
+    let mut original = a.clone()
+    let mut direct = rhs.clone()
+    blas.gesv_f32(&mut original, &mut direct)?
+    close_list_f32(
+        direct.storage(),
+        List.from([2.13061666, -0.325496346, -1.80067921, -2.19714355, 0.392615765, 2.86182499]),
+    )
+    let factor = blas.getrf_f32(a.clone())?
+    close_list_f32(
+        factor.factors().copy_storage().as_slice(),
+        List.from([2.5, 0.699999988, 0.0400000028, -1.0, 4.89999962, 0.51836741, 3.0, 0.100000143, -1.17183685]),
+    )
+    assert_eq(factor.pivots(), List.from([2, 3, 3]))?
+    let mut reused = rhs.clone()
+    blas.getrs_f32(&factor, Transpose.Yes, &mut reused)?
+    close_list_f32(
+        reused.storage(),
+        List.from([2.60693145, 1.21738076, -1.20236862, -5.61685801, -2.91915703, 3.29118776]),
+    )
+    let inverse = blas.getri_f32(factor)?
+    close_list_f32(
+        inverse.storage(),
+        List.from(
+            [
+                1.03099966,
+                0.017415544,
+                -0.853361189,
+                0.675722778,
+                -0.13723442,
+                -0.275513768,
+                -0.45280391,
+                0.195053995,
+                0.44235459,
+            ],
+        ),
+    )
+    close_f32(blas.determinant_f32(a)?, -14.3549995)
+    let mut positive = Matrix<f32>.from_list(
+        Layout.compact(3, 3, Order.ColumnMajor)?,
+        List.from([6.0, -2.5, 1.0, -2.5, 5.19999981, -0.899999976, 1.0, -0.899999976, 3.5]),
+    )?
+    blas.potrf_f32(Triangle.Lower, &mut positive)?
+    close_list_f32(
+        positive.storage(),
+        List.from([2.44948983, -1.0206207, 0.408248305, -2.5, 2.03919911, -0.237021148, 1.0, -0.899999976, 1.81029117]),
+    )
+    let mut positive_rhs = rhs
+    blas.potrs_f32(Triangle.Lower, &positive, &mut positive_rhs)?
+    close_list_f32(
+        positive_rhs.storage(),
+        List.from([0.336947352, 0.119611092, -0.522656381, -0.33533904, 0.604231656, 1.4226135]),
+    )
+    let tall = Matrix<f32>.from_list(
+        Layout.compact(4, 2, Order.ColumnMajor)?,
+        List.from([2.0999999, 1.0, -3.0, 4.0, 1.0, -0.5, 2.20000005, 0.300000012]),
+    )?
+    let mut qr = tall.clone()
+    let tau = blas.geqrf_f32(&mut qr)?
+    close_list_f32(tau.as_slice(), List.from([1.38081241, 1.22642696]))
+    close_list_f32(
+        qr.storage(),
+        List.from(
+            [-5.51452589, 0.131327942, -0.393983841, 0.525311768, 0.689089298, 2.38854694, -0.792828202, -0.0466566421],
+        ),
+    )
+    let mut least = tall.clone()
+    let mut least_rhs = Matrix<f32>.from_list(
+        Layout.compact(4, 1, Order.ColumnMajor)?,
+        List.from([2.29999995, 0.25, -1.60000002, 4.0999999]),
+    )?
+    blas.gels_f32(Transpose.No, &mut least, &mut least_rhs)?
+    let actual = least_rhs.storage()
+    close_list_f32(actual[0..2], List.from([0.933597624, 0.555448353]))
+    let mut symmetric = Matrix<f32>.from_list(
+        Layout.compact(3, 3, Order.ColumnMajor)?,
+        List.from([6.0, -2.5, 1.0, -2.5, 5.19999981, -0.899999976, 1.0, -0.899999976, 3.5]),
+    )?
+    let eigen = blas.syev_f32(Triangle.Lower, &mut symmetric)?
+    close_list_f32(eigen.as_slice(), List.from([3.05381966, 3.15218878, 8.4939909]))
+    let mut general = Matrix<f32>.from_list(
+        Layout.compact(3, 3, Order.ColumnMajor)?,
+        List.from([1.0, 2.0, 0.0, -2.0, 1.0, 0.0, 0.899999976, -1.60000002, 2.70000005]),
+    )?
+    let general = blas.geev_f32(&mut general)?
+    assert_eq(general.real.len(), 3)?
+    assert_eq(general.imag.len(), 3)?
+    let mut seen = 0
+    for j in 0..general.real.len() {
+        if (general.real[j] - (1.0)).abs() <= 5e-5 && (general.imag[j] - (2.0)).abs() <= 5e-5 {
+            seen = seen + 1
+        }
+    }
+    assert_eq(seen, 1)?
+    let mut seen = 0
+    for j in 0..general.real.len() {
+        if (general.real[j] - (1.0)).abs() <= 5e-5 && (general.imag[j] - (-2.0)).abs() <= 5e-5 {
+            seen = seen + 1
+        }
+    }
+    assert_eq(seen, 1)?
+    let mut seen = 0
+    for j in 0..general.real.len() {
+        if (general.real[j] - (2.70000005)).abs() <= 5e-5 && (general.imag[j] - (0.0)).abs() <= 5e-5 {
+            seen = seen + 1
+        }
+    }
+    assert_eq(seen, 1)?
+    let mut tall = tall
+    let svd = blas.gesdd_f32(&mut tall)?
+    close_list_f32(svd.singular_values.as_slice(), List.from([5.56704378, 2.36601424]))
+}

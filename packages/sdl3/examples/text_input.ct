@@ -1,0 +1,72 @@
+use std.dylib.Library
+use std.env
+
+use sdl3.{Config, Event, Rect, Session}
+
+fn main(): Result<()> {
+    env.set("SDL_VIDEO_DRIVER", "dummy")?
+    let argv = env.args()
+    assert_eq(argv.len(), 3)
+    let mut sdl = unsafe { Session.open_path(argv[1].as_str(), Config.new())? }
+    let fixture = unsafe { Library.open(argv[2].as_str())? }
+    let window = sdl.create_window("SDL input fixture", 320, 240, hidden: true)?
+    let number = sdl.window_number(window)?
+    assert(!sdl.text_input_active(window)?)
+    sdl.start_text_input(window)?
+    assert(sdl.text_input_active(window)?)
+    let anchor = Rect { x: 4, y: 8, w: 64, h: 20 }
+    assert(sdl.set_text_input_area(window, anchor, cursor: 65).is_err())
+    sdl.set_text_input_area(window, anchor, cursor: 17)?
+    unsafe {
+        let area = fixture.symbol("carrot_sdl3_test_input_area")? as c fn(u32): i32
+        let post = fixture.symbol("carrot_sdl3_test_push_input")? as c fn(u32): i32
+        assert_eq(area(number), 1)
+        assert_eq(post(number), 1)
+    }
+    let mut saved = Option<String>.None
+    let mut composition = false
+    let mut oversized = false
+    let mut wheel = false
+    let mut focus = false
+    let mut pixels = false
+    for event in sdl.events() {
+        match event {
+            Event.Text { window, text } => {
+                assert_eq(window, number)
+                saved = Option.Some(text)
+            }
+            Event.Composition { window, text, start, length } => {
+                assert_eq(window, number)
+                assert_eq(text.as_str(), "雪雪")
+                assert_eq((start, length), (1, 1))
+                composition = true
+            }
+            Event.Other(0x303) => oversized = true,
+            Event.Wheel { window, dx, dy, pointer_x, pointer_y } => {
+                assert_eq(window, number)
+                assert_eq((dx, dy), (-1.25 as f32, 2.0 as f32))
+                assert_eq((pointer_x, pointer_y), (17.5 as f32, 9.0 as f32))
+                wheel = true
+            }
+            Event.Focus { window, focused } => focus = window == number && focused,
+            Event.PixelSize(window, w, h) => {
+                if window == number && w == 640 && h == 480 {
+                    pixels = true
+                }
+            }
+            _ => {}
+        }
+    }
+    unsafe {
+        let clear = fixture.symbol("carrot_sdl3_test_clear_text")? as c fn()
+        clear()
+    }
+    assert_eq(saved.unwrap().as_str(), "é雪")
+    assert(composition && oversized && wheel && focus && pixels)
+    sdl.stop_text_input(window)?
+    assert(!sdl.text_input_active(window)?)
+    sdl.close_window(window)?
+    assert(sdl.start_text_input(window).is_err())
+    println("SDL3 text, IME composition, mouse wheel, and window events")
+    Result.Ok(())
+}

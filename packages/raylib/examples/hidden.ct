@@ -1,0 +1,49 @@
+use std.env
+
+use raylib.{MouseButton, Session, rgba}
+
+fn main(): Result<()> {
+    let argv = env.args()
+    let mut ray = unsafe {
+        if argv.len() > 1 {
+            Session.open_path(argv[1].as_str())?
+        } else {
+            Session.open()?
+        }
+    }
+    ray.open_window(160, 90, "Hidden raylib", hidden: true)?
+    ray.target_fps(60)?
+    assert(ray.key_state(-1).is_err())
+    assert(ray.gamepad_button(0, 0).is_err())
+    let key = ray.key_state(32)?
+    assert(!key.down && !key.pressed && !key.released)
+    let mouse = ray.mouse_button(MouseButton.Left)?
+    assert(!mouse.down && !mouse.pressed && !mouse.released)
+    let wheel = ray.mouse_wheel()?
+    assert_eq((wheel.x, wheel.y), (0.0 as f32, 0.0 as f32))
+    let _gamepad = ray.gamepad_button(0, 1)?
+    let image = ray.image(16, 16, rgba(220, 37, 85))?
+    let texture = ray.texture(image)?
+    for _ in 0..3 {
+        ray.draw(|frame| {
+            frame.clear(rgba(18, 19, 20))
+            frame.rectangle(4, 4, 28, 28, rgba(45, 80, 107))?
+            frame.texture(texture, 8, 8, rgba(255, 255, 255))
+        })?
+    }
+    ray.close_window()?
+    assert(ray.close_window().is_err())
+    assert(ray.close_texture(texture).is_err())
+    ray.open_window(240, 160, "Reopened raylib", hidden: true)?
+    let replacement = ray.texture(image)?
+    assert(texture != replacement)
+    let stale = ray.draw(|frame| frame.texture(texture, 8, 8, rgba(255, 255, 255)))
+    assert(stale.is_err())
+    ray.draw(|frame| {
+        frame.clear(rgba(18, 19, 20))
+        frame.texture(replacement, 10, 10, rgba(255, 255, 255))
+    })?
+    ray.close_texture(replacement)?
+    ray.close_image(image)?
+    Result.Ok(())
+}

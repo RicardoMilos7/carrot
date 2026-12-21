@@ -6,10 +6,13 @@
 //
 // The record shared by the thread and its handle is a `: C` struct behind `CPtr`, like the scheduler's.
 
+priv use anyerror.Error
 use atomic.AtomicUsize
 use channel.Channel
+priv use fmt.{Debug, Display, Formatter}
 use marker.{Send, Sync}
 use option.take
+use target.{Os, os}
 use task.cond_wait_timeout
 use time.Duration
 
@@ -23,6 +26,8 @@ priv struct ThreadState : C {
     stored: usize,
     /// The handle is gone: nobody will read the result.
     detached: usize,
+    /// Published once by a dedicated worker and cleared before native completion. The lock protects its liveness.
+    native: usize,
     /// Owners of the record: the running thread until it returns, and the handle until it is joined or dropped.
     refs: usize,
 }
@@ -42,7 +47,11 @@ priv fn init_none<T>(slot: CPtr<Option<T>>) {
 }
 
 /// Allocates and initializes a `ThreadState` record followed by an `Option<T>` result slot.
-priv fn new_thread_state<T>(): CPtr<ThreadState> {
+priv const NATIVE_PENDING: usize = 0
+priv const NATIVE_UNAVAILABLE: usize = usize.MAX
+priv const AFFINITY_WORDS: usize = 64
+
+priv fn new_thread_state<T>(dedicated: bool): CPtr<ThreadState> {
     unsafe {
         let st = __alloc(ThreadState.size() + Option<T>.size(), 8) as CPtr<ThreadState>
         (*st).lock = __mutex_new()
@@ -50,6 +59,11 @@ priv fn new_thread_state<T>(): CPtr<ThreadState> {
         (*st).done = 0
         (*st).stored = 0
         (*st).detached = 0
+        (*st).native = if dedicated && (os == Os.Linux || os == Os.Windows) {
+            NATIVE_PENDING
+        } else {
+            NATIVE_UNAVAILABLE
+        }
         (*st).refs = 2
         let slot = ((st as CPtr<u8>) + ThreadState.size()) as CPtr<Option<T>>
         init_none(slot)
@@ -67,6 +81,7 @@ priv fn finish_thread_state<T>(st: CPtr<ThreadState>, value: T) {
             *slot = Option.Some(value)
             (*st).stored = 1
         }
+        (*st).native = NATIVE_UNAVAILABLE
         (*st).done = 1
         (*st).refs = (*st).refs - 1
         let last = (*st).refs == 0
@@ -86,8 +101,9 @@ priv fn finish_thread_state<T>(st: CPtr<ThreadState>, value: T) {
 /// assert_eq(handle.join(), String.from("hi"))
 /// ```
 struct Thread<T> {
-    state: CPtr<u8>,
-    joined: bool,
+    priv state: CPtr<u8>,
+    priv joined: bool,
+    priv dedicated: bool,
 }
 
 /// Runs `f` on a new operating-system thread and returns its handle. The closure moves its captures into the thread,
@@ -99,13 +115,16 @@ struct Thread<T> {
 /// ```
 fn spawn<T: Send, F: FnOnce(): T + Send>(f: F): Thread<T> {
     unsafe {
-        let st = new_thread_state<T>()
+        let st = new_thread_state<T>(true)
         __thread_start(|| {
+            if os == Os.Linux || os == Os.Windows {
+                publish_native_thread(st)
+            }
             let value: T = call_once(f)
             tls_cleanup_current_thread()
             finish_thread_state(st, value)
         })
-        Thread { state: st as CPtr<u8>, joined: false }
+        Thread { state: st as CPtr<u8>, joined: false, dedicated: true }
     }
 }
 
@@ -144,6 +163,147 @@ fn available_parallelism(): usize {
 /// ```
 fn yield_now() {
     unsafe { __thread_yield() }
+}
+
+/// A native affinity operation on a dedicated thread could not be completed.
+///
+/// ```
+/// let mut completed = thread.spawn(|| 42)
+/// assert_eq(completed.join_timeout(time.Duration.from_secs(5)), Option.Some(42))
+/// if target.os == target.Os.Linux || target.os == target.Os.Windows {
+///     assert(completed.read_native_affinity().err() == Option.Some(thread.NativeAffinityError.Finished))
+/// }
+/// ```
+error enum NativeAffinityError : Copy, Clone, Eq, Debug {
+    /// This platform or handle kind cannot target a dedicated OS thread.
+    Unsupported "this thread does not support native affinity",
+    /// The dedicated thread already returned (including joined handles).
+    Finished "the thread already finished",
+    /// The request was empty or spanned more than one Windows processor group.
+    InvalidMask "invalid native affinity CPU mask",
+    /// The operating system rejected the operation.
+    System "the operating system refused the affinity request",
+}
+
+priv struct ThreadGroupAffinity : C {
+    mask: u64,
+    group: u16,
+    reserved: [u16; 3],
+}
+
+c {
+    priv fn pthread_self(): usize
+    priv fn pthread_getaffinity_np(thread: usize, size: usize, mask: CPtr<u64>): i32
+    priv fn pthread_setaffinity_np(thread: usize, size: usize, mask: CPtr<u64>): i32
+    priv fn GetCurrentThreadId(): u32
+    priv fn OpenThread(access: u32, inherit: i32, id: u32): isize
+    priv fn CloseHandle(handle: isize): i32
+    priv fn GetThreadGroupAffinity(handle: isize, mask: CPtr<ThreadGroupAffinity>): i32
+    priv fn SetThreadGroupAffinity(
+        handle: isize,
+        mask: CPtr<ThreadGroupAffinity>,
+        before: CPtr<ThreadGroupAffinity>,
+    ): i32
+}
+
+/// Publish before running user code. The only consumers hold the same lock as completion, so a native ID cannot
+/// be reused between checking liveness and the native operation.
+priv fn publish_native_thread(st: CPtr<ThreadState>) {
+    unsafe {
+        let handle = if os == Os.Linux {
+            pthread_self()
+        } else if os == Os.Windows {
+            GetCurrentThreadId() as usize
+        } else {
+            NATIVE_UNAVAILABLE
+        }
+        __mutex_lock((*st).lock)
+        (*st).native = handle
+        __cond_broadcast((*st).done_cv)
+        __mutex_unlock((*st).lock)
+    }
+}
+
+priv fn group_for(mask: &[u64; AFFINITY_WORDS]): Result<ThreadGroupAffinity, NativeAffinityError> {
+    let mut group = ThreadGroupAffinity { mask: 0, group: 0, reserved: [0; 3] }
+    for i in 0..AFFINITY_WORDS {
+        if mask[i] != 0 {
+            if group.mask != 0 {
+                return Result.Err(NativeAffinityError.InvalidMask)
+            }
+            group.mask = mask[i]
+            group.group = i as u16
+        }
+    }
+    if group.mask == 0 {
+        Result.Err(NativeAffinityError.InvalidMask)
+    } else {
+        Result.Ok(group)
+    }
+}
+
+priv fn read_native_mask(id: usize): Result<[u64; AFFINITY_WORDS], NativeAffinityError> {
+    if os == Os.Linux {
+        let mut mask: [u64; AFFINITY_WORDS] = [0; AFFINITY_WORDS]
+        let status = unsafe { pthread_getaffinity_np(id, AFFINITY_WORDS * u64.size(), (&mut mask[0]) as CPtr<u64>) }
+        if status != 0 {
+            return Result.Err(NativeAffinityError.System)
+        }
+        Result.Ok(mask)
+    } else if os == Os.Windows {
+        let mut group = ThreadGroupAffinity { mask: 0, group: 0, reserved: [0; 3] }
+        let status = unsafe {
+            // THREAD_QUERY_LIMITED_INFORMATION. The handle is never shared or retained.
+            let handle = OpenThread(0x0800, 0, id as u32)
+            if handle == 0 {
+                return Result.Err(NativeAffinityError.System)
+            }
+            let result = GetThreadGroupAffinity(handle, (&mut group) as CPtr<ThreadGroupAffinity>)
+            let _ = CloseHandle(handle)
+            result
+        }
+        if status == 0 {
+            return Result.Err(NativeAffinityError.System)
+        }
+        if group.group as usize >= AFFINITY_WORDS {
+            return Result.Err(NativeAffinityError.Unsupported)
+        }
+        let mut mask: [u64; AFFINITY_WORDS] = [0; AFFINITY_WORDS]
+        mask[group.group as usize] = group.mask
+        Result.Ok(mask)
+    } else {
+        Result.Err(NativeAffinityError.Unsupported)
+    }
+}
+
+priv fn write_native_mask(id: usize, mask: &[u64; AFFINITY_WORDS]): Result<(), NativeAffinityError> {
+    if os == Os.Linux {
+        if mask.iter().all(|word| word == 0) {
+            return Result.Err(NativeAffinityError.InvalidMask)
+        }
+        let status = unsafe { pthread_setaffinity_np(id, AFFINITY_WORDS * u64.size(), (&mask[0]) as CPtr<u64>) }
+        if status != 0 {
+            return Result.Err(NativeAffinityError.System)
+        }
+    } else if os == Os.Windows {
+        let mut group = group_for(mask)?
+        let status = unsafe {
+            // THREAD_SET_INFORMATION, required by SetThreadGroupAffinity.
+            let handle = OpenThread(0x0020, 0, id as u32)
+            if handle == 0 {
+                return Result.Err(NativeAffinityError.System)
+            }
+            let result = SetThreadGroupAffinity(handle, (&mut group) as CPtr<ThreadGroupAffinity>, CPtr.null())
+            let _ = CloseHandle(handle)
+            result
+        }
+        if status == 0 {
+            return Result.Err(NativeAffinityError.System)
+        }
+    } else {
+        return Result.Err(NativeAffinityError.Unsupported)
+    }
+    Result.Ok(())
 }
 
 Thread<T> {
@@ -265,6 +425,63 @@ Thread<T> {
                 Option.Some(v) => Option.Some(v),
                 Option.None => panic("thread: it finished without a result"),
             }
+        }
+    }
+
+    /// Snapshot the Linux or Windows affinity mask of an active dedicated thread. On Windows only the primary
+    /// processor group is returned; the word index is the group number. ThreadPool jobs and other platforms
+    /// return `Unsupported`. Use the `affinity` package for a higher-level CPU set interface.
+    ///
+    /// ```
+    /// let pool = thread.pool(1)
+    /// let job = pool.submit(|| 42)
+    /// assert(job.read_native_affinity().err() == Option.Some(thread.NativeAffinityError.Unsupported))
+    /// assert_eq(job.join(), 42)
+    /// ```
+    fn read_native_affinity(&self): Result<[u64; 64], NativeAffinityError> {
+        self.with_native_affinity(|id| read_native_mask(id))
+    }
+
+    /// Set the Linux or Windows affinity mask of an active dedicated thread. On Windows a request must have
+    /// exactly one selected group. On Linux the kernel may intersect it with the allowed CPU set.
+    ///
+    /// ```
+    /// let pool = thread.pool(1)
+    /// let job = pool.submit(|| 42)
+    /// assert(job.set_native_affinity(&[0 as u64; 64]).err() == Option.Some(thread.NativeAffinityError.Unsupported))
+    /// assert_eq(job.join(), 42)
+    /// ```
+    fn set_native_affinity(&self, mask: &[u64; 64]): Result<(), NativeAffinityError> {
+        self.with_native_affinity(|id| write_native_mask(id, &*mask))
+    }
+
+    // Only the two short native operations run under this lock. Both consume the raw ID synchronously, and
+    // the callback must remain private. A not-yet-started thread publishes before invoking its body.
+    priv fn with_native_affinity<R, F: FnOnce(usize): Result<R, NativeAffinityError>>(&self, f: F): Result<
+        R,
+        NativeAffinityError,
+    > {
+        if !self.dedicated || (os != Os.Linux && os != Os.Windows) {
+            return Result.Err(NativeAffinityError.Unsupported)
+        }
+        if self.joined {
+            return Result.Err(NativeAffinityError.Finished)
+        }
+        unsafe {
+            let st = self.state as CPtr<ThreadState>
+            __mutex_lock((*st).lock)
+            while (*st).native == NATIVE_PENDING && (*st).done == 0 {
+                __cond_wait((*st).done_cv, (*st).lock)
+            }
+            let result: Result<R, NativeAffinityError> = if (*st).done != 0 {
+                Result.Err(NativeAffinityError.Finished)
+            } else if (*st).native == NATIVE_UNAVAILABLE {
+                Result.Err(NativeAffinityError.Unsupported)
+            } else {
+                f((*st).native)
+            }
+            __mutex_unlock((*st).lock)
+            result
         }
     }
 
@@ -662,12 +879,12 @@ ThreadPool {
     fn submit<T: Send, F: FnOnce(): T + Send>(&self, f: F): Thread<T> {
         unsafe {
             let p = self.state as CPtr<PoolState>
-            let st = new_thread_state<T>()
+            let st = new_thread_state<T>(false)
             pool_enqueue(p, || {
                 let value: T = call_once(f)
                 finish_thread_state(st, value)
             })
-            Thread { state: st as CPtr<u8>, joined: false }
+            Thread { state: st as CPtr<u8>, joined: false, dedicated: false }
         }
     }
 

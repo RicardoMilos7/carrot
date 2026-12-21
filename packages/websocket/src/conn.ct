@@ -1,10 +1,15 @@
+priv use std.io.IoError
+priv use std.mem.replace
+
 priv use http.{ParseMode, find_head_end_mode}
+priv use tls.{ClientConfig, TlsStream}
 
 // WebSocket connection, message framing, ping/pong, close handshake, and client/server entry points.
 
 priv use errors.{WsError}
 priv use frame.{CloseCode, CloseFrame, Frame, Opcode, decode_frame, encode_frame}
 priv use handshake.{
+    WsUrl,
     build_client_request,
     build_server_response,
     generate_key,
@@ -61,12 +66,84 @@ priv fn random_mask(): [u8; 4] {
     ]
 }
 
+priv enum WsStream {
+    Tcp(TcpStream),
+    Tls(TlsStream),
+    Detached,
+}
+
+WsStream : Read {
+    fn read(&mut self, out: &mut List<u8>, limit: usize): Result<usize, IoError> {
+        match replace(self, WsStream.Detached) {
+            WsStream.Tcp(stream) => {
+                let mut stream = stream
+                let read = stream.read(out, limit)
+                *self = WsStream.Tcp(stream)
+                read
+            }
+            WsStream.Tls(stream) => {
+                let mut stream = stream
+                let read = stream.read(out, limit)
+                *self = WsStream.Tls(stream)
+                read
+            }
+            WsStream.Detached => Result.Err(IoError.InvalidData),
+        }
+    }
+}
+
+WsStream {
+    priv fn set_read_timeout(&mut self, timeout: Option<Duration>) {
+        match replace(self, WsStream.Detached) {
+            WsStream.Tcp(stream) => {
+                let mut stream = stream
+                stream.set_read_timeout(timeout)
+                *self = WsStream.Tcp(stream)
+            }
+            WsStream.Tls(stream) => {
+                let mut stream = stream
+                stream.set_read_timeout(timeout)
+                *self = WsStream.Tls(stream)
+            }
+            WsStream.Detached => {}
+        }
+    }
+
+    priv fn send_all(&mut self, data: [u8], op: str): Result<(), WsError> {
+        match replace(self, WsStream.Detached) {
+            WsStream.Tcp(stream) => {
+                let mut stream = stream
+                let sent = write_all_flushed(&mut stream, data, op)
+                *self = WsStream.Tcp(stream)
+                sent
+            }
+            WsStream.Tls(stream) => {
+                let mut stream = stream
+                let sent = write_all_flushed(&mut stream, data, op)
+                *self = WsStream.Tls(stream)
+                sent
+            }
+            WsStream.Detached => Result.Err(WsError.ConnectionClosed),
+        }
+    }
+}
+
+priv fn write_all_flushed<W: Write>(stream: &mut W, data: [u8], op: str): Result<(), WsError> {
+    stream.write_all(data).map_err(|why| tls_io_error(op, format("{why}")))?
+    stream.flush().map_err(|why| tls_io_error(op, format("{why}")))
+}
+
 /// Reads from `stream` into `buf` until `\r\n\r\n` is found (up to 64 KiB) and returns `(head_end, body_start)`.
-priv fn read_http_head(stream: &mut TcpStream, buf: &mut List<u8>): Result<(usize, usize), WsError> {
+priv fn read_http_head(stream: &mut WsStream, buf: &mut List<u8>): Result<(usize, usize), WsError> {
     let max_head: usize = 65536
     loop {
         match find_head_end_mode(&*buf, ParseMode.Strict) {
-            Option.Some(bounds) => return Result.Ok(bounds),
+            Option.Some(bounds) => {
+                if bounds.0 + bounds.1 > max_head {
+                    return Result.Err(WsError.HandshakeFailed("HTTP handshake header exceeds 64 KiB".to_string()))
+                }
+                return Result.Ok(bounds)
+            }
             Option.None => {}
         }
         if buf.len() >= max_head {
@@ -97,9 +174,9 @@ priv fn consume_prefix(buf: &mut List<u8>, count: usize) {
     *buf = rest
 }
 
-/// A live RFC 6455 WebSocket connection over a `TcpStream`.
+/// A live RFC 6455 WebSocket connection over TCP or TLS.
 struct WebSocket {
-    priv stream: TcpStream,
+    priv stream: WsStream,
     priv read_buf: List<u8>,
     priv role: Role,
     priv config: WsConfig,
@@ -125,7 +202,7 @@ WebSocket {
         self.role
     }
 
-    /// Sets the read timeout on the underlying TCP stream.
+    /// Sets the read timeout on the underlying TCP or TLS stream.
     fn set_read_timeout(&mut self, timeout: Option<Duration>) {
         self.stream.set_read_timeout(timeout)
     }
@@ -138,10 +215,7 @@ WebSocket {
         }
         let frame = Frame { fin, opcode, mask, payload }
         let wire = encode_frame(&frame)
-        match self.stream.write_all(wire.as_slice()) {
-            Result.Ok(()) => Result.Ok(()),
-            Result.Err(e) => Result.Err(WsError.Io { op: "writing frame".to_string(), reason: format("{}", e) }),
-        }
+        self.stream.send_all(wire.as_slice(), "writing frame")
     }
 
     /// Reads the next complete frame from the stream and validates its masking bit for this role.
@@ -360,39 +434,112 @@ WebSocket {
     }
 }
 
-/// Connects to a `ws://` URL using default configuration.
+/// Connects to a ws:// or wss:// endpoint using defaults and system trust.
 fn connect(url: str): Result<WebSocket, WsError> {
     connect_with_config(url, WsConfig.default())
 }
 
-/// Connects to a `ws://` URL with custom `WsConfig`.
+/// Connects to ws:// or wss://, verifying the TLS peer with system trust for
+/// wss://. A configured read timeout also limits connect and write waits.
 fn connect_with_config(url: str, config: WsConfig): Result<WebSocket, WsError> {
     let parsed = parse_ws_url(url)?
-    let mut stream = match TcpStream.connect(parsed.addr().as_str()) {
-        Result.Ok(s) => s,
-        Result.Err(e) => return Result.Err(
-            WsError.Io { op: format("connecting to {}", parsed.addr()), reason: format("{}", e) },
-        ),
+    if parsed.scheme == "wss" {
+        let trust = ClientConfig.new().map_err(|why| tls_io_error("loading system TLS trust", format("{why}")))?
+        connect_secure(parsed, config, &trust)
+    } else {
+        let tcp = connect_tcp(&parsed, config.read_timeout)?
+        client_upgrade(WsStream.Tcp(tcp), parsed, config)
     }
-    if config.read_timeout.is_some() {
-        stream.set_read_timeout(config.read_timeout)
-    }
+}
 
+/// Opens wss:// using an explicit trust configuration. The URL hostname is
+/// the verified peer identity. Plain ws:// and disabled verification fail
+/// before opening a socket; there is no fallback to plaintext.
+/// ```
+/// # use websocket
+/// # use tls.ClientConfig
+/// let config = ClientConfig.new().unwrap()
+/// assert(websocket.connect_wss("ws://127.0.0.1:1/", websocket.WsConfig.default(), &config).is_err())
+/// ```
+fn connect_wss(url: str, config: WsConfig, trust: &ClientConfig): Result<WebSocket, WsError> {
+    let parsed = parse_ws_url(url)?
+    if parsed.scheme != "wss" {
+        return Result.Err(WsError.InvalidUrl("connect_wss requires a wss:// endpoint".to_string()))
+    }
+    connect_secure(parsed, config, trust)
+}
+
+priv fn tls_io_error(op: str, reason: String): WsError {
+    WsError.Io { op: op.to_string(), reason }
+}
+
+priv fn connect_tcp(url: &WsUrl, timeout: Option<Duration>): Result<TcpStream, WsError> {
+    let address = url.addr()
+    let result = match timeout {
+        Option.Some(duration) => TcpStream.connect_timeout(address.as_str(), duration),
+        Option.None => TcpStream.connect(address.as_str()),
+    }
+    let mut tcp = result.map_err(|why| tls_io_error("connecting WebSocket TCP", format("{why}")))?
+    tcp.set_read_timeout(timeout)
+    tcp.set_write_timeout(timeout)
+    Result.Ok(tcp)
+}
+
+priv fn connect_secure(parsed: WsUrl, config: WsConfig, trust: &ClientConfig): Result<WebSocket, WsError> {
+    if trust.skips_verification() {
+        return Result.Err(WsError.HandshakeFailed("verified TLS is required for wss://".to_string()))
+    }
+    let tcp = connect_tcp(&parsed, config.read_timeout)?
+    let name = parsed.host.as_str()
+    let name = if name.starts_with("[") { name[1..name.len() - 1] } else { name }
+    let stream = TlsStream
+        .connect(tcp, name, trust)
+        .map_err(|why| tls_io_error("negotiating WebSocket TLS", format("{why}")))?
+    check_tls_http_protocol(&stream)?
+    client_upgrade(WsStream.Tls(stream), parsed, config)
+}
+
+priv fn check_tls_http_protocol(stream: &TlsStream): Result<(), WsError> {
+    if let Option.Some(protocol) = stream.alpn_protocol() {
+        if protocol != "http/1.1" {
+            return Result.Err(WsError.HandshakeFailed("WebSocket upgrade requires HTTP/1.1".to_string()))
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn validate_protocols(protocols: [String]): Result<(), WsError> {
+    if protocols.len() > 64 {
+        return Result.Err(WsError.HandshakeFailed("too many WebSocket subprotocols".to_string()))
+    }
+    for name in protocols {
+        if name.len() == 0 || name.len() > 256 {
+            return Result.Err(WsError.HandshakeFailed("invalid WebSocket subprotocol".to_string()))
+        }
+        for b in name.as_bytes() {
+            if !(
+                (b >= 48 && b <= 57)
+                    || (b >= 65 && b <= 90)
+                    || (b >= 97 && b <= 122)
+                    || "!#$%&'*+-.^_`|~".as_bytes().contains(&b)
+            ) {
+                return Result.Err(WsError.HandshakeFailed("invalid WebSocket subprotocol".to_string()))
+            }
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn client_upgrade(stream: WsStream, parsed: WsUrl, config: WsConfig): Result<WebSocket, WsError> {
+    validate_protocols(config.protocols.as_slice())?
+    let mut stream = stream
     let key = generate_key()
     let (req_bytes, client_hs) = build_client_request(&parsed, key.as_str(), config.protocols.as_slice())
-    match stream.write_all(req_bytes.as_slice()) {
-        Result.Ok(()) => {}
-        Result.Err(e) => return Result.Err(
-            WsError.Io { op: "writing handshake request".to_string(), reason: format("{}", e) },
-        ),
-    }
-
+    stream.send_all(req_bytes.as_slice(), "writing handshake request")?
     let mut read_buf = List<u8>.new()
     let (head_end, sep_len) = read_http_head(&mut stream, &mut read_buf)?
-    let body_start = head_end + sep_len
-    let negotiated = validate_server_response(read_buf.as_slice()[0..body_start], &client_hs)?
-    consume_prefix(&mut read_buf, body_start)
-
+    let negotiated = validate_server_response(read_buf.as_slice()[0..head_end + sep_len], &client_hs)?
+    consume_prefix(&mut read_buf, head_end + sep_len)
     Result.Ok(WebSocket {
         stream,
         read_buf,
@@ -412,6 +559,25 @@ fn accept(stream: TcpStream): Result<WebSocket, WsError> {
 
 /// Accepts a WebSocket connection on an incoming `TcpStream` with custom `WsConfig`.
 fn accept_with_config(stream: TcpStream, config: WsConfig): Result<WebSocket, WsError> {
+    server_upgrade(WsStream.Tcp(stream), config)
+}
+
+/// Upgrades an already-negotiated server TLS stream without changing its trust
+/// policy. Handshake I/O uses the supplied WebSocket read timeout when present.
+/// ```,no_run
+/// # use websocket
+/// # use tls.TlsStream
+/// fn upgrade(stream: TlsStream): Result<websocket.WebSocket, websocket.WsError> {
+///     websocket.accept_tls(stream, websocket.WsConfig.default())
+/// }
+/// ```
+fn accept_tls(stream: TlsStream, config: WsConfig): Result<WebSocket, WsError> {
+    check_tls_http_protocol(&stream)?
+    server_upgrade(WsStream.Tls(stream), config)
+}
+
+priv fn server_upgrade(stream: WsStream, config: WsConfig): Result<WebSocket, WsError> {
+    validate_protocols(config.protocols.as_slice())?
     let mut stream = stream
     if config.read_timeout.is_some() {
         stream.set_read_timeout(config.read_timeout)
@@ -440,12 +606,7 @@ fn accept_with_config(stream: TcpStream, config: WsConfig): Result<WebSocket, Ws
         Option.Some(p) => build_server_response(server_hs.accept.as_str(), Option.Some(p.as_str())),
         Option.None => build_server_response(server_hs.accept.as_str(), Option.None),
     }
-    match stream.write_all(resp_bytes.as_slice()) {
-        Result.Ok(()) => {}
-        Result.Err(e) => return Result.Err(
-            WsError.Io { op: "writing handshake response".to_string(), reason: format("{}", e) },
-        ),
-    }
+    stream.send_all(resp_bytes.as_slice(), "writing handshake response")?
 
     Result.Ok(WebSocket {
         stream,

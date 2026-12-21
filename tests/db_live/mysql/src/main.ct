@@ -2,7 +2,7 @@
 // runs it with CARROT_TEST_MYSQL set to a URL of a user that may create tables and users; the output is compared with
 // tests/db_live/mysql.out, the same for both servers.
 
-use db.{Connection, DbError, Pool, PoolConfig, Value}
+use db.{Connection, DbError, Dialect, Pool, PoolConfig, Value, capture_schema, validate_sql}
 use mysql
 use mysql.{Config, TlsMode}
 
@@ -25,6 +25,10 @@ fn main(): Result<()> {
     client.batch(
         "DROP TABLE IF EXISTS carrot_people; CREATE TABLE carrot_people (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(50) NOT NULL UNIQUE, age TINYINT, visits INT UNSIGNED, big BIGINT UNSIGNED, score DOUBLE, ratio FLOAT, balance DECIMAL(10,2), photo BLOB, born DATE, seen DATETIME(6), lasted TIME) CHARACTER SET utf8mb4",
     )?
+
+    let schema = capture_schema(&mut client, Dialect.Mysql)?
+    assert(schema.contains("carrot_people\tname\n"))
+    validate_sql(schema.as_str(), "SELECT name FROM carrot_people WHERE id = ?", Dialect.Mysql)?
 
     // a prepared insert with every kind of parameter (MY4, MY5)
     let done = client.execute(

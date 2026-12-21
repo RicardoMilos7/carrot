@@ -1,0 +1,2811 @@
+//! Permission-preserving CoreBluetooth adapter snapshots and owned central scans.
+priv use std.channel.{TryRecv, TrySend}
+priv use std.dylib.Library
+priv use std.target.{Arch, Os, arch, os}
+priv use std.thread.spawn
+priv use std.time.{Duration, Instant, sleep}
+
+priv use bluetooth.{Advertisement, ManufacturerData, ServiceData, Uuid, parse_uuid, uuid16}
+priv use bluez.{BluetoothError, ScanFilter}
+
+priv type Handle = CPtr<CVoid>
+
+priv struct Objc : Copy {
+    class: c fn(CPtr<CChar>): Handle,
+    sel: c fn(CPtr<CChar>): Handle,
+    method: c fn(Handle, Handle): Handle,
+    send: Handle,
+}
+
+priv fn unavailable(message: str): BluetoothError {
+    BluetoothError.NativeUnavailable(message.to_string())
+}
+
+priv fn load(path: str): Result<Library, BluetoothError> {
+    Library.open(path).map_err(|why| BluetoothError.NativeUnavailable(format("{why}")))
+}
+
+priv unsafe fn symbol(lib: &Library, name: str): Result<Handle, BluetoothError> {
+    let value = lib.symbol(name).map_err(|why| BluetoothError.NativeUnavailable(format("{why}")))?
+    if value.is_null() {
+        return Result.Err(unavailable(name))
+    }
+    Result.Ok(value)
+}
+
+priv unsafe fn class(objc: Objc, name: str): Handle {
+    let c_name = CString.from(name)
+    (objc.class)(c_name.as_ptr())
+}
+
+priv unsafe fn selector(objc: Objc, name: str): Handle {
+    let c_name = CString.from(name)
+    (objc.sel)(c_name.as_ptr())
+}
+
+// CBManagerAuthorization : NSInteger. A new or denied app must not create
+// a CBCentralManager just to inspect the adapter.
+priv fn already_authorized(raw: isize): Result<bool, BluetoothError> {
+    match raw {
+        0 | 1 | 2 => Result.Ok(false),
+        3 => Result.Ok(true),
+        _ => Result.Err(unavailable("CoreBluetooth returned an unknown authorization state")),
+    }
+}
+
+priv fn adapter_state(raw: isize): Result<i32, BluetoothError> {
+    if raw < 0 || raw > 5 {
+        return Result.Err(unavailable("CoreBluetooth returned an unknown manager state"))
+    }
+    Result.Ok(raw as i32)
+}
+
+priv struct Context : C {
+    send: Handle,
+    queue: Handle,
+    pool_class: Handle,
+    central_class: Handle,
+    dictionary_class: Handle,
+    number_class: Handle,
+    no_power_alert_key: Handle,
+    alloc_sel: Handle,
+    pool_new_sel: Handle,
+    pool_drain_sel: Handle,
+    init_sel: Handle,
+    state_sel: Handle,
+    release_sel: Handle,
+    number_sel: Handle,
+    dictionary_sel: Handle,
+    object: Handle,
+    state: isize,
+}
+
+// dispatch_sync_f keeps this stack-owned context valid. No delegate is installed:
+// CoreBluetooth does not retain a Carrot callback or a pointer to this context.
+priv c fn start_probe(context: Handle) {
+    unsafe {
+        let c = context as CPtr<Context>
+        let send0 = (*c).send as c fn(Handle, Handle): Handle
+        let integer = (*c).send as c fn(Handle, Handle, i32): Handle
+        let dictionary = (*c).send as c fn(Handle, Handle, Handle, Handle): Handle
+        let initialize = (*c).send as c fn(Handle, Handle, Handle, Handle, Handle): Handle
+        let action = (*c).send as c fn(Handle, Handle)
+        let pool = send0((*c).pool_class, (*c).pool_new_sel)
+        let number = integer((*c).number_class, (*c).number_sel, 0)
+        let options = dictionary((*c).dictionary_class, (*c).dictionary_sel, number, (*c).no_power_alert_key)
+        if !pool.is_null() && !number.is_null() && !options.is_null() {
+            let allocation = send0((*c).central_class, (*c).alloc_sel)
+            (*c).object = initialize(allocation, (*c).init_sel, CPtr.null(), (*c).queue, options)
+        }
+        action(pool, (*c).pool_drain_sel)
+    }
+}
+
+priv c fn snapshot_probe(context: Handle) {
+    unsafe {
+        let c = context as CPtr<Context>
+        let read = (*c).send as c fn(Handle, Handle): isize
+        (*c).state = read((*c).object, (*c).state_sel)
+    }
+}
+
+priv c fn finish_probe(context: Handle) {
+    unsafe {
+        let c = context as CPtr<Context>
+        let send0 = (*c).send as c fn(Handle, Handle): Handle
+        let action = (*c).send as c fn(Handle, Handle)
+        let pool = send0((*c).pool_class, (*c).pool_new_sel)
+        action((*c).object, (*c).release_sel)
+        (*c).object = CPtr.null()
+        action(pool, (*c).pool_drain_sel)
+    }
+}
+
+// Read the OS privacy metadata on the already-authorized path before any
+// manager construction. Do not initialize a manager in a process missing
+// the usage description, even when the OS reports an earlier grant.
+priv unsafe fn has_usage_description(objc: Objc, pool_class: Handle): bool {
+    let bundle_class = class(objc, "NSBundle")
+    let string_class = class(objc, "NSString")
+    let send0 = objc.send as c fn(Handle, Handle): Handle
+    let with_key = objc.send as c fn(Handle, Handle, Handle): Handle
+    let make_string = objc.send as c fn(Handle, Handle, CPtr<CChar>): Handle
+    let length = objc.send as c fn(Handle, Handle): usize
+    let action = objc.send as c fn(Handle, Handle)
+    let pool = send0(pool_class, selector(objc, "new"))
+    if pool.is_null() {
+        return false
+    }
+    let bundle = send0(bundle_class, selector(objc, "mainBundle"))
+    let key = CString.from("NSBluetoothAlwaysUsageDescription")
+    let name = make_string(string_class, selector(objc, "stringWithUTF8String:"), key.as_ptr())
+    let value = with_key(bundle, selector(objc, "objectForInfoDictionaryKey:"), name)
+    // The macOS Objective-C BOOL ABI is signed char on Intel and bool on
+    // arm64. Neither NSString's layout nor a CF toll-free cast is assumed.
+    let type_selector = selector(objc, "isKindOfClass:")
+    let is_text = if arch == Arch.Aarch64 {
+        let is_type = objc.send as c fn(Handle, Handle, Handle): u8
+        is_type(value, type_selector, string_class) != 0
+    } else {
+        let is_type = objc.send as c fn(Handle, Handle, Handle): i8
+        is_type(value, type_selector, string_class) != 0
+    }
+    let present = is_text && length(value, selector(objc, "length")) > 0
+    action(pool, selector(objc, "drain"))
+    present
+}
+
+priv unsafe fn state_on_macos(timeout_ms: u32): Result<i32, BluetoothError> {
+    let objc_lib = load("/usr/lib/libobjc.A.dylib")?
+    let framework = load("/System/Library/Frameworks/CoreBluetooth.framework/CoreBluetooth")?
+    let dispatch = load("/usr/lib/system/libdispatch.dylib")?
+    let queue_create = symbol(&dispatch, "dispatch_queue_create")? as c fn(CPtr<CChar>, Handle): Handle
+    let sync = symbol(&dispatch, "dispatch_sync_f")? as c fn(Handle, Handle, c fn(Handle))
+    let release_queue = symbol(&dispatch, "dispatch_release")? as c fn(Handle)
+    let objc = Objc {
+        class: symbol(&objc_lib, "objc_getClass")? as c fn(CPtr<CChar>): Handle,
+        sel: symbol(&objc_lib, "sel_registerName")? as c fn(CPtr<CChar>): Handle,
+        method: symbol(&objc_lib, "class_getClassMethod")? as c fn(Handle, Handle): Handle,
+        send: symbol(&objc_lib, "objc_msgSend")?,
+    }
+    let central = class(objc, "CBCentralManager")
+    let manager = class(objc, "CBManager")
+    let auth_selector = selector(objc, "authorization")
+    if central.is_null() || manager.is_null() || (objc.method)(manager, auth_selector).is_null() {
+        return Result.Err(unavailable("CoreBluetooth class authorization API is unavailable"))
+    }
+    let read = objc.send as c fn(Handle, Handle): isize
+    if !already_authorized(read(manager, auth_selector))? {
+        return Result.Ok(3) // CBManagerStateUnauthorized
+    }
+    let pool = class(objc, "NSAutoreleasePool")
+    let dictionary = class(objc, "NSDictionary")
+    let number = class(objc, "NSNumber")
+    if pool.is_null() || dictionary.is_null() || number.is_null() {
+        return Result.Err(unavailable("Foundation classes are unavailable"))
+    }
+    if !has_usage_description(objc, pool) {
+        return Result.Err(unavailable("set NSBluetoothAlwaysUsageDescription in the application's Info.plist"))
+    }
+    let key_pointer = symbol(&framework, "CBCentralManagerOptionShowPowerAlertKey")? as CPtr<Handle>
+    let key = *key_pointer
+    if key.is_null() {
+        return Result.Err(unavailable("CoreBluetooth power-alert option is unavailable"))
+    }
+    let label = CString.from("org.carrot.bluetooth.adapter-state")
+    let queue = queue_create(label.as_ptr(), CPtr.null())
+    if queue.is_null() {
+        return Result.Err(unavailable("could not create the CoreBluetooth serial dispatch queue"))
+    }
+    let mut context = Context {
+        send: objc.send,
+        queue,
+        pool_class: pool,
+        central_class: central,
+        dictionary_class: dictionary,
+        number_class: number,
+        no_power_alert_key: key,
+        alloc_sel: selector(objc, "alloc"),
+        pool_new_sel: selector(objc, "new"),
+        pool_drain_sel: selector(objc, "drain"),
+        init_sel: selector(objc, "initWithDelegate:queue:options:"),
+        state_sel: selector(objc, "state"),
+        release_sel: selector(objc, "release"),
+        number_sel: selector(objc, "numberWithInt:"),
+        dictionary_sel: selector(objc, "dictionaryWithObject:forKey:"),
+        object: CPtr.null(),
+        state: 0,
+    }
+    sync(queue, (&mut context) as Handle, start_probe)
+    if context.object.is_null() {
+        release_queue(queue)
+        return Result.Err(unavailable("could not initialize CBCentralManager"))
+    }
+    let start = Instant.now()
+    let timeout = Duration.from_millis(timeout_ms as u64)
+    loop {
+        sync(queue, (&mut context) as Handle, snapshot_probe)
+        if context.state != 0 && context.state != 1 {
+            break
+        }
+        let elapsed = start.elapsed()
+        if elapsed >= timeout {
+            break
+        }
+        let wait_ms = (timeout - elapsed).as_millis().min(20).max(1)
+        sleep(Duration.from_millis(wait_ms))
+    }
+    sync(queue, (&mut context) as Handle, finish_probe)
+    release_queue(queue)
+    adapter_state(context.state)
+}
+
+/// Read the virtual CoreBluetooth adapter's raw CBManagerState. Unknown
+/// or resetting states can persist until the timeout. The probe does not
+/// request permission; an unapproved process receives Unauthorized.
+///
+/// ```
+/// use bluetooth
+/// // The public bluetooth.adapters API maps OS state to an AdapterInfo.
+/// assert(bluetooth.BluetoothError.Unsupported != bluetooth.BluetoothError.InvalidInput)
+/// ```
+fn corebluetooth_adapter_state(timeout_ms: u32): Result<i32, BluetoothError> {
+    if os == Os.MacOs {
+        if timeout_ms == 0 || timeout_ms > 30000 {
+            return Result.Err(BluetoothError.InvalidInput)
+        }
+        unsafe { state_on_macos(timeout_ms) }
+    } else {
+        Result.Err(BluetoothError.Unsupported)
+    }
+}
+
+test "CoreBluetooth authorization is conservative and state values cannot truncate" {
+    assert(!already_authorized(0)?)?
+    assert(!already_authorized(1)?)?
+    assert(!already_authorized(2)?)?
+    assert(already_authorized(3)?)?
+    assert(already_authorized(-1).is_err())?
+    assert(already_authorized(4).is_err())?
+    for i in 0 as isize..6 {
+        assert_eq(adapter_state(i)?, i as i32)?
+    }
+    assert(adapter_state(-1).is_err())?
+    assert(adapter_state(6).is_err())?
+    if os != Os.MacOs {
+        assert_eq(corebluetooth_adapter_state(10).err(), Option.Some(BluetoothError.Unsupported))?
+    }
+}
+
+// The central delegate uses one unretained pointer slot. All accesses happen
+// on the central's private serial queue. The delegate slot is cleared before
+// shutdown, so even a callback already enqueued cannot see a freed context.
+priv c {
+    fn objc_allocateClassPair(parent: Handle, name: CPtr<CChar>, extra: usize): Handle
+    fn objc_registerClassPair(class: Handle)
+    fn objc_disposeClassPair(class: Handle)
+    fn class_addMethod(class: Handle, sel: Handle, implementation: Handle, encoding: CPtr<CChar>): u8
+    fn class_addProtocol(class: Handle, protocol: Handle): u8
+    fn objc_getProtocol(name: CPtr<CChar>): Handle
+    fn class_getInstanceMethod(class: Handle, sel: Handle): Handle
+    fn method_getImplementation(method: Handle): Handle
+    fn class_createInstance(class: Handle, extra_bytes: usize): Handle
+    fn object_getIndexedIvars(object: Handle): Handle
+    fn calloc(count: usize, bytes: usize): Handle
+    fn free(ptr: Handle)
+}
+
+priv const API_CLASS: str = "CarrotCoreBluetoothCentralDelegateV1"
+priv const MAX_SCAN_EVENTS: usize = 256
+
+priv struct CentralContext : C {
+    objc_class: c fn(CPtr<CChar>): Handle,
+    objc_sel: c fn(CPtr<CChar>): Handle,
+    objc_send: Handle,
+    queue: Handle,
+    delegate: Handle,
+    manager: Handle,
+    events: [Handle; MAX_SCAN_EVENTS],
+    event_next: usize,
+    event_count: usize,
+    keys: ScanKeys,
+    state: isize,
+    scanning: i32,
+    overflow: i32,
+    output: Handle,
+    services: Handle,
+    peripheral: Handle,
+    attributes: Handle,
+    operation: i32,
+    wanted: Handle,
+    reply_status: i32,
+    reply_value: Handle,
+    reply_error: Handle,
+    terminal: i32,
+    wake: Handle,
+    signal: c fn(Handle): isize,
+    wake_armed: i32,
+}
+
+priv struct ScanKeys : C, Copy {
+    power_alert: Handle,
+    duplicates: Handle,
+    name: Handle,
+    power: Handle,
+    uuids: Handle,
+    overflow_uuids: Handle,
+    manufacturer: Handle,
+    service_data: Handle,
+    connectable: Handle,
+}
+
+priv fn objc_for(ctx: CPtr<CentralContext>): Objc {
+    unsafe {
+        // The class-method lookup belongs to the initial permission check.
+        Objc { class: (*ctx).objc_class, sel: (*ctx).objc_sel, method: no_class_lookup, send: (*ctx).objc_send }
+    }
+}
+
+priv c fn no_class_lookup(_class: Handle, _sel: Handle): Handle {
+    unsafe { Handle.null() }
+}
+
+priv unsafe fn get(objc: Objc, object: Handle, name: str): Handle {
+    let call = objc.send as c fn(Handle, Handle): Handle
+    call(object, selector(objc, name))
+}
+
+priv unsafe fn get_with(objc: Objc, object: Handle, name: str, arg: Handle): Handle {
+    let call = objc.send as c fn(Handle, Handle, Handle): Handle
+    call(object, selector(objc, name), arg)
+}
+
+priv unsafe fn perform(objc: Objc, object: Handle, name: str) {
+    let call = objc.send as c fn(Handle, Handle)
+    call(object, selector(objc, name))
+}
+
+priv unsafe fn perform_with(objc: Objc, object: Handle, name: str, arg: Handle) {
+    let call = objc.send as c fn(Handle, Handle, Handle)
+    call(object, selector(objc, name), arg)
+}
+
+priv unsafe fn uint(objc: Objc, object: Handle, name: str): usize {
+    let call = objc.send as c fn(Handle, Handle): usize
+    call(object, selector(objc, name))
+}
+
+priv unsafe fn sint(objc: Objc, object: Handle, name: str): isize {
+    let call = objc.send as c fn(Handle, Handle): isize
+    call(object, selector(objc, name))
+}
+
+priv unsafe fn index(objc: Objc, array: Handle, i: usize): Handle {
+    let call = objc.send as c fn(Handle, Handle, usize): Handle
+    call(array, selector(objc, "objectAtIndex:"), i)
+}
+
+priv unsafe fn is_kind(objc: Objc, object: Handle, category: str): bool {
+    if object.is_null() {
+        return false
+    }
+    let kind = class(objc, category)
+    let method = selector(objc, "isKindOfClass:")
+    if arch == Arch.Aarch64 {
+        let call = objc.send as c fn(Handle, Handle, Handle): u8
+        call(object, method, kind) != 0
+    } else {
+        let call = objc.send as c fn(Handle, Handle, Handle): i8
+        call(object, method, kind) != 0
+    }
+}
+
+priv unsafe fn ns_string(objc: Objc, text: str): Handle {
+    let c_text = CString.from(text)
+    let call = objc.send as c fn(Handle, Handle, CPtr<CChar>): Handle
+    call(class(objc, "NSString"), selector(objc, "stringWithUTF8String:"), c_text.as_ptr())
+}
+
+priv unsafe fn ns_data(objc: Objc, data: Handle, limit: usize): Result<List<u8>, BluetoothError> {
+    if !is_kind(objc, data, "NSData") {
+        return Result.Err(BluetoothError.InvalidReply)
+    }
+    let length = uint(objc, data, "length")
+    if length > limit {
+        return Result.Err(BluetoothError.Limit)
+    }
+    let mut out = List<u8>.with_capacity(length)
+    let ptr = get(objc, data, "bytes") as CPtr<u8>
+    if length > 0 && ptr.is_null() {
+        return Result.Err(BluetoothError.InvalidReply)
+    }
+    for i in 0..length {
+        out.push(*(ptr + i))
+    }
+    Result.Ok(out)
+}
+
+priv unsafe fn ns_text(objc: Objc, value: Handle, limit: usize): Result<String, BluetoothError> {
+    if !is_kind(objc, value, "NSString") {
+        return Result.Err(BluetoothError.InvalidReply)
+    }
+    // NSUTF8StringEncoding. Using NSData preserves length and any embedded
+    // NUL rather than truncating via NSString.UTF8String.
+    let encode = objc.send as c fn(Handle, Handle, usize): Handle
+    let bytes = ns_data(objc, encode(value, selector(objc, "dataUsingEncoding:"), 4), limit)?
+    Result.Ok(String.from_utf8_lossy(bytes.as_slice()))
+}
+
+priv unsafe fn ns_uuid(objc: Objc, object: Handle): Result<Uuid, BluetoothError> {
+    let text = ns_text(objc, get(objc, object, "UUIDString"), 36)?
+    parse_uuid(text.as_str()).map_err(|_| BluetoothError.InvalidReply)
+}
+
+priv unsafe fn append_uuids(objc: Objc, source: Handle, out: &mut List<Uuid>): Result<(), BluetoothError> {
+    if source.is_null() {
+        return Result.Ok(())
+    }
+    if !is_kind(objc, source, "NSArray") {
+        return Result.Err(BluetoothError.InvalidReply)
+    }
+    let count = uint(objc, source, "count")
+    if count > 128 {
+        return Result.Err(BluetoothError.Limit)
+    }
+    for i in 0..count {
+        let item = index(objc, source, i)
+        if !is_kind(objc, item, "CBUUID") {
+            return Result.Err(BluetoothError.InvalidReply)
+        }
+        let uuid = ns_uuid(objc, item)?
+        if !out.contains(&uuid) {
+            out.push(uuid)
+        }
+    }
+    Result.Ok(())
+}
+
+priv unsafe fn ns_array(objc: Objc, items: [Handle]): Handle {
+    let call = objc.send as c fn(Handle, Handle, CPtr<Handle>, usize): Handle
+    if items.is_empty() {
+        return get(objc, class(objc, "NSArray"), "array")
+    }
+    call(class(objc, "NSArray"), selector(objc, "arrayWithObjects:count:"), (&items[0]) as CPtr<Handle>, items.len())
+}
+
+priv unsafe fn ns_option(objc: Objc, key: Handle, setting: i32): Handle {
+    let make = objc.send as c fn(Handle, Handle, i32): Handle
+    let number = make(class(objc, "NSNumber"), selector(objc, "numberWithInt:"), setting)
+    let dictionary = objc.send as c fn(Handle, Handle, Handle, Handle): Handle
+    dictionary(class(objc, "NSDictionary"), selector(objc, "dictionaryWithObject:forKey:"), number, key)
+}
+
+priv unsafe fn delegate_context(delegate: Handle): CPtr<CentralContext> {
+    if os != Os.MacOs {
+        return CPtr.null()
+    }
+    if delegate.is_null() {
+        return CPtr.null()
+    }
+    let slot = object_getIndexedIvars(delegate) as CPtr<Handle>
+    if slot.is_null() {
+        return CPtr.null()
+    }
+    *slot as CPtr<CentralContext>
+}
+
+priv unsafe fn wake_central(ctx: CPtr<CentralContext>) {
+    if (*ctx).wake_armed != 0 {
+        (*ctx).wake_armed = 0
+        let _ = ((*ctx).signal)((*ctx).wake)
+    }
+}
+
+priv c fn central_state(delegate: Handle, _sel: Handle, _manager: Handle) {
+    unsafe {
+        let ctx = delegate_context(delegate)
+        if !ctx.is_null() {
+            wake_central(ctx)
+        }
+    }
+}
+
+priv c fn central_advertisement(
+    delegate: Handle,
+    _sel: Handle,
+    _manager: Handle,
+    peripheral: Handle,
+    ad: Handle,
+    rssi: Handle,
+) {
+    unsafe {
+        let ctx = delegate_context(delegate)
+        if ctx.is_null() || (*ctx).scanning == 0 || (*ctx).overflow != 0 {
+            return
+        }
+        let objc = objc_for(ctx)
+        if (*ctx).event_count >= MAX_SCAN_EVENTS {
+            (*ctx).overflow = 1
+            wake_central(ctx)
+            return
+        }
+        let pool = scoped(objc, get(objc, class(objc, "NSAutoreleasePool"), "new"), "drain")
+        let identifier = get(objc, peripheral, "identifier")
+        if identifier.is_null() || ad.is_null() || rssi.is_null() {
+            return
+        }
+        let record = [identifier, ad, rssi]
+        let item = ns_array(objc, record[0..3])
+        if !item.is_null() {
+            push_native_event(ctx, item)
+        }
+        drop(pool)
+    }
+}
+
+priv unsafe fn add_selector(objc: Objc, class: Handle, name: str, implementation: Handle, encoding: str): bool {
+    if os != Os.MacOs {
+        return false
+    }
+    let types = CString.from(encoding)
+    class_addMethod(class, selector(objc, name), implementation, types.as_ptr()) != 0
+}
+
+priv unsafe fn valid_delegate(objc: Objc, delegate: Handle): bool {
+    if os != Os.MacOs {
+        return false
+    }
+    if delegate.is_null() {
+        return false
+    }
+    let method = class_getInstanceMethod(delegate, selector(objc, "centralManagerDidUpdateState:"))
+    !method.is_null() && method_getImplementation(method) == central_state as Handle
+}
+
+priv unsafe fn configure_delegate(objc: Objc, delegate: Handle): bool {
+    if os != Os.MacOs {
+        return false
+    }
+    let protocol = CString.from("CBCentralManagerDelegate")
+    let native_protocol = objc_getProtocol(protocol.as_ptr())
+    !native_protocol.is_null()
+        && class_addProtocol(delegate, native_protocol) != 0
+        && add_selector(objc, delegate, "centralManagerDidUpdateState:", central_state as Handle, "v@:@")
+        && add_selector(
+            objc,
+            delegate,
+            "centralManager:didDiscoverPeripheral:advertisementData:RSSI:",
+            central_advertisement as Handle,
+            "v@:@@@@",
+        )
+        && configure_gatt(objc, delegate)
+}
+
+priv unsafe fn delegate_class(objc: Objc): Result<Handle, BluetoothError> {
+    if os != Os.MacOs {
+        return Result.Err(BluetoothError.Unsupported)
+    }
+    let c_name = CString.from(API_CLASS)
+    let parent = class(objc, "NSObject")
+    if parent.is_null() {
+        return Result.Err(unavailable("Foundation NSObject is unavailable"))
+    }
+    let start = Instant.now()
+    loop {
+        let registered = (objc.class)(c_name.as_ptr())
+        if !registered.is_null() {
+            if !valid_delegate(objc, registered) {
+                return Result.Err(unavailable("an incompatible CoreBluetooth delegate class is already registered"))
+            }
+            return Result.Ok(registered)
+        }
+        let delegate = objc_allocateClassPair(parent, c_name.as_ptr(), 0)
+        if !delegate.is_null() {
+            if !configure_delegate(objc, delegate) {
+                objc_disposeClassPair(delegate)
+                return Result.Err(unavailable("could not configure the CoreBluetooth central delegate"))
+            }
+            objc_registerClassPair(delegate)
+            return Result.Ok(delegate)
+        }
+        // Another thread may be registering this class. Never hold a dispatch
+        // queue or make a Bluetooth call while waiting for runtime registration.
+        if start.elapsed() >= Duration.from_millis(1000) {
+            return Result.Err(unavailable("could not register the CoreBluetooth central delegate"))
+        }
+        sleep(Duration.from_millis(1))
+    }
+}
+
+priv unsafe fn set_context(delegate: Handle, context: Handle) {
+    if os != Os.MacOs {
+        return
+    }
+    if !delegate.is_null() {
+        let slot = object_getIndexedIvars(delegate) as CPtr<Handle>
+        if !slot.is_null() {
+            *slot = context
+        }
+    }
+}
+
+priv unsafe fn new_delegate(objc: Objc): Handle {
+    if os != Os.MacOs {
+        return Handle.null()
+    }
+    // Indexed bytes are raw storage, not ARC-managed object ivars. Allocate
+    // exactly one pointer slot and find it via the public runtime API.
+    let delegate = class_createInstance(class(objc, API_CLASS), Handle.size())
+    get(objc, delegate, "init")
+}
+
+priv c fn initialize_central(raw: Handle) {
+    unsafe {
+        let ctx = raw as CPtr<CentralContext>
+        let objc = objc_for(ctx)
+        let pool = get(objc, class(objc, "NSAutoreleasePool"), "new")
+        let delegate = new_delegate(objc)
+        let attributes = get(objc, class(objc, "NSMutableArray"), "new")
+        (*ctx).attributes = attributes
+        (*ctx).delegate = delegate
+        if !delegate.is_null() && !attributes.is_null() && !pool.is_null() {
+            set_context(delegate, raw)
+            let initialize = objc.send as c fn(Handle, Handle, Handle, Handle, Handle): Handle
+            let allocation = get(objc, class(objc, "CBCentralManager"), "alloc")
+            let options = ns_option(objc, (*ctx).keys.power_alert, 0)
+            if !options.is_null() {
+                (*ctx).manager = initialize(
+                    allocation,
+                    selector(objc, "initWithDelegate:queue:options:"),
+                    delegate,
+                    (*ctx).queue,
+                    options,
+                )
+                (*ctx).state = sint(objc, (*ctx).manager, "state")
+            } else {
+                perform(objc, allocation, "release")
+            }
+        }
+        perform(objc, pool, "drain")
+    }
+}
+
+priv c fn close_central(raw: Handle) {
+    unsafe {
+        let ctx = raw as CPtr<CentralContext>
+        let objc = objc_for(ctx)
+        let pool = get(objc, class(objc, "NSAutoreleasePool"), "new")
+        let was_scanning = (*ctx).scanning
+        (*ctx).scanning = 0
+        set_context((*ctx).delegate, Handle.null())
+        if was_scanning != 0 && sint(objc, (*ctx).manager, "state") == 5 {
+            perform(objc, (*ctx).manager, "stopScan")
+        }
+        let peripheral = (*ctx).peripheral
+        if !peripheral.is_null() {
+            perform_with(objc, peripheral, "setDelegate:", Handle.null())
+            if sint(objc, peripheral, "state") != 0 {
+                perform_with(objc, (*ctx).manager, "cancelPeripheralConnection:", peripheral)
+            }
+        }
+        perform(objc, peripheral, "release")
+        perform(objc, (*ctx).attributes, "release")
+        perform(objc, (*ctx).reply_value, "release")
+        perform(objc, (*ctx).reply_error, "release")
+        perform_with(objc, (*ctx).manager, "setDelegate:", Handle.null())
+        perform(objc, (*ctx).manager, "release")
+        while (*ctx).event_count != 0 {
+            perform(objc, pop_native_event(ctx), "release")
+        }
+        perform(objc, (*ctx).delegate, "release")
+        perform(objc, pool, "drain")
+    }
+}
+
+priv c fn check_central_state(raw: Handle) {
+    unsafe {
+        let ctx = raw as CPtr<CentralContext>
+        (*ctx).state = sint(objc_for(ctx), (*ctx).manager, "state")
+    }
+}
+
+priv struct NativeCentral {
+    // Drop dispatch and native objects before closing their dynamic modules.
+    context: CPtr<CentralContext>,
+    queue: Handle,
+    sync: c fn(Handle, Handle, c fn(Handle)),
+    release: c fn(Handle),
+    wake: Handle,
+    wait: c fn(Handle, u64): isize,
+    time_after: c fn(u64, i64): u64,
+    priv objc_library: Library,
+    priv framework: Library,
+    priv dispatch: Library,
+}
+
+NativeCentral : Drop {
+    fn drop(&mut self) {
+        unsafe {
+            (self.sync)(self.queue, self.context as Handle, close_central)
+            (self.release)(self.queue)
+            (self.release)(self.wake)
+            free(self.context as Handle)
+        }
+    }
+}
+
+priv unsafe fn key(framework: &Library, name: str): Result<Handle, BluetoothError> {
+    let value = *(symbol(framework, name)? as CPtr<Handle>)
+    if value.is_null() {
+        return Result.Err(unavailable(name))
+    }
+    Result.Ok(value)
+}
+
+priv unsafe fn scan_keys(framework: &Library): Result<ScanKeys, BluetoothError> {
+    Result.Ok(ScanKeys {
+        power_alert: key(framework, "CBCentralManagerOptionShowPowerAlertKey")?,
+        duplicates: key(framework, "CBCentralManagerScanOptionAllowDuplicatesKey")?,
+        name: key(framework, "CBAdvertisementDataLocalNameKey")?,
+        power: key(framework, "CBAdvertisementDataTxPowerLevelKey")?,
+        uuids: key(framework, "CBAdvertisementDataServiceUUIDsKey")?,
+        overflow_uuids: key(framework, "CBAdvertisementDataOverflowServiceUUIDsKey")?,
+        manufacturer: key(framework, "CBAdvertisementDataManufacturerDataKey")?,
+        service_data: key(framework, "CBAdvertisementDataServiceDataKey")?,
+        connectable: key(framework, "CBAdvertisementDataIsConnectable")?,
+    })
+}
+
+priv unsafe fn make_context(
+    objc: Objc,
+    queue: Handle,
+    keys: ScanKeys,
+    wake: Handle,
+    signal: c fn(Handle): isize,
+): CentralContext {
+    CentralContext {
+        objc_class: objc.class,
+        objc_sel: objc.sel,
+        objc_send: objc.send,
+        queue,
+        delegate: Handle.null(),
+        manager: Handle.null(),
+        events: [Handle.null(); MAX_SCAN_EVENTS],
+        event_next: 0,
+        event_count: 0,
+        keys,
+        state: 0,
+        scanning: 0,
+        overflow: 0,
+        output: Handle.null(),
+        services: Handle.null(),
+        peripheral: Handle.null(),
+        attributes: Handle.null(),
+        operation: 0,
+        wanted: Handle.null(),
+        reply_status: 0,
+        reply_value: Handle.null(),
+        reply_error: Handle.null(),
+        terminal: 0,
+        wake,
+        signal,
+        wake_armed: 0,
+    }
+}
+
+priv unsafe fn open_central(timeout: Duration): Result<NativeCentral, BluetoothError> {
+    let objc_library = load("/usr/lib/libobjc.A.dylib")?
+    let framework = load("/System/Library/Frameworks/CoreBluetooth.framework/CoreBluetooth")?
+    let dispatch = load("/usr/lib/system/libdispatch.dylib")?
+    let objc = Objc {
+        class: symbol(&objc_library, "objc_getClass")? as c fn(CPtr<CChar>): Handle,
+        sel: symbol(&objc_library, "sel_registerName")? as c fn(CPtr<CChar>): Handle,
+        method: symbol(&objc_library, "class_getClassMethod")? as c fn(Handle, Handle): Handle,
+        send: symbol(&objc_library, "objc_msgSend")?,
+    }
+    let auth = selector(objc, "authorization")
+    let manager = class(objc, "CBManager")
+    if manager.is_null() || (objc.method)(manager, auth).is_null() {
+        return Result.Err(unavailable("CoreBluetooth authorization API is unavailable"))
+    }
+    if !already_authorized(sint(objc, manager, "authorization"))? {
+        return Result.Err(BluetoothError.AccessDenied("CoreBluetooth is not already authorized".to_string()))
+    }
+    if !has_usage_description(objc, class(objc, "NSAutoreleasePool")) {
+        return Result.Err(unavailable("set NSBluetoothAlwaysUsageDescription in the application's Info.plist"))
+    }
+    let _ = delegate_class(objc)?
+    let keys = scan_keys(&framework)?
+    let create = symbol(&dispatch, "dispatch_queue_create")? as c fn(CPtr<CChar>, Handle): Handle
+    let sync = symbol(&dispatch, "dispatch_sync_f")? as c fn(Handle, Handle, c fn(Handle))
+    let release = symbol(&dispatch, "dispatch_release")? as c fn(Handle)
+    let sem_create = symbol(&dispatch, "dispatch_semaphore_create")? as c fn(isize): Handle
+    let signal = symbol(&dispatch, "dispatch_semaphore_signal")? as c fn(Handle): isize
+    let wait = symbol(&dispatch, "dispatch_semaphore_wait")? as c fn(Handle, u64): isize
+    let time_after = symbol(&dispatch, "dispatch_time")? as c fn(u64, i64): u64
+    let label = CString.from("org.carrot.bluetooth.central")
+    let queue = create(label.as_ptr(), Handle.null())
+    if queue.is_null() {
+        return Result.Err(unavailable("could not create the CoreBluetooth central dispatch queue"))
+    }
+    let wake = sem_create(0)
+    if wake.is_null() {
+        release(queue)
+        return Result.Err(BluetoothError.Limit)
+    }
+    let ctx = calloc(1, CentralContext.size()) as CPtr<CentralContext>
+    if ctx.is_null() {
+        release(wake)
+        release(queue)
+        return Result.Err(BluetoothError.Limit)
+    }
+    *ctx = make_context(objc, queue, keys, wake, signal)
+    let central = NativeCentral {
+        context: ctx,
+        queue,
+        sync,
+        release,
+        wake,
+        wait,
+        time_after,
+        objc_library,
+        framework,
+        dispatch,
+    }
+    sync(queue, ctx as Handle, initialize_central)
+    if (*ctx).manager.is_null() {
+        return Result.Err(unavailable("could not initialize a CoreBluetooth central manager"))
+    }
+    let start = Instant.now()
+    loop {
+        // Library state is read through the thunk, then copied independently
+        // of the queue-confined callback fields.
+        let state = native_state(&central)
+        match state {
+            5 => return Result.Ok(central),
+            4 => return Result.Err(unavailable("the Bluetooth adapter is powered off")),
+            3 => return Result.Err(BluetoothError.AccessDenied("CoreBluetooth is not authorized".to_string())),
+            2 => return Result.Err(BluetoothError.Unsupported),
+            0 | 1 => {}
+            _ => return Result.Err(BluetoothError.InvalidReply),
+        }
+        let elapsed = start.elapsed()
+        if elapsed >= timeout {
+            return Result.Err(unavailable("timed out waiting for the CoreBluetooth adapter"))
+        }
+        wait_central(&central, WAIT_STATE, timeout - elapsed)
+    }
+}
+
+priv fn native_state(central: &NativeCentral): isize {
+    unsafe {
+        (central.sync)(central.queue, central.context as Handle, check_central_state)
+        (*central.context).state
+    }
+}
+
+priv const WAIT_STATE: i32 = 1
+priv const WAIT_SCAN: i32 = 2
+priv const WAIT_GATT: i32 = 3
+
+priv struct NativeWait : C {
+    ctx: CPtr<CentralContext>,
+    reason: i32,
+    armed: i32,
+}
+
+priv c fn arm_central(raw: Handle) {
+    unsafe {
+        let request = raw as CPtr<NativeWait>
+        let ctx = (*request).ctx
+        let objc = objc_for(ctx)
+        let state = sint(objc, (*ctx).manager, "state")
+        let manager_ready = state != 0 && state != 1
+        let changed = state != 5 || (*ctx).overflow != 0 || (*ctx).terminal != 0
+        let has_events = (*ctx).event_count != 0
+        let gatt_ready = (*ctx).reply_status != 0 && (*ctx).reply_status != NATIVE_BUSY
+        let can_write =
+            (*ctx).reply_status == NATIVE_BUSY && native_bool(objc, (*ctx).peripheral, "canSendWriteWithoutResponse")
+        let ready = if (*request).reason == WAIT_STATE {
+            manager_ready
+        } else if (*request).reason == WAIT_SCAN {
+            has_events || changed
+        } else {
+            has_events || changed || gatt_ready || can_write
+        }
+        (*request).armed = if ready { 0 } else { 1 }
+        (*ctx).wake_armed = (*request).armed
+    }
+}
+
+priv unsafe fn wait_central(central: &NativeCentral, reason: i32, maximum: Duration) {
+    // A previous iteration may have timed out just before a callback. Drain
+    // that credit first and arm in the queue, where the newest state and the
+    // signal are observed in one order. At most one wake credit is posted.
+    let _ = (central.wait)(central.wake, 0)
+    let mut request = NativeWait { ctx: central.context, reason, armed: 0 }
+    (central.sync)(central.queue, (&mut request) as Handle, arm_central)
+    if request.armed != 0 {
+        let interval = maximum.as_nanos().min(20000000) as i64
+        let _ = (central.wait)(central.wake, (central.time_after)(0, interval))
+    }
+}
+
+/// An owned Apple BLE advertisement. The identifier is a CoreBluetooth UUID,
+/// not a hardware address. The OS can coalesce advertisements.
+///
+/// ```carrot
+/// use bluetooth.CoreBluetoothAdvertisement
+/// fn signal(report: &CoreBluetoothAdvertisement): Option<i16> {
+///     report.rssi
+/// }
+/// ```
+struct CoreBluetoothAdvertisement : Clone {
+    id: Uuid,
+    rssi: Option<i16>,
+    connectable: Option<bool>,
+    data: Advertisement,
+}
+
+priv unsafe fn decode_advertisement(
+    objc: Objc,
+    keys: ScanKeys,
+    record: Handle,
+): Result<CoreBluetoothAdvertisement, BluetoothError> {
+    let id = ns_uuid(objc, index(objc, record, 0))?
+    let info = index(objc, record, 1)
+    let raw_rssi = sint(objc, index(objc, record, 2), "integerValue")
+    let rssi = if raw_rssi >= -127 && raw_rssi <= 20 { Option.Some(raw_rssi as i16) } else { Option.None }
+    let name = get_with(objc, info, "objectForKey:", keys.name)
+    let power = get_with(objc, info, "objectForKey:", keys.power)
+    let connectable = get_with(objc, info, "objectForKey:", keys.connectable)
+    let mut data = Advertisement {
+        name: if name.is_null() { Option.None } else { Option.Some(ns_text(objc, name, 248)?) },
+        tx_power_dbm: Option.None,
+        service_uuids: List.new(),
+        manufacturer_data: List.new(),
+        service_data: List.new(),
+    }
+    if is_kind(objc, power, "NSNumber") {
+        let raw_power = sint(objc, power, "integerValue")
+        if raw_power >= -127 && raw_power <= 127 {
+            data.tx_power_dbm = Option.Some(raw_power as i8)
+        }
+    }
+    append_uuids(objc, get_with(objc, info, "objectForKey:", keys.uuids), &mut data.service_uuids)?
+    append_uuids(objc, get_with(objc, info, "objectForKey:", keys.overflow_uuids), &mut data.service_uuids)?
+    let vendor = get_with(objc, info, "objectForKey:", keys.manufacturer)
+    let services = get_with(objc, info, "objectForKey:", keys.service_data)
+    let mut total: usize = 0
+    if !vendor.is_null() {
+        let bytes = ns_data(objc, vendor, 1650)?
+        if bytes.len() < 2 {
+            return Result.Err(BluetoothError.InvalidReply)
+        }
+        total = bytes.len()
+        let company = bytes[0] as u16 | ((bytes[1] as u16) << 8)
+        let mut payload = List<u8>.with_capacity(bytes.len() - 2)
+        payload.extend_from_slice(bytes[2..bytes.len()])
+        data.manufacturer_data.push(ManufacturerData { company, payload })
+    }
+    if !services.is_null() {
+        if !is_kind(objc, services, "NSDictionary") {
+            return Result.Err(BluetoothError.InvalidReply)
+        }
+        let count = uint(objc, services, "count")
+        if count > 128 {
+            return Result.Err(BluetoothError.Limit)
+        }
+        let ids = get(objc, services, "allKeys")
+        for i in 0..count {
+            let item = index(objc, ids, i)
+            if !is_kind(objc, item, "CBUUID") {
+                return Result.Err(BluetoothError.InvalidReply)
+            }
+            let uuid = ns_uuid(objc, item)?
+            let payload = ns_data(objc, get_with(objc, services, "objectForKey:", item), 1650 - total)?
+            total += payload.len()
+            data.service_data.push(ServiceData { uuid, payload })
+        }
+    }
+    Result.Ok(CoreBluetoothAdvertisement {
+        id,
+        rssi,
+        connectable: if is_kind(objc, connectable, "NSNumber") {
+            Option.Some(sint(objc, connectable, "integerValue") != 0)
+        } else {
+            Option.None
+        },
+        data,
+    })
+}
+
+priv c fn begin_scan(raw: Handle) {
+    unsafe {
+        let ctx = raw as CPtr<CentralContext>
+        let objc = objc_for(ctx)
+        let pool = get(objc, class(objc, "NSAutoreleasePool"), "new")
+        let status = sint(objc, (*ctx).manager, "state")
+        (*ctx).state = status
+        if status == 5 {
+            let options = ns_option(objc, (*ctx).keys.duplicates, 1)
+            let scan = objc.send as c fn(Handle, Handle, Handle, Handle)
+            (*ctx).scanning = 1
+            scan((*ctx).manager, selector(objc, "scanForPeripheralsWithServices:options:"), (*ctx).services, options)
+        }
+        perform(objc, pool, "drain")
+    }
+}
+
+// A retained native record has exactly one owner in the ring. Pop transfers
+// that reference to the worker in O(1); manager teardown drains the remainder.
+priv unsafe fn push_native_event(ctx: CPtr<CentralContext>, value: Handle) {
+    if value.is_null() {
+        return
+    }
+    if (*ctx).event_count >= MAX_SCAN_EVENTS {
+        (*ctx).overflow = 1
+        wake_central(ctx)
+        return
+    }
+    let slot = ((*ctx).event_next + (*ctx).event_count) % MAX_SCAN_EVENTS
+    (*ctx).events[slot] = get(objc_for(ctx), value, "retain")
+    (*ctx).event_count += 1
+    wake_central(ctx)
+}
+
+priv unsafe fn pop_native_event(ctx: CPtr<CentralContext>): Handle {
+    if (*ctx).event_count == 0 {
+        return Handle.null()
+    }
+    let slot = (*ctx).event_next
+    let value = (*ctx).events[slot]
+    (*ctx).events[slot] = Handle.null()
+    (*ctx).event_next = (slot + 1) % MAX_SCAN_EVENTS
+    (*ctx).event_count -= 1
+    value
+}
+
+priv c fn take_scan_result(raw: Handle) {
+    unsafe {
+        let ctx = raw as CPtr<CentralContext>
+        (*ctx).output = if (*ctx).overflow != 0 { Handle.null() } else { pop_native_event(ctx) }
+    }
+}
+
+priv c fn snapshot_scan_status(raw: Handle) {
+    unsafe {
+        let ctx = raw as CPtr<CentralContext>
+        let objc = objc_for(ctx)
+        (*ctx).state = sint(objc, (*ctx).manager, "state")
+        if (*ctx).overflow != 0 {
+            (*ctx).state = -1
+        }
+    }
+}
+
+priv struct ScopedObject {
+    objc: Objc,
+    object: Handle,
+    drop_method: Handle,
+}
+
+ScopedObject : Drop {
+    fn drop(&mut self) {
+        unsafe {
+            let drop = self.objc.send as c fn(Handle, Handle)
+            drop(self.object, self.drop_method)
+        }
+    }
+}
+
+priv unsafe fn scoped(objc: Objc, object: Handle, drop_name: str): ScopedObject {
+    ScopedObject { objc, object, drop_method: selector(objc, drop_name) }
+}
+
+priv fn matches_report(filter: &ScanFilter, report: &CoreBluetoothAdvertisement): bool {
+    filter.matches_fields(&report.data.name, report.data.service_uuids.as_slice())
+}
+
+priv unsafe fn run_central_scan(
+    filter: &ScanFilter,
+    timeout: Duration,
+    output: &Channel<CoreBluetoothAdvertisement>,
+    ready: &Channel<Result<(), BluetoothError>>,
+): Result<(), BluetoothError> {
+    let central = open_central(timeout)?
+    let ctx = central.context
+    let objc = objc_for(ctx)
+    let keys = (*ctx).keys
+    // Apply service filters in CoreBluetooth as well as against owned reports.
+    let start_pool = scoped(objc, get(objc, class(objc, "NSAutoreleasePool"), "new"), "drain")
+    if !filter.services.is_empty() {
+        let mut services = List<Handle>.with_capacity(filter.services.len())
+        for id in filter.services.iter() {
+            let text = format("{id}")
+            let value = get_with(objc, class(objc, "CBUUID"), "UUIDWithString:", ns_string(objc, text.as_str()))
+            if value.is_null() {
+                return Result.Err(BluetoothError.InvalidInput)
+            }
+            services.push(value)
+        }
+        // begin_scan is synchronous; CoreBluetooth consumes this NSArray
+        // before the creating worker drains its autorelease pool.
+        (*ctx).services = ns_array(objc, services.as_slice())
+    }
+    (central.sync)(central.queue, ctx as Handle, begin_scan)
+    drop(start_pool)
+    if (*ctx).scanning == 0 {
+        return Result.Err(unavailable("CoreBluetooth could not start scanning"))
+    }
+    let _ = ready.try_send(Result.Ok(()))
+    ready.close()
+    loop {
+        if output.is_closed() {
+            return Result.Ok(())
+        }
+        (central.sync)(central.queue, ctx as Handle, snapshot_scan_status)
+        if (*ctx).state == -1 {
+            return Result.Err(BluetoothError.Limit)
+        }
+        if (*ctx).state != 5 {
+            return Result.Err(unavailable("CoreBluetooth adapter changed state while scanning"))
+        }
+        (central.sync)(central.queue, ctx as Handle, take_scan_result)
+        let result = (*ctx).output
+        if result.is_null() {
+            wait_central(&central, WAIT_SCAN, Duration.from_millis(20))
+        } else {
+            let pool = scoped(objc, get(objc, class(objc, "NSAutoreleasePool"), "new"), "drain")
+            let retained = scoped(objc, result, "release")
+            let report = decode_advertisement(objc, keys, result)?
+            drop(retained)
+            drop(pool)
+            if matches_report(filter, &report) {
+                match output.try_send(report) {
+                    TrySend.Sent => {}
+                    TrySend.Closed(_) => return Result.Ok(()),
+                    TrySend.Full(_) => return Result.Err(BluetoothError.Limit),
+                }
+            }
+        }
+    }
+}
+
+/// The macOS central provider. It does not initiate pairing or request
+/// authorization. An app must first be authorized by the OS.
+///
+/// ```carrot
+/// use bluetooth.CoreBluetooth
+/// use bluetooth.ScanFilter
+/// fn start() {
+///     let _ = CoreBluetooth.scan_events(ScanFilter.new(), 2000, 32)
+/// }
+/// ```
+struct CoreBluetooth {}
+
+/// An explicitly started, bounded CoreBluetooth advertisement channel.
+/// Dropping it requests stop without waiting for cleanup.
+///
+/// ```carrot
+/// use bluetooth.CoreBluetoothScan
+/// fn close(scan: CoreBluetoothScan) {
+///     let _ = scan.stop()
+/// }
+/// ```
+struct CoreBluetoothScan {
+    priv output: Channel<CoreBluetoothAdvertisement>,
+    priv done: Channel<Result<(), BluetoothError>>,
+}
+
+CoreBluetoothScan : Drop {
+    fn drop(&mut self) {
+        self.output.close()
+    }
+}
+
+CoreBluetoothScan {
+    /// Wait for one owned advertisement or the end of the stream.
+    ///
+    /// ```carrot
+    /// use bluetooth.{CoreBluetoothAdvertisement, CoreBluetoothScan}
+    /// fn next(scan: &CoreBluetoothScan): Option<CoreBluetoothAdvertisement> {
+    ///     scan.recv()
+    /// }
+    /// ```
+    fn recv(&self): Option<CoreBluetoothAdvertisement> {
+        self.output.recv()
+    }
+
+    /// Wait at most the requested duration without holding a Carrot task
+    /// worker. A timeout does not stop the underlying scan.
+    ///
+    /// ```carrot
+    /// use std.channel.TryRecv
+    ///
+    /// use bluetooth.{CoreBluetoothAdvertisement, CoreBluetoothScan}
+    /// fn next(scan: &CoreBluetoothScan): TryRecv<CoreBluetoothAdvertisement> {
+    ///     scan.recv_timeout(time.Duration.from_millis(500))
+    /// }
+    /// ```
+    fn recv_timeout(&self, timeout: Duration): TryRecv<CoreBluetoothAdvertisement> {
+        self.output.recv_timeout(timeout)
+    }
+
+    /// Stop this scan and report its final background result. Overflow
+    /// closes the stream with BluetoothError.Limit.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, CoreBluetoothScan}
+    /// fn stop(scan: CoreBluetoothScan): Result<(), BluetoothError> {
+    ///     scan.stop()
+    /// }
+    /// ```
+    fn stop(self): Result<(), BluetoothError> {
+        self.output.close()
+        self.done.recv() orelse Result.Err(BluetoothError.InvalidReply)
+    }
+}
+
+CoreBluetooth {
+    /// Observe advertisements over a dedicated native worker. The startup
+    /// timeout is bounded; use the returned stream to wait for reports or stop.
+    /// No power alert or permission prompt is requested by this operation.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, CoreBluetooth, CoreBluetoothScan, ScanFilter}
+    /// fn discover(): Result<CoreBluetoothScan, BluetoothError> {
+    ///     CoreBluetooth.scan_events(ScanFilter.new(), 2000, 32)
+    /// }
+    /// ```
+    fn scan_events(filter: ScanFilter, timeout_ms: u32, capacity: usize): Result<CoreBluetoothScan, BluetoothError> {
+        if os != Os.MacOs {
+            return Result.Err(BluetoothError.Unsupported)
+        }
+        if timeout_ms == 0 || timeout_ms > 30000 || capacity == 0 || capacity > MAX_SCAN_EVENTS {
+            return Result.Err(BluetoothError.InvalidInput)
+        }
+        if !filter.valid() {
+            return Result.Err(BluetoothError.InvalidInput)
+        }
+        let output = Channel<CoreBluetoothAdvertisement>.bounded(capacity)
+        let ready = Channel<Result<(), BluetoothError>>.bounded(1)
+        let done = Channel<Result<(), BluetoothError>>.bounded(1)
+        let stream = output.clone()
+        let started = ready.clone()
+        let stopped = done.clone()
+        let _ = spawn(|| {
+            let result = unsafe {
+                run_central_scan(&filter, Duration.from_millis(timeout_ms as u64), &stream, &started)
+            }
+            let _ = started.try_send(result.clone())
+            started.close()
+            let _ = stopped.try_send(result)
+            stopped.close()
+            stream.close()
+        })
+        (ready.recv() orelse Result.Err(BluetoothError.InvalidReply))?
+        Result.Ok(CoreBluetoothScan { output, done })
+    }
+}
+
+test "CoreBluetooth scan filtering keeps only matching advertised names and UUIDs" {
+    let filter = ScanFilter {
+        name_prefix: Option.Some("Beacon".to_string()),
+        services: List.from([parse_uuid("180f")?]),
+    }
+    let mut report = CoreBluetoothAdvertisement {
+        id: parse_uuid("12345678")?,
+        rssi: Option.None,
+        connectable: Option.None,
+        data: Advertisement {
+            name: Option.Some("Beacon two".to_string()),
+            tx_power_dbm: Option.None,
+            service_uuids: List.from([parse_uuid("180f")?]),
+            manufacturer_data: List.new(),
+            service_data: List.new(),
+        },
+    }
+    assert(matches_report(&filter, &report))?
+    report.data.name = Option.None
+    assert(!matches_report(&filter, &report))?
+    report.data.name = Option.Some("Beacon".to_string())
+    report.data.service_uuids.clear()
+    assert(!matches_report(&filter, &report))?
+    if os != Os.MacOs {
+        assert(CoreBluetooth.scan_events(ScanFilter.new(), 100, 4).err() == Option.Some(BluetoothError.Unsupported))?
+    }
+}
+
+priv const CONNECT: i32 = 1
+priv const DISCONNECT: i32 = 2
+priv const SERVICES: i32 = 3
+priv const CHARACTERISTICS: i32 = 4
+priv const DESCRIPTORS: i32 = 5
+priv const READ_CHARACTERISTIC: i32 = 6
+priv const READ_DESCRIPTOR: i32 = 7
+priv const WRITE_CHARACTERISTIC: i32 = 8
+priv const WRITE_DESCRIPTOR: i32 = 9
+priv const SET_NOTIFY: i32 = 10
+priv const WRITE_COMMAND: i32 = 11
+priv const WRITE_LIMITS: i32 = 12
+
+priv const NATIVE_OK: i32 = 1
+priv const NATIVE_ERROR: i32 = -1
+priv const NATIVE_UNAVAILABLE: i32 = -2
+priv const NATIVE_INVALID: i32 = -3
+priv const NATIVE_DISCONNECTED: i32 = -4
+priv const NATIVE_LIMIT: i32 = -5
+priv const NATIVE_NOT_SUPPORTED: i32 = -6
+priv const NATIVE_BUSY: i32 = -7
+priv const NATIVE_TIMEOUT: i32 = -8
+priv const MAX_ATTRIBUTES: usize = 1024
+priv const MAX_GATT_BYTES: usize = 512
+
+priv unsafe fn native_bool(objc: Objc, object: Handle, method: str): bool {
+    if arch == Arch.Aarch64 {
+        let call = objc.send as c fn(Handle, Handle): u8
+        call(object, selector(objc, method)) != 0
+    } else {
+        let call = objc.send as c fn(Handle, Handle): i8
+        call(object, selector(objc, method)) != 0
+    }
+}
+
+priv unsafe fn value_number(objc: Objc, value: usize): Handle {
+    let make = objc.send as c fn(Handle, Handle, usize): Handle
+    make(class(objc, "NSNumber"), selector(objc, "numberWithUnsignedInteger:"), value)
+}
+
+priv unsafe fn callback_target(delegate: Handle, peripheral: Handle): CPtr<CentralContext> {
+    let ctx = delegate_context(delegate)
+    if ctx.is_null() || peripheral.is_null() || (*ctx).peripheral != peripheral {
+        return CPtr.null()
+    }
+    ctx
+}
+
+priv unsafe fn publish_gatt(ctx: CPtr<CentralContext>, value: Handle, failure: Handle) {
+    // Every native delegate callback and every command touching this slot is
+    // serialized by the same queue. The receiving worker takes ownership
+    // of both objects in a later synchronous thunk.
+    let objc = objc_for(ctx)
+    (*ctx).reply_value = get(objc, value, "retain")
+    (*ctx).reply_error = get(objc, failure, "retain")
+    (*ctx).reply_status = if failure.is_null() { NATIVE_OK } else { NATIVE_ERROR }
+    wake_central(ctx)
+}
+
+priv c fn did_connect(delegate: Handle, _sel: Handle, _manager: Handle, peripheral: Handle) {
+    unsafe {
+        let ctx = callback_target(delegate, peripheral)
+        if !ctx.is_null() && (*ctx).operation == CONNECT && (*ctx).reply_status == 0 {
+            publish_gatt(ctx, Handle.null(), Handle.null())
+        }
+    }
+}
+
+priv c fn failed_connect(delegate: Handle, _sel: Handle, _manager: Handle, peripheral: Handle, failure: Handle) {
+    unsafe {
+        let ctx = callback_target(delegate, peripheral)
+        if !ctx.is_null() && (*ctx).operation == CONNECT && (*ctx).reply_status == 0 {
+            if failure.is_null() {
+                (*ctx).reply_status = NATIVE_UNAVAILABLE
+                wake_central(ctx)
+            } else {
+                publish_gatt(ctx, Handle.null(), failure)
+            }
+        }
+    }
+}
+
+priv c fn did_disconnect(delegate: Handle, _sel: Handle, _manager: Handle, peripheral: Handle, failure: Handle) {
+    unsafe {
+        let ctx = callback_target(delegate, peripheral)
+        if !ctx.is_null() {
+            (*ctx).terminal = 1
+            wake_central(ctx)
+            if (*ctx).operation == DISCONNECT && (*ctx).reply_status == 0 {
+                publish_gatt(ctx, Handle.null(), failure)
+            } else if (*ctx).reply_status == 0 {
+                (*ctx).reply_status = NATIVE_DISCONNECTED
+            }
+        }
+    }
+}
+
+priv c fn changed_services(delegate: Handle, _sel: Handle, peripheral: Handle, _invalidated: Handle) {
+    unsafe {
+        let ctx = callback_target(delegate, peripheral)
+        if !ctx.is_null() {
+            // Reconnection creates fresh attribute tokens. Do not retry
+            // writes or accept a stale response against a refreshed GATT DB.
+            (*ctx).terminal = 1
+            wake_central(ctx)
+            if (*ctx).reply_status == 0 {
+                (*ctx).reply_status = NATIVE_DISCONNECTED
+            }
+        }
+    }
+}
+
+priv unsafe fn registered_attributes(ctx: CPtr<CentralContext>, source: Handle, kind: i32) {
+    let objc = objc_for(ctx)
+    let count = uint(objc, source, "count")
+    let table = (*ctx).attributes
+    let mut next = uint(objc, table, "count")
+    if count > MAX_ATTRIBUTES || next > MAX_ATTRIBUTES {
+        (*ctx).reply_status = NATIVE_LIMIT
+        wake_central(ctx)
+        return
+    }
+    let pool = scoped(objc, get(objc, class(objc, "NSAutoreleasePool"), "new"), "drain")
+    let batch = get(objc, class(objc, "NSMutableArray"), "array")
+    if batch.is_null() {
+        (*ctx).reply_status = NATIVE_UNAVAILABLE
+        wake_central(ctx)
+        return
+    }
+    for i in 0..count {
+        let item = index(objc, source, i)
+        let identity = objc.send as c fn(Handle, Handle, Handle): usize
+        let mut token = identity(table, selector(objc, "indexOfObjectIdenticalTo:"), item)
+        if token >= next {
+            if next >= MAX_ATTRIBUTES {
+                (*ctx).reply_status = NATIVE_LIMIT
+                wake_central(ctx)
+                return
+            }
+            perform_with(objc, table, "addObject:", item)
+            token = next
+            next += 1
+        }
+        let uuid = get(objc, item, "UUID")
+        if uuid.is_null() {
+            (*ctx).reply_status = NATIVE_ERROR
+            wake_central(ctx)
+            return
+        }
+        let properties = if kind == CHARACTERISTICS { uint(objc, item, "properties") } else { 0 }
+        let primary: usize = if kind == SERVICES && native_bool(objc, item, "isPrimary") { 1 } else { 0 }
+        let fields = [uuid, value_number(objc, token), value_number(objc, properties), value_number(objc, primary)]
+        perform_with(objc, batch, "addObject:", ns_array(objc, fields[0..4]))
+    }
+    publish_gatt(ctx, batch, Handle.null())
+    drop(pool)
+}
+
+priv c fn did_discover_services(delegate: Handle, _sel: Handle, peripheral: Handle, failure: Handle) {
+    unsafe {
+        let ctx = callback_target(delegate, peripheral)
+        if !ctx.is_null() && (*ctx).operation == SERVICES && (*ctx).reply_status == 0 {
+            if failure.is_null() {
+                registered_attributes(ctx, get(objc_for(ctx), peripheral, "services"), SERVICES)
+            } else {
+                publish_gatt(ctx, Handle.null(), failure)
+            }
+        }
+    }
+}
+
+priv unsafe fn matching_callback(
+    delegate: Handle,
+    peripheral: Handle,
+    attribute: Handle,
+    operation: i32,
+): CPtr<CentralContext> {
+    let ctx = callback_target(delegate, peripheral)
+    if ctx.is_null() || (*ctx).operation != operation || (*ctx).wanted != attribute || (*ctx).reply_status != 0 {
+        return CPtr.null()
+    }
+    ctx
+}
+
+priv c fn did_discover_characteristics(
+    delegate: Handle,
+    _sel: Handle,
+    peripheral: Handle,
+    service: Handle,
+    failure: Handle,
+) {
+    unsafe {
+        let ctx = matching_callback(delegate, peripheral, service, CHARACTERISTICS)
+        if !ctx.is_null() {
+            if failure.is_null() {
+                registered_attributes(ctx, get(objc_for(ctx), service, "characteristics"), CHARACTERISTICS)
+            } else {
+                publish_gatt(ctx, Handle.null(), failure)
+            }
+        }
+    }
+}
+
+priv c fn did_discover_descriptors(
+    delegate: Handle,
+    _sel: Handle,
+    peripheral: Handle,
+    characteristic: Handle,
+    failure: Handle,
+) {
+    unsafe {
+        let ctx = matching_callback(delegate, peripheral, characteristic, DESCRIPTORS)
+        if !ctx.is_null() {
+            if failure.is_null() {
+                registered_attributes(ctx, get(objc_for(ctx), characteristic, "descriptors"), DESCRIPTORS)
+            } else {
+                publish_gatt(ctx, Handle.null(), failure)
+            }
+        }
+    }
+}
+
+priv c fn got_characteristic(
+    delegate: Handle,
+    _sel: Handle,
+    peripheral: Handle,
+    characteristic: Handle,
+    failure: Handle,
+) {
+    unsafe {
+        let ctx = callback_target(delegate, peripheral)
+        if ctx.is_null() || (*ctx).terminal != 0 {
+            return
+        }
+        let objc = objc_for(ctx)
+        if (*ctx).operation == READ_CHARACTERISTIC && (*ctx).wanted == characteristic && (*ctx).reply_status == 0 {
+            publish_gatt(ctx, get(objc, characteristic, "value"), failure)
+            return
+        }
+        if !native_bool(objc, characteristic, "isNotifying") {
+            return
+        }
+        if !failure.is_null() {
+            (*ctx).terminal = 1
+            wake_central(ctx)
+            return
+        }
+        if (*ctx).event_count >= MAX_SCAN_EVENTS {
+            (*ctx).overflow = 1
+            wake_central(ctx)
+            return
+        }
+        let identity = objc.send as c fn(Handle, Handle, Handle): usize
+        let attribute = identity((*ctx).attributes, selector(objc, "indexOfObjectIdenticalTo:"), characteristic)
+        let value = get(objc, characteristic, "value")
+        if attribute >= MAX_ATTRIBUTES || value.is_null() {
+            return
+        }
+        let pool = scoped(objc, get(objc, class(objc, "NSAutoreleasePool"), "new"), "drain")
+        let fields = [value_number(objc, attribute), value]
+        push_native_event(ctx, ns_array(objc, fields[0..2]))
+        drop(pool)
+    }
+}
+
+priv c fn got_descriptor(delegate: Handle, _sel: Handle, peripheral: Handle, descriptor: Handle, failure: Handle) {
+    unsafe {
+        let ctx = matching_callback(delegate, peripheral, descriptor, READ_DESCRIPTOR)
+        if !ctx.is_null() {
+            publish_gatt(ctx, get(objc_for(ctx), descriptor, "value"), failure)
+        }
+    }
+}
+
+priv c fn wrote_characteristic(
+    delegate: Handle,
+    _sel: Handle,
+    peripheral: Handle,
+    characteristic: Handle,
+    failure: Handle,
+) {
+    unsafe {
+        let ctx = matching_callback(delegate, peripheral, characteristic, WRITE_CHARACTERISTIC)
+        if !ctx.is_null() {
+            publish_gatt(ctx, Handle.null(), failure)
+        }
+    }
+}
+
+priv c fn wrote_descriptor(delegate: Handle, _sel: Handle, peripheral: Handle, descriptor: Handle, failure: Handle) {
+    unsafe {
+        let ctx = matching_callback(delegate, peripheral, descriptor, WRITE_DESCRIPTOR)
+        if !ctx.is_null() {
+            publish_gatt(ctx, Handle.null(), failure)
+        }
+    }
+}
+
+priv c fn changed_notification(
+    delegate: Handle,
+    _sel: Handle,
+    peripheral: Handle,
+    characteristic: Handle,
+    failure: Handle,
+) {
+    unsafe {
+        let ctx = matching_callback(delegate, peripheral, characteristic, SET_NOTIFY)
+        if !ctx.is_null() {
+            publish_gatt(ctx, Handle.null(), failure)
+        }
+    }
+}
+
+priv c fn ready_to_write(delegate: Handle, _sel: Handle, peripheral: Handle) {
+    unsafe {
+        let ctx = callback_target(delegate, peripheral)
+        if !ctx.is_null() {
+            wake_central(ctx)
+        }
+    }
+}
+
+priv unsafe fn configure_gatt(objc: Objc, delegate: Handle): bool {
+    if os != Os.MacOs {
+        return false
+    }
+    let name = CString.from("CBPeripheralDelegate")
+    let protocol = objc_getProtocol(name.as_ptr())
+    !protocol.is_null()
+        && class_addProtocol(delegate, protocol) != 0
+        && add_selector(objc, delegate, "centralManager:didConnectPeripheral:", did_connect as Handle, "v@:@@")
+        && add_selector(
+            objc,
+            delegate,
+            "centralManager:didFailToConnectPeripheral:error:",
+            failed_connect as Handle,
+            "v@:@@@",
+        )
+        && add_selector(
+            objc,
+            delegate,
+            "centralManager:didDisconnectPeripheral:error:",
+            did_disconnect as Handle,
+            "v@:@@@",
+        )
+        && add_selector(objc, delegate, "peripheral:didModifyServices:", changed_services as Handle, "v@:@@")
+        && add_selector(objc, delegate, "peripheral:didDiscoverServices:", did_discover_services as Handle, "v@:@@")
+        && add_selector(
+            objc,
+            delegate,
+            "peripheral:didDiscoverCharacteristicsForService:error:",
+            did_discover_characteristics as Handle,
+            "v@:@@@",
+        )
+        && add_selector(
+            objc,
+            delegate,
+            "peripheral:didDiscoverDescriptorsForCharacteristic:error:",
+            did_discover_descriptors as Handle,
+            "v@:@@@",
+        )
+        && add_selector(
+            objc,
+            delegate,
+            "peripheral:didUpdateValueForCharacteristic:error:",
+            got_characteristic as Handle,
+            "v@:@@@",
+        )
+        && add_selector(
+            objc,
+            delegate,
+            "peripheral:didUpdateValueForDescriptor:error:",
+            got_descriptor as Handle,
+            "v@:@@@",
+        )
+        && add_selector(
+            objc,
+            delegate,
+            "peripheral:didWriteValueForCharacteristic:error:",
+            wrote_characteristic as Handle,
+            "v@:@@@",
+        )
+        && add_selector(
+            objc,
+            delegate,
+            "peripheral:didWriteValueForDescriptor:error:",
+            wrote_descriptor as Handle,
+            "v@:@@@",
+        )
+        && add_selector(
+            objc,
+            delegate,
+            "peripheral:didUpdateNotificationStateForCharacteristic:error:",
+            changed_notification as Handle,
+            "v@:@@@",
+        )
+        && add_selector(
+            objc,
+            delegate,
+            "peripheralIsReadyToSendWriteWithoutResponse:",
+            ready_to_write as Handle,
+            "v@:@",
+        )
+}
+
+priv struct NativeRequest : C {
+    ctx: CPtr<CentralContext>,
+    operation: i32,
+    token: usize,
+    parameter: Handle,
+    enable: i32,
+    reply_status: i32,
+    reply_value: Handle,
+    reply_error: Handle,
+    terminal: i32,
+}
+
+priv unsafe fn attribute_class(kind: i32): str {
+    if kind == CHARACTERISTICS {
+        "CBService"
+    } else if kind == READ_DESCRIPTOR || kind == WRITE_DESCRIPTOR {
+        "CBDescriptor"
+    } else {
+        "CBCharacteristic"
+    }
+}
+
+priv unsafe fn write_type(objc: Objc, peripheral: Handle, characteristic: Handle, bytes: Handle, command: bool): i32 {
+    let mode: isize = if command { 1 } else { 0 }
+    let maximum = objc.send as c fn(Handle, Handle, isize): usize
+    let limit = maximum(peripheral, selector(objc, "maximumWriteValueLengthForType:"), mode)
+    if uint(objc, bytes, "length") > limit {
+        return NATIVE_INVALID
+    }
+    if command && !native_bool(objc, peripheral, "canSendWriteWithoutResponse") {
+        return NATIVE_BUSY
+    }
+    let call = objc.send as c fn(Handle, Handle, Handle, Handle, isize)
+    call(peripheral, selector(objc, "writeValue:forCharacteristic:type:"), bytes, characteristic, mode)
+    if command {
+        NATIVE_OK
+    } else {
+        0
+    }
+}
+
+priv unsafe fn run_gatt_request(request: CPtr<NativeRequest>) {
+    let ctx = (*request).ctx
+    let objc = objc_for(ctx)
+    let operation = (*request).operation
+    let param = (*request).parameter
+    let obj = (*ctx).peripheral
+    (*ctx).wanted = Handle.null()
+    (*ctx).operation = operation
+    (*ctx).reply_status = 0
+    if (*ctx).terminal != 0 {
+        (*ctx).reply_status = NATIVE_DISCONNECTED
+        return
+    }
+    let manager = (*ctx).manager
+    if sint(objc, manager, "state") != 5 {
+        (*ctx).reply_status = NATIVE_UNAVAILABLE
+        return
+    }
+    if operation == CONNECT {
+        let uuid = get_with(objc, get(objc, class(objc, "NSUUID"), "alloc"), "initWithUUIDString:", param)
+        let owned_uuid = scoped(objc, uuid, "release")
+        if uuid.is_null() {
+            (*ctx).reply_status = NATIVE_INVALID
+            return
+        }
+        let ids = [uuid]
+        let devices = get_with(objc, manager, "retrievePeripheralsWithIdentifiers:", ns_array(objc, ids[0..1]))
+        if uint(objc, devices, "count") != 1 {
+            (*ctx).reply_status = NATIVE_UNAVAILABLE
+            return
+        }
+        let peripheral = get(objc, index(objc, devices, 0), "retain")
+        (*ctx).peripheral = peripheral
+        perform_with(objc, peripheral, "setDelegate:", (*ctx).delegate)
+        let connect = objc.send as c fn(Handle, Handle, Handle, Handle)
+        connect(manager, selector(objc, "connectPeripheral:options:"), peripheral, Handle.null())
+        drop(owned_uuid)
+        return
+    }
+    if obj.is_null() || sint(objc, obj, "state") != 2 {
+        (*ctx).reply_status = NATIVE_DISCONNECTED
+        return
+    }
+    if operation == DISCONNECT {
+        perform_with(objc, manager, "cancelPeripheralConnection:", obj)
+        return
+    }
+    if operation == SERVICES {
+        perform_with(objc, obj, "discoverServices:", Handle.null())
+        return
+    }
+    if operation == WRITE_LIMITS {
+        let maximum = objc.send as c fn(Handle, Handle, isize): usize
+        let sel = selector(objc, "maximumWriteValueLengthForType:")
+        let limits = [value_number(objc, maximum(obj, sel, 0)), value_number(objc, maximum(obj, sel, 1))]
+        publish_gatt(ctx, ns_array(objc, limits[0..2]), Handle.null())
+        return
+    }
+    let table = (*ctx).attributes
+    if (*request).token >= uint(objc, table, "count") {
+        (*ctx).reply_status = NATIVE_INVALID
+        return
+    }
+    let attr = index(objc, table, (*request).token)
+    if !is_kind(objc, attr, attribute_class(operation)) {
+        (*ctx).reply_status = NATIVE_INVALID
+        return
+    }
+    (*ctx).wanted = attr
+    if operation == CHARACTERISTICS {
+        let call = objc.send as c fn(Handle, Handle, Handle, Handle)
+        call(obj, selector(objc, "discoverCharacteristics:forService:"), Handle.null(), attr)
+    } else if operation == DESCRIPTORS {
+        perform_with(objc, obj, "discoverDescriptorsForCharacteristic:", attr)
+    } else if operation == READ_CHARACTERISTIC {
+        // Apple uses one completion selector for reads and for value
+        // notifications, with no correlation tag. Require unsubscribe.
+        if native_bool(objc, attr, "isNotifying") {
+            (*ctx).reply_status = NATIVE_INVALID
+        } else {
+            perform_with(objc, obj, "readValueForCharacteristic:", attr)
+        }
+    } else if operation == READ_DESCRIPTOR {
+        perform_with(objc, obj, "readValueForDescriptor:", attr)
+    } else if operation == WRITE_CHARACTERISTIC || operation == WRITE_COMMAND {
+        (*ctx).reply_status = write_type(objc, obj, attr, param, operation == WRITE_COMMAND)
+    } else if operation == WRITE_DESCRIPTOR {
+        let uuid = ns_uuid(objc, get(objc, attr, "UUID"))
+        if uuid.is_err() || uuid.ok() == Option.Some(uuid16(0x2902)) {
+            (*ctx).reply_status = NATIVE_NOT_SUPPORTED
+            return
+        }
+        let call = objc.send as c fn(Handle, Handle, Handle, Handle)
+        call(obj, selector(objc, "writeValue:forDescriptor:"), param, attr)
+    } else if operation == SET_NOTIFY {
+        let method = selector(objc, "setNotifyValue:forCharacteristic:")
+        if arch == Arch.Aarch64 {
+            let call = objc.send as c fn(Handle, Handle, u8, Handle)
+            call(obj, method, (*request).enable as u8, attr)
+        } else {
+            let call = objc.send as c fn(Handle, Handle, i8, Handle)
+            call(obj, method, (*request).enable as i8, attr)
+        }
+    } else {
+        (*ctx).reply_status = NATIVE_NOT_SUPPORTED
+    }
+}
+
+priv c fn begin_gatt(raw: Handle) {
+    unsafe {
+        let request = raw as CPtr<NativeRequest>
+        let objc = objc_for((*request).ctx)
+        let pool = scoped(objc, get(objc, class(objc, "NSAutoreleasePool"), "new"), "drain")
+        run_gatt_request(request)
+        drop(pool)
+    }
+}
+
+priv c fn snapshot_gatt(raw: Handle) {
+    unsafe {
+        let request = raw as CPtr<NativeRequest>
+        let ctx = (*request).ctx
+        (*request).reply_status = (*ctx).reply_status
+        (*request).reply_value = (*ctx).reply_value
+        (*request).reply_error = (*ctx).reply_error
+        (*ctx).reply_value = Handle.null()
+        (*ctx).reply_error = Handle.null()
+        (*request).terminal = (*ctx).terminal
+    }
+}
+
+priv unsafe fn raw_data(objc: Objc, bytes: [u8]): Handle {
+    let call = objc.send as c fn(Handle, Handle, CPtr<u8>, usize): Handle
+    let head = if bytes.is_empty() { CPtr<u8>.null() } else { (&bytes[0]) as CPtr<u8> }
+    call(class(objc, "NSData"), selector(objc, "dataWithBytes:length:"), head, bytes.len())
+}
+
+priv unsafe fn native_failure(objc: Objc, status: i32, failure: Handle): BluetoothError {
+    if status == NATIVE_ERROR && !failure.is_null() {
+        let domain = ns_text(objc, get(objc, failure, "domain"), 128) orelse "NSError".to_string()
+        let code = sint(objc, failure, "code")
+        let message =
+            ns_text(objc, get(objc, failure, "localizedDescription"), 1024)
+            orelse "CoreBluetooth request failed".to_string()
+        if (domain == "CBATTErrorDomain" && (code == 5 || code == 8 || code == 12 || code == 15))
+            || (domain == "CBErrorDomain" && code == 14) {
+            return BluetoothError.AccessDenied(message)
+        }
+        return BluetoothError.NativeUnavailable(format("{domain} {code}: {message}"))
+    }
+    if status == NATIVE_INVALID {
+        BluetoothError.InvalidInput
+    } else if status == NATIVE_LIMIT {
+        BluetoothError.Limit
+    } else if status == NATIVE_NOT_SUPPORTED {
+        BluetoothError.Unsupported
+    } else if status == NATIVE_TIMEOUT {
+        unavailable("CoreBluetooth GATT operation timed out; reconnect before retrying")
+    } else if status == NATIVE_UNAVAILABLE {
+        unavailable("the CoreBluetooth adapter or selected peripheral is unavailable")
+    } else if status == NATIVE_DISCONNECTED {
+        unavailable("CoreBluetooth disconnected or invalidated the GATT database")
+    } else {
+        BluetoothError.InvalidReply
+    }
+}
+
+/// A CoreBluetooth attribute kind.
+///
+/// ```carrot
+/// use bluetooth.CoreBluetoothAttributeKind
+/// assert(CoreBluetoothAttributeKind.Service != CoreBluetoothAttributeKind.Characteristic)
+/// ```
+enum CoreBluetoothAttributeKind : Copy, Clone, Eq, Debug {
+    Service,
+    Characteristic,
+    Descriptor,
+}
+
+/// Owned discovery metadata and a connection-local token.
+/// The same UUID may occur more than once. Keep the specific discovered value
+/// rather than using a UUID as a global handle.
+///
+/// ```carrot
+/// use bluetooth.{CoreBluetoothAttribute, Uuid}
+/// fn id(
+///     value: &CoreBluetoothAttribute,
+/// ): Uuid {
+///     value.uuid
+/// }
+/// ```
+struct CoreBluetoothAttribute : Copy, Clone, Eq, Debug {
+    priv session: Uuid,
+    priv token: usize,
+    kind: CoreBluetoothAttributeKind,
+    uuid: Uuid,
+    properties: u32,
+    primary: bool,
+}
+
+/// Link events and owned characteristic notifications/indications. The
+/// platform does not distinguish a notification from an indication here.
+///
+/// ```carrot
+/// use bluetooth.CoreBluetoothEvent
+/// fn is_connected(
+///     event: &CoreBluetoothEvent,
+/// ): bool {
+///     if let CoreBluetoothEvent.Connected = *event {
+///         return true
+///     }
+///     false
+/// }
+/// ```
+enum CoreBluetoothEvent {
+    Connected,
+    Disconnected,
+    Value { attribute: CoreBluetoothAttribute, data: List<u8> },
+}
+
+/// The OS-reported individual write limits, not the negotiated ATT MTU.
+///
+/// ```carrot
+/// use bluetooth.CoreBluetoothWriteLimits
+/// let limits = CoreBluetoothWriteLimits { with_response: 128, without_response: 20 }
+/// assert(limits.with_response > limits.without_response)
+/// ```
+struct CoreBluetoothWriteLimits : Copy, Clone, Eq, Debug {
+    with_response: usize,
+    without_response: usize,
+}
+
+priv enum GattReply {
+    Done,
+    Attributes(List<CoreBluetoothAttribute>),
+    Bytes(List<u8>),
+    WriteLimits(CoreBluetoothWriteLimits),
+}
+
+priv struct GattCommand {
+    operation: i32,
+    token: usize,
+    uuid: Option<Uuid>,
+    data: List<u8>,
+    enable: bool,
+    response: Channel<Result<GattReply, BluetoothError>>,
+}
+
+priv struct GattWorker {
+    central: NativeCentral,
+    session: Uuid,
+    deadline: Duration,
+    event_output: Channel<CoreBluetoothEvent>,
+    attributes: Map<usize, CoreBluetoothAttribute>,
+}
+
+priv unsafe fn flush_gatt_events(worker: &GattWorker): Result<(), BluetoothError> {
+    let central = &worker.central
+    let context = central.context
+    let objc = objc_for(context)
+    // We reuse the same bounded retained-object queue as scanning. The records
+    // in this mode have exactly two fields: session-local token and NSData.
+    for _i in 0..MAX_SCAN_EVENTS {
+        (central.sync)(central.queue, context as Handle, take_scan_result)
+        let raw = (*context).output
+        if raw.is_null() {
+            // Callbacks can set overflow at any time. Read its snapshot on
+            // the owner's queue, including when there was no next item.
+            (central.sync)(central.queue, context as Handle, snapshot_scan_status)
+            if (*context).state == -1 {
+                return Result.Err(BluetoothError.Limit)
+            }
+            if (*context).state != 5 {
+                return Result.Err(unavailable("CoreBluetooth adapter changed state during the GATT session"))
+            }
+            return Result.Ok(())
+        }
+        let retained = scoped(objc, raw, "release")
+        let token = uint(objc, index(objc, raw, 0), "unsignedIntegerValue")
+        let attribute = worker.attributes.get(&token) orelse { return Result.Err(BluetoothError.InvalidReply) }
+        let data = ns_data(objc, index(objc, raw, 1), MAX_GATT_BYTES)?
+        drop(retained)
+        match worker.event_output.try_send(CoreBluetoothEvent.Value { attribute: *attribute, data }) {
+            TrySend.Sent => {}
+            TrySend.Full(_) => return Result.Err(BluetoothError.Limit),
+            TrySend.Closed(_) => return Result.Err(unavailable("the CoreBluetooth connection was closed")),
+        }
+    }
+    Result.Ok(())
+}
+
+priv unsafe fn descriptor_bytes(objc: Objc, value: Handle, uuid: Uuid): Result<List<u8>, BluetoothError> {
+    if is_kind(objc, value, "NSData") {
+        return ns_data(objc, value, MAX_GATT_BYTES)
+    }
+    if is_kind(objc, value, "NSString") {
+        let string = ns_text(objc, value, MAX_GATT_BYTES)?
+        return Result.Ok(string.as_bytes().to_list())
+    }
+    // CoreBluetooth presents these standard two-octet descriptors as
+    // NSNumber instead of NSData. Other number shapes have no byte contract.
+    if is_kind(objc, value, "NSNumber")
+        && (uuid == uuid16(0x2900) || uuid == uuid16(0x2902) || uuid == uuid16(0x2903)) {
+        let raw = uint(objc, value, "unsignedIntegerValue")
+        if raw > 65535 {
+            return Result.Err(BluetoothError.InvalidReply)
+        }
+        return Result.Ok(List.from([raw as u8, (raw >> 8) as u8]))
+    }
+    Result.Err(BluetoothError.Unsupported)
+}
+
+priv unsafe fn gatt_value(worker: &mut GattWorker, mode: i32, value: Handle, token: usize): Result<
+    GattReply,
+    BluetoothError,
+> {
+    let objc = objc_for(worker.central.context)
+    if mode == READ_CHARACTERISTIC {
+        return Result.Ok(GattReply.Bytes(ns_data(objc, value, MAX_GATT_BYTES)?))
+    }
+    if mode == READ_DESCRIPTOR {
+        if let Option.Some(attr) = worker.attributes.get(&token) {
+            return Result.Ok(GattReply.Bytes(descriptor_bytes(objc, value, attr.uuid)?))
+        }
+        return Result.Err(BluetoothError.InvalidInput)
+    }
+    if mode == WRITE_LIMITS {
+        return Result.Ok(GattReply.WriteLimits(CoreBluetoothWriteLimits {
+                with_response: uint(objc, index(objc, value, 0), "unsignedIntegerValue"),
+                without_response: uint(objc, index(objc, value, 1), "unsignedIntegerValue"),
+            }))
+    }
+    let kind = if mode == SERVICES {
+        CoreBluetoothAttributeKind.Service
+    } else if mode == CHARACTERISTICS {
+        CoreBluetoothAttributeKind.Characteristic
+    } else if mode == DESCRIPTORS {
+        CoreBluetoothAttributeKind.Descriptor
+    } else {
+        return Result.Ok(GattReply.Done)
+    }
+    let count = uint(objc, value, "count")
+    let mut result = List<CoreBluetoothAttribute>.with_capacity(count)
+    for i in 0..count {
+        let item = index(objc, value, i)
+        let attribute = CoreBluetoothAttribute {
+            session: worker.session,
+            kind,
+            uuid: ns_uuid(objc, index(objc, item, 0))?,
+            token: uint(objc, index(objc, item, 1), "unsignedIntegerValue"),
+            properties: uint(objc, index(objc, item, 2), "unsignedIntegerValue") as u32,
+            primary: uint(objc, index(objc, item, 3), "unsignedIntegerValue") != 0,
+        }
+        let _ = worker.attributes.insert(attribute.token, attribute)
+        result.push(attribute)
+    }
+    Result.Ok(GattReply.Attributes(result))
+}
+
+// Indeterminate writes are never replayed. A timeout ends the session rather
+// than letting a later callback satisfy a subsequent request.
+priv fn terminal_gatt(status: i32): bool {
+    status == NATIVE_TIMEOUT || status == NATIVE_DISCONNECTED || status == NATIVE_UNAVAILABLE || status == NATIVE_LIMIT
+}
+
+priv unsafe fn exchange_gatt(
+    worker: &mut GattWorker,
+    command: &GattCommand,
+    must_end: &mut bool,
+): Result<GattReply, BluetoothError> {
+    let context = worker.central.context
+    let objc = objc_for(context)
+    let sync = worker.central.sync
+    let queue = worker.central.queue
+    let pool = scoped(objc, get(objc, class(objc, "NSAutoreleasePool"), "new"), "drain")
+    let buffer = if let Option.Some(id) = command.uuid {
+        let text = format("{id}")
+        ns_string(objc, text.as_str())
+    } else if command.operation == WRITE_CHARACTERISTIC
+        || command.operation == WRITE_COMMAND
+        || command.operation == WRITE_DESCRIPTOR {
+        raw_data(objc, command.data.as_slice())
+    } else {
+        Handle.null()
+    }
+    if (
+        command.operation == CONNECT
+            || command.operation == WRITE_CHARACTERISTIC
+            || command.operation == WRITE_COMMAND
+            || command.operation == WRITE_DESCRIPTOR
+    )
+        && buffer.is_null() {
+        return Result.Err(unavailable("CoreBluetooth request input could not be allocated"))
+    }
+    let mut request = NativeRequest {
+        ctx: context,
+        operation: command.operation,
+        token: command.token,
+        parameter: buffer,
+        enable: if command.enable { 1 } else { 0 },
+        reply_status: 0,
+        reply_value: Handle.null(),
+        reply_error: Handle.null(),
+        terminal: 0,
+    }
+    let start = Instant.now()
+    sync(queue, (&mut request) as Handle, begin_gatt)
+    loop {
+        sync(queue, (&mut request) as Handle, snapshot_gatt)
+        let status = request.reply_status
+        if status != 0 && status != NATIVE_BUSY {
+            let owned_value = scoped(objc, request.reply_value, "release")
+            let owned_error = scoped(objc, request.reply_error, "release")
+            if status != NATIVE_OK {
+                *must_end = terminal_gatt(status) || request.terminal != 0
+                return Result.Err(native_failure(objc, status, request.reply_error))
+            }
+            *must_end = request.terminal != 0
+            let output = gatt_value(worker, command.operation, request.reply_value, command.token)
+            drop(owned_value)
+            drop(owned_error)
+            drop(pool)
+            return output
+        }
+        if request.terminal != 0 || worker.event_output.is_closed() {
+            *must_end = true
+            return Result.Err(native_failure(objc, NATIVE_DISCONNECTED, Handle.null()))
+        }
+        let elapsed = start.elapsed()
+        if elapsed >= worker.deadline {
+            *must_end = true
+            return Result.Err(native_failure(objc, NATIVE_TIMEOUT, Handle.null()))
+        }
+        if let Result.Err(why) = flush_gatt_events(&*worker) {
+            *must_end = true
+            return Result.Err(why)
+        }
+        wait_central(&worker.central, WAIT_GATT, worker.deadline - elapsed)
+        if status == NATIVE_BUSY {
+            // The previous no-response write was not sent. Retry only the
+            // readiness check, never a request handed to CoreBluetooth.
+            sync(queue, (&mut request) as Handle, begin_gatt)
+        }
+    }
+}
+
+priv fn command_for(
+    operation: i32,
+    token: usize,
+    uuid: Option<Uuid>,
+    data: List<u8>,
+    enable: bool,
+): GattCommand {
+    GattCommand {
+        operation,
+        token,
+        uuid,
+        data,
+        enable,
+        response: Channel<Result<GattReply, BluetoothError>>.bounded(1),
+    }
+}
+
+priv unsafe fn connection_worker(
+    id: Uuid,
+    timeout: Duration,
+    commands: &Channel<GattCommand>,
+    output: &Channel<CoreBluetoothEvent>,
+    ready: &Channel<Result<(), BluetoothError>>,
+): Result<(), BluetoothError> {
+    let central = open_central(timeout)?
+    let mut worker = GattWorker {
+        central,
+        session: Uuid.v4(),
+        deadline: timeout,
+        event_output: (*output).clone(),
+        attributes: Map.new(),
+    }
+    let mut is_terminal = false
+    let initial = command_for(CONNECT, 0, Option.Some(id), List.new(), false)
+    let _ = exchange_gatt(&mut worker, &initial, &mut is_terminal)?
+    if is_terminal {
+        return Result.Err(unavailable("CoreBluetooth disconnected during startup"))
+    }
+    let _ = output.try_send(CoreBluetoothEvent.Connected)
+    let _ = ready.try_send(Result.Ok(()))
+    ready.close()
+    let context = worker.central.context
+    let objc = objc_for(context)
+    while !commands.is_closed() {
+        if commands.is_closed() || is_terminal {
+            break
+        }
+        let pool = scoped(objc, get(objc, class(objc, "NSAutoreleasePool"), "new"), "drain")
+        flush_gatt_events(&worker)?
+        drop(pool)
+        // Capture the terminal state even if the caller is only listening
+        // for asynchronous events with no queued requests.
+        let mut snapshot = NativeRequest {
+            ctx: context,
+            operation: 0,
+            token: 0,
+            parameter: Handle.null(),
+            enable: 0,
+            reply_status: 0,
+            reply_value: Handle.null(),
+            reply_error: Handle.null(),
+            terminal: 0,
+        }
+        (worker.central.sync)(worker.central.queue, (&mut snapshot) as Handle, snapshot_gatt)
+        if snapshot.terminal != 0 {
+            break
+        }
+        match commands.recv_timeout(Duration.from_millis(10)) {
+            TryRecv.Value(command) => {
+                let result = exchange_gatt(&mut worker, &command, &mut is_terminal)
+                let reply = command.response
+                let _ = reply.try_send(result)
+                reply.close()
+            }
+            TryRecv.Empty => {}
+            TryRecv.Closed => break,
+        }
+    }
+    Result.Ok(())
+}
+
+/// A serialized, owned CoreBluetooth GATT connection. Dropping this handle
+/// requests cancellation; use close to wait for an explicit disconnect.
+///
+/// ```carrot
+/// use bluetooth.CoreBluetoothConnection
+/// fn release(
+///     connection: CoreBluetoothConnection,
+/// ) {
+///     let _ = connection.close()
+/// }
+/// ```
+struct CoreBluetoothConnection {
+    priv commands: Channel<GattCommand>,
+    priv events: Channel<CoreBluetoothEvent>,
+    priv done: Channel<Result<(), BluetoothError>>,
+    priv owner: Option<Uuid>,
+}
+
+CoreBluetoothConnection : Drop {
+    fn drop(&mut self) {
+        self.commands.close()
+        self.events.close()
+    }
+}
+
+priv fn request_gatt(
+    connection: &CoreBluetoothConnection,
+    command: GattCommand,
+): Result<GattReply, BluetoothError> {
+    let response = command.response.clone()
+    if connection.commands.is_closed() {
+        return Result.Err(unavailable("the CoreBluetooth connection has ended"))
+    }
+    connection.commands.send(command).map_err(|_| unavailable("the CoreBluetooth connection has ended"))?
+    // The worker closes the reply on completion. Periodically check the
+    // session channel as well, so unexpected disconnect cannot strand a
+    // request queued just as its worker terminates.
+    loop {
+        match response.recv_timeout(Duration.from_millis(20)) {
+            TryRecv.Value(result) => return result,
+            TryRecv.Closed => return Result.Err(unavailable("CoreBluetooth did not produce a GATT response")),
+            TryRecv.Empty => {
+                if connection.commands.is_closed() {
+                    return Result.Err(unavailable("the CoreBluetooth connection has ended"))
+                }
+            }
+        }
+    }
+}
+
+priv fn request_attrs(
+    connection: &mut CoreBluetoothConnection,
+    operation: i32,
+    token: usize,
+): Result<List<CoreBluetoothAttribute>, BluetoothError> {
+    match request_gatt(&*connection, command_for(operation, token, Option.None, List.new(), false))? {
+        GattReply.Attributes(items) => {
+            if !items.is_empty() {
+                connection.owner = Option.Some(items[0].session)
+            }
+            Result.Ok(items)
+        }
+        _ => Result.Err(BluetoothError.InvalidReply),
+    }
+}
+
+priv fn own_attribute(
+    connection: &CoreBluetoothConnection,
+    attribute: &CoreBluetoothAttribute,
+    kind: CoreBluetoothAttributeKind,
+): Result<usize, BluetoothError> {
+    if connection.owner != Option.Some(attribute.session) || attribute.kind != kind {
+        return Result.Err(BluetoothError.InvalidInput)
+    }
+    Result.Ok(attribute.token)
+}
+
+CoreBluetoothConnection {
+    // The portable connection actor is the only consumer that may export
+    // its owned event reader. Do not expose the writable channel to users.
+    priv fn event_reader(&self): Channel<CoreBluetoothEvent> {
+        self.events.clone()
+    }
+
+    /// Discover services, including repeated UUIDs as distinct handles.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, CoreBluetoothAttribute, CoreBluetoothConnection}
+    /// fn inspect(
+    ///     link: &mut CoreBluetoothConnection,
+    /// ): Result<
+    ///     List<
+    ///         CoreBluetoothAttribute,
+    ///     >,
+    ///     BluetoothError,
+    /// > {
+    ///     link.services()
+    /// }
+    /// ```
+    fn services(&mut self): Result<List<CoreBluetoothAttribute>, BluetoothError> {
+        request_attrs(self, SERVICES, 0)
+    }
+
+    /// Discover the characteristics belonging to this service in the session.
+    ///
+    /// ```carrot
+    /// use bluetooth.{CoreBluetoothAttribute, CoreBluetoothConnection}
+    /// fn inspect(
+    ///     link: &mut CoreBluetoothConnection,
+    ///     service: &CoreBluetoothAttribute,
+    /// ) {
+    ///     let _ = link.characteristics(
+    ///         service,
+    ///     )
+    /// }
+    /// ```
+    fn characteristics(&mut self, service: &CoreBluetoothAttribute): Result<
+        List<CoreBluetoothAttribute>,
+        BluetoothError,
+    > {
+        let token = own_attribute(&*self, service, CoreBluetoothAttributeKind.Service)?
+        request_attrs(self, CHARACTERISTICS, token)
+    }
+
+    /// List this characteristic's descriptors as session-local handles.
+    ///
+    /// ```carrot
+    /// use bluetooth.{CoreBluetoothAttribute, CoreBluetoothConnection}
+    /// fn inspect(
+    ///     link: &mut CoreBluetoothConnection,
+    ///     characteristic: &CoreBluetoothAttribute,
+    /// ) {
+    ///     let _ = link.descriptors(
+    ///         characteristic,
+    ///     )
+    /// }
+    /// ```
+    fn descriptors(&mut self, characteristic: &CoreBluetoothAttribute): Result<
+        List<CoreBluetoothAttribute>,
+        BluetoothError,
+    > {
+        let token = own_attribute(&*self, characteristic, CoreBluetoothAttributeKind.Characteristic)?
+        request_attrs(self, DESCRIPTORS, token)
+    }
+
+    /// Read characteristic bytes. Unsubscribe first if this characteristic
+    /// sends notifications: CoreBluetooth uses the same callback for both.
+    ///
+    /// ```carrot
+    /// use bluetooth.{CoreBluetoothAttribute, CoreBluetoothConnection}
+    /// fn inspect(
+    ///     link: &mut CoreBluetoothConnection,
+    ///     item: &CoreBluetoothAttribute,
+    /// ) {
+    ///     let _ = link.read_characteristic(
+    ///         item,
+    ///     )
+    /// }
+    /// ```
+    fn read_characteristic(&mut self, item: &CoreBluetoothAttribute): Result<List<u8>, BluetoothError> {
+        let token = own_attribute(&*self, item, CoreBluetoothAttributeKind.Characteristic)?
+        match request_gatt(&*self, command_for(READ_CHARACTERISTIC, token, Option.None, List.new(), false))? {
+            GattReply.Bytes(data) => Result.Ok(data),
+            _ => Result.Err(BluetoothError.InvalidReply),
+        }
+    }
+
+    /// Read a descriptor as bytes. Apple strings become UTF-8; standard
+    /// 16-bit numeric descriptor values use little-endian order.
+    ///
+    /// ```carrot
+    /// use bluetooth.{CoreBluetoothAttribute, CoreBluetoothConnection}
+    /// fn inspect(
+    ///     link: &mut CoreBluetoothConnection,
+    ///     item: &CoreBluetoothAttribute,
+    /// ) {
+    ///     let _ = link.read_descriptor(
+    ///         item,
+    ///     )
+    /// }
+    /// ```
+    fn read_descriptor(&mut self, item: &CoreBluetoothAttribute): Result<List<u8>, BluetoothError> {
+        let token = own_attribute(&*self, item, CoreBluetoothAttributeKind.Descriptor)?
+        match request_gatt(&*self, command_for(READ_DESCRIPTOR, token, Option.None, List.new(), false))? {
+            GattReply.Bytes(data) => Result.Ok(data),
+            _ => Result.Err(BluetoothError.InvalidReply),
+        }
+    }
+
+    /// Write explicitly with or without a response. A no-response write
+    /// only confirms handoff to CoreBluetooth, not remote delivery.
+    ///
+    /// ```carrot
+    /// use bluetooth.{CoreBluetoothAttribute, CoreBluetoothConnection}
+    /// fn send(
+    ///     link: &mut CoreBluetoothConnection,
+    ///     item: &CoreBluetoothAttribute,
+    ///     bytes: [u8],
+    /// ) {
+    ///     let _ = link.write_characteristic(
+    ///         item,
+    ///         bytes,
+    ///         true,
+    ///     )
+    /// }
+    /// ```
+    fn write_characteristic(&mut self, item: &CoreBluetoothAttribute, bytes: [u8], with_response: bool): Result<
+        (),
+        BluetoothError,
+    > {
+        let token = own_attribute(&*self, item, CoreBluetoothAttributeKind.Characteristic)?
+        if bytes.len() > MAX_GATT_BYTES {
+            return Result.Err(BluetoothError.Limit)
+        }
+        let mode = if with_response { WRITE_CHARACTERISTIC } else { WRITE_COMMAND }
+        let _ = request_gatt(&*self, command_for(mode, token, Option.None, bytes.to_list(), false))?
+        Result.Ok(())
+    }
+
+    /// Write a descriptor value. To operate the client-configuration
+    /// descriptor, use set_notifications instead as required by CoreBluetooth.
+    ///
+    /// ```carrot
+    /// use bluetooth.{CoreBluetoothAttribute, CoreBluetoothConnection}
+    /// fn send(
+    ///     link: &mut CoreBluetoothConnection,
+    ///     item: &CoreBluetoothAttribute,
+    ///     bytes: [u8],
+    /// ) {
+    ///     let _ = link.write_descriptor(
+    ///         item,
+    ///         bytes,
+    ///     )
+    /// }
+    /// ```
+    fn write_descriptor(&mut self, item: &CoreBluetoothAttribute, bytes: [u8]): Result<(), BluetoothError> {
+        let token = own_attribute(&*self, item, CoreBluetoothAttributeKind.Descriptor)?
+        if item.uuid == uuid16(0x2902) {
+            return Result.Err(BluetoothError.Unsupported)
+        }
+        if bytes.len() > MAX_GATT_BYTES {
+            return Result.Err(BluetoothError.Limit)
+        }
+        let _ = request_gatt(&*self, command_for(WRITE_DESCRIPTOR, token, Option.None, bytes.to_list(), false))?
+        Result.Ok(())
+    }
+
+    /// Enable or disable notifications; values arrive through recv_event.
+    ///
+    /// ```carrot
+    /// use bluetooth.{CoreBluetoothAttribute, CoreBluetoothConnection}
+    /// fn subscribe(
+    ///     link: &mut CoreBluetoothConnection,
+    ///     item: &CoreBluetoothAttribute,
+    /// ) {
+    ///     let _ = link.set_notifications(
+    ///         item,
+    ///         true,
+    ///     )
+    /// }
+    /// ```
+    fn set_notifications(&mut self, item: &CoreBluetoothAttribute, enable: bool): Result<(), BluetoothError> {
+        let token = own_attribute(&*self, item, CoreBluetoothAttributeKind.Characteristic)?
+        let _ = request_gatt(&*self, command_for(SET_NOTIFY, token, Option.None, List.new(), enable))?
+        Result.Ok(())
+    }
+
+    /// Get CoreBluetooth's byte limits for both characteristic write modes.
+    ///
+    /// ```carrot
+    /// use bluetooth.CoreBluetoothConnection
+    /// fn inspect(
+    ///     link: &mut CoreBluetoothConnection,
+    /// ) {
+    ///     let _ = link.write_limits()
+    /// }
+    /// ```
+    fn write_limits(&mut self): Result<CoreBluetoothWriteLimits, BluetoothError> {
+        match request_gatt(&*self, command_for(WRITE_LIMITS, 0, Option.None, List.new(), false))? {
+            GattReply.WriteLimits(value) => Result.Ok(value),
+            _ => Result.Err(BluetoothError.InvalidReply),
+        }
+    }
+
+    /// Receive an owned connection event or notification without occupying a
+    /// Carrot task worker.
+    ///
+    /// ```carrot
+    /// use bluetooth.CoreBluetoothConnection
+    /// fn wait(
+    ///     link: &CoreBluetoothConnection,
+    /// ) {
+    ///     let _ = link.recv_event()
+    /// }
+    /// ```
+    fn recv_event(&self): Option<CoreBluetoothEvent> {
+        self.events.recv()
+    }
+
+    /// Receive one event within a bounded wait; the connection stays open.
+    ///
+    /// ```carrot
+    /// use bluetooth.CoreBluetoothConnection
+    /// fn wait(
+    ///     link: &CoreBluetoothConnection,
+    /// ) {
+    ///     let _ = link.recv_event_timeout(
+    ///         time.Duration.from_secs(
+    ///             1,
+    ///         ),
+    ///     )
+    /// }
+    /// ```
+    fn recv_event_timeout(&self, timeout: Duration): TryRecv<CoreBluetoothEvent> {
+        self.events.recv_timeout(timeout)
+    }
+
+    /// Disconnect this owned peripheral connection and wait for worker cleanup.
+    ///
+    /// ```carrot
+    /// use bluetooth.CoreBluetoothConnection
+    /// fn disconnect(
+    ///     link: CoreBluetoothConnection,
+    /// ) {
+    ///     let _ = link.close()
+    /// }
+    /// ```
+    fn close(self): Result<(), BluetoothError> {
+        let result: Result<(), BluetoothError> = if self.commands.is_closed() {
+            Result.Ok(())
+        } else {
+            request_gatt(&self, command_for(DISCONNECT, 0, Option.None, List.new(), false)).map(|_| ())
+        }
+        self.commands.close()
+        self.events.close()
+        let status = self.done.recv() orelse Result.Err(BluetoothError.InvalidReply)
+        status?
+        result
+    }
+}
+
+CoreBluetooth {
+    /// Connect to a peripheral UUID reported by an authorized CoreBluetooth
+    /// scan. The OS does not expose a MAC address or raw ATT MTU. No pairing
+    /// command or permission request is issued by this package.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, CoreBluetooth, CoreBluetoothConnection, Uuid}
+    /// fn open(
+    ///     id: Uuid,
+    /// ): Result<
+    ///     CoreBluetoothConnection,
+    ///     BluetoothError,
+    /// > {
+    ///     CoreBluetooth.connect(
+    ///         id,
+    ///         5000,
+    ///         32,
+    ///     )
+    /// }
+    /// ```
+    fn connect(id: Uuid, timeout_ms: u32, capacity: usize): Result<CoreBluetoothConnection, BluetoothError> {
+        if os != Os.MacOs {
+            return Result.Err(BluetoothError.Unsupported)
+        }
+        if id == Uuid.nil() || timeout_ms == 0 || timeout_ms > 30000 || capacity == 0 || capacity > MAX_SCAN_EVENTS {
+            return Result.Err(BluetoothError.InvalidInput)
+        }
+        let commands = Channel<GattCommand>.bounded(1)
+        let events = Channel<CoreBluetoothEvent>.bounded(capacity)
+        let ready = Channel<Result<(), BluetoothError>>.bounded(1)
+        let done = Channel<Result<(), BluetoothError>>.bounded(1)
+        let requests = commands.clone()
+        let output = events.clone()
+        let started = ready.clone()
+        let stopped = done.clone()
+        let _ = spawn(|| {
+            let result = unsafe {
+                connection_worker(id, Duration.from_millis(timeout_ms as u64), &requests, &output, &started)
+            }
+            let _ = started.try_send(result.clone())
+            started.close()
+            requests.close()
+            let _ = output.try_send(CoreBluetoothEvent.Disconnected)
+            output.close()
+            let _ = stopped.try_send(result)
+            stopped.close()
+        })
+        (ready.recv() orelse Result.Err(BluetoothError.InvalidReply))?
+        Result.Ok(CoreBluetoothConnection { commands, events, done, owner: Option.None })
+    }
+}
+
+test "CoreBluetooth cannot replay a timed-out GATT operation" {
+    assert(terminal_gatt(NATIVE_TIMEOUT))?
+    assert(terminal_gatt(NATIVE_DISCONNECTED))?
+    assert(terminal_gatt(NATIVE_LIMIT))?
+    assert(!terminal_gatt(NATIVE_BUSY))?
+    if os != Os.MacOs {
+        assert(CoreBluetooth.connect(Uuid.v4(), 500, 4).err() == Option.Some(BluetoothError.Unsupported))?
+    }
+}
+
+test "CoreBluetooth GATT metadata cannot be reused on another connection" {
+    let owner = parse_uuid("54321abc")?
+    let mut connection = CoreBluetoothConnection {
+        commands: Channel.bounded(1),
+        events: Channel.bounded(1),
+        done: Channel.bounded(1),
+        owner: Option.Some(owner),
+    }
+    let mut attribute = CoreBluetoothAttribute {
+        session: owner,
+        token: 4,
+        kind: CoreBluetoothAttributeKind.Descriptor,
+        uuid: uuid16(0x2901),
+        properties: 0,
+        primary: false,
+    }
+    assert_eq(own_attribute(&connection, &attribute, CoreBluetoothAttributeKind.Descriptor)?, 4)?
+    assert_eq(
+        own_attribute(&connection, &attribute, CoreBluetoothAttributeKind.Characteristic).err(),
+        Option.Some(BluetoothError.InvalidInput),
+    )?
+    attribute.session = parse_uuid("12345abc")?
+    assert_eq(
+        own_attribute(&connection, &attribute, CoreBluetoothAttributeKind.Descriptor).err(),
+        Option.Some(BluetoothError.InvalidInput),
+    )?
+    attribute.session = owner
+    attribute.uuid = uuid16(0x2902)
+    assert_eq(
+        connection.write_descriptor(&attribute, [1 as u8, 0][0..2]).err(),
+        Option.Some(BluetoothError.Unsupported),
+    )?
+}
+
+priv struct CheckWake {
+    native: Handle,
+    release: c fn(Handle),
+}
+
+CheckWake : Drop {
+    fn drop(&mut self) {
+        unsafe { (self.release)(self.native) }
+    }
+}
+
+test "CoreBluetooth delegate completion and retirement need no radio or permission" {
+    if os != Os.MacOs {
+        return Result.Ok(())
+    }
+    unsafe {
+        // Load the protocol declarations, but do not construct a manager or
+        // ask the operating system for user consent. NSObject is a stand-in
+        // used solely for pointer equality in the delegate callback.
+        let objc_library = load("/usr/lib/libobjc.A.dylib")?
+        let framework = load("/System/Library/Frameworks/CoreBluetooth.framework/CoreBluetooth")?
+        let dispatch = load("/usr/lib/system/libdispatch.dylib")?
+        let create = symbol(&dispatch, "dispatch_semaphore_create")? as c fn(isize): Handle
+        let wait = symbol(&dispatch, "dispatch_semaphore_wait")? as c fn(Handle, u64): isize
+        let signal = symbol(&dispatch, "dispatch_semaphore_signal")? as c fn(Handle): isize
+        let release = symbol(&dispatch, "dispatch_release")? as c fn(Handle)
+        let native_wake = create(0)
+        assert(!native_wake.is_null())?
+        let wake = CheckWake { native: native_wake, release }
+        let objc = Objc {
+            class: symbol(&objc_library, "objc_getClass")? as c fn(CPtr<CChar>): Handle,
+            sel: symbol(&objc_library, "sel_registerName")? as c fn(CPtr<CChar>): Handle,
+            method: no_class_lookup,
+            send: symbol(&objc_library, "objc_msgSend")?,
+        }
+        let _ = delegate_class(objc)?
+        let pool = scoped(objc, get(objc, class(objc, "NSAutoreleasePool"), "new"), "drain")
+        let object = new_delegate(objc)
+        assert(!object.is_null())?
+        let delegate = scoped(objc, object, "release")
+        let mut ctx = make_context(objc, Handle.null(), scan_keys(&framework)?, native_wake, signal)
+        ctx.peripheral = object
+        let fake = (&mut ctx) as Handle
+        set_context(object, fake)
+        assert(delegate_context(object) as Handle == fake)?
+        ctx.operation = WRITE_DESCRIPTOR
+        did_connect(object, Handle.null(), Handle.null(), object)
+        assert_eq(ctx.reply_status, 0)?
+        ctx.operation = CONNECT
+        ctx.wake_armed = 1
+        did_connect(object, Handle.null(), Handle.null(), Handle.null())
+        assert_eq(ctx.reply_status, 0)?
+        did_connect(object, Handle.null(), Handle.null(), object)
+        assert_eq(ctx.reply_status, NATIVE_OK)?
+        assert_eq(wait(native_wake, 0), 0)?
+        assert(wait(native_wake, 0) != 0)?
+        ctx.reply_status = 0
+        set_context(object, Handle.null())
+        assert(delegate_context(object).is_null())?
+        did_connect(object, Handle.null(), Handle.null(), object)
+        assert_eq(ctx.reply_status, 0)?
+        let placeholder = get(objc, class(objc, "NSNull"), "null")
+        // Exercise O(1) wrapping, retained capacity, and lifetime with no
+        // manager, adapter, or radio. The over-limit record is not retained.
+        ctx.event_next = MAX_SCAN_EVENTS - 1
+        for _i in 0..MAX_SCAN_EVENTS {
+            push_native_event((&mut ctx) as CPtr<CentralContext>, placeholder)
+        }
+        push_native_event((&mut ctx) as CPtr<CentralContext>, placeholder)
+        assert_eq(ctx.overflow, 1)?
+        assert_eq(ctx.event_count, MAX_SCAN_EVENTS)?
+        for _i in 0..MAX_SCAN_EVENTS {
+            let item = pop_native_event((&mut ctx) as CPtr<CentralContext>)
+            assert(item == placeholder)?
+            perform(objc, item, "release")
+        }
+        assert(pop_native_event((&mut ctx) as CPtr<CentralContext>).is_null())?
+        drop(delegate)
+        drop(pool)
+        drop(wake)
+    }
+}

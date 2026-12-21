@@ -234,11 +234,35 @@ jobs:
 
       - name: Build, smoke-test, and package
         shell: bash
+        env:
+          # Linux/Windows hosted runners leave room for two compiler processes; macOS arm64 has 7 GB.
+          CARROT_RELEASE_PACKAGE_JOBS: ${{ matrix.family == 'macos' && '1' || '2' }}
         run: |
           set -eu
           cargo build --release --locked -p carrot_driver
           CARROT_PACKAGES=packages target/release/carrot build tests/driver -o target/carrot_test_driver
           target/carrot_test_driver build_release --target "${{ matrix.target }}" --out dist
+
+      # Use the Windows-on-Arm runner already needed for the native release.
+      # Unlike an x64 runner's --target check, these probes execute Windows
+      # ARM64 code, and fewer than two NUMA nodes is not a failure.
+      - name: Check native Windows ARM64 CPU and affinity
+        if: matrix.target == 'aarch64-pc-windows-msvc' && github.event.repository.visibility == 'public'
+        run: |
+          python tests/check_cpu.py --carrot target/release/carrot.exe \
+            --expect-platform Windows --expect-arch aarch64
+          python tests/check_cpu.py --carrot target/release/carrot.exe --release \
+            --expect-platform Windows --expect-arch aarch64
+          python tests/check_affinity.py --carrot target/release/carrot.exe \
+            --expect-platform Windows --expect-arch aarch64 \
+            --require windows-hard-affinity --require windows-process-groups
+
+      - name: Check pinned binding layouts on native Windows ARM64
+        if: matrix.target == 'aarch64-pc-windows-msvc' && github.event.repository.visibility == 'public'
+        uses: ./.github/actions/stage3-binding-abi
+        with:
+          carrot: target/release/carrot.exe
+          expect-arch: aarch64
 
       - name: Upload the archive and checksum
         uses: actions/upload-artifact@v4
@@ -289,6 +313,8 @@ jobs:
         env:
           CARROT_VERSION: ${{ needs.plan.outputs.version }}
           CARROT_CHANNEL: ${{ needs.plan.outputs.channel }}
+          # A serial rebuild must produce the same archive as the parallel Linux x64 build.
+          CARROT_RELEASE_PACKAGE_JOBS: '1'
         run: |
           set -eu
           cargo build --release --locked -p carrot_driver

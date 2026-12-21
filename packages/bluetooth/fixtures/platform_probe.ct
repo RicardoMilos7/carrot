@@ -1,0 +1,28 @@
+//! Backend-boundary test: does not open a bus, use the radio, or contact hardware.
+use bluetooth.{BluetoothError, Bluez, ScanFilter}
+
+fn main() {
+    if target.os == target.Os.Linux {
+        assert_eq(Bluez.open(0).err(), Option.Some(BluetoothError.InvalidInput))
+        assert_eq(
+            Bluez.scan_events("/org/bluez/hci0", ScanFilter.new(), 1000, 0).err(),
+            Option.Some(BluetoothError.InvalidInput),
+        )
+        println("Linux BLE API validated without opening the bus")
+    } else {
+        assert_eq(Bluez.open(1000).err(), Option.Some(BluetoothError.Unsupported))
+        assert_eq(
+            Bluez.scan_events("/org/bluez/hci0", ScanFilter.new(), 1000, 1).err(),
+            Option.Some(BluetoothError.Unsupported),
+        )
+        assert_eq(
+            Bluez.notifications("/org/bluez/hci0/dev_00_00_00_00_00_01/service001/char001", 1000, 1).err(),
+            Option.Some(BluetoothError.Unsupported),
+        )
+        assert_eq(
+            Bluez.on_worker(1000, |central| central.adapters()).err(),
+            Option.Some(BluetoothError.Unsupported),
+        )
+        println("Linux-only BlueZ calls explicitly refused on this host")
+    }
+}

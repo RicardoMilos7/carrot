@@ -6,9 +6,11 @@ use db.{
     Dialect,
     Expr,
     FromRow,
+    JoinKind,
     Migrator,
     Table,
     Value,
+    check_sql,
     delete_from,
     insert,
     load_migrations,
@@ -16,6 +18,7 @@ use db.{
     select,
     select_for,
     update,
+    validate_sql,
 }
 use sqlite
 
@@ -46,6 +49,9 @@ priv fn migrations_dir(): String {
     }
     panic("cannot locate tests/s3_db/migrations")
 }
+
+const MIGRATED_SCHEMA: str = embed("migrated.schema")
+const READ_EMAIL: str = check_sql(MIGRATED_SCHEMA, "SELECT email FROM users WHERE id = ?", Dialect.Sqlite)
 
 fn run() {
     let dir = migrations_dir()
@@ -80,6 +86,10 @@ fn run() {
     ).unwrap()
     println("qb cli verify: {}", verify_out)
 
+    let captured = run_migrate_cli(["schema".to_string()][0..1], &mut conn, Dialect.Sqlite).unwrap()
+    assert_eq(captured.as_str(), MIGRATED_SCHEMA)
+    assert(run_migrate_cli(["schema".to_string(), "--to".to_string()][0..2], &mut conn, Dialect.Sqlite).is_err())
+
     // Insert with bound parameters (including SQL injection attempt kept strictly bound).
     let injected = "Eve'; DROP TABLE users; --"
     let _ = insert("users")
@@ -110,6 +120,9 @@ fn run() {
         .set("title", Value.from("Analytical Engine"))
         .run(&mut conn, Dialect.Sqlite)
         .unwrap()
+
+    let email = conn.query_one(READ_EMAIL, [Value.Int(1)][0..1]).unwrap().text(0).unwrap()
+    assert_eq(email.as_str(), "ada@example.org")
 
     // Reflection-decoded SELECT.
     let active_users = select_for<UserRow>()
@@ -142,6 +155,29 @@ fn run() {
         joined.rows[0].text_named("author").unwrap(),
         joined.rows[0].text_named("title").unwrap(),
     )
+
+    // A bound restriction in ON keeps unmatched left rows; putting it in WHERE would drop them.
+    let optional = select("users")
+        .alias("u")
+        .columns(["u.name", "p.title"])
+        .join_on(
+            JoinKind.Left,
+            "posts",
+            Expr.and(Expr.eq_col("u.id", "p.user_id"), Expr.eq("p.title", Value.from("Analytical Engine"))),
+            alias: "p",
+        )
+        .where_eq("u.active", Value.Bool(true))
+        .order_asc("u.id")
+        .build(Dialect.Sqlite)
+        .unwrap()
+    let snapshot = db.capture_schema(&mut conn, Dialect.Sqlite).unwrap()
+    validate_sql(snapshot.as_str(), optional.sql.as_str(), Dialect.Sqlite).unwrap()
+    let optional = optional.query(&mut conn).unwrap()
+    assert_eq(optional.len(), 2)
+    assert_eq(optional.rows[0].text(0).unwrap().as_str(), "Ada")
+    assert_eq(optional.rows[0].text(1).unwrap().as_str(), "Analytical Engine")
+    assert_eq(optional.rows[1].text(0).unwrap().as_str(), "Grace")
+    assert_eq(optional.rows[1].values[1], Value.Null)
 
     // UPDATE with RETURNING.
     let updated = update("users")
@@ -180,6 +216,10 @@ fn run() {
         Dialect.Sqlite,
     ).unwrap()
     println("qb cli down: {}", down_out)
+    let rolled_back_schema = run_migrate_cli(["schema".to_string()][0..1], &mut conn, Dialect.Sqlite).unwrap()
+    assert(!rolled_back_schema.contains("users\temail"))
+    assert(rolled_back_schema.contains("users\tname"))
+    assert(validate_sql(rolled_back_schema.as_str(), READ_EMAIL, Dialect.Sqlite).is_err())
     let reset_out = run_migrate_cli(
         ["reset".to_string(), "--dir".to_string(), dir].to_list().as_slice(),
         &mut conn,

@@ -1,0 +1,35 @@
+use std.env.args
+
+use miniaudio.{Audio, Effect, Pcm}
+
+fn main(): Result<()> {
+    let argv = args()
+    assert_eq(argv.len(), 2)
+    let audio = unsafe { Audio.open_path(argv[1].as_str())? }
+    let delay = [Effect.Delay(3, 0.5)]
+    let mut graph = audio.effect_chain(48000, 2, delay[0..1])?
+    let excess = [Effect.Delay(1, 0.0); 9]
+    assert(audio.effect_chain(48000, 2, excess[0..9]).is_err())
+    let invalid = [Effect.LowPass(24000.0, 2)]
+    assert(audio.effect_chain(48000, 2, invalid[0..1]).is_err())
+    drop(audio)
+    let wrong = Pcm.new(44100, 2, List.from([0.0 as f32, 0.0]))?
+    assert(graph.process(&wrong).is_err())
+
+    let first = Pcm.new(48000, 2, List.from([0.5 as f32, 0.0]))?
+    let got = graph.process(&first)?
+    assert_eq(got.samples().to_list(), first.samples().to_list())
+    let mut output = List.from([42.0 as f32; 12])
+    let silence = [0.0 as f32; 12]
+    let nonfinite = [f32.NAN; 12]
+    let volume = [1.01 as f32; 12]
+    assert(graph.process_into(silence[0..11], &mut output).is_err())
+    assert(graph.process_into(nonfinite[0..12], &mut output).is_err())
+    assert(graph.process_into(volume[0..12], &mut output).is_err())
+    assert_eq(output[0], 42.0 as f32)
+    graph.process_into(silence[0..12], &mut output)?
+    let expected = [0.0 as f32, 0.0, 0.0, 0.0, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.125, 0.0]
+    assert_eq(output, List.from(expected))
+    println("miniaudio native effect graph: exact stereo echo across PCM blocks")
+    Result.Ok(())
+}

@@ -1,0 +1,2515 @@
+//! An explicit MQTT session pump
+//! Transport ownership stays with the client.
+
+priv use std.time.{Duration, sleep}
+
+priv use wire.{
+    MAX_PACKET,
+    MqttError,
+    Packet,
+    Parse,
+    Properties,
+    Qos,
+    Version,
+    filter,
+    has_publish_metadata,
+    put_binary,
+    put_publish_metadata,
+    put_text,
+    put_u16,
+    put_u32,
+    put_user,
+    put_var,
+    read_packet,
+    read_properties,
+    send_packet,
+    topic,
+}
+
+priv const MAX_PENDING: usize = 64
+priv const MAX_ALIASES: u16 = 256
+priv const MAX_PENDING_BYTES: usize = 4194304
+priv const MAX_SESSION: usize = 16777216
+
+/// A publish topic, payload, QoS, retain flag and MQTT 5 properties.
+/// ```
+/// # use mqtt
+/// let message = mqtt.Publish.new("sensors/temperature", "21".as_bytes()).unwrap()
+/// assert_eq(message.topic.as_str(), "sensors/temperature")
+/// ```
+struct Publish : Clone, Debug {
+    topic: String,
+    payload: List<u8>,
+    qos: Qos,
+    retain: bool,
+    duplicate: bool,
+    properties: Properties,
+}
+
+Publish {
+    /// Copies a message payload and validates the concrete topic.
+    /// ```
+    /// # use mqtt
+    /// assert(mqtt.Publish.new("sensors/+", "21".as_bytes()).is_err())
+    /// assert(mqtt.Publish.new("sensors/west", "21".as_bytes()).is_ok())
+    /// ```
+    fn new(name: str, data: [u8], qos: Qos = Qos.AtMostOnce): Result<Publish, MqttError> {
+        topic(name)?
+        if data.len() > MAX_PACKET {
+            return Result.Err(MqttError.Limit)
+        }
+        Result.Ok(
+            Publish {
+                topic: name.to_string(),
+                payload: data.to_list(),
+                qos,
+                retain: false,
+                duplicate: false,
+                properties: Properties.new(),
+            },
+        )
+    }
+}
+
+/// Clean start controls server-side state at CONNECT. Reconnects after a
+/// successful session never set it, and replay depends on Session Present.
+/// ```
+/// # use mqtt
+/// let mut options = mqtt.ConnectOptions.new(mqtt.Version.V5, "sensor")
+/// options.session_expiry = 120
+/// assert_eq(options.session_expiry, 120)
+/// ```
+struct ConnectOptions : Clone {
+    version: Version,
+    /// An empty ID requests broker assignment on an initial MQTT 5 clean start.
+    client_id: String,
+    clean_start: bool,
+    keep_alive: u16,
+    session_expiry: u32,
+    topic_alias_maximum: u16,
+    last_will: Option<Publish>,
+    /// MQTT 5 seconds to delay publishing the Will after unexpected disconnect.
+    /// The broker may publish sooner if the session expires first.
+    will_delay: Option<u32>,
+    properties: Properties,
+}
+
+ConnectOptions {
+    /// Starts with a clean connection request and a 30-second keep alive.
+    /// ```
+    /// # use mqtt
+    /// let options = mqtt.ConnectOptions.new(mqtt.Version.V311, "sensor")
+    /// assert(options.clean_start)
+    /// assert_eq(options.keep_alive, 30)
+    /// ```
+    fn new(version: Version, client_id: str): ConnectOptions {
+        ConnectOptions {
+            version,
+            client_id: client_id.to_string(),
+            clean_start: true,
+            keep_alive: 30,
+            session_expiry: 0,
+            topic_alias_maximum: 0,
+            last_will: Option.None,
+            will_delay: Option.None,
+            properties: Properties.new(),
+        }
+    }
+}
+
+/// The peer’s CONNECT acknowledgement and negotiated properties.
+/// ```
+/// # use mqtt
+/// # use mqtt.{Client, ConnectOptions, Version}
+/// # use std.io.IoError
+/// # struct DocDuplex { input: Cursor, output: Cursor }
+/// # DocDuplex : Read {
+/// #     fn read(&mut self, out: &mut List<u8>, limit: usize): Result<usize, IoError> {
+/// #         self.input.read(out, limit)
+/// #     }
+/// # }
+/// # DocDuplex : Write {
+/// #     fn write(&mut self, data: [u8]): Result<usize, IoError> { self.output.write(data) }
+/// #     fn flush(&mut self): Result<(), IoError> { self.output.flush() }
+/// # }
+/// # fn scripted(extra: [u8]): DocDuplex {
+/// #     let mut reply: List<u8> = List.from([32, 2, 0, 0])
+/// #     reply.extend_from_slice(extra)
+/// #     DocDuplex { input: Cursor.new(reply), output: Cursor.empty() }
+/// # }
+/// let mut client = Client<DocDuplex>.new(ConnectOptions.new(Version.V311, "demo"))
+/// let ack = client.connect(scripted(List<u8>.new().as_slice())).unwrap()
+/// assert(!ack.session_present)
+/// ```
+struct ConnAck : Clone, Debug {
+    session_present: bool,
+    reason: u8,
+    properties: Properties,
+}
+
+/// A correlated acknowledgement from the MQTT peer.
+/// ```
+/// # use mqtt
+/// let ack = mqtt.Ack { id: 1, reason: 0, properties: mqtt.Properties.new() }
+/// assert_eq(ack.id, 1)
+/// ```
+struct Ack : Clone, Debug {
+    id: u16,
+    reason: u8,
+    properties: Properties,
+}
+
+/// A decoded message, acknowledgement or session event from the poll pump.
+/// ```
+/// # use mqtt
+/// let event = mqtt.Event.PingResponse
+/// assert(match event { mqtt.Event.PingResponse => true, _ => false })
+/// ```
+enum Event : Debug {
+    Message(Publish),
+    Published(Ack),
+    Subscribed(Ack),
+    Unsubscribed(Ack),
+    PingResponse,
+    Disconnected(u8, Properties),
+    Progress,
+}
+
+/// MQTT 5 policy for existing retained publications when subscribing.
+/// ```
+/// # use mqtt
+/// let policy = mqtt.RetainHandling.NewOnly
+/// assert(policy != mqtt.RetainHandling.Never)
+/// ```
+enum RetainHandling : Copy, Clone, Eq, Debug {
+    Always,
+    NewOnly,
+    Never,
+}
+
+/// Optional MQTT 5 subscription controls. The defaults also work in MQTT 3.1.1.
+/// ```
+/// # use mqtt
+/// let mut options = mqtt.SubscribeOptions.new(mqtt.Qos.AtLeastOnce)
+/// options.identifier = Option.Some(17)
+/// options.retain_handling = mqtt.RetainHandling.NewOnly
+/// assert_eq(options.identifier, Option.Some(17))
+/// ```
+struct SubscribeOptions : Copy, Clone, Eq, Debug {
+    qos: Qos,
+    /// Suppress delivery to the same MQTT client ID that published the message.
+    /// This cannot be used with a shared subscription.
+    no_local: bool,
+    /// Keep a forwarded publication's original RETAIN flag, rather than clearing it.
+    retain_as_published: bool,
+    retain_handling: RetainHandling,
+    /// Optional nonzero MQTT 5 subscription identifier, at most 268435455.
+    identifier: Option<usize>,
+}
+
+SubscribeOptions {
+    /// Requests the given QoS with the default MQTT subscription behavior.
+    /// ```
+    /// # use mqtt
+    /// let options = mqtt.SubscribeOptions.new(mqtt.Qos.AtLeastOnce)
+    /// assert_eq(options.retain_handling, mqtt.RetainHandling.Always)
+    /// ```
+    fn new(qos: Qos = Qos.AtMostOnce): SubscribeOptions {
+        SubscribeOptions {
+            qos,
+            no_local: false,
+            retain_as_published: false,
+            retain_handling: RetainHandling.Always,
+            identifier: Option.None,
+        }
+    }
+
+    priv fn bits(&self): u8 {
+        let retain_bits: u8 = match self.retain_handling {
+            RetainHandling.Always => 0,
+            RetainHandling.NewOnly => 16,
+            RetainHandling.Never => 32,
+        }
+        self.qos.bits() |
+            (if self.no_local { 4 } else { 0 }) |
+            (if self.retain_as_published { 8 } else { 0 }) |
+            retain_bits
+    }
+
+    priv fn validate(&self, version: Version, name: str): Result<(), MqttError> {
+        filter(name)?
+        if version != Version.V5 && (self.bits() > 2 || self.identifier.is_some()) {
+            return Result.Err(MqttError.State)
+        }
+        if let Option.Some(id) = self.identifier {
+            if id == 0 || id > 268435455 {
+                return Result.Err(MqttError.Malformed)
+            }
+        }
+        if version == Version.V5 && name.starts_with("$share/") {
+            if self.no_local {
+                return Result.Err(MqttError.State)
+            }
+            // The group name is nonempty and cannot include a wildcard. The
+            // actual filter after the group must also be present.
+            let bytes = name.as_bytes()
+            for i in 7..bytes.len() {
+                if bytes[i] == 35 || bytes[i] == 43 {
+                    return Result.Err(MqttError.Malformed)
+                }
+                if bytes[i] == 47 {
+                    if i == 7 || i + 1 == bytes.len() {
+                        return Result.Err(MqttError.Malformed)
+                    }
+                    return Result.Ok(())
+                }
+            }
+            return Result.Err(MqttError.Malformed)
+        }
+        Result.Ok(())
+    }
+}
+
+priv struct Subscription : Clone {
+    filter: String,
+    options: SubscribeOptions,
+}
+
+priv enum Outbound : Clone {
+    Publish(Publish, bool),
+    Subscribe(Subscription),
+    Unsubscribe(String),
+}
+
+priv struct Pending : Clone {
+    id: u16,
+    item: Outbound,
+}
+
+priv struct Incoming {
+    id: u16,
+    item: Publish,
+}
+
+/// MQTT session state and in-flight work over a chosen byte transport.
+/// ```
+/// # use mqtt
+/// # use mqtt.{Client, ConnectOptions, Version}
+/// let client = Client<Cursor>.new(ConnectOptions.new(Version.V311, "example"))
+/// assert(!client.connected())
+/// ```
+struct Client<S> {
+    priv stream: Option<S>,
+    priv options: ConnectOptions,
+    priv ever_connected: bool,
+    priv next_id: u16,
+    priv pending: List<Pending>,
+    priv incoming: List<Incoming>,
+    priv subscriptions: List<Subscription>,
+    priv aliases: Map<u16, String>,
+    priv peer: Properties,
+    priv ping_outstanding: bool,
+}
+
+priv fn append_props(out: &mut List<u8>, props: &List<u8>): Result<(), MqttError> {
+    put_var(out, props.len())?
+    out.extend_from_slice(props.as_slice())
+    Result.Ok(())
+}
+
+priv fn handshake_packet(opts: &ConnectOptions, clean: bool): Result<List<u8>, MqttError> {
+    if (opts.client_id.len() == 0 && (opts.version != Version.V5 || !clean)) || opts.topic_alias_maximum > MAX_ALIASES {
+        return Result.Err(MqttError.Malformed)
+    }
+    if opts.will_delay.is_some() && (opts.version != Version.V5 || opts.last_will.is_none()) {
+        return Result.Err(MqttError.State)
+    }
+    let mut body = List<u8>.new()
+    put_text(&mut body, "MQTT")?
+    body.push(if opts.version == Version.V5 { 5 } else { 4 })
+    let mut flags: u8 = if clean { 2 } else { 0 }
+    if let Option.Some(will) = opts.last_will {
+        flags |= 4 | (will.qos.bits() << 3)
+        if will.retain {
+            flags |= 32
+        }
+    }
+    body.push(flags)
+    put_u16(&mut body, opts.keep_alive)
+    if opts.version == Version.V5 {
+        let mut props = List<u8>.new()
+        if opts.session_expiry != 0 {
+            props.push(17)
+            put_u32(&mut props, opts.session_expiry)
+        }
+        if opts.topic_alias_maximum != 0 {
+            props.push(34)
+            put_u16(&mut props, opts.topic_alias_maximum)
+        }
+        props.push(33)
+        put_u16(&mut props, MAX_PENDING as u16)
+        props.push(39)
+        put_u32(&mut props, MAX_PACKET as u32)
+        put_user(&mut props, &opts.properties)?
+        append_props(&mut body, &props)?
+    }
+    put_text(&mut body, opts.client_id.as_str())?
+    if let Option.Some(will) = opts.last_will {
+        topic(will.topic.as_str())?
+        if opts.version == Version.V5 {
+            let mut props = List<u8>.new()
+            if let Option.Some(delay) = opts.will_delay {
+                props.push(24)
+                put_u32(&mut props, delay)
+            }
+            if will.properties.topic_alias.is_some() {
+                return Result.Err(MqttError.State)
+            }
+            validate_publish_payload(&will)?
+            put_publish_metadata(&mut props, &will.properties, false)?
+            append_props(&mut body, &props)?
+        } else if will.properties.topic_alias.is_some() || has_publish_metadata(&will.properties) {
+            return Result.Err(MqttError.State)
+        }
+        put_text(&mut body, will.topic.as_str())?
+        put_binary(&mut body, will.payload.as_slice())?
+    }
+    Result.Ok(body)
+}
+
+priv fn connack(packet: Packet, version: Version, clean: bool): Result<ConnAck, MqttError> {
+    if packet.header != 32 {
+        return Result.Err(MqttError.Malformed)
+    }
+    let mut p = Parse.new(packet.body)
+    let flags = p.u8()?
+    let reason = p.u8()?
+    let present = flags == 1
+    if flags > 1 || (present && (reason != 0 || clean)) || (version == Version.V311 && reason > 5) {
+        return Result.Err(MqttError.Malformed)
+    }
+    let properties = if version == Version.V5 { read_properties(&mut p, 2)? } else { Properties.new() }
+    if p.left() != 0 {
+        return Result.Err(MqttError.Malformed)
+    }
+    if reason != 0 {
+        return Result.Err(MqttError.Rejected(reason))
+    }
+    Result.Ok(ConnAck { session_present: present, reason, properties })
+}
+
+priv fn id_body(id: u16): List<u8> {
+    let mut body = List<u8>.with_capacity(2)
+    put_u16(&mut body, id)
+    body
+}
+
+priv fn validate_publish_payload(item: &Publish): Result<(), MqttError> {
+    if item.properties.payload_utf8.unwrap_or(false) {
+        let _ = str.from_utf8(item.payload.as_slice()).map_err(|_| MqttError.Malformed)?
+    }
+    Result.Ok(())
+}
+
+priv fn publish_packet(item: &Publish, version: Version, peer_alias: u16, id: u16, duplicate: bool): Result<
+    (u8, List<u8>),
+    MqttError,
+> {
+    topic(item.topic.as_str())?
+    if item.payload.len() > MAX_PACKET {
+        return Result.Err(MqttError.Limit)
+    }
+    let mut body = List<u8>.new()
+    put_text(&mut body, item.topic.as_str())?
+    if item.qos != Qos.AtMostOnce {
+        put_u16(&mut body, id)
+    }
+    if version == Version.V5 {
+        let mut props = List<u8>.new()
+        if let Option.Some(alias) = item.properties.topic_alias {
+            if alias == 0 || alias > peer_alias {
+                return Result.Err(MqttError.Malformed)
+            }
+            props.push(35)
+            put_u16(&mut props, alias)
+        }
+        validate_publish_payload(item)?
+        put_publish_metadata(&mut props, &item.properties, false)?
+        append_props(&mut body, &props)?
+    } else if item.properties.topic_alias.is_some() || has_publish_metadata(&item.properties) {
+        return Result.Err(MqttError.State)
+    }
+    body.extend_from_slice(item.payload.as_slice())
+    if body.len() > MAX_PACKET {
+        return Result.Err(MqttError.Limit)
+    }
+    let header = 48 | (item.qos.bits() << 1) | (if item.retain { 1 } else { 0 }) | (if duplicate { 8 } else { 0 })
+    Result.Ok((header, body))
+}
+
+priv fn sub_packet(version: Version, id: u16, filter: str, options: Option<SubscribeOptions>): Result<
+    (u8, List<u8>),
+    MqttError,
+> {
+    let mut body = id_body(id)
+    if version == Version.V5 {
+        let mut properties = List<u8>.new()
+        if let Option.Some(opts) = options {
+            if let Option.Some(identifier) = opts.identifier {
+                properties.push(11)
+                put_var(&mut properties, identifier)?
+            }
+        }
+        append_props(&mut body, &properties)?
+    }
+    put_text(&mut body, filter)?
+    if let Option.Some(options) = options {
+        body.push(options.bits())
+        Result.Ok((130, body))
+    } else {
+        Result.Ok((162, body))
+    }
+}
+
+priv fn permitted_ack_reason(kind: u8, version: Version, reason: u8): bool {
+    if version == Version.V311 {
+        if kind == 9 {
+            return reason <= 2 || reason == 128
+        }
+        return reason == 0
+    }
+    match kind {
+        4 | 5 => match reason {
+            0 | 16 | 128 | 131 | 135 | 144 | 145 | 151 | 153 => true,
+            _ => false,
+        }
+        6 | 7 => reason == 0 || reason == 146,
+        9 => match reason {
+            0 | 1 | 2 | 128 | 131 | 135 | 143 | 145 | 151 | 158 | 161 | 162 => true,
+            _ => false,
+        }
+        11 => match reason {
+            0 | 17 | 128 | 131 | 135 | 143 | 145 => true,
+            _ => false,
+        }
+        _ => false,
+    }
+}
+
+priv fn ack(p: &mut Parse, packet_type: u8, version: Version, sub: bool): Result<Ack, MqttError> {
+    let id = p.u16()?
+    if id == 0 {
+        return Result.Err(MqttError.Malformed)
+    }
+    let mut reason: u8 = 0
+    let mut properties = Properties.new()
+    if sub {
+        if version == Version.V5 {
+            properties = read_properties(p, packet_type)?
+        }
+        if version == Version.V5 || packet_type == 9 {
+            reason = p.u8()?
+        }
+    } else if version == Version.V5 && p.left() != 0 {
+        reason = p.u8()?
+        if p.left() != 0 {
+            properties = read_properties(p, packet_type)?
+        }
+    }
+    if p.left() != 0 || !permitted_ack_reason(packet_type, version, reason) {
+        return Result.Err(MqttError.Malformed)
+    }
+    Result.Ok(Ack { id, reason, properties })
+}
+
+// Connection-scoped aliases, negotiated limits, and sockets do not survive a snapshot.
+priv fn snapshot_count(p: &mut Parse): Result<usize, MqttError> {
+    let count = p.u8()? as usize
+    if count > MAX_PENDING {
+        return Result.Err(MqttError.Limit)
+    }
+    Result.Ok(count)
+}
+
+priv fn snapshot_cap(size: usize): Result<(), MqttError> {
+    if size > MAX_SESSION {
+        Result.Err(MqttError.Limit)
+    } else {
+        Result.Ok(())
+    }
+}
+
+priv fn write_snapshot_publish(out: &mut List<u8>, item: &Publish, inbound: bool): Result<(), MqttError> {
+    put_text(out, item.topic.as_str())?
+    out.push(item.qos.bits() | (if item.retain { 4 } else { 0 }) | (if item.duplicate { 8 } else { 0 }))
+    if item.payload.len() > MAX_PACKET {
+        return Result.Err(MqttError.Limit)
+    }
+    let mut metadata = List<u8>.new()
+    put_publish_metadata(&mut metadata, &item.properties, inbound)?
+    append_props(out, &metadata)?
+    snapshot_cap(out.len())?
+    put_var(out, item.payload.len())?
+    out.extend_from_slice(item.payload.as_slice())
+    snapshot_cap(out.len())
+}
+
+priv fn read_snapshot_publish(
+    p: &mut Parse,
+    version: Version,
+    schema: u8,
+    inbound: bool,
+): Result<Publish, MqttError> {
+    let name = p.text()?
+    topic(name.as_str())?
+    let flags = p.u8()?
+    let qos = Qos.from_bits(flags & 3)?
+    if flags > 15 || qos == Qos.AtMostOnce {
+        return Result.Err(MqttError.Malformed)
+    }
+    let mut properties = Properties.new()
+    if schema == 1 {
+        let count = snapshot_count(p)?
+        for _ in 0..count {
+            let key = p.text()?
+            let value = p.text()?
+            properties.user.push((key, value))
+        }
+    } else {
+        properties = read_properties(p, 3)?
+    }
+    if properties.topic_alias.is_some()
+        || (!inbound && !properties.subscription_ids.is_empty())
+        || (version == Version.V311 && has_publish_metadata(&properties)) {
+        return Result.Err(MqttError.Malformed)
+    }
+    let size = p.var()?
+    if size > MAX_PACKET {
+        return Result.Err(MqttError.Limit)
+    }
+    let payload = p.bytes(size)?
+    Result.Ok(
+        Publish {
+            topic: name,
+            payload,
+            qos,
+            retain: flags & 4 != 0,
+            duplicate: flags & 8 != 0,
+            properties,
+        },
+    )
+}
+
+priv fn write_subscription(out: &mut List<u8>, subscription: &Subscription): Result<(), MqttError> {
+    put_text(out, subscription.filter.as_str())?
+    out.push(subscription.options.bits())
+    put_var(out, subscription.options.identifier.unwrap_or(0))
+}
+
+priv fn read_subscription(p: &mut Parse, schema: u8, version: Version): Result<Subscription, MqttError> {
+    let name = p.text()?
+    let bits = p.u8()?
+    if bits > 63 || (schema < 3 && bits > 2) {
+        return Result.Err(MqttError.Malformed)
+    }
+    let qos = Qos.from_bits(bits & 3)?
+    let retain_handling = match (bits >> 4) & 3 {
+        0 => RetainHandling.Always,
+        1 => RetainHandling.NewOnly,
+        2 => RetainHandling.Never,
+        _ => return Result.Err(MqttError.Malformed),
+    }
+    let id = if schema >= 3 { p.var()? } else { 0 }
+    let identifier: Option<usize> = if id == 0 { Option.None } else { Option.Some(id) }
+    let options = SubscribeOptions {
+        qos,
+        no_local: bits & 4 != 0,
+        retain_as_published: bits & 8 != 0,
+        retain_handling,
+        identifier,
+    }
+    options.validate(version, name.as_str())?
+    Result.Ok(Subscription { filter: name, options })
+}
+
+Client<S> where S: Read + Write {
+    /// Creates client state without opening a socket.
+    /// ```
+    /// # use mqtt
+    /// # use mqtt.{Client, ConnectOptions, Version}
+    /// let client = Client<Cursor>.new(ConnectOptions.new(Version.V311, "example"))
+    /// assert(!client.connected())
+    /// ```
+    fn new(options: ConnectOptions): Client<S> {
+        let stream: Option<S> = Option.None
+        Client {
+            stream,
+            options,
+            ever_connected: false,
+            next_id: 0,
+            pending: List<Pending>.new(),
+            incoming: List<Incoming>.new(),
+            subscriptions: List<Subscription>.new(),
+            aliases: Map<u16, String>.new(),
+            peer: Properties.new(),
+            ping_outstanding: false,
+        }
+    }
+
+    /// Returns a versioned checkpoint of pending messages and subscriptions.
+    /// The caller stores the bytes; they may contain private payloads, and are
+    /// neither authenticated nor encrypted. Use a distinct, stable broker scope
+    /// for each endpoint and account, and write atomically after state changes.
+    /// ```
+    /// # use mqtt
+    /// # use mqtt.Client
+    /// let client = Client<Cursor>.new(mqtt.ConnectOptions.new(mqtt.Version.V5, "sensor"))
+    /// let snapshot = client.session_snapshot("meter-broker/sensors").unwrap()
+    /// assert(snapshot.len() > 0)
+    /// ```
+    fn session_snapshot(&self, broker_scope: str): Result<List<u8>, MqttError> {
+        if broker_scope.len() == 0 || broker_scope.len() > 256 || self.options.client_id.len() == 0 {
+            return Result.Err(MqttError.State)
+        }
+        let mut out: List<u8> = List.from([67, 77, 81, 3])
+        out.push(if self.options.version == Version.V5 { 5 } else { 4 })
+        put_text(&mut out, broker_scope)?
+        put_text(&mut out, self.options.client_id.as_str())?
+        put_u16(&mut out, self.next_id)
+        out.push(self.pending.len() as u8)
+        for pending in self.pending.iter() {
+            put_u16(&mut out, pending.id)
+            match pending.item {
+                Outbound.Publish(item, rel) => {
+                    out.push(if rel { 2 } else { 1 })
+                    write_snapshot_publish(&mut out, &item, false)?
+                }
+                Outbound.Subscribe(sub) => {
+                    out.push(3)
+                    write_subscription(&mut out, &sub)?
+                }
+                Outbound.Unsubscribe(name) => {
+                    out.push(4)
+                    put_text(&mut out, name.as_str())?
+                }
+            }
+            snapshot_cap(out.len())?
+        }
+        out.push(self.incoming.len() as u8)
+        for incoming in self.incoming.iter() {
+            put_u16(&mut out, incoming.id)
+            write_snapshot_publish(&mut out, &incoming.item, true)?
+        }
+        out.push(self.subscriptions.len() as u8)
+        for sub in self.subscriptions.iter() {
+            write_subscription(&mut out, &sub)?
+            snapshot_cap(out.len())?
+        }
+        snapshot_cap(out.len())?
+        Result.Ok(out)
+    }
+
+    /// Reopens an offline checkpoint under the same protocol, client ID and
+    /// broker scope. The supplied options must set clean_start to false, then
+    /// the caller supplies a stream. Restore does not make delivery crash-atomic.
+    /// ```
+    /// # use mqtt
+    /// # use mqtt.Client
+    /// let mut options = mqtt.ConnectOptions.new(mqtt.Version.V5, "sensor")
+    /// options.clean_start = false
+    /// let client = Client<Cursor>.new(options.clone())
+    /// let snapshot = client.session_snapshot("meter-broker/sensors").unwrap()
+    /// let resumed = Client<Cursor>.from_session(options, "meter-broker/sensors", snapshot.as_slice()).unwrap()
+    /// assert(!resumed.connected())
+    /// ```
+    fn from_session(options: ConnectOptions, broker_scope: str, snapshot: [u8]): Result<Client<S>, MqttError> {
+        if snapshot.len() > MAX_SESSION {
+            return Result.Err(MqttError.Limit)
+        }
+        if options.clean_start || broker_scope.len() == 0 || broker_scope.len() > 256 || options.client_id.len() == 0 {
+            return Result.Err(MqttError.State)
+        }
+        let mut p = Parse.new(snapshot.to_list())
+        if p.u8()? != 67 || p.u8()? != 77 || p.u8()? != 81 {
+            return Result.Err(MqttError.Malformed)
+        }
+        let schema = p.u8()?
+        if schema < 1 || schema > 3 {
+            return Result.Err(MqttError.Malformed)
+        }
+        let version = options.version
+        let actual_protocol = p.u8()?
+        let expected_protocol: u8 = if version == Version.V5 { 5 } else { 4 }
+        let actual_scope = p.text()?
+        let actual_client_id = p.text()?
+        if actual_protocol != expected_protocol
+            || actual_scope.as_str() != broker_scope
+            || actual_client_id != options.client_id {
+            return Result.Err(MqttError.State)
+        }
+        let mut client = Client<S>.new(options)
+        client.next_id = p.u16()?
+        let count = snapshot_count(&mut p)?
+        let mut outbound_payload: usize = 0
+        for _ in 0..count {
+            let id = p.u16()?
+            if id == 0 || client.pending_index(id).is_some() {
+                return Result.Err(MqttError.Malformed)
+            }
+            let kind = p.u8()?
+            let item = match kind {
+                1 | 2 => {
+                    let item = read_snapshot_publish(&mut p, version, schema, false)?
+                    if kind == 2 && item.qos != Qos.ExactlyOnce {
+                        return Result.Err(MqttError.Malformed)
+                    }
+                    outbound_payload += item.payload.len()
+                    if outbound_payload > MAX_PENDING_BYTES {
+                        return Result.Err(MqttError.Limit)
+                    }
+                    Outbound.Publish(item, kind == 2)
+                }
+                3 => { Outbound.Subscribe(read_subscription(&mut p, schema, version)?) }
+                4 => {
+                    let name = p.text()?
+                    filter(name.as_str())?
+                    Outbound.Unsubscribe(name)
+                }
+                _ => return Result.Err(MqttError.Malformed),
+            }
+            client.pending.push(Pending { id, item })
+        }
+        let incoming_count = snapshot_count(&mut p)?
+        let mut inbound_payload: usize = 0
+        for _ in 0..incoming_count {
+            let id = p.u16()?
+            if id == 0 {
+                return Result.Err(MqttError.Malformed)
+            }
+            for incoming in client.incoming.iter() {
+                if incoming.id == id {
+                    return Result.Err(MqttError.Malformed)
+                }
+            }
+            let item = read_snapshot_publish(&mut p, version, schema, true)?
+            if item.qos != Qos.ExactlyOnce {
+                return Result.Err(MqttError.Malformed)
+            }
+            inbound_payload += item.payload.len()
+            if inbound_payload > MAX_PENDING_BYTES {
+                return Result.Err(MqttError.Limit)
+            }
+            client.incoming.push(Incoming { id, item })
+        }
+        let subscription_count = snapshot_count(&mut p)?
+        for _ in 0..subscription_count {
+            let restored = read_subscription(&mut p, schema, version)?
+            for sub in client.subscriptions.iter() {
+                if sub.filter == restored.filter {
+                    return Result.Err(MqttError.Malformed)
+                }
+            }
+            client.subscriptions.push(restored)
+        }
+        if p.left() != 0 {
+            return Result.Err(MqttError.Malformed)
+        }
+        Result.Ok(client)
+    }
+
+    /// Reports whether the client owns a live session transport.
+    /// ```
+    /// # use mqtt
+    /// # use mqtt.{Client, ConnectOptions, Version}
+    /// # use std.io.IoError
+    /// # struct DocDuplex { input: Cursor, output: Cursor }
+    /// # DocDuplex : Read {
+    /// #     fn read(&mut self, out: &mut List<u8>, limit: usize): Result<usize, IoError> {
+    /// #         self.input.read(out, limit)
+    /// #     }
+    /// # }
+    /// # DocDuplex : Write {
+    /// #     fn write(&mut self, data: [u8]): Result<usize, IoError> { self.output.write(data) }
+    /// #     fn flush(&mut self): Result<(), IoError> { self.output.flush() }
+    /// # }
+    /// # fn scripted(extra: [u8]): DocDuplex {
+    /// #     let mut reply: List<u8> = List.from([32, 2, 0, 0])
+    /// #     reply.extend_from_slice(extra)
+    /// #     DocDuplex { input: Cursor.new(reply), output: Cursor.empty() }
+    /// # }
+    /// let mut client = Client<DocDuplex>.new(ConnectOptions.new(Version.V311, "demo"))
+    /// let _ = client.connect(scripted(List<u8>.new().as_slice())).unwrap()
+    /// assert(client.connected())
+    /// ```
+    fn connected(&self): bool {
+        self.stream.is_some()
+    }
+
+    /// Returns the configured or assigned client ID. An empty value means
+    /// that broker assignment was requested but has not succeeded yet.
+    /// Save this value with checkpoints that need to survive a process restart.
+    /// ```
+    /// # use mqtt.{Client, ConnectOptions, Version}
+    /// let client = Client<Cursor>.new(ConnectOptions.new(Version.V5, "listener"))
+    /// assert_eq(client.client_id(), "listener")
+    /// let assigned = Client<Cursor>.new(ConnectOptions.new(Version.V5, ""))
+    /// assert_eq(assigned.client_id(), "")
+    /// ```
+    fn client_id(&self): str {
+        self.options.client_id.as_str()
+    }
+
+    /// Exchanges CONNECT/CONNACK and installs the supplied stream.
+    /// ```
+    /// # use mqtt
+    /// # use mqtt.{Client, ConnectOptions, Version}
+    /// # use std.io.IoError
+    /// # struct DocDuplex { input: Cursor, output: Cursor }
+    /// # DocDuplex : Read {
+    /// #     fn read(&mut self, out: &mut List<u8>, limit: usize): Result<usize, IoError> {
+    /// #         self.input.read(out, limit)
+    /// #     }
+    /// # }
+    /// # DocDuplex : Write {
+    /// #     fn write(&mut self, data: [u8]): Result<usize, IoError> { self.output.write(data) }
+    /// #     fn flush(&mut self): Result<(), IoError> { self.output.flush() }
+    /// # }
+    /// # fn scripted(extra: [u8]): DocDuplex {
+    /// #     let mut reply: List<u8> = List.from([32, 2, 0, 0])
+    /// #     reply.extend_from_slice(extra)
+    /// #     DocDuplex { input: Cursor.new(reply), output: Cursor.empty() }
+    /// # }
+    /// let mut client = Client<DocDuplex>.new(ConnectOptions.new(Version.V311, "demo"))
+    /// let ack = client.connect(scripted(List<u8>.new().as_slice())).unwrap()
+    /// assert_eq(ack.reason, 0)
+    /// ```
+    fn connect(&mut self, stream: S): Result<ConnAck, MqttError> {
+        if self.connected() {
+            return Result.Err(MqttError.State)
+        }
+        let clean = !self.ever_connected && self.options.clean_start
+        let mut stream = stream
+        let body = handshake_packet(&self.options, clean)?
+        send_packet(&mut stream, 16, body.as_slice())?
+        let received = read_packet(&mut stream)?
+        let ack = connack(received, self.options.version, clean)?
+        if self.options.client_id.len() == 0 {
+            self.options.client_id =
+                ack.properties.assigned_client_id.clone() orelse return Result.Err(MqttError.Malformed)
+        } else if ack.properties.assigned_client_id.is_some() {
+            // A CONNACK cannot substitute a different identity for an existing session.
+            return Result.Err(MqttError.Malformed)
+        }
+        self.stream = Option.Some(stream)
+        self.ever_connected = true
+        self.peer = ack.properties.clone()
+        self.aliases.clear()
+        self.ping_outstanding = false
+        if !ack.session_present {
+            self.incoming.clear()
+        }
+        let replayed = self.replay(ack.session_present)
+        if replayed.is_err() {
+            self.drop_transport()
+        }
+        replayed?
+        Result.Ok(ack)
+    }
+
+    priv fn validate_packet_size(&self, bytes: usize): Result<(), MqttError> {
+        let mut n = bytes
+        let mut length_bytes: usize = 1
+        while n >= 128 {
+            n >>= 7
+            length_bytes += 1
+        }
+        if bytes + 1 + length_bytes > self.peer.max_packet_size.unwrap_or((MAX_PACKET + 5) as u32) as usize {
+            return Result.Err(MqttError.Limit)
+        }
+        Result.Ok(())
+    }
+
+    priv fn transmit(&mut self, header: u8, body: [u8]): Result<(), MqttError> {
+        self.validate_packet_size(body.len())?
+        let mut stream = self.stream.take() orelse return Result.Err(MqttError.State)
+        send_packet(&mut stream, header, body)?
+        self.stream = Option.Some(stream)
+        Result.Ok(())
+    }
+
+    priv fn validate_publish_capabilities(&self, item: &Publish): Result<(), MqttError> {
+        let max_qos = self.peer.max_qos.unwrap_or(Qos.ExactlyOnce)
+        if item.qos.bits() > max_qos.bits() || (item.retain && !self.peer.retain_available.unwrap_or(true)) {
+            return Result.Err(MqttError.State)
+        }
+        Result.Ok(())
+    }
+
+    priv fn replay(&mut self, session_present: bool): Result<(), MqttError> {
+        let mut publish_count: usize = 0
+        // Check the whole backlog before writing anything. A new broker
+        // connection can negotiate stricter publish capabilities.
+        for item in self.pending.iter() {
+            if let Outbound.Publish(publish, rel) = item.item {
+                if !session_present || !rel {
+                    self.validate_publish_capabilities(&publish)?
+                }
+                publish_count += 1
+            } else if let Outbound.Subscribe(sub) = item.item {
+                self.validate_subscription(sub.filter.as_str(), &sub.options)?
+            }
+        }
+        if publish_count > self.peer.receive_maximum.unwrap_or(u16.MAX) as usize {
+            return Result.Err(MqttError.Limit)
+        }
+        for i in 0..self.pending.len() {
+            let item = self.pending[i].clone()
+            match item.item {
+                Outbound.Publish(publish, rel) => {
+                    if session_present && rel {
+                        let body = id_body(item.id)
+                        self.transmit(98, body.as_slice())?
+                    } else {
+                        let mut publish = publish
+                        publish.properties.topic_alias = Option.None
+                        self.pending[i].item = Outbound.Publish(publish.clone(), false)
+                        let (header, bytes) = publish_packet(
+                            &publish,
+                            self.options.version,
+                            0,
+                            item.id,
+                            session_present,
+                        )?
+                        self.transmit(header, bytes.as_slice())?
+                    }
+                }
+                Outbound.Subscribe(sub) => {
+                    let (header, bytes) = sub_packet(
+                        self.options.version,
+                        item.id,
+                        sub.filter.as_str(),
+                        Option.Some(sub.options),
+                    )?
+                    self.transmit(header, bytes.as_slice())?
+                }
+                Outbound.Unsubscribe(name) => {
+                    let (header, bytes) = sub_packet(self.options.version, item.id, name.as_str(), Option.None)?
+                    self.transmit(header, bytes.as_slice())?
+                }
+            }
+        }
+        if !session_present {
+            let prior = self.subscriptions.clone()
+            for sub in prior.iter() {
+                let mut pending = false
+                for item in self.pending.iter() {
+                    match item.item {
+                        Outbound.Subscribe(other) => {
+                            if other.filter == sub.filter {
+                                pending = true
+                            }
+                        }
+                        Outbound.Unsubscribe(other) => {
+                            if other == sub.filter {
+                                pending = true
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !pending {
+                    let _ = self.subscribe_with(sub.filter.as_str(), sub.options)?
+                }
+            }
+        }
+        Result.Ok(())
+    }
+
+    priv fn next_packet_id(&mut self): Result<u16, MqttError> {
+        if self.pending.len() >= MAX_PENDING {
+            return Result.Err(MqttError.Limit)
+        }
+        for _ in 0..MAX_PENDING + 1 {
+            self.next_id = if self.next_id == u16.MAX { 1 } else { self.next_id + 1 }
+            if self.pending_index(self.next_id).is_none() {
+                return Result.Ok(self.next_id)
+            }
+        }
+        Result.Err(MqttError.Limit)
+    }
+
+    priv fn pending_index(&self, id: u16): Option<usize> {
+        for i in 0..self.pending.len() {
+            if self.pending[i].id == id {
+                return Option.Some(i)
+            }
+        }
+        Option.None
+    }
+
+    /// Sends a publication; QoS 1 and 2 allocate an acknowledgement ID.
+    /// ```
+    /// # use mqtt
+    /// # use mqtt.{Client, ConnectOptions, Version}
+    /// # use std.io.IoError
+    /// # struct DocDuplex { input: Cursor, output: Cursor }
+    /// # DocDuplex : Read {
+    /// #     fn read(&mut self, out: &mut List<u8>, limit: usize): Result<usize, IoError> {
+    /// #         self.input.read(out, limit)
+    /// #     }
+    /// # }
+    /// # DocDuplex : Write {
+    /// #     fn write(&mut self, data: [u8]): Result<usize, IoError> { self.output.write(data) }
+    /// #     fn flush(&mut self): Result<(), IoError> { self.output.flush() }
+    /// # }
+    /// # fn scripted(extra: [u8]): DocDuplex {
+    /// #     let mut reply: List<u8> = List.from([32, 2, 0, 0])
+    /// #     reply.extend_from_slice(extra)
+    /// #     DocDuplex { input: Cursor.new(reply), output: Cursor.empty() }
+    /// # }
+    /// let mut client = Client<DocDuplex>.new(ConnectOptions.new(Version.V311, "demo"))
+    /// let _ = client.connect(scripted(List<u8>.new().as_slice())).unwrap()
+    /// let message = mqtt.Publish.new("demo/value", "1".as_bytes(), mqtt.Qos.AtLeastOnce).unwrap()
+    /// assert(client.publish(message).unwrap().is_some())
+    /// ```
+    fn publish(&mut self, item: Publish): Result<Option<u16>, MqttError> {
+        if !self.connected() {
+            return Result.Err(MqttError.State)
+        }
+        self.validate_publish_capabilities(&item)?
+        if item.qos == Qos.AtMostOnce {
+            let (header, body) = publish_packet(
+                &item,
+                self.options.version,
+                self.peer.topic_alias_maximum.unwrap_or(0),
+                0,
+                false,
+            )?
+            self.transmit(header, body.as_slice())?
+            return Result.Ok(Option.None)
+        }
+        let mut sent: usize = 0
+        let mut bytes = item.payload.len()
+        for p in self.pending.iter() {
+            if let Outbound.Publish(old, _) = p.item {
+                sent += 1
+                bytes += old.payload.len()
+            }
+        }
+        if sent >= self.peer.receive_maximum.unwrap_or(u16.MAX) as usize || bytes > MAX_PENDING_BYTES {
+            return Result.Err(MqttError.Limit)
+        }
+        let id = self.next_packet_id()?
+        let (header, body) = publish_packet(
+            &item,
+            self.options.version,
+            self.peer.topic_alias_maximum.unwrap_or(0),
+            id,
+            false,
+        )?
+        self.validate_packet_size(body.len())?
+        self.pending.push(Pending { id, item: Outbound.Publish(item, false) })
+        self.transmit(header, body.as_slice())?
+        Result.Ok(Option.Some(id))
+    }
+
+    /// Requests one validated topic filter and returns its acknowledgement ID.
+    /// ```
+    /// # use mqtt
+    /// # use mqtt.{Client, ConnectOptions, Version}
+    /// # use std.io.IoError
+    /// # struct DocDuplex { input: Cursor, output: Cursor }
+    /// # DocDuplex : Read {
+    /// #     fn read(&mut self, out: &mut List<u8>, limit: usize): Result<usize, IoError> {
+    /// #         self.input.read(out, limit)
+    /// #     }
+    /// # }
+    /// # DocDuplex : Write {
+    /// #     fn write(&mut self, data: [u8]): Result<usize, IoError> { self.output.write(data) }
+    /// #     fn flush(&mut self): Result<(), IoError> { self.output.flush() }
+    /// # }
+    /// # fn scripted(extra: [u8]): DocDuplex {
+    /// #     let mut reply: List<u8> = List.from([32, 2, 0, 0])
+    /// #     reply.extend_from_slice(extra)
+    /// #     DocDuplex { input: Cursor.new(reply), output: Cursor.empty() }
+    /// # }
+    /// let mut client = Client<DocDuplex>.new(ConnectOptions.new(Version.V311, "demo"))
+    /// let _ = client.connect(scripted(List<u8>.new().as_slice())).unwrap()
+    /// assert_eq(client.subscribe("sensors/+", mqtt.Qos.AtLeastOnce).unwrap(), 1)
+    /// ```
+    fn subscribe(&mut self, name: str, qos: Qos = Qos.AtMostOnce): Result<u16, MqttError> {
+        self.subscribe_with(name, SubscribeOptions.new(qos))
+    }
+
+    /// Subscribes with optional MQTT 5 controls and returns the packet ID.
+    /// Check the SUBACK event for the granted QoS or the broker's rejection.
+    /// ```
+    /// # use mqtt
+    /// # use mqtt.Client
+    /// let mut client = Client<Cursor>.new(mqtt.ConnectOptions.new(mqtt.Version.V5, "listener"))
+    /// let mut options = mqtt.SubscribeOptions.new(mqtt.Qos.AtLeastOnce)
+    /// options.identifier = Option.Some(17)
+    /// options.no_local = true
+    /// assert(client.subscribe_with("measurements/+", options).is_err()) // Not connected yet.
+    /// ```
+    fn subscribe_with(&mut self, name: str, options: SubscribeOptions): Result<u16, MqttError> {
+        if !self.connected() {
+            return Result.Err(MqttError.State)
+        }
+        self.validate_subscription(name, &options)?
+        let id = self.next_packet_id()?
+        let (header, body) = sub_packet(self.options.version, id, name, Option.Some(options))?
+        self.validate_packet_size(body.len())?
+        self.pending.push(Pending { id, item: Outbound.Subscribe(Subscription { filter: name.to_string(), options }) })
+        self.transmit(header, body.as_slice())?
+        Result.Ok(id)
+    }
+
+    priv fn validate_subscription(&self, name: str, options: &SubscribeOptions): Result<(), MqttError> {
+        options.validate(self.options.version, name)?
+        if self.options.version == Version.V5 {
+            if (options.identifier.is_some() && !self.peer.subscription_ids_available.unwrap_or(true))
+                || (name.starts_with("$share/") && !self.peer.shared_subscriptions_available.unwrap_or(true))
+                || (
+                    (name.contains("+") || name.contains("#"))
+                        && !self.peer.wildcard_subscriptions_available.unwrap_or(true)
+                ) {
+                return Result.Err(MqttError.State)
+            }
+        }
+        Result.Ok(())
+    }
+
+    /// Requests removal of one topic filter and returns its acknowledgement ID.
+    /// ```
+    /// # use mqtt
+    /// # use mqtt.{Client, ConnectOptions, Version}
+    /// # use std.io.IoError
+    /// # struct DocDuplex { input: Cursor, output: Cursor }
+    /// # DocDuplex : Read {
+    /// #     fn read(&mut self, out: &mut List<u8>, limit: usize): Result<usize, IoError> {
+    /// #         self.input.read(out, limit)
+    /// #     }
+    /// # }
+    /// # DocDuplex : Write {
+    /// #     fn write(&mut self, data: [u8]): Result<usize, IoError> { self.output.write(data) }
+    /// #     fn flush(&mut self): Result<(), IoError> { self.output.flush() }
+    /// # }
+    /// # fn scripted(extra: [u8]): DocDuplex {
+    /// #     let mut reply: List<u8> = List.from([32, 2, 0, 0])
+    /// #     reply.extend_from_slice(extra)
+    /// #     DocDuplex { input: Cursor.new(reply), output: Cursor.empty() }
+    /// # }
+    /// let mut client = Client<DocDuplex>.new(ConnectOptions.new(Version.V311, "demo"))
+    /// let _ = client.connect(scripted(List<u8>.new().as_slice())).unwrap()
+    /// assert_eq(client.unsubscribe("sensors/+").unwrap(), 1)
+    /// ```
+    fn unsubscribe(&mut self, name: str): Result<u16, MqttError> {
+        if !self.connected() {
+            return Result.Err(MqttError.State)
+        }
+        filter(name)?
+        let id = self.next_packet_id()?
+        let (header, body) = sub_packet(self.options.version, id, name, Option.None)?
+        self.validate_packet_size(body.len())?
+        self.pending.push(Pending { id, item: Outbound.Unsubscribe(name.to_string()) })
+        self.transmit(header, body.as_slice())?
+        Result.Ok(id)
+    }
+
+    /// Requests one PINGRESP; call again only after that response.
+    /// ```
+    /// # use mqtt
+    /// # use mqtt.{Client, ConnectOptions, Version}
+    /// # use std.io.IoError
+    /// # struct DocDuplex { input: Cursor, output: Cursor }
+    /// # DocDuplex : Read {
+    /// #     fn read(&mut self, out: &mut List<u8>, limit: usize): Result<usize, IoError> {
+    /// #         self.input.read(out, limit)
+    /// #     }
+    /// # }
+    /// # DocDuplex : Write {
+    /// #     fn write(&mut self, data: [u8]): Result<usize, IoError> { self.output.write(data) }
+    /// #     fn flush(&mut self): Result<(), IoError> { self.output.flush() }
+    /// # }
+    /// # fn scripted(extra: [u8]): DocDuplex {
+    /// #     let mut reply: List<u8> = List.from([32, 2, 0, 0])
+    /// #     reply.extend_from_slice(extra)
+    /// #     DocDuplex { input: Cursor.new(reply), output: Cursor.empty() }
+    /// # }
+    /// let mut client = Client<DocDuplex>.new(ConnectOptions.new(Version.V311, "demo"))
+    /// let _ = client.connect(scripted(List<u8>.new().as_slice())).unwrap()
+    /// client.ping().unwrap()
+    /// assert(client.ping().is_err())
+    /// ```
+    fn ping(&mut self): Result<(), MqttError> {
+        if self.ping_outstanding {
+            return Result.Err(MqttError.State)
+        }
+        self.transmit(192, List<u8>.new().as_slice())?
+        self.ping_outstanding = true
+        Result.Ok(())
+    }
+
+    /// Returns the peer’s keep-alive override or the configured interval.
+    /// ```
+    /// # use mqtt
+    /// # use mqtt.{Client, ConnectOptions, Version}
+    /// let client = Client<Cursor>.new(ConnectOptions.new(Version.V311, "example"))
+    /// assert_eq(client.keep_alive(), 30)
+    /// ```
+    fn keep_alive(&self): u16 {
+        self.peer.server_keep_alive.unwrap_or(self.options.keep_alive)
+    }
+
+    /// Sends a normal disconnection and closes the transport.
+    /// ```
+    /// # use mqtt
+    /// # use mqtt.{Client, ConnectOptions, Version}
+    /// # use std.io.IoError
+    /// # struct DocDuplex { input: Cursor, output: Cursor }
+    /// # DocDuplex : Read {
+    /// #     fn read(&mut self, out: &mut List<u8>, limit: usize): Result<usize, IoError> {
+    /// #         self.input.read(out, limit)
+    /// #     }
+    /// # }
+    /// # DocDuplex : Write {
+    /// #     fn write(&mut self, data: [u8]): Result<usize, IoError> { self.output.write(data) }
+    /// #     fn flush(&mut self): Result<(), IoError> { self.output.flush() }
+    /// # }
+    /// # fn scripted(extra: [u8]): DocDuplex {
+    /// #     let mut reply: List<u8> = List.from([32, 2, 0, 0])
+    /// #     reply.extend_from_slice(extra)
+    /// #     DocDuplex { input: Cursor.new(reply), output: Cursor.empty() }
+    /// # }
+    /// let mut client = Client<DocDuplex>.new(ConnectOptions.new(Version.V311, "demo"))
+    /// let _ = client.connect(scripted(List<u8>.new().as_slice())).unwrap()
+    /// client.disconnect().unwrap()
+    /// assert(!client.connected())
+    /// ```
+    fn disconnect(&mut self): Result<(), MqttError> {
+        self.transmit(224, List<u8>.new().as_slice())?
+        let _ = self.stream.take()
+        Result.Ok(())
+    }
+
+    /// Drops only the transport, keeping in-flight session state for reconnect.
+    /// ```
+    /// # use mqtt
+    /// # use mqtt.{Client, ConnectOptions, Version}
+    /// # use std.io.IoError
+    /// # struct DocDuplex { input: Cursor, output: Cursor }
+    /// # DocDuplex : Read {
+    /// #     fn read(&mut self, out: &mut List<u8>, limit: usize): Result<usize, IoError> {
+    /// #         self.input.read(out, limit)
+    /// #     }
+    /// # }
+    /// # DocDuplex : Write {
+    /// #     fn write(&mut self, data: [u8]): Result<usize, IoError> { self.output.write(data) }
+    /// #     fn flush(&mut self): Result<(), IoError> { self.output.flush() }
+    /// # }
+    /// # fn scripted(extra: [u8]): DocDuplex {
+    /// #     let mut reply: List<u8> = List.from([32, 2, 0, 0])
+    /// #     reply.extend_from_slice(extra)
+    /// #     DocDuplex { input: Cursor.new(reply), output: Cursor.empty() }
+    /// # }
+    /// let mut client = Client<DocDuplex>.new(ConnectOptions.new(Version.V311, "demo"))
+    /// let _ = client.connect(scripted(List<u8>.new().as_slice())).unwrap()
+    /// client.drop_transport()
+    /// assert(!client.connected())
+    /// ```
+    fn drop_transport(&mut self) {
+        let _ = self.stream.take()
+    }
+
+    /// Reads a packet and advances its acknowledgement or message state.
+    /// ```
+    /// # use mqtt
+    /// # use mqtt.{Client, ConnectOptions, Version}
+    /// # use std.io.IoError
+    /// # struct DocDuplex { input: Cursor, output: Cursor }
+    /// # DocDuplex : Read {
+    /// #     fn read(&mut self, out: &mut List<u8>, limit: usize): Result<usize, IoError> {
+    /// #         self.input.read(out, limit)
+    /// #     }
+    /// # }
+    /// # DocDuplex : Write {
+    /// #     fn write(&mut self, data: [u8]): Result<usize, IoError> { self.output.write(data) }
+    /// #     fn flush(&mut self): Result<(), IoError> { self.output.flush() }
+    /// # }
+    /// # fn scripted(extra: [u8]): DocDuplex {
+    /// #     let mut reply: List<u8> = List.from([32, 2, 0, 0])
+    /// #     reply.extend_from_slice(extra)
+    /// #     DocDuplex { input: Cursor.new(reply), output: Cursor.empty() }
+    /// # }
+    /// let mut client = Client<DocDuplex>.new(ConnectOptions.new(Version.V311, "demo"))
+    /// let extra: List<u8> = List.from([208, 0])
+    /// let _ = client.connect(scripted(extra.as_slice())).unwrap()
+    /// client.ping().unwrap()
+    /// assert(match client.poll().unwrap() { mqtt.Event.PingResponse => true, _ => false })
+    /// ```
+    fn poll(&mut self): Result<Event, MqttError> {
+        let mut stream = self.stream.take() orelse return Result.Err(MqttError.State)
+        let packet = read_packet(&mut stream)?
+        self.stream = Option.Some(stream)
+        let result = self.handle(packet)
+        if result.is_err() {
+            self.drop_transport()
+        }
+        result
+    }
+
+    /// Uses an application-supplied transport opener for bounded exponential
+    /// reconnect. Protocol rejections are not silently retried.
+    /// ```
+    /// # use mqtt
+    /// # use mqtt.{Client, ConnectOptions, Version}
+    /// # use std.io.IoError
+    /// # struct DocDuplex { input: Cursor, output: Cursor }
+    /// # DocDuplex : Read {
+    /// #     fn read(&mut self, out: &mut List<u8>, limit: usize): Result<usize, IoError> {
+    /// #         self.input.read(out, limit)
+    /// #     }
+    /// # }
+    /// # DocDuplex : Write {
+    /// #     fn write(&mut self, data: [u8]): Result<usize, IoError> { self.output.write(data) }
+    /// #     fn flush(&mut self): Result<(), IoError> { self.output.flush() }
+    /// # }
+    /// # fn scripted(extra: [u8]): DocDuplex {
+    /// #     let mut reply: List<u8> = List.from([32, 2, 0, 0])
+    /// #     reply.extend_from_slice(extra)
+    /// #     DocDuplex { input: Cursor.new(reply), output: Cursor.empty() }
+    /// # }
+    /// let mut client = Client<DocDuplex>.new(ConnectOptions.new(Version.V311, "demo"))
+    /// let _ = client.connect(scripted(List<u8>.new().as_slice())).unwrap()
+    /// client.drop_transport()
+    /// let ack = client.reconnect(||: Result<DocDuplex, mqtt.MqttError> { Result.Ok(scripted(List<u8>.new().as_slice())) }, 2, 10).unwrap()
+    /// assert_eq(ack.reason, 0)
+    /// ```
+    fn reconnect<F: FnMut(): Result<S, MqttError>>(&mut self, opener: F, attempts: usize, first_delay_ms: u64): Result<
+        ConnAck,
+        MqttError,
+    > {
+        self.drop_transport()
+        if attempts == 0 || attempts > 16 {
+            return Result.Err(MqttError.Limit)
+        }
+        // lint: allow(unused_mut): calling a generic FnMut requires a mutable place.
+        let mut open = opener
+        let mut delay = first_delay_ms.min(10000)
+        let mut last = MqttError.State
+        for turn in 0..attempts {
+            if turn != 0 && delay > 0 {
+                sleep(Duration.from_millis(delay))
+                delay = (delay * 2).min(10000)
+            }
+            match open() {
+                Result.Ok(stream) => match self.connect(stream) {
+                    Result.Ok(ack) => return Result.Ok(ack),
+                    Result.Err(why) => {
+                        self.drop_transport()
+                        match why {
+                            MqttError.Io(_) => last = why,
+                            MqttError.Transport(_) => last = why,
+                            _ => return Result.Err(why),
+                        }
+                    }
+                }
+                Result.Err(why) => match why {
+                    MqttError.Io(_) => last = why,
+                    MqttError.Transport(_) => last = why,
+                    _ => return Result.Err(why),
+                }
+            }
+        }
+        Result.Err(last)
+    }
+
+    /// Poll and automatically reconnect on transport failure when configured
+    /// by the caller. A reconnect reports Progress
+    /// Ready messages follow.
+    /// ```
+    /// # use mqtt
+    /// # use mqtt.{Client, ConnectOptions, Version}
+    /// # use std.io.IoError
+    /// # struct DocDuplex { input: Cursor, output: Cursor }
+    /// # DocDuplex : Read {
+    /// #     fn read(&mut self, out: &mut List<u8>, limit: usize): Result<usize, IoError> {
+    /// #         self.input.read(out, limit)
+    /// #     }
+    /// # }
+    /// # DocDuplex : Write {
+    /// #     fn write(&mut self, data: [u8]): Result<usize, IoError> { self.output.write(data) }
+    /// #     fn flush(&mut self): Result<(), IoError> { self.output.flush() }
+    /// # }
+    /// # fn scripted(extra: [u8]): DocDuplex {
+    /// #     let mut reply: List<u8> = List.from([32, 2, 0, 0])
+    /// #     reply.extend_from_slice(extra)
+    /// #     DocDuplex { input: Cursor.new(reply), output: Cursor.empty() }
+    /// # }
+    /// let mut client = Client<DocDuplex>.new(ConnectOptions.new(Version.V311, "demo"))
+    /// let _ = client.connect(scripted(List<u8>.new().as_slice())).unwrap()
+    /// let event = client.poll_with_reconnect(||: Result<DocDuplex, mqtt.MqttError> { Result.Ok(scripted(List<u8>.new().as_slice())) }, 2, 0).unwrap()
+    /// assert(match event { mqtt.Event.Progress => true, _ => false })
+    /// ```
+    fn poll_with_reconnect<F: FnMut(): Result<S, MqttError>>(
+        &mut self,
+        opener: F,
+        attempts: usize = 4,
+        first_delay_ms: u64 = 100,
+    ): Result<Event, MqttError> {
+        if !self.connected() && self.ever_connected {
+            let _ = self.reconnect(opener, attempts, first_delay_ms)?
+            return Result.Ok(Event.Progress)
+        }
+        match self.poll() {
+            Result.Ok(event) => Result.Ok(event),
+            Result.Err(MqttError.Io(_)) => {
+                let _ = self.reconnect(opener, attempts, first_delay_ms)?
+                Result.Ok(Event.Progress)
+            }
+            Result.Err(why) => Result.Err(why),
+        }
+    }
+
+    priv fn handle(&mut self, packet: Packet): Result<Event, MqttError> {
+        let kind = packet.header >> 4
+        let flags = packet.header & 15
+        if kind == 3 {
+            return self.receive_publish(flags, packet.body)
+        }
+        if flags != (if kind == 6 { 2 } else { 0 }) {
+            return Result.Err(MqttError.Malformed)
+        }
+        let mut p = Parse.new(packet.body)
+        match kind {
+            4 | 5 | 7 => {
+                let ack = ack(&mut p, kind, self.options.version, false)?
+                self.receive_publish_ack(kind, ack)
+            }
+            6 => {
+                let ack = ack(&mut p, kind, self.options.version, false)?
+                let mut received: Option<Publish> = Option.None
+                for i in 0..self.incoming.len() {
+                    if self.incoming[i].id == ack.id {
+                        received = Option.Some(self.incoming.remove(i).item)
+                        break
+                    }
+                }
+                let mut response = id_body(ack.id)
+                if self.options.version == Version.V5 && received.is_none() {
+                    response.push(146)
+                    response.push(0)
+                }
+                let sent = self.transmit(112, response.as_slice())
+                if ack.reason != 0 {
+                    sent?
+                    return Result.Ok(Event.Progress)
+                }
+                match received {
+                    Option.Some(message) => {
+                        // Delivery is visible exactly once in this process even when
+                        // the PUBCOMP write fails after the peer saw some bytes.
+                        if sent.is_err() {
+                            self.drop_transport()
+                        }
+                        Result.Ok(Event.Message(message))
+                    }
+                    Option.None => {
+                        sent?
+                        Result.Ok(Event.Progress)
+                    }
+                }
+            }
+            9 | 11 => {
+                let ack = ack(&mut p, kind, self.options.version, true)?
+                self.receive_sub_ack(kind, ack)
+            }
+            13 => {
+                if p.left() != 0 || !self.ping_outstanding {
+                    return Result.Err(MqttError.Malformed)
+                }
+                self.ping_outstanding = false
+                Result.Ok(Event.PingResponse)
+            }
+            14 => {
+                if self.options.version != Version.V5 {
+                    return Result.Err(MqttError.Malformed)
+                }
+                let reason: u8 = if p.left() == 0 { 0 as u8 } else { p.u8()? }
+                let props = if p.left() == 0 { Properties.new() } else { read_properties(&mut p, kind)? }
+                if p.left() != 0 {
+                    return Result.Err(MqttError.Malformed)
+                }
+                self.drop_transport()
+                Result.Ok(Event.Disconnected(reason, props))
+            }
+            _ => Result.Err(MqttError.Malformed),
+        }
+    }
+
+    priv fn alias_name(&self, alias: u16): Option<String> {
+        match self.aliases.get(&alias) {
+            Option.Some(value) => Option.Some((*value).clone()),
+            Option.None => Option.None,
+        }
+    }
+
+    priv fn receive_publish(&mut self, flags: u8, body: List<u8>): Result<Event, MqttError> {
+        let qos = Qos.from_bits((flags >> 1) & 3)?
+        let duplicate = flags & 8 != 0
+        if qos == Qos.AtMostOnce && duplicate {
+            return Result.Err(MqttError.Malformed)
+        }
+        let mut p = Parse.new(body)
+        let name = p.text()?
+        let id: u16 = if qos == Qos.AtMostOnce { 0 as u16 } else { p.u16()? }
+        if qos != Qos.AtMostOnce && id == 0 {
+            return Result.Err(MqttError.Malformed)
+        }
+        let props = if self.options.version == Version.V5 { read_properties(&mut p, 3)? } else { Properties.new() }
+        let name = if let Option.Some(alias) = props.topic_alias {
+            if alias > self.options.topic_alias_maximum {
+                return Result.Err(MqttError.Malformed)
+            }
+            if name.len() == 0 {
+                self.alias_name(alias) orelse return Result.Err(MqttError.Malformed)
+            } else {
+                topic(name.as_str())?
+                self.aliases.insert(alias, name.clone())
+                name
+            }
+        } else {
+            topic(name.as_str())?
+            name
+        }
+        let left = p.left()
+        let data = p.bytes(left)?
+        let message = Publish { topic: name, payload: data, qos, retain: flags & 1 != 0, duplicate, properties: props }
+        match qos {
+            Qos.AtMostOnce => Result.Ok(Event.Message(message)),
+            Qos.AtLeastOnce => {
+                self.transmit(64, id_body(id).as_slice())?
+                Result.Ok(Event.Message(message))
+            }
+            Qos.ExactlyOnce => {
+                let mut existing = false
+                let mut size = message.payload.len()
+                for current in self.incoming.iter() {
+                    existing = existing || current.id == id
+                    size += current.item.payload.len()
+                }
+                if !existing {
+                    if self.incoming.len() >= MAX_PENDING || size > MAX_PENDING_BYTES {
+                        return Result.Err(MqttError.Limit)
+                    }
+                    self.incoming.push(Incoming { id, item: message })
+                } else if !duplicate {
+                    return Result.Err(MqttError.Malformed)
+                }
+                self.transmit(80, id_body(id).as_slice())?
+                Result.Ok(Event.Progress)
+            }
+        }
+    }
+
+    priv fn receive_publish_ack(&mut self, kind: u8, ack: Ack): Result<Event, MqttError> {
+        let at = self.pending_index(ack.id) orelse return Result.Err(MqttError.Malformed)
+        match self.pending[at].item {
+            Outbound.Publish(item, rel) => {
+                if (kind == 4 && item.qos != Qos.AtLeastOnce)
+                    || (kind != 4 && item.qos != Qos.ExactlyOnce)
+                    || (kind == 7 && !rel) {
+                    return Result.Err(MqttError.Malformed)
+                }
+                if kind == 5 && ack.reason < 128 {
+                    self.pending[at].item = Outbound.Publish(item.clone(), true)
+                    self.transmit(98, id_body(ack.id).as_slice())?
+                    return Result.Ok(Event.Progress)
+                }
+            }
+            _ => return Result.Err(MqttError.Malformed),
+        }
+        let _ = self.pending.remove(at)
+        Result.Ok(Event.Published(ack))
+    }
+
+    priv fn receive_sub_ack(&mut self, kind: u8, ack: Ack): Result<Event, MqttError> {
+        let at = self.pending_index(ack.id) orelse return Result.Err(MqttError.Malformed)
+        let pending = self.pending[at].clone()
+        match pending.item {
+            Outbound.Subscribe(sub) if kind == 9 => {
+                let _ = self.pending.remove(at)
+                if ack.reason <= 2 {
+                    let mut found = false
+                    for i in 0..self.subscriptions.len() {
+                        if self.subscriptions[i].filter == sub.filter {
+                            self.subscriptions[i] = sub.clone()
+                            found = true
+                            break
+                        }
+                    }
+                    if !found {
+                        if self.subscriptions.len() >= MAX_PENDING {
+                            return Result.Err(MqttError.Limit)
+                        }
+                        self.subscriptions.push(sub)
+                    }
+                }
+                Result.Ok(Event.Subscribed(ack))
+            }
+            Outbound.Unsubscribe(name) if kind == 11 => {
+                let _ = self.pending.remove(at)
+                if ack.reason < 128 {
+                    for i in 0..self.subscriptions.len() {
+                        if self.subscriptions[i].filter == name {
+                            let _ = self.subscriptions.remove(i)
+                            break
+                        }
+                    }
+                }
+                Result.Ok(Event.Unsubscribed(ack))
+            }
+            _ => Result.Err(MqttError.Malformed),
+        }
+    }
+}
+
+priv use std.net.{TcpListener, TcpStream}
+priv use std.thread.spawn
+
+priv use transport.tcp
+
+priv fn test_stream(listener: &TcpListener): TcpStream {
+    let (mut client, _) = listener.accept().unwrap()
+    client.set_read_timeout(Option.Some(Duration.from_millis(1500)))
+    client.set_write_timeout(Option.Some(Duration.from_millis(1500)))
+    client
+}
+
+priv fn check_header<R: Read>(stream: &mut R, expected: u8): List<u8> {
+    let packet = read_packet(stream).unwrap()
+    assert_eq(packet.header, expected)
+    packet.body
+}
+
+priv fn numbers<const N: usize>(data: [u8; N]): List<u8> {
+    List.from(data)
+}
+
+priv fn v5_broker(stream: TcpStream) {
+    let mut stream = stream
+    let connect = check_header(&mut stream, 16)
+    assert_eq(connect[6], 5)
+    assert_eq(connect[7] & 36, 36)
+    let mut decoded = Parse.new(connect)
+    decoded.skip(10).unwrap()
+    let size = decoded.var().unwrap()
+    decoded.skip(size).unwrap()
+    assert_eq(decoded.text().unwrap().as_str(), "test-client")
+    assert_eq(decoded.var().unwrap(), 0)
+    assert_eq(decoded.text().unwrap().as_str(), "alerts/offline")
+    assert_eq(decoded.binary().unwrap(), "going offline".as_bytes().to_list())
+    send_packet(&mut stream, 32, numbers([0, 0, 3, 34, 0, 2]).as_slice()).unwrap()
+    let mut subscribe = Parse.new(check_header(&mut stream, 130))
+    let sid = subscribe.u16().unwrap()
+    assert_eq(subscribe.var().unwrap(), 0)
+    assert_eq(subscribe.text().unwrap().as_str(), "sensors/+")
+    assert_eq(subscribe.u8().unwrap(), 2)
+    let mut ack = id_body(sid)
+    ack.extend_from_slice(numbers([0, 2]).as_slice())
+    send_packet(&mut stream, 144, ack.as_slice()).unwrap()
+
+    let mut publication = Parse.new(check_header(&mut stream, 53))
+    assert_eq(publication.text().unwrap().as_str(), "alerts/now")
+    let id = publication.u16().unwrap()
+    let props = read_properties(&mut publication, 3).unwrap()
+    assert_eq(props.topic_alias, Option.Some(1))
+    assert_eq(props.user[0].1.as_str(), "yes")
+    let rem = publication.left()
+    assert_eq(publication.bytes(rem).unwrap(), numbers([1, 0, 255]))
+    send_packet(&mut stream, 80, id_body(id).as_slice()).unwrap()
+    assert_eq(check_header(&mut stream, 98), id_body(id))
+    send_packet(&mut stream, 112, id_body(id).as_slice()).unwrap()
+
+    let mut inbound = List<u8>.new()
+    put_text(&mut inbound, "sensors/temperature").unwrap()
+    put_u16(&mut inbound, 7)
+    inbound.extend_from_slice(numbers([3, 35, 0, 1, 17]).as_slice())
+    send_packet(&mut stream, 52, inbound.as_slice()).unwrap()
+    assert_eq(check_header(&mut stream, 80), id_body(7))
+    send_packet(&mut stream, 60, inbound.as_slice()).unwrap()
+    assert_eq(check_header(&mut stream, 80), id_body(7))
+    send_packet(&mut stream, 98, id_body(7).as_slice()).unwrap()
+    assert_eq(check_header(&mut stream, 112), id_body(7))
+    send_packet(&mut stream, 98, id_body(7).as_slice()).unwrap()
+    assert_eq(check_header(&mut stream, 112), numbers([0, 7, 146, 0]))
+    send_packet(&mut stream, 48, numbers([0, 0, 3, 35, 0, 1, 35]).as_slice()).unwrap()
+
+    let _ = check_header(&mut stream, 192)
+    send_packet(&mut stream, 208, List<u8>.new().as_slice()).unwrap()
+    let mut unsubscribe = Parse.new(check_header(&mut stream, 162))
+    let uid = unsubscribe.u16().unwrap()
+    let mut ack = id_body(uid)
+    ack.extend_from_slice(numbers([0, 0]).as_slice())
+    send_packet(&mut stream, 176, ack.as_slice()).unwrap()
+    let _ = check_header(&mut stream, 224)
+}
+
+test "MQTT 5 loopback broker tests last will, retained QoS 2, duplicate suppression, aliases and acknowledgements" {
+    let listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    let address = listener.local_addr().unwrap().to_string()
+    let worker = spawn(|| v5_broker(test_stream(&listener)))
+    let mut config = ConnectOptions.new(Version.V5, "test-client")
+    config.topic_alias_maximum = 4
+    let mut will = Publish.new("alerts/offline", "going offline".as_bytes(), Qos.AtLeastOnce).unwrap()
+    will.retain = true
+    config.last_will = Option.Some(will)
+    let mut client = Client<TcpStream>.new(config)
+    let ack = client.connect(tcp(address.as_str(), Duration.from_millis(1500)).unwrap()).unwrap()
+    assert_eq(ack.properties.topic_alias_maximum, Option.Some(2))?
+    let sid = client.subscribe("sensors/+", Qos.ExactlyOnce).unwrap()
+    assert(
+        match client.poll().unwrap() {
+            Event.Subscribed(ack) => ack.reason == 2 && ack.id == sid,
+            _ => false,
+        },
+    )?
+    let mut item = Publish.new("alerts/now", numbers([1, 0, 255]).as_slice(), Qos.ExactlyOnce).unwrap()
+    item.retain = true
+    item.properties.topic_alias = Option.Some(1)
+    item.properties.add_user("testing", "yes").unwrap()
+    let pid = client.publish(item).unwrap().unwrap()
+    assert(
+        match client.poll().unwrap() {
+            Event.Progress => true,
+            _ => false,
+        },
+    )?
+    assert(
+        match client.poll().unwrap() {
+            Event.Published(ack) => ack.id == pid && ack.reason == 0,
+            _ => false,
+        },
+    )?
+    assert(
+        match client.poll().unwrap() {
+            Event.Progress => true,
+            _ => false,
+        },
+    )?
+    assert(
+        match client.poll().unwrap() {
+            Event.Progress => true,
+            _ => false,
+        },
+    )?
+    assert(
+        match client.poll().unwrap() {
+            Event.Message(msg) => msg.topic == "sensors/temperature" && msg.payload[0] == 17,
+            _ => false,
+        },
+    )?
+    assert(
+        match client.poll().unwrap() {
+            Event.Progress => true,
+            _ => false,
+        },
+    )?
+    assert(
+        match client.poll().unwrap() {
+            Event.Message(msg) => msg.topic == "sensors/temperature" && msg.payload[0] == 35,
+            _ => false,
+        },
+    )?
+    client.ping().unwrap()
+    assert(
+        match client.poll().unwrap() {
+            Event.PingResponse => true,
+            _ => false,
+        },
+    )?
+    let uid = client.unsubscribe("sensors/+").unwrap()
+    assert(
+        match client.poll().unwrap() {
+            Event.Unsubscribed(ack) => ack.id == uid,
+            _ => false,
+        },
+    )?
+    client.disconnect().unwrap()
+    worker.join()
+}
+
+test "MQTT 3.1.1 reconnect replays pending QoS 1 with the same packet ID and DUP flag" {
+    let listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    let address = listener.local_addr().unwrap().to_string()
+    let worker = spawn(|| {
+        let mut first = test_stream(&listener)
+        assert_eq(check_header(&mut first, 16)[6], 4)
+        send_packet(&mut first, 32, numbers([0, 0]).as_slice()).unwrap()
+        let mut publish = Parse.new(check_header(&mut first, 50))
+        assert_eq(publish.text().unwrap().as_str(), "demo/record")
+        let id = publish.u16().unwrap()
+        drop(first)
+
+        let mut second = test_stream(&listener)
+        let resumed = check_header(&mut second, 16)
+        assert_eq(resumed[7] & 2, 0)
+        send_packet(&mut second, 32, numbers([1, 0]).as_slice()).unwrap()
+        let mut resent = Parse.new(check_header(&mut second, 58))
+        assert_eq(resent.text().unwrap().as_str(), "demo/record")
+        assert_eq(resent.u16().unwrap(), id)
+        send_packet(&mut second, 64, id_body(id).as_slice()).unwrap()
+        let _ = check_header(&mut second, 224)
+    })
+    let mut opts = ConnectOptions.new(Version.V311, "restart-test")
+    opts.clean_start = false
+    let mut client = Client<TcpStream>.new(opts)
+    client.connect(tcp(address.as_str(), Duration.from_millis(1500)).unwrap()).unwrap()
+    let item = Publish.new("demo/record", "data".as_bytes(), Qos.AtLeastOnce).unwrap()
+    let id = client.publish(item).unwrap().unwrap()
+    let event = client.poll_with_reconnect(|| tcp(address.as_str(), Duration.from_millis(1500)), 2, 1).unwrap()
+    assert(
+        match event {
+            Event.Progress => true,
+            _ => false,
+        },
+    )?
+    assert(
+        match client.poll().unwrap() {
+            Event.Published(ack) => ack.id == id,
+            _ => false,
+        },
+    )?
+    client.disconnect().unwrap()
+    worker.join()
+}
+
+test "MQTT framing rejects noncanonical lengths, overlong fields and invalid topic filters" {
+    let mut empty = Cursor.new(numbers([192, 128, 0]))
+    assert(read_packet(&mut empty).is_err())?
+    let mut length = Cursor.new(numbers([48, 255, 255, 127]))
+    assert(read_packet(&mut length).is_err())?
+    assert(filter("abc/#/bar").is_err())?
+    assert(filter("abc/x+").is_err())?
+    assert(filter("abc/+/last/#").is_ok())?
+    assert(Publish.new("bad/#", "data".as_bytes()).is_err())?
+    let mut invalid_ack = Parse.new(numbers([0, 1, 1]))
+    assert(ack(&mut invalid_ack, 7, Version.V5, false).is_err())?
+}
+
+test "MQTT checkpoint resumes both halves of QoS 2 after recreating the client" {
+    let listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    let address = listener.local_addr().unwrap().to_string()
+    let worker = spawn(|| {
+        let mut first = test_stream(&listener)
+        assert_eq(check_header(&mut first, 16)[7] & 2, 0)
+        send_packet(&mut first, 32, numbers([0, 0]).as_slice()).unwrap()
+        let mut outbound = Parse.new(check_header(&mut first, 52))
+        assert_eq(outbound.text().unwrap().as_str(), "out")
+        let outgoing_id = outbound.u16().unwrap()
+        send_packet(&mut first, 80, id_body(outgoing_id).as_slice()).unwrap()
+        assert_eq(check_header(&mut first, 98), id_body(outgoing_id))
+        let mut inbound = Publish.new("in", numbers([0, 226, 1]).as_slice(), Qos.ExactlyOnce).unwrap()
+        inbound.retain = true
+        let inbound_id: u16 = 21
+        let (header, bytes) = publish_packet(&inbound, Version.V311, 0, inbound_id, false).unwrap()
+        send_packet(&mut first, header, bytes.as_slice()).unwrap()
+        assert_eq(check_header(&mut first, 80), id_body(inbound_id))
+        drop(first)
+
+        let mut second = test_stream(&listener)
+        assert_eq(check_header(&mut second, 16)[7] & 2, 0)
+        send_packet(&mut second, 32, numbers([1, 0]).as_slice()).unwrap()
+        assert_eq(check_header(&mut second, 98), id_body(outgoing_id))
+        send_packet(&mut second, 112, id_body(outgoing_id).as_slice()).unwrap()
+        send_packet(&mut second, 98, id_body(inbound_id).as_slice()).unwrap()
+        assert_eq(check_header(&mut second, 112), id_body(inbound_id))
+        let _ = check_header(&mut second, 224)
+    })
+    let mut options = ConnectOptions.new(Version.V311, "restart-qos2")
+    options.clean_start = false
+    let mut client = Client<TcpStream>.new(options.clone())
+    client.connect(tcp(address.as_str(), Duration.from_millis(1500)).unwrap()).unwrap()
+    let item = Publish.new("out", "original".as_bytes(), Qos.ExactlyOnce).unwrap()
+    let sent = client.publish(item).unwrap().unwrap()
+    let _ = client.poll().unwrap()
+    let _ = client.poll().unwrap()
+    let snapshot = client.session_snapshot("loopback/account").unwrap()
+    drop(client)
+
+    let mut resumed = Client<TcpStream>.from_session(options, "loopback/account", snapshot.as_slice()).unwrap()
+    assert(!resumed.connected())?
+    assert(resumed.connect(tcp(address.as_str(), Duration.from_millis(1500)).unwrap()).unwrap().session_present)?
+    assert(
+        match resumed.poll().unwrap() {
+            Event.Published(ack) => ack.id == sent,
+            _ => false,
+        },
+    )?
+    let event = resumed.poll().unwrap()
+    if let Event.Message(message) = event {
+        assert_eq(message.topic.as_str(), "in")?
+        assert_eq(message.payload, numbers([0, 226, 1]))?
+        assert(message.retain)?
+    } else {
+        assert(false)?
+    }
+    resumed.disconnect().unwrap()
+    worker.join()
+}
+
+test "MQTT checkpoint validates identity, version, truncation, duplicate IDs and connection aliases" {
+    let mut options = ConnectOptions.new(Version.V5, "restart-format")
+    options.clean_start = false
+    options.session_expiry = 120
+    let mut client = Client<Cursor>.new(options.clone())
+    let mut item = Publish.new("measurements/temp", numbers([226, 0, 55]).as_slice(), Qos.ExactlyOnce).unwrap()
+    item.properties.topic_alias = Option.Some(1)
+    item.properties.add_user("units", "°C").unwrap()
+    client.pending.push(Pending { id: 11, item: Outbound.Publish(item.clone(), true) })
+    client.incoming.push(Incoming { id: 11, item })
+    client.subscriptions.push(
+        Subscription { filter: "measurements/#".to_string(), options: SubscribeOptions.new(Qos.AtLeastOnce) },
+    )
+    client.pending.push(Pending { id: 12, item: Outbound.Unsubscribe("obsolete/+".to_string()) })
+    client.next_id = 12
+
+    let snapshot = client.session_snapshot("endpoint/auth").unwrap()
+    for n in 0..snapshot.len() {
+        assert(Client<Cursor>.from_session(options.clone(), "endpoint/auth", snapshot.as_slice()[0..n]).is_err())?
+    }
+    let mut trailing = snapshot.clone()
+    trailing.push(0)
+    assert(Client<Cursor>.from_session(options.clone(), "endpoint/auth", trailing.as_slice()).is_err())?
+    assert(Client<Cursor>.from_session(options.clone(), "another-endpoint/auth", snapshot.as_slice()).is_err())?
+    let mut wrong = options.clone()
+    wrong.version = Version.V311
+    assert(Client<Cursor>.from_session(wrong, "endpoint/auth", snapshot.as_slice()).is_err())?
+    let mut wrong = options.clone()
+    wrong.client_id = "another-client".to_string()
+    assert(Client<Cursor>.from_session(wrong, "endpoint/auth", snapshot.as_slice()).is_err())?
+    let mut wrong = options.clone()
+    wrong.clean_start = true
+    assert(Client<Cursor>.from_session(wrong, "endpoint/auth", snapshot.as_slice()).is_err())?
+
+    let mut restored = Client<Cursor>.from_session(options.clone(), "endpoint/auth", snapshot.as_slice()).unwrap()
+    assert_eq(restored.session_snapshot("endpoint/auth").unwrap(), snapshot)?
+    assert_eq(restored.next_packet_id().unwrap(), 13)?
+    assert(restored.incoming[0].item.properties.topic_alias.is_none())?
+    assert_eq(restored.incoming[0].item.properties.user[0].1.as_str(), "°C")?
+    restored.pending.push(Pending { id: 11, item: Outbound.Unsubscribe("obsolete/+".to_string()) })
+    let invalid = restored.session_snapshot("endpoint/auth").unwrap()
+    assert(Client<Cursor>.from_session(options, "endpoint/auth", invalid.as_slice()).is_err())?
+}
+
+test "MQTT restored fresh broker session republishes pending messages and restores subscriptions" {
+    let listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    let address = listener.local_addr().unwrap().to_string()
+    let worker = spawn(|| {
+        let mut stream = test_stream(&listener)
+        assert_eq(check_header(&mut stream, 16)[7] & 2, 0)
+        send_packet(&mut stream, 32, numbers([0, 0]).as_slice()).unwrap()
+        // The lost outgoing QoS 2 exchange restarts with a non-DUP PUBLISH,
+        // not PUBREL, and the agreed subscription is issued again.
+        let mut publish = Parse.new(check_header(&mut stream, 52))
+        assert_eq(publish.text().unwrap().as_str(), "out")
+        assert_eq(publish.u16().unwrap(), 11)
+        let mut sub = Parse.new(check_header(&mut stream, 130))
+        let new_id = sub.u16().unwrap()
+        assert(new_id != 11)
+        assert_eq(sub.text().unwrap().as_str(), "saved/#")
+        assert_eq(sub.u8().unwrap(), 1)
+        let mut reply = id_body(new_id)
+        reply.push(1)
+        send_packet(&mut stream, 144, reply.as_slice()).unwrap()
+        // An old inbound QoS 2 exchange is not delivered in a new session.
+        send_packet(&mut stream, 98, id_body(21).as_slice()).unwrap()
+        assert_eq(check_header(&mut stream, 112), id_body(21))
+        let _ = check_header(&mut stream, 224)
+    })
+    let mut options = ConnectOptions.new(Version.V311, "fresh")
+    options.clean_start = false
+    let mut offline = Client<Cursor>.new(options.clone())
+    let outbound = Publish.new("out", "original".as_bytes(), Qos.ExactlyOnce).unwrap()
+    offline.pending.push(Pending { id: 11, item: Outbound.Publish(outbound, true) })
+    let incoming = Publish.new("stale", "old".as_bytes(), Qos.ExactlyOnce).unwrap()
+    offline.incoming.push(Incoming { id: 21, item: incoming })
+    offline.subscriptions.push(
+        Subscription { filter: "saved/#".to_string(), options: SubscribeOptions.new(Qos.AtLeastOnce) },
+    )
+    let snapshot = offline.session_snapshot("loopback").unwrap()
+
+    let mut client = Client<TcpStream>.from_session(options, "loopback", snapshot.as_slice()).unwrap()
+    assert(!client.connect(tcp(address.as_str(), Duration.from_millis(1500)).unwrap()).unwrap().session_present)?
+    assert(
+        match client.poll().unwrap() {
+            Event.Subscribed(ack) => ack.reason == 1,
+            _ => false,
+        },
+    )?
+    assert(
+        match client.poll().unwrap() {
+            Event.Progress => true,
+            _ => false,
+        },
+    )?
+    client.disconnect().unwrap()
+    worker.join()
+}
+
+test "MQTT restored replay validates changed peer capabilities before transmitting any queued packets" {
+    let listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    let address = listener.local_addr().unwrap().to_string()
+    let worker = spawn(|| {
+        let mut stream = test_stream(&listener)
+        assert_eq(check_header(&mut stream, 16)[6], 5)
+        // The fresh session only accepts QoS 0 or 1.
+        send_packet(&mut stream, 32, numbers([0, 0, 2, 36, 1]).as_slice()).unwrap()
+        let mut received = List<u8>.new()
+        assert_eq(stream.read(&mut received, 64).unwrap(), 0)
+    })
+    let mut options = ConnectOptions.new(Version.V5, "limited")
+    options.clean_start = false
+    options.session_expiry = 120
+    let mut offline = Client<Cursor>.new(options.clone())
+    let queued = Publish.new("ordinary", "first".as_bytes(), Qos.AtLeastOnce).unwrap()
+    let unavailable = Publish.new("high", "second".as_bytes(), Qos.ExactlyOnce).unwrap()
+    offline.pending.push(Pending { id: 1, item: Outbound.Publish(queued, false) })
+    offline.pending.push(Pending { id: 2, item: Outbound.Publish(unavailable, false) })
+    let snapshot = offline.session_snapshot("loopback").unwrap()
+    let mut client = Client<TcpStream>.from_session(options, "loopback", snapshot.as_slice()).unwrap()
+    let stream = tcp(address.as_str(), Duration.from_millis(1500)).unwrap()
+    assert(
+        match client.connect(stream) {
+            Result.Err(MqttError.State) => true,
+            _ => false,
+        },
+    )?
+    assert(!client.connected())?
+    assert_eq(client.session_snapshot("loopback").unwrap(), snapshot)?
+    worker.join()
+}
+
+test "MQTT 5 encodes request response metadata and Will delay on the wire" {
+    let mut message = Publish.new("req", "ok".as_bytes(), Qos.AtLeastOnce).unwrap()
+    message.properties.payload_utf8 = Option.Some(true)
+    message.properties.message_expiry = Option.Some(60)
+    message.properties.content_type = Option.Some("text/plain".to_string())
+    message.properties.response_topic = Option.Some("r".to_string())
+    message.properties.correlation_data = Option.Some(numbers([0, 255]))
+    let (header, bytes) = publish_packet(&message, Version.V5, 0, 7, false).unwrap()
+    assert_eq(header, 50)?
+    assert_eq(bytes, numbers([
+            0,
+            3,
+            114,
+            101,
+            113,
+            0,
+            7,
+            29,
+            1,
+            1,
+            2,
+            0,
+            0,
+            0,
+            60,
+            3,
+            0,
+            10,
+            116,
+            101,
+            120,
+            116,
+            47,
+            112,
+            108,
+            97,
+            105,
+            110,
+            8,
+            0,
+            1,
+            114,
+            9,
+            0,
+            2,
+            0,
+            255,
+            111,
+            107,
+        ]))?
+    assert(publish_packet(&message, Version.V311, 0, 7, false).is_err())?
+
+    let mut opts = ConnectOptions.new(Version.V5, "wil")
+    opts.will_delay = Option.Some(10)
+    assert(handshake_packet(&opts, true).is_err())?
+    opts.last_will = Option.Some(message.clone())
+    let connect = handshake_packet(&opts, true).unwrap()
+    // The CONNECT variable header has 8 property bytes, followed by the client ID.
+    assert_eq(connect.as_slice()[24..30].to_list(), numbers([34, 24, 0, 0, 0, 10]))?
+    opts.version = Version.V311
+    assert(handshake_packet(&opts, true).is_err())?
+    opts.will_delay = Option.None
+    assert(handshake_packet(&opts, true).is_err())?
+
+    message.properties.response_topic = Option.Some("reply/#".to_string())
+    assert(publish_packet(&message, Version.V5, 0, 7, false).is_err())?
+    message.properties.response_topic = Option.None
+    message.payload = numbers([255])
+    assert(publish_packet(&message, Version.V5, 0, 7, false).is_err())?
+    message.properties.payload_utf8 = Option.Some(false)
+    assert(publish_packet(&message, Version.V5, 0, 7, false).is_ok())?
+    message.properties.subscription_ids.push(1)
+    assert(publish_packet(&message, Version.V5, 0, 7, false).is_err())?
+}
+
+test "MQTT 5 delivers broker metadata and preserves it when restoring queued QoS 2" {
+    // Hand-authored broker PUBLISH body: concrete topic, ID, six property
+    // kinds, two subscription IDs (including a two-byte integer), and payload.
+    let bytes = numbers([
+        0,
+        1,
+        116,
+        0,
+        7,
+        26,
+        1,
+        0,
+        2,
+        255,
+        255,
+        255,
+        255,
+        3,
+        0,
+        2,
+        120,
+        121,
+        8,
+        0,
+        1,
+        114,
+        9,
+        0,
+        2,
+        0,
+        255,
+        11,
+        1,
+        11,
+        129,
+        1,
+        97,
+    ])
+    let mut client = Client<Cursor>.new(ConnectOptions.new(Version.V5, "mqtt5"))
+    client.options.clean_start = false
+    client.stream = Option.Some(Cursor.empty())
+    assert(
+        match client.receive_publish(4, bytes).unwrap() {
+            Event.Progress => true,
+            _ => false,
+        },
+    )?
+    let mut pending = Publish.new("request", "go".as_bytes(), Qos.AtLeastOnce).unwrap()
+    pending.properties.message_expiry = Option.Some(0)
+    pending.properties.response_topic = Option.Some("reply".to_string())
+    pending.properties.correlation_data = Option.Some(List<u8>.new())
+    client.pending.push(Pending { id: 8, item: Outbound.Publish(pending, false) })
+    let snapshot = client.session_snapshot("broker").unwrap()
+    let mut restored = Client<Cursor>.from_session(client.options.clone(), "broker", snapshot.as_slice()).unwrap()
+    assert_eq(restored.session_snapshot("broker").unwrap(), snapshot)?
+    if let Outbound.Publish(item, _) = restored.pending[0].item.clone() {
+        assert_eq(item.properties.message_expiry, Option.Some(0))?
+        assert_eq(item.properties.response_topic, Option.Some("reply".to_string()))?
+        assert_eq(item.properties.correlation_data, Option.Some(List<u8>.new()))?
+    } else {
+        assert(false)?
+    }
+    restored.stream = Option.Some(Cursor.empty())
+    let body = id_body(7)
+    if let Event.Message(item) = restored.handle(Packet { header: 98, body }).unwrap() {
+        assert_eq(item.properties.payload_utf8, Option.Some(false))?
+        assert_eq(item.properties.message_expiry, Option.Some(u32.MAX))?
+        assert_eq(item.properties.content_type, Option.Some("xy".to_string()))?
+        assert_eq(item.properties.response_topic, Option.Some("r".to_string()))?
+        assert_eq(item.properties.correlation_data, Option.Some(numbers([0, 255])))?
+        assert_eq(item.properties.subscription_ids, List.from([1 as usize, 129 as usize]))?
+        assert_eq(item.payload, numbers([97]))?
+    } else {
+        assert(false)?
+    }
+}
+
+test "MQTT accepts checkpoint v1, and rejects invalid application property values" {
+    // Old checkpoint with client ID `c`, scope `b`, pending QoS 1 topic `t`,
+    // one legacy user property ("k", "v"), and empty payload.
+    let old = numbers([
+        67,
+        77,
+        81,
+        1,
+        5,
+        0,
+        1,
+        98,
+        0,
+        1,
+        99,
+        0,
+        1,
+        1,
+        0,
+        1,
+        1,
+        0,
+        1,
+        116,
+        1,
+        1,
+        0,
+        1,
+        107,
+        0,
+        1,
+        118,
+        0,
+        0,
+        0,
+    ])
+    let mut options = ConnectOptions.new(Version.V5, "c")
+    options.clean_start = false
+    let restored = Client<Cursor>.from_session(options, "b", old.as_slice()).unwrap()
+    if let Outbound.Publish(item, _) = restored.pending[0].item.clone() {
+        assert_eq(item.properties.user[0].1.as_str(), "v")?
+        assert(item.properties.correlation_data.is_none())?
+    } else {
+        assert(false)?
+    }
+    assert_eq(restored.session_snapshot("b").unwrap()[3], 3)?
+
+    let mut invalid = Parse.new(numbers([2, 1, 2]))
+    assert(read_properties(&mut invalid, 3).is_err())?
+    let mut invalid = Parse.new(numbers([2, 11, 0]))
+    assert(read_properties(&mut invalid, 3).is_err())?
+    let mut invalid = Parse.new(numbers([4, 1, 0, 1, 1]))
+    assert(read_properties(&mut invalid, 3).is_err())?
+    let mut invalid = Parse.new(numbers([4, 9, 0, 2, 0, 255]))
+    assert(read_properties(&mut invalid, 3).is_err())?
+}
+
+test "MQTT 5 subscription controls are encoded and restored on a fresh broker session" {
+    let listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    let address = listener.local_addr().unwrap().to_string()
+    let worker = spawn(|| {
+        for expected_id in [1 as u8, 2 as u8] {
+            let mut socket = test_stream(&listener)
+            let _ = check_header(&mut socket, 16)
+            send_packet(&mut socket, 32, numbers([0, 0, 0]).as_slice()).unwrap()
+            let subscribe = check_header(&mut socket, 130)
+            assert_eq(subscribe, numbers([
+                    0,
+                    expected_id,
+                    3,
+                    11,
+                    129,
+                    1,
+                    0,
+                    8,
+                    112,
+                    108,
+                    97,
+                    110,
+                    116,
+                    115,
+                    47,
+                    43,
+                    29,
+                ]))
+            send_packet(&mut socket, 144, numbers([0, expected_id, 0, 1]).as_slice()).unwrap()
+            if expected_id == 2 {
+                let message = numbers([0, 8, 112, 108, 97, 110, 116, 115, 47, 110, 3, 11, 129, 1, 49])
+                send_packet(&mut socket, 48, message.as_slice()).unwrap()
+                let _ = check_header(&mut socket, 224)
+            }
+        }
+    })
+    let mut config = ConnectOptions.new(Version.V5, "listener")
+    config.clean_start = false
+    config.session_expiry = 120
+    let mut client = Client<TcpStream>.new(config.clone())
+    client.connect(tcp(address.as_str(), Duration.from_millis(1500)).unwrap()).unwrap()
+    let mut opts = SubscribeOptions.new(Qos.AtLeastOnce)
+    opts.identifier = Option.Some(129)
+    opts.no_local = true
+    opts.retain_as_published = true
+    opts.retain_handling = RetainHandling.NewOnly
+    assert_eq(client.subscribe_with("plants/+", opts).unwrap(), 1)?
+    assert(
+        match client.poll().unwrap() {
+            Event.Subscribed(ack) => ack.reason == 1 && ack.id == 1,
+            _ => false,
+        },
+    )?
+    let snapshot = client.session_snapshot("broker").unwrap()
+    drop(client)
+    let mut client = Client<TcpStream>.from_session(config, "broker", snapshot.as_slice()).unwrap()
+    assert(!client.connect(tcp(address.as_str(), Duration.from_millis(1500)).unwrap()).unwrap().session_present)?
+    assert(
+        match client.poll().unwrap() {
+            Event.Subscribed(ack) => ack.reason == 1 && ack.id == 2,
+            _ => false,
+        },
+    )?
+    assert(
+        match client.poll().unwrap() {
+            Event.Message(message) => message.properties.subscription_ids == List.from([129 as usize]),
+            _ => false,
+        },
+    )?
+    client.disconnect().unwrap()
+    worker.join()
+}
+
+test "MQTT 5 rejects unsupported subscription controls before queuing or sending" {
+    let mut client = Client<Cursor>.new(ConnectOptions.new(Version.V5, "listener"))
+    client.stream = Option.Some(Cursor.empty())
+    let mut options = SubscribeOptions.new()
+    options.identifier = Option.Some(0)
+    assert(client.subscribe_with("test", options).is_err())?
+    options.identifier = Option.Some(268435456)
+    assert(client.subscribe_with("test", options).is_err())?
+    options.identifier = Option.None
+    options.no_local = true
+    assert(client.subscribe_with("$share/workers/test", options).is_err())?
+    assert(options.validate(Version.V311, "test").is_err())?
+    options.no_local = false
+    assert(client.subscribe_with("$share//test", options).is_err())?
+    assert(client.subscribe_with("$share/+/test", options).is_err())?
+    assert(client.subscribe_with("$share/workers/", options).is_err())?
+    let mut fixture = Parse.new(numbers([6, 40, 0, 41, 0, 42, 0]))
+    client.peer = read_properties(&mut fixture, 2).unwrap()
+    assert_eq(client.peer.wildcard_subscriptions_available, Option.Some(false))?
+    assert_eq(client.peer.subscription_ids_available, Option.Some(false))?
+    assert_eq(client.peer.shared_subscriptions_available, Option.Some(false))?
+    assert(client.subscribe_with("test/+", options).is_err())?
+    assert(client.subscribe_with("$share/workers/test", options).is_err())?
+    options.identifier = Option.Some(1)
+    assert(client.subscribe_with("test", options).is_err())?
+    assert_eq(client.pending.len(), 0)?
+    assert_eq(client.next_id, 0)?
+    options.identifier = Option.None
+    assert_eq(client.subscribe_with("test", options).unwrap(), 1)?
+}
+
+test "MQTT 5 retains the broker-assigned identity for live and checkpoint reconnect" {
+    let listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    let address = listener.local_addr().unwrap().to_string()
+    let broker = spawn(|| {
+        for step in 0..3 {
+            let mut socket = test_stream(&listener)
+            let mut options = Parse.new(check_header(&mut socket, 16))
+            assert_eq(options.text().unwrap().as_str(), "MQTT")
+            assert_eq(options.u8().unwrap(), 5)
+            assert_eq(options.u8().unwrap() & 2, if step == 0 { 2 } else { 0 })
+            assert_eq(options.u16().unwrap(), 30)
+            let properties_length = options.var().unwrap()
+            options.skip(properties_length).unwrap()
+            assert_eq(options.text().unwrap().as_str(), if step == 0 { "" } else { "node-7" })
+            assert_eq(options.left(), 0)
+            if step == 0 {
+                send_packet(
+                    &mut socket,
+                    32,
+                    numbers([0, 0, 9, 18, 0, 6, 110, 111, 100, 101, 45, 55]).as_slice(),
+                ).unwrap()
+            } else {
+                send_packet(&mut socket, 32, numbers([1, 0, 0]).as_slice()).unwrap()
+            }
+            let mut publish = Parse.new(check_header(&mut socket, if step == 0 { 50 } else { 58 }))
+            assert_eq(publish.text().unwrap().as_str(), "device/ready")
+            assert_eq(publish.u16().unwrap(), 1)
+            assert_eq(publish.var().unwrap(), 0)
+            assert_eq(publish.u8().unwrap(), 49)
+            if step == 2 {
+                send_packet(&mut socket, 64, id_body(1).as_slice()).unwrap()
+                let _ = check_header(&mut socket, 224)
+            }
+        }
+    })
+    let mut options = ConnectOptions.new(Version.V5, "")
+    options.session_expiry = 120
+    let mut client = Client<TcpStream>.new(options.clone())
+    assert(client.session_snapshot("meter").is_err())?
+    let ack = client.connect(tcp(address.as_str(), Duration.from_millis(1500)).unwrap()).unwrap()
+    assert(!ack.session_present)?
+    assert_eq(ack.properties.assigned_client_id, Option.Some("node-7".to_string()))?
+    assert_eq(client.client_id(), "node-7")?
+    let publication = Publish.new("device/ready", "1".as_bytes(), Qos.AtLeastOnce).unwrap()
+    assert_eq(client.publish(publication).unwrap(), Option.Some(1))?
+    let resumed = client.reconnect(|| tcp(address.as_str(), Duration.from_millis(1500)), 1, 0).unwrap()
+    assert(resumed.session_present)?
+    let checkpoint = client.session_snapshot("meter").unwrap()
+    options.clean_start = false
+    assert(Client<TcpStream>.from_session(options.clone(), "meter", checkpoint.as_slice()).is_err())?
+    options.client_id = client.client_id().to_string()
+    drop(client)
+    let mut client = Client<TcpStream>.from_session(options, "meter", checkpoint.as_slice()).unwrap()
+    assert(client.connect(tcp(address.as_str(), Duration.from_millis(1500)).unwrap()).unwrap().session_present)?
+    assert(
+        match client.poll().unwrap() {
+            Event.Published(ack) => ack.reason == 0 && ack.id == 1,
+            _ => false,
+        },
+    )?
+    client.disconnect().unwrap()
+    broker.join()
+}
+
+test "MQTT validates broker identity assignment without adopting any failed association" {
+    let listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    let address = listener.local_addr().unwrap().to_string()
+    let broker = spawn(|| {
+        for step in 0..4 {
+            let mut socket = test_stream(&listener)
+            let _ = check_header(&mut socket, 16)
+            let body = match step {
+                0 => numbers([0, 0, 0]), // no assignment
+                1 => numbers([0, 0, 3, 18, 0, 0]), // empty assignment
+                2 => numbers([0, 133, 0]), // broker disallows assignment
+                _ => numbers([0, 0, 4, 18, 0, 1, 120]), // unsolicited reassignment
+            }
+            send_packet(&mut socket, 32, body.as_slice()).unwrap()
+        }
+    })
+    let mut opts = ConnectOptions.new(Version.V5, "")
+    assert(handshake_packet(&opts, false).is_err())?
+    opts.version = Version.V311
+    assert(handshake_packet(&opts, true).is_err())?
+    opts.version = Version.V5
+    let mut client = Client<TcpStream>.new(opts)
+    for step in 0..3 {
+        let reply = client.connect(tcp(address.as_str(), Duration.from_millis(1500)).unwrap())
+        assert(
+            match reply {
+                Result.Err(MqttError.Malformed) => step < 2,
+                Result.Err(MqttError.Rejected(133)) => step == 2,
+                _ => false,
+            },
+        )?
+        assert(!client.connected())?
+        assert_eq(client.client_id(), "")?
+    }
+    let mut client = Client<TcpStream>.new(ConnectOptions.new(Version.V5, "explicit"))
+    assert(
+        match client.connect(tcp(address.as_str(), Duration.from_millis(1500)).unwrap()) {
+            Result.Err(MqttError.Malformed) => true,
+            _ => false,
+        },
+    )?
+    assert_eq(client.client_id(), "explicit")?
+    assert(!client.connected())?
+    broker.join()
+}

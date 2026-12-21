@@ -1,0 +1,201 @@
+//! Optional process-isolated Carrot callbacks for Lua 5.4.
+priv use std.dylib.Library
+priv use std.fs.{File, FileKind, canonicalize, metadata, write}
+priv use std.path.Path
+
+priv use subprocess.{Command, Stdio}
+priv use tempfile.TempDir
+
+priv use lua.LuaError
+priv use raw.lua_State
+
+priv const LIMIT: usize = 65536
+priv type Dispatch = c fn(CPtr<CVoid>, CPtr<u8>, usize, CPtr<u8>, usize, CPtr<usize>): i32
+priv type Bind = c fn(CPtr<lua_State>, CPtr<CChar>, Dispatch, CPtr<CVoid>): i32
+
+struct WorkerBridge {
+    priv library: Library,
+    priv bind: Bind,
+}
+
+WorkerBridge {
+    unsafe fn load(path: str, expected_runtime: usize): Result<WorkerBridge, LuaError> {
+        let library = Library.open(path).map_err(|failure| LuaError.Worker(format("{failure}")))?
+        let version = library
+            .symbol("carrot_lua_worker_abi")
+            .map_err(|failure| LuaError.Worker(format("{failure}")))? as c fn(): u32
+        let runtime = library
+            .symbol("carrot_lua_worker_runtime")
+            .map_err(|failure| LuaError.Worker(format("{failure}")))? as c fn(): usize
+        let bind = library
+            .symbol("carrot_lua_worker_bind")
+            .map_err(|failure| LuaError.Worker(format("{failure}")))? as Bind
+        if version() != 1 || runtime() != expected_runtime {
+            return Result.Err(
+                LuaError.Worker("worker bridge uses an incompatible ABI or different Lua library".to_string()),
+            )
+        }
+        Result.Ok(WorkerBridge { library, bind })
+    }
+
+    unsafe fn install(&self, lua: CPtr<lua_State>, name: CPtr<CChar>, context: CPtr<Worker>): i32 {
+        (self.bind)(lua, name, carrot_lua_worker_dispatch, context as CPtr<CVoid>)
+    }
+}
+
+struct Worker {
+    priv executable: String,
+    priv timeout_ms: u64,
+}
+
+Worker {
+    fn open(path: str, timeout_ms: u64): Result<Worker, LuaError> {
+        if path.is_empty()
+            || path.contains("\0")
+            || !Path.new(path).is_absolute()
+            || timeout_ms == 0
+            || timeout_ms > 60000 {
+            return Result.Err(
+                LuaError.Worker("use a trusted absolute executable path and a timeout from 1 to 60000 ms".to_string()),
+            )
+        }
+        let executable = canonicalize(path).map_err(worker_io)?
+        let info = metadata(executable.as_str()).map_err(worker_io)?
+        if info.kind != FileKind.File {
+            return Result.Err(LuaError.Worker("worker executable is not a regular file".to_string()))
+        }
+        Result.Ok(Worker { executable, timeout_ms })
+    }
+
+    priv fn run(&self, input: [u8]): Result<List<u8>, LuaError> {
+        let temporary = TempDir.new().map_err(worker_io)?
+        let request = temporary.join("request.bin")
+        let reply = temporary.join("reply.bin")
+        write(request.as_str(), input).map_err(worker_io)?
+        let mut command = Command.new(self.executable.as_str())
+        command.arg("--carrot-lua-callback")
+        command.arg(request.as_str())
+        command.arg(reply.as_str())
+        command.cwd(temporary.path())
+        command.stdin(Stdio.Null)
+        command.stdout(Stdio.Null)
+        command.stderr(Stdio.Null)
+        let mut child = command.spawn().map_err(worker_io)?
+        let outcome = child.wait_timeout(Duration.from_millis(self.timeout_ms)).map_err(worker_io)?
+        if !outcome.success() {
+            return Result.Err(LuaError.Worker("Carrot callback process failed or panicked".to_string()))
+        }
+        let mut bytes = read_bounded(reply.as_str(), LIMIT + 1)?
+        if bytes.is_empty() {
+            return Result.Err(LuaError.Worker("empty worker reply".to_string()))
+        }
+        let kind = bytes.remove(0)
+        if kind == 0 {
+            return Result.Ok(bytes)
+        }
+        if kind == 1 {
+            return Result.Err(LuaError.Worker(String.from_utf8_lossy(bytes.as_slice())))
+        }
+        Result.Err(LuaError.Worker("invalid worker reply kind".to_string()))
+    }
+}
+
+priv fn worker_io(failure: IoError): LuaError {
+    LuaError.Worker(format("{failure}"))
+}
+
+priv fn read_bounded(path: str, limit: usize): Result<List<u8>, LuaError> {
+    let info = metadata(path).map_err(worker_io)?
+    if info.kind != FileKind.File || info.size > limit as u64 {
+        return Result.Err(LuaError.Limit)
+    }
+    let mut file = File.open(path).map_err(worker_io)?
+    let mut result = List<u8>.new()
+    loop {
+        let cap = limit + 1 - result.len()
+        if cap == 0 {
+            return Result.Err(LuaError.Limit)
+        }
+        let count = file.read(&mut result, cap).map_err(worker_io)?
+        if count == 0 {
+            return Result.Ok(result)
+        }
+    }
+}
+
+priv c fn carrot_lua_worker_dispatch(
+    context: CPtr<CVoid>,
+    source: CPtr<u8>,
+    input_size: usize,
+    output: CPtr<u8>,
+    capacity: usize,
+    written: CPtr<usize>,
+): i32 {
+    unsafe {
+        if input_size > LIMIT
+            || capacity > LIMIT
+            || context.is_null()
+            || written.is_null()
+            || output.is_null()
+            || (input_size > 0 && source.is_null()) {
+            return 1
+        }
+        let worker = context as CPtr<Worker>
+        let mut input = List<u8>.with_capacity(input_size)
+        for i in 0..input_size {
+            input.push(*(source + i))
+        }
+        match (*worker).run(input.as_slice()) {
+            Result.Ok(bytes) => {
+                *written = bytes.len().min(capacity)
+                for i in 0..*written {
+                    *(output + i) = bytes[i]
+                }
+                if bytes.len() <= capacity {
+                    0
+                } else {
+                    1
+                }
+            }
+            Result.Err(failure) => {
+                let text = format("{failure}")
+                let bytes = text.as_bytes()
+                *written = bytes.len().min(capacity)
+                for i in 0..*written {
+                    *(output + i) = bytes[i]
+                }
+                1
+            }
+        }
+    }
+}
+
+/// Serve one process-isolated Lua callback. Invoke this inside the trusted
+/// worker executable, passing its full argv. Lua receives a returned error
+/// or an abort in the worker as a normal Lua error.
+///
+/// ```
+/// use lua.{LuaError, run_callback_worker}
+/// fn worker(argv: [String]): Result<(), LuaError> {
+///     run_callback_worker(argv, |bytes| { Result.Ok(bytes.to_list()) })
+/// }
+/// ```
+fn run_callback_worker<F: FnOnce([u8]): Result<List<u8>, String>>(argv: [String], callback: F): Result<(), LuaError> {
+    if argv.len() != 4 || argv[1].as_str() != "--carrot-lua-callback" {
+        return Result.Err(LuaError.Worker("invalid callback process arguments".to_string()))
+    }
+    let request = read_bounded(argv[2].as_str(), LIMIT)?
+    let (kind, bytes) = match callback(request.as_slice()) {
+        Result.Ok(reply) => (0 as u8, reply),
+        Result.Err(text) => (1 as u8, text.as_bytes().to_list()),
+    }
+    if bytes.len() > LIMIT {
+        return Result.Err(LuaError.Limit)
+    }
+    let mut reply = List<u8>.with_capacity(bytes.len() + 1)
+    reply.push(kind)
+    for byte in bytes.as_slice() {
+        reply.push(byte)
+    }
+    write(argv[3].as_str(), reply.as_slice()).map_err(worker_io)
+}

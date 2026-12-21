@@ -9,7 +9,7 @@ use io.IoError
 use net.TcpListener
 use path.Path
 use reflect.TypeKind
-use text.{contains, ends_with, lines, replace, split, trim}
+use text.{char_indices, contains, ends_with, lines, replace, split, trim}
 use time.{Duration, Instant, advance_virtual_time, sleep}
 
 // --- Built-in test annotations (#1217, #1219-#1234) -----------------------------------------------------------
@@ -426,19 +426,29 @@ fn caller(): Location {
 /// ```
 fn seed(): u64 {
     match get("CARROT_TEST_SEED") {
-        Option.Some(text) => parse_u64_simple(text.as_str()),
+        Option.Some(text) => parse_decimal_seed(text.as_str()) orelse 0,
         Option.None => 0,
     }
 }
 
-priv fn parse_u64_simple(s: str): u64 {
+// A seed line is one unsigned decimal value. Ignore malformed or out-of-range
+// entries rather than replaying a different seed or panicking in debug mode.
+priv fn parse_decimal_seed(s: str): Option<u64> {
+    if s.len() == 0 {
+        return Option.None
+    }
     let mut acc: u64 = 0
     for b in s.as_bytes() {
-        if b >= 48 && b <= 57 {
-            acc = acc * 10 + (b - 48) as u64
+        if b < 48 || b > 57 {
+            return Option.None
         }
+        let digit = (b - 48) as u64
+        if acc > (u64.MAX - digit) / 10 {
+            return Option.None
+        }
+        acc = acc * 10 + digit
     }
-    acc
+    Option.Some(acc)
 }
 
 /// Advances virtual time by `d` in a `#[virtual_time]` test (#1224).
@@ -2492,10 +2502,14 @@ Gen {
     }
 }
 
-/// Loads saved failing property-test seeds from `<dir>/<name>.txt` (#1223).
+/// Loads decimal property-test seeds from `<dir>/<name>.txt` (#1223).
+/// Zero and the full `u64` range are accepted; malformed lines are ignored.
 ///
 /// ```carrot,no_run
-/// let _ = std.testing.seed()
+/// let saved = std.testing.load_regression_seeds("regressions", "merge_is_associative")
+/// for seed in saved.iter() {
+///     println("{seed}")
+/// }
 /// ```
 fn load_regression_seeds(dir: str, name: str): List<u64> {
     let mut out: List<u64> = List.new()
@@ -2507,12 +2521,8 @@ fn load_regression_seeds(dir: str, name: str): List<u64> {
         Result.Ok(bytes) => {
             let text = String.from_utf8_lossy(bytes.as_slice())
             for line in text.as_str().lines() {
-                let t = line.trim()
-                if t.len() > 0 {
-                    let s = parse_u64_simple(t)
-                    if s > 0 {
-                        out.push(s)
-                    }
+                if let Option.Some(seed) = parse_decimal_seed(line.trim()) {
+                    out.push(seed)
                 }
             }
         }
@@ -2557,7 +2567,8 @@ fn save_regression_seed(dir: str, name: str, seed: u64) {
 
 /// Property-based generator & shrinker interface (#1223).
 /// Structs and enums implementing `Arbitrary` without a custom `arbitrary` body automatically use reflection
-/// over `Self.fields` / `Self.variants`.
+/// over `Self.fields` / `Self.variants`. The default shrinker for clonable types tries one field at a time,
+/// keeping the other fields and the active enum variant unchanged.
 ///
 /// ```carrot,no_run
 /// let _ = std.testing.seed()
@@ -2589,17 +2600,50 @@ interface Arbitrary {
             Self { for f in Self.fields { .{f.name}: f.Type.arbitrary(g) } }
         }
     }
-    /// Testing helper shrink.
-    ///
-    /// `ignore
-    /// // See std.testing.shrink
-    /// `
+    /// Produces smaller inputs for a failing property. The default tries fields in declaration order, retaining
+    /// the input's other fields and, for an enum, its current variant. A custom invariant may require an override.
     ///
     /// ```carrot,no_run
     /// let _ = std.testing.seed()
     /// ```
     fn shrink(&self): List<Self> {
-        List.new()
+        let mut out: List<Self> = List.new()
+        if Self.kind == TypeKind.Struct && implements<Self, Clone>() {
+            for field in Self.fields {
+                if implements<field.Type, Arbitrary>() {
+                    for smaller in self.{field.name}.shrink().into_iter() {
+                        let mut candidate: Self = (*self).clone()
+                        candidate.{field.name} = smaller
+                        out.push(candidate)
+                    }
+                }
+            }
+        }
+        if Self.kind == TypeKind.Enum && implements<Self, Clone>() {
+            for v in Self.variants {
+                if let Self.{v.name}(payload) = *self {
+                    for field in v.fields {
+                        if implements<field.Type, Arbitrary>() {
+                            for smaller in payload.{field.name}.shrink().into_iter() {
+                                let candidate = Self.{v.name} {
+                                    for member in v.fields {
+                                        .{member.name}: if member.index == field.index {
+                                            smaller
+                                        } else if implements<member.Type, Clone>() {
+                                            payload.{member.name}.clone()
+                                        } else {
+                                            return out
+                                        },
+                                    },
+                                }
+                                out.push(candidate)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 }
 
@@ -3101,7 +3145,7 @@ i32 : Arbitrary {
             return out
         }
         out.push(0)
-        if self < 0 {
+        if self < 0 && self != i32.MIN {
             out.push(-self)
         }
         let half = self / 2
@@ -3146,7 +3190,7 @@ i64 : Arbitrary {
             return out
         }
         out.push(0)
-        if self < 0 {
+        if self < 0 && self != i64.MIN {
             out.push(-self)
         }
         let half = self / 2
@@ -3222,97 +3266,153 @@ String : Arbitrary {
         }
         s
     }
-    /// Testing helper shrink.
+    /// Tries an empty string and shorter prefixes on Unicode scalar boundaries.
     ///
-    /// `ignore
-    /// // See std.testing.shrink
-    /// `
-    ///
-    /// ```carrot,no_run
-    /// let _ = std.testing.seed()
+    /// ```
+    /// use std.testing.Arbitrary
+    /// let source = "é🌱x".to_string()
+    /// let smaller = source.shrink()
+    /// assert_eq(smaller, ["".to_string(), "é".to_string(), "é🌱".to_string()].to_list())
     /// ```
     fn shrink(&self): List<String> {
         let mut out: List<String> = List.new()
-        if self.len() == 0 {
+        let text = self.as_str()
+        if text.len() == 0 {
             return out
         }
         out.push(String.new())
-        if self.len() > 1 {
-            out.push(self[0..self.len() / 2].to_string())
-            out.push(self[0..self.len() - 1].to_string())
+        let mut middle: usize = 0
+        let mut last: usize = 0
+        for (byte, _) in text.char_indices() {
+            last = byte
+            if byte <= text.len() / 2 {
+                middle = byte
+            }
+        }
+        if middle != 0 {
+            out.push(text[0..middle].to_string())
+        }
+        if last != 0 && last != middle {
+            out.push(text[0..last].to_string())
         }
         out
     }
 }
 
+/// Generates at most 12 arbitrary elements, using the generator size as a smaller bound.
+///
+/// ```
+/// use std.testing.{Gen, arbitrary_list}
+/// let mut gen = Gen.from_seed(7, size: 2)
+/// assert(arbitrary_list<Option<String>>(&mut gen).len() <= 2)
+/// ```
+fn arbitrary_list<T: Arbitrary>(g: &mut Gen): List<T> {
+    let max_len = g.size.min(12)
+    let len = g.range_usize(0, max_len + 1)
+    let mut out = List<T>.with_capacity(len)
+    for _ in 0..len {
+        out.push(T.arbitrary(g))
+    }
+    out
+}
+
+/// Tries an empty list, then single drops, then smaller individual elements.
+/// The candidate count is bounded even when manually shrinking a large input.
+///
+/// ```
+/// use std.testing.shrink_list
+/// let input = ["plant".to_string(), "root".to_string()].to_list()
+/// let candidates = shrink_list(input.as_slice())
+/// assert(candidates[0].is_empty())
+/// assert_eq(candidates[1], ["root".to_string()].to_list())
+/// ```
+fn shrink_list<T: Arbitrary + Clone>(values: [T]): List<List<T>> {
+    let mut out = List<List<T>>.new()
+    if values.len() == 0 {
+        return out
+    }
+    out.push(List.new())
+    // Long, caller-supplied lists get a halved candidate before the bounded local edits.
+    // Generated lists (at most 12 items) keep the original candidate order.
+    if values.len() > 12 {
+        out.push(values[0..values.len() / 2].to_list())
+    }
+    if values.len() > 1 {
+        for drop_idx in 0..values.len().min(64) {
+            let mut smaller = List<T>.with_capacity(values.len() - 1)
+            smaller.extend_from_slice(values[0..drop_idx])
+            smaller.extend_from_slice(values[drop_idx + 1..values.len()])
+            out.push(smaller)
+        }
+    }
+    for i in 0..values.len() {
+        for shrunk in values[i].shrink().into_iter() {
+            let mut copy = List<T>.with_capacity(values.len())
+            copy.extend_from_slice(values[0..i])
+            copy.push(shrunk)
+            copy.extend_from_slice(values[i + 1..values.len()])
+            out.push(copy)
+            if out.len() == 128 {
+                return out
+            }
+        }
+    }
+    out
+}
+
 List<i32> : Arbitrary {
-    /// Testing helper arbitrary.
+    /// Generates a property input containing integers.
     ///
-    /// `ignore
-    /// // See std.testing.arbitrary
-    /// `
-    ///
-    /// ```carrot,no_run
-    /// let _ = std.testing.seed()
+    /// ```
+    /// use std.testing.{Arbitrary, Gen}
+    /// let mut gen = Gen.from_seed(7, size: 2)
+    /// assert(List<i32>.arbitrary(&mut gen).len() <= 2)
     /// ```
     fn arbitrary(g: &mut Gen): List<i32> {
-        let max_len = if g.size < 12 { g.size } else { 12 }
-        let len = g.range_usize(0, max_len + 1)
-        let mut out: List<i32> = List.new()
-        let mut i: usize = 0
-        while i < len {
-            out.push(i32.arbitrary(g))
-            i = i + 1
-        }
-        out
+        arbitrary_list<i32>(g)
     }
-    /// Testing helper shrink.
+
+    /// Shrinks an integer list through structural and element candidates.
     ///
-    /// `ignore
-    /// // See std.testing.shrink
-    /// `
-    ///
-    /// ```carrot,no_run
-    /// let _ = std.testing.seed()
+    /// ```
+    /// use std.testing.Arbitrary
+    /// let candidates = [3, 5].to_list().shrink()
+    /// assert(candidates[0].is_empty())
     /// ```
     fn shrink(&self): List<List<i32>> {
-        let mut out: List<List<i32>> = List.new()
-        if self.len() == 0 {
-            return out
-        }
-        out.push(List.new())
-        if self.len() > 1 {
-            let mut drop_idx: usize = 0
-            while drop_idx < self.len() {
-                let mut smaller: List<i32> = List.new()
-                let mut j: usize = 0
-                while j < self.len() {
-                    if j != drop_idx {
-                        smaller.push(self[j])
-                    }
-                    j = j + 1
-                }
-                out.push(smaller)
-                drop_idx = drop_idx + 1
-            }
-        }
-        let mut i: usize = 0
-        while i < self.len() {
-            for shrunk in self[i].shrink() {
-                let mut copy: List<i32> = List.new()
-                let mut j: usize = 0
-                while j < self.len() {
-                    if j == i {
-                        copy.push(shrunk)
-                    } else {
-                        copy.push(self[j])
-                    }
-                    j = j + 1
-                }
-                out.push(copy)
-            }
-            i = i + 1
-        }
-        out
+        shrink_list(self.as_slice())
     }
+}
+
+List<String> : Arbitrary {
+    /// Generates a property input containing short strings.
+    ///
+    /// ```
+    /// use std.testing.{Arbitrary, Gen}
+    /// let mut gen = Gen.from_seed(7, size: 2)
+    /// assert(List<String>.arbitrary(&mut gen).len() <= 2)
+    /// ```
+    fn arbitrary(g: &mut Gen): List<String> {
+        arbitrary_list<String>(g)
+    }
+
+    /// Shrinks a string list without cutting through a Unicode scalar.
+    ///
+    /// ```
+    /// use std.testing.Arbitrary
+    /// let input = ["🌱".to_string()].to_list()
+    /// assert(input.shrink()[0].is_empty())
+    /// ```
+    fn shrink(&self): List<List<String>> {
+        shrink_list(self.as_slice())
+    }
+}
+
+test "property replay seeds parse as exact unsigned decimals" {
+    assert_eq(parse_decimal_seed("0"), Option.Some(0))?
+    assert_eq(parse_decimal_seed("18446744073709551615"), Option.Some(u64.MAX))?
+    assert_eq(parse_decimal_seed("18446744073709551616"), Option.None)?
+    assert_eq(parse_decimal_seed("12junk34"), Option.None)?
+    assert_eq(parse_decimal_seed("-1"), Option.None)?
+    assert_eq(parse_decimal_seed(""), Option.None)?
 }

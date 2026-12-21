@@ -63,6 +63,10 @@ change. Writing to a `static mut` needs `unsafe`. See [Global variables](/guide/
 | Text | `str` (a view of text owned elsewhere), `String` (owned, growable) |
 | Compound | tuples `(i32, str)`, arrays `[i32; 3]`, slices `[i32]`, `List<T>`, `Map<K, V>`, `Set<T>`, `Deque<T>` |
 
+`From` is lossless for the entire input type. An `i128` or `u128` cannot be converted to `f64` with
+`f64.from`, and the unsigned `u128` range does not fit in `i128`. Use an explicit cast only when the program
+has chosen how to handle the loss of range or precision.
+
 Integer literals have no suffix. Their type comes from the context: `let big: i64 = 5_000_000_000` makes the literal an `i64`.
 If nothing else decides, an integer literal is `i32` and a decimal literal is `f64`. Underscores may separate the digits of
 a literal, and `0x`, `0o`, and `0b` prefixes give hexadecimal, octal, and binary numbers.

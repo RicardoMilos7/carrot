@@ -1,0 +1,391 @@
+//! Native vendor checks. A host without native LAPACK reports a skip rather than a passing arithmetic test.
+
+priv use blas.{Blas, BlasError, Layout, Matrix, Order, Transpose, Triangle}
+priv use provider_tests.{fixture_lapack_available, optional_fixture_provider}
+
+priv fn open_shared_lapack(standard: str, accelerate: str): Option<Blas> {
+    let candidate = optional_fixture_provider() orelse return Option.None
+    if !fixture_lapack_available(&candidate, standard, accelerate) {
+        return Option.None
+    }
+    Option.Some(candidate)
+}
+
+#[
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
+    pass_env("CARROT_TEST_BLAS_CBLAS"),
+    pass_env("CARROT_TEST_BLAS_LAPACKE"),
+]
+test "native LAPACK pivoted LU solves both orientations and preserves padding" {
+    let blas =
+        open_shared_lapack("LAPACKE_dgetrf", "dgetrf$NEWLAPACK")
+        orelse return skip("required LP64 LAPACK routines unavailable")
+    let layout = Layout.new(2, 2, 3, Order.RowMajor)?
+    let a = Matrix.from_list(layout, List.from([0.0, 2.0, 91.0, 1.0, 3.0]))?
+    let lu = blas.getrf(a)?
+    let mut pivots = lu.pivots()
+    assert_eq(pivots, List.from([2, 2]))?
+    pivots[0] = 1
+    assert_eq(lu.pivot(0), Option.Some(2))?
+    assert_eq(lu.pivot(2), Option.None)?
+    let mut factor_snapshot = lu.factors().copy_storage()
+    assert_eq(factor_snapshot[2], 91.0)?
+    factor_snapshot[2] = 94.0
+    assert_eq(lu.factors().copy_storage()[2], 91.0)?
+    let rhs = Layout.new(2, 1, 2, Order.RowMajor)?
+    let mut b = Matrix.from_list(rhs, List.from([4.0, 92.0, 7.0]))?
+    blas.getrs(&lu, Transpose.No, &mut b)?
+    assert_eq(b.storage().to_list(), List.from([1.0, 92.0, 2.0]))?
+    let mut c = Matrix.from_list(rhs, List.from([2.0, 93.0, 8.0]))?
+    blas.getrs(&lu, Transpose.Yes, &mut c)?
+    assert_eq(c.storage().to_list(), List.from([1.0, 93.0, 2.0]))?
+    let mut wrong = Matrix.filled(Layout.compact(2, 1, Order.ColumnMajor)?, 4.0)?
+    assert(blas.getrs(&lu, Transpose.No, &mut wrong).is_err())?
+    assert_eq(wrong.storage().to_list(), List.from([4.0, 4.0]))?
+    let singular = Matrix.from_list(Layout.compact(2, 2)?, List.from([1.0, 2.0, 2.0, 4.0]))?
+    assert(
+        match blas.getrf(singular) {
+            Result.Err(BlasError.Singular(2)) => true,
+            _ => false,
+        },
+    )?
+    for order in [Order.RowMajor, Order.ColumnMajor] {
+        // This tall, nonsymmetric factor needs min(m, n) pivots, not m.
+        let mut tall = Matrix<f64>.filled(Layout.new(3, 2, 4, order)?, 97.0)?
+        assert(tall.set(0, 0, 0.0) && tall.set(0, 1, 2.0))?
+        assert(tall.set(1, 0, 1.0) && tall.set(1, 1, 3.0))?
+        assert(tall.set(2, 0, 2.0) && tall.set(2, 1, 1.0))?
+        let tall_lu = blas.getrf(tall)?
+        assert_eq(tall_lu.pivots(), List.from([3, 2]))?
+        let factors = tall_lu.factors()
+        assert_eq(factors.get(0, 0), Option.Some(2.0 as f64))?
+        assert_eq(factors.get(1, 0), Option.Some(0.5 as f64))?
+        assert_eq(factors.get(1, 1), Option.Some(2.5 as f64))?
+        assert((factors.get(2, 1).unwrap() - 0.8).abs() < 1e-12)?
+        assert_eq(factors.copy_storage()[3], 97.0 as f64)?
+    }
+    let empty = Matrix.filled(Layout.compact(0, 0)?, 0.0)?
+    let empty_lu = blas.getrf(empty)?
+    let mut empty_rhs = Matrix.filled(Layout.compact(0, 1)?, 0.0)?
+    blas.getrs(&empty_lu, Transpose.No, &mut empty_rhs)?
+}
+
+#[
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
+    pass_env("CARROT_TEST_BLAS_CBLAS"),
+    pass_env("CARROT_TEST_BLAS_LAPACKE"),
+]
+test "native LAPACK f32 LU with column padding and Cholesky reuse" {
+    let blas =
+        open_shared_lapack("LAPACKE_sgetrs", "sgetrs$NEWLAPACK")
+        orelse return skip("required LP64 LAPACK routines unavailable")
+    let shape = Layout.new(2, 2, 3, Order.ColumnMajor)?
+    let packed = Matrix<f32>.from_list(shape, List.from([0.0, 1.0, 77.0, 2.0, 3.0]))?
+    let lu = blas.getrf_f32(packed)?
+    let rhs = Layout.compact(2, 1, Order.ColumnMajor)?
+    let mut b = Matrix<f32>.from_list(rhs, List.from([4.0, 7.0]))?
+    blas.getrs_f32(&lu, Transpose.No, &mut b)?
+    assert_eq(b.storage().to_list(), List.from([1.0 as f32, 2.0 as f32]))?
+    let mut positive = Matrix<f32>.from_list(shape, List.from([4.0, 2.0, 88.0, 2.0, 3.0]))?
+    blas.potrf_f32(Triangle.Lower, &mut positive)?
+    let mut c = Matrix<f32>.from_list(rhs, List.from([8.0, 8.0]))?
+    blas.potrs_f32(Triangle.Lower, &positive, &mut c)?
+    assert((c.storage()[0] - 1.0).abs() < 0.00001)?
+    assert((c.storage()[1] - 2.0).abs() < 0.00001)?
+    assert_eq(positive.storage()[2], 88.0 as f32)?
+    let mut positive64 = Matrix.from_list(shape, List.from([4.0, 2.0, 89.0, 2.0, 3.0]))?
+    blas.potrf(Triangle.Upper, &mut positive64)?
+    let mut d = Matrix.from_list(rhs, List.from([8.0, 8.0]))?
+    blas.potrs(Triangle.Upper, &positive64, &mut d)?
+    assert((d.storage()[0] - 1.0).abs() < 0.0000000001)?
+    assert((d.storage()[1] - 2.0).abs() < 0.0000000001)?
+}
+
+#[
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
+    pass_env("CARROT_TEST_BLAS_CBLAS"),
+    pass_env("CARROT_TEST_BLAS_LAPACKE"),
+]
+test "native LAPACK QR returns checked Householder storage" {
+    let blas =
+        open_shared_lapack("LAPACKE_dgeqrf", "dgeqrf$NEWLAPACK")
+        orelse return skip("required LP64 LAPACK routines unavailable")
+    let row = Layout.new(3, 2, 3, Order.RowMajor)?
+    let mut a = Matrix.from_list(row, List.from([3.0, 0.0, 95.0, 4.0, 2.0, 96.0, 0.0, 0.0]))?
+    let tau = blas.geqrf(&mut a)?
+    assert_eq(tau.len(), 2)?
+    assert((a.get(0, 0).unwrap().abs() - 5.0).abs() < 0.0000000001)?
+    assert((a.get(1, 1).unwrap().abs() - 1.2).abs() < 0.0000000001)?
+    assert_eq(a.storage()[2], 95.0)?
+    assert_eq(a.storage()[5], 96.0)?
+    let col = Layout.compact(3, 2, Order.ColumnMajor)?
+    let mut b = Matrix<f32>.from_list(col, List.from([3.0, 4.0, 0.0, 0.0, 2.0, 0.0]))?
+    assert_eq(blas.geqrf_f32(&mut b)?.len(), 2)?
+    assert((b.get(1, 1).unwrap().abs() - 1.2).abs() < 0.00001)?
+}
+
+#[
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
+    pass_env("CARROT_TEST_BLAS_CBLAS"),
+    pass_env("CARROT_TEST_BLAS_LAPACKE"),
+]
+test "native LAPACK inverse and determinant handle pivots and singular inputs" {
+    let blas =
+        open_shared_lapack("LAPACKE_dgetri", "dgetri$NEWLAPACK")
+        orelse return skip("required LP64 LAPACK routines unavailable")
+    let shape = Layout.new(2, 2, 3, Order.RowMajor)?
+    let a = Matrix.from_list(shape, List.from([0.0, 2.0, 99.0, 1.0, 3.0]))?
+    assert_eq(blas.determinant(a.clone())?, -2.0)?
+    let inv = blas.getri(blas.getrf(a)?)?
+    assert_eq(inv.storage().to_list(), List.from([-1.5, 1.0, 99.0, 0.5, 0.0]))?
+    let singular = Matrix.from_list(shape, List.from([1.0, 2.0, 99.0, 2.0, 4.0]))?
+    assert_eq(blas.determinant(singular)?, 0.0)?
+    assert_eq(blas.determinant(Matrix.filled(Layout.compact(0, 0)?, 0.0)?)?, 1.0)?
+    let a32 = Matrix<f32>.from_list(shape, List.from([0.0, 2.0, 88.0, 1.0, 3.0]))?
+    assert_eq(blas.determinant_f32(a32.clone())?, -2.0 as f32)?
+    assert_eq(blas.getri_f32(blas.getrf_f32(a32)?)?.get(0, 0), Option.Some(-1.5 as f32))?
+}
+
+#[
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
+    pass_env("CARROT_TEST_BLAS_CBLAS"),
+    pass_env("CARROT_TEST_BLAS_LAPACKE"),
+]
+test "native LAPACK least squares and transposed minimum norm have known solutions" {
+    let blas =
+        open_shared_lapack("LAPACKE_dgels", "dgels$NEWLAPACK")
+        orelse return skip("required LP64 LAPACK routines unavailable")
+    let row = Layout.new(3, 2, 3, Order.RowMajor)?
+    let mut a = Matrix.from_list(row, List.from([1.0, 0.0, 77.0, 1.0, 1.0, 78.0, 1.0, 2.0]))?
+    let mut wrong = Matrix.filled(Layout.compact(2, 1)?, 4.0)?
+    assert(blas.gels(Transpose.No, &mut a, &mut wrong).is_err())?
+    assert_eq(wrong.storage().to_list(), List.from([4.0, 4.0]))?
+    let mut rhs = Matrix.from_list(Layout.compact(3, 1)?, List.from([1.0, 3.0, 5.0]))?
+    blas.gels(Transpose.No, &mut a, &mut rhs)?
+    assert((rhs.storage()[0] - 1.0).abs() < 0.0000000001)?
+    assert((rhs.storage()[1] - 2.0).abs() < 0.0000000001)?
+    assert_eq(a.storage()[2], 77.0)?
+    let col = Layout.compact(3, 2, Order.ColumnMajor)?
+    let mut a32 = Matrix<f32>.from_list(col, List.from([1.0, 1.0, 1.0, 0.0, 1.0, 2.0]))?
+    let mut b32 = Matrix<f32>.from_list(Layout.compact(3, 1, Order.ColumnMajor)?, List.from([3.0, 5.0, 0.0]))?
+    blas.gels_f32(Transpose.Yes, &mut a32, &mut b32)?
+    for i in 0..(3 as usize) {
+        assert((b32.storage()[i] - i as f32).abs() < 0.00001)?
+    }
+    let mut dependent = Matrix.from_list(row, List.from([1.0, 0.0, 97.0, 0.0, 0.0, 98.0, 0.0, 0.0]))?
+    let mut input = Matrix.filled(Layout.compact(3, 1)?, 2.0)?
+    assert(
+        match blas.gels(Transpose.No, &mut dependent, &mut input) {
+            Result.Err(BlasError.Singular(2)) => true,
+            _ => false,
+        },
+    )?
+    assert_eq(dependent.storage()[2], 97.0 as f64)?
+    assert_eq(dependent.storage()[5], 98.0 as f64)?
+    let mut empty = Matrix.filled(Layout.compact(2, 0)?, 0.0)?
+    let mut padded = Matrix.from_list(Layout.new(2, 1, 2, Order.RowMajor)?, List.from([4.0, 81.0, 5.0]))?
+    blas.gels(Transpose.No, &mut empty, &mut padded)?
+    assert_eq(padded.storage().to_list(), List.from([0.0, 81.0, 0.0]))?
+}
+
+#[
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
+    pass_env("CARROT_TEST_BLAS_CBLAS"),
+    pass_env("CARROT_TEST_BLAS_LAPACKE"),
+]
+test "native LAPACK eigenvalue routines cover symmetric and conjugate pairs" {
+    let blas =
+        open_shared_lapack("LAPACKE_dgeev", "dgeev$NEWLAPACK")
+        orelse return skip("required LP64 LAPACK routines unavailable")
+    let row = Layout.new(2, 2, 3, Order.RowMajor)?
+    let mut a = Matrix.from_list(row, List.from([2.0, 1.0, 94.0, 1.0, 2.0]))?
+    let values = blas.syev(Triangle.Upper, &mut a, true)?
+    assert((values[0] - 1.0).abs() < 0.0000000001)?
+    assert((values[1] - 3.0).abs() < 0.0000000001)?
+    for j in 0..(2 as usize) {
+        let x = a.get(0, j).unwrap()
+        let y = a.get(1, j).unwrap()
+        assert((2.0 * x + y - values[j] * x).abs() < 0.0000000001)?
+        assert((x + 2.0 * y - values[j] * y).abs() < 0.0000000001)?
+        assert((x * x + y * y - 1.0).abs() < 0.0000000001)?
+    }
+    assert_eq(a.storage()[2], 94.0)?
+    let mut rotation = Matrix.from_list(row, List.from([0.0, -1.0, 95.0, 1.0, 0.0]))?
+    let spectrum = blas.geev(&mut rotation)?
+    assert(spectrum.real[0].abs() < 0.0000000001)?
+    assert(spectrum.real[1].abs() < 0.0000000001)?
+    assert((spectrum.imag[0].abs() - 1.0).abs() < 0.0000000001)?
+    assert((spectrum.imag[0] + spectrum.imag[1]).abs() < 0.0000000001)?
+    let col = Layout.compact(2, 2, Order.ColumnMajor)?
+    let mut a32 = Matrix<f32>.from_list(col, List.from([2.0, 1.0, 1.0, 2.0]))?
+    assert((blas.syev_f32(Triangle.Lower, &mut a32)?[1] - 3.0).abs() < 0.00001)?
+    let mut rotation32 = Matrix<f32>.from_list(col, List.from([0.0, 1.0, -1.0, 0.0]))?
+    let spectrum32 = blas.geev_f32(&mut rotation32)?
+    assert((spectrum32.imag[0].abs() - 1.0).abs() < 0.00001)?
+    assert((spectrum32.imag[0] + spectrum32.imag[1]).abs() < 0.00001)?
+    let symmetric: [f64; 9] = [4.0, 1.0, 2.0, 1.0, 3.0, 0.0, 2.0, 0.0, 2.0]
+    for order in [Order.RowMajor, Order.ColumnMajor] {
+        let padded = Layout.new(3, 3, 4, order)?
+        for triangle in [Triangle.Lower, Triangle.Upper] {
+            // Poison the unselected triangle with valid but wrong data. A
+            // layout/triangle bug must change the computed eigenpairs.
+            let mut wide = Matrix<f64>.filled(padded, 99.0)?
+            let mut narrow = Matrix<f32>.filled(padded, 99.0)?
+            for r in 0 as usize..3 {
+                for c in 0 as usize..3 {
+                    if (triangle == Triangle.Upper && c >= r) || (triangle == Triangle.Lower && r >= c) {
+                        let value = symmetric[3 * r + c]
+                        assert(wide.set(r, c, value))?
+                        assert(narrow.set(r, c, value as f32))?
+                    }
+                }
+            }
+            let values = blas.syev(triangle, &mut wide, true)?
+            let values32 = blas.syev_f32(triangle, &mut narrow, true)?
+            assert(values[0] < values[1] && values[1] < values[2])?
+            assert((values[0] + values[1] + values[2] - 9.0).abs() < 1e-12)?
+            assert((values[0] * values[1] * values[2] - 10.0).abs() < 1e-11)?
+            // Residuals on a 3x3 with a non-symmetric eigenvector basis catch
+            // a column/row switch that the 2x2 signs alone cannot guarantee.
+            for c in 0 as usize..3 {
+                assert((values[c] - values32[c] as f64).abs() < 2e-5)?
+                let mut norm: f64 = 0.0
+                for r in 0 as usize..3 {
+                    let v = wide.get(r, c).unwrap()
+                    let v32 = narrow.get(r, c).unwrap() as f64
+                    norm = norm + v * v
+                    let mut product: f64 = 0.0
+                    let mut product32: f64 = 0.0
+                    for j in 0 as usize..3 {
+                        product = product + symmetric[3 * r + j] * wide.get(j, c).unwrap()
+                        product32 = product32 + symmetric[3 * r + j] * narrow.get(j, c).unwrap() as f64
+                    }
+                    assert((product - values[c] * v).abs() < 1e-12)?
+                    assert((product32 - values32[c] as f64 * v32).abs() < 2e-5)?
+                }
+                assert((norm - 1.0).abs() < 1e-12)?
+            }
+            assert_eq(wide.storage()[3], 99.0)?
+            assert_eq(wide.storage()[7], 99.0)?
+            assert_eq(narrow.storage()[3], 99.0 as f32)?
+            assert_eq(narrow.storage()[7], 99.0 as f32)?
+        }
+    }
+}
+
+#[
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
+    pass_env("CARROT_TEST_BLAS_CBLAS"),
+    pass_env("CARROT_TEST_BLAS_LAPACKE"),
+]
+test "native LAPACK thin SVD reconstructs tall and wide matrices" {
+    let blas =
+        open_shared_lapack("LAPACKE_dgesdd", "dgesdd$NEWLAPACK")
+        orelse return skip("required LP64 LAPACK routines unavailable")
+    let row = Layout.new(3, 2, 3, Order.RowMajor)?
+    let original = Matrix.from_list(row, List.from([3.0, 0.0, 70.0, 0.0, 2.0, 71.0, 0.0, 0.0]))?
+    let mut a = original.clone()
+    let svd = blas.gesdd(&mut a)?
+    assert_eq(svd.left.layout().rows(), 3)?
+    assert_eq(svd.left.layout().cols(), 2)?
+    assert_eq(svd.right_transpose.layout().rows(), 2)?
+    assert_eq(svd.right_transpose.layout().cols(), 2)?
+    assert_eq(svd.singular_values, List.from([3.0, 2.0]))?
+    assert_eq(a.storage()[2], 70.0)?
+    assert_eq(a.storage()[5], 71.0)?
+    for i in 0..(3 as usize) {
+        for j in 0..(2 as usize) {
+            let mut actual = 0.0
+            for k in 0..(2 as usize) {
+                actual += svd.left.get(i, k).unwrap() * svd.singular_values[k] * svd.right_transpose.get(k, j).unwrap()
+            }
+            assert((actual - original.get(i, j).unwrap()).abs() < 0.0000000001)?
+        }
+    }
+    let col = Layout.compact(2, 3, Order.ColumnMajor)?
+    let source = Matrix<f32>.from_list(col, List.from([3.0, 0.0, 0.0, 2.0, 0.0, 0.0]))?
+    let mut b = source.clone()
+    let wide = blas.gesdd_f32(&mut b)?
+    assert_eq(wide.left.layout().rows(), 2)?
+    assert_eq(wide.right_transpose.layout().cols(), 3)?
+    assert((wide.singular_values[0] - 3.0).abs() < 0.00001)?
+    for i in 0..(2 as usize) {
+        for j in 0..(3 as usize) {
+            let mut actual: f32 = 0.0
+            for k in 0..(2 as usize) {
+                actual +=
+                    wide.left.get(i, k).unwrap() * wide.singular_values[k] * wide.right_transpose.get(k, j).unwrap()
+            }
+            assert((actual - source.get(i, j).unwrap()).abs() < 0.00001)?
+        }
+    }
+    let input: [f64; 6] = [1.0, 4.0, 0.0, 2.0, 1.0, 3.0]
+    for order in [Order.RowMajor, Order.ColumnMajor] {
+        for (m, n) in [(2 as usize, 3 as usize), (3 as usize, 2 as usize)] {
+            let minor = if order == Order.RowMajor { n } else { m }
+            let padded = Layout.new(m, n, minor + 2, order)?
+            let mut a64 = Matrix<f64>.filled(padded, 96.0)?
+            let mut a32 = Matrix<f32>.filled(padded, 95.0)?
+            for r in 0..m {
+                for c in 0..n {
+                    assert(a64.set(r, c, input[r * n + c]))?
+                    assert(a32.set(r, c, input[r * n + c] as f32))?
+                }
+            }
+            let factors = blas.gesdd(&mut a64)?
+            let narrow = blas.gesdd_f32(&mut a32)?
+            assert_eq(factors.left.layout(), Layout.compact(m, 2, order)?)?
+            assert_eq(factors.right_transpose.layout(), Layout.compact(2, n, order)?)?
+            assert_eq(narrow.left.layout(), Layout.compact(m, 2, order)?)?
+            assert_eq(narrow.right_transpose.layout(), Layout.compact(2, n, order)?)?
+            assert(factors.singular_values[0] > factors.singular_values[1] && factors.singular_values[1] > 0.0)?
+            for i in 0 as usize..2 {
+                assert((factors.singular_values[i] - narrow.singular_values[i] as f64).abs() < 2e-5)?
+            }
+            for r in 0..m {
+                for c in 0..n {
+                    let mut actual: f64 = 0.0
+                    let mut actual32: f32 = 0.0
+                    for i in 0 as usize..2 {
+                        let sv64 = factors.left.get(r, i).unwrap() * factors.singular_values[i]
+                        let sv32 = narrow.left.get(r, i).unwrap() * narrow.singular_values[i]
+                        actual += sv64 * factors.right_transpose.get(i, c).unwrap()
+                        actual32 += sv32 * narrow.right_transpose.get(i, c).unwrap()
+                    }
+                    assert((actual - input[r * n + c]).abs() < 1e-12)?
+                    assert((actual32 as f64 - input[r * n + c]).abs() < 2e-5)?
+                }
+            }
+            assert_eq(a64.storage()[minor], 96.0)?
+            assert_eq(a64.storage()[minor + 1], 96.0)?
+            assert_eq(a32.storage()[minor], 95.0 as f32)?
+            assert_eq(a32.storage()[minor + 1], 95.0 as f32)?
+        }
+    }
+    let mut empty = Matrix.filled(Layout.compact(3, 0)?, 0.0)?
+    let empty_svd = blas.gesdd(&mut empty)?
+    assert(empty_svd.singular_values.is_empty())?
+    assert_eq(empty_svd.left.layout().rows(), 3)?
+    assert_eq(empty_svd.left.layout().cols(), 0)?
+}

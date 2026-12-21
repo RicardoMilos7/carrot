@@ -1,0 +1,51 @@
+use std.env
+
+use lua.{LuaError, State, Value}
+
+fn main(): Result<()> {
+    let argv = env.args()
+    let mut vm = if argv.len() > 1 { unsafe { State.open_path(argv[1].as_str())? } } else { State.open()? }
+    let before = vm.evaluate("return debug, pcall")?
+    assert(if let Value.Nil = before[0] { true } else { false })
+    assert(if let Value.Nil = before[1] { true } else { false })
+    vm.enable_base_library()?
+    let caught = vm.evaluate("return pcall(function() error('sentinel') end), debug")?
+    assert(if let Value.Boolean(value) = caught[0] { !value } else { false })
+    assert(if let Value.Nil = caught[1] { true } else { false })
+    match vm.evaluate("local function inner() error('native trace') end; inner()") {
+        Result.Err(LuaError.Script(_, message)) => {
+            assert(message.contains("native trace"))
+            assert(message.contains("stack traceback:"))
+        }
+        _ => assert(false),
+    }
+    // Both syntax errors and tracebacks identify the in-memory script.
+    match vm.evaluate_named("catalog-é.lua", "\nlocal function inner()\n error('missing SKU')\nend\ninner()") {
+        Result.Err(LuaError.Script(_, message)) => {
+            assert(message.contains("catalog-é.lua:3:"))
+            assert(message.contains("missing SKU"))
+            assert(message.contains("stack traceback:"))
+        }
+        _ => assert(false),
+    }
+    match vm.evaluate_named("syntax.lua", "\nreturn )") {
+        Result.Err(LuaError.Script(_, message)) => assert(message.contains("syntax.lua:2:")),
+        _ => assert(false),
+    }
+    for label in ["", "bare\nline", "nul\0label", "1234567890123456789012345678901234567890123456789"] {
+        match vm.evaluate_named(label, "should_not_run = 1") {
+            Result.Err(LuaError.Argument) => {}
+            _ => assert(false),
+        }
+    }
+    let unchanged = vm.evaluate("return should_not_run")?
+    assert(if let Value.Nil = unchanged[0] { true } else { false })
+    let values = vm.evaluate("local x = 20; local function add(y) return x + y end; return add(22)")?
+    if let Value.Integer(value) = values[0] {
+        assert_eq(value, 42)
+        println(value.to_string())
+    } else {
+        assert(false)
+    }
+    Result.Ok(())
+}

@@ -1,0 +1,7 @@
+use std.testing.{Arbitrary, Gen}
+
+#[property(cases: 1)]
+test "seed wraps and replays" (n: u64) {
+    let mut wrapped = Gen.from_seed(0)
+    assert(n != u64.arbitrary(&mut wrapped))?
+}

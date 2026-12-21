@@ -1,0 +1,26 @@
+use std.target.triple
+
+use cpu
+
+fn main() {
+    let report = cpu.info()
+    println("target={triple}")
+    println("logical={report.logical_cores}")
+    println("online={}", report.topology.online_logical_cores.unwrap_or(0))
+    println("physical={}", report.topology.physical_cores.unwrap_or(0))
+    println("vendor={}", report.vendor.unwrap_or("".to_string()))
+    println("brand={}", report.brand.unwrap_or("".to_string()))
+    println("family={}", report.family.unwrap_or(0))
+    println("model={}", report.model.unwrap_or(0))
+    println("stepping={}", report.stepping.unwrap_or(0))
+    println("arm_implementer={}", report.arm_implementer.unwrap_or(0))
+    println("arm_part={}", report.arm_part.unwrap_or(0))
+    for core in report.arm_cores {
+        let implementer = core.implementer.map(|value| value as i64).unwrap_or(-1)
+        let part = core.part.map(|value| value as i64).unwrap_or(-1)
+        println("arm_core={},{implementer},{part}", core.logical_cpu)
+    }
+    for feature in report.features {
+        println("feature={feature:?}")
+    }
+}

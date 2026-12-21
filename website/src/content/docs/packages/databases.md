@@ -83,6 +83,32 @@ fn main(): Result<()> {
 }
 ```
 
+### Join with more than a column equality
+
+Use `join_on` for several matching conditions or a bound filter. Put the filter in
+`ON` rather than `WHERE` when a left join should keep unmatched rows. Use
+`alias` on the base table and `alias:` on the join to refer to the same table twice.
+
+```carrot
+use db.{Dialect, Expr, JoinKind, Value, select}
+
+fn main(): Result<()> {
+    let on = Expr.and(
+        Expr.eq_col("e.manager_id", "m.id"),
+        Expr.eq("m.active", Value.Bool(true)),
+    )
+    let query = select("employees")
+        .alias("e")
+        .column("e.id")
+        .column_as("m.name", "manager")
+        .join_on(JoinKind.Left, "employees", on, alias: "m")
+        .where_gt("e.id", Value.Int(100))
+        .build(Dialect.Postgres)?
+    assert_eq(query.params, [Value.Bool(true), Value.Int(100)].to_list())
+    Result.Ok(())
+}
+```
+
 ## Schema migrations
 
 Use `load_migrations`, `Migrator`, and `run_migrate_cli` in `db` to manage versioned `<version>_<name>.up.sql` and
@@ -106,6 +132,39 @@ fn main(): Result<()> {
 }
 ```
 
-`run_migrate_cli` supports `up`, `down`, `reset`, `status`, `verify`, `new`, and `help` against any `db.Connection`.
+`run_migrate_cli` supports `up`, `down`, `reset`, `status`, `verify`, `new`, `schema`, and `help` against any `db.Connection`.
+The `schema` command and `db.capture_schema` capture a stable list of the current schema's table and column names
+without copying row data. Refresh and commit the snapshot after migrations that change names.
 See the [database examples](/examples/databases/) for joins, `RETURNING`, PostgreSQL/MySQL dialect output, and the
-migration CLI runner. Compile-time checking of raw SQL against a schema snapshot is planned as a later step.
+migration CLI runner.
+
+### Check raw SQL during compilation
+
+After running migrations on a development or CI database, save `migrate schema` output into your project.
+For the repository's example CLI, use `carrot run examples/db-migrate -- sqlite schema > schema.snapshot`
+with `CARROT_DATABASE_URL` set to the database path. Use `embed("schema.snapshot")` for the first constant below; this example inlines a small snapshot so it also
+runs on its own. A renamed or removed column now causes a compiler error at the query definition. Checked filters can use
+`[NOT] BETWEEN`, `[NOT] IN`, and `[NOT] LIKE`; their referenced names must
+also be present in the snapshot.
+
+```carrot
+use db.{Dialect, Value, check_sql}
+use sqlite
+
+const SCHEMA: str = "carrot-schema-v1\tsqlite\nnotes\tbody\nnotes\tid\n"
+const NOTE: str = check_sql(SCHEMA, "SELECT body FROM notes WHERE id = ?", Dialect.Sqlite)
+
+fn main(): Result<()> {
+    let mut conn = sqlite.open(":memory:")?
+    conn.batch("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")?
+    let _ = conn.execute("INSERT INTO notes (id, body) VALUES (?, ?)", [Value.Int(1), Value.from("Harvest")][0..2])?
+    let row = conn.query_one(NOTE, [Value.Int(1)][0..1])?
+    assert_eq(row.text(0)?.as_str(), "Harvest")
+    Result.Ok(())
+}
+```
+
+The check covers table and column names in a bounded SELECT/INSERT/UPDATE/DELETE subset for SQLite, PostgreSQL,
+and MySQL. Unquoted PostgreSQL names fold to lowercase; otherwise use the exact catalog names. For unsupported
+syntax, use the normal driver with bound parameters and database-side tests. The snapshot does not contain types
+or permissions and does not replace preparing statements on the actual database.

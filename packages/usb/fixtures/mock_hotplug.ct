@@ -1,0 +1,87 @@
+//! Exercises native callbacks, backpressure, terminal errors and shutdown.
+use std.dylib.Library
+
+use usb.{Context, HotplugEvent, HotplugOptions, UsbError}
+
+fn main() {
+    task.set_workers(1)
+    let args = env.args()
+    let path = args[1].as_str()
+    let library = Library.open(path).unwrap()
+    let reset = unsafe { library.symbol("mock_hotplug_reset").unwrap() as c fn(i32) }
+    let closed = unsafe { library.symbol("mock_hotplug_closed").unwrap() as c fn(): i32 }
+    let entered = unsafe { library.symbol("mock_hotplug_entered").unwrap() as c fn(): i32 }
+    let mut options = HotplugOptions.new()
+    options.vendor_id = Option.Some(0xcafe)
+    options.product_id = Option.Some(0xf00d)
+    options.include_existing = true
+
+    unsafe { reset(1) }
+    let absent = unsafe { Context.open_library(path) }.unwrap().watch_hotplug(options)
+    assert(absent.err().unwrap() == UsbError.Unsupported)
+    assert_eq(unsafe { closed() }, 1)
+
+    unsafe { reset(2) }
+    let rejected = unsafe { Context.open_library(path) }.unwrap().watch_hotplug(options)
+    assert(rejected.err().unwrap() == UsbError.AccessDenied)
+    assert_eq(unsafe { closed() }, 1)
+
+    unsafe { reset(0) }
+    let stream = unsafe { Context.open_library(path) }.unwrap().watch_hotplug(options).unwrap()
+    let consuming = task.spawn(|| {
+        match stream.next().unwrap().unwrap() {
+            HotplugEvent.Arrived(desc) => assert_eq(desc.vendor_id, 0xcafe),
+            _ => panic("expected mock attach"),
+        }
+        match stream.next().unwrap().unwrap() {
+            HotplugEvent.Removed(desc) => assert_eq(desc.product_id, 0xf00d),
+            _ => panic("expected mock detach"),
+        }
+        stream.close()
+    })
+    let gate_path = path.to_string()
+    let opening = task.spawn(|| {
+        time.sleep(time.Duration.from_millis(10))
+        let pinned = Library.open(gate_path.as_str()).unwrap()
+        let permit = unsafe { pinned.symbol("mock_hotplug_release").unwrap() as c fn() }
+        unsafe { permit() }
+    })
+    opening.join()
+    consuming.join()
+    assert(unsafe { entered() } > 0)
+    assert_eq(unsafe { closed() }, 1)
+
+    unsafe { reset(3) }
+    let stream = unsafe { Context.open_library(path) }.unwrap().watch_hotplug(options).unwrap()
+    let mut seen: usize = 0
+    loop {
+        match stream.next().unwrap().unwrap() {
+            HotplugEvent.Arrived(_) => { seen += 1 }
+            HotplugEvent.RescanRequired => { break }
+            _ => panic("unexpected event during overflow"),
+        }
+    }
+    assert_eq(seen, 64)
+    stream.close()
+    assert_eq(unsafe { closed() }, 1)
+
+    unsafe { reset(4) }
+    let stream = unsafe { Context.open_library(path) }.unwrap().watch_hotplug(options).unwrap()
+    assert(stream.next().unwrap().is_some())
+    assert(stream.next().err().unwrap() == UsbError.Disconnected)
+    assert(stream.next().unwrap().is_none())
+    stream.close()
+    assert_eq(unsafe { closed() }, 1)
+
+    unsafe { reset(0) }
+    let dropped = unsafe { Context.open_library(path) }.unwrap().watch_hotplug(options).unwrap()
+    drop(dropped)
+    for _ in 0..250 {
+        if unsafe { closed() } > 0 {
+            break
+        }
+        time.sleep(time.Duration.from_millis(1))
+    }
+    assert_eq(unsafe { closed() }, 1)
+    println("mock USB hotplug capability, callback, overflow, terminal and shutdown cases passed")
+}

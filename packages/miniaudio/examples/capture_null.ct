@@ -1,0 +1,47 @@
+use std.env.args
+use std.time
+
+use miniaudio.{Audio, Backend}
+
+fn main(): Result<()> {
+    let argv = args()
+    assert_eq(argv.len(), 2)
+    let audio = unsafe { Audio.open_path(argv[1].as_str())? }
+    assert(audio.capture(48000, 2, 0, Backend.Null).is_err())
+    assert(audio.capture(48000, 2, usize.MAX, Backend.Null).is_err())
+    assert(audio.capture(48000, 0, 31, Backend.Null).is_err())
+    let mut capture = audio.capture(48000, 2, 31, Backend.Null)?
+    drop(audio)
+    let mut output = List<f32>.new()
+    assert_eq(capture.read_into(&mut output)?, 0)
+    output.resize(1, 0.0)
+    assert(capture.read_into(&mut output).is_err())
+    output.resize(128, 99.0)
+    output[0] = 99.0
+    let mut frames: usize = 0
+    for _ in 0..100 {
+        frames = capture.read_into(&mut output)?
+        if frames > 0 {
+            break
+        }
+        time.sleep(Duration.from_millis(5))
+    }
+    assert(frames > 0 && frames <= 31)
+    for i in 0..frames * 2 {
+        assert_eq(output[i], 0.0 as f32)
+    }
+    for i in frames * 2..output.len() {
+        assert_eq(output[i], 99.0 as f32)
+    }
+    assert(capture.dropped_frames() > 0)
+    let again = capture.read(4)?
+    assert_eq(again.rate(), 48000)
+    assert_eq(again.channels(), 2)
+    assert(again.frames() <= 4)
+    for sample in again.samples() {
+        assert_eq(sample, 0.0 as f32)
+    }
+    drop(capture)
+    println("miniaudio null capture: bounded stereo frames, overflow, and teardown")
+    Result.Ok(())
+}

@@ -80,6 +80,8 @@ tests/
   s3_math/             stage 3: the `math` package (spec/math.md): `compile_shape` (E0003 for mismatched matrix
                        shapes); its end-to-end and panic cases are `test` items in `packages/math/src/math.ct`, and its
                        about 2,400 known-answer cases are in `tests/math/` and run by `carrot_test_driver check_math`
+  s3_dataframe/        stage 3: typed nullable tables (spec/dataframe.md); `wrong_key` rejects a scalar type mismatch
+  s3_iouring/          stage 3: ring payload ownership (spec/iouring.md); borrowed and already-moved buffers are rejected
   s3_compress/         stage 3: the `compress` package (spec/compress.md): `streams` (vectors from the reference
                        encoders, every encoder and streaming writer, the checksums' published answers, and damage)
                        and `decode_only` (E0002 for an encoder a decode-only format does not have); its fixtures are in
@@ -103,6 +105,7 @@ tests/
                        (logins with known password hashes, the extended protocol and its statement cache, result sets,
                        and errors); needs the SQLite library (`libsqlite3-dev`); the live tests against real servers
                        are `tests/db_live/` and run by `carrot_test_driver check_databases`
+                       `bad_snapshot_sql` rejects a raw query naming a column outside its migrated schema (E0222).
   target_typing/       target-typed initializers `.name`, `.name(args)`, and `.{ ... }`, whose type is the expected type
                        of their position (spec/target-typing.md): run and compile-fail programs
   edition2027/         edition 2027's reference parameters (spec/reference-parameters.md, BP1-BP14): `x: T` owns, `&T` and
@@ -513,6 +516,8 @@ unassigned, stale, or owned by a milestone that has shipped.
 | E0314 | A native C ABI declaration, call, or library linkage on WebAssembly (WA6) |
 | E0315 | An OS file, environment, console input or synchronous sleep operation on browser WebAssembly (WB6) |
 | E0316 | A foreign registry dependency cannot be prepared or used on this target (FD1–FD6) |
+| E0317 | `__cpuid` or `__xgetbv` remains in code after folding target guards on a non-x86-64 architecture (CPU1) |
+| E0318 | `std.realtime.project_pcm` or `route_pcm` does not receive a literal, bounded PCM frame projection (#1298) |
 
 Target-typed initializers (`spec/target-typing.md`, TT12) add no code: their errors are E0001, E0002, and E0003, which
 are registered above.

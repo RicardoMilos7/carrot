@@ -1,8 +1,9 @@
 // Offline and real-time-safe polyphonic mixer with independent SFX and music buses.
 
+use realtime.RtBuffer
+
 use convert.remix_channels
 use errors.AudioError
-use realtime.RtBuffer
 use resample.{ResampleQuality, resample}
 use types.{AudioBuffer, AudioMetadata, AudioSpec}
 

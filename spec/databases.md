@@ -244,7 +244,7 @@ routing keys by hash slot across a cluster are later steps (issue #556).
   code and `codeName: errmsg`.
 - **MG9.** `Config` is a `Connector`; a `Client` is a `Session` whose `reset` has nothing to undo.
 
-## Query builder, reflection decoding, and migrations (QB1-QB4)
+## Query builder, reflection decoding, and migrations (QB1-QB6)
 
 Stage 3, issue #603. Lives inside the existing `db` package (`use db`), layered directly on top of `db.Connection`.
 
@@ -254,9 +254,11 @@ Stage 3, issue #603. Lives inside the existing `db` package (`use db`), layered 
   only; MySQL returns `DbError.Unsupported`), conflict-ignore syntax (`INSERT OR IGNORE`, `INSERT IGNORE`,
   `ON CONFLICT DO NOTHING`), offset-without-limit rendering, and migrations-table DDL. `Select`, `Insert`, `Update`,
   and `Delete` compile to a `BuiltQuery { sql, params }` using bound parameters exclusively: values are never spliced
-  into SQL text. `Expr` builds composable `WHERE`/`HAVING` predicates (`Eq`, `Ne`, `Lt`, `Le`, `Gt`, `Ge`, `Like`,
+  into SQL text. `Expr` builds composable `JOIN ... ON`/`WHERE`/`HAVING` predicates (`Eq`, `Ne`, `Lt`, `Le`, `Gt`, `Ge`, `Like`,
   `IsNull`, `IsNotNull`, `In`, `NotIn`, `Between`, `EqCol`, `And`, `Or`, `Not`); an empty `In` renders as `1 = 0` and
-  an empty `NotIn` as `1 = 1`.
+  an empty `NotIn` as `1 = 1`. `Select.alias` and `Select.join_on` can alias the base or joined
+  relation for self-joins. Aliases are single quoted identifiers, not qualified names; an empty alias
+  omits `AS`. `JOIN ... ON` predicates bind parameters in written join order before later clauses.
 - **QB2.** `FromValue` decodes a `Value` into `Value`, `bool`, `i8`/`i16`/`i32`/`i64`/`isize`,
   `u8`/`u16`/`u32`/`u64`/`usize`, `f32`/`f64`, `String`, `List<u8>`, and `Option<T>`, reporting `DbError.Type` on
   mismatch or integer overflow. `FromRow` is a derivable interface (`spec/reflection.md`) that decodes each struct field
@@ -275,8 +277,25 @@ Stage 3, issue #603. Lives inside the existing `db` package (`use db`), layered 
   reverting a migration without a `down` script is refused.
 - **QB4.** `parse_migrate_args`, `run_migrate_command`, and `run_migrate_cli` expose the migration CLI surface:
   `up [--dir <path>] [--to <version>] [--table <name>]`, `down [--dir <path>] [--steps <n>] [--to <ver>] [--table <name>]`,
-  `reset`, `status`, `verify`, `new <name> [--dir <path>]`, and `help`.
-- Compile-time checking of raw SQL against a schema snapshot is deferred to a later step.
+  `reset`, `status`, `verify`, `new <name> [--dir <path>]`, `schema`, and `help`.
+- **QB5.** `capture_schema` and the `schema` migration command read visible catalog names. SQLite uses `main`
+  and omits internal tables and hidden virtual-table columns; PostgreSQL uses `current_schema()`, and MySQL
+  uses `DATABASE()`. A versioned UTF-8 snapshot has a `carrot-schema-v1<TAB>dialect` header and one
+  `table<TAB>column` line per visible column, sorted by byte order and terminated by LF. The format has no
+  row contents, column types, defaults, or credentials. Empty names, ASCII control bytes in names, duplicate
+  pairs, and limits above 8,192 columns or 1 MiB are rejected.
+- **QB6.** `const QUERY: str = check_sql(snapshot, sql, dialect)` returns the statement byte for byte or emits
+  the compile-time panic diagnostic E0222 with a failing SQL byte position. `validate_sql` returns the equivalent
+  fallible result at runtime. Both use a local snapshot without querying a database or rewriting SQL. Identifiers
+  are resolved to visible snapshot tables, columns and explicit `AS` aliases; ambiguous unqualified columns and
+  references to later joins are rejected. Unquoted PostgreSQL names fold to lowercase; otherwise names are
+  matched exactly. The supported grammar is one `SELECT` from tables, including `INNER JOIN` or `LEFT JOIN`,
+  projections, arithmetic, comparisons, boolean expressions, `IS [NOT] NULL`, `[NOT] IN (...)`, `[NOT] LIKE`, `[NOT] BETWEEN`, grouping,
+  sorting and `LIMIT`; or `INSERT ... (columns) VALUES ...`, `UPDATE ... SET ...`, or `DELETE` with
+  dialect-appropriate `RETURNING`. SQL is limited to 16 KiB, 2,048 tokens, and 32 nested expression levels.
+  Comments, subqueries, CTEs, cross-schema names, window functions, non-listed functions and vendor-specific
+  syntax are refused; this is not a SQL engine, type checker, authorization layer, or statement preparation
+  replacement. Binding and executing still happen in the driver with the target database.
 
 ## Tests
 
@@ -286,7 +305,8 @@ Stage 3, issue #603. Lives inside the existing `db` package (`use db`), layered 
 - `tests/s3_db/drivers`: SQLite end to end through a pool, scripted PostgreSQL (cleartext and MD5, the extended
   protocol, the cache, an error) and MySQL (native password, a text result set, an OK, an error) servers, and the
   `querycase` end-to-end test covering the query builder, reflection decoding, dialects, fixture migrations in
-  `tests/s3_db/migrations`, and the migration CLI. The expected password hashes were computed independently with
+  `tests/s3_db/migrations`, and the migration CLI. `migrated.schema` is compared byte for byte after applying
+  those fixtures; `bad_snapshot_sql.ct` requires E0222 for a column absent from that snapshot. The expected password hashes were computed independently with
   Python's `hashlib`.
 - `tests/db_live/<name>`: each driver against a real server, compared with `tests/db_live/<name>.out`, when
   `CARROT_TEST_POSTGRES`, `CARROT_TEST_MYSQL`, `CARROT_TEST_MSSQL`, `CARROT_TEST_REDIS`, or `CARROT_TEST_MONGODB` is

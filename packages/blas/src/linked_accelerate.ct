@@ -1,0 +1,31 @@
+//! Separate Accelerate LP64 link boundary; never use the OpenBLAS index ABI.
+priv use std.target.{Os, os}
+
+priv const LINKED_ACCELERATE: bool = os == Os.MacOs && features.linked_accelerate
+
+c {
+    priv fn carrot_accelerate_bridge_abi(): u32
+    priv fn carrot_accelerate_bridge_symbol(name: CPtr<u8>, length: usize): CPtr<CVoid>
+}
+
+priv fn available(): bool {
+    LINKED_ACCELERATE
+}
+
+priv unsafe fn abi_matches(): bool {
+    if LINKED_ACCELERATE {
+        carrot_accelerate_bridge_abi() == 1
+    } else {
+        false
+    }
+}
+
+priv unsafe fn symbol(name: str): CPtr<CVoid> {
+    if LINKED_ACCELERATE {
+        let bytes = name.as_bytes()
+        if !bytes.is_empty() {
+            return carrot_accelerate_bridge_symbol((&bytes[0]) as CPtr<u8>, bytes.len())
+        }
+    }
+    CPtr.null()
+}

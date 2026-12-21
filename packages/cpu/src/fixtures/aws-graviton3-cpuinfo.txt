@@ -1,0 +1,9 @@
+# AWS EC2 c7g, public Linux /proc/cpuinfo capture; selected fields and flags.
+# Source: https://github.com/golang/go/issues/69124
+processor: 0
+Features: fp asimd aes pmull sha1 sha2 crc32 atomics fphp asimdhp sha3 asimddp sha512 sve
+CPU implementer: 0x41
+CPU architecture: 8
+CPU variant: 0x1
+CPU part: 0xd40
+CPU revision: 1

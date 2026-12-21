@@ -1,0 +1,433 @@
+//! POSIX-style cron expressions evaluated against an explicit time zone.
+
+priv use std.task.{JoinHandle, spawn}
+
+priv use datetime.{Date, TimeZone}
+
+/// Errors distinguish invalid fields from a valid schedule with no occurrence.
+///
+/// ```carrot
+/// use cron.{Cron, CronError}
+/// assert(Cron.parse("hourly").err() == Option.Some(CronError.Fields))
+/// ```
+error enum CronError : Clone, Eq, Debug {
+    Fields "expected five cron fields or six with seconds first",
+    Field(String) "invalid cron {0} field",
+    Range "start time or result count is outside the supported range",
+    NoOccurrence "no matching time in the ten-year search window",
+}
+
+priv const DAY: i64 = 86400
+priv const SEARCH_SECONDS: i64 = 3662 * DAY
+priv const MIN_TIME: i64 = -62135596800
+priv const MAX_TIME: i64 = 253402300799
+
+/// A parsed cron expression. Five-field expressions run at second zero.
+///
+/// ```carrot
+/// use cron.Cron
+/// assert(Cron.parse("0 9 * * MON").is_ok())
+/// ```
+struct Cron : Copy, Clone {
+    priv seconds: u64,
+    priv minutes: u64,
+    priv hours: u64,
+    priv days: u64,
+    priv months: u64,
+    priv weekdays: u64,
+    priv every_day: bool,
+    priv every_weekday: bool,
+}
+
+priv fn includes(bits: u64, value: u8): bool {
+    bits & ((1 as u64) << value as u64) != 0
+}
+
+priv fn ascii_space(b: u8): bool {
+    b == 32 || (b >= 9 && b <= 13)
+}
+
+priv fn fields(s: str): List<String> {
+    let b = s.as_bytes()
+    let mut result = List<String>.new()
+    let mut i: usize = 0
+    while i < b.len() {
+        while i < b.len() && ascii_space(b[i]) {
+            i += 1
+        }
+        let start = i
+        while i < b.len() && !ascii_space(b[i]) {
+            i += 1
+        }
+        if i > start {
+            result.push(s[start..i].to_string())
+        }
+    }
+    result
+}
+
+priv fn number(part: str, kind: str): Option<u8> {
+    if kind == "month" {
+        let names = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+        for i in 0..names.len() {
+            if part.eq_ignore_ascii_case(names[i]) {
+                return Option.Some((i + 1) as u8)
+            }
+        }
+    }
+    if kind == "weekday" {
+        let names = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"]
+        for i in 0..names.len() {
+            if part.eq_ignore_ascii_case(names[i]) {
+                return Option.Some(i as u8)
+            }
+        }
+    }
+    if part.is_empty() || !part.as_bytes().iter().all(|b| b >= 48 && b <= 57) {
+        return Option.None
+    }
+    u8.parse(part).ok()
+}
+
+priv fn parse_field(s: str, label: str, lo: u8, hi: u8): Result<u64, CronError> {
+    let mut bits: u64 = 0
+    for item in s.split(",") {
+        let mut step_parts = item.split("/")
+        let value = step_parts.next() orelse return Result.Err(CronError.Field(label.to_string()))
+        let step = if let Option.Some(n) = step_parts.next() {
+            number(n, "") orelse return Result.Err(CronError.Field(label.to_string()))
+        } else {
+            1
+        }
+        if step == 0 || step_parts.next().is_some() {
+            return Result.Err(CronError.Field(label.to_string()))
+        }
+        let (first, last) = if value == "*" {
+            (lo, hi)
+        } else {
+            let mut range = value.split("-")
+            let first_part = range.next() orelse return Result.Err(CronError.Field(label.to_string()))
+            let a = number(first_part, label) orelse return Result.Err(CronError.Field(label.to_string()))
+            let b = if let Option.Some(end) = range.next() {
+                number(end, label) orelse return Result.Err(CronError.Field(label.to_string()))
+            } else if item.contains("/") {
+                hi
+            } else {
+                a
+            }
+            if range.next().is_some() {
+                return Result.Err(CronError.Field(label.to_string()))
+            }
+            (a, b)
+        }
+        if first < lo || last > hi || first > last {
+            return Result.Err(CronError.Field(label.to_string()))
+        }
+        let mut n = first as u16
+        while n <= last as u16 {
+            let bit: u16 = if label == "weekday" && n == 7 { 0 } else { n }
+            bits |= (1 as u64) << bit as u64
+            n += step as u16
+        }
+    }
+    if bits == 0 {
+        return Result.Err(CronError.Field(label.to_string()))
+    }
+    Result.Ok(bits)
+}
+
+priv fn next_enabled(mask: u64, first: u8): Option<u8> {
+    let remaining = mask >> first as u64
+    if remaining == 0 {
+        return Option.None
+    }
+    Option.Some(first + remaining.trailing_zeros() as u8)
+}
+
+Cron {
+    /// Parse a five-field expression, or a six-field expression with seconds first.
+    ///
+    /// ```carrot
+    /// use cron.Cron
+    /// assert(Cron.parse("*/5 * * * *").is_ok())
+    /// assert(Cron.parse("*/0 * * * *").is_err())
+    /// ```
+    fn parse(expression: str): Result<Cron, CronError> {
+        if expression.len() > 1024 {
+            return Result.Err(CronError.Fields)
+        }
+        let parts = fields(expression)
+        if parts.len() != 5 && parts.len() != 6 {
+            return Result.Err(CronError.Fields)
+        }
+        let offset = parts.len() - 5
+        let dom = parts[offset + 2].as_str()
+        let dow = parts[offset + 4].as_str()
+        Result.Ok(Cron {
+            seconds: if offset == 0 { 1 } else { parse_field(parts[0].as_str(), "second", 0, 59)? },
+            minutes: parse_field(parts[offset].as_str(), "minute", 0, 59)?,
+            hours: parse_field(parts[offset + 1].as_str(), "hour", 0, 23)?,
+            days: parse_field(dom, "day of month", 1, 31)?,
+            months: parse_field(parts[offset + 3].as_str(), "month", 1, 12)?,
+            weekdays: parse_field(dow, "weekday", 0, 7)?,
+            every_day: dom == "*",
+            every_weekday: dow == "*",
+        })
+    }
+
+    priv fn date_matches(&self, date: Date): bool {
+        let dom = includes(self.days, date.day)
+        let dow = includes(self.weekdays, date.weekday().number_from_sunday())
+        if self.every_day || self.every_weekday {
+            dom && dow
+        } else {
+            dom || dow
+        }
+    }
+
+    priv fn clock_at_or_after(&self, start: i64): Option<i64> {
+        if start >= DAY {
+            return Option.None
+        }
+        let from = start.max(0)
+        let first_hour = (from / 3600) as u8
+        let mut next_hour = first_hour
+        while let Option.Some(hour) = next_enabled(self.hours, next_hour) {
+            let mut next_minute = if hour == first_hour { ((from / 60) % 60) as u8 } else { 0 }
+            while let Option.Some(minute) = next_enabled(self.minutes, next_minute) {
+                let base = hour as i64 * 3600 + minute as i64 * 60
+                if let Option.Some(second) = next_enabled(self.seconds, (from - base).max(0) as u8) {
+                    return Option.Some(base + second as i64)
+                }
+                next_minute = minute + 1
+            }
+            next_hour = hour + 1
+        }
+        Option.None
+    }
+
+    priv fn local_run(&self, start: i64, end: i64): Result<Option<i64>, CronError> {
+        let mut day = start.div_euclid(DAY)
+        let last = (end - 1).div_euclid(DAY)
+        while day <= last {
+            let date = Date.from_unix_days(day).map_err(|_| CronError.Range)?
+            if !includes(self.months, date.month) {
+                day += (date.days_in_month() - date.day) as i64 + 1
+                continue
+            }
+            if self.date_matches(date) {
+                let midnight = day * DAY
+                if let Option.Some(clock) = self.clock_at_or_after(start - midnight) {
+                    if midnight + clock < end {
+                        return Result.Ok(Option.Some(midnight + clock))
+                    }
+                }
+            }
+            day += 1
+        }
+        Result.Ok(Option.None)
+    }
+
+    /// The first matching Unix second strictly after `after`. DST gaps are
+    /// skipped. A repeated local time fires once at each matching UTC instant.
+    /// Search stops after 3,662 days, or at the last second of year 9999 UTC.
+    ///
+    /// ```carrot
+    /// use cron.Cron
+    /// use datetime.TimeZone
+    /// let hourly = Cron.parse("0 * * * *").unwrap()
+    /// assert_eq(hourly.next_after(0, &TimeZone.utc()).unwrap(), 3600)
+    /// ```
+    fn next_after(&self, after: i64, zone: &TimeZone): Result<i64, CronError> {
+        if after < MIN_TIME || after >= MAX_TIME {
+            return Result.Err(CronError.Range)
+        }
+        let mut start = after + 1
+        let end = (start + SEARCH_SECONDS).min(MAX_TIME + 1)
+        // Each span is already in UTC order and has a constant civil offset.
+        // Search only the civil times represented by this span; a forward-gapped
+        // clock interval is never visited, and repeated times are searched twice.
+        while let Option.Some((seconds_east, past_end)) = zone.offset_span(start, end) {
+            let offset = seconds_east as i64
+            if let Option.Some(local) = self.local_run(start + offset, past_end + offset)? {
+                return Result.Ok(local - offset)
+            }
+            start = past_end
+        }
+        Result.Err(CronError.NoOccurrence)
+    }
+
+    /// Collect up to 4096 strictly increasing run times.
+    ///
+    /// ```carrot
+    /// use cron.Cron
+    /// use datetime.TimeZone
+    /// let times = Cron.parse("0 * * * *").unwrap().next_n(0, &TimeZone.utc(), 2).unwrap()
+    /// assert_eq((times[0], times[1]), (3600, 7200))
+    /// ```
+    fn next_n(&self, after: i64, zone: &TimeZone, count: usize): Result<List<i64>, CronError> {
+        if count > 4096 {
+            return Result.Err(CronError.Range)
+        }
+        let mut result = List<i64>.with_capacity(count)
+        let mut current = after
+        for _ in 0..count {
+            current = self.next_after(current, zone)?
+            result.push(current)
+        }
+        Result.Ok(result)
+    }
+}
+
+/// A clock-driven scheduler; the caller controls waiting, cancellation and ownership.
+///
+/// ```carrot
+/// use cron.{Cron, JobSchedule}
+/// use datetime.TimeZone
+/// let job = JobSchedule.new(Cron.parse("* * * * *").unwrap(), TimeZone.utc(), 0).unwrap()
+/// assert_eq(job.deadline(), 60)
+/// ```
+struct JobSchedule {
+    priv cron: Cron,
+    priv zone: TimeZone,
+    priv next: i64,
+}
+
+JobSchedule {
+    /// Calculate the first deadline after initializing a job.
+    ///
+    /// ```carrot
+    /// use cron.{Cron, JobSchedule}
+    /// use datetime.TimeZone
+    /// let job = JobSchedule.new(Cron.parse("* * * * *").unwrap(), TimeZone.utc(), 30).unwrap()
+    /// assert_eq(job.deadline(), 60)
+    /// ```
+    fn new(cron: Cron, zone: TimeZone, after: i64): Result<JobSchedule, CronError> {
+        let next = cron.next_after(after, &zone)?
+        Result.Ok(JobSchedule { cron, zone, next })
+    }
+
+    /// Return the pending UTC deadline without advancing the schedule.
+    ///
+    /// ```carrot
+    /// use cron.{Cron, JobSchedule}
+    /// use datetime.TimeZone
+    /// let job = JobSchedule.new(Cron.parse("* * * * *").unwrap(), TimeZone.utc(), 60).unwrap()
+    /// assert_eq(job.deadline(), 120)
+    /// ```
+    fn deadline(&self): i64 {
+        self.next
+    }
+
+    /// Take one due deadline. If the caller was asleep, coalesce missed
+    /// deadlines and compute the next activation after its observed clock.
+    ///
+    /// ```carrot
+    /// use cron.{Cron, JobSchedule}
+    /// use datetime.TimeZone
+    /// let mut job = JobSchedule.new(Cron.parse("* * * * *").unwrap(), TimeZone.utc(), 0).unwrap()
+    /// assert_eq(job.take_due(59).unwrap(), Option.None)
+    /// assert_eq(job.take_due(120).unwrap(), Option.Some(60))
+    /// assert_eq(job.deadline(), 180)
+    /// ```
+    fn take_due(&mut self, now: i64): Result<Option<i64>, CronError> {
+        if now < self.next {
+            return Result.Ok(Option.None)
+        }
+        let due = self.next
+        self.next = self.cron.next_after(now, &self.zone)?
+        Result.Ok(Option.Some(due))
+    }
+
+    /// Start one task when due. The caller owns its join handle.
+    ///
+    /// ```carrot
+    /// use cron.{Cron, JobSchedule}
+    /// use datetime.TimeZone
+    /// let mut job = JobSchedule.new(Cron.parse("* * * * *").unwrap(), TimeZone.utc(), 0).unwrap()
+    /// job.spawn_due(60, || {}).unwrap().unwrap().join()
+    /// assert_eq(job.deadline(), 120)
+    /// ```
+    fn spawn_due<F: FnOnce(): () + Send>(&mut self, now: i64, run: F): Result<Option<JoinHandle<()>>, CronError> {
+        if self.take_due(now)?.is_none() {
+            return Result.Ok(Option.None)
+        }
+        Result.Ok(Option.Some(spawn(run)))
+    }
+}
+
+test "five and six fields, names, steps and coalescing on a fake clock" {
+    let zone = TimeZone.utc()
+    let schedule = Cron.parse("*/5 * * JAN MON-FRI")?
+    let monday_1970_01_05: i64 = 345600
+    assert_eq(schedule.next_after(monday_1970_01_05, &zone)?, monday_1970_01_05 + 300)?
+    let seconds = Cron.parse("0,15,30,45 * * * * *")?
+    let mut task = JobSchedule.new(seconds, zone, 0)?
+    assert_eq(task.take_due(14)?, Option.None)?
+    assert_eq(task.take_due(15)?, Option.Some(15))?
+    assert_eq(task.take_due(47)?, Option.Some(30))?
+    assert_eq(task.deadline(), 60)?
+    assert_eq(Cron.parse("30 0-25 * * *").err(), Option.Some(CronError.Field("hour".to_string())))?
+    assert_eq(Cron.parse("*/0 * * * *").err(), Option.Some(CronError.Field("minute".to_string())))?
+}
+
+test "US spring gap is skipped and the autumn fold emits both 01:30 runs" {
+    let zone = TimeZone.from_posix("Eastern", "EST5EDT,M3.2.0,M11.1.0")?
+    let spring = Cron.parse("30 2 * * *")?
+    assert_eq(spring.next_after(1710046800, &zone)?, 1710138600)?
+    let fall = Cron.parse("30 1 * * *")?
+    let occurrences = fall.next_n(1730606400, &zone, 2)?
+    assert_eq(occurrences.len(), 2)?
+    assert_eq((occurrences[0], occurrences[1]), (1730611800, 1730615400))?
+}
+
+test "day restrictions are ORed and the scheduler spawns only on a due deadline" {
+    let both = Cron.parse("0 0 1 * mon")?
+    assert_eq(both.next_after(0, &TimeZone.utc())?, 345600)?
+    let seconds = Cron.parse("*/5 * * * * *")?
+    let mut schedule = JobSchedule.new(seconds, TimeZone.utc(), 0)?
+    assert(schedule.spawn_due(4, || panic("ran early"))?.is_none())?
+    schedule.spawn_due(5, || {}).unwrap().unwrap().join()
+    assert_eq(schedule.deadline(), 10)?
+}
+
+test "eighty-second TZif interval contributes its first repeated occurrence" {
+    let source: [u8] = embed("fixtures/brief-cycle.tzif")
+    let zone = TimeZone.from_tzif("Short offset change", source)?
+    let early: i64 = 5400
+    let late: i64 = 9000
+    let between: i64 = 5480
+    assert_eq(zone.offset_span(5399, 10000), Option.Some((0, early)))?
+    assert_eq(zone.offset_span(early, 10000), Option.Some((3600, between)))?
+    assert_eq(zone.offset_span(between, 10000), Option.Some((0, 10000)))?
+    let repeated = Cron.parse("30 2 * * *")?
+    assert_eq(repeated.next_n(0, &zone, 2)?, List.from([early, late]))?
+    assert_eq(repeated.next_after(early, &zone)?, late)?
+    let ordinary = Cron.parse("0 2 * * *")?
+    assert_eq(ordinary.next_after(0, &zone)?, 7200)?
+    let every_second = Cron.parse("* * * * * *")?
+    assert_eq(every_second.next_n(5398, &zone, 4)?, List.from([5399, 5400, 5401, 5402]))?
+}
+
+test "sparse leap day searches through the Gregorian century exception" {
+    let utc = TimeZone.utc()
+    let leap = Cron.parse("0 0 29 FEB *")?
+    let in_2096 = Date.new(2096, 2, 29)?.to_unix_days() * DAY
+    let in_2104 = Date.new(2104, 2, 29)?.to_unix_days() * DAY
+    assert_eq(leap.next_after(in_2096 - 1, &utc)?, in_2096)?
+    assert_eq(leap.next_after(in_2096, &utc)?, in_2104)?
+    let impossible = Cron.parse("0 0 31 FEB *")?
+    assert_eq(impossible.next_after(0, &utc).err(), Option.Some(CronError.NoOccurrence))?
+}
+
+test "range endpoints, negative timestamps and empty result requests" {
+    let utc = TimeZone.utc()
+    let each = Cron.parse("* * * * * *")?
+    assert_eq(each.next_after(-2, &utc)?, -1)?
+    assert_eq(each.next_after(MIN_TIME, &utc)?, MIN_TIME + 1)?
+    assert_eq(each.next_after(MAX_TIME - 1, &utc)?, MAX_TIME)?
+    assert_eq(each.next_after(MAX_TIME, &utc).err(), Option.Some(CronError.Range))?
+    assert_eq(each.next_after(MIN_TIME - 1, &utc).err(), Option.Some(CronError.Range))?
+    assert(each.next_n(0, &utc, 0)?.is_empty())?
+    assert_eq(each.next_n(0, &utc, 4097).err(), Option.Some(CronError.Range))?
+}

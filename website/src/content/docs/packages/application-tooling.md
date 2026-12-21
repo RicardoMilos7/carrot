@@ -121,3 +121,183 @@ design and crash-safety rules; the package README covers the full API.
 
 For native bindings, see [platform bindings](/packages/platform-bindings/). For actual desktop windows rather than
 terminal interfaces, see [graphics, audio, and windows](/packages/graphics-and-media/).
+
+
+## Schedule jobs and test stateful applications
+
+- [`cron`](/api/cron/index.html) parses civil-time schedules and exposes UTC deadlines using an explicit time
+  zone. Gaps are skipped; repeated wall times fire at each corresponding instant, even for brief custom TZif
+  changes. Each search is bounded to 3,662 days. The application controls waiting and shutdown.
+- [`state_machine`](/api/state_machine/index.html) validates typed transition tables and emits deterministic DOT
+  for inspection. You can also use an exhaustive match as your transition function.
+- [`test_support`](/api/test_support/index.html) compares a stateful reference model to your implementation,
+  and prepares JSON or YAML text for the built-in snapshot runner. Replay a recorded command trace without
+  its generator, or reduce it with a bounded search that keeps the same mismatch. Use a stable projection
+  or redact selected keys before snapshotting JSON or YAML.
+
+```carrot
+use cron.Cron
+use datetime.TimeZone
+
+fn main(): Result<()> {
+    let hourly = Cron.parse("0 * * * *")?
+    assert_eq(hourly.next_after(0, &TimeZone.utc())?, 3600)
+    Result.Ok(())
+}
+```
+
+For host integration, see [CPU feature and topology queries](/api/cpu/index.html),
+[thread affinity](/api/affinity/index.html), [serial ports](/api/serial/index.html), [USB](/api/usb/index.html),
+[Bluetooth LE](/api/bluetooth/index.html), [zero-copy transfers](/api/zerocopy/index.html), and
+[Linux io_uring](/api/iouring/index.html). These APIs report unsupported capabilities explicitly.
+
+For Bluetooth, `GattConnection` retains the exact service and characteristic
+chosen by discovery. Pass the `PeripheralId` reported by `Scan` to
+`GattConnection.connect` to connect and discover services. On Linux this opts
+in to a device-wide BlueZ connection. Use `GattConnection.open` instead to
+adopt an existing, resolved BlueZ link, and call `Bluez.disconnect` explicitly
+if you need to close the shared link rather than just your client.
+
+```carrot
+use bluetooth.{BluetoothError, GattConnection, PeripheralId, Uuid}
+
+fn service_ids(peer: PeripheralId): Result<List<Uuid>, BluetoothError> {
+    let mut link = GattConnection.connect(peer, 5000)?
+    let mut ids = List<Uuid>.new()
+    for service in link.services()?.into_iter() {
+        ids.push(service.uuid())
+    }
+    link.close()?
+    Result.Ok(ids)
+}
+```
+
+Windows apps can subscribe with `winrt_notifications`
+and keep making GATT requests while the stream is active. The stream
+releases its native callbacks on the connection's worker, and stopping it
+does not close the GATT connection. Linux uses `bluez_notifications`
+instead; that stream is independent of the local connection.
+
+```carrot
+use bluetooth.{BluetoothError, GattAttribute, GattConnection, WinrtNotificationStream, WinrtWatchMode}
+
+fn watch_windows(link: &mut GattConnection, item: &GattAttribute): Result<WinrtNotificationStream, BluetoothError> {
+    link.winrt_notifications(item, WinrtWatchMode.Notification, 32)
+}
+```
+
+For file-to-file transfers, use `zerocopy.copy_range`. It keeps both file
+cursors unchanged and can stop early at EOF. In a task, Linux's native copy
+and the portable fallback each run on the I/O helper pool without a
+scheduler round trip for every buffered chunk.
+Windows checks the existing lengths and attempts extent cloning on a
+helper without moving either cursor. It can clone an aligned prefix and
+copy the remaining bytes through the bounded fallback. macOS uses the
+buffered path for arbitrary ranges: its whole-file copy API would not
+preserve an existing destination suffix. `zerocopy.clone_file` creates a
+new file without replacing an existing path. On Windows, it retains any
+confirmed extent clone and buffers only the tail. From a task, both the
+native clone attempt and the buffered fallback run on an I/O helper.
+
+```carrot
+use zerocopy
+
+fn copy_header(source: &mut File, destination: &mut File): Result<u64, IoError> {
+    let copied = zerocopy.copy_range(&mut *source, 16, &mut *destination, 64, 32)?
+    Result.Ok(copied.bytes)
+}
+```
+
+Use `zerocopy.send_file` to serve an open file range over an ordinary TCP
+stream. It tries the platform's native transfer before falling back to
+bounded buffered I/O, preserves the file cursor and reports whether it used
+the native route. For cold files in a task, `send_file_portable` forces the
+helper-pool read path. For an explicit transfer deadline, use
+`send_file_kernel`. These routes honor the stream's configured write timeout.
+
+```carrot
+use zerocopy
+
+fn send_asset(stream: &mut net.TcpStream, source: &mut File, size: u64): Result<zerocopy.Transfer, IoError> {
+    stream.set_write_timeout(Option.Some(time.Duration.from_secs(2)))
+    zerocopy.send_file(&mut *stream, &mut *source, 0, size)
+}
+```
+
+When tuning block sizes, use each `CacheInfo.size_bytes` for the capacity of
+one cache, or `total_size_bytes()` for the capacity of all reported instances of
+that cache configuration. The total is unknown when the OS doesn't identify
+sharers. For example, on Apple silicon Carrot can count an L2 cache shared by
+one fully enabled core tier, but it doesn't assume other clusters have the
+same width.
+
+On Windows, `cpu_set_candidates` lists CPUs with selectable native CPU Sets.
+`set_current_thread_cpu_preferences` expresses a soft preference for the
+calling native thread; it never edits a hard affinity mask or pins a task.
+Read the explicit selection with `current_thread_cpu_preferences`, or pass
+an empty `CoreSet` to return to the process default. Windows can disregard a
+preference when a hard mask conflicts. The CPU Set APIs require Windows 10
+or newer. On a multi-group Windows system, `process_groups()` gives you
+the assigned group IDs. `process_mask_in_primary_group()` gives you only the
+process mask as seen from the calling thread's primary group. Neither is
+the process's full hard mask.
+
+On Linux, `affinity.allowed_memory_nodes()` reports the memory nodes the
+calling native thread's cpuset allows. Use those IDs to choose a policy
+instead of assuming every node in `affinity.nodes()` is available inside a
+container. The results are a snapshot, not an allocation guarantee.
+
+```carrot
+use affinity
+
+fn local_allocator(): Result<affinity.NodeAllocator> {
+    let allowed = affinity.allowed_memory_nodes()?
+    let local = affinity.current_node()?
+    let node = if allowed.iter().any(|id| id == local) { local } else { allowed[0] }
+    Result.Ok(affinity.NodeAllocator.on_node(node)?)
+}
+```
+
+`NodeAllocator.interleaved` requests the Linux kernel's NUMA interleave policy.
+On Windows, use `NodeAllocator.interleaved_preferred` to cycle preferred NUMA nodes
+in order across one contiguous buffer. Windows can still serve a page from a different
+node. Stripes default to 1 MiB; an explicit `stripe_bytes` must be a multiple of the
+system's allocation granularity. This constructor needs VirtualAlloc2 and is not
+available on macOS or older Windows. The allocator never silently substitutes an
+unstriped buffer.
+
+```carrot
+use affinity
+
+fn main(): Result<()> {
+    let topology = affinity.nodes()?
+    if topology.len() >= 2 {
+        let ids = [topology[0].id, topology[1].id]
+        if let Result.Ok(policy) = affinity.NodeAllocator.interleaved_preferred(ids[0..2]) {
+            let buffer = List<u8, affinity.NodeAllocator>.try_with_capacity_in(4 * 1024 * 1024, policy)?
+            let capacity = buffer.capacity()
+            println("Reserved space for {capacity} bytes")
+        }
+    }
+    Result.Ok(())
+}
+```
+
+On Linux, Bluetooth LE discovery accepts a service-UUID list and a name prefix; recheck matches when reading the
+BlueZ cache because the OS can combine scan filters across applications. A cached device exposes RSSI, TX power, and
+advertised data when available, and GATT results include characteristic flags and MTU where the platform exposes them.
+Use `Bluez.scan_events` for filtered advertisement updates and adapter-local connection events, or
+`Bluez.notifications` for characteristic value updates on a connected device. Both use bounded task-parking
+streams and `stop()` releases their respective session. BlueZ can coalesce radio packets before reporting
+advertisement changes. For ordinary GATT calls from a task, use `Bluez.on_worker` so calls run on a worker-owned bus.
+BlueZ is Linux-only; Windows uses WinRT and macOS uses CoreBluetooth.
+A cross-target or fixture build doesn't verify hardware or permissions. Linux
+CI builds the virtual HCI fixture in debug and release without using a radio.
+The live virtual check separately needs an isolated Linux guest with two
+powered virtual controllers and a private BlueZ daemon; it exercises
+portable GATT reads, writes, notification delivery, and handle ownership.
+For an explicit physical check on a Mac, use
+`tests/check_bluetooth.py --prepare-macos-app` to build the fixture without
+using the radio. After signing and authorizing the app, the separate
+`--macos-app` mode checks the app signature and scans for the supplied
+CoreBluetooth UUID before reading Battery Level. It does not run in CI.

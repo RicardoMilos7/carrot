@@ -48,4 +48,94 @@ fn main(): Result<()> {
 - [`window_handles`](/api/window_handles/index.html) — pass platform window descriptors between libraries.
   Use `window` if you actually need to create a window, route its events, or obtain a live handle.
 
+For OpenGL, [`glfw`](/api/glfw/index.html) can request an explicit version and
+profile with `create_gl_window`. Query the actual context with `gl_version` and
+use `framebuffer_size` rather than the logical window size for the render target.
+
 For a text interface in a terminal, use [`tui`](/packages/tui/), not the windowing stack.
+
+## Native libraries and SVG charts
+
+- [`charts`](/api/charts/index.html) generates deterministic SVG for line, bar, scatter, histogram, and pie
+  charts. It does not need a display or raster backend. Legends fit vertically even in small viewports,
+  and histograms return an error if the requested bins cannot be distinguished at the data's precision.
+- [`glfw`](/api/glfw/index.html), [`sdl3`](/api/sdl3/index.html), and [`raylib`](/api/raylib/index.html)
+  wrap native libraries with explicit resource ownership. Install a supported version, and distinguish a headless
+  fixture from testing a real window, input device, or GPU. In GLFW, use
+  [`Session.with_vulkan_surface`](/api/glfw/index.html) with a window opened using `ClientApi.None`.
+  It keeps the window open and destroys the surface when your callback returns.
+  Create the Vulkan instance with GLFW's required extensions and clean up your
+  swapchains before leaving the callback. SDL3 applications can start text
+  input on a focused field, set its IME candidate area, and consume typed
+  text, composition, wheel, focus, and drawable-size events. In raylib,
+  poll button transitions and wheel motion after each frame; you can close
+  and recreate the window without discarding CPU images or audio. Make an owned
+  sound from PCM or a trusted file, use `SoundSettings` for volume, pitch, and
+  pan, and pause or resume with its `SoundId`. Closing audio retires its sounds
+  but does not close the window. Use `Frame.draw_3d` for several models or cubes
+  under one camera, then draw the 2D overlay. The pass restores 2D mode even if
+  a scene draw returns an error.
+
+- [`box2d`](/api/box2d/index.html) owns a physics world and validates body,
+  shape, and joint handles. Shapes can filter collision categories or report
+  sensor overlaps without producing a collision response. Connect bodies with a
+  distance joint, a hinged pivot, or a slide along a local axis. Hinges and
+  slides can have motors and limits; `joint_motion` returns radians or linear
+  distance according to the joint type. Use `QueryFilter` with `World.ray` to
+  select visible collision layers without adding native callbacks. For an impact
+  sound or effect, enable hit events on a shape and read the last step's
+  `contact_hits`: each hit gives both shapes, a world-space point, the contact
+  normal, and the approach speed.
+- [`miniaudio`](/api/miniaudio/index.html) provides a native bridge for bounded
+  audio codecs, PCM resampling and filtering, playback, and input capture.
+  Use `Audio.decoder` to decode WAV or FLAC into reusable PCM blocks without
+  opening a device or storing the entire decoded track. The decoder owns the
+  compressed input, and `rewind` restarts decoding without reopening the file.
+  Use `Audio.effect_chain` for persistent filters or delays across PCM blocks,
+  or `Audio.effect_graph` to split and mix parallel routes. Add validated
+  second-order filter coefficients with `Audio.effect_graph_with_biquads`.
+  These graphs run on the caller's thread without opening an audio device.
+  For continuous playback, prefill a fixed queue with `Audio.stream_prefilled`
+  and refill it with `PlaybackStream.write`. Keep any frames it cannot accept
+  yet; if it runs dry, playback fills with silence and counts underruns.
+  For generated audio, reuse a scratch list with `PlaybackStream.write_generated`.
+  The producer runs on the caller and generates only as many frames as
+  the queue accepts; the device callback never runs the closure.
+  For selecting a fixed input channel in real time, compile a literal with
+  `std.realtime.project_pcm` and pass its validated plan to
+  `Audio.stream_projected`. The output is mono, with optional sign inversion.
+  Use the Null backend for silent
+  tests. Read into a reusable buffer and check the dropped-frame counter
+  if your app must detect capture gaps. This package is distinct from
+  Carrot's [audio package](/packages/audio/) and requires building the bridge.
+
+For direct upstream C interop, generate an opt-in module with
+`packages/miniaudio/bindings/generate_upstream.py` from the exact 0.11.23
+header and matching C options. Link separately to the native symbols.
+The module contains unsafe declarations for devices, codecs, converters,
+and effect nodes. Use the safe bridge unless you need direct control of
+native storage and lifetimes.
+
+### Decode into a reusable buffer
+
+This example asks the bridge to convert to stereo at 48 kHz. Each successful
+read returns a count of **frames**, not samples. For stereo, process only the
+first twice-that-many samples in the buffer. A zero-frame read into a nonempty
+buffer means end of input.
+
+```carrot
+use miniaudio.{Audio, AudioError}
+
+fn count_frames(audio: &Audio, encoded: [u8]): Result<u64, AudioError> {
+    let mut decoder = audio.decoder(encoded, 48000, 2)?
+    let mut pcm = List<f32>.new()
+    pcm.resize(512 * decoder.channels() as usize, 0.0)
+    let mut total: u64 = 0
+    loop {
+        let frames = decoder.read_into(&mut pcm)?
+        if frames == 0 { break }
+        total = total + frames as u64
+    }
+    Result.Ok(total)
+}
+```

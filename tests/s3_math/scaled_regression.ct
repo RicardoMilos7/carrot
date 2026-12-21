@@ -1,0 +1,15 @@
+//@ run
+//> scaled least squares agrees with the exact reference
+//
+// The line through the three symmetric samples [-MAX, 0, MAX] has unit
+// slope and zero intercept. Squaring either endpoint is not representable.
+use math
+
+fn main() {
+    let line = [-f64.MAX, 0.0, f64.MAX]
+    let fit = math.linear_fit(line[0..3], line[0..3]).unwrap()
+    assert_eq(fit.slope, 1.0)
+    assert_eq(fit.intercept, 0.0)
+    assert((fit.r_squared - 1.0).abs() < 1e-14)
+    println("scaled least squares agrees with the exact reference")
+}

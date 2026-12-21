@@ -1,0 +1,8 @@
+[package]
+name = "blas_accelerate_linked_smoke"
+version = "0.1.0"
+edition = "2027"
+
+[dependencies]
+blas = { path = "../../.." }
+blas_accelerate_linked = { path = "../.." }

@@ -1,0 +1,398 @@
+//! Soft Windows CPU Set preferences are independent of hard affinity masks.
+priv use std.target.{Os, os}
+
+priv use affinity.{AffinityError, CoreSet}
+priv use winapi.loaded_kernel_export
+
+priv const MAX_CPUS: u32 = 4096
+priv const MAX_TOPOLOGY_BYTES: u32 = 512 * 1024
+priv const INSUFFICIENT_BUFFER: u32 = 122
+priv const CPU_SET_KIND: u32 = 0
+priv const CPU_SET_BYTES: usize = 32
+priv const ALLOCATED: u8 = 2
+priv const ALLOCATED_TO_TARGET: u8 = 4
+
+c {
+    priv fn GetCurrentProcess(): isize
+    priv fn GetCurrentThread(): isize
+    priv fn GetLastError(): u32
+}
+
+/// CPU Set candidates on Win64, in the same logical-ID space as `CoreSet`.
+/// Excludes CPU sets reserved exclusively to other processes. This is a
+/// topology snapshot, not an effective hard process or thread affinity mask;
+/// on older Windows without the CPU Sets API it returns Unsupported.
+///
+/// ```
+/// # use affinity
+/// if let Result.Ok(candidates) = affinity.cpu_set_candidates() {
+///     let ids = candidates.ids()
+///     assert_eq(ids.is_empty(), candidates.is_empty())
+/// }
+/// ```
+fn cpu_set_candidates(): Result<CoreSet, AffinityError> {
+    let index = win_cpu_set_index()?
+    Result.Ok(index.candidates)
+}
+
+/// Read the Win64 calling thread's explicitly selected soft CPU Sets.
+/// None means the thread inherits the process default; the default and any
+/// overriding hard masks are not reported here. An unresolvable native
+/// selection returns an error rather than silently dropping a CPU.
+///
+/// ```
+/// # use affinity
+/// if let Result.Ok(Option.Some(selected)) = affinity.current_thread_cpu_preferences() {
+///     assert(!selected.is_empty())
+/// }
+/// ```
+fn current_thread_cpu_preferences(): Result<Option<CoreSet>, AffinityError> {
+    let symbol = unsafe { loaded_kernel_export("GetThreadSelectedCpuSets") }
+    if os != Os.Windows || unsafe { symbol.is_null() } {
+        return Result.Err(AffinityError.Unsupported)
+    }
+    let bytes = query_bytes(MAX_CPUS * 4, |out, capacity| unsafe { win_selected_ids(symbol, out, capacity) })?
+    if bytes.is_empty() {
+        return Result.Ok(Option.None)
+    }
+    preferences_from_ids(&win_cpu_set_index()?, bytes.as_slice()).map(|set| Option.Some(set))
+}
+
+/// Set explicit Win64 CPU Set preferences on the calling native thread.
+/// An empty set clears the override, restoring inheritance of the process
+/// default. Unknown or reserved CPUs are rejected before the native call.
+/// This does not edit hard affinity masks, pin tasks, or guarantee that a
+/// thread runs on the selected set; Windows can override the preference.
+///
+/// ```
+/// # use affinity
+/// fn clear_thread_preferences(): Result<()> {
+///     affinity.set_current_thread_cpu_preferences(&affinity.CoreSet.new())?
+///     Result.Ok(())
+/// }
+/// ```
+fn set_current_thread_cpu_preferences(cores: &CoreSet): Result<(), AffinityError> {
+    let symbol = unsafe { loaded_kernel_export("SetThreadSelectedCpuSets") }
+    if os != Os.Windows || unsafe { symbol.is_null() } {
+        return Result.Err(AffinityError.Unsupported)
+    }
+    let ids = if cores.is_empty() { List<u32>.new() } else { preference_ids(&win_cpu_set_index()?, cores)? }
+
+    unsafe { win_apply_preferences(symbol, ids.as_slice()) }
+}
+
+priv fn win_apply_preferences(symbol: CPtr<CVoid>, ids: [u32]): Result<(), AffinityError> {
+    if os == Os.Windows {
+        let ok = unsafe {
+            let data = if ids.is_empty() { CPtr<u32>.null() } else { (&ids[0]) as CPtr<u32> }
+            let call = symbol as c fn(isize, CPtr<u32>, u32): i32
+            call(GetCurrentThread(), data, ids.len() as u32)
+        }
+        if ok == 0 {
+            return Result.Err(AffinityError.System)
+        }
+        return Result.Ok(())
+    }
+    Result.Err(AffinityError.Unsupported)
+}
+
+priv struct Entry : Copy {
+    id: u32,
+    eligible: bool,
+}
+
+priv struct CpuSetIndex {
+    by_core: Map<usize, Entry>,
+    by_id: Map<u32, usize>,
+    candidates: CoreSet,
+}
+
+priv fn little_word(bytes: [u8]): u32 {
+    let mut value: u32 = 0
+    for byte in bytes.iter().rev() {
+        value = (value << 8) | byte as u32
+    }
+    value
+}
+
+priv fn cpu_set_index(bytes: [u8]): Result<CpuSetIndex, AffinityError> {
+    let mut index = CpuSetIndex { by_core: Map.new(), by_id: Map.new(), candidates: CoreSet.new() }
+    let mut start: usize = 0
+    while start < bytes.len() {
+        let left = bytes.len() - start
+        if left < 8 {
+            return Result.Err(AffinityError.System)
+        }
+        let size = little_word(bytes[start..start + 4]) as usize
+        if size < 8 || size > left {
+            return Result.Err(AffinityError.System)
+        }
+        let kind = little_word(bytes[start + 4..start + 8])
+        if kind == CPU_SET_KIND {
+            if size < CPU_SET_BYTES {
+                return Result.Err(AffinityError.System)
+            }
+            // SYSTEM_CPU_SET_INFORMATION: the ID and group are fixed-width
+            // little-endian fields. Never interpret a CPU Set ID as a CPU index.
+            let id = little_word(bytes[start + 8..start + 12])
+            let group = little_word(bytes[start + 12..start + 14]) as usize
+            let logical = bytes[start + 14] as usize
+            if logical >= 64 {
+                return Result.Err(AffinityError.System)
+            }
+            let core = group * 64 + logical
+            if core >= MAX_CPUS as usize {
+                return Result.Err(AffinityError.Unsupported)
+            }
+            if index.by_core.contains_key(&core) || index.by_id.contains_key(&id) {
+                return Result.Err(AffinityError.System)
+            }
+            let flags = bytes[start + 19]
+            let eligible = (flags & ALLOCATED) == 0 || (flags & ALLOCATED_TO_TARGET) != 0
+            index.by_core.insert(core, Entry { id, eligible })
+            index.by_id.insert(id, core)
+            if eligible {
+                let _ = index.candidates.add(core)
+            }
+        }
+        start += size
+    }
+    Result.Ok(index)
+}
+
+priv fn preferences_from_ids(index: &CpuSetIndex, bytes: [u8]): Result<CoreSet, AffinityError> {
+    if bytes.len() % 4 != 0 {
+        return Result.Err(AffinityError.System)
+    }
+    let mut result = CoreSet.new()
+    for i in 0..bytes.len() / 4 {
+        let id = little_word(bytes[4 * i..4 * i + 4])
+        let core = *index.by_id.get(&id).ok_or(AffinityError.System)?
+        if result.contains(core) || !result.add(core) {
+            return Result.Err(AffinityError.System)
+        }
+    }
+    Result.Ok(result)
+}
+
+priv fn preference_ids(index: &CpuSetIndex, cores: &CoreSet): Result<List<u32>, AffinityError> {
+    let mut ids = List<u32>.new()
+    for core in cores.ids().iter() {
+        let entry = index.by_core.get(&core).ok_or(AffinityError.InvalidSet)?
+        if !entry.eligible {
+            return Result.Err(AffinityError.InvalidSet)
+        }
+        ids.push(entry.id)
+    }
+    Result.Ok(ids)
+}
+
+// The Win32 sizing contract can return a larger size on the second call if
+// the topology changes. Retry boundedly; only expose initialized bytes from
+// a success, and don't allocate based on unchecked returned lengths.
+priv fn query_bytes<F: Fn(CPtr<u8>, u32): (u32, u32)>(cap: u32, query: F): Result<List<u8>, AffinityError> {
+    let mut data = List<u8>.new()
+    for _ in 0..4 {
+        let out = unsafe {
+            if data.is_empty() {
+                CPtr<u8>.null()
+            } else {
+                (&mut data[0]) as CPtr<u8>
+            }
+        }
+        let (status, received) = unsafe { query(out, data.len() as u32) }
+        if received > cap {
+            return Result.Err(AffinityError.Unsupported)
+        }
+        if status == 0 {
+            if received as usize > data.len() {
+                return Result.Err(AffinityError.System)
+            }
+            data.truncate(received as usize)
+            return Result.Ok(data)
+        }
+        if status != INSUFFICIENT_BUFFER || received as usize <= data.len() {
+            return Result.Err(AffinityError.System)
+        }
+        let missing = received as usize - data.len()
+        data.try_reserve_exact(missing).map_err(|_| AffinityError.System)?
+        for _ in data.len()..received as usize {
+            data.push(0)
+        }
+    }
+    Result.Err(AffinityError.System)
+}
+
+priv fn win_cpu_set_index(): Result<CpuSetIndex, AffinityError> {
+    let symbol = unsafe { loaded_kernel_export("GetSystemCpuSetInformation") }
+    if os != Os.Windows || unsafe { symbol.is_null() } {
+        return Result.Err(AffinityError.Unsupported)
+    }
+    let frame = query_bytes(MAX_TOPOLOGY_BYTES, |out, capacity| unsafe { win_system_cpu_sets(symbol, out, capacity) })?
+    cpu_set_index(frame.as_slice())
+}
+
+priv fn win_system_cpu_sets(symbol: CPtr<CVoid>, out: CPtr<u8>, capacity: u32): (u32, u32) {
+    if os == Os.Windows {
+        let mut size: u32 = 0
+        unsafe {
+            let call = symbol as c fn(CPtr<u8>, u32, CPtr<u32>, isize, u32): i32
+            let ok = call(out, capacity, (&mut size) as CPtr<u32>, GetCurrentProcess(), 0)
+            return (if ok == 0 { GetLastError().max(1) } else { 0 }, size)
+        }
+    }
+    (1, 0)
+}
+
+priv fn win_selected_ids(symbol: CPtr<CVoid>, out: CPtr<u8>, capacity: u32): (u32, u32) {
+    if os == Os.Windows {
+        let mut count: u32 = 0
+        unsafe {
+            // The common buffer length is bytes; this API reports a count
+            // of ULONGs. The default allocator provides at least 16-byte alignment.
+            let call = symbol as c fn(isize, CPtr<u32>, u32, CPtr<u32>): i32
+            let ok = call(GetCurrentThread(), out as CPtr<u32>, capacity / 4, (&mut count) as CPtr<u32>)
+            let status = if ok == 0 { GetLastError().max(1) } else { 0 }
+            return (status, if count > MAX_CPUS { u32.MAX } else { count * 4 })
+        }
+    }
+    (1, 0)
+}
+
+priv fn fixture_record(id: u32, group: u16, logical: u8, flags: u8): [u8; CPU_SET_BYTES] {
+    let mut record: [u8; CPU_SET_BYTES] = [0; CPU_SET_BYTES]
+    record[0] = CPU_SET_BYTES as u8
+    for i in 0..4 {
+        record[8 + (i as usize)] = (id >> (8 * (i as u32))) as u8
+    }
+    record[12] = group as u8
+    record[13] = (group >> 8) as u8
+    record[14] = logical
+    record[19] = flags
+    record
+}
+
+test "Windows CPU Set topology maps sparse IDs across groups and respects reservations" {
+    let mut first = fixture_record(70000, 2, 4, ALLOCATED | ALLOCATED_TO_TARGET)
+    first[0] = 40
+    let extension: [u8; 8] = [99; 8]
+    let other = fixture_record(202, 0, 3, 0)
+    let reserved = fixture_record(15, 1, 0, ALLOCATED)
+    let future: [u8; 8] = [8, 0, 0, 0, 7, 0, 0, 0]
+    let mut frame = List<u8>.new()
+    frame.extend_from_slice(first[0..CPU_SET_BYTES])
+    frame.extend_from_slice(extension[0..8])
+    frame.extend_from_slice(future[0..8])
+    frame.extend_from_slice(reserved[0..CPU_SET_BYTES])
+    frame.extend_from_slice(other[0..CPU_SET_BYTES])
+    let index = cpu_set_index(frame.as_slice())?
+    assert_eq(index.candidates.ids(), List.from([3 as usize, 132]))?
+    assert_eq(preference_ids(&index, &CoreSet.parse("132,3")?)?, List.from([202 as u32, 70000]))?
+    assert_eq(preference_ids(&index, &CoreSet.parse("3,64")?).err(), Option.Some(AffinityError.InvalidSet))?
+    assert_eq(preference_ids(&index, &CoreSet.parse("1")?).err(), Option.Some(AffinityError.InvalidSet))?
+    // IDs arrive in different order from core indices. Include a still
+    // recorded selection that might now be reserved to another process.
+    let selected: [u8; 12] = [112, 17, 1, 0, 15, 0, 0, 0, 202, 0, 0, 0]
+    assert_eq(preferences_from_ids(&index, selected[0..12])?.ids(), List.from([3 as usize, 64, 132]))?
+    let missing: [u8; 4] = [16, 0, 0, 0]
+    assert_eq(preferences_from_ids(&index, missing[0..4]).err(), Option.Some(AffinityError.System))?
+    assert_eq(preferences_from_ids(&index, selected[0..9]).err(), Option.Some(AffinityError.System))?
+    let duplicated: [u8; 8] = [15, 0, 0, 0, 15, 0, 0, 0]
+    assert_eq(preferences_from_ids(&index, duplicated[0..8]).err(), Option.Some(AffinityError.System))?
+}
+
+test "Windows CPU Set topology rejects corrupt and ambiguous records" {
+    let first = fixture_record(202, 0, 3, 0)
+    for size in 1..CPU_SET_BYTES {
+        assert_eq(cpu_set_index(first[0..size]).err(), Option.Some(AffinityError.System))?
+    }
+    let mut bad = first
+    bad[0] = 0
+    assert_eq(cpu_set_index(bad[0..CPU_SET_BYTES]).err(), Option.Some(AffinityError.System))?
+    bad[0] = 8
+    assert_eq(cpu_set_index(bad[0..CPU_SET_BYTES]).err(), Option.Some(AffinityError.System))?
+    bad = first
+    bad[14] = 64
+    assert_eq(cpu_set_index(bad[0..CPU_SET_BYTES]).err(), Option.Some(AffinityError.System))?
+    bad = fixture_record(202, 64, 0, 0)
+    assert_eq(cpu_set_index(bad[0..CPU_SET_BYTES]).err(), Option.Some(AffinityError.Unsupported))?
+    for duplicate in [fixture_record(303, 0, 3, 0), fixture_record(202, 1, 0, 0)] {
+        let mut frame = List<u8>.new()
+        frame.extend_from_slice(first[0..CPU_SET_BYTES])
+        frame.extend_from_slice(duplicate[0..CPU_SET_BYTES])
+        assert_eq(cpu_set_index(frame.as_slice()).err(), Option.Some(AffinityError.System))?
+    }
+}
+
+test "Windows CPU Set snapshots retry bounded growth and reject inconsistent sizes" {
+    let result = query_bytes(32, |out, capacity| {
+        if capacity == 0 {
+            return (INSUFFICIENT_BUFFER, 8)
+        }
+        if capacity == 8 {
+            return (INSUFFICIENT_BUFFER, 16)
+        }
+        unsafe { *out = 41 }
+        (0, 1)
+    })?
+    assert_eq(result, List.from([41 as u8]))?
+    assert_eq(query_bytes(32, |_, _| (INSUFFICIENT_BUFFER, 33)).err(), Option.Some(AffinityError.Unsupported))?
+    assert_eq(
+        query_bytes(32, |_, capacity| (INSUFFICIENT_BUFFER, capacity + 1)).err(),
+        Option.Some(AffinityError.System),
+    )?
+    assert_eq(query_bytes(32, |_, capacity| (INSUFFICIENT_BUFFER, capacity)).err(), Option.Some(AffinityError.System))?
+    assert_eq(query_bytes(32, |_, capacity| (0, capacity + 1)).err(), Option.Some(AffinityError.System))?
+    assert_eq(query_bytes(32, |_, _| (5, 0)).err(), Option.Some(AffinityError.System))?
+}
+
+test "Windows CPU Set preferences round trip without editing hard thread affinity" {
+    if os != Os.Windows {
+        assert_eq(cpu_set_candidates().err(), Option.Some(AffinityError.Unsupported))?
+        assert_eq(current_thread_cpu_preferences().err(), Option.Some(AffinityError.Unsupported))?
+        assert_eq(set_current_thread_cpu_preferences(&CoreSet.new()).err(), Option.Some(AffinityError.Unsupported))?
+        return Result.Ok(())
+    }
+    let candidates = match cpu_set_candidates() {
+        Result.Ok(value) => value,
+        Result.Err(AffinityError.Unsupported) => {
+            println("SKIP Windows CPU Set topology API unavailable")
+            return Result.Ok(())
+        }
+        Result.Err(why) => panic(format("{why}").as_str()),
+    }
+    let base = affinity.current_thread()?
+    let old = current_thread_cpu_preferences()?
+    let mut selected = CoreSet.new()
+    let cpu = affinity.current_cpu()?
+    if candidates.contains(cpu) {
+        let _ = selected.add(cpu)
+    } else {
+        for id in base.ids().iter() {
+            if candidates.contains(id) {
+                let _ = selected.add(id)
+                break
+            }
+        }
+        if selected.is_empty() {
+            println("SKIP no assignable Windows CPU Set in the test thread's hard mask")
+            return Result.Ok(())
+        }
+    }
+
+    // Only the isolated test thread is affected, and restore its previous
+    // override before checking assertions. Do not rely on a timing-sensitive
+    // scheduling sample to verify a soft preference.
+    set_current_thread_cpu_preferences(&selected)?
+    let seen = current_thread_cpu_preferences()
+    let hard_after = affinity.current_thread()
+    let cleared = set_current_thread_cpu_preferences(&CoreSet.new())
+    let inherited = current_thread_cpu_preferences()
+    let saved = old orelse CoreSet.new()
+    set_current_thread_cpu_preferences(&saved)?
+    assert_eq(seen?.unwrap().ids(), selected.ids())?
+    assert_eq(hard_after?.ids(), base.ids())?
+    cleared?
+    assert(inherited?.is_none())?
+    println("VERIFY windows-cpu-sets")
+}

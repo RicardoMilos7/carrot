@@ -1,0 +1,1657 @@
+//! SDL 3.2 sessions with owned windows, renderer textures, surfaces and PCM streams.
+priv use std.dylib.{Library, LibraryError}
+priv use std.target.{Os, os}
+
+priv use raw
+
+/// A floating-point rectangle for drawing and texture placement.
+///
+/// ```
+/// use sdl3.FRect
+/// let rect = FRect { x: 1.0, y: 2.0, w: 30.0, h: 40.0 }
+/// assert_eq(rect.w, 30.0 as f32)
+/// ```
+type FRect = raw.SDL_FRect
+
+/// An integer rectangle in window coordinates, e.g. for IME candidate positioning.
+///
+/// ```
+/// use sdl3.Rect
+/// let field = Rect { x: 8, y: 8, w: 240, h: 24 }
+/// assert_eq(field.h, 24)
+/// ```
+type Rect = raw.SDL_Rect
+
+priv static mut ACTIVE: bool = false
+priv static mut NEXT_TOKEN: u64 = 1
+
+priv const INIT_AUDIO: u32 = 0x10
+priv const INIT_VIDEO: u32 = 0x20
+priv const INIT_EVENTS: u32 = 0x4000
+priv const WINDOW_HIDDEN: u64 = 0x8
+priv const PIXEL_RGBA8888: u32 = 0x16462004
+priv const AUDIO_S16LE: u32 = 0x8010
+
+/// An error from argument checks, loading the library, or the sdl3 runtime.
+///
+/// ```
+/// use sdl3.SdlError
+/// assert(!format("{}", SdlError.InvalidArgument).is_empty())
+/// ```
+error enum SdlError : Debug {
+    Library(String) "SDL3 library: {0}",
+    Version "SDL 3.2 or newer in major version 3 is required",
+    Active "another SDL session is already active",
+    InvalidHandle "stale or foreign SDL resource handle",
+    InvalidArgument "SDL size, path, color region or audio format is invalid",
+    Limit "SDL resource or data limit reached",
+    Native(String) "SDL: {0}",
+}
+
+/// A typed, non-owning identifier checked against its original session.
+///
+/// ```
+/// use sdl3.{SdlError, Session, WindowId}
+/// fn example(g: &mut Session, id: WindowId): Result<(), SdlError> {
+///     g.close_window(id)
+/// }
+/// ```
+struct WindowId : Copy, Clone, Eq, Debug {
+    priv token: u64,
+}
+/// A typed, non-owning identifier checked against its original session.
+///
+/// ```
+/// use sdl3.{SdlError, Session, SurfaceId}
+/// fn example(g: &mut Session, id: SurfaceId): Result<(), SdlError> {
+///     g.close_surface(id)
+/// }
+/// ```
+struct SurfaceId : Copy, Clone, Eq, Debug {
+    priv token: u64,
+}
+/// A typed, non-owning identifier checked against its original session.
+///
+/// ```
+/// use sdl3.{SdlError, Session, TextureId}
+/// fn example(g: &mut Session, id: TextureId): Result<(), SdlError> {
+///     g.close_texture(id)
+/// }
+/// ```
+struct TextureId : Copy, Clone, Eq, Debug {
+    priv token: u64,
+}
+/// A typed, non-owning identifier checked against its original session.
+///
+/// ```
+/// use sdl3.{AudioId, SdlError, Session}
+/// fn example(g: &mut Session, id: AudioId): Result<(), SdlError> {
+///     g.close_audio(id)
+/// }
+/// ```
+struct AudioId : Copy, Clone, Eq, Debug {
+    priv token: u64,
+}
+/// An sRGB color with RGBA byte channels.
+///
+/// ```
+/// use sdl3
+/// assert_eq(sdl3.Color.rgba(12, 24, 48).a, 255)
+/// ```
+struct Color : Copy, Clone, Eq, Debug {
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+}
+
+Color {
+    /// Construct byte RGBA with opaque alpha by default.
+    ///
+    /// ```
+    /// use sdl3.Color
+    /// assert_eq(Color.rgba(31, 123, 194).a, 255)
+    /// ```
+    fn rgba(r: u8, g: u8, b: u8, a: u8 = 255): Color {
+        Color { r, g, b, a }
+    }
+}
+
+/// Choose which SDL device subsystems the application needs.
+///
+/// ```
+/// use sdl3
+/// assert(sdl3.Config.new(video: false, audio: true).audio)
+/// ```
+struct Config : Copy, Clone, Debug {
+    video: bool,
+    audio: bool,
+}
+
+Config {
+    /// Configure video and audio subsystem initialization.
+    ///
+    /// ```
+    /// use sdl3.Config
+    /// assert(!Config.new(video: false).video)
+    /// ```
+    fn new(video: bool = true, audio: bool = false): Config {
+        Config { video, audio }
+    }
+}
+
+/// A sampled event with detached numeric or owned text values.
+/// Unhandled tags, including oversized text, are preserved as Other.
+///
+/// ```
+/// use sdl3
+/// let _event = sdl3.Event.Wake(73)
+/// ```
+enum Event : Clone, Debug {
+    Quit,
+    Wake(i32),
+    WindowClose(u32),
+    Resized(u32, i32, i32),
+    PixelSize(u32, i32, i32),
+    Focus { window: u32, focused: bool },
+    Text { window: u32, text: String },
+    Composition { window: u32, text: String, start: i32, length: i32 },
+    Key { window: u32, scancode: u32, key: u32, modifiers: u16, pressed: bool, repeat: bool },
+    Pointer { window: u32, x: f32, y: f32, dx: f32, dy: f32 },
+    MouseButton { window: u32, button: u8, pressed: bool, clicks: u8, x: f32, y: f32 },
+    Wheel { window: u32, dx: f32, dy: f32, pointer_x: f32, pointer_y: f32 },
+    Other(u32),
+}
+
+/// A bounded drain of the SDL queue. Numeric events do not allocate; text
+/// events copy their temporary SDL payload. The iterator borrows the session.
+///
+/// ```
+/// use sdl3.{Event, Events, Session}
+/// fn poll(sdl: &mut Session): Option<Event> {
+///     let mut events = sdl.events(limit: 8)
+///     events.next()
+/// }
+/// ```
+struct Events<S> {
+    priv session: S,
+    priv remaining: usize,
+}
+
+Events<&mut Session> : Iterator<Event> {
+    /// Pull the next event, or stop once the queue empties or the limit is reached.
+    ///
+    /// ```
+    /// use sdl3.Session
+    /// fn empty(sdl: &mut Session): bool {
+    ///     let mut events = sdl.events(limit: 0)
+    ///     events.next().is_none()
+    /// }
+    /// ```
+    fn next(&mut self): Option<Event> {
+        if self.remaining == 0 {
+            return Option.None
+        }
+        let event = self.session.next_event()
+        if event.is_none() {
+            self.remaining = 0
+        } else {
+            self.remaining -= 1
+        }
+        event
+    }
+}
+
+priv fn library_error(failure: LibraryError): SdlError {
+    SdlError.Library(format("{failure}"))
+}
+
+priv struct Api {
+    get_version: c fn(): i32,
+    init: c fn(u32): u8,
+    quit: c fn(),
+    get_error: c fn(): CPtr<CChar>,
+    clear_error: c fn(): u8,
+    get_ticks_ns: c fn(): u64,
+    create_window: c fn(CPtr<CChar>, i32, i32, u64): CPtr<raw.SDL_Window>,
+    get_window_id: c fn(CPtr<raw.SDL_Window>): u32,
+    get_window_size: c fn(CPtr<raw.SDL_Window>, CPtr<i32>, CPtr<i32>): u8,
+    destroy_window: c fn(CPtr<raw.SDL_Window>),
+    start_text_input: c fn(CPtr<raw.SDL_Window>): u8,
+    stop_text_input: c fn(CPtr<raw.SDL_Window>): u8,
+    text_input_active: c fn(CPtr<raw.SDL_Window>): u8,
+    set_text_input_area: c fn(CPtr<raw.SDL_Window>, CPtr<raw.SDL_Rect>, i32): u8,
+    create_renderer: c fn(CPtr<raw.SDL_Window>, CPtr<CChar>): CPtr<raw.SDL_Renderer>,
+    destroy_renderer: c fn(CPtr<raw.SDL_Renderer>),
+    set_render_draw_color: c fn(CPtr<raw.SDL_Renderer>, u8, u8, u8, u8): u8,
+    render_clear: c fn(CPtr<raw.SDL_Renderer>): u8,
+    render_fill_rect: c fn(CPtr<raw.SDL_Renderer>, CPtr<raw.SDL_FRect>): u8,
+    render_present: c fn(CPtr<raw.SDL_Renderer>): u8,
+    create_texture_from_surface: c fn(CPtr<raw.SDL_Renderer>, CPtr<raw.SDL_Surface>): CPtr<raw.SDL_Texture>,
+    destroy_texture: c fn(CPtr<raw.SDL_Texture>),
+    texture_size: c fn(CPtr<raw.SDL_Texture>, CPtr<f32>, CPtr<f32>): u8,
+    read_pixels: c fn(CPtr<raw.SDL_Renderer>, CPtr<raw.SDL_Rect>): CPtr<raw.SDL_Surface>,
+    render_texture: c fn(CPtr<raw.SDL_Renderer>, CPtr<raw.SDL_Texture>, CPtr<raw.SDL_FRect>, CPtr<raw.SDL_FRect>): u8,
+    create_surface: c fn(i32, i32, u32): CPtr<raw.SDL_Surface>,
+    destroy_surface: c fn(CPtr<raw.SDL_Surface>),
+    map_surface_rgba: c fn(CPtr<raw.SDL_Surface>, u8, u8, u8, u8): u32,
+    fill_surface_rect: c fn(CPtr<raw.SDL_Surface>, CPtr<raw.SDL_Rect>, u32): u8,
+    read_surface_pixel: c fn(CPtr<raw.SDL_Surface>, i32, i32, CPtr<u8>, CPtr<u8>, CPtr<u8>, CPtr<u8>): u8,
+    save_bmp: c fn(CPtr<raw.SDL_Surface>, CPtr<CChar>): u8,
+    load_bmp: c fn(CPtr<CChar>): CPtr<raw.SDL_Surface>,
+    poll_event: c fn(CPtr<raw.SDL_Event>): u8,
+    push_event: c fn(CPtr<raw.SDL_Event>): u8,
+    register_events: c fn(i32): u32,
+    open_audio_device_stream: c fn(u32, CPtr<raw.SDL_AudioSpec>, raw.SDL_AudioStreamCallback, CPtr<CVoid>): CPtr<
+        raw.SDL_AudioStream,
+    >,
+    pause_audio_stream_device: c fn(CPtr<raw.SDL_AudioStream>): u8,
+    resume_audio_stream_device: c fn(CPtr<raw.SDL_AudioStream>): u8,
+    create_audio_stream: c fn(CPtr<raw.SDL_AudioSpec>, CPtr<raw.SDL_AudioSpec>): CPtr<raw.SDL_AudioStream>,
+    put_audio_stream_data: c fn(CPtr<raw.SDL_AudioStream>, CPtr<CVoid>, i32): u8,
+    get_audio_stream_data: c fn(CPtr<raw.SDL_AudioStream>, CPtr<CVoid>, i32): i32,
+    get_audio_stream_queued: c fn(CPtr<raw.SDL_AudioStream>): i32,
+    flush_audio_stream: c fn(CPtr<raw.SDL_AudioStream>): u8,
+    destroy_audio_stream: c fn(CPtr<raw.SDL_AudioStream>),
+}
+
+Api {
+    priv unsafe fn load(lib: &Library): Result<Api, SdlError> {
+        Result.Ok(Api {
+            get_version: lib.symbol("SDL_GetVersion").map_err(library_error)? as c fn(): i32,
+            init: lib.symbol("SDL_Init").map_err(library_error)? as c fn(u32): u8,
+            quit: lib.symbol("SDL_Quit").map_err(library_error)? as c fn(),
+            get_error: lib.symbol("SDL_GetError").map_err(library_error)? as c fn(): CPtr<CChar>,
+            clear_error: lib.symbol("SDL_ClearError").map_err(library_error)? as c fn(): u8,
+            get_ticks_ns: lib.symbol("SDL_GetTicksNS").map_err(library_error)? as c fn(): u64,
+            create_window: lib.symbol("SDL_CreateWindow").map_err(library_error)? as c fn(
+                CPtr<CChar>,
+                i32,
+                i32,
+                u64,
+            ): CPtr<raw.SDL_Window>,
+            get_window_id: lib.symbol("SDL_GetWindowID").map_err(library_error)? as c fn(CPtr<raw.SDL_Window>): u32,
+            get_window_size: lib.symbol("SDL_GetWindowSize").map_err(library_error)? as c fn(
+                CPtr<raw.SDL_Window>,
+                CPtr<i32>,
+                CPtr<i32>,
+            ): u8,
+            destroy_window: lib.symbol("SDL_DestroyWindow").map_err(library_error)? as c fn(CPtr<raw.SDL_Window>),
+            start_text_input: lib.symbol("SDL_StartTextInput").map_err(library_error)? as c fn(
+                CPtr<raw.SDL_Window>,
+            ): u8,
+            stop_text_input: lib.symbol("SDL_StopTextInput").map_err(library_error)? as c fn(CPtr<raw.SDL_Window>): u8,
+            text_input_active: lib.symbol("SDL_TextInputActive").map_err(library_error)? as c fn(
+                CPtr<raw.SDL_Window>,
+            ): u8,
+            set_text_input_area: lib.symbol("SDL_SetTextInputArea").map_err(library_error)? as c fn(
+                CPtr<raw.SDL_Window>,
+                CPtr<raw.SDL_Rect>,
+                i32,
+            ): u8,
+            create_renderer: lib.symbol("SDL_CreateRenderer").map_err(library_error)? as c fn(
+                CPtr<raw.SDL_Window>,
+                CPtr<CChar>,
+            ): CPtr<raw.SDL_Renderer>,
+            destroy_renderer: lib.symbol("SDL_DestroyRenderer").map_err(library_error)? as c fn(CPtr<raw.SDL_Renderer>),
+            set_render_draw_color: lib.symbol("SDL_SetRenderDrawColor").map_err(library_error)? as c fn(
+                CPtr<raw.SDL_Renderer>,
+                u8,
+                u8,
+                u8,
+                u8,
+            ): u8,
+            render_clear: lib.symbol("SDL_RenderClear").map_err(library_error)? as c fn(CPtr<raw.SDL_Renderer>): u8,
+            render_fill_rect: lib.symbol("SDL_RenderFillRect").map_err(library_error)? as c fn(
+                CPtr<raw.SDL_Renderer>,
+                CPtr<raw.SDL_FRect>,
+            ): u8,
+            render_present: lib.symbol("SDL_RenderPresent").map_err(library_error)? as c fn(CPtr<raw.SDL_Renderer>): u8,
+            create_texture_from_surface: lib.symbol("SDL_CreateTextureFromSurface").map_err(library_error)? as c fn(
+                CPtr<raw.SDL_Renderer>,
+                CPtr<raw.SDL_Surface>,
+            ): CPtr<raw.SDL_Texture>,
+            destroy_texture: lib.symbol("SDL_DestroyTexture").map_err(library_error)? as c fn(CPtr<raw.SDL_Texture>),
+            texture_size: lib.symbol("SDL_GetTextureSize").map_err(library_error)? as c fn(
+                CPtr<raw.SDL_Texture>,
+                CPtr<f32>,
+                CPtr<f32>,
+            ): u8,
+            read_pixels: lib.symbol("SDL_RenderReadPixels").map_err(library_error)? as c fn(
+                CPtr<raw.SDL_Renderer>,
+                CPtr<raw.SDL_Rect>,
+            ): CPtr<raw.SDL_Surface>,
+            render_texture: lib.symbol("SDL_RenderTexture").map_err(library_error)? as c fn(
+                CPtr<raw.SDL_Renderer>,
+                CPtr<raw.SDL_Texture>,
+                CPtr<raw.SDL_FRect>,
+                CPtr<raw.SDL_FRect>,
+            ): u8,
+            create_surface: lib.symbol("SDL_CreateSurface").map_err(library_error)? as c fn(i32, i32, u32): CPtr<
+                raw.SDL_Surface,
+            >,
+            destroy_surface: lib.symbol("SDL_DestroySurface").map_err(library_error)? as c fn(CPtr<raw.SDL_Surface>),
+            map_surface_rgba: lib.symbol("SDL_MapSurfaceRGBA").map_err(library_error)? as c fn(
+                CPtr<raw.SDL_Surface>,
+                u8,
+                u8,
+                u8,
+                u8,
+            ): u32,
+            fill_surface_rect: lib.symbol("SDL_FillSurfaceRect").map_err(library_error)? as c fn(
+                CPtr<raw.SDL_Surface>,
+                CPtr<raw.SDL_Rect>,
+                u32,
+            ): u8,
+            read_surface_pixel: lib.symbol("SDL_ReadSurfacePixel").map_err(library_error)? as c fn(
+                CPtr<raw.SDL_Surface>,
+                i32,
+                i32,
+                CPtr<u8>,
+                CPtr<u8>,
+                CPtr<u8>,
+                CPtr<u8>,
+            ): u8,
+            save_bmp: lib.symbol("SDL_SaveBMP").map_err(library_error)? as c fn(CPtr<raw.SDL_Surface>, CPtr<CChar>): u8,
+            load_bmp: lib.symbol("SDL_LoadBMP").map_err(library_error)? as c fn(CPtr<CChar>): CPtr<raw.SDL_Surface>,
+            poll_event: lib.symbol("SDL_PollEvent").map_err(library_error)? as c fn(CPtr<raw.SDL_Event>): u8,
+            push_event: lib.symbol("SDL_PushEvent").map_err(library_error)? as c fn(CPtr<raw.SDL_Event>): u8,
+            register_events: lib.symbol("SDL_RegisterEvents").map_err(library_error)? as c fn(i32): u32,
+            open_audio_device_stream: lib.symbol("SDL_OpenAudioDeviceStream").map_err(library_error)? as c fn(
+                u32,
+                CPtr<raw.SDL_AudioSpec>,
+                raw.SDL_AudioStreamCallback,
+                CPtr<CVoid>,
+            ): CPtr<raw.SDL_AudioStream>,
+            pause_audio_stream_device: lib.symbol("SDL_PauseAudioStreamDevice").map_err(library_error)? as c fn(
+                CPtr<raw.SDL_AudioStream>,
+            ): u8,
+            resume_audio_stream_device: lib.symbol("SDL_ResumeAudioStreamDevice").map_err(library_error)? as c fn(
+                CPtr<raw.SDL_AudioStream>,
+            ): u8,
+            create_audio_stream: lib.symbol("SDL_CreateAudioStream").map_err(library_error)? as c fn(
+                CPtr<raw.SDL_AudioSpec>,
+                CPtr<raw.SDL_AudioSpec>,
+            ): CPtr<raw.SDL_AudioStream>,
+            put_audio_stream_data: lib.symbol("SDL_PutAudioStreamData").map_err(library_error)? as c fn(
+                CPtr<raw.SDL_AudioStream>,
+                CPtr<CVoid>,
+                i32,
+            ): u8,
+            get_audio_stream_data: lib.symbol("SDL_GetAudioStreamData").map_err(library_error)? as c fn(
+                CPtr<raw.SDL_AudioStream>,
+                CPtr<CVoid>,
+                i32,
+            ): i32,
+            get_audio_stream_queued: lib.symbol("SDL_GetAudioStreamQueued").map_err(library_error)? as c fn(
+                CPtr<raw.SDL_AudioStream>,
+            ): i32,
+            flush_audio_stream: lib.symbol("SDL_FlushAudioStream").map_err(library_error)? as c fn(
+                CPtr<raw.SDL_AudioStream>,
+            ): u8,
+            destroy_audio_stream: lib.symbol("SDL_DestroyAudioStream").map_err(library_error)? as c fn(
+                CPtr<raw.SDL_AudioStream>,
+            ),
+        })
+    }
+
+    priv unsafe fn failure(&self): SdlError {
+        let detail = (self.get_error)()
+        SdlError.Native(if detail.is_null() { "unknown failure".to_string() } else { CStr.to_string(detail) })
+    }
+
+    priv unsafe fn check(&self, status: u8): Result<(), SdlError> {
+        if status != 0 {
+            Result.Ok(())
+        } else {
+            Result.Err(self.failure())
+        }
+    }
+}
+
+priv struct WindowRecord {
+    id: WindowId,
+    window: CPtr<raw.SDL_Window>,
+    renderer: CPtr<raw.SDL_Renderer>,
+}
+
+priv struct SurfaceRecord {
+    id: SurfaceId,
+    surface: CPtr<raw.SDL_Surface>,
+}
+
+priv struct TextureRecord {
+    id: TextureId,
+    window: WindowId,
+    texture: CPtr<raw.SDL_Texture>,
+    width: f32,
+    height: f32,
+}
+
+priv struct AudioRecord {
+    id: AudioId,
+    stream: CPtr<raw.SDL_AudioStream>,
+    input_frame: usize,
+    output_frame: usize,
+}
+
+// SDL owns these temporary UTF-8 bytes only until another event is polled.
+priv unsafe fn copy_event_text(source: CPtr<CChar>): Option<String> {
+    if source.is_null() {
+        return Option.None
+    }
+    let bytes = source as CPtr<u8>
+    let mut length: usize = 0
+    while length <= 65536 && *(bytes + length) != 0 {
+        length += 1
+    }
+    if length > 65536 {
+        return Option.None
+    }
+    let mut copy = List<u8>.with_capacity(length)
+    for i in 0..length {
+        copy.push(*(bytes + i))
+    }
+    Option.Some(String.from_utf8_lossy(copy.as_slice()))
+}
+
+priv fn dimensions(width: i32, height: i32): bool {
+    width > 0 && height > 0 && width <= 8192 && height <= 8192 && width as u64 * height as u64 <= 16777216
+}
+
+priv fn valid_pixel_region(rect: &raw.SDL_Rect): bool {
+    dimensions(rect.w, rect.h) && rect.x >= 0 && rect.y >= 0 && rect.x <= i32.MAX - rect.w && rect.y <= i32.MAX - rect.h
+}
+
+priv fn valid_text(input: str): bool {
+    !input.is_empty() && input.len() <= 4096 && !input.contains("\0")
+}
+
+priv fn valid_render_span(origin: f32, size: f32): bool {
+    // All whole pixels through 2^24 are representable in f32. Keep both
+    // edges inside that range for software and hardware renderers.
+    let boundary: f32 = 16777216.0
+    if !(origin >= -boundary && origin <= boundary && size >= 0.0) {
+        return false
+    }
+    if origin >= 0.0 {
+        span_contained(origin, size, boundary)
+    } else {
+        (size as f64) <= (boundary as f64) - (origin as f64)
+    }
+}
+
+priv fn valid_rect(rect: &raw.SDL_FRect): bool {
+    valid_render_span(rect.x, rect.w) && valid_render_span(rect.y, rect.h)
+}
+
+priv fn span_contained(origin: f32, extent: f32, limit: f32): bool {
+    // Subtract the larger term from the limit. Adding a tiny positive
+    // extent to an origin exactly on the far edge can round to that edge.
+    let larger = (if origin > extent { origin } else { extent }) as f64
+    let smaller = (if origin > extent { extent } else { origin }) as f64
+    smaller <= (limit as f64) - larger
+}
+
+priv unsafe fn token(): Result<u64, SdlError> {
+    if NEXT_TOKEN == u64.MAX {
+        return Result.Err(SdlError.Limit)
+    }
+    let value = NEXT_TOKEN
+    NEXT_TOKEN += 1
+    Result.Ok(value)
+}
+
+/// Owned SDL resources stay on the main thread. All handles are opaque and
+/// checked for stale or foreign use by their originating session.
+/// Owns native resources and releases outstanding children on drop.
+///
+/// ```
+/// use sdl3
+/// assert(unsafe { sdl3.Session.open_path("relative") }.is_err())
+/// ```
+struct Session {
+    priv library: Library,
+    priv api: Api,
+    priv wake_type: u32,
+    priv windows: List<WindowRecord>,
+    priv surfaces: List<SurfaceRecord>,
+    priv textures: List<TextureRecord>,
+    priv audio: List<AudioRecord>,
+}
+
+Session {
+    /// Caller is on the process main thread and has exclusive control over SDL init and quit.
+    /// Load the platform library and initialize the native implementation on the designated thread.
+    ///
+    /// ```
+    /// use sdl3.{SdlError, Session}
+    /// fn example(): Result<Session, SdlError> {
+    ///     unsafe { Session.open() }
+    /// }
+    /// ```
+    unsafe fn open(config: Config = Config.new()): Result<Session, SdlError> {
+        let name = match os {
+            Os.Windows => "SDL3.dll",
+            Os.MacOs => "libSDL3.0.dylib",
+            _ => "libSDL3.so.0",
+        }
+        Session.start(Library.open_system(name).map_err(library_error)?, config)
+    }
+
+    /// Main-thread contract as in open. The path must identify a trusted SDL3 library.
+    /// Load an explicitly trusted absolute library path with the same thread contract as open.
+    ///
+    /// ```
+    /// use sdl3
+    /// assert(unsafe { sdl3.Session.open_path("relative") }.is_err())
+    /// ```
+    unsafe fn open_path(path: str, config: Config = Config.new()): Result<Session, SdlError> {
+        Session.start(Library.open(path).map_err(library_error)?, config)
+    }
+
+    priv unsafe fn start(library: Library, config: Config): Result<Session, SdlError> {
+        if ACTIVE {
+            return Result.Err(SdlError.Active)
+        }
+        let api = Api.load(&library)?
+        let ver = (api.get_version)()
+        if ver < 3002000 || ver >= 4000000 {
+            return Result.Err(SdlError.Version)
+        }
+        let flags =
+            INIT_EVENTS | (if config.video { INIT_VIDEO } else { 0 }) | (if config.audio { INIT_AUDIO } else { 0 })
+        if (api.init)(flags) == 0 {
+            let failure = api.failure()
+            (api.quit)()
+            return Result.Err(failure)
+        }
+        let wake_type = (api.register_events)(1)
+        if wake_type == 0 || wake_type == u32.MAX {
+            let failure = api.failure()
+            (api.quit)()
+            return Result.Err(failure)
+        }
+        ACTIVE = true
+        Result.Ok(
+            Session {
+                library,
+                api,
+                wake_type,
+                windows: List.new(),
+                surfaces: List.new(),
+                textures: List.new(),
+                audio: List.new(),
+            },
+        )
+    }
+
+    /// Read the SDL elapsed clock in nanoseconds.
+    ///
+    /// ```
+    /// use sdl3.{SdlError, Session}
+    /// fn example(s: &Session): u64 {
+    ///     s.clock_ns()
+    /// }
+    /// ```
+    fn clock_ns(&self): u64 {
+        unsafe { (self.api.get_ticks_ns)() }
+    }
+
+    /// Create a window owned by the session, optionally hidden.
+    ///
+    /// ```
+    /// use sdl3.{SdlError, Session, WindowId}
+    /// fn example(s: &mut Session): Result<WindowId, SdlError> {
+    ///     s.create_window("Tool", 320, 200, hidden: true)
+    /// }
+    /// ```
+    fn create_window(&mut self, title: str, width: i32, height: i32, hidden: bool = false): Result<WindowId, SdlError> {
+        if !valid_text(title) || !dimensions(width, height) {
+            return Result.Err(SdlError.InvalidArgument)
+        }
+        if self.windows.len() >= 256 {
+            return Result.Err(SdlError.Limit)
+        }
+        unsafe {
+            let id = WindowId { token: token()? }
+            let title = CString.from(title)
+            let window = (self.api.create_window)(title.as_ptr(), width, height, if hidden { WINDOW_HIDDEN } else { 0 })
+            if window.is_null() {
+                return Result.Err(self.api.failure())
+            }
+            self.windows.push(WindowRecord { id, window, renderer: CPtr.null() })
+            Result.Ok(id)
+        }
+    }
+
+    priv fn locate_window(&self, id: WindowId): Result<usize, SdlError> {
+        for i in 0..self.windows.len() {
+            if self.windows[i].id == id {
+                return Result.Ok(i)
+            }
+        }
+        Result.Err(SdlError.InvalidHandle)
+    }
+
+    /// Get the native numeric ID used in typed event payloads.
+    ///
+    /// ```
+    /// use sdl3.{SdlError, Session, WindowId}
+    /// fn example(s: &Session, window: WindowId): Result<u32, SdlError> {
+    ///     s.window_number(window)
+    /// }
+    /// ```
+    fn window_number(&self, id: WindowId): Result<u32, SdlError> {
+        unsafe {
+            let handle = self.windows[self.locate_window(id)?].window
+            let id = (self.api.get_window_id)(handle)
+            if id == 0 {
+                Result.Err(self.api.failure())
+            } else {
+                Result.Ok(id)
+            }
+        }
+    }
+
+    /// Return the window’s current logical width and height.
+    ///
+    /// ```
+    /// use sdl3.{SdlError, Session, WindowId}
+    /// fn example(s: &Session, window: WindowId): Result<(i32, i32), SdlError> {
+    ///     s.size(window)
+    /// }
+    /// ```
+    fn size(&self, id: WindowId): Result<(i32, i32), SdlError> {
+        let mut width = 0
+        let mut height = 0
+        unsafe {
+            let window = self.windows[self.locate_window(id)?].window
+            self.api.check((self.api.get_window_size)(window, (&mut width) as CPtr<i32>, (&mut height) as CPtr<i32>))?
+        }
+        Result.Ok((width, height))
+    }
+
+    /// Close a window, invalidating its textures before destroying the renderer.
+    ///
+    /// ```
+    /// use sdl3.{SdlError, Session, WindowId}
+    /// fn example(s: &mut Session, window: WindowId): Result<(), SdlError> {
+    ///     s.close_window(window)
+    /// }
+    /// ```
+    fn close_window(&mut self, id: WindowId): Result<(), SdlError> {
+        let i = self.locate_window(id)?
+        let mut at = self.textures.len()
+        unsafe {
+            while at > 0 {
+                at -= 1
+                if self.textures[at].window == id {
+                    let entry = self.textures.remove(at)
+                    (self.api.destroy_texture)(entry.texture)
+                }
+            }
+            let entry = self.windows.remove(i)
+            if !entry.renderer.is_null() {
+                (self.api.destroy_renderer)(entry.renderer)
+            }
+            (self.api.destroy_window)(entry.window)
+        }
+        Result.Ok(())
+    }
+
+    /// Enable native text input and IME events for this window. Call when a
+    /// text field takes focus; some platforms may open a software keyboard.
+    ///
+    /// ```
+    /// use sdl3.{SdlError, Session, WindowId}
+    /// fn edit(s: &mut Session, window: WindowId): Result<(), SdlError> {
+    ///     s.start_text_input(window)
+    /// }
+    /// ```
+    fn start_text_input(&mut self, id: WindowId): Result<(), SdlError> {
+        let i = self.locate_window(id)?
+        unsafe { self.api.check((self.api.start_text_input)(self.windows[i].window)) }
+    }
+
+    /// Stop text/IME input when the field loses focus.
+    ///
+    /// ```
+    /// use sdl3.{SdlError, Session, WindowId}
+    /// fn end(s: &mut Session, window: WindowId): Result<(), SdlError> {
+    ///     s.stop_text_input(window)
+    /// }
+    /// ```
+    fn stop_text_input(&mut self, id: WindowId): Result<(), SdlError> {
+        let i = self.locate_window(id)?
+        unsafe { self.api.check((self.api.stop_text_input)(self.windows[i].window)) }
+    }
+
+    /// Whether this window is accepting text and IME input.
+    ///
+    /// ```
+    /// use sdl3.{SdlError, Session, WindowId}
+    /// fn active(s: &Session, window: WindowId): Result<bool, SdlError> {
+    ///     s.text_input_active(window)
+    /// }
+    /// ```
+    fn text_input_active(&self, id: WindowId): Result<bool, SdlError> {
+        let i = self.locate_window(id)?
+        unsafe { Result.Ok((self.api.text_input_active)(self.windows[i].window) != 0) }
+    }
+
+    /// Set the anchor rectangle and horizontal caret offset in window
+    /// coordinates so the OS can position candidate UI near the field.
+    ///
+    /// ```
+    /// use sdl3.{Rect, SdlError, Session, WindowId}
+    /// fn place(s: &mut Session, window: WindowId): Result<(), SdlError> {
+    ///     s.set_text_input_area(window, Rect { x: 8, y: 4, w: 240, h: 18 }, cursor: 15)
+    /// }
+    /// ```
+    fn set_text_input_area(&mut self, id: WindowId, area: Rect, cursor: i32 = 0): Result<(), SdlError> {
+        if area.w < 0 || area.h < 0 || cursor < 0 || cursor > area.w {
+            return Result.Err(SdlError.InvalidArgument)
+        }
+        let i = self.locate_window(id)?
+        unsafe {
+            self.api.check(
+                (self.api.set_text_input_area)(self.windows[i].window, (&area) as CPtr<raw.SDL_Rect>, cursor),
+            )
+        }
+    }
+
+    /// Attach a 2D renderer to the specified window.
+    ///
+    /// ```
+    /// use sdl3.{SdlError, Session, WindowId}
+    /// fn example(s: &mut Session, window: WindowId): Result<(), SdlError> {
+    ///     s.create_renderer(window, software: true)
+    /// }
+    /// ```
+    fn create_renderer(&mut self, id: WindowId, software: bool = false): Result<(), SdlError> {
+        let i = self.locate_window(id)?
+        unsafe {
+            if !self.windows[i].renderer.is_null() {
+                return Result.Ok(())
+            }
+            let name = CString.from("software")
+            let ptr = if software { name.as_ptr() } else { CPtr.null() }
+            let renderer = (self.api.create_renderer)(self.windows[i].window, ptr)
+            if renderer.is_null() {
+                return Result.Err(self.api.failure())
+            }
+            self.windows[i].renderer = renderer
+        }
+        Result.Ok(())
+    }
+
+    priv unsafe fn renderer(&self, id: WindowId): Result<CPtr<raw.SDL_Renderer>, SdlError> {
+        let pointer = self.windows[self.locate_window(id)?].renderer
+        if pointer.is_null() {
+            Result.Err(SdlError.InvalidHandle)
+        } else {
+            Result.Ok(pointer)
+        }
+    }
+
+    /// Clear the attached renderer with a solid color.
+    ///
+    /// ```
+    /// use sdl3.{Color, SdlError, Session, WindowId}
+    /// fn example(s: &mut Session, window: WindowId): Result<(), SdlError> {
+    ///     s.clear(window, Color.rgba(14, 23, 40))
+    /// }
+    /// ```
+    fn clear(&mut self, id: WindowId, color: Color): Result<(), SdlError> {
+        unsafe {
+            let renderer = self.renderer(id)?
+            self.api.check((self.api.set_render_draw_color)(renderer, color.r, color.g, color.b, color.a))?
+            self.api.check((self.api.render_clear)(renderer))
+        }
+    }
+
+    /// Draw a solid rectangle in logical renderer coordinates. Both edges
+    /// on each axis must be within ±16,777,216 pixels.
+    ///
+    /// ```
+    /// use sdl3.{Color, FRect, SdlError, Session, WindowId}
+    /// fn example(s: &mut Session, window: WindowId): Result<(), SdlError> {
+    ///     s.draw_rect(window, FRect { x: 1.0, y: 2.0, w: 3.0, h: 4.0 }, Color.rgba(238, 100, 53))
+    /// }
+    /// ```
+    fn draw_rect(&mut self, id: WindowId, rect: FRect, color: Color): Result<(), SdlError> {
+        if !valid_rect(&rect) {
+            return Result.Err(SdlError.InvalidArgument)
+        }
+        unsafe {
+            let renderer = self.renderer(id)?
+            self.api.check((self.api.set_render_draw_color)(renderer, color.r, color.g, color.b, color.a))?
+            self.api.check((self.api.render_fill_rect)(renderer, (&rect) as CPtr<raw.SDL_FRect>))
+        }
+    }
+
+    /// Present completed drawing for the window.
+    ///
+    /// ```
+    /// use sdl3.{SdlError, Session, WindowId}
+    /// fn example(s: &mut Session, window: WindowId): Result<(), SdlError> {
+    ///     s.present(window)
+    /// }
+    /// ```
+    fn present(&mut self, id: WindowId): Result<(), SdlError> {
+        unsafe { self.api.check((self.api.render_present)(self.renderer(id)?)) }
+    }
+
+    /// Allocate an owned offscreen RGBA8888 surface.
+    ///
+    /// ```
+    /// use sdl3.{SdlError, Session, SurfaceId}
+    /// fn example(s: &mut Session): Result<SurfaceId, SdlError> {
+    ///     s.create_surface(48, 24)
+    /// }
+    /// ```
+    fn create_surface(&mut self, width: i32, height: i32): Result<SurfaceId, SdlError> {
+        if !dimensions(width, height) {
+            return Result.Err(SdlError.InvalidArgument)
+        }
+        if self.surfaces.len() >= 256 {
+            return Result.Err(SdlError.Limit)
+        }
+        unsafe {
+            let id = SurfaceId { token: token()? }
+            let surface = (self.api.create_surface)(width, height, PIXEL_RGBA8888)
+            if surface.is_null() {
+                return Result.Err(self.api.failure())
+            }
+            self.surfaces.push(SurfaceRecord { id, surface })
+            Result.Ok(id)
+        }
+    }
+
+    priv fn locate_surface(&self, id: SurfaceId): Result<usize, SdlError> {
+        for i in 0..self.surfaces.len() {
+            if self.surfaces[i].id == id {
+                return Result.Ok(i)
+            }
+        }
+        Result.Err(SdlError.InvalidHandle)
+    }
+
+    /// Destroy an offscreen surface and invalidate its ID.
+    ///
+    /// ```
+    /// use sdl3.{SdlError, Session, SurfaceId}
+    /// fn example(s: &mut Session, surface: SurfaceId): Result<(), SdlError> {
+    ///     s.close_surface(surface)
+    /// }
+    /// ```
+    fn close_surface(&mut self, id: SurfaceId): Result<(), SdlError> {
+        let i = self.locate_surface(id)?
+        let entry = self.surfaces.remove(i)
+        unsafe { (self.api.destroy_surface)(entry.surface) }
+        Result.Ok(())
+    }
+
+    /// Fill all pixels of the surface with a mapped color.
+    ///
+    /// ```
+    /// use sdl3.{Color, SdlError, Session, SurfaceId}
+    /// fn example(s: &mut Session, surface: SurfaceId): Result<(), SdlError> {
+    ///     s.fill_surface(surface, Color.rgba(31, 123, 194))
+    /// }
+    /// ```
+    fn fill_surface(&mut self, id: SurfaceId, color: Color): Result<(), SdlError> {
+        unsafe {
+            let surface = self.surfaces[self.locate_surface(id)?].surface
+            let pixel = (self.api.map_surface_rgba)(surface, color.r, color.g, color.b, color.a)
+            self.api.check((self.api.fill_surface_rect)(surface, CPtr.null(), pixel))
+        }
+    }
+
+    /// Fill a rectangle of a CPU surface. SDL clips its right and bottom
+    /// edges to the surface; the origin must be nonnegative.
+    ///
+    /// ```
+    /// use sdl3.{Color, Rect, SdlError, Session, SurfaceId}
+    /// fn paint(s: &mut Session, surface: SurfaceId): Result<(), SdlError> {
+    ///     s.fill_surface_region(surface, Rect { x: 1, y: 1, w: 2, h: 2 }, Color.rgba(31, 123, 194))
+    /// }
+    /// ```
+    fn fill_surface_region(&mut self, id: SurfaceId, rect: Rect, color: Color): Result<(), SdlError> {
+        if !valid_pixel_region(&rect) {
+            return Result.Err(SdlError.InvalidArgument)
+        }
+        unsafe {
+            let surface = self.surfaces[self.locate_surface(id)?].surface
+            let pixel = (self.api.map_surface_rgba)(surface, color.r, color.g, color.b, color.a)
+            self.api.check((self.api.fill_surface_rect)(surface, (&rect) as CPtr<raw.SDL_Rect>, pixel))
+        }
+    }
+
+    /// Read one pixel and copy its RGBA channels.
+    ///
+    /// ```
+    /// use sdl3.{Color, SdlError, Session, SurfaceId}
+    /// fn example(s: &Session, surface: SurfaceId): Result<Color, SdlError> {
+    ///     s.pixel(surface, 3, 2)
+    /// }
+    /// ```
+    fn pixel(&self, id: SurfaceId, x: i32, y: i32): Result<Color, SdlError> {
+        let mut color = Color.rgba(0, 0, 0, 0)
+        unsafe {
+            let surface = self.surfaces[self.locate_surface(id)?].surface
+            self.api.check(
+                (self.api.read_surface_pixel)(
+                    surface,
+                    x,
+                    y,
+                    (&mut color.r) as CPtr<u8>,
+                    (&mut color.g) as CPtr<u8>,
+                    (&mut color.b) as CPtr<u8>,
+                    (&mut color.a) as CPtr<u8>,
+                ),
+            )?
+        }
+        Result.Ok(color)
+    }
+
+    /// Write BMP bytes to the caller’s explicit local path.
+    ///
+    /// ```
+    /// use sdl3.{SdlError, Session, SurfaceId}
+    /// fn example(s: &Session, surface: SurfaceId): Result<(), SdlError> {
+    ///     s.save_bmp(surface, "export.bmp")
+    /// }
+    /// ```
+    fn save_bmp(&self, id: SurfaceId, path: str): Result<(), SdlError> {
+        if !valid_text(path) {
+            return Result.Err(SdlError.InvalidArgument)
+        }
+        let file = CString.from(path)
+        unsafe {
+            let surface = self.surfaces[self.locate_surface(id)?].surface
+            self.api.check((self.api.save_bmp)(surface, file.as_ptr()))
+        }
+    }
+
+    /// Loads a local, trusted BMP file through SDL's native decoder.
+    /// Decode a trusted local BMP into a new owned surface.
+    ///
+    /// ```
+    /// use sdl3.{SdlError, Session, SurfaceId}
+    /// fn example(s: &mut Session): Result<SurfaceId, SdlError> {
+    ///     s.load_bmp("input.bmp")
+    /// }
+    /// ```
+    fn load_bmp(&mut self, path: str): Result<SurfaceId, SdlError> {
+        if !valid_text(path) {
+            return Result.Err(SdlError.InvalidArgument)
+        }
+        if self.surfaces.len() >= 256 {
+            return Result.Err(SdlError.Limit)
+        }
+        let file = CString.from(path)
+        unsafe {
+            let id = SurfaceId { token: token()? }
+            let surface = (self.api.load_bmp)(file.as_ptr())
+            if surface.is_null() {
+                return Result.Err(self.api.failure())
+            }
+            self.surfaces.push(SurfaceRecord { id, surface })
+            Result.Ok(id)
+        }
+    }
+
+    /// Upload a copy of the surface for the window’s renderer.
+    ///
+    /// ```
+    /// use sdl3.{SdlError, Session, SurfaceId, TextureId, WindowId}
+    /// fn example(s: &mut Session, window: WindowId, surface: SurfaceId): Result<TextureId, SdlError> {
+    ///     s.texture(window, surface)
+    /// }
+    /// ```
+    fn texture(&mut self, window: WindowId, surface: SurfaceId): Result<TextureId, SdlError> {
+        if self.textures.len() >= 256 {
+            return Result.Err(SdlError.Limit)
+        }
+        unsafe {
+            let renderer = self.renderer(window)?
+            let surface = self.surfaces[self.locate_surface(surface)?].surface
+            let id = TextureId { token: token()? }
+            let texture = (self.api.create_texture_from_surface)(renderer, surface)
+            if texture.is_null() {
+                return Result.Err(self.api.failure())
+            }
+            let mut width: f32 = 0.0
+            let mut height: f32 = 0.0
+            let size = (self.api.texture_size)(texture, (&mut width) as CPtr<f32>, (&mut height) as CPtr<f32>)
+            if let Result.Err(failure) = self.api.check(size) {
+                (self.api.destroy_texture)(texture)
+                return Result.Err(failure)
+            }
+            if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+                (self.api.destroy_texture)(texture)
+                return Result.Err(SdlError.Native("SDL returned invalid texture dimensions".to_string()))
+            }
+            self.textures.push(TextureRecord { id, window, texture, width, height })
+            Result.Ok(id)
+        }
+    }
+
+    priv fn locate_texture(&self, id: TextureId): Result<usize, SdlError> {
+        for i in 0..self.textures.len() {
+            if self.textures[i].id == id {
+                return Result.Ok(i)
+            }
+        }
+        Result.Err(SdlError.InvalidHandle)
+    }
+
+    /// Draw a texture within the specified destination rectangle. Both
+    /// edges on each axis must be within ±16,777,216 logical pixels.
+    ///
+    /// ```
+    /// use sdl3.{FRect, SdlError, Session, TextureId}
+    /// fn example(s: &mut Session, texture: TextureId): Result<(), SdlError> {
+    ///     s.draw_texture(texture, FRect { x: 2.0, y: 2.0, w: 32.0, h: 16.0 })
+    /// }
+    /// ```
+    fn draw_texture(&mut self, id: TextureId, rect: FRect): Result<(), SdlError> {
+        if !valid_rect(&rect) {
+            return Result.Err(SdlError.InvalidArgument)
+        }
+        let at = self.locate_texture(id)?
+        unsafe {
+            let renderer = self.renderer(self.textures[at].window)?
+            self.api.check(
+                (self.api.render_texture)(
+                    renderer,
+                    self.textures[at].texture,
+                    CPtr.null(),
+                    (&rect) as CPtr<raw.SDL_FRect>,
+                ),
+            )
+        }
+    }
+
+    /// Draw a source rectangle in texture pixels to a destination rectangle
+    /// in renderer coordinates. A source rectangle outside its texture is
+    /// rejected instead of being clipped. Destination edges follow the same
+    /// coordinate bounds as `draw_texture`.
+    ///
+    /// ```
+    /// use sdl3.{FRect, SdlError, Session, TextureId}
+    /// fn draw_icon(s: &mut Session, atlas: TextureId): Result<(), SdlError> {
+    ///     let tile = FRect { x: 16.0, y: 0.0, w: 16.0, h: 16.0 }
+    ///     let dest = FRect { x: 12.0, y: 8.0, w: 32.0, h: 32.0 }
+    ///     s.draw_texture_region(atlas, tile, dest)
+    /// }
+    /// ```
+    fn draw_texture_region(&mut self, id: TextureId, source: FRect, dest: FRect): Result<(), SdlError> {
+        if !valid_rect(&source)
+            || !valid_rect(&dest)
+            || source.x < 0.0
+            || source.y < 0.0
+            || source.w <= 0.0
+            || source.h <= 0.0 {
+            return Result.Err(SdlError.InvalidArgument)
+        }
+        let at = self.locate_texture(id)?
+        let entry = &self.textures[at]
+        if !span_contained(source.x, source.w, entry.width) || !span_contained(source.y, source.h, entry.height) {
+            return Result.Err(SdlError.InvalidArgument)
+        }
+        unsafe {
+            let renderer = self.renderer(entry.window)?
+            self.api.check(
+                (self.api.render_texture)(
+                    renderer,
+                    entry.texture,
+                    (&source) as CPtr<raw.SDL_FRect>,
+                    (&dest) as CPtr<raw.SDL_FRect>,
+                ),
+            )
+        }
+    }
+
+    /// Copy a rectangle of the current renderer backbuffer into an owned
+    /// CPU surface. Coordinates are physical output pixels; SDL clips the
+    /// requested region to the viewport. Read after drawing and before
+    /// `present`. This is a synchronous readback for screenshots and tests,
+    /// not a fast per-frame transfer.
+    ///
+    /// ```
+    /// use sdl3.{Rect, SdlError, Session, SurfaceId, WindowId}
+    /// fn screenshot(s: &mut Session, window: WindowId): Result<SurfaceId, SdlError> {
+    ///     s.capture_region(window, Rect { x: 0, y: 0, w: 160, h: 90 })
+    /// }
+    /// ```
+    fn capture_region(&mut self, id: WindowId, region: Rect): Result<SurfaceId, SdlError> {
+        if !valid_pixel_region(&region) {
+            return Result.Err(SdlError.InvalidArgument)
+        }
+        if self.surfaces.len() >= 256 {
+            return Result.Err(SdlError.Limit)
+        }
+        unsafe {
+            let renderer = self.renderer(id)?
+            let surface_id = SurfaceId { token: token()? }
+            let surface = (self.api.read_pixels)(renderer, (&region) as CPtr<raw.SDL_Rect>)
+            if surface.is_null() {
+                return Result.Err(self.api.failure())
+            }
+            self.surfaces.push(SurfaceRecord { id: surface_id, surface })
+            Result.Ok(surface_id)
+        }
+    }
+
+    /// Release a native texture before its renderer closes.
+    ///
+    /// ```
+    /// use sdl3.{SdlError, Session, TextureId}
+    /// fn example(s: &mut Session, texture: TextureId): Result<(), SdlError> {
+    ///     s.close_texture(texture)
+    /// }
+    /// ```
+    fn close_texture(&mut self, id: TextureId): Result<(), SdlError> {
+        let i = self.locate_texture(id)?
+        let entry = self.textures.remove(i)
+        unsafe { (self.api.destroy_texture)(entry.texture) }
+        Result.Ok(())
+    }
+
+    /// Post a small application event to this session’s SDL event type.
+    ///
+    /// ```
+    /// use sdl3.{SdlError, Session}
+    /// fn example(s: &mut Session): Result<(), SdlError> {
+    ///     s.push_wake(73)
+    /// }
+    /// ```
+    fn push_wake(&mut self, code: i32): Result<(), SdlError> {
+        unsafe {
+            let mut raw = raw.SDL_Event { padding: [0; 128] }
+            raw.user = raw.SDL_UserEvent {
+                kind: self.wake_type,
+                reserved: 0,
+                timestamp: 0,
+                window_id: 0,
+                code,
+                data1: CPtr.null(),
+                data2: CPtr.null(),
+            }
+            let _ = (self.api.clear_error)()
+            self.api.check((self.api.push_event)((&mut raw) as CPtr<raw.SDL_Event>))
+        }
+    }
+
+    /// Borrow the session and drain at most `limit` events. Numeric events
+    /// do not allocate. Create a new iterator to poll again after it empties.
+    ///
+    /// ```
+    /// use sdl3.{Event, Session}
+    /// fn has_quit(sdl: &mut Session): bool {
+    ///     for event in sdl.events() {
+    ///         if let Event.Quit = event {
+    ///             return true
+    ///         }
+    ///     }
+    ///     false
+    /// }
+    /// ```
+    fn events(&mut self, limit: usize = 256): Events<&mut Session> {
+        Events { session: &mut *self, remaining: limit }
+    }
+
+    /// Pull one typed event, or None when no event is available.
+    ///
+    /// ```
+    /// use sdl3.{Event, SdlError, Session}
+    /// fn example(s: &mut Session): Option<Event> {
+    ///     s.next_event()
+    /// }
+    /// ```
+    fn next_event(&mut self): Option<Event> {
+        unsafe {
+            let mut item = raw.SDL_Event { padding: [0; 128] }
+            if (self.api.poll_event)((&mut item) as CPtr<raw.SDL_Event>) == 0 {
+                return Option.None
+            }
+            let kind = item.kind
+            let value = if kind == self.wake_type {
+                Event.Wake(item.user.code)
+            } else {
+                match kind {
+                    0x100 => Event.Quit,
+                    0x206 => {
+                        let info = item.window
+                        Event.Resized(info.window_id, info.data1, info.data2)
+                    }
+                    0x207 => {
+                        let info = item.window
+                        Event.PixelSize(info.window_id, info.data1, info.data2)
+                    }
+                    0x20e | 0x20f => Event.Focus { window: item.window.window_id, focused: kind == 0x20e },
+                    0x210 => Event.WindowClose(item.window.window_id),
+                    0x302 => {
+                        let info = item.edit
+                        if let Option.Some(text) = copy_event_text(info.text) {
+                            Event.Composition { window: info.window_id, text, start: info.start, length: info.length }
+                        } else {
+                            Event.Other(kind)
+                        }
+                    }
+                    0x303 => {
+                        let info = item.text
+                        if let Option.Some(text) = copy_event_text(info.text) {
+                            Event.Text { window: info.window_id, text }
+                        } else {
+                            Event.Other(kind)
+                        }
+                    }
+                    0x300 | 0x301 => {
+                        let info = item.key
+                        Event.Key {
+                            window: info.window_id,
+                            scancode: info.scancode,
+                            key: info.key,
+                            modifiers: info.mod,
+                            pressed: info.down != 0,
+                            repeat: info.repeat != 0,
+                        }
+                    }
+                    0x400 => {
+                        let info = item.motion
+                        Event.Pointer { window: info.window_id, x: info.x, y: info.y, dx: info.xrel, dy: info.yrel }
+                    }
+                    0x401 | 0x402 => {
+                        let info = item.button
+                        Event.MouseButton {
+                            window: info.window_id,
+                            button: info.button,
+                            pressed: info.down != 0,
+                            clicks: info.clicks,
+                            x: info.x,
+                            y: info.y,
+                        }
+                    }
+                    0x403 => {
+                        let info = item.wheel
+                        let sign: f32 = if info.direction == 1 { -1.0 } else { 1.0 }
+                        Event.Wheel {
+                            window: info.window_id,
+                            dx: sign * info.x,
+                            dy: sign * info.y,
+                            pointer_x: info.mouse_x,
+                            pointer_y: info.mouse_y,
+                        }
+                    }
+                    _ => Event.Other(kind),
+                }
+            }
+            Option.Some(value)
+        }
+    }
+
+    /// Open a paused playback stream on SDL’s default device. Queue interleaved
+    /// little-endian PCM16 with write_audio, then resume playback explicitly.
+    ///
+    /// ```
+    /// use sdl3.{AudioId, SdlError, Session}
+    /// fn playback(sdl: &mut Session): Result<AudioId, SdlError> {
+    ///     let output = sdl.playback_stream(48000, 2)?
+    ///     sdl.resume_playback(output)?
+    ///     Result.Ok(output)
+    /// }
+    /// ```
+    fn playback_stream(&mut self, rate: i32, channels: i32): Result<AudioId, SdlError> {
+        if rate < 8000 || rate > 192000 || channels < 1 || channels > 8 {
+            return Result.Err(SdlError.InvalidArgument)
+        }
+        if self.audio.len() >= 256 {
+            return Result.Err(SdlError.Limit)
+        }
+        let spec = raw.SDL_AudioSpec { format: AUDIO_S16LE, channels, freq: rate }
+        unsafe {
+            let id = AudioId { token: token()? }
+            let no_callback = CPtr<CVoid>.null() as raw.SDL_AudioStreamCallback
+            let stream = (self.api.open_audio_device_stream)(
+                u32.MAX,
+                (&spec) as CPtr<raw.SDL_AudioSpec>,
+                no_callback,
+                CPtr.null(),
+            )
+            if stream.is_null() {
+                return Result.Err(self.api.failure())
+            }
+            self.audio.push(AudioRecord { id, stream, input_frame: channels as usize * 2, output_frame: 0 })
+            Result.Ok(id)
+        }
+    }
+
+    /// Resume a stream attached to a playback device; a conversion-only stream is rejected.
+    ///
+    /// ```
+    /// use sdl3.{AudioId, SdlError, Session}
+    /// fn resume(sdl: &mut Session, stream: AudioId): Result<(), SdlError> {
+    ///     sdl.resume_playback(stream)
+    /// }
+    /// ```
+    fn resume_playback(&mut self, id: AudioId): Result<(), SdlError> {
+        let at = self.locate_audio(id)?
+        if self.audio[at].output_frame != 0 {
+            return Result.Err(SdlError.InvalidArgument)
+        }
+        unsafe { self.api.check((self.api.resume_audio_stream_device)(self.audio[at].stream)) }
+    }
+
+    /// Pause a stream attached to a playback device without discarding queued audio.
+    ///
+    /// ```
+    /// use sdl3.{AudioId, SdlError, Session}
+    /// fn pause(sdl: &mut Session, stream: AudioId): Result<(), SdlError> {
+    ///     sdl.pause_playback(stream)
+    /// }
+    /// ```
+    fn pause_playback(&mut self, id: AudioId): Result<(), SdlError> {
+        let at = self.locate_audio(id)?
+        if self.audio[at].output_frame != 0 {
+            return Result.Err(SdlError.InvalidArgument)
+        }
+        unsafe { self.api.check((self.api.pause_audio_stream_device)(self.audio[at].stream)) }
+    }
+
+    /// Standalone conversion stream for interleaved little-endian PCM16.
+    /// Create a standalone little-endian PCM16 conversion stream.
+    ///
+    /// ```
+    /// use sdl3.{AudioId, SdlError, Session}
+    /// fn example(s: &mut Session): Result<AudioId, SdlError> {
+    ///     s.audio_stream(48000, 1, 44100, 2)
+    /// }
+    /// ```
+    fn audio_stream(&mut self, input_rate: i32, input_channels: i32, output_rate: i32, output_channels: i32): Result<
+        AudioId,
+        SdlError,
+    > {
+        if input_rate < 8000
+            || input_rate > 192000
+            || output_rate < 8000
+            || output_rate > 192000
+            || input_channels < 1
+            || input_channels > 8
+            || output_channels < 1
+            || output_channels > 8 {
+            return Result.Err(SdlError.InvalidArgument)
+        }
+        if self.audio.len() >= 256 {
+            return Result.Err(SdlError.Limit)
+        }
+        let src = raw.SDL_AudioSpec { format: AUDIO_S16LE, channels: input_channels, freq: input_rate }
+        let dst = raw.SDL_AudioSpec { format: AUDIO_S16LE, channels: output_channels, freq: output_rate }
+        unsafe {
+            let id = AudioId { token: token()? }
+            let stream = (self.api.create_audio_stream)(
+                (&src) as CPtr<raw.SDL_AudioSpec>,
+                (&dst) as CPtr<raw.SDL_AudioSpec>,
+            )
+            if stream.is_null() {
+                return Result.Err(self.api.failure())
+            }
+            self.audio.push(
+                AudioRecord {
+                    id,
+                    stream,
+                    input_frame: input_channels as usize * 2,
+                    output_frame: output_channels as usize * 2,
+                },
+            )
+            Result.Ok(id)
+        }
+    }
+
+    priv fn locate_audio(&self, id: AudioId): Result<usize, SdlError> {
+        for i in 0..self.audio.len() {
+            if self.audio[i].id == id {
+                return Result.Ok(i)
+            }
+        }
+        Result.Err(SdlError.InvalidHandle)
+    }
+
+    /// Queue a bounded, frame-aligned little-endian PCM16 chunk.
+    ///
+    /// ```
+    /// use sdl3.{AudioId, SdlError, Session}
+    /// fn example(s: &mut Session, stream: AudioId): Result<(), SdlError> {
+    ///     s.write_audio(stream, List.from([0 as u8, 0]).as_slice())
+    /// }
+    /// ```
+    fn write_audio(&mut self, id: AudioId, bytes: [u8]): Result<(), SdlError> {
+        let at = self.locate_audio(id)?
+        if bytes.len() > 1048576 {
+            return Result.Err(SdlError.Limit)
+        }
+        if bytes.len() % self.audio[at].input_frame != 0 {
+            return Result.Err(SdlError.InvalidArgument)
+        }
+        if bytes.is_empty() {
+            return Result.Ok(())
+        }
+        unsafe {
+            let stream = self.audio[at].stream
+            let queued = (self.api.get_audio_stream_queued)(stream)
+            if queued < 0 {
+                return Result.Err(self.api.failure())
+            }
+            if queued as usize + bytes.len() > 8388608 {
+                return Result.Err(SdlError.Limit)
+            }
+            self.api.check((self.api.put_audio_stream_data)(stream, (&bytes[0]) as CPtr<CVoid>, bytes.len() as i32))
+        }
+    }
+
+    /// Flush queued input so the final conversion frames become readable.
+    ///
+    /// ```
+    /// use sdl3.{AudioId, SdlError, Session}
+    /// fn example(s: &mut Session, stream: AudioId): Result<(), SdlError> {
+    ///     s.flush_audio(stream)
+    /// }
+    /// ```
+    fn flush_audio(&mut self, id: AudioId): Result<(), SdlError> {
+        let at = self.locate_audio(id)?
+        unsafe { self.api.check((self.api.flush_audio_stream)(self.audio[at].stream)) }
+    }
+
+    /// Read up to a frame-aligned number of converted PCM16 bytes.
+    ///
+    /// ```
+    /// use sdl3.{AudioId, SdlError, Session}
+    /// fn example(s: &mut Session, stream: AudioId): Result<List<u8>, SdlError> {
+    ///     s.take_audio(stream, 512)
+    /// }
+    /// ```
+    fn take_audio(&mut self, id: AudioId, limit: usize): Result<List<u8>, SdlError> {
+        let at = self.locate_audio(id)?
+        if limit > 1048576 {
+            return Result.Err(SdlError.Limit)
+        }
+        if self.audio[at].output_frame == 0 || limit % self.audio[at].output_frame != 0 {
+            return Result.Err(SdlError.InvalidArgument)
+        }
+        let mut bytes = List<u8>.new()
+        if limit == 0 {
+            return Result.Ok(bytes)
+        }
+        bytes.resize(limit, 0)
+        unsafe {
+            let got = (self.api.get_audio_stream_data)(
+                self.audio[at].stream,
+                (&mut bytes[0]) as CPtr<CVoid>,
+                limit as i32,
+            )
+            if got < 0 {
+                return Result.Err(self.api.failure())
+            }
+            bytes.truncate(got as usize)
+        }
+        Result.Ok(bytes)
+    }
+
+    /// Destroy an in-memory conversion stream.
+    ///
+    /// ```
+    /// use sdl3.{AudioId, SdlError, Session}
+    /// fn example(s: &mut Session, stream: AudioId): Result<(), SdlError> {
+    ///     s.close_audio(stream)
+    /// }
+    /// ```
+    fn close_audio(&mut self, id: AudioId): Result<(), SdlError> {
+        let i = self.locate_audio(id)?
+        let entry = self.audio.remove(i)
+        unsafe { (self.api.destroy_audio_stream)(entry.stream) }
+        Result.Ok(())
+    }
+}
+
+Session : Drop {
+    fn drop(&mut self) {
+        unsafe {
+            for audio in self.audio.iter() {
+                (self.api.destroy_audio_stream)(audio.stream)
+            }
+            for texture in self.textures.iter() {
+                (self.api.destroy_texture)(texture.texture)
+            }
+            for window in self.windows.iter() {
+                if !window.renderer.is_null() {
+                    (self.api.destroy_renderer)(window.renderer)
+                }
+                (self.api.destroy_window)(window.window)
+            }
+            for surface in self.surfaces.iter() {
+                (self.api.destroy_surface)(surface.surface)
+            }
+            (self.api.quit)()
+            ACTIVE = false
+        }
+    }
+}
+
+test "SDL 3.2 event and audio layouts" {
+    assert_eq(raw.SDL_Rect.size(), 16)?
+    assert_eq(raw.SDL_Rect.align(), 4)?
+    assert_eq(raw.SDL_Rect.fields[0].offset, 0)?
+    assert_eq(raw.SDL_Rect.fields[1].offset, 4)?
+    assert_eq(raw.SDL_Rect.fields[2].offset, 8)?
+    assert_eq(raw.SDL_Rect.fields[3].offset, 12)?
+    assert_eq(raw.SDL_FRect.size(), 16)?
+    assert_eq(raw.SDL_FRect.align(), 4)?
+    assert_eq(raw.SDL_FRect.fields[0].offset, 0)?
+    assert_eq(raw.SDL_FRect.fields[1].offset, 4)?
+    assert_eq(raw.SDL_FRect.fields[2].offset, 8)?
+    assert_eq(raw.SDL_FRect.fields[3].offset, 12)?
+    assert_eq(raw.SDL_AudioSpec.size(), 12)?
+    assert_eq(raw.SDL_AudioSpec.align(), 4)?
+    assert_eq(raw.SDL_AudioSpec.fields[0].offset, 0)?
+    assert_eq(raw.SDL_AudioSpec.fields[1].offset, 4)?
+    assert_eq(raw.SDL_AudioSpec.fields[2].offset, 8)?
+    assert_eq(raw.SDL_WindowEvent.size(), 32)?
+    assert_eq(raw.SDL_WindowEvent.align(), 8)?
+    assert_eq(raw.SDL_WindowEvent.fields[0].offset, 0)?
+    assert_eq(raw.SDL_WindowEvent.fields[1].offset, 4)?
+    assert_eq(raw.SDL_WindowEvent.fields[2].offset, 8)?
+    assert_eq(raw.SDL_WindowEvent.fields[3].offset, 16)?
+    assert_eq(raw.SDL_WindowEvent.fields[4].offset, 20)?
+    assert_eq(raw.SDL_WindowEvent.fields[5].offset, 24)?
+    assert_eq(raw.SDL_KeyboardEvent.size(), 40)?
+    assert_eq(raw.SDL_KeyboardEvent.align(), 8)?
+    assert_eq(raw.SDL_KeyboardEvent.fields[0].offset, 0)?
+    assert_eq(raw.SDL_KeyboardEvent.fields[1].offset, 4)?
+    assert_eq(raw.SDL_KeyboardEvent.fields[2].offset, 8)?
+    assert_eq(raw.SDL_KeyboardEvent.fields[3].offset, 16)?
+    assert_eq(raw.SDL_KeyboardEvent.fields[4].offset, 20)?
+    assert_eq(raw.SDL_KeyboardEvent.fields[5].offset, 24)?
+    assert_eq(raw.SDL_KeyboardEvent.fields[6].offset, 28)?
+    assert_eq(raw.SDL_KeyboardEvent.fields[7].offset, 32)?
+    assert_eq(raw.SDL_KeyboardEvent.fields[8].offset, 34)?
+    assert_eq(raw.SDL_KeyboardEvent.fields[9].offset, 36)?
+    assert_eq(raw.SDL_KeyboardEvent.fields[10].offset, 37)?
+    assert_eq(raw.SDL_MouseMotionEvent.size(), 48)?
+    assert_eq(raw.SDL_MouseMotionEvent.align(), 8)?
+    assert_eq(raw.SDL_MouseMotionEvent.fields[0].offset, 0)?
+    assert_eq(raw.SDL_MouseMotionEvent.fields[1].offset, 4)?
+    assert_eq(raw.SDL_MouseMotionEvent.fields[2].offset, 8)?
+    assert_eq(raw.SDL_MouseMotionEvent.fields[3].offset, 16)?
+    assert_eq(raw.SDL_MouseMotionEvent.fields[4].offset, 20)?
+    assert_eq(raw.SDL_MouseMotionEvent.fields[5].offset, 24)?
+    assert_eq(raw.SDL_MouseMotionEvent.fields[6].offset, 28)?
+    assert_eq(raw.SDL_MouseMotionEvent.fields[7].offset, 32)?
+    assert_eq(raw.SDL_MouseMotionEvent.fields[8].offset, 36)?
+    assert_eq(raw.SDL_MouseMotionEvent.fields[9].offset, 40)?
+    assert_eq(raw.SDL_MouseButtonEvent.size(), 40)?
+    assert_eq(raw.SDL_MouseButtonEvent.align(), 8)?
+    assert_eq(raw.SDL_MouseButtonEvent.fields[0].offset, 0)?
+    assert_eq(raw.SDL_MouseButtonEvent.fields[1].offset, 4)?
+    assert_eq(raw.SDL_MouseButtonEvent.fields[2].offset, 8)?
+    assert_eq(raw.SDL_MouseButtonEvent.fields[3].offset, 16)?
+    assert_eq(raw.SDL_MouseButtonEvent.fields[4].offset, 20)?
+    assert_eq(raw.SDL_MouseButtonEvent.fields[5].offset, 24)?
+    assert_eq(raw.SDL_MouseButtonEvent.fields[6].offset, 25)?
+    assert_eq(raw.SDL_MouseButtonEvent.fields[7].offset, 26)?
+    assert_eq(raw.SDL_MouseButtonEvent.fields[8].offset, 27)?
+    assert_eq(raw.SDL_MouseButtonEvent.fields[9].offset, 28)?
+    assert_eq(raw.SDL_MouseButtonEvent.fields[10].offset, 32)?
+    assert_eq(raw.SDL_MouseWheelEvent.size(), 48)?
+    assert_eq(raw.SDL_MouseWheelEvent.align(), 8)?
+    assert_eq(raw.SDL_MouseWheelEvent.fields[0].offset, 0)?
+    assert_eq(raw.SDL_MouseWheelEvent.fields[1].offset, 4)?
+    assert_eq(raw.SDL_MouseWheelEvent.fields[2].offset, 8)?
+    assert_eq(raw.SDL_MouseWheelEvent.fields[3].offset, 16)?
+    assert_eq(raw.SDL_MouseWheelEvent.fields[4].offset, 20)?
+    assert_eq(raw.SDL_MouseWheelEvent.fields[5].offset, 24)?
+    assert_eq(raw.SDL_MouseWheelEvent.fields[6].offset, 28)?
+    assert_eq(raw.SDL_MouseWheelEvent.fields[7].offset, 32)?
+    assert_eq(raw.SDL_MouseWheelEvent.fields[8].offset, 36)?
+    assert_eq(raw.SDL_MouseWheelEvent.fields[9].offset, 40)?
+    assert_eq(raw.SDL_TextInputEvent.size(), 32)?
+    assert_eq(raw.SDL_TextInputEvent.align(), 8)?
+    assert_eq(raw.SDL_TextInputEvent.fields[0].offset, 0)?
+    assert_eq(raw.SDL_TextInputEvent.fields[1].offset, 4)?
+    assert_eq(raw.SDL_TextInputEvent.fields[2].offset, 8)?
+    assert_eq(raw.SDL_TextInputEvent.fields[3].offset, 16)?
+    assert_eq(raw.SDL_TextInputEvent.fields[4].offset, 24)?
+    assert_eq(raw.SDL_TextEditingEvent.size(), 40)?
+    assert_eq(raw.SDL_TextEditingEvent.align(), 8)?
+    assert_eq(raw.SDL_TextEditingEvent.fields[0].offset, 0)?
+    assert_eq(raw.SDL_TextEditingEvent.fields[1].offset, 4)?
+    assert_eq(raw.SDL_TextEditingEvent.fields[2].offset, 8)?
+    assert_eq(raw.SDL_TextEditingEvent.fields[3].offset, 16)?
+    assert_eq(raw.SDL_TextEditingEvent.fields[4].offset, 24)?
+    assert_eq(raw.SDL_TextEditingEvent.fields[5].offset, 32)?
+    assert_eq(raw.SDL_TextEditingEvent.fields[6].offset, 36)?
+    assert_eq(raw.SDL_UserEvent.size(), 40)?
+    assert_eq(raw.SDL_UserEvent.align(), 8)?
+    assert_eq(raw.SDL_UserEvent.fields[0].offset, 0)?
+    assert_eq(raw.SDL_UserEvent.fields[1].offset, 4)?
+    assert_eq(raw.SDL_UserEvent.fields[2].offset, 8)?
+    assert_eq(raw.SDL_UserEvent.fields[3].offset, 16)?
+    assert_eq(raw.SDL_UserEvent.fields[4].offset, 20)?
+    assert_eq(raw.SDL_UserEvent.fields[5].offset, 24)?
+    assert_eq(raw.SDL_UserEvent.fields[6].offset, 32)?
+    assert_eq(raw.SDL_Event.size(), 128)?
+    assert_eq(raw.SDL_Event.align(), 8)?
+    assert_eq(raw.SDL_Event.fields[0].offset, 0)?
+    assert_eq(raw.SDL_Event.fields[1].offset, 0)?
+    assert_eq(raw.SDL_Event.fields[2].offset, 0)?
+    assert_eq(raw.SDL_Event.fields[3].offset, 0)?
+    assert_eq(raw.SDL_Event.fields[4].offset, 0)?
+    assert_eq(raw.SDL_Event.fields[5].offset, 0)?
+    assert_eq(raw.SDL_Event.fields[6].offset, 0)?
+    assert_eq(raw.SDL_Event.fields[7].offset, 0)?
+    assert_eq(raw.SDL_Event.fields[8].offset, 0)?
+    assert_eq(raw.SDL_Event.fields[9].offset, 0)?
+    unsafe { assert(Session.open_path("relative").is_err())? }
+}

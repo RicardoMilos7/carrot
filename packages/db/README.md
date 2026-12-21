@@ -40,6 +40,8 @@ What it has:
 - `FromValue`, `FromRow`, `#[Table]`, `#[Column]`: reflection-based row decoding into structs.
 - `Migration`, `Migrator`, `load_migrations`, `create_migration_files`, and `run_migrate_cli`: versioned up/down SQL
   migrations with normalized SHA-256 checksums, a tracking table, and a CLI runner.
+- `capture_schema` and the migration CLI's `schema` command capture sorted table and column names from the
+  active schema. Save the versioned text next to migrations; regenerate it after a migration changes names.
 
 ## Query builder, `FromRow`, and migrations example
 
@@ -80,3 +82,26 @@ fn main(): Result<()> {
     Result.Ok(())
 }
 ```
+
+
+## Compile-time SQL name checking
+
+Capture the schema after applying migrations (the migration CLI's `schema` command prints it to stdout).
+Check the snapshot into your application and embed it into each query module:
+
+```carrot
+use db.{Dialect, check_sql}
+
+const SCHEMA: str = "carrot-schema-v1\tsqlite\nnotes\tbody\nnotes\tid\n"
+const FIND_NOTE: str = check_sql(SCHEMA, "SELECT body FROM notes WHERE id = ?", Dialect.Sqlite)
+
+fn main() {
+    assert_eq(FIND_NOTE, "SELECT body FROM notes WHERE id = ?")
+}
+```
+
+Replace the inline schema with `embed("schema.snapshot")` in an application. Names that do not exist in the
+snapshot produce an error while compiling the constant. `validate_sql` exposes the same check as an ordinary
+fallible runtime function. Continue binding values through the driver. This name check is not a validator for
+arbitrary SQL or a substitute for database tests: it rejects out-of-subset forms such as subqueries, CTEs,
+and cross-schema statements, and does not infer column types, grants, or result nullability.

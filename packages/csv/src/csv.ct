@@ -43,6 +43,7 @@ struct Writer {
     priv delim: u8,
     priv has_headers: bool,
     priv crlf: bool,
+    priv blank_single_null: bool,
     // The header row, once written.
     priv header: List<String>,
     priv header_done: bool,
@@ -75,6 +76,7 @@ Writer {
             delim: 44,
             has_headers: true,
             crlf: false,
+            blank_single_null: false,
             header: List<String>.new(),
             header_done: false,
             width: 0,
@@ -124,6 +126,22 @@ Writer {
     /// ```
     fn use_crlf(&mut self) {
         self.crlf = true
+    }
+
+    /// Opt in to writing a single null field as a blank line. An empty
+    /// string stays quoted. Read the output with Reader's same opt-in;
+    /// conventional CSV consumers may skip blank lines.
+    ///
+    /// ```
+    /// use csv
+    /// let mut writer = csv.Writer.new()
+    /// writer.use_blank_single_nulls()
+    /// writer.write(&List.from([Option<String>.None])).unwrap()
+    /// writer.write(&List.from([Option.Some(String.new())])).unwrap()
+    /// assert_eq(writer.finish().as_str(), "\n\"\"\n")
+    /// ```
+    fn use_blank_single_nulls(&mut self) {
+        self.blank_single_null = true
     }
 
     /// The text written so far, ending the writer.
@@ -322,7 +340,7 @@ Writer {
             self.header = self.names.clone()
             self.header_done = true
         }
-        if self.cells.len() == 1 && self.cells[0].len() == 0 {
+        if self.cells.len() == 1 && self.cells[0].len() == 0 && !self.blank_single_null {
             // A line with nothing on it is a blank line, which a reader skips; quote the empty field.
             self.cells[0] = "\"\"".to_string()
         }
@@ -536,6 +554,7 @@ struct Reader {
     priv start: usize,
     priv delim: u8,
     priv has_headers: bool,
+    priv blank_single_null: bool,
     priv headers: List<String>,
     priv headers_done: bool,
     // The number of fields every record must have; 0 until the first record (or the header row) is read.
@@ -575,6 +594,7 @@ Reader {
             start,
             delim: 44,
             has_headers: true,
+            blank_single_null: false,
             headers: List<String>.new(),
             headers_done: false,
             width: 0,
@@ -609,6 +629,21 @@ Reader {
         reader.delim = code as u8
         reader.has_headers = has_headers
         Result.Ok(reader)
+    }
+
+    /// Opt in to reading a blank record in one-column CSV as a null field
+    /// (rather than ignoring the line). A quoted empty field is empty text.
+    /// Leading blank lines before a header and blanks in wider CSV still skip.
+    ///
+    /// ```
+    /// use csv
+    /// let mut reader = csv.Reader.new("name\n\n\"\"\n")
+    /// reader.use_blank_single_nulls()
+    /// assert_eq(reader.read<List<Option<String>>>().unwrap().unwrap()[0], Option.None)
+    /// assert_eq(reader.read<List<Option<String>>>().unwrap().unwrap()[0], Option.Some(String.new()))
+    /// ```
+    fn use_blank_single_nulls(&mut self) {
+        self.blank_single_null = true
     }
 
     /// Names the columns of a text that has no header row, so a struct can be read from it. Use it with
@@ -783,7 +818,7 @@ Reader {
         self.fail_at(message, self.pos)
     }
 
-    /// Reads the next record into `row`. False at the end of the input. Blank lines between records are skipped. A
+    /// Reads the next record into `row`. False at the end of the input. Blank lines are skipped unless the one-column dialect preserves them. A
     /// syntax error ends the input, so a caller that goes on reads nothing more.
     priv fn next_record(&mut self): Result<bool, DeError> {
         self.enums = List<EnumFrame>.new()
@@ -793,6 +828,10 @@ Reader {
         loop {
             if self.pos >= self.text.len() {
                 return Result.Ok(false)
+            }
+            let retain_blank = self.blank_single_null && (self.width == 1 || (!self.has_headers && self.width == 0))
+            if retain_blank {
+                break
             }
             let b = self.peek()
             if b == 10 {
@@ -959,7 +998,7 @@ Reader {
     /// it too, because that is how the writer spells a lone `None`.
     priv fn is_none_cell(&self): bool {
         let cell = self.row[self.col].text.len() == 0
-        cell && (!self.row[self.col].quoted || self.row.len() == 1)
+        cell && (!self.row[self.col].quoted || (self.row.len() == 1 && !self.blank_single_null))
     }
 
     /// Reads a signed integer of the range `low..=high`, reporting `width` on overflow.
@@ -2895,4 +2934,20 @@ test "after an I/O error a stream reader can read again, and after a ragged reco
     assert_eq(ragged.read_row().unwrap().unwrap().join("|").as_str(), "1|2")?
     assert(ragged.read_row().unwrap_err().to_string().starts_with("line 3, column 1: expected 2 fields but found 1"))?
     assert_eq(ragged.read_row().unwrap().unwrap().join("|").as_str(), "4|5")?
+}
+
+test "opt-in single-column dialect distinguishes blank null and quoted empty in all line endings" {
+    let source = "\nname\r\n\r\n\"\"\r\n\"line one\r\nline two\"\r\n\r"
+    let mut reader = Reader.new(source)
+    reader.use_blank_single_nulls()
+    assert_eq(reader.headers()?[0].as_str(), "name")?
+    assert_eq(reader.read<List<Option<String>>>()?.unwrap()[0], Option.None)?
+    assert_eq(reader.read<List<Option<String>>>()?.unwrap()[0], Option.Some(String.new()))?
+    assert_eq(reader.read<List<Option<String>>>()?.unwrap()[0], Option.Some("line one\r\nline two".to_string()))?
+    assert_eq(reader.read<List<Option<String>>>()?.unwrap()[0], Option.None)?
+    assert(reader.read<List<Option<String>>>()?.is_none())?
+    let mut two = Reader.new("name,count\n\nseed,7\n")
+    two.use_blank_single_nulls()
+    assert_eq(two.read_row()?.unwrap()[0].as_str(), "seed")?
+    assert(two.read_row()?.is_none())?
 }

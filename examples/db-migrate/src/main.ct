@@ -1,0 +1,71 @@
+//! Runnable example CLI for database migrations (#603).
+
+priv use db.{
+    DbError,
+    Dialect,
+    MigrateCommand,
+    create_migration_files,
+    migrate_cli_help,
+    parse_migrate_args,
+    run_migrate_command,
+}
+priv use mysql
+priv use postgres
+priv use sqlite
+
+priv fn usage() {
+    println("Usage: db-migrate <sqlite|postgres|mysql> <command> [options]")
+    println("The application explicitly supplies CARROT_DATABASE_URL (a path for SQLite).")
+    println(migrate_cli_help())
+}
+
+fn main(): Result<()> {
+    let args = env.args()
+    if args.len() < 3 || args[1].as_str() == "--help" || args[1].as_str() == "help" {
+        usage()
+        return Result.Ok(())
+    }
+    let kind = args[1].as_str()
+    if kind != "sqlite" && kind != "postgres" && kind != "mysql" {
+        return Result.Err(DbError.Param("expected database kind sqlite, postgres or mysql".to_string()))
+    }
+    let cmd = parse_migrate_args(args.as_slice()[2..args.len()])?
+    match cmd {
+        MigrateCommand.Help => {
+            usage()
+            return Result.Ok(())
+        }
+        MigrateCommand.New { dir, name } => {
+            let (up, down) = create_migration_files(dir.as_str(), name.as_str())?
+            println("created:\n  {up}\n  {down}")
+            return Result.Ok(())
+        }
+        _ => {}
+    }
+    let url =
+        env.get("CARROT_DATABASE_URL")
+        orelse return Result.Err(
+            DbError.Param("CARROT_DATABASE_URL is required for database operations".to_string()),
+        )
+    let message = if kind == "sqlite" {
+        let mut connection = sqlite.open(url.as_str())?
+        run_migrate_command(&cmd, &mut connection, Dialect.Sqlite)?
+    } else if kind == "postgres" {
+        let mut connection = postgres.connect(url.as_str()).map_err(|_| DbError.Param(
+                "could not connect to PostgreSQL using CARROT_DATABASE_URL".to_string(),
+            ))?
+        run_migrate_command(&cmd, &mut connection, Dialect.Postgres)?
+    } else {
+        let mut connection = mysql.connect(url.as_str()).map_err(|_| DbError.Param(
+                "could not connect to MySQL using CARROT_DATABASE_URL".to_string(),
+            ))?
+        run_migrate_command(&cmd, &mut connection, Dialect.Mysql)?
+    }
+    if let MigrateCommand.Schema = cmd {
+        // Snapshot output already includes its final newline. Preserve it for redirection.
+        print("{message}")
+    } else {
+        println(message)
+    }
+    Result.Ok(())
+}

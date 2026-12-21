@@ -1,0 +1,5 @@
+// Both instructions are native x86-64 intrinsics, including in an unsafe block.
+fn main() {
+    let _ = unsafe { __cpuid(0, 0) } //~ E0317
+    let _ = unsafe { __xgetbv(0) } //~ E0317
+}

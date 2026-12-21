@@ -1,0 +1,410 @@
+//! Host topology descriptions, independent of feature detection.
+
+/// The type of references serviced by a cache.
+///
+/// ```
+/// use cpu
+/// assert(cpu.CacheKind.Data != cpu.CacheKind.Instruction)
+/// ```
+enum CacheKind : Copy, Clone, Eq, Debug {
+    Data,
+    Instruction,
+    Unified,
+    Trace,
+}
+
+/// A cache's level, per-instance byte size, line size and optional instance count.
+///
+/// ```
+/// use cpu
+/// let sample = cpu.CacheInfo { level: 1, kind: cpu.CacheKind.Data, size_bytes: 32768, line_bytes: Option.Some(64), instances: Option.None }
+/// assert_eq(sample.size_bytes, 32768)
+/// ```
+struct CacheInfo : Copy, Clone, Eq, Debug {
+    level: u8,
+    kind: CacheKind,
+    size_bytes: usize,
+    line_bytes: Option<usize>,
+    /// Number of identical cache instances when the OS exposes that identity.
+    instances: Option<usize>,
+}
+
+CacheInfo {
+    /// Total bytes of the reported instances, when the multiplicity is
+    /// known and the product fits in `usize`. Shared instances count once.
+    ///
+    /// ```
+    /// use cpu
+    /// let cache = cpu.CacheInfo {
+    ///     level: 2, kind: cpu.CacheKind.Unified, size_bytes: 1048576,
+    ///     line_bytes: Option.Some(64), instances: Option.Some(2),
+    /// }
+    /// assert_eq(cache.total_size_bytes(), Option.Some(2097152))
+    /// ```
+    fn total_size_bytes(&self): Option<usize> {
+        let count = self.instances?
+        if count != 0 && self.size_bytes > usize.MAX / count {
+            return Option.None
+        }
+        Option.Some(self.size_bytes * count)
+    }
+}
+
+/// An OS-local core class with optional name and logical count.
+///
+/// ```
+/// use cpu
+/// let class = cpu.CoreClass { class: 0, label: Option.None, physical_cores: 4, logical_cores: Option.Some(8) }
+/// assert_eq(class.logical_cores.unwrap(), 8)
+/// ```
+struct CoreClass : Clone, Eq, Debug {
+    /// OS-local ordering, not a portable performance score.
+    class: usize,
+    label: Option<String>,
+    physical_cores: usize,
+    logical_cores: Option<usize>,
+}
+
+/// Onlined CPU topology and caches, with unavailable data left unknown.
+///
+/// ```
+/// use cpu
+/// let snapshot = cpu.info()
+/// if let Option.Some(n) = snapshot.topology.physical_cores { assert(n > 0) }
+/// ```
+struct Topology : Clone {
+    /// Number of system-online logical processors, which may exceed the process quota.
+    online_logical_cores: Option<usize>,
+    physical_cores: Option<usize>,
+    classes: List<CoreClass>,
+    caches: List<CacheInfo>,
+}
+
+Topology {
+    priv fn empty(): Topology {
+        Topology {
+            online_logical_cores: Option.None,
+            physical_cores: Option.None,
+            classes: List<CoreClass>.new(),
+            caches: List<CacheInfo>.new(),
+        }
+    }
+
+    priv fn add_cache(&mut self, cache: CacheInfo) {
+        for i in 0..self.caches.len() {
+            let previous = self.caches[i]
+            if previous.level == cache.level
+                && previous.kind == cache.kind
+                && previous.size_bytes == cache.size_bytes
+                && previous.line_bytes == cache.line_bytes {
+                self.caches[i].instances = match (previous.instances, cache.instances) {
+                    (Option.Some(a), Option.Some(b)) => Option.Some(a + b),
+                    _ => Option.None,
+                }
+                return
+            }
+        }
+        self.caches.push(cache)
+    }
+}
+
+priv const MAX_CPUS: usize = 8192
+priv const MAX_CACHE_SLOTS: usize = 16
+
+/// The simple comma-and-range form emitted by online, shared_cpu_list and
+/// CPU topology files. Reject malformed, overlapping and oversized ranges.
+priv fn cpu_list(text: str): Option<List<usize>> {
+    if text.len() > 65536 {
+        return Option.None
+    }
+    let mut list = List<usize>.new()
+    for part in text.trim().split(",") {
+        let (low, high) = if let Option.Some(dash) = part.find('-') {
+            (usize.parse(part[0..dash]).ok()?, usize.parse(part[dash + 1..part.len()]).ok()?)
+        } else {
+            let at = usize.parse(part).ok()?
+            (at, at)
+        }
+        if high < low || high >= MAX_CPUS || list.last().is_some_and(|last| **last >= low) {
+            return Option.None
+        }
+        for i in low..high + 1 {
+            list.push(i)
+        }
+    }
+    Option.Some(list)
+}
+
+priv fn linux_cache_size(text: str): Option<usize> {
+    let source = text.trim()
+    let mut factor: usize = 1
+    let mut end = source.len()
+    if source.ends_with("K") {
+        factor = 1024
+        end -= 1
+    } else if source.ends_with("M") {
+        factor = 1048576
+        end -= 1
+    }
+    let size = usize.parse(source[0..end]).ok()?
+    if size == 0 || size > usize.MAX / factor {
+        return Option.None
+    }
+    Option.Some(size * factor)
+}
+
+priv fn positive(text: str): Option<usize> {
+    let value = usize.parse(text.trim()).ok()?
+    if value == 0 {
+        return Option.None
+    }
+    Option.Some(value)
+}
+
+priv fn linux_kind(text: str): Option<CacheKind> {
+    match text.trim() {
+        "Data" => Option.Some(CacheKind.Data),
+        "Instruction" => Option.Some(CacheKind.Instruction),
+        "Unified" => Option.Some(CacheKind.Unified),
+        "Trace" => Option.Some(CacheKind.Trace),
+        _ => Option.None,
+    }
+}
+
+priv fn core_identity<F: Fn(str): Option<String>>(base: str, read: &F): Option<String> {
+    let siblings_path = format("{base}/topology/core_cpus_list")
+    if let Option.Some(siblings) = read(siblings_path.as_str()) {
+        let canonical = siblings.trim()
+        if cpu_list(canonical).is_some() {
+            return Option.Some(canonical.to_string())
+        }
+    }
+    let package_path = format("{base}/topology/physical_package_id")
+    let core_path = format("{base}/topology/core_id")
+    let die_path = format("{base}/topology/die_id")
+    let package = read(package_path.as_str())?
+    let core = read(core_path.as_str())?
+    let die = read(die_path.as_str()).unwrap_or("0".to_string())
+    let a = usize.parse(package.trim()).ok()?
+    let b = i32.parse(die.trim()).ok()?
+    let c = usize.parse(core.trim()).ok()?
+    Option.Some(format("{a}:{b}:{c}"))
+}
+
+// The Linux scheduler's normalized capacity is an OS-local class, not
+// an architectural P/E label or a frequency reading. An incomplete or
+// contradictory report does not describe the whole machine.
+priv fn linux_core_class(
+    classes: &mut List<CoreClass>,
+    core: str,
+    capacity: usize,
+    seen: &mut Map<String, usize>,
+): bool {
+    let owned = core.to_string()
+    let fresh = match seen.get(&owned) {
+        Option.Some(previous) => {
+            if *previous != capacity {
+                return false
+            }
+            false
+        }
+        Option.None => true,
+    }
+    if fresh {
+        let _ = seen.insert(owned, capacity)
+    }
+    for i in 0..classes.len() {
+        if classes[i].class == capacity {
+            classes[i].logical_cores = Option.Some(classes[i].logical_cores.unwrap_or(0) + 1)
+            if fresh {
+                classes[i].physical_cores += 1
+            }
+            return true
+        }
+    }
+    classes.push(
+        CoreClass { class: capacity, label: Option.None, physical_cores: 1, logical_cores: Option.Some(1) },
+    )
+    true
+}
+
+priv fn linux_topology<F: Fn(str): Option<String>>(root: str, read: F): Topology {
+    let mut top = Topology.empty()
+    let online_path = format("{root}/online")
+    let online = read(online_path.as_str()) orelse return top
+    let cpus = cpu_list(online.as_str()) orelse return top
+    top.online_logical_cores = Option.Some(cpus.len())
+    let mut cores = Set<String>.new()
+    let mut complete = true
+    let mut capacity_complete = true
+    let mut capacity_by_core = Map<String, usize>.new()
+    let mut caches = Set<String>.new()
+    for cpu in cpus.into_iter() {
+        let base = format("{root}/cpu{cpu}")
+        if let Option.Some(key) = core_identity(base.as_str(), &read) {
+            if capacity_complete {
+                let path = format("{base}/cpu_capacity")
+                if let Option.Some(value) = read(path.as_str()) {
+                    if let Option.Some(capacity) = positive(value.as_str()) {
+                        capacity_complete = linux_core_class(
+                            &mut top.classes,
+                            key.as_str(),
+                            capacity,
+                            &mut capacity_by_core,
+                        )
+                    } else {
+                        capacity_complete = false
+                    }
+                } else {
+                    capacity_complete = false
+                }
+            }
+            let _ = cores.insert(key)
+        } else {
+            complete = false
+            capacity_complete = false
+        }
+        for slot in 0..MAX_CACHE_SLOTS {
+            let dir = format("{base}/cache/index{slot}")
+            let level_path = format("{dir}/level")
+            let kind_path = format("{dir}/type")
+            let shared_path = format("{dir}/shared_cpu_list")
+            let level_text = read(level_path.as_str()) orelse continue
+            let level = u8.parse(level_text.trim()).ok() orelse continue
+            if level == 0 || level > 8 {
+                continue
+            }
+            let kind_text = read(kind_path.as_str()) orelse continue
+            let kind = linux_kind(kind_text.as_str()) orelse continue
+            let shared = read(shared_path.as_str()) orelse continue
+            let group = cpu_list(shared.as_str()) orelse continue
+            // The complete kernel CPU mask is stable across siblings and
+            // identifies a shared cache even when a sibling is offline.
+            let key = format("{level}:{kind:?}:{group:?}")
+            if caches.contains(&key) {
+                continue
+            }
+            let size_path = format("{dir}/size")
+            let line_path = format("{dir}/coherency_line_size")
+            let size = read(size_path.as_str()) orelse continue
+            let size_bytes = linux_cache_size(size.as_str()) orelse continue
+            let line_bytes = match read(line_path.as_str()) {
+                Option.Some(value) => positive(value.as_str()),
+                Option.None => Option.None,
+            }
+            top.add_cache(CacheInfo { level, kind, size_bytes, line_bytes, instances: Option.Some(1) })
+            let _ = caches.insert(key)
+        }
+    }
+    if complete && !cores.is_empty() {
+        top.physical_cores = Option.Some(cores.len())
+    }
+    if capacity_complete && top.classes.len() > 1 {
+        top.classes.sort_by(|a, b| a.class.cmp(&b.class))
+    } else {
+        top.classes.clear()
+    }
+    top
+}
+
+priv fn mock_read(key: str): Option<String> {
+    if key == "/fixture/online" {
+        return Option.Some("0-2\n".to_string())
+    }
+    if key.ends_with("/topology/core_cpus_list") {
+        let group = if key.starts_with("/fixture/cpu2/") { "2" } else { "0-1" }
+        return Option.Some(group.to_string())
+    }
+    if key.ends_with("/cpu_capacity") {
+        return Option.Some(if key.starts_with("/fixture/cpu2/") { "1024".to_string() } else { "768".to_string() })
+    }
+    if key.contains("/cache/index0/") {
+        if key.ends_with("/type") {
+            return Option.Some("Unified\n".to_string())
+        }
+        if key.ends_with("/level") {
+            return Option.Some("2\n".to_string())
+        }
+        if key.ends_with("/size") {
+            return Option.Some("1024K\n".to_string())
+        }
+        if key.ends_with("/coherency_line_size") {
+            return Option.Some("64\n".to_string())
+        }
+        if key.ends_with("/shared_cpu_list") {
+            let group = if key.starts_with("/fixture/cpu2/") { "2" } else { "0-1" }
+            return Option.Some(group.to_string())
+        }
+    }
+    Option.None
+}
+
+test "Linux topology deduplicates SMT siblings and shared caches" {
+    let topo = linux_topology("/fixture", mock_read)
+    assert_eq(topo.online_logical_cores, Option.Some(3))?
+    assert_eq(topo.physical_cores, Option.Some(2))?
+    assert_eq(topo.classes.len(), 2)?
+    assert_eq(topo.classes[0].class, 768)?
+    assert_eq(topo.classes[0].physical_cores, 1)?
+    assert_eq(topo.classes[0].logical_cores, Option.Some(2))?
+    assert_eq(topo.classes[1].class, 1024)?
+    assert_eq(topo.classes[1].physical_cores, 1)?
+    assert_eq(topo.classes[1].logical_cores, Option.Some(1))?
+    assert_eq(topo.caches.len(), 1)?
+    assert_eq(
+        topo.caches[0],
+        CacheInfo {
+            level: 2,
+            kind: CacheKind.Unified,
+            size_bytes: 1048576,
+            line_bytes: Option.Some(64),
+            instances: Option.Some(2),
+        },
+    )?
+}
+
+test "sparse CPU masks, malformed ranges and bounded cache size" {
+    assert_eq(cpu_list("0-3,8,17-19\n").unwrap(), List<usize>.from([0, 1, 2, 3, 8, 17, 18, 19]))?
+    assert(cpu_list("0-5,4").is_none())?
+    assert(cpu_list("2-1").is_none())?
+    assert(cpu_list("0-999999").is_none())?
+    assert_eq(linux_cache_size("128M\n"), Option.Some(134217728))?
+    assert(linux_cache_size("99999999999999999999999K").is_none())?
+}
+
+test "incomplete or conflicting Linux capacity data never invents core classes" {
+    let incomplete = linux_topology("/fixture", |path|: Option<String> {
+        if path == "/fixture/cpu1/cpu_capacity" {
+            Option.None
+        } else {
+            mock_read(path)
+        }
+    })
+    let conflict = linux_topology("/fixture", |path|: Option<String> {
+        if path == "/fixture/cpu1/cpu_capacity" {
+            Option.Some("512".to_string())
+        } else {
+            mock_read(path)
+        }
+    })
+    assert(incomplete.classes.is_empty())?
+    assert(conflict.classes.is_empty())?
+    assert_eq(conflict.physical_cores, Option.Some(2))?
+}
+
+test "cache totals preserve unknown multiplicity and reject size overflow" {
+    let mut cache = CacheInfo {
+        level: 3,
+        kind: CacheKind.Unified,
+        size_bytes: 2,
+        line_bytes: Option.None,
+        instances: Option.Some(4),
+    }
+    assert_eq(cache.total_size_bytes(), Option.Some(8))?
+    cache.size_bytes = usize.MAX
+    assert_eq(cache.total_size_bytes(), Option.None)?
+    cache.instances = Option.Some(1)
+    assert_eq(cache.total_size_bytes(), Option.Some(usize.MAX))?
+    cache.instances = Option.None
+    assert_eq(cache.total_size_bytes(), Option.None)?
+}

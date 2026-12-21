@@ -1,0 +1,84 @@
+use std.env
+use std.fs
+
+use raylib.{Camera2D, Session, Vector2, rgba}
+use tempfile.TempDir
+
+fn main(): Result<()> {
+    let argv = env.args()
+    let mut ray = unsafe {
+        if argv.len() > 1 {
+            Session.open_path(argv[1].as_str())?
+        } else {
+            Session.open()?
+        }
+    }
+    let background = rgba(14, 23, 40)
+    let mark = rgba(238, 100, 53)
+    let image = ray.image(5, 3, background)?
+    ray.image_rect(image, 1, 1, 3, 1, mark)?
+    let pixel = ray.image_color(image, 2, 1)?
+    assert_eq((pixel.r, pixel.g, pixel.b, pixel.a), (238 as u8, 100 as u8, 53 as u8, 255 as u8))
+    assert_eq(ray.color_int(mark), 0xee6435ff)
+    let restored = ray.color_from_int(0x0e1728ff)
+    assert_eq((restored.r, restored.g, restored.b), (14 as u8, 23 as u8, 40 as u8))
+    // Use the same nonopaque channels as the C oracle without changing the PNG.
+    let partial = ray.color_from_int(0x7e016583)
+    assert_eq((partial.r, partial.g, partial.b, partial.a), (126 as u8, 1 as u8, 101 as u8, 131 as u8))
+    assert_eq(ray.color_int(partial), 0x7e016583)
+    let mut camera = Camera2D {
+        offset: Vector2 { x: 4.0, y: 6.0 },
+        target: Vector2 { x: 2.0, y: -1.0 },
+        rotation: 0.0,
+        zoom: 2.0,
+    }
+    let viewport = ray.world_to_screen(Vector2 { x: 12.0, y: 4.0 }, camera)?
+    assert_eq((viewport.x, viewport.y), (24.0 as f32, 16.0 as f32))
+    let point = ray.screen_to_world(viewport, camera)?
+    assert_eq((point.x, point.y), (12.0 as f32, 4.0 as f32))
+    camera.zoom = 0.0
+    assert(ray.screen_to_world(viewport, camera).is_err())
+    let temporary = TempDir.new()?
+    let path = temporary.join("fixture.png")
+    ray.export_png(image, path.as_str())?
+    let memory_png = ray.png_bytes(image)?
+    assert_eq(memory_png, fs.read(path.as_str())?)
+    assert_eq(ray.image_size(image)?, (5, 3))
+    assert(ray.crop_image(image, -1, 0, 1, 1).is_err())
+    assert(ray.crop_image(image, 0, 0, 0, 1).is_err())
+    assert(ray.crop_image(image, 4, 2, 2, 1).is_err())
+    assert(ray.crop_image(image, 0, 0, i32.MAX, 1).is_err())
+    let crop = ray.crop_image(image, 2, 1, 3, 2)?
+    assert_eq(ray.image_size(crop)?, (3, 2))
+    let crop_png = ray.png_bytes(crop)?
+    if argv.len() > 3 {
+        assert_eq(crop_png, fs.read(argv[3].as_str())?)
+    }
+    // Editing the crop never changes its source image.
+    ray.image_rect(crop, 0, 0, 1, 1, background)?
+    let original = ray.image_color(image, 2, 1)?
+    assert_eq(ray.color_int(original), ray.color_int(mark))
+    if argv.len() > 2 {
+        assert_eq(fs.read(path.as_str())?, fs.read(argv[2].as_str())?)
+    }
+    let reload = ray.load_image(path.as_str())?
+    let pixel = ray.image_color(reload, 4, 2)?
+    assert_eq((pixel.r, pixel.g, pixel.b), (14 as u8, 23 as u8, 40 as u8))
+    ray.close_image(image)?
+    assert(ray.image_color(image, 0, 0).is_err())
+    assert(ray.image_size(image).is_err())
+    assert(ray.crop_image(image, 0, 0, 1, 1).is_err())
+    assert(ray.png_bytes(image).is_err())
+    // The crop still owns its pixels after the source has been freed.
+    let last = ray.image_color(crop, 1, 0)?
+    assert_eq(ray.color_int(last), ray.color_int(mark))
+    if std.target.os == std.target.Os.Linux {
+        env.remove("DISPLAY")?
+        assert(ray.open_window(160, 90, "no display", hidden: true).is_err())
+    }
+    std.mem.drop(ray)
+    assert_eq(memory_png, fs.read(path.as_str())?)
+    assert(crop_png.len() > 8)
+    println("raylib: headless camera, image crop and PNG memory export")
+    Result.Ok(())
+}

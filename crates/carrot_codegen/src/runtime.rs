@@ -1650,6 +1650,9 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let in_error_ptr = in_error.as_pointer_value();
         let file_error = self.module.add_global(argc_ty, None, "carrot_rt_file_err");
         file_error.set_initializer(&argc_ty.const_zero());
+        if !self.single_threaded_wasm() {
+            file_error.set_thread_local(true);
+        }
         file_error.set_linkage(Linkage::Internal);
         let file_error_ptr = file_error.as_pointer_value();
         // The socket layer's per-thread results: the system code of the last failure and the address of the last

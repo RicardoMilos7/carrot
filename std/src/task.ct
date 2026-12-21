@@ -10,6 +10,8 @@
 // are `: C` structs of integers and raw pointers behind `CPtr`, so nothing in them needs a destructor.
 
 use channel.{Channel, TryRecv}
+priv use anyerror.Error
+priv use fmt.{Debug, Display, Formatter}
 use int.saturating_add
 use marker.{Send, Sync}
 use option.take
@@ -29,6 +31,7 @@ priv struct Timespec : C {
 
 c {
     priv fn calloc(count: usize, size: usize): CPtr<u8>
+    priv fn free(address: CPtr<u8>)
     // Timed condition-variable wait primitives per OS, selected behind a compile-time `target.os` check.
     priv fn SleepConditionVariableSRW(cv: CPtr<u8>, lock: CPtr<u8>, ms: u32, flags: u32): i32
     priv fn pthread_cond_timedwait_relative_np(cv: CPtr<u8>, lock: CPtr<u8>, rel: CPtr<Timespec>): i32
@@ -161,8 +164,90 @@ priv struct ScopeState : C {
 
 // ---- configuration and start ---------------------------------------------------------------------------------
 
+priv const MAX_WORKER_PLAN: usize = 4096
+priv type WorkerInitializer = c fn(usize, CPtr<u16>, usize, u32): i32
+
+// Accessed only under the scheduler configuration lock until the worker
+// threads are started; those threads then use one immutable snapshot.
+priv static mut WORKER_SETUP: usize = 0
+// Allocate only when a caller configures a native worker plan. Other builds
+// do not spend their compile-time step budget materializing an unused table.
+priv static mut WORKER_VALUES: usize = 0
+priv static mut WORKER_VALUE_COUNT: usize = 0
+priv static mut WORKER_SPREAD: bool = false
+
+/// A native worker initialization plan could not be installed.
+///
+/// ```
+/// assert(task.WorkerSetupError.AlreadyRunning != task.WorkerSetupError.InvalidPlan)
+/// ```
+error enum WorkerSetupError : Copy, Clone, Eq, Debug {
+    InvalidPlan "invalid scheduler worker initialization plan",
+    AlreadyRunning "the task scheduler is already running",
+    Deterministic "native worker plans are not available in deterministic mode",
+    AllocationFailed "could not allocate the native worker plan",
+}
+
+/// Install a low-level OS-thread initialization hook, before tasks start.
+/// The scheduler copies the supplied plan. With `one_each`, it sets the
+/// worker count to the plan's length. The hook runs once per OS worker,
+/// before that worker can run any tasks, and must return zero on success.
+///
+/// Safety: the hook stays callable for the process lifetime, may run
+/// concurrently on different native threads, can only read the values
+/// pointer, and must not invoke the scheduler or retain the pointer.
+/// A nonzero result aborts startup rather than running uninitialized.
+///
+/// ```
+/// fn invalid_plan(): task.WorkerSetupError {
+///     task.WorkerSetupError.InvalidPlan
+/// }
+/// ```
+unsafe fn set_native_worker_initializer(
+    initialize: c fn(usize, CPtr<u16>, usize, u32): i32,
+    plan: [u16],
+    one_each: bool,
+): Result<(), WorkerSetupError> {
+    if plan.len() == 0 || plan.len() > MAX_WORKER_PLAN {
+        return Result.Err(WorkerSetupError.InvalidPlan)
+    }
+    unsafe {
+        __spin_lock()
+        if !__global_get().is_null() {
+            __spin_unlock()
+            return Result.Err(WorkerSetupError.AlreadyRunning)
+        }
+        if DET_ENABLED != 0 {
+            __spin_unlock()
+            return Result.Err(WorkerSetupError.Deterministic)
+        }
+        // The size is bounded by MAX_WORKER_PLAN and u16 occupies two bytes.
+        let values = calloc(plan.len(), 2) as CPtr<u16>
+        if values.is_null() {
+            __spin_unlock()
+            return Result.Err(WorkerSetupError.AllocationFailed)
+        }
+        for index in 0..plan.len() {
+            *(values + index) = plan[index]
+        }
+        // No worker exists yet, so the previous process-owned plan can be
+        // released. From startup onward the plan is immutable.
+        free(WORKER_VALUES as CPtr<u8>)
+        WORKER_VALUES = values as usize
+        WORKER_SETUP = initialize as CPtr<CVoid> as usize
+        WORKER_VALUE_COUNT = plan.len()
+        WORKER_SPREAD = one_each
+        if one_each {
+            __config_set(plan.len())
+        }
+        __spin_unlock()
+        Result.Ok(())
+    }
+}
+
 /// Sets the number of worker threads the scheduler will use. It must be called before the first task is spawned: it
-/// panics when the scheduler is already running. The default is the number of processors, and at least two.
+/// panics when the scheduler is already running. A one-worker-per-position initialization plan fixes the worker
+/// count; changing it to a different value panics. The default is the number of processors, and at least two.
 ///
 /// ```
 /// task.set_workers(2)
@@ -179,6 +264,10 @@ fn set_workers(count: usize) {
         if count == 0 {
             __spin_unlock()
             panic("set_workers: at least one worker is needed")
+        }
+        if WORKER_SPREAD && count != WORKER_VALUE_COUNT {
+            __spin_unlock()
+            panic("set_workers: a native worker plan fixes the count")
         }
         __config_set(count)
         __spin_unlock()
@@ -415,6 +504,18 @@ priv fn worker_start() {
         let w = *((*s).workers + (*s).started)
         (*s).started = (*s).started + 1
         __mutex_unlock((*s).state_lock)
+        if WORKER_VALUE_COUNT > 0 {
+            let initialize = WORKER_SETUP as CPtr<CVoid> as WorkerInitializer
+            let code = initialize(
+                (*w).id,
+                WORKER_VALUES as CPtr<u16>,
+                WORKER_VALUE_COUNT,
+                if WORKER_SPREAD { 1 } else { 0 },
+            )
+            if code != 0 {
+                panic("native scheduler worker initialization failed")
+            }
+        }
         worker_main(w)
     }
 }
@@ -1323,6 +1424,10 @@ fn enable_deterministic(seed: u64) {
     let s = if seed == 0 { fallback } else { seed }
     unsafe {
         __spin_lock()
+        if WORKER_VALUE_COUNT != 0 {
+            __spin_unlock()
+            panic("deterministic scheduling cannot be combined with a native worker plan")
+        }
         DET_ENABLED = 1
         DET_SEED = s
         DET_RNG = s

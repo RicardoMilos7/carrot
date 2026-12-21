@@ -21,7 +21,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::io::{Read, Seek};
+use std::io::{self, Read, Seek, Write};
 
 /// The first 8 bytes of every library. The `\r\n` makes a copy that went through a text-mode transfer unreadable
 /// instead of subtly wrong.
@@ -221,6 +221,14 @@ fn to_u32(value: usize, what: &'static str) -> u32 {
 /// Serializes `lib`. The result is deterministic: the same data gives the same bytes, so a library built twice from
 /// the same source is identical (the release build is reproducible).
 pub fn write(lib: &LibraryData) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_to(lib, &mut out, &[]).expect("a Vec writer cannot fail");
+    out
+}
+
+/// Writes the same deterministic format as [`write`], appending any borrowed sections after `lib.extra`.
+/// The section data is streamed to the destination without assembling a second copy of the whole file.
+pub fn write_to(lib: &LibraryData, out: &mut dyn Write, extra: &[([u8; 4], &[u8])]) -> io::Result<()> {
     let mut strings = Strings { ids: HashMap::new(), list: Vec::new() };
     let mut mods: Vec<u32> = Vec::new();
     let mut symbols: Vec<(u32, u32, u32)> = Vec::new();
@@ -301,6 +309,7 @@ pub fn write(lib: &LibraryData) -> Vec<u8> {
         (tag::SYNT, &syntax),
     ];
     sections.extend(lib.extra.iter().map(|(tag, body)| (*tag, body.as_slice())));
+    sections.extend_from_slice(extra);
 
     let table_len = sections.len() * SECTION_ENTRY_LEN;
     let mut offset = align8(HEADER_LEN + table_len);
@@ -311,21 +320,21 @@ pub fn write(lib: &LibraryData) -> Vec<u8> {
         table.extend_from_slice(&hash64(body).to_le_bytes());
         offset = align8(offset + body.len());
     }
-    let mut out = vec![0u8; HEADER_LEN];
-    out.extend_from_slice(&table);
-    for (_, body) in &sections {
-        out.resize(align8(out.len()), 0);
-        out.extend_from_slice(body);
+    let mut header = [0u8; HEADER_LEN];
+    header[0..8].copy_from_slice(&MAGIC);
+    header[8..12].copy_from_slice(&VERSION.to_le_bytes());
+    header[12..16].copy_from_slice(&to_u32(sections.len(), "section count").to_le_bytes());
+    header[16..24].copy_from_slice(&(offset as u64).to_le_bytes());
+    header[24..32].copy_from_slice(&hash64(&table).to_le_bytes());
+    out.write_all(&header)?;
+    out.write_all(&table)?;
+    let padding = [0; 7];
+    out.write_all(&padding[..align8(HEADER_LEN + table_len) - (HEADER_LEN + table_len)])?;
+    for (_, body) in sections {
+        out.write_all(body)?;
+        out.write_all(&padding[..align8(body.len()) - body.len()])?;
     }
-    out.resize(align8(out.len()), 0);
-    out[0..8].copy_from_slice(&MAGIC);
-    out[8..12].copy_from_slice(&VERSION.to_le_bytes());
-    out[12..16].copy_from_slice(&to_u32(sections.len(), "section count").to_le_bytes());
-    let len = out.len() as u64;
-    out[16..24].copy_from_slice(&len.to_le_bytes());
-    let checksum = hash64(&table);
-    out[24..32].copy_from_slice(&checksum.to_le_bytes());
-    out
+    Ok(())
 }
 
 /// A section of one optional blob per module: a word pair (offset, length) per module, the offset `NONE` for a
@@ -914,6 +923,26 @@ mod tests {
     #[test]
     fn writing_is_deterministic() {
         assert_eq!(write(&sample()), write(&sample()));
+    }
+
+    #[test]
+    fn borrowed_sections_are_written_in_order_with_the_same_padding() {
+        let mut data = sample();
+        let expected = write(&data);
+        let (tag, section) = data.extra.pop().unwrap();
+        let mut streamed = Vec::new();
+        write_to(&data, &mut streamed, &[(tag, &section)]).unwrap();
+        assert_eq!(streamed, expected);
+        let lib = Library::open(&streamed).unwrap();
+        assert_eq!(lib.extra(CHECKED), Some(&[9; 40][..]));
+        assert_eq!(lib.extra(INPUTS), Some(&b"inputs"[..]));
+    }
+
+    #[test]
+    fn streaming_reports_a_short_write_to_its_caller() {
+        let mut short = [0; HEADER_LEN + 3];
+        let error = write_to(&sample(), &mut short.as_mut_slice(), &[]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
     }
 
     #[test]

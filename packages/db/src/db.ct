@@ -56,6 +56,7 @@ use query.{
 }
 use row
 use row.{ExecResult, Row, Rows}
+use schema.{capture_schema, check_sql, validate_sql}
 use url
 use url.{DbUrl}
 use value

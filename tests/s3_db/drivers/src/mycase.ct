@@ -1,7 +1,7 @@
 // The mysql driver against a scripted server: the protocol 10 greeting, mysql_native_password, a text result set with
 // EOF packets, an OK with the last insert id, and an error with its code (spec/databases.md, MY2-MY8).
 
-use db.{Connection, Value}
+use db.{Connection, Dialect, Value, capture_schema, validate_sql}
 use mysql
 
 use support.{Step, my_column, my_eof, my_error, my_greeting, my_ok, my_row, scripted}
@@ -45,4 +45,37 @@ fn run() {
     for request in seen.iter() {
         println("my sent: {}", request)
     }
+    catalog()
+}
+
+priv fn catalog() {
+    let note_title = [Option.Some("notes".to_string()), Option.Some("title".to_string())]
+    let note_id = [Option.Some("notes".to_string()), Option.Some("id".to_string())]
+    let steps = [
+        Step.Send(my_greeting()),
+        Step.ReadMy,
+        Step.Send(my_ok(0, 0)),
+        Step.ReadMy,
+        Step.Send([2 as u8].to_list()),
+        Step.Send(my_column("table_name", 253)),
+        Step.Send(my_column("column_name", 253)),
+        Step.Send(my_eof()),
+        Step.Send(my_row(note_title[0..2])),
+        Step.Send(my_row(note_id[0..2])),
+        Step.Send(my_eof()),
+        Step.ReadMy,
+    ]
+    let seen = scripted(steps.to_list(), true, |port| {
+        let mut client = mysql
+            .connect(format("mysql://app:secret@127.0.0.1:{}/shop?ssl-mode=disabled", port).as_str())
+            .unwrap()
+        let snapshot = capture_schema(&mut client, Dialect.Mysql).unwrap()
+        assert_eq(snapshot.as_str(), "carrot-schema-v1\tmysql\nnotes\tid\nnotes\ttitle\n")
+        assert(validate_sql(snapshot.as_str(), "SELECT title FROM notes WHERE id = ?", Dialect.Mysql).is_ok())
+        client.close()
+    })
+    assert_eq(seen.len(), 3)
+    assert(seen[1].starts_with("query"))
+    assert(seen[1].contains("information_schema.columns"))
+    assert(seen[1].contains("DATABASE()"))
 }

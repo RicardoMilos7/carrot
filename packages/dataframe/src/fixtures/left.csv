@@ -1,0 +1,10 @@
+region,units,product,label
+north,2,"blue, large",North A
+north,2,"blue, large",North B
+south,5,green,South
+north,,red,North A
+north,,red,North B
+,3,café,
+south,-1,tan,South
+north,4,"",North A
+north,4,"",North B
