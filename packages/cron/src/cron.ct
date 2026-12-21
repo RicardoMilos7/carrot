@@ -322,3 +322,13 @@ test "US spring gap is skipped and the autumn fold emits both 01:30 runs" {
     assert_eq(occurrences.len(), 2)?
     assert_eq((occurrences[0], occurrences[1]), (1730611800, 1730615400))?
 }
+
+test "day restrictions are ORed and the scheduler spawns only on a due deadline" {
+    let both = Cron.parse("0 0 1 * mon")?
+    assert_eq(both.next_after(0, &TimeZone.utc())?, 345600)?
+    let seconds = Cron.parse("*/5 * * * * *")?
+    let mut schedule = JobSchedule.new(seconds, TimeZone.utc(), 0)?
+    assert(schedule.spawn_due(4, || panic("ran early"))?.is_none())?
+    schedule.spawn_due(5, || {}).unwrap().unwrap().join()
+    assert_eq(schedule.deadline(), 10)?
+}

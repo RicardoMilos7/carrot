@@ -1,0 +1,209 @@
+//! File-range transfer with explicit offsets, bounded fallback, and path reporting.
+priv use std.fs.File
+priv use std.net.TcpStream
+priv use std.target.{Os, os}
+
+priv use tempfile
+
+priv const CHUNK: usize = 65536
+
+struct Transfer : Copy, Clone, Eq, Debug {
+    bytes: u64,
+    zero_copy: bool,
+}
+
+c {
+    priv blocking fn copy_file_range(
+        fd_in: i32,
+        off_in: CPtr<i64>,
+        fd_out: i32,
+        off_out: CPtr<i64>,
+        len: usize,
+        flags: u32,
+    ): isize
+}
+
+priv fn validate_range(offset: u64, length: u64): Result<(), IoError> {
+    let last = i64.MAX as u64
+    if offset > last || length > last - offset {
+        return Result.Err(IoError.InvalidInput)
+    }
+    Result.Ok(())
+}
+
+priv fn buffered<W: Write>(source: &mut File, to: &mut W, length: u64): Result<u64, IoError> {
+    let mut buffer = List<u8>.with_capacity(CHUNK)
+    let mut bytes: u64 = 0
+    while bytes < length {
+        buffer.clear()
+        let count = source.read(&mut buffer, (length - bytes).min(CHUNK as u64) as usize)?
+        if count == 0 {
+            break
+        }
+        let mut sent: usize = 0
+        while sent < count {
+            let wrote = to.write(buffer[sent..count])?
+            if wrote == 0 {
+                return Result.Err(IoError.WriteZero)
+            }
+            sent += wrote
+        }
+        bytes += count as u64
+    }
+    Result.Ok(bytes)
+}
+
+priv fn copy_remaining(
+    source: &mut File,
+    source_offset: u64,
+    dest: &mut File,
+    dest_offset: u64,
+    length: u64,
+): Result<u64, IoError> {
+    // Restore both cursors even if a seek/read/write fails midway.
+    let old_source = source.seek(SeekFrom.Current(0))?
+    let old_dest = dest.seek(SeekFrom.Current(0))?
+    let sent = copy_at(source, source_offset, dest, dest_offset, length)
+    let source_restored = source.seek(SeekFrom.Start(old_source))
+    let dst_restored = dest.seek(SeekFrom.Start(old_dest))
+    let count = sent?
+    let _ = source_restored?
+    let _ = dst_restored?
+    Result.Ok(count)
+}
+
+priv fn copy_at(
+    source: &mut File,
+    source_offset: u64,
+    dest: &mut File,
+    dest_offset: u64,
+    length: u64,
+): Result<u64, IoError> {
+    let _ = source.seek(SeekFrom.Start(source_offset))?
+    let _ = dest.seek(SeekFrom.Start(dest_offset))?
+    buffered(source, dest, length)
+}
+
+/// Copy a range between different files without changing either file cursor.
+/// Returns a short count on source EOF. This is not transactional: errors
+/// may leave a partially written destination. Open the destination without
+/// append mode. The source/destination must not refer to overlapping regions
+/// of the same file.
+fn copy_range(
+    source: &mut File,
+    source_offset: u64,
+    dest: &mut File,
+    dest_offset: u64,
+    length: u64,
+): Result<Transfer, IoError> {
+    copy_range_with_kernel(source, source_offset, dest, dest_offset, length, true)
+}
+
+/// The same operation, with explicit control over the native Linux path.
+fn copy_range_with_kernel(
+    source: &mut File,
+    source_offset: u64,
+    dest: &mut File,
+    dest_offset: u64,
+    length: u64,
+    kernel: bool,
+): Result<Transfer, IoError> {
+    validate_range(source_offset, length)?
+    validate_range(dest_offset, length)?
+    if length == 0 {
+        return Result.Ok(Transfer { bytes: 0, zero_copy: false })
+    }
+    let mut sent: u64 = 0
+    if os == Os.Linux && kernel {
+        let in_fd = source.as_raw_fd() as i32
+        let out_fd = dest.as_raw_fd() as i32
+        while sent < length {
+            let mut in_position = (source_offset + sent) as i64
+            let mut out_position = (dest_offset + sent) as i64
+            let amount = (length - sent).min(1 << 30) as usize
+            let count = unsafe {
+                copy_file_range(
+                    in_fd,
+                    (&mut in_position) as CPtr<i64>,
+                    out_fd,
+                    (&mut out_position) as CPtr<i64>,
+                    amount,
+                    0,
+                )
+            }
+            if count > 0 {
+                sent += count as u64
+            } else if count == 0 && sent > 0 {
+                return Result.Ok(Transfer { bytes: sent, zero_copy: true })
+            } else {
+                break
+            }
+        }
+        if sent == length {
+            return Result.Ok(Transfer { bytes: sent, zero_copy: true })
+        }
+    }
+    let copied = copy_remaining(source, source_offset + sent, dest, dest_offset + sent, length - sent)?
+    Result.Ok(Transfer { bytes: sent + copied, zero_copy: false })
+}
+
+priv fn send_at(socket: &mut TcpStream, file: &mut File, offset: u64, length: u64): Result<u64, IoError> {
+    let _ = file.seek(SeekFrom.Start(offset))?
+    buffered(file, socket, length)
+}
+
+/// Send file contents with the stream's normal readiness/error handling.
+/// The portable path is buffered and reports `zero_copy: false`.
+fn send_file(socket: &mut TcpStream, file: &mut File, offset: u64, length: u64): Result<Transfer, IoError> {
+    validate_range(offset, length)?
+    if length == 0 {
+        return Result.Ok(Transfer { bytes: 0, zero_copy: false })
+    }
+    let old = file.seek(SeekFrom.Current(0))?
+    let result = send_at(socket, file, offset, length)
+    let restored = file.seek(SeekFrom.Start(old))
+    let bytes = result?
+    let _ = restored?
+    Result.Ok(Transfer { bytes, zero_copy: false })
+}
+
+test "file ranges preserve both cursors and fall back without losing bytes" {
+    let dir = tempfile.TempDir.new()?
+    let a = dir.join("start")
+    let b = dir.join("end")
+    let c = dir.join("second")
+    write_file(a.as_str(), "0123456789")?
+    let mut input = File.open(a.as_str())?
+    let mut output = File.create(b.as_str())?
+    let mut second = File.create(c.as_str())?
+    let _ = input.seek(SeekFrom.Start(1))?
+    let actual = copy_range_with_kernel(&mut input, 3, &mut output, 0, 20, false)?
+    assert_eq(actual, Transfer { bytes: 7, zero_copy: false })?
+    assert_eq(input.seek(SeekFrom.Current(0))?, 1)?
+    assert_eq(output.seek(SeekFrom.Current(0))?, 0)?
+    assert_eq(read_to_string(b.as_str())?.as_str(), "3456789")?
+    let fast = copy_range(&mut input, 5, &mut second, 0, 3)?
+    assert_eq(fast.bytes, 3)?
+    assert_eq(read_to_string(c.as_str())?.as_str(), "567")?
+    assert(copy_range(&mut input, u64.MAX, &mut output, 0, 1).is_err())?
+}
+
+test "portable file send honors explicit offsets on an in-process loopback" {
+    let dir = tempfile.TempDir.new()?
+    let path = dir.join("source")
+    write_file(path.as_str(), "skip-send")?
+    let mut source = File.open(path.as_str())?
+    let listener = net.TcpListener.bind("127.0.0.1:0")?
+    let address = listener.local_addr()?.to_text()
+    let mut outgoing = TcpStream.connect(address.as_str())?
+    let (mut incoming, _) = listener.accept()?
+    let actual = send_file(&mut outgoing, &mut source, 5, 4)?
+    assert_eq(actual, Transfer { bytes: 4, zero_copy: false })?
+    let mut data = List<u8>.new()
+    while data.len() < 4 {
+        let remaining = 4 - data.len()
+        assert(incoming.read(&mut data, remaining)? > 0)?
+    }
+    assert_eq(data.to_text()?.as_str(), "send")?
+    assert_eq(source.seek(SeekFrom.Current(0))?, 0)?
+}

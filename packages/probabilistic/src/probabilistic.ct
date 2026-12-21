@@ -1,0 +1,342 @@
+//! Reproducible approximate set membership, cardinality, and frequencies.
+
+priv use checksum.xxh64
+
+error enum SketchError : Eq, Debug {
+    Configuration "invalid or oversized sketch configuration",
+    Incompatible "sketch configurations differ",
+    Overflow "sketch counter overflow",
+}
+
+priv const MAX_WORDS: usize = 1048576
+priv const LN2: f64 = 0.6931471805599453
+priv const SEED_A: u64 = 0
+priv const SEED_B: u64 = 0x9e3779b97f4a7c15
+
+struct Bloom {
+    priv bits: List<u64>,
+    priv bit_count: usize,
+    priv hashes: usize,
+}
+
+Bloom {
+    /// Allocate for a projected item count and idealized false-positive rate.
+    fn new(items: usize, false_positive: f64): Result<Bloom, SketchError> {
+        if items == 0 || !(false_positive > 0.0 && false_positive < 1.0) {
+            return Result.Err(SketchError.Configuration)
+        }
+        let count = (-(items as f64) * false_positive.ln() / (LN2 * LN2)).ceil()
+        if count > ((MAX_WORDS * 64) as f64) {
+            return Result.Err(SketchError.Configuration)
+        }
+        let count = (count as usize).max(64)
+        let hashes = (((count as f64) / (items as f64) * LN2).round() as usize).max(1)
+        Bloom.with_shape(count, hashes)
+    }
+
+    fn with_shape(bits: usize, hashes: usize): Result<Bloom, SketchError> {
+        if bits < 64 || bits > MAX_WORDS * 64 || hashes == 0 || hashes > 64 || hashes > bits {
+            return Result.Err(SketchError.Configuration)
+        }
+        let words = (bits + 63) / 64
+        let mut storage = List<u64>.with_capacity(words)
+        for _ in 0..words {
+            storage.push(0)
+        }
+        Result.Ok(Bloom { bits: storage, bit_count: bits, hashes })
+    }
+
+    fn insert(&mut self, value: [u8]) {
+        let start = xxh64(SEED_A, value) % (self.bit_count as u64)
+        let distance = bloom_stride(xxh64(SEED_B, value), self.bit_count as u64)
+        for i in 0..self.hashes {
+            let at = ((start + distance * (i as u64)) % (self.bit_count as u64)) as usize
+            self.bits[at / 64] |= 1 as u64 << (at % 64)
+        }
+    }
+
+    fn contains(&self, value: [u8]): bool {
+        let start = xxh64(SEED_A, value) % (self.bit_count as u64)
+        let distance = bloom_stride(xxh64(SEED_B, value), self.bit_count as u64)
+        for i in 0..self.hashes {
+            let at = ((start + distance * (i as u64)) % (self.bit_count as u64)) as usize
+            if (self.bits[at / 64] & (1 as u64 << (at % 64))) == 0 {
+                return false
+            }
+        }
+        true
+    }
+
+    fn merge(&mut self, rhs: &Bloom): Result<(), SketchError> {
+        if self.bit_count != rhs.bit_count || self.hashes != rhs.hashes {
+            return Result.Err(SketchError.Incompatible)
+        }
+        for i in 0..self.bits.len() {
+            self.bits[i] |= rhs.bits[i]
+        }
+        Result.Ok(())
+    }
+
+    fn size_bytes(&self): usize {
+        self.bits.len() * 8
+    }
+    fn words(&self): [u64] {
+        self.bits.as_slice()
+    }
+
+    fn expected_false_positive(&self, distinct_items: usize): f64 {
+        let k = self.hashes as f64
+        let occupancy = 1.0 - (-k * (distinct_items as f64) / (self.bit_count as f64)).exp()
+        occupancy.powf(k)
+    }
+}
+
+// A coprime stride gives each value distinct probes even for an arbitrary
+// explicit bit count, and avoids zero strides on odd-sized filters.
+priv fn bloom_stride(hash: u64, bits: u64): u64 {
+    let mut stride = (hash % bits).max(1)
+    while gcd(stride, bits) != 1 {
+        stride += 1
+        if stride == bits {
+            stride = 1
+        }
+    }
+    stride
+}
+
+priv fn gcd(a: u64, b: u64): u64 {
+    let mut x = a
+    let mut y = b
+    while y != 0 {
+        let next = x % y
+        x = y
+        y = next
+    }
+    x
+}
+
+struct HyperLogLog {
+    priv precision: usize,
+    priv registers: List<u8>,
+}
+
+HyperLogLog {
+    fn new(precision: usize): Result<HyperLogLog, SketchError> {
+        if precision < 4 || precision > 18 {
+            return Result.Err(SketchError.Configuration)
+        }
+        let count = 1 as usize << precision
+        let mut registers = List<u8>.with_capacity(count)
+        for _ in 0..count {
+            registers.push(0)
+        }
+        Result.Ok(HyperLogLog { precision, registers })
+    }
+
+    fn insert(&mut self, value: [u8]) {
+        let hash = xxh64(SEED_A, value)
+        let index = (hash >> (64 - (self.precision as u64))) as usize
+        let rest = hash << self.precision
+        let rank = ((rest.leading_zeros() as usize).min(64 - self.precision) + 1) as u8
+        self.registers[index] = self.registers[index].max(rank)
+    }
+
+    fn merge(&mut self, rhs: &HyperLogLog): Result<(), SketchError> {
+        if self.precision != rhs.precision {
+            return Result.Err(SketchError.Incompatible)
+        }
+        for i in 0..self.registers.len() {
+            self.registers[i] = self.registers[i].max(rhs.registers[i])
+        }
+        Result.Ok(())
+    }
+
+    fn size_bytes(&self): usize {
+        self.registers.len()
+    }
+    fn registers(&self): [u8] {
+        self.registers.as_slice()
+    }
+    fn expected_relative_error(&self): f64 {
+        1.04 / (self.registers.len() as f64).sqrt()
+    }
+
+    fn estimate(&self): f64 {
+        let m = self.registers.len() as f64
+        let mut empty: usize = 0
+        let mut harmonic = 0.0
+        for rank in self.registers.iter() {
+            if rank == 0 {
+                empty += 1
+            }
+            harmonic += (2.0 as f64).powi(-(rank as i32))
+        }
+        let alpha = match self.precision {
+            4 => 0.673,
+            5 => 0.697,
+            6 => 0.709,
+            _ => 0.7213 / (1.0 + 1.079 / m),
+        }
+        let estimate = alpha * m * m / harmonic
+        if empty > 0 && estimate < 2.5 * m {
+            return m * (m / (empty as f64)).ln()
+        }
+        estimate.min(18446744073709551616.0)
+    }
+}
+
+struct CountMin {
+    priv width: usize,
+    priv depth: usize,
+    priv table: List<u64>,
+    priv weight: u64,
+}
+
+CountMin {
+    /// `epsilon` controls additive error and `delta` the idealized failure probability.
+    fn new(epsilon: f64, delta: f64): Result<CountMin, SketchError> {
+        if !(epsilon > 0.0 && epsilon < 1.0 && delta > 0.0 && delta < 1.0) {
+            return Result.Err(SketchError.Configuration)
+        }
+        let width = (f64.E / epsilon).ceil()
+        let depth = (-delta.ln()).ceil()
+        if width > (MAX_WORDS as f64) || depth > 64.0 {
+            return Result.Err(SketchError.Configuration)
+        }
+        CountMin.with_shape(width as usize, depth as usize)
+    }
+
+    fn with_shape(width: usize, depth: usize): Result<CountMin, SketchError> {
+        if width < 2 || depth == 0 || depth > 64 || width > MAX_WORDS / depth {
+            return Result.Err(SketchError.Configuration)
+        }
+        let mut table = List<u64>.with_capacity(width * depth)
+        for _ in 0..width * depth {
+            table.push(0)
+        }
+        Result.Ok(CountMin { width, depth, table, weight: 0 })
+    }
+
+    fn add(&mut self, value: [u8], weight: u64 = 1): Result<(), SketchError> {
+        if weight > u64.MAX - self.weight {
+            return Result.Err(SketchError.Overflow)
+        }
+        for row in 0..self.depth {
+            let at = position(self.width, row, value)
+            self.table[at] += weight
+        }
+        self.weight += weight
+        Result.Ok(())
+    }
+
+    fn estimate(&self, value: [u8]): u64 {
+        let mut least = self.weight
+        for row in 0..self.depth {
+            least = least.min(self.table[position(self.width, row, value)])
+        }
+        least
+    }
+
+    fn merge(&mut self, rhs: &CountMin): Result<(), SketchError> {
+        if self.width != rhs.width || self.depth != rhs.depth {
+            return Result.Err(SketchError.Incompatible)
+        }
+        if rhs.weight > u64.MAX - self.weight {
+            return Result.Err(SketchError.Overflow)
+        }
+        for i in 0..self.table.len() {
+            self.table[i] += rhs.table[i]
+        }
+        self.weight += rhs.weight
+        Result.Ok(())
+    }
+
+    fn size_bytes(&self): usize {
+        self.table.len() * 8
+    }
+    fn counters(&self): [u64] {
+        self.table.as_slice()
+    }
+    fn total(&self): u64 {
+        self.weight
+    }
+    fn expected_error(&self): f64 {
+        f64.E / (self.width as f64) * (self.weight as f64)
+    }
+    fn expected_failure_rate(&self): f64 {
+        (-(self.depth as f64)).exp()
+    }
+}
+
+priv fn position(width: usize, row: usize, value: [u8]): usize {
+    let seed = SEED_B.wrapping_mul(row as u64)
+    row * width + (xxh64(seed, value) % (width as u64)) as usize
+}
+
+test "fixed empty-byte hash positions, merge and configuration refusal" {
+    let empty = "".as_bytes()
+    let mut bloom = Bloom.with_shape(64, 1)?
+    bloom.insert(empty)
+    assert_eq(bloom.words()[0], 1 as u64 << 25)?
+    assert_eq(bloom.size_bytes(), 8)?
+    let mut combined = Bloom.with_shape(64, 1)?
+    combined.merge(&bloom)?
+    assert(combined.contains(empty))?
+    assert(combined.merge(&Bloom.with_shape(65, 1)?).is_err())?
+    let mut hll = HyperLogLog.new(4)?
+    assert_eq(hll.estimate(), 0.0)?
+    hll.insert(empty)
+    for i in 0 as usize..16 {
+        assert_eq(hll.registers()[i], if i == 14 { 1 as u8 } else { 0 })?
+    }
+    let mut frequencies = CountMin.with_shape(8, 1)?
+    frequencies.add(empty, 3)?
+    assert_eq(frequencies.counters()[1], 3)?
+    assert_eq(frequencies.estimate(empty), 3)?
+    assert(frequencies.add(empty, u64.MAX).is_err())?
+    assert_eq(frequencies.total(), 3)?
+}
+
+test "deterministic distinct estimates, false positives and count-min merges" {
+    let mut bloom = Bloom.new(1000, 0.02)?
+    let mut hll = HyperLogLog.new(10)?
+    let mut other = HyperLogLog.new(10)?
+    let mut a = CountMin.new(0.01, 0.01)?
+    let mut b = CountMin.new(0.01, 0.01)?
+    for i in 0 as u64..10000 {
+        let bytes = i.to_le_bytes()
+        if i < 1000 {
+            bloom.insert(bytes[0..8])
+        }
+        if i % 2 == 0 {
+            hll.insert(bytes[0..8])
+        } else {
+            other.insert(bytes[0..8])
+        }
+        if i < 100 {
+            a.add(bytes[0..8], i + 1)?
+            b.add(bytes[0..8], 2)?
+        }
+    }
+    hll.merge(&other)?
+    assert((hll.estimate() - 10000.0).abs() < 850.0)?
+    assert(hll.expected_relative_error() < 0.04)?
+    let mut false_positives: usize = 0
+    for i in 0 as u64..10000 {
+        let bytes = i.to_le_bytes()
+        if i < 1000 {
+            assert(bloom.contains(bytes[0..8]))?
+        } else if bloom.contains(bytes[0..8]) {
+            false_positives += 1
+        }
+    }
+    assert((false_positives as f64) / 9000.0 < 0.035)?
+    assert(bloom.expected_false_positive(1000) < 0.021)?
+    a.merge(&b)?
+    for i in 0 as u64..100 {
+        let bytes = i.to_le_bytes()
+        let actual = a.estimate(bytes[0..8])
+        assert(actual >= i + 3)?
+        assert(((actual - i - 3) as f64) <= a.expected_error())?
+    }
+}

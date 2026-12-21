@@ -1,0 +1,457 @@
+//! Owned, nonblocking serial ports that use the standard readiness reactor.
+priv use std.fs
+priv use std.reactor.{Interest, wait_ready}
+priv use std.target.{Os, os}
+priv use std.time.{Duration, Instant}
+
+priv use linux.termios.termios as LinuxMode
+priv use macos.termios.termios as DarwinMode
+
+enum Parity : Copy, Clone, Eq, Debug {
+    None,
+    Even,
+    Odd,
+}
+enum FlowControl : Copy, Clone, Eq, Debug {
+    None,
+    Software,
+    Hardware,
+}
+enum Clear : Copy, Clone, Eq, Debug {
+    Input,
+    Output,
+    Both,
+}
+
+struct Settings : Copy, Clone {
+    baud: u32,
+    data_bits: u8,
+    parity: Parity,
+    stop_bits: u8,
+    flow_control: FlowControl,
+    read_timeout: Duration,
+    write_timeout: Duration,
+    exclusive: bool,
+}
+
+Settings {
+    fn new(baud: u32): Settings {
+        Settings {
+            baud,
+            data_bits: 8,
+            parity: Parity.None,
+            stop_bits: 1,
+            flow_control: FlowControl.None,
+            read_timeout: Duration.from_secs(1),
+            write_timeout: Duration.from_secs(1),
+            exclusive: true,
+        }
+    }
+}
+
+struct SerialPort {
+    priv fd: i32,
+    priv path: String,
+    priv settings: Settings,
+}
+
+c {
+    priv fn open(path: CPtr<CChar>, flags: i32, ...): i32
+    priv fn close(fd: i32): i32
+    priv fn isatty(fd: i32): i32
+    priv fn read(fd: i32, bytes: CPtr<u8>, count: usize): isize
+    priv fn write(fd: i32, bytes: CPtr<u8>, count: usize): isize
+    priv fn ioctl(fd: i32, request: usize, ...): i32
+    priv fn tcgetattr(fd: i32, mode: CPtr<CVoid>): i32
+    priv fn tcsetattr(fd: i32, action: i32, mode: CPtr<CVoid>): i32
+    priv fn cfmakeraw(mode: CPtr<CVoid>)
+    priv fn cfsetspeed(mode: CPtr<CVoid>, speed: u64): i32
+    priv fn tcflush(fd: i32, selector: i32): i32
+    priv blocking fn tcdrain(fd: i32): i32
+    priv blocking fn tcsendbreak(fd: i32, duration: i32): i32
+    priv fn __errno_location(): CPtr<i32>
+    priv fn __error(): CPtr<i32>
+}
+
+priv fn unix(): bool {
+    os == Os.Linux || os == Os.MacOs
+}
+
+priv fn errno(): i32 {
+    if os == Os.Linux {
+        unsafe { *__errno_location() }
+    } else {
+        unsafe { *__error() }
+    }
+}
+
+priv fn err(path: str, writing: bool, kind: IoErrorKind, code: Option<i32>): IoError {
+    if writing {
+        IoError.Write { path: path.to_string(), kind, os_code: code }
+    } else {
+        IoError.Read { path: path.to_string(), kind, os_code: code }
+    }
+}
+
+priv fn failure(path: str, writing: bool, code: i32): IoError {
+    let kind = match code {
+        2 => IoErrorKind.NotFound,
+        1 | 13 => IoErrorKind.PermissionDenied,
+        16 => IoErrorKind.ResourceBusy,
+        9 | 22 | 25 => IoErrorKind.InvalidInput,
+        _ => IoErrorKind.Other,
+    }
+    err(path, writing, kind, Option.Some(code))
+}
+
+priv fn linux_baud(baud: u32): Option<u32> {
+    let value: u32 = match baud {
+        50 => 1,
+        75 => 2,
+        110 => 3,
+        134 => 4,
+        150 => 5,
+        200 => 6,
+        300 => 7,
+        600 => 8,
+        1200 => 9,
+        1800 => 10,
+        2400 => 11,
+        4800 => 12,
+        9600 => 13,
+        19200 => 14,
+        38400 => 15,
+        57600 => 4097,
+        115200 => 4098,
+        230400 => 4099,
+        460800 => 4100,
+        500000 => 4101,
+        576000 => 4102,
+        921600 => 4103,
+        1000000 => 4104,
+        1152000 => 4105,
+        1500000 => 4106,
+        2000000 => 4107,
+        2500000 => 4108,
+        3000000 => 4109,
+        3500000 => 4110,
+        4000000 => 4111,
+        _ => return Option.None,
+    }
+    Option.Some(value)
+}
+
+priv fn validate(settings: Settings): Result<(), IoError> {
+    if settings.baud == 0
+        || settings.data_bits < 5
+        || settings.data_bits > 8
+        || settings.stop_bits < 1
+        || settings.stop_bits > 2
+        || (os == Os.Linux && linux_baud(settings.baud).is_none()) {
+        return Result.Err(IoError.InvalidInput)
+    }
+    Result.Ok(())
+}
+
+priv fn configure_linux(fd: i32, path: str, settings: Settings): Result<(), IoError> {
+    let mut mode = LinuxMode {
+        c_iflag: 0,
+        c_oflag: 0,
+        c_cflag: 0,
+        c_lflag: 0,
+        c_line: 0,
+        c_cc: [0; 32],
+        c_ispeed: 0,
+        c_ospeed: 0,
+    }
+    let pointer = unsafe { (&mut mode) as CPtr<CVoid> }
+    if unsafe { tcgetattr(fd, pointer) } != 0 {
+        return Result.Err(failure(path, false, errno()))
+    }
+    unsafe { cfmakeraw(pointer) }
+    // CLOCAL/CREAD, data width, and speed. Clear the complete CBAUD/CIBAUD
+    // fields so input and output share the newly selected speed.
+    let speed = linux_baud(settings.baud).unwrap()
+    mode.c_cflag &= !(0x100f | 0x100f0000 | 0x30 | 0x40 | 0x100 | 0x200 | 0x80000000)
+    mode.c_cflag |= 0x800 | 0x80 | speed | ((settings.data_bits as u32 - 5) << 4)
+    if settings.stop_bits == 2 {
+        mode.c_cflag |= 0x40
+    }
+    if settings.parity != Parity.None {
+        mode.c_cflag |= 0x100
+        mode.c_iflag |= 0x10
+        if settings.parity == Parity.Odd {
+            mode.c_cflag |= 0x200
+        }
+    }
+    mode.c_iflag &= !(0x400 | 0x1000)
+    if settings.flow_control == FlowControl.Software {
+        mode.c_iflag |= 0x400 | 0x1000
+    }
+    if settings.flow_control == FlowControl.Hardware {
+        mode.c_cflag |= 0x80000000
+    }
+    mode.c_ispeed = speed
+    mode.c_ospeed = speed
+    mode.c_cc[5] = 0
+    mode.c_cc[6] = 1
+    if unsafe { tcsetattr(fd, 0, (&mut mode) as CPtr<CVoid>) } != 0 {
+        return Result.Err(failure(path, true, errno()))
+    }
+    Result.Ok(())
+}
+
+priv fn configure_macos(fd: i32, path: str, settings: Settings): Result<(), IoError> {
+    let mut mode = DarwinMode {
+        c_iflag: 0,
+        c_oflag: 0,
+        c_cflag: 0,
+        c_lflag: 0,
+        c_cc: [0; 20],
+        c_ispeed: 0,
+        c_ospeed: 0,
+    }
+    let pointer = unsafe { (&mut mode) as CPtr<CVoid> }
+    if unsafe { tcgetattr(fd, pointer) } != 0 {
+        return Result.Err(failure(path, false, errno()))
+    }
+    unsafe { cfmakeraw(pointer) }
+    mode.c_cflag &= !(0x300 | 0x400 | 0x1000 | 0x2000 | 0x10000 | 0x20000)
+    mode.c_cflag |= 0x8000 | 0x800 | ((settings.data_bits as u64 - 5) << 8)
+    if settings.stop_bits == 2 {
+        mode.c_cflag |= 0x400
+    }
+    if settings.parity != Parity.None {
+        mode.c_cflag |= 0x1000
+        mode.c_iflag |= 0x10
+        if settings.parity == Parity.Odd {
+            mode.c_cflag |= 0x2000
+        }
+    }
+    mode.c_iflag &= !(0x200 | 0x400)
+    if settings.flow_control == FlowControl.Software {
+        mode.c_iflag |= 0x200 | 0x400
+    }
+    if settings.flow_control == FlowControl.Hardware {
+        mode.c_cflag |= 0x10000 | 0x20000
+    }
+    mode.c_cc[16] = 1
+    mode.c_cc[17] = 0
+    if unsafe { cfsetspeed((&mut mode) as CPtr<CVoid>, settings.baud as u64) } != 0 {
+        return Result.Err(failure(path, true, errno()))
+    }
+    if unsafe { tcsetattr(fd, 0, (&mut mode) as CPtr<CVoid>) } != 0 {
+        return Result.Err(failure(path, true, errno()))
+    }
+    Result.Ok(())
+}
+
+/// List candidate native device names. Enumeration never opens a device.
+fn ports(): Result<List<String>, IoError> {
+    if !unix() {
+        return Result.Err(err("<serial>", false, IoErrorKind.Unsupported, Option.None))
+    }
+    let mut paths = List<String>.new()
+    for entry in fs.read_dir("/dev")? {
+        let name = entry.as_str()
+        let visible = if os == Os.MacOs {
+            name.starts_with("cu.")
+        } else {
+            name.starts_with("ttyUSB")
+                || name.starts_with("ttyACM")
+                || name.starts_with("ttyS")
+                || name.starts_with("ttyAMA")
+                || name.starts_with("ttyTHS")
+                || name.starts_with("rfcomm")
+        }
+        if visible {
+            paths.push(format("/dev/{name}"))
+        }
+    }
+    paths.sort()
+    Result.Ok(paths)
+}
+
+SerialPort {
+    /// Open an explicitly selected tty, without acquiring it as the controlling
+    /// terminal. On Windows this checkpoint reports Unsupported.
+    fn open(path: str, settings: Settings): Result<SerialPort, IoError> {
+        if !unix() {
+            return Result.Err(err(path, false, IoErrorKind.Unsupported, Option.None))
+        }
+        if path.is_empty() || path.contains("\0") {
+            return Result.Err(IoError.InvalidInput)
+        }
+        validate(settings)?
+        let name = CString.from(path)
+        let flags = if os == Os.Linux { 2 | 0x100 | 0x800 | 0x80000 } else { 2 | 0x20000 | 4 | 0x1000000 }
+        let fd = unsafe { open(name.as_ptr(), flags) }
+        if fd < 0 {
+            return Result.Err(failure(path, false, errno()))
+        }
+        let mut port = SerialPort { fd, path: path.to_string(), settings }
+        if unsafe { isatty(fd) } == 0 {
+            return Result.Err(IoError.InvalidInput)
+        }
+        if settings.exclusive {
+            let code: usize = if os == Os.Linux { 0x540c } else { 0x2000740d }
+            if unsafe { ioctl(fd, code) } != 0 {
+                return Result.Err(failure(path, true, errno()))
+            }
+        }
+        port.configure(settings)?
+        Result.Ok(port)
+    }
+
+    fn configure(&mut self, settings: Settings): Result<(), IoError> {
+        validate(settings)?
+        if settings.exclusive != self.settings.exclusive {
+            return Result.Err(IoError.InvalidInput)
+        }
+        if os == Os.Linux {
+            configure_linux(self.fd, self.path.as_str(), settings)?
+        } else if os == Os.MacOs {
+            configure_macos(self.fd, self.path.as_str(), settings)?
+        } else {
+            return Result.Err(err(self.path.as_str(), true, IoErrorKind.Unsupported, Option.None))
+        }
+        self.settings = settings
+        Result.Ok(())
+    }
+
+    fn settings(&self): Settings {
+        self.settings
+    }
+
+    fn clear(&mut self, direction: Clear): Result<(), IoError> {
+        let index = match direction {
+            Clear.Input => 0,
+            Clear.Output => 1,
+            Clear.Both => 2,
+        }
+        let selector = if os == Os.MacOs { index + 1 } else { index }
+        if os != Os.Linux && os != Os.MacOs {
+            return Result.Err(err(self.path.as_str(), true, IoErrorKind.Unsupported, Option.None))
+        }
+        if unsafe { tcflush(self.fd, selector) } == 0 {
+            Result.Ok(())
+        } else {
+            Result.Err(failure(self.path.as_str(), true, errno()))
+        }
+    }
+
+    fn send_break(&mut self): Result<(), IoError> {
+        if os != Os.Linux && os != Os.MacOs {
+            return Result.Err(err(self.path.as_str(), true, IoErrorKind.Unsupported, Option.None))
+        }
+        if unsafe { tcsendbreak(self.fd, 0) } == 0 {
+            Result.Ok(())
+        } else {
+            // A blocking extern ran on a helper; errno here would name the wrong thread.
+            Result.Err(err(self.path.as_str(), true, IoErrorKind.Other, Option.None))
+        }
+    }
+}
+
+priv fn wait(fd: i32, path: str, writing: bool, start: Instant, timeout: Duration): Result<(), IoError> {
+    let elapsed = start.elapsed()
+    if elapsed >= timeout {
+        return Result.Err(err(path, writing, IoErrorKind.TimedOut, Option.None))
+    }
+    let interest = if writing { Interest.Writable } else { Interest.Readable }
+    let _ = wait_ready(fd as i64, interest, Option.Some(timeout.saturating_sub(elapsed)))?
+    Result.Ok(())
+}
+
+SerialPort : Read {
+    fn read(&mut self, buf: &mut List<u8>, maximum: usize): Result<usize, IoError> {
+        if !unix() {
+            return Result.Err(err(self.path.as_str(), false, IoErrorKind.Unsupported, Option.None))
+        }
+        if maximum == 0 {
+            return Result.Ok(0)
+        }
+        let mut chunk: [u8; 4096] = [0; 4096]
+        let count = maximum.min(chunk.len())
+        let since = Instant.now()
+        loop {
+            let n = unsafe { read(self.fd, (&mut chunk[0]) as CPtr<u8>, count) }
+            if n >= 0 {
+                buf.extend_from_slice(chunk[0..n as usize])
+                return Result.Ok(n as usize)
+            }
+            let code = errno()
+            if code != 4 && code != (if os == Os.Linux { 11 } else { 35 }) {
+                return Result.Err(failure(self.path.as_str(), false, code))
+            }
+            wait(self.fd, self.path.as_str(), false, since, self.settings.read_timeout)?
+        }
+    }
+}
+
+SerialPort : Write {
+    fn write(&mut self, data: [u8]): Result<usize, IoError> {
+        if !unix() {
+            return Result.Err(err(self.path.as_str(), true, IoErrorKind.Unsupported, Option.None))
+        }
+        if data.is_empty() {
+            return Result.Ok(0)
+        }
+        let since = Instant.now()
+        loop {
+            let n = unsafe { write(self.fd, (&data[0]) as CPtr<u8>, data.len()) }
+            if n >= 0 {
+                return Result.Ok(n as usize)
+            }
+            let code = errno()
+            if code != 4 && code != (if os == Os.Linux { 11 } else { 35 }) {
+                return Result.Err(failure(self.path.as_str(), true, code))
+            }
+            wait(self.fd, self.path.as_str(), true, since, self.settings.write_timeout)?
+        }
+    }
+
+    fn flush(&mut self): Result<(), IoError> {
+        if !unix() {
+            return Result.Err(err(self.path.as_str(), true, IoErrorKind.Unsupported, Option.None))
+        }
+        if unsafe { tcdrain(self.fd) } == 0 {
+            Result.Ok(())
+        } else {
+            Result.Err(err(self.path.as_str(), true, IoErrorKind.Other, Option.None))
+        }
+    }
+}
+
+SerialPort : Drop {
+    fn drop(&mut self) {
+        if os == Os.Linux || os == Os.MacOs {
+            let _ = unsafe { close(self.fd) }
+        }
+    }
+}
+
+test "serial PTY traffic, settings, and read timeout" {
+    if os == Os.Linux || os == Os.MacOs {
+        let pair = std.pty.PtyPair.open()?
+        let path = pair.slave_name()?
+        let mut settings = Settings.new(9600)
+        settings.read_timeout = Duration.from_millis(20)
+        settings.exclusive = false
+        let mut port = SerialPort.open(path.as_str(), settings)?
+        assert_eq(port.settings().baud, 9600)?
+        let data = "in".as_bytes()
+        assert_eq(unsafe { write(pair.master_fd(), (&data[0]) as CPtr<u8>, 2) }, 2)?
+        let mut buffer = List<u8>.new()
+        port.read_exact(&mut buffer, 2)?
+        assert_eq(buffer.to_text()?.as_str(), "in")?
+        let none = port.read(&mut buffer, 1)
+        assert(none.err().unwrap().kind() == IoErrorKind.TimedOut)?
+        port.write_all("out".as_bytes())?
+        let mut out: [u8; 3] = [0; 3]
+        assert_eq(unsafe { read(pair.master_fd(), (&mut out[0]) as CPtr<u8>, 3) }, 3)?
+        assert_eq(out[0], 111)?
+    } else {
+        assert(SerialPort.open("COM1", Settings.new(9600)).err().unwrap().kind() == IoErrorKind.Unsupported)?
+    }
+}

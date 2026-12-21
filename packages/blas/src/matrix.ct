@@ -1,0 +1,191 @@
+//! Compact or leading-dimension-padded matrix storage for LP64 BLAS.
+use math.DynMatrix
+
+priv const BLAS_MAX: usize = 2147483647
+
+enum Order : Copy, Clone, Eq, Debug {
+    RowMajor,
+    ColumnMajor,
+}
+
+Order {
+    fn code(self): i32 {
+        if self == Order.RowMajor {
+            101
+        } else {
+            102
+        }
+    }
+}
+
+enum Transpose : Copy, Clone, Eq, Debug {
+    No,
+    Yes,
+}
+
+Transpose {
+    fn code(self): i32 {
+        if self == Transpose.No {
+            111
+        } else {
+            112
+        }
+    }
+}
+
+error enum BlasError : Debug {
+    Library(String) "BLAS library: {0}",
+    Shape(String) "BLAS shape mismatch: {0}",
+    Range "BLAS dimensions, leading dimension or storage are outside the LP64 range",
+    Unavailable(String) "BLAS routine unavailable: {0}",
+    Singular(i32) "singular factor at one-based index {0}",
+    NotPositiveDefinite(i32) "non-positive-definite leading minor of order {0}",
+    Argument(i32) "LAPACK rejected one-based argument {0}",
+}
+
+/// A checked matrix shape, along with its physical ordering and stride.
+struct Layout : Copy, Clone, Eq, Debug {
+    priv rows: usize,
+    priv cols: usize,
+    priv ld: usize,
+    priv order: Order,
+}
+
+Layout {
+    fn new(rows: usize, cols: usize, ld: usize, order: Order): Result<Layout, BlasError> {
+        let minor = if order == Order.RowMajor { cols } else { rows }
+        if rows > BLAS_MAX || cols > BLAS_MAX || ld > BLAS_MAX || ld < minor.max(1) {
+            return Result.Err(BlasError.Range)
+        }
+        let major = if order == Order.RowMajor { rows } else { cols }
+        if rows != 0 && cols != 0 && major - 1 > (usize.MAX - minor) / ld {
+            return Result.Err(BlasError.Range)
+        }
+        Result.Ok(Layout { rows, cols, ld, order })
+    }
+
+    fn compact(rows: usize, cols: usize, order: Order = Order.RowMajor): Result<Layout, BlasError> {
+        let ld = if order == Order.RowMajor { cols } else { rows }
+        Layout.new(rows, cols, ld.max(1), order)
+    }
+
+    fn rows(self): usize {
+        self.rows
+    }
+    fn cols(self): usize {
+        self.cols
+    }
+    fn leading_dimension(self): usize {
+        self.ld
+    }
+    fn order(self): Order {
+        self.order
+    }
+
+    fn required(self): usize {
+        if self.rows == 0 || self.cols == 0 {
+            return 0
+        }
+        if self.order == Order.RowMajor {
+            (self.rows - 1) * self.ld + self.cols
+        } else {
+            (self.cols - 1) * self.ld + self.rows
+        }
+    }
+
+    fn effective(self, op: Transpose): (usize, usize) {
+        if op == Transpose.No {
+            (self.rows, self.cols)
+        } else {
+            (self.cols, self.rows)
+        }
+    }
+
+    fn offset(self, row: usize, col: usize): Option<usize> {
+        if row >= self.rows || col >= self.cols {
+            return Option.None
+        }
+        if self.order == Order.RowMajor {
+            Option.Some(row * self.ld + col)
+        } else {
+            Option.Some(col * self.ld + row)
+        }
+    }
+}
+
+struct Matrix<T: Copy> : Clone {
+    priv layout: Layout,
+    priv storage: List<T>,
+}
+
+Matrix<T> {
+    fn from_list(layout: Layout, storage: List<T>): Result<Matrix<T>, BlasError> {
+        if storage.len() < layout.required() {
+            return Result.Err(BlasError.Range)
+        }
+        Result.Ok(Matrix { layout, storage })
+    }
+
+    fn filled(layout: Layout, fill: T): Result<Matrix<T>, BlasError> {
+        // List allocations are backed by pointer-sized addresses.
+        if layout.required() > isize.MAX as usize / T.size().max(1) {
+            return Result.Err(BlasError.Range)
+        }
+        let mut storage = List<T>.new()
+        storage.resize(layout.required(), fill)
+        Result.Ok(Matrix { layout, storage })
+    }
+
+    fn layout(&self): Layout {
+        self.layout
+    }
+    fn storage(&self): [T] {
+        self.storage.as_slice()
+    }
+    priv unsafe fn pointer(&self): CPtr<T> {
+        (&self.storage[0]) as CPtr<T>
+    }
+    priv unsafe fn pointer_mut(&mut self): CPtr<T> {
+        (&mut self.storage[0]) as CPtr<T>
+    }
+
+    fn get(&self, row: usize, col: usize): Option<T> {
+        if let Option.Some(at) = self.layout.offset(row, col) {
+            Option.Some(self.storage[at])
+        } else {
+            Option.None
+        }
+    }
+
+    fn set(&mut self, row: usize, col: usize, value: T): bool {
+        if let Option.Some(at) = self.layout.offset(row, col) {
+            self.storage[at] = value
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn from_math(matrix: &DynMatrix): Result<Matrix<f64>, BlasError> {
+    Matrix.from_list(Layout.compact(matrix.rows(), matrix.cols())?, matrix.data.clone())
+}
+
+fn to_math(matrix: &Matrix<f64>): DynMatrix {
+    let shape = matrix.layout()
+    let mut list = List<f64>.with_capacity(shape.rows() * shape.cols())
+    for i in 0..shape.rows() {
+        for j in 0..shape.cols() {
+            list.push(matrix.get(i, j).unwrap())
+        }
+    }
+    DynMatrix.from_list(shape.rows(), shape.cols(), list)
+}
+
+fn vector_len(length: usize): Result<i32, BlasError> {
+    if length > BLAS_MAX {
+        Result.Err(BlasError.Range)
+    } else {
+        Result.Ok(length as i32)
+    }
+}

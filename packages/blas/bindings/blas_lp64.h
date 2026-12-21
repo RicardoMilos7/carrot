@@ -1,0 +1,30 @@
+// Carrot's reviewed LP64 subset from the CBLAS and LAPACKE public C APIs.
+#include <stddef.h>
+double cblas_ddot(int arg0, double * arg1, int arg2, double * arg3, int arg4);
+void cblas_daxpy(int arg0, double arg1, double * arg2, int arg3, double * arg4, int arg5);
+void cblas_dscal(int arg0, double arg1, double * arg2, int arg3);
+double cblas_dnrm2(int arg0, double * arg1, int arg2);
+double cblas_dasum(int arg0, double * arg1, int arg2);
+size_t cblas_idamax(int n, const double *x, int incx);
+void cblas_dgemv(int arg0, int arg1, int arg2, int arg3, double arg4, double * arg5, int arg6, double * arg7, int arg8, double arg9, double * arg10, int arg11);
+void cblas_dger(int arg0, int arg1, int arg2, double arg3, double * arg4, int arg5, double * arg6, int arg7, double * arg8, int arg9);
+void cblas_dtrsv(int arg0, int arg1, int arg2, int arg3, int arg4, double * arg5, int arg6, double * arg7, int arg8);
+void cblas_dgemm(int arg0, int arg1, int arg2, int arg3, int arg4, int arg5, double arg6, double * arg7, int arg8, double * arg9, int arg10, double arg11, double * arg12, int arg13);
+void cblas_dsyrk(int arg0, int arg1, int arg2, int arg3, int arg4, double arg5, double * arg6, int arg7, double arg8, double * arg9, int arg10);
+void cblas_dtrsm(int arg0, int arg1, int arg2, int arg3, int arg4, int arg5, int arg6, double arg7, double * arg8, int arg9, double * arg10, int arg11);
+int LAPACKE_dgesv(int arg0, int arg1, int arg2, double * arg3, int arg4, int * arg5, double * arg6, int arg7);
+int LAPACKE_dpotrf(int arg0, char arg1, int arg2, double * arg3, int arg4);
+float cblas_sdot(int arg0, float * arg1, int arg2, float * arg3, int arg4);
+void cblas_saxpy(int arg0, float arg1, float * arg2, int arg3, float * arg4, int arg5);
+void cblas_sscal(int arg0, float arg1, float * arg2, int arg3);
+float cblas_snrm2(int arg0, float * arg1, int arg2);
+float cblas_sasum(int arg0, float * arg1, int arg2);
+size_t cblas_isamax(int n, const float *x, int incx);
+void cblas_sgemv(int arg0, int arg1, int arg2, int arg3, float arg4, float * arg5, int arg6, float * arg7, int arg8, float arg9, float * arg10, int arg11);
+void cblas_sger(int arg0, int arg1, int arg2, float arg3, float * arg4, int arg5, float * arg6, int arg7, float * arg8, int arg9);
+void cblas_strsv(int arg0, int arg1, int arg2, int arg3, int arg4, float * arg5, int arg6, float * arg7, int arg8);
+void cblas_sgemm(int arg0, int arg1, int arg2, int arg3, int arg4, int arg5, float arg6, float * arg7, int arg8, float * arg9, int arg10, float arg11, float * arg12, int arg13);
+void cblas_ssyrk(int arg0, int arg1, int arg2, int arg3, int arg4, float arg5, float * arg6, int arg7, float arg8, float * arg9, int arg10);
+void cblas_strsm(int arg0, int arg1, int arg2, int arg3, int arg4, int arg5, int arg6, float arg7, float * arg8, int arg9, float * arg10, int arg11);
+int LAPACKE_sgesv(int arg0, int arg1, int arg2, float * arg3, int arg4, int * arg5, float * arg6, int arg7);
+int LAPACKE_spotrf(int arg0, char arg1, int arg2, float * arg3, int arg4);

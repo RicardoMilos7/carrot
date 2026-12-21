@@ -234,6 +234,9 @@ jobs:
 
       - name: Build, smoke-test, and package
         shell: bash
+        env:
+          # Linux/Windows hosted runners leave room for two compiler processes; macOS arm64 has 7 GB.
+          CARROT_RELEASE_PACKAGE_JOBS: ${{ matrix.family == 'macos' && '1' || '2' }}
         run: |
           set -eu
           cargo build --release --locked -p carrot_driver
@@ -289,6 +292,8 @@ jobs:
         env:
           CARROT_VERSION: ${{ needs.plan.outputs.version }}
           CARROT_CHANNEL: ${{ needs.plan.outputs.channel }}
+          # A serial rebuild must produce the same archive as the parallel Linux x64 build.
+          CARROT_RELEASE_PACKAGE_JOBS: '1'
         run: |
           set -eu
           cargo build --release --locked -p carrot_driver

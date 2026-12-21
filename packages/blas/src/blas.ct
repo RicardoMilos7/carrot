@@ -1,0 +1,1106 @@
+//! Runtime-loaded LP64 CBLAS and LAPACKE, without an implicit vendor dependency.
+use matrix
+use matrix.{BlasError, Layout, Matrix, Order, Transpose, from_math, to_math}
+use raw
+priv use std.dylib.{Library, LibraryError}
+priv use std.target.{Os, os}
+
+priv use matrix.vector_len
+
+enum Triangle : Copy, Clone, Eq, Debug {
+    Upper,
+    Lower,
+}
+Triangle {
+    priv fn code(self): i32 {
+        if self == Triangle.Upper {
+            121
+        } else {
+            122
+        }
+    }
+}
+
+enum Diagonal : Copy, Clone, Eq, Debug {
+    NonUnit,
+    Unit,
+}
+Diagonal {
+    priv fn code(self): i32 {
+        if self == Diagonal.NonUnit {
+            131
+        } else {
+            132
+        }
+    }
+}
+
+enum Side : Copy, Clone, Eq, Debug {
+    Left,
+    Right,
+}
+Side {
+    priv fn code(self): i32 {
+        if self == Side.Left {
+            141
+        } else {
+            142
+        }
+    }
+}
+
+priv fn load_error(failure: LibraryError): BlasError {
+    BlasError.Library(format("{failure}"))
+}
+
+priv unsafe fn optional_symbol(lib: &Library, name: str): CPtr<CVoid> {
+    match lib.symbol(name) {
+        Result.Ok(ptr) => ptr,
+        Result.Err(_) => CPtr.null(),
+    }
+}
+
+priv fn validate_lp64(lib: &Library): Result<(), BlasError> {
+    unsafe {
+        let config_address = optional_symbol(lib, "openblas_get_config")
+        if !config_address.is_null() {
+            let config = config_address as c fn(): CPtr<CChar>
+            let text = config()
+            if !text.is_null() && CStr.to_string(text).as_str().contains("USE64BITINT") {
+                return Result.Err(BlasError.Library("ILP64 OpenBLAS is not supported".to_string()))
+            }
+        }
+        Result.Ok(())
+    }
+}
+
+/// A loaded, trusted LP64 (32-bit BLAS integer) implementation.
+struct Blas {
+    priv library: Library,
+    priv lapack: Option<Library>,
+}
+
+Blas {
+    /// Tries conventional system OpenBLAS and platform CBLAS libraries.
+    fn open(): Result<Blas, BlasError> {
+        if os == Os.MacOs {
+            let path = "/System/Library/Frameworks/Accelerate.framework/Accelerate"
+            return Result.Ok(Blas { library: Library.open(path).map_err(load_error)?, lapack: Option.None })
+        }
+        let vendor = if os == Os.Windows { "libopenblas.dll" } else { "libopenblas.so.0" }
+        match Library.open_system(vendor) {
+            Result.Ok(library) => Result.Ok(Blas {
+                library,
+                lapack: Option.None,
+            }),
+            Result.Err(first) => {
+                if os == Os.Windows {
+                    Result.Err(load_error(first))
+                } else {
+                    let library = Library.open_system("libblas.so.3").map_err(load_error)?
+                    let lapack = match Library.open_system("liblapacke.so.3") {
+                        Result.Ok(found) => Option.Some(found),
+                        Result.Err(_) => Option.None,
+                    }
+                    Result.Ok(Blas { library, lapack })
+                }
+            }
+        }
+    }
+
+    /// The absolute paths must identify trusted native libraries with the LP64 C ABI.
+    /// Do not pass an ILP64 OpenBLAS build to this entry point.
+    unsafe fn open_path(cblas: str, lapacke: Option<str> = Option.None): Result<Blas, BlasError> {
+        let library = Library.open(cblas).map_err(load_error)?
+        validate_lp64(&library)?
+        let lapack = if let Option.Some(path) = lapacke {
+            Option.Some(Library.open(path).map_err(load_error)?)
+        } else {
+            Option.None
+        }
+        Result.Ok(Blas { library, lapack })
+    }
+
+    priv unsafe fn lapack_symbol(&self, name: str): Result<CPtr<CVoid>, BlasError> {
+        if let Option.Some(lib) = self.lapack {
+            lib.symbol(name).map_err(load_error)
+        } else {
+            self.library.symbol(name).map_err(load_error)
+        }
+    }
+
+    fn threads(&self): Result<i32, BlasError> {
+        unsafe {
+            let fn_address = optional_symbol(&self.library, "openblas_get_num_threads")
+            if fn_address.is_null() {
+                return Result.Err(BlasError.Unavailable("OpenBLAS get threads".to_string()))
+            }
+            let get = fn_address as c fn(): i32
+            Result.Ok(get())
+        }
+    }
+
+    /// Changes a process-wide OpenBLAS setting. Coordinate with all users of
+    /// that library and do not call this while another BLAS operation is in flight.
+    unsafe fn set_threads(&self, count: i32): Result<(), BlasError> {
+        if count <= 0 {
+            return Result.Err(BlasError.Range)
+        }
+        let fn_address = optional_symbol(&self.library, "openblas_set_num_threads")
+        if fn_address.is_null() {
+            return Result.Err(BlasError.Unavailable("OpenBLAS set threads".to_string()))
+        }
+        let set = fn_address as c fn(i32)
+        set(count)
+        Result.Ok(())
+    }
+    fn dot(&self, x: [f64], y: [f64]): Result<f64, BlasError> {
+        if x.len() != y.len() {
+            return Result.Err(BlasError.Shape(format("dot lengths {} and {}", x.len(), y.len())))
+        }
+        let n = vector_len(x.len())?
+        if n == 0 {
+            return Result.Ok(0.0)
+        }
+        unsafe {
+            let native = self.library.symbol("cblas_ddot").map_err(load_error)? as c fn(
+                i32,
+                CPtr<f64>,
+                i32,
+                CPtr<f64>,
+                i32,
+            ): f64
+            Result.Ok(native(n, (&x[0]) as CPtr<f64>, 1, (&y[0]) as CPtr<f64>, 1))
+        }
+    }
+
+    fn axpy(&self, alpha: f64, x: [f64], y: &mut List<f64>): Result<(), BlasError> {
+        if x.len() != y.len() {
+            return Result.Err(BlasError.Shape(format("axpy lengths {} and {}", x.len(), y.len())))
+        }
+        let n = vector_len(x.len())?
+        if n == 0 {
+            return Result.Ok(())
+        }
+        unsafe {
+            let native = self.library.symbol("cblas_daxpy").map_err(load_error)? as c fn(
+                i32,
+                f64,
+                CPtr<f64>,
+                i32,
+                CPtr<f64>,
+                i32,
+            )
+            native(n, alpha, (&x[0]) as CPtr<f64>, 1, (&mut y[0]) as CPtr<f64>, 1)
+            Result.Ok(())
+        }
+    }
+
+    fn scal(&self, alpha: f64, x: &mut List<f64>): Result<(), BlasError> {
+        let n = vector_len(x.len())?
+        if n == 0 {
+            return Result.Ok(())
+        }
+        unsafe {
+            let native = self.library.symbol("cblas_dscal").map_err(load_error)? as c fn(i32, f64, CPtr<f64>, i32)
+            native(n, alpha, (&mut x[0]) as CPtr<f64>, 1)
+            Result.Ok(())
+        }
+    }
+
+    fn nrm2(&self, x: [f64]): Result<f64, BlasError> {
+        let n = vector_len(x.len())?
+        if n == 0 {
+            return Result.Ok(0.0)
+        }
+        unsafe {
+            let native = self.library.symbol("cblas_dnrm2").map_err(load_error)? as c fn(i32, CPtr<f64>, i32): f64
+            Result.Ok(native(n, (&x[0]) as CPtr<f64>, 1))
+        }
+    }
+
+    fn asum(&self, x: [f64]): Result<f64, BlasError> {
+        let n = vector_len(x.len())?
+        if n == 0 {
+            return Result.Ok(0.0)
+        }
+        unsafe {
+            let native = self.library.symbol("cblas_dasum").map_err(load_error)? as c fn(i32, CPtr<f64>, i32): f64
+            Result.Ok(native(n, (&x[0]) as CPtr<f64>, 1))
+        }
+    }
+
+    fn iamax(&self, x: [f64]): Result<Option<usize>, BlasError> {
+        let n = vector_len(x.len())?
+        if n == 0 {
+            return Result.Ok(Option.None)
+        }
+        unsafe {
+            let address = self.library.symbol("cblas_idamax").map_err(load_error)?
+            let max_index = address as c fn(i32, CPtr<f64>, i32): usize
+            Result.Ok(Option.Some(max_index(n, (&x[0]) as CPtr<f64>, 1)))
+        }
+    }
+
+    fn gemv(&self, alpha: f64, a: &Matrix<f64>, trans: Transpose, x: [f64], beta: f64, y: &mut List<f64>): Result<
+        (),
+        BlasError,
+    > {
+        let layout = a.layout()
+        let (m, n) = layout.effective(trans)
+        if x.len() != n || y.len() != m {
+            return Result.Err(BlasError.Shape(format("gemv matrix {m}x{n}, x {}, y {}", x.len(), y.len())))
+        }
+        if m == 0 {
+            return Result.Ok(())
+        }
+        if n == 0 {
+            for i in 0..m {
+                y[i] = if beta == 0.0 { 0.0 } else { beta * y[i] }
+            }
+            return Result.Ok(())
+        }
+        unsafe {
+            let native = self.library.symbol("cblas_dgemv").map_err(load_error)? as c fn(
+                i32,
+                i32,
+                i32,
+                i32,
+                f64,
+                CPtr<f64>,
+                i32,
+                CPtr<f64>,
+                i32,
+                f64,
+                CPtr<f64>,
+                i32,
+            )
+            native(
+                layout.order().code(),
+                trans.code(),
+                layout.rows() as i32,
+                layout.cols() as i32,
+                alpha,
+                a.pointer(),
+                layout.leading_dimension() as i32,
+                (&x[0]) as CPtr<f64>,
+                1,
+                beta,
+                (&mut y[0]) as CPtr<f64>,
+                1,
+            )
+            Result.Ok(())
+        }
+    }
+
+    fn ger(&self, alpha: f64, x: [f64], y: [f64], a: &mut Matrix<f64>): Result<(), BlasError> {
+        let layout = a.layout()
+        if x.len() != layout.rows() || y.len() != layout.cols() {
+            return Result.Err(
+                BlasError.Shape(format("ger matrix {}x{}, x {}, y {}", layout.rows(), layout.cols(), x.len(), y.len())),
+            )
+        }
+        if x.is_empty() || y.is_empty() {
+            return Result.Ok(())
+        }
+        unsafe {
+            let native = self.library.symbol("cblas_dger").map_err(load_error)? as c fn(
+                i32,
+                i32,
+                i32,
+                f64,
+                CPtr<f64>,
+                i32,
+                CPtr<f64>,
+                i32,
+                CPtr<f64>,
+                i32,
+            )
+            native(
+                layout.order().code(),
+                layout.rows() as i32,
+                layout.cols() as i32,
+                alpha,
+                (&x[0]) as CPtr<f64>,
+                1,
+                (&y[0]) as CPtr<f64>,
+                1,
+                a.pointer_mut(),
+                layout.leading_dimension() as i32,
+            )
+            Result.Ok(())
+        }
+    }
+
+    fn trsv(&self, a: &Matrix<f64>, triangle: Triangle, trans: Transpose, diag: Diagonal, x: &mut List<f64>): Result<
+        (),
+        BlasError,
+    > {
+        let la = a.layout()
+        if la.rows() != la.cols() || x.len() != la.rows() {
+            return Result.Err(BlasError.Shape(format("trsv matrix {}x{}, x {}", la.rows(), la.cols(), x.len())))
+        }
+        if x.is_empty() {
+            return Result.Ok(())
+        }
+        unsafe {
+            let native = self.library.symbol("cblas_dtrsv").map_err(load_error)? as c fn(
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                CPtr<f64>,
+                i32,
+                CPtr<f64>,
+                i32,
+            )
+            native(
+                la.order().code(),
+                triangle.code(),
+                trans.code(),
+                diag.code(),
+                la.rows() as i32,
+                a.pointer(),
+                la.leading_dimension() as i32,
+                (&mut x[0]) as CPtr<f64>,
+                1,
+            )
+            Result.Ok(())
+        }
+    }
+
+    fn gemm(
+        &self,
+        alpha: f64,
+        a: &Matrix<f64>,
+        ta: Transpose,
+        b: &Matrix<f64>,
+        tb: Transpose,
+        beta: f64,
+        out: &mut Matrix<f64>,
+    ): Result<(), BlasError> {
+        let la = a.layout()
+        let lb = b.layout()
+        let lc = out.layout()
+        let (m, k) = la.effective(ta)
+        let (other, n) = lb.effective(tb)
+        if k != other || m != lc.rows() || n != lc.cols() || la.order() != lc.order() || lb.order() != lc.order() {
+            return Result.Err(
+                BlasError.Shape(
+                    format("gemm A {m}x{k}, B {other}x{n}, output {}x{}; all orders must match", lc.rows(), lc.cols()),
+                ),
+            )
+        }
+        if m == 0 || n == 0 {
+            return Result.Ok(())
+        }
+        if k == 0 {
+            for i in 0..m {
+                for j in 0..n {
+                    let next = if beta == 0.0 { 0.0 } else { beta * out.get(i, j).unwrap() }
+                    let _ = out.set(i, j, next)
+                }
+            }
+            return Result.Ok(())
+        }
+        unsafe {
+            let native = self.library.symbol("cblas_dgemm").map_err(load_error)? as c fn(
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                f64,
+                CPtr<f64>,
+                i32,
+                CPtr<f64>,
+                i32,
+                f64,
+                CPtr<f64>,
+                i32,
+            )
+            native(
+                lc.order().code(),
+                ta.code(),
+                tb.code(),
+                m as i32,
+                n as i32,
+                k as i32,
+                alpha,
+                a.pointer(),
+                la.leading_dimension() as i32,
+                b.pointer(),
+                lb.leading_dimension() as i32,
+                beta,
+                out.pointer_mut(),
+                lc.leading_dimension() as i32,
+            )
+            Result.Ok(())
+        }
+    }
+
+    fn syrk(
+        &self,
+        triangle: Triangle,
+        trans: Transpose,
+        alpha: f64,
+        a: &Matrix<f64>,
+        beta: f64,
+        out: &mut Matrix<f64>,
+    ): Result<(), BlasError> {
+        let la = a.layout()
+        let lc = out.layout()
+        let (n, k) = la.effective(trans)
+        if lc.rows() != n || lc.cols() != n || la.order() != lc.order() {
+            return Result.Err(
+                BlasError.Shape(format("syrk A {n}x{k}, output {}x{}; orders must match", lc.rows(), lc.cols())),
+            )
+        }
+        if n == 0 {
+            return Result.Ok(())
+        }
+        if k == 0 {
+            for i in 0..n {
+                for j in 0..n {
+                    if (triangle == Triangle.Upper && j >= i) || (triangle == Triangle.Lower && j <= i) {
+                        let next = if beta == 0.0 { 0.0 } else { beta * out.get(i, j).unwrap() }
+                        let _ = out.set(i, j, next)
+                    }
+                }
+            }
+            return Result.Ok(())
+        }
+        unsafe {
+            let native = self.library.symbol("cblas_dsyrk").map_err(load_error)? as c fn(
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                f64,
+                CPtr<f64>,
+                i32,
+                f64,
+                CPtr<f64>,
+                i32,
+            )
+            native(
+                lc.order().code(),
+                triangle.code(),
+                trans.code(),
+                n as i32,
+                k as i32,
+                alpha,
+                a.pointer(),
+                la.leading_dimension() as i32,
+                beta,
+                out.pointer_mut(),
+                lc.leading_dimension() as i32,
+            )
+            Result.Ok(())
+        }
+    }
+
+    fn trsm(
+        &self,
+        side: Side,
+        triangle: Triangle,
+        trans: Transpose,
+        diag: Diagonal,
+        alpha: f64,
+        a: &Matrix<f64>,
+        b: &mut Matrix<f64>,
+    ): Result<(), BlasError> {
+        let la = a.layout()
+        let lb = b.layout()
+        let n = if side == Side.Left { lb.rows() } else { lb.cols() }
+        if la.rows() != n || la.cols() != n || la.order() != lb.order() {
+            return Result.Err(
+                BlasError.Shape(
+                    format("trsm needs square A {n}x{n}, got {}x{}; orders must match", la.rows(), la.cols()),
+                ),
+            )
+        }
+        if lb.rows() == 0 || lb.cols() == 0 {
+            return Result.Ok(())
+        }
+        unsafe {
+            let native = self.library.symbol("cblas_dtrsm").map_err(load_error)? as c fn(
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                f64,
+                CPtr<f64>,
+                i32,
+                CPtr<f64>,
+                i32,
+            )
+            native(
+                lb.order().code(),
+                side.code(),
+                triangle.code(),
+                trans.code(),
+                diag.code(),
+                lb.rows() as i32,
+                lb.cols() as i32,
+                alpha,
+                a.pointer(),
+                la.leading_dimension() as i32,
+                b.pointer_mut(),
+                lb.leading_dimension() as i32,
+            )
+            Result.Ok(())
+        }
+    }
+
+    fn gesv(&self, a: &mut Matrix<f64>, b: &mut Matrix<f64>): Result<(), BlasError> {
+        let la = a.layout()
+        let lb = b.layout()
+        let n = la.rows()
+        if n != la.cols() || n != lb.rows() || la.order() != lb.order() {
+            return Result.Err(
+                BlasError.Shape(format("gesv A {n}x{}, B {}x{}; orders must match", la.cols(), lb.rows(), lb.cols())),
+            )
+        }
+        if n == 0 || lb.cols() == 0 {
+            return Result.Ok(())
+        }
+        let mut pivot = List<i32>.new()
+        pivot.resize(n, 0)
+        unsafe {
+            let native = self.lapack_symbol("LAPACKE_dgesv")? as c fn(
+                i32,
+                i32,
+                i32,
+                CPtr<f64>,
+                i32,
+                CPtr<i32>,
+                CPtr<f64>,
+                i32,
+            ): i32
+            let info = native(
+                la.order().code(),
+                n as i32,
+                lb.cols() as i32,
+                a.pointer_mut(),
+                la.leading_dimension() as i32,
+                (&mut pivot[0]) as CPtr<i32>,
+                b.pointer_mut(),
+                lb.leading_dimension() as i32,
+            )
+            if info > 0 {
+                Result.Err(BlasError.Singular(info))
+            } else if info < 0 {
+                Result.Err(BlasError.Argument(-info))
+            } else {
+                Result.Ok(())
+            }
+        }
+    }
+
+    fn potrf(&self, triangle: Triangle, a: &mut Matrix<f64>): Result<(), BlasError> {
+        let la = a.layout()
+        let n = la.rows()
+        if n != la.cols() {
+            return Result.Err(BlasError.Shape(format("potrf needs square A, got {n}x{}", la.cols())))
+        }
+        if n == 0 {
+            return Result.Ok(())
+        }
+        let uplo: u8 = if triangle == Triangle.Upper { 85 } else { 76 }
+        unsafe {
+            let native = self.lapack_symbol("LAPACKE_dpotrf")? as c fn(i32, u8, i32, CPtr<f64>, i32): i32
+            let info = native(la.order().code(), uplo, n as i32, a.pointer_mut(), la.leading_dimension() as i32)
+            if info > 0 {
+                Result.Err(BlasError.NotPositiveDefinite(info))
+            } else if info < 0 {
+                Result.Err(BlasError.Argument(-info))
+            } else {
+                Result.Ok(())
+            }
+        }
+    }
+
+    fn dot_f32(&self, x: [f32], y: [f32]): Result<f32, BlasError> {
+        if x.len() != y.len() {
+            return Result.Err(BlasError.Shape(format("dot lengths {} and {}", x.len(), y.len())))
+        }
+        let n = vector_len(x.len())?
+        if n == 0 {
+            return Result.Ok(0.0)
+        }
+        unsafe {
+            let native = self.library.symbol("cblas_sdot").map_err(load_error)? as c fn(
+                i32,
+                CPtr<f32>,
+                i32,
+                CPtr<f32>,
+                i32,
+            ): f32
+            Result.Ok(native(n, (&x[0]) as CPtr<f32>, 1, (&y[0]) as CPtr<f32>, 1))
+        }
+    }
+
+    fn axpy_f32(&self, alpha: f32, x: [f32], y: &mut List<f32>): Result<(), BlasError> {
+        if x.len() != y.len() {
+            return Result.Err(BlasError.Shape(format("axpy lengths {} and {}", x.len(), y.len())))
+        }
+        let n = vector_len(x.len())?
+        if n == 0 {
+            return Result.Ok(())
+        }
+        unsafe {
+            let native = self.library.symbol("cblas_saxpy").map_err(load_error)? as c fn(
+                i32,
+                f32,
+                CPtr<f32>,
+                i32,
+                CPtr<f32>,
+                i32,
+            )
+            native(n, alpha, (&x[0]) as CPtr<f32>, 1, (&mut y[0]) as CPtr<f32>, 1)
+            Result.Ok(())
+        }
+    }
+
+    fn scal_f32(&self, alpha: f32, x: &mut List<f32>): Result<(), BlasError> {
+        let n = vector_len(x.len())?
+        if n == 0 {
+            return Result.Ok(())
+        }
+        unsafe {
+            let native = self.library.symbol("cblas_sscal").map_err(load_error)? as c fn(i32, f32, CPtr<f32>, i32)
+            native(n, alpha, (&mut x[0]) as CPtr<f32>, 1)
+            Result.Ok(())
+        }
+    }
+
+    fn nrm2_f32(&self, x: [f32]): Result<f32, BlasError> {
+        let n = vector_len(x.len())?
+        if n == 0 {
+            return Result.Ok(0.0)
+        }
+        unsafe {
+            let native = self.library.symbol("cblas_snrm2").map_err(load_error)? as c fn(i32, CPtr<f32>, i32): f32
+            Result.Ok(native(n, (&x[0]) as CPtr<f32>, 1))
+        }
+    }
+
+    fn asum_f32(&self, x: [f32]): Result<f32, BlasError> {
+        let n = vector_len(x.len())?
+        if n == 0 {
+            return Result.Ok(0.0)
+        }
+        unsafe {
+            let native = self.library.symbol("cblas_sasum").map_err(load_error)? as c fn(i32, CPtr<f32>, i32): f32
+            Result.Ok(native(n, (&x[0]) as CPtr<f32>, 1))
+        }
+    }
+
+    fn iamax_f32(&self, x: [f32]): Result<Option<usize>, BlasError> {
+        let n = vector_len(x.len())?
+        if n == 0 {
+            return Result.Ok(Option.None)
+        }
+        unsafe {
+            let address = self.library.symbol("cblas_isamax").map_err(load_error)?
+            let max_index = address as c fn(i32, CPtr<f32>, i32): usize
+            Result.Ok(Option.Some(max_index(n, (&x[0]) as CPtr<f32>, 1)))
+        }
+    }
+
+    fn gemv_f32(&self, alpha: f32, a: &Matrix<f32>, trans: Transpose, x: [f32], beta: f32, y: &mut List<f32>): Result<
+        (),
+        BlasError,
+    > {
+        let layout = a.layout()
+        let (m, n) = layout.effective(trans)
+        if x.len() != n || y.len() != m {
+            return Result.Err(BlasError.Shape(format("gemv matrix {m}x{n}, x {}, y {}", x.len(), y.len())))
+        }
+        if m == 0 {
+            return Result.Ok(())
+        }
+        if n == 0 {
+            for i in 0..m {
+                y[i] = if beta == 0.0 { 0.0 } else { beta * y[i] }
+            }
+            return Result.Ok(())
+        }
+        unsafe {
+            let native = self.library.symbol("cblas_sgemv").map_err(load_error)? as c fn(
+                i32,
+                i32,
+                i32,
+                i32,
+                f32,
+                CPtr<f32>,
+                i32,
+                CPtr<f32>,
+                i32,
+                f32,
+                CPtr<f32>,
+                i32,
+            )
+            native(
+                layout.order().code(),
+                trans.code(),
+                layout.rows() as i32,
+                layout.cols() as i32,
+                alpha,
+                a.pointer(),
+                layout.leading_dimension() as i32,
+                (&x[0]) as CPtr<f32>,
+                1,
+                beta,
+                (&mut y[0]) as CPtr<f32>,
+                1,
+            )
+            Result.Ok(())
+        }
+    }
+
+    fn ger_f32(&self, alpha: f32, x: [f32], y: [f32], a: &mut Matrix<f32>): Result<(), BlasError> {
+        let layout = a.layout()
+        if x.len() != layout.rows() || y.len() != layout.cols() {
+            return Result.Err(
+                BlasError.Shape(format("ger matrix {}x{}, x {}, y {}", layout.rows(), layout.cols(), x.len(), y.len())),
+            )
+        }
+        if x.is_empty() || y.is_empty() {
+            return Result.Ok(())
+        }
+        unsafe {
+            let native = self.library.symbol("cblas_sger").map_err(load_error)? as c fn(
+                i32,
+                i32,
+                i32,
+                f32,
+                CPtr<f32>,
+                i32,
+                CPtr<f32>,
+                i32,
+                CPtr<f32>,
+                i32,
+            )
+            native(
+                layout.order().code(),
+                layout.rows() as i32,
+                layout.cols() as i32,
+                alpha,
+                (&x[0]) as CPtr<f32>,
+                1,
+                (&y[0]) as CPtr<f32>,
+                1,
+                a.pointer_mut(),
+                layout.leading_dimension() as i32,
+            )
+            Result.Ok(())
+        }
+    }
+
+    fn trsv_f32(
+        &self,
+        a: &Matrix<f32>,
+        triangle: Triangle,
+        trans: Transpose,
+        diag: Diagonal,
+        x: &mut List<f32>,
+    ): Result<(), BlasError> {
+        let la = a.layout()
+        if la.rows() != la.cols() || x.len() != la.rows() {
+            return Result.Err(BlasError.Shape(format("trsv matrix {}x{}, x {}", la.rows(), la.cols(), x.len())))
+        }
+        if x.is_empty() {
+            return Result.Ok(())
+        }
+        unsafe {
+            let native = self.library.symbol("cblas_strsv").map_err(load_error)? as c fn(
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                CPtr<f32>,
+                i32,
+                CPtr<f32>,
+                i32,
+            )
+            native(
+                la.order().code(),
+                triangle.code(),
+                trans.code(),
+                diag.code(),
+                la.rows() as i32,
+                a.pointer(),
+                la.leading_dimension() as i32,
+                (&mut x[0]) as CPtr<f32>,
+                1,
+            )
+            Result.Ok(())
+        }
+    }
+
+    fn gemm_f32(
+        &self,
+        alpha: f32,
+        a: &Matrix<f32>,
+        ta: Transpose,
+        b: &Matrix<f32>,
+        tb: Transpose,
+        beta: f32,
+        out: &mut Matrix<f32>,
+    ): Result<(), BlasError> {
+        let la = a.layout()
+        let lb = b.layout()
+        let lc = out.layout()
+        let (m, k) = la.effective(ta)
+        let (other, n) = lb.effective(tb)
+        if k != other || m != lc.rows() || n != lc.cols() || la.order() != lc.order() || lb.order() != lc.order() {
+            return Result.Err(
+                BlasError.Shape(
+                    format("gemm A {m}x{k}, B {other}x{n}, output {}x{}; all orders must match", lc.rows(), lc.cols()),
+                ),
+            )
+        }
+        if m == 0 || n == 0 {
+            return Result.Ok(())
+        }
+        if k == 0 {
+            for i in 0..m {
+                for j in 0..n {
+                    let next = if beta == 0.0 { 0.0 as f32 } else { beta * out.get(i, j).unwrap() }
+                    let _ = out.set(i, j, next)
+                }
+            }
+            return Result.Ok(())
+        }
+        unsafe {
+            let native = self.library.symbol("cblas_sgemm").map_err(load_error)? as c fn(
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                f32,
+                CPtr<f32>,
+                i32,
+                CPtr<f32>,
+                i32,
+                f32,
+                CPtr<f32>,
+                i32,
+            )
+            native(
+                lc.order().code(),
+                ta.code(),
+                tb.code(),
+                m as i32,
+                n as i32,
+                k as i32,
+                alpha,
+                a.pointer(),
+                la.leading_dimension() as i32,
+                b.pointer(),
+                lb.leading_dimension() as i32,
+                beta,
+                out.pointer_mut(),
+                lc.leading_dimension() as i32,
+            )
+            Result.Ok(())
+        }
+    }
+
+    fn syrk_f32(
+        &self,
+        triangle: Triangle,
+        trans: Transpose,
+        alpha: f32,
+        a: &Matrix<f32>,
+        beta: f32,
+        out: &mut Matrix<f32>,
+    ): Result<(), BlasError> {
+        let la = a.layout()
+        let lc = out.layout()
+        let (n, k) = la.effective(trans)
+        if lc.rows() != n || lc.cols() != n || la.order() != lc.order() {
+            return Result.Err(
+                BlasError.Shape(format("syrk A {n}x{k}, output {}x{}; orders must match", lc.rows(), lc.cols())),
+            )
+        }
+        if n == 0 {
+            return Result.Ok(())
+        }
+        if k == 0 {
+            for i in 0..n {
+                for j in 0..n {
+                    if (triangle == Triangle.Upper && j >= i) || (triangle == Triangle.Lower && j <= i) {
+                        let next = if beta == 0.0 { 0.0 as f32 } else { beta * out.get(i, j).unwrap() }
+                        let _ = out.set(i, j, next)
+                    }
+                }
+            }
+            return Result.Ok(())
+        }
+        unsafe {
+            let native = self.library.symbol("cblas_ssyrk").map_err(load_error)? as c fn(
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                f32,
+                CPtr<f32>,
+                i32,
+                f32,
+                CPtr<f32>,
+                i32,
+            )
+            native(
+                lc.order().code(),
+                triangle.code(),
+                trans.code(),
+                n as i32,
+                k as i32,
+                alpha,
+                a.pointer(),
+                la.leading_dimension() as i32,
+                beta,
+                out.pointer_mut(),
+                lc.leading_dimension() as i32,
+            )
+            Result.Ok(())
+        }
+    }
+
+    fn trsm_f32(
+        &self,
+        side: Side,
+        triangle: Triangle,
+        trans: Transpose,
+        diag: Diagonal,
+        alpha: f32,
+        a: &Matrix<f32>,
+        b: &mut Matrix<f32>,
+    ): Result<(), BlasError> {
+        let la = a.layout()
+        let lb = b.layout()
+        let n = if side == Side.Left { lb.rows() } else { lb.cols() }
+        if la.rows() != n || la.cols() != n || la.order() != lb.order() {
+            return Result.Err(
+                BlasError.Shape(
+                    format("trsm needs square A {n}x{n}, got {}x{}; orders must match", la.rows(), la.cols()),
+                ),
+            )
+        }
+        if lb.rows() == 0 || lb.cols() == 0 {
+            return Result.Ok(())
+        }
+        unsafe {
+            let native = self.library.symbol("cblas_strsm").map_err(load_error)? as c fn(
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                f32,
+                CPtr<f32>,
+                i32,
+                CPtr<f32>,
+                i32,
+            )
+            native(
+                lb.order().code(),
+                side.code(),
+                triangle.code(),
+                trans.code(),
+                diag.code(),
+                lb.rows() as i32,
+                lb.cols() as i32,
+                alpha,
+                a.pointer(),
+                la.leading_dimension() as i32,
+                b.pointer_mut(),
+                lb.leading_dimension() as i32,
+            )
+            Result.Ok(())
+        }
+    }
+
+    fn gesv_f32(&self, a: &mut Matrix<f32>, b: &mut Matrix<f32>): Result<(), BlasError> {
+        let la = a.layout()
+        let lb = b.layout()
+        let n = la.rows()
+        if n != la.cols() || n != lb.rows() || la.order() != lb.order() {
+            return Result.Err(
+                BlasError.Shape(format("gesv A {n}x{}, B {}x{}; orders must match", la.cols(), lb.rows(), lb.cols())),
+            )
+        }
+        if n == 0 || lb.cols() == 0 {
+            return Result.Ok(())
+        }
+        let mut pivot = List<i32>.new()
+        pivot.resize(n, 0)
+        unsafe {
+            let native = self.lapack_symbol("LAPACKE_sgesv")? as c fn(
+                i32,
+                i32,
+                i32,
+                CPtr<f32>,
+                i32,
+                CPtr<i32>,
+                CPtr<f32>,
+                i32,
+            ): i32
+            let info = native(
+                la.order().code(),
+                n as i32,
+                lb.cols() as i32,
+                a.pointer_mut(),
+                la.leading_dimension() as i32,
+                (&mut pivot[0]) as CPtr<i32>,
+                b.pointer_mut(),
+                lb.leading_dimension() as i32,
+            )
+            if info > 0 {
+                Result.Err(BlasError.Singular(info))
+            } else if info < 0 {
+                Result.Err(BlasError.Argument(-info))
+            } else {
+                Result.Ok(())
+            }
+        }
+    }
+
+    fn potrf_f32(&self, triangle: Triangle, a: &mut Matrix<f32>): Result<(), BlasError> {
+        let la = a.layout()
+        let n = la.rows()
+        if n != la.cols() {
+            return Result.Err(BlasError.Shape(format("potrf needs square A, got {n}x{}", la.cols())))
+        }
+        if n == 0 {
+            return Result.Ok(())
+        }
+        let uplo: u8 = if triangle == Triangle.Upper { 85 } else { 76 }
+        unsafe {
+            let native = self.lapack_symbol("LAPACKE_spotrf")? as c fn(i32, u8, i32, CPtr<f32>, i32): i32
+            let info = native(la.order().code(), uplo, n as i32, a.pointer_mut(), la.leading_dimension() as i32)
+            if info > 0 {
+                Result.Err(BlasError.NotPositiveDefinite(info))
+            } else if info < 0 {
+                Result.Err(BlasError.Argument(-info))
+            } else {
+                Result.Ok(())
+            }
+        }
+    }
+}

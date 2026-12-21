@@ -1,0 +1,34 @@
+# Test support
+
+`check_model` runs the same seed-driven commands against a reference model and
+a system under test. It returns the first mismatch with both results, the seed,
+and the exact input prefix. Use it with `#[property]`, which provides
+deterministic seeds, shrinking through `std.testing.Arbitrary`, and saved
+regression replay. Identical initial states and generators reproduce a trace.
+
+For snapshots, prepare structured text with `snapshot_json` or
+`snapshot_yaml`, then use the existing inline or file `assert_snapshot`.
+Use `display: true` to snapshot raw rendered text. The JSON helper redacts an
+entire value when its key exactly matches a configured name, at any nesting
+depth. It keeps existing key order and numeric spellings. YAML takes a
+caller-provided stable projection; do not include sensitive fields in it.
+
+```carrot
+use test_support.snapshot_json
+
+struct Status : Serialize {
+    state: String,
+    request_id: String,
+}
+
+test "stable response" {
+    let value = Status { state: "ready".to_string(), request_id: "varying".to_string() }
+    let keys = ["request_id"]
+    let text = snapshot_json(&value, keys[0..1])?
+    assert_snapshot(text.as_str(), @r#"{"state":"ready","request_id":"<redacted>"}"#, display: true)
+}
+```
+
+By default, changed snapshots fail tests and show a diff. Use `carrot test
+--review` to accept individual changes or `--bless` to accept all selected
+snapshots. In CI, leave both flags off.

@@ -1,0 +1,13 @@
+use blas.{Blas, Layout, Matrix, Transpose}
+
+fn main(): Result<()> {
+    let blas = Blas.open()?
+    let shape = Layout.compact(2, 2)?
+    let a = Matrix.from_list(shape, List.from([2.0, 1.0, 0.0, 3.0]))?
+    let b = Matrix.from_list(shape, List.from([1.0, 2.0, 3.0, 4.0]))?
+    let mut result = Matrix.filled(shape, 0.0)?
+    blas.gemm(1.0, &a, Transpose.No, &b, Transpose.No, 0.0, &mut result)?
+    assert_eq(result.storage().to_list(), List.from([5.0, 8.0, 9.0, 12.0]))
+    println("CBLAS: 5 8 9 12")
+    Result.Ok(())
+}

@@ -1,0 +1,71 @@
+priv use math.DynMatrix
+
+priv use blas.{Blas, Diagonal, Side, Triangle}
+priv use matrix.{Layout, Matrix, Order, Transpose, from_math, to_math}
+
+test "BLAS matrix bounds striding and math round trip" {
+    assert(Layout.new(3, 2, 1, Order.RowMajor).is_err())?
+    assert(Layout.new(2, 3, 1, Order.ColumnMajor).is_err())?
+    assert(Layout.compact(usize.MAX, 1).is_err())?
+    let layout = Layout.new(2, 2, 3, Order.RowMajor).unwrap()
+    assert_eq(layout.required(), 5)?
+    assert(Matrix.from_list(layout, List.from([1.0, 2.0])).is_err())?
+    let ordinary = DynMatrix.from_list(2, 2, List.from([1.0, 2.0, 3.0, 4.0]))
+    assert_eq(to_math(&from_math(&ordinary).unwrap()).data, ordinary.data)?
+    let col = Matrix
+        .from_list(Layout.new(2, 2, 4, Order.ColumnMajor).unwrap(), List.from([1.0, 3.0, 77.0, 77.0, 2.0, 4.0]))
+        .unwrap()
+    assert_eq(to_math(&col).data, ordinary.data)?
+}
+
+test "native CBLAS known answers and empty matrix multiplication" {
+    let blas = match Blas.open() {
+        Result.Ok(lib) => lib,
+        Result.Err(_) => return Result.Ok(()),
+    }
+    let x = List.from([3.0, -4.0])
+    let mut y = List.from([2.0, 1.0])
+    assert_eq(blas.dot(x.as_slice(), y.as_slice()).unwrap(), 2.0)?
+    assert_eq(blas.asum(x.as_slice()).unwrap(), 7.0)?
+    assert_eq(blas.nrm2(x.as_slice()).unwrap(), 5.0)?
+    assert_eq(blas.iamax(x.as_slice()).unwrap(), Option.Some(1))?
+    blas.axpy(2.0, x.as_slice(), &mut y).unwrap()
+    blas.scal(0.5, &mut y).unwrap()
+    assert_eq(y, List.from([4.0, -3.5]))?
+    let x32: List<f32> = List.from([3.0, -4.0])
+    assert_eq(blas.nrm2_f32(x32.as_slice()).unwrap(), 5.0 as f32)?
+    assert_eq(blas.iamax_f32(x32.as_slice()).unwrap(), Option.Some(1))?
+    let shape = Layout.new(2, 2, 3, Order.RowMajor).unwrap()
+    let a = Matrix.from_list(shape, List.from([2.0, 1.0, 99.0, 0.0, 3.0])).unwrap()
+    let b = Matrix.from_list(shape, List.from([1.0, 2.0, 99.0, 3.0, 4.0])).unwrap()
+    let mut c = Matrix.filled(shape, -9.0).unwrap()
+    blas.gemm(1.0, &a, Transpose.No, &b, Transpose.No, 0.0, &mut c).unwrap()
+    assert_eq(c.storage().to_list(), List.from([5.0, 8.0, -9.0, 9.0, 12.0]))?
+    let col = Layout.new(2, 2, 4, Order.ColumnMajor).unwrap()
+    let ac = Matrix.from_list(col, List.from([2.0, 0.0, 98.0, 98.0, 1.0, 3.0])).unwrap()
+    let bc = Matrix.from_list(col, List.from([1.0, 3.0, 98.0, 98.0, 2.0, 4.0])).unwrap()
+    let mut cc = Matrix.filled(col, -8.0).unwrap()
+    blas.gemm(1.0, &ac, Transpose.No, &bc, Transpose.No, 0.0, &mut cc).unwrap()
+    assert_eq(cc.storage().to_list(), List.from([5.0, 9.0, -8.0, -8.0, 8.0, 12.0]))?
+    assert_eq(to_math(&c).data, to_math(&cc).data)?
+    assert(blas.gemm(1.0, &a, Transpose.No, &bc, Transpose.No, 0.0, &mut c).is_err())?
+    let empty_a = Matrix.filled(Layout.compact(2, 0).unwrap(), 0.0).unwrap()
+    let empty_b = Matrix.filled(Layout.compact(0, 2).unwrap(), 0.0).unwrap()
+    blas.gemm(1.0, &empty_a, Transpose.No, &empty_b, Transpose.No, 0.5, &mut c).unwrap()
+    assert_eq(c.storage().to_list(), List.from([2.5, 4.0, -9.0, 4.5, 6.0]))?
+    let mut vector = List.from([0.0, 0.0])
+    blas.gemv(1.0, &a, Transpose.No, x.as_slice(), 0.0, &mut vector).unwrap()
+    assert_eq(vector, List.from([2.0, -12.0]))?
+    blas.trsv(&a, Triangle.Upper, Transpose.No, Diagonal.NonUnit, &mut vector).unwrap()
+    assert_eq(vector, x)?
+    let mut dense = Matrix.filled(shape, 0.0).unwrap()
+    blas.ger(1.0, x.as_slice(), y.as_slice(), &mut dense).unwrap()
+    assert_eq(dense.get(1, 0), Option.Some(-16.0))?
+    blas.syrk(Triangle.Upper, Transpose.No, 1.0, &a, 0.0, &mut dense).unwrap()
+    assert_eq(dense.get(0, 0), Option.Some(5.0))?
+    assert_eq(dense.get(0, 1), Option.Some(3.0))?
+    let mut many = b
+    blas.trsm(Side.Left, Triangle.Upper, Transpose.No, Diagonal.NonUnit, 1.0, &a, &mut many).unwrap()
+    assert_eq(many.get(0, 0), Option.Some(0.0))?
+    assert_eq(many.get(1, 0), Option.Some(1.0))?
+}

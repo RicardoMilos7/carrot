@@ -1,5 +1,6 @@
 use std.env
 use std.fs
+use std.thread
 
 use compress.gzip
 use crypto.{sha256}
@@ -493,24 +494,93 @@ fn smoke_test_br(binary: str, work: str, target: str): bool {
 
 // ---- The compiled standard library --------------------------------------------------------------
 
-/// Makes the files of the compiled `std` and the bundle of the official packages that the release carries in
-/// `lib/carrot` (spec/ctlib.md, CL17), in `stage/lib/carrot`, by running the packaged compiler from `stage` on the
-/// packages in `packages`. Returns that directory, or "" on a failure.
-fn std_libraries_br(binary: str, stage: str, llvm_dll: str, target: str, packages: str): String {
-    let library_dir = format("{}/lib/carrot", stage)
+// Hosted runners request two subprocesses where the workflow budgets enough RAM.
+fn bundle_workers_br(setting: str, cpus: usize): usize {
+    if setting == "2" && cpus >= 2 {
+        2
+    } else {
+        1
+    }
+}
+
+fn stage_library_compiler_br(binary: str, stage: str, llvm_dll: str, target: str): String {
     let compiler = format("{}/carrot{}", stage, exe_suffix_br(target))
-    let work = format("{}/work", stage)
-    if fs.create_dir_all(library_dir.as_str()).is_err()
-        || fs.create_dir_all(work.as_str()).is_err()
-        || fs.copy_file(binary, compiler.as_str()).is_err() {
+    if fs.create_dir_all(stage).is_err() || fs.copy_file(binary, compiler.as_str()).is_err() {
         die_br("cannot stage the compiler to build the standard library")
         return String.new()
     }
-    if platform_name().as_str() != "windows" {
-        let _ = fs.set_permissions(compiler.as_str(), 0o755)
+    if platform_name().as_str() != "windows" && fs.set_permissions(compiler.as_str(), 0o755).is_err() {
+        die_br("cannot make the staged compiler executable")
+        return String.new()
     }
-    if llvm_dll.len() > 0 {
-        let _ = fs.copy_file(llvm_dll, format("{}/LLVM-C.dll", stage).as_str())
+    if llvm_dll.len() > 0 && fs.copy_file(llvm_dll, format("{}/LLVM-C.dll", stage).as_str()).is_err() {
+        die_br("cannot stage LLVM-C.dll beside the compiler")
+        return String.new()
+    }
+    compiler
+}
+
+// Seed the optimized pass with the prewarmed std cache, then merge its outputs.
+// Shared checked state must be byte-identical; profile-specific code has different
+// names. Neither writer sees the other's cache updates or temporary files.
+fn merge_library_cache_br(from: str, into: str): bool {
+    if fs.create_dir_all(into).is_err() {
+        die_br(format("cannot create library cache directory {}", into).as_str())
+        return false
+    }
+    let mut names = match fs.read_dir(from) {
+        Result.Ok(names) => names,
+        Result.Err(why) => {
+            die_br(format("cannot read staged library cache {}: {}", from, why).as_str())
+            return false
+        }
+    }
+    names.sort()
+    for name in names.iter() {
+        let src = join_path(from, name.as_str())
+        let dst = join_path(into, name.as_str())
+        if is_dir(src.as_str()) {
+            if !merge_library_cache_br(src.as_str(), dst.as_str()) {
+                return false
+            }
+        } else if is_file(dst.as_str()) {
+            let lhs = fs.read(src.as_str())
+            let rhs = fs.read(dst.as_str())
+            if lhs.is_err() || rhs.is_err() || lhs.unwrap() != rhs.unwrap() {
+                die_br(format("release profiles disagree on staged library file {}", name).as_str())
+                return false
+            }
+        } else if fs.copy_file(src.as_str(), dst.as_str()).is_err() {
+            die_br(format("cannot copy staged library file {}", src).as_str())
+            return false
+        }
+    }
+    true
+}
+
+fn bundle_env_br(stage: str, packages: str): List<String> {
+    List<String>.from([
+        format("CARROT_STD_CACHE_DIR={}/lib/carrot", stage),
+        format("CARROT_HOME={}/home", stage),
+        "ZERO_AR_DATE=1".to_string(),
+        "CARROT_MAKE_BUNDLE=1".to_string(),
+        format("CARROT_PACKAGES={}", packages),
+    ])
+}
+
+/// Makes the files of the compiled std and the bundle of the official packages that the release carries in
+/// lib/carrot (spec/ctlib.md, CL17), in stage/lib/carrot, by running the packaged compiler from stage on the
+/// packages in packages. Returns that directory, or "" on a failure.
+fn std_libraries_br(binary: str, stage: str, llvm_dll: str, target: str, packages: str, workers: usize): String {
+    let library_dir = format("{}/lib/carrot", stage)
+    let work = format("{}/work", stage)
+    if fs.create_dir_all(library_dir.as_str()).is_err() || fs.create_dir_all(work.as_str()).is_err() {
+        die_br("cannot create the standard library staging directories")
+        return String.new()
+    }
+    let compiler = stage_library_compiler_br(binary, stage, llvm_dll, target)
+    if compiler.len() == 0 {
+        return String.new()
     }
     let size = read_bytes(binary).len()
     write_text(
@@ -556,14 +626,55 @@ fn std_libraries_br(binary: str, stage: str, llvm_dll: str, target: str, package
         format("{}/bundle_test.ct", work).as_str(),
         format("{}\ntest \"bundle\" {{\n    assert_eq(1, 1)?\n}}\n", uses).as_str(),
     )
-    let mut bundle_envs = envs.clone()
-    bundle_envs.push("CARROT_MAKE_BUNDLE=1".to_string())
-    bundle_envs.push(format("CARROT_PACKAGES={}", packages))
-    eprintln("compiling the official packages")
-    for line in ["build bundle.ct -o bundle", "build --release bundle.ct -o bundle", "test bundle_test.ct"] {
-        if !compile_libraries_br(compiler.as_str(), line, work.as_str(), &bundle_envs, 3600) {
-            return String.new()
+    let mut bundle_envs = bundle_env_br(stage, packages)
+    eprintln("compiling the official packages ({} workers)", workers)
+    if workers == 1 {
+        for line in ["build bundle.ct -o bundle", "build --release bundle.ct -o bundle", "test bundle_test.ct"] {
+            if !compile_libraries_br(compiler.as_str(), line, work.as_str(), &bundle_envs, 3600) {
+                return String.new()
+            }
         }
+        return library_dir
+    }
+
+    // The dependency-ordered bundle is still one chain per pass. Use the other
+    // worker for the optimized pass; this worker builds development then tests.
+    let release_stage = format("{}/optimized", stage)
+    let release_cache = format("{}/lib/carrot", release_stage)
+    let release_work = format("{}/work", release_stage)
+    if !merge_library_cache_br(library_dir.as_str(), release_cache.as_str()) {
+        return String.new()
+    }
+    let release_compiler = stage_library_compiler_br(binary, release_stage.as_str(), llvm_dll, target)
+    if release_compiler.len() == 0 {
+        return String.new()
+    }
+    if fs.create_dir_all(release_work.as_str()).is_err()
+        || fs.copy_file(format("{}/bundle.ct", work).as_str(), format("{}/bundle.ct", release_work).as_str()).is_err() {
+        die_br("cannot stage the optimized package build")
+        return String.new()
+    }
+    let mut release_envs = bundle_env_br(release_stage.as_str(), packages)
+    let cpus = thread.available_parallelism()
+    let release_threads = (cpus / 2).max(1)
+    release_envs.push(format("CARROT_JOBS={}", release_threads))
+    bundle_envs.push(format("CARROT_JOBS={}", cpus.saturating_sub(release_threads).max(1)))
+    let optimized = thread.spawn(|| {
+        compile_libraries_br(
+            release_compiler.as_str(),
+            "build --release bundle.ct -o bundle",
+            release_work.as_str(),
+            &release_envs,
+            3600,
+        )
+    })
+    let checked =
+        compile_libraries_br(compiler.as_str(), "build bundle.ct -o bundle", work.as_str(), &bundle_envs, 3600)
+        && compile_libraries_br(compiler.as_str(), "test bundle_test.ct", work.as_str(), &bundle_envs, 3600)
+    // Always reap the optimized subprocess before the staging directory can be dropped, even on failure.
+    let optimized_ok = optimized.join()
+    if !checked || !optimized_ok || !merge_library_cache_br(release_cache.as_str(), library_dir.as_str()) {
+        return String.new()
     }
     library_dir
 }
@@ -950,7 +1061,18 @@ fn package_binary_br(
         pairs.push((format("{}/lib/{}", root, wgpu_lib_name_br(target)), wgpu_path, wgpu_mode))
     }
     if std_libraries {
-        let library_dir = std_libraries_br(binary, stage.path(), llvm_dll, target, format("{}/packages", repo).as_str())
+        let workers = bundle_workers_br(
+            env_var_br("CARROT_RELEASE_PACKAGE_JOBS").as_str(),
+            thread.available_parallelism(),
+        )
+        let library_dir = std_libraries_br(
+            binary,
+            stage.path(),
+            llvm_dll,
+            target,
+            format("{}/packages", repo).as_str(),
+            workers,
+        )
         if library_dir.len() == 0 {
             return String.new()
         }
