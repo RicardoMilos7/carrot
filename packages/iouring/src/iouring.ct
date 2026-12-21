@@ -518,6 +518,7 @@ struct Ring {
     priv cq: Option<Mapping>,
     priv entries: Mapping,
     priv settings: Setup,
+    priv supported: [u8; 32],
     priv staged: u32,
     priv cq_head: u32,
     priv keys: Set<u64>,
@@ -548,6 +549,8 @@ struct Ring {
 
 Ring {
     /// Create a ring with the kernel's default completion-queue size.
+    /// Requires Linux 5.6 baseline operations (or equivalent backports);
+    /// the package checks the real capability list rather than a version string.
     ///
     /// ```
     /// # use iouring
@@ -575,8 +578,8 @@ Ring {
     /// SQPOLL opts into a kernel submission thread and can be unavailable
     /// under the current kernel or policy.
     /// Completion capacity must be at least two. SQPOLL also needs at
-    /// least two submission entries. One slot in each is reserved for
-    /// cancellation of a pending request.
+    /// least two submission entries. One completion slot and, in SQPOLL
+    /// mode, one submission slot are reserved for cancellation.
     ///
     /// ```
     /// # use iouring
@@ -655,6 +658,10 @@ Ring {
         if options.sq_poll_idle_ms.is_some() && settings.features & FEAT_SQPOLL_NONFIXED == 0 {
             return Result.Err(RingError.Unsupported)
         }
+        let supported = probe_operations(fd.value)?
+        if !has_baseline(supported) {
+            return Result.Err(RingError.Unsupported)
+        }
         // The sizes are bounded before mapping even if layouts change.
         if settings.sq.array > 1048576
             || settings.cq.cqes > 1048576
@@ -681,6 +688,7 @@ Ring {
             cq,
             entries: mapped,
             settings,
+            supported,
             staged: 0,
             cq_head: 0,
             keys: Set.new(),
@@ -2388,7 +2396,7 @@ Ring {
         Result.Ok(())
     }
 
-    /// Query supported opcodes without exposing raw submission.
+    /// Query the supported opcode list recorded when the ring was created.
     ///
     /// ```
     /// # use iouring
@@ -2400,20 +2408,56 @@ Ring {
         if os != Os.Linux {
             return Result.Err(RingError.Unsupported)
         }
-        let item = ProbeItem { opcode: 0, reserved: 0, flags: 0, reserved2: 0 }
-        let mut p = Probe { last_opcode: 0, count: 0, reserved: 0, reserved2: [0; 3], items: [item; 255] }
-        let result = unsafe { syscall(REGISTER, self.fd.value, 8 as u32, (&mut p) as CPtr<Probe>, 255 as u32) }
-        if result < 0 {
-            return Result.Err(RingError.Kernel(errno()))
-        }
         let mut out = List<u8>.new()
-        for i in 0..p.count as usize {
-            if p.items[i].flags & 1 != 0 {
-                out.push(p.items[i].opcode)
+        for code in 0..256 {
+            if opcode_supported(self.supported, code as u8) {
+                out.push(code as u8)
             }
         }
         Result.Ok(out)
     }
+}
+
+priv fn probe_operations(fd: i32): Result<[u8; 32], RingError> {
+    if os == Os.Linux {
+        let item = ProbeItem { opcode: 0, reserved: 0, flags: 0, reserved2: 0 }
+        let mut probe = Probe { last_opcode: 0, count: 0, reserved: 0, reserved2: [0; 3], items: [item; 255] }
+        let result = unsafe { syscall(REGISTER, fd, 8 as u32, (&mut probe) as CPtr<Probe>, 255 as u32) }
+        if result < 0 {
+            let code = errno()
+            return Result.Err(
+                match code {
+                    1 | 13 => RingError.Blocked,
+                    22 | 38 | 95 => RingError.Unsupported,
+                    _ => RingError.Kernel(code),
+                },
+            )
+        }
+        Result.Ok(probe_bitset(&probe))
+    } else {
+        Result.Err(RingError.Unsupported)
+    }
+}
+
+priv fn probe_bitset(probe: &Probe): [u8; 32] {
+    let mut bits: [u8; 32] = [0; 32]
+    for i in 0..probe.count as usize {
+        let item = probe.items[i]
+        if item.flags & 1 != 0 {
+            bits[(item.opcode / 8) as usize] |= (1 as u8) << (item.opcode % 8)
+        }
+    }
+    bits
+}
+
+priv fn opcode_supported(bits: [u8; 32], opcode: u8): bool {
+    bits[(opcode / 8) as usize] & ((1 as u8) << (opcode % 8)) != 0
+}
+
+priv fn has_baseline(bits: [u8; 32]): bool {
+    // The operation probe and positional READ/WRITE are the Linux 5.6
+    // baseline. Check the actual kernel capabilities to allow backports.
+    opcode_supported(bits, 0) && opcode_supported(bits, 22) && opcode_supported(bits, 23)
 }
 
 priv struct FilesUpdate : C {
@@ -2828,6 +2872,7 @@ priv fn test_ring(): Ring {
                 addr: 0,
             },
         },
+        supported: [0; 32],
         staged: 0,
         cq_head: 0,
         keys: Set.new(),
@@ -4315,4 +4360,20 @@ test "live Linux io_uring registered files support positioned vectors and reusab
         ring.unregister_files()?
         assert(unsafe { fcntl(original[0].as_raw_fd() as i32, 1) } >= 0)?
     }
+}
+
+test "io_uring startup requires the actual baseline probe and retains high-numbered supported operations" {
+    let empty = ProbeItem { opcode: 0, reserved: 0, flags: 0, reserved2: 0 }
+    let mut kernel = Probe { last_opcode: 255, count: 5, reserved: 0, reserved2: [0; 3], items: [empty; 255] }
+    kernel.items[0] = ProbeItem { opcode: 0, reserved: 0, flags: 1, reserved2: 0 }
+    kernel.items[1] = ProbeItem { opcode: 22, reserved: 0, flags: 1, reserved2: 0 }
+    kernel.items[2] = ProbeItem { opcode: 23, reserved: 0, flags: 1, reserved2: 0 }
+    kernel.items[3] = ProbeItem { opcode: 10, reserved: 0, flags: 2, reserved2: 0 }
+    kernel.items[4] = ProbeItem { opcode: 255, reserved: 0, flags: 1, reserved2: 0 }
+    let ops = probe_bitset(&kernel)
+    assert(has_baseline(ops))?
+    assert(opcode_supported(ops, 255))?
+    assert(!opcode_supported(ops, 10))?
+    kernel.items[2].flags = 0
+    assert(!has_baseline(probe_bitset(&kernel)))?
 }

@@ -7,6 +7,8 @@ select it as the I/O backend.
   and kernel-owned shared mappings. Size and mapping offsets are bounded and
   validated. Queue indexes use atomic accesses. Non-Linux hosts are
   unsupported; a kernel policy denial is distinguished from a bad layout.
+  Setup requires the Linux 5.6 kernel capability baseline (or equivalently
+  backported support), and records its supported-opcode map once.
   `RingOptions` can select an explicit CQ size and single-issuer setup.
   Single-issuer submissions must remain on the ring's original native
   thread and require kernel support.

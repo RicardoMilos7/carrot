@@ -40,8 +40,8 @@ it reports a failure if an oracle test does not run.
   probes do not establish device support across every host or permissions setup.
 - Release package staging was compared serial vs. parallel with a small
   fixture build; no release was triggered. CTLIB improvements in
-  [the benchmark notes](compiler-performance-ctlib.md) measure the write
-  phase and its peak memory, not total build time.
+  [the benchmark notes](compiler-performance-ctlib.md) measure writes
+  and cache-merge comparisons, including peak memory, not total build time.
 
 ## Native verification handoff
 
@@ -104,4 +104,4 @@ every native backend or every proposed extension is complete.
 | #1349 | `cpu` | Native x86 CPUID/XGETBV and OS topology/identity checks, plus a shared process-wide feature mask for dispatch. |
 | #1352 | `blas` | Borrowed array/list matrix windows and immutable validated factors. Netlib and OpenBLAS with LAPACKE were verified on Linux; new Windows/macOS CI gates must pass natively. |
 | #1353 | `zerocopy` | Linux sendfile, copy range, reflink, splice and tee, plus Darwin clone and partial-progress sendfile. Windows overlapped send and extent copies were cross-checked. Linux verified that a blocked native socket send parks the only worker. Native Windows/Darwin behaviors remain unverified. |
-| #1354 | `affinity` | Linux pinning and NUMA placement, Windows group APIs, per-node physical memory counts where available, and macOS hints; startup worker pinning is implemented on Linux and Windows. Live dedicated thread handles support affinity on Linux and Windows; pooled jobs do not. Windows interleave/distance parity and macOS hard affinity are unsupported. |
+| #1354 | `affinity` | Linux pinning and NUMA placement, Windows group APIs, per-node physical memory counts where available, and macOS hints; startup worker pinning is implemented on Linux and Windows. Live dedicated thread handles support affinity on Linux and Windows; pooled jobs do not. Optional Windows firmware distances are returned only with a validated node mapping. Windows strict interleave and macOS hard affinity are unsupported. |
