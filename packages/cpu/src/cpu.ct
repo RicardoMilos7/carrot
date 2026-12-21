@@ -285,35 +285,46 @@ priv fn decode_linux_hwcap(features: &mut List<Feature>, first: u64, second: u64
 }
 
 priv fn mac_word(key: str): Option<u32> {
-    let name = CString.from(key)
-    let mut value: u32 = 0
-    let mut size: usize = 4
-    let status = unsafe {
-        sysctlbyname(name.as_ptr(), (&mut value) as CPtr<CVoid>, (&mut size) as CPtr<usize>, CPtr.null(), 0)
+    if os == Os.MacOs {
+        let name = CString.from(key)
+        let mut value: u32 = 0
+        let mut size: usize = 4
+        let status = unsafe {
+            sysctlbyname(name.as_ptr(), (&mut value) as CPtr<CVoid>, (&mut size) as CPtr<usize>, CPtr.null(), 0)
+        }
+        if status == 0 && size == 4 {
+            return Option.Some(value)
+        }
     }
-    if status == 0 && size == 4 {
-        Option.Some(value)
-    } else {
-        Option.None
-    }
+    Option.None
 }
 
-priv fn mac_features(features: &mut List<Feature>) {
+priv fn mac_features<F: Fn(str): Option<u32>>(features: &mut List<Feature>, read: F) {
     for item in [
         (Feature.Aes, "hw.optional.arm.FEAT_AES"),
         (Feature.Pmull, "hw.optional.arm.FEAT_PMULL"),
         (Feature.Sha1, "hw.optional.arm.FEAT_SHA1"),
         (Feature.Sha2, "hw.optional.arm.FEAT_SHA256"),
-        (Feature.Sha3, "hw.optional.arm.FEAT_SHA3"),
-        (Feature.Sha512, "hw.optional.arm.FEAT_SHA512"),
-        (Feature.Crc32, "hw.optional.arm.FEAT_CRC32"),
-        (Feature.Lse, "hw.optional.arm.FEAT_LSE"),
+        (Feature.Crc32, "hw.optional.armv8_crc32"),
         (Feature.DotProduct, "hw.optional.arm.FEAT_DotProd"),
-        (Feature.Fp16, "hw.optional.arm.FEAT_FP16"),
         (Feature.Sve, "hw.optional.arm.FEAT_SVE"),
         (Feature.Sve2, "hw.optional.arm.FEAT_SVE2"),
     ] {
-        push_feature(features, item.0, mac_word(item.1).unwrap_or(0) == 1)
+        push_feature(features, item.0, read(item.1).unwrap_or(0) == 1)
+    }
+    // Apple's documented legacy aliases have the same meaning. A modern
+    // selector's explicit zero must override a conflicting legacy value.
+    for item in [
+        (Feature.Sha3, "hw.optional.arm.FEAT_SHA3", "hw.optional.armv8_2_sha3"),
+        (Feature.Sha512, "hw.optional.arm.FEAT_SHA512", "hw.optional.armv8_2_sha512"),
+        (Feature.Lse, "hw.optional.arm.FEAT_LSE", "hw.optional.armv8_1_atomics"),
+        (Feature.Fp16, "hw.optional.arm.FEAT_FP16", "hw.optional.neon_fp16"),
+    ] {
+        let available = match read(item.1) {
+            Option.Some(value) => value,
+            Option.None => read(item.2).unwrap_or(0),
+        }
+        push_feature(features, item.0, available == 1)
     }
 }
 
@@ -385,7 +396,7 @@ priv fn detect(with_topology: bool): CpuInfo {
         if arch == Arch.X86_64 {
             native_x86(&mut out, false)
         } else {
-            mac_features(&mut out.features)
+            mac_features(&mut out.features, mac_word)
         }
         if with_topology {
             out.topology = mac_topology()
@@ -616,4 +627,57 @@ test "feature cache covers every flag and independent thread queries agree" {
             assert_eq(has(feature), flags.contains(&feature))?
         }
     }
+}
+
+test "Apple M1 Pro sysctl sample reports the documented CRC32 selector" {
+    let source: str = embed("fixtures/apple-m1-pro-sysctl.txt")
+    let mut features = List<Feature>.new()
+    mac_features(&mut features, |key| {
+        for line in source.split_char('\n') {
+            if let Option.Some(colon) = line.find(':') {
+                if line[0..colon] == key {
+                    return u32.parse(line[colon + 1..line.len()].trim()).ok()
+                }
+            }
+        }
+        Option.None
+    })
+    for capability in [
+        Feature.Aes,
+        Feature.Crc32,
+        Feature.DotProduct,
+        Feature.Fp16,
+        Feature.Lse,
+        Feature.Pmull,
+        Feature.Sha1,
+        Feature.Sha2,
+        Feature.Sha3,
+        Feature.Sha512,
+    ] {
+        assert(features.contains(&capability))?
+    }
+    assert_eq(features.len(), 10)?
+}
+
+test "Darwin instruction aliases never override an explicitly disabled capability" {
+    let mut features = List<Feature>.new()
+    mac_features(&mut features, |key| match key {
+        "hw.optional.arm.FEAT_LSE" => Option.Some(0),
+        "hw.optional.armv8_1_atomics" | "hw.optional.neon_fp16" | "hw.optional.armv8_2_sha512" => Option.Some(1),
+        "hw.optional.armv8_2_sha3" => Option.Some(2),
+        _ => Option.None,
+    })
+    assert_eq(features, List.from([Feature.Sha512, Feature.Fp16]))?
+}
+
+test "AWS Graviton3 cpuinfo sample preserves the reported Arm implementer and part" {
+    let source: str = embed("fixtures/aws-graviton3-cpuinfo.txt")
+    let captured = parse_linux(source, Arch.Aarch64, 1)
+    assert_eq(captured.arm_implementer, Option.Some(0x41))?
+    assert_eq(captured.arm_part, Option.Some(0xd40))?
+    assert(captured.brand.is_none())?
+    // This is a replay of textual kernel observations, not the process's
+    // ELF HWCAP words. Native dispatch continues to require getauxval.
+    assert(captured.has(Feature.Sve))?
+    assert(!captured.has(Feature.Sve2))?
 }

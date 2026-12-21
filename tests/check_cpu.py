@@ -38,7 +38,7 @@ def parse_report(text):
             features.add(value)
         else:
             report[key] = value
-    for key in ("logical", "online", "physical", "family", "model", "stepping"):
+    for key in ("logical", "online", "physical", "family", "model", "stepping", "arm_implementer", "arm_part"):
         report[key] = int(report[key])
     assert report["logical"] >= 1, report
     if report["online"] and report["physical"]:
@@ -82,6 +82,10 @@ def verify_linux(report, features, is_x86):
         if "Sve" in wanted and hwcap2 & 2:
             wanted.add("Sve2")
         assert features == wanted, (features, wanted, hex(hwcap), hex(hwcap2))
+        for label, field in (("CPU implementer", "arm_implementer"), ("CPU part", "arm_part")):
+            value = next((value.strip() for key, value in pairs if key.strip() == label), None)
+            if value is not None and value.startswith("0x"):
+                assert report[field] == int(value, 16), (field, report[field], value)
     online = Path("/sys/devices/system/cpu/online")
     if online.is_file():
         groups = [part.split("-") for part in online.read_text().strip().split(",")]
@@ -99,14 +103,27 @@ def verify_macos(report, features, is_x86, env):
             assert str(report[key]) == thought, (key, report[key], thought)
     else:
         selectors = {
-            "Aes": "AES", "Pmull": "PMULL", "Sha1": "SHA1", "Sha2": "SHA256",
-            "Sha3": "SHA3", "Sha512": "SHA512", "Crc32": "CRC32", "Lse": "LSE",
-            "DotProduct": "DotProd", "Fp16": "FP16", "Sve": "SVE", "Sve2": "SVE2",
+            "Aes": ("hw.optional.arm.FEAT_AES",),
+            "Pmull": ("hw.optional.arm.FEAT_PMULL",),
+            "Sha1": ("hw.optional.arm.FEAT_SHA1",),
+            "Sha2": ("hw.optional.arm.FEAT_SHA256",),
+            "Sha3": ("hw.optional.arm.FEAT_SHA3", "hw.optional.armv8_2_sha3"),
+            "Sha512": ("hw.optional.arm.FEAT_SHA512", "hw.optional.armv8_2_sha512"),
+            "Crc32": ("hw.optional.armv8_crc32",),
+            "Lse": ("hw.optional.arm.FEAT_LSE", "hw.optional.armv8_1_atomics"),
+            "DotProduct": ("hw.optional.arm.FEAT_DotProd",),
+            "Fp16": ("hw.optional.arm.FEAT_FP16", "hw.optional.neon_fp16"),
+            "Sve": ("hw.optional.arm.FEAT_SVE",),
+            "Sve2": ("hw.optional.arm.FEAT_SVE2",),
         }
-        for feature, selector in selectors.items():
-            value = run(["sysctl", "-n", f"hw.optional.arm.FEAT_{selector}"], env, checked=False)
-            wanted = value.returncode == 0 and value.stdout.strip() == "1"
-            assert (feature in features) == wanted, (feature, features, value.stdout)
+        for feature, names in selectors.items():
+            wanted = False
+            for name in names:
+                value = run(["sysctl", "-n", name], env, checked=False)
+                if value.returncode == 0 and value.stdout.strip().isdigit():
+                    wanted = value.stdout.strip() == "1"
+                    break
+            assert (feature in features) == wanted, (feature, features, names)
 
 
 def verify_windows(report, features, is_x86):

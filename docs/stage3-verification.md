@@ -80,7 +80,7 @@ The following issues are tracked by the draft but are not auto-closed:
 | #1298 | Bounded playback and native streaming effects are implemented, but not a Carrot closure with enforced realtime constraints or an arbitrary native effect graph. |
 | #1300 | Executable Carrot callbacks are isolated so a panic becomes a Lua error. Registering arbitrary in-process Carrot functions with recoverable panics is not supported. |
 | #1345, #1346 | Mock providers exercise transport behavior, but the specified Linux `dummy_hcd/g_zero` and `btvirt` end-to-end gates are not implemented. Opt-in hardware instructions do not replace them. |
-| #1349 | Real Intel and AMD fixtures cover x86; Apple M-series and Graviton reference captures remain outstanding. |
+| #1349 | Real Intel/AMD register and Apple M1 Pro/Graviton3 OS-report fixtures are present. A raw Graviton3 HWCAP capture and native ARM runner acceptance are still outstanding. |
 | #1352 | Linux provider checks passed. Native Windows and macOS provider results and the differences from the original linking and shape-error contract need confirmation. |
 | #1353 | Linux exercises native and forced fallback paths. The Windows/macOS native variants and their fallback behavior need native acceptance. |
 | #1354 | Windows CPU Sets and NUMA preferences are exposed, but native Windows placement and physical NUMA behavior are not verified; advisory placement is not a hard guarantee. |

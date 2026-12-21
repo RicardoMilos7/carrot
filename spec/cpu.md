@@ -26,7 +26,9 @@ remaining after CE4 folds target-conditional code. Linux x86 also intersects
 native capabilities with the kernel's common CPU flag set when available.
 
 Linux AArch64 decodes AT_HWCAP and AT_HWCAP2; Darwin ARM64 uses available
-sysctl capability selectors. Windows ARM64 calls IsProcessorFeaturePresent.
+[sysctl capability selectors](https://developer.apple.com/documentation/kernel/1387446-sysctlbyname/determining_instruction_set_characteristics),
+including the documented CRC32 selector and equivalent legacy aliases when a
+modern selector is absent. Windows ARM64 calls IsProcessorFeaturePresent.
 All report a feature absent if there is no confirmation. This native package
 is not currently available on the WebAssembly targets.
 
@@ -88,8 +90,10 @@ native package against its host OS and checks the E0317 cross-target fixture.
 On Linux AArch64 it compares the reported capability set with the host's
 ELF auxiliary vector. The test can run on Linux, macOS and Windows on either
 native architecture. Separate target checks prove portable source/object
-generation, not execution on foreign CPUs. There are no real Apple ARM or
-Graviton register dumps in these fixtures.
+generation, not execution on foreign CPUs. The public Apple M1 Pro sysctl
+and AWS Graviton3 CPU-information fixtures replay actual OS reports, not
+raw ARM register dumps or native execution in this run. Linux AArch64 also
+compares reported implementer and part IDs against the host when available.
 
 For a dispatch microbenchmark, build `tests/cpu/dispatch.ct` in release using
 the same compiler against each checkout's `CARROT_PACKAGES`. Time the built

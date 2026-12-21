@@ -13,6 +13,8 @@ priv const MPOL_INTERLEAVE: i32 = 3
 c {
     priv fn syscall(number: isize, ...): isize
     priv fn __errno_location(): CPtr<i32>
+    priv fn getpagesize(): i32
+    priv fn mincore(address: CPtr<u8>, size: usize, residency: CPtr<u8>): i32
     priv fn mmap(address: CPtr<u8>, size: usize, protect: i32, flags: i32, descriptor: i32, offset: i64): CPtr<u8>
     priv fn munmap(start: CPtr<u8>, size: usize): i32
     priv fn memcpy(dest: CPtr<u8>, source: CPtr<u8>, length: usize): CPtr<u8>
@@ -388,7 +390,24 @@ test "Linux NUMA interleave installs the requested regional policy when permitte
                 2 as u32,
             )
             let failure = if status == 0 { 0 } else { *__errno_location() }
+            let address = buffer as usize
             alloc.deallocate(buffer, 8192, 16)
+            let page = getpagesize()
+            assert(page > 0)?
+            let mut offset: usize = 0
+            while offset < 8192 {
+                let mut residency: u8 = 0
+                let result = mincore((address + offset) as CPtr<u8>, 1, (&mut residency) as CPtr<u8>)
+                let release_error = if result == 0 { 0 } else { *__errno_location() }
+                if release_error == 1 || release_error == 13 || release_error == 38 {
+                    println("SKIP Linux mincore unavailable for mapping-release verification")
+                    break
+                }
+                // ENOMEM for this aligned single-page query proves the
+                // mapping disappeared independently of the heap checker.
+                assert_eq(release_error, 12)?
+                offset += page as usize
+            }
             if failure == 1 || failure == 13 || failure == 38 {
                 println("SKIP Linux get_mempolicy unavailable for interleave verification")
                 return Result.Ok(())

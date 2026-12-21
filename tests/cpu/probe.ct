@@ -10,6 +10,8 @@ fn main() {
     println("family={}", report.family.unwrap_or(0))
     println("model={}", report.model.unwrap_or(0))
     println("stepping={}", report.stepping.unwrap_or(0))
+    println("arm_implementer={}", report.arm_implementer.unwrap_or(0))
+    println("arm_part={}", report.arm_part.unwrap_or(0))
     for feature in report.features {
         println("feature={feature:?}")
     }

@@ -20,7 +20,9 @@ Core classes are OS-local, not comparable across machines. Missing identity fiel
   ARM implementer and part from the kernel where available. Linux topology
   comes from `/sys/devices/system/cpu`.
 - **macOS AArch64:** uses optional `hw.optional.arm.FEAT_*` selectors and the
-  OS-reported brand. Both macOS architectures use sysctl topology data.
+  OS-reported brand. CRC32 uses Apple's documented selector; equivalent
+  legacy aliases are consulted only when the modern selector is absent.
+  Both macOS architectures use sysctl topology data.
   Apple silicon can identify one L2 cache when an entire enabled performance
   tier shares it. A single reported width is not enough to count additional
   clusters with unknown widths.
@@ -39,7 +41,8 @@ reads a fresh host snapshot when you need current topology or identity.
 
 `carrot test --offline packages/cpu` exercises the running host, deterministic
 Linux sysfs, Darwin sysctl and Win64 records, real AMD and Intel x86 CPUID
-dumps, and synthetic AArch64 HWCAP and OS-state combinations.
+dumps, captured Apple M1 Pro and AWS Graviton3 OS reports, and synthetic
+AArch64 HWCAP and OS-state combinations.
 
 ```sh
 python3 tests/check_cpu.py --carrot /absolute/path/to/carrot
