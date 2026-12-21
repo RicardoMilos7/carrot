@@ -11,14 +11,17 @@ a failure can leave a partially written range.
 `send_file` streams a range using a `TcpStream`'s normal write/readiness
 semantics and a bounded buffer, preserving the file cursor. It reports
 `zero_copy: false`. Use `send_file_kernel` to prefer native sendfile on
-Linux or macOS and wait through reactor readiness on a full socket.
+Linux or macOS and wait through reactor readiness on a full socket. Windows
+uses [Winsock TransmitFile](https://learn.microsoft.com/en-us/windows/win32/api/mswsock/nf-mswsock-transmitfile)
+with an explicit offset and a reaped overlapped operation; unsupported
+providers use the buffered path.
 Linux uses a thread-local SIGPIPE mask; macOS ensures the stream has
 `SO_NOSIGPIPE` enabled. Partial Darwin progress is counted even when
 the syscall reports interruption or backpressure. Here, `zero_copy`
 means that payload bytes stayed in kernel space, not a promise that
 the kernel performs no internal copies. Native disk access can still
 block the caller: use `send_file` to keep reads on the standard helper
-pool. Native Windows socket transfer remains a follow-up.
+pool when choosing the portable path. Windows native execution still needs CI.
 
 `clone_file` creates a fresh destination and attempts Linux copy-on-write
 cloning before falling back to a bounded buffered copy. Other hosts use the

@@ -50,8 +50,15 @@ select it as the I/O backend.
   completion is popped. An idle ring can unregister and return the table.
   Drop drains operations using fixed buffers before the table is unpinned.
   Kernel memory-lock limits and permission failures are explicit.
-- **UR8. Not shipped.** Vectored file I/O, network payloads, kernel
-  timeouts, raw submission, SQPOLL, and benchmarking remain separate.
+- **UR8. TCP and kernel timeouts.** Single-shot send/receive requests
+  own their stream and buffer until completion. Sends use MSG_NOSIGNAL
+  and can report short progress; receive exposes only bytes read. A
+  relative kernel timeout and a timer linked to the preceding private
+  SQE both own their timespec through completion or drain. Failed link
+  staging leaves the previous request unchanged. A kernel timeout CQE
+  is separate from the caller's reactor wait deadline.
+- **UR9. Not shipped.** Vectored file I/O, accept/connect, sendmsg/recvmsg,
+  raw submission, SQPOLL, and benchmarking remain separate.
 
 Verification: `carrot test packages/iouring -v` checks the open and bounds
 paths, plus simulated SQ/CQ reservations, kernel field encodings, and

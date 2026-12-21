@@ -1,0 +1,176 @@
+//! Native overlapped Winsock file transfer. The event owns no caller data.
+use std.fs.File
+use std.net.TcpStream
+use std.time.{Duration, Instant}
+
+use windows.fs.{CancelIoEx, CreateEventW, GetFileSizeEx, OVERLAPPED}
+
+use zerocopy.Transfer
+
+struct WinGuid : C {
+    first: u32,
+    second: u16,
+    third: u16,
+    fourth: [u8; 8],
+}
+
+type Transmit = c fn(i64, i64, u32, u32, CPtr<OVERLAPPED>, CPtr<CVoid>, u32): i32
+
+c {
+    fn CloseHandle(handle: i64): i32
+    fn _get_osfhandle(descriptor: i32): isize
+    fn WSAIoctl(
+        socket: i64,
+        code: u32,
+        input: CPtr<WinGuid>,
+        input_bytes: u32,
+        output: CPtr<CPtr<CVoid>>,
+        output_bytes: u32,
+        returned: CPtr<u32>,
+        overlapped: CPtr<OVERLAPPED>,
+        completion: CPtr<CVoid>,
+    ): i32
+    fn WSAGetLastError(): i32
+    blocking fn WaitForSingleObject(handle: i64, millis: u32): u32
+    blocking fn WSAGetOverlappedResult(
+        socket: i64,
+        overlapped: CPtr<OVERLAPPED>,
+        amount: CPtr<u32>,
+        wait: i32,
+        flags: CPtr<u32>,
+    ): i32
+}
+
+struct SendEvent {
+    handle: i64,
+}
+
+SendEvent : Drop {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.handle) }
+    }
+}
+
+fn lookup(socket: i64): Option<Transmit> {
+    let mut guid = WinGuid {
+        first: 0xb5367df0,
+        second: 0xcbac,
+        third: 0x11cf,
+        fourth: [0x95, 0xca, 0, 0x80, 0x5f, 0x48, 0xa1, 0x92],
+    }
+    let mut pointer = unsafe { CPtr<CVoid>.null() }
+    let mut returned = 0 as u32
+    // Winsock extension pointers are provided for this socket's provider.
+    let status = unsafe {
+        WSAIoctl(
+            socket,
+            0xc8000006,
+            (&mut guid) as CPtr<WinGuid>,
+            16,
+            (&mut pointer) as CPtr<CPtr<CVoid>>,
+            8,
+            (&mut returned) as CPtr<u32>,
+            CPtr.null(),
+            CPtr.null(),
+        )
+    }
+    if status != 0 || returned != 8 || unsafe { pointer.is_null() } {
+        return Option.None
+    }
+    Option.Some(unsafe { pointer as Transmit })
+}
+
+fn failure(kind: IoErrorKind, code: Option<i32>): IoError {
+    IoError.Write { path: "TransmitFile socket".to_string(), kind, os_code: code }
+}
+
+fn remaining_timeout(start: Instant, timeout: Option<Duration>): Result<u32, IoError> {
+    if let Option.Some(limit) = timeout {
+        let elapsed = start.elapsed()
+        if elapsed >= limit {
+            return Result.Err(failure(IoErrorKind.TimedOut, Option.None))
+        }
+        let left = limit.saturating_sub(elapsed)
+        return Result.Ok(left.as_millis().max(1).min(u32.MAX as u64 - 1) as u32)
+    }
+    Result.Ok(u32.MAX)
+}
+
+fn send_windows(
+    socket: &mut TcpStream,
+    file: &mut File,
+    offset: u64,
+    length: u64,
+    timeout: Option<Duration>,
+): Result<Option<Transfer>, IoError> {
+    let descriptor = socket.as_raw_fd()
+    let transmit = unsafe { lookup(descriptor) orelse return Result.Ok(Option.None) }
+    let handle = unsafe { _get_osfhandle(file.as_raw_fd() as i32) } as i64
+    let mut size: i64 = 0
+    if handle <= 0 || unsafe { GetFileSizeEx(handle, (&mut size) as CPtr<i64>) } == 0 || size < 0 {
+        return Result.Ok(Option.None)
+    }
+    let remaining = length.min((size as u64).saturating_sub(offset))
+    let start = Instant.now()
+    let mut sent: u64 = 0
+    while sent < remaining {
+        let duration = remaining_timeout(start, timeout)?
+        let handle_event = unsafe { CreateEventW(CPtr.null(), 1, 0, CPtr.null()) }
+        if handle_event == 0 {
+            return Result.Err(failure(IoErrorKind.Other, Option.None))
+        }
+        let event = SendEvent { handle: handle_event }
+        let position = offset + sent
+        let amount = (remaining - sent).min(16 * 1024 * 1024) as u32
+        let mut operation = OVERLAPPED {
+            Internal: 0,
+            InternalHigh: 0,
+            Offset: (position & 0xffffffff) as u32,
+            OffsetHigh: (position >> 32) as u32,
+            hEvent: event.handle,
+        }
+        let pointer = unsafe { (&mut operation) as CPtr<OVERLAPPED> }
+        let status = unsafe { transmit(descriptor, handle, amount, 0, pointer, CPtr.null(), 0) }
+        let mut actual = 0 as u32
+        let mut flags = 0 as u32
+        if status == 0 {
+            let code = unsafe { WSAGetLastError() }
+            if code != 997 {
+                // Refused before submission; only unsupported providers allow
+                // a buffered retry, and only before sending user bytes.
+                if sent == 0 && (code == 10045 || code == 10022) {
+                    return Result.Ok(Option.None)
+                }
+                return Result.Err(failure(IoErrorKind.Other, Option.Some(code)))
+            }
+            let wait = unsafe { WaitForSingleObject(event.handle, duration) }
+            if wait != 0 {
+                // CancelIoEx is only a request. Don't free either the event
+                // or OVERLAPPED until Winsock has reaped the operation.
+                let _ = unsafe { CancelIoEx(descriptor, pointer) }
+                let _ = unsafe {
+                    WSAGetOverlappedResult(
+                        descriptor,
+                        pointer,
+                        (&mut actual) as CPtr<u32>,
+                        1,
+                        (&mut flags) as CPtr<u32>,
+                    )
+                }
+                let kind = if wait == 258 { IoErrorKind.TimedOut } else { IoErrorKind.Other }
+                return Result.Err(failure(kind, Option.None))
+            }
+        }
+        let complete = unsafe {
+            WSAGetOverlappedResult(descriptor, pointer, (&mut actual) as CPtr<u32>, 1, (&mut flags) as CPtr<u32>)
+        }
+        if complete == 0 || actual > amount {
+            return Result.Err(failure(IoErrorKind.Other, Option.None))
+        }
+        if actual == 0 {
+            break
+        }
+        sent += actual as u64
+    }
+    Result.Ok(Option.Some(Transfer { bytes: sent, zero_copy: sent > 0 }))
+}

@@ -8,8 +8,7 @@ probing. A task may wait on the ring or an explicitly registered eventfd
 using standard reactor readiness. Registered file tables can be updated while
 idle. NOP and fsync never hand the kernel an application-memory pointer.
 
-SQPOLL, raw submission, socket payload I/O, kernel timeout requests and
-benchmarks are not included. Non-Linux
+SQPOLL, raw submission, and benchmarks are not included. Non-Linux
 hosts return `Unsupported`.
 
     carrot test packages/iouring -v
@@ -52,3 +51,11 @@ use a slot without relocating it, and `visit_registered_buffer` gives a
 scoped view without copying. A slot stays inaccessible until its matching
 completion is read. The kernel's pinning and memlock policies still
 apply. Use `unregister_buffers` on an idle ring to get the table back.
+
+
+`send`, `recv` and `recv_into` take ownership of a TCP stream while work is
+pending and return it through completion with its buffer. Sends suppress
+SIGPIPE and report short progress; receives return only the received
+prefix. A submitted `timeout` or `link_timeout` has its own completion
+and retains its timer storage until the kernel is finished. These differ
+from a deadline on `wait_timeout`, which does not submit a timer.

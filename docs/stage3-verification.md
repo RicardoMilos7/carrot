@@ -81,5 +81,5 @@ every native backend or every proposed extension is complete.
 | #1347 | `serial` | Linux custom baud readback, both-way PTY I/O and a parked one-worker read. Physical loopback and Windows virtual ports are opt-in. |
 | #1349 | `cpu` | Native x86 CPUID/XGETBV and OS topology/identity checks; process-wide feature caching remains open. |
 | #1352 | `blas` | Borrowed array/list matrix windows and immutable validated factors. Netlib and OpenBLAS with LAPACKE were verified on Linux; new Windows/macOS CI gates must pass natively. |
-| #1353 | `zerocopy` | Linux sendfile, copy range, reflink, splice and tee, plus Darwin clone and partial-progress sendfile. Native Darwin runtime and other native transfer paths remain unverified. |
+| #1353 | `zerocopy` | Linux sendfile, copy range, reflink, splice and tee, plus Darwin clone and partial-progress sendfile. Windows overlapped send and extent copies were cross-checked. Native Windows/Darwin behaviors remain unverified. |
 | #1354 | `affinity` | Linux pinning and NUMA placement, Windows group and macOS hint APIs; startup worker pinning is implemented on Linux and Windows; macOS hard affinity is unsupported. |

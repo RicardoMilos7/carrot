@@ -11,6 +11,7 @@ priv use tempfile
 priv use pipe_abi.splice as native_splice
 priv use pipe_abi.tee as native_tee
 priv use windows_extents.try_windows_extents
+priv use windows_send.send_windows
 
 priv const CHUNK: usize = 65536
 
@@ -566,8 +567,8 @@ priv fn sendfile_wait(fd: i64, started: Instant, timeout: Option<Duration>): Res
     Result.Ok(())
 }
 
-/// Prefer native Linux or macOS sendfile, using the deadline for socket
-/// readiness waits. The portable fallback uses normal stream timeouts.
+/// Prefer native sendfile on Linux/macOS or overlapped TransmitFile on
+/// Windows, using the deadline for socket readiness or completion waits. The portable fallback uses normal stream timeouts.
 /// Native disk work can still block the current OS thread; choose the
 /// portable `send_file` when task-safe disk reads are required.
 ///
@@ -585,7 +586,17 @@ fn send_file_kernel(
     timeout: Option<Duration>,
 ): Result<Transfer, IoError> {
     validate_range(offset, length)?
-    if (os != Os.Linux && os != Os.MacOs) || length == 0 {
+    if length == 0 {
+        return send_file(socket, file, offset, length)
+    }
+    if os == Os.Windows {
+        let result = send_windows(socket, file, offset, length, timeout)?
+        if let Option.Some(transfer) = result {
+            return Result.Ok(transfer)
+        }
+        return send_file(socket, file, offset, length)
+    }
+    if os != Os.Linux && os != Os.MacOs {
         return send_file(socket, file, offset, length)
     }
     if os == Os.MacOs {
@@ -721,7 +732,7 @@ test "kernel sendfile transfers an offset range without changing the source curs
     let (mut incoming, _) = listener.accept()?
     let actual = send_file_kernel(&mut outgoing, &mut source, 6, 8, Option.Some(Duration.from_secs(1)))?
     assert_eq(actual.bytes, 4)?
-    assert_eq(actual.zero_copy, os == Os.Linux || os == Os.MacOs)?
+    assert_eq(actual.zero_copy, os == Os.Linux || os == Os.MacOs || os == Os.Windows)?
     let mut data = List<u8>.new()
     incoming.read_exact(&mut data, 4)?
     assert_eq(data.to_text()?.as_str(), "6789")?

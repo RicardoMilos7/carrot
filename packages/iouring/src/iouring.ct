@@ -101,6 +101,11 @@ priv struct Cqe : C, Copy {
     flags: u32,
 }
 
+priv struct KernelTimespec : C {
+    seconds: i64,
+    nanos: i64,
+}
+
 priv struct UserIovec : C {
     base: CPtr<u8>,
     length: usize,
@@ -218,6 +223,8 @@ struct Completion {
     flags: u32,
     /// An owned file submitted with fsync or file I/O, returned after completion.
     file: Option<File>,
+    /// The TCP stream owned by a send or receive request.
+    stream: Option<TcpStream>,
     /// Owned data returned from a file request. Reads expose only the
     /// reported prefix; writes return the original unchanged buffer.
     buffer: Option<List<u8>>,
@@ -230,7 +237,7 @@ Completion {
     ///
     /// ```
     /// # use iouring
-    /// let done = iouring.Completion { user_data: 7, result: 3, flags: 0, file: Option.None, buffer: Option.None, fixed_slot: Option.None }
+    /// let done = iouring.Completion { user_data: 7, result: 3, flags: 0, file: Option.None, stream: Option.None, buffer: Option.None, fixed_slot: Option.None }
     /// assert_eq(done.io_result().unwrap(), 3)
     /// ```
     fn io_result(&self): Result<i32, IoError> {
@@ -241,7 +248,7 @@ Completion {
         Result.Err(
             IoError.Write {
                 path: "io_uring completion".to_string(),
-                kind: __io_kind(code),
+                kind: if os == Os.Linux && code == 62 { IoErrorKind.TimedOut } else { __io_kind(code) },
                 os_code: Option.Some(code),
             },
         )
@@ -300,6 +307,8 @@ struct Ring {
     priv cq_head: u32,
     priv keys: Set<u64>,
     priv files: Map<u64, File>,
+    priv streams: Map<u64, TcpStream>,
+    priv timers: Map<u64, Heap<KernelTimespec>>,
     priv payloads: Map<u64, Payload>,
     priv payload_bytes: usize,
     priv fixed_bytes: usize,
@@ -434,6 +443,8 @@ Ring {
             cq_head: 0,
             keys: Set.new(),
             files: Map.new(),
+            streams: Map.new(),
+            timers: Map.new(),
             payloads: Map.new(),
             payload_bytes: 0,
             fixed_bytes: 0,
@@ -619,13 +630,8 @@ Ring {
     /// ```
     fn read_at(&mut self, user_data: u64, file: File, offset: u64, length: usize): Result<(), RingError> {
         self.check_payload(offset, length)?
-        let mut bytes = List<u8>.with_capacity(length)
-        let padding: [u8; 4096] = [0; 4096]
-        while bytes.len() < length {
-            let count = (length - bytes.len()).min(padding.len())
-            bytes.extend_from_slice(padding[0..count])
-        }
-        self.queue_payload(user_data, file, offset, Payload { reading: true, bytes })
+        let bytes = payload_bytes(length)
+        self.queue_file_payload(user_data, file, offset, Payload { reading: true, bytes })
     }
 
     /// Queue a read into an owned, initialized buffer. The list's current
@@ -640,7 +646,7 @@ Ring {
     /// ```
     fn read_into_at(&mut self, user_data: u64, file: File, offset: u64, bytes: List<u8>): Result<(), RingError> {
         self.check_payload(offset, bytes.len())?
-        self.queue_payload(user_data, file, offset, Payload { reading: true, bytes })
+        self.queue_file_payload(user_data, file, offset, Payload { reading: true, bytes })
     }
 
     /// Queue a file write at an explicit byte offset. Ownership of both
@@ -657,7 +663,7 @@ Ring {
     /// ```
     fn write_at(&mut self, user_data: u64, file: File, offset: u64, bytes: List<u8>): Result<(), RingError> {
         self.check_payload(offset, bytes.len())?
-        self.queue_payload(user_data, file, offset, Payload { reading: false, bytes })
+        self.queue_file_payload(user_data, file, offset, Payload { reading: false, bytes })
     }
 
     priv fn check_payload(&self, offset: u64, length: usize): Result<(), RingError> {
@@ -673,21 +679,141 @@ Ring {
         Result.Ok(())
     }
 
-    priv fn queue_payload(&mut self, key: u64, file: File, offset: u64, payload: Payload): Result<(), RingError> {
+    priv fn queue_file_payload(&mut self, key: u64, file: File, offset: u64, payload: Payload): Result<(), RingError> {
+        let opcode: u8 = if payload.reading { 22 } else { 23 }
+        let sqe = submission(key, opcode, file.as_raw_fd() as i32, 0, 0, 0)
+        self.queue_payload(sqe, offset, payload)?
+        let _ = self.files.insert(key, file)
+        Result.Ok(())
+    }
+
+    priv fn queue_payload(&mut self, entry: Sqe, offset: u64, payload: Payload): Result<(), RingError> {
         let mut owner = payload
-        let length = owner.bytes.len()
         let capacity = owner.bytes.capacity()
         if capacity > MAX_PINNED_BYTES - self.payload_bytes - self.fixed_bytes {
             return Result.Err(RingError.BufferLimit)
         }
-        let address = unsafe { (&mut owner.bytes[0]) as CPtr<u8> as usize as u64 }
-        let mut sqe = submission(key, if owner.reading { 22 } else { 23 }, file.as_raw_fd() as i32, 0, address, 0)
+        let mut sqe = entry
+        let key = sqe.data
+        sqe.address = unsafe { (&mut owner.bytes[0]) as CPtr<u8> as usize as u64 }
         sqe.offset = offset
-        sqe.length = length as u32
+        sqe.length = owner.bytes.len() as u32
         self.queue_sqe(sqe)?
         self.payload_bytes += capacity
         let _ = self.payloads.insert(key, owner)
-        let _ = self.files.insert(key, file)
+        Result.Ok(())
+    }
+
+    /// Queue a TCP send with owned data and stream. Completion returns both;
+    /// a short successful send reports its exact byte count. Linux receives
+    /// MSG_NOSIGNAL so closing a peer cannot terminate the process.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn send(ring: &mut iouring.Ring, stream: net.TcpStream, bytes: List<u8>) {
+    ///     let _ = ring.send(500, stream, bytes)
+    /// }
+    /// ```
+    fn send(&mut self, key: u64, stream: TcpStream, bytes: List<u8>): Result<(), RingError> {
+        self.check_payload(0, bytes.len())?
+        let sqe = submission(key, 26, stream.as_raw_fd() as i32, 0, 0, 0x4000)
+        self.queue_payload(sqe, 0, Payload { reading: false, bytes })?
+        let _ = self.streams.insert(key, stream)
+        Result.Ok(())
+    }
+
+    /// Queue a single owned TCP receive. Its completion returns the
+    /// stream, and only the received prefix of its buffer. Zero is EOF.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn receive(ring: &mut iouring.Ring, stream: net.TcpStream) {
+    ///     let _ = ring.recv(501, stream, 4096)
+    /// }
+    /// ```
+    fn recv(&mut self, key: u64, stream: TcpStream, length: usize): Result<(), RingError> {
+        self.check_payload(0, length)?
+        let bytes = payload_bytes(length)
+        self.recv_into(key, stream, bytes)
+    }
+
+    /// Queue a receive using an initialized owned buffer. The list
+    /// length sets the maximum number of bytes accepted in this request.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn receive(ring: &mut iouring.Ring, stream: net.TcpStream, bytes: List<u8>) {
+    ///     let _ = ring.recv_into(502, stream, bytes)
+    /// }
+    /// ```
+    fn recv_into(&mut self, key: u64, stream: TcpStream, bytes: List<u8>): Result<(), RingError> {
+        self.check_payload(0, bytes.len())?
+        let sqe = submission(key, 27, stream.as_raw_fd() as i32, 0, 0, 0)
+        self.queue_payload(sqe, 0, Payload { reading: true, bytes })?
+        let _ = self.streams.insert(key, stream)
+        Result.Ok(())
+    }
+
+    /// Queue an independent relative kernel timeout. Expiration produces
+    /// its own CQE with TimedOut. Unlike wait_timeout, it is a submission.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn alarm(ring: &mut iouring.Ring) {
+    ///     let _ = ring.timeout(503, time.Duration.from_millis(20))
+    /// }
+    /// ```
+    fn timeout(&mut self, key: u64, duration: Duration): Result<(), RingError> {
+        self.queue_timer(key, duration, 11)
+    }
+
+    /// Attach a timeout to the last unpublished request. The previous
+    /// staged request and timer produce separate completions. A failure to
+    /// stage the timer does not change the previous request.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn bounded(ring: &mut iouring.Ring, stream: net.TcpStream): Result<(), iouring.RingError> {
+    ///     ring.recv(504, stream, 4096)?
+    ///     ring.link_timeout(505, time.Duration.from_millis(20))
+    /// }
+    /// ```
+    fn link_timeout(&mut self, key: u64, duration: Duration): Result<(), RingError> {
+        if os != Os.Linux {
+            return Result.Err(RingError.Unsupported)
+        }
+        let published = unsafe { __atomic_load_u32(word(self.sq.pointer, self.settings.sq.tail)) }
+        if self.staged == published {
+            return Result.Err(RingError.NoPending)
+        }
+        let at = (self.staged.wrapping_sub(1) & (self.settings.sq_entries - 1)) as usize
+        let operation = unsafe { (*((self.entries.pointer as CPtr<Sqe>) + at)).opcode }
+        if operation == 11 || operation == 14 || operation == 15 {
+            return Result.Err(RingError.BadRange)
+        }
+        self.queue_timer(key, duration, 15)?
+        unsafe {
+            let previous = (self.entries.pointer as CPtr<Sqe>) + at
+            (*previous).flags |= 4
+        }
+        Result.Ok(())
+    }
+
+    priv fn queue_timer(&mut self, key: u64, duration: Duration, opcode: u8): Result<(), RingError> {
+        if os != Os.Linux {
+            return Result.Err(RingError.Unsupported)
+        }
+        if duration.as_secs() > i64.MAX as u64 {
+            return Result.Err(RingError.BadRange)
+        }
+        let mut timer = Heap.new(
+            KernelTimespec { seconds: duration.as_secs() as i64, nanos: duration.subsec_nanos() as i64 },
+        )
+        let address = unsafe { (&mut *timer) as CPtr<KernelTimespec> as usize as u64 }
+        let mut sqe = submission(key, opcode, -1, 0, address, 0)
+        sqe.length = 1
+        self.queue_sqe(sqe)?
+        let _ = self.timers.insert(key, timer)
         Result.Ok(())
     }
 
@@ -751,6 +877,7 @@ Ring {
             return Result.Err(RingError.BadLayout)
         }
         let _ = self.polls.remove(&value.data)
+        let _ = self.timers.remove(&value.data)
         if let Option.Some(target) = self.cancellation_targets.remove(&value.data) {
             self.cancelling.remove(&target)
         }
@@ -780,6 +907,7 @@ Ring {
                 result: value.result,
                 flags: value.flags,
                 file: self.files.remove(&value.data),
+                stream: self.streams.remove(&value.data),
                 buffer,
                 fixed_slot,
             }))
@@ -1236,6 +1364,16 @@ priv fn descriptors(files: [File]): List<i32> {
     result
 }
 
+priv fn payload_bytes(length: usize): List<u8> {
+    let mut bytes = List<u8>.with_capacity(length)
+    let padding: [u8; 4096] = [0; 4096]
+    while bytes.len() < length {
+        let count = (length - bytes.len()).min(padding.len())
+        bytes.extend_from_slice(padding[0..count])
+    }
+    bytes
+}
+
 priv fn checked_table(buffers: [List<u8>]): Result<usize, RingError> {
     if buffers.is_empty() || buffers.len() > MAX_ENTRIES as usize {
         return Result.Err(RingError.BadSize)
@@ -1272,7 +1410,7 @@ Ring : Drop {
 
 Ring {
     priv fn buffers_pending(&self): bool {
-        !self.payloads.is_empty() || !self.fixed_active.is_empty()
+        !self.payloads.is_empty() || !self.fixed_active.is_empty() || !self.timers.is_empty()
     }
 
     priv fn discard_unpublished(&mut self) {
@@ -1288,6 +1426,8 @@ Ring {
             let _ = self.take_payload(key)
             let _ = self.take_fixed(key)
             let _ = self.files.remove(&key)
+            let _ = self.streams.remove(&key)
+            let _ = self.timers.remove(&key)
             let _ = self.polls.remove(&key)
             if let Option.Some(target) = self.cancellation_targets.remove(&key) {
                 self.cancelling.remove(&target)
@@ -1302,6 +1442,11 @@ Ring {
             }
         }
         for (key, _) in self.fixed_active.iter() {
+            if !requested.contains(key) && !self.cancelling.contains(key) {
+                return Option.Some(*key)
+            }
+        }
+        for (key, _) in self.timers.iter() {
             if !requested.contains(key) && !self.cancelling.contains(key) {
                 return Option.Some(*key)
             }
@@ -1499,6 +1644,8 @@ priv fn test_ring(): Ring {
         cq_head: 0,
         keys: Set.new(),
         files: Map.new(),
+        streams: Map.new(),
+        timers: Map.new(),
         payloads: Map.new(),
         payload_bytes: 0,
         fixed_bytes: 0,
@@ -1822,5 +1969,89 @@ test "live Linux io_uring fixed buffer read, write, and unregister" {
         let buffers = ring.unregister_buffers()?
         assert_eq(buffers[0][5], 104)?
         assert_eq(read_to_string(path.as_str())?.as_str(), "oradishl")?
+    }
+}
+
+test "io_uring TCP payload and linked timer retain their owners" {
+    if os == Os.Linux {
+        let listener = net.TcpListener.bind("127.0.0.1:0")?
+        let address = listener.local_addr()?.to_text()
+        let sending = TcpStream.connect(address.as_str())?
+        let (receiving, _) = listener.accept()?
+        let mut ring = test_ring()
+        let mut bytes = List<u8>.new()
+        bytes.extend_from_slice("ping".as_bytes())
+        ring.send(140, sending, bytes)?
+        ring.recv(141, receiving, 16)?
+        assert(ring.link_timeout(141, Duration.from_millis(23)).err() == Option.Some(RingError.DuplicateKey))?
+        unsafe {
+            let entries = ring.entries.pointer as CPtr<Sqe>
+            assert_eq((*entries).opcode, 26)?
+            assert_eq((*entries).op_flags, 0x4000)?
+            assert_eq((*(entries + 1)).opcode, 27)?
+            assert_eq((*(entries + 1)).flags, 0)?
+        }
+        ring.link_timeout(142, Duration.from_millis(23))?
+        unsafe {
+            let entries = ring.entries.pointer as CPtr<Sqe>
+            assert_eq((*(entries + 1)).flags, 4)?
+            let timer = *(entries + 2)
+            assert_eq((timer.opcode, timer.fd, timer.length), (15, -1, 1))?
+            let time = timer.address as usize as CPtr<KernelTimespec>
+            assert_eq((*time).seconds, 0)?
+            assert_eq((*time).nanos, 23000000)?
+            let dst = (*(entries + 1)).address as usize as CPtr<u8>
+            *dst = 112
+            *(dst + 1) = 105
+        }
+        complete_mock(&ring, 0, 140, 4)
+        complete_mock(&ring, 1, 141, 2)
+        complete_mock(&ring, 2, 142, -62)
+        let sent = ring.pop()?.unwrap()
+        assert(sent.stream.is_some())?
+        assert_eq(sent.buffer.unwrap().to_text()?.as_str(), "ping")?
+        let read = ring.pop()?.unwrap()
+        assert(read.stream.is_some())?
+        assert_eq(read.buffer.unwrap().to_text()?.as_str(), "pi")?
+        let timer = ring.pop()?.unwrap()
+        assert(timer.io_result().err().unwrap().kind() == IoErrorKind.TimedOut)?
+        assert(ring.timers.is_empty())?
+        assert(!ring.buffers_pending())?
+    }
+}
+
+test "live Linux io_uring TCP payload and kernel timeout" {
+    if os == Os.Linux {
+        let mut ring = match Ring.new(8) {
+            Result.Ok(open) => open,
+            Result.Err(RingError.Blocked | RingError.Unsupported) => {
+                println("SKIP live io_uring TCP/timeout: kernel or sandbox policy")
+                return Result.Ok(())
+            }
+            Result.Err(reason) => panic(format("{reason}").as_str()),
+        }
+        let supported = ring.probe()?
+        if !supported.contains(&(26 as u8)) || !supported.contains(&(27 as u8)) || !supported.contains(&(11 as u8)) {
+            println("SKIP live io_uring TCP/timeout: kernel opcodes missing")
+            return Result.Ok(())
+        }
+        let listener = net.TcpListener.bind("127.0.0.1:0")?
+        let address = listener.local_addr()?.to_text()
+        let sending = TcpStream.connect(address.as_str())?
+        let (receiving, _) = listener.accept()?
+        let mut bytes = List<u8>.new()
+        bytes.extend_from_slice("ping".as_bytes())
+        ring.recv(160, receiving, 4)?
+        ring.send(161, sending, bytes)?
+        let timer_wait = Option.Some(Duration.from_secs(1))
+        let first = ring.wait_timeout(timer_wait)?
+        let second = ring.wait_timeout(timer_wait)?
+        let (incoming, outgoing) = if first.user_data == 160 { (first, second) } else { (second, first) }
+        assert_eq((incoming.io_result()?, outgoing.io_result()?), (4, 4))?
+        assert_eq(incoming.buffer.unwrap().to_text()?.as_str(), "ping")?
+        ring.timeout(162, Duration.from_millis(20))?
+        let timer = ring.wait_timeout(timer_wait)?
+        assert_eq(timer.user_data, 162)?
+        assert(timer.io_result().err().unwrap().kind() == IoErrorKind.TimedOut)?
     }
 }

@@ -17,7 +17,9 @@ and socket paths from portable buffered transport.
   the native path and at least one byte transferred.
 - **ZC3. File-to-socket.** `send_file` is portable and uses the stream's
   readiness behavior. `send_file_kernel` requests native Linux or Darwin
-  sendfile and honors the provided deadline for socket readiness waits.
+  sendfile, or Windows overlapped TransmitFile. It honors the provided
+  deadline for socket readiness or completion. Windows requests cancellation
+  on deadline expiration and drains completion before releasing native state.
   Progress reported with Darwin interruption or backpressure advances the
   range before retrying. Native source-disk I/O can still block a worker.
   Linux SIGPIPE protection preserves preexisting pending signals and
@@ -46,8 +48,9 @@ and socket paths from portable buffered transport.
   short progress. Filesystem work can still block. On other targets the
   pipe constructor rejects with Unsupported; no buffered tee can preserve
   its non-consuming semantics.
-- **ZC6. Not shipped.** Native Windows socket transfer, native
-  data-only macOS clones, and Windows whole-file clones remain follow-ups.
+- **ZC6. Not shipped.** Native data-only macOS clones and Windows whole-file
+  clones remain follow-ups. Native Windows transport and range calls are
+  cross-checked, not yet exercised by a native Windows run.
 
 Verification: `carrot test packages/zerocopy` and the release variant cover
 byte-exact offset copies, forced fallback, EOF, cursor preservation, loopback
