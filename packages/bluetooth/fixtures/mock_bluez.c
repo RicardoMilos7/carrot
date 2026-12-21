@@ -247,6 +247,9 @@ static int callback(sd_bus_message *request, void *userdata, sd_bus_error *error
         notify_value(bus, descriptor_path, 0xff); /* no cross-characteristic delivery */
         notify_value(bus, char_path, 0x19);
     }
+    if (!strcmp(method, "ReadValue") && notifying && path && !strcmp(path, char_path)) {
+        notify_value(bus, char_path, 0x21);
+    }
     return 1;
 }
 

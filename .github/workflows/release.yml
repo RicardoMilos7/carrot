@@ -257,6 +257,13 @@ jobs:
             --expect-platform Windows --expect-arch aarch64 \
             --require windows-hard-affinity --require windows-process-groups
 
+      - name: Check pinned binding layouts on native Windows ARM64
+        if: matrix.target == 'aarch64-pc-windows-msvc' && github.event.repository.visibility == 'public'
+        uses: ./.github/actions/stage3-binding-abi
+        with:
+          carrot: target/release/carrot.exe
+          expect-arch: aarch64
+
       - name: Upload the archive and checksum
         uses: actions/upload-artifact@v4
         with:

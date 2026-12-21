@@ -96,9 +96,14 @@ BlueZ central.
   selected characteristic and WinRT's selected service for a native ATT PDU
   size if exposed. CoreBluetooth instead reports request and command payload
   sizes capped at the package's 512-byte bound. Missing values are not
-  inferred or replaced with another provider's values. Notifications and link
-  events remain provider-specific. Normal tests verify the request queue under
-  a single worker, exact write modes, and rejection of foreign attributes.
+  inferred or replaced with another provider's values.
+  `bluez_notifications` starts the existing, separately worker-owned
+  value stream using an exact session-local characteristic. The queue holds
+  1–256 values of at most 512 bytes each; it can remain open while the
+  GATT client runs other commands or closes. Stop only releases the
+  subscription. Windows/macOS subscriptions and link events remain
+  provider-specific. Normal tests verify the request queue under a single
+  worker, exact write modes, and rejection of foreign attributes.
   The private BlueZ fixture also checks data transfer, the selected
-  characteristic's transport limits, and that local release leaves the peer
-  connected.
+  characteristic's transport limits, delivery alongside an active GATT request
+  and after local GATT close, and that local release leaves the peer connected.

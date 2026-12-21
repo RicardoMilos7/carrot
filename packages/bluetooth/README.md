@@ -60,7 +60,13 @@ write modes do not substitute for each other. Use `link.limits(&characteristic)?
 to read the native transport limits: BlueZ and WinRT may report an ATT MTU;
 CoreBluetooth exposes maximum request/command payloads instead. A raw MTU
 is not a write-payload ceiling and the API never uses it to invent one.
-Use the provider-specific APIs for notifications and link events.
+On Linux, `link.bluez_notifications(&characteristic, 32)?` returns the
+same owned value stream as `Bluez.notifications` without exposing a native
+path. It has a separate worker, so GATT calls can continue while it is
+open. Call `stop` to release the subscription and report its final status;
+it is independent of the GATT connection and never disconnects the
+device. Use the provider-specific APIs for Windows/macOS subscriptions
+and link events.
 
 ```carrot
 use bluetooth.{BluetoothError, GattConnection, PeripheralId, uuid16}

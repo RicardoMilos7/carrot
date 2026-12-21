@@ -109,6 +109,16 @@ fn main(): Result<()> {
             assert(descriptors[0].uuid() == bluetooth.uuid16(0x2901))
             assert_eq(session.read_descriptor(&descriptors[0])?.len(), 3)
             session.write_descriptor(&descriptors[0], "abc".as_bytes())?
+            let notices = session.bluez_notifications(item, 4)?
+            match notices.recv_timeout(time.Duration.from_secs(1)) {
+                TryRecv.Value(value) => assert_eq(value, List.from([0x19 as u8, 0, 0xff])),
+                _ => panic("portable GATT stream did not deliver the selected update"),
+            }
+            assert_eq(session.read_characteristic(item)?.as_slice()[2], 255)
+            match notices.recv_timeout(time.Duration.from_secs(1)) {
+                TryRecv.Value(value) => assert_eq(value, List.from([0x21 as u8, 0, 0xff])),
+                _ => panic("portable GATT read stalled during a live stream"),
+            }
             session.close()?
             let mut new_session = unsafe {
                 bluetooth.GattConnection.open_bluez_library(
@@ -118,6 +128,15 @@ fn main(): Result<()> {
                 )
             }?
             assert(new_session.read_characteristic(item).err() == Option.Some(bluetooth.BluetoothError.InvalidInput))
+            assert(new_session.bluez_notifications(item, 4).err() == Option.Some(bluetooth.BluetoothError.InvalidInput))
+            let next_services = new_session.services()?
+            let next_characteristics = new_session.characteristics(&next_services[0])?
+            let _ = new_session.read_characteristic(&next_characteristics[0])?
+            match notices.recv_timeout(time.Duration.from_secs(1)) {
+                TryRecv.Value(value) => assert_eq(value, List.from([0x21 as u8, 0, 0xff])),
+                _ => panic("closing the local GATT connection stopped its separately owned stream"),
+            }
+            notices.stop()?
             drop(new_session)
             Result.Ok(())
         })

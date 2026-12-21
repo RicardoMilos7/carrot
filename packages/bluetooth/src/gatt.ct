@@ -6,7 +6,7 @@ priv use std.thread.spawn
 priv use std.time.Duration
 
 priv use bluetooth.{Uuid, uuid16}
-priv use bluez.{BluetoothError, Bluez, Object, valid_path}
+priv use bluez.{BluetoothError, Bluez, NotificationStream, Object, notification_stream, valid_path}
 priv use corebluetooth.{CoreBluetooth, CoreBluetoothAttribute, CoreBluetoothConnection}
 priv use discovery.PeripheralId
 priv use winrt.{WinrtAttribute, WinrtDevice, device_worker}
@@ -110,6 +110,7 @@ priv enum GattOperation {
     Descriptors(NativeAttribute),
     ReadCharacteristic(NativeAttribute),
     Limits(NativeAttribute),
+    BluezNotifications { path: String, capacity: usize },
     ReadDescriptor(NativeAttribute),
     WriteCharacteristic { target: NativeAttribute, bytes: List<u8>, request: bool },
     WriteDescriptor { target: NativeAttribute, bytes: List<u8> },
@@ -120,6 +121,7 @@ priv enum GattResult {
     Bytes(List<u8>),
     Acknowledged,
     Limits(GattLimits),
+    BluezNotifications(NotificationStream),
 }
 
 priv struct Request {
@@ -205,7 +207,14 @@ priv fn reported_write_limit(size: usize): Option<usize> {
     Option.Some(size.min(MAX_VALUE_BYTES))
 }
 
-priv fn bluez_gatt(central: &Bluez, device: str, owner: Uuid, op: &GattOperation): Result<GattResult, BluetoothError> {
+priv fn bluez_gatt(
+    central: &Bluez,
+    device: str,
+    owner: Uuid,
+    timeout_ms: u32,
+    library: &Option<String>,
+    op: &GattOperation,
+): Result<GattResult, BluetoothError> {
     match *op {
         GattOperation.Services => bluez_items(owner, GattKind.Service, central.services(device)?),
         GattOperation.Characteristics(NativeAttribute.Bluez(path)) => bluez_items(
@@ -219,6 +228,11 @@ priv fn bluez_gatt(central: &Bluez, device: str, owner: Uuid, op: &GattOperation
             central.descriptors(path.as_str())?,
         ),
         GattOperation.Limits(NativeAttribute.Bluez(path)) => mtu_limits(central.characteristic_mtu(path.as_str())?),
+        GattOperation.BluezNotifications { path, capacity } => {
+            let notices = notification_stream((*library).clone(), path.as_str(), timeout_ms, capacity)?
+            Result.Ok(GattResult.BluezNotifications(notices))
+        }
+
         GattOperation.ReadCharacteristic(NativeAttribute.Bluez(path)) => limit_value(
             central.read_characteristic(path.as_str())?,
         ),
@@ -367,13 +381,13 @@ priv fn run_gatt(
             if os != Os.Linux {
                 return Result.Err(BluetoothError.Unsupported)
             }
-            let central = if let Option.Some(lib) = library {
+            let central = if let Option.Some(lib) = library.clone() {
                 unsafe { Bluez.open_library(lib.as_str(), timeout_ms)? }
             } else {
                 Bluez.open(timeout_ms)?
             }
             linux_link_live(&central, path.as_str())?
-            serve(worker, |op| bluez_gatt(&central, path.as_str(), worker.owner, op))
+            serve(worker, |op| bluez_gatt(&central, path.as_str(), worker.owner, timeout_ms, &library, op))
             // The local D-Bus client drops here. Device1.Disconnect would
             // tear down the system-wide link and is deliberately not called.
             Result.Ok(())
@@ -667,6 +681,43 @@ GattConnection {
         self.write(GattOperation.WriteDescriptor { target, bytes: bytes.to_list() })
     }
 
+    /// Subscribe to a characteristic's BlueZ value changes. The stream
+    /// owns a separate worker and queue, so this connection can continue
+    /// serving GATT requests. Capacity is 1–256 values (up to 512 bytes each).
+    /// BlueZ does not identify whether a value was a notification, an
+    /// indication, or an update from a read. Other providers return
+    /// `Unsupported`; use their provider-specific subscription APIs.
+    ///
+    /// The caller can stop the stream independently of this connection,
+    /// even after the connection closes. Stopping releases the subscription,
+    /// not the shared physical device link.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, GattAttribute, GattConnection, NotificationStream}
+    /// fn watch(link: &mut GattConnection, characteristic: &GattAttribute): Result<
+    ///     NotificationStream,
+    ///     BluetoothError,
+    /// > {
+    ///     link.bluez_notifications(characteristic, 32)
+    /// }
+    /// ```
+    fn bluez_notifications(&mut self, characteristic: &GattAttribute, capacity: usize): Result<
+        NotificationStream,
+        BluetoothError,
+    > {
+        let target = self.target(characteristic, GattKind.Characteristic)?
+        if capacity == 0 || capacity > 256 {
+            return Result.Err(BluetoothError.InvalidInput)
+        }
+        if let NativeAttribute.Bluez(path) = target {
+            return match self.request(GattOperation.BluezNotifications { path, capacity })? {
+                GattResult.BluezNotifications(notices) => Result.Ok(notices),
+                _ => Result.Err(BluetoothError.InvalidReply),
+            }
+        }
+        Result.Err(BluetoothError.Unsupported)
+    }
+
     /// Release local resources and wait for the worker. On BlueZ this does
     /// not disconnect the physical device. Drop also requests local cleanup
     /// but does not wait for it.
@@ -812,6 +863,14 @@ test "portable GATT waits park one task and locally close the worker" {
             || connection.limits(&services[0]).err() != Option.Some(BluetoothError.InvalidInput) {
             return Result.Err(BluetoothError.InvalidReply)
         }
+        if connection.bluez_notifications(&foreign, 1).err() != Option.Some(BluetoothError.InvalidInput)
+            || connection.bluez_notifications(&characteristics[0], 0).err() != Option.Some(BluetoothError.InvalidInput)
+            || connection.bluez_notifications(&characteristics[0], 257).err() !=
+                Option.Some(BluetoothError.InvalidInput)
+            || connection.bluez_notifications(&characteristics[0], 16).err() !=
+                Option.Some(BluetoothError.Unsupported) {
+            return Result.Err(BluetoothError.InvalidReply)
+        }
         let limits = connection.limits(&characteristics[0])?
         if limits.att_mtu != Option.Some(185 as u16)
             || limits.request_bytes.is_some()
@@ -863,4 +922,68 @@ test "portable GATT distinguishes native ATT MTU from write-payload limits" {
     assert(reported_write_limit(0).is_none())?
     assert(reported_write_limit(20) == Option.Some(20 as usize))?
     assert(reported_write_limit(600) == Option.Some(512 as usize))?
+}
+
+test "an owned BlueZ update stream does not occupy its GATT command queue" {
+    let owner = Uuid.v4()
+    let requests = Channel<Request>.bounded(1)
+    let ready = Channel<Result<(), BluetoothError>>.bounded(1)
+    let done = Channel<Result<(), BluetoothError>>.bounded(1)
+    let worker = Worker { owner, requests: requests.clone(), ready: ready.clone() }
+    let stopped = done.clone()
+    let published = Channel<List<u8>>.bounded(2)
+    let input = published.clone()
+    let path = "/org/bluez/hci0/dev_00_00_00_00_00_01/service001/char002"
+    let target_path = path.to_string()
+    let native = spawn(|| {
+        serve(&worker, |op: &GattOperation|: Result<GattResult, BluetoothError> {
+            match *op {
+                GattOperation.BluezNotifications { path: selected, capacity } => {
+                    if selected.as_str() != target_path.as_str() || capacity != 2 {
+                        return Result.Err(BluetoothError.InvalidInput)
+                    }
+                    let finished = Channel<Result<(), BluetoothError>>.bounded(1)
+                    let _ = finished.try_send(Result.Ok(()))
+                    Result.Ok(GattResult.BluezNotifications(NotificationStream {
+                            values: input.clone(),
+                            finished,
+                            native: Option.None,
+                        }))
+                }
+                GattOperation.ReadCharacteristic(NativeAttribute.Bluez(selected)) => {
+                    if selected.as_str() != target_path.as_str() {
+                        return Result.Err(BluetoothError.InvalidInput)
+                    }
+                    let _ = input.try_send(List.from([31 as u8, 0, 0xff]))
+                    Result.Ok(GattResult.Bytes(List.from([17 as u8])))
+                }
+                _ => Result.Err(BluetoothError.InvalidInput),
+            }
+        })
+        let _ = stopped.try_send(Result.Ok(()))
+        stopped.close()
+    })
+    let _ = ready.recv().unwrap()
+    let mut link = GattConnection { owner, requests, done }
+    let item = GattAttribute {
+        uuid: uuid16(0x2a19),
+        kind_tag: GattKind.Characteristic,
+        session: owner,
+        native: NativeAttribute.Bluez(path.to_string()),
+    }
+    let stream = link.bluez_notifications(&item, 2)?
+    assert(link.read_characteristic(&item)? == List.from([17 as u8]))?
+    link.close()?
+    native.join()
+    match stream.recv_timeout(Duration.zero()) {
+        TryRecv.Value(value) => assert(value == List.from([31 as u8, 0, 0xff]))?,
+        _ => assert(false)?,
+    }
+    let _ = published.try_send(List.from([42 as u8]))
+    match stream.recv_timeout(Duration.zero()) {
+        TryRecv.Value(value) => assert(value == List.from([42 as u8]))?,
+        _ => assert(false)?,
+    }
+    stream.stop()?
+    assert(published.is_closed())?
 }

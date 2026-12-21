@@ -31,6 +31,10 @@ On Windows use a native Visual Studio developer shell and `--cc cl`
 An ABI pass checks sizes and offsets, not physical devices, presentation,
 leaks, or native desktop behavior.
 
+The Linux ARM64 CI job and existing Windows ARM64 release lane also run
+these comparisons. Both require native ARM64 Carrot output and native ARM64
+C compiler macros; an emulated x86-64 build does not count.
+
 ## Run conformance with the matching libraries
 
 Add `--library NAME=/absolute/path/to/the/shared/library` for each SDK whose
