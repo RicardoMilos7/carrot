@@ -22,6 +22,10 @@ fn main(): Result<()> {
     assert_eq(ray.color_int(mark), 0xee6435ff)
     let restored = ray.color_from_int(0x0e1728ff)
     assert_eq((restored.r, restored.g, restored.b), (14 as u8, 23 as u8, 40 as u8))
+    // Use the same nonopaque channels as the C oracle without changing the PNG.
+    let partial = ray.color_from_int(0x7e016583)
+    assert_eq((partial.r, partial.g, partial.b, partial.a), (126 as u8, 1 as u8, 101 as u8, 131 as u8))
+    assert_eq(ray.color_int(partial), 0x7e016583)
     let mut camera = Camera2D {
         offset: Vector2 { x: 4.0, y: 6.0 },
         target: Vector2 { x: 2.0, y: -1.0 },

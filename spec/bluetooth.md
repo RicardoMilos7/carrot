@@ -89,9 +89,13 @@ BlueZ central.
 - **BTLE12. Portable GATT client.** `GattConnection.open` uses the selected
   `PeripheralId`. WinRT creates and releases the client on one MTA; CoreBluetooth
   uses its serialized owned connection. On BlueZ it adopts an already-connected
-  peer with resolved services and releases only its local client; the portable
-  open, close, and drop never call BlueZ Device1.Connect or Disconnect.
-  Applications that explicitly need either device-wide action use `Bluez`.
+  peer with resolved services and releases only its local client. The separate
+  opt-in `GattConnection.connect` requests BlueZ Device1.Connect if needed and
+  waits for both Connected and ServicesResolved. It installs an exact-device
+  property match before its first read; the connection and service discovery
+  share a startup deadline on the worker. On Windows and macOS it is equivalent
+  to `open`. Neither portable operation disconnects a shared BlueZ link on
+  error, close, or drop; applications explicitly disconnect it using `Bluez`.
   Discovery and read/write commands are serialized and waits park the task.
   Attribute handles carry the local session and kind and preserve native
   identity, including duplicate UUIDs. Values are owned and at most 512 bytes.

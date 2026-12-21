@@ -165,7 +165,7 @@ jobs:
           if [ "$STAGE3_PLATFORM" = Windows ]; then
             # One populated processor group is enough for these observations;
             # multi-group and multi-node machines can run the stricter gates.
-            args+=(--require windows-process-groups --require windows-numa-topology)
+            args+=(--require windows-process-groups --require windows-numa-topology --require windows-numa-release)
           fi
           python tests/check_affinity_acceptance.py
           python tests/check_affinity.py "${args[@]}"
@@ -189,7 +189,7 @@ jobs:
         timeout-minutes: 12
         run: python tests/check_miniaudio.py --carrot "$STAGE3_CARROT"
 
-      - name: Compare pinned layouts and run headless Box2D and GLFW
+      - name: Compare pinned layouts and run headless SDL3, Box2D, and GLFW
         uses: ./.github/actions/stage3-binding-abi
         with:
           carrot: ${{ matrix.carrot }}

@@ -28,6 +28,73 @@ priv const LIBUSB_DEVICE_DESCRIPTOR_SIZE_CHECK: () = if libusb_device_descriptor
 priv const LIBUSB_DEVICE_DESCRIPTOR_ALIGN_CHECK: () = if libusb_device_descriptor.align() == 2 {} else {
     panic("`libusb_device_descriptor` must have alignment 2, as in the C header")
 }
+struct libusb_endpoint_descriptor : C, Copy {
+    bLength: u8,
+    bDescriptorType: u8,
+    bEndpointAddress: u8,
+    bmAttributes: u8,
+    wMaxPacketSize: u16,
+    bInterval: u8,
+    bRefresh: u8,
+    bSynchAddress: u8,
+    extra: CPtr<u8>,
+    extra_length: i32,
+}
+priv const LIBUSB_ENDPOINT_DESCRIPTOR_SIZE_CHECK: () = if libusb_endpoint_descriptor.size() == 32 {} else {
+    panic("`libusb_endpoint_descriptor` must have size 32, as in the C header")
+}
+priv const LIBUSB_ENDPOINT_DESCRIPTOR_ALIGN_CHECK: () = if libusb_endpoint_descriptor.align() == 8 {} else {
+    panic("`libusb_endpoint_descriptor` must have alignment 8, as in the C header")
+}
+struct libusb_interface_descriptor : C, Copy {
+    bLength: u8,
+    bDescriptorType: u8,
+    bInterfaceNumber: u8,
+    bAlternateSetting: u8,
+    bNumEndpoints: u8,
+    bInterfaceClass: u8,
+    bInterfaceSubClass: u8,
+    bInterfaceProtocol: u8,
+    iInterface: u8,
+    endpoint: CPtr<libusb_endpoint_descriptor>,
+    extra: CPtr<u8>,
+    extra_length: i32,
+}
+priv const LIBUSB_INTERFACE_DESCRIPTOR_SIZE_CHECK: () = if libusb_interface_descriptor.size() == 40 {} else {
+    panic("`libusb_interface_descriptor` must have size 40, as in the C header")
+}
+priv const LIBUSB_INTERFACE_DESCRIPTOR_ALIGN_CHECK: () = if libusb_interface_descriptor.align() == 8 {} else {
+    panic("`libusb_interface_descriptor` must have alignment 8, as in the C header")
+}
+struct libusb_interface : C, Copy {
+    altsetting: CPtr<libusb_interface_descriptor>,
+    num_altsetting: i32,
+}
+priv const LIBUSB_INTERFACE_SIZE_CHECK: () = if libusb_interface.size() == 16 {} else {
+    panic("`libusb_interface` must have size 16, as in the C header")
+}
+priv const LIBUSB_INTERFACE_ALIGN_CHECK: () = if libusb_interface.align() == 8 {} else {
+    panic("`libusb_interface` must have alignment 8, as in the C header")
+}
+struct libusb_config_descriptor : C, Copy {
+    bLength: u8,
+    bDescriptorType: u8,
+    wTotalLength: u16,
+    bNumInterfaces: u8,
+    bConfigurationValue: u8,
+    iConfiguration: u8,
+    bmAttributes: u8,
+    MaxPower: u8,
+    interface_: CPtr<libusb_interface>,
+    extra: CPtr<u8>,
+    extra_length: i32,
+}
+priv const LIBUSB_CONFIG_DESCRIPTOR_SIZE_CHECK: () = if libusb_config_descriptor.size() == 40 {} else {
+    panic("`libusb_config_descriptor` must have size 40, as in the C header")
+}
+priv const LIBUSB_CONFIG_DESCRIPTOR_ALIGN_CHECK: () = if libusb_config_descriptor.align() == 8 {} else {
+    panic("`libusb_config_descriptor` must have alignment 8, as in the C header")
+}
 type libusb_hotplug_callback_fn = c fn(CPtr<libusb_context>, CPtr<libusb_device>, i32, CPtr<CVoid>): i32
 c {
     fn libusb_init(ctx: CPtr<CPtr<libusb_context>>): i32
@@ -35,6 +102,12 @@ c {
     fn libusb_get_device_list(ctx: CPtr<libusb_context>, list: CPtr<CPtr<CPtr<libusb_device>>>): libusb_count
     fn libusb_free_device_list(list: CPtr<CPtr<libusb_device>>, unref_devices: i32)
     fn libusb_get_device_descriptor(dev: CPtr<libusb_device>, desc: CPtr<libusb_device_descriptor>): i32
+    fn libusb_get_config_descriptor(
+        dev: CPtr<libusb_device>,
+        config_index: u8,
+        config: CPtr<CPtr<libusb_config_descriptor>>,
+    ): i32
+    fn libusb_free_config_descriptor(config: CPtr<libusb_config_descriptor>)
     fn libusb_get_bus_number(dev: CPtr<libusb_device>): u8
     fn libusb_get_device_address(dev: CPtr<libusb_device>): u8
     fn libusb_get_device_speed(dev: CPtr<libusb_device>): i32

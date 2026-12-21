@@ -12,6 +12,8 @@ priv unsafe fn linked_address(name: str): CPtr<CVoid> {
             "libusb_get_device_list" => libusb_raw.libusb_get_device_list as CPtr<CVoid>,
             "libusb_free_device_list" => libusb_raw.libusb_free_device_list as CPtr<CVoid>,
             "libusb_get_device_descriptor" => libusb_raw.libusb_get_device_descriptor as CPtr<CVoid>,
+            "libusb_get_config_descriptor" => libusb_raw.libusb_get_config_descriptor as CPtr<CVoid>,
+            "libusb_free_config_descriptor" => libusb_raw.libusb_free_config_descriptor as CPtr<CVoid>,
             "libusb_get_bus_number" => libusb_raw.libusb_get_bus_number as CPtr<CVoid>,
             "libusb_get_device_address" => libusb_raw.libusb_get_device_address as CPtr<CVoid>,
             "libusb_get_device_speed" => libusb_raw.libusb_get_device_speed as CPtr<CVoid>,

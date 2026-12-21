@@ -182,13 +182,18 @@ def c_link(cc, msvc, cflags, source, include, library, output, work):
     run([cc, *flags], cwd=work)
 
 
-def runtime_env(env, library):
+def runtime_env(env, library, provider):
     variable = {"Linux": "LD_LIBRARY_PATH", "Darwin": "DYLD_LIBRARY_PATH", "Windows": "PATH"}[platform.system()]
     search = str(library.parent)
     if env.get(variable):
         search += os.pathsep + env[variable]
-    return env | {variable: search}
-
+    process_env = env | {variable: search}
+    if provider == "sdl3":
+        # SDL's own loader can otherwise forward calls to a different DLL.
+        # Start both the version probe and the test with the same dummy drivers.
+        process_env.pop("SDL_DYNAMIC_API", None)
+        process_env.update(SDL_VIDEO_DRIVER="dummy", SDL_AUDIO_DRIVER="dummy")
+    return process_env
 
 def sanitizer_settings(mode, env):
     if mode is None:
@@ -244,7 +249,7 @@ def destructor_provider(cc, cflags, tag, library, include, work):
     return output
 
 def verify_runtime(name, include, library, link_lib, cc, msvc, args, carrot, work, env, flags):
-    process_env = runtime_env(env, library)
+    process_env = runtime_env(env, library, name)
     if name != "raylib":
         version_probe = work / ("runtime-version" + EXE)
         if not version_probe.exists():

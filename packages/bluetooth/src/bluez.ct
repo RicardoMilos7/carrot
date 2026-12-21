@@ -3,7 +3,7 @@ priv use std.channel.{TryRecv, TrySend}
 priv use std.dylib.Library
 priv use std.target.{Os, os}
 priv use std.thread.{Thread, spawn}
-priv use std.time.Duration
+priv use std.time.{Duration, Instant}
 
 priv use bluetooth.{ManufacturerData, ServiceData, Uuid}
 
@@ -938,6 +938,130 @@ priv unsafe fn install_signal(
     Result.Ok(SignalSlot { pointer: out, symbols: api })
 }
 
+priv c fn carrot_bluez_link_changed(_raw: Handle, userdata: Handle, _why: Handle): i32 {
+    // Both the signal match and its callback belong to the GATT worker.
+    unsafe { *(userdata as CPtr<bool>) = true }
+    0
+}
+
+priv fn remaining_connect_us(deadline: Instant): Result<u64, BluetoothError> {
+    let now = Instant.now()
+    if now >= deadline {
+        return Result.Err(BluetoothError.System(110))
+    }
+    // sd-bus interprets zero as the default timeout.
+    Result.Ok(deadline.duration_since(now).as_micros().max(1))
+}
+
+priv fn ready_gatt_link(connected: Option<bool>, resolved: Option<bool>): bool {
+    connected == Option.Some(true) && resolved == Option.Some(true)
+}
+
+priv fn await_gatt_link<
+    S: FnMut(u64): Result<(Option<bool>, Option<bool>), BluetoothError>,
+    C: FnOnce(u64): Result<(), BluetoothError>,
+    W: FnMut(Instant): Result<(), BluetoothError>,
+>(deadline: Instant, snapshot: S, connect: C, wait_change: W): Result<(), BluetoothError> {
+    let mut snapshot = snapshot
+    let mut wait_change = wait_change
+    let (connected, resolved) = snapshot(remaining_connect_us(deadline)?)?
+    if ready_gatt_link(connected, resolved) {
+        return Result.Ok(())
+    }
+    if connected != Option.Some(true) {
+        match connect(remaining_connect_us(deadline)?) {
+            Result.Ok(()) => {}
+            Result.Err(BluetoothError.Remote { name, message: _ }) if name == "org.bluez.Error.AlreadyConnected"
+                || name == "org.bluez.Error.InProgress" => {}
+            Result.Err(why) => return Result.Err(why),
+        }
+        let (connected, resolved) = snapshot(remaining_connect_us(deadline)?)?
+        if ready_gatt_link(connected, resolved) {
+            return Result.Ok(())
+        }
+    }
+    loop {
+        wait_change(deadline)?
+        let (connected, resolved) = snapshot(remaining_connect_us(deadline)?)?
+        if ready_gatt_link(connected, resolved) {
+            return Result.Ok(())
+        }
+    }
+}
+
+priv unsafe fn wait_link_change(source: &Bluez, api: SignalSymbols, changed: CPtr<bool>, deadline: Instant): Result<
+    (),
+    BluetoothError,
+> {
+    unsafe {
+        while !*changed {
+            let _ = remaining_connect_us(deadline)?
+            let count = (api.process)(source.pointer, CPtr<Handle>.null())
+            if count < 0 && count != -4 {
+                return Result.Err(BluetoothError.System(-count))
+            }
+            if count == 0 && !*changed {
+                let status = (api.wait)(source.pointer, remaining_connect_us(deadline)?)
+                if status < 0 && status != -4 {
+                    return Result.Err(BluetoothError.System(-status))
+                }
+            }
+        }
+        *changed = false
+    }
+    Result.Ok(())
+}
+
+test "portable BlueZ connect waits for resolution after a concurrent connection request" {
+    let deadline = Instant.now().checked_add(Duration.from_secs(10)).unwrap()
+    let mut snapshots = 0
+    let signal = Channel<()>.bounded(1)
+    let waiting = signal.clone()
+    let read = |left: u64|: Result<(Option<bool>, Option<bool>), BluetoothError> {
+        assert(left > 0 && left <= 10000000)
+        snapshots += 1
+        if snapshots == 1 {
+            return Result.Ok((Option.Some(false), Option.Some(false)))
+        }
+        if snapshots == 2 {
+            return Result.Ok((Option.Some(true), Option.Some(false)))
+        }
+        match signal.try_recv() {
+            TryRecv.Value(_) => Result.Ok((Option.Some(true), Option.Some(true))),
+            _ => panic("read again without waiting for a change"),
+        }
+    }
+    await_gatt_link(
+        deadline,
+        read,
+        |_left: u64|: Result<(), BluetoothError> {
+            Result.Err(BluetoothError.Remote { name: "org.bluez.Error.InProgress".to_string(), message: String.new() })
+        },
+        |limit: Instant|: Result<(), BluetoothError> {
+            assert(limit == deadline)
+            let _ = waiting.try_send(())
+            Result.Ok(())
+        },
+    )?
+}
+
+test "portable BlueZ connect does not redial an existing link or reset its timeout" {
+    let deadline = Instant.now().checked_add(Duration.from_secs(10)).unwrap()
+    let timed_out = await_gatt_link(
+        deadline,
+        |_left: u64|: Result<(Option<bool>, Option<bool>), BluetoothError> {
+            Result.Ok((Option.Some(true), Option.Some(false)))
+        },
+        |_left: u64|: Result<(), BluetoothError> { panic("connected peer was redialed") },
+        |limit: Instant|: Result<(), BluetoothError> {
+            assert(limit == deadline)
+            Result.Err(BluetoothError.System(110))
+        },
+    )
+    assert_eq(timed_out, Result.Err(BluetoothError.System(110)))?
+    assert_eq(remaining_connect_us(Instant.now()), Result.Err(BluetoothError.System(110)))?
+}
+
 priv fn try_device_event(events: &Channel<DeviceEvent>, event: DeviceEvent): Result<(), BluetoothError> {
     match events.try_send(event) {
         TrySend.Full(_) => Result.Err(BluetoothError.Limit),
@@ -1512,13 +1636,17 @@ Bluez {
     }
 
     priv fn call(&self, request: &Message): Result<Message, BluetoothError> {
+        self.call_timeout(request, self.timeout_us)
+    }
+
+    priv fn call_timeout(&self, request: &Message, timeout_us: u64): Result<Message, BluetoothError> {
         unsafe {
             let mut out = Handle.null()
             let mut fault = BusError { name: CPtr<CChar>.null(), message: CPtr<CChar>.null(), owned: 0 }
             let code = (self.symbols.call)(
                 self.pointer,
                 request.pointer,
-                self.timeout_us,
+                timeout_us,
                 (&mut fault) as CPtr<BusError>,
                 (&mut out) as CPtr<Handle>,
             )
@@ -1612,9 +1740,16 @@ Bluez {
     }
 
     priv fn interface_info(&self, path: str, interface_name: str): Result<Object, BluetoothError> {
+        self.interface_info_timeout(path, interface_name, self.timeout_us)
+    }
+
+    priv fn interface_info_timeout(&self, path: str, interface_name: str, timeout_us: u64): Result<
+        Object,
+        BluetoothError,
+    > {
         let request = self.request(path, "org.freedesktop.DBus.Properties", "GetAll")?
         request.put_text(interface_name)?
-        let reply = self.call(&request)?
+        let reply = self.call_timeout(&request, timeout_us)?
         let mut object = empty_object(path.to_string(), interface_name.to_string())
         read_properties(&reply, &mut object)?
         Result.Ok(object)
@@ -1798,6 +1933,47 @@ Bluez {
     /// ```
     fn connect(&self, device: str): Result<(), BluetoothError> {
         self.command(device, "org.bluez.Device1", "Connect")
+    }
+
+    priv fn connect_gatt(&self, device: str): Result<(), BluetoothError> {
+        if !valid_path(device) {
+            return Result.Err(BluetoothError.InvalidInput)
+        }
+        let deadline = Instant.now().checked_add(Duration.from_micros(self.timeout_us)).unwrap()
+        let api = unsafe { load_signals(&self.library) }?
+        let mut changed = false
+        let rule = format(
+            "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='{}',arg0='org.bluez.Device1'",
+            device,
+        )
+        // Subscribe first so a transition between the snapshot and Connect
+        // cannot leave the worker waiting for a signal it already missed.
+        unsafe {
+            let _ = checked((api.set_timeout)(self.pointer, remaining_connect_us(deadline)?))?
+        }
+        let flag = unsafe { (&mut changed) as CPtr<bool> }
+        let slot = unsafe { install_signal(self, api, rule.as_str(), carrot_bluez_link_changed, flag as Handle) }
+        unsafe {
+            let _ = checked((api.set_timeout)(self.pointer, self.timeout_us))?
+        }
+        let _slot = slot?
+        let snapshot_bus = self
+        let connect_bus = self
+        let signal_bus = self
+        let connect_device = device
+        await_gatt_link(
+            deadline,
+            |left: u64|: Result<(Option<bool>, Option<bool>), BluetoothError> {
+                let state = snapshot_bus.interface_info_timeout(device, "org.bluez.Device1", left)?
+                Result.Ok((state.connected, state.services_resolved))
+            },
+            |left: u64|: Result<(), BluetoothError> {
+                let request = connect_bus.request(connect_device, "org.bluez.Device1", "Connect")?
+                let _ = connect_bus.call_timeout(&request, left)?
+                Result.Ok(())
+            },
+            |limit: Instant| unsafe { wait_link_change(signal_bus, api, flag, limit) },
+        )
     }
 
     /// Disconnect the selected device.

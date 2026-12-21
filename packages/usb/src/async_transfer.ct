@@ -1,0 +1,183 @@
+//! Single ordinary transfer owned through its completion callback.
+priv use isochronous.{NativeTransfer, TransferOwner, reap_transfer}
+priv use usb.{
+    Control,
+    DeviceHandle,
+    MAX_TRANSFER,
+    UsbError,
+    read_result,
+    reported,
+    validate_endpoint,
+    validate_write_endpoint,
+    zero_bytes,
+}
+
+priv const CONTROL_SETUP_BYTES: usize = 8
+
+priv struct TransferDone {
+    completed: i32,
+    status: i32,
+    actual: i32,
+}
+
+priv c fn finish_transfer(raw: CPtr<CVoid>) {
+    unsafe {
+        let transfer = raw as CPtr<NativeTransfer>
+        let done = (*transfer).userdata as CPtr<TransferDone>
+        (*done).status = (*transfer).status
+        (*done).actual = (*transfer).actual
+        (*done).completed = 1
+    }
+}
+
+priv fn checked_completion(status: i32, actual: i32, capacity: usize): Result<usize, UsbError> {
+    if status != 0 {
+        return Result.Err(
+            match status {
+                2 => UsbError.TimedOut,
+                3 => UsbError.Cancelled,
+                4 => UsbError.Stall,
+                5 => UsbError.Disconnected,
+                6 => UsbError.Overflow,
+                _ => UsbError.System(-99),
+            },
+        )
+    }
+    if actual < 0 || actual as usize > capacity {
+        return Result.Err(UsbError.Overflow)
+    }
+    Result.Ok(actual as usize)
+}
+
+priv fn control_buffer(setup: Control, length: u16, read: bool): List<u8> {
+    let mut bytes = zero_bytes(CONTROL_SETUP_BYTES + length as usize)
+    bytes[0] = (setup.request_type & 127) | (if read { 128 } else { 0 })
+    bytes[1] = setup.request
+    bytes[2] = setup.value as u8
+    bytes[3] = (setup.value >> 8) as u8
+    bytes[4] = setup.index as u8
+    bytes[5] = (setup.index >> 8) as u8
+    bytes[6] = length as u8
+    bytes[7] = (length >> 8) as u8
+    bytes
+}
+
+DeviceHandle {
+    priv fn run_transfer<F: FnMut(): bool>(
+        &mut self,
+        kind: u8,
+        endpoint: u8,
+        buffer: &mut List<u8>,
+        capacity: usize,
+        timeout: u32,
+        stop: F,
+    ): Result<usize, UsbError> {
+        let api = self.context.iso orelse return Result.Err(UsbError.Unsupported)
+        let mut stopping = stop
+        if stopping() {
+            return Result.Err(UsbError.Cancelled)
+        }
+        // Only this worker pumps this exclusively owned context. It cannot
+        // return (or drop the buffer, transfer, and handle) until the
+        // callback is reaped, even if the request or worker has been closed.
+        unsafe {
+            let raw = (api.allocate)(0)
+            if raw.is_null() {
+                return Result.Err(reported(-11))
+            }
+            let _owner = TransferOwner { transfer: raw, free: api.free }
+            let mut done = TransferDone { completed: 0, status: -1, actual: -1 }
+            (*raw).device = self.handle
+            (*raw).flags = 0
+            (*raw).endpoint = endpoint
+            (*raw).kind = kind
+            (*raw).timeout = timeout
+            (*raw).length = buffer.len() as i32
+            (*raw).callback = finish_transfer
+            (*raw).userdata = (&mut done) as CPtr<CVoid>
+            (*raw).buffer = if buffer.is_empty() { CPtr<u8>.null() } else { (&mut buffer[0]) as CPtr<u8> }
+            (*raw).count = 0
+            let submitted = (api.submit)(raw)
+            if submitted < 0 {
+                return Result.Err(reported(submitted))
+            }
+            reap_transfer(&api, raw, self.context.pointer, (&mut done.completed) as CPtr<i32>, &mut stopping)?
+            checked_completion(done.status, done.actual, capacity)
+        }
+    }
+
+    priv fn control_in_until<F: FnMut(): bool>(
+        &mut self,
+        setup: Control,
+        length: u16,
+        timeout: u32,
+        stop: F,
+    ): Result<List<u8>, UsbError> {
+        let mut buffer = control_buffer(setup, length, true)
+        let count = self.run_transfer(0, 0, &mut buffer, length as usize, timeout, stop)?
+        Result.Ok(buffer[CONTROL_SETUP_BYTES..CONTROL_SETUP_BYTES + count].to_list())
+    }
+
+    priv fn control_out_until<F: FnMut(): bool>(
+        &mut self,
+        setup: Control,
+        payload: List<u8>,
+        timeout: u32,
+        stop: F,
+    ): Result<usize, UsbError> {
+        let length = payload.len()
+        if length > u16.MAX as usize {
+            return Result.Err(UsbError.InvalidParameter)
+        }
+        let mut buffer = control_buffer(setup, length as u16, false)
+        for i in 0..length {
+            buffer[CONTROL_SETUP_BYTES + i] = payload[i]
+        }
+        self.run_transfer(0, 0, &mut buffer, length, timeout, stop)
+    }
+
+    priv fn read_until<F: FnMut(): bool>(
+        &mut self,
+        interrupt: bool,
+        endpoint: u8,
+        length: usize,
+        timeout: u32,
+        stop: F,
+    ): Result<List<u8>, UsbError> {
+        validate_endpoint(endpoint)?
+        if endpoint & 128 == 0 || length == 0 || length > MAX_TRANSFER {
+            return Result.Err(UsbError.InvalidParameter)
+        }
+        let mut buffer = zero_bytes(length)
+        let count = self.run_transfer(if interrupt { 3 } else { 2 }, endpoint, &mut buffer, length, timeout, stop)?
+        read_result(buffer, count as i32)
+    }
+
+    priv fn write_until<F: FnMut(): bool>(
+        &mut self,
+        interrupt: bool,
+        endpoint: u8,
+        payload: List<u8>,
+        timeout: u32,
+        stop: F,
+    ): Result<usize, UsbError> {
+        let mut buffer = payload
+        let capacity = buffer.len()
+        validate_write_endpoint(endpoint, capacity, timeout)?
+        self.run_transfer(if interrupt { 3 } else { 2 }, endpoint, &mut buffer, capacity, timeout, stop)
+    }
+}
+
+test "USB async control uses little-endian setup and data-only counts" {
+    let setup = Control { request_type: 0xc2, request: 6, value: 0x1234, index: 0xabcd }
+    let input = control_buffer(setup, 0x0102, true)
+    assert_eq(input[0..8].to_list(), List.from([0xc2 as u8, 6, 0x34, 0x12, 0xcd, 0xab, 2, 1]))?
+    assert_eq(input.len(), 266)?
+    let output = control_buffer(setup, 0, false)
+    assert_eq(output, List.from([0x42 as u8, 6, 0x34, 0x12, 0xcd, 0xab, 0, 0]))?
+    assert_eq(checked_completion(0, 4, 4)?, 4)?
+    assert_eq(checked_completion(0, 5, 4).err().unwrap(), UsbError.Overflow)?
+    assert_eq(checked_completion(0, -1, 4).err().unwrap(), UsbError.Overflow)?
+    assert_eq(checked_completion(3, 2, 4).err().unwrap(), UsbError.Cancelled)?
+    assert_eq(checked_completion(4, 0, 4).err().unwrap(), UsbError.Stall)?
+}

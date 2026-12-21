@@ -152,7 +152,27 @@ For host integration, see [CPU feature and topology queries](/api/cpu/index.html
 [Linux io_uring](/api/iouring/index.html). These APIs report unsupported capabilities explicitly.
 
 For Bluetooth, `GattConnection` retains the exact service and characteristic
-chosen by discovery. Windows apps can subscribe with `winrt_notifications`
+chosen by discovery. Pass the `PeripheralId` reported by `Scan` to
+`GattConnection.connect` to connect and discover services. On Linux this opts
+in to a device-wide BlueZ connection. Use `GattConnection.open` instead to
+adopt an existing, resolved BlueZ link, and call `Bluez.disconnect` explicitly
+if you need to close the shared link rather than just your client.
+
+```carrot
+use bluetooth.{BluetoothError, GattConnection, PeripheralId, Uuid}
+
+fn service_ids(peer: PeripheralId): Result<List<Uuid>, BluetoothError> {
+    let mut link = GattConnection.connect(peer, 5000)?
+    let mut ids = List<Uuid>.new()
+    for service in link.services()?.into_iter() {
+        ids.push(service.uuid())
+    }
+    link.close()?
+    Result.Ok(ids)
+}
+```
+
+Windows apps can subscribe with `winrt_notifications`
 and keep making GATT requests while the stream is active. The stream
 releases its native callbacks on the connection's worker, and stopping it
 does not close the GATT connection. Linux uses `bluez_notifications`
@@ -171,9 +191,13 @@ cursors unchanged and can stop early at EOF. In a task, Linux's native copy
 and the portable fallback each run on the I/O helper pool without a
 scheduler round trip for every buffered chunk.
 Windows checks the existing lengths and attempts extent cloning on a
-helper without moving either cursor. `zerocopy.clone_file` creates a new file
-without replacing an existing path; from a task, both its native clone
-attempt and its buffered fallback run on an I/O helper.
+helper without moving either cursor. It can clone an aligned prefix and
+copy the remaining bytes through the bounded fallback. macOS uses the
+buffered path for arbitrary ranges: its whole-file copy API would not
+preserve an existing destination suffix. `zerocopy.clone_file` creates a
+new file without replacing an existing path. On Windows, it retains any
+confirmed extent clone and buffers only the tail. From a task, both the
+native clone attempt and the buffered fallback run on an I/O helper.
 
 ```carrot
 use zerocopy

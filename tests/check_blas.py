@@ -23,6 +23,10 @@ CBLAS = {
     "native CBLAS agrees with portable math vector and matrix arithmetic",
     "native GEMM writes only borrowed row-major or column-major cells",
     "GEMM rejects mixed orders and incompatible shapes before touching a window",
+    "shape panic policy reports effective GEMM dimensions before FFI",
+    "shape panic policy uses the checked LAPACK square precondition",
+    "shape panic policy also validates single-precision vectors",
+    "default shape error keeps the mismatched dimensions and does not write output",
     "native level 2 and 3 operations preserve neighboring elements of borrowed windows",
     "native GEMM writes into a fixed stack array window without moving it",
 }
@@ -45,6 +49,7 @@ LAPACK = {
     "native LAPACK pivoted LU solves both orientations and preserves padding",
     "native LAPACK Cholesky and pivoted solve preserve padded f32 windows",
     "native LAPACK Cholesky and pivoted solve preserve padded f64 windows",
+    "shape panic policy still returns LAPACK numerical errors",
 }
 OPENBLAS = "pinned native OpenBLAS round trips the actual provider thread setting"
 
@@ -63,7 +68,7 @@ def verify(config, environment, release):
     expected = set(CBLAS)
     if not config.cblas_only:
         expected |= LAPACK
-    if config.provider == "openblas":
+    if config.provider == "openblas" or (config.provider == "linked" and sys.platform in {"darwin", "win32"}):
         expected.add(OPENBLAS)
     if config.feature_default:
         command += ["--features", config.provider]

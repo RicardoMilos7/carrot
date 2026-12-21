@@ -60,9 +60,12 @@ linkage. The constructor requires one trusted LP64 ABI across the
 libraries and `size_t` IAMAX results. Link success alone cannot establish
 that ABI. The macOS and Windows adapter additionally rejects OpenBLAS
 when its linked configuration reports ILP64. The adapter does not bind
-Apple's framework or expose vendor thread control; use the dynamic
-provider for those options. An ordinary dynamic consumer has no static
-references to these CBLAS/LAPACKE symbols.
+Apple's framework; use the dynamic Accelerate backend for it. If the
+linkable adapter is not active, the linked constructor reports unavailable
+rather than loading some other provider. `Blas.is_linked()` reports this
+symbol-resolution mode, independent of OS dynamic library dependencies.
+An ordinary dynamic consumer has no static references to these
+CBLAS/LAPACKE symbols.
 
 The native CI gates exercise linked and dynamic providers independently.
 For both profiles the manifest-only example must contain the selected
@@ -86,11 +89,12 @@ exactly the required storage. Array indices and IAMAX indices are
 zero-based. `get` and `set` do not expose physical padding. Native calls
 check vector lengths, shapes, transposition, and storage compatibility
 before obtaining pointers. BLAS dimensions are not silently narrowed;
-shape and range failures return distinct `BlasError` cases. Although the
-original issue proposed shape-mismatch panics, the checked package returns
-a recoverable `BlasError.Shape` with the incompatible dimensions before
-entering the native routine. Raw bindings are outside this checked
-contract. Empty
+shape and range failures return distinct `BlasError` cases. The default
+returns a recoverable `BlasError.Shape` with the incompatible dimensions.
+`Blas.with_shape_panics()` enables the panic policy for incompatible
+operations on that handle: it reports the same dimensions before entering
+the native routine. This policy does not alter range, provider, or
+numerical errors. Raw bindings are outside this checked contract. Empty
 operations avoid handing empty-buffer pointers to native code; GEMM and
 GEMV still apply β to nonempty output when the inner dimension is zero.
 
@@ -190,8 +194,11 @@ representations. Ordinary BLAS routines do not report positive LAPACK
 
 ## BL5. Provider threads
 
-`threads()` and `unsafe set_threads(count)` use the optional OpenBLAS
-thread-control symbols. They report unavailable on other providers.
+`threads()` and `unsafe set_threads(count)` use the OpenBLAS
+thread-control symbols on a loaded OpenBLAS handle or the macOS and
+Windows linked OpenBLAS adapters. They report unavailable on Accelerate
+and Netlib, or via the generic Linux linked adapter, which cannot assume
+OpenBLAS-only exports.
 The setting affects the whole process; callers must serialize updates
 against all calls into that provider. A parallel Carrot workload should
 normally avoid oversubscription, for example by using a single BLAS

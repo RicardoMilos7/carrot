@@ -2,9 +2,11 @@
 //! Ordinary package tests can skip an uninstalled provider; check_blas.py
 //! sets an explicit vendor contract and treats every absence as a failure.
 
+priv use std.target.{Os, os}
 priv use std.testing.pass_env
 
-priv use blas.{Blas, BlasError, LapackBackend, Provider}
+priv use blas.{Blas, BlasError, LapackBackend, Layout, Matrix, Provider, Transpose, Triangle}
+priv use linked
 
 priv fn open_fixture_provider(): Result<Blas, BlasError> {
     let selected = env.get("CARROT_TEST_BLAS_PROVIDER") orelse "auto".to_string()
@@ -56,6 +58,7 @@ priv fn optional_fixture_provider(): Option<Blas> {
     }
 }
 
+#[pass_env("LD_LIBRARY_PATH")]
 test "OpenBLAS ABI check rejects an explicitly reported ILP64 build" {
     let lp64 = CString.from("OpenBLAS 0.3.34 DYNAMIC_ARCH")
     let ilp64 = CString.from("OpenBLAS 0.3.34 USE64BITINT DYNAMIC_ARCH")
@@ -71,6 +74,65 @@ test "OpenBLAS ABI check rejects an explicitly reported ILP64 build" {
     }
 }
 
+// These fixtures do not load a provider. Their exact diagnostic asserts
+// which validation rejects the call, including with the link feature on.
+priv fn without_native_provider(): Blas {
+    Blas { library: Option.None, lapack: Option.None, accelerate_index: false, shape_panics: false }
+}
+
+#[pass_env("LD_LIBRARY_PATH"), should_panic("BLAS shape mismatch: gemm A 3x2, B 4x2, output 3x2")]
+test "shape panic policy reports effective GEMM dimensions before FFI" {
+    let blas = without_native_provider().with_shape_panics()
+    let a = Matrix.filled(Layout.compact(2, 3)?, 1.0)?
+    let b = Matrix.filled(Layout.compact(4, 2)?, 2.0)?
+    let mut output = Matrix.filled(Layout.compact(3, 2)?, -1.0)?
+    let _ = blas.gemm(1.0, &a, Transpose.Yes, &b, Transpose.No, 0.0, &mut output)
+}
+
+#[pass_env("LD_LIBRARY_PATH"), should_panic("BLAS shape mismatch: syev: expected square A, got 2x3")]
+test "shape panic policy uses the checked LAPACK square precondition" {
+    let blas = without_native_provider().with_shape_panics()
+    let mut a = Matrix.filled(Layout.compact(2, 3)?, 1.0)?
+    let _ = blas.syev(Triangle.Upper, &mut a)
+}
+
+#[pass_env("LD_LIBRARY_PATH"), should_panic("BLAS shape mismatch: axpy lengths 2 and 3")]
+test "shape panic policy also validates single-precision vectors" {
+    let blas = without_native_provider().with_shape_panics()
+    let x = [1.0 as f32, 2.0]
+    let mut y = List.from([3.0 as f32, 4.0, 5.0])
+    let _ = blas.axpy_f32(1.0, x[0..2], &mut y)
+}
+
+#[pass_env("LD_LIBRARY_PATH")]
+test "default shape error keeps the mismatched dimensions and does not write output" {
+    let blas = without_native_provider()
+    let a = Matrix.filled(Layout.compact(2, 3)?, 1.0)?
+    let b = Matrix.filled(Layout.compact(4, 2)?, 2.0)?
+    let mut output = Matrix.filled(Layout.compact(3, 2)?, -1.0)?
+    let result = blas.gemm(1.0, &a, Transpose.Yes, &b, Transpose.No, 0.0, &mut output)
+    match result {
+        Result.Err(BlasError.Shape(message)) => {
+            assert_eq(message.as_str(), "gemm A 3x2, B 4x2, output 3x2; all orders must match")?
+        }
+        _ => panic("expected a recoverable shape error"),
+    }
+    assert_eq(output.storage().to_list(), List.from([-1.0 as f64, -1.0, -1.0, -1.0, -1.0, -1.0]))?
+}
+
+#[pass_env("LD_LIBRARY_PATH")]
+test "unconfigured linked constructor reports unavailable without falling back" {
+    if !linked.available() {
+        let result = unsafe { Blas.open_linked_lp64() }
+        match result {
+            Result.Err(BlasError.Unavailable(message)) => {
+                assert_eq(message.as_str(), "the linked LP64 adapter is not active on this target")?
+            }
+            _ => panic("inactive linked constructor unexpectedly resolved a provider"),
+        }
+    }
+}
+
 #[
     pass_env("LD_LIBRARY_PATH"),
     pass_env("OPENBLAS_NUM_THREADS"),
@@ -81,6 +143,8 @@ test "OpenBLAS ABI check rejects an explicitly reported ILP64 build" {
 ]
 test "native BLAS IAMAX obeys the selected provider ABI and first-index ties" {
     let blas = optional_fixture_provider() orelse return skip("LP64 CBLAS is unavailable")
+    let provider = env.get("CARROT_TEST_BLAS_PROVIDER") orelse "auto".to_string()
+    assert_eq(blas.is_linked(), provider.as_str() == "linked")?
     let values: [f64; 4] = [1.0, -4.0, 4.0, 0.0]
     let narrow: [f32; 4] = [1.0, 4.0, -4.0, 0.0]
     assert_eq(blas.iamax(values[0..0])?, Option.None)?
@@ -114,7 +178,8 @@ test "native BLAS reports the complete LAPACK provider without running a calcula
 ]
 test "pinned native OpenBLAS round trips the actual provider thread setting" {
     let provider = env.get("CARROT_TEST_BLAS_PROVIDER") orelse return skip("no explicitly pinned OpenBLAS provider")
-    if provider.as_str() != "openblas" {
+    let linked_openblas = provider.as_str() == "linked" && (os == Os.MacOs || os == Os.Windows)
+    if provider.as_str() != "openblas" && !linked_openblas {
         return skip("the pinned provider is not OpenBLAS")
     }
     let blas = optional_fixture_provider().unwrap()
@@ -126,4 +191,28 @@ test "pinned native OpenBLAS round trips the actual provider thread setting" {
     unsafe { blas.set_threads(before) }?
     assert_eq(observed?, 1)?
     assert_eq(blas.threads()?, before)?
+}
+
+#[
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
+    pass_env("CARROT_TEST_BLAS_CBLAS"),
+    pass_env("CARROT_TEST_BLAS_LAPACKE"),
+]
+test "shape panic policy still returns LAPACK numerical errors" {
+    let blas = optional_fixture_provider() orelse return skip("LP64 CBLAS is unavailable")
+    if !fixture_lapack_available(&blas, "LAPACKE_dpotrf", "dpotrf$NEWLAPACK") {
+        return skip("native Cholesky is unavailable")
+    }
+    let strict = blas.with_shape_panics()
+    let mut a = Matrix.filled(Layout.compact(1, 1)?, -1.0)?
+    let result = strict.potrf(Triangle.Upper, &mut a)
+    assert(
+        match result {
+            Result.Err(BlasError.NotPositiveDefinite(1)) => true,
+            _ => false,
+        },
+    )?
 }

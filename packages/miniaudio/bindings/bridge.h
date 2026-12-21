@@ -55,6 +55,13 @@ CMA_EXPORT int32_t cma_stream_start(uint32_t capacity_frames, uint32_t channels,
 CMA_EXPORT int32_t cma_stream_start_projected(uint32_t capacity_frames, uint32_t projection, uint32_t rate,
                                               uint8_t null_backend, const float *initial, uint32_t initial_frames,
                                               cma_stream **output);
+/* Optional ABI-1 routed start. Bits 0..3 select the input width (1..8), bits
+ * 4..7 the output width (1..8), then one nibble per output in increasing
+ * channel order: source index in bits 0..2, invert in bit 3. Unused bits are
+ * zero. Queue counts are complete input frames, not output samples. */
+CMA_EXPORT int32_t cma_stream_start_routed(uint32_t capacity_frames, uint64_t route, uint32_t rate,
+                                           uint8_t null_backend, const float *initial, uint32_t initial_frames,
+                                           cma_stream **output);
 CMA_EXPORT int32_t cma_stream_write(cma_stream *stream, const float *samples, uint32_t frames,
                                     uint32_t *written_frames);
 CMA_EXPORT uint32_t cma_stream_queued(cma_stream *stream);

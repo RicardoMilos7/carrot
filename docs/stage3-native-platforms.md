@@ -16,6 +16,9 @@ layout and Null-device checks. It compares C bindings against pinned headers
 and builds the pinned Box2D and GLFW libraries for headless runtime oracles.
 It does not open a USB device, use a physical radio or sound card, or assume
 two NUMA nodes or processor groups on a hosted machine.
+The Windows affinity check uses [VirtualQuery](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualquery)
+to require that both old and final `NodeAllocator` List mappings become free,
+independent of the heap checker. This check also works on single-node hosts.
 
 Run the same CPU and affinity checks from a native Visual Studio developer
 shell on Windows ARM64:
@@ -24,7 +27,7 @@ shell on Windows ARM64:
 $carrot = 'target/ci/carrot.exe'
 python tests/check_cpu.py --carrot $carrot --expect-platform Windows --expect-arch aarch64
 python tests/check_cpu.py --carrot $carrot --expect-platform Windows --expect-arch aarch64 --release
-python tests/check_affinity.py --carrot $carrot --expect-platform Windows --expect-arch aarch64 --require windows-hard-affinity --require windows-process-groups --require windows-numa-topology
+python tests/check_affinity.py --carrot $carrot --expect-platform Windows --expect-arch aarch64 --require windows-hard-affinity --require windows-process-groups --require windows-numa-topology --require windows-numa-release
 ```
 
 On Intel macOS:

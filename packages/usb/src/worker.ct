@@ -80,16 +80,17 @@ priv fn work(
     reply: &Channel<Result<Reply, UsbError>>,
 ): Result<Reply, UsbError> {
     match request {
-        Request.ControlIn(setup, n, timeout) => Result.Ok(Reply.Bytes(port.control_in(setup, n, timeout)?)),
-        Request.ControlOut(setup, data, timeout) => Result.Ok(
-            Reply.Count(port.control_out_owned(setup, data, timeout)?),
+        Request.ControlIn(setup, n, timeout) => Result.Ok(
+            Reply.Bytes(port.control_in_until(setup, n, timeout, || commands.is_closed() || reply.is_closed())?),
         ),
-        Request.Read(interrupt, ep, n, timeout) => {
-            let input = if interrupt { port.interrupt_read(ep, n, timeout)? } else { port.bulk_read(ep, n, timeout)? }
-            Result.Ok(Reply.Bytes(input))
-        }
+        Request.ControlOut(setup, data, timeout) => Result.Ok(
+            Reply.Count(port.control_out_until(setup, data, timeout, || commands.is_closed() || reply.is_closed())?),
+        ),
+        Request.Read(interrupt, ep, n, timeout) => Result.Ok(
+            Reply.Bytes(port.read_until(interrupt, ep, n, timeout, || commands.is_closed() || reply.is_closed())?),
+        ),
         Request.Write(interrupt, ep, data, timeout) => Result.Ok(
-            Reply.Count(port.write_endpoint_owned(interrupt, ep, data, timeout)?),
+            Reply.Count(port.write_until(interrupt, ep, data, timeout, || commands.is_closed() || reply.is_closed())?),
         ),
         Request.IsoRead(ep, sizes, timeout) => {
             let result = port.iso_read_until(ep, sizes.as_slice(), timeout, ||
@@ -252,8 +253,8 @@ Worker {
     }
 
     /// Close the worker and wait until its device is released. Active
-    /// isochronous operations are cancelled and reaped; other requests
-    /// drain. A transfer's timeout must be at most one minute.
+    /// data transfers are cancelled and reaped; descriptor and management
+    /// requests drain. A transfer's timeout must be at most one minute.
     ///
     /// ```
     /// # use usb
@@ -481,8 +482,7 @@ Worker {
     /// }
     /// ```
     fn control_in(&mut self, setup: Control, length: u16, timeout_ms: u32): Result<List<u8>, UsbError> {
-        checked_timeout(timeout_ms)?
-        bytes(self.call(Request.ControlIn(setup, length, timeout_ms))?)
+        self.begin_control_in(setup, length, timeout_ms)?.wait()
     }
 
     /// Copy the submitted data into the worker's owned control request.
@@ -494,9 +494,7 @@ Worker {
     /// }
     /// ```
     fn control_out(&mut self, setup: Control, data: [u8], timeout_ms: u32): Result<usize, UsbError> {
-        checked_timeout(timeout_ms)?
-        let owned = copy(data, u16.MAX as usize)?
-        count(self.call(Request.ControlOut(setup, owned, timeout_ms))?)
+        self.begin_control_out(setup, data, timeout_ms)?.wait()
     }
 
     /// Read from a bulk or interrupt IN endpoint.
@@ -508,8 +506,7 @@ Worker {
     /// }
     /// ```
     fn read(&mut self, interrupt: bool, endpoint: u8, length: usize, timeout_ms: u32): Result<List<u8>, UsbError> {
-        checked_timeout(timeout_ms)?
-        bytes(self.call(Request.Read(interrupt, endpoint, length, timeout_ms))?)
+        self.begin_read(interrupt, endpoint, length, timeout_ms)?.wait()
     }
 
     /// Write to a bulk or interrupt OUT endpoint.
@@ -521,10 +518,78 @@ Worker {
     /// }
     /// ```
     fn write(&mut self, interrupt: bool, endpoint: u8, data: [u8], timeout_ms: u32): Result<usize, UsbError> {
+        self.begin_write(interrupt, endpoint, data, timeout_ms)?.wait()
+    }
+
+    /// Queue control IN and return a request that does not borrow this worker.
+    ///
+    /// ```
+    /// # use usb
+    /// fn start(worker: &mut usb.Worker, setup: usb.Control): Result<usb.TransferReadRequest, usb.UsbError> {
+    ///     worker.begin_control_in(setup, 8, 100)
+    /// }
+    /// ```
+    fn begin_control_in(&mut self, setup: Control, length: u16, timeout_ms: u32): Result<
+        TransferReadRequest,
+        UsbError,
+    > {
+        checked_timeout(timeout_ms)?
+        Result.Ok(TransferReadRequest { reply: self.enqueue(Request.ControlIn(setup, length, timeout_ms))? })
+    }
+
+    /// Copy the payload into a cancellable pending control OUT request.
+    ///
+    /// ```
+    /// # use usb
+    /// fn start(worker: &mut usb.Worker, setup: usb.Control): Result<usb.TransferWriteRequest, usb.UsbError> {
+    ///     worker.begin_control_out(setup, "x".as_bytes(), 100)
+    /// }
+    /// ```
+    fn begin_control_out(&mut self, setup: Control, data: [u8], timeout_ms: u32): Result<
+        TransferWriteRequest,
+        UsbError,
+    > {
+        checked_timeout(timeout_ms)?
+        let owned = copy(data, u16.MAX as usize)?
+        Result.Ok(TransferWriteRequest { reply: self.enqueue(Request.ControlOut(setup, owned, timeout_ms))? })
+    }
+
+    /// Queue a cancellable bulk or interrupt IN request.
+    ///
+    /// ```
+    /// # use usb
+    /// fn start(worker: &mut usb.Worker): Result<usb.TransferReadRequest, usb.UsbError> {
+    ///     worker.begin_read(false, 0x81, 64, 100)
+    /// }
+    /// ```
+    fn begin_read(&mut self, interrupt: bool, endpoint: u8, length: usize, timeout_ms: u32): Result<
+        TransferReadRequest,
+        UsbError,
+    > {
+        checked_timeout(timeout_ms)?
+        validate_endpoint(endpoint)?
+        if endpoint & 128 == 0 || length == 0 || length > MAX_TRANSFER {
+            return Result.Err(UsbError.InvalidParameter)
+        }
+        Result.Ok(TransferReadRequest { reply: self.enqueue(Request.Read(interrupt, endpoint, length, timeout_ms))? })
+    }
+
+    /// Queue a cancellable bulk or interrupt OUT request owning its payload.
+    ///
+    /// ```
+    /// # use usb
+    /// fn start(worker: &mut usb.Worker): Result<usb.TransferWriteRequest, usb.UsbError> {
+    ///     worker.begin_write(true, 1, "x".as_bytes(), 100)
+    /// }
+    /// ```
+    fn begin_write(&mut self, interrupt: bool, endpoint: u8, data: [u8], timeout_ms: u32): Result<
+        TransferWriteRequest,
+        UsbError,
+    > {
         checked_timeout(timeout_ms)?
         validate_write_endpoint(endpoint, data.len(), timeout_ms)?
         let owned = copy(data, MAX_TRANSFER)?
-        count(self.call(Request.Write(interrupt, endpoint, owned, timeout_ms))?)
+        Result.Ok(TransferWriteRequest { reply: self.enqueue(Request.Write(interrupt, endpoint, owned, timeout_ms))? })
     }
 
     /// Read a bounded prefix from a bulk IN endpoint on the worker.
@@ -645,6 +710,72 @@ priv fn iso_layout(sizes: [u16]): List<u16> {
     let mut owned = List<u16>.with_capacity(sizes.len())
     owned.extend_from_slice(sizes)
     owned
+}
+
+/// An owned pending control, bulk, or interrupt read. Dropping it requests
+/// cancellation; the worker keeps its underlying transfer until completion.
+///
+/// ```
+/// # use usb
+/// fn cancel_pending(request: usb.TransferReadRequest) {
+///     drop(request)
+/// }
+/// ```
+struct TransferReadRequest {
+    priv reply: Channel<Result<Reply, UsbError>>,
+}
+
+/// An owned pending control, bulk, or interrupt write. Cancellation cannot
+/// undo bytes the device has already received.
+///
+/// ```
+/// # use usb
+/// fn cancel_pending(request: usb.TransferWriteRequest) {
+///     drop(request)
+/// }
+/// ```
+struct TransferWriteRequest {
+    priv reply: Channel<Result<Reply, UsbError>>,
+}
+
+TransferReadRequest : Drop {
+    fn drop(&mut self) {
+        self.reply.close()
+    }
+}
+
+TransferWriteRequest : Drop {
+    fn drop(&mut self) {
+        self.reply.close()
+    }
+}
+
+TransferReadRequest {
+    /// Consume the request and park until bytes or a transfer error arrive.
+    ///
+    /// ```
+    /// # use usb
+    /// fn finish(request: usb.TransferReadRequest): Result<List<u8>, usb.UsbError> {
+    ///     request.wait()
+    /// }
+    /// ```
+    fn wait(self): Result<List<u8>, UsbError> {
+        bytes(receive_reply(&self.reply)?)
+    }
+}
+
+TransferWriteRequest {
+    /// Consume the request and park until the byte count or an error arrives.
+    ///
+    /// ```
+    /// # use usb
+    /// fn finish(request: usb.TransferWriteRequest): Result<usize, usb.UsbError> {
+    ///     request.wait()
+    /// }
+    /// ```
+    fn wait(self): Result<usize, UsbError> {
+        count(receive_reply(&self.reply)?)
+    }
 }
 
 /// A worker-owned pending isochronous read. Waiting parks the current

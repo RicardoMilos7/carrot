@@ -1047,7 +1047,7 @@ Audio {
         initial: [f32],
         backend: Backend = Backend.Default,
     ): Result<PlaybackStream, AudioError> {
-        self.start_stream(rate, channels, capacity_frames, initial, backend, Option.None)
+        self.start_stream(rate, channels, capacity_frames, initial, backend, StreamFormat.Direct)
     }
 
     /// Open a mono device fed by a queue of fixed-width input frames. The
@@ -1091,7 +1091,55 @@ Audio {
         backend: Backend = Backend.Default,
     ): Result<PlaybackStream, AudioError> {
         let channels = projection_width(projection)?
-        self.start_stream(rate, channels, capacity_frames, initial, backend, Option.Some(projection))
+        self.start_stream(rate, channels, capacity_frames, initial, backend, StreamFormat.Projected(projection))
+    }
+
+    /// Open a stream that selects, reorders or duplicates fixed input
+    /// channels. The device receives the output width specified by the
+    /// verified plan. The native callback never executes a Carrot function.
+    ///
+    /// ```
+    /// use std.realtime
+    ///
+    /// use miniaudio.{Audio, AudioError, Backend, PlaybackStream}
+    /// fn stereo_swap(audio: &Audio): Result<PlaybackStream, AudioError> {
+    ///     let swap = realtime.route_pcm<2, 2>(|frame| [frame[1], frame[0]])
+    ///     audio.stream_routed(48000, swap, 2048, Backend.Null)
+    /// }
+    /// ```
+    fn stream_routed(
+        &self,
+        rate: u32,
+        route: u64,
+        capacity_frames: usize,
+        backend: Backend = Backend.Default,
+    ): Result<PlaybackStream, AudioError> {
+        let empty: [f32; 0] = []
+        self.stream_routed_prefilled(rate, route, capacity_frames, empty[0..0], backend)
+    }
+
+    /// Open routed playback with complete interleaved input frames queued
+    /// before the device starts. All queue and write counts use input frames.
+    ///
+    /// ```
+    /// use std.realtime
+    ///
+    /// use miniaudio.{Audio, AudioError, Backend, PlaybackStream}
+    /// fn mono_to_stereo(audio: &Audio, initial: [f32]): Result<PlaybackStream, AudioError> {
+    ///     let stereo = realtime.route_pcm<1, 2>(|frame| [frame[0], frame[0]])
+    ///     audio.stream_routed_prefilled(48000, stereo, 2048, initial, Backend.Null)
+    /// }
+    /// ```
+    fn stream_routed_prefilled(
+        &self,
+        rate: u32,
+        route: u64,
+        capacity_frames: usize,
+        initial: [f32],
+        backend: Backend = Backend.Default,
+    ): Result<PlaybackStream, AudioError> {
+        let channels = route_width(route)?
+        self.start_stream(rate, channels, capacity_frames, initial, backend, StreamFormat.Routed(route))
     }
 
     priv fn start_stream(
@@ -1101,7 +1149,7 @@ Audio {
         capacity_frames: usize,
         initial: [f32],
         backend: Backend,
-        projection: Option<u32>,
+        format: StreamFormat,
     ): Result<PlaybackStream, AudioError> {
         if !valid_format(channels, rate) || capacity_frames == 0 {
             return Result.Err(AudioError.InvalidArgument)
@@ -1116,37 +1164,27 @@ Audio {
         unsafe {
             let native = self.native.get()
             let library = &native.library
-            // Both ABIs accept one second word, but the projected entry
-            // validates it independently as a plan, not a channel count.
-            let (symbol, format_word) = if let Option.Some(plan) = projection {
-                ("cma_stream_start_projected", plan)
-            } else {
-                ("cma_stream_start", channels)
-            }
-            let start = library.symbol(symbol).map_err(library_error)? as c fn(
-                u32,
-                u32,
-                u32,
-                u8,
-                CPtr<f32>,
-                u32,
-                CPtr<CPtr<raw.cma_stream>>,
-            ): i32
             let write_native = library.symbol("cma_stream_write").map_err(library_error)? as StreamWrite
             let queued = library.symbol("cma_stream_queued").map_err(library_error)? as StreamQueued
             let underrun = library.symbol("cma_stream_underrun").map_err(library_error)? as StreamUnderrun
             let close = library.symbol("cma_stream_close").map_err(library_error)? as StreamClose
             let mut handle = CPtr<raw.cma_stream>.null()
             let input = if initial.is_empty() { CPtr<f32>.null() } else { (&initial[0]) as CPtr<f32> }
-            let status = start(
-                capacity_frames as u32,
-                format_word,
-                rate,
-                if backend == Backend.Null { 1 } else { 0 },
-                input,
-                (initial.len() / channel_count) as u32,
-                (&mut handle) as CPtr<CPtr<raw.cma_stream>>,
-            )
+            let capacity = capacity_frames as u32
+            let frames = (initial.len() / channel_count) as u32
+            let null_backend: u8 = if backend == Backend.Null { 1 } else { 0 }
+            let status = if let StreamFormat.Routed(plan) = format {
+                let start = library.symbol("cma_stream_start_routed").map_err(library_error)? as RoutedStreamStart
+                start(capacity, plan, rate, null_backend, input, frames, (&mut handle) as CPtr<CPtr<raw.cma_stream>>)
+            } else {
+                let (symbol, plan) = if let StreamFormat.Projected(projection) = format {
+                    ("cma_stream_start_projected", projection)
+                } else {
+                    ("cma_stream_start", channels)
+                }
+                let start = library.symbol(symbol).map_err(library_error)? as StreamStart
+                start(capacity, plan, rate, null_backend, input, frames, (&mut handle) as CPtr<CPtr<raw.cma_stream>>)
+            }
             native.check(status)?
             if handle.is_null() {
                 return Result.Err(AudioError.Native(-1, "null streaming playback handle".to_string()))
@@ -1470,6 +1508,14 @@ EffectChain : Drop {
     }
 }
 
+priv enum StreamFormat : Copy {
+    Direct,
+    Projected(u32),
+    Routed(u64),
+}
+
+priv type StreamStart = c fn(u32, u32, u32, u8, CPtr<f32>, u32, CPtr<CPtr<raw.cma_stream>>): i32
+priv type RoutedStreamStart = c fn(u32, u64, u32, u8, CPtr<f32>, u32, CPtr<CPtr<raw.cma_stream>>): i32
 priv type StreamWrite = c fn(CPtr<raw.cma_stream>, CPtr<f32>, u32, CPtr<u32>): i32
 priv type StreamQueued = c fn(CPtr<raw.cma_stream>): u32
 priv type StreamUnderrun = c fn(CPtr<raw.cma_stream>): u64
@@ -1482,6 +1528,31 @@ priv fn projection_width(projection: u32): Result<u32, AudioError> {
         return Result.Err(AudioError.InvalidArgument)
     }
     Result.Ok(channels)
+}
+
+priv fn route_width(route: u64): Result<u32, AudioError> {
+    let input = route & 15
+    let output = (route >> 4) & 15
+    if input == 0 || input > 8 || output == 0 || output > 8 || route >> (8 + 4 * output) != 0 {
+        return Result.Err(AudioError.InvalidArgument)
+    }
+    let mut remaining = route >> 8
+    for _ in 0..output {
+        if (remaining & 7) >= input {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        remaining = remaining >> 4
+    }
+    Result.Ok(input as u32)
+}
+
+test "routed playback rejects out-of-range channel selections and noncanonical words" {
+    assert_eq(route_width(0x8122)?, 2)?
+    assert_eq(route_width(0x122)?, 2)?
+    assert_eq(route_width(0xF654321088)?, 8)?
+    for wire in [0x01 as u64, 0x10, 0x19, 0x91, 0x2122, 0x10000000011] {
+        assert(route_width(wire).is_err())?
+    }
 }
 
 test "projected playback validates every width channel and reserved bit" {

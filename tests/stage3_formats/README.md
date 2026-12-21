@@ -13,6 +13,8 @@ the scheduled Linux job uses only the typed-generator seeds as inputs for instru
 | `src/fixtures/equivalent.json`, `equivalent.toml`, `equivalent.yaml`, and `equivalent.xml` | Independently written equivalent nested records |
 | `src/fixtures/quoted-metadata.csv` and `quoted-metadata.ini` | Quoted Unicode and embedded newline in a flat row |
 | `src/fixtures/corpus.*.hex` | Independently encoded CBOR, MessagePack, and Bincode (both profiles) documents; stores known bytes without line-ending conversions |
+| `src/fixtures/release-notes.md` | Markdown rendering, HTML tree extraction, Unicode, and preservation of repeated URL query values |
+| `src/fixtures/release.env` | Dotenv quotation and local substitution feeding SemVer version and requirement parsing |
 
 The `.seed` bytes are little-endian choices for `Gen.from_bytes`. The text target compares compact and pretty JSON
 and XML, round-trips TOML and YAML, and checks flat metadata with CSV and INI. The binary target checks CBOR,
@@ -26,6 +28,12 @@ Bincode encodes positional fields with little-endian lengths, with zigzag variab
 and fixed-width integers in the legacy profile. These bytes were authored independently of the Carrot encoders.
 The tests also check ordinary incomplete-document rejection and invalid text encoding. Corpus replay does not
 mutate inputs, require files outside this directory, access the network, or use instrumentation.
+
+The two release-document workflows stay offline. One parses Markdown, reads
+the rendered HTML tree, and checks URL normalization and decoded query pairs.
+The other expands defined dotenv fields and checks pre-release and range
+precedence through the public SemVer API. Neither reads a host-specific
+configuration file or fetches a URL.
 
 For the bounded Linux instrumentation path, use
 `CARROT=/absolute/path/to/carrot CARROT_CC=clang bash .github/scripts/check-format-fuzz.sh`.

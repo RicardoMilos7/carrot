@@ -42,21 +42,6 @@ priv fn discover(shim: str, adapter: str): Result<Object, BluetoothError> {
     Result.Ok(device orelse return Result.Err(BluetoothError.System(110)))
 }
 
-priv fn wait_for_services(central: &Bluez, target: str): Result<(), BluetoothError> {
-    // Connect completing does not mean BlueZ has finished ATT discovery.
-    for _ in 0..35 {
-        for device in central.devices()?.iter() {
-            if device.path == target
-                && device.connected == Option.Some(true)
-                && device.services_resolved == Option.Some(true) {
-                return Result.Ok(())
-            }
-        }
-        time.sleep(Duration.from_millis(100))
-    }
-    Result.Err(BluetoothError.System(110))
-}
-
 priv fn characteristic(link: &mut GattConnection): Result<GattAttribute, BluetoothError> {
     let service_uuid = parse_uuid(SERVICE).unwrap()
     let value_uuid = parse_uuid(VALUE).unwrap()
@@ -72,9 +57,8 @@ priv fn characteristic(link: &mut GattConnection): Result<GattAttribute, Bluetoo
     Result.Err(BluetoothError.InvalidReply)
 }
 
-priv fn exchange(central: &Bluez, shim: str, target: str): Result<(), BluetoothError> {
-    wait_for_services(central, target)?
-    let mut link = unsafe { GattConnection.open_bluez_library(shim, target, TIMEOUT) }?
+priv fn exchange(shim: str, target: str): Result<(), BluetoothError> {
+    let mut link = unsafe { GattConnection.connect_bluez_library(shim, target, TIMEOUT) }?
     let value = characteristic(&mut link)?
     let baseline: List<u8> = List.from([0x11, 0x00, 0xf1])
     let written: List<u8> = List.from([0x22, 0x00, 0xf2])
@@ -113,8 +97,7 @@ priv fn exchange(central: &Bluez, shim: str, target: str): Result<(), BluetoothE
 }
 
 priv fn connect_and_exchange(central: &Bluez, shim: str, target: str): Result<(), BluetoothError> {
-    central.connect(target)?
-    let result = exchange(central, shim, target)
+    let result = exchange(shim, target)
     let disconnected = central.disconnect(target)
     result?
     disconnected

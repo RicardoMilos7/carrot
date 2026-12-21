@@ -55,6 +55,17 @@ when it loses focus. `set_text_input_area` gives the platform the field
 bounds and caret offset for candidate-window placement. Composition
 ranges count characters, not UTF-8 bytes.
 
+The headless desktop CI check builds the pinned SDL 3.2.10 shared library
+and runs the layout and dummy-driver examples in debug and release. It
+forces dummy audio/video and removes SDL's dynamic-API override from the
+test process. No physical input devices, audio devices, or displays are used.
+To reproduce the packaged native check, place the pinned SDL, Box2D, and GLFW
+source trees under one directory as `sdl`, `box2d`, and `glfw`, then run:
+
+```sh
+python3 tests/check_stage3_headless_bindings.py --sdk-root target/stage3-sdk --carrot target/ci/carrot
+```
+
 For native input and ABI checks, compile the fixture with SDL3 development
 headers and run the dummy-video example:
 

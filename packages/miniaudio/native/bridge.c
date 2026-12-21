@@ -618,8 +618,8 @@ struct cma_stream {
     ma_device device;
     ma_pcm_rb ring;
     unsigned channels;
-    uint32_t projection_channel;
-    uint32_t projection_sign;
+    uint32_t output_channels;
+    uint32_t routing;
     _Atomic uint64_t underrun;
 };
 
@@ -648,10 +648,17 @@ CMA_EXPORT int32_t cma_stream_write(cma_stream *stream, const float *samples, ui
     return MA_SUCCESS;
 }
 
+static inline void cma_route_sample(float *output, const float *input, uint32_t sign) {
+    uint32_t bits;
+    memcpy(&bits, input, sizeof(bits));
+    bits ^= sign;
+    memcpy(output, &bits, sizeof(bits));
+}
+
 static inline void cma_stream_render_mode(cma_stream *stream, float *output, ma_uint32 frames,
                                           int projected) {
-    const unsigned output_channels = projected ? 1u : stream->channels;
-    const int select_bits = projected && (stream->channels != 1 || stream->projection_sign != 0);
+    const unsigned output_channels = projected ? stream->output_channels : stream->channels;
+    const int select_bits = projected && (stream->channels != 1 || output_channels != 1 || stream->routing != 0);
     ma_uint32 copied = 0;
     ma_uint32 count_available = ma_pcm_rb_available_read(&stream->ring);
     if (count_available > frames) count_available = frames;
@@ -659,15 +666,23 @@ static inline void cma_stream_render_mode(cma_stream *stream, float *output, ma_
         ma_uint32 count = count_available - copied;
         void *src = NULL;
         if (ma_pcm_rb_acquire_read(&stream->ring, &count, &src) != MA_SUCCESS || count == 0) break;
-        if (select_bits) {
+        if (select_bits && output_channels == 1) {
+            const float *input = (const float *)src + (stream->routing & 7u);
+            const uint32_t sign = (stream->routing & 8u) << 28;
+            for (ma_uint32 i = 0; i < count; ++i) {
+                cma_route_sample(output + copied + i, input + (size_t)i * stream->channels, sign);
+            }
+        } else if (select_bits) {
             // Operate on the stored bits, including signed zero; never evaluate
             // a floating operation or enter Carrot from the device callback.
-            const float *input = (const float *)src + stream->projection_channel;
+            const float *input = src;
             for (ma_uint32 i = 0; i < count; ++i) {
-                uint32_t bits;
-                memcpy(&bits, input + (size_t)i * stream->channels, sizeof(bits));
-                bits ^= stream->projection_sign;
-                memcpy(output + copied + i, &bits, sizeof(bits));
+                const float *frame = input + (size_t)i * stream->channels;
+                float *out = output + ((size_t)copied + i) * output_channels;
+                uint32_t routing = stream->routing;
+                for (uint32_t channel = 0; channel < output_channels; ++channel, routing >>= 4) {
+                    cma_route_sample(out + channel, frame + (routing & 7u), (routing & 8u) << 28);
+                }
             }
         } else {
             memcpy(output + (size_t)copied * output_channels, src,
@@ -700,8 +715,7 @@ static void cma_stream_projected_callback(ma_device *device, void *output, const
 typedef struct {
     ma_device_data_proc callback;
     uint32_t channels;
-    uint32_t projection_channel;
-    uint32_t projection_sign;
+    uint32_t routing;
 } cma_stream_output;
 
 static int32_t cma_stream_begin(uint32_t capacity_frames, uint32_t channels, uint32_t rate,
@@ -715,8 +729,8 @@ static int32_t cma_stream_begin(uint32_t capacity_frames, uint32_t channels, uin
     cma_stream *stream = calloc(1, sizeof(*stream));
     if (!stream) return MA_OUT_OF_MEMORY;
     stream->channels = channels;
-    stream->projection_channel = playback.projection_channel;
-    stream->projection_sign = playback.projection_sign;
+    stream->output_channels = playback.channels;
+    stream->routing = playback.routing;
     atomic_init(&stream->underrun, 0);
     if (!atomic_is_lock_free(&stream->underrun)) {
         free(stream);
@@ -770,7 +784,7 @@ free_stream:
 CMA_EXPORT int32_t cma_stream_start(uint32_t capacity_frames, uint32_t channels, uint32_t rate,
                                     uint8_t null_backend, const float *initial, uint32_t initial_frames,
                                     cma_stream **output) {
-    const cma_stream_output playback = {cma_stream_callback, channels, 0, 0};
+    const cma_stream_output playback = {cma_stream_callback, channels, 0};
     return cma_stream_begin(capacity_frames, channels, rate, null_backend, initial, initial_frames, playback, output);
 }
 
@@ -779,9 +793,8 @@ static int cma_stream_unpack_projection(uint32_t projection, uint32_t *input_cha
     const uint32_t channels = projection & 15u;
     const uint32_t channel = (projection >> 4) & 7u;
     if (projection > 255u || channels < 1u || channels > 8u || channel >= channels) return 0;
-    const uint32_t sign = (projection & 128u) ? UINT32_C(0x80000000) : 0;
     *input_channels = channels;
-    *playback = (cma_stream_output){cma_stream_projected_callback, 1, channel, sign};
+    *playback = (cma_stream_output){cma_stream_projected_callback, 1, projection >> 4};
     return 1;
 }
 
@@ -793,6 +806,39 @@ CMA_EXPORT int32_t cma_stream_start_projected(uint32_t capacity_frames, uint32_t
     uint32_t channels;
     cma_stream_output playback;
     if (null_backend > 1u || !cma_stream_unpack_projection(projection, &channels, &playback)) return MA_INVALID_ARGS;
+    return cma_stream_begin(capacity_frames, channels, rate, null_backend, initial, initial_frames, playback, output);
+}
+
+static int cma_stream_unpack_route(uint64_t route, uint32_t *input_channels, cma_stream_output *playback) {
+    const uint32_t inputs = route & 15u;
+    const uint32_t outputs = (route >> 4) & 15u;
+    if (inputs < 1u || inputs > 8u || outputs < 1u || outputs > 8u) return 0;
+    // Keep this check wide, including for eight outputs: the top 24 bits
+    // are always reserved, and unused nibbles must also be zero.
+    if (route >> (8u + outputs * 4u)) return 0;
+    const uint32_t routing = (uint32_t)(route >> 8);
+    uint32_t remaining = routing;
+    for (uint32_t i = 0; i < outputs; ++i, remaining >>= 4) {
+        if ((remaining & 7u) >= inputs) return 0;
+    }
+    // An identity route uses the original direct-copy callback.
+    const uint32_t identity = UINT32_C(0x76543210);
+    const uint32_t active = UINT32_MAX >> ((8u - outputs) * 4u);
+    const ma_device_data_proc callback = inputs == outputs && (identity & active) == routing
+        ? cma_stream_callback : cma_stream_projected_callback;
+    *input_channels = inputs;
+    *playback = (cma_stream_output){callback, outputs, routing};
+    return 1;
+}
+
+CMA_EXPORT int32_t cma_stream_start_routed(uint32_t capacity_frames, uint64_t route, uint32_t rate,
+                                           uint8_t null_backend, const float *initial, uint32_t initial_frames,
+                                           cma_stream **output) {
+    if (!output) return MA_INVALID_ARGS;
+    *output = NULL;
+    uint32_t channels;
+    cma_stream_output playback;
+    if (null_backend > 1u || !cma_stream_unpack_route(route, &channels, &playback)) return MA_INVALID_ARGS;
     return cma_stream_begin(capacity_frames, channels, rate, null_backend, initial, initial_frames, playback, output);
 }
 

@@ -124,6 +124,15 @@ channel, optionally negated. Captures, calls, and general DSP are not
 accepted. Use `write_generated` for more general caller-thread code.
 Rebuild the bridge for the optional projected-playback entry point.
 
+For multichannel output, use `std.realtime.route_pcm<N, M>` and
+`Audio.stream_routed[_prefilled]`. The literal output array can reorder,
+discard or duplicate channels and invert any selected sample. For
+example, `realtime.route_pcm<2, 2>(|frame| [frame[1], -frame[0]])` swaps
+stereo and inverts the second output. Input and output widths can each be
+one to eight channels, with no arbitrary processing on the device thread.
+The [Null example](examples/stream_routed.ct) uses three inputs and two
+outputs, and the optional routed entry point requires a rebuilt bridge.
+
 ## Convert and filter PCM
 
 Audio.convert resamples and remixes bounded interleaved buffers without
@@ -302,6 +311,16 @@ they do not verify a real audio device. Runtime defaults
 are `libcarrot_miniaudio.so`, `libcarrot_miniaudio.dylib`, and the Windows
 system `carrot_miniaudio.dll`. For an explicit authorized absolute
 library path use `unsafe Audio.open_path`.
+
+For Windows ARM64, prepare a separate include directory with the package
+helper before compiling the bridge. It verifies the original pin and
+corrects the upstream flag-clear intrinsic's invalid return in C without
+changing the atomic memory order. Use the original header for bindgen.
+
+    python packages/miniaudio/bindings/prepare_windows_arm64.py path/to/miniaudio.h arm64-include/miniaudio.h
+
+Compile the bridge with `arm64-include` on its include path. Create that
+directory before running the helper; it never replaces a header.
 
 To verify in-memory DSP against the built bridge:
 

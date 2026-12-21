@@ -236,6 +236,7 @@ struct Blas {
     // OpenBLAS/Netlib's size_t CBLAS_INDEX. Do not select by target alone:
     // OpenBLAS is also supported on macOS.
     priv accelerate_index: bool,
+    priv shape_panics: bool,
 }
 
 Blas {
@@ -285,6 +286,7 @@ Blas {
                     library: Option.Some(Library.open(ACCELERATE_FRAMEWORK).map_err(load_error)?),
                     lapack: Option.None,
                     accelerate_index: true,
+                    shape_panics: false,
                 },
             )
         }
@@ -298,7 +300,9 @@ Blas {
                     } else {
                         Option.None
                     }
-                    return Result.Ok(Blas { library: Option.Some(library), lapack, accelerate_index: false })
+                    return Result.Ok(
+                        Blas { library: Option.Some(library), lapack, accelerate_index: false, shape_panics: false },
+                    )
                 }
                 Result.Err(failure) => {
                     if provider == Provider.OpenBlas || os == Os.Windows {
@@ -314,7 +318,14 @@ Blas {
         }
         let library = Library.open_system("libblas.so.3").map_err(load_error)?
         validate_lp64(&library)?
-        Result.Ok(Blas { library: Option.Some(library), lapack: system_lapacke(), accelerate_index: false })
+        Result.Ok(
+            Blas {
+                library: Option.Some(library),
+                lapack: system_lapacke(),
+                accelerate_index: false,
+                shape_panics: false,
+            },
+        )
     }
 
     /// The absolute paths must identify trusted native libraries with the LP64 C ABI.
@@ -346,6 +357,7 @@ Blas {
                 library: Option.Some(library),
                 lapack,
                 accelerate_index: os == Os.MacOs && cblas == ACCELERATE_FRAMEWORK,
+                shape_panics: false,
             },
         )
     }
@@ -368,10 +380,47 @@ Blas {
     unsafe fn open_linked_lp64(): Result<Blas, BlasError> {
         if linked.available() {
             validate_openblas_config(linked.openblas_config())?
-            Result.Ok(Blas { library: Option.None, lapack: Option.None, accelerate_index: false })
+            Result.Ok(Blas { library: Option.None, lapack: Option.None, accelerate_index: false, shape_panics: false })
         } else {
             Result.Err(BlasError.Unavailable("the linked LP64 adapter is not active on this target".to_string()))
         }
+    }
+
+    /// Reports whether this handle uses directly linked symbols.
+    /// This describes how the handle resolves its symbols, not whether the
+    /// OS uses a shared library to back an ordinary executable import.
+    ///
+    /// ```carrot
+    /// use blas.Blas
+    /// let backend = Blas.open() orelse return
+    /// assert(!backend.is_linked())
+    /// ```
+    fn is_linked(&self): bool {
+        self.library.is_none()
+    }
+
+    /// Convert incompatible operation shapes into panics, as for fixed
+    /// mathematical invariants. The panic names the incompatible dimensions
+    /// before the native routine is entered. Range, provider and numerical
+    /// errors are still returned normally.
+    ///
+    /// ```carrot
+    /// use blas.Blas
+    /// let backend = (Blas.open() orelse return).with_shape_panics()
+    /// let values = [3.0, 4.0]
+    /// assert_eq(backend.dot(values[0..2], values[0..2]).unwrap(), 25.0)
+    /// ```
+    fn with_shape_panics(self): Blas {
+        let mut backend = self
+        backend.shape_panics = true
+        backend
+    }
+
+    priv fn shape_error(&self, message: String): BlasError {
+        if self.shape_panics {
+            panic("BLAS shape mismatch: {message}")
+        }
+        BlasError.Shape(message)
     }
 
     priv unsafe fn primary_symbol(&self, name: str): Result<CPtr<CVoid>, BlasError> {
@@ -391,7 +440,7 @@ Blas {
         if let Option.Some(library) = self.library {
             optional_symbol(&library, name)
         } else {
-            CPtr.null()
+            linked.thread_symbol(name)
         }
     }
 
@@ -504,7 +553,7 @@ Blas {
     /// ```
     fn dot(&self, x: [f64], y: [f64]): Result<f64, BlasError> {
         if x.len() != y.len() {
-            return Result.Err(BlasError.Shape(format("dot lengths {} and {}", x.len(), y.len())))
+            return Result.Err(self.shape_error(format("dot lengths {} and {}", x.len(), y.len())))
         }
         let n = vector_len(x.len())?
         if n == 0 {
@@ -535,7 +584,7 @@ Blas {
     /// ```
     fn axpy(&self, alpha: f64, x: [f64], y: &mut List<f64>): Result<(), BlasError> {
         if x.len() != y.len() {
-            return Result.Err(BlasError.Shape(format("axpy lengths {} and {}", x.len(), y.len())))
+            return Result.Err(self.shape_error(format("axpy lengths {} and {}", x.len(), y.len())))
         }
         let n = vector_len(x.len())?
         if n == 0 {
@@ -700,7 +749,7 @@ Blas {
         let layout = a.layout()
         let (m, n) = layout.effective(trans)
         if x.len() != n || y.len() != m {
-            return Result.Err(BlasError.Shape(format("gemv matrix {m}x{n}, x {}, y {}", x.len(), y.len())))
+            return Result.Err(self.shape_error(format("gemv matrix {m}x{n}, x {}, y {}", x.len(), y.len())))
         }
         if m == 0 {
             return Result.Ok(())
@@ -780,7 +829,9 @@ Blas {
         let layout = a.layout()
         if x.len() != layout.rows() || y.len() != layout.cols() {
             return Result.Err(
-                BlasError.Shape(format("ger matrix {}x{}, x {}, y {}", layout.rows(), layout.cols(), x.len(), y.len())),
+                self.shape_error(
+                    format("ger matrix {}x{}, x {}, y {}", layout.rows(), layout.cols(), x.len(), y.len()),
+                ),
             )
         }
         if x.is_empty() || y.is_empty() {
@@ -862,7 +913,7 @@ Blas {
     > {
         let la = a.layout()
         if la.rows() != la.cols() || x.len() != la.rows() {
-            return Result.Err(BlasError.Shape(format("trsv matrix {}x{}, x {}", la.rows(), la.cols(), x.len())))
+            return Result.Err(self.shape_error(format("trsv matrix {}x{}, x {}", la.rows(), la.cols(), x.len())))
         }
         if x.is_empty() {
             return Result.Ok(())
@@ -958,7 +1009,7 @@ Blas {
         let (other, n) = lb.effective(tb)
         if k != other || m != lc.rows() || n != lc.cols() || la.order() != lc.order() || lb.order() != lc.order() {
             return Result.Err(
-                BlasError.Shape(
+                self.shape_error(
                     format("gemm A {m}x{k}, B {other}x{n}, output {}x{}; all orders must match", lc.rows(), lc.cols()),
                 ),
             )
@@ -1067,7 +1118,7 @@ Blas {
         let (n, k) = la.effective(trans)
         if lc.rows() != n || lc.cols() != n || la.order() != lc.order() {
             return Result.Err(
-                BlasError.Shape(format("syrk A {n}x{k}, output {}x{}; orders must match", lc.rows(), lc.cols())),
+                self.shape_error(format("syrk A {n}x{k}, output {}x{}; orders must match", lc.rows(), lc.cols())),
             )
         }
         if n == 0 {
@@ -1172,7 +1223,7 @@ Blas {
         let n = if side == Side.Left { lb.rows() } else { lb.cols() }
         if la.rows() != n || la.cols() != n || la.order() != lb.order() {
             return Result.Err(
-                BlasError.Shape(
+                self.shape_error(
                     format(
                         "trsm A {}x{}, B {}x{}; A must be {n}x{n} and orders must match",
                         la.rows(),
@@ -1269,7 +1320,7 @@ Blas {
         let n = la.rows()
         if n != la.cols() || n != lb.rows() || la.order() != lb.order() {
             return Result.Err(
-                BlasError.Shape(format("gesv A {n}x{}, B {}x{}; orders must match", la.cols(), lb.rows(), lb.cols())),
+                self.shape_error(format("gesv A {n}x{}, B {}x{}; orders must match", la.cols(), lb.rows(), lb.cols())),
             )
         }
         if n == 0 || lb.cols() == 0 {
@@ -1356,7 +1407,7 @@ Blas {
         let la = a.layout()
         let n = la.rows()
         if n != la.cols() {
-            return Result.Err(BlasError.Shape(format("potrf needs square A, got {n}x{}", la.cols())))
+            return Result.Err(self.shape_error(format("potrf needs square A, got {n}x{}", la.cols())))
         }
         if n == 0 {
             return Result.Ok(())
@@ -1390,7 +1441,7 @@ Blas {
     /// ```
     fn dot_f32(&self, x: [f32], y: [f32]): Result<f32, BlasError> {
         if x.len() != y.len() {
-            return Result.Err(BlasError.Shape(format("dot lengths {} and {}", x.len(), y.len())))
+            return Result.Err(self.shape_error(format("dot lengths {} and {}", x.len(), y.len())))
         }
         let n = vector_len(x.len())?
         if n == 0 {
@@ -1421,7 +1472,7 @@ Blas {
     /// ```
     fn axpy_f32(&self, alpha: f32, x: [f32], y: &mut List<f32>): Result<(), BlasError> {
         if x.len() != y.len() {
-            return Result.Err(BlasError.Shape(format("axpy lengths {} and {}", x.len(), y.len())))
+            return Result.Err(self.shape_error(format("axpy lengths {} and {}", x.len(), y.len())))
         }
         let n = vector_len(x.len())?
         if n == 0 {
@@ -1586,7 +1637,7 @@ Blas {
         let layout = a.layout()
         let (m, n) = layout.effective(trans)
         if x.len() != n || y.len() != m {
-            return Result.Err(BlasError.Shape(format("gemv matrix {m}x{n}, x {}, y {}", x.len(), y.len())))
+            return Result.Err(self.shape_error(format("gemv matrix {m}x{n}, x {}, y {}", x.len(), y.len())))
         }
         if m == 0 {
             return Result.Ok(())
@@ -1666,7 +1717,9 @@ Blas {
         let layout = a.layout()
         if x.len() != layout.rows() || y.len() != layout.cols() {
             return Result.Err(
-                BlasError.Shape(format("ger matrix {}x{}, x {}, y {}", layout.rows(), layout.cols(), x.len(), y.len())),
+                self.shape_error(
+                    format("ger matrix {}x{}, x {}, y {}", layout.rows(), layout.cols(), x.len(), y.len()),
+                ),
             )
         }
         if x.is_empty() || y.is_empty() {
@@ -1749,7 +1802,7 @@ Blas {
     ): Result<(), BlasError> {
         let la = a.layout()
         if la.rows() != la.cols() || x.len() != la.rows() {
-            return Result.Err(BlasError.Shape(format("trsv matrix {}x{}, x {}", la.rows(), la.cols(), x.len())))
+            return Result.Err(self.shape_error(format("trsv matrix {}x{}, x {}", la.rows(), la.cols(), x.len())))
         }
         if x.is_empty() {
             return Result.Ok(())
@@ -1845,7 +1898,7 @@ Blas {
         let (other, n) = lb.effective(tb)
         if k != other || m != lc.rows() || n != lc.cols() || la.order() != lc.order() || lb.order() != lc.order() {
             return Result.Err(
-                BlasError.Shape(
+                self.shape_error(
                     format("gemm A {m}x{k}, B {other}x{n}, output {}x{}; all orders must match", lc.rows(), lc.cols()),
                 ),
             )
@@ -1954,7 +2007,7 @@ Blas {
         let (n, k) = la.effective(trans)
         if lc.rows() != n || lc.cols() != n || la.order() != lc.order() {
             return Result.Err(
-                BlasError.Shape(format("syrk A {n}x{k}, output {}x{}; orders must match", lc.rows(), lc.cols())),
+                self.shape_error(format("syrk A {n}x{k}, output {}x{}; orders must match", lc.rows(), lc.cols())),
             )
         }
         if n == 0 {
@@ -2059,7 +2112,7 @@ Blas {
         let n = if side == Side.Left { lb.rows() } else { lb.cols() }
         if la.rows() != n || la.cols() != n || la.order() != lb.order() {
             return Result.Err(
-                BlasError.Shape(
+                self.shape_error(
                     format(
                         "trsm A {}x{}, B {}x{}; A must be {n}x{n} and orders must match",
                         la.rows(),
@@ -2156,7 +2209,7 @@ Blas {
         let n = la.rows()
         if n != la.cols() || n != lb.rows() || la.order() != lb.order() {
             return Result.Err(
-                BlasError.Shape(format("gesv A {n}x{}, B {}x{}; orders must match", la.cols(), lb.rows(), lb.cols())),
+                self.shape_error(format("gesv A {n}x{}, B {}x{}; orders must match", la.cols(), lb.rows(), lb.cols())),
             )
         }
         if n == 0 || lb.cols() == 0 {
@@ -2243,7 +2296,7 @@ Blas {
         let la = a.layout()
         let n = la.rows()
         if n != la.cols() {
-            return Result.Err(BlasError.Shape(format("potrf needs square A, got {n}x{}", la.cols())))
+            return Result.Err(self.shape_error(format("potrf needs square A, got {n}x{}", la.cols())))
         }
         if n == 0 {
             return Result.Ok(())

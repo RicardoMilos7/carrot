@@ -232,6 +232,39 @@ priv unsafe fn pump_iso(events: Events, context: CPtr<CVoid>, completed: CPtr<i3
     events(context, (&mut deadline) as CPtr<CVoid>, completed)
 }
 
+// The context and all buffers must outlive completion, even if an event
+// dispatch fails or cancellation races with an already completed transfer.
+priv unsafe fn reap_transfer<F: FnMut(): bool>(
+    api: &IsoApi,
+    raw: CPtr<NativeTransfer>,
+    context: CPtr<CVoid>,
+    completed: CPtr<i32>,
+    stopping: &mut F,
+): Result<(), UsbError> {
+    let mut cancelled = false
+    let mut failure = 0
+    while *completed == 0 {
+        if !cancelled && (failure < 0 || stopping()) {
+            let _ = (api.cancel)(raw)
+            cancelled = true
+        }
+        let progress = pump_iso(api.events, context, completed)
+        if progress < 0 && progress != -10 {
+            if failure == 0 {
+                failure = progress
+            }
+            if *completed == 0 {
+                sleep(Duration.from_millis(1))
+            }
+        }
+    }
+    if failure < 0 {
+        Result.Err(reported(failure))
+    } else {
+        Result.Ok(())
+    }
+}
+
 priv fn iso_packets(status: i32, sizes: [u16], native: [NativeIsoPacket]): Result<IsoBatch, UsbError> {
     let mut reports = List<IsoPacket>.with_capacity(sizes.len())
     let mut offset: usize = 0
@@ -376,29 +409,7 @@ DeviceHandle {
             if submitted < 0 {
                 return Result.Err(reported(submitted))
             }
-            let mut cancelled = false
-            let mut failure = 0
-            // The context and all buffers must outlive completion, even if
-            // cancellation or an event dispatch fails. Only libusb's callback
-            // can tell us that a submitted transfer no longer owns them.
-            while done.completed == 0 {
-                if !cancelled && (failure < 0 || stopping()) {
-                    let _ = (api.cancel)(raw)
-                    cancelled = true
-                }
-                let progress = pump_iso(api.events, self.context.pointer, (&mut done.completed) as CPtr<i32>)
-                if progress < 0 && progress != -10 {
-                    if failure == 0 {
-                        failure = progress
-                    }
-                    if done.completed == 0 {
-                        sleep(Duration.from_millis(1))
-                    }
-                }
-            }
-            if failure < 0 {
-                return Result.Err(reported(failure))
-            }
+            reap_transfer(&api, raw, self.context.pointer, (&mut done.completed) as CPtr<i32>, &mut stopping)?
             if !done.valid {
                 return Result.Err(UsbError.Overflow)
             }

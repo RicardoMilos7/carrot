@@ -113,6 +113,14 @@ packages/blas/bindings/blas_lp64.h --out packages/blas/src/raw.ct` and formatted
 with `carrot fmt`. Direct use of `blas.raw` needs the link library configured
 by the application; the safe layer resolves native symbols at runtime.
 
+## Choose shape errors or panics
+
+Checked operations return `BlasError.Shape` by default, with the
+incompatible dimensions. For a program where these shapes are invariants,
+call `backend.with_shape_panics()` after opening either kind of provider.
+An incompatible operation then panics before entering BLAS or LAPACK.
+Numerical errors such as a singular matrix still return `BlasError`.
+
 ## Opt in to link-time LP64
 
 The separate `blas_linked` companion, in `packages/blas/linked`, adds
@@ -133,8 +141,12 @@ results. A successful link does not prove that the provided functions
 match that ABI. The macOS and Windows adapter rejects a linked OpenBLAS
 provider that reports ILP64. Accelerate has a distinct CBLAS IAMAX/LAPACK
 ABI; use the existing dynamic `Blas.open_with(Provider.Accelerate)` there.
-The linked adapter does not provide OpenBLAS-specific thread controls;
-use the dynamic OpenBLAS provider when you need them.
+The linked macOS and Windows OpenBLAS adapters also expose its global
+thread controls. The Linux adapter can link Netlib and does not assume
+OpenBLAS-only exports; use dynamic OpenBLAS on Linux when you need them.
+`backend.is_linked()` distinguishes normal executable imports from an
+explicitly loaded provider; it does not mean the vendor DLL or dylib was
+statically embedded in the binary.
 
 ```sh
 carrot run packages/blas/linked/examples/smoke

@@ -8,14 +8,21 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/carrot-usb.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 
 case $(uname -s) in
-  Linux) flags=(-fPIC -shared); library="$tmp/mock_libusb.so" ;;
-  Darwin) flags=(-dynamiclib); library="$tmp/mock_libusb.dylib" ;;
+  Linux) flags=(-fPIC -shared); suffix=.so ;;
+  Darwin) flags=(-dynamiclib); suffix=.dylib ;;
   *) printf '%s\n' 'SKIP: the native mock needs Linux or macOS'; exit 0 ;;
 esac
+library="$tmp/mock_libusb$suffix"
+missing_free="$tmp/no_config_free$suffix"
 export CARROT_PACKAGES=${CARROT_PACKAGES:-$(cd "$fixtures/../.." && pwd -P)}
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror "${flags[@]}" "$fixtures/mock_libusb.c" -o "$library"
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -DCARROT_USB_MOCK_NO_CONFIG_FREE "${flags[@]}" "$fixtures/mock_libusb.c" -o "$missing_free"
 "$carrot" run --offline "$fixtures/mock_transport.ct" -- "$library"
 "$carrot" run --offline --release "$fixtures/mock_transport.ct" -- "$library"
+"$carrot" run --offline "$fixtures/mock_config.ct" -- "$library"
+"$carrot" run --offline --release "$fixtures/mock_config.ct" -- "$library"
+"$carrot" run --offline "$fixtures/mock_config.ct" -- "$missing_free" missing-free
+"$carrot" run --offline --release "$fixtures/mock_config.ct" -- "$missing_free" missing-free
 "$carrot" run --offline "$fixtures/mock_hotplug.ct" -- "$library"
 "$carrot" run --offline --release "$fixtures/mock_hotplug.ct" -- "$library"
 
@@ -25,10 +32,14 @@ export CARROT_PACKAGES=${CARROT_PACKAGES:-$(cd "$fixtures/../.." && pwd -P)}
 # dispatcher and pass the one fixture path explicitly in our private directory.
 "$carrot" build --offline --tests -j1 "$fixtures/mock_iso.ct" -o "$tmp/iso-debug"
 "$carrot" build --offline --release --tests -j1 "$fixtures/mock_iso.ct" -o "$tmp/iso-release"
+"$carrot" build --offline --tests -j1 "$fixtures/mock_async.ct" -o "$tmp/async-debug"
+"$carrot" build --offline --release --tests -j1 "$fixtures/mock_async.ct" -o "$tmp/async-release"
 (
   cd "$tmp"
   CARROT_USB_MOCK_LIBRARY="$library" ./iso-debug 0
   CARROT_USB_MOCK_LIBRARY="$library" ./iso-release 0
+  CARROT_USB_MOCK_LIBRARY="$library" ./async-debug 0
+  CARROT_USB_MOCK_LIBRARY="$library" ./async-release 0
 )
 "$carrot" run --offline "$fixtures/mock_drivers.ct" -- "$library"
 

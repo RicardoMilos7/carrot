@@ -9,7 +9,7 @@ inputs:
     required: false
     default: ""
   runtime:
-    description: Also build and run pinned Box2D and GLFW headless fixtures in both Carrot profiles
+    description: Also build and run pinned SDL3, Box2D, and GLFW headless fixtures in both Carrot profiles
     required: false
     default: "false"
 runs:
@@ -52,12 +52,13 @@ runs:
         if [[ -n "$STAGE3_EXPECT_ARCH" ]]; then
           arch_args+=(--expect-arch "$STAGE3_EXPECT_ARCH")
         fi
-        sdk_args=(
-          --sdk raylib=target/stage3-sdk/raylib/src
-          --sdk sdl3=target/stage3-sdk/sdl/include
-        )
+        sdk_args=(--sdk raylib=target/stage3-sdk/raylib/src)
         if [[ "$STAGE3_RUNTIME" != true ]]; then
-          sdk_args+=(--sdk box2d=target/stage3-sdk/box2d/include --sdk glfw=target/stage3-sdk/glfw/include)
+          sdk_args+=(
+            --sdk sdl3=target/stage3-sdk/sdl/include
+            --sdk box2d=target/stage3-sdk/box2d/include
+            --sdk glfw=target/stage3-sdk/glfw/include
+          )
         fi
         python tests/check_stage3_bindings.py --carrot "$STAGE3_CARROT" "${arch_args[@]}" "${sdk_args[@]}"
     - if: inputs.runtime == 'true'

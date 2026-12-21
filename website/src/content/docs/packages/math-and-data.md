@@ -344,7 +344,14 @@ and call its unsafe `open` with trusted LP64 libraries. On Linux, supply
 CBLAS and LAPACKE. On macOS, supply OpenBLAS and LAPACKE, not Accelerate.
 On Windows, link against the MSVC OpenBLAS import library and deploy its
 matching DLL alongside the application. This does not affect the ordinary
-dynamic `blas` dependency.
+dynamic `blas` dependency. Check `backend.is_linked()` to distinguish
+these two loading modes. Linked OpenBLAS supports thread controls on macOS
+and Windows.
+
+By default, incompatible operation shapes return `BlasError.Shape`.
+Call `backend.with_shape_panics()` if mismatches should panic with the
+dimensions instead. Native numerical errors still return a result.
+
 Append `_f32` for single precision. A reusable LU factor retains its own
 pivot data: inspect one swap with `pivot(i)` or copy the sequence with
 `pivots()`. Use `inverse_view` when you need the inverse itself in

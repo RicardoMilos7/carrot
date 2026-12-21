@@ -1,6 +1,6 @@
 # USB host devices
 
-Stage 3 issue #1345. USB support is a synchronous host binding, not USB gadget
+Stage 3 issue #1345. USB support is an owned host binding, not USB gadget
 emulation or a class driver.
 
 - **USB1. Backend.** The package loads system libusb 1.0 at runtime on Linux,
@@ -17,6 +17,13 @@ emulation or a class driver.
   are skipped. A device
   snapshot carries its bus/address/speed and owned descriptor fields, not a
   borrowed libusb pointer.
+  `Context.configuration_descriptor(device, index)` revalidates the
+  snapshot and reads libusb's cached configuration by zero-based index,
+  without opening a device handle or issuing a control transfer. It copies
+  values within the declared descriptor length and frees the native tree
+  exactly once, including on malformed output. A provider without both
+  cache entry points reports Unsupported and never opens a device to
+  obtain the descriptor.
 - **USB3. Ownership.** A device open revalidates its snapshot. The handle
   owns its libusb context; `Device.open` opens a snapshot through the system
   backend without requiring a caller-managed context. A matching snapshot
@@ -42,10 +49,20 @@ emulation or a class driver.
   receives an already open handle. Failed opens fully release the owned
   context. The direct `DeviceHandle` APIs still wait on the current thread.
   Every command owns its request and reply channel; an abandoned reply cannot be consumed by a
-  later request. Dropping the worker closes the command queue. Outstanding
-  native buffers remain owned by the worker through completion. Explicit
-  close waits until the handle is released. Worker transfers require a
-  timeout of 1–60,000 milliseconds.
+  later request. Ordinary worker transfers use libusb's asynchronous
+  control, bulk and interrupt operations, including the little-endian
+  control setup and a data-only count. If the necessary entry points
+  are missing, the worker reports Unsupported instead of issuing a
+  synchronous transfer. Pending request values do not borrow the worker.
+  Dropping a request, or closing or dropping its worker, requests
+  cancellation. Cancellation can race with completion and is not an
+  atomic rollback of transferred bytes. A queued cancelled transfer is
+  not submitted. Outstanding buffers and the handle remain owned
+  through callback completion even after a dispatch or cancellation
+  error. Explicit close parks until release; dropping the worker
+  does not wait on the calling task thread. Management and descriptor
+  commands remain synchronous on the dedicated worker and drain.
+  Worker transfers require a timeout of 1–60,000 milliseconds.
 - **USB6. Hotplug.** `Context.watch_hotplug` consumes a dedicated context
   on Linux and macOS, given a libusb backend that advertises hotplug
   support. Windows and backends without the capability or symbols return
@@ -84,8 +101,13 @@ portable parser suite in debug and release, including recorded keyboard, flash
 storage and composite audio configurations. The [fixture sources](../packages/usb/src/descriptor_fixtures/README.md)
 document the capture provenance. On Linux and macOS the same gate runs the
 synthetic native transport, events, overflow, terminal errors, and lifetime
-checks. The isochronous ownership and in-flight cancellation fixture runs
-under the checking allocator in both profiles. There is no physical USB enumeration or transfer in the default gate.
+checks. The cached-descriptor fixture proves stale and out-of-range snapshots
+are refused, malformed owned trees are released, missing release symbols
+are rejected before allocation, and no device open happens. The ordinary and isochronous ownership and in-flight cancellation fixtures
+run under the checking allocator in both profiles. The ordinary fixture
+checks a dropped request, a queued request that must not submit during
+close, retained buffers through a native callback, and exact teardown
+after both explicit close and worker drop. There is no physical USB enumeration or transfer in the default gate.
 The same profiles link a synthetic SDK with the optional feature and compare
 the public descriptor's layout with the generated native record. For SDK
 maintenance, `python3 packages/usb/bindings/regenerate.py --carrot /path/to/carrot --check`

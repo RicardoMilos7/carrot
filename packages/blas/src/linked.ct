@@ -4,7 +4,8 @@ priv use std.target.{Os, os}
 
 priv use raw
 
-priv const LINKED_LP64_AVAILABLE: bool = features.linked_lp64 && (os == Os.Linux || os == Os.MacOs || os == Os.Windows)
+priv const LINKED_OPENBLAS_AVAILABLE: bool = features.linked_lp64 && (os == Os.MacOs || os == Os.Windows)
+priv const LINKED_LP64_AVAILABLE: bool = LINKED_OPENBLAS_AVAILABLE || (features.linked_lp64 && os == Os.Linux)
 
 priv fn available(): bool {
     LINKED_LP64_AVAILABLE
@@ -12,12 +13,28 @@ priv fn available(): bool {
 
 c {
     priv fn openblas_get_config(): CPtr<CChar>
+    priv fn openblas_get_num_threads(): i32
+    priv fn openblas_set_num_threads(count: i32)
 }
 
 // Linux also accepts Netlib, which does not supply OpenBLAS's diagnostics.
 priv unsafe fn openblas_config(): CPtr<CChar> {
-    if features.linked_lp64 && (os == Os.MacOs || os == Os.Windows) {
+    if LINKED_OPENBLAS_AVAILABLE {
         openblas_get_config()
+    } else {
+        CPtr.null()
+    }
+}
+
+// These symbols must come from the same linked provider as its CBLAS
+// functions. Do not look them up in the process-wide dynamic symbol scope.
+priv unsafe fn thread_symbol(name: str): CPtr<CVoid> {
+    if LINKED_OPENBLAS_AVAILABLE {
+        match name {
+            "openblas_get_num_threads" => openblas_get_num_threads as CPtr<CVoid>,
+            "openblas_set_num_threads" => openblas_set_num_threads as CPtr<CVoid>,
+            _ => CPtr.null(),
+        }
     } else {
         CPtr.null()
     }

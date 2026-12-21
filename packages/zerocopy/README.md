@@ -3,8 +3,10 @@
 `copy_range` transfers an explicit file range with `copy_file_range` on Linux
 and tries [Windows extent cloning](https://learn.microsoft.com/en-us/windows/win32/fileio/block-cloning)
 for aligned prefixes within existing file lengths, splitting large requests
-below the 4 GiB limit. A declined request or a short unaligned tail uses the
-bounded buffered fallback starting after the confirmed native prefix. It
+below the 4 GiB limit. When a final request is rejected on a 64 KiB
+boundary, a smaller whole-cluster prefix may still clone. A declined request
+or a short unaligned tail uses the bounded buffered fallback starting after
+the confirmed native prefix. It
 reports the exact byte count, whether every byte used the kernel path, and
 short EOF.
 Neither file cursor moves. `copy_range_with_kernel(..., false)` deliberately
@@ -13,7 +15,12 @@ a failure can leave a partially written range.
 Linux native range copying and the buffered file-to-file fallback use a
 single helper submission in tasks, rather than one per 64 KiB read and write.
 On Windows the length checks and extent request also run together on a
-helper and do not seek. macOS uses the portable path for arbitrary ranges.
+helper and do not seek. macOS uses the portable path for arbitrary ranges:
+[`fcopyfile`](https://github.com/apple-oss-distributions/copyfile/blob/main/copyfile.c#L2858-L2937)
+copies through EOF and can truncate the destination. Windows
+[`CopyFileExW`](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-copyfileexw)
+copies by pathname and may copy metadata and alternate streams. Neither
+preserves the contract of an exact change to an already-open file.
 
 `send_file` preserves the file cursor and prefers native sendfile on Linux
 and macOS. Windows uses [Winsock TransmitFile](https://learn.microsoft.com/en-us/windows/win32/api/mswsock/nf-mswsock-transmitfile)
@@ -42,8 +49,9 @@ payload bytes stayed in kernel space, not a promise that the kernel
 performs no internal copies.
 
 `clone_file` creates a fresh destination and attempts Linux copy-on-write
-cloning, or Windows extent cloning for aligned whole-file ranges, before
-falling back to a bounded buffered copy. On macOS, the default uses [fcopyfile](https://github.com/apple-oss-distributions/copyfile/blob/main/copyfile.3)
+cloning, or Windows extent cloning for an aligned prefix. Windows buffers
+only the tail after a confirmed extent clone. If cloning is unsupported,
+the operation uses a bounded buffered copy. On macOS, the default uses [fcopyfile](https://github.com/apple-oss-distributions/copyfile/blob/main/copyfile.3)
 with data only and reports no zero-copy claim. Unsupported operations use the portable path. It copies contents only, never overwrites an existing
 destination, and may leave a partially written new file on error. In a
 task, the clone and any portable fallback run together on an I/O helper.

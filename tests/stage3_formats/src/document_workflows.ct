@@ -1,0 +1,48 @@
+// Fixed cross-package examples: check what applications observe at each
+// parser boundary, independently of any checked-in serializer.
+use dotenv
+use html
+use markdown
+use semver.{Version, VersionReq}
+use url.Url
+
+priv use corpus.fixture_text
+
+test "release notes retain Unicode and repeated URL query values across Markdown and HTML" {
+    let source = fixture_text(embed("fixtures/release-notes.md"))?
+    let rendered = markdown.to_html(source.as_str())
+    let doc = html.parse(rendered.as_str())
+    let heading = doc.find("h1").unwrap()
+    let emphasis = doc.find("strong").unwrap()
+    let link = doc.find("a").unwrap()
+    assert_eq(doc.text_content(heading).as_str(), "Café & carrots")?
+    assert_eq(doc.text_content(emphasis).as_str(), "release guide")?
+    assert_eq(doc.text_content(link).as_str(), "café guide")?
+    let target = Url.parse(doc.attr(link, "href").unwrap().as_str())?
+    assert_eq(target.hostname().as_str(), "example.test")?
+    assert_eq(target.port(), Option.None)?
+    assert_eq(target.pathname().as_str(), "/caf%C3%A9")?
+    assert_eq(target.fragment(), Option.Some("overview".to_string()))?
+    assert_eq(
+        target.query_pairs(),
+        List.from([
+            ("q".to_string(), "green tea".to_string()),
+            ("q".to_string(), "carrot".to_string()),
+        ]),
+    )?
+}
+
+test "release config expands local fields before applying SemVer requirements" {
+    let source = fixture_text(embed("fixtures/release.env"))?
+    let entries = dotenv.parse(source.as_str())?
+    assert_eq(entries.get(&"CARROT_FIXTURE_TITLE".to_string()).unwrap().as_str(), "Café #1")?
+    let tag = entries.get(&"CARROT_FIXTURE_TAG".to_string()).unwrap()
+    let compat = entries.get(&"CARROT_FIXTURE_COMPAT".to_string()).unwrap()
+    let release = Version.parse(tag.as_str())?
+    let allowed = VersionReq.parse(compat.as_str())?
+    assert_eq(format("{}", release).as_str(), "1.4.2+build.7")?
+    assert(allowed.matches(&release))?
+    assert(allowed.matches(&Version.parse("2.4.9")?))?
+    assert(!allowed.matches(&Version.parse("2.5.0")?))?
+    assert(!allowed.matches(&Version.parse("1.4.2-beta.1")?))?
+}

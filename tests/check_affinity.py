@@ -44,6 +44,7 @@ MANDATORY = {
     "Win64 process group masks never mislabel a partial or changing snapshot",
     "Windows reports the current process group without mistaking it for global hard affinity",
     "Windows NUMA working set ignores nonresident and bad page flag records",
+    "Windows NodeAllocator drops both resized and final List mappings",
 }
 
 # A successful test on the wrong host can intentionally do no native work.
@@ -71,6 +72,7 @@ EVIDENCE = {
         "Windows", "Windows reports the current process group without mistaking it for global hard affinity",
     ),
     "windows-numa-topology": ("Windows", "native NUMA memory snapshots never invent a missing count"),
+    "windows-numa-release": ("Windows", "Windows NodeAllocator drops both resized and final List mappings"),
     "windows-numa-stripes": ("Windows", STRIPE_TEST),
     "windows-numa-two-preferences": ("Windows", STRIPE_TEST),
     "windows-numa-residency": ("Windows", STRIPE_TEST),

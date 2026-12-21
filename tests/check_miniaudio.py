@@ -30,7 +30,16 @@ def verify_windows(carrot, scratch, env):
         compiler = pinned_clang
     else:
         compiler = shutil.which("clang") or r"C:\llvm\bin\clang.exe"
-    cflags = [compiler, f"--target={arch}-pc-windows-msvc", "-std=c17", "-O2", "-Werror", "-I", scratch]
+    include = scratch
+    if arch == "aarch64":
+        include = scratch / "arm64-header"
+        include.mkdir()
+        subprocess.run(
+            [sys.executable, ROOT / PACKAGE / "bindings/prepare_windows_arm64.py",
+             scratch / "miniaudio.h", include / "miniaudio.h"],
+            cwd=scratch, env=env, check=True, timeout=20,
+        )
+    cflags = [compiler, f"--target={arch}-pc-windows-msvc", "-std=c17", "-O2", "-Werror", "-I", include]
     # Match the native C and Carrot fixtures to the same MSVC architecture.
     # Do not let an x64 Clang executable silently emit an x64 DLL on ARM64.
     windows_libs = ["-lkernel32", "-luser32", "-lole32", "-lwinmm"]
@@ -56,6 +65,7 @@ def verify_windows(carrot, scratch, env):
         ("decode_blocks", fixtures, "miniaudio decoded and rewound exact WAV/FLAC blocks without a device"),
         ("stream_null", [], "miniaudio Null streaming playback: refill, underrun and teardown"),
         ("stream_projected", [], "miniaudio Null projected playback: verified literal, refill, underrun and teardown"),
+        ("stream_routed", [], "miniaudio Null routed playback: verified multichannel routing, refill, underrun and teardown"),
     )
     for profile in ("debug", "release"):
         flags = ["--release"] if profile == "release" else []

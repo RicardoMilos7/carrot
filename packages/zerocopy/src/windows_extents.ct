@@ -27,6 +27,7 @@ c {
 }
 
 const MIN_CLUSTER: u64 = 4096
+const LARGE_CLUSTER: u64 = 65536
 // Each Windows request must be smaller than 4 GiB. Keep intermediate
 // boundaries 64 KiB-aligned for filesystems with either cluster size.
 const MAX_EXTENT: u64 = 0xFFFF0000
@@ -48,11 +49,21 @@ priv fn clone_prefix<F: FnMut(u64, u64, u64): bool>(
     let mut request = attempt
     let mut copied: u64 = 0
     while copied < aligned {
+        let from = source + copied
+        let to = destination + copied
         let count = (aligned - copied).min(MAX_EXTENT)
-        if !request(source + copied, destination + copied, count) {
+        if request(from, to, count) {
+            copied += count
+        } else {
+            // A 4 KiB-aligned final extent may be rejected by 64 KiB ReFS
+            // even though its aligned prefix is cloneable. Probe a strictly
+            // smaller prefix once at the same offsets, within both files.
+            let prefix = count - count % LARGE_CLUSTER
+            if prefix > 0 && prefix < count && (from | to) % LARGE_CLUSTER == 0 && request(from, to, prefix) {
+                copied += prefix
+            }
             break
         }
-        copied += count
     }
     copied
 }
@@ -142,8 +153,46 @@ test "Windows block cloning reports only the confirmed aligned prefix" {
         calls.len() == 1
     })
     assert_eq(done, MAX_EXTENT)?
-    assert_eq(calls, List.from([(65536, 131072, MAX_EXTENT), (65536 + MAX_EXTENT, 131072 + MAX_EXTENT, 73728)]))?
+    assert_eq(calls, List.from([
+            (65536, 131072, MAX_EXTENT),
+            (65536 + MAX_EXTENT, 131072 + MAX_EXTENT, 73728),
+            (65536 + MAX_EXTENT, 131072 + MAX_EXTENT, 65536),
+        ]))?
     assert_eq(clone_prefix(0, 0, 8195, |_, _, _| true), 8192)?
     assert_eq(clone_prefix(0, 1, large, |_, _, _| true), 0)?
     assert_eq(clone_prefix(0, 0, large, |_, _, _| false), 0)?
+}
+
+test "Windows block cloning retries only a rejected 64 KiB-aligned prefix" {
+    let source = LARGE_CLUSTER
+    let dest = 2 * LARGE_CLUSTER
+    let requested = MAX_EXTENT + LARGE_CLUSTER + 8192
+    let mut calls: List<(u64, u64, u64)> = List.new()
+    let copied = clone_prefix(source, dest, requested, |from, to, count| {
+        calls.push((from, to, count))
+        count % LARGE_CLUSTER == 0
+    })
+    assert_eq(copied, requested - 8192)?
+    assert_eq(
+        calls,
+        List.from([
+            (source, dest, MAX_EXTENT),
+            (source + MAX_EXTENT, dest + MAX_EXTENT, LARGE_CLUSTER + 8192),
+            (source + MAX_EXTENT, dest + MAX_EXTENT, LARGE_CLUSTER),
+        ]),
+    )?
+
+    let mut probes = 0
+    assert_eq(clone_prefix(source + MIN_CLUSTER, dest, requested, |_, _, _| {
+            probes += 1
+            false
+        }), 0)?
+    assert_eq(probes, 1)?
+
+    let mut refused = 0
+    assert_eq(clone_prefix(source, dest, 8192, |_, _, _| {
+            refused += 1
+            false
+        }), 0)?
+    assert_eq(refused, 1)?
 }

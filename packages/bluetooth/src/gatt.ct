@@ -630,6 +630,7 @@ priv fn run_gatt(
     id: PeripheralId,
     timeout_ms: u32,
     library: Option<String>,
+    connect_device: bool,
     worker: &Worker,
 ): Result<(), BluetoothError> {
     match id {
@@ -642,7 +643,11 @@ priv fn run_gatt(
             } else {
                 Bluez.open(timeout_ms)?
             }
-            linux_link_live(&central, path.as_str())?
+            if connect_device {
+                central.connect_gatt(path.as_str())?
+            } else {
+                linux_link_live(&central, path.as_str())?
+            }
             serve(worker, |op| bluez_gatt(&central, path.as_str(), worker.owner, timeout_ms, &library, op))
             // The local D-Bus client drops here. Device1.Disconnect would
             // tear down the system-wide link and is deliberately not called.
@@ -693,7 +698,12 @@ priv fn valid_gatt_request(host: Os, id: &PeripheralId, timeout_ms: u32): Result
     Result.Err(BluetoothError.InvalidInput)
 }
 
-priv fn open_gatt(id: PeripheralId, timeout_ms: u32, library: Option<String>): Result<GattConnection, BluetoothError> {
+priv fn open_gatt(
+    id: PeripheralId,
+    timeout_ms: u32,
+    library: Option<String>,
+    connect_device: bool,
+): Result<GattConnection, BluetoothError> {
     valid_gatt_request(os, &id, timeout_ms)?
     let owner = Uuid.v4()
     let requests = Channel<Request>.bounded(1)
@@ -702,7 +712,7 @@ priv fn open_gatt(id: PeripheralId, timeout_ms: u32, library: Option<String>): R
     let worker = Worker { owner, requests: requests.clone(), ready: ready.clone() }
     let stopped = done.clone()
     let _ = spawn(|| {
-        let result = run_gatt(id, timeout_ms, library, &worker)
+        let result = run_gatt(id, timeout_ms, library, connect_device, &worker)
         let _ = worker.ready.try_send(result.clone())
         worker.ready.close()
         worker.requests.close()
@@ -786,7 +796,24 @@ GattConnection {
     /// }
     /// ```
     fn open(id: PeripheralId, timeout_ms: u32): Result<GattConnection, BluetoothError> {
-        open_gatt(id, timeout_ms, Option.None)
+        open_gatt(id, timeout_ms, Option.None, false)
+    }
+
+    /// Connect to the selected peripheral and return a task-parking GATT client.
+    /// On Linux this explicitly requests a device-wide BlueZ connection if
+    /// needed, then waits for service discovery. It never issues a device-wide
+    /// disconnect on error, close, or drop because other clients can use the
+    /// same link. To disconnect that shared link, explicitly call
+    /// `Bluez.disconnect` on a worker. Windows and macOS behave like `open`.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, GattConnection, PeripheralId}
+    /// fn connect_selected(id: PeripheralId): Result<GattConnection, BluetoothError> {
+    ///     GattConnection.connect(id, 5000)
+    /// }
+    /// ```
+    fn connect(id: PeripheralId, timeout_ms: u32): Result<GattConnection, BluetoothError> {
+        open_gatt(id, timeout_ms, Option.None, true)
     }
 
     /// The caller vouches for the ABI and trust of the alternate sd-bus library.
@@ -802,7 +829,24 @@ GattConnection {
         if os != Os.Linux {
             return Result.Err(BluetoothError.Unsupported)
         }
-        open_gatt(PeripheralId.Bluez(path.to_string()), timeout_ms, Option.Some(library.to_string()))
+        open_gatt(PeripheralId.Bluez(path.to_string()), timeout_ms, Option.Some(library.to_string()), false)
+    }
+
+    /// Alternate-library form of `connect` for an explicitly selected BlueZ
+    /// device. Linux only; the caller vouches for the ABI and trust of the
+    /// supplied sd-bus library.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, GattConnection}
+    /// fn connect(library: str, path: str): Result<GattConnection, BluetoothError> {
+    ///     unsafe { GattConnection.connect_bluez_library(library, path, 1000) }
+    /// }
+    /// ```
+    unsafe fn connect_bluez_library(library: str, path: str, timeout_ms: u32): Result<GattConnection, BluetoothError> {
+        if os != Os.Linux {
+            return Result.Err(BluetoothError.Unsupported)
+        }
+        open_gatt(PeripheralId.Bluez(path.to_string()), timeout_ms, Option.Some(library.to_string()), true)
     }
 
     priv fn request(&mut self, operation: GattOperation): Result<GattResult, BluetoothError> {

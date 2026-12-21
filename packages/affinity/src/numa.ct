@@ -30,6 +30,7 @@ c {
         node: u32,
     ): CPtr<u8>
     priv fn VirtualFree(address: CPtr<u8>, size: usize, free_type: u32): i32
+    priv fn VirtualQuery(address: CPtr<CVoid>, info: CPtr<WinMemoryRegion>, size: usize): usize
 }
 
 priv fn linux_get_mempolicy_number(): isize {
@@ -661,5 +662,65 @@ test "Linux NUMA interleave installs the requested regional policy when permitte
         } else {
             println("SKIP Linux NUMA physical sample unavailable")
         }
+    }
+}
+
+// Win64 MEMORY_BASIC_INFORMATION. Query the process's own address space
+// without dereferencing a pointer to a previously released allocation.
+priv struct WinMemoryRegion : C {
+    base: usize,
+    allocation_base: usize,
+    allocation_protection: u32,
+    partition_id: u16,
+    size: usize,
+    state: u32,
+    protection: u32,
+    kind: u32,
+}
+
+priv fn win_region_state(address: usize): Option<u32> {
+    if os == Os.Windows {
+        let mut info = WinMemoryRegion {
+            base: 0,
+            allocation_base: 0,
+            allocation_protection: 0,
+            partition_id: 0,
+            size: 0,
+            state: 0,
+            protection: 0,
+            kind: 0,
+        }
+        let count = unsafe {
+            VirtualQuery(address as CPtr<CVoid>, (&mut info) as CPtr<WinMemoryRegion>, WinMemoryRegion.size())
+        }
+        if count == WinMemoryRegion.size() {
+            return Option.Some(info.state)
+        }
+    }
+    Option.None
+}
+
+test "Windows NodeAllocator drops both resized and final List mappings" {
+    if os == Os.Windows {
+        assert_eq(WinMemoryRegion.size(), 48)?
+        let mut bytes = List<u8, NodeAllocator>.new_in(NodeAllocator.on_node(current_node()?)?)
+        bytes.try_reserve_exact(8)?
+        bytes.push(42)
+        let first = unsafe { ((&bytes[0]) as CPtr<u8>) as usize }
+        assert_eq(win_region_state(first), Option.Some(0x1000 as u32))? // MEM_COMMIT
+
+        // Reallocation happens while the original is still live. Check the
+        // old virtual address before doing any other heap work.
+        bytes.try_reserve_exact(8192)?
+        let former = win_region_state(first)
+        let next = unsafe { ((&bytes[0]) as CPtr<u8>) as usize }
+        assert(first != next)?
+        assert_eq(former, Option.Some(0x10000 as u32))? // MEM_FREE
+        assert_eq(bytes[0], 42)?
+        assert_eq(win_region_state(next), Option.Some(0x1000 as u32))?
+        drop(bytes)
+        let final_state = win_region_state(next)
+        assert_eq(final_state, Option.Some(0x10000 as u32))?
+        println("VERIFY windows-numa-release")
     }
 }

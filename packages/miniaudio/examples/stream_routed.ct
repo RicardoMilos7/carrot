@@ -1,0 +1,33 @@
+use std.env.args
+use std.realtime
+use std.time
+
+use miniaudio.{Audio, Backend}
+
+fn main(): Result<()> {
+    let argv = args()
+    assert_eq(argv.len(), 2)
+    let audio = unsafe { Audio.open_path(argv[1].as_str())? }
+
+    // Keep two of three inputs; reverse one output's polarity. No Carrot
+    // closure is stored or called by the native audio thread.
+    let plan = realtime.route_pcm<3, 2>(|frame| [frame[1], -frame[2]])
+    assert_eq(plan, 0xA123 as u64)
+    let pcm = [0.125 as f32, -0.5, 0.25, 0.5, -0.125, 0.375]
+    assert(audio.stream_routed(48000, 0xB123, 32, Backend.Null).is_err())
+    assert(audio.stream_routed_prefilled(48000, plan, 32, pcm[0..2], Backend.Null).is_err())
+    let mut stream = audio.stream_routed_prefilled(48000, plan, 32, pcm[0..6], Backend.Null)?
+    drop(audio)
+    for _ in 0..100 {
+        if stream.queued_frames() == 0 && stream.underrun_frames() > 0 {
+            break
+        }
+        time.sleep(Duration.from_millis(5))
+    }
+    assert_eq(stream.queued_frames(), 0)
+    assert(stream.underrun_frames() > 0)
+    assert_eq(stream.write(pcm[0..6])?, 2)
+    drop(stream)
+    println("miniaudio Null routed playback: verified multichannel routing, refill, underrun and teardown")
+    Result.Ok(())
+}

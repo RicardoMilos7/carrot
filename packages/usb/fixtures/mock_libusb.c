@@ -16,6 +16,8 @@ struct descriptor {
     uint8_t manufacturer, product_index, serial, configs;
 };
 static int context, device, handle, claimed;
+struct config_tree;
+static struct config_tree *config_owned;
 static atomic_int issued, open_gate, open_entered, transfer_entered;
 static atomic_int route_mode, opens;
 struct iso_packet { uint32_t length, actual; int status; };
@@ -92,7 +94,7 @@ int mock_driver_restored(void) { return driver_restorations; }
 
 int libusb_init(void **out) { *out = &context; return 0; }
 void libusb_exit(void *ctx) {
-    if (ctx != &context || callback != NULL || iso_active != NULL) abort();
+    if (ctx != &context || callback != NULL || iso_active != NULL || config_owned != NULL) abort();
     atomic_fetch_add(&hotplug_closes, 1);
 }
 ptrdiff_t libusb_get_device_list(void *ctx, void ***out) { (void)ctx; *out = devices; return 1; }
@@ -102,6 +104,94 @@ int libusb_get_device_descriptor(void *dev, struct descriptor *desc) {
     *desc = (struct descriptor){18, 1, 0x0200, 0, 0, 0, 64, 0xcafe, 0xf00d, 0x0102, 1, 2, 3, 1};
     return 0;
 }
+/* Independent layout and lifetime oracle for libusb's cached descriptor
+ * tree. It is not derived from the Carrot records or their bindgen input. */
+struct config_endpoint {
+    uint8_t length, kind, address, attributes;
+    uint16_t max_packet;
+    uint8_t interval, refresh, synch_address;
+    const unsigned char *extra;
+    int extra_length;
+};
+struct config_alternate {
+    uint8_t length, kind, number, alternate, num_endpoints, cls, subcls, protocol, str;
+    const struct config_endpoint *endpoints;
+    const unsigned char *extra;
+    int extra_length;
+};
+struct config_interface {
+    const struct config_alternate *alternates;
+    int num_alternates;
+};
+struct config_descriptor {
+    uint8_t length, kind;
+    uint16_t total;
+    uint8_t num_interfaces, value, str, attributes, power;
+    const struct config_interface *interfaces;
+    const unsigned char *extra;
+    int extra_length;
+};
+struct config_tree {
+    struct config_descriptor descriptor;
+    struct config_interface interfaces[2];
+    struct config_alternate alternates[3];
+    struct config_endpoint endpoints[3];
+};
+static int config_behavior, config_gets, config_frees;
+
+void mock_config_behavior(int behavior) { config_behavior = behavior; }
+int mock_config_gets(void) { return config_gets; }
+int mock_config_frees(void) { return config_frees; }
+
+int libusb_get_config_descriptor(void *dev, uint8_t index, struct config_descriptor **out) {
+    if (dev != &device || index != 0 || !out || config_owned) abort();
+    config_gets++;
+    if (config_behavior == 1) return -3;
+    if (config_behavior == 2) {
+        *out = NULL;
+        return 0;
+    }
+    struct config_tree *tree = calloc(1, sizeof(*tree));
+    if (!tree) return -11;
+    static const unsigned char extra[] = {2, 0xff};
+    tree->descriptor =
+        (struct config_descriptor){9, 2, 61, 2, 7, 0, 0xa0, 75, tree->interfaces, extra, sizeof(extra)};
+    tree->interfaces[0] = (struct config_interface){tree->alternates, 2};
+    tree->interfaces[1] = (struct config_interface){tree->alternates + 2, 1};
+    tree->alternates[0] = (struct config_alternate){9, 4, 3, 0, 0, 1, 2, 0, 0, NULL, NULL, 0};
+    tree->alternates[1] = (struct config_alternate){9, 4, 3, 2, 2, 1, 2, 3, 0, tree->endpoints, NULL, 0};
+    tree->alternates[2] = (struct config_alternate){9, 4, 8, 0, 1, 0xff, 0, 0, 0, tree->endpoints + 2, NULL, 0};
+    tree->endpoints[0] = (struct config_endpoint){9, 5, 0x85, 1, 0x1234, 4, 1, 0x05, NULL, 0};
+    tree->endpoints[1] = (struct config_endpoint){7, 5, 0x05, 2, 512, 0, 0, 0, NULL, 0};
+    tree->endpoints[2] = (struct config_endpoint){7, 5, 0x81, 3, 64, 10, 0, 0, NULL, 0};
+    switch (config_behavior) {
+        case 3: tree->descriptor.total = 57; break; /* endpoint byte budget exceeded */
+        case 4: tree->descriptor.interfaces = NULL; break;
+        case 5: tree->interfaces[0].num_alternates = -1; break;
+        case 6: tree->alternates[1].alternate = 0; break; /* repeated alternate */
+        case 7: tree->alternates[1].endpoints = NULL; break;
+        case 8: tree->endpoints[1].address = 0x85; break; /* repeated endpoint */
+        case 9: tree->alternates[1].number = 4; break; /* different number in one group */
+        case 10: tree->alternates[2].number = 3; break; /* repeated group */
+        case 11: tree->endpoints[2].address = 0x90; break; /* invalid endpoint */
+        case 12: tree->alternates[0].length = 1; break;
+        case 13: tree->endpoints[2].kind = 4; break;
+        default: break;
+    }
+    config_owned = tree;
+    *out = &tree->descriptor;
+    return 0;
+}
+
+#ifndef CARROT_USB_MOCK_NO_CONFIG_FREE
+void libusb_free_config_descriptor(struct config_descriptor *descriptor) {
+    if (!config_owned || descriptor != &config_owned->descriptor) abort();
+    config_frees++;
+    free(config_owned);
+    config_owned = NULL;
+}
+#endif
+
 uint8_t libusb_get_bus_number(void *dev) { if (removing) abort(); return dev == &device ? 1 : 0; }
 uint8_t libusb_get_device_address(void *dev) { return dev == &device ? 2 : 0; }
 int libusb_get_device_speed(void *dev) { return dev == &device ? 3 : 0; }
@@ -245,21 +335,52 @@ void libusb_hotplug_deregister_callback(void *ctx, int cookie) {
     callback_data = NULL;
 }
 
+static atomic_int ordinary_mode, ordinary_submits, ordinary_frees, ordinary_cancels;
+static unsigned ordinary_polls;
+
+void mock_ordinary_reset(int mode) {
+    if (iso_active) abort();
+    atomic_store(&ordinary_mode, mode);
+    atomic_store(&ordinary_submits, 0);
+    atomic_store(&ordinary_frees, 0);
+    atomic_store(&ordinary_cancels, 0);
+}
+int mock_ordinary_submits(void) { return atomic_load(&ordinary_submits); }
+int mock_ordinary_frees(void) { return atomic_load(&ordinary_frees); }
+int mock_ordinary_cancels(void) { return atomic_load(&ordinary_cancels); }
+
 struct iso_transfer *libusb_alloc_transfer(int count) {
-    if (count < 1 || count > 1024) return NULL;
+    if (count < 0 || count > 1024) return NULL;
     return calloc(1, sizeof(struct iso_transfer) + (size_t)count * sizeof(struct iso_packet));
 }
 
 void libusb_free_transfer(struct iso_transfer *transfer) {
     if (!transfer || transfer == iso_active) abort();
-    atomic_fetch_add(&iso_frees, 1);
+    if (transfer->kind == 1) atomic_fetch_add(&iso_frees, 1);
+    else atomic_fetch_add(&ordinary_frees, 1);
     free(transfer);
 }
 
 int libusb_submit_transfer(struct iso_transfer *transfer) {
-    if (!transfer || !claimed || transfer->dev != &handle || transfer->flags || transfer->kind != 1 ||
-        transfer->count != 3 || transfer->length != 14 || !transfer->userdata || !transfer->buffer ||
-        !transfer->callback || !transfer->timeout || (transfer->endpoint & 127) != 5 ||
+    if (!transfer || transfer->dev != &handle || transfer->flags || transfer->length < 0 ||
+        !transfer->userdata || (transfer->length && !transfer->buffer) || !transfer->callback ||
+        !transfer->timeout || iso_active) abort();
+    if (transfer->kind != 1) {
+        if (transfer->count != 0 || (transfer->kind != 0 && transfer->kind != 2 && transfer->kind != 3)) abort();
+        if (transfer->kind == 0) {
+            if (transfer->endpoint || transfer->length < 8) abort();
+        } else {
+            if (!claimed) abort();
+            if ((transfer->endpoint & 15) == 3) atomic_store(&transfer_entered, 1);
+        }
+        if (atomic_load(&ordinary_mode) == 4) return -12;
+        ordinary_polls = 0;
+        iso_cancelled = 0;
+        iso_active = transfer;
+        atomic_fetch_add(&ordinary_submits, 1);
+        return 0;
+    }
+    if (!claimed || transfer->count != 3 || transfer->length != 14 || (transfer->endpoint & 127) != 5 ||
         transfer->packets[0].length != 5 || transfer->packets[1].length != 3 ||
         transfer->packets[2].length != 6 || iso_active) abort();
     if (!(transfer->endpoint & 128) && memcmp(transfer->buffer, "abcdeFGHijklmn", 14) != 0) abort();
@@ -274,7 +395,8 @@ int libusb_submit_transfer(struct iso_transfer *transfer) {
 int libusb_cancel_transfer(struct iso_transfer *transfer) {
     if (transfer != iso_active || iso_cancelled) abort();
     iso_cancelled = 1;
-    atomic_fetch_add(&iso_cancels, 1);
+    if (transfer->kind == 1) atomic_fetch_add(&iso_cancels, 1);
+    else atomic_fetch_add(&ordinary_cancels, 1);
     return 0;
 }
 
@@ -306,8 +428,69 @@ static int mock_iso_pump(void *ctx, struct timeval *timeout, int *completed) {
     return 0;
 }
 
+static uint16_t setup_word(const uint8_t *input, size_t offset) {
+    return (uint16_t)input[offset] | ((uint16_t)input[offset + 1] << 8);
+}
+
+static int mock_ordinary_pump(void *ctx, struct timeval *timeout, int *completed) {
+    if (ctx != &context || !timeout || timeout->tv_sec != 0 ||
+        timeout->tv_usec != 50000 || !completed || *completed) abort();
+    struct iso_transfer *transfer = iso_active;
+    const int mode = atomic_load(&ordinary_mode);
+    const int waiting = mode == 1 ||
+        (transfer->kind != 0 && (transfer->endpoint & 15) == 3 && !atomic_load(&issued));
+    if (mode == 3 && !ordinary_polls++) return -4;
+    if (!iso_cancelled && waiting && ordinary_polls++ < transfer->timeout) {
+        struct timespec delay = {0, 1000000L};
+        nanosleep(&delay, NULL);
+        return 0;
+    }
+    if (iso_cancelled) {
+        transfer->status = 3;
+        // libusb may have already moved part of the transfer before cancel.
+        transfer->actual = 1;
+    } else if (waiting) {
+        transfer->status = 2;
+    } else if (mode == 2) {
+        transfer->status = 0;
+        transfer->actual = transfer->length + 1;
+    } else {
+        int status;
+        int actual = 0;
+        if (transfer->kind == 0) {
+            uint8_t *setup = transfer->buffer;
+            uint16_t length = setup_word(setup, 6);
+            if ((int)length + 8 != transfer->length) abort();
+            status = libusb_control_transfer(transfer->dev, setup[0], setup[1], setup_word(setup, 2),
+                                             setup_word(setup, 4), length ? setup + 8 : NULL,
+                                             length, transfer->timeout);
+            if (status >= 0) actual = status;
+        } else if (transfer->kind == 2) {
+            status = libusb_bulk_transfer(transfer->dev, transfer->endpoint, transfer->buffer,
+                                          transfer->length, &actual, transfer->timeout);
+        } else {
+            status = libusb_interrupt_transfer(transfer->dev, transfer->endpoint, transfer->buffer,
+                                               transfer->length, &actual, transfer->timeout);
+        }
+        switch (status) {
+            case -4: transfer->status = 5; break;
+            case -7: transfer->status = 2; break;
+            case -8: transfer->status = 6; break;
+            case -9: transfer->status = 4; break;
+            default: transfer->status = status < 0 ? 1 : 0; break;
+        }
+        transfer->actual = actual;
+    }
+    iso_active = NULL;
+    transfer->callback(transfer);
+    if (*completed != 1) abort();
+    return 0;
+}
+
 int libusb_handle_events_timeout_completed(void *ctx, struct timeval *timeout, int *completed) {
-    if (iso_active) return mock_iso_pump(ctx, timeout, completed);
+    if (iso_active) {
+        return iso_active->kind == 1 ? mock_iso_pump(ctx, timeout, completed) : mock_ordinary_pump(ctx, timeout, completed);
+    }
     if (ctx != &context || !callback || !timeout || timeout->tv_sec != 0 ||
         timeout->tv_usec != 50000 || completed != NULL) abort();
     atomic_fetch_add(&hotplug_enters, 1);

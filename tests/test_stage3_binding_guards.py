@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from check_stage3_bindings import assert_native_darwin, assert_native_windows, pe_machine, sanitizer_settings
+from check_stage3_bindings import assert_native_darwin, assert_native_windows, pe_machine, runtime_env, sanitizer_settings
 from check_stage3_headless_bindings import provider_files
 
 
@@ -92,19 +92,44 @@ class ProviderOriginGuard(unittest.TestCase):
             root = Path(work).resolve()
             build = root / "build"
             build.mkdir()
+            sdl = build / "sdl"
             box = build / "box2d"
             glfw = build / "glfw"
             outside = root / "system-glfw"
-            for provider in (box, glfw, outside):
+            for provider in (sdl, box, glfw, outside):
                 provider.touch()
             manifest = build / "providers-Release.txt"
 
-            manifest.write_text(f"{box}\n{box}\n{glfw}\n{glfw}\n", encoding="utf-8")
-            self.assertEqual(provider_files(manifest, build), [box, box, glfw, glfw])
-            for bad in ([box, box, outside, glfw], [box, box, glfw, build], [box, box, glfw]):
-                manifest.write_text("".join(f"{path}\n" for path in bad), encoding="utf-8")
-                with self.assertRaisesRegex(ValueError, "four runtime/link entries"):
+            def write(entries):
+                manifest.write_text("".join(f"{path}\n" for path in entries), encoding="utf-8")
+
+            expected = [sdl, sdl, box, box, glfw, glfw]
+            write(expected)
+            self.assertEqual(provider_files(manifest, build), expected)
+            for bad in ([sdl, sdl, box, box, outside, glfw], [sdl, sdl, box, box, glfw, build], expected[:-1]):
+                write(bad)
+                with self.assertRaisesRegex(ValueError, "6 runtime/link entries"):
                     provider_files(manifest, build)
+
+
+class SdlProviderGuard(unittest.TestCase):
+    def test_sdl_runtime_is_not_redirected_and_only_uses_dummy_drivers(self):
+        inherited = {
+            "SDL_DYNAMIC_API": "external",
+            "SDL_VIDEO_DRIVER": "DISPLAY",
+            "SDL_AUDIO_DRIVER": "hardware",
+        }
+        library = Path("pinned/libSDL3")
+        with patch("check_stage3_bindings.platform.system", return_value="Linux"):
+            configured = runtime_env(inherited, library, "sdl3")
+            self.assertEqual(configured, {
+                "LD_LIBRARY_PATH": str(library.parent),
+                "SDL_VIDEO_DRIVER": "dummy",
+                "SDL_AUDIO_DRIVER": "dummy",
+            })
+            unrelated = runtime_env(inherited, library, "box2d")
+            self.assertEqual(unrelated["SDL_DYNAMIC_API"], "external")
+        self.assertEqual(inherited["SDL_VIDEO_DRIVER"], "DISPLAY")
 
 
 class SanitizerGuard(unittest.TestCase):

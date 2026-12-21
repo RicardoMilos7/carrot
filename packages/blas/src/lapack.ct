@@ -132,30 +132,6 @@ struct Svd<T: Copy> {
     right_transpose: Matrix<T>,
 }
 
-priv fn square(what: str, a: Layout): Result<usize, BlasError> {
-    if a.rows() != a.cols() {
-        return Result.Err(BlasError.Shape(format("{what}: expected square A, got {}x{}", a.rows(), a.cols())))
-    }
-    Result.Ok(a.rows())
-}
-
-priv fn rhs_layout(what: str, a: Layout, b: Layout): Result<(), BlasError> {
-    if a.rows() != a.cols() || a.rows() != b.rows() || a.order() != b.order() {
-        return Result.Err(
-            BlasError.Shape(
-                format(
-                    "{what}: A {}x{}, B {}x{}; A must be square and orders must match",
-                    a.rows(),
-                    a.cols(),
-                    b.rows(),
-                    b.cols(),
-                ),
-            ),
-        )
-    }
-    Result.Ok(())
-}
-
 priv fn triangle_letter(triangle: Triangle): u8 {
     if triangle == Triangle.Upper {
         85
@@ -202,6 +178,30 @@ priv fn check_pivots(rows: usize, pivots: [i32]): Result<(), BlasError> {
 }
 
 Blas {
+    priv fn square(&self, what: str, a: Layout): Result<usize, BlasError> {
+        if a.rows() != a.cols() {
+            return Result.Err(self.shape_error(format("{what}: expected square A, got {}x{}", a.rows(), a.cols())))
+        }
+        Result.Ok(a.rows())
+    }
+
+    priv fn rhs_layout(&self, what: str, a: Layout, b: Layout): Result<(), BlasError> {
+        if a.rows() != a.cols() || a.rows() != b.rows() || a.order() != b.order() {
+            return Result.Err(
+                self.shape_error(
+                    format(
+                        "{what}: A {}x{}, B {}x{}; A must be square and orders must match",
+                        a.rows(),
+                        a.cols(),
+                        b.rows(),
+                        b.cols(),
+                    ),
+                ),
+            )
+        }
+        Result.Ok(())
+    }
+
     /// Factors A with partial row pivoting. Keep the result to solve repeatedly
     /// without refactoring. Both square and rectangular A are accepted.
     /// Double-precision: Factors A into a row permutation and packed L/U factors with partial pivoting.
@@ -317,7 +317,7 @@ Blas {
     fn getrs_view(&self, lu: &Lu<f64>, op: Transpose, b: &mut MatrixViewMut<f64>): Result<(), BlasError> {
         let la = lu.factors.layout()
         let lb = b.layout()
-        rhs_layout("getrs", la, lb)?
+        self.rhs_layout("getrs", la, lb)?
         let n = la.rows()
         if n == 0 || lb.cols() == 0 {
             return Result.Ok(())
@@ -416,7 +416,7 @@ Blas {
     > {
         let la = factor.layout()
         let lb = b.layout()
-        rhs_layout("potrs", la, lb)?
+        self.rhs_layout("potrs", la, lb)?
         let n = la.rows()
         if n == 0 || lb.cols() == 0 {
             return Result.Ok(())
@@ -644,7 +644,7 @@ Blas {
     fn getrs_view_f32(&self, lu: &Lu<f32>, op: Transpose, b: &mut MatrixViewMut<f32>): Result<(), BlasError> {
         let la = lu.factors.layout()
         let lb = b.layout()
-        rhs_layout("getrs", la, lb)?
+        self.rhs_layout("getrs", la, lb)?
         let n = la.rows()
         if n == 0 || lb.cols() == 0 {
             return Result.Ok(())
@@ -743,7 +743,7 @@ Blas {
     > {
         let la = factor.layout()
         let lb = b.layout()
-        rhs_layout("potrs", la, lb)?
+        self.rhs_layout("potrs", la, lb)?
         let n = la.rows()
         if n == 0 || lb.cols() == 0 {
             return Result.Ok(())
@@ -880,7 +880,7 @@ Blas {
     fn getri(&self, lu: Lu<f64>): Result<Matrix<f64>, BlasError> {
         let mut a = lu.factors
         let la = a.layout()
-        let n = square("getri", la)?
+        let n = self.square("getri", la)?
         if n == 0 {
             return Result.Ok(a)
         }
@@ -956,7 +956,7 @@ Blas {
     /// ```
     fn inverse_view(&self, a: &mut MatrixViewMut<f64>): Result<(), BlasError> {
         let layout = a.layout()
-        let n = square("inverse_view", layout)?
+        let n = self.square("inverse_view", layout)?
         if n == 0 {
             return Result.Ok(())
         }
@@ -1007,7 +1007,7 @@ Blas {
     /// assert_eq(value, -2.0 as f64)
     /// ```
     fn determinant_view(&self, a: &mut MatrixViewMut<f64>): Result<f64, BlasError> {
-        let n = square("determinant", a.layout())?
+        let n = self.square("determinant", a.layout())?
         let pivots = match self.factor_window_f64(a) {
             Result.Ok(rows) => rows,
             Result.Err(BlasError.Singular(_)) => return Result.Ok(0.0),
@@ -1076,7 +1076,7 @@ Blas {
         let n = la.cols()
         if lb.rows() != m.max(n) || la.order() != lb.order() {
             return Result.Err(
-                BlasError.Shape(
+                self.shape_error(
                     format("gels: A {m}x{n}, B {}x{}; B needs max(m,n) rows and matching order", lb.rows(), lb.cols()),
                 ),
             )
@@ -1180,7 +1180,7 @@ Blas {
         BlasError,
     > {
         let la = a.layout()
-        let n = square("syev", la)?
+        let n = self.square("syev", la)?
         let mut values = List<f64>.new()
         if n == 0 {
             return Result.Ok(values)
@@ -1262,7 +1262,7 @@ Blas {
     /// ```
     fn geev_view(&self, a: &mut MatrixViewMut<f64>): Result<Eigenvalues<f64>, BlasError> {
         let la = a.layout()
-        let n = square("geev", la)?
+        let n = self.square("geev", la)?
         let mut real = List<f64>.new()
         let mut imag = List<f64>.new()
         if n == 0 {
@@ -1448,7 +1448,7 @@ Blas {
     fn getri_f32(&self, lu: Lu<f32>): Result<Matrix<f32>, BlasError> {
         let mut a = lu.factors
         let la = a.layout()
-        let n = square("getri", la)?
+        let n = self.square("getri", la)?
         if n == 0 {
             return Result.Ok(a)
         }
@@ -1524,7 +1524,7 @@ Blas {
     /// ```
     fn inverse_view_f32(&self, a: &mut MatrixViewMut<f32>): Result<(), BlasError> {
         let layout = a.layout()
-        let n = square("inverse_view", layout)?
+        let n = self.square("inverse_view", layout)?
         if n == 0 {
             return Result.Ok(())
         }
@@ -1575,7 +1575,7 @@ Blas {
     /// assert_eq(value, -2.0 as f32)
     /// ```
     fn determinant_view_f32(&self, a: &mut MatrixViewMut<f32>): Result<f32, BlasError> {
-        let n = square("determinant", a.layout())?
+        let n = self.square("determinant", a.layout())?
         let pivots = match self.factor_window_f32(a) {
             Result.Ok(rows) => rows,
             Result.Err(BlasError.Singular(_)) => return Result.Ok(0.0),
@@ -1647,7 +1647,7 @@ Blas {
         let n = la.cols()
         if lb.rows() != m.max(n) || la.order() != lb.order() {
             return Result.Err(
-                BlasError.Shape(
+                self.shape_error(
                     format("gels: A {m}x{n}, B {}x{}; B needs max(m,n) rows and matching order", lb.rows(), lb.cols()),
                 ),
             )
@@ -1751,7 +1751,7 @@ Blas {
         BlasError,
     > {
         let la = a.layout()
-        let n = square("syev", la)?
+        let n = self.square("syev", la)?
         let mut values = List<f32>.new()
         if n == 0 {
             return Result.Ok(values)
@@ -1833,7 +1833,7 @@ Blas {
     /// ```
     fn geev_view_f32(&self, a: &mut MatrixViewMut<f32>): Result<Eigenvalues<f32>, BlasError> {
         let la = a.layout()
-        let n = square("geev", la)?
+        let n = self.square("geev", la)?
         let mut real = List<f32>.new()
         let mut imag = List<f32>.new()
         if n == 0 {

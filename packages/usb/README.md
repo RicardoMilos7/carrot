@@ -41,12 +41,29 @@ header must still match. Re-enumerate after unplugging; a snapshot does not
 establish a physical device's identity. The handle owns its context and
 releases claimed interfaces before closing. Synchronous
 control, bulk, and interrupt transfers require an explicit nonzero timeout;
-they own their buffers until the call returns. Configuration descriptors
-can be parsed from bounded raw bytes or retrieved with
-`DeviceHandle.configuration_descriptor`; `device_descriptor` reads the
-standard header. Use `string_languages` to discover advertised LANGIDs
-and `string_descriptor` to decode a localized UTF-16LE string. These descriptor
-reads do not claim interfaces or select a configuration.
+they own their buffers until the call returns.
+
+Use `Context.configuration_descriptor(device, index)` to read a configuration
+and its interfaces and endpoints by zero-based index without opening a
+handle. It copies libusb's cached descriptor, so it does not send a USB
+control request or claim an interface. The device snapshot must still
+match. If the provider lacks the cached descriptor functions, the call
+returns `Unsupported` instead of opening the device.
+
+```carrot
+use usb
+
+fn first_config(context: &usb.Context, device: usb.Device): Result<usb.Configuration, usb.UsbError> {
+    context.configuration_descriptor(device, 0)
+}
+```
+
+`DeviceHandle.configuration_descriptor` reads the descriptor from an
+already opened device; `parse_configuration` reads bounded raw bytes.
+`DeviceHandle.device_descriptor` reads the standard device header. Use
+`string_languages` to discover advertised LANGIDs and `string_descriptor`
+to decode a localized UTF-16LE string. These descriptor reads do not
+claim interfaces or select a configuration.
 
 Use `Context.port_path(device)` to copy the root-port route without opening
 the device. Pass that route to `Context.open_device_at` or
@@ -63,9 +80,29 @@ with a selected snapshot, `Worker.open_by_ids` for the first matching VID/PID,
 or `Context.open_worker` to consume an existing context. Opening, descriptor
 reads, configuration, interface management, and transfers then run on the
 same dedicated native thread; only the calling task waits. `Worker.start` can
-also take ownership of an already-open handle. Each request owns its bytes
-and a separate reply channel. Dropping the worker closes the queue without
-freeing an active transfer. Explicit `close()` waits for release.
+also take ownership of an already-open handle. Use `begin_read`,
+`begin_write`, `begin_control_in`, or `begin_control_out` for an owned
+request you can wait on later. Dropping a request asks libusb to cancel
+it. If you drop or close the worker with a request still active, the
+request completes with `UsbError.Cancelled` when native cancellation wins
+the race. It may instead finish normally; cancellation cannot undo bytes
+already moved. Every submitted transfer keeps its handle and buffer
+until libusb's completion callback. `drop(worker)` does not wait on a
+task thread; `worker.close()` parks until the worker has released its
+device. Descriptor and device management operations still drain.
+An older provider missing the async transfer API reports `Unsupported`
+for worker transfers, without silently using a non-cancellable operation.
+
+```carrot
+use usb
+
+fn read_or_close(worker: usb.Worker): Result<List<u8>, usb.UsbError> {
+    let mut active = worker
+    let pending = active.begin_read(false, 0x81, 64, 250)?
+    active.close() // Requests cancellation and waits for native release.
+    pending.wait()
+}
+```
 
 ```carrot
 use usb

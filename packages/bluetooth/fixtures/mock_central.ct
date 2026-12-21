@@ -48,7 +48,16 @@ fn main(): Result<()> {
     }
     assert(if let Result.Err(bluetooth.BluetoothError.NativeUnavailable(_)) = unattached { true } else { false })
     assert_eq(source.devices()?[0].connected, Option.Some(false))
-    source.connect(devices[0].path.as_str())?
+    let dial_library = args[1].clone()
+    let dial_peer = devices[0].path.clone()
+    task
+        .spawn(||: Result<(), bluetooth.BluetoothError> {
+            let session = unsafe {
+                bluetooth.GattConnection.connect_bluez_library(dial_library.as_str(), dial_peer.as_str(), 1000)
+            }?
+            session.close()
+        })
+        .join()?
     let connected = source.devices()?
     assert_eq(connected[0].connected, Option.Some(true))
     assert_eq(connected[0].services_resolved, Option.Some(true))
@@ -187,6 +196,14 @@ fn main(): Result<()> {
         }
         _ => panic("did not receive the disconnection event"),
     }
+    let timed_out = unsafe {
+        bluetooth.GattConnection.connect_bluez_library(args[1].as_str(), devices[0].path.as_str(), 100)
+    }
+    assert(if let Result.Err(bluetooth.BluetoothError.System(110)) = timed_out { true } else { false })
+    let unresolved = source.devices()?
+    assert_eq(unresolved[0].connected, Option.Some(true))
+    assert_eq(unresolved[0].services_resolved, Option.Some(false))
+    source.disconnect(devices[0].path.as_str())?
     scan.stop()?
     println("private-bus Bluetooth central fixture passed")
     Result.Ok(())

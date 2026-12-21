@@ -11,8 +11,10 @@ and socket paths from portable buffered transport.
 - **ZC2. File-to-file.** On Linux, request copy_file_range. Windows attempts
   FSCTL_DUPLICATE_EXTENTS_TO_FILE for the aligned prefix within the existing
   lengths of both files. A large prefix is split into requests below the
-  Windows 4 GiB limit. Other hosts or unsupported requests use a buffer
-  of at most 64 KiB. If a native request declines or leaves an unaligned
+  Windows 4 GiB limit. If a final 4 KiB-aligned extent is rejected, a
+  strictly smaller 64 KiB-aligned prefix is tried once when both offsets
+  allow it. Other hosts or unsupported requests use a buffer of at most
+  64 KiB. If a native request declines or leaves an unaligned
   tail, the buffered path resumes at the confirmed offset rather than
   replaying it. `Transfer.zero_copy` is true only when every transferred byte took
   the native path and at least one byte transferred.
@@ -20,8 +22,13 @@ and socket paths from portable buffered transport.
   `File.copy_range_to`: one helper-pool operation in a task, with no
   scheduler round trip per chunk. On Windows, descriptor length checks
   and the extent request run together on a helper without any seeks;
-  its fallback uses the same pooled copy. Darwin's whole-file native
-  operations are not used to overwrite an arbitrary destination range.
+  its fallback uses the same pooled copy. The arbitrary-range operation
+  deliberately does not use Apple's [`fcopyfile` data path](https://github.com/apple-oss-distributions/copyfile/blob/main/copyfile.c#L2858-L2937),
+  which copies through EOF and can truncate the destination, nor Microsoft's
+  [`CopyFileExW`](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-copyfileexw),
+  which copies by pathname, has no byte-range parameters, and can copy
+  metadata and alternate streams. Neither can replace an exact, data-only
+  copy into the caller's already-open destination.
 - **ZC3. File-to-socket.** `send_file` prefers native Linux or Darwin
   sendfile, or Windows overlapped TransmitFile. `send_file_kernel` also
   accepts a deadline for socket readiness or completion. Both honor the
@@ -55,9 +62,10 @@ and socket paths from portable buffered transport.
   Zero-copy here refers to avoiding a userspace payload copy, not the
   kernel's internal implementation.
 - **ZC4. Whole-file clone.** `clone_file` tries Linux FICLONE when enabled.
-  Windows attempts extent cloning for an aligned whole-file range in a
-  fresh, exclusively created destination. Unsupported filesystems and
-  other hosts use bounded buffered copying.
+  Windows attempts extent cloning for an aligned prefix in a fresh,
+  exclusively created destination. It preserves any confirmed clone prefix
+  and buffers only the remaining bytes. Unsupported filesystems and other
+  hosts use bounded buffered copying.
   The source must be a stable regular file. Only file content is copied.
   The destination is created exclusively, so an existing path is never
   replaced. A failure during copying may leave a partial new file.

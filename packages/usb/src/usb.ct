@@ -8,7 +8,8 @@ priv use libusb_raw.libusb_device_descriptor
 use hotplug.{HotplugEvent, HotplugOptions, HotplugWatcher}
 use isochronous.{IsoBatch, IsoPacket, IsoRead, IsoStatus}
 priv use isochronous.{IsoApi, iso_api}
-use worker.{IsoReadRequest, IsoWriteRequest, Worker}
+priv use native_config.read_native_configuration
+use worker.{IsoReadRequest, IsoWriteRequest, TransferReadRequest, TransferWriteRequest, Worker}
 
 priv use drivers.{DriverApi, driver_api}
 
@@ -32,6 +33,7 @@ error enum UsbError : Clone, Eq, Debug {
     Disconnected "USB device disconnected",
     Busy "USB interface already claimed",
     TimedOut "USB transfer timed out",
+    Cancelled "USB transfer was cancelled",
     Overflow "USB device returned more bytes than requested",
     Stall "USB endpoint stalled",
     System(i32) "libusb error {0}",
@@ -705,6 +707,32 @@ Context {
         Result.Err(UsbError.NotFound)
     }
 
+    /// Read one configuration by zero-based index without opening a device.
+    /// The enumerated device must still match. Returned interfaces and
+    /// endpoints own their data; libusb's descriptor is freed before return.
+    ///
+    /// ```
+    /// # use usb
+    /// fn first(context: &usb.Context, device: usb.Device): Result<usb.Configuration, usb.UsbError> {
+    ///     context.configuration_descriptor(device, 0)
+    /// }
+    /// ```
+    fn configuration_descriptor(&self, expected: Device, index: u8): Result<Configuration, UsbError> {
+        if index >= expected.descriptor.configurations {
+            return Result.Err(UsbError.NotFound)
+        }
+        let list = self.list()?
+        for i in 0..list.count {
+            unsafe {
+                let native = *(list.pointer + i)
+                if self.matches_snapshot(native, expected)? {
+                    return read_native_configuration(&self.provider, native, index)
+                }
+            }
+        }
+        Result.Err(UsbError.NotFound)
+    }
+
     /// Open the first snapshot matching vendor and product IDs.
     ///
     /// ```
@@ -982,7 +1010,7 @@ DeviceHandle {
         self.control_out_owned(setup, bytes, timeout_ms)
     }
 
-    // A worker request already owns its copy; don't copy it again here.
+    // The caller already owns this copy; don't copy it again here.
     priv fn control_out_owned(&mut self, setup: Control, bytes: List<u8>, timeout_ms: u32): Result<usize, UsbError> {
         let mut bytes = bytes
         let len = bytes.len()

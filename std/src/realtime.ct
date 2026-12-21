@@ -17,3 +17,20 @@ fn project_pcm<const N: usize>(_projection: Fn([f32; N]): f32): u32 {
     // The compiler verifies the literal and replaces the whole call with an integer; there is no runtime entry.
     panic("project_pcm requires a compiler that checks realtime PCM projections")
 }
+
+/// Compile literal PCM channel routing into an integer; the closure never runs.
+///
+/// The immutable input and output frames each contain one to eight channels.
+/// Each output element is a literal in-range input channel, optionally negated.
+/// Select channels in any order, including duplicates. A consumer validates the
+/// packed channel counts and selections before playback.
+///
+/// ```
+/// # use std.realtime
+/// let swap_and_invert = realtime.route_pcm<2, 2>(|frame| [frame[1], -frame[0]])
+/// assert_eq(swap_and_invert, 0x8122)
+/// ```
+fn route_pcm<const N: usize, const M: usize>(_routing: Fn([f32; N]): [f32; M]): u64 {
+    // The compiler verifies the literal and replaces the whole call with an integer; there is no runtime entry.
+    panic("route_pcm requires a compiler that checks realtime PCM routing")
+}

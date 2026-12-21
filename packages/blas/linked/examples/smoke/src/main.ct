@@ -1,9 +1,12 @@
+use std.target.{Os, os}
+
 use blas.{LapackBackend, Layout, Matrix, Order}
 use blas_linked
 
 fn main(): Result<()> {
     // This example links against the system's trusted LP64 libraries.
     let backend = unsafe { blas_linked.open()? }
+    assert(backend.is_linked())
     assert_eq(backend.lapack_backend(), Option.Some(LapackBackend.Lapacke))
     let vector = [3.0, -4.0, 4.0]
     assert_eq(backend.dot(vector[0..3], vector[0..3])?, 41.0)
@@ -20,7 +23,12 @@ fn main(): Result<()> {
     assert_eq(b.get(0, 0), Option.Some(1.0))
     assert_eq(b.get(1, 0), Option.Some(2.0))
     assert_eq(a.storage()[2], -99.0)
-    assert(backend.threads().is_err())
+    if os == Os.MacOs || os == Os.Windows {
+        assert(backend.threads()? > 0)
+    } else {
+        // The Linux [link] ABI also admits a provider without these symbols.
+        assert(backend.threads().is_err())
+    }
     println("linked LP64 BLAS: CBLAS and LAPACKE")
     Result.Ok(())
 }

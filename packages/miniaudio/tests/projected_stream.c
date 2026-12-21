@@ -21,8 +21,8 @@ static uint32_t fixture_bits(uint32_t frame, uint32_t channel) {
 static void check_callback(cma_stream_output mode, uint32_t channels, uint32_t selected, int invert) {
     cma_stream stream = {0};
     stream.channels = channels;
-    stream.projection_channel = mode.projection_channel;
-    stream.projection_sign = mode.projection_sign;
+    stream.output_channels = mode.channels;
+    stream.routing = mode.routing;
     atomic_init(&stream.underrun, 0);
     assert(mode.channels == 1);
     assert(ma_pcm_rb_init(ma_format_f32, channels, 4, NULL, NULL, &stream.ring) == MA_SUCCESS);
@@ -108,6 +108,12 @@ static void check_invalid_start(void) {
         assert(out == NULL);
     }
     assert(cma_stream_start_projected(4, 2, 48000, 1, NULL, 0, NULL) == MA_INVALID_ARGS);
+    const uint64_t bad_routes[] = {UINT64_C(0x01), UINT64_C(0x19), UINT64_C(0x2322), UINT64_C(0x10000008122)};
+    for (size_t i = 0; i < sizeof(bad_routes) / sizeof(*bad_routes); ++i) {
+        cma_stream *out = &fake;
+        assert(cma_stream_start_routed(4, bad_routes[i], 48000, 1, NULL, 0, &out) == MA_INVALID_ARGS);
+        assert(out == NULL);
+    }
     assert(cma_test_count(CMA_TEST_CONTEXT, 0) == 0 && cma_test_count(CMA_TEST_DEVICE, 0) == 0);
 }
 
@@ -121,7 +127,7 @@ static void check_native_null(void) {
     assert(cma_stream_start_projected(32, 0x92, 48000, 1, stereo, 2, &stream) == MA_SUCCESS && stream);
     assert(stream->context.backend == ma_backend_null);
     assert(stream->device.playback.channels == 1 && stream->channels == 2);
-    assert(stream->projection_channel == 1 && stream->projection_sign == UINT32_C(0x80000000));
+    assert(stream->routing == 9);
     assert(stream->device.onData == cma_stream_projected_callback);
     assert(cma_test_count(CMA_TEST_CONTEXT, 2) == 1 && cma_test_count(CMA_TEST_DEVICE, 2) == 1);
     uint32_t written = 0;
@@ -136,10 +142,91 @@ static void check_native_null(void) {
     assert(cma_test_count(CMA_TEST_CONTEXT, 2) == 0 && cma_test_count(CMA_TEST_DEVICE, 2) == 0);
 }
 
+static void check_route_output(const float *out, uint32_t inputs, uint32_t outputs, uint32_t frame) {
+    for (uint32_t channel = 0; channel < outputs; ++channel) {
+        const uint32_t selected = (channel * 3u + inputs - 1u) % inputs;
+        const uint32_t invert = (channel % 2u) << 31;
+        assert(bits_of(&out[channel]) == (fixture_bits(frame, selected) ^ invert));
+    }
+}
+
+static void check_route(uint32_t inputs, uint32_t outputs) {
+    uint64_t route = inputs + outputs * 16;
+    for (uint32_t channel = 0; channel < outputs; ++channel) {
+        const uint32_t nibble = ((channel * 3u + inputs - 1u) % inputs) | ((channel % 2u) << 3);
+        route |= (uint64_t)nibble << (8 + 4 * channel);
+    }
+    cma_stream_output mode;
+    uint32_t actual_inputs;
+    assert(cma_stream_unpack_route(route, &actual_inputs, &mode));
+    assert(actual_inputs == inputs && mode.channels == outputs);
+    for (unsigned bit = 8 + outputs * 4; bit < 64; ++bit) {
+        assert(!cma_stream_unpack_route(route | (UINT64_C(1) << bit), &actual_inputs, &mode));
+    }
+    if (inputs < 8) {
+        assert(!cma_stream_unpack_route((route & ~(UINT64_C(15) << 8)) | ((uint64_t)inputs << 8), &actual_inputs, &mode));
+    }
+
+    cma_stream ring = {0};
+    ring.channels = inputs;
+    ring.output_channels = outputs;
+    ring.routing = mode.routing;
+    atomic_init(&ring.underrun, 0);
+    assert(ma_pcm_rb_init(ma_format_f32, inputs, 4, NULL, NULL, &ring.ring) == MA_SUCCESS);
+    float pcm[6 * 8];
+    for (uint32_t frame = 0; frame < 6; ++frame) {
+        for (uint32_t channel = 0; channel < inputs; ++channel) {
+            const uint32_t bits = fixture_bits(frame, channel);
+            memcpy(&pcm[frame * inputs + channel], &bits, sizeof(bits));
+        }
+    }
+    float actual[5 * 8 + 1];
+    for (size_t i = 0; i < sizeof(actual) / sizeof(*actual); ++i) actual[i] = 123;
+    uint32_t written = 0;
+    ma_device fake = {0};
+    fake.pUserData = &ring;
+    assert(cma_stream_write(&ring, pcm, 3, &written) == MA_SUCCESS && written == 3);
+    mode.callback(&fake, actual, NULL, 2);
+    check_route_output(actual, inputs, outputs, 0);
+    check_route_output(actual + outputs, inputs, outputs, 1);
+    assert(actual[2 * outputs] == 123 && cma_stream_queued(&ring) == 1);
+    assert(cma_stream_write(&ring, pcm + 3 * inputs, 3, &written) == MA_SUCCESS && written == 3);
+    mode.callback(&fake, actual, NULL, 5);
+    for (uint32_t frame = 0; frame < 4; ++frame) check_route_output(actual + frame * outputs, inputs, outputs, frame + 2);
+    for (uint32_t channel = 0; channel < outputs; ++channel) assert(bits_of(&actual[4 * outputs + channel]) == 0);
+    assert(actual[5 * outputs] == 123 && cma_stream_queued(&ring) == 0 && cma_stream_underrun(&ring) == 1);
+    ma_pcm_rb_uninit(&ring.ring);
+}
+
+static void check_routed_playback(void) {
+    for (uint32_t inputs = 1; inputs <= 8; ++inputs) {
+        for (uint32_t outputs = 1; outputs <= 8; ++outputs) check_route(inputs, outputs);
+        const uint64_t identity = UINT64_C(0x76543210) & (UINT32_MAX >> ((8u - inputs) * 4u));
+        cma_stream_output mode;
+        uint32_t channels;
+        assert(cma_stream_unpack_route(inputs * 17 + (identity << 8), &channels, &mode));
+        assert(channels == inputs && mode.channels == inputs && mode.callback == cma_stream_callback);
+    }
+    cma_stream *stream = NULL;
+    const float pcm[] = {0.5f, -0.5f, 0.125f};
+    assert(cma_stream_start_routed(16, 0xA123, 48000, 1, pcm, 1, &stream) == MA_SUCCESS && stream);
+    assert(stream->device.playback.channels == 2 && stream->channels == 3 && stream->routing == 0xA1);
+    assert(stream->device.onData == cma_stream_projected_callback);
+    for (unsigned attempt = 0; attempt < 500 && (cma_stream_queued(stream) != 0 || !cma_stream_underrun(stream)); ++attempt) {
+        ma_sleep(10);
+    }
+    assert(cma_stream_queued(stream) == 0 && cma_stream_underrun(stream) > 0);
+    cma_stream_close(stream);
+    assert(cma_test_count(CMA_TEST_CONTEXT, 0) == 3 && cma_test_count(CMA_TEST_CONTEXT, 1) == 3);
+    assert(cma_test_count(CMA_TEST_DEVICE, 0) == 3 && cma_test_count(CMA_TEST_DEVICE, 1) == 3);
+}
+
 int main(void) {
     check_word_decoding();
     check_invalid_start();
     check_native_null();
+    check_routed_playback();
     puts("miniaudio projected mono: 256 config bytes, exact wrapped PCM, and native Null lifecycle");
+    puts("miniaudio routed playback: 64 frame geometries, stereo signs, wrap and Null lifecycle");
     return 0;
 }

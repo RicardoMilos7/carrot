@@ -127,3 +127,50 @@ fn a_user_function_of_the_same_name_is_ordinary() {
     let Stmt::Let(_, value, None) = &main.body.stmts[0] else { panic!("expected a binding") };
     assert!(matches!(value.kind, ExprKind::Call(..)));
 }
+
+#[test]
+fn routes_fixed_output_arrays_without_emitting_closures() {
+    let (program, errors) = analyze(
+        "use std.realtime
+         use std.realtime.route_pcm as route
+         const STEREO_SWAP: u64 = route<2, 2>(|frame| [frame[1], -frame[0]])
+         fn main() {
+           let _route0 = realtime.route_pcm<1, 4>(|f| [f[0], -f[0], f[0], -(-f[0])])
+           let _route1 = route(|f: [f32; 8]| [f[7], -f[0]])
+           let _route2 = route<8, 8>(|f| [f[0], f[1], f[2], f[3], f[4], f[5], f[6], -f[7]])
+           let _route3 = STEREO_SWAP
+         }",
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(program.closures.is_empty());
+    let main = &program.functions[program.main.unwrap().0];
+    for (stmt, expected) in main.body.stmts.iter().take(3).zip([0x8041, 0x8728, 0xF654321088]) {
+        let Stmt::Let(_, value, None) = stmt else { panic!("expected a route binding") };
+        assert_eq!(value.ty, Ty::Int(IntTy::U64));
+        assert!(matches!(value.kind, ExprKind::Int(n) if n == expected));
+    }
+    assert!(program.consts.iter().any(|c| matches!(c.value.kind, ExprKind::Int(0x8122))));
+}
+
+#[test]
+fn rejects_any_unchecked_output_or_dynamic_route() {
+    for (body, input, output) in [
+        ("[f[0], f[2]]", 2, 2),
+        ("[f[0]; 2]", 2, 2),
+        ("[f[0], 0.0]", 2, 2),
+        ("[f[0], f[1] + f[0]]", 2, 2),
+        ("{ let sample = f[0]; [sample, f[1]] }", 2, 2),
+        ("[f[0], f[0 + 1]]", 2, 2),
+        ("[f[0], gain]", 2, 2),
+        ("[f[0], if true { f[0] } else { f[1] }]", 2, 2),
+        ("[]", 2, 0),
+        ("[f[0]; 9]", 2, 9),
+        ("[f[0]]", 9, 1),
+    ] {
+        let (program, errors) = analyze(&format!(
+            "use std.realtime\nfn main() {{ let gain: f32 = 0.5; let _plan = realtime.route_pcm<{input}, {output}>(|f| {body}) }}"
+        ));
+        assert!(errors.iter().any(|error| error.starts_with("E0318")), "{body}: {errors:?}");
+        assert!(program.closures.is_empty(), "{body}");
+    }
+}

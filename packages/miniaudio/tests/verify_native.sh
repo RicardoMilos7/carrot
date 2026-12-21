@@ -107,6 +107,10 @@ for profile in debug release; do
         "$scratch/libminiaudio-lifetimes.$suffix" > "$scratch/actual"
     printf '%s\n' 'miniaudio Null projected playback: verified literal, refill, underrun and teardown' |
         cmp - "$scratch/actual"
+    "$carrot" run --offline "${mode[@]}" packages/miniaudio/examples/stream_routed.ct -- \
+        "$scratch/libminiaudio-lifetimes.$suffix" > "$scratch/actual"
+    printf '%s\n' 'miniaudio Null routed playback: verified multichannel routing, refill, underrun and teardown' |
+        cmp - "$scratch/actual"
     if [[ $upstream == 1 ]]; then
         "$carrot" run --offline "${mode[@]}" \
             --link-lib "$scratch/upstream-storage.o" \

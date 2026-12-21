@@ -420,7 +420,7 @@ impl FnCx<'_> {
             self.diags.error(
                 Code::PCM_PROJECTION,
                 span,
-                "`project_pcm` must be called directly with a literal closure",
+                format!("`{name}` must be called directly with a literal closure"),
             );
             return None;
         }

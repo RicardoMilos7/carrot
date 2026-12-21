@@ -42,14 +42,15 @@ A report may reflect coalesced OS data, not a unique over-the-air packet.
 
 ## Use an owned GATT session
 
-Pass a scan report's `PeripheralId` to `GattConnection.open`. Windows and
-macOS open a native client session on their worker. Linux adopts a BlueZ
-peer whose `Connected` and `ServicesResolved` properties are already true:
-give the application the choice to call `Bluez.connect` explicitly when
-the OS does not already have a link. BlueZ may choose the bearer on
-dual-mode hardware; the portable API never chooses it for the caller.
-Closing or dropping the portable client never calls BlueZ device-wide
-`Disconnect`. This does not start pairing on any platform.
+Pass a scan report's `PeripheralId` to `GattConnection.connect` to establish
+a GATT session on its worker. On Linux this opts in to a device-wide BlueZ
+connection, then waits for service discovery within the supplied timeout;
+use `GattConnection.open` to adopt a peer that is already connected and
+resolved instead. Windows and macOS open a native session for either method.
+BlueZ may choose the bearer on dual-mode hardware; the portable API never
+chooses it for the caller. Timeouts, close, and drop never call BlueZ's
+device-wide `Disconnect`; if the app needs to close the shared link explicitly,
+use `Bluez.disconnect` through `Bluez.on_worker`. Neither method asks for pairing.
 
 Each request parks its calling task while the backend runs. Keep the
 exact attributes returned by discovery: two services with the same UUID
@@ -78,7 +79,7 @@ described below.
 use bluetooth.{BluetoothError, GattConnection, PeripheralId, uuid16}
 
 fn battery_level(id: PeripheralId): Result<Option<u8>, BluetoothError> {
-    let mut link = GattConnection.open(id, 5000)?
+    let mut link = GattConnection.connect(id, 5000)?
     for service in link.services()?.into_iter() {
         if service.uuid() != uuid16(0x180f) {
             continue

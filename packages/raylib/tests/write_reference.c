@@ -1,5 +1,6 @@
 // Generates the golden PNG using only the upstream 5.5 C API.
 #include <stddef.h>
+#include <stdint.h>
 #include <raylib.h>
 
 /* Mirror the Carrot layout test against the actual upstream header. */
@@ -99,6 +100,11 @@ FIELD(Sound, frameCount, 32);
 
 int main(int argc, char **argv) {
     if (argc != 2 && argc != 3) return 2;
+    /* Match the independent typed round trip, including nonopaque alpha. */
+    const uint32_t packed = UINT32_C(0x7e016583);
+    Color color = GetColor(packed);
+    if (color.r != 126 || color.g != 1 || color.b != 101 || color.a != 131 ||
+        (uint32_t)ColorToInt(color) != packed) return 1;
     Camera2D camera = {{4.0f, 6.0f}, {2.0f, -1.0f}, 0.0f, 2.0f};
     Vector2 screen = GetWorldToScreen2D((Vector2){12.0f, 4.0f}, camera);
     Vector2 world = GetScreenToWorld2D(screen, camera);

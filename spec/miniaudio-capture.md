@@ -146,6 +146,21 @@ when requested, flipping its IEEE binary32 sign bit. Underrun frames are
 positive zero. Ring writes, capacity, underruns, and queue depth are
 measured in frames. The ordinary stream preserves its native bulk copy.
 
+`std.realtime.route_pcm<N, M>` extends the same rule to a literal output
+array `[f32; M]` containing one to eight selections. Outputs can reorder
+or duplicate inputs. The checker accepts only a captureless, statement-free
+literal, and verifies each output element as a literal in-range read with
+optional sign inversion. An array repeat or computed expression is not a
+route. The checked `u64` stores `N` and `M` in bits 0–3 and 4–7, then one
+nibble per output in increasing order: three index bits and one sign bit.
+All unused bits are zero. The bridge independently checks this encoding
+before allocating or starting the device; bounds do not depend on the
+provenance of the integer. `Audio.stream_routed` and
+`stream_routed_prefilled` keep an N-channel input ring and configure an
+M-channel device. The native callback has bounded work per frame with no
+allocation, locks or Carrot call; an identity route uses the ordinary
+bulk-copy callback. All output channels get positive-zero underrun frames.
+
 Arbitrary realtime Carrot closures are not accepted. The normal `Fn`
 checks (CL5–CL8) do not impose transitive no-allocation, no-blocking, or
 no-panic rules, even for a fixed-array input. These device callbacks never
