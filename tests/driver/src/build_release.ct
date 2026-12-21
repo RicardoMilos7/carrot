@@ -4,7 +4,6 @@ use std.thread
 
 use compress.gzip
 use crypto.{sha256}
-
 // Release packager (issues #452-#456, #1446): builds, smoke-tests, packages, and checksums one
 // Carrot compiler release archive. Successor to `tests/build_release.py`.
 
@@ -520,6 +519,39 @@ fn stage_library_compiler_br(binary: str, stage: str, llvm_dll: str, target: str
     compiler
 }
 
+priv const LIBRARY_COMPARE_BLOCK_BR: usize = 65536
+
+priv fn read_library_block_br(file: &mut fs.File, block: &mut BytesMut): Result<(), IoError> {
+    block.data.clear()
+    // A read may return fewer bytes than requested without hitting EOF.
+    // Normalize the chunks so differing short reads do not imply a mismatch.
+    while block.len() < LIBRARY_COMPARE_BLOCK_BR {
+        let room = LIBRARY_COMPARE_BLOCK_BR - block.len()
+        if file.read(&mut block.data, room)? == 0 {
+            break
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn equal_library_files_br(from: str, into: str): bool {
+    let mut lhs = fs.File.open(from) orelse return false
+    let mut rhs = fs.File.open(into) orelse return false
+    let mut left = BytesMut.from_list(List.with_capacity(LIBRARY_COMPARE_BLOCK_BR))
+    let mut right = BytesMut.from_list(List.with_capacity(LIBRARY_COMPARE_BLOCK_BR))
+    loop {
+        if read_library_block_br(&mut lhs, &mut left).is_err()
+            || read_library_block_br(&mut rhs, &mut right).is_err()
+            || left != right {
+            return false
+        }
+        // Both readers reached EOF in a partial block (including empty).
+        if left.len() < LIBRARY_COMPARE_BLOCK_BR {
+            return true
+        }
+    }
+}
+
 // Seed the optimized pass with the prewarmed std cache, then merge its outputs.
 // Shared checked state must be byte-identical; profile-specific code has different
 // names. Neither writer sees the other's cache updates or temporary files.
@@ -544,9 +576,7 @@ fn merge_library_cache_br(from: str, into: str): bool {
                 return false
             }
         } else if is_file(dst.as_str()) {
-            let lhs = fs.read(src.as_str())
-            let rhs = fs.read(dst.as_str())
-            if lhs.is_err() || rhs.is_err() || lhs.unwrap() != rhs.unwrap() {
+            if !equal_library_files_br(src.as_str(), dst.as_str()) {
                 die_br(format("release profiles disagree on staged library file {}", name).as_str())
                 return false
             }

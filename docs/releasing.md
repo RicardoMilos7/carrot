@@ -112,8 +112,8 @@ The Linux and Windows hosted jobs overlap the optimized official-package pass wi
 (`CARROT_RELEASE_PACKAGE_JOBS=2`), splitting the available compiler threads between the two processes. The macOS
 arm64 and local builds default to serial passes so they can run with less memory. The optimized worker uses its own
 staged compiler, working directory and cache, seeded with the same standard library. The packager joins both workers
-and rejects conflicting cache bytes before building an archive. The independent Linux reproducibility job deliberately
-uses `CARROT_RELEASE_PACKAGE_JOBS=1` to check that execution order does not change the release archive.
+and compares shared cache files byte for byte with two fixed 64 KiB buffers before building an archive. A conflict
+still aborts the merge. The independent Linux reproducibility job deliberately uses `CARROT_RELEASE_PACKAGE_JOBS=1` to check that execution order does not change the release archive.
 
 The archive is uniform across platforms (`.tar.gz`, not `.zip`) so one packaging path and one installer shape cover
 all five. Its layout is:

@@ -4,12 +4,11 @@ use std.fs
 use std.fs.set_permissions
 use std.time.{Duration, sleep}
 
-use crypto.{sha256}
-
 // Driver checks, batch (issue #1446): the release pipeline (release.yml, build_release packaging,
 // the installers, the version report). build_release is implemented in tests/driver/src/build_release.ct.
 
-use build_release.{bundle_workers_br, std_libraries_br}
+use build_release.{bundle_workers_br, merge_library_cache_br, std_libraries_br}
+use crypto.{sha256}
 use harness.{
     Checker,
     ProcOut,
@@ -322,6 +321,56 @@ fn fake_carrot_text66(target: str): String {
     )
 }
 
+// Exercise the actual merge path on a regular copy, a shared nested file,
+// and mismatches after at least two cache-comparison blocks.
+fn check_release_cache_merge66(checker: &mut Checker, work: str) {
+    let source = format("{work}/merge-from")
+    let merged = format("{work}/merge-into")
+    let input = format("{source}/libraries/shared.ctlib")
+    let output = format("{merged}/libraries/shared.ctlib")
+    let copied = format("{merged}/libraries/only-in-source.code")
+    let mut payload = List<u8>.with_capacity(2 * 65536 + 37)
+    for i in 0..(2 * 65536 + 37) {
+        payload.push((i % 251) as u8)
+    }
+    write_bytes(input.as_str(), payload.as_slice())
+    write_bytes(output.as_str(), payload.as_slice())
+    write_text(format("{source}/libraries/only-in-source.code").as_str(), "new")
+    checker.check(
+        merge_library_cache_br(source.as_str(), merged.as_str()) && read_text(copied.as_str()).as_str() == "new",
+        "merging identical multi-block cache entries did not preserve the new entry",
+    )
+    let n = payload.len()
+    let last = payload[n - 1]
+    payload[n - 1] = last ^ 1
+    write_bytes(output.as_str(), payload.as_slice())
+    checker.check(
+        !merge_library_cache_br(source.as_str(), merged.as_str()) && read_bytes(output.as_str()) == payload,
+        "merging did not reject a last-byte conflict without overwriting the destination",
+    )
+    write_bytes(output.as_str(), payload[0..n - 1])
+    checker.check(
+        !merge_library_cache_br(source.as_str(), merged.as_str()),
+        "merging accepted an otherwise identical prefix with a shorter length",
+    )
+    write_bytes(output.as_str(), payload[0..0])
+    checker.check(
+        !merge_library_cache_br(source.as_str(), merged.as_str()),
+        "merging an empty and nonempty cache entry succeeded",
+    )
+    write_bytes(input.as_str(), payload[0..0])
+    checker.check(
+        merge_library_cache_br(source.as_str(), merged.as_str()),
+        "merging two empty cache entries failed",
+    )
+    write_bytes(input.as_str(), payload[0..65536])
+    write_bytes(output.as_str(), payload[0..65536])
+    checker.check(
+        merge_library_cache_br(source.as_str(), merged.as_str()),
+        "merging identical files ending on a block boundary failed",
+    )
+}
+
 // A small synchronous compiler fixture exercises the real packager without a release run.
 fn check_package_bundle66(checker: &mut Checker, work: str) {
     checker.bump()
@@ -500,6 +549,7 @@ fn check_release(_args: &List<String>): i32 {
         checker.problems.push("README.md: does not document install.ps1".to_string())
     }
 
+    check_release_cache_merge66(&mut checker, work.as_str())
     check_package_bundle66(&mut checker, work.as_str())
 
     // --- Packaging and checksums ---

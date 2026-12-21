@@ -60,7 +60,11 @@ synthetic libusb transport, without enumerating or opening physical devices:
 
 The [capture notes](src/descriptor_fixtures/README.md) identify all the
 source data. Windows runs the portable parser suite; the synthetic dynamic
-library builds on Linux and macOS.
+library builds on Linux and macOS. To opt in to a hardware smoke test,
+set `CARROT_TEST_USB` to an explicit four-digit hexadecimal `VID:PID` and
+connect only one matching test peripheral. The test reads the device and
+first configuration descriptors. It never changes configurations, claims
+interfaces, detaches drivers, resets devices, or sends output data.
 
 The mock exercises transport and hotplug from a single task worker. It also
 checks the isochronous ABI, read/write and per-packet results, cancellation

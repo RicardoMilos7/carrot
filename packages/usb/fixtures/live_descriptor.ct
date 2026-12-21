@@ -1,0 +1,59 @@
+//! Opt-in, read-only smoke test for one explicitly selected USB test device.
+use usb.{Context, Control}
+
+priv fn hex_id(text: str): Option<u16> {
+    if text.len() != 4 {
+        return Option.None
+    }
+    let mut value: u16 = 0
+    for byte in text.as_bytes() {
+        let digit = match byte {
+            48..=57 => byte - 48,
+            65..=70 => byte - 55,
+            97..=102 => byte - 87,
+            _ => return Option.None,
+        }
+        value = (value << 4) | digit as u16
+    }
+    Option.Some(value)
+}
+
+fn main(): Result<()> {
+    let args = env.args()
+    assert(args.len() == 2, "pass the test device as four-digit VID:PID")
+    let id = args[1].as_str()
+    assert(id.len() == 9 && id[4..5] == ":", "pass the test device as four-digit VID:PID")
+    let vendor = hex_id(id[0..4]).expect("invalid USB vendor ID")
+    let product = hex_id(id[5..9]).expect("invalid USB product ID")
+    let context = Context.open()?
+    let mut matches = context
+        .devices()?
+        .into_iter()
+        .filter(|device| { device.descriptor.vendor_id == vendor && device.descriptor.product_id == product })
+        .collect<List<usb.Device>>()
+    assert_eq(matches.len(), 1)
+    let target = matches.pop().unwrap()
+    let mut device = context.open_device(target)?
+    // Only the standard, device-recipient GET_DESCRIPTOR request. No
+    // configurations, claims, driver changes, resets, or output transfers.
+    let setup = Control { request_type: 0, request: 6, value: 1 << 8, index: 0 }
+    let raw = device.control_in(setup, 18, 1000)?
+    let decoded = usb.parse_device_descriptor(raw.as_slice())?
+    assert_eq(decoded.vendor_id, vendor)
+    assert_eq(decoded.product_id, product)
+    assert_eq(decoded.configurations, target.descriptor.configurations)
+    if decoded.configurations > 0 {
+        let setup = Control { request_type: 0, request: 6, value: 2 << 8, index: 0 }
+        let header = device.control_in(setup, 9, 1000)?
+        assert_eq(header.len(), 9)
+        let total = (header[2] as u16) | ((header[3] as u16) << 8)
+        assert(total >= 9 && total <= 16384, "invalid or oversized USB configuration")
+        let bytes = device.control_in(setup, total, 1000)?
+        assert_eq(bytes.len(), total as usize)
+        let _ = usb.parse_configuration(bytes.as_slice())?
+        println("USB device and configuration descriptors verified ({} bytes)", bytes.len())
+    } else {
+        println("USB device descriptor verified; no configurations reported")
+    }
+    Result.Ok(())
+}

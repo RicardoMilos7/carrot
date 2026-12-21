@@ -542,8 +542,9 @@ Ring {
     /// Create a ring with optional CQ sizing, single issuer and SQPOLL.
     /// SQPOLL opts into a kernel submission thread and can be unavailable
     /// under the current kernel or policy.
-    /// Completion capacity must be at least two; one slot is reserved
-    /// for the cancellation of a pending request.
+    /// Completion capacity must be at least two. SQPOLL also needs at
+    /// least two submission entries. One slot in each is reserved for
+    /// cancellation of a pending request.
     ///
     /// ```
     /// # use iouring
@@ -561,7 +562,7 @@ Ring {
         if entries == 0
             || entries > MAX_ENTRIES
             || cq_entries > MAX_ENTRIES * 2
-            || (options.sq_poll_idle_ms.is_some() && (poll_idle == 0 || poll_idle > MAX_SQ_POLL_IDLE_MS))
+            || (options.sq_poll_idle_ms.is_some() && (entries < 2 || poll_idle == 0 || poll_idle > MAX_SQ_POLL_IDLE_MS))
             || (completion_entries.is_some() && (cq_entries < 2 || cq_entries < entries)) {
             return Result.Err(RingError.BadSize)
         }
@@ -699,10 +700,13 @@ Ring {
             return Result.Err(RingError.Unsupported)
         }
         let head = unsafe { __atomic_load_u32(word(self.sq.pointer, self.settings.sq.head)) }
-        // Keep completion capacity available to cancel a blocked request
-        // even when all of the normal completion slots are reserved.
-        let limit = self.settings.cq_entries as usize - (if sqe.opcode == 14 { 0 } else { 1 })
-        if self.staged.wrapping_sub(head) >= self.settings.sq_entries || self.keys.len() >= limit {
+        // A sleeping SQPOLL thread may not have consumed anything when
+        // teardown needs to queue a cancel. Reserve an SQ slot as well as a CQ
+        // slot, so teardown never has to wait on the blocked operation first.
+        let cancelling = sqe.opcode == 14
+        let cq_limit = self.settings.cq_entries as usize - (if cancelling { 0 } else { 1 })
+        let sq_limit = self.settings.sq_entries - (if self.uses_sq_poll() && !cancelling { 1 } else { 0 })
+        if self.staged.wrapping_sub(head) >= sq_limit || self.keys.len() >= cq_limit {
             return Result.Err(RingError.QueueFull)
         }
         let key = sqe.data
@@ -1855,8 +1859,9 @@ Ring {
 
     /// Queue a direct CLOSE of one kernel-registered file-table slot.
     /// The caller's original File and its process descriptor stay open.
-    /// Earlier submissions drain first. The slot cannot be used until
-    /// completion, and success leaves it vacant until update_files.
+    /// Apart from other registered CLOSEs, existing work must have
+    /// completed. The slot cannot be used until completion, and success
+    /// leaves it vacant until update_files.
     ///
     /// ```
     /// # use iouring
@@ -1866,9 +1871,13 @@ Ring {
     /// ```
     fn close_registered(&mut self, key: u64, index: usize): Result<(), RingError> {
         self.check_registered_slot(index)?
+        if self.keys.len() != self.closing_files.len() {
+            return Result.Err(RingError.QueueFull)
+        }
         // The UAPI direct CLOSE uses file_index=slot+1 and fd=0, not
-        // IOSQE_FIXED_FILE. No process descriptor is closed or recycled.
-        let mut sqe = submission(key, 19, 0, 2, 0, 0)
+        // IOSQE_FIXED_FILE. Unlike IO_DRAIN, an idle precondition cannot
+        // defer a later cancellation behind a blocked request.
+        let mut sqe = submission(key, 19, 0, 0, 0, 0)
         sqe.file_index = (index + 1) as i32
         self.queue_sqe(sqe)?
         self.closing_slots.insert(index)
@@ -3570,19 +3579,20 @@ test "live Linux io_uring STATX returns file size and reports missing paths" {
     }
 }
 
-test "io_uring direct CLOSE orders earlier work and does not expose a closing or vacant slot" {
+test "io_uring direct CLOSE requires earlier work to finish and hides closing or vacant slots" {
     if os == Os.Linux {
         let mut ring = test_ring()
         ring.registered = 2
         ring.fsync_registered(229, 1)?
+        assert(ring.close_registered(230, 1).err() == Option.Some(RingError.QueueFull))?
+        complete_mock(&ring, 0, 229, 0)
+        let _ = ring.pop()?.unwrap()
         ring.close_registered(230, 1)?
         assert(ring.close_registered(231, 1).err() == Option.Some(RingError.QueueFull))?
         assert(ring.fsync_registered(231, 1).err() == Option.Some(RingError.QueueFull))?
         let sqe = unsafe { *((ring.entries.pointer as CPtr<Sqe>) + 1) }
-        assert_eq((sqe.opcode, sqe.fd, sqe.flags, sqe.file_index), (19, 0, 2, 2))?
-        complete_mock(&ring, 0, 229, 0)
+        assert_eq((sqe.opcode, sqe.fd, sqe.flags, sqe.file_index), (19, 0, 0, 2))?
         complete_mock(&ring, 1, 230, 0)
-        let _ = ring.pop()?.unwrap()
         let _ = ring.pop()?.unwrap()
         assert(ring.fsync_registered(231, 1).err() == Option.Some(RingError.BadSize))?
         ring.close_registered(231, 0)?
@@ -3673,6 +3683,25 @@ test "io_uring SQPOLL publishes once and cannot see staged entries discarded on 
         complete_mock(&ring, 0, 238, 0)
         assert_eq(ring.pop()?.unwrap().user_data, 238)?
         assert(!ring.buffers_pending())?
+    }
+}
+
+test "io_uring SQPOLL reserves submission capacity for cancellation before the poll consumes work" {
+    if os == Os.Linux {
+        let mut options = RingOptions.new()
+        options.sq_poll_idle_ms = Option.Some(1)
+        assert(Ring.with(1, options).err() == Option.Some(RingError.BadSize))?
+        let mut ring = test_ring()
+        ring.settings.flags = SETUP_SQPOLL
+        ring.settings.cq_entries = 8 // Demonstrate that this limit is on submission, not completion.
+        ring.nop(243)?
+        ring.nop(244)?
+        ring.nop(245)?
+        assert(ring.nop(246).err() == Option.Some(RingError.QueueFull))?
+        assert_eq(ring.submit()?, 3)?
+        ring.cancel(246, 243)?
+        assert_eq(ring.submit()?, 1)?
+        assert_eq(ring.staged, 4)?
     }
 }
 

@@ -95,8 +95,8 @@ NUL-containing, empty and oversized paths are rejected before submission.
 result mask. Set `follow_symlinks` to false for information on the final
 symbolic link rather than its target.
 
-`close_registered` queues a direct CLOSE for one registered file slot,
-after older operations finish. It leaves the original process descriptor
+`close_registered` queues a direct CLOSE for one registered file slot
+when earlier non-CLOSE operations have finished. It leaves the original process descriptor
 open and the slot vacant until `update_files` replaces its entry. Direct
 CLOSE requires a kernel with slot support. For unregistered files, use
 `File.close()` after the preceding request returns the file.
@@ -112,7 +112,8 @@ Linux support for nonregistered descriptors in SQPOLL. It creates a
 kernel submission thread that can stay active for the configured idle
 interval. The ring publishes entries only on submit, and wakes a sleeping
 kernel thread when needed. Its return count is newly published requests,
-not operations already consumed by the kernel.
+not operations already consumed by the kernel. A submission slot
+stays available for cancellation even before the poll thread advances.
 
 ### Read benchmark
 

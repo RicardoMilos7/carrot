@@ -23,6 +23,6 @@ fn main() {
             Bluez.on_worker(1000, |central| central.adapters()).err(),
             Option.Some(BluetoothError.Unsupported),
         )
-        println("BLE provider explicitly refused on this host")
+        println("Linux-only BlueZ calls explicitly refused on this host")
     }
 }

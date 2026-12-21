@@ -81,9 +81,9 @@ select it as the I/O backend.
   choose not to follow a final symbolic link. Metadata exposes fields
   selected by the kernel's returned mask and preserves full signed Unix
   seconds with validated fractional nanoseconds.
-- **UR11. Direct close.** A drained CLOSE of a registered file slot asks the
-  kernel to release its reference, without closing the caller's original
-  descriptor. The slot cannot be reused until its CQE, and a vacant slot
+- **UR11. Direct close.** CLOSE of a registered file slot asks the kernel
+  to release its reference without closing the caller's original descriptor.
+  Earlier non-CLOSE work must be completed before staging direct CLOSE. The slot cannot be reused until its CQE, and a vacant slot
   needs a successful registration update before other requests can use it.
 - **UR12. Raw entries.** Unsafe submission uses the same key and queue
   capacity rules and drains one completion per entry. External pointers
@@ -94,7 +94,9 @@ select it as the I/O backend.
   only when nonregistered descriptors are supported. Submit publishes
   the tail, issues the required memory barrier, and wakes a sleeping
   thread if requested by the kernel. SQPOLL reports newly published
-  entries instead of the count synchronously consumed.
+  entries instead of the count synchronously consumed. SQPOLL reserves
+  a submission slot so cancellation does not require the polling thread
+  to have advanced the head yet.
 
 Verification: `carrot test packages/iouring -v` checks the open and bounds
 paths, plus simulated SQ/CQ reservations, kernel field encodings, and
