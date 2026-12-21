@@ -25,3 +25,8 @@ Run the fixture-driven loopback, matching, count and binary replay tests:
 ```sh
 carrot test --offline --lib packages/httpmock
 ```
+
+Fixture saving validates the complete binary body before staging it in the
+destination directory. It publishes only to a new filename; racing recorders
+cannot overwrite one another or expose a partial fixture. A missing parent
+directory is an error, not permission to create a new directory tree.
