@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Gate the native affinity library in both build profiles."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SUFFIX = ".exe" if os.name == "nt" else ""
+MANDATORY = {
+    "core ranges preserve sparse bit positions and reject overflow",
+    "current thread may be restricted to one of its native CPU IDs",
+    "scheduler shared set pins a single worker without changing its count",
+    "scheduler one per core sets distinct native workers before tasks run",
+    "Linux NUMA allocator binds and preserves resized contents when allowed",
+}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--carrot", type=Path, default=ROOT / "target" / "ci" / f"carrot{SUFFIX}")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="carrot-affinity-") as work:
+        env = os.environ | {"CARROT_PACKAGES": str(ROOT / "packages"), "CARROT_TARGET_DIR": str(Path(work) / "target")}
+        for profile in ("debug", "release"):
+            flags = ["--release"] if profile == "release" else []
+            proc = subprocess.run(
+                [str(args.carrot.resolve()), "test", "--offline", "--lib", "--verbose", "--format", "json", "-j1",
+                 *flags, "packages/affinity"],
+                cwd=ROOT, env=env, encoding="utf-8", capture_output=True, timeout=300, check=False,
+            )
+            if proc.returncode:
+                print(proc.stdout, file=sys.stderr, end="")
+                print(proc.stderr, file=sys.stderr, end="")
+                return proc.returncode
+            events = [json.loads(line) for line in proc.stdout.splitlines()]
+            passed = {e["name"] for e in events if e.get("event") == "test_passed"}
+            missing = sorted(MANDATORY - passed)
+            if missing:
+                print(f"{profile}: missing mandatory affinity checks: {missing}", file=sys.stderr)
+                return 1
+            print(f"{profile}: {len(passed)} affinity tests passed")
+            for event in events:
+                for line in event.get("stdout", "").splitlines():
+                    if line.startswith("SKIP "):
+                        print(line)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

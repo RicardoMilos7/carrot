@@ -29,8 +29,9 @@ it on drop.
   errors as a side effect of the Win32 status API.
 - **SR5. Metadata.** `port_info()` augments path enumeration with optional USB
   IDs, serial number, and product text. Linux reads bounded attributes from
-  sysfs, and macOS queries typed IOKit registry properties. No device is
-  opened during metadata lookup. Missing properties stay absent.
+  sysfs, macOS queries typed IOKit registry properties, and Windows joins
+  present SetupAPI port records to the DOS COM names. No device is opened
+  during metadata lookup. Missing properties stay absent.
 - **SR6. Custom-rate verification.** The macOS CI test verifies the SDK's
   ioctl request number, then checks that a PTY either accepts the setting or
   reports refusal while retaining the last successful setting.

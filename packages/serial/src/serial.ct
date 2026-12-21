@@ -9,6 +9,7 @@ priv use macos.termios.termios as DarwinMode
 priv use tempfile
 
 priv use darwin_metadata.enrich_macos
+priv use windows_setupapi.enrich_setupapi
 
 /// Parity configuration for one character.
 ///
@@ -1258,7 +1259,7 @@ test "modem line flags distinguish Unix from Win32" {
     assert_eq(a, b)?
 }
 
-/// A discovered port and its optional Linux USB metadata, owned independently
+/// A discovered port and its optional USB metadata, owned independently
 /// of the driver. Empty fields mean the OS didn't supply a value.
 ///
 /// ```
@@ -1342,7 +1343,7 @@ priv fn read_usb_ids(directory: str, entry: &mut PortInfo): bool {
     false
 }
 
-/// Enumerate ports and attach Linux USB IDs, product text and serial numbers
+/// Enumerate ports and attach USB IDs, product text and serial numbers
 /// when available. Hardware is never opened by this query.
 ///
 /// ```
@@ -1368,6 +1369,8 @@ fn port_info(): Result<List<PortInfo>, IoError> {
     }
     if os == Os.MacOs {
         enrich_macos(&mut output)
+    } else if os == Os.Windows {
+        enrich_setupapi(&mut output)
     }
     Result.Ok(output)
 }

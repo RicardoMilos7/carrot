@@ -42,7 +42,11 @@ there is an explicit OS-reported value.
 host-online logical and physical counts in `topology` are independent of
 process affinity, quotas and throttling. Linux uses sysfs online indexes
 and per-core sibling lists (physical package, die and core IDs are a
-fallback). Darwin uses physical/logical counts and perflevel selectors.
+fallback). When each online CPU has a consistent
+[`cpu_capacity`](https://docs.kernel.org/scheduler/sched-capacity.html),
+the package groups heterogeneous Linux cores by that scheduler metric without
+inferring model or branded P/E labels. Darwin uses physical/logical counts and
+perflevel selectors.
 Win64 parses length-tagged `GetLogicalProcessorInformationEx` records,
 counting each physical core record and the set logical processor mask
 bits. Class numbers and labels are OS-specific.

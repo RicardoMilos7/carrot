@@ -170,6 +170,43 @@ priv fn core_identity<F: Fn(str): Option<String>>(base: str, read: &F): Option<S
     Option.Some(format("{a}:{b}:{c}"))
 }
 
+// The Linux scheduler's normalized capacity is an OS-local class, not
+// an architectural P/E label or a frequency reading. An incomplete or
+// contradictory report does not describe the whole machine.
+priv fn linux_core_class(
+    classes: &mut List<CoreClass>,
+    core: str,
+    capacity: usize,
+    seen: &mut Map<String, usize>,
+): bool {
+    let owned = core.to_string()
+    let fresh = match seen.get(&owned) {
+        Option.Some(previous) => {
+            if *previous != capacity {
+                return false
+            }
+            false
+        }
+        Option.None => true,
+    }
+    if fresh {
+        let _ = seen.insert(owned, capacity)
+    }
+    for i in 0..classes.len() {
+        if classes[i].class == capacity {
+            classes[i].logical_cores = Option.Some(classes[i].logical_cores.unwrap_or(0) + 1)
+            if fresh {
+                classes[i].physical_cores += 1
+            }
+            return true
+        }
+    }
+    classes.push(
+        CoreClass { class: capacity, label: Option.None, physical_cores: 1, logical_cores: Option.Some(1) },
+    )
+    true
+}
+
 priv fn linux_topology<F: Fn(str): Option<String>>(root: str, read: F): Topology {
     let mut top = Topology.empty()
     let online_path = format("{root}/online")
@@ -178,13 +215,33 @@ priv fn linux_topology<F: Fn(str): Option<String>>(root: str, read: F): Topology
     top.online_logical_cores = Option.Some(cpus.len())
     let mut cores = Set<String>.new()
     let mut complete = true
+    let mut capacity_complete = true
+    let mut capacity_by_core = Map<String, usize>.new()
     let mut caches = Set<String>.new()
     for cpu in cpus.into_iter() {
         let base = format("{root}/cpu{cpu}")
         if let Option.Some(key) = core_identity(base.as_str(), &read) {
+            if capacity_complete {
+                let path = format("{base}/cpu_capacity")
+                if let Option.Some(value) = read(path.as_str()) {
+                    if let Option.Some(capacity) = positive(value.as_str()) {
+                        capacity_complete = linux_core_class(
+                            &mut top.classes,
+                            key.as_str(),
+                            capacity,
+                            &mut capacity_by_core,
+                        )
+                    } else {
+                        capacity_complete = false
+                    }
+                } else {
+                    capacity_complete = false
+                }
+            }
             let _ = cores.insert(key)
         } else {
             complete = false
+            capacity_complete = false
         }
         for slot in 0..MAX_CACHE_SLOTS {
             let dir = format("{base}/cache/index{slot}")
@@ -221,6 +278,11 @@ priv fn linux_topology<F: Fn(str): Option<String>>(root: str, read: F): Topology
     if complete && !cores.is_empty() {
         top.physical_cores = Option.Some(cores.len())
     }
+    if capacity_complete && top.classes.len() > 1 {
+        top.classes.sort_by(|a, b| a.class.cmp(&b.class))
+    } else {
+        top.classes.clear()
+    }
     top
 }
 
@@ -231,6 +293,9 @@ priv fn mock_read(key: str): Option<String> {
     if key.ends_with("/topology/core_cpus_list") {
         let group = if key.starts_with("/fixture/cpu2/") { "2" } else { "0-1" }
         return Option.Some(group.to_string())
+    }
+    if key.ends_with("/cpu_capacity") {
+        return Option.Some(if key.starts_with("/fixture/cpu2/") { "1024".to_string() } else { "768".to_string() })
     }
     if key.contains("/cache/index0/") {
         if key.ends_with("/type") {
@@ -257,6 +322,13 @@ test "Linux topology deduplicates SMT siblings and shared caches" {
     let topo = linux_topology("/fixture", mock_read)
     assert_eq(topo.online_logical_cores, Option.Some(3))?
     assert_eq(topo.physical_cores, Option.Some(2))?
+    assert_eq(topo.classes.len(), 2)?
+    assert_eq(topo.classes[0].class, 768)?
+    assert_eq(topo.classes[0].physical_cores, 1)?
+    assert_eq(topo.classes[0].logical_cores, Option.Some(2))?
+    assert_eq(topo.classes[1].class, 1024)?
+    assert_eq(topo.classes[1].physical_cores, 1)?
+    assert_eq(topo.classes[1].logical_cores, Option.Some(1))?
     assert_eq(topo.caches.len(), 1)?
     assert_eq(
         topo.caches[0],
@@ -277,4 +349,24 @@ test "sparse CPU masks, malformed ranges and bounded cache size" {
     assert(cpu_list("0-999999").is_none())?
     assert_eq(linux_cache_size("128M\n"), Option.Some(134217728))?
     assert(linux_cache_size("99999999999999999999999K").is_none())?
+}
+
+test "incomplete or conflicting Linux capacity data never invents core classes" {
+    let incomplete = linux_topology("/fixture", |path|: Option<String> {
+        if path == "/fixture/cpu1/cpu_capacity" {
+            Option.None
+        } else {
+            mock_read(path)
+        }
+    })
+    let conflict = linux_topology("/fixture", |path|: Option<String> {
+        if path == "/fixture/cpu1/cpu_capacity" {
+            Option.Some("512".to_string())
+        } else {
+            mock_read(path)
+        }
+    })
+    assert(incomplete.classes.is_empty())?
+    assert(conflict.classes.is_empty())?
+    assert_eq(conflict.physical_cores, Option.Some(2))?
 }

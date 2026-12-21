@@ -40,10 +40,16 @@ BlueZ central.
   BlueZ may coalesce radio reports. Adapter-local Connected transitions are
   separate events and do not depend on the advertisement filter. A full
   event queue terminates with `Limit`; stop releases this scan only.
-- **BTLE7. Not shipped.** Windows/macOS providers and task parking for the
-  older synchronous method APIs remain follow-ups.
+- **BTLE7. Task dispatch.** `Bluez.on_worker` runs ordinary method operations
+  against a new, worker-owned bus and returns the result through a channel.
+  The caller parks while the worker is in an OS call. Direct calls on an
+  existing `Bluez` still use their synchronous contract.
+- **BTLE8. Not shipped.** Windows/macOS providers and native virtual-controller
+  integration remain follow-ups.
 
 Verification: `carrot test packages/bluetooth` covers AD, UUIDs, and path bounds.
-`packages/bluetooth/fixtures/check_mock.sh carrot` uses real sd-bus messaging
-against a synthetic BlueZ service on container loopback. It never uses the
-system bus or a radio.
+`python3 tests/check_bluetooth.py --carrot carrot` verifies the host boundary.
+On Linux, `--require-private-bus` also demands real sd-bus messaging against a
+synthetic BlueZ service on container loopback. This fixture uses no system bus
+or controller. Physical discovery, connect, and optional Battery Level read
+only run on Linux when an explicit `CARROT_TEST_BLUETOOTH` address is supplied.

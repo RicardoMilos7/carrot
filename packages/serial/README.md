@@ -9,7 +9,7 @@ implement the standard interfaces and use their configured timeouts.
 
 Set exclusivity when opening. Only explicit tty paths are accepted; the OS
 still enforces device permissions. Windows requires exclusive opening.
-`port_info()` reads optional USB metadata from Linux sysfs and the
+`port_info()` reads optional USB metadata from Linux sysfs, Windows SetupAPI, and the
 [macOS IOKit registry](https://developer.apple.com/library/archive/documentation/DeviceDrivers/Conceptual/WorkingWSerial/WWSerial_SerialDevs/SerialDevices.html).
 Linux uses termios2 for custom rates; macOS requests custom rates through
 IOSSIOSPEED. These require support from the serial driver. The PTY regressions verify traffic

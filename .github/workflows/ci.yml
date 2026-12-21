@@ -645,6 +645,10 @@ jobs:
       - name: Check JSON-RPC over real stdio pipes
         if: matrix.part == 'tools-pkg-net'
         run: python tests/check_jsonrpc_stdio.py
+      - name: Verify the native BlueZ client over a private D-Bus service
+        if: matrix.part == 'tools-pkg-net'
+        timeout-minutes: 8
+        run: python3 tests/check_bluetooth.py --carrot target/ci/carrot --require-private-bus
       # The `proxy` official package (issue #553; spec/proxy.md): HTTP CONNECT, SOCKS5/SOCKS4a, proxy env.
       - name: Check the proxy package
         if: matrix.part == 'tools-pkg-net'
@@ -670,6 +674,9 @@ jobs:
       - name: Check native serial ports and reactor behavior
         if: matrix.part == 'tools-pkg-native'
         run: python tests/check_serial.py
+      - name: Check calling-thread, scheduler, and NUMA affinity
+        if: matrix.part == 'tools-pkg-native'
+        run: python tests/check_affinity.py
       # The `audio` official package (issue #627; spec/audio.md): codecs, conversion, DSP, real-time callbacks, playback/capture.
       - name: Check the audio package
         if: matrix.part == 'tools-pkg-native'
@@ -1464,6 +1471,10 @@ jobs:
       - name: Check JSON-RPC over real stdio pipes
         if: matrix.part == 'tools-pkg-net'
         run: python tests/check_jsonrpc_stdio.py
+      - name: Verify the Bluetooth platform probe
+        if: matrix.part == 'tools-pkg-net'
+        timeout-minutes: 4
+        run: python3 tests/check_bluetooth.py --carrot target/ci/carrot
       # The `proxy` official package (issue #553; spec/proxy.md): HTTP CONNECT, SOCKS5/SOCKS4a, proxy env.
       - name: Check the proxy package
         if: matrix.part == 'tools-pkg-net'
@@ -1490,6 +1501,9 @@ jobs:
       - name: Check native serial ports and reactor behavior
         if: matrix.part == 'tools-pkg-native'
         run: python tests/check_serial.py
+      - name: Check calling-thread, scheduler, and NUMA affinity
+        if: matrix.part == 'tools-pkg-native'
+        run: python tests/check_affinity.py
       # The `audio` official package (issue #627; spec/audio.md): codecs, conversion, DSP, real-time callbacks, playback/capture.
       - name: Check the audio package
         if: matrix.part == 'tools-pkg-native'
@@ -2343,6 +2357,10 @@ jobs:
       - name: Check JSON-RPC over real stdio pipes
         if: matrix.part == 'tools-pkg-net'
         run: python tests/check_jsonrpc_stdio.py
+      - name: Verify the Bluetooth platform probe
+        if: matrix.part == 'tools-pkg-net'
+        timeout-minutes: 4
+        run: python tests/check_bluetooth.py --carrot target/ci/carrot.exe
       # The `proxy` official package (issue #553; spec/proxy.md): HTTP CONNECT, SOCKS5/SOCKS4a, proxy env.
       - name: Check the proxy package
         if: matrix.part == 'tools-pkg-net'
@@ -2375,6 +2393,9 @@ jobs:
       - name: Check native serial ports and reactor behavior
         if: matrix.part == 'tools-pkg-native'
         run: python tests/check_serial.py
+      - name: Check calling-thread, scheduler, and NUMA affinity
+        if: matrix.part == 'tools-pkg-native'
+        run: python tests/check_affinity.py
       # The `audio` official package (issue #627; spec/audio.md): codecs, conversion, DSP, real-time callbacks, playback/capture.
       - name: Check the audio package
         if: matrix.part == 'tools-pkg-native'

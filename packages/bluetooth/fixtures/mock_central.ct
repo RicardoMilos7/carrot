@@ -6,6 +6,14 @@ use bluetooth
 fn main(): Result<()> {
     let args = env.args()
     assert_eq(args.len(), 2)
+    task.set_workers(1)
+    let library_path = args[1].clone()
+    let checked = task
+        .spawn(|| {
+            unsafe { bluetooth.Bluez.on_worker_library(library_path.as_str(), 1000, |central| central.adapters()) }
+        })
+        .join()?
+    assert_eq(checked.len(), 1)
     let source = unsafe { bluetooth.Bluez.open_library(args[1].as_str(), 1000) }?
     let adapters = source.adapters()?
     assert_eq(adapters.len(), 1)

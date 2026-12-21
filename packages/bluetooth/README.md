@@ -26,13 +26,19 @@ the subscription and report its final status, including queue overflow.
 Use `Bluez.scan_events` to receive filtered live advertisement updates and
 adapter-local connection/disconnection events. BlueZ may coalesce radio
 packets, so an event represents its latest cached advertising properties.
-The older synchronous methods still block their calling worker.
-macOS/Windows central providers are not included yet (#1346).
+The older synchronous methods still block their calling worker; use
+`Bluez.on_worker` to run a task-parking sequence of those operations on a
+dedicated, privately opened bus. macOS/Windows central providers are not
+included yet (#1346).
 
 - [BlueZ adapter and discovery API](https://github.com/bluez/bluez/blob/master/doc/org.bluez.Adapter.rst)
 - [systemd sd-bus message API](https://www.freedesktop.org/software/systemd/man/latest/sd_bus_message_read_basic.html)
 
-Run `carrot test packages/bluetooth` for the portable fixtures. On Linux,
-`packages/bluetooth/fixtures/check_mock.sh carrot` starts a synthetic BlueZ
-service on an isolated loopback bus to check the native method and codec
-round-trip. It never uses the real system bus or a radio.
+Run `carrot test packages/bluetooth` for portable decoding and API examples.
+Use `python3 tests/check_bluetooth.py --carrot carrot` for the host probe;
+add `--release` for that profile. On Linux, add `--require-private-bus` to
+require the synthetic BlueZ service on an isolated loopback bus. By default,
+the validator never uses the system bus or a radio. Linux developers can
+explicitly set `CARROT_TEST_BLUETOOTH` to a test peripheral's six-octet address
+to scan for and read that device's Battery Level, if available. The private
+bus does not emulate a Bluetooth controller.

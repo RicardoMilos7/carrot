@@ -1086,6 +1086,44 @@ priv fn scan_stream(
     }
 }
 
+priv fn run_central<T: Send, F: FnOnce(&Bluez): Result<T, BluetoothError> + Send>(
+    library: Option<String>,
+    timeout_ms: u32,
+    operation: F,
+    finished: Channel<Result<T, BluetoothError>>,
+) {
+    let source = if let Option.Some(path) = library {
+        unsafe { Bluez.open_library(path.as_str(), timeout_ms) }
+    } else {
+        Bluez.open(timeout_ms)
+    }
+    let outcome = match source {
+        Result.Ok(central) => operation(&central),
+        Result.Err(why) => Result.Err(why),
+    }
+    let _ = finished.try_send(outcome)
+    finished.close()
+}
+
+priv fn central_worker<T: Send, F: FnOnce(&Bluez): Result<T, BluetoothError> + Send>(
+    library: Option<String>,
+    timeout_ms: u32,
+    operation: F,
+): Result<T, BluetoothError> {
+    if os != Os.Linux {
+        return Result.Err(BluetoothError.Unsupported)
+    }
+    if timeout_ms == 0 || timeout_ms > 60000 {
+        return Result.Err(BluetoothError.InvalidInput)
+    }
+    let finished = Channel<Result<T, BluetoothError>>.bounded(1)
+    let worker_finished = finished.clone()
+    let native = spawn(|| run_central(library, timeout_ms, operation, worker_finished))
+    let result = finished.recv() orelse Result.Err(BluetoothError.InvalidReply)
+    native.join()
+    result
+}
+
 /// A Linux central connection to the BlueZ service. No bus connection is
 /// created merely by importing the package.
 ///
@@ -1331,6 +1369,40 @@ priv fn objects(reply: &Message): Result<List<Object>, BluetoothError> {
 }
 
 Bluez {
+    /// Runs one central operation or a sequence of operations on a dedicated
+    /// OS thread. The calling task parks until the owned result is ready. The
+    /// worker opens its own bus and does not share it with another thread.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, Bluez, Object}
+    /// fn adapters_in_task(): Result<List<Object>, BluetoothError> {
+    ///     Bluez.on_worker(1000, |central| central.adapters())
+    /// }
+    /// ```
+    fn on_worker<T: Send, F: FnOnce(&Bluez): Result<T, BluetoothError> + Send>(
+        timeout_ms: u32,
+        operation: F,
+    ): Result<T, BluetoothError> {
+        central_worker(Option.None, timeout_ms, operation)
+    }
+
+    /// The task-parking worker entry using a caller-supplied sd-bus library.
+    /// The caller must vouch for the library ABI and trust.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, Bluez, Object}
+    /// fn adapters_in_task(library: str): Result<List<Object>, BluetoothError> {
+    ///     unsafe { Bluez.on_worker_library(library, 1000, |central| central.adapters()) }
+    /// }
+    /// ```
+    unsafe fn on_worker_library<T: Send, F: FnOnce(&Bluez): Result<T, BluetoothError> + Send>(
+        library: str,
+        timeout_ms: u32,
+        operation: F,
+    ): Result<T, BluetoothError> {
+        central_worker(Option.Some(library.to_string()), timeout_ms, operation)
+    }
+
     /// Linux only, using the system libsystemd and the system D-Bus service.
     /// No radio operation is initiated by opening the bus connection.
     ///

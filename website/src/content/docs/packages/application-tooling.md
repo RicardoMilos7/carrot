@@ -157,5 +157,6 @@ advertised data when available, and GATT results include characteristic flags an
 Use `Bluez.scan_events` for filtered advertisement updates and adapter-local connection events, or
 `Bluez.notifications` for characteristic value updates on a connected device. Both use bounded task-parking
 streams and `stop()` releases their respective session. BlueZ can coalesce radio packets before reporting
-advertisement changes.
+advertisement changes. For ordinary GATT calls from a task, use `Bluez.on_worker` so calls run on a worker-owned bus.
+The native Bluetooth central provider is Linux-only; other hosts explicitly report that it is unavailable.
 A successful cross-target check does not imply the hardware or permissions are available on a host.
