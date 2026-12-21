@@ -68,3 +68,15 @@ BlueZ central.
   LE advertisement/GATT read/write/notification against a private BlueZ daemon.
   It does not configure controllers or the daemon. Physical tests are explicit
   and use the platform's documented fixture.
+
+- **BTLE11. Portable scan.** `Scan.start` selects the native scan stream for
+  a local `AdapterInfo`. Linux selects the given HCI adapter; Windows and
+  macOS use the OS-managed central. A common filter bound is 64 service UUIDs
+  and a NUL-free 248-byte name prefix. The queue holds 1–256 events. Startup
+  accepts 1–30,000 milliseconds without setting a lifetime limit. A Windows
+  startup wait that expires requests cleanup without releasing live COM
+  objects from the calling thread. `recv_timeout` distinguishes `Empty`
+  from a drained `Closed`; `stop` returns the provider's final status.
+  Reports keep the native peer identifier and owned advertisement data,
+  with absent fields left unknown. Adapter-local scan connection events are
+  BlueZ-only; other providers emit these on active GATT connections.

@@ -56,6 +56,10 @@ def main():
             [tool, "run", "--offline", *profile, str(FIXTURES / "platform_probe.ct")],
             cwd=work, env=env, check=True,
         )
+        subprocess.run(
+            [tool, "test", "--offline", "--lib", "-j1", *profile, str(ROOT / "packages" / "bluetooth"), "portable scan"],
+            cwd=work, env=env, check=True, timeout=180,
+        )
         if platform.system() == "Linux":
             subprocess.run(
                 [sys.executable, str(FIXTURES / "test_virtual_gate.py")], cwd=work, env=env, check=True, timeout=10,

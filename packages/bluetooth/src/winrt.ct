@@ -1232,29 +1232,8 @@ priv c fn winrt_delegate_query(raw: Raw, iid: CPtr<Guid>, out: CPtr<Raw>): i32 {
     }
 }
 
-priv fn scan_filter_valid(filter: &ScanFilter): bool {
-    if filter.services.len() > 64 {
-        return false
-    }
-    if let Option.Some(prefix) = filter.name_prefix {
-        return prefix.len() <= 248 && !prefix.as_bytes().contains(&0)
-    }
-    true
-}
-
 priv fn scan_matches(filter: &ScanFilter, advertisement: &Advertisement): bool {
-    if let Option.Some(prefix) = filter.name_prefix {
-        if !prefix.is_empty() {
-            if let Option.Some(name) = advertisement.name {
-                if !name.starts_with(prefix.as_str()) {
-                    return false
-                }
-            } else {
-                return false
-            }
-        }
-    }
-    filter.services.is_empty() || filter.services.iter().any(|id| advertisement.service_uuids.contains(&id))
+    filter.matches_fields(&advertisement.name, advertisement.service_uuids.as_slice())
 }
 
 priv unsafe fn hstring_text(api: WinRt, object: Raw, slot: usize): Result<Option<String>, BluetoothError> {
@@ -1585,6 +1564,9 @@ priv fn scan_worker(
     control: &Channel<()>,
     ready: &Channel<()>,
 ): Result<(), BluetoothError> {
+    if control.is_closed() {
+        return Result.Ok(())
+    }
     let library = Library.open_system("combase.dll").map_err(|why| BluetoothError.NativeUnavailable(format("{why}")))?
     let api = unsafe { load_winrt(&library) }?
     let _apartment = unsafe { new_apartment(api) }?
@@ -1615,6 +1597,9 @@ priv fn scan_worker(
     let mut stopped = unsafe {
         register(&watcher.native, 21, delegate(IID_DELEGATE_STOPPED, EventOutput.ScanEnded, faults.clone())?)?
     }
+    if control.is_closed() {
+        return Result.Ok(())
+    }
     unsafe {
         let start = method(watcher.native.value, 17) as c fn(Raw): i32
         checked_hresult(start(watcher.native.value), "start Windows LE scan")?
@@ -1643,6 +1628,58 @@ priv fn scan_worker(
     stop
 }
 
+priv fn await_scan_ready(
+    ready: &Channel<()>,
+    finished: &Channel<Result<(), BluetoothError>>,
+    control: &Channel<()>,
+    output: &Channel<WinrtAdvertisement>,
+    timeout: Option<Duration>,
+): Result<(), BluetoothError> {
+    let startup = if let Option.Some(budget) = timeout {
+        match ready.recv_timeout(budget) {
+            TryRecv.Value(()) => true,
+            TryRecv.Closed => false,
+            TryRecv.Empty => {
+                // The native worker owns COM even if the startup call has
+                // not returned. Signal stop so it tears down when it does.
+                control.close()
+                output.close()
+                return Result.Err(BluetoothError.NativeUnavailable("Windows LE scan startup timed out".to_string()))
+            }
+        }
+    } else {
+        ready.recv().is_some()
+    }
+    if startup {
+        return Result.Ok(())
+    }
+    match finished.recv() {
+        Option.Some(Result.Err(why)) => Result.Err(why),
+        _ => Result.Err(BluetoothError.InvalidReply),
+    }
+}
+
+test "portable scan WinRT startup preserves errors and requests owned teardown on timeout" {
+    let ready = Channel<()>.bounded(1)
+    let finished = Channel<Result<(), BluetoothError>>.bounded(1)
+    let control = Channel<()>.bounded(1)
+    let output = Channel<WinrtAdvertisement>.bounded(1)
+    assert(ready.send(()).is_ok())?
+    assert(await_scan_ready(&ready, &finished, &control, &output, Option.Some(Duration.zero())).is_ok())?
+    assert(!control.is_closed() && !output.is_closed())?
+    let result = await_scan_ready(&ready, &finished, &control, &output, Option.Some(Duration.zero()))
+    assert(
+        result.err() == Option.Some(BluetoothError.NativeUnavailable("Windows LE scan startup timed out".to_string())),
+    )?
+    assert(control.is_closed() && output.is_closed())?
+    // A native startup failure returns the real error, not a second timeout.
+    assert(finished.send(Result.Err(BluetoothError.AccessDenied("test permission".to_string()))).is_ok())?
+    finished.close()
+    ready.close()
+    let result = await_scan_ready(&ready, &finished, &control, &output, Option.Some(Duration.zero()))
+    assert(result.err() == Option.Some(BluetoothError.AccessDenied("test permission".to_string())))?
+}
+
 WinrtScan {
     /// Start active scanning. Names match a case-sensitive prefix and a
     /// non-empty service list matches any advertised UUID. A full queue is
@@ -1655,10 +1692,24 @@ WinrtScan {
     /// }
     /// ```
     fn start(filter: ScanFilter, capacity: usize): Result<WinrtScan, BluetoothError> {
+        WinrtScan.start_inner(filter, capacity, Option.None)
+    }
+
+    priv fn start_with_timeout(filter: ScanFilter, capacity: usize, timeout_ms: u32): Result<
+        WinrtScan,
+        BluetoothError,
+    > {
+        WinrtScan.start_inner(filter, capacity, Option.Some(Duration.from_millis(timeout_ms as u64)))
+    }
+
+    priv fn start_inner(filter: ScanFilter, capacity: usize, timeout: Option<Duration>): Result<
+        WinrtScan,
+        BluetoothError,
+    > {
         if os != Os.Windows {
             return Result.Err(BluetoothError.Unsupported)
         }
-        if !scan_filter_valid(&filter) || capacity == 0 || capacity > 1024 {
+        if !filter.valid() || capacity == 0 || capacity > 1024 {
             return Result.Err(BluetoothError.InvalidInput)
         }
         let output = Channel<WinrtAdvertisement>.bounded(capacity)
@@ -1676,12 +1727,7 @@ WinrtScan {
             worker_ready.close()
             worker_output.close()
         })
-        if ready.recv().is_none() {
-            match finished.recv() {
-                Option.Some(Result.Err(why)) => return Result.Err(why),
-                _ => return Result.Err(BluetoothError.InvalidReply),
-            }
-        }
+        await_scan_ready(&ready, &finished, &control, &output, timeout)?
         Result.Ok(WinrtScan { output, control, finished })
     }
 
@@ -1706,10 +1752,14 @@ WinrtScan {
     /// }
     /// ```
     fn next_for(&self, timeout_ms: u32): Option<WinrtAdvertisement> {
-        match self.output.recv_timeout(Duration.from_millis(timeout_ms as u64)) {
+        match self.recv_timeout(Duration.from_millis(timeout_ms as u64)) {
             TryRecv.Value(value) => Option.Some(value),
             _ => Option.None,
         }
+    }
+
+    priv fn recv_timeout(&self, timeout: Duration): TryRecv<WinrtAdvertisement> {
+        self.output.recv_timeout(timeout)
     }
 
     /// Stop the watcher and report its final asynchronous status.

@@ -93,12 +93,14 @@ ScanFilter {
     /// }
     /// ```
     fn matches(&self, device: &Object): bool {
-        if device.interface_name != "org.bluez.Device1" {
-            return false
-        }
+        device.interface_name == "org.bluez.Device1"
+            && self.matches_fields(&device.name, device.service_uuids.as_slice())
+    }
+
+    priv fn matches_fields(&self, reported_name: &Option<String>, reported_services: [Uuid]): bool {
         if let Option.Some(prefix) = self.name_prefix {
             if !prefix.is_empty() {
-                if let Option.Some(name) = device.name {
+                if let Option.Some(name) = *reported_name {
                     if !name.starts_with(prefix.as_str()) {
                         return false
                     }
@@ -107,7 +109,7 @@ ScanFilter {
                 }
             }
         }
-        self.services.is_empty() || self.services.iter().any(|id| device.service_uuids.contains(&id))
+        self.services.is_empty() || self.services.iter().any(|id| reported_services.contains(&id))
     }
 
     priv fn valid(&self): bool {

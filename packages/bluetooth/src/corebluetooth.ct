@@ -1104,18 +1104,7 @@ priv unsafe fn scoped(objc: Objc, object: Handle, drop_name: str): ScopedObject 
 }
 
 priv fn matches_report(filter: &ScanFilter, report: &CoreBluetoothAdvertisement): bool {
-    if let Option.Some(prefix) = filter.name_prefix {
-        if !prefix.is_empty() {
-            if let Option.Some(name) = report.data.name {
-                if !name.starts_with(prefix.as_str()) {
-                    return false
-                }
-            } else {
-                return false
-            }
-        }
-    }
-    filter.services.is_empty() || filter.services.iter().any(|id| report.data.service_uuids.contains(&id))
+    filter.matches_fields(&report.data.name, report.data.service_uuids.as_slice())
 }
 
 priv unsafe fn run_central_scan(
@@ -1258,13 +1247,6 @@ CoreBluetoothScan {
     }
 }
 
-priv fn valid_scan_filter(filter: &ScanFilter): bool {
-    if let Option.Some(prefix) = filter.name_prefix {
-        return prefix.len() <= 248 && !prefix.as_bytes().contains(&0)
-    }
-    true
-}
-
 CoreBluetooth {
     /// Observe advertisements over a dedicated native worker. The startup
     /// timeout is bounded; use the returned stream to wait for reports or stop.
@@ -1280,14 +1262,10 @@ CoreBluetooth {
         if os != Os.MacOs {
             return Result.Err(BluetoothError.Unsupported)
         }
-        if timeout_ms == 0
-            || timeout_ms > 30000
-            || capacity == 0
-            || capacity > MAX_SCAN_EVENTS
-            || filter.services.len() > 64 {
+        if timeout_ms == 0 || timeout_ms > 30000 || capacity == 0 || capacity > MAX_SCAN_EVENTS {
             return Result.Err(BluetoothError.InvalidInput)
         }
-        if !valid_scan_filter(&filter) {
+        if !filter.valid() {
             return Result.Err(BluetoothError.InvalidInput)
         }
         let output = Channel<CoreBluetoothAdvertisement>.bounded(capacity)

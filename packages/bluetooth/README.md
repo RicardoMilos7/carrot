@@ -6,6 +6,42 @@ element lengths, and skips unknown data types. The complete name takes
 precedence over a shortened name. Service and manufacturer data are owned
 bytes; conversion to text is only applied to the advertised name.
 
+## Scan from a task
+
+`bluetooth.Scan` gives Linux, Windows, and macOS one discovery API. Pass a
+selected record from `bluetooth.adapters(timeout_ms)`. On Linux it selects a
+BlueZ adapter; on Windows and macOS the OS watcher owns adapter selection.
+The name filter is a case-sensitive prefix and a nonempty service filter
+matches any listed advertised UUID. `recv_timeout` distinguishes no report
+within the interval (`Empty`) from a finished stream (`Closed`); call `stop`
+to get any terminal error, including queue overflow.
+
+```carrot
+use std.channel.TryRecv
+use bluetooth.{AdapterInfo, BluetoothError, Scan, ScanEvent, ScanFilter, ScanReport, uuid16}
+
+fn first_battery_report(adapter: &AdapterInfo): Result<Option<ScanReport>, BluetoothError> {
+    let filter = ScanFilter { name_prefix: Option.None, services: List.from([uuid16(0x180f)]) }
+    let scan = Scan.start(adapter, filter, 2000, 32)?
+    let found = match scan.recv_timeout(time.Duration.from_secs(1)) {
+        TryRecv.Value(ScanEvent.Advertisement(report)) => Option.Some(report),
+        _ => Option.None,
+    }
+    scan.stop()?
+    Result.Ok(found)
+}
+```
+
+The report keeps the native `PeripheralId`: a BlueZ object path for
+`Bluez.connect`, a WinRT address with its address type for
+`WinrtDevice.with_device`, or a CoreBluetooth UUID for `CoreBluetooth.connect`.
+`ScanReport.address()` is optional and is never a substitute for the native
+identifier. BlueZ can emit link transitions in the scan stream; WinRT and
+CoreBluetooth emit link transitions on their connection sessions instead.
+A report may reflect coalesced OS data, not a unique over-the-air packet.
+
+## Linux BlueZ
+
 Use `bluetooth.adapters(timeout_ms)` for worker-backed adapter state. The Linux
 `Bluez` central loads the system sd-bus library at runtime. It can
 snapshot adapters and known devices, start/stop an LE discovery session,

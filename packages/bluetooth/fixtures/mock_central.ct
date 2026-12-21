@@ -88,12 +88,15 @@ fn main(): Result<()> {
     stream.stop()?
     source.disconnect(devices[0].path.as_str())?
     source.stop_scan(adapters[0].path.as_str())?
-    let scan = unsafe {
-        bluetooth.Bluez.scan_events_library(args[1].as_str(), adapters[0].path.as_str(), selected, 1000, 4)
-    }?
+    let scan = bluetooth.Scan.from_bluez(
+        unsafe { bluetooth.Bluez.scan_events_library(args[1].as_str(), adapters[0].path.as_str(), selected, 1000, 4) }?,
+    )
     match scan.recv_timeout(time.Duration.from_secs(1)) {
-        TryRecv.Value(bluetooth.DeviceEvent.Advertisement(found)) => {
-            assert_eq(found.path, devices[0].path)
+        TryRecv.Value(bluetooth.ScanEvent.Advertisement(found)) => {
+            assert(found.id == bluetooth.PeripheralId.Bluez(devices[0].path.clone()))
+            assert_eq(found.address(), devices[0].address.clone())
+            assert_eq(found.tx_power_dbm, Option.Some(-12))
+            assert_eq(found.connectable, Option.None)
             assert_eq(found.rssi, Option.Some(-42))
             assert_eq(found.manufacturer_data[0].company, 0x004c)
         }
@@ -101,16 +104,16 @@ fn main(): Result<()> {
     }
     source.connect(devices[0].path.as_str())?
     match scan.recv_timeout(time.Duration.from_secs(1)) {
-        TryRecv.Value(bluetooth.DeviceEvent.Connection { path, connected }) => {
-            assert_eq(path, devices[0].path)
+        TryRecv.Value(bluetooth.ScanEvent.Connection { id, connected }) => {
+            assert(id == bluetooth.PeripheralId.Bluez(devices[0].path.clone()))
             assert(connected)
         }
         _ => panic("did not receive the connection event"),
     }
     source.disconnect(devices[0].path.as_str())?
     match scan.recv_timeout(time.Duration.from_secs(1)) {
-        TryRecv.Value(bluetooth.DeviceEvent.Connection { path, connected }) => {
-            assert_eq(path, devices[0].path)
+        TryRecv.Value(bluetooth.ScanEvent.Connection { id, connected }) => {
+            assert(id == bluetooth.PeripheralId.Bluez(devices[0].path.clone()))
             assert(!connected)
         }
         _ => panic("did not receive the disconnection event"),

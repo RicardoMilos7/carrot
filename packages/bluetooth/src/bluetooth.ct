@@ -13,6 +13,7 @@ use corebluetooth.{
     CoreBluetoothScan,
     CoreBluetoothWriteLimits,
 }
+use discovery.{PeripheralId, Scan, ScanEvent, ScanReport}
 use winrt.{
     WinrtAddress,
     WinrtAddressType,
