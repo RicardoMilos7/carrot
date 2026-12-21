@@ -13,8 +13,10 @@ semantics and a bounded buffer, preserving the file cursor. It reports
 `zero_copy: false`. Use `send_file_kernel` to prefer native sendfile on
 Linux or macOS and wait through reactor readiness on a full socket. Windows
 uses [Winsock TransmitFile](https://learn.microsoft.com/en-us/windows/win32/api/mswsock/nf-mswsock-transmitfile)
-with an explicit offset and a reaped overlapped operation; unsupported
-providers use the buffered path.
+with an explicit offset and a reaped overlapped operation. It restores the
+CRT file cursor after completion or error. Like a normal socket write,
+completion means Winsock accepted the bytes, not that the peer read or
+acknowledged them. Unsupported providers use the buffered path.
 Linux uses a thread-local SIGPIPE mask; macOS ensures the stream has
 `SO_NOSIGPIPE` enabled. Partial Darwin progress is counted even when
 the syscall reports interruption or backpressure. Here, `zero_copy`

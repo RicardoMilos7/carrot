@@ -16,6 +16,9 @@ struct WinGuid : C {
 
 type Transmit = c fn(i64, i64, u32, u32, CPtr<OVERLAPPED>, CPtr<CVoid>, u32): i32
 
+// Complete once Winsock accepts the bytes, like a normal socket write.
+priv const TF_WRITE_BEHIND: u32 = 4
+
 c {
     fn CloseHandle(handle: i64): i32
     fn _get_osfhandle(descriptor: i32): isize
@@ -111,16 +114,40 @@ fn send_windows(
         return Result.Ok(Option.None)
     }
     let remaining = length.min((size as u64).saturating_sub(offset))
+    if remaining == 0 {
+        return Result.Ok(Option.Some(Transfer { bytes: 0, zero_copy: false }))
+    }
+
+    // The CRT handle was opened synchronously. TransmitFile ignores the
+    // OVERLAPPED offset on these handles; set and restore their position.
+    let original = file.seek(SeekFrom.Current(0))?
+    let result = unsafe { send_positioned(descriptor, handle, transmit, file, offset, remaining, timeout) }
+    let restored = file.seek(SeekFrom.Start(original))
+    let transfer = result?
+    let _ = restored?
+    Result.Ok(transfer)
+}
+
+priv fn send_positioned(
+    descriptor: i64,
+    handle: i64,
+    transmit: Transmit,
+    file: &mut File,
+    offset: u64,
+    remaining: u64,
+    timeout: Option<Duration>,
+): Result<Option<Transfer>, IoError> {
     let start = Instant.now()
     let mut sent: u64 = 0
     while sent < remaining {
+        let position = offset + sent
+        let _ = file.seek(SeekFrom.Start(position))?
         let duration = remaining_timeout(start, timeout)?
         let handle_event = unsafe { CreateEventW(CPtr.null(), 1, 0, CPtr.null()) }
         if handle_event == 0 {
             return Result.Err(failure(IoErrorKind.Other, Option.None))
         }
         let event = SendEvent { handle: handle_event }
-        let position = offset + sent
         let amount = (remaining - sent).min(16 * 1024 * 1024) as u32
         let mut operation = OVERLAPPED {
             Internal: 0,
@@ -130,7 +157,7 @@ fn send_windows(
             hEvent: event.handle,
         }
         let pointer = unsafe { (&mut operation) as CPtr<OVERLAPPED> }
-        let status = unsafe { transmit(descriptor, handle, amount, 0, pointer, CPtr.null(), 0) }
+        let status = unsafe { transmit(descriptor, handle, amount, 0, pointer, CPtr.null(), TF_WRITE_BEHIND) }
         let mut actual = 0 as u32
         let mut flags = 0 as u32
         if status == 0 {
