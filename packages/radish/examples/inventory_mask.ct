@@ -1,0 +1,9 @@
+//! Two groups of three inventory digits. The separator never enters the draft.
+use radish.DigitMask
+
+fn main() {
+    let mut code = DigitMask.new(3, 3, '-').unwrap()
+    let _ = code.paste("123 456")
+    let _ = code.commit()
+    println(code.display().as_str())
+}

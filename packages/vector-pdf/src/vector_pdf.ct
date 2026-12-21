@@ -1,0 +1,196 @@
+//! Deterministic PDF 1.4 reports in whole PostScript points.
+
+priv const HEX: str = "0123456789ABCDEF"
+priv const MAX_PAGES: usize = 64
+priv const MAX_COMMANDS: usize = 2048
+priv const MAX_PAGE_BYTES: usize = 256 * 1024
+
+struct PdfPoint : Copy, Clone {
+    x: i32,
+    y: i32,
+}
+
+struct PdfPage {
+    priv width: i32,
+    priv height: i32,
+    priv commands: String,
+    priv count: usize,
+}
+
+struct PdfDocument {
+    priv pages: List<PdfPage>,
+}
+
+priv fn byte_hex(out: &mut String, byte: usize) {
+    let high = byte / 16
+    let low = byte % 16
+    out.push_str(HEX.get(high, high + 1).unwrap())
+    out.push_str(HEX.get(low, low + 1).unwrap())
+}
+
+priv fn valid_coordinate(point: PdfPoint): bool {
+    point.x >= -65536 && point.x <= 65536 && point.y >= -65536 && point.y <= 65536
+}
+
+PdfPage {
+    fn new(width: i32, height: i32): Result<PdfPage, String> {
+        if width < 1 || height < 1 || width > 14400 || height > 14400 {
+            return Result.Err("page dimensions must be 1..14400 points".to_string())
+        }
+        Result.Ok(PdfPage { width, height, commands: String.new(), count: 0 })
+    }
+
+    /// Place selectable text in the built-in Latin font. Reject codepoints
+    /// outside ASCII and the supported Latin-1 font range rather than losing text.
+    fn text(&mut self, baseline: PdfPoint, size: i32, value: str): Result<(), String> {
+        if !valid_coordinate(baseline)
+            || size < 1
+            || size > 200
+            || value.is_empty()
+            || value.len() > 4096
+            || self.commands.len() + value.len() * 2 + 128 > MAX_PAGE_BYTES
+            || self.count >= MAX_COMMANDS {
+            return Result.Err("text exceeds page limits".to_string())
+        }
+        let mut encoded = String.new()
+        for ch in value.chars() {
+            let code = ch as usize
+            if (code < 32 || code > 126) && (code < 161 || code > 255 || code == 173) {
+                return Result.Err("character not supported by the built-in Latin font".to_string())
+            }
+            byte_hex(&mut encoded, code)
+        }
+        let x = baseline.x
+        let y = baseline.y
+        self.commands.push_str(format("BT /F1 {size} Tf {x} {y} Td <{encoded}> Tj ET\n").as_str())
+        self.count += 1
+        Result.Ok(())
+    }
+
+    /// Add a stroked polyline, optionally closed. Coordinates have a
+    /// bottom-left origin, matching the PDF page coordinate system.
+    fn stroke_path(&mut self, points: [PdfPoint], close: bool, width: i32 = 1): Result<(), String> {
+        if points.len() < 2 || points.len() > 256 || width < 1 || width > 100 || self.count >= MAX_COMMANDS {
+            return Result.Err("path exceeds page limits".to_string())
+        }
+        if self.commands.len() + points.len() * 32 + 64 > MAX_PAGE_BYTES {
+            return Result.Err("path exceeds page size limit".to_string())
+        }
+        for i in 0..points.len() {
+            if !valid_coordinate(points[i]) {
+                return Result.Err("path coordinate exceeds page limits".to_string())
+            }
+        }
+        self.commands.push_str(format("q {width} w\n").as_str())
+        for i in 0..points.len() {
+            let point = points[i]
+            let op = if i == 0 { "m" } else { "l" }
+            self.commands.push_str(format("{} {} {op}\n", point.x, point.y).as_str())
+        }
+        if close {
+            self.commands.push_str("h\n")
+        }
+        self.commands.push_str("S Q\n")
+        self.count += 1
+        Result.Ok(())
+    }
+}
+
+priv fn object(out: &mut String, offsets: &mut List<usize>, value: str) {
+    let id = offsets.len() + 1
+    offsets.push(out.len())
+    out.push_str(format("{id} 0 obj\n{value}\nendobj\n").as_str())
+}
+
+priv fn stream(out: &mut String, offsets: &mut List<usize>, value: str) {
+    let id = offsets.len() + 1
+    offsets.push(out.len())
+    out.push_str(format("{id} 0 obj\n<< /Length {} >>\nstream\n", value.len()).as_str())
+    out.push_str(value)
+    out.push_str("endstream\nendobj\n")
+}
+
+priv fn decimal10(value: usize): String {
+    let unpadded = format("{value}")
+    let mut result = String.new()
+    for _i in unpadded.len()..10 {
+        result.push('0')
+    }
+    result.push_str(unpadded.as_str())
+    result
+}
+
+priv const FONT_MAP: str = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /CarrotLatin def\n/CMapType 2 def\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n2 beginbfrange\n<20> <7E> <0020>\n<A1> <FF> <00A1>\nendbfrange\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n"
+
+PdfDocument {
+    fn new(): PdfDocument {
+        PdfDocument { pages: List<PdfPage>.new() }
+    }
+
+    fn add_page(&mut self, page: PdfPage): Result<(), String> {
+        if self.pages.len() == MAX_PAGES {
+            return Result.Err("PDF document exceeds 64 pages".to_string())
+        }
+        self.pages.push(page)
+        Result.Ok(())
+    }
+
+    fn render(&self): Result<String, String> {
+        if self.pages.is_empty() {
+            return Result.Err("add at least one PDF page".to_string())
+        }
+        let mut out = "%PDF-1.4\n".to_string()
+        let mut offsets = List<usize>.new()
+        object(&mut out, &mut offsets, "<< /Type /Catalog /Pages 2 0 R >>")
+        let mut kids = String.new()
+        let count = self.pages.len()
+        for i in 0..count {
+            kids.push_str(format("{} 0 R ", 5 + i * 2).as_str())
+        }
+        object(&mut out, &mut offsets, format("<< /Type /Pages /Count {count} /Kids [{kids}] >>").as_str())
+        object(
+            &mut out,
+            &mut offsets,
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /ToUnicode 4 0 R >>",
+        )
+        stream(&mut out, &mut offsets, FONT_MAP)
+        for i in 0..count {
+            let page = &self.pages[i]
+            let content_id = 6 + i * 2
+            object(
+                &mut out,
+                &mut offsets,
+                format(
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R >>",
+                    page.width,
+                    page.height,
+                ).as_str(),
+            )
+            stream(&mut out, &mut offsets, page.commands.as_str())
+        }
+        let start = out.len()
+        let size = offsets.len() + 1
+        out.push_str(format("xref\n0 {size}\n0000000000 65535 f \n").as_str())
+        for offset in offsets {
+            out.push_str(format("{} 00000 n \n", decimal10(offset)).as_str())
+        }
+        out.push_str(format("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n").as_str())
+        Result.Ok(out)
+    }
+}
+
+test "PDF output is deterministic and rejects unsupported Unicode before changing the page" {
+    let mut doc = PdfDocument.new()
+    assert(doc.render().is_err())?
+    let mut page = PdfPage.new(200, 150).unwrap()
+    assert(page.text(PdfPoint { x: 15, y: 120 }, 12, "☃").is_err())?
+    page.text(PdfPoint { x: 15, y: 120 }, 12, "Café (test)").unwrap()
+    let points = [PdfPoint { x: 15, y: 15 }, PdfPoint { x: 30, y: 55 }]
+    page.stroke_path(points[0..2], false).unwrap()
+    doc.add_page(page).unwrap()
+    let a = doc.render().unwrap()
+    let b = doc.render().unwrap()
+    assert_eq(a.as_str(), b.as_str())?
+    assert(a.as_str().contains("<436166E920287465737429> Tj"))?
+    assert(a.as_str().contains("15 15 m\n30 55 l"))?
+}

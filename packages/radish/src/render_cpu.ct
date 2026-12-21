@@ -7,6 +7,7 @@ priv use std.time.{Duration, Instant}
 priv use graphics.{BlendMode, ColorType, Image, Rgba, blend}
 
 priv use render_list.{DisplayList, Quad, Scissor}
+priv use render_text
 priv use tree.Rect
 
 /// Per-frame measurements in physical pixels, excluding presentation and image readback.
@@ -292,9 +293,14 @@ priv fn coverage(q: Quad, x: f64, y: f64): f64 {
     (0.5 + q.radius - distance).clamp(0.0, 1.0)
 }
 
-priv fn fill_rect(dst: &mut List<u8>, stride: usize, area: Scissor, q: Quad, color: Rgba) {
+priv fn fill_rect(dst: &mut List<u8>, stride: usize, area: Scissor, q: Quad, color: Rgba, origin_y: i32 = 0) {
     if q.radius == 0.0 && color.a == 255 {
-        clear_region(dst, stride, area, color)
+        clear_region(
+            dst,
+            stride,
+            Scissor.new(area.left, area.top - origin_y, area.right, area.bottom - origin_y),
+            color,
+        )
         return
     }
     // Split each scanline into two short edge runs and a solid interior. For a common
@@ -311,7 +317,7 @@ priv fn fill_rect(dst: &mut List<u8>, stride: usize, area: Scissor, q: Quad, col
         let first = if middle { x0 } else { inner0 }
         let last = if middle { x1 } else { inner1 }
         let mut x = area.left
-        let mut i = (y as usize) * stride + (x as usize) * 4
+        let mut i = ((y - origin_y) as usize) * stride + (x as usize) * 4
         while x < area.right {
             if color.a == 255 && solid && x >= first && x < last {
                 while x < last {
@@ -338,7 +344,15 @@ priv fn tint(a: u8, b: u8): u8 {
     (((a as u32) * (b as u32) + 127) / 255) as u8
 }
 
-priv fn blit(dst: &mut List<u8>, stride: usize, area: Scissor, q: Quad, color: Rgba, source: &Image) {
+priv fn blit(
+    dst: &mut List<u8>,
+    stride: usize,
+    area: Scissor,
+    q: Quad,
+    color: Rgba,
+    source: &Image,
+    origin_y: i32 = 0,
+) {
     let bytes = source.as_bytes()
     let sw = source.width() as usize
     let sh = source.height() as usize
@@ -348,7 +362,7 @@ priv fn blit(dst: &mut List<u8>, stride: usize, area: Scissor, q: Quad, color: R
     while y < area.bottom {
         let v = ((q.sy + ((y as f64) + 0.5 - q.y) * dv) as usize).min(sh - 1)
         let mut x = area.left
-        let mut i = (y as usize) * stride + (x as usize) * 4
+        let mut i = ((y - origin_y) as usize) * stride + (x as usize) * 4
         while x < area.right {
             let u = ((q.sx + ((x as f64) + 0.5 - q.x) * du) as usize).min(sw - 1)
             let src = (v * sw + u) * 4
@@ -367,6 +381,92 @@ priv fn blit(dst: &mut List<u8>, stride: usize, area: Scissor, q: Quad, color: R
         }
         y = y + 1
     }
+}
+
+priv fn rgb565(r: u8, g: u8, b: u8): u16 {
+    ((r as u16 >> 3) << 11) | ((g as u16 >> 2) << 5) | (b as u16 >> 3)
+}
+
+/// Replay an opaque scene into a dirty-rectangle scanline sink without allocating
+/// a full framebuffer. The sink receives (physical x, physical y, RGB565 words)
+/// in row order. It must copy or consume each slice before the call returns.
+/// The packed u16 words are native values; byte order belongs to the adapter.
+/// Returns false for an invalid frame or transparent background.
+fn paint_rgb565_rows<F: FnMut(i32, i32, [u16])>(frame: &DisplayList, dirty: Scissor, sink: F): bool {
+    if !frame.valid_size() {
+        return false
+    }
+    let background = unpack(frame.background)
+    if background.a != 255 {
+        return false
+    }
+    let region = dirty.intersect(Scissor.new(0, 0, frame.width, frame.height))
+    if region.empty() {
+        return true
+    }
+    let stride = frame.width as usize * 4
+    let width = (region.right - region.left) as usize
+    let mut row = List<u8>.with_capacity(stride)
+    for _ in 0..stride {
+        row.push(0)
+    }
+    let mut words = List<u16>.with_capacity(width)
+    for _ in 0..width {
+        words.push(0)
+    }
+    // lint: allow(unused_mut): calling a generic FnMut requires a mutable place.
+    let mut emit = sink
+    for y in region.top..region.bottom {
+        let span = Scissor.new(region.left, y, region.right, y + 1)
+        clear_region(&mut row, stride, Scissor.new(region.left, 0, region.right, 1), background)
+        for slot in 0..frame.commands.len() {
+            let q = frame.commands[slot]
+            let area = span.intersect(q.extent())
+            if !area.empty() {
+                let color = unpack(q.color)
+                match q.image {
+                    Option.None => fill_rect(&mut row, stride, area, q, color, y),
+                    Option.Some(slot) => blit(&mut row, stride, area, q, color, frame.images[slot].get(), y),
+                }
+            }
+        }
+        for i in 0..words.len() {
+            let byte = (region.left as usize + i) * 4
+            words[i] = rgb565(row[byte], row[byte + 1], row[byte + 2])
+        }
+        emit(region.left, y, words.as_slice())
+    }
+    true
+}
+
+// Replay the list prefix in the padded physical rectangle only. Used when a
+// display-list effect needs the content drawn before it, not the current target.
+fn backdrop_pixels(frame: &DisplayList, area: Scissor): Image {
+    let width = area.right - area.left
+    let height = area.bottom - area.top
+    let stride = width as usize * 4
+    let mut image = Image.filled(width as u32, height as u32, unpack(frame.background)).unwrap()
+    for slot in 0..frame.commands.len() {
+        let q = frame.commands[slot]
+        let hit = q.extent().intersect(area)
+        if !hit.empty() {
+            let mut local = q
+            local.x -= area.left as f64
+            local.y -= area.top as f64
+            let hit = Scissor.new(
+                hit.left - area.left,
+                hit.top - area.top,
+                hit.right - area.left,
+                hit.bottom - area.top,
+            )
+            let color = unpack(q.color)
+            match q.image {
+                Option.None => fill_rect(&mut image.data, stride, hit, local, color),
+                Option.Some(slot) => blit(&mut image.data, stride, hit, local, color, frame.images[slot].get()),
+            }
+        }
+    }
+    image
 }
 
 /// A retained, display-independent RGBA8 rendering target. Keep it across frames to reuse its storage.
@@ -565,4 +665,28 @@ Software {
                 .unwrap(),
         )
     }
+}
+
+test "RGB565 dirty scanlines match software composition" {
+    let mut scene = DisplayList.new(24, 20, 0x112233ff)
+    scene.rect(2.5, 1.5, 17.0, 15.0, 5.0, 0xef6912a0)
+    let mut atlas = render_text.TextAtlas.new()
+    let _ = atlas.text(&mut scene, "Hi", 3.0, 16.0, 12.0, 0xeeeeeeff)
+    let mut full = Software.new()
+    full.paint(scene.clone())
+    let mut rows: usize = 0
+    let mut correct = true
+    let dirty = Scissor.new(3, 5, 21, 17)
+    assert(paint_rgb565_rows(&scene, dirty, |x, y, pixels| {
+            correct = correct && x == 3 && y == 5 + rows as i32 && pixels.len() == 18
+            for i in 0..pixels.len() {
+                let at = (y as usize * 24 + x as usize + i) * 4
+                let bytes = full.bytes()
+                correct = correct && pixels[i] == rgb565(bytes[at], bytes[at + 1], bytes[at + 2])
+            }
+            rows += 1
+        }))?
+    assert_eq(rows, 12)?
+    assert(correct)?
+    assert(!paint_rgb565_rows(&DisplayList.new(1, 1, 0), dirty, |_, _, _| {}))?
 }

@@ -362,7 +362,7 @@ WindowInput {
                 Option.Some(DesktopAction.Input(Input.Move(self.x, self.y)))
             }
             WindowEvent.CursorLeft => Option.Some(DesktopAction.Input(Input.Move(-1.0, -1.0))),
-            WindowEvent.MouseInput { button, state, .. } => {
+            WindowEvent.MouseInput { button, state, modifiers } => {
                 if button == MouseButton.Right && state == KeyState.Pressed {
                     return Option.Some(DesktopAction.Input(Input.ContextMenu(self.x, self.y)))
                 }
@@ -370,7 +370,12 @@ WindowInput {
                     return Option.None
                 }
                 if state == KeyState.Pressed {
-                    Option.Some(DesktopAction.Input(Input.Down(self.x, self.y)))
+                    let input = if modifiers.shift {
+                        Input.ShiftDown(self.x, self.y)
+                    } else {
+                        Input.Down(self.x, self.y)
+                    }
+                    Option.Some(DesktopAction.Input(input))
                 } else {
                     Option.Some(DesktopAction.Input(Input.Up(self.x, self.y)))
                 }
@@ -1017,6 +1022,22 @@ test "native window input routes preserve separate pointer scale and IME identit
         press,
     ) {
         assert_eq((id, x, y), (second, 9.0, 13.0))?
+    } else {
+        assert(false)?
+    }
+    let mut modifiers = window.Modifiers.none()
+    modifiers.shift = true
+    let shift = WindowEvent.MouseInput {
+        button: MouseButton.Left,
+        state: KeyState.Pressed,
+        modifiers: modifiers,
+    }
+    if let Option.Some((id, DesktopSignal.Action(DesktopAction.Input(Input.ShiftDown(x, y))))) = routed_event(
+        &mut routes,
+        first,
+        shift,
+    ) {
+        assert_eq((id, x, y), (first, 5.25, 7.5))?
     } else {
         assert(false)?
     }

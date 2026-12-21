@@ -1,0 +1,8 @@
+//! Explicit, static metadata for app-owned translator catalogs.
+
+/// Describe a stable translation key and its source-language fallback.
+/// The function body is not run during catalog extraction.
+annotation radish_text on fn {
+    id: str,
+    fallback: str,
+}

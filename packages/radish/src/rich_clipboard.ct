@@ -1,0 +1,104 @@
+//! Safe, bounded clipboard representations. No access is made implicitly.
+priv use html.Sanitizer
+
+priv const CLIPBOARD_MAX: usize = 256 * 1024
+
+enum ClipboardFlavor : Copy, Clone, Eq, Debug {
+    PlainText,
+    Html,
+}
+
+error enum RichClipboardError : Copy, Clone, Eq, Debug {
+    TooLarge "Clipboard text exceeds the 256 KiB representation limit",
+}
+
+/// Explicit plain fallback and optional inert formatting. HTML keeps only
+/// formatting tags: no URL, element attributes, image, frame or script.
+struct RichClipboard {
+    priv plain: String,
+    priv rich: Option<String>,
+}
+
+RichClipboard {
+    fn new(plain: str, rich: Option<str> = Option.None): Result<RichClipboard, RichClipboardError> {
+        if plain.len() > CLIPBOARD_MAX {
+            return Result.Err(RichClipboardError.TooLarge)
+        }
+        let sanitized = match rich {
+            Option.Some(source) => {
+                if source.len() > CLIPBOARD_MAX {
+                    return Result.Err(RichClipboardError.TooLarge)
+                }
+                let mut policy = Sanitizer.none()
+                for tag in [
+                    "p",
+                    "br",
+                    "b",
+                    "strong",
+                    "i",
+                    "em",
+                    "u",
+                    "s",
+                    "pre",
+                    "code",
+                    "ul",
+                    "ol",
+                    "li",
+                    "blockquote",
+                ] {
+                    let _ = policy.allow_tag(tag)
+                }
+                let cleaned = policy.clean(source)
+                if cleaned.len() > CLIPBOARD_MAX {
+                    return Result.Err(RichClipboardError.TooLarge)
+                }
+                Option.Some(cleaned)
+            }
+            Option.None => Option.None,
+        }
+        Result.Ok(RichClipboard { plain: plain.to_string(), rich: sanitized })
+    }
+
+    /// The caller orders preferred representations. Unsupported requests never
+    /// return HTML when only plain text was requested or invent a format.
+    fn choose<const N: usize>(&self, order: [ClipboardFlavor; N]): Option<(ClipboardFlavor, String)> {
+        for flavor in order {
+            match flavor {
+                ClipboardFlavor.PlainText => return Option.Some((ClipboardFlavor.PlainText, self.plain.clone())),
+                ClipboardFlavor.Html => {
+                    if let Option.Some(rich) = self.rich {
+                        return Option.Some((ClipboardFlavor.Html, rich.clone()))
+                    }
+                }
+            }
+        }
+        Option.None
+    }
+}
+
+test "rich clipboard strips active content and preserves a plain preference" {
+    let clip = RichClipboard.new(
+        "Hello",
+        Option.Some("<b onclick='oops()'>Hello</b><img src='https://invalid'>"),
+    )?
+    assert_eq(
+        clip.choose([ClipboardFlavor.Html, ClipboardFlavor.PlainText]),
+        Option.Some((ClipboardFlavor.Html, "<b>Hello</b>".to_string())),
+    )?
+    assert_eq(clip.choose([ClipboardFlavor.PlainText]), Option.Some((ClipboardFlavor.PlainText, "Hello".to_string())))?
+    let plain = RichClipboard.new("Text")?
+    assert(plain.choose([ClipboardFlavor.Html]).is_none())?
+    assert_eq(
+        plain.choose([ClipboardFlavor.Html, ClipboardFlavor.PlainText]),
+        Option.Some((ClipboardFlavor.PlainText, "Text".to_string())),
+    )?
+}
+
+test "clipboard limits each representation before sanitizing" {
+    let mut large = "é".to_string()
+    for _ in 0..18 {
+        large = format("{large}{large}")
+    }
+    assert(RichClipboard.new(large.as_str()).is_err())?
+    assert(RichClipboard.new("safe fallback", Option.Some(large.as_str())).is_err())?
+}

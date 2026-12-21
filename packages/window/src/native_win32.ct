@@ -1776,7 +1776,7 @@ priv fn cw_win32_lparam_y(position: isize): i32 {
     }
 }
 
-priv unsafe fn cw_win32_button(window: CPtr<CwWin32Window>, button: i32, down: i32, position: isize) {
+priv unsafe fn cw_win32_button(window: CPtr<CwWin32Window>, button: i32, down: i32, keys: usize, position: isize) {
     let x = cw_win32_lparam_x(position)
     let y = cw_win32_lparam_y(position)
     (*window).pointer_x = x
@@ -1797,7 +1797,10 @@ priv unsafe fn cw_win32_button(window: CPtr<CwWin32Window>, button: i32, down: i
     event.kind = CW_BUTTON
     event.a = button
     event.b = down
-    event.modifiers = cw_win32_modifiers()
+    // Mouse messages carry the queued Shift (MK_SHIFT) and Ctrl (MK_CONTROL) states.
+    let shift: u32 = if (keys & 0x0004) != 0 { 1 } else { 0 }
+    let ctrl: u32 = if (keys & 0x0008) != 0 { 2 } else { 0 }
+    event.modifiers = (cw_win32_modifiers() & (u32.MAX - 3)) | shift | ctrl
     event.x = x as f64
     event.y = y as f64
     cw_win32_queue(window, event)
@@ -5724,19 +5727,19 @@ priv c fn cw_win32_proc(hwnd: CPtr<u8>, message_in: u32, wparam_in: usize, lpara
             if cw_win32_touch_mouse(window) != 0 {
                 return 0
             }
-            cw_win32_button(window, 1, if message == WM_LBUTTONDOWN { 1 } else { 0 }, lparam)
+            cw_win32_button(window, 1, if message == WM_LBUTTONDOWN { 1 } else { 0 }, wparam, lparam)
             return 0
         } else if message == WM_MBUTTONDOWN || message == WM_MBUTTONUP {
             if cw_win32_touch_mouse(window) != 0 {
                 return 0
             }
-            cw_win32_button(window, 2, if message == WM_MBUTTONDOWN { 1 } else { 0 }, lparam)
+            cw_win32_button(window, 2, if message == WM_MBUTTONDOWN { 1 } else { 0 }, wparam, lparam)
             return 0
         } else if message == WM_RBUTTONDOWN || message == WM_RBUTTONUP {
             if cw_win32_touch_mouse(window) != 0 {
                 return 0
             }
-            cw_win32_button(window, 3, if message == WM_RBUTTONDOWN { 1 } else { 0 }, lparam)
+            cw_win32_button(window, 3, if message == WM_RBUTTONDOWN { 1 } else { 0 }, wparam, lparam)
             return 0
         } else if message == WM_XBUTTONDOWN || message == WM_XBUTTONUP {
             if cw_win32_touch_mouse(window) != 0 {
@@ -5747,6 +5750,7 @@ priv c fn cw_win32_proc(hwnd: CPtr<u8>, message_in: u32, wparam_in: usize, lpara
                 window,
                 if xbutton == 1 { 4 } else { 5 },
                 if message == WM_XBUTTONDOWN { 1 } else { 0 },
+                wparam,
                 lparam,
             )
             return 1

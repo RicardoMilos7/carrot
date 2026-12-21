@@ -18,7 +18,7 @@ priv use regex.Regex
 priv use tempfile.{TempDir, TempFile}
 
 priv use deb_icon.{fixture_ihdr, fixture_png, package_icon}
-priv use verified.{VerifiedFile, VerifiedStage}
+priv use verified.{VerifiedFile, VerifiedStage, staged_helper}
 
 priv const MAX_FILES: usize = 4096
 priv const MAX_MANIFEST: usize = 512 * 1024
@@ -332,6 +332,11 @@ priv fn check_elf(meta: &VerifiedFile, machine: u16, library: bool): Result<(), 
 priv fn check_launchables(stage: &VerifiedStage, app: &DebManifest, machine: u16): Result<(), String> {
     let binary = file_index(stage, stage.binary.as_str())?
     check_elf(&stage.files[binary], machine, false)?
+    for helper in stage.files.iter() {
+        if staged_helper(stage, helper.relative.as_str()) {
+            check_elf(&helper, machine, false)?
+        }
+    }
     let entry = file_index(stage, stage.entrypoint.as_str())?
     let launcher = &stage.files[entry]
     let _ = inspect_file(launcher, true)?
@@ -543,7 +548,10 @@ priv fn data_tar(
                 .map_err(|e| format("write Debian stage manifest: {e}"))?,
             DebEntryKind.File(i) => {
                 let meta = &stage.files[i]
-                let executable = meta.relative == stage.entrypoint || meta.relative == stage.binary
+                let executable =
+                    meta.relative == stage.entrypoint
+                    || meta.relative == stage.binary
+                    || staged_helper(stage, meta.relative.as_str())
                 let _ = inspect_file(meta, executable)?
                 let mut header = TarEntry.file(path.as_str(), meta.size)
                 header.mode = if executable { 0o755 } else { 0o644 }

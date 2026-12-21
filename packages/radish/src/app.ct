@@ -2,6 +2,7 @@
 
 priv use std.mem
 
+priv use announcements.{AnnouncementBackend, AnnouncementDelivery, AnnouncementPriority, Announcements}
 priv use assets.Assets
 priv use effect_trace.{EffectKind, EffectStage, EffectTrace, EffectTracer}
 priv use events.Input
@@ -240,6 +241,7 @@ priv enum Operation<M> {
     CancelScope,
     Window(WindowRequest),
     Focus(FocusRequest),
+    Announce(u64, AnnouncementPriority, String),
 }
 
 // A scope is a path of length-prefixed UTF-8 components. Keeping the key
@@ -310,6 +312,7 @@ priv fn map_action<M, N>(action: Operation<M>, route: &Shared<Fn(M): N>): Operat
         Operation.CancelScope => Operation.CancelScope,
         Operation.Window(request) => Operation.Window(request),
         Operation.Focus(request) => Operation.Focus(request),
+        Operation.Announce(key, priority, text) => Operation.Announce(key, priority, text),
     }
 }
 
@@ -344,6 +347,16 @@ Effect<M> {
         let mut effect = Effect<M>.none()
         effect.operations.push(Scoped<M> { scope: String.new(), action: operation })
         effect
+    }
+
+    /// Queue a short-lived accessibility announcement for the next
+    /// committed view. Repeating the same key in one scope replaces its
+    /// payload; nothing is added to the retained accessibility snapshot.
+    fn announce(key: u64, priority: AnnouncementPriority, text: str): Effect<M> {
+        if text.is_empty() || text.len() > 4096 {
+            return Effect<M>.none()
+        }
+        Effect<M>.one(Operation.Announce(key, priority, text.to_string()))
     }
 
     /// Ask the owning shell to close this window, through its normal guard.
@@ -522,7 +535,10 @@ Tree<M> {
         if self.dirty || idle == 0 {
             return 0
         }
-        let delay = if self.animations.running() { idle.min(16) } else { idle }
+        let mut delay = if self.animations.running() { idle.min(16) } else { idle }
+        if let Option.Some(due) = self.selection_scroll_due() {
+            delay = delay.min(due.saturating_sub(self.now_ms))
+        }
         if self.capture_id == 0 && self.tooltip_id != 0 {
             let elapsed = self.now_ms.saturating_sub(self.hover_since)
             // Resolving a hint target ID may scan the tree. Skip that work after
@@ -545,6 +561,7 @@ Tree<M> {
     priv fn advance_visual(&mut self, milliseconds: u64) {
         let before_tooltip = self.now_ms.saturating_sub(self.hover_since) < self.tooltip_delay
         self.now_ms = self.now_ms.saturating_add(milliseconds)
+        self.advance_selection_scroll()
         if before_tooltip && self.tooltip_target().is_some() {
             self.dirty = true
         }
@@ -583,6 +600,7 @@ struct Program<A: App<M>, M: Clone> {
     priv window_request: Option<WindowRequest>,
     priv focus_request: Option<ScopedFocus>,
     priv tracer: Option<Heap<EffectTracer<M>>>,
+    priv announcements: Announcements,
 }
 
 Program<A, M>
@@ -615,6 +633,7 @@ where
             window_request: Option.None,
             focus_request: Option.None,
             tracer: Option.None,
+            announcements: Announcements.new(),
         }
         program.submit(initial)
         program
@@ -634,6 +653,7 @@ where
         // A stopped program keeps its timeline for inspection.
         self.tracer = work.trace_abandon(self.tree.now_ms)
         drop(work)
+        self.announcements.retire()
         self.timer_cursor = 0
         self.source_cursor = 0
     }
@@ -645,6 +665,15 @@ where
     /// Consume the next coalesced window request without closing any host.
     fn take_window_request(&mut self): Option<WindowRequest> {
         self.window_request.take()
+    }
+
+    /// Publish this window's transaction to an accessibility host after
+    /// `frame` has committed the view. A pre-frame call does not drain it.
+    fn deliver_announcements<B: AnnouncementBackend>(&mut self, backend: &mut B): AnnouncementDelivery {
+        if self.view_dirty || self.focus_request.is_some() {
+            return AnnouncementDelivery.Empty
+        }
+        self.announcements.commit(backend)
     }
 
     /// Route input, then interpret synthesized and direct messages in delivery order.
@@ -729,6 +758,7 @@ where
             window_request: self.window_request.take(),
             focus_request: self.focus_request.take(),
             tracer: self.tracer.take(),
+            announcements: mem.replace(&mut self.announcements, Announcements.new()),
         }
     }
 
@@ -742,6 +772,7 @@ where
         self.window_request = work.window_request
         self.focus_request = work.focus_request
         self.tracer = work.tracer
+        self.announcements = work.announcements
     }
 
     priv fn schedule(&mut self, delay: u64, period: u64, message: M): usize {
@@ -940,6 +971,7 @@ struct EffectQueue<M> {
     priv window_request: Option<WindowRequest>,
     priv focus_request: Option<ScopedFocus>,
     priv tracer: Option<Heap<EffectTracer<M>>>,
+    priv announcements: Announcements,
 }
 
 EffectQueue<M> where M: Clone {
@@ -954,6 +986,7 @@ EffectQueue<M> where M: Clone {
             window_request: Option.None,
             focus_request: Option.None,
             tracer: Option.None,
+            announcements: Announcements.new(),
         }
     }
 
@@ -1089,6 +1122,9 @@ EffectQueue<M> where M: Clone {
                     // Use the last requested target for this committed view.
                     self.focus_request = Option.Some(ScopedFocus { scope: item.scope, request })
                 }
+                Operation.Announce(key, priority, text) => {
+                    let _ = self.announcements.stage_scoped(item.scope.as_str(), key, priority, text.as_str())
+                }
                 Operation.Window(request) => {
                     // Coalesce identical requests; whole-app quit dominates local close.
                     if self.window_request != Option.Some(WindowRequest.Quit) {
@@ -1103,6 +1139,7 @@ EffectQueue<M> where M: Clone {
     // many siblings of the triggering item; the pump resumes by ascending ID.
     priv fn discard_scope(&mut self, path: str) {
         self.trace_discard(path)
+        self.announcements.cancel_scope(path)
         if self.focus_request.is_some_and(|pending| pending.scope.as_str().starts_with(path)) {
             self.focus_request = Option.None
         }

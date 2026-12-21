@@ -1,0 +1,110 @@
+//! Shared application model. Its API has no terminal or desktop types.
+
+enum Message : Clone {
+    Previous,
+    Next,
+    Archive,
+    Restore,
+}
+
+enum Change : Copy {
+    NoChange,
+    SelectionChanged,
+    NotesChanged,
+}
+
+struct Notes {
+    entries: List<String>,
+    selected: usize,
+    archived: Option<String>,
+}
+
+Notes {
+    fn new(): Notes {
+        Notes {
+            entries: List<String>.from(
+                ["Grocery list".to_string(), "Planting calendar".to_string(), "Reading list".to_string()],
+            ),
+            selected: 0,
+            archived: Option.None,
+        }
+    }
+
+    fn len(&self): usize {
+        self.entries.len()
+    }
+    fn selected(&self): usize {
+        self.selected
+    }
+    fn title(&self, index: usize): str {
+        self.entries[index].as_str()
+    }
+    fn update(&mut self, message: Message): Change {
+        match message {
+            Message.Previous => {
+                if self.selected == 0 {
+                    return Change.NoChange
+                }
+                self.selected -= 1
+                Change.SelectionChanged
+            }
+            Message.Next => {
+                if self.selected + 1 >= self.entries.len() {
+                    return Change.NoChange
+                }
+                self.selected += 1
+                Change.SelectionChanged
+            }
+            Message.Archive => {
+                if self.entries.is_empty() {
+                    return Change.NoChange
+                }
+                self.archived = Option.Some(self.entries.remove(self.selected))
+                if self.selected > 0 && self.selected == self.entries.len() {
+                    self.selected -= 1
+                }
+                Change.NotesChanged
+            }
+            Message.Restore => {
+                let restored = std.mem.replace(&mut self.archived, Option.None)
+                match restored {
+                    Option.Some(title) => {
+                        self.entries.push(title)
+                        self.selected = self.entries.len() - 1
+                        Change.NotesChanged
+                    }
+                    Option.None => Change.NoChange,
+                }
+            }
+        }
+    }
+}
+
+test "selection clamps, archiving the last row selects its neighbour, and restore is consumed" {
+    let mut notes = Notes.new()
+    let _ = notes.update(Message.Previous)
+    assert_eq(notes.selected(), 0)?
+    let _ = notes.update(Message.Next)
+    let _ = notes.update(Message.Next)
+    let _ = notes.update(Message.Next)
+    assert_eq(notes.selected(), 2)?
+    let _ = notes.update(Message.Archive)
+    assert_eq(notes.len(), 2)?
+    assert_eq(notes.selected(), 1)?
+    let _ = notes.update(Message.Restore)
+    let _ = notes.update(Message.Restore)
+    assert_eq(notes.len(), 3)?
+    assert_eq(notes.title(notes.selected()), "Reading list")?
+}
+
+test "an empty list remains navigable and can recover" {
+    let mut notes = Notes.new()
+    for _ in 0..4 {
+        let _ = notes.update(Message.Archive)
+    }
+    assert_eq(notes.len(), 0)?
+    let _ = notes.update(Message.Next)
+    assert_eq(notes.selected(), 0)?
+    let _ = notes.update(Message.Restore)
+    assert_eq(notes.title(notes.selected()), "Reading list")?
+}

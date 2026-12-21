@@ -1,0 +1,188 @@
+//! A branching setup form with explicit approval and focus restoration.
+use radish.{App, Driver, Effect, Element, Style, button, column, row, run, text, text_input}
+use radish.wizard.{Wizard, WizardAdvance, WizardOutcome}
+
+enum Step : Copy, Clone, Eq, Debug {
+    Choose,
+    Details,
+    Review,
+}
+
+enum Message : Clone {
+    ChooseLocal,
+    ChooseTeam,
+    EditName(String),
+    Submit,
+    Check,
+    Back,
+    Finish,
+    Reset,
+}
+
+struct Setup {
+    wizard: Wizard<Step>,
+    name: String,
+    team: bool,
+    invalid: bool,
+}
+
+fn new_setup(): Setup {
+    Setup { wizard: Wizard.new(Step.Choose), name: String.new(), team: false, invalid: false }
+}
+
+Setup {
+    fn focus_current(&self): Effect<Message> {
+        match *self.wizard.step() {
+            Step.Choose => Effect<Message>.focus(if self.team { "team" } else { "local" }),
+            Step.Details => Effect<Message>.focus("name"),
+            Step.Review => Effect<Message>.focus(if self.wizard.finished() { "reset" } else { "finish" }),
+        }
+    }
+
+    fn react(&mut self, step: WizardOutcome): Effect<Message> {
+        match step {
+            WizardOutcome.Rejected(key) => {
+                self.invalid = true
+                Effect<Message>.focus(key.as_str())
+            }
+            WizardOutcome.Waiting => Effect<Message>.focus("check"),
+            _ => self.focus_current(),
+        }
+    }
+}
+
+Setup : App<Message> {
+    fn view(&self): Element<Message> {
+        let total: Option<usize> = if *self.wizard.step() == Step.Choose {
+            Option.None
+        } else {
+            if self.team {
+                Option.Some(3 as usize)
+            } else {
+                Option.Some(2 as usize)
+            }
+        }
+        let progress = self.wizard.progress(total)
+        let page = match *self.wizard.step() {
+            Step.Choose => column([
+                text<Message>("Choose how this workspace will be used."),
+                row([
+                    button("Personal workspace").on_press(Message.ChooseLocal).key("local"),
+                    button("Team workspace").on_press(Message.ChooseTeam).key("team"),
+                ]).spacing(8.0),
+            ]).spacing(8.0),
+            Step.Details => column([
+                text_input<Message>(self.name.as_str(), "Team name")
+                    .named("Team name")
+                    .key("name")
+                    .on_input(Message.EditName)
+                    .disabled(self.wizard.waiting()),
+                text<Message>(
+                    if self.invalid {
+                        "Enter a team name before continuing."
+                    } else {
+                        "You can change this name later."
+                    },
+                ).live_region(),
+                if self.wizard.waiting() {
+                    button("Complete validation").on_press(Message.Check).key("check")
+                } else {
+                    button("Validate name").on_press(Message.Submit).key("submit")
+                },
+            ]).spacing(8.0),
+            Step.Review => if self.wizard.finished() {
+                text<Message>("Workspace setup is complete.").live_region()
+            } else {
+                column([
+                    text<Message>(if self.team { self.name.as_str() } else { "Personal workspace" }),
+                    button("Finish setup").on_press(Message.Finish).key("finish"),
+                ]).spacing(8.0)
+            }
+        }
+        column([
+            text<Message>(progress.as_str()).styled(Style.new().font_size(22.0)).height(29.0).live_region(),
+            page,
+            row([
+                button("Back").on_press(Message.Back).key("back").disabled(!self.wizard.can_back()),
+                button("Start over").on_press(Message.Reset).key("reset"),
+            ]).spacing(8.0),
+        ]).padding(18.0).spacing(12.0)
+    }
+
+    fn update_effect(&mut self, message: Message): Effect<Message> {
+        match message {
+            Message.ChooseLocal => {
+                self.team = false
+                let _ = self.wizard.advance(WizardAdvance.Next(Step.Review))
+                self.focus_current()
+            }
+            Message.ChooseTeam => {
+                self.team = true
+                let _ = self.wizard.advance(WizardAdvance.Next(Step.Details))
+                self.focus_current()
+            }
+            Message.EditName(name) => {
+                self.name = name
+                self.invalid = false
+                Effect<Message>.none()
+            }
+            Message.Submit => {
+                let step = self.wizard.advance(WizardAdvance.Pending)
+                self.react(step)
+            }
+            Message.Check => {
+                let result: WizardAdvance<Step> = if self.name.as_str().trim().is_empty() {
+                    WizardAdvance.Reject("name".to_string())
+                } else {
+                    WizardAdvance.Next(Step.Review)
+                }
+                let step = self.wizard.resolve(result)
+                self.react(step)
+            }
+            Message.Back => {
+                let _ = self.wizard.back()
+                self.focus_current()
+            }
+            Message.Finish => {
+                let _ = self.wizard.advance(WizardAdvance.Finish)
+                self.focus_current()
+            }
+            Message.Reset => {
+                *self = new_setup()
+                self.focus_current()
+            }
+        }
+    }
+}
+
+fn main(): Result<()> {
+    run<Setup, Message>(new_setup(), "Radish branching wizard", 480, 260)
+}
+
+test "wizard example restores focus, retains branch input and resets" {
+    let mut driver = Driver<Setup, Message>.new(new_setup(), 480.0, 260.0)
+    driver.program.send(Message.ChooseTeam)
+    let _ = driver.program.frame()
+    assert_eq(driver.focused_key(), Option.Some("name"))?
+    driver.program.send(Message.Submit)
+    let _ = driver.program.frame()
+    assert_eq(driver.focused_key(), Option.Some("check"))?
+    driver.program.send(Message.Check)
+    let _ = driver.program.frame()
+    assert_eq(driver.focused_key(), Option.Some("name"))?
+    driver.program.send(Message.EditName("Carrot growers".to_string()))
+    driver.program.send(Message.Submit)
+    driver.program.send(Message.Check)
+    let _ = driver.program.frame()
+    assert_eq(driver.focused_key(), Option.Some("finish"))?
+    driver.program.send(Message.Back)
+    let _ = driver.program.frame()
+    assert_eq(driver.focused_key(), Option.Some("name"))?
+    driver.program.send(Message.Reset)
+    let _ = driver.program.frame()
+    assert_eq(driver.focused_key(), Option.Some("local"))?
+    driver.program.send(Message.ChooseLocal)
+    driver.program.send(Message.Finish)
+    let _ = driver.program.frame()
+    assert_eq(driver.focused_key(), Option.Some("reset"))?
+}

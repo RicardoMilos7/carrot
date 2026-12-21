@@ -1,0 +1,168 @@
+//! Decoded-frame boundary for optional local media providers. Neither timers,
+//! file IO, codecs, native windows nor audio devices are owned by this model.
+priv use graphics.{ColorType, Image}
+
+priv use render_canvas.canvas
+priv use render_list.DisplayList
+priv use tree.{Element, Rect}
+
+/// Returned to the provider when it tries to queue a decoded frame.
+/// A full queue is backpressure, not a dropped or silently accepted frame.
+enum VideoOffer : Copy, Clone, Eq, Debug {
+    Accepted,
+    Full,
+    StaleSeek,
+    OutOfOrder,
+    InvalidFrame,
+}
+
+priv const VIDEO_QUEUE: usize = 3
+priv const VIDEO_BYTES: usize = 4 * 1024 * 1024
+
+priv struct VideoFrame : Clone {
+    pts: u64,
+    image: Shared<Image>,
+}
+
+/// A fixed-capacity, caller-clocked video viewport. The provider owns decoding
+/// and releases its own frames independently of the views that retain them.
+struct VideoSurface {
+    priv queue: List<VideoFrame>,
+    priv current: Option<VideoFrame>,
+    priv generation: u64,
+    priv clock: u64,
+    priv playing: bool,
+    priv last_pts: Option<u64>,
+}
+
+VideoSurface {
+    fn new(): VideoSurface {
+        VideoSurface {
+            queue: List<VideoFrame>.with_capacity(VIDEO_QUEUE),
+            current: Option.None,
+            generation: 1,
+            clock: 0,
+            playing: false,
+            last_pts: Option.None,
+        }
+    }
+
+    fn generation(&self): u64 {
+        self.generation
+    }
+
+    fn position(&self): u64 {
+        self.clock
+    }
+
+    fn displayed_timestamp(&self): Option<u64> {
+        self.current.clone().map(|frame| frame.pts)
+    }
+
+    fn available(&self): usize {
+        VIDEO_QUEUE - self.queue.len()
+    }
+
+    fn set_playing(&mut self, value: bool) {
+        self.playing = value
+    }
+
+    /// Move the media position and invalidate every outstanding old decode.
+    /// The provider should start with the frame covering the requested time.
+    /// The returned ticket must accompany frames from that seek onward.
+    fn seek(&mut self, milliseconds: u64): u64 {
+        assert(self.generation != u64.MAX, "video seek generation exhausted")
+        self.generation += 1
+        self.clock = milliseconds
+        self.queue.clear()
+        self.current = Option.None
+        self.last_pts = Option.None
+        self.generation
+    }
+
+    /// Offer a timestamped RGBA image. A provider can poll available() before
+    /// decoding more work. Pixel storage is bounded independently of duration.
+    fn offer(&mut self, generation: u64, pts: u64, image: Shared<Image>): VideoOffer {
+        if generation != self.generation {
+            return VideoOffer.StaleSeek
+        }
+        let source = image.get()
+        let bytes = (source.width() as u64 * source.height() as u64).saturating_mul(4)
+        if bytes == 0
+            || bytes > VIDEO_BYTES as u64
+            || source.color_type() != ColorType.Rgba8
+            || source.as_bytes().len() as u64 != bytes {
+            return VideoOffer.InvalidFrame
+        }
+        if self.last_pts.is_some_and(|last| pts <= last) {
+            return VideoOffer.OutOfOrder
+        }
+        if self.queue.len() >= VIDEO_QUEUE {
+            return VideoOffer.Full
+        }
+        self.queue.push(VideoFrame { pts, image })
+        self.last_pts = Option.Some(pts)
+        VideoOffer.Accepted
+    }
+
+    /// Advance the caller clock only when playing. Drop expired queued frames
+    /// in favor of the newest due frame; while paused a seek can still deliver
+    /// the first frame covering its target without advancing the clock.
+    /// Returns true if the displayed frame changed.
+    fn advance(&mut self, elapsed_ms: u64): bool {
+        if self.playing {
+            self.clock = self.clock.saturating_add(elapsed_ms)
+        } else if self.current.is_some() {
+            return false
+        }
+        let mut changed = false
+        while !self.queue.is_empty() && self.queue[0].pts <= self.clock {
+            self.current = Option.Some(self.queue.remove(0))
+            changed = true
+        }
+        changed
+    }
+
+    /// A contained, aspect-preserving canvas. The app supplies controls
+    /// and requests redraw only after the video model reports a new frame.
+    fn view<M>(&self, width: f64, height: f64, label: str): Element<M> {
+        let image = self.current.clone().map(|frame| frame.image)
+        canvas<M>(width, height, |display: &mut DisplayList, area: Rect| {
+            if let Option.Some(pixels) = image.clone() {
+                let w = pixels.get().width() as f64
+                let h = pixels.get().height() as f64
+                let scale = (area.width / w).min(area.height / h)
+                display.image(
+                    pixels,
+                    (area.width - w * scale) * 0.5,
+                    (area.height - h * scale) * 0.5,
+                    w * scale,
+                    h * scale,
+                )
+            }
+        }).named(label)
+    }
+}
+
+test "synthetic playback bounds backpressure and rejects old seeks" {
+    let image = Shared.new(Image.new(8, 8, ColorType.Rgba8)?)
+    let mut surface = VideoSurface.new()
+    let epoch = surface.generation()
+    assert_eq(surface.offer(epoch, 0, image.clone()), VideoOffer.Accepted)?
+    assert_eq(surface.offer(epoch, 10, image.clone()), VideoOffer.Accepted)?
+    assert_eq(surface.offer(epoch, 20, image.clone()), VideoOffer.Accepted)?
+    assert_eq(surface.offer(epoch, 30, image.clone()), VideoOffer.Full)?
+    assert(surface.advance(100))?
+    assert_eq(surface.displayed_timestamp(), Option.Some(0))?
+    assert(!surface.advance(100))?
+    surface.set_playing(true)
+    assert(surface.advance(25))?
+    assert_eq(surface.displayed_timestamp(), Option.Some(20))?
+    let seek = surface.seek(80)
+    assert_eq(surface.offer(epoch, 80, image.clone()), VideoOffer.StaleSeek)?
+    assert_eq(surface.offer(seek, 79, image.clone()), VideoOffer.Accepted)?
+    assert_eq(surface.offer(seek, 78, image), VideoOffer.OutOfOrder)?
+    surface.set_playing(false)
+    assert(surface.advance(0))?
+    assert_eq(surface.displayed_timestamp(), Option.Some(79))?
+}

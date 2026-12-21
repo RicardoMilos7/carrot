@@ -17,6 +17,8 @@
 
 import { spawnSync } from 'node:child_process';
 import './check-site-example-sources.mjs';
+import './check-example-fences.mjs';
+import { carrotFences } from './example-fences.mjs';
 import { radishAppCommand } from './radish-app-command.mjs';
 import { documentationSource, embeddedSources, hasRadishApp } from './site-example-sources.mjs';
 import { examples as radishCards } from '../src/components/radish/examples.ts';
@@ -159,22 +161,17 @@ for (const target of nativeExamples.sort()) {
 
 // 4. All docs compile; Radish docs also execute assertions unless explicitly `no-run`.
 const docsDir = join(root, 'src', 'content', 'docs');
-const blockPattern = /^```carrot([^\n]*)\n([\s\S]*?)^```[ \t]*$/gm;
 let blockIndex = 0;
 for (const file of listFiles(docsDir, (p) => /\.mdx?$/.test(p))) {
 	const text = readFileSync(file, 'utf8');
 	const name = relative(root, file);
-	for (const match of text.matchAll(blockPattern)) {
+	for (const { source, info, line } of carrotFences(text, { mdx: extname(file) === '.mdx' })) {
 		blockIndex += 1;
-		const info = match[1].trim();
-		if (info.split(/\s+/).includes('fragment')) {
-			continue;
-		}
-		const line = text.slice(0, match.index).split('\n').length;
+		if (info.split(/\s+/).includes('fragment')) continue;
 		const where = `${name}:${line} (code block)`;
 		if (!selected(where)) continue;
 		const radish = relative(docsDir, file).split(/[\\/]/)[0] === 'radish';
-		const block = documentationSource(match[2], { info, radish });
+		const block = documentationSource(source, { info, radish });
 		const path = join(workDir, `block-${blockIndex}.ct`);
 		writeFileSync(path, block.source);
 		const timeout = radish && (block.command === 'run' || block.command === 'test')

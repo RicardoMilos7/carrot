@@ -1,6 +1,7 @@
 //! Anchored panels use logical positions, clipped anchor bounds and a window-level viewport.
 
 priv use tree.{Align, Rect}
+priv use view_context.ViewContext
 
 /// Preferred side of an anchor. Start and End follow the horizontal reading direction.
 enum Side : Copy, Clone, Eq, Debug {
@@ -33,6 +34,7 @@ struct Popover : Clone {
     priv key: String,
     priv id: usize,
     priv local_key: bool,
+    priv inherit_anchor_actions: bool,
     priv preferred: Side,
     priv alignment: Align,
     priv spacing: f64,
@@ -68,6 +70,7 @@ Popover {
             key: anchor.to_string(),
             id: 0,
             local_key: false,
+            inherit_anchor_actions: false,
             preferred: Side.Below,
             alignment: Align.Start,
             spacing: 6.0,
@@ -182,6 +185,21 @@ Popover {
         self.show_content(scroll(body), dismiss)
     }
 
+    /// Build portal content with the same explicit typed provider as the
+    /// anchor. The closure runs immediately and the portal keeps only its
+    /// resulting elements. Scoped actions may bubble through the anchor's
+    /// ancestors when the portal itself has no answer.
+    fn show_with_context<M, T, F: FnOnce(&T): Element<M>>(
+        self,
+        context: &ViewContext<T>,
+        build: F,
+        dismiss: M,
+    ): Element<M> {
+        let mut options = self
+        options.inherit_anchor_actions = true
+        options.show(build(context.get()), dismiss)
+    }
+
     // Keep composition inside the window-level panel, but let compound
     // controls provide a fixed header beside a separately scrollable body.
     priv fn show_content<M>(self, body: Element<M>, dismiss: M): Element<M> {
@@ -235,6 +253,18 @@ Node<M> {
 }
 
 Tree<M> {
+    priv fn contextual_anchor(&self, panel: usize): Option<usize> {
+        if let Option.Some(options) = self.nodes[panel].element.popover {
+            if options.get().inherit_anchor_actions && !self.nodes[panel].popover_hidden() {
+                let anchor = self.index_of(self.nodes[panel].popover_anchor) orelse return Option.None
+                if anchor < panel && self.enabled_at(anchor) {
+                    return Option.Some(anchor)
+                }
+            }
+        }
+        Option.None
+    }
+
     // A name resolves at most once per mount. Never retarget when a different widget reuses
     // the same name. An ambiguous key is deliberately not resolved; use Popover.for_id instead.
     priv fn anchor_for(&self, panel: usize, options: &Popover): Option<usize> {

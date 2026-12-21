@@ -13,7 +13,7 @@ priv use compress.GzipWriter
 priv use crypto.{Sha256, sha256}
 priv use tempfile.TempFile
 
-priv use verified.{VerifiedFile, VerifiedStage}
+priv use verified.{VerifiedFile, VerifiedStage, staged_helper}
 
 priv const ENTRY_LIMIT: usize = 4096
 priv const TOTAL_LIMIT: u64 = 512 * 1024 * 1024
@@ -250,7 +250,7 @@ priv fn member_plan(stage: &VerifiedStage, stem: str, zip: bool): Result<List<Me
 }
 
 priv fn file_mode(stage: &VerifiedStage, relative: str): u32 {
-    if relative == stage.binary.as_str() || relative == stage.entrypoint.as_str() {
+    if relative == stage.binary.as_str() || relative == stage.entrypoint.as_str() || staged_helper(stage, relative) {
         0o755
     } else {
         0o644

@@ -1,0 +1,92 @@
+//! Deterministic scalar track inspection, separate from a running app.
+
+priv use animation.{Animation, Motion, lerp}
+
+/// An explicitly selected author-owned track. It never looks up live widgets.
+struct MotionTrack {
+    key: String,
+    from: f64,
+    to: f64,
+    motion: Motion,
+}
+
+/// Absolute times in milliseconds; equal-time events apply in declaration order.
+enum MotionScrub : Copy, Clone {
+    Sample(u64),
+    Retarget(u64, f64, Motion),
+}
+
+struct MotionPoint : Copy, Clone, Debug {
+    time_ms: u64,
+    normal: f64,
+    reduced: f64,
+}
+
+struct MotionInspection {
+    key: String,
+    points: List<MotionPoint>,
+}
+
+/// Scrub a fresh pair of tracks with the runtime's interpolation and reduced
+/// motion policies. A fresh call can rewind; no model, device or clock is read.
+fn inspect_motion(track: &MotionTrack, steps: &[MotionScrub]): Result<MotionInspection, String> {
+    if track.key.is_empty()
+        || track.key.len() > 256
+        || !track.from.is_finite()
+        || !track.to.is_finite()
+        || steps.len() > 512 {
+        return Result.Err("invalid motion inspection track or step count".to_string())
+    }
+    let mut normal = Animation<f64>.new(track.from, track.to, track.motion, lerp)
+    let mut reduced = Animation<f64>.new(track.from, track.to, track.motion, lerp)
+    let mut points = List<MotionPoint>.new()
+    let mut time: u64 = 0
+    for i in 0..steps.len() {
+        let step = steps[i]
+        let next = match step {
+            MotionScrub.Sample(at) => at,
+            MotionScrub.Retarget(at, _, _) => at,
+        }
+        if next < time || next > 600000 {
+            return Result.Err("motion times must be monotonic and no greater than ten minutes".to_string())
+        }
+        let seconds = ((next - time) as f64) / 1000.0
+        let _ = normal.advance(seconds)
+        let _ = reduced.advance(seconds, true)
+        time = next
+        match step {
+            MotionScrub.Sample(_) => points.push(
+                MotionPoint { time_ms: time, normal: normal.value(), reduced: reduced.value() },
+            ),
+            MotionScrub.Retarget(_, target, motion) => {
+                if !target.is_finite() {
+                    return Result.Err("motion retarget must be finite".to_string())
+                }
+                normal.retarget(target, motion)
+                reduced.retarget(target, motion)
+                let _ = reduced.advance(0.0, true)
+            }
+        }
+    }
+    Result.Ok(MotionInspection { key: track.key.clone(), points })
+}
+
+test "isolated motion scrub models tween, continuous spring retarget and reduced motion" {
+    let track = MotionTrack {
+        key: "card".to_string(),
+        from: 0.0,
+        to: 10.0,
+        motion: Motion.tween(1.0, animation.Easing.Linear),
+    }
+    let steps = List.from([
+        MotionScrub.Sample(0),
+        MotionScrub.Retarget(500, 20.0, Motion.spring(3.0)),
+        MotionScrub.Sample(500),
+        MotionScrub.Sample(1500),
+    ])
+    let trace = inspect_motion(&track, &steps.as_slice()).unwrap()
+    assert_eq(trace.points.len(), 3)?
+    assert_eq((trace.points[0].normal, trace.points[0].reduced), (0.0, 10.0))?
+    assert_eq((trace.points[1].normal, trace.points[1].reduced), (5.0, 20.0))?
+    assert_eq((trace.points[2].normal, trace.points[2].reduced), (20.0, 20.0))?
+}

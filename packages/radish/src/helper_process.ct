@@ -1,0 +1,143 @@
+//! Run a declared local bundle helper with explicit argv, bounded output and
+//! no shell. The caller must trust and verify the installed bundle separately.
+
+priv use std.fs
+priv use std.path.Path
+priv use std.target.{Os, os}
+priv use std.time.{Duration, Instant}
+
+priv use subprocess.{Command, Stdio}
+priv use tempfile.TempDir
+
+error enum HelperError : Copy, Clone, Eq, Debug {
+    Unsupported "Bundle helpers require a supported desktop host",
+    InvalidName "Expected a portable ASCII helper name without an extension",
+    InvalidArguments "Helper arguments exceed the limit or contain a NUL",
+    InvalidLocation "Expected an absolute trusted bundle resources directory",
+    Missing "The named bundled helper was not found or was not a regular file",
+    TooMuchOutput "The helper returned more than the permitted output",
+    TimedOut "The helper exceeded its execution deadline",
+    Failed "The helper could not be run or returned an error status",
+}
+
+priv fn name_ok(name: str): bool {
+    if name.is_empty() || name.len() > 64 || !name.chars().next().unwrap().is_ascii_alphabetic() {
+        return false
+    }
+    name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Invoke a helper staged under the verified bundle's resources/helpers
+/// directory. This is a bounded blocking call: run it off the UI thread.
+/// Output is bytes, not a document to execute or display as markup.
+/// Stderr and stdin are disabled, environment variables are not inherited,
+/// and dropping the child on error kills and reaps its process group or job.
+fn run_bundle_helper(
+    resources: str,
+    name: str,
+    argv: [String],
+    timeout_ms: u64 = 5000,
+    max_output: usize = 65536,
+): Result<List<u8>, HelperError> {
+    if os != Os.Linux && os != Os.MacOs && os != Os.Windows {
+        return Result.Err(HelperError.Unsupported)
+    }
+    if !name_ok(name) {
+        return Result.Err(HelperError.InvalidName)
+    }
+    if argv.len() > 64 || argv.iter().any(|arg| arg.len() > 4096 || arg.as_str().contains("\0")) {
+        return Result.Err(HelperError.InvalidArguments)
+    }
+    if timeout_ms == 0 || timeout_ms > 60000 || max_output == 0 || max_output > 262144 {
+        return Result.Err(HelperError.InvalidArguments)
+    }
+    if !Path.new(resources).is_absolute() || resources.contains("\0") {
+        return Result.Err(HelperError.InvalidLocation)
+    }
+    let root = fs.canonicalize(resources).map_err(|_| HelperError.InvalidLocation)?
+    let helper_dir = Path.new(root.as_str()).join("helpers")
+    let checked = fs.canonicalize(helper_dir.as_str()).map_err(|_| HelperError.Missing)?
+    if checked.as_str() != helper_dir.as_str() {
+        return Result.Err(HelperError.Missing)
+    }
+    let filename = if os == Os.Windows { format("{name}.exe") } else { name.to_string() }
+    let path = helper_dir.join(filename.as_str())
+    let real = fs.canonicalize(path.as_str()).map_err(|_| HelperError.Missing)?
+    if real.as_str() != path.as_str() || !fs.metadata(real.as_str()).map_err(|_| HelperError.Missing)?.is_file() {
+        return Result.Err(HelperError.Missing)
+    }
+    let mut command = Command.new(real.as_str())
+    command.env_clear()
+    command.cwd(root.as_str())
+    command.stdin(Stdio.Null)
+    command.stdout(Stdio.Pipe)
+    command.stderr(Stdio.Null)
+    for arg in argv {
+        command.arg(arg.as_str())
+    }
+    let start = Instant.now()
+    let timeout = Duration.from_millis(timeout_ms).as_nanos()
+    let mut child = command.spawn().map_err(|_| HelperError.Failed)?
+    let mut stdout = child.stdout() orelse return Result.Err(HelperError.Failed)
+    let mut bytes = List<u8>.new()
+    loop {
+        let elapsed = start.elapsed().as_nanos()
+        if elapsed >= timeout {
+            return Result.Err(HelperError.TimedOut)
+        }
+        let left = max_output + 1 - bytes.len()
+        let n = stdout.read(&mut bytes, left.min(8192), Duration.from_nanos(timeout - elapsed)).map_err(|why| {
+                if why.kind() == std.io.IoErrorKind.TimedOut {
+                    HelperError.TimedOut
+                } else {
+                    HelperError.Failed
+                }
+            })?
+        if bytes.len() > max_output {
+            return Result.Err(HelperError.TooMuchOutput)
+        }
+        if n == 0 {
+            break
+        }
+    }
+    let elapsed = start.elapsed().as_nanos()
+    if elapsed >= timeout {
+        return Result.Err(HelperError.TimedOut)
+    }
+    let status = child.wait_timeout(Duration.from_nanos(timeout - elapsed)).map_err(|why| {
+            if why.kind() == std.io.IoErrorKind.TimedOut {
+                HelperError.TimedOut
+            } else {
+                HelperError.Failed
+            }
+        })?
+    if !status.success() {
+        return Result.Err(HelperError.Failed)
+    }
+    Result.Ok(bytes)
+}
+
+test "bundled helper keeps argv literal, bounds stdout and shuts down on timeout" {
+    if os != Os.Linux {
+        return Result.Ok(())
+    }
+    let dir = TempDir.new()?
+    let tools = dir.join("helpers")
+    fs.create_dir(tools.as_str())?
+    for (name, fixture) in [("print-argument", "/bin/echo"), ("wait", "/bin/sleep")] {
+        let target = Path.new(tools.as_str()).join(name)
+        let bytes = fs.read(fixture)?
+        fs.write(target.as_str(), bytes.as_slice())?
+        fs.set_permissions(target.as_str(), 0o700)?
+    }
+    let args = ["a ; $HOME".to_string()]
+    let output = run_bundle_helper(dir.path(), "print-argument", args[0..1])?
+    assert_eq(String.from_utf8(output).unwrap().as_str(), "a ; $HOME\n")?
+    assert_eq(
+        run_bundle_helper(dir.path(), "print-argument", args[0..1], 5000, 3).unwrap_err(),
+        HelperError.TooMuchOutput,
+    )?
+    let wait = ["30".to_string()]
+    assert_eq(run_bundle_helper(dir.path(), "wait", wait[0..1], 100).unwrap_err(), HelperError.TimedOut)?
+    assert_eq(run_bundle_helper(dir.path(), "../bin/echo", args[0..1]).unwrap_err(), HelperError.InvalidName)?
+}

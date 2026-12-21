@@ -5,6 +5,7 @@ priv use render_list.DisplayList
 priv use render_style.Theme
 priv use render_text.TextAtlas
 priv use retained.Tree
+priv use scoped_actions.ScopedAction
 priv use tree.{Align, Element, Kind, Limits, Rect, Semantic, button, column, image, row, slider, stack, text}
 priv use widget_paint.{paint_details, paint_overlay}
 priv use widgets.{Fit, Span, choice, context_menu, dialog, radio_group, rich_text, split, tab, tabs}
@@ -497,4 +498,46 @@ test "menu bar arrows move between headers while Tab can leave the closed menu" 
     assert_eq(scene.focus_id, scene.nodes[3].id)?
     let _ = scene.dispatch(Input.KeyDown(Key.Tab, bare))
     assert_eq(scene.focus_id, scene.nodes[4].id)?
+}
+
+test "actions resolve differently by focus and an explicit block stops bubbling" {
+    let mut scene = Tree<i32>.new(250.0, 100.0)
+    scene.rebuild(column([button("A").on_press(1).key("a"), button("B").on_press(2).key("b")]))
+    let a = scene.nodes[scene.find_key("a").unwrap()].id
+    let b = scene.nodes[scene.find_key("b").unwrap()].id
+    assert(scene.focus(a))?
+    let first: ScopedAction<i32> = scene.resolve_action(|id: usize| if id == a {
+        ScopedAction.Enabled(10)
+    } else {
+        ScopedAction.Enabled(20)
+    })
+    assert(
+        match first {
+            ScopedAction.Enabled(10) => true,
+            _ => false,
+        },
+    )?
+    assert(scene.focus(b))?
+    let blocked: ScopedAction<i32> = scene.resolve_action(|id: usize| if id == b {
+        ScopedAction<i32>.Blocked
+    } else {
+        ScopedAction.Enabled(20)
+    })
+    assert(
+        match blocked {
+            ScopedAction.Blocked => true,
+            _ => false,
+        },
+    )?
+    let second: ScopedAction<i32> = scene.resolve_action(|id: usize| if id == b {
+        ScopedAction<i32>.Bubble
+    } else {
+        ScopedAction.Enabled(20)
+    })
+    assert(
+        match second {
+            ScopedAction.Enabled(20) => true,
+            _ => false,
+        },
+    )?
 }

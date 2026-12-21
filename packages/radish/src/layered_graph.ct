@@ -1,0 +1,185 @@
+//! Deterministic layered layout for directed acyclic graphs, without widget dependencies.
+
+struct LayeredNode : Copy, Clone, Debug {
+    id: u64,
+    width: f64,
+    height: f64,
+}
+
+struct LayeredEdge : Copy, Clone, Debug {
+    source: u64,
+    target: u64,
+}
+
+struct LayeredPosition : Copy, Clone, Eq, Debug {
+    id: u64,
+    layer: usize,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+error enum LayeredLayoutError : Copy, Clone, Eq, Debug {
+    TooLarge "graph exceeds 4,096 nodes or 65,536 edges",
+    InvalidGeometry "box dimensions and gaps must be finite and bounded",
+    DuplicateNode "stable node ID is repeated",
+    MissingEndpoint "edge uses an unknown node ID",
+    Cycle "layered layout only accepts directed acyclic graphs",
+}
+
+priv struct LayeredEntry {
+    id: u64,
+    width: f64,
+    height: f64,
+    incoming: usize,
+    outgoing: List<usize>,
+    layer: usize,
+}
+
+priv fn layer_dimension(value: f64): bool {
+    value > 0.0 && value <= 1000000.0
+}
+
+/// Align ordered boxes into columns by longest path from a root. Stable IDs
+/// sort each column; edges may be shuffled or repeated without changing
+/// the result. Cycles are returned as errors, not silently rewritten.
+fn layout_layers(
+    nodes: [LayeredNode],
+    edges: [LayeredEdge],
+    horizontal_gap: f64,
+    vertical_gap: f64,
+): Result<List<LayeredPosition>, LayeredLayoutError> {
+    if nodes.len() > 4096 || edges.len() > 65536 {
+        return Result.Err(LayeredLayoutError.TooLarge)
+    }
+    if !(horizontal_gap >= 0.0 && horizontal_gap <= 1000000.0 && vertical_gap >= 0.0 && vertical_gap <= 1000000.0) {
+        return Result.Err(LayeredLayoutError.InvalidGeometry)
+    }
+    let mut sorted = List<LayeredEntry>.with_capacity(nodes.len())
+    for node in nodes {
+        if !layer_dimension(node.width) || !layer_dimension(node.height) {
+            return Result.Err(LayeredLayoutError.InvalidGeometry)
+        }
+        sorted.push(LayeredEntry {
+            id: node.id,
+            width: node.width,
+            height: node.height,
+            incoming: 0,
+            outgoing: List<usize>.new(),
+            layer: 0,
+        })
+    }
+    sorted.sort_unstable_by(|a, b| {
+        if a.id < b.id {
+            Ordering.Less
+        } else if a.id > b.id {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    })
+    let mut indices = Map<u64, usize>.new()
+    for i in 0..sorted.len() {
+        let key = sorted[i].id
+        if indices.contains_key(&key) {
+            return Result.Err(LayeredLayoutError.DuplicateNode)
+        }
+        indices.insert(key, i)
+    }
+    for edge in edges {
+        let source = indices.get(&edge.source) orelse return Result.Err(LayeredLayoutError.MissingEndpoint)
+        let target = indices.get(&edge.target) orelse return Result.Err(LayeredLayoutError.MissingEndpoint)
+        sorted[*source].outgoing.push(*target)
+        sorted[*target].incoming += 1
+    }
+    let mut queue = List<usize>.new()
+    for i in 0..sorted.len() {
+        if sorted[i].incoming == 0 {
+            queue.push(i)
+        }
+    }
+    let mut head: usize = 0
+    let mut last_layer: usize = 0
+    while head < queue.len() {
+        let source = queue[head]
+        head += 1
+        let child_layer = sorted[source].layer + 1
+        let outgoing = std.mem.replace(&mut sorted[source].outgoing, List<usize>.new())
+        for target in outgoing {
+            sorted[target].layer = sorted[target].layer.max(child_layer)
+            last_layer = last_layer.max(sorted[target].layer)
+            sorted[target].incoming -= 1
+            if sorted[target].incoming == 0 {
+                queue.push(target)
+            }
+        }
+    }
+    if head != sorted.len() {
+        return Result.Err(LayeredLayoutError.Cycle)
+    }
+    let mut column_width = List<f64>.new()
+    let mut next_top = List<f64>.new()
+    for _ in 0..last_layer + 1 {
+        column_width.push(0.0)
+        next_top.push(0.0)
+    }
+    for item in sorted.iter() {
+        column_width[item.layer] = column_width[item.layer].max(item.width)
+    }
+    let mut left = List<f64>.new()
+    let mut x = 0.0
+    for width in column_width {
+        left.push(x)
+        x += width + horizontal_gap
+    }
+    let mut positions = List<LayeredPosition>.new()
+    for item in sorted {
+        let y = next_top[item.layer]
+        positions.push(LayeredPosition {
+            id: item.id,
+            layer: item.layer,
+            x: left[item.layer],
+            y,
+            width: item.width,
+            height: item.height,
+        })
+        next_top[item.layer] = y + item.height + vertical_gap
+    }
+    Result.Ok(positions)
+}
+
+test "layered diamond coordinates are stable across shuffled and parallel edges" {
+    let a = LayeredNode { id: 1, width: 40.0, height: 20.0 }
+    let b = LayeredNode { id: 2, width: 60.0, height: 25.0 }
+    let c = LayeredNode { id: 3, width: 45.0, height: 20.0 }
+    let d = LayeredNode { id: 4, width: 30.0, height: 15.0 }
+    let ab = LayeredEdge { source: 1, target: 2 }
+    let ac = LayeredEdge { source: 1, target: 3 }
+    let bd = LayeredEdge { source: 2, target: 4 }
+    let cd = LayeredEdge { source: 3, target: 4 }
+    let one = layout_layers(
+        List.from([a, b, c, d]).as_slice(),
+        List.from([ab, ac, bd, cd]).as_slice(),
+        10.0,
+        5.0,
+    ).unwrap()
+    let two = layout_layers(
+        List.from([d, c, a, b]).as_slice(),
+        List.from([cd, ac, bd, ab, ab]).as_slice(),
+        10.0,
+        5.0,
+    ).unwrap()
+    assert_eq(one, two)?
+    assert_eq(one[1].x, 50.0)?
+    assert_eq(one[2].y, 30.0)?
+    assert_eq(one[3].x, 120.0)?
+    assert_eq(one[3].layer, 2)?
+    let cyclic = layout_layers(
+        List.from([a, b]).as_slice(),
+        List.from([ab, LayeredEdge { source: 2, target: 1 }]).as_slice(),
+        0.0,
+        0.0,
+    )
+    assert_eq(cyclic.unwrap_err(), LayeredLayoutError.Cycle)?
+}

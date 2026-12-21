@@ -3,7 +3,10 @@ priv use std.atomic.AtomicI32
 priv use std.sync.Shared
 
 priv use popover.{Popover, Side}
+priv use render_style.Style
+priv use scoped_actions.ScopedAction
 priv use tree.{Align, Rect}
+priv use view_context.ViewContext
 
 test "popover placement flips at all four corners and clamps within a nonzero viewport" {
     let viewport = Rect.new(10.0, 20.0, 300.0, 200.0)
@@ -389,7 +392,6 @@ priv use gpu.{Backend, Device}
 priv use graphics.{ColorType, Image, Rgba, compare_images}
 
 priv use render.Renderer
-priv use render_style.Style
 
 priv fn tile(w: f64, h: f64, color: u32): Element<i32> {
     Element<i32>.new(Kind.Spacer).width(w).height(h).styled(Style.new().background(color))
@@ -598,4 +600,57 @@ test "popover layers keep an outer panel visible beneath a sibling panel anchore
     assert_eq(scene.modal_index, 0)?
     renderer.paint(&scene, 40, 24, 1.0)
     assert_eq(renderer.image().unwrap().get_pixel(4, 5).unwrap(), Rgba.white())?
+}
+
+test "contextual portals keep lexical theme and locale and stop inheriting after anchor retirement" {
+    let outer = ViewContext<(String, u32)>.new(("Open".to_string(), 0x112233ff), 1)
+    let local = outer.providing(("Ouvrir".to_string(), 0x223344ff))
+    let portal = || {
+        Popover
+            .new("filters")
+            .show_with_context(
+                &local,
+                |values: &(String, u32)| {
+                    button(values.0.as_str()).on_press(2).key("context-action").styled(Style.new().foreground(values.1))
+                },
+                9,
+            )
+            .key("context-panel")
+    }
+    let mut scene = Tree<i32>.new(320.0, 180.0)
+    scene.rebuild(stack([anchor(20.0, 10.0), portal()]))
+    let anchor_id = key_id(&scene, "filters")
+    let owner = scene.find_key("context-action").unwrap()
+    assert_eq(scene.nodes[owner].element.label.as_str(), "Ouvrir")?
+    assert_eq(scene.nodes[owner].element.style.ink, Option.Some(0x223344ff as u32))?
+    let inherited: ScopedAction<i32> = scene.resolve_action(|id: usize| {
+        if id == anchor_id {
+            ScopedAction.Enabled(7)
+        } else {
+            ScopedAction.Bubble
+        }
+    })
+    assert(
+        match inherited {
+            ScopedAction.Enabled(7) => true,
+            _ => false,
+        },
+    )?
+    scene.rebuild(stack([portal()]))
+    assert_eq(scene.modal_index, 0)?
+    assert(scene.nodes[scene.find_key("context-panel").unwrap()].popover_hidden())?
+    assert_eq(scene.focus_id, 0)?
+    let retired: ScopedAction<i32> = scene.resolve_action(|id: usize| {
+        if id == anchor_id {
+            ScopedAction.Enabled(7)
+        } else {
+            ScopedAction.Bubble
+        }
+    })
+    assert(
+        match retired {
+            ScopedAction.Bubble => true,
+            _ => false,
+        },
+    )?
 }

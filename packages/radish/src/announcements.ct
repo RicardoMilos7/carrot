@@ -1,0 +1,143 @@
+//! Short-lived, per-window accessibility announcements. Queued messages are
+//! intentionally absent from retained accessibility snapshots and diagnostics.
+
+enum AnnouncementPriority : Copy, Clone, Eq, Debug {
+    Polite,
+    Urgent,
+}
+
+/// What the host did with a transaction. This reports backend availability,
+/// not whether a screen reader actually spoke the message.
+enum AnnouncementDelivery : Copy, Clone, Eq, Debug {
+    Empty,
+    Unsupported,
+    Delivered(usize),
+}
+
+/// A host adapter for a single window.
+interface AnnouncementBackend {
+    fn supported(&self): bool
+    fn deliver(&mut self, priority: AnnouncementPriority, text: str)
+}
+
+priv struct Entry {
+    key: u64,
+    scope: String,
+    priority: AnnouncementPriority,
+    text: String,
+}
+
+/// A bounded queue owned by one window. Stage messages during an update and
+/// commit only after the view is published. Retiring the window discards
+/// uncommitted messages without sending them to any other window.
+struct Announcements {
+    priv pending: List<Entry>,
+    priv retired: bool,
+}
+
+Announcements {
+    fn new(): Announcements {
+        Announcements { pending: List<Entry>.new(), retired: false }
+    }
+
+    /// Keep a key's first position, but replace its priority and text with
+    /// the latest values. A key is local to this window and transaction.
+    /// Empty or oversized payloads are refused.
+    fn stage(&mut self, key: u64, priority: AnnouncementPriority, text: str): bool {
+        self.stage_scoped("", key, priority, text)
+    }
+
+    priv fn stage_scoped(&mut self, scope: str, key: u64, priority: AnnouncementPriority, text: str): bool {
+        if self.retired || text.is_empty() || text.len() > 4096 {
+            return false
+        }
+        for index in 0..self.pending.len() {
+            let item = &mut self.pending[index]
+            if item.key == key && item.scope.as_str() == scope {
+                item.priority = priority
+                item.text = text.to_string()
+                return true
+            }
+        }
+        if self.pending.len() >= 32 {
+            return false
+        }
+        self.pending.push(Entry { key: key, scope: scope.to_string(), priority: priority, text: text.to_string() })
+        true
+    }
+
+    /// Hand pending messages to a host backend in insertion order. An
+    /// unavailable backend consumes the transaction without retaining text.
+    fn commit<B: AnnouncementBackend>(&mut self, backend: &mut B): AnnouncementDelivery {
+        let pending = std.mem.replace(&mut self.pending, List<Entry>.new())
+        if pending.is_empty() {
+            return AnnouncementDelivery.Empty
+        }
+        if !backend.supported() {
+            return AnnouncementDelivery.Unsupported
+        }
+        let count = pending.len()
+        for item in pending {
+            backend.deliver(item.priority, item.text.as_str())
+        }
+        AnnouncementDelivery.Delivered(count)
+    }
+
+    priv fn cancel_scope(&mut self, path: str) {
+        let mut kept: usize = 0
+        for index in 0..self.pending.len() {
+            if !self.pending[index].scope.as_str().starts_with(path) {
+                if index != kept {
+                    self.pending.swap(index, kept)
+                }
+                kept += 1
+            }
+        }
+        self.pending.truncate(kept)
+    }
+
+    fn retire(&mut self) {
+        self.retired = true
+        self.pending.clear()
+    }
+}
+
+priv struct MockAnnouncements {
+    enabled: bool,
+    seen: List<(AnnouncementPriority, String)>,
+}
+
+MockAnnouncements : AnnouncementBackend {
+    fn supported(&self): bool {
+        self.enabled
+    }
+    fn deliver(&mut self, priority: AnnouncementPriority, text: str) {
+        self.seen.push((priority, text.to_string()))
+    }
+}
+
+test "announcement transactions coalesce, preserve order and clear on commit" {
+    let mut queue = Announcements.new()
+    assert(queue.stage(1, AnnouncementPriority.Polite, "Old"))?
+    assert(queue.stage(2, AnnouncementPriority.Polite, "Second"))?
+    assert(queue.stage(1, AnnouncementPriority.Urgent, "Updated"))?
+    let mut host = MockAnnouncements { enabled: true, seen: List.new() }
+    assert_eq(queue.commit(&mut host), AnnouncementDelivery.Delivered(2))?
+    assert_eq(host.seen[0], (AnnouncementPriority.Urgent, "Updated".to_string()))?
+    assert_eq(host.seen[1], (AnnouncementPriority.Polite, "Second".to_string()))?
+    assert_eq(queue.commit(&mut host), AnnouncementDelivery.Empty)?
+}
+
+test "unsupported and retired windows do not deliver or replay announcements" {
+    let mut queue = Announcements.new()
+    let mut host = MockAnnouncements { enabled: false, seen: List.new() }
+    assert(queue.stage(2, AnnouncementPriority.Polite, "Not delivered"))?
+    assert_eq(queue.commit(&mut host), AnnouncementDelivery.Unsupported)?
+    host.enabled = true
+    assert_eq(queue.commit(&mut host), AnnouncementDelivery.Empty)?
+    assert(queue.stage(1, AnnouncementPriority.Urgent, "Discarded"))?
+    queue.retire()
+    assert(!queue.stage(1, AnnouncementPriority.Polite, "Refused"))?
+    assert_eq(queue.commit(&mut host), AnnouncementDelivery.Empty)?
+    assert(host.seen.is_empty())?
+}

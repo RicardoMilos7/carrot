@@ -137,7 +137,7 @@ bench "mount_and_reverse_10000_keyed_rows" {
     black_box(scene.nodes[2].id)
 }
 
-priv use app.{App, Program}
+priv use app.{App, Effect, Program}
 priv use events.{Input, Key, Modifiers}
 priv use tree.{radio, slider}
 
@@ -461,4 +461,120 @@ test "memoized custom drawing keeps a token for the lifetime of the retained cal
     scene.rebuild(memo_painter(3))
     let changed = scene.nodes[0].element.paint_token.clone().unwrap()
     assert(!Shared.ptr_eq(&first, &changed))?
+}
+
+test "grid spans reserve gaps and keep source-order focus and hit bounds" {
+    let mut scene = Tree<i32>.new(180.0, 100.0)
+    let label = button("Section").on_press(1).height(20.0).grid_span(2, 1)
+    let left = button("Field").on_press(2).height(20.0).grid_span(1, 2)
+    let right = button("Value").on_press(3).height(20.0)
+    let message = button("Error").on_press(4).height(20.0)
+    scene.rebuild(grid([Track.Fixed(70.0), Track.Fraction(1.0)], [label, left, right, message]).spacing(4.0))
+    assert_eq(scene.nodes[1].bounds.width, 180.0)?
+    assert_eq(scene.nodes[2].bounds.height, 44.0)?
+    assert_eq(scene.nodes[3].bounds.x, 74.0)?
+    assert_eq(scene.nodes[4].bounds.y, 48.0)?
+    assert_eq(scene.hit_test(100.0, 55.0), Option.Some(4))?
+    for i in 1 as usize..5 {
+        assert(scene.next_focus(false))?
+        assert_eq(scene.focus_id, scene.nodes[i].id)?
+    }
+    scene.resize(60.0, 100.0)
+    assert_eq(scene.nodes[1].bounds.width, 74.0)?
+    assert(scene.hit_test(65.0, 55.0).is_none())?
+}
+
+test "spanned tracks keep merged aspect ratio measurement and placement consistent" {
+    let mut scene = Tree<i32>.new(164.0, 180.0)
+    scene.rebuild(
+        grid(
+            [Track.Fraction(1.0), Track.Fraction(1.0)],
+            [
+                text<i32>("").key("card").aspect_ratio(2.0).grid_span(2, 1),
+                text<i32>("").key("fixed").aspect_ratio(2.0).width(28.0),
+                text<i32>("").key("other").height(20.0),
+            ],
+        ).spacing(4.0),
+    )
+    assert_eq(scene.nodes[1].bounds.width, 164.0)?
+    assert_eq(scene.nodes[1].bounds.height, 82.0)?
+    assert_eq(scene.nodes[2].bounds.y, 86.0)?
+    assert_eq(scene.nodes[2].bounds.width, 28.0)?
+    assert_eq(scene.nodes[2].bounds.height, 14.0)?
+    scene.resize(100.0, 180.0)
+    assert_eq(scene.nodes[1].bounds.height, 50.0)?
+    assert_eq(scene.nodes[2].bounds.y, 54.0)?
+}
+
+priv struct AnnouncingModel {
+    updates: i32,
+}
+
+AnnouncingModel : App<i32> {
+    fn view(&self): tree.Element<i32> {
+        text<i32>("Updates: {self.updates}")
+    }
+
+    fn update_effect(&mut self, message: i32): Effect<i32> {
+        self.updates += message
+        Effect<i32>.announce(7, announcements.AnnouncementPriority.Polite, "Update {self.updates}")
+    }
+}
+
+priv struct AnnouncementProbe {
+    seen: List<String>,
+}
+
+AnnouncementProbe : announcements.AnnouncementBackend {
+    fn supported(&self): bool {
+        true
+    }
+    fn deliver(&mut self, priority: announcements.AnnouncementPriority, text: str) {
+        self.seen.push(text.to_string())
+    }
+}
+
+test "model announcements commit after view update and drop on window retirement" {
+    let mut scene = Program<AnnouncingModel, i32>.new(AnnouncingModel { updates: 0 }, 140.0, 40.0)
+    let mut host = AnnouncementProbe { seen: List<String>.new() }
+    scene.send(1)
+    scene.send(2)
+    assert_eq(scene.deliver_announcements(&mut host), announcements.AnnouncementDelivery.Empty)?
+    assert(scene.frame())?
+    assert_eq(scene.deliver_announcements(&mut host), announcements.AnnouncementDelivery.Delivered(1))?
+    assert_eq(host.seen[0].as_str(), "Update 3")?
+    scene.send(3)
+    let _ = scene.frame()
+    scene.abandon_work()
+    assert_eq(scene.deliver_announcements(&mut host), announcements.AnnouncementDelivery.Empty)?
+    assert_eq(host.seen.len(), 1)?
+}
+
+test "spanned grid diagnostics report aggregate then child minimum without mutating layout" {
+    let mut scene = Tree<i32>.new(60.0, 130.0)
+    scene.rebuild(
+        grid(
+            [Track.Fixed(70.0), Track.Fixed(20.0)],
+            [
+                text<i32>("").height(20.0).grid_span(2, 1),
+                text<i32>("").height(20.0).constrain(Limits.new(80.0, 0.0, 120.0, 30.0)),
+            ],
+        ).spacing(4.0),
+    )
+    let root = scene.nodes[0].id
+    let before = scene.nodes[2].bounds
+    let diagnostics = scene.grid_constraints(root)
+    assert_eq(diagnostics.len(), 2)?
+    assert_eq(diagnostics[0].child_id, Option.None)?
+    assert_eq(diagnostics[0].required_width, 94.0)?
+    assert_eq(diagnostics[0].available_width, 60.0)?
+    assert_eq(diagnostics[1].child_id, Option.Some(scene.nodes[2].id))?
+    assert_eq(diagnostics[1].required_width, 80.0)?
+    assert_eq(diagnostics[1].available_width, 70.0)?
+    assert_eq(scene.nodes[2].bounds.width, before.width)?
+    assert_eq(scene.nodes[2].bounds.height, before.height)?
+    scene.resize(100.0, 130.0)
+    let diagnostics = scene.grid_constraints(root)
+    assert_eq(diagnostics.len(), 1)?
+    assert_eq(diagnostics[0].child_id, Option.Some(scene.nodes[2].id))?
 }

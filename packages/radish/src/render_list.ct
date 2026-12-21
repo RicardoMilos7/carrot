@@ -280,6 +280,11 @@ DisplayList {
         (self.state.x + self.state.scale * x, self.state.y + self.state.scale * y)
     }
 
+    // The active physical-pixel clip for localized effect prepasses.
+    fn effect_clip(&self): Scissor {
+        self.state.clip
+    }
+
     /// Check the current scissor before preparing an expensive shape.
     ///
     /// ```

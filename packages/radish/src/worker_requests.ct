@@ -1,0 +1,196 @@
+//! Nonblocking lifecycle for a single, explicitly configured local worker.
+//! The caller owns transport I/O, process identity, and restart policy.
+
+/// Tickets are scoped to one WorkerRequests instance and never reused there.
+struct WorkerTicket : Copy, Clone, Eq, Debug {
+    priv generation: u64,
+    priv request: u64,
+}
+
+enum WorkerSubmitError : Copy, Clone, Eq, Debug {
+    Offline,
+    AtCapacity,
+    Expired,
+    Exhausted,
+}
+
+enum WorkerOutcome<R> {
+    Reply(R),
+    Cancelled,
+    TimedOut,
+    Disconnected,
+}
+
+priv struct WorkerSlot<R> {
+    ticket: WorkerTicket,
+    deadline_ms: u64,
+    outcome: Option<WorkerOutcome<R>>,
+}
+
+/// Bounded request ledger; transport, actual job cancellation, and restart
+/// backoff belong to the owning app. Late results do not become app messages.
+struct WorkerRequests<R> {
+    priv slots: List<WorkerSlot<R>>,
+    priv capacity: usize,
+    priv last_generation: u64,
+    priv connected: bool,
+    priv next_request: u64,
+}
+
+WorkerRequests<R> {
+    fn new(capacity: usize): WorkerRequests<R> {
+        WorkerRequests {
+            slots: List<WorkerSlot<R>>.new(),
+            capacity,
+            last_generation: 0,
+            connected: false,
+            next_request: 0,
+        }
+    }
+
+    /// Start a new connection after the app successfully establishes transport.
+    /// No old request is resent. Retain the returned tag on connection callbacks.
+    fn attach(&mut self): Option<u64> {
+        if self.connected || self.last_generation == u64.MAX {
+            return Option.None
+        }
+        self.last_generation += 1
+        self.next_request = 0
+        self.connected = true
+        Option.Some(self.last_generation)
+    }
+
+    /// Dates must share the application's monotonic clock. Capacity includes
+    /// unread outcomes, hence the caller must drain its tickets.
+    fn submit(&mut self, now_ms: u64, deadline_ms: u64): Result<WorkerTicket, WorkerSubmitError> {
+        if !self.connected {
+            return Result.Err(WorkerSubmitError.Offline)
+        }
+        if deadline_ms <= now_ms {
+            return Result.Err(WorkerSubmitError.Expired)
+        }
+        if self.slots.len() >= self.capacity {
+            return Result.Err(WorkerSubmitError.AtCapacity)
+        }
+        if self.next_request == u64.MAX {
+            return Result.Err(WorkerSubmitError.Exhausted)
+        }
+        self.next_request += 1
+        let ticket = WorkerTicket { generation: self.last_generation, request: self.next_request }
+        let outcome: Option<WorkerOutcome<R>> = Option.None
+        self.slots.push(WorkerSlot { ticket, deadline_ms, outcome })
+        Result.Ok(ticket)
+    }
+
+    priv fn locate(&self, ticket: WorkerTicket): Option<usize> {
+        for i in 0..self.slots.len() {
+            if self.slots[i].ticket == ticket {
+                return Option.Some(i)
+            }
+        }
+        Option.None
+    }
+
+    /// Return true only if a reply was accepted before the deadline.
+    fn reply(&mut self, ticket: WorkerTicket, now_ms: u64, reply: R): bool {
+        if let Option.Some(i) = self.locate(ticket) {
+            if self.slots[i].outcome.is_none() {
+                if now_ms >= self.slots[i].deadline_ms {
+                    self.slots[i].outcome = Option.Some(WorkerOutcome.TimedOut)
+                    return false
+                }
+                self.slots[i].outcome = Option.Some(WorkerOutcome.Reply(reply))
+                return true
+            }
+        }
+        false
+    }
+
+    /// Cancel delivery to the app; send a transport cancellation separately.
+    fn cancel(&mut self, ticket: WorkerTicket): bool {
+        if let Option.Some(i) = self.locate(ticket) {
+            if self.slots[i].outcome.is_none() {
+                self.slots[i].outcome = Option.Some(WorkerOutcome.Cancelled)
+                return true
+            }
+        }
+        false
+    }
+
+    fn expire(&mut self, now_ms: u64) {
+        for i in 0..self.slots.len() {
+            if self.slots[i].outcome.is_none() && now_ms >= self.slots[i].deadline_ms {
+                self.slots[i].outcome = Option.Some(WorkerOutcome.TimedOut)
+            }
+        }
+    }
+
+    /// Fail pending requests but keep already completed replies available.
+    /// Duplicate and obsolete exit events are ignored.
+    fn disconnect(&mut self, generation: u64): bool {
+        if !self.connected || generation != self.last_generation {
+            return false
+        }
+        self.connected = false
+        for i in 0..self.slots.len() {
+            if self.slots[i].outcome.is_none() {
+                self.slots[i].outcome = Option.Some(WorkerOutcome.Disconnected)
+            }
+        }
+        true
+    }
+
+    /// Consume a terminal outcome exactly once; pending and unknown are None.
+    fn take_outcome(&mut self, ticket: WorkerTicket): Option<WorkerOutcome<R>> {
+        if let Option.Some(i) = self.locate(ticket) {
+            if self.slots[i].outcome.is_some() {
+                return self.slots.remove(i).outcome
+            }
+        }
+        Option.None
+    }
+}
+
+test "worker exit retains replies, fails pending work, and rejects stale delivery after restart" {
+    let mut requests = WorkerRequests<i32>.new(2)
+    let first = requests.attach().unwrap()
+    let completed = requests.submit(0, 100).unwrap()
+    let pending = requests.submit(0, 100).unwrap()
+    assert(requests.reply(completed, 5, 42))?
+    assert(requests.disconnect(first))?
+    let second = requests.attach().unwrap()
+    assert(!requests.disconnect(first))?
+    assert(!requests.reply(pending, 9, 17))?
+    if let Option.Some(WorkerOutcome.Reply(number)) = requests.take_outcome(completed) {
+        assert_eq(number, 42)?
+    } else {
+        assert(false)?
+    }
+    assert(requests.take_outcome(completed).is_none())?
+    if let Option.Some(WorkerOutcome.Disconnected) = requests.take_outcome(pending) {} else {
+        assert(false)?
+    }
+    let fresh = requests.submit(10, 30).unwrap()
+    assert(requests.reply(fresh, 12, 21))?
+    assert(requests.disconnect(second))?
+}
+
+test "worker capacity, deadline and cancellation cover undrained terminal outcomes" {
+    let mut requests = WorkerRequests<i32>.new(1)
+    assert(requests.submit(0, 10).is_err())?
+    let _ = requests.attach()
+    assert(requests.submit(10, 10).is_err())?
+    let first = requests.submit(0, 10).unwrap()
+    assert(!requests.reply(first, 10, 7))?
+    assert(requests.submit(10, 20).is_err())?
+    if let Option.Some(WorkerOutcome.TimedOut) = requests.take_outcome(first) {} else {
+        assert(false)?
+    }
+    let second = requests.submit(10, 20).unwrap()
+    assert(requests.cancel(second))?
+    requests.expire(20)
+    assert(!requests.reply(second, 20, 1))?
+    if let Option.Some(WorkerOutcome.Cancelled) = requests.take_outcome(second) {} else {
+        assert(false)?
+    }
+}

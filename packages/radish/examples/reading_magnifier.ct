@@ -1,0 +1,127 @@
+//! An opt-in zoomable reading pane. Only the document reflows; the controls stay their usual size.
+//! Run with `--capture OUTPUT.png` for a high-contrast, headless 200% snapshot.
+
+use std.env
+
+use images
+
+use radish.{
+    App,
+    Driver,
+    DriverOptions,
+    Element,
+    Input,
+    Key,
+    Modifiers,
+    RunOptions,
+    Style,
+    Theme,
+    button,
+    column,
+    row,
+    scroll,
+    text,
+}
+
+const DOCUMENT: str = "Roots and leaves\n\nRadishes germinate quickly in cool soil. Thin seedlings to give each root room to grow. Water regularly for a crisp harvest.\n\nTry a small patch first. Mark sowing dates on the plant labels so you can compare varieties next season."
+
+enum Zoom : Copy, Clone {
+    Less,
+    More,
+    Reset,
+}
+
+struct Reader {
+    percent: i32,
+}
+
+Reader : App<Zoom> {
+    fn view(&self): Element<Zoom> {
+        column([
+            row([
+                button("Smaller (F7)").on_press(Zoom.Less),
+                button("Larger (F8)").on_press(Zoom.More),
+                button("Reset (F9)").on_press(Zoom.Reset),
+                text<Zoom>("{self.percent}%"),
+            ]).spacing(8.0),
+            scroll(
+                text<Zoom>(DOCUMENT)
+                    .key("reading-document")
+                    .named(DOCUMENT)
+                    .allow_selection()
+                    .styled(Style.new().font_size(14.0 * (self.percent as f64) / 100.0))
+                    .width(400.0),
+            ).height(220.0),
+        ]).padding(14.0).spacing(12.0).on_event(|event| match event {
+                Input.KeyDown(Key.F7, _) => Option.Some(Zoom.Less),
+                Input.KeyDown(Key.F8, _) => Option.Some(Zoom.More),
+                Input.KeyDown(Key.F9, _) => Option.Some(Zoom.Reset),
+                _ => Option.None,
+            })
+    }
+
+    fn update(&mut self, message: Zoom) {
+        self.percent = match message {
+            Zoom.Less => (self.percent - 25).max(100),
+            Zoom.More => (self.percent + 25).min(300),
+            Zoom.Reset => 100,
+        }
+    }
+}
+
+fn reading_theme(): Theme {
+    let mut theme = Theme.light()
+    theme.background = 0x000000ff
+    theme.surface = 0x111111ff
+    theme.text = 0xffffffff
+    theme.border = 0xffffffff
+    theme.focus = 0xffff00ff
+    theme
+}
+
+test "reading zoom preserves semantic identity and actual selection" {
+    let mut driver = Driver<Reader, Zoom>.new(Reader { percent: 100 }, 440.0, 290.0)
+    assert(driver.focus("reading-document"))?
+    let id = driver.find_key("reading-document").unwrap()
+    let mut ctrl = Modifiers.none()
+    ctrl.ctrl = true
+    let _ = driver.press(Key.Letter('a'), ctrl)
+    let i = driver.program.tree.index_of(id).unwrap()
+    let before = driver.program.tree.nodes[i].editor().unwrap().selection()
+    assert_eq(before, (0, DOCUMENT.len()))?
+    for _ in 0..10 {
+        let _ = driver.press(Key.F8, Modifiers.none())
+    }
+    assert_eq(driver.program.model.percent, 300)?
+    let after = driver.semantics()
+    assert_eq(after.focus, id)?
+    let mut document_nodes = 0
+    for node in after.nodes {
+        if node.name.as_str() == DOCUMENT {
+            document_nodes += 1
+        }
+    }
+    assert_eq(document_nodes, 1)?
+    let i = driver.program.tree.index_of(id).unwrap()
+    assert_eq(driver.program.tree.nodes[i].editor().unwrap().selection(), before)?
+    let _ = driver.press(Key.F9, Modifiers.none())
+    assert_eq(driver.program.model.percent, 100)?
+}
+
+fn main(): Result<()> {
+    let args = env.args()
+    if args.len() == 3 && args[1].as_str() == "--capture" {
+        let mut options = DriverOptions.new()
+        options.theme = reading_theme()
+        let mut driver = Driver<Reader, Zoom>.with_options(Reader { percent: 200 }, 440.0, 290.0, options)
+        let _ = driver.focus("reading-document")
+        images.save(&driver.screenshot().unwrap(), args[2].as_str())?
+        return Result.Ok(())
+    }
+    RunOptions<Reader, Zoom>
+        .new("Radish reading magnifier")
+        .theme(reading_theme())
+        .logical_size(440, 290)
+        .open(Reader { percent: 100 })?
+        .run()
+}

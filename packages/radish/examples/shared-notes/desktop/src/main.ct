@@ -1,0 +1,33 @@
+use notes_model.{Message, Notes}
+use radish.{App, Element, button, column, row, run, text}
+
+struct Desktop {
+    notes: Notes,
+}
+
+Desktop : App<Message> {
+    fn view(&self): Element<Message> {
+        let mut children = List<Element<Message>>.new()
+        children.push(text<Message>("NOTES"))
+        for index in 0..self.notes.len() {
+            let arrow = if index == self.notes.selected() { "▶ " } else { "  " }
+            let label = format("{}{}", arrow, self.notes.title(index))
+            children.push(text<Message>(label.as_str()))
+        }
+        children.push(row([
+                button("Previous").on_press(Message.Previous),
+                button("Next").on_press(Message.Next),
+                button("Archive").on_press(Message.Archive),
+                button("Restore").on_press(Message.Restore),
+            ]).spacing(10.0))
+        column(children).padding(10.0).spacing(10.0)
+    }
+
+    fn update(&mut self, message: Message) {
+        let _ = self.notes.update(message)
+    }
+}
+
+fn main(): Result<()> {
+    run<Desktop, Message>(Desktop { notes: Notes.new() }, "Shared notes", 500, 300)
+}

@@ -1,0 +1,181 @@
+//! Shared sparse, keyed projection for virtual lists, tables, and trees.
+
+priv const PAGE_SIZE: usize = 64
+priv const MAX_PAGES: usize = 32
+
+/// A provider should apply this order to the model before reading a range.
+enum ProjectionOrder : Copy, Clone, Eq, Debug {
+    Source,
+    Ascending,
+    Descending,
+}
+
+/// Identifies an exact range and projection revision, not a row identity.
+struct ProjectionRequest : Copy, Clone, Eq, Debug {
+    generation: u64,
+    ticket: u64,
+    start: usize,
+    count: usize,
+    order: ProjectionOrder,
+}
+
+priv struct ProjectionPage {
+    keys: List<u64>,
+    ticket: u64,
+}
+
+/// Bounded key mapping shared by multiple Radish views. The app supplies
+/// provider pages; no renderer, async task, or source collection is held.
+struct KeyProjection {
+    priv generation: u64,
+    priv next_ticket: u64,
+    priv total: usize,
+    priv order: ProjectionOrder,
+    priv pending: Map<usize, u64>,
+    priv pages: Map<usize, ProjectionPage>,
+    priv reverse: Map<u64, usize>,
+}
+
+KeyProjection {
+    fn new(total: usize, order: ProjectionOrder): KeyProjection {
+        KeyProjection {
+            generation: 1,
+            next_ticket: 1,
+            total,
+            order,
+            pending: Map<usize, u64>.new(),
+            pages: Map<usize, ProjectionPage>.new(),
+            reverse: Map<u64, usize>.new(),
+        }
+    }
+
+    /// Call when ordering, filters, source identity or count change. Previously
+    /// requested pages can no longer publish, even if the new range matches.
+    fn reset(&mut self, total: usize, order: ProjectionOrder) {
+        self.generation = self.generation.saturating_add(1)
+        self.total = total
+        self.order = order
+        self.pending.clear()
+        self.pages.clear()
+        self.reverse.clear()
+    }
+
+    /// Requests the aligned page containing the slot. A newer request for
+    /// the same page supersedes an older one. Bound outstanding provider work.
+    fn request(&mut self, slot: usize): Option<ProjectionRequest> {
+        if slot >= self.total || self.next_ticket == u64.MAX {
+            return Option.None
+        }
+        let start = (slot / PAGE_SIZE) * PAGE_SIZE
+        if !self.pending.contains_key(&start) && self.pending.len() >= MAX_PAGES {
+            return Option.None
+        }
+        let ticket = self.next_ticket
+        self.next_ticket += 1
+        self.pending.insert(start, ticket)
+        Option.Some(ProjectionRequest {
+            generation: self.generation,
+            ticket,
+            start,
+            count: (self.total - start).min(PAGE_SIZE),
+            order: self.order,
+        })
+    }
+
+    priv fn remove_page(&mut self, start: usize) {
+        if let Option.Some(page) = self.pages.remove(&start) {
+            for id in page.keys {
+                let _ = self.reverse.remove(&id)
+            }
+        }
+    }
+
+    priv fn oldest_page(&self): usize {
+        let mut oldest_start: usize = 0
+        let mut oldest_ticket = u64.MAX
+        for (start, page) in self.pages.iter() {
+            if page.ticket < oldest_ticket {
+                oldest_ticket = page.ticket
+                oldest_start = *start
+            }
+        }
+        oldest_start
+    }
+
+    /// Reject mismatched lengths, duplicate keys and stale results before
+    /// touching existing data. Evict the oldest resident page under pressure.
+    fn publish(&mut self, request: ProjectionRequest, keys: List<u64>): bool {
+        if self.generation != request.generation
+            || self.order != request.order
+            || request.start >= self.total
+            || request.count != (self.total - request.start).min(PAGE_SIZE)
+            || keys.len() != request.count
+            || !self.pending.get(&request.start).is_some_and(|t| *t == request.ticket) {
+            return false
+        }
+        let mut seen = Set<u64>.new()
+        for id in keys.iter() {
+            if seen.contains(&id)
+                || self.reverse
+                    .get(&id)
+                    .is_some_and(|slot| { *slot < request.start || *slot - request.start >= request.count }) {
+                return false
+            }
+            seen.insert(id)
+        }
+        self.remove_page(request.start)
+        if self.pages.len() >= MAX_PAGES {
+            let oldest = self.oldest_page()
+            self.remove_page(oldest)
+        }
+        for i in 0..keys.len() {
+            self.reverse.insert(keys[i], request.start + i)
+        }
+        self.pages.insert(request.start, ProjectionPage { keys, ticket: request.ticket })
+        let _ = self.pending.remove(&request.start)
+        true
+    }
+
+    /// Cached source identity at a projected position, or none if not loaded.
+    fn key_at(&self, slot: usize): Option<u64> {
+        if slot >= self.total {
+            return Option.None
+        }
+        let start = (slot / PAGE_SIZE) * PAGE_SIZE
+        let page = self.pages.get(&start) orelse return Option.None
+        Option.Some(page.keys[slot - start])
+    }
+
+    /// Current visible position of a selected source identity when loaded.
+    fn position_of(&self, id: u64): Option<usize> {
+        self.reverse.get(&id).map(|slot| *slot)
+    }
+}
+
+priv fn descending_page(request: ProjectionRequest, total: usize): List<u64> {
+    let mut keys = List<u64>.new()
+    for i in 0..request.count {
+        keys.push((total - 1 - request.start - i) as u64)
+    }
+    keys
+}
+
+test "sparse list and table ranges share stable keys and reject stale provider results" {
+    let mut map = KeyProjection.new(1000000, ProjectionOrder.Source)
+    let obsolete = map.request(9).unwrap()
+    assert_eq(obsolete.start, 0)?
+    map.reset(1000000, ProjectionOrder.Descending)
+    let a = map.request(63).unwrap()
+    let b = map.request(64).unwrap()
+    let replaced = map.request(66).unwrap()
+    assert_eq(a.count, 64)?
+    assert_eq(b.start, replaced.start)?
+    assert(!map.publish(obsolete, descending_page(obsolete, 1000000)))?
+    assert(!map.publish(b, descending_page(b, 1000000)))?
+    assert(map.publish(replaced, descending_page(replaced, 1000000)))?
+    assert(map.publish(a, descending_page(a, 1000000)))?
+    assert_eq(map.key_at(63), Option.Some(999936))?
+    assert_eq(map.position_of(999933), Option.Some(66))?
+    assert_eq(map.key_at(65536), Option.None)?
+    assert(!map.publish(a, descending_page(a, 1000000)))?
+}

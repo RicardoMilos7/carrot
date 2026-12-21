@@ -1,0 +1,8 @@
+[package]
+name = "notes_terminal"
+version = "0.1.0"
+edition = "2027"
+
+[dependencies]
+notes_model = { path = "../model" }
+tui = { path = "../../../../tui" }

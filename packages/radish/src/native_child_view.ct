@@ -1,0 +1,196 @@
+//! An explicit adapter for an externally owned child view. It is not a
+//! render node, and does not transfer ownership of the external handle.
+
+struct ChildViewRect : Copy, Clone, Eq, Debug {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+ChildViewRect {
+    priv fn valid(&self): bool {
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.width.is_finite()
+            && self.height.is_finite()
+            && self.width >= 0.0
+            && self.height >= 0.0
+            && (self.x + self.width).is_finite()
+            && (self.y + self.height).is_finite()
+    }
+
+    priv fn clipped(&self, parent: ChildViewRect): ChildViewRect {
+        let x = self.x.max(parent.x)
+        let y = self.y.max(parent.y)
+        let right = (self.x + self.width).min(parent.x + parent.width)
+        let bottom = (self.y + self.height).min(parent.y + parent.height)
+        ChildViewRect { x, y, width: (right - x).max(0.0), height: (bottom - y).max(0.0) }
+    }
+}
+
+/// Logical layout bounds and effective native view clipping. The adapter may
+/// not display outside clip. Native z-order is relative to sibling views,
+/// never a promise that an overlapping Radish/GPU item composites above it.
+struct ChildViewPlacement : Copy, Clone, Eq, Debug {
+    frame: ChildViewRect,
+    clip: ChildViewRect,
+    scale: f64,
+    order: i32,
+}
+
+ChildViewPlacement {
+    priv fn drawable(&self): bool {
+        self.clip.width > 0.0 && self.clip.height > 0.0
+    }
+}
+
+error enum ChildViewError : Copy, Clone, Eq, Debug {
+    Unsupported "This host does not support externally owned child views",
+    InvalidGeometry "The child view placement is invalid",
+    InvalidToken "The child view handle is invalid",
+    Detached "The child view is detached",
+    Hidden "A clipped or unplaced child view cannot receive focus",
+    Refused "The child view host refused the operation",
+}
+
+/// Implement on the owning UI thread. Detach must restore the external
+/// view to its owner or leave it safely unparented; never destroy it.
+interface ChildViewHost {
+    fn attach_child(&mut self, token: u64): Result<(), ChildViewError>
+    fn place_child(&mut self, token: u64, placement: ChildViewPlacement): Result<(), ChildViewError>
+    fn focus_child(&mut self, token: u64, focused: bool): Result<(), ChildViewError>
+    fn detach_child(&mut self, token: u64)
+}
+
+struct NativeChildView<H: ChildViewHost> {
+    priv host: H,
+    priv token: u64,
+    priv mounted: bool,
+    priv focused: bool,
+    priv placement: Option<ChildViewPlacement>,
+}
+
+NativeChildView<H> {
+    /// The caller attests that the token continues to be valid until detach.
+    /// No default Radish platform enables this provider.
+    fn attach(host: H, token: u64): Result<NativeChildView<H>, ChildViewError> {
+        if token == 0 {
+            return Result.Err(ChildViewError.InvalidToken)
+        }
+        let mut host = host
+        host.attach_child(token)?
+        Result.Ok(NativeChildView<H> { host, token, mounted: true, focused: false, placement: Option.None })
+    }
+
+    fn place(&mut self, frame: ChildViewRect, viewport: ChildViewRect, scale: f64, order: i32): Result<
+        (),
+        ChildViewError,
+    > {
+        if !self.mounted {
+            return Result.Err(ChildViewError.Detached)
+        }
+        if !frame.valid() || !viewport.valid() || !scale.is_finite() || scale <= 0.0 {
+            return Result.Err(ChildViewError.InvalidGeometry)
+        }
+        let placement = ChildViewPlacement { frame, clip: frame.clipped(viewport), scale, order }
+        if !placement.clip.valid() {
+            return Result.Err(ChildViewError.InvalidGeometry)
+        }
+        if self.placement == Option.Some(placement) {
+            return Result.Ok(())
+        }
+        if self.focused && !placement.drawable() {
+            self.focus(false)?
+        }
+        self.host.place_child(self.token, placement)?
+        self.placement = Option.Some(placement)
+        Result.Ok(())
+    }
+
+    fn focus(&mut self, focused: bool): Result<(), ChildViewError> {
+        if !self.mounted {
+            return Result.Err(ChildViewError.Detached)
+        }
+        if focused {
+            let placed = self.placement orelse return Result.Err(ChildViewError.Hidden)
+            if !placed.drawable() {
+                return Result.Err(ChildViewError.Hidden)
+            }
+        }
+        if focused != self.focused {
+            self.host.focus_child(self.token, focused)?
+            self.focused = focused
+        }
+        Result.Ok(())
+    }
+
+    fn detach(&mut self) {
+        if self.mounted {
+            self.mounted = false
+            if self.focused {
+                let _ = self.host.focus_child(self.token, false)
+            }
+            self.focused = false
+            self.placement = Option.None
+            self.host.detach_child(self.token)
+        }
+    }
+}
+
+NativeChildView<H> : Drop {
+    fn drop(&mut self) {
+        self.detach()
+    }
+}
+
+priv struct FakeChildHost {
+    updates: i32,
+    focus_changes: i32,
+    detaches: i32,
+    current: Option<ChildViewPlacement>,
+}
+
+FakeChildHost : ChildViewHost {
+    fn attach_child(&mut self, token: u64): Result<(), ChildViewError> {
+        if token != 42 {
+            return Result.Err(ChildViewError.Refused)
+        }
+        Result.Ok(())
+    }
+    fn place_child(&mut self, _token: u64, placement: ChildViewPlacement): Result<(), ChildViewError> {
+        self.updates += 1
+        self.current = Option.Some(placement)
+        Result.Ok(())
+    }
+    fn focus_child(&mut self, _token: u64, _focused: bool): Result<(), ChildViewError> {
+        self.focus_changes += 1
+        Result.Ok(())
+    }
+    fn detach_child(&mut self, _token: u64) {
+        self.detaches += 1
+    }
+}
+
+test "child view clips, yields focus and detaches without taking ownership" {
+    let mock = FakeChildHost { updates: 0, focus_changes: 0, detaches: 0, current: Option.None }
+    let mut child = NativeChildView<FakeChildHost>.attach(mock, 42)?
+    let viewport = ChildViewRect { x: 0.0, y: 0.0, width: 100.0, height: 100.0 }
+    let frame = ChildViewRect { x: -10.0, y: 20.0, width: 50.0, height: 40.0 }
+    assert(child.focus(true).is_err())?
+    child.place(frame, viewport, 2.0, 3)?
+    child.place(frame, viewport, 2.0, 3)?
+    assert_eq(child.host.updates, 1)?
+    let placement = child.host.current.unwrap()
+    assert_eq(placement.clip, ChildViewRect { x: 0.0, y: 20.0, width: 40.0, height: 40.0 })?
+    assert_eq(placement.scale, 2.0)?
+    assert_eq(placement.order, 3)?
+    child.focus(true)?
+    child.place(ChildViewRect { x: 200.0, y: 20.0, width: 50.0, height: 40.0 }, viewport, 2.0, 3)?
+    assert_eq(child.host.focus_changes, 2)?
+    assert(child.focus(true).is_err())?
+    child.detach()
+    child.detach()
+    assert_eq(child.host.detaches, 1)?
+    assert(child.place(frame, viewport, 1.0, 0).is_err())?
+}

@@ -1,0 +1,51 @@
+priv use std.fs
+priv use std.fs.File
+
+priv use json
+
+priv use app_source.{TranslationModule, extract_translations, validate_translation}
+
+priv const MAX_SOURCE_BYTES: u64 = 256 * 1024
+
+priv fn read_translation_file(path: str): Result<String, String> {
+    let meta = fs.metadata(path).map_err(|cause| format("{path}: {cause}"))?
+    if !meta.is_file() || meta.size > MAX_SOURCE_BYTES {
+        return Result.Err(format("{path}: expected a regular UTF-8 source file no larger than 256 KiB"))
+    }
+    let mut file = File.open(path).map_err(|cause| format("{path}: {cause}"))?
+    let mut bytes = List<u8>.with_capacity(meta.size as usize + 1)
+    file.read_exact(&mut bytes, meta.size as usize).map_err(|cause| format("{path}: {cause}"))?
+    let extra = file.read(&mut bytes, 1).map_err(|cause| format("{path}: {cause}"))?
+    if extra != 0 {
+        return Result.Err(format("{path}: source changed while reading"))
+    }
+    file.close().map_err(|cause| format("{path}: {cause}"))?
+    String.from_utf8(bytes).map_err(|_| format("{path}: expected valid UTF-8"))
+}
+
+priv fn load_translation_modules(paths: &List<String>): Result<List<TranslationModule>, String> {
+    if paths.len() > 128 {
+        return Result.Err("at most 128 translation modules".to_string())
+    }
+    let mut modules = List<TranslationModule>.new()
+    for i in 0..paths.len() {
+        let path = paths[i].as_str()
+        let source = read_translation_file(path)?
+        modules.push(TranslationModule { path: path.to_string(), source })
+    }
+    Result.Ok(modules)
+}
+
+fn render_translation_catalog(paths: &List<String>, translation_paths: &List<String>): Result<String, String> {
+    if paths.is_empty() {
+        return Result.Err("expected at least one annotated Carrot source path".to_string())
+    }
+    let sources = load_translation_modules(paths)?
+    let catalog = extract_translations(&sources)?
+    let localized_sources = load_translation_modules(translation_paths)?
+    let localized = extract_translations(&localized_sources)?
+    for i in 0..localized.len() {
+        validate_translation(&catalog, &localized[i])?
+    }
+    json.to_string_pretty(&catalog).map_err(|cause| format("cannot serialize translation catalog: {cause}"))
+}

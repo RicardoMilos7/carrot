@@ -9,6 +9,17 @@ priv use startup_font.{AppFont, StartupFace, same_startup_face}
 priv use text_overflow.first_line_end
 priv use tree.{Align, Element, Justify, Kind, Limits, Rect, Track}
 
+/// A logical size that could not fit in a spanned grid. A missing child ID
+/// identifies the complete grid's tracks; otherwise the assigned cell is too
+/// small for that child's minimum. Layout still deterministically clips.
+struct GridConstraint : Copy, Clone, Debug {
+    child_id: Option<usize>,
+    available_width: f64,
+    available_height: f64,
+    required_width: f64,
+    required_height: f64,
+}
+
 priv fn clamp(value: f64, low: f64, high: f64): f64 {
     value.max(low).min(high)
 }
@@ -266,7 +277,160 @@ priv fn constrained_fractions<M>(item: &Element<M>, cols: &mut List<f64>, width:
     }
 }
 
+priv struct GridSlot : Copy {
+    node: usize,
+    row: usize,
+    col: usize,
+    rows: usize,
+    cols: usize,
+}
+
+priv fn grid_has_spans<M>(nodes: &List<Node<M>>, parent: usize): bool {
+    let mut child = parent + 1
+    while child < nodes[parent].end {
+        let c = &nodes[child]
+        if c.element.position.is_none() && (c.element.grid_rows() != 1 || c.element.grid_columns() != 1) {
+            return true
+        }
+        child = c.end
+    }
+    false
+}
+
+priv fn span_size(values: &List<f64>, start: usize, count: usize, gap: f64): f64 {
+    let mut size = ((count - 1) as f64) * gap
+    for i in start..start + count {
+        size += values[i]
+    }
+    size
+}
+
+priv fn track_offsets(values: &List<f64>, gap: f64): List<f64> {
+    let mut offsets = List<f64>.with_capacity(values.len())
+    let mut start = 0.0
+    for value in values.iter() {
+        offsets.push(start)
+        start += value + gap
+    }
+    offsets
+}
+
+priv fn spanned_grid<M>(nodes: &List<Node<M>>, parent: usize, width: f64): (List<f64>, List<f64>, List<GridSlot>) {
+    let item = &nodes[parent].element
+    let n = item.tracks.len()
+    let mut slots = List<GridSlot>.new()
+    let mut occupied = List<usize>.new()
+    for _ in 0..n {
+        occupied.push(0)
+    }
+    let mut row: usize = 0
+    let mut col: usize = 0
+    let mut last_row: usize = 0
+    let mut child = parent + 1
+    while child < nodes[parent].end {
+        let c = &nodes[child]
+        if c.element.position.is_none() {
+            let cols = c.element.grid_columns().min(n)
+            let rows = c.element.grid_rows()
+            loop {
+                if col + cols > n {
+                    row += 1
+                    col = 0
+                }
+                let mut free = true
+                for i in col..col + cols {
+                    if occupied[i] > row {
+                        col = i + 1
+                        free = false
+                        break
+                    }
+                }
+                if free {
+                    break
+                }
+            }
+            slots.push(GridSlot { node: child, row, col, rows, cols })
+            for i in col..col + cols {
+                occupied[i] = row + rows
+            }
+            last_row = last_row.max(row + rows)
+            col += cols
+        }
+        child = c.end
+    }
+    let mut cols = List<f64>.new()
+    for track in item.tracks.iter() {
+        cols.push(
+            match track {
+                Track.Fixed(value) => value.max(0.0),
+                _ => 0.0,
+            },
+        )
+    }
+    // Single-track minima before multi-track deficits to avoid adding space
+    // to a span that already fits once its independent cells are measured.
+    for single in [true, false] {
+        for slot in slots.iter() {
+            if (slot.cols == 1) != single {
+                continue
+            }
+            let child = &nodes[slot.node]
+            let mut candidates = List<usize>.new()
+            let mut intrinsic = false
+            for i in slot.col..slot.col + slot.cols {
+                match item.tracks[i] {
+                    Track.Auto => {
+                        intrinsic = true
+                        candidates.push(i)
+                    }
+                    Track.Fraction(_) => {
+                        intrinsic = intrinsic || width < 0.0
+                        candidates.push(i)
+                    }
+                    _ => {}
+                }
+            }
+            if !candidates.is_empty() {
+                let need = if intrinsic { child.natural_width } else { child.element.limits.min_width }
+                let deficit = (need - span_size(&cols, slot.col, slot.cols, item.gap)).max(0.0)
+                let share = deficit / (candidates.len() as f64)
+                for k in candidates {
+                    cols[k] += share
+                }
+            }
+        }
+    }
+    if width >= 0.0 {
+        constrained_fractions(item, &mut cols, width)
+    }
+    let mut rows = List<f64>.new()
+    for _ in 0..last_row {
+        rows.push(0.0)
+    }
+    for single in [true, false] {
+        for slot in slots.iter() {
+            if (slot.rows == 1) != single {
+                continue
+            }
+            let cell_width = span_size(&cols, slot.col, slot.cols, item.gap)
+            let child = &nodes[slot.node]
+            let w = child_width(child, cell_width, Align.Stretch)
+            let need = if width >= 0.0 { height_for_width(nodes, slot.node, w) } else { child.natural_height }
+            let deficit = (need - span_size(&rows, slot.row, slot.rows, item.gap)).max(0.0)
+            let share = deficit / (slot.rows as f64)
+            for k in slot.row..slot.row + slot.rows {
+                rows[k] += share
+            }
+        }
+    }
+    (cols, rows, slots)
+}
+
 priv fn grid_tracks<M>(nodes: &List<Node<M>>, index: usize, width: f64): (List<f64>, List<f64>) {
+    if grid_has_spans(nodes, index) {
+        let (cols, rows, _) = spanned_grid(nodes, index, width)
+        return (cols, rows)
+    }
     let item = &nodes[index].element
     let n = item.tracks.len()
     let mut cols = List<f64>.with_capacity(n)
@@ -695,7 +859,39 @@ priv fn flex<M>(tree: &mut Tree<M>, parent: usize, area: Rect, clip: Rect, kind:
     flex_line(tree, parent, &indices, last, clip, horizontal)
 }
 
+// Grid measurement and placement use the same available width, including
+// fixed preferred dimensions on ratio children. Clip to the union of the
+// assigned tracks so explicit limits cannot cover another cell.
+priv fn place_grid_cell<M>(tree: &mut Tree<M>, child: usize, slot: Rect, area: Rect, clip: Rect, rtl: bool) {
+    let node = &tree.nodes[child]
+    let limits = node.element.limits
+    let width = child_width(node, slot.width, Align.Stretch)
+    let (w, h) =
+        ratio_box(&node.element, width, slot.height)
+        orelse (width, clamp(slot.height, limits.min_height, limits.max_height))
+    let cell = mirror(Rect.new(slot.x, slot.y, w, h), area, rtl)
+    let track = mirror(slot, area, rtl).snap(tree.scale)
+    place(tree, child, cell, clip.intersection(track))
+}
+
 priv fn arrange_grid<M>(tree: &mut Tree<M>, parent: usize, area: Rect, clip: Rect) {
+    if grid_has_spans(&tree.nodes, parent) {
+        let (cols, rows, slots) = spanned_grid(&tree.nodes, parent, area.width.max(0.0))
+        let rtl = tree.nodes[parent].element.rtl
+        let gap = tree.nodes[parent].element.gap
+        let left = track_offsets(&cols, gap)
+        let top = track_offsets(&rows, gap)
+        for slot in slots {
+            let track = Rect.new(
+                area.x + left[slot.col],
+                area.y + top[slot.row],
+                span_size(&cols, slot.col, slot.cols, gap),
+                span_size(&rows, slot.row, slot.rows, gap),
+            )
+            place_grid_cell(tree, slot.node, track, area, clip, rtl)
+        }
+        return
+    }
     let (cols, rows) = grid_tracks(&tree.nodes, parent, area.width)
     let rtl = tree.nodes[parent].element.rtl
     let gap = tree.nodes[parent].element.gap
@@ -707,22 +903,7 @@ priv fn arrange_grid<M>(tree: &mut Tree<M>, parent: usize, area: Rect, clip: Rec
         if tree.nodes[child].element.position.is_none() {
             let col = seq % cols.len()
             let row = seq / cols.len()
-            let limits = tree.nodes[child].element.limits
-            let (w, h) =
-                ratio_box(
-                    &tree.nodes[child].element,
-                    child_width(&tree.nodes[child], cols[col], Align.Stretch),
-                    rows[row],
-                )
-                orelse (
-                    child_width(&tree.nodes[child], cols[col], Align.Stretch),
-                    clamp(rows[row], limits.min_height, limits.max_height),
-                )
-            let cell = Rect.new(left, top, w, h)
-            // Fixed tracks stay fixed even if a cell's explicit minimum is wider.
-            // Its clipped paint and hit area must not cover an adjacent column.
-            let track = mirror(Rect.new(left, top, cols[col], rows[row]), area, rtl).snap(tree.scale)
-            place(tree, child, mirror(cell, area, rtl), clip.intersection(track))
+            place_grid_cell(tree, child, Rect.new(left, top, cols[col], rows[row]), area, clip, rtl)
             left += cols[col] + gap
             if col + 1 == cols.len() {
                 top += rows[row] + gap
@@ -878,6 +1059,57 @@ priv fn place<M>(tree: &mut Tree<M>, index: usize, requested: Rect, ancestor: Re
 }
 
 Tree<M> {
+    /// Compute diagnostics for one laid-out spanned grid, by retained ID.
+    /// The aggregate track overflow comes first, then any child minimum
+    /// overflow in source order. Unknown IDs and ordinary non-spanned
+    /// layouts return an empty list. This does not mutate or relayout the tree.
+    fn grid_constraints(&self, grid_id: usize): List<GridConstraint> {
+        let mut out = List<GridConstraint>.new()
+        let index = match self.index_of(grid_id) {
+            Option.Some(found) => found,
+            Option.None => return out,
+        }
+        let node = &self.nodes[index]
+        let element = &node.element
+        if element.kind != Kind.Grid || element.tracks.is_empty() || !grid_has_spans(&self.nodes, index) {
+            return out
+        }
+        let padding = element.inset * 2.0
+        let width = (node.bounds.width - padding).max(0.0)
+        let height = (node.bounds.height - padding).max(0.0)
+        let gap = element.gap
+        let (cols, rows, slots) = spanned_grid(&self.nodes, index, width)
+        let required_width = extent(&cols, gap)
+        let required_height = extent(&rows, gap)
+        // Avoid reporting roundoff from distributing fractional space.
+        let epsilon = 0.000001
+        if required_width > width + epsilon || required_height > height + epsilon {
+            out.push(GridConstraint {
+                child_id: Option.None,
+                available_width: width,
+                available_height: height,
+                required_width,
+                required_height,
+            })
+        }
+        for slot in slots {
+            let child = &self.nodes[slot.node]
+            let limits = child.element.limits
+            let available_width = span_size(&cols, slot.col, slot.cols, gap)
+            let available_height = span_size(&rows, slot.row, slot.rows, gap)
+            if limits.min_width > available_width + epsilon || limits.min_height > available_height + epsilon {
+                out.push(GridConstraint {
+                    child_id: Option.Some(child.id),
+                    available_width,
+                    available_height,
+                    required_width: limits.min_width,
+                    required_height: limits.min_height,
+                })
+            }
+        }
+        out
+    }
+
     /// Match renderer font selection. The default embedded font is deterministic.
     fn use_system_fonts(&mut self, enabled: bool) {
         if self.system_fonts == enabled {

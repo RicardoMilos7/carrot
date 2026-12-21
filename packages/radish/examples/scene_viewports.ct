@@ -1,0 +1,67 @@
+// One 10,000-shape world, two independent zooms, and one Radish app loop.
+use radish
+use radish.{Align, App, DisplayList, Element, Rect, Scene2D, SceneShape, SceneViewport}
+
+enum Message : Copy, Clone {
+    ZoomIn,
+    ZoomOut,
+}
+
+struct Demo {
+    scene: Shared<Scene2D>,
+    zoom: f64,
+}
+
+fn paint_scene(scene: &Scene2D, frame: &mut DisplayList, area: Rect, zoom: f64) {
+    if area.width > 0.0 && area.height > 0.0 {
+        let view = SceneViewport.new(area, 0.0, 0.0, zoom).unwrap()
+        let _ = scene.draw(frame, view)
+    }
+}
+
+Demo : App<Message> {
+    fn view(&self): Element<Message> {
+        let editor = self.scene.clone()
+        let minimap = self.scene.clone()
+        let zoom = self.zoom
+        radish.column([
+                radish
+                    .row(
+                        [
+                            radish.button("Zoom in").on_press(Message.ZoomIn),
+                            radish.button("Zoom out").on_press(Message.ZoomOut),
+                        ],
+                    )
+                    .spacing(8.0),
+                radish.row([
+                        radish
+                            .canvas<Message>(580.0, 360.0, |frame, area| paint_scene(editor.get(), frame, area, zoom))
+                            .named("Scene editor")
+                            .grow(),
+                        radish
+                            .canvas<Message>(160.0, 160.0, |frame, area| paint_scene(minimap.get(), frame, area, 0.1))
+                            .named("Scene overview"),
+                    ]).spacing(12.0).grow(),
+            ]).padding(12.0).spacing(12.0).align_children(Align.Stretch)
+    }
+
+    fn update(&mut self, message: Message) {
+        match message {
+            Message.ZoomIn => self.zoom = (self.zoom * 1.25).min(8.0),
+            Message.ZoomOut => self.zoom = (self.zoom / 1.25).max(0.125),
+        }
+    }
+}
+
+fn main(): Result<()> {
+    let mut shapes = List<SceneShape>.new()
+    for i in 0..10000 {
+        shapes.push(SceneShape {
+            id: i as u64,
+            bounds: Rect.new(((i % 100) as f64) * 16.0, ((i / 100) as f64) * 16.0, 12.0, 12.0),
+            color: if i % 4 == 0 { 0xc43259ff } else { 0x26546cff },
+        })
+    }
+    let scene = Scene2D.new(shapes).unwrap()
+    radish.run<Demo, Message>(Demo { scene: Shared.new(scene), zoom: 1.0 }, "Radish scene viewports")
+}

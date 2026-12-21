@@ -416,3 +416,78 @@ test "text shortcut suppression stays modal scoped and ignores disabled or read-
     assert(scene.focus(label))?
     assert_eq(scene.dispatch(Input.KeyDown(Key.Letter('s'), bare)), Option.Some(1))?
 }
+
+test "stationary selection drag scrolls on the clock and stops on release" {
+    let mut scene = Tree<i32>.new(120.0, 45.0)
+    scene.rebuild(text_area<i32>("one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine"))
+    let _ = scene.dispatch(Input.Down(18.0, 12.0))
+    let _ = scene.dispatch(Input.Move(18.0, 70.0))
+    let before = scene.nodes[0].editor().unwrap().first
+    let caret = scene.nodes[0].editor().unwrap().cursor
+    scene.advance_visual(49)
+    assert_eq(scene.nodes[0].editor().unwrap().first, before)?
+    scene.advance_visual(1)
+    assert(scene.nodes[0].editor().unwrap().first > before)?
+    assert(scene.nodes[0].editor().unwrap().cursor > caret)?
+    let _ = scene.dispatch(Input.Up(18.0, 70.0))
+    let released = scene.nodes[0].editor().unwrap().first
+    scene.advance_visual(500)
+    assert_eq(scene.nodes[0].editor().unwrap().first, released)?
+    assert(scene.selection_scroll_due().is_none())?
+}
+
+test "Shift pointer presses preserve the focused editor anchor in both directions" {
+    let mut scene = Tree<i32>.new(120.0, 60.0)
+    scene.rebuild(text_area<i32>("zero\none\ntwo\nthree"))
+    let _ = scene.dispatch(Input.Down(18.0, 29.0))
+    let _ = scene.dispatch(Input.Up(18.0, 29.0))
+    let anchor = scene.nodes[0].editor().unwrap().anchor
+    let _ = scene.dispatch(Input.ShiftDown(37.0, 43.0))
+    let _ = scene.dispatch(Input.Up(37.0, 43.0))
+    assert_eq(scene.nodes[0].editor().unwrap().anchor, anchor)?
+    assert(scene.nodes[0].editor().unwrap().cursor > anchor)?
+    let _ = scene.dispatch(Input.ShiftDown(7.0, 9.0))
+    let _ = scene.dispatch(Input.Up(7.0, 9.0))
+    assert_eq(scene.nodes[0].editor().unwrap().anchor, anchor)?
+    assert(scene.nodes[0].editor().unwrap().cursor < anchor)?
+    let _ = scene.dispatch(Input.Down(30.0, 30.0))
+    assert_eq(scene.nodes[0].editor().unwrap().cursor, scene.nodes[0].editor().unwrap().anchor)?
+}
+
+test "Shift-click extends read-only right-to-left grapheme selection for copy" {
+    let source = "שָׁלוֹם"
+    let mut scene = Tree<i32>.new(180.0, 60.0)
+    scene.rebuild(text<i32>(source).allow_selection().width(160.0).height(42.0))
+    let body = scene.nodes[0].editor_area()
+    let x0 = body.x + body.width - 1.0
+    let x1 = body.x + 1.0
+    let y = body.y + 5.0
+    let _ = scene.dispatch(Input.Down(x0, y))
+    let _ = scene.dispatch(Input.Up(x0, y))
+    let _ = scene.dispatch(Input.ShiftDown(x1, y))
+    let _ = scene.dispatch(Input.Up(x1, y))
+    let mut cmd = Modifiers.none()
+    cmd.ctrl = true
+    let _ = scene.dispatch(Input.KeyDown(Key.Letter('c'), cmd))
+    assert_eq(scene.clipboard.as_str(), source)?
+}
+
+test "Shift-click copies text across an actual soft wrap" {
+    let source = "0123456789abcdefghij"
+    let mut scene = Tree<i32>.new(66.0, 86.0)
+    scene.rebuild(text_area<i32>(source))
+    let body = scene.nodes[0].editor_area()
+    let x = body.x + 10.0
+    let top = body.y + 4.0
+    let second = body.y + 24.0
+    let _ = scene.dispatch(Input.Down(x, top))
+    let _ = scene.dispatch(Input.Up(x, top))
+    let _ = scene.dispatch(Input.ShiftDown(x, second))
+    let _ = scene.dispatch(Input.Up(x, second))
+    let (begin, end) = scene.nodes[0].editor().unwrap().selection()
+    assert(begin < 5 && end >= 5)?
+    let mut ctrl = Modifiers.none()
+    ctrl.ctrl = true
+    let _ = scene.dispatch(Input.KeyDown(Key.Letter('c'), ctrl))
+    assert_eq(scene.clipboard.as_str(), source[begin..end])?
+}

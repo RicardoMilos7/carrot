@@ -1,0 +1,45 @@
+use notes_model.{Message, Notes}
+use tui.{Block, Event, Events, Frame, Input, KeyCode, Paragraph, Session, Terminal, TerminalError}
+
+fn main(): Result<()> {
+    run()?
+    Result.Ok(())
+}
+
+fn run(): Result<(), TerminalError> {
+    let events = Events<i32>.start(Session.open()?, Option.None)
+    let mut term = Terminal.new(0, 0)
+    let mut notes = Notes.new()
+    loop {
+        let mut list = "↑/↓ select, a archive, r restore, q quit\n\n".to_string()
+        for index in 0..notes.len() {
+            let marker = if index == notes.selected() { "> " } else { "  " }
+            list.push_str(marker)
+            list.push_str(notes.title(index))
+            list.push('\n')
+        }
+        term.draw_on(events.session(), |frame: &mut Frame| {
+            let area = frame.area()
+            frame.render_widget(Paragraph.new(list.as_str()).block(Block.bordered().title("Notes")), area)
+        })?
+        let event = events.next() orelse break
+        match event {
+            Event.Input(Input.Key(key)) => {
+                let message = match key.code {
+                    KeyCode.Escape => break,
+                    KeyCode.Char('q') => break,
+                    KeyCode.Up => Message.Previous,
+                    KeyCode.Down => Message.Next,
+                    KeyCode.Char('a') => Message.Archive,
+                    KeyCode.Char('r') => Message.Restore,
+                    _ => continue,
+                }
+                let _ = notes.update(message)
+            }
+            Event.InputError(reason) => return Result.Err(reason),
+            _ => {}
+        }
+    }
+    events.shutdown()
+    Result.Ok(())
+}

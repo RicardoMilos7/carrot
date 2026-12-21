@@ -1,0 +1,136 @@
+// Use -- followed by a PNG path for deterministic headless capture.
+use std.env
+
+use graphics.{Paint, Path}
+use images
+
+use radish
+use radish.{
+    Align,
+    App,
+    DisplayList,
+    Driver,
+    Element,
+    GraphDirection,
+    GraphDocument,
+    GraphEdge,
+    GraphNode,
+    GraphPort,
+    Rect,
+    SceneViewport,
+}
+
+enum Message : Copy, Clone {
+    Connect,
+    Disconnect,
+    PanRight,
+    PanLeft,
+    ZoomIn,
+    ZoomOut,
+}
+
+struct Demo {
+    graph: GraphDocument,
+    left: f64,
+    zoom: f64,
+    connected: bool,
+}
+
+fn draw(frame: &mut DisplayList, area: Rect, graph: &GraphDocument, left: f64, zoom: f64) {
+    if area.width <= 0.0 || area.height <= 0.0 {
+        return
+    }
+    let viewport = SceneViewport.new(area, left, 0.0, zoom).unwrap()
+    for edge in graph.edges().iter() {
+        if let Option.Some((x1, y1, x2, y2)) = graph.segment(edge, viewport) {
+            let mut line = Path.new()
+            line.move_to(x1, y1)
+            line.line_to(x2, y2)
+            frame.stroke(&line, &Paint.rgb(45, 99, 121), 2.0)
+        }
+    }
+    for node in graph.nodes().iter() {
+        let (x, y) = viewport.to_screen(node.bounds.x, node.bounds.y)
+        frame.rect(x, y, node.bounds.width * zoom, node.bounds.height * zoom, 6.0, 0x34615aff)
+    }
+}
+
+Demo : App<Message> {
+    fn view(&self): Element<Message> {
+        let graph = self.graph.clone()
+        let left = self.left
+        let zoom = self.zoom
+        let actions = radish.wrap([
+                radish.button("Connect Source output to Sink input").on_press(Message.Connect),
+                radish.button("Disconnect").on_press(Message.Disconnect),
+                radish.button("Pan left").on_press(Message.PanLeft),
+                radish.button("Pan right").on_press(Message.PanRight),
+                radish.button("Zoom in").on_press(Message.ZoomIn),
+                radish.button("Zoom out").on_press(Message.ZoomOut),
+            ]).spacing(8.0)
+        let canvas = radish
+            .canvas<Message>(420.0, 160.0, |frame, area| draw(frame, area, &graph, left, zoom))
+            .named("Connection diagram")
+            .grow()
+        let status = if self.connected { "Connected: Source output to Sink input" } else { "No connections" }
+        radish.column([
+                radish.text<Message>("Source: output, data"),
+                radish.text<Message>("Sink: input, data"),
+                radish.text<Message>(status),
+                actions,
+                canvas,
+            ]).spacing(10.0).padding(10.0).align_children(Align.Stretch)
+    }
+
+    fn update(&mut self, message: Message) {
+        match message {
+            Message.Connect => {
+                if self.graph.connect(GraphEdge { id: 1, output: 11, input: 22 }).is_ok() {
+                    self.connected = true
+                }
+            }
+            Message.Disconnect => {
+                if self.graph.disconnect(1) {
+                    self.connected = false
+                }
+            }
+            Message.PanLeft => self.left = (self.left - 20.0).max(-1000000.0),
+            Message.PanRight => self.left = (self.left + 20.0).min(1000000.0),
+            Message.ZoomIn => self.zoom = (self.zoom * 1.25).min(4.0),
+            Message.ZoomOut => self.zoom = (self.zoom / 1.25).max(0.25),
+        }
+    }
+}
+
+fn main(): Result<()> {
+    let mut graph = GraphDocument.new()
+    graph.add_node(GraphNode { id: 1, label: "Source".to_string(), bounds: Rect.new(25.0, 40.0, 90.0, 48.0) }).unwrap()
+    graph.add_node(GraphNode { id: 2, label: "Sink".to_string(), bounds: Rect.new(230.0, 40.0, 90.0, 48.0) }).unwrap()
+    graph.add_port(GraphPort {
+            id: 11,
+            node: 1,
+            label: "Output".to_string(),
+            protocol: "data".to_string(),
+            direction: GraphDirection.Output,
+            x: 115.0,
+            y: 64.0,
+        }).unwrap()
+    graph.add_port(GraphPort {
+            id: 22,
+            node: 2,
+            label: "Input".to_string(),
+            protocol: "data".to_string(),
+            direction: GraphDirection.Input,
+            x: 230.0,
+            y: 64.0,
+        }).unwrap()
+    let demo = Demo { graph, left: 0.0, zoom: 1.0, connected: false }
+    let args = env.args()
+    if args.len() == 2 {
+        let mut driver = Driver<Demo, Message>.new(demo, 520.0, 340.0)
+        driver.program.send(Message.Connect)
+        images.save(&driver.screenshot().unwrap(), args[1].as_str()).unwrap()
+        return Result.Ok(())
+    }
+    radish.run<Demo, Message>(demo, "Radish graph editor")
+}

@@ -153,9 +153,15 @@ priv fn hole_end(b: [u8], from: usize, level: i32): Result<usize, String> {
     Result.Err("unterminated interpolation".to_string())
 }
 
-priv fn tokenize(source: str): Result<List<String>, String> {
+priv struct SourceToken {
+    text: String,
+    start: usize,
+    end: usize,
+}
+
+priv fn tokenize(source: str): Result<List<SourceToken>, String> {
     let b = source.as_bytes()
-    let mut out = List<String>.new()
+    let mut out = List<SourceToken>.new()
     let mut i: usize = 0
     while i < b.len() {
         let c = b[i]
@@ -172,11 +178,11 @@ priv fn tokenize(source: str): Result<List<String>, String> {
         } else if c == 34 || (c == 39 && !label(b, i)) {
             let from = i
             i = quoted_end(b, i, 0)?
-            out.push(source.get(from, i).unwrap().to_string())
+            out.push(SourceToken { text: source.get(from, i).unwrap().to_string(), start: from, end: i })
         } else if c == 114 && raw_end(b, i)? != i {
             let from = i
             i = raw_end(b, i)?
-            out.push(source.get(from, i).unwrap().to_string())
+            out.push(SourceToken { text: source.get(from, i).unwrap().to_string(), start: from, end: i })
         } else {
             let from = i
             i += 1
@@ -189,15 +195,15 @@ priv fn tokenize(source: str): Result<List<String>, String> {
                     i += 1
                 }
             }
-            out.push(source.get(from, i).unwrap().to_string())
+            out.push(SourceToken { text: source.get(from, i).unwrap().to_string(), start: from, end: i })
         }
     }
     Result.Ok(out)
 }
 
-priv fn at(tokens: &List<String>, i: usize): str {
+priv fn at(tokens: &List<SourceToken>, i: usize): str {
     if i < tokens.len() {
-        tokens[i].as_str()
+        tokens[i].text.as_str()
     } else {
         ""
     }
@@ -205,7 +211,7 @@ priv fn at(tokens: &List<String>, i: usize): str {
 
 // The compiler owns the annotation's grammar, types and name resolution.
 // The scanner only locates its attached factory so the wrapper can reflect it.
-priv fn parse_entry(tokens: &List<String>, start: usize): Result<(AppEntry, usize), String> {
+priv fn parse_entry(tokens: &List<SourceToken>, start: usize): Result<(AppEntry, usize), String> {
     if at(tokens, start) != "(" {
         return Result.Err("expected Radish app annotation arguments".to_string())
     }
@@ -316,4 +322,253 @@ priv fn start(): Counter {}
 "##
     let entry = find_app(source).unwrap()
     assert_eq(entry.factory.as_str(), "start")?
+}
+
+struct TranslationModule {
+    path: String,
+    source: String,
+}
+
+struct TranslationEntry : Serialize {
+    id: String,
+    fallback: String,
+    placeholders: List<String>,
+    path: String,
+    start: usize,
+    end: usize,
+}
+
+priv fn translation_error(path: str, start: usize, end: usize, detail: str): String {
+    format("{}:{}..{}: {}", path, start, end, detail)
+}
+
+priv fn contains_name(names: &List<String>, name: str): bool {
+    for i in 0..names.len() {
+        let entry = &names[i]
+        if entry.as_str() == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn placeholder_names(message: str): Result<List<String>, String> {
+    let b = message.as_bytes()
+    let mut found = List<String>.new()
+    let mut i: usize = 0
+    while i < b.len() {
+        let c = b[i]
+        let n = byte(b, i + 1)
+        if (c == 123 || c == 125) && c == n {
+            i += 2
+            continue
+        }
+        if c == 125 {
+            return Result.Err("unmatched closing placeholder brace".to_string())
+        }
+        if c == 123 {
+            let from = i + 1
+            i = from
+            while word(byte(b, i)) {
+                i += 1
+            }
+            if byte(b, i) != 125 {
+                return Result.Err("expected a named {{placeholder}}".to_string())
+            }
+            let name = message.get(from, i).unwrap()
+            if !ident(name) {
+                return Result.Err("invalid placeholder name".to_string())
+            }
+            if !contains_name(&found, name) {
+                found.push(name.to_string())
+            }
+        }
+        i += 1
+    }
+    Result.Ok(found)
+}
+
+priv fn plain_ascii_id(token: str): Option<str> {
+    if !token.starts_with("\"") || !token.ends_with("\"") || token.len() < 3 || token.len() > 130 {
+        return Option.None
+    }
+    let id = token.get(1, token.len() - 1)?
+    for c in id.as_bytes() {
+        if !word(c) && c != 46 && c != 45 {
+            return Option.None
+        }
+    }
+    Option.Some(id)
+}
+
+priv fn raw_translation(token: str): Option<str> {
+    if !token.starts_with("r") || token.len() < 3 {
+        return Option.None
+    }
+    let quote = token.find('"')?
+    let hashes = quote - 1
+    let body = token.get(quote + 1, token.len() - hashes - 1)?
+    if body.trim().is_empty() || body.len() > 4096 || body.contains("\0") {
+        return Option.None
+    }
+    Option.Some(body)
+}
+
+/// Extract a bounded list of top-level explicit declarations, never evaluating a
+/// module. Results are ordered by input module then source position.
+fn extract_translations(modules: &List<TranslationModule>): Result<List<TranslationEntry>, String> {
+    let mut entries = List<TranslationEntry>.new()
+    let mut ids = List<String>.new()
+    if modules.len() > 128 {
+        return Result.Err("at most 128 translation modules".to_string())
+    }
+    for module_index in 0..modules.len() {
+        let module = &modules[module_index]
+        let path = module.path.as_str()
+        let source = module.source.as_str()
+        if source.len() > 256 * 1024 {
+            return Result.Err(translation_error(path, 0, source.len(), "translation module exceeds 256 KiB"))
+        }
+        let tokens = tokenize(source)?
+        let mut depth = 0
+        let mut i: usize = 0
+        while i < tokens.len() {
+            let t = at(&tokens, i)
+            if depth == 0 && t == "#" && at(&tokens, i + 1) == "[" && at(&tokens, i + 2) == "radish_text" {
+                let start = tokens[i].start
+                let end = if i + 11 < tokens.len() { tokens[i + 11].end } else { tokens[i].end }
+                if at(&tokens, i + 3) != "("
+                    || at(&tokens, i + 4) != "id"
+                    || at(&tokens, i + 5) != ":"
+                    || at(&tokens, i + 7) != ","
+                    || at(&tokens, i + 8) != "fallback"
+                    || at(&tokens, i + 9) != ":"
+                    || at(&tokens, i + 11) != ")"
+                    || at(&tokens, i + 12) != "]" {
+                    return Result.Err(
+                        translation_error(
+                            path,
+                            start,
+                            end,
+                            "expected #[radish_text(id: \"key\", fallback: raw string)]",
+                        ),
+                    )
+                }
+                let mut next = i + 13
+                if at(&tokens, next) == "pub" || at(&tokens, next) == "priv" {
+                    next += 1
+                }
+                if at(&tokens, next) != "fn" || !ident(at(&tokens, next + 1)) {
+                    return Result.Err(
+                        translation_error(path, start, end, "translation annotation must precede a function"),
+                    )
+                }
+                let id = plain_ascii_id(at(&tokens, i + 6)).ok_or_else(
+                    || translation_error(path, start, end, "translation ID must be a plain ASCII string"),
+                )?
+                if entries.len() == 4096 || contains_name(&ids, id) {
+                    return Result.Err(
+                        translation_error(path, start, end, "duplicate translation ID or catalog capacity exceeded"),
+                    )
+                }
+                let fallback = raw_translation(at(&tokens, i + 10)).ok_or_else(
+                    || translation_error(path, start, end, "use a non-empty raw string of at most 4096 bytes"),
+                )?
+                let placeholders = placeholder_names(fallback).map_err(
+                    |detail| translation_error(path, start, end, detail.as_str()),
+                )?
+                ids.push(id.to_string())
+                entries.push(TranslationEntry {
+                    id: id.to_string(),
+                    fallback: fallback.to_string(),
+                    placeholders,
+                    path: path.to_string(),
+                    start,
+                    end: tokens[i + 12].end,
+                })
+                i = next
+                continue
+            }
+            if t == "{{" || t == "(" || t == "[" {
+                depth += 1
+            }
+            if t == "}}" || t == ")" || t == "]" {
+                depth -= 1
+            }
+            i += 1
+        }
+    }
+    Result.Ok(entries)
+}
+
+/// Compare authored translation entries to the source catalog. Ordering and
+/// repeated occurrences are free; the set of placeholder names must match.
+fn validate_translation(catalog: &List<TranslationEntry>, translated: &TranslationEntry): Result<(), String> {
+    for catalog_index in 0..catalog.len() {
+        let source = &catalog[catalog_index]
+        if source.id.as_str() != translated.id.as_str() {
+            continue
+        }
+        if source.placeholders.len() == translated.placeholders.len() {
+            let mut same = true
+            for i in 0..translated.placeholders.len() {
+                let name = &translated.placeholders[i]
+                if !contains_name(&source.placeholders, name.as_str()) {
+                    same = false
+                    break
+                }
+            }
+            if same {
+                return Result.Ok(())
+            }
+        }
+        return Result.Err(
+            translation_error(
+                translated.path.as_str(),
+                translated.start,
+                translated.end,
+                "translation placeholder names differ",
+            ),
+        )
+    }
+    Result.Err(translation_error(translated.path.as_str(), translated.start, translated.end, "stale translation ID"))
+}
+
+test "translation extraction ignores comments and strings and validates two source modules" {
+    let mut modules = List<TranslationModule>.new()
+    modules.push(TranslationModule {
+        path: "home.ct".to_string(),
+        source: r##"/* #[radish_text(id: "fake", fallback: r"Not a message")] */
+const PREVIEW = r#"#[radish_text(id: "inside", fallback: r"No")]"#
+#[radish_text(id: "home.greeting", fallback: r"Hello {name}!")]
+fn greeting() {}"##.to_string(),
+    })
+    modules.push(TranslationModule {
+        path: "feed.ct".to_string(),
+        source: r##"#[radish_text(id: "feed.items", fallback: r"{count} items in {folder}")]
+fn item_count() {}"##.to_string(),
+    })
+    let catalog = extract_translations(&modules).unwrap()
+    assert_eq(catalog.len(), 2)?
+    assert_eq(catalog[0].id.as_str(), "home.greeting")?
+    assert_eq(catalog[1].placeholders.len(), 2)?
+    assert_eq(catalog[1].start, 0)?
+    assert(validate_translation(&catalog, &catalog[1]).is_ok())?
+    let mut changed = List<TranslationModule>.new()
+    changed.push(TranslationModule {
+        path: "es.ct".to_string(),
+        source: r##"#[radish_text(id: "feed.items", fallback: r"{total} elementos")]
+fn item_count() {}
+#[radish_text(id: "old.page", fallback: r"Página antigua")]
+fn older() {}"##.to_string(),
+    })
+    let localized = extract_translations(&changed).unwrap()
+    assert(validate_translation(&catalog, &localized[0]).unwrap_err().as_str().starts_with("es.ct:0.."))?
+    assert(validate_translation(&catalog, &localized[1]).unwrap_err().as_str().contains("stale translation ID"))?
+    let copied = changed[0].source.clone()
+    changed.push(TranslationModule {
+        path: "copied.ct".to_string(),
+        source: copied,
+    })
+    assert(extract_translations(&changed).unwrap_err().as_str().starts_with("copied.ct:0.."))?
 }

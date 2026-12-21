@@ -64,7 +64,7 @@ jobs:
         with:
           node-version: '24.24.0'
       - name: Verify the browser example capability helpers
-        run: node --test tests/radish_browser/example_capabilities.mjs
+        run: node --test tests/radish_browser/example_capabilities.mjs tests/radish_browser/announcements.test.mjs tests/radish_browser/share.mjs tests/radish_browser/rich-clipboard.test.mjs
       - name: Install compiler prerequisites
         run: |
           bash .github/scripts/retry.sh sudo apt-get update
@@ -93,5 +93,7 @@ jobs:
             echo "CHROMIUM=$RUNNER_TEMP/chrome-headless-shell-linux64/chrome-headless-shell"
             echo "CARROT_WASM_LD=$RUNNER_TEMP/$sdk/bin/wasm-ld"
           } >> "$GITHUB_ENV"
+      - name: Verify the browser target cannot launch bundle helpers
+        run: packages/radish-cli/tests/check_browser_helper.sh "$PWD/target/ci/carrot"
       - name: Verify Radish input, rendering and device-loss fallback
         run: python3 tests/check_radish_browser.py --carrot target/ci/carrot --require-webgpu

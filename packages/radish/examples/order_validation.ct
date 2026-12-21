@@ -1,0 +1,278 @@
+//! Shared validation rules; clients can preview them, but the service always runs them.
+//! Pass --serve to host the bounded JSON endpoint on 127.0.0.1:8080.
+use std.env
+
+use json
+
+use http.{Handler, HttpError, Method, Server, ServerConfig, ServerRequest, ServerResponse}
+use radish.{App, Driver, Effect, Element, button, column, row, run, text, text_input}
+
+struct Line : Deserialize {
+    item: String,
+    units: String,
+}
+
+struct Order : Deserialize {
+    email: String,
+    confirmation: String,
+    lines: List<Line>,
+}
+
+enum Path : Copy {
+    Email,
+    Confirmation,
+    Item(usize),
+    Units(usize),
+    Lines,
+}
+
+enum Problem : Copy {
+    Required,
+    Mismatch,
+    InvalidUnits,
+    TooMany,
+}
+
+struct FieldError {
+    path: Path,
+    problem: Problem,
+}
+
+Path {
+    fn key(&self): String {
+        match *self {
+            Path.Email => "email".to_string(),
+            Path.Confirmation => "confirmation".to_string(),
+            Path.Item(index) => format("lines.{}.item", index),
+            Path.Units(index) => format("lines.{}.units", index),
+            Path.Lines => "lines".to_string(),
+        }
+    }
+}
+
+Problem {
+    fn code(&self): str {
+        match *self {
+            Problem.Required => "required",
+            Problem.Mismatch => "confirmation_mismatch",
+            Problem.InvalidUnits => "units_out_of_range",
+            Problem.TooMany => "too_many_lines",
+        }
+    }
+
+    fn hint(&self): str {
+        match *self {
+            Problem.Required => "Enter a value.",
+            Problem.Mismatch => "Email and confirmation must agree.",
+            Problem.InvalidUnits => "Enter a whole number from 1 to 99.",
+            Problem.TooMany => "Use at most 20 order lines.",
+        }
+    }
+}
+
+fn validate(order: &Order): List<FieldError> {
+    let mut errors = List<FieldError>.new()
+    let email = order.email.as_str().trim()
+    let confirmation = order.confirmation.as_str().trim()
+    if email.is_empty() {
+        errors.push(FieldError { path: Path.Email, problem: Problem.Required })
+    }
+    if confirmation.is_empty() {
+        errors.push(FieldError { path: Path.Confirmation, problem: Problem.Required })
+    } else if !email.is_empty() && email != confirmation {
+        errors.push(FieldError { path: Path.Confirmation, problem: Problem.Mismatch })
+    }
+    if order.lines.len() == 0 {
+        errors.push(FieldError { path: Path.Lines, problem: Problem.Required })
+    } else if order.lines.len() > 20 {
+        errors.push(FieldError { path: Path.Lines, problem: Problem.TooMany })
+    } else {
+        for index in 0..order.lines.len() {
+            let line = &order.lines[index]
+            if line.item.as_str().trim().is_empty() {
+                errors.push(FieldError { path: Path.Item(index), problem: Problem.Required })
+            }
+            let units = line.units.as_str().trim()
+            let mut quantity: u32 = 0
+            let mut valid = !units.is_empty() && units.len() <= 2
+            for b in units.as_bytes() {
+                if b < 48 || b > 57 {
+                    valid = false
+                    break
+                }
+                if !valid {
+                    break
+                }
+                quantity = quantity * 10 + (b - 48) as u32
+            }
+            if !valid || quantity == 0 {
+                errors.push(FieldError { path: Path.Units(index), problem: Problem.InvalidUnits })
+            }
+        }
+    }
+    errors
+}
+
+struct WireError : Serialize {
+    path: String,
+    code: String,
+}
+
+struct WireErrors : Serialize {
+    errors: List<WireError>,
+}
+
+fn check_submission(body: str): (u16, String) {
+    // Decoder failures deliberately omit error details: they may include submitted data.
+    let order = match json.from_str<Order>(body) {
+        Result.Ok(value) => value,
+        Result.Err(_) => return (400, r#"{"error":"invalid_order"}"#.to_string()),
+    }
+    let errors = validate(&order)
+    if errors.is_empty() {
+        return (200, r#"{"valid":true}"#.to_string())
+    }
+    let mut wire = WireErrors { errors: List<WireError>.new() }
+    for field in errors {
+        wire.errors.push(WireError { path: field.path.key(), code: field.problem.code().to_string() })
+    }
+    match json.to_string(&wire) {
+        Result.Ok(body) => (422, body),
+        Result.Err(_) => (500, r#"{"error":"encoding_failed"}"#.to_string()),
+    }
+}
+
+struct ValidateOrder {}
+
+ValidateOrder : Handler {
+    fn handle(&self, req: ServerRequest): Result<ServerResponse, HttpError> {
+        if req.path.as_str() != "/validate" {
+            return Result.Ok(ServerResponse.json(404, r#"{"error":"not_found"}"#))
+        }
+        if req.method != Method.Post {
+            return Result.Ok(ServerResponse.json(405, r#"{"error":"method_not_allowed"}"#).with_header("Allow", "POST"))
+        }
+        let payload = match req.body_text() {
+            Result.Ok(value) => value,
+            Result.Err(_) => return Result.Ok(ServerResponse.json(400, r#"{"error":"invalid_order"}"#)),
+        }
+        let (status, body) = check_submission(payload.as_str())
+        Result.Ok(ServerResponse.json(status, body.as_str()))
+    }
+}
+
+enum Msg : Clone {
+    Email(String),
+    Confirmation(String),
+    Item(usize, String),
+    Units(usize, String),
+    Submit,
+}
+
+struct Demo {
+    draft: Order,
+    hint: String,
+}
+
+Demo {
+    fn new(): Demo {
+        Demo {
+            draft: Order {
+                email: "".to_string(),
+                confirmation: "".to_string(),
+                lines: List<Line>.from([
+                    Line { item: "Carrots".to_string(), units: "2".to_string() },
+                    Line { item: "Radishes".to_string(), units: "1".to_string() },
+                ]),
+            },
+            hint: "".to_string(),
+        }
+    }
+}
+
+Demo : App<Msg> {
+    fn view(&self): Element<Msg> {
+        let row_0 = &self.draft.lines[0]
+        let row_1 = &self.draft.lines[1]
+        column([
+            text_input<Msg>(self.draft.email.as_str(), "Email").on_input(Msg.Email).key("email"),
+            text_input<Msg>(self.draft.confirmation.as_str(), "Confirm email")
+                .on_input(Msg.Confirmation)
+                .key("confirmation"),
+            row([
+                text_input<Msg>(row_0.item.as_str(), "Line 1 name").on_input(|s| Msg.Item(0, s)).key("lines.0.item"),
+                text_input<Msg>(row_0.units.as_str(), "Line 1 units")
+                    .on_input(|s| Msg.Units(0, s))
+                    .key("lines.0.units"),
+            ]),
+            row([
+                text_input<Msg>(row_1.item.as_str(), "Line 2 name").on_input(|s| Msg.Item(1, s)).key("lines.1.item"),
+                text_input<Msg>(row_1.units.as_str(), "Line 2 units")
+                    .on_input(|s| Msg.Units(1, s))
+                    .key("lines.1.units"),
+            ]),
+            button("Check draft").on_press(Msg.Submit).key("submit"),
+            text<Msg>(self.hint.as_str()),
+        ]).padding(10.0).spacing(10.0)
+    }
+
+    fn update_effect(&mut self, message: Msg): Effect<Msg> {
+        match message {
+            Msg.Email(value) => { self.draft.email = value }
+            Msg.Confirmation(value) => { self.draft.confirmation = value }
+            Msg.Item(index, value) => { self.draft.lines[index].item = value }
+            Msg.Units(index, value) => { self.draft.lines[index].units = value }
+            Msg.Submit => {
+                let errors = validate(&self.draft)
+                if !errors.is_empty() {
+                    let first = &errors[0]
+                    self.hint = first.problem.hint().to_string()
+                    return Effect<Msg>.focus(first.path.key().as_str())
+                }
+                self.hint = "Valid on this client. The service validates again.".to_string()
+                return Effect<Msg>.none()
+            }
+        }
+        self.hint = "".to_string()
+        Effect<Msg>.none()
+    }
+}
+
+fn main(): Result<()> {
+    for argument in env.args() {
+        if argument.as_str() == "--serve" {
+            let server = Server.with_config("127.0.0.1:8080", ServerConfig.new().max_body_bytes(8192))?
+            println("POST /validate on http://127.0.0.1:8080")
+            server.serve(ValidateOrder {})?
+            return Result.Ok(())
+        }
+    }
+    run<Demo, Msg>(Demo.new(), "Radish order validation", 520, 250)
+}
+
+test "HTTP validation applies cross-field and repeated-row rules without echoing user data" {
+    let (status, body) = check_submission(
+        r#"{"email":"sensitive@example.test","confirmation":"no","lines":[{"item":"Carrots","units":"2"},{"item":"","units":"100"}]}"#,
+    )
+    assert_eq(status, 422)?
+    assert(body.as_str().contains("confirmation_mismatch"))?
+    assert(body.as_str().contains("lines.1.item"))?
+    assert(body.as_str().contains("lines.1.units"))?
+    assert(!body.as_str().contains("sensitive"))?
+    assert(!body.as_str().contains("Carrots"))?
+    assert_eq(check_submission(r#"{"email":"a","confirmation":"a","lines":[{"item":"Café","units":"01"}]}"#).0, 200)?
+    assert_eq(check_submission(r#"{"email":"secret"}"#).0, 400)?
+}
+
+test "Radish focuses the first failing path including the second repeated row" {
+    let mut driver = Driver<Demo, Msg>.new(Demo.new(), 520.0, 250.0)
+    driver.program.send(Msg.Submit)
+    let _ = driver.program.frame()
+    assert_eq(driver.focused_key(), Option.Some("email"))?
+    driver.program.send(Msg.Email("a".to_string()))
+    driver.program.send(Msg.Confirmation("a".to_string()))
+    driver.program.send(Msg.Units(1, "100".to_string()))
+    driver.program.send(Msg.Submit)
+    let _ = driver.program.frame()
+    assert_eq(driver.focused_key(), Option.Some("lines.1.units"))?
+}

@@ -56,3 +56,37 @@ test "dialog elevation survives the memoized clip and is disabled by theme" {
     let flat = renderer.image().unwrap()
     assert(elevated.get_pixel(28, 52).unwrap() != flat.get_pixel(28, 52).unwrap())?
 }
+
+test "bounded backdrop mixes a card edge and respects reduced transparency" {
+    let mut scene = DisplayList.new(48, 32, 0xff0000ff)
+    scene.rect(24.0, 0.0, 24.0, 32.0, 0.0, 0x0000ffff)
+    let mut contrast = scene.clone()
+    scene.backdrop_blur(12.0, 8.0, 24.0, 16.0, 3.0, 0, 0x303030ff)
+    assert_eq(scene.images.len(), 1)?
+    assert_eq((scene.images[0].get().width(), scene.images[0].get().height()), (30, 22))?
+    let mut software = Software.new()
+    software.paint(scene)
+    let image = software.image().unwrap()
+    assert_eq(image.get_pixel(23, 3).unwrap(), Rgba.rgb(255, 0, 0))?
+    let mixed = image.get_pixel(23, 15).unwrap()
+    assert(mixed.r > 0 && mixed.r < 255 && mixed.b > 0 && mixed.b < 255)?
+    contrast.backdrop_blur(12.0, 8.0, 24.0, 16.0, 3.0, 0, 0x303030ff, true)
+    assert_eq(contrast.images.len(), 0)?
+    software.paint(contrast)
+    assert_eq(software.image().unwrap().get_pixel(23, 15).unwrap(), Rgba.rgb(48, 48, 48))?
+}
+
+test "backdrop work clips before applying the pixel cap and retains sampling padding" {
+    let mut scene = DisplayList.new(800, 600, 0xff0000ff)
+    scene.rect(100.0, 0.0, 700.0, 600.0, 0.0, 0x0000ffff)
+    scene.clip(100.0, 100.0, 10.0, 10.0)
+    scene.backdrop_blur(0.0, 0.0, 800.0, 600.0, 3.0, 0, 0x303030ff)
+    assert_eq(scene.images.len(), 1)?
+    assert_eq((scene.images[0].get().width(), scene.images[0].get().height()), (16, 16))?
+    let mut software = Software.new()
+    software.paint(scene)
+    let image = software.image().unwrap()
+    assert_eq(image.get_pixel(99, 104).unwrap(), Rgba.rgb(255, 0, 0))?
+    let mixed = image.get_pixel(100, 104).unwrap()
+    assert(mixed.r > 0 && mixed.r < 255 && mixed.b > 0 && mixed.b < 255)?
+}
