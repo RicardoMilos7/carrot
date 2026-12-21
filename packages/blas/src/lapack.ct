@@ -453,7 +453,7 @@ Blas {
     /// scalar coefficients. The upper trapezoid holds R.
     /// Double-precision: Factors A as Q R in place. The upper trapezoid holds R and the strict
     /// lower part stores Householder vectors; the result holds their min(m, n) coefficients.
-    /// Requires a native LP64 LAPACKE provider for nonempty input.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, Matrix}
@@ -475,7 +475,7 @@ Blas {
 
     /// `f64`: Factors the borrowed window in place as QR. The window stores
     /// R and the Householder vectors; the result owns the scalar coefficients.
-    /// Requires LAPACKE for nonempty input.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order}
@@ -500,6 +500,18 @@ Blas {
             return Result.Ok(tau)
         }
         tau.resize(count, 0.0)
+        if self.needs_accelerate_lapack() {
+            status(
+                self.accelerate_geqrf(
+                    "dgeqrf$NEWLAPACK",
+                    a,
+                    &mut tau,
+                    0.0 as f64,
+                    |size: f64|: f64 { size as f64 },
+                )?,
+            )?
+            return Result.Ok(tau)
+        }
         unsafe {
             let native = self.lapack_symbol("LAPACKE_dgeqrf")? as c fn(i32, i32, i32, CPtr<f64>, i32, CPtr<f64>): i32
             status(
@@ -768,7 +780,7 @@ Blas {
     /// scalar coefficients. The upper trapezoid holds R.
     /// Single-precision: Factors A as Q R in place. The upper trapezoid holds R and the strict
     /// lower part stores Householder vectors; the result holds their min(m, n) coefficients.
-    /// Requires a native LP64 LAPACKE provider for nonempty input.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, Matrix}
@@ -790,7 +802,7 @@ Blas {
 
     /// `f32`: Factors the borrowed window in place as QR. The window stores
     /// R and the Householder vectors; the result owns the scalar coefficients.
-    /// Requires LAPACKE for nonempty input.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order}
@@ -815,6 +827,18 @@ Blas {
             return Result.Ok(tau)
         }
         tau.resize(count, 0.0)
+        if self.needs_accelerate_lapack() {
+            status(
+                self.accelerate_geqrf(
+                    "sgeqrf$NEWLAPACK",
+                    a,
+                    &mut tau,
+                    0.0 as f32,
+                    |size: f32|: f64 { size as f64 },
+                )?,
+            )?
+            return Result.Ok(tau)
+        }
         unsafe {
             let native = self.lapack_symbol("LAPACKE_sgeqrf")? as c fn(i32, i32, i32, CPtr<f32>, i32, CPtr<f32>): i32
             status(
@@ -1002,7 +1026,7 @@ Blas {
     /// B needs max(m, n) rows and A's storage order. Supply the right-hand sides in
     /// the first m rows for A X = B, or n rows for Aᵀ X = B; the solution replaces
     /// the first n or m rows respectively. A is overwritten with packed factors.
-    /// Requires a native LP64 LAPACKE provider for nonempty input.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, Matrix, Transpose}
@@ -1026,7 +1050,7 @@ Blas {
     /// `f64`: Solves full-rank least squares or a minimum-norm system in
     /// borrowed windows. As in the owned method, the right-hand side
     /// reserves max(m,n) rows and the input is overwritten with factors.
-    /// Requires LAPACKE for nonempty input.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order, Transpose}
@@ -1066,6 +1090,18 @@ Blas {
                 }
             }
             return Result.Ok(())
+        }
+        if self.needs_accelerate_lapack() {
+            return singular_status(
+                self.accelerate_gels(
+                    "dgels$NEWLAPACK",
+                    op,
+                    a,
+                    b,
+                    0.0 as f64,
+                    |size: f64|: f64 { size as f64 },
+                )?,
+            )
         }
         unsafe {
             let native = self.lapack_symbol("LAPACKE_dgels")? as c fn(
@@ -1515,7 +1551,7 @@ Blas {
     /// B needs max(m, n) rows and A's storage order. Supply the right-hand sides in
     /// the first m rows for A X = B, or n rows for Aᵀ X = B; the solution replaces
     /// the first n or m rows respectively. A is overwritten with packed factors.
-    /// Requires a native LP64 LAPACKE provider for nonempty input.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, Matrix, Transpose}
@@ -1539,7 +1575,7 @@ Blas {
     /// `f32`: Solves full-rank least squares or a minimum-norm system in
     /// borrowed windows. As in the owned method, the right-hand side
     /// reserves max(m,n) rows and the input is overwritten with factors.
-    /// Requires LAPACKE for nonempty input.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order, Transpose}
@@ -1582,6 +1618,18 @@ Blas {
                 }
             }
             return Result.Ok(())
+        }
+        if self.needs_accelerate_lapack() {
+            return singular_status(
+                self.accelerate_gels(
+                    "sgels$NEWLAPACK",
+                    op,
+                    a,
+                    b,
+                    0.0 as f32,
+                    |size: f32|: f64 { size as f64 },
+                )?,
+            )
         }
         unsafe {
             let native = self.lapack_symbol("LAPACKE_sgels")? as c fn(

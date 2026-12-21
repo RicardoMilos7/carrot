@@ -26,14 +26,14 @@ CBLAS = {
 LAPACKE = {
     "NumPy SciPy LAPACKE oracle f32",
     "NumPy SciPy LAPACKE oracle f64",
-    "native LAPACKE QR returns checked Householder storage",
-    "native LAPACKE least squares and transposed minimum norm have known solutions",
     "native LAPACKE eigenvalue routines cover symmetric and conjugate pairs",
     "native LAPACKE thin SVD reconstructs tall and wide matrices",
-    "native LAPACKE dense and least-squares solves honor borrowed offsets",
     "native LAPACKE factorizations leave borrowed padding and exterior intact",
 }
 SHARED_LAPACK = {
+    "native LAPACK dense and least-squares solves honor borrowed offsets",
+    "native LAPACK least squares and transposed minimum norm have known solutions",
+    "native LAPACK QR returns checked Householder storage",
     "borrowed LAPACK inverse and determinant distinguish empty invalid and singular inputs",
     "borrowed LAPACK inverse and determinant match both precisions and orders",
     "native borrowed Cholesky solves preserve factors and offset buffers",

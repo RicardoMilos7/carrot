@@ -123,8 +123,10 @@ test "native LAPACK f32 LU with column padding and Cholesky reuse" {
     pass_env("CARROT_TEST_BLAS_CBLAS"),
     pass_env("CARROT_TEST_BLAS_LAPACKE"),
 ]
-test "native LAPACKE QR returns checked Householder storage" {
-    let blas = open_lapack("LAPACKE_dgeqrf") orelse return skip("LP64 LAPACKE is unavailable")
+test "native LAPACK QR returns checked Householder storage" {
+    let blas =
+        open_shared_lapack("LAPACKE_dgeqrf", "dgeqrf$NEWLAPACK")
+        orelse return skip("required LP64 LAPACK routines unavailable")
     let row = Layout.new(3, 2, 3, Order.RowMajor)?
     let mut a = Matrix.from_list(row, List.from([3.0, 0.0, 95.0, 4.0, 2.0, 96.0, 0.0, 0.0]))?
     let tau = blas.geqrf(&mut a)?
@@ -172,8 +174,10 @@ test "native LAPACK inverse and determinant handle pivots and singular inputs" {
     pass_env("CARROT_TEST_BLAS_CBLAS"),
     pass_env("CARROT_TEST_BLAS_LAPACKE"),
 ]
-test "native LAPACKE least squares and transposed minimum norm have known solutions" {
-    let blas = open_lapack("LAPACKE_dgels") orelse return skip("LP64 LAPACKE is unavailable")
+test "native LAPACK least squares and transposed minimum norm have known solutions" {
+    let blas =
+        open_shared_lapack("LAPACKE_dgels", "dgels$NEWLAPACK")
+        orelse return skip("required LP64 LAPACK routines unavailable")
     let row = Layout.new(3, 2, 3, Order.RowMajor)?
     let mut a = Matrix.from_list(row, List.from([1.0, 0.0, 77.0, 1.0, 1.0, 78.0, 1.0, 2.0]))?
     let mut wrong = Matrix.filled(Layout.compact(2, 1)?, 4.0)?
@@ -191,6 +195,16 @@ test "native LAPACKE least squares and transposed minimum norm have known soluti
     for i in 0..(3 as usize) {
         assert((b32.storage()[i] - i as f32).abs() < 0.00001)?
     }
+    let mut dependent = Matrix.from_list(row, List.from([1.0, 0.0, 97.0, 0.0, 0.0, 98.0, 0.0, 0.0]))?
+    let mut input = Matrix.filled(Layout.compact(3, 1)?, 2.0)?
+    assert(
+        match blas.gels(Transpose.No, &mut dependent, &mut input) {
+            Result.Err(BlasError.Singular(2)) => true,
+            _ => false,
+        },
+    )?
+    assert_eq(dependent.storage()[2], 97.0 as f64)?
+    assert_eq(dependent.storage()[5], 98.0 as f64)?
     let mut empty = Matrix.filled(Layout.compact(2, 0)?, 0.0)?
     let mut padded = Matrix.from_list(Layout.new(2, 1, 2, Order.RowMajor)?, List.from([4.0, 81.0, 5.0]))?
     blas.gels(Transpose.No, &mut empty, &mut padded)?

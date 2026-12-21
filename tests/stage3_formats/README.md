@@ -2,7 +2,7 @@
 
 Run `carrot test --offline tests/stage3_formats` from the repository root. Add `--release` for the
 optimized profile, or use `carrot_test_driver stage3_formats` with the built conformance driver.
-Normal tests replay both the typed-generator seeds and a fixed byte corpus;
+Normal tests run 64 deterministic typed property cases in addition to the committed seeds and fixed byte corpus;
 the scheduled Linux job uses only the typed-generator seeds as inputs for instrumentation.
 
 | Fixture | Exercises |

@@ -1,4 +1,4 @@
-//@ carrot-test passed=4 failed=0
+//@ carrot-test passed=5 failed=0
 
 use std.testing.Gen
 
@@ -27,6 +27,10 @@ priv struct Record : Serialize, Deserialize, Eq, Debug {
 priv fn record_from(data: [u8]): Record {
     let count = data.len().min(256)
     let mut gen = Gen.from_bytes(data[0..count], 12)
+    record_from_gen(&mut gen)
+}
+
+priv fn record_from_gen(gen: &mut Gen): Record {
     let titles = ["", "café 🥕", "quote: \" and slash: \\", "line\nnext\ttab", "& < > ; # literal"]
     let index = gen.range_usize(0, titles.len())
     let meta = Metadata { title: titles[index].to_string(), enabled: gen.next_bool() }
@@ -135,6 +139,21 @@ test "all formats round-trip the committed structured seeds" {
     check_seed(embed("fixtures/varied.seed"))?
     let empty: [u8; 0] = []
     check_seed(empty[0..0])?
+}
+
+test "all formats round-trip the same typed property cases on every runner" {
+    // Keep this deterministic and cheap enough for the normal CI matrix.
+    // In a failure, print the seed rather than the generated document.
+    for seed in 0..64 {
+        let mut gen = Gen.from_seed(seed as u64, size: 12)
+        let record = record_from_gen(&mut gen)
+        if let Result.Err(why) = check_text(&record) {
+            return Result.Err(FixtureError.Mismatch(format("text seed {seed}: {why}")))
+        }
+        if let Result.Err(why) = check_binary(&record) {
+            return Result.Err(FixtureError.Mismatch(format("binary seed {seed}: {why}")))
+        }
+    }
 }
 
 fn main() {}

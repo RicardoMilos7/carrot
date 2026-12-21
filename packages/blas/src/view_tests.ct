@@ -282,10 +282,10 @@ test "native level 2 and 3 operations preserve neighboring elements of borrowed 
     pass_env("CARROT_TEST_BLAS_CBLAS"),
     pass_env("CARROT_TEST_BLAS_LAPACKE"),
 ]
-test "native LAPACKE dense and least-squares solves honor borrowed offsets" {
+test "native LAPACK dense and least-squares solves honor borrowed offsets" {
     let blas = optional_fixture_provider() orelse return skip("LP64 CBLAS is unavailable")
-    if unsafe { blas.lapack_symbol("LAPACKE_dgetrf").is_err() } {
-        return skip("LP64 LAPACKE is unavailable")
+    if !fixture_lapack_available(&blas, "LAPACKE_dgels", "dgels$NEWLAPACK") {
+        return skip("required LP64 LAPACK routines unavailable")
     }
     let order = Order.RowMajor
     let shape = Layout.new(2, 2, 3, order)?

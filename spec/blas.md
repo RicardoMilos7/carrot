@@ -13,7 +13,8 @@ Accelerate framework on macOS. Without OpenBLAS, Linux tries
 `libblas.so.3`. When the Linux provider does not include LAPACKE, the
 loader also tries `liblapacke.so.3`, including when the CBLAS library is
 OpenBLAS. Accelerate supplies CBLAS and directly supports the LP64 LAPACK
-GESV, GETRF, GETRS, GETRI, POTRF and POTRS subset on macOS versions exporting the
+GESV, GETRF, GETRS, GETRI, POTRF, POTRS, GEQRF and GELS subset on macOS
+versions exporting the
 [`$NEWLAPACK` interface](https://developer.apple.com/documentation/accelerate/usingthefortran90wrappers).
 For other LAPACK operations, select OpenBLAS or supply a separate
 trusted LAPACKE library. `Blas.open_with` selects `Provider.OpenBlas`,
@@ -123,15 +124,15 @@ these BLAS routines.
 
 Each routine has both real precisions. Nonempty work requires the
 corresponding LAPACKE symbol, except that Accelerate without an explicit
-LAPACKE override calls its native LP64 GESV, GETRF, GETRS, GETRI, POTRF
-and POTRS symbols.
+LAPACKE override calls its native LP64 GESV, GETRF, GETRS, GETRI, POTRF,
+POTRS, GEQRF and GELS symbols.
 Column-major windows go directly to those routines. With row-major
 windows, symmetric Cholesky factors stay in place by selecting the
 opposite physical triangle; GESV and GETRS pack A and B in column-major
-order. Row-major GETRF and GETRI pack only A. POTRS packs only a
+order, as does GELS. Row-major GETRF, GETRI and GEQRF pack only A. POTRS packs only a
 noncontiguous or multiple-column right-hand side. Packing copies back
 only logical cells. Column-major avoids those packing allocations;
-GETRI still queries and allocates its required workspace. Mutating routines may alter their buffers
+GETRI, GEQRF and GELS still query and allocate their required workspace. Mutating routines may alter their buffers
 after a native numerical failure, so those buffers are not a rollback
 mechanism.
 
@@ -232,8 +233,8 @@ not fall back to another one. `--lapacke /absolute/path` is available
 with an explicit trusted CBLAS path for separately distributed LAPACKE.
 Accelerate's gate checks both precisions and both orders for the built-in
 LAPACK subset, including padding, pivoted and singular solves, rectangular
-and square LU, transposed solve reuse, inversion, determinants, and
-Cholesky factorization/reuse. The complete LAPACKE surface remains a separate
+and square LU, transposed solve reuse, inversion, determinants,
+Cholesky factorization/reuse, QR, and least squares. The complete LAPACKE surface remains a separate
 macOS native test using OpenBLAS and the installed LAPACKE library.
 
 [The GEMM harness](../benches/blas/gemm.ct) benchmarks identical

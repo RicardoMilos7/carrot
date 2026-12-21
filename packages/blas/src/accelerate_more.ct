@@ -1,0 +1,152 @@
+//! Workspace-query Accelerate LAPACK routines over checked matrix windows.
+priv use accelerate.{accelerate_info, pack_columns, unpack_columns, workspace_length}
+priv use blas.Blas
+priv use matrix.{BlasError, Order, Transpose}
+priv use view.MatrixViewMut
+
+// LAPACK workspace queries read scalars and write one result, but do not
+// mutate the input windows. Allocate only after validating that result.
+priv unsafe fn run_workspace<T: Copy>(
+    minimum: i32,
+    zero: T,
+    real: Fn(T): f64,
+    run: Fn(CPtr<T>, CPtr<i32>, CPtr<i32>),
+): Result<i32, BlasError> {
+    let request: i32 = -1
+    let mut query = zero
+    let mut info: i32 = 0
+    run((&mut query) as CPtr<T>, (&request) as CPtr<i32>, (&mut info) as CPtr<i32>)
+    if info != 0 {
+        return Result.Ok(info)
+    }
+    let count = workspace_length(real(query), minimum, T.size())?
+    let mut work = List<T>.new()
+    work.resize(count as usize, zero)
+    run((&mut work[0]) as CPtr<T>, (&count) as CPtr<i32>, (&mut info) as CPtr<i32>)
+    Result.Ok(info)
+}
+
+priv unsafe fn column_matrix<T: Copy>(
+    a: &mut MatrixViewMut<T>,
+    run: FnOnce(CPtr<T>, i32): Result<i32, BlasError>,
+): Result<i32, BlasError> {
+    let layout = a.layout()
+    if layout.order() == Order.ColumnMajor {
+        run(a.pointer_mut(), layout.leading_dimension() as i32)
+    } else {
+        let mut packed = pack_columns(&*a)?
+        let info = run(packed.pointer_mut(), layout.rows() as i32)?
+        if info >= 0 {
+            unpack_columns(&packed, a)
+        }
+        Result.Ok(info)
+    }
+}
+
+priv unsafe fn column_pair<T: Copy>(
+    a: &mut MatrixViewMut<T>,
+    b: &mut MatrixViewMut<T>,
+    run: FnOnce(CPtr<T>, i32, CPtr<T>, i32): Result<i32, BlasError>,
+): Result<i32, BlasError> {
+    let la = a.layout()
+    let lb = b.layout()
+    if la.order() == Order.ColumnMajor {
+        run(a.pointer_mut(), la.leading_dimension() as i32, b.pointer_mut(), lb.leading_dimension() as i32)
+    } else {
+        let mut packed_a = pack_columns(&*a)?
+        let mut packed_b = pack_columns(&*b)?
+        let info = run(packed_a.pointer_mut(), la.rows() as i32, packed_b.pointer_mut(), lb.rows() as i32)?
+        if info >= 0 {
+            unpack_columns(&packed_a, a)
+            unpack_columns(&packed_b, b)
+        }
+        Result.Ok(info)
+    }
+}
+
+Blas {
+    priv fn accelerate_geqrf<T: Copy>(
+        &self,
+        name: str,
+        a: &mut MatrixViewMut<T>,
+        tau: &mut List<T>,
+        zero: T,
+        real: Fn(T): f64,
+    ): Result<i32, BlasError> {
+        let shape = a.layout()
+        let m = shape.rows() as i32
+        let n = shape.cols() as i32
+        unsafe {
+            let native = self.lapack_symbol(name)? as c fn(
+                CPtr<i32>,
+                CPtr<i32>,
+                CPtr<T>,
+                CPtr<i32>,
+                CPtr<T>,
+                CPtr<T>,
+                CPtr<i32>,
+                CPtr<i32>,
+            )
+            let tau_ptr = (&mut tau[0]) as CPtr<T>
+            let info = column_matrix(a, |data: CPtr<T>, lda: i32|: Result<i32, BlasError> {
+                run_workspace(n, zero, real, |work: CPtr<T>, len: CPtr<i32>, status: CPtr<i32>| {
+                    native((&m) as CPtr<i32>, (&n) as CPtr<i32>, data, (&lda) as CPtr<i32>, tau_ptr, work, len, status)
+                })
+            })?
+            Result.Ok(accelerate_info(info))
+        }
+    }
+
+    priv fn accelerate_gels<T: Copy>(
+        &self,
+        name: str,
+        op: Transpose,
+        a: &mut MatrixViewMut<T>,
+        b: &mut MatrixViewMut<T>,
+        zero: T,
+        real: Fn(T): f64,
+    ): Result<i32, BlasError> {
+        let m = a.layout().rows() as i32
+        let n = a.layout().cols() as i32
+        let nrhs = b.layout().cols() as i32
+        let k = m.min(n)
+        let minimum = k as i64 + k.max(nrhs) as i64
+        if minimum > i32.MAX as i64 {
+            return Result.Err(BlasError.Workspace)
+        }
+        let trans = if op == Transpose.No { 78 as CChar } else { 84 as CChar } // N or T
+        unsafe {
+            let native = self.lapack_symbol(name)? as c fn(
+                CPtr<CChar>,
+                CPtr<i32>,
+                CPtr<i32>,
+                CPtr<i32>,
+                CPtr<T>,
+                CPtr<i32>,
+                CPtr<T>,
+                CPtr<i32>,
+                CPtr<T>,
+                CPtr<i32>,
+                CPtr<i32>,
+            )
+            let info = column_pair(a, b, |left: CPtr<T>, lda: i32, right: CPtr<T>, ldb: i32|: Result<i32, BlasError> {
+                run_workspace(minimum as i32, zero, real, |work: CPtr<T>, len: CPtr<i32>, status: CPtr<i32>| {
+                    native(
+                        (&trans) as CPtr<CChar>,
+                        (&m) as CPtr<i32>,
+                        (&n) as CPtr<i32>,
+                        (&nrhs) as CPtr<i32>,
+                        left,
+                        (&lda) as CPtr<i32>,
+                        right,
+                        (&ldb) as CPtr<i32>,
+                        work,
+                        len,
+                        status,
+                    )
+                })
+            })?
+            Result.Ok(accelerate_info(info))
+        }
+    }
+}
