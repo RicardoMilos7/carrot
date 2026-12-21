@@ -56,8 +56,11 @@ exact attributes returned by discovery: two services with the same UUID
 can be different instances, and attributes cannot be reused on another
 session. Reopen and rediscover after a link loss. Characteristic and
 descriptor values are bounded to 512 bytes. ATT *request* and *command*
-write modes do not substitute for each other. Use the provider-specific
-APIs for notifications, link events, and MTU/write-limit queries.
+write modes do not substitute for each other. Use `link.limits(&characteristic)?`
+to read the native transport limits: BlueZ and WinRT may report an ATT MTU;
+CoreBluetooth exposes maximum request/command payloads instead. A raw MTU
+is not a write-payload ceiling and the API never uses it to invent one.
+Use the provider-specific APIs for notifications and link events.
 
 ```carrot
 use bluetooth.{BluetoothError, GattConnection, PeripheralId, uuid16}

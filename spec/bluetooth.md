@@ -92,8 +92,13 @@ BlueZ central.
   Attribute handles carry the local session and kind and preserve native
   identity, including duplicate UUIDs. Values are owned and at most 512 bytes.
   Characteristic writes distinguish request from command; portable descriptor
-  writes exclude the client configuration descriptor. Notifications, MTU, and
-  link events remain provider-specific. Normal tests verify the request queue
-  under a single worker, exact write modes, and rejection of foreign attributes.
-  The private BlueZ fixture also checks data transfer and that local release
-  leaves the peer connected.
+  writes exclude the client configuration descriptor. `limits` queries BlueZ's
+  selected characteristic and WinRT's selected service for a native ATT PDU
+  size if exposed. CoreBluetooth instead reports request and command payload
+  sizes capped at the package's 512-byte bound. Missing values are not
+  inferred or replaced with another provider's values. Notifications and link
+  events remain provider-specific. Normal tests verify the request queue under
+  a single worker, exact write modes, and rejection of foreign attributes.
+  The private BlueZ fixture also checks data transfer, the selected
+  characteristic's transport limits, and that local release leaves the peer
+  connected.

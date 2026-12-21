@@ -1608,12 +1608,21 @@ Bluez {
     }
 
     priv fn device_info(&self, path: str): Result<Object, BluetoothError> {
+        self.interface_info(path, "org.bluez.Device1")
+    }
+
+    priv fn interface_info(&self, path: str, interface_name: str): Result<Object, BluetoothError> {
         let request = self.request(path, "org.freedesktop.DBus.Properties", "GetAll")?
-        request.put_text("org.bluez.Device1")?
+        request.put_text(interface_name)?
         let reply = self.call(&request)?
-        let mut device = empty_object(path.to_string(), "org.bluez.Device1".to_string())
-        read_properties(&reply, &mut device)?
-        Result.Ok(device)
+        let mut object = empty_object(path.to_string(), interface_name.to_string())
+        read_properties(&reply, &mut object)?
+        Result.Ok(object)
+    }
+
+    priv fn characteristic_mtu(&self, path: str): Result<Option<u16>, BluetoothError> {
+        let object = self.interface_info(path, "org.bluez.GattCharacteristic1")?
+        Result.Ok(object.mtu)
     }
 
     /// Start a dedicated BlueZ scan and return a channel-backed stream of

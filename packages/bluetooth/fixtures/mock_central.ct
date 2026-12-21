@@ -97,6 +97,10 @@ fn main(): Result<()> {
             assert_eq(characteristics.len(), 1)
             let item = &characteristics[0]
             assert(item.uuid() == bluetooth.uuid16(0x2a19))
+            let limits = session.limits(item)?
+            assert_eq(limits.att_mtu, Option.Some(185))
+            assert(limits.request_bytes.is_none() && limits.command_bytes.is_none())
+
             assert_eq(session.read_characteristic(item)?.as_slice()[2], 255)
             session.write_characteristic(item, "abc".as_bytes(), bluetooth.GattWriteMode.Request)?
             session.write_characteristic(item, "abc".as_bytes(), bluetooth.GattWriteMode.Command)?

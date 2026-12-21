@@ -219,9 +219,16 @@ static int callback(sd_bus_message *request, void *userdata, sd_bus_error *error
         end(out);
     } else if (!strcmp(method, "GetAll")) {
         const char *actual = NULL;
-        if (sd_bus_message_read_basic(request, 's', &actual) != 1 || strcmp(actual, "org.bluez.Device1")) exit(6);
+        if (sd_bus_message_read_basic(request, 's', &actual) != 1 || !actual || !path) exit(6);
         begin(out, 'a', "{sv}");
-        device_fields(out, connected);
+        if (!strcmp(actual, "org.bluez.Device1") && !strcmp(path, device_path)) {
+            device_fields(out, connected);
+        } else if (!strcmp(actual, "org.bluez.GattCharacteristic1") && !strcmp(path, char_path) && connected) {
+            uint16_t mtu = 185;
+            property(out, "MTU", 'q', &mtu);
+        } else {
+            exit(6);
+        }
         end(out);
     } else if (!strcmp(method, "ReadValue")) {
         const unsigned char bytes[] = {0, 0x7f, 0xff};

@@ -855,6 +855,13 @@ priv fn device_worker<T: Send, F: FnOnce(&WinrtDevice): Result<T, BluetoothError
     work(&connection)
 }
 
+priv unsafe fn service_mtu(service: &Closable): Result<Option<u16>, BluetoothError> {
+    let extended = as_interface(service.object.value, IID_SERVICE3)?
+    let session = get_object(extended.value, 7, "Windows GATT session")?
+    let size = get_u16(session.value, 10, "Windows GATT PDU size")?
+    Result.Ok(if size == 0 { Option.None } else { Option.Some(size) })
+}
+
 WinrtDevice : Drop {
     fn drop(&mut self) {
         // Close all this client's GATT services before closing the device.
@@ -924,12 +931,18 @@ WinrtDevice {
         if self.cached_services.is_empty() {
             return Result.Ok(Option.None)
         }
+        unsafe { service_mtu(&self.cached_services[0]) }
+    }
+
+    priv fn mtu_for_service(&self, handle: u16): Result<Option<u16>, BluetoothError> {
         unsafe {
-            let svc = as_interface(self.cached_services[0].object.value, IID_SERVICE3)?
-            let session = get_object(svc.value, 7, "Windows GATT session")?
-            let size = get_u16(session.value, 10, "Windows GATT PDU size")?
-            Result.Ok(if size == 0 { Option.None } else { Option.Some(size) })
+            for service in self.cached_services.iter() {
+                if get_u16(service.object.value, 10, "Windows GATT service handle")? == handle {
+                    return service_mtu(&service)
+                }
+            }
         }
+        Result.Err(BluetoothError.InvalidInput)
     }
 
     /// Get owned service metadata; use each handle within this session only.

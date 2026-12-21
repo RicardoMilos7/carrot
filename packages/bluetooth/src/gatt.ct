@@ -37,6 +37,25 @@ enum GattWriteMode : Copy, Eq {
     Command,
 }
 
+/// Transport information reported by the native provider for a selected
+/// characteristic. An unavailable value is `None`; an ATT MTU is a PDU
+/// limit, not a maximum application write length.
+///
+/// ```carrot
+/// use bluetooth.GattLimits
+/// let link = GattLimits {
+///     att_mtu: Option.Some(185),
+///     request_bytes: Option.None,
+///     command_bytes: Option.None,
+/// }
+/// assert(link.att_mtu == Option.Some(185 as u16))
+/// ```
+struct GattLimits : Copy, Clone, Eq, Debug {
+    att_mtu: Option<u16>,
+    request_bytes: Option<usize>,
+    command_bytes: Option<usize>,
+}
+
 priv enum NativeAttribute : Clone {
     Bluez(String),
     CoreBluetooth(CoreBluetoothAttribute),
@@ -90,6 +109,7 @@ priv enum GattOperation {
     Characteristics(NativeAttribute),
     Descriptors(NativeAttribute),
     ReadCharacteristic(NativeAttribute),
+    Limits(NativeAttribute),
     ReadDescriptor(NativeAttribute),
     WriteCharacteristic { target: NativeAttribute, bytes: List<u8>, request: bool },
     WriteDescriptor { target: NativeAttribute, bytes: List<u8> },
@@ -99,6 +119,7 @@ priv enum GattResult {
     Attributes(List<GattAttribute>),
     Bytes(List<u8>),
     Acknowledged,
+    Limits(GattLimits),
 }
 
 priv struct Request {
@@ -163,6 +184,27 @@ priv fn limit_value(bytes: List<u8>): Result<GattResult, BluetoothError> {
     Result.Ok(GattResult.Bytes(bytes))
 }
 
+priv fn mtu_limits(value: Option<u16>): Result<GattResult, BluetoothError> {
+    if let Option.Some(size) = value {
+        // LE ATT negotiates a PDU of 23–517 octets; zero means unavailable.
+        if size != 0 && (size < 23 || size > 517) {
+            return Result.Err(BluetoothError.InvalidReply)
+        }
+    }
+    Result.Ok(GattResult.Limits(GattLimits {
+            att_mtu: if value == Option.Some(0 as u16) { Option.None } else { value },
+            request_bytes: Option.None,
+            command_bytes: Option.None,
+        }))
+}
+
+priv fn reported_write_limit(size: usize): Option<usize> {
+    if size == 0 {
+        return Option.None
+    }
+    Option.Some(size.min(MAX_VALUE_BYTES))
+}
+
 priv fn bluez_gatt(central: &Bluez, device: str, owner: Uuid, op: &GattOperation): Result<GattResult, BluetoothError> {
     match *op {
         GattOperation.Services => bluez_items(owner, GattKind.Service, central.services(device)?),
@@ -176,6 +218,7 @@ priv fn bluez_gatt(central: &Bluez, device: str, owner: Uuid, op: &GattOperation
             GattKind.Descriptor,
             central.descriptors(path.as_str())?,
         ),
+        GattOperation.Limits(NativeAttribute.Bluez(path)) => mtu_limits(central.characteristic_mtu(path.as_str())?),
         GattOperation.ReadCharacteristic(NativeAttribute.Bluez(path)) => limit_value(
             central.read_characteristic(path.as_str())?,
         ),
@@ -221,6 +264,15 @@ priv fn apple_gatt(connection: &mut CoreBluetoothConnection, owner: Uuid, op: &G
         GattOperation.Descriptors(NativeAttribute.CoreBluetooth(attr)) => Result.Ok(
             apple_items(owner, GattKind.Descriptor, connection.descriptors(&attr)?),
         ),
+        GattOperation.Limits(NativeAttribute.CoreBluetooth(_)) => {
+            // CoreBluetooth publishes actual payload bounds, not a raw MTU.
+            let reported = connection.write_limits()?
+            Result.Ok(GattResult.Limits(GattLimits {
+                    att_mtu: Option.None,
+                    request_bytes: reported_write_limit(reported.with_response),
+                    command_bytes: reported_write_limit(reported.without_response),
+                }))
+        }
         GattOperation.ReadCharacteristic(NativeAttribute.CoreBluetooth(attr)) => limit_value(
             connection.read_characteristic(&attr)?,
         ),
@@ -272,6 +324,9 @@ priv fn windows_gatt(connection: &WinrtDevice, owner: Uuid, op: &GattOperation):
                 service,
                 characteristic,
             ),
+        ),
+        GattOperation.Limits(NativeAttribute.Winrt { service, characteristic: _, descriptor: _ }) => mtu_limits(
+            connection.mtu_for_service(service)?,
         ),
         GattOperation.ReadCharacteristic(
             NativeAttribute.Winrt { service, characteristic, descriptor: _ },
@@ -520,6 +575,25 @@ GattConnection {
         self.attributes(GattOperation.Descriptors(target))
     }
 
+    /// Query the native transport limits for this discovered characteristic.
+    /// BlueZ and WinRT may report a raw ATT MTU, while CoreBluetooth gives
+    /// separate write-payload limits. Unknown information stays `None`;
+    /// this never guesses a payload limit from a PDU size.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, GattAttribute, GattConnection, GattLimits}
+    /// fn inspect(link: &mut GattConnection, characteristic: &GattAttribute): Result<GattLimits, BluetoothError> {
+    ///     link.limits(characteristic)
+    /// }
+    /// ```
+    fn limits(&mut self, characteristic: &GattAttribute): Result<GattLimits, BluetoothError> {
+        let target = self.target(characteristic, GattKind.Characteristic)?
+        match self.request(GattOperation.Limits(target))? {
+            GattResult.Limits(limits) => Result.Ok(limits),
+            _ => Result.Err(BluetoothError.InvalidReply),
+        }
+    }
+
     /// Read up to 512 bytes from the selected characteristic.
     ///
     /// ```carrot
@@ -688,6 +762,13 @@ test "portable GATT waits park one task and locally close the worker" {
                         0,
                     ),
                 ),
+                GattOperation.Limits(
+                    NativeAttribute.Winrt {
+                        service: 14,
+                        characteristic: 19,
+                        descriptor: 0,
+                    },
+                ) => mtu_limits(Option.Some(185)),
                 GattOperation.ReadCharacteristic(
                     NativeAttribute.Winrt {
                         service: 14,
@@ -727,6 +808,16 @@ test "portable GATT waits park one task and locally close the worker" {
         if connection.read_characteristic(&foreign).err() != Option.Some(BluetoothError.InvalidInput) {
             return Result.Err(BluetoothError.InvalidReply)
         }
+        if connection.limits(&foreign).err() != Option.Some(BluetoothError.InvalidInput)
+            || connection.limits(&services[0]).err() != Option.Some(BluetoothError.InvalidInput) {
+            return Result.Err(BluetoothError.InvalidReply)
+        }
+        let limits = connection.limits(&characteristics[0])?
+        if limits.att_mtu != Option.Some(185 as u16)
+            || limits.request_bytes.is_some()
+            || limits.command_bytes.is_some() {
+            return Result.Err(BluetoothError.InvalidReply)
+        }
         if connection.read_descriptor(&characteristics[0]).err() != Option.Some(BluetoothError.InvalidInput) {
             return Result.Err(BluetoothError.InvalidReply)
         }
@@ -747,4 +838,29 @@ test "portable GATT waits park one task and locally close the worker" {
     background.join()
     assert(if let TryRecv.Value(false) = writes.try_recv() { true } else { false })?
     assert(if let TryRecv.Value(true) = writes.try_recv() { true } else { false })?
+}
+
+test "portable GATT distinguishes native ATT MTU from write-payload limits" {
+    let unavailable: [Option<u16>; 2] = [Option.None, Option.Some(0 as u16)]
+    for value in unavailable {
+        if let GattResult.Limits(limits) = mtu_limits(value)? {
+            assert(limits.att_mtu.is_none())?
+            assert(limits.request_bytes.is_none() && limits.command_bytes.is_none())?
+        } else {
+            assert(false)?
+        }
+    }
+    for value in [23 as u16, 185, 517] {
+        if let GattResult.Limits(limits) = mtu_limits(Option.Some(value))? {
+            assert(limits.att_mtu == Option.Some(value))?
+            assert(limits.request_bytes.is_none() && limits.command_bytes.is_none())?
+        } else {
+            assert(false)?
+        }
+    }
+    assert(mtu_limits(Option.Some(22)).err() == Option.Some(BluetoothError.InvalidReply))?
+    assert(mtu_limits(Option.Some(518)).err() == Option.Some(BluetoothError.InvalidReply))?
+    assert(reported_write_limit(0).is_none())?
+    assert(reported_write_limit(20) == Option.Some(20 as usize))?
+    assert(reported_write_limit(600) == Option.Some(512 as usize))?
 }
