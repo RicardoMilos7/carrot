@@ -355,6 +355,17 @@ priv fn clone_file_impl<F: FnOnce(&File, str, str, u64): Result<Option<Transfer>
             return Result.Ok(Transfer { bytes: before.size, zero_copy: true })
         }
     }
+    if os == Os.Windows {
+        if kernel && windows_extents.eligible(0, 0, before.size) && output.set_len(before.size).is_ok() {
+            if try_windows_extents(&mut input, 0, &mut output, 0, before.size)? {
+                output.close()?
+                return Result.Ok(Transfer { bytes: before.size, zero_copy: true })
+            }
+            // A declined clone must leave the fresh file empty for the
+            // portable copy, including if that copy returns a short result.
+            output.set_len(0)?
+        }
+    }
     let bytes = buffered(&mut input, &mut output, before.size)?
     output.close()?
     Result.Ok(Transfer { bytes, zero_copy: false })
@@ -680,6 +691,13 @@ test "preallocated aligned copy keeps neighboring bytes and file positions" {
     let marker: [u8; 65536] = [91; 65536]
     setup.write_all(marker[0..marker.len()])?
     setup.close()?
+    let clone = dir.join("extent-clone")
+    assert_eq(clone_file(input_path.as_str(), clone.as_str())?.bytes, 65536)?
+    let mut clone_data = List<u8>.new()
+    let mut clone_file = File.open(clone.as_str())?
+    clone_file.read_exact(&mut clone_data, 65536)?
+    assert_eq(clone_data[0], 91)?
+    assert_eq(clone_data[65535], 91)?
     let mut input = File.open(input_path.as_str())?
     let mut output = File.create(output_path.as_str())?
     output.set_len(196608)?

@@ -28,7 +28,9 @@ and socket paths from portable buffered transport.
   and its normal stream timeouts. Zero-copy here refers to avoiding a
   userspace payload copy, not the kernel's internal implementation.
 - **ZC4. Whole-file clone.** `clone_file` tries Linux FICLONE when enabled.
-  Unsupported filesystems and other hosts use bounded buffered copying.
+  Windows attempts extent cloning for an aligned whole-file range in a
+  fresh, exclusively created destination. Unsupported filesystems and
+  other hosts use bounded buffered copying.
   The source must be a stable regular file. Only file content is copied.
   The destination is created exclusively, so an existing path is never
   replaced. A failure during copying may leave a partial new file.
@@ -48,8 +50,7 @@ and socket paths from portable buffered transport.
   short progress. Filesystem work can still block. On other targets the
   pipe constructor rejects with Unsupported; no buffered tee can preserve
   its non-consuming semantics.
-- **ZC6. Not shipped.** Native data-only macOS clones and Windows whole-file
-  clones remain follow-ups. Native Windows transport and range calls are
+- **ZC6. Not shipped.** Native data-only macOS clones remain a follow-up. Native Windows transport and range calls are
   cross-checked, not yet exercised by a native Windows run.
 
 Verification: `carrot test packages/zerocopy` and the release variant cover
