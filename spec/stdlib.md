@@ -3105,7 +3105,7 @@ standard library"). The table names them as `std/src/<module>`, next to the conf
 | Integer radix and parse range | `std/src/int.ct`, `m24_stdlib/int_radix_allocations`, `std/src/int.ct` |
 | Fallible conversions (`TryFrom`, `try_from`) | `std/src/int.ct`, and the `try_from_*` compile-fail cases |
 | Fallible allocation (`AllocError`, `try_` forms, AL11) | `std/src/alloc.ct`, `m24_stdlib/try_alloc_test_no_leak` |
-| Numeric `From`, `into`, and `as` (FR1-FR6) | `std/src/int.ct`, `m24_stdlib/from_lossy`, `m24_stdlib/from_arity`, `m24_stdlib/into_no_target`, `m24_stdlib/into_no_impl`, `std/src/int.ct`, `from_bound_*` |
+| Numeric `From`, `into`, and `as` (FR1-FR6) | `std/src/int.ct`, `m24_stdlib/from_lossy`, `m24_stdlib/from_arity`, `m24_stdlib/into_no_target`, `m24_stdlib/into_no_impl`, `std/src/int.ct`, `from_bound_*`, `tests/int128/implicit_wide_narrowing.ct` |
 | Interface coverage | `std/src/text.ct`, `std/src/list.ct`, `std/src/map.ct`, `std/src/option.ct`, `std/src/array.ct`, `std/src/range.ct`, `std/src/set.ct`, `std/src/time.ct`, `std/src/iter.ct`, `m24_stdlib/interfaces_missing` |
 | Paths | `std/src/path.ct` |
 | Directories, metadata, and walking | `std/src/fs.ct`, `m24_stdlib/dir_glob_utf8`, `std/src/fs.ct`, `m24_stdlib/dir_entries_symlink`, `m24_stdlib/fs_allocations` |

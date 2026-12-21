@@ -1,5 +1,6 @@
 //! Raylib 5.5 resource ownership and frame drawing.
 priv use std.dylib.{Library, LibraryError}
+priv use std.env
 priv use std.target.{Os, os}
 
 priv use raw
@@ -321,6 +322,43 @@ fn rgba(r: u8, g: u8, b: u8, a: u8 = 255): Color {
     Color { r, g, b, a }
 }
 
+// The upstream Linux desktop release can continue into OpenGL setup after
+// GLFW failed to open X11. Probe first to keep its no-display case from
+// reaching that path. Other native backends use the explicit entry point.
+priv fn desktop_reachable(): bool {
+    if os != Os.Linux {
+        return true
+    }
+    let display = match env.get("DISPLAY") {
+        Option.Some(name) => name,
+        Option.None => return false,
+    }
+    if display.is_empty() {
+        return false
+    }
+    let library = match Library.open_system("libX11.so.6") {
+        Result.Ok(lib) => lib,
+        Result.Err(_) => return false,
+    }
+    unsafe {
+        let open = match library.symbol("XOpenDisplay") {
+            Result.Ok(address) => address as c fn(CPtr<CChar>): CPtr<CVoid>,
+            Result.Err(_) => return false,
+        }
+        let close = match library.symbol("XCloseDisplay") {
+            Result.Ok(address) => address as c fn(CPtr<CVoid>): i32,
+            Result.Err(_) => return false,
+        }
+        let name = CString.from(display.as_str())
+        let connection = open(name.as_ptr())
+        if connection.is_null() {
+            return false
+        }
+        let _ = close(connection)
+        true
+    }
+}
+
 /// Owns the raylib context and all loaded resources. Resource IDs do not
 /// grant access to native pointers and cannot be used after removal.
 /// Owns native resources and releases outstanding children on drop.
@@ -548,6 +586,26 @@ Session {
     /// }
     /// ```
     fn open_window(&mut self, width: i32, height: i32, title: str, hidden: bool = false): Result<(), RayError> {
+        if !desktop_reachable() {
+            return Result.Err(RayError.Window)
+        }
+        unsafe { self.open_native_window(width, height, title, hidden) }
+    }
+
+    /// Initialize a custom raylib build’s window backend without the default
+    /// Linux X11 probe. The caller must guarantee that the backend can create
+    /// a display and OpenGL context; some native builds abort on initialization failure.
+    ///
+    /// ```
+    /// use raylib.{RayError, Session}
+    /// unsafe fn custom_platform(ray: &mut Session): Result<(), RayError> {
+    ///     ray.open_native_window(320, 200, "Preview", hidden: true)
+    /// }
+    /// ```
+    unsafe fn open_native_window(&mut self, width: i32, height: i32, title: str, hidden: bool = false): Result<
+        (),
+        RayError,
+    > {
         if self.window {
             return Result.Err(RayError.Active)
         }

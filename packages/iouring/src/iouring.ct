@@ -121,6 +121,8 @@ c {
     priv fn close(fd: i32): i32
     priv fn mmap(address: CPtr<u8>, size: usize, protect: i32, flags: i32, fd: i32, offset: i64): CPtr<u8>
     priv fn munmap(address: CPtr<u8>, size: usize): i32
+    priv fn eventfd(start: u32, flags: i32): i32
+    priv fn read(fd: i32, buf: CPtr<u64>, len: usize): isize
 }
 
 priv struct Descriptor {
@@ -243,6 +245,8 @@ struct Ring {
     priv cq_head: u32,
     priv keys: Set<u64>,
     priv files: Map<u64, File>,
+    priv registered: usize,
+    priv event: Option<Descriptor>,
 }
 
 Ring {
@@ -351,6 +355,8 @@ Ring {
             cq_head: 0,
             keys: Set.new(),
             files: Map.new(),
+            registered: 0,
+            event: Option.None,
         }
         if unsafe { __atomic_load_u32(word(ring.sq.pointer, ring.settings.sq.mask)) } != ring.settings.sq_entries - 1
             || unsafe { __atomic_load_u32(word(ring.cq_pointer(), ring.settings.cq.mask)) } !=
@@ -367,7 +373,7 @@ Ring {
         }
     }
 
-    priv fn queue(&mut self, user_data: u64, opcode: u8, fd: i32, linked: bool): Result<(), RingError> {
+    priv fn queue(&mut self, user_data: u64, opcode: u8, fd: i32, flags: u8): Result<(), RingError> {
         if os != Os.Linux {
             return Result.Err(RingError.Unsupported)
         }
@@ -383,7 +389,7 @@ Ring {
         unsafe {
             *((self.entries.pointer as CPtr<Sqe>) + slot) = Sqe {
                 opcode,
-                flags: if linked { 4 } else { 0 },
+                flags,
                 priority: 0,
                 fd,
                 offset: 0,
@@ -413,7 +419,7 @@ Ring {
     /// }
     /// ```
     fn nop(&mut self, user_data: u64): Result<(), RingError> {
-        self.queue(user_data, 0, -1, false)
+        self.queue(user_data, 0, -1, 0)
     }
 
     /// A linked NOP to order a test or the next submitted operation.
@@ -425,7 +431,7 @@ Ring {
     /// }
     /// ```
     fn linked_nop(&mut self, user_data: u64): Result<(), RingError> {
-        self.queue(user_data, 0, -1, true)
+        self.queue(user_data, 0, -1, 4)
     }
 
     /// Queue fsync on an owned file. No user address is handed to the kernel.
@@ -437,7 +443,7 @@ Ring {
     /// }
     /// ```
     fn fsync(&mut self, user_data: u64, file: File): Result<(), RingError> {
-        self.queue(user_data, 3, file.as_raw_fd() as i32, false)?
+        self.queue(user_data, 3, file.as_raw_fd() as i32, 0)?
         let _ = self.files.insert(user_data, file)
         Result.Ok(())
     }
@@ -564,8 +570,175 @@ Ring {
                 }
                 Option.None => Option.None,
             }
-            let _ = wait_ready(self.fd.value as i64, Interest.Readable, left)?
+            let mut ready_fd = self.fd.value
+            if let Option.Some(event) = self.event {
+                ready_fd = event.value
+                let mut counter: u64 = 0
+                let _ = unsafe { read(ready_fd, (&mut counter) as CPtr<u64>, 8) }
+                // Clearing a stale event can race a completion. Observe CQ
+                // after the clear, before relying on a new notification.
+                if let Option.Some(completion) = self.pop().map_err(|why| ring_io(why))? {
+                    return Result.Ok(completion)
+                }
+            }
+            let _ = wait_ready(ready_fd as i64, Interest.Readable, left)?
         }
+    }
+
+    /// Submit and collect exactly the requested number of owned completions.
+    /// No more completions can be requested than there are outstanding entries.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn collect_one(ring: &mut iouring.Ring) {
+    ///     let _ = ring.submit_and_wait(1)
+    /// }
+    /// ```
+    fn submit_and_wait(&mut self, count: usize): Result<List<Completion>, IoError> {
+        if count > self.keys.len() {
+            return Result.Err(ring_io(RingError.NoPending))
+        }
+        let _ = self.submit().map_err(|why| ring_io(why))?
+        let mut out = List<Completion>.with_capacity(count)
+        for _ in 0..count {
+            out.push(self.wait()?)
+        }
+        Result.Ok(out)
+    }
+
+    /// Keep a kernel-owned reference to each file until unregistering the table.
+    /// The caller still owns the original file handles.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn register(ring: &mut iouring.Ring, files: [File]) {
+    ///     let _ = ring.register_files(files)
+    /// }
+    /// ```
+    fn register_files(&mut self, files: [File]): Result<(), RingError> {
+        if os != Os.Linux {
+            return Result.Err(RingError.Unsupported)
+        }
+        if self.registered != 0 || !self.keys.is_empty() || files.is_empty() || files.len() > MAX_ENTRIES as usize {
+            return Result.Err(RingError.BadSize)
+        }
+        let mut fds = descriptors(files)
+        let result = unsafe { syscall(REGISTER, self.fd.value, 2 as u32, (&mut fds[0]) as CPtr<i32>, fds.len() as u32) }
+        if result < 0 {
+            return Result.Err(RingError.Kernel(errno()))
+        }
+        self.registered = files.len()
+        Result.Ok(())
+    }
+
+    /// Replace a contiguous subset of registered files. Returns the number the
+    /// kernel updated; a short result leaves the suffix unchanged.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn replace(ring: &mut iouring.Ring, files: [File]) {
+    ///     let _ = ring.update_files(0, files)
+    /// }
+    /// ```
+    fn update_files(&mut self, first: usize, files: [File]): Result<usize, RingError> {
+        if os != Os.Linux {
+            return Result.Err(RingError.Unsupported)
+        }
+        if !self.keys.is_empty()
+            || files.is_empty()
+            || first >= self.registered
+            || files.len() > self.registered - first {
+            return Result.Err(RingError.BadSize)
+        }
+        let mut fds = descriptors(files)
+        let mut update = unsafe {
+            FilesUpdate { offset: first as u32, pad: 0, pointer: (&mut fds[0]) as CPtr<i32> as u64 }
+        }
+        let result = unsafe {
+            syscall(REGISTER, self.fd.value, 6 as u32, (&mut update) as CPtr<FilesUpdate>, files.len() as u32)
+        }
+        if result < 0 {
+            Result.Err(RingError.Kernel(errno()))
+        } else {
+            Result.Ok(result as usize)
+        }
+    }
+
+    /// Release the entire file table when all queued requests are complete.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn unregister(ring: &mut iouring.Ring) {
+    ///     let _ = ring.unregister_files()
+    /// }
+    /// ```
+    fn unregister_files(&mut self): Result<(), RingError> {
+        if os != Os.Linux {
+            return Result.Err(RingError.Unsupported)
+        }
+        if self.registered == 0 {
+            return Result.Ok(())
+        }
+        if !self.keys.is_empty() {
+            return Result.Err(RingError.QueueFull)
+        }
+        let result = unsafe { syscall(REGISTER, self.fd.value, 3 as u32, CPtr<u8>.null(), 0 as u32) }
+        if result < 0 {
+            return Result.Err(RingError.Kernel(errno()))
+        }
+        self.registered = 0
+        Result.Ok(())
+    }
+
+    /// Stage fsync through the existing registered-file table, without moving
+    /// another file handle into the ring.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn sync_first(ring: &mut iouring.Ring) {
+    ///     let _ = ring.fsync_registered(42, 0)
+    /// }
+    /// ```
+    fn fsync_registered(&mut self, user_data: u64, index: usize): Result<(), RingError> {
+        if os != Os.Linux {
+            return Result.Err(RingError.Unsupported)
+        }
+        if index >= self.registered {
+            return Result.Err(RingError.BadSize)
+        }
+        self.queue(user_data, 3, index as i32, 1)
+    }
+
+    /// Route future completion wakeups through an owned nonblocking eventfd.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn use_event(ring: &mut iouring.Ring) {
+    ///     let _ = ring.register_eventfd()
+    /// }
+    /// ```
+    fn register_eventfd(&mut self): Result<(), RingError> {
+        if os != Os.Linux {
+            return Result.Err(RingError.Unsupported)
+        }
+        if self.event.is_some() {
+            return Result.Ok(())
+        }
+        if !self.keys.is_empty() {
+            return Result.Err(RingError.QueueFull)
+        }
+        let value = unsafe { eventfd(0, 0x80000 | 0x800) }
+        if value < 0 {
+            return Result.Err(RingError.Kernel(errno()))
+        }
+        let mut number = value
+        let owned = Descriptor { value }
+        let result = unsafe { syscall(REGISTER, self.fd.value, 4 as u32, (&mut number) as CPtr<i32>, 1 as u32) }
+        if result < 0 {
+            return Result.Err(RingError.Kernel(errno()))
+        }
+        self.event = Option.Some(owned)
+        Result.Ok(())
     }
 
     /// Query supported opcodes without exposing raw submission.
@@ -594,6 +767,20 @@ Ring {
         }
         Result.Ok(out)
     }
+}
+
+priv struct FilesUpdate : C {
+    offset: u32,
+    pad: u32,
+    pointer: u64,
+}
+
+priv fn descriptors(files: [File]): List<i32> {
+    let mut result = List<i32>.with_capacity(files.len())
+    for file in files.iter() {
+        result.push(file.as_raw_fd() as i32)
+    }
+    result
 }
 
 priv fn ring_io(why: RingError): IoError {
@@ -625,6 +812,7 @@ test "io_uring validates bounds, submits NOPs and returns CQEs when allowed" {
         }
         Result.Err(why) => panic(format("{why}").as_str()),
     }
+    ring.register_eventfd()?
     let supported = ring.probe()?
     assert(supported.contains(&(0 as u8)))?
     ring.linked_nop(10)?
@@ -645,4 +833,12 @@ test "io_uring validates bounds, submits NOPs and returns CQEs when allowed" {
     assert_eq(done.user_data, 12)?
     assert_eq(done.io_result()?, 0)?
     assert(done.file.is_some())?
+    let original = done.file.unwrap()
+    let registered = [original]
+    ring.register_files(registered[0..1])?
+    ring.fsync_registered(13, 0)?
+    let completed = ring.submit_and_wait(1)?
+    assert_eq(completed[0].user_data, 13)?
+    assert_eq(completed[0].io_result()?, 0)?
+    ring.unregister_files()?
 }

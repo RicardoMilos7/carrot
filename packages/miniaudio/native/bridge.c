@@ -10,6 +10,9 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef CMA_WITH_FLAC_ENCODER
+#include <FLAC/stream_encoder.h>
+#endif
 
 #if MA_VERSION_MAJOR != 0 || MA_VERSION_MINOR != 11 || MA_VERSION_REVISION != 23
 #error "Carrot's miniaudio bridge requires miniaudio 0.11.23"
@@ -112,6 +115,70 @@ CMA_EXPORT int32_t cma_encode_wav_f32(const float *pcm, uint64_t frames, uint32_
     if (result == MA_SUCCESS && written_frames != frames) result = MA_IO_ERROR;
     if (result == MA_SUCCESS) *written_bytes = output_buffer.size;
     return result;
+}
+
+#ifdef CMA_WITH_FLAC_ENCODER
+static FLAC__StreamEncoderWriteStatus cma_flac_write(const FLAC__StreamEncoder *encoder,
+        const FLAC__byte bytes[], size_t count, uint32_t samples, uint32_t frame, void *client) {
+    (void)encoder;
+    (void)samples;
+    (void)frame;
+    cma_buffer *buf = client;
+    if (count > buf->capacity - buf->size) {
+        buf->failure = MA_OUT_OF_RANGE;
+        return FLAC__STREAM_ENCODER_WRITE_STATUS_FATAL_ERROR;
+    }
+    memcpy(buf->bytes + buf->size, bytes, count);
+    buf->size += count;
+    return FLAC__STREAM_ENCODER_WRITE_STATUS_OK;
+}
+#endif
+
+CMA_EXPORT int32_t cma_encode_flac_pcm16(const int16_t *pcm, uint64_t frames, uint32_t channels, uint32_t rate,
+                                        uint8_t *output, size_t capacity_bytes, size_t *written_bytes) {
+    if (!pcm || !output || !written_bytes || !cma_format_ok(channels, rate) || frames == 0 ||
+        frames > CMA_LIMIT / channels || capacity_bytes > (size_t)CMA_LIMIT * sizeof(int32_t) + 16384) {
+        return MA_INVALID_ARGS;
+    }
+    *written_bytes = 0;
+#ifdef CMA_WITH_FLAC_ENCODER
+    cma_buffer buffer = {output, 0, 0, capacity_bytes, MA_SUCCESS};
+    FLAC__StreamEncoder *encoder = FLAC__stream_encoder_new();
+    if (!encoder) return MA_OUT_OF_MEMORY;
+
+    ma_result result = MA_ERROR;
+    if (!FLAC__stream_encoder_set_channels(encoder, channels) ||
+        !FLAC__stream_encoder_set_bits_per_sample(encoder, 16) ||
+        !FLAC__stream_encoder_set_sample_rate(encoder, rate) ||
+        !FLAC__stream_encoder_set_compression_level(encoder, 5) ||
+        !FLAC__stream_encoder_set_total_samples_estimate(encoder, frames)) goto dispose;
+    if (FLAC__stream_encoder_init_stream(encoder, cma_flac_write, NULL, NULL, NULL, &buffer)
+        != FLAC__STREAM_ENCODER_INIT_STATUS_OK) goto dispose;
+
+    int32_t converted[1024 * 8];
+    uint64_t done = 0;
+    while (done < frames) {
+        uint32_t count = (frames - done < 1024) ? (uint32_t)(frames - done) : 1024;
+        for (size_t i = 0; i < (size_t)count * channels; ++i) {
+            converted[i] = pcm[(size_t)done * channels + i];
+        }
+        if (!FLAC__stream_encoder_process_interleaved(encoder, converted, count)) goto finish_error;
+        done += count;
+    }
+    if (FLAC__stream_encoder_finish(encoder) && buffer.failure == MA_SUCCESS) {
+        *written_bytes = buffer.size;
+        result = MA_SUCCESS;
+    }
+    goto dispose;
+
+finish_error:
+    (void)FLAC__stream_encoder_finish(encoder);
+dispose:
+    FLAC__stream_encoder_delete(encoder);
+    return buffer.failure != MA_SUCCESS ? buffer.failure : result;
+#else
+    return MA_NOT_IMPLEMENTED;
+#endif
 }
 
 struct cma_player {

@@ -22,7 +22,10 @@ fn headless(): Result<()> {
 
 The constructor requires exclusive ownership of raylib on the process
 main thread. Raylib does not need a display for the image/color APIs.
-The package also provides keyboard polling, cursor/gamepad state, frame
+On Linux, ordinary window creation checks that the X11 display is reachable
+before entering upstream raylib initialization. Custom raylib platform builds
+can explicitly use the unsafe native window entry point after provisioning their
+display and context. The package also provides keyboard polling, cursor/gamepad state, frame
 timing, OpenGL-backed rendering, and native sound playback. Load only
 trusted local image, font, model and sound data. PNG export can overwrite
 the explicit destination.

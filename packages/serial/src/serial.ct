@@ -6,6 +6,7 @@ priv use std.time.{Duration, Instant}
 
 priv use linux.termios.termios as LinuxMode
 priv use macos.termios.termios as DarwinMode
+priv use tempfile
 
 /// Parity configuration for one character.
 ///
@@ -603,6 +604,8 @@ test "serial PTY traffic, settings, and read timeout" {
         let data = "in".as_bytes()
         assert_eq(unsafe { write(pair.master_fd(), (&data[0]) as CPtr<u8>, 2) }, 2)?
         let mut buffer = List<u8>.new()
+        let _ = wait_ready(port.fd as i64, Interest.Readable, Option.Some(Duration.from_millis(100)))?
+        assert_eq(port.bytes_to_read()?, 2)?
         port.read_exact(&mut buffer, 2)?
         assert_eq(buffer.to_text()?.as_str(), "in")?
         let none = port.read(&mut buffer, 1)
@@ -892,4 +895,342 @@ test "port name validation contains no arbitrary device paths" {
     assert_eq(com_number("COM001"), Option.None)?
     assert_eq(com_number("COM1/s"), Option.None)?
     assert_eq(com_number("CÓM1"), Option.None)?
+}
+
+/// Sampled modem inputs: clear-to-send, data-set-ready, ring indicator and
+/// carrier detect. Unsupported PTY adapters report an error rather than
+/// manufacturing a line state.
+///
+/// ```
+/// # use serial
+/// fn report(port: &serial.SerialPort) {
+///     if let Result.Ok(lines) = port.modem_lines() {
+///         println("carrier: {lines.cd}")
+///     }
+/// }
+/// ```
+struct ModemLines : Copy, Clone, Eq, Debug {
+    cts: bool,
+    dsr: bool,
+    ri: bool,
+    cd: bool,
+}
+
+priv struct WinComStatus : C {
+    flags: u32,
+    in_queue: u32,
+    out_queue: u32,
+}
+
+c {
+    priv fn EscapeCommFunction(handle: isize, func: u32): i32
+    priv fn GetCommModemStatus(handle: isize, out: CPtr<u32>): i32
+    priv fn ClearCommError(handle: isize, errors: CPtr<u32>, info: CPtr<WinComStatus>): i32
+}
+
+priv fn decode_lines(bits: u32, windows: bool): ModemLines {
+    if windows {
+        return ModemLines { cts: bits & 0x10 != 0, dsr: bits & 0x20 != 0, ri: bits & 0x40 != 0, cd: bits & 0x80 != 0 }
+    }
+    ModemLines { cts: bits & 0x20 != 0, dsr: bits & 0x100 != 0, ri: bits & 0x80 != 0, cd: bits & 0x40 != 0 }
+}
+
+SerialPort {
+    /// Set data terminal ready on a port with modem-line support.
+    ///
+    /// ```
+    /// # use serial
+    /// fn enable(port: &mut serial.SerialPort) {
+    ///     let _ = port.set_dtr(true)
+    /// }
+    /// ```
+    fn set_dtr(&mut self, on: bool): Result<(), IoError> {
+        self.set_output(2, if on { 5 } else { 6 }, on)
+    }
+
+    /// Set request to send, unless controlled by hardware flow control.
+    ///
+    /// ```
+    /// # use serial
+    /// fn cease(port: &mut serial.SerialPort) {
+    ///     let _ = port.set_rts(false)
+    /// }
+    /// ```
+    fn set_rts(&mut self, on: bool): Result<(), IoError> {
+        if self.settings.flow_control == FlowControl.Hardware {
+            return Result.Err(IoError.InvalidInput)
+        }
+        self.set_output(4, if on { 3 } else { 4 }, on)
+    }
+
+    priv fn set_output(&mut self, bit: i32, win_code: u32, on: bool): Result<(), IoError> {
+        let path = self.path.as_str()
+        if os == Os.Windows {
+            return win_status(path, true, unsafe { EscapeCommFunction(self.win, win_code) })
+        }
+        if !unix() {
+            return Result.Err(err(path, true, IoErrorKind.Unsupported, Option.None))
+        }
+        let mut flags = bit
+        let request: usize = if os == Os.Linux {
+            if on {
+                0x5416
+            } else {
+                0x5417
+            }
+        } else {
+            if on {
+                0x8004746c
+            } else {
+                0x8004746b
+            }
+        }
+        if unsafe { ioctl(self.fd, request, (&mut flags) as CPtr<i32>) } != 0 {
+            return Result.Err(failure(path, true, errno()))
+        }
+        Result.Ok(())
+    }
+
+    /// Read modem inputs on hardware that exposes them.
+    ///
+    /// ```
+    /// # use serial
+    /// fn check(port: &serial.SerialPort) {
+    ///     let _ = port.modem_lines()
+    /// }
+    /// ```
+    fn modem_lines(&self): Result<ModemLines, IoError> {
+        let mut bits: u32 = 0
+        if os == Os.Windows {
+            win_status(self.path.as_str(), false, unsafe { GetCommModemStatus(self.win, (&mut bits) as CPtr<u32>) })?
+            return Result.Ok(decode_lines(bits, true))
+        }
+        if !unix() {
+            return Result.Err(err(self.path.as_str(), false, IoErrorKind.Unsupported, Option.None))
+        }
+        let request: usize = if os == Os.Linux { 0x5415 } else { 0x4004746a }
+        if unsafe { ioctl(self.fd, request, (&mut bits) as CPtr<u32>) } != 0 {
+            return Result.Err(failure(self.path.as_str(), false, errno()))
+        }
+        Result.Ok(decode_lines(bits, false))
+    }
+
+    /// Snapshot the number of unread input bytes. On Windows this also
+    /// acknowledges pending communication errors as required by ClearCommError.
+    ///
+    /// ```
+    /// # use serial
+    /// fn pending(port: &serial.SerialPort) {
+    ///     let _ = port.bytes_to_read()
+    /// }
+    /// ```
+    fn bytes_to_read(&self): Result<usize, IoError> {
+        self.queued(false)
+    }
+
+    /// Snapshot bytes waiting in the driver's output queue. This is not a
+    /// guarantee that the last hardware byte has left the wire.
+    ///
+    /// ```
+    /// # use serial
+    /// fn backlog(port: &serial.SerialPort) {
+    ///     let _ = port.bytes_to_write()
+    /// }
+    /// ```
+    fn bytes_to_write(&self): Result<usize, IoError> {
+        self.queued(true)
+    }
+
+    priv fn queued(&self, writing: bool): Result<usize, IoError> {
+        let path = self.path.as_str()
+        if os == Os.Windows {
+            let mut errors: u32 = 0
+            let mut state = WinComStatus { flags: 0, in_queue: 0, out_queue: 0 }
+            win_status(
+                path,
+                writing,
+                unsafe { ClearCommError(self.win, (&mut errors) as CPtr<u32>, (&mut state) as CPtr<WinComStatus>) },
+            )?
+            return Result.Ok((if writing { state.out_queue } else { state.in_queue }) as usize)
+        }
+        if !unix() {
+            return Result.Err(err(path, writing, IoErrorKind.Unsupported, Option.None))
+        }
+        let request: usize = if os == Os.Linux {
+            if writing {
+                0x5411
+            } else {
+                0x541b
+            }
+        } else {
+            if writing {
+                0x40047473
+            } else {
+                0x4004667f
+            }
+        }
+        let mut n: i32 = 0
+        if unsafe { ioctl(self.fd, request, (&mut n) as CPtr<i32>) } != 0 {
+            return Result.Err(failure(path, writing, errno()))
+        }
+        if n < 0 {
+            return Result.Err(IoError.InvalidData)
+        }
+        Result.Ok(n as usize)
+    }
+}
+
+test "modem line flags distinguish Unix from Win32" {
+    let a = decode_lines(0x20 | 0x40, false)
+    let b = decode_lines(0x10 | 0x80, true)
+    assert(a.cts && a.cd && !a.dsr && !a.ri)?
+    assert_eq(a, b)?
+}
+
+/// A discovered port and its optional Linux USB metadata, owned independently
+/// of the driver. Empty fields mean the OS didn't supply a value.
+///
+/// ```
+/// # use serial
+/// fn list_names() {
+///     if let Result.Ok(entries) = serial.port_info() {
+///         for item in entries {
+///             println(item.path.as_str())
+///         }
+///     }
+/// }
+/// ```
+struct PortInfo {
+    path: String,
+    vendor_id: Option<u16>,
+    product_id: Option<u16>,
+    serial_number: Option<String>,
+    description: Option<String>,
+}
+
+priv fn sys_text(directory: str, suffix: str): Option<String> {
+    let path = format("{directory}/{suffix}")
+    if let Result.Ok(opened) = fs.File.open(path.as_str()) {
+        let mut file = opened
+        let mut bytes = List<u8>.with_capacity(4097)
+        if let Result.Ok(amount) = file.read(&mut bytes, 4097) {
+            if amount <= 4096 {
+                if let Result.Ok(text) = bytes.to_text() {
+                    let cleaned = text.as_str().trim()
+                    if !cleaned.is_empty() {
+                        return Option.Some(cleaned.to_string())
+                    }
+                }
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn identity(text: str): Option<u16> {
+    if text.len() != 4 {
+        return Option.None
+    }
+    let mut value: u16 = 0
+    for byte in text.as_bytes() {
+        let nibble = match byte {
+            48..=57 => byte - 48,
+            65..=70 => byte - 55,
+            97..=102 => byte - 87,
+            _ => return Option.None,
+        }
+        value = (value << 4) | nibble as u16
+    }
+    Option.Some(value)
+}
+
+priv fn linux_metadata(entry: &mut PortInfo) {
+    // All candidate paths originate from read_dir("/dev"), so the portion
+    // after /dev/ is one kernel-provided component rather than user text.
+    let path = entry.path.as_str()
+    let name = path[5..path.len()]
+    let mut dir = format("/sys/class/tty/{name}/device")
+    for _ in 0..6 {
+        if read_usb_ids(dir.as_str(), entry) {
+            return
+        }
+        dir.push_str("/..")
+    }
+}
+
+priv fn read_usb_ids(directory: str, entry: &mut PortInfo): bool {
+    if let Option.Some(vendor) = sys_text(directory, "idVendor") {
+        if let Option.Some(product) = sys_text(directory, "idProduct") {
+            entry.vendor_id = identity(vendor.as_str())
+            entry.product_id = identity(product.as_str())
+            entry.serial_number = sys_text(directory, "serial")
+            entry.description = sys_text(directory, "product")
+            return true
+        }
+    }
+    false
+}
+
+/// Enumerate ports and attach Linux USB IDs, product text and serial numbers
+/// when available. Hardware is never opened by this query.
+///
+/// ```
+/// # use serial
+/// fn discover() {
+///     let _ = serial.port_info()
+/// }
+/// ```
+fn port_info(): Result<List<PortInfo>, IoError> {
+    let mut output = List<PortInfo>.new()
+    for path in ports()?.into_iter() {
+        let mut entry = PortInfo {
+            path,
+            vendor_id: Option.None,
+            product_id: Option.None,
+            serial_number: Option.None,
+            description: Option.None,
+        }
+        if os == Os.Linux {
+            linux_metadata(&mut entry)
+        }
+        output.push(entry)
+    }
+    Result.Ok(output)
+}
+
+test "USB identifier parsing rejects malformed strings" {
+    assert_eq(identity("004c"), Option.Some(76))?
+    assert_eq(identity("ABCD"), Option.Some(43981))?
+    assert(identity("0x00").is_none())?
+    assert(identity("004c\n").is_none())?
+}
+
+test "USB metadata reads bounded attributes from an isolated fixture" {
+    let dir = tempfile.TempDir.new()?
+    let vendor = dir.join("idVendor")
+    let product = dir.join("idProduct")
+    let serial = dir.join("serial")
+    let description = dir.join("product")
+    write_file(vendor.as_str(), "0403\n")?
+    write_file(product.as_str(), "6001\n")?
+    write_file(serial.as_str(), "  ABC123  \n")?
+    write_file(description.as_str(), "USB serial\n")?
+    let mut entry = PortInfo {
+        path: "/dev/ttyUSB0".to_string(),
+        vendor_id: Option.None,
+        product_id: Option.None,
+        serial_number: Option.None,
+        description: Option.None,
+    }
+    assert(read_usb_ids(dir.path(), &mut entry))?
+    assert_eq(entry.vendor_id, Option.Some(0x0403))?
+    assert_eq(entry.product_id, Option.Some(0x6001))?
+    assert_eq(entry.serial_number.unwrap().as_str(), "ABC123")?
+    assert_eq(entry.description.unwrap().as_str(), "USB serial")?
+    let mut huge = String.new()
+    for _ in 0..4097 {
+        huge.push_str("x")
+    }
+    write_file(serial.as_str(), huge.as_str())?
+    assert(sys_text(dir.path(), "serial").is_none())?
 }

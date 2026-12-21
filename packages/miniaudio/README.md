@@ -1,7 +1,7 @@
 # miniaudio 0.11.23
 
-Memory WAV/FLAC decoding, IEEE float WAV encoding, and fixed-buffer audio
-playback. You can decode and encode without initializing an audio device.
+Memory WAV/FLAC decoding, IEEE float WAV and optional lossless PCM16 FLAC
+encoding, and fixed-buffer audio playback. You can decode and encode without initializing an audio device.
 The optional null playback backend is silent and does not require a card.
 
 ```carrot
@@ -18,11 +18,13 @@ fn play_silence(): Result<()> {
 
 The explicit bridge in `native/bridge.c` keeps device and decoder structs
 out of the package ABI. It owns a private PCM copy and the realtime callback
-only copies samples or fills silence and updates a lock-free counter.
+only copies samples or fills silence and updates a lock-free counter. Use
+`Pcm.generate` to fill that fixed buffer with a Carrot closure before opening
+the device. The native audio thread never calls Carrot.
 Dropping `Playback` stops the device and joins callback use before freeing
 the context and its samples. Decode output is bounded and not returned
-partially on error. MP3 support is disabled in this build; the upstream
-encoder used here does not write FLAC.
+partially on error. MP3 support is disabled. Upstream miniaudio handles FLAC
+decoding, and the optional libFLAC bridge adds in-memory PCM16 encoding.
 
 ## Building the native bridge on Linux
 
@@ -39,6 +41,14 @@ carrot run packages/miniaudio/examples/headless.ct -- /tmp/libcarrot_miniaudio.s
 
 The example requires the native bridge and tests decoded sample equality,
 bounded output rejection, exact WAV round-trip and null-device playback.
+
+To enable FLAC encoding, install the development headers and library for
+libFLAC from a trusted source, then add `-DCMA_WITH_FLAC_ENCODER` and
+`-lFLAC` to the compile/link command above. Add `encode-flac` after the
+fixture paths to check single-channel and stereo FLAC round-trips. Without
+that flag, FLAC decoding still works and attempting FLAC encoding returns
+an error; pass `no-flac` to the example to check that configuration.
+
 Regenerate the WAV with `python3 packages/miniaudio/tests/make_fixture.py`.
 The corresponding FLAC uses unmodified samples from that WAV, encoded
 by `ffmpeg -i fixture.wav -map_metadata -1 -c:a flac fixture.flac`.

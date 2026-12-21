@@ -18,8 +18,17 @@ it on drop.
   Windows synchronous I/O and queue draining run on the helper pool from
   tasks. Read/write timeouts are bounded separately. Clear and break are
   explicit operations.
-- **SR4. Not shipped.** USB metadata, modem control lines, queue-length
-  reporting, and Unix-specific arbitrary baud mechanisms are not exposed yet.
+- **SR4. Lines and queues.** DTR and manual RTS, CTS/DSR/RI/CD status, and
+  input/output queue counts use native APIs. Manual RTS is rejected when
+  hardware flow control owns it. Drivers without modem lines can refuse
+  those requests. Windows queue counts acknowledge pending communications
+  errors as a side effect of the Win32 status API.
+- **SR5. Metadata.** `port_info()` augments path enumeration with optional
+  Linux USB IDs, serial number, and product text. It reads size-bounded
+  attributes from the tty's sysfs ancestry without opening the device.
+  Windows and macOS return paths without those fields.
+- **SR6. Not shipped.** Windows SetupAPI and macOS IOKit enumeration
+  metadata and Unix-specific arbitrary baud mechanisms are not exposed yet.
 
 Verification: `carrot test packages/serial` drives a Linux/macOS test PTY where
 available; the Windows case checks enumeration and refusal of an invalid

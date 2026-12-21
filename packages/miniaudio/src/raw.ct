@@ -24,6 +24,15 @@ c {
         capacity_bytes: usize,
         written_bytes: CPtr<usize>,
     ): i32
+    fn cma_encode_flac_pcm16(
+        pcm: CPtr<i16>,
+        frames: u64,
+        channels: u32,
+        rate: u32,
+        output: CPtr<u8>,
+        capacity_bytes: usize,
+        written_bytes: CPtr<usize>,
+    ): i32
     fn cma_play_f32(
         pcm: CPtr<f32>,
         frames: u64,

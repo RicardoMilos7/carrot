@@ -16,6 +16,8 @@ CMA_EXPORT int32_t cma_decode_f32(const void *source, size_t source_size, uint32
                                  float *output, uint64_t capacity_frames, uint64_t *read_frames);
 CMA_EXPORT int32_t cma_encode_wav_f32(const float *pcm, uint64_t frames, uint32_t channels, uint32_t rate,
                                      uint8_t *output, size_t capacity_bytes, size_t *written_bytes);
+CMA_EXPORT int32_t cma_encode_flac_pcm16(const int16_t *pcm, uint64_t frames, uint32_t channels, uint32_t rate,
+                                        uint8_t *output, size_t capacity_bytes, size_t *written_bytes);
 CMA_EXPORT int32_t cma_play_f32(const float *pcm, uint64_t frames, uint32_t channels, uint32_t rate,
                                uint8_t null_backend, cma_player **output);
 CMA_EXPORT uint64_t cma_frames_played(const cma_player *player);

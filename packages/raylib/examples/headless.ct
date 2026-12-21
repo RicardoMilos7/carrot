@@ -33,6 +33,10 @@ fn main(): Result<()> {
     assert_eq((pixel.r, pixel.g, pixel.b), (14 as u8, 23 as u8, 40 as u8))
     ray.close_image(image)?
     assert(ray.image_color(image, 0, 0).is_err())
+    if std.target.os == std.target.Os.Linux {
+        env.remove("DISPLAY")?
+        assert(ray.open_window(160, 90, "no display", hidden: true).is_err())
+    }
     println("raylib: headless image and PNG")
     Result.Ok(())
 }

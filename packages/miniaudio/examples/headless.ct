@@ -2,7 +2,7 @@ use std.env
 use std.fs
 use std.time
 
-use miniaudio.{Audio, Backend}
+use miniaudio.{Audio, Backend, Pcm}
 
 fn main(): Result<()> {
     let argv = env.args()
@@ -23,6 +23,30 @@ fn main(): Result<()> {
     let encoded = audio.encode_wav(&input)?
     let decoded = audio.decode(encoded.as_slice(), 48000, 1, 8)?
     assert_eq(input.samples().to_list(), decoded.samples().to_list())
+    if argv.len() > 4 && argv[4].as_str() == "encode-flac" {
+        let samples = List.from([0 as i16, 16384, -16384, 8192, -8192, 1, -1, 0])
+        let encoded_flac = audio.encode_flac_pcm16(samples.as_slice(), 48000, 1)?
+        let decoded_flac = audio.decode(encoded_flac.as_slice(), 48000, 1, 8)?
+        assert_eq(input.samples().to_list(), decoded_flac.samples().to_list())
+        let stereo = Pcm.generate(48000, 2, 3072, |frame, channel| {
+            if (frame + channel as usize) % 2 == 0 {
+                0.5
+            } else {
+                -0.5
+            }
+        })?
+        let mut interleaved = List<i16>.with_capacity(stereo.samples().len())
+        for sample in stereo.samples() {
+            interleaved.push((sample * 32768.0) as i16)
+        }
+        let stereo_flac = audio.encode_flac_pcm16(interleaved.as_slice(), 48000, 2)?
+        let stereo_decoded = audio.decode(stereo_flac.as_slice(), 48000, 2, 3072)?
+        assert_eq(stereo.samples().to_list(), stereo_decoded.samples().to_list())
+        assert(audio.decode(stereo_flac.as_slice(), 48000, 2, 3071).is_err())
+    } else if argv.len() > 4 && argv[4].as_str() == "no-flac" {
+        let samples = List.from([0 as i16])
+        assert(audio.encode_flac_pcm16(samples.as_slice(), 48000, 1).is_err())
+    }
     let player = audio.play(&decoded, Backend.Null)?
     for _ in 0..40 {
         if player.frames_consumed() == 8 {

@@ -14,13 +14,19 @@ select it as the I/O backend.
   the file after the kernel no longer needs it.
 - **UR3. Waiting.** Pop is nonblocking. Tasks and outside threads can wait on
   completion-descriptor readiness through the standard reactor with an
-  optional timeout. Timeout does not cancel the underlying request. Probe
-  reports bounded kernel opcode capabilities.
+  optional timeout. An owned nonblocking eventfd can provide a separate
+  readiness source. Before parking after clearing the event counter, the
+  consumer rechecks the completion ring. Timeout does not cancel the
+  underlying request. Probe reports bounded kernel opcode capabilities.
 - **UR4. Lifetime.** The ring owns the descriptor and mappings. No staged
   operation supplies a user-memory pointer: pending files remain alive in the
   ring until completion or teardown. SQPOLL, which could consume unpublished
   user entries during teardown, is not exposed.
-- **UR5. Not shipped.** General file/network payloads and registered buffers,
+- **UR5. Fixed files.** The kernel takes references to registered descriptors.
+  Existing callers retain the original File values. Updating or unregistering
+  a file table requires no outstanding operations. Fixed-file fsync names a
+  table index, not an address.
+- **UR6. Not shipped.** General file/network payloads and registered buffers,
   raw submission, explicit cancellation, and benchmark coverage remain
   separate work.
 

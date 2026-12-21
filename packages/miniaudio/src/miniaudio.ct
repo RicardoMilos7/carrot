@@ -65,6 +65,32 @@ Pcm {
         Result.Ok(Pcm { rate, channels, samples })
     }
 
+    /// Fill a bounded PCM buffer with a Carrot closure before opening a device.
+    /// The realtime thread then reads only the resulting immutable sample copy.
+    ///
+    /// ```
+    /// use miniaudio.Pcm
+    /// let pcm = Pcm.generate(48000, 2, 4, |frame, channel| {
+    ///     if frame == 0 && channel == 0 { 0.5 } else { 0.0 }
+    /// }).unwrap()
+    /// assert_eq(pcm.samples()[0], 0.5 as f32)
+    /// ```
+    fn generate<F: Fn(usize, u32): f32>(rate: u32, channels: u32, frames: usize, sample: F): Result<Pcm, AudioError> {
+        if !valid_format(channels, rate) {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        if frames > MAX / channels as usize {
+            return Result.Err(AudioError.Limit)
+        }
+        let mut data = List<f32>.with_capacity(frames * channels as usize)
+        for i in 0..frames {
+            for j in 0..channels {
+                data.push(sample(i, j))
+            }
+        }
+        Pcm.new(rate, channels, data)
+    }
+
     /// The number of interleaved frames, regardless of channel count.
     ///
     /// ```
@@ -272,6 +298,55 @@ Audio {
                 pcm.frames() as u64,
                 pcm.channels,
                 pcm.rate,
+                (&mut bytes[0]) as CPtr<u8>,
+                capacity,
+                (&mut length) as CPtr<usize>,
+            )
+            native.check(status)?
+        }
+        if length > capacity {
+            return Result.Err(AudioError.Limit)
+        }
+        bytes.truncate(length)
+        Result.Ok(bytes)
+    }
+
+    /// Losslessly encode interleaved PCM16 when the optional FLAC encoder was built.
+    ///
+    /// ```
+    /// use miniaudio.Audio
+    /// if let Result.Ok(audio) = Audio.open() {
+    ///     let samples = List.from([0 as i16, 16384, -16384])
+    ///     assert(audio.encode_flac_pcm16(samples.as_slice(), 48000, 2).is_err())
+    /// }
+    /// ```
+    fn encode_flac_pcm16(&self, pcm: [i16], rate: u32, channels: u32): Result<List<u8>, AudioError> {
+        if !valid_format(channels, rate) || pcm.is_empty() || pcm.len() % channels as usize != 0 {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        if pcm.len() > MAX {
+            return Result.Err(AudioError.Limit)
+        }
+        let mut bytes = List<u8>.new()
+        let capacity = pcm.len() * 4 + 16384
+        bytes.resize(capacity, 0)
+        let mut length: usize = 0
+        unsafe {
+            let native = self.native.get()
+            let encode = native.library.symbol("cma_encode_flac_pcm16").map_err(library_error)? as c fn(
+                CPtr<i16>,
+                u64,
+                u32,
+                u32,
+                CPtr<u8>,
+                usize,
+                CPtr<usize>,
+            ): i32
+            let status = encode(
+                (&pcm[0]) as CPtr<i16>,
+                (pcm.len() / channels as usize) as u64,
+                channels,
+                rate,
                 (&mut bytes[0]) as CPtr<u8>,
                 capacity,
                 (&mut length) as CPtr<usize>,
