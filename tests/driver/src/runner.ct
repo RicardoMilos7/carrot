@@ -4,13 +4,14 @@ use std.env
 use std.fs
 use std.thread
 use std.thread.Thread
+use std.time.Instant
 
 // The conformance test runner (issue #1446): the Carrot successor of `tests/run_tests.py`.
 // The test format is described in tests/README.md; the directives and expected outputs do not change.
 //
 // Usage: carrot_test_driver [options] [filter ...]
 //   -r, --release       use the release profile (tests marked debug-only are skipped)
-//   -v, --verbose       show diffs and compiler output for failures
+//   -v, --verbose       show diffs and compiler output for failures, and each test as it starts and ends
 //   -l, --list          list the tests that would run, without running them
 //   -t, --timeout SEC   seconds allowed per test (default 1200)
 //   -j, --jobs N        tests to run in parallel (default: the CPU count, at most 8; 1 is sequential)
@@ -22,6 +23,7 @@ use std.thread.Thread
 // Environment:
 //   CARROT             path to the compiler driver (default: target/{ci,debug,release}/carrot[.exe], then PATH)
 //   CARROT_TESTS_DIR   the tests directory (default: found from the working directory or the program path)
+//   CARROT_JOBS        threads each compile may use (default: the CPU count divided among the -j workers)
 
 use harness.{
     ProcOut,
@@ -54,7 +56,9 @@ fn usage_text(): String {
     out.push_str("Conformance test runner for Carrot. The test format is described in tests/README.md.\n\n")
     out.push_str("Usage: carrot_test_driver [options] [filter ...]\n")
     out.push_str("  -r, --release       use the release profile (tests marked debug-only are skipped)\n")
-    out.push_str("  -v, --verbose       show diffs and compiler output for failures\n")
+    out.push_str(
+        "  -v, --verbose       show diffs and compiler output for failures, and each test as it starts and ends\n",
+    )
     out.push_str("  -l, --list          list the tests that would run, without running them\n")
     out.push_str("  -t, --timeout SEC   seconds allowed per test (default 1200)\n")
     out.push_str(
@@ -97,6 +101,25 @@ struct Opts {
     /// The cache of the checked and compiled `std` (`spec/ctlib.md`), shared by the run's tests: each one has a
     /// `CARROT_HOME` of its own, which starts empty.
     std_cache: String,
+    /// The `CARROT_JOBS` each compile runs with (see [`compile_jobs`]); empty keeps the inherited one.
+    compile_jobs: String,
+    /// `-v`: each test's start and end go to standard error as they happen.
+    verbose: bool,
+}
+
+/// The threads each compile may use while `workers` tests run at once on `cpus` CPUs: the CPUs divided among the
+/// workers, at least one. Every `carrot build` otherwise uses every CPU for its own threads, so `workers` builds at once
+/// ran `workers` times as many code generation threads as there are CPUs, and each one holds an LLVM context. On a
+/// 4-CPU, 16 GB CI runner, four release builds of the large `s3_ui` and `s3_radish` programs at four threads each ran
+/// it out of memory, and the runner was shut down mid-step. Dividing the CPUs keeps the total at the CPU count, which
+/// is as fast and bounds the memory.
+fn compile_jobs(cpus: i64, workers: i64): i64 {
+    let share = if workers < 1 { cpus } else { cpus / workers }
+    if share < 1 {
+        1
+    } else {
+        share
+    }
 }
 
 fn pass(): Verdict {
@@ -501,14 +524,22 @@ fn first_lines_of(text: str, limit: usize): String {
 
 // ---- running one case -------------------------------------------------------------------------
 
+/// Adds the run's `CARROT_JOBS` to a compile's environment, unless the caller set one.
+fn push_compile_jobs(envs: &mut List<String>, opts: &Opts) {
+    if opts.compile_jobs.len() > 0 {
+        envs.push(format("CARROT_JOBS={}", opts.compile_jobs))
+    }
+}
+
 fn run_carrot(opts: &Opts, args: &List<String>, stdin: str): ProcOut {
     let work = temp_dir()
     let work_path = work.path().to_string()
-    let envs = List<String>.from([
+    let mut envs = List<String>.from([
         format("CARROT_HOME={}/.carrot-home", work_path),
         format("CARROT_STD_CACHE_DIR={}", opts.std_cache),
         format("CARROT_TESTS_DIR={}", opts.tests_dir),
     ])
+    push_compile_jobs(&mut envs, opts)
     let mut full = List<String>.new()
     full.push(opts.carrot.clone())
     for a in args.iter() {
@@ -1092,10 +1123,11 @@ fn test_suggestions(case: &Case, opts: &Opts): Verdict {
     let work_path = work.path().to_string()
     let mut first_args = check_command_args(case)
     first_args.push("--diagnostic-format=json".to_string())
-    let envs = List<String>.from([
+    let mut envs = List<String>.from([
         format("CARROT_HOME={}/.carrot-home", work_path),
         format("CARROT_STD_CACHE_DIR={}", opts.std_cache),
     ])
+    push_compile_jobs(&mut envs, opts)
     let out = run_command(opts.carrot.as_str(), &first_args, work_path.as_str(), &envs, "", opts.timeout)
     match timeout_verdict(opts, &out) {
         Option.Some(v) => return v,
@@ -1243,6 +1275,21 @@ fn run_case(case: &Case, opts: &Opts): Verdict {
 }
 
 fn run_case_repeated(case: &Case, opts: &Opts, repeat: i64): Verdict {
+    // With -v, each test's start and end go to standard error as they happen: the report below is printed only when
+    // every test has run, so a run that is killed (a CI runner out of memory) still shows which tests were running.
+    let started = Instant.now()
+    if opts.verbose {
+        eprintln("start {}", case.rel)
+    }
+    let verdict = run_case_repeated_quiet(case, opts, repeat)
+    if opts.verbose {
+        let status = if verdict.ok { "ok" } else { "FAIL" }
+        eprintln("end   {} ({}, {:.1}s)", case.rel, status, started.elapsed().as_secs_f64())
+    }
+    verdict
+}
+
+fn run_case_repeated_quiet(case: &Case, opts: &Opts, repeat: i64): Verdict {
     let mut result = fail("no run", "")
     let mut iteration: i64 = 1
     while iteration <= repeat {
@@ -1490,6 +1537,15 @@ fn conformance_main(argv: &List<String>): i32 {
         ci = ci + 1
     }
     let std_cache = temp_dir()
+    // A CARROT_JOBS the caller set is inherited unchanged; otherwise the CPUs are divided among the workers.
+    let mut compile_jobs_text = String.new()
+    let inherited = match env.get("CARROT_JOBS") {
+        Option.Some(v) => v.trim().len() > 0,
+        Option.None => false,
+    }
+    if !inherited {
+        compile_jobs_text = format("{}", compile_jobs(thread.available_parallelism() as i64, jobs))
+    }
     let opts = Opts {
         tests_dir: tests_dir.clone(),
         carrot: carrot,
@@ -1497,6 +1553,8 @@ fn conformance_main(argv: &List<String>): i32 {
         timeout: timeout,
         sanitize: sanitize,
         std_cache: std_cache.path().to_string(),
+        compile_jobs: compile_jobs_text,
+        verbose: verbose,
     }
     let mut runnable = List<usize>.new()
     let mut ri: usize = 0
@@ -1596,6 +1654,8 @@ fn run_parallel(cases: &List<Case>, runnable: &List<usize>, opts: &Opts, jobs: i
             timeout: opts.timeout,
             sanitize: opts.sanitize.clone(),
             std_cache: opts.std_cache.clone(),
+            compile_jobs: opts.compile_jobs.clone(),
+            verbose: opts.verbose,
         },
         repeat: repeat,
         counter: counter,
