@@ -192,7 +192,7 @@ Tree<M> {
         }
         let font = match custom {
             Option.Some(face) => face,
-            Option.None => if self.system_fonts { Font.system(actual) } else { Font.fallback(actual) }
+            Option.None => self.text_face.font(actual),
         }
         let shared = Shared.new(font)
         if self.paragraph_fonts.len() >= 16 {

@@ -3,10 +3,11 @@
 
 priv use std.mem
 
-priv use fonts.{Bitmap, Font, LayoutCache, RasterOptions, WrappedLine}
+priv use fonts.{Bitmap, Font, LayoutCache, RasterOptions, SansWeight, WrappedLine}
 priv use graphics.{ColorType, Image}
 
 priv use render_color.{ColorCache, ColorTile}
+priv use render_fonts.TextFace
 priv use render_list.{DisplayList, Scissor}
 priv use startup_font.{AppFont, StartupFace, same_startup_face}
 
@@ -40,6 +41,7 @@ priv struct Face {
     id: usize,
     painted: bool,
     pixels: f64,
+    weight: SansWeight,
     app_face: bool,
     runs: LayoutCache,
 }
@@ -230,7 +232,7 @@ enum BaselinePositioning : Copy, Clone, Eq, Debug {
 struct TextAtlas {
     priv positioning: TextPositioning,
     priv baseline_policy: BaselinePositioning,
-    priv system: bool,
+    priv text_face: TextFace,
     priv pinned: bool,
     priv startup: Option<Shared<StartupFace>>,
     priv startup_pixels: f64,
@@ -253,7 +255,7 @@ TextAtlas {
         TextAtlas {
             positioning: TextPositioning.Snap,
             baseline_policy: BaselinePositioning.Nearest,
-            system: false,
+            text_face: TextFace.Embedded,
             pinned: false,
             startup: Option.None,
             startup_pixels: 0.0,
@@ -382,17 +384,29 @@ TextAtlas {
     /// atlas.use_system_fonts(true)
     /// ```
     fn use_system_fonts(&mut self, enabled: bool) {
-        let _ = self.use_font_source(enabled, &Option.None, 1.0)
+        self.use_text_face(if enabled { TextFace.System } else { TextFace.Embedded })
     }
 
-    fn use_font_source(&mut self, enabled: bool, startup: &Option<Shared<StartupFace>>, scale: f64): bool {
+    /// Switch all future lines to a typeface policy, such as Carrot Sans.
+    ///
+    /// ```
+    /// # use radish.{TextAtlas, TextFace}
+    /// let mut atlas = TextAtlas.new()
+    /// atlas.use_text_face(TextFace.Sans)
+    /// assert(atlas.metrics("Settings", 16.0).0 < 80.0)
+    /// ```
+    fn use_text_face(&mut self, face: TextFace) {
+        let _ = self.use_font_source(face, &Option.None, 1.0)
+    }
+
+    fn use_font_source(&mut self, enabled: TextFace, startup: &Option<Shared<StartupFace>>, scale: f64): bool {
         let pixels = if let Option.Some(source) = (*startup).clone() {
             source.get().size * (if scale > 0.0 && scale.is_finite() { scale } else { 1.0 })
         } else {
             0.0
         }
-        if enabled != self.system || pixels != self.startup_pixels || !same_startup_face(startup, &self.startup) {
-            self.system = enabled
+        if enabled != self.text_face || pixels != self.startup_pixels || !same_startup_face(startup, &self.startup) {
+            self.text_face = enabled
             self.startup = (*startup).clone()
             self.startup_pixels = pixels
             self.pinned = false
@@ -434,7 +448,7 @@ TextAtlas {
         self.rasterized
     }
 
-    priv fn face(&mut self, pixels: f64, exact: bool = true): usize {
+    priv fn face(&mut self, pixels: f64, exact: bool = true, weight: SansWeight = SansWeight.Regular): usize {
         // Undo only floating-point roundoff in logical size × scale.
         // Falling through here would change the typeface, not just its size.
         if self.pinned && (self.faces[0].pixels - pixels).abs() < 0.000000001 {
@@ -448,9 +462,12 @@ TextAtlas {
             && self.startup_pixels <= 512.0
             && (self.startup_pixels - pixels).abs() < 0.000000001
         let pixels = if use_startup { self.startup_pixels } else { pixels }
+        let weight = if use_startup { SansWeight.Regular } else { self.text_face.weight_key(weight) }
         let mut i: usize = 0
         while i < self.faces.len() {
-            if self.faces[i].pixels == pixels && self.faces[i].app_face == use_startup {
+            if self.faces[i].pixels == pixels
+                && self.faces[i].app_face == use_startup
+                && self.faces[i].weight == weight {
                 return i
             }
             i += 1
@@ -466,18 +483,25 @@ TextAtlas {
         }
         let font = match custom {
             Option.Some(face) => face,
-            Option.None => if self.system { Font.system(pixels) } else { Font.fallback(pixels) }
+            Option.None => self.text_face.font(pixels, weight),
         }
         // Keep the most frequently reused labels hot while bounding UTF-8 and glyph storage.
-        self.add_face(font, pixels, use_startup)
+        self.add_face(font, pixels, use_startup, weight)
     }
 
-    priv fn add_face(&mut self, font: Font, pixels: f64, app_face: bool): usize {
+    priv fn add_face(
+        &mut self,
+        font: Font,
+        pixels: f64,
+        app_face: bool,
+        weight: SansWeight = SansWeight.Regular,
+    ): usize {
         self.faces.push(
             Face {
                 id: self.next_face,
                 painted: false,
                 pixels,
+                weight,
                 app_face,
                 runs: LayoutCache.new(font, 256, 262144),
             },
@@ -497,9 +521,9 @@ TextAtlas {
     /// assert(height >= 16.0)
     /// assert_eq(atlas.glyphs(), 0)
     /// ```
-    fn metrics(&mut self, text: str, size: f64): (f64, f64) {
+    fn metrics(&mut self, text: str, size: f64, weight: SansWeight = SansWeight.Regular): (f64, f64) {
         let pixels = if size.is_finite() { size.clamp(1.0, 512.0) } else { 16.0 }
-        let face = self.face(pixels, (size - pixels).abs() < 0.000000001)
+        let face = self.face(pixels, (size - pixels).abs() < 0.000000001, weight)
         let shaped = self.faces[face].runs.shape(text)
         let run = shaped.get()
         let height = self.faces[face].runs.font().line_height().max(pixels).max(run.ascent + run.descent)
@@ -638,6 +662,7 @@ TextAtlas {
         align: f64,
         size: f64,
         color: u32,
+        weight: SansWeight = SansWeight.Regular,
     ): f64 {
         if text.is_empty() {
             return 0.0
@@ -645,7 +670,7 @@ TextAtlas {
         let scale = frame.device_scale()
         let requested = size * scale
         let pixels = requested.clamp(1.0, 512.0)
-        let face = self.face(pixels, (requested - pixels).abs() < 0.000000001)
+        let face = self.face(pixels, (requested - pixels).abs() < 0.000000001, weight)
         let shaped = self.faces[face].runs.shape(text)
         let run = shaped.get()
         let advance = run.width / scale
@@ -740,13 +765,13 @@ test "startup options rasterize the chosen logical face at the current DPI" {
     let physical = Font.from_bytes(bytes.get().as_slice(), 32.0).unwrap()
     let source = Option.Some(Shared.new(StartupFace.open(bytes, 16.0).unwrap()))
     let mut atlas = TextAtlas.new()
-    assert(atlas.use_font_source(false, &source, 2.0))?
+    assert(atlas.use_font_source(TextFace.Embedded, &source, 2.0))?
     let custom_index = atlas.face(32.0)
     assert(atlas.faces[custom_index].runs.font().is_native())?
     assert((atlas.metrics("WiiiMMMM", 32.0).0 - physical.measure("WiiiMMMM")).abs() < 0.000001)?
     let other = atlas.face(30.0)
     assert(!atlas.faces[other].runs.font().is_native())?
-    assert(atlas.use_font_source(false, &source, 1.0))?
+    assert(atlas.use_font_source(TextFace.Embedded, &source, 1.0))?
     let native_index = atlas.face(16.0)
     assert(atlas.faces[native_index].runs.font().is_native())?
     let previously_used_index = atlas.face(32.0)
@@ -758,7 +783,7 @@ test "a clamped glyph size never aliases an exact app font cache entry" {
     raster.gamma = 2.0
     let source = Option.Some(AppFont.embedded(16.0, raster)?.into_face())
     let mut atlas = TextAtlas.new()
-    assert(atlas.use_font_source(false, &source, 0.0625))?
+    assert(atlas.use_font_source(TextFace.Embedded, &source, 0.0625))?
     let fallback = atlas.face(1.0, false)
     let app = atlas.face(1.0, true)
     assert(fallback != app)?

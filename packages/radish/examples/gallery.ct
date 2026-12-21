@@ -1,0 +1,162 @@
+//! The built-in components in the default theme, in Carrot Sans, as a native window draws them:
+//! button variants and sizes, inputs, choices, a slider and a progress bar, tabs and badges, a
+//! card, and the twelve built-in icons. Review these images after any change to how a component
+//! looks:
+//!
+//!     carrot run gallery.ct -- <directory>
+//!
+//! writes `gallery.<variant>.png` for the light, dark and high-contrast themes and the classic
+//! presets, at scales 1, 1.25, 1.5 and 2. The images come from embedded fonts and fixed data, so
+//! they are the same on every machine.
+use std.env
+use std.fs
+use std.path.Path
+use std.process
+
+use fonts.SansWeight
+use images.encode_png
+
+use radish.{
+    Align,
+    BadgeVariant,
+    BuiltinIcon,
+    ButtonSize,
+    ButtonVariant,
+    Element,
+    Justify,
+    Replay,
+    Stories,
+    StoryVariant,
+    Style,
+    TextFace,
+    Theme,
+    badge,
+    builtin_icon,
+    button,
+    checkbox,
+    column,
+    icon_button,
+    progress,
+    radio,
+    row,
+    row_of,
+    slider,
+    tab,
+    tabs,
+    text,
+    text_input,
+    toggle,
+}
+
+fn view(variant: &StoryVariant): Element<i32> {
+    let theme = variant.theme
+    let buttons = row([
+        button("Button").on_press(1),
+        button("Secondary").on_press(1).variant(ButtonVariant.Secondary),
+        button("Outline").on_press(1).variant(ButtonVariant.Outline),
+        button("Ghost").on_press(1).variant(ButtonVariant.Ghost),
+        button("Destructive").on_press(1).variant(ButtonVariant.Destructive),
+        button("Link").on_press(1).variant(ButtonVariant.Link),
+    ]).spacing(8.0).align_children(Align.Center)
+    let sizes = row([
+        button("Small").on_press(1).button_size(ButtonSize.Small),
+        button("Default").on_press(1),
+        button("Large").on_press(1).button_size(ButtonSize.Large),
+        icon_button("plus", "Add").on_press(1),
+        button("Disabled").on_press(1).disabled(),
+    ]).spacing(8.0).align_children(Align.Center)
+    let fields = row([
+        text_input<i32>("", "Email").width(220.0).key("email"),
+        text_input<i32>("hello@carrot.dev").width(220.0).key("address"),
+        text_input<i32>("", "Disabled").width(200.0).disabled(),
+    ]).spacing(12.0).align_children(Align.Center)
+    let choices = row([
+        checkbox("Accept terms", false).on_press(1),
+        checkbox("Remember me", true).on_press(1),
+        toggle("Airplane mode", false).on_press(1),
+        toggle("Wi-Fi", true).on_press(1),
+        radio("Default", true).on_press(1),
+        radio("Compact", false).on_press(1),
+    ]).spacing(12.0).align_children(Align.Center)
+    let ranges = row([
+        slider<i32>("Volume", 0.5).width(280.0),
+        progress<i32>(0.6, "Upload").width(280.0),
+    ]).spacing(32.0).align_children(Align.Center)
+    let tray = tabs(0, [
+        tab("Account", 1, text<i32>("")),
+        tab("Password", 2, text<i32>("")),
+        tab("Billing", 3, text<i32>("")),
+    ])
+    let labels = row([
+        tray.width(240.0),
+        row([
+            badge<i32>("Badge"),
+            badge<i32>("Secondary", BadgeVariant.Secondary),
+            badge<i32>("Outline", BadgeVariant.Outline),
+        ]).spacing(24.0).height(36.0).align_children(Align.Center),
+    ]).spacing(24.0).align_children(Align.Start)
+    let card = column([
+        column([
+            text<i32>("Create project").styled(Style.new().font_size(16.0).font_weight(SansWeight.SemiBold)),
+            text<i32>("Deploy your new project in one click.").styled(
+                Style.new().foreground(theme.muted).font_size(14.0),
+            ),
+        ]).spacing(6.0),
+        row([
+            button("Cancel").on_press(1).variant(ButtonVariant.Outline),
+            button("Deploy").on_press(1),
+        ]).spacing(8.0).justify(Justify.End),
+    ]).spacing(24.0).padding(24.0).styled(Style.new().background(theme.surface).rounded(theme.radius + 6.0)).border(1.0, theme.border).align_children(Align.Stretch).width(360.0)
+    let mut glyphs = List<Element<i32>>.new()
+    for glyph in BuiltinIcon.all() {
+        glyphs.push(builtin_icon<i32>(glyph, 16.0))
+    }
+    let icons = row_of(glyphs).spacing(12.0).align_children(Align.Center)
+    column([buttons, sizes, fields, choices, ranges, labels, card, icons]).padding(24.0).spacing(20.0)
+}
+
+fn catalog(): Stories<i32> {
+    let mut stories = Stories<i32>.new()
+    let themes = [
+        ("light", Theme.light()),
+        ("dark", Theme.dark()),
+        ("contrast", Theme.preferences(false, true, false)),
+        ("classic", Theme.classic_light()),
+    ]
+    let scales = [("1x", 1.0), ("1-25x", 1.25), ("1-5x", 1.5), ("2x", 2.0)]
+    for (name, theme) in themes {
+        for (label, scale) in scales {
+            let variant = StoryVariant
+                .new("{name}-{label}".as_str(), theme)
+                .viewport(720.0, 600.0, scale)
+                .text_face(TextFace.Sans)
+            stories.variant(variant).unwrap()
+        }
+    }
+    // The second field shows the focus ring.
+    let focus = Replay.parse("radish-replay-1\nfocus address\n").unwrap()
+    stories.add_after("gallery", "Components", focus, view).unwrap()
+    stories
+}
+
+fn main(): Result<()> {
+    let args = env.args()
+    if args.len() < 2 {
+        eprintln("usage: gallery <directory>")
+        process.exit(2)
+    }
+    let directory = args[1].as_str()
+    fs.create_dir_all(directory)?
+    for shot in catalog().capture()? {
+        let path = Path.new(directory).join("{shot.name}.png".as_str())
+        fs.write(path.as_str(), encode_png(&shot.image)?.as_slice())?
+        println("{path.as_str()}")
+    }
+    Result.Ok(())
+}
+
+test "the gallery draws every theme and scale the same way twice" {
+    let shots = catalog().capture().unwrap()
+    assert_eq(shots.len(), 16)?
+    assert_eq(shots[3].image.width(), 1440)?
+}

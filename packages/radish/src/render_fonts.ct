@@ -1,15 +1,67 @@
-//! A native-window startup diagnostic, separate from deterministic headless rendering.
+//! The typeface policy shared by layout, editors and painting, and the native-window startup diagnostic.
 
-priv use fonts.Font
+priv use fonts.{Font, SansWeight}
 
-// Probe once for each native window, not per glyph or frame. Keep direct
-// Font.system and the default headless Driver silent and source-compatible.
-priv fn system_font_warning(): Option<String> {
+/// Which typeface widgets use. Native windows default to `Sans`; the headless driver and a bare
+/// `Tree` default to `Embedded`, whose fixed metrics keep layout tests independent of the font.
+///
+/// ```
+/// use fonts.SansWeight
+/// use radish.TextFace
+/// let ui = TextFace.Sans.font(14.0, SansWeight.Medium)
+/// assert_eq(ui.info().family_name.as_str(), "Carrot Sans")
+/// assert_eq(TextFace.Embedded.font(14.0).info().family_name.as_str(), "Carrot Mono")
+/// ```
+enum TextFace : Copy, Clone, Eq, Debug {
+    /// Carrot Mono, the deterministic monospace test face.
+    Embedded,
+    /// Carrot Sans, the embedded proportional UI face. It needs no font provider and draws the
+    /// same pixels on every platform, in Regular, Medium and SemiBold.
+    Sans,
+    /// The platform's sans-serif face through HarfBuzz and FreeType. Without those providers,
+    /// text uses Carrot Sans. Weights other than Regular use Carrot Sans too.
+    System,
+}
+
+TextFace {
+    /// The font for one physical pixel size and weight under this policy.
+    fn font(self, size: f64, weight: SansWeight = SansWeight.Regular): Font {
+        match self {
+            TextFace.Embedded => Font.fallback(size),
+            TextFace.Sans => Font.sans(size, weight),
+            TextFace.System => {
+                if weight != SansWeight.Regular {
+                    return Font.sans(size, weight)
+                }
+                match Font.system_checked(size) {
+                    Result.Ok(font) => font,
+                    Result.Err(_) => Font.sans(size, weight),
+                }
+            }
+        }
+    }
+
+    /// The weight a face of this policy distinguishes: only Carrot Sans has weights of its own.
+    priv fn weight_key(self, weight: SansWeight): SansWeight {
+        if self == TextFace.Embedded {
+            SansWeight.Regular
+        } else {
+            weight
+        }
+    }
+}
+
+// Probe once for each native window that asked for system fonts, not per glyph or frame.
+// Carrot Sans is the default and needs no provider, so it never warns.
+priv fn system_font_warning(face: TextFace): Option<String> {
+    if face != TextFace.System {
+        return Option.None
+    }
     match Font.system_checked(16.0) {
         Result.Ok(_) => Option.None,
         Result.Err(reason) => Option.Some(
             format(
-                "Radish: native system fonts unavailable ({}); using the embedded bitmap fallback. Install HarfBuzz and FreeType or set CARROT_HARFBUZZ_LIBRARY and CARROT_FREETYPE_LIBRARY to matching absolute provider paths.",
+                "Radish: native system fonts unavailable ({}); using Carrot Sans, the embedded UI face. Install HarfBuzz and FreeType or set CARROT_HARFBUZZ_LIBRARY and CARROT_FREETYPE_LIBRARY to matching absolute provider paths.",
                 reason,
             ),
         ),

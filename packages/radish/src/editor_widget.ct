@@ -5,6 +5,7 @@ priv use unicode
 //! and has one editor for a text field or selectable label.
 priv use editor.Editor
 priv use events.{Input, Key, Modifiers}
+priv use render_fonts.TextFace
 priv use retained.{Node, Tree}
 priv use startup_font.StartupFace
 priv use tree.{Element, Kind, Rect, Semantic}
@@ -149,7 +150,8 @@ Node<M> {
 
     priv fn editor_regions(&self): (Rect, Option<Rect>) {
         let extra = self.element.kind == Kind.Input || self.element.kind == Kind.TextArea
-        let x = self.element.inset + if extra { 8.0 } else { 0.0 }
+        // shadcn/ui fields: px-3.
+        let x = self.element.inset + if extra { 12.0 } else { 0.0 }
         let y = self.element.inset + if extra { 3.0 } else { 0.0 }
         let area = Rect.new(
             self.bounds.x + x,
@@ -188,12 +190,12 @@ Node<M> {
         Option.None
     }
 
-    priv fn configure_editor(&mut self, system: bool, startup: &Option<Shared<StartupFace>>) {
+    priv fn configure_editor(&mut self, face: TextFace, startup: &Option<Shared<StartupFace>>) {
         if self.editing.is_empty() {
             return
         }
-        let size = if self.element.style.font_size > 0.0 { self.element.style.font_size } else { 16.0 }
-        self.editing[0].configure_font_source(system, size, startup)
+        let size = self.element.style.layout_size(self.element.kind)
+        self.editing[0].configure_font_source(face, size, startup)
         if self.focused {
             let area = self.editor_area()
             self.editing[0].reveal(area)

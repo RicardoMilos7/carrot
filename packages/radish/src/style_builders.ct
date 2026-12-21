@@ -1,4 +1,6 @@
 //! Fluent overrides for the existing style fields, without new retained state.
+priv use fonts.SansWeight
+
 priv use render_style.Style
 
 priv fn fade_color(rgba: u32, opacity: f64): u32 {
@@ -18,6 +20,19 @@ Style {
     fn font_size(self, size: f64): Style {
         let mut out = self
         out.font_size = if size.is_finite() && size > 0.0 { size } else { 0.0 }
+        out
+    }
+
+    /// Choose the Carrot Sans weight of the label.
+    ///
+    /// ```
+    /// # use fonts.SansWeight
+    /// # use radish.Style
+    /// assert_eq(Style.new().font_weight(SansWeight.SemiBold).weight, Option.Some(SansWeight.SemiBold))
+    /// ```
+    fn font_weight(self, weight: SansWeight): Style {
+        let mut out = self
+        out.weight = Option.Some(weight)
         out
     }
 

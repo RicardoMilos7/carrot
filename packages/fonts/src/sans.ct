@@ -1,0 +1,538 @@
+//! Carrot Sans: the embedded proportional UI face, derived from Inter 4.1 (SIL OFL 1.1, see LICENSE-INTER.txt).
+//! Outlines are rasterized here in pure Carrot, so the face needs no HarfBuzz or FreeType provider.
+//!
+//! Each `sans_<weight>.bin` (made by `generate_sans.py`) is little-endian:
+//!
+//! - `CSF1`, then u16 units per em, i16 ascent, descent, line gap, cap height, x-height, underline
+//!   position (positive below the baseline) and thickness, u16 glyph count, u16 code point count,
+//!   u32 kerning pair count;
+//! - the code points as sorted u32 values; code point `i` maps to glyph `i + 1` (glyph 0 is `.notdef`);
+//! - one u16 advance per glyph, then glyph count + 1 u32 outline offsets into the pool;
+//! - the kerning pairs as (u16 left, u16 right, i16 adjustment), sorted by left then right;
+//! - the outline pool: per glyph a u16 contour count, the u16 last point index of each contour,
+//!   one on-curve flag byte per point, and i16 x, y design coordinates per point (TrueType quadratics).
+
+priv use fonts.{Bitmap, Hinting}
+
+/// The weights Carrot Sans is shipped in.
+///
+/// ```
+/// use fonts.{Font, SansWeight}
+/// let bold = Font.sans(16.0, SansWeight.SemiBold)
+/// assert(bold.measure("Save") > Font.sans(16.0).measure("Save"))
+/// ```
+enum SansWeight : Copy, Clone, Eq, Debug {
+    Regular,
+    Medium,
+    SemiBold,
+}
+
+priv const HEADER: usize = 28
+
+priv fn sans_data(weight: SansWeight): [u8] {
+    match weight {
+        SansWeight.Regular => embed("sans_regular.bin"),
+        SansWeight.Medium => embed("sans_medium.bin"),
+        SansWeight.SemiBold => embed("sans_semibold.bin"),
+    }
+}
+
+priv fn u16_at(data: [u8], at: usize): usize {
+    (data[at] as usize) | ((data[at + 1] as usize) << 8)
+}
+
+priv fn i16_at(data: [u8], at: usize): f64 {
+    let raw = u16_at(data, at) as i64
+    (if raw >= 32768 { raw - 65536 } else { raw }) as f64
+}
+
+priv fn u32_at(data: [u8], at: usize): usize {
+    u16_at(data, at) | (u16_at(data, at + 2) << 16)
+}
+
+/// Offsets of one face's tables, read once per call from the embedded header.
+priv struct SansTables : Copy, Clone {
+    units: f64,
+    glyphs: usize,
+    points: usize,
+    pairs: usize,
+    cmap: usize,
+    advances: usize,
+    offsets: usize,
+    kern: usize,
+    pool: usize,
+}
+
+priv fn tables(data: [u8]): SansTables {
+    let glyphs = u16_at(data, 20)
+    let points = u16_at(data, 22)
+    let pairs = u32_at(data, 24)
+    let cmap = HEADER
+    let advances = cmap + points * 4
+    let offsets = advances + glyphs * 2
+    let kern = offsets + (glyphs + 1) * 4
+    SansTables {
+        units: u16_at(data, 4) as f64,
+        glyphs,
+        points,
+        pairs,
+        cmap,
+        advances,
+        offsets,
+        kern,
+        pool: kern + pairs * 6,
+    }
+}
+
+/// Vertical metrics in design units: ascent, descent, line gap, cap height, x-height,
+/// underline position and thickness, and units per em.
+priv fn sans_design(weight: SansWeight): [f64; 8] {
+    let data = sans_data(weight)
+    [
+        i16_at(data, 6),
+        i16_at(data, 8),
+        i16_at(data, 10),
+        i16_at(data, 12),
+        i16_at(data, 14),
+        i16_at(data, 16),
+        i16_at(data, 18),
+        u16_at(data, 4) as f64,
+    ]
+}
+
+/// The glyph for a code point, or zero when Carrot Sans does not draw it.
+priv fn sans_glyph(weight: SansWeight, cp: u32): u32 {
+    let data = sans_data(weight)
+    let t = tables(data)
+    let target = cp as usize
+    let mut low: usize = 0
+    let mut high = t.points
+    while low < high {
+        let mid = (low + high) / 2
+        let value = u32_at(data, t.cmap + mid * 4)
+        if value == target {
+            return (mid + 1) as u32
+        }
+        if value < target {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    0
+}
+
+/// Unscaled advance of a glyph in design units.
+priv fn sans_advance(weight: SansWeight, glyph: u32): f64 {
+    let data = sans_data(weight)
+    let t = tables(data)
+    if glyph as usize >= t.glyphs {
+        return 0.0
+    }
+    u16_at(data, t.advances + glyph as usize * 2) as f64
+}
+
+/// Pair kerning between two glyphs in design units, usually negative.
+priv fn sans_kerning(weight: SansWeight, left: u32, right: u32): f64 {
+    let data = sans_data(weight)
+    let t = tables(data)
+    let key = ((left as usize) << 16) | right as usize
+    let mut low: usize = 0
+    let mut high = t.pairs
+    while low < high {
+        let mid = (low + high) / 2
+        let at = t.kern + mid * 6
+        let value = (u16_at(data, at) << 16) | u16_at(data, at + 2)
+        if value == key {
+            return i16_at(data, at + 4)
+        }
+        if value < key {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    0.0
+}
+
+/// Map a design-unit height to pixels. With hinting, the baseline, x-height and cap height land
+/// on whole pixels and the heights between them are stretched linearly, which keeps the tops and
+/// bottoms of lowercase and capital letters sharp at small sizes without changing the advances.
+priv struct VerticalGrid : Copy, Clone {
+    scale: f64,
+    x_height: f64,
+    x_pixels: f64,
+    cap_height: f64,
+    cap_pixels: f64,
+    snap: bool,
+}
+
+VerticalGrid {
+    fn new(weight: SansWeight, size: f64, hinting: Hinting): VerticalGrid {
+        let design = sans_design(weight)
+        let scale = size / design[7]
+        let x_pixels = (design[4] * scale).round().max(1.0)
+        let cap_pixels = (design[3] * scale).round().max(x_pixels + 1.0)
+        VerticalGrid {
+            scale,
+            x_height: design[4],
+            x_pixels,
+            cap_height: design[3],
+            cap_pixels,
+            // Very large text gains nothing, and the grid would only distort it.
+            snap: hinting != Hinting.None && size <= 72.0,
+        }
+    }
+
+    fn map(&self, y: f64): f64 {
+        if !self.snap {
+            return y * self.scale
+        }
+        if y <= 0.0 {
+            y * self.scale
+        } else if y <= self.x_height {
+            y * self.x_pixels / self.x_height
+        } else if y <= self.cap_height {
+            self.x_pixels + (y - self.x_height) * (self.cap_pixels - self.x_pixels) / (self.cap_height - self.x_height)
+        } else {
+            self.cap_pixels + (y - self.cap_height) * self.scale
+        }
+    }
+}
+
+/// An exact-area coverage accumulator: every edge adds its signed area to the cells it crosses,
+/// and a running sum along each row yields the coverage. Overlapping contours of the same
+/// direction saturate rather than cancel.
+priv struct Accumulator {
+    width: usize,
+    height: usize,
+    stride: usize,
+    cells: List<f64>,
+}
+
+Accumulator {
+    fn new(width: usize, height: usize): Accumulator {
+        let stride = width + 2
+        let mut cells = List<f64>.with_capacity(stride * height)
+        for _ in 0..stride * height {
+            cells.push(0.0)
+        }
+        Accumulator { width, height, stride, cells }
+    }
+
+    fn add(&mut self, row: usize, column: i64, value: f64) {
+        let high = (self.stride - 1) as i64
+        let x = (if column < 0 { 0 as i64 } else if column > high { high } else { column }) as usize
+        self.cells[row * self.stride + x] += value
+    }
+
+    // Points are in pixels with y pointing down, relative to the bitmap's top left.
+    fn line(&mut self, ax: f64, ay: f64, bx: f64, by: f64) {
+        if ay == by {
+            return
+        }
+        let (dir, x0, y0, x1, y1) = if ay < by { (1.0, ax, ay, bx, by) } else { (-1.0, bx, by, ax, ay) }
+        let dxdy = (x1 - x0) / (y1 - y0)
+        let mut x = x0
+        let start: usize = if y0 < 0.0 {
+            x -= y0 * dxdy
+            0
+        } else {
+            y0.floor() as usize
+        }
+        let end = (y1.ceil() as usize).min(self.height)
+        let mut row = start
+        while row < end {
+            let top = (row as f64).max(y0)
+            let bottom = ((row + 1) as f64).min(y1)
+            let dy = bottom - top
+            let next = x + dxdy * dy
+            let d = dy * dir
+            let (left, right) = if x < next { (x, next) } else { (next, x) }
+            let left_floor = left.floor()
+            let li = left_floor as i64
+            let ri = right.ceil() as i64
+            if ri <= li + 1 {
+                let middle = 0.5 * (x + next) - left_floor
+                self.add(row, li, d - d * middle)
+                self.add(row, li + 1, d * middle)
+            } else {
+                let s = 1.0 / (right - left)
+                let lf = left - left_floor
+                let a0 = 0.5 * s * (1.0 - lf) * (1.0 - lf)
+                let rf = right - right.ceil() + 1.0
+                let am = 0.5 * s * rf * rf
+                self.add(row, li, d * a0)
+                if ri == li + 2 {
+                    self.add(row, li + 1, d * (1.0 - a0 - am))
+                } else {
+                    let a1 = s * (1.5 - lf)
+                    self.add(row, li + 1, d * (a1 - a0))
+                    let mut column = li + 2
+                    while column < ri - 1 {
+                        self.add(row, column, d * s)
+                        column += 1
+                    }
+                    let a2 = a1 + (ri - li - 3) as f64 * s
+                    self.add(row, ri - 1, d * (1.0 - a2 - am))
+                }
+                self.add(row, ri, d * am)
+            }
+            x = next
+            row += 1
+        }
+    }
+
+    fn quad(&mut self, ax: f64, ay: f64, cx: f64, cy: f64, bx: f64, by: f64) {
+        let ddx = ax - 2.0 * cx + bx
+        let ddy = ay - 2.0 * cy + by
+        let deviation = ddx * ddx + ddy * ddy
+        if deviation < 0.333 {
+            self.line(ax, ay, bx, by)
+            return
+        }
+        let steps = 1 + (3.0 * deviation).sqrt().sqrt().floor() as usize
+        let mut px = ax
+        let mut py = ay
+        for i in 1..steps + 1 {
+            let t = i as f64 / steps as f64
+            let u = 1.0 - t
+            let qx = u * u * ax + 2.0 * u * t * cx + t * t * bx
+            let qy = u * u * ay + 2.0 * u * t * cy + t * t * by
+            self.line(px, py, qx, qy)
+            px = qx
+            py = qy
+        }
+    }
+
+    fn coverage(&self): List<u8> {
+        let mut out = List<u8>.with_capacity(self.width * self.height)
+        for row in 0..self.height {
+            let mut sum = 0.0
+            for column in 0..self.width {
+                sum += self.cells[row * self.stride + column]
+                let value = enhance(sum.abs().min(1.0))
+                out.push((value * 255.0 + 0.5) as u8)
+            }
+        }
+        out
+    }
+}
+
+/// One decoded glyph outline in design units.
+priv struct Outline {
+    ends: List<usize>,
+    on: List<bool>,
+    xs: List<f64>,
+    ys: List<f64>,
+}
+
+/// How much partial coverage is darkened, as DirectWrite's grayscale "enhanced contrast" does:
+/// blending coverage in gamma-encoded color thins antialiased stems, and this restores their weight.
+priv const ENHANCED_CONTRAST: f64 = 1.0
+
+priv fn enhance(coverage: f64): f64 {
+    coverage * (1.0 + ENHANCED_CONTRAST) / (1.0 + ENHANCED_CONTRAST * coverage)
+}
+
+priv fn outline(weight: SansWeight, glyph: u32): Outline {
+    let data = sans_data(weight)
+    let t = tables(data)
+    let mut result = Outline { ends: List<usize>.new(), on: List<bool>.new(), xs: List<f64>.new(), ys: List<f64>.new() }
+    if glyph as usize >= t.glyphs {
+        return result
+    }
+    let start = t.pool + u32_at(data, t.offsets + glyph as usize * 4)
+    let stop = t.pool + u32_at(data, t.offsets + glyph as usize * 4 + 4)
+    if start + 2 > stop || stop > data.len() {
+        return result
+    }
+    let contours = u16_at(data, start)
+    if contours == 0 {
+        return result
+    }
+    let mut at = start + 2
+    for _ in 0..contours {
+        result.ends.push(u16_at(data, at))
+        at += 2
+    }
+    let count = result.ends[contours - 1] + 1
+    if at + count * 5 > stop {
+        result.ends.clear()
+        return result
+    }
+    for i in 0..count {
+        result.on.push(data[at + i] != 0)
+    }
+    at += count
+    for _ in 0..count {
+        result.xs.push(i16_at(data, at))
+        result.ys.push(i16_at(data, at + 2))
+        at += 4
+    }
+    result
+}
+
+// Walk one closed TrueType contour: on-curve points end segments, and two
+// consecutive off-curve points imply an on-curve midpoint between them.
+priv fn trace_contour(acc: &mut Accumulator, xs: &List<f64>, ys: &List<f64>, on: &List<bool>) {
+    let n = xs.len()
+    if n < 2 {
+        return
+    }
+    let (sx, sy, begin, end) = if on[0] {
+        (xs[0], ys[0], 1 as usize, n)
+    } else if on[n - 1] {
+        (xs[n - 1], ys[n - 1], 0 as usize, n - 1)
+    } else {
+        (0.5 * (xs[n - 1] + xs[0]), 0.5 * (ys[n - 1] + ys[0]), 0 as usize, n)
+    }
+    let mut cx = sx
+    let mut cy = sy
+    let mut control = false
+    let mut qx = 0.0
+    let mut qy = 0.0
+    for i in begin..end {
+        let x = xs[i]
+        let y = ys[i]
+        if on[i] {
+            if control {
+                acc.quad(cx, cy, qx, qy, x, y)
+            } else {
+                acc.line(cx, cy, x, y)
+            }
+            cx = x
+            cy = y
+            control = false
+        } else {
+            if control {
+                let mx = 0.5 * (qx + x)
+                let my = 0.5 * (qy + y)
+                acc.quad(cx, cy, qx, qy, mx, my)
+                cx = mx
+                cy = my
+            }
+            qx = x
+            qy = y
+            control = true
+        }
+    }
+    if control {
+        acc.quad(cx, cy, qx, qy, sx, sy)
+    } else {
+        acc.line(cx, cy, sx, sy)
+    }
+}
+
+/// Rasterize one glyph at `size` pixels per em with its origin on the baseline at x = 0.
+priv fn sans_bitmap(weight: SansWeight, glyph: u32, size: f64, hinting: Hinting): Bitmap {
+    let shape = outline(weight, glyph)
+    let empty = Bitmap { width: 0, height: 0, left: 0, top: 0, coverage: List<u8>.new() }
+    if shape.ends.is_empty() {
+        return empty
+    }
+    let grid = VerticalGrid.new(weight, size, hinting)
+    let count = shape.xs.len()
+    let mut px = List<f64>.with_capacity(count)
+    let mut py = List<f64>.with_capacity(count)
+    let mut min_x = 1.0e9
+    let mut max_x = -1.0e9
+    let mut min_y = 1.0e9
+    let mut max_y = -1.0e9
+    for i in 0..count {
+        let x = shape.xs[i] * grid.scale
+        let y = grid.map(shape.ys[i])
+        min_x = min_x.min(x)
+        max_x = max_x.max(x)
+        min_y = min_y.min(y)
+        max_y = max_y.max(y)
+        px.push(x)
+        py.push(y)
+    }
+    let left = min_x.floor()
+    let top = max_y.ceil()
+    let width = (max_x.ceil() - left) as usize
+    let height = (top - min_y.floor()) as usize
+    if width == 0 || height == 0 || width > 2048 || height > 2048 {
+        return empty
+    }
+    let mut acc = Accumulator.new(width, height)
+    let mut first: usize = 0
+    for c in 0..shape.ends.len() {
+        let last = shape.ends[c]
+        if last < first || last >= count {
+            break
+        }
+        // Device coordinates: x from the bitmap's left edge, y down from its top edge.
+        let mut xs = List<f64>.new()
+        let mut ys = List<f64>.new()
+        let mut on = List<bool>.new()
+        for i in first..last + 1 {
+            xs.push(px[i] - left)
+            ys.push(top - py[i])
+            on.push(shape.on[i])
+        }
+        trace_contour(&mut acc, &xs, &ys, &on)
+        first = last + 1
+    }
+    Bitmap { width, height, left: left as i32, top: top as i32, coverage: acc.coverage() }
+}
+
+test "Carrot Sans maps Latin, Greek and Cyrillic, and leaves the rest to Carrot Mono" {
+    for weight in [SansWeight.Regular, SansWeight.Medium, SansWeight.SemiBold] {
+        assert(sans_glyph(weight, 'A' as u32) != 0)?
+        assert(sans_glyph(weight, 'ñ' as u32) != 0)?
+        assert(sans_glyph(weight, 'Ω' as u32) != 0)?
+        assert(sans_glyph(weight, 'Ж' as u32) != 0)?
+        assert_eq(sans_glyph(weight, 0x5D0), 0)?
+        assert_eq(sans_glyph(weight, 0x1F600), 0)?
+    }
+}
+
+test "Carrot Sans kerns the classic pairs and keeps proportional advances" {
+    let a = sans_glyph(SansWeight.Regular, 'A' as u32)
+    let v = sans_glyph(SansWeight.Regular, 'V' as u32)
+    let i = sans_glyph(SansWeight.Regular, 'i' as u32)
+    let m = sans_glyph(SansWeight.Regular, 'm' as u32)
+    assert(sans_kerning(SansWeight.Regular, a, v) < 0.0)?
+    assert_eq(sans_kerning(SansWeight.Regular, i, i), 0.0)?
+    assert(sans_advance(SansWeight.Regular, m) > 2.0 * sans_advance(SansWeight.Regular, i))?
+}
+
+test "hinting puts the baseline, x-height and cap height on whole pixels" {
+    for size in [11.0, 13.0, 14.0, 16.0, 17.5, 20.0, 24.0] {
+        let grid = VerticalGrid.new(SansWeight.Regular, size, Hinting.Light)
+        assert_eq(grid.map(0.0), 0.0)?
+        assert_eq(grid.map(grid.x_height), grid.map(grid.x_height).round())?
+        assert_eq(grid.map(grid.cap_height), grid.map(grid.cap_height).round())?
+        let plain = VerticalGrid.new(SansWeight.Regular, size, Hinting.None)
+        assert_eq(plain.map(grid.cap_height), grid.cap_height * plain.scale)?
+    }
+}
+
+test "rasterized stems are solid and counters are empty" {
+    // A 'l' is a single vertical stem: its middle column must be fully covered.
+    let l = sans_bitmap(SansWeight.Regular, sans_glyph(SansWeight.Regular, 'l' as u32), 32.0, Hinting.Light)
+    assert(l.width >= 2 && l.height >= 20)?
+    let mut solid: usize = 0
+    for row in 0..l.height {
+        for column in 0..l.width {
+            if l.coverage[row * l.width + column] == 255 {
+                solid += 1
+            }
+        }
+    }
+    assert(solid >= l.height)?
+    // The centre of an 'o' is a hole.
+    let o = sans_bitmap(SansWeight.Regular, sans_glyph(SansWeight.Regular, 'o' as u32), 32.0, Hinting.Light)
+    assert_eq(o.coverage[(o.height / 2) * o.width + o.width / 2], 0)?
+    // Whole-pixel x-height: the top row of an 'x' at 16px has strong ink.
+    let x = sans_bitmap(SansWeight.Regular, sans_glyph(SansWeight.Regular, 'x' as u32), 16.0, Hinting.Light)
+    let grid = VerticalGrid.new(SansWeight.Regular, 16.0, Hinting.Light)
+    assert_eq(x.top as f64, grid.x_pixels)?
+    let mut peak: u8 = 0
+    for column in 0..x.width {
+        peak = peak.max(x.coverage[column])
+    }
+    assert(peak >= 200)?
+}

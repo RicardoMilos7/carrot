@@ -591,7 +591,7 @@ Tree<M> {
             self.blur_focus()
             self.focus_id = id
             self.nodes[index].focused = true
-            let system = self.system_fonts
+            let system = self.text_face
             let startup = self.startup_font.clone()
             self.nodes[index].configure_editor(system, &startup)
             self.dirty = true

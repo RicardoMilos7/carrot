@@ -1,9 +1,11 @@
-//! Opt-in design tokens derived from the current palette. No new fields in
-//! Theme, Style, or retained nodes are needed.
+//! Design tokens derived from the current palette. The built-in widgets read the same Theme
+//! and control metrics, so custom components that use these tokens match them.
 priv use animation.mix_rgba
 priv use motion_tokens.MotionTokens
 priv use render_style.{Style, Theme}
 
+/// Ready-made palettes. `Light` and `Dark` are the shadcn/ui-style neutral defaults;
+/// `ClassicLight` and `ClassicDark` keep the earlier blue Radish look.
 enum DesignPreset : Copy, Clone, Eq, Debug {
     Light,
     Dark,
@@ -11,6 +13,28 @@ enum DesignPreset : Copy, Clone, Eq, Debug {
     HighContrastDark,
     CompactLight,
     CompactDark,
+    ClassicLight,
+    ClassicDark,
+}
+
+DesignPreset {
+    /// The palette of this preset, ready for `Renderer.theme` or `RunOptions.theme`.
+    ///
+    /// ```
+    /// # use radish.{DesignPreset, Theme}
+    /// assert_eq(DesignPreset.ClassicLight.theme(), Theme.classic_light())
+    /// assert_eq(DesignPreset.Dark.theme(), Theme.dark())
+    /// ```
+    fn theme(self): Theme {
+        match self {
+            DesignPreset.ClassicLight => Theme.classic_light(),
+            DesignPreset.ClassicDark => Theme.classic_dark(),
+            DesignPreset.Dark | DesignPreset.CompactDark => Theme.dark(),
+            DesignPreset.HighContrastLight => Theme.preferences(false, true, false),
+            DesignPreset.HighContrastDark => Theme.preferences(true, true, false),
+            _ => Theme.light(),
+        }
+    }
 }
 
 enum Density : Copy, Clone, Eq, Debug {
@@ -136,30 +160,22 @@ priv fn swatch(theme: Theme, solid: u32, ink: u32): IntentColors {
     }
 }
 
-// Share the danger ramp with built-in validation chrome without constructing
-// the full typography, surface and motion token set on the paint path.
-priv fn danger_solid(dark: bool): u32 {
-    if dark {
-        0xfda4afff
-    } else {
-        0x9f1239ff
-    }
-}
-
-// Shared by the opt-in recipes and the small built-in affordances. This
-// avoids building every intent, type and elevation token during painting.
+// Shared by the recipes and the built-in painter. This avoids building every
+// intent, type and elevation token during painting. The comfortable sizes are
+// shadcn/ui's: 32, 36 and 40-pixel controls, 16-pixel icons, hairline borders
+// and a 3-pixel focus ring drawn at half opacity just outside the control.
 priv fn control_scale(high_contrast: bool, compact: bool): ControlTokens {
     ControlTokens {
         small: if compact { 28.0 } else { 32.0 },
-        medium: if compact { 34.0 } else { 40.0 },
-        large: if compact { 42.0 } else { 48.0 },
+        medium: if compact { 32.0 } else { 36.0 },
+        large: if compact { 36.0 } else { 40.0 },
         icon_small: 12.0,
         icon: 16.0,
         icon_large: 20.0,
         border_width: if high_contrast { 2.0 } else { 1.0 },
-        focus_width: if high_contrast { 3.0 } else { 2.0 },
-        focus_offset: 1.0,
-        disabled_opacity: if high_contrast { 1.0 } else { 0.62 },
+        focus_width: 3.0,
+        focus_offset: 0.0,
+        disabled_opacity: if high_contrast { 1.0 } else { 0.5 },
     }
 }
 
@@ -183,14 +199,14 @@ DesignTokens {
             (
                 swatch(theme, 0x99e6b5ff, 0x072a16ff),
                 swatch(theme, 0xffdb93ff, 0x342100ff),
-                swatch(theme, danger_solid(true), 0x380716ff),
+                swatch(theme, theme.destructive, theme.on_destructive),
                 swatch(theme, 0xb6d4ffff, 0x10284eff),
             )
         } else {
             (
                 swatch(theme, 0x146439ff, 0xffffffff),
                 swatch(theme, 0x7f4a00ff, 0xffffffff),
-                swatch(theme, danger_solid(false), 0xffffffff),
+                swatch(theme, theme.destructive, theme.on_destructive),
                 swatch(theme, 0x174a8dff, 0xffffffff),
             )
         }
@@ -232,12 +248,18 @@ DesignTokens {
 
     fn preset(preset: DesignPreset): DesignTokens {
         let dark =
-            preset == DesignPreset.Dark || preset == DesignPreset.CompactDark || preset == DesignPreset.HighContrastDark
+            preset == DesignPreset.Dark
+            || preset == DesignPreset.CompactDark
+            || preset == DesignPreset.HighContrastDark
+            || preset == DesignPreset.ClassicDark
         let contrast = preset == DesignPreset.HighContrastDark || preset == DesignPreset.HighContrastLight
         let density = if preset == DesignPreset.CompactLight || preset == DesignPreset.CompactDark {
             Density.Compact
         } else {
             Density.Comfortable
+        }
+        if preset == DesignPreset.ClassicLight || preset == DesignPreset.ClassicDark {
+            return DesignTokens.from_theme(preset.theme(), density)
         }
         DesignTokens.from_theme(Theme.preferences(dark, contrast, false), density)
     }
@@ -280,6 +302,8 @@ test "design token presets keep readable intent and surface pairs" {
         DesignPreset.HighContrastDark,
         DesignPreset.CompactLight,
         DesignPreset.CompactDark,
+        DesignPreset.ClassicLight,
+        DesignPreset.ClassicDark,
     ]
     for preset in presets {
         let tokens = DesignTokens.preset(preset)

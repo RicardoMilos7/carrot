@@ -84,13 +84,36 @@ fn paint_details<M>(frame: &mut DisplayList, atlas: &mut TextAtlas, theme: &Them
         let color = if node.focused { theme.focus } else if node.hovered { theme.hover } else { theme.border }
         fill(frame, divider, color)
     }
-    if el.kind == Kind.Button && el.checked {
+    if el.kind == Kind.Button && el.checked && !el.is_tab_trigger() {
         let r = node.bounds
         frame.rect(r.x + 4.0, r.y + r.height - 4.0, r.width - 8.0, 2.0, 1.0, theme.on_accent)
     }
     if el.border_width > 0.0 {
-        let fill = el.style.control_fill(theme, node.hovered, node.pressed, el.enabled)
-        if !(el.kind == Kind.Button && el.style.radius.is_some() && (fill & 255) == 255) {
+        let fill = if el.kind == Kind.Button {
+            el.style.control_fill(theme, node.hovered, node.pressed, el.enabled)
+        } else {
+            el.style.fill orelse 0
+        }
+        // The control painter already drew a rounded border that follows the corners of a
+        // button or of a plain surface such as a card.
+        let surface = match el.kind {
+            Kind.Button => true,
+            Kind.IconButton
+                | Kind.Checkbox
+                | Kind.Radio
+                | Kind.Toggle
+                | Kind.Slider
+                | Kind.Progress
+                | Kind.Input
+                | Kind.TextArea
+                | Kind.ComboBox
+                | Kind.Tabs
+                | Kind.Menu
+                | Kind.Dialog
+                | Kind.Tooltip => false,
+            _ => true,
+        }
+        if !(surface && el.style.radius.is_some() && (fill & 255) == 255) {
             outline(frame, node.bounds, el.border_width, el.border_color)
         }
     }

@@ -94,8 +94,9 @@ canvas by the display scale: Radish already applies it.
   rasterized into a clipped texture. For a static path, record it once in a
   `DisplayList` and use `picture<Msg>(Shared.new(drawing))`.
 - `TextAtlas.text` draws a shaped line at a **baseline**, not the top left.
-  Use the bundled font for reproducible tests; call `use_system_fonts(true)`
-  for desktop typography. Keep the atlas between drawings when practical.
+  Carrot Mono, the default, and Carrot Sans (`use_text_face(TextFace.Sans)`,
+  what native windows use) draw the same pixels everywhere; `TextFace.System`
+  asks for the platform's font. Keep the atlas between drawings when practical.
 - `image` draws an immutable image. Use `texture` and `sprite` to select
   regions of a shared sprite sheet. For a normal image element, register
   the asset once with `Renderer.register_image` and choose a `Fit`.

@@ -7,6 +7,7 @@ priv use events.{Key, Modifiers}
 priv use platform_access.{AccessAction, Role, access_action}
 priv use platform_bridge.properties
 priv use popover.Popover
+priv use render_controls.progress_rail
 priv use render_style.Theme
 priv use tree.{Element, button, indeterminate_progress, progress, stack}
 
@@ -123,7 +124,7 @@ test "unknown progress paints separated accent and track pixels in stock palette
             let outside = (r.x * 2.0) as u32 - 1
             let static_image = d.screenshot().unwrap()
             assert_eq(static_image.get_pixel(center, y).unwrap(), rgba(theme.accent))?
-            let track_color = if high { theme.surface } else { theme.border }
+            let track_color = progress_rail(&theme)
             assert_eq(static_image.get_pixel(edge, y).unwrap(), rgba(track_color))?
             assert_eq(static_image.get_pixel(outside, y).unwrap(), rgba(theme.background))?
 
@@ -132,7 +133,7 @@ test "unknown progress paints separated accent and track pixels in stock palette
             let determinate = d.screenshot().unwrap()
             // 40% still fills from the leading side and not the center.
             assert_eq(determinate.get_pixel(edge, y).unwrap(), rgba(theme.accent))?
-            assert_eq(determinate.get_pixel(center, y).unwrap(), rgba(theme.border))?
+            assert_eq(determinate.get_pixel(center, y).unwrap(), rgba(progress_rail(&theme)))?
             assert(!compare_images(&static_image, &determinate, 0).matches())?
         }
     }

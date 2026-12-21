@@ -71,13 +71,14 @@ fn keyed_tabs<M, F: FnOnce(): Element<M>>(
         if !ids.insert(page.id.clone()) {
             return Result.Err(TabKeyError.DuplicateId)
         }
-        let mut item = button(page.title.as_str()).on_press(page.message)
+        let mut item = button(page.title.as_str()).on_press(page.message).as_tab_trigger()
         item.checked = page.id.as_str() == selected_id
         has_selection = has_selection || item.checked
         item.key_name = page.id
         items.push(item.grow())
     }
-    let header = Element<M>.group(Kind.Tabs, items).named("Tabs").tab_stop(false).spacing(4.0)
+    // The same tab list as `tabs`: a muted tray with 3 pixels of padding around the triggers.
+    let header = Element<M>.group(Kind.Tabs, items).named("Tabs").tab_stop(false).padding(3.0)
     if !has_selection {
         return Result.Ok(column([header, Element<M>.new(Kind.Spacer).grow()]).align_children(Align.Stretch))
     }

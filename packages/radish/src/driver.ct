@@ -10,6 +10,7 @@ priv use events.{Input, Key, Modifiers}
 priv use platform_access.{Accessibility, Role, accessibility}
 priv use render.Renderer
 priv use render_cpu.RendererStats
+priv use render_fonts.TextFace
 priv use render_list.DisplayList
 priv use render_style.Theme
 priv use startup_font.AppFont
@@ -23,16 +24,17 @@ priv use tree.Rect
 ///
 /// ```
 /// # use radish.{DriverOptions, Theme}
+/// # use radish.TextFace
 /// let mut options = DriverOptions.desktop(1.25, Theme.dark())
 /// options.physical_pixels = true
-/// assert(options.system_fonts && options.theme.is_dark)
+/// assert(options.text_face == TextFace.System && options.theme.is_dark)
 /// ```
 struct DriverOptions : Copy, Clone, Debug {
     /// Device pixels per logical pixel. Non-positive or non-finite values use 1.
     scale: f64,
-    /// Request platform fonts for both layout/editors and painting. False uses
-    /// deterministic embedded glyphs, independently of native font availability.
-    system_fonts: bool,
+    /// The typeface for both layout/editors and painting. `Embedded` (the default) and `Sans`
+    /// are deterministic on every machine; `System` asks for the platform face.
+    text_face: TextFace,
     /// Initial palette and reduced-motion preference, applied before the first frame.
     theme: Theme,
     /// Interpret construction width/height as device pixels and divide by scale.
@@ -46,12 +48,25 @@ DriverOptions {
     ///
     /// ```
     /// # use radish.DriverOptions
+    /// # use radish.TextFace
     /// let options = DriverOptions.new()
     /// assert_eq(options.scale, 1.0)
-    /// assert(!options.system_fonts && !options.physical_pixels)
+    /// assert(options.text_face == TextFace.Embedded && !options.physical_pixels)
     /// ```
     fn new(): DriverOptions {
-        DriverOptions { scale: 1.0, system_fonts: false, theme: Theme.light(), physical_pixels: false }
+        DriverOptions { scale: 1.0, text_face: TextFace.Embedded, theme: Theme.light(), physical_pixels: false }
+    }
+
+    /// Render with Carrot Sans, the embedded UI face native windows use, at this scale and
+    /// palette. Like `new`, the pixels are the same on every machine.
+    ///
+    /// ```
+    /// # use radish.{DriverOptions, TextFace, Theme}
+    /// let options = DriverOptions.native(1.25, Theme.dark())
+    /// assert(options.text_face == TextFace.Sans && options.scale == 1.25)
+    /// ```
+    fn native(scale: f64, theme: Theme): DriverOptions {
+        DriverOptions { scale, text_face: TextFace.Sans, theme, physical_pixels: false }
     }
 
     /// A desktop-fidelity profile with an explicit scale and platform palette.
@@ -60,11 +75,12 @@ DriverOptions {
     ///
     /// ```
     /// # use radish.{DriverOptions, Theme}
+    /// # use radish.TextFace
     /// let options = DriverOptions.desktop(1.5, Theme.preferences(true, false, true))
-    /// assert(options.system_fonts && options.theme.reduced_motion)
+    /// assert(options.text_face == TextFace.System && options.theme.reduced_motion)
     /// ```
     fn desktop(scale: f64, theme: Theme): DriverOptions {
-        DriverOptions { scale, system_fonts: true, theme, physical_pixels: false }
+        DriverOptions { scale, text_face: TextFace.System, theme, physical_pixels: false }
     }
 }
 
@@ -467,7 +483,7 @@ fn prepare_driver<A: App<M>, M: Clone>(
     )
     program.tree.set_editor_menu_clipboard(EditorMenuClipboard.Memory)
     program.tree.set_scale(scale)
-    program.tree.use_system_fonts(options.system_fonts)
+    program.tree.use_text_face(options.text_face)
     let mut renderer = Renderer.new()
     renderer.theme = options.theme
     if let Option.Some(catalog) = program.model.initial_assets() {

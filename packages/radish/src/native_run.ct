@@ -37,7 +37,7 @@ priv use platform_events.{
     native_file_selection_event,
 }
 priv use render.{CaptureError, GpuCaptureError, GpuCaptureStamp, Renderer, SceneCapture}
-priv use render_fonts.system_font_warning
+priv use render_fonts.TextFace
 priv use render_list.Scissor
 priv use render_run.{Presentation, RenderMode}
 priv use render_style.Theme
@@ -241,10 +241,7 @@ where
             },
         )
         access.window(false, metrics)
-        if let Option.Some(warning) = system_font_warning() {
-            eprintln("{}", warning)
-        }
-        app.tree.use_system_fonts(true)
+        app.tree.use_text_face(TextFace.Sans)
         app.tree.set_scale(metrics.scale)
         app.tree.follow_desktop_pointer()
         app.tree.resize((metrics.size.width as f64) / metrics.scale, (metrics.size.height as f64) / metrics.scale)

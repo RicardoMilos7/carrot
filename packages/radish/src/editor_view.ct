@@ -6,6 +6,7 @@ priv use unicode
 priv use fonts.Font
 
 priv use editor.Editor
+priv use render_fonts.TextFace
 priv use startup_font.StartupFace
 priv use tree.Rect
 
@@ -93,10 +94,11 @@ priv fn fit(text: str, start: usize, end: usize, width: f64, face: &Font, secret
 Editor {
     /// Switch native shaping on or off for this editor and its hit tests.
     fn configure_font(&mut self, system: bool, size: f64) {
-        self.configure_font_source(system, size, &Option.None)
+        let face = if system { TextFace.System } else { TextFace.Embedded }
+        self.configure_font_source(face, size, &Option.None)
     }
 
-    fn configure_font_source(&mut self, system: bool, size: f64, source: &Option<Shared<StartupFace>>) {
+    fn configure_font_source(&mut self, system: TextFace, size: f64, source: &Option<Shared<StartupFace>>) {
         let selected = match (*source).clone() {
             Option.Some(face) => if face.get().matches(size) { Option.Some(face) } else { Option.None }
             Option.None => Option.None,
@@ -120,7 +122,7 @@ Editor {
             self.startup_faces.push(face)
             self.face = Font.fallback(size)
         } else {
-            self.face = if system { Font.system(size) } else { Font.fallback(size) }
+            self.face = system.font(size)
         }
     }
 
@@ -138,7 +140,7 @@ Editor {
         if self.font_size == size {
             return self.build_view(area, self.active_face())
         }
-        let face = if self.native_face { Font.system(size) } else { Font.fallback(size) }
+        let face = self.native_face.font(size)
         self.build_view(area, &face)
     }
 

@@ -267,6 +267,29 @@ DisplayList {
         self.state.scale
     }
 
+    /// Snap a logical square of edge `side`, centred on (cx, cy), to whole physical pixels.
+    /// Returns its logical left and top, the logical edge, and the edge in pixels: a mask
+    /// rasterized at exactly that many pixels and drawn there is copied 1:1, never resampled,
+    /// at every device scale, including 125% and 150%.
+    ///
+    /// ```
+    /// # use radish
+    /// let mut frame = radish.DisplayList.new(64, 64, 0)
+    /// frame.scale(1.25)
+    /// let (x, y, side, pixels) = frame.pixel_square(10.0, 10.0, 18.0)
+    /// assert_eq(pixels, 23)
+    /// let (px, py) = frame.device_point(x, y)
+    /// assert_eq((px, py, side * 1.25), (px.round(), py.round(), 23.0))
+    /// ```
+    fn pixel_square(&self, cx: f64, cy: f64, side: f64): (f64, f64, f64, u32) {
+        let scale = self.state.scale
+        let pixels = (side * scale).round().clamp(1.0, 256.0)
+        let (dx, dy) = self.device_point(cx, cy)
+        let left = (dx - pixels * 0.5).round()
+        let top = (dy - pixels * 0.5).round()
+        ((left - self.state.x) / scale, (top - self.state.y) / scale, pixels / scale, pixels as u32)
+    }
+
     /// Map a point, including fractional translation, from local units to physical pixels.
     ///
     /// ```

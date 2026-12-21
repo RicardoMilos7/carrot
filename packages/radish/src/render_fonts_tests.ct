@@ -6,7 +6,7 @@ priv use fonts.Font
 
 priv use app.App
 priv use driver.Driver
-priv use render_fonts.system_font_warning
+priv use render_fonts.{TextFace, system_font_warning}
 priv use tree.{Element, text}
 
 priv struct FallbackModel {}
@@ -18,17 +18,23 @@ FallbackModel : App<i32> {
 }
 
 test "native font fallback diagnostics identify setup without leaking paths or breaking headless rendering" {
-    assert_eq(system_font_warning().is_none(), Font.system_checked(16.0).is_ok())?
+    // Carrot Sans needs no provider: only an explicit request for system fonts can warn.
+    assert(system_font_warning(TextFace.Sans).is_none())?
+    assert(system_font_warning(TextFace.Embedded).is_none())?
+    assert_eq(system_font_warning(TextFace.System).is_none(), Font.system_checked(16.0).is_ok())?
     let root = env.current_dir()?
     let missing = format("{root}/private-font-provider-path/不存在.dll")
     env.set("CARROT_HARFBUZZ_LIBRARY", missing.as_str())?
     env.set("CARROT_FREETYPE_LIBRARY", missing.as_str())?
-    let warning = system_font_warning().unwrap()
-    assert(warning.as_str().contains("embedded bitmap fallback"))?
+    let warning = system_font_warning(TextFace.System).unwrap()
+    assert(warning.as_str().contains("Carrot Sans"))?
+    assert(system_font_warning(TextFace.Sans).is_none())?
+    // A missing provider never reaches the widgets: System falls back to Carrot Sans, not Carrot Mono.
+    assert_eq(TextFace.System.font(16.0).info().family_name.as_str(), "Carrot Sans")?
     assert(warning.as_str().contains("CARROT_HARFBUZZ_LIBRARY"))?
     assert(warning.as_str().contains("CARROT_FREETYPE_LIBRARY"))?
     assert(!warning.as_str().contains("private-font-provider-path"))?
     let mut driver = Driver<FallbackModel, i32>.new(FallbackModel {}, 100.0, 32.0)
-    assert(!driver.program.tree.system_fonts)?
+    assert_eq(driver.program.tree.text_face, TextFace.Embedded)?
     assert(driver.screenshot().is_some())?
 }

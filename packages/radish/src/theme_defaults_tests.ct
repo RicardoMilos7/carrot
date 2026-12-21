@@ -1,0 +1,126 @@
+//! The default look (issue #2002): shadcn/ui's zinc palette, its control metrics, contrast in
+//! every stock theme, and tokens that restyle every built-in widget at once.
+priv use graphics.Rgba
+
+priv use button_recipe.{BadgeVariant, ButtonSize, ButtonVariant, badge}
+priv use design_tokens.{DesignPreset, contrast}
+priv use inspect_theme.parse_theme
+priv use render.Renderer
+priv use render_style.Theme
+priv use retained.Tree
+priv use tree.{button, checkbox, icon_button, stack}
+
+priv fn rgb(color: u32): Rgba {
+    Rgba.rgb((color >> 24) as u8, (color >> 16) as u8, (color >> 8) as u8)
+}
+
+test "the default themes are shadcn/ui's zinc palette and the blue look is a preset" {
+    let light = Theme.light()
+    assert_eq(light.background, 0xffffffff)?
+    assert_eq(light.text, 0x09090bff)?
+    assert_eq(light.accent, 0x18181bff)?
+    assert_eq(light.on_accent, 0xfafafaff)?
+    assert_eq(light.secondary, 0xf4f4f5ff)?
+    assert_eq(light.border, 0xe4e4e7ff)?
+    assert_eq(light.muted, 0x71717aff)?
+    let dark = Theme.dark()
+    assert_eq(dark.background, 0x09090bff)?
+    assert_eq(dark.text, 0xfafafaff)?
+    assert_eq(dark.accent, 0xfafafaff)?
+    assert_eq(dark.on_accent, 0x18181bff)?
+    assert_eq(dark.secondary, 0x27272aff)?
+    assert_eq(dark.border, 0x27272aff)?
+    assert_eq(dark.muted, 0xa1a1aaff)?
+    assert_eq((light.control, light.radius), (14.0, 6.0))?
+    assert_eq(Theme.classic_light().accent, 0x2454caff)?
+    assert(Theme.classic_dark().is_dark)?
+    assert_eq(DesignPreset.ClassicLight.theme().accent, Theme.classic_light().accent)?
+    assert_eq(DesignPreset.ClassicDark.theme().background, Theme.classic_dark().background)?
+}
+
+test "every stock theme keeps WCAG AA text, control and focus contrast" {
+    let themes = [
+        Theme.preferences(false, false, false),
+        Theme.preferences(false, true, false),
+        Theme.preferences(true, false, false),
+        Theme.preferences(true, true, false),
+        Theme.classic_light(),
+        Theme.classic_dark(),
+    ]
+    for t in themes {
+        // Text, placeholder and every label on its own fill: 4.5:1.
+        assert(contrast(t.text, t.background) >= 4.5)?
+        assert(contrast(t.muted, t.background) >= 4.5)?
+        assert(contrast(t.on_accent, t.accent) >= 4.5)?
+        assert(contrast(t.on_secondary, t.secondary) >= 4.5)?
+        assert(contrast(t.on_destructive, t.destructive) >= 4.5)?
+        // Control boundaries and the focus indicator: 3:1.
+        assert(contrast(t.input, t.background) >= 3.0)?
+        assert(contrast(t.focus, t.background) >= 3.0)?
+        assert(contrast(t.accent, t.background) >= 3.0)?
+    }
+}
+
+priv fn painted(theme: Theme): (Rgba, Rgba) {
+    let mut scene = Tree<i32>.new(200.0, 60.0)
+    scene.rebuild(stack([
+            button("Save").on_press(1).key("save").at(4.0, 4.0),
+            checkbox("Done", true).on_press(2).key("done").at(4.0, 44.0),
+        ]))
+    let mut renderer = Renderer.new()
+    renderer.theme = theme
+    renderer.paint(&scene, 200, 60, 1.0)
+    let image = renderer.image().unwrap()
+    // The button's left padding and the checkbox's box edge, away from labels and marks.
+    (image.get_pixel(10, 22).unwrap(), image.get_pixel(5, 52).unwrap())
+}
+
+test "a theme file restyles built-in widgets with no per-widget styling and inherits the rest" {
+    let base = Theme.light()
+    let (button_fill, box_fill) = painted(base)
+    assert_eq(button_fill, rgb(base.accent))?
+    assert_eq(box_fill, rgb(base.accent))?
+    let custom = parse_theme(
+        "accent = 0x7c3aedff\non_accent = 0xffffffff\ninput = 0x6d28d9ff\ncontrol = 16\n",
+        base,
+    ).unwrap()
+    assert_eq(custom.background, base.background)?
+    let (button_fill, box_fill) = painted(custom)
+    assert_eq(button_fill, rgb(0x7c3aedff))?
+    assert_eq(box_fill, rgb(0x7c3aedff))?
+    assert_eq(custom.control, 16.0)?
+    assert(parse_theme("primary = 0x000000ff", base).is_err())?
+}
+
+test "buttons follow shadcn/ui's sizes and an icon button is square" {
+    let mut scene = Tree<i32>.new(400.0, 60.0)
+    scene.rebuild(stack([
+            button("A").on_press(1).button_size(ButtonSize.Small).key("small"),
+            button("A").on_press(1).key("medium").at(60.0, 0.0),
+            button("A").on_press(1).button_size(ButtonSize.Large).key("large").at(120.0, 0.0),
+            icon_button("plus", "Add").on_press(1).key("icon").at(200.0, 0.0),
+            button("A").on_press(1).variant(ButtonVariant.Ghost).key("ghost").at(260.0, 0.0),
+        ]))
+    let height = |key: str| scene.nodes[scene.find_key(key).unwrap()].bounds.height
+    assert_eq((height("small"), height("medium"), height("large")), (32.0, 36.0, 40.0))?
+    let icon = scene.nodes[scene.find_key("icon").unwrap()].bounds
+    assert_eq((icon.width, icon.height), (36.0, 36.0))?
+    assert_eq(height("ghost"), 36.0)?
+}
+
+test "badges are 22-pixel chips in four variants" {
+    let mut scene = Tree<i32>.new(300.0, 40.0)
+    scene.rebuild(stack([
+            badge<i32>("New").key("default"),
+            badge<i32>("Draft", BadgeVariant.Outline).key("outline").at(100.0, 0.0),
+        ]))
+    let chip = scene.nodes[scene.find_key("default").unwrap()].bounds
+    assert_eq(chip.height, 22.0)?
+    let mut renderer = Renderer.new()
+    renderer.paint(&scene, 300, 40, 1.0)
+    let image = renderer.image().unwrap()
+    assert_eq(image.get_pixel(3, 11).unwrap(), rgb(renderer.theme.accent))?
+    // The outline badge has a border and the page inside.
+    assert_eq(image.get_pixel(103, 11).unwrap(), rgb(renderer.theme.background))?
+    assert_eq(image.get_pixel(100, 11).unwrap(), rgb(renderer.theme.border))?
+}

@@ -22,7 +22,7 @@ test "caret refocus by Tab and Shift Tab reveals the insertion point only on exp
     let mut tree = mounted("")
     let index = tree.find_key("field").unwrap()
     let id = tree.nodes[index].id
-    assert_eq(tree.ime_rect().unwrap().x, 8.0)?
+    assert_eq(tree.ime_rect().unwrap().x, 12.0)?
     for reverse in [false, true] {
         let _ = tree.dispatch(Input.Scroll(8.0, 8.0, 32.0, 0.0))
         assert_eq(tree.focus_id, id)?
@@ -33,7 +33,7 @@ test "caret refocus by Tab and Shift Tab reveals the insertion point only on exp
         mods.shift = reverse
         assert(tree.dispatch(Input.KeyDown(Key.Tab, mods)).is_none())?
         assert_eq(tree.focus_id, id)?
-        assert_eq(tree.nodes[0].scroll_x, 8.0)?
+        assert_eq(tree.nodes[0].scroll_x, 12.0)?
         assert_eq(tree.nodes[0].scroll_y, 0.0)?
         assert_eq(tree.nodes[index].clip.width, 128.0)?
         assert_eq(tree.ime_rect().unwrap().x, 0.0)?
@@ -68,11 +68,11 @@ test "caret refocus does not move a partly visible caret or one hidden verticall
     let mut tree = mounted("", 2.0)
     let id = tree.focus_id
     let index = tree.find_key("field").unwrap()
-    assert(tree.scroll_by(0, 8.5, 0.0))?
+    assert(tree.scroll_by(0, 12.5, 0.0))?
     assert_eq(tree.ime_rect().unwrap().width, 1.0)?
     assert(tree.focus(id))?
-    assert_eq(tree.nodes[0].scroll_x, 8.5)?
-    assert(tree.scroll_by(0, 23.5, 31.0))?
+    assert_eq(tree.nodes[0].scroll_x, 12.5)?
+    assert(tree.scroll_by(0, 19.5, 31.0))?
     assert_eq(tree.nodes[index].clip.height, 1.0)?
     assert(tree.ime_rect().is_none())?
     assert(tree.focus(id))?

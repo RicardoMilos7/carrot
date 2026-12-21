@@ -209,6 +209,7 @@ test "multiple labels can share one frozen page and clipped lines need no mask" 
     assert_eq(atlas.glyphs(), 4)?
 }
 
+priv use animation.mix_rgba
 priv use events.Input
 priv use render.Renderer
 priv use render_style.{Style, Theme}
@@ -216,19 +217,20 @@ priv use retained.Tree
 priv use tree.{button, checkbox, column, image, progress, slider, text, toggle}
 
 // Each character is one RGBA pixel. The fixed, external-to-the-renderer palette intentionally
-// catches changes to state precedence, color packing, ring geometry, DPI and clipping.
+// catches changes to state precedence, color packing, DPI and clipping. The focus ring lies
+// outside the control, so a button that fills the viewport shows only its pressed fill.
 priv fn pressed_fixture(): Image {
     let rows = [
-        "FFFFFFFFFFFF",
-        "FFFFFFFFFFFF",
-        "FF........FF",
-        "FF.AAAAAA.FF",
-        "FF.AAAAAA.FF",
-        "FF.AAAAAA.FF",
-        "FF.AAAAAA.FF",
-        "FF........FF",
-        "FFFFFFFFFFFF",
-        "FFFFFFFFFFFF",
+        "AAAAAAAAAAAA",
+        "AAAAAAAAAAAA",
+        "AAAAAAAAAAAA",
+        "AAAAAAAAAAAA",
+        "AAAAAAAAAAAA",
+        "AAAAAAAAAAAA",
+        "AAAAAAAAAAAA",
+        "AAAAAAAAAAAA",
+        "AAAAAAAAAAAA",
+        "AAAAAAAAAAAA",
     ]
     let mut image = Image.filled(12, 10, Rgba.white()).unwrap()
     for y in 0..rows.len() {
@@ -238,7 +240,7 @@ priv fn pressed_fixture(): Image {
                 image.set_pixel(x as u32, y as u32, Rgba.rgb(20, 56, 152))
             }
             if row[x] == 65 {
-                image.set_pixel(x as u32, y as u32, Rgba.rgb(16, 55, 147))
+                image.set_pixel(x as u32, y as u32, Rgba.rgb(70, 70, 73))
             }
         }
     }
@@ -250,10 +252,10 @@ test "synthetic input controls focus, press and hover in the headless reference 
     scene.rebuild(button("").on_press(7).key("go").named("Go").styled(Style.new().rounded(0.0)))
     let mut renderer = Renderer.new()
     renderer.paint(&scene, 12, 10, 1.0)
-    assert_eq(renderer.image().unwrap().get_pixel(6, 4).unwrap(), Rgba.rgb(36, 84, 202))?
+    assert_eq(renderer.image().unwrap().get_pixel(6, 4).unwrap(), Rgba.rgb(24, 24, 27))?
     let _ = scene.dispatch(Input.Move(6.0, 4.0))
     renderer.paint(&scene, 12, 10, 1.0)
-    assert_eq(renderer.image().unwrap().get_pixel(6, 4).unwrap(), Rgba.rgb(25, 68, 182))?
+    assert_eq(renderer.image().unwrap().get_pixel(6, 4).unwrap(), Rgba.rgb(47, 47, 50))?
     let _ = scene.dispatch(Input.Down(6.0, 4.0))
     renderer.paint(&scene, 12, 10, 1.0)
     let target = &scene.nodes[0]
@@ -273,7 +275,10 @@ test "synthetic input controls focus, press and hover in the headless reference 
     assert_eq(scene.dispatch(Input.Up(6.0, 4.0)), Option.Some(7))?
     scene.rebuild(button("").on_press(7).key("go").disabled())
     renderer.paint(&scene, 12, 10, 1.0)
-    assert_eq(renderer.image().unwrap().get_pixel(6, 4).unwrap(), Rgba.rgb(220, 226, 237))?
+    // Disabled is the primary fill at half opacity over the white background.
+    let faded = mix_rgba(renderer.theme.accent, renderer.theme.background, 0.5)
+    let expected = Rgba.rgb((faded >> 24) as u8, (faded >> 16) as u8, (faded >> 8) as u8)
+    assert_eq(renderer.image().unwrap().get_pixel(6, 4).unwrap(), expected)?
     renderer.theme = Theme.preferences(true, true, true)
     renderer.paint(&scene, 12, 10, 1.0)
     assert_eq(renderer.image().unwrap().get_pixel(6, 4).unwrap(), Rgba.black())?
@@ -331,13 +336,15 @@ priv use platform_access.{Role, accessibility}
 
 test "IME, selection and accessible value agree with the painted editor viewport" {
     let mut scene = Tree<i32>.new(120.0, 40.0)
-    scene.rebuild(text_input<i32>("", "Hint").named("Name"))
+    scene.rebuild(text_input<i32>("", "Hint").named("Name").styled(Style.new().font_size(16.0)))
     let id = scene.nodes[0].id
     assert(scene.focus(id))?
     let mut renderer = Renderer.new()
+    renderer.theme = Theme.classic_light()
     let _ = scene.dispatch(Input.Preedit("AB".to_string()))
     let caret = scene.ime_rect().unwrap()
-    assert_eq(caret.x, 28.0)?
+    // 12 pixels of field padding and two 10-pixel glyphs.
+    assert_eq(caret.x, 32.0)?
     let a11y = accessibility(&scene)
     let field = a11y.get(id).unwrap()
     assert_eq(field.role, Role.TextInput)?
@@ -347,15 +354,15 @@ test "IME, selection and accessible value agree with the painted editor viewport
     renderer.paint(&scene, 120, 40, 1.0)
     let preview = renderer.image().unwrap()
     assert_eq(preview.get_pixel(caret.x as u32, 16).unwrap(), Rgba.rgb(23, 34, 58))?
-    assert_eq(preview.get_pixel(10, 29).unwrap(), Rgba.rgb(20, 56, 152))?
+    assert_eq(preview.get_pixel(14, 29).unwrap(), Rgba.rgb(20, 56, 152))?
     let _ = scene.dispatch(Input.Text("AB".to_string()))
     let mut mods = Modifiers.none()
     mods.ctrl = true
     let _ = scene.dispatch(Input.KeyDown(Key.Letter('a'), mods))
     renderer.paint(&scene, 120, 40, 1.0)
     let committed = renderer.image().unwrap()
-    assert(committed.get_pixel(8, 10).unwrap() != Rgba.white())?
-    assert_eq(committed.get_pixel(31, 10).unwrap(), Rgba.white())?
+    assert(committed.get_pixel(14, 10).unwrap() != Rgba.white())?
+    assert_eq(committed.get_pixel(35, 10).unwrap(), Rgba.white())?
     let after = accessibility(&scene)
     assert_eq(after.get(id).unwrap().value.as_str(), "AB")?
 }
@@ -429,7 +436,7 @@ test "visual driver checks layout, accessibility, tolerance and the model throug
     )
     let mut reference = pressed_fixture()
     assert(driver.matches(&reference))?
-    reference.set_pixel(0, 0, Rgba.rgb(21, 56, 152))
+    reference.set_pixel(0, 0, Rgba.rgb(71, 70, 73))
     let changed = driver.compare(&reference).unwrap()
     assert_eq(changed.differing_pixels, 1)?
     assert(driver.matches(&reference, 1))?

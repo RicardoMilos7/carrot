@@ -1,9 +1,12 @@
 //! Two-pass logical layout. A clean subtree with unchanged constraints and
 //! clipping can be skipped entirely, including the descendant arrangement.
 
-priv use fonts.Font
+priv use fonts.{Font, SansWeight}
 
+priv use builtin_icons.BuiltinIcon
+priv use button_recipe.ButtonSize
 priv use paragraph.ParagraphLayout
+priv use render_fonts.TextFace
 priv use retained.{Node, Tree}
 priv use startup_font.{AppFont, StartupFace, same_startup_face}
 priv use text_overflow.first_line_end
@@ -89,45 +92,65 @@ priv fn size_with_face<M>(element: &Element<M>, face: &Font): (f64, f64) {
     } else if element.kind != Kind.Input && element.kind != Kind.TextArea {
         width = face.measure(element.label.as_str())
     }
-    intrinsic(element.kind, width + element.command_gutter(), height)
+    intrinsic(element, width + element.command_gutter(), height)
 }
 
 priv fn leaf_size<M>(
     element: &Element<M>,
-    system: bool,
+    face: TextFace,
     startup: &Option<Shared<StartupFace>>,
-    cache: &mut List<(f64, Font)>,
+    cache: &mut List<(f64, SansWeight, Font)>,
 ): (f64, f64) {
-    let font = if element.style.font_size > 0.0 { element.style.font_size } else { 16.0 }
+    let font = element.style.layout_size(element.kind)
+    let weight = element.style.text_weight(element.kind)
     if let Option.Some(face) = (*startup).clone() {
         if face.get().matches(font) {
             return size_with_face(element, face.get().logical_font())
         }
     }
-    if !system {
+    if face == TextFace.Embedded {
         return size_with_face(element, &Font.fallback(font))
     }
+    let weight = face.weight_key(weight)
     for i in 0..cache.len() {
-        if cache[i].0 == font {
-            return size_with_face(element, &cache[i].1)
+        if cache[i].0 == font && cache[i].1 == weight {
+            return size_with_face(element, &cache[i].2)
         }
     }
     // A continuous size animation must not retain an unbounded set of native faces.
     if cache.len() >= 16 {
         let _ = cache.remove(0)
     }
-    cache.push((font, Font.system(font)))
-    size_with_face(element, &cache[cache.len() - 1].1)
+    cache.push((font, weight, face.font(font, weight)))
+    size_with_face(element, &cache[cache.len() - 1].2)
 }
 
-priv fn intrinsic(kind: Kind, width: f64, height: f64): (f64, f64) {
-    match kind {
+// shadcn/ui's control metrics: 36-pixel buttons and fields (32 and 40 for the small and large
+// buttons), 16 pixels of button padding and 12 of field padding, and 16-pixel choice marks.
+priv fn intrinsic<M>(element: &Element<M>, width: f64, height: f64): (f64, f64) {
+    match element.kind {
+        Kind.Text if element.badge_variant().is_some() => (width + 16.0, (height + 6.0).max(22.0)),
         Kind.Text | Kind.RichText => (width, height),
-        Kind.Button | Kind.IconButton => (width + 24.0, height + 12.0),
-        Kind.Checkbox | Kind.Toggle | Kind.Radio => (width + 32.0, height + 8.0),
-        Kind.Slider | Kind.Progress => (120.0, height + 4.0),
-        Kind.Input | Kind.ComboBox => (160.0, height + 12.0),
-        Kind.TextArea => (240.0, height * 4.0 + 12.0),
+        Kind.Button | Kind.IconButton if element.is_menu_item() => (width + 16.0, (height + 12.0).max(32.0)),
+        Kind.Button | Kind.IconButton if element.is_tab_trigger() => (width + 16.0, (height + 8.0).max(29.0)),
+        Kind.Button | Kind.IconButton => {
+            let size = element.button_size_of()
+            let (tall, pad) = size.metrics()
+            if element.kind == Kind.IconButton && BuiltinIcon.resolve(element.label.as_str(), false).is_some() {
+                // A built-in glyph is drawn at 16 pixels whatever its name's width.
+                (tall, tall)
+            } else if size == ButtonSize.Icon {
+                ((width + 8.0).max(tall), (height + 8.0).max(tall))
+            } else {
+                (width + 2.0 * pad, (height + 8.0).max(tall))
+            }
+        }
+        // A choice row is as tall as its label or its 16-pixel mark (18 for a switch).
+        Kind.Checkbox | Kind.Radio => (width + 24.0, height.max(18.0)),
+        Kind.Toggle => (width + 40.0, height.max(18.0)),
+        Kind.Slider | Kind.Progress => (120.0, (height + 4.0).max(16.0)),
+        Kind.Input | Kind.ComboBox => (160.0, (height + 12.0).max(36.0)),
+        Kind.TextArea => (240.0, (height * 4.0 + 16.0).max(64.0)),
         _ => (0.0, 0.0),
     }
 }
@@ -135,14 +158,14 @@ priv fn intrinsic(kind: Kind, width: f64, height: f64): (f64, f64) {
 priv fn natural<M>(
     nodes: &List<Node<M>>,
     index: usize,
-    system: bool,
+    face: TextFace,
     startup: &Option<Shared<StartupFace>>,
-    cache: &mut List<(f64, Font)>,
+    cache: &mut List<(f64, SansWeight, Font)>,
 ): (f64, f64, bool) {
     let item = &nodes[index].element
     let kind = item.kind
     let pad = 2.0 * item.inset
-    let (initial_w, initial_h) = leaf_size(item, system, startup, cache)
+    let (initial_w, initial_h) = leaf_size(item, face, startup, cache)
     let mut width = initial_w
     let mut height = initial_h
     let mut responsive = kind == Kind.Wrap || item.paragraph_options().is_some()
@@ -965,9 +988,9 @@ priv fn place<M>(tree: &mut Tree<M>, index: usize, requested: Rect, ancestor: Re
     tree.nodes[index].bounds = rect
     tree.nodes[index].clip = clip
     tree.nodes[index].layout_dirty = false
-    let system = tree.system_fonts
+    let face = tree.text_face
     let startup = tree.startup_font.clone()
-    tree.nodes[index].configure_editor(system, &startup)
+    tree.nodes[index].configure_editor(face, &startup)
     let end = tree.nodes[index].end
     let kind = tree.nodes[index].element.kind
     if kind == Kind.Menu && (end == index + 1 || !tree.nodes[index].modal_menu()) {
@@ -1110,12 +1133,29 @@ Tree<M> {
         out
     }
 
-    /// Match renderer font selection. The default embedded font is deterministic.
+    /// Match renderer font selection: true selects `TextFace.System`, false the deterministic
+    /// embedded test face, `TextFace.Embedded`.
     fn use_system_fonts(&mut self, enabled: bool) {
-        if self.system_fonts == enabled {
+        self.use_text_face(if enabled { TextFace.System } else { TextFace.Embedded })
+    }
+
+    /// Choose the typeface policy for layout, editors and painting. A change remeasures every
+    /// widget; a renderer recording this tree follows it on the next frame.
+    ///
+    /// ```
+    /// # use radish.{TextFace, Tree, text}
+    /// let mut tree = Tree<i32>.new(200.0, 40.0)
+    /// tree.rebuild(text<i32>("Settings"))
+    /// let mono = tree.nodes[0].natural_width
+    /// tree.use_text_face(TextFace.Sans)
+    /// tree.layout()
+    /// assert(tree.nodes[0].natural_width < mono)
+    /// ```
+    fn use_text_face(&mut self, face: TextFace) {
+        if self.text_face == face {
             return
         }
-        self.system_fonts = enabled
+        self.text_face = face
         self.refresh_font_layout()
     }
 
@@ -1290,7 +1330,7 @@ Tree<M> {
                 let (w, h, responsive) = natural(
                     &self.nodes,
                     i,
-                    self.system_fonts,
+                    self.text_face,
                     &self.startup_font,
                     &mut self.font_cache,
                 )

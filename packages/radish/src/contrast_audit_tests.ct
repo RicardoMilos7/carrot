@@ -81,7 +81,8 @@ test "a low pair names its widget, state and tokens" {
     assert_eq(failures[0].kind, Kind.Button)?
     assert_eq(failures[0].ink, 0xbbbbbbff)?
     assert_eq(failures[0].ink_token.as_str(), "style")?
-    assert_eq(failures[0].backdrop_token.as_str(), "surface")?
+    // The default light theme's background and surface are both white; the first name wins.
+    assert_eq(failures[0].backdrop_token.as_str(), "background")?
     assert((failures[0].ratio - contrast_ratio(0xbbbbbbff, 0xffffffff)).abs() < 0.001)?
     for item in report.findings {
         assert_eq(item.key.as_str(), "pale")?
