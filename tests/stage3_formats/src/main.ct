@@ -1,0 +1,119 @@
+use std.testing.Gen
+
+use cbor
+use json
+use msgpack
+use toml
+
+priv struct Metadata : Serialize, Deserialize, Eq, Debug {
+    title: String,
+    enabled: bool,
+}
+
+priv struct Record : Serialize, Deserialize, Eq, Debug {
+    meta: Metadata,
+    values: List<i64>,
+}
+
+// The input bytes choose typed values. They are never used as parser input,
+// paths, or format instructions. Both the generator and every record are bounded.
+priv fn record_from(data: [u8]): Record {
+    let count = data.len().min(256)
+    let mut gen = Gen.from_bytes(data[0..count], 12)
+    let titles = ["", "café 🥕", "quote: \" and slash: \\", "line\nnext\ttab", "plain ASCII"]
+    let index = gen.range_usize(0, titles.len())
+    let meta = Metadata { title: titles[index].to_string(), enabled: gen.next_bool() }
+    let size = gen.range_usize(0, 13)
+    let mut values = List<i64>.new()
+    for _ in 0..size {
+        let value = match gen.range_usize(0, 9) {
+            0 => i64.MIN,
+            1 => i64.MAX,
+            2 => -1,
+            3 => 0,
+            4 => 23,
+            5 => 31,
+            6 => 127,
+            7 => 256,
+            _ => gen.range_i64(-1000000, 1000001),
+        }
+        values.push(value)
+    }
+    Record { meta, values }
+}
+
+priv error enum FixtureError {
+    Mismatch(String) "format fixture mismatch: {0}",
+}
+
+priv fn verify(condition: bool, label: str): Result<(), FixtureError> {
+    if !condition {
+        return Result.Err(FixtureError.Mismatch(label.to_string()))
+    }
+    Result.Ok(())
+}
+
+priv fn check_text(value: &Record): Result<()> {
+    let compact = json.to_string(value)?
+    let pretty = json.to_string_pretty(value)?
+    verify(json.from_str<Record>(compact.as_str())? == *value, "compact JSON round trip")?
+    verify(json.from_str<Record>(pretty.as_str())? == *value, "pretty JSON round trip")?
+    let source = toml.to_string(value)?
+    let decoded = toml.from_str<Record>(source.as_str())?
+    verify(decoded == *value, "TOML round trip")?
+    verify(toml.to_string(&decoded)? == source, "stable TOML encoding")?
+    Result.Ok(())
+}
+
+priv fn check_binary(value: &Record): Result<()> {
+    let cbor_bytes = cbor.to_bytes_deterministic(value)?
+    let cbor_value = cbor.from_bytes<Record>(cbor_bytes.as_slice())?
+    verify(cbor_value == *value, "CBOR round trip")?
+    verify(cbor.to_bytes_deterministic(&cbor_value)? == cbor_bytes, "deterministic CBOR encoding")?
+    let msgpack_bytes = msgpack.to_bytes(value)?
+    let msgpack_value = msgpack.from_bytes<Record>(msgpack_bytes.as_slice())?
+    verify(msgpack_value == *value, "MessagePack round trip")?
+    verify(msgpack.to_bytes(&msgpack_value)? == msgpack_bytes, "stable MessagePack encoding")?
+    Result.Ok(())
+}
+
+priv fn finish_fuzz(result: Result<()>) {
+    if let Result.Err(why) = result {
+        panic(format("{}", why).as_str())
+    }
+}
+
+fuzz text_roundtrip(data: [u8]) {
+    finish_fuzz(check_text(&record_from(data)))
+}
+
+fuzz binary_roundtrip(data: [u8]) {
+    finish_fuzz(check_binary(&record_from(data)))
+}
+
+priv fn check_seed(data: [u8]): Result<()> {
+    let value = record_from(data)
+    check_text(&value)?
+    check_binary(&value)
+}
+
+test "all formats round-trip the committed structured seeds" {
+    check_seed(embed("fixtures/empty-list.seed"))?
+    check_seed(embed("fixtures/signed-edges.seed"))?
+    check_seed(embed("fixtures/varied.seed"))?
+    let empty: [u8; 0] = []
+    check_seed(empty[0..0])?
+}
+
+test "handwritten equivalent JSON and TOML documents preserve signed data and Unicode" {
+    let expected = Record {
+        meta: Metadata { title: "café 🥕\nsecond line".to_string(), enabled: true },
+        values: List.from([i64.MIN, -1, 0, 256, i64.MAX]),
+    }
+    let json_text: str = embed("fixtures/equivalent.json")
+    let toml_text: str = embed("fixtures/equivalent.toml")
+    assert_eq(json.from_str<Record>(json_text)?, expected)?
+    assert_eq(toml.from_str<Record>(toml_text)?, expected)?
+}
+
+fn main() {}

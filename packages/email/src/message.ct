@@ -1,0 +1,374 @@
+//! MIME composition with nested related/alternative/mixed bodies.
+
+priv use std.encoding.{BASE64, BASE64_MIME}
+priv use std.random.Random
+
+priv use datetime.OffsetDateTime
+priv use mime.MediaType
+
+priv use errors.EmailError
+priv use mailbox.{Mailbox, safe_field}
+
+priv const MAX_BYTES: usize = 8388608
+priv const MAX_PARTS: usize = 32
+priv const MAX_RECIPIENTS: usize = 64
+
+struct Attachment : Clone {
+    priv filename: String,
+    priv media: String,
+    priv data: List<u8>,
+    priv content_id: Option<String>,
+}
+
+Attachment {
+    fn new(filename: str, media_type: str, data: [u8]): Result<Attachment, EmailError> {
+        if filename.len() == 0
+            || filename.len() > 200
+            || !safe_field(filename)
+            || filename.contains("/")
+            || filename.contains("\\")
+            || filename == "."
+            || filename == ".."
+            || media_type.len() > 256
+            || !safe_field(media_type) {
+            return Result.Err(EmailError.Header)
+        }
+        let media = MediaType.parse(media_type).map_err(|_| EmailError.Header)?
+        if data.len() > MAX_BYTES {
+            return Result.Err(EmailError.Limit)
+        }
+        Result.Ok(
+            Attachment {
+                filename: filename.to_string(),
+                media: media.to_string(),
+                data: data.to_list(),
+                content_id: Option.None,
+            },
+        )
+    }
+
+    /// Sets the Content-ID for HTML references such as `cid:logo@example.test`.
+    fn inline_id(self, address: str): Result<Attachment, EmailError> {
+        let id = Mailbox.parse(address)?
+        if id.display_name().is_some() || id.requires_smtp_utf8() || id.envelope() != address {
+            return Result.Err(EmailError.Header)
+        }
+        let mut out = self
+        out.content_id = Option.Some(address.to_string())
+        Result.Ok(out)
+    }
+}
+
+struct Message : Clone {
+    priv from: Mailbox,
+    priv to: List<Mailbox>,
+    priv cc: List<Mailbox>,
+    priv bcc: List<Mailbox>,
+    priv subject: String,
+    priv plain: String,
+    priv html: Option<String>,
+    priv attachments: List<Attachment>,
+}
+
+Message {
+    fn new(from: Mailbox, subject: str, plain: str): Result<Message, EmailError> {
+        if subject.len() > 512 || !safe_field(subject) {
+            return Result.Err(EmailError.Header)
+        }
+        if plain.len() > MAX_BYTES {
+            return Result.Err(EmailError.Limit)
+        }
+        Result.Ok(
+            Message {
+                from,
+                to: List<Mailbox>.new(),
+                cc: List<Mailbox>.new(),
+                bcc: List<Mailbox>.new(),
+                subject: subject.to_string(),
+                plain: plain.to_string(),
+                html: Option.None,
+                attachments: List<Attachment>.new(),
+            },
+        )
+    }
+
+    fn set_html(&mut self, html: str): Result<(), EmailError> {
+        if html.len() > MAX_BYTES {
+            return Result.Err(EmailError.Limit)
+        }
+        self.html = Option.Some(html.to_string())
+        Result.Ok(())
+    }
+
+    fn sender(&self): &Mailbox {
+        &self.from
+    }
+
+    fn recipients(&self): List<Mailbox> {
+        let mut all = self.to.clone()
+        all.extend_from_slice(self.cc.as_slice())
+        all.extend_from_slice(self.bcc.as_slice())
+        all
+    }
+
+    fn requires_smtp_utf8(&self): bool {
+        if self.from.requires_smtp_utf8() {
+            return true
+        }
+        for item in self.to.iter().chain(self.cc.iter()).chain(self.bcc.iter()) {
+            if item.requires_smtp_utf8() {
+                return true
+            }
+        }
+        false
+    }
+
+    priv fn recipient_room(&self): Result<(), EmailError> {
+        if self.to.len() + self.cc.len() + self.bcc.len() >= MAX_RECIPIENTS {
+            return Result.Err(EmailError.Limit)
+        }
+        Result.Ok(())
+    }
+
+    fn add_to(&mut self, mailbox: Mailbox): Result<(), EmailError> {
+        self.recipient_room()?
+        self.to.push(mailbox)
+        Result.Ok(())
+    }
+
+    fn add_cc(&mut self, mailbox: Mailbox): Result<(), EmailError> {
+        self.recipient_room()?
+        self.cc.push(mailbox)
+        Result.Ok(())
+    }
+
+    fn add_bcc(&mut self, mailbox: Mailbox): Result<(), EmailError> {
+        self.recipient_room()?
+        self.bcc.push(mailbox)
+        Result.Ok(())
+    }
+
+    fn attach(&mut self, attachment: Attachment): Result<(), EmailError> {
+        if self.attachments.len() >= MAX_PARTS {
+            return Result.Err(EmailError.Limit)
+        }
+        self.attachments.push(attachment)
+        Result.Ok(())
+    }
+
+    fn encode(&self, date: OffsetDateTime): Result<String, EmailError> {
+        let mut raw = self.plain.len()
+        if let Option.Some(html) = self.html {
+            raw += html.len()
+        }
+        let mut inline_count: usize = 0
+        let mut file_count: usize = 0
+        for attachment in self.attachments.iter() {
+            raw += attachment.data.len()
+            if attachment.content_id.is_some() {
+                inline_count += 1
+            } else {
+                file_count += 1
+            }
+        }
+        if raw > MAX_BYTES {
+            return Result.Err(EmailError.Limit)
+        }
+        let mut rng = Random.from_entropy()
+        let suffix = format("{}-{}", rng.next_u64(), rng.next_u64())
+        let mix = format("carrot-mixed-{}", suffix)
+        let rel = format("carrot-related-{}", suffix)
+        let alt = format("carrot-alternative-{}", suffix)
+        let mut out = String.with_capacity(raw + 512)
+        out.push_str("Date: ")
+        out.push_str(date.to_rfc2822().as_str())
+        out.push_str("\r\nFrom: ")
+        put_mailbox(&mut out, &self.from)
+        out.push_str("\r\n")
+        put_recipients(&mut out, "To", self.to.as_slice())
+        put_recipients(&mut out, "Cc", self.cc.as_slice())
+        out.push_str("Subject: ")
+        if needs_encoded_word(self.subject.as_str()) {
+            encoded_words(&mut out, self.subject.as_str())
+        } else {
+            out.push_str(self.subject.as_str())
+        }
+        out.push_str("\r\nMIME-Version: 1.0\r\n")
+        if file_count != 0 {
+            multipart(&mut out, "mixed", mix.as_str())
+            delimiter(&mut out, mix.as_str(), false)
+        }
+        if inline_count != 0 {
+            if self.html.is_none() {
+                return Result.Err(EmailError.Header)
+            }
+            multipart(&mut out, "related", rel.as_str())
+            delimiter(&mut out, rel.as_str(), false)
+        }
+        if let Option.Some(html) = self.html {
+            multipart(&mut out, "alternative", alt.as_str())
+            delimiter(&mut out, alt.as_str(), false)
+            text_part(&mut out, "plain", self.plain.as_str())
+            delimiter(&mut out, alt.as_str(), false)
+            text_part(&mut out, "html", html.as_str())
+            delimiter(&mut out, alt.as_str(), true)
+        } else {
+            text_part(&mut out, "plain", self.plain.as_str())
+        }
+        if inline_count != 0 {
+            for attachment in self.attachments.iter() {
+                if attachment.content_id.is_some() {
+                    delimiter(&mut out, rel.as_str(), false)
+                    file_part(&mut out, &attachment)
+                }
+            }
+            delimiter(&mut out, rel.as_str(), true)
+        }
+        if file_count != 0 {
+            for attachment in self.attachments.iter() {
+                if attachment.content_id.is_none() {
+                    delimiter(&mut out, mix.as_str(), false)
+                    file_part(&mut out, &attachment)
+                }
+            }
+            delimiter(&mut out, mix.as_str(), true)
+        }
+        Result.Ok(out)
+    }
+}
+
+priv fn needs_encoded_word(text: str): bool {
+    if text.len() > 56 {
+        return true
+    }
+    for b in text.as_bytes() {
+        if b >= 128 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn encoded_words(out: &mut String, text: str) {
+    let bytes = text.as_bytes()
+    let mut start: usize = 0
+    while start < bytes.len() {
+        let mut end = (start + 42).min(bytes.len())
+        while end < bytes.len() && bytes[end] & 192 == 128 {
+            end -= 1
+        }
+        if start > 0 {
+            out.push_str("\r\n ")
+        }
+        out.push_str("=?UTF-8?B?")
+        BASE64.encode_to(bytes[start..end], out)
+        out.push_str("?=")
+        start = end
+    }
+}
+
+priv fn quoted(out: &mut String, text: str) {
+    out.push('"')
+    for ch in text.chars() {
+        if ch == '"' || ch == '\\' {
+            out.push('\\')
+        }
+        out.push(ch)
+    }
+    out.push('"')
+}
+
+priv fn put_mailbox(out: &mut String, mailbox: &Mailbox) {
+    if let Option.Some(name) = mailbox.display_name() {
+        if needs_encoded_word(name) {
+            encoded_words(out, name)
+        } else {
+            quoted(out, name)
+        }
+        out.push_str(" <")
+        out.push_str(mailbox.envelope())
+        out.push('>')
+    } else {
+        out.push_str(mailbox.envelope())
+    }
+}
+
+priv fn put_recipients(out: &mut String, field: str, boxes: [Mailbox]) {
+    if boxes.len() == 0 {
+        return
+    }
+    out.push_str(field)
+    out.push_str(": ")
+    for i in 0..boxes.len() {
+        if i > 0 {
+            out.push_str(",\r\n ")
+        }
+        put_mailbox(out, &boxes[i])
+    }
+    out.push_str("\r\n")
+}
+
+priv fn multipart(out: &mut String, kind: str, boundary: str) {
+    out.push_str(format("Content-Type: multipart/{kind};\r\n boundary=\"{boundary}\"\r\n\r\n").as_str())
+}
+
+priv fn delimiter(out: &mut String, boundary: str, close: bool) {
+    out.push_str("--")
+    out.push_str(boundary)
+    if close {
+        out.push_str("--")
+    }
+    out.push_str("\r\n")
+}
+
+priv fn text_part(out: &mut String, kind: str, text: str) {
+    out.push_str(
+        format("Content-Type: text/{kind}; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n").as_str(),
+    )
+    let source = text.as_bytes()
+    let mut canonical = List<u8>.with_capacity(source.len())
+    let mut i: usize = 0
+    while i < source.len() {
+        let b = source[i]
+        if b == 13 || b == 10 {
+            canonical.push(13)
+            canonical.push(10)
+            if b == 13 && i + 1 < source.len() && source[i + 1] == 10 {
+                i += 1
+            }
+        } else {
+            canonical.push(b)
+        }
+        i += 1
+    }
+    BASE64_MIME.encode_to(canonical.as_slice(), out)
+    out.push_str("\r\n")
+}
+
+priv fn hex_digit(n: u8): char {
+    let code = if n < 10 { 48 + n } else { 55 + n }
+    (code as u32).to_char().unwrap()
+}
+
+priv fn file_part(out: &mut String, part: &Attachment) {
+    out.push_str(format("Content-Type: {}\r\n", part.media).as_str())
+    if let Option.Some(id) = part.content_id {
+        out.push_str(format("Content-ID: <{id}>\r\n").as_str())
+        out.push_str("Content-Disposition: inline;\r\n")
+    } else {
+        out.push_str("Content-Disposition: attachment;\r\n")
+    }
+    out.push_str(" filename*=UTF-8''")
+    for b in part.filename.as_bytes() {
+        if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46 {
+            out.push((b as u32).to_char().unwrap())
+        } else {
+            out.push('%')
+            out.push(hex_digit(b >> 4))
+            out.push(hex_digit(b & 15))
+        }
+    }
+    out.push_str("\r\nContent-Transfer-Encoding: base64\r\n\r\n")
+    BASE64_MIME.encode_to(part.data.as_slice(), out)
+    out.push_str("\r\n")
+}

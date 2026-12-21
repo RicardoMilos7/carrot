@@ -201,6 +201,22 @@ The database packages (issue #269; `spec/databases.md`):
   scripts (issue #556; `packages/redis/README.md`).
 - `mongodb` — MongoDB in pure Carrot: BSON, OP_MSG, SCRAM-SHA-256, cursors, and CRUD (`packages/mongodb/README.md`).
 
+Stage 3 packages and extensions:
+
+- [`units`](units/README.md), [`graph`](graph/README.md), [`probabilistic`](probabilistic/README.md), and
+  [`geo`](geo/README.md) cover dimension-checked quantities, graph traversal and paths, mergeable sketches, and
+  geographic distances and projections. [`math`](math/README.md) also has streaming statistics and FFT routines.
+- [`cron`](cron/README.md), [`state_machine`](state_machine/README.md), and [`test_support`](test_support/README.md)
+  add clock-driven scheduling, typed transition tables, model-based checks, and structured snapshot helpers.
+- [`jsonrpc`](jsonrpc/README.md) provides bounded messages and framing. [`httpmock`](httpmock/README.md) is a
+  loopback test helper, not a web framework. The [`db`](db/README.md) package already provides the query builder
+  and versioned migrations.
+- [`cpu`](cpu/README.md), [`serial`](serial/README.md), [`affinity`](affinity/README.md),
+  [`zerocopy`](zerocopy/README.md), and [`bluetooth`](bluetooth/README.md) document which adapters are native
+  and where only portable helpers are available.
+- [`lua`](lua/README.md) and [`blas`](blas/README.md) use separately installed native libraries. Check each
+  README for supported library versions, platform requirements, and tested operations.
+
 Later libraries are added here, one folder each, as they are written.
 
 A test that needs an official package points `CARROT_PACKAGES` at the fixtures in `tests/packages/official` instead of

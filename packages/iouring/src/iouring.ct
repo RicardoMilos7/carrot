@@ -1,0 +1,537 @@
+//! Single-issuer Linux io_uring using the kernel UAPI, without liburing.
+priv use std.fs.File
+priv use std.reactor.{Interest, wait_ready}
+priv use std.target.{Os, os}
+priv use std.time.{Duration, Instant}
+
+priv use tempfile
+
+priv const SETUP: isize = 425
+priv const ENTER: isize = 426
+priv const REGISTER: isize = 427
+priv const CQ_OFFSET: i64 = 0x08000000
+priv const SQE_OFFSET: i64 = 0x10000000
+priv const MAX_ENTRIES: u32 = 4096
+
+error enum RingError : Copy, Clone, Eq, Debug {
+    Unsupported "io_uring is unavailable on this host",
+    Blocked "io_uring was disabled by policy or permissions",
+    BadSize "invalid ring size",
+    QueueFull "the ring reached its outstanding-operation limit",
+    DuplicateKey "user_data already identifies outstanding work",
+    NoPending "there are no outstanding completions",
+    Kernel(i32) "io_uring system error {0}",
+    BadLayout "unrecognized io_uring layout",
+}
+
+priv struct SqOffsets : C {
+    head: u32,
+    tail: u32,
+    mask: u32,
+    entries: u32,
+    flags: u32,
+    dropped: u32,
+    array: u32,
+    reserved: u32,
+    addr: u64,
+}
+
+priv struct CqOffsets : C {
+    head: u32,
+    tail: u32,
+    mask: u32,
+    entries: u32,
+    overflow: u32,
+    cqes: u32,
+    flags: u32,
+    reserved: u32,
+    addr: u64,
+}
+
+priv struct Setup : C {
+    sq_entries: u32,
+    cq_entries: u32,
+    flags: u32,
+    cpu: u32,
+    idle: u32,
+    features: u32,
+    wq_fd: u32,
+    reserved: [u32; 3],
+    sq: SqOffsets,
+    cq: CqOffsets,
+}
+
+priv struct Sqe : C {
+    opcode: u8,
+    flags: u8,
+    priority: u16,
+    fd: i32,
+    offset: u64,
+    address: u64,
+    length: u32,
+    op_flags: u32,
+    data: u64,
+    index: u16,
+    personality: u16,
+    file_index: i32,
+    address3: u64,
+    reserved: u64,
+}
+
+priv struct Cqe : C, Copy {
+    data: u64,
+    result: i32,
+    flags: u32,
+}
+
+priv struct ProbeItem : C, Copy {
+    opcode: u8,
+    reserved: u8,
+    flags: u16,
+    reserved2: u32,
+}
+
+priv struct Probe : C {
+    last_opcode: u8,
+    count: u8,
+    reserved: u16,
+    reserved2: [u32; 3],
+    items: [ProbeItem; 255],
+}
+
+// lint: allow(dead_code): check the kernel ABI even in a build that never opens the ring.
+priv const ABI_CHECK: () = if Setup.size() == 120
+    && Sqe.size() == 64
+    && Cqe.size() == 16
+    && ProbeItem.size() == 8 {} else {
+    panic("io_uring UAPI structure size mismatch")
+}
+
+c {
+    priv fn syscall(number: isize, ...): isize
+    priv fn __errno_location(): CPtr<i32>
+    priv fn close(fd: i32): i32
+    priv fn mmap(address: CPtr<u8>, size: usize, protect: i32, flags: i32, fd: i32, offset: i64): CPtr<u8>
+    priv fn munmap(address: CPtr<u8>, size: usize): i32
+}
+
+priv struct Descriptor {
+    value: i32,
+}
+
+Descriptor : Drop {
+    fn drop(&mut self) {
+        if os == Os.Linux {
+            let _ = unsafe { close(self.value) }
+        }
+    }
+}
+
+priv struct Mapping {
+    pointer: CPtr<u8>,
+    size: usize,
+}
+
+Mapping : Drop {
+    fn drop(&mut self) {
+        if os == Os.Linux {
+            let _ = unsafe { munmap(self.pointer, self.size) }
+        }
+    }
+}
+
+priv fn errno(): i32 {
+    unsafe { *__errno_location() }
+}
+
+priv fn connect_map(fd: i32, size: usize, offset: i64): Result<Mapping, RingError> {
+    let pointer = unsafe { mmap(CPtr.null(), size, 3, 1, fd, offset) }
+    if unsafe { pointer as usize == usize.MAX } {
+        return Result.Err(RingError.Kernel(errno()))
+    }
+    Result.Ok(unsafe { Mapping { pointer, size } })
+}
+
+priv unsafe fn word(pointer: CPtr<u8>, offset: u32): CPtr<u32> {
+    (pointer + offset as usize) as CPtr<u32>
+}
+
+priv fn bound(offset: u32, length: usize, alignment: usize, limit: usize): bool {
+    let at = offset as usize
+    at % alignment == 0 && at <= limit && length <= limit - at
+}
+
+priv fn valid_params(p: &Setup, sq_bytes: usize, cq_bytes: usize): bool {
+    p.sq_entries >= 1
+        && p.sq_entries <= MAX_ENTRIES
+        && p.sq_entries & (p.sq_entries - 1) == 0
+        && p.cq_entries >= p.sq_entries
+        && p.cq_entries <= MAX_ENTRIES * 2
+        && p.cq_entries & (p.cq_entries - 1) == 0
+        && bound(p.sq.head, 4, 4, sq_bytes)
+        && bound(p.sq.tail, 4, 4, sq_bytes)
+        && bound(p.sq.mask, 4, 4, sq_bytes)
+        && bound(p.sq.array, p.sq_entries as usize * 4, 4, sq_bytes)
+        && bound(p.cq.head, 4, 4, cq_bytes)
+        && bound(p.cq.tail, 4, 4, cq_bytes)
+        && bound(p.cq.mask, 4, 4, cq_bytes)
+        && bound(p.cq.cqes, p.cq_entries as usize * 16, 8, cq_bytes)
+}
+
+struct Completion {
+    user_data: u64,
+    result: i32,
+    flags: u32,
+    /// An owned file submitted with `fsync`, returned after completion.
+    file: Option<File>,
+}
+
+Completion {
+    fn io_result(&self): Result<i32, IoError> {
+        if self.result >= 0 {
+            return Result.Ok(self.result)
+        }
+        let code = -self.result
+        Result.Err(
+            IoError.Write {
+                path: "io_uring completion".to_string(),
+                kind: __io_kind(code),
+                os_code: Option.Some(code),
+            },
+        )
+    }
+}
+
+/// No SQPOLL/background submission, raw FFI, or borrowed buffers are exposed.
+struct Ring {
+    priv fd: Descriptor,
+    priv sq: Mapping,
+    priv cq: Option<Mapping>,
+    priv entries: Mapping,
+    priv settings: Setup,
+    priv staged: u32,
+    priv cq_head: u32,
+    priv keys: Set<u64>,
+    priv files: Map<u64, File>,
+}
+
+Ring {
+    fn new(entries: u32): Result<Ring, RingError> {
+        Ring.with_cq_size(entries, Option.None)
+    }
+
+    /// Request CQSIZE explicitly. A missing value selects the kernel default.
+    fn with_cq_size(entries: u32, completion_entries: Option<u32>): Result<Ring, RingError> {
+        if os != Os.Linux {
+            return Result.Err(RingError.Unsupported)
+        }
+        let cq_entries = completion_entries.unwrap_or(0)
+        if entries == 0
+            || entries > MAX_ENTRIES
+            || cq_entries > MAX_ENTRIES * 2
+            || (completion_entries.is_some() && cq_entries < entries) {
+            return Result.Err(RingError.BadSize)
+        }
+        let mut settings = Setup {
+            sq_entries: 0,
+            cq_entries,
+            flags: if completion_entries.is_some() { 8 } else { 0 },
+            cpu: 0,
+            idle: 0,
+            features: 0,
+            wq_fd: 0,
+            reserved: [0; 3],
+            sq: SqOffsets {
+                head: 0,
+                tail: 0,
+                mask: 0,
+                entries: 0,
+                flags: 0,
+                dropped: 0,
+                array: 0,
+                reserved: 0,
+                addr: 0,
+            },
+            cq: CqOffsets {
+                head: 0,
+                tail: 0,
+                mask: 0,
+                entries: 0,
+                overflow: 0,
+                cqes: 0,
+                flags: 0,
+                reserved: 0,
+                addr: 0,
+            },
+        }
+        let f = unsafe { syscall(SETUP, entries, (&mut settings) as CPtr<Setup>) }
+        if f < 0 {
+            let code = errno()
+            return Result.Err(
+                match code {
+                    1 | 13 => RingError.Blocked,
+                    38 | 95 => RingError.Unsupported,
+                    _ => RingError.Kernel(code),
+                },
+            )
+        }
+        let fd = Descriptor { value: f as i32 }
+        // The sizes are bounded before mapping even if layouts change.
+        if settings.sq.array > 1048576
+            || settings.cq.cqes > 1048576
+            || settings.sq_entries > MAX_ENTRIES
+            || settings.cq_entries > MAX_ENTRIES * 2 {
+            return Result.Err(RingError.BadLayout)
+        }
+        let sq_size = settings.sq.array as usize + settings.sq_entries as usize * 4
+        let cq_size = settings.cq.cqes as usize + settings.cq_entries as usize * 16
+        if !valid_params(&settings, sq_size, cq_size) {
+            return Result.Err(RingError.BadLayout)
+        }
+        let single = settings.features & 1 != 0
+        let sq = connect_map(fd.value, if single { sq_size.max(cq_size) } else { sq_size }, 0)?
+        let cq: Option<Mapping> = if single {
+            Option.None
+        } else {
+            Option.Some(connect_map(fd.value, cq_size, CQ_OFFSET)?)
+        }
+        let mapped = connect_map(fd.value, settings.sq_entries as usize * 64, SQE_OFFSET)?
+        let ring = Ring {
+            fd,
+            sq,
+            cq,
+            entries: mapped,
+            settings,
+            staged: 0,
+            cq_head: 0,
+            keys: Set.new(),
+            files: Map.new(),
+        }
+        if unsafe { __atomic_load_u32(word(ring.sq.pointer, ring.settings.sq.mask)) } != ring.settings.sq_entries - 1
+            || unsafe { __atomic_load_u32(word(ring.cq_pointer(), ring.settings.cq.mask)) } !=
+                ring.settings.cq_entries - 1 {
+            return Result.Err(RingError.BadLayout)
+        }
+        Result.Ok(ring)
+    }
+
+    priv unsafe fn cq_pointer(&self): CPtr<u8> {
+        match self.cq {
+            Option.Some(mapping) => mapping.pointer,
+            Option.None => self.sq.pointer,
+        }
+    }
+
+    priv fn queue(&mut self, user_data: u64, opcode: u8, fd: i32, linked: bool): Result<(), RingError> {
+        if os != Os.Linux {
+            return Result.Err(RingError.Unsupported)
+        }
+        let head = unsafe { __atomic_load_u32(word(self.sq.pointer, self.settings.sq.head)) }
+        if self.staged.wrapping_sub(head) >= self.settings.sq_entries
+            || self.keys.len() >= self.settings.cq_entries as usize {
+            return Result.Err(RingError.QueueFull)
+        }
+        if self.keys.contains(&user_data) {
+            return Result.Err(RingError.DuplicateKey)
+        }
+        let slot = (self.staged & (self.settings.sq_entries - 1)) as usize
+        unsafe {
+            *((self.entries.pointer as CPtr<Sqe>) + slot) = Sqe {
+                opcode,
+                flags: if linked { 4 } else { 0 },
+                priority: 0,
+                fd,
+                offset: 0,
+                address: 0,
+                length: 0,
+                op_flags: 0,
+                data: user_data,
+                index: 0,
+                personality: 0,
+                file_index: 0,
+                address3: 0,
+                reserved: 0,
+            }
+            *(word(self.sq.pointer, self.settings.sq.array) + slot) = slot as u32
+        }
+        self.keys.insert(user_data)
+        self.staged = self.staged.wrapping_add(1)
+        Result.Ok(())
+    }
+
+    fn nop(&mut self, user_data: u64): Result<(), RingError> {
+        self.queue(user_data, 0, -1, false)
+    }
+
+    /// A linked NOP to order a test or the next submitted operation.
+    fn linked_nop(&mut self, user_data: u64): Result<(), RingError> {
+        self.queue(user_data, 0, -1, true)
+    }
+
+    /// Queue fsync on an owned file. No user address is handed to the kernel.
+    fn fsync(&mut self, user_data: u64, file: File): Result<(), RingError> {
+        self.queue(user_data, 3, file.as_raw_fd() as i32, false)?
+        let _ = self.files.insert(user_data, file)
+        Result.Ok(())
+    }
+
+    /// Publish staged entries and ask the kernel to consume them. Repeat
+    /// after a partial submission; no entry is copied a second time.
+    fn submit(&mut self): Result<u32, RingError> {
+        if os != Os.Linux {
+            return Result.Err(RingError.Unsupported)
+        }
+        let head = unsafe { __atomic_load_u32(word(self.sq.pointer, self.settings.sq.head)) }
+        let remaining = self.staged.wrapping_sub(head)
+        if remaining == 0 {
+            return Result.Ok(0)
+        }
+        unsafe { __atomic_store_u32(word(self.sq.pointer, self.settings.sq.tail), self.staged) }
+        let n = unsafe { syscall(ENTER, self.fd.value, remaining, 0 as u32, 0 as u32, CPtr<u8>.null(), 0 as usize) }
+        if n < 0 {
+            Result.Err(RingError.Kernel(errno()))
+        } else {
+            Result.Ok(n as u32)
+        }
+    }
+
+    /// Pop a ready completion without parking the calling task.
+    fn pop(&mut self): Result<Option<Completion>, RingError> {
+        if os != Os.Linux {
+            return Result.Err(RingError.Unsupported)
+        }
+        let base = unsafe { self.cq_pointer() }
+        let tail = unsafe { __atomic_load_u32(word(base, self.settings.cq.tail)) }
+        if tail == self.cq_head {
+            return Result.Ok(Option.None)
+        }
+        let slot = (self.cq_head & (self.settings.cq_entries - 1)) as usize
+        let value = unsafe { *((base + self.settings.cq.cqes as usize) as CPtr<Cqe> + slot) }
+        self.cq_head = self.cq_head.wrapping_add(1)
+        unsafe { __atomic_store_u32(word(base, self.settings.cq.head), self.cq_head) }
+        if !self.keys.remove(&value.data) {
+            return Result.Err(RingError.BadLayout)
+        }
+        Result.Ok(Option.Some(Completion {
+                user_data: value.data,
+                result: value.result,
+                flags: value.flags,
+                file: self.files.remove(&value.data),
+            }))
+    }
+
+    /// Parks through the standard I/O reactor when called by a task. On a
+    /// native thread, the same readiness operation blocks until a CQE arrives.
+    fn wait_async(&mut self): Result<Completion, IoError> {
+        self.wait_timeout(Option.None)
+    }
+
+    fn wait(&mut self): Result<Completion, IoError> {
+        self.wait_timeout(Option.None)
+    }
+
+    fn wait_timeout(&mut self, timeout: Option<Duration>): Result<Completion, IoError> {
+        if os != Os.Linux {
+            return Result.Err(ring_io(RingError.Unsupported))
+        }
+        let start = Instant.now()
+        loop {
+            if let Option.Some(completion) = self.pop().map_err(|why| ring_io(why))? {
+                return Result.Ok(completion)
+            }
+            if self.keys.is_empty() {
+                return Result.Err(ring_io(RingError.NoPending))
+            }
+            let _ = self.submit().map_err(|why| ring_io(why))?
+            if let Option.Some(completion) = self.pop().map_err(|why| ring_io(why))? {
+                return Result.Ok(completion)
+            }
+            let left = match timeout {
+                Option.Some(limit) => {
+                    let elapsed = start.elapsed()
+                    if elapsed >= limit {
+                        return Result.Err(IoError.Read {
+                            path: "io_uring completion".to_string(),
+                            kind: IoErrorKind.TimedOut,
+                            os_code: Option.None,
+                        })
+                    }
+                    Option.Some(limit.saturating_sub(elapsed))
+                }
+                Option.None => Option.None,
+            }
+            let _ = wait_ready(self.fd.value as i64, Interest.Readable, left)?
+        }
+    }
+
+    /// Query supported opcodes without exposing raw submission.
+    fn probe(&self): Result<List<u8>, RingError> {
+        if os != Os.Linux {
+            return Result.Err(RingError.Unsupported)
+        }
+        let item = ProbeItem { opcode: 0, reserved: 0, flags: 0, reserved2: 0 }
+        let mut p = Probe { last_opcode: 0, count: 0, reserved: 0, reserved2: [0; 3], items: [item; 255] }
+        let result = unsafe { syscall(REGISTER, self.fd.value, 8 as u32, (&mut p) as CPtr<Probe>, 255 as u32) }
+        if result < 0 {
+            return Result.Err(RingError.Kernel(errno()))
+        }
+        let mut out = List<u8>.new()
+        for i in 0..p.count as usize {
+            if p.items[i].flags & 1 != 0 {
+                out.push(p.items[i].opcode)
+            }
+        }
+        Result.Ok(out)
+    }
+}
+
+priv fn ring_io(why: RingError): IoError {
+    let code = match why {
+        RingError.Kernel(raw) => Option.Some(raw),
+        _ => Option.None,
+    }
+    let kind = match why {
+        RingError.Unsupported => IoErrorKind.Unsupported,
+        RingError.Blocked => IoErrorKind.PermissionDenied,
+        RingError.NoPending => IoErrorKind.InvalidInput,
+        RingError.Kernel(raw) => __io_kind(raw),
+        _ => IoErrorKind.Other,
+    }
+    IoError.Read { path: "io_uring".to_string(), kind, os_code: code }
+}
+
+test "io_uring validates bounds, submits NOPs and returns CQEs when allowed" {
+    if os != Os.Linux {
+        assert(Ring.new(8).err() == Option.Some(RingError.Unsupported))?
+        return Result.Ok(())
+    }
+    assert(Ring.new(0).err() == Option.Some(RingError.BadSize))?
+    let mut ring = match Ring.new(8) {
+        Result.Ok(value) => value,
+        Result.Err(RingError.Blocked | RingError.Unsupported) => {
+            println("SKIP kernel io_uring disabled by policy or not supported")
+            return Result.Ok(())
+        }
+        Result.Err(why) => panic(format("{why}").as_str()),
+    }
+    let supported = ring.probe()?
+    assert(supported.contains(&(0 as u8)))?
+    ring.linked_nop(10)?
+    ring.nop(11)?
+    assert(ring.nop(11).err() == Option.Some(RingError.DuplicateKey))?
+    let _ = ring.submit()?
+    let first = ring.wait_timeout(Option.Some(Duration.from_secs(1)))?
+    let second = ring.wait_timeout(Option.Some(Duration.from_secs(1)))?
+    assert_eq((first.user_data, second.user_data), (10, 11))?
+    assert_eq(first.io_result()?, 0)?
+    assert_eq(second.io_result()?, 0)?
+    let dir = tempfile.TempDir.new()?
+    let path = dir.join("sync")
+    let mut file = File.create(path.as_str())?
+    file.write_all("owned".as_bytes())?
+    ring.fsync(12, file)?
+    let done = ring.wait_timeout(Option.Some(Duration.from_secs(1)))?
+    assert_eq(done.user_data, 12)?
+    assert_eq(done.io_result()?, 0)?
+    assert(done.file.is_some())?
+}

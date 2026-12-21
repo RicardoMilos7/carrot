@@ -37,5 +37,10 @@ fn main() {
 - [`uuid`](/api/uuid/index.html) — generate, parse, and format UUIDs and ULIDs for identifiers exchanged with
   other applications.
 
+- [`units`](/api/units/index.html) — attach compile-time dimensions to quantities and convert compatible units.
+- [`graph`](/api/graph/index.html) — traverse graphs, find shortest paths, and inspect dependency order.
+- [`probabilistic`](/api/probabilistic/index.html) — trade exact counts for bounded, mergeable sketches.
+- [`geo`](/api/geo/index.html) — measure geographic distances, encode geohashes, and project coordinates.
+
 Use the [benchmarking guide](/packages/benchmarks/) to compare an optimization with a representative input, rather than
 assuming a different numeric type or data structure will make the whole program faster.

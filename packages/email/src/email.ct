@@ -1,0 +1,5 @@
+//! MIME message composition and explicit SMTP sessions.
+use errors.EmailError
+use mailbox.Mailbox
+use message.{Attachment, Message}
+use smtp.{AuthMechanism, CapturedMessage, Smtp, TestServer}

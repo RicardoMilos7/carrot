@@ -372,29 +372,42 @@ fn check_testing_features(_args: &List<String>): i32 {
         )
     }
 
-    // 12. Property shrinking + regression file (#1223)
+    // 12. Real shrinking and replay of the exact persisted case seed with a different run seed (#1223, #608).
     {
         let prop_shrink = format("{}/prop_shrink.ct", work_path)
         let prop_src: str = embed("programs/tf_prop.txt")
         write_text(prop_shrink.as_str(), prop_src)
         let r = run52(
             carrot.as_str(),
-            &List<String>.from(["test".to_string(), prop_shrink, "--seed".to_string(), "42".to_string()]),
+            &List<String>.from(["test".to_string(), prop_shrink.clone(), "--seed".to_string(), "41".to_string()]),
             &no_envs,
-        )
-        checker.check(
-            r.code == Option.Some(1),
-            format("property shrink exited {}: {}", code52(r.code), head_text(both52(&r).as_str(), 400)).as_str(),
         )
         let combined = both52(&r)
         checker.check(
-            combined.contains("n=10"),
-            format("expected counterexample shrunk to n=10:\n{}", combined).as_str(),
+            r.code == Option.Some(1)
+                && combined.contains("seed=42, shrinks=")
+                && !combined.contains("shrinks=0)")
+                && combined.contains("n=10"),
+            format("expected seed 42 to shrink to n=10:\n{}", combined).as_str(),
         )
         let reg_file = format("{}/regressions/shrinks_to_10.txt", work_path)
         checker.check(
-            is_file(reg_file.as_str()) && read_text(reg_file.as_str()).trim().len() > 0,
-            "expected regression seed saved",
+            is_file(reg_file.as_str()) && read_text(reg_file.as_str()).trim() == "42",
+            "expected the exact regression case seed saved",
+        )
+        let replay = run52(
+            carrot.as_str(),
+            &List<String>.from(["test".to_string(), prop_shrink, "--seed".to_string(), "1007".to_string()]),
+            &no_envs,
+        )
+        let replay_output = both52(&replay)
+        checker.check(
+            replay.code == Option.Some(1)
+                && replay_output.contains("seed=42, shrinks=")
+                && !replay_output.contains("shrinks=0)")
+                && replay_output.contains("n=10")
+                && read_text(reg_file.as_str()).trim() == "42",
+            format("expected the saved failure to replay without a duplicate seed:\n{}", replay_output).as_str(),
         )
     }
 

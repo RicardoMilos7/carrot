@@ -1,0 +1,419 @@
+//! GLFW 3.4 window sessions and typed polled input.
+use raw
+priv use std.dylib.{Library, LibraryError}
+priv use std.target.{Os, os}
+
+priv static mut ACTIVE: bool = false
+priv static mut NEXT_WINDOW: u64 = 1
+
+priv const PLATFORM_HINT: i32 = 0x00050003
+priv const PLATFORM_NULL: i32 = 0x00060005
+priv const CLIENT_API: i32 = 0x00022001
+priv const VISIBLE: i32 = 0x00020004
+
+enum Platform : Copy, Clone, Eq, Debug {
+    Desktop,
+    Null,
+}
+
+enum ClientApi : Copy, Clone, Eq, Debug {
+    None,
+    OpenGl,
+}
+
+enum ButtonState : Copy, Clone, Eq, Debug {
+    Released,
+    Pressed,
+}
+
+struct WindowId : Copy, Clone, Eq, Debug {
+    priv token: u64,
+}
+
+error enum GlfwError : Debug {
+    Library(String) "GLFW library: {0}",
+    Version "GLFW 3.4 or newer in major version 3 is required",
+    Active "another GLFW session is already active",
+    InvalidWindow "stale or foreign GLFW window ID",
+    InvalidArgument "invalid size, input code or title",
+    Native(i32, String) "GLFW {0}: {1}",
+    Limit "GLFW resource limit reached",
+}
+
+priv fn library_error(failure: LibraryError): GlfwError {
+    GlfwError.Library(format("{failure}"))
+}
+
+priv struct Api {
+    get_version: c fn(CPtr<i32>, CPtr<i32>, CPtr<i32>),
+    get_error: c fn(CPtr<CPtr<CChar>>): i32,
+    init_hint: c fn(i32, i32),
+    init: c fn(): i32,
+    terminate: c fn(),
+    reset_hints: c fn(),
+    window_hint: c fn(i32, i32),
+    create: c fn(i32, i32, CPtr<CChar>, CPtr<raw.GLFWmonitor>, CPtr<raw.GLFWwindow>): CPtr<raw.GLFWwindow>,
+    destroy: c fn(CPtr<raw.GLFWwindow>),
+    get_size: c fn(CPtr<raw.GLFWwindow>, CPtr<i32>, CPtr<i32>),
+    set_size: c fn(CPtr<raw.GLFWwindow>, i32, i32),
+    should_close: c fn(CPtr<raw.GLFWwindow>): i32,
+    set_close: c fn(CPtr<raw.GLFWwindow>, i32),
+    poll: c fn(),
+    get_key: c fn(CPtr<raw.GLFWwindow>, i32): i32,
+    get_button: c fn(CPtr<raw.GLFWwindow>, i32): i32,
+    get_cursor: c fn(CPtr<raw.GLFWwindow>, CPtr<f64>, CPtr<f64>),
+    get_gamepad: c fn(i32, CPtr<raw.GLFWgamepadstate>): i32,
+    primary_monitor: c fn(): CPtr<raw.GLFWmonitor>,
+    get_mode: c fn(CPtr<raw.GLFWmonitor>): CPtr<raw.GLFWvidmode>,
+    make_current: c fn(CPtr<raw.GLFWwindow>),
+    swap: c fn(CPtr<raw.GLFWwindow>),
+    vulkan_supported: c fn(): i32,
+    vulkan_extensions: c fn(CPtr<u32>): CPtr<CPtr<CChar>>,
+}
+
+Api {
+    priv unsafe fn load(lib: &Library): Result<Api, GlfwError> {
+        Result.Ok(Api {
+            get_version: lib.symbol("glfwGetVersion").map_err(library_error)? as c fn(CPtr<i32>, CPtr<i32>, CPtr<i32>),
+            get_error: lib.symbol("glfwGetError").map_err(library_error)? as c fn(CPtr<CPtr<CChar>>): i32,
+            init_hint: lib.symbol("glfwInitHint").map_err(library_error)? as c fn(i32, i32),
+            init: lib.symbol("glfwInit").map_err(library_error)? as c fn(): i32,
+            terminate: lib.symbol("glfwTerminate").map_err(library_error)? as c fn(),
+            reset_hints: lib.symbol("glfwDefaultWindowHints").map_err(library_error)? as c fn(),
+            window_hint: lib.symbol("glfwWindowHint").map_err(library_error)? as c fn(i32, i32),
+            create: lib.symbol("glfwCreateWindow").map_err(library_error)? as c fn(
+                i32,
+                i32,
+                CPtr<CChar>,
+                CPtr<raw.GLFWmonitor>,
+                CPtr<raw.GLFWwindow>,
+            ): CPtr<raw.GLFWwindow>,
+            destroy: lib.symbol("glfwDestroyWindow").map_err(library_error)? as c fn(CPtr<raw.GLFWwindow>),
+            get_size: lib.symbol("glfwGetWindowSize").map_err(library_error)? as c fn(
+                CPtr<raw.GLFWwindow>,
+                CPtr<i32>,
+                CPtr<i32>,
+            ),
+            set_size: lib.symbol("glfwSetWindowSize").map_err(library_error)? as c fn(CPtr<raw.GLFWwindow>, i32, i32),
+            should_close: lib.symbol("glfwWindowShouldClose").map_err(library_error)? as c fn(
+                CPtr<raw.GLFWwindow>,
+            ): i32,
+            set_close: lib.symbol("glfwSetWindowShouldClose").map_err(library_error)? as c fn(
+                CPtr<raw.GLFWwindow>,
+                i32,
+            ),
+            poll: lib.symbol("glfwPollEvents").map_err(library_error)? as c fn(),
+            get_key: lib.symbol("glfwGetKey").map_err(library_error)? as c fn(CPtr<raw.GLFWwindow>, i32): i32,
+            get_button: lib.symbol("glfwGetMouseButton").map_err(library_error)? as c fn(
+                CPtr<raw.GLFWwindow>,
+                i32,
+            ): i32,
+            get_cursor: lib.symbol("glfwGetCursorPos").map_err(library_error)? as c fn(
+                CPtr<raw.GLFWwindow>,
+                CPtr<f64>,
+                CPtr<f64>,
+            ),
+            get_gamepad: lib.symbol("glfwGetGamepadState").map_err(library_error)? as c fn(
+                i32,
+                CPtr<raw.GLFWgamepadstate>,
+            ): i32,
+            primary_monitor: lib.symbol("glfwGetPrimaryMonitor").map_err(library_error)? as c fn(): CPtr<
+                raw.GLFWmonitor,
+            >,
+            get_mode: lib.symbol("glfwGetVideoMode").map_err(library_error)? as c fn(CPtr<raw.GLFWmonitor>): CPtr<
+                raw.GLFWvidmode,
+            >,
+            make_current: lib.symbol("glfwMakeContextCurrent").map_err(library_error)? as c fn(CPtr<raw.GLFWwindow>),
+            swap: lib.symbol("glfwSwapBuffers").map_err(library_error)? as c fn(CPtr<raw.GLFWwindow>),
+            vulkan_supported: lib.symbol("glfwVulkanSupported").map_err(library_error)? as c fn(): i32,
+            vulkan_extensions: lib.symbol("glfwGetRequiredInstanceExtensions").map_err(library_error)? as c fn(
+                CPtr<u32>,
+            ): CPtr<CPtr<CChar>>,
+        })
+    }
+
+    priv unsafe fn take_error(&self): Option<GlfwError> {
+        let mut description = CPtr<CChar>.null()
+        let status = (self.get_error)((&mut description) as CPtr<CPtr<CChar>>)
+        if status == 0 {
+            return Option.None
+        }
+        let text = if description.is_null() { "".to_string() } else { CStr.to_string(description) }
+        Option.Some(GlfwError.Native(status, text))
+    }
+
+    priv unsafe fn result(&self): Result<(), GlfwError> {
+        if let Option.Some(failure) = self.take_error() {
+            Result.Err(failure)
+        } else {
+            Result.Ok(())
+        }
+    }
+
+    priv unsafe fn failure(&self, fallback: str): GlfwError {
+        match self.take_error() {
+            Option.Some(failure) => failure,
+            Option.None => GlfwError.Native(0, fallback.to_string()),
+        }
+    }
+}
+
+priv struct WindowRecord {
+    id: WindowId,
+    pointer: CPtr<raw.GLFWwindow>,
+}
+
+/// Session and live window ownership are confined to the desktop main thread.
+/// Only opaque window identifiers can be copied; closing a window invalidates
+/// its identifier permanently.
+struct Session {
+    priv library: Library,
+    priv api: Api,
+    priv windows: List<WindowRecord>,
+}
+
+Session {
+    /// The caller must be on the process main thread and must not also use
+    /// another library that initializes, terminates or re-hints this GLFW library.
+    unsafe fn open(platform: Platform = Platform.Desktop): Result<Session, GlfwError> {
+        let name = match os {
+            Os.Windows => "glfw3.dll",
+            Os.MacOs => "libglfw.3.dylib",
+            _ => "libglfw.so.3",
+        }
+        Session.start(Library.open_system(name).map_err(library_error)?, platform)
+    }
+
+    /// Main-thread contract as in open. In addition, the path must identify a
+    /// trusted GLFW 3.4-compatible native library.
+    unsafe fn open_path(path: str, platform: Platform = Platform.Desktop): Result<Session, GlfwError> {
+        Session.start(Library.open(path).map_err(library_error)?, platform)
+    }
+
+    priv unsafe fn start(library: Library, platform: Platform): Result<Session, GlfwError> {
+        if ACTIVE {
+            return Result.Err(GlfwError.Active)
+        }
+        let api = Api.load(&library)?
+        let mut major = 0
+        let mut minor = 0
+        let mut patch = 0
+        (api.get_version)((&mut major) as CPtr<i32>, (&mut minor) as CPtr<i32>, (&mut patch) as CPtr<i32>)
+        if major != 3 || minor < 4 {
+            return Result.Err(GlfwError.Version)
+        }
+        let _ = api.take_error()
+        (api.init_hint)(PLATFORM_HINT, if platform == Platform.Null { PLATFORM_NULL } else { 0x00060000 })
+        if (api.init)() == 0 {
+            return Result.Err(api.failure("initialization failed"))
+        }
+        ACTIVE = true
+        Result.Ok(Session { library, api, windows: List.new() })
+    }
+
+    fn create_window(
+        &mut self,
+        width: i32,
+        height: i32,
+        title: str,
+        client: ClientApi = ClientApi.None,
+        visible: bool = true,
+    ): Result<WindowId, GlfwError> {
+        if width <= 0 || height <= 0 || title.len() > 4096 || title.contains("\0") {
+            return Result.Err(GlfwError.InvalidArgument)
+        }
+        unsafe {
+            if self.windows.len() >= 256 || NEXT_WINDOW == u64.MAX {
+                return Result.Err(GlfwError.Limit)
+            }
+            let _ = self.api.take_error()
+            (self.api.reset_hints)()
+            (self.api.window_hint)(CLIENT_API, if client == ClientApi.OpenGl { 0x00030001 } else { 0 })
+            (self.api.window_hint)(VISIBLE, if visible { 1 } else { 0 })
+            self.api.result()?
+            let text = CString.from(title)
+            let pointer = (self.api.create)(width, height, text.as_ptr(), CPtr.null(), CPtr.null())
+            if pointer.is_null() {
+                return Result.Err(self.api.failure("window creation failed"))
+            }
+            let id = WindowId { token: NEXT_WINDOW }
+            NEXT_WINDOW += 1
+            self.windows.push(WindowRecord { id, pointer })
+            Result.Ok(id)
+        }
+    }
+
+    priv fn locate(&self, id: WindowId): Result<usize, GlfwError> {
+        for i in 0..self.windows.len() {
+            if self.windows[i].id == id {
+                return Result.Ok(i)
+            }
+        }
+        Result.Err(GlfwError.InvalidWindow)
+    }
+
+    fn close_window(&mut self, id: WindowId): Result<(), GlfwError> {
+        let i = self.locate(id)?
+        let window = self.windows.remove(i)
+        unsafe {
+            let _ = self.api.take_error()
+            (self.api.destroy)(window.pointer)
+            self.api.result()
+        }
+    }
+
+    fn size(&self, id: WindowId): Result<(i32, i32), GlfwError> {
+        let window = unsafe { self.windows[self.locate(id)?].pointer }
+        let mut width = 0
+        let mut height = 0
+        unsafe {
+            let _ = self.api.take_error()
+            (self.api.get_size)(window, (&mut width) as CPtr<i32>, (&mut height) as CPtr<i32>)
+            self.api.result()?
+        }
+        Result.Ok((width, height))
+    }
+
+    fn resize(&mut self, id: WindowId, width: i32, height: i32): Result<(), GlfwError> {
+        if width <= 0 || height <= 0 {
+            return Result.Err(GlfwError.InvalidArgument)
+        }
+        let window = unsafe { self.windows[self.locate(id)?].pointer }
+        unsafe {
+            let _ = self.api.take_error()
+            (self.api.set_size)(window, width, height)
+            self.api.result()
+        }
+    }
+
+    fn poll(&mut self): Result<(), GlfwError> {
+        unsafe {
+            let _ = self.api.take_error()
+            (self.api.poll)()
+            self.api.result()
+        }
+    }
+
+    fn should_close(&self, id: WindowId): Result<bool, GlfwError> {
+        let window = unsafe { self.windows[self.locate(id)?].pointer }
+        unsafe { Result.Ok((self.api.should_close)(window) != 0) }
+    }
+
+    fn request_close(&mut self, id: WindowId): Result<(), GlfwError> {
+        let window = unsafe { self.windows[self.locate(id)?].pointer }
+        unsafe { (self.api.set_close)(window, 1) }
+        Result.Ok(())
+    }
+
+    /// Poll a GLFW key code. GLFW reports invalid codes as typed native errors.
+    fn key(&self, id: WindowId, code: i32): Result<ButtonState, GlfwError> {
+        let window = unsafe { self.windows[self.locate(id)?].pointer }
+        unsafe {
+            let _ = self.api.take_error()
+            let state = (self.api.get_key)(window, code)
+            self.api.result()?
+            Result.Ok(if state == 0 { ButtonState.Released } else { ButtonState.Pressed })
+        }
+    }
+
+    fn mouse_button(&self, id: WindowId, button: i32): Result<ButtonState, GlfwError> {
+        let window = unsafe { self.windows[self.locate(id)?].pointer }
+        unsafe {
+            let _ = self.api.take_error()
+            let state = (self.api.get_button)(window, button)
+            self.api.result()?
+            Result.Ok(if state == 0 { ButtonState.Released } else { ButtonState.Pressed })
+        }
+    }
+
+    fn cursor(&self, id: WindowId): Result<(f64, f64), GlfwError> {
+        let window = unsafe { self.windows[self.locate(id)?].pointer }
+        let mut x = 0.0
+        let mut y = 0.0
+        unsafe {
+            let _ = self.api.take_error()
+            (self.api.get_cursor)(window, (&mut x) as CPtr<f64>, (&mut y) as CPtr<f64>)
+            self.api.result()?
+        }
+        Result.Ok((x, y))
+    }
+
+    fn gamepad(&self, joystick: i32): Result<Option<raw.GLFWgamepadstate>, GlfwError> {
+        let mut state = raw.GLFWgamepadstate { buttons: [0; 15], axes: [0.0; 6] }
+        unsafe {
+            let _ = self.api.take_error()
+            let ready = (self.api.get_gamepad)(joystick, (&mut state) as CPtr<raw.GLFWgamepadstate>)
+            self.api.result()?
+            Result.Ok(if ready != 0 { Option.Some(state) } else { Option.None })
+        }
+    }
+
+    fn primary_monitor(&self): Result<Option<raw.GLFWvidmode>, GlfwError> {
+        unsafe {
+            let _ = self.api.take_error()
+            let monitor = (self.api.primary_monitor)()
+            self.api.result()?
+            if monitor.is_null() {
+                return Result.Ok(Option.None)
+            }
+            let mode = (self.api.get_mode)(monitor)
+            self.api.result()?
+            Result.Ok(if mode.is_null() { Option.None } else { Option.Some(*mode) })
+        }
+    }
+
+    fn make_current(&mut self, id: WindowId): Result<(), GlfwError> {
+        let window = unsafe { self.windows[self.locate(id)?].pointer }
+        unsafe {
+            let _ = self.api.take_error()
+            (self.api.make_current)(window)
+            self.api.result()
+        }
+    }
+
+    fn present(&mut self, id: WindowId): Result<(), GlfwError> {
+        let window = unsafe { self.windows[self.locate(id)?].pointer }
+        unsafe {
+            let _ = self.api.take_error()
+            (self.api.swap)(window)
+            self.api.result()
+        }
+    }
+
+    fn vulkan_extensions(&self): Result<List<String>, GlfwError> {
+        unsafe {
+            let _ = self.api.take_error()
+            if (self.api.vulkan_supported)() == 0 {
+                return Result.Err(self.api.failure("Vulkan is unavailable"))
+            }
+            let mut count: u32 = 0
+            let extensions = (self.api.vulkan_extensions)((&mut count) as CPtr<u32>)
+            if extensions.is_null() || count > 64 {
+                return Result.Err(self.api.failure("Vulkan instance extensions are unavailable"))
+            }
+            let mut result = List<String>.new()
+            for i in 0..count {
+                result.push(CStr.to_string(*(extensions + i as usize)))
+            }
+            Result.Ok(result)
+        }
+    }
+}
+
+Session : Drop {
+    fn drop(&mut self) {
+        unsafe {
+            for window in self.windows.iter() {
+                (self.api.destroy)(window.pointer)
+            }
+            (self.api.terminate)()
+            ACTIVE = false
+        }
+    }
+}
+
+test "GLFW data ABI and rejected path" {
+    assert_eq(raw.GLFWgamepadstate.size(), 40)?
+    assert_eq(raw.GLFWvidmode.size(), 24)?
+    unsafe { assert(Session.open_path("relative", Platform.Null).is_err())? }
+}

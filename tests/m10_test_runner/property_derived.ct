@@ -1,0 +1,43 @@
+//@ carrot-test passed=3 failed=0
+
+use std.testing.{Arbitrary, Gen}
+
+struct Sample : Arbitrary, Clone, Debug {
+    count: u8,
+    values: List<i32>,
+    label: String,
+}
+
+enum Choice : Arbitrary, Clone, Debug {
+    Empty,
+    Pair(i32, bool),
+    Text { content: String },
+}
+
+#[property(cases: 48)]
+test "constructor properties for reflected structs" (sample: Sample) {
+    assert(sample.values.len() <= 12)?
+    assert(sample.label.len() <= 16)?
+}
+
+#[property(cases: 48)]
+test "constructor properties for reflected enums" (choice: Choice) {
+    match choice {
+        Choice.Empty => {}
+        Choice.Pair(_, _) => {}
+        Choice.Text { content } => assert(content.len() <= 16)?,
+    }
+}
+
+test "all reflected enum shapes generated deterministically" {
+    let mut gen = Gen.from_seed(7)
+    let mut flags: u8 = 0
+    for _i in 0..96 {
+        match Choice.arbitrary(&mut gen) {
+            Choice.Empty => flags = flags | 1,
+            Choice.Pair(_, _) => flags = flags | 2,
+            Choice.Text { content: _ } => flags = flags | 4,
+        }
+    }
+    assert_eq(flags, 7)?
+}

@@ -1,0 +1,618 @@
+//! SMTP transport with explicit verified-TLS establishment and bounded replies.
+
+priv use std.encoding.BASE64
+priv use std.io.IoError
+priv use std.net.TcpStream
+priv use std.time.Duration
+
+priv use datetime.OffsetDateTime
+priv use tls.{ClientConfig, TlsStream}
+
+priv use errors.EmailError
+priv use mailbox.valid_domain
+priv use message.Message
+
+priv const MAX_REPLY: usize = 512
+priv const MAX_REPLIES: usize = 64
+priv const MAX_COMMAND: usize = 512
+
+priv struct Transport {
+    plain: Option<TcpStream>,
+    encrypted: Option<TlsStream>,
+}
+
+Transport : Read {
+    fn read(&mut self, out: &mut List<u8>, limit: usize): Result<usize, IoError> {
+        if let Option.Some(mut stream) = self.encrypted.take() {
+            let result = stream.read(out, limit)
+            self.encrypted = Option.Some(stream)
+            return result
+        }
+        let mut stream = self.plain.take().unwrap()
+        let result = stream.read(out, limit)
+        self.plain = Option.Some(stream)
+        result
+    }
+}
+
+Transport : Write {
+    fn write(&mut self, data: [u8]): Result<usize, IoError> {
+        if let Option.Some(mut stream) = self.encrypted.take() {
+            let result = stream.write(data)
+            self.encrypted = Option.Some(stream)
+            return result
+        }
+        let mut stream = self.plain.take().unwrap()
+        let result = stream.write(data)
+        self.plain = Option.Some(stream)
+        result
+    }
+
+    fn flush(&mut self): Result<(), IoError> {
+        if let Option.Some(mut stream) = self.encrypted.take() {
+            let result = stream.flush()
+            self.encrypted = Option.Some(stream)
+            return result
+        }
+        let mut stream = self.plain.take().unwrap()
+        let result = stream.flush()
+        self.plain = Option.Some(stream)
+        result
+    }
+}
+
+priv struct Reply {
+    code: u16,
+    lines: List<String>,
+}
+
+priv fn read_line<R: Read>(stream: &mut R, limit: usize): Result<String, EmailError> {
+    let mut bytes = List<u8>.with_capacity(96)
+    while bytes.len() < limit {
+        if stream.read(&mut bytes, 1).map_err(|why| EmailError.Io(why))? == 0 {
+            return Result.Err(EmailError.Protocol)
+        }
+        let n = bytes.len()
+        if bytes[n - 1] == 10 {
+            if n < 2 || bytes[n - 2] != 13 {
+                return Result.Err(EmailError.Protocol)
+            }
+            let _ = bytes.pop()
+            let _ = bytes.pop()
+            return String.from_utf8(bytes).map_err(|_| EmailError.Protocol)
+        }
+    }
+    Result.Err(EmailError.Protocol)
+}
+
+priv fn read_reply<R: Read>(stream: &mut R): Result<Reply, EmailError> {
+    let mut lines = List<String>.new()
+    let mut code: u16 = 0
+    while lines.len() < MAX_REPLIES {
+        let line = read_line(stream, MAX_REPLY)?
+        let raw = line.as_str()
+        let bytes = raw.as_bytes()
+        if raw.len() < 3 {
+            return Result.Err(EmailError.Protocol)
+        }
+        let mut current: u16 = 0
+        for i in (0 as usize)..3 {
+            if bytes[i] < 48 || bytes[i] > 57 {
+                return Result.Err(EmailError.Protocol)
+            }
+            current = current * 10 + (bytes[i] - 48) as u16
+        }
+        if current < 200 || current > 599 || (code != 0 && current != code) {
+            return Result.Err(EmailError.Protocol)
+        }
+        code = current
+        if raw.len() == 3 {
+            lines.push(String.new())
+            return Result.Ok(Reply { code, lines })
+        }
+        if bytes[3] != 32 && bytes[3] != 45 {
+            return Result.Err(EmailError.Protocol)
+        }
+        for b in bytes[4..bytes.len()] {
+            if b == 13 || b == 0 {
+                return Result.Err(EmailError.Protocol)
+            }
+        }
+        lines.push(raw[4..raw.len()].to_string())
+        if bytes[3] == 32 {
+            return Result.Ok(Reply { code, lines })
+        }
+    }
+    Result.Err(EmailError.Protocol)
+}
+
+priv fn write_command<W: Write>(stream: &mut W, command: str): Result<(), EmailError> {
+    if command.len() > MAX_COMMAND - 2 || command.contains("\r") || command.contains("\n") || command.contains("\0") {
+        return Result.Err(EmailError.Header)
+    }
+    stream.write_text(command).map_err(|why| EmailError.Io(why))?
+    stream.write_text("\r\n").map_err(|why| EmailError.Io(why))
+}
+
+priv fn command<RW: Read + Write>(stream: &mut RW, text: str): Result<Reply, EmailError> {
+    write_command(stream, text)?
+    stream.flush().map_err(|why| EmailError.Io(why))?
+    read_reply(stream)
+}
+
+priv fn expected(reply: &Reply, code: u16): Result<(), EmailError> {
+    if reply.code == code {
+        return Result.Ok(())
+    }
+    Result.Err(EmailError.Rejected(reply.code))
+}
+
+priv struct Capabilities {
+    starttls: bool,
+    pipeline: bool,
+    utf8: bool,
+    auth: List<String>,
+}
+
+priv fn ehlo<RW: Read + Write>(stream: &mut RW, identity: str): Result<Capabilities, EmailError> {
+    if !valid_domain(identity) {
+        return Result.Err(EmailError.Header)
+    }
+    let reply = command(stream, format("EHLO {identity}").as_str())?
+    expected(&reply, 250)?
+    let mut caps = Capabilities { starttls: false, pipeline: false, utf8: false, auth: List<String>.new() }
+    // The first reply line is the server identity, not an extension.
+    for i in 1..reply.lines.len() {
+        let line = reply.lines[i].as_str()
+        let pos = line.find(' ').unwrap_or(line.len())
+        let ext = line[0..pos]
+        if ext.eq_ignore_ascii_case("STARTTLS") {
+            caps.starttls = true
+        } else if ext.eq_ignore_ascii_case("PIPELINING") {
+            caps.pipeline = true
+        } else if ext.eq_ignore_ascii_case("SMTPUTF8") {
+            caps.utf8 = true
+        } else if ext.eq_ignore_ascii_case("AUTH") && pos < line.len() {
+            for name in line[pos + 1..line.len()].split(" ") {
+                if name.len() > 0 {
+                    caps.auth.push(name.to_string())
+                }
+            }
+        }
+    }
+    Result.Ok(caps)
+}
+
+priv fn dial(addr: str, timeout: Duration): Result<TcpStream, EmailError> {
+    let mut tcp = TcpStream.connect_timeout(addr, timeout).map_err(|why| EmailError.Io(why))?
+    tcp.set_read_timeout(Option.Some(timeout))
+    tcp.set_write_timeout(Option.Some(timeout))
+    Result.Ok(tcp)
+}
+
+enum AuthMechanism : Copy, Clone, Eq, Debug {
+    Plain,
+    Login,
+    Xoauth2,
+}
+
+/// One explicit SMTP session. A transport/protocol failure makes it unusable;
+/// connect again rather than silently retrying delivery.
+struct Smtp {
+    priv stream: Transport,
+    priv extensions: Capabilities,
+    priv secure: bool,
+    priv usable: bool,
+}
+
+Smtp {
+    /// Connects using implicit TLS. The caller must provide a TLS config that
+    /// verifies server identity; the hostname is not inferred from the address.
+    fn connect_tls(
+        addr: str,
+        server_name: str,
+        identity: str,
+        config: &ClientConfig,
+        timeout: Duration = Duration.from_secs(10),
+    ): Result<Smtp, EmailError> {
+        if config.skips_verification() {
+            return Result.Err(EmailError.Insecure)
+        }
+        let tcp = dial(addr, timeout)?
+        let mut stream = TlsStream.connect(tcp, server_name, config).map_err(|why| EmailError.Tls(why))?
+        expected(&read_reply(&mut stream)?, 220)?
+        let extensions = ehlo(&mut stream, identity)?
+        Result.Ok(
+            Smtp {
+                stream: Transport { plain: Option.None, encrypted: Option.Some(stream) },
+                extensions,
+                secure: true,
+                usable: true,
+            },
+        )
+    }
+
+    /// Requires successful STARTTLS and a fresh EHLO inside the verified tunnel.
+    /// This does not fall back to plaintext if an intermediary hides STARTTLS.
+    fn connect_starttls(
+        addr: str,
+        server_name: str,
+        identity: str,
+        config: &ClientConfig,
+        timeout: Duration = Duration.from_secs(10),
+    ): Result<Smtp, EmailError> {
+        if config.skips_verification() {
+            return Result.Err(EmailError.Insecure)
+        }
+        let mut tcp = dial(addr, timeout)?
+        expected(&read_reply(&mut tcp)?, 220)?
+        let caps = ehlo(&mut tcp, identity)?
+        if !caps.starttls {
+            return Result.Err(EmailError.Unsupported)
+        }
+        expected(&command(&mut tcp, "STARTTLS")?, 220)?
+        let mut stream = TlsStream.connect(tcp, server_name, config).map_err(|why| EmailError.Tls(why))?
+        let extensions = ehlo(&mut stream, identity)?
+        Result.Ok(
+            Smtp {
+                stream: Transport { plain: Option.None, encrypted: Option.Some(stream) },
+                extensions,
+                secure: true,
+                usable: true,
+            },
+        )
+    }
+
+    /// Opens a plaintext loopback test session. Authentication is disabled
+    /// here, even if a test server claims to offer it.
+    fn connect_loopback(port: u16, identity: str, timeout: Duration = Duration.from_secs(2)): Result<Smtp, EmailError> {
+        let addr = format("127.0.0.1:{port}")
+        let mut tcp = dial(addr.as_str(), timeout)?
+        expected(&read_reply(&mut tcp)?, 220)?
+        let extensions = ehlo(&mut tcp, identity)?
+        Result.Ok(
+            Smtp {
+                stream: Transport { plain: Option.Some(tcp), encrypted: Option.None },
+                extensions,
+                secure: false,
+                usable: true,
+            },
+        )
+    }
+
+    fn authenticate(&mut self, mechanism: AuthMechanism, user: str, credential: str): Result<(), EmailError> {
+        if !self.secure {
+            return Result.Err(EmailError.Insecure)
+        }
+        if !self.usable {
+            return Result.Err(EmailError.Protocol)
+        }
+        if user.len() == 0
+            || credential.len() == 0
+            || user.len() > 320
+            || credential.len() > 5000
+            || user.contains("\0")
+            || credential.contains("\0")
+            || user.contains("\u{1}")
+            || credential.contains("\u{1}") {
+            return Result.Err(EmailError.Header)
+        }
+        let name = match mechanism {
+            AuthMechanism.Plain => "PLAIN",
+            AuthMechanism.Login => "LOGIN",
+            AuthMechanism.Xoauth2 => "XOAUTH2",
+        }
+        let mut found = false
+        for offered in self.extensions.auth.iter() {
+            if offered.eq_ignore_ascii_case(name) {
+                found = true
+                break
+            }
+        }
+        if !found {
+            return Result.Err(EmailError.Unsupported)
+        }
+        self.usable = false
+        let reply = match mechanism {
+            AuthMechanism.Plain => {
+                let initial = format("\0{user}\0{credential}")
+                let data = BASE64.encode(initial.as_str().as_bytes())
+                if data.len() > MAX_COMMAND - 13 {
+                    expected(&command(&mut self.stream, "AUTH PLAIN")?, 334)?
+                    auth_data(&mut self.stream, data.as_str())?
+                } else {
+                    command(&mut self.stream, format("AUTH PLAIN {data}").as_str())?
+                }
+            }
+            AuthMechanism.Login => {
+                expected(&command(&mut self.stream, "AUTH LOGIN")?, 334)?
+                let encoded_user = BASE64.encode(user.as_bytes())
+                expected(&auth_data(&mut self.stream, encoded_user.as_str())?, 334)?
+                let encoded_secret = BASE64.encode(credential.as_bytes())
+                auth_data(&mut self.stream, encoded_secret.as_str())?
+            }
+            AuthMechanism.Xoauth2 => {
+                let text = format("user={user}\u{1}auth=Bearer {credential}\u{1}\u{1}")
+                let data = BASE64.encode(text.as_str().as_bytes())
+                let reply = if data.len() > MAX_COMMAND - 15 {
+                    expected(&command(&mut self.stream, "AUTH XOAUTH2")?, 334)?
+                    auth_data(&mut self.stream, data.as_str())?
+                } else {
+                    command(&mut self.stream, format("AUTH XOAUTH2 {data}").as_str())?
+                }
+                if reply.code == 334 {
+                    command(&mut self.stream, "")?
+                } else {
+                    reply
+                }
+            }
+        }
+        expected(&reply, 235)?
+        self.usable = true
+        Result.Ok(())
+    }
+
+    /// Submits one message to the SMTP peer. A successful response means
+    /// accepted by that peer, not delivered. The application chooses retries.
+    fn send(&mut self, message: &Message, date: OffsetDateTime): Result<(), EmailError> {
+        if !self.usable {
+            return Result.Err(EmailError.Protocol)
+        }
+        let recipients = message.recipients()
+        if recipients.len() == 0 {
+            return Result.Err(EmailError.Address)
+        }
+        let utf8 = message.requires_smtp_utf8()
+        if utf8 && !self.extensions.utf8 {
+            return Result.Err(EmailError.Unsupported)
+        }
+        let body = message.encode(date)?
+        let from = format("MAIL FROM:<{}>{}", message.sender().envelope(), if utf8 { " SMTPUTF8" } else { "" })
+        self.usable = false
+        if self.extensions.pipeline {
+            write_command(&mut self.stream, from.as_str())?
+            for recipient in recipients.iter() {
+                write_command(&mut self.stream, format("RCPT TO:<{}>", recipient.envelope()).as_str())?
+            }
+            self.stream.flush().map_err(|why| EmailError.Io(why))?
+            let mail = read_reply(&mut self.stream)?
+            let mut first_bad: Option<u16> = if mail.code == 250 { Option.None } else { Option.Some(mail.code) }
+            for _ in recipients.iter() {
+                let reply = read_reply(&mut self.stream)?
+                if first_bad.is_none() && !recipient_ok(reply.code) {
+                    first_bad = Option.Some(reply.code)
+                }
+            }
+            if let Option.Some(code) = first_bad {
+                return Result.Err(EmailError.Rejected(code))
+            }
+        } else {
+            expected(&command(&mut self.stream, from.as_str())?, 250)?
+            for recipient in recipients.iter() {
+                let reply = command(&mut self.stream, format("RCPT TO:<{}>", recipient.envelope()).as_str())?
+                if !recipient_ok(reply.code) {
+                    return Result.Err(EmailError.Rejected(reply.code))
+                }
+            }
+        }
+        expected(&command(&mut self.stream, "DATA")?, 354)?
+        write_data(&mut self.stream, body.as_str())?
+        expected(&read_reply(&mut self.stream)?, 250)?
+        self.usable = true
+        Result.Ok(())
+    }
+
+    fn quit(&mut self): Result<(), EmailError> {
+        if !self.usable {
+            return Result.Err(EmailError.Protocol)
+        }
+        self.usable = false
+        expected(&command(&mut self.stream, "QUIT")?, 221)
+    }
+}
+
+priv fn recipient_ok(code: u16): bool {
+    code == 250 || code == 251 || code == 252
+}
+
+priv fn auth_data<RW: Read + Write>(stream: &mut RW, text: str): Result<Reply, EmailError> {
+    // SASL responses can exceed SMTP's ordinary command-line limit.
+    if text.len() > 8192 {
+        return Result.Err(EmailError.Limit)
+    }
+    stream.write_text(text).map_err(|why| EmailError.Io(why))?
+    stream.write_text("\r\n").map_err(|why| EmailError.Io(why))?
+    stream.flush().map_err(|why| EmailError.Io(why))?
+    read_reply(stream)
+}
+
+priv fn write_data<W: Write>(stream: &mut W, data: str): Result<(), EmailError> {
+    let bytes = data.as_bytes()
+    let mut start: usize = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == 46 && (i == 0 || bytes[i - 1] == 10) {
+            stream.write_all(bytes[start..i]).map_err(|why| EmailError.Io(why))?
+            stream.write_text(".").map_err(|why| EmailError.Io(why))?
+            start = i
+        }
+    }
+    stream.write_all(bytes[start..bytes.len()]).map_err(|why| EmailError.Io(why))?
+    if !data.ends_with("\r\n") {
+        stream.write_text("\r\n").map_err(|why| EmailError.Io(why))?
+    }
+    stream.write_text(".\r\n").map_err(|why| EmailError.Io(why))?
+    stream.flush().map_err(|why| EmailError.Io(why))
+}
+
+priv use std.net.TcpListener
+priv use std.thread.{Thread, spawn}
+
+struct CapturedMessage {
+    sender: String,
+    recipients: List<String>,
+    wire: String,
+}
+
+/// Single-connection loopback fixture. It never authenticates, stores files,
+/// resolves MX records, or relays mail to another server.
+struct TestServer {
+    port: u16,
+    priv worker: Option<Thread<Result<List<CapturedMessage>, EmailError>>>,
+}
+
+TestServer {
+    fn start(pipeline: bool = true, smtp_utf8: bool = true): Result<TestServer, EmailError> {
+        let listener = TcpListener.bind("127.0.0.1:0").map_err(|why| EmailError.Io(why))?
+        let port = listener.local_addr().map_err(|why| EmailError.Io(why))?.port()
+        let worker = spawn(|| fixture_session(listener, pipeline, smtp_utf8))
+        Result.Ok(TestServer { port, worker: Option.Some(worker) })
+    }
+
+    /// Waits for the client to quit; returns the messages accepted by the fixture.
+    fn finish(&mut self): Result<List<CapturedMessage>, EmailError> {
+        let worker = self.worker.take() orelse return Result.Err(EmailError.Protocol)
+        worker.join()
+    }
+}
+
+TestServer : Drop {
+    fn drop(&mut self) {
+        if let Option.Some(worker) = self.worker.take() {
+            // If no client ever connected, wake the pending accept before
+            // joining. If one did, the read timeout bounds shutdown delay.
+            let addr = format("127.0.0.1:{}", self.port)
+            let wake = TcpStream.connect_timeout(addr.as_str(), Duration.from_millis(100))
+            drop(wake)
+            let _ = worker.join()
+        }
+    }
+}
+
+priv fn fixture_session(listener: TcpListener, pipeline: bool, smtp_utf8: bool): Result<
+    List<CapturedMessage>,
+    EmailError,
+> {
+    let (mut stream, _) = listener.accept().map_err(|why| EmailError.Io(why))?
+    stream.set_read_timeout(Option.Some(Duration.from_millis(1500)))
+    stream.set_write_timeout(Option.Some(Duration.from_millis(1500)))
+    fixture_reply(&mut stream, "220 test.example ESMTP\r\n")?
+    let mut collected = List<CapturedMessage>.new()
+    let mut sender = String.new()
+    let mut recipients = List<String>.new()
+    while collected.len() < 4 {
+        let request = read_line(&mut stream, MAX_COMMAND)?
+        let line = request.as_str()
+        if line.starts_with("EHLO ") {
+            let mut capabilities = String.from("250-test.example\r\n")
+            if pipeline {
+                capabilities.push_str("250-PIPELINING\r\n")
+            }
+            if smtp_utf8 {
+                capabilities.push_str("250-SMTPUTF8\r\n")
+            }
+            capabilities.push_str("250 8BITMIME\r\n")
+            fixture_reply(&mut stream, capabilities.as_str())?
+        } else if line.starts_with("MAIL FROM:") && sender.len() == 0 {
+            sender = line[10..line.len()].to_string()
+            fixture_reply(&mut stream, "250 OK\r\n")?
+        } else if line.starts_with("RCPT TO:") && sender.len() > 0 && recipients.len() < 64 {
+            recipients.push(line[8..line.len()].to_string())
+            fixture_reply(&mut stream, "250 OK\r\n")?
+        } else if line == "DATA" && sender.len() > 0 && recipients.len() > 0 {
+            fixture_reply(&mut stream, "354 End data with <CRLF>.<CRLF>\r\n")?
+            let mut data = String.new()
+            loop {
+                let item = read_line(&mut stream, 1000)?
+                let raw = item.as_str()
+                if raw == "." {
+                    break
+                }
+                if data.len() + raw.len() + 2 > 25165824 {
+                    return Result.Err(EmailError.Limit)
+                }
+                if raw.starts_with(".") {
+                    data.push_str(raw[1..raw.len()])
+                } else {
+                    data.push_str(raw)
+                }
+                data.push_str("\r\n")
+            }
+            collected.push(CapturedMessage { sender, recipients, wire: data })
+            sender = String.new()
+            recipients = List<String>.new()
+            fixture_reply(&mut stream, "250 Queued in memory only\r\n")?
+        } else if line == "QUIT" {
+            fixture_reply(&mut stream, "221 Bye\r\n")?
+            return Result.Ok(collected)
+        } else {
+            fixture_reply(&mut stream, "503 Unexpected test command\r\n")?
+        }
+    }
+    Result.Err(EmailError.Limit)
+}
+
+priv fn fixture_reply<W: Write>(stream: &mut W, line: str): Result<(), EmailError> {
+    stream.write_text(line).map_err(|why| EmailError.Io(why))?
+    stream.flush().map_err(|why| EmailError.Io(why))
+}
+
+priv use mailbox.Mailbox
+priv use message.Attachment
+
+test "loopback SMTP records UTF-8 envelope, MIME nesting, inline attachment and Bcc privacy" {
+    let mut server = TestServer.start().unwrap()
+    let mut client = Smtp.connect_loopback(server.port, "local.example").unwrap()
+    assert(client.authenticate(AuthMechanism.Plain, "user", "secret").is_err())?
+    let mut mail = Message.new(Mailbox.parse("Ana <ana@example.test>").unwrap(), "Prêt 🥕", "Hello\nworld").unwrap()
+    mail.add_to(Mailbox.parse("数学@example.test").unwrap()).unwrap()
+    mail.add_bcc(Mailbox.parse("hidden@example.test").unwrap()).unwrap()
+    mail.set_html("<p>Hello<img src=\"cid:logo@example.test\"></p>").unwrap()
+    let inline = Attachment
+        .new("logo.png", "image/png", "logo-data".as_bytes())
+        .unwrap()
+        .inline_id("logo@example.test")
+        .unwrap()
+    mail.attach(inline).unwrap()
+    mail.attach(Attachment.new("résumé.txt", "text/plain", "file-data".as_bytes()).unwrap()).unwrap()
+    let date = OffsetDateTime.from_unix_timestamp(1672531200, 0).unwrap()
+    client.send(&mail, date).unwrap()
+    client.quit().unwrap()
+    let messages = server.finish().unwrap()
+    assert_eq(messages.len(), 1)?
+    assert_eq(messages[0].sender.as_str(), "<ana@example.test> SMTPUTF8")?
+    assert_eq(messages[0].recipients.len(), 2)?
+    assert_eq(messages[0].recipients[1].as_str(), "<hidden@example.test>")?
+    let wire = messages[0].wire.as_str()
+    assert(wire.contains("Subject: =?UTF-8?B?"))?
+    assert(wire.contains("multipart/mixed"))?
+    assert(wire.contains("multipart/alternative"))?
+    assert(wire.contains("multipart/related"))?
+    assert(wire.contains("Content-ID: <logo@example.test>"))?
+    assert(wire.contains("filename*=UTF-8''r%C3%A9sum%C3%A9.txt"))?
+    assert(!wire.contains("hidden@example.test"))?
+    assert(wire.contains("SGVsbG8NCndvcmxk"))?
+}
+
+test "sequential loopback SMTP and unavailable SMTPUTF8 fail without sending a transaction" {
+    let mut server = TestServer.start(false, false).unwrap()
+    let mut client = Smtp.connect_loopback(server.port, "local.example").unwrap()
+    let mut utf8 = Message.new(Mailbox.parse("a@example.test").unwrap(), "subject", "hello").unwrap()
+    utf8.add_to(Mailbox.parse("数学@example.test").unwrap()).unwrap()
+    let date = OffsetDateTime.from_unix_timestamp(0, 0).unwrap()
+    assert(client.send(&utf8, date).is_err())?
+    let mut mail = Message.new(Mailbox.parse("a@example.test").unwrap(), "subject", "hello").unwrap()
+    mail.add_to(Mailbox.parse("b@example.test").unwrap()).unwrap()
+    client.send(&mail, date).unwrap()
+    client.quit().unwrap()
+    assert_eq(server.finish().unwrap().len(), 1)?
+}
+
+test "SMTP parses multiline replies and dot-stuffs actual leading periods" {
+    let mut cursor = Cursor.from_text("250-test.example\r\n250 SMTPUTF8\r\n")
+    assert_eq(read_reply(&mut cursor).unwrap().code, 250)?
+    let mut malformed = Cursor.from_text("250-begin\r\n251 end\r\n")
+    assert(read_reply(&mut malformed).is_err())?
+    let mut sink = Cursor.empty()
+    write_data(&mut sink, ".first\r\n..second\r\nthird").unwrap()
+    assert_eq(String.from_utf8(sink.into_inner()).unwrap().as_str(), "..first\r\n...second\r\nthird\r\n.\r\n")?
+}

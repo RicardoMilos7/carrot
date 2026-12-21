@@ -49,6 +49,20 @@ AddressSanitizer reports (`spec/sanitizers.md`). The black-box check is
   fuzz target is not a conformance test — the conformance suite has no directive for it — and `carrot fuzz` is not
   part of `cargo test`.
 
+## Official format coverage (#612)
+
+[`tests/stage3_formats`](../tests/stage3_formats/) checks JSON, TOML, CBOR, and MessagePack round trips
+through a shared bounded record. `Gen.from_bytes` picks values from a small typed domain; the parser
+sees only the corresponding valid serialized documents, never raw fuzz input. The cases cover nested
+records, empty and nonempty lists, signed integer boundaries, and a vocabulary with Unicode and escaping.
+
+`carrot test --offline tests/stage3_formats` runs the same committed seeds and authored JSON/TOML
+fixtures on Linux, macOS, and Windows in debug and release. The weekly/manual Linux CI job also runs
+`bash .github/scripts/check-format-fuzz.sh` using the checkout compiler and Clang's libFuzzer runtime.
+That script stages the seeds in a temporary local corpus, exercises `--fuzz-replay`, and runs each target
+for 45 seconds with input size limited to 256 bytes. For a shorter local check, set `STAGE3_FUZZ_SECONDS=1`
+and point `CARROT` and `CARROT_CC` at a built compiler and Clang if they are not on their default paths.
+
 ## Tests
 
 | Behavior | Test |

@@ -1,0 +1,15 @@
+priv use std.io.IoError
+
+priv use tls.TlsError
+
+error enum EmailError : Debug {
+    Address "invalid email mailbox",
+    Header "invalid email header or attachment metadata",
+    Limit "email size or item limit exceeded",
+    Protocol "malformed SMTP response",
+    Rejected(u16) "SMTP server rejected the command ({0})",
+    Unsupported "SMTP server did not advertise the required extension",
+    Insecure "authenticated SMTP requires verified TLS",
+    Io(IoError) "SMTP I/O: {0}",
+    Tls(TlsError) "SMTP TLS: {0}",
+}

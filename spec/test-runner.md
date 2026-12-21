@@ -566,7 +566,13 @@ example is an ordinary program with no dispatcher to return an error.
 - **Fixtures (#1220):** `#[fixture]` / `#[fixture(name: "...")]` resolved by return type or `#[use_fixture("...")]`, recursive fixture dependencies with cycle detection, reverse-order `Drop` teardown, `Result`-returning fixture error reporting, and `std.testing` helpers `TempDir`, `FreePort`, `TestServer`, `EnvVar`. Session-scoped shared fixtures are intentionally not supported because tests run in isolated processes; use `#[before_all]` / `#[after_all]` with `CARROT_TEST_SHARED` instead.
 - **Tags, resources, and focus (#1221):** `#[tag("...")]` on tests, groups, and modules (`--tag`, `--exclude-tag`); `#[resource("name")]` and `#[resource("name", read: true)]` reader-writer lock scheduling; `#[only]` focus mode rejected under `--ci` / `CI=true`.
 - **Flaky tests & seeds (#1222):** `--repeat N`, `--repeat-until-fail`, `#[retries(n)]` reporting retry-passing tests as `flaky`, `--no-retries`, `--fail-on-flaky`, and `--seed <n>` exposed as `CARROT_TEST_SEED` / `testing.seed()`.
-- **Property tests (#1223):** `#[property(cases: N)]`, `std.testing.Gen`, and `interface Arbitrary` with `arbitrary` and `shrink` implementations.
+- **Property tests (#1223, #608):** `#[property(cases: N)]`, `std.testing.Gen`, and `interface Arbitrary` with
+  `arbitrary` and `shrink` implementations. `struct T : Arbitrary, Clone, Debug` and
+  `enum T : Arbitrary, Clone, Debug` derive the generator through field and variant reflection. The property runner
+  reports a failing case seed and a greedily reduced counterexample. It replays seeds saved in the source file's
+  sibling `regressions/` directory before trying new cases, even when the run's `--seed` changes.
+  `tests/m10_test_runner/property_derived.ct` exercises reflection; `carrot_test_driver check_testing_features`
+  checks a failing shrink and regression replay.
 - **Virtual time & deterministic exploration (#1224):** `#[virtual_time]` enabling instant virtual `Instant.now()` / `sleep` and `testing.advance(d)`; `#[deterministic(seed: n)]` with `--explore N`.
 - **Compile-fail tests (#1225):** `#[should_not_compile(code: "...", message: "...")]` checked independently via the compiler front end without breaking other tests.
 - **Mutation testing (#1226):** `carrot test --mutate` mutating checked TIR of user functions (excluding `#[no_mutate]`, std, and tests), with `--mutate-timeout`, `--format json`, and `--mutate-baseline` (`carrot_test_driver check_mutate`).
