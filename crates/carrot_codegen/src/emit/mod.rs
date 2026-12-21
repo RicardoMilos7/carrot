@@ -7,6 +7,7 @@ mod any;
 mod atomic;
 mod builtins;
 mod c_abi;
+mod carrot_abi;
 mod closure;
 pub(crate) use debug::DebugInfo;
 mod collections;

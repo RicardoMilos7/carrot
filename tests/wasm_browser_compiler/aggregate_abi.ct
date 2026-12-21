@@ -1,0 +1,89 @@
+// More than 1000 Wasm scalar leaves, but below the compiler's 1024-leaf
+// general legalization threshold. Exercise ownership through three call shapes.
+struct Packet {
+    words: [i32; 1008],
+    label: String,
+}
+
+Packet : Drop {
+    fn drop(&mut self) {
+        println("drop {}", self.label)
+    }
+}
+
+fn packet(label: str): Packet {
+    let mut words = [0; 1008]
+    words[0] = 4
+    words[1007] = 17
+    Packet { words, label: String.from(label) }
+}
+
+fn inspect(x: &Packet): i32 {
+    x.words[0] + x.words[1007]
+}
+
+fn direct(before: i32, x: Packet, after: i32): i32 {
+    before + inspect(&x) + after
+}
+
+interface Consumer {
+    fn consume(&self, x: Packet, extra: i32): i32
+}
+
+struct Offset {
+    base: i32,
+}
+
+Offset : Consumer {
+    fn consume(&self, x: Packet, extra: i32): i32 {
+        self.base + inspect(&x) + extra
+    }
+}
+
+// Keep each independent stack test within the default freestanding stack;
+// debug builds reserve argument/return storage for every call in a body.
+fn direct_case() {
+    assert_eq(direct(2, packet("direct"), 3), 26)
+}
+
+fn closure_case() {
+    let offset = 19
+    let consume = |x: Packet, extra: i32| inspect(&x) + offset + extra
+    assert_eq(consume(packet("closure"), 5), 45)
+}
+
+fn any_case() {
+    let dyn_consumer: any Consumer = Offset { base: 23 }
+    assert_eq(dyn_consumer.consume(packet("any"), 7), 51)
+}
+
+fn copy_case() {
+    // The closure takes a copy, not a mutable pointer into the original.
+    let mut data = [1; 1008]
+    data[1007] = 9
+    let last = |input: [i32; 1008]| {
+        let mut local = input
+        local[1007] = 12
+        local[0] + local[1007]
+    }
+    assert_eq(last(data), 13)
+    assert_eq(data[1007], 9)
+}
+
+fn wide_case() {
+    // Each i128 occupies two browser Wasm parameter slots when flattened.
+    // 505 raw LLVM leaves used to bypass the general legalization threshold.
+    let mut wide: [i128; 505] = [0; 505]
+    wide[504] = i128.MAX
+    let take_wide = |input: [i128; 505]| input[504]
+    assert_eq(take_wide(wide), i128.MAX)
+}
+
+fn main() {
+    direct_case()
+    closure_case()
+    any_case()
+    copy_case()
+    wide_case()
+    println("aggregate value ABI passed")
+}

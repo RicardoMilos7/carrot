@@ -112,7 +112,10 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             } else {
                 // The operator interfaces borrow `self` (OP8); a by-value receiver reads the place's value.
                 match (ptr, self.llvm_ty(&local.ty)) {
-                    (Some(ptr), Some(t)) => Some(self.builder.build_load(t, ptr, "").map_err(llvm_err)?.into()),
+                    (Some(ptr), Some(t)) => {
+                        let value = self.builder.build_load(t, ptr, "").map_err(llvm_err)?;
+                        Some(self.carrot_arg(value)?)
+                    }
                     _ => None,
                 }
             };

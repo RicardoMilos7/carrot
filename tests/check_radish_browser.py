@@ -14,10 +14,13 @@ from time import monotonic
 from check_radish_project import check_project
 from check_wasm import ROOT, describe, executable, require, run
 from check_wasm_browser_compiler import TARGET, in_browser
+from radish_browser.wasm_types import function_arities
 
 
 FIXTURES = ROOT / "tests" / "radish_browser"
 JS_PACKAGES = ("radish", "javascript")
+# Tight enough to expose aggregate scalarization long before V8 rejects it.
+MAX_WASM_PARAMS = 64
 GPU_PASSED = "Radish browser conformance passed: WebGPU, Canvas 2D, GPU absence and live device-loss fallback"
 CPU_PASSED = "Radish browser conformance passed: Canvas 2D, WebGPU unavailable (no GPU pass)"
 
@@ -104,6 +107,17 @@ def run_profile(cli, engine, browser, mode, root, env, require_webgpu):
     require(built.returncode == 0, f"annotated browser build failed\n{describe(built)}")
     elapsed = monotonic() - start
     require(artifact.with_suffix(".mjs").is_file(), f"no ES module emitted for {mode}")
+    try:
+        arities = function_arities(artifact.read_bytes())
+    except ValueError as error:
+        raise RuntimeError(f"{mode} Radish Wasm types: {error}") from error
+    require(arities, f"{mode} Radish Wasm has no function types")
+    largest = max(arities)
+    require(largest <= MAX_WASM_PARAMS,
+            f"{mode} Radish Wasm type {arities.index(largest)} has {largest} parameters "
+            f"(limit {MAX_WASM_PARAMS}); by-value aggregates must not flatten into many parameters")
+    print(f"{mode} Radish Wasm: {len(arities)} function types, at most {largest} parameters "
+          f"(budget {MAX_WASM_PARAMS})", flush=True)
     shutil.copyfile(FIXTURES / "browser.mjs", folder / "browser.mjs")
     copy_browser_packages(folder)
     (folder / "test-config.mjs").write_text(

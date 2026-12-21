@@ -10,6 +10,10 @@ python3 tests/check_radish_browser.py --carrot target/ci/carrot --require-webgpu
 ```
 
 This compiles a real Radish model/update/view program in debug and release.
+The fixture passes a 32-child column array by value and checks its rendered
+order and scroll extent. Before browser execution, every Wasm function type
+must stay within a fixed parameter budget, far below Chromium's 1,000-parameter
+limit. This catches accidental flattening of large aggregate arguments.
 The browser page checks actual canvas pixels, the default WebGPU path,
 explicit Canvas 2D, fallback without a GPU or when an adapter request is
 rejected, plus state-preserving fallback after destroying a real WebGPU device. It also checks named DOM

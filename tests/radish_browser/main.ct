@@ -52,14 +52,46 @@ Model : App<Message> {
             text<Message>(format("Name: {}", self.name).as_str()).live_region(),
             text<Message>(format("Submitted: {} {}", self.submitted, self.last_submitted).as_str()).live_region(),
             text<Message>(if self.timer_fired { "Timer settled" } else { "Timer pending" }).live_region(),
+            // Keep this a 32-element array passed by value. Flattening it
+            // into Wasm scalar parameters exceeds Chromium's function limit.
             scroll(column([
                     text<Message>("Scroll start").height(32.0),
                     text<Message>("Scroll line 2").height(32.0),
                     text<Message>("Scroll line 3").height(32.0),
                     text<Message>("Scroll line 4").height(32.0),
                     text<Message>("Scroll line 5").height(32.0),
+                    text<Message>("Scroll line 6").height(32.0),
+                    text<Message>("Scroll line 7").height(32.0),
+                    text<Message>("Scroll line 8").height(32.0),
+                    text<Message>("Scroll line 9").height(32.0),
+                    text<Message>("Scroll line 10").height(32.0),
+                    text<Message>("Scroll line 11").height(32.0),
+                    text<Message>("Scroll line 12").height(32.0),
+                    text<Message>("Scroll line 13").height(32.0),
+                    text<Message>("Scroll line 14").height(32.0),
+                    text<Message>("Scroll line 15").height(32.0),
+                    text<Message>("Scroll line 16").height(32.0),
+                    text<Message>("Scroll line 17").height(32.0),
+                    text<Message>("Scroll line 18").height(32.0),
+                    text<Message>("Scroll line 19").height(32.0),
+                    text<Message>("Scroll line 20").height(32.0),
+                    text<Message>("Scroll line 21").height(32.0),
+                    text<Message>("Scroll line 22").height(32.0),
+                    text<Message>("Scroll line 23").height(32.0),
+                    text<Message>("Scroll line 24").height(32.0),
+                    text<Message>("Scroll line 25").height(32.0),
+                    text<Message>("Scroll line 26").height(32.0),
+                    text<Message>("Scroll line 27").height(32.0),
+                    text<Message>("Scroll line 28").height(32.0),
+                    text<Message>("Scroll line 29").height(32.0),
+                    text<Message>("Scroll line 30").height(32.0),
+                    text<Message>("Scroll line 31").height(32.0),
                     text<Message>("Scroll end").height(32.0),
-                ])).named("Scrollable rows").key("scroll").width(270.0).height(70.0),
+                ]))
+                .named("Scrollable rows")
+                .key("scroll")
+                .width(270.0)
+                .height(70.0),
         ]).padding(10.0).spacing(5.0)
     }
 

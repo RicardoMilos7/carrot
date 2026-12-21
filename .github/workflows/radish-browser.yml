@@ -65,6 +65,8 @@ jobs:
           node-version: '24.24.0'
       - name: Verify the browser example capability helpers
         run: node --test tests/radish_browser/example_capabilities.mjs tests/radish_browser/announcements.test.mjs tests/radish_browser/share.mjs tests/radish_browser/rich-clipboard.test.mjs
+      - name: Verify the Wasm signature reader
+        run: python3 -m unittest discover -s tests/radish_browser -p test_wasm_types.py
       - name: Install compiler prerequisites
         run: |
           bash .github/scripts/retry.sh sudo apt-get update
