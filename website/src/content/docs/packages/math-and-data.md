@@ -296,7 +296,8 @@ fn main(): Result<()> {
 - [`blas`](/api/blas/index.html) — use an installed BLAS/LAPACK backend for supported dense operations.
   Choose a provider explicitly with `Blas.open_with(Provider.OpenBlas)` or
   `Provider.Accelerate` as appropriate. Consult the API and package README
-  for backend-specific support. Use
+  for backend-specific support. A shape mismatch returns a recoverable
+  error before any call into the native library. Use
   `vector_as_slice` to feed `math.Vector<N>` directly to a read-only BLAS
   operation, or `vector_from_math` and `vector_to_math<N>` to round-trip
   through a mutable buffer.

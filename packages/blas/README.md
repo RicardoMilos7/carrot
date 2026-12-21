@@ -34,7 +34,10 @@ fn product(): Result<()> {
   empty-slice pointers to the native implementation.
 - Both precisions support DOT, AXPY, SCAL, NRM2, ASUM, IAMAX, GEMV, GER,
   TRSV, GEMM, SYRK and TRSM. Use e.g. `gemm_f32` for the single-precision
-  entry point. Indices returned by IAMAX are zero-based.
+  entry point. Indices returned by IAMAX are zero-based and checked
+  against the input length. The safe API uses Accelerate's 32-bit return
+  ABI when it selects that framework; the generated raw IAMAX binding
+  targets OpenBLAS/Netlib's `size_t` ABI.
 - With [LAPACKE](https://www.netlib.org/lapack/lapacke.html) available,
   GESV solves and POTRF factors in place at both precisions. GETRF returns
   an owned LU with read-only factors and checked one-based row pivots.

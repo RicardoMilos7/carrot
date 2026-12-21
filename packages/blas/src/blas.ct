@@ -21,6 +21,8 @@ priv use std.target.{Arch, Os, arch, os}
 
 priv use matrix.vector_len
 
+priv const ACCELERATE_FRAMEWORK: str = "/System/Library/Frameworks/Accelerate.framework/Accelerate"
+
 /// Selects which triangle of a matrix a routine reads or writes. The other
 /// triangle is not a second copy of the input or output.
 ///
@@ -159,6 +161,14 @@ priv fn system_lapacke(): Option<Library> {
     Library.open_system("liblapacke.so.3").ok()
 }
 
+priv fn checked_iamax_index(index: usize, n: i32): Result<Option<usize>, BlasError> {
+    if index >= n as usize {
+        Result.Err(BlasError.Library("CBLAS IAMAX returned an index outside its input".to_string()))
+    } else {
+        Result.Ok(Option.Some(index))
+    }
+}
+
 priv fn validate_lp64(lib: &Library): Result<(), BlasError> {
     unsafe {
         let config_address = optional_symbol(lib, "openblas_get_config")
@@ -186,6 +196,10 @@ priv fn validate_lp64(lib: &Library): Result<(), BlasError> {
 struct Blas {
     priv library: Library,
     priv lapack: Option<Library>,
+    // Accelerate's CBLAS IAMAX returns a 32-bit LP64 integer rather than
+    // OpenBLAS/Netlib's size_t CBLAS_INDEX. Do not select by target alone:
+    // OpenBLAS is also supported on macOS.
+    priv accelerate_index: bool,
 }
 
 Blas {
@@ -228,8 +242,13 @@ Blas {
             if os != Os.MacOs {
                 return Result.Err(BlasError.Unavailable("Accelerate requires macOS".to_string()))
             }
-            let path = "/System/Library/Frameworks/Accelerate.framework/Accelerate"
-            return Result.Ok(Blas { library: Library.open(path).map_err(load_error)?, lapack: Option.None })
+            return Result.Ok(
+                Blas {
+                    library: Library.open(ACCELERATE_FRAMEWORK).map_err(load_error)?,
+                    lapack: Option.None,
+                    accelerate_index: true,
+                },
+            )
         }
         if provider == Provider.OpenBlas || provider == Provider.Auto {
             match openblas_library() {
@@ -241,7 +260,7 @@ Blas {
                     } else {
                         Option.None
                     }
-                    return Result.Ok(Blas { library, lapack })
+                    return Result.Ok(Blas { library, lapack, accelerate_index: false })
                 }
                 Result.Err(failure) => {
                     if provider == Provider.OpenBlas || os == Os.Windows {
@@ -257,7 +276,7 @@ Blas {
         }
         let library = Library.open_system("libblas.so.3").map_err(load_error)?
         validate_lp64(&library)?
-        Result.Ok(Blas { library, lapack: system_lapacke() })
+        Result.Ok(Blas { library, lapack: system_lapacke(), accelerate_index: false })
     }
 
     /// The absolute paths must identify trusted native libraries with the LP64 C ABI.
@@ -265,6 +284,9 @@ Blas {
     /// Loads a trusted LP64 CBLAS library from an absolute path, and optionally
     /// a separate LAPACKE library. Loading native code is unsafe: the path must be
     /// trusted and the library must implement the declared LP64 (not ILP64) ABI.
+    /// Except for Apple's canonical Accelerate framework path, CBLAS IAMAX
+    /// entries in the supplied library must return `size_t` as in OpenBLAS
+    /// and Netlib. Use `open_with(Provider.Accelerate)` for Accelerate.
     /// Relative paths are rejected rather than searched.
     ///
     /// ```carrot
@@ -281,7 +303,7 @@ Blas {
         } else {
             Option.None
         }
-        Result.Ok(Blas { library, lapack })
+        Result.Ok(Blas { library, lapack, accelerate_index: os == Os.MacOs && cblas == ACCELERATE_FRAMEWORK })
     }
 
     priv unsafe fn lapack_symbol(&self, name: str): Result<CPtr<CVoid>, BlasError> {
@@ -482,8 +504,19 @@ Blas {
         }
         unsafe {
             let address = self.library.symbol("cblas_idamax").map_err(load_error)?
-            let max_index = address as c fn(i32, CPtr<f64>, i32): usize
-            Result.Ok(Option.Some(max_index(n, (&x[0]) as CPtr<f64>, 1)))
+            let input = (&x[0]) as CPtr<f64>
+            let index = if self.accelerate_index {
+                let max_index = address as c fn(i32, CPtr<f64>, i32): i32
+                let index = max_index(n, input, 1)
+                if index < 0 {
+                    return Result.Err(BlasError.Library("CBLAS IAMAX returned a negative index".to_string()))
+                }
+                index as usize
+            } else {
+                let max_index = address as c fn(i32, CPtr<f64>, i32): usize
+                max_index(n, input, 1)
+            }
+            checked_iamax_index(index, n)
         }
     }
 
@@ -1343,8 +1376,19 @@ Blas {
         }
         unsafe {
             let address = self.library.symbol("cblas_isamax").map_err(load_error)?
-            let max_index = address as c fn(i32, CPtr<f32>, i32): usize
-            Result.Ok(Option.Some(max_index(n, (&x[0]) as CPtr<f32>, 1)))
+            let input = (&x[0]) as CPtr<f32>
+            let index = if self.accelerate_index {
+                let max_index = address as c fn(i32, CPtr<f32>, i32): i32
+                let index = max_index(n, input, 1)
+                if index < 0 {
+                    return Result.Err(BlasError.Library("CBLAS IAMAX returned a negative index".to_string()))
+                }
+                index as usize
+            } else {
+                let max_index = address as c fn(i32, CPtr<f32>, i32): usize
+                max_index(n, input, 1)
+            }
+            checked_iamax_index(index, n)
         }
     }
 

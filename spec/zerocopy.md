@@ -65,7 +65,8 @@ and socket paths from portable buffered transport.
 
 Verification: `carrot test packages/zerocopy` and the release variant cover
 byte-exact offset copies, forced fallback, EOF, cursor preservation, loopback
-transfer, EPIPE without process termination, clone independence after a
+transfer across multiple native submissions (including the 16 MiB Winsock
+boundary), EPIPE without process termination, clone independence after a
 write to the new file, refusing to replace an existing destination,
 pipe duplication and consumption, and a file–pipe–TCP loop through
 127.0.0.1. Tests inject native clone errors to exercise real fallback and

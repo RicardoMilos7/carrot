@@ -848,6 +848,52 @@ test "kernel sendfile transfers an offset range without changing the source curs
     assert_eq(source.seek(SeekFrom.Current(0))?, 2)?
 }
 
+// A repeating byte per 64-KiB source block detects a replayed or
+// incorrectly positioned native submission at the provider's chunk boundary.
+test "native sendfile preserves every byte across multiple native submissions" {
+    if os == Os.Linux || os == Os.MacOs || os == Os.Windows {
+        let temp = tempfile.TempDir.new()?
+        let path = temp.join("native-multi")
+        let blocks: usize = if os == Os.Windows { 257 } else { 17 }
+        let offset: u64 = 19
+        let sent_bytes = (blocks * CHUNK) as u64 - offset
+        let mut writer = File.create(path.as_str())?
+        for index in 0..blocks {
+            let block: [u8; CHUNK] = [(index % 251) as u8; CHUNK]
+            writer.write_all(block[0..CHUNK])?
+        }
+        writer.close()?
+        let mut source = File.open(path.as_str())?
+        let _ = source.seek(SeekFrom.Start(7))?
+        let listener = net.TcpListener.bind("127.0.0.1:0")?
+        let mut outgoing = TcpStream.connect(listener.local_addr()?.to_text().as_str())?
+        let (mut incoming, _) = listener.accept()?
+        let timeout = Option.Some(Duration.from_secs(10))
+        let reader = thread.spawn(|| {
+            incoming.set_read_timeout(timeout)
+            let mut observed: u64 = 0
+            let mut buf = List<u8>.with_capacity(CHUNK)
+            while observed < sent_bytes {
+                buf.clear()
+                let n = incoming.read(&mut buf, ((sent_bytes - observed) as usize).min(CHUNK)).unwrap()
+                assert(n > 0)
+                for byte in buf.iter() {
+                    let block = (observed + offset) / (CHUNK as u64)
+                    assert_eq(byte, (block % 251) as u8)
+                    observed += 1
+                }
+            }
+            // Keep the receiver live until the sender collects the final CQE.
+            (incoming, observed)
+        })
+        let actual = send_file_kernel(&mut outgoing, &mut source, offset, sent_bytes + 21, timeout)
+        let (_incoming, received) = reader.join()
+        assert_eq(received, sent_bytes)?
+        assert_eq(actual?, Transfer { bytes: sent_bytes, zero_copy: true })?
+        assert_eq(source.seek(SeekFrom.Current(0))?, 7)?
+    }
+}
+
 test "Windows kernel-send API completes a buffered small range before the peer reads" {
     if os == Os.Windows {
         let dir = tempfile.TempDir.new()?

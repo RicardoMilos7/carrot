@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check recorded USB descriptors and, on Unix, the synthetic libusb transport."""
+"""Check USB descriptors, synthetic transport, and an explicitly provisioned emulator."""
 
 import argparse
 import os
@@ -9,13 +9,44 @@ import subprocess
 import sys
 import tempfile
 
+from usb_emulator_gate import EmulatorMissing, find_gadget
+
 ROOT = Path(__file__).resolve().parents[1]
 SUFFIX = ".exe" if os.name == "nt" else ""
+
+
+def check_emulator(carrot, work, env, required):
+    try:
+        if sys.platform != "linux":
+            raise EmulatorMissing("dummy_hcd/g_zero is Linux-only")
+        if env.get("CARROT_TEST_USB_EMULATOR") != "1":
+            raise EmulatorMissing("CARROT_TEST_USB_EMULATOR=1 is not set")
+        gadget = find_gadget()
+    except EmulatorMissing as why:
+        if required:
+            raise SystemExit(f"FAIL required USB emulator: {why}") from why
+        print(f"SKIP USB emulator: {why}", flush=True)
+        return
+    except ValueError as why:
+        raise SystemExit(f"FAIL USB emulator setup: {why}") from why
+
+    fixture = Path(work) / "usb-virtual-gadget"
+    subprocess.run(
+        [carrot, "build", "--offline",
+         str(ROOT / "packages" / "usb" / "fixtures" / "virtual_gadget.ct"), "-o", str(fixture)],
+        cwd=work, env=env, check=True, timeout=180,
+    )
+    subprocess.run(
+        [str(fixture), gadget.controller, gadget.device, str(gadget.bus), str(gadget.address)],
+        cwd=work, env=env, check=True, timeout=30,
+    )
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--carrot", type=Path, default=ROOT / "target" / "ci" / f"carrot{SUFFIX}")
+    parser.add_argument("--require-emulator", action="store_true", help="fail if g_zero emulation cannot run")
+    parser.add_argument("--emulator-only", action="store_true", help="run only the Linux emulation gate")
     args = parser.parse_args()
     carrot = str(args.carrot.resolve())
     selected = os.environ.get("CARROT_TEST_USB") or os.environ.get("BURDIN_TEST_USB")
@@ -26,6 +57,9 @@ def main():
             "CARROT_PACKAGES": str(ROOT / "packages"),
             "CARROT_TARGET_DIR": str(Path(work) / "target"),
         }
+        if args.emulator_only:
+            check_emulator(carrot, work, env, args.require_emulator)
+            return
         for flags in ([], ["--release"]):
             subprocess.run(
                 [carrot, "test", "--offline", "--lib", "-j1", *flags, "packages/usb"],
@@ -48,6 +82,7 @@ def main():
             subprocess.run([str(fixture), selected], cwd=work, env=env, check=True, timeout=20)
         else:
             print("SKIP hardware: CARROT_TEST_USB was not set.")
+        check_emulator(carrot, work, env, args.require_emulator)
     print("USB descriptor and selected transport checks passed.")
 
 

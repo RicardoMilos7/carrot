@@ -59,12 +59,16 @@ emulation or a class driver.
   error and a failed reattach leaves its ownership record intact.
   Other platforms return Unsupported; claims never detach automatically.
 - **USB9. Not shipped.** Continuous isochronous streaming and automatic
-  driver switching are outside this batch API. No real device is used
-  in verification.
+  driver switching are outside this batch API. The default verification
+  opens neither a physical device nor an emulated gadget.
 
 Verification: `python3 tests/check_usb.py --carrot /path/to/carrot` runs the
 portable parser suite in debug and release, including recorded keyboard, flash
 storage and composite audio configurations. The [fixture sources](../packages/usb/src/descriptor_fixtures/README.md)
 document the capture provenance. On Linux and macOS the same gate runs the
 synthetic native transport, events, overflow, terminal errors, and lifetime
-checks. There is no physical USB enumeration or transfer in this gate.
+checks. There is no physical USB enumeration or transfer in the default gate.
+A separately provisioned Linux runner can opt in to the dummy_hcd/g_zero
+control and bulk fixture with `CARROT_TEST_USB_EMULATOR=1`; use
+`--require-emulator` to make missing provisioning fail. The runner neither
+loads modules nor operates on physical devices.

@@ -68,6 +68,27 @@ connect only one matching test peripheral. The test reads the device and
 first configuration descriptors. It never changes configurations, claims
 interfaces, detaches drivers, resets devices, or sends output data.
 
+### Linux virtual Gadget Zero
+
+On a disposable Linux runner that already has the `dummy_hcd` host
+controller and the standard `g_zero` gadget loaded, give the runner account
+access to the virtual USB device node, then run:
+
+    CARROT_TEST_USB_EMULATOR=1 python3 tests/check_usb.py --carrot /path/to/carrot --emulator-only --require-emulator
+
+The check selects exactly one virtual `0525:a4a0` Gadget Zero from the kernel's
+bound `dummy_hcd` sysfs topology, not from VID:PID alone. It verifies
+descriptors, the source/sink control write and read-back, and bulk loopback
+on the loopback configuration. It attempts to restore the initial
+configuration, never detaches a driver, and never starts or provisions
+the emulator. Use an isolated, unshared fixture so no other client issues
+control requests or claims the loopback interface during the exchange.
+
+The ordinary verification command reports a skip unless explicitly enabled;
+`--require-emulator` turns absent provisioning into a failure. A configured
+fixture's build, permission, descriptor or transfer error fails the check.
+`python3 tests/test_usb_emulator_gate.py` tests selection without touching USB.
+
 The mock exercises transport and hotplug from a single task worker. It also
 checks the isochronous ABI, read/write and per-packet results, cancellation
 and transfer ownership, and Linux kernel-driver restore order. It also
