@@ -50,13 +50,17 @@ export CARROT_JOBS="${CARROT_JOBS:-1}"
 "$compiler" -std=gnu11 -O2 -Wall -Wextra -Werror -pthread -I"$header_dir" \
     packages/miniaudio/tests/capture_ring.c "${platform[@]}" -o "$scratch/capture-ring"
 "$scratch/capture-ring"
+fixture_paths=("$root/packages/miniaudio/tests/fixture.wav" "$root/packages/miniaudio/tests/fixture.flac")
+require_exact_teardown() {
+    printf '%s\n' 'miniaudio native teardown: every decoder, device and context closed exactly once' | cmp - "$scratch/actual"
+}
+
 run_teardown() {
     local bridge=$1
     shift
     "$carrot" run --offline "$@" packages/miniaudio/examples/lifetimes.ct -- \
-        "$bridge" "$root/packages/miniaudio/tests/fixture.wav" \
-        "$root/packages/miniaudio/tests/fixture.flac" > "$scratch/actual"
-    printf '%s\n' 'miniaudio native teardown: every decoder, device and context closed exactly once' | cmp - "$scratch/actual"
+        "$bridge" "${fixture_paths[@]}" > "$scratch/actual"
+    require_exact_teardown
 }
 
 for profile in debug release; do
@@ -88,11 +92,17 @@ if [[ -n $sanitize ]]; then
     "$sanitizer_cc" -std=gnu11 -O1 -g -Wall -Wextra -Werror -fno-omit-frame-pointer -fsanitize=address \
         "${shared[@]}" -DCMA_TEST_LIFETIMES -I"$header_dir" \
         packages/miniaudio/native/bridge.c "${platform[@]}" -o "$scratch/libminiaudio-sanitized.$suffix"
+    # Build into a distinct target/output directory: a prior ordinary
+    # run must not supply the executable to an instrumented bridge.
+    CARROT_CC="$sanitizer_cc" CARROT_TARGET_DIR="$scratch/sanitized-target" \
+        "$carrot" build --offline --sanitize=address packages/miniaudio/examples/lifetimes.ct \
+        -o "$scratch/lifetimes-sanitized"
     # In leak mode a blocked runtime or a leak must fail this check, not
     # silently fall back to address-only instrumentation.
     ASAN_OPTIONS="detect_leaks=$detect_leaks:halt_on_error=1:allocator_may_return_null=1" \
-        LSAN_OPTIONS=exitcode=23 CARROT_CC="$sanitizer_cc" \
-        run_teardown "$scratch/libminiaudio-sanitized.$suffix" --sanitize=address
+        LSAN_OPTIONS=exitcode=23 "$scratch/lifetimes-sanitized" \
+        "$scratch/libminiaudio-sanitized.$suffix" "${fixture_paths[@]}" > "$scratch/actual"
+    require_exact_teardown
     if [[ $detect_leaks == 1 ]]; then
         echo 'miniaudio native Null teardown passed under AddressSanitizer and LeakSanitizer'
     else
