@@ -7,8 +7,9 @@ separately installed LAPACKE alongside either CBLAS provider. On macOS,
 an explicitly selected OpenBLAS can use the separate Homebrew LAPACK keg
 for LAPACKE if needed. On macOS with the modern Accelerate LAPACK
 interface, the system framework can run GESV, reusable LU (GETRF /
-GETRS), inverse and determinant, Cholesky (POTRF / POTRS), QR (GEQRF) and
-least squares (GELS) without another library.
+GETRS), inverse and determinant, Cholesky (POTRF / POTRS), QR (GEQRF),
+least squares (GELS) and eigenvalue routines (SYEV / GEEV) without
+another library. Use LAPACKE for the thin SVD (GESDD).
 Choose an installed backend with
 `Blas.open_with(Provider.OpenBlas)`, `Provider.Accelerate`, or
 `Provider.System`. An explicit choice never substitutes another CBLAS
@@ -91,7 +92,7 @@ Run `python3 tests/check_blas.py --provider openblas --feature-default`
 from the repository root to require native OpenBLAS and LAPACKE in
 both profiles, including strided views and thread controls. On macOS,
 `--provider accelerate --feature-default` independently
-tests Apple CBLAS and its native solve, LU, inverse, Cholesky and QR subset. Neither pinned check accepts a fallback
+tests Apple CBLAS and its native solve, factorization, and eigenvalue subset. Neither pinned check accepts a fallback
 or skipped case. For a trusted Windows DLL outside System32,
 `--provider openblas --cblas C:/absolute/path/libopenblas.dll` verifies
 that exact file instead of the default lookup. See

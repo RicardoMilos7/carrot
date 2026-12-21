@@ -26,11 +26,11 @@ CBLAS = {
 LAPACKE = {
     "NumPy SciPy LAPACKE oracle f32",
     "NumPy SciPy LAPACKE oracle f64",
-    "native LAPACKE eigenvalue routines cover symmetric and conjugate pairs",
     "native LAPACKE thin SVD reconstructs tall and wide matrices",
     "native LAPACKE factorizations leave borrowed padding and exterior intact",
 }
 SHARED_LAPACK = {
+    "native LAPACK eigenvalue routines cover symmetric and conjugate pairs",
     "native LAPACK dense and least-squares solves honor borrowed offsets",
     "native LAPACK least squares and transposed minimum norm have known solutions",
     "native LAPACK QR returns checked Householder storage",

@@ -219,8 +219,10 @@ test "native LAPACK least squares and transposed minimum norm have known solutio
     pass_env("CARROT_TEST_BLAS_CBLAS"),
     pass_env("CARROT_TEST_BLAS_LAPACKE"),
 ]
-test "native LAPACKE eigenvalue routines cover symmetric and conjugate pairs" {
-    let blas = open_lapack("LAPACKE_dgeev") orelse return skip("LP64 LAPACKE is unavailable")
+test "native LAPACK eigenvalue routines cover symmetric and conjugate pairs" {
+    let blas =
+        open_shared_lapack("LAPACKE_dgeev", "dgeev$NEWLAPACK")
+        orelse return skip("required LP64 LAPACK routines unavailable")
     let row = Layout.new(2, 2, 3, Order.RowMajor)?
     let mut a = Matrix.from_list(row, List.from([2.0, 1.0, 94.0, 1.0, 2.0]))?
     let values = blas.syev(Triangle.Upper, &mut a, true)?
@@ -247,6 +249,54 @@ test "native LAPACKE eigenvalue routines cover symmetric and conjugate pairs" {
     let spectrum32 = blas.geev_f32(&mut rotation32)?
     assert((spectrum32.imag[0].abs() - 1.0).abs() < 0.00001)?
     assert((spectrum32.imag[0] + spectrum32.imag[1]).abs() < 0.00001)?
+    let symmetric: [f64; 9] = [4.0, 1.0, 2.0, 1.0, 3.0, 0.0, 2.0, 0.0, 2.0]
+    for order in [Order.RowMajor, Order.ColumnMajor] {
+        let padded = Layout.new(3, 3, 4, order)?
+        for triangle in [Triangle.Lower, Triangle.Upper] {
+            // Poison the unselected triangle with valid but wrong data. A
+            // layout/triangle bug must change the computed eigenpairs.
+            let mut wide = Matrix<f64>.filled(padded, 99.0)?
+            let mut narrow = Matrix<f32>.filled(padded, 99.0)?
+            for r in 0 as usize..3 {
+                for c in 0 as usize..3 {
+                    if (triangle == Triangle.Upper && c >= r) || (triangle == Triangle.Lower && r >= c) {
+                        let value = symmetric[3 * r + c]
+                        assert(wide.set(r, c, value))?
+                        assert(narrow.set(r, c, value as f32))?
+                    }
+                }
+            }
+            let values = blas.syev(triangle, &mut wide, true)?
+            let values32 = blas.syev_f32(triangle, &mut narrow, true)?
+            assert(values[0] < values[1] && values[1] < values[2])?
+            assert((values[0] + values[1] + values[2] - 9.0).abs() < 1e-12)?
+            assert((values[0] * values[1] * values[2] - 10.0).abs() < 1e-11)?
+            // Residuals on a 3x3 with a non-symmetric eigenvector basis catch
+            // a column/row switch that the 2x2 signs alone cannot guarantee.
+            for c in 0 as usize..3 {
+                assert((values[c] - values32[c] as f64).abs() < 2e-5)?
+                let mut norm: f64 = 0.0
+                for r in 0 as usize..3 {
+                    let v = wide.get(r, c).unwrap()
+                    let v32 = narrow.get(r, c).unwrap() as f64
+                    norm = norm + v * v
+                    let mut product: f64 = 0.0
+                    let mut product32: f64 = 0.0
+                    for j in 0 as usize..3 {
+                        product = product + symmetric[3 * r + j] * wide.get(j, c).unwrap()
+                        product32 = product32 + symmetric[3 * r + j] * narrow.get(j, c).unwrap() as f64
+                    }
+                    assert((product - values[c] * v).abs() < 1e-12)?
+                    assert((product32 - values32[c] as f64 * v32).abs() < 2e-5)?
+                }
+                assert((norm - 1.0).abs() < 1e-12)?
+            }
+            assert_eq(wide.storage()[3], 99.0)?
+            assert_eq(wide.storage()[7], 99.0)?
+            assert_eq(narrow.storage()[3], 99.0 as f32)?
+            assert_eq(narrow.storage()[7], 99.0 as f32)?
+        }
+    }
 }
 
 #[

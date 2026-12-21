@@ -1,6 +1,6 @@
 //! Workspace-query Accelerate LAPACK routines over checked matrix windows.
 priv use accelerate.{accelerate_info, pack_columns, unpack_columns, workspace_length}
-priv use blas.Blas
+priv use blas.{Blas, Triangle}
 priv use matrix.{BlasError, Order, Transpose}
 priv use view.MatrixViewMut
 
@@ -140,6 +140,121 @@ Blas {
                         (&lda) as CPtr<i32>,
                         right,
                         (&ldb) as CPtr<i32>,
+                        work,
+                        len,
+                        status,
+                    )
+                })
+            })?
+            Result.Ok(accelerate_info(info))
+        }
+    }
+    priv fn accelerate_syev<T: Copy>(
+        &self,
+        name: str,
+        triangle: Triangle,
+        vectors: bool,
+        a: &mut MatrixViewMut<T>,
+        values: &mut List<T>,
+        zero: T,
+        real: Fn(T): f64,
+    ): Result<i32, BlasError> {
+        let n = a.layout().rows() as i32
+        let minimum = (n as i64 * 3 - 1).max(1)
+        if minimum > i32.MAX as i64 {
+            return Result.Err(BlasError.Workspace)
+        }
+        let job = if vectors { 86 as CChar } else { 78 as CChar } // V or N
+        let uplo = if triangle == Triangle.Upper { 85 as CChar } else { 76 as CChar } // U or L
+        unsafe {
+            let native = self.lapack_symbol(name)? as c fn(
+                CPtr<CChar>,
+                CPtr<CChar>,
+                CPtr<i32>,
+                CPtr<T>,
+                CPtr<i32>,
+                CPtr<T>,
+                CPtr<T>,
+                CPtr<i32>,
+                CPtr<i32>,
+            )
+            let spectrum = (&mut values[0]) as CPtr<T>
+            // Keep column eigenvectors in logical order when copying the
+            // overwritten row-major window back to its owner.
+            let info = column_matrix(a, |data: CPtr<T>, lda: i32|: Result<i32, BlasError> {
+                run_workspace(minimum as i32, zero, real, |work: CPtr<T>, len: CPtr<i32>, status: CPtr<i32>| {
+                    native(
+                        (&job) as CPtr<CChar>,
+                        (&uplo) as CPtr<CChar>,
+                        (&n) as CPtr<i32>,
+                        data,
+                        (&lda) as CPtr<i32>,
+                        spectrum,
+                        work,
+                        len,
+                        status,
+                    )
+                })
+            })?
+            Result.Ok(accelerate_info(info))
+        }
+    }
+
+    priv fn accelerate_geev<T: Copy>(
+        &self,
+        name: str,
+        a: &mut MatrixViewMut<T>,
+        re: &mut List<T>,
+        im: &mut List<T>,
+        zero: T,
+        real: Fn(T): f64,
+    ): Result<i32, BlasError> {
+        let n = a.layout().rows() as i32
+        let minimum = (n as i64 * 3).max(1)
+        if minimum > i32.MAX as i64 {
+            return Result.Err(BlasError.Workspace)
+        }
+        let job = 78 as CChar // N: neither left nor right eigenvectors are requested.
+        let stride: i32 = 1
+        let mut unused_left = zero
+        let mut unused_right = zero
+        unsafe {
+            let native = self.lapack_symbol(name)? as c fn(
+                CPtr<CChar>,
+                CPtr<CChar>,
+                CPtr<i32>,
+                CPtr<T>,
+                CPtr<i32>,
+                CPtr<T>,
+                CPtr<T>,
+                CPtr<T>,
+                CPtr<i32>,
+                CPtr<T>,
+                CPtr<i32>,
+                CPtr<T>,
+                CPtr<i32>,
+                CPtr<i32>,
+            )
+            let out_real = (&mut re[0]) as CPtr<T>
+            let out_imag = (&mut im[0]) as CPtr<T>
+            // Valid distinct scalars keep the unused outputs non-null. The
+            // documented N flag guarantees neither scalar is referenced.
+            let left = (&mut unused_left) as CPtr<T>
+            let right = (&mut unused_right) as CPtr<T>
+            let info = column_matrix(a, |data: CPtr<T>, lda: i32|: Result<i32, BlasError> {
+                run_workspace(minimum as i32, zero, real, |work: CPtr<T>, len: CPtr<i32>, status: CPtr<i32>| {
+                    native(
+                        (&job) as CPtr<CChar>,
+                        (&job) as CPtr<CChar>,
+                        (&n) as CPtr<i32>,
+                        data,
+                        (&lda) as CPtr<i32>,
+                        out_real,
+                        out_imag,
+                        left,
+                        (&stride) as CPtr<i32>,
+                        right,
+                        (&stride) as CPtr<i32>,
                         work,
                         len,
                         status,

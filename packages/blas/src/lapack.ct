@@ -1136,7 +1136,7 @@ Blas {
     /// Double-precision: Returns ascending eigenvalues of a real symmetric matrix, reading the chosen
     /// triangle of A. A is overwritten; when `vectors` is true, it contains the eigenvectors
     /// as columns in the same order as the returned eigenvalues.
-    /// Requires a native LP64 LAPACKE provider for nonempty input.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, Matrix, Triangle}
@@ -1158,7 +1158,7 @@ Blas {
     /// `f64`: Returns ascending symmetric eigenvalues from a borrowed matrix
     /// window. As in the owned method, the input is overwritten; requesting
     /// vectors places them in the input window's columns.
-    /// Requires LAPACKE for nonempty input.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order, Triangle}
@@ -1185,6 +1185,20 @@ Blas {
             return Result.Ok(values)
         }
         values.resize(n, 0.0)
+        if self.needs_accelerate_lapack() {
+            status(
+                self.accelerate_syev(
+                    "dsyev$NEWLAPACK",
+                    triangle,
+                    vectors,
+                    a,
+                    &mut values,
+                    0.0 as f64,
+                    |size: f64|: f64 { size as f64 },
+                )?,
+            )?
+            return Result.Ok(values)
+        }
         let job: u8 = if vectors { 86 } else { 78 }
         unsafe {
             let native = self.lapack_symbol("LAPACKE_dsyev")? as c fn(i32, u8, u8, i32, CPtr<f64>, i32, CPtr<f64>): i32
@@ -1207,7 +1221,7 @@ Blas {
     /// A is overwritten. Nonreal conjugate pairs are adjacent in native order.
     /// Double-precision: Returns eigenvalues of square real A without computing eigenvectors.
     /// A is overwritten. Nonreal conjugate pairs are adjacent in native order.
-    /// Requires a native LP64 LAPACKE provider for nonempty input.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, Matrix}
@@ -1229,7 +1243,7 @@ Blas {
 
     /// `f64`: Returns real and imaginary parts of the general eigenvalues
     /// of the borrowed square matrix. The input window is overwritten.
-    /// Requires LAPACKE for nonempty input.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order}
@@ -1255,6 +1269,19 @@ Blas {
         }
         real.resize(n, 0.0)
         imag.resize(n, 0.0)
+        if self.needs_accelerate_lapack() {
+            status(
+                self.accelerate_geev(
+                    "dgeev$NEWLAPACK",
+                    a,
+                    &mut real,
+                    &mut imag,
+                    0.0 as f64,
+                    |size: f64|: f64 { size as f64 },
+                )?,
+            )?
+            return Result.Ok(Eigenvalues { real, imag })
+        }
         let mut unused_left: f64 = 0.0
         let mut unused_right: f64 = 0.0
         unsafe {
@@ -1664,7 +1691,7 @@ Blas {
     /// Single-precision: Returns ascending eigenvalues of a real symmetric matrix, reading the chosen
     /// triangle of A. A is overwritten; when `vectors` is true, it contains the eigenvectors
     /// as columns in the same order as the returned eigenvalues.
-    /// Requires a native LP64 LAPACKE provider for nonempty input.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, Matrix, Triangle}
@@ -1686,7 +1713,7 @@ Blas {
     /// `f32`: Returns ascending symmetric eigenvalues from a borrowed matrix
     /// window. As in the owned method, the input is overwritten; requesting
     /// vectors places them in the input window's columns.
-    /// Requires LAPACKE for nonempty input.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order, Triangle}
@@ -1713,6 +1740,20 @@ Blas {
             return Result.Ok(values)
         }
         values.resize(n, 0.0)
+        if self.needs_accelerate_lapack() {
+            status(
+                self.accelerate_syev(
+                    "ssyev$NEWLAPACK",
+                    triangle,
+                    vectors,
+                    a,
+                    &mut values,
+                    0.0 as f32,
+                    |size: f32|: f64 { size as f64 },
+                )?,
+            )?
+            return Result.Ok(values)
+        }
         let job: u8 = if vectors { 86 } else { 78 }
         unsafe {
             let native = self.lapack_symbol("LAPACKE_ssyev")? as c fn(i32, u8, u8, i32, CPtr<f32>, i32, CPtr<f32>): i32
@@ -1735,7 +1776,7 @@ Blas {
     /// A is overwritten. Nonreal conjugate pairs are adjacent in native order.
     /// Single-precision: Returns eigenvalues of square real A without computing eigenvectors.
     /// A is overwritten. Nonreal conjugate pairs are adjacent in native order.
-    /// Requires a native LP64 LAPACKE provider for nonempty input.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, Matrix}
@@ -1757,7 +1798,7 @@ Blas {
 
     /// `f32`: Returns real and imaginary parts of the general eigenvalues
     /// of the borrowed square matrix. The input window is overwritten.
-    /// Requires LAPACKE for nonempty input.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order}
@@ -1783,6 +1824,19 @@ Blas {
         }
         real.resize(n, 0.0)
         imag.resize(n, 0.0)
+        if self.needs_accelerate_lapack() {
+            status(
+                self.accelerate_geev(
+                    "sgeev$NEWLAPACK",
+                    a,
+                    &mut real,
+                    &mut imag,
+                    0.0 as f32,
+                    |size: f32|: f64 { size as f64 },
+                )?,
+            )?
+            return Result.Ok(Eigenvalues { real, imag })
+        }
         let mut unused_left: f32 = 0.0
         let mut unused_right: f32 = 0.0
         unsafe {
