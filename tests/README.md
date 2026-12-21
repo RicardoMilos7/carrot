@@ -343,7 +343,11 @@ The runner expects the driver contract summarized at the top of `tests/driver/sr
 `path:LINE:COL: error[E0000]: message`, and a `test result: N passed, M failed` line plus `FAIL <name>` lines from
 `carrot test`. If the real driver differs, change the section marked in that file. The exit code is 0 only when every
 test passes. The runner runs tests in parallel by default; `-j N` sets the worker count, and results are printed in
-the same order either way.
+the same order either way. Each compile it starts gets `CARROT_JOBS` set to the CPU count divided among the workers (at
+least 1), so the builds together use as many threads as there are CPUs; a `CARROT_JOBS` already in the environment is
+passed through unchanged. Without the division, four release builds of the large `s3_ui` programs at four threads each
+ran a 4-CPU, 16 GB CI runner out of memory. With `-v`, each test's start and end, with its time, also go to standard
+error as they happen, so a run that is killed still shows which tests were running.
 
 ### All Python test scripts migrated (issue #1446)
 
