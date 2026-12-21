@@ -1,0 +1,571 @@
+//! Bounded JSON-RPC 2.0 messages and Content-Length transport framing.
+
+priv use std.io.IoError
+
+priv use json.{Document, Limits, Number, Value, ValueKind}
+
+const PARSE_ERROR: i64 = -32700
+const INVALID_REQUEST: i64 = -32600
+const METHOD_NOT_FOUND: i64 = -32601
+const INVALID_PARAMS: i64 = -32602
+const INTERNAL_ERROR: i64 = -32603
+const MAX_FRAME: usize = 1048576
+priv const MAX_HEADER: usize = 4096
+priv const MAX_PENDING: usize = 1024
+
+/// Protocol and transport errors. Peer error responses use RpcError instead.
+error enum Error : Clone, Eq, Debug {
+    InvalidMessage "invalid JSON-RPC message",
+    InvalidFrame "invalid Content-Length frame",
+    TooLarge "JSON-RPC frame exceeds the configured byte limit",
+    TooManyPending "too many JSON-RPC calls pending",
+    UnknownId "response ID is not pending",
+    Io(IoError) "JSON-RPC I/O: {0}",
+}
+
+enum Id : Clone, Eq, Debug {
+    Null,
+    Text(String),
+    Numeric(Number),
+}
+
+struct Request : Clone, Eq, Debug {
+    method: String,
+    params: Option<Value>,
+    // None is a notification; Some(Null) is a call with an explicit null ID.
+    id: Option<Id>,
+}
+
+struct RpcError : Clone, Eq, Debug {
+    code: i64,
+    message: String,
+    data: Option<Value>,
+}
+
+RpcError {
+    fn new(code: i64, message: str): RpcError {
+        RpcError { code, message: message.to_string(), data: Option.None }
+    }
+}
+
+struct Response : Clone, Eq, Debug {
+    id: Id,
+    outcome: Result<Value, RpcError>,
+}
+
+priv fn checked_id(value: Value): Result<Id, Error> {
+    match value {
+        Value.Null => Result.Ok(Id.Null),
+        Value.String(text) => Result.Ok(Id.Text(text)),
+        Value.Number(number) => Result.Ok(Id.Numeric(number)),
+        _ => Result.Err(Error.InvalidMessage),
+    }
+}
+
+priv fn checked_params(params: &Option<Value>): Result<(), Error> {
+    match *params {
+        Option.Some(value) => {
+            if value.kind() != ValueKind.Array && value.kind() != ValueKind.Object {
+                return Result.Err(Error.InvalidMessage)
+            }
+        }
+        Option.None => {}
+    }
+    Result.Ok(())
+}
+
+priv fn version_ok(root: &Value): bool {
+    if let Option.Some(value) = root.get("jsonrpc") {
+        value.as_str() == Option.Some("2.0")
+    } else {
+        false
+    }
+}
+
+priv fn request_from(root: &Value): Result<Request, Error> {
+    if !version_ok(root) || root.get("result").is_some() || root.get("error").is_some() {
+        return Result.Err(Error.InvalidMessage)
+    }
+    let method = root.get("method") orelse return Result.Err(Error.InvalidMessage)
+    let name = method.as_str() orelse return Result.Err(Error.InvalidMessage)
+    let params = root.get("params")
+    checked_params(&params)?
+    let id = match root.get("id") {
+        Option.Some(value) => Option.Some(checked_id(value)?),
+        Option.None => Option.None,
+    }
+    Result.Ok(Request { method: name.to_string(), params, id })
+}
+
+priv fn document(source: str): Result<Document, Error> {
+    if source.len() > MAX_FRAME {
+        return Result.Err(Error.TooLarge)
+    }
+    Document.parse_with_limits(source, Limits.new(MAX_FRAME, 64, 65536)).map_err(|_| Error.InvalidMessage)
+}
+
+fn parse_request(source: str): Result<Request, Error> {
+    let doc = document(source)?
+    request_from(doc.root())
+}
+
+fn parse_response(source: str): Result<Response, Error> {
+    let doc = document(source)?
+    let root = doc.root()
+    if !version_ok(root) || root.get("method").is_some() {
+        return Result.Err(Error.InvalidMessage)
+    }
+    let id = checked_id(root.get("id") orelse return Result.Err(Error.InvalidMessage))?
+    let outcome: Result<Value, RpcError> = match (root.get("result"), root.get("error")) {
+        (Option.Some(value), Option.None) => Result.Ok(value),
+        (Option.None, Option.Some(value)) => {
+            let code = value.get("code") orelse return Result.Err(Error.InvalidMessage)
+            let number = code.as_number() orelse return Result.Err(Error.InvalidMessage)
+            let code = number.as_i64() orelse return Result.Err(Error.InvalidMessage)
+            let text = value.get("message") orelse return Result.Err(Error.InvalidMessage)
+            let message = text.as_str() orelse return Result.Err(Error.InvalidMessage)
+            Result.Err(RpcError { code, message: message.to_string(), data: value.get("data") })
+        }
+        _ => return Result.Err(Error.InvalidMessage),
+    }
+    Result.Ok(Response { id, outcome })
+}
+
+priv fn quoted(out: &mut String, text: &String): Result<(), Error> {
+    let value = json.to_string(text).map_err(|_| Error.InvalidMessage)?
+    if out.len() > MAX_FRAME || value.len() > MAX_FRAME - out.len() {
+        return Result.Err(Error.TooLarge)
+    }
+    out.push_str(value.as_str())
+    Result.Ok(())
+}
+
+priv fn append_value(out: &mut String, value: &Value, depth: usize): Result<(), Error> {
+    if depth > 64 || out.len() >= MAX_FRAME {
+        return Result.Err(Error.TooLarge)
+    }
+    match *value {
+        Value.Null => out.push_str("null"),
+        Value.Bool(bit) => out.push_str(if bit { "true" } else { "false" }),
+        Value.Number(number) => out.push_str(number.text()),
+        Value.String(text) => quoted(out, &text)?,
+        Value.Array(items) => {
+            out.push('[')
+            for i in 0..items.len() {
+                if i > 0 {
+                    out.push(',')
+                }
+                append_value(out, &items[i], depth + 1)?
+            }
+            out.push(']')
+        }
+        Value.Object(entries) => {
+            out.push('{')
+            for i in 0..entries.len() {
+                if i > 0 {
+                    out.push(',')
+                }
+                quoted(out, &entries[i].0)?
+                out.push(':')
+                append_value(out, &entries[i].1, depth + 1)?
+            }
+            out.push('}')
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn append_id(out: &mut String, id: &Id): Result<(), Error> {
+    match *id {
+        Id.Null => out.push_str("null"),
+        Id.Text(text) => quoted(out, &text)?,
+        Id.Numeric(number) => out.push_str(number.text()),
+    }
+    Result.Ok(())
+}
+
+Request {
+    fn encode(&self): Result<String, Error> {
+        checked_params(&self.params)?
+        let mut out = r#"{"jsonrpc":"2.0","method":"#.to_string()
+        quoted(&mut out, &self.method)?
+        if let Option.Some(params) = self.params {
+            out.push_str(r#","params":"#)
+            append_value(&mut out, &params, 0)?
+        }
+        if let Option.Some(id) = self.id {
+            out.push_str(r#","id":"#)
+            append_id(&mut out, &id)?
+        }
+        out.push('}')
+        if out.len() > MAX_FRAME {
+            return Result.Err(Error.TooLarge)
+        }
+        Result.Ok(out)
+    }
+}
+
+Response {
+    fn encode(&self): Result<String, Error> {
+        let mut out = r#"{"jsonrpc":"2.0""#.to_string()
+        match self.outcome {
+            Result.Ok(value) => {
+                out.push_str(r#","result":"#)
+                append_value(&mut out, &value, 0)?
+            }
+            Result.Err(fault) => {
+                out.push_str(r#","error":{"code":"#)
+                out.push_str(fault.code.to_string().as_str())
+                out.push_str(r#","message":"#)
+                quoted(&mut out, &fault.message)?
+                if let Option.Some(data) = fault.data {
+                    out.push_str(r#","data":"#)
+                    append_value(&mut out, &data, 0)?
+                }
+                out.push('}')
+            }
+        }
+        out.push_str(r#","id":"#)
+        append_id(&mut out, &self.id)?
+        out.push('}')
+        if out.len() > MAX_FRAME {
+            return Result.Err(Error.TooLarge)
+        }
+        Result.Ok(out)
+    }
+}
+
+priv fn failure(code: i64, message: str): Option<Response> {
+    Option.Some(Response { id: Id.Null, outcome: Result.Err(RpcError.new(code, message)) })
+}
+
+/// The application owns the method registry and request validation.
+interface Handler {
+    fn call(&mut self, method: str, params: Option<Value>): Result<Value, RpcError>
+}
+
+/// Dispatches one message. Valid notifications never produce a response.
+/// Batch requests are intentionally unsupported in this initial version.
+fn dispatch<H: Handler>(handler: &mut H, src: str): Option<Response> {
+    let doc = match document(src) {
+        Result.Ok(doc) => doc,
+        Result.Err(Error.TooLarge) => return failure(INVALID_REQUEST, "Invalid Request"),
+        Result.Err(_) => return failure(PARSE_ERROR, "Parse error"),
+    }
+    let request = match request_from(doc.root()) {
+        Result.Ok(request) => request,
+        Result.Err(_) => return failure(INVALID_REQUEST, "Invalid Request"),
+    }
+    let outcome = handler.call(request.method.as_str(), request.params)
+    match request.id {
+        Option.Some(id) => Option.Some(Response { id, outcome }),
+        Option.None => Option.None,
+    }
+}
+
+/// A bounded in-flight request table. Replies can arrive out of order.
+struct Client {
+    priv pending: Map<String, String>,
+    priv next_id: u64,
+}
+
+Client {
+    fn new(): Client {
+        Client { pending: Map<String, String>.new(), next_id: 0 }
+    }
+
+    fn call(&mut self, method: str, params: Option<Value>): Result<Request, Error> {
+        checked_params(&params)?
+        if self.pending.len() >= MAX_PENDING || self.next_id == u64.MAX {
+            return Result.Err(Error.TooManyPending)
+        }
+        self.next_id += 1
+        let key = self.next_id.to_string()
+        self.pending.insert(key.clone(), method.to_string())
+        Result.Ok(Request { method: method.to_string(), params, id: Option.Some(Id.Text(key)) })
+    }
+
+    fn notify(&self, method: str, params: Option<Value>): Result<Request, Error> {
+        checked_params(&params)?
+        Result.Ok(Request { method: method.to_string(), params, id: Option.None })
+    }
+
+    fn accept(&mut self, response: &Response): Result<String, Error> {
+        match response.id {
+            Id.Text(key) => Result.Ok(self.pending.remove(&key) orelse return Result.Err(Error.UnknownId)),
+            _ => Result.Err(Error.UnknownId),
+        }
+    }
+
+    fn cancel(&mut self, id: &Id): bool {
+        match *id {
+            Id.Text(key) => self.pending.remove(&key).is_some(),
+            _ => false,
+        }
+    }
+
+    fn pending_count(&self): usize {
+        self.pending.len()
+    }
+}
+
+/// Framed receiver over a caller-provided stream. Reuse this reader for
+/// successive messages; discard it after a framing error.
+struct FramedReader<R> {
+    priv inner: BufReader<R>,
+    priv max_frame: usize,
+}
+
+FramedReader<R> where R: Read {
+    fn new(reader: R, max_frame: usize = MAX_FRAME): FramedReader<R> {
+        FramedReader { inner: BufReader.new(reader), max_frame: max_frame.min(MAX_FRAME) }
+    }
+
+    fn next(&mut self): Result<Option<String>, Error> {
+        read_frame(&mut self.inner, self.max_frame)
+    }
+}
+
+/// Read exactly one frame without consuming bytes from the next message.
+fn read_frame<R: Read>(reader: &mut R, limit: usize = MAX_FRAME): Result<Option<String>, Error> {
+    let limit = limit.min(MAX_FRAME)
+    let mut header = List<u8>.with_capacity(96)
+    while header.len() < MAX_HEADER {
+        let count = reader.read(&mut header, 1).map_err(|e| Error.Io(e))?
+        if count == 0 {
+            if header.len() == 0 {
+                return Result.Ok(Option.None)
+            }
+            return Result.Err(Error.InvalidFrame)
+        }
+        let n = header.len()
+        if n >= 4 && header[n - 4] == 13 && header[n - 3] == 10 && header[n - 2] == 13 && header[n - 1] == 10 {
+            break
+        }
+    }
+    let count = content_length(header.as_slice(), limit)?
+    let mut payload = List<u8>.with_capacity(count)
+    while payload.len() < count {
+        let left = count - payload.len()
+        let n = reader.read(&mut payload, left).map_err(|e| Error.Io(e))?
+        if n == 0 {
+            return Result.Err(Error.InvalidFrame)
+        }
+    }
+    let text = String.from_utf8(payload).map_err(|_| Error.InvalidMessage)?
+    Result.Ok(Option.Some(text))
+}
+
+priv fn content_length(header: [u8], limit: usize): Result<usize, Error> {
+    for octet in header {
+        if octet > 126 || (octet < 32 && octet != 9 && octet != 10 && octet != 13) {
+            return Result.Err(Error.InvalidFrame)
+        }
+    }
+    let text = String.from_utf8(header.to_list()).map_err(|_| Error.InvalidFrame)?
+    let raw = text.as_str()
+    if !raw.ends_with("\r\n\r\n") {
+        return Result.Err(Error.InvalidFrame)
+    }
+    let mut length: Option<usize> = Option.None
+    for line in raw[0..raw.len() - 4].split("\r\n") {
+        let colon = line.find(':') orelse return Result.Err(Error.InvalidFrame)
+        let name = line[0..colon]
+        if name.len() == 0 {
+            return Result.Err(Error.InvalidFrame)
+        }
+        for byte in name.as_bytes() {
+            if !((byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 45) {
+                return Result.Err(Error.InvalidFrame)
+            }
+        }
+        let raw_value = line[colon + 1..line.len()]
+        if raw_value.contains("\r") || raw_value.contains("\n") {
+            return Result.Err(Error.InvalidFrame)
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            if length.is_some() {
+                return Result.Err(Error.InvalidFrame)
+            }
+            let field = raw_value.trim()
+            if field.len() == 0 {
+                return Result.Err(Error.InvalidFrame)
+            }
+            let mut size: usize = 0
+            for b in field.as_bytes() {
+                if b < 48 || b > 57 {
+                    return Result.Err(Error.InvalidFrame)
+                }
+                size = size * 10 + (b - 48) as usize
+                if size > limit {
+                    return Result.Err(Error.TooLarge)
+                }
+            }
+            if size == 0 {
+                return Result.Err(Error.InvalidFrame)
+            }
+            length = Option.Some(size)
+        }
+    }
+    match length {
+        Option.Some(value) => Result.Ok(value),
+        Option.None => Result.Err(Error.InvalidFrame),
+    }
+}
+
+fn write_frame<W: Write>(writer: &mut W, payload: str): Result<(), Error> {
+    if payload.len() == 0 {
+        return Result.Err(Error.InvalidFrame)
+    }
+    if payload.len() > MAX_FRAME {
+        return Result.Err(Error.TooLarge)
+    }
+    let header = format("Content-Length: {}\r\n\r\n", payload.len())
+    writer.write_text(header.as_str()).map_err(|e| Error.Io(e))?
+    writer.write_text(payload).map_err(|e| Error.Io(e))?
+    writer.flush().map_err(|e| Error.Io(e))
+}
+
+/// Drives a framed server until its input closes. The caller supplies
+/// transport deadlines, routing/authentication, and the stream lifetime.
+fn serve<R: Read, W: Write, H: Handler>(reader: &mut FramedReader<R>, writer: &mut W, handler: &mut H): Result<
+    (),
+    Error,
+> {
+    while let Option.Some(payload) = reader.next()? {
+        if let Option.Some(response) = dispatch(handler, payload.as_str()) {
+            let text = response.encode()?
+            write_frame(writer, text.as_str())?
+        }
+    }
+    Result.Ok(())
+}
+
+/// Dispatches messages over a full-duplex stream such as a TCP connection.
+fn serve_stream<S: Read + Write, H: Handler>(stream: &mut S, handler: &mut H): Result<(), Error> {
+    while let Option.Some(payload) = read_frame(stream)? {
+        if let Option.Some(response) = dispatch(handler, payload.as_str()) {
+            let text = response.encode()?
+            write_frame(stream, text.as_str())?
+        }
+    }
+    Result.Ok(())
+}
+
+priv struct Arithmetic {
+    count: usize,
+}
+
+Arithmetic : Handler {
+    fn call(&mut self, method: str, params: Option<Value>): Result<Value, RpcError> {
+        self.count += 1
+        if method != "subtract" {
+            return Result.Err(RpcError.new(METHOD_NOT_FOUND, "Method not found"))
+        }
+        let params = params orelse return Result.Err(RpcError.new(INVALID_PARAMS, "Invalid params"))
+        let fields = params.as_array() orelse return Result.Err(RpcError.new(INVALID_PARAMS, "Invalid params"))
+        if fields.len() != 2 {
+            return Result.Err(RpcError.new(INVALID_PARAMS, "Invalid params"))
+        }
+        let a = fields[0].as_number() orelse return Result.Err(RpcError.new(INVALID_PARAMS, "Invalid params"))
+        let b = fields[1].as_number() orelse return Result.Err(RpcError.new(INVALID_PARAMS, "Invalid params"))
+        let a = a.as_i64() orelse return Result.Err(RpcError.new(INVALID_PARAMS, "Invalid params"))
+        let b = b.as_i64() orelse return Result.Err(RpcError.new(INVALID_PARAMS, "Invalid params"))
+        let answer = (a as i128 - b as i128).to_string()
+        let doc = document(answer.as_str()).map_err(|_| RpcError.new(INTERNAL_ERROR, "Internal error"))?
+        Result.Ok((*doc.root()).clone())
+    }
+}
+
+test "spec requests, notifications and errors have exact JSON representations" {
+    let mut handler = Arithmetic { count: 0 }
+    let request = r#"{"jsonrpc":"2.0","method":"subtract","params":[42,23],"id":1}"#
+    let response = dispatch(&mut handler, request).unwrap()
+    assert_eq(parse_request(request).unwrap().encode().unwrap().as_str(), request)?
+    assert_eq(response.encode().unwrap().as_str(), r#"{"jsonrpc":"2.0","result":19,"id":1}"#)?
+    let response = dispatch(&mut handler, r#"{"jsonrpc":"2.0","method":"foobar","id":"1"}"#).unwrap()
+    assert_eq(
+        response.encode().unwrap().as_str(),
+        r#"{"jsonrpc":"2.0","error":{"code":-32601,"message":"Method not found"},"id":"1"}"#,
+    )?
+    let response = dispatch(&mut handler, r#"{"jsonrpc":"2.0","method":"foobar","params":"not structured"}"#).unwrap()
+    assert_eq(response.outcome.unwrap_err().code, INVALID_REQUEST)?
+    assert(dispatch(&mut handler, r#"{"jsonrpc":"2.0","method":"update","params":[1,2,3,4,5]}"#).is_none())?
+    assert_eq(handler.count, 3)?
+    assert_eq(dispatch(&mut handler, r#"{bad"#).unwrap().outcome.unwrap_err().code, PARSE_ERROR)?
+    assert(parse_response(r#"{"jsonrpc":"2.0","id":null,"result":0,"error":{"code":-1,"message":"bad"}}"#).is_err())?
+    assert(parse_request(r#"{"jsonrpc":"2.0","method":"x","id":true}"#).is_err())?
+    assert(parse_request(r#"{"jsonrpc":"2.0","method":"x","jsonrpc":"2.0"}"#).is_err())?
+}
+
+priv struct OneByte {
+    cursor: Cursor,
+}
+
+OneByte : Read {
+    fn read(&mut self, target: &mut List<u8>, limit: usize): Result<usize, IoError> {
+        self.cursor.read(target, limit.min(1))
+    }
+}
+
+test "framing handles short reads, UTF-8 byte lengths and malformed headers" {
+    let mut out = Cursor.empty()
+    write_frame(&mut out, "Hola 🥕").unwrap()
+    write_frame(&mut out, "null").unwrap()
+    let content = String.from_utf8(out.into_inner()).unwrap()
+    assert(content.as_str().starts_with("Content-Length: 9\r\n\r\n"))?
+    let mut reader = FramedReader.new(OneByte { cursor: Cursor.from_text(content.as_str()) })
+    assert_eq(reader.next().unwrap().unwrap().as_str(), "Hola 🥕")?
+    assert_eq(reader.next().unwrap().unwrap().as_str(), "null")?
+    assert(reader.next().unwrap().is_none())?
+    let mut duplicate = Cursor.from_text("Content-Length: 1\r\ncontent-length: 1\r\n\r\n0")
+    assert_eq(read_frame(&mut duplicate).unwrap_err(), Error.InvalidFrame)?
+    let mut invalid = Cursor.from_text("Content-Length: +1\r\n\r\n0")
+    assert_eq(read_frame(&mut invalid).unwrap_err(), Error.InvalidFrame)?
+    let mut truncated = Cursor.from_text("Content-Length: 2\r\n\r\n0")
+    assert_eq(read_frame(&mut truncated).unwrap_err(), Error.InvalidFrame)?
+    let mut oversized = Cursor.from_text("Content-Length: 12345\r\n\r\n")
+    assert_eq(read_frame(&mut oversized, 1024).unwrap_err(), Error.TooLarge)?
+}
+
+test "client matches out-of-order replies and clears or cancels pending calls" {
+    let mut client = Client.new()
+    let first = client.call("first", Option.None).unwrap()
+    let second = client.call("second", Option.None).unwrap()
+    let reply = Response { id: second.id.unwrap(), outcome: Result.Ok(Value.Null) }
+    assert_eq(client.accept(&reply).unwrap().as_str(), "second")?
+    assert_eq(client.accept(&reply).unwrap_err(), Error.UnknownId)?
+    assert(client.cancel(&first.id.unwrap()))?
+    assert(client.notify("note", Option.None).unwrap().id.is_none())?
+    assert_eq(client.pending_count(), 0)?
+}
+
+priv use std.net.{TcpListener, TcpStream}
+priv use std.thread.spawn
+priv use std.time.Duration
+
+test "in-process client and server exchange framed calls over loopback" {
+    let listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    let address = listener.local_addr().unwrap().to_string()
+    let worker = spawn(|| {
+        let (mut stream, _) = listener.accept().unwrap()
+        stream.set_read_timeout(Option.Some(Duration.from_millis(1500)))
+        stream.set_write_timeout(Option.Some(Duration.from_millis(1500)))
+        let mut handler = Arithmetic { count: 0 }
+        serve_stream(&mut stream, &mut handler).unwrap()
+        handler.count
+    })
+    let mut stream = TcpStream.connect(address.as_str()).unwrap()
+    stream.set_read_timeout(Option.Some(Duration.from_millis(1500)))
+    stream.set_write_timeout(Option.Some(Duration.from_millis(1500)))
+    let mut client = Client.new()
+    let params = (*document("[42,23]").unwrap().root()).clone()
+    let request = client.call("subtract", Option.Some(params)).unwrap()
+    write_frame(&mut stream, request.encode().unwrap().as_str()).unwrap()
+    let payload = read_frame(&mut stream).unwrap().unwrap()
+    let reply = parse_response(payload.as_str()).unwrap()
+    assert_eq(client.accept(&reply).unwrap().as_str(), "subtract")?
+    assert_eq(reply.outcome.unwrap().as_number().unwrap().as_i64().unwrap(), 19)?
+    stream.shutdown_write().unwrap()
+    assert_eq(worker.join(), 1)?
+}

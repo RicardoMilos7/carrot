@@ -1,0 +1,324 @@
+//! POSIX-style cron expressions evaluated against an explicit time zone.
+
+priv use std.task.{JoinHandle, spawn}
+
+priv use datetime.{Date, TimeZone}
+
+error enum CronError : Clone, Eq, Debug {
+    Fields "expected five cron fields or six with seconds first",
+    Field(String) "invalid cron {0} field",
+    Range "start time or result count is outside the supported range",
+    NoOccurrence "no matching time in the ten-year search window",
+}
+
+priv const DAY: i64 = 86400
+priv const MIN_TIME: i64 = -62135596800
+priv const MAX_TIME: i64 = 253402300799
+
+/// A parsed cron expression. Five-field expressions run at second zero.
+struct Cron : Copy, Clone {
+    priv seconds: u64,
+    priv minutes: u64,
+    priv hours: u64,
+    priv days: u64,
+    priv months: u64,
+    priv weekdays: u64,
+    priv every_day: bool,
+    priv every_weekday: bool,
+}
+
+priv fn includes(bits: u64, value: u8): bool {
+    bits & ((1 as u64) << value as u64) != 0
+}
+
+priv fn ascii_space(b: u8): bool {
+    b == 32 || (b >= 9 && b <= 13)
+}
+
+priv fn fields(s: str): List<String> {
+    let b = s.as_bytes()
+    let mut result = List<String>.new()
+    let mut i: usize = 0
+    while i < b.len() {
+        while i < b.len() && ascii_space(b[i]) {
+            i += 1
+        }
+        let start = i
+        while i < b.len() && !ascii_space(b[i]) {
+            i += 1
+        }
+        if i > start {
+            result.push(s[start..i].to_string())
+        }
+    }
+    result
+}
+
+priv fn number(part: str, kind: str): Option<u8> {
+    if kind == "month" {
+        let names = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+        for i in 0..names.len() {
+            if part.eq_ignore_ascii_case(names[i]) {
+                return Option.Some((i + 1) as u8)
+            }
+        }
+    }
+    if kind == "weekday" {
+        let names = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"]
+        for i in 0..names.len() {
+            if part.eq_ignore_ascii_case(names[i]) {
+                return Option.Some(i as u8)
+            }
+        }
+    }
+    if part.is_empty() || !part.as_bytes().iter().all(|b| b >= 48 && b <= 57) {
+        return Option.None
+    }
+    u8.parse(part).ok()
+}
+
+priv fn parse_field(s: str, label: str, lo: u8, hi: u8): Result<u64, CronError> {
+    let mut bits: u64 = 0
+    for item in s.split(",") {
+        let mut step_parts = item.split("/")
+        let value = step_parts.next() orelse return Result.Err(CronError.Field(label.to_string()))
+        let step = if let Option.Some(n) = step_parts.next() {
+            number(n, "") orelse return Result.Err(CronError.Field(label.to_string()))
+        } else {
+            1
+        }
+        if step == 0 || step_parts.next().is_some() {
+            return Result.Err(CronError.Field(label.to_string()))
+        }
+        let (first, last) = if value == "*" {
+            (lo, hi)
+        } else {
+            let mut range = value.split("-")
+            let first_part = range.next() orelse return Result.Err(CronError.Field(label.to_string()))
+            let a = number(first_part, label) orelse return Result.Err(CronError.Field(label.to_string()))
+            let b = if let Option.Some(end) = range.next() {
+                number(end, label) orelse return Result.Err(CronError.Field(label.to_string()))
+            } else if item.contains("/") {
+                hi
+            } else {
+                a
+            }
+            if range.next().is_some() {
+                return Result.Err(CronError.Field(label.to_string()))
+            }
+            (a, b)
+        }
+        if first < lo || last > hi || first > last {
+            return Result.Err(CronError.Field(label.to_string()))
+        }
+        let mut n = first as u16
+        while n <= last as u16 {
+            let bit: u16 = if label == "weekday" && n == 7 { 0 } else { n }
+            bits |= (1 as u64) << bit as u64
+            n += step as u16
+        }
+    }
+    if bits == 0 {
+        return Result.Err(CronError.Field(label.to_string()))
+    }
+    Result.Ok(bits)
+}
+
+priv fn day_floor(second: i64): i64 {
+    let rem = second % DAY
+    if rem < 0 {
+        (second - rem) / DAY - 1
+    } else {
+        (second - rem) / DAY
+    }
+}
+
+Cron {
+    fn parse(expression: str): Result<Cron, CronError> {
+        if expression.len() > 1024 {
+            return Result.Err(CronError.Fields)
+        }
+        let parts = fields(expression)
+        if parts.len() != 5 && parts.len() != 6 {
+            return Result.Err(CronError.Fields)
+        }
+        let offset = parts.len() - 5
+        let dom = parts[offset + 2].as_str()
+        let dow = parts[offset + 4].as_str()
+        Result.Ok(Cron {
+            seconds: if offset == 0 { 1 } else { parse_field(parts[0].as_str(), "second", 0, 59)? },
+            minutes: parse_field(parts[offset].as_str(), "minute", 0, 59)?,
+            hours: parse_field(parts[offset + 1].as_str(), "hour", 0, 23)?,
+            days: parse_field(dom, "day of month", 1, 31)?,
+            months: parse_field(parts[offset + 3].as_str(), "month", 1, 12)?,
+            weekdays: parse_field(dow, "weekday", 0, 7)?,
+            every_day: dom == "*",
+            every_weekday: dow == "*",
+        })
+    }
+
+    priv fn date_matches(&self, date: Date): bool {
+        if !includes(self.months, date.month) {
+            return false
+        }
+        let dom = includes(self.days, date.day)
+        let dow = includes(self.weekdays, date.weekday().number_from_sunday())
+        if self.every_day || self.every_weekday {
+            dom && dow
+        } else {
+            dom || dow
+        }
+    }
+
+    priv fn clock_at_or_after(&self, start: i64): Option<i64> {
+        if start >= DAY {
+            return Option.None
+        }
+        let from = start.max(0)
+        let first_hour = (from / 3600) as u8
+        for hour in first_hour..24 {
+            if !includes(self.hours, hour) {
+                continue
+            }
+            let first_minute = if hour == first_hour { ((from / 60) % 60) as u8 } else { 0 }
+            for minute in first_minute..60 {
+                if !includes(self.minutes, minute) {
+                    continue
+                }
+                let base = hour as i64 * 3600 + minute as i64 * 60
+                let first_second = (from - base).max(0) as u8
+                for second in first_second..60 {
+                    if includes(self.seconds, second) {
+                        return Option.Some(base + second as i64)
+                    }
+                }
+            }
+        }
+        Option.None
+    }
+
+    /// The first matching Unix second strictly after `after`. DST gaps are
+    /// skipped. A repeated local time fires once at each matching UTC instant.
+    fn next_after(&self, after: i64, zone: &TimeZone): Result<i64, CronError> {
+        if after < MIN_TIME || after >= MAX_TIME {
+            return Result.Err(CronError.Range)
+        }
+        let first = day_floor(after) - 1
+        let mut best: Option<i64> = Option.None
+        for day in first..first + 3663 {
+            let midnight = day * DAY
+            if best.is_some_and(|candidate| midnight - DAY > candidate) || midnight > MAX_TIME + DAY {
+                break
+            }
+            let date = Date.from_unix_days(day).map_err(|_| CronError.Range)?
+            if !self.date_matches(date) {
+                continue
+            }
+            let offsets = [
+                zone.offset_at(midnight - DAY).offset_secs,
+                zone.offset_at(midnight - 43200).offset_secs,
+                zone.offset_at(midnight).offset_secs,
+                zone.offset_at(midnight + 43200).offset_secs,
+                zone.offset_at(midnight + DAY).offset_secs,
+                zone.offset_at(midnight + DAY + 43200).offset_secs,
+            ]
+            for k in 0..offsets.len() {
+                let offset = offsets[k] as i64
+                let mut repeated = false
+                for earlier in 0..k {
+                    repeated = repeated || offsets[earlier] == offsets[k]
+                }
+                if repeated {
+                    continue
+                }
+                let mut from = after + offset - midnight + 1
+                while let Option.Some(clock) = self.clock_at_or_after(from) {
+                    let utc = midnight + clock - offset
+                    if utc > MAX_TIME || best.is_some_and(|candidate| utc >= candidate) {
+                        break
+                    }
+                    if zone.offset_at(utc).offset_secs as i64 == offset {
+                        best = Option.Some(utc)
+                        break
+                    }
+                    from = clock + 1
+                }
+            }
+        }
+        best.ok_or(CronError.NoOccurrence)
+    }
+
+    fn next_n(&self, after: i64, zone: &TimeZone, count: usize): Result<List<i64>, CronError> {
+        if count > 4096 {
+            return Result.Err(CronError.Range)
+        }
+        let mut result = List<i64>.with_capacity(count)
+        let mut current = after
+        for _ in 0..count {
+            current = self.next_after(current, zone)?
+            result.push(current)
+        }
+        Result.Ok(result)
+    }
+}
+
+/// A clock-driven scheduler; the caller controls waiting, cancellation and ownership.
+struct JobSchedule {
+    priv cron: Cron,
+    priv zone: TimeZone,
+    priv next: i64,
+}
+
+JobSchedule {
+    fn new(cron: Cron, zone: TimeZone, after: i64): Result<JobSchedule, CronError> {
+        let next = cron.next_after(after, &zone)?
+        Result.Ok(JobSchedule { cron, zone, next })
+    }
+
+    fn deadline(&self): i64 {
+        self.next
+    }
+
+    /// Take one due deadline. If the caller was asleep, coalesce missed
+    /// deadlines and compute the next activation after its observed clock.
+    fn take_due(&mut self, now: i64): Result<Option<i64>, CronError> {
+        if now < self.next {
+            return Result.Ok(Option.None)
+        }
+        let due = self.next
+        self.next = self.cron.next_after(now, &self.zone)?
+        Result.Ok(Option.Some(due))
+    }
+
+    fn spawn_due<F: FnOnce(): () + Send>(&mut self, now: i64, run: F): Result<Option<JoinHandle<()>>, CronError> {
+        if self.take_due(now)?.is_none() {
+            return Result.Ok(Option.None)
+        }
+        Result.Ok(Option.Some(spawn(run)))
+    }
+}
+
+test "five and six fields, names, steps and coalescing on a fake clock" {
+    let zone = TimeZone.utc()
+    let schedule = Cron.parse("*/5 * * JAN MON-FRI")?
+    let monday_1970_01_05: i64 = 345600
+    assert_eq(schedule.next_after(monday_1970_01_05, &zone)?, monday_1970_01_05 + 300)?
+    let seconds = Cron.parse("0,15,30,45 * * * * *")?
+    let mut task = JobSchedule.new(seconds, zone, 0)?
+    assert_eq(task.take_due(14)?, Option.None)?
+    assert_eq(task.take_due(15)?, Option.Some(15))?
+    assert_eq(task.take_due(47)?, Option.Some(30))?
+    assert_eq(task.deadline(), 60)?
+    assert_eq(Cron.parse("30 0-25 * * *").err(), Option.Some(CronError.Field("hour".to_string())))?
+    assert_eq(Cron.parse("*/0 * * * *").err(), Option.Some(CronError.Field("minute".to_string())))?
+}
+
+test "US spring gap is skipped and the autumn fold emits both 01:30 runs" {
+    let zone = TimeZone.from_posix("Eastern", "EST5EDT,M3.2.0,M11.1.0")?
+    let spring = Cron.parse("30 2 * * *")?
+    assert_eq(spring.next_after(1710046800, &zone)?, 1710138600)?
+    let fall = Cron.parse("30 1 * * *")?
+    let occurrences = fall.next_n(1730606400, &zone, 2)?
+    assert_eq(occurrences.len(), 2)?
+    assert_eq((occurrences[0], occurrences[1]), (1730611800, 1730615400))?
+}
