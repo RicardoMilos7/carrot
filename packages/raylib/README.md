@@ -21,26 +21,26 @@ fn headless(): Result<()> {
 ```
 
 The constructor requires exclusive ownership of raylib on the process
-main thread. Raylib does not need a display for the image/color APIs.
+main thread. Raylib does not need a display for image processing, color
+conversion, or the `world_to_screen` and `screen_to_world` 2D camera helpers.
 On Linux, ordinary window creation checks that the X11 display is reachable
 before entering upstream raylib initialization. Custom raylib platform builds
 can explicitly use the unsafe native window entry point after provisioning their
-display and context. The package also provides keyboard polling, cursor/gamepad state, frame
-timing, OpenGL-backed rendering, and native sound playback. Load only
+display and context. The package also provides keyboard polling, cursor and
+gamepad state, frame timing, OpenGL rendering, and native sound playback. Load only
 trusted local image, font, model and sound data. PNG export can overwrite
 the explicit destination.
 
 Install a trusted raylib **5.5** native build. No vendor library is bundled
 or downloaded. Defaults are the 5.5 sonames on Linux and macOS and the
 system raylib DLL on Windows; use `unsafe Session.open_path` for another
-installation. `raylib.raw` is generated from upstream 5.5 `raylib.h`;
-direct calls bypass resource/scoping checks and require the application
-to link raylib. The bindgen subset omits compound C macros such as named
-colors; use `rgba` for typed colors.
+installation. The private raw declarations come from upstream 5.5
+`raylib.h`. Use `rgba` for typed colors instead of C color macros.
 
 Run `carrot test packages/raylib`, then
 `carrot run packages/raylib/examples/headless.ct -- /path/to/raylib packages/raylib/tests/fixture.png`.
-The golden image is produced by `tests/write_reference.c` compiled and
-linked against upstream raylib. For graphical testing, run the three-frame
+The C program `tests/write_reference.c` checks native layout, verifies the
+camera round-trip, and produces the golden image when compiled and linked
+against upstream raylib. For graphical testing, run the three-frame
 `examples/hidden.ct` under a desktop or Linux Xvfb. It exercises draw
 scopes and texture lifetime, but does not check physical audio output.

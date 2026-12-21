@@ -84,3 +84,16 @@ These are observed debug wall times on Linux x86-64, not package throughput. The
 | Ktor CIO 3.3.3 (Kotlin 2.2.21, JDK 21) | 12.78 s | 0.03 s | 5.45 s |
 
 Use the [server check scripts](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-social) and `--work-dir` to retain artifacts between runs. Record dependency downloads and preparation, Carrot compilation, and host compilation separately. For compiler work unrelated to these examples, see the [compiler comparison harness](https://github.com/RicardoMilos7/carrot/tree/main/crates/carrot_bench), which reports cold and warm builds, compiler phases, and peak memory rather than runtime throughput.
+
+## Checked-library cache writes
+
+In a Linux measurement with the same 74 MiB Radish fixture, streaming the
+checked-library cache reduced median serialization/write time from 76.44 ms
+to 21.34 ms. Peak process RSS for that phase went from 239 MiB to 97 MiB.
+The old and new artifacts were byte-identical across the nine alternating
+samples. This measures the cache-write phase, not total compile time.
+
+Release packaging also overlaps independent package profiles on Linux and
+Windows. A small fixture produced identical serial and parallel staged
+artifacts. macOS remains serial by default to stay within the hosted
+runner's memory budget. No production release timing is claimed.

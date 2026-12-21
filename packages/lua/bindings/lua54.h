@@ -3,6 +3,7 @@
 #include <stdint.h>
 typedef struct lua_State lua_State;
 typedef intptr_t lua_KContext;
+typedef int (*lua_CFunction)(lua_State *);
 typedef int (*lua_KFunction)(lua_State *, int, lua_KContext);
 lua_State *luaL_newstate(void);
 void lua_close(lua_State *L);
@@ -19,3 +20,6 @@ const char *lua_tolstring(lua_State *L, int idx, size_t *len);
 int lua_checkstack(lua_State *L, int n);
 void lua_pushnil(lua_State *L);
 int lua_next(lua_State *L, int idx);
+void lua_pushcclosure(lua_State *L, lua_CFunction fn, int n);
+int luaopen_base(lua_State *L);
+int luaopen_debug(lua_State *L);

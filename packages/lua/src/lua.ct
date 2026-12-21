@@ -71,6 +71,9 @@ priv struct Api {
     lua_checkstack: c fn(CPtr<lua_State>, i32): i32,
     lua_pushnil: c fn(CPtr<lua_State>),
     lua_next: c fn(CPtr<lua_State>, i32): i32,
+    lua_pushcclosure: c fn(CPtr<lua_State>, raw.lua_CFunction, i32),
+    luaopen_base: raw.lua_CFunction,
+    luaopen_debug: raw.lua_CFunction,
 }
 
 Api {
@@ -118,12 +121,19 @@ Api {
             lua_checkstack: lib.symbol("lua_checkstack").map_err(library_error)? as c fn(CPtr<lua_State>, i32): i32,
             lua_pushnil: lib.symbol("lua_pushnil").map_err(library_error)? as c fn(CPtr<lua_State>),
             lua_next: lib.symbol("lua_next").map_err(library_error)? as c fn(CPtr<lua_State>, i32): i32,
+            lua_pushcclosure: lib.symbol("lua_pushcclosure").map_err(library_error)? as c fn(
+                CPtr<lua_State>,
+                raw.lua_CFunction,
+                i32,
+            ),
+            luaopen_base: lib.symbol("luaopen_base").map_err(library_error)? as raw.lua_CFunction,
+            luaopen_debug: lib.symbol("luaopen_debug").map_err(library_error)? as raw.lua_CFunction,
         })
     }
 }
 
 /// Non-copyable state. This type cannot be sent across threads.
-/// An owned VM with no standard libraries registered until explicitly supported.
+/// An owned VM with no Lua libraries exposed unless explicitly enabled.
 ///
 /// ```
 /// use lua.State
@@ -172,7 +182,70 @@ State {
         if inner.is_null() {
             return Result.Err(LuaError.Memory)
         }
-        Result.Ok(State { library, api, inner })
+        let state = State { library, api, inner }
+        state.prepare_traceback()?
+        Result.Ok(state)
+    }
+
+    // Open the debug module only under pcall, extract its traceback function
+    // under pcall as well, and retain only that function at stack slot 1.
+    // Nothing from the debug module is written into script globals.
+    priv unsafe fn prepare_traceback(&self): Result<(), LuaError> {
+        let loaded = self.load("return (...).traceback", "=carrot traceback bootstrap")
+        if loaded != 0 {
+            return Result.Err(self.script_error(loaded))
+        }
+        // Zero upvalues means this is an allocation-free native function push.
+        (self.api.lua_pushcclosure)(self.inner, self.api.luaopen_debug, 0)
+        let opened = self.protected(0, 1, 0)
+        if opened != 0 {
+            return Result.Err(self.script_error(opened))
+        }
+        let extracted = self.protected(1, 1, 0)
+        if extracted != 0 {
+            return Result.Err(self.script_error(extracted))
+        }
+        if (self.api.lua_type)(self.inner, 1) != 6 {
+            return Result.Err(LuaError.Library("Lua debug traceback unavailable".to_string()))
+        }
+        Result.Ok(())
+    }
+
+    priv unsafe fn load(&self, source: str, chunk_name: str): i32 {
+        let code = CString.from(source)
+        let name = CString.from(chunk_name)
+        let mode = CString.from("t")
+        (self.api.lual_loadbufferx)(self.inner, code.as_ptr(), source.len(), name.as_ptr(), mode.as_ptr())
+    }
+
+    priv unsafe fn protected(&self, inputs: i32, outputs: i32, message_handler: i32): i32 {
+        let no_continuation = CPtr<CVoid>.null() as raw.lua_KFunction
+        (self.api.lua_pcallk)(self.inner, inputs, outputs, message_handler, 0, no_continuation)
+    }
+
+    /// Expose Lua’s base functions, including pcall, type, error, loadfile
+    /// and dofile, to this VM. Enable this only for trusted application scripts.
+    /// No debug, OS, IO, or package loader library is registered.
+    ///
+    /// ```
+    /// use lua.{State, Value}
+    /// if let Result.Ok(mut vm) = State.open() {
+    ///     vm.enable_base_library().unwrap()
+    ///     let output = vm.evaluate("return type(42)").unwrap()
+    ///     assert(if let Value.Bytes(_) = output[0] { true } else { false })
+    /// }
+    /// ```
+    fn enable_base_library(&mut self): Result<(), LuaError> {
+        unsafe {
+            (self.api.lua_pushcclosure)(self.inner, self.api.luaopen_base, 0)
+            let status = self.protected(0, 0, 1)
+            if status != 0 {
+                let failure = self.script_error(status)
+                (self.api.lua_settop)(self.inner, 1)
+                return Result.Err(failure)
+            }
+        }
+        Result.Ok(())
     }
 
     /// Evaluates a text chunk. Globals persist between calls. This is not a sandbox:
@@ -191,31 +264,21 @@ State {
         if source.len() > MAX_TEXT {
             return Result.Err(LuaError.Limit)
         }
-        let code = CString.from(source)
-        let name = CString.from("=carrot")
-        let mode = CString.from("t")
         unsafe {
-            let loaded = (self.api.lual_loadbufferx)(
-                self.inner,
-                code.as_ptr(),
-                source.len(),
-                name.as_ptr(),
-                mode.as_ptr(),
-            )
+            let loaded = self.load(source, "=carrot")
             if loaded != 0 {
                 let failure = self.script_error(loaded)
-                (self.api.lua_settop)(self.inner, 0)
+                (self.api.lua_settop)(self.inner, 1)
                 return Result.Err(failure)
             }
-            let no_continuation = CPtr<CVoid>.null() as raw.lua_KFunction
-            let status = (self.api.lua_pcallk)(self.inner, 0, -1, 0, 0, no_continuation)
+            let status = self.protected(0, -1, 1)
             if status != 0 {
                 let failure = self.script_error(status)
-                (self.api.lua_settop)(self.inner, 0)
+                (self.api.lua_settop)(self.inner, 1)
                 return Result.Err(failure)
             }
             let result = self.copy_results()
-            (self.api.lua_settop)(self.inner, 0)
+            (self.api.lua_settop)(self.inner, 1)
             result
         }
     }
@@ -249,8 +312,8 @@ State {
         let mut remaining = MAX_VALUES
         let mut bytes = MAX_TEXT
         let count = (self.api.lua_gettop)(self.inner)
-        for i in 0..count {
-            values.push(self.copy_value(i + 1, 0, &mut remaining, &mut bytes)?)
+        for index in 2..=count {
+            values.push(self.copy_value(index, 0, &mut remaining, &mut bytes)?)
         }
         Result.Ok(values)
     }
@@ -332,7 +395,23 @@ test "Lua 5.4 runs scalars closures and tables" {
     } else {
         assert(false)?
     }
-    assert(vm.evaluate("return 1 + nil").is_err())?
+    match vm.evaluate(
+        "local function inner() return 1 + nil end; local function outer() return inner() end; return outer()",
+    ) {
+        Result.Err(LuaError.Script(_, message)) => {
+            assert(message.contains("stack traceback:"))?
+            assert(message.contains("arithmetic"))?
+        }
+        _ => assert(false)?,
+    }
+    let blank = vm.evaluate("return debug, pcall").unwrap()
+    assert(if let Value.Nil = blank[0] { true } else { false })?
+    assert(if let Value.Nil = blank[1] { true } else { false })?
+    vm.enable_base_library().unwrap()
+    let protected = vm.evaluate("return pcall(function() error('sentinel') end)").unwrap()
+    assert(if let Value.Boolean(handled) = protected[0] { !handled } else { false })?
+    assert(if let Value.Bytes(_) = protected[1] { true } else { false })?
+    assert(vm.evaluate("return").unwrap().is_empty())?
     assert(vm.evaluate("return function() end").is_err())?
     assert(vm.evaluate(r"local t = {}; t.a = t; return t").is_err())?
     let again = vm.evaluate("return 5").unwrap()

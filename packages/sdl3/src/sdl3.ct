@@ -148,6 +148,45 @@ enum Event : Copy, Clone, Debug {
     Other(u32),
 }
 
+/// A bounded, allocation-free drain of the SDL queue. The borrow prevents
+/// mutating the session until the iterator is no longer in use.
+///
+/// ```
+/// use sdl3.{Event, Events, Session}
+/// fn poll(sdl: &mut Session): Option<Event> {
+///     let mut events = sdl.events(limit: 8)
+///     events.next()
+/// }
+/// ```
+struct Events<S> {
+    priv session: S,
+    priv remaining: usize,
+}
+
+Events<&mut Session> : Iterator<Event> {
+    /// Pull the next event, or stop once the queue empties or the limit is reached.
+    ///
+    /// ```
+    /// use sdl3.Session
+    /// fn empty(sdl: &mut Session): bool {
+    ///     let mut events = sdl.events(limit: 0)
+    ///     events.next().is_none()
+    /// }
+    /// ```
+    fn next(&mut self): Option<Event> {
+        if self.remaining == 0 {
+            return Option.None
+        }
+        let event = self.session.next_event()
+        if event.is_none() {
+            self.remaining = 0
+        } else {
+            self.remaining -= 1
+        }
+        event
+    }
+}
+
 priv fn library_error(failure: LibraryError): SdlError {
     SdlError.Library(format("{failure}"))
 }
@@ -895,6 +934,24 @@ Session {
             let _ = (self.api.clear_error)()
             self.api.check((self.api.push_event)((&mut raw) as CPtr<raw.SDL_Event>))
         }
+    }
+
+    /// Borrow the session and drain at most `limit` events without allocating.
+    /// Create a new iterator to poll again after the queue empties.
+    ///
+    /// ```
+    /// use sdl3.{Event, Session}
+    /// fn has_quit(sdl: &mut Session): bool {
+    ///     for event in sdl.events() {
+    ///         if let Event.Quit = event {
+    ///             return true
+    ///         }
+    ///     }
+    ///     false
+    /// }
+    /// ```
+    fn events(&mut self, limit: usize = 256): Events<&mut Session> {
+        Events { session: &mut *self, remaining: limit }
     }
 
     /// Pull one typed event, or None when no event is available.

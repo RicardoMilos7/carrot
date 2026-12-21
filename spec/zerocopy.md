@@ -20,9 +20,26 @@ and socket paths from portable buffered transport.
   worker. SIGPIPE protection changes the calling thread's mask only and
   preserves preexisting pending signals. Unsupported native transfer uses
   the portable path and its normal stream timeouts.
-- **ZC4. Not shipped.** Native macOS/Windows socket transfer, pipes/splice/tee,
-  and filesystem clone support remain follow-ups.
+- **ZC4. Whole-file clone.** `clone_file` tries Linux FICLONE when enabled.
+  Unsupported filesystems and other hosts use bounded buffered copying.
+  The source must be a stable regular file. Only file content is copied.
+  The destination is created exclusively, so an existing path is never
+  replaced. A failure during copying may leave a partial new file.
+- **ZC5. Pipes.** Linux owns separate close-on-exec read/write handles.
+  Ordinary reads and writes wait through reactor readiness. A closed
+  reader produces an error without terminating the process. One-shot
+  `splice` transfers between pipes or connects a pipe to a file or TCP
+  stream; file variants preserve the explicit cursor. `tee` duplicates
+  without consuming the source. These operations can return WouldBlock or
+  short progress. Filesystem work can still block. On other targets the
+  pipe constructor rejects with Unsupported; no buffered tee can preserve
+  its non-consuming semantics.
+- **ZC6. Not shipped.** Native macOS/Windows socket transfers and filesystem
+  clones remain follow-ups.
 
 Verification: `carrot test packages/zerocopy` and the release variant cover
 byte-exact offset copies, forced fallback, EOF, cursor preservation, loopback
-transfer, and EPIPE without process termination.
+transfer, EPIPE without process termination, clone independence after a
+write to the new file, refusing to replace an existing destination,
+pipe duplication and consumption, and a file–pipe–TCP contact-free loop
+through 127.0.0.1 and back to a file.

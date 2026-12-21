@@ -7,6 +7,9 @@ priv use std.time.{Duration, Instant}
 
 priv use tempfile
 
+priv use pipe_abi.splice as native_splice
+priv use pipe_abi.tee as native_tee
+
 priv const CHUNK: usize = 65536
 
 /// The transferred byte count and whether all bytes stayed in kernel space.
@@ -176,6 +179,69 @@ fn copy_range_with_kernel(
     Result.Ok(Transfer { bytes: sent + copied, zero_copy: false })
 }
 
+c {
+    // linux/fs.h defines FICLONE as _IOW(0x94, 9, int).
+    priv fn ioctl(fd: i32, command: usize, ...): i32
+}
+
+/// Clone a regular file into a fresh destination. Linux tries a copy-on-write
+/// clone first; a filesystem that declines it and other hosts use a bounded
+/// buffered copy. The source must not change during the call. This copies
+/// content, not permissions or other metadata. An existing destination is
+/// never replaced, and a failure may leave partial output. The native clone
+/// can block the caller on filesystem work; pass `false` to
+/// `clone_file_with_kernel` when only task-safe file I/O is acceptable.
+///
+/// ```
+/// # use zerocopy
+/// # use tempfile
+/// let temp = tempfile.TempDir.new().unwrap()
+/// let source = temp.join("source")
+/// let destination = temp.join("destination")
+/// write_file(source.as_str(), "carrot").unwrap()
+/// assert_eq(zerocopy.clone_file(source.as_str(), destination.as_str()).unwrap().bytes, 6)
+/// assert_eq(read_to_string(destination.as_str()).unwrap().as_str(), "carrot")
+/// ```
+fn clone_file(source: str, dest: str): Result<Transfer, IoError> {
+    clone_file_with_kernel(source, dest, true)
+}
+
+/// Clone a regular file, optionally forcing the portable buffered path.
+/// The destination must be absent in either mode.
+///
+/// ```
+/// # use zerocopy
+/// fn backup(original: str, destination: str): Result<u64, IoError> {
+///     Result.Ok(zerocopy.clone_file_with_kernel(original, destination, false)?.bytes)
+/// }
+/// ```
+fn clone_file_with_kernel(source: str, dest: str, kernel: bool): Result<Transfer, IoError> {
+    if source.is_empty() || dest.is_empty() || source.contains("\0") || dest.contains("\0") {
+        return Result.Err(IoError.InvalidInput)
+    }
+    let before = std.fs.metadata(source)?
+    if !before.is_file() {
+        return Result.Err(IoError.InvalidInput)
+    }
+    validate_range(0, before.size)?
+    let mut input = File.open(source)?
+    let mut options = std.fs.OpenOptions.new()
+    options.create_new(true)
+    options.write(true)
+    let mut output = options.open(dest)?
+    if os == Os.Linux && kernel && before.size > 0 {
+        let src_fd = input.as_raw_fd() as i32
+        let dst_fd = output.as_raw_fd() as i32
+        if unsafe { ioctl(dst_fd, 0x40049409, src_fd) } == 0 {
+            output.close()?
+            return Result.Ok(Transfer { bytes: before.size, zero_copy: true })
+        }
+    }
+    let bytes = buffered(&mut input, &mut output, before.size)?
+    output.close()?
+    Result.Ok(Transfer { bytes, zero_copy: false })
+}
+
 priv fn send_at(socket: &mut TcpStream, file: &mut File, offset: u64, length: u64): Result<u64, IoError> {
     let _ = file.seek(SeekFrom.Start(offset))?
     buffered(file, socket, length)
@@ -236,9 +302,16 @@ MaskGuard : Drop {
 }
 
 priv fn linux_send_one(output: i32, input: i32, offset: u64, length: usize): Result<usize, i32> {
-    // sendfile lacks MSG_NOSIGNAL. Block SIGPIPE on this OS thread only,
-    // consume a freshly generated EPIPE signal, then restore its old mask.
-    // These are synchronous extern calls; no Carrot task may migrate here.
+    linux_no_sigpipe(|| {
+        let mut cursor = offset as i64
+        unsafe { sendfile(output, input, (&mut cursor) as CPtr<i64>, length) }
+    })
+}
+
+priv fn linux_no_sigpipe<F: FnMut(): isize>(f: F): Result<usize, i32> {
+    // The syscall runs synchronously on the thread whose mask is held. Do
+    // not park a task between applying the mask and calling the native API.
+    let mut call = f
     let mut pipe = LinuxSignals { words: [0; 16] }
     let mut pending = LinuxSignals { words: [0; 16] }
     let mut previous = LinuxSignals { words: [0; 16] }
@@ -253,8 +326,7 @@ priv fn linux_send_one(output: i32, input: i32, offset: u64, length: usize): Res
         return Result.Err(95)
     }
     let already = unsafe { sigismember((&mut pending) as CPtr<LinuxSignals>, 13) } != 0
-    let mut cursor = offset as i64
-    let n = unsafe { sendfile(output, input, (&mut cursor) as CPtr<i64>, length) }
+    let n = call()
     if n >= 0 {
         return Result.Ok(n as usize)
     }
@@ -454,5 +526,405 @@ test "kernel sendfile returns error when a loopback receiver closes abortively" 
             }
         }
         assert(observed)?
+    }
+}
+
+test "file clone keeps copy-on-write contents distinct and refuses an existing output" {
+    let dir = tempfile.TempDir.new()?
+    let input = dir.join("input")
+    let output = dir.join("output")
+    let fallback = dir.join("fallback")
+    let empty = dir.join("empty")
+    let empty_clone = dir.join("empty-clone")
+    write_file(input.as_str(), "sqrt")?
+    write_file(empty.as_str(), "")?
+    assert_eq(
+        clone_file(empty.as_str(), empty_clone.as_str())?,
+        Transfer { bytes: 0, zero_copy: false },
+    )?
+    let clone = clone_file(input.as_str(), output.as_str())?
+    assert_eq(clone.bytes, 4)?
+    assert_eq(read_to_string(output.as_str())?.as_str(), "sqrt")?
+    assert(clone_file(input.as_str(), output.as_str()).err().unwrap().kind() == IoErrorKind.AlreadyExists)?
+    assert_eq(read_to_string(output.as_str())?.as_str(), "sqrt")?
+    assert_eq(
+        clone_file_with_kernel(input.as_str(), fallback.as_str(), false)?,
+        Transfer { bytes: 4, zero_copy: false },
+    )?
+    write_file(output.as_str(), "radish")?
+    assert_eq(read_to_string(input.as_str())?.as_str(), "sqrt")?
+    assert_eq(read_to_string(fallback.as_str())?.as_str(), "sqrt")?
+    assert(clone_file(dir.path(), empty_clone.as_str()).err().unwrap().kind() == IoErrorKind.InvalidInput)?
+}
+
+c {
+    priv fn pipe2(fds: CPtr<i32>, flags: i32): i32
+    priv fn close(fd: i32): i32
+    priv fn read(fd: i32, out: CPtr<u8>, count: usize): isize
+    priv fn write(fd: i32, data: CPtr<u8>, count: usize): isize
+}
+
+/// One independently owned pipe read endpoint. Reading from an empty pipe
+/// waits with the standard reactor until data or EOF becomes available.
+///
+/// ```
+/// # use zerocopy
+/// fn consume(reader: &mut zerocopy.PipeReader, bytes: &mut List<u8>): Result<usize, IoError> {
+///     reader.read(&mut *bytes, 1024)
+/// }
+/// ```
+struct PipeReader {
+    priv fd: i32,
+}
+
+/// One independently owned pipe write endpoint. Dropping it lets the reader
+/// observe EOF after the queued data has been consumed.
+///
+/// ```
+/// # use zerocopy
+/// fn supply(writer: &mut zerocopy.PipeWriter): Result<(), IoError> {
+///     writer.write_all("hello".as_bytes())
+/// }
+/// ```
+struct PipeWriter {
+    priv fd: i32,
+}
+
+/// A pair of independently owned nonblocking Linux pipe endpoints.
+/// On other hosts `Pipe.new()` returns Unsupported.
+///
+/// ```
+/// # use zerocopy
+/// if target.os == Os.Linux {
+///     let mut pipe = zerocopy.Pipe.new().unwrap()
+///     pipe.writer.write_all("ok".as_bytes()).unwrap()
+///     let mut received = List<u8>.new()
+///     pipe.reader.read_exact(&mut received, 2).unwrap()
+///     assert_eq(received.to_text().unwrap().as_str(), "ok")
+/// }
+/// ```
+struct Pipe {
+    reader: PipeReader,
+    writer: PipeWriter,
+}
+
+priv fn pipe_error(code: i32, writing: bool): IoError {
+    if writing {
+        return IoError.Write { path: "pipe".to_string(), kind: __io_kind(code), os_code: Option.Some(code) }
+    }
+    IoError.Read { path: "pipe".to_string(), kind: __io_kind(code), os_code: Option.Some(code) }
+}
+
+priv fn unsupported_pipe(): IoError {
+    IoError.Read { path: "pipe".to_string(), kind: IoErrorKind.Unsupported, os_code: Option.None }
+}
+
+Pipe {
+    /// Create a Linux pipe with atomic nonblocking and close-on-exec flags.
+    ///
+    /// ```
+    /// # use zerocopy
+    /// let result = zerocopy.Pipe.new()
+    /// assert_eq(result.is_ok(), target.os == Os.Linux)
+    /// ```
+    fn new(): Result<Pipe, IoError> {
+        if os != Os.Linux {
+            return Result.Err(unsupported_pipe())
+        }
+        let mut raw: [i32; 2] = [-1; 2]
+        if unsafe { pipe2((&mut raw[0]) as CPtr<i32>, 0x80000 | 0x800) } != 0 {
+            return Result.Err(pipe_error(unsafe { *__errno_location() }, false))
+        }
+        Result.Ok(Pipe { reader: PipeReader { fd: raw[0] }, writer: PipeWriter { fd: raw[1] } })
+    }
+}
+
+PipeReader : Drop {
+    fn drop(&mut self) {
+        if os == Os.Linux {
+            let _ = unsafe { close(self.fd) }
+        }
+    }
+}
+
+PipeWriter : Drop {
+    fn drop(&mut self) {
+        if os == Os.Linux {
+            let _ = unsafe { close(self.fd) }
+        }
+    }
+}
+
+PipeReader : Read {
+    /// Append up to `max` bytes, or return zero at EOF.
+    ///
+    /// ```
+    /// # use zerocopy
+    /// fn next(reader: &mut zerocopy.PipeReader, buffer: &mut List<u8>): Result<usize, IoError> {
+    ///     reader.read(&mut *buffer, 4096)
+    /// }
+    /// ```
+    fn read(&mut self, buf: &mut List<u8>, max: usize): Result<usize, IoError> {
+        if os != Os.Linux {
+            return Result.Err(unsupported_pipe())
+        }
+        if max == 0 {
+            return Result.Ok(0)
+        }
+        let mut chunk: [u8; 4096] = [0; 4096]
+        loop {
+            let n = unsafe { read(self.fd, (&mut chunk[0]) as CPtr<u8>, max.min(chunk.len())) }
+            if n >= 0 {
+                buf.extend_from_slice(chunk[0..n as usize])
+                return Result.Ok(n as usize)
+            }
+            let code = unsafe { *__errno_location() }
+            if code == 11 {
+                let _ = wait_ready(self.fd as i64, Interest.Readable, Option.None)?
+            } else if code != 4 {
+                return Result.Err(pipe_error(code, false))
+            }
+        }
+    }
+}
+
+PipeWriter : Write {
+    /// Write part of the input, waiting through reactor readiness if full.
+    /// A closed reader produces BrokenPipe, not SIGPIPE termination.
+    ///
+    /// ```
+    /// # use zerocopy
+    /// fn output(writer: &mut zerocopy.PipeWriter): Result<usize, IoError> {
+    ///     writer.write("data".as_bytes())
+    /// }
+    /// ```
+    fn write(&mut self, bytes: [u8]): Result<usize, IoError> {
+        if os != Os.Linux {
+            return Result.Err(unsupported_pipe())
+        }
+        if bytes.is_empty() {
+            return Result.Ok(0)
+        }
+        let fd = self.fd
+        loop {
+            match linux_no_sigpipe(|| unsafe { write(fd, (&bytes[0]) as CPtr<u8>, bytes.len()) }) {
+                Result.Ok(n) => return Result.Ok(n),
+                Result.Err(11) => {
+                    let _ = wait_ready(fd as i64, Interest.Writable, Option.None)?
+                }
+                Result.Err(4) => {}
+                Result.Err(code) => return Result.Err(pipe_error(code, true)),
+            }
+        }
+    }
+
+    /// The kernel pipe has no userspace write buffer to flush.
+    ///
+    /// ```
+    /// # use zerocopy
+    /// fn flush_pipe(writer: &mut zerocopy.PipeWriter): Result<(), IoError> {
+    ///     writer.flush()
+    /// }
+    /// ```
+    fn flush(&mut self): Result<(), IoError> {
+        Result.Ok(())
+    }
+}
+
+priv fn moved(result: Result<usize, i32>): Result<Transfer, IoError> {
+    match result {
+        Result.Ok(bytes) => Result.Ok(Transfer { bytes: bytes as u64, zero_copy: bytes > 0 }),
+        Result.Err(code) => Result.Err(pipe_error(code, true)),
+    }
+}
+
+/// Move up to `count` bytes from one Linux pipe to another without a userspace
+/// copy. This is one nonblocking operation; callers may see a short transfer
+/// or WouldBlock. Both endpoints must belong to different pipes.
+///
+/// ```
+/// # use zerocopy
+/// if target.os == Os.Linux {
+///     let mut from = zerocopy.Pipe.new().unwrap()
+///     let mut to = zerocopy.Pipe.new().unwrap()
+///     from.writer.write_all("ok".as_bytes()).unwrap()
+///     assert_eq(zerocopy.splice(&mut from.reader, &mut to.writer, 2).unwrap().bytes, 2)
+/// }
+/// ```
+fn splice(from: &mut PipeReader, to: &mut PipeWriter, count: usize): Result<Transfer, IoError> {
+    if os != Os.Linux {
+        return Result.Err(unsupported_pipe())
+    }
+    let input = from.fd
+    let output = to.fd
+    moved(linux_no_sigpipe(|| unsafe { native_splice(input, CPtr.null(), output, CPtr.null(), count, 2) }))
+}
+
+/// Duplicate up to `count` bytes into another Linux pipe without consuming
+/// the first pipe. This operation is nonblocking. Platforms without native
+/// tee cannot reproduce its peek behavior with a buffered read.
+///
+/// ```
+/// # use zerocopy
+/// if target.os == Os.Linux {
+///     let mut from = zerocopy.Pipe.new().unwrap()
+///     let mut to = zerocopy.Pipe.new().unwrap()
+///     from.writer.write_all("ok".as_bytes()).unwrap()
+///     assert_eq(zerocopy.tee(&mut from.reader, &mut to.writer, 2).unwrap().bytes, 2)
+/// }
+/// ```
+fn tee(from: &mut PipeReader, to: &mut PipeWriter, count: usize): Result<Transfer, IoError> {
+    if os != Os.Linux {
+        return Result.Err(unsupported_pipe())
+    }
+    let input = from.fd
+    let output = to.fd
+    moved(linux_no_sigpipe(|| unsafe { native_tee(input, output, count, 2) }))
+}
+
+test "pipe tee duplicates without consuming; splice moves the data" {
+    if os == Os.Linux {
+        let mut from = Pipe.new()?
+        let mut copied = Pipe.new()?
+        let mut consumed = Pipe.new()?
+        assert(tee(&mut from.reader, &mut copied.writer, 4).err().unwrap().kind() == IoErrorKind.WouldBlock)?
+        from.writer.write_all("beta".as_bytes())?
+        assert_eq(tee(&mut from.reader, &mut copied.writer, 4)?, Transfer { bytes: 4, zero_copy: true })?
+        assert_eq(splice(&mut from.reader, &mut consumed.writer, 4)?, Transfer { bytes: 4, zero_copy: true })?
+        assert(splice(&mut from.reader, &mut consumed.writer, 4).err().unwrap().kind() == IoErrorKind.WouldBlock)?
+        let mut buf = List<u8>.new()
+        copied.reader.read_exact(&mut buf, 4)?
+        assert_eq(buf.to_text()?.as_str(), "beta")?
+        buf.clear()
+        consumed.reader.read_exact(&mut buf, 4)?
+        assert_eq(buf.to_text()?.as_str(), "beta")?
+    } else {
+        assert(Pipe.new().err().unwrap().kind() == IoErrorKind.Unsupported)?
+    }
+}
+
+test "pipe EOF and EPIPE preserve the process" {
+    if os == Os.Linux {
+        let Pipe { reader, writer } = Pipe.new()?
+        let mut sender = writer
+        drop(reader)
+        assert(sender.write("no reader".as_bytes()).err().unwrap().kind() == IoErrorKind.BrokenPipe)?
+        let Pipe { reader: input, writer: output } = Pipe.new()?
+        let mut receiver = input
+        drop(output)
+        let mut bytes = List<u8>.new()
+        assert_eq(receiver.read(&mut bytes, 8)?, 0)?
+    }
+}
+
+/// Transfer an explicit regular-file range into a Linux pipe. Does not
+/// change the file cursor. The pipe side is nonblocking, so a full pipe
+/// returns WouldBlock. The filesystem itself may block the caller.
+///
+/// ```
+/// # use zerocopy
+/// fn queue(source: &mut File, pipe: &mut zerocopy.PipeWriter): Result<u64, IoError> {
+///     Result.Ok(zerocopy.splice_from_file(&mut *source, 0, &mut *pipe, 10)?.bytes)
+/// }
+/// ```
+fn splice_from_file(from: &mut File, offset: u64, to: &mut PipeWriter, count: usize): Result<Transfer, IoError> {
+    if os != Os.Linux {
+        return Result.Err(unsupported_pipe())
+    }
+    validate_range(offset, count as u64)?
+    let input = from.as_raw_fd() as i32
+    let output = to.fd
+    moved(linux_no_sigpipe(|| {
+            let mut cursor = offset as i64
+            unsafe { native_splice(input, (&mut cursor) as CPtr<i64>, output, CPtr.null(), count, 2) }
+        }))
+}
+
+/// Transfer pipe data into a regular file at an explicit offset. The
+/// destination must not use append mode; the file cursor is unchanged.
+/// The pipe side is nonblocking, but filesystem work can block the caller.
+///
+/// ```
+/// # use zerocopy
+/// fn save(pipe: &mut zerocopy.PipeReader, dest: &mut File): Result<u64, IoError> {
+///     Result.Ok(zerocopy.splice_to_file(&mut *pipe, &mut *dest, 10, 4)?.bytes)
+/// }
+/// ```
+fn splice_to_file(from: &mut PipeReader, to: &mut File, offset: u64, count: usize): Result<Transfer, IoError> {
+    if os != Os.Linux {
+        return Result.Err(unsupported_pipe())
+    }
+    validate_range(offset, count as u64)?
+    let input = from.fd
+    let output = to.as_raw_fd() as i32
+    moved(linux_no_sigpipe(|| {
+            let mut cursor = offset as i64
+            unsafe { native_splice(input, CPtr.null(), output, (&mut cursor) as CPtr<i64>, count, 2) }
+        }))
+}
+
+/// Transfer bytes from a TCP stream into a Linux pipe without buffering in
+/// userspace. This operation is nonblocking; it may report WouldBlock.
+///
+/// ```
+/// # use zerocopy
+/// fn receive(from: &mut net.TcpStream, to: &mut zerocopy.PipeWriter): Result<u64, IoError> {
+///     Result.Ok(zerocopy.splice_from_socket(&mut *from, &mut *to, 256)?.bytes)
+/// }
+/// ```
+fn splice_from_socket(from: &mut TcpStream, to: &mut PipeWriter, count: usize): Result<Transfer, IoError> {
+    if os != Os.Linux {
+        return Result.Err(unsupported_pipe())
+    }
+    let input = from.as_raw_fd() as i32
+    let output = to.fd
+    moved(linux_no_sigpipe(|| unsafe { native_splice(input, CPtr.null(), output, CPtr.null(), count, 2) }))
+}
+
+/// Transfer bytes from a Linux pipe into a TCP stream without buffering in
+/// userspace. This operation is nonblocking; it may report WouldBlock.
+///
+/// ```
+/// # use zerocopy
+/// fn send(from: &mut zerocopy.PipeReader, to: &mut net.TcpStream): Result<u64, IoError> {
+///     Result.Ok(zerocopy.splice_to_socket(&mut *from, &mut *to, 256)?.bytes)
+/// }
+/// ```
+fn splice_to_socket(from: &mut PipeReader, to: &mut TcpStream, count: usize): Result<Transfer, IoError> {
+    if os != Os.Linux {
+        return Result.Err(unsupported_pipe())
+    }
+    let input = from.fd
+    let output = to.as_raw_fd() as i32
+    moved(linux_no_sigpipe(|| unsafe { native_splice(input, CPtr.null(), output, CPtr.null(), count, 2) }))
+}
+
+test "Linux splice preserves file offsets and crosses a loopback socket" {
+    if os == Os.Linux {
+        let dir = tempfile.TempDir.new()?
+        let source = dir.join("source")
+        let dest = dir.join("destination")
+        write_file(source.as_str(), "012345")?
+        let mut input = File.open(source.as_str())?
+        let mut out = File.create(dest.as_str())?
+        out.write_all("......".as_bytes())?
+        let listener = net.TcpListener.bind("127.0.0.1:0")?
+        let addr = listener.local_addr()?.to_text()
+        let mut sender = TcpStream.connect(addr.as_str())?
+        let (mut receiver, _) = listener.accept()?
+        let mut ingress = Pipe.new()?
+        let mut egress = Pipe.new()?
+        assert_eq(splice_from_file(&mut input, 2, &mut ingress.writer, 3)?, Transfer { bytes: 3, zero_copy: true })?
+        assert_eq(splice_to_socket(&mut ingress.reader, &mut sender, 3)?, Transfer { bytes: 3, zero_copy: true })?
+        let _ = wait_ready(receiver.as_raw_fd(), Interest.Readable, Option.Some(Duration.from_secs(1)))?
+        assert_eq(
+            splice_from_socket(&mut receiver, &mut egress.writer, 3)?,
+            Transfer { bytes: 3, zero_copy: true },
+        )?
+        assert_eq(splice_to_file(&mut egress.reader, &mut out, 1, 3)?, Transfer { bytes: 3, zero_copy: true })?
+        assert_eq(input.seek(SeekFrom.Current(0))?, 0)?
+        assert_eq(out.seek(SeekFrom.Current(0))?, 6)?
+        out.close()?
+        assert_eq(read_to_string(dest.as_str())?.as_str(), ".234..")?
     }
 }

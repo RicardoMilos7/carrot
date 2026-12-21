@@ -1,7 +1,24 @@
-use lua.{State, Value}
+use std.env
+
+use lua.{LuaError, State, Value}
 
 fn main(): Result<()> {
-    let mut vm = State.open()?
+    let argv = env.args()
+    let mut vm = if argv.len() > 1 { unsafe { State.open_path(argv[1].as_str())? } } else { State.open()? }
+    let before = vm.evaluate("return debug, pcall")?
+    assert(if let Value.Nil = before[0] { true } else { false })
+    assert(if let Value.Nil = before[1] { true } else { false })
+    vm.enable_base_library()?
+    let caught = vm.evaluate("return pcall(function() error('sentinel') end), debug")?
+    assert(if let Value.Boolean(value) = caught[0] { !value } else { false })
+    assert(if let Value.Nil = caught[1] { true } else { false })
+    match vm.evaluate("local function inner() error('native trace') end; inner()") {
+        Result.Err(LuaError.Script(_, message)) => {
+            assert(message.contains("native trace"))
+            assert(message.contains("stack traceback:"))
+        }
+        _ => assert(false),
+    }
     let values = vm.evaluate("local x = 20; local function add(y) return x + y end; return add(22)")?
     if let Value.Integer(value) = values[0] {
         assert_eq(value, 42)

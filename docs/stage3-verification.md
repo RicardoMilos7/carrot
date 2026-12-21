@@ -62,5 +62,5 @@ every native backend or every proposed extension is complete.
 | #1344–#1347 | `iouring`, `usb`, `bluetooth`, `serial` | Native Linux support varies by device/transport; see the per-package specs and fixtures. BlueZ is Linux-only; USB hotplug and isochronous support are not covered. |
 | #1349 | `cpu` | OS-sourced feature/topology records; native CPUID/XGETBV and some OS identity features remain open. |
 | #1352 | `blas` | Checked BLAS/LAPACK and Linux Netlib fixtures; borrowed views and other vendor/runtime verification are not complete. |
-| #1353 | `zerocopy` | Linux native sendfile and copy range plus portable fallback; native Windows/macOS transfer, splice/tee and cloning are not covered. |
+| #1353 | `zerocopy` | Linux sendfile, copy range, reflink, splice and tee; portable buffering where the contract permits it. Native Windows/macOS transfers and kernel/filesystem support need separate validation. |
 | #1354 | `affinity` | Linux pinning and NUMA placement, Windows group and macOS hint APIs; scheduler-worker policy remains open. |

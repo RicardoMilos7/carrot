@@ -1,0 +1,12 @@
+//! Internal libc pipe transfer signatures.
+c {
+    fn splice(
+        input: i32,
+        in_offset: CPtr<i64>,
+        output: i32,
+        out_offset: CPtr<i64>,
+        count: usize,
+        flags: u32,
+    ): isize
+    fn tee(input: i32, output: i32, count: usize, flags: u32): isize
+}

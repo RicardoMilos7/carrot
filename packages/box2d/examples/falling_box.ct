@@ -1,3 +1,4 @@
+use std.dylib.Library
 use std.env
 use std.fs
 
@@ -5,6 +6,21 @@ use box2d.{BodyType, Contact, World, vec}
 
 fn main(): Result<()> {
     let argv = env.args()
+    if argv.len() > 1 {
+        // Keep the native library resident until after both worlds have dropped.
+        let library = unsafe { Library.open(argv[1].as_str())? }
+        let count = unsafe { library.symbol("b2GetByteCount")? as c fn(): i32 }
+        let baseline = unsafe { count() }
+        exercise(argv.as_slice(), unsafe { Option.Some((count, baseline)) })?
+        assert_eq(unsafe { count() }, baseline)
+        drop(library)
+    } else {
+        exercise(argv.as_slice(), Option.None)?
+    }
+    Result.Ok(())
+}
+
+fn exercise(argv: [String], probe: Option<(c fn(): i32, i32)>): Result<()> {
     let mut world = unsafe {
         if argv.len() > 1 {
             World.open_path(argv[1].as_str(), vec(0.0, -10.0))?
@@ -52,14 +68,23 @@ fn main(): Result<()> {
     assert(other.body_position(falling).is_err())
     let a = other.body(BodyType.Dynamic, vec(0.0, 0.0))?
     let b = other.body(BodyType.Dynamic, vec(2.0, 0.0))?
-    let _circle = other.circle_shape(a, 0.5)?
+    let circle = other.circle_shape(a, 0.5)?
     let joint = other.connect_distance(a, b, 2.0)?
     other.remove_body(a)?
     assert(other.disconnect(joint).is_err())
+    assert(other.remove_shape(circle).is_err())
+    let replacement = other.circle_shape(b, 0.5)?
+    assert(replacement != circle)
+    assert(other.remove_shape(circle).is_err())
+    let circle_hit = other.ray(vec(2.0, 3.0), vec(0.0, -6.0))?.unwrap()
+    assert_eq(circle_hit.shape, replacement)
     world.remove_body(falling)?
     assert(world.body_position(falling).is_err())
     assert(world.remove_shape(falling_shape).is_err())
     assert(world.step(0.0).is_err())
+    if let Option.Some((count, baseline)) = probe {
+        assert(unsafe { count() } > baseline)
+    }
     println(format("Box2D falling-box reference: {} {}", end.x, end.y))
     Result.Ok(())
 }

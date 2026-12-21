@@ -1,13 +1,26 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <box2d/box2d.h>
+_Static_assert(sizeof(b2Vec2) == 8, "vector");
+_Static_assert(offsetof(b2Vec2, y) == 4, "vector y");
 _Static_assert(sizeof(b2BodyId) == 8, "body id");
+_Static_assert(sizeof(b2ShapeId) == 8, "shape id");
+_Static_assert(offsetof(b2ShapeId, generation) == 6, "shape generation");
+_Static_assert(sizeof(b2JointId) == 8, "joint id");
 _Static_assert(sizeof(b2WorldId) == 4, "world id");
 _Static_assert(sizeof(b2WorldDef) == 96, "world definition");
 _Static_assert(offsetof(b2WorldDef, enqueueTask) == 56, "enqueueTask offset");
 _Static_assert(sizeof(b2BodyDef) == 80, "body definition");
 _Static_assert(sizeof(b2ShapeDef) == 80, "shape definition");
+_Static_assert(offsetof(b2ShapeDef, filter) == 40, "shape collision filter");
+_Static_assert(sizeof(b2DistanceJointDef) == 96, "distance joint definition");
+_Static_assert(offsetof(b2DistanceJointDef, length) == 32, "joint length");
+_Static_assert(sizeof(b2RayResult) == 40, "ray result");
+_Static_assert(offsetof(b2RayResult, hit) == 36, "ray hits");
+_Static_assert(sizeof(b2ContactEvents) == 40, "contact events");
+_Static_assert(offsetof(b2ContactEvents, beginCount) == 24, "contact begin count");
 int main(void) {
+    int baseline = b2GetByteCount();
     b2WorldDef world_def = b2DefaultWorldDef();
     world_def.gravity = (b2Vec2){0.0f, -10.0f};
     world_def.workerCount = 1;
@@ -35,5 +48,5 @@ int main(void) {
     b2Vec2 final = b2Body_GetPosition(falling);
     printf("%.8f %.8f %d\n", (double)final.x, (double)final.y, saw_contact);
     b2DestroyWorld(world);
-    return 0;
+    return b2GetByteCount() != baseline;
 }

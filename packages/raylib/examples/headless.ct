@@ -1,7 +1,7 @@
 use std.env
 use std.fs
 
-use raylib.{Session, rgba}
+use raylib.{Camera2D, Session, Vector2, rgba}
 use tempfile.TempDir
 
 fn main(): Result<()> {
@@ -22,6 +22,18 @@ fn main(): Result<()> {
     assert_eq(ray.color_int(mark), 0xee6435ff)
     let restored = ray.color_from_int(0x0e1728ff)
     assert_eq((restored.r, restored.g, restored.b), (14 as u8, 23 as u8, 40 as u8))
+    let mut camera = Camera2D {
+        offset: Vector2 { x: 4.0, y: 6.0 },
+        target: Vector2 { x: 2.0, y: -1.0 },
+        rotation: 0.0,
+        zoom: 2.0,
+    }
+    let viewport = ray.world_to_screen(Vector2 { x: 12.0, y: 4.0 }, camera)?
+    assert_eq((viewport.x, viewport.y), (24.0 as f32, 16.0 as f32))
+    let point = ray.screen_to_world(viewport, camera)?
+    assert_eq((point.x, point.y), (12.0 as f32, 4.0 as f32))
+    camera.zoom = 0.0
+    assert(ray.screen_to_world(viewport, camera).is_err())
     let temporary = TempDir.new()?
     let path = temporary.join("fixture.png")
     ray.export_png(image, path.as_str())?
@@ -37,6 +49,6 @@ fn main(): Result<()> {
         env.remove("DISPLAY")?
         assert(ray.open_window(160, 90, "no display", hidden: true).is_err())
     }
-    println("raylib: headless image and PNG")
+    println("raylib: headless camera, image and PNG")
     Result.Ok(())
 }

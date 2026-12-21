@@ -13,8 +13,24 @@ semantics and a bounded buffer, preserving the file cursor. It reports
 operation and wait through reactor readiness on a full socket. It protects
 the caller from SIGPIPE without changing the process-wide signal disposition.
 Native disk access can still block the calling thread: use `send_file` to
-keep reads on the standard helper pool. Native macOS/Windows socket transfer,
-splice/tee/clone operations from #1353, and benchmarks remain follow-ups.
+keep reads on the standard helper pool. Native macOS/Windows socket transfer
+remains a follow-up.
+
+`clone_file` creates a fresh destination and attempts Linux copy-on-write
+cloning before falling back to a bounded buffered copy. Other hosts use the
+portable path. It copies contents only, never overwrites an existing
+destination, and may leave a partially written new file on error. Use
+`clone_file_with_kernel(..., false)` to avoid native filesystem work on the
+calling thread.
+
+On Linux, `Pipe.new()` creates independent nonblocking read and write handles.
+Their standard Read/Write operations use reactor readiness. `splice` moves
+data between pipes; `tee` duplicates it without consuming the input.
+`splice_from_file` / `splice_to_file` preserve the file cursor, while
+`splice_from_socket` / `splice_to_socket` can transfer TCP data without a
+userspace buffer. These one-shot calls can return a short count or WouldBlock.
+The filesystem side can still block. Unsupported targets return Unsupported;
+tee has no buffered fallback because reading would consume the source.
 
 A temp file fixture and in-process IPv4 loopback cover the offset, EOF,
 bounded fallback and cursor guarantees:

@@ -1,6 +1,7 @@
 use std.env
+use std.fs
 
-use sdl3.{Color, Config, Event, Session}
+use sdl3.{Color, Config, Event, SdlError, Session}
 use sdl3.FRect
 use tempfile.TempDir
 
@@ -19,12 +20,22 @@ fn main(): Result<()> {
     let color = Color.rgba(31, 123, 194)
     sdl.fill_surface(surface, color)?
     assert_eq(sdl.pixel(surface, 3, 2)?, color)
-    assert(sdl.pixel(surface, 9, 9).is_err())
+    match sdl.pixel(surface, 9, 9) {
+        Result.Err(SdlError.Native(message)) => assert(!message.is_empty()),
+        _ => assert(false),
+    }
     let temporary = TempDir.new()?
     let file = temporary.join("test.bmp")
     sdl.save_bmp(surface, file.as_str())?
     let decoded = sdl.load_bmp(file.as_str())?
-    assert_eq(sdl.pixel(decoded, 0, 0)?, color)
+    for y in 0..3 {
+        for x in 0..4 {
+            assert_eq(sdl.pixel(decoded, x, y)?, sdl.pixel(surface, x, y)?)
+        }
+    }
+    let copied_file = temporary.join("round-trip.bmp")
+    sdl.save_bmp(decoded, copied_file.as_str())?
+    assert_eq(fs.read(file.as_str())?, fs.read(copied_file.as_str())?)
     let w = sdl.create_window("SDL3 dummy", 32, 24, hidden: true)?
     assert_eq(sdl.size(w)?, (32, 24))
     sdl.create_renderer(w, software: true)?
@@ -39,13 +50,28 @@ fn main(): Result<()> {
     assert(sdl.close_texture(texture).is_err())
     sdl.push_wake(73)?
     let mut wake = false
-    for _ in 0..64 {
-        if let Option.Some(Event.Wake(code)) = sdl.next_event() {
+    for event in sdl.events(limit: 64) {
+        if let Event.Wake(code) = event {
             wake = code == 73
             break
         }
     }
     assert(wake)
+    sdl.push_wake(74)?
+    sdl.push_wake(75)?
+    assert(sdl.events(limit: 0).next().is_none())
+    let mut found = false
+    for _ in 0..64 {
+        let mut single = sdl.events(limit: 1)
+        if let Option.Some(Event.Wake(code)) = single.next() {
+            assert_eq(code, 74)
+            assert(single.next().is_none())
+            found = true
+            break
+        }
+    }
+    assert(found)
+    assert(if let Option.Some(Event.Wake(75)) = sdl.next_event() { true } else { false })
     let stream = sdl.audio_stream(48000, 1, 48000, 1)?
     let pcm = List.from([0 as u8, 0, 1, 0, 255, 255, 236, 127])
     sdl.write_audio(stream, pcm.as_slice())?
@@ -62,6 +88,17 @@ fn main(): Result<()> {
     assert(sdl.close_audio(stream).is_err())
     sdl.close_surface(surface)?
     assert(sdl.close_surface(surface).is_err())
-    println("SDL3 dummy: pixels, BMP, events, renderer and PCM")
+    drop(sdl)
+    let mut restarted = unsafe {
+        if argv.len() > 1 {
+            Session.open_path(argv[1].as_str(), Config.new())?
+        } else {
+            Session.open(Config.new())?
+        }
+    }
+    let reopened_window = restarted.create_window("Reopened session", 32, 24, hidden: true)?
+    assert(restarted.size(w).is_err())
+    assert_eq(restarted.size(reopened_window)?, (32, 24))
+    println("SDL3 dummy: pixels, BMP, events, renderer, PCM and restart")
     Result.Ok(())
 }

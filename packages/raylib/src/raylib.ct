@@ -113,6 +113,8 @@ priv struct Api {
     is_gamepad_available: c fn(i32): u8,
     get_gamepad_axis_movement: c fn(i32, i32): f32,
     get_mouse_position: c fn(): raw.Vector2,
+    project: c fn(raw.Vector2, raw.Camera2D): raw.Vector2,
+    unproject: c fn(raw.Vector2, raw.Camera2D): raw.Vector2,
     draw_rectangle: c fn(i32, i32, i32, i32, raw.Color),
     load_image: c fn(CPtr<CChar>): raw.Image,
     is_image_valid: c fn(raw.Image): u8,
@@ -167,6 +169,14 @@ Api {
                 i32,
             ): f32,
             get_mouse_position: lib.symbol("GetMousePosition").map_err(library_error)? as c fn(): raw.Vector2,
+            project: lib.symbol("GetWorldToScreen2D").map_err(library_error)? as c fn(
+                raw.Vector2,
+                raw.Camera2D,
+            ): raw.Vector2,
+            unproject: lib.symbol("GetScreenToWorld2D").map_err(library_error)? as c fn(
+                raw.Vector2,
+                raw.Camera2D,
+            ): raw.Vector2,
             draw_rectangle: lib.symbol("DrawRectangle").map_err(library_error)? as c fn(i32, i32, i32, i32, raw.Color),
             load_image: lib.symbol("LoadImage").map_err(library_error)? as c fn(CPtr<CChar>): raw.Image,
             is_image_valid: lib.symbol("IsImageValid").map_err(library_error)? as c fn(raw.Image): u8,
@@ -320,6 +330,18 @@ priv fn valid_text(text: str): bool {
 /// ```
 fn rgba(r: u8, g: u8, b: u8, a: u8 = 255): Color {
     Color { r, g, b, a }
+}
+
+priv fn valid_camera(point: Vector2, camera: Camera2D): bool {
+    point.x.is_finite()
+        && point.y.is_finite()
+        && camera.target.x.is_finite()
+        && camera.target.y.is_finite()
+        && camera.offset.x.is_finite()
+        && camera.offset.y.is_finite()
+        && camera.rotation.is_finite()
+        && camera.zoom.is_finite()
+        && camera.zoom > 0.0
 }
 
 // The upstream Linux desktop release can continue into OpenGL setup after
@@ -575,6 +597,44 @@ Session {
     /// ```
     fn color_int(&self, color: Color): u32 {
         unsafe { (self.api.color_to_int)(color) as u32 }
+    }
+
+    /// Map a finite world point into a 2D camera’s viewport. No window is needed.
+    ///
+    /// ```
+    /// use raylib.{Camera2D, RayError, Session, Vector2}
+    /// fn place(ray: &Session, camera: Camera2D): Result<Vector2, RayError> {
+    ///     ray.world_to_screen(Vector2 { x: 12.0, y: 4.0 }, camera)
+    /// }
+    /// ```
+    fn world_to_screen(&self, point: Vector2, camera: Camera2D): Result<Vector2, RayError> {
+        if !valid_camera(point, camera) {
+            return Result.Err(RayError.InvalidArgument)
+        }
+        let result = unsafe { (self.api.project)(point, camera) }
+        if !result.x.is_finite() || !result.y.is_finite() {
+            return Result.Err(RayError.InvalidArgument)
+        }
+        Result.Ok(result)
+    }
+
+    /// Convert a viewport point back into world coordinates without a window.
+    ///
+    /// ```
+    /// use raylib.{Camera2D, RayError, Session, Vector2}
+    /// fn pick(ray: &Session, camera: Camera2D): Result<Vector2, RayError> {
+    ///     ray.screen_to_world(Vector2 { x: 24.0, y: 16.0 }, camera)
+    /// }
+    /// ```
+    fn screen_to_world(&self, point: Vector2, camera: Camera2D): Result<Vector2, RayError> {
+        if !valid_camera(point, camera) {
+            return Result.Err(RayError.InvalidArgument)
+        }
+        let result = unsafe { (self.api.unproject)(point, camera) }
+        if !result.x.is_finite() || !result.y.is_finite() {
+            return Result.Err(RayError.InvalidArgument)
+        }
+        Result.Ok(result)
     }
 
     /// Create the session’s window, with optional offscreen visibility.
@@ -1117,5 +1177,27 @@ test "Raylib 5.5 compact value layouts and explicit path" {
     assert_eq(Vector2.size(), 8)?
     assert_eq(Vector3.size(), 12)?
     assert_eq(raw.Image.size(), 24)?
+    assert_eq(Vector4.size(), 16)?
+    assert_eq(Rectangle.size(), 16)?
+    assert_eq(Camera2D.size(), 24)?
+    assert_eq(Camera3D.size(), 44)?
+    assert_eq(raw.Texture2D.size(), 20)?
+    assert_eq(raw.Font.size(), 48)?
+    assert_eq(raw.Mesh.size(), 120)?
+    assert_eq(raw.Model.size(), 120)?
+    assert_eq(raw.Sound.size(), 40)?
+    assert_eq(raw.Color.fields[3].offset, 3)?
+    assert_eq(raw.Vector2.fields[1].offset, 4)?
+    assert_eq(raw.Vector3.fields[2].offset, 8)?
+    assert_eq(raw.Vector4.fields[3].offset, 12)?
+    assert_eq(raw.Rectangle.fields[3].offset, 12)?
+    assert_eq(raw.Camera2D.fields[3].offset, 20)?
+    assert_eq(raw.Camera3D.fields[4].offset, 40)?
+    assert_eq(raw.Image.fields[1].offset, 8)?
+    assert_eq(raw.Texture2D.fields[4].offset, 16)?
+    assert_eq(raw.Font.fields[4].offset, 32)?
+    assert_eq(raw.Mesh.fields[16].offset, 112)?
+    assert_eq(raw.Model.fields[8].offset, 112)?
+    assert_eq(raw.Sound.fields[1].offset, 32)?
     unsafe { assert(Session.open_path("relative").is_err())? }
 }

@@ -607,5 +607,9 @@ Session : Drop {
 test "GLFW data ABI and rejected path" {
     assert_eq(raw.GLFWgamepadstate.size(), 40)?
     assert_eq(raw.GLFWvidmode.size(), 24)?
+    assert_eq(raw.GLFWvidmode.fields[1].offset, 4)?
+    assert_eq(raw.GLFWvidmode.fields[5].offset, 20)?
+    assert_eq(raw.GLFWgamepadstate.fields[0].offset, 0)?
+    assert_eq(raw.GLFWgamepadstate.fields[1].offset, 16)?
     unsafe { assert(Session.open_path("relative", Platform.Null).is_err())? }
 }

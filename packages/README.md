@@ -209,13 +209,20 @@ Stage 3 packages and extensions:
 - [`cron`](cron/README.md), [`state_machine`](state_machine/README.md), and [`test_support`](test_support/README.md)
   add clock-driven scheduling, typed transition tables, model-based checks, and structured snapshot helpers.
 - [`jsonrpc`](jsonrpc/README.md) provides bounded messages and framing. [`httpmock`](httpmock/README.md) is a
-  loopback test helper, not a web framework. The [`db`](db/README.md) package already provides the query builder
-  and versioned migrations.
+  loopback test helper, not a web framework. [`email`](email/README.md) builds MIME messages and sends them via
+  SMTP, while [`mqtt`](mqtt/README.md) supplies a client for message brokers. The [`db`](db/README.md)
+  package supplies the query builder and versioned migrations.
 - [`cpu`](cpu/README.md), [`serial`](serial/README.md), [`affinity`](affinity/README.md),
   [`zerocopy`](zerocopy/README.md), and [`bluetooth`](bluetooth/README.md) document which adapters are native
   and where only portable helpers are available.
-- [`lua`](lua/README.md) and [`blas`](blas/README.md) use separately installed native libraries. Check each
-  README for supported library versions, platform requirements, and tested operations.
+- [`dataframe`](dataframe/README.md) provides typed nullable columns and CSV/JSON exchange,
+  [`geometry`](geometry/README.md) provides spatial primitives and indexes, [`charts`](charts/README.md)
+  generates SVG, and [`color`](color/README.md) converts color spaces.
+- [`lua`](lua/README.md), [`blas`](blas/README.md), [`glfw`](glfw/README.md), [`sdl3`](sdl3/README.md),
+  [`raylib`](raylib/README.md), [`box2d`](box2d/README.md), and [`miniaudio`](miniaudio/README.md)
+  use separately supplied native libraries. Check each README for supported versions, requirements, and examples.
+- [`iouring`](iouring/README.md) covers supported Linux ring operations; [`usb`](usb/README.md) uses libusb.
+  Both distinguish unsupported hosts or sandbox policies from successful device access.
 
 Later libraries are added here, one folder each, as they are written.
 
