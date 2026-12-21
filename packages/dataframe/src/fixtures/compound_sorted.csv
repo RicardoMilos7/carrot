@@ -1,0 +1,11 @@
+region,active,units,label
+east,true,,e-missing-units
+east,false,6,e-high
+east,false,5,e-no
+east,false,,e-missing-false
+west,,4,w-unknown
+west,true,3,w-start
+west,true,3,w-tie
+,,7,both-missing
+,true,2,missing-true
+,true,1,missing-true-again

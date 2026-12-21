@@ -1,0 +1,2350 @@
+//! Runtime-loaded LP64 CBLAS and LAPACKE, without an implicit vendor dependency.
+priv use features
+priv use linked
+priv use linked_accelerate
+use lapack.{Eigenvalues, Lu, Svd}
+use matrix
+use matrix.{
+    BlasError,
+    Layout,
+    Matrix,
+    Order,
+    Transpose,
+    from_fixed_math,
+    from_math,
+    to_fixed_math,
+    to_math,
+    vector_as_slice,
+    vector_from_math,
+    vector_to_math,
+}
+use raw
+use view.{MatrixView, MatrixViewMut}
+priv use std.dylib.{Library, LibraryError}
+priv use std.target.{Arch, Os, arch, os}
+
+priv use matrix.vector_len
+
+priv const ACCELERATE_FRAMEWORK: str = "/System/Library/Frameworks/Accelerate.framework/Accelerate"
+
+/// Selects which triangle of a matrix a routine reads or writes. The other
+/// triangle is not a second copy of the input or output.
+///
+/// ```carrot
+/// use blas.{Blas, Diagonal, Layout, Matrix, Transpose, Triangle}
+///
+/// let blas = Blas.open() orelse return
+/// let a = Matrix.from_list(Layout.compact(2, 2).unwrap(), List.from([2.0, 99.0, 1.0, 3.0])).unwrap()
+/// let mut rhs = List.from([2.0, 7.0])
+/// blas.trsv(&a, Triangle.Lower, Transpose.No, Diagonal.NonUnit, &mut rhs).unwrap()
+/// assert_eq(rhs, List.from([1.0, 2.0])) // The upper-right 99 is never read.
+/// ```
+enum Triangle : Copy, Clone, Eq, Debug {
+    /// Use the diagonal and entries above it.
+    Upper,
+    /// Use the diagonal and entries below it.
+    Lower,
+}
+Triangle {
+    priv fn code(self): i32 {
+        if self == Triangle.Upper {
+            121
+        } else {
+            122
+        }
+    }
+}
+
+/// Chooses whether a triangular routine reads the diagonal (`NonUnit`)
+/// or treats it as all ones without reading it (`Unit`).
+///
+/// ```carrot
+/// use blas.{Blas, Diagonal, Layout, Matrix, Transpose, Triangle}
+///
+/// let blas = Blas.open() orelse return
+/// let a = Matrix.from_list(Layout.compact(2, 2).unwrap(), List.from([0.0, 2.0, 0.0, 0.0])).unwrap()
+/// let mut rhs = List.from([5.0, 2.0])
+/// blas.trsv(&a, Triangle.Upper, Transpose.No, Diagonal.Unit, &mut rhs).unwrap()
+/// assert_eq(rhs, List.from([1.0, 2.0])) // The stored diagonal is ignored.
+/// ```
+enum Diagonal : Copy, Clone, Eq, Debug {
+    /// Read the diagonal values from storage.
+    NonUnit,
+    /// Treat the diagonal as all ones without reading it.
+    Unit,
+}
+Diagonal {
+    priv fn code(self): i32 {
+        if self == Diagonal.NonUnit {
+            131
+        } else {
+            132
+        }
+    }
+}
+
+/// Selects whether a triangular matrix multiplies the solution on its left
+/// (`A X = B`) or its right (`X A = B`) in a matrix solve.
+///
+/// ```carrot
+/// use blas.{Blas, Diagonal, Layout, Matrix, Side, Transpose, Triangle}
+///
+/// let blas = Blas.open() orelse return
+/// let a = Matrix.from_list(Layout.compact(2, 2).unwrap(), List.from([2.0, 1.0, 0.0, 3.0])).unwrap()
+/// let mut rhs = Matrix.from_list(Layout.compact(1, 2).unwrap(), List.from([4.0, 5.0])).unwrap()
+/// blas.trsm(Side.Right, Triangle.Upper, Transpose.No, Diagonal.NonUnit, 1.0, &a, &mut rhs).unwrap()
+/// assert_eq(rhs.storage().to_list(), List.from([2.0, 1.0]))
+/// ```
+enum Side : Copy, Clone, Eq, Debug {
+    /// Solve with op(A) multiplying X on the left.
+    Left,
+    /// Solve with op(A) multiplying X on the right.
+    Right,
+}
+Side {
+    priv fn code(self): i32 {
+        if self == Side.Left {
+            141
+        } else {
+            142
+        }
+    }
+}
+
+priv fn load_error(failure: LibraryError): BlasError {
+    BlasError.Library(format("{failure}"))
+}
+
+priv unsafe fn optional_symbol(lib: &Library, name: str): CPtr<CVoid> {
+    match lib.symbol(name) {
+        Result.Ok(ptr) => ptr,
+        Result.Err(_) => CPtr.null(),
+    }
+}
+
+/// Selects an installed LP64 BLAS provider without silently switching
+/// away from an explicit choice.
+///
+/// ```carrot
+/// use blas.{Blas, Provider}
+/// let blas = Blas.open_with(Provider.Auto) orelse return
+/// let x = List.from([2.0, 3.0])
+/// assert_eq(blas.dot(x.as_slice(), x.as_slice()).unwrap(), 13.0)
+/// ```
+enum Provider : Copy, Clone, Eq, Debug {
+    /// Prefer the target's standard backend, with its documented fallback.
+    Auto,
+    /// Use the installed OpenBLAS library.
+    OpenBlas,
+    /// Use Apple's system framework; available only on macOS.
+    Accelerate,
+    /// Use the platform's system CBLAS, independent of BLAS's OpenBLAS preference.
+    System,
+}
+
+/// Native interface that supplies every LAPACK routine used by this package.
+///
+/// ```carrot
+/// use blas.{Blas, LapackBackend}
+/// let blas = Blas.open() orelse return
+/// if let Option.Some(LapackBackend.Accelerate) = blas.lapack_backend() {
+///     // Use the system framework without a separate LAPACKE library.
+///     println("Accelerate LAPACK")
+/// }
+/// ```
+enum LapackBackend : Copy, Clone, Eq, Debug {
+    Lapacke,
+    Accelerate,
+}
+
+priv fn openblas_library(): Result<Library, LibraryError> {
+    if os == Os.MacOs {
+        // Homebrew's OpenBLAS formula is intentionally keg-only.
+        let path = if arch == Arch.Aarch64 {
+            "/opt/homebrew/opt/openblas/lib/libopenblas.dylib"
+        } else {
+            "/usr/local/opt/openblas/lib/libopenblas.dylib"
+        }
+        Library.open(path)
+    } else if os == Os.Windows {
+        match Library.open_system("libopenblas.dll") {
+            Result.Ok(lib) => Result.Ok(lib),
+            Result.Err(_) => Library.open_system("openblas.dll"),
+        }
+    } else {
+        Library.open_system("libopenblas.so.0")
+    }
+}
+
+priv fn system_lapacke(): Option<Library> {
+    if os == Os.MacOs {
+        // The conventional Homebrew LAPACK keg is independent of the
+        // installed OpenBLAS provider. Do not search the working directory.
+        let path = if arch == Arch.Aarch64 {
+            "/opt/homebrew/opt/lapack/lib/liblapacke.dylib"
+        } else {
+            "/usr/local/opt/lapack/lib/liblapacke.dylib"
+        }
+        Library.open(path).ok()
+    } else if os == Os.Linux {
+        Library.open_system("liblapacke.so.3").ok()
+    } else {
+        Option.None
+    }
+}
+
+priv fn checked_iamax_index(index: usize, n: i32): Result<Option<usize>, BlasError> {
+    if index >= n as usize {
+        Result.Err(BlasError.Library("CBLAS IAMAX returned an index outside its input".to_string()))
+    } else {
+        Result.Ok(Option.Some(index))
+    }
+}
+
+priv fn validate_lp64(lib: &Library): Result<(), BlasError> {
+    unsafe {
+        let config_address = optional_symbol(lib, "openblas_get_config")
+        if !config_address.is_null() {
+            let config = config_address as c fn(): CPtr<CChar>
+            validate_openblas_config(config())?
+        }
+        Result.Ok(())
+    }
+}
+
+priv unsafe fn validate_openblas_config(text: CPtr<CChar>): Result<(), BlasError> {
+    if !text.is_null() && CStr.to_string(text).as_str().contains("USE64BITINT") {
+        return Result.Err(BlasError.Library("ILP64 OpenBLAS is not supported".to_string()))
+    }
+    Result.Ok(())
+}
+
+/// A loaded, trusted LP64 (32-bit BLAS integer) implementation. The handle
+/// keeps its native provider loaded while operations use it.
+///
+/// ```carrot
+/// use blas.{Blas}
+///
+/// let blas = Blas.open() orelse return
+/// let values = List.from([3.0, 4.0])
+/// assert_eq(blas.nrm2(values.as_slice()).unwrap(), 5.0)
+/// ```
+struct Blas {
+    // None is reserved for the explicitly linked LP64 adapter.
+    priv library: Option<Library>,
+    priv lapack: Option<Library>,
+    // Accelerate's CBLAS IAMAX returns a 32-bit LP64 integer rather than
+    // OpenBLAS/Netlib's size_t CBLAS_INDEX. Do not select by target alone:
+    // OpenBLAS is also supported on macOS.
+    priv accelerate_index: bool,
+    priv shape_panics: bool,
+}
+
+Blas {
+    /// Uses the target default, or a single enabled BLAS provider feature
+    /// when building this package directly. Ordinary CBLAS calls do not
+    /// require LAPACKE to be installed.
+    ///
+    /// ```carrot
+    /// use blas.Blas
+    /// let blas = Blas.open() orelse return // No installed provider on this host.
+    /// let x = List.from([2.0, 3.0])
+    /// assert_eq(blas.dot(x.as_slice(), x.as_slice()).unwrap(), 13.0)
+    /// ```
+    fn open(): Result<Blas, BlasError> {
+        if features.openblas && !features.accelerate {
+            Blas.open_with(Provider.OpenBlas)
+        } else if features.accelerate && !features.openblas {
+            Blas.open_with(Provider.Accelerate)
+        } else {
+            Blas.open_with(Provider.Auto)
+        }
+    }
+
+    /// Opens a selected installed provider. Auto uses Accelerate on macOS
+    /// and prefers OpenBLAS on Linux and Windows. On Linux, Auto can fall back
+    /// to system CBLAS if OpenBLAS is absent, and both can use system LAPACKE.
+    /// Explicit OpenBLAS on macOS can use LAPACKE from the standard Homebrew
+    /// LAPACK keg when OpenBLAS does not bundle it. Explicit choices never
+    /// substitute another CBLAS backend.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Provider}
+    /// let blas = Blas.open_with(Provider.OpenBlas) orelse return
+    /// assert(blas.threads().unwrap() > 0)
+    /// ```
+    fn open_with(provider: Provider): Result<Blas, BlasError> {
+        if os != Os.Linux && os != Os.Windows && os != Os.MacOs {
+            return Result.Err(BlasError.Unavailable("native CBLAS".to_string()))
+        }
+        if provider == Provider.Accelerate
+            || (os == Os.MacOs && (provider == Provider.Auto || provider == Provider.System)) {
+            if os != Os.MacOs {
+                return Result.Err(BlasError.Unavailable("Accelerate requires macOS".to_string()))
+            }
+            return Result.Ok(
+                Blas {
+                    library: Option.Some(Library.open(ACCELERATE_FRAMEWORK).map_err(load_error)?),
+                    lapack: Option.None,
+                    accelerate_index: true,
+                    shape_panics: false,
+                },
+            )
+        }
+        if provider == Provider.OpenBlas || provider == Provider.Auto {
+            match openblas_library() {
+                Result.Ok(library) => {
+                    validate_lp64(&library)?
+                    // Distributions may split LAPACKE out of their OpenBLAS package.
+                    let lapack = if unsafe { optional_symbol(&library, "LAPACKE_dgetrf").is_null() } {
+                        system_lapacke()
+                    } else {
+                        Option.None
+                    }
+                    return Result.Ok(
+                        Blas { library: Option.Some(library), lapack, accelerate_index: false, shape_panics: false },
+                    )
+                }
+                Result.Err(failure) => {
+                    if provider == Provider.OpenBlas || os == Os.Windows {
+                        return Result.Err(load_error(failure))
+                    }
+                }
+            }
+        }
+        if os != Os.Linux {
+            return Result.Err(
+                BlasError.Unavailable("system CBLAS requires Linux or macOS; select OpenBLAS on Windows".to_string()),
+            )
+        }
+        let library = Library.open_system("libblas.so.3").map_err(load_error)?
+        validate_lp64(&library)?
+        Result.Ok(
+            Blas {
+                library: Option.Some(library),
+                lapack: system_lapacke(),
+                accelerate_index: false,
+                shape_panics: false,
+            },
+        )
+    }
+
+    /// The absolute paths must identify trusted native libraries with the LP64 C ABI.
+    /// Do not pass an ILP64 OpenBLAS build to this entry point.
+    /// Loads a trusted LP64 CBLAS library from an absolute path, and optionally
+    /// a separate LAPACKE library. Loading native code is unsafe: the path must be
+    /// trusted and the library must implement the declared LP64 (not ILP64) ABI.
+    /// Except for Apple's canonical Accelerate framework path, CBLAS IAMAX
+    /// entries in the supplied library must return `size_t` as in OpenBLAS
+    /// and Netlib. Use `open_with(Provider.Accelerate)` for Accelerate.
+    /// Relative paths are rejected rather than searched.
+    ///
+    /// ```carrot
+    /// use blas.{Blas}
+    ///
+    /// let result = unsafe { Blas.open_path("relative-provider") }
+    /// assert(result.is_err())
+    /// ```
+    unsafe fn open_path(cblas: str, lapacke: Option<str> = Option.None): Result<Blas, BlasError> {
+        let library = Library.open(cblas).map_err(load_error)?
+        validate_lp64(&library)?
+        let lapack = if let Option.Some(path) = lapacke {
+            Option.Some(Library.open(path).map_err(load_error)?)
+        } else {
+            Option.None
+        }
+        Result.Ok(
+            Blas {
+                library: Option.Some(library),
+                lapack,
+                accelerate_index: os == Os.MacOs && cblas == ACCELERATE_FRAMEWORK,
+                shape_panics: false,
+            },
+        )
+    }
+
+    /// Create a checked handle for the CBLAS and LAPACKE symbols already
+    /// linked into the program. Use the optional `blas_linked` adapter to
+    /// provide those libraries on Linux, macOS, and Windows. This function
+    /// does not use a runtime library loader; normal OS linkage still applies.
+    ///
+    /// The caller must guarantee one coherent trusted LP64 CBLAS/LAPACKE
+    /// implementation and `size_t` CBLAS IAMAX results (Netlib/OpenBLAS
+    /// layout, not Accelerate). The linker cannot check C function signatures.
+    ///
+    /// ```
+    /// use blas.Blas
+    /// let backend = unsafe { Blas.open_linked_lp64() } orelse return
+    /// let values = [3.0, 4.0]
+    /// assert_eq(backend.nrm2(values[0..2]).unwrap(), 5.0)
+    /// ```
+    unsafe fn open_linked_lp64(): Result<Blas, BlasError> {
+        if linked.available() {
+            validate_openblas_config(linked.openblas_config())?
+            Result.Ok(Blas { library: Option.None, lapack: Option.None, accelerate_index: false, shape_panics: false })
+        } else {
+            Result.Err(BlasError.Unavailable("the linked LP64 adapter is not active on this target".to_string()))
+        }
+    }
+
+    /// Use the separately linked Apple Accelerate LP64 provider on macOS.
+    /// This does not open a shared library explicitly or substitute a vendor.
+    ///
+    /// The caller must link the trusted ABI-1 bridge built against Apple's
+    /// Accelerate SDK. Use the optional `blas_accelerate_linked` adapter to
+    /// supply its link requirement.
+    ///
+    /// ```carrot
+    /// use blas.Blas
+    /// let backend = unsafe { Blas.open_linked_accelerate() } orelse return
+    /// let values = [3.0, -4.0, 4.0]
+    /// assert_eq(backend.iamax(values[0..3]).unwrap(), Option.Some(1))
+    /// ```
+    unsafe fn open_linked_accelerate(): Result<Blas, BlasError> {
+        if !linked_accelerate.available() {
+            return Result.Err(
+                BlasError.Unavailable("the linked Accelerate adapter is not active on this target".to_string()),
+            )
+        }
+        if !linked_accelerate.abi_matches() {
+            return Result.Err(BlasError.Library("unsupported linked Accelerate bridge ABI".to_string()))
+        }
+        Result.Ok(Blas { library: Option.None, lapack: Option.None, accelerate_index: true, shape_panics: false })
+    }
+
+    /// Reports whether this handle uses directly linked symbols.
+    /// This describes how the handle resolves its symbols, not whether the
+    /// OS uses a shared library to back an ordinary executable import.
+    ///
+    /// ```carrot
+    /// use blas.Blas
+    /// let backend = Blas.open() orelse return
+    /// assert(!backend.is_linked())
+    /// ```
+    fn is_linked(&self): bool {
+        self.library.is_none()
+    }
+
+    /// Convert incompatible operation shapes into panics, as for fixed
+    /// mathematical invariants. The panic names the incompatible dimensions
+    /// before the native routine is entered. Range, provider and numerical
+    /// errors are still returned normally.
+    ///
+    /// ```carrot
+    /// use blas.Blas
+    /// let backend = (Blas.open() orelse return).with_shape_panics()
+    /// let values = [3.0, 4.0]
+    /// assert_eq(backend.dot(values[0..2], values[0..2]).unwrap(), 25.0)
+    /// ```
+    fn with_shape_panics(self): Blas {
+        let mut backend = self
+        backend.shape_panics = true
+        backend
+    }
+
+    priv fn shape_error(&self, message: String): BlasError {
+        if self.shape_panics {
+            panic("BLAS shape mismatch: {message}")
+        }
+        BlasError.Shape(message)
+    }
+
+    priv unsafe fn primary_symbol(&self, name: str): Result<CPtr<CVoid>, BlasError> {
+        if let Option.Some(library) = self.library {
+            library.symbol(name).map_err(load_error)
+        } else {
+            let address = if self.accelerate_index { linked_accelerate.symbol(name) } else { linked.symbol(name) }
+            if address.is_null() {
+                Result.Err(BlasError.Unavailable(name.to_string()))
+            } else {
+                Result.Ok(address)
+            }
+        }
+    }
+
+    priv unsafe fn optional_primary_symbol(&self, name: str): CPtr<CVoid> {
+        if let Option.Some(library) = self.library {
+            optional_symbol(&library, name)
+        } else {
+            if self.accelerate_index {
+                return CPtr.null()
+            }
+            linked.thread_symbol(name)
+        }
+    }
+
+    priv unsafe fn lapack_symbol(&self, name: str): Result<CPtr<CVoid>, BlasError> {
+        if let Option.Some(lib) = self.lapack {
+            lib.symbol(name).map_err(load_error)
+        } else {
+            self.primary_symbol(name)
+        }
+    }
+
+    /// Identify full LP64 LAPACK availability without running a calculation.
+    /// A CBLAS-only or partial provider returns None. Individual operations
+    /// can still work on a partial provider. Call once at startup if needed;
+    /// this checks exports, not the numerical behavior of a custom library.
+    ///
+    /// ```carrot
+    /// use blas.Blas
+    /// let blas = Blas.open() orelse return
+    /// if blas.lapack_backend().is_none() {
+    ///     println("Full LAPACK support is not installed")
+    /// }
+    /// ```
+    fn lapack_backend(&self): Option<LapackBackend> {
+        let accelerate = self.needs_accelerate_lapack()
+        for precision in ["s", "d"] {
+            for operation in [
+                "gesv",
+                "getrf",
+                "getrs",
+                "getri",
+                "potrf",
+                "potrs",
+                "geqrf",
+                "gels",
+                "syev",
+                "geev",
+                "gesdd",
+            ] {
+                let symbol = if accelerate {
+                    format("{precision}{operation}$NEWLAPACK")
+                } else {
+                    format("LAPACKE_{precision}{operation}")
+                }
+                if unsafe { self.lapack_symbol(symbol.as_str()).is_err() } {
+                    return Option.None
+                }
+            }
+        }
+        Option.Some(if accelerate { LapackBackend.Accelerate } else { LapackBackend.Lapacke })
+    }
+
+    /// Reports the current process-wide OpenBLAS thread count. Other vendors
+    /// without the OpenBLAS query symbol return `BlasError.Unavailable`.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// match blas.threads() {
+    ///     Result.Ok(count) => assert(count > 0),
+    ///     Result.Err(BlasError.Unavailable(_)) => {}, // Not OpenBLAS.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// ```
+    fn threads(&self): Result<i32, BlasError> {
+        unsafe {
+            let fn_address = self.optional_primary_symbol("openblas_get_num_threads")
+            if fn_address.is_null() {
+                return Result.Err(BlasError.Unavailable("OpenBLAS get threads".to_string()))
+            }
+            let get = fn_address as c fn(): i32
+            Result.Ok(get())
+        }
+    }
+
+    /// Changes a process-wide OpenBLAS setting. Coordinate with all users of
+    /// that library and do not call this while another BLAS operation is in flight.
+    /// Changes a process-wide OpenBLAS setting. Coordinate with all users of
+    /// the library: there must not be a concurrent operation or thread-setting call.
+    /// The requested count must be positive.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let result = unsafe { blas.set_threads(0) }
+    /// assert(match result { Result.Err(BlasError.Range) => true, _ => false })
+    /// ```
+    unsafe fn set_threads(&self, count: i32): Result<(), BlasError> {
+        if count <= 0 {
+            return Result.Err(BlasError.Range)
+        }
+        let fn_address = self.optional_primary_symbol("openblas_set_num_threads")
+        if fn_address.is_null() {
+            return Result.Err(BlasError.Unavailable("OpenBLAS set threads".to_string()))
+        }
+        let set = fn_address as c fn(i32)
+        set(count)
+        Result.Ok(())
+    }
+    /// Double-precision: Dot product of two equally sized contiguous vectors. Returns zero for empty inputs.
+    ///
+    /// ```carrot
+    /// use blas.{Blas}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let x: List<f64> = List.from([3.0, -4.0])
+    /// assert_eq(blas.dot(x.as_slice(), x.as_slice()).unwrap(), 25.0 as f64)
+    /// ```
+    fn dot(&self, x: [f64], y: [f64]): Result<f64, BlasError> {
+        if x.len() != y.len() {
+            return Result.Err(self.shape_error(format("dot lengths {} and {}", x.len(), y.len())))
+        }
+        let n = vector_len(x.len())?
+        if n == 0 {
+            return Result.Ok(0.0)
+        }
+        unsafe {
+            let native = self.primary_symbol("cblas_ddot")? as c fn(
+                i32,
+                CPtr<f64>,
+                i32,
+                CPtr<f64>,
+                i32,
+            ): f64
+            Result.Ok(native(n, (&x[0]) as CPtr<f64>, 1, (&y[0]) as CPtr<f64>, 1))
+        }
+    }
+
+    /// Double-precision: Updates y in place to αx + y. The vectors must have equal lengths.
+    ///
+    /// ```carrot
+    /// use blas.{Blas}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let x: List<f64> = List.from([3.0, -4.0])
+    /// let mut y: List<f64> = List.from([1.0, 2.0])
+    /// blas.axpy(2.0, x.as_slice(), &mut y).unwrap()
+    /// assert_eq(y, List.from([7.0 as f64, -6.0 as f64]))
+    /// ```
+    fn axpy(&self, alpha: f64, x: [f64], y: &mut List<f64>): Result<(), BlasError> {
+        if x.len() != y.len() {
+            return Result.Err(self.shape_error(format("axpy lengths {} and {}", x.len(), y.len())))
+        }
+        let n = vector_len(x.len())?
+        if n == 0 {
+            return Result.Ok(())
+        }
+        unsafe {
+            let native = self.primary_symbol("cblas_daxpy")? as c fn(
+                i32,
+                f64,
+                CPtr<f64>,
+                i32,
+                CPtr<f64>,
+                i32,
+            )
+            native(n, alpha, (&x[0]) as CPtr<f64>, 1, (&mut y[0]) as CPtr<f64>, 1)
+            Result.Ok(())
+        }
+    }
+
+    /// Double-precision: Scales every element of x in place by α.
+    ///
+    /// ```carrot
+    /// use blas.{Blas}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let mut x: List<f64> = List.from([3.0, -4.0])
+    /// blas.scal(2.0, &mut x).unwrap()
+    /// assert_eq(x, List.from([6.0 as f64, -8.0 as f64]))
+    /// ```
+    fn scal(&self, alpha: f64, x: &mut List<f64>): Result<(), BlasError> {
+        let n = vector_len(x.len())?
+        if n == 0 {
+            return Result.Ok(())
+        }
+        unsafe {
+            let native = self.primary_symbol("cblas_dscal")? as c fn(i32, f64, CPtr<f64>, i32)
+            native(n, alpha, (&mut x[0]) as CPtr<f64>, 1)
+            Result.Ok(())
+        }
+    }
+
+    /// Double-precision: Returns the Euclidean norm of x, or zero when x is empty.
+    ///
+    /// ```carrot
+    /// use blas.{Blas}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let x: List<f64> = List.from([3.0, -4.0])
+    /// assert_eq(blas.nrm2(x.as_slice()).unwrap(), 5.0 as f64)
+    /// ```
+    fn nrm2(&self, x: [f64]): Result<f64, BlasError> {
+        let n = vector_len(x.len())?
+        if n == 0 {
+            return Result.Ok(0.0)
+        }
+        unsafe {
+            let native = self.primary_symbol("cblas_dnrm2")? as c fn(i32, CPtr<f64>, i32): f64
+            Result.Ok(native(n, (&x[0]) as CPtr<f64>, 1))
+        }
+    }
+
+    /// Double-precision: Returns the sum of the absolute values in x.
+    ///
+    /// ```carrot
+    /// use blas.{Blas}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let x: List<f64> = List.from([3.0, -4.0])
+    /// assert_eq(blas.asum(x.as_slice()).unwrap(), 7.0 as f64)
+    /// ```
+    fn asum(&self, x: [f64]): Result<f64, BlasError> {
+        let n = vector_len(x.len())?
+        if n == 0 {
+            return Result.Ok(0.0)
+        }
+        unsafe {
+            let native = self.primary_symbol("cblas_dasum")? as c fn(i32, CPtr<f64>, i32): f64
+            Result.Ok(native(n, (&x[0]) as CPtr<f64>, 1))
+        }
+    }
+
+    /// Double-precision: Returns the zero-based index of the first largest absolute element,
+    /// or `Option.None` if x is empty.
+    ///
+    /// ```carrot
+    /// use blas.{Blas}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let x: List<f64> = List.from([3.0, -4.0])
+    /// assert_eq(blas.iamax(x.as_slice()).unwrap(), Option.Some(1))
+    /// ```
+    fn iamax(&self, x: [f64]): Result<Option<usize>, BlasError> {
+        let n = vector_len(x.len())?
+        if n == 0 {
+            return Result.Ok(Option.None)
+        }
+        unsafe {
+            let address = self.primary_symbol("cblas_idamax")?
+            let input = (&x[0]) as CPtr<f64>
+            let index = if self.accelerate_index {
+                let max_index = address as c fn(i32, CPtr<f64>, i32): i32
+                let index = max_index(n, input, 1)
+                if index < 0 {
+                    return Result.Err(BlasError.Library("CBLAS IAMAX returned a negative index".to_string()))
+                }
+                index as usize
+            } else {
+                let max_index = address as c fn(i32, CPtr<f64>, i32): usize
+                max_index(n, input, 1)
+            }
+            checked_iamax_index(index, n)
+        }
+    }
+
+    /// Double-precision: Updates y to α op(A) x + β y. The vector lengths must match
+    /// the logical columns and rows of op(A), respectively.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Layout, Matrix, Transpose}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let a = Matrix<f64>.from_list(Layout.compact(2, 2).unwrap(), List.from([2.0, 1.0, 0.0, 3.0])).unwrap()
+    /// let x: List<f64> = List.from([3.0, -4.0])
+    /// let mut y: List<f64> = List.from([1.0, 2.0])
+    /// blas.gemv(1.0, &a, Transpose.No, x.as_slice(), 0.0, &mut y).unwrap()
+    /// assert_eq(y, List.from([2.0 as f64, -12.0 as f64]))
+    /// ```
+    fn gemv(&self, alpha: f64, a: &Matrix<f64>, trans: Transpose, x: [f64], beta: f64, y: &mut List<f64>): Result<
+        (),
+        BlasError,
+    > {
+        let a_view = a.view()
+        self.gemv_view(alpha, &a_view, trans, x, beta, y)
+    }
+
+    /// `f64`: Multiplies a borrowed matrix by a vector and combines it with y.
+    /// The transpose and scaling rules are the same as for the owned matrix.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Layout, MatrixView, Transpose}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let cells: [f64; 4] = [2.0, 1.0, 0.0, 3.0]
+    /// let a = MatrixView<f64>.from_slice(Layout.compact(2, 2).unwrap(), cells[0..4]).unwrap()
+    /// let x: List<f64> = List.from([2.0, 3.0])
+    /// let mut y: List<f64> = List.from([0.0, 0.0])
+    /// blas.gemv_view(1.0, &a, Transpose.No, x.as_slice(), 0.0, &mut y).unwrap()
+    /// assert_eq(y, List.from([7.0 as f64, 9.0]))
+    /// ```
+    fn gemv_view(
+        &self,
+        alpha: f64,
+        a: &MatrixView<f64>,
+        trans: Transpose,
+        x: [f64],
+        beta: f64,
+        y: &mut List<f64>,
+    ): Result<
+        (),
+        BlasError,
+    > {
+        let layout = a.layout()
+        let (m, n) = layout.effective(trans)
+        if x.len() != n || y.len() != m {
+            return Result.Err(self.shape_error(format("gemv matrix {m}x{n}, x {}, y {}", x.len(), y.len())))
+        }
+        if m == 0 {
+            return Result.Ok(())
+        }
+        if n == 0 {
+            for i in 0..m {
+                y[i] = if beta == 0.0 { 0.0 } else { beta * y[i] }
+            }
+            return Result.Ok(())
+        }
+        unsafe {
+            let native = self.primary_symbol("cblas_dgemv")? as c fn(
+                i32,
+                i32,
+                i32,
+                i32,
+                f64,
+                CPtr<f64>,
+                i32,
+                CPtr<f64>,
+                i32,
+                f64,
+                CPtr<f64>,
+                i32,
+            )
+            native(
+                layout.order().code(),
+                trans.code(),
+                layout.rows() as i32,
+                layout.cols() as i32,
+                alpha,
+                a.pointer(),
+                layout.leading_dimension() as i32,
+                (&x[0]) as CPtr<f64>,
+                1,
+                beta,
+                (&mut y[0]) as CPtr<f64>,
+                1,
+            )
+            Result.Ok(())
+        }
+    }
+
+    /// Double-precision: Adds the rank-one outer product αxyᵀ to A in place. The lengths
+    /// of x and y must match the rows and columns of A.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Layout, Matrix}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let mut out = Matrix<f64>.filled(Layout.compact(2, 2).unwrap(), 0.0).unwrap()
+    /// let x: List<f64> = List.from([3.0, -4.0])
+    /// let y: List<f64> = List.from([1.0, 2.0])
+    /// blas.ger(1.0, x.as_slice(), y.as_slice(), &mut out).unwrap()
+    /// assert_eq(out.get(1, 0), Option.Some(-4.0 as f64))
+    /// ```
+    fn ger(&self, alpha: f64, x: [f64], y: [f64], a: &mut Matrix<f64>): Result<(), BlasError> {
+        let mut a_view = a.view_mut()
+        self.ger_view(alpha, x, y, &mut a_view)
+    }
+
+    /// `f64`: Adds the scaled outer product to a mutable matrix window.
+    /// Writes through to its owner without reallocating the backing buffer.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Layout, MatrixViewMut}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let x: List<f64> = List.from([1.0, 2.0])
+    /// let y: List<f64> = List.from([3.0, 4.0])
+    /// let mut cells: List<f64> = List.from([99.0, 0.0, 0.0, 0.0, 0.0])
+    /// let mut a = MatrixViewMut<f64>.from_list(Layout.compact(2, 2).unwrap(), &mut cells, 1).unwrap()
+    /// blas.ger_view(1.0, x.as_slice(), y.as_slice(), &mut a).unwrap()
+    /// assert_eq(cells, List.from([99.0 as f64, 3.0, 4.0, 6.0, 8.0]))
+    /// ```
+    fn ger_view(&self, alpha: f64, x: [f64], y: [f64], a: &mut MatrixViewMut<f64>): Result<(), BlasError> {
+        let layout = a.layout()
+        if x.len() != layout.rows() || y.len() != layout.cols() {
+            return Result.Err(
+                self.shape_error(
+                    format("ger matrix {}x{}, x {}, y {}", layout.rows(), layout.cols(), x.len(), y.len()),
+                ),
+            )
+        }
+        if x.is_empty() || y.is_empty() {
+            return Result.Ok(())
+        }
+        unsafe {
+            let native = self.primary_symbol("cblas_dger")? as c fn(
+                i32,
+                i32,
+                i32,
+                f64,
+                CPtr<f64>,
+                i32,
+                CPtr<f64>,
+                i32,
+                CPtr<f64>,
+                i32,
+            )
+            native(
+                layout.order().code(),
+                layout.rows() as i32,
+                layout.cols() as i32,
+                alpha,
+                (&x[0]) as CPtr<f64>,
+                1,
+                (&y[0]) as CPtr<f64>,
+                1,
+                a.pointer_mut(),
+                layout.leading_dimension() as i32,
+            )
+            Result.Ok(())
+        }
+    }
+
+    /// Double-precision: Solves op(A) x = b for a triangular A, overwriting the vector b.
+    /// The input triangle must be nonsingular; BLAS does not test for zero pivots.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Diagonal, Layout, Matrix, Transpose, Triangle}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let a = Matrix<f64>.from_list(Layout.compact(2, 2).unwrap(), List.from([2.0, 1.0, 0.0, 3.0])).unwrap()
+    /// let mut b: List<f64> = List.from([5.0, 9.0])
+    /// blas.trsv(&a, Triangle.Upper, Transpose.No, Diagonal.NonUnit, &mut b).unwrap()
+    /// assert_eq(b, List.from([1.0 as f64, 3.0 as f64]))
+    /// ```
+    fn trsv(&self, a: &Matrix<f64>, triangle: Triangle, trans: Transpose, diag: Diagonal, x: &mut List<f64>): Result<
+        (),
+        BlasError,
+    > {
+        let a_view = a.view()
+        self.trsv_view(&a_view, triangle, trans, diag, x)
+    }
+
+    /// `f64`: Solves a triangular system from a borrowed matrix window,
+    /// overwriting the input vector. As with the owned method, the factor
+    /// must be nonsingular.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Diagonal, Layout, MatrixView, Transpose, Triangle}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let cells: [f64; 4] = [2.0, 1.0, 0.0, 3.0]
+    /// let a = MatrixView<f64>.from_slice(Layout.compact(2, 2).unwrap(), cells[0..4]).unwrap()
+    /// let mut rhs: List<f64> = List.from([5.0, 9.0])
+    /// blas.trsv_view(&a, Triangle.Upper, Transpose.No, Diagonal.NonUnit, &mut rhs).unwrap()
+    /// assert_eq(rhs, List.from([1.0 as f64, 3.0]))
+    /// ```
+    fn trsv_view(
+        &self,
+        a: &MatrixView<f64>,
+        triangle: Triangle,
+        trans: Transpose,
+        diag: Diagonal,
+        x: &mut List<f64>,
+    ): Result<
+        (),
+        BlasError,
+    > {
+        let la = a.layout()
+        if la.rows() != la.cols() || x.len() != la.rows() {
+            return Result.Err(self.shape_error(format("trsv matrix {}x{}, x {}", la.rows(), la.cols(), x.len())))
+        }
+        if x.is_empty() {
+            return Result.Ok(())
+        }
+        unsafe {
+            let native = self.primary_symbol("cblas_dtrsv")? as c fn(
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                CPtr<f64>,
+                i32,
+                CPtr<f64>,
+                i32,
+            )
+            native(
+                la.order().code(),
+                triangle.code(),
+                trans.code(),
+                diag.code(),
+                la.rows() as i32,
+                a.pointer(),
+                la.leading_dimension() as i32,
+                (&mut x[0]) as CPtr<f64>,
+                1,
+            )
+            Result.Ok(())
+        }
+    }
+
+    /// Double-precision: Updates the output to α op(A) op(B) + β output. All three
+    /// matrices must use the same storage order and have conforming logical shapes.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Layout, Matrix, Transpose}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let a = Matrix<f64>.from_list(Layout.compact(2, 2).unwrap(), List.from([2.0, 1.0, 0.0, 3.0])).unwrap()
+    /// let b = Matrix<f64>.from_list(Layout.compact(2, 2).unwrap(), List.from([1.0, 2.0, 3.0, 4.0])).unwrap()
+    /// let mut out = Matrix<f64>.filled(Layout.compact(2, 2).unwrap(), 0.0).unwrap()
+    /// blas.gemm(1.0, &a, Transpose.No, &b, Transpose.No, 0.0, &mut out).unwrap()
+    /// assert_eq(out.get(0, 1), Option.Some(8.0 as f64))
+    /// ```
+    fn gemm(
+        &self,
+        alpha: f64,
+        a: &Matrix<f64>,
+        ta: Transpose,
+        b: &Matrix<f64>,
+        tb: Transpose,
+        beta: f64,
+        out: &mut Matrix<f64>,
+    ): Result<(), BlasError> {
+        let av = a.view()
+        let bv = b.view()
+        let mut cv = out.view_mut()
+        self.gemm_view(alpha, &av, ta, &bv, tb, beta, &mut cv)
+    }
+
+    /// Computes GEMM on borrowed `f64` windows, without copying inputs or output.
+    /// All windows need equal storage orders and conforming logical shapes.
+    /// Only the logical output cells are overwritten.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Layout, MatrixView, MatrixViewMut, Order, Transpose}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let shape = Layout.new(2, 2, 3, Order.RowMajor).unwrap()
+    /// let inputs: [f64; 7] = [99.0, 2.0, 1.0, 98.0, 0.0, 3.0, 97.0]
+    /// let a = MatrixView<f64>.from_slice(shape, inputs[0..7], 1).unwrap()
+    /// let identity: [f64; 4] = [1.0, 0.0, 0.0, 1.0]
+    /// let b = MatrixView<f64>.from_slice(Layout.compact(2, 2).unwrap(), identity[0..4]).unwrap()
+    /// let mut values: List<f64> = List.from([90.0, 0.0, 0.0, 91.0, 0.0, 0.0, 92.0])
+    /// let mut output = MatrixViewMut<f64>.from_list(shape, &mut values, 1).unwrap()
+    /// blas.gemm_view(1.0, &a, Transpose.No, &b, Transpose.No, 0.0, &mut output).unwrap()
+    /// assert_eq(values, List.from([90.0 as f64, 2.0, 1.0, 91.0, 0.0, 3.0, 92.0]))
+    /// ```
+    fn gemm_view(
+        &self,
+        alpha: f64,
+        a: &MatrixView<f64>,
+        ta: Transpose,
+        b: &MatrixView<f64>,
+        tb: Transpose,
+        beta: f64,
+        out: &mut MatrixViewMut<f64>,
+    ): Result<(), BlasError> {
+        let la = a.layout()
+        let lb = b.layout()
+        let lc = out.layout()
+        let (m, k) = la.effective(ta)
+        let (other, n) = lb.effective(tb)
+        if k != other || m != lc.rows() || n != lc.cols() || la.order() != lc.order() || lb.order() != lc.order() {
+            return Result.Err(
+                self.shape_error(
+                    format("gemm A {m}x{k}, B {other}x{n}, output {}x{}; all orders must match", lc.rows(), lc.cols()),
+                ),
+            )
+        }
+        if m == 0 || n == 0 {
+            return Result.Ok(())
+        }
+        if k == 0 {
+            for i in 0..m {
+                for j in 0..n {
+                    let next = if beta == 0.0 { 0.0 } else { beta * out.get(i, j).unwrap() }
+                    let _ = out.set(i, j, next)
+                }
+            }
+            return Result.Ok(())
+        }
+        unsafe {
+            let native = self.primary_symbol("cblas_dgemm")? as c fn(
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                f64,
+                CPtr<f64>,
+                i32,
+                CPtr<f64>,
+                i32,
+                f64,
+                CPtr<f64>,
+                i32,
+            )
+            native(
+                lc.order().code(),
+                ta.code(),
+                tb.code(),
+                m as i32,
+                n as i32,
+                k as i32,
+                alpha,
+                a.pointer(),
+                la.leading_dimension() as i32,
+                b.pointer(),
+                lb.leading_dimension() as i32,
+                beta,
+                out.pointer_mut(),
+                lc.leading_dimension() as i32,
+            )
+            Result.Ok(())
+        }
+    }
+
+    /// Double-precision: Updates the chosen triangle to α op(A) op(A)ᵀ + β output.
+    /// A and the square output must share a storage order; the other triangle is unchanged.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Layout, Matrix, Transpose, Triangle}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let a = Matrix<f64>.from_list(Layout.compact(2, 2).unwrap(), List.from([2.0, 1.0, 0.0, 3.0])).unwrap()
+    /// let mut out = Matrix<f64>.filled(Layout.compact(2, 2).unwrap(), 0.0).unwrap()
+    /// blas.syrk(Triangle.Upper, Transpose.No, 1.0, &a, 0.0, &mut out).unwrap()
+    /// assert_eq(out.get(0, 1), Option.Some(3.0 as f64))
+    /// assert_eq(out.get(1, 0), Option.Some(0.0 as f64))
+    /// ```
+    fn syrk(
+        &self,
+        triangle: Triangle,
+        trans: Transpose,
+        alpha: f64,
+        a: &Matrix<f64>,
+        beta: f64,
+        out: &mut Matrix<f64>,
+    ): Result<(), BlasError> {
+        let a_view = a.view()
+        let mut out_view = out.view_mut()
+        self.syrk_view(triangle, trans, alpha, &a_view, beta, &mut out_view)
+    }
+
+    /// `f64`: Updates one triangle of a borrowed output window with a symmetric
+    /// rank-k product. Both windows must use the same storage order.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Layout, MatrixView, MatrixViewMut, Transpose, Triangle}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let cells: [f64; 4] = [2.0, 1.0, 0.0, 3.0]
+    /// let a = MatrixView<f64>.from_slice(Layout.compact(2, 2).unwrap(), cells[0..4]).unwrap()
+    /// let mut out: List<f64> = List.from([90.0, 0.0, 0.0, 77.0, 0.0])
+    /// let mut c = MatrixViewMut<f64>.from_list(Layout.compact(2, 2).unwrap(), &mut out, 1).unwrap()
+    /// blas.syrk_view(Triangle.Upper, Transpose.No, 1.0, &a, 0.0, &mut c).unwrap()
+    /// assert_eq(out, List.from([90.0 as f64, 5.0, 3.0, 77.0, 9.0]))
+    /// ```
+    fn syrk_view(
+        &self,
+        triangle: Triangle,
+        trans: Transpose,
+        alpha: f64,
+        a: &MatrixView<f64>,
+        beta: f64,
+        out: &mut MatrixViewMut<f64>,
+    ): Result<(), BlasError> {
+        let la = a.layout()
+        let lc = out.layout()
+        let (n, k) = la.effective(trans)
+        if lc.rows() != n || lc.cols() != n || la.order() != lc.order() {
+            return Result.Err(
+                self.shape_error(format("syrk A {n}x{k}, output {}x{}; orders must match", lc.rows(), lc.cols())),
+            )
+        }
+        if n == 0 {
+            return Result.Ok(())
+        }
+        if k == 0 {
+            for i in 0..n {
+                for j in 0..n {
+                    if (triangle == Triangle.Upper && j >= i) || (triangle == Triangle.Lower && j <= i) {
+                        let next = if beta == 0.0 { 0.0 } else { beta * out.get(i, j).unwrap() }
+                        let _ = out.set(i, j, next)
+                    }
+                }
+            }
+            return Result.Ok(())
+        }
+        unsafe {
+            let native = self.primary_symbol("cblas_dsyrk")? as c fn(
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                f64,
+                CPtr<f64>,
+                i32,
+                f64,
+                CPtr<f64>,
+                i32,
+            )
+            native(
+                lc.order().code(),
+                triangle.code(),
+                trans.code(),
+                n as i32,
+                k as i32,
+                alpha,
+                a.pointer(),
+                la.leading_dimension() as i32,
+                beta,
+                out.pointer_mut(),
+                lc.leading_dimension() as i32,
+            )
+            Result.Ok(())
+        }
+    }
+
+    /// Double-precision: Solves op(A) X = αB or X op(A) = αB with triangular A,
+    /// overwriting B. The storage orders must match and A must be nonsingular.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Diagonal, Layout, Matrix, Side, Transpose, Triangle}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let a = Matrix<f64>.from_list(Layout.compact(2, 2).unwrap(), List.from([2.0, 1.0, 0.0, 3.0])).unwrap()
+    /// let mut rhs = Matrix<f64>.from_list(Layout.compact(2, 1).unwrap(), List.from([5.0, 9.0])).unwrap()
+    /// blas.trsm(Side.Left, Triangle.Upper, Transpose.No, Diagonal.NonUnit, 1.0, &a, &mut rhs).unwrap()
+    /// assert_eq(rhs.get(0, 0), Option.Some(1.0 as f64))
+    /// ```
+    fn trsm(
+        &self,
+        side: Side,
+        triangle: Triangle,
+        trans: Transpose,
+        diag: Diagonal,
+        alpha: f64,
+        a: &Matrix<f64>,
+        b: &mut Matrix<f64>,
+    ): Result<(), BlasError> {
+        let a_view = a.view()
+        let mut b_view = b.view_mut()
+        self.trsm_view(side, triangle, trans, diag, alpha, &a_view, &mut b_view)
+    }
+
+    /// `f64`: Solves a triangular system directly in a mutable right-hand-side
+    /// window using a borrowed factor. Both windows must use the same
+    /// storage order and the triangular factor must be nonsingular.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Diagonal, Layout, MatrixView, MatrixViewMut, Side, Transpose, Triangle}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let cells: [f64; 4] = [2.0, 1.0, 0.0, 3.0]
+    /// let a = MatrixView<f64>.from_slice(Layout.compact(2, 2).unwrap(), cells[0..4]).unwrap()
+    /// let mut rhs: List<f64> = List.from([99.0, 5.0, 9.0])
+    /// let mut b = MatrixViewMut<f64>.from_list(Layout.compact(2, 1).unwrap(), &mut rhs, 1).unwrap()
+    /// blas.trsm_view(Side.Left, Triangle.Upper, Transpose.No, Diagonal.NonUnit, 1.0, &a, &mut b).unwrap()
+    /// assert_eq(rhs, List.from([99.0 as f64, 1.0, 3.0]))
+    /// ```
+    fn trsm_view(
+        &self,
+        side: Side,
+        triangle: Triangle,
+        trans: Transpose,
+        diag: Diagonal,
+        alpha: f64,
+        a: &MatrixView<f64>,
+        b: &mut MatrixViewMut<f64>,
+    ): Result<(), BlasError> {
+        let la = a.layout()
+        let lb = b.layout()
+        let n = if side == Side.Left { lb.rows() } else { lb.cols() }
+        if la.rows() != n || la.cols() != n || la.order() != lb.order() {
+            return Result.Err(
+                self.shape_error(
+                    format(
+                        "trsm A {}x{}, B {}x{}; A must be {n}x{n} and orders must match",
+                        la.rows(),
+                        la.cols(),
+                        lb.rows(),
+                        lb.cols(),
+                    ),
+                ),
+            )
+        }
+        if lb.rows() == 0 || lb.cols() == 0 {
+            return Result.Ok(())
+        }
+        unsafe {
+            let native = self.primary_symbol("cblas_dtrsm")? as c fn(
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                f64,
+                CPtr<f64>,
+                i32,
+                CPtr<f64>,
+                i32,
+            )
+            native(
+                lb.order().code(),
+                side.code(),
+                triangle.code(),
+                trans.code(),
+                diag.code(),
+                lb.rows() as i32,
+                lb.cols() as i32,
+                alpha,
+                a.pointer(),
+                la.leading_dimension() as i32,
+                b.pointer_mut(),
+                lb.leading_dimension() as i32,
+            )
+            Result.Ok(())
+        }
+    }
+
+    /// Double-precision: Solves general square A X = B using pivoted LU in one call.
+    /// Overwrites A with factors and B with solutions. A and B require matching
+    /// storage orders; requires LP64 LAPACKE or the matching Accelerate LAPACK routine.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, Matrix}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let mut a = Matrix<f64>.from_list(Layout.compact(2, 2).unwrap(), List.from([0.0, 2.0, 1.0, 3.0])).unwrap()
+    /// let mut rhs = Matrix<f64>.from_list(Layout.compact(2, 1).unwrap(), List.from([4.0, 7.0])).unwrap()
+    /// let _ = match blas.gesv(&mut a, &mut rhs) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert_eq(rhs.get(0, 0), Option.Some(1.0 as f64))
+    /// ```
+    fn gesv(&self, a: &mut Matrix<f64>, b: &mut Matrix<f64>): Result<(), BlasError> {
+        let mut av = a.view_mut()
+        let mut bv = b.view_mut()
+        self.gesv_view(&mut av, &mut bv)
+    }
+
+    /// `f64`: Solves a square system using caller-owned borrowed windows. The
+    /// input is overwritten with pivoted LU and the right-hand side with
+    /// solutions; neither backing buffer is reallocated.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let mut a_storage: List<f64> = List.from([90.0, 0.0, 2.0, 91.0, 1.0, 3.0, 92.0])
+    /// let mut a = MatrixViewMut<f64>.from_list(Layout.new(2, 2, 3, Order.RowMajor).unwrap(), &mut a_storage, 1).unwrap()
+    /// let mut b_storage: List<f64> = List.from([80.0, 4.0, 81.0, 7.0, 82.0])
+    /// let mut b = MatrixViewMut<f64>.from_list(Layout.new(2, 1, 2, Order.RowMajor).unwrap(), &mut b_storage, 1).unwrap()
+    /// let _ = match blas.gesv_view(&mut a, &mut b) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert((b.get(1, 0).unwrap() - 2.0).abs() < 1e-10)
+    /// assert_eq(b_storage[2], 81.0 as f64)
+    /// ```
+    fn gesv_view(&self, a: &mut MatrixViewMut<f64>, b: &mut MatrixViewMut<f64>): Result<(), BlasError> {
+        let la = a.layout()
+        let lb = b.layout()
+        let n = la.rows()
+        if n != la.cols() || n != lb.rows() || la.order() != lb.order() {
+            return Result.Err(
+                self.shape_error(format("gesv A {n}x{}, B {}x{}; orders must match", la.cols(), lb.rows(), lb.cols())),
+            )
+        }
+        if n == 0 || lb.cols() == 0 {
+            return Result.Ok(())
+        }
+        let mut pivot = List<i32>.new()
+        pivot.resize(n, 0)
+        unsafe {
+            let info = if self.needs_accelerate_lapack() {
+                self.accelerate_gesv("dgesv$NEWLAPACK", a, b, &mut pivot)?
+            } else {
+                let native = self.lapack_symbol("LAPACKE_dgesv")? as c fn(
+                    i32,
+                    i32,
+                    i32,
+                    CPtr<f64>,
+                    i32,
+                    CPtr<i32>,
+                    CPtr<f64>,
+                    i32,
+                ): i32
+                native(
+                    la.order().code(),
+                    n as i32,
+                    lb.cols() as i32,
+                    a.pointer_mut(),
+                    la.leading_dimension() as i32,
+                    (&mut pivot[0]) as CPtr<i32>,
+                    b.pointer_mut(),
+                    lb.leading_dimension() as i32,
+                )
+            }
+            if info > 0 {
+                Result.Err(BlasError.Singular(info))
+            } else if info < 0 {
+                Result.Err(BlasError.Argument(-info))
+            } else {
+                Result.Ok(())
+            }
+        }
+    }
+
+    /// Double-precision: Factors a symmetric positive-definite A in place. The chosen triangle
+    /// contains its Cholesky factor; reuse it with the matching `potrs` routine.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, Matrix, Triangle}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let mut a = Matrix<f64>.from_list(Layout.compact(2, 2).unwrap(), List.from([4.0, 2.0, 2.0, 3.0])).unwrap()
+    /// let _ = match blas.potrf(Triangle.Lower, &mut a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert((a.get(1, 1).unwrap() - 2.0.sqrt()).abs() < 1e-10)
+    /// ```
+    fn potrf(&self, triangle: Triangle, a: &mut Matrix<f64>): Result<(), BlasError> {
+        let mut window = a.view_mut()
+        self.potrf_view(triangle, &mut window)
+    }
+
+    /// Factors a borrowed `f64` matrix in place. Only the selected triangle
+    /// is used; the parent buffer's offset and padding do not change. Requires
+    /// LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order, Triangle}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let shape = Layout.new(2, 2, 3, Order.RowMajor).unwrap()
+    /// let mut cells: List<f64> = List.from([90.0, 4.0, 2.0, 91.0, 2.0, 3.0, 92.0])
+    /// let mut window = MatrixViewMut<f64>.from_list(shape, &mut cells, 1).unwrap()
+    /// let _ = match blas.potrf_view(Triangle.Lower, &mut window) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert((window.get(1, 0).unwrap() - 1.0).abs() < 1e-10)
+    /// assert_eq(cells[3], 91.0 as f64)
+    /// ```
+    fn potrf_view(&self, triangle: Triangle, a: &mut MatrixViewMut<f64>): Result<(), BlasError> {
+        let la = a.layout()
+        let n = la.rows()
+        if n != la.cols() {
+            return Result.Err(self.shape_error(format("potrf needs square A, got {n}x{}", la.cols())))
+        }
+        if n == 0 {
+            return Result.Ok(())
+        }
+        let uplo: u8 = if triangle == Triangle.Upper { 85 } else { 76 }
+        unsafe {
+            let info = if self.needs_accelerate_lapack() {
+                self.accelerate_potrf("dpotrf$NEWLAPACK", triangle, a)?
+            } else {
+                let native = self.lapack_symbol("LAPACKE_dpotrf")? as c fn(i32, u8, i32, CPtr<f64>, i32): i32
+                native(la.order().code(), uplo, n as i32, a.pointer_mut(), la.leading_dimension() as i32)
+            }
+            if info > 0 {
+                Result.Err(BlasError.NotPositiveDefinite(info))
+            } else if info < 0 {
+                Result.Err(BlasError.Argument(-info))
+            } else {
+                Result.Ok(())
+            }
+        }
+    }
+
+    /// Single-precision: Dot product of two equally sized contiguous vectors. Returns zero for empty inputs.
+    ///
+    /// ```carrot
+    /// use blas.{Blas}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let x: List<f32> = List.from([3.0, -4.0])
+    /// assert_eq(blas.dot_f32(x.as_slice(), x.as_slice()).unwrap(), 25.0 as f32)
+    /// ```
+    fn dot_f32(&self, x: [f32], y: [f32]): Result<f32, BlasError> {
+        if x.len() != y.len() {
+            return Result.Err(self.shape_error(format("dot lengths {} and {}", x.len(), y.len())))
+        }
+        let n = vector_len(x.len())?
+        if n == 0 {
+            return Result.Ok(0.0)
+        }
+        unsafe {
+            let native = self.primary_symbol("cblas_sdot")? as c fn(
+                i32,
+                CPtr<f32>,
+                i32,
+                CPtr<f32>,
+                i32,
+            ): f32
+            Result.Ok(native(n, (&x[0]) as CPtr<f32>, 1, (&y[0]) as CPtr<f32>, 1))
+        }
+    }
+
+    /// Single-precision: Updates y in place to αx + y. The vectors must have equal lengths.
+    ///
+    /// ```carrot
+    /// use blas.{Blas}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let x: List<f32> = List.from([3.0, -4.0])
+    /// let mut y: List<f32> = List.from([1.0, 2.0])
+    /// blas.axpy_f32(2.0, x.as_slice(), &mut y).unwrap()
+    /// assert_eq(y, List.from([7.0 as f32, -6.0 as f32]))
+    /// ```
+    fn axpy_f32(&self, alpha: f32, x: [f32], y: &mut List<f32>): Result<(), BlasError> {
+        if x.len() != y.len() {
+            return Result.Err(self.shape_error(format("axpy lengths {} and {}", x.len(), y.len())))
+        }
+        let n = vector_len(x.len())?
+        if n == 0 {
+            return Result.Ok(())
+        }
+        unsafe {
+            let native = self.primary_symbol("cblas_saxpy")? as c fn(
+                i32,
+                f32,
+                CPtr<f32>,
+                i32,
+                CPtr<f32>,
+                i32,
+            )
+            native(n, alpha, (&x[0]) as CPtr<f32>, 1, (&mut y[0]) as CPtr<f32>, 1)
+            Result.Ok(())
+        }
+    }
+
+    /// Single-precision: Scales every element of x in place by α.
+    ///
+    /// ```carrot
+    /// use blas.{Blas}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let mut x: List<f32> = List.from([3.0, -4.0])
+    /// blas.scal_f32(2.0, &mut x).unwrap()
+    /// assert_eq(x, List.from([6.0 as f32, -8.0 as f32]))
+    /// ```
+    fn scal_f32(&self, alpha: f32, x: &mut List<f32>): Result<(), BlasError> {
+        let n = vector_len(x.len())?
+        if n == 0 {
+            return Result.Ok(())
+        }
+        unsafe {
+            let native = self.primary_symbol("cblas_sscal")? as c fn(i32, f32, CPtr<f32>, i32)
+            native(n, alpha, (&mut x[0]) as CPtr<f32>, 1)
+            Result.Ok(())
+        }
+    }
+
+    /// Single-precision: Returns the Euclidean norm of x, or zero when x is empty.
+    ///
+    /// ```carrot
+    /// use blas.{Blas}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let x: List<f32> = List.from([3.0, -4.0])
+    /// assert_eq(blas.nrm2_f32(x.as_slice()).unwrap(), 5.0 as f32)
+    /// ```
+    fn nrm2_f32(&self, x: [f32]): Result<f32, BlasError> {
+        let n = vector_len(x.len())?
+        if n == 0 {
+            return Result.Ok(0.0)
+        }
+        unsafe {
+            let native = self.primary_symbol("cblas_snrm2")? as c fn(i32, CPtr<f32>, i32): f32
+            Result.Ok(native(n, (&x[0]) as CPtr<f32>, 1))
+        }
+    }
+
+    /// Single-precision: Returns the sum of the absolute values in x.
+    ///
+    /// ```carrot
+    /// use blas.{Blas}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let x: List<f32> = List.from([3.0, -4.0])
+    /// assert_eq(blas.asum_f32(x.as_slice()).unwrap(), 7.0 as f32)
+    /// ```
+    fn asum_f32(&self, x: [f32]): Result<f32, BlasError> {
+        let n = vector_len(x.len())?
+        if n == 0 {
+            return Result.Ok(0.0)
+        }
+        unsafe {
+            let native = self.primary_symbol("cblas_sasum")? as c fn(i32, CPtr<f32>, i32): f32
+            Result.Ok(native(n, (&x[0]) as CPtr<f32>, 1))
+        }
+    }
+
+    /// Single-precision: Returns the zero-based index of the first largest absolute element,
+    /// or `Option.None` if x is empty.
+    ///
+    /// ```carrot
+    /// use blas.{Blas}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let x: List<f32> = List.from([3.0, -4.0])
+    /// assert_eq(blas.iamax_f32(x.as_slice()).unwrap(), Option.Some(1))
+    /// ```
+    fn iamax_f32(&self, x: [f32]): Result<Option<usize>, BlasError> {
+        let n = vector_len(x.len())?
+        if n == 0 {
+            return Result.Ok(Option.None)
+        }
+        unsafe {
+            let address = self.primary_symbol("cblas_isamax")?
+            let input = (&x[0]) as CPtr<f32>
+            let index = if self.accelerate_index {
+                let max_index = address as c fn(i32, CPtr<f32>, i32): i32
+                let index = max_index(n, input, 1)
+                if index < 0 {
+                    return Result.Err(BlasError.Library("CBLAS IAMAX returned a negative index".to_string()))
+                }
+                index as usize
+            } else {
+                let max_index = address as c fn(i32, CPtr<f32>, i32): usize
+                max_index(n, input, 1)
+            }
+            checked_iamax_index(index, n)
+        }
+    }
+
+    /// Single-precision: Updates y to α op(A) x + β y. The vector lengths must match
+    /// the logical columns and rows of op(A), respectively.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Layout, Matrix, Transpose}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let a = Matrix<f32>.from_list(Layout.compact(2, 2).unwrap(), List.from([2.0, 1.0, 0.0, 3.0])).unwrap()
+    /// let x: List<f32> = List.from([3.0, -4.0])
+    /// let mut y: List<f32> = List.from([1.0, 2.0])
+    /// blas.gemv_f32(1.0, &a, Transpose.No, x.as_slice(), 0.0, &mut y).unwrap()
+    /// assert_eq(y, List.from([2.0 as f32, -12.0 as f32]))
+    /// ```
+    fn gemv_f32(&self, alpha: f32, a: &Matrix<f32>, trans: Transpose, x: [f32], beta: f32, y: &mut List<f32>): Result<
+        (),
+        BlasError,
+    > {
+        let a_view = a.view()
+        self.gemv_view_f32(alpha, &a_view, trans, x, beta, y)
+    }
+
+    /// `f32`: Multiplies a borrowed matrix by a vector and combines it with y.
+    /// The transpose and scaling rules are the same as for the owned matrix.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Layout, MatrixView, Transpose}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let cells: [f32; 4] = [2.0, 1.0, 0.0, 3.0]
+    /// let a = MatrixView<f32>.from_slice(Layout.compact(2, 2).unwrap(), cells[0..4]).unwrap()
+    /// let x: List<f32> = List.from([2.0, 3.0])
+    /// let mut y: List<f32> = List.from([0.0, 0.0])
+    /// blas.gemv_view_f32(1.0, &a, Transpose.No, x.as_slice(), 0.0, &mut y).unwrap()
+    /// assert_eq(y, List.from([7.0 as f32, 9.0]))
+    /// ```
+    fn gemv_view_f32(
+        &self,
+        alpha: f32,
+        a: &MatrixView<f32>,
+        trans: Transpose,
+        x: [f32],
+        beta: f32,
+        y: &mut List<f32>,
+    ): Result<
+        (),
+        BlasError,
+    > {
+        let layout = a.layout()
+        let (m, n) = layout.effective(trans)
+        if x.len() != n || y.len() != m {
+            return Result.Err(self.shape_error(format("gemv matrix {m}x{n}, x {}, y {}", x.len(), y.len())))
+        }
+        if m == 0 {
+            return Result.Ok(())
+        }
+        if n == 0 {
+            for i in 0..m {
+                y[i] = if beta == 0.0 { 0.0 } else { beta * y[i] }
+            }
+            return Result.Ok(())
+        }
+        unsafe {
+            let native = self.primary_symbol("cblas_sgemv")? as c fn(
+                i32,
+                i32,
+                i32,
+                i32,
+                f32,
+                CPtr<f32>,
+                i32,
+                CPtr<f32>,
+                i32,
+                f32,
+                CPtr<f32>,
+                i32,
+            )
+            native(
+                layout.order().code(),
+                trans.code(),
+                layout.rows() as i32,
+                layout.cols() as i32,
+                alpha,
+                a.pointer(),
+                layout.leading_dimension() as i32,
+                (&x[0]) as CPtr<f32>,
+                1,
+                beta,
+                (&mut y[0]) as CPtr<f32>,
+                1,
+            )
+            Result.Ok(())
+        }
+    }
+
+    /// Single-precision: Adds the rank-one outer product αxyᵀ to A in place. The lengths
+    /// of x and y must match the rows and columns of A.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Layout, Matrix}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let mut out = Matrix<f32>.filled(Layout.compact(2, 2).unwrap(), 0.0).unwrap()
+    /// let x: List<f32> = List.from([3.0, -4.0])
+    /// let y: List<f32> = List.from([1.0, 2.0])
+    /// blas.ger_f32(1.0, x.as_slice(), y.as_slice(), &mut out).unwrap()
+    /// assert_eq(out.get(1, 0), Option.Some(-4.0 as f32))
+    /// ```
+    fn ger_f32(&self, alpha: f32, x: [f32], y: [f32], a: &mut Matrix<f32>): Result<(), BlasError> {
+        let mut a_view = a.view_mut()
+        self.ger_view_f32(alpha, x, y, &mut a_view)
+    }
+
+    /// `f32`: Adds the scaled outer product to a mutable matrix window.
+    /// Writes through to its owner without reallocating the backing buffer.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Layout, MatrixViewMut}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let x: List<f32> = List.from([1.0, 2.0])
+    /// let y: List<f32> = List.from([3.0, 4.0])
+    /// let mut cells: List<f32> = List.from([99.0, 0.0, 0.0, 0.0, 0.0])
+    /// let mut a = MatrixViewMut<f32>.from_list(Layout.compact(2, 2).unwrap(), &mut cells, 1).unwrap()
+    /// blas.ger_view_f32(1.0, x.as_slice(), y.as_slice(), &mut a).unwrap()
+    /// assert_eq(cells, List.from([99.0 as f32, 3.0, 4.0, 6.0, 8.0]))
+    /// ```
+    fn ger_view_f32(&self, alpha: f32, x: [f32], y: [f32], a: &mut MatrixViewMut<f32>): Result<(), BlasError> {
+        let layout = a.layout()
+        if x.len() != layout.rows() || y.len() != layout.cols() {
+            return Result.Err(
+                self.shape_error(
+                    format("ger matrix {}x{}, x {}, y {}", layout.rows(), layout.cols(), x.len(), y.len()),
+                ),
+            )
+        }
+        if x.is_empty() || y.is_empty() {
+            return Result.Ok(())
+        }
+        unsafe {
+            let native = self.primary_symbol("cblas_sger")? as c fn(
+                i32,
+                i32,
+                i32,
+                f32,
+                CPtr<f32>,
+                i32,
+                CPtr<f32>,
+                i32,
+                CPtr<f32>,
+                i32,
+            )
+            native(
+                layout.order().code(),
+                layout.rows() as i32,
+                layout.cols() as i32,
+                alpha,
+                (&x[0]) as CPtr<f32>,
+                1,
+                (&y[0]) as CPtr<f32>,
+                1,
+                a.pointer_mut(),
+                layout.leading_dimension() as i32,
+            )
+            Result.Ok(())
+        }
+    }
+
+    /// Single-precision: Solves op(A) x = b for a triangular A, overwriting the vector b.
+    /// The input triangle must be nonsingular; BLAS does not test for zero pivots.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Diagonal, Layout, Matrix, Transpose, Triangle}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let a = Matrix<f32>.from_list(Layout.compact(2, 2).unwrap(), List.from([2.0, 1.0, 0.0, 3.0])).unwrap()
+    /// let mut b: List<f32> = List.from([5.0, 9.0])
+    /// blas.trsv_f32(&a, Triangle.Upper, Transpose.No, Diagonal.NonUnit, &mut b).unwrap()
+    /// assert_eq(b, List.from([1.0 as f32, 3.0 as f32]))
+    /// ```
+    fn trsv_f32(
+        &self,
+        a: &Matrix<f32>,
+        triangle: Triangle,
+        trans: Transpose,
+        diag: Diagonal,
+        x: &mut List<f32>,
+    ): Result<(), BlasError> {
+        let a_view = a.view()
+        self.trsv_view_f32(&a_view, triangle, trans, diag, x)
+    }
+
+    /// `f32`: Solves a triangular system from a borrowed matrix window,
+    /// overwriting the input vector. As with the owned method, the factor
+    /// must be nonsingular.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Diagonal, Layout, MatrixView, Transpose, Triangle}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let cells: [f32; 4] = [2.0, 1.0, 0.0, 3.0]
+    /// let a = MatrixView<f32>.from_slice(Layout.compact(2, 2).unwrap(), cells[0..4]).unwrap()
+    /// let mut rhs: List<f32> = List.from([5.0, 9.0])
+    /// blas.trsv_view_f32(&a, Triangle.Upper, Transpose.No, Diagonal.NonUnit, &mut rhs).unwrap()
+    /// assert_eq(rhs, List.from([1.0 as f32, 3.0]))
+    /// ```
+    fn trsv_view_f32(
+        &self,
+        a: &MatrixView<f32>,
+        triangle: Triangle,
+        trans: Transpose,
+        diag: Diagonal,
+        x: &mut List<f32>,
+    ): Result<(), BlasError> {
+        let la = a.layout()
+        if la.rows() != la.cols() || x.len() != la.rows() {
+            return Result.Err(self.shape_error(format("trsv matrix {}x{}, x {}", la.rows(), la.cols(), x.len())))
+        }
+        if x.is_empty() {
+            return Result.Ok(())
+        }
+        unsafe {
+            let native = self.primary_symbol("cblas_strsv")? as c fn(
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                CPtr<f32>,
+                i32,
+                CPtr<f32>,
+                i32,
+            )
+            native(
+                la.order().code(),
+                triangle.code(),
+                trans.code(),
+                diag.code(),
+                la.rows() as i32,
+                a.pointer(),
+                la.leading_dimension() as i32,
+                (&mut x[0]) as CPtr<f32>,
+                1,
+            )
+            Result.Ok(())
+        }
+    }
+
+    /// Single-precision: Updates the output to α op(A) op(B) + β output. All three
+    /// matrices must use the same storage order and have conforming logical shapes.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Layout, Matrix, Transpose}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let a = Matrix<f32>.from_list(Layout.compact(2, 2).unwrap(), List.from([2.0, 1.0, 0.0, 3.0])).unwrap()
+    /// let b = Matrix<f32>.from_list(Layout.compact(2, 2).unwrap(), List.from([1.0, 2.0, 3.0, 4.0])).unwrap()
+    /// let mut out = Matrix<f32>.filled(Layout.compact(2, 2).unwrap(), 0.0).unwrap()
+    /// blas.gemm_f32(1.0, &a, Transpose.No, &b, Transpose.No, 0.0, &mut out).unwrap()
+    /// assert_eq(out.get(0, 1), Option.Some(8.0 as f32))
+    /// ```
+    fn gemm_f32(
+        &self,
+        alpha: f32,
+        a: &Matrix<f32>,
+        ta: Transpose,
+        b: &Matrix<f32>,
+        tb: Transpose,
+        beta: f32,
+        out: &mut Matrix<f32>,
+    ): Result<(), BlasError> {
+        let av = a.view()
+        let bv = b.view()
+        let mut cv = out.view_mut()
+        self.gemm_view_f32(alpha, &av, ta, &bv, tb, beta, &mut cv)
+    }
+
+    /// Computes GEMM on borrowed `f32` windows, without copying inputs or output.
+    /// All windows need equal storage orders and conforming logical shapes.
+    /// Only the logical output cells are overwritten.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Layout, MatrixView, MatrixViewMut, Order, Transpose}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let shape = Layout.new(2, 2, 3, Order.RowMajor).unwrap()
+    /// let inputs: [f32; 7] = [99.0, 2.0, 1.0, 98.0, 0.0, 3.0, 97.0]
+    /// let a = MatrixView<f32>.from_slice(shape, inputs[0..7], 1).unwrap()
+    /// let identity: [f32; 4] = [1.0, 0.0, 0.0, 1.0]
+    /// let b = MatrixView<f32>.from_slice(Layout.compact(2, 2).unwrap(), identity[0..4]).unwrap()
+    /// let mut values: List<f32> = List.from([90.0, 0.0, 0.0, 91.0, 0.0, 0.0, 92.0])
+    /// let mut output = MatrixViewMut<f32>.from_list(shape, &mut values, 1).unwrap()
+    /// blas.gemm_view_f32(1.0, &a, Transpose.No, &b, Transpose.No, 0.0, &mut output).unwrap()
+    /// assert_eq(values, List.from([90.0 as f32, 2.0, 1.0, 91.0, 0.0, 3.0, 92.0]))
+    /// ```
+    fn gemm_view_f32(
+        &self,
+        alpha: f32,
+        a: &MatrixView<f32>,
+        ta: Transpose,
+        b: &MatrixView<f32>,
+        tb: Transpose,
+        beta: f32,
+        out: &mut MatrixViewMut<f32>,
+    ): Result<(), BlasError> {
+        let la = a.layout()
+        let lb = b.layout()
+        let lc = out.layout()
+        let (m, k) = la.effective(ta)
+        let (other, n) = lb.effective(tb)
+        if k != other || m != lc.rows() || n != lc.cols() || la.order() != lc.order() || lb.order() != lc.order() {
+            return Result.Err(
+                self.shape_error(
+                    format("gemm A {m}x{k}, B {other}x{n}, output {}x{}; all orders must match", lc.rows(), lc.cols()),
+                ),
+            )
+        }
+        if m == 0 || n == 0 {
+            return Result.Ok(())
+        }
+        if k == 0 {
+            for i in 0..m {
+                for j in 0..n {
+                    let next = if beta == 0.0 { 0.0 as f32 } else { beta * out.get(i, j).unwrap() }
+                    let _ = out.set(i, j, next)
+                }
+            }
+            return Result.Ok(())
+        }
+        unsafe {
+            let native = self.primary_symbol("cblas_sgemm")? as c fn(
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                f32,
+                CPtr<f32>,
+                i32,
+                CPtr<f32>,
+                i32,
+                f32,
+                CPtr<f32>,
+                i32,
+            )
+            native(
+                lc.order().code(),
+                ta.code(),
+                tb.code(),
+                m as i32,
+                n as i32,
+                k as i32,
+                alpha,
+                a.pointer(),
+                la.leading_dimension() as i32,
+                b.pointer(),
+                lb.leading_dimension() as i32,
+                beta,
+                out.pointer_mut(),
+                lc.leading_dimension() as i32,
+            )
+            Result.Ok(())
+        }
+    }
+
+    /// Single-precision: Updates the chosen triangle to α op(A) op(A)ᵀ + β output.
+    /// A and the square output must share a storage order; the other triangle is unchanged.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Layout, Matrix, Transpose, Triangle}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let a = Matrix<f32>.from_list(Layout.compact(2, 2).unwrap(), List.from([2.0, 1.0, 0.0, 3.0])).unwrap()
+    /// let mut out = Matrix<f32>.filled(Layout.compact(2, 2).unwrap(), 0.0).unwrap()
+    /// blas.syrk_f32(Triangle.Upper, Transpose.No, 1.0, &a, 0.0, &mut out).unwrap()
+    /// assert_eq(out.get(0, 1), Option.Some(3.0 as f32))
+    /// assert_eq(out.get(1, 0), Option.Some(0.0 as f32))
+    /// ```
+    fn syrk_f32(
+        &self,
+        triangle: Triangle,
+        trans: Transpose,
+        alpha: f32,
+        a: &Matrix<f32>,
+        beta: f32,
+        out: &mut Matrix<f32>,
+    ): Result<(), BlasError> {
+        let a_view = a.view()
+        let mut out_view = out.view_mut()
+        self.syrk_view_f32(triangle, trans, alpha, &a_view, beta, &mut out_view)
+    }
+
+    /// `f32`: Updates one triangle of a borrowed output window with a symmetric
+    /// rank-k product. Both windows must use the same storage order.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Layout, MatrixView, MatrixViewMut, Transpose, Triangle}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let cells: [f32; 4] = [2.0, 1.0, 0.0, 3.0]
+    /// let a = MatrixView<f32>.from_slice(Layout.compact(2, 2).unwrap(), cells[0..4]).unwrap()
+    /// let mut out: List<f32> = List.from([90.0, 0.0, 0.0, 77.0, 0.0])
+    /// let mut c = MatrixViewMut<f32>.from_list(Layout.compact(2, 2).unwrap(), &mut out, 1).unwrap()
+    /// blas.syrk_view_f32(Triangle.Upper, Transpose.No, 1.0, &a, 0.0, &mut c).unwrap()
+    /// assert_eq(out, List.from([90.0 as f32, 5.0, 3.0, 77.0, 9.0]))
+    /// ```
+    fn syrk_view_f32(
+        &self,
+        triangle: Triangle,
+        trans: Transpose,
+        alpha: f32,
+        a: &MatrixView<f32>,
+        beta: f32,
+        out: &mut MatrixViewMut<f32>,
+    ): Result<(), BlasError> {
+        let la = a.layout()
+        let lc = out.layout()
+        let (n, k) = la.effective(trans)
+        if lc.rows() != n || lc.cols() != n || la.order() != lc.order() {
+            return Result.Err(
+                self.shape_error(format("syrk A {n}x{k}, output {}x{}; orders must match", lc.rows(), lc.cols())),
+            )
+        }
+        if n == 0 {
+            return Result.Ok(())
+        }
+        if k == 0 {
+            for i in 0..n {
+                for j in 0..n {
+                    if (triangle == Triangle.Upper && j >= i) || (triangle == Triangle.Lower && j <= i) {
+                        let next = if beta == 0.0 { 0.0 as f32 } else { beta * out.get(i, j).unwrap() }
+                        let _ = out.set(i, j, next)
+                    }
+                }
+            }
+            return Result.Ok(())
+        }
+        unsafe {
+            let native = self.primary_symbol("cblas_ssyrk")? as c fn(
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                f32,
+                CPtr<f32>,
+                i32,
+                f32,
+                CPtr<f32>,
+                i32,
+            )
+            native(
+                lc.order().code(),
+                triangle.code(),
+                trans.code(),
+                n as i32,
+                k as i32,
+                alpha,
+                a.pointer(),
+                la.leading_dimension() as i32,
+                beta,
+                out.pointer_mut(),
+                lc.leading_dimension() as i32,
+            )
+            Result.Ok(())
+        }
+    }
+
+    /// Single-precision: Solves op(A) X = αB or X op(A) = αB with triangular A,
+    /// overwriting B. The storage orders must match and A must be nonsingular.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Diagonal, Layout, Matrix, Side, Transpose, Triangle}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let a = Matrix<f32>.from_list(Layout.compact(2, 2).unwrap(), List.from([2.0, 1.0, 0.0, 3.0])).unwrap()
+    /// let mut rhs = Matrix<f32>.from_list(Layout.compact(2, 1).unwrap(), List.from([5.0, 9.0])).unwrap()
+    /// blas.trsm_f32(Side.Left, Triangle.Upper, Transpose.No, Diagonal.NonUnit, 1.0, &a, &mut rhs).unwrap()
+    /// assert_eq(rhs.get(0, 0), Option.Some(1.0 as f32))
+    /// ```
+    fn trsm_f32(
+        &self,
+        side: Side,
+        triangle: Triangle,
+        trans: Transpose,
+        diag: Diagonal,
+        alpha: f32,
+        a: &Matrix<f32>,
+        b: &mut Matrix<f32>,
+    ): Result<(), BlasError> {
+        let a_view = a.view()
+        let mut b_view = b.view_mut()
+        self.trsm_view_f32(side, triangle, trans, diag, alpha, &a_view, &mut b_view)
+    }
+
+    /// `f32`: Solves a triangular system directly in a mutable right-hand-side
+    /// window using a borrowed factor. Both windows must use the same
+    /// storage order and the triangular factor must be nonsingular.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Diagonal, Layout, MatrixView, MatrixViewMut, Side, Transpose, Triangle}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let cells: [f32; 4] = [2.0, 1.0, 0.0, 3.0]
+    /// let a = MatrixView<f32>.from_slice(Layout.compact(2, 2).unwrap(), cells[0..4]).unwrap()
+    /// let mut rhs: List<f32> = List.from([99.0, 5.0, 9.0])
+    /// let mut b = MatrixViewMut<f32>.from_list(Layout.compact(2, 1).unwrap(), &mut rhs, 1).unwrap()
+    /// blas.trsm_view_f32(Side.Left, Triangle.Upper, Transpose.No, Diagonal.NonUnit, 1.0, &a, &mut b).unwrap()
+    /// assert_eq(rhs, List.from([99.0 as f32, 1.0, 3.0]))
+    /// ```
+    fn trsm_view_f32(
+        &self,
+        side: Side,
+        triangle: Triangle,
+        trans: Transpose,
+        diag: Diagonal,
+        alpha: f32,
+        a: &MatrixView<f32>,
+        b: &mut MatrixViewMut<f32>,
+    ): Result<(), BlasError> {
+        let la = a.layout()
+        let lb = b.layout()
+        let n = if side == Side.Left { lb.rows() } else { lb.cols() }
+        if la.rows() != n || la.cols() != n || la.order() != lb.order() {
+            return Result.Err(
+                self.shape_error(
+                    format(
+                        "trsm A {}x{}, B {}x{}; A must be {n}x{n} and orders must match",
+                        la.rows(),
+                        la.cols(),
+                        lb.rows(),
+                        lb.cols(),
+                    ),
+                ),
+            )
+        }
+        if lb.rows() == 0 || lb.cols() == 0 {
+            return Result.Ok(())
+        }
+        unsafe {
+            let native = self.primary_symbol("cblas_strsm")? as c fn(
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                f32,
+                CPtr<f32>,
+                i32,
+                CPtr<f32>,
+                i32,
+            )
+            native(
+                lb.order().code(),
+                side.code(),
+                triangle.code(),
+                trans.code(),
+                diag.code(),
+                lb.rows() as i32,
+                lb.cols() as i32,
+                alpha,
+                a.pointer(),
+                la.leading_dimension() as i32,
+                b.pointer_mut(),
+                lb.leading_dimension() as i32,
+            )
+            Result.Ok(())
+        }
+    }
+
+    /// Single-precision: Solves general square A X = B using pivoted LU in one call.
+    /// Overwrites A with factors and B with solutions. A and B require matching
+    /// storage orders; requires LP64 LAPACKE or the matching Accelerate LAPACK routine.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, Matrix}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let mut a = Matrix<f32>.from_list(Layout.compact(2, 2).unwrap(), List.from([0.0, 2.0, 1.0, 3.0])).unwrap()
+    /// let mut rhs = Matrix<f32>.from_list(Layout.compact(2, 1).unwrap(), List.from([4.0, 7.0])).unwrap()
+    /// let _ = match blas.gesv_f32(&mut a, &mut rhs) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert_eq(rhs.get(0, 0), Option.Some(1.0 as f32))
+    /// ```
+    fn gesv_f32(&self, a: &mut Matrix<f32>, b: &mut Matrix<f32>): Result<(), BlasError> {
+        let mut av = a.view_mut()
+        let mut bv = b.view_mut()
+        self.gesv_view_f32(&mut av, &mut bv)
+    }
+
+    /// `f32`: Solves a square system using caller-owned borrowed windows. The
+    /// input is overwritten with pivoted LU and the right-hand side with
+    /// solutions; neither backing buffer is reallocated.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let mut a_storage: List<f32> = List.from([90.0, 0.0, 2.0, 91.0, 1.0, 3.0, 92.0])
+    /// let mut a = MatrixViewMut<f32>.from_list(Layout.new(2, 2, 3, Order.RowMajor).unwrap(), &mut a_storage, 1).unwrap()
+    /// let mut b_storage: List<f32> = List.from([80.0, 4.0, 81.0, 7.0, 82.0])
+    /// let mut b = MatrixViewMut<f32>.from_list(Layout.new(2, 1, 2, Order.RowMajor).unwrap(), &mut b_storage, 1).unwrap()
+    /// let _ = match blas.gesv_view_f32(&mut a, &mut b) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert((b.get(1, 0).unwrap() - 2.0).abs() < 1e-5)
+    /// assert_eq(b_storage[2], 81.0 as f32)
+    /// ```
+    fn gesv_view_f32(&self, a: &mut MatrixViewMut<f32>, b: &mut MatrixViewMut<f32>): Result<(), BlasError> {
+        let la = a.layout()
+        let lb = b.layout()
+        let n = la.rows()
+        if n != la.cols() || n != lb.rows() || la.order() != lb.order() {
+            return Result.Err(
+                self.shape_error(format("gesv A {n}x{}, B {}x{}; orders must match", la.cols(), lb.rows(), lb.cols())),
+            )
+        }
+        if n == 0 || lb.cols() == 0 {
+            return Result.Ok(())
+        }
+        let mut pivot = List<i32>.new()
+        pivot.resize(n, 0)
+        unsafe {
+            let info = if self.needs_accelerate_lapack() {
+                self.accelerate_gesv("sgesv$NEWLAPACK", a, b, &mut pivot)?
+            } else {
+                let native = self.lapack_symbol("LAPACKE_sgesv")? as c fn(
+                    i32,
+                    i32,
+                    i32,
+                    CPtr<f32>,
+                    i32,
+                    CPtr<i32>,
+                    CPtr<f32>,
+                    i32,
+                ): i32
+                native(
+                    la.order().code(),
+                    n as i32,
+                    lb.cols() as i32,
+                    a.pointer_mut(),
+                    la.leading_dimension() as i32,
+                    (&mut pivot[0]) as CPtr<i32>,
+                    b.pointer_mut(),
+                    lb.leading_dimension() as i32,
+                )
+            }
+            if info > 0 {
+                Result.Err(BlasError.Singular(info))
+            } else if info < 0 {
+                Result.Err(BlasError.Argument(-info))
+            } else {
+                Result.Ok(())
+            }
+        }
+    }
+
+    /// Single-precision: Factors a symmetric positive-definite A in place. The chosen triangle
+    /// contains its Cholesky factor; reuse it with the matching `potrs` routine.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, Matrix, Triangle}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let mut a = Matrix<f32>.from_list(Layout.compact(2, 2).unwrap(), List.from([4.0, 2.0, 2.0, 3.0])).unwrap()
+    /// let _ = match blas.potrf_f32(Triangle.Lower, &mut a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert((a.get(1, 1).unwrap() - 1.41421356).abs() < 1e-5)
+    /// ```
+    fn potrf_f32(&self, triangle: Triangle, a: &mut Matrix<f32>): Result<(), BlasError> {
+        let mut window = a.view_mut()
+        self.potrf_view_f32(triangle, &mut window)
+    }
+
+    /// Factors a borrowed `f32` matrix in place. Only the selected triangle
+    /// is used; the parent buffer's offset and padding do not change. Requires
+    /// LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order, Triangle}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let shape = Layout.new(2, 2, 3, Order.RowMajor).unwrap()
+    /// let mut cells: List<f32> = List.from([90.0, 4.0, 2.0, 91.0, 2.0, 3.0, 92.0])
+    /// let mut window = MatrixViewMut<f32>.from_list(shape, &mut cells, 1).unwrap()
+    /// let _ = match blas.potrf_view_f32(Triangle.Lower, &mut window) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert((window.get(1, 0).unwrap() - 1.0).abs() < 1e-5)
+    /// assert_eq(cells[3], 91.0 as f32)
+    /// ```
+    fn potrf_view_f32(&self, triangle: Triangle, a: &mut MatrixViewMut<f32>): Result<(), BlasError> {
+        let la = a.layout()
+        let n = la.rows()
+        if n != la.cols() {
+            return Result.Err(self.shape_error(format("potrf needs square A, got {n}x{}", la.cols())))
+        }
+        if n == 0 {
+            return Result.Ok(())
+        }
+        let uplo: u8 = if triangle == Triangle.Upper { 85 } else { 76 }
+        unsafe {
+            let info = if self.needs_accelerate_lapack() {
+                self.accelerate_potrf("spotrf$NEWLAPACK", triangle, a)?
+            } else {
+                let native = self.lapack_symbol("LAPACKE_spotrf")? as c fn(i32, u8, i32, CPtr<f32>, i32): i32
+                native(la.order().code(), uplo, n as i32, a.pointer_mut(), la.leading_dimension() as i32)
+            }
+            if info > 0 {
+                Result.Err(BlasError.NotPositiveDefinite(info))
+            } else if info < 0 {
+                Result.Err(BlasError.Argument(-info))
+            } else {
+                Result.Ok(())
+            }
+        }
+    }
+}

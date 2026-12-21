@@ -1,0 +1,14 @@
+//@ compile-fail
+
+enum Event {
+    Start,
+    Stop,
+}
+
+fn transition(event: Event): i32 {
+    match event { //~ E0006
+        Event.Start => 1,
+    }
+}
+
+fn main() {}

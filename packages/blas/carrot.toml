@@ -1,0 +1,10 @@
+[package]
+name = "blas"
+version = "0.1.0"
+edition = "2027"
+
+[features]
+openblas = []
+accelerate = []
+linked_lp64 = []
+linked_accelerate = []

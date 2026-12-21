@@ -548,6 +548,58 @@ test "select query builder covers clauses and keeps values bound" {
     let _ = select("t").order_by("a", OrderDir.Asc)
 }
 
+test "aliased self joins bind each ON predicate ahead of later clauses" {
+    let name = "O'Reilly"
+    let join = Expr.and(
+        Expr.eq_col("e.manager_id", "m.id"),
+        Expr.or(Expr.eq("m.name", Value.from(name)), Expr.is_null("m.name")),
+    )
+    let query = select("employees")
+        .alias("e")
+        .column("e.id")
+        .join_on(JoinKind.Left, "employees", join, alias: "m")
+        .join_on(
+            JoinKind.Inner,
+            "offices",
+            Expr.and(Expr.eq_col("e.office_id", "o.id"), Expr.eq("o.open", Value.Bool(true))),
+            alias: "o",
+        )
+        .where_gt("e.id", Value.Int(5))
+        .group_by("e.id")
+        .having(Expr.gt("e.id", Value.Int(6)))
+        .limit(10)
+        .offset(2)
+    let expected_params = [
+        Value.from(name),
+        Value.Bool(true),
+        Value.Int(5),
+        Value.Int(6),
+        Value.Int(10),
+        Value.Int(2),
+    ].to_list()
+    let postgres = query.build(Dialect.Postgres)?
+    assert_eq(
+        postgres.sql.as_str(),
+        "SELECT \"e\".\"id\" FROM \"employees\" AS \"e\" LEFT JOIN \"employees\" AS \"m\" ON (\"e\".\"manager_id\" = \"m\".\"id\" AND (\"m\".\"name\" = $1 OR \"m\".\"name\" IS NULL)) INNER JOIN \"offices\" AS \"o\" ON (\"e\".\"office_id\" = \"o\".\"id\" AND \"o\".\"open\" = $2) WHERE \"e\".\"id\" > $3 GROUP BY \"e\".\"id\" HAVING \"e\".\"id\" > $4 LIMIT $5 OFFSET $6",
+    )?
+    assert_eq(postgres.params, expected_params)?
+    for dialect in [Dialect.Sqlite, Dialect.Mysql][0..2] {
+        let q = query.build(dialect)?
+        assert_eq(q.params, expected_params)?
+        assert_eq(q.sql.as_bytes().iter().filter(|b| *b == 63).count(), 6)?
+        assert(!q.sql.contains(name))?
+    }
+    let quoted = select("employees").alias("e\"x").build(Dialect.Sqlite)?
+    assert_eq(quoted.sql.as_str(), "SELECT * FROM \"employees\" AS \"e\"\"x\"")?
+    assert(select("employees").alias("e.x").build(Dialect.Sqlite).is_err())?
+    assert(
+        select("employees")
+            .join_on(JoinKind.Left, "employees", Expr.is_null("id"), alias: "m.x")
+            .build(Dialect.Postgres)
+            .is_err(),
+    )?
+}
+
 test "insert, update, and delete builders across dialects" {
     let ins_pg = insert("users")
         .set("name", Value.from("Ada"))

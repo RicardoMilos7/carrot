@@ -1,0 +1,734 @@
+//! Deterministic, self-contained SVG charts.
+
+priv use std.fs
+
+/// The five chart families accepted by the SVG renderer.
+///
+/// ```
+/// use charts
+/// assert(charts.Chart.new(charts.Kind.Scatter).is_ok())
+/// ```
+enum Kind : Copy, Clone, Eq, Debug {
+    Line,
+    Bar,
+    Scatter,
+    Histogram,
+    Pie,
+}
+/// A numeric x/y pair in series coordinates.
+///
+/// ```
+/// use charts
+/// assert_eq(charts.Sample.new(2.0, 3.0).x, 2.0)
+/// ```
+struct Sample : Copy, Clone, Eq, Debug {
+    x: f64,
+    y: f64,
+}
+
+Sample {
+    /// Build a sample from its two coordinates.
+    ///
+    /// ```
+    /// use charts
+    /// assert_eq(charts.Sample.new(2.0, 3.0).y, 3.0)
+    /// ```
+    fn new(x: f64, y: f64): Sample {
+        Sample { x, y }
+    }
+}
+
+/// A labeled set of samples with one sRGB fill or stroke.
+///
+/// ```
+/// use charts
+/// let samples = List.from([charts.Sample.new(1.0, 2.0)])
+/// let series = charts.Series.new("Orders", samples, 0x4455aa)
+/// assert_eq(series.label.as_str(), "Orders")
+/// ```
+struct Series {
+    label: String,
+    priv data: List<Sample>,
+    priv rgb: u32,
+}
+
+Series {
+    /// Construct a series without rendering it.
+    ///
+    /// ```
+    /// use charts
+    /// let samples = List.from([charts.Sample.new(1.0, 2.0)])
+    /// let series = charts.Series.new("Orders", samples, 0x4455aa)
+    /// assert_eq(series.label.as_str(), "Orders")
+    /// ```
+    fn new(label: str, data: List<Sample>, rgb: u32): Series {
+        Series { label: label.to_string(), data, rgb: rgb & 0x00ffffff }
+    }
+}
+
+/// One nonnegative segment of a pie chart.
+///
+/// ```
+/// use charts
+/// let slice = charts.Slice.new("Retail", 2.0, 0x4455aa)
+/// assert_eq(slice.value, 2.0)
+/// ```
+struct Slice {
+    label: String,
+    value: f64,
+    rgb: u32,
+}
+
+Slice {
+    /// Assign a legend label, weight and 24-bit sRGB fill.
+    ///
+    /// ```
+    /// use charts
+    /// let slice = charts.Slice.new("Retail", 2.0, 0x4455aa)
+    /// assert_eq(slice.rgb, 0x4455aa)
+    /// ```
+    fn new(label: str, value: f64, rgb: u32): Slice {
+        Slice { label: label.to_string(), value, rgb }
+    }
+}
+
+/// Chart validation, kind mismatch or filesystem error.
+///
+/// ```
+/// use charts
+/// assert(charts.Chart.new(charts.Kind.Line, 10, 10).is_err())
+/// ```
+error enum ChartError : Eq, Debug {
+    Shape "invalid chart dimensions, data or labels",
+    KindMismatch "this series is not valid for the chart kind",
+    Io(String) "cannot write chart: {0}",
+}
+
+/// A typed data and layout builder for a standalone SVG document.
+///
+/// ```
+/// use charts
+/// let chart = charts.Chart.new(charts.Kind.Pie).unwrap()
+/// assert(chart.svg().is_err())
+/// ```
+struct Chart {
+    priv kind: Kind,
+    priv width: usize,
+    priv height: usize,
+    title: String,
+    x_label: String,
+    y_label: String,
+    priv series: List<Series>,
+    priv slices: List<Slice>,
+}
+
+Chart {
+    /// Create an empty chart with the requested viewport.
+    ///
+    /// ```
+    /// use charts
+    /// assert(charts.Chart.new(charts.Kind.Bar, 400, 280).is_ok())
+    /// ```
+    fn new(kind: Kind, width: usize = 640, height: usize = 360): Result<Chart, ChartError> {
+        if width < 320 || width > 16384 || height < 220 || height > 16384 {
+            return Result.Err(ChartError.Shape)
+        }
+        Result.Ok(
+            Chart {
+                kind,
+                width,
+                height,
+                title: String.new(),
+                x_label: String.new(),
+                y_label: String.new(),
+                series: List<Series>.new(),
+                slices: List<Slice>.new(),
+            },
+        )
+    }
+
+    /// Add a line, bar, or scatter data series.
+    ///
+    /// ```
+    /// use charts
+    /// let mut chart = charts.Chart.new(charts.Kind.Bar).unwrap()
+    /// let series = charts.Series.new("Orders", List.from([charts.Sample.new(1.0, 2.0)]), 0x4455aa)
+    /// assert(chart.add_series(series).is_ok())
+    /// ```
+    fn add_series(&mut self, series: Series): Result<(), ChartError> {
+        if self.kind == Kind.Pie || self.kind == Kind.Histogram {
+            return Result.Err(ChartError.KindMismatch)
+        }
+        self.add_values(series)
+    }
+
+    /// Divide samples into equal-width bins. Empty bins remain in the output.
+    /// Returns a shape error if binary64 cannot distinguish every bin center.
+    ///
+    /// ```
+    /// use charts
+    /// let mut chart = charts.Chart.new(charts.Kind.Histogram).unwrap()
+    /// let data = [1.0, 2.0, 3.0]
+    /// assert(chart.add_histogram("Orders", data[0..3], 3, 0x4455aa).is_ok())
+    /// ```
+    fn add_histogram(&mut self, label: str, samples: [f64], bins: usize, rgb: u32): Result<(), ChartError> {
+        if self.kind != Kind.Histogram {
+            return Result.Err(ChartError.KindMismatch)
+        }
+        if !self.series.is_empty() || samples.is_empty() || bins < 1 || bins > 256 {
+            return Result.Err(ChartError.Shape)
+        }
+        let mut low = samples[0]
+        let mut high = samples[0]
+        for x in samples {
+            if !data_num(x) {
+                return Result.Err(ChartError.Shape)
+            }
+            low = low.min(x)
+            high = high.max(x)
+        }
+        if low == high {
+            let (low_bound, high_bound) = expand(low)
+            low = low_bound
+            high = high_bound
+        }
+        let span = high - low
+        let step = span / (bins as f64)
+        if step == 0.0 {
+            return Result.Err(ChartError.Shape)
+        }
+        let mut data = List<Sample>.with_capacity(bins)
+        let mut previous = f64.NEG_INFINITY
+        for i in 0..bins {
+            let center = low + ((i as f64) + 0.5) * step
+            if center <= previous {
+                return Result.Err(ChartError.Shape)
+            }
+            data.push(Sample.new(center, 0.0))
+            previous = center
+        }
+        for x in samples {
+            let at = ((((x - low) / span) * (bins as f64)) as usize).min(bins - 1)
+            data[at].y += 1.0
+        }
+        self.add_values(Series.new(label, data, rgb))
+    }
+
+    priv fn add_values(&mut self, series: Series): Result<(), ChartError> {
+        if !valid_label(series.label.as_str()) || series.data.is_empty() || self.series.len() >= 16 {
+            return Result.Err(ChartError.Shape)
+        }
+        let mut count = series.data.len()
+        for prior in self.series.iter() {
+            count += prior.data.len()
+        }
+        if count > 32768 {
+            return Result.Err(ChartError.Shape)
+        }
+        for sample in series.data.iter() {
+            if !data_num(sample.x) || !data_num(sample.y) {
+                return Result.Err(ChartError.Shape)
+            }
+        }
+        self.series.push(series)
+        Result.Ok(())
+    }
+
+    /// Add one nonnegative pie slice.
+    ///
+    /// ```
+    /// use charts
+    /// let mut chart = charts.Chart.new(charts.Kind.Pie).unwrap()
+    /// assert(chart.add_slice(charts.Slice.new("Retail", 2.0, 0x4455aa)).is_ok())
+    /// ```
+    fn add_slice(&mut self, slice: Slice): Result<(), ChartError> {
+        if self.kind != Kind.Pie {
+            return Result.Err(ChartError.KindMismatch)
+        }
+        if self.slices.len() >= 16
+            || !valid_label(slice.label.as_str())
+            || !data_num(slice.value)
+            || slice.value < 0.0 {
+            return Result.Err(ChartError.Shape)
+        }
+        self.slices.push(slice)
+        Result.Ok(())
+    }
+
+    /// Render deterministic, self-contained SVG.
+    ///
+    /// ```
+    /// use charts
+    /// let mut chart = charts.Chart.new(charts.Kind.Pie).unwrap()
+    /// let _ = chart.add_slice(charts.Slice.new("Retail", 2.0, 0x4455aa)).unwrap()
+    /// assert(chart.svg().unwrap().as_str().ends_with("</svg>"))
+    /// ```
+    fn svg(&self): Result<String, ChartError> {
+        if !valid_label(self.title.as_str())
+            || !valid_label(self.x_label.as_str())
+            || !valid_label(self.y_label.as_str()) {
+            return Result.Err(ChartError.Shape)
+        }
+        let mut output = String.new()
+        let title = escape(if self.title.is_empty() { "Chart" } else { self.title.as_str() })
+        output.push_str(
+            format(
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\" viewBox=\"0 0 {} {}\" role=\"img\" aria-label=\"{}\">\n",
+                self.width,
+                self.height,
+                self.width,
+                self.height,
+                title,
+            ).as_str(),
+        )
+        output.push_str(format("<title>{}</title>\n", title).as_str())
+        output.push_str("<rect width=\"100%\" height=\"100%\" fill=\"white\"/>\n")
+        if !self.title.is_empty() {
+            label(&mut output, (self.width as f64) * 0.5, 23.0, "middle", self.title.as_str(), 17)
+        }
+        if self.kind == Kind.Pie {
+            self.pie(&mut output)?
+        } else {
+            self.cartesian(&mut output)?
+        }
+        output.push_str("</svg>")
+        Result.Ok(output)
+    }
+
+    /// Write the SVG to an explicit local file.
+    ///
+    /// ```
+    /// use charts
+    /// use tempfile.TempDir
+    /// let dir = TempDir.new().unwrap()
+    /// let path = dir.join("pie.svg")
+    /// let mut chart = charts.Chart.new(charts.Kind.Pie).unwrap()
+    /// let _ = chart.add_slice(charts.Slice.new("Retail", 2.0, 0x4455aa)).unwrap()
+    /// assert(chart.write_svg(path.as_str()).is_ok())
+    /// ```
+    fn write_svg(&self, path: str): Result<(), ChartError> {
+        let svg = self.svg()?
+        fs.write(path, svg.as_bytes()).map_err(|why| ChartError.Io(format("{why}")))
+    }
+
+    priv fn cartesian(&self, out: &mut String): Result<(), ChartError> {
+        if self.series.is_empty() {
+            return Result.Err(ChartError.Shape)
+        }
+        let bars = self.kind == Kind.Bar || self.kind == Kind.Histogram
+        let mut x0 = self.series[0].data[0].x
+        let mut x1 = x0
+        let mut y0 = if bars { 0.0 } else { self.series[0].data[0].y }
+        let mut y1 = y0
+        let mut xs = List<f64>.new()
+        for series in self.series.iter() {
+            for s in series.data.iter() {
+                x0 = x0.min(s.x)
+                x1 = x1.max(s.x)
+                y0 = y0.min(s.y)
+                y1 = y1.max(s.y)
+                if bars {
+                    xs.push(s.x)
+                }
+            }
+        }
+        let mut bin_width = 1.0
+        if bars {
+            xs.sort_by(|a, b| a.total_cmp(*b))
+            if x1 > x0 {
+                bin_width = x1 - x0
+                for i in 1..xs.len() {
+                    let delta = xs[i] - xs[i - 1]
+                    if delta > 0.0 {
+                        bin_width = bin_width.min(delta)
+                    }
+                }
+            }
+            x0 -= bin_width * 0.55
+            x1 += bin_width * 0.55
+        }
+        if x0 == x1 {
+            let (low_bound, high_bound) = expand(x0)
+            x0 = low_bound
+            x1 = high_bound
+        }
+        if y0 == y1 {
+            let (low_bound, high_bound) = expand(y0)
+            y0 = low_bound
+            y1 = high_bound
+        }
+        let mut legend_count: usize = 0
+        for series in self.series.iter() {
+            if !series.label.is_empty() {
+                legend_count += 1
+            }
+        }
+        let legend = legend_count > 0
+        let legend_gap = legend_stride(self.height, legend_count)
+        let view = Plot {
+            x0,
+            x1,
+            y0,
+            y1,
+            left: 65.0,
+            top: 42.0,
+            width: self.width as f64 - if legend { 205.0 } else { 82.0 },
+            height: self.height as f64 - 97.0,
+        }
+        view.axes(out)
+        label(out, view.left + view.width * 0.5, view.top + view.height + 43.0, "middle", self.x_label.as_str(), 13)
+        label(out, 8.0, 27.0, "start", self.y_label.as_str(), 13)
+        let mut legend_i: usize = 0
+        for i in 0..self.series.len() {
+            let series = &self.series[i]
+            let ink = format("#{:06x}", series.rgb)
+            if legend && !series.label.is_empty() {
+                legend_entry(
+                    out,
+                    (self.width as f64) - 129.0,
+                    45.0 + (legend_i as f64) * legend_gap,
+                    ink.as_str(),
+                    series.label.as_str(),
+                )
+                legend_i += 1
+            }
+            if self.kind == Kind.Line {
+                out.push_str(format("<polyline fill=\"none\" stroke=\"{}\" stroke-width=\"2\" points=\"", ink).as_str())
+                for sample in series.data.iter() {
+                    out.push_str(format("{},{} ", coord(view.x(sample.x)), coord(view.y(sample.y))).as_str())
+                }
+                out.push_str("\"/>\n")
+            } else if self.kind == Kind.Scatter {
+                for sample in series.data.iter() {
+                    out.push_str(
+                        format(
+                            "<circle cx=\"{}\" cy=\"{}\" r=\"3\" fill=\"{}\"/>\n",
+                            coord(view.x(sample.x)),
+                            coord(view.y(sample.y)),
+                            ink,
+                        ).as_str(),
+                    )
+                }
+            } else {
+                let fraction = if self.kind == Kind.Histogram { 1.0 } else { 0.82 }
+                let group = bin_width * view.width / (x1 - x0) * fraction
+                let span = group / (self.series.len() as f64)
+                let zero = view.y(0.0)
+                for sample in series.data.iter() {
+                    let x = view.x(sample.x) - group * 0.5 + (i as f64) * span
+                    let y = view.y(sample.y)
+                    out.push_str(
+                        format(
+                            "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"{}\"/>\n",
+                            coord(x),
+                            coord(zero.min(y)),
+                            coord(span),
+                            coord((zero - y).abs()),
+                            ink,
+                        ).as_str(),
+                    )
+                }
+            }
+        }
+        Result.Ok(())
+    }
+
+    priv fn pie(&self, out: &mut String): Result<(), ChartError> {
+        let mut total = 0.0
+        for item in self.slices.iter() {
+            total += item.value
+        }
+        if total <= 0.0 {
+            return Result.Err(ChartError.Shape)
+        }
+        let x = (self.width as f64 - 126.0) * 0.5
+        let y = (self.height as f64 + 36.0) * 0.5
+        let r = (x - 16.0).min(y - 38.0)
+        let mut prefix = 0.0
+        let legend_gap = legend_stride(self.height, self.slices.len())
+        for i in 0..self.slices.len() {
+            let slice = &self.slices[i]
+            let ink = format("#{:06x}", slice.rgb & 0x00ffffff)
+            legend_entry(
+                out,
+                self.width as f64 - 128.0,
+                42.0 + (i as f64) * legend_gap,
+                ink.as_str(),
+                slice.label.as_str(),
+            )
+            if slice.value <= 0.0 {
+                continue
+            }
+            let start = prefix / total * 2.0 * f64.PI - 0.5 * f64.PI
+            prefix += slice.value
+            let end = prefix / total * 2.0 * f64.PI - 0.5 * f64.PI
+            if end - start >= 2.0 * f64.PI - 1e-12 {
+                out.push_str(
+                    format(
+                        "<circle cx=\"{}\" cy=\"{}\" r=\"{}\" fill=\"{}\"/>\n",
+                        coord(x),
+                        coord(y),
+                        coord(r),
+                        ink,
+                    ).as_str(),
+                )
+                continue
+            }
+            let large = if end - start > f64.PI { 1 } else { 0 }
+            out.push_str(
+                format(
+                    "<path fill=\"{}\" d=\"M {} {} L {} {} A {} {} 0 {} 1 {} {} Z\"/>\n",
+                    ink,
+                    coord(x),
+                    coord(y),
+                    coord(x + r * start.cos()),
+                    coord(y + r * start.sin()),
+                    coord(r),
+                    coord(r),
+                    large,
+                    coord(x + r * end.cos()),
+                    coord(y + r * end.sin()),
+                ).as_str(),
+            )
+        }
+        Result.Ok(())
+    }
+}
+
+priv fn data_num(value: f64): bool {
+    value.abs() <= 1e15
+}
+
+priv fn valid_label(text: str): bool {
+    if text.len() > 256 {
+        return false
+    }
+    for ch in text.chars() {
+        let n = ch as u32
+        if (n < 32 && n != 9 && n != 10 && n != 13) || n == 65534 || n == 65535 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn escape(text: str): String {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&apos;")
+}
+
+priv fn coord(value: f64): String {
+    let v = if value.abs() < 0.0005 { 0.0 } else { value }
+    format("{:.3}", v)
+}
+
+priv fn label(out: &mut String, x: f64, y: f64, anchor: str, text: str, size: usize) {
+    if text.is_empty() {
+        return
+    }
+    out.push_str(
+        format(
+            "<text x=\"{}\" y=\"{}\" text-anchor=\"{}\" font-family=\"sans-serif\" font-size=\"{}\" fill=\"#172331\">{}</text>\n",
+            coord(x),
+            coord(y),
+            anchor,
+            size,
+            escape(text),
+        ).as_str(),
+    )
+}
+
+priv fn legend_stride(height: usize, count: usize): f64 {
+    if count <= 1 {
+        return 16.0
+    }
+    ((height as f64 - 57.0) / ((count - 1) as f64)).min(16.0)
+}
+
+priv fn legend_entry(out: &mut String, x: f64, y: f64, ink: str, title: str) {
+    out.push_str(
+        format(
+            "<rect x=\"{}\" y=\"{}\" width=\"9\" height=\"9\" fill=\"{}\"/>\n",
+            coord(x),
+            coord(y - 8.0),
+            ink,
+        ).as_str(),
+    )
+    label(out, x + 13.0, y, "start", title, 11)
+}
+
+priv fn expand(value: f64): (f64, f64) {
+    let growth = (value.abs() * 0.08).max(0.5)
+    (value - growth, value + growth)
+}
+
+priv fn step_size(range: f64): f64 {
+    let raw = range / 5.0
+    if raw <= 0.0 {
+        return range
+    }
+    // A very small power of ten may round to zero even with a
+    // representable range. The raw positive spacing still yields ticks.
+    if raw < 1e-308 {
+        return raw
+    }
+    let base = (10.0 as f64).powf(raw.log10().floor())
+    let factor = raw / base
+    base * (if factor <= 1.0 { 1.0 } else if factor <= 2.0 { 2.0 } else if factor <= 5.0 { 5.0 } else { 10.0 })
+}
+
+priv fn tick_name(value: f64, step: f64): String {
+    if value == 0.0 || value.abs() < step * 1e-7 {
+        return "0".to_string()
+    }
+    if value.abs() < 0.001 || value.abs() > 10000000.0 {
+        // Scale subnormal values before computing the decimal decade.
+        let shift = if value.abs() < 1e-300 { 300 } else { 0 }
+        let scaled = if shift == 300 { value * 1e300 } else { value }
+        let exponent = scaled.abs().log10().floor() as i32
+        let mantissa = scaled / (10.0 as f64).powi(exponent)
+        return format("{:.3}e{}", mantissa, exponent - shift)
+    }
+    let rounding = (1000000.0 as f64).max(1000.0 / step)
+    format("{}", (value * rounding).round() / rounding)
+}
+
+priv struct Plot {
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+    left: f64,
+    top: f64,
+    width: f64,
+    height: f64,
+}
+
+Plot {
+    fn x(&self, value: f64): f64 {
+        self.left + (value - self.x0) / (self.x1 - self.x0) * self.width
+    }
+    fn y(&self, value: f64): f64 {
+        self.top + (self.y1 - value) / (self.y1 - self.y0) * self.height
+    }
+
+    fn axes(&self, out: &mut String) {
+        let bottom = self.top + self.height
+        let right = self.left + self.width
+        let dx = step_size(self.x1 - self.x0)
+        let x0 = (self.x0 / dx).ceil()
+        for n in 0..12 {
+            let value = (x0 + (n as f64)) * dx
+            if value > self.x1 + dx * 1e-10 {
+                break
+            }
+            let x = self.x(value)
+            out.push_str(format("<path d=\"M {} {} v 4\" stroke=\"#536476\"/>\n", coord(x), coord(bottom)).as_str())
+            label(out, x, bottom + 19.0, "middle", tick_name(value, dx).as_str(), 11)
+        }
+        let dy = step_size(self.y1 - self.y0)
+        let y0 = (self.y0 / dy).ceil()
+        for n in 0..12 {
+            let value = (y0 + (n as f64)) * dy
+            if value > self.y1 + dy * 1e-10 {
+                break
+            }
+            let y = self.y(value)
+            out.push_str(
+                format(
+                    "<path d=\"M {} {} H {}\" stroke=\"#e6ebf0\"/>\n",
+                    coord(self.left),
+                    coord(y),
+                    coord(right),
+                ).as_str(),
+            )
+            label(out, self.left - 7.0, y + 4.0, "end", tick_name(value, dy).as_str(), 11)
+        }
+        out.push_str(
+            format(
+                "<path fill=\"none\" d=\"M {} {} V {} H {}\" stroke=\"#536476\"/>\n",
+                coord(self.left),
+                coord(self.top),
+                coord(bottom),
+                coord(right),
+            ).as_str(),
+        )
+    }
+}
+
+priv fn fixture(kind: Kind): Result<String, ChartError> {
+    let mut chart = Chart.new(kind, 360, 240)?
+    chart.title = "Sales <&> \"2026\"".to_string()
+    chart.x_label = "Week".to_string()
+    chart.y_label = "Units".to_string()
+    let ink: u32 = 0x572464
+    if kind == Kind.Pie {
+        chart.add_slice(Slice.new("Left's", 1.0, ink))?
+        chart.add_slice(Slice.new("Right's", 3.0, 0x993311))?
+    } else if kind == Kind.Histogram {
+        let data = [1.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+        chart.add_histogram("Company", data[0..6], 4, ink)?
+    } else {
+        chart.add_series(
+            Series.new("Company", List.from([Sample.new(0.0, 2.0), Sample.new(1.0, -1.0), Sample.new(2.0, 3.0)]), ink),
+        )?
+    }
+    chart.svg()
+}
+
+test "line chart SVG golden" {
+    assert_snapshot(fixture(Kind.Line)?.as_str(), display: true)
+}
+test "bar chart SVG golden" {
+    assert_snapshot(fixture(Kind.Bar)?.as_str(), display: true)
+}
+test "scatter chart SVG golden" {
+    assert_snapshot(fixture(Kind.Scatter)?.as_str(), display: true)
+}
+test "histogram chart SVG golden" {
+    assert_snapshot(fixture(Kind.Histogram)?.as_str(), display: true)
+}
+test "pie chart SVG golden" {
+    assert_snapshot(fixture(Kind.Pie)?.as_str(), display: true)
+}
+
+test "XML escaping and input rejection" {
+    let svg = fixture(Kind.Pie)?
+    assert(svg.as_str().contains("Sales &lt;&amp;&gt; &quot;2026&quot;"))?
+    assert(svg.as_str().contains("Left&apos;s"))?
+    let mut chart = Chart.new(Kind.Pie)?
+    assert(chart.add_slice(Slice.new("invalid", -1.0, 0)).is_err())?
+    assert(chart.svg().is_err())?
+    chart.add_slice(Slice.new("whole", 4.0, 0xff0000))?
+    assert(chart.svg()?.as_str().contains("<circle"))?
+}
+
+test "subnormal data yields finite axes and unrepresentable histograms return errors" {
+    let unit = f64.from_bits(1)
+    let mut dots = Chart.new(Kind.Scatter)?
+    dots.add_series(Series.new("tiny", List.from([Sample.new(0.0, unit), Sample.new(unit, 0.0)]), 0x0080ff))?
+    let svg = dots.svg()?
+    assert(svg.as_str().contains("4.941e-324"))?
+    assert(!svg.as_str().contains("NaN"))?
+    assert(!svg.as_str().contains("inf"))?
+    let samples = [0.0, unit]
+    let mut histogram = Chart.new(Kind.Histogram)?
+    assert(histogram.add_histogram("tiny", samples[0..2], 8, 0xff8800).is_err())?
+    let top = [1.0e15 - 0.125, 1.0e15]
+    assert(histogram.add_histogram("close", top[0..2], 8, 0xff8800).is_err())?
+}
+
+test "all supported legend items fit vertically in the minimum viewport" {
+    let mut pie = Chart.new(Kind.Pie, 320, 220)?
+    let mut line = Chart.new(Kind.Line, 320, 220)?
+    for i in 0..16 {
+        let name = format("Series {i}")
+        pie.add_slice(Slice.new(name.as_str(), 1.0, 0x005500))?
+        line.add_series(Series.new(name.as_str(), List.from([Sample.new(0.0, i as f64)]), 0x005500))?
+    }
+    let pie_svg = pie.svg()?
+    let line_svg = line.svg()?
+    assert(pie_svg.as_str().contains("y=\"205.000\" text-anchor=\"start\""))?
+    assert(line_svg.as_str().contains("y=\"208.000\" text-anchor=\"start\""))?
+    assert(pie_svg.as_str().contains(">Series 15</text>"))?
+    assert(line_svg.as_str().contains(">Series 15</text>"))?
+}

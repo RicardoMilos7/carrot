@@ -1,0 +1,90 @@
+use std.dylib.Library
+use std.env
+use std.fs
+
+use box2d.{BodyType, Contact, World, vec}
+
+fn main(): Result<()> {
+    let argv = env.args()
+    if argv.len() > 1 {
+        // Keep the native library resident until after both worlds have dropped.
+        let library = unsafe { Library.open(argv[1].as_str())? }
+        let count = unsafe { library.symbol("b2GetByteCount")? as c fn(): i32 }
+        let baseline = unsafe { count() }
+        exercise(argv.as_slice(), unsafe { Option.Some((count, baseline)) })?
+        assert_eq(unsafe { count() }, baseline)
+        drop(library)
+    } else {
+        exercise(argv.as_slice(), Option.None)?
+    }
+    Result.Ok(())
+}
+
+fn exercise(argv: [String], probe: Option<(c fn(): i32, i32)>): Result<()> {
+    let mut world = unsafe {
+        if argv.len() > 1 {
+            World.open_path(argv[1].as_str(), vec(0.0, -10.0))?
+        } else {
+            World.open(vec(0.0, -10.0))?
+        }
+    }
+    let ground = world.body(BodyType.Static, vec(0.0, -0.5))?
+    let ground_shape = world.box_shape(ground, 5.0, 0.5)?
+    let falling = world.body(BodyType.Dynamic, vec(0.0, 4.0))?
+    let falling_shape = world.box_shape(falling, 0.5, 0.5)?
+    let mut saw_contact = false
+    for _ in 0..180 {
+        world.step(1.0 / 60.0)?
+        let contacts = world.contacts()?
+        for event in contacts {
+            if let Contact.Begin(a, b) = event {
+                saw_contact =
+                    saw_contact
+                    || (a == ground_shape && b == falling_shape)
+                    || (a == falling_shape && b == ground_shape)
+            }
+        }
+    }
+    let end = world.body_position(falling)?
+    let mut expected = (0.00000047 as f32, 0.49991208 as f32)
+    if argv.len() > 2 {
+        let reference = String.from_utf8(fs.read(argv[2].as_str())?).unwrap()
+        let mut pieces = reference.as_str().trim().split(" ")
+        expected = (f32.parse(pieces.next().unwrap()).unwrap(), f32.parse(pieces.next().unwrap()).unwrap())
+        assert_eq(pieces.next().unwrap(), "1")
+    }
+    assert((end.x - expected.0).abs() < 0.00001)
+    assert((end.y - expected.1).abs() < 0.00001)
+    assert(saw_contact)
+    let hit = world.ray(vec(0.0, 2.0), vec(0.0, -3.0))?.unwrap()
+    assert_eq(hit.shape, falling_shape)
+    let mut other = unsafe {
+        if argv.len() > 1 {
+            World.open_path(argv[1].as_str(), vec(0.0, 0.0))?
+        } else {
+            World.open(vec(0.0, 0.0))?
+        }
+    }
+    assert(other.body_position(falling).is_err())
+    let a = other.body(BodyType.Dynamic, vec(0.0, 0.0))?
+    let b = other.body(BodyType.Dynamic, vec(2.0, 0.0))?
+    let circle = other.circle_shape(a, 0.5)?
+    let joint = other.connect_distance(a, b, 2.0)?
+    other.remove_body(a)?
+    assert(other.disconnect(joint).is_err())
+    assert(other.remove_shape(circle).is_err())
+    let replacement = other.circle_shape(b, 0.5)?
+    assert(replacement != circle)
+    assert(other.remove_shape(circle).is_err())
+    let circle_hit = other.ray(vec(2.0, 3.0), vec(0.0, -6.0))?.unwrap()
+    assert_eq(circle_hit.shape, replacement)
+    world.remove_body(falling)?
+    assert(world.body_position(falling).is_err())
+    assert(world.remove_shape(falling_shape).is_err())
+    assert(world.step(0.0).is_err())
+    if let Option.Some((count, baseline)) = probe {
+        assert(unsafe { count() } > baseline)
+    }
+    println(format("Box2D falling-box reference: {} {}", end.x, end.y))
+    Result.Ok(())
+}

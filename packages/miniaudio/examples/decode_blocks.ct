@@ -1,0 +1,93 @@
+use std.env.args
+use std.fs
+
+use miniaudio.{Audio, AudioError, Pcm}
+
+fn check_partitions(audio: &Audio): Result<()> {
+    let pcm = Pcm.generate(48000, 2, 6101, |frame, channel| {
+        (((frame + (channel as usize) * 7) % 31) as f32 - 15.0) / 16.0
+    })?
+    let encoded = audio.encode_wav(&pcm)?
+    let rates: [u32; 3] = [22050, 44100, 96000]
+    let chunks: [usize; 3] = [1, 257, 1024]
+    for rate in rates[0..3] {
+        let reference = audio.decode(encoded.as_slice(), rate, 1, 13000)?
+        let mut decoder = audio.decoder(encoded.as_slice(), rate, 1)?
+        for chunk in chunks[0..3] {
+            let mut output = List<f32>.new()
+            output.resize(chunk, 0.0)
+            let mut cursor: usize = 0
+            loop {
+                let got = decoder.read_into(&mut output)?
+                if got == 0 {
+                    break
+                }
+                assert(cursor + got <= reference.frames())
+                // Include blocks larger than the native converter's scratch
+                // buffer, and verify resampler history survives every split.
+                for i in 0..got {
+                    assert_eq(output[i], reference.samples()[cursor + i])
+                }
+                cursor = cursor + got
+            }
+            assert_eq(cursor, reference.frames())
+            decoder.rewind()?
+        }
+    }
+    Result.Ok(())
+}
+
+fn main(): Result<()> {
+    let argv = args()
+    assert_eq(argv.len(), 4)
+    let audio = unsafe { Audio.open_path(argv[1].as_str())? }
+    check_partitions(&audio)?
+    let wav = fs.read(argv[2].as_str())?
+    let flac = fs.read(argv[3].as_str())?
+    let reference = audio.decode(wav.as_slice(), 44100, 2, 32)?
+    let mut resampled = audio.decoder(wav.as_slice(), 44100, 2)?
+    let mut lossless = audio.decoder(flac.as_slice(), 48000, 1)?
+    // Neither reader borrows the compressed bytes or the original Audio.
+    drop(wav)
+    drop(flac)
+    drop(audio)
+
+    let expected = [0.0 as f32, 0.5, -0.5, 0.25, -0.25, 1.0 / 32768.0, -1.0 / 32768.0, 0.0]
+    let mut output = List.from([2.0 as f32, 2.0, 2.0])
+    assert_eq(lossless.read(0)?.frames(), 0)
+    assert(if let Result.Err(AudioError.Limit) = lossless.read(usize.MAX) { true } else { false })
+    assert_eq(lossless.read_into(&mut output)?, 3)
+    assert_eq(output.as_slice().to_list(), expected[0..3].to_list())
+    assert_eq(lossless.read_into(&mut output)?, 3)
+    assert_eq(output.as_slice().to_list(), expected[3..6].to_list())
+    output[2] = 2.0
+    assert_eq(lossless.read_into(&mut output)?, 2)
+    assert_eq(output[0], expected[6])
+    assert_eq(output[1], expected[7])
+    assert_eq(output[2], 2.0 as f32)
+    assert_eq(lossless.read_into(&mut output)?, 0)
+    assert_eq(lossless.read_into(&mut output)?, 0)
+    lossless.rewind()?
+    assert_eq(lossless.read(32)?.samples().to_list(), expected[0..8].to_list())
+
+    assert_eq(resampled.rate(), 44100)
+    assert_eq(resampled.channels(), 2)
+    assert(if let Result.Err(AudioError.InvalidArgument) = resampled.read_into(&mut output) { true } else { false })
+    let mut mixed = List<f32>.new()
+    let mut stereo = List.from([0.0 as f32, 0.0, 0.0, 0.0, 0.0, 0.0])
+    // Keep only whole frames from each short read, never the trailing storage.
+    loop {
+        let frames = resampled.read_into(&mut stereo)?
+        if frames == 0 {
+            break
+        }
+        for sample in stereo[0..frames * 2] {
+            mixed.push(sample)
+        }
+    }
+    assert_eq(mixed, reference.samples().to_list())
+    resampled.rewind()?
+    assert_eq(resampled.read(32)?.samples().to_list(), reference.samples().to_list())
+    println("miniaudio decoded and rewound exact WAV/FLAC blocks without a device")
+    Result.Ok(())
+}

@@ -439,6 +439,10 @@ impl Code {
     pub const BROWSER_OS_SERVICE: Code = Code("E0315");
     /// A foreign registry dependency cannot be prepared or used for the selected target (FD1–FD6).
     pub const FOREIGN_DEPENDENCY: Code = Code("E0316");
+    /// A native x86-64 CPU instruction survived target-conditional folding on another architecture (CPU1).
+    pub const CPU_ARCHITECTURE: Code = Code("E0317");
+    /// A realtime PCM projection is not a literal fixed-frame channel read.
+    pub const PCM_PROJECTION: Code = Code("E0318");
     /// Not in the registry: a construct the language has but this compiler does not implement yet.
     /// Every remaining site is assigned to a milestone in `spec/e9000-audit.md`, and `carrot_test_driver check_e9000`
     /// fails when a site is unassigned, stale, or belongs to a milestone that has shipped.

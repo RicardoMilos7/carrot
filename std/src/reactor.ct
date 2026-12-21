@@ -10,12 +10,14 @@
 // (`spec/tasks.md`, TK2; `spec/io.md`, IO2). A wait record (`Wait`) is linked by the runtime through its first
 // word and carries its event kind at offset 24, so its layout is fixed.
 //
-// The public surface is the readiness wait for code outside `std` (`spec/io.md`, IO9): `RawFd`, `Interest`,
-// `Ready`, `wait_ready`, and `set_nonblocking`. `std.net` waits through `wait_ready` too, so there is one path.
+// The public surface provides readiness waits (IO9) and the bounded
+// `run_blocking` helper (IO3) for code outside `std`. `std.net` uses the
+// same readiness path.
 
 use fmt.{Debug, Formatter}
 use int.saturating_add
 use io.{IoError, IoErrorKind}
+use marker.Send
 use option.take
 use target.{Arch, Os, arch, os}
 use task.{Waiter, current_worker, sched_lock, sched_unlock, waiter_block, waiter_free, waiter_new, waiter_notify}
@@ -371,6 +373,27 @@ priv fn cancel_waiter_timer(handle: CPtr<u8>) {
 
 // ---- the helper pool --------------------------------------------------------------------------------------------
 
+/// Run a batch of synchronous I/O and wait for its result. A scheduler task
+/// parks while a bounded helper thread runs the owned job. Outside a task
+/// (and on WebAssembly) it runs inline. Use for synchronous I/O, not long CPU
+/// work; a job must not wait for another job on this pool, including an
+/// explicit `blocking` extern thunk.
+///
+/// ```
+/// use std.reactor.run_blocking
+///
+/// let request = String.from("owned")
+/// let result = run_blocking(|| { request })
+/// assert_eq(result.as_str(), "owned")
+/// ```
+fn run_blocking<T: Send, F: FnOnce(): T + Send>(job: F): T {
+    let mut pending = Option.Some(job)
+    offload(|| {
+        let run = pending.take().unwrap()
+        run()
+    })
+}
+
 /// Runs `f` on a helper thread and waits for it, parking the calling task. The compiler checks that what `f` borrows
 /// outlives the call, and nothing else can touch those places while `f` runs, because the call does not return before
 /// the helper is done. This is why `f` needs no `Send` bound: it is not left running after the call (`spec/io.md`,
@@ -393,7 +416,7 @@ priv fn offload_native<T, F: FnMut(): T>(f: F): T {
     }
     unsafe {
         let r = reactor()
-        let slot = __alloc(Option<T>.size(), 8) as CPtr<Option<T>>
+        let slot = __alloc(Option<T>.size(), Option<T>.align()) as CPtr<Option<T>>
         // The slot holds `None` before the helper writes; assigning through the raw pointer would otherwise drop
         // whatever the fresh allocation happened to hold.
         let empty: Option<T> = Option.None
@@ -418,7 +441,7 @@ priv fn offload_native<T, F: FnMut(): T>(f: F): T {
         waiter_block(wait.waiter)
         waiter_free(wait.waiter)
         let value = (*slot).take()
-        __dealloc(slot as CPtr<u8>, Option<T>.size(), 8)
+        __dealloc(slot as CPtr<u8>, Option<T>.size(), Option<T>.align())
         match value {
             Option.Some(v) => v,
             Option.None => panic("offload: the helper finished without a value"),

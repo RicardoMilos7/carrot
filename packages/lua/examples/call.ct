@@ -1,0 +1,54 @@
+use std.env.args
+
+use lua.{Entry, LuaError, State, Value}
+
+fn main(): Result<()> {
+    let argv = args()
+    assert_eq(argv.len(), 2)
+    let mut vm = unsafe { State.open_path(argv[1].as_str())? }
+    vm.enable_base_library()?
+    let _ = vm.evaluate(r"api = {}; function api.echo(...) return ... end; function api.fail() error('sentinel') end")?
+    let data = List.from([0 as u8, 39, 92, 10, 0xc3, 0xa9, 0xff])
+    let table = List.from([Entry { key: Value.Bytes(List.from([120 as u8])), value: Value.Integer(-7) }])
+    let sent = List.from([
+        Value.Nil,
+        Value.Integer(i64.MIN),
+        Value.Integer(i64.MAX),
+        Value.Number(-0.0),
+        Value.Number(1.2345678901234567),
+        Value.Boolean(true),
+        Value.Bytes(data.clone()),
+        Value.Table(table),
+    ])
+    let received = vm.call("api.echo", sent.as_slice())?
+    assert_eq(received.len(), 8)
+    assert(if let Value.Nil = received[0] { true } else { false })
+    assert(if let Value.Integer(value) = received[1] { value == i64.MIN } else { false })
+    assert(if let Value.Integer(value) = received[2] { value == i64.MAX } else { false })
+    assert(if let Value.Number(value) = received[3] { value == 0.0 } else { false })
+    assert(if let Value.Number(value) = received[4] { value == 1.2345678901234567 } else { false })
+    assert(if let Value.Boolean(value) = received[5] { value } else { false })
+    assert(if let Value.Bytes(value) = received[6] { value == data } else { false })
+    if let Value.Table(entries) = received[7] {
+        assert_eq(entries.len(), 1)
+        assert(if let Value.Integer(value) = entries[0].value { value == -7 } else { false })
+    } else {
+        assert(false)
+    }
+    let empty = List<Value>.new()
+    assert(vm.call("api.echo", empty.as_slice())?.is_empty())
+    assert(vm.call("api..echo", sent.as_slice()).is_err())
+    assert(vm.call("api.echo(); api.fail", sent.as_slice()).is_err())
+    let invalid = List.from([Value.Table(List.from([Entry { key: Value.Nil, value: Value.Boolean(true) }]))])
+    assert(vm.call("api.echo", invalid.as_slice()).is_err())
+    match vm.call("api.fail", empty.as_slice()) {
+        Result.Err(LuaError.Script(_, message)) => {
+            assert(message.contains("sentinel"))
+            assert(message.contains("stack traceback:"))
+        }
+        _ => assert(false),
+    }
+    assert_eq(vm.call("api.echo", sent.as_slice())?.len(), 8)
+    println("Lua named calls: detached values, exact integers, error and recovery")
+    Result.Ok(())
+}

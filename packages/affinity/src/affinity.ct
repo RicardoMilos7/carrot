@@ -1,0 +1,1412 @@
+//! Native thread affinity and NUMA topology snapshots. Tasks are not threads.
+priv use std.channel.{Channel, TryRecv}
+priv use std.fs
+priv use std.target.{Os, os}
+priv use std.thread.{NativeAffinityError, Thread}
+use cpuset.{cpu_set_candidates, current_thread_cpu_preferences, set_current_thread_cpu_preferences}
+use numa.{NodeAllocator, allowed_memory_nodes}
+priv use slit.windows_distances
+priv use winapi.loaded_kernel_export
+
+priv const WORDS: usize = 64
+priv const CAPACITY: usize = WORDS * 64
+
+/// A range, platform, or native affinity failure.
+///
+/// ```
+/// # use affinity
+/// assert(affinity.CoreSet.parse("4096").err() == Option.Some(affinity.AffinityError.InvalidSet))
+/// ```
+error enum AffinityError : Copy, Clone, Eq, Debug {
+    Unsupported "this host has no compatible affinity operation",
+    InvalidSet "invalid or empty CPU set",
+    Finished "the thread already finished",
+    System "the operating system refused the affinity request",
+}
+
+/// A bounded set of logical CPU numbers. On Linux the IDs are kernel CPU
+/// numbers, not ordinal positions in the process's allowed CPU set. Win64
+/// uses group * 64 + processor number.
+///
+/// ```
+/// # use affinity
+/// let set = affinity.CoreSet.parse("0,3-4").unwrap()
+/// assert(set.contains(4))
+/// ```
+struct CoreSet : Clone {
+    priv mask: [u64; WORDS],
+}
+
+CoreSet {
+    /// Create an empty set.
+    ///
+    /// ```
+    /// # use affinity
+    /// assert(affinity.CoreSet.new().is_empty())
+    /// ```
+    fn new(): CoreSet {
+        CoreSet { mask: [0; WORDS] }
+    }
+
+    /// Add a logical CPU ID, reporting whether it fits.
+    ///
+    /// ```
+    /// # use affinity
+    /// let mut set = affinity.CoreSet.new()
+    /// assert(set.add(42))
+    /// assert(!set.add(4096))
+    /// ```
+    fn add(&mut self, core: usize): bool {
+        if core >= CAPACITY {
+            return false
+        }
+        self.mask[core / 64] |= 1 << (core % 64)
+        true
+    }
+
+    /// Remove a CPU ID and return whether it was present.
+    ///
+    /// ```
+    /// # use affinity
+    /// let mut set = affinity.CoreSet.parse("42").unwrap()
+    /// assert(set.remove(42))
+    /// assert(!set.remove(42))
+    /// ```
+    fn remove(&mut self, core: usize): bool {
+        if core >= CAPACITY {
+            return false
+        }
+        let present = self.contains(core)
+        self.mask[core / 64] &= !(1 << (core % 64))
+        present
+    }
+
+    /// Return whether the CPU ID is included.
+    ///
+    /// ```
+    /// # use affinity
+    /// assert(affinity.CoreSet.parse("1,4").unwrap().contains(4))
+    /// ```
+    fn contains(&self, core: usize): bool {
+        core < CAPACITY && self.mask[core / 64] & (1 << (core % 64)) != 0
+    }
+
+    /// Return whether no IDs are included.
+    ///
+    /// ```
+    /// # use affinity
+    /// assert(affinity.CoreSet.parse("").unwrap().is_empty())
+    /// ```
+    fn is_empty(&self): bool {
+        for word in self.mask.iter() {
+            if word != 0 {
+                return false
+            }
+        }
+        true
+    }
+
+    /// Collect the set's CPU IDs in ascending order.
+    ///
+    /// ```
+    /// # use affinity
+    /// let ids = affinity.CoreSet.parse("3,1").unwrap().ids()
+    /// assert_eq(ids[0], 1)
+    /// ```
+    fn ids(&self): List<usize> {
+        let mut ids = List<usize>.new()
+        for word in 0..WORDS {
+            let value = self.mask[word]
+            if value != 0 {
+                for bit in 0..64 {
+                    if value & (1 << bit) != 0 {
+                        ids.push(word * 64 + bit as usize)
+                    }
+                }
+            }
+        }
+        ids
+    }
+
+    /// Parse Linux's CPU range notation, e.g. `0-3,8`.
+    ///
+    /// ```
+    /// # use affinity
+    /// let set = affinity.CoreSet.parse("2-4,9").unwrap()
+    /// assert_eq(set.ids().len(), 4)
+    /// ```
+    fn parse(text: str): Result<CoreSet, AffinityError> {
+        let mut out = CoreSet.new()
+        if text.trim().is_empty() {
+            return Result.Ok(out)
+        }
+        for item in text.trim().split_char(',') {
+            if let Option.Some(dash) = item.find('-') {
+                let start = usize.parse(item[0..dash]).map_err(|_| AffinityError.InvalidSet)?
+                let end = usize.parse(item[dash + 1..item.len()]).map_err(|_| AffinityError.InvalidSet)?
+                if start > end || end >= CAPACITY {
+                    return Result.Err(AffinityError.InvalidSet)
+                }
+                for core in start..=end {
+                    let _ = out.add(core)
+                }
+            } else {
+                let core = usize.parse(item).map_err(|_| AffinityError.InvalidSet)?
+                if !out.add(core) {
+                    return Result.Err(AffinityError.InvalidSet)
+                }
+            }
+        }
+        Result.Ok(out)
+    }
+}
+
+c {
+    priv fn getpid(): i32
+    priv fn sched_getaffinity(pid: i32, size: usize, mask: CPtr<u64>): i32
+    priv fn sched_setaffinity(pid: i32, size: usize, mask: CPtr<u64>): i32
+    priv fn sched_getcpu(): i32
+    priv fn getcpu(cpu: CPtr<u32>, node: CPtr<u32>): i32
+}
+
+priv fn linux_mask(pid: i32): Result<CoreSet, AffinityError> {
+    let mut set = CoreSet.new()
+    let status = unsafe { sched_getaffinity(pid, WORDS * u64.size(), (&mut set.mask[0]) as CPtr<u64>) }
+    if status == 0 {
+        Result.Ok(set)
+    } else {
+        Result.Err(AffinityError.System)
+    }
+}
+
+/// Snapshot the Linux process leader's effective CPU mask. On Windows this
+/// reports the process mask only when the process has one processor group.
+/// For a scoped Win64 view, see `process_mask_in_primary_group`.
+///
+/// ```
+/// # use affinity
+/// if let Result.Ok(cpus) = affinity.available() {
+///     assert(!cpus.is_empty())
+/// }
+/// ```
+fn available(): Result<CoreSet, AffinityError> {
+    if os == Os.Windows {
+        return win_available()
+    }
+    if os == Os.Linux {
+        return linux_mask(unsafe { getpid() })
+    }
+    Result.Err(AffinityError.Unsupported)
+}
+
+/// Win64 processor groups assigned to the process and its threads by Windows.
+/// These group IDs do not identify which CPUs in a group are allowed by a
+/// hard mask. On other targets the operation returns Unsupported.
+///
+/// ```
+/// # use affinity
+/// if let Result.Ok(groups) = affinity.process_groups() {
+///     assert(!groups.is_empty())
+/// }
+/// ```
+fn process_groups(): Result<List<u16>, AffinityError> {
+    win_process_groups()
+}
+
+/// Win64 process mask in the calling thread's primary processor group.
+/// This is a partial view on a multi-group host, not the calling thread's
+/// own mask or the complete process mask. Windows can decline to report it
+/// for certain explicit restrictions across groups.
+///
+/// ```
+/// # use affinity
+/// if let Result.Ok(primary) = affinity.process_mask_in_primary_group() {
+///     assert(!primary.is_empty())
+/// }
+/// ```
+fn process_mask_in_primary_group(): Result<CoreSet, AffinityError> {
+    win_process_mask(false)
+}
+
+/// Snapshot the calling native thread's mask.
+///
+/// ```
+/// # use affinity
+/// if let Result.Ok(cpus) = affinity.current_thread() {
+///     assert(!cpus.is_empty())
+/// }
+/// ```
+fn current_thread(): Result<CoreSet, AffinityError> {
+    if os == Os.Windows {
+        return win_current()
+    }
+    if os == Os.Linux {
+        return linux_mask(0)
+    }
+    Result.Err(AffinityError.Unsupported)
+}
+
+/// Change the calling native thread's mask. Windows requires a single
+/// processor group. The OS may intersect the set with available CPUs; use
+/// `current_thread()` to observe the effective mask.
+///
+/// ```
+/// # use affinity
+/// fn use_it(chosen: &affinity.CoreSet) {
+///     let _ = affinity.set_current_thread(chosen)
+/// }
+/// ```
+fn set_current_thread(set: &CoreSet): Result<(), AffinityError> {
+    if os == Os.Windows {
+        return win_set(set)
+    }
+    if os != Os.Linux {
+        return Result.Err(AffinityError.Unsupported)
+    }
+    if set.is_empty() {
+        return Result.Err(AffinityError.InvalidSet)
+    }
+    let status = unsafe { sched_setaffinity(0, WORDS * u64.size(), (&set.mask[0]) as CPtr<u64>) }
+    if status == 0 {
+        Result.Ok(())
+    } else {
+        Result.Err(AffinityError.System)
+    }
+}
+
+priv fn from_native_error(why: NativeAffinityError): AffinityError {
+    match why {
+        NativeAffinityError.Unsupported => AffinityError.Unsupported,
+        NativeAffinityError.Finished => AffinityError.Finished,
+        NativeAffinityError.InvalidMask => AffinityError.InvalidSet,
+        NativeAffinityError.System => AffinityError.System,
+    }
+}
+
+/// Read the effective mask of a running dedicated `thread.spawn` handle. On
+/// Windows this is its primary processor group; thread-pool jobs and hosts
+/// without hard affinity report `Unsupported`. A returned thread reports `Finished`.
+///
+/// ```
+/// # use affinity
+/// fn mask_of(worker: &thread.Thread<i32>): Result<affinity.CoreSet, affinity.AffinityError> {
+///     affinity.thread_affinity(worker)
+/// }
+/// ```
+fn thread_affinity<T>(worker: &Thread<T>): Result<CoreSet, AffinityError> {
+    let mask = worker.read_native_affinity().map_err(from_native_error)?
+    Result.Ok(CoreSet { mask })
+}
+
+/// Pin another running dedicated `thread.spawn` handle. The request must be
+/// nonempty and fit one CPU group on Windows. The OS may intersect it with the
+/// allowed mask; read `thread_affinity` to see the result.
+///
+/// ```
+/// # use affinity
+/// fn pin(worker: &thread.Thread<i32>, cores: &affinity.CoreSet): Result<(), affinity.AffinityError> {
+///     affinity.set_thread_affinity(worker, cores)
+/// }
+/// ```
+fn set_thread_affinity<T>(worker: &Thread<T>, set: &CoreSet): Result<(), AffinityError> {
+    worker.set_native_affinity(&set.mask).map_err(from_native_error)
+}
+
+/// The CPU on which this native thread was running when sampled.
+///
+/// ```
+/// # use affinity
+/// if target.os == target.Os.MacOs {
+///     assert(affinity.current_cpu().err() == Option.Some(affinity.AffinityError.Unsupported))
+/// }
+/// ```
+fn current_cpu(): Result<usize, AffinityError> {
+    if os == Os.Windows {
+        let p = win_processor()
+        return Result.Ok(p.group as usize * 64 + p.number as usize)
+    }
+    if os == Os.Linux {
+        let id = unsafe { sched_getcpu() }
+        return if id >= 0 { Result.Ok(id as usize) } else { Result.Err(AffinityError.System) }
+    }
+    Result.Err(AffinityError.Unsupported)
+}
+
+/// The NUMA node on which this native thread was running when sampled.
+///
+/// ```
+/// # use affinity
+/// if target.os == target.Os.MacOs {
+///     assert_eq(affinity.current_node().unwrap(), 0)
+/// }
+/// ```
+fn current_node(): Result<u32, AffinityError> {
+    if os == Os.Windows {
+        let mut processor = win_processor()
+        let mut node: u16 = u16.MAX
+        let code = unsafe { GetNumaProcessorNodeEx((&mut processor) as CPtr<WinProcessor>, (&mut node) as CPtr<u16>) }
+        return if code != 0 && node != u16.MAX { Result.Ok(node as u32) } else { Result.Err(AffinityError.System) }
+    }
+    if os == Os.Linux {
+        let mut node: u32 = 0
+        let status = unsafe { getcpu(CPtr.null(), (&mut node) as CPtr<u32>) }
+        return if status == 0 { Result.Ok(node) } else { Result.Err(AffinityError.System) }
+    }
+    if os == Os.MacOs {
+        return Result.Ok(0)
+    }
+    Result.Err(AffinityError.Unsupported)
+}
+
+/// Physical memory reported for a NUMA node, in bytes. Missing counts are
+/// unknown, not zero; these are OS snapshots, not allocation guarantees.
+///
+/// ```
+/// # use affinity
+/// let memory = affinity.NodeMemory { total_bytes: Option.Some(8 * 1024), free_bytes: Option.None }
+/// assert_eq(memory.total_bytes.unwrap(), 8192)
+/// ```
+struct NodeMemory : Copy, Clone, Eq, Debug {
+    /// Installed node capacity when the platform exposes it.
+    total_bytes: Option<u64>,
+    /// Free memory at the time of the query, excluding reclaimable pages on Linux.
+    free_bytes: Option<u64>,
+}
+
+/// A NUMA node and its reported CPU set, distances, and physical memory.
+///
+/// ```
+/// # use affinity
+/// if let Result.Ok(topology) = affinity.nodes() {
+///     if !topology.is_empty() {
+///         let _ = topology[0].memory.total_bytes
+///     }
+/// }
+/// ```
+struct Node {
+    id: u32,
+    cores: CoreSet,
+    distances: List<u32>,
+    memory: NodeMemory,
+}
+
+priv fn linux_meminfo_field(text: str, prefix: str): Option<u64> {
+    let mut result: Option<u64> = Option.None
+    for line in text.split_char('\n') {
+        if line.starts_with(prefix) {
+            if result.is_some() {
+                return Option.None
+            }
+            let value = line[prefix.len()..line.len()].trim()
+            if !value.ends_with(" kB") {
+                return Option.None
+            }
+            let count = u64.parse(value[0..value.len() - 3].trim()).ok()?
+            if count > u64.MAX / 1024 {
+                return Option.None
+            }
+            result = Option.Some(count * 1024)
+        }
+    }
+    result
+}
+
+priv fn parse_linux_memory(text: str, node: u32): NodeMemory {
+    let total = format("Node {node} MemTotal:")
+    let free = format("Node {node} MemFree:")
+    NodeMemory {
+        total_bytes: linux_meminfo_field(text, total.as_str()),
+        free_bytes: linux_meminfo_field(text, free.as_str()),
+    }
+}
+
+priv fn darwin_memory(): NodeMemory {
+    let total = if os == Os.MacOs {
+        let mut bytes: u64 = 0
+        let mut size = u64.size()
+        let name = CString.from("hw.memsize")
+        let rc = unsafe {
+            sysctlbyname(name.as_ptr(), (&mut bytes) as CPtr<CVoid>, (&mut size) as CPtr<usize>, CPtr.null(), 0)
+        }
+        if rc == 0 && size == u64.size() {
+            Option.Some(bytes)
+        } else {
+            Option.None
+        }
+    } else {
+        Option.None
+    }
+    NodeMemory { total_bytes: total, free_bytes: Option.None }
+}
+
+priv const LINUX_NODE_ROOT: str = "/sys/devices/system/node"
+
+priv fn linux_online_ids<F: FnMut(str): Option<String>>(read: &mut F): Result<List<usize>, AffinityError> {
+    let path = format("{LINUX_NODE_ROOT}/online")
+    let text = read(path.as_str()).ok_or(AffinityError.System)?
+    let online = CoreSet.parse(text.as_str()).map_err(|_| AffinityError.System)?
+    if online.is_empty() {
+        return Result.Err(AffinityError.System)
+    }
+    Result.Ok(online.ids())
+}
+
+priv fn linux_snapshot<F: FnMut(str): Option<String>>(read: &mut F): Result<List<Node>, AffinityError> {
+    let ids = linux_online_ids(read)?
+    let mut out = List<Node>.with_capacity(ids.len())
+    for slot in ids.iter() {
+        let id = slot as u32
+        let cpu_path = format("{LINUX_NODE_ROOT}/node{id}/cpulist")
+        let dist_path = format("{LINUX_NODE_ROOT}/node{id}/distance")
+        let cpus = read(cpu_path.as_str()).ok_or(AffinityError.System)?
+        let row = read(dist_path.as_str()).ok_or(AffinityError.System)?
+        let cores = CoreSet.parse(cpus.as_str()).map_err(|_| AffinityError.System)?
+        let mut distances = List<u32>.with_capacity(ids.len())
+        // Linux emits one column per online node, in ascending node order.
+        // Never associate a short or oversized row with a different axis.
+        for value in row.as_str().split_whitespace() {
+            if distances.len() == ids.len() {
+                return Result.Err(AffinityError.System)
+            }
+            let distance = u32.parse(value).map_err(|_| AffinityError.System)?
+            if distance == 0 {
+                return Result.Err(AffinityError.System)
+            }
+            distances.push(distance)
+        }
+        if distances.len() != ids.len() {
+            return Result.Err(AffinityError.System)
+        }
+        let mem_path = format("{LINUX_NODE_ROOT}/node{id}/meminfo")
+        let memory = match read(mem_path.as_str()) {
+            Option.Some(text) => parse_linux_memory(text.as_str(), id),
+            Option.None => NodeMemory { total_bytes: Option.None, free_bytes: Option.None },
+        }
+        out.push(Node { id, cores, distances, memory })
+    }
+    if linux_online_ids(read)? != ids {
+        return Result.Err(AffinityError.System)
+    }
+    Result.Ok(out)
+}
+
+priv fn linux_nodes<F: FnMut(str): Option<String>>(read: F): Result<List<Node>, AffinityError> {
+    let mut read = read
+    // A node may disappear while its attributes are read. Retry the
+    // entire observation once instead of retaining a partial matrix.
+    for _ in 0..2 {
+        if let Result.Ok(snapshot) = linux_snapshot(&mut read) {
+            return Result.Ok(snapshot)
+        }
+    }
+    Result.Err(AffinityError.System)
+}
+
+/// Enumerate NUMA nodes in ascending node order. Node and CPU IDs can be
+/// sparse. Each available distance row uses the returned node order.
+/// Linux retries an inconsistent online-node snapshot once; Windows
+/// reports an optional firmware snapshot and macOS has one synthetic node.
+///
+/// ```
+/// # use affinity
+/// fn use_it() {
+///     let _ = affinity.nodes()
+/// }
+/// ```
+fn nodes(): Result<List<Node>, AffinityError> {
+    if os == Os.Windows {
+        return win_nodes()
+    }
+    if os == Os.MacOs {
+        let mut core_set = CoreSet.new()
+        for i in 0..std.thread.available_parallelism().min(CAPACITY) {
+            let _ = core_set.add(i)
+        }
+        return Result.Ok(List.from([
+                Node { id: 0, cores: core_set, distances: List.from([10 as u32]), memory: darwin_memory() },
+            ]))
+    }
+    if os == Os.Linux {
+        return linux_nodes(|path| read_to_string(path).ok())
+    }
+    Result.Err(AffinityError.Unsupported)
+}
+
+/// Look up a directional distance by node ID in a complete `nodes()`
+/// snapshot. A missing node or unavailable distance row returns `None`.
+/// Keep the snapshot's original order: row columns are not node IDs.
+///
+/// ```
+/// use affinity
+/// if let Result.Ok(topology) = affinity.nodes() {
+///     if !topology.is_empty() {
+///         let local = topology[0].id
+///         let _ = affinity.distance_between(topology.as_slice(), local, local)
+///     }
+/// }
+/// ```
+fn distance_between(topology: [Node], from: u32, to: u32): Option<u32> {
+    let mut source: Option<usize> = Option.None
+    let mut destination: Option<usize> = Option.None
+    for i in 0..topology.len() {
+        if i > 0 && topology[i - 1].id >= topology[i].id {
+            return Option.None
+        }
+        if topology[i].id == from {
+            source = Option.Some(i)
+        }
+        if topology[i].id == to {
+            destination = Option.Some(i)
+        }
+    }
+    let row = source?
+    let column = destination?
+    if topology[row].distances.len() != topology.len() {
+        return Option.None
+    }
+    Option.Some(topology[row].distances[column])
+}
+
+priv fn sparse_node_report(path: str): Option<String> {
+    let value = match path {
+        "/sys/devices/system/node/online" => "2,7\n",
+        "/sys/devices/system/node/node2/cpulist" => "40-41\n",
+        "/sys/devices/system/node/node7/cpulist" => "\n",
+        "/sys/devices/system/node/node2/distance" => " 10 21\n",
+        "/sys/devices/system/node/node7/distance" => " 33 10\n",
+        "/sys/devices/system/node/node7/meminfo" => "Node 7 MemTotal: 7 kB\nNode 7 MemFree: 2 kB\n",
+        _ => return Option.None,
+    }
+    Option.Some(value.to_string())
+}
+
+test "Linux NUMA distance axes use sparse online IDs and retain memory-only nodes" {
+    let topology = linux_nodes(sparse_node_report)?
+    assert_eq(topology.len(), 2)?
+    assert_eq(topology[0].id, 2)?
+    assert_eq(topology[1].id, 7)?
+    assert_eq(topology[0].cores.ids(), List.from([40 as usize, 41]))?
+    assert(topology[1].cores.is_empty())?
+    assert_eq(topology[0].memory.total_bytes, Option.None)?
+    assert_eq(topology[1].memory.total_bytes, Option.Some(7168))?
+    assert_eq(distance_between(topology.as_slice(), 2, 7), Option.Some(21))?
+    assert_eq(distance_between(topology.as_slice(), 7, 2), Option.Some(33))?
+    assert_eq(distance_between(topology.as_slice(), 2, 2), Option.Some(10))?
+    assert_eq(distance_between(topology.as_slice(), 0, 7), Option.None)?
+    assert_eq(distance_between(topology.as_slice(), 2, 1), Option.None)?
+    assert_eq(distance_between(topology[0..1], 2, 2), Option.None)?
+}
+
+test "Linux NUMA snapshots reject bad sysfs rows and retry a changing online axis" {
+    for row in ["10", "10 21 32", "10 bogus", "10 0", ""] {
+        let result = linux_nodes(|path| {
+            if path == "/sys/devices/system/node/node2/distance" {
+                Option.Some(row.to_string())
+            } else {
+                sparse_node_report(path)
+            }
+        })
+        assert_eq(result.err(), Option.Some(AffinityError.System))?
+    }
+    let mut reads = 0
+    let recovered = linux_nodes(|path| {
+        if path == "/sys/devices/system/node/online" {
+            reads += 1
+            if reads == 2 {
+                return Option.Some("2,8".to_string())
+            }
+        }
+        sparse_node_report(path)
+    })?
+    assert_eq(reads, 4)?
+    assert_eq(distance_between(recovered.as_slice(), 2, 7), Option.Some(21))?
+    let mut reads = 0
+    let unstable = linux_nodes(|path| {
+        if path == "/sys/devices/system/node/online" {
+            reads += 1
+            if reads % 2 == 0 {
+                return Option.Some("2,8".to_string())
+            }
+        }
+        sparse_node_report(path)
+    })
+    assert_eq(reads, 4)?
+    assert_eq(unstable.err(), Option.Some(AffinityError.System))?
+}
+
+test "NUMA memory parsing keeps sparse node IDs, byte units, and unknown values" {
+    let report = "Node 0 MemTotal: 7 kB\nNode 3 MemTotal:  1048576 kB\nNode 3 MemFree: 0 kB\nNode 3 MemUsed: 1048576 kB\n"
+    let bytes = parse_linux_memory(report, 3)
+    assert_eq(bytes.total_bytes, Option.Some(1_073_741_824))?
+    assert_eq(bytes.free_bytes, Option.Some(0))?
+    assert_eq(parse_linux_memory(report, 0).free_bytes, Option.None)?
+    assert_eq(parse_linux_memory(report, 2).total_bytes, Option.None)?
+    let bad = "Node 3 MemTotal: 18014398509481984 kB\nNode 3 MemFree: 7 MB\n"
+    assert_eq(parse_linux_memory(bad, 3), NodeMemory { total_bytes: Option.None, free_bytes: Option.None })?
+    let dup = "Node 3 MemTotal: 4 kB\nNode 3 MemTotal: 5 kB\n"
+    assert_eq(parse_linux_memory(dup, 3).total_bytes, Option.None)?
+}
+
+test "native NUMA memory snapshots never invent a missing count" {
+    if os == Os.Linux && !fs.exists("/sys/devices/system/node") {
+        println("SKIP NUMA sysfs topology is unavailable to this container")
+        return Result.Ok(())
+    }
+    if os == Os.Linux || os == Os.Windows || os == Os.MacOs {
+        let topology = nodes()?
+        assert(!topology.is_empty())?
+        if os == Os.Linux {
+            let online = read_to_string("/sys/devices/system/node/online")?
+            let online_cpus = CoreSet.parse(online.as_str())?.ids()
+            assert_eq(online_cpus.len(), topology.len())?
+            for i in 0..topology.len() {
+                assert_eq(topology[i].id as usize, online_cpus[i])?
+                assert_eq(topology[i].distances.len(), topology.len())?
+                assert(distance_between(topology.as_slice(), topology[i].id, topology[i].id).unwrap() > 0)?
+            }
+            for node in topology.iter() {
+                if let Option.Some(total) = node.memory.total_bytes {
+                    if let Option.Some(free) = node.memory.free_bytes {
+                        assert(free <= total)?
+                    }
+                }
+            }
+            println("VERIFY linux-numa-topology")
+        } else if os == Os.Windows {
+            for node in topology.iter() {
+                assert(node.memory.total_bytes.is_none())?
+            }
+            let here = current_node()?
+            assert(topology.iter().any(|node| node.id == here && node.memory.free_bytes.is_some()))?
+            println("VERIFY windows-numa-topology")
+        } else {
+            assert_eq(topology.len(), 1)?
+            assert(topology[0].memory.total_bytes.unwrap() > 0)?
+            assert(topology[0].memory.free_bytes.is_none())?
+        }
+    }
+}
+
+test "core ranges preserve sparse bit positions and reject overflow" {
+    let mut set = CoreSet.parse("0,63-65,4095\n")?
+    assert_eq(set.ids().len(), 5)?
+    assert(set.contains(63) && set.contains(64) && set.contains(4095))?
+    assert(set.remove(64) && !set.contains(64))?
+    assert(CoreSet.parse("4-2").is_err())?
+    assert(CoreSet.parse("0-4096").is_err())?
+}
+
+test "current thread may be restricted to one of its native CPU IDs" {
+    if os == Os.Linux || os == Os.Windows {
+        let previous = current_thread()?
+        let ids = previous.ids()
+        assert(!ids.is_empty())?
+        let expected = ids[0]
+        let mut chosen = CoreSet.new()
+        assert(chosen.add(expected))?
+        set_current_thread(&chosen)?
+        let sampled = current_cpu()
+        let after = current_thread()
+        set_current_thread(&previous)?
+        assert_eq(sampled?, expected)?
+        assert_eq(after?.ids().len(), 1)?
+        if os == Os.Windows {
+            println("VERIFY windows-hard-affinity")
+        } else {
+            println("VERIFY linux-hard-affinity")
+        }
+    } else {
+        assert(set_current_thread(&CoreSet.new()).err() == Option.Some(AffinityError.Unsupported))?
+        if os == Os.MacOs {
+            assert_eq(current_node()?, 0)?
+            println("VERIFY macos-affinity-unsupported")
+        }
+    }
+}
+
+test "pin a live dedicated thread without changing the caller's affinity" {
+    let gate: Channel<()> = Channel.bounded(1)
+    let signal = gate.clone()
+    let mut worker = thread.spawn(|| {
+        if let TryRecv.Value(_) = signal.recv_timeout(Duration.from_secs(10)) {
+            let mut observed = CoreSet.new()
+            for _ in 0..64 {
+                if let Result.Ok(core) = current_cpu() {
+                    let _ = observed.add(core)
+                }
+                thread.yield_now()
+            }
+            observed
+        } else {
+            CoreSet.new()
+        }
+    })
+    let original = thread_affinity(&worker)
+    let empty = set_thread_affinity(&worker, &CoreSet.new())
+    let chosen: usize = if let Result.Ok(mask) = original.clone() { mask.ids()[0] } else { 0 }
+    let mut selected = CoreSet.new()
+    let _ = selected.add(chosen)
+    let caller_before = current_thread()
+    let pin = set_thread_affinity(&worker, &selected)
+    let applied = thread_affinity(&worker)
+    let caller_after = current_thread()
+    gate.send(()).unwrap()
+    while !worker.is_finished() {
+        thread.yield_now()
+    }
+    let exited = thread_affinity(&worker)
+    let exited_write = set_thread_affinity(&worker, &selected)
+    let observed = worker.try_join().unwrap()
+    let joined = thread_affinity(&worker)
+    if os == Os.Linux || os == Os.Windows {
+        assert(original.is_ok())?
+        assert_eq(empty.err(), Option.Some(AffinityError.InvalidSet))?
+        pin?
+        assert_eq(applied?.ids(), List.from([chosen]))?
+        assert_eq(observed.ids(), List.from([chosen]))?
+        assert_eq(caller_before?.ids(), caller_after?.ids())?
+        assert_eq(exited.err(), Option.Some(AffinityError.Finished))?
+        assert_eq(exited_write.err(), Option.Some(AffinityError.Finished))?
+        assert_eq(joined.err(), Option.Some(AffinityError.Finished))?
+    } else {
+        assert_eq(original.err(), Option.Some(AffinityError.Unsupported))?
+        assert_eq(pin.err(), Option.Some(AffinityError.Unsupported))?
+        assert_eq(joined.err(), Option.Some(AffinityError.Unsupported))?
+    }
+}
+
+test "thread pool jobs cannot change worker affinity via a result handle" {
+    let pool = thread.pool(1)
+    let job = pool.submit(|| 7)
+    assert_eq(thread_affinity(&job).err(), Option.Some(AffinityError.Unsupported))?
+    assert_eq(set_thread_affinity(&job, &CoreSet.parse("0")?).err(), Option.Some(AffinityError.Unsupported))?
+    assert_eq(job.join(), 7)?
+}
+
+priv struct WinGroup : C, Copy {
+    mask: u64,
+    group: u16,
+    reserved: [u16; 3],
+}
+
+priv struct WinProcessor : C {
+    group: u16,
+    number: u8,
+    reserved: u8,
+}
+
+// lint: allow(dead_code): check Win64 ABI independently of the fixture host.
+priv const GROUP_SIZE: () = if WinGroup.size() == 16 && WinProcessor.size() == 4 {} else {
+    panic("Win64 affinity layout mismatch")
+}
+
+c {
+    priv fn GetCurrentThread(): isize
+    priv fn GetActiveProcessorCount(group: u16): u32
+    priv fn GetCurrentProcess(): isize
+    priv fn GetThreadGroupAffinity(thread: isize, out: CPtr<WinGroup>): i32
+    priv fn SetThreadGroupAffinity(thread: isize, set: CPtr<WinGroup>, before: CPtr<WinGroup>): i32
+    priv fn GetProcessAffinityMask(process: isize, ours: CPtr<u64>, system: CPtr<u64>): i32
+    priv fn GetProcessGroupAffinity(process: isize, count: CPtr<u16>, groups: CPtr<u16>): i32
+    priv fn GetCurrentProcessorNumberEx(out: CPtr<WinProcessor>)
+    priv fn GetNumaProcessorNodeEx(processor: CPtr<WinProcessor>, node: CPtr<u16>): i32
+    priv fn GetNumaHighestNodeNumber(node: CPtr<u32>): i32
+    priv fn GetNumaAvailableMemoryNodeEx(node: u16, bytes: CPtr<u64>): i32
+    priv fn sysctlbyname(name: CPtr<CChar>, out: CPtr<CVoid>, size: CPtr<usize>, value: CPtr<CVoid>, length: usize): i32
+    priv fn GetNumaNodeProcessorMaskEx(node: u16, result: CPtr<WinGroup>): i32
+    priv fn GetLastError(): u32
+    priv fn pthread_self(): CPtr<CVoid>
+    priv fn pthread_mach_thread_np(thread: CPtr<CVoid>): u32
+    priv fn thread_policy_set(thread: u32, flavor: i32, policy: CPtr<i32>, count: u32): i32
+}
+
+priv fn from_group(group: WinGroup): Result<CoreSet, AffinityError> {
+    if group.group as usize >= WORDS {
+        return Result.Err(AffinityError.Unsupported)
+    }
+    let mut set = CoreSet.new()
+    set.mask[group.group as usize] = group.mask
+    Result.Ok(set)
+}
+
+priv fn one_group(set: &CoreSet): Result<WinGroup, AffinityError> {
+    let mut chosen: u16 = u16.MAX
+    let mut mask: u64 = 0
+    for i in 0..WORDS {
+        let bits = set.mask[i]
+        if bits != 0 {
+            if chosen != u16.MAX {
+                return Result.Err(AffinityError.InvalidSet)
+            }
+            chosen = i as u16
+            mask = bits
+        }
+    }
+    if chosen == u16.MAX {
+        return Result.Err(AffinityError.InvalidSet)
+    }
+    Result.Ok(WinGroup { mask, group: chosen, reserved: [0; 3] })
+}
+
+priv fn win_current_group(): Result<WinGroup, AffinityError> {
+    if os == Os.Windows {
+        let mut group = WinGroup { mask: 0, group: 0, reserved: [0; 3] }
+        if unsafe { GetThreadGroupAffinity(GetCurrentThread(), (&mut group) as CPtr<WinGroup>) } == 0 {
+            return Result.Err(AffinityError.System)
+        }
+        return Result.Ok(group)
+    }
+    Result.Err(AffinityError.Unsupported)
+}
+
+priv fn win_current(): Result<CoreSet, AffinityError> {
+    from_group(win_current_group()?)
+}
+
+priv fn win_set(set: &CoreSet): Result<(), AffinityError> {
+    let mut group = one_group(set)?
+    if unsafe { SetThreadGroupAffinity(GetCurrentThread(), (&mut group) as CPtr<WinGroup>, CPtr.null()) } == 0 {
+        return Result.Err(AffinityError.System)
+    }
+    Result.Ok(())
+}
+
+priv fn normalize_process_groups(groups: [u16]): Result<List<u16>, AffinityError> {
+    if groups.is_empty() || groups.len() > WORDS {
+        return Result.Err(AffinityError.System)
+    }
+    let mut seen: u64 = 0
+    let mut result = List<u16>.with_capacity(groups.len())
+    for group in groups {
+        if group as usize >= WORDS {
+            return Result.Err(AffinityError.Unsupported)
+        }
+        let bit: u64 = 1 << (group as u64)
+        if seen & bit != 0 {
+            return Result.Err(AffinityError.System)
+        }
+        seen |= bit
+        result.push(group)
+    }
+    result.sort()
+    Result.Ok(result)
+}
+
+priv fn win_process_groups(): Result<List<u16>, AffinityError> {
+    if os == Os.Windows {
+        let mut count: u16 = WORDS as u16
+        let mut groups: [u16; WORDS] = [0; WORDS]
+        let process = unsafe { GetCurrentProcess() }
+        let status = unsafe {
+            GetProcessGroupAffinity(process, (&mut count) as CPtr<u16>, (&mut groups[0]) as CPtr<u16>)
+        }
+        if count as usize > WORDS {
+            return Result.Err(AffinityError.Unsupported)
+        }
+        if status == 0 {
+            return Result.Err(AffinityError.System)
+        }
+        return normalize_process_groups(groups[0..count as usize])
+    }
+    Result.Err(AffinityError.Unsupported)
+}
+
+priv fn select_process_mask(
+    before: &List<u16>,
+    after: &List<u16>,
+    group_before: u16,
+    group_after: u16,
+    ours: u64,
+    system: u64,
+    require_complete: bool,
+): Result<CoreSet, AffinityError> {
+    // GetProcessAffinityMask for the current process reports masks in the
+    // calling thread's primary group, not necessarily the process primary.
+    // Refuse to label a potentially stale mask after a membership change.
+    if group_before != group_after || *before != *after || !before.contains(&group_before) {
+        return Result.Err(AffinityError.System)
+    }
+    if (require_complete && before.len() != 1) || ours == 0 || system == 0 {
+        return Result.Err(AffinityError.Unsupported)
+    }
+    if ours & !system != 0 {
+        return Result.Err(AffinityError.System)
+    }
+    from_group(WinGroup { mask: ours, group: group_before, reserved: [0; 3] })
+}
+
+priv fn win_process_mask(require_complete: bool): Result<CoreSet, AffinityError> {
+    if os == Os.Windows {
+        let before = win_process_groups()?
+        if require_complete && before.len() != 1 {
+            return Result.Err(AffinityError.Unsupported)
+        }
+        let group = win_current_group()?
+        let mut ours: u64 = 0
+        let mut system: u64 = 0
+        let process = unsafe { GetCurrentProcess() }
+        if unsafe { GetProcessAffinityMask(process, (&mut ours) as CPtr<u64>, (&mut system) as CPtr<u64>) } == 0 {
+            return Result.Err(AffinityError.Unsupported)
+        }
+        let group_after = win_current_group()?
+        let after = win_process_groups()?
+        return select_process_mask(&before, &after, group.group, group_after.group, ours, system, require_complete)
+    }
+    Result.Err(AffinityError.Unsupported)
+}
+
+priv fn win_available(): Result<CoreSet, AffinityError> {
+    win_process_mask(true)
+}
+
+priv fn win_processor(): WinProcessor {
+    let mut value = WinProcessor { group: 0, number: 0, reserved: 0 }
+    unsafe { GetCurrentProcessorNumberEx((&mut value) as CPtr<WinProcessor>) }
+    value
+}
+
+priv fn combine_win_groups(groups: [WinGroup]): Result<CoreSet, AffinityError> {
+    let mut set = CoreSet.new()
+    for group in groups.iter() {
+        let i = group.group as usize
+        if i >= WORDS {
+            return Result.Err(AffinityError.Unsupported)
+        }
+        set.mask[i] = set.mask[i] | group.mask
+    }
+    Result.Ok(set)
+}
+
+priv fn win_mask_v2(): CPtr<CVoid> {
+    unsafe { loaded_kernel_export("GetNumaNodeProcessorMask2") }
+}
+
+// Both native query shapes are injected so the modern/legacy decisions and length handling can be checked
+// without requiring a multi-group Windows machine.
+priv fn query_win_node<
+    New: FnOnce(u16, &mut [WinGroup; WORDS]): (u32, u16),
+    Legacy: FnOnce(u16, &mut WinGroup): bool,
+>(id: u16, has_v2: bool, v2: New, legacy: Legacy): Result<Option<CoreSet>, AffinityError> {
+    let blank = WinGroup { mask: 0, group: 0, reserved: [0; 3] }
+    if !has_v2 {
+        let mut group = blank
+        if !legacy(id, &mut group) {
+            return Result.Ok(Option.None)
+        }
+        return Result.Ok(Option.Some(from_group(group)?))
+    }
+    let mut groups: [WinGroup; WORDS] = [blank; WORDS]
+    let (status, used) = v2(id, &mut groups)
+    if status == 87 {
+        // ERROR_INVALID_PARAMETER: node numbering can contain holes.
+        return Result.Ok(Option.None)
+    }
+    if status == 122 || used as usize > WORDS {
+        return Result.Err(AffinityError.Unsupported)
+    }
+    if status != 0 {
+        return Result.Err(AffinityError.System)
+    }
+    Result.Ok(Option.Some(combine_win_groups(groups[0..used as usize])?))
+}
+
+priv fn win_node_cores(id: u16, mask_v2: CPtr<CVoid>): Result<Option<CoreSet>, AffinityError> {
+    if os == Os.Windows {
+        unsafe {
+            return query_win_node(
+                id,
+                !mask_v2.is_null(),
+                |node, groups| {
+                    let mut used: u16 = 0
+                    let call = mask_v2 as c fn(u16, CPtr<WinGroup>, u16, CPtr<u16>): i32
+                    let status: u32 = if call(
+                        node,
+                        (&mut groups[0]) as CPtr<WinGroup>,
+                        WORDS as u16,
+                        (&mut used) as CPtr<u16>,
+                    ) ==
+                        0 {
+                        let why = GetLastError()
+                        if why == 0 {
+                            1
+                        } else {
+                            why
+                        }
+                    } else {
+                        0
+                    }
+                    (status, used)
+                },
+                |node, group| GetNumaNodeProcessorMaskEx(node, (&mut *group) as CPtr<WinGroup>) != 0,
+            )
+        }
+    }
+    Result.Err(AffinityError.Unsupported)
+}
+
+priv fn win_nodes(): Result<List<Node>, AffinityError> {
+    if os == Os.Windows {
+        let mut max: u32 = 0
+        if unsafe { GetNumaHighestNodeNumber((&mut max) as CPtr<u32>) } == 0 || max > 4096 {
+            return Result.Err(AffinityError.System)
+        }
+        let mask_v2 = unsafe { win_mask_v2() }
+        let mut result = List<Node>.new()
+        for id in 0..=max {
+            if let Option.Some(cores) = unsafe { win_node_cores(id as u16, mask_v2) }? {
+                let mut free_bytes: u64 = 0
+                let free = if unsafe { GetNumaAvailableMemoryNodeEx(id as u16, (&mut free_bytes) as CPtr<u64>) } != 0 {
+                    Option.Some(free_bytes)
+                } else {
+                    Option.None
+                }
+                result.push(Node {
+                    id,
+                    cores,
+                    distances: List.new(),
+                    memory: NodeMemory { total_bytes: Option.None, free_bytes: free },
+                })
+            }
+        }
+        let mut ids = List<u32>.with_capacity(result.len())
+        for node in result.iter() {
+            ids.push(node.id)
+        }
+        if let Option.Some(rows) = windows_distances(ids.as_slice()) {
+            let mut cursor: usize = 0
+            for row in rows.into_iter() {
+                result[cursor].distances = row
+                cursor = cursor + 1
+            }
+        }
+        return Result.Ok(result)
+    }
+    Result.Err(AffinityError.Unsupported)
+}
+
+test "Windows NUMA mask projection preserves several processor groups" {
+    let modern = query_win_node(
+        7,
+        true,
+        |node, groups| {
+            assert_eq(node, 7)
+            groups[0] = WinGroup { mask: 1 << 63, group: 0, reserved: [0; 3] }
+            groups[1] = WinGroup { mask: 1 << 1, group: 2, reserved: [0; 3] }
+            groups[2] = WinGroup { mask: 1 << 35, group: 4, reserved: [0; 3] }
+            (0, 3)
+        },
+        |_, _| { panic("legacy query on a modern host") },
+    )?
+    assert_eq(modern.unwrap().ids(), List.from([63 as usize, 129, 291]))?
+    let legacy = query_win_node(7, false, |_, _| { panic("missing modern symbol") }, |node, group| {
+        assert_eq(node, 7)
+        *group = WinGroup { mask: 1 << 5, group: 2, reserved: [0; 3] }
+        true
+    })?
+    assert_eq(legacy.unwrap().ids(), List.from([133 as usize]))?
+    let hole = query_win_node(7, true, |_, _| (87, 0), |_, _| false)?
+    assert(hole.is_none())?
+    let absent = query_win_node(7, false, |_, _| (0, 0), |_, _| false)?
+    assert(absent.is_none())?
+    let overflow = query_win_node(7, true, |_, _| (122, 65), |_, _| false)
+    assert_eq(overflow.err(), Option.Some(AffinityError.Unsupported))?
+    let out_of_range = query_win_node(
+        7,
+        true,
+        |_, groups| {
+            groups[0] = WinGroup { mask: 1, group: WORDS as u16, reserved: [0; 3] }
+            (0, 1)
+        },
+        |_, _| false,
+    )
+    assert_eq(out_of_range.err(), Option.Some(AffinityError.Unsupported))?
+}
+
+/// Ask macOS to put threads with the same tag together. This does not pin a
+/// thread to a logical core. Tag zero removes the caller's current hint.
+///
+/// ```
+/// # use affinity
+/// if target.os != target.Os.MacOs {
+///     assert(affinity.hint_together(0).err() == Option.Some(affinity.AffinityError.Unsupported))
+/// }
+/// ```
+fn hint_together(tag: i32): Result<(), AffinityError> {
+    if os != Os.MacOs {
+        return Result.Err(AffinityError.Unsupported)
+    }
+    let mut value = tag
+    // pthread_mach_thread_np returns the pthread's existing Mach port;
+    // no send right is acquired here.
+    let result = unsafe { thread_policy_set(pthread_mach_thread_np(pthread_self()), 4, (&mut value) as CPtr<i32>, 1) }
+    if result == 0 {
+        Result.Ok(())
+    } else {
+        Result.Err(AffinityError.System)
+    }
+}
+
+test "Windows group conversion does not flatten disjoint group masks" {
+    let one = CoreSet.parse("64,67,127")?
+    let group = one_group(&one)?
+    assert_eq((group.group, group.mask), (1, 0x8000000000000009))?
+    assert_eq(from_group(group)?.ids().len(), 3)?
+    assert(one_group(&CoreSet.parse("63,64")?).is_err())?
+}
+
+/// Where each native scheduler worker can run. Both options leave tasks
+/// free to move between the eligible worker threads.
+///
+/// ```
+/// # use affinity
+/// assert(affinity.WorkerPlacement.SharedSet != affinity.WorkerPlacement.OnePerCore)
+/// ```
+enum WorkerPlacement : Copy, Clone, Eq, Debug {
+    SharedSet,
+    OnePerCore,
+}
+
+/// Failure to install the scheduler's native worker policy.
+///
+/// ```
+/// # use affinity
+/// assert(affinity.WorkerAffinityError.AlreadyRunning != affinity.WorkerAffinityError.InvalidSet)
+/// ```
+error enum WorkerAffinityError : Copy, Clone, Eq, Debug {
+    InvalidSet "invalid or unavailable scheduler CPU set",
+    Unsupported "scheduler affinity is unavailable on this platform",
+    AlreadyRunning "the task scheduler is already running",
+    Deterministic "scheduler affinity is unavailable in deterministic mode",
+    AllocationFailed "could not allocate the native scheduler affinity plan",
+}
+
+priv c fn pin_worker(index: usize, values: CPtr<u16>, count: usize, spread: u32): i32 {
+    unsafe {
+        let mut chosen = CoreSet.new()
+        if spread != 0 {
+            let _ = chosen.add(*(values + index) as usize)
+        } else {
+            for at in 0..count {
+                let _ = chosen.add(*(values + at) as usize)
+            }
+        }
+        if set_current_thread(&chosen).is_err() {
+            return 1
+        }
+        if let Result.Ok(actual) = current_thread() {
+            if actual.mask == chosen.mask {
+                return 0
+            }
+        }
+        1
+    }
+}
+
+/// Configure Linux or Win64 task scheduler affinity before the first
+/// scheduler use. SharedSet keeps the configured worker count. OnePerCore
+/// creates one worker for each selected core. Windows SharedSet must fit
+/// one processor group. On Linux the set must fit the effective process
+/// mask. If the OS later refuses a worker's pin, startup fails instead of
+/// silently running that worker on an unrestricted CPU.
+///
+/// ```
+/// # use affinity
+/// fn use_selected(allowed: &affinity.CoreSet): Result<(), affinity.WorkerAffinityError> {
+///     affinity.pin_scheduler_workers(&*allowed, affinity.WorkerPlacement.SharedSet)
+/// }
+/// ```
+fn pin_scheduler_workers(cores: &CoreSet, placement: WorkerPlacement): Result<(), WorkerAffinityError> {
+    if os != Os.Linux && os != Os.Windows {
+        return Result.Err(WorkerAffinityError.Unsupported)
+    }
+    if cores.is_empty() {
+        return Result.Err(WorkerAffinityError.InvalidSet)
+    }
+    let ids = cores.ids()
+    if os == Os.Linux {
+        let allowed = available().map_err(|_| WorkerAffinityError.InvalidSet)?
+        for id in ids.as_slice() {
+            if !allowed.contains(id) {
+                return Result.Err(WorkerAffinityError.InvalidSet)
+            }
+        }
+    }
+    if os == Os.Windows {
+        if placement == WorkerPlacement.SharedSet && ids[0] / 64 != ids[ids.len() - 1] / 64 {
+            return Result.Err(WorkerAffinityError.InvalidSet)
+        }
+        for id in ids.as_slice() {
+            let count = unsafe { GetActiveProcessorCount((id / 64) as u16) }
+            if id % 64 >= count as usize {
+                return Result.Err(WorkerAffinityError.InvalidSet)
+            }
+        }
+    }
+    let mut native = List<u16>.with_capacity(ids.len())
+    for id in ids.as_slice() {
+        native.push(id as u16)
+    }
+    unsafe {
+        task.set_native_worker_initializer(pin_worker, native.as_slice(), placement == WorkerPlacement.OnePerCore)
+    }.map_err(
+        |why| match why {
+            task.WorkerSetupError.AlreadyRunning => WorkerAffinityError.AlreadyRunning,
+            task.WorkerSetupError.InvalidPlan => WorkerAffinityError.InvalidSet,
+            task.WorkerSetupError.Deterministic => WorkerAffinityError.Deterministic,
+            task.WorkerSetupError.AllocationFailed => WorkerAffinityError.AllocationFailed,
+        },
+    )
+}
+
+test "scheduler shared set pins a single worker without changing its count" {
+    if os == Os.MacOs {
+        let single = CoreSet.parse("0")?
+        assert(
+            pin_scheduler_workers(&single, WorkerPlacement.SharedSet).err().unwrap() == WorkerAffinityError.Unsupported,
+        )?
+    } else if os == Os.Linux || os == Os.Windows {
+        let original = current_thread()?
+        let first = original.ids()[0]
+        let mut single = CoreSet.new()
+        assert(single.add(first))?
+        task.set_workers(1)
+        pin_scheduler_workers(&single, WorkerPlacement.SharedSet)?
+        let sampler = task.spawn(|| {
+            for _ in 0..128 {
+                if current_cpu().unwrap() != first {
+                    return false
+                }
+                task.yield()
+            }
+            true
+        })
+        assert(sampler.join())?
+        assert_eq(task.workers(), 1)?
+        assert_eq(current_thread()?.ids(), original.ids())?
+        assert(
+            pin_scheduler_workers(&single, WorkerPlacement.SharedSet).err().unwrap() ==
+                WorkerAffinityError.AlreadyRunning,
+        )?
+    }
+}
+
+test "scheduler only applies the last plan installed before startup" {
+    if os == Os.Linux || os == Os.Windows {
+        let ids = current_thread()?.ids()
+        let first = CoreSet.parse(ids[0].to_string())?
+        let last = ids[ids.len() - 1]
+        let final_plan = CoreSet.parse(last.to_string())?
+        pin_scheduler_workers(&first, WorkerPlacement.SharedSet)?
+        pin_scheduler_workers(&final_plan, WorkerPlacement.OnePerCore)?
+        assert_eq(task.workers(), 1)?
+        // pin_scheduler_workers's temporary native values are gone by now.
+        let worker = task.spawn(|| current_cpu().unwrap())
+        assert_eq(worker.join(), last)?
+    }
+}
+
+c {
+    // A native wait is intentional in this test: occupy one worker while
+    // the second sampler runs on the other worker.
+    priv fn pipe2(fds: CPtr<i32>, flags: i32): i32
+    priv fn read(fd: i32, out: CPtr<u8>, count: usize): isize
+    priv fn write(fd: i32, bytes: CPtr<u8>, count: usize): isize
+    priv fn close(fd: i32): i32
+}
+
+test "scheduler one per core sets distinct native workers before tasks run" {
+    if os == Os.Linux {
+        let allowed = available()?
+        let ids = allowed.ids()
+        if ids.len() < 2 {
+            println("SKIP two-worker affinity check: process has one allowed CPU")
+            return Result.Ok(())
+        }
+        let mut chosen = CoreSet.new()
+        assert(chosen.add(ids[0]))?
+        assert(chosen.add(ids[1]))?
+        pin_scheduler_workers(&chosen, WorkerPlacement.OnePerCore)?
+        assert_eq(task.workers(), 2)?
+        let mut fds: [i32; 2] = [-1; 2]
+        assert_eq(unsafe { pipe2((&mut fds[0]) as CPtr<i32>, 0x80000) }, 0)?
+        let read_fd = fds[0]
+        let write_fd = fds[1]
+        let entered = Channel<()>.bounded(1)
+        let signal = entered.clone()
+        let first = task.spawn(|| {
+            let at = current_cpu().unwrap()
+            let _ = signal.send(())
+            let mut marker: [u8; 1] = [0]
+            check_eq(&unsafe { read(read_fd, (&mut marker[0]) as CPtr<u8>, 1) }, &1)
+            at
+        })
+        let _ = entered.recv()
+        let mut second = task.spawn(|| current_cpu().unwrap())
+        let right = second.join_timeout(time.Duration.from_secs(1))
+        let marker: [u8; 1] = [0xff]
+        let written = unsafe { write(write_fd, (&marker[0]) as CPtr<u8>, 1) }
+        let _ = unsafe { close(write_fd) }
+        let left = first.join()
+        let _ = unsafe { close(read_fd) }
+        assert_eq(written, 1)?
+        assert(right.is_some())?
+        let right = right.unwrap()
+        assert(chosen.contains(left) && chosen.contains(right))?
+        assert(left != right)?
+    }
+}
+
+test "Win64 process group masks never mislabel a partial or changing snapshot" {
+    let ids: [u16; 3] = [13, 2, 4]
+    let groups = normalize_process_groups(ids[0..3])?
+    assert_eq(groups, List.from([2 as u16, 4, 13]))?
+    let subset = normalize_process_groups(ids[0..1])?
+    let reordered: [u16; 3] = [4, 13, 2]
+    let same_membership = normalize_process_groups(reordered[0..3])?
+    assert_eq(
+        select_process_mask(&groups, &same_membership, 4, 4, 5, 15, false)?.ids(),
+        List.from([256 as usize, 258]),
+    )?
+    assert_eq(select_process_mask(&subset, &subset, 13, 13, 2, 3, true)?.ids(), List.from([833 as usize]))?
+    assert_eq(select_process_mask(&groups, &groups, 4, 4, 5, 15, true).err(), Option.Some(AffinityError.Unsupported))?
+    assert_eq(select_process_mask(&groups, &groups, 4, 13, 5, 15, false).err(), Option.Some(AffinityError.System))?
+    assert_eq(select_process_mask(&groups, &subset, 4, 4, 5, 15, false).err(), Option.Some(AffinityError.System))?
+    assert_eq(select_process_mask(&groups, &groups, 5, 5, 5, 15, false).err(), Option.Some(AffinityError.System))?
+    assert_eq(select_process_mask(&groups, &groups, 4, 4, 16, 15, false).err(), Option.Some(AffinityError.System))?
+    assert_eq(select_process_mask(&groups, &groups, 4, 4, 0, 0, false).err(), Option.Some(AffinityError.Unsupported))?
+    let duplicate: [u16; 4] = [2, 13, 4, 2]
+    assert_eq(normalize_process_groups(duplicate[0..4]).err(), Option.Some(AffinityError.System))?
+    let too_large: [u16; 1] = [64]
+    assert_eq(normalize_process_groups(too_large[0..1]).err(), Option.Some(AffinityError.Unsupported))?
+}
+
+test "Windows reports the current process group without mistaking it for global hard affinity" {
+    if os != Os.Windows {
+        assert_eq(process_groups().err(), Option.Some(AffinityError.Unsupported))?
+        assert_eq(process_mask_in_primary_group().err(), Option.Some(AffinityError.Unsupported))?
+        return Result.Ok(())
+    }
+    let groups = process_groups()?
+    let sample = current_cpu()?
+    assert(groups.contains(&((sample / 64) as u16)))?
+    if groups.len() == 1 {
+        assert_eq(process_mask_in_primary_group()?.ids(), available()?.ids())?
+    } else {
+        assert_eq(available().err(), Option.Some(AffinityError.Unsupported))?
+        println("VERIFY windows-multi-group-membership")
+        let current = current_thread()?
+        let group = current.ids()[0] / 64
+        match process_mask_in_primary_group() {
+            Result.Ok(partial) => {
+                let ids = partial.ids()
+                assert(!ids.is_empty() && ids.iter().all(|cpu| cpu / 64 == group))?
+                println("VERIFY windows-multi-group-primary-mask")
+            }
+            Result.Err(AffinityError.Unsupported) => {
+                println("SKIP Windows did not report a primary-group process mask")
+            }
+            Result.Err(why) => panic(format("{why}").as_str()),
+        }
+    }
+    println("VERIFY windows-process-groups")
+}

@@ -1,0 +1,80 @@
+use std.env.args
+use std.time
+
+use miniaudio.{Audio, Backend}
+
+fn main(): Result<()> {
+    let argv = args()
+    assert_eq(argv.len(), 2)
+    let audio = unsafe { Audio.open_path(argv[1].as_str())? }
+    let initial = [0.125 as f32, -0.125, 0.25, -0.25]
+    assert(audio.stream(48000, 2, 0, Backend.Null).is_err())
+    assert(audio.stream(48000, 2, usize.MAX, Backend.Null).is_err())
+    assert(audio.stream_prefilled(48000, 2, 1, initial[0..4], Backend.Null).is_err())
+    assert(audio.stream_prefilled(48000, 2, 32, initial[0..1], Backend.Null).is_err())
+    let nonfinite = [f32.NAN, f32.INFINITY]
+    assert(audio.stream_prefilled(48000, 2, 32, nonfinite[0..2], Backend.Null).is_err())
+    check_generator(&audio)?
+    let mut stream = audio.stream_prefilled(48000, 2, 512, initial[0..4], Backend.Null)?
+    drop(audio)
+    let empty: [f32; 0] = []
+    assert_eq(stream.write(empty[0..0])?, 0)
+    assert(stream.write(initial[0..1]).is_err())
+    assert(stream.write(nonfinite[0..2]).is_err())
+    for _ in 0..100 {
+        if stream.underrun_frames() > 0 {
+            break
+        }
+        time.sleep(Duration.from_millis(5))
+    }
+    assert(stream.underrun_frames() > 0)
+    assert_eq(stream.queued_frames(), 0)
+    assert_eq(stream.write(initial[0..4])?, 2)
+    drop(stream)
+    println("miniaudio Null streaming playback: refill, underrun and teardown")
+    Result.Ok(())
+}
+
+fn check_generator(audio: &Audio): Result<()> {
+    let mut stream = audio.stream(48000, 2, 4, Backend.Null)?
+    assert_eq(stream.writable_frames(), 4)
+    let mut scratch = List.from([9.0 as f32; 12])
+    let capacity = scratch.capacity()
+    let mut calls = 0
+    let count = stream.write_generated(&mut scratch, |frame, channel| {
+        calls += 1
+        let value = frame as f32 / 8.0
+        if channel == 0 {
+            value
+        } else {
+            -value
+        }
+    })?
+    // The device can consume concurrently, but a generator must sample
+    // only the prefix that fit at the start of the call.
+    assert_eq(count, 4)
+    assert_eq(calls, 8)
+    assert_eq(scratch.capacity(), capacity)
+    assert_eq(scratch, List.from([0.0 as f32, 0.0, 0.125, -0.125, 0.25, -0.25, 0.375, -0.375, 9.0, 9.0, 9.0, 9.0]))
+
+    let mut invalid = audio.stream(48000, 2, 4, Backend.Null)?
+    let mut empty = List<f32>.new()
+    let mut odd = List.from([5.0 as f32])
+    assert_eq(invalid.write_generated(&mut empty, |_, _| { panic("rendering an empty block") })?, 0)
+    assert(invalid.write_generated(&mut odd, |_, _| { panic("rendering a partial frame") }).is_err())
+    assert(
+        invalid
+            .write_generated(&mut scratch, |frame, channel| {
+                if frame == 2 && channel == 1 {
+                    f32.NAN
+                } else {
+                    0.25
+                }
+            })
+            .is_err(),
+    )
+    assert_eq(invalid.queued_frames(), 0)
+    assert_eq(invalid.writable_frames(), 4)
+    assert_eq(odd, List.from([5.0 as f32]))
+    Result.Ok(())
+}

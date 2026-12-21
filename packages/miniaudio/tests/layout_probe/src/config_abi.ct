@@ -1,0 +1,167 @@
+// Test fixture from miniaudio 0.11.23; regenerate with regenerate_layout.py.
+// lint: allow-file(dead_code, non_pascal_case, non_snake_case)
+struct ma_decoding_backend_vtable : C {}
+struct ma_device : C {}
+struct ma_device_id : C {}
+struct ma_device_notification : C {}
+struct ma_resampling_backend_vtable : C {}
+type ma_uint8 = u8
+type ma_uint32 = u32
+type ma_bool8 = ma_uint8
+type ma_bool32 = ma_uint32
+struct ma_allocation_callbacks : C, Copy {
+    pUserData: CPtr<CVoid>,
+    onMalloc: c fn(u64, CPtr<CVoid>): CPtr<CVoid>,
+    onRealloc: c fn(CPtr<CVoid>, u64, CPtr<CVoid>): CPtr<CVoid>,
+    onFree: c fn(CPtr<CVoid>, CPtr<CVoid>): (),
+}
+type ma_device_type = i32
+type ma_format = i32
+type ma_device_data_proc = c fn(CPtr<ma_device>, CPtr<CVoid>, CPtr<CVoid>, u32): ()
+type ma_device_notification_proc = c fn(CPtr<ma_device_notification>): ()
+type ma_stop_proc = c fn(CPtr<ma_device>): ()
+type ma_resample_algorithm = i32
+struct ma_resampler_config_linear : C, Copy {
+    lpfOrder: ma_uint32,
+}
+struct ma_resampler_config : C, Copy {
+    format: ma_format,
+    channels: ma_uint32,
+    sampleRateIn: ma_uint32,
+    sampleRateOut: ma_uint32,
+    algorithm: ma_resample_algorithm,
+    pBackendVTable: CPtr<ma_resampling_backend_vtable>,
+    pBackendUserData: CPtr<CVoid>,
+    linear: ma_resampler_config_linear,
+}
+type ma_share_mode = i32
+type ma_channel = ma_uint8
+type ma_channel_mix_mode = i32
+type ma_dither_mode = i32
+type ma_performance_profile = i32
+struct ma_device_config_playback : C, Copy {
+    pDeviceID: CPtr<ma_device_id>,
+    format: ma_format,
+    channels: ma_uint32,
+    pChannelMap: CPtr<ma_channel>,
+    channelMixMode: ma_channel_mix_mode,
+    calculateLFEFromSpatialChannels: ma_bool32,
+    shareMode: ma_share_mode,
+}
+struct ma_device_config_capture : C, Copy {
+    pDeviceID: CPtr<ma_device_id>,
+    format: ma_format,
+    channels: ma_uint32,
+    pChannelMap: CPtr<ma_channel>,
+    channelMixMode: ma_channel_mix_mode,
+    calculateLFEFromSpatialChannels: ma_bool32,
+    shareMode: ma_share_mode,
+}
+type ma_wasapi_usage = i32
+struct ma_device_config_wasapi : C, Copy {
+    usage: ma_wasapi_usage,
+    noAutoConvertSRC: ma_bool8,
+    noDefaultQualitySRC: ma_bool8,
+    noAutoStreamRouting: ma_bool8,
+    noHardwareOffloading: ma_bool8,
+    loopbackProcessID: ma_uint32,
+    loopbackProcessExclude: ma_bool8,
+}
+struct ma_device_config_alsa : C, Copy {
+    noMMap: ma_bool32,
+    noAutoFormat: ma_bool32,
+    noAutoChannels: ma_bool32,
+    noAutoResample: ma_bool32,
+}
+struct ma_device_config_pulse : C, Copy {
+    pStreamNamePlayback: CPtr<CChar>,
+    pStreamNameCapture: CPtr<CChar>,
+    channelMap: i32,
+}
+struct ma_device_config_coreaudio : C, Copy {
+    allowNominalSampleRateChange: ma_bool32,
+}
+type ma_opensl_stream_type = i32
+type ma_opensl_recording_preset = i32
+struct ma_device_config_opensl : C, Copy {
+    streamType: ma_opensl_stream_type,
+    recordingPreset: ma_opensl_recording_preset,
+    enableCompatibilityWorkarounds: ma_bool32,
+}
+type ma_aaudio_usage = i32
+type ma_aaudio_content_type = i32
+type ma_aaudio_input_preset = i32
+type ma_aaudio_allowed_capture_policy = i32
+struct ma_device_config_aaudio : C, Copy {
+    usage: ma_aaudio_usage,
+    contentType: ma_aaudio_content_type,
+    inputPreset: ma_aaudio_input_preset,
+    allowedCapturePolicy: ma_aaudio_allowed_capture_policy,
+    noAutoStartAfterReroute: ma_bool32,
+    enableCompatibilityWorkarounds: ma_bool32,
+    allowSetBufferCapacity: ma_bool32,
+}
+struct ma_device_config : C, Copy {
+    deviceType: ma_device_type,
+    sampleRate: ma_uint32,
+    periodSizeInFrames: ma_uint32,
+    periodSizeInMilliseconds: ma_uint32,
+    periods: ma_uint32,
+    performanceProfile: ma_performance_profile,
+    noPreSilencedOutputBuffer: ma_bool8,
+    noClip: ma_bool8,
+    noDisableDenormals: ma_bool8,
+    noFixedSizedCallback: ma_bool8,
+    dataCallback: ma_device_data_proc,
+    notificationCallback: ma_device_notification_proc,
+    stopCallback: ma_stop_proc,
+    pUserData: CPtr<CVoid>,
+    resampling: ma_resampler_config,
+    playback: ma_device_config_playback,
+    capture: ma_device_config_capture,
+    wasapi: ma_device_config_wasapi,
+    alsa: ma_device_config_alsa,
+    pulse: ma_device_config_pulse,
+    coreaudio: ma_device_config_coreaudio,
+    opensl: ma_device_config_opensl,
+    aaudio: ma_device_config_aaudio,
+}
+struct ma_data_converter_config : C, Copy {
+    formatIn: ma_format,
+    formatOut: ma_format,
+    channelsIn: ma_uint32,
+    channelsOut: ma_uint32,
+    sampleRateIn: ma_uint32,
+    sampleRateOut: ma_uint32,
+    pChannelMapIn: CPtr<ma_channel>,
+    pChannelMapOut: CPtr<ma_channel>,
+    ditherMode: ma_dither_mode,
+    channelMixMode: ma_channel_mix_mode,
+    calculateLFEFromSpatialChannels: ma_bool32,
+    ppChannelWeights: CPtr<CPtr<f32>>,
+    allowDynamicSampleRate: ma_bool32,
+    resampling: ma_resampler_config,
+}
+type ma_encoding_format = i32
+struct ma_decoder_config : C, Copy {
+    format: ma_format,
+    channels: ma_uint32,
+    sampleRate: ma_uint32,
+    pChannelMap: CPtr<ma_channel>,
+    channelMixMode: ma_channel_mix_mode,
+    ditherMode: ma_dither_mode,
+    resampling: ma_resampler_config,
+    allocationCallbacks: ma_allocation_callbacks,
+    encodingFormat: ma_encoding_format,
+    seekPointCount: ma_uint32,
+    ppCustomBackendVTables: CPtr<CPtr<ma_decoding_backend_vtable>>,
+    customBackendCount: ma_uint32,
+    pCustomBackendUserData: CPtr<CVoid>,
+}
+struct ma_encoder_config : C, Copy {
+    encodingFormat: ma_encoding_format,
+    format: ma_format,
+    channels: ma_uint32,
+    sampleRate: ma_uint32,
+    allocationCallbacks: ma_allocation_callbacks,
+}

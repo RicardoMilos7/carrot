@@ -1,0 +1,91 @@
+//! Exercise worker-owned ordinary transfer cancellation without touching a device.
+use std.dylib.Library
+
+use usb.{Context, Control, UsbError, Worker}
+
+unsafe fn wait_count(current: c fn(): i32, expected: i32) {
+    for _ in 0..1000 {
+        if current() >= expected {
+            return
+        }
+        time.sleep(time.Duration.from_millis(1))
+    }
+    panic("mock ordinary transfer did not reach its expected state")
+}
+
+fn opened(path: str): Worker {
+    let context = unsafe { Context.open_library(path) }.unwrap()
+    let handle = context.open_by_ids(0xcafe, 0xf00d).unwrap()
+    let mut worker = Worker.start(handle)
+    worker.claim(0).unwrap()
+    worker
+}
+
+test "native ordinary USB requests cancel and release only after callback" {
+    task.set_workers(1)
+    let path = env.get("CARROT_USB_MOCK_LIBRARY").unwrap()
+    let library = Library.open(path.as_str()).unwrap()
+    let reset = unsafe { library.symbol("mock_ordinary_reset").unwrap() as c fn(i32) }
+    let submits = unsafe { library.symbol("mock_ordinary_submits").unwrap() as c fn(): i32 }
+    let frees = unsafe { library.symbol("mock_ordinary_frees").unwrap() as c fn(): i32 }
+    let cancels = unsafe { library.symbol("mock_ordinary_cancels").unwrap() as c fn(): i32 }
+    let exits = unsafe { library.symbol("mock_hotplug_closed").unwrap() as c fn(): i32 }
+    let descriptor = Control { request_type: 0, request: 6, value: 0x0100, index: 0 }
+    let write = Control { request_type: 0xc0, request: 0x51, value: 0, index: 0 }
+    let mut worker = opened(path.as_str())
+    assert_eq(worker.begin_control_in(descriptor, 18, 100).unwrap().wait().unwrap()[8], 0xfe)?
+    assert_eq(worker.begin_control_out(write, "ping".as_bytes(), 100).unwrap().wait().unwrap(), 3)?
+
+    // Keep the mock blocked otherwise: the native request has a 60-second
+    // timeout, so tests cannot accidentally pass by letting it expire.
+    unsafe { reset(1) }
+    let dropped = worker.begin_control_in(descriptor, 18, 60000).unwrap()
+    unsafe { wait_count(submits, 1) }
+    assert_eq(unsafe { frees() }, 0)?
+    drop(dropped)
+    unsafe { wait_count(frees, 1) }
+    assert_eq(unsafe { cancels() }, 1)?
+
+    // A caller can use the same worker after a request has been cancelled.
+    unsafe { reset(0) }
+    assert_eq(worker.interrupt_read(0x81, 4, 100).unwrap(), List.from([0x42 as u8]))?
+    unsafe { reset(2) }
+    assert_eq(worker.bulk_read(0x81, 4, 100).err().unwrap(), UsbError.Overflow)?
+    assert_eq(unsafe { frees() }, 1)?
+    unsafe { reset(3) }
+    assert_eq(worker.bulk_read(0x81, 4, 100).err().unwrap(), UsbError.Disconnected)?
+    assert_eq(unsafe { frees() }, 1)?
+    assert_eq(unsafe { cancels() }, 1)?
+    unsafe { reset(4) }
+    assert_eq(worker.bulk_read(0x81, 4, 100).err().unwrap(), UsbError.Unsupported)?
+    assert_eq(unsafe { frees() }, 1)?
+    assert_eq(unsafe { cancels() }, 0)?
+
+    // Close parks until this callback and the context exit have occurred.
+    // The queued request must never reach libusb after closing starts.
+    unsafe { reset(1) }
+    let running = worker.begin_write(true, 1, "x".as_bytes(), 60000).unwrap()
+    unsafe { wait_count(submits, 1) }
+    let queued = worker.begin_read(false, 0x81, 4, 60000).unwrap()
+    let before_close = unsafe { exits() }
+    worker.close()
+    assert_eq(unsafe { exits() }, before_close + 1)?
+    assert_eq(running.wait().err().unwrap(), UsbError.Cancelled)?
+    assert_eq(queued.wait().err().unwrap(), UsbError.Cancelled)?
+    assert_eq(unsafe { submits() }, 1)?
+    assert_eq(unsafe { frees() }, 1)?
+    assert_eq(unsafe { cancels() }, 1)?
+
+    // Drop requests asynchronous shutdown without blocking a task worker.
+    unsafe { reset(1) }
+    let mut worker = opened(path.as_str())
+    let running = worker.begin_read(false, 0x81, 4, 60000).unwrap()
+    unsafe { wait_count(submits, 1) }
+    let before_drop = unsafe { exits() }
+    drop(worker)
+    assert_eq(running.wait().err().unwrap(), UsbError.Cancelled)?
+    unsafe { wait_count(exits, before_drop + 1) }
+    assert_eq(unsafe { frees() }, 1)?
+    assert_eq(unsafe { cancels() }, 1)?
+    println("mock USB ordinary cancellation, parked close and exact native ownership passed")
+}

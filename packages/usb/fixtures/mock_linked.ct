@@ -1,0 +1,63 @@
+//! The test runner supplies a synthetic libusb as the native linker input.
+use usb.{Context, HotplugEvent, HotplugOptions, IsoStatus}
+
+// A real libusb does not export these fixtures. If a linker selects a system
+// library instead, the test fails to link before it can call Context.open.
+c {
+    priv fn mock_opens(): i32
+    priv fn mock_driver_reset(mode: i32)
+    priv fn mock_driver_restored(): i32
+    priv fn mock_hotplug_reset(mode: i32)
+    priv fn mock_hotplug_closed(): i32
+    priv fn mock_iso_reset(mode: i32)
+    priv fn mock_iso_frees(): i32
+}
+
+fn main(): Result<()> {
+    task.set_workers(1)
+    if target.os == target.Os.Linux {
+        unsafe { mock_driver_reset(1) }
+    }
+    let context = Context.open()?
+    let listed = context.devices()?
+    assert_eq(listed.len(), 1)
+    let device = listed[0]
+    assert_eq(device.descriptor.vendor_id, 0xcafe)
+    let cached = context.configuration_descriptor(device, 0)?
+    assert_eq(cached.value, 7)
+    assert_eq(cached.interfaces[1].endpoints[0].max_packet_size, 0x1234)
+    assert_eq(unsafe { mock_opens() }, 0)
+    let route = context.port_path(device)?
+    let mut handle = context.open_device_at(device, route)?
+    assert_eq(unsafe { mock_opens() }, 1)
+    if target.os == target.Os.Linux {
+        assert(handle.detach_kernel_driver(0)?)
+    }
+    handle.claim(0)?
+    assert_eq(handle.device_descriptor(20)?, device.descriptor)
+    assert_eq(handle.bulk_read(0x81, 8, 20)?.as_slice()[0], 0x42)
+    assert_eq(handle.interrupt_write(1, "x".as_bytes(), 20)?, 1)
+    let sizes: [u16; 3] = [5, 3, 6]
+    unsafe { mock_iso_reset(0) }
+    let result = handle.isochronous_read(0x85, sizes[0..3], 500)?
+    assert_eq(result.result.status, IsoStatus.Completed)
+    assert_eq(unsafe { mock_iso_frees() }, 1)
+    drop(handle)
+    if target.os == target.Os.Linux {
+        assert_eq(unsafe { mock_driver_restored() }, 1)
+    }
+    // Initial replay does not require opening the mock event gate. Closing
+    // must deregister the callback and drop the context exactly once.
+    unsafe { mock_hotplug_reset(0) }
+    let mut options = HotplugOptions.new()
+    options.include_existing = true
+    let watch = Context.open()?.watch_hotplug(options)?
+    match watch.next()?.unwrap() {
+        HotplugEvent.Arrived(desc) => assert_eq(desc, device.descriptor),
+        _ => panic("expected a mock initial arrival"),
+    }
+    watch.close()
+    assert_eq(unsafe { mock_hotplug_closed() }, 1)
+    println("linked USB mock: routes, transfers, hotplug and lifetime passed")
+    Result.Ok(())
+}

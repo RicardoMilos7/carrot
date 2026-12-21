@@ -1,0 +1,69 @@
+use std.env.args
+use std.fs.canonicalize
+use std.time
+
+use lua.{LuaError, State, Value, run_callback_worker}
+
+fn main(): Result<()> {
+    let argv = args()
+    if argv.len() > 1 && argv[1].as_str() == "--carrot-lua-callback" {
+        run_callback_worker(argv.as_slice(), |bytes| {
+            let tag = String.from_utf8_lossy(bytes)
+            if tag.as_str() == "panic" {
+                panic("isolated worker panic")
+            }
+            if tag.as_str() == "error" {
+                return Result.Err("explicit callback error".to_string())
+            }
+            if tag.as_str() == "wait" {
+                time.sleep(Duration.from_secs(3))
+                return Result.Ok(List<u8>.new())
+            }
+            Result.Ok(bytes.to_list())
+        })?
+        return Result.Ok(())
+    }
+    assert_eq(argv.len(), 3)
+    let executable = canonicalize(argv[0].as_str())?
+    let mut vm = unsafe { State.open_path(argv[1].as_str())? }
+    vm.enable_base_library()?
+    assert(vm.register_worker("convert", executable.as_str(), 250).is_err())
+    unsafe { vm.load_worker_bridge(argv[2].as_str())? }
+    assert(unsafe { vm.load_worker_bridge(argv[2].as_str()) }.is_err())
+    assert(vm.register_worker("bad.path", executable.as_str(), 250).is_err())
+    assert(vm.register_worker("relative", "./worker", 250).is_err())
+    vm.register_worker("convert", executable.as_str(), 250)?
+    let _ = vm.evaluate("saved = convert")?
+    vm.register_worker("convert", executable.as_str(), 250)?
+
+    let payload = List.from([97 as u8, 0, 0xff, 98])
+    let output = vm.call("convert", List.from([Value.Bytes(payload.clone())]).as_slice())?
+    assert(if let Value.Bytes(bytes) = output[0] { bytes == payload } else { false })
+    let _ = vm.evaluate("assert(saved('alias') == 'alias')")?
+    let _ = vm.evaluate("local ok, detail = pcall(convert, 'error'); assert(not ok and type(detail) == 'string')")?
+    let _ = vm.evaluate("local ok, detail = pcall(convert, 'panic'); assert(not ok and type(detail) == 'string')")?
+    assert_failure(&mut vm, "return convert('panic')", "Carrot callback process failed or panicked")?
+    assert_failure(&mut vm, "return convert('error')", "explicit callback error")?
+    assert_failure(&mut vm, "return convert('wait')", "timed out")?
+    assert_failure(&mut vm, "return convert(22)", "one byte string")?
+    let mut over_limit = List<u8>.new()
+    over_limit.resize(65537, 0)
+    let oversized = vm.call("convert", List.from([Value.Bytes(over_limit)]).as_slice())
+    assert(
+        if let Result.Err(LuaError.Script(_, message)) = oversized { message.contains("exceeds 65536") } else { false },
+    )
+    let _ = vm.evaluate("assert(convert('') == ''); assert(convert('healthy') == 'healthy')")?
+    println("Lua worker: success, explicit error, panic, timeout, and recovery")
+    Result.Ok(())
+}
+
+priv fn assert_failure(state: &mut State, source: str, expected: str): Result<(), LuaError> {
+    match state.evaluate(source) {
+        Result.Err(LuaError.Script(_, message)) => {
+            assert(message.contains(expected), "{message}")
+            assert(message.contains("stack traceback:"))
+        }
+        _ => assert(false),
+    }
+    Result.Ok(())
+}

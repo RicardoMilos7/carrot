@@ -1,0 +1,244 @@
+//! Typed finite-state machines. The application owns the state and event types.
+
+/// An absent rule leaves the current state intact.
+///
+/// ```carrot
+/// use state_machine.{Machine, TransitionError}
+/// let mut machine = Machine.new(0)
+/// assert_eq(machine.handle(0, |_, _| Option.None), Result.Err(TransitionError.Undefined))
+/// ```
+error enum TransitionError : Copy, Clone, Eq, Debug {
+    Undefined "this state has no transition for that event",
+    Duplicate "the table contains more than one transition for a state and event",
+    TooLarge "the transition table exceeds its 1024-row limit",
+}
+
+/// A transition rule for a pair of finite state and event enums.
+///
+/// ```carrot
+/// use state_machine.Transition
+/// let rule = Transition { from: false, event: 1, to: true }
+/// assert(rule.to)
+/// ```
+struct Transition<S, E> : Copy, Clone {
+    from: S,
+    event: E,
+    to: S,
+}
+
+/// A validated, deterministic transition table. Listing order is kept for inspection.
+///
+/// ```carrot
+/// use state_machine.{Table, Transition}
+/// let table = Table.new(List.from([Transition { from: false, event: 1, to: true }])).unwrap()
+/// assert_eq(table.next(false, 1), Option.Some(true))
+/// ```
+struct Table<S, E> {
+    priv rows: List<Transition<S, E>>,
+}
+
+Table<S, E>
+where
+    S: Copy + Eq,
+    E: Copy + Eq,
+{
+    /// Reject duplicate state/event pairs at construction.
+    ///
+    /// ```carrot
+    /// use state_machine.{Table, Transition}
+    /// let rule = Transition { from: false, event: 1, to: true }
+    /// assert(Table.new(List.from([rule, rule])).is_err())
+    /// ```
+    fn new(rows: List<Transition<S, E>>): Result<Table<S, E>, TransitionError> {
+        if rows.len() > 1024 {
+            return Result.Err(TransitionError.TooLarge)
+        }
+        for i in 0..rows.len() {
+            for j in 0..i {
+                if rows[i].from == rows[j].from && rows[i].event == rows[j].event {
+                    return Result.Err(TransitionError.Duplicate)
+                }
+            }
+        }
+        Result.Ok(Table { rows })
+    }
+
+    /// Look up a rule without mutating any machine.
+    ///
+    /// ```carrot
+    /// use state_machine.{Table, Transition}
+    /// let table = Table.new(List.from([Transition { from: false, event: 1, to: true }])).unwrap()
+    /// assert_eq(table.next(false, 7), Option.None)
+    /// ```
+    fn next(&self, current: S, event: E): Option<S> {
+        for row in self.rows.iter() {
+            if row.from == current && row.event == event {
+                return Option.Some(row.to)
+            }
+        }
+        Option.None
+    }
+}
+
+priv fn dot_quote(s: str): String {
+    let escaped = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r")
+    format("\"{escaped}\"")
+}
+
+Table<S, E>
+where
+    S: Copy + Eq + Debug,
+    E: Copy + Eq + Debug,
+{
+    /// Deterministic Graphviz DOT for enum states and events.
+    ///
+    /// ```carrot
+    /// use state_machine.{Table, Transition}
+    /// let table = Table.new(List.from([Transition { from: false, event: 1, to: true }])).unwrap()
+    /// assert(table.dot().as_str().contains("false"))
+    /// ```
+    fn dot(&self): String {
+        let mut output = "digraph machine {{\n".to_string()
+        for row in self.rows.iter() {
+            let from = dot_quote(format("{:?}", row.from).as_str())
+            let to = dot_quote(format("{:?}", row.to).as_str())
+            let event = dot_quote(format("{:?}", row.event).as_str())
+            output.push_str(format("  {from} -> {to} [label={event}];\n").as_str())
+        }
+        output.push_str("}}\n")
+        output
+    }
+}
+
+/// A state machine driven by an application transition table or exhaustive match.
+///
+/// ```carrot
+/// use state_machine.Machine
+/// assert_eq(Machine.new(false).current(), false)
+/// ```
+struct Machine<S> {
+    priv current: S,
+}
+
+Machine<S> where S: Copy + Eq {
+    /// Create a machine in the caller-supplied initial state.
+    ///
+    /// ```carrot
+    /// use state_machine.Machine
+    /// let direct = Machine.new(2)
+    /// assert_eq(direct.current(), 2)
+    /// ```
+    fn new(initial: S): Machine<S> {
+        Machine { current: initial }
+    }
+
+    /// Observe the current state without firing an event.
+    ///
+    /// ```carrot
+    /// use state_machine.Machine
+    /// let machine = Machine.new(true)
+    /// assert(machine.current())
+    /// ```
+    fn current(&self): S {
+        self.current
+    }
+
+    /// Rejected events do not change state.
+    ///
+    /// ```carrot
+    /// use state_machine.Machine
+    /// let mut machine = Machine.new(false)
+    /// assert_eq(machine.handle(true, |_, e| Option.Some(e)).unwrap(), true)
+    /// ```
+    fn handle<E, F: Fn(S, E): Option<S>>(&mut self, event: E, transition: F): Result<S, TransitionError> {
+        let next = transition(self.current, event) orelse return Result.Err(TransitionError.Undefined)
+        self.current = next
+        Result.Ok(next)
+    }
+
+    /// Use a checked transition table to drive the current state.
+    ///
+    /// ```carrot
+    /// use state_machine.{Machine, Table, Transition}
+    /// let table = Table.new(List.from([Transition { from: false, event: 1, to: true }])).unwrap()
+    /// let mut machine = Machine.new(false)
+    /// assert(machine.handle_table(1, &table).unwrap())
+    /// ```
+    fn handle_table<E: Copy + Eq>(&mut self, event: E, table: &Table<S, E>): Result<S, TransitionError> {
+        self.handle(event, |current, input| table.next(current, input))
+    }
+
+    /// Run exit then entry effects only when a transition changes state.
+    ///
+    /// ```carrot
+    /// use state_machine.Machine
+    /// let mut machine = Machine.new(false)
+    /// let mut seen = 0
+    /// machine.handle_with(true, |_, e| Option.Some(e), |_| { seen += 1 }, |_| {}).unwrap()
+    /// assert_eq(seen, 1)
+    /// ```
+    fn handle_with<E, F: Fn(S, E): Option<S>, G: FnMut(S), H: FnMut(S)>(
+        &mut self,
+        event: E,
+        transition: F,
+        on_exit: G,
+        on_enter: H,
+    ): Result<S, TransitionError> {
+        let current = self.current
+        let next = transition(current, event) orelse return Result.Err(TransitionError.Undefined)
+        if current != next {
+            // lint: allow(unused_mut): a generic FnMut must be called through a mutable place.
+            let mut leave = on_exit
+            // lint: allow(unused_mut): a generic FnMut must be called through a mutable place.
+            let mut enter = on_enter
+            leave(current)
+            self.current = next
+            enter(next)
+        }
+        Result.Ok(next)
+    }
+}
+
+priv enum Gate : Copy, Clone, Eq, Debug {
+    Closed,
+    Open,
+}
+
+priv enum Signal : Copy, Clone, Eq, Debug {
+    Push,
+    Reset,
+}
+
+test "legal states advance, illegal events leave the state intact, and DOT is stable" {
+    let table = Table.new(List.from([
+            Transition { from: Gate.Closed, event: Signal.Push, to: Gate.Open },
+            Transition { from: Gate.Open, event: Signal.Reset, to: Gate.Closed },
+        ]))?
+    let mut machine = Machine.new(Gate.Closed)
+    assert_eq(machine.handle_table(Signal.Reset, &table), Result.Err(TransitionError.Undefined))?
+    assert_eq(machine.current(), Gate.Closed)?
+    assert_eq(machine.handle_table(Signal.Push, &table), Result.Ok(Gate.Open))?
+    assert_eq(machine.handle_table(Signal.Reset, &table), Result.Ok(Gate.Closed))?
+    assert_eq(
+        table.dot().as_str(),
+        "digraph machine {{\n  \"Closed\" -> \"Open\" [label=\"Push\"];\n  \"Open\" -> \"Closed\" [label=\"Reset\"];\n}}\n",
+    )?
+}
+
+test "match transitions may guard events, and entry and exit callbacks only run on change" {
+    let mut machine = Machine.new(Gate.Closed)
+    let mut exit_count = 0
+    let mut enter_count = 0
+    let result = machine.handle_with(
+        Signal.Push,
+        |_, event| match event {
+            Signal.Push => Option.Some(Gate.Open),
+            Signal.Reset => Option.None,
+        },
+        |_| { exit_count += 1 },
+        |_| { enter_count += 1 },
+    )?
+    assert_eq((result, exit_count, enter_count), (Gate.Open, 1, 1))?
+    let count = machine.handle_with(Signal.Push, |_, _| Option.Some(Gate.Open), |_| panic("exit"), |_| panic("enter"))?
+    assert_eq(count, Gate.Open)?
+}

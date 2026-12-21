@@ -1,0 +1,4 @@
+region,sum,mean,min,max,count
+north,6,3,2,4,2
+south,4,2,-1,5,2
+,3,3,3,3,1

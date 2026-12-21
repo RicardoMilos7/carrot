@@ -86,6 +86,13 @@ The full matrix, with the test behind each row, is in
   library at run time unless built with `CARROT_STATIC_LLVM=1`). The
   [installation guide](/getting-started/installation/) describes each platform.
 
+## Stage 3 package limits
+
+Native-package coverage varies by backend. For example, the Bluetooth package's live device provider is Linux
+BlueZ, and io_uring code requires a Linux kernel and a sandbox that permits ring setup. Headless audio/window
+fixtures and mock USB transfers do not verify real hardware. Launch the example for the specific backend and
+library version you intend to use before relying on it in an application.
+
 ## Reporting a problem
 
 A problem with a program, a message, or a missing feature is worth reporting in the

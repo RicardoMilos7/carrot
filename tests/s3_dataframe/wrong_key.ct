@@ -1,0 +1,8 @@
+//@ compile-fail
+use dataframe.{Key, Table}
+
+fn main() {
+    let source = Table.new()
+    let quantities = Key<i64>.new("quantity")
+    let _: List<Option<String>> = source.column(&quantities).unwrap() //~ E0003
+}

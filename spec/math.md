@@ -101,16 +101,31 @@ All functions take a slice `[f64]`. A caller passes an array as a range, `values
 | `quantile(xs: [f64], p: f64): Option<f64>` | the value at fraction `p`, by linear interpolation between the two nearest ranks (the NumPy default) |
 | `median(xs: [f64]): Option<f64>` | `quantile(xs, 0.5)` |
 | `covariance(xs: [f64], ys: [f64]): Option<f64>` | the population covariance |
-| `correlation(xs: [f64], ys: [f64]): Option<f64>` | the Pearson correlation coefficient; `Option.None` when either side has zero variance |
+| `correlation(xs: [f64], ys: [f64]): Option<f64>` | the Pearson correlation coefficient; `Option.None` for empty input or a finite constant slice |
 
 `mean` is the sum divided by `n`, and `variance` is computed in two passes: the mean first, then the squared
 deviations, so the result does not lose the precision of a one-pass formula. `minimum` and `maximum` skip NaN, since
 `min` and `max` on `f64` return the other value when one side is NaN; they return NaN only when every value is NaN.
-`quantile` sorts a copy with `total_cmp`, so a NaN sorts after every number and the sort is deterministic. It panics
-with `quantile: p must be between 0 and 1` when `p` is outside that range or NaN.
+`quantile` sorts a copy with `total_cmp` within the numeric and NaN groups,
+explicitly placing NaNs of either sign after all numbers. An exact rank returns
+its endpoint unchanged. Interpolation uses weighted endpoints when the
+difference is nonfinite, so opposite finite extremes still yield a finite
+value. Equal infinities return that infinity; interpolation with one infinite
+endpoint propagates it, and opposite infinities or an included NaN yield NaN.
+The function panics with `quantile: p must be between 0 and 1` when `p` is
+outside that range or NaN. `stats.ct` tests these boundary cases and
+`tests/math/stats.kat` pins results for opposite-sign large magnitudes.
 
-`covariance` and `correlation` panic with `covariance: the slices differ in length` when the two slices have different
-lengths.
+Each paired statistic panics when the input lengths differ, using its own name in the message.
+`correlation` shifts and scales each finite input separately before computing
+means and centered products with compensated sums. It does not divide the
+unscaled covariance by standard deviations, so extreme input magnitudes
+do not by themselves turn a finite coefficient into an overflow or underflow.
+It clamps floating-point overshoot to `[-1, 1]`. If either input is finite and
+constant it returns `None`; otherwise a nonfinite observation propagates as
+`Some(NaN)`. Regression cases for subnormal and near-maximum `f64` values
+and one-ULP differences at large offsets live in `packages/math/src/stats.ct`;
+`tests/math/stats.kat` checks large and small magnitudes in the CLI runner.
 
 ## MA6. Vectors
 
@@ -286,8 +301,17 @@ normalization at extreme axis magnitudes and after repeated products.
 Not in this version, and each is a later package or a later decision:
 
 - a generic float interface and broad `f32` variants of the numerical APIs (MA1);
-- complex numbers and quaternion interpolation;
+- a general-purpose complex library beyond signal arithmetic, and quaternion interpolation;
 - sparse matrices, eigenvalues, and singular value decomposition: the LU of MA8 is the only factorization;
 - an integer matrix or a rational type;
 - a random-number source for statistics (`std` has `Random`);
 - a square-matrix static type (MA7 explains why it is a run-time check).
+
+
+## MA13. Streaming statistics and one-dimensional signals
+
+The `math` package now includes compensated sums, online variance,
+histograms, least-squares fitting, complex and real FFT entry points,
+linear convolution and symmetric windows. See [D3N2](stage3-data-packages.md#d3n2-statistics-and-signals-629)
+for contracts, limits and reference fixtures. The existing MA5
+statistics retain their established behavior.

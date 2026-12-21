@@ -73,7 +73,10 @@ shapes out itself (SER12). A format may narrow the mapping: JSON has no
 integer width (every integer is one JSON number) and no char (a char is a one-character JSON string); TOML has no unit
 and no top-level scalar; CSV has only flat records of scalars (`packages/csv/README.md` has its rules, including the
 incremental `StreamReader` over a `Read`). Those choices belong to the format package and are
-reported as a `DeError` when a value cannot be written.
+reported as a `DeError` when a value cannot be written. The in-memory CSV reader and writer may both opt in to
+`use_blank_single_nulls()`: a blank one-column record represents null
+and a quoted empty field represents empty text. The default dialect and
+the streaming reader still skip blank records.
 
 ## SER3. The two sides
 

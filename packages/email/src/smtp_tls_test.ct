@@ -1,0 +1,117 @@
+//! Loopback verification with an ephemeral, explicitly trusted certificate.
+
+priv use std.encoding.BASE64
+priv use std.net.{TcpListener, TcpStream}
+priv use std.thread.spawn
+priv use std.time.Duration
+
+priv use tls.{Certificate, ClientConfig, PrivateKey, ServerConfig, TlsStream, TrustStore}
+priv use x509.generate_self_signed
+
+priv use smtp.{AuthMechanism, Smtp, read_line}
+
+priv fn loop_config(): (ServerConfig, ClientConfig) {
+    let (certificate, key_pair) = generate_self_signed(["localhost"], 1).unwrap()
+    let certificate_der = certificate.to_der()
+    let mut chain = List<Certificate>.new()
+    chain.push(Certificate.from_der(certificate_der.as_slice()).unwrap())
+    let key = PrivateKey.from_der(key_pair.to_pkcs8_der().as_slice()).unwrap()
+    let server = ServerConfig.new(&chain, &key).unwrap()
+    let mut trust = TrustStore.empty()
+    trust.add(Certificate.from_der(certificate_der.as_slice()).unwrap())
+    (server, ClientConfig.with_trust(&trust).unwrap())
+}
+
+priv fn deadline(stream: &mut TcpStream) {
+    let limit = Option.Some(Duration.from_millis(2500))
+    stream.set_read_timeout(limit)
+    stream.set_write_timeout(limit)
+}
+
+priv fn reply<W: Write>(stream: &mut W, value: str) {
+    stream.write_text(value).unwrap()
+    stream.flush().unwrap()
+}
+
+priv fn request<R: Read>(stream: &mut R): String {
+    read_line(stream, 8194).unwrap()
+}
+
+priv fn verify_auth_method(stream: &mut TlsStream, method: AuthMechanism) {
+    assert_eq(request(stream).as_str(), "EHLO app.example")
+    reply(stream, "250-fixture.example\r\n250 AUTH PLAIN LOGIN XOAUTH2\r\n")
+    match method {
+        AuthMechanism.Plain => {
+            let encoded = BASE64.encode("\0sample-user\0short-credential".as_bytes())
+            assert_eq(request(stream).as_str(), format("AUTH PLAIN {encoded}").as_str())
+        }
+        AuthMechanism.Login => {
+            assert_eq(request(stream).as_str(), "AUTH LOGIN")
+            reply(stream, "334 VXNlcm5hbWU6\r\n")
+            assert_eq(request(stream), BASE64.encode("sample-user".as_bytes()))
+            reply(stream, "334 UGFzc3dvcmQ6\r\n")
+            assert_eq(request(stream), BASE64.encode("short-credential".as_bytes()))
+        }
+        AuthMechanism.Xoauth2 => {
+            let encoded = BASE64.encode("user=sample-user\u{1}auth=Bearer short-credential\u{1}\u{1}".as_bytes())
+            assert_eq(request(stream).as_str(), format("AUTH XOAUTH2 {encoded}").as_str())
+        }
+    }
+    reply(stream, "235 Authentication accepted in test fixture\r\n")
+    assert_eq(request(stream).as_str(), "QUIT")
+    reply(stream, "221 Bye\r\n")
+}
+
+test "real implicit TLS and STARTTLS verify peer and exercise all SMTP AUTH mechanisms" {
+    for method in [AuthMechanism.Plain, AuthMechanism.Login, AuthMechanism.Xoauth2] {
+        let starttls = method == AuthMechanism.Login
+        let (server, trust) = loop_config()
+        let listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        let address = listener.local_addr().unwrap().to_string()
+        let worker = spawn(|| {
+            let (mut tcp, _) = listener.accept().unwrap()
+            deadline(&mut tcp)
+            if starttls {
+                reply(&mut tcp, "220 fixture.example ESMTP\r\n")
+                assert_eq(request(&mut tcp).as_str(), "EHLO app.example")
+                reply(&mut tcp, "250-fixture.example\r\n250 STARTTLS\r\n")
+                assert_eq(request(&mut tcp).as_str(), "STARTTLS")
+                reply(&mut tcp, "220 Ready to start TLS\r\n")
+            }
+            let mut stream = TlsStream.accept(tcp, &server).unwrap()
+            if !starttls {
+                reply(&mut stream, "220 fixture.example ESMTP\r\n")
+            }
+            verify_auth_method(&mut stream, method)
+        })
+        let mut client = if starttls {
+            Smtp
+                .connect_starttls(address.as_str(), "localhost", "app.example", &trust, Duration.from_millis(2500))
+                .unwrap()
+        } else {
+            Smtp.connect_tls(address.as_str(), "localhost", "app.example", &trust, Duration.from_millis(2500)).unwrap()
+        }
+        client.authenticate(method, "sample-user", "short-credential").unwrap()
+        client.quit().unwrap()
+        worker.join()
+    }
+}
+
+test "STARTTLS cannot silently fall back when the capability is absent" {
+    let tester = smtp.TestServer.start(false, false).unwrap()
+    let (_, trust) = loop_config()
+    let address = format("127.0.0.1:{}", tester.port)
+    let refused = Smtp.connect_starttls(
+        address.as_str(),
+        "localhost",
+        "app.example",
+        &trust,
+        Duration.from_millis(1500),
+    )
+    assert(
+        match refused {
+            Result.Err(errors.EmailError.Unsupported) => true,
+            _ => false,
+        },
+    )?
+}

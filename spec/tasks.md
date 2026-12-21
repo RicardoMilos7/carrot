@@ -109,6 +109,13 @@ reservation.
   zero. `task.workers(): usize` returns the effective worker count (the configured value if `set_workers` was called,
   otherwise the clamped default) without starting the scheduler, so `set_workers` may still be called afterward (issue
   #1424). The workers are never stopped (TK10).
+* A native worker initialization plan (used by the official `affinity`
+  package, AF7) can be installed before the scheduler starts. The
+  initialization runs on each native thread before that worker takes a
+  task. A one-worker-per-position plan also fixes the worker count;
+  incompatible later `set_workers` calls panic. Deterministic scheduling
+  and native initialization plans cannot be combined. If the hook reports
+  failure the process aborts rather than running an uninitialized worker.
 * **Queues.** Each worker has a first-in first-out queue of ready tasks with its own lock, and there is one shared
   queue. A task started by a worker goes to that worker's queue; a task started by any other thread goes to the shared
   queue; a task that yields goes to the shared queue, behind every task already waiting there, so yielding hands the

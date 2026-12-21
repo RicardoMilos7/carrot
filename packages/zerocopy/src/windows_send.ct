@@ -1,0 +1,274 @@
+//! Native overlapped Winsock file transfer. The event owns no caller data.
+use std.fs.File
+use std.net.TcpStream
+use std.target.{Os, os}
+use std.time.{Duration, Instant}
+
+use windows.fs.{CancelIoEx, CreateEventW, GetFileSizeEx, OVERLAPPED}
+
+use zerocopy.Transfer
+
+priv struct WinGuid : C {
+    first: u32,
+    second: u16,
+    third: u16,
+    fourth: [u8; 8],
+}
+
+priv type Transmit = c fn(i64, i64, u32, u32, CPtr<OVERLAPPED>, CPtr<CVoid>, u32): i32
+
+// Request completion once Winsock accepts the bytes. This is not a guarantee
+// of immediate completion (for example, if the file is not cached).
+priv const TF_WRITE_BEHIND: u32 = 4
+// One small buffer avoids extension lookup, event setup, and an overlapped
+// file operation for tiny ranges. Ordinary writes can use socket buffering.
+priv const SMALL_SEND_LIMIT: u64 = 4096
+
+c {
+    fn CloseHandle(handle: i64): i32
+    fn _get_osfhandle(descriptor: i32): isize
+    fn WSAIoctl(
+        socket: i64,
+        code: u32,
+        input: CPtr<WinGuid>,
+        input_bytes: u32,
+        output: CPtr<CPtr<CVoid>>,
+        output_bytes: u32,
+        returned: CPtr<u32>,
+        overlapped: CPtr<OVERLAPPED>,
+        completion: CPtr<CVoid>,
+    ): i32
+    fn WSAGetLastError(): i32
+    blocking fn WaitForSingleObject(handle: i64, millis: u32): u32
+    blocking fn WSAGetOverlappedResult(
+        socket: i64,
+        overlapped: CPtr<OVERLAPPED>,
+        amount: CPtr<u32>,
+        wait: i32,
+        flags: CPtr<u32>,
+    ): i32
+}
+
+priv struct SendEvent {
+    handle: i64,
+}
+
+SendEvent : Drop {
+    fn drop(&mut self) {
+        if os == Os.Windows {
+            let _ = unsafe { CloseHandle(self.handle) }
+        }
+    }
+}
+
+priv fn lookup(socket: i64): Option<Transmit> {
+    let mut guid = WinGuid {
+        first: 0xb5367df0,
+        second: 0xcbac,
+        third: 0x11cf,
+        fourth: [0x95, 0xca, 0, 0x80, 0x5f, 0x48, 0xa1, 0x92],
+    }
+    let mut pointer = unsafe { CPtr<CVoid>.null() }
+    let mut returned = 0 as u32
+    // Winsock extension pointers are provided for this socket's provider.
+    let status = unsafe {
+        WSAIoctl(
+            socket,
+            0xc8000006,
+            (&mut guid) as CPtr<WinGuid>,
+            16,
+            (&mut pointer) as CPtr<CPtr<CVoid>>,
+            8,
+            (&mut returned) as CPtr<u32>,
+            CPtr.null(),
+            CPtr.null(),
+        )
+    }
+    if status != 0 || returned != 8 || unsafe { pointer.is_null() } {
+        return Option.None
+    }
+    Option.Some(unsafe { pointer as Transmit })
+}
+
+priv fn failure(kind: IoErrorKind, code: Option<i32>): IoError {
+    IoError.Write { path: "TransmitFile socket".to_string(), kind, os_code: code }
+}
+
+priv fn time_left(start: Instant, limit: Duration): Result<Duration, IoError> {
+    let elapsed = start.elapsed()
+    if elapsed >= limit {
+        return Result.Err(failure(IoErrorKind.TimedOut, Option.None))
+    }
+    Result.Ok(limit.saturating_sub(elapsed))
+}
+
+priv fn remaining_timeout(start: Instant, timeout: Option<Duration>): Result<u32, IoError> {
+    if let Option.Some(limit) = timeout {
+        let left = time_left(start, limit)?
+        return Result.Ok(left.as_millis().max(1).min(u32.MAX as u64 - 1) as u32)
+    }
+    Result.Ok(u32.MAX)
+}
+
+priv fn send_small(
+    socket: &mut TcpStream,
+    file: &mut File,
+    offset: u64,
+    length: u64,
+    started: Instant,
+    timeout: Option<Duration>,
+): Result<Option<Transfer>, IoError> {
+    let _ = file.seek(SeekFrom.Start(offset))?
+    let mut buffer = List<u8>.with_capacity(length as usize)
+    let mut total: u64 = 0
+    while total < length {
+        if let Option.Some(limit) = timeout {
+            let _ = time_left(started, limit)?
+        }
+        buffer.clear()
+        let count = file.read(&mut buffer, (length - total) as usize)?
+        if count == 0 {
+            break
+        }
+        let mut sent: usize = 0
+        while sent < count {
+            let amount = if let Option.Some(limit) = timeout {
+                socket.write_with_timeout(buffer[sent..count], time_left(started, limit)?)?
+            } else {
+                socket.write(buffer[sent..count])?
+            }
+            if amount == 0 {
+                return Result.Err(IoError.WriteZero)
+            }
+            sent += amount
+        }
+        total += count as u64
+    }
+    Result.Ok(Option.Some(Transfer { bytes: total, zero_copy: false }))
+}
+
+fn send_windows(
+    socket: &mut TcpStream,
+    file: &mut File,
+    offset: u64,
+    length: u64,
+    started: Instant,
+    timeout: Option<Duration>,
+): Result<Option<Transfer>, IoError> {
+    // A standalone program can use a compiled official library instead of
+    // this package's sources. Guard the exported entry itself so foreign
+    // Windows symbols never reach the native archive for another OS.
+    if os == Os.Windows {
+        let descriptor = socket.as_raw_fd()
+        let handle = unsafe { _get_osfhandle(file.as_raw_fd() as i32) } as i64
+        let mut size: i64 = 0
+        if handle <= 0 || unsafe { GetFileSizeEx(handle, (&mut size) as CPtr<i64>) } == 0 || size < 0 {
+            return Result.Ok(Option.None)
+        }
+        let remaining = length.min((size as u64).saturating_sub(offset))
+        if remaining == 0 {
+            return Result.Ok(Option.Some(Transfer { bytes: 0, zero_copy: false }))
+        }
+
+        // The CRT handle was opened synchronously. TransmitFile ignores the
+        // OVERLAPPED offset on these handles; set and restore their position.
+        let original = file.seek(SeekFrom.Current(0))?
+        let result = if remaining <= SMALL_SEND_LIMIT {
+            send_small(socket, file, offset, remaining, started, timeout)
+        } else if let Option.Some(transmit) = lookup(descriptor) {
+            let write_timeout = socket.configured_write_timeout()
+            unsafe {
+                send_positioned(descriptor, handle, transmit, file, offset, remaining, started, timeout, write_timeout)
+            }
+        } else {
+            Result.Ok(Option.None)
+        }
+        let restored = file.seek(SeekFrom.Start(original))
+        let transfer = result?
+        let _ = restored?
+        Result.Ok(transfer)
+    } else {
+        Result.Ok(Option.None)
+    }
+}
+
+priv fn send_positioned(
+    descriptor: i64,
+    handle: i64,
+    transmit: Transmit,
+    file: &mut File,
+    offset: u64,
+    remaining: u64,
+    started: Instant,
+    timeout: Option<Duration>,
+    write_timeout: Option<Duration>,
+): Result<Option<Transfer>, IoError> {
+    let mut sent: u64 = 0
+    while sent < remaining {
+        let position = offset + sent
+        let _ = file.seek(SeekFrom.Start(position))?
+        let _ = remaining_timeout(started, timeout)?
+        let handle_event = unsafe { CreateEventW(CPtr.null(), 1, 0, CPtr.null()) }
+        if handle_event == 0 {
+            return Result.Err(failure(IoErrorKind.Other, Option.None))
+        }
+        let event = SendEvent { handle: handle_event }
+        let amount = (remaining - sent).min(16 * 1024 * 1024) as u32
+        let mut operation = OVERLAPPED {
+            Internal: 0,
+            InternalHigh: 0,
+            Offset: (position & 0xffffffff) as u32,
+            OffsetHigh: (position >> 32) as u32,
+            hEvent: event.handle,
+        }
+        let pointer = unsafe { (&mut operation) as CPtr<OVERLAPPED> }
+        let write_started = Instant.now()
+        let status = unsafe { transmit(descriptor, handle, amount, 0, pointer, CPtr.null(), TF_WRITE_BEHIND) }
+        let mut actual = 0 as u32
+        let mut flags = 0 as u32
+        if status == 0 {
+            let code = unsafe { WSAGetLastError() }
+            if code != 997 {
+                // Refused before submission; only unsupported providers allow
+                // a buffered retry, and only before sending user bytes.
+                if sent == 0 && (code == 10045 || code == 10022) {
+                    return Result.Ok(Option.None)
+                }
+                return Result.Err(failure(IoErrorKind.Other, Option.Some(code)))
+            }
+            // The submission itself also consumes deadline time. Once it
+            // pends, an expired budget must still cancel and reap it below.
+            let transfer_ms = remaining_timeout(started, timeout) orelse 0
+            let write_ms = remaining_timeout(write_started, write_timeout) orelse 0
+            let duration = transfer_ms.min(write_ms)
+            let wait = unsafe { WaitForSingleObject(event.handle, duration) }
+            if wait != 0 {
+                // CancelIoEx is only a request. Don't free either the event
+                // or OVERLAPPED until Winsock has reaped the operation.
+                let _ = unsafe { CancelIoEx(descriptor, pointer) }
+                let _ = unsafe {
+                    WSAGetOverlappedResult(
+                        descriptor,
+                        pointer,
+                        (&mut actual) as CPtr<u32>,
+                        1,
+                        (&mut flags) as CPtr<u32>,
+                    )
+                }
+                let kind = if wait == 258 { IoErrorKind.TimedOut } else { IoErrorKind.Other }
+                return Result.Err(failure(kind, Option.None))
+            }
+        }
+        let complete = unsafe {
+            WSAGetOverlappedResult(descriptor, pointer, (&mut actual) as CPtr<u32>, 1, (&mut flags) as CPtr<u32>)
+        }
+        if complete == 0 || actual > amount {
+            return Result.Err(failure(IoErrorKind.Other, Option.None))
+        }
+        if actual == 0 {
+            break
+        }
+        sent += actual as u64
+    }
+    Result.Ok(Option.Some(Transfer { bytes: sent, zero_copy: sent > 0 }))
+}

@@ -1,0 +1,490 @@
+//! Best-effort Windows serial metadata from the read-only device registry.
+//! The existing DOS-device snapshot remains authoritative for port names.
+
+priv use std.dylib.{Library, LibraryError}
+priv use std.target.{Os, os}
+
+priv use serial.{PortInfo, com_number, identity}
+
+priv const REG_SZ: u32 = 1
+priv const REG_DWORD: u32 = 4
+priv const REG_MULTI_SZ: u32 = 7
+priv const SPDRP_DEVICEDESC: u32 = 0
+priv const SPDRP_HARDWAREID: u32 = 1
+priv const SPDRP_FRIENDLYNAME: u32 = 12
+priv const SPDRP_CAPABILITIES: u32 = 15
+priv const CM_DEVCAP_UNIQUEID: u32 = 16
+priv const DIGCF_PRESENT: u32 = 2
+priv const DICS_FLAG_GLOBAL: u32 = 1
+priv const DIREG_DEV: u32 = 1
+priv const KEY_QUERY_VALUE: u32 = 1
+priv const PROPERTY_UNITS: usize = 2048
+priv const DEVICE_LIMIT: u32 = 16384
+
+priv struct PortClassGuid : C {
+    first: u32,
+    second: u16,
+    third: u16,
+    tail: [u8; 8],
+}
+
+priv struct DeviceInfo : C {
+    size: u32,
+    class_guid: PortClassGuid,
+    instance: u32,
+    reserved: usize,
+}
+
+// GUID_DEVCLASS_PORTS; SetupAPI's present class contains serial and parallel
+// devices, so a canonical COM PortName is still required below.
+priv const PORTS_CLASS: PortClassGuid = PortClassGuid {
+    first: 0x4d36e978,
+    second: 0xe325,
+    third: 0x11ce,
+    tail: [0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18],
+}
+
+// Both supported Windows architectures have DWORD, GUID, DWORD, ULONG_PTR.
+priv const SETUPAPI_LAYOUT: () = if PortClassGuid.size() == 16
+    && PortClassGuid.align() == 4
+    && DeviceInfo.size() == 32
+    && DeviceInfo.align() == 8 {} else {
+    panic("Win32 SP_DEVINFO_DATA ABI mismatch")
+}
+
+priv type GetClass = c fn(CPtr<PortClassGuid>, CPtr<u16>, isize, u32): isize
+priv type EnumDevice = c fn(isize, u32, CPtr<DeviceInfo>): i32
+priv type DestroySet = c fn(isize): i32
+priv type OpenReg = c fn(isize, CPtr<DeviceInfo>, u32, u32, u32, u32): isize
+priv type QueryReg = c fn(isize, CPtr<u16>, CPtr<u32>, CPtr<u32>, CPtr<u8>, CPtr<u32>): i32
+priv type CloseReg = c fn(isize): i32
+priv type GetProperty = c fn(isize, CPtr<DeviceInfo>, u32, CPtr<u32>, CPtr<u8>, u32, CPtr<u32>): i32
+priv type GetInstance = c fn(isize, CPtr<DeviceInfo>, CPtr<u16>, u32, CPtr<u32>): i32
+
+priv struct SetupApi {
+    class: GetClass,
+    enumerate: EnumDevice,
+    destroy: DestroySet,
+    open: OpenReg,
+    query: QueryReg,
+    close: CloseReg,
+    property: GetProperty,
+    instance: GetInstance,
+}
+
+priv fn load_setup(setup: &Library, registry: &Library): Result<SetupApi, LibraryError> {
+    unsafe { Result.Ok(SetupApi {
+            class: setup.symbol("SetupDiGetClassDevsW")? as GetClass,
+            enumerate: setup.symbol("SetupDiEnumDeviceInfo")? as EnumDevice,
+            destroy: setup.symbol("SetupDiDestroyDeviceInfoList")? as DestroySet,
+            open: setup.symbol("SetupDiOpenDevRegKey")? as OpenReg,
+            query: registry.symbol("RegQueryValueExW")? as QueryReg,
+            close: registry.symbol("RegCloseKey")? as CloseReg,
+            property: setup.symbol("SetupDiGetDeviceRegistryPropertyW")? as GetProperty,
+            instance: setup.symbol("SetupDiGetDeviceInstanceIdW")? as GetInstance,
+        }) }
+}
+
+priv struct DeviceSet {
+    handle: isize,
+    destroy: DestroySet,
+}
+
+DeviceSet : Drop {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = (self.destroy)(self.handle)
+        }
+    }
+}
+
+priv struct RegistryKey {
+    handle: isize,
+    close: CloseReg,
+}
+
+RegistryKey : Drop {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = (self.close)(self.handle)
+        }
+    }
+}
+
+priv fn utf16_text(units: [u16]): Option<String> {
+    let mut text = String.new()
+    let mut pos: usize = 0
+    while pos < units.len() {
+        let first = units[pos] as u32
+        let mut scalar = first
+        pos = pos + 1
+        if first >= 0xd800 && first <= 0xdbff {
+            if pos == units.len() {
+                return Option.None
+            }
+            let second = units[pos] as u32
+            if second < 0xdc00 || second > 0xdfff {
+                return Option.None
+            }
+            pos = pos + 1
+            scalar = 0x10000 + ((first - 0xd800) << 10) + second - 0xdc00
+        } else if (first >= 0xdc00 && first <= 0xdfff) || first == 0 {
+            return Option.None
+        }
+        let ch = scalar.to_char() orelse return Option.None
+        text.push(ch)
+    }
+    Option.Some(text)
+}
+
+priv fn utf16_reg_string(units: [u16], bytes: u32): Option<String> {
+    let count = bytes as usize / 2
+    if bytes % 2 != 0 || count == 0 || count > units.len() {
+        return Option.None
+    }
+    let mut end: usize = 0
+    while end < count && units[end] != 0 {
+        end = end + 1
+    }
+    if end == 0 || end == count {
+        return Option.None
+    }
+    // A REG_SZ is not a MULTI_SZ. Accept leftover zero padding, not a second value.
+    for unit in units[end..count] {
+        if unit != 0 {
+            return Option.None
+        }
+    }
+    utf16_text(units[0..end])
+}
+
+priv fn usb_identity(text: str): Option<(u16, u16)> {
+    let mut parts = text.split_char('\\')
+    let bus = parts.next() orelse return Option.None
+    let model = parts.next() orelse return Option.None
+    let separator = if bus.eq_ignore_ascii_case("USB") {
+        '&'
+    } else if bus.eq_ignore_ascii_case("FTDIBUS") {
+        '+'
+    } else {
+        return Option.None
+    }
+    let mut vendor: Option<u16> = Option.None
+    let mut product: Option<u16> = Option.None
+    for part in model.split_char(separator) {
+        let bytes = part.as_bytes()
+        if bytes.len() < 4 {
+            continue
+        }
+        if bytes[0..4].eq_ignore_ascii_case("VID_".as_bytes()) {
+            if vendor.is_some() {
+                return Option.None
+            }
+            let id = identity(part[4..part.len()]) orelse return Option.None
+            vendor = Option.Some(id)
+        } else if bytes[0..4].eq_ignore_ascii_case("PID_".as_bytes()) {
+            if product.is_some() {
+                return Option.None
+            }
+            let id = identity(part[4..part.len()]) orelse return Option.None
+            product = Option.Some(id)
+        }
+    }
+    Option.Some((vendor orelse return Option.None, product orelse return Option.None))
+}
+
+priv fn first_usb_identity(units: [u16], bytes: u32): Option<(u16, u16)> {
+    let count = bytes as usize / 2
+    if bytes % 2 != 0 || count < 2 || count > units.len() || units[count - 1] != 0 || units[count - 2] != 0 {
+        return Option.None
+    }
+    let mut start: usize = 0
+    for end in 0..count {
+        if units[end] != 0 {
+            continue
+        }
+        if start == end {
+            break
+        }
+        if let Option.Some(text) = utf16_text(units[start..end]) {
+            if let Option.Some(ids) = usb_identity(text.as_str()) {
+                return Option.Some(ids)
+            }
+        }
+        start = end + 1
+    }
+    Option.None
+}
+
+priv fn usb_serial_suffix(instance: str, unique: bool): Option<String> {
+    if !unique || usb_identity(instance).is_none() {
+        return Option.None
+    }
+    let mut parts = instance.split_char('\\')
+    let bus = parts.next() orelse return Option.None
+    let model = parts.next() orelse return Option.None
+    let suffix = parts.next() orelse return Option.None
+    if !bus.eq_ignore_ascii_case("USB") || parts.next().is_some() || suffix.is_empty() || suffix.len() > 200 {
+        return Option.None
+    }
+    // A composite interface's instance is not the physical device serial.
+    for token in model.split_char('&') {
+        let bytes = token.as_bytes()
+        if bytes.len() >= 3 && bytes[0..3].eq_ignore_ascii_case("MI_".as_bytes()) {
+            return Option.None
+        }
+    }
+    // Treat location-shaped identifiers and malformed driver text as absent.
+    for byte in suffix.as_bytes() {
+        if byte <= 32 || byte >= 127 || byte == 38 {
+            return Option.None
+        }
+    }
+    Option.Some(suffix.to_string())
+}
+
+priv fn device_port(api: &SetupApi, set: isize, device: &mut DeviceInfo): Option<u32> {
+    let handle = unsafe {
+        (api.open)(set, (&mut *device) as CPtr<DeviceInfo>, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_QUERY_VALUE)
+    }
+    if handle == -1 || handle == 0 {
+        return Option.None
+    }
+    let key = unsafe { RegistryKey { handle, close: api.close } }
+    let name: [u16; 9] = [80, 111, 114, 116, 78, 97, 109, 101, 0]
+    let mut wide: [u16; 32] = [0; 32]
+    let mut kind: u32 = 0
+    let mut bytes = (wide.len() * 2) as u32
+    let code = unsafe {
+        (api.query)(
+            key.handle,
+            (&name[0]) as CPtr<u16>,
+            CPtr.null(),
+            (&mut kind) as CPtr<u32>,
+            (&mut wide[0]) as CPtr<u8>,
+            (&mut bytes) as CPtr<u32>,
+        )
+    }
+    if code != 0 || kind != REG_SZ {
+        return Option.None
+    }
+    let value = utf16_reg_string(wide[0..wide.len()], bytes) orelse return Option.None
+    com_number(value.as_str())
+}
+
+priv fn property_wide(api: &SetupApi, set: isize, device: &mut DeviceInfo, property: u32, expected_kind: u32): Option<
+    (ConfigUnits, u32),
+> {
+    let mut wide: ConfigUnits = [0; PROPERTY_UNITS]
+    let mut kind: u32 = 0
+    let mut used: u32 = 0
+    let count = (wide.len() * 2) as u32
+    let ok = unsafe {
+        (api.property)(
+            set,
+            (&mut *device) as CPtr<DeviceInfo>,
+            property,
+            (&mut kind) as CPtr<u32>,
+            (&mut wide[0]) as CPtr<u8>,
+            count,
+            (&mut used) as CPtr<u32>,
+        )
+    }
+    if ok == 0 || kind != expected_kind || used > count {
+        return Option.None
+    }
+    Option.Some((wide, used))
+}
+
+priv type ConfigUnits = [u16; PROPERTY_UNITS]
+
+priv fn device_description(api: &SetupApi, set: isize, info: &mut DeviceInfo): Option<String> {
+    let candidates: [u32; 2] = [SPDRP_FRIENDLYNAME, SPDRP_DEVICEDESC]
+    for property in candidates {
+        if let Option.Some((wide, used)) = property_wide(api, set, info, property, REG_SZ) {
+            if let Option.Some(label) = utf16_reg_string(wide[0..wide.len()], used) {
+                if !label.as_str().trim().is_empty() {
+                    return Option.Some(label)
+                }
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn instance_text(api: &SetupApi, set: isize, device: &mut DeviceInfo): Option<String> {
+    let mut wide: [u16; 512] = [0; 512]
+    let mut count: u32 = 0
+    let ok = unsafe {
+        (api.instance)(
+            set,
+            (&mut *device) as CPtr<DeviceInfo>,
+            (&mut wide[0]) as CPtr<u16>,
+            wide.len() as u32,
+            (&mut count) as CPtr<u32>,
+        )
+    }
+    if ok == 0 || count as usize > wide.len() {
+        return Option.None
+    }
+    utf16_reg_string(wide[0..wide.len()], count * 2)
+}
+
+priv fn has_unique_instance(api: &SetupApi, set: isize, device: &mut DeviceInfo): bool {
+    let mut caps: u32 = 0
+    let mut kind: u32 = 0
+    let mut used: u32 = 0
+    let ok = unsafe {
+        (api.property)(
+            set,
+            (&mut *device) as CPtr<DeviceInfo>,
+            SPDRP_CAPABILITIES,
+            (&mut kind) as CPtr<u32>,
+            (&mut caps) as CPtr<u8>,
+            4,
+            (&mut used) as CPtr<u32>,
+        )
+    }
+    ok != 0 && kind == REG_DWORD && used == 4 && (caps & CM_DEVCAP_UNIQUEID) != 0
+}
+
+priv fn attach_device(api: &SetupApi, set: isize, info: &mut DeviceInfo, entry: &mut PortInfo) {
+    entry.description = device_description(api, set, info)
+    let instance = instance_text(api, set, info)
+    let mut ids: Option<(u16, u16)> = Option.None
+    if let Option.Some((wide, used)) = property_wide(api, set, info, SPDRP_HARDWAREID, REG_MULTI_SZ) {
+        ids = first_usb_identity(wide[0..wide.len()], used)
+    }
+    if let Option.Some(value) = instance {
+        let instance_ids = usb_identity(value.as_str())
+        if ids.is_none() {
+            ids = instance_ids
+        }
+        if ids.is_some() && ids == instance_ids {
+            entry.serial_number = usb_serial_suffix(value.as_str(), has_unique_instance(api, set, info))
+        }
+    }
+    if let Option.Some((vendor, product)) = ids {
+        entry.vendor_id = Option.Some(vendor)
+        entry.product_id = Option.Some(product)
+    }
+}
+
+priv fn present_device_set(api: &SetupApi): Option<DeviceSet> {
+    let class = PORTS_CLASS
+    let handle = unsafe { (api.class)((&class) as CPtr<PortClassGuid>, CPtr.null(), 0, DIGCF_PRESENT) }
+    if handle == -1 || handle == 0 {
+        return Option.None
+    }
+    Option.Some(unsafe { DeviceSet { handle, destroy: api.destroy } })
+}
+
+priv fn enrich_setupapi(ports: &mut List<PortInfo>) {
+    if os != Os.Windows || ports.is_empty() {
+        return
+    }
+    let _ = SETUPAPI_LAYOUT
+    let mut index = Map<u32, usize>.new()
+    for i in 0..ports.len() {
+        if let Option.Some(number) = com_number(ports[i].path.as_str()) {
+            index.insert(number, i)
+        }
+    }
+    if index.is_empty() {
+        return
+    }
+    // Loaded from System32, and kept alive until all native handles are closed.
+    let setup = Library.open_system("setupapi.dll") orelse return
+    let registry = Library.open_system("advapi32.dll") orelse return
+    let api = load_setup(&setup, &registry) orelse return
+    let set = present_device_set(&api) orelse return
+    for n in 0..DEVICE_LIMIT {
+        let mut info = DeviceInfo {
+            size: DeviceInfo.size() as u32,
+            class_guid: PortClassGuid { first: 0, second: 0, third: 0, tail: [0; 8] },
+            instance: 0,
+            reserved: 0,
+        }
+        if unsafe { (api.enumerate)(set.handle, n, (&mut info) as CPtr<DeviceInfo>) } == 0 {
+            break
+        }
+        if let Option.Some(number) = device_port(&api, set.handle, &mut info) {
+            if let Option.Some(position) = index.remove(&number) {
+                attach_device(&api, set.handle, &mut info, &mut ports[position])
+                if index.is_empty() {
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn ascii_wide(value: str): List<u16> {
+    let mut out = List<u16>.new()
+    for byte in value.as_bytes() {
+        out.push(byte as u16)
+    }
+    out
+}
+
+test "Windows serial metadata checks registry byte lengths and UTF-16" {
+    let label: [u16; 5] = [0x00c5, 0xd83d, 0xde00, 0, 0]
+    assert_eq(utf16_reg_string(label[0..5], 8).unwrap().as_str(), "Å😀")?
+    assert(utf16_reg_string(label[0..5], 7).is_none())?
+    assert(utf16_reg_string(label[0..5], 12).is_none())?
+    assert(utf16_reg_string(label[0..5], 6).is_none())?
+    let invalid: [u16; 3] = [0xd83d, 65, 0]
+    assert(utf16_reg_string(invalid[0..3], 6).is_none())?
+    let embedded: [u16; 4] = [65, 0, 66, 0]
+    assert(utf16_reg_string(embedded[0..4], 8).is_none())?
+    let com = ascii_wide("cOm17\0")
+    let name = utf16_reg_string(com.as_slice(), 12).unwrap()
+    assert_eq(com_number(name.as_str()), Option.Some(17))?
+}
+
+test "Windows serial metadata parses bounded hardware IDs without guessing locations" {
+    assert_eq(usb_identity("USB\\VID_2341&PID_0043&REV_0001"), Option.Some((0x2341, 0x0043)))?
+    assert_eq(usb_identity("ftdibus\\vid_0403+pid_6001+A7000000"), Option.Some((0x0403, 0x6001)))?
+    assert(usb_identity("PCI\\VID_0403&PID_6001").is_none())?
+    assert(usb_identity("USB\\VID_0403&PID_6001F").is_none())?
+    assert(usb_identity("USB\\VID_0403&VID_0001&PID_6001").is_none())?
+    let text = ascii_wide("ROOT\\SYNTHETIC\0USB\\VID_10C4&PID_EA60\0\0")
+    let n = (text.len() * 2) as u32
+    assert_eq(first_usb_identity(text.as_slice(), n), Option.Some((0x10c4, 0xea60)))?
+    assert(first_usb_identity(text.as_slice(), n - 2).is_none())?
+    assert(first_usb_identity(text.as_slice(), n + 2).is_none())?
+    let candidate = "USB\\VID_2341&PID_0043\\A50485BI"
+    assert_eq(usb_serial_suffix(candidate, true).unwrap().as_str(), "A50485BI")?
+    assert(usb_serial_suffix(candidate, false).is_none())?
+    assert(usb_serial_suffix("USB\\VID_1A86&PID_7523\\5&192052E&0&3", true).is_none())?
+    assert(usb_serial_suffix("usb\\vid_2341&pid_0043&mi_00\\A50485BI", true).is_none())?
+    assert(usb_serial_suffix("FTDIBUS\\VID_0403+PID_6001\\002", true).is_none())?
+}
+
+test "Windows SetupAPI declarations match the native 64-bit structure layout" {
+    let _ = SETUPAPI_LAYOUT
+    assert_eq(PortClassGuid.size(), 16)?
+    assert_eq(DeviceInfo.size(), 32)?
+}
+
+test "native Windows SetupAPI opens its present-device set without opening serial hardware" {
+    if os != Os.Windows {
+        return skip("native SetupAPI requires Windows")
+    }
+    let setup = Library.open_system("setupapi.dll")?
+    let registry = Library.open_system("advapi32.dll")?
+    let api = load_setup(&setup, &registry)?
+    assert(present_device_set(&api).is_some())?
+    let mut snapshot = List.from([
+        PortInfo {
+            path: "COM99999".to_string(),
+            vendor_id: Option.None,
+            product_id: Option.None,
+            serial_number: Option.None,
+            description: Option.None,
+        },
+    ])
+    enrich_setupapi(&mut snapshot)
+    assert_eq(snapshot.len(), 1)?
+    assert_eq(snapshot[0].path.as_str(), "COM99999")?
+}

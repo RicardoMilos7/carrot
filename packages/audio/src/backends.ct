@@ -3,6 +3,19 @@
 // WASAPI (COM format/GUID/duration negotiation), Core Audio (ASBD/property helpers), and Null
 // (cross-platform headless virtual backend for offline rendering and deterministic testing).
 
+use realtime.{
+    BackendKind,
+    CallbackContext,
+    RingBuffer,
+    RtBuffer,
+    StreamConfig,
+    StreamCounters,
+    StreamDirection,
+    StreamState,
+    StreamStats,
+    read_bytes_ptr_to_rt,
+    write_rt_to_bytes_ptr,
+}
 use std.channel.Channel
 use std.cstring.{CStr, CString}
 use std.dylib.Library
@@ -159,19 +172,6 @@ use windows.winmm.{
 
 use errors.AudioError
 use pulse_proto.{PulseClient, UnixPulseTransport, default_pulse_socket_path, read_pulse_cookie}
-use realtime.{
-    BackendKind,
-    CallbackContext,
-    RingBuffer,
-    RtBuffer,
-    StreamConfig,
-    StreamCounters,
-    StreamDirection,
-    StreamState,
-    StreamStats,
-    read_bytes_ptr_to_rt,
-    write_rt_to_bytes_ptr,
-}
 use types.{ChannelLayout, SampleFormat}
 
 /// Metadata describing an audio playback or capture endpoint.

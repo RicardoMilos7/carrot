@@ -1,0 +1,196 @@
+//! Copy a libusb configuration snapshot without opening a device handle.
+priv use libusb_raw
+priv use libusb_raw.{libusb_config_descriptor, libusb_interface_descriptor}
+priv use usb.{Configuration, Endpoint, Interface, Provider, UsbError, reported, symbol}
+
+priv type GetConfig = c fn(CPtr<libusb_raw.libusb_device>, u8, CPtr<CPtr<libusb_config_descriptor>>): i32
+priv type FreeConfig = c fn(CPtr<libusb_config_descriptor>)
+
+priv struct ConfigOwner {
+    tree: CPtr<libusb_config_descriptor>,
+    free: FreeConfig,
+}
+
+ConfigOwner : Drop {
+    fn drop(&mut self) {
+        unsafe { (self.free)(self.tree) }
+    }
+}
+
+priv unsafe fn read_native_configuration(
+    provider: &Provider,
+    device: CPtr<CVoid>,
+    index: u8,
+): Result<Configuration, UsbError> {
+    // Resolve both together before any allocation. On a dynamic provider
+    // missing either symbol, never call the other one.
+    let get = symbol(provider, "libusb_get_config_descriptor").map_err(|_| UsbError.Unsupported)? as GetConfig
+    let free = symbol(provider, "libusb_free_config_descriptor").map_err(|_| UsbError.Unsupported)? as FreeConfig
+    let mut tree = CPtr<libusb_config_descriptor>.null()
+    let status = get(
+        device as CPtr<libusb_raw.libusb_device>,
+        index,
+        (&mut tree) as CPtr<CPtr<libusb_config_descriptor>>,
+    )
+    if status != 0 {
+        return Result.Err(reported(status))
+    }
+    if tree.is_null() {
+        return Result.Err(UsbError.BadDescriptor)
+    }
+    let owner = ConfigOwner { tree, free }
+    copy_tree(&owner)
+}
+
+// Subtract the actual descriptor lengths, not just fixed header sizes.
+// libusb may retain extra class descriptors between the records we copy.
+priv fn spend_descriptor(remaining: &mut usize, length: u8, minimum: usize): Result<(), UsbError> {
+    let count = length as usize
+    if count < minimum || count > *remaining {
+        return Result.Err(UsbError.BadDescriptor)
+    }
+    *remaining = *remaining - count
+    Result.Ok(())
+}
+
+priv unsafe fn copy_interface(
+    desc: libusb_interface_descriptor,
+    remaining: &mut usize,
+): Result<Interface, UsbError> {
+    spend_descriptor(remaining, desc.bLength, 9)?
+    let count = desc.bNumEndpoints as usize
+    if desc.bDescriptorType != 4 || count > 30 || count > *remaining / 7 || (count != 0 && desc.endpoint.is_null()) {
+        return Result.Err(UsbError.BadDescriptor)
+    }
+    let mut endpoints = List<Endpoint>.with_capacity(count)
+    let mut seen: u32 = 0
+    for i in 0..count {
+        let endpoint = *(desc.endpoint + i)
+        spend_descriptor(remaining, endpoint.bLength, 7)?
+        let address = endpoint.bEndpointAddress
+        if endpoint.bDescriptorType != 5 || address & 15 == 0 || address & 112 != 0 {
+            return Result.Err(UsbError.BadDescriptor)
+        }
+        let bit = (1 as u32) << (((address & 128) >> 3) | (address & 15))
+        if seen & bit != 0 {
+            return Result.Err(UsbError.BadDescriptor)
+        }
+        seen |= bit
+        endpoints.push(Endpoint {
+            address,
+            attributes: endpoint.bmAttributes,
+            max_packet_size: endpoint.wMaxPacketSize,
+            interval: endpoint.bInterval,
+        })
+    }
+    Result.Ok(Interface {
+        number: desc.bInterfaceNumber,
+        alternate: desc.bAlternateSetting,
+        class_code: desc.bInterfaceClass,
+        subclass: desc.bInterfaceSubClass,
+        protocol: desc.bInterfaceProtocol,
+        endpoints,
+    })
+}
+
+priv unsafe fn copy_tree(owner: &ConfigOwner): Result<Configuration, UsbError> {
+    copy_configuration(*owner.tree)
+}
+
+priv unsafe fn copy_configuration(config: libusb_config_descriptor): Result<Configuration, UsbError> {
+    let mut remaining = config.wTotalLength as usize
+    spend_descriptor(&mut remaining, config.bLength, 9)?
+    let count = config.bNumInterfaces as usize
+    if config.bDescriptorType != 2 || count > remaining / 9 || (count != 0 && config.interface_.is_null()) {
+        return Result.Err(UsbError.BadDescriptor)
+    }
+    let mut interfaces = List<Interface>.with_capacity(count)
+    let mut numbers = Set<u8>.new()
+    for i in 0..count {
+        let iface = *(config.interface_ + i)
+        if iface.num_altsetting < 1
+            || iface.num_altsetting > 256
+            || iface.altsetting.is_null()
+            || iface.num_altsetting as usize > remaining / 9 {
+            return Result.Err(UsbError.BadDescriptor)
+        }
+        let number = (*iface.altsetting).bInterfaceNumber
+        if numbers.contains(&number) {
+            return Result.Err(UsbError.BadDescriptor)
+        }
+        numbers.insert(number)
+        let mut alternates = Set<u8>.new()
+        for j in 0..(iface.num_altsetting as usize) {
+            let desc = *(iface.altsetting + j)
+            if desc.bInterfaceNumber != number || alternates.contains(&desc.bAlternateSetting) {
+                return Result.Err(UsbError.BadDescriptor)
+            }
+            alternates.insert(desc.bAlternateSetting)
+            interfaces.push(copy_interface(desc, &mut remaining)?)
+        }
+    }
+    Result.Ok(Configuration {
+        value: config.bConfigurationValue,
+        attributes: config.bmAttributes,
+        maximum_power: config.MaxPower,
+        interfaces,
+    })
+}
+
+test "cached USB configuration validates and owns native values" {
+    let mut config = libusb_config_descriptor {
+        bLength: 9,
+        bDescriptorType: 2,
+        wTotalLength: 9,
+        bNumInterfaces: 0,
+        bConfigurationValue: 1,
+        iConfiguration: 0,
+        bmAttributes: 0x80,
+        MaxPower: 25,
+        interface_: unsafe { CPtr.null() },
+        extra: unsafe { CPtr.null() },
+        extra_length: 0,
+    }
+    let empty = unsafe { copy_configuration(config) }?
+    assert(empty.interfaces.is_empty())?
+
+    let mut endpoint = libusb_raw.libusb_endpoint_descriptor {
+        bLength: 7,
+        bDescriptorType: 5,
+        bEndpointAddress: 0x8f,
+        bmAttributes: 2,
+        wMaxPacketSize: 64,
+        bInterval: 3,
+        bRefresh: 0,
+        bSynchAddress: 0,
+        extra: unsafe { CPtr.null() },
+        extra_length: 0,
+    }
+    let alt = libusb_interface_descriptor {
+        bLength: 9,
+        bDescriptorType: 4,
+        bInterfaceNumber: 11,
+        bAlternateSetting: 1,
+        bNumEndpoints: 1,
+        bInterfaceClass: 0xff,
+        bInterfaceSubClass: 0,
+        bInterfaceProtocol: 2,
+        iInterface: 0,
+        endpoint: unsafe { (&mut endpoint) as CPtr<libusb_raw.libusb_endpoint_descriptor> },
+        extra: unsafe { CPtr.null() },
+        extra_length: 0,
+    }
+    let iface = libusb_raw.libusb_interface {
+        altsetting: unsafe { (&alt) as CPtr<libusb_interface_descriptor> },
+        num_altsetting: 1,
+    }
+    config.wTotalLength = 25
+    config.bNumInterfaces = 1
+    unsafe { config.interface_ = (&iface) as CPtr<libusb_raw.libusb_interface> }
+    let saved = unsafe { copy_configuration(config) }?
+    assert_eq(saved.interfaces[0].number, 11)?
+    assert_eq(saved.interfaces[0].endpoints[0].address, 0x8f)?
+    endpoint.bEndpointAddress = 0xff
+    assert_eq(unsafe { copy_configuration(config) }.err().unwrap(), UsbError.BadDescriptor)?
+    assert_eq(saved.interfaces[0].endpoints[0].address, 0x8f)?
+}

@@ -1,0 +1,210 @@
+//! Run only under check_mock.sh's private Unix bus.
+use std.channel.TryRecv
+
+use bluetooth
+
+fn main(): Result<()> {
+    let args = env.args()
+    assert_eq(args.len(), 2)
+    task.set_workers(1)
+    let library_path = args[1].clone()
+    let checked = task
+        .spawn(|| {
+            unsafe { bluetooth.Bluez.on_worker_library(library_path.as_str(), 1000, |central| central.adapters()) }
+        })
+        .join()?
+    assert_eq(checked.len(), 1)
+    let source = unsafe { bluetooth.Bluez.open_library(args[1].as_str(), 1000) }?
+    let adapters = source.adapters()?
+    assert_eq(adapters.len(), 1)
+    assert_eq(adapters[0].powered, Option.Some(true))
+    let devices = source.devices()?
+    assert_eq(devices.len(), 1)
+    assert_eq(devices[0].rssi, Option.Some(-42))
+    assert_eq(devices[0].name.clone().unwrap().as_str(), "Fixture")
+    assert_eq(devices[0].address, Option.Some("FA:00:00:00:00:01".to_string()))
+    assert_eq(devices[0].tx_power_dbm, Option.Some(-12))
+    assert_eq(devices[0].manufacturer_data.len(), 1)
+    assert_eq(devices[0].manufacturer_data[0].company, 0x004c)
+    assert_eq(devices[0].manufacturer_data[0].payload, List.from([0 as u8, 0x7f, 0xff]))
+    assert_eq(devices[0].service_data.len(), 1)
+    assert(devices[0].service_data[0].uuid == bluetooth.uuid16(0x180f))
+    assert_eq(devices[0].service_data[0].payload, List.from([0 as u8, 0x7f, 0xff]))
+    let wrong = bluetooth.ScanFilter {
+        services: List.from([bluetooth.uuid16(0x180f)]),
+        name_prefix: Option.Some("Other".to_string()),
+    }
+    assert_eq(source.devices_matching(adapters[0].path.as_str(), &wrong)?.len(), 0)
+    let selected = bluetooth.ScanFilter {
+        services: List.from([bluetooth.uuid16(0x180f)]),
+        name_prefix: Option.Some("Fix".to_string()),
+    }
+    let chosen = source.devices_matching(adapters[0].path.as_str(), &selected)?
+    assert_eq(chosen.len(), 1)
+    assert_eq(chosen[0].path, devices[0].path)
+    source.start_scan_with(adapters[0].path.as_str(), &selected)?
+    let unattached = unsafe {
+        bluetooth.GattConnection.open_bluez_library(args[1].as_str(), devices[0].path.as_str(), 1000)
+    }
+    assert(if let Result.Err(bluetooth.BluetoothError.NativeUnavailable(_)) = unattached { true } else { false })
+    assert_eq(source.devices()?[0].connected, Option.Some(false))
+    let dial_library = args[1].clone()
+    let dial_peer = devices[0].path.clone()
+    task
+        .spawn(||: Result<(), bluetooth.BluetoothError> {
+            let session = unsafe {
+                bluetooth.GattConnection.connect_bluez_library(dial_library.as_str(), dial_peer.as_str(), 1000)
+            }?
+            session.close()
+        })
+        .join()?
+    let connected = source.devices()?
+    assert_eq(connected[0].connected, Option.Some(true))
+    assert_eq(connected[0].services_resolved, Option.Some(true))
+    let services = source.services(devices[0].path.as_str())?
+    assert_eq(services.len(), 1)
+    assert(services[0].uuid.unwrap() == bluetooth.uuid16(0x180f))
+    let characteristics = source.characteristics(services[0].path.as_str())?
+    assert_eq(characteristics.len(), 1)
+    assert(characteristics[0].uuid.unwrap() == bluetooth.uuid16(0x2a19))
+    assert_eq(characteristics[0].mtu, Option.Some(185))
+    assert_eq(characteristics[0].flags, List.from(["read".to_string(), "notify".to_string()]))
+    let characteristic = characteristics[0].path.as_str()
+    let descriptors = source.descriptors(characteristic)?
+    assert_eq(descriptors.len(), 1)
+    assert(descriptors[0].uuid.unwrap() == bluetooth.uuid16(0x2901))
+    assert_eq(connected[0].paired, Option.Some(false))
+    let denied = format("{}/char004", services[0].path)
+    match source.read_characteristic(denied.as_str()) {
+        Result.Err(bluetooth.BluetoothError.AccessDenied(why)) => {
+            assert_eq(why.as_str(), "fixture authorization required")
+        }
+        _ => panic("missing actionable GATT authorization failure"),
+    }
+    let bytes = source.read_characteristic(characteristic)?
+    assert_eq(bytes.len(), 3)
+    assert_eq(bytes[2], 255)
+    source.write_characteristic(characteristic, "abc".as_bytes(), true)?
+    source.write_characteristic(characteristic, "abc".as_bytes(), false)?
+    assert_eq(source.read_descriptor(descriptors[0].path.as_str())?, bytes)
+    source.write_descriptor(descriptors[0].path.as_str(), "abc".as_bytes())?
+    let session_library = args[1].clone()
+    let peer = devices[0].path.clone()
+    task
+        .spawn(||: Result<(), bluetooth.BluetoothError> {
+            let mut session = unsafe {
+                bluetooth.GattConnection.open_bluez_library(
+                    session_library.as_str(),
+                    peer.as_str(),
+                    1000,
+                )
+            }?
+            let services = session.services()?
+            assert_eq(services.len(), 1)
+            assert(services[0].uuid() == bluetooth.uuid16(0x180f))
+            let characteristics = session.characteristics(&services[0])?
+            assert_eq(characteristics.len(), 1)
+            let item = &characteristics[0]
+            assert(item.uuid() == bluetooth.uuid16(0x2a19))
+            let limits = session.limits(item)?
+            assert_eq(limits.att_mtu, Option.Some(185))
+            assert(limits.request_bytes.is_none() && limits.command_bytes.is_none())
+
+            assert_eq(session.read_characteristic(item)?.as_slice()[2], 255)
+            session.write_characteristic(item, "abc".as_bytes(), bluetooth.GattWriteMode.Request)?
+            session.write_characteristic(item, "abc".as_bytes(), bluetooth.GattWriteMode.Command)?
+            let descriptors = session.descriptors(item)?
+            assert_eq(descriptors.len(), 1)
+            assert(descriptors[0].uuid() == bluetooth.uuid16(0x2901))
+            assert_eq(session.read_descriptor(&descriptors[0])?.len(), 3)
+            session.write_descriptor(&descriptors[0], "abc".as_bytes())?
+            let notices = session.bluez_notifications(item, 4)?
+            match notices.recv_timeout(time.Duration.from_secs(1)) {
+                TryRecv.Value(value) => assert_eq(value, List.from([0x19 as u8, 0, 0xff])),
+                _ => panic("portable GATT stream did not deliver the selected update"),
+            }
+            assert_eq(session.read_characteristic(item)?.as_slice()[2], 255)
+            match notices.recv_timeout(time.Duration.from_secs(1)) {
+                TryRecv.Value(value) => assert_eq(value, List.from([0x21 as u8, 0, 0xff])),
+                _ => panic("portable GATT read stalled during a live stream"),
+            }
+            session.close()?
+            let mut new_session = unsafe {
+                bluetooth.GattConnection.open_bluez_library(
+                    session_library.as_str(),
+                    peer.as_str(),
+                    1000,
+                )
+            }?
+            assert(new_session.read_characteristic(item).err() == Option.Some(bluetooth.BluetoothError.InvalidInput))
+            assert(new_session.bluez_notifications(item, 4).err() == Option.Some(bluetooth.BluetoothError.InvalidInput))
+            let next_services = new_session.services()?
+            let next_characteristics = new_session.characteristics(&next_services[0])?
+            let _ = new_session.read_characteristic(&next_characteristics[0])?
+            match notices.recv_timeout(time.Duration.from_secs(1)) {
+                TryRecv.Value(value) => assert_eq(value, List.from([0x21 as u8, 0, 0xff])),
+                _ => panic("closing the local GATT connection stopped its separately owned stream"),
+            }
+            notices.stop()?
+            drop(new_session)
+            Result.Ok(())
+        })
+        .join()?
+    assert_eq(source.devices()?[0].connected, Option.Some(true))
+    assert_eq(source.devices()?[0].services_resolved, Option.Some(true))
+    let invalid = unsafe { bluetooth.Bluez.notifications_library(args[1].as_str(), characteristic, 1000, 0) }
+    assert(invalid.is_err())
+    let stream = unsafe { bluetooth.Bluez.notifications_library(args[1].as_str(), characteristic, 1000, 4) }?
+    match stream.recv_timeout(time.Duration.from_secs(1)) {
+        TryRecv.Value(value) => assert_eq(value, List.from([0x19 as u8, 0, 0xff])),
+        _ => panic("did not receive the selected characteristic's notification"),
+    }
+    match stream.recv_timeout(time.Duration.zero()) {
+        TryRecv.Empty => {}
+        _ => panic("received an unrelated characteristic's notification"),
+    }
+    stream.stop()?
+    source.disconnect(devices[0].path.as_str())?
+    source.stop_scan(adapters[0].path.as_str())?
+    let scan = bluetooth.Scan.from_bluez(
+        unsafe { bluetooth.Bluez.scan_events_library(args[1].as_str(), adapters[0].path.as_str(), selected, 1000, 4) }?,
+    )
+    match scan.recv_timeout(time.Duration.from_secs(1)) {
+        TryRecv.Value(bluetooth.ScanEvent.Advertisement(found)) => {
+            assert(found.id == bluetooth.PeripheralId.Bluez(devices[0].path.clone()))
+            assert_eq(found.address(), devices[0].address.clone())
+            assert_eq(found.tx_power_dbm, Option.Some(-12))
+            assert_eq(found.connectable, Option.None)
+            assert_eq(found.rssi, Option.Some(-42))
+            assert_eq(found.manufacturer_data[0].company, 0x004c)
+        }
+        _ => panic("did not receive the discovered advertisement"),
+    }
+    source.connect(devices[0].path.as_str())?
+    match scan.recv_timeout(time.Duration.from_secs(1)) {
+        TryRecv.Value(bluetooth.ScanEvent.Connection { id, connected }) => {
+            assert(id == bluetooth.PeripheralId.Bluez(devices[0].path.clone()))
+            assert(connected)
+        }
+        _ => panic("did not receive the connection event"),
+    }
+    source.disconnect(devices[0].path.as_str())?
+    match scan.recv_timeout(time.Duration.from_secs(1)) {
+        TryRecv.Value(bluetooth.ScanEvent.Connection { id, connected }) => {
+            assert(id == bluetooth.PeripheralId.Bluez(devices[0].path.clone()))
+            assert(!connected)
+        }
+        _ => panic("did not receive the disconnection event"),
+    }
+    let timed_out = unsafe {
+        bluetooth.GattConnection.connect_bluez_library(args[1].as_str(), devices[0].path.as_str(), 100)
+    }
+    assert(if let Result.Err(bluetooth.BluetoothError.System(110)) = timed_out { true } else { false })
+    let unresolved = source.devices()?
+    assert_eq(unresolved[0].connected, Option.Some(true))
+    assert_eq(unresolved[0].services_resolved, Option.Some(false))
+    source.disconnect(devices[0].path.as_str())?
+    scan.stop()?
+    println("private-bus Bluetooth central fixture passed")
+    Result.Ok(())
+}

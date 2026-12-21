@@ -3,6 +3,7 @@
 //! and each phase checks the bodies in order.
 
 mod borrows;
+pub mod cpu;
 mod moves;
 mod origins;
 pub mod wasm;

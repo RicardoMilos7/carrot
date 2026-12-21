@@ -4,7 +4,19 @@
 // and `std` networking/tasks (`TcpStream`, `TcpListener`, `spawn`).
 
 use conn
-use conn.{Message, Role, WebSocket, WsConfig, WsServer, accept, accept_with_config, connect, connect_with_config}
+use conn.{
+    Message,
+    Role,
+    WebSocket,
+    WsConfig,
+    WsServer,
+    accept,
+    accept_tls,
+    accept_with_config,
+    connect,
+    connect_with_config,
+    connect_wss,
+}
 use errors
 use errors.{WsError}
 use frame

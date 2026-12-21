@@ -1,0 +1,149 @@
+use std.dylib.Library
+use std.env
+use std.fs
+
+use box2d.{BodyType, BoxError, Contact, Hit, Material, QueryFilter, ShapeId, ShapeOptions, World, vec}
+
+fn main(): Result<()> {
+    let argv = env.args()
+    if argv.len() != 3 {
+        panic("usage: shapes <absolute Box2D library path> <shapes.txt>")
+    }
+    let library_path = argv[1].as_str()
+    // Keep the same native module live while comparing its allocation count.
+    let library = unsafe { Library.open(library_path)? }
+    let byte_count = unsafe { library.symbol("b2GetByteCount")? as c fn(): i32 }
+    let baseline = unsafe { byte_count() }
+    let reference = String.from_utf8(fs.read(argv[2].as_str())?).unwrap()
+    exercise(library_path, reference.as_str())?
+    assert_eq(unsafe { byte_count() }, baseline)
+    println("Box2D shape rays and fixed-step collision match C")
+    Result.Ok(())
+}
+
+fn exercise(library: str, reference: str): Result<()> {
+    let mut world = unsafe { World.open_path(library, vec(0.0, -10.0))? }
+    let floor = world.body(BodyType.Static, vec(0.0, 0.0))?
+    let floor_shape = world.segment_shape(floor, vec(-3.0, 0.0), vec(3.0, 0.0), options: ShapeOptions.new(category: 2))?
+    let wedge = world.body(BodyType.Static, vec(8.0, 1.0))?
+    let points = [vec(1.0, 2.0), vec(0.0, 0.25), vec(-1.0, 0.0), vec(1.0, 0.0), vec(1.0, 0.0)]
+    let wedge_shape = world.hull_shape(wedge, points[0..5], radius: 0.1, options: ShapeOptions.new(category: 4))?
+    let player = world.body(BodyType.Dynamic, vec(0.0, 3.0))?
+    let player_shape = world.capsule_shape(
+        player,
+        vec(0.0, -0.5),
+        vec(0.0, 0.5),
+        0.25,
+        options: ShapeOptions.new(category: 8),
+    )?
+
+    // Compare hit identity, world-space points, fractions and normals, including
+    // both sides of the same line and a translated body's rounded triangle.
+    let mut expected = reference.trim().lines()
+    check_hit(
+        world.ray(vec(1.0, 2.0), vec(0.0, -4.0), filter: QueryFilter.new(mask: 2))?.unwrap(),
+        floor_shape,
+        expected.next().unwrap(),
+    )
+    check_hit(
+        world.ray(vec(1.0, -2.0), vec(0.0, 4.0), filter: QueryFilter.new(mask: 2))?.unwrap(),
+        floor_shape,
+        expected.next().unwrap(),
+    )
+    check_hit(
+        world.ray(vec(8.0, 4.0), vec(0.0, -4.0), filter: QueryFilter.new(mask: 4))?.unwrap(),
+        wedge_shape,
+        expected.next().unwrap(),
+    )
+    check_hit(
+        world.ray(vec(-2.0, 3.0), vec(4.0, 0.0), filter: QueryFilter.new(mask: 8))?.unwrap(),
+        player_shape,
+        expected.next().unwrap(),
+    )
+    assert(world.ray(vec(8.0, 4.0), vec(0.0, -4.0), filter: QueryFilter.new(mask: 2))?.is_none())
+
+    // These are rejected at the safe boundary, before native code asserts or
+    // silently replaces the requested geometry.
+    let origin = vec(0.0, 0.0)
+    let one = vec(1.0, 0.0)
+    let triangle = [origin, one, vec(0.0, 1.0)]
+    let too_few = [origin, one]
+    let too_many = [origin; 9]
+    let collinear = [origin, one, vec(2.0, 0.0)]
+    let nonfinite = [origin, one, vec(f32.NAN, 1.0)]
+    assert(invalid_argument(world.segment_shape(floor, origin, origin)))
+    assert(invalid_argument(world.segment_shape(floor, origin, vec(0.005, 0.0))))
+    assert(invalid_argument(world.segment_shape(floor, origin, vec(f32.INFINITY, 0.0))))
+    assert(invalid_argument(world.capsule_shape(player, origin, vec(0.004, 0.0), 0.25)))
+    assert(invalid_argument(world.capsule_shape(player, origin, one, f32.NAN)))
+    assert(invalid_argument(world.capsule_shape(player, origin, one, 0.25, material: Material.new(density: -1.0))))
+    assert(invalid_argument(world.hull_shape(wedge, too_few[0..2])))
+    assert(invalid_argument(world.hull_shape(wedge, too_many[0..9])))
+    assert(invalid_argument(world.hull_shape(wedge, collinear[0..3])))
+    assert(invalid_argument(world.hull_shape(wedge, nonfinite[0..3])))
+    assert(invalid_argument(world.hull_shape(wedge, triangle[0..3], radius: -0.1)))
+
+    let mut other = unsafe { World.open_path(library, origin)? }
+    let foreign = other.body(BodyType.Static, origin)?
+    assert(invalid_handle(world.segment_shape(foreign, origin, one)))
+    assert(invalid_handle(world.capsule_shape(foreign, origin, one, 0.25)))
+    assert(invalid_handle(world.hull_shape(foreign, triangle[0..3])))
+
+    let mut contact = false
+    for _ in 0..180 {
+        world.step(1.0 / 60.0, 4)?
+        for event in world.contacts()?.iter() {
+            if let Contact.Begin(a, b) = event {
+                contact = contact || (a == floor_shape && b == player_shape) || (a == player_shape && b == floor_shape)
+            }
+        }
+    }
+    assert(contact)
+    let end = world.body_position(player)?
+    let mut expected_position = expected.next().unwrap().trim().split(" ")
+    near(end.x, expected_position.next().unwrap())
+    near(end.y, expected_position.next().unwrap())
+    assert(expected_position.next().is_none())
+    assert(expected.next().is_none())
+
+    world.remove_body(wedge)?
+    assert(invalid_handle(world.hull_shape(wedge, triangle[0..3])))
+    assert(world.remove_shape(wedge_shape).is_err())
+    assert(world.ray(vec(8.0, 4.0), vec(0.0, -4.0), filter: QueryFilter.new(mask: 4))?.is_none())
+    world.remove_shape(floor_shape)?
+    assert(world.remove_shape(floor_shape).is_err())
+    assert(world.ray(vec(1.0, 2.0), vec(0.0, -4.0), filter: QueryFilter.new(mask: 2))?.is_none())
+    Result.Ok(())
+}
+
+fn invalid_argument(value: Result<ShapeId, BoxError>): bool {
+    if let Result.Err(BoxError.InvalidArgument) = value {
+        true
+    } else {
+        false
+    }
+}
+
+fn invalid_handle(value: Result<ShapeId, BoxError>): bool {
+    if let Result.Err(BoxError.InvalidHandle) = value {
+        true
+    } else {
+        false
+    }
+}
+
+fn check_hit(hit: Hit, shape: ShapeId, expected: str) {
+    assert_eq(hit.shape, shape)
+    let mut values = expected.trim().split(" ")
+    near(hit.fraction, values.next().unwrap())
+    near(hit.position.x, values.next().unwrap())
+    near(hit.position.y, values.next().unwrap())
+    near(hit.normal.x, values.next().unwrap())
+    near(hit.normal.y, values.next().unwrap())
+    assert(values.next().is_none())
+}
+
+fn near(actual: f32, expected: str) {
+    let wanted = f32.parse(expected).unwrap()
+    assert((actual - wanted).abs() <= 0.00001)
+}

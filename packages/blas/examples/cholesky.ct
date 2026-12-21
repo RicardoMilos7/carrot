@@ -1,0 +1,18 @@
+use blas.{Blas, Layout, Matrix, Order, Triangle}
+
+fn main(): Result<()> {
+    // The target default uses Accelerate on macOS, or an installed BLAS
+    // and LAPACKE provider on Linux/Windows. Column-major avoids a copy
+    // wherever the underlying factorization expects this storage order.
+    let blas = Blas.open()?
+    let layout = Layout.compact(2, 2, Order.ColumnMajor)?
+    let mut factor = Matrix<f64>.from_list(layout, List.from([4.0, 2.0, 2.0, 3.0]))?
+    blas.potrf(Triangle.Lower, &mut factor)?
+    let mut rhs = Matrix<f64>.from_list(Layout.compact(2, 1, Order.ColumnMajor)?, List.from([8.0, 8.0]))?
+    blas.potrs(Triangle.Lower, &factor, &mut rhs)?
+    let first = rhs.get(0, 0).unwrap()
+    let second = rhs.get(1, 0).unwrap()
+    assert((first - 1.0).abs() < 1e-12 && (second - 2.0).abs() < 1e-12)
+    println("solution: {first:.3}, {second:.3}")
+    Result.Ok(())
+}

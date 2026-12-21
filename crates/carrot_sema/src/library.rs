@@ -321,13 +321,19 @@ pub(crate) fn save(
         interface_hash,
         implementation_hash,
         modules,
-        extra: match keep_state {
-            true => vec![(format::INPUTS, Encoder::encode(FileId(0), &inputs)), (format::CHECKED, state.to_vec())],
-            false => vec![(format::INPUTS, Encoder::encode(FileId(0), &inputs))],
-        },
+        extra: vec![(format::INPUTS, Encoder::encode(FileId(0), &inputs))],
     };
-    let bytes = format::write(&data);
-    let _ = store(&path, |staged| std::fs::write(staged, &bytes).map_err(|e| e.to_string()));
+    let checked = [(format::CHECKED, state)];
+    let sections = if keep_state { checked.as_slice() } else { &[] };
+    let _ = store(&path, |staged| {
+        std::fs::File::create(staged)
+            .and_then(|file| {
+                let mut file = std::io::BufWriter::new(file);
+                format::write_to(&data, &mut file, sections)?;
+                std::io::Write::flush(&mut file)
+            })
+            .map_err(|e| e.to_string())
+    });
     state
 }
 

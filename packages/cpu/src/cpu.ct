@@ -1,0 +1,696 @@
+//! Conservative target baseline and native CPU capabilities.
+priv use std.target.{Arch, Os, arch, os}
+priv use std.thread
+
+use arm_identity_linux.ArmCoreIdentity
+priv use arm_identity_linux.linux_arm_identities
+priv use identity_windows.windows_identity
+
+use topology.{CacheInfo, CacheKind, CoreClass, Topology}
+priv use topology.linux_topology
+priv use topology_macos.{mac_text, mac_topology}
+priv use topology_windows.windows_topology
+priv use x86.native_x86
+
+/// A processor capability confirmed by native detection and OS reports.
+///
+/// ```
+/// use cpu
+/// let f = cpu.Feature.Avx2
+/// assert(f != cpu.Feature.Neon)
+/// ```
+enum Feature : Copy, Clone, Eq, Debug {
+    Sse2,
+    Sse3,
+    Ssse3,
+    Sse41,
+    Sse42,
+    Popcnt,
+    Avx,
+    Avx2,
+    Fma,
+    Bmi1,
+    Bmi2,
+    Avx512F,
+    Avx512Bw,
+    Avx512Dq,
+    Avx512Vl,
+    Avx512Vnni,
+    Aes,
+    Pclmulqdq,
+    Sha,
+    Rdrand,
+    Rdseed,
+    Neon,
+    Pmull,
+    Sha1,
+    Sha2,
+    Sha3,
+    Sha512,
+    Crc32,
+    Lse,
+    DotProduct,
+    Fp16,
+    Sve,
+    Sve2,
+}
+
+/// Processor identity, feature flags, available parallelism and optional system topology.
+///
+/// ```
+/// use cpu
+/// let info = cpu.info()
+/// assert(info.logical_cores >= 1)
+/// ```
+struct CpuInfo {
+    logical_cores: usize,
+    vendor: Option<String>,
+    brand: Option<String>,
+    family: Option<u32>,
+    model: Option<u32>,
+    stepping: Option<u32>,
+    arm_implementer: Option<u32>,
+    arm_part: Option<u32>,
+    /// Per-logical-CPU identities on Linux Arm64, in ascending ID order.
+    /// Empty when the OS does not expose a compatible indexed report.
+    arm_cores: List<ArmCoreIdentity>,
+    topology: Topology,
+    features: List<Feature>,
+}
+
+CpuInfo {
+    /// Test a feature without re-running discovery.
+    ///
+    /// ```
+    /// use cpu
+    /// let info = cpu.info()
+    /// if cpu.compiled_with(cpu.Feature.Sse2) { assert(info.has(cpu.Feature.Sse2)) }
+    /// ```
+    fn has(&self, feature: Feature): bool {
+        self.features.contains(&feature)
+    }
+}
+
+c {
+    priv fn getauxval(kind: usize): usize
+    priv fn sysctlbyname(name: CPtr<CChar>, out: CPtr<CVoid>, size: CPtr<usize>, value: CPtr<CVoid>, length: usize): i32
+    priv fn IsProcessorFeaturePresent(feature: u32): i32
+}
+
+/// Whether Carrot's target baseline already assumes the feature.
+///
+/// ```
+/// use cpu
+/// use std.target.{Arch, arch}
+/// assert_eq(cpu.compiled_with(cpu.Feature.Sse2), arch == Arch.X86_64)
+/// ```
+fn compiled_with(feature: Feature): bool {
+    (arch == Arch.X86_64 && feature == Feature.Sse2) || (arch == Arch.Aarch64 && feature == Feature.Neon)
+}
+
+priv fn empty_info(architecture: Arch, count: usize): CpuInfo {
+    let mut features = List<Feature>.new()
+    if architecture == Arch.X86_64 {
+        features.push(Feature.Sse2)
+    } else if architecture == Arch.Aarch64 {
+        features.push(Feature.Neon)
+    }
+    CpuInfo {
+        logical_cores: count,
+        vendor: Option.None,
+        brand: Option.None,
+        family: Option.None,
+        model: Option.None,
+        stepping: Option.None,
+        arm_implementer: Option.None,
+        arm_part: Option.None,
+        arm_cores: List.new(),
+        topology: Topology.empty(),
+        features,
+    }
+}
+
+priv fn push_feature(items: &mut List<Feature>, feature: Feature, enabled: bool) {
+    if enabled && !items.contains(&feature) {
+        items.push(feature)
+    }
+}
+
+priv fn flag_feature(token: str): Option<Feature> {
+    let feature = match token {
+        "sse2" => Feature.Sse2,
+        "pni" | "sse3" => Feature.Sse3,
+        "ssse3" => Feature.Ssse3,
+        "sse4_1" => Feature.Sse41,
+        "sse4_2" => Feature.Sse42,
+        "popcnt" => Feature.Popcnt,
+        "avx" => Feature.Avx,
+        "avx2" => Feature.Avx2,
+        "fma" => Feature.Fma,
+        "bmi1" => Feature.Bmi1,
+        "bmi2" => Feature.Bmi2,
+        "avx512f" => Feature.Avx512F,
+        "avx512bw" => Feature.Avx512Bw,
+        "avx512dq" => Feature.Avx512Dq,
+        "avx512vl" => Feature.Avx512Vl,
+        "avx512_vnni" | "avx512vnni" => Feature.Avx512Vnni,
+        "aes" => Feature.Aes,
+        "pclmulqdq" => Feature.Pclmulqdq,
+        "sha_ni" => Feature.Sha,
+        "rdrand" => Feature.Rdrand,
+        "rdseed" => Feature.Rdseed,
+        "asimd" | "neon" => Feature.Neon,
+        "pmull" => Feature.Pmull,
+        "sha1" => Feature.Sha1,
+        "sha2" => Feature.Sha2,
+        "sha3" => Feature.Sha3,
+        "sha512" => Feature.Sha512,
+        "crc32" => Feature.Crc32,
+        "atomics" => Feature.Lse,
+        "asimddp" => Feature.DotProduct,
+        "asimdhp" => Feature.Fp16,
+        "sve" => Feature.Sve,
+        "sve2" => Feature.Sve2,
+        _ => return Option.None,
+    }
+    Option.Some(feature)
+}
+
+priv fn parse_linux(text: str, architecture: Arch, count: usize, identity: bool = true): CpuInfo {
+    let mut result = empty_info(architecture, count)
+    let mut shared = List<Feature>.new()
+    let mut found = false
+    for line in text.split_char('\n') {
+        if let Option.Some(delimiter) = line.find(':') {
+            let key = line[0..delimiter].trim()
+            let value = line[delimiter + 1..line.len()].trim()
+            match key {
+                "vendor_id" => {
+                    if result.vendor.is_none() {
+                        result.vendor = Option.Some(value.to_string())
+                    }
+                }
+                "model name" | "Processor" => {
+                    if result.brand.is_none() {
+                        result.brand = Option.Some(value.to_string())
+                    }
+                }
+                "cpu family" => {
+                    if result.family.is_none() {
+                        result.family = u32.parse(value).ok()
+                    }
+                }
+                "model" => {
+                    if result.model.is_none() {
+                        result.model = u32.parse(value).ok()
+                    }
+                }
+                "stepping" => {
+                    if result.stepping.is_none() {
+                        result.stepping = u32.parse(value).ok()
+                    }
+                }
+                "flags" | "Features" => {
+                    let mut common = List<Feature>.new()
+                    for token in value.split_whitespace() {
+                        if let Option.Some(feature) = flag_feature(token) {
+                            push_feature(&mut common, feature, !found || shared.contains(&feature))
+                        }
+                    }
+                    shared = common
+                    found = true
+                }
+                _ => {}
+            }
+        }
+    }
+    for feature in shared {
+        push_feature(&mut result.features, feature, true)
+    }
+    if architecture == Arch.Aarch64 && identity {
+        if let Option.Some((implementer, part, cores)) = linux_arm_identities(text) {
+            result.arm_implementer = implementer
+            result.arm_part = part
+            result.arm_cores = cores
+            if result.vendor.is_none() {
+                result.vendor = implementer.map(|id| format("0x{id:02x}"))
+            }
+        }
+    }
+    result
+}
+
+priv fn linux_arm(features: &mut List<Feature>) {
+    let first = unsafe { getauxval(16) } as u64
+    let second = unsafe { getauxval(26) } as u64
+    decode_linux_hwcap(features, first, second)
+}
+
+priv fn decode_linux_hwcap(features: &mut List<Feature>, first: u64, second: u64) {
+    for item in [
+        (Feature.Neon, 1),
+        (Feature.Aes, 3),
+        (Feature.Pmull, 4),
+        (Feature.Sha1, 5),
+        (Feature.Sha2, 6),
+        (Feature.Crc32, 7),
+        (Feature.Lse, 8),
+        (Feature.DotProduct, 20),
+        (Feature.Sha3, 17),
+        (Feature.Sha512, 21),
+        (Feature.Sve, 22),
+    ] {
+        push_feature(features, item.0, first & (1 << item.1) != 0)
+    }
+    // FP16 requires both scalar and ASIMD half precision. SVE2 builds on SVE.
+    push_feature(features, Feature.Fp16, first & 0x600 == 0x600)
+    push_feature(features, Feature.Sve2, first & (1 << 22) != 0 && second & 2 != 0)
+}
+
+priv fn mac_word(key: str): Option<u32> {
+    if os == Os.MacOs {
+        let name = CString.from(key)
+        let mut value: u32 = 0
+        let mut size: usize = 4
+        let status = unsafe {
+            sysctlbyname(name.as_ptr(), (&mut value) as CPtr<CVoid>, (&mut size) as CPtr<usize>, CPtr.null(), 0)
+        }
+        if status == 0 && size == 4 {
+            return Option.Some(value)
+        }
+    }
+    Option.None
+}
+
+priv fn mac_features<F: Fn(str): Option<u32>>(features: &mut List<Feature>, read: F) {
+    for item in [
+        (Feature.Aes, "hw.optional.arm.FEAT_AES"),
+        (Feature.Pmull, "hw.optional.arm.FEAT_PMULL"),
+        (Feature.Sha1, "hw.optional.arm.FEAT_SHA1"),
+        (Feature.Sha2, "hw.optional.arm.FEAT_SHA256"),
+        (Feature.Crc32, "hw.optional.armv8_crc32"),
+        (Feature.DotProduct, "hw.optional.arm.FEAT_DotProd"),
+        (Feature.Sve, "hw.optional.arm.FEAT_SVE"),
+        (Feature.Sve2, "hw.optional.arm.FEAT_SVE2"),
+    ] {
+        push_feature(features, item.0, read(item.1).unwrap_or(0) == 1)
+    }
+    // Apple's documented legacy aliases have the same meaning. A modern
+    // selector's explicit zero must override a conflicting legacy value.
+    for item in [
+        (Feature.Sha3, "hw.optional.arm.FEAT_SHA3", "hw.optional.armv8_2_sha3"),
+        (Feature.Sha512, "hw.optional.arm.FEAT_SHA512", "hw.optional.armv8_2_sha512"),
+        (Feature.Lse, "hw.optional.arm.FEAT_LSE", "hw.optional.armv8_1_atomics"),
+        (Feature.Fp16, "hw.optional.arm.FEAT_FP16", "hw.optional.neon_fp16"),
+    ] {
+        let available = match read(item.1) {
+            Option.Some(value) => value,
+            Option.None => read(item.2).unwrap_or(0),
+        }
+        push_feature(features, item.0, available == 1)
+    }
+}
+
+priv fn windows_features(features: &mut List<Feature>) {
+    let numbers: [(Feature, u32); 11] = [
+        (Feature.Aes, 30),
+        (Feature.Sha1, 30),
+        (Feature.Sha2, 30),
+        (Feature.Crc32, 31),
+        (Feature.Lse, 34),
+        (Feature.DotProduct, 43),
+        (Feature.Sve, 46),
+        (Feature.Sve2, 47),
+        (Feature.Sha3, 64),
+        (Feature.Sha512, 65),
+        (Feature.Fp16, 67),
+    ]
+    for item in numbers {
+        push_feature(features, item.0, unsafe { IsProcessorFeaturePresent(item.1) != 0 })
+    }
+}
+
+/// Read the process-visible CPU capability snapshot. Store the result when querying often.
+///
+/// ```
+/// use cpu
+/// let snapshot = cpu.info()
+/// assert(snapshot.logical_cores >= 1)
+/// ```
+fn info(): CpuInfo {
+    detect(true)
+}
+
+priv fn detect(with_topology: bool): CpuInfo {
+    if os == Os.Wasi || os == Os.Browser {
+        return empty_info(arch, 1)
+    }
+    let count = thread.available_parallelism()
+    let mut out = empty_info(arch, count)
+    if os == Os.Linux {
+        let mut kernel_flags_known = false
+        if let Result.Ok(text) = read_to_string("/proc/cpuinfo") {
+            out = parse_linux(text.as_str(), arch, count, identity: with_topology)
+            for line in text.as_str().split_char('\n') {
+                if let Option.Some(index) = line.find(':') {
+                    if line[0..index].trim() == "flags" {
+                        kernel_flags_known = true
+                        break
+                    }
+                }
+            }
+        }
+        if arch == Arch.X86_64 {
+            native_x86(&mut out, kernel_flags_known)
+        }
+        if with_topology {
+            out.topology = linux_topology("/sys/devices/system/cpu", |path| read_to_string(path).ok())
+        }
+        if arch == Arch.Aarch64 {
+            // The Linux ELF capability words describe features enabled for
+            // this process. Do not mix in textual per-core observations.
+            out.features.clear()
+            out.features.push(Feature.Neon)
+            linux_arm(&mut out.features)
+        }
+    } else if os == Os.MacOs {
+        out.brand = mac_text("machdep.cpu.brand_string")
+        out.vendor = mac_text("machdep.cpu.vendor")
+        if arch == Arch.X86_64 {
+            native_x86(&mut out, false)
+        } else {
+            mac_features(&mut out.features, mac_word)
+        }
+        if with_topology {
+            out.topology = mac_topology()
+        }
+    } else if os == Os.Windows {
+        if arch == Arch.X86_64 {
+            native_x86(&mut out, false)
+        } else {
+            windows_features(&mut out.features)
+        }
+        if with_topology {
+            windows_identity(&mut out)
+            out.topology = windows_topology()
+        }
+    }
+    out
+}
+
+// Only plain data is stored globally. The runtime initialization lock guards
+// both words; it is never held across discovery, allocation, or a yield.
+priv static mut FEATURE_MASK: u64 = 0
+priv static mut FEATURES_PROBING: bool = false
+priv const FEATURES_READY: u64 = 1 << 63
+
+priv const FEATURE_ORDER: [Feature; 33] = [
+    Feature.Sse2,
+    Feature.Sse3,
+    Feature.Ssse3,
+    Feature.Sse41,
+    Feature.Sse42,
+    Feature.Popcnt,
+    Feature.Avx,
+    Feature.Avx2,
+    Feature.Fma,
+    Feature.Bmi1,
+    Feature.Bmi2,
+    Feature.Avx512F,
+    Feature.Avx512Bw,
+    Feature.Avx512Dq,
+    Feature.Avx512Vl,
+    Feature.Avx512Vnni,
+    Feature.Aes,
+    Feature.Pclmulqdq,
+    Feature.Sha,
+    Feature.Rdrand,
+    Feature.Rdseed,
+    Feature.Neon,
+    Feature.Pmull,
+    Feature.Sha1,
+    Feature.Sha2,
+    Feature.Sha3,
+    Feature.Sha512,
+    Feature.Crc32,
+    Feature.Lse,
+    Feature.DotProduct,
+    Feature.Fp16,
+    Feature.Sve,
+    Feature.Sve2,
+]
+
+priv fn feature_bit(feature: Feature): u64 {
+    let index: u32 = match feature {
+        Feature.Sse2 => 0,
+        Feature.Sse3 => 1,
+        Feature.Ssse3 => 2,
+        Feature.Sse41 => 3,
+        Feature.Sse42 => 4,
+        Feature.Popcnt => 5,
+        Feature.Avx => 6,
+        Feature.Avx2 => 7,
+        Feature.Fma => 8,
+        Feature.Bmi1 => 9,
+        Feature.Bmi2 => 10,
+        Feature.Avx512F => 11,
+        Feature.Avx512Bw => 12,
+        Feature.Avx512Dq => 13,
+        Feature.Avx512Vl => 14,
+        Feature.Avx512Vnni => 15,
+        Feature.Aes => 16,
+        Feature.Pclmulqdq => 17,
+        Feature.Sha => 18,
+        Feature.Rdrand => 19,
+        Feature.Rdseed => 20,
+        Feature.Neon => 21,
+        Feature.Pmull => 22,
+        Feature.Sha1 => 23,
+        Feature.Sha2 => 24,
+        Feature.Sha3 => 25,
+        Feature.Sha512 => 26,
+        Feature.Crc32 => 27,
+        Feature.Lse => 28,
+        Feature.DotProduct => 29,
+        Feature.Fp16 => 30,
+        Feature.Sve => 31,
+        Feature.Sve2 => 32,
+    }
+    (1 as u64) << index
+}
+
+priv fn cached_features(): u64 {
+    if os == Os.Wasi || os == Os.Browser {
+        return 0
+    }
+    loop {
+        unsafe { __spin_lock() }
+        let mask = unsafe { FEATURE_MASK }
+        if mask & FEATURES_READY != 0 {
+            unsafe { __spin_unlock() }
+            return mask
+        }
+        let probing = unsafe { FEATURES_PROBING }
+        if probing {
+            unsafe { __spin_unlock() }
+            thread.yield_now()
+        } else {
+            unsafe {
+                FEATURES_PROBING = true
+                __spin_unlock()
+            }
+            let discovered = detect(false)
+            let mut ready = FEATURES_READY
+            for feature in discovered.features.as_slice() {
+                ready |= feature_bit(feature)
+            }
+            unsafe {
+                __spin_lock()
+                FEATURE_MASK = ready
+                __spin_unlock()
+            }
+            return ready
+        }
+    }
+}
+
+/// Return whether native discovery can confirm a feature is usable.
+///
+/// ```
+/// use cpu
+/// if cpu.compiled_with(cpu.Feature.Neon) { assert(cpu.has(cpu.Feature.Neon)) }
+/// ```
+fn has(feature: Feature): bool {
+    compiled_with(feature) || cached_features() & feature_bit(feature) != 0
+}
+
+/// List the features this package can confirm for the host.
+///
+/// ```
+/// use cpu
+/// let flags = cpu.features()
+/// if cpu.compiled_with(cpu.Feature.Sse2) { assert(flags.contains(&cpu.Feature.Sse2)) }
+/// ```
+fn features(): List<Feature> {
+    let available = cached_features()
+    let mut flags = List<Feature>.new()
+    for feature in FEATURE_ORDER {
+        if compiled_with(feature) || available & feature_bit(feature) != 0 {
+            flags.push(feature)
+        }
+    }
+    flags
+}
+
+test "Linux cpuinfo flags intersect across CPUs and do not match substrings" {
+    let fixture = "vendor_id: AuthenticAMD\nmodel name: fixture\ncpu family: 25\nmodel: 97\nstepping: 1\nflags: sse2 pni avx avx2 no_avx512f\n\nflags: sse2 pni avx\n"
+    let cpu = parse_linux(fixture, Arch.X86_64, 2)
+    assert(cpu.has(Feature.Sse3))?
+    assert(cpu.has(Feature.Avx))?
+    assert(!cpu.has(Feature.Avx2))?
+    assert(!cpu.has(Feature.Avx512F))?
+    assert_eq(cpu.family, Option.Some(25))?
+    assert_eq(cpu.model, Option.Some(97))?
+}
+
+test "ARM CPU implementer and part parse hex without inferring identity" {
+    let fixture = "CPU implementer: 0x41\nCPU part: 0xd0c\nFeatures: asimd atomics\n"
+    let cpu = parse_linux(fixture, Arch.Aarch64, 1)
+    assert_eq(cpu.arm_implementer, Option.Some(0x41))?
+    assert_eq(cpu.arm_part, Option.Some(0xd0c))?
+    assert(cpu.has(Feature.Lse))?
+    assert(cpu.arm_cores.is_empty())?
+}
+
+test "host reports its architecture baseline and logical count" {
+    let host = info()
+    assert(host.logical_cores >= 1)?
+    assert(compiled_with(Feature.Sse2) == (arch == Arch.X86_64))?
+    assert(compiled_with(Feature.Neon) == (arch == Arch.Aarch64))?
+    if compiled_with(Feature.Sse2) {
+        assert(host.has(Feature.Sse2))?
+    }
+    if compiled_with(Feature.Neon) {
+        assert(host.has(Feature.Neon))?
+    }
+}
+
+test "synthetic AArch64 HWCAP words guard mixed FP16 and SVE2 announcements" {
+    let mut features = List<Feature>.new()
+    decode_linux_hwcap(&mut features, 0x100607fa, 2)
+    assert(features.contains(&Feature.Neon))?
+    assert(features.contains(&Feature.Aes))?
+    assert(features.contains(&Feature.Pmull))?
+    assert(features.contains(&Feature.Fp16))?
+    assert(!features.contains(&Feature.Sve2))?
+    let mut optional = List<Feature>.new()
+    decode_linux_hwcap(&mut optional, 0x00620400, 2)
+    assert(optional.contains(&Feature.Sve))?
+    assert(optional.contains(&Feature.Sve2))?
+    assert(optional.contains(&Feature.Sha3))?
+    assert(optional.contains(&Feature.Sha512))?
+    assert(!optional.contains(&Feature.Fp16))?
+}
+
+test "feature cache covers every flag and independent thread queries agree" {
+    let mut all: u64 = 0
+    for feature in FEATURE_ORDER {
+        let bit = feature_bit(feature)
+        assert(all & bit == 0)?
+        all |= bit
+    }
+    assert_eq(all.count_ones(), 33)?
+    if os == Os.Linux || os == Os.MacOs || os == Os.Windows {
+        let first = thread.spawn(|| features())
+        let second = thread.spawn(|| features())
+        let flags = first.join()
+        assert_eq(flags, second.join())?
+        assert(!flags.is_empty())?
+        for feature in FEATURE_ORDER {
+            assert_eq(has(feature), flags.contains(&feature))?
+        }
+    }
+}
+
+test "Apple M1 Pro sysctl sample reports the documented CRC32 selector" {
+    let source: str = embed("fixtures/apple-m1-pro-sysctl.txt")
+    let mut features = List<Feature>.new()
+    mac_features(&mut features, |key| {
+        for line in source.split_char('\n') {
+            if let Option.Some(colon) = line.find(':') {
+                if line[0..colon] == key {
+                    return u32.parse(line[colon + 1..line.len()].trim()).ok()
+                }
+            }
+        }
+        Option.None
+    })
+    for capability in [
+        Feature.Aes,
+        Feature.Crc32,
+        Feature.DotProduct,
+        Feature.Fp16,
+        Feature.Lse,
+        Feature.Pmull,
+        Feature.Sha1,
+        Feature.Sha2,
+        Feature.Sha3,
+        Feature.Sha512,
+    ] {
+        assert(features.contains(&capability))?
+    }
+    assert_eq(features.len(), 10)?
+}
+
+test "Darwin instruction aliases never override an explicitly disabled capability" {
+    let mut features = List<Feature>.new()
+    mac_features(&mut features, |key| match key {
+        "hw.optional.arm.FEAT_LSE" => Option.Some(0),
+        "hw.optional.armv8_1_atomics" | "hw.optional.neon_fp16" | "hw.optional.armv8_2_sha512" => Option.Some(1),
+        "hw.optional.armv8_2_sha3" => Option.Some(2),
+        _ => Option.None,
+    })
+    assert_eq(features, List.from([Feature.Sha512, Feature.Fp16]))?
+}
+
+test "AWS Graviton3 cpuinfo sample preserves the reported Arm implementer and part" {
+    let source: str = embed("fixtures/aws-graviton3-cpuinfo.txt")
+    let captured = parse_linux(source, Arch.Aarch64, 1)
+    assert_eq(captured.arm_implementer, Option.Some(0x41))?
+    assert_eq(captured.arm_part, Option.Some(0xd40))?
+    assert_eq(captured.arm_cores, List.from([
+            ArmCoreIdentity { logical_cpu: 0, implementer: Option.Some(0x41), part: Option.Some(0xd40) },
+        ]))?
+    assert(captured.brand.is_none())?
+    // This is a replay of textual kernel observations, not the process's
+    // ELF HWCAP words. Native dispatch continues to require getauxval.
+    assert(captured.has(Feature.Sve))?
+    assert(!captured.has(Feature.Sve2))?
+}
+
+test "AWS measured HWCAP reference separates Graviton SVE and SVE2 generations" {
+    let source: str = embed("fixtures/aws-graviton-linux-hwcap.txt")
+    let mut rows: usize = 0
+    for line in source.split_char('\n') {
+        if line.starts_with("#") || line.is_empty() {
+            continue
+        }
+        let mut fields = line.split_whitespace()
+        let _ = fields.next().unwrap() // generation label
+        let hwcap = u64.parse_radix(fields.next().unwrap(), 16)?
+        let hwcap2 = u64.parse_radix(fields.next().unwrap(), 16)?
+        let count = usize.parse(fields.next().unwrap())?
+        let sve = fields.next().unwrap() == "1"
+        let sve2 = fields.next().unwrap() == "1"
+        assert(fields.next().is_none())?
+        let mut detected = List<Feature>.new()
+        decode_linux_hwcap(&mut detected, hwcap, hwcap2)
+        assert_eq(detected.len(), count)?
+        assert(detected.contains(&Feature.Neon))?
+        assert(detected.contains(&Feature.Crc32))?
+        assert_eq(detected.contains(&Feature.Sve), sve)?
+        assert_eq(detected.contains(&Feature.Sve2), sve2)?
+        rows += 1
+    }
+    assert_eq(rows, 4)?
+}

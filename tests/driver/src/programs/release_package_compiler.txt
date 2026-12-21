@@ -1,0 +1,47 @@
+#!/bin/sh
+# A fake compiler for check_release. It uses no external services.
+set -eu
+[ -s "$CARROT_STD_CACHE_DIR/compiler" ]
+if [ "${CARROT_MAKE_BUNDLE:-}" != 1 ]; then
+    printf warmed > "$CARROT_STD_CACHE_DIR/std-marker"
+    exit 0
+fi
+[ "$(cat "$CARROT_STD_CACHE_DIR/std-marker")" = warmed ]
+case "$*" in
+    'build bundle.ct -o bundle') profile=dev; source=bundle.ct ;;
+    'build --release bundle.ct -o bundle') profile=optimized; source=bundle.ct ;;
+    'test bundle_test.ct') profile=test; source=bundle_test.ct ;;
+    *) exit 2 ;;
+esac
+grep -qx 'use sample' "$source"
+case "$CARROT_PACKAGES" in
+    */failure-official)
+        [ "$profile" != optimized ] || exit 17
+        ;;
+    */parallel-official)
+        case "$profile" in
+            optimized)
+                case "$CARROT_STD_CACHE_DIR" in */optimized/lib/carrot) ;; *) exit 3 ;; esac
+                peer=dev
+                ;;
+            dev)
+                case "$CARROT_STD_CACHE_DIR" in */optimized/lib/carrot) exit 3 ;; esac
+                peer=optimized
+                ;;
+            test) peer='' ;;
+        esac
+        if [ -n "$peer" ]; then
+            # A bounded barrier proves that the two workers really overlap.
+            touch "$CARROT_PACKAGES/$profile-running"
+            i=0
+            while [ ! -f "$CARROT_PACKAGES/$peer-running" ] && [ "$i" -lt 100 ]; do
+                sleep 0.05
+                i=$((i + 1))
+            done
+            [ -f "$CARROT_PACKAGES/$peer-running" ]
+        fi
+        ;;
+esac
+mkdir -p "$CARROT_STD_CACHE_DIR/libraries"
+printf stable > "$CARROT_STD_CACHE_DIR/libraries/shared.ctlib"
+printf '%s' "$profile" > "$CARROT_STD_CACHE_DIR/libraries/$profile.code"

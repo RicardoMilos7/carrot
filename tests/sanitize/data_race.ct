@@ -5,7 +5,26 @@ c {
     fn free(p: CPtr<CVoid>)
 }
 
-fn bump(address: usize) {
+struct Rendezvous {
+    ready: AtomicUsize,
+    finished: AtomicUsize,
+}
+
+fn meet(counter: &AtomicUsize) {
+    let _ = counter.fetch_add(1)
+    while counter.load() != 2 {
+        thread.yield_now()
+    }
+}
+
+fn bump(address: usize, rendezvous: Shared<Rendezvous>) {
+    // Both workers must start before either access, and neither can run thread
+    // cleanup before both have accessed the cell. Otherwise a fast first worker
+    // can finish while main is still setting up the second, and runtime locks
+    // can accidentally order the two accesses. Separate counters only order
+    // setup before the race and cleanup after it, never one worker's write
+    // before the other's.
+    meet(&rendezvous.get().ready)
     let mut i = 0
     while i < 1000 {
         unsafe {
@@ -14,19 +33,18 @@ fn bump(address: usize) {
         }
         i = i + 1
     }
+    meet(&rendezvous.get().finished)
 }
 
 fn main() {
     let address = unsafe { malloc(8) as usize }
-    unsafe {
-        *(address as CPtr<i64>) = 0
-    }
-    let first = thread.spawn(|| bump(address))
-    let second = thread.spawn(|| bump(address))
+    unsafe { *(address as CPtr<i64>) = 0 }
+    let rendezvous = Shared.new(Rendezvous { ready: AtomicUsize.new(0), finished: AtomicUsize.new(0) })
+    let other = rendezvous.clone()
+    let first = thread.spawn(|| bump(address, rendezvous))
+    let second = thread.spawn(|| bump(address, other))
     first.join()
     second.join()
-    unsafe {
-        free(address as CPtr<CVoid>)
-    }
+    unsafe { free(address as CPtr<CVoid>) }
     println("finished")
 }

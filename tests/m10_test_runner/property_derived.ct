@@ -1,0 +1,77 @@
+//@ carrot-test passed=5 failed=0
+
+use std.testing.{Arbitrary, Gen}
+
+struct Sample : Arbitrary, Clone, Debug {
+    count: u8,
+    values: List<i32>,
+    label: String,
+}
+
+struct WithoutClone : Arbitrary {
+    count: u8,
+}
+
+enum Choice : Arbitrary, Clone, Debug {
+    Empty,
+    Pair(i32, bool),
+    Text { content: String },
+}
+
+#[property(cases: 48)]
+test "constructor properties for reflected structs" (sample: Sample) {
+    assert(sample.values.len() <= 12)?
+    assert(sample.label.len() <= 16)?
+}
+
+#[property(cases: 48)]
+test "constructor properties for reflected enums" (choice: Choice) {
+    match choice {
+        Choice.Empty => {}
+        Choice.Pair(_, _) => {}
+        Choice.Text { content } => assert(content.len() <= 16)?,
+    }
+}
+
+test "all reflected enum shapes generated deterministically" {
+    let mut gen = Gen.from_seed(7)
+    let mut flags: u8 = 0
+    for _i in 0..96 {
+        match Choice.arbitrary(&mut gen) {
+            Choice.Empty => flags = flags | 1,
+            Choice.Pair(_, _) => flags = flags | 2,
+            Choice.Text { content: _ } => flags = flags | 4,
+        }
+    }
+    assert_eq(flags, 7)?
+}
+
+test "default record shrinking changes one field at a time" {
+    let source = Sample { count: 8, values: List.from([3]), label: "abc".to_string() }
+    let candidates = source.shrink()
+    assert(candidates.len() > 3)?
+    assert_eq(candidates[0].count, 0)?
+    assert_eq(candidates[0].values[0], 3)?
+    assert_eq(candidates[0].label.as_str(), "abc")?
+    assert_eq(source.count, 8)?
+    assert_eq(source.values[0], 3)?
+    assert_eq(source.label.as_str(), "abc")?
+    assert(WithoutClone { count: 8 }.shrink().is_empty())?
+}
+
+test "default enum shrinking preserves the selected variant" {
+    let choices = Choice.Pair(8, true).shrink()
+    if let Choice.Pair(n, b) = choices[0] {
+        assert_eq(n, 0)?
+        assert_eq(b, true)?
+    } else {
+        panic("wrong variant")
+    }
+    let named = Choice.Text { content: "abc".to_string() }.shrink()
+    if let Choice.Text { content } = named[0] {
+        assert(content.is_empty())?
+    } else {
+        panic("wrong variant")
+    }
+    assert(Choice.Empty.shrink().is_empty())?
+}

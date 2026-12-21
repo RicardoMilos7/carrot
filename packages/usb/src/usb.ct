@@ -1,0 +1,1383 @@
+//! USB descriptor parsing and owned, synchronous libusb 1.0 handles.
+priv use std.dylib.Library
+priv use std.target.{Os, os}
+
+priv use features
+priv use libusb_linked.linked_address
+priv use libusb_raw.libusb_device_descriptor
+use hotplug.{HotplugEvent, HotplugOptions, HotplugWatcher}
+use isochronous.{IsoBatch, IsoPacket, IsoRead, IsoStatus}
+priv use isochronous.{IsoApi, iso_api}
+priv use native_config.read_native_configuration
+use worker.{IsoReadRequest, IsoWriteRequest, TransferReadRequest, TransferWriteRequest, Worker}
+
+priv use drivers.{DriverApi, driver_api}
+
+priv const MAX_TRANSFER: usize = 1048576
+priv const MAX_PORT_DEPTH: usize = 7
+
+/// An unavailable backend, malformed descriptor, or transfer failure.
+///
+/// ```
+/// # use usb
+/// let bytes: [u8; 2] = [2, 3]
+/// assert(usb.parse_device_descriptor(bytes[0..2]).err() == Option.Some(usb.UsbError.BadDescriptor))
+/// ```
+error enum UsbError : Clone, Eq, Debug {
+    Unsupported "this host has no compatible USB backend",
+    MissingLibrary(String) "libusb is unavailable: {0}",
+    BadDescriptor "malformed USB descriptor",
+    InvalidParameter "invalid USB transfer parameter",
+    NotFound "USB device or interface not found",
+    AccessDenied "USB device access denied",
+    Disconnected "USB device disconnected",
+    Busy "USB interface already claimed",
+    TimedOut "USB transfer timed out",
+    Cancelled "USB transfer was cancelled",
+    Overflow "USB device returned more bytes than requested",
+    Stall "USB endpoint stalled",
+    System(i32) "libusb error {0}",
+}
+
+priv fn reported(status: i32): UsbError {
+    match status {
+        -2 => UsbError.InvalidParameter,
+        -3 => UsbError.AccessDenied,
+        -4 => UsbError.Disconnected,
+        -5 => UsbError.NotFound,
+        -6 => UsbError.Busy,
+        -7 => UsbError.TimedOut,
+        -8 => UsbError.Overflow,
+        -9 => UsbError.Stall,
+        -12 => UsbError.Unsupported,
+        _ => UsbError.System(status),
+    }
+}
+
+/// The portable USB device descriptor fields in libusb ABI order.
+///
+/// ```
+/// # use usb
+/// fn use_it(desc: usb.DeviceDescriptor) {
+///     let _ = desc.vendor_id
+/// }
+/// ```
+struct DeviceDescriptor : C, Copy, Clone, Eq, Debug {
+    length: u8,
+    kind: u8,
+    usb_version: u16,
+    class_code: u8,
+    subclass: u8,
+    protocol: u8,
+    max_packet_zero: u8,
+    vendor_id: u16,
+    product_id: u16,
+    device_version: u16,
+    manufacturer_index: u8,
+    product_index: u8,
+    serial_index: u8,
+    configurations: u8,
+}
+
+// lint: allow(dead_code): audit the libusb descriptor ABI at compilation.
+priv const DEVICE_DESCRIPTOR_LAYOUT: () = if DeviceDescriptor.size() == 18 && DeviceDescriptor.align() == 2 {} else {
+    panic("libusb device descriptor ABI mismatch")
+}
+
+priv fn word(bytes: [u8], at: usize): u16 {
+    (bytes[at] as u16) | ((bytes[at + 1] as u16) << 8)
+}
+
+/// Read the USB descriptor header and little-endian IDs.
+///
+/// ```
+/// # use usb
+/// let raw: [u8; 18] = [18, 1, 0, 2, 0, 0, 0, 64, 0x34, 0x12, 0x78, 0x56, 0, 1, 0, 0, 0, 1]
+/// assert_eq(usb.parse_device_descriptor(raw[0..18]).unwrap().vendor_id, 0x1234)
+/// ```
+fn parse_device_descriptor(data: [u8]): Result<DeviceDescriptor, UsbError> {
+    if data.len() < 18 || data[0] != 18 || data[1] != 1 {
+        return Result.Err(UsbError.BadDescriptor)
+    }
+    Result.Ok(DeviceDescriptor {
+        length: data[0],
+        kind: data[1],
+        usb_version: word(data, 2),
+        class_code: data[4],
+        subclass: data[5],
+        protocol: data[6],
+        max_packet_zero: data[7],
+        vendor_id: word(data, 8),
+        product_id: word(data, 10),
+        device_version: word(data, 12),
+        manufacturer_index: data[14],
+        product_index: data[15],
+        serial_index: data[16],
+        configurations: data[17],
+    })
+}
+
+/// A USB endpoint address and transfer attributes.
+///
+/// ```
+/// # use usb
+/// let endpoint = usb.Endpoint { address: 0x81, attributes: 3, max_packet_size: 8, interval: 10 }
+/// assert_eq(endpoint.address, 0x81)
+/// ```
+struct Endpoint : Copy, Clone, Eq, Debug {
+    address: u8,
+    attributes: u8,
+    max_packet_size: u16,
+    interval: u8,
+}
+
+/// A USB interface alternate setting and its endpoints.
+///
+/// ```
+/// # use usb
+/// fn use_it(iface: &usb.Interface) {
+///     let _ = iface.endpoints.len()
+/// }
+/// ```
+struct Interface : Clone {
+    number: u8,
+    alternate: u8,
+    class_code: u8,
+    subclass: u8,
+    protocol: u8,
+    endpoints: List<Endpoint>,
+}
+
+/// One configuration and its interface descriptors.
+///
+/// ```
+/// # use usb
+/// fn use_it(config: &usb.Configuration) {
+///     let _ = config.interfaces.len()
+/// }
+/// ```
+struct Configuration : Clone {
+    value: u8,
+    attributes: u8,
+    maximum_power: u8,
+    interfaces: List<Interface>,
+}
+
+/// Decode one configuration tree without guessing unknown class descriptors.
+///
+/// ```
+/// # use usb
+/// let raw: [u8; 9] = [9, 2, 9, 0, 0, 1, 0, 0x80, 50]
+/// assert_eq(usb.parse_configuration(raw[0..9]).unwrap().value, 1)
+/// ```
+fn parse_configuration(data: [u8]): Result<Configuration, UsbError> {
+    if data.len() < 9 || data[0] < 9 || data[1] != 2 {
+        return Result.Err(UsbError.BadDescriptor)
+    }
+    let end = word(data, 2) as usize
+    if end > data.len() || end < data[0] as usize {
+        return Result.Err(UsbError.BadDescriptor)
+    }
+    let mut result = Configuration {
+        value: data[5],
+        attributes: data[7],
+        maximum_power: data[8],
+        interfaces: List.new(),
+    }
+    let mut offset = data[0] as usize
+    let mut endpoint_total: usize = 0
+    let mut numbers = Set<u8>.new()
+    let mut alternates = Set<u16>.new()
+    while offset < end {
+        let n = data[offset] as usize
+        if n < 2 || n > end - offset {
+            return Result.Err(UsbError.BadDescriptor)
+        }
+        let item = data[offset..offset + n]
+        offset += n
+        if item[1] == 4 {
+            if n < 9
+                || (
+                    !result.interfaces.is_empty()
+                        && result.interfaces[result.interfaces.len() - 1].endpoints.len() != endpoint_total
+                ) {
+                return Result.Err(UsbError.BadDescriptor)
+            }
+            let key = (item[2] as u16) << 8 | item[3] as u16
+            if alternates.contains(&key) {
+                return Result.Err(UsbError.BadDescriptor)
+            }
+            alternates.insert(key)
+            numbers.insert(item[2])
+            endpoint_total = item[4] as usize
+            result.interfaces.push(Interface {
+                number: item[2],
+                alternate: item[3],
+                class_code: item[5],
+                subclass: item[6],
+                protocol: item[7],
+                endpoints: List.new(),
+            })
+        } else if item[1] == 5 {
+            if n < 7 || result.interfaces.is_empty() {
+                return Result.Err(UsbError.BadDescriptor)
+            }
+            let last = result.interfaces.len() - 1
+            if result.interfaces[last].endpoints.len() >= endpoint_total || item[2] & 15 == 0 || item[2] & 112 != 0 {
+                return Result.Err(UsbError.BadDescriptor)
+            }
+            for endpoint in result.interfaces[last].endpoints.iter() {
+                if endpoint.address == item[2] {
+                    return Result.Err(UsbError.BadDescriptor)
+                }
+            }
+            result
+                .interfaces[last]
+                .endpoints
+                .push(
+                    Endpoint {
+                        address: item[2],
+                        attributes: item[3],
+                        max_packet_size: word(item, 4),
+                        interval: item[6],
+                    },
+                )
+        }
+    }
+    if numbers.len() != data[4] as usize
+        || (
+            !result.interfaces.is_empty()
+                && result.interfaces[result.interfaces.len() - 1].endpoints.len() != endpoint_total
+        ) {
+        return Result.Err(UsbError.BadDescriptor)
+    }
+    Result.Ok(result)
+}
+
+/// Decode the LANGID table from USB string descriptor zero. Preserve the
+/// advertised order; these 16-bit identifiers are not Unicode code points.
+///
+/// ```
+/// # use usb
+/// let raw: [u8; 6] = [6, 3, 0x09, 0x04, 0x11, 0x04]
+/// let languages = usb.parse_string_languages(raw[0..6]).unwrap()
+/// assert_eq(languages[1], 0x0411)
+/// ```
+fn parse_string_languages(data: [u8]): Result<List<u16>, UsbError> {
+    let end = string_descriptor_end(data)?
+    if end < 4 {
+        return Result.Err(UsbError.BadDescriptor)
+    }
+    let mut languages = List<u16>.with_capacity((end - 2) / 2)
+    let mut at: usize = 2
+    while at < end {
+        languages.push(word(data, at))
+        at += 2
+    }
+    Result.Ok(languages)
+}
+
+priv fn string_descriptor_end(data: [u8]): Result<usize, UsbError> {
+    if data.len() < 2 || data[1] != 3 || data[0] < 2 || data[0] % 2 != 0 || data[0] as usize > data.len() {
+        return Result.Err(UsbError.BadDescriptor)
+    }
+    Result.Ok(data[0] as usize)
+}
+
+/// Decode one USB string descriptor, replacing malformed UTF-16 surrogate
+/// pairs with U+FFFD. The language ID descriptor at index 0 is not a string.
+///
+/// ```
+/// # use usb
+/// let raw: [u8; 4] = [4, 3, 65, 0]
+/// assert_eq(usb.parse_string_descriptor(raw[0..4]).unwrap().as_str(), "A")
+/// ```
+fn parse_string_descriptor(data: [u8]): Result<String, UsbError> {
+    let end = string_descriptor_end(data)?
+    let mut index: usize = 2
+    let mut out = String.new()
+    while index < end {
+        let first = word(data, index) as u32
+        index += 2
+        let mut scalar = first
+        if first >= 0xd800 && first <= 0xdbff {
+            scalar = 0xfffd
+            if index < end {
+                let second = word(data, index) as u32
+                if second >= 0xdc00 && second <= 0xdfff {
+                    scalar = 0x10000 + ((first - 0xd800) << 10) + second - 0xdc00
+                    index += 2
+                }
+            }
+        } else if first >= 0xdc00 && first <= 0xdfff {
+            scalar = 0xfffd
+        }
+        out.push(scalar as char)
+    }
+    Result.Ok(out)
+}
+
+/// A bounded chain of one-based downstream port numbers, starting at
+/// the bus root. An empty path has no downstream ports; it never
+/// acts as a wildcard.
+///
+/// ```
+/// # use usb
+/// let ports: [u8; 2] = [3, 5]
+/// let path = usb.PortPath.new(ports[0..2]).unwrap()
+/// assert_eq(path.ports().to_list(), List.from(ports))
+/// ```
+struct PortPath : Copy, Clone, Eq {
+    priv count: u8,
+    priv chain: [u8; 7],
+}
+
+PortPath {
+    /// Validate and copy at most seven downstream port numbers.
+    ///
+    /// ```
+    /// # use usb
+    /// let ports: [u8; 1] = [0]
+    /// assert(usb.PortPath.new(ports[0..1]).is_err())
+    /// ```
+    fn new(ports: [u8]): Result<PortPath, UsbError> {
+        if ports.len() > MAX_PORT_DEPTH {
+            return Result.Err(UsbError.InvalidParameter)
+        }
+        let mut result = PortPath { count: ports.len() as u8, chain: [0; 7] }
+        for i in 0..ports.len() {
+            if ports[i] == 0 {
+                return Result.Err(UsbError.InvalidParameter)
+            }
+            result.chain[i] = ports[i]
+        }
+        Result.Ok(result)
+    }
+
+    /// Borrow the active downstream port numbers, without padding.
+    ///
+    /// ```
+    /// # use usb
+    /// fn first(path: &usb.PortPath): Option<u8> {
+    ///     let ports = path.ports()
+    ///     if ports.len() == 0 { Option.None } else { Option.Some(ports[0]) }
+    /// }
+    /// ```
+    fn ports(&self): [u8] {
+        self.chain[0..self.count as usize]
+    }
+}
+
+PortPath : Debug {
+    fn debug(&self, out: &mut Formatter) {
+        out.write_str("PortPath([")
+        for i in 0..self.count as usize {
+            if i != 0 {
+                out.write_str(", ")
+            }
+            out.write_str(format("{}", self.chain[i]).as_str())
+        }
+        out.write_str("])")
+    }
+}
+
+/// An owned device snapshot and bus location.
+///
+/// ```
+/// # use usb
+/// fn use_it(device: usb.Device) {
+///     let _ = device.descriptor.product_id
+/// }
+/// ```
+struct Device : Copy, Clone, Eq, Debug {
+    bus: u8,
+    address: u8,
+    /// libusb speed enumeration; zero means unknown.
+    speed: i32,
+    descriptor: DeviceDescriptor,
+}
+
+Device {
+    /// Open this snapshot through the system libusb backend. Its bus,
+    /// address, and device descriptor must still match. Re-enumerate after
+    /// unplugging; this does not authenticate physical device identity.
+    ///
+    /// ```
+    /// # use usb
+    /// fn open_selected(selected: usb.Device): Result<usb.DeviceHandle, usb.UsbError> {
+    ///     selected.open()
+    /// }
+    /// ```
+    fn open(self): Result<DeviceHandle, UsbError> {
+        Context.open()?.open_device(self)
+    }
+}
+
+priv type DeviceListPtr = CPtr<CPtr<CVoid>>
+priv type TransferFn = c fn(CPtr<CVoid>, u8, CPtr<u8>, i32, CPtr<i32>, u32): i32
+priv type PortsFn = c fn(CPtr<CVoid>, CPtr<u8>, i32): i32
+
+priv struct Symbols : Copy {
+    init: c fn(CPtr<CPtr<CVoid>>): i32,
+    exit: c fn(CPtr<CVoid>),
+    list: c fn(CPtr<CVoid>, CPtr<DeviceListPtr>): isize,
+    free_list: c fn(DeviceListPtr, i32),
+    descriptor: c fn(CPtr<CVoid>, CPtr<DeviceDescriptor>): i32,
+    bus: c fn(CPtr<CVoid>): u8,
+    address: c fn(CPtr<CVoid>): u8,
+    speed: c fn(CPtr<CVoid>): i32,
+    open: c fn(CPtr<CVoid>, CPtr<CPtr<CVoid>>): i32,
+    close: c fn(CPtr<CVoid>),
+    claim: c fn(CPtr<CVoid>, i32): i32,
+    release: c fn(CPtr<CVoid>, i32): i32,
+    configure: c fn(CPtr<CVoid>, i32): i32,
+    alternate: c fn(CPtr<CVoid>, i32, i32): i32,
+    reset: c fn(CPtr<CVoid>): i32,
+    clear: c fn(CPtr<CVoid>, u8): i32,
+    control: c fn(CPtr<CVoid>, u8, u8, u16, u16, CPtr<u8>, u16, u32): i32,
+    bulk: TransferFn,
+    interrupt: TransferFn,
+}
+
+// The dynamic provider keeps its checked library loaded until native exit.
+// A linked provider instead borrows the program's lifetime.
+priv enum Provider {
+    Dynamic(Library),
+    Linked,
+}
+
+priv unsafe fn symbol(provider: &Provider, name: str): Result<CPtr<CVoid>, UsbError> {
+    let found = match *provider {
+        Provider.Dynamic(library) => library.symbol(name).map_err(|why| UsbError.MissingLibrary(format("{why}")))?,
+        Provider.Linked => linked_address(name),
+    }
+    if found.is_null() {
+        return Result.Err(UsbError.MissingLibrary(name.to_string()))
+    }
+    Result.Ok(found)
+}
+
+priv unsafe fn load_symbols(lib: &Provider): Result<Symbols, UsbError> {
+    Result.Ok(Symbols {
+        init: symbol(lib, "libusb_init")? as c fn(CPtr<CPtr<CVoid>>): i32,
+        exit: symbol(lib, "libusb_exit")? as c fn(CPtr<CVoid>),
+        list: symbol(lib, "libusb_get_device_list")? as c fn(CPtr<CVoid>, CPtr<DeviceListPtr>): isize,
+        free_list: symbol(lib, "libusb_free_device_list")? as c fn(DeviceListPtr, i32),
+        descriptor: symbol(lib, "libusb_get_device_descriptor")? as c fn(CPtr<CVoid>, CPtr<DeviceDescriptor>): i32,
+        bus: symbol(lib, "libusb_get_bus_number")? as c fn(CPtr<CVoid>): u8,
+        address: symbol(lib, "libusb_get_device_address")? as c fn(CPtr<CVoid>): u8,
+        speed: symbol(lib, "libusb_get_device_speed")? as c fn(CPtr<CVoid>): i32,
+        open: symbol(lib, "libusb_open")? as c fn(CPtr<CVoid>, CPtr<CPtr<CVoid>>): i32,
+        close: symbol(lib, "libusb_close")? as c fn(CPtr<CVoid>),
+        claim: symbol(lib, "libusb_claim_interface")? as c fn(CPtr<CVoid>, i32): i32,
+        release: symbol(lib, "libusb_release_interface")? as c fn(CPtr<CVoid>, i32): i32,
+        configure: symbol(lib, "libusb_set_configuration")? as c fn(CPtr<CVoid>, i32): i32,
+        alternate: symbol(lib, "libusb_set_interface_alt_setting")? as c fn(CPtr<CVoid>, i32, i32): i32,
+        reset: symbol(lib, "libusb_reset_device")? as c fn(CPtr<CVoid>): i32,
+        clear: symbol(lib, "libusb_clear_halt")? as c fn(CPtr<CVoid>, u8): i32,
+        control: symbol(lib, "libusb_control_transfer")? as c fn(
+            CPtr<CVoid>,
+            u8,
+            u8,
+            u16,
+            u16,
+            CPtr<u8>,
+            u16,
+            u32,
+        ): i32,
+        bulk: symbol(lib, "libusb_bulk_transfer")? as TransferFn,
+        interrupt: symbol(lib, "libusb_interrupt_transfer")? as TransferFn,
+    })
+}
+
+priv type DescriptorFn = c fn(CPtr<CVoid>, CPtr<DeviceDescriptor>): i32
+
+priv unsafe fn native_descriptor(read: DescriptorFn, native: CPtr<CVoid>): Result<DeviceDescriptor, UsbError> {
+    let mut descriptor = DeviceDescriptor {
+        length: 0,
+        kind: 0,
+        usb_version: 0,
+        class_code: 0,
+        subclass: 0,
+        protocol: 0,
+        max_packet_zero: 0,
+        vendor_id: 0,
+        product_id: 0,
+        device_version: 0,
+        manufacturer_index: 0,
+        product_index: 0,
+        serial_index: 0,
+        configurations: 0,
+    }
+    let status = read(native, (&mut descriptor) as CPtr<DeviceDescriptor>)
+    if status < 0 {
+        return Result.Err(reported(status))
+    }
+    Result.Ok(descriptor)
+}
+
+priv struct DeviceList {
+    pointer: DeviceListPtr,
+    count: usize,
+    free: c fn(DeviceListPtr, i32),
+}
+
+DeviceList : Drop {
+    fn drop(&mut self) {
+        unsafe { (self.free)(self.pointer, 1) }
+    }
+}
+
+/// Owns a libusb context and keeps its provider available.
+///
+/// ```
+/// # use usb
+/// fn use_it(context: &usb.Context) {
+///     let _ = context.devices()
+/// }
+/// ```
+struct Context {
+    // Drop the context before letting the dynamic library unload.
+    priv provider: Provider,
+    priv symbols: Symbols,
+    priv iso: Option<IsoApi>,
+    priv drivers: Option<DriverApi>,
+    priv ports: Option<PortsFn>,
+    priv pointer: CPtr<CVoid>,
+}
+
+Context : Drop {
+    fn drop(&mut self) {
+        unsafe { (self.symbols.exit)(self.pointer) }
+    }
+}
+
+Context {
+    /// Open with system libusb. The default loads by basename; the opt-in
+    /// `linked` feature uses the library resolved by the native linker.
+    ///
+    /// ```
+    /// # use usb
+    /// fn use_it() {
+    ///     let _ = usb.Context.open()
+    /// }
+    /// ```
+    fn open(): Result<Context, UsbError> {
+        if os != Os.Linux && os != Os.MacOs && os != Os.Windows {
+            return Result.Err(UsbError.Unsupported)
+        }
+        if features.linked {
+            return Context.start(Provider.Linked)
+        }
+        let name = if os == Os.Linux {
+            "libusb-1.0.so.0"
+        } else if os == Os.MacOs {
+            "libusb-1.0.dylib"
+        } else {
+            "libusb-1.0.dll"
+        }
+        let library = Library.open_system(name).map_err(|why| UsbError.MissingLibrary(format("{why}")))?
+        Context.start(Provider.Dynamic(library))
+    }
+
+    /// Use a caller-chosen absolute libusb path instead of system lookup.
+    /// The caller must trust the library and guarantee its libusb 1.0 ABI.
+    ///
+    /// ```
+    /// # use usb
+    /// fn use_it(path: str) {
+    ///     let _ = unsafe { usb.Context.open_library(path) }
+    /// }
+    /// ```
+    unsafe fn open_library(path: str): Result<Context, UsbError> {
+        if os != Os.Linux && os != Os.MacOs && os != Os.Windows {
+            return Result.Err(UsbError.Unsupported)
+        }
+        let library = Library.open(path).map_err(|why| UsbError.MissingLibrary(format("{why}")))?
+        Context.start(Provider.Dynamic(library))
+    }
+
+    priv fn start(provider: Provider): Result<Context, UsbError> {
+        unsafe {
+            let symbols = load_symbols(&provider)?
+            let mut pointer = CPtr<CVoid>.null()
+            let status = (symbols.init)((&mut pointer) as CPtr<CPtr<CVoid>>)
+            if status < 0 {
+                return Result.Err(reported(status))
+            }
+            if pointer.is_null() {
+                return Result.Err(UsbError.System(-99))
+            }
+            let iso = iso_api(&provider)
+            let drivers = driver_api(&provider)
+            let ports = symbol(&provider, "libusb_get_port_numbers").ok().map(|address| address as PortsFn)
+            Result.Ok(Context { provider, symbols, iso, drivers, ports, pointer })
+        }
+    }
+
+    priv fn list(&self): Result<DeviceList, UsbError> {
+        unsafe {
+            let mut pointer = DeviceListPtr.null()
+            let count = (self.symbols.list)(self.pointer, (&mut pointer) as CPtr<DeviceListPtr>)
+            if count < 0 {
+                return Result.Err(reported(count as i32))
+            }
+            if pointer.is_null() {
+                return Result.Err(UsbError.System(-99))
+            }
+            let list = DeviceList { pointer, count: count as usize, free: self.symbols.free_list }
+            if count > 32768 {
+                return Result.Err(UsbError.Overflow)
+            }
+            Result.Ok(list)
+        }
+    }
+
+    priv unsafe fn snapshot(&self, native: CPtr<CVoid>): Result<Device, UsbError> {
+        let descriptor = native_descriptor(self.symbols.descriptor, native)?
+        Result.Ok(
+            Device {
+                bus: (self.symbols.bus)(native),
+                address: (self.symbols.address)(native),
+                speed: (self.symbols.speed)(native),
+                descriptor,
+            },
+        )
+    }
+
+    /// Return owned descriptor snapshots; no pointer from libusb escapes.
+    ///
+    /// ```
+    /// # use usb
+    /// fn use_it(context: &usb.Context) {
+    ///     let _ = context.devices()
+    /// }
+    /// ```
+    fn devices(&self): Result<List<Device>, UsbError> {
+        let list = self.list()?
+        let mut out = List<Device>.new()
+        for index in 0..list.count {
+            let snapshot = unsafe { self.snapshot(*(list.pointer + index)) }?
+            out.push(snapshot)
+        }
+        Result.Ok(out)
+    }
+
+    priv unsafe fn matches_snapshot(&self, native: CPtr<CVoid>, expected: Device): Result<bool, UsbError> {
+        Result.Ok(
+            (self.symbols.bus)(native) == expected.bus
+                && (self.symbols.address)(native) == expected.address
+                && native_descriptor(self.symbols.descriptor, native)? == expected.descriptor,
+        )
+    }
+
+    priv unsafe fn native_port_path(&self, native: CPtr<CVoid>): Result<PortPath, UsbError> {
+        let read = self.ports.ok_or(UsbError.Unsupported)?
+        let mut chain: [u8; 7] = [0; 7]
+        let count = read(native, (&mut chain[0]) as CPtr<u8>, MAX_PORT_DEPTH as i32)
+        if count < 0 {
+            return Result.Err(reported(count))
+        }
+        if count > MAX_PORT_DEPTH as i32 {
+            return Result.Err(UsbError.Overflow)
+        }
+        PortPath.new(chain[0..count as usize]).map_err(|_| UsbError.BadDescriptor)
+    }
+
+    /// Query the route to a still-matching snapshot without opening the
+    /// device. An older library without the route API returns Unsupported.
+    /// The route identifies a port location, not the physical device.
+    ///
+    /// ```
+    /// # use usb
+    /// fn route(context: &usb.Context, device: usb.Device): Result<usb.PortPath, usb.UsbError> {
+    ///     context.port_path(device)
+    /// }
+    /// ```
+    fn port_path(&self, expected: Device): Result<PortPath, UsbError> {
+        let list = self.list()?
+        for index in 0..list.count {
+            unsafe {
+                let native = *(list.pointer + index)
+                if self.matches_snapshot(native, expected)? {
+                    return self.native_port_path(native)
+                }
+            }
+        }
+        Result.Err(UsbError.NotFound)
+    }
+
+    /// Read one configuration by zero-based index without opening a device.
+    /// The enumerated device must still match. Returned interfaces and
+    /// endpoints own their data; libusb's descriptor is freed before return.
+    ///
+    /// ```
+    /// # use usb
+    /// fn first(context: &usb.Context, device: usb.Device): Result<usb.Configuration, usb.UsbError> {
+    ///     context.configuration_descriptor(device, 0)
+    /// }
+    /// ```
+    fn configuration_descriptor(&self, expected: Device, index: u8): Result<Configuration, UsbError> {
+        if index >= expected.descriptor.configurations {
+            return Result.Err(UsbError.NotFound)
+        }
+        let list = self.list()?
+        for i in 0..list.count {
+            unsafe {
+                let native = *(list.pointer + i)
+                if self.matches_snapshot(native, expected)? {
+                    return read_native_configuration(&self.provider, native, index)
+                }
+            }
+        }
+        Result.Err(UsbError.NotFound)
+    }
+
+    /// Open the first snapshot matching vendor and product IDs.
+    ///
+    /// ```
+    /// # use usb
+    /// fn use_it(context: usb.Context) {
+    ///     let _ = context.open_by_ids(0x1234, 0x5678)
+    /// }
+    /// ```
+    fn open_by_ids(self, vendor: u16, product: u16): Result<DeviceHandle, UsbError> {
+        for item in self.devices()? {
+            if item.descriptor.vendor_id == vendor && item.descriptor.product_id == product {
+                return self.open_device(item)
+            }
+        }
+        Result.Err(UsbError.NotFound)
+    }
+
+    /// Open a previously enumerated device; refuse a stale address when the
+    /// descriptor no longer agrees. The handle owns the context.
+    ///
+    /// ```
+    /// # use usb
+    /// fn use_it(context: usb.Context, expected: usb.Device) {
+    ///     let _ = context.open_device(expected)
+    /// }
+    /// ```
+    fn open_device(self, expected: Device): Result<DeviceHandle, UsbError> {
+        self.open_matching(expected, Option.None)
+    }
+
+    /// Open a snapshot only if its bus, address, descriptor, and root-port
+    /// route all still agree. A route mismatch returns NotFound before
+    /// calling libusb_open; unavailable route data does not silently fall
+    /// back to an address-only open.
+    ///
+    /// ```
+    /// # use usb
+    /// fn reopen(context: usb.Context, device: usb.Device, route: usb.PortPath): Result<usb.DeviceHandle, usb.UsbError> {
+    ///     context.open_device_at(device, route)
+    /// }
+    /// ```
+    fn open_device_at(self, expected: Device, route: PortPath): Result<DeviceHandle, UsbError> {
+        self.open_matching(expected, Option.Some(route))
+    }
+
+    priv fn open_matching(self, expected: Device, route: Option<PortPath>): Result<DeviceHandle, UsbError> {
+        let list = self.list()?
+        for index in 0..list.count {
+            unsafe {
+                let native = *(list.pointer + index)
+                if self.matches_snapshot(native, expected)? {
+                    if let Option.Some(required_path) = route {
+                        if self.native_port_path(native)? != required_path {
+                            continue
+                        }
+                    }
+                    let mut handle = CPtr<CVoid>.null()
+                    let status = (self.symbols.open)(native, (&mut handle) as CPtr<CPtr<CVoid>>)
+                    if status < 0 {
+                        return Result.Err(reported(status))
+                    }
+                    if handle.is_null() {
+                        return Result.Err(UsbError.System(-99))
+                    }
+                    // Release the list before transferring the context's lifetime to the handle.
+                    drop(list)
+                    return Result.Ok(DeviceHandle { context: self, handle, claimed: Set.new(), detached: Set.new() })
+                }
+            }
+        }
+        Result.Err(UsbError.NotFound)
+    }
+}
+
+/// Take owned snapshots using the system libusb backend.
+///
+/// ```
+/// # use usb
+/// fn list_usb() {
+///     let _ = usb.devices()
+/// }
+/// ```
+fn devices(): Result<List<Device>, UsbError> {
+    let context = Context.open()?
+    context.devices()
+}
+
+/// Open the first matching VID/PID on the system libusb backend.
+///
+/// ```
+/// # use usb
+/// fn selected() {
+///     let _ = usb.open_by_ids(0x1234, 0x5678)
+/// }
+/// ```
+fn open_by_ids(vendor: u16, product: u16): Result<DeviceHandle, UsbError> {
+    Context.open()?.open_by_ids(vendor, product)
+}
+
+/// An owned device handle that releases claims on drop.
+///
+/// ```
+/// # use usb
+/// fn use_it(device: &mut usb.DeviceHandle) {
+///     let _ = device.claim(0)
+/// }
+/// ```
+struct DeviceHandle {
+    priv context: Context,
+    priv handle: CPtr<CVoid>,
+    priv claimed: Set<u8>,
+    priv detached: Set<u8>,
+}
+
+priv fn success(code: i32): Result<(), UsbError> {
+    if code < 0 {
+        Result.Err(reported(code))
+    } else {
+        Result.Ok(())
+    }
+}
+
+DeviceHandle : Drop {
+    fn drop(&mut self) {
+        unsafe {
+            for id in self.claimed.iter() {
+                let _ = (self.context.symbols.release)(self.handle, *id as i32)
+            }
+            if let Option.Some(drivers) = self.context.drivers {
+                for id in self.detached.iter() {
+                    let _ = (drivers.attach)(self.handle, *id as i32)
+                }
+            }
+            (self.context.symbols.close)(self.handle)
+        }
+    }
+}
+
+DeviceHandle {
+    /// Select a USB configuration before claiming interfaces or detaching drivers.
+    ///
+    /// ```
+    /// # use usb
+    /// fn use_it(device: &mut usb.DeviceHandle) {
+    ///     let _ = device.configure(1)
+    /// }
+    /// ```
+    fn configure(&mut self, value: u8): Result<(), UsbError> {
+        if !self.claimed.is_empty() || !self.detached.is_empty() {
+            return Result.Err(UsbError.Busy)
+        }
+        success(unsafe { (self.context.symbols.configure)(self.handle, value as i32) })
+    }
+
+    /// Claim an interface for this handle.
+    ///
+    /// ```
+    /// # use usb
+    /// fn use_it(device: &mut usb.DeviceHandle) {
+    ///     let _ = device.claim(0)
+    /// }
+    /// ```
+    fn claim(&mut self, iface: u8): Result<(), UsbError> {
+        if self.claimed.contains(&iface) {
+            return Result.Ok(())
+        }
+        success(unsafe { (self.context.symbols.claim)(self.handle, iface as i32) })?
+        self.claimed.insert(iface)
+        Result.Ok(())
+    }
+
+    /// Release an interface that was claimed earlier.
+    ///
+    /// ```
+    /// # use usb
+    /// fn use_it(device: &mut usb.DeviceHandle) {
+    ///     let _ = device.release(0)
+    /// }
+    /// ```
+    fn release(&mut self, iface: u8): Result<(), UsbError> {
+        if !self.claimed.contains(&iface) {
+            return Result.Err(UsbError.NotFound)
+        }
+        success(unsafe { (self.context.symbols.release)(self.handle, iface as i32) })?
+        self.claimed.remove(&iface)
+        Result.Ok(())
+    }
+
+    /// Select an alternate setting for a claimed interface.
+    ///
+    /// ```
+    /// # use usb
+    /// fn use_it(device: &mut usb.DeviceHandle) {
+    ///     let _ = device.alternate(0, 1)
+    /// }
+    /// ```
+    fn alternate(&mut self, iface: u8, alternate: u8): Result<(), UsbError> {
+        if !self.claimed.contains(&iface) {
+            return Result.Err(UsbError.NotFound)
+        }
+        success(unsafe { (self.context.symbols.alternate)(self.handle, iface as i32, alternate as i32) })
+    }
+
+    /// Clear a stalled endpoint.
+    ///
+    /// ```
+    /// # use usb
+    /// fn use_it(device: &mut usb.DeviceHandle) {
+    ///     let _ = device.clear_halt(0x81)
+    /// }
+    /// ```
+    fn clear_halt(&mut self, endpoint: u8): Result<(), UsbError> {
+        validate_endpoint(endpoint)?
+        success(unsafe { (self.context.symbols.clear)(self.handle, endpoint) })
+    }
+
+    /// Reset the device once all claims are released and detached drivers restored.
+    ///
+    /// ```
+    /// # use usb
+    /// fn use_it(device: &mut usb.DeviceHandle) {
+    ///     let _ = device.reset()
+    /// }
+    /// ```
+    fn reset(&mut self): Result<(), UsbError> {
+        if !self.claimed.is_empty() || !self.detached.is_empty() {
+            return Result.Err(UsbError.Busy)
+        }
+        success(unsafe { (self.context.symbols.reset)(self.handle) })
+    }
+
+    /// Read bytes using a synchronous control request.
+    ///
+    /// ```
+    /// # use usb
+    /// fn use_it(device: &mut usb.DeviceHandle, setup: usb.Control) {
+    ///     let _ = device.control_in(setup, 8, 100)
+    /// }
+    /// ```
+    fn control_in(&mut self, setup: Control, length: u16, timeout_ms: u32): Result<List<u8>, UsbError> {
+        if timeout_ms == 0 {
+            return Result.Err(UsbError.InvalidParameter)
+        }
+        let mut bytes = zero_bytes(length as usize)
+        unsafe {
+            let p = if length == 0 { CPtr<u8>.null() } else { (&mut bytes[0]) as CPtr<u8> }
+            let n = (self.context.symbols.control)(
+                self.handle,
+                setup.request_type | 128,
+                setup.request,
+                setup.value,
+                setup.index,
+                p,
+                length,
+                timeout_ms,
+            )
+            read_result(bytes, n)
+        }
+    }
+
+    /// Send bytes using a synchronous control request.
+    ///
+    /// ```
+    /// # use usb
+    /// fn use_it(device: &mut usb.DeviceHandle, setup: usb.Control) {
+    ///     let _ = device.control_out(setup, "x".as_bytes(), 100)
+    /// }
+    /// ```
+    fn control_out(&mut self, setup: Control, data: [u8], timeout_ms: u32): Result<usize, UsbError> {
+        if timeout_ms == 0 || data.len() > u16.MAX as usize {
+            return Result.Err(UsbError.InvalidParameter)
+        }
+        let mut bytes = List<u8>.with_capacity(data.len())
+        bytes.extend_from_slice(data)
+        self.control_out_owned(setup, bytes, timeout_ms)
+    }
+
+    // The caller already owns this copy; don't copy it again here.
+    priv fn control_out_owned(&mut self, setup: Control, bytes: List<u8>, timeout_ms: u32): Result<usize, UsbError> {
+        let mut bytes = bytes
+        let len = bytes.len()
+        if timeout_ms == 0 || len > u16.MAX as usize {
+            return Result.Err(UsbError.InvalidParameter)
+        }
+        unsafe {
+            let p = if len == 0 { CPtr<u8>.null() } else { (&mut bytes[0]) as CPtr<u8> }
+            let n = (self.context.symbols.control)(
+                self.handle,
+                setup.request_type & 127,
+                setup.request,
+                setup.value,
+                setup.index,
+                p,
+                len as u16,
+                timeout_ms,
+            )
+            count_result(n, len)
+        }
+    }
+
+    /// Read a bounded prefix from a bulk IN endpoint.
+    ///
+    /// ```
+    /// # use usb
+    /// fn use_it(device: &mut usb.DeviceHandle) {
+    ///     let _ = device.bulk_read(0x81, 64, 100)
+    /// }
+    /// ```
+    fn bulk_read(&mut self, endpoint: u8, length: usize, timeout_ms: u32): Result<List<u8>, UsbError> {
+        self.read_endpoint(false, endpoint, length, timeout_ms)
+    }
+
+    /// Write a bounded prefix to a bulk OUT endpoint.
+    ///
+    /// ```
+    /// # use usb
+    /// fn use_it(device: &mut usb.DeviceHandle) {
+    ///     let _ = device.bulk_write(0x01, "x".as_bytes(), 100)
+    /// }
+    /// ```
+    fn bulk_write(&mut self, endpoint: u8, data: [u8], timeout_ms: u32): Result<usize, UsbError> {
+        self.write_endpoint(false, endpoint, data, timeout_ms)
+    }
+
+    /// Read a bounded prefix from an interrupt IN endpoint.
+    ///
+    /// ```
+    /// # use usb
+    /// fn use_it(device: &mut usb.DeviceHandle) {
+    ///     let _ = device.interrupt_read(0x81, 8, 100)
+    /// }
+    /// ```
+    fn interrupt_read(&mut self, endpoint: u8, length: usize, timeout_ms: u32): Result<List<u8>, UsbError> {
+        self.read_endpoint(true, endpoint, length, timeout_ms)
+    }
+
+    /// Write a bounded prefix to an interrupt OUT endpoint.
+    ///
+    /// ```
+    /// # use usb
+    /// fn use_it(device: &mut usb.DeviceHandle) {
+    ///     let _ = device.interrupt_write(0x01, "x".as_bytes(), 100)
+    /// }
+    /// ```
+    fn interrupt_write(&mut self, endpoint: u8, data: [u8], timeout_ms: u32): Result<usize, UsbError> {
+        self.write_endpoint(true, endpoint, data, timeout_ms)
+    }
+
+    priv fn read_endpoint(&mut self, interrupt: bool, endpoint: u8, length: usize, timeout_ms: u32): Result<
+        List<u8>,
+        UsbError,
+    > {
+        validate_endpoint(endpoint)?
+        if endpoint & 128 == 0 || length == 0 || length > MAX_TRANSFER || timeout_ms == 0 {
+            return Result.Err(UsbError.InvalidParameter)
+        }
+        let mut bytes = zero_bytes(length)
+        let count = unsafe { self.transfer(interrupt, endpoint, (&mut bytes[0]) as CPtr<u8>, length, timeout_ms) }?
+        read_result(bytes, count as i32)
+    }
+
+    priv fn write_endpoint(&mut self, interrupt: bool, endpoint: u8, data: [u8], timeout_ms: u32): Result<
+        usize,
+        UsbError,
+    > {
+        validate_write_endpoint(endpoint, data.len(), timeout_ms)?
+        let mut bytes = List<u8>.with_capacity(data.len())
+        bytes.extend_from_slice(data)
+        self.write_endpoint_owned(interrupt, endpoint, bytes, timeout_ms)
+    }
+
+    // Libusb's synchronous write ABI takes a mutable buffer. Keep ownership
+    // even for writes so neither FFI nor an abandoned task can reach a view.
+    priv fn write_endpoint_owned(&mut self, interrupt: bool, endpoint: u8, bytes: List<u8>, timeout_ms: u32): Result<
+        usize,
+        UsbError,
+    > {
+        let mut bytes = bytes
+        let len = bytes.len()
+        validate_write_endpoint(endpoint, len, timeout_ms)?
+        unsafe { self.transfer(interrupt, endpoint, (&mut bytes[0]) as CPtr<u8>, len, timeout_ms) }
+    }
+
+    priv unsafe fn transfer(
+        &mut self,
+        interrupt: bool,
+        endpoint: u8,
+        bytes: CPtr<u8>,
+        length: usize,
+        timeout: u32,
+    ): Result<usize, UsbError> {
+        let execute = if interrupt { self.context.symbols.interrupt } else { self.context.symbols.bulk }
+        let mut actual: i32 = 0
+        let status = execute(self.handle, endpoint, bytes, length as i32, (&mut actual) as CPtr<i32>, timeout)
+        success(status)?
+        count_result(actual, length)
+    }
+
+    /// Read the standard device descriptor without claiming an interface.
+    /// ```
+    /// # use usb
+    /// fn read(device: &mut usb.DeviceHandle): Result<usb.DeviceDescriptor, usb.UsbError> {
+    ///     device.device_descriptor(500)
+    /// }
+    /// ```
+    fn device_descriptor(&mut self, timeout_ms: u32): Result<DeviceDescriptor, UsbError> {
+        let setup = Control { request_type: 0, request: 6, value: 0x0100, index: 0 }
+        let bytes = self.control_in(setup, 18, timeout_ms)?
+        parse_device_descriptor(bytes.as_slice())
+    }
+
+    /// Read a zero-based configuration descriptor and its interface tree.
+    /// This does not select the configuration. The timeout applies to each of
+    /// the two reads. The full response is limited to 16 KiB.
+    /// ```
+    /// # use usb
+    /// fn read(device: &mut usb.DeviceHandle): Result<usb.Configuration, usb.UsbError> {
+    ///     device.configuration_descriptor(0, 500)
+    /// }
+    /// ```
+    fn configuration_descriptor(&mut self, index: u8, timeout_ms: u32): Result<Configuration, UsbError> {
+        let setup = Control { request_type: 0, request: 6, value: 0x0200 | index as u16, index: 0 }
+        let header = self.control_in(setup, 9, timeout_ms)?
+        if header.len() != 9 || header[0] != 9 || header[1] != 2 {
+            return Result.Err(UsbError.BadDescriptor)
+        }
+        let length = word(header.as_slice(), 2)
+        if length < 9 || length > 16384 {
+            return Result.Err(UsbError.BadDescriptor)
+        }
+        let bytes = self.control_in(setup, length, timeout_ms)?
+        if bytes.len() != length as usize {
+            return Result.Err(UsbError.BadDescriptor)
+        }
+        for i in 0..header.len() {
+            if bytes[i] != header[i] {
+                return Result.Err(UsbError.BadDescriptor)
+            }
+        }
+        parse_configuration(bytes.as_slice())
+    }
+
+    /// Enumerate the LANGIDs the device advertises for its string descriptors.
+    /// This uses a device-recipient read, without selecting a configuration.
+    ///
+    /// ```
+    /// # use usb
+    /// fn use_it(device: &mut usb.DeviceHandle): Result<List<u16>, usb.UsbError> {
+    ///     device.string_languages(100)
+    /// }
+    /// ```
+    fn string_languages(&mut self, timeout_ms: u32): Result<List<u16>, UsbError> {
+        let setup = Control { request_type: 0, request: 6, value: 0x0300, index: 0 }
+        let bytes = self.control_in(setup, 255, timeout_ms)?
+        parse_string_languages(bytes.as_slice())
+    }
+
+    /// Read and decode an indexed string descriptor. Use `string_languages`
+    /// to select an advertised language rather than assuming a locale.
+    ///
+    /// ```
+    /// # use usb
+    /// fn use_it(device: &mut usb.DeviceHandle) {
+    ///     let _ = device.string_descriptor(1, 0x0409, 100)
+    /// }
+    /// ```
+    fn string_descriptor(&mut self, index: u8, language: u16, timeout_ms: u32): Result<String, UsbError> {
+        if index == 0 {
+            return Result.Err(UsbError.InvalidParameter)
+        }
+        let setup = Control { request_type: 0, request: 6, value: 0x300 | index as u16, index: language }
+        let bytes = self.control_in(setup, 255, timeout_ms)?
+        parse_string_descriptor(bytes.as_slice())
+    }
+}
+
+/// The request fields of one USB control transfer.
+///
+/// ```
+/// # use usb
+/// let setup = usb.Control { request_type: 0, request: 6, value: 0x0301, index: 0x0409 }
+/// assert_eq(setup.request, 6)
+/// ```
+struct Control : Copy, Clone {
+    request_type: u8,
+    request: u8,
+    value: u16,
+    index: u16,
+}
+
+priv fn validate_endpoint(endpoint: u8): Result<(), UsbError> {
+    if endpoint & 15 == 0 || endpoint & 112 != 0 {
+        return Result.Err(UsbError.InvalidParameter)
+    }
+    Result.Ok(())
+}
+
+priv fn validate_write_endpoint(endpoint: u8, length: usize, timeout_ms: u32): Result<(), UsbError> {
+    validate_endpoint(endpoint)?
+    if endpoint & 128 != 0 || length == 0 || length > MAX_TRANSFER || timeout_ms == 0 {
+        return Result.Err(UsbError.InvalidParameter)
+    }
+    Result.Ok(())
+}
+
+priv fn zero_bytes(length: usize): List<u8> {
+    let mut out = List<u8>.with_capacity(length)
+    for _ in 0..length {
+        out.push(0)
+    }
+    out
+}
+
+priv fn count_result(count: i32, capacity: usize): Result<usize, UsbError> {
+    if count < 0 {
+        return Result.Err(reported(count))
+    }
+    if count as usize > capacity {
+        return Result.Err(UsbError.Overflow)
+    }
+    Result.Ok(count as usize)
+}
+
+priv fn read_result(bytes: List<u8>, count: i32): Result<List<u8>, UsbError> {
+    let mut out = bytes
+    let length = count_result(count, out.len())?
+    out.truncate(length)
+    Result.Ok(out)
+}
+
+test "safe USB device descriptor matches every generated ABI field" {
+    assert_eq(DeviceDescriptor.size(), libusb_device_descriptor.size())?
+    assert_eq(DeviceDescriptor.align(), libusb_device_descriptor.align())?
+    assert_eq(DeviceDescriptor.fields.len(), libusb_device_descriptor.fields.len())?
+    for field in DeviceDescriptor.fields {
+        let native = libusb_device_descriptor.fields[field.index]
+        assert_eq(field.offset, native.offset)?
+        assert_eq(field.type_name, native.type_name)?
+    }
+}
+
+test "USB device and configuration descriptors preserve little-endian IDs" {
+    let raw: [u8; 18] = [18, 1, 0x00, 0x02, 0, 0, 0, 64, 0x34, 0x12, 0x78, 0x56, 1, 1, 1, 2, 3, 1]
+    let dev = parse_device_descriptor(raw[0..18])?
+    assert_eq((dev.vendor_id, dev.product_id), (0x1234, 0x5678))?
+    let config: [u8; 25] = [9, 2, 25, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 1, 3, 1, 1, 0, 7, 5, 0x81, 3, 8, 0, 10]
+    let parsed = parse_configuration(config[0..25])?
+    assert_eq(parsed.interfaces[0].endpoints[0].address, 0x81)?
+    assert_eq(parsed.interfaces[0].endpoints[0].max_packet_size, 8)?
+    assert(parse_configuration(config[0..24]).is_err())?
+}
+
+test "USB string descriptor bounds, surrogate pairs, and recovery" {
+    let raw: [u8; 10] = [10, 3, 65, 0, 0x3e, 0xd8, 0x55, 0xdd, 0x00, 0xdc]
+    assert_eq(parse_string_descriptor(raw[0..10])?.as_str(), "A🥕�")?
+    assert(parse_string_descriptor(raw[0..9]).is_err())?
+    assert(validate_endpoint(0x81).is_ok())?
+    assert(validate_endpoint(0x91).is_err())?
+    assert(validate_endpoint(0x80).is_err())?
+    assert(count_result(3, 2).is_err())?
+}
+
+priv fn captured_hex(text: str): Result<List<u8>> {
+    let mut digits = String.new()
+    for byte in text.as_bytes() {
+        if byte > 32 {
+            digits.push(byte as char)
+        }
+    }
+    Result.Ok(std.encoding.hex_decode(digits.as_str())?)
+}
+
+test "recorded USB keyboard keeps HID-separated endpoint and product name" {
+    let bytes = captured_hex(embed("descriptor_fixtures/keyboard.hex"))?
+    let device = parse_device_descriptor(bytes[0..18])?
+    let config = parse_configuration(bytes[18..bytes.len()])?
+    assert_eq((device.vendor_id, device.product_id, device.usb_version), (0x0510, 0x0002, 0x0110))?
+    assert_eq((device.max_packet_zero, device.product_index), (8, 2))?
+    assert_eq((config.value, config.attributes, config.maximum_power), (1, 0xa0, 20))?
+    assert_eq(config.interfaces.len(), 1)?
+    let boot = &config.interfaces[0]
+    assert_eq((boot.number, boot.alternate), (0, 0))?
+    assert_eq((boot.class_code, boot.subclass, boot.protocol), (3, 1, 1))?
+    assert_eq(boot.endpoints.len(), 1)?
+    assert_eq(boot.endpoints[0], Endpoint { address: 0x81, attributes: 3, max_packet_size: 8, interval: 10 })?
+
+    let name = captured_hex(embed("descriptor_fixtures/keyboard_product.hex"))?
+    assert_eq(parse_string_descriptor(name.as_slice())?.as_str(), "USB JIS Mini Keyboard")?
+}
+
+test "recorded USB flash stick preserves bulk direction and 512-byte packets" {
+    let bytes = captured_hex(embed("descriptor_fixtures/flash.hex"))?
+    let device = parse_device_descriptor(bytes[0..18])?
+    let config = parse_configuration(bytes[18..bytes.len()])?
+    assert_eq((device.vendor_id, device.product_id, device.device_version), (0x0951, 0x1665, 0x0200))?
+    assert_eq((config.value, config.maximum_power), (1, 50))?
+    assert_eq(config.interfaces.len(), 1)?
+    let storage = &config.interfaces[0]
+    assert_eq((storage.number, storage.alternate), (0, 0))?
+    assert_eq((storage.class_code, storage.subclass, storage.protocol), (8, 6, 0x50))?
+    assert_eq(storage.endpoints.len(), 2)?
+    assert_eq(storage.endpoints[0], Endpoint { address: 0x81, attributes: 2, max_packet_size: 512, interval: 0 })?
+    assert_eq(storage.endpoints[1], Endpoint { address: 0x02, attributes: 2, max_packet_size: 512, interval: 0 })?
+}
+
+test "recorded USB composite audio preserves the complete 16-bit length and alternate settings" {
+    let bytes = captured_hex(embed("descriptor_fixtures/composite_audio.hex"))?
+    let device = parse_device_descriptor(bytes[0..18])?
+    let raw = bytes[18..bytes.len()]
+    let config = parse_configuration(raw)?
+    assert_eq((device.vendor_id, device.product_id, device.class_code), (0x2d87, 0xc002, 0xef))?
+    assert_eq(raw.len(), 311)?
+    assert_eq(config.interfaces.len(), 6)?
+    let control = &config.interfaces[0]
+    assert_eq((control.number, control.alternate), (0, 0))?
+    assert_eq((control.class_code, control.subclass, control.protocol), (1, 1, 0x20))?
+    assert(control.endpoints.is_empty())?
+    assert(config.interfaces[1].endpoints.is_empty())?
+    for alt in 0 as usize..5 {
+        let stream = &config.interfaces[alt + 1]
+        assert_eq((stream.number, stream.alternate), (1, alt as u8))?
+        assert_eq((stream.class_code, stream.subclass, stream.protocol), (1, 2, 0x20))?
+        if alt > 0 {
+            assert_eq(stream.endpoints.len(), 2)?
+            assert_eq(stream.endpoints[0], Endpoint { address: 1, attributes: 5, max_packet_size: 776, interval: 1 })?
+            assert_eq(
+                stream.endpoints[1],
+                Endpoint { address: 0x81, attributes: 0x11, max_packet_size: 4, interval: 4 },
+            )?
+        }
+    }
+    // A strict prefix still advertises 311 bytes, even after the 255-byte
+    // boundary. It must not be accepted as a smaller complete tree.
+    for prefix in 0..raw.len() {
+        assert(parse_configuration(raw[0..prefix]).err() == Option.Some(UsbError.BadDescriptor))?
+    }
+}
+
+test "USB language table keeps declared little-endian IDs in order" {
+    let languages: [u8; 7] = [6, 3, 0x09, 0x04, 0x11, 0x04, 0xff]
+    let parsed = parse_string_languages(languages[0..7])?
+    assert_eq((parsed.len(), parsed[0], parsed[1]), (2, 0x0409, 0x0411))?
+    assert_eq(parse_string_languages(languages[0..5]).err(), Option.Some(UsbError.BadDescriptor))?
+    let empty: [u8; 2] = [2, 3]
+    assert_eq(parse_string_languages(empty[0..2]).err(), Option.Some(UsbError.BadDescriptor))?
+    let wrong_kind: [u8; 4] = [4, 2, 0x09, 0x04]
+    assert_eq(parse_string_languages(wrong_kind[0..4]).err(), Option.Some(UsbError.BadDescriptor))?
+}

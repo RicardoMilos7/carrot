@@ -1,0 +1,207 @@
+//@ carrot-test passed=7 failed=0
+
+use std.testing.Gen
+
+use bincode
+use cbor
+use csv
+use ini
+use json
+use msgpack
+use protobuf.{Decoder, Encoder, ProtoError, Tag, WireType}
+use toml
+use xml
+use yaml
+
+priv use document_workflows.check_generated_release
+
+priv struct Metadata : Serialize, Deserialize, Clone, Eq, Debug {
+    title: String,
+    enabled: bool,
+}
+
+priv struct Record : Serialize, Deserialize, Eq, Debug {
+    meta: Metadata,
+    values: List<i64>,
+}
+
+// The input bytes choose typed values. They are never used as parser input,
+// paths, or format instructions. Both the generator and every record are bounded.
+priv fn record_from(data: [u8]): Record {
+    let count = data.len().min(256)
+    let mut gen = Gen.from_bytes(data[0..count], 12)
+    record_from_gen(&mut gen)
+}
+
+priv fn record_from_gen(gen: &mut Gen): Record {
+    let titles = ["", "café 🥕", "quote: \" and slash: \\", "line\nnext\ttab", "& < > ; # literal"]
+    let index = gen.range_usize(0, titles.len())
+    let meta = Metadata { title: titles[index].to_string(), enabled: gen.next_bool() }
+    let size = gen.range_usize(0, 13)
+    let mut values = List<i64>.new()
+    for _ in 0..size {
+        let value = match gen.range_usize(0, 9) {
+            0 => i64.MIN,
+            1 => i64.MAX,
+            2 => -1,
+            3 => 0,
+            4 => 23,
+            5 => 31,
+            6 => 127,
+            7 => 256,
+            _ => gen.range_i64(-1000000, 1000001),
+        }
+        values.push(value)
+    }
+    Record { meta, values }
+}
+
+priv error enum FixtureError {
+    Mismatch(String) "format fixture mismatch: {0}",
+}
+
+priv fn verify(condition: bool, label: str): Result<(), FixtureError> {
+    if !condition {
+        return Result.Err(FixtureError.Mismatch(label.to_string()))
+    }
+    Result.Ok(())
+}
+
+priv fn check_text(value: &Record): Result<()> {
+    let compact = json.to_string(value)?
+    let pretty = json.to_string_pretty(value)?
+    verify(json.from_str<Record>(compact.as_str())? == *value, "compact JSON round trip")?
+    verify(json.from_str<Record>(pretty.as_str())? == *value, "pretty JSON round trip")?
+    let source = toml.to_string(value)?
+    let decoded = toml.from_str<Record>(source.as_str())?
+    verify(decoded == *value, "TOML round trip")?
+    verify(toml.to_string(&decoded)? == source, "stable TOML encoding")?
+    let yaml_text = yaml.to_string(value)?
+    let yaml_value = yaml.from_str<Record>(yaml_text.as_str())?
+    verify(yaml_value == *value, "YAML round trip")?
+    verify(yaml.to_string(&yaml_value)? == yaml_text, "stable YAML encoding")?
+    let xml_compact = xml.to_string(value)?
+    let xml_pretty = xml.to_string_pretty(value)?
+    verify(xml.from_str<Record>(xml_compact.as_str())? == *value, "compact XML round trip")?
+    verify(xml.from_str<Record>(xml_pretty.as_str())? == *value, "pretty XML round trip")?
+    // INI is flat and only imports derived records. Exercise its document
+    // writer directly, then read the result through the typed adapter.
+    let mut ini_doc = ini.parse("title = unset\nenabled = false\n")?
+    ini_doc.set("", "title", value.meta.title.as_str())
+    ini_doc.set("", "enabled", if value.meta.enabled { "true" } else { "false" })
+    let ini_text = ini_doc.to_string()
+    verify(ini.from_str<Metadata>(ini_text.as_str())? == value.meta, "INI round trip")?
+    // CSV is flat: check the metadata row separately from its nested list.
+    let rows = List.from([value.meta.clone()])
+    let csv_text = csv.to_string(&rows)?
+    verify(csv.from_str<Metadata>(csv_text.as_str())? == rows, "CSV round trip")?
+    check_generated_release(value.values.len(), value.meta.enabled)
+}
+
+priv fn encode_proto_record(value: &Record): List<u8> {
+    let mut output = Encoder.new()
+    output.write_tag(1, WireType.LengthDelimited)
+    output.write_string(value.meta.title.as_str())
+    output.write_tag(2, WireType.Varint)
+    output.write_bool(value.meta.enabled)
+    for entry in value.values.as_slice() {
+        output.write_tag(3, WireType.Varint)
+        output.write_sint64(entry)
+    }
+    output.finish()
+}
+
+// A deliberately small schema for the conformance record. Real users can
+// generate their own schema types; the oracle checks the public wire API.
+priv fn proto_fixture_error(why: ProtoError): FixtureError {
+    FixtureError.Mismatch(why.to_string())
+}
+
+priv fn decode_proto_record(data: [u8]): Result<Record> {
+    let mut input = Decoder.new(data)
+    verify(
+        input.read_tag().map_err(proto_fixture_error)? ==
+            Option.Some(Tag { field_number: 1, wire_type: WireType.LengthDelimited }),
+        "Protobuf title field",
+    )?
+    let title = input.read_string().map_err(proto_fixture_error)?
+    verify(
+        input.read_tag().map_err(proto_fixture_error)? ==
+            Option.Some(Tag { field_number: 2, wire_type: WireType.Varint }),
+        "Protobuf enabled field",
+    )?
+    let enabled = input.read_bool().map_err(proto_fixture_error)?
+    let mut values = List<i64>.new()
+    while let Option.Some(tag) = input.read_tag().map_err(proto_fixture_error)? {
+        verify(tag.field_number == 3 && tag.wire_type == WireType.Varint, "Protobuf signed value field")?
+        values.push(input.read_sint64().map_err(proto_fixture_error)?)
+    }
+    Result.Ok(Record { meta: Metadata { title, enabled }, values })
+}
+
+priv fn check_binary(value: &Record): Result<()> {
+    let proto_bytes = encode_proto_record(value)
+    let proto_value = decode_proto_record(proto_bytes.as_slice())?
+    verify(proto_value == *value, "Protobuf round trip")?
+    verify(encode_proto_record(&proto_value) == proto_bytes, "stable Protobuf wire encoding")?
+    let cbor_bytes = cbor.to_bytes_deterministic(value)?
+    let cbor_value = cbor.from_bytes<Record>(cbor_bytes.as_slice())?
+    verify(cbor_value == *value, "CBOR round trip")?
+    verify(cbor.to_bytes_deterministic(&cbor_value)? == cbor_bytes, "deterministic CBOR encoding")?
+    let msgpack_bytes = msgpack.to_bytes(value)?
+    let msgpack_value = msgpack.from_bytes<Record>(msgpack_bytes.as_slice())?
+    verify(msgpack_value == *value, "MessagePack round trip")?
+    verify(msgpack.to_bytes(&msgpack_value)? == msgpack_bytes, "stable MessagePack encoding")?
+    for config in [bincode.Config.standard(), bincode.Config.legacy()] {
+        let bytes = bincode.to_bytes_with(value, config)?
+        let decoded = bincode.from_bytes_with<Record>(bytes.as_slice(), config)?
+        verify(decoded == *value, "Bincode round trip")?
+        verify(bincode.to_bytes_with(&decoded, config)? == bytes, "stable Bincode encoding")?
+    }
+    Result.Ok(())
+}
+
+priv fn finish_fuzz(result: Result<()>) {
+    if let Result.Err(why) = result {
+        panic(format("{}", why).as_str())
+    }
+}
+
+fuzz text_roundtrip(data: [u8]) {
+    finish_fuzz(check_text(&record_from(data)))
+}
+
+fuzz binary_roundtrip(data: [u8]) {
+    finish_fuzz(check_binary(&record_from(data)))
+}
+
+priv fn check_seed(data: [u8]): Result<()> {
+    let value = record_from(data)
+    check_text(&value)?
+    check_binary(&value)
+}
+
+test "all formats round-trip the committed structured seeds" {
+    check_seed(embed("fixtures/empty-list.seed"))?
+    check_seed(embed("fixtures/signed-edges.seed"))?
+    check_seed(embed("fixtures/varied.seed"))?
+    let empty: [u8; 0] = []
+    check_seed(empty[0..0])?
+}
+
+test "all formats round-trip the same typed property cases on every runner" {
+    // Keep this deterministic and cheap enough for the normal CI matrix.
+    // In a failure, print the seed rather than the generated document.
+    for seed in 0..64 {
+        let mut gen = Gen.from_seed(seed as u64, size: 12)
+        let record = record_from_gen(&mut gen)
+        if let Result.Err(why) = check_text(&record) {
+            return Result.Err(FixtureError.Mismatch(format("text seed {seed}: {why}")))
+        }
+        if let Result.Err(why) = check_binary(&record) {
+            return Result.Err(FixtureError.Mismatch(format("binary seed {seed}: {why}")))
+        }
+    }
+}
+
+fn main() {}

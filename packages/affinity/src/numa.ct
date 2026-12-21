@@ -1,0 +1,726 @@
+//! Native NUMA policy allocators using anonymous mappings, without libnuma.
+priv use std.alloc.Allocator
+priv use std.target.{Arch, Os, arch, os}
+
+priv use affinity.{AffinityError, current_node}
+priv use numa_windows.PreferredStripes
+priv use winapi.loaded_kernel_export
+
+priv const NODE_WORDS: usize = 16
+priv const NODE_BITS: usize = NODE_WORDS * 64
+priv const MPOL_BIND: i32 = 2
+priv const MPOL_INTERLEAVE: i32 = 3
+priv const MPOL_F_MEMS_ALLOWED: u32 = 4
+
+c {
+    priv fn syscall(number: isize, ...): isize
+    priv fn __errno_location(): CPtr<i32>
+    priv fn getpagesize(): i32
+    priv fn mincore(address: CPtr<u8>, size: usize, residency: CPtr<u8>): i32
+    priv fn mmap(address: CPtr<u8>, size: usize, protect: i32, flags: i32, descriptor: i32, offset: i64): CPtr<u8>
+    priv fn munmap(start: CPtr<u8>, size: usize): i32
+    priv fn memcpy(dest: CPtr<u8>, source: CPtr<u8>, length: usize): CPtr<u8>
+    priv fn GetCurrentProcess(): isize
+    priv fn VirtualAllocExNuma(
+        process: isize,
+        address: CPtr<u8>,
+        size: usize,
+        alloc_type: u32,
+        protect: u32,
+        node: u32,
+    ): CPtr<u8>
+    priv fn VirtualFree(address: CPtr<u8>, size: usize, free_type: u32): i32
+    priv fn VirtualQuery(address: CPtr<CVoid>, info: CPtr<WinMemoryRegion>, size: usize): usize
+}
+
+priv fn linux_get_mempolicy_number(): isize {
+    if arch == Arch.Aarch64 {
+        236
+    } else {
+        239
+    }
+}
+
+priv fn ids_from_node_mask(mask: [u64]): Result<List<u32>, AffinityError> {
+    let mut ids = List<u32>.new()
+    for word in 0..mask.len() {
+        let bits = mask[word]
+        if bits != 0 {
+            for bit in 0..64 {
+                if bits & (1 << bit) != 0 {
+                    ids.push((word * 64 + bit as usize) as u32)
+                }
+            }
+        }
+    }
+    if ids.is_empty() {
+        return Result.Err(AffinityError.System)
+    }
+    Result.Ok(ids)
+}
+
+/// Return the memory node IDs allowed by Linux's cpuset for this native
+/// thread, in ascending order. An error does not imply node zero is usable.
+/// This is separate from system topology, CPU affinity, and memory policy;
+/// the allowlist can change and does not guarantee successful placement.
+/// Other operating systems return Unsupported.
+///
+/// ```
+/// use affinity
+/// if let Result.Ok(ids) = affinity.allowed_memory_nodes() {
+///     assert(!ids.is_empty())
+///     let _ = affinity.NodeAllocator.on_node(ids[0])
+/// }
+/// ```
+fn allowed_memory_nodes(): Result<List<u32>, AffinityError> {
+    if os == Os.Linux {
+        let mut mask: [u64; NODE_WORDS] = [0; NODE_WORDS]
+        // Sample the caller directly. A procfs read through a blocking-I/O
+        // helper could resolve /proc/thread-self to a different native thread.
+        let result = unsafe {
+            syscall(
+                linux_get_mempolicy_number(),
+                CPtr<i32>.null(),
+                (&mut mask[0]) as CPtr<u64>,
+                NODE_BITS,
+                CPtr<u8>.null(),
+                MPOL_F_MEMS_ALLOWED,
+            )
+        }
+        if result != 0 {
+            return Result.Err(AffinityError.System)
+        }
+        return ids_from_node_mask(mask[0..NODE_WORDS])
+    }
+    Result.Err(AffinityError.Unsupported)
+}
+
+test "Linux NUMA memory allowlist preserves sparse node IDs across the whole mask" {
+    let mut mask: [u64; NODE_WORDS] = [0; NODE_WORDS]
+    assert_eq(ids_from_node_mask(mask[0..NODE_WORDS]).err(), Option.Some(AffinityError.System))?
+    mask[0] = 1 | (1 << 63)
+    mask[1] = 1
+    mask[NODE_WORDS - 1] = 1 << 63
+    assert_eq(ids_from_node_mask(mask[0..NODE_WORDS])?, List.from([0 as u32, 63, 64, 1023]))?
+}
+
+test "Linux native NUMA memory-node allowance agrees with the calling thread status" {
+    if os != Os.Linux {
+        assert_eq(allowed_memory_nodes().err(), Option.Some(AffinityError.Unsupported))?
+        return Result.Ok(())
+    }
+    let actual = match allowed_memory_nodes() {
+        Result.Ok(ids) => ids,
+        Result.Err(AffinityError.System) => {
+            println("SKIP Linux memory-node allowlist syscall unavailable")
+            return Result.Ok(())
+        }
+        Result.Err(why) => panic(format("{why}").as_str()),
+    }
+    let report = match read_to_string("/proc/thread-self/status") {
+        Result.Ok(status) => status,
+        Result.Err(_) => {
+            println("SKIP Linux thread status unavailable for memory-node comparison")
+            return Result.Ok(())
+        }
+    }
+    let prefix = "Mems_allowed_list:"
+    for line in report.as_str().split_char('\n') {
+        if line.starts_with(prefix) {
+            let expected = affinity.CoreSet.parse(line[prefix.len()..line.len()].trim())?.ids()
+            assert_eq(expected.len(), actual.len())?
+            for i in 0..expected.len() {
+                assert_eq(actual[i] as usize, expected[i])?
+            }
+            println("VERIFY linux-numa-allowed-memory")
+            return Result.Ok(())
+        }
+    }
+    println("SKIP Linux thread status omits the effective memory-node list")
+}
+
+/// Allocator that requests native NUMA placement for fresh memory.
+/// Linux applies the requested bind/interleave policy. Win64 attaches an
+/// advisory preferred node; the OS can consume memory elsewhere when
+/// necessary. Null allocations report OS refusal to fallible container
+/// methods.
+///
+/// ```
+/// # use affinity
+/// if let Result.Ok(alloc) = affinity.NodeAllocator.on_node(0) {
+///     let mut list = List<u32, affinity.NodeAllocator>.new_in(alloc)
+///     list.push(42)
+///     assert_eq(list[0], 42)
+/// }
+/// ```
+struct NodeAllocator {
+    priv mask: [u64; NODE_WORDS],
+    priv mode: i32,
+    priv preferred: u32,
+    priv stripes: Option<PreferredStripes>,
+}
+
+NodeAllocator {
+    /// Request one NUMA node. Linux binds; Windows chooses a preferred node.
+    /// A constructor probe catches an immediate operating-system refusal.
+    ///
+    /// ```
+    /// # use affinity
+    /// assert(affinity.NodeAllocator.on_node(1024).is_err())
+    /// ```
+    fn on_node(node: u32): Result<NodeAllocator, AffinityError> {
+        let ids = [node]
+        new_policy(ids[0..1], MPOL_BIND)
+    }
+
+    /// On Linux, request kernel interleave among the selected existing nodes.
+    /// Win64 callers can request advisory stripes with `interleaved_preferred`.
+    ///
+    /// ```
+    /// # use affinity
+    /// let ids: [u32; 2] = [0, 1]
+    /// let _ = affinity.NodeAllocator.interleaved(ids[0..2])
+    /// ```
+    fn interleaved(nodes: [u32]): Result<NodeAllocator, AffinityError> {
+        new_policy(nodes, MPOL_INTERLEAVE)
+    }
+
+    /// On Win64, cycle preferred nodes in input order over a contiguous
+    /// region using one private allocation per stripe. This is advisory;
+    /// Windows may back any stripe with pages from other nodes.
+    ///
+    /// Stripe size defaults to 1 MiB (or the system allocation granularity
+    /// if larger). An explicit size must be a positive multiple of that
+    /// granularity. This constructor accepts distinct existing node IDs;
+    /// older hosts without VirtualAlloc2 return Unsupported. Each region
+    /// may contain up to 65,536 stripes; choose a larger stripe for bigger
+    /// buffers. A refused allocation never falls back to unstriped memory.
+    ///
+    /// ```
+    /// # use affinity
+    /// let preferred: [u32; 2] = [0, 1]
+    /// if let Result.Ok(alloc) = affinity.NodeAllocator.interleaved_preferred(preferred[0..2]) {
+    ///     let mut sample = List<u8, affinity.NodeAllocator>.new_in(alloc)
+    ///     sample.push(42)
+    ///     assert_eq(sample[0], 42)
+    /// }
+    /// ```
+    fn interleaved_preferred(nodes: [u32], stripe_bytes: usize = 0): Result<NodeAllocator, AffinityError> {
+        if os != Os.Windows {
+            return Result.Err(AffinityError.Unsupported)
+        }
+        let (mask, ordered) = distinct_nodes(nodes)?
+        let stripes = PreferredStripes.open(ordered, stripe_bytes)?
+        Result.Ok(NodeAllocator { mask, mode: MPOL_INTERLEAVE, preferred: nodes[0], stripes: Option.Some(stripes) })
+    }
+}
+
+priv fn distinct_nodes(nodes: [u32]): Result<([u64; NODE_WORDS], List<u32>), AffinityError> {
+    if nodes.is_empty() || nodes.len() > NODE_BITS {
+        return Result.Err(AffinityError.InvalidSet)
+    }
+    let mut mask: [u64; NODE_WORDS] = [0; NODE_WORDS]
+    let mut ordered = List<u32>.with_capacity(nodes.len())
+    for node in nodes {
+        let i = node as usize
+        if i >= NODE_BITS {
+            return Result.Err(AffinityError.InvalidSet)
+        }
+        let bit: u64 = 1 << (i % 64)
+        if (mask[i / 64] & bit) != 0 {
+            return Result.Err(AffinityError.InvalidSet)
+        }
+        mask[i / 64] |= bit
+        ordered.push(node)
+    }
+    Result.Ok((mask, ordered))
+}
+
+priv fn new_policy(nodes: [u32], mode: i32): Result<NodeAllocator, AffinityError> {
+    if os != Os.Linux && (os != Os.Windows || mode != MPOL_BIND) {
+        return Result.Err(AffinityError.Unsupported)
+    }
+    if nodes.is_empty() || nodes.len() > NODE_BITS {
+        return Result.Err(AffinityError.InvalidSet)
+    }
+    let mut mask: [u64; NODE_WORDS] = [0; NODE_WORDS]
+    for node in nodes {
+        let i = node as usize
+        if i >= NODE_BITS {
+            return Result.Err(AffinityError.InvalidSet)
+        }
+        mask[i / 64] |= 1 << (i % 64)
+    }
+    let mut alloc = NodeAllocator { mask, mode, preferred: nodes[0], stripes: Option.None }
+    unsafe {
+        // A probe reserves an untouched anonymous page. Permission and
+        // unsupported-memory-node failures are surfaced immediately.
+        let probe = alloc.allocate(1, 1)
+        if probe.is_null() {
+            return Result.Err(AffinityError.System)
+        }
+        alloc.deallocate(probe, 1, 1)
+    }
+    Result.Ok(alloc)
+}
+
+NodeAllocator : Allocator {
+    /// Allocate an anonymous mapping with the requested policy.
+    ///
+    /// ```
+    /// # use affinity
+    /// if let Result.Ok(allocator) = affinity.NodeAllocator.on_node(0) {
+    ///     let mut bytes = List<u8, affinity.NodeAllocator>.new_in(allocator)
+    ///     let _ = bytes.try_reserve(8)
+    /// }
+    /// ```
+    fn allocate(&mut self, size: usize, align: usize): CPtr<u8> {
+        unsafe {
+            if size == 0 || align == 0 || align > 16 || (align & (align - 1)) != 0 {
+                return CPtr.null()
+            }
+            if os == Os.Windows {
+                if let Option.Some(stripes) = self.stripes.take() {
+                    let result = stripes.allocate(size)
+                    self.stripes = Option.Some(stripes)
+                    return result as CPtr<u8>
+                }
+                return VirtualAllocExNuma(GetCurrentProcess(), CPtr.null(), size, 0x3000, 4, self.preferred)
+            }
+            if os != Os.Linux {
+                return CPtr.null()
+            }
+            let pointer = mmap(CPtr.null(), size, 3, 0x22, -1, 0)
+            if pointer as usize == usize.MAX {
+                return CPtr.null()
+            }
+            let number: isize = if arch == Arch.Aarch64 { 235 } else { 237 }
+            let status = syscall(number, pointer, size, self.mode, (&self.mask[0]) as CPtr<u64>, NODE_BITS, 0 as u32)
+            if status < 0 {
+                let _ = munmap(pointer, size)
+                return CPtr.null()
+            }
+            pointer
+        }
+    }
+
+    /// Resize by allocating a fresh region with the same policy.
+    ///
+    /// ```
+    /// # use affinity
+    /// fn expand(list: &mut List<u8, affinity.NodeAllocator>) {
+    ///     let _ = list.try_reserve(8192)
+    /// }
+    /// ```
+    fn reallocate(&mut self, pointer: CPtr<u8>, size: usize, new_size: usize, align: usize): CPtr<u8> {
+        unsafe {
+            let next = self.allocate(new_size, align)
+            if next.is_null() {
+                return next
+            }
+            let _ = memcpy(next, pointer, size.min(new_size))
+            self.deallocate(pointer, size, align)
+            next
+        }
+    }
+
+    /// Release a region previously obtained from this allocator.
+    ///
+    /// ```
+    /// # use affinity
+    /// fn dispose(x: List<u64, affinity.NodeAllocator>) {
+    ///     drop(x)
+    /// }
+    /// ```
+    fn deallocate(&mut self, pointer: CPtr<u8>, size: usize, _align: usize) {
+        if os == Os.Linux {
+            let _ = unsafe { munmap(pointer, size) }
+        } else if os == Os.Windows {
+            if let Option.Some(stripes) = self.stripes.take() {
+                unsafe { stripes.deallocate(pointer as usize, size) }
+                self.stripes = Option.Some(stripes)
+            } else {
+                let _ = unsafe { VirtualFree(pointer, 0, 0x8000) }
+            }
+        }
+    }
+}
+
+test "Linux NUMA allocator binds and preserves resized contents when allowed" {
+    if os == Os.Windows {
+        let node = current_node()?
+        let mut values = List<u32, NodeAllocator>.new_in(NodeAllocator.on_node(node)?)
+        values.push(42)
+        assert_eq(values[0], 42)?
+        let ids = [node]
+        assert(NodeAllocator.interleaved(ids[0..1]).err() == Option.Some(AffinityError.Unsupported))?
+        return Result.Ok(())
+    }
+    if os != Os.Linux {
+        assert(NodeAllocator.on_node(0).err() == Option.Some(AffinityError.Unsupported))?
+        return Result.Ok(())
+    }
+    assert(NodeAllocator.on_node(NODE_BITS as u32).err() == Option.Some(AffinityError.InvalidSet))?
+    let cpu_node = current_node()?
+    let node = if let Result.Ok(allowed) = allowed_memory_nodes() {
+        if allowed.iter().any(|id| id == cpu_node) {
+            cpu_node
+        } else {
+            allowed[0]
+        }
+    } else {
+        cpu_node
+    }
+    let mut alloc = match NodeAllocator.on_node(node) {
+        Result.Ok(value) => value,
+        Result.Err(AffinityError.System) => {
+            println("SKIP NUMA memory policy unavailable in this container")
+            return Result.Ok(())
+        }
+        Result.Err(why) => panic(format("{why}").as_str()),
+    }
+    unsafe {
+        let data = alloc.allocate(8, 8)
+        assert(!data.is_null())?
+        *data = 42
+        let mut located: i32 = -1
+        let status = syscall(
+            linux_get_mempolicy_number(),
+            (&mut located) as CPtr<i32>,
+            CPtr<u64>.null(),
+            0 as usize,
+            data,
+            3 as u32,
+        )
+        assert_eq(status, 0)?
+        assert_eq(located as u32, node)?
+        let grown = alloc.reallocate(data, 8, 8192, 8)
+        assert(!grown.is_null())?
+        assert_eq(*grown, 42)?
+        alloc.deallocate(grown, 8192, 8)
+    }
+    println("VERIFY linux-numa-bind")
+}
+
+test "preferred NUMA node lists reject duplicates and preserve supplied stripe order" {
+    let ids: [u32; 3] = [65, 1, 63]
+    let (mask, ordered) = distinct_nodes(ids[0..3])?
+    assert_eq(ordered, List.from([65 as u32, 1, 63]))?
+    assert_eq(mask[0], (1 as u64) << 63 | 2)?
+    assert_eq(mask[1], 2)?
+    let bad: [u32; 3] = [65, 1, 65]
+    assert_eq(distinct_nodes(bad[0..3]).err(), Option.Some(AffinityError.InvalidSet))?
+    let out_of_range: [u32; 1] = [NODE_BITS as u32]
+    assert_eq(distinct_nodes(out_of_range[0..1]).err(), Option.Some(AffinityError.InvalidSet))?
+    assert_eq(distinct_nodes(ids[0..0]).err(), Option.Some(AffinityError.InvalidSet))?
+}
+
+// PSAPI_WORKING_SET_EX_INFORMATION is an address and an ULONG_PTR bitfield.
+priv struct WinSampledPage : C {
+    address: usize,
+    flags: usize,
+}
+
+priv fn resident_node(flags: usize): Option<u32> {
+    // When Valid is zero, the NUMA bits are not meaningful. Bad pages are
+    // also not evidence of where a successful allocation was placed.
+    if flags & 1 == 0 || flags & (1 << 31) != 0 {
+        return Option.None
+    }
+    Option.Some(((flags >> 16) & 63) as u32)
+}
+
+priv fn win_sample_nodes(first: usize, second: usize): Option<(u32, u32)> {
+    if os == Os.Windows {
+        let symbol = unsafe { loaded_kernel_export("K32QueryWorkingSetEx") }
+        if unsafe { symbol.is_null() } {
+            return Option.None
+        }
+        let mut pages = [WinSampledPage { address: first, flags: 0 }, WinSampledPage { address: second, flags: 0 }]
+        let status = unsafe {
+            let call = symbol as c fn(isize, CPtr<WinSampledPage>, u32): i32
+            call(GetCurrentProcess(), (&mut pages[0]) as CPtr<WinSampledPage>, (2 * WinSampledPage.size()) as u32)
+        }
+        if status != 0 {
+            return Option.Some((resident_node(pages[0].flags)?, resident_node(pages[1].flags)?))
+        }
+    }
+    Option.None
+}
+
+test "Windows NUMA working set ignores nonresident and bad page flag records" {
+    assert_eq(resident_node(11 << 16), Option.None)?
+    assert_eq(resident_node((11 << 16) | 1 | (1 << 31)), Option.None)?
+    assert_eq(resident_node((63 << 16) | (1 << 23) | 1), Option.Some(63))?
+    assert_eq(resident_node(1), Option.Some(0))?
+}
+
+test "Windows advisory NUMA memory spans stripes and preserves bytes on resize" {
+    if os != Os.Windows {
+        let ids: [u32; 1] = [0]
+        assert_eq(NodeAllocator.interleaved_preferred(ids[0..1]).err(), Option.Some(AffinityError.Unsupported))?
+        return Result.Ok(())
+    }
+    let local = current_node()?
+    let mut ids = [local, local]
+    let mut used: usize = 1
+    let mut sampleable = false
+    if let Result.Ok(catalog) = affinity.nodes() {
+        // PSAPI encodes a six-bit NUMA node ID. Do not interpret that
+        // physical sample on a topology with larger IDs.
+        sampleable = catalog.iter().any(|node| node.id == local) && catalog.iter().all(|node| node.id < 64)
+        for node in catalog.iter() {
+            if node.id != local && node.id < NODE_BITS as u32 && node.memory.free_bytes.unwrap_or(0) > 0 {
+                ids[1] = node.id
+                used = 2
+                break
+            }
+        }
+    }
+
+    // Test an explicit stripe length so the allocation crosses the same
+    // seam on any supported Windows allocation granularity.
+    let seam: usize = 1024 * 1024
+    let mut alloc = match NodeAllocator.interleaved_preferred(ids[0..used], stripe_bytes: seam) {
+        Result.Ok(value) => value,
+        Result.Err(AffinityError.Unsupported) => {
+            println("SKIP Windows VirtualAlloc2 unavailable")
+            return Result.Ok(())
+        }
+        Result.Err(AffinityError.InvalidSet) => {
+            println("SKIP Windows test stripe length does not match allocation granularity")
+            return Result.Ok(())
+        }
+        Result.Err(why) => panic(format("{why}").as_str()),
+    }
+
+    // Verify a stripe seam across an unsuccessful grow and a later
+    // successful grow. Working-set observations are reported separately
+    // from the advisory allocator contract, not treated as guaranteed.
+    let original = seam + 13
+    let mut observed: Option<(u32, u32)> = Option.None
+    unsafe {
+        let ptr = alloc.allocate(original, 16)
+        assert(!ptr.is_null())?
+        assert_eq((ptr as usize) % 16, 0)?
+        *(ptr + (seam - 1)) = 41
+        *(ptr + seam) = 42
+        if sampleable {
+            observed = win_sample_nodes((ptr as usize) + seam - 1, (ptr as usize) + seam)
+        }
+        assert(alloc.reallocate(ptr, original, usize.MAX, 16).is_null())?
+        assert_eq(*(ptr + (seam - 1)), 41)?
+        assert_eq(*(ptr + seam), 42)?
+        let grown = alloc.reallocate(ptr, original, 2 * seam + 1, 16)
+        assert(!grown.is_null())?
+        assert_eq(*(grown + (seam - 1)), 41)?
+        assert_eq(*(grown + seam), 42)?
+        *(grown + 2 * seam) = 43
+        assert_eq(*(grown + 2 * seam), 43)?
+        alloc.deallocate(grown, 2 * seam + 1, 16)
+    }
+    println("VERIFY windows-numa-stripes")
+    if used == 2 {
+        println("VERIFY windows-numa-two-preferences")
+    } else {
+        println("SKIP two Windows NUMA preferences: only one eligible memory node")
+    }
+    if let Option.Some((a, b)) = observed {
+        let left = ids[0]
+        let right = ids[used - 1]
+        println("Windows resident NUMA nodes (requested {left},{right}): {a},{b}")
+        println("VERIFY windows-numa-residency")
+        if used == 2 && ((a == left && b == right) || (a == right && b == left)) {
+            println("VERIFY windows-numa-observed-two-nodes")
+        }
+    } else {
+        println("SKIP Windows NUMA physical sample: pages or full topology not observable")
+    }
+}
+
+test "Linux NUMA interleave installs the requested regional policy when permitted" {
+    if os == Os.Linux {
+        let local = current_node()?
+        let mut ids = [local, local]
+        let mut used: usize = 1
+        // Only include a second node when the kernel lists it in our
+        // effective memory-node mask and reports physical memory on it.
+        if let Result.Ok(allowed) = allowed_memory_nodes() {
+            ids[0] = if allowed.iter().any(|id| id == local) { local } else { allowed[0] }
+            if let Result.Ok(catalog) = affinity.nodes() {
+                let mut found: usize = 0
+                for entry in catalog.iter() {
+                    if allowed.iter().any(|id| id == entry.id) && entry.memory.total_bytes.unwrap_or(0) > 0 {
+                        ids[found] = entry.id
+                        found += 1
+                        if found == ids.len() {
+                            break
+                        }
+                    }
+                }
+                used = found.max(1)
+            }
+        }
+        let mut alloc = match NodeAllocator.interleaved(ids[0..used]) {
+            Result.Ok(policy) => policy,
+            Result.Err(AffinityError.System) => {
+                println("SKIP Linux interleave policy unavailable in this container or memory-node set")
+                return Result.Ok(())
+            }
+            Result.Err(why) => panic(format("{why}").as_str()),
+        }
+
+        let page_size = unsafe { getpagesize() }
+        assert(page_size > 0 && page_size <= 1024 * 1024)?
+        let page = page_size as usize
+        let size = 2 * page
+        let mut mode: i32 = -1
+        let mut actual: [u64; NODE_WORDS] = [0; NODE_WORDS]
+        let mut resident: [i32; 2] = [-1, -1]
+        let mut released = true
+        unsafe {
+            let buffer = alloc.allocate(size, 16)
+            assert(!buffer.is_null())?
+            // MPOL_F_ADDR queries the VMA policy, not the physical node
+            // of a particular page (which may legitimately fall back).
+            let number = linux_get_mempolicy_number()
+            let status = syscall(
+                number,
+                (&mut mode) as CPtr<i32>,
+                (&mut actual[0]) as CPtr<u64>,
+                NODE_BITS,
+                buffer,
+                2 as u32,
+            )
+            let failure = if status == 0 { 0 } else { *__errno_location() }
+            if status == 0 {
+                // Touch one byte per OS page, even on ARM64 with 64 KiB
+                // pages. This second sample observes physical residency.
+                for i in 0..resident.len() {
+                    let ptr = buffer + (i * page)
+                    *ptr = (i + 1) as u8
+                    let found = syscall(
+                        number,
+                        (&mut resident[i]) as CPtr<i32>,
+                        CPtr<u64>.null(),
+                        0 as usize,
+                        ptr,
+                        3 as u32,
+                    )
+                    if found != 0 {
+                        resident[i] = -1
+                    }
+                }
+            }
+            let address = buffer as usize
+            alloc.deallocate(buffer, size, 16)
+            let mut offset: usize = 0
+            while offset < size {
+                let mut residency: u8 = 0
+                let result = mincore((address + offset) as CPtr<u8>, 1, (&mut residency) as CPtr<u8>)
+                let release_error = if result == 0 { 0 } else { *__errno_location() }
+                if release_error == 1 || release_error == 13 || release_error == 38 {
+                    released = false
+                    println("SKIP Linux mincore unavailable for mapping-release verification")
+                    break
+                }
+                // ENOMEM for this aligned single-page query proves the
+                // mapping disappeared independently of the heap checker.
+                assert_eq(release_error, 12)?
+                offset += page
+            }
+            if failure == 1 || failure == 13 || failure == 38 {
+                println("SKIP Linux get_mempolicy unavailable for interleave verification")
+                return Result.Ok(())
+            }
+            assert_eq(status, 0)?
+        }
+        assert_eq(mode, MPOL_INTERLEAVE)?
+        for i in 0..NODE_WORDS {
+            assert_eq(actual[i], alloc.mask[i])?
+        }
+        println("VERIFY linux-numa-interleave-policy")
+        if released {
+            println("VERIFY linux-numa-release")
+        }
+        if used == 2 {
+            println("VERIFY linux-numa-two-node-policy")
+        } else {
+            println("SKIP multi-node interleave: found only one eligible memory node")
+        }
+        let first = resident[0]
+        let second = resident[1]
+        if first >= 0 && second >= 0 {
+            println("Linux resident NUMA nodes after two page faults: {first},{second}")
+            if used == 2
+                && (
+                    (first as u32 == ids[0] && second as u32 == ids[1])
+                        || (first as u32 == ids[1] && second as u32 == ids[0])
+                ) {
+                println("VERIFY linux-numa-observed-two-nodes")
+            }
+        } else {
+            println("SKIP Linux NUMA physical sample unavailable")
+        }
+    }
+}
+
+// Win64 MEMORY_BASIC_INFORMATION. Query the process's own address space
+// without dereferencing a pointer to a previously released allocation.
+priv struct WinMemoryRegion : C {
+    base: usize,
+    allocation_base: usize,
+    allocation_protection: u32,
+    partition_id: u16,
+    size: usize,
+    state: u32,
+    protection: u32,
+    kind: u32,
+}
+
+priv fn win_region_state(address: usize): Option<u32> {
+    if os == Os.Windows {
+        let mut info = WinMemoryRegion {
+            base: 0,
+            allocation_base: 0,
+            allocation_protection: 0,
+            partition_id: 0,
+            size: 0,
+            state: 0,
+            protection: 0,
+            kind: 0,
+        }
+        let count = unsafe {
+            VirtualQuery(address as CPtr<CVoid>, (&mut info) as CPtr<WinMemoryRegion>, WinMemoryRegion.size())
+        }
+        if count == WinMemoryRegion.size() {
+            return Option.Some(info.state)
+        }
+    }
+    Option.None
+}
+
+test "Windows NodeAllocator drops both resized and final List mappings" {
+    if os == Os.Windows {
+        assert_eq(WinMemoryRegion.size(), 48)?
+        let mut bytes = List<u8, NodeAllocator>.new_in(NodeAllocator.on_node(current_node()?)?)
+        bytes.try_reserve_exact(8)?
+        bytes.push(42)
+        let first = unsafe { ((&bytes[0]) as CPtr<u8>) as usize }
+        assert_eq(win_region_state(first), Option.Some(0x1000 as u32))? // MEM_COMMIT
+
+        // Reallocation happens while the original is still live. Check the
+        // old virtual address before doing any other heap work.
+        bytes.try_reserve_exact(8192)?
+        let former = win_region_state(first)
+        let next = unsafe { ((&bytes[0]) as CPtr<u8>) as usize }
+        assert(first != next)?
+        assert_eq(former, Option.Some(0x10000 as u32))? // MEM_FREE
+        assert_eq(bytes[0], 42)?
+        assert_eq(win_region_state(next), Option.Some(0x1000 as u32))?
+        drop(bytes)
+        let final_state = win_region_state(next)
+        assert_eq(final_state, Option.Some(0x10000 as u32))?
+        println("VERIFY windows-numa-release")
+    }
+}

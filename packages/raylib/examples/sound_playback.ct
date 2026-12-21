@@ -1,0 +1,84 @@
+use std.dylib.Library
+use std.env
+
+use raylib.{Session, SoundId, SoundSettings, rgba}
+
+fn main(): Result<()> {
+    let argv = env.args()
+    if argv.len() < 2 {
+        panic("usage: sound_playback <absolute raylib library path> [--fixture]")
+    }
+    let path = argv[1].as_str()
+    if argv.len() > 2 && argv[2].as_str() == "--fixture" {
+        // Keep the mock and its counters resident while the session comes and goes.
+        let lib = unsafe { Library.open(path)? }
+        exercise(path, fixture: true)?
+        let clean = unsafe { lib.symbol("carrot_audio_fixture_clean")? as c fn(): u8 }
+        assert(unsafe { clean() } == 1)
+    } else {
+        exercise(path, fixture: false)?
+    }
+    println("raylib sound playback and audio lifecycle passed")
+    Result.Ok(())
+}
+
+fn make_sound(session: &mut Session): Result<SoundId> {
+    let mut samples = [0 as i16; 96000]
+    samples[0] = 1234
+    samples[1] = -5678
+    Result.Ok(session.sound_from_pcm16(samples[0..96000], sample_rate: 48000, channels: 2)?)
+} // The caller can play the sound after this stack buffer is gone.
+
+fn exercise(path: str, fixture: bool): Result<()> {
+    let mut ray = unsafe { Session.open_path(path)? }
+    assert(ray.close_audio().is_err())
+    let silence = [0 as i16; 1]
+    assert(ray.sound_from_pcm16(silence[0..1], sample_rate: 8000).is_err())
+    let image = ray.image(2, 2, rgba(10, 20, 30))?
+    ray.open_audio()?
+    ray.open_audio()?
+    let empty: [i16; 0] = []
+    assert(ray.sound_from_pcm16(empty[0..0], sample_rate: 48000).is_err())
+    assert(ray.sound_from_pcm16(silence[0..1], sample_rate: 48000, channels: 2).is_err())
+    assert(ray.sound_from_pcm16(silence[0..1], sample_rate: 48000, channels: 0).is_err())
+    assert(ray.sound_from_pcm16(silence[0..1], sample_rate: 7999).is_err())
+    assert(ray.sound_from_pcm16(silence[0..1], sample_rate: 192001).is_err())
+    if fixture {
+        assert(ray.sound_from_pcm16(silence[0..1], sample_rate: 8000).is_err())
+    }
+    let sound = make_sound(&mut ray)?
+    assert(!ray.sound_playing(sound)?)
+    ray.set_sound_settings(sound, SoundSettings.new(volume: 0.25, pitch: 1.5, pan: 0.75))?
+    assert(ray.set_sound_settings(sound, SoundSettings.new(volume: 0.125, pitch: f32.NAN)).is_err())
+    assert(ray.set_sound_settings(sound, SoundSettings.new(volume: -1.0)).is_err())
+    assert(ray.set_sound_settings(sound, SoundSettings.new(pan: 4.0)).is_err())
+    ray.play(sound)?
+    // An accelerated or null audio device may finish the sound immediately.
+    if fixture {
+        assert(ray.sound_playing(sound)?)
+    }
+    ray.pause_sound(sound)?
+    assert(!ray.sound_playing(sound)?)
+    ray.resume_sound(sound)?
+    if fixture {
+        assert(ray.sound_playing(sound)?)
+    }
+    ray.stop_sound(sound)?
+    assert(!ray.sound_playing(sound)?)
+    let early = make_sound(&mut ray)?
+    ray.close_sound(early)?
+    assert(ray.close_sound(early).is_err())
+    assert(ray.resume_sound(early).is_err())
+
+    ray.close_audio()?
+    assert(ray.close_audio().is_err())
+    assert(ray.sound_playing(sound).is_err())
+    assert_eq(ray.image_color(image, 0, 0)?.g, 20)
+    ray.open_audio()?
+    let next = make_sound(&mut ray)?
+    assert(next != sound)
+    assert(ray.play(sound).is_err())
+    assert(ray.set_sound_settings(sound, SoundSettings.new()).is_err())
+    assert(!ray.sound_playing(next)?)
+    Result.Ok(()) // Session drop releases the final sound before closing audio.
+}

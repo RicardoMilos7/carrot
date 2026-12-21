@@ -172,6 +172,8 @@ crate::codec_enum!(Builtin {
     111 => ProcessFork,
     112 => Simd(f0),
     113 => Browser(f0),
+    114 => CpuId,
+    115 => Xgetbv,
 });
 crate::codec_enum!(BrowserOp {
     0 => Call,

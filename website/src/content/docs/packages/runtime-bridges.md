@@ -57,3 +57,14 @@ The example prints `1!3.12.0rc1`. Its complete package lives in the
 other registries, lockfiles, editor bindings, and offline replay, follow the
 [foreign packages walkthrough](/guide/foreign-packages/). For exporting Carrot back to a host language,
 see [language interop](/guide/language-interop/).
+
+## Embed Lua locally
+
+The [`lua`](/api/lua/index.html) package owns a Lua 5.4 interpreter and exchanges bounded, typed values with
+Carrot. It requires a separate Lua shared library and does not open Lua's standard libraries by default.
+Use State.call to invoke a named Lua function with typed Carrot values,
+including exact 64-bit integers, binary strings and tables. Protected
+Lua errors include tracebacks. The optional native worker bridge lets Lua
+call a registered Carrot executable; worker panics and timeouts become Lua
+errors without ending the host. Only evaluate source and register native
+workers you trust; process isolation here is not a security sandbox.

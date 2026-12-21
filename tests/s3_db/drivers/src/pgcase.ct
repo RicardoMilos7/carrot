@@ -1,7 +1,7 @@
 // The postgres driver against a scripted server: cleartext and MD5 authentication, the extended protocol, the
 // statement cache, NULLs, and an error with its SQLSTATE (spec/databases.md, PG2-PG8).
 
-use db.{Connection, Value}
+use db.{Connection, Dialect, Value, capture_schema, validate_sql}
 use postgres
 
 use support.{Step, join, pg_auth, pg_columns, pg_complete, pg_error, pg_idle, pg_ready, pg_row, scripted}
@@ -106,8 +106,33 @@ fn run() {
             Result.Err(e) => println("pg refused: {}", e),
         }
     })
+    catalog()
 }
 
 priv fn empty(tag: u8): List<u8> {
     support.pg(tag, List<u8>.new().as_slice())
+}
+
+priv fn catalog() {
+    let packets = [
+        empty(49),
+        support.pg(116, [0 as u8, 0][0..2]),
+        support.pg_describe([("table_name", 19), ("column_name", 19)][0..2]),
+        empty(50),
+        pg_row("notes", Option.Some("title")),
+        pg_row("notes", Option.Some("id")),
+        pg_complete("SELECT 2"),
+        pg_idle(),
+    ]
+    let steps = [Step.ReadPg, Step.Send(pg_ready()), Step.ReadPg, Step.Send(join(packets[0..8])), Step.ReadPg]
+    let seen = scripted(steps.to_list(), false, |port| {
+        let url = format("postgres://app:secret@127.0.0.1:{}/shop?sslmode=disable", port)
+        let mut client = postgres.connect(url.as_str()).unwrap()
+        let snapshot = capture_schema(&mut client, Dialect.Postgres).unwrap()
+        assert_eq(snapshot.as_str(), "carrot-schema-v1\tpostgres\nnotes\tid\nnotes\ttitle\n")
+        assert(validate_sql(snapshot.as_str(), "SELECT title FROM notes WHERE id = $1", Dialect.Postgres).is_ok())
+        client.close()
+    })
+    assert_eq(seen.len(), 3)
+    assert_eq(seen[1].as_str(), "P D B E S")
 }

@@ -1,0 +1,38 @@
+use std.dylib.Library
+use std.env
+
+struct Box2DVersion : C, Copy {
+    major: i32,
+    minor: i32,
+    revision: i32,
+}
+
+fn main(): Result<()> {
+    let args = env.args()
+    assert_eq(args.len(), 3)
+    let name = args[1].as_str()
+    let reported = unsafe {
+        // This is the explicitly supplied SDK library, not a discovery search.
+        let lib = Library.open(args[2].as_str())?
+        if name == "box2d" {
+            let version = lib.symbol("b2GetVersion")? as c fn(): Box2DVersion
+            let v = version()
+            (v.major, v.minor, v.revision)
+        } else if name == "sdl3" {
+            let version = lib.symbol("SDL_GetVersion")? as c fn(): i32
+            let packed = version()
+            (packed / 1000000, (packed / 1000) % 1000, packed % 1000)
+        } else {
+            assert_eq(name, "glfw")
+            let version = lib.symbol("glfwGetVersion")? as c fn(CPtr<i32>, CPtr<i32>, CPtr<i32>)
+            let mut major = 0
+            let mut minor = 0
+            let mut revision = 0
+            version((&mut major) as CPtr<i32>, (&mut minor) as CPtr<i32>, (&mut revision) as CPtr<i32>)
+            (major, minor, revision)
+        }
+    }
+    let expected = if name == "box2d" { (3, 1, 1) } else if name == "sdl3" { (3, 2, 10) } else { (3, 4, 0) }
+    assert_eq(reported, expected)
+    Result.Ok(())
+}

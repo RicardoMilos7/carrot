@@ -1,0 +1,669 @@
+//! A small, synchronous Lua 5.4 embedding. The VM runs trusted application code only.
+priv use std.dylib.{Library, LibraryError}
+priv use std.target.{Os, os}
+
+priv use raw
+priv use raw.lua_State
+use worker.run_callback_worker
+priv use worker.{Worker, WorkerBridge}
+
+priv const MAX_TEXT: usize = 1048576
+priv const MAX_CHUNK_LABEL: usize = 48
+priv const MAX_VALUES: usize = 4096
+priv const MAX_DEPTH: usize = 16
+
+/// An error loading Lua, running a chunk, or copying its results.
+///
+/// ```
+/// use lua.LuaError
+/// assert(!format("{}", LuaError.Limit).is_empty())
+/// ```
+error enum LuaError : Debug {
+    Library(String) "Lua library: {0}",
+    Memory "Lua could not allocate a state or extend its stack",
+    Limit "Lua source or values exceed the conversion limits",
+    Argument "invalid Lua chunk label, function path or table key",
+    Worker(String) "Lua worker: {0}",
+    Unsupported(i32) "Lua value type {0} cannot be copied to Carrot",
+    Script(i32, String) "Lua status {0}: {1}",
+}
+
+/// A detached copy of a Lua value; strings are byte strings, not necessarily UTF-8.
+/// A typed result copied from a protected Lua call.
+///
+/// ```
+/// use lua.Value
+/// let value = Value.Integer(42)
+/// assert(if let Value.Integer(number) = value { number == 42 } else { false })
+/// ```
+enum Value : Clone, Debug {
+    Nil,
+    Boolean(bool),
+    Integer(i64),
+    Number(f64),
+    Bytes(List<u8>),
+    Table(List<Entry>),
+}
+
+/// A copied key and value in a Lua table.
+///
+/// ```
+/// use lua.{Entry, Value}
+/// let _entry = Entry { key: Value.Integer(1), value: Value.Boolean(true) }
+/// ```
+struct Entry : Clone, Debug {
+    key: Value,
+    value: Value,
+}
+
+priv fn library_error(failure: LibraryError): LuaError {
+    LuaError.Library(format("{failure}"))
+}
+
+priv struct Api {
+    lual_newstate: c fn(): CPtr<lua_State>,
+    lua_close: c fn(CPtr<lua_State>),
+    lual_loadbufferx: c fn(CPtr<lua_State>, CPtr<CChar>, usize, CPtr<CChar>, CPtr<CChar>): i32,
+    lua_pcallk: c fn(CPtr<lua_State>, i32, i32, i32, raw.lua_KContext, raw.lua_KFunction): i32,
+    lua_gettop: c fn(CPtr<lua_State>): i32,
+    lua_settop: c fn(CPtr<lua_State>, i32),
+    lua_type: c fn(CPtr<lua_State>, i32): i32,
+    lua_toboolean: c fn(CPtr<lua_State>, i32): i32,
+    lua_isinteger: c fn(CPtr<lua_State>, i32): i32,
+    lua_tointegerx: c fn(CPtr<lua_State>, i32, CPtr<i32>): i64,
+    lua_tonumberx: c fn(CPtr<lua_State>, i32, CPtr<i32>): f64,
+    lua_tolstring: c fn(CPtr<lua_State>, i32, CPtr<usize>): CPtr<CChar>,
+    lua_checkstack: c fn(CPtr<lua_State>, i32): i32,
+    lua_pushnil: c fn(CPtr<lua_State>),
+    lua_next: c fn(CPtr<lua_State>, i32): i32,
+    lua_pushcclosure: c fn(CPtr<lua_State>, raw.lua_CFunction, i32),
+    luaopen_base: raw.lua_CFunction,
+    luaopen_debug: raw.lua_CFunction,
+}
+
+Api {
+    priv unsafe fn load(lib: &Library): Result<Api, LuaError> {
+        // This symbol first appeared in 5.4. Never dispatch against a 5.3 library.
+        let _ = lib.symbol("lua_warning").map_err(library_error)?
+        let api_version = lib.symbol("lua_version").map_err(library_error)? as c fn(CPtr<lua_State>): f64
+        if api_version(CPtr.null()) != 504.0 {
+            return Result.Err(LuaError.Library("only Lua 5.4 is supported".to_string()))
+        }
+        Result.Ok(Api {
+            lual_newstate: lib.symbol("luaL_newstate").map_err(library_error)? as c fn(): CPtr<lua_State>,
+            lua_close: lib.symbol("lua_close").map_err(library_error)? as c fn(CPtr<lua_State>),
+            lual_loadbufferx: lib.symbol("luaL_loadbufferx").map_err(library_error)? as c fn(
+                CPtr<lua_State>,
+                CPtr<CChar>,
+                usize,
+                CPtr<CChar>,
+                CPtr<CChar>,
+            ): i32,
+            lua_pcallk: lib.symbol("lua_pcallk").map_err(library_error)? as c fn(
+                CPtr<lua_State>,
+                i32,
+                i32,
+                i32,
+                raw.lua_KContext,
+                raw.lua_KFunction,
+            ): i32,
+            lua_gettop: lib.symbol("lua_gettop").map_err(library_error)? as c fn(CPtr<lua_State>): i32,
+            lua_settop: lib.symbol("lua_settop").map_err(library_error)? as c fn(CPtr<lua_State>, i32),
+            lua_type: lib.symbol("lua_type").map_err(library_error)? as c fn(CPtr<lua_State>, i32): i32,
+            lua_toboolean: lib.symbol("lua_toboolean").map_err(library_error)? as c fn(CPtr<lua_State>, i32): i32,
+            lua_isinteger: lib.symbol("lua_isinteger").map_err(library_error)? as c fn(CPtr<lua_State>, i32): i32,
+            lua_tointegerx: lib.symbol("lua_tointegerx").map_err(library_error)? as c fn(
+                CPtr<lua_State>,
+                i32,
+                CPtr<i32>,
+            ): i64,
+            lua_tonumberx: lib.symbol("lua_tonumberx").map_err(library_error)? as c fn(
+                CPtr<lua_State>,
+                i32,
+                CPtr<i32>,
+            ): f64,
+            lua_tolstring: lib.symbol("lua_tolstring").map_err(library_error)? as c fn(
+                CPtr<lua_State>,
+                i32,
+                CPtr<usize>,
+            ): CPtr<CChar>,
+            lua_checkstack: lib.symbol("lua_checkstack").map_err(library_error)? as c fn(CPtr<lua_State>, i32): i32,
+            lua_pushnil: lib.symbol("lua_pushnil").map_err(library_error)? as c fn(CPtr<lua_State>),
+            lua_next: lib.symbol("lua_next").map_err(library_error)? as c fn(CPtr<lua_State>, i32): i32,
+            lua_pushcclosure: lib.symbol("lua_pushcclosure").map_err(library_error)? as c fn(
+                CPtr<lua_State>,
+                raw.lua_CFunction,
+                i32,
+            ),
+            luaopen_base: lib.symbol("luaopen_base").map_err(library_error)? as raw.lua_CFunction,
+            luaopen_debug: lib.symbol("luaopen_debug").map_err(library_error)? as raw.lua_CFunction,
+        })
+    }
+}
+
+/// Non-copyable state. This type cannot be sent across threads.
+/// An owned VM with no Lua libraries exposed unless explicitly enabled.
+///
+/// ```
+/// use lua.State
+/// assert(unsafe { State.open_path("relative") }.is_err())
+/// ```
+struct State {
+    priv library: Library,
+    priv api: Api,
+    priv inner: CPtr<lua_State>,
+    priv worker_bridge: List<WorkerBridge>,
+    priv workers: List<Heap<Worker>>,
+}
+
+State {
+    /// Opens the versioned system library. No Lua standard libraries are registered.
+    /// Open a platform Lua 5.4 library and create an empty VM.
+    ///
+    /// ```
+    /// use lua.State
+    /// if let Result.Ok(_vm) = State.open() {
+    /// }
+    /// ```
+    fn open(): Result<State, LuaError> {
+        let name = match os {
+            Os.Windows => "lua54.dll",
+            Os.MacOs => "liblua.5.4.dylib",
+            _ => "liblua5.4.so.0",
+        }
+        let lib = Library.open_system(name).map_err(library_error)?
+        unsafe { State.create(lib) }
+    }
+
+    /// The absolute path must identify a trusted Lua 5.4 build using the default 64-bit
+    /// integer, double number and pointer-sized continuation context ABI.
+    /// Load a trusted Lua 5.4 library at an explicit absolute path.
+    ///
+    /// ```
+    /// use lua.State
+    /// assert(unsafe { State.open_path("relative") }.is_err())
+    /// ```
+    unsafe fn open_path(path: str): Result<State, LuaError> {
+        State.create(Library.open(path).map_err(library_error)?)
+    }
+
+    priv unsafe fn create(library: Library): Result<State, LuaError> {
+        let api = Api.load(&library)?
+        let inner = (api.lual_newstate)()
+        if inner.is_null() {
+            return Result.Err(LuaError.Memory)
+        }
+        let state = State { library, api, inner, worker_bridge: List.new(), workers: List.new() }
+        state.prepare_traceback()?
+        Result.Ok(state)
+    }
+
+    // Open the debug module only under pcall, extract its traceback function
+    // under pcall as well, and retain only that function at stack slot 1.
+    // Nothing from the debug module is written into script globals.
+    priv unsafe fn prepare_traceback(&self): Result<(), LuaError> {
+        let loaded = self.load("return (...).traceback", "=carrot traceback bootstrap")
+        if loaded != 0 {
+            return Result.Err(self.script_error(loaded))
+        }
+        // Zero upvalues means this is an allocation-free native function push.
+        (self.api.lua_pushcclosure)(self.inner, self.api.luaopen_debug, 0)
+        let opened = self.protected(0, 1, 0)
+        if opened != 0 {
+            return Result.Err(self.script_error(opened))
+        }
+        let extracted = self.protected(1, 1, 0)
+        if extracted != 0 {
+            return Result.Err(self.script_error(extracted))
+        }
+        if (self.api.lua_type)(self.inner, 1) != 6 {
+            return Result.Err(LuaError.Library("Lua debug traceback unavailable".to_string()))
+        }
+        Result.Ok(())
+    }
+
+    priv unsafe fn load(&self, source: str, chunk_name: str): i32 {
+        let code = CString.from(source)
+        let name = CString.from(chunk_name)
+        let mode = CString.from("t")
+        (self.api.lual_loadbufferx)(self.inner, code.as_ptr(), source.len(), name.as_ptr(), mode.as_ptr())
+    }
+
+    priv unsafe fn protected(&self, inputs: i32, outputs: i32, message_handler: i32): i32 {
+        let no_continuation = CPtr<CVoid>.null() as raw.lua_KFunction
+        (self.api.lua_pcallk)(self.inner, inputs, outputs, message_handler, 0, no_continuation)
+    }
+
+    /// Expose Lua’s base functions, including pcall, type, error, loadfile
+    /// and dofile, to this VM. Enable this only for trusted application scripts.
+    /// No debug, OS, IO, or package loader library is registered.
+    ///
+    /// ```
+    /// use lua.{State, Value}
+    /// if let Result.Ok(mut vm) = State.open() {
+    ///     vm.enable_base_library().unwrap()
+    ///     let output = vm.evaluate("return type(42)").unwrap()
+    ///     assert(if let Value.Bytes(_) = output[0] { true } else { false })
+    /// }
+    /// ```
+    fn enable_base_library(&mut self): Result<(), LuaError> {
+        unsafe {
+            (self.api.lua_pushcclosure)(self.inner, self.api.luaopen_base, 0)
+            let status = self.protected(0, 0, 1)
+            if status != 0 {
+                let failure = self.script_error(status)
+                (self.api.lua_settop)(self.inner, 1)
+                return Result.Err(failure)
+            }
+        }
+        Result.Ok(())
+    }
+
+    /// Evaluates a text chunk. Globals persist between calls. This is not a sandbox:
+    /// even a chunk without standard libraries can consume unbounded CPU or VM memory.
+    /// No executable Lua bytecode is accepted by this entry point.
+    /// Run a text chunk and detach all primitive and table return values from the VM.
+    ///
+    /// ```
+    /// use lua.{State, Value}
+    /// if let Result.Ok(mut vm) = State.open() {
+    ///     let values = vm.evaluate("return 6 * 7").unwrap()
+    ///     assert(if let Value.Integer(result) = values[0] { result == 42 } else { false })
+    /// }
+    /// ```
+    fn evaluate(&mut self, source: str): Result<List<Value>, LuaError> {
+        self.evaluate_chunk(source, "=carrot")
+    }
+
+    /// Like evaluate, but identifies the chunk by a label in syntax errors
+    /// and stack traces. This does not open a file. The label must be 1–48
+    /// UTF-8 bytes and must not contain ASCII control characters.
+    ///
+    /// ```
+    /// use lua.{State, Value}
+    /// if let Result.Ok(mut vm) = State.open() {
+    ///     let output = vm.evaluate_named("rates.lua", "return 2 * 3").unwrap()
+    ///     assert(if let Value.Integer(value) = output[0] { value == 6 } else { false })
+    /// }
+    /// ```
+    fn evaluate_named(&mut self, label: str, source: str): Result<List<Value>, LuaError> {
+        if label.is_empty() || label.len() > MAX_CHUNK_LABEL {
+            return Result.Err(LuaError.Argument)
+        }
+        for byte in label.as_bytes() {
+            if byte < 32 || byte == 127 {
+                return Result.Err(LuaError.Argument)
+            }
+        }
+        // Lua interprets "=" as a literal display label, not a filename.
+        let chunk = format("={label}")
+        self.evaluate_chunk(source, chunk.as_str())
+    }
+
+    priv fn evaluate_chunk(&mut self, source: str, chunk_name: str): Result<List<Value>, LuaError> {
+        if source.len() > MAX_TEXT {
+            return Result.Err(LuaError.Limit)
+        }
+        unsafe {
+            let loaded = self.load(source, chunk_name)
+            if loaded != 0 {
+                let failure = self.script_error(loaded)
+                (self.api.lua_settop)(self.inner, 1)
+                return Result.Err(failure)
+            }
+            let status = self.protected(0, -1, 1)
+            if status != 0 {
+                let failure = self.script_error(status)
+                (self.api.lua_settop)(self.inner, 1)
+                return Result.Err(failure)
+            }
+            let result = self.copy_results()
+            (self.api.lua_settop)(self.inner, 1)
+            result
+        }
+    }
+
+    /// Load the optional protected callback bridge at an explicitly trusted
+    /// absolute path. It must link the exact Lua shared library in this state.
+    ///
+    /// ```
+    /// use lua.State
+    /// if let Result.Ok(mut vm) = State.open() {
+    ///     assert(unsafe { vm.load_worker_bridge("relative") }.is_err())
+    /// }
+    /// ```
+    unsafe fn load_worker_bridge(&mut self, path: str): Result<(), LuaError> {
+        if !self.worker_bridge.is_empty() {
+            return Result.Err(LuaError.Worker("a worker bridge is already loaded".to_string()))
+        }
+        let bridge = WorkerBridge.load(path, self.api.lua_gettop as usize)?
+        self.worker_bridge.push(bridge)
+        Result.Ok(())
+    }
+
+    /// Register a named Lua function backed by a trusted executable using the
+    /// run_callback_worker protocol. Carrot panics or timeouts in that process
+    /// become Lua errors without ending the VM. No shell is invoked.
+    ///
+    /// Lua supplies one byte string, and the worker returns one byte string or
+    /// an error. Arguments and results are bounded to 64 KiB. Registration does
+    /// not start a process; each call explicitly launches the selected worker.
+    ///
+    /// ```
+    /// use lua.{LuaError, State}
+    /// fn expose(state: &mut State, absolute_worker: str): Result<(), LuaError> {
+    ///     state.register_worker("convert", absolute_worker, 1000)
+    /// }
+    /// ```
+    fn register_worker(&mut self, name: str, absolute_worker: str, timeout_ms: u64): Result<(), LuaError> {
+        if !valid_identifier(name) {
+            return Result.Err(LuaError.Argument)
+        }
+        if self.worker_bridge.is_empty() {
+            return Result.Err(LuaError.Worker("load the native worker bridge first".to_string()))
+        }
+        // Keep contexts for old Lua closures saved before re-registration.
+        if self.workers.len() >= 256 {
+            return Result.Err(LuaError.Limit)
+        }
+        let worker = Heap.new(Worker.open(absolute_worker, timeout_ms)?)
+        let cname = CString.from(name)
+        unsafe {
+            let code = self.worker_bridge[0].install(self.inner, cname.as_ptr(), (&*worker) as CPtr<Worker>)
+            if code != 0 {
+                let failure = if (self.api.lua_gettop)(self.inner) > 1 {
+                    self.script_error(code)
+                } else {
+                    LuaError.Memory
+                }
+                (self.api.lua_settop)(self.inner, 1)
+                return Result.Err(failure)
+            }
+        }
+        self.workers.push(worker)
+        Result.Ok(())
+    }
+
+    /// Call a global function or a dot-separated table member with detached
+    /// arguments. The path consists of ASCII identifiers, and is not Lua code.
+    /// Returned values follow the same copying and traceback rules as evaluate.
+    ///
+    /// ```
+    /// use lua.{State, Value}
+    /// if let Result.Ok(mut vm) = State.open() {
+    ///     let _ = vm.evaluate("function add(a, b) return a + b end").unwrap()
+    ///     let argv = List.from([Value.Integer(20), Value.Integer(22)])
+    ///     let result = vm.call("add", argv.as_slice()).unwrap()
+    ///     assert(if let Value.Integer(value) = result[0] { value == 42 } else { false })
+    /// }
+    /// ```
+    fn call(&mut self, function: str, arguments: [Value]): Result<List<Value>, LuaError> {
+        let source = call_source(function, arguments)?
+        self.evaluate(source.as_str())
+    }
+
+    priv unsafe fn script_error(&self, status: i32): LuaError {
+        if (self.api.lua_type)(self.inner, -1) == 4 {
+            match self.copy_text(-1, MAX_TEXT) {
+                Result.Ok(bytes) => return LuaError.Script(status, String.from_utf8_lossy(bytes.as_slice())),
+                Result.Err(_) => {}
+            }
+        }
+        LuaError.Script(status, "non-string or oversized error value".to_string())
+    }
+
+    // Only called on a string. lua_tolstring's number-to-string path may allocate.
+    priv unsafe fn copy_text(&self, index: i32, budget: usize): Result<List<u8>, LuaError> {
+        let mut size: usize = 0
+        let ptr = (self.api.lua_tolstring)(self.inner, index, (&mut size) as CPtr<usize>) as CPtr<u8>
+        if size > budget || ptr.is_null() {
+            return Result.Err(LuaError.Limit)
+        }
+        let mut bytes = List<u8>.with_capacity(size)
+        for i in 0..size {
+            bytes.push(*(ptr + i))
+        }
+        Result.Ok(bytes)
+    }
+
+    priv unsafe fn copy_results(&self): Result<List<Value>, LuaError> {
+        let mut values = List<Value>.new()
+        let mut remaining = MAX_VALUES
+        let mut bytes = MAX_TEXT
+        let count = (self.api.lua_gettop)(self.inner)
+        for index in 2..=count {
+            values.push(self.copy_value(index, 0, &mut remaining, &mut bytes)?)
+        }
+        Result.Ok(values)
+    }
+
+    priv unsafe fn copy_value(&self, index: i32, depth: usize, remaining: &mut usize, bytes: &mut usize): Result<
+        Value,
+        LuaError,
+    > {
+        if depth > MAX_DEPTH || *remaining == 0 {
+            return Result.Err(LuaError.Limit)
+        }
+        *remaining = *remaining - 1
+        match (self.api.lua_type)(self.inner, index) {
+            0 => Result.Ok(Value.Nil),
+            1 => Result.Ok(Value.Boolean((self.api.lua_toboolean)(self.inner, index) != 0)),
+            3 => {
+                if (self.api.lua_isinteger)(self.inner, index) != 0 {
+                    Result.Ok(Value.Integer((self.api.lua_tointegerx)(self.inner, index, CPtr.null())))
+                } else {
+                    Result.Ok(Value.Number((self.api.lua_tonumberx)(self.inner, index, CPtr.null())))
+                }
+            }
+            4 => {
+                let data = self.copy_text(index, *bytes)?
+                *bytes = *bytes - data.len()
+                Result.Ok(Value.Bytes(data))
+            }
+            5 => {
+                if (self.api.lua_checkstack)(self.inner, 2) == 0 {
+                    return Result.Err(LuaError.Memory)
+                }
+                let mut entries = List<Entry>.new()
+                (self.api.lua_pushnil)(self.inner)
+                while (self.api.lua_next)(self.inner, index) != 0 {
+                    let top = (self.api.lua_gettop)(self.inner)
+                    let key = self.copy_value(top - 1, depth + 1, remaining, bytes)?
+                    let value = self.copy_value(top, depth + 1, remaining, bytes)?
+                    entries.push(Entry { key, value })
+                    (self.api.lua_settop)(self.inner, top - 1)
+                }
+                Result.Ok(Value.Table(entries))
+            }
+            kind => Result.Err(LuaError.Unsupported(kind)),
+        }
+    }
+}
+
+priv fn valid_identifier(name: str): bool {
+    if name.is_empty() || name.len() > 256 {
+        return false
+    }
+    let bytes = name.as_bytes()
+    for i in 0..bytes.len() {
+        let byte = bytes[i]
+        let letter = (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95
+        if !letter && !(i > 0 && byte >= 48 && byte <= 57) {
+            return false
+        }
+    }
+    true
+}
+
+// Lua parses literal arguments itself under the protected text loader.
+// No argument bytes or function path are interpolated as executable source.
+priv fn call_source(name: str, arguments: [Value]): Result<String, LuaError> {
+    if name.is_empty() || name.len() > 256 {
+        return Result.Err(LuaError.Argument)
+    }
+    let mut source = String.from("return _ENV")
+    let mut segments = name.split(".")
+    while let Option.Some(segment) = segments.next() {
+        if !valid_identifier(segment) {
+            return Result.Err(LuaError.Argument)
+        }
+        append(&mut source, "['")?
+        append(&mut source, segment)?
+        append(&mut source, "']")?
+    }
+    append(&mut source, "(")?
+    let mut left = MAX_VALUES
+    let mut separate = false
+    for argument in arguments {
+        if separate {
+            append(&mut source, ",")?
+        }
+        append_value(&mut source, &argument, 0, &mut left)?
+        separate = true
+    }
+    append(&mut source, ")")?
+    Result.Ok(source)
+}
+
+priv fn append(output: &mut String, text: str): Result<(), LuaError> {
+    if text.len() > MAX_TEXT - output.len() {
+        return Result.Err(LuaError.Limit)
+    }
+    output.push_str(text)
+    Result.Ok(())
+}
+
+priv fn append_bytes(output: &mut String, bytes: [u8]): Result<(), LuaError> {
+    append(output, "'")?
+    // Lua hexadecimal escapes take exactly two digits; unlike decimal escapes
+    // they cannot absorb a digit from a following byte.
+    let digits = "0123456789abcdef".as_bytes()
+    if bytes.len() > (MAX_TEXT - output.len()) / 4 {
+        return Result.Err(LuaError.Limit)
+    }
+    for byte in bytes {
+        output.push_str(r"\x")
+        output.push(digits[(byte >> 4) as usize] as char)
+        output.push(digits[(byte & 15) as usize] as char)
+    }
+    append(output, "'")
+}
+
+priv fn append_value(output: &mut String, value: &Value, depth: usize, left: &mut usize): Result<(), LuaError> {
+    if depth > MAX_DEPTH || *left == 0 {
+        return Result.Err(LuaError.Limit)
+    }
+    *left -= 1
+    match *value {
+        Value.Nil => append(output, "nil"),
+        Value.Boolean(flag) => append(output, if flag { "true" } else { "false" }),
+        Value.Integer(integer) => append(output, format("0x{:x}", integer as u64).as_str()),
+        Value.Number(number) => {
+            if number.is_nan() {
+                return append(output, "(0.0/0.0)")
+            }
+            if !number.is_finite() {
+                return append(output, if number > 0.0 { "(1.0/0.0)" } else { "(-1.0/0.0)" })
+            }
+            let numeric = number.to_string()
+            append(output, numeric.as_str())?
+            // Without a decimal point or exponent, Lua parses integers.
+            if !numeric.contains(".") && !numeric.contains("e") && !numeric.contains("E") {
+                append(output, ".0")?
+            }
+            Result.Ok(())
+        }
+        Value.Bytes(bytes) => append_bytes(output, bytes.as_slice()),
+        Value.Table(entries) => {
+            append(output, "{{")?
+            for entry in entries {
+                match entry.key {
+                    Value.Nil => return Result.Err(LuaError.Argument),
+                    Value.Number(number) => {
+                        if number.is_nan() {
+                            return Result.Err(LuaError.Argument)
+                        }
+                    }
+                    _ => {}
+                }
+                append(output, "[")?
+                append_value(output, &entry.key, depth + 1, left)?
+                append(output, "]=")?
+                append_value(output, &entry.value, depth + 1, left)?
+                append(output, ",")?
+            }
+            append(output, "}}")
+        }
+    }
+}
+
+State : Drop {
+    fn drop(&mut self) {
+        unsafe { (self.api.lua_close)(self.inner) }
+    }
+}
+
+test "Lua system errors do not terminate the process" {
+    unsafe { assert(State.open_path("relative-library").is_err())? }
+}
+
+test "Lua 5.4 runs scalars closures and tables" {
+    let mut vm = match State.open() {
+        Result.Ok(state) => state,
+        Result.Err(_) => return Result.Ok(()),
+    }
+    let out = vm
+        .evaluate(r"local x = 20; local function f(y) return x + y end; return f(22), true, nil, 1.5, 'a\0b', {a = 9}")
+        .unwrap()
+    assert_eq(out.len(), 6)?
+    assert(if let Value.Integer(n) = out[0] { n == 42 } else { false })?
+    assert(if let Value.Boolean(b) = out[1] { b } else { false })?
+    assert(if let Value.Nil = out[2] { true } else { false })?
+    assert(if let Value.Number(n) = out[3] { n == 1.5 } else { false })?
+    if let Value.Bytes(data) = out[4] {
+        assert_eq(data, List.from([97 as u8, 0, 98]))?
+    } else {
+        assert(false)?
+    }
+    if let Value.Table(entries) = out[5] {
+        assert_eq(entries.len(), 1)?
+        assert(if let Value.Integer(n) = entries[0].value { n == 9 } else { false })?
+    } else {
+        assert(false)?
+    }
+    match vm.evaluate(
+        "local function inner() return 1 + nil end; local function outer() return inner() end; return outer()",
+    ) {
+        Result.Err(LuaError.Script(_, message)) => {
+            assert(message.contains("stack traceback:"))?
+            assert(message.contains("arithmetic"))?
+        }
+        _ => assert(false)?,
+    }
+    let blank = vm.evaluate("return debug, pcall").unwrap()
+    assert(if let Value.Nil = blank[0] { true } else { false })?
+    assert(if let Value.Nil = blank[1] { true } else { false })?
+    vm.enable_base_library().unwrap()
+    let protected = vm.evaluate("return pcall(function() error('sentinel') end)").unwrap()
+    assert(if let Value.Boolean(handled) = protected[0] { !handled } else { false })?
+    assert(if let Value.Bytes(_) = protected[1] { true } else { false })?
+    assert(vm.evaluate("return").unwrap().is_empty())?
+    assert(vm.evaluate("return function() end").is_err())?
+    assert(vm.evaluate(r"local t = {}; t.a = t; return t").is_err())?
+    let again = vm.evaluate("return 5").unwrap()
+    assert(if let Value.Integer(n) = again[0] { n == 5 } else { false })?
+}
+
+test "Lua argument assembly rejects invalid paths keys and oversized expressions" {
+    let empty = List<Value>.new()
+    for name in ["", ".leading", "trailing.", "module..member", "a; b", "1member", "雪"] {
+        assert(call_source(name, empty.as_slice()).is_err())?
+    }
+    assert_eq(call_source("script.run", empty.as_slice()).unwrap().as_str(), "return _ENV['script']['run']()")?
+    let mut large = List<u8>.new()
+    large.resize(262144, 0)
+    let too_large = List.from([Value.Bytes(large)])
+    assert(call_source("run", too_large.as_slice()).is_err())?
+    let invalid = List.from([Value.Table(List.from([Entry { key: Value.Nil, value: Value.Integer(1) }]))])
+    assert(call_source("run", invalid.as_slice()).is_err())?
+}

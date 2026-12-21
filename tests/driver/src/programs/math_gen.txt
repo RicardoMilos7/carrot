@@ -3,8 +3,8 @@
 # an optional --check argument verifies instead of writing.
 """Writes the known-answer fixtures of the `math` official package (issue #268; spec/math.md, MA11).
 
-    python3 tests/math/regenerate.py           write the .kat files next to this script
-    python3 tests/math/regenerate.py --check   fail (status 1) when the committed files differ from what this writes
+    carrot_test_driver regen_math            regenerate the committed .kat files
+    carrot_test_driver regen_math --check    fail if the committed files differ from the oracle
 
 No expected value is computed by the package under test. A rational result is computed exactly with
 `fractions.Fraction`, a square root with `decimal.Decimal` at 60 digits, and the transcendental results (`gamma`,
@@ -311,6 +311,9 @@ pairs = {
     "falling": ([1, 2, 3], [9, 4, 1]),
     "scattered": (["1", "2", "3.5", "4", "6"], ["2", "1", "4", "3", "9"]),
     "flat": ([1, 2, 3], [5, 5, 5]),
+    "large_small": (["-1e200", 0, "1e200"], ["1e-200", 0, "-1e-200"]),
+    "large_scatter": ([0, "1e200", "3e200", "7e200"], [1, 8, 2, 6]),
+    "tiny_scatter": ([0, "1e-200", "3e-200", "7e-200"], [1, 8, 2, 6]),
 }
 for label, (xs_raw, ys_raw) in pairs.items():
     xs = [exact(v) for v in xs_raw]
@@ -329,6 +332,13 @@ for label, (xs_raw, ys_raw) in pairs.items():
     add(STATS, f"correlation_{label}|correlation|{fmt_list(xs)}|{fmt_list(ys)}|-|{correlation}")
 add(STATS, "covariance_empty|covariance|-|-|-|none")
 add(STATS, "correlation_empty|correlation|-|-|-|none")
+
+# Interpolation over opposite signs must not overflow on finite inputs.
+a, b = exact("-1e308"), exact("1e308")
+endpoints = fmt_list([a, b])
+add(STATS, f"median_large_signed|median|{endpoints}|-|-|{fmt((a + b) / 2)}")
+p = Fraction(3, 4)
+add(STATS, f"quantile_large_signed|quantile|{endpoints}|-|{fmt(p)}|{fmt((1 - p) * a + p * b)}")
 
 # ---------------------------------------------------------------------------------------------------------------------
 # vector.kat: fixed-size vectors (MA6), of 2, 3, and 4 components.
@@ -592,7 +602,7 @@ def main(argv):
             seen.add(name)
     if check_only:
         if differences:
-            print("out of date: " + ", ".join(differences) + " (run python3 tests/math/regenerate.py)")
+            print("out of date: " + ", ".join(differences) + " (run carrot_test_driver regen_math)")
             return 1
         print(f"tests/math fixtures are up to date ({len(seen)} cases)")
         return 0

@@ -1,0 +1,396 @@
+// Test fixture from miniaudio 0.11.23; regenerate with regenerate_layout.py.
+
+priv use config_abi
+
+fn main() {
+    println("ma_device_config {} {}", config_abi.ma_device_config.size(), config_abi.ma_device_config.align())
+    println("ma_device_config.deviceType {}", config_abi.ma_device_config.fields[0].offset)
+    println("ma_device_config.sampleRate {}", config_abi.ma_device_config.fields[1].offset)
+    println("ma_device_config.periodSizeInFrames {}", config_abi.ma_device_config.fields[2].offset)
+    println("ma_device_config.periodSizeInMilliseconds {}", config_abi.ma_device_config.fields[3].offset)
+    println("ma_device_config.periods {}", config_abi.ma_device_config.fields[4].offset)
+    println("ma_device_config.performanceProfile {}", config_abi.ma_device_config.fields[5].offset)
+    println("ma_device_config.noPreSilencedOutputBuffer {}", config_abi.ma_device_config.fields[6].offset)
+    println("ma_device_config.noClip {}", config_abi.ma_device_config.fields[7].offset)
+    println("ma_device_config.noDisableDenormals {}", config_abi.ma_device_config.fields[8].offset)
+    println("ma_device_config.noFixedSizedCallback {}", config_abi.ma_device_config.fields[9].offset)
+    println("ma_device_config.dataCallback {}", config_abi.ma_device_config.fields[10].offset)
+    println("ma_device_config.notificationCallback {}", config_abi.ma_device_config.fields[11].offset)
+    println("ma_device_config.stopCallback {}", config_abi.ma_device_config.fields[12].offset)
+    println("ma_device_config.pUserData {}", config_abi.ma_device_config.fields[13].offset)
+    println("ma_device_config.resampling {}", config_abi.ma_device_config.fields[14].offset)
+    println(
+        "ma_device_config.resampling.format {}",
+        config_abi.ma_device_config.fields[14].offset + config_abi.ma_resampler_config.fields[0].offset,
+    )
+    println(
+        "ma_device_config.resampling.channels {}",
+        config_abi.ma_device_config.fields[14].offset + config_abi.ma_resampler_config.fields[1].offset,
+    )
+    println(
+        "ma_device_config.resampling.sampleRateIn {}",
+        config_abi.ma_device_config.fields[14].offset + config_abi.ma_resampler_config.fields[2].offset,
+    )
+    println(
+        "ma_device_config.resampling.sampleRateOut {}",
+        config_abi.ma_device_config.fields[14].offset + config_abi.ma_resampler_config.fields[3].offset,
+    )
+    println(
+        "ma_device_config.resampling.algorithm {}",
+        config_abi.ma_device_config.fields[14].offset + config_abi.ma_resampler_config.fields[4].offset,
+    )
+    println(
+        "ma_device_config.resampling.pBackendVTable {}",
+        config_abi.ma_device_config.fields[14].offset + config_abi.ma_resampler_config.fields[5].offset,
+    )
+    println(
+        "ma_device_config.resampling.pBackendUserData {}",
+        config_abi.ma_device_config.fields[14].offset + config_abi.ma_resampler_config.fields[6].offset,
+    )
+    println(
+        "ma_device_config.resampling.linear {}",
+        config_abi.ma_device_config.fields[14].offset + config_abi.ma_resampler_config.fields[7].offset,
+    )
+    println(
+        "ma_device_config.resampling.linear.lpfOrder {}",
+        config_abi.ma_device_config.fields[14].offset +
+            config_abi.ma_resampler_config.fields[7].offset +
+            config_abi.ma_resampler_config_linear.fields[0].offset,
+    )
+    println("ma_device_config.playback {}", config_abi.ma_device_config.fields[15].offset)
+    println(
+        "ma_device_config.playback.pDeviceID {}",
+        config_abi.ma_device_config.fields[15].offset + config_abi.ma_device_config_playback.fields[0].offset,
+    )
+    println(
+        "ma_device_config.playback.format {}",
+        config_abi.ma_device_config.fields[15].offset + config_abi.ma_device_config_playback.fields[1].offset,
+    )
+    println(
+        "ma_device_config.playback.channels {}",
+        config_abi.ma_device_config.fields[15].offset + config_abi.ma_device_config_playback.fields[2].offset,
+    )
+    println(
+        "ma_device_config.playback.pChannelMap {}",
+        config_abi.ma_device_config.fields[15].offset + config_abi.ma_device_config_playback.fields[3].offset,
+    )
+    println(
+        "ma_device_config.playback.channelMixMode {}",
+        config_abi.ma_device_config.fields[15].offset + config_abi.ma_device_config_playback.fields[4].offset,
+    )
+    println(
+        "ma_device_config.playback.calculateLFEFromSpatialChannels {}",
+        config_abi.ma_device_config.fields[15].offset + config_abi.ma_device_config_playback.fields[5].offset,
+    )
+    println(
+        "ma_device_config.playback.shareMode {}",
+        config_abi.ma_device_config.fields[15].offset + config_abi.ma_device_config_playback.fields[6].offset,
+    )
+    println("ma_device_config.capture {}", config_abi.ma_device_config.fields[16].offset)
+    println(
+        "ma_device_config.capture.pDeviceID {}",
+        config_abi.ma_device_config.fields[16].offset + config_abi.ma_device_config_capture.fields[0].offset,
+    )
+    println(
+        "ma_device_config.capture.format {}",
+        config_abi.ma_device_config.fields[16].offset + config_abi.ma_device_config_capture.fields[1].offset,
+    )
+    println(
+        "ma_device_config.capture.channels {}",
+        config_abi.ma_device_config.fields[16].offset + config_abi.ma_device_config_capture.fields[2].offset,
+    )
+    println(
+        "ma_device_config.capture.pChannelMap {}",
+        config_abi.ma_device_config.fields[16].offset + config_abi.ma_device_config_capture.fields[3].offset,
+    )
+    println(
+        "ma_device_config.capture.channelMixMode {}",
+        config_abi.ma_device_config.fields[16].offset + config_abi.ma_device_config_capture.fields[4].offset,
+    )
+    println(
+        "ma_device_config.capture.calculateLFEFromSpatialChannels {}",
+        config_abi.ma_device_config.fields[16].offset + config_abi.ma_device_config_capture.fields[5].offset,
+    )
+    println(
+        "ma_device_config.capture.shareMode {}",
+        config_abi.ma_device_config.fields[16].offset + config_abi.ma_device_config_capture.fields[6].offset,
+    )
+    println("ma_device_config.wasapi {}", config_abi.ma_device_config.fields[17].offset)
+    println(
+        "ma_device_config.wasapi.usage {}",
+        config_abi.ma_device_config.fields[17].offset + config_abi.ma_device_config_wasapi.fields[0].offset,
+    )
+    println(
+        "ma_device_config.wasapi.noAutoConvertSRC {}",
+        config_abi.ma_device_config.fields[17].offset + config_abi.ma_device_config_wasapi.fields[1].offset,
+    )
+    println(
+        "ma_device_config.wasapi.noDefaultQualitySRC {}",
+        config_abi.ma_device_config.fields[17].offset + config_abi.ma_device_config_wasapi.fields[2].offset,
+    )
+    println(
+        "ma_device_config.wasapi.noAutoStreamRouting {}",
+        config_abi.ma_device_config.fields[17].offset + config_abi.ma_device_config_wasapi.fields[3].offset,
+    )
+    println(
+        "ma_device_config.wasapi.noHardwareOffloading {}",
+        config_abi.ma_device_config.fields[17].offset + config_abi.ma_device_config_wasapi.fields[4].offset,
+    )
+    println(
+        "ma_device_config.wasapi.loopbackProcessID {}",
+        config_abi.ma_device_config.fields[17].offset + config_abi.ma_device_config_wasapi.fields[5].offset,
+    )
+    println(
+        "ma_device_config.wasapi.loopbackProcessExclude {}",
+        config_abi.ma_device_config.fields[17].offset + config_abi.ma_device_config_wasapi.fields[6].offset,
+    )
+    println("ma_device_config.alsa {}", config_abi.ma_device_config.fields[18].offset)
+    println(
+        "ma_device_config.alsa.noMMap {}",
+        config_abi.ma_device_config.fields[18].offset + config_abi.ma_device_config_alsa.fields[0].offset,
+    )
+    println(
+        "ma_device_config.alsa.noAutoFormat {}",
+        config_abi.ma_device_config.fields[18].offset + config_abi.ma_device_config_alsa.fields[1].offset,
+    )
+    println(
+        "ma_device_config.alsa.noAutoChannels {}",
+        config_abi.ma_device_config.fields[18].offset + config_abi.ma_device_config_alsa.fields[2].offset,
+    )
+    println(
+        "ma_device_config.alsa.noAutoResample {}",
+        config_abi.ma_device_config.fields[18].offset + config_abi.ma_device_config_alsa.fields[3].offset,
+    )
+    println("ma_device_config.pulse {}", config_abi.ma_device_config.fields[19].offset)
+    println(
+        "ma_device_config.pulse.pStreamNamePlayback {}",
+        config_abi.ma_device_config.fields[19].offset + config_abi.ma_device_config_pulse.fields[0].offset,
+    )
+    println(
+        "ma_device_config.pulse.pStreamNameCapture {}",
+        config_abi.ma_device_config.fields[19].offset + config_abi.ma_device_config_pulse.fields[1].offset,
+    )
+    println(
+        "ma_device_config.pulse.channelMap {}",
+        config_abi.ma_device_config.fields[19].offset + config_abi.ma_device_config_pulse.fields[2].offset,
+    )
+    println("ma_device_config.coreaudio {}", config_abi.ma_device_config.fields[20].offset)
+    println(
+        "ma_device_config.coreaudio.allowNominalSampleRateChange {}",
+        config_abi.ma_device_config.fields[20].offset + config_abi.ma_device_config_coreaudio.fields[0].offset,
+    )
+    println("ma_device_config.opensl {}", config_abi.ma_device_config.fields[21].offset)
+    println(
+        "ma_device_config.opensl.streamType {}",
+        config_abi.ma_device_config.fields[21].offset + config_abi.ma_device_config_opensl.fields[0].offset,
+    )
+    println(
+        "ma_device_config.opensl.recordingPreset {}",
+        config_abi.ma_device_config.fields[21].offset + config_abi.ma_device_config_opensl.fields[1].offset,
+    )
+    println(
+        "ma_device_config.opensl.enableCompatibilityWorkarounds {}",
+        config_abi.ma_device_config.fields[21].offset + config_abi.ma_device_config_opensl.fields[2].offset,
+    )
+    println("ma_device_config.aaudio {}", config_abi.ma_device_config.fields[22].offset)
+    println(
+        "ma_device_config.aaudio.usage {}",
+        config_abi.ma_device_config.fields[22].offset + config_abi.ma_device_config_aaudio.fields[0].offset,
+    )
+    println(
+        "ma_device_config.aaudio.contentType {}",
+        config_abi.ma_device_config.fields[22].offset + config_abi.ma_device_config_aaudio.fields[1].offset,
+    )
+    println(
+        "ma_device_config.aaudio.inputPreset {}",
+        config_abi.ma_device_config.fields[22].offset + config_abi.ma_device_config_aaudio.fields[2].offset,
+    )
+    println(
+        "ma_device_config.aaudio.allowedCapturePolicy {}",
+        config_abi.ma_device_config.fields[22].offset + config_abi.ma_device_config_aaudio.fields[3].offset,
+    )
+    println(
+        "ma_device_config.aaudio.noAutoStartAfterReroute {}",
+        config_abi.ma_device_config.fields[22].offset + config_abi.ma_device_config_aaudio.fields[4].offset,
+    )
+    println(
+        "ma_device_config.aaudio.enableCompatibilityWorkarounds {}",
+        config_abi.ma_device_config.fields[22].offset + config_abi.ma_device_config_aaudio.fields[5].offset,
+    )
+    println(
+        "ma_device_config.aaudio.allowSetBufferCapacity {}",
+        config_abi.ma_device_config.fields[22].offset + config_abi.ma_device_config_aaudio.fields[6].offset,
+    )
+    println("ma_decoder_config {} {}", config_abi.ma_decoder_config.size(), config_abi.ma_decoder_config.align())
+    println("ma_decoder_config.format {}", config_abi.ma_decoder_config.fields[0].offset)
+    println("ma_decoder_config.channels {}", config_abi.ma_decoder_config.fields[1].offset)
+    println("ma_decoder_config.sampleRate {}", config_abi.ma_decoder_config.fields[2].offset)
+    println("ma_decoder_config.pChannelMap {}", config_abi.ma_decoder_config.fields[3].offset)
+    println("ma_decoder_config.channelMixMode {}", config_abi.ma_decoder_config.fields[4].offset)
+    println("ma_decoder_config.ditherMode {}", config_abi.ma_decoder_config.fields[5].offset)
+    println("ma_decoder_config.resampling {}", config_abi.ma_decoder_config.fields[6].offset)
+    println(
+        "ma_decoder_config.resampling.format {}",
+        config_abi.ma_decoder_config.fields[6].offset + config_abi.ma_resampler_config.fields[0].offset,
+    )
+    println(
+        "ma_decoder_config.resampling.channels {}",
+        config_abi.ma_decoder_config.fields[6].offset + config_abi.ma_resampler_config.fields[1].offset,
+    )
+    println(
+        "ma_decoder_config.resampling.sampleRateIn {}",
+        config_abi.ma_decoder_config.fields[6].offset + config_abi.ma_resampler_config.fields[2].offset,
+    )
+    println(
+        "ma_decoder_config.resampling.sampleRateOut {}",
+        config_abi.ma_decoder_config.fields[6].offset + config_abi.ma_resampler_config.fields[3].offset,
+    )
+    println(
+        "ma_decoder_config.resampling.algorithm {}",
+        config_abi.ma_decoder_config.fields[6].offset + config_abi.ma_resampler_config.fields[4].offset,
+    )
+    println(
+        "ma_decoder_config.resampling.pBackendVTable {}",
+        config_abi.ma_decoder_config.fields[6].offset + config_abi.ma_resampler_config.fields[5].offset,
+    )
+    println(
+        "ma_decoder_config.resampling.pBackendUserData {}",
+        config_abi.ma_decoder_config.fields[6].offset + config_abi.ma_resampler_config.fields[6].offset,
+    )
+    println(
+        "ma_decoder_config.resampling.linear {}",
+        config_abi.ma_decoder_config.fields[6].offset + config_abi.ma_resampler_config.fields[7].offset,
+    )
+    println(
+        "ma_decoder_config.resampling.linear.lpfOrder {}",
+        config_abi.ma_decoder_config.fields[6].offset +
+            config_abi.ma_resampler_config.fields[7].offset +
+            config_abi.ma_resampler_config_linear.fields[0].offset,
+    )
+    println("ma_decoder_config.allocationCallbacks {}", config_abi.ma_decoder_config.fields[7].offset)
+    println(
+        "ma_decoder_config.allocationCallbacks.pUserData {}",
+        config_abi.ma_decoder_config.fields[7].offset + config_abi.ma_allocation_callbacks.fields[0].offset,
+    )
+    println(
+        "ma_decoder_config.allocationCallbacks.onMalloc {}",
+        config_abi.ma_decoder_config.fields[7].offset + config_abi.ma_allocation_callbacks.fields[1].offset,
+    )
+    println(
+        "ma_decoder_config.allocationCallbacks.onRealloc {}",
+        config_abi.ma_decoder_config.fields[7].offset + config_abi.ma_allocation_callbacks.fields[2].offset,
+    )
+    println(
+        "ma_decoder_config.allocationCallbacks.onFree {}",
+        config_abi.ma_decoder_config.fields[7].offset + config_abi.ma_allocation_callbacks.fields[3].offset,
+    )
+    println("ma_decoder_config.encodingFormat {}", config_abi.ma_decoder_config.fields[8].offset)
+    println("ma_decoder_config.seekPointCount {}", config_abi.ma_decoder_config.fields[9].offset)
+    println("ma_decoder_config.ppCustomBackendVTables {}", config_abi.ma_decoder_config.fields[10].offset)
+    println("ma_decoder_config.customBackendCount {}", config_abi.ma_decoder_config.fields[11].offset)
+    println("ma_decoder_config.pCustomBackendUserData {}", config_abi.ma_decoder_config.fields[12].offset)
+    println("ma_encoder_config {} {}", config_abi.ma_encoder_config.size(), config_abi.ma_encoder_config.align())
+    println("ma_encoder_config.encodingFormat {}", config_abi.ma_encoder_config.fields[0].offset)
+    println("ma_encoder_config.format {}", config_abi.ma_encoder_config.fields[1].offset)
+    println("ma_encoder_config.channels {}", config_abi.ma_encoder_config.fields[2].offset)
+    println("ma_encoder_config.sampleRate {}", config_abi.ma_encoder_config.fields[3].offset)
+    println("ma_encoder_config.allocationCallbacks {}", config_abi.ma_encoder_config.fields[4].offset)
+    println(
+        "ma_encoder_config.allocationCallbacks.pUserData {}",
+        config_abi.ma_encoder_config.fields[4].offset + config_abi.ma_allocation_callbacks.fields[0].offset,
+    )
+    println(
+        "ma_encoder_config.allocationCallbacks.onMalloc {}",
+        config_abi.ma_encoder_config.fields[4].offset + config_abi.ma_allocation_callbacks.fields[1].offset,
+    )
+    println(
+        "ma_encoder_config.allocationCallbacks.onRealloc {}",
+        config_abi.ma_encoder_config.fields[4].offset + config_abi.ma_allocation_callbacks.fields[2].offset,
+    )
+    println(
+        "ma_encoder_config.allocationCallbacks.onFree {}",
+        config_abi.ma_encoder_config.fields[4].offset + config_abi.ma_allocation_callbacks.fields[3].offset,
+    )
+    println(
+        "ma_data_converter_config {} {}",
+        config_abi.ma_data_converter_config.size(),
+        config_abi.ma_data_converter_config.align(),
+    )
+    println("ma_data_converter_config.formatIn {}", config_abi.ma_data_converter_config.fields[0].offset)
+    println("ma_data_converter_config.formatOut {}", config_abi.ma_data_converter_config.fields[1].offset)
+    println("ma_data_converter_config.channelsIn {}", config_abi.ma_data_converter_config.fields[2].offset)
+    println("ma_data_converter_config.channelsOut {}", config_abi.ma_data_converter_config.fields[3].offset)
+    println("ma_data_converter_config.sampleRateIn {}", config_abi.ma_data_converter_config.fields[4].offset)
+    println("ma_data_converter_config.sampleRateOut {}", config_abi.ma_data_converter_config.fields[5].offset)
+    println("ma_data_converter_config.pChannelMapIn {}", config_abi.ma_data_converter_config.fields[6].offset)
+    println("ma_data_converter_config.pChannelMapOut {}", config_abi.ma_data_converter_config.fields[7].offset)
+    println("ma_data_converter_config.ditherMode {}", config_abi.ma_data_converter_config.fields[8].offset)
+    println("ma_data_converter_config.channelMixMode {}", config_abi.ma_data_converter_config.fields[9].offset)
+    println(
+        "ma_data_converter_config.calculateLFEFromSpatialChannels {}",
+        config_abi.ma_data_converter_config.fields[10].offset,
+    )
+    println("ma_data_converter_config.ppChannelWeights {}", config_abi.ma_data_converter_config.fields[11].offset)
+    println("ma_data_converter_config.allowDynamicSampleRate {}", config_abi.ma_data_converter_config.fields[12].offset)
+    println("ma_data_converter_config.resampling {}", config_abi.ma_data_converter_config.fields[13].offset)
+    println(
+        "ma_data_converter_config.resampling.format {}",
+        config_abi.ma_data_converter_config.fields[13].offset + config_abi.ma_resampler_config.fields[0].offset,
+    )
+    println(
+        "ma_data_converter_config.resampling.channels {}",
+        config_abi.ma_data_converter_config.fields[13].offset + config_abi.ma_resampler_config.fields[1].offset,
+    )
+    println(
+        "ma_data_converter_config.resampling.sampleRateIn {}",
+        config_abi.ma_data_converter_config.fields[13].offset + config_abi.ma_resampler_config.fields[2].offset,
+    )
+    println(
+        "ma_data_converter_config.resampling.sampleRateOut {}",
+        config_abi.ma_data_converter_config.fields[13].offset + config_abi.ma_resampler_config.fields[3].offset,
+    )
+    println(
+        "ma_data_converter_config.resampling.algorithm {}",
+        config_abi.ma_data_converter_config.fields[13].offset + config_abi.ma_resampler_config.fields[4].offset,
+    )
+    println(
+        "ma_data_converter_config.resampling.pBackendVTable {}",
+        config_abi.ma_data_converter_config.fields[13].offset + config_abi.ma_resampler_config.fields[5].offset,
+    )
+    println(
+        "ma_data_converter_config.resampling.pBackendUserData {}",
+        config_abi.ma_data_converter_config.fields[13].offset + config_abi.ma_resampler_config.fields[6].offset,
+    )
+    println(
+        "ma_data_converter_config.resampling.linear {}",
+        config_abi.ma_data_converter_config.fields[13].offset + config_abi.ma_resampler_config.fields[7].offset,
+    )
+    println(
+        "ma_data_converter_config.resampling.linear.lpfOrder {}",
+        config_abi.ma_data_converter_config.fields[13].offset +
+            config_abi.ma_resampler_config.fields[7].offset +
+            config_abi.ma_resampler_config_linear.fields[0].offset,
+    )
+    println("ma_resampler_config {} {}", config_abi.ma_resampler_config.size(), config_abi.ma_resampler_config.align())
+    println("ma_resampler_config.format {}", config_abi.ma_resampler_config.fields[0].offset)
+    println("ma_resampler_config.channels {}", config_abi.ma_resampler_config.fields[1].offset)
+    println("ma_resampler_config.sampleRateIn {}", config_abi.ma_resampler_config.fields[2].offset)
+    println("ma_resampler_config.sampleRateOut {}", config_abi.ma_resampler_config.fields[3].offset)
+    println("ma_resampler_config.algorithm {}", config_abi.ma_resampler_config.fields[4].offset)
+    println("ma_resampler_config.pBackendVTable {}", config_abi.ma_resampler_config.fields[5].offset)
+    println("ma_resampler_config.pBackendUserData {}", config_abi.ma_resampler_config.fields[6].offset)
+    println("ma_resampler_config.linear {}", config_abi.ma_resampler_config.fields[7].offset)
+    println(
+        "ma_resampler_config.linear.lpfOrder {}",
+        config_abi.ma_resampler_config.fields[7].offset + config_abi.ma_resampler_config_linear.fields[0].offset,
+    )
+    println(
+        "ma_allocation_callbacks {} {}",
+        config_abi.ma_allocation_callbacks.size(),
+        config_abi.ma_allocation_callbacks.align(),
+    )
+    println("ma_allocation_callbacks.pUserData {}", config_abi.ma_allocation_callbacks.fields[0].offset)
+    println("ma_allocation_callbacks.onMalloc {}", config_abi.ma_allocation_callbacks.fields[1].offset)
+    println("ma_allocation_callbacks.onRealloc {}", config_abi.ma_allocation_callbacks.fields[2].offset)
+    println("ma_allocation_callbacks.onFree {}", config_abi.ma_allocation_callbacks.fields[3].offset)
+}

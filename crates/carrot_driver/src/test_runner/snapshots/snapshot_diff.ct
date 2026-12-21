@@ -1,0 +1,11 @@
+// The snapshot runner supplies two text values to this fixed, pure adapter.
+use diff.{UnifiedOptions, unified_diff_with}
+
+fn render_snapshot_diff(before: str, after: str): String {
+    let opts = UnifiedOptions.new("a/snapshot", "b/snapshot")
+    unified_diff_with(before, after, &opts)
+}
+
+fn main() {
+    let _ = render_snapshot_diff("", "")
+}

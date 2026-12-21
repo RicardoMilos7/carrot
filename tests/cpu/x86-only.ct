@@ -1,0 +1,9 @@
+fn main() {
+    let root = __cpuid(0, 0)
+    assert(root.0 >= 1)
+    let id = __cpuid(1, 0)
+    if (id.2 & 0x0c000000) == 0x0c000000 {
+        let xcr0 = unsafe { __xgetbv(0) }
+        assert((xcr0 & 1) != 0)
+    }
+}

@@ -1,5 +1,16 @@
 // Pure-Carrot audio decoding, encoding, conversion, resampling, DSP, and playback/capture library.
 
+use realtime.{
+    BackendKind,
+    CallbackContext,
+    RingBuffer,
+    RtBuffer,
+    StreamConfig,
+    StreamCounters,
+    StreamDirection,
+    StreamState,
+    StreamStats,
+}
 use std.fs
 use std.sync.Shared
 use std.thread
@@ -75,17 +86,6 @@ use pulse_proto.{
     pulse_channel_positions,
     pulse_sample_format,
     read_pulse_cookie,
-}
-use realtime.{
-    BackendKind,
-    CallbackContext,
-    RingBuffer,
-    RtBuffer,
-    StreamConfig,
-    StreamCounters,
-    StreamDirection,
-    StreamState,
-    StreamStats,
 }
 use recording.{AudioRecorder, RecordedBlock, drain_recording}
 use resample.{ResampleQuality, Resampler, resample}

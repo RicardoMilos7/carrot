@@ -1,0 +1,360 @@
+//! Mailbox syntax shared by MIME and the SMTP envelope.
+
+priv use std.net.{Ipv4Addr, Ipv6Addr}
+
+priv use errors.EmailError
+
+/// One validated address with an optional display name.
+/// ```
+/// # use email
+/// let mailbox = email.Mailbox.parse("Ana <ana@example.test>").unwrap()
+/// assert_eq(mailbox.envelope(), "ana@example.test")
+/// ```
+struct Mailbox : Clone, Eq, Debug {
+    priv address: String,
+    priv display: Option<String>,
+    priv utf8: bool,
+}
+
+priv fn safe_field(text: str): bool {
+    for octet in text.as_bytes() {
+        if octet < 32 || octet == 127 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn unquoted(text: str, target: u8): Option<usize> {
+    let bytes = text.as_bytes()
+    let mut quoted = false
+    let mut escape = false
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if escape {
+            escape = false
+        } else if quoted && c == 92 {
+            escape = true
+        } else if c == 34 {
+            quoted = !quoted
+        } else if !quoted && c == target {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+priv fn decode_quoted(text: str): Result<String, EmailError> {
+    if text.len() < 2 || !text.starts_with("\"") || !text.ends_with("\"") || !safe_field(text) {
+        return Result.Err(EmailError.Address)
+    }
+    let mut result = String.new()
+    let mut escape = false
+    let inner = text[1..text.len() - 1]
+    for ch in inner.chars() {
+        if escape {
+            result.push(ch)
+            escape = false
+        } else if ch == '\\' {
+            escape = true
+        } else if ch == '"' {
+            return Result.Err(EmailError.Address)
+        } else {
+            result.push(ch)
+        }
+    }
+    if escape {
+        return Result.Err(EmailError.Address)
+    }
+    Result.Ok(result)
+}
+
+priv fn atext(b: u8): bool {
+    (b >= 48 && b <= 57)
+        || (b >= 65 && b <= 90)
+        || (b >= 97 && b <= 122)
+        || "!#$%&'*+-/=?^_`{{|}}~".as_bytes().contains(&b)
+}
+
+priv fn valid_local(local: str): bool {
+    if local.len() == 0 || local.len() > 64 {
+        return false
+    }
+    if local.starts_with("\"") {
+        return decode_quoted(local).is_ok()
+    }
+    if local.starts_with(".") || local.ends_with(".") || local.contains("..") {
+        return false
+    }
+    for b in local.as_bytes() {
+        if b != 46 && b < 128 && !atext(b) {
+            return false
+        }
+    }
+    true
+}
+
+/// Checks an SMTP domain name or an IPv4/IPv6 address literal. Unicode domains must already be in ASCII
+/// IDNA form; this function never performs DNS resolution.
+priv fn valid_domain(domain: str): bool {
+    if domain.len() == 0 || domain.len() > 253 {
+        return false
+    }
+    if domain.starts_with("[") {
+        if domain.len() < 3 || !domain.ends_with("]") {
+            return false
+        }
+        let inner = domain[1..domain.len() - 1]
+        let tag = inner.as_bytes()
+        if tag.len() > 5
+            && (tag[0] == 73 || tag[0] == 105)
+            && (tag[1] == 80 || tag[1] == 112)
+            && (tag[2] == 86 || tag[2] == 118)
+            && tag[3] == 54
+            && tag[4] == 58 {
+            return Ipv6Addr.parse(inner[5..inner.len()]).is_some()
+        }
+        return Ipv4Addr.parse(inner).is_some()
+    }
+    for label in domain.split(".") {
+        if label.len() == 0 || label.len() > 63 || label.starts_with("-") || label.ends_with("-") {
+            return false
+        }
+        for b in label.as_bytes() {
+            if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// Treat comments as token separators, never as deleted bytes: a(comment)b
+// must not turn into the different address ab. Do not unfold arbitrary input.
+priv fn without_cfws(text: str): Result<String, EmailError> {
+    let mut out = String.new()
+    let mut quoted = false
+    let mut escaped = false
+    let mut comment_depth: usize = 0
+    for ch in text.chars() {
+        if comment_depth > 0 {
+            if escaped {
+                escaped = false
+            } else if ch == '\\' {
+                escaped = true
+            } else if ch == '(' {
+                comment_depth += 1
+                if comment_depth > 16 {
+                    return Result.Err(EmailError.Address)
+                }
+            } else if ch == ')' {
+                comment_depth -= 1
+                if comment_depth == 0 {
+                    out.push(' ')
+                }
+            }
+        } else if escaped {
+            if ch == '\t' {
+                // Raw or escaped HTAB is not an SMTP quoted-pair.
+                return Result.Err(EmailError.Address)
+            }
+            out.push(ch)
+            escaped = false
+        } else if ch == '"' {
+            out.push(ch)
+            quoted = !quoted
+        } else if quoted && ch == '\\' {
+            out.push(ch)
+            escaped = true
+        } else if !quoted && ch == '(' {
+            comment_depth = 1
+        } else if !quoted && ch == ')' {
+            return Result.Err(EmailError.Address)
+        } else {
+            out.push(if ch == '\t' { ' ' } else { ch })
+        }
+    }
+    if quoted || escaped || comment_depth != 0 {
+        return Result.Err(EmailError.Address)
+    }
+    Result.Ok(out)
+}
+
+priv fn display_phrase(text: str): Result<String, EmailError> {
+    let bytes = text.as_bytes()
+    let mut pos: usize = 0
+    let mut result = String.new()
+    while pos < bytes.len() {
+        if bytes[pos] == 32 {
+            pos += 1
+            continue
+        }
+        let start = pos
+        let word = if bytes[pos] == 34 {
+            pos += 1
+            let mut closed = false
+            while pos < bytes.len() {
+                if bytes[pos] == 34 {
+                    pos += 1
+                    closed = true
+                    break
+                }
+                if bytes[pos] == 92 {
+                    pos += 1
+                }
+                pos += 1
+            }
+            if !closed {
+                return Result.Err(EmailError.Address)
+            }
+            decode_quoted(text[start..pos])?
+        } else {
+            while pos < bytes.len() && bytes[pos] != 32 && bytes[pos] != 34 {
+                if bytes[pos] < 128 && !atext(bytes[pos]) && bytes[pos] != 46 {
+                    return Result.Err(EmailError.Address)
+                }
+                pos += 1
+            }
+            text[start..pos].to_string()
+        }
+        if !result.is_empty() {
+            result.push(' ')
+        }
+        result.push_str(word.as_str())
+    }
+    Result.Ok(result)
+}
+
+Mailbox {
+    /// Parses one RFC 5322 mailbox (addr-spec or name-addr), with comments,
+    /// quoted words, IP domain literals, and UTF-8 local parts. Comments and
+    /// surrounding whitespace do not appear in the SMTP address; groups,
+    /// address lists, obsolete routes and raw line breaks are rejected.
+    /// ```
+    /// # use email
+    /// assert(email.Mailbox.parse("a..b@example.test").is_err())
+    /// let mailbox = email.Mailbox.parse("Ana (ops) < ana @ [IPv6:2001:db8::1] >").unwrap()
+    /// assert_eq(mailbox.envelope(), "ana@[IPv6:2001:db8::1]")
+    /// ```
+    fn parse(source: str): Result<Mailbox, EmailError> {
+        if source.len() > 512 {
+            return Result.Err(EmailError.Address)
+        }
+        for octet in source.as_bytes() {
+            if (octet < 32 && octet != 9) || octet == 127 {
+                return Result.Err(EmailError.Address)
+            }
+        }
+        if source.contains("(") || source.contains(")") || source.contains("\t") {
+            let cleaned = without_cfws(source)?
+            return parse_mailbox(cleaned.as_str())
+        }
+        parse_mailbox(source)
+    }
+
+    /// Returns the address without a display name or angle brackets.
+    /// ```
+    /// # use email
+    /// let mailbox = email.Mailbox.parse("Ana <ana@example.test>").unwrap()
+    /// assert_eq(mailbox.envelope(), "ana@example.test")
+    /// ```
+    fn envelope(&self): str {
+        self.address.as_str()
+    }
+    /// Returns the decoded display name, if specified.
+    /// ```
+    /// # use email
+    /// let mailbox = email.Mailbox.parse("Ana <ana@example.test>").unwrap()
+    /// assert_eq(mailbox.display_name(), Option.Some("Ana"))
+    /// ```
+    fn display_name(&self): Option<str> {
+        match self.display {
+            Option.Some(name) => Option.Some(name.as_str()),
+            Option.None => Option.None,
+        }
+    }
+    /// Reports whether sending this address needs the SMTPUTF8 extension.
+    /// ```
+    /// # use email
+    /// assert(email.Mailbox.parse("数学@example.test").unwrap().requires_smtp_utf8())
+    /// ```
+    fn requires_smtp_utf8(&self): bool {
+        self.utf8
+    }
+}
+
+priv fn parse_mailbox(source: str): Result<Mailbox, EmailError> {
+    let source = source.trim()
+    let pair: (str, Option<String>) = match unquoted(source, 60) {
+        Option.Some(open) => {
+            if !source.ends_with(">") {
+                return Result.Err(EmailError.Address)
+            }
+            let name = source[0..open].trim()
+            let display: Option<String> = if name.len() == 0 {
+                Option.None
+            } else {
+                let phrase = display_phrase(name)?
+                Option.Some(phrase)
+            }
+            (source[open + 1..source.len() - 1].trim(), display)
+        }
+        Option.None => (source, Option.None),
+    }
+    let (addr, display) = pair
+    let at = unquoted(addr, 64) orelse return Result.Err(EmailError.Address)
+    let local = addr[0..at].trim()
+    let domain = addr[at + 1..addr.len()].trim()
+    if local.len() + domain.len() + 1 > 254 || !valid_local(local) || !valid_domain(domain) {
+        return Result.Err(EmailError.Address)
+    }
+    let mut address = local.to_string()
+    address.push('@')
+    address.push_str(domain)
+    let mut utf8 = false
+    for b in local.as_bytes() {
+        utf8 = utf8 || b >= 128
+    }
+    Result.Ok(Mailbox { address, display, utf8 })
+}
+
+test "mailbox normalizes common modern forms and rejects control and bad dot-atoms" {
+    let a = Mailbox.parse("\"Lovelace, Ada\" <ada@research.example>").unwrap()
+    assert_eq(a.display_name(), Option.Some("Lovelace, Ada"))?
+    assert_eq(a.envelope(), "ada@research.example")?
+    assert_eq(Mailbox.parse("\"name@host\"@example.test").unwrap().envelope(), "\"name@host\"@example.test")?
+    assert(Mailbox.parse("数学@example.test").unwrap().requires_smtp_utf8())?
+    assert(Mailbox.parse("a..b@example.test").is_err())?
+    assert(Mailbox.parse("a@example.test\r\nBcc: other@example.test").is_err())?
+    assert(Mailbox.parse("a@example.-test").is_err())?
+}
+
+test "mailbox normalizes modern comments and validates IP literals without folding lines" {
+    let source = r#"Frances "The (Chef)" (first (nested\) content)) < "my@desk" (local) @ [IPv6:2001:db8::1] (host) > (after)"#
+    let mailbox = Mailbox.parse(source).unwrap()
+    assert_eq(mailbox.display_name(), Option.Some("Frances The (Chef)"))?
+    assert_eq(mailbox.envelope(), "\"my@desk\"@[IPv6:2001:db8::1]")?
+    assert(!mailbox.requires_smtp_utf8())?
+    let address = Mailbox.parse("(start) a\t@ (router) [192.0.2.1]").unwrap()
+    assert_eq(address.envelope(), "a@[192.0.2.1]")?
+    assert_eq(Mailbox.parse(r#""(untouched)"@example.test"#).unwrap().envelope(), r#""(untouched)"@example.test"#)?
+    for invalid in [
+        "a(comment)b@example.test",
+        "a@bad(comment).example.test",
+        "a@example.test(unclosed",
+        "a@example.test)",
+        "Friends: a@example.test;",
+        "a@example.test, b@example.test",
+        "a@[999.1.1.1]",
+        "a@[2001:db8::1]",
+        "a@[IPv6:127.0.0.1]",
+        "a@[IPv6:fe80::1%scope]",
+        "a@[IPv6:1::2::3]",
+        "a@[12é😀1]",
+        "a@example.test(comment\r\n Bcc: hidden@example.test)",
+    ] {
+        assert(Mailbox.parse(invalid).is_err())?
+    }
+    let deep = "a((((((((((((((((()))))))))))))))))@example.test"
+    assert(Mailbox.parse(deep).is_err())?
+}

@@ -899,6 +899,9 @@ impl Db {
             carrot_interp::evaluate(&mut program, options, &mut diags);
             self.last.timings.const_eval = const_start.elapsed();
         }
+        if !diags.has_errors() {
+            carrot_check::cpu::check(&program, target, &mut diags);
+        }
         if target.is_wasm() && !diags.has_errors() {
             use carrot_check::wasm::Module;
             let mut modules = vec![Module::Dependency; parsed.len()];

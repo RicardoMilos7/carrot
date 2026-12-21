@@ -1,0 +1,56 @@
+//! A client and server exchanging framed JSON-RPC messages in one process.
+//! The two unidirectional anonymous pipes are Linux file descriptors.
+use json.Value
+
+use jsonrpc.{BatchEntry, Client, FramedReader, Handler, RpcError, parse_batch_response, read_frame, serve, write_frame}
+use zerocopy.Pipe
+
+struct Echo {
+    notifications: usize,
+}
+
+Echo : Handler {
+    fn call(&mut self, method: str, params: Option<Value>): Result<Value, RpcError> {
+        if method == "refresh" {
+            self.notifications += 1
+        }
+        Result.Ok(params.unwrap_or(Value.Null))
+    }
+}
+
+fn main(): Result<()> {
+    let requests = Pipe.new()?
+    let replies = Pipe.new()?
+    let incoming = requests.reader
+    let outgoing = replies.writer
+    let mut request_writer = requests.writer
+    let mut reply_reader = replies.reader
+    let worker = spawn(|| {
+        let mut input = FramedReader.new(incoming)
+        let mut output = outgoing
+        let mut endpoint = Echo { notifications: 0 }
+        serve(&mut input, &mut output, &mut endpoint).unwrap()
+        endpoint.notifications
+    })
+
+    let document = json.Document.parse(r#"{"message":"Hello 🥕"}"#)?
+    let params = (*document.root()).clone()
+    let entries = List.from([
+        BatchEntry.Notify("refresh".to_string(), Option.None),
+        BatchEntry.Call("echo".to_string(), Option.Some(params)),
+    ])
+    let mut client = Client.new()
+    let outgoing = client.prepare_batch(entries.as_slice())?
+    write_frame(&mut request_writer, outgoing.payload.as_str())?
+    drop(request_writer)
+
+    let payload = read_frame(&mut reply_reader)?.unwrap()
+    assert_eq(payload.as_str(), r#"[{"jsonrpc":"2.0","result":{"message":"Hello 🥕"},"id":"1"}]"#)
+    let responses = parse_batch_response(payload.as_str())?
+    assert_eq(responses.len(), 1)
+    assert_eq(client.accept_batch(responses.as_slice())?[0].as_str(), "echo")
+    assert_eq(client.pending_count(), 0)
+    assert(read_frame(&mut reply_reader)?.is_none())
+    assert_eq(worker.join(), 1)
+    Result.Ok(())
+}

@@ -1,0 +1,453 @@
+//! Deterministic stateful test helpers and structured snapshot preparation.
+priv use std.testing.Gen
+
+priv use json
+priv use yaml
+
+/// A replay seed and the trace up to the first model mismatch.
+///
+/// ```carrot
+/// use test_support.ModelFailure
+/// let failure = ModelFailure { seed: 3, trace: List.from([2]), expected: 2, observed: 1 }
+/// assert_eq(failure.trace.len(), 1)
+/// ```
+struct ModelFailure<C, O> {
+    seed: u64,
+    trace: List<C>,
+    expected: O,
+    observed: O,
+}
+
+/// The declared step budget exceeded the supported maximum.
+///
+/// ```carrot
+/// use test_support.ModelError
+/// let failure = ModelError.TooManySteps
+/// assert(format("{failure}").contains("4096"))
+/// ```
+error enum ModelError : Copy, Clone, Debug {
+    TooManySteps "a model run supports up to 4096 steps",
+    ReplayLimit "a model reduction supports up to 4096 replay attempts",
+}
+
+/// Run a stateful property using independent model and subject state.
+/// Return the first failing trace, not just its seed. The caller can replay
+/// by passing the same initial states, seed, and command generator.
+///
+/// ```carrot
+/// use test_support.check_model
+/// let result = check_model(
+///     1, 3, 0 as i64, 0 as i64, |g| g.range_i64(0, 4),
+///     |s: &mut i64, v: &i64| { *s += *v; *s },
+///     |s: &mut i64, v: &i64| { *s += *v; *s },
+/// )
+/// assert(result.unwrap().is_none())
+/// ```
+fn check_model<M, S, C, O: Eq, G: FnMut(&mut Gen): C, A: FnMut(&mut M, &C): O, B: FnMut(&mut S, &C): O>(
+    seed: u64,
+    steps: usize,
+    model: M,
+    subject: S,
+    generate: G,
+    model_step: A,
+    subject_step: B,
+): Result<Option<ModelFailure<C, O>>, ModelError> {
+    if steps > 4096 {
+        return Result.Err(ModelError.TooManySteps)
+    }
+    let mut trace = List<C>.with_capacity(steps)
+    let mut rng = Gen.from_seed(seed)
+    let mut model_state = model
+    let mut subject_state = subject
+    // lint: allow(unused_mut): generic FnMut callbacks need a mutable place.
+    let mut generate_next = generate
+    // lint: allow(unused_mut): generic FnMut callbacks need a mutable place.
+    let mut reference = model_step
+    // lint: allow(unused_mut): generic FnMut callbacks need a mutable place.
+    let mut apply = subject_step
+    for _ in 0..steps {
+        let input = generate_next(&mut rng)
+        let expected = reference(&mut model_state, &input)
+        let observed = apply(&mut subject_state, &input)
+        trace.push(input)
+        if expected != observed {
+            return Result.Ok(Option.Some(ModelFailure { seed, trace, expected, observed }))
+        }
+    }
+    Result.Ok(Option.None)
+}
+
+/// Re-run a captured command sequence against fresh initial states, stopping
+/// at the first mismatch. No generator or external persistence is required.
+///
+/// ```carrot
+/// use test_support.replay_model
+/// let commands = [2, 4]
+/// let failure = replay_model(11, commands[0..2], 0, 0,
+///     |s: &mut i32, c: &i32| { *s += *c; *s },
+///     |s: &mut i32, c: &i32| { *s += *c; *s + 1 }).unwrap().unwrap()
+/// assert_eq((failure.seed, failure.trace.len()), (11, 1))
+/// ```
+fn replay_model<M, S, C: Clone, O: Eq, A: Fn(&mut M, &C): O, B: Fn(&mut S, &C): O>(
+    seed: u64,
+    commands: [C],
+    model: M,
+    subject: S,
+    model_step: A,
+    subject_step: B,
+): Result<Option<ModelFailure<C, O>>, ModelError> {
+    if commands.len() > 4096 {
+        return Result.Err(ModelError.TooManySteps)
+    }
+    Result.Ok(replay<M, S, C, O, A, B>(seed, commands, model, subject, &model_step, &subject_step))
+}
+
+priv fn replay<M, S, C: Clone, O: Eq, A: Fn(&mut M, &C): O, B: Fn(&mut S, &C): O>(
+    seed: u64,
+    commands: [C],
+    model: M,
+    subject: S,
+    model_step: &A,
+    subject_step: &B,
+): Option<ModelFailure<C, O>> {
+    let mut m = model
+    let mut s = subject
+    let mut end: usize = 0
+    for input in commands {
+        end += 1
+        let expected = model_step(&mut m, &input)
+        let observed = subject_step(&mut s, &input)
+        if expected != observed {
+            let mut trace = List<C>.with_capacity(end)
+            for i in 0..end {
+                trace.push(commands[i].clone())
+            }
+            return Option.Some(ModelFailure { seed, trace, expected, observed })
+        }
+    }
+    Option.None
+}
+
+/// The reduced failing prefix and its replay cost. When the budget was
+/// exhausted the prefix still reproduces, but might shrink further.
+///
+/// ```carrot
+/// use test_support.{reduce_model, ModelReduction}
+/// let steps = [0, 9]
+/// let reduced: ModelReduction<i32, i32> = reduce_model(1, steps[0..2], 16, 0, 0,
+///     |_: &mut i32, c: &i32| *c, |_: &mut i32, c: &i32| if *c == 9 { 8 } else { *c }
+/// ).unwrap().unwrap()
+/// assert_eq(reduced.failure.trace.len(), 1)
+/// ```
+struct ModelReduction<C, O> {
+    failure: ModelFailure<C, O>,
+    replays: usize,
+    exhausted: bool,
+}
+
+/// Remove chunks from a replayable failing prefix. Each candidate starts
+/// from cloned initial states and must produce the exact original pair of
+/// mismatched values. Stateful callbacks must be deterministic and should
+/// not mutate external state. A passing input returns None.
+///
+/// ```carrot
+/// use test_support.reduce_model
+/// let steps = [0, 9]
+/// let reduced = reduce_model(1, steps[0..2], 16, 0, 0,
+///     |_: &mut i32, c: &i32| *c, |_: &mut i32, c: &i32| if *c == 9 { 8 } else { *c }
+/// ).unwrap().unwrap()
+/// assert_eq(reduced.failure.trace[0], 9)
+/// ```
+fn reduce_model<M: Clone, S: Clone, C: Clone, O: Eq, A: Fn(&mut M, &C): O, B: Fn(&mut S, &C): O>(
+    seed: u64,
+    commands: [C],
+    budget: usize,
+    model: M,
+    subject: S,
+    model_step: A,
+    subject_step: B,
+): Result<Option<ModelReduction<C, O>>, ModelError> {
+    if commands.len() > 4096 {
+        return Result.Err(ModelError.TooManySteps)
+    }
+    if budget > 4096 {
+        return Result.Err(ModelError.ReplayLimit)
+    }
+    let initial =
+        replay<M, S, C, O, A, B>(seed, commands, model.clone(), subject.clone(), &model_step, &subject_step)
+        orelse return Result.Ok(Option.None)
+    let mut failure = initial
+    let mut width = (failure.trace.len() + 1) / 2
+    let mut replays: usize = 0
+    while width > 0 && failure.trace.len() > 1 {
+        let n = failure.trace.len()
+        let mut start: usize = 0
+        let mut changed = false
+        while start < n {
+            let end = (start + width).min(n)
+            if end - start == n {
+                break
+            }
+            if replays == budget {
+                return Result.Ok(Option.Some(ModelReduction { failure, replays, exhausted: true }))
+            }
+            let mut candidate = List<C>.with_capacity(n - (end - start))
+            for i in (0 as usize)..n {
+                if i < start || i >= end {
+                    candidate.push(failure.trace[i].clone())
+                }
+            }
+            replays += 1
+            if let Option.Some(result) = replay<M, S, C, O, A, B>(
+                seed,
+                candidate.as_slice(),
+                model.clone(),
+                subject.clone(),
+                &model_step,
+                &subject_step,
+            ) {
+                if result.expected == failure.expected && result.observed == failure.observed {
+                    failure = result
+                    width = width.min((failure.trace.len() + 1) / 2)
+                    changed = true
+                    break
+                }
+            }
+            start = end
+        }
+        if !changed {
+            width /= 2
+        }
+    }
+    Result.Ok(Option.Some(ModelReduction { failure, replays, exhausted: false }))
+}
+
+/// The input either could not be serialized or was not bounded valid JSON.
+///
+/// ```carrot
+/// use test_support.redact_json
+/// let keys = ["token"]
+/// assert(redact_json("not JSON", keys[0..1]).is_err())
+/// ```
+error enum SnapshotError : Debug {
+    Invalid(String) "could not prepare structured snapshot: {0}",
+}
+
+priv fn is_redacted(key: str, keys: [str]): bool {
+    for name in keys {
+        if key == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn put_json(out: &mut String, value: &json.Value, keys: [str]): Result<(), SnapshotError> {
+    match *value {
+        json.Value.Null => out.push_str("null"),
+        json.Value.Bool(flag) => out.push_str(if flag { "true" } else { "false" }),
+        json.Value.Number(number) => out.push_str(number.text()),
+        json.Value.String(text) => {
+            let encoded = json.to_string(&text).map_err(|why| SnapshotError.Invalid(format("{why}")))?
+            out.push_str(encoded.as_str())
+        }
+        json.Value.Array(items) => {
+            out.push_str("[")
+            for i in 0..items.len() {
+                if i > 0 {
+                    out.push_str(",")
+                }
+                put_json(out, &items[i], keys)?
+            }
+            out.push_str("]")
+        }
+        json.Value.Object(entries) => {
+            out.push_str("{{")
+            for i in 0..entries.len() {
+                if i > 0 {
+                    out.push_str(",")
+                }
+                let encoded = json.to_string(&entries[i].0).map_err(|why| SnapshotError.Invalid(format("{why}")))?
+                out.push_str(encoded.as_str())
+                out.push_str(":")
+                if is_redacted(entries[i].0.as_str(), keys) {
+                    out.push_str("\"<redacted>\"")
+                } else {
+                    put_json(out, &entries[i].1, keys)?
+                }
+            }
+            out.push_str("}}")
+        }
+    }
+    Result.Ok(())
+}
+
+/// Prepare bounded JSON text and replace the entire value at any matching
+/// object key, including nested objects and arrays. Source key order and
+/// original numeric tokens are preserved; keys are matched exactly.
+///
+/// ```carrot
+/// use test_support.redact_json
+/// let keys = ["id"]
+/// let value = redact_json(r#"{"id":5,"ready":true}"#, keys[0..1]).unwrap()
+/// assert_eq(value.as_str(), r#"{"id":"<redacted>","ready":true}"#)
+/// ```
+fn redact_json(text: str, keys: [str]): Result<String, SnapshotError> {
+    let doc = json.Document
+        .parse_with_limits(text, json.Limits.new(262144, 32, 32768))
+        .map_err(|why| SnapshotError.Invalid(format("{why}")))?
+    let mut output = String.new()
+    put_json(&mut output, doc.root(), keys)?
+    Result.Ok(output)
+}
+
+/// Serialize a typed value before replacing matching JSON object values.
+///
+/// ```carrot
+/// use test_support.snapshot_json
+/// struct Item : Serialize { id: i32 }
+/// let keys = ["id"]
+/// let value = snapshot_json(&Item { id: 8 }, keys[0..1]).unwrap()
+/// assert_eq(value.as_str(), r#"{"id":"<redacted>"}"#)
+/// ```
+fn snapshot_json<T: Serialize>(value: &T, redacted_keys: [str]): Result<String, SnapshotError> {
+    let body = json.to_string(value).map_err(|why| SnapshotError.Invalid(format("{why}")))?
+    redact_json(body.as_str(), redacted_keys)
+}
+
+/// Serialize a caller-selected stable view. Redact sensitive fields before
+/// calling this function when using YAML rather than the JSON key filter.
+///
+/// ```carrot
+/// use test_support.snapshot_yaml
+/// use yaml
+/// let value = snapshot_yaml(&7).unwrap()
+/// assert_eq(yaml.from_str<i32>(value.as_str()).unwrap(), 7)
+/// ```
+fn snapshot_yaml<T: Serialize>(stable_view: &T): Result<String, SnapshotError> {
+    yaml.to_string(stable_view).map_err(|why| SnapshotError.Invalid(format("{why}")))
+}
+
+/// Serialize and redact a value before using it as a YAML 1.2 snapshot.
+/// Output uses JSON-compatible flow syntax, so numbers and quotes keep
+/// their original spelling while every matching value is removed.
+///
+/// ```carrot
+/// use test_support.snapshot_yaml_redacted
+/// use yaml
+/// struct Item : Serialize, Deserialize { token: String, ready: bool }
+/// let keys = ["token"]
+/// let text = snapshot_yaml_redacted(&Item { token: "varying".to_string(), ready: true }, keys[0..1]).unwrap()
+/// let stable = yaml.from_str<Item>(text.as_str()).unwrap()
+/// assert_eq(stable.token.as_str(), "<redacted>")
+/// assert(stable.ready)
+/// ```
+fn snapshot_yaml_redacted<T: Serialize>(value: &T, redacted_keys: [str]): Result<String, SnapshotError> {
+    snapshot_json(value, redacted_keys)
+}
+
+priv struct Entry : Serialize {
+    token: String,
+    stable: i32,
+}
+
+test "model traces identify the same first failing event on replay" {
+    let a = check_model(
+        19,
+        20,
+        0 as i64,
+        0 as i64,
+        |g| g.range_i64(1, 4),
+        |s: &mut i64, v: &i64| {
+            *s += *v
+            *s
+        },
+        |s: &mut i64, v: &i64| {
+            *s += if *v == 3 { 2 } else { *v }
+            *s
+        },
+    )?.unwrap()
+    assert_eq(a.seed, 19)?
+    assert_eq(a.trace[a.trace.len() - 1], 3)?
+    assert_eq(a.expected - a.observed, 1)?
+}
+
+test "structured snapshots remove nested secrets and preserve stable data and number tokens" {
+    let keys = ["token"]
+    let json_text = redact_json(r#"{"log":[{"token":{"raw":"secret"},"n":1.00}],"ok":true}"#, keys[0..1])?
+    assert_eq(json_text.as_str(), r#"{"log":[{"token":"<redacted>","n":1.00}],"ok":true}"#)?
+    let entry = Entry { token: "secret".to_string(), stable: 7 }
+    let text = snapshot_json(&entry, keys[0..1])?
+    assert_eq(text.as_str(), r#"{"token":"<redacted>","stable":7}"#)?
+    let yaml_text = snapshot_yaml(&7)?
+    assert_eq(yaml.from_str<i32>(yaml_text.as_str()).unwrap(), 7)?
+    assert(redact_json(r#"{"token":1,"token":2}"#, keys[0..1]).is_err())?
+}
+
+test "reduction retains prerequisites and the original mismatch" {
+    let commands = [0, 2, 0, 4, 9, 0]
+    let reduced = reduce_model(
+        200,
+        commands[0..6],
+        32,
+        0,
+        0,
+        |s: &mut i32, c: &i32| {
+            if *c != 9 {
+                *s += *c
+            }
+            *s
+        },
+        |s: &mut i32, c: &i32| {
+            if *c != 9 {
+                *s += *c
+            }
+            if *c == 9 {
+                *s - 1
+            } else {
+                *s
+            }
+        },
+    )?.unwrap()
+    assert(!reduced.exhausted)?
+    assert_eq((reduced.failure.expected, reduced.failure.observed), (6, 5))?
+    assert_eq(reduced.failure.trace.len(), 3)?
+    assert_eq((reduced.failure.trace[0], reduced.failure.trace[1], reduced.failure.trace[2]), (2, 4, 9))?
+}
+
+test "model reduction is bounded and returns the original trace when budget is zero" {
+    let commands = [0, 1]
+    let reduced = reduce_model(
+        6,
+        commands[0..2],
+        0,
+        0,
+        0,
+        |_: &mut i32, c: &i32| *c,
+        |_: &mut i32, _: &i32| 0,
+    )?.unwrap()
+    assert(reduced.exhausted)?
+    assert_eq((reduced.replays, reduced.failure.trace.len()), (0, 2))?
+    let matched = replay_model(6, commands[0..2], 0, 0, |_: &mut i32, c: &i32| *c, |_: &mut i32, c: &i32| *c)?
+    assert(matched.is_none())?
+}
+
+priv struct Envelope : Serialize, Deserialize {
+    items: List<Credential>,
+}
+priv struct Credential : Serialize, Deserialize {
+    token: String,
+    label: String,
+}
+
+test "YAML flow snapshots redact nested credentials, preserving escaped safe values" {
+    let keys = ["token"]
+    let value = Envelope {
+        items: List.from([Credential { token: "do not record".to_string(), label: "a: b\n🦀".to_string() }]),
+    }
+    let encoded = snapshot_yaml_redacted(&value, keys[0..1])?
+    assert(!encoded.as_str().contains("do not record"))?
+    let decoded = yaml.from_str<Envelope>(encoded.as_str())?
+    assert_eq(decoded.items[0].token.as_str(), "<redacted>")?
+    assert_eq(decoded.items[0].label.as_str(), "a: b\n🦀")?
+}

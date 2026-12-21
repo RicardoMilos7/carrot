@@ -1,0 +1,8 @@
+# Reconstruction of only the capability bits Carrot consumes from AWS's measured getauxval table.
+# https://aws.github.io/graviton/runtime-feature-detection.html#hwcap-by-generation
+# AWS's source reports individual bit observations, not the original complete raw hex words.
+# Generation   AT_HWCAP subset   AT_HWCAP2 subset  Expected set size / SVE / SVE2
+Graviton1      000000fa         0                 6  0 0
+Graviton2      001007fa         0                 9  0 0
+Graviton3      007207fa         0                12  1 0
+Graviton4      007207fa         2                13  1 1

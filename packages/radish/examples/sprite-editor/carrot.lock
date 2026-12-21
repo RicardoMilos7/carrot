@@ -6,7 +6,7 @@ version = 1
 name = "audio"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:376c8b7c027c537a5465b040d6d3875c26468a8f4829bbc79f9d3fcc832b96a2"
+checksum = "sha256:1a50615f0bacf91dec4c1245a5a6e915cba3267c5c2ce9bcb809dfffd5e6fd25"
 dependencies = ["linux", "macos", "windows"]
 
 [[package]]
@@ -27,7 +27,7 @@ dependencies = []
 name = "datetime"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:0129223e23262e8af05bc9bac0173013eca68b9a92f36575591ccac3c8bf85a0"
+checksum = "sha256:2cfbe6f8fe69a3af3d9c08a8230d94f52a9f2e3271e6042fa550f4141bc40ce8"
 dependencies = []
 
 [[package]]
@@ -104,14 +104,14 @@ dependencies = ["html"]
 name = "math"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:48729cd2b1e893a10e5bdfc499202d0ad2d01fd4f21a351df008d7eb6c88b8a9"
+checksum = "sha256:bff4332b62dcf4f048f01a8874f4a63d23f93f73a564e739ebdf381268ba6101"
 dependencies = []
 
 [[package]]
 name = "radish"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:de19ebadd75777a91ffb7a1cc06a0bd42019f1ab86be05f777dddc427c7d92e3"
+checksum = "sha256:e639c9eff2b92cf96e67d161637564291a5febf5572bbb2b3bb8f914b7f179eb"
 dependencies = ["audio", "collections", "datetime", "fonts", "gpu", "graphics", "html", "images", "javascript", "json", "markdown", "semver", "subprocess", "tempfile", "toml", "unicode", "url", "window"]
 
 [[package]]

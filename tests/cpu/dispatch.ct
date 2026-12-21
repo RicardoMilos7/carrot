@@ -1,0 +1,11 @@
+// Standalone timing probe; the printed count also checks equal feature decisions.
+use cpu
+fn main() {
+    let mut total: i32 = 0
+    for _ in 0..200 {
+        if cpu.has(cpu.Feature.Avx2) {
+            total = total + 1
+        }
+    }
+    println("{total}")
+}

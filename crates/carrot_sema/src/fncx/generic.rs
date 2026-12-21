@@ -43,6 +43,9 @@ impl FnCx<'_> {
         span: Span,
         expect: Option<&Ty>,
     ) -> tir::Expr {
+        if self.globals.is_pcm_projection(g) {
+            return self.project_pcm_call(g, args, explicit, span);
+        }
         self.generic_call_impl(g, id, args, None, explicit, &[], span, expect)
     }
 

@@ -80,9 +80,13 @@ const exampleTimeoutMs = 60_000;
 // Keep the ordinary check budget for type checks, snippets and other examples.
 const radishExecutableTimeoutMs = 180_000;
 
-const checkRadishApp = radishAppCommand(carrot, resolve(root, '..'), workDir);
+// Real example packages are checked in place. Keep their compiler outputs
+// outside the source tree so a nested target/ cannot invalidate the parent
+// package's checksum (or pollute a developer's checkout).
+const checkEnv = { ...process.env, CARROT_TARGET_DIR: join(workDir, 'target') };
+const checkRadishApp = radishAppCommand(carrot, resolve(root, '..'), workDir, checkEnv);
 function runCarrot(args, input, timeout = exampleTimeoutMs) {
-	return spawnSync(carrot, args, { encoding: 'utf8', input: input ?? '', timeout });
+	return spawnSync(carrot, args, { env: checkEnv, encoding: 'utf8', input: input ?? '', timeout });
 }
 
 function outputOf(result) {

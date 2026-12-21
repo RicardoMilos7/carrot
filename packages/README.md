@@ -201,6 +201,29 @@ The database packages (issue #269; `spec/databases.md`):
   scripts (issue #556; `packages/redis/README.md`).
 - `mongodb` — MongoDB in pure Carrot: BSON, OP_MSG, SCRAM-SHA-256, cursors, and CRUD (`packages/mongodb/README.md`).
 
+Stage 3 packages and extensions:
+
+- [`units`](units/README.md), [`graph`](graph/README.md), [`probabilistic`](probabilistic/README.md), and
+  [`geo`](geo/README.md) cover dimension-checked quantities, graph traversal and paths, mergeable sketches, and
+  geographic distances and projections. [`math`](math/README.md) also has streaming statistics and FFT routines.
+- [`cron`](cron/README.md), [`state_machine`](state_machine/README.md), and [`test_support`](test_support/README.md)
+  add clock-driven scheduling, typed transition tables, model-based checks, and structured snapshot helpers.
+- [`jsonrpc`](jsonrpc/README.md) provides bounded messages and framing. [`httpmock`](httpmock/README.md) is a
+  loopback test helper, not a web framework. [`email`](email/README.md) builds MIME messages and sends them via
+  SMTP, while [`mqtt`](mqtt/README.md) supplies a client for message brokers. The [`db`](db/README.md)
+  package supplies the query builder and versioned migrations.
+- [`cpu`](cpu/README.md), [`serial`](serial/README.md), [`affinity`](affinity/README.md),
+  [`zerocopy`](zerocopy/README.md), and [`bluetooth`](bluetooth/README.md) document which adapters are native
+  and where only portable helpers are available.
+- [`dataframe`](dataframe/README.md) provides typed nullable columns and CSV/JSON exchange,
+  [`geometry`](geometry/README.md) provides spatial primitives and indexes, [`charts`](charts/README.md)
+  generates SVG, and [`color`](color/README.md) converts color spaces.
+- [`lua`](lua/README.md), [`blas`](blas/README.md), [`glfw`](glfw/README.md), [`sdl3`](sdl3/README.md),
+  [`raylib`](raylib/README.md), [`box2d`](box2d/README.md), and [`miniaudio`](miniaudio/README.md)
+  use separately supplied native libraries. Check each README for supported versions, requirements, and examples.
+- [`iouring`](iouring/README.md) covers supported Linux ring operations; [`usb`](usb/README.md) uses libusb.
+  Both distinguish unsupported hosts or sandbox policies from successful device access.
+
 Later libraries are added here, one folder each, as they are written.
 
 A test that needs an official package points `CARROT_PACKAGES` at the fixtures in `tests/packages/official` instead of

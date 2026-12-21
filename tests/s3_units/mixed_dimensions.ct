@@ -1,0 +1,8 @@
+//@ compile-fail
+use units.{meters, seconds}
+fn main() {
+    let length = meters(3.0)
+    let time = seconds(1.0)
+    let _ = length + time //~ E0003
+    let _ = length < time //~ E0003
+}

@@ -1,0 +1,9 @@
+//@ compile-fail
+use db.{Dialect, check_sql}
+
+const SCHEMA: str = embed("drivers/src/migrated.schema")
+const BROKEN: str = check_sql(SCHEMA, "SELECT never_migrated FROM users", Dialect.Sqlite) //~ E0222
+
+fn main() {
+    println(BROKEN)
+}

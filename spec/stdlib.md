@@ -516,10 +516,11 @@ same rules.
   - `f32` to `f64`;
   - `bool` to every integer type;
   - `char` to an integer type whose range contains every scalar value (`0` through `0x10FFFF`): `u32`, `i32`, `u64`,
-    `i64`, `usize`, and `isize`;
+    `i64`, `u128`, `i128`, `usize`, and `isize`;
   - `u8` to `char`;
   - every integer, float, `bool`, and `char` type to itself.
-  No other pair has a built-in impl. `i64` to `f64`, `f64` to `f32`, and `u32` to `char` do not: the first rounds, the
+  No other pair has a built-in impl. Neither signed nor unsigned 128-bit integers convert losslessly to floats,
+  and `u128` does not convert losslessly to `i128`. `i64` to `f64`, `f64` to `f32`, and `u32` to `char` do not: the first rounds, the
   second rounds, and the third is not a scalar value for every `u32`.
 - **FR2.** `T.from(v)` for a pair of FR1 is that conversion. An unsuffixed integer literal `v` (or a minus sign
   before one) takes the type `T` when `T` is an integer type, as a literal takes its expected type everywhere else:
@@ -1745,6 +1746,8 @@ struct File {
     fn create(path: str): Result<File, IoError>        // write, create, and truncate
     fn sync_all(self): Result<(), IoError>
     fn set_len(mut self, size: u64): Result<(), IoError>
+    fn copy_range_to(&mut self, source_offset: u64, destination: &mut File,
+        destination_offset: u64, length: u64, kernel: bool = true): Result<(u64, bool), IoError>
     fn as_raw_fd(self): RawFd                          // the C runtime descriptor (io.md IO9)
     fn close(own self): Result<(), IoError>            // reports the error a drop would discard
 }
@@ -1775,6 +1778,11 @@ fn exists(path: str): bool
   other reader or writer.
 - `flush` succeeds without doing anything, because a file handle has no buffer; `sync_all` is the durability call
   (`fsync` on Unix, `_commit` on Windows). `set_len` cuts the file or extends it with zero bytes.
+- `copy_range_to` copies up to the requested byte count between non-overlapping ranges on exclusive handles.
+  The destination must not use append mode. The count is short at EOF; errors may leave partial output. Both
+  cursors are restored on the bounded buffered path, including on failure. With `kernel: true`, the Linux
+  kernel copy is tried first and preserves both cursors. The second returned value is true only for nonempty
+  all-native transfers. A call from a task runs the entire copy as one helper-pool operation.
 - Dropping the handle closes the descriptor. `close` closes it too and returns the failure a drop would discard;
   it marks the handle closed, so the drop that follows does not close the descriptor again. Closing a descriptor
   twice is an invalid descriptor, which the Windows CRT treats as a fatal parameter error.
@@ -2396,6 +2404,7 @@ struct TcpStream {
     fn local_addr(self): Result<SocketAddr, IoError>
     fn set_read_timeout(mut self, Option<Duration>)
     fn set_write_timeout(mut self, Option<Duration>)
+    fn configured_write_timeout(self): Option<Duration>
     fn set_nodelay(self, on: bool): Result<(), IoError>
     fn shutdown_read(mut self): Result<(), IoError>
     fn shutdown_write(mut self): Result<(), IoError>
@@ -3104,7 +3113,7 @@ standard library"). The table names them as `std/src/<module>`, next to the conf
 | Integer radix and parse range | `std/src/int.ct`, `m24_stdlib/int_radix_allocations`, `std/src/int.ct` |
 | Fallible conversions (`TryFrom`, `try_from`) | `std/src/int.ct`, and the `try_from_*` compile-fail cases |
 | Fallible allocation (`AllocError`, `try_` forms, AL11) | `std/src/alloc.ct`, `m24_stdlib/try_alloc_test_no_leak` |
-| Numeric `From`, `into`, and `as` (FR1-FR6) | `std/src/int.ct`, `m24_stdlib/from_lossy`, `m24_stdlib/from_arity`, `m24_stdlib/into_no_target`, `m24_stdlib/into_no_impl`, `std/src/int.ct`, `from_bound_*` |
+| Numeric `From`, `into`, and `as` (FR1-FR6) | `std/src/int.ct`, `m24_stdlib/from_lossy`, `m24_stdlib/from_arity`, `m24_stdlib/into_no_target`, `m24_stdlib/into_no_impl`, `std/src/int.ct`, `from_bound_*`, `tests/int128/implicit_wide_narrowing.ct` |
 | Interface coverage | `std/src/text.ct`, `std/src/list.ct`, `std/src/map.ct`, `std/src/option.ct`, `std/src/array.ct`, `std/src/range.ct`, `std/src/set.ct`, `std/src/time.ct`, `std/src/iter.ct`, `m24_stdlib/interfaces_missing` |
 | Paths | `std/src/path.ct` |
 | Directories, metadata, and walking | `std/src/fs.ct`, `m24_stdlib/dir_glob_utf8`, `std/src/fs.ct`, `m24_stdlib/dir_entries_symlink`, `m24_stdlib/fs_allocations` |

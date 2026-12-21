@@ -1,0 +1,198 @@
+//! Optional positional extent cloning of already allocated Windows ranges.
+use std.fs.File
+use std.reactor.run_blocking
+use std.target.{Os, os}
+
+struct DuplicateExtents : C {
+    source: isize,
+    source_offset: i64,
+    destination_offset: i64,
+    byte_count: i64,
+}
+
+const FSCTL_DUPLICATE_EXTENTS_TO_FILE: u32 = 0x98344
+
+c {
+    fn _get_osfhandle(descriptor: i32): isize
+    fn DeviceIoControl(
+        handle: isize,
+        code: u32,
+        input: CPtr<DuplicateExtents>,
+        input_bytes: u32,
+        output: CPtr<CVoid>,
+        output_bytes: u32,
+        returned: CPtr<u32>,
+        overlapped: CPtr<CVoid>,
+    ): i32
+}
+
+const MIN_CLUSTER: u64 = 4096
+const LARGE_CLUSTER: u64 = 65536
+// Each Windows request must be smaller than 4 GiB. Keep intermediate
+// boundaries 64 KiB-aligned for filesystems with either cluster size.
+const MAX_EXTENT: u64 = 0xFFFF0000
+
+fn eligible(source: u64, destination: u64, length: u64): bool {
+    length >= MIN_CLUSTER && (source | destination | length) & (MIN_CLUSTER - 1) == 0
+}
+
+priv fn clone_prefix<F: FnMut(u64, u64, u64): bool>(
+    source: u64,
+    destination: u64,
+    length: u64,
+    attempt: F,
+): u64 {
+    let aligned = length - length % MIN_CLUSTER
+    if !eligible(source, destination, aligned) {
+        return 0
+    }
+    let mut request = attempt
+    let mut copied: u64 = 0
+    while copied < aligned {
+        let from = source + copied
+        let to = destination + copied
+        let count = (aligned - copied).min(MAX_EXTENT)
+        if request(from, to, count) {
+            copied += count
+        } else {
+            // A 4 KiB-aligned final extent may be rejected by 64 KiB ReFS
+            // even though its aligned prefix is cloneable. Probe a strictly
+            // smaller prefix once at the same offsets, within both files.
+            let prefix = count - count % LARGE_CLUSTER
+            if prefix > 0 && prefix < count && (from | to) % LARGE_CLUSTER == 0 && request(from, to, prefix) {
+                copied += prefix
+            }
+            break
+        }
+    }
+    copied
+}
+
+// The common wrapper checks the signed offset domain first. Only clone ranges
+// within both existing lengths. The result is a confirmed prefix to preserve
+// if a later request hits a filesystem or alignment limit.
+fn try_windows_extents(
+    source: &File,
+    source_offset: u64,
+    destination: &mut File,
+    destination_offset: u64,
+    length: u64,
+): u64 {
+    if os != Os.Windows || !eligible(source_offset, destination_offset, length - length % MIN_CLUSTER) {
+        return 0
+    }
+    // Both File owners stay alive until the synchronous job rejoins;
+    // descriptor metadata and DeviceIoControl do not touch either cursor.
+    let from = source.as_raw_fd() as i32
+    let to = destination.as_raw_fd() as i32
+    run_blocking(|| try_windows_extent_fds(from, source_offset, to, destination_offset, length))
+}
+
+priv fn try_windows_extent_fds(from: i32, source_offset: u64, to: i32, destination_offset: u64, length: u64): u64 {
+    if os == Os.Windows {
+        let source_length = __file_size(from).ok().unwrap_or(0) as u64
+        let destination_length = __file_size(to).ok().unwrap_or(0) as u64
+        if source_offset >= source_length || destination_offset >= destination_length {
+            return 0
+        }
+        let count = length.min(source_length - source_offset).min(destination_length - destination_offset)
+        let input = unsafe { _get_osfhandle(from) }
+        let output = unsafe { _get_osfhandle(to) }
+        if input <= 0 || output <= 0 {
+            return 0
+        }
+        clone_prefix(source_offset, destination_offset, count, |src, dst, size| {
+            duplicate_extents(input, output, src, dst, size)
+        })
+    } else {
+        0
+    }
+}
+
+priv fn duplicate_extents(input: isize, output: isize, source_offset: u64, destination_offset: u64, length: u64): bool {
+    if os == Os.Windows {
+        let mut request = DuplicateExtents {
+            source: input,
+            source_offset: source_offset as i64,
+            destination_offset: destination_offset as i64,
+            byte_count: length as i64,
+        }
+        let mut returned = 0 as u32
+        let ok = unsafe {
+            DeviceIoControl(
+                output,
+                FSCTL_DUPLICATE_EXTENTS_TO_FILE,
+                (&mut request) as CPtr<DuplicateExtents>,
+                DuplicateExtents.size() as u32,
+                CPtr.null(),
+                0,
+                (&mut returned) as CPtr<u32>,
+                CPtr.null(),
+            )
+        }
+        ok != 0
+    } else {
+        false
+    }
+}
+
+test "Windows block clone admission keeps the signed offsets and rejects partial clusters" {
+    assert_eq(DuplicateExtents.size(), 32)?
+    assert_eq(DuplicateExtents.align(), 8)?
+    assert(eligible(0, 4096, 4096))?
+    assert(!eligible(1, 0, 4096))?
+    assert(!eligible(0, 0, 4095))?
+    assert(eligible(0, 0, 0x100000000))?
+}
+
+test "Windows block cloning reports only the confirmed aligned prefix" {
+    let mut calls: List<(u64, u64, u64)> = List.new()
+    let large: u64 = 0x100002001
+    let done = clone_prefix(65536, 131072, large, |src, dst, count| {
+        calls.push((src, dst, count))
+        calls.len() == 1
+    })
+    assert_eq(done, MAX_EXTENT)?
+    assert_eq(calls, List.from([
+            (65536, 131072, MAX_EXTENT),
+            (65536 + MAX_EXTENT, 131072 + MAX_EXTENT, 73728),
+            (65536 + MAX_EXTENT, 131072 + MAX_EXTENT, 65536),
+        ]))?
+    assert_eq(clone_prefix(0, 0, 8195, |_, _, _| true), 8192)?
+    assert_eq(clone_prefix(0, 1, large, |_, _, _| true), 0)?
+    assert_eq(clone_prefix(0, 0, large, |_, _, _| false), 0)?
+}
+
+test "Windows block cloning retries only a rejected 64 KiB-aligned prefix" {
+    let source = LARGE_CLUSTER
+    let dest = 2 * LARGE_CLUSTER
+    let requested = MAX_EXTENT + LARGE_CLUSTER + 8192
+    let mut calls: List<(u64, u64, u64)> = List.new()
+    let copied = clone_prefix(source, dest, requested, |from, to, count| {
+        calls.push((from, to, count))
+        count % LARGE_CLUSTER == 0
+    })
+    assert_eq(copied, requested - 8192)?
+    assert_eq(
+        calls,
+        List.from([
+            (source, dest, MAX_EXTENT),
+            (source + MAX_EXTENT, dest + MAX_EXTENT, LARGE_CLUSTER + 8192),
+            (source + MAX_EXTENT, dest + MAX_EXTENT, LARGE_CLUSTER),
+        ]),
+    )?
+
+    let mut probes = 0
+    assert_eq(clone_prefix(source + MIN_CLUSTER, dest, requested, |_, _, _| {
+            probes += 1
+            false
+        }), 0)?
+    assert_eq(probes, 1)?
+
+    let mut refused = 0
+    assert_eq(clone_prefix(source, dest, 8192, |_, _, _| {
+            refused += 1
+            false
+        }), 0)?
+    assert_eq(refused, 1)?
+}

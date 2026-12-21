@@ -1,0 +1,13 @@
+carrot-schema-v1	sqlite
+posts	id
+posts	title
+posts	user_id
+schema_migrations	applied_at
+schema_migrations	checksum
+schema_migrations	name
+schema_migrations	version
+users	active
+users	age
+users	email
+users	id
+users	name

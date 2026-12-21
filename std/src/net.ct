@@ -12,6 +12,7 @@ use fmt.{Debug, Display, Formatter}
 use io.{IoError, IoErrorKind}
 use reactor.{Interest, RawFd, offload, wait_io, wait_ready}
 use rw.{Read, Write}
+priv use target.Os
 use text.{chars, contains, ends_with}
 use time.Duration
 
@@ -1509,6 +1510,35 @@ struct TcpStream {
 }
 
 TcpStream {
+    /// Adopt a connected Linux TCP descriptor, transferring ownership
+    /// into this stream only on success.
+    ///
+    /// Safety: the descriptor must be live, exclusively owned, connected,
+    /// nonblocking and close-on-exec. For example, a successful Linux
+    /// accept4 with SOCK_NONBLOCK and SOCK_CLOEXEC provides these
+    /// invariants. Never close or adopt the same descriptor again.
+    ///
+    /// ```
+    /// # use std.net.TcpStream
+    /// // An invalid descriptor is rejected without taking ownership.
+    /// let rejected = unsafe { TcpStream.adopt_linux_connected(-1) }
+    /// assert(rejected.is_err())
+    /// ```
+    unsafe fn adopt_linux_connected(fd: RawFd): Result<TcpStream, IoError> {
+        if target.os != Os.Linux {
+            return Result.Err(IoError.Net {
+                op: "adopt".to_string(),
+                addr: "Linux TCP descriptor".to_string(),
+                kind: IoErrorKind.Unsupported,
+                os_code: Option.None,
+            })
+        }
+        if fd < 0 || fd > i32.MAX as i64 {
+            return Result.Err(net_invalid("adopt", "Linux TCP descriptor"))
+        }
+        Result.Ok(TcpStream { fd, read_timeout: 0, write_timeout: 0 })
+    }
+
     /// Connects to `host:port`, waiting until the connection is established or refused.
     ///
     /// ```
@@ -1650,6 +1680,62 @@ TcpStream {
         }
     }
 
+    /// The configured per-write wait limit, or `None` if writes can wait indefinitely.
+    /// Useful when an adapter sends on this stream without calling its `write` method.
+    ///
+    /// ```
+    /// let listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    /// let address = listener.local_addr().unwrap().to_text()
+    /// let mut client = TcpStream.connect(address.as_str()).unwrap()
+    /// assert_eq(client.configured_write_timeout(), Option.None)
+    /// client.set_write_timeout(Option.Some(Duration.from_millis(20)))
+    /// assert_eq(client.configured_write_timeout(), Option.Some(Duration.from_millis(20)))
+    /// ```
+    fn configured_write_timeout(&self): Option<Duration> {
+        if self.write_timeout == 0 {
+            Option.None
+        } else {
+            Option.Some(Duration.from_nanos(self.write_timeout))
+        }
+    }
+
+    /// Writes a prefix with an extra per-call limit. The earlier of this limit
+    /// and the configured write timeout applies, without changing either limit
+    /// for the next write. A zero duration permits an immediate attempt only.
+    /// ```
+    /// let listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    /// let text = listener.local_addr().unwrap().to_text()
+    /// let mut client = TcpStream.connect(text.as_str()).unwrap()
+    /// let (_peer, _) = listener.accept().unwrap()
+    /// assert_eq(client.write_with_timeout("x".as_bytes(), Duration.from_secs(1)).unwrap(), 1)
+    /// ```
+    fn write_with_timeout(&mut self, data: [u8], timeout: Duration): Result<usize, IoError> {
+        let nanos = timeout.as_nanos().max(1)
+        let end = deadline(if self.write_timeout == 0 { nanos } else { nanos.min(self.write_timeout) })
+        self.write_until(data, end)
+    }
+
+    priv fn write_until(&mut self, data: [u8], deadline: u64): Result<usize, IoError> {
+        let mut waited = false
+        loop {
+            unsafe {
+                let n = __net_send(self.fd, data)
+                if n >= 0 {
+                    return Result.Ok(n as usize)
+                }
+                if n != -1 {
+                    return Result.Err(net_failure("write", "the socket"))
+                }
+            }
+            // A wake that made no room is followed by a short pause (issue #867).
+            if waited {
+                write_backoff(deadline)
+            }
+            wait_socket(self.fd, WRITABLE, deadline, "write", "the socket")?
+            waited = true
+        }
+    }
+
     /// Disables Nagle's algorithm when `on` is true.
     ///
     /// ```
@@ -1766,25 +1852,8 @@ TcpStream : Read {
 TcpStream : Write {
     /// Writes a prefix of `data` and returns how many bytes the socket took.
     fn write(&mut self, data: [u8]): Result<usize, IoError> {
-        let deadline = deadline(self.write_timeout)
-        let mut waited = false
-        loop {
-            unsafe {
-                let n = __net_send(self.fd, data)
-                if n >= 0 {
-                    return Result.Ok(n as usize)
-                }
-                if n != -1 {
-                    return Result.Err(net_failure("write", "the socket"))
-                }
-            }
-            // A wake that made no room is followed by a short pause (issue #867).
-            if waited {
-                write_backoff(deadline)
-            }
-            wait_socket(self.fd, WRITABLE, deadline, "write", "the socket")?
-            waited = true
-        }
+        let end = deadline(self.write_timeout)
+        self.write_until(data, end)
     }
 
     /// The socket writes through to the system, so there is nothing buffered to push out.
@@ -2275,6 +2344,25 @@ test "tcp read timeout" {
         })
     })
     assert(timed_out)?
+}
+
+test "tcp per-call write timeout leaves the stream setting unchanged on success and error" {
+    let listener = TcpListener.bind("127.0.0.1:0")?
+    let mut client = TcpStream.connect(loopback(&listener).as_str())?
+    let (mut peer, _) = listener.accept()?
+    let configured = Duration.from_secs(3)
+    client.set_write_timeout(Option.Some(configured))
+    let limit = Duration.from_millis(500)
+    assert_eq(client.write_with_timeout("x".as_bytes(), limit)?, 1)?
+    assert_eq(client.write_timeout, configured.as_nanos())?
+    client.shutdown_write()?
+    assert(client.write_with_timeout("y".as_bytes(), limit).is_err())?
+    assert_eq(client.write_timeout, configured.as_nanos())?
+    peer.set_read_timeout(Option.Some(limit))
+    let mut data = List<u8>.new()
+    peer.read_exact(&mut data, 1)?
+    assert_eq(data[0], 120)?
+    assert_eq(peer.read(&mut data, 1)?, 0)?
 }
 
 // UDP send/receive inside tasks: the two sockets exchange a datagram each way, and `recv_from` reports the sender

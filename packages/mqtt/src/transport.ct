@@ -1,0 +1,314 @@
+//! Built-in MQTT transports. Use another Read + Write stream when needed.
+
+priv use std.io.IoError
+priv use std.net.TcpStream
+priv use std.time.Duration
+
+priv use tls.{ClientConfig, TlsStream}
+priv use websocket.{Message, WebSocket, WsConfig, connect_with_config, connect_wss}
+
+priv use wire.{MAX_PACKET, MqttError}
+
+/// Opens a plain TCP transport with explicit connection and I/O deadlines.
+/// ```
+/// # use mqtt
+/// # use std.net.TcpListener
+/// # use std.thread.spawn
+/// let server = TcpListener.bind("127.0.0.1:0").unwrap()
+/// let addr = server.local_addr().unwrap().to_string()
+/// let peer = spawn(|| {
+///     let (mut client, _) = server.accept().unwrap()
+///     client.write_text("ok").unwrap()
+/// })
+/// let mut stream = mqtt.tcp(addr.as_str()).unwrap()
+/// assert_eq(stream.read_to_string().unwrap().as_str(), "ok")
+/// peer.join()
+/// ```
+fn tcp(addr: str, timeout: Duration = Duration.from_secs(10)): Result<TcpStream, MqttError> {
+    let mut stream = TcpStream.connect_timeout(addr, timeout).map_err(|why| MqttError.Io(why))?
+    stream.set_read_timeout(Option.Some(timeout))
+    stream.set_write_timeout(Option.Some(timeout))
+    Result.Ok(stream)
+}
+
+/// Opens a TLS transport. Insecure TLS client configurations are refused.
+/// ```
+/// # use mqtt
+/// # use tls.ClientConfig
+/// let mut config = ClientConfig.new().unwrap()
+/// config.insecure_skip_verify()
+/// assert(mqtt.tls_tcp("127.0.0.1:1", "localhost", &config).is_err())
+/// ```
+fn tls_tcp(addr: str, server_name: str, config: &ClientConfig, timeout: Duration = Duration.from_secs(10)): Result<
+    TlsStream,
+    MqttError,
+> {
+    if config.skips_verification() {
+        return Result.Err(MqttError.Transport("verified TLS is required".to_string()))
+    }
+    let stream = tcp(addr, timeout)?
+    TlsStream.connect(stream, server_name, config).map_err(|why| MqttError.Transport(format("{why}")))
+}
+
+/// Turns MQTT WebSocket binary messages into a byte stream without assuming
+/// that a frame boundary is an MQTT packet boundary.
+/// ```
+/// # use mqtt.WsTransport
+/// # use websocket.{Message, WsConfig, WsServer}
+/// # use std.thread.spawn
+/// # use std.time.Duration
+/// # let server = WsServer.bind("127.0.0.1:0").unwrap()
+/// # let address = server.local_addr()
+/// # let peer = spawn(|| {
+/// #     let mut config = WsConfig.default()
+/// #     config.protocols.push("mqtt".to_string())
+/// #     config.read_timeout = Option.Some(Duration.from_millis(1500))
+/// #     let mut socket = server.accept_with_config(config).unwrap()
+/// #     socket.send_binary("fixture".as_bytes()).unwrap()
+/// #     let value = socket.recv().unwrap()
+/// #     assert(match value { Message.Binary(bytes) => bytes == "ping".as_bytes().to_list(), _ => false })
+/// # })
+/// let mut wire = WsTransport.open(format("ws://{address}/mqtt").as_str()).unwrap()
+/// let mut incoming = List<u8>.new()
+/// assert_eq(wire.read(&mut incoming, 7).unwrap(), 7)
+/// wire.write_all("ping".as_bytes()).unwrap()
+/// wire.flush().unwrap()
+/// peer.join()
+/// ```
+struct WsTransport {
+    priv socket: WebSocket,
+    priv buffered: List<u8>,
+    priv pos: usize,
+}
+
+WsTransport {
+    /// Opens ws:// or wss:// and requires the MQTT subprotocol. Secure URLs
+    /// use platform TLS trust and cannot downgrade to plaintext.
+    /// ```
+    /// # use mqtt.WsTransport
+    /// # use websocket.{Message, WsConfig, WsServer}
+    /// # use std.thread.spawn
+    /// # use std.time.Duration
+    /// # let server = WsServer.bind("127.0.0.1:0").unwrap()
+    /// # let address = server.local_addr()
+    /// # let peer = spawn(|| {
+    /// #     let mut config = WsConfig.default()
+    /// #     config.protocols.push("mqtt".to_string())
+    /// #     config.read_timeout = Option.Some(Duration.from_millis(1500))
+    /// #     let mut socket = server.accept_with_config(config).unwrap()
+    /// #     socket.send_binary("fixture".as_bytes()).unwrap()
+    /// #     let value = socket.recv().unwrap()
+    /// #     assert(match value { Message.Binary(bytes) => bytes == "ping".as_bytes().to_list(), _ => false })
+    /// # })
+    /// let mut wire = WsTransport.open(format("ws://{address}/mqtt").as_str()).unwrap()
+    /// let mut incoming = List<u8>.new()
+    /// assert_eq(wire.read(&mut incoming, 7).unwrap(), 7)
+    /// wire.write_all("ping".as_bytes()).unwrap()
+    /// wire.flush().unwrap()
+    /// peer.join()
+    /// ```
+    fn open(url: str, timeout: Duration = Duration.from_secs(10)): Result<WsTransport, MqttError> {
+        let socket = connect_with_config(url, mqtt_ws_config(timeout)).map_err(
+            |why| MqttError.Transport(format("{why}")),
+        )?
+        mqtt_socket(socket)
+    }
+
+    /// Opens wss:// with caller-selected trust and validates the URL hostname.
+    /// This refuses both plaintext URLs and configurations that skip verification.
+    /// ```
+    /// # use mqtt.WsTransport
+    /// # use tls.{ClientConfig, TrustStore}
+    /// let trust = ClientConfig.with_trust(&TrustStore.empty()).unwrap()
+    /// assert(WsTransport.open_tls("ws://127.0.0.1:1/mqtt", &trust).is_err())
+    /// ```
+    fn open_tls(url: str, trust: &ClientConfig, timeout: Duration = Duration.from_secs(10)): Result<
+        WsTransport,
+        MqttError,
+    > {
+        let socket = connect_wss(url, mqtt_ws_config(timeout), trust).map_err(
+            |why| MqttError.Transport(format("{why}")),
+        )?
+        mqtt_socket(socket)
+    }
+}
+
+priv fn mqtt_ws_config(timeout: Duration): WsConfig {
+    let mut config = WsConfig.default()
+    config.protocols.push("mqtt".to_string())
+    config.read_timeout = Option.Some(timeout)
+    config.max_frame_size = MAX_PACKET + 5
+    config.max_message_size = MAX_PACKET + 5
+    config
+}
+
+priv fn mqtt_socket(socket: WebSocket): Result<WsTransport, MqttError> {
+    let negotiated = socket.protocol() orelse return Result.Err(MqttError.Malformed)
+    if negotiated.as_str() != "mqtt" {
+        return Result.Err(MqttError.Malformed)
+    }
+    Result.Ok(WsTransport { socket, buffered: List<u8>.new(), pos: 0 })
+}
+
+WsTransport : Read {
+    /// Reads a byte prefix across binary WebSocket message boundaries.
+    /// ```
+    /// # use mqtt.WsTransport
+    /// # use websocket.{Message, WsConfig, WsServer}
+    /// # use std.thread.spawn
+    /// # use std.time.Duration
+    /// # let server = WsServer.bind("127.0.0.1:0").unwrap()
+    /// # let address = server.local_addr()
+    /// # let peer = spawn(|| {
+    /// #     let mut config = WsConfig.default()
+    /// #     config.protocols.push("mqtt".to_string())
+    /// #     config.read_timeout = Option.Some(Duration.from_millis(1500))
+    /// #     let mut socket = server.accept_with_config(config).unwrap()
+    /// #     socket.send_binary("fixture".as_bytes()).unwrap()
+    /// #     let value = socket.recv().unwrap()
+    /// #     assert(match value { Message.Binary(bytes) => bytes == "ping".as_bytes().to_list(), _ => false })
+    /// # })
+    /// let mut wire = WsTransport.open(format("ws://{address}/mqtt").as_str()).unwrap()
+    /// let mut incoming = List<u8>.new()
+    /// assert_eq(wire.read(&mut incoming, 7).unwrap(), 7)
+    /// wire.write_all("ping".as_bytes()).unwrap()
+    /// wire.flush().unwrap()
+    /// peer.join()
+    /// ```
+    fn read(&mut self, out: &mut List<u8>, limit: usize): Result<usize, IoError> {
+        if limit == 0 {
+            return Result.Ok(0)
+        }
+        let mut controls: usize = 0
+        while self.pos >= self.buffered.len() {
+            controls += 1
+            if controls > 64 {
+                return Result.Err(IoError.InvalidData)
+            }
+            let message = self.socket.recv().map_err(|_| IoError.InvalidData)?
+            match message {
+                Message.Binary(data) => {
+                    self.buffered = data
+                    self.pos = 0
+                }
+                Message.Close(_) => return Result.Ok(0),
+                Message.Ping(_) | Message.Pong(_) => {}
+                Message.Text(_) => return Result.Err(IoError.InvalidData),
+            }
+        }
+        let count = (self.buffered.len() - self.pos).min(limit)
+        let end = self.pos + count
+        out.extend_from_slice(self.buffered.as_slice()[self.pos..end])
+        self.pos = end
+        Result.Ok(count)
+    }
+}
+
+WsTransport : Write {
+    /// Sends one MQTT byte buffer as a binary WebSocket message.
+    /// ```
+    /// # use mqtt.WsTransport
+    /// # use websocket.{Message, WsConfig, WsServer}
+    /// # use std.thread.spawn
+    /// # use std.time.Duration
+    /// # let server = WsServer.bind("127.0.0.1:0").unwrap()
+    /// # let address = server.local_addr()
+    /// # let peer = spawn(|| {
+    /// #     let mut config = WsConfig.default()
+    /// #     config.protocols.push("mqtt".to_string())
+    /// #     config.read_timeout = Option.Some(Duration.from_millis(1500))
+    /// #     let mut socket = server.accept_with_config(config).unwrap()
+    /// #     socket.send_binary("fixture".as_bytes()).unwrap()
+    /// #     let value = socket.recv().unwrap()
+    /// #     assert(match value { Message.Binary(bytes) => bytes == "ping".as_bytes().to_list(), _ => false })
+    /// # })
+    /// let mut wire = WsTransport.open(format("ws://{address}/mqtt").as_str()).unwrap()
+    /// let mut incoming = List<u8>.new()
+    /// assert_eq(wire.read(&mut incoming, 7).unwrap(), 7)
+    /// wire.write_all("ping".as_bytes()).unwrap()
+    /// wire.flush().unwrap()
+    /// peer.join()
+    /// ```
+    fn write(&mut self, bytes: [u8]): Result<usize, IoError> {
+        if bytes.len() == 0 {
+            return Result.Ok(0)
+        }
+        if bytes.len() > MAX_PACKET + 5 {
+            return Result.Err(IoError.InvalidData)
+        }
+        self.socket.send_binary(bytes).map_err(|_| IoError.WriteZero)?
+        Result.Ok(bytes.len())
+    }
+
+    /// Returns after all previously written WebSocket bytes have been sent.
+    /// ```
+    /// # use mqtt.WsTransport
+    /// # use websocket.{Message, WsConfig, WsServer}
+    /// # use std.thread.spawn
+    /// # use std.time.Duration
+    /// # let server = WsServer.bind("127.0.0.1:0").unwrap()
+    /// # let address = server.local_addr()
+    /// # let peer = spawn(|| {
+    /// #     let mut config = WsConfig.default()
+    /// #     config.protocols.push("mqtt".to_string())
+    /// #     config.read_timeout = Option.Some(Duration.from_millis(1500))
+    /// #     let mut socket = server.accept_with_config(config).unwrap()
+    /// #     socket.send_binary("fixture".as_bytes()).unwrap()
+    /// #     let value = socket.recv().unwrap()
+    /// #     assert(match value { Message.Binary(bytes) => bytes == "ping".as_bytes().to_list(), _ => false })
+    /// # })
+    /// let mut wire = WsTransport.open(format("ws://{address}/mqtt").as_str()).unwrap()
+    /// let mut incoming = List<u8>.new()
+    /// assert_eq(wire.read(&mut incoming, 7).unwrap(), 7)
+    /// wire.write_all("ping".as_bytes()).unwrap()
+    /// wire.flush().unwrap()
+    /// peer.join()
+    /// ```
+    fn flush(&mut self): Result<(), IoError> {
+        Result.Ok(())
+    }
+}
+
+priv use std.thread.spawn
+
+priv use websocket.WsServer
+
+priv use client.{Client, ConnectOptions, Publish}
+priv use wire.Version
+
+test "MQTT messages cross WebSocket binary message boundaries" {
+    let server = WsServer.bind("127.0.0.1:0").unwrap()
+    let address = server.local_addr()
+    let worker = spawn(|| {
+        let mut config = WsConfig.default()
+        config.protocols.push("mqtt".to_string())
+        config.read_timeout = Option.Some(Duration.from_millis(1500))
+        let mut socket = server.accept_with_config(config).unwrap()
+        let connect = socket.recv().unwrap()
+        match connect {
+            Message.Binary(bytes) => assert_eq(bytes[0], 16),
+            _ => panic("expected a binary CONNECT"),
+        }
+        let first: [u8; 1] = [32]
+        let rest: [u8; 3] = [2, 0, 0]
+        socket.send_binary(first[0..1]).unwrap()
+        socket.send_binary(rest[0..3]).unwrap()
+        let published = socket.recv().unwrap()
+        match published {
+            Message.Binary(bytes) => assert_eq(bytes[0], 48),
+            _ => panic("expected a binary PUBLISH"),
+        }
+        let disconnect = socket.recv().unwrap()
+        match disconnect {
+            Message.Binary(bytes) => assert_eq(bytes[0], 224),
+            _ => panic("expected a binary DISCONNECT"),
+        }
+    })
+    let mut client = Client<WsTransport>.new(ConnectOptions.new(Version.V311, "ws-test"))
+    let stream = WsTransport.open(format("ws://{address}/mqtt").as_str(), Duration.from_millis(1500)).unwrap()
+    client.connect(stream).unwrap()
+    let result = client.publish(Publish.new("test/topic", "payload".as_bytes()).unwrap()).unwrap()
+    assert(result.is_none())?
+    client.disconnect().unwrap()
+    worker.join()
+}

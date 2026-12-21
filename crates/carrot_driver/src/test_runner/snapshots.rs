@@ -7,6 +7,8 @@
 //! itself. A missing or different snapshot fails the test and leaves a `.snap.new` beside the file; `--bless`
 //! writes the new text instead (rewriting an inline literal in the source), and `--review` asks about each one.
 
+mod diff;
+
 use super::{Outcome, Planned, Run};
 use carrot_syntax::token::TokenKind;
 use std::collections::{BTreeMap, BTreeSet};
@@ -309,12 +311,17 @@ pub(super) fn settle(
 
     let mut accept_all = mode == SnapshotMode::Bless;
     let mut quit = false;
+    let mut renderer = diff::Renderer::default();
     let mut inline_edits: BTreeMap<PathBuf, Vec<(usize, usize, String)>> = BTreeMap::new();
     for mismatch in &mismatches {
+        let mut prompted_diff = None;
         let accept = if accept_all {
             true
         } else if mode == SnapshotMode::Review && !quit {
-            match ask(mismatch, &tests[mismatch.plan_index].case.display)? {
+            let diff = renderer.render(mismatch.old.as_deref(), &mismatch.new);
+            let answer = ask(mismatch, &tests[mismatch.plan_index].case.display, &diff)?;
+            prompted_diff = Some(diff);
+            match answer {
                 Answer::Yes => true,
                 Answer::No => false,
                 Answer::All => {
@@ -364,7 +371,7 @@ pub(super) fn settle(
             None => format!("{what} is missing"),
             Some(_) => format!("{what} does not match"),
         };
-        let diff = snapshot_diff(mismatch);
+        let diff = prompted_diff.unwrap_or_else(|| renderer.render(mismatch.old.as_deref(), &mismatch.new));
         let hint = match &mismatch.target {
             Target::File(path) => {
                 format!("the new snapshot is in {}; run `carrot test --bless` to accept it\n", new_path(path).display())
@@ -391,13 +398,6 @@ pub(super) fn settle(
     Ok(settled)
 }
 
-/// The difference between the stored and the new snapshot as a unified diff: only additions when there is no stored
-/// snapshot yet.
-fn snapshot_diff(mismatch: &Mismatch) -> String {
-    let old = mismatch.old.as_ref().map(|old| format!("{old}\n")).unwrap_or_default();
-    carrot_lint::unified_diff("snapshot", &old, &format!("{}\n", mismatch.new))
-}
-
 /// Where the test at `plan_index` records its snapshots, next to its captured output.
 pub(super) fn record_path(capture_dir: &Path, plan_index: usize) -> PathBuf {
     capture_dir.join(format!("capture-{plan_index}.snap"))
@@ -419,8 +419,7 @@ enum Answer {
 
 /// `--review`: shows one difference on stdout and reads the answer from stdin. The end of the input declines this
 /// and every later snapshot.
-fn ask(mismatch: &Mismatch, test: &str) -> Result<Answer, String> {
-    let diff = snapshot_diff(mismatch);
+fn ask(mismatch: &Mismatch, test: &str, diff: &str) -> Result<Answer, String> {
     let mut stdout = std::io::stdout().lock();
     let state = if mismatch.old.is_some() { "changed" } else { "new" };
     let _ = write!(

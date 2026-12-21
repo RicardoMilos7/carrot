@@ -1,0 +1,18 @@
+[package]
+name = "blas_linked"
+version = "0.1.0"
+edition = "2027"
+
+[dependencies]
+blas = { path = "..", features = ["linked_lp64"] }
+
+[target.linux.link]
+libs = ["blas", "lapacke"]
+
+# Prefer OpenBLAS here, not Accelerate: their CBLAS IAMAX ABIs differ.
+[target.macos.link]
+libs = ["openblas", "lapacke"]
+
+# The upstream MSVC import library covers both CBLAS and LAPACKE.
+[target.windows.link]
+libs = ["libopenblas"]

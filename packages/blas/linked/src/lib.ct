@@ -1,0 +1,19 @@
+//! Opt-in desktop CBLAS/LAPACKE linkage without changing the dynamic defaults.
+priv use blas.{Blas, BlasError}
+
+/// Use the linked LP64 provider without opening any native library at
+/// runtime. The application's link configuration must supply a coherent,
+/// trusted LP64 CBLAS and LAPACKE ABI, including `size_t` for IAMAX, as used
+/// by Netlib and OpenBLAS. On macOS, use OpenBLAS with LAPACKE; on Windows,
+/// use the matching OpenBLAS MSVC import library and DLL with LAPACKE exports.
+/// Neither ILP64 nor Accelerate is supported here.
+///
+/// ```
+/// use blas_linked
+/// let backend = unsafe { blas_linked.open() } orelse return
+/// let vector = [3.0, 4.0]
+/// assert_eq(backend.nrm2(vector[0..2]).unwrap(), 5.0)
+/// ```
+unsafe fn open(): Result<Blas, BlasError> {
+    Blas.open_linked_lp64()
+}

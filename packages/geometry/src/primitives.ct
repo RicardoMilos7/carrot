@@ -1,0 +1,954 @@
+//! Geometry primitives, exact integer orientation and indexed spatial queries.
+
+/// A point in a two-dimensional Cartesian plane.
+///
+/// ```
+/// use geometry
+/// assert_eq(geometry.Point2.new(3.0, 4.0).x, 3.0)
+/// ```
+struct Point2 : Copy, Clone, Eq, Debug {
+    x: f64,
+    y: f64,
+}
+/// A point in three-dimensional Cartesian coordinates.
+///
+/// ```
+/// use geometry
+/// assert_eq(geometry.Point3.new(3.0, 4.0, 5.0).z, 5.0)
+/// ```
+struct Point3 : Copy, Clone, Eq, Debug {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+/// An exact integer point for orientation testing.
+///
+/// ```
+/// use geometry
+/// let p = geometry.IntPoint { x: 2, y: 1 }
+/// assert_eq(p.x, 2)
+/// ```
+struct IntPoint : Copy, Clone, Eq, Debug {
+    x: i32,
+    y: i32,
+}
+/// The closed line segment between two 2D endpoints.
+///
+/// ```
+/// use geometry
+/// let seg = geometry.Segment2 { a: geometry.Point2.new(0.0, 0.0), b: geometry.Point2.new(2.0, 2.0) }
+/// assert(seg.contains(geometry.Point2.new(1.0, 1.0)))
+/// ```
+struct Segment2 : Copy, Clone, Eq, Debug {
+    a: Point2,
+    b: Point2,
+}
+/// The closed line segment between two 3D endpoints.
+///
+/// ```
+/// use geometry
+/// let seg = geometry.Segment3 { a: geometry.Point3.new(0.0, 0.0, 0.0), b: geometry.Point3.new(2.0, 0.0, 0.0) }
+/// assert_eq(seg.distance(geometry.Point3.new(1.0, 0.0, 0.0)), 0.0)
+/// ```
+struct Segment3 : Copy, Clone, Eq, Debug {
+    a: Point3,
+    b: Point3,
+}
+/// A disc with a center and nonnegative radius.
+///
+/// ```
+/// use geometry
+/// let circle = geometry.Circle { center: geometry.Point2.new(0.0, 0.0), radius: 1.0 }
+/// assert(circle.contains(geometry.Point2.new(1.0, 0.0)))
+/// ```
+struct Circle : Copy, Clone, Eq, Debug {
+    center: Point2,
+    radius: f64,
+}
+/// A ball with a center and nonnegative radius.
+///
+/// ```
+/// use geometry
+/// let sphere = geometry.Sphere { center: geometry.Point3.new(0.0, 0.0, 0.0), radius: 1.0 }
+/// assert(sphere.contains(geometry.Point3.new(1.0, 0.0, 0.0)))
+/// ```
+struct Sphere : Copy, Clone, Eq, Debug {
+    center: Point3,
+    radius: f64,
+}
+/// Closed, axis-aligned 2D bounds.
+///
+/// ```
+/// use geometry
+/// let rect = geometry.Rect.new(geometry.Point2.new(0.0, 0.0), geometry.Point2.new(2.0, 2.0))
+/// assert(rect.contains(geometry.Point2.new(1.0, 1.0)))
+/// ```
+struct Rect : Copy, Clone, Eq, Debug {
+    low: Point2,
+    high: Point2,
+}
+/// Closed, axis-aligned 3D bounds.
+///
+/// ```
+/// use geometry
+/// let bounds = geometry.Box3.new(geometry.Point3.new(0.0, 0.0, 0.0), geometry.Point3.new(2.0, 2.0, 2.0))
+/// assert(bounds.contains(geometry.Point3.new(1.0, 1.0, 1.0)))
+/// ```
+struct Box3 : Copy, Clone, Eq, Debug {
+    low: Point3,
+    high: Point3,
+}
+
+/// An owned closed polygon ring with finite, bounded Cartesian vertices.
+/// The closing edge is implicit. Self-crossing rings use even-odd containment.
+///
+/// ```
+/// use geometry
+/// let points = [geometry.Point2.new(0.0, 0.0), geometry.Point2.new(3.0, 0.0), geometry.Point2.new(0.0, 2.0)]
+/// let ring = geometry.Polygon.new(points[0..3]).unwrap()
+/// assert_eq(ring.signed_area(), 3.0)
+/// ```
+struct Polygon : Clone {
+    priv points: List<Point2>,
+    priv envelope: Rect,
+}
+
+Point2 {
+    /// Construct a 2D point from its coordinates.
+    ///
+    /// ```
+    /// use geometry
+    /// assert_eq(geometry.Point2.new(3.0, 4.0).y, 4.0)
+    /// ```
+    fn new(x: f64, y: f64): Point2 {
+        Point2 { x, y }
+    }
+
+    /// Compute Euclidean distance using a scaled hypotenuse.
+    ///
+    /// ```
+    /// use geometry
+    /// assert_eq(geometry.Point2.new(0.0, 0.0).distance(geometry.Point2.new(3.0, 4.0)), 5.0)
+    /// ```
+    fn distance(&self, rhs: Point2): f64 {
+        (self.x - rhs.x).hypot(self.y - rhs.y)
+    }
+
+    /// Check an input is finite and within the geometry coordinate budget.
+    ///
+    /// ```
+    /// use geometry
+    /// assert(geometry.Point2.new(0.0, 1.0).valid())
+    /// assert(!geometry.Point2.new(1e151, 0.0).valid())
+    /// ```
+    fn valid(&self): bool {
+        self.x.abs() <= 1e150 && self.y.abs() <= 1e150
+    }
+}
+
+Point3 {
+    /// Construct a 3D point from its coordinates.
+    ///
+    /// ```
+    /// use geometry
+    /// assert_eq(geometry.Point3.new(3.0, 4.0, 5.0).z, 5.0)
+    /// ```
+    fn new(x: f64, y: f64, z: f64): Point3 {
+        Point3 { x, y, z }
+    }
+
+    /// Compute the Euclidean distance to another point.
+    ///
+    /// ```
+    /// use geometry
+    /// let a = geometry.Point3.new(0.0, 0.0, 0.0)
+    /// assert_eq(a.distance(geometry.Point3.new(3.0, 4.0, 0.0)), 5.0)
+    /// ```
+    fn distance(&self, rhs: Point3): f64 {
+        (self.x - rhs.x).hypot(self.y - rhs.y).hypot(self.z - rhs.z)
+    }
+}
+
+Rect {
+    /// Normalize two finite corners into axis-aligned bounds.
+    ///
+    /// ```
+    /// use geometry
+    /// let r = geometry.Rect.new(geometry.Point2.new(3.0, 4.0), geometry.Point2.new(1.0, 2.0))
+    /// assert_eq(r.low.x, 1.0)
+    /// ```
+    fn new(a: Point2, b: Point2): Rect {
+        if !a.valid() || !b.valid() {
+            return Rect { low: a, high: b }
+        }
+        Rect { low: Point2.new(a.x.min(b.x), a.y.min(b.y)), high: Point2.new(a.x.max(b.x), a.y.max(b.y)) }
+    }
+
+    /// Check the rectangle is finite, ordered, and within the coordinate limit.
+    ///
+    /// ```
+    /// use geometry
+    /// let rect = geometry.Rect.new(geometry.Point2.new(0.0, 0.0), geometry.Point2.new(2.0, 2.0))
+    /// assert(rect.valid())
+    /// ```
+    fn valid(&self): bool {
+        self.low.valid() && self.high.valid() && self.low.x <= self.high.x && self.low.y <= self.high.y
+    }
+
+    /// Check the closed coordinate ranges, including the boundary.
+    ///
+    /// ```
+    /// use geometry
+    /// let rect = geometry.Rect.new(geometry.Point2.new(0.0, 0.0), geometry.Point2.new(2.0, 2.0))
+    /// assert(rect.contains(geometry.Point2.new(2.0, 0.0)))
+    /// ```
+    fn contains(&self, point: Point2): bool {
+        point.x >= self.low.x && point.x <= self.high.x && point.y >= self.low.y && point.y <= self.high.y
+    }
+
+    /// Detect overlap or contact between two rectangles.
+    ///
+    /// ```
+    /// use geometry
+    /// let rect = geometry.Rect.new(geometry.Point2.new(0.0, 0.0), geometry.Point2.new(2.0, 2.0))
+    /// let other = geometry.Rect.new(geometry.Point2.new(2.0, 2.0), geometry.Point2.new(3.0, 3.0))
+    /// assert(rect.intersects(other))
+    /// ```
+    fn intersects(&self, rhs: Rect): bool {
+        self.low.x <= rhs.high.x && rhs.low.x <= self.high.x && self.low.y <= rhs.high.y && rhs.low.y <= self.high.y
+    }
+
+    /// Compute the rectangle midpoint.
+    ///
+    /// ```
+    /// use geometry
+    /// let rect = geometry.Rect.new(geometry.Point2.new(0.0, 0.0), geometry.Point2.new(2.0, 2.0))
+    /// assert_eq(rect.center(), geometry.Point2.new(1.0, 1.0))
+    /// ```
+    fn center(&self): Point2 {
+        Point2.new((self.low.x + self.high.x) * 0.5, (self.low.y + self.high.y) * 0.5)
+    }
+
+    /// Return the distance to the rectangle, or zero when inside.
+    ///
+    /// ```
+    /// use geometry
+    /// let rect = geometry.Rect.new(geometry.Point2.new(0.0, 0.0), geometry.Point2.new(2.0, 2.0))
+    /// assert_eq(rect.distance(geometry.Point2.new(4.0, 1.0)), 2.0)
+    /// ```
+    fn distance(&self, point: Point2): f64 {
+        point.distance(Point2.new(point.x.clamp(self.low.x, self.high.x), point.y.clamp(self.low.y, self.high.y)))
+    }
+
+    /// Build the smallest axis-aligned rectangle covering both inputs.
+    ///
+    /// ```
+    /// use geometry
+    /// let rect = geometry.Rect.new(geometry.Point2.new(0.0, 0.0), geometry.Point2.new(2.0, 2.0))
+    /// let other = geometry.Rect.new(geometry.Point2.new(1.0, 1.0), geometry.Point2.new(3.0, 4.0))
+    /// assert_eq(rect.union(other).high.y, 4.0)
+    /// ```
+    fn union(&self, rhs: Rect): Rect {
+        Rect {
+            low: Point2.new(self.low.x.min(rhs.low.x), self.low.y.min(rhs.low.y)),
+            high: Point2.new(self.high.x.max(rhs.high.x), self.high.y.max(rhs.high.y)),
+        }
+    }
+}
+
+Box3 {
+    /// Normalize two 3D corners into axis-aligned bounds.
+    ///
+    /// ```
+    /// use geometry
+    /// let bounds = geometry.Box3.new(geometry.Point3.new(0.0, 0.0, 0.0), geometry.Point3.new(2.0, 2.0, 2.0))
+    /// assert_eq(bounds.high.z, 2.0)
+    /// ```
+    fn new(a: Point3, b: Point3): Box3 {
+        Box3 {
+            low: Point3.new(a.x.min(b.x), a.y.min(b.y), a.z.min(b.z)),
+            high: Point3.new(a.x.max(b.x), a.y.max(b.y), a.z.max(b.z)),
+        }
+    }
+
+    /// Check whether a point is within the closed 3D bounds.
+    ///
+    /// ```
+    /// use geometry
+    /// let bounds = geometry.Box3.new(geometry.Point3.new(0.0, 0.0, 0.0), geometry.Point3.new(2.0, 2.0, 2.0))
+    /// assert(bounds.contains(geometry.Point3.new(2.0, 0.0, 1.0)))
+    /// ```
+    fn contains(&self, p: Point3): bool {
+        p.x >= self.low.x
+            && p.x <= self.high.x
+            && p.y >= self.low.y
+            && p.y <= self.high.y
+            && p.z >= self.low.z
+            && p.z <= self.high.z
+    }
+
+    /// Detect overlap or contact of axis-aligned 3D boxes.
+    ///
+    /// ```
+    /// use geometry
+    /// let bounds = geometry.Box3.new(geometry.Point3.new(0.0, 0.0, 0.0), geometry.Point3.new(2.0, 2.0, 2.0))
+    /// assert(bounds.intersects(bounds))
+    /// ```
+    fn intersects(&self, rhs: Box3): bool {
+        self.low.x <= rhs.high.x
+            && rhs.low.x <= self.high.x
+            && self.low.y <= rhs.high.y
+            && rhs.low.y <= self.high.y
+            && self.low.z <= rhs.high.z
+            && rhs.low.z <= self.high.z
+    }
+
+    /// Return the distance to the closed box.
+    ///
+    /// ```
+    /// use geometry
+    /// let bounds = geometry.Box3.new(geometry.Point3.new(0.0, 0.0, 0.0), geometry.Point3.new(2.0, 2.0, 2.0))
+    /// assert_eq(bounds.distance(geometry.Point3.new(5.0, 0.0, 1.0)), 3.0)
+    /// ```
+    fn distance(&self, p: Point3): f64 {
+        p.distance(
+            Point3.new(
+                p.x.clamp(self.low.x, self.high.x),
+                p.y.clamp(self.low.y, self.high.y),
+                p.z.clamp(self.low.z, self.high.z),
+            ),
+        )
+    }
+}
+
+Circle {
+    /// Test point containment, including the perimeter.
+    ///
+    /// ```
+    /// use geometry
+    /// let circle = geometry.Circle { center: geometry.Point2.new(0.0, 0.0), radius: 1.0 }
+    /// assert(circle.contains(geometry.Point2.new(1.0, 0.0)))
+    /// ```
+    fn contains(&self, point: Point2): bool {
+        self.center.distance(point) <= self.radius
+    }
+    /// Check whether two discs touch or overlap.
+    ///
+    /// ```
+    /// use geometry
+    /// let circle = geometry.Circle { center: geometry.Point2.new(0.0, 0.0), radius: 1.0 }
+    /// let other = geometry.Circle { center: geometry.Point2.new(2.0, 0.0), radius: 1.0 }
+    /// assert(circle.intersects(other))
+    /// ```
+    fn intersects(&self, other: Circle): bool {
+        self.radius >= 0.0 && other.radius >= 0.0 && self.center.distance(other.center) <= self.radius + other.radius
+    }
+    /// Check disc contact with an axis-aligned rectangle.
+    ///
+    /// ```
+    /// use geometry
+    /// let circle = geometry.Circle { center: geometry.Point2.new(0.0, 0.0), radius: 1.0 }
+    /// let rect = geometry.Rect.new(geometry.Point2.new(0.0, 0.0), geometry.Point2.new(2.0, 2.0))
+    /// assert(circle.intersects_rect(rect))
+    /// ```
+    fn intersects_rect(&self, rect: Rect): bool {
+        rect.distance(self.center) <= self.radius
+    }
+}
+
+Sphere {
+    /// Check a point against the closed ball.
+    ///
+    /// ```
+    /// use geometry
+    /// let sphere = geometry.Sphere { center: geometry.Point3.new(0.0, 0.0, 0.0), radius: 1.0 }
+    /// assert(sphere.contains(geometry.Point3.new(1.0, 0.0, 0.0)))
+    /// ```
+    fn contains(&self, point: Point3): bool {
+        self.center.distance(point) <= self.radius
+    }
+    /// Check whether two balls touch or overlap.
+    ///
+    /// ```
+    /// use geometry
+    /// let sphere = geometry.Sphere { center: geometry.Point3.new(0.0, 0.0, 0.0), radius: 1.0 }
+    /// let other = geometry.Sphere { center: geometry.Point3.new(2.0, 0.0, 0.0), radius: 1.0 }
+    /// assert(sphere.intersects(other))
+    /// ```
+    fn intersects(&self, other: Sphere): bool {
+        self.radius >= 0.0 && other.radius >= 0.0 && self.center.distance(other.center) <= self.radius + other.radius
+    }
+    /// Check ball contact with an axis-aligned box.
+    ///
+    /// ```
+    /// use geometry
+    /// let sphere = geometry.Sphere { center: geometry.Point3.new(0.0, 0.0, 0.0), radius: 1.0 }
+    /// let bounds = geometry.Box3.new(geometry.Point3.new(0.0, 0.0, 0.0), geometry.Point3.new(2.0, 2.0, 2.0))
+    /// assert(sphere.intersects_box(bounds))
+    /// ```
+    fn intersects_box(&self, bounds: Box3): bool {
+        bounds.distance(self.center) <= self.radius
+    }
+}
+
+/// Exact for the entire i32 coordinate domain.
+///
+/// ```
+/// use geometry
+/// let a = geometry.IntPoint { x: 0, y: 0 }
+/// let b = geometry.IntPoint { x: 1, y: 0 }
+/// let c = geometry.IntPoint { x: 0, y: 1 }
+/// assert_eq(geometry.orient_int(a, b, c), Ordering.Greater)
+/// ```
+fn orient_int(a: IntPoint, b: IntPoint, c: IntPoint): Ordering {
+    let x = (b.x as i128) - (a.x as i128)
+    let y = (b.y as i128) - (a.y as i128)
+    let u = (c.x as i128) - (a.x as i128)
+    let v = (c.y as i128) - (a.y as i128)
+    (x * v - y * u).cmp(&0)
+}
+
+/// Signed doubled triangle area. Binary64, with no implicit tolerance.
+///
+/// ```
+/// use geometry
+/// let a = geometry.Point2.new(0.0, 0.0)
+/// let b = geometry.Point2.new(1.0, 0.0)
+/// let c = geometry.Point2.new(0.0, 2.0)
+/// assert_eq(geometry.cross(a, b, c), 2.0)
+/// ```
+fn cross(a: Point2, b: Point2, c: Point2): f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+Segment2 {
+    /// Check a point for collinearity and inclusive endpoint bounds.
+    ///
+    /// ```
+    /// use geometry
+    /// let seg = geometry.Segment2 { a: geometry.Point2.new(0.0, 0.0), b: geometry.Point2.new(2.0, 2.0) }
+    /// assert(seg.contains(geometry.Point2.new(1.0, 1.0)))
+    /// ```
+    fn contains(&self, p: Point2): bool {
+        cross(self.a, self.b, p) == 0.0 && Rect.new(self.a, self.b).contains(p)
+    }
+
+    /// Detect crossing or shared endpoints of two closed segments.
+    ///
+    /// ```
+    /// use geometry
+    /// let seg = geometry.Segment2 { a: geometry.Point2.new(0.0, 0.0), b: geometry.Point2.new(2.0, 2.0) }
+    /// let other = geometry.Segment2 { a: geometry.Point2.new(2.0, 0.0), b: geometry.Point2.new(0.0, 2.0) }
+    /// assert(seg.intersects(other))
+    /// ```
+    fn intersects(&self, other: Segment2): bool {
+        let p = cross(self.a, self.b, other.a)
+        let q = cross(self.a, self.b, other.b)
+        let r = cross(other.a, other.b, self.a)
+        let s = cross(other.a, other.b, self.b)
+        if ((p > 0.0 && q < 0.0) || (p < 0.0 && q > 0.0)) && ((r > 0.0 && s < 0.0) || (r < 0.0 && s > 0.0)) {
+            return true
+        }
+        (p == 0.0 && self.contains(other.a))
+            || (q == 0.0 && self.contains(other.b))
+            || (r == 0.0 && other.contains(self.a))
+            || (s == 0.0 && other.contains(self.b))
+    }
+
+    /// Test contact with a closed axis-aligned rectangle, including point rectangles.
+    ///
+    /// ```
+    /// use geometry
+    /// let r = geometry.Rect.new(geometry.Point2.new(0.0, 0.0), geometry.Point2.new(2.0, 2.0))
+    /// let line = geometry.Segment2 { a: geometry.Point2.new(-1.0, 1.0), b: geometry.Point2.new(3.0, 1.0) }
+    /// assert(line.intersects_rect(r))
+    /// ```
+    fn intersects_rect(&self, rect: Rect): bool {
+        if !self.a.valid() || !self.b.valid() || !rect.valid() {
+            return false
+        }
+        if rect.contains(self.a) || rect.contains(self.b) {
+            return true
+        }
+        if !Rect.new(self.a, self.b).intersects(rect) {
+            return false
+        }
+        let nw = Point2.new(rect.low.x, rect.high.y)
+        let se = Point2.new(rect.high.x, rect.low.y)
+        self.intersects(Segment2 { a: rect.low, b: nw })
+            || self.intersects(Segment2 { a: nw, b: rect.high })
+            || self.intersects(Segment2 { a: rect.high, b: se })
+            || self.intersects(Segment2 { a: se, b: rect.low })
+    }
+
+    /// Compute the Euclidean distance to the nearest point of the segment.
+    ///
+    /// ```
+    /// use geometry
+    /// let seg = geometry.Segment2 { a: geometry.Point2.new(0.0, 0.0), b: geometry.Point2.new(2.0, 2.0) }
+    /// assert_eq(seg.distance(geometry.Point2.new(3.0, 2.0)), 1.0)
+    /// ```
+    fn distance(&self, p: Point2): f64 {
+        let x = self.b.x - self.a.x
+        let y = self.b.y - self.a.y
+        let size = x * x + y * y
+        if size == 0.0 {
+            return p.distance(self.a)
+        }
+        let t = (((p.x - self.a.x) * x + (p.y - self.a.y) * y) / size).clamp(0.0, 1.0)
+        p.distance(Point2.new(self.a.x + x * t, self.a.y + y * t))
+    }
+}
+
+Segment3 {
+    /// Test 3D collinearity and closed endpoint bounds with zero implicit tolerance.
+    ///
+    /// ```
+    /// use geometry
+    /// let line = geometry.Segment3 { a: geometry.Point3.new(0.0, 0.0, 0.0), b: geometry.Point3.new(2.0, 4.0, 6.0) }
+    /// assert(line.contains(geometry.Point3.new(1.0, 2.0, 3.0)))
+    /// ```
+    fn contains(&self, p: Point3): bool {
+        if !Box3.new(self.a, self.b).contains(p) {
+            return false
+        }
+        let x = self.b.x - self.a.x
+        let y = self.b.y - self.a.y
+        let z = self.b.z - self.a.z
+        let px = p.x - self.a.x
+        let py = p.y - self.a.y
+        let pz = p.z - self.a.z
+        x * py == y * px && x * pz == z * px && y * pz == z * py
+    }
+
+    /// Compute the Euclidean distance to the nearest 3D segment point.
+    ///
+    /// ```
+    /// use geometry
+    /// let seg = geometry.Segment3 { a: geometry.Point3.new(0.0, 0.0, 0.0), b: geometry.Point3.new(2.0, 0.0, 0.0) }
+    /// assert_eq(seg.distance(geometry.Point3.new(1.0, 0.0, 2.0)), 2.0)
+    /// ```
+    fn distance(&self, p: Point3): f64 {
+        let x = self.b.x - self.a.x
+        let y = self.b.y - self.a.y
+        let z = self.b.z - self.a.z
+        let size = x * x + y * y + z * z
+        if size == 0.0 {
+            return p.distance(self.a)
+        }
+        let t = (((p.x - self.a.x) * x + (p.y - self.a.y) * y + (p.z - self.a.z) * z) / size).clamp(0.0, 1.0)
+        p.distance(Point3.new(self.a.x + x * t, self.a.y + y * t, self.a.z + z * t))
+    }
+
+    /// Test a segment against the closed box using slabs.
+    ///
+    /// ```
+    /// use geometry
+    /// let seg = geometry.Segment3 { a: geometry.Point3.new(0.0, 0.0, 0.0), b: geometry.Point3.new(2.0, 0.0, 0.0) }
+    /// let bounds = geometry.Box3.new(geometry.Point3.new(0.0, 0.0, 0.0), geometry.Point3.new(2.0, 2.0, 2.0))
+    /// assert(seg.intersects_box(bounds))
+    /// ```
+    fn intersects_box(&self, bounds: Box3): bool {
+        let mut enter = 0.0
+        let mut exit = 1.0
+        for (start, delta, low, high) in [
+            (self.a.x, self.b.x - self.a.x, bounds.low.x, bounds.high.x),
+            (self.a.y, self.b.y - self.a.y, bounds.low.y, bounds.high.y),
+            (self.a.z, self.b.z - self.a.z, bounds.low.z, bounds.high.z),
+        ] {
+            if delta == 0.0 {
+                if start < low || start > high {
+                    return false
+                }
+            } else {
+                let i = (low - start) / delta
+                let j = (high - start) / delta
+                enter = enter.max(i.min(j))
+                exit = exit.min(i.max(j))
+                if enter > exit {
+                    return false
+                }
+            }
+        }
+        true
+    }
+}
+
+/// The possible outcomes of a polygon point test.
+///
+/// ```
+/// use geometry
+/// assert(geometry.Containment.Boundary != geometry.Containment.Inside)
+/// ```
+enum Containment : Copy, Clone, Eq, Debug {
+    Outside,
+    Inside,
+    Boundary,
+}
+
+/// Inclusive polygon boundary, even-odd interior. Empty paths are outside.
+///
+/// ```
+/// use geometry
+/// let points = [geometry.Point2.new(0.0, 0.0), geometry.Point2.new(2.0, 0.0), geometry.Point2.new(0.0, 2.0)]
+/// assert_eq(geometry.polygon_contains(points[0..3], geometry.Point2.new(0.0, 0.0)), geometry.Containment.Boundary)
+/// ```
+fn polygon_contains(vertices: [Point2], p: Point2): Containment {
+    if vertices.is_empty() {
+        return Containment.Outside
+    }
+    let mut previous = vertices[vertices.len() - 1]
+    let mut inside = false
+    for current in vertices {
+        let edge = Segment2 { a: previous, b: current }
+        if edge.contains(p) {
+            return Containment.Boundary
+        }
+        if (previous.y > p.y) != (current.y > p.y) {
+            let at = previous.x + (p.y - previous.y) / (current.y - previous.y) * (current.x - previous.x)
+            if p.x < at {
+                inside = !inside
+            }
+        }
+        previous = current
+    }
+    if inside {
+        Containment.Inside
+    } else {
+        Containment.Outside
+    }
+}
+
+/// Signed area of the ring: positive in counterclockwise coordinates.
+///
+/// ```
+/// use geometry
+/// let points = [geometry.Point2.new(0.0, 0.0), geometry.Point2.new(2.0, 0.0), geometry.Point2.new(0.0, 2.0)]
+/// assert_eq(geometry.polygon_area(points[0..3]), 2.0)
+/// ```
+fn polygon_area(vertices: [Point2]): f64 {
+    if vertices.len() < 3 {
+        return 0.0
+    }
+    let origin = vertices[0]
+    let mut area = 0.0
+    let mut residue = 0.0
+    for i in 1..vertices.len() - 1 {
+        let piece = cross(origin, vertices[i], vertices[i + 1]) - residue
+        let next = area + piece
+        residue = (next - area) - piece
+        area = next
+    }
+    area * 0.5
+}
+
+Polygon {
+    /// Copy at least three finite vertices. Strip repeated closing vertices;
+    /// other degeneracies are kept, and intersections use the even-odd fill.
+    ///
+    /// ```
+    /// use geometry
+    /// let a = geometry.Point2.new(0.0, 0.0)
+    /// let points = [a, geometry.Point2.new(3.0, 0.0), geometry.Point2.new(0.0, 2.0), a]
+    /// assert_eq(geometry.Polygon.new(points[0..4]).unwrap().vertices().len(), 3)
+    /// ```
+    fn new(vertices: [Point2]): Option<Polygon> {
+        if vertices.len() < 3 || !vertices[0].valid() {
+            return Option.None
+        }
+        let start = vertices[0]
+        let mut end = vertices.len()
+        while end > 1 && vertices[end - 1] == start {
+            end -= 1
+        }
+        if end < 3 {
+            return Option.None
+        }
+        let mut points = List<Point2>.with_capacity(end)
+        let mut envelope = Rect.new(start, start)
+        for point in vertices[0..end] {
+            if !point.valid() {
+                return Option.None
+            }
+            points.push(point)
+            envelope = Rect.new(
+                Point2.new(envelope.low.x.min(point.x), envelope.low.y.min(point.y)),
+                Point2.new(envelope.high.x.max(point.x), envelope.high.y.max(point.y)),
+            )
+        }
+        Option.Some(Polygon { points, envelope })
+    }
+
+    /// Borrow the ring vertices. The closing vertex is not stored twice.
+    ///
+    /// ```
+    /// use geometry
+    /// let points = [geometry.Point2.new(0.0, 0.0), geometry.Point2.new(3.0, 0.0), geometry.Point2.new(0.0, 2.0)]
+    /// let ring = geometry.Polygon.new(points[0..3]).unwrap()
+    /// assert_eq(ring.vertices()[2].y, 2.0)
+    /// ```
+    fn vertices(&self): [Point2] {
+        self.points.as_slice()
+    }
+
+    /// Return the axis-aligned bounds of the ring.
+    ///
+    /// ```
+    /// use geometry
+    /// let points = [geometry.Point2.new(0.0, 0.0), geometry.Point2.new(3.0, 0.0), geometry.Point2.new(0.0, 2.0)]
+    /// assert_eq(geometry.Polygon.new(points[0..3]).unwrap().bounds().high.x, 3.0)
+    /// ```
+    fn bounds(&self): Rect {
+        self.envelope
+    }
+
+    /// Classify a point with even-odd fill and inclusive boundary.
+    ///
+    /// ```
+    /// use geometry
+    /// let points = [geometry.Point2.new(0.0, 0.0), geometry.Point2.new(3.0, 0.0), geometry.Point2.new(0.0, 2.0)]
+    /// assert_eq(geometry.Polygon.new(points[0..3]).unwrap().contains(points[0]), geometry.Containment.Boundary)
+    /// ```
+    fn contains(&self, p: Point2): Containment {
+        if !self.envelope.contains(p) {
+            return Containment.Outside
+        }
+        polygon_contains(self.vertices(), p)
+    }
+
+    /// Signed shoelace area. For self-crossing rings it is algebraic,
+    /// not the total area of the even-odd fill.
+    ///
+    /// ```
+    /// use geometry
+    /// let points = [geometry.Point2.new(0.0, 0.0), geometry.Point2.new(0.0, 2.0), geometry.Point2.new(3.0, 0.0)]
+    /// assert_eq(geometry.Polygon.new(points[0..3]).unwrap().signed_area(), -3.0)
+    /// ```
+    fn signed_area(&self): f64 {
+        polygon_area(self.vertices())
+    }
+
+    /// Euclidean distance to the filled polygon. Returns `None` if the
+    /// query point is nonfinite or outside the documented coordinate limit.
+    ///
+    /// ```
+    /// use geometry
+    /// let points = [geometry.Point2.new(0.0, 0.0), geometry.Point2.new(3.0, 0.0), geometry.Point2.new(0.0, 2.0)]
+    /// let ring = geometry.Polygon.new(points[0..3]).unwrap()
+    /// assert_eq(ring.distance(geometry.Point2.new(-1.0, 1.0)), Option.Some(1.0))
+    /// ```
+    fn distance(&self, p: Point2): Option<f64> {
+        if !p.valid() {
+            return Option.None
+        }
+        if self.contains(p) != Containment.Outside {
+            return Option.Some(0.0)
+        }
+        let mut previous = self.points[self.points.len() - 1]
+        let mut nearest = f64.INFINITY
+        for current in self.vertices() {
+            nearest = nearest.min(Segment2 { a: previous, b: current }.distance(p))
+            previous = current
+        }
+        Option.Some(nearest)
+    }
+
+    /// Test whether a closed segment crosses, touches, or lies in this polygon.
+    ///
+    /// ```
+    /// use geometry
+    /// let points = [geometry.Point2.new(0.0, 0.0), geometry.Point2.new(3.0, 0.0), geometry.Point2.new(0.0, 2.0)]
+    /// let ring = geometry.Polygon.new(points[0..3]).unwrap()
+    /// let line = geometry.Segment2 { a: geometry.Point2.new(-1.0, 0.5), b: geometry.Point2.new(3.0, 0.5) }
+    /// assert(ring.intersects_segment(line))
+    /// ```
+    fn intersects_segment(&self, segment: Segment2): bool {
+        if !segment.intersects_rect(self.envelope) {
+            return false
+        }
+        if self.contains(segment.a) != Containment.Outside || self.contains(segment.b) != Containment.Outside {
+            return true
+        }
+        let mut previous = self.points[self.points.len() - 1]
+        for current in self.vertices() {
+            if segment.intersects(Segment2 { a: previous, b: current }) {
+                return true
+            }
+            previous = current
+        }
+        false
+    }
+
+    /// Test closed polygon overlap, including complete containment and touching.
+    /// Bounds prune disjoint rings; otherwise work is quadratic in the edge counts.
+    ///
+    /// ```
+    /// use geometry
+    /// let points = [geometry.Point2.new(0.0, 0.0), geometry.Point2.new(3.0, 0.0), geometry.Point2.new(0.0, 2.0)]
+    /// let ring = geometry.Polygon.new(points[0..3]).unwrap()
+    /// assert(ring.intersects(&ring))
+    /// ```
+    fn intersects(&self, rhs: &Polygon): bool {
+        if !self.envelope.intersects(rhs.envelope) {
+            return false
+        }
+        if rhs.contains(self.points[0]) != Containment.Outside {
+            return true
+        }
+        let mut previous = rhs.points[rhs.points.len() - 1]
+        for current in rhs.vertices() {
+            if self.intersects_segment(Segment2 { a: previous, b: current }) {
+                return true
+            }
+            previous = current
+        }
+        false
+    }
+}
+
+priv fn append_hull(hull: &mut List<Point2>, point: Point2) {
+    while hull.len() >= 2 {
+        let n = hull.len()
+        if cross(hull[n - 2], hull[n - 1], point) > 0.0 {
+            break
+        }
+        let _ = hull.pop()
+    }
+    hull.push(point)
+}
+
+/// Counterclockwise hull, no repeated endpoint or intermediate collinear vertices.
+///
+/// ```
+/// use geometry
+/// let points = [geometry.Point2.new(0.0, 0.0), geometry.Point2.new(2.0, 0.0), geometry.Point2.new(0.0, 2.0)]
+/// assert_eq(geometry.convex_hull(points[0..3]).unwrap().len(), 3)
+/// ```
+fn convex_hull(vertices: [Point2]): Option<List<Point2>> {
+    let mut sorted = List<Point2>.with_capacity(vertices.len())
+    for p in vertices {
+        if !p.valid() {
+            return Option.None
+        }
+        sorted.push(p)
+    }
+    sorted.sort_by(|a, b| {
+        let order = a.x.total_cmp(b.x)
+        if order == Ordering.Equal {
+            a.y.total_cmp(b.y)
+        } else {
+            order
+        }
+    })
+    let mut unique = List<Point2>.new()
+    for item in sorted.into_iter() {
+        if unique.last().is_none_or(|last| **last != item) {
+            unique.push(item)
+        }
+    }
+    if unique.len() < 2 {
+        return Option.Some(unique)
+    }
+    let mut lower = List<Point2>.new()
+    let mut upper = List<Point2>.new()
+    for i in 0..unique.len() {
+        append_hull(&mut lower, unique[i])
+        append_hull(&mut upper, unique[unique.len() - 1 - i])
+    }
+    let _ = lower.pop()
+    let _ = upper.pop()
+    for item in upper.into_iter() {
+        lower.push(item)
+    }
+    Option.Some(lower)
+}
+
+test "exact orientation and degenerate and collinear predicates" {
+    let a = IntPoint { x: i32.MIN, y: i32.MIN }
+    let b = IntPoint { x: i32.MAX, y: i32.MIN }
+    let c = IntPoint { x: i32.MAX, y: i32.MAX }
+    assert_eq(orient_int(a, b, c), Ordering.Greater)?
+    assert_eq(orient_int(a, a, c), Ordering.Equal)?
+    let anchor = Point2.new(1.0, 1.0)
+    let single = Segment2 { a: anchor, b: anchor }
+    let line = Segment2 { a: Point2.new(0.0, 0.0), b: Point2.new(2.0, 2.0) }
+    assert(single.intersects(line))?
+    assert_eq(single.distance(Point2.new(4.0, 5.0)), 5.0)?
+    assert(!line.contains(Point2.new(3.0, 3.0)))?
+    let circle = Circle { center: anchor, radius: 1.0 }
+    assert(circle.contains(Point2.new(2.0, 1.0)))?
+    assert(circle.intersects_rect(Rect.new(Point2.new(2.0, 0.0), Point2.new(5.0, 5.0))))?
+}
+
+test "convex hull, signed area, polygon edges and 3D intersections" {
+    let points = [
+        Point2.new(0.0, 0.0),
+        Point2.new(1.0, 1.0),
+        Point2.new(0.0, 2.0),
+        Point2.new(2.0, 0.0),
+        Point2.new(2.0, 2.0),
+        Point2.new(0.0, 1.0),
+    ]
+    let hull = convex_hull(points[0..6]).unwrap()
+    assert_eq(hull.len(), 4)?
+    assert_eq(polygon_area(hull.as_slice()), 4.0)?
+    assert_eq(polygon_contains(hull.as_slice(), points[1]), Containment.Inside)?
+    assert_eq(polygon_contains(hull.as_slice(), points[5]), Containment.Boundary)?
+    assert_eq(polygon_contains(hull.as_slice(), Point2.new(3.0, 0.0)), Containment.Outside)?
+    let bounds = Box3.new(Point3.new(0.0, 0.0, 0.0), Point3.new(2.0, 2.0, 2.0))
+    let segment = Segment3 { a: Point3.new(-5.0, 1.0, 1.0), b: Point3.new(10.0, 1.0, 1.0) }
+    assert(segment.intersects_box(bounds))?
+    assert_eq(segment.distance(Point3.new(1.0, 4.0, 5.0)), 5.0)?
+    assert(Sphere { center: Point3.new(3.0, 1.0, 1.0), radius: 1.0 }.intersects_box(bounds))?
+}
+
+test "owned polygon handles concavity, interior and boundary-only intersections" {
+    let a = Point2.new(0.0, 0.0)
+    let vertices = [
+        a,
+        Point2.new(4.0, 0.0),
+        Point2.new(4.0, 1.0),
+        Point2.new(1.0, 1.0),
+        Point2.new(1.0, 4.0),
+        Point2.new(0.0, 4.0),
+        a,
+        a,
+    ]
+    let ring = Polygon.new(vertices[0..8]).unwrap()
+    assert_eq(ring.vertices().len(), 6)?
+    assert_eq(ring.signed_area(), 7.0)?
+    assert_eq(ring.contains(Point2.new(0.25, 3.0)), Containment.Inside)?
+    assert_eq(ring.contains(Point2.new(1.0, 3.0)), Containment.Boundary)?
+    assert_eq(ring.contains(Point2.new(2.0, 2.0)), Containment.Outside)?
+    assert_eq(ring.distance(Point2.new(2.0, 2.0)), Option.Some(1.0))?
+    assert_eq(ring.distance(Point2.new(f64.NAN, 1.0)), Option.None)?
+    let gap = [Point2.new(2.0, 2.0), Point2.new(3.0, 2.0), Point2.new(3.0, 3.0)]
+    let touch = [Point2.new(1.0, 1.0), Point2.new(2.0, 2.0), Point2.new(3.0, 2.0)]
+    let inner = [Point2.new(0.1, 0.2), Point2.new(0.5, 0.2), Point2.new(0.1, 0.4)]
+    assert(!ring.intersects(&Polygon.new(gap[0..3]).unwrap()))?
+    assert(ring.intersects(&Polygon.new(touch[0..3]).unwrap()))?
+    assert(ring.intersects(&Polygon.new(inner[0..3]).unwrap()))?
+    assert(Polygon.new(inner[0..3]).unwrap().intersects(&ring))?
+    assert(ring.intersects_segment(Segment2 { a: Point2.new(-1.0, 0.5), b: Point2.new(5.0, 0.5) }))?
+    assert(!ring.intersects_segment(Segment2 { a: Point2.new(2.0, 2.0), b: Point2.new(3.0, 3.0) }))?
+    assert(Polygon.new(vertices[0..2]).is_none())?
+    let invalid = [a, Point2.new(f64.NAN, 1.0), Point2.new(1.0, 0.0)]
+    assert(Polygon.new(invalid[0..3]).is_none())?
+}
+
+test "segment-box predicates include degeneracy without false positives" {
+    let begin = Point2.new(0.0, 0.0)
+    let end = Point2.new(3.0, 3.0)
+    let diagonal = Segment2 { a: begin, b: end }
+    assert(diagonal.intersects_rect(Rect.new(end, end)))?
+    assert(!diagonal.intersects_rect(Rect.new(Point2.new(0.0, 2.0), Point2.new(1.0, 3.0))))?
+    assert(diagonal.intersects_rect(Rect.new(Point2.new(1.0, 0.0), Point2.new(1.0, 2.0))))?
+    let origin = Point3.new(0.0, 0.0, 0.0)
+    let line = Segment3 { a: origin, b: Point3.new(2.0, 4.0, 6.0) }
+    assert(line.contains(Point3.new(1.0, 2.0, 3.0)))?
+    assert(!line.contains(Point3.new(1.0, 2.0, 4.0)))?
+    assert(!line.contains(Point3.new(3.0, 6.0, 9.0)))?
+    let degenerate = Segment3 { a: origin, b: origin }
+    assert(degenerate.contains(origin))?
+    assert(!degenerate.contains(Point3.new(0.0, 0.0, 1.0)))?
+}

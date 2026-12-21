@@ -14,6 +14,7 @@ include!("../carrot_codegen/llvm_link.rs");
 
 fn main() {
     link_static_llvm();
+    embed_snapshot_diff();
     for name in ["CARROT_COMMIT", "CARROT_VERSION", "CARROT_CHANNEL"] {
         println!("cargo:rerun-if-env-changed={name}");
     }
@@ -37,6 +38,28 @@ fn main() {
     }
     println!("cargo:rustc-env=CARROT_VERSION={version}");
     println!("cargo:rustc-env=CARROT_CHANNEL={channel}");
+}
+
+/// Bundle the official package's trusted sources, not a package resolved in the test project's environment.
+fn embed_snapshot_diff() {
+    let source =
+        std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../packages/diff/src");
+    let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("snapshot_diff_sources.rs");
+    let files = ["diff.ct", "algo.ct", "errors.ct", "patch.ct", "render.ct", "text.ct", "types.ct"];
+    let mut embedded = String::from("&[\n");
+    let mut complete = true;
+    for file in files {
+        let path = source.join(file);
+        println!("cargo:rerun-if-changed={}", path.display());
+        if path.is_file() {
+            // Embed the bytes directly: an installed compiler does not need the package on disk.
+            embedded.push_str(&format!("    ({file:?}, include_str!({:?})),\n", path.to_string_lossy()));
+        } else {
+            complete = false;
+        }
+    }
+    embedded.push_str("]\n");
+    std::fs::write(output, if complete { &embedded } else { "&[]\n" }).expect("write snapshot diff sources");
 }
 
 /// A non-empty environment variable, or `None` when it is unset or empty.

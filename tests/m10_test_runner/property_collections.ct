@@ -1,0 +1,69 @@
+//@ carrot-test passed=4 failed=0
+
+use std.testing.{Arbitrary, Gen, arbitrary_list, shrink_list}
+
+struct Leaf : Arbitrary, Clone, Debug, Eq {
+    name: String,
+    enabled: bool,
+}
+
+struct Forest : Arbitrary, Clone, Debug, Eq {
+    names: List<String>,
+    fallback: Option<String>,
+    status: Result<i32, String>,
+}
+
+#[property(cases: 64)]
+test "generic generators compose within a reflected value" (data: Forest) {
+    assert(data.names.len() <= 12)?
+    if let Option.Some(text) = data.fallback {
+        assert(text.len() <= 16)?
+    }
+}
+
+test "nested generation replays the same seeded sequence, including nonempty leaves" {
+    let mut left = Gen.from_seed(42, size: 3)
+    let mut right = Gen.from_seed(42, size: 3)
+    let mut had_leaf = false
+    for _ in 0..32 {
+        let easy = arbitrary_list<Leaf>(&mut left)
+        let replay = arbitrary_list<Leaf>(&mut right)
+        assert_eq(easy, replay)?
+        assert(easy.len() <= 3)?
+        had_leaf = had_leaf || !easy.is_empty()
+    }
+    assert(had_leaf)?
+}
+
+test "generic collection candidates drop entries then shrink their payloads" {
+    let leaves = [Option.Some("é🌱x".to_string()), Option.Some("beet".to_string())].to_list()
+    let smaller = shrink_list(leaves.as_slice())
+    assert(smaller[0].is_empty())?
+    assert_eq(smaller[1], [Option.Some("beet".to_string())].to_list())?
+    assert_eq(smaller[2], [Option.Some("é🌱x".to_string())].to_list())?
+    assert(smaller[3][0].is_none())?
+    assert_eq(smaller[5][0].clone().unwrap().as_str(), "é")?
+    assert_eq(smaller[6][0].clone().unwrap().as_str(), "é🌱")?
+
+    let mut large = List<i32>.new()
+    for _ in 0..100 {
+        large.push(10)
+    }
+    let attempts = large.shrink()
+    assert_eq(attempts.len(), 128)?
+    assert_eq(attempts[1].len(), 50)?
+    assert_eq(large.len(), 100)?
+}
+
+test "Unicode and signed minimum values shrink without making malformed candidates" {
+    let sample = "é🌱x".to_string()
+    assert_eq(sample.shrink(), ["".to_string(), "é".to_string(), "é🌱".to_string()].to_list())?
+    let single = "🌱".to_string()
+    assert_eq(single.shrink(), [String.new()].to_list())?
+    let left: Result<i32, String> = Result.Ok(10)
+    let right: Result<i32, String> = Result.Err(sample)
+    assert_eq(left.shrink()[0], Result.Ok(0))?
+    assert_eq(right.shrink()[1], Result.Err("é".to_string()))?
+    assert_eq(i32.MIN.shrink()[0], 0)?
+    assert_eq(i64.MIN.shrink()[0], 0)?
+}

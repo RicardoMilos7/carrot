@@ -1,0 +1,212 @@
+//! Darwin sysctl topology. Missing selectors stay unknown.
+
+priv use std.target.{Arch, arch}
+
+priv use topology.{CacheInfo, CacheKind, CoreClass, Topology}
+
+c {
+    priv fn sysctlbyname(name: CPtr<CChar>, out: CPtr<CVoid>, size: CPtr<usize>, value: CPtr<CVoid>, length: usize): i32
+}
+
+priv fn mac_integer(key: str): Option<usize> {
+    let name = CString.from(key)
+    let mut value: u64 = 0
+    let mut size: usize = 8
+    let status = unsafe {
+        sysctlbyname(name.as_ptr(), (&mut value) as CPtr<CVoid>, (&mut size) as CPtr<usize>, CPtr.null(), 0)
+    }
+    if status != 0 || (size != 4 && size != 8) {
+        return Option.None
+    }
+    if value == 0 || value > 1099511627776 {
+        return Option.None
+    }
+    Option.Some(value as usize)
+}
+
+priv fn mac_text(key: str): Option<String> {
+    let name = CString.from(key)
+    let mut bytes: [u8; 256] = [0; 256]
+    let mut size: usize = bytes.len()
+    let status = unsafe {
+        sysctlbyname(name.as_ptr(), (&mut bytes[0]) as CPtr<CVoid>, (&mut size) as CPtr<usize>, CPtr.null(), 0)
+    }
+    if status != 0 || size == 0 || size > bytes.len() {
+        return Option.None
+    }
+    let mut end: usize = 0
+    while end < size && bytes[end] != 0 {
+        end += 1
+    }
+    if end == 0 {
+        return Option.None
+    }
+    let text = str.from_utf8(bytes[0..end]).ok()?
+    Option.Some(text.trim().to_string())
+}
+
+priv fn mac_topology(): Topology {
+    mac_snapshot(mac_integer, mac_text, arch == Arch.Aarch64)
+}
+
+priv fn mac_snapshot<F: Fn(str): Option<usize>, G: Fn(str): Option<String>>(
+    integer: F,
+    text: G,
+    apple_silicon: bool,
+): Topology {
+    let mut data = Topology.empty()
+    data.online_logical_cores = integer("hw.logicalcpu")
+    data.physical_cores = integer("hw.physicalcpu")
+    let line = integer("hw.cachelinesize")
+    let levels = integer("hw.nperflevels").unwrap_or(0)
+    if levels == 0 || levels > 16 {
+        // Without known tier topology, Apple says the global selectors
+        // describe the least performant tier. Sizes are still useful;
+        // the total physical count cannot establish that tier's counts.
+        add_macos_caches(&mut data, &integer, "hw", line, Option.None, Option.None, true, false)
+        return data
+    }
+    for i in 0..levels {
+        let path = format("hw.perflevel{}", i)
+        let physical = integer(format("{path}.physicalcpu").as_str())
+        let installed = integer(format("{path}.physicalcpu_max").as_str())
+        if let Option.Some(n) = physical {
+            let logical = integer(format("{path}.logicalcpu").as_str())
+            let label = text(format("{path}.name").as_str())
+            data.classes.push(CoreClass { class: i, label, physical_cores: n, logical_cores: logical })
+        }
+        add_macos_caches(&mut data, &integer, path.as_str(), line, physical, installed, i + 1 == levels, apple_silicon)
+    }
+    data
+}
+
+// XNU can describe the first cluster of a given tier, not every cluster's
+// width. Only if the reported L2 covers the complete physical tier can we
+// publish an exact instance count. Equal-sized unobserved clusters, SMT
+// widths and cache identities shared across tiers must not be inferred.
+priv fn complete_shared_cache_count(online: Option<usize>, installed: Option<usize>, sharing: Option<usize>): Option<
+    usize,
+> {
+    let active = online?
+    let maximum = installed?
+    let width = sharing?
+    if active == 0 || active != maximum || active != width {
+        return Option.None
+    }
+    Option.Some(1)
+}
+
+priv fn add_macos_caches<F: Fn(str): Option<usize>>(
+    data: &mut Topology,
+    read: &F,
+    path: str,
+    line: Option<usize>,
+    cores: Option<usize>,
+    installed: Option<usize>,
+    least: bool,
+    apple_silicon: bool,
+) {
+    for (level, kind, key) in [
+        (1 as u8, CacheKind.Instruction, "l1icachesize"),
+        (1 as u8, CacheKind.Data, "l1dcachesize"),
+        (2 as u8, CacheKind.Unified, "l2cachesize"),
+        (3 as u8, CacheKind.Unified, "l3cachesize"),
+    ] {
+        let size = read(format("{path}.{key}").as_str())
+        let size = if size.is_none() && least && path != "hw" { read(format("hw.{key}").as_str()) } else { size }
+        if let Option.Some(size_bytes) = size {
+            let instances = if level == 1 {
+                cores
+            } else if level == 2 && apple_silicon {
+                let width = read(format("{path}.cpusperl{level}").as_str())
+                complete_shared_cache_count(cores, installed, width)
+            } else {
+                // A higher-level cache can be shared across tiers. Their
+                // widths do not identify which reports refer to one cache.
+                Option.None
+            }
+            data.add_cache(CacheInfo { level, kind, size_bytes, line_bytes: line, instances })
+        }
+    }
+}
+
+test "Darwin synthetic sysctl topology exposes asymmetric core classes" {
+    let snapshot = mac_snapshot(
+        |key| match key {
+            "hw.logicalcpu" | "hw.physicalcpu" => Option.Some(10),
+            "hw.cachelinesize" => Option.Some(128),
+            "hw.nperflevels" => Option.Some(2),
+            "hw.perflevel0.physicalcpu" | "hw.perflevel0.logicalcpu" => Option.Some(6),
+            "hw.perflevel1.physicalcpu" | "hw.perflevel1.logicalcpu" => Option.Some(4),
+            "hw.perflevel0.l1dcachesize" => Option.Some(131072),
+            "hw.perflevel1.l1dcachesize" => Option.Some(65536),
+            _ => Option.None,
+        },
+        |key| match key {
+            "hw.perflevel0.name" => Option.Some("Performance".to_string()),
+            "hw.perflevel1.name" => Option.Some("Efficiency".to_string()),
+            _ => Option.None,
+        },
+        true,
+    )
+    assert_eq(snapshot.physical_cores, Option.Some(10))?
+    assert_eq(snapshot.classes.len(), 2)?
+    assert_eq(snapshot.classes[0].label.clone().unwrap().as_str(), "Performance")?
+    assert_eq(snapshot.classes[1].logical_cores, Option.Some(4))?
+    assert_eq(snapshot.caches[0].line_bytes, Option.Some(128))?
+    assert_eq(snapshot.caches[0].instances, Option.Some(6))?
+    assert_eq(snapshot.caches[1].size_bytes, 65536)?
+}
+
+test "Darwin cache topology counts complete single-cluster L2 tiers, not SMT threads" {
+    let snapshot = mac_snapshot(
+        |key| match key {
+            "hw.logicalcpu" => Option.Some(16),
+            "hw.physicalcpu" => Option.Some(12),
+            "hw.nperflevels" => Option.Some(2),
+            "hw.perflevel0.logicalcpu" => Option.Some(12),
+            "hw.perflevel0.physicalcpu" | "hw.perflevel0.physicalcpu_max" => Option.Some(8),
+            "hw.perflevel1.physicalcpu" | "hw.perflevel1.physicalcpu_max" => Option.Some(4),
+            "hw.perflevel0.cpusperl2" => Option.Some(8),
+            "hw.perflevel1.cpusperl2" => Option.Some(4),
+            "hw.perflevel0.cpusperl3" => Option.Some(8),
+            "hw.perflevel1.cpusperl3" => Option.Some(4),
+            "hw.perflevel0.l2cachesize" | "hw.perflevel1.l2cachesize" => Option.Some(1048576),
+            "hw.perflevel0.l3cachesize" | "hw.perflevel1.l3cachesize" => Option.Some(8388608),
+            // The global selector describes tier 1 only.
+            "hw.l1icachesize" => Option.Some(65536),
+            _ => Option.None,
+        },
+        |_| Option.None,
+        true,
+    )
+    assert_eq(snapshot.caches.len(), 3)?
+    assert_eq(snapshot.caches[0].level, 2)?
+    assert_eq(snapshot.caches[0].instances, Option.Some(2))?
+    assert_eq(snapshot.caches[0].total_size_bytes(), Option.Some(2 * 1048576))?
+    assert_eq(snapshot.caches[1].level, 3)?
+    assert_eq(snapshot.caches[1].instances, Option.None)?
+    assert_eq(snapshot.caches[2].level, 1)?
+    assert_eq(snapshot.caches[2].instances, Option.Some(4))?
+}
+
+test "Darwin cache topology leaves partially observed L2 sharing counts unknown" {
+    assert_eq(complete_shared_cache_count(Option.Some(7), Option.Some(8), Option.Some(4)), Option.None)?
+    assert_eq(complete_shared_cache_count(Option.Some(7), Option.Some(7), Option.Some(4)), Option.None)?
+    assert_eq(complete_shared_cache_count(Option.Some(8), Option.Some(8), Option.None), Option.None)?
+    assert_eq(complete_shared_cache_count(Option.Some(8), Option.Some(8), Option.Some(0)), Option.None)?
+    assert_eq(complete_shared_cache_count(Option.Some(8), Option.Some(8), Option.Some(4)), Option.None)?
+    let unknown = mac_snapshot(
+        |key| match key {
+            "hw.physicalcpu" => Option.Some(12),
+            "hw.l1dcachesize" => Option.Some(65536),
+            "hw.l2cachesize" => Option.Some(1048576),
+            _ => Option.None,
+        },
+        |_| Option.None,
+        true,
+    )
+    assert_eq(unknown.caches.len(), 2)?
+    assert_eq(unknown.caches[0].instances, Option.None)?
+    assert_eq(unknown.caches[1].instances, Option.None)?
+}

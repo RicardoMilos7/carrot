@@ -584,7 +584,7 @@ priv fn {wrapper_name}(): Result<()> {{
     let mut __seeds: List<u64> = testing.load_regression_seeds({reg_dir:?}, {reg_name:?})
     let mut __k: u64 = 0
     while __k < {prop_cases} {{
-        __seeds.push(__base_seed + __k + 1)
+        __seeds.push(__base_seed.wrapping_add(__k).wrapping_add(1))
         __k = __k + 1
     }}
     let mut __idx: usize = 0

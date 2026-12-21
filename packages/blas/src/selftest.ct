@@ -1,0 +1,156 @@
+priv use std.target.{Os, os}
+priv use std.testing.pass_env
+
+priv use math.{DynMatrix, Vector}
+
+priv use blas.{Blas, Diagonal, Provider, Side, Triangle}
+priv use features
+priv use matrix.{
+    BlasError,
+    Layout,
+    Matrix,
+    Order,
+    Transpose,
+    from_math,
+    to_math,
+    vector_as_slice,
+    vector_from_math,
+    vector_to_math,
+}
+
+test "BLAS matrix bounds striding and math round trip" {
+    assert(Layout.new(3, 2, 1, Order.RowMajor).is_err())?
+    assert(Layout.new(2, 3, 1, Order.ColumnMajor).is_err())?
+    assert(Layout.compact(usize.MAX, 1).is_err())?
+    let layout = Layout.new(2, 2, 3, Order.RowMajor).unwrap()
+    assert_eq(layout.required(), 5)?
+    assert(Matrix.from_list(layout, List.from([1.0, 2.0])).is_err())?
+    let ordinary = DynMatrix.from_list(2, 2, List.from([1.0, 2.0, 3.0, 4.0]))
+    assert_eq(to_math(&from_math(&ordinary).unwrap()).data, ordinary.data)?
+    let col = Matrix
+        .from_list(Layout.new(2, 2, 4, Order.ColumnMajor).unwrap(), List.from([1.0, 3.0, 77.0, 77.0, 2.0, 4.0]))
+        .unwrap()
+    assert_eq(to_math(&col).data, ordinary.data)?
+}
+
+test "native CBLAS known answers and empty matrix multiplication" {
+    let blas = match Blas.open() {
+        Result.Ok(lib) => lib,
+        Result.Err(_) => return Result.Ok(()),
+    }
+    let x = List.from([3.0, -4.0])
+    let mut y = List.from([2.0, 1.0])
+    assert_eq(blas.dot(x.as_slice(), y.as_slice()).unwrap(), 2.0)?
+    assert_eq(blas.asum(x.as_slice()).unwrap(), 7.0)?
+    assert_eq(blas.nrm2(x.as_slice()).unwrap(), 5.0)?
+    assert_eq(blas.iamax(x.as_slice()).unwrap(), Option.Some(1))?
+    blas.axpy(2.0, x.as_slice(), &mut y).unwrap()
+    blas.scal(0.5, &mut y).unwrap()
+    assert_eq(y, List.from([4.0, -3.5]))?
+    let x32: List<f32> = List.from([3.0, -4.0])
+    assert_eq(blas.nrm2_f32(x32.as_slice()).unwrap(), 5.0 as f32)?
+    assert_eq(blas.iamax_f32(x32.as_slice()).unwrap(), Option.Some(1))?
+    let shape = Layout.new(2, 2, 3, Order.RowMajor).unwrap()
+    let a = Matrix.from_list(shape, List.from([2.0, 1.0, 99.0, 0.0, 3.0])).unwrap()
+    let b = Matrix.from_list(shape, List.from([1.0, 2.0, 99.0, 3.0, 4.0])).unwrap()
+    let mut c = Matrix.filled(shape, -9.0).unwrap()
+    blas.gemm(1.0, &a, Transpose.No, &b, Transpose.No, 0.0, &mut c).unwrap()
+    assert_eq(c.storage().to_list(), List.from([5.0, 8.0, -9.0, 9.0, 12.0]))?
+    let col = Layout.new(2, 2, 4, Order.ColumnMajor).unwrap()
+    let ac = Matrix.from_list(col, List.from([2.0, 0.0, 98.0, 98.0, 1.0, 3.0])).unwrap()
+    let bc = Matrix.from_list(col, List.from([1.0, 3.0, 98.0, 98.0, 2.0, 4.0])).unwrap()
+    let mut cc = Matrix.filled(col, -8.0).unwrap()
+    blas.gemm(1.0, &ac, Transpose.No, &bc, Transpose.No, 0.0, &mut cc).unwrap()
+    assert_eq(cc.storage().to_list(), List.from([5.0, 9.0, -8.0, -8.0, 8.0, 12.0]))?
+    assert_eq(to_math(&c).data, to_math(&cc).data)?
+    assert(blas.gemm(1.0, &a, Transpose.No, &bc, Transpose.No, 0.0, &mut c).is_err())?
+    let empty_a = Matrix.filled(Layout.compact(2, 0).unwrap(), 0.0).unwrap()
+    let empty_b = Matrix.filled(Layout.compact(0, 2).unwrap(), 0.0).unwrap()
+    blas.gemm(1.0, &empty_a, Transpose.No, &empty_b, Transpose.No, 0.5, &mut c).unwrap()
+    assert_eq(c.storage().to_list(), List.from([2.5, 4.0, -9.0, 4.5, 6.0]))?
+    let mut vector = List.from([0.0, 0.0])
+    blas.gemv(1.0, &a, Transpose.No, x.as_slice(), 0.0, &mut vector).unwrap()
+    assert_eq(vector, List.from([2.0, -12.0]))?
+    blas.trsv(&a, Triangle.Upper, Transpose.No, Diagonal.NonUnit, &mut vector).unwrap()
+    assert_eq(vector, x)?
+    let mut dense = Matrix.filled(shape, 0.0).unwrap()
+    blas.ger(1.0, x.as_slice(), y.as_slice(), &mut dense).unwrap()
+    assert_eq(dense.get(1, 0), Option.Some(-16.0))?
+    blas.syrk(Triangle.Upper, Transpose.No, 1.0, &a, 0.0, &mut dense).unwrap()
+    assert_eq(dense.get(0, 0), Option.Some(5.0))?
+    assert_eq(dense.get(0, 1), Option.Some(3.0))?
+    let mut many = b
+    blas.trsm(Side.Left, Triangle.Upper, Transpose.No, Diagonal.NonUnit, 1.0, &a, &mut many).unwrap()
+    assert_eq(many.get(0, 0), Option.Some(0.0))?
+    assert_eq(many.get(1, 0), Option.Some(1.0))?
+}
+
+test "math vectors borrow or round-trip through BLAS buffers" {
+    let vector = Vector<3>.from_array([1.5, -2.0, 6.0])
+    let view = vector_as_slice(&vector)
+    assert_eq(view[0], 1.5)?
+    let mut copied = vector_from_math(&vector)?
+    copied[1] = 4.0
+    assert_eq(vector.get(1), -2.0)?
+    let restored = vector_to_math<3>(copied.as_slice())?
+    assert_eq(vector_from_math(&restored)?, List.from([1.5, 4.0, 6.0]))?
+    assert(
+        match vector_to_math<2>(copied.as_slice()) {
+            Result.Err(BlasError.Shape(_)) => true,
+            _ => false,
+        },
+    )?
+    let empty = Vector<0>.zero()
+    let buffer = vector_from_math(&empty)?
+    assert_eq(buffer.len(), 0)?
+    assert_eq(vector_to_math<0>(buffer.as_slice())?.len(), 0)?
+}
+
+#[pass_env("LD_LIBRARY_PATH"), pass_env("OPENBLAS_NUM_THREADS")]
+test "explicit OpenBLAS selection and process-scoped thread setting" {
+    let blas = Blas.open_with(Provider.OpenBlas) orelse return skip("LP64 OpenBLAS is unavailable")
+    let original = blas.threads()?
+    assert(original > 0)?
+    unsafe { blas.set_threads(1) }?
+    let observed = blas.threads()
+    // Restore the process-wide setting before reporting a failed observation.
+    unsafe { blas.set_threads(original) }?
+    assert_eq(observed?, 1)?
+    let v = List.from([1.25, 4.0])
+    assert_eq(blas.dot(v.as_slice(), v.as_slice())?, 17.5625)?
+}
+
+test "explicit platform BLAS selectors do not substitute another vendor" {
+    if os != Os.MacOs {
+        assert(
+            match Blas.open_with(Provider.Accelerate) {
+                Result.Err(BlasError.Unavailable(_)) => true,
+                _ => false,
+            },
+        )?
+    }
+    if os == Os.Windows {
+        assert(
+            match Blas.open_with(Provider.System) {
+                Result.Err(BlasError.Unavailable(_)) => true,
+                _ => false,
+            },
+        )?
+    } else {
+        let blas = Blas.open_with(Provider.System) orelse return skip("system CBLAS is unavailable")
+        let x = List.from([2.0, 1.0])
+        assert_eq(blas.dot(x.as_slice(), x.as_slice())?, 5.0)?
+    }
+}
+
+#[pass_env("LD_LIBRARY_PATH")]
+test "package feature selection behaves like the matching explicit selector" {
+    let choice = if features.openblas && !features.accelerate {
+        Provider.OpenBlas
+    } else if features.accelerate && !features.openblas {
+        Provider.Accelerate
+    } else {
+        Provider.Auto
+    }
+    assert_eq(Blas.open().is_ok(), Blas.open_with(choice).is_ok())?
+}

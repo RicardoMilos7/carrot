@@ -1,0 +1,776 @@
+//! Reproducible approximate set membership, cardinality, and frequencies.
+
+priv use checksum.xxh64
+
+/// Invalid configuration, merge, or counter update.
+///
+/// ```
+/// use probabilistic
+/// assert(probabilistic.Bloom.with_shape(0, 0).is_err())
+/// ```
+error enum SketchError : Eq, Debug {
+    Configuration "invalid or oversized sketch configuration",
+    Incompatible "sketch configurations differ",
+    Overflow "sketch counter overflow",
+}
+
+priv const MAX_WORDS: usize = 1048576
+priv const LN2: f64 = 0.6931471805599453
+priv const SEED_A: u64 = 0
+priv const SEED_B: u64 = 0x9e3779b97f4a7c15
+
+/// Approximate set membership without false negatives.
+///
+/// ```
+/// use probabilistic
+/// let mut b = probabilistic.Bloom.with_shape(64, 1).unwrap()
+/// b.insert("".as_bytes())
+/// assert(b.contains("".as_bytes()))
+/// ```
+struct Bloom {
+    priv bits: List<u64>,
+    priv bit_count: usize,
+    priv hashes: usize,
+}
+
+Bloom {
+    /// Allocate for a projected item count and idealized false-positive rate.
+    ///
+    /// ```
+    /// use probabilistic
+    /// assert(probabilistic.Bloom.new(100, 0.01).unwrap().size_bytes() > 0)
+    /// ```
+    fn new(items: usize, false_positive: f64): Result<Bloom, SketchError> {
+        if items == 0 || !(false_positive > 0.0 && false_positive < 1.0) {
+            return Result.Err(SketchError.Configuration)
+        }
+        let count = (-(items as f64) * false_positive.ln() / (LN2 * LN2)).ceil()
+        if count > ((MAX_WORDS * 64) as f64) {
+            return Result.Err(SketchError.Configuration)
+        }
+        let count = (count as usize).max(64)
+        let hashes = (((count as f64) / (items as f64) * LN2).round() as usize).max(1)
+        Bloom.with_shape(count, hashes)
+    }
+
+    /// Allocate an explicit bit array and probe count.
+    ///
+    /// ```
+    /// use probabilistic
+    /// assert_eq(probabilistic.Bloom.with_shape(64, 1).unwrap().size_bytes(), 8)
+    /// ```
+    fn with_shape(bits: usize, hashes: usize): Result<Bloom, SketchError> {
+        if bits < 64 || bits > MAX_WORDS * 64 || hashes == 0 || hashes > 64 || hashes > bits {
+            return Result.Err(SketchError.Configuration)
+        }
+        let words = (bits + 63) / 64
+        let mut storage = List<u64>.with_capacity(words)
+        for _ in 0..words {
+            storage.push(0)
+        }
+        Result.Ok(Bloom { bits: storage, bit_count: bits, hashes })
+    }
+
+    /// Record membership for the input bytes.
+    ///
+    /// ```
+    /// use probabilistic
+    /// let mut b = probabilistic.Bloom.with_shape(64, 1).unwrap()
+    /// b.insert("".as_bytes())
+    /// assert(b.contains("".as_bytes()))
+    /// ```
+    fn insert(&mut self, value: [u8]) {
+        let start = xxh64(SEED_A, value) % (self.bit_count as u64)
+        let distance = bloom_stride(xxh64(SEED_B, value), self.bit_count as u64)
+        for i in 0..self.hashes {
+            let at = ((start + distance * (i as u64)) % (self.bit_count as u64)) as usize
+            self.bits[at / 64] |= 1 as u64 << (at % 64)
+        }
+    }
+
+    /// Check possible membership; false means absent.
+    ///
+    /// ```
+    /// use probabilistic
+    /// let mut b = probabilistic.Bloom.with_shape(64, 1).unwrap()
+    /// b.insert("".as_bytes())
+    /// assert(b.contains("".as_bytes()))
+    /// ```
+    fn contains(&self, value: [u8]): bool {
+        let start = xxh64(SEED_A, value) % (self.bit_count as u64)
+        let distance = bloom_stride(xxh64(SEED_B, value), self.bit_count as u64)
+        for i in 0..self.hashes {
+            let at = ((start + distance * (i as u64)) % (self.bit_count as u64)) as usize
+            if (self.bits[at / 64] & (1 as u64 << (at % 64))) == 0 {
+                return false
+            }
+        }
+        true
+    }
+
+    /// Union filter bits if both configurations match.
+    ///
+    /// ```
+    /// use probabilistic
+    /// let mut b = probabilistic.Bloom.with_shape(64, 1).unwrap()
+    /// let mut incoming = probabilistic.Bloom.with_shape(64, 1).unwrap()
+    /// incoming.insert("".as_bytes())
+    /// let _ = b.merge(&incoming).unwrap()
+    /// assert(b.contains("".as_bytes()))
+    /// ```
+    fn merge(&mut self, rhs: &Bloom): Result<(), SketchError> {
+        if self.bit_count != rhs.bit_count || self.hashes != rhs.hashes {
+            return Result.Err(SketchError.Incompatible)
+        }
+        for i in 0..self.bits.len() {
+            self.bits[i] |= rhs.bits[i]
+        }
+        Result.Ok(())
+    }
+
+    /// Measure the bitmap payload in bytes.
+    ///
+    /// ```
+    /// use probabilistic
+    /// assert_eq(probabilistic.Bloom.with_shape(64, 1).unwrap().size_bytes(), 8)
+    /// ```
+    fn size_bytes(&self): usize {
+        self.bits.len() * 8
+    }
+    /// Borrow the bitmap's integer words in index order.
+    ///
+    /// ```
+    /// use probabilistic
+    /// let mut b = probabilistic.Bloom.with_shape(64, 1).unwrap()
+    /// b.insert("".as_bytes())
+    /// assert_eq(b.words()[0], 1 as u64 << 25)
+    /// ```
+    fn words(&self): [u64] {
+        self.bits.as_slice()
+    }
+
+    /// Estimate the uniform-hashing collision rate for this item count.
+    ///
+    /// ```
+    /// use probabilistic
+    /// let b = probabilistic.Bloom.with_shape(64, 1).unwrap()
+    /// assert_eq(b.expected_false_positive(0), 0.0)
+    /// ```
+    fn expected_false_positive(&self, distinct_items: usize): f64 {
+        let k = self.hashes as f64
+        let occupancy = 1.0 - (-k * (distinct_items as f64) / (self.bit_count as f64)).exp()
+        occupancy.powf(k)
+    }
+}
+
+// A coprime stride gives each value distinct probes even for an arbitrary
+// explicit bit count, and avoids zero strides on odd-sized filters.
+priv fn bloom_stride(hash: u64, bits: u64): u64 {
+    let mut stride = (hash % bits).max(1)
+    while gcd(stride, bits) != 1 {
+        stride += 1
+        if stride == bits {
+            stride = 1
+        }
+    }
+    stride
+}
+
+priv fn gcd(a: u64, b: u64): u64 {
+    let mut x = a
+    let mut y = b
+    while y != 0 {
+        let next = x % y
+        x = y
+        y = next
+    }
+    x
+}
+
+/// Estimate distinct byte-key cardinality.
+///
+/// ```
+/// use probabilistic
+/// let mut h = probabilistic.HyperLogLog.new(5).unwrap()
+/// h.insert("a".as_bytes())
+/// assert(h.estimate() > 0.0)
+/// ```
+struct HyperLogLog {
+    priv precision: usize,
+    priv registers: List<u8>,
+}
+
+HyperLogLog {
+    /// Allocate 2^precision registers.
+    ///
+    /// ```
+    /// use probabilistic
+    /// assert_eq(probabilistic.HyperLogLog.new(5).unwrap().size_bytes(), 32)
+    /// ```
+    fn new(precision: usize): Result<HyperLogLog, SketchError> {
+        if precision < 4 || precision > 18 {
+            return Result.Err(SketchError.Configuration)
+        }
+        let count = 1 as usize << precision
+        let mut registers = List<u8>.with_capacity(count)
+        for _ in 0..count {
+            registers.push(0)
+        }
+        Result.Ok(HyperLogLog { precision, registers })
+    }
+
+    /// Update the register selected by the key's hash.
+    ///
+    /// ```
+    /// use probabilistic
+    /// let mut h = probabilistic.HyperLogLog.new(5).unwrap()
+    /// h.insert("a".as_bytes())
+    /// assert(h.estimate() > 0.0)
+    /// ```
+    fn insert(&mut self, value: [u8]) {
+        let hash = xxh64(SEED_A, value)
+        let index = (hash >> (64 - (self.precision as u64))) as usize
+        let rest = hash << self.precision
+        let rank = ((rest.leading_zeros() as usize).min(64 - self.precision) + 1) as u8
+        self.registers[index] = self.registers[index].max(rank)
+    }
+
+    /// Combine equally shaped sketches by register maxima.
+    ///
+    /// ```
+    /// use probabilistic
+    /// let mut h = probabilistic.HyperLogLog.new(5).unwrap()
+    /// let mut rhs = probabilistic.HyperLogLog.new(5).unwrap()
+    /// rhs.insert("a".as_bytes())
+    /// let _ = h.merge(&rhs).unwrap()
+    /// assert(h.estimate() > 0.0)
+    /// ```
+    fn merge(&mut self, rhs: &HyperLogLog): Result<(), SketchError> {
+        if self.precision != rhs.precision {
+            return Result.Err(SketchError.Incompatible)
+        }
+        for i in 0..self.registers.len() {
+            self.registers[i] = self.registers[i].max(rhs.registers[i])
+        }
+        Result.Ok(())
+    }
+
+    /// Return the register payload size.
+    ///
+    /// ```
+    /// use probabilistic
+    /// assert_eq(probabilistic.HyperLogLog.new(5).unwrap().size_bytes(), 32)
+    /// ```
+    fn size_bytes(&self): usize {
+        self.registers.len()
+    }
+    /// Borrow the rank registers in stable index order.
+    ///
+    /// ```
+    /// use probabilistic
+    /// let h = probabilistic.HyperLogLog.new(5).unwrap()
+    /// assert_eq(h.registers()[0], 0)
+    /// ```
+    fn registers(&self): [u8] {
+        self.registers.as_slice()
+    }
+    /// Return the asymptotic standard error estimate.
+    ///
+    /// ```
+    /// use probabilistic
+    /// let h = probabilistic.HyperLogLog.new(5).unwrap()
+    /// assert(h.expected_relative_error() > 0.0)
+    /// ```
+    fn expected_relative_error(&self): f64 {
+        1.04 / (self.registers.len() as f64).sqrt()
+    }
+
+    /// Estimate the number of distinct keys with small-range correction.
+    ///
+    /// ```
+    /// use probabilistic
+    /// let mut h = probabilistic.HyperLogLog.new(5).unwrap()
+    /// h.insert("a".as_bytes())
+    /// assert((h.estimate() - 1.0).abs() < 0.1)
+    /// ```
+    fn estimate(&self): f64 {
+        let m = self.registers.len() as f64
+        let mut empty: usize = 0
+        let mut harmonic = 0.0
+        for rank in self.registers.iter() {
+            if rank == 0 {
+                empty += 1
+            }
+            harmonic += (2.0 as f64).powi(-(rank as i32))
+        }
+        let alpha = match self.precision {
+            4 => 0.673,
+            5 => 0.697,
+            6 => 0.709,
+            _ => 0.7213 / (1.0 + 1.079 / m),
+        }
+        let estimate = alpha * m * m / harmonic
+        if empty > 0 && estimate < 2.5 * m {
+            return m * (m / (empty as f64)).ln()
+        }
+        estimate.min(18446744073709551616.0)
+    }
+}
+
+/// Approximate frequencies for nonnegative weights.
+///
+/// ```
+/// use probabilistic
+/// let mut x = probabilistic.CountMin.with_shape(32, 4).unwrap()
+/// let _ = x.add("a".as_bytes(), 3).unwrap()
+/// assert_eq(x.estimate("a".as_bytes()), 3)
+/// ```
+struct CountMin {
+    priv width: usize,
+    priv depth: usize,
+    priv table: List<u64>,
+    priv weight: u64,
+}
+
+CountMin {
+    /// `epsilon` controls additive error and `delta` the idealized failure probability.
+    ///
+    /// ```
+    /// use probabilistic
+    /// assert(probabilistic.CountMin.new(0.1, 0.01).is_ok())
+    /// ```
+    fn new(epsilon: f64, delta: f64): Result<CountMin, SketchError> {
+        if !(epsilon > 0.0 && epsilon < 1.0 && delta > 0.0 && delta < 1.0) {
+            return Result.Err(SketchError.Configuration)
+        }
+        let width = (f64.E / epsilon).ceil()
+        let depth = (-delta.ln()).ceil()
+        if width > (MAX_WORDS as f64) || depth > 64.0 {
+            return Result.Err(SketchError.Configuration)
+        }
+        CountMin.with_shape(width as usize, depth as usize)
+    }
+
+    /// Allocate explicit row width and depth.
+    ///
+    /// ```
+    /// use probabilistic
+    /// assert_eq(probabilistic.CountMin.with_shape(32, 4).unwrap().size_bytes(), 1024)
+    /// ```
+    fn with_shape(width: usize, depth: usize): Result<CountMin, SketchError> {
+        if width < 2 || depth == 0 || depth > 64 || width > MAX_WORDS / depth {
+            return Result.Err(SketchError.Configuration)
+        }
+        let mut table = List<u64>.with_capacity(width * depth)
+        for _ in 0..width * depth {
+            table.push(0)
+        }
+        Result.Ok(CountMin { width, depth, table, weight: 0 })
+    }
+
+    /// Increase the key's weight, rejecting overflow without mutation.
+    ///
+    /// ```
+    /// use probabilistic
+    /// let mut x = probabilistic.CountMin.with_shape(32, 4).unwrap()
+    /// let _ = x.add("a".as_bytes(), 3).unwrap()
+    /// assert_eq(x.total(), 3)
+    /// ```
+    fn add(&mut self, value: [u8], weight: u64 = 1): Result<(), SketchError> {
+        if weight > u64.MAX - self.weight {
+            return Result.Err(SketchError.Overflow)
+        }
+        for row in 0..self.depth {
+            let at = position(self.width, row, value)
+            self.table[at] += weight
+        }
+        self.weight += weight
+        Result.Ok(())
+    }
+
+    /// Return the smallest selected counter, an upper bound.
+    ///
+    /// ```
+    /// use probabilistic
+    /// let mut x = probabilistic.CountMin.with_shape(32, 4).unwrap()
+    /// let _ = x.add("a".as_bytes(), 3).unwrap()
+    /// assert_eq(x.estimate("a".as_bytes()), 3)
+    /// ```
+    fn estimate(&self, value: [u8]): u64 {
+        let mut least = self.weight
+        for row in 0..self.depth {
+            least = least.min(self.table[position(self.width, row, value)])
+        }
+        least
+    }
+
+    /// Add another same-shaped counter table if the total fits.
+    ///
+    /// ```
+    /// use probabilistic
+    /// let mut x = probabilistic.CountMin.with_shape(32, 4).unwrap()
+    /// let mut rhs = probabilistic.CountMin.with_shape(32, 4).unwrap()
+    /// let _ = rhs.add("a".as_bytes(), 1).unwrap()
+    /// let _ = x.merge(&rhs).unwrap()
+    /// assert_eq(x.total(), 1)
+    /// ```
+    fn merge(&mut self, rhs: &CountMin): Result<(), SketchError> {
+        if self.width != rhs.width || self.depth != rhs.depth {
+            return Result.Err(SketchError.Incompatible)
+        }
+        if rhs.weight > u64.MAX - self.weight {
+            return Result.Err(SketchError.Overflow)
+        }
+        for i in 0..self.table.len() {
+            self.table[i] += rhs.table[i]
+        }
+        self.weight += rhs.weight
+        Result.Ok(())
+    }
+
+    /// Return the counter payload size in bytes.
+    ///
+    /// ```
+    /// use probabilistic
+    /// let x = probabilistic.CountMin.with_shape(32, 4).unwrap()
+    /// assert_eq(x.size_bytes(), 1024)
+    /// ```
+    fn size_bytes(&self): usize {
+        self.table.len() * 8
+    }
+    /// Borrow the counters in row-major order.
+    ///
+    /// ```
+    /// use probabilistic
+    /// let x = probabilistic.CountMin.with_shape(32, 4).unwrap()
+    /// assert_eq(x.counters().len(), 128)
+    /// ```
+    fn counters(&self): [u64] {
+        self.table.as_slice()
+    }
+    /// Return all inserted weights summed exactly.
+    ///
+    /// ```
+    /// use probabilistic
+    /// let mut x = probabilistic.CountMin.with_shape(32, 4).unwrap()
+    /// let _ = x.add("a".as_bytes(), 3).unwrap()
+    /// assert_eq(x.total(), 3)
+    /// ```
+    fn total(&self): u64 {
+        self.weight
+    }
+    /// Report the idealized additive error for this total weight.
+    ///
+    /// ```
+    /// use probabilistic
+    /// let mut x = probabilistic.CountMin.with_shape(32, 4).unwrap()
+    /// let _ = x.add("a".as_bytes(), 3).unwrap()
+    /// assert(x.expected_error() < 1.0)
+    /// ```
+    fn expected_error(&self): f64 {
+        f64.E / (self.width as f64) * (self.weight as f64)
+    }
+    /// Report the idealized chance of exceeding the error.
+    ///
+    /// ```
+    /// use probabilistic
+    /// let x = probabilistic.CountMin.with_shape(32, 4).unwrap()
+    /// assert(x.expected_failure_rate() < 0.02)
+    /// ```
+    fn expected_failure_rate(&self): f64 {
+        (-(self.depth as f64)).exp()
+    }
+}
+
+priv fn position(width: usize, row: usize, value: [u8]): usize {
+    let seed = SEED_B.wrapping_mul(row as u64)
+    row * width + (xxh64(seed, value) % (width as u64)) as usize
+}
+
+test "fixed empty-byte hash positions, merge and configuration refusal" {
+    let empty = "".as_bytes()
+    let mut bloom = Bloom.with_shape(64, 1)?
+    bloom.insert(empty)
+    assert_eq(bloom.words()[0], 1 as u64 << 25)?
+    assert_eq(bloom.size_bytes(), 8)?
+    let mut combined = Bloom.with_shape(64, 1)?
+    combined.merge(&bloom)?
+    assert(combined.contains(empty))?
+    assert(combined.merge(&Bloom.with_shape(65, 1)?).is_err())?
+    let mut hll = HyperLogLog.new(4)?
+    assert_eq(hll.estimate(), 0.0)?
+    hll.insert(empty)
+    for i in 0 as usize..16 {
+        assert_eq(hll.registers()[i], if i == 14 { 1 as u8 } else { 0 })?
+    }
+    let mut frequencies = CountMin.with_shape(8, 1)?
+    frequencies.add(empty, 3)?
+    assert_eq(frequencies.counters()[1], 3)?
+    assert_eq(frequencies.estimate(empty), 3)?
+    assert(frequencies.add(empty, u64.MAX).is_err())?
+    assert_eq(frequencies.total(), 3)?
+}
+
+test "deterministic distinct estimates, false positives and count-min merges" {
+    let mut bloom = Bloom.new(1000, 0.02)?
+    let mut hll = HyperLogLog.new(10)?
+    let mut other = HyperLogLog.new(10)?
+    let mut a = CountMin.new(0.01, 0.01)?
+    let mut b = CountMin.new(0.01, 0.01)?
+    for i in 0 as u64..10000 {
+        let bytes = i.to_le_bytes()
+        if i < 1000 {
+            bloom.insert(bytes[0..8])
+        }
+        if i % 2 == 0 {
+            hll.insert(bytes[0..8])
+        } else {
+            other.insert(bytes[0..8])
+        }
+        if i < 100 {
+            a.add(bytes[0..8], i + 1)?
+            b.add(bytes[0..8], 2)?
+        }
+    }
+    hll.merge(&other)?
+    assert((hll.estimate() - 10000.0).abs() < 850.0)?
+    assert(hll.expected_relative_error() < 0.04)?
+    let mut false_positives: usize = 0
+    for i in 0 as u64..10000 {
+        let bytes = i.to_le_bytes()
+        if i < 1000 {
+            assert(bloom.contains(bytes[0..8]))?
+        } else if bloom.contains(bytes[0..8]) {
+            false_positives += 1
+        }
+    }
+    assert((false_positives as f64) / 9000.0 < 0.035)?
+    assert(bloom.expected_false_positive(1000) < 0.021)?
+    a.merge(&b)?
+    for i in 0 as u64..100 {
+        let bytes = i.to_le_bytes()
+        let actual = a.estimate(bytes[0..8])
+        assert(actual >= i + 3)?
+        assert(((actual - i - 3) as f64) <= a.expected_error())?
+    }
+}
+
+test "independently generated sketch payloads match every word, register and counter" {
+    // The pinned oracle hashes raw UTF-8/byte inputs using the reference
+    // libxxhash XXH64 API, then applies the documented layout in Python.
+    let keys = [
+        "",
+        "stage 3",
+        "café",
+        "work\0bench",
+        "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "stage 3",
+    ]
+    let mut bloom = Bloom.with_shape(77, 5)?
+    let mut bloom_right = Bloom.with_shape(77, 5)?
+    let mut hll = HyperLogLog.new(5)?
+    let mut hll_right = HyperLogLog.new(5)?
+    let mut counts = CountMin.with_shape(11, 4)?
+    let mut counts_right = CountMin.with_shape(11, 4)?
+    for i in 0..keys.len() {
+        let key = keys[i].as_bytes()
+        if i % 2 == 0 {
+            bloom.insert(key)
+            hll.insert(key)
+            counts.add(key, (i as u64) + 1)?
+        } else {
+            bloom_right.insert(key)
+            hll_right.insert(key)
+            counts_right.add(key, (i as u64) + 1)?
+        }
+    }
+    bloom.merge(&bloom_right)?
+    hll.merge(&hll_right)?
+    counts.merge(&counts_right)?
+    let words: [u64; 2] = [0xb030081e20a02ae8, 0x1508]
+    let ranks: [u8; 32] = [
+        2,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        2,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+    ]
+    let counters: [u64; 44] = [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        10,
+        8,
+        3,
+        0,
+        0,
+        3,
+        0,
+        1,
+        8,
+        5,
+        0,
+        0,
+        4,
+        0,
+        0,
+        0,
+        0,
+        12,
+        5,
+        0,
+        4,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        4,
+        0,
+        0,
+        0,
+        4,
+        0,
+        0,
+        0,
+        5,
+        8,
+        0,
+    ]
+    assert_eq(bloom.size_bytes(), 16)?
+    assert_eq(hll.size_bytes(), 32)?
+    assert_eq(counts.size_bytes(), 352)?
+    for i in 0..words.len() {
+        assert_eq(bloom.words()[i], words[i])?
+    }
+    for i in 0..ranks.len() {
+        assert_eq(hll.registers()[i], ranks[i])?
+    }
+    for i in 0..counters.len() {
+        assert_eq(counts.counters()[i], counters[i])?
+    }
+    assert_eq(counts.total(), 21)?
+    assert_eq(counts.estimate("stage 3".as_bytes()), 8)?
+    assert(hll.merge(&HyperLogLog.new(6)?).is_err())?
+    assert(counts.merge(&CountMin.with_shape(22, 2)?).is_err())?
+    let mut overflow = CountMin.with_shape(11, 4)?
+    overflow.add("large".as_bytes(), u64.MAX)?
+    assert(counts.merge(&overflow).is_err())?
+    assert_eq(counts.total(), 21)?
+    for i in 0..counters.len() {
+        assert_eq(counts.counters()[i], counters[i])?
+    }
+}
+
+priv fn shuffled_key(index: u64, seed: u64): [u8; 8] {
+    // SplitMix permutation, not a random-number service. Each fixed seed
+    // yields distinct, byte-diverse keys without relying on process RNG.
+    let mut n = index.wrapping_add(seed)
+    n = (n ^ (n >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    n = (n ^ (n >> 27)).wrapping_mul(0x94d049bb133111eb)
+    (n ^ (n >> 31)).to_le_bytes()
+}
+
+test "three seeded corpora stay within Bloom and HyperLogLog statistical tolerances" {
+    for seed in [42 as u64, 0x08ca4de578916123, 0xffcdaaef407306c9] {
+        let mut bloom = Bloom.new(2000, 0.015)?
+        let mut hll = HyperLogLog.new(11)?
+        for i in 0 as u64..20000 {
+            let bytes = shuffled_key(i, seed)
+            hll.insert(bytes[0..8])
+            if i < 2000 {
+                bloom.insert(bytes[0..8])
+            }
+        }
+        let mut false_positives: usize = 0
+        for i in 0 as u64..20000 {
+            let bytes = shuffled_key(i, seed)
+            let present = bloom.contains(bytes[0..8])
+            if i < 2000 {
+                assert(present)?
+            } else if present {
+                false_positives += 1
+            }
+        }
+        let expected = bloom.expected_false_positive(2000)
+        let measured = (false_positives as f64) / 18000.0
+        assert((measured - expected).abs() < 0.006)?
+        assert(((hll.estimate() - 20000.0) / 20000.0).abs() < 3.0 * hll.expected_relative_error())?
+    }
+}
+
+test "weighted CountMin estimates respect the seeded empirical error envelope" {
+    let inserted: u64 = 384
+    let queries: u64 = 1024
+    for seed in [42 as u64, 0x08ca4de578916123, 0xffcdaaef407306c9] {
+        for (epsilon, delta) in [(0.06, 0.05), (0.14, 0.1)] {
+            let mut first = CountMin.new(epsilon, delta)?
+            let mut second = CountMin.new(epsilon, delta)?
+            let mut expected_total: u64 = 0
+            for i in 0 as u64..inserted {
+                let key = shuffled_key(i, seed)
+                // The exact weight is available without using sketch hashes.
+                // Two weighted updates exercise both repeated and merged keys.
+                let base = i % 17 + 1
+                first.add(key[0..8], base)?
+                second.add(key[0..8], base * 2)?
+                expected_total += base * 3
+            }
+            first.merge(&second)?
+            assert_eq(first.total(), expected_total)?
+            assert(first.expected_error() <= epsilon * (expected_total as f64))?
+            assert(first.expected_failure_rate() <= delta)?
+
+            let mut collisions: u64 = 0
+            let mut exceeded: u64 = 0
+            for i in 0 as u64..queries {
+                let key = shuffled_key(i, seed)
+                let expected = if i < inserted { (i % 17 + 1) * 3 } else { 0 }
+                let actual = first.estimate(key[0..8])
+                assert(actual >= expected)?
+                let excess = actual - expected
+                if excess > 0 {
+                    collisions += 1
+                }
+                if excess as f64 > first.expected_error() {
+                    exceeded += 1
+                }
+            }
+            // Witness real bucket collisions without treating these fixed
+            // corpora as a proof of independence or an adversarial guarantee.
+            assert(collisions > 0)?
+            assert((exceeded as f64) / (queries as f64) <= first.expected_failure_rate())?
+        }
+    }
+}

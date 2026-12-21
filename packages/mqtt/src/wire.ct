@@ -1,0 +1,569 @@
+//! MQTT 3.1.1 and MQTT 5.0 reason-coded, bounded packet framing.
+
+priv use std.io.IoError
+
+/// Maximum supported MQTT control-packet body in bytes.
+/// ```
+/// # use mqtt
+/// assert_eq(mqtt.MAX_PACKET, 1048576)
+/// ```
+const MAX_PACKET: usize = 1048576
+priv const MAX_VAR: usize = 268435455
+priv const MAX_PROPERTIES: usize = 256
+
+/// A protocol, resource, transport or state failure.
+/// ```
+/// # use mqtt
+/// assert(match mqtt.Publish.new("bad/#", "".as_bytes()) { Result.Err(mqtt.MqttError.Malformed) => true, _ => false })
+/// ```
+error enum MqttError : Debug {
+    Malformed "malformed MQTT packet",
+    Limit "MQTT size or resource limit exceeded",
+    State "MQTT session state does not allow this operation",
+    Rejected(u8) "MQTT peer rejected the operation ({0})",
+    Io(IoError) "MQTT I/O: {0}",
+    Transport(String) "MQTT transport: {0}",
+}
+
+/// Selects MQTT protocol version 3.1.1 or 5.0.
+/// ```
+/// # use mqtt
+/// assert(mqtt.Version.V311 != mqtt.Version.V5)
+/// ```
+enum Version : Copy, Clone, Eq, Debug {
+    V311,
+    V5,
+}
+/// The three MQTT qualities of message delivery.
+/// ```
+/// # use mqtt
+/// assert_eq(mqtt.Qos.ExactlyOnce.bits(), 2)
+/// ```
+enum Qos : Copy, Clone, Eq, Debug {
+    AtMostOnce,
+    AtLeastOnce,
+    ExactlyOnce,
+}
+
+Qos {
+    /// Encodes the QoS as the MQTT two-bit value.
+    /// ```
+    /// # use mqtt
+    /// assert_eq(mqtt.Qos.AtLeastOnce.bits(), 1)
+    /// ```
+    fn bits(self): u8 {
+        match self {
+            Qos.AtMostOnce => 0,
+            Qos.AtLeastOnce => 1,
+            Qos.ExactlyOnce => 2,
+        }
+    }
+
+    /// Decodes a QoS value, rejecting the reserved fourth combination.
+    /// ```
+    /// # use mqtt
+    /// assert(mqtt.Qos.from_bits(3).is_err())
+    /// assert_eq(mqtt.Qos.from_bits(0).unwrap(), mqtt.Qos.AtMostOnce)
+    /// ```
+    fn from_bits(value: u8): Result<Qos, MqttError> {
+        match value {
+            0 => Result.Ok(Qos.AtMostOnce),
+            1 => Result.Ok(Qos.AtLeastOnce),
+            2 => Result.Ok(Qos.ExactlyOnce),
+            _ => Result.Err(MqttError.Malformed),
+        }
+    }
+}
+
+/// MQTT 5 message metadata, topic aliases, peer capabilities and diagnostics.
+/// ```
+/// # use mqtt
+/// let props = mqtt.Properties.new()
+/// assert(props.reason.is_none())
+/// ```
+struct Properties : Clone, Eq, Debug {
+    /// True advertises well-formed UTF-8 payload bytes; false advertises binary.
+    payload_utf8: Option<bool>,
+    /// Broker-managed message lifetime in seconds. None has no expiry.
+    message_expiry: Option<u32>,
+    /// Application content type, for example "application/json".
+    content_type: Option<String>,
+    /// Concrete topic on which a request expects the response.
+    response_topic: Option<String>,
+    /// Opaque binary request/response identifier, also valid when empty.
+    correlation_data: Option<List<u8>>,
+    /// Broker-supplied identifiers on received publications; not sent by clients.
+    subscription_ids: List<usize>,
+    topic_alias: Option<u16>,
+    topic_alias_maximum: Option<u16>,
+    user: List<(String, String)>,
+    reason: Option<String>,
+    receive_maximum: Option<u16>,
+    max_qos: Option<Qos>,
+    max_packet_size: Option<u32>,
+    retain_available: Option<bool>,
+    server_keep_alive: Option<u16>,
+    /// MQTT 5 identifier the broker assigned during the initial CONNECT.
+    assigned_client_id: Option<String>,
+    wildcard_subscriptions_available: Option<bool>,
+    subscription_ids_available: Option<bool>,
+    shared_subscriptions_available: Option<bool>,
+}
+
+Properties {
+    /// Constructs an empty property set.
+    /// ```
+    /// # use mqtt
+    /// assert(mqtt.Properties.new().user.is_empty())
+    /// ```
+    fn new(): Properties {
+        Properties {
+            payload_utf8: Option.None,
+            message_expiry: Option.None,
+            content_type: Option.None,
+            response_topic: Option.None,
+            correlation_data: Option.None,
+            subscription_ids: List<usize>.new(),
+            topic_alias: Option.None,
+            topic_alias_maximum: Option.None,
+            user: List<(String, String)>.new(),
+            reason: Option.None,
+            receive_maximum: Option.None,
+            max_qos: Option.None,
+            max_packet_size: Option.None,
+            retain_available: Option.None,
+            server_keep_alive: Option.None,
+            assigned_client_id: Option.None,
+            wildcard_subscriptions_available: Option.None,
+            subscription_ids_available: Option.None,
+            shared_subscriptions_available: Option.None,
+        }
+    }
+
+    /// Adds one bounded, validated MQTT 5 user-property pair.
+    /// ```
+    /// # use mqtt
+    /// let mut props = mqtt.Properties.new()
+    /// props.add_user("sensor", "north").unwrap()
+    /// assert_eq(props.user[0].1.as_str(), "north")
+    /// ```
+    fn add_user(&mut self, key: str, value: str): Result<(), MqttError> {
+        if self.user.len() >= 64 {
+            return Result.Err(MqttError.Limit)
+        }
+        validate_text(key)?
+        validate_text(value)?
+        self.user.push((key.to_string(), value.to_string()))
+        Result.Ok(())
+    }
+}
+
+priv fn validate_text(text: str): Result<(), MqttError> {
+    if text.len() > 65535 {
+        return Result.Err(MqttError.Limit)
+    }
+    if text.contains("\0") {
+        return Result.Err(MqttError.Malformed)
+    }
+    Result.Ok(())
+}
+
+priv fn topic(name: str): Result<(), MqttError> {
+    validate_text(name)?
+    if name.len() == 0 || name.contains("#") || name.contains("+") {
+        return Result.Err(MqttError.Malformed)
+    }
+    Result.Ok(())
+}
+
+priv fn filter(name: str): Result<(), MqttError> {
+    validate_text(name)?
+    if name.len() == 0 {
+        return Result.Err(MqttError.Malformed)
+    }
+    let bytes = name.as_bytes()
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if c == 35 && (i + 1 != bytes.len() || (i > 0 && bytes[i - 1] != 47)) {
+            return Result.Err(MqttError.Malformed)
+        }
+        if c == 43 && ((i > 0 && bytes[i - 1] != 47) || (i + 1 < bytes.len() && bytes[i + 1] != 47)) {
+            return Result.Err(MqttError.Malformed)
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn put_u16(out: &mut List<u8>, value: u16) {
+    out.push((value >> 8) as u8)
+    out.push(value as u8)
+}
+
+priv fn put_u32(out: &mut List<u8>, value: u32) {
+    put_u16(out, (value >> 16) as u16)
+    put_u16(out, value as u16)
+}
+
+priv fn put_var(out: &mut List<u8>, value: usize): Result<(), MqttError> {
+    if value > MAX_VAR {
+        return Result.Err(MqttError.Limit)
+    }
+    let mut value = value
+    loop {
+        let digit = (value & 127) as u8
+        value >>= 7
+        out.push(if value == 0 { digit } else { digit | 128 })
+        if value == 0 {
+            return Result.Ok(())
+        }
+    }
+}
+
+priv fn put_text(out: &mut List<u8>, text: str): Result<(), MqttError> {
+    validate_text(text)?
+    put_u16(out, text.len() as u16)
+    out.extend_from_slice(text.as_bytes())
+    Result.Ok(())
+}
+
+priv fn put_binary(out: &mut List<u8>, bytes: [u8]): Result<(), MqttError> {
+    if bytes.len() > 65535 {
+        return Result.Err(MqttError.Limit)
+    }
+    put_u16(out, bytes.len() as u16)
+    out.extend_from_slice(bytes)
+    Result.Ok(())
+}
+
+priv struct Packet {
+    header: u8,
+    body: List<u8>,
+}
+
+priv fn exact<R: Read>(source: &mut R, out: &mut List<u8>, count: usize): Result<(), MqttError> {
+    let mut left = count
+    while left > 0 {
+        let read = source.read(out, left).map_err(|why| MqttError.Io(why))?
+        if read == 0 {
+            return Result.Err(MqttError.Io(IoError.UnexpectedEof))
+        }
+        left -= read
+    }
+    Result.Ok(())
+}
+
+priv fn read_packet<R: Read>(source: &mut R): Result<Packet, MqttError> {
+    let mut lead = List<u8>.with_capacity(5)
+    exact(source, &mut lead, 1)?
+    let header = lead[0]
+    if header >> 4 == 0 {
+        return Result.Err(MqttError.Malformed)
+    }
+    let mut length: usize = 0
+    for i in (0 as usize)..4 {
+        exact(source, &mut lead, 1)?
+        let digit = lead[i + 1]
+        length |= ((digit & 127) as usize) << (7 * i)
+        if digit < 128 {
+            if i > 0 && digit == 0 {
+                return Result.Err(MqttError.Malformed)
+            }
+            if length > MAX_PACKET {
+                return Result.Err(MqttError.Limit)
+            }
+            let mut body = List<u8>.with_capacity(length)
+            exact(source, &mut body, length)?
+            return Result.Ok(Packet { header, body })
+        }
+    }
+    Result.Err(MqttError.Malformed)
+}
+
+priv fn send_packet<W: Write>(sink: &mut W, header: u8, body: [u8]): Result<(), MqttError> {
+    if body.len() > MAX_PACKET {
+        return Result.Err(MqttError.Limit)
+    }
+    let mut bytes = List<u8>.with_capacity(body.len() + 5)
+    bytes.push(header)
+    put_var(&mut bytes, body.len())?
+    bytes.extend_from_slice(body)
+    sink.write_all(bytes.as_slice()).map_err(|why| MqttError.Io(why))?
+    sink.flush().map_err(|why| MqttError.Io(why))
+}
+
+priv struct Parse {
+    body: List<u8>,
+    pos: usize,
+}
+
+Parse {
+    fn new(body: List<u8>): Parse {
+        Parse { body, pos: 0 }
+    }
+    fn left(&self): usize {
+        self.body.len() - self.pos
+    }
+
+    fn u8(&mut self): Result<u8, MqttError> {
+        if self.pos >= self.body.len() {
+            return Result.Err(MqttError.Malformed)
+        }
+        let v = self.body[self.pos]
+        self.pos += 1
+        Result.Ok(v)
+    }
+
+    fn bool_byte(&mut self): Result<bool, MqttError> {
+        match self.u8()? {
+            0 => Result.Ok(false),
+            1 => Result.Ok(true),
+            _ => Result.Err(MqttError.Malformed),
+        }
+    }
+
+    fn u16(&mut self): Result<u16, MqttError> {
+        let hi = self.u8()?
+        let lo = self.u8()?
+        Result.Ok(((hi as u16) << 8) | lo as u16)
+    }
+
+    fn u32(&mut self): Result<u32, MqttError> {
+        let hi = self.u16()? as u32
+        let lo = self.u16()? as u32
+        Result.Ok((hi << 16) | lo)
+    }
+
+    fn var(&mut self): Result<usize, MqttError> {
+        let mut result: usize = 0
+        for i in (0 as usize)..4 {
+            let digit = self.u8()?
+            result |= ((digit & 127) as usize) << (7 * i)
+            if digit < 128 {
+                if i > 0 && digit == 0 {
+                    return Result.Err(MqttError.Malformed)
+                }
+                return Result.Ok(result)
+            }
+        }
+        Result.Err(MqttError.Malformed)
+    }
+
+    fn skip(&mut self, size: usize): Result<(), MqttError> {
+        if size > self.left() {
+            return Result.Err(MqttError.Malformed)
+        }
+        self.pos += size
+        Result.Ok(())
+    }
+
+    fn bytes(&mut self, size: usize): Result<List<u8>, MqttError> {
+        if size > self.left() {
+            return Result.Err(MqttError.Malformed)
+        }
+        let start = self.pos
+        self.pos += size
+        Result.Ok(self.body.as_slice()[start..self.pos].to_list())
+    }
+
+    fn binary(&mut self): Result<List<u8>, MqttError> {
+        let size = self.u16()? as usize
+        self.bytes(size)
+    }
+
+    fn text(&mut self): Result<String, MqttError> {
+        let text = String.from_utf8(self.binary()?).map_err(|_| MqttError.Malformed)?
+        validate_text(text.as_str())?
+        Result.Ok(text)
+    }
+}
+
+priv fn put_user(out: &mut List<u8>, p: &Properties): Result<(), MqttError> {
+    if p.user.len() > 64 {
+        return Result.Err(MqttError.Limit)
+    }
+    for pair in p.user.iter() {
+        out.push(38)
+        put_text(out, pair.0.as_str())?
+        put_text(out, pair.1.as_str())?
+        if out.len() > MAX_PACKET {
+            return Result.Err(MqttError.Limit)
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn has_publish_metadata(p: &Properties): bool {
+    p.payload_utf8.is_some()
+        || p.message_expiry.is_some()
+        || p.content_type.is_some()
+        || p.response_topic.is_some()
+        || p.correlation_data.is_some()
+        || !p.subscription_ids.is_empty()
+        || !p.user.is_empty()
+}
+
+// PUBLISH and Will share these application fields. Subscription identifiers
+// may only be emitted when storing a server-to-client message in a checkpoint.
+priv fn put_publish_metadata(
+    out: &mut List<u8>,
+    p: &Properties,
+    inbound_checkpoint: bool,
+): Result<(), MqttError> {
+    if let Option.Some(utf8) = p.payload_utf8 {
+        out.push(1)
+        out.push(if utf8 { 1 } else { 0 })
+    }
+    if let Option.Some(expiry) = p.message_expiry {
+        out.push(2)
+        put_u32(out, expiry)
+    }
+    if let Option.Some(content_type) = p.content_type {
+        out.push(3)
+        put_text(out, content_type.as_str())?
+    }
+    if let Option.Some(response_topic) = p.response_topic {
+        topic(response_topic.as_str())?
+        out.push(8)
+        put_text(out, response_topic.as_str())?
+    }
+    if let Option.Some(data) = p.correlation_data {
+        out.push(9)
+        put_binary(out, data.as_slice())?
+    }
+    if !inbound_checkpoint && !p.subscription_ids.is_empty() {
+        return Result.Err(MqttError.State)
+    }
+    for id in p.subscription_ids.iter() {
+        if id == 0 {
+            return Result.Err(MqttError.Malformed)
+        }
+        out.push(11)
+        put_var(out, id)?
+    }
+    put_user(out, p)
+}
+
+priv fn read_properties(p: &mut Parse, packet_type: u8): Result<Properties, MqttError> {
+    let length = p.var()?
+    if length > p.left() {
+        return Result.Err(MqttError.Malformed)
+    }
+    let end = p.pos + length
+    let mut out = Properties.new()
+    let mut items: usize = 0
+    let mut seen: u64 = 0
+    while p.pos < end {
+        items += 1
+        if items > MAX_PROPERTIES {
+            return Result.Err(MqttError.Limit)
+        }
+        let prop = p.var()?
+        if prop >= 64 {
+            return Result.Err(MqttError.Malformed)
+        }
+        let bit = (1 as u64) << prop
+        if prop != 38 && !(prop == 11 && packet_type == 3) && seen & bit != 0 {
+            return Result.Err(MqttError.Malformed)
+        }
+        seen |= bit
+        match prop {
+            35 if packet_type == 3 => {
+                let v = p.u16()?
+                if v == 0 {
+                    return Result.Err(MqttError.Malformed)
+                }
+                out.topic_alias = Option.Some(v)
+            }
+            34 if packet_type == 2 => out.topic_alias_maximum = Option.Some(p.u16()?),
+            38 => {
+                let key = p.text()?
+                let value = p.text()?
+                if out.user.len() >= 64 {
+                    return Result.Err(MqttError.Limit)
+                }
+                out.user.push((key, value))
+            }
+            31 if packet_type != 3 => out.reason = Option.Some(p.text()?),
+            1 if packet_type == 3 => {
+                let value = p.u8()?
+                if value > 1 {
+                    return Result.Err(MqttError.Malformed)
+                }
+                out.payload_utf8 = Option.Some(value == 1)
+            }
+            2 if packet_type == 3 => out.message_expiry = Option.Some(p.u32()?),
+            3 if packet_type == 3 => out.content_type = Option.Some(p.text()?),
+            8 if packet_type == 3 => {
+                let reply = p.text()?
+                topic(reply.as_str())?
+                out.response_topic = Option.Some(reply)
+            }
+            9 if packet_type == 3 => out.correlation_data = Option.Some(p.binary()?),
+            11 if packet_type == 3 => {
+                let id = p.var()?
+                if id == 0 {
+                    return Result.Err(MqttError.Malformed)
+                }
+                out.subscription_ids.push(id)
+            }
+            17 if packet_type == 2 || packet_type == 14 => p.skip(4)?,
+            18 if packet_type == 2 => {
+                let id = p.text()?
+                if id.len() == 0 {
+                    return Result.Err(MqttError.Malformed)
+                }
+                out.assigned_client_id = Option.Some(id)
+            }
+            19 if packet_type == 2 => out.server_keep_alive = Option.Some(p.u16()?),
+            21 if packet_type == 2 => {
+                let _ = p.text()?
+            }
+            22 if packet_type == 2 => {
+                let _ = p.binary()?
+            }
+            26 if packet_type == 2 => {
+                let _ = p.text()?
+            }
+            28 if packet_type == 2 || packet_type == 14 => {
+                let _ = p.text()?
+            }
+            33 if packet_type == 2 => {
+                let n = p.u16()?
+                if n == 0 {
+                    return Result.Err(MqttError.Malformed)
+                }
+                out.receive_maximum = Option.Some(n)
+            }
+            36 if packet_type == 2 => {
+                let n = p.u8()?
+                if n > 1 {
+                    return Result.Err(MqttError.Malformed)
+                }
+                out.max_qos = Option.Some(Qos.from_bits(n)?)
+            }
+            37 if packet_type == 2 => {
+                let n = p.u8()?
+                if n > 1 {
+                    return Result.Err(MqttError.Malformed)
+                }
+                out.retain_available = Option.Some(n == 1)
+            }
+            39 if packet_type == 2 => {
+                let hi = p.u16()?
+                let lo = p.u16()?
+                if hi == 0 && lo == 0 {
+                    return Result.Err(MqttError.Malformed)
+                }
+                out.max_packet_size = Option.Some((hi as u32) << 16 | lo as u32)
+            }
+            40 if packet_type == 2 => out.wildcard_subscriptions_available = Option.Some(p.bool_byte()?),
+            41 if packet_type == 2 => out.subscription_ids_available = Option.Some(p.bool_byte()?),
+            42 if packet_type == 2 => out.shared_subscriptions_available = Option.Some(p.bool_byte()?),
+            _ => return Result.Err(MqttError.Malformed),
+        }
+    }
+    if p.pos != end {
+        return Result.Err(MqttError.Malformed)
+    }
+    Result.Ok(out)
+}

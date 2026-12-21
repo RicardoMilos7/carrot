@@ -1,0 +1,89 @@
+use std.dylib.Library
+use std.env
+use std.fs
+
+use box2d.{BodyId, BodyType, ShapeId, ShapeOptions, World, vec}
+
+fn main(): Result<()> {
+    let argv = env.args()
+    if argv.len() != 3 {
+        panic("usage: contact_hits <absolute Box2D library path> <contact_hits.txt>")
+    }
+    let path = argv[1].as_str()
+    let library = unsafe { Library.open(path)? }
+    let byte_count = unsafe { library.symbol("b2GetByteCount")? as c fn(): i32 }
+    let baseline = unsafe { byte_count() }
+    let reference = String.from_utf8(fs.read(argv[2].as_str())?).unwrap()
+
+    compare_hit(path, reference.as_str())?
+    check_suppressed(path, enable: false)?
+    check_suppressed(path, threshold: 15.0)?
+    check_suppressed(path, sensor: true)?
+    assert_eq(unsafe { byte_count() }, baseline)
+    println("Box2D contact-hit events match the native reference")
+    Result.Ok(())
+}
+
+fn scene(path: str, sensor: bool): Result<(World, BodyId, ShapeId, ShapeId)> {
+    let mut world = unsafe { World.open_path(path, vec(0.0, 0.0))? }
+    let wall = world.body(BodyType.Static, vec(4.0, 0.0))?
+    let wall_shape = world.box_shape(wall, 0.5, 2.0, options: ShapeOptions.new(sensor: sensor))?
+    let ball = world.body(BodyType.Dynamic, vec(0.0, 0.0))?
+    let ball_shape = world.circle_shape(ball, 0.25)?
+    world.set_velocity(ball, vec(10.0, 0.0))?
+    Result.Ok((world, ball, wall_shape, ball_shape))
+}
+
+fn compare_hit(path: str, reference: str): Result<()> {
+    let (built, ball, wall_shape, ball_shape) = scene(path, false)?
+    let mut world = built
+    let mut expected = reference.trim().split(" ")
+    let expected_step = u32.parse(expected.next().unwrap()).unwrap()
+    let wall_first = expected.next().unwrap() == "1"
+    assert(world.contact_hits()?.is_empty())
+    assert(world.set_hit_threshold(f32.NAN).is_err())
+    assert(world.set_hit_threshold(f32.INFINITY).is_err())
+    assert(world.set_hit_threshold(-0.1).is_err())
+    world.set_hit_threshold(3.0)?
+    world.enable_hit_events(ball_shape)?
+
+    let (other, _, _, foreign) = scene(path, false)?
+    assert(world.enable_hit_events(foreign).is_err())
+    drop(other)
+    for _ in 1..expected_step {
+        world.step(1.0 / 60.0)?
+        assert(world.contact_hits()?.is_empty())
+    }
+    world.step(1.0 / 60.0)?
+    let hits = world.contact_hits()?
+    assert_eq(hits.len(), 1)
+    let hit = hits[0]
+    assert_eq(hit.shape_a, if wall_first { wall_shape } else { ball_shape })
+    assert_eq(hit.shape_b, if wall_first { ball_shape } else { wall_shape })
+    for n in [hit.point.x, hit.point.y, hit.normal.x, hit.normal.y, hit.approach_speed] {
+        assert((n - f32.parse(expected.next().unwrap()).unwrap()).abs() < 0.00001)
+    }
+    assert_eq(world.contact_hits()?.len(), 1) // Non-draining snapshot.
+    world.remove_body(ball)?
+    assert(world.enable_hit_events(ball_shape).is_err())
+    assert(world.contact_hits()?.is_empty())
+    world.step(1.0 / 60.0)?
+    assert(world.contact_hits()?.is_empty())
+    assert(hits[0].approach_speed > 3.0) // The earlier result is still owned.
+    Result.Ok(())
+}
+
+fn check_suppressed(path: str, enable: bool = true, threshold: f32 = 3.0, sensor: bool = false): Result<()> {
+    let (built, _, _, ball_shape) = scene(path, sensor)?
+    let mut world = built
+    world.set_hit_threshold(threshold)?
+    world.enable_hit_events(ball_shape)?
+    if !enable {
+        world.enable_hit_events(ball_shape, enabled: false)?
+    }
+    for _ in 0..60 {
+        world.step(1.0 / 60.0)?
+        assert(world.contact_hits()?.is_empty())
+    }
+    Result.Ok(())
+}

@@ -264,9 +264,13 @@ fn pg_ready(): List<u8> {
 
 /// RowDescription for `id int4, name text`.
 fn pg_columns(): List<u8> {
+    pg_describe([("id", 23), ("name", 25)][0..2])
+}
+
+fn pg_describe(columns: [(str, i32)]): List<u8> {
     let mut w = Writer.new()
-    w.i16_be(2)
-    for (name, oid) in [("id", 23), ("name", 25)] {
+    w.i16_be(columns.len() as i16)
+    for (name, oid) in columns {
         w.cstr(name)
         w.i32_be(0)
         w.i16_be(0)

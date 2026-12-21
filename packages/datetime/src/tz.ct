@@ -226,69 +226,76 @@ TimeZone {
         self.zone_name.as_str()
     }
 
+    // First transition strictly after the query. A transition belongs to the new span.
+    priv fn transition_after(&self, utc_secs: i64): usize {
+        let mut lo: usize = 0
+        let mut hi = self.transitions.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if self.transitions[mid].at_utc <= utc_secs {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        lo
+    }
+
     /// Returns the active `OffsetInfo` (UTC offset, DST flag, abbreviation) at Unix timestamp `utc_secs`.
+    ///
+    /// ```carrot
+    /// use datetime.TimeZone
+    /// assert_eq(TimeZone.utc().offset_at(0).offset_secs, 0)
+    /// ```
     fn offset_at(&self, utc_secs: i64): OffsetInfo {
-        let n = self.transitions.len()
-        if n > 0 {
-            if utc_secs < self.transitions[0].at_utc {
-                let t0 = &self.types[0]
+        let next = self.transition_after(utc_secs)
+        if next == self.transitions.len() {
+            if let Option.Some(p) = self.posix {
+                let (dst, _) = posix_span(&p, utc_secs, i64.MAX)
                 return OffsetInfo {
-                    offset_secs: t0.offset_secs,
-                    is_dst: t0.is_dst,
-                    abbrev: t0.abbrev.clone(),
-                }
-            }
-            let last_at = self.transitions[n - 1].at_utc
-            if utc_secs >= last_at {
-                match self.posix.clone() {
-                    Option.Some(p) => return eval_posix_tz(&p, utc_secs),
-                    Option.None => {
-                        let t = &self.types[self.transitions[n - 1].type_idx]
-                        return OffsetInfo {
-                            offset_secs: t.offset_secs,
-                            is_dst: t.is_dst,
-                            abbrev: t.abbrev.clone(),
-                        }
-                    }
-                }
-            }
-            // Binary search for largest index i with transitions[i].at_utc <= utc_secs.
-            let mut lo: usize = 0
-            let mut hi: usize = n
-            while lo + 1 < hi {
-                let mid = lo + (hi - lo) / 2
-                if self.transitions[mid].at_utc <= utc_secs {
-                    lo = mid
-                } else {
-                    hi = mid
-                }
-            }
-            let t = &self.types[self.transitions[lo].type_idx]
-            return OffsetInfo {
-                offset_secs: t.offset_secs,
-                is_dst: t.is_dst,
-                abbrev: t.abbrev.clone(),
-            }
-        }
-        match self.posix.clone() {
-            Option.Some(p) => eval_posix_tz(&p, utc_secs),
-            Option.None => {
-                if self.types.len() > 0 {
-                    let t0 = &self.types[0]
-                    OffsetInfo {
-                        offset_secs: t0.offset_secs,
-                        is_dst: t0.is_dst,
-                        abbrev: t0.abbrev.clone(),
-                    }
-                } else {
-                    OffsetInfo {
-                        offset_secs: 0,
-                        is_dst: false,
-                        abbrev: String.from("UTC"),
-                    }
+                    offset_secs: if dst { p.dst_offset } else { p.std_offset },
+                    is_dst: dst,
+                    abbrev: if dst { p.dst_abbrev.clone() } else { p.std_abbrev.clone() },
                 }
             }
         }
+        let idx: usize = if next == 0 { 0 } else { self.transitions[next - 1].type_idx }
+        let t = &self.types[idx]
+        OffsetInfo {
+            offset_secs: t.offset_secs,
+            is_dst: t.is_dst,
+            abbrev: t.abbrev.clone(),
+        }
+    }
+
+    /// Find a nonempty prefix of the UTC interval `[start, end)` with a constant civil offset.
+    /// Returns the seconds east of UTC and the exclusive end of that prefix, or `None` if
+    /// the interval is empty or reversed. Continue at the returned end to cover the full interval.
+    /// A prefix can end at a transition that changes only the abbreviation, or at a year boundary.
+    ///
+    /// ```carrot
+    /// use datetime.TimeZone
+    /// let zone = TimeZone.from_posix("Eastern", "EST5EDT,M3.2.0,M11.1.0").unwrap()
+    /// let spring: i64 = 1710054000
+    /// assert_eq(zone.offset_span(spring - 1, spring + 1), Option.Some((-18000, spring)))
+    /// assert_eq(zone.offset_span(spring, spring + 1), Option.Some((-14400, spring + 1)))
+    /// assert_eq(zone.offset_span(spring, spring), Option.None)
+    /// ```
+    fn offset_span(&self, start: i64, end: i64): Option<(i32, i64)> {
+        if start >= end {
+            return Option.None
+        }
+        let next = self.transition_after(start)
+        if next < self.transitions.len() {
+            let idx: usize = if next == 0 { 0 } else { self.transitions[next - 1].type_idx }
+            return Option.Some((self.types[idx].offset_secs, end.min(self.transitions[next].at_utc)))
+        }
+        if let Option.Some(p) = self.posix {
+            let (dst, past_end) = posix_span(&p, start, end)
+            return Option.Some((if dst { p.dst_offset } else { p.std_offset }, past_end))
+        }
+        let idx: usize = if next == 0 { 0 } else { self.transitions[next - 1].type_idx }
+        Option.Some((self.types[idx].offset_secs, end))
     }
 
     /// Resolves a civil local timestamp (`local_secs` since 1970-01-01T00:00:00) to a UTC
@@ -459,8 +466,8 @@ priv fn parse_tzif_block(name: str, data: [u8], base: usize, is_64: bool): Resul
     let typecnt = read_u32_be(data, base + 36) as usize
     let charcnt = read_u32_be(data, base + 40) as usize
 
-    if typecnt == 0 {
-        return Result.Err(DateTimeError.InvalidTimeZoneData { detail: String.from("TZif typecnt == 0") })
+    if typecnt == 0 || typecnt > 256 {
+        return Result.Err(DateTimeError.InvalidTimeZoneData { detail: String.from("TZif type count outside 1..256") })
     }
 
     let time_size: usize = if is_64 { 8 } else { 4 }
@@ -503,6 +510,11 @@ priv fn parse_tzif_block(name: str, data: [u8], base: usize, is_64: bool): Resul
         let type_idx = data[types_idx_off + i] as usize
         if type_idx >= typecnt {
             return Result.Err(DateTimeError.InvalidTimeZoneData { detail: String.from("TZif type_idx out of range") })
+        }
+        if i > 0 && at_utc <= transitions[i - 1].at_utc {
+            return Result.Err(
+                DateTimeError.InvalidTimeZoneData { detail: String.from("TZif transitions must increase") },
+            )
         }
         transitions.push(TzTransition { at_utc, type_idx })
         i = i + 1
@@ -723,38 +735,43 @@ priv fn posix_transition_utc(year: i32, rule: PosixRule, pre_offset: i32): i64 {
     (jan1 + doy) * SECONDS_PER_DAY + (rule.time_secs as i64) - (pre_offset as i64)
 }
 
-priv fn eval_posix_tz(p: &PosixTz, utc_secs: i64): OffsetInfo {
+// A POSIX rule is evaluated in the standard-time civil year. Its abbreviation
+// is not needed to walk offsets, so the scalar query does not clone any strings.
+priv fn posix_span(p: &PosixTz, start: i64, end: i64): (bool, i64) {
     if !p.has_dst {
-        return OffsetInfo {
-            offset_secs: p.std_offset,
-            is_dst: false,
-            abbrev: p.std_abbrev.clone(),
-        }
+        return (false, end)
     }
-    let approx_days = (utc_secs + (p.std_offset as i64)) / SECONDS_PER_DAY
-    let year = Date.from_unix_days(approx_days).unwrap().year
+    let approx_days = start.saturating_add(p.std_offset as i64).div_euclid(SECONDS_PER_DAY)
+    let date = if let Result.Ok(d) = Date.from_unix_days(approx_days) {
+        d
+    } else {
+        // The standard offset applies outside Date's civil calendar. Do not
+        // cross into the representable range without re-evaluating the rule.
+        if approx_days < 0 {
+            let first_day = Date.new(i32.MIN, 1, 1).unwrap().to_unix_days()
+            let boundary = first_day * SECONDS_PER_DAY - p.std_offset as i64
+            return (false, end.min(boundary))
+        }
+        return (false, end)
+    }
+    let year = date.year
     let start_utc = posix_transition_utc(year, p.start, p.std_offset)
     let end_utc = posix_transition_utc(year, p.end, p.dst_offset)
     let in_dst = if start_utc < end_utc {
-        // Northern Hemisphere: DST between start and end.
-        utc_secs >= start_utc && utc_secs < end_utc
+        start >= start_utc && start < end_utc
     } else {
-        // Southern Hemisphere: DST wraps across Jan 1.
-        utc_secs >= start_utc || utc_secs < end_utc
+        start >= start_utc || start < end_utc
     }
-    if in_dst {
-        OffsetInfo {
-            offset_secs: p.dst_offset,
-            is_dst: true,
-            abbrev: p.dst_abbrev.clone(),
-        }
-    } else {
-        OffsetInfo {
-            offset_secs: p.std_offset,
-            is_dst: false,
-            abbrev: p.std_abbrev.clone(),
-        }
+    let mut limit = end
+    if start_utc > start {
+        limit = limit.min(start_utc)
     }
+    if end_utc > start {
+        limit = limit.min(end_utc)
+    }
+    let after_year = Date.new(year, 12, 31).unwrap().to_unix_days() + 1
+    let boundary = after_year * SECONDS_PER_DAY - p.std_offset as i64
+    (in_dst, limit.min(boundary))
 }
 
 // --- Windows <-> IANA timezone name mapping (CLDR windowsZones) ---

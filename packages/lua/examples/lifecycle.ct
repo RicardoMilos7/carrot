@@ -1,0 +1,32 @@
+use std.dylib.Library
+use std.env.args
+
+use lua.State
+
+fn main(): Result<()> {
+    let argv = args()
+    assert_eq(argv.len(), 2)
+    // Keep counters resident while the individual Lua library handles close.
+    let probe = unsafe { Library.open(argv[1].as_str())? }
+    unsafe {
+        let created = probe.symbol("carrot_lua_test_initializations")? as c fn(): usize
+        let closed = probe.symbol("carrot_lua_test_closes")? as c fn(): usize
+        let active = probe.symbol("carrot_lua_test_live_allocations")? as c fn(): usize
+        let baseline = created()
+        assert_eq(closed(), baseline)
+        for i in 0 as usize..3 {
+            let mut vm = State.open_path(argv[1].as_str())?
+            assert_eq(created(), baseline + i + 1)
+            assert(active() > 0)
+            vm.enable_base_library()?
+            assert(vm.evaluate("return 2 + nil").is_err())
+            assert(vm.evaluate(r"local t = {}; t.a = t; return t").is_err())
+            assert_eq(vm.evaluate(r"return {a = '雪'}, 22, true")?.len(), 3)
+            drop(vm)
+            assert_eq(closed(), baseline + i + 1)
+            assert_eq(active(), 0)
+        }
+    }
+    println("Lua real allocator: exactly one close per state and no live allocations")
+    Result.Ok(())
+}

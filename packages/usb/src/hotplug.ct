@@ -1,0 +1,313 @@
+//! Bounded native USB arrival/removal notifications.
+
+priv use std.atomic.AtomicBool
+priv use std.target.{Os, os}
+priv use std.thread.Thread
+
+priv use usb.{Context, DescriptorFn, DeviceDescriptor, Provider, UsbError, native_descriptor, reported, symbol}
+
+priv type HotplugCallback = c fn(CPtr<CVoid>, CPtr<CVoid>, i32, CPtr<CVoid>): i32
+priv type Register = c fn(CPtr<CVoid>, i32, i32, i32, i32, i32, HotplugCallback, CPtr<CVoid>, CPtr<i32>): i32
+priv type Deregister = c fn(CPtr<CVoid>, i32)
+priv type Pump = c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<i32>): i32
+
+priv struct LinuxTimeval : C {
+    seconds: i64,
+    microseconds: i64,
+}
+priv struct DarwinTimeval : C {
+    seconds: i64,
+    microseconds: i32,
+}
+
+priv struct HotplugFns : Copy {
+    register: Register,
+    deregister: Deregister,
+    pump: Pump,
+}
+
+// A Context is an exclusive value. No event handler has a pointer to its
+// registration state before ownership moves to the watch thread.
+unsafe Context : Send {}
+
+// These are code addresses. The matching live context carries its Library
+// into the same thread, and is dropped only after its last call.
+unsafe HotplugFns : Send {}
+
+priv fn hotplug_symbols(library: &Provider): Result<HotplugFns, UsbError> {
+    unsafe {
+        let capability = symbol(library, "libusb_has_capability").map_err(|_| UsbError.Unsupported)? as c fn(u32): i32
+        if capability(1) == 0 {
+            return Result.Err(UsbError.Unsupported)
+        }
+        let register = symbol(library, "libusb_hotplug_register_callback").map_err(
+            |_| UsbError.Unsupported,
+        )? as Register
+        let deregister = symbol(library, "libusb_hotplug_deregister_callback").map_err(
+            |_| UsbError.Unsupported,
+        )? as Deregister
+        let pump = symbol(library, "libusb_handle_events_timeout_completed").map_err(|_| UsbError.Unsupported)? as Pump
+        Result.Ok(HotplugFns { register, deregister, pump })
+    }
+}
+
+/// Filter notifications by vendor and product. Each omitted ID matches any
+/// value. Request existing devices to receive initial arrival notifications.
+///
+/// ```
+/// # use usb
+/// let mut options = usb.HotplugOptions.new()
+/// options.vendor_id = Option.Some(0x1234)
+/// options.include_existing = true
+/// assert(options.product_id.is_none())
+/// ```
+struct HotplugOptions : Copy, Clone {
+    vendor_id: Option<u16>,
+    product_id: Option<u16>,
+    include_existing: bool,
+}
+
+HotplugOptions {
+    /// Match all future arrivals and removals, without replaying devices.
+    ///
+    /// ```
+    /// # use usb
+    /// let options = usb.HotplugOptions.new()
+    /// assert(!options.include_existing)
+    /// ```
+    fn new(): HotplugOptions {
+        HotplugOptions { vendor_id: Option.None, product_id: Option.None, include_existing: false }
+    }
+}
+
+/// Events own the descriptor bytes only. Events with the same IDs may be
+/// different devices; enumerate again when a current identity is needed.
+/// The backend can emit initial duplicates when existing devices are
+/// requested. RescanRequired means that some notifications could not be
+/// delivered; replace your cached view with a fresh enumeration.
+///
+/// ```
+/// # use usb
+/// fn needs_rescan(event: usb.HotplugEvent): bool {
+///     event == usb.HotplugEvent.RescanRequired
+/// }
+/// ```
+enum HotplugEvent : Copy, Clone, Eq, Debug {
+    Arrived(DeviceDescriptor),
+    Removed(DeviceDescriptor),
+    RescanRequired,
+}
+
+priv struct HotplugState {
+    descriptor: DescriptorFn,
+    events: Channel<HotplugEvent>,
+    overflow: AtomicBool,
+}
+
+priv c fn receive_hotplug(_context: CPtr<CVoid>, device: CPtr<CVoid>, kind: i32, data: CPtr<CVoid>): i32 {
+    unsafe {
+        if device.is_null() || data.is_null() {
+            return 0
+        }
+        let pointer = data as CPtr<HotplugState>
+        let state = &*pointer
+        if state.overflow.load() {
+            return 0
+        }
+        // The descriptor accessor alone is valid for a device leaving.
+        // Never keep a borrowed native device pointer past the callback.
+        if let Result.Ok(descriptor) = native_descriptor(state.descriptor, device) {
+            let item = if kind == 1 {
+                HotplugEvent.Arrived(descriptor)
+            } else if kind == 2 {
+                HotplugEvent.Removed(descriptor)
+            } else {
+                return 0
+            }
+            if let TrySend.Full(_) = state.events.try_send(item) {
+                state.overflow.store(true)
+            }
+        } else {
+            state.overflow.store(true)
+        }
+    }
+    0
+}
+
+priv fn pump_once(pump: Pump, context: CPtr<CVoid>): i32 {
+    unsafe {
+        if os == Os.MacOs {
+            let mut deadline = DarwinTimeval { seconds: 0, microseconds: 50000 }
+            return pump(context, (&mut deadline) as CPtr<CVoid>, CPtr.null())
+        }
+        let mut deadline = LinuxTimeval { seconds: 0, microseconds: 50000 }
+        pump(context, (&mut deadline) as CPtr<CVoid>, CPtr.null())
+    }
+}
+
+priv fn hotplug_thread(
+    context: Context,
+    api: HotplugFns,
+    options: HotplugOptions,
+    events: Channel<HotplugEvent>,
+    stop: Channel<()>,
+    ready: Channel<Result<(), UsbError>>,
+    terminal: Channel<UsbError>,
+    done: Channel<()>,
+) {
+    let state = unsafe {
+        HotplugState { descriptor: context.symbols.descriptor, events, overflow: AtomicBool.new(false) }
+    }
+    let mut cookie: i32 = -1
+    let flags = if options.include_existing { 1 } else { 0 }
+    let vendor = match options.vendor_id {
+        Option.Some(id) => id as i32,
+        Option.None => -1,
+    }
+    let product = match options.product_id {
+        Option.Some(id) => id as i32,
+        Option.None => -1,
+    }
+    let status = unsafe {
+        (api.register)(
+            context.pointer,
+            3,
+            flags,
+            vendor,
+            product,
+            -1,
+            receive_hotplug,
+            (&state) as CPtr<CVoid>,
+            (&mut cookie) as CPtr<i32>,
+        )
+    }
+    let _ = ready.send(if status < 0 { Result.Err(reported(status)) } else { Result.Ok(()) })
+    ready.close()
+    if status >= 0 {
+        while !stop.is_closed() {
+            if state.overflow.swap(false) {
+                if let TrySend.Full(_) = state.events.try_send(HotplugEvent.RescanRequired) {
+                    state.overflow.store(true)
+                }
+            }
+            let progress = unsafe { pump_once(api.pump, context.pointer) }
+            if progress < 0 && progress != -10 {
+                let _ = terminal.try_send(reported(progress))
+                break
+            }
+        }
+        unsafe { (api.deregister)(context.pointer, cookie) }
+    }
+    // Tear down the C context before its registered user data can go away.
+    drop(context)
+    terminal.close()
+    state.events.close()
+    drop(state)
+    done.close()
+}
+
+/// An owned notification stream. Its dedicated native thread owns libusb
+/// event processing, so waiting from a Carrot task does not block task workers.
+///
+/// ```
+/// # use usb
+/// fn finish(stream: usb.HotplugWatcher) {
+///     stream.close()
+/// }
+/// ```
+struct HotplugWatcher {
+    priv events: Channel<HotplugEvent>,
+    priv stop: Channel<()>,
+    priv terminal: Channel<UsbError>,
+    priv done: Channel<()>,
+    priv native: Option<Thread<()>>,
+}
+
+HotplugWatcher : Drop {
+    fn drop(&mut self) {
+        self.stop.close()
+        self.events.close()
+    }
+}
+
+HotplugWatcher {
+    /// Wait for the next event or for the stream to finish. A terminal
+    /// libusb error is returned once after any queued events are delivered.
+    ///
+    /// ```
+    /// # use usb
+    /// fn next(stream: &usb.HotplugWatcher): Result<Option<usb.HotplugEvent>, usb.UsbError> {
+    ///     stream.next()
+    /// }
+    /// ```
+    fn next(&self): Result<Option<HotplugEvent>, UsbError> {
+        if let Option.Some(item) = self.events.recv() {
+            return Result.Ok(Option.Some(item))
+        }
+        if let Option.Some(reason) = self.terminal.recv() {
+            return Result.Err(reason)
+        }
+        Result.Ok(Option.None)
+    }
+
+    /// Stop the event pump and wait for callback deregistration and context
+    /// release. Dropping without closing also requests shutdown, without
+    /// waiting for the native thread.
+    ///
+    /// ```
+    /// # use usb
+    /// fn shutdown(stream: usb.HotplugWatcher) {
+    ///     stream.close()
+    /// }
+    /// ```
+    fn close(self) {
+        let mut owned = self
+        owned.stop.close()
+        let _ = owned.done.recv()
+        if let Option.Some(native) = owned.native.take() {
+            native.join()
+        }
+    }
+}
+
+Context {
+    /// Consume this context and watch device arrival and removal. Supported
+    /// on Linux or macOS with a hotplug-capable libusb; Windows and older
+    /// libusb installations return Unsupported.
+    ///
+    /// ```
+    /// # use usb
+    /// fn watching(context: usb.Context): Result<usb.HotplugWatcher, usb.UsbError> {
+    ///     context.watch_hotplug(usb.HotplugOptions.new())
+    /// }
+    /// ```
+    fn watch_hotplug(self, options: HotplugOptions): Result<HotplugWatcher, UsbError> {
+        if os != Os.Linux && os != Os.MacOs {
+            return Result.Err(UsbError.Unsupported)
+        }
+        let api = hotplug_symbols(&self.provider)?
+        let events = Channel<HotplugEvent>.bounded(64)
+        let ready = Channel<Result<(), UsbError>>.bounded(1)
+        let stop = Channel<()>.bounded(1)
+        let terminal = Channel<UsbError>.bounded(1)
+        let done = Channel<()>.bounded(1)
+        let ev = events.clone()
+        let rd = ready.clone()
+        let st = stop.clone()
+        let te = terminal.clone()
+        let dn = done.clone()
+        let native = thread.spawn(|| hotplug_thread(self, api, options, ev, st, rd, te, dn))
+        let watcher = HotplugWatcher { events, stop, terminal, done, native: Option.Some(native) }
+        match ready.recv() {
+            Option.Some(Result.Ok(())) => Result.Ok(watcher),
+            Option.Some(Result.Err(reason)) => {
+                watcher.close()
+                Result.Err(reason)
+            }
+            Option.None => {
+                watcher.close()
+                Result.Err(UsbError.Disconnected)
+            }
+        }
+    }
+}

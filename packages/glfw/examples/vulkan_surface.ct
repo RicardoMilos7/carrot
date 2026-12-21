@@ -1,0 +1,82 @@
+use std.dylib.Library
+use std.env.args
+
+use glfw.{ClientApi, GlfwError, Platform, Session, WindowId}
+
+priv struct Fixture {
+    library: Library,
+    instance: CPtr<CVoid>,
+    present: c fn(CPtr<CVoid>, CPtr<CVoid>): i32,
+    destroy: c fn(CPtr<CVoid>): i32,
+}
+
+Fixture : Drop {
+    fn drop(&mut self) {
+        unsafe { assert_eq((self.destroy)(self.instance), 0) }
+    }
+}
+
+fn main(): Result<()> {
+    let argv = args()
+    assert_eq(argv.len(), 3)
+    let mut glfw = unsafe { Session.open_path(argv[1].as_str(), Platform.Desktop)? }
+    let extensions = glfw.vulkan_extensions()?
+    let fixture = unsafe { open_fixture(argv[2].as_str(), extensions.as_slice())? }
+    let instance = unsafe { fixture.instance }
+    let present = unsafe { fixture.present }
+    let earlier = glfw.create_window(240, 160, "Earlier window", ClientApi.None, false)?
+    let window = glfw.create_window(240, 160, "Vulkan surface", ClientApi.None, false)?
+    // An error exit must release the surface, and closing a preceding window
+    // must not corrupt the borrow flag when it shifts the list.
+    let rejected: Result<(), GlfwError> = unsafe { glfw.with_vulkan_surface(window, instance, |session, surface| {
+            assert_eq(present(instance, surface.raw_handle()), 1)
+            assert(if let Result.Err(GlfwError.SurfaceActive) = session.close_window(window) { true } else { false })
+            let duplicate: Result<(), GlfwError> = session.with_vulkan_surface(
+                window,
+                instance,
+                |_, _| { Result.Ok(()) },
+            )
+            assert(if let Result.Err(GlfwError.SurfaceActive) = duplicate { true } else { false })
+            session.close_window(earlier)?
+            Result.Err(GlfwError.InvalidArgument)
+        }) }
+    assert(if let Result.Err(GlfwError.InvalidArgument) = rejected { true } else { false })
+    unsafe { glfw.with_vulkan_surface(window, instance, |session, surface| {
+            session.poll()?
+            assert_eq(present(instance, surface.raw_handle()), 1)
+            Result.Ok(())
+        })? }
+    glfw.close_window(window)?
+    assert(unsafe { try_surface(&mut glfw, window, instance) }.is_err())
+
+    let gl = glfw.create_window(240, 160, "OpenGL window", ClientApi.OpenGl, false)?
+    let wrong_api = unsafe { try_surface(&mut glfw, gl, instance) }
+    assert(if let Result.Err(GlfwError.VulkanWindow) = wrong_api { true } else { false })
+    glfw.close_window(gl)?
+    drop(fixture)
+    println("GLFW Vulkan surface: present support, scoped destruction and window guards")
+    Result.Ok(())
+}
+
+priv unsafe fn try_surface(glfw: &mut Session, id: WindowId, instance: CPtr<CVoid>): Result<(), GlfwError> {
+    glfw.with_vulkan_surface(id, instance, |_, _| { Result.Ok(()) })
+}
+
+priv unsafe fn open_fixture(path: str, extensions: [String]): Result<Fixture> {
+    let library = Library.open(path)?
+    let create = library.symbol("carrot_glfw_fixture_instance")? as c fn(CPtr<CPtr<CChar>>, u32): CPtr<CVoid>
+    let present = library.symbol("carrot_glfw_fixture_can_present")? as c fn(CPtr<CVoid>, CPtr<CVoid>): i32
+    let destroy = library.symbol("carrot_glfw_fixture_destroy")? as c fn(CPtr<CVoid>): i32
+    let mut names = List<CString>.with_capacity(extensions.len())
+    for name in extensions {
+        names.push(CString.from(name.as_str()))
+    }
+    let mut pointers = List<CPtr<CChar>>.with_capacity(names.len())
+    for i in 0..names.len() {
+        pointers.push(names[i].as_ptr())
+    }
+    assert(!pointers.is_empty())
+    let instance = create((&pointers[0]) as CPtr<CPtr<CChar>>, pointers.len() as u32)
+    assert(!instance.is_null())
+    Result.Ok(Fixture { library, instance, present, destroy })
+}

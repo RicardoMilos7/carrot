@@ -1,0 +1,1868 @@
+//! Bounded memory codecs, playback and streaming capture through miniaudio.
+priv use std.dylib.{Library, LibraryError}
+priv use std.target.{Os, os}
+
+priv use raw
+
+priv const MAX: usize = 8388608
+
+/// Native bridge errors. A failed codec call does not produce a valid result.
+///
+/// ```
+/// use miniaudio.{AudioError, Pcm}
+/// let bad = Pcm.new(48000, 0, List<f32>.new())
+/// assert(if let Result.Err(AudioError.InvalidArgument) = bad { true } else { false })
+/// ```
+error enum AudioError : Debug {
+    Library(String) "miniaudio bridge: {0}",
+    Version "unsupported miniaudio bridge ABI",
+    InvalidArgument "invalid sample count, sample rate or channel count",
+    Limit "miniaudio input or output exceeds the memory limit",
+    Native(i32, String) "miniaudio {0}: {1}",
+}
+
+/// Which device to open. Null is silent for playback and capture and needs no hardware.
+///
+/// ```
+/// use miniaudio.Backend
+/// assert_eq(Backend.Null, Backend.Null)
+/// ```
+enum Backend : Copy, Clone, Eq, Debug {
+    Default,
+    Null,
+}
+
+/// A second-order in-memory filter, independent of any audio device.
+///
+/// ```
+/// use miniaudio.Filter
+/// assert(Filter.LowPass != Filter.HighPass)
+/// ```
+enum Filter : Copy, Clone, Eq, Debug {
+    LowPass,
+    HighPass,
+}
+
+/// A native effect in a linear graph. Frequencies are in Hz, gain is in
+/// decibels, and delay length is in frames (not interleaved samples).
+/// Pass filters take (frequency, order). Notch takes (frequency, Q), and
+/// peak and shelf filters take (frequency, Q, gain). Delay takes (frames,
+/// decay); zero decay produces a pure delay, otherwise echoes attenuate by
+/// the decay factor each pass.
+///
+/// ```
+/// use miniaudio.Effect
+/// let smoothing = Effect.LowPass(1200.0, 2)
+/// assert(if let Effect.LowPass(_, _) = smoothing { true } else { false })
+/// ```
+enum Effect : Copy, Clone, Debug {
+    LowPass(f64, u32),
+    HighPass(f64, u32),
+    BandPass(f64, u32),
+    Notch(f64, f64),
+    Peak(f64, f64, f64),
+    LowShelf(f64, f64, f64),
+    HighShelf(f64, f64, f64),
+    Delay(u32, f64),
+}
+
+Effect {
+    priv fn native_spec(&self): raw.cma_effect_spec {
+        match *self {
+            Effect.LowPass(hz, order) => effect_spec(raw.CMA_FX_LOW_PASS as u32, hz, order),
+            Effect.HighPass(hz, order) => effect_spec(raw.CMA_FX_HIGH_PASS as u32, hz, order),
+            Effect.BandPass(hz, order) => effect_spec(raw.CMA_FX_BAND_PASS as u32, hz, order),
+            Effect.Notch(hz, q) => eq_spec(raw.CMA_FX_NOTCH as u32, hz, q, 0.0),
+            Effect.Peak(hz, q, db) => eq_spec(raw.CMA_FX_PEAK as u32, hz, q, db),
+            Effect.LowShelf(hz, q, db) => eq_spec(raw.CMA_FX_LOW_SHELF as u32, hz, q, db),
+            Effect.HighShelf(hz, q, db) => eq_spec(raw.CMA_FX_HIGH_SHELF as u32, hz, q, db),
+            Effect.Delay(frames, decay) => raw.cma_effect_spec {
+                kind: 8,
+                frequency: 0.0,
+                amount: frames,
+                q: 0.0,
+                gain: decay,
+            },
+        }
+    }
+}
+
+priv fn effect_spec(kind: u32, hz: f64, order: u32): raw.cma_effect_spec {
+    raw.cma_effect_spec { kind, frequency: hz, amount: order, q: 0.0, gain: 0.0 }
+}
+
+priv fn eq_spec(kind: u32, hz: f64, q: f64, db: f64): raw.cma_effect_spec {
+    raw.cma_effect_spec { kind, frequency: hz, amount: 0, q, gain: db }
+}
+
+/// A processing stage in a routed effect graph. A splitter duplicates its
+/// entire interleaved stream onto two buses, numbered 0 and 1.
+///
+/// ```
+/// use miniaudio.{Effect, EffectNode}
+/// let stages = [EffectNode.Split, EffectNode.Process(Effect.Delay(100, 0.6))]
+/// assert_eq(stages.len(), 2)
+/// ```
+enum EffectNode : Copy, Clone, Debug {
+    Process(Effect),
+    Split,
+}
+
+EffectNode {
+    priv fn native_spec(&self): raw.cma_effect_spec {
+        match *self {
+            EffectNode.Process(effect) => effect.native_spec(),
+            EffectNode.Split => raw.cma_effect_spec {
+                kind: raw.CMA_FX_SPLIT as u32,
+                amount: 0,
+                frequency: 0.0,
+                q: 0.0,
+                gain: 0.0,
+            },
+        }
+    }
+}
+
+/// Normalized coefficients of a second-order filter with feedback. The
+/// transfer function denominator is `1 + a1*z^-1 + a2*z^-2`.
+///
+/// ```
+/// use miniaudio.Biquad
+/// let identity = Biquad.new(1.0, 0.0, 0.0, 0.0, 0.0)
+/// assert(identity.is_ok())
+/// ```
+struct Biquad : Copy, Clone, Debug {
+    priv b0: f32,
+    priv b1: f32,
+    priv b2: f32,
+    priv a1: f32,
+    priv a2: f32,
+}
+
+Biquad {
+    /// Validate finite feedforward coefficients in [−8, 8] and both feedback
+    /// poles strictly within radius 0.999 after converting to f32.
+    ///
+    /// ```
+    /// use miniaudio.Biquad
+    /// assert(Biquad.new(0.5, 0.0, 0.0, -0.5, 0.0).is_ok())
+    /// assert(Biquad.new(1.0, 0.0, 0.0, -1.0, 0.0).is_err())
+    /// ```
+    fn new(b0: f32, b1: f32, b2: f32, a1: f32, a2: f32): Result<Biquad, AudioError> {
+        let radius: f64 = 0.999
+        let p = a1 as f64 / radius
+        let q = a2 as f64 / (radius * radius)
+        if !(
+            b0 >= -8.0
+                && b0 <= 8.0
+                && b1 >= -8.0
+                && b1 <= 8.0
+                && b2 >= -8.0
+                && b2 <= 8.0
+                && q > -1.0
+                && q < 1.0
+                && 1.0 + p + q > 0.0
+                && 1.0 - p + q > 0.0
+        ) {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        Result.Ok(Biquad { b0, b1, b2, a1, a2 })
+    }
+
+    priv fn native_spec(&self): raw.cma_biquad_spec {
+        raw.cma_biquad_spec { b0: self.b0, b1: self.b1, b2: self.b2, a1: self.a1, a2: self.a2 }
+    }
+}
+
+/// A routed stage that admits both ordinary effects and custom biquads.
+///
+/// ```
+/// use miniaudio.{Biquad, EffectStage}
+/// let filter = Biquad.new(0.5, 0.0, 0.0, -0.5, 0.0).unwrap()
+/// let stage = EffectStage.Custom(filter)
+/// assert(if let EffectStage.Custom(_) = stage { true } else { false })
+/// ```
+enum EffectStage : Copy, Clone, Debug {
+    Standard(EffectNode),
+    Custom(Biquad),
+}
+
+/// Where a route gets samples. Node indices are zero-based; only splitters
+/// have an output bus other than 0.
+///
+/// ```
+/// use miniaudio.EffectSource
+/// let wet_signal = EffectSource.Node(1, 0)
+/// assert(if let EffectSource.Node(1, 0) = wet_signal { true } else { false })
+/// ```
+enum EffectSource : Copy, Clone, Debug {
+    Input,
+    Node(usize, u32),
+}
+
+/// Where a route sends samples. Multiple routes to the same target are mixed.
+///
+/// ```
+/// use miniaudio.EffectTarget
+/// let master = EffectTarget.Output
+/// assert(if let EffectTarget.Output = master { true } else { false })
+/// ```
+enum EffectTarget : Copy, Clone, Debug {
+    Node(usize),
+    Output,
+}
+
+/// A forward connection and its gain, from 0 to 1 inclusive.
+///
+/// ```
+/// use miniaudio.{EffectRoute, EffectSource, EffectTarget}
+/// let dry = EffectRoute.new(EffectSource.Node(0, 0), EffectTarget.Output, gain: 0.75)
+/// assert_eq(dry.gain, 0.75 as f32)
+/// ```
+struct EffectRoute : Copy, Clone, Debug {
+    source: EffectSource,
+    target: EffectTarget,
+    gain: f32,
+}
+
+EffectRoute {
+    /// Connect a bus or the input signal to a graph node or the output.
+    ///
+    /// ```
+    /// use miniaudio.{EffectRoute, EffectSource, EffectTarget}
+    /// let input = EffectRoute.new(EffectSource.Input, EffectTarget.Node(0))
+    /// assert_eq(input.gain, 1.0 as f32)
+    /// ```
+    fn new(source: EffectSource, target: EffectTarget, gain: f32 = 1.0): EffectRoute {
+        EffectRoute { source, target, gain }
+    }
+
+    priv fn native_route(&self, count: usize): Result<raw.cma_effect_route, AudioError> {
+        let (source, bus) = match self.source {
+            EffectSource.Input => (0 as u32, 0 as u32),
+            EffectSource.Node(index, bus) => {
+                if index >= count {
+                    return Result.Err(AudioError.InvalidArgument)
+                }
+                (index as u32 + 1, bus)
+            }
+        }
+        let destination = match self.target {
+            EffectTarget.Output => count as u32 + 1,
+            EffectTarget.Node(index) => {
+                if index >= count {
+                    return Result.Err(AudioError.InvalidArgument)
+                }
+                index as u32 + 1
+            }
+        }
+        Result.Ok(raw.cma_effect_route { source, bus, destination, gain: self.gain })
+    }
+}
+
+/// A routed graph uses the same synchronous processing API as a linear chain.
+///
+/// ```
+/// use miniaudio.{AudioError, EffectGraph}
+/// fn mix(graph: &mut EffectGraph, input: [f32], output: &mut List<f32>): Result<(), AudioError> {
+///     graph.process_into(input, output)
+/// }
+/// ```
+type EffectGraph = EffectChain
+
+/// Sample rate, channel count, and owned interleaved float samples.
+///
+/// ```
+/// use miniaudio.Pcm
+/// let pcm = Pcm.new(48000, 1, List.from([0.0 as f32, 0.5])).unwrap()
+/// assert_eq(pcm.frames(), 2)
+/// ```
+struct Pcm {
+    priv rate: u32,
+    priv channels: u32,
+    priv samples: List<f32>,
+}
+
+priv fn valid_format(channels: u32, rate: u32): bool {
+    channels >= 1 && channels <= 8 && rate >= 8000 && rate <= 192000
+}
+
+Pcm {
+    /// Validates shape, finite sample values and interleaving before taking ownership.
+    ///
+    /// ```
+    /// use miniaudio.Pcm
+    /// assert(Pcm.new(48000, 2, List.from([0.0 as f32])).is_err())
+    /// ```
+    fn new(rate: u32, channels: u32, samples: List<f32>): Result<Pcm, AudioError> {
+        if !valid_format(channels, rate) || samples.len() % channels as usize != 0 {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        if samples.len() > MAX {
+            return Result.Err(AudioError.Limit)
+        }
+        for sample in samples.as_slice() {
+            if !sample.is_finite() {
+                return Result.Err(AudioError.InvalidArgument)
+            }
+        }
+        Result.Ok(Pcm { rate, channels, samples })
+    }
+
+    /// Fill a bounded PCM buffer with a Carrot closure before opening a device.
+    /// The realtime thread then reads only the resulting immutable sample copy.
+    ///
+    /// ```
+    /// use miniaudio.Pcm
+    /// let pcm = Pcm.generate(48000, 2, 4, |frame, channel| {
+    ///     if frame == 0 && channel == 0 { 0.5 } else { 0.0 }
+    /// }).unwrap()
+    /// assert_eq(pcm.samples()[0], 0.5 as f32)
+    /// ```
+    fn generate<F: Fn(usize, u32): f32>(rate: u32, channels: u32, frames: usize, sample: F): Result<Pcm, AudioError> {
+        if !valid_format(channels, rate) {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        if frames > MAX / channels as usize {
+            return Result.Err(AudioError.Limit)
+        }
+        let mut data = List<f32>.with_capacity(frames * channels as usize)
+        for i in 0..frames {
+            for j in 0..channels {
+                data.push(sample(i, j))
+            }
+        }
+        Pcm.new(rate, channels, data)
+    }
+
+    /// The number of interleaved frames, regardless of channel count.
+    ///
+    /// ```
+    /// use miniaudio.Pcm
+    /// let pcm = Pcm.new(48000, 2, List.from([0.0 as f32, 0.5])).unwrap()
+    /// assert_eq(pcm.frames(), 1)
+    /// ```
+    fn frames(&self): usize {
+        self.samples.len() / self.channels as usize
+    }
+
+    /// Source PCM sample rate in frames per second.
+    ///
+    /// ```
+    /// use miniaudio.Pcm
+    /// assert_eq(Pcm.new(44100, 1, List<f32>.new()).unwrap().rate(), 44100)
+    /// ```
+    fn rate(&self): u32 {
+        self.rate
+    }
+
+    /// Number of channels in each interleaved frame.
+    ///
+    /// ```
+    /// use miniaudio.Pcm
+    /// assert_eq(Pcm.new(44100, 2, List<f32>.new()).unwrap().channels(), 2)
+    /// ```
+    fn channels(&self): u32 {
+        self.channels
+    }
+
+    /// Borrow the samples without copying.
+    ///
+    /// ```
+    /// use miniaudio.Pcm
+    /// let pcm = Pcm.new(48000, 2, List.from([0.0 as f32, 0.5])).unwrap()
+    /// assert_eq(pcm.samples()[1], 0.5 as f32)
+    /// ```
+    fn samples(&self): [f32] {
+        self.samples.as_slice()
+    }
+}
+
+priv fn library_error(failure: LibraryError): AudioError {
+    AudioError.Library(format("{failure}"))
+}
+
+priv struct Native {
+    library: Library,
+    error_description: c fn(i32): CPtr<CChar>,
+    error_name: c fn(i32): CPtr<CChar>,
+    decode: c fn(CPtr<CVoid>, usize, u32, u32, CPtr<f32>, u64, CPtr<u64>): i32,
+    encode: c fn(CPtr<f32>, u64, u32, u32, CPtr<u8>, usize, CPtr<usize>): i32,
+    play: c fn(CPtr<f32>, u64, u32, u32, u8, CPtr<CPtr<raw.cma_player>>): i32,
+    consumed: c fn(CPtr<raw.cma_player>): u64,
+    close: c fn(CPtr<raw.cma_player>),
+}
+
+Native {
+    priv unsafe fn load(library: Library): Result<Native, AudioError> {
+        let version = library.symbol("cma_abi").map_err(library_error)? as c fn(): i32
+        if version() != 1 {
+            return Result.Err(AudioError.Version)
+        }
+        let error_description = library.symbol("cma_error").map_err(library_error)? as c fn(i32): CPtr<CChar>
+        let error_name = match library.symbol("cma_error_name") {
+            Result.Ok(symbol) => symbol as c fn(i32): CPtr<CChar>,
+            Result.Err(_) => CPtr<CVoid>.null() as c fn(i32): CPtr<CChar>,
+        }
+        let decode = library.symbol("cma_decode_f32").map_err(library_error)? as c fn(
+            CPtr<CVoid>,
+            usize,
+            u32,
+            u32,
+            CPtr<f32>,
+            u64,
+            CPtr<u64>,
+        ): i32
+        let encode = library.symbol("cma_encode_wav_f32").map_err(library_error)? as c fn(
+            CPtr<f32>,
+            u64,
+            u32,
+            u32,
+            CPtr<u8>,
+            usize,
+            CPtr<usize>,
+        ): i32
+        let play = library.symbol("cma_play_f32").map_err(library_error)? as c fn(
+            CPtr<f32>,
+            u64,
+            u32,
+            u32,
+            u8,
+            CPtr<CPtr<raw.cma_player>>,
+        ): i32
+        let consumed = library.symbol("cma_frames_played").map_err(library_error)? as c fn(CPtr<raw.cma_player>): u64
+        let close = library.symbol("cma_player_close").map_err(library_error)? as c fn(CPtr<raw.cma_player>)
+        Result.Ok(Native { library, error_description, error_name, decode, encode, play, consumed, close })
+    }
+
+    priv unsafe fn check(&self, status: i32): Result<(), AudioError> {
+        if status == 0 {
+            return Result.Ok(())
+        }
+        let text = (self.error_description)(status)
+        let detail = if text.is_null() { "".to_string() } else { CStr.to_string(text) }
+        if !(self.error_name as CPtr<CVoid>).is_null() {
+            let code = (self.error_name)(status)
+            if !code.is_null() {
+                let name = CStr.to_string(code)
+                return Result.Err(AudioError.Native(status, format("{name}: {detail}")))
+            }
+        }
+        Result.Err(AudioError.Native(status, detail))
+    }
+}
+
+/// A loaded miniaudio native bridge. See the package's `native/bridge.c`.
+///
+/// ```
+/// use miniaudio.Audio
+/// assert(unsafe { Audio.open_path("relative") }.is_err())
+/// ```
+struct Audio {
+    priv native: Shared<Native>,
+}
+
+Audio {
+    /// Loads the system-installed Carrot miniaudio bridge. Missing libraries return a typed error.
+    ///
+    /// ```
+    /// use miniaudio.Audio
+    /// let backend = Audio.open()
+    /// if let Result.Err(failure) = backend { let _ = format("{failure}") }
+    /// ```
+    fn open(): Result<Audio, AudioError> {
+        let name = match os {
+            Os.Windows => "carrot_miniaudio.dll",
+            Os.MacOs => "libcarrot_miniaudio.dylib",
+            _ => "libcarrot_miniaudio.so",
+        }
+        let library = Library.open_system(name).map_err(library_error)?
+        unsafe { Result.Ok(Audio { native: Shared.new(Native.load(library)?) }) }
+    }
+
+    /// The supplied absolute path must identify a trusted build of `native/bridge.c`.
+    ///
+    /// ```
+    /// use miniaudio.Audio
+    /// assert(unsafe { Audio.open_path("../untrusted") }.is_err())
+    /// ```
+    unsafe fn open_path(path: str): Result<Audio, AudioError> {
+        let library = Library.open(path).map_err(library_error)?
+        Result.Ok(Audio { native: Shared.new(Native.load(library)?) })
+    }
+
+    /// Decode WAV or FLAC and convert to the requested PCM configuration, up to max_frames.
+    /// Oversized inputs and outputs are rejected, not truncated.
+    ///
+    /// ```
+    /// use miniaudio.Audio
+    /// if let Result.Ok(audio) = Audio.open() {
+    ///     let empty = List<u8>.new()
+    ///     assert(audio.decode(empty.as_slice(), 48000, 1, 16).is_err())
+    /// }
+    /// ```
+    fn decode(&self, data: [u8], rate: u32, channels: u32, max_frames: usize): Result<Pcm, AudioError> {
+        if !valid_format(channels, rate) || data.is_empty() || max_frames == 0 {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        if data.len() > MAX || max_frames > MAX / channels as usize {
+            return Result.Err(AudioError.Limit)
+        }
+        let mut samples = List<f32>.new()
+        samples.resize(max_frames * channels as usize, 0.0)
+        let mut read: u64 = 0
+        unsafe {
+            let native = self.native.get()
+            let status = (native.decode)(
+                (&data[0]) as CPtr<CVoid>,
+                data.len(),
+                channels,
+                rate,
+                (&mut samples[0]) as CPtr<f32>,
+                max_frames as u64,
+                (&mut read) as CPtr<u64>,
+            )
+            native.check(status)?
+        }
+        if read > max_frames as u64 {
+            return Result.Err(AudioError.Limit)
+        }
+        samples.truncate(read as usize * channels as usize)
+        Pcm.new(rate, channels, samples)
+    }
+
+    /// Open an owned WAV or FLAC memory decoder for incremental reads. The
+    /// decoder takes a private copy of at most 8 MiB of encoded data and
+    /// converts to the requested rate and channel count without a device.
+    ///
+    /// ```
+    /// use miniaudio.{Audio, AudioError, Decoder}
+    /// fn open_stereo(audio: &Audio, encoded: [u8]): Result<Decoder, AudioError> {
+    ///     audio.decoder(encoded, 48000, 2)
+    /// }
+    /// ```
+    fn decoder(&self, data: [u8], rate: u32, channels: u32): Result<Decoder, AudioError> {
+        if !valid_format(channels, rate) || data.is_empty() {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        if data.len() > MAX {
+            return Result.Err(AudioError.Limit)
+        }
+        unsafe {
+            let native = self.native.get()
+            let open = native.library.symbol("cma_decoder_open").map_err(library_error)? as c fn(
+                CPtr<CVoid>,
+                usize,
+                u32,
+                u32,
+                CPtr<CPtr<raw.cma_decoder>>,
+            ): i32
+            let read = native.library.symbol("cma_decoder_read").map_err(library_error)? as DecoderRead
+            let rewind = native.library.symbol("cma_decoder_rewind").map_err(library_error)? as DecoderRewind
+            let close = native.library.symbol("cma_decoder_close").map_err(library_error)? as DecoderClose
+            let mut handle = CPtr<raw.cma_decoder>.null()
+            native.check(
+                open(
+                    (&data[0]) as CPtr<CVoid>,
+                    data.len(),
+                    channels,
+                    rate,
+                    (&mut handle) as CPtr<CPtr<raw.cma_decoder>>,
+                ),
+            )?
+            if handle.is_null() {
+                return Result.Err(AudioError.Native(-1, "null decoder handle".to_string()))
+            }
+            Result.Ok(
+                Decoder {
+                    native: self.native.clone(),
+                    handle,
+                    rate,
+                    channels,
+                    read_native: read,
+                    rewind_native: rewind,
+                    close,
+                },
+            )
+        }
+    }
+
+    /// Encode IEEE-float WAV from interleaved PCM without a device or file.
+    ///
+    /// ```
+    /// use miniaudio.{Audio, Pcm}
+    /// if let Result.Ok(audio) = Audio.open() {
+    ///     let pcm = Pcm.new(48000, 1, List.from([0.0 as f32, 0.5])).unwrap()
+    ///     assert(audio.encode_wav(&pcm).is_ok())
+    /// }
+    /// ```
+    fn encode_wav(&self, pcm: &Pcm): Result<List<u8>, AudioError> {
+        if pcm.frames() == 0 {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        let mut bytes = List<u8>.new()
+        let capacity = pcm.samples.len() * 4 + 256
+        bytes.resize(capacity, 0)
+        let mut length: usize = 0
+        unsafe {
+            let native = self.native.get()
+            let status = (native.encode)(
+                (&pcm.samples[0]) as CPtr<f32>,
+                pcm.frames() as u64,
+                pcm.channels,
+                pcm.rate,
+                (&mut bytes[0]) as CPtr<u8>,
+                capacity,
+                (&mut length) as CPtr<usize>,
+            )
+            native.check(status)?
+        }
+        if length > capacity {
+            return Result.Err(AudioError.Limit)
+        }
+        bytes.truncate(length)
+        Result.Ok(bytes)
+    }
+
+    /// Losslessly encode interleaved PCM16 when the optional FLAC encoder was built.
+    ///
+    /// ```
+    /// use miniaudio.Audio
+    /// if let Result.Ok(audio) = Audio.open() {
+    ///     let samples = List.from([0 as i16, 16384, -16384])
+    ///     assert(audio.encode_flac_pcm16(samples.as_slice(), 48000, 2).is_err())
+    /// }
+    /// ```
+    fn encode_flac_pcm16(&self, pcm: [i16], rate: u32, channels: u32): Result<List<u8>, AudioError> {
+        if !valid_format(channels, rate) || pcm.is_empty() || pcm.len() % channels as usize != 0 {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        if pcm.len() > MAX {
+            return Result.Err(AudioError.Limit)
+        }
+        let mut bytes = List<u8>.new()
+        let capacity = pcm.len() * 4 + 16384
+        bytes.resize(capacity, 0)
+        let mut length: usize = 0
+        unsafe {
+            let native = self.native.get()
+            let encode = native.library.symbol("cma_encode_flac_pcm16").map_err(library_error)? as c fn(
+                CPtr<i16>,
+                u64,
+                u32,
+                u32,
+                CPtr<u8>,
+                usize,
+                CPtr<usize>,
+            ): i32
+            let status = encode(
+                (&pcm[0]) as CPtr<i16>,
+                (pcm.len() / channels as usize) as u64,
+                channels,
+                rate,
+                (&mut bytes[0]) as CPtr<u8>,
+                capacity,
+                (&mut length) as CPtr<usize>,
+            )
+            native.check(status)?
+        }
+        if length > capacity {
+            return Result.Err(AudioError.Limit)
+        }
+        bytes.truncate(length)
+        Result.Ok(bytes)
+    }
+
+    /// Open the default input device or explicitly select silent Null input.
+    /// The bounded queue keeps older frames in order and counts newer frames
+    /// it cannot enqueue. Close the stream by dropping its sole owner.
+    ///
+    /// ```
+    /// use miniaudio.{Audio, Backend}
+    /// if let Result.Ok(audio) = Audio.open() {
+    ///     assert(audio.capture(48000, 2, 0, Backend.Null).is_err())
+    /// }
+    /// ```
+    fn capture(&self, rate: u32, channels: u32, capacity_frames: usize, backend: Backend = Backend.Default): Result<
+        Capture,
+        AudioError,
+    > {
+        if !valid_format(channels, rate) || capacity_frames == 0 {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        if capacity_frames > MAX / channels as usize {
+            return Result.Err(AudioError.Limit)
+        }
+        unsafe {
+            let native = self.native.get()
+            let library = &native.library
+            let start = library.symbol("cma_capture_start").map_err(library_error)? as c fn(
+                u32,
+                u32,
+                u32,
+                u8,
+                CPtr<CPtr<raw.cma_capture>>,
+            ): i32
+            let read_native = library.symbol("cma_capture_read").map_err(library_error)? as CaptureRead
+            let dropped = library.symbol("cma_capture_dropped").map_err(library_error)? as CaptureDropped
+            let close = library.symbol("cma_capture_close").map_err(library_error)? as CaptureClose
+            let mut handle = CPtr<raw.cma_capture>.null()
+            let status = start(
+                capacity_frames as u32,
+                channels,
+                rate,
+                if backend == Backend.Null { 1 } else { 0 },
+                (&mut handle) as CPtr<CPtr<raw.cma_capture>>,
+            )
+            native.check(status)?
+            if handle.is_null() {
+                return Result.Err(AudioError.Native(-1, "null capture handle".to_string()))
+            }
+            Result.Ok(Capture { native: self.native.clone(), handle, rate, channels, read_native, dropped, close })
+        }
+    }
+
+    /// Resample and remix interleaved PCM to the requested rate and channels.
+    /// The output limit is checked before conversion; there is no truncation.
+    ///
+    /// ```
+    /// use miniaudio.{Audio, AudioError, Pcm}
+    /// fn stereo(audio: &Audio, pcm: &Pcm): Result<Pcm, AudioError> {
+    ///     audio.convert(pcm, rate: 48000, channels: 2, max_frames: 48000)
+    /// }
+    /// ```
+    fn convert(&self, pcm: &Pcm, rate: u32, channels: u32, max_frames: usize): Result<Pcm, AudioError> {
+        if !valid_format(channels, rate) || max_frames == 0 {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        if max_frames > MAX / channels as usize {
+            return Result.Err(AudioError.Limit)
+        }
+        let mut output = List<f32>.new()
+        if pcm.frames() == 0 {
+            return Pcm.new(rate, channels, output)
+        }
+        output.resize(max_frames * channels as usize, 0.0)
+        let mut frames: u64 = 0
+        unsafe {
+            let native = self.native.get()
+            let function = native.library.symbol("cma_convert_f32").map_err(library_error)? as c fn(
+                CPtr<f32>,
+                u64,
+                u32,
+                u32,
+                CPtr<f32>,
+                u64,
+                u32,
+                u32,
+                CPtr<u64>,
+            ): i32
+            let status = function(
+                (&pcm.samples[0]) as CPtr<f32>,
+                pcm.frames() as u64,
+                pcm.channels,
+                pcm.rate,
+                (&mut output[0]) as CPtr<f32>,
+                max_frames as u64,
+                channels,
+                rate,
+                (&mut frames) as CPtr<u64>,
+            )
+            native.check(status)?
+        }
+        if frames > max_frames as u64 {
+            return Result.Err(AudioError.Limit)
+        }
+        output.truncate(frames as usize * channels as usize)
+        Pcm.new(rate, channels, output)
+    }
+
+    /// Apply a low-pass or high-pass filter to complete PCM without a device.
+    /// Cutoff is in Hz and must be below half the sample rate. Filter state is
+    /// initialized for this buffer; independent calls are not a streaming filter.
+    ///
+    /// ```
+    /// use miniaudio.{Audio, AudioError, Filter, Pcm}
+    /// fn smooth(audio: &Audio, pcm: &Pcm): Result<Pcm, AudioError> {
+    ///     audio.filter(pcm, Filter.LowPass, 1200.0)
+    /// }
+    /// ```
+    fn filter(&self, pcm: &Pcm, mode: Filter, cutoff: f64, q: f64 = 0.7071067811865476): Result<Pcm, AudioError> {
+        if !(cutoff > 0.0 && cutoff < pcm.rate as f64 / 2.0 && q >= 0.01 && q <= 20.0) {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        let mut output = List<f32>.new()
+        if pcm.frames() == 0 {
+            return Pcm.new(pcm.rate, pcm.channels, output)
+        }
+        output.resize(pcm.samples.len(), 0.0)
+        unsafe {
+            let native = self.native.get()
+            let function = native.library.symbol("cma_filter_f32").map_err(library_error)? as c fn(
+                CPtr<f32>,
+                u64,
+                u32,
+                u32,
+                CPtr<f32>,
+                u8,
+                f64,
+                f64,
+            ): i32
+            let status = function(
+                (&pcm.samples[0]) as CPtr<f32>,
+                pcm.frames() as u64,
+                pcm.channels,
+                pcm.rate,
+                (&mut output[0]) as CPtr<f32>,
+                if mode == Filter.HighPass { 1 } else { 0 },
+                cutoff,
+                q,
+            )
+            native.check(status)?
+        }
+        Pcm.new(pcm.rate, pcm.channels, output)
+    }
+
+    /// Build a synchronous graph of up to eight effects in signal-flow order.
+    /// No audio device is opened. Reuse the returned graph across PCM blocks
+    /// so filters and delay lines preserve their history.
+    ///
+    /// ```
+    /// use miniaudio.{Audio, AudioError, Effect, EffectChain}
+    /// fn smooth(audio: &Audio): Result<EffectChain, AudioError> {
+    ///     let filters = [Effect.LowPass(1200.0, 2), Effect.Delay(4800, 0.4)]
+    ///     audio.effect_chain(48000, 2, filters[0..2])
+    /// }
+    /// ```
+    fn effect_chain(&self, rate: u32, channels: u32, effects: [Effect]): Result<EffectChain, AudioError> {
+        if !valid_format(channels, rate) {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        if effects.len() > raw.CMA_FX_MAX as usize {
+            return Result.Err(AudioError.Limit)
+        }
+        let mut specs = List<raw.cma_effect_spec>.with_capacity(effects.len())
+        for effect in effects {
+            specs.push(effect.native_spec())
+        }
+        unsafe {
+            let native = self.native.get()
+            let open = native.library.symbol("cma_effect_open").map_err(library_error)? as c fn(
+                u32,
+                u32,
+                CPtr<raw.cma_effect_spec>,
+                u32,
+                CPtr<CPtr<raw.cma_effect_chain>>,
+            ): i32
+            let process = native.library.symbol("cma_effect_process").map_err(library_error)? as EffectProcess
+            let close = native.library.symbol("cma_effect_close").map_err(library_error)? as EffectClose
+            let mut handle = CPtr<raw.cma_effect_chain>.null()
+            let config = if specs.is_empty() {
+                CPtr<raw.cma_effect_spec>.null()
+            } else {
+                (&specs[0]) as CPtr<raw.cma_effect_spec>
+            }
+            native.check(
+                open(rate, channels, config, specs.len() as u32, (&mut handle) as CPtr<CPtr<raw.cma_effect_chain>>),
+            )?
+            if handle.is_null() {
+                return Result.Err(AudioError.Native(-1, "null effect graph handle".to_string()))
+            }
+            Result.Ok(EffectChain { native: self.native.clone(), handle, rate, channels, run_native: process, close })
+        }
+    }
+
+    /// Build a bounded routed graph. Node-to-node routes must go forward in
+    /// index order. Connect each output bus exactly once and use a splitter
+    /// to fan out; inputs automatically sum their routes. Gain is linear.
+    ///
+    /// ```
+    /// use miniaudio.{Audio, AudioError, EffectGraph, EffectNode, EffectRoute, EffectSource, EffectTarget}
+    /// fn fade(audio: &Audio): Result<EffectGraph, AudioError> {
+    ///     let direct: [EffectNode; 0] = []
+    ///     let route = [EffectRoute.new(EffectSource.Input, EffectTarget.Output, gain: 0.5)]
+    ///     audio.effect_graph(48000, 2, direct[0..0], route[0..1])
+    /// }
+    /// ```
+    fn effect_graph(&self, rate: u32, channels: u32, nodes: [EffectNode], routes: [EffectRoute]): Result<
+        EffectGraph,
+        AudioError,
+    > {
+        validate_graph_size(rate, channels, nodes.len(), routes.len())?
+        let mut specs = List<raw.cma_effect_spec>.with_capacity(nodes.len())
+        for node in nodes {
+            specs.push(node.native_spec())
+        }
+        let empty: [raw.cma_biquad_spec; 0] = []
+        self.open_effect_graph(rate, channels, specs.as_slice(), routes, empty[0..0])
+    }
+
+    /// Build a forward-only graph with custom and standard effects. The
+    /// routing and block-processing rules are the same as `effect_graph`.
+    ///
+    /// ```
+    /// use miniaudio.{Audio, AudioError, Biquad, EffectGraph, EffectRoute, EffectSource, EffectStage, EffectTarget}
+    /// fn render_filter(audio: &Audio): Result<EffectGraph, AudioError> {
+    ///     let coeffs = Biquad.new(0.5, 0.0, 0.0, -0.5, 0.0)?
+    ///     let nodes = [EffectStage.Custom(coeffs)]
+    ///     let routes = [
+    ///         EffectRoute.new(EffectSource.Input, EffectTarget.Node(0)),
+    ///         EffectRoute.new(EffectSource.Node(0, 0), EffectTarget.Output),
+    ///     ]
+    ///     audio.effect_graph_with_biquads(48000, 2, nodes[0..1], routes[0..2])
+    /// }
+    /// ```
+    fn effect_graph_with_biquads(
+        &self,
+        rate: u32,
+        channels: u32,
+        nodes: [EffectStage],
+        routes: [EffectRoute],
+    ): Result<EffectGraph, AudioError> {
+        validate_graph_size(rate, channels, nodes.len(), routes.len())?
+        let mut specs = List<raw.cma_effect_spec>.with_capacity(nodes.len())
+        let mut biquads = List<raw.cma_biquad_spec>.new()
+        for node in nodes {
+            let config = match node {
+                EffectStage.Standard(effect) => effect.native_spec(),
+                EffectStage.Custom(filter) => {
+                    let index = biquads.len() as u32
+                    biquads.push(filter.native_spec())
+                    raw.cma_effect_spec {
+                        kind: raw.CMA_FX_BIQUAD as u32,
+                        amount: index,
+                        frequency: 0.0,
+                        q: 0.0,
+                        gain: 0.0,
+                    }
+                }
+            }
+            specs.push(config)
+        }
+        self.open_effect_graph(rate, channels, specs.as_slice(), routes, biquads.as_slice())
+    }
+
+    priv fn open_effect_graph(
+        &self,
+        rate: u32,
+        channels: u32,
+        specs: [raw.cma_effect_spec],
+        routes: [EffectRoute],
+        biquads: [raw.cma_biquad_spec],
+    ): Result<EffectGraph, AudioError> {
+        let mut connections = List<raw.cma_effect_route>.with_capacity(routes.len())
+        for route in routes {
+            connections.push(route.native_route(specs.len())?)
+        }
+        unsafe {
+            let native = self.native.get()
+            let process = native.library.symbol("cma_effect_process").map_err(library_error)? as EffectProcess
+            let close = native.library.symbol("cma_effect_close").map_err(library_error)? as EffectClose
+            let mut handle = CPtr<raw.cma_effect_chain>.null()
+            let config = if specs.is_empty() {
+                CPtr<raw.cma_effect_spec>.null()
+            } else {
+                (&specs[0]) as CPtr<raw.cma_effect_spec>
+            }
+            let edges = (&connections[0]) as CPtr<raw.cma_effect_route>
+            let output = (&mut handle) as CPtr<CPtr<raw.cma_effect_chain>>
+            let status = if biquads.is_empty() {
+                // Older bridges need not export the additive biquad entry point.
+                let open = native.library.symbol("cma_effect_graph_open").map_err(library_error)? as c fn(
+                    u32,
+                    u32,
+                    CPtr<raw.cma_effect_spec>,
+                    u32,
+                    CPtr<raw.cma_effect_route>,
+                    u32,
+                    CPtr<CPtr<raw.cma_effect_chain>>,
+                ): i32
+                open(rate, channels, config, specs.len() as u32, edges, connections.len() as u32, output)
+            } else {
+                let open = native.library.symbol("cma_effect_graph_open_biquads").map_err(library_error)? as c fn(
+                    u32,
+                    u32,
+                    CPtr<raw.cma_effect_spec>,
+                    u32,
+                    CPtr<raw.cma_effect_route>,
+                    u32,
+                    CPtr<raw.cma_biquad_spec>,
+                    u32,
+                    CPtr<CPtr<raw.cma_effect_chain>>,
+                ): i32
+                open(
+                    rate,
+                    channels,
+                    config,
+                    specs.len() as u32,
+                    edges,
+                    connections.len() as u32,
+                    (&biquads[0]) as CPtr<raw.cma_biquad_spec>,
+                    biquads.len() as u32,
+                    output,
+                )
+            }
+            native.check(status)?
+            if handle.is_null() {
+                return Result.Err(AudioError.Native(-1, "null routed effect graph handle".to_string()))
+            }
+            Result.Ok(EffectChain { native: self.native.clone(), handle, rate, channels, run_native: process, close })
+        }
+    }
+
+    /// Open an owned output stream with an empty, bounded queue. To queue
+    /// audio before starting the device, use `stream_prefilled` instead.
+    ///
+    /// ```
+    /// use miniaudio.{Audio, AudioError, Backend, PlaybackStream}
+    /// fn silent_stream(audio: &Audio): Result<PlaybackStream, AudioError> {
+    ///     audio.stream(48000, 2, 2048, Backend.Null)
+    /// }
+    /// ```
+    fn stream(
+        &self,
+        rate: u32,
+        channels: u32,
+        capacity_frames: usize,
+        backend: Backend = Backend.Default,
+    ): Result<PlaybackStream, AudioError> {
+        let empty: [f32; 0] = []
+        self.stream_prefilled(rate, channels, capacity_frames, empty[0..0], backend)
+    }
+
+    /// Copy the initial interleaved frames into the queue before starting the
+    /// device. Use `write` on the owner thread to keep the queue filled.
+    ///
+    /// ```
+    /// use miniaudio.{Audio, AudioError, Backend, PlaybackStream}
+    /// fn silent_stream(audio: &Audio, initial: [f32]): Result<PlaybackStream, AudioError> {
+    ///     audio.stream_prefilled(48000, 2, 2048, initial, Backend.Null)
+    /// }
+    /// ```
+    fn stream_prefilled(
+        &self,
+        rate: u32,
+        channels: u32,
+        capacity_frames: usize,
+        initial: [f32],
+        backend: Backend = Backend.Default,
+    ): Result<PlaybackStream, AudioError> {
+        self.start_stream(rate, channels, capacity_frames, initial, backend, StreamFormat.Direct)
+    }
+
+    /// Open a mono device fed by a queue of fixed-width input frames. The
+    /// callback selects one sample per frame, optionally flipping its sign.
+    /// Pass a plan from `std.realtime.project_pcm`; no user function runs
+    /// on the audio thread. Queue sizes and writes count input frames.
+    ///
+    /// ```
+    /// use miniaudio.{Audio, AudioError, Backend, PlaybackStream}
+    /// fn projected_stream(audio: &Audio, plan: u32): Result<PlaybackStream, AudioError> {
+    ///     audio.stream_projected(48000, plan, 2048, Backend.Null)
+    /// }
+    /// ```
+    fn stream_projected(
+        &self,
+        rate: u32,
+        projection: u32,
+        capacity_frames: usize,
+        backend: Backend = Backend.Default,
+    ): Result<PlaybackStream, AudioError> {
+        let empty: [f32; 0] = []
+        self.stream_projected_prefilled(rate, projection, capacity_frames, empty[0..0], backend)
+    }
+
+    /// Queue the initial complete input frames before starting projected
+    /// mono playback. Malformed plan words, including unused bits, are
+    /// rejected before opening a native device.
+    ///
+    /// ```
+    /// use miniaudio.{Audio, AudioError, Backend, PlaybackStream}
+    /// fn projected_stream(audio: &Audio, plan: u32, frames: [f32]): Result<PlaybackStream, AudioError> {
+    ///     audio.stream_projected_prefilled(48000, plan, 2048, frames, Backend.Null)
+    /// }
+    /// ```
+    fn stream_projected_prefilled(
+        &self,
+        rate: u32,
+        projection: u32,
+        capacity_frames: usize,
+        initial: [f32],
+        backend: Backend = Backend.Default,
+    ): Result<PlaybackStream, AudioError> {
+        let channels = projection_width(projection)?
+        self.start_stream(rate, channels, capacity_frames, initial, backend, StreamFormat.Projected(projection))
+    }
+
+    /// Open a stream that selects, reorders or duplicates fixed input
+    /// channels. The device receives the output width specified by the
+    /// verified plan. The native callback never executes a Carrot function.
+    ///
+    /// ```
+    /// use std.realtime
+    ///
+    /// use miniaudio.{Audio, AudioError, Backend, PlaybackStream}
+    /// fn stereo_swap(audio: &Audio): Result<PlaybackStream, AudioError> {
+    ///     let swap = realtime.route_pcm<2, 2>(|frame| [frame[1], frame[0]])
+    ///     audio.stream_routed(48000, swap, 2048, Backend.Null)
+    /// }
+    /// ```
+    fn stream_routed(
+        &self,
+        rate: u32,
+        route: u64,
+        capacity_frames: usize,
+        backend: Backend = Backend.Default,
+    ): Result<PlaybackStream, AudioError> {
+        let empty: [f32; 0] = []
+        self.stream_routed_prefilled(rate, route, capacity_frames, empty[0..0], backend)
+    }
+
+    /// Open routed playback with complete interleaved input frames queued
+    /// before the device starts. All queue and write counts use input frames.
+    ///
+    /// ```
+    /// use std.realtime
+    ///
+    /// use miniaudio.{Audio, AudioError, Backend, PlaybackStream}
+    /// fn mono_to_stereo(audio: &Audio, initial: [f32]): Result<PlaybackStream, AudioError> {
+    ///     let stereo = realtime.route_pcm<1, 2>(|frame| [frame[0], frame[0]])
+    ///     audio.stream_routed_prefilled(48000, stereo, 2048, initial, Backend.Null)
+    /// }
+    /// ```
+    fn stream_routed_prefilled(
+        &self,
+        rate: u32,
+        route: u64,
+        capacity_frames: usize,
+        initial: [f32],
+        backend: Backend = Backend.Default,
+    ): Result<PlaybackStream, AudioError> {
+        let channels = route_width(route)?
+        self.start_stream(rate, channels, capacity_frames, initial, backend, StreamFormat.Routed(route))
+    }
+
+    priv fn start_stream(
+        &self,
+        rate: u32,
+        channels: u32,
+        capacity_frames: usize,
+        initial: [f32],
+        backend: Backend,
+        format: StreamFormat,
+    ): Result<PlaybackStream, AudioError> {
+        if !valid_format(channels, rate) || capacity_frames == 0 {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        let channel_count = channels as usize
+        if capacity_frames > MAX / channel_count || initial.len() > capacity_frames * channel_count {
+            return Result.Err(AudioError.Limit)
+        }
+        if initial.len() % channel_count != 0 || !finite_samples(initial) {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        unsafe {
+            let native = self.native.get()
+            let library = &native.library
+            let write_native = library.symbol("cma_stream_write").map_err(library_error)? as StreamWrite
+            let queued = library.symbol("cma_stream_queued").map_err(library_error)? as StreamQueued
+            let underrun = library.symbol("cma_stream_underrun").map_err(library_error)? as StreamUnderrun
+            let close = library.symbol("cma_stream_close").map_err(library_error)? as StreamClose
+            let mut handle = CPtr<raw.cma_stream>.null()
+            let input = if initial.is_empty() { CPtr<f32>.null() } else { (&initial[0]) as CPtr<f32> }
+            let capacity = capacity_frames as u32
+            let frames = (initial.len() / channel_count) as u32
+            let null_backend: u8 = if backend == Backend.Null { 1 } else { 0 }
+            let status = if let StreamFormat.Routed(plan) = format {
+                let start = library.symbol("cma_stream_start_routed").map_err(library_error)? as RoutedStreamStart
+                start(capacity, plan, rate, null_backend, input, frames, (&mut handle) as CPtr<CPtr<raw.cma_stream>>)
+            } else {
+                let (symbol, plan) = if let StreamFormat.Projected(projection) = format {
+                    ("cma_stream_start_projected", projection)
+                } else {
+                    ("cma_stream_start", channels)
+                }
+                let start = library.symbol(symbol).map_err(library_error)? as StreamStart
+                start(capacity, plan, rate, null_backend, input, frames, (&mut handle) as CPtr<CPtr<raw.cma_stream>>)
+            }
+            native.check(status)?
+            if handle.is_null() {
+                return Result.Err(AudioError.Native(-1, "null streaming playback handle".to_string()))
+            }
+            Result.Ok(PlaybackStream {
+                native: self.native.clone(),
+                handle,
+                channels,
+                capacity_frames,
+                write_native,
+                queued,
+                underrun,
+                close,
+            })
+        }
+    }
+
+    /// Start playback from a private fixed buffer. The native callback copies
+    /// samples or fills silence without calling Carrot or allocating.
+    ///
+    /// ```
+    /// use miniaudio.{Audio, Backend, Pcm}
+    /// if let Result.Ok(audio) = Audio.open() {
+    ///     let pcm = Pcm.new(48000, 1, List.from([0.0 as f32])).unwrap()
+    ///     let _playing = audio.play(&pcm, Backend.Null).unwrap()
+    /// }
+    /// ```
+    fn play(&self, pcm: &Pcm, backend: Backend = Backend.Default): Result<Playback, AudioError> {
+        if pcm.frames() == 0 {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        unsafe {
+            let mut handle = CPtr<raw.cma_player>.null()
+            let native = self.native.get()
+            let status = (native.play)(
+                (&pcm.samples[0]) as CPtr<f32>,
+                pcm.frames() as u64,
+                pcm.channels,
+                pcm.rate,
+                if backend == Backend.Null { 1 } else { 0 },
+                (&mut handle) as CPtr<CPtr<raw.cma_player>>,
+            )
+            native.check(status)?
+            if handle.is_null() {
+                return Result.Err(AudioError.Native(-1, "null playback handle".to_string()))
+            }
+            Result.Ok(Playback { native: self.native.clone(), handle })
+        }
+    }
+}
+
+priv type DecoderRead = c fn(CPtr<raw.cma_decoder>, CPtr<f32>, u64, CPtr<u64>): i32
+priv type DecoderRewind = c fn(CPtr<raw.cma_decoder>): i32
+priv type DecoderClose = c fn(CPtr<raw.cma_decoder>)
+
+/// Owns a WAV or FLAC decoder, its encoded data, and the loaded bridge.
+/// Reads run synchronously on the caller's thread. Dropping it releases
+/// native decoder state without opening or closing any audio device.
+///
+/// ```
+/// use miniaudio.{AudioError, Decoder}
+/// fn refill(decoder: &mut Decoder, output: &mut List<f32>): Result<usize, AudioError> {
+///     decoder.read_into(output)
+/// }
+/// ```
+struct Decoder {
+    priv native: Shared<Native>,
+    priv handle: CPtr<raw.cma_decoder>,
+    priv rate: u32,
+    priv channels: u32,
+    priv read_native: DecoderRead,
+    priv rewind_native: DecoderRewind,
+    priv close: DecoderClose,
+}
+
+Decoder {
+    /// Output sample rate, in interleaved frames per second.
+    ///
+    /// ```
+    /// use miniaudio.Decoder
+    /// fn sample_rate(decoder: &Decoder): u32 {
+    ///     decoder.rate()
+    /// }
+    /// ```
+    fn rate(&self): u32 {
+        self.rate
+    }
+
+    /// Number of samples in one output frame.
+    ///
+    /// ```
+    /// use miniaudio.Decoder
+    /// fn is_stereo(decoder: &Decoder): bool {
+    ///     decoder.channels() == 2
+    /// }
+    /// ```
+    fn channels(&self): u32 {
+        self.channels
+    }
+
+    /// Decode at most `max_frames` into an owned block. The final block may
+    /// be short. An empty block for a nonzero request means end of input.
+    /// For repeated reads, preallocate a buffer once and use `read_into`.
+    ///
+    /// ```
+    /// use miniaudio.{AudioError, Decoder, Pcm}
+    /// fn next_block(decoder: &mut Decoder): Result<Pcm, AudioError> {
+    ///     decoder.read(256)
+    /// }
+    /// ```
+    fn read(&mut self, max_frames: usize): Result<Pcm, AudioError> {
+        if max_frames > MAX / self.channels as usize {
+            return Result.Err(AudioError.Limit)
+        }
+        let mut output = List<f32>.new()
+        output.resize(max_frames * self.channels as usize, 0.0)
+        let count = self.read_into(&mut output)?
+        output.truncate(count * self.channels as usize)
+        Result.Ok(Pcm { rate: self.rate, channels: self.channels, samples: output })
+    }
+
+    /// Decode into a pre-sized buffer without allocating another output
+    /// buffer. On success, return frames written and leave the tail
+    /// unchanged. An empty destination returns zero without advancing;
+    /// for a nonempty destination, zero means end of input. After a native
+    /// error, discard the output: part of it may have been modified.
+    ///
+    /// ```
+    /// use miniaudio.{AudioError, Decoder}
+    /// fn block(decoder: &mut Decoder): Result<usize, AudioError> {
+    ///     let mut output = List<f32>.new()
+    ///     output.resize(128 * decoder.channels() as usize, 0.0)
+    ///     decoder.read_into(&mut output)
+    /// }
+    /// ```
+    fn read_into(&mut self, output: &mut List<f32>): Result<usize, AudioError> {
+        let channels = self.channels as usize
+        if output.len() % channels != 0 {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        if output.len() > MAX {
+            return Result.Err(AudioError.Limit)
+        }
+        if output.is_empty() {
+            return Result.Ok(0)
+        }
+        let capacity = output.len() / channels
+        let mut count: u64 = 0
+        unsafe {
+            let status = (self.read_native)(
+                self.handle,
+                (&mut output[0]) as CPtr<f32>,
+                capacity as u64,
+                (&mut count) as CPtr<u64>,
+            )
+            self.native.get().check(status)?
+        }
+        if count > capacity as u64 {
+            return Result.Err(AudioError.Limit)
+        }
+        Result.Ok(count as usize)
+    }
+
+    /// Restart at the first audio frame, keeping the output format.
+    ///
+    /// ```
+    /// use miniaudio.{AudioError, Decoder, Pcm}
+    /// fn first_block(decoder: &mut Decoder): Result<Pcm, AudioError> {
+    ///     decoder.rewind()?
+    ///     decoder.read(128)
+    /// }
+    /// ```
+    fn rewind(&mut self): Result<(), AudioError> {
+        unsafe { self.native.get().check((self.rewind_native)(self.handle)) }
+    }
+}
+
+Decoder : Drop {
+    fn drop(&mut self) {
+        unsafe { (self.close)(self.handle) }
+    }
+}
+
+/// Owns a running device. Dropping it stops playback, waits for the callback
+/// to finish, then frees its samples and native context.
+///
+/// ```
+/// use miniaudio.{Audio, Backend, Pcm}
+/// if let Result.Ok(audio) = Audio.open() {
+///     let pcm = Pcm.new(48000, 1, List.from([0.0 as f32])).unwrap()
+///     let playback = audio.play(&pcm, Backend.Null).unwrap()
+///     assert(playback.frames_consumed() <= 1)
+/// }
+/// ```
+struct Playback {
+    priv native: Shared<Native>,
+    priv handle: CPtr<raw.cma_player>,
+}
+
+Playback {
+    /// Count of source frames copied into the output callback, not verified
+    /// hardware presentation.
+    ///
+    /// ```
+    /// use miniaudio.{Audio, Backend, Pcm}
+    /// if let Result.Ok(audio) = Audio.open() {
+    ///     let pcm = Pcm.new(48000, 1, List.from([0.0 as f32])).unwrap()
+    ///     let playback = audio.play(&pcm, Backend.Null).unwrap()
+    ///     assert(playback.frames_consumed() <= 1)
+    /// }
+    /// ```
+    fn frames_consumed(&self): u64 {
+        unsafe { (self.native.get().consumed)(self.handle) }
+    }
+}
+
+Playback : Drop {
+    fn drop(&mut self) {
+        unsafe { (self.native.get().close)(self.handle) }
+    }
+}
+
+priv fn validate_graph_size(rate: u32, channels: u32, nodes: usize, routes: usize): Result<(), AudioError> {
+    if !valid_format(channels, rate) || routes == 0 {
+        return Result.Err(AudioError.InvalidArgument)
+    }
+    if nodes > raw.CMA_FX_MAX as usize || routes > raw.CMA_FX_MAX_ROUTES as usize {
+        return Result.Err(AudioError.Limit)
+    }
+    Result.Ok(())
+}
+
+priv type EffectProcess = c fn(CPtr<raw.cma_effect_chain>, CPtr<f32>, CPtr<f32>, u64): i32
+priv type EffectClose = c fn(CPtr<raw.cma_effect_chain>)
+
+/// An owned native effect graph with persistent filter and delay state.
+/// Nothing runs on an audio thread; supply and process each block explicitly.
+///
+/// ```
+/// use miniaudio.{AudioError, EffectChain, Pcm}
+/// fn render(graph: &mut EffectChain, dry: &Pcm): Result<Pcm, AudioError> {
+///     graph.process(dry)
+/// }
+/// ```
+struct EffectChain {
+    priv native: Shared<Native>,
+    priv handle: CPtr<raw.cma_effect_chain>,
+    priv rate: u32,
+    priv channels: u32,
+    priv run_native: EffectProcess,
+    priv close: EffectClose,
+}
+
+EffectChain {
+    /// Process a block in the graph's format, allocating an owned result.
+    /// Input samples must be normalized in the range [−1, 1].
+    ///
+    /// ```
+    /// use miniaudio.{AudioError, EffectChain, Pcm}
+    /// fn apply(graph: &mut EffectChain, dry: &Pcm): Result<Pcm, AudioError> {
+    ///     graph.process(dry)
+    /// }
+    /// ```
+    fn process(&mut self, pcm: &Pcm): Result<Pcm, AudioError> {
+        if self.rate != pcm.rate || self.channels != pcm.channels {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        let mut samples = List<f32>.new()
+        samples.resize(pcm.samples.len(), 0.0)
+        self.process_into(pcm.samples.as_slice(), &mut samples)?
+        Result.Ok(Pcm { rate: self.rate, channels: self.channels, samples })
+    }
+
+    /// Process normalized interleaved samples into an equally sized reusable
+    /// output list. Input and output must contain whole frames. Effect gains
+    /// can produce output outside [−1, 1]; this method does not clip it. A
+    /// rejected input leaves state and output untouched. On a native failure
+    /// or nonfinite result, discard the output block and recreate the graph.
+    ///
+    /// ```
+    /// use miniaudio.{AudioError, EffectChain}
+    /// fn apply(graph: &mut EffectChain, input: [f32], output: &mut List<f32>): Result<(), AudioError> {
+    ///     graph.process_into(input, output)
+    /// }
+    /// ```
+    fn process_into(&mut self, input: [f32], output: &mut List<f32>): Result<(), AudioError> {
+        if input.len() > MAX {
+            return Result.Err(AudioError.Limit)
+        }
+        let channels = self.channels as usize
+        if input.len() != output.len() || input.len() % channels != 0 {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        for sample in input {
+            if !(sample >= -1.0 && sample <= 1.0) {
+                return Result.Err(AudioError.InvalidArgument)
+            }
+        }
+        if input.is_empty() {
+            return Result.Ok(())
+        }
+        unsafe {
+            let status = (self.run_native)(
+                self.handle,
+                (&input[0]) as CPtr<f32>,
+                (&mut output[0]) as CPtr<f32>,
+                (input.len() / channels) as u64,
+            )
+            self.native.get().check(status)?
+        }
+        if !finite_samples(output.as_slice()) {
+            return Result.Err(AudioError.Native(-1, "nonfinite effect output".to_string()))
+        }
+        Result.Ok(())
+    }
+}
+
+EffectChain : Drop {
+    fn drop(&mut self) {
+        unsafe { (self.close)(self.handle) }
+    }
+}
+
+priv enum StreamFormat : Copy {
+    Direct,
+    Projected(u32),
+    Routed(u64),
+}
+
+priv type StreamStart = c fn(u32, u32, u32, u8, CPtr<f32>, u32, CPtr<CPtr<raw.cma_stream>>): i32
+priv type RoutedStreamStart = c fn(u32, u64, u32, u8, CPtr<f32>, u32, CPtr<CPtr<raw.cma_stream>>): i32
+priv type StreamWrite = c fn(CPtr<raw.cma_stream>, CPtr<f32>, u32, CPtr<u32>): i32
+priv type StreamQueued = c fn(CPtr<raw.cma_stream>): u32
+priv type StreamUnderrun = c fn(CPtr<raw.cma_stream>): u64
+priv type StreamClose = c fn(CPtr<raw.cma_stream>)
+
+priv fn projection_width(projection: u32): Result<u32, AudioError> {
+    let channels = projection & 15
+    let selected = (projection >> 4) & 7
+    if projection >> 8 != 0 || channels == 0 || channels > 8 || selected >= channels {
+        return Result.Err(AudioError.InvalidArgument)
+    }
+    Result.Ok(channels)
+}
+
+priv fn route_width(route: u64): Result<u32, AudioError> {
+    let input = route & 15
+    let output = (route >> 4) & 15
+    if input == 0 || input > 8 || output == 0 || output > 8 || route >> (8 + 4 * output) != 0 {
+        return Result.Err(AudioError.InvalidArgument)
+    }
+    let mut remaining = route >> 8
+    for _ in 0..output {
+        if (remaining & 7) >= input {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        remaining = remaining >> 4
+    }
+    Result.Ok(input as u32)
+}
+
+test "routed playback rejects out-of-range channel selections and noncanonical words" {
+    assert_eq(route_width(0x8122)?, 2)?
+    assert_eq(route_width(0x122)?, 2)?
+    assert_eq(route_width(0xF654321088)?, 8)?
+    for wire in [0x01 as u64, 0x10, 0x19, 0x91, 0x2122, 0x10000000011] {
+        assert(route_width(wire).is_err())?
+    }
+}
+
+test "projected playback validates every width channel and reserved bit" {
+    for word in 0..256 {
+        let plan = word as u32
+        let width = plan & 15
+        let selected = (plan >> 4) & 7
+        if width >= 1 && width <= 8 && selected < width {
+            assert_eq(projection_width(plan)?, width)?
+        } else {
+            assert(projection_width(plan).is_err())?
+        }
+    }
+    for bit in 8..32 {
+        assert(projection_width(1 | (1 << bit)).is_err())?
+    }
+}
+
+priv fn finite_samples(samples: [f32]): bool {
+    for sample in samples {
+        if !sample.is_finite() {
+            return false
+        }
+    }
+    true
+}
+
+/// Owns a running output device and its preallocated PCM queue. The native
+/// callback reads only that queue and fills any missing frames with silence.
+/// Dropping the stream stops playback and discards queued samples.
+///
+/// ```
+/// use miniaudio.PlaybackStream
+/// fn out_of_audio(stream: &PlaybackStream): bool {
+///     stream.queued_frames() == 0
+/// }
+/// ```
+struct PlaybackStream {
+    priv native: Shared<Native>,
+    priv handle: CPtr<raw.cma_stream>,
+    priv channels: u32,
+    priv capacity_frames: usize,
+    priv write_native: StreamWrite,
+    priv queued: StreamQueued,
+    priv underrun: StreamUnderrun,
+    priv close: StreamClose,
+}
+
+PlaybackStream {
+    /// Copy the accepted prefix of complete interleaved frames into the queue.
+    /// Never waits for room. If the count is smaller than the input frame count,
+    /// keep the unaccepted tail and retry it later.
+    ///
+    /// ```
+    /// use miniaudio.{AudioError, PlaybackStream}
+    /// fn write_stereo(stream: &mut PlaybackStream): Result<usize, AudioError> {
+    ///     let samples = [0.0 as f32, 0.25, 0.5, 0.75]
+    ///     stream.write(samples[0..4])
+    /// }
+    /// ```
+    fn write(&mut self, samples: [f32]): Result<usize, AudioError> {
+        if samples.len() > MAX {
+            return Result.Err(AudioError.Limit)
+        }
+        let channel_count = self.channels as usize
+        if samples.len() % channel_count != 0 || !finite_samples(samples) {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        self.write_finite_frames(samples)
+    }
+
+    priv fn write_finite_frames(&mut self, samples: [f32]): Result<usize, AudioError> {
+        if samples.is_empty() {
+            return Result.Ok(0)
+        }
+        let frames = samples.len() / self.channels as usize
+        let mut written: u32 = 0
+        unsafe {
+            let status = (self.write_native)(
+                self.handle,
+                (&samples[0]) as CPtr<f32>,
+                frames as u32,
+                (&mut written) as CPtr<u32>,
+            )
+            self.native.get().check(status)?
+        }
+        if written as usize > frames {
+            return Result.Err(AudioError.Limit)
+        }
+        Result.Ok(written as usize)
+    }
+
+    /// Render as many complete frames as fit in both the reusable scratch
+    /// buffer and the output queue. The callback runs synchronously on the
+    /// caller, never on the audio thread. It receives a zero-based frame
+    /// index within this call and a channel index. The unused scratch tail
+    /// is untouched. No samples are queued if the producer returns a
+    /// nonfinite value; its own state may already have changed.
+    ///
+    /// The scratch list must already be sized to a whole number of frames.
+    /// This method neither allocates a PCM buffer nor waits for queue space.
+    ///
+    /// ```
+    /// use miniaudio.{AudioError, PlaybackStream}
+    /// fn render_stereo(stream: &mut PlaybackStream, scratch: &mut List<f32>): Result<usize, AudioError> {
+    ///     stream.write_generated(scratch, |frame, channel| {
+    ///         if frame == 0 && channel == 0 {
+    ///             0.125
+    ///         } else {
+    ///             0.0
+    ///         }
+    ///     })
+    /// }
+    /// ```
+    fn write_generated<F: FnMut(usize, u32): f32>(
+        &mut self,
+        scratch: &mut List<f32>,
+        sample: F,
+    ): Result<usize, AudioError> {
+        let channels = self.channels as usize
+        if scratch.len() > MAX {
+            return Result.Err(AudioError.Limit)
+        }
+        if scratch.len() % channels != 0 {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        let frames = (scratch.len() / channels).min(self.writable_frames())
+        let mut sample = sample
+        for frame in 0..frames {
+            for channel in 0..self.channels {
+                let value = sample(frame, channel)
+                if !value.is_finite() {
+                    return Result.Err(AudioError.InvalidArgument)
+                }
+                scratch[frame * channels + channel as usize] = value
+            }
+        }
+        // This call is the only producer; the device can only free more
+        // space between the snapshot and the write. Keep the entire
+        // generated prefix, even if further space has opened meanwhile.
+        let written = self.write_finite_frames(scratch.as_slice()[0..frames * channels])?
+        if written != frames {
+            return Result.Err(
+                AudioError.Native(-1, "playback queue accepted fewer frames than its free-space snapshot".to_string()),
+            )
+        }
+        Result.Ok(written)
+    }
+
+    /// Take a snapshot of free queue space in frames. With just one producer,
+    /// space can only increase until the next write.
+    ///
+    /// ```
+    /// use miniaudio.PlaybackStream
+    /// fn has_room(stream: &PlaybackStream): bool {
+    ///     stream.writable_frames() > 0
+    /// }
+    /// ```
+    fn writable_frames(&self): usize {
+        self.capacity_frames.saturating_sub(self.queued_frames())
+    }
+
+    /// Snapshot of frames still available to the native callback. It may
+    /// decrease immediately and does not measure hardware presentation.
+    ///
+    /// ```
+    /// use miniaudio.PlaybackStream
+    /// fn needs_refill(stream: &PlaybackStream): bool {
+    ///     stream.queued_frames() < 512
+    /// }
+    /// ```
+    fn queued_frames(&self): usize {
+        unsafe { (self.queued)(self.handle) as usize }
+    }
+
+    /// Count of device frames replaced with silence when the queue ran dry.
+    ///
+    /// ```
+    /// use miniaudio.PlaybackStream
+    /// fn missed_audio(stream: &PlaybackStream): bool {
+    ///     stream.underrun_frames() > 0
+    /// }
+    /// ```
+    fn underrun_frames(&self): u64 {
+        unsafe { (self.underrun)(self.handle) }
+    }
+}
+
+PlaybackStream : Drop {
+    fn drop(&mut self) {
+        unsafe { (self.close)(self.handle) }
+    }
+}
+
+priv type CaptureRead = c fn(CPtr<raw.cma_capture>, CPtr<f32>, u32, CPtr<u32>): i32
+priv type CaptureDropped = c fn(CPtr<raw.cma_capture>): u64
+priv type CaptureClose = c fn(CPtr<raw.cma_capture>)
+
+/// An owned capture device and bounded interleaved queue. Read from one
+/// caller thread. Dropping it stops the callback and releases the input.
+///
+/// ```
+/// use miniaudio.{AudioError, Capture}
+/// fn poll(capture: &mut Capture, output: &mut List<f32>): Result<usize, AudioError> {
+///     capture.read_into(output)
+/// }
+/// ```
+struct Capture {
+    priv native: Shared<Native>,
+    priv handle: CPtr<raw.cma_capture>,
+    priv rate: u32,
+    priv channels: u32,
+    priv read_native: CaptureRead,
+    priv dropped: CaptureDropped,
+    priv close: CaptureClose,
+}
+
+Capture {
+    /// Read up to max_frames without waiting. An empty PCM means no frames
+    /// are currently available. Reuse read_into's buffer to avoid allocation.
+    ///
+    /// ```
+    /// use miniaudio.{AudioError, Capture, Pcm}
+    /// fn chunk(capture: &mut Capture): Result<Pcm, AudioError> {
+    ///     capture.read(128)
+    /// }
+    /// ```
+    fn read(&mut self, max_frames: usize): Result<Pcm, AudioError> {
+        if max_frames > MAX / self.channels as usize {
+            return Result.Err(AudioError.Limit)
+        }
+        let mut output = List<f32>.new()
+        output.resize(max_frames * self.channels as usize, 0.0)
+        let count = self.read_into(&mut output)?
+        output.truncate(count * self.channels as usize)
+        Pcm.new(self.rate, self.channels, output)
+    }
+
+    /// Copy interleaved samples into a pre-sized buffer without allocating
+    /// or waiting. Return the number of frames written; the tail is unchanged.
+    ///
+    /// ```
+    /// use miniaudio.{AudioError, Capture}
+    /// fn stereo(capture: &mut Capture): Result<usize, AudioError> {
+    ///     let mut output = List<f32>.new()
+    ///     output.resize(64 * 2, 0.0)
+    ///     capture.read_into(&mut output)
+    /// }
+    /// ```
+    fn read_into(&mut self, output: &mut List<f32>): Result<usize, AudioError> {
+        if output.len() % self.channels as usize != 0 {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        if output.len() > MAX {
+            return Result.Err(AudioError.Limit)
+        }
+        if output.is_empty() {
+            return Result.Ok(0)
+        }
+        let capacity = output.len() / self.channels as usize
+        let mut count: u32 = 0
+        unsafe {
+            let status = (self.read_native)(
+                self.handle,
+                (&mut output[0]) as CPtr<f32>,
+                capacity as u32,
+                (&mut count) as CPtr<u32>,
+            )
+            self.native.get().check(status)?
+        }
+        if count as usize > capacity {
+            return Result.Err(AudioError.Limit)
+        }
+        Result.Ok(count as usize)
+    }
+
+    /// Count input frames discarded because the queue had no room.
+    ///
+    /// ```
+    /// use miniaudio.Capture
+    /// fn frames_lost(capture: &Capture): u64 {
+    ///     capture.dropped_frames()
+    /// }
+    /// ```
+    fn dropped_frames(&self): u64 {
+        unsafe { (self.dropped)(self.handle) }
+    }
+}
+
+Capture : Drop {
+    fn drop(&mut self) {
+        unsafe { (self.close)(self.handle) }
+    }
+}
+
+test "miniaudio biquad coefficients and native layout" {
+    assert_eq(raw.cma_biquad_spec.size(), 20)?
+    assert_eq(raw.cma_biquad_spec.align(), 4)?
+    assert_eq(raw.cma_biquad_spec.fields[4].offset, 16)?
+    assert(Biquad.new(1.0, 0.0, 0.0, -0.5, 0.25).is_ok())?
+    assert(Biquad.new(1.0, 0.0, 0.0, -0.9995, 0.0).is_err())?
+    assert(Biquad.new(1.0, 0.0, 0.0, 0.0, 1.0).is_err())?
+    assert(Biquad.new(1.0, 0.0, 0.0, f32.INFINITY, 0.0).is_err())?
+    assert(Biquad.new(1.0, f32.NAN, 0.0, 0.0, 0.0).is_err())?
+    assert(Biquad.new(8.25, 0.0, 0.0, 0.0, 0.0).is_err())?
+}
+
+test "miniaudio bounds are checked without a native bridge" {
+    assert(Pcm.new(0, 1, List<f32>.new()).is_err())?
+    assert(Pcm.new(48000, 0, List<f32>.new()).is_err())?
+    assert(Pcm.new(48000, 2, List.from([0.0 as f32])).is_err())?
+    unsafe { assert(Audio.open_path("relative").is_err())? }
+}

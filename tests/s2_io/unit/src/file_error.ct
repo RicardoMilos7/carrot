@@ -1,0 +1,17 @@
+test "native file errors stay on their thread and reach a parked caller" {
+    write_file("healthy", "x")?
+    // The failed raw open records a code on this thread. A successful
+    // open and close on another native thread must not reset that slot.
+    assert(__file_open("missing", true, false, false, false, false, false).is_err())?
+    let before = __file_error()
+    assert(before != 0)?
+    thread.spawn(|| { File.open("healthy").unwrap().close().unwrap() }).join()
+    assert_eq(__file_error(), before)?
+
+    // A File operation that parks a task has to carry the helper's
+    // error back with its result rather than looking at the task's slot.
+    let failure = task.spawn(|| { File.open("missing-in-task").err().unwrap() }).join()
+    assert_eq(failure.kind(), IoErrorKind.NotFound)?
+    assert(failure.os_code().is_some())?
+    remove_file("healthy")?
+}

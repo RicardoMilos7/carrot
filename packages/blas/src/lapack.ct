@@ -1,0 +1,1996 @@
+//! Checked dense factorization and reuse through the native LAPACKE API.
+
+priv use accelerate_more.accelerate_svd_iwork
+priv use blas.{Blas, Triangle}
+priv use matrix.{BlasError, Layout, Matrix, Transpose}
+priv use view.{MatrixView, MatrixViewMut}
+
+/// Owned, packed L/U factors with their validated, one-based row interchanges.
+/// Use the same factorization to solve more than one system, or consume it to compute an inverse.
+///
+/// ```carrot
+/// use blas.{Blas, BlasError, Layout, Lu, Matrix}
+///
+/// let blas = Blas.open() orelse return
+/// let a = Matrix<f64>.from_list(Layout.compact(2, 2).unwrap(), List.from([0.0, 2.0, 1.0, 3.0])).unwrap()
+/// let lu = match blas.getrf(a) {
+///     Result.Ok(value) => value,
+///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+///     Result.Err(err) => panic("{err}"),
+/// }
+/// let factor: Lu<f64> = lu
+/// assert_eq(factor.pivots().len(), 2)
+/// ```
+struct Lu<T: Copy> {
+    priv factors: Matrix<T>,
+    priv pivot_rows: List<i32>,
+}
+
+Lu<T> {
+    /// Borrows the packed factor storage. U occupies the diagonal and upper triangle;
+    /// the entries strictly below the diagonal are L, whose unit diagonal is implicit.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, Matrix}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let a = Matrix<f64>.from_list(Layout.compact(2, 2).unwrap(), List.from([0.0, 2.0, 1.0, 3.0])).unwrap()
+    /// let lu = match blas.getrf(a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert_eq(lu.factors().get(0, 0), Option.Some(1.0))
+    /// ```
+    fn factors(&self): MatrixView<T> {
+        self.factors.view()
+    }
+
+    /// Copies the validated row-interchange sequence so no caller can
+    /// change the pivots later supplied to the native provider. Entry i
+    /// records the one-based row swapped with row i + 1.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, Matrix}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let a = Matrix<f64>.from_list(Layout.compact(2, 2).unwrap(), List.from([0.0, 2.0, 1.0, 3.0])).unwrap()
+    /// let lu = match blas.getrf(a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert_eq(lu.pivots(), List.from([2, 2]))
+    /// ```
+    fn pivots(&self): List<i32> {
+        self.pivot_rows.clone()
+    }
+
+    /// Returns one validated one-based row interchange without allocating.
+    /// The interchange index is zero-based; an absent index returns None.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, Matrix}
+    /// let blas = Blas.open() orelse return
+    /// let a = Matrix<f64>.from_list(Layout.compact(2, 2).unwrap(), List.from([0.0, 2.0, 1.0, 3.0])).unwrap()
+    /// let lu = match blas.getrf(a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return,
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert_eq(lu.pivot(0), Option.Some(2))
+    /// assert_eq(lu.pivot(2), Option.None)
+    /// ```
+    fn pivot(&self, index: usize): Option<i32> {
+        if index < self.pivot_rows.len() {
+            Option.Some(self.pivot_rows[index])
+        } else {
+            Option.None
+        }
+    }
+}
+
+/// Parallel lists of real and imaginary parts for the eigenvalues of a real, general matrix.
+/// Entries at the same index represent a single eigenvalue.
+///
+/// ```carrot
+/// use blas.{Eigenvalues}
+///
+/// let values = Eigenvalues { real: List.from([2.0, 2.0]), imag: List.from([3.0, -3.0]) }
+/// assert_eq((values.real[1], values.imag[1]), (2.0, -3.0))
+/// ```
+struct Eigenvalues<T: Copy> {
+    /// Real components in the order reported by the provider.
+    real: List<T>,
+    /// Imaginary components; adjacent nonreal conjugate pairs have opposite signs.
+    imag: List<T>,
+}
+
+/// Thin singular value decomposition A = U diag(s) Vᵀ. With k = min(m, n),
+/// U is m × k, s has k entries in descending order, and Vᵀ is k × n.
+///
+/// ```carrot
+/// use blas.{Blas, BlasError, Layout, Matrix, Svd}
+///
+/// let blas = Blas.open() orelse return
+/// let mut a = Matrix<f64>.from_list(Layout.compact(2, 1).unwrap(), List.from([3.0, 4.0])).unwrap()
+/// let result = match blas.gesdd(&mut a) {
+///     Result.Ok(value) => value,
+///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+///     Result.Err(err) => panic("{err}"),
+/// }
+/// let decomposition: Svd<f64> = result
+/// assert_eq(decomposition.left.layout().cols(), 1)
+/// assert((decomposition.singular_values[0] - 5.0).abs() < 1e-10)
+/// ```
+struct Svd<T: Copy> {
+    /// The left singular vectors, stored as columns of the thin U matrix.
+    left: Matrix<T>,
+    /// The nonnegative singular values, sorted in descending order.
+    singular_values: List<T>,
+    /// The right singular vectors, stored as rows of the thin Vᵀ matrix.
+    right_transpose: Matrix<T>,
+}
+
+priv fn triangle_letter(triangle: Triangle): u8 {
+    if triangle == Triangle.Upper {
+        85
+    } else {
+        76
+    }
+}
+
+priv fn transpose_letter(op: Transpose): u8 {
+    if op == Transpose.No {
+        78
+    } else {
+        84
+    }
+}
+
+priv fn status(info: i32): Result<(), BlasError> {
+    if info == -1010 || info == -1011 {
+        Result.Err(BlasError.Workspace)
+    } else if info < 0 {
+        Result.Err(BlasError.Argument((0 as i32).saturating_sub(info)))
+    } else if info > 0 {
+        Result.Err(BlasError.DidNotConverge(info))
+    } else {
+        Result.Ok(())
+    }
+}
+
+priv fn singular_status(info: i32): Result<(), BlasError> {
+    if info > 0 {
+        Result.Err(BlasError.Singular(info))
+    } else {
+        status(info)
+    }
+}
+
+priv fn check_pivots(rows: usize, pivots: [i32]): Result<(), BlasError> {
+    for i in 0..pivots.len() {
+        if pivots[i] <= i as i32 || pivots[i] > rows as i32 {
+            return Result.Err(BlasError.Library("invalid row pivot from native getrf".to_string()))
+        }
+    }
+    Result.Ok(())
+}
+
+Blas {
+    priv fn square(&self, what: str, a: Layout): Result<usize, BlasError> {
+        if a.rows() != a.cols() {
+            return Result.Err(self.shape_error(format("{what}: expected square A, got {}x{}", a.rows(), a.cols())))
+        }
+        Result.Ok(a.rows())
+    }
+
+    priv fn rhs_layout(&self, what: str, a: Layout, b: Layout): Result<(), BlasError> {
+        if a.rows() != a.cols() || a.rows() != b.rows() || a.order() != b.order() {
+            return Result.Err(
+                self.shape_error(
+                    format(
+                        "{what}: A {}x{}, B {}x{}; A must be square and orders must match",
+                        a.rows(),
+                        a.cols(),
+                        b.rows(),
+                        b.cols(),
+                    ),
+                ),
+            )
+        }
+        Result.Ok(())
+    }
+
+    /// Factors A with partial row pivoting. Keep the result to solve repeatedly
+    /// without refactoring. Both square and rectangular A are accepted.
+    /// Double-precision: Factors A into a row permutation and packed L/U factors with partial pivoting.
+    /// Consumes square or rectangular A; an exactly zero pivot reports its one-based index.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, Matrix}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let a = Matrix<f64>.from_list(Layout.compact(2, 2).unwrap(), List.from([0.0, 2.0, 1.0, 3.0])).unwrap()
+    /// let lu = match blas.getrf(a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert_eq(lu.pivots(), List.from([2, 2]))
+    /// ```
+    fn getrf(&self, a: Matrix<f64>): Result<Lu<f64>, BlasError> {
+        let mut factors = a
+        let mut view = factors.view_mut()
+        let pivot_rows = self.factor_window_f64(&mut view)?
+        Result.Ok(Lu { factors, pivot_rows })
+    }
+
+    priv fn factor_window_f64(&self, factors: &mut MatrixViewMut<f64>): Result<List<i32>, BlasError> {
+        let la = factors.layout()
+        let count = la.rows().min(la.cols())
+        let mut pivot_rows = List<i32>.new()
+        if count == 0 {
+            return Result.Ok(pivot_rows)
+        }
+        pivot_rows.resize(count, 0)
+        unsafe {
+            let info = if self.needs_accelerate_lapack() {
+                self.accelerate_getrf("dgetrf$NEWLAPACK", factors, &mut pivot_rows)?
+            } else {
+                let native = self.lapack_symbol("LAPACKE_dgetrf")? as c fn(
+                    i32,
+                    i32,
+                    i32,
+                    CPtr<f64>,
+                    i32,
+                    CPtr<i32>,
+                ): i32
+                native(
+                    la.order().code(),
+                    la.rows() as i32,
+                    la.cols() as i32,
+                    factors.pointer_mut(),
+                    la.leading_dimension() as i32,
+                    (&mut pivot_rows[0]) as CPtr<i32>,
+                )
+            }
+            singular_status(info)?
+        }
+        check_pivots(la.rows(), pivot_rows.as_slice())?
+        Result.Ok(pivot_rows)
+    }
+
+    /// Solves A X = B (or Aᵀ X = B) from a square LU, overwriting B.
+    /// Double-precision: Solves A X = B or Aᵀ X = B from square LU factors without refactoring.
+    /// B has the same row count and storage order and is overwritten with the solution columns.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, Matrix, Transpose}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let a = Matrix<f64>.from_list(Layout.compact(2, 2).unwrap(), List.from([0.0, 2.0, 1.0, 3.0])).unwrap()
+    /// let factor = match blas.getrf(a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// let mut rhs = Matrix<f64>.from_list(Layout.compact(2, 1).unwrap(), List.from([4.0, 7.0])).unwrap()
+    /// let _ = match blas.getrs(&factor, Transpose.No, &mut rhs) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert_eq(rhs.storage().to_list(), List.from([1.0 as f64, 2.0 as f64]))
+    /// ```
+    fn getrs(&self, lu: &Lu<f64>, op: Transpose, b: &mut Matrix<f64>): Result<(), BlasError> {
+        let mut rhs = b.view_mut()
+        self.getrs_view(lu, op, &mut rhs)
+    }
+
+    /// `f64`: Reuses an owned LU factor to solve into a borrowed right-hand-side
+    /// window. The shape and storage order must match the square factor.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, Matrix, MatrixViewMut, Order, Transpose}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let a = Matrix<f64>.from_list(Layout.compact(2, 2).unwrap(), List.from([0.0, 2.0, 1.0, 3.0])).unwrap()
+    /// let factor = match blas.getrf(a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// let mut b_storage: List<f64> = List.from([80.0, 4.0, 81.0, 7.0, 82.0])
+    /// let mut b = MatrixViewMut<f64>.from_list(Layout.new(2, 1, 2, Order.RowMajor).unwrap(), &mut b_storage, 1).unwrap()
+    /// let _ = match blas.getrs_view(&factor, Transpose.No, &mut b) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert((b.get(0, 0).unwrap() - 1.0).abs() < 1e-10)
+    /// assert_eq(b_storage[2], 81.0 as f64)
+    /// ```
+    fn getrs_view(&self, lu: &Lu<f64>, op: Transpose, b: &mut MatrixViewMut<f64>): Result<(), BlasError> {
+        let la = lu.factors.layout()
+        let lb = b.layout()
+        self.rhs_layout("getrs", la, lb)?
+        let n = la.rows()
+        if n == 0 || lb.cols() == 0 {
+            return Result.Ok(())
+        }
+        if self.needs_accelerate_lapack() {
+            let factor = lu.factors.view()
+            return status(self.accelerate_getrs("dgetrs$NEWLAPACK", op, &factor, lu.pivot_rows.as_slice(), b)?)
+        }
+        unsafe {
+            let native = self.lapack_symbol("LAPACKE_dgetrs")? as c fn(
+                i32,
+                u8,
+                i32,
+                i32,
+                CPtr<f64>,
+                i32,
+                CPtr<i32>,
+                CPtr<f64>,
+                i32,
+            ): i32
+            status(
+                native(
+                    la.order().code(),
+                    transpose_letter(op),
+                    n as i32,
+                    lb.cols() as i32,
+                    lu.factors.pointer(),
+                    la.leading_dimension() as i32,
+                    (&lu.pivot_rows[0]) as CPtr<i32>,
+                    b.pointer_mut(),
+                    lb.leading_dimension() as i32,
+                ),
+            )
+        }
+    }
+
+    /// Solves A X = B after potrf, using the same triangle and overwriting B.
+    /// Double-precision: Solves A X = B from a Cholesky factor, overwriting B. Use the same triangle
+    /// as in the matching `potrf` call and the same storage order for both matrices.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, Matrix, Triangle}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let mut a = Matrix<f64>.from_list(Layout.compact(2, 2).unwrap(), List.from([4.0, 2.0, 2.0, 3.0])).unwrap()
+    /// let _ = match blas.potrf(Triangle.Lower, &mut a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// let mut rhs = Matrix<f64>.from_list(Layout.compact(2, 1).unwrap(), List.from([8.0, 8.0])).unwrap()
+    /// let _ = match blas.potrs(Triangle.Lower, &a, &mut rhs) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert((rhs.get(1, 0).unwrap() - 2.0).abs() < 1e-10)
+    /// ```
+    fn potrs(&self, triangle: Triangle, factor: &Matrix<f64>, b: &mut Matrix<f64>): Result<(), BlasError> {
+        let factor_view = factor.view()
+        let mut rhs_view = b.view_mut()
+        self.potrs_view(triangle, &factor_view, &mut rhs_view)
+    }
+
+    /// Solves A X = B from a borrowed Cholesky factor, overwriting only the
+    /// logical cells of the borrowed `f64` right-hand side. Reuse the same triangle
+    /// as in factorization, with matching storage orders.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order, Triangle}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let shape = Layout.new(2, 2, 3, Order.RowMajor).unwrap()
+    /// let mut cells: List<f64> = List.from([90.0, 4.0, 2.0, 91.0, 2.0, 3.0, 92.0])
+    /// let mut window = MatrixViewMut<f64>.from_list(shape, &mut cells, 1).unwrap()
+    /// let _ = match blas.potrf_view(Triangle.Lower, &mut window) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// let factor = window.as_read()
+    /// let mut rhs: List<f64> = List.from([8.0, 93.0, 8.0])
+    /// let mut output = MatrixViewMut<f64>.from_list(Layout.new(2, 1, 2, Order.RowMajor).unwrap(), &mut rhs).unwrap()
+    /// let _ = match blas.potrs_view(Triangle.Lower, &factor, &mut output) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert((output.get(1, 0).unwrap() - 2.0).abs() < 1e-10)
+    /// assert_eq(rhs[1], 93.0 as f64)
+    /// ```
+    fn potrs_view(&self, triangle: Triangle, factor: &MatrixView<f64>, b: &mut MatrixViewMut<f64>): Result<
+        (),
+        BlasError,
+    > {
+        let la = factor.layout()
+        let lb = b.layout()
+        self.rhs_layout("potrs", la, lb)?
+        let n = la.rows()
+        if n == 0 || lb.cols() == 0 {
+            return Result.Ok(())
+        }
+        if self.needs_accelerate_lapack() {
+            return status(self.accelerate_potrs("dpotrs$NEWLAPACK", triangle, factor, b)?)
+        }
+        unsafe {
+            let native = self.lapack_symbol("LAPACKE_dpotrs")? as c fn(
+                i32,
+                u8,
+                i32,
+                i32,
+                CPtr<f64>,
+                i32,
+                CPtr<f64>,
+                i32,
+            ): i32
+            status(
+                native(
+                    la.order().code(),
+                    triangle_letter(triangle),
+                    n as i32,
+                    lb.cols() as i32,
+                    factor.pointer(),
+                    la.leading_dimension() as i32,
+                    b.pointer_mut(),
+                    lb.leading_dimension() as i32,
+                ),
+            )
+        }
+    }
+
+    /// Overwrites A with R and the Householder vectors, returning min(m, n)
+    /// scalar coefficients. The upper trapezoid holds R.
+    /// Double-precision: Factors A as Q R in place. The upper trapezoid holds R and the strict
+    /// lower part stores Householder vectors; the result holds their min(m, n) coefficients.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, Matrix}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let mut a = Matrix<f64>.from_list(Layout.compact(2, 1).unwrap(), List.from([3.0, 4.0])).unwrap()
+    /// let tau = match blas.geqrf(&mut a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert_eq(tau.len(), 1)
+    /// assert((a.get(0, 0).unwrap().abs() - 5.0).abs() < 1e-10)
+    /// ```
+    fn geqrf(&self, a: &mut Matrix<f64>): Result<List<f64>, BlasError> {
+        let mut av = a.view_mut()
+        self.geqrf_view(&mut av)
+    }
+
+    /// `f64`: Factors the borrowed window in place as QR. The window stores
+    /// R and the Householder vectors; the result owns the scalar coefficients.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let mut a_storage: List<f64> = List.from([90.0, 3.0, 91.0, 4.0, 92.0])
+    /// let mut a = MatrixViewMut<f64>.from_list(Layout.new(2, 1, 2, Order.RowMajor).unwrap(), &mut a_storage, 1).unwrap()
+    /// let tau = match blas.geqrf_view(&mut a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert_eq(tau.len(), 1)
+    /// assert((a.get(0, 0).unwrap().abs() - 5.0).abs() < 1e-10)
+    /// assert_eq(a_storage[2], 91.0 as f64)
+    /// ```
+    fn geqrf_view(&self, a: &mut MatrixViewMut<f64>): Result<List<f64>, BlasError> {
+        let la = a.layout()
+        let count = la.rows().min(la.cols())
+        let mut tau = List<f64>.new()
+        if count == 0 {
+            return Result.Ok(tau)
+        }
+        tau.resize(count, 0.0)
+        if self.needs_accelerate_lapack() {
+            status(
+                self.accelerate_geqrf(
+                    "dgeqrf$NEWLAPACK",
+                    a,
+                    &mut tau,
+                    0.0 as f64,
+                    |size: f64|: f64 { size as f64 },
+                )?,
+            )?
+            return Result.Ok(tau)
+        }
+        unsafe {
+            let native = self.lapack_symbol("LAPACKE_dgeqrf")? as c fn(i32, i32, i32, CPtr<f64>, i32, CPtr<f64>): i32
+            status(
+                native(
+                    la.order().code(),
+                    la.rows() as i32,
+                    la.cols() as i32,
+                    a.pointer_mut(),
+                    la.leading_dimension() as i32,
+                    (&mut tau[0]) as CPtr<f64>,
+                ),
+            )?
+        }
+        Result.Ok(tau)
+    }
+
+    /// Factors A with partial row pivoting. Keep the result to solve repeatedly
+    /// without refactoring. Both square and rectangular A are accepted.
+    /// Single-precision: Factors A into a row permutation and packed L/U factors with partial pivoting.
+    /// Consumes square or rectangular A; an exactly zero pivot reports its one-based index.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, Matrix}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let a = Matrix<f32>.from_list(Layout.compact(2, 2).unwrap(), List.from([0.0, 2.0, 1.0, 3.0])).unwrap()
+    /// let lu = match blas.getrf_f32(a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert_eq(lu.pivots(), List.from([2, 2]))
+    /// ```
+    fn getrf_f32(&self, a: Matrix<f32>): Result<Lu<f32>, BlasError> {
+        let mut factors = a
+        let mut view = factors.view_mut()
+        let pivot_rows = self.factor_window_f32(&mut view)?
+        Result.Ok(Lu { factors, pivot_rows })
+    }
+
+    priv fn factor_window_f32(&self, factors: &mut MatrixViewMut<f32>): Result<List<i32>, BlasError> {
+        let la = factors.layout()
+        let count = la.rows().min(la.cols())
+        let mut pivot_rows = List<i32>.new()
+        if count == 0 {
+            return Result.Ok(pivot_rows)
+        }
+        pivot_rows.resize(count, 0)
+        unsafe {
+            let info = if self.needs_accelerate_lapack() {
+                self.accelerate_getrf("sgetrf$NEWLAPACK", factors, &mut pivot_rows)?
+            } else {
+                let native = self.lapack_symbol("LAPACKE_sgetrf")? as c fn(
+                    i32,
+                    i32,
+                    i32,
+                    CPtr<f32>,
+                    i32,
+                    CPtr<i32>,
+                ): i32
+                native(
+                    la.order().code(),
+                    la.rows() as i32,
+                    la.cols() as i32,
+                    factors.pointer_mut(),
+                    la.leading_dimension() as i32,
+                    (&mut pivot_rows[0]) as CPtr<i32>,
+                )
+            }
+            singular_status(info)?
+        }
+        check_pivots(la.rows(), pivot_rows.as_slice())?
+        Result.Ok(pivot_rows)
+    }
+
+    /// Solves A X = B (or Aᵀ X = B) from a square LU, overwriting B.
+    /// Single-precision: Solves A X = B or Aᵀ X = B from square LU factors without refactoring.
+    /// B has the same row count and storage order and is overwritten with the solution columns.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, Matrix, Transpose}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let a = Matrix<f32>.from_list(Layout.compact(2, 2).unwrap(), List.from([0.0, 2.0, 1.0, 3.0])).unwrap()
+    /// let factor = match blas.getrf_f32(a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// let mut rhs = Matrix<f32>.from_list(Layout.compact(2, 1).unwrap(), List.from([2.0, 8.0])).unwrap()
+    /// let _ = match blas.getrs_f32(&factor, Transpose.Yes, &mut rhs) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert_eq(rhs.storage().to_list(), List.from([1.0 as f32, 2.0 as f32]))
+    /// ```
+    fn getrs_f32(&self, lu: &Lu<f32>, op: Transpose, b: &mut Matrix<f32>): Result<(), BlasError> {
+        let mut rhs = b.view_mut()
+        self.getrs_view_f32(lu, op, &mut rhs)
+    }
+
+    /// `f32`: Reuses an owned LU factor to solve into a borrowed right-hand-side
+    /// window. The shape and storage order must match the square factor.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, Matrix, MatrixViewMut, Order, Transpose}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let a = Matrix<f32>.from_list(Layout.compact(2, 2).unwrap(), List.from([0.0, 2.0, 1.0, 3.0])).unwrap()
+    /// let factor = match blas.getrf_f32(a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// let mut b_storage: List<f32> = List.from([80.0, 4.0, 81.0, 7.0, 82.0])
+    /// let mut b = MatrixViewMut<f32>.from_list(Layout.new(2, 1, 2, Order.RowMajor).unwrap(), &mut b_storage, 1).unwrap()
+    /// let _ = match blas.getrs_view_f32(&factor, Transpose.No, &mut b) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert((b.get(0, 0).unwrap() - 1.0).abs() < 1e-5)
+    /// assert_eq(b_storage[2], 81.0 as f32)
+    /// ```
+    fn getrs_view_f32(&self, lu: &Lu<f32>, op: Transpose, b: &mut MatrixViewMut<f32>): Result<(), BlasError> {
+        let la = lu.factors.layout()
+        let lb = b.layout()
+        self.rhs_layout("getrs", la, lb)?
+        let n = la.rows()
+        if n == 0 || lb.cols() == 0 {
+            return Result.Ok(())
+        }
+        if self.needs_accelerate_lapack() {
+            let factor = lu.factors.view()
+            return status(self.accelerate_getrs("sgetrs$NEWLAPACK", op, &factor, lu.pivot_rows.as_slice(), b)?)
+        }
+        unsafe {
+            let native = self.lapack_symbol("LAPACKE_sgetrs")? as c fn(
+                i32,
+                u8,
+                i32,
+                i32,
+                CPtr<f32>,
+                i32,
+                CPtr<i32>,
+                CPtr<f32>,
+                i32,
+            ): i32
+            status(
+                native(
+                    la.order().code(),
+                    transpose_letter(op),
+                    n as i32,
+                    lb.cols() as i32,
+                    lu.factors.pointer(),
+                    la.leading_dimension() as i32,
+                    (&lu.pivot_rows[0]) as CPtr<i32>,
+                    b.pointer_mut(),
+                    lb.leading_dimension() as i32,
+                ),
+            )
+        }
+    }
+
+    /// Solves A X = B after potrf, using the same triangle and overwriting B.
+    /// Single-precision: Solves A X = B from a Cholesky factor, overwriting B. Use the same triangle
+    /// as in the matching `potrf` call and the same storage order for both matrices.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, Matrix, Triangle}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let mut a = Matrix<f32>.from_list(Layout.compact(2, 2).unwrap(), List.from([4.0, 2.0, 2.0, 3.0])).unwrap()
+    /// let _ = match blas.potrf_f32(Triangle.Lower, &mut a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// let mut rhs = Matrix<f32>.from_list(Layout.compact(2, 1).unwrap(), List.from([8.0, 8.0])).unwrap()
+    /// let _ = match blas.potrs_f32(Triangle.Lower, &a, &mut rhs) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert((rhs.get(1, 0).unwrap() - 2.0).abs() < 1e-5)
+    /// ```
+    fn potrs_f32(&self, triangle: Triangle, factor: &Matrix<f32>, b: &mut Matrix<f32>): Result<(), BlasError> {
+        let factor_view = factor.view()
+        let mut rhs_view = b.view_mut()
+        self.potrs_view_f32(triangle, &factor_view, &mut rhs_view)
+    }
+
+    /// Solves A X = B from a borrowed Cholesky factor, overwriting only the
+    /// logical cells of the borrowed `f32` right-hand side. Reuse the same triangle
+    /// as in factorization, with matching storage orders.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order, Triangle}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let shape = Layout.new(2, 2, 3, Order.RowMajor).unwrap()
+    /// let mut cells: List<f32> = List.from([90.0, 4.0, 2.0, 91.0, 2.0, 3.0, 92.0])
+    /// let mut window = MatrixViewMut<f32>.from_list(shape, &mut cells, 1).unwrap()
+    /// let _ = match blas.potrf_view_f32(Triangle.Lower, &mut window) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// let factor = window.as_read()
+    /// let mut rhs: List<f32> = List.from([8.0, 93.0, 8.0])
+    /// let mut output = MatrixViewMut<f32>.from_list(Layout.new(2, 1, 2, Order.RowMajor).unwrap(), &mut rhs).unwrap()
+    /// let _ = match blas.potrs_view_f32(Triangle.Lower, &factor, &mut output) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert((output.get(1, 0).unwrap() - 2.0).abs() < 1e-5)
+    /// assert_eq(rhs[1], 93.0 as f32)
+    /// ```
+    fn potrs_view_f32(&self, triangle: Triangle, factor: &MatrixView<f32>, b: &mut MatrixViewMut<f32>): Result<
+        (),
+        BlasError,
+    > {
+        let la = factor.layout()
+        let lb = b.layout()
+        self.rhs_layout("potrs", la, lb)?
+        let n = la.rows()
+        if n == 0 || lb.cols() == 0 {
+            return Result.Ok(())
+        }
+        if self.needs_accelerate_lapack() {
+            return status(self.accelerate_potrs("spotrs$NEWLAPACK", triangle, factor, b)?)
+        }
+        unsafe {
+            let native = self.lapack_symbol("LAPACKE_spotrs")? as c fn(
+                i32,
+                u8,
+                i32,
+                i32,
+                CPtr<f32>,
+                i32,
+                CPtr<f32>,
+                i32,
+            ): i32
+            status(
+                native(
+                    la.order().code(),
+                    triangle_letter(triangle),
+                    n as i32,
+                    lb.cols() as i32,
+                    factor.pointer(),
+                    la.leading_dimension() as i32,
+                    b.pointer_mut(),
+                    lb.leading_dimension() as i32,
+                ),
+            )
+        }
+    }
+
+    /// Overwrites A with R and the Householder vectors, returning min(m, n)
+    /// scalar coefficients. The upper trapezoid holds R.
+    /// Single-precision: Factors A as Q R in place. The upper trapezoid holds R and the strict
+    /// lower part stores Householder vectors; the result holds their min(m, n) coefficients.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, Matrix}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let mut a = Matrix<f32>.from_list(Layout.compact(2, 1).unwrap(), List.from([3.0, 4.0])).unwrap()
+    /// let tau = match blas.geqrf_f32(&mut a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert_eq(tau.len(), 1)
+    /// assert((a.get(0, 0).unwrap().abs() - 5.0).abs() < 1e-5)
+    /// ```
+    fn geqrf_f32(&self, a: &mut Matrix<f32>): Result<List<f32>, BlasError> {
+        let mut av = a.view_mut()
+        self.geqrf_view_f32(&mut av)
+    }
+
+    /// `f32`: Factors the borrowed window in place as QR. The window stores
+    /// R and the Householder vectors; the result owns the scalar coefficients.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let mut a_storage: List<f32> = List.from([90.0, 3.0, 91.0, 4.0, 92.0])
+    /// let mut a = MatrixViewMut<f32>.from_list(Layout.new(2, 1, 2, Order.RowMajor).unwrap(), &mut a_storage, 1).unwrap()
+    /// let tau = match blas.geqrf_view_f32(&mut a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert_eq(tau.len(), 1)
+    /// assert((a.get(0, 0).unwrap().abs() - 5.0).abs() < 1e-5)
+    /// assert_eq(a_storage[2], 91.0 as f32)
+    /// ```
+    fn geqrf_view_f32(&self, a: &mut MatrixViewMut<f32>): Result<List<f32>, BlasError> {
+        let la = a.layout()
+        let count = la.rows().min(la.cols())
+        let mut tau = List<f32>.new()
+        if count == 0 {
+            return Result.Ok(tau)
+        }
+        tau.resize(count, 0.0)
+        if self.needs_accelerate_lapack() {
+            status(
+                self.accelerate_geqrf(
+                    "sgeqrf$NEWLAPACK",
+                    a,
+                    &mut tau,
+                    0.0 as f32,
+                    |size: f32|: f64 { size as f64 },
+                )?,
+            )?
+            return Result.Ok(tau)
+        }
+        unsafe {
+            let native = self.lapack_symbol("LAPACKE_sgeqrf")? as c fn(i32, i32, i32, CPtr<f32>, i32, CPtr<f32>): i32
+            status(
+                native(
+                    la.order().code(),
+                    la.rows() as i32,
+                    la.cols() as i32,
+                    a.pointer_mut(),
+                    la.leading_dimension() as i32,
+                    (&mut tau[0]) as CPtr<f32>,
+                ),
+            )?
+        }
+        Result.Ok(tau)
+    }
+    /// Computes the inverse of A from its square LU, reusing the factor storage.
+    /// Double-precision: Inverts A from its square LU, reusing the factor storage. Consumes the
+    /// factorization; prefer solving with `getrs` when you only need A⁻¹ B.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, Matrix}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let a = Matrix<f64>.from_list(Layout.compact(1, 1).unwrap(), List.from([4.0])).unwrap()
+    /// let lu = match blas.getrf(a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// let inverse = match blas.getri(lu) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert_eq(inverse.get(0, 0), Option.Some(0.25 as f64))
+    /// ```
+    fn getri(&self, lu: Lu<f64>): Result<Matrix<f64>, BlasError> {
+        let mut a = lu.factors
+        let la = a.layout()
+        let n = self.square("getri", la)?
+        if n == 0 {
+            return Result.Ok(a)
+        }
+        if self.needs_accelerate_lapack() {
+            singular_status(
+                self.accelerate_invert_owned(
+                    "dgetri$NEWLAPACK",
+                    &mut a,
+                    lu.pivot_rows.as_slice(),
+                    0.0 as f64,
+                    |size: f64|: f64 { size as f64 },
+                )?,
+            )?
+            return Result.Ok(a)
+        }
+        unsafe {
+            let native = self.lapack_symbol("LAPACKE_dgetri")? as c fn(i32, i32, CPtr<f64>, i32, CPtr<i32>): i32
+            singular_status(
+                native(
+                    la.order().code(),
+                    n as i32,
+                    a.pointer_mut(),
+                    la.leading_dimension() as i32,
+                    (&lu.pivot_rows[0]) as CPtr<i32>,
+                ),
+            )?
+        }
+        Result.Ok(a)
+    }
+
+    /// Computes a square matrix's determinant from pivot parity and U's diagonal.
+    /// Exactly singular inputs return zero; an empty determinant is one.
+    /// Double-precision: Computes the determinant of square A from pivot parity and U's diagonal.
+    /// Consumes A. Exactly singular inputs return zero; the empty determinant is one.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, Matrix}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let a = Matrix<f64>.from_list(Layout.compact(2, 2).unwrap(), List.from([0.0, 2.0, 1.0, 3.0])).unwrap()
+    /// let value = match blas.determinant(a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert_eq(value, -2.0 as f64)
+    /// ```
+    fn determinant(&self, a: Matrix<f64>): Result<f64, BlasError> {
+        let mut owned = a
+        let mut window = owned.view_mut()
+        self.determinant_view(&mut window)
+    }
+
+    /// Inverts a square f64 window in place with GETRF and GETRI.
+    /// Column-major storage avoids a matrix copy. The native implementation
+    /// uses workspace; Accelerate packs row-major operands. On a native error, the logical cells
+    /// may contain partial factors. Shape and symbol checks precede writes.
+    /// Prefer solving a system when the inverse itself is not needed.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order}
+    /// let blas = Blas.open() orelse return
+    /// let mut cells: [f64; 7] = [99.0, 0.0, 2.0, 98.0, 1.0, 3.0, 97.0]
+    /// let mut a = MatrixViewMut<f64>.from_array(Layout.new(2, 2, 3, Order.RowMajor).unwrap(), &mut cells, 1).unwrap()
+    /// match blas.inverse_view(&mut a) {
+    ///     Result.Ok(()) => {},
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert_eq(a.get(1, 0), Option.Some(0.5 as f64))
+    /// assert_eq(cells[3], 98.0 as f64)
+    /// ```
+    fn inverse_view(&self, a: &mut MatrixViewMut<f64>): Result<(), BlasError> {
+        let layout = a.layout()
+        let n = self.square("inverse_view", layout)?
+        if n == 0 {
+            return Result.Ok(())
+        }
+        if self.needs_accelerate_lapack() {
+            let _ = unsafe { self.lapack_symbol("dgetri$NEWLAPACK")? }
+            let pivots = self.factor_window_f64(a)?
+            return singular_status(
+                self.accelerate_getri(
+                    "dgetri$NEWLAPACK",
+                    a,
+                    pivots.as_slice(),
+                    0.0 as f64,
+                    |size: f64|: f64 { size as f64 },
+                )?,
+            )
+        }
+        unsafe {
+            // Resolve GETRI first so a missing inverse routine cannot leave
+            // the caller's matrix replaced by an otherwise valid LU.
+            let native = self.lapack_symbol("LAPACKE_dgetri")? as c fn(i32, i32, CPtr<f64>, i32, CPtr<i32>): i32
+            let pivots = self.factor_window_f64(a)?
+            singular_status(
+                native(
+                    layout.order().code(),
+                    n as i32,
+                    a.pointer_mut(),
+                    layout.leading_dimension() as i32,
+                    (&pivots[0]) as CPtr<i32>,
+                ),
+            )
+        }
+    }
+
+    /// Computes the determinant of a square f64 window, overwriting
+    /// its logical cells with LU factors (partial factors on native failure).
+    /// Exactly singular input returns zero. An empty determinant is one.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, MatrixViewMut}
+    /// let blas = Blas.open() orelse return
+    /// let mut data: [f64; 4] = [0.0, 2.0, 1.0, 3.0]
+    /// let mut a = MatrixViewMut<f64>.from_array(Layout.compact(2, 2).unwrap(), &mut data).unwrap()
+    /// let value = match blas.determinant_view(&mut a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert_eq(value, -2.0 as f64)
+    /// ```
+    fn determinant_view(&self, a: &mut MatrixViewMut<f64>): Result<f64, BlasError> {
+        let n = self.square("determinant", a.layout())?
+        let pivots = match self.factor_window_f64(a) {
+            Result.Ok(rows) => rows,
+            Result.Err(BlasError.Singular(_)) => return Result.Ok(0.0),
+            Result.Err(other) => return Result.Err(other),
+        }
+        let mut product: f64 = 1.0
+        for i in 0..n {
+            let diagonal = a.get(i, i).unwrap()
+            product = if pivots[i] == (i + 1) as i32 { product * diagonal } else { -product * diagonal }
+        }
+        Result.Ok(product)
+    }
+
+    /// Solves full-rank least squares or a minimum-norm system in place.
+    /// B must have max(A.rows, A.cols) rows; the first solution rows replace B.
+    /// Double-precision: Solves full-rank least squares or a minimum-norm system in place.
+    /// B needs max(m, n) rows and A's storage order. Supply the right-hand sides in
+    /// the first m rows for A X = B, or n rows for Aᵀ X = B; the solution replaces
+    /// the first n or m rows respectively. A is overwritten with packed factors.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, Matrix, Transpose}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let mut a = Matrix<f64>.from_list(Layout.compact(2, 1).unwrap(), List.from([1.0, 1.0])).unwrap()
+    /// let mut rhs = Matrix<f64>.from_list(Layout.compact(2, 1).unwrap(), List.from([2.0, 4.0])).unwrap()
+    /// let _ = match blas.gels(Transpose.No, &mut a, &mut rhs) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert((rhs.get(0, 0).unwrap() - 3.0).abs() < 1e-10)
+    /// ```
+    fn gels(&self, op: Transpose, a: &mut Matrix<f64>, b: &mut Matrix<f64>): Result<(), BlasError> {
+        let mut av = a.view_mut()
+        let mut bv = b.view_mut()
+        self.gels_view(op, &mut av, &mut bv)
+    }
+
+    /// `f64`: Solves full-rank least squares or a minimum-norm system in
+    /// borrowed windows. As in the owned method, the right-hand side
+    /// reserves max(m,n) rows and the input is overwritten with factors.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order, Transpose}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let mut a_storage: List<f64> = List.from([90.0, 1.0, 91.0, 1.0, 92.0])
+    /// let mut a = MatrixViewMut<f64>.from_list(Layout.new(2, 1, 2, Order.RowMajor).unwrap(), &mut a_storage, 1).unwrap()
+    /// let mut b_storage: List<f64> = List.from([80.0, 2.0, 81.0, 4.0, 82.0])
+    /// let mut b = MatrixViewMut<f64>.from_list(Layout.new(2, 1, 2, Order.RowMajor).unwrap(), &mut b_storage, 1).unwrap()
+    /// let _ = match blas.gels_view(Transpose.No, &mut a, &mut b) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert((b.get(0, 0).unwrap() - 3.0).abs() < 1e-10)
+    /// assert_eq(b_storage[2], 81.0 as f64)
+    /// ```
+    fn gels_view(&self, op: Transpose, a: &mut MatrixViewMut<f64>, b: &mut MatrixViewMut<f64>): Result<(), BlasError> {
+        let la = a.layout()
+        let lb = b.layout()
+        let m = la.rows()
+        let n = la.cols()
+        if lb.rows() != m.max(n) || la.order() != lb.order() {
+            return Result.Err(
+                self.shape_error(
+                    format("gels: A {m}x{n}, B {}x{}; B needs max(m,n) rows and matching order", lb.rows(), lb.cols()),
+                ),
+            )
+        }
+        if lb.cols() == 0 {
+            return Result.Ok(())
+        }
+        if m == 0 || n == 0 {
+            for i in 0..lb.rows() {
+                for j in 0..lb.cols() {
+                    let _ = b.set(i, j, 0.0)
+                }
+            }
+            return Result.Ok(())
+        }
+        if self.needs_accelerate_lapack() {
+            return singular_status(
+                self.accelerate_gels(
+                    "dgels$NEWLAPACK",
+                    op,
+                    a,
+                    b,
+                    0.0 as f64,
+                    |size: f64|: f64 { size as f64 },
+                )?,
+            )
+        }
+        unsafe {
+            let native = self.lapack_symbol("LAPACKE_dgels")? as c fn(
+                i32,
+                u8,
+                i32,
+                i32,
+                i32,
+                CPtr<f64>,
+                i32,
+                CPtr<f64>,
+                i32,
+            ): i32
+            singular_status(
+                native(
+                    la.order().code(),
+                    transpose_letter(op),
+                    m as i32,
+                    n as i32,
+                    lb.cols() as i32,
+                    a.pointer_mut(),
+                    la.leading_dimension() as i32,
+                    b.pointer_mut(),
+                    lb.leading_dimension() as i32,
+                ),
+            )
+        }
+    }
+
+    /// Returns ascending eigenvalues of a symmetric matrix. When `vectors`
+    /// is true, the columns of A are overwritten with eigenvectors.
+    /// Double-precision: Returns ascending eigenvalues of a real symmetric matrix, reading the chosen
+    /// triangle of A. A is overwritten; when `vectors` is true, it contains the eigenvectors
+    /// as columns in the same order as the returned eigenvalues.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, Matrix, Triangle}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let mut a = Matrix<f64>.from_list(Layout.compact(2, 2).unwrap(), List.from([3.0, 0.0, 0.0, 1.0])).unwrap()
+    /// let values = match blas.syev(Triangle.Upper, &mut a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert_eq(values, List.from([1.0 as f64, 3.0 as f64]))
+    /// ```
+    fn syev(&self, triangle: Triangle, a: &mut Matrix<f64>, vectors: bool = false): Result<List<f64>, BlasError> {
+        let mut av = a.view_mut()
+        self.syev_view(triangle, &mut av, vectors)
+    }
+
+    /// `f64`: Returns ascending symmetric eigenvalues from a borrowed matrix
+    /// window. As in the owned method, the input is overwritten; requesting
+    /// vectors places them in the input window's columns.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order, Triangle}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let mut a_storage: List<f64> = List.from([90.0, 3.0, 0.0, 91.0, 0.0, 1.0, 92.0])
+    /// let mut a = MatrixViewMut<f64>.from_list(Layout.new(2, 2, 3, Order.RowMajor).unwrap(), &mut a_storage, 1).unwrap()
+    /// let eigenvalues = match blas.syev_view(Triangle.Lower, &mut a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert_eq(eigenvalues, List.from([1.0 as f64, 3.0]))
+    /// assert_eq(a_storage[3], 91.0 as f64)
+    /// ```
+    fn syev_view(&self, triangle: Triangle, a: &mut MatrixViewMut<f64>, vectors: bool = false): Result<
+        List<f64>,
+        BlasError,
+    > {
+        let la = a.layout()
+        let n = self.square("syev", la)?
+        let mut values = List<f64>.new()
+        if n == 0 {
+            return Result.Ok(values)
+        }
+        values.resize(n, 0.0)
+        if self.needs_accelerate_lapack() {
+            status(
+                self.accelerate_syev(
+                    "dsyev$NEWLAPACK",
+                    triangle,
+                    vectors,
+                    a,
+                    &mut values,
+                    0.0 as f64,
+                    |size: f64|: f64 { size as f64 },
+                )?,
+            )?
+            return Result.Ok(values)
+        }
+        let job: u8 = if vectors { 86 } else { 78 }
+        unsafe {
+            let native = self.lapack_symbol("LAPACKE_dsyev")? as c fn(i32, u8, u8, i32, CPtr<f64>, i32, CPtr<f64>): i32
+            status(
+                native(
+                    la.order().code(),
+                    job,
+                    triangle_letter(triangle),
+                    n as i32,
+                    a.pointer_mut(),
+                    la.leading_dimension() as i32,
+                    (&mut values[0]) as CPtr<f64>,
+                ),
+            )?
+        }
+        Result.Ok(values)
+    }
+
+    /// Returns the eigenvalues of real general A without computing eigenvectors.
+    /// A is overwritten. Nonreal conjugate pairs are adjacent in native order.
+    /// Double-precision: Returns eigenvalues of square real A without computing eigenvectors.
+    /// A is overwritten. Nonreal conjugate pairs are adjacent in native order.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, Matrix}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let mut a = Matrix<f64>.from_list(Layout.compact(2, 2).unwrap(), List.from([0.0, -1.0, 1.0, 0.0])).unwrap()
+    /// let values = match blas.geev(&mut a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert((values.imag[0].abs() - 1.0).abs() < 1e-10)
+    /// assert((values.imag[0] + values.imag[1]).abs() < 1e-10)
+    /// ```
+    fn geev(&self, a: &mut Matrix<f64>): Result<Eigenvalues<f64>, BlasError> {
+        let mut av = a.view_mut()
+        self.geev_view(&mut av)
+    }
+
+    /// `f64`: Returns real and imaginary parts of the general eigenvalues
+    /// of the borrowed square matrix. The input window is overwritten.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let mut a_storage: List<f64> = List.from([90.0, 0.0, -1.0, 91.0, 1.0, 0.0, 92.0])
+    /// let mut a = MatrixViewMut<f64>.from_list(Layout.new(2, 2, 3, Order.RowMajor).unwrap(), &mut a_storage, 1).unwrap()
+    /// let eigenvalues = match blas.geev_view(&mut a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert((eigenvalues.imag[0].abs() - 1.0).abs() < 1e-10)
+    /// assert_eq(a_storage[3], 91.0 as f64)
+    /// ```
+    fn geev_view(&self, a: &mut MatrixViewMut<f64>): Result<Eigenvalues<f64>, BlasError> {
+        let la = a.layout()
+        let n = self.square("geev", la)?
+        let mut real = List<f64>.new()
+        let mut imag = List<f64>.new()
+        if n == 0 {
+            return Result.Ok(Eigenvalues { real, imag })
+        }
+        real.resize(n, 0.0)
+        imag.resize(n, 0.0)
+        if self.needs_accelerate_lapack() {
+            status(
+                self.accelerate_geev(
+                    "dgeev$NEWLAPACK",
+                    a,
+                    &mut real,
+                    &mut imag,
+                    0.0 as f64,
+                    |size: f64|: f64 { size as f64 },
+                )?,
+            )?
+            return Result.Ok(Eigenvalues { real, imag })
+        }
+        let mut unused_left: f64 = 0.0
+        let mut unused_right: f64 = 0.0
+        unsafe {
+            let native = self.lapack_symbol("LAPACKE_dgeev")? as c fn(
+                i32,
+                u8,
+                u8,
+                i32,
+                CPtr<f64>,
+                i32,
+                CPtr<f64>,
+                CPtr<f64>,
+                CPtr<f64>,
+                i32,
+                CPtr<f64>,
+                i32,
+            ): i32
+            status(
+                native(
+                    la.order().code(),
+                    78,
+                    78,
+                    n as i32,
+                    a.pointer_mut(),
+                    la.leading_dimension() as i32,
+                    (&mut real[0]) as CPtr<f64>,
+                    (&mut imag[0]) as CPtr<f64>,
+                    (&mut unused_left) as CPtr<f64>,
+                    1,
+                    (&mut unused_right) as CPtr<f64>,
+                    1,
+                ),
+            )?
+        }
+        Result.Ok(Eigenvalues { real, imag })
+    }
+
+    /// Computes thin U, descending singular values, and thin Vᵀ, overwriting A.
+    /// Double-precision: Computes the thin SVD, overwriting A. U and Vᵀ retain A's storage order
+    /// and have k columns and k rows respectively, where k = min(m, n).
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, Matrix}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let mut a = Matrix<f64>.from_list(Layout.compact(2, 1).unwrap(), List.from([3.0, 4.0])).unwrap()
+    /// let svd = match blas.gesdd(&mut a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert_eq(svd.right_transpose.layout().rows(), 1)
+    /// assert((svd.singular_values[0] - 5.0).abs() < 1e-10)
+    /// ```
+    fn gesdd(&self, a: &mut Matrix<f64>): Result<Svd<f64>, BlasError> {
+        let mut av = a.view_mut()
+        self.gesdd_view(&mut av)
+    }
+
+    /// `f64`: Computes thin singular values and vectors from a borrowed
+    /// window, overwriting only its logical cells. The returned factor
+    /// matrices own their storage and keep the input's order.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let mut a_storage: List<f64> = List.from([90.0, 3.0, 91.0, 4.0, 92.0])
+    /// let mut a = MatrixViewMut<f64>.from_list(Layout.new(2, 1, 2, Order.RowMajor).unwrap(), &mut a_storage, 1).unwrap()
+    /// let svd = match blas.gesdd_view(&mut a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert((svd.singular_values[0] - 5.0).abs() < 1e-10)
+    /// assert_eq(a_storage[2], 91.0 as f64)
+    /// ```
+    fn gesdd_view(&self, a: &mut MatrixViewMut<f64>): Result<Svd<f64>, BlasError> {
+        let la = a.layout()
+        let k = la.rows().min(la.cols())
+        let integer_work = if self.needs_accelerate_lapack() { accelerate_svd_iwork(k)? } else { 0 }
+        let ul = Layout.compact(la.rows(), k, la.order())?
+        let vl = Layout.compact(k, la.cols(), la.order())?
+        let mut left = Matrix<f64>.filled(ul, 0.0)?
+        let mut right_transpose = Matrix<f64>.filled(vl, 0.0)?
+        let mut singular_values = List<f64>.new()
+        if k == 0 {
+            return Result.Ok(Svd { left, singular_values, right_transpose })
+        }
+        singular_values.resize(k, 0.0)
+        if integer_work != 0 {
+            status(
+                self.accelerate_gesdd(
+                    "dgesdd$NEWLAPACK",
+                    integer_work,
+                    a,
+                    &mut singular_values,
+                    &mut left,
+                    &mut right_transpose,
+                    0.0 as f64,
+                    |size: f64|: f64 { size as f64 },
+                )?,
+            )?
+            return Result.Ok(Svd { left, singular_values, right_transpose })
+        }
+        unsafe {
+            let native = self.lapack_symbol("LAPACKE_dgesdd")? as c fn(
+                i32,
+                u8,
+                i32,
+                i32,
+                CPtr<f64>,
+                i32,
+                CPtr<f64>,
+                CPtr<f64>,
+                i32,
+                CPtr<f64>,
+                i32,
+            ): i32
+            status(
+                native(
+                    la.order().code(),
+                    83,
+                    la.rows() as i32,
+                    la.cols() as i32,
+                    a.pointer_mut(),
+                    la.leading_dimension() as i32,
+                    (&mut singular_values[0]) as CPtr<f64>,
+                    left.pointer_mut(),
+                    ul.leading_dimension() as i32,
+                    right_transpose.pointer_mut(),
+                    vl.leading_dimension() as i32,
+                ),
+            )?
+        }
+        Result.Ok(Svd { left, singular_values, right_transpose })
+    }
+
+    /// Computes the inverse of A from its square LU, reusing the factor storage.
+    /// Single-precision: Inverts A from its square LU, reusing the factor storage. Consumes the
+    /// factorization; prefer solving with `getrs` when you only need A⁻¹ B.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, Matrix}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let a = Matrix<f32>.from_list(Layout.compact(1, 1).unwrap(), List.from([4.0])).unwrap()
+    /// let lu = match blas.getrf_f32(a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// let inverse = match blas.getri_f32(lu) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert_eq(inverse.get(0, 0), Option.Some(0.25 as f32))
+    /// ```
+    fn getri_f32(&self, lu: Lu<f32>): Result<Matrix<f32>, BlasError> {
+        let mut a = lu.factors
+        let la = a.layout()
+        let n = self.square("getri", la)?
+        if n == 0 {
+            return Result.Ok(a)
+        }
+        if self.needs_accelerate_lapack() {
+            singular_status(
+                self.accelerate_invert_owned(
+                    "sgetri$NEWLAPACK",
+                    &mut a,
+                    lu.pivot_rows.as_slice(),
+                    0.0 as f32,
+                    |size: f32|: f64 { size as f64 },
+                )?,
+            )?
+            return Result.Ok(a)
+        }
+        unsafe {
+            let native = self.lapack_symbol("LAPACKE_sgetri")? as c fn(i32, i32, CPtr<f32>, i32, CPtr<i32>): i32
+            singular_status(
+                native(
+                    la.order().code(),
+                    n as i32,
+                    a.pointer_mut(),
+                    la.leading_dimension() as i32,
+                    (&lu.pivot_rows[0]) as CPtr<i32>,
+                ),
+            )?
+        }
+        Result.Ok(a)
+    }
+
+    /// Computes a square matrix's determinant from pivot parity and U's diagonal.
+    /// Exactly singular inputs return zero; an empty determinant is one.
+    /// Single-precision: Computes the determinant of square A from pivot parity and U's diagonal.
+    /// Consumes A. Exactly singular inputs return zero; the empty determinant is one.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, Matrix}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let a = Matrix<f32>.from_list(Layout.compact(2, 2).unwrap(), List.from([0.0, 2.0, 1.0, 3.0])).unwrap()
+    /// let value = match blas.determinant_f32(a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert_eq(value, -2.0 as f32)
+    /// ```
+    fn determinant_f32(&self, a: Matrix<f32>): Result<f32, BlasError> {
+        let mut owned = a
+        let mut window = owned.view_mut()
+        self.determinant_view_f32(&mut window)
+    }
+
+    /// Inverts a square f32 window in place with GETRF and GETRI.
+    /// Column-major storage avoids a matrix copy. The native implementation
+    /// uses workspace; Accelerate packs row-major operands. On a native error, the logical cells
+    /// may contain partial factors. Shape and symbol checks precede writes.
+    /// Prefer solving a system when the inverse itself is not needed.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order}
+    /// let blas = Blas.open() orelse return
+    /// let mut cells: [f32; 7] = [99.0, 0.0, 2.0, 98.0, 1.0, 3.0, 97.0]
+    /// let mut a = MatrixViewMut<f32>.from_array(Layout.new(2, 2, 3, Order.RowMajor).unwrap(), &mut cells, 1).unwrap()
+    /// match blas.inverse_view_f32(&mut a) {
+    ///     Result.Ok(()) => {},
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert_eq(a.get(1, 0), Option.Some(0.5 as f32))
+    /// assert_eq(cells[3], 98.0 as f32)
+    /// ```
+    fn inverse_view_f32(&self, a: &mut MatrixViewMut<f32>): Result<(), BlasError> {
+        let layout = a.layout()
+        let n = self.square("inverse_view", layout)?
+        if n == 0 {
+            return Result.Ok(())
+        }
+        if self.needs_accelerate_lapack() {
+            let _ = unsafe { self.lapack_symbol("sgetri$NEWLAPACK")? }
+            let pivots = self.factor_window_f32(a)?
+            return singular_status(
+                self.accelerate_getri(
+                    "sgetri$NEWLAPACK",
+                    a,
+                    pivots.as_slice(),
+                    0.0 as f32,
+                    |size: f32|: f64 { size as f64 },
+                )?,
+            )
+        }
+        unsafe {
+            // Resolve GETRI first so a missing inverse routine cannot leave
+            // the caller's matrix replaced by an otherwise valid LU.
+            let native = self.lapack_symbol("LAPACKE_sgetri")? as c fn(i32, i32, CPtr<f32>, i32, CPtr<i32>): i32
+            let pivots = self.factor_window_f32(a)?
+            singular_status(
+                native(
+                    layout.order().code(),
+                    n as i32,
+                    a.pointer_mut(),
+                    layout.leading_dimension() as i32,
+                    (&pivots[0]) as CPtr<i32>,
+                ),
+            )
+        }
+    }
+
+    /// Computes the determinant of a square f32 window, overwriting
+    /// its logical cells with LU factors (partial factors on native failure).
+    /// Exactly singular input returns zero. An empty determinant is one.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, MatrixViewMut}
+    /// let blas = Blas.open() orelse return
+    /// let mut data: [f32; 4] = [0.0, 2.0, 1.0, 3.0]
+    /// let mut a = MatrixViewMut<f32>.from_array(Layout.compact(2, 2).unwrap(), &mut data).unwrap()
+    /// let value = match blas.determinant_view_f32(&mut a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert_eq(value, -2.0 as f32)
+    /// ```
+    fn determinant_view_f32(&self, a: &mut MatrixViewMut<f32>): Result<f32, BlasError> {
+        let n = self.square("determinant", a.layout())?
+        let pivots = match self.factor_window_f32(a) {
+            Result.Ok(rows) => rows,
+            Result.Err(BlasError.Singular(_)) => return Result.Ok(0.0),
+            Result.Err(other) => return Result.Err(other),
+        }
+        let mut product: f32 = 1.0
+        for i in 0..n {
+            let diagonal = a.get(i, i).unwrap()
+            product = if pivots[i] == (i + 1) as i32 { product * diagonal } else { -product * diagonal }
+        }
+        Result.Ok(product)
+    }
+
+    /// Solves full-rank least squares or a minimum-norm system in place.
+    /// B must have max(A.rows, A.cols) rows; the first solution rows replace B.
+    /// Single-precision: Solves full-rank least squares or a minimum-norm system in place.
+    /// B needs max(m, n) rows and A's storage order. Supply the right-hand sides in
+    /// the first m rows for A X = B, or n rows for Aᵀ X = B; the solution replaces
+    /// the first n or m rows respectively. A is overwritten with packed factors.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, Matrix, Transpose}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let mut a = Matrix<f32>.from_list(Layout.compact(2, 1).unwrap(), List.from([1.0, 1.0])).unwrap()
+    /// let mut rhs = Matrix<f32>.from_list(Layout.compact(2, 1).unwrap(), List.from([2.0, 4.0])).unwrap()
+    /// let _ = match blas.gels_f32(Transpose.No, &mut a, &mut rhs) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert((rhs.get(0, 0).unwrap() - 3.0).abs() < 1e-5)
+    /// ```
+    fn gels_f32(&self, op: Transpose, a: &mut Matrix<f32>, b: &mut Matrix<f32>): Result<(), BlasError> {
+        let mut av = a.view_mut()
+        let mut bv = b.view_mut()
+        self.gels_view_f32(op, &mut av, &mut bv)
+    }
+
+    /// `f32`: Solves full-rank least squares or a minimum-norm system in
+    /// borrowed windows. As in the owned method, the right-hand side
+    /// reserves max(m,n) rows and the input is overwritten with factors.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order, Transpose}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let mut a_storage: List<f32> = List.from([90.0, 1.0, 91.0, 1.0, 92.0])
+    /// let mut a = MatrixViewMut<f32>.from_list(Layout.new(2, 1, 2, Order.RowMajor).unwrap(), &mut a_storage, 1).unwrap()
+    /// let mut b_storage: List<f32> = List.from([80.0, 2.0, 81.0, 4.0, 82.0])
+    /// let mut b = MatrixViewMut<f32>.from_list(Layout.new(2, 1, 2, Order.RowMajor).unwrap(), &mut b_storage, 1).unwrap()
+    /// let _ = match blas.gels_view_f32(Transpose.No, &mut a, &mut b) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert((b.get(0, 0).unwrap() - 3.0).abs() < 1e-5)
+    /// assert_eq(b_storage[2], 81.0 as f32)
+    /// ```
+    fn gels_view_f32(&self, op: Transpose, a: &mut MatrixViewMut<f32>, b: &mut MatrixViewMut<f32>): Result<
+        (),
+        BlasError,
+    > {
+        let la = a.layout()
+        let lb = b.layout()
+        let m = la.rows()
+        let n = la.cols()
+        if lb.rows() != m.max(n) || la.order() != lb.order() {
+            return Result.Err(
+                self.shape_error(
+                    format("gels: A {m}x{n}, B {}x{}; B needs max(m,n) rows and matching order", lb.rows(), lb.cols()),
+                ),
+            )
+        }
+        if lb.cols() == 0 {
+            return Result.Ok(())
+        }
+        if m == 0 || n == 0 {
+            for i in 0..lb.rows() {
+                for j in 0..lb.cols() {
+                    let _ = b.set(i, j, 0.0)
+                }
+            }
+            return Result.Ok(())
+        }
+        if self.needs_accelerate_lapack() {
+            return singular_status(
+                self.accelerate_gels(
+                    "sgels$NEWLAPACK",
+                    op,
+                    a,
+                    b,
+                    0.0 as f32,
+                    |size: f32|: f64 { size as f64 },
+                )?,
+            )
+        }
+        unsafe {
+            let native = self.lapack_symbol("LAPACKE_sgels")? as c fn(
+                i32,
+                u8,
+                i32,
+                i32,
+                i32,
+                CPtr<f32>,
+                i32,
+                CPtr<f32>,
+                i32,
+            ): i32
+            singular_status(
+                native(
+                    la.order().code(),
+                    transpose_letter(op),
+                    m as i32,
+                    n as i32,
+                    lb.cols() as i32,
+                    a.pointer_mut(),
+                    la.leading_dimension() as i32,
+                    b.pointer_mut(),
+                    lb.leading_dimension() as i32,
+                ),
+            )
+        }
+    }
+
+    /// Returns ascending eigenvalues of a symmetric matrix. When `vectors`
+    /// is true, the columns of A are overwritten with eigenvectors.
+    /// Single-precision: Returns ascending eigenvalues of a real symmetric matrix, reading the chosen
+    /// triangle of A. A is overwritten; when `vectors` is true, it contains the eigenvectors
+    /// as columns in the same order as the returned eigenvalues.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, Matrix, Triangle}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let mut a = Matrix<f32>.from_list(Layout.compact(2, 2).unwrap(), List.from([3.0, 0.0, 0.0, 1.0])).unwrap()
+    /// let values = match blas.syev_f32(Triangle.Upper, &mut a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert_eq(values, List.from([1.0 as f32, 3.0 as f32]))
+    /// ```
+    fn syev_f32(&self, triangle: Triangle, a: &mut Matrix<f32>, vectors: bool = false): Result<List<f32>, BlasError> {
+        let mut av = a.view_mut()
+        self.syev_view_f32(triangle, &mut av, vectors)
+    }
+
+    /// `f32`: Returns ascending symmetric eigenvalues from a borrowed matrix
+    /// window. As in the owned method, the input is overwritten; requesting
+    /// vectors places them in the input window's columns.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order, Triangle}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let mut a_storage: List<f32> = List.from([90.0, 3.0, 0.0, 91.0, 0.0, 1.0, 92.0])
+    /// let mut a = MatrixViewMut<f32>.from_list(Layout.new(2, 2, 3, Order.RowMajor).unwrap(), &mut a_storage, 1).unwrap()
+    /// let eigenvalues = match blas.syev_view_f32(Triangle.Lower, &mut a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert_eq(eigenvalues, List.from([1.0 as f32, 3.0]))
+    /// assert_eq(a_storage[3], 91.0 as f32)
+    /// ```
+    fn syev_view_f32(&self, triangle: Triangle, a: &mut MatrixViewMut<f32>, vectors: bool = false): Result<
+        List<f32>,
+        BlasError,
+    > {
+        let la = a.layout()
+        let n = self.square("syev", la)?
+        let mut values = List<f32>.new()
+        if n == 0 {
+            return Result.Ok(values)
+        }
+        values.resize(n, 0.0)
+        if self.needs_accelerate_lapack() {
+            status(
+                self.accelerate_syev(
+                    "ssyev$NEWLAPACK",
+                    triangle,
+                    vectors,
+                    a,
+                    &mut values,
+                    0.0 as f32,
+                    |size: f32|: f64 { size as f64 },
+                )?,
+            )?
+            return Result.Ok(values)
+        }
+        let job: u8 = if vectors { 86 } else { 78 }
+        unsafe {
+            let native = self.lapack_symbol("LAPACKE_ssyev")? as c fn(i32, u8, u8, i32, CPtr<f32>, i32, CPtr<f32>): i32
+            status(
+                native(
+                    la.order().code(),
+                    job,
+                    triangle_letter(triangle),
+                    n as i32,
+                    a.pointer_mut(),
+                    la.leading_dimension() as i32,
+                    (&mut values[0]) as CPtr<f32>,
+                ),
+            )?
+        }
+        Result.Ok(values)
+    }
+
+    /// Returns the eigenvalues of real general A without computing eigenvectors.
+    /// A is overwritten. Nonreal conjugate pairs are adjacent in native order.
+    /// Single-precision: Returns eigenvalues of square real A without computing eigenvectors.
+    /// A is overwritten. Nonreal conjugate pairs are adjacent in native order.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, Matrix}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let mut a = Matrix<f32>.from_list(Layout.compact(2, 2).unwrap(), List.from([0.0, -1.0, 1.0, 0.0])).unwrap()
+    /// let values = match blas.geev_f32(&mut a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert((values.imag[0].abs() - 1.0).abs() < 1e-5)
+    /// assert((values.imag[0] + values.imag[1]).abs() < 1e-5)
+    /// ```
+    fn geev_f32(&self, a: &mut Matrix<f32>): Result<Eigenvalues<f32>, BlasError> {
+        let mut av = a.view_mut()
+        self.geev_view_f32(&mut av)
+    }
+
+    /// `f32`: Returns real and imaginary parts of the general eigenvalues
+    /// of the borrowed square matrix. The input window is overwritten.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let mut a_storage: List<f32> = List.from([90.0, 0.0, -1.0, 91.0, 1.0, 0.0, 92.0])
+    /// let mut a = MatrixViewMut<f32>.from_list(Layout.new(2, 2, 3, Order.RowMajor).unwrap(), &mut a_storage, 1).unwrap()
+    /// let eigenvalues = match blas.geev_view_f32(&mut a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert((eigenvalues.imag[0].abs() - 1.0).abs() < 1e-5)
+    /// assert_eq(a_storage[3], 91.0 as f32)
+    /// ```
+    fn geev_view_f32(&self, a: &mut MatrixViewMut<f32>): Result<Eigenvalues<f32>, BlasError> {
+        let la = a.layout()
+        let n = self.square("geev", la)?
+        let mut real = List<f32>.new()
+        let mut imag = List<f32>.new()
+        if n == 0 {
+            return Result.Ok(Eigenvalues { real, imag })
+        }
+        real.resize(n, 0.0)
+        imag.resize(n, 0.0)
+        if self.needs_accelerate_lapack() {
+            status(
+                self.accelerate_geev(
+                    "sgeev$NEWLAPACK",
+                    a,
+                    &mut real,
+                    &mut imag,
+                    0.0 as f32,
+                    |size: f32|: f64 { size as f64 },
+                )?,
+            )?
+            return Result.Ok(Eigenvalues { real, imag })
+        }
+        let mut unused_left: f32 = 0.0
+        let mut unused_right: f32 = 0.0
+        unsafe {
+            let native = self.lapack_symbol("LAPACKE_sgeev")? as c fn(
+                i32,
+                u8,
+                u8,
+                i32,
+                CPtr<f32>,
+                i32,
+                CPtr<f32>,
+                CPtr<f32>,
+                CPtr<f32>,
+                i32,
+                CPtr<f32>,
+                i32,
+            ): i32
+            status(
+                native(
+                    la.order().code(),
+                    78,
+                    78,
+                    n as i32,
+                    a.pointer_mut(),
+                    la.leading_dimension() as i32,
+                    (&mut real[0]) as CPtr<f32>,
+                    (&mut imag[0]) as CPtr<f32>,
+                    (&mut unused_left) as CPtr<f32>,
+                    1,
+                    (&mut unused_right) as CPtr<f32>,
+                    1,
+                ),
+            )?
+        }
+        Result.Ok(Eigenvalues { real, imag })
+    }
+
+    /// Computes thin U, descending singular values, and thin Vᵀ, overwriting A.
+    /// Single-precision: Computes the thin SVD, overwriting A. U and Vᵀ retain A's storage order
+    /// and have k columns and k rows respectively, where k = min(m, n).
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, Matrix}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let mut a = Matrix<f32>.from_list(Layout.compact(2, 1).unwrap(), List.from([3.0, 4.0])).unwrap()
+    /// let svd = match blas.gesdd_f32(&mut a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert_eq(svd.right_transpose.layout().rows(), 1)
+    /// assert((svd.singular_values[0] - 5.0).abs() < 1e-5)
+    /// ```
+    fn gesdd_f32(&self, a: &mut Matrix<f32>): Result<Svd<f32>, BlasError> {
+        let mut av = a.view_mut()
+        self.gesdd_view_f32(&mut av)
+    }
+
+    /// `f32`: Computes thin singular values and vectors from a borrowed
+    /// window, overwriting only its logical cells. The returned factor
+    /// matrices own their storage and keep the input's order.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let mut a_storage: List<f32> = List.from([90.0, 3.0, 91.0, 4.0, 92.0])
+    /// let mut a = MatrixViewMut<f32>.from_list(Layout.new(2, 1, 2, Order.RowMajor).unwrap(), &mut a_storage, 1).unwrap()
+    /// let svd = match blas.gesdd_view_f32(&mut a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert((svd.singular_values[0] - 5.0).abs() < 1e-5)
+    /// assert_eq(a_storage[2], 91.0 as f32)
+    /// ```
+    fn gesdd_view_f32(&self, a: &mut MatrixViewMut<f32>): Result<Svd<f32>, BlasError> {
+        let la = a.layout()
+        let k = la.rows().min(la.cols())
+        let integer_work = if self.needs_accelerate_lapack() { accelerate_svd_iwork(k)? } else { 0 }
+        let ul = Layout.compact(la.rows(), k, la.order())?
+        let vl = Layout.compact(k, la.cols(), la.order())?
+        let mut left = Matrix<f32>.filled(ul, 0.0)?
+        let mut right_transpose = Matrix<f32>.filled(vl, 0.0)?
+        let mut singular_values = List<f32>.new()
+        if k == 0 {
+            return Result.Ok(Svd { left, singular_values, right_transpose })
+        }
+        singular_values.resize(k, 0.0)
+        if integer_work != 0 {
+            status(
+                self.accelerate_gesdd(
+                    "sgesdd$NEWLAPACK",
+                    integer_work,
+                    a,
+                    &mut singular_values,
+                    &mut left,
+                    &mut right_transpose,
+                    0.0 as f32,
+                    |size: f32|: f64 { size as f64 },
+                )?,
+            )?
+            return Result.Ok(Svd { left, singular_values, right_transpose })
+        }
+        unsafe {
+            let native = self.lapack_symbol("LAPACKE_sgesdd")? as c fn(
+                i32,
+                u8,
+                i32,
+                i32,
+                CPtr<f32>,
+                i32,
+                CPtr<f32>,
+                CPtr<f32>,
+                i32,
+                CPtr<f32>,
+                i32,
+            ): i32
+            status(
+                native(
+                    la.order().code(),
+                    83,
+                    la.rows() as i32,
+                    la.cols() as i32,
+                    a.pointer_mut(),
+                    la.leading_dimension() as i32,
+                    (&mut singular_values[0]) as CPtr<f32>,
+                    left.pointer_mut(),
+                    ul.leading_dimension() as i32,
+                    right_transpose.pointer_mut(),
+                    vl.leading_dimension() as i32,
+                ),
+            )?
+        }
+        Result.Ok(Svd { left, singular_values, right_transpose })
+    }
+}
