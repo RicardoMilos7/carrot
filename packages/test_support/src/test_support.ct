@@ -328,6 +328,24 @@ fn snapshot_yaml<T: Serialize>(stable_view: &T): Result<String, SnapshotError> {
     yaml.to_string(stable_view).map_err(|why| SnapshotError.Invalid(format("{why}")))
 }
 
+/// Serialize and redact a value before using it as a YAML 1.2 snapshot.
+/// Output uses JSON-compatible flow syntax, so numbers and quotes keep
+/// their original spelling while every matching value is removed.
+///
+/// ```carrot
+/// use test_support.snapshot_yaml_redacted
+/// use yaml
+/// struct Item : Serialize, Deserialize { token: String, ready: bool }
+/// let keys = ["token"]
+/// let text = snapshot_yaml_redacted(&Item { token: "varying".to_string(), ready: true }, keys[0..1]).unwrap()
+/// let stable = yaml.from_str<Item>(text.as_str()).unwrap()
+/// assert_eq(stable.token.as_str(), "<redacted>")
+/// assert(stable.ready)
+/// ```
+fn snapshot_yaml_redacted<T: Serialize>(value: &T, redacted_keys: [str]): Result<String, SnapshotError> {
+    snapshot_json(value, redacted_keys)
+}
+
 priv struct Entry : Serialize {
     token: String,
     stable: i32,
@@ -412,4 +430,24 @@ test "model reduction is bounded and returns the original trace when budget is z
     assert_eq((reduced.replays, reduced.failure.trace.len()), (0, 2))?
     let matched = replay_model(6, commands[0..2], 0, 0, |_: &mut i32, c: &i32| *c, |_: &mut i32, c: &i32| *c)?
     assert(matched.is_none())?
+}
+
+priv struct Envelope : Serialize, Deserialize {
+    items: List<Credential>,
+}
+priv struct Credential : Serialize, Deserialize {
+    token: String,
+    label: String,
+}
+
+test "YAML flow snapshots redact nested credentials, preserving escaped safe values" {
+    let keys = ["token"]
+    let value = Envelope {
+        items: List.from([Credential { token: "do not record".to_string(), label: "a: b\n🦀".to_string() }]),
+    }
+    let encoded = snapshot_yaml_redacted(&value, keys[0..1])?
+    assert(!encoded.as_str().contains("do not record"))?
+    let decoded = yaml.from_str<Envelope>(encoded.as_str())?
+    assert_eq(decoded.items[0].token.as_str(), "<redacted>")?
+    assert_eq(decoded.items[0].label.as_str(), "a: b\n🦀")?
 }

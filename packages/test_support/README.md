@@ -15,8 +15,10 @@ For snapshots, prepare structured text with `snapshot_json` or
 `snapshot_yaml`, then use the existing inline or file `assert_snapshot`.
 Use `display: true` to snapshot raw rendered text. The JSON helper redacts an
 entire value when its key exactly matches a configured name, at any nesting
-depth. It keeps existing key order and numeric spellings. YAML takes a
-caller-provided stable projection; do not include sensitive fields in it.
+depth. It keeps existing key order and numeric spellings. For readable YAML
+block output, pass a safe caller-selected projection to `snapshot_yaml`.
+For key-based redaction, use `snapshot_yaml_redacted`, which produces
+JSON-compatible YAML flow text and does not expose the original values.
 
 ```carrot
 use test_support.snapshot_json

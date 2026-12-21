@@ -131,8 +131,8 @@ terminal interfaces, see [graphics, audio, and windows](/packages/graphics-and-m
   for inspection. You can also use an exhaustive match as your transition function.
 - [`test_support`](/api/test_support/index.html) compares a stateful reference model to your implementation,
   and prepares JSON or YAML text for the built-in snapshot runner. Replay a recorded command trace without
-  its generator, or reduce it with a bounded search that keeps the same mismatch. Select stable fields and redact secrets before
-  snapshotting a response.
+  its generator, or reduce it with a bounded search that keeps the same mismatch. Use a stable projection
+  or redact selected keys before snapshotting JSON or YAML.
 
 ```carrot
 use cron.Cron

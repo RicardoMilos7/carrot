@@ -32,7 +32,8 @@
 - **TS2.** Structured JSON snapshot preparation rejects invalid or duplicate
   fields and bounds depth and node count. It replaces the full value at
   matching keys recursively, preserving number tokens and source key order.
-  YAML snapshot preparation serializes a caller-chosen stable projection.
+  YAML snapshot preparation serializes a caller-chosen stable projection,
+  or emits JSON-compatible YAML flow syntax with the same key redaction.
   The existing snapshot runner owns review, diffs and failure policy.
 
 Run `carrot test packages/cron`, `carrot test packages/state_machine`, and
