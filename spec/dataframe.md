@@ -55,8 +55,12 @@ physical lines are skipped, an unquoted empty field is null, and a quoted
 empty field in a record of two or more fields is empty text. A lone quoted
 empty field represents null. Export refuses a single text column that
 includes empty text, or a nonempty table without columns, rather than losing
-information. CSV output uses LF. JSON uses the official `json`
-serialization framework and preserves empty text versus null.
+information. The opt-in `blank_single_nulls: true` option on both CSV
+entry points instead preserves physical blank records as null for
+one-column files and treats quoted empty fields as empty strings.
+Blank lines before the header or in wider records still skip.
+CSV output uses LF. JSON uses the official `json` serialization
+framework and preserves empty text versus null without a dialect change.
 
 An in-memory table is bounded to 1,000,000 rows, 256 columns, and 8,000,000
 cells; imports additionally cap the input text at 32 MiB. Bounds are checked

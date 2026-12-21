@@ -26,8 +26,22 @@ BlueZ central.
   descriptor paths. Characteristic writes select request or command. Backend
   errors are propagated, not retried as another form of write. The package
   does not initiate pairing.
-- **BTLE5. Not shipped.** Windows/macOS backends, async task parking, event
-  streams, notifications, and hardware-specific controls remain follow-ups.
+- **BTLE5. Value stream.** `Bluez.notifications` explicitly starts a notification
+  session on one selected characteristic. A worker-owned system bus installs
+  a BlueZ sender and exact path match before StartNotify, and forwards owned
+  `Value` changes to a bounded channel. Notification, indication and read
+  updates use the same OS property; the stream does not invent a distinction.
+  Full queues terminate with `Limit`; stop releases the session, and waiting on
+  values or completion parks only the calling task.
+- **BTLE6. Device stream.** `Bluez.scan_events` gives one owned OS worker
+  its own discovery session and listens for BlueZ device object additions and
+  property changes. It reads a changed device's latest properties and applies
+  the requested name and service filters before sending advertisement updates.
+  BlueZ may coalesce radio reports. Adapter-local Connected transitions are
+  separate events and do not depend on the advertisement filter. A full
+  event queue terminates with `Limit`; stop releases this scan only.
+- **BTLE7. Not shipped.** Windows/macOS providers and task parking for the
+  older synchronous method APIs remain follow-ups.
 
 Verification: `carrot test packages/bluetooth` covers AD, UUIDs, and path bounds.
 `packages/bluetooth/fixtures/check_mock.sh carrot` uses real sd-bus messaging

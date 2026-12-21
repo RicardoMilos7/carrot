@@ -1,0 +1,204 @@
+//! Native x86-64 feature discovery. Never execute an AVX-family instruction to test its presence.
+
+priv use std.target.{Arch, arch}
+
+priv use cpu.{CpuInfo, Feature, empty_info, push_feature}
+
+priv type Registers = (u32, u32, u32, u32)
+
+priv struct X86Registers {
+    basic: Registers,
+    signature: Registers,
+    features: Registers,
+    brand: [Registers; 3],
+    xcr0: u64,
+}
+
+priv fn empty_x86(): X86Registers {
+    let empty: Registers = (0, 0, 0, 0)
+    X86Registers { basic: empty, signature: empty, features: empty, brand: [empty, empty, empty], xcr0: 0 }
+}
+
+priv fn bit(value: u32, position: u32): bool {
+    value & ((1 as u32) << position) != 0
+}
+
+priv fn os_xsave(ecx: u32): bool {
+    bit(ecx, 26) && bit(ecx, 27)
+}
+
+priv fn capture_x86(): X86Registers {
+    let mut regs = empty_x86()
+    if arch == Arch.X86_64 {
+        regs.basic = __cpuid(0, 0)
+        if regs.basic.0 >= 1 {
+            regs.signature = __cpuid(1, 0)
+        }
+        if regs.basic.0 >= 7 {
+            regs.features = __cpuid(7, 0)
+        }
+        if os_xsave(regs.signature.2) {
+            // XSAVE + OSXSAVE establish that XGETBV is accessible. Index 0
+            // reads XCR0, which describes user-register state the OS saves.
+            regs.xcr0 = unsafe { __xgetbv(0) }
+        }
+        let extended = __cpuid(0x80000000, 0)
+        if extended.0 >= 0x80000004 {
+            regs.brand = [__cpuid(0x80000002, 0), __cpuid(0x80000003, 0), __cpuid(0x80000004, 0)]
+        }
+    }
+    regs
+}
+
+priv fn put_word(out: &mut List<u8>, value: u32) {
+    for shift in [0, 8, 16, 24] {
+        let b = ((value >> shift) & 255) as u8
+        out.push(b)
+    }
+}
+
+priv fn register_text(bytes: List<u8>): Option<String> {
+    let mut length: usize = 0
+    while length < bytes.len() && bytes[length] != 0 {
+        if bytes[length] < 32 || bytes[length] > 126 {
+            return Option.None
+        }
+        length += 1
+    }
+    let text = String.from_utf8_lossy(bytes.as_slice()[0..length])
+    let clean = text.as_str().trim()
+    if clean.is_empty() {
+        Option.None
+    } else {
+        Option.Some(clean.to_string())
+    }
+}
+
+priv fn apply_x86_identity(out: &mut CpuInfo, regs: &X86Registers) {
+    let mut vendor = List<u8>.with_capacity(12)
+    put_word(&mut vendor, regs.basic.1)
+    put_word(&mut vendor, regs.basic.3)
+    put_word(&mut vendor, regs.basic.2)
+    if let Option.Some(vendor) = register_text(vendor) {
+        out.vendor = Option.Some(vendor)
+    }
+    let mut brand = List<u8>.with_capacity(48)
+    for leaf in regs.brand {
+        put_word(&mut brand, leaf.0)
+        put_word(&mut brand, leaf.1)
+        put_word(&mut brand, leaf.2)
+        put_word(&mut brand, leaf.3)
+    }
+    if let Option.Some(brand) = register_text(brand) {
+        out.brand = Option.Some(brand)
+    }
+    if regs.basic.0 >= 1 {
+        let version = regs.signature.0
+        let base_family = (version >> 8) & 15
+        let family = if base_family == 15 { base_family + ((version >> 20) & 255) } else { base_family }
+        let base_model = (version >> 4) & 15
+        let model = if base_family == 6 || base_family == 15 {
+            base_model + (((version >> 16) & 15) << 4)
+        } else {
+            base_model
+        }
+        out.family = Option.Some(family)
+        out.model = Option.Some(model)
+        out.stepping = Option.Some(version & 15)
+    }
+}
+
+priv fn x86_features(regs: &X86Registers): List<Feature> {
+    let mut found = List<Feature>.new()
+    if regs.basic.0 < 1 {
+        return found
+    }
+    let ecx = regs.signature.2
+    let ebx7: u32 = if regs.basic.0 >= 7 { regs.features.1 } else { 0 }
+    let ecx7: u32 = if regs.basic.0 >= 7 { regs.features.2 } else { 0 }
+    // XCR0 bit 1 enables XMM, bit 2 enables YMM, and bits 5:7 enable
+    // opmask, ZMM_Hi256 and Hi16_ZMM. Require the complete relevant state.
+    let avx = bit(ecx, 28) && os_xsave(ecx) && (regs.xcr0 & 0x6) == 0x6
+    let avx512 = avx && bit(ebx7, 16) && (regs.xcr0 & 0xe6) == 0xe6
+    for item in [
+        (Feature.Sse2, bit(regs.signature.3, 26)),
+        (Feature.Sse3, bit(ecx, 0)),
+        (Feature.Pclmulqdq, bit(ecx, 1)),
+        (Feature.Ssse3, bit(ecx, 9)),
+        (Feature.Fma, avx && bit(ecx, 12)),
+        (Feature.Sse41, bit(ecx, 19)),
+        (Feature.Sse42, bit(ecx, 20)),
+        (Feature.Popcnt, bit(ecx, 23)),
+        (Feature.Aes, bit(ecx, 25)),
+        (Feature.Avx, avx),
+        (Feature.Rdrand, bit(ecx, 30)),
+        (Feature.Bmi1, bit(ebx7, 3)),
+        (Feature.Avx2, avx && bit(ebx7, 5)),
+        (Feature.Bmi2, bit(ebx7, 8)),
+        (Feature.Avx512F, avx512),
+        (Feature.Avx512Dq, avx512 && bit(ebx7, 17)),
+        (Feature.Rdseed, bit(ebx7, 18)),
+        (Feature.Sha, bit(ebx7, 29)),
+        (Feature.Avx512Bw, avx512 && bit(ebx7, 30)),
+        (Feature.Avx512Vl, avx512 && bit(ebx7, 31)),
+        (Feature.Avx512Vnni, avx512 && bit(ecx7, 11)),
+    ] {
+        push_feature(&mut found, item.0, item.1)
+    }
+    found
+}
+
+priv fn native_x86(out: &mut CpuInfo, kernel_flags_known: bool) {
+    let regs = capture_x86()
+    apply_x86_identity(out, &regs)
+    let native = x86_features(&regs)
+    let mut verified = List<Feature>.new()
+    verified.push(Feature.Sse2)
+    for feature in native {
+        push_feature(&mut verified, feature, !kernel_flags_known || out.has(feature))
+    }
+    out.features = verified
+}
+
+test "AMD EPYC virtual host register sample decodes identity and requires complete XCR0" {
+    // Collected on the native Linux AMD EPYC 9V74 guest via GCC __cpuid_count
+    // and _xgetbv; the raw independent sample is recorded in tests/cpu/.
+    let mut regs = X86Registers {
+        basic: (0x1c, 0x68747541, 0x444d4163, 0x69746e65),
+        signature: (0x00a10f11, 0x03090800, 0xfffa3203, 0x178bfbff),
+        features: (0x1, 0xf1bf07ab, 0x00405fc6, 0x20000010),
+        brand: [
+            (0x20444d41, 0x43595045, 0x37563920, 0x30382034),
+            (0x726f432d, 0x72502065, 0x7365636f, 0x20726f73),
+            (0x20202020, 0x20202020, 0x20202020, 0x00202020),
+        ],
+        xcr0: 0xe7,
+    }
+    let mut info = empty_info(Arch.X86_64, 1)
+    apply_x86_identity(&mut info, &regs)
+    assert_eq(info.vendor.unwrap().as_str(), "AuthenticAMD")?
+    assert_eq(info.brand.unwrap().as_str(), "AMD EPYC 9V74 80-Core Processor")?
+    assert_eq(info.family, Option.Some(25))?
+    assert_eq(info.model, Option.Some(17))?
+    assert_eq(info.stepping, Option.Some(1))?
+    let enabled = x86_features(&regs)
+    assert(enabled.contains(&Feature.Avx2))?
+    assert(enabled.contains(&Feature.Avx512Vnni))?
+    assert(enabled.contains(&Feature.Aes))?
+    assert(enabled.contains(&Feature.Sha))?
+    regs.xcr0 = 0x6
+    let avx = x86_features(&regs)
+    assert(avx.contains(&Feature.Avx2))?
+    assert(!avx.contains(&Feature.Avx512F))?
+    assert(!avx.contains(&Feature.Avx512Vnni))?
+    regs.xcr0 = 0x2
+    let disabled = x86_features(&regs)
+    assert(!disabled.contains(&Feature.Avx))?
+    assert(!disabled.contains(&Feature.Fma))?
+    assert(disabled.contains(&Feature.Bmi2))?
+    regs.xcr0 = 0xe7
+    regs.signature.2 &= 0xf7ffffff
+    assert(!x86_features(&regs).contains(&Feature.Avx))?
+    regs.basic.0 = 1
+    assert(!x86_features(&regs).contains(&Feature.Bmi2))?
+}

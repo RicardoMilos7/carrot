@@ -20,6 +20,7 @@ extern int sd_bus_process(sd_bus *, sd_bus_message **);
 extern int sd_bus_wait(sd_bus *, uint64_t);
 extern const char *sd_bus_message_get_member(sd_bus_message *);
 extern int sd_bus_message_new_method_return(sd_bus_message *, sd_bus_message **);
+extern int sd_bus_message_new_signal(sd_bus *, sd_bus_message **, const char *, const char *, const char *);
 extern int sd_bus_message_open_container(sd_bus_message *, char, const char *);
 extern int sd_bus_message_close_container(sd_bus_message *);
 extern int sd_bus_message_append_basic(sd_bus_message *, char, const void *);
@@ -108,43 +109,90 @@ static void begin_obj(sd_bus_message *m, const char *path, const char *iface) {
 }
 static void end_obj(sd_bus_message *m) { end(m); end(m); end(m); end(m); }
 
+static void device_fields(sd_bus_message *out, int connected) {
+    int16_t rssi = -42, tx_power = -12;
+    uint16_t company = 0x004c;
+    property(out, "Name", 's', "Fixture");
+    property(out, "Address", 's', "FA:00:00:00:00:01");
+    property(out, "Adapter", 'o', adapter_path);
+    property(out, "Connected", 'b', &connected);
+    property(out, "ServicesResolved", 'b', &connected);
+    property(out, "RSSI", 'n', &rssi);
+    property(out, "TxPower", 'n', &tx_power);
+    property(out, "Ignored", 's', "legacy");
+    string_list(out, "UUIDs", battery_uuid, NULL);
+    ad_bytes(out, "ManufacturerData", 'q', &company);
+    ad_bytes(out, "ServiceData", 's', battery_uuid);
+}
+
+static void device_added(sd_bus *bus) {
+    sd_bus_message *signal = NULL;
+    must(sd_bus_message_new_signal(bus, &signal, "/", "org.freedesktop.DBus.ObjectManager", "InterfacesAdded"));
+    must(sd_bus_message_append_basic(signal, 'o', device_path));
+    begin(signal, 'a', "{sa{sv}}");
+    begin(signal, 'e', "sa{sv}");
+    must(sd_bus_message_append_basic(signal, 's', "org.bluez.Device1"));
+    begin(signal, 'a', "{sv}"); end(signal); end(signal); end(signal);
+    must(sd_bus_send(bus, signal, NULL));
+    sd_bus_message_unref(signal);
+}
+
+static void connection_changed(sd_bus *bus, int connected) {
+    sd_bus_message *signal = NULL;
+    must(sd_bus_message_new_signal(bus, &signal, device_path, "org.freedesktop.DBus.Properties", "PropertiesChanged"));
+    must(sd_bus_message_append_basic(signal, 's', "org.bluez.Device1"));
+    begin(signal, 'a', "{sv}");
+    property(signal, "Connected", 'b', &connected);
+    end(signal);
+    begin(signal, 'a', "s"); end(signal);
+    must(sd_bus_send(bus, signal, NULL));
+    sd_bus_message_unref(signal);
+}
+
+static void notify_value(sd_bus *bus, const char *path, uint8_t first) {
+    const uint8_t value[] = {first, 0, 0xff};
+    sd_bus_message *signal = NULL;
+    must(sd_bus_message_new_signal(bus, &signal, path, "org.freedesktop.DBus.Properties", "PropertiesChanged"));
+    must(sd_bus_message_append_basic(signal, 's', "org.bluez.GattCharacteristic1"));
+    begin(signal, 'a', "{sv}");
+    begin(signal, 'e', "sv");
+    must(sd_bus_message_append_basic(signal, 's', "Value"));
+    begin(signal, 'v', "ay");
+    must(sd_bus_message_append_array(signal, 'y', value, sizeof(value)));
+    end(signal); end(signal); end(signal);
+    begin(signal, 'a', "s"); end(signal);
+    must(sd_bus_send(bus, signal, NULL));
+    sd_bus_message_unref(signal);
+}
+
 static int callback(sd_bus_message *request, void *userdata, sd_bus_error *error) {
     (void)error;
     sd_bus *bus = userdata;
     const char *method = sd_bus_message_get_member(request);
     if (!method) return 0;
-    static int filter, scan, connected;
+    static int filter, scan, connected, notifying;
     if (!strcmp(method, "SetDiscoveryFilter")) { check_filter(request); filter = 1; }
     else if (!strcmp(method, "StartDiscovery") && filter) scan = 1;
     else if (!strcmp(method, "StopDiscovery") && scan && !connected) scan = 0;
     else if (!strcmp(method, "Connect") && scan) connected = 1;
-    else if (!strcmp(method, "Disconnect") && connected) connected = 0;
-    else if (!strcmp(method, "GetManagedObjects")) {}
+    else if (!strcmp(method, "Disconnect") && connected && !notifying) connected = 0;
+    else if (!strcmp(method, "StartNotify") && connected && !notifying) notifying = 1;
+    else if (!strcmp(method, "StopNotify") && connected && notifying) notifying = 0;
+    else if (!strcmp(method, "GetManagedObjects") || !strcmp(method, "GetAll")) {}
     else if (connected && (!strcmp(method, "ReadValue") || !strcmp(method, "WriteValue"))) {}
     else return 0;
     sd_bus_message *out = NULL;
     must(sd_bus_message_new_method_return(request, &out));
     if (!strcmp(method, "GetManagedObjects")) {
         int powered = 1;
-        int16_t rssi = -42, tx_power = -12;
-        uint16_t company = 0x004c, mtu = 185;
+        uint16_t mtu = 185;
         begin(out, 'a', "{oa{sa{sv}}}");
         begin_obj(out, adapter_path, "org.bluez.Adapter1");
         property(out, "Powered", 'b', &powered);
         property(out, "Address", 's', "00:00:00:00:00:01");
         end_obj(out);
         begin_obj(out, device_path, "org.bluez.Device1");
-        property(out, "Name", 's', "Fixture");
-        property(out, "Address", 's', "FA:00:00:00:00:01");
-        property(out, "Adapter", 'o', adapter_path);
-        property(out, "Connected", 'b', &connected);
-        property(out, "ServicesResolved", 'b', &connected);
-        property(out, "RSSI", 'n', &rssi);
-        property(out, "TxPower", 'n', &tx_power);
-        property(out, "Ignored", 's', "legacy");
-        string_list(out, "UUIDs", battery_uuid, NULL);
-        ad_bytes(out, "ManufacturerData", 'q', &company);
-        ad_bytes(out, "ServiceData", 's', battery_uuid);
+        device_fields(out, connected);
         end_obj(out);
         begin_obj(out, service_path, "org.bluez.GattService1");
         property(out, "Device", 'o', device_path);
@@ -161,6 +209,12 @@ static int callback(sd_bus_message *request, void *userdata, sd_bus_error *error
         property(out, "UUID", 's', "00002901-0000-1000-8000-00805f9b34fb");
         end_obj(out);
         end(out);
+    } else if (!strcmp(method, "GetAll")) {
+        const char *actual = NULL;
+        if (sd_bus_message_read_basic(request, 's', &actual) != 1 || strcmp(actual, "org.bluez.Device1")) exit(6);
+        begin(out, 'a', "{sv}");
+        device_fields(out, connected);
+        end(out);
     } else if (!strcmp(method, "ReadValue")) {
         const unsigned char bytes[] = {0, 0x7f, 0xff};
         must(sd_bus_message_append_array(out, 'y', bytes, sizeof(bytes)));
@@ -172,6 +226,12 @@ static int callback(sd_bus_message *request, void *userdata, sd_bus_error *error
     }
     must(sd_bus_send(bus, out, NULL));
     sd_bus_message_unref(out);
+    if (!strcmp(method, "StartDiscovery")) device_added(bus);
+    if (!strcmp(method, "Connect") || !strcmp(method, "Disconnect")) connection_changed(bus, connected);
+    if (!strcmp(method, "StartNotify")) {
+        notify_value(bus, descriptor_path, 0xff); /* no cross-characteristic delivery */
+        notify_value(bus, char_path, 0x19);
+    }
     return 1;
 }
 

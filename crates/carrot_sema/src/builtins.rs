@@ -79,6 +79,8 @@ pub(crate) fn builtin(name: &str) -> Option<Builtin> {
         "__run" => Builtin::RunCommand,
         "__target_os" => Builtin::TargetOs,
         "__target_arch" => Builtin::TargetArch,
+        "__cpuid" => Builtin::CpuId,
+        "__xgetbv" => Builtin::Xgetbv,
         "__debug_assertions" => Builtin::DebugAssertions,
         "__build_profile" => Builtin::BuildProfile,
         "__alloc" => Builtin::RawAlloc,
@@ -232,6 +234,8 @@ pub(crate) fn builtin_sig(b: Builtin, globals: &Globals) -> Signature {
         Builtin::Panic | Builtin::Unreachable | Builtin::ProcessExit => Ty::Never,
         Builtin::TargetOs | Builtin::TargetArch | Builtin::BuildProfile => Ty::Str,
         Builtin::DebugAssertions => Ty::Bool,
+        Builtin::CpuId => Ty::Tuple(vec![Ty::Int(IntTy::U32); 4]),
+        Builtin::Xgetbv => Ty::Int(IntTy::U64),
         Builtin::StringNew
         | Builtin::StringFrom
         | Builtin::CStrToString
@@ -461,6 +465,8 @@ pub(crate) fn builtin_sig(b: Builtin, globals: &Globals) -> Signature {
             ParamSig::plain(Ty::Int(IntTy::I32)),
             ParamSig::plain(Ty::Bool),
         ],
+        Builtin::CpuId => vec![ParamSig::plain(Ty::Int(IntTy::U32)); 2],
+        Builtin::Xgetbv => vec![ParamSig::plain(Ty::Int(IntTy::U32))],
         Builtin::FloatFromBits(FloatTy::F32) => vec![ParamSig::plain(Ty::Int(IntTy::U32))],
         Builtin::FloatFromBits(FloatTy::F64) => vec![ParamSig::plain(Ty::Int(IntTy::U64))],
         // `Heap.new` is checked separately: its result type depends on the value.

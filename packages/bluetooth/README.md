@@ -18,8 +18,16 @@ and manufacturer/service data when BlueZ supplies them. The `services`,
 characteristic snapshots include available flags and optional MTU. Writes can
 request acknowledgement or use a command. Calls have a finite
 timeout and may block their calling worker. Importing the package does not
-contact the service. macOS/Windows backends, notification channels, live
-advertisement streaming and task parking are not included yet (#1346).
+contact the service. Use `Bluez.notifications` on a connected characteristic
+for a bounded stream of owned value updates; BlueZ uses this property for
+notifications, indications, and successful reads. The stream parks the
+calling task and uses a separate worker-owned bus. Call `stop()` to release
+the subscription and report its final status, including queue overflow.
+Use `Bluez.scan_events` to receive filtered live advertisement updates and
+adapter-local connection/disconnection events. BlueZ may coalesce radio
+packets, so an event represents its latest cached advertising properties.
+The older synchronous methods still block their calling worker.
+macOS/Windows central providers are not included yet (#1346).
 
 - [BlueZ adapter and discovery API](https://github.com/bluez/bluez/blob/master/doc/org.bluez.Adapter.rst)
 - [systemd sd-bus message API](https://www.freedesktop.org/software/systemd/man/latest/sd_bus_message_read_basic.html)

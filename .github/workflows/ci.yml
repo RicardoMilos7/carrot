@@ -759,6 +759,10 @@ jobs:
         if: matrix.part == 'tools-pkg-src-debug'
         run: target/carrot_test_driver check_source_tests
 
+      - name: Check CPU features and topology against the host
+        if: matrix.part == 'tools-pkg-src-debug'
+        run: python3 tests/check_cpu.py --carrot target/ci/carrot
+
       - name: Run the tests in the std and package sources (release)
         if: matrix.part == 'tools-pkg-src-release'
         run: target/carrot_test_driver check_source_tests --release
@@ -1565,6 +1569,10 @@ jobs:
       - name: Run the tests in the std and package sources (debug)
         if: matrix.part == 'tools-pkg-src-debug'
         run: target/carrot_test_driver check_source_tests
+
+      - name: Check CPU features and topology against the host
+        if: matrix.part == 'tools-pkg-src-debug'
+        run: python3 tests/check_cpu.py --carrot target/ci/carrot
 
       - name: Run the tests in the std and package sources (release)
         if: matrix.part == 'tools-pkg-src-release'
@@ -2440,6 +2448,10 @@ jobs:
       - name: Run the tests in the std and package sources (debug)
         if: matrix.part == 'tools-pkg-src-debug'
         run: target/carrot_test_driver check_source_tests
+
+      - name: Check CPU features and topology against the host
+        if: matrix.part == 'tools-pkg-src-debug'
+        run: python tests/check_cpu.py --carrot target/ci/carrot.exe
 
       - name: Run the tests in the std and package sources (release)
         if: matrix.part == 'tools-pkg-src-release'

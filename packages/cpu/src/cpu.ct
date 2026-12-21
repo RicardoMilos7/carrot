@@ -1,4 +1,4 @@
-//! Conservative target baseline and kernel-reported CPU features.
+//! Conservative target baseline and native CPU capabilities.
 priv use std.target.{Arch, Os, arch, os}
 priv use std.thread
 
@@ -6,8 +6,9 @@ use topology.{CacheInfo, CacheKind, CoreClass, Topology}
 priv use topology.linux_topology
 priv use topology_macos.{mac_text, mac_topology}
 priv use topology_windows.windows_topology
+priv use x86.native_x86
 
-/// A processor capability interpreted from target or OS reports.
+/// A processor capability confirmed by native detection and OS reports.
 ///
 /// ```
 /// use cpu
@@ -144,7 +145,7 @@ priv fn flag_feature(token: str): Option<Feature> {
         "avx512bw" => Feature.Avx512Bw,
         "avx512dq" => Feature.Avx512Dq,
         "avx512vl" => Feature.Avx512Vl,
-        "avx512_vnni" => Feature.Avx512Vnni,
+        "avx512_vnni" | "avx512vnni" => Feature.Avx512Vnni,
         "aes" => Feature.Aes,
         "pclmulqdq" => Feature.Pclmulqdq,
         "sha_ni" => Feature.Sha,
@@ -257,6 +258,10 @@ priv fn kernel_hex(value: str): Option<u32> {
 priv fn linux_arm(features: &mut List<Feature>) {
     let first = unsafe { getauxval(16) } as u64
     let second = unsafe { getauxval(26) } as u64
+    decode_linux_hwcap(features, first, second)
+}
+
+priv fn decode_linux_hwcap(features: &mut List<Feature>, first: u64, second: u64) {
     for item in [
         (Feature.Neon, 1),
         (Feature.Aes, 3),
@@ -265,7 +270,6 @@ priv fn linux_arm(features: &mut List<Feature>) {
         (Feature.Sha2, 6),
         (Feature.Crc32, 7),
         (Feature.Lse, 8),
-        (Feature.Fp16, 10),
         (Feature.DotProduct, 20),
         (Feature.Sha3, 17),
         (Feature.Sha512, 21),
@@ -273,7 +277,9 @@ priv fn linux_arm(features: &mut List<Feature>) {
     ] {
         push_feature(features, item.0, first & (1 << item.1) != 0)
     }
-    push_feature(features, Feature.Sve2, second & 2 != 0)
+    // FP16 requires both scalar and ASIMD half precision. SVE2 builds on SVE.
+    push_feature(features, Feature.Fp16, first & 0x600 == 0x600)
+    push_feature(features, Feature.Sve2, first & (1 << 22) != 0 && second & 2 != 0)
 }
 
 priv fn mac_word(key: str): Option<u32> {
@@ -291,62 +297,40 @@ priv fn mac_word(key: str): Option<u32> {
 }
 
 priv fn mac_features(features: &mut List<Feature>) {
-    if arch == Arch.X86_64 {
-        for item in [
-            (Feature.Sse3, "hw.optional.sse3"),
-            (Feature.Ssse3, "hw.optional.supplementalsse3"),
-            (Feature.Sse41, "hw.optional.sse4_1"),
-            (Feature.Sse42, "hw.optional.sse4_2"),
-            (Feature.Avx, "hw.optional.avx1_0"),
-            (Feature.Avx2, "hw.optional.avx2_0"),
-        ] {
-            push_feature(features, item.0, mac_word(item.1).unwrap_or(0) == 1)
-        }
-    } else {
-        for item in [
-            (Feature.Aes, "hw.optional.arm.FEAT_AES"),
-            (Feature.Pmull, "hw.optional.arm.FEAT_PMULL"),
-            (Feature.Sha1, "hw.optional.arm.FEAT_SHA1"),
-            (Feature.Sha2, "hw.optional.arm.FEAT_SHA256"),
-            (Feature.Sha3, "hw.optional.arm.FEAT_SHA3"),
-            (Feature.Sha512, "hw.optional.arm.FEAT_SHA512"),
-            (Feature.Crc32, "hw.optional.arm.FEAT_CRC32"),
-            (Feature.Lse, "hw.optional.arm.FEAT_LSE"),
-            (Feature.DotProduct, "hw.optional.arm.FEAT_DotProd"),
-            (Feature.Fp16, "hw.optional.arm.FEAT_FP16"),
-        ] {
-            push_feature(features, item.0, mac_word(item.1).unwrap_or(0) == 1)
-        }
+    for item in [
+        (Feature.Aes, "hw.optional.arm.FEAT_AES"),
+        (Feature.Pmull, "hw.optional.arm.FEAT_PMULL"),
+        (Feature.Sha1, "hw.optional.arm.FEAT_SHA1"),
+        (Feature.Sha2, "hw.optional.arm.FEAT_SHA256"),
+        (Feature.Sha3, "hw.optional.arm.FEAT_SHA3"),
+        (Feature.Sha512, "hw.optional.arm.FEAT_SHA512"),
+        (Feature.Crc32, "hw.optional.arm.FEAT_CRC32"),
+        (Feature.Lse, "hw.optional.arm.FEAT_LSE"),
+        (Feature.DotProduct, "hw.optional.arm.FEAT_DotProd"),
+        (Feature.Fp16, "hw.optional.arm.FEAT_FP16"),
+        (Feature.Sve, "hw.optional.arm.FEAT_SVE"),
+        (Feature.Sve2, "hw.optional.arm.FEAT_SVE2"),
+    ] {
+        push_feature(features, item.0, mac_word(item.1).unwrap_or(0) == 1)
     }
 }
 
 priv fn windows_features(features: &mut List<Feature>) {
-    if arch == Arch.X86_64 {
-        let numbers: [(Feature, u32); 8] = [
-            (Feature.Sse3, 13),
-            (Feature.Rdrand, 28),
-            (Feature.Ssse3, 36),
-            (Feature.Sse41, 37),
-            (Feature.Sse42, 38),
-            (Feature.Avx, 39),
-            (Feature.Avx2, 40),
-            (Feature.Avx512F, 41),
-        ]
-        for item in numbers {
-            push_feature(features, item.0, unsafe { IsProcessorFeaturePresent(item.1) != 0 })
-        }
-    } else {
-        let numbers: [(Feature, u32); 6] = [
-            (Feature.Aes, 30),
-            (Feature.Sha1, 30),
-            (Feature.Sha2, 30),
-            (Feature.Crc32, 31),
-            (Feature.Lse, 34),
-            (Feature.DotProduct, 43),
-        ]
-        for item in numbers {
-            push_feature(features, item.0, unsafe { IsProcessorFeaturePresent(item.1) != 0 })
-        }
+    let numbers: [(Feature, u32); 11] = [
+        (Feature.Aes, 30),
+        (Feature.Sha1, 30),
+        (Feature.Sha2, 30),
+        (Feature.Crc32, 31),
+        (Feature.Lse, 34),
+        (Feature.DotProduct, 43),
+        (Feature.Sve, 46),
+        (Feature.Sve2, 47),
+        (Feature.Sha3, 64),
+        (Feature.Sha512, 65),
+        (Feature.Fp16, 67),
+    ]
+    for item in numbers {
+        push_feature(features, item.0, unsafe { IsProcessorFeaturePresent(item.1) != 0 })
     }
 }
 
@@ -368,30 +352,47 @@ priv fn detect(with_topology: bool): CpuInfo {
     let count = thread.available_parallelism()
     let mut out = empty_info(arch, count)
     if os == Os.Linux {
+        let mut kernel_flags_known = false
         if let Result.Ok(text) = read_to_string("/proc/cpuinfo") {
             out = parse_linux(text.as_str(), arch, count)
+            for line in text.as_str().split_char('\n') {
+                if let Option.Some(index) = line.find(':') {
+                    if line[0..index].trim() == "flags" {
+                        kernel_flags_known = true
+                        break
+                    }
+                }
+            }
+        }
+        if arch == Arch.X86_64 {
+            native_x86(&mut out, kernel_flags_known)
         }
         if with_topology {
             out.topology = linux_topology("/sys/devices/system/cpu", |path| read_to_string(path).ok())
         }
         if arch == Arch.Aarch64 {
+            // The Linux ELF capability words describe features enabled for
+            // this process. Do not mix in textual per-core observations.
+            out.features.clear()
+            out.features.push(Feature.Neon)
             linux_arm(&mut out.features)
         }
     } else if os == Os.MacOs {
-        mac_features(&mut out.features)
+        out.brand = mac_text("machdep.cpu.brand_string")
+        if arch == Arch.X86_64 {
+            native_x86(&mut out, false)
+        } else {
+            mac_features(&mut out.features)
+        }
         if with_topology {
             out.topology = mac_topology()
         }
-        out.brand = mac_text("machdep.cpu.brand_string")
-        if arch == Arch.X86_64 {
-            out.vendor = mac_text("machdep.cpu.vendor")
-            out.family = mac_word("machdep.cpu.family")
-            out.model = mac_word("machdep.cpu.model")
-            // A stepping of zero is valid, unlike a missing cache size.
-            out.stepping = mac_word("machdep.cpu.stepping")
-        }
     } else if os == Os.Windows {
-        windows_features(&mut out.features)
+        if arch == Arch.X86_64 {
+            native_x86(&mut out, false)
+        } else {
+            windows_features(&mut out.features)
+        }
         if with_topology {
             out.topology = windows_topology()
         }
@@ -399,7 +400,7 @@ priv fn detect(with_topology: bool): CpuInfo {
     out
 }
 
-/// Return whether the OS reports a feature as available.
+/// Return whether native discovery can confirm a feature is usable.
 ///
 /// ```
 /// use cpu
@@ -451,4 +452,21 @@ test "host reports its architecture baseline and logical count" {
     if compiled_with(Feature.Neon) {
         assert(host.has(Feature.Neon))?
     }
+}
+
+test "synthetic AArch64 HWCAP words guard mixed FP16 and SVE2 announcements" {
+    let mut features = List<Feature>.new()
+    decode_linux_hwcap(&mut features, 0x100607fa, 2)
+    assert(features.contains(&Feature.Neon))?
+    assert(features.contains(&Feature.Aes))?
+    assert(features.contains(&Feature.Pmull))?
+    assert(features.contains(&Feature.Fp16))?
+    assert(!features.contains(&Feature.Sve2))?
+    let mut optional = List<Feature>.new()
+    decode_linux_hwcap(&mut optional, 0x00620400, 2)
+    assert(optional.contains(&Feature.Sve))?
+    assert(optional.contains(&Feature.Sve2))?
+    assert(optional.contains(&Feature.Sha3))?
+    assert(optional.contains(&Feature.Sha512))?
+    assert(!optional.contains(&Feature.Fp16))?
 }

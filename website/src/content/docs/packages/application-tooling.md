@@ -154,4 +154,8 @@ For host integration, see [CPU feature and topology queries](/api/cpu/index.html
 On Linux, Bluetooth LE discovery accepts a service-UUID list and a name prefix; recheck matches when reading the
 BlueZ cache because the OS can combine scan filters across applications. A cached device exposes RSSI, TX power, and
 advertised data when available, and GATT results include characteristic flags and MTU where the platform exposes them.
+Use `Bluez.scan_events` for filtered advertisement updates and adapter-local connection events, or
+`Bluez.notifications` for characteristic value updates on a connected device. Both use bounded task-parking
+streams and `stop()` releases their respective session. BlueZ can coalesce radio packets before reporting
+advertisement changes.
 A successful cross-target check does not imply the hardware or permissions are available on a host.

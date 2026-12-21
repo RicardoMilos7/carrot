@@ -56,6 +56,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     ) -> GenResult<Option<BasicValueEnum<'ctx>>> {
         match b {
             Builtin::Simd(op) => return self.simd(op, args, ty, span).map(Some),
+            Builtin::CpuId | Builtin::Xgetbv => return self.cpu_register(b, args, ty).map(Some),
             // The program is compiled for the machine the compiler runs on.
             Builtin::TargetOs => return Ok(Some(self.str_literal(carrot_tir::target_os().as_bytes()).into())),
             Builtin::TargetArch => return Ok(Some(self.str_literal(carrot_tir::target_arch().as_bytes()).into())),
@@ -2192,6 +2193,63 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     ) -> GenResult<BasicValueEnum<'ctx>> {
         let call = self.builder.build_call(f, args, "").map_err(llvm_err)?;
         call.try_as_basic_value().basic().ok_or_else(|| format!("`{}` returns a value", f.get_name().to_string_lossy()))
+    }
+
+    /// The subleaf goes into ECX. Preserve the platform's callee-saved RBX in a fixed,
+    /// volatile R8 register; the final exchange returns EBX in R8 and restores RBX.
+    /// This also works when LLVM reserves RBX as a PIC/base-pointer register.
+    fn cpu_register(&mut self, op: Builtin, args: &'a [tir::Expr], ty: &Ty) -> GenResult<BasicValueEnum<'ctx>> {
+        if carrot_tir::target::current().arch != carrot_tir::target::Arch::X86_64 {
+            return Err("native x86-64 CPU instructions are unavailable on this target".into());
+        }
+        let i32_ty = self.cx.i32_type();
+        let i64_ty = self.cx.i64_type();
+        let first = self.expr_mode(&args[0], Mode::Use)?;
+        let first = self.need_int(first, &args[0].ty);
+        if op == Builtin::CpuId {
+            let second = self.expr_mode(&args[1], Mode::Use)?;
+            let second = self.need_int(second, &args[1].ty);
+            let reg_ty = self.cx.struct_type(&[i32_ty.into(), i64_ty.into(), i32_ty.into(), i32_ty.into()], false);
+            let fn_ty = reg_ty.fn_type(&[i32_ty.into(), i32_ty.into()], false);
+            let asm = self.cx.create_inline_asm(
+                fn_ty,
+                "movq %rbx, %r8; cpuid; xchgq %rbx, %r8".into(),
+                "={ax},={r8},={cx},={dx},0,2,~{flags}".into(),
+                true,
+                false,
+                None,
+                false,
+            );
+            let call = self
+                .builder
+                .build_indirect_call(fn_ty, asm, &[first.into(), second.into()], "cpuid")
+                .map_err(llvm_err)?;
+            let regs = call.try_as_basic_value().basic().ok_or("CPUID returns four registers")?.into_struct_value();
+            let mut tuple = self.llvm_ty(ty).ok_or("CPUID result type")?.into_struct_type().get_undef();
+            for index in 0..4 {
+                let field = self.builder.build_extract_value(regs, index, "").map_err(llvm_err)?.into_int_value();
+                let field = if index == 1 {
+                    self.builder.build_int_truncate(field, i32_ty, "ebx").map_err(llvm_err)?
+                } else {
+                    field
+                };
+                tuple = self.builder.build_insert_value(tuple, field, index, "").map_err(llvm_err)?.into_struct_value();
+            }
+            return Ok(tuple.into());
+        }
+
+        let reg_ty = self.cx.struct_type(&[i32_ty.into(), i32_ty.into()], false);
+        let fn_ty = reg_ty.fn_type(&[i32_ty.into()], false);
+        let asm =
+            self.cx.create_inline_asm(fn_ty, "xgetbv".into(), "={ax},={dx},{cx}".into(), true, false, None, false);
+        let call = self.builder.build_indirect_call(fn_ty, asm, &[first.into()], "xgetbv").map_err(llvm_err)?;
+        let regs = call.try_as_basic_value().basic().ok_or("XGETBV returns two registers")?.into_struct_value();
+        let low = self.builder.build_extract_value(regs, 0, "").map_err(llvm_err)?.into_int_value();
+        let high = self.builder.build_extract_value(regs, 1, "").map_err(llvm_err)?.into_int_value();
+        let low = self.builder.build_int_z_extend(low, i64_ty, "").map_err(llvm_err)?;
+        let high = self.builder.build_int_z_extend(high, i64_ty, "").map_err(llvm_err)?;
+        let high = self.builder.build_left_shift(high, i64_ty.const_int(32, false), "").map_err(llvm_err)?;
+        Ok(self.builder.build_or(low, high, "xcr").map_err(llvm_err)?.into())
     }
 
     /// The pointer and length of a `str` expression's bytes.

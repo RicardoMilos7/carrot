@@ -11,24 +11,32 @@ size are reported per instance; multiplicity is unknown if the OS does
 not identify sharing. Core classes are OS-local, not comparable across
 machines. Missing identity fields or selectors remain `Option.None`.
 
-- **Linux:** intersects kernel CPU flags across reported CPUs, with ARM64
-  aux-vector capabilities. Reads the first reported identity, including ARM
-  implementer and part, and reads processor/cache sharing from
-  `/sys/devices/system/cpu`.
-- **macOS:** uses `sysctl` for available feature flags, CPU identity,
-  core counts, performance classes and caches. Missing Darwin selectors
-  are normal on other architectures and OS versions.
-- **Windows:** uses `IsProcessorFeaturePresent` and
+- **x86-64 on Linux, macOS and Windows:** reads CPUID for identity and
+  instruction features. AVX, FMA, AVX2 and AVX-512 require both the relevant
+  CPUID bits and operating-system register support in XCR0. Linux intersects
+  the native result with the common kernel flags when present.
+- **Linux AArch64:** decodes the process's ELF HWCAP/HWCAP2 bits, and reports
+  ARM implementer and part from the kernel where available. Linux topology
+  comes from `/sys/devices/system/cpu`.
+- **macOS AArch64:** uses optional `hw.optional.arm.FEAT_*` selectors and the
+  OS-reported brand. Both macOS architectures use sysctl topology data.
+- **Windows ARM64:** uses `IsProcessorFeaturePresent` including newer feature
+  selectors when the OS recognizes them. Both Windows architectures use
   [GetLogicalProcessorInformationEx](https://learn.microsoft.com/windows/win32/api/sysinfoapi/nf-sysinfoapi-getlogicalprocessorinformationex)
-  for flags, physical and online logical core counts, efficiency classes and
-  caches. Windows vendor/brand/part identity is not yet reported.
+  for topology. ARM identity and features without an OS selector stay unknown.
 - **WebAssembly:** only the target baseline, with no native topology.
 
-Unreported optional capabilities are conservatively absent. The package
-does not yet use CPUID or XGETBV intrinsics and does not infer unavailable
-flags or model details. Keep a snapshot for repeated work instead of
-redetecting after every operation. Standalone `has` and `features` do
-not enumerate caches.
+Unreported optional capabilities are conservatively absent. Keep a snapshot
+for repeated queries; standalone `has` and `features` refresh feature detection
+without enumerating cache topology.
 
-Verification: `carrot test packages/cpu` exercises the running host and
-deterministic Linux sysfs, Darwin sysctl and Win64 record fixtures.
+`carrot test --offline packages/cpu` exercises the running host, deterministic
+Linux sysfs, Darwin sysctl and Win64 records, a real AMD x86 CPUID dump, and
+synthetic AArch64 HWCAP and OS-state combinations.
+
+```sh
+python3 tests/check_cpu.py --carrot /absolute/path/to/carrot
+```
+
+The host check compares detected identity, flags and topology against its OS
+and checks that an ARM64 target rejects unguarded x86 instructions.

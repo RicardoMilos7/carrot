@@ -8,6 +8,8 @@ priv use linux.termios.termios as LinuxMode
 priv use macos.termios.termios as DarwinMode
 priv use tempfile
 
+priv use darwin_metadata.enrich_macos
+
 /// Parity configuration for one character.
 ///
 /// ```
@@ -305,7 +307,39 @@ priv fn configure_linux(fd: i32, path: str, settings: Settings): Result<(), IoEr
     Result.Ok(())
 }
 
-priv fn configure_macos(fd: i32, path: str, settings: Settings): Result<(), IoError> {
+// Darwin termios.h publishes literal constants for these standard rates.
+priv fn darwin_standard(baud: u32): bool {
+    match baud {
+        50
+            | 75
+            | 110
+            | 134
+            | 150
+            | 200
+            | 300
+            | 600
+            | 1200
+            | 1800
+            | 2400
+            | 4800
+            | 7200
+            | 9600
+            | 14400
+            | 19200
+            | 28800
+            | 38400
+            | 57600
+            | 76800
+            | 115200
+            | 230400 => true,
+        _ => false,
+    }
+}
+
+// IOSSIOSPEED is _IOW('T', 2, speed_t), with eight-byte Darwin speed_t.
+priv const DARWIN_IOSSIOSPEED: usize = 0x80085402
+
+priv fn configure_macos(fd: i32, path: str, settings: Settings, prior_baud: u32): Result<(), IoError> {
     let mut mode = DarwinMode {
         c_iflag: 0,
         c_oflag: 0,
@@ -319,6 +353,7 @@ priv fn configure_macos(fd: i32, path: str, settings: Settings): Result<(), IoEr
     if unsafe { tcgetattr(fd, pointer) } != 0 {
         return Result.Err(failure(path, false, errno()))
     }
+    let mut original = mode
     unsafe { cfmakeraw(pointer) }
     mode.c_cflag &= !(0x300 | 0x400 | 0x1000 | 0x2000 | 0x10000 | 0x20000)
     mode.c_cflag |= 0x8000 | 0x800 | ((settings.data_bits as u64 - 5) << 8)
@@ -342,11 +377,26 @@ priv fn configure_macos(fd: i32, path: str, settings: Settings): Result<(), IoEr
     }
     mode.c_cc[16] = 1
     mode.c_cc[17] = 0
-    if unsafe { cfsetspeed((&mut mode) as CPtr<CVoid>, settings.baud as u64) } != 0 {
+    let custom = !darwin_standard(settings.baud)
+    let nominal: u64 = if custom { 9600 } else { settings.baud as u64 }
+    if unsafe { cfsetspeed((&mut mode) as CPtr<CVoid>, nominal) } != 0 {
         return Result.Err(failure(path, true, errno()))
     }
     if unsafe { tcsetattr(fd, 0, (&mut mode) as CPtr<CVoid>) } != 0 {
         return Result.Err(failure(path, true, errno()))
+    }
+    if custom {
+        let mut rate = settings.baud as u64
+        if unsafe { ioctl(fd, DARWIN_IOSSIOSPEED, (&mut rate) as CPtr<u64>) } != 0 {
+            let code = errno()
+            // Restore the termios mode first. A previously selected custom
+            // speed is separate from those flags on many USB serial drivers.
+            if unsafe { tcsetattr(fd, 0, (&mut original) as CPtr<CVoid>) } == 0 && !darwin_standard(prior_baud) {
+                let mut prior = prior_baud as u64
+                let _ = unsafe { ioctl(fd, DARWIN_IOSSIOSPEED, (&mut prior) as CPtr<u64>) }
+            }
+            return Result.Err(failure(path, true, code))
+        }
     }
     Result.Ok(())
 }
@@ -444,7 +494,7 @@ SerialPort {
         if os == Os.Linux {
             configure_linux(self.fd, self.path.as_str(), settings)?
         } else if os == Os.MacOs {
-            configure_macos(self.fd, self.path.as_str(), settings)?
+            configure_macos(self.fd, self.path.as_str(), settings, self.settings.baud)?
         } else if os == Os.Windows {
             win_configure(self.win, self.path.as_str(), settings)?
         } else {
@@ -695,6 +745,25 @@ test "Linux PTY accepts exact custom output and input baud and returns to a stan
     let standard = kernel_termios2(port.fd, path.as_str())?
     assert_eq(standard.control & 0x100f, 4098)?
     assert_eq((standard.input_speed, standard.output_speed), (115200, 115200))?
+}
+
+test "Darwin custom baud applies or reports refusal without changing the saved configuration" {
+    if os != Os.MacOs {
+        return Result.Ok(())
+    }
+    let pair = std.pty.PtyPair.open()?
+    let path = pair.slave_name()?
+    let mut settings = Settings.new(9600)
+    settings.exclusive = false
+    let mut port = SerialPort.open(path.as_str(), settings)?
+    settings.baud = 123457
+    match port.configure(settings) {
+        Result.Ok(()) => assert_eq(port.settings().baud, 123457)?,
+        Result.Err(_) => assert_eq(port.settings().baud, 9600)?,
+    }
+    settings.baud = 19200
+    port.configure(settings)?
+    assert_eq(port.settings().baud, 19200)?
 }
 
 test "a waiting serial PTY read parks one worker for the writer" {
@@ -1296,6 +1365,9 @@ fn port_info(): Result<List<PortInfo>, IoError> {
             linux_metadata(&mut entry)
         }
         output.push(entry)
+    }
+    if os == Os.MacOs {
+        enrich_macos(&mut output)
     }
     Result.Ok(output)
 }

@@ -2600,3 +2600,20 @@ fn main() {} //~ E0316
 
 **How to fix:** use a supported host target, or repair the declaration and run `carrot fetch` to prepare
 its verified bindings. With `--offline`, use the cache populated by an earlier fetch of the same pins.
+
+## E0317: x86-64 CPU instruction on another target
+
+CPUID and XGETBV read registers on an x86-64 processor at run time, not
+during compilation. An Arm or WebAssembly program must choose a different
+implementation (CPU1).
+
+<!-- error-example: E0317 mode=wasm-wasi -->
+```carrot
+fn main() {
+    let _ = __cpuid(0, 0) //~ E0317
+}
+```
+<!-- /error-example -->
+
+**How to fix:** use the portable `cpu` package, or put raw register access in a
+compile-time branch guarded by `target.arch == target.Arch.X86_64`.

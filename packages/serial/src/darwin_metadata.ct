@@ -1,0 +1,168 @@
+//! Optional macOS IOKit enrichment. No serial device is opened.
+use std.dylib.Library
+
+use serial.PortInfo
+
+const UTF8: u32 = 0x08000100
+const PARENT_RECURSIVE: u32 = 3
+
+struct RegistryApi {
+    matching: c fn(CPtr<CChar>): CPtr<CVoid>,
+    services: c fn(u32, CPtr<CVoid>, CPtr<u32>): i32,
+    next: c fn(u32): u32,
+    release_object: c fn(u32): i32,
+    direct_property: c fn(u32, CPtr<CVoid>, CPtr<CVoid>, u32): CPtr<CVoid>,
+    search_property: c fn(u32, CPtr<CChar>, CPtr<CVoid>, CPtr<CVoid>, u32): CPtr<CVoid>,
+    make_string: c fn(CPtr<CVoid>, CPtr<CChar>, u32): CPtr<CVoid>,
+    release_value: c fn(CPtr<CVoid>),
+    type_id: c fn(CPtr<CVoid>): usize,
+    string_id: c fn(): usize,
+    number_id: c fn(): usize,
+    string_value: c fn(CPtr<CVoid>, CPtr<u8>, isize, u32): u8,
+    number_value: c fn(CPtr<CVoid>, isize, CPtr<i64>): u8,
+}
+
+unsafe fn api(io: &Library, core: &Library): Result<RegistryApi, std.dylib.LibraryError> {
+    Result.Ok(RegistryApi {
+        matching: io.symbol("IOServiceMatching")? as c fn(CPtr<CChar>): CPtr<CVoid>,
+        services: io.symbol("IOServiceGetMatchingServices")? as c fn(u32, CPtr<CVoid>, CPtr<u32>): i32,
+        next: io.symbol("IOIteratorNext")? as c fn(u32): u32,
+        release_object: io.symbol("IOObjectRelease")? as c fn(u32): i32,
+        direct_property: io.symbol("IORegistryEntryCreateCFProperty")? as c fn(
+            u32,
+            CPtr<CVoid>,
+            CPtr<CVoid>,
+            u32,
+        ): CPtr<CVoid>,
+        search_property: io.symbol("IORegistryEntrySearchCFProperty")? as c fn(
+            u32,
+            CPtr<CChar>,
+            CPtr<CVoid>,
+            CPtr<CVoid>,
+            u32,
+        ): CPtr<CVoid>,
+        make_string: core.symbol("CFStringCreateWithCString")? as c fn(CPtr<CVoid>, CPtr<CChar>, u32): CPtr<CVoid>,
+        release_value: core.symbol("CFRelease")? as c fn(CPtr<CVoid>),
+        type_id: core.symbol("CFGetTypeID")? as c fn(CPtr<CVoid>): usize,
+        string_id: core.symbol("CFStringGetTypeID")? as c fn(): usize,
+        number_id: core.symbol("CFNumberGetTypeID")? as c fn(): usize,
+        string_value: core.symbol("CFStringGetCString")? as c fn(CPtr<CVoid>, CPtr<u8>, isize, u32): u8,
+        number_value: core.symbol("CFNumberGetValue")? as c fn(CPtr<CVoid>, isize, CPtr<i64>): u8,
+    })
+}
+
+RegistryApi {
+    unsafe fn property(&self, device: u32, name: str, parents: bool): CPtr<CVoid> {
+        let c_name = CString.from(name)
+        let key = (self.make_string)(CPtr.null(), c_name.as_ptr(), UTF8)
+        if key.is_null() {
+            return CPtr.null()
+        }
+        let value = if parents {
+            let plane = CString.from("IOService")
+            (self.search_property)(device, plane.as_ptr(), key, CPtr.null(), PARENT_RECURSIVE)
+        } else {
+            (self.direct_property)(device, key, CPtr.null(), 0)
+        }
+        (self.release_value)(key)
+        value
+    }
+
+    unsafe fn text(&self, device: u32, name: str, parents: bool): Option<String> {
+        let value = self.property(device, name, parents)
+        if value.is_null() {
+            return Option.None
+        }
+        let mut bytes: [u8; 1024] = [0; 1024]
+        let copied =
+            (self.type_id)(value) == (self.string_id)()
+            && (self.string_value)(value, (&mut bytes[0]) as CPtr<u8>, 1024, UTF8) != 0
+        (self.release_value)(value)
+        if !copied {
+            return Option.None
+        }
+        for i in 0..bytes.len() {
+            if bytes[i] == 0 {
+                if i == 0 {
+                    return Option.None
+                }
+                let mut text = List<u8>.with_capacity(i)
+                text.extend_from_slice(bytes[0..i])
+                return text.to_text().ok()
+            }
+        }
+        Option.None
+    }
+
+    unsafe fn number(&self, device: u32, name: str): Option<u16> {
+        let value = self.property(device, name, true)
+        if value.is_null() {
+            return Option.None
+        }
+        let mut raw: i64 = 0
+        // kCFNumberSInt64Type = 4. Don't silently truncate overflowing values.
+        let copied =
+            (self.type_id)(value) == (self.number_id)() && (self.number_value)(value, 4, (&mut raw) as CPtr<i64>) != 0
+        (self.release_value)(value)
+        if copied && raw >= 0 && raw <= 65535 {
+            Option.Some(raw as u16)
+        } else {
+            Option.None
+        }
+    }
+}
+
+// Use an owned iterator and release every matching service before returning.
+// Failed enumeration does not hide accessible /dev paths; the caller retains
+// their basic entries with absent optional metadata.
+fn enrich_macos(entries: &mut List<PortInfo>) {
+    let io = Library.open("/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit") orelse return
+    let core =
+        Library.open("/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation") orelse return
+    let registry = (unsafe { api(&io, &core) }) orelse return
+    let class = CString.from("IOSerialBSDClient")
+    let matching = unsafe { (registry.matching)(class.as_ptr()) }
+    if unsafe { matching.is_null() } {
+        return
+    }
+    let mut iterator: u32 = 0
+    // IOServiceGetMatchingServices consumes the matching dictionary.
+    if unsafe { (registry.services)(0, matching, (&mut iterator) as CPtr<u32>) } != 0 || iterator == 0 {
+        return
+    }
+    loop {
+        let device = unsafe { (registry.next)(iterator) }
+        if device == 0 {
+            break
+        }
+        if let Option.Some(path) = unsafe { registry.text(device, "IOCalloutDevice", false) } {
+            for i in 0..entries.len() {
+                if entries[i].path == path {
+                    let entry = &mut entries[i]
+                    entry.vendor_id = unsafe { registry.number(device, "idVendor") }
+                    entry.product_id = unsafe { registry.number(device, "idProduct") }
+                    entry.serial_number = unsafe { registry.text(device, "USB Serial Number", true) }
+                    entry.description = unsafe { registry.text(device, "USB Product Name", true) }
+                    if entry.description.is_none() {
+                        entry.description = unsafe { registry.text(device, "IOTTYDevice", false) }
+                    }
+                    break
+                }
+            }
+        }
+        let _ = unsafe { (registry.release_object)(device) }
+    }
+    let _ = unsafe { (registry.release_object)(iterator) }
+}
+
+test "macOS serial enumeration resolves IOKit and CoreFoundation without opening a device" {
+    if std.target.os == std.target.Os.MacOs {
+        let io = Library.open("/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit")?
+        let core = Library.open("/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation")?
+        let _ = unsafe { api(&io, &core) }?
+        let entries = serial.port_info()?
+        for entry in entries.iter() {
+            assert(entry.path.as_str().starts_with("/dev/cu."))?
+        }
+    }
+}

@@ -1,6 +1,9 @@
 //! Synchronous BlueZ central operations over an explicitly opened system bus.
+priv use std.channel.{TryRecv, TrySend}
 priv use std.dylib.Library
 priv use std.target.{Os, os}
+priv use std.thread.{Thread, spawn}
+priv use std.time.Duration
 
 priv use bluetooth.{ManufacturerData, ServiceData, Uuid}
 
@@ -364,6 +367,725 @@ Message {
     }
 }
 
+priv type SignalHandler = c fn(Handle, Handle, Handle): i32
+
+priv struct SignalSymbols : Copy {
+    add_match: c fn(Handle, CPtr<Handle>, CPtr<CChar>, SignalHandler, Handle): i32,
+    slot_unref: c fn(Handle): Handle,
+    message_ref: c fn(Handle): Handle,
+    process: c fn(Handle, CPtr<Handle>): i32,
+    wait: c fn(Handle, u64): i32,
+    set_timeout: c fn(Handle, u64): i32,
+    get_member: c fn(Handle): CPtr<CChar>,
+    get_path: c fn(Handle): CPtr<CChar>,
+}
+
+priv unsafe fn load_signals(lib: &Library): Result<SignalSymbols, BluetoothError> {
+    Result.Ok(SignalSymbols {
+        add_match: symbol(lib, "sd_bus_add_match")? as c fn(
+            Handle,
+            CPtr<Handle>,
+            CPtr<CChar>,
+            SignalHandler,
+            Handle,
+        ): i32,
+        slot_unref: symbol(lib, "sd_bus_slot_unref")? as c fn(Handle): Handle,
+        message_ref: symbol(lib, "sd_bus_message_ref")? as c fn(Handle): Handle,
+        process: symbol(lib, "sd_bus_process")? as c fn(Handle, CPtr<Handle>): i32,
+        wait: symbol(lib, "sd_bus_wait")? as c fn(Handle, u64): i32,
+        set_timeout: symbol(lib, "sd_bus_set_method_call_timeout")? as c fn(Handle, u64): i32,
+        get_member: symbol(lib, "sd_bus_message_get_member")? as c fn(Handle): CPtr<CChar>,
+        get_path: symbol(lib, "sd_bus_message_get_path")? as c fn(Handle): CPtr<CChar>,
+    })
+}
+
+priv struct SignalSlot {
+    pointer: Handle,
+    symbols: SignalSymbols,
+}
+
+SignalSlot : Drop {
+    fn drop(&mut self) {
+        let _ = unsafe { (self.symbols.slot_unref)(self.pointer) }
+    }
+}
+
+priv struct Change {
+    value: Option<List<u8>>,
+    disabled: bool,
+}
+
+priv fn characteristic_change(message: &Message): Result<Change, BluetoothError> {
+    let mut result = Change { value: Option.None, disabled: false }
+    if message.text(115)?.as_str() != "org.bluez.GattCharacteristic1" {
+        return Result.Ok(result)
+    }
+    if !message.begin_read(97, r"{sv}")? {
+        return Result.Err(BluetoothError.InvalidReply)
+    }
+    let mut count: usize = 0
+    while message.begin_read(101, "sv")? {
+        count += 1
+        if count > 128 {
+            return Result.Err(BluetoothError.Limit)
+        }
+        let name = message.text(115)?
+        let kind = message.variant_type()?
+        if name == "Value" && kind == "ay" {
+            if !message.begin_read(118, "ay")? {
+                return Result.Err(BluetoothError.InvalidReply)
+            }
+            result.value = Option.Some(message.bytes_limited(512)?)
+            message.end_read()?
+        } else if name == "Notifying" && kind == "b" {
+            if !message.begin_read(118, "b")? {
+                return Result.Err(BluetoothError.InvalidReply)
+            }
+            result.disabled = !message.boolean()?
+            message.end_read()?
+        } else {
+            message.skip("v")?
+        }
+        message.end_read()?
+    }
+    message.end_read()?
+    Result.Ok(result)
+}
+
+priv struct NotificationContext {
+    symbols: Symbols,
+    signals: SignalSymbols,
+    values: Channel<List<u8>>,
+    failure: Option<BluetoothError>,
+    disabled: bool,
+}
+
+priv c fn carrot_bluez_notification(message: Handle, userdata: Handle, _error: Handle): i32 {
+    unsafe {
+        if message.is_null() || userdata.is_null() {
+            return 0
+        }
+        // This context remains at a stable address until the owning worker
+        // removes the slot. sd-bus invokes it on that same worker only.
+        let context = userdata as CPtr<NotificationContext>
+        if (*context).failure.is_some() || (*context).disabled || (*context).values.is_closed() {
+            return 0
+        }
+        let owned = ((*context).signals.message_ref)(message)
+        if owned.is_null() {
+            (*context).failure = Option.Some(BluetoothError.InvalidReply)
+            return 0
+        }
+        let signal = Message { pointer: owned, symbols: (*context).symbols }
+        match characteristic_change(&signal) {
+            Result.Err(why) => (*context).failure = Option.Some(why),
+            Result.Ok(change) => {
+                if let Option.Some(bytes) = change.value {
+                    if let TrySend.Full(_) = (*context).values.try_send(bytes) {
+                        (*context).failure = Option.Some(BluetoothError.Limit)
+                    }
+                }
+                (*context).disabled = change.disabled
+            }
+        }
+        0
+    }
+}
+
+/// A cancellable stream of characteristic value updates, maintained by one
+/// dedicated OS thread. BlueZ uses the same property for notifications,
+/// indications and successful reads. Consume regularly: a full bounded queue
+/// stops the stream and reports `BluetoothError.Limit`.
+///
+/// ```carrot
+/// use bluetooth.NotificationStream
+/// fn close(stream: NotificationStream): Result<(), bluetooth.BluetoothError> {
+///     stream.stop()
+/// }
+/// ```
+struct NotificationStream {
+    priv values: Channel<List<u8>>,
+    priv finished: Channel<Result<(), BluetoothError>>,
+    priv native: Option<Thread<()>>,
+}
+
+NotificationStream : Drop {
+    fn drop(&mut self) {
+        self.values.close()
+    }
+}
+
+NotificationStream {
+    /// Wait for one owned value, parking the calling task. After closure and
+    /// drain it returns `None`; call `stop` to obtain the final status.
+    ///
+    /// ```carrot
+    /// use bluetooth.NotificationStream
+    /// fn next(stream: &NotificationStream): Option<List<u8>> {
+    ///     stream.recv()
+    /// }
+    /// ```
+    fn recv(&self): Option<List<u8>> {
+        self.values.recv()
+    }
+
+    /// Wait at most `timeout` for one value without occupying the task worker.
+    ///
+    /// ```carrot
+    /// use std.channel.TryRecv
+    ///
+    /// use bluetooth.NotificationStream
+    /// fn next(stream: &NotificationStream): TryRecv<List<u8>> {
+    ///     stream.recv_timeout(time.Duration.from_millis(100))
+    /// }
+    /// ```
+    fn recv_timeout(&self, timeout: Duration): TryRecv<List<u8>> {
+        self.values.recv_timeout(timeout)
+    }
+
+    /// Cancel the stream and wait for its worker to release the BlueZ session.
+    /// This also reports errors that stopped an already closed stream.
+    ///
+    /// ```carrot
+    /// use bluetooth.NotificationStream
+    /// fn close(stream: NotificationStream): Result<(), bluetooth.BluetoothError> {
+    ///     stream.stop()
+    /// }
+    /// ```
+    fn stop(self): Result<(), BluetoothError> {
+        let mut owned = self
+        owned.values.close()
+        let status = owned.finished.recv() orelse Result.Err(BluetoothError.InvalidReply)
+        if let Option.Some(native) = owned.native.take() {
+            native.join()
+        }
+        status
+    }
+}
+
+priv fn notify_with(
+    source: &Bluez,
+    path: str,
+    values: &Channel<List<u8>>,
+    ready: &Channel<Result<(), BluetoothError>>,
+): Result<(), BluetoothError> {
+    let signals = unsafe { load_signals(&source.library) }?
+    let mut context = NotificationContext {
+        symbols: source.symbols,
+        signals,
+        values: (*values).clone(),
+        failure: Option.None,
+        disabled: false,
+    }
+    let rule = CString.from(
+        format(
+            "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='{}',arg0='org.bluez.GattCharacteristic1'",
+            path,
+        ).as_str(),
+    )
+    let _slot = unsafe {
+        let mut pointer = Handle.null()
+        let _ = checked((signals.set_timeout)(source.pointer, source.timeout_us))?
+        let _ = checked(
+            (signals.add_match)(
+                source.pointer,
+                (&mut pointer) as CPtr<Handle>,
+                rule.as_ptr(),
+                carrot_bluez_notification,
+                (&mut context) as Handle,
+            ),
+        )?
+        if pointer.is_null() {
+            return Result.Err(BluetoothError.InvalidReply)
+        }
+        SignalSlot { pointer, symbols: signals }
+    }
+    source.command(path, "org.bluez.GattCharacteristic1", "StartNotify")?
+    let _ = ready.try_send(Result.Ok(()))
+    let mut failure: Option<BluetoothError> = Option.None
+    while !values.is_closed() && !context.disabled && context.failure.is_none() {
+        let code = unsafe { (signals.process)(source.pointer, CPtr<Handle>.null()) }
+        if code < 0 && code != -4 {
+            failure = Option.Some(BluetoothError.System(-code))
+            break
+        }
+        if code == 0 {
+            let code = unsafe { (signals.wait)(source.pointer, 50000) }
+            if code < 0 && code != -4 {
+                failure = Option.Some(BluetoothError.System(-code))
+                break
+            }
+        }
+    }
+    let stopped: Result<(), BluetoothError> = if context.disabled {
+        Result.Ok(())
+    } else {
+        source.command(path, "org.bluez.GattCharacteristic1", "StopNotify")
+    }
+    if let Option.Some(why) = context.failure {
+        return Result.Err(why)
+    }
+    if let Option.Some(why) = failure {
+        return Result.Err(why)
+    }
+    stopped
+}
+
+priv fn notification_stream(
+    library: Option<String>,
+    characteristic: str,
+    timeout_ms: u32,
+    capacity: usize,
+): Result<NotificationStream, BluetoothError> {
+    if os != Os.Linux {
+        return Result.Err(BluetoothError.Unsupported)
+    }
+    if !valid_path(characteristic) || timeout_ms == 0 || timeout_ms > 60000 || capacity == 0 || capacity > 256 {
+        return Result.Err(BluetoothError.InvalidInput)
+    }
+    let path = characteristic.to_string()
+    let values = Channel<List<u8>>.bounded(capacity)
+    let ready = Channel<Result<(), BluetoothError>>.bounded(1)
+    let finished = Channel<Result<(), BluetoothError>>.bounded(1)
+    let worker_values = values.clone()
+    let worker_ready = ready.clone()
+    let worker_finished = finished.clone()
+    let native = spawn(|| {
+        notification_worker(library, path, timeout_ms, worker_values, worker_ready, worker_finished)
+    })
+    let stream = NotificationStream { values, finished, native: Option.Some(native) }
+    match ready.recv() {
+        Option.Some(Result.Ok(())) => Result.Ok(stream),
+        Option.Some(Result.Err(why)) => {
+            let _ = stream.stop()
+            Result.Err(why)
+        }
+        Option.None => {
+            let _ = stream.stop()
+            Result.Err(BluetoothError.InvalidReply)
+        }
+    }
+}
+
+priv fn notification_worker(
+    library: Option<String>,
+    path: String,
+    timeout_ms: u32,
+    values: Channel<List<u8>>,
+    ready: Channel<Result<(), BluetoothError>>,
+    finished: Channel<Result<(), BluetoothError>>,
+) {
+    let opened = if let Option.Some(path) = library {
+        unsafe { Bluez.open_library(path.as_str(), timeout_ms) }
+    } else {
+        Bluez.open(timeout_ms)
+    }
+    let result = match opened {
+        Result.Ok(source) => notify_with(&source, path.as_str(), &values, &ready),
+        Result.Err(why) => Result.Err(why),
+    }
+    let _ = ready.try_send(result.clone())
+    ready.close()
+    let _ = finished.try_send(result)
+    finished.close()
+    values.close()
+}
+
+/// Updates emitted by a live BlueZ scan. Advertisement values reflect the
+/// latest cache for that report; BlueZ can coalesce radio packets. Connection
+/// updates report the selected adapter's device transitions.
+///
+/// ```carrot
+/// use bluetooth.DeviceEvent
+/// fn address(event: DeviceEvent): Option<String> {
+///     if let DeviceEvent.Advertisement(device) = event {
+///         return device.address
+///     }
+///     Option.None
+/// }
+/// ```
+enum DeviceEvent {
+    Advertisement(Object),
+    Connection { path: String, connected: bool },
+}
+
+/// A live scan with a bounded event queue and an owned OS-thread session.
+/// Stop releases only the discovery session started by this stream.
+///
+/// ```carrot
+/// use bluetooth.{BluetoothError, DeviceStream}
+/// fn close(stream: DeviceStream): Result<(), BluetoothError> {
+///     stream.stop()
+/// }
+/// ```
+struct DeviceStream {
+    priv events: Channel<DeviceEvent>,
+    priv finished: Channel<Result<(), BluetoothError>>,
+    priv native: Option<Thread<()>>,
+}
+
+DeviceStream : Drop {
+    fn drop(&mut self) {
+        self.events.close()
+    }
+}
+
+DeviceStream {
+    /// Wait for one event without occupying the calling task worker. After
+    /// the stream closes and drains, `None` means there is no further event.
+    ///
+    /// ```carrot
+    /// use bluetooth.{DeviceEvent, DeviceStream}
+    /// fn next(stream: &DeviceStream): Option<DeviceEvent> {
+    ///     stream.recv()
+    /// }
+    /// ```
+    fn recv(&self): Option<DeviceEvent> {
+        self.events.recv()
+    }
+
+    /// Wait at most the given deadline interval for an event.
+    ///
+    /// ```carrot
+    /// use std.channel.TryRecv
+    ///
+    /// use bluetooth.{DeviceEvent, DeviceStream}
+    /// fn next(stream: &DeviceStream): TryRecv<DeviceEvent> {
+    ///     stream.recv_timeout(time.Duration.from_secs(1))
+    /// }
+    /// ```
+    fn recv_timeout(&self, timeout: Duration): TryRecv<DeviceEvent> {
+        self.events.recv_timeout(timeout)
+    }
+
+    /// Stop discovery and wait for cleanup or report a terminal error.
+    /// A queue overflow closes the stream with `BluetoothError.Limit`.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, DeviceStream}
+    /// fn finish(stream: DeviceStream): Result<(), BluetoothError> {
+    ///     stream.stop()
+    /// }
+    /// ```
+    fn stop(self): Result<(), BluetoothError> {
+        let mut owned = self
+        owned.events.close()
+        let status = owned.finished.recv() orelse Result.Err(BluetoothError.InvalidReply)
+        if let Option.Some(native) = owned.native.take() {
+            native.join()
+        }
+        status
+    }
+}
+
+priv struct DeviceSignal {
+    path: String,
+    advertise: bool,
+    connected: Option<bool>,
+}
+
+priv struct DeviceContext {
+    symbols: Symbols,
+    signals: SignalSymbols,
+    adapter: String,
+    pending: List<DeviceSignal>,
+    failure: Option<BluetoothError>,
+}
+
+priv fn below_adapter(path: str, adapter: str): bool {
+    valid_path(path)
+        && path.len() > adapter.len() + 1
+        && path.starts_with(adapter)
+        && path.as_bytes()[adapter.len()] == 47
+}
+
+priv fn device_signal(
+    message: &Message,
+    member: str,
+    property_path: str,
+    adapter: str,
+): Result<Option<DeviceSignal>, BluetoothError> {
+    if member == "InterfacesAdded" {
+        let path = message.text(111)?
+        if !below_adapter(path.as_str(), adapter) {
+            return Result.Ok(Option.None)
+        }
+        if !message.begin_read(97, r"{sa{sv}}")? {
+            return Result.Err(BluetoothError.InvalidReply)
+        }
+        let mut count: usize = 0
+        while message.begin_read(101, r"sa{sv}")? {
+            count += 1
+            if count > 128 {
+                return Result.Err(BluetoothError.Limit)
+            }
+            if message.text(115)?.as_str() == "org.bluez.Device1" {
+                return Result.Ok(Option.Some(DeviceSignal { path, advertise: true, connected: Option.None }))
+            }
+            message.skip(r"a{sv}")?
+            message.end_read()?
+        }
+        message.end_read()?
+        return Result.Ok(Option.None)
+    }
+    if member != "PropertiesChanged"
+        || !below_adapter(property_path, adapter)
+        || message.text(115)?.as_str() != "org.bluez.Device1" {
+        return Result.Ok(Option.None)
+    }
+    if !message.begin_read(97, r"{sv}")? {
+        return Result.Err(BluetoothError.InvalidReply)
+    }
+    let mut advertise = false
+    let mut connected = Option<bool>.None
+    let mut count: usize = 0
+    while message.begin_read(101, "sv")? {
+        count += 1
+        if count > 128 {
+            return Result.Err(BluetoothError.Limit)
+        }
+        let name = message.text(115)?
+        if name == "Connected" && message.variant_type()?.as_str() == "b" {
+            if !message.begin_read(118, "b")? {
+                return Result.Err(BluetoothError.InvalidReply)
+            }
+            connected = Option.Some(message.boolean()?)
+            message.end_read()?
+        } else {
+            advertise =
+                advertise
+                || name == "Name"
+                || name == "RSSI"
+                || name == "TxPower"
+                || name == "UUIDs"
+                || name == "ManufacturerData"
+                || name == "ServiceData"
+            message.skip("v")?
+        }
+        message.end_read()?
+    }
+    message.end_read()?
+    if advertise || connected.is_some() {
+        return Result.Ok(Option.Some(DeviceSignal { path: property_path.to_string(), advertise, connected }))
+    }
+    Result.Ok(Option.None)
+}
+
+priv c fn carrot_bluez_device_event(raw: Handle, userdata: Handle, _why: Handle): i32 {
+    unsafe {
+        if raw.is_null() || userdata.is_null() {
+            return 0
+        }
+        let context = userdata as CPtr<DeviceContext>
+        if (*context).failure.is_some() {
+            return 0
+        }
+        let member = ((*context).signals.get_member)(raw)
+        let path = ((*context).signals.get_path)(raw)
+        if member.is_null() || path.is_null() {
+            return 0
+        }
+        let owned = ((*context).signals.message_ref)(raw)
+        if owned.is_null() {
+            (*context).failure = Option.Some(BluetoothError.InvalidReply)
+            return 0
+        }
+        let msg = Message { pointer: owned, symbols: (*context).symbols }
+        let member = CStr.to_string(member)
+        let path = CStr.to_string(path)
+        match device_signal(&msg, member.as_str(), path.as_str(), (*context).adapter.as_str()) {
+            Result.Err(why) => (*context).failure = Option.Some(why),
+            Result.Ok(Option.Some(signal)) => {
+                if (*context).pending.len() >= 256 {
+                    (*context).failure = Option.Some(BluetoothError.Limit)
+                } else {
+                    (*context).pending.push(signal)
+                }
+            }
+            Result.Ok(Option.None) => {}
+        }
+        0
+    }
+}
+
+priv unsafe fn install_signal(
+    source: &Bluez,
+    api: SignalSymbols,
+    rule: str,
+    callback: SignalHandler,
+    context: Handle,
+): Result<SignalSlot, BluetoothError> {
+    let c_rule = CString.from(rule)
+    let mut out = Handle.null()
+    let _ = checked((api.add_match)(source.pointer, (&mut out) as CPtr<Handle>, c_rule.as_ptr(), callback, context))?
+    if out.is_null() {
+        return Result.Err(BluetoothError.InvalidReply)
+    }
+    Result.Ok(SignalSlot { pointer: out, symbols: api })
+}
+
+priv fn try_device_event(events: &Channel<DeviceEvent>, event: DeviceEvent): Result<(), BluetoothError> {
+    match events.try_send(event) {
+        TrySend.Full(_) => Result.Err(BluetoothError.Limit),
+        _ => Result.Ok(()),
+    }
+}
+
+priv unsafe fn consume_devices(
+    source: &Bluez,
+    context: CPtr<DeviceContext>,
+    filter: &ScanFilter,
+    events: &Channel<DeviceEvent>,
+): Result<(), BluetoothError> {
+    while !events.is_closed() {
+        let batch = mem.replace(&mut (*context).pending, List.new())
+        for signal in batch.into_iter() {
+            if events.is_closed() {
+                break
+            }
+            if let Option.Some(connected) = signal.connected {
+                try_device_event(events, DeviceEvent.Connection { path: signal.path.clone(), connected })?
+            }
+            if signal.advertise {
+                let snapshot = source.device_info(signal.path.as_str())
+                // A device can disappear between the event and the property read.
+                match snapshot {
+                    Result.Ok(device) => {
+                        if has_parent(&device, (*context).adapter.as_str()) && filter.matches(&device) {
+                            try_device_event(events, DeviceEvent.Advertisement(device))?
+                        }
+                    }
+                    Result.Err(BluetoothError.System(2 | 6 | 19 | 53)) => {}
+                    Result.Err(why) => return Result.Err(why),
+                }
+            }
+        }
+        if let Option.Some(why) = (*context).failure.take() {
+            return Result.Err(why)
+        }
+        let count = unsafe { ((*context).signals.process)(source.pointer, CPtr<Handle>.null()) }
+        if count < 0 && count != -4 {
+            return Result.Err(BluetoothError.System(-count))
+        }
+        if count == 0 && (*context).pending.is_empty() && (*context).failure.is_none() {
+            let code = unsafe { ((*context).signals.wait)(source.pointer, 50000) }
+            if code < 0 && code != -4 {
+                return Result.Err(BluetoothError.System(-code))
+            }
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn watch_devices(
+    source: &Bluez,
+    adapter: str,
+    filter: &ScanFilter,
+    events: &Channel<DeviceEvent>,
+    ready: &Channel<Result<(), BluetoothError>>,
+): Result<(), BluetoothError> {
+    let signals = unsafe { load_signals(&source.library) }?
+    let mut context = DeviceContext {
+        symbols: source.symbols,
+        signals,
+        adapter: adapter.to_string(),
+        pending: List.new(),
+        failure: Option.None,
+    }
+    unsafe {
+        let _ = checked((signals.set_timeout)(source.pointer, source.timeout_us))?
+    }
+    let rule = format(
+        "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path_namespace='{}',arg0='org.bluez.Device1'",
+        adapter,
+    )
+    let _properties = unsafe {
+        install_signal(source, signals, rule.as_str(), carrot_bluez_device_event, (&mut context) as Handle)
+    }?
+    let _objects = unsafe {
+        install_signal(
+            source,
+            signals,
+            "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesAdded'",
+            carrot_bluez_device_event,
+            (&mut context) as Handle,
+        )
+    }?
+    source.start_scan_with(adapter, filter)?
+    let _ = ready.try_send(Result.Ok(()))
+    let terminal = unsafe { consume_devices(source, (&mut context) as CPtr<DeviceContext>, filter, events) }
+    let stopped = source.stop_scan(adapter)
+    terminal?
+    stopped
+}
+
+priv fn scan_worker(
+    library: Option<String>,
+    adapter: String,
+    filter: ScanFilter,
+    timeout_ms: u32,
+    events: Channel<DeviceEvent>,
+    ready: Channel<Result<(), BluetoothError>>,
+    finished: Channel<Result<(), BluetoothError>>,
+) {
+    let opened = if let Option.Some(path) = library {
+        unsafe { Bluez.open_library(path.as_str(), timeout_ms) }
+    } else {
+        Bluez.open(timeout_ms)
+    }
+    let result = match opened {
+        Result.Ok(source) => watch_devices(&source, adapter.as_str(), &filter, &events, &ready),
+        Result.Err(why) => Result.Err(why),
+    }
+    let _ = ready.try_send(result.clone())
+    ready.close()
+    let _ = finished.try_send(result)
+    finished.close()
+    events.close()
+}
+
+priv fn scan_stream(
+    library: Option<String>,
+    adapter: str,
+    filter: ScanFilter,
+    timeout_ms: u32,
+    capacity: usize,
+): Result<DeviceStream, BluetoothError> {
+    if os != Os.Linux {
+        return Result.Err(BluetoothError.Unsupported)
+    }
+    if !valid_path(adapter)
+        || !filter.valid()
+        || timeout_ms == 0
+        || timeout_ms > 60000
+        || capacity == 0
+        || capacity > 256 {
+        return Result.Err(BluetoothError.InvalidInput)
+    }
+    let adapter = adapter.to_string()
+    let events = Channel<DeviceEvent>.bounded(capacity)
+    let ready = Channel<Result<(), BluetoothError>>.bounded(1)
+    let finished = Channel<Result<(), BluetoothError>>.bounded(1)
+    let worker_events = events.clone()
+    let worker_ready = ready.clone()
+    let worker_finished = finished.clone()
+    let native = spawn(|| {
+        scan_worker(library, adapter, filter, timeout_ms, worker_events, worker_ready, worker_finished)
+    })
+    let stream = DeviceStream { events, finished, native: Option.Some(native) }
+    match ready.recv() {
+        Option.Some(Result.Ok(())) => Result.Ok(stream),
+        Option.Some(Result.Err(why)) => {
+            let _ = stream.stop()
+            Result.Err(why)
+        }
+        Option.None => {
+            let _ = stream.stop()
+            Result.Err(BluetoothError.InvalidReply)
+        }
+    }
+}
+
 /// A Linux central connection to the BlueZ service. No bus connection is
 /// created merely by importing the package.
 ///
@@ -552,6 +1274,23 @@ priv fn has_parent(object: &Object, parent: str): bool {
     false
 }
 
+priv fn read_properties(message: &Message, entry: &mut Object): Result<(), BluetoothError> {
+    if !message.begin_read(97, r"{sv}")? {
+        return Result.Err(BluetoothError.InvalidReply)
+    }
+    let mut count: usize = 0
+    while message.begin_read(101, "sv")? {
+        count += 1
+        if count > 128 {
+            return Result.Err(BluetoothError.Limit)
+        }
+        let key = message.text(115)?
+        property(message, entry, key.as_str())?
+        message.end_read()?
+    }
+    message.end_read()
+}
+
 priv fn objects(reply: &Message): Result<List<Object>, BluetoothError> {
     let mut list = List<Object>.new()
     if !reply.begin_read(97, r"{oa{sa{sv}}}")? {
@@ -580,20 +1319,7 @@ priv fn objects(reply: &Message): Result<List<Object>, BluetoothError> {
                 continue
             }
             let mut obj = empty_object(path.clone(), interface_name)
-            if !reply.begin_read(97, r"{sv}")? {
-                return Result.Err(BluetoothError.InvalidReply)
-            }
-            let mut properties: usize = 0
-            while reply.begin_read(101, "sv")? {
-                properties += 1
-                if properties > 128 {
-                    return Result.Err(BluetoothError.Limit)
-                }
-                let key = reply.text(115)?
-                property(reply, &mut obj, key.as_str())?
-                reply.end_read()?
-            }
-            reply.end_read()?
+            read_properties(reply, &mut obj)?
             reply.end_read()?
             list.push(obj)
         }
@@ -759,6 +1485,50 @@ Bluez {
         Result.Ok(out)
     }
 
+    priv fn device_info(&self, path: str): Result<Object, BluetoothError> {
+        let request = self.request(path, "org.freedesktop.DBus.Properties", "GetAll")?
+        request.put_text("org.bluez.Device1")?
+        let reply = self.call(&request)?
+        let mut device = empty_object(path.to_string(), "org.bluez.Device1".to_string())
+        read_properties(&reply, &mut device)?
+        Result.Ok(device)
+    }
+
+    /// Start a dedicated BlueZ scan and return a channel-backed stream of
+    /// filtered advertisement updates and adapter-local connection events.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, Bluez, DeviceStream, ScanFilter}
+    /// fn watch(adapter: str): Result<DeviceStream, BluetoothError> {
+    ///     Bluez.scan_events(adapter, ScanFilter.new(), 1000, 32)
+    /// }
+    /// ```
+    fn scan_events(adapter: str, filter: ScanFilter, timeout_ms: u32, capacity: usize): Result<
+        DeviceStream,
+        BluetoothError,
+    > {
+        scan_stream(Option.None, adapter, filter, timeout_ms, capacity)
+    }
+
+    /// Scan with a non-system sd-bus library supplied by the caller, which
+    /// must vouch for the library ABI and trust.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, Bluez, DeviceStream, ScanFilter}
+    /// fn watch(trusted_library: str, adapter: str): Result<DeviceStream, BluetoothError> {
+    ///     unsafe { Bluez.scan_events_library(trusted_library, adapter, ScanFilter.new(), 1000, 32) }
+    /// }
+    /// ```
+    unsafe fn scan_events_library(
+        library: str,
+        adapter: str,
+        filter: ScanFilter,
+        timeout_ms: u32,
+        capacity: usize,
+    ): Result<DeviceStream, BluetoothError> {
+        scan_stream(Option.Some(library.to_string()), adapter, filter, timeout_ms, capacity)
+    }
+
     /// Discover known devices on one adapter that match application-side criteria.
     /// This is a snapshot of BlueZ's cache, not necessarily fresh advertisements.
     ///
@@ -848,7 +1618,10 @@ Bluez {
     /// ```carrot
     /// use bluetooth.{Bluez, ScanFilter, uuid16}
     /// fn scan(central: &Bluez, adapter: str): Result<(), bluetooth.BluetoothError> {
-    ///     let battery = ScanFilter { services: List.from([uuid16(0x180f)]), name_prefix: Option.None }
+    ///     let battery = ScanFilter {
+    ///         services: List.from([uuid16(0x180f)]),
+    ///         name_prefix: Option.None,
+    ///     }
     ///     central.start_scan_with(adapter, &battery)
     /// }
     /// ```
@@ -906,6 +1679,44 @@ Bluez {
     /// ```
     fn disconnect(&self, device: str): Result<(), BluetoothError> {
         self.command(device, "org.bluez.Device1", "Disconnect")
+    }
+
+    /// Subscribe to value changes on a Linux characteristic. The existing
+    /// connection must have connected its device; notifications use a
+    /// separate worker-owned bus connection. Queue capacity is 1–256 values.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, Bluez, NotificationStream}
+    /// fn subscribe(characteristic: str): Result<NotificationStream, BluetoothError> {
+    ///     Bluez.notifications(characteristic, 1000, 16)
+    /// }
+    /// ```
+    fn notifications(characteristic: str, timeout_ms: u32, capacity: usize): Result<
+        NotificationStream,
+        BluetoothError,
+    > {
+        notification_stream(Option.None, characteristic, timeout_ms, capacity)
+    }
+
+    /// Subscribe using an explicitly supplied sd-bus library. The caller
+    /// must vouch for the library ABI and trust, as for `Bluez.open_library`.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, Bluez, NotificationStream}
+    /// fn subscribe(trusted_library: str, characteristic: str): Result<
+    ///     NotificationStream,
+    ///     BluetoothError,
+    /// > {
+    ///     unsafe { Bluez.notifications_library(trusted_library, characteristic, 1000, 16) }
+    /// }
+    /// ```
+    unsafe fn notifications_library(
+        library: str,
+        characteristic: str,
+        timeout_ms: u32,
+        capacity: usize,
+    ): Result<NotificationStream, BluetoothError> {
+        notification_stream(Option.Some(library.to_string()), characteristic, timeout_ms, capacity)
     }
 
     /// Read the selected GATT characteristic.

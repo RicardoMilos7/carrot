@@ -396,6 +396,7 @@ priv const GROUP_SIZE: () = if WinGroup.size() == 16 && WinProcessor.size() == 4
 
 c {
     priv fn GetCurrentThread(): isize
+    priv fn GetActiveProcessorCount(group: u16): u32
     priv fn GetCurrentProcess(): isize
     priv fn GetThreadGroupAffinity(thread: isize, out: CPtr<WinGroup>): i32
     priv fn SetThreadGroupAffinity(thread: isize, set: CPtr<WinGroup>, before: CPtr<WinGroup>): i32
@@ -527,4 +528,189 @@ test "Windows group conversion does not flatten disjoint group masks" {
     assert_eq((group.group, group.mask), (1, 0x8000000000000009))?
     assert_eq(from_group(group)?.ids().len(), 3)?
     assert(one_group(&CoreSet.parse("63,64")?).is_err())?
+}
+
+/// Where each native scheduler worker can run. Both options leave tasks
+/// free to move between the eligible worker threads.
+///
+/// ```
+/// # use affinity
+/// assert(affinity.WorkerPlacement.SharedSet != affinity.WorkerPlacement.OnePerCore)
+/// ```
+enum WorkerPlacement : Copy, Clone, Eq, Debug {
+    SharedSet,
+    OnePerCore,
+}
+
+/// Failure to install the scheduler's native worker policy.
+///
+/// ```
+/// # use affinity
+/// assert(affinity.WorkerAffinityError.AlreadyRunning != affinity.WorkerAffinityError.InvalidSet)
+/// ```
+error enum WorkerAffinityError : Copy, Clone, Eq, Debug {
+    InvalidSet "invalid or unavailable scheduler CPU set",
+    Unsupported "scheduler affinity is unavailable on this platform",
+    AlreadyRunning "the task scheduler is already running",
+    Deterministic "scheduler affinity is unavailable in deterministic mode",
+}
+
+priv c fn pin_worker(index: usize, values: CPtr<u16>, count: usize, spread: u32): i32 {
+    unsafe {
+        let mut chosen = CoreSet.new()
+        if spread != 0 {
+            let _ = chosen.add(*(values + index) as usize)
+        } else {
+            for at in 0..count {
+                let _ = chosen.add(*(values + at) as usize)
+            }
+        }
+        if set_current_thread(&chosen).is_err() {
+            return 1
+        }
+        if let Result.Ok(actual) = current_thread() {
+            if actual.mask == chosen.mask {
+                return 0
+            }
+        }
+        1
+    }
+}
+
+/// Configure Linux or Win64 task scheduler affinity before the first
+/// scheduler use. SharedSet keeps the configured worker count. OnePerCore
+/// creates one worker for each selected core. Windows SharedSet must fit
+/// one processor group. On Linux the set must fit the effective process
+/// mask. If the OS later refuses a worker's pin, startup fails instead of
+/// silently running that worker on an unrestricted CPU.
+///
+/// ```
+/// # use affinity
+/// fn use_selected(allowed: &affinity.CoreSet): Result<(), affinity.WorkerAffinityError> {
+///     affinity.pin_scheduler_workers(&*allowed, affinity.WorkerPlacement.SharedSet)
+/// }
+/// ```
+fn pin_scheduler_workers(cores: &CoreSet, placement: WorkerPlacement): Result<(), WorkerAffinityError> {
+    if os != Os.Linux && os != Os.Windows {
+        return Result.Err(WorkerAffinityError.Unsupported)
+    }
+    if cores.is_empty() {
+        return Result.Err(WorkerAffinityError.InvalidSet)
+    }
+    let ids = cores.ids()
+    if os == Os.Linux {
+        let allowed = available().map_err(|_| WorkerAffinityError.InvalidSet)?
+        for id in ids.as_slice() {
+            if !allowed.contains(id) {
+                return Result.Err(WorkerAffinityError.InvalidSet)
+            }
+        }
+    }
+    if os == Os.Windows {
+        if placement == WorkerPlacement.SharedSet && ids[0] / 64 != ids[ids.len() - 1] / 64 {
+            return Result.Err(WorkerAffinityError.InvalidSet)
+        }
+        for id in ids.as_slice() {
+            let count = unsafe { GetActiveProcessorCount((id / 64) as u16) }
+            if id % 64 >= count as usize {
+                return Result.Err(WorkerAffinityError.InvalidSet)
+            }
+        }
+    }
+    let mut native = List<u16>.with_capacity(ids.len())
+    for id in ids.as_slice() {
+        native.push(id as u16)
+    }
+    unsafe {
+        task.set_native_worker_initializer(pin_worker, native.as_slice(), placement == WorkerPlacement.OnePerCore)
+    }.map_err(
+        |why| match why {
+            task.WorkerSetupError.AlreadyRunning => WorkerAffinityError.AlreadyRunning,
+            task.WorkerSetupError.InvalidPlan => WorkerAffinityError.InvalidSet,
+            task.WorkerSetupError.Deterministic => WorkerAffinityError.Deterministic,
+        },
+    )
+}
+
+test "scheduler shared set pins a single worker without changing its count" {
+    if os == Os.MacOs {
+        let single = CoreSet.parse("0")?
+        assert(
+            pin_scheduler_workers(&single, WorkerPlacement.SharedSet).err().unwrap() == WorkerAffinityError.Unsupported,
+        )?
+    } else if os == Os.Linux || os == Os.Windows {
+        let original = current_thread()?
+        let first = original.ids()[0]
+        let mut single = CoreSet.new()
+        assert(single.add(first))?
+        task.set_workers(1)
+        pin_scheduler_workers(&single, WorkerPlacement.SharedSet)?
+        let sampler = task.spawn(|| {
+            for _ in 0..128 {
+                if current_cpu().unwrap() != first {
+                    return false
+                }
+                task.yield()
+            }
+            true
+        })
+        assert(sampler.join())?
+        assert_eq(task.workers(), 1)?
+        assert_eq(current_thread()?.ids(), original.ids())?
+        assert(
+            pin_scheduler_workers(&single, WorkerPlacement.SharedSet).err().unwrap() ==
+                WorkerAffinityError.AlreadyRunning,
+        )?
+    }
+}
+
+c {
+    // A native wait is intentional in this test: occupy one worker while
+    // the second sampler runs on the other worker.
+    priv fn pipe2(fds: CPtr<i32>, flags: i32): i32
+    priv fn read(fd: i32, out: CPtr<u8>, count: usize): isize
+    priv fn write(fd: i32, bytes: CPtr<u8>, count: usize): isize
+    priv fn close(fd: i32): i32
+}
+
+test "scheduler one per core sets distinct native workers before tasks run" {
+    if os == Os.Linux {
+        let allowed = available()?
+        let ids = allowed.ids()
+        if ids.len() < 2 {
+            println("SKIP two-worker affinity check: process has one allowed CPU")
+            return Result.Ok(())
+        }
+        let mut chosen = CoreSet.new()
+        assert(chosen.add(ids[0]))?
+        assert(chosen.add(ids[1]))?
+        pin_scheduler_workers(&chosen, WorkerPlacement.OnePerCore)?
+        assert_eq(task.workers(), 2)?
+        let mut fds: [i32; 2] = [-1; 2]
+        assert_eq(unsafe { pipe2((&mut fds[0]) as CPtr<i32>, 0x80000) }, 0)?
+        let read_fd = fds[0]
+        let write_fd = fds[1]
+        let entered = Channel<()>.bounded(1)
+        let signal = entered.clone()
+        let first = task.spawn(|| {
+            let at = current_cpu().unwrap()
+            let _ = signal.send(())
+            let mut marker: [u8; 1] = [0]
+            check_eq(&unsafe { read(read_fd, (&mut marker[0]) as CPtr<u8>, 1) }, &1)
+            at
+        })
+        let _ = entered.recv()
+        let mut second = task.spawn(|| current_cpu().unwrap())
+        let right = second.join_timeout(time.Duration.from_secs(1))
+        let marker: [u8; 1] = [0xff]
+        let written = unsafe { write(write_fd, (&marker[0]) as CPtr<u8>, 1) }
+        let _ = unsafe { close(write_fd) }
+        let left = first.join()
+        let _ = unsafe { close(read_fd) }
+        assert_eq(written, 1)?
+        assert(right.is_some())?
+        let right = right.unwrap()
+        assert(chosen.contains(left) && chosen.contains(right))?
+        assert(left != right)?
+    }
 }

@@ -20,6 +20,12 @@ fn format(fmt: str, ...): String
 /// Stops the program with a message.
 fn panic(message: str): !
 
+/// Reads x86-64 CPUID register values in EAX, EBX, ECX, EDX order.
+fn __cpuid(leaf: u32, subleaf: u32): (u32, u32, u32, u32)
+
+/// Reads an x86-64 extended control register. The caller must check OSXSAVE and the register index.
+unsafe fn __xgetbv(index: u32): u64
+
 /// Reads a file relative to the source file at compile time as `str` (or `[u8; N]` / `[u8]` when expected).
 fn embed(path: str): str
 

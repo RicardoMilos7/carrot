@@ -22,6 +22,18 @@ def main():
     receiver = os.environ.get("CARROT_TEST_SERIAL_RX")
     if receiver and not port:
         parser.error("CARROT_TEST_SERIAL_RX requires CARROT_TEST_SERIAL")
+    if sys.platform == "darwin":
+        # Verify the hand-written request number against the actual runner SDK.
+        subprocess.run(
+            ["clang", "-Werror", "-fsyntax-only", "-x", "c", "-"],
+            input=(
+                "#include <termios.h>\n"
+                "#include <sys/ioctl.h>\n"
+                "#include <IOKit/serial/ioss.h>\n"
+                '_Static_assert(IOSSIOSPEED == 0x80085402UL, "Darwin serial ioctl ABI");\n'
+            ),
+            text=True, check=True, timeout=30,
+        )
     with tempfile.TemporaryDirectory(prefix="carrot-serial-check-") as directory:
         work = Path(directory)
         env = os.environ | {"CARROT_PACKAGES": str(ROOT / "packages"), "CARROT_TARGET_DIR": str(work / "target")}

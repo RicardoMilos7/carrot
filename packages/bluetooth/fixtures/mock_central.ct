@@ -1,4 +1,6 @@
 //! Run only under check_mock.sh's private loopback bus.
+use std.channel.TryRecv
+
 use bluetooth
 
 fn main(): Result<()> {
@@ -56,8 +58,48 @@ fn main(): Result<()> {
     source.write_characteristic(characteristic, "abc".as_bytes(), false)?
     assert_eq(source.read_descriptor(descriptors[0].path.as_str())?, bytes)
     source.write_descriptor(descriptors[0].path.as_str(), "abc".as_bytes())?
+    let invalid = unsafe { bluetooth.Bluez.notifications_library(args[1].as_str(), characteristic, 1000, 0) }
+    assert(invalid.is_err())
+    let stream = unsafe { bluetooth.Bluez.notifications_library(args[1].as_str(), characteristic, 1000, 4) }?
+    match stream.recv_timeout(time.Duration.from_secs(1)) {
+        TryRecv.Value(value) => assert_eq(value, List.from([0x19 as u8, 0, 0xff])),
+        _ => panic("did not receive the selected characteristic's notification"),
+    }
+    match stream.recv_timeout(time.Duration.zero()) {
+        TryRecv.Empty => {}
+        _ => panic("received an unrelated characteristic's notification"),
+    }
+    stream.stop()?
     source.disconnect(devices[0].path.as_str())?
     source.stop_scan(adapters[0].path.as_str())?
+    let scan = unsafe {
+        bluetooth.Bluez.scan_events_library(args[1].as_str(), adapters[0].path.as_str(), selected, 1000, 4)
+    }?
+    match scan.recv_timeout(time.Duration.from_secs(1)) {
+        TryRecv.Value(bluetooth.DeviceEvent.Advertisement(found)) => {
+            assert_eq(found.path, devices[0].path)
+            assert_eq(found.rssi, Option.Some(-42))
+            assert_eq(found.manufacturer_data[0].company, 0x004c)
+        }
+        _ => panic("did not receive the discovered advertisement"),
+    }
+    source.connect(devices[0].path.as_str())?
+    match scan.recv_timeout(time.Duration.from_secs(1)) {
+        TryRecv.Value(bluetooth.DeviceEvent.Connection { path, connected }) => {
+            assert_eq(path, devices[0].path)
+            assert(connected)
+        }
+        _ => panic("did not receive the connection event"),
+    }
+    source.disconnect(devices[0].path.as_str())?
+    match scan.recv_timeout(time.Duration.from_secs(1)) {
+        TryRecv.Value(bluetooth.DeviceEvent.Connection { path, connected }) => {
+            assert_eq(path, devices[0].path)
+            assert(!connected)
+        }
+        _ => panic("did not receive the disconnection event"),
+    }
+    scan.stop()?
     println("private-bus Bluetooth central fixture passed")
     Result.Ok(())
 }

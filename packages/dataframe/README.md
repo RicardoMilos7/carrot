@@ -37,8 +37,10 @@ fn main(): Result<()> {
   column names overlap left column names.
 - **Exchange:** `from_csv` and `from_json` take a schema rather than inferring
   types. `to_csv` writes a header and LF endings; `to_json` writes records with
-  explicit nulls. Use JSON for single-column text with both empty strings and
-  nulls, which ordinary CSV cannot distinguish.
+  explicit nulls. To round-trip a single text column with both empty strings
+  and nulls, pass `blank_single_nulls: true` to both CSV calls. Blank records
+  then mean null, while `""` means empty text. Use JSON when exchanging this
+  data with tools that skip blank CSV records.
 
 These are eager operations, not a lazy query engine or out-of-core storage.
 See [the specification](https://github.com/RicardoMilos7/carrot/blob/7d9d008aa2a7f5fba6b3c98db1e7dcd8d82d377d/spec/dataframe.md) for precise null, ordering, and

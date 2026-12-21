@@ -1,32 +1,40 @@
 # CPU feature and topology discovery (#1349)
 
-The `cpu` official package reports conservative, OS-provided observations. A
-result is a snapshot, not a promise that an independent unguarded machine
+The `cpu` official package reports conservative native and OS observations.
+A result is a snapshot, not a promise that an independent unguarded machine
 instruction is safe on every later host.
 
 ## CPU1. Compiled and detected capabilities
 
 `compiled_with` reports SSE2 for x86-64 and NEON for AArch64: target
 baselines, not interchangeable with OS observations. `info().has` queries
-a snapshot without repeating detection. `features()` and `has()` enumerate
-OS capability flags without probing cache topology. Keep a snapshot at
-the caller if repeated probes are undesirable; there is no process-wide
-feature cache here.
+a snapshot without repeating detection. `features()` and `has()` refresh
+capability flags without probing cache topology. There is no shared global
+feature cache: keep a snapshot when doing repeated dispatch.
 
-Linux x86 intersects kernel-reported flags, and Linux AArch64 reads
-AT_HWCAP and AT_HWCAP2. Darwin uses its available sysctl capability selectors.
-Windows calls `IsProcessorFeaturePresent`. Unreported optional capabilities
-are absent. The native CPU package does not use CPUID or XGETBV intrinsics;
-there is no independent XCR0 validation or cross-platform full x86 flag
-decoder in this revision. WebAssembly does not reach host sysfs or native FFI.
+Native x86 discovery uses `__cpuid(leaf, subleaf): (u32, u32, u32, u32)`
+in EAX, EBX, ECX, EDX order. It reads optional leaves only when advertised.
+`unsafe __xgetbv(index): u64` reads an extended control register. For
+index 0, the package requires both hardware XSAVE and OSXSAVE bits on
+CPUID leaf 1 before calling it. AVX/FMA/AVX2 additionally require XCR0 bits
+1–2 and AVX-512 additionally requires bits 5–7. The compiler does not infer
+whether a raw XGETBV is safe from its arguments. The compile-time interpreter
+never executes either instruction; non-x86-64 targets report E0317 for calls
+remaining after CE4 folds target-conditional code. Linux x86 also intersects
+native capabilities with the kernel's common CPU flag set when available.
+
+Linux AArch64 decodes AT_HWCAP and AT_HWCAP2; Darwin ARM64 uses available
+sysctl capability selectors. Windows ARM64 calls IsProcessorFeaturePresent.
+All report a feature absent if there is no confirmation. WebAssembly does
+not reach host sysfs or native FFI.
 
 ## CPU2. Identity
 
-Linux exposes the first kernel-reported identity and ordinary x86 fields.
-AArch64 implementer and part values are parsed when present, as numbers
-rather than guessed vendor marketing strings. Darwin exposes the optional
-brand and native x86 sysctl vendor/family/model/stepping. Modern Windows
-vendor/brand/model data are not inferred from architecture flags.
+CPUID vendor and brand, and base/extended family and model plus stepping,
+identify x86 CPUs across the native operating systems. Linux ARM implementer
+and part values are parsed when present, as numbers rather than guessed
+vendor descriptions. Other OS identity fields remain unavailable unless
+there is an explicit OS-reported value.
 
 ## CPU3. Host topology
 
@@ -48,14 +56,15 @@ CPU IDs below 8192 and 16 cache slots per CPU; Win64 caps the buffer at
 
 ## CPU4. Verification
 
-`carrot test --offline packages/cpu` exercises the running host, deterministic
-Linux flag/cpu-list/SMT/cache fixtures, Darwin perflevel data, and valid
-and malformed Win64 relationship records. `carrot test --offline --release
-packages/cpu` repeats release verification. `carrot test --offline --doc
-packages/cpu` compiles and runs the public examples.
+`carrot test --offline packages/cpu` covers the running host, Linux flag and
+topology fixtures, Darwin perflevels and malformed Win64 relationship records.
+It also verifies the raw AMD guest sample in
+`tests/cpu/amd-epyc-9v74-guest.txt` and uses synthetic combinations to test
+incomplete XCR0, missing CPUID leaves, and AArch64 HWCAP/HWCAP2 logic.
 
-Linux x86-64 native tests pass. Both Darwin and both Windows target
-architectures pass `carrot check --offline --tests --target <triple>
-packages/cpu`; this does not verify physical macOS/Windows/ARM hardware, their
-native sysctl/Win32 calls, or independently decoded CPUID/XGETBV dumps.
-The CPUID point remains open and has no compile-fail intrinsic fixture.
+`python3 tests/check_cpu.py --carrot /absolute/path/to/carrot` compares the
+native package against its host OS and checks the E0317 cross-target fixture.
+The test can run on Linux, macOS and Windows on either native architecture.
+Separate target checks prove portable source/object generation, not execution
+on foreign CPUs. No Intel, Apple ARM, or Graviton register dump is treated as
+verified by the AMD fixture.

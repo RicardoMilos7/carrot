@@ -112,6 +112,25 @@ fn main() {
 }
 ```
 
+## Keep empty text distinct from missing data
+
+For a single-column dataframe, use `blank_single_nulls: true` when you control
+both sides of the CSV exchange. A blank record means null; a quoted empty
+field means empty text. Use JSON with CSV readers that skip blank records.
+
+```carrot
+use dataframe.{ColumnSpec, Dtype, from_csv}
+
+fn main(): Result<()> {
+    let source = "note\n\n\"\"\n"
+    let schema = [ColumnSpec.new("note", Dtype.Text)]
+    let table = from_csv(source, schema[0..1], blank_single_nulls: true)?
+    assert_eq(table.len(), 2)
+    assert_eq(table.to_csv(blank_single_nulls: true)?.as_str(), source)
+    Result.Ok(())
+}
+```
+
 ## Choose a package
 
 - [`bignum`](/api/bignum/index.html) — use arbitrarily large integers, exact rational numbers, or decimal

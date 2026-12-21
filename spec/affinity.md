@@ -1,7 +1,6 @@
 # Thread affinity and NUMA snapshots
 
-Stage 3 issue #1354. This describes the current `affinity` package, not all
-of the proposed scheduler and allocator work.
+Stage 3 issue #1354. This describes the `affinity` package and its scheduler integration.
 
 - **AF1. CPU masks.** A `CoreSet` represents logical IDs 0–4095. The range
   parser accepts comma-separated decimal IDs and inclusive ranges such as
@@ -32,11 +31,22 @@ of the proposed scheduler and allocator work.
   Windows policy is advisory preferred-node allocation, not strict binding.
 - **AF6. macOS behavior.** Exposes a synthetic one-node topology and a
   thread affinity-tag hint. It does not expose hard affinity.
-- **AF7. Not shipped.** Scheduler worker policy and cross-platform topology
-  parity are not implemented.
+- **AF7. Scheduler workers.** Linux and Win64 accept `pin_scheduler_workers`
+  before any scheduler use. SharedSet restricts each worker to the same
+  mask and does not change the worker count. OnePerCore makes one worker
+  per selected CPU. Windows SharedSet must fit one processor group.
+  The initialization hook applies and checks the requested mask on each
+  native thread before it runs a task. A later OS refusal aborts instead
+  of starting an unrestricted worker. The scheduler still moves tasks
+  between its workers. macOS does not support hard scheduler affinity.
+- **AF8. Not shipped.** Operating on an existing native thread handle,
+  Windows interleave/distance parity, and macOS hard affinity are not
+  supplied.
 
 Verification: `carrot test packages/affinity` runs the sparse-mask fixtures and
 checks actual pinning and restoration on the calling Linux test thread.
+It also samples a one-worker shared scheduler, verifies two separate
+workers are pinned to distinct cores, and checks startup-only configuration.
 
 The NUMA test samples the allocated page with get_mempolicy when allowed
 and verifies data preservation across a grow operation.

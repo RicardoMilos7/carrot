@@ -1,0 +1,16 @@
+use cpu
+
+fn main() {
+    let report = cpu.info()
+    println("logical={report.logical_cores}")
+    println("online={}", report.topology.online_logical_cores.unwrap_or(0))
+    println("physical={}", report.topology.physical_cores.unwrap_or(0))
+    println("vendor={}", report.vendor.unwrap_or("".to_string()))
+    println("brand={}", report.brand.unwrap_or("".to_string()))
+    println("family={}", report.family.unwrap_or(0))
+    println("model={}", report.model.unwrap_or(0))
+    println("stepping={}", report.stepping.unwrap_or(0))
+    for feature in report.features {
+        println("feature={feature:?}")
+    }
+}

@@ -49,4 +49,8 @@ for _ in {1..100}; do
   sleep 0.02
 done
 grep -qx ready "$private/service.log"
-"$tool" run "$fixture/mock_central.ct" -- "$private/mock_open.so"
+if [[ ${CARROT_BT_MOCK_RELEASE:-0} == 1 ]]; then
+  "$tool" run --release "$fixture/mock_central.ct" -- "$private/mock_open.so"
+else
+  "$tool" run "$fixture/mock_central.ct" -- "$private/mock_open.so"
+fi

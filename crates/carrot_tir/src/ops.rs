@@ -282,6 +282,10 @@ pub enum Builtin {
     /// `__slice_raw(p, n)`: the `[T]` view of the `n` elements at `p`. It borrows from nothing the checker can see;
     /// `unsafe` is the promise that the memory outlives the view.
     SliceRaw,
+    /// `__cpuid(leaf, subleaf)`: native x86-64 CPU identification registers (EAX, EBX, ECX, EDX).
+    CpuId,
+    /// `__xgetbv(index)`: an x86-64 extended control register. Caller must check that the OS enabled it.
+    Xgetbv,
     /// `__int_step(x, delta)`: the integer `x` moved by `delta` (1 or -1), wrapping. `std`'s range iterators step
     /// with it, since `T` has no arithmetic of its own.
     IntStep,

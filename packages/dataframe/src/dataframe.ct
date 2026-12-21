@@ -1031,8 +1031,10 @@ Storage {
 }
 
 Table {
-    /// Writes comma-delimited CSV, a header, and LF endings. A single text column with an empty
-    /// string cannot round-trip distinctly from null; this returns an error rather than losing data.
+    /// Write comma-delimited CSV, a header, and LF endings. Set
+    /// `blank_single_nulls: true` to distinguish a blank (null) one-column
+    /// record from quoted empty text. The default dialect refuses ambiguous
+    /// empty text in a single column rather than losing data.
     ///
     /// ```
     /// # use dataframe.{Key, Table}
@@ -1040,8 +1042,9 @@ Table {
     /// # let mut frame = Table.new()
     /// # frame.add(&id, List.from([Option.Some(2), Option.None, Option.Some(1)])).unwrap()
     /// assert_eq(frame.to_csv().unwrap().as_str(), "id\n2\n\"\"\n1\n")
+    /// assert_eq(frame.to_csv(blank_single_nulls: true).unwrap().as_str(), "id\n2\n\n1\n")
     /// ```
-    fn to_csv(&self): Result<String> {
+    fn to_csv(&self, blank_single_nulls: bool = false): Result<String> {
         if self.columns.len() == 0 {
             if self.rows == 0 {
                 return Result.Ok(String.new())
@@ -1049,12 +1052,15 @@ Table {
             return import_error(FrameError.NoColumns)
         }
         let mut writer = csv.Writer.new()
+        if blank_single_nulls {
+            writer.use_blank_single_nulls()
+        }
         writer.write_row(&self.names())?
         for i in 0..self.rows {
             let mut cells = List<CsvCell>.with_capacity(self.columns.len())
             for col in self.columns.iter() {
                 let cell = col.values.csv_cell(i)
-                if self.columns.len() == 1 && cell.is_empty_text() {
+                if self.columns.len() == 1 && !blank_single_nulls && cell.is_empty_text() {
                     return import_error(FrameError.CsvEmptyText { row: i + 1 })
                 }
                 cells.push(cell)
@@ -1097,7 +1103,9 @@ priv fn import_error<T>(why: FrameError): Result<T> {
 priv const MAX_INPUT: usize = 32 * 1024 * 1024
 
 /// Reads CSV using declared column types, accepting headers in any order.
-/// Blank fields are null; in the official CSV dialect, a single quoted empty field is also null.
+/// Blank fields are null. In the default one-column dialect quote-only empty
+/// records are also null. With `blank_single_nulls: true`, blank records are
+/// null and quote-only empty records are empty text.
 ///
 /// ```
 /// use dataframe.{ColumnSpec, Dtype, Key, from_csv}
@@ -1105,12 +1113,15 @@ priv const MAX_INPUT: usize = 32 * 1024 * 1024
 /// let orders = from_csv("units,name\n6,radish\n", schema[0..2]).unwrap()
 /// assert_eq(orders.column(&Key<i64>.new("units")).unwrap()[0], Option.Some(6))
 /// ```
-fn from_csv(text: str, schema: [ColumnSpec]): Result<Table> {
+fn from_csv(text: str, schema: [ColumnSpec], blank_single_nulls: bool = false): Result<Table> {
     if text.len() > MAX_INPUT {
         return import_error(FrameError.TooLarge)
     }
     let mut out = loaded_schema(schema)?
     let mut reader = csv.Reader.new(text)
+    if blank_single_nulls {
+        reader.use_blank_single_nulls()
+    }
     let headers = reader.headers()?
     if headers.len() != schema.len() {
         return import_error(FrameError.Schema)
@@ -1288,4 +1299,18 @@ test "schema mismatch, duplicate fields and invalid values are rejected" {
     assert(from_json("[{{\"id\":1,\"valid\":2}}]", columns[0..2]).is_err())?
     let reordered = from_json("[{{\"valid\":true,\"id\":1}}]", columns[0..2])?
     assert_eq(reordered.to_csv()?.as_str(), "id,valid\n1,true\n")?
+}
+
+test "single nullable text columns round-trip with the opt-in blank record dialect" {
+    let source = "note\n\n\"\"\n\"a,b\nline\"\n\n"
+    let schema = [ColumnSpec.new("note", Dtype.Text)]
+    let notes = Key<String>.new("note")
+    let table = from_csv(source, schema[0..1], blank_single_nulls: true)?
+    assert_eq(table.len(), 4)?
+    assert_eq(
+        table.column(&notes)?,
+        List.from([Option.None, Option.Some(String.new()), Option.Some("a,b\nline".to_string()), Option.None]),
+    )?
+    assert_eq(table.to_csv(blank_single_nulls: true)?.as_str(), source)?
+    assert(table.to_csv().is_err())?
 }

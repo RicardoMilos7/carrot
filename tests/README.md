@@ -515,6 +515,7 @@ unassigned, stale, or owned by a milestone that has shipped.
 | E0314 | A native C ABI declaration, call, or library linkage on WebAssembly (WA6) |
 | E0315 | An OS file, environment, console input or synchronous sleep operation on browser WebAssembly (WB6) |
 | E0316 | A foreign registry dependency cannot be prepared or used on this target (FD1–FD6) |
+| E0317 | `__cpuid` or `__xgetbv` remains in code after folding target guards on a non-x86-64 architecture (CPU1) |
 
 Target-typed initializers (`spec/target-typing.md`, TT12) add no code: their errors are E0001, E0002, and E0003, which
 are registered above.

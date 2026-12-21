@@ -913,6 +913,9 @@ impl<'p> Interp<'p, '_> {
             Builtin::HashKey => {
                 return Err(impure("hashing a key through `__hash_key`", span));
             }
+            Builtin::CpuId | Builtin::Xgetbv => {
+                return Err(impure("reading native CPU registers", span));
+            }
             Builtin::IntStep => {
                 let (Value::Int(x), Value::Int(d)) = (self.eval(&args[0], Mode::Use)?, self.eval(&args[1], Mode::Use)?)
                 else {
