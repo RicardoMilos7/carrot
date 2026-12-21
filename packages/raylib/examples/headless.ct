@@ -37,6 +37,23 @@ fn main(): Result<()> {
     let temporary = TempDir.new()?
     let path = temporary.join("fixture.png")
     ray.export_png(image, path.as_str())?
+    let memory_png = ray.png_bytes(image)?
+    assert_eq(memory_png, fs.read(path.as_str())?)
+    assert_eq(ray.image_size(image)?, (5, 3))
+    assert(ray.crop_image(image, -1, 0, 1, 1).is_err())
+    assert(ray.crop_image(image, 0, 0, 0, 1).is_err())
+    assert(ray.crop_image(image, 4, 2, 2, 1).is_err())
+    assert(ray.crop_image(image, 0, 0, i32.MAX, 1).is_err())
+    let crop = ray.crop_image(image, 2, 1, 3, 2)?
+    assert_eq(ray.image_size(crop)?, (3, 2))
+    let crop_png = ray.png_bytes(crop)?
+    if argv.len() > 3 {
+        assert_eq(crop_png, fs.read(argv[3].as_str())?)
+    }
+    // Editing the crop never changes its source image.
+    ray.image_rect(crop, 0, 0, 1, 1, background)?
+    let original = ray.image_color(image, 2, 1)?
+    assert_eq(ray.color_int(original), ray.color_int(mark))
     if argv.len() > 2 {
         assert_eq(fs.read(path.as_str())?, fs.read(argv[2].as_str())?)
     }
@@ -45,10 +62,19 @@ fn main(): Result<()> {
     assert_eq((pixel.r, pixel.g, pixel.b), (14 as u8, 23 as u8, 40 as u8))
     ray.close_image(image)?
     assert(ray.image_color(image, 0, 0).is_err())
+    assert(ray.image_size(image).is_err())
+    assert(ray.crop_image(image, 0, 0, 1, 1).is_err())
+    assert(ray.png_bytes(image).is_err())
+    // The crop still owns its pixels after the source has been freed.
+    let last = ray.image_color(crop, 1, 0)?
+    assert_eq(ray.color_int(last), ray.color_int(mark))
     if std.target.os == std.target.Os.Linux {
         env.remove("DISPLAY")?
         assert(ray.open_window(160, 90, "no display", hidden: true).is_err())
     }
-    println("raylib: headless camera, image and PNG")
+    std.mem.drop(ray)
+    assert_eq(memory_png, fs.read(path.as_str())?)
+    assert(crop_png.len() > 8)
+    println("raylib: headless camera, image crop and PNG memory export")
     Result.Ok(())
 }

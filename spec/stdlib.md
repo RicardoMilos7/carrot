@@ -2397,6 +2397,7 @@ struct TcpStream {
     fn local_addr(self): Result<SocketAddr, IoError>
     fn set_read_timeout(mut self, Option<Duration>)
     fn set_write_timeout(mut self, Option<Duration>)
+    fn configured_write_timeout(self): Option<Duration>
     fn set_nodelay(self, on: bool): Result<(), IoError>
     fn shutdown_read(mut self): Result<(), IoError>
     fn shutdown_write(mut self): Result<(), IoError>

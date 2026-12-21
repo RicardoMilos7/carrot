@@ -15,10 +15,12 @@ and socket paths from portable buffered transport.
   the buffered path resumes at the transferred offset rather than replaying
   it. `Transfer.zero_copy` is true only when every transferred byte took
   the native path and at least one byte transferred.
-- **ZC3. File-to-socket.** `send_file` is portable and uses the stream's
-  readiness behavior. `send_file_kernel` requests native Linux or Darwin
-  sendfile, or Windows overlapped TransmitFile. It honors the provided
-  deadline for socket readiness or completion. Windows requests cancellation
+- **ZC3. File-to-socket.** `send_file` prefers native Linux or Darwin
+  sendfile, or Windows overlapped TransmitFile. `send_file_kernel` also
+  accepts a deadline for socket readiness or completion. Both honor the
+  configured per-write timeout independently of the overall wait deadline.
+  `send_file_portable` forces bounded reads and writes regardless of native
+  capabilities. Windows requests cancellation
   on deadline expiration and drains completion before releasing native state.
   Windows ranges of at most 4 KiB after clamping to EOF use a single bounded
   buffer before any native submission and report `zero_copy: false`. These

@@ -151,6 +151,22 @@ For host integration, see [CPU feature and topology queries](/api/cpu/index.html
 [Bluetooth LE](/api/bluetooth/index.html), [zero-copy transfers](/api/zerocopy/index.html), and
 [Linux io_uring](/api/iouring/index.html). These APIs report unsupported capabilities explicitly.
 
+Use `zerocopy.send_file` to serve an open file range over an ordinary TCP
+stream. It tries the platform's native transfer before falling back to
+bounded buffered I/O, preserves the file cursor and reports whether it used
+the native route. For cold files in a task, `send_file_portable` forces the
+helper-pool read path. For an explicit transfer deadline, use
+`send_file_kernel`. These routes honor the stream's configured write timeout.
+
+```carrot
+use zerocopy
+
+fn send_asset(stream: &mut net.TcpStream, source: &mut File, size: u64): Result<zerocopy.Transfer, IoError> {
+    stream.set_write_timeout(Option.Some(time.Duration.from_secs(2)))
+    zerocopy.send_file(&mut *stream, &mut *source, 0, size)
+}
+```
+
 When tuning block sizes, use each `CacheInfo.size_bytes` for the capacity of
 one cache, or `total_size_bytes()` for the capacity of all reported instances of
 that cache configuration. The total is unknown when the OS doesn't identify

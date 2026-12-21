@@ -21,6 +21,14 @@ def main():
                 [str(args.carrot.resolve()), "test", "--offline", "--lib", "-j1", *flags, "packages/zerocopy"],
                 cwd=ROOT, env=env, check=True, timeout=300,
             )
+            # Exercise the official-package archive as a user would. A
+            # package-local `carrot test` links source and can miss incorrectly
+            # retained foreign-platform symbols in the compiled library.
+            subprocess.run(
+                [str(args.carrot.resolve()), "run", "--offline", *flags,
+                 "packages/zerocopy/fixtures/public_send.ct"],
+                cwd=ROOT, env=env, check=True, timeout=300,
+            )
 
 if __name__ == "__main__":
     main()

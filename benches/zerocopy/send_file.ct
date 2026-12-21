@@ -1,6 +1,5 @@
 //! Reproducible warm-cache comparison of kernel and buffered file-to-socket transfer.
 use tempfile
-
 use zerocopy
 
 fn trial(path: str, length: u64, kernel: bool): Result<u64> {
@@ -24,11 +23,12 @@ fn trial(path: str, length: u64, kernel: bool): Result<u64> {
     })
     let mut sender = net.TcpStream.connect(address.as_str())?
     let mut file = File.open(path)?
+    sender.set_write_timeout(Option.Some(time.Duration.from_secs(10)))
     let start = time.Instant.now()
     let result = if kernel {
-        zerocopy.send_file_kernel(&mut sender, &mut file, 0, length, Option.Some(time.Duration.from_secs(10)))
-    } else {
         zerocopy.send_file(&mut sender, &mut file, 0, length)
+    } else {
+        zerocopy.send_file_portable(&mut sender, &mut file, 0, length)
     }
     sender.shutdown_write()?
     let received = receiver.join()

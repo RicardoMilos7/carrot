@@ -50,8 +50,8 @@ python3 tests/check_stage3_bindings.py --carrot /path/to/carrot \
   --sdk raylib=/path/to/raylib/include --library raylib=/path/to/raylib/lib/libraylib.so
 ```
 
-The runner compares raylib's native C PNG with the committed PNG and the
-Carrot output; compares Box2D's fixed-step, joint, impact and shape-ray results with C
+The runner compares raylib's native C PNGs for a full image and crop with
+the committed PNGs and Carrot's in-memory output; compares Box2D's fixed-step, joint, impact and shape-ray results with C
 fixtures built against the same SDK; and checks SDL3 dummy-driver pixels,
 BMP, events, renderer, native errors and PCM, plus GLFW Null sizing, input
 and error handling. It checks the library's reported version where possible.
@@ -63,8 +63,8 @@ No example tests physical input, a physical GPU, or an audio device.
 ## Audit resources and leaks
 
 On Linux, add `--audit-destructors` to run a small interposer backed by the same
-native libraries. It checks exact release counts for raylib images and (when
-requested) textures, SDL3 windows/surfaces/renderer/textures/audio streams, and
+native libraries. It checks exact release counts for raylib images,
+encoded PNG buffers and (when requested) textures, SDL3 windows/surfaces/renderer/textures/audio streams, and
 GLFW windows. Box2D's native byte counter verifies allocation balance after
 world destruction. Counts are separate from LeakSanitizer.
 

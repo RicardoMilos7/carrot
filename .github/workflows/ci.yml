@@ -1500,9 +1500,9 @@ jobs:
       - name: Check the proxy package
         if: matrix.part == 'tools-pkg-net'
         run: target/carrot_test_driver check_proxy
-      - name: Check native macOS Accelerate CBLAS oracles
+      - name: Check native macOS Accelerate CBLAS and supported LAPACK routines
         if: matrix.part == 'tools-pkg-native'
-        run: python3 tests/check_blas.py --carrot target/ci/carrot --provider accelerate --cblas-only --feature-default
+        run: python3 tests/check_blas.py --carrot target/ci/carrot --provider accelerate --feature-default
       - name: Check native macOS OpenBLAS and LAPACKE oracles
         if: matrix.part == 'tools-pkg-native'
         timeout-minutes: 12

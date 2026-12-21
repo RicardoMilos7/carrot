@@ -1680,6 +1680,25 @@ TcpStream {
         }
     }
 
+    /// The configured per-write wait limit, or `None` if writes can wait indefinitely.
+    /// Useful when an adapter sends on this stream without calling its `write` method.
+    ///
+    /// ```
+    /// let listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    /// let address = listener.local_addr().unwrap().to_text()
+    /// let mut client = TcpStream.connect(address.as_str()).unwrap()
+    /// assert_eq(client.configured_write_timeout(), Option.None)
+    /// client.set_write_timeout(Option.Some(Duration.from_millis(20)))
+    /// assert_eq(client.configured_write_timeout(), Option.Some(Duration.from_millis(20)))
+    /// ```
+    fn configured_write_timeout(&self): Option<Duration> {
+        if self.write_timeout == 0 {
+            Option.None
+        } else {
+            Option.Some(Duration.from_nanos(self.write_timeout))
+        }
+    }
+
     /// Writes a prefix with an extra per-call limit. The earlier of this limit
     /// and the configured write timeout applies, without changing either limit
     /// for the next write. A zero duration permits an immediate attempt only.

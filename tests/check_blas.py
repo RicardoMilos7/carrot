@@ -40,6 +40,10 @@ LAPACKE = {
     "borrowed LAPACKE inverse and determinant match both precisions and orders",
     "borrowed LAPACKE inverse and determinant distinguish empty invalid and singular inputs",
 }
+SHARED_LAPACK = {
+    "native LAPACK Cholesky and pivoted solve preserve padded f32 windows",
+    "native LAPACK Cholesky and pivoted solve preserve padded f64 windows",
+}
 OPENBLAS = "pinned native OpenBLAS round trips the actual provider thread setting"
 
 
@@ -54,7 +58,11 @@ def verify(config, environment, release):
     command = [config.carrot, "test", "--lib", "--offline", "--format", "json", "-j1"]
     if release:
         command.append("--release")
-    expected = CBLAS | (set() if config.cblas_only else LAPACKE)
+    expected = set(CBLAS)
+    if not config.cblas_only:
+        expected |= SHARED_LAPACK
+        if config.provider != "accelerate":
+            expected |= LAPACKE
     if config.provider == "openblas":
         expected.add(OPENBLAS)
     if config.feature_default:
@@ -97,14 +105,14 @@ def main():
     parser.add_argument("--lapacke", type=library_path, help="separate trusted LP64 LAPACKE provider")
     parser.add_argument("--provider", choices=("auto", "openblas", "accelerate", "system"), default="auto",
                         help="require the selected native CBLAS provider")
-    parser.add_argument("--cblas-only", action="store_true", help="verify CBLAS only, e.g. for Apple Accelerate")
+    parser.add_argument("--cblas-only", action="store_true", help="omit the selected provider's LAPACK checks")
     parser.add_argument("--feature-default", action="store_true",
                         help="verify Blas.open with only the package's named native provider feature enabled")
     config = parser.parse_args()
     if config.lapacke and (not config.cblas or config.cblas_only):
         parser.error("--lapacke needs --cblas and cannot be selected with --cblas-only")
-    if config.provider == "accelerate" and (config.cblas or not config.cblas_only):
-        parser.error("--provider accelerate uses the native system framework and requires --cblas-only")
+    if config.provider == "accelerate" and config.cblas:
+        parser.error("--provider accelerate must use the native system framework")
     if config.provider == "system" and config.cblas:
         parser.error("--provider system cannot be combined with --cblas")
     if config.feature_default and (config.cblas or config.provider not in {"openblas", "accelerate"}):

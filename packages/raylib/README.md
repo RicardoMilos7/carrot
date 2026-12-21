@@ -32,7 +32,21 @@ vertical components, and a disconnected gamepad returns None. Input is
 sampled after raylib's frame event poll. The session also provides
 frame timing, OpenGL rendering, and native sound playback. Load only
 trusted local image, font, model and sound data. PNG export can overwrite
-the explicit destination.
+the explicit destination. To work entirely in memory, use `crop_image`
+to copy a pixel rectangle from a CPU image and `png_bytes` to encode it
+as owned Carrot bytes. Neither needs a window, and the bytes remain live
+after the image or session closes.
+
+```carrot
+use raylib.{ImageId, RayError, Session}
+
+fn icon_png(ray: &mut Session, atlas: ImageId): Result<List<u8>, RayError> {
+    let icon = ray.crop_image(atlas, 16, 0, 32, 32)?
+    let encoded = ray.png_bytes(icon)
+    ray.close_image(icon)?
+    encoded
+}
+```
 
 Install a trusted raylib **5.5** native build. No vendor library is bundled
 or downloaded. Defaults are the 5.5 sonames on Linux and macOS and the
@@ -41,10 +55,11 @@ installation. The private raw declarations come from upstream 5.5
 `raylib.h`. Use `rgba` for typed colors instead of C color macros.
 
 Run `carrot test packages/raylib`, then
-`carrot run packages/raylib/examples/headless.ct -- /path/to/raylib packages/raylib/tests/fixture.png`.
+`carrot run packages/raylib/examples/headless.ct -- /path/to/raylib packages/raylib/tests/fixture.png packages/raylib/tests/crop.png`.
 The C program `tests/write_reference.c` checks native layout, verifies the
-camera round-trip, and produces the golden image when compiled and linked
-against upstream raylib. For graphical testing, run the three-frame
+camera round-trip, and produces both golden images when compiled and
+linked against upstream raylib. The Carrot example checks byte-exact memory
+export, independent crop editing, and stale handle rejection. For graphical testing, run the three-frame
 `examples/hidden.ct` under a desktop or Linux Xvfb. It checks neutral
 input, closes and reopens a window while keeping CPU images alive, and
 draws again after a stale-texture error. It passes with Xvfb and Mesa

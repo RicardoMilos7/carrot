@@ -88,6 +88,38 @@ static unsigned inside_window_backend;
 static void* live_image;
 static void* loaded_image;
 static unsigned live_texture;
+#ifdef AUDIT_RAYLIB_HEADLESS
+static void* cropped_image;
+static void* live_png;
+static unsigned png_exports, png_releases;
+
+Image ImageFromImage(Image source, Rectangle region) {
+    LOOKUP(Image, ImageFromImage, (Image, Rectangle));
+    REQUIRE(source.data == live_image && !cropped_image);
+    Image crop = next(source, region);
+    REQUIRE(crop.data && crop.data != source.data);
+    cropped_image = crop.data;
+    images++;
+    return crop;
+}
+unsigned char* ExportImageToMemory(Image image, const char* type, int* size) {
+    LOOKUP(unsigned char*, ExportImageToMemory, (Image, const char*, int*));
+    REQUIRE((image.data == live_image || image.data == cropped_image) && !live_png);
+    unsigned char* bytes = next(image, type, size);
+    REQUIRE(bytes && size && *size > 0);
+    live_png = bytes;
+    png_exports++;
+    return bytes;
+}
+void MemFree(void* pointer) {
+    LOOKUP(void, MemFree, (void*));
+    if (pointer == live_png && live_png) {
+        live_png = NULL;
+        png_releases++;
+    }
+    next(pointer);
+}
+#endif
 
 Image GenImageColor(int width, int height, Color color) {
     LOOKUP(Image, GenImageColor, (int, int, Color));
@@ -117,6 +149,11 @@ void UnloadImage(Image image) {
     } else if (image.data == loaded_image && loaded_image) {
         loaded_image = NULL;
         image_closes++;
+#ifdef AUDIT_RAYLIB_HEADLESS
+    } else if (image.data == cropped_image && cropped_image) {
+        cropped_image = NULL;
+        image_closes++;
+#endif
     }
     next(image);
 }
@@ -156,7 +193,8 @@ void UnloadTexture(Texture2D texture) {
 }
 __attribute__((destructor)) static void audit(void) {
 #ifdef AUDIT_RAYLIB_HEADLESS
-    REQUIRE(images == 2 && image_closes == 2 && windows == 0 && textures == 0);
+    REQUIRE(images == 3 && image_closes == 3 && windows == 0 && textures == 0);
+    REQUIRE(png_exports == 2 && png_releases == 2 && !live_png && !cropped_image);
 #else
     REQUIRE(images == 1 && image_closes == 1 && windows == 2 && window_closes == 2);
     REQUIRE(textures == 2 && texture_closes == 2);

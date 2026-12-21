@@ -1,0 +1,197 @@
+//! Adapts the documented Accelerate LP64 LAPACK C signatures to checked windows.
+priv use blas.{Blas, Triangle}
+priv use matrix.{BlasError, Layout, Matrix, Order}
+priv use view.{MatrixView, MatrixViewMut}
+
+// The checked LAPACKE API counts the layout as argument one, unlike the
+// native Accelerate functions, which always operate on column-major buffers.
+priv fn accelerate_info(info: i32): i32 {
+    if info < 0 {
+        info.saturating_sub(1)
+    } else {
+        info
+    }
+}
+
+priv fn physical_triangle(triangle: Triangle, layout: Layout): CChar {
+    // A row-major symmetric matrix viewed in column-major order represents
+    // the same matrix with the other stored triangle. Its factor is transposed
+    // back by the same layout interpretation, so A needs no copy.
+    if (triangle == Triangle.Upper) == (layout.order() == Order.ColumnMajor) {
+        85 as CChar // U
+    } else {
+        76 as CChar // L
+    }
+}
+
+priv fn pack_columns<T: Copy>(source: &MatrixViewMut<T>): Result<Matrix<T>, BlasError> {
+    let layout = source.layout()
+    let packed = Layout.compact(layout.rows(), layout.cols(), Order.ColumnMajor)?
+    let mut work = Matrix<T>.filled(packed, source.get(0, 0).unwrap())?
+    for j in 0..layout.cols() {
+        for i in 0..layout.rows() {
+            let _ = work.set(i, j, source.get(i, j).unwrap())
+        }
+    }
+    Result.Ok(work)
+}
+
+priv fn unpack_columns<T: Copy>(source: &Matrix<T>, output: &mut MatrixViewMut<T>) {
+    let layout = source.layout()
+    for i in 0..layout.rows() {
+        for j in 0..layout.cols() {
+            let _ = output.set(i, j, source.get(i, j).unwrap())
+        }
+    }
+}
+
+// These adapters are called only after their public operations have checked
+// shapes and handled empty inputs. The separate symbol names keep the native
+// ABI explicit at the f32/f64 call sites.
+Blas {
+    priv fn needs_accelerate_lapack(&self): bool {
+        self.accelerate_index && self.lapack.is_none()
+    }
+
+    priv fn accelerate_gesv<T: Copy>(
+        &self,
+        name: str,
+        a: &mut MatrixViewMut<T>,
+        b: &mut MatrixViewMut<T>,
+        pivot: &mut List<i32>,
+    ): Result<i32, BlasError> {
+        let la = a.layout()
+        let lb = b.layout()
+        let n = la.rows() as i32
+        let nrhs = lb.cols() as i32
+        let mut info: i32 = 0
+        unsafe {
+            let native = self.lapack_symbol(name)? as c fn(
+                CPtr<i32>,
+                CPtr<i32>,
+                CPtr<T>,
+                CPtr<i32>,
+                CPtr<i32>,
+                CPtr<T>,
+                CPtr<i32>,
+                CPtr<i32>,
+            )
+            if la.order() == Order.ColumnMajor {
+                let lda = la.leading_dimension() as i32
+                let ldb = lb.leading_dimension() as i32
+                native(
+                    (&n) as CPtr<i32>,
+                    (&nrhs) as CPtr<i32>,
+                    a.pointer_mut(),
+                    (&lda) as CPtr<i32>,
+                    (&mut pivot[0]) as CPtr<i32>,
+                    b.pointer_mut(),
+                    (&ldb) as CPtr<i32>,
+                    (&mut info) as CPtr<i32>,
+                )
+            } else {
+                // In contrast to POTRF, A need not be symmetric. Reinterpreting
+                // row-major storage wouldn't preserve the original equation or LU.
+                let mut packed_a = pack_columns(&*a)?
+                let mut packed_b = pack_columns(&*b)?
+                native(
+                    (&n) as CPtr<i32>,
+                    (&nrhs) as CPtr<i32>,
+                    packed_a.pointer_mut(),
+                    (&n) as CPtr<i32>,
+                    (&mut pivot[0]) as CPtr<i32>,
+                    packed_b.pointer_mut(),
+                    (&n) as CPtr<i32>,
+                    (&mut info) as CPtr<i32>,
+                )
+                if info >= 0 {
+                    unpack_columns(&packed_a, a)
+                    unpack_columns(&packed_b, b)
+                }
+            }
+        }
+        Result.Ok(accelerate_info(info))
+    }
+
+    priv fn accelerate_potrf<T: Copy>(
+        &self,
+        name: str,
+        triangle: Triangle,
+        a: &mut MatrixViewMut<T>,
+    ): Result<i32, BlasError> {
+        let layout = a.layout()
+        let uplo = physical_triangle(triangle, layout)
+        let n = layout.rows() as i32
+        let lda = layout.leading_dimension() as i32
+        let mut info: i32 = 0
+        unsafe {
+            let native = self.lapack_symbol(name)? as c fn(CPtr<CChar>, CPtr<i32>, CPtr<T>, CPtr<i32>, CPtr<i32>)
+            native(
+                (&uplo) as CPtr<CChar>,
+                (&n) as CPtr<i32>,
+                a.pointer_mut(),
+                (&lda) as CPtr<i32>,
+                (&mut info) as CPtr<i32>,
+            )
+        }
+        Result.Ok(accelerate_info(info))
+    }
+
+    priv fn accelerate_potrs<T: Copy>(
+        &self,
+        name: str,
+        triangle: Triangle,
+        factor: &MatrixView<T>,
+        b: &mut MatrixViewMut<T>,
+    ): Result<i32, BlasError> {
+        let la = factor.layout()
+        let lb = b.layout()
+        let uplo = physical_triangle(triangle, la)
+        let n = la.rows() as i32
+        let nrhs = lb.cols() as i32
+        let lda = la.leading_dimension() as i32
+        let mut info: i32 = 0
+        unsafe {
+            let native = self.lapack_symbol(name)? as c fn(
+                CPtr<CChar>,
+                CPtr<i32>,
+                CPtr<i32>,
+                CPtr<T>,
+                CPtr<i32>,
+                CPtr<T>,
+                CPtr<i32>,
+                CPtr<i32>,
+            )
+            if lb.order() == Order.RowMajor && (lb.cols() != 1 || lb.leading_dimension() != 1) {
+                let mut packed = pack_columns(&*b)?
+                native(
+                    (&uplo) as CPtr<CChar>,
+                    (&n) as CPtr<i32>,
+                    (&nrhs) as CPtr<i32>,
+                    factor.pointer(),
+                    (&lda) as CPtr<i32>,
+                    packed.pointer_mut(),
+                    (&n) as CPtr<i32>,
+                    (&mut info) as CPtr<i32>,
+                )
+                if info == 0 {
+                    unpack_columns(&packed, b)
+                }
+            } else {
+                // A compact row-major single column is already contiguous.
+                let ldb = if lb.order() == Order.ColumnMajor { lb.leading_dimension() as i32 } else { n }
+                native(
+                    (&uplo) as CPtr<CChar>,
+                    (&n) as CPtr<i32>,
+                    (&nrhs) as CPtr<i32>,
+                    factor.pointer(),
+                    (&lda) as CPtr<i32>,
+                    b.pointer_mut(),
+                    (&ldb) as CPtr<i32>,
+                    (&mut info) as CPtr<i32>,
+                )
+            }
+        }
+        Result.Ok(accelerate_info(info))
+    }
+}

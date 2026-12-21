@@ -261,7 +261,8 @@ Tests: `std/src/time.ct` (`sleep parks the task`, `sleep lasts at least the requ
   Packages reach the reactor only through the readiness wait of IO9.
 * **The file pool is FIFO and unbounded.** A job for every pending file operation, on the same few threads. A very
   large file is copied through the caller's buffer as the stages read it. Only `fs.copy_file` asks the system to copy
-  (`copy_file_range` on Linux, `fcopyfile` on macOS); other code has no `sendfile`-style zero copy.
+  (`copy_file_range` on Linux, `fcopyfile` on macOS) in the standard library.
+  The official [zerocopy package](zerocopy.md) provides explicit native file-to-socket transfers.
 * **Windows' readiness path is `WSAPoll`**, not overlapped completion per operation (IO2); the completion port is used
   for the helper calls and the wakeup.
 

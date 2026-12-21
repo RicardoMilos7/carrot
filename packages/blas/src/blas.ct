@@ -1108,7 +1108,7 @@ Blas {
 
     /// Double-precision: Solves general square A X = B using pivoted LU in one call.
     /// Overwrites A with factors and B with solutions. A and B require matching
-    /// storage orders; requires a native LP64 LAPACKE provider.
+    /// storage orders; requires LP64 LAPACKE or the matching Accelerate LAPACK routine.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, Matrix}
@@ -1132,7 +1132,7 @@ Blas {
     /// `f64`: Solves a square system using caller-owned borrowed windows. The
     /// input is overwritten with pivoted LU and the right-hand side with
     /// solutions; neither backing buffer is reallocated.
-    /// Requires LAPACKE for nonempty input.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order}
@@ -1165,26 +1165,30 @@ Blas {
         let mut pivot = List<i32>.new()
         pivot.resize(n, 0)
         unsafe {
-            let native = self.lapack_symbol("LAPACKE_dgesv")? as c fn(
-                i32,
-                i32,
-                i32,
-                CPtr<f64>,
-                i32,
-                CPtr<i32>,
-                CPtr<f64>,
-                i32,
-            ): i32
-            let info = native(
-                la.order().code(),
-                n as i32,
-                lb.cols() as i32,
-                a.pointer_mut(),
-                la.leading_dimension() as i32,
-                (&mut pivot[0]) as CPtr<i32>,
-                b.pointer_mut(),
-                lb.leading_dimension() as i32,
-            )
+            let info = if self.needs_accelerate_lapack() {
+                self.accelerate_gesv("dgesv$NEWLAPACK", a, b, &mut pivot)?
+            } else {
+                let native = self.lapack_symbol("LAPACKE_dgesv")? as c fn(
+                    i32,
+                    i32,
+                    i32,
+                    CPtr<f64>,
+                    i32,
+                    CPtr<i32>,
+                    CPtr<f64>,
+                    i32,
+                ): i32
+                native(
+                    la.order().code(),
+                    n as i32,
+                    lb.cols() as i32,
+                    a.pointer_mut(),
+                    la.leading_dimension() as i32,
+                    (&mut pivot[0]) as CPtr<i32>,
+                    b.pointer_mut(),
+                    lb.leading_dimension() as i32,
+                )
+            }
             if info > 0 {
                 Result.Err(BlasError.Singular(info))
             } else if info < 0 {
@@ -1197,7 +1201,7 @@ Blas {
 
     /// Double-precision: Factors a symmetric positive-definite A in place. The chosen triangle
     /// contains its Cholesky factor; reuse it with the matching `potrs` routine.
-    /// Requires a native LP64 LAPACKE provider.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, Matrix, Triangle}
@@ -1218,7 +1222,7 @@ Blas {
 
     /// Factors a borrowed `f64` matrix in place. Only the selected triangle
     /// is used; the parent buffer's offset and padding do not change. Requires
-    /// a trusted LP64 LAPACKE provider for nonempty input.
+    /// LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order, Triangle}
@@ -1246,8 +1250,12 @@ Blas {
         }
         let uplo: u8 = if triangle == Triangle.Upper { 85 } else { 76 }
         unsafe {
-            let native = self.lapack_symbol("LAPACKE_dpotrf")? as c fn(i32, u8, i32, CPtr<f64>, i32): i32
-            let info = native(la.order().code(), uplo, n as i32, a.pointer_mut(), la.leading_dimension() as i32)
+            let info = if self.needs_accelerate_lapack() {
+                self.accelerate_potrf("dpotrf$NEWLAPACK", triangle, a)?
+            } else {
+                let native = self.lapack_symbol("LAPACKE_dpotrf")? as c fn(i32, u8, i32, CPtr<f64>, i32): i32
+                native(la.order().code(), uplo, n as i32, a.pointer_mut(), la.leading_dimension() as i32)
+            }
             if info > 0 {
                 Result.Err(BlasError.NotPositiveDefinite(info))
             } else if info < 0 {
@@ -1987,7 +1995,7 @@ Blas {
 
     /// Single-precision: Solves general square A X = B using pivoted LU in one call.
     /// Overwrites A with factors and B with solutions. A and B require matching
-    /// storage orders; requires a native LP64 LAPACKE provider.
+    /// storage orders; requires LP64 LAPACKE or the matching Accelerate LAPACK routine.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, Matrix}
@@ -2011,7 +2019,7 @@ Blas {
     /// `f32`: Solves a square system using caller-owned borrowed windows. The
     /// input is overwritten with pivoted LU and the right-hand side with
     /// solutions; neither backing buffer is reallocated.
-    /// Requires LAPACKE for nonempty input.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order}
@@ -2044,26 +2052,30 @@ Blas {
         let mut pivot = List<i32>.new()
         pivot.resize(n, 0)
         unsafe {
-            let native = self.lapack_symbol("LAPACKE_sgesv")? as c fn(
-                i32,
-                i32,
-                i32,
-                CPtr<f32>,
-                i32,
-                CPtr<i32>,
-                CPtr<f32>,
-                i32,
-            ): i32
-            let info = native(
-                la.order().code(),
-                n as i32,
-                lb.cols() as i32,
-                a.pointer_mut(),
-                la.leading_dimension() as i32,
-                (&mut pivot[0]) as CPtr<i32>,
-                b.pointer_mut(),
-                lb.leading_dimension() as i32,
-            )
+            let info = if self.needs_accelerate_lapack() {
+                self.accelerate_gesv("sgesv$NEWLAPACK", a, b, &mut pivot)?
+            } else {
+                let native = self.lapack_symbol("LAPACKE_sgesv")? as c fn(
+                    i32,
+                    i32,
+                    i32,
+                    CPtr<f32>,
+                    i32,
+                    CPtr<i32>,
+                    CPtr<f32>,
+                    i32,
+                ): i32
+                native(
+                    la.order().code(),
+                    n as i32,
+                    lb.cols() as i32,
+                    a.pointer_mut(),
+                    la.leading_dimension() as i32,
+                    (&mut pivot[0]) as CPtr<i32>,
+                    b.pointer_mut(),
+                    lb.leading_dimension() as i32,
+                )
+            }
             if info > 0 {
                 Result.Err(BlasError.Singular(info))
             } else if info < 0 {
@@ -2076,7 +2088,7 @@ Blas {
 
     /// Single-precision: Factors a symmetric positive-definite A in place. The chosen triangle
     /// contains its Cholesky factor; reuse it with the matching `potrs` routine.
-    /// Requires a native LP64 LAPACKE provider.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, Matrix, Triangle}
@@ -2097,7 +2109,7 @@ Blas {
 
     /// Factors a borrowed `f32` matrix in place. Only the selected triangle
     /// is used; the parent buffer's offset and padding do not change. Requires
-    /// a trusted LP64 LAPACKE provider for nonempty input.
+    /// LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order, Triangle}
@@ -2125,8 +2137,12 @@ Blas {
         }
         let uplo: u8 = if triangle == Triangle.Upper { 85 } else { 76 }
         unsafe {
-            let native = self.lapack_symbol("LAPACKE_spotrf")? as c fn(i32, u8, i32, CPtr<f32>, i32): i32
-            let info = native(la.order().code(), uplo, n as i32, a.pointer_mut(), la.leading_dimension() as i32)
+            let info = if self.needs_accelerate_lapack() {
+                self.accelerate_potrf("spotrf$NEWLAPACK", triangle, a)?
+            } else {
+                let native = self.lapack_symbol("LAPACKE_spotrf")? as c fn(i32, u8, i32, CPtr<f32>, i32): i32
+                native(la.order().code(), uplo, n as i32, a.pointer_mut(), la.leading_dimension() as i32)
+            }
             if info > 0 {
                 Result.Err(BlasError.NotPositiveDefinite(info))
             } else if info < 0 {

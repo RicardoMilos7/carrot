@@ -8,29 +8,25 @@ Neither file cursor moves. `copy_range_with_kernel(..., false)` deliberately
 exercises the portable path. Open a separate destination without append mode;
 a failure can leave a partially written range.
 
-`send_file` streams a range using a `TcpStream`'s normal write/readiness
-semantics and a bounded buffer, preserving the file cursor. It reports
-`zero_copy: false`. Use `send_file_kernel` to prefer native sendfile on
-Linux or macOS and wait through reactor readiness on a full socket. Windows
-uses [Winsock TransmitFile](https://learn.microsoft.com/en-us/windows/win32/api/mswsock/nf-mswsock-transmitfile)
-with an explicit offset and a reaped overlapped operation. Ranges of at most
-4 KiB after EOF clipping use a bounded buffer and the normal socket write
-path. For these small ranges, both the transfer deadline and the stream's
-configured write timeout apply. File access is not interrupted but consumes
-part of the transfer time available for the writes. Larger transfers use
-TransmitFile, which can still pend even with `TF_WRITE_BEHIND`, for example
-with an uncached file.
-Neither path leaves the CRT file cursor changed. If an outstanding native
-operation times out, it is canceled and reaped, and the caller should close
-the connection rather than retry: some bytes might already have been sent.
-Unsupported providers use the buffered path.
+`send_file` preserves the file cursor and prefers native sendfile on Linux
+and macOS. Windows uses [Winsock TransmitFile](https://learn.microsoft.com/en-us/windows/win32/api/mswsock/nf-mswsock-transmitfile)
+with an explicit offset and a reaped overlapped operation. Use
+`send_file_kernel` to add a deadline to the transfer's waits, or
+`send_file_portable` to force the bounded buffered route and keep file reads
+on the helper pool. Native operation can still block on disk access.
+
+Both native and buffered routes honor the stream's configured write
+timeout. Windows ranges of at most 4 KiB after EOF clipping and unsupported
+providers use bounded buffered writes. For larger transfers, TransmitFile
+can pend even with `TF_WRITE_BEHIND`, for example with an uncached file.
+If an outstanding native operation times out, it is canceled and reaped.
+Close that connection rather than retrying: some bytes might have been sent.
+
 Linux uses a thread-local SIGPIPE mask; macOS ensures the stream has
-`SO_NOSIGPIPE` enabled. Partial Darwin progress is counted even when
-the syscall reports interruption or backpressure. Here, `zero_copy`
-means that payload bytes stayed in kernel space, not a promise that
-the kernel performs no internal copies. Native disk access can still
-block the caller: use `send_file` to keep reads on the standard helper
-pool when choosing the portable path.
+`SO_NOSIGPIPE` enabled. Partial Darwin progress is counted even when the
+syscall reports interruption or backpressure. Here, `zero_copy` means that
+payload bytes stayed in kernel space, not a promise that the kernel
+performs no internal copies.
 
 `clone_file` creates a fresh destination and attempts Linux copy-on-write
 cloning, or Windows extent cloning for aligned whole-file ranges, before
@@ -66,7 +62,7 @@ one-worker test checks that a blocked native send lets its reader run:
 
 ## Local measurement
 
-`carrot run --release packages/zerocopy/fixtures/loopback_bench.ct` warms both
+`carrot run --release benches/zerocopy/send_file.ct` warms both
 paths, then alternates six timed 32 MiB loopback transfers. It checks lengths
 and boundary bytes of every received chunk before reporting per-run times
 in nanoseconds. On the Linux x86-64 cloud container, the medians were 10.80 ms

@@ -158,6 +158,9 @@ priv struct Api {
     is_image_valid: c fn(raw.Image): u8,
     unload_image: c fn(raw.Image),
     export_image: c fn(raw.Image, CPtr<CChar>): u8,
+    export_image_memory: c fn(raw.Image, CPtr<CChar>, CPtr<i32>): CPtr<u8>,
+    free_memory: c fn(CPtr<CVoid>),
+    image_from_image: c fn(raw.Image, raw.Rectangle): raw.Image,
     gen_image_color: c fn(i32, i32, raw.Color): raw.Image,
     get_image_color: c fn(raw.Image, i32, i32): raw.Color,
     image_draw_rectangle: c fn(CPtr<raw.Image>, i32, i32, i32, i32, raw.Color),
@@ -238,6 +241,16 @@ Api {
             is_image_valid: lib.symbol("IsImageValid").map_err(library_error)? as c fn(raw.Image): u8,
             unload_image: lib.symbol("UnloadImage").map_err(library_error)? as c fn(raw.Image),
             export_image: lib.symbol("ExportImage").map_err(library_error)? as c fn(raw.Image, CPtr<CChar>): u8,
+            export_image_memory: lib.symbol("ExportImageToMemory").map_err(library_error)? as c fn(
+                raw.Image,
+                CPtr<CChar>,
+                CPtr<i32>,
+            ): CPtr<u8>,
+            free_memory: lib.symbol("MemFree").map_err(library_error)? as c fn(CPtr<CVoid>),
+            image_from_image: lib.symbol("ImageFromImage").map_err(library_error)? as c fn(
+                raw.Image,
+                raw.Rectangle,
+            ): raw.Image,
             gen_image_color: lib.symbol("GenImageColor").map_err(library_error)? as c fn(
                 i32,
                 i32,
@@ -394,6 +407,18 @@ SoundSettings {
             && self.pitch <= 4.0
             && self.pan >= 0.0
             && self.pan <= 1.0
+    }
+}
+
+// raylib may use a different allocator or runtime library than the host.
+priv struct NativeImageBytes {
+    pointer: CPtr<u8>,
+    release: c fn(CPtr<CVoid>),
+}
+
+NativeImageBytes : Drop {
+    fn drop(&mut self) {
+        unsafe { (self.release)(self.pointer as CPtr<CVoid>) }
     }
 }
 
@@ -730,6 +755,95 @@ Session {
             return Result.Err(RayError.InvalidArgument)
         }
         unsafe { Result.Ok((self.api.get_image_color)(image, x, y)) }
+    }
+
+    /// Return the pixel dimensions of an owned CPU image.
+    ///
+    /// ```
+    /// use raylib.{ImageId, RayError, Session}
+    /// fn dimensions(s: &Session, id: ImageId): Result<(i32, i32), RayError> {
+    ///     s.image_size(id)
+    /// }
+    /// ```
+    fn image_size(&self, id: ImageId): Result<(i32, i32), RayError> {
+        let image = self.images[locate(&self.images, id.token)?].raw
+        Result.Ok((image.width, image.height))
+    }
+
+    /// Copy an in-bounds rectangle from an uncompressed CPU image. Coordinates
+    /// start at its top-left pixel. The new image can outlive the source and
+    /// carries the source pixel format, without copying its mipmaps.
+    ///
+    /// ```
+    /// use raylib.{ImageId, RayError, Session}
+    /// fn icon(s: &mut Session, atlas: ImageId): Result<ImageId, RayError> {
+    ///     s.crop_image(atlas, 16, 32, 16, 16)
+    /// }
+    /// ```
+    fn crop_image(&mut self, id: ImageId, x: i32, y: i32, width: i32, height: i32): Result<ImageId, RayError> {
+        let source = self.images[locate(&self.images, id.token)?].raw
+        if !dimensions(width, height)
+            || x < 0
+            || y < 0
+            || x > source.width - width
+            || y > source.height - height
+            || source.format < raw.PIXELFORMAT_UNCOMPRESSED_GRAYSCALE
+            || source.format >= raw.PIXELFORMAT_COMPRESSED_DXT1_RGB {
+            return Result.Err(RayError.InvalidArgument)
+        }
+        let region = raw.Rectangle { x: x as f32, y: y as f32, width: width as f32, height: height as f32 }
+        unsafe {
+            let new_id = token(self.images.len())?
+            let image = (self.api.image_from_image)(source, region)
+            // Do not publish a clipped or aliased resource as an independent image.
+            if (self.api.is_image_valid)(image) == 0
+                || image.width != width
+                || image.height != height
+                || image.mipmaps != 1
+                || image.format != source.format
+                || image.data == source.data {
+                if !image.data.is_null() && image.data != source.data {
+                    (self.api.unload_image)(image)
+                }
+                return Result.Err(RayError.Native("image crop failed".to_string()))
+            }
+            self.images.push(Resource { id: new_id, raw: image })
+            Result.Ok(ImageId { token: new_id })
+        }
+    }
+
+    /// Encode an owned image as PNG without a window or filesystem access.
+    /// The returned Carrot bytes remain valid after the image and session drop.
+    ///
+    /// ```
+    /// use raylib.{ImageId, RayError, Session}
+    /// fn encode(s: &Session, id: ImageId): Result<List<u8>, RayError> {
+    ///     s.png_bytes(id)
+    /// }
+    /// ```
+    fn png_bytes(&self, id: ImageId): Result<List<u8>, RayError> {
+        let image = self.images[locate(&self.images, id.token)?].raw
+        let png = CString.from(".png")
+        let mut size = 0
+        unsafe {
+            let pointer = (self.api.export_image_memory)(image, png.as_ptr(), (&mut size) as CPtr<i32>)
+            if pointer.is_null() {
+                return Result.Err(RayError.Native("PNG encoding failed".to_string()))
+            }
+            let native = NativeImageBytes { pointer, release: self.api.free_memory }
+            if size <= 0 {
+                return Result.Err(RayError.Native("PNG encoding returned an invalid size".to_string()))
+            }
+            // Supported dimensions cap raw RGBA8 at 64 MiB. Leave overhead
+            // for incompressible pixels and PNG framing, but never trust an
+            // unbounded native size when forming a borrowed byte view.
+            if size > 96 * 1024 * 1024 {
+                return Result.Err(RayError.Limit)
+            }
+            let mut output = BytesMut.new()
+            output.extend(__slice_raw(native.pointer, size as usize))
+            Result.Ok(output.into_list())
+        }
     }
 
     /// Write an owned image to an explicit local PNG destination.

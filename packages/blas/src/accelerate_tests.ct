@@ -1,0 +1,193 @@
+//! Positive controls for the LAPACK subset shared by Accelerate and LAPACKE.
+priv use std.testing.pass_env
+
+priv use blas.{Blas, BlasError, Layout, Matrix, MatrixViewMut, Order, Triangle}
+priv use provider_tests.optional_fixture_provider
+
+#[
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
+    pass_env("CARROT_TEST_BLAS_CBLAS"),
+    pass_env("CARROT_TEST_BLAS_LAPACKE"),
+]
+test "native LAPACK Cholesky and pivoted solve preserve padded f64 windows" {
+    let blas = optional_fixture_provider() orelse return skip("native BLAS is unavailable")
+    let potrf = if blas.needs_accelerate_lapack() { "dpotrf$NEWLAPACK" } else { "LAPACKE_dpotrf" }
+    if unsafe { blas.lapack_symbol(potrf).is_err() } {
+        return skip("native Cholesky is unavailable")
+    }
+    for order in [Order.RowMajor, Order.ColumnMajor].iter() {
+        let layout = Layout.new(2, 2, 3, order)?
+        for triangle in [Triangle.Lower, Triangle.Upper].iter() {
+            // Only the requested triangle contains the real symmetric input.
+            let mut cells: [f64; 7] = [91.0, 4.0, 99.0, 92.0, 99.0, 3.0, 93.0]
+            let mut rhs: [f64; 7] = [81.0, 0.0, 0.0, 82.0, 0.0, 0.0, 83.0]
+            test_cholesky_f64(&blas, layout, triangle, &mut cells, &mut rhs)?
+            assert_eq((rhs[0], rhs[3], rhs[6]), (81.0 as f64, 82.0 as f64, 83.0 as f64))?
+            assert_eq((cells[0], cells[3], cells[6]), (91.0 as f64, 92.0 as f64, 93.0 as f64))?
+        }
+        let mut a_cells: [f64; 7] = [91.0, 0.0, 0.0, 92.0, 0.0, 0.0, 93.0]
+        let mut b_cells: [f64; 7] = [81.0, 0.0, 0.0, 82.0, 0.0, 0.0, 83.0]
+        test_pivot_f64(&blas, layout, &mut a_cells, &mut b_cells)?
+        assert_eq((b_cells[0], b_cells[3], b_cells[6]), (81.0 as f64, 82.0 as f64, 83.0 as f64))?
+        assert_eq((a_cells[0], a_cells[3], a_cells[6]), (91.0 as f64, 92.0 as f64, 93.0 as f64))?
+
+        let mut singular = Matrix<f64>.filled(layout, 1.0)?
+        let mut unchanged = Matrix<f64>.filled(Layout.compact(2, 1, order)?, 6.0)?
+        assert(
+            match blas.gesv(&mut singular, &mut unchanged) {
+                Result.Err(BlasError.Singular(2)) => true,
+                _ => false,
+            },
+        )?
+        assert_eq(unchanged.get(0, 0), Option.Some(6.0 as f64))?
+        assert_eq(unchanged.get(1, 0), Option.Some(6.0 as f64))?
+        let mut indefinite = Matrix<f64>.filled(layout, 2.0)?
+        assert(indefinite.set(1, 1, 1.0))?
+        assert(
+            match blas.potrf(Triangle.Lower, &mut indefinite) {
+                Result.Err(BlasError.NotPositiveDefinite(2)) => true,
+                _ => false,
+            },
+        )?
+    }
+}
+
+#[
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
+    pass_env("CARROT_TEST_BLAS_CBLAS"),
+    pass_env("CARROT_TEST_BLAS_LAPACKE"),
+]
+test "native LAPACK Cholesky and pivoted solve preserve padded f32 windows" {
+    let blas = optional_fixture_provider() orelse return skip("native BLAS is unavailable")
+    let potrf = if blas.needs_accelerate_lapack() { "spotrf$NEWLAPACK" } else { "LAPACKE_spotrf" }
+    if unsafe { blas.lapack_symbol(potrf).is_err() } {
+        return skip("native Cholesky is unavailable")
+    }
+    for order in [Order.RowMajor, Order.ColumnMajor].iter() {
+        let layout = Layout.new(2, 2, 3, order)?
+        for triangle in [Triangle.Lower, Triangle.Upper].iter() {
+            // Only the requested triangle contains the real symmetric input.
+            let mut cells: [f32; 7] = [91.0, 4.0, 99.0, 92.0, 99.0, 3.0, 93.0]
+            let mut rhs: [f32; 7] = [81.0, 0.0, 0.0, 82.0, 0.0, 0.0, 83.0]
+            test_cholesky_f32(&blas, layout, triangle, &mut cells, &mut rhs)?
+            assert_eq((rhs[0], rhs[3], rhs[6]), (81.0 as f32, 82.0 as f32, 83.0 as f32))?
+            assert_eq((cells[0], cells[3], cells[6]), (91.0 as f32, 92.0 as f32, 93.0 as f32))?
+        }
+        let mut a_cells: [f32; 7] = [91.0, 0.0, 0.0, 92.0, 0.0, 0.0, 93.0]
+        let mut b_cells: [f32; 7] = [81.0, 0.0, 0.0, 82.0, 0.0, 0.0, 83.0]
+        test_pivot_f32(&blas, layout, &mut a_cells, &mut b_cells)?
+        assert_eq((b_cells[0], b_cells[3], b_cells[6]), (81.0 as f32, 82.0 as f32, 83.0 as f32))?
+        assert_eq((a_cells[0], a_cells[3], a_cells[6]), (91.0 as f32, 92.0 as f32, 93.0 as f32))?
+
+        let mut singular = Matrix<f32>.filled(layout, 1.0)?
+        let mut unchanged = Matrix<f32>.filled(Layout.compact(2, 1, order)?, 6.0)?
+        assert(
+            match blas.gesv_f32(&mut singular, &mut unchanged) {
+                Result.Err(BlasError.Singular(2)) => true,
+                _ => false,
+            },
+        )?
+        assert_eq(unchanged.get(0, 0), Option.Some(6.0 as f32))?
+        assert_eq(unchanged.get(1, 0), Option.Some(6.0 as f32))?
+        let mut indefinite = Matrix<f32>.filled(layout, 2.0)?
+        assert(indefinite.set(1, 1, 1.0))?
+        assert(
+            match blas.potrf_f32(Triangle.Lower, &mut indefinite) {
+                Result.Err(BlasError.NotPositiveDefinite(2)) => true,
+                _ => false,
+            },
+        )?
+    }
+}
+
+priv fn test_cholesky_f64(
+    blas: &Blas,
+    layout: Layout,
+    triangle: Triangle,
+    cells: &mut [f64; 7],
+    rhs: &mut [f64; 7],
+): Result<()> {
+    let mut factor = MatrixViewMut<f64>.from_array(layout, cells, 1)?
+    let (row, col): (usize, usize) = if triangle == Triangle.Upper { (0, 1) } else { (1, 0) }
+    assert(factor.set(row, col, 2.0))?
+    blas.potrf_view(triangle, &mut factor)?
+    assert_eq(factor.get(row, col), Option.Some(1.0 as f64))?
+    assert_eq(factor.get(col, row), Option.Some(99.0 as f64))?
+    let mut b = MatrixViewMut<f64>.from_array(layout, rhs, 1)?
+    assert(b.set(0, 0, 8.0) && b.set(0, 1, 2.0) && b.set(1, 0, 8.0) && b.set(1, 1, 7.0))?
+    let read = factor.as_read()
+    blas.potrs_view(triangle, &read, &mut b)?
+    assert((b.get(0, 0).unwrap() - 1.0).abs() <= 1e-12)?
+    assert((b.get(0, 1).unwrap() + 1.0).abs() <= 1e-12)?
+    assert((b.get(1, 0).unwrap() - 2.0).abs() <= 1e-12)?
+    assert((b.get(1, 1).unwrap() - 3.0).abs() <= 1e-12)?
+    Result.Ok(())
+}
+
+priv fn test_pivot_f64(blas: &Blas, layout: Layout, a_cells: &mut [f64; 7], b_cells: &mut [f64; 7]): Result<()> {
+    let mut a = MatrixViewMut<f64>.from_array(layout, a_cells, 1)?
+    // Non-symmetric A with a mandatory pivot. Reinterpreting a row-major
+    // buffer as column-major would solve the wrong system.
+    assert(a.set(0, 0, 0.0) && a.set(0, 1, 2.0) && a.set(1, 0, 1.0) && a.set(1, 1, 3.0))?
+    let mut b = MatrixViewMut<f64>.from_array(layout, b_cells, 1)?
+    assert(b.set(0, 0, 4.0) && b.set(0, 1, 6.0) && b.set(1, 0, 7.0) && b.set(1, 1, 8.0))?
+    blas.gesv_view(&mut a, &mut b)?
+    assert((b.get(0, 0).unwrap() - 1.0).abs() <= 1e-12)?
+    assert((b.get(0, 1).unwrap() + 1.0).abs() <= 1e-12)?
+    assert((b.get(1, 0).unwrap() - 2.0).abs() <= 1e-12)?
+    assert((b.get(1, 1).unwrap() - 3.0).abs() <= 1e-12)?
+    assert_eq(a.get(0, 0), Option.Some(1.0 as f64))?
+    assert_eq(a.get(0, 1), Option.Some(3.0 as f64))?
+    assert_eq(a.get(1, 0), Option.Some(0.0 as f64))?
+    assert_eq(a.get(1, 1), Option.Some(2.0 as f64))?
+    Result.Ok(())
+}
+
+priv fn test_cholesky_f32(
+    blas: &Blas,
+    layout: Layout,
+    triangle: Triangle,
+    cells: &mut [f32; 7],
+    rhs: &mut [f32; 7],
+): Result<()> {
+    let mut factor = MatrixViewMut<f32>.from_array(layout, cells, 1)?
+    let (row, col): (usize, usize) = if triangle == Triangle.Upper { (0, 1) } else { (1, 0) }
+    assert(factor.set(row, col, 2.0))?
+    blas.potrf_view_f32(triangle, &mut factor)?
+    assert_eq(factor.get(row, col), Option.Some(1.0 as f32))?
+    assert_eq(factor.get(col, row), Option.Some(99.0 as f32))?
+    let mut b = MatrixViewMut<f32>.from_array(layout, rhs, 1)?
+    assert(b.set(0, 0, 8.0) && b.set(0, 1, 2.0) && b.set(1, 0, 8.0) && b.set(1, 1, 7.0))?
+    let read = factor.as_read()
+    blas.potrs_view_f32(triangle, &read, &mut b)?
+    assert((b.get(0, 0).unwrap() - 1.0).abs() <= 2e-6)?
+    assert((b.get(0, 1).unwrap() + 1.0).abs() <= 2e-6)?
+    assert((b.get(1, 0).unwrap() - 2.0).abs() <= 2e-6)?
+    assert((b.get(1, 1).unwrap() - 3.0).abs() <= 2e-6)?
+    Result.Ok(())
+}
+
+priv fn test_pivot_f32(blas: &Blas, layout: Layout, a_cells: &mut [f32; 7], b_cells: &mut [f32; 7]): Result<()> {
+    let mut a = MatrixViewMut<f32>.from_array(layout, a_cells, 1)?
+    // Non-symmetric A with a mandatory pivot. Reinterpreting a row-major
+    // buffer as column-major would solve the wrong system.
+    assert(a.set(0, 0, 0.0) && a.set(0, 1, 2.0) && a.set(1, 0, 1.0) && a.set(1, 1, 3.0))?
+    let mut b = MatrixViewMut<f32>.from_array(layout, b_cells, 1)?
+    assert(b.set(0, 0, 4.0) && b.set(0, 1, 6.0) && b.set(1, 0, 7.0) && b.set(1, 1, 8.0))?
+    blas.gesv_view_f32(&mut a, &mut b)?
+    assert((b.get(0, 0).unwrap() - 1.0).abs() <= 2e-6)?
+    assert((b.get(0, 1).unwrap() + 1.0).abs() <= 2e-6)?
+    assert((b.get(1, 0).unwrap() - 2.0).abs() <= 2e-6)?
+    assert((b.get(1, 1).unwrap() - 3.0).abs() <= 2e-6)?
+    assert_eq(a.get(0, 0), Option.Some(1.0 as f32))?
+    assert_eq(a.get(0, 1), Option.Some(3.0 as f32))?
+    assert_eq(a.get(1, 0), Option.Some(0.0 as f32))?
+    assert_eq(a.get(1, 1), Option.Some(2.0 as f32))?
+    Result.Ok(())
+}

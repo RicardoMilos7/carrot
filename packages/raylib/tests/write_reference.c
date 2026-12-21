@@ -98,7 +98,7 @@ FIELD(Sound, frameCount, 32);
 #undef LAYOUT
 
 int main(int argc, char **argv) {
-    if (argc != 2) return 2;
+    if (argc != 2 && argc != 3) return 2;
     Camera2D camera = {{4.0f, 6.0f}, {2.0f, -1.0f}, 0.0f, 2.0f};
     Vector2 screen = GetWorldToScreen2D((Vector2){12.0f, 4.0f}, camera);
     Vector2 world = GetScreenToWorld2D(screen, camera);
@@ -107,6 +107,12 @@ int main(int argc, char **argv) {
     if (!IsImageValid(image)) return 1;
     ImageDrawRectangle(&image, 1, 1, 3, 1, (Color){238, 100, 53, 255});
     int result = ExportImage(image, argv[1]) ? 0 : 1;
+    if (result == 0 && argc == 3) {
+        Image crop = ImageFromImage(image, (Rectangle){2.0f, 1.0f, 3.0f, 2.0f});
+        result = IsImageValid(crop) && crop.width == 3 && crop.height == 2 &&
+                         ExportImage(crop, argv[2]) ? 0 : 1;
+        if (crop.data) UnloadImage(crop);
+    }
     UnloadImage(image);
     return result;
 }

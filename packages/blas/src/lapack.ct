@@ -341,7 +341,7 @@ Blas {
     /// Solves A X = B after potrf, using the same triangle and overwriting B.
     /// Double-precision: Solves A X = B from a Cholesky factor, overwriting B. Use the same triangle
     /// as in the matching `potrf` call and the same storage order for both matrices.
-    /// Requires a native LP64 LAPACKE provider for nonempty input.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, Matrix, Triangle}
@@ -404,6 +404,9 @@ Blas {
         let n = la.rows()
         if n == 0 || lb.cols() == 0 {
             return Result.Ok(())
+        }
+        if self.needs_accelerate_lapack() {
+            return status(self.accelerate_potrs("dpotrs$NEWLAPACK", triangle, factor, b)?)
         }
         unsafe {
             let native = self.lapack_symbol("LAPACKE_dpotrs")? as c fn(
@@ -638,7 +641,7 @@ Blas {
     /// Solves A X = B after potrf, using the same triangle and overwriting B.
     /// Single-precision: Solves A X = B from a Cholesky factor, overwriting B. Use the same triangle
     /// as in the matching `potrf` call and the same storage order for both matrices.
-    /// Requires a native LP64 LAPACKE provider for nonempty input.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, Matrix, Triangle}
@@ -701,6 +704,9 @@ Blas {
         let n = la.rows()
         if n == 0 || lb.cols() == 0 {
             return Result.Ok(())
+        }
+        if self.needs_accelerate_lapack() {
+            return status(self.accelerate_potrs("spotrs$NEWLAPACK", triangle, factor, b)?)
         }
         unsafe {
             let native = self.lapack_symbol("LAPACKE_spotrs")? as c fn(

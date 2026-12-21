@@ -424,8 +424,11 @@ priv fn send_at(
     }
 }
 
-/// Send file contents with the stream's normal readiness/error handling.
-/// The portable path is buffered and reports `zero_copy: false`.
+/// Send a file range with the best available native path, falling back to
+/// buffered writes if it is unsupported. Preserves the source file cursor
+/// and honors the stream's configured write timeout. Stops early at EOF.
+/// Use `send_file_kernel` for an additional whole-transfer wait deadline,
+/// or `send_file_portable` to skip native file-to-socket operations.
 ///
 /// ```
 /// # use zerocopy
@@ -434,6 +437,20 @@ priv fn send_at(
 /// }
 /// ```
 fn send_file(socket: &mut TcpStream, file: &mut File, offset: u64, length: u64): Result<Transfer, IoError> {
+    send_file_kernel(socket, file, offset, length, Option.None)
+}
+
+/// Send file contents using bounded buffered writes and ordinary file reads
+/// on the helper pool. Preserves the source file cursor and stops at EOF.
+/// Returns `zero_copy: false`, even on a host with native support.
+///
+/// ```
+/// # use zerocopy
+/// fn use_it(socket: &mut net.TcpStream, source: &mut File) {
+///     let _ = zerocopy.send_file_portable(&mut *socket, &mut *source, 1, 32)
+/// }
+/// ```
+fn send_file_portable(socket: &mut TcpStream, file: &mut File, offset: u64, length: u64): Result<Transfer, IoError> {
     validate_range(offset, length)?
     send_file_buffered(socket, file, offset, length, Instant.now(), Option.None)
 }
@@ -638,10 +655,23 @@ priv fn sendfile_remaining(started: Instant, limit: Duration): Result<Duration, 
     Result.Ok(limit.saturating_sub(elapsed))
 }
 
-priv fn sendfile_wait(fd: i64, started: Instant, timeout: Option<Duration>): Result<(), IoError> {
-    let left = match timeout {
+priv fn sendfile_wait(
+    fd: i64,
+    started: Instant,
+    timeout: Option<Duration>,
+    write_started: Instant,
+    write_timeout: Option<Duration>,
+): Result<(), IoError> {
+    let transfer_left = match timeout {
         Option.Some(duration) => Option.Some(sendfile_remaining(started, duration)?),
         Option.None => Option.None,
+    }
+    let left = if let Option.Some(limit) = write_timeout {
+        let write_left = sendfile_remaining(write_started, limit)?
+        let cap = (transfer_left orelse write_left).as_nanos()
+        Option.Some(Duration.from_nanos(write_left.as_nanos().min(cap)))
+    } else {
+        transfer_left
     }
     let _ = wait_ready(fd, Interest.Writable, left)?
     Result.Ok(())
@@ -650,12 +680,12 @@ priv fn sendfile_wait(fd: i64, started: Instant, timeout: Option<Duration>): Res
 /// Prefer native sendfile on Linux/macOS or overlapped TransmitFile on
 /// Windows, using the deadline for socket readiness or completion waits. On
 /// Windows, ranges of at most 4 KiB after EOF clipping use buffered socket
-/// writes instead. Buffered fallbacks use the time left in this request
-/// and still respect the stream's configured write timeout.
+/// writes instead. The earlier of the supplied wait deadline and the
+/// stream's configured per-write timeout applies to both routes.
 /// Close the Windows stream after a TransmitFile timeout; bytes might already
 /// have been sent, so restarting on the same connection is unsafe.
 /// Native disk work can still block the current OS thread; choose the
-/// portable `send_file` when task-safe disk reads are required.
+/// portable `send_file_portable` when task-safe disk reads are required.
 ///
 /// ```
 /// # use zerocopy
@@ -676,7 +706,7 @@ fn send_file_kernel(
         return Result.Ok(Transfer { bytes: 0, zero_copy: false })
     }
     if os == Os.Windows {
-        let result = send_windows(socket, file, offset, length, timeout)?
+        let result = send_windows(socket, file, offset, length, started, timeout)?
         if let Option.Some(transfer) = result {
             return Result.Ok(transfer)
         }
@@ -685,14 +715,14 @@ fn send_file_kernel(
     if os == Os.MacOs {
         if let Option.Some(api) = open_darwin_send() {
             darwin_no_sigpipe(socket.as_raw_fd() as i32)?
-            return send_file_native(socket, file, offset, length, timeout, |out, input, cursor, count| {
+            return send_file_native(socket, file, offset, length, started, timeout, |out, input, cursor, count| {
                 api.send(out, input, cursor, count)
             })
         }
         return send_file_buffered(socket, file, offset, length, started, timeout)
     }
     if os == Os.Linux {
-        return send_file_native(socket, file, offset, length, timeout, linux_file_send)
+        return send_file_native(socket, file, offset, length, started, timeout, linux_file_send)
     }
     send_file_buffered(socket, file, offset, length, started, timeout)
 }
@@ -702,19 +732,25 @@ priv fn send_file_native<F: FnMut(i32, i32, u64, usize): NativeSend>(
     file: &mut File,
     offset: u64,
     length: u64,
+    started: Instant,
     timeout: Option<Duration>,
     native: F,
 ): Result<Transfer, IoError> {
     let mut call = native
     let socket_fd = socket.as_raw_fd()
     let file_fd = file.as_raw_fd()
-    let started = Instant.now()
+    let write_timeout = socket.configured_write_timeout()
+    let mut write_started = started
     let mut sent: u64 = 0
     while sent < length {
         // Zero means "through EOF" to Darwin, so never call with zero.
         let count = (length - sent).min(1 << 20) as usize
         let progress = call(socket_fd as i32, file_fd as i32, offset + sent, count)
         sent += progress.bytes as u64
+        if progress.bytes > 0 && write_timeout.is_some() {
+            // As with TcpStream.write, success starts a fresh per-write limit.
+            write_started = Instant.now()
+        }
         if progress.code == 0 {
             if progress.bytes == 0 {
                 break
@@ -724,7 +760,7 @@ priv fn send_file_native<F: FnMut(i32, i32, u64, usize): NativeSend>(
             // from the original position would replay bytes on the socket.
         } else if progress.code == (if os == Os.MacOs { 35 } else { 11 }) {
             if sent < length {
-                sendfile_wait(socket_fd, started, timeout)?
+                sendfile_wait(socket_fd, started, timeout, write_started, write_timeout)?
             }
         } else if (os == Os.Linux && (progress.code == 22 || progress.code == 38 || progress.code == 95))
             || (os == Os.MacOs && (progress.code == 45 || progress.code == 78 || progress.code == 102)) {
@@ -803,7 +839,7 @@ test "portable file send honors explicit offsets on an in-process loopback" {
     let address = listener.local_addr()?.to_text()
     let mut outgoing = TcpStream.connect(address.as_str())?
     let (mut incoming, _) = listener.accept()?
-    let actual = send_file(&mut outgoing, &mut source, 5, 4)?
+    let actual = send_file_portable(&mut outgoing, &mut source, 5, 4)?
     assert_eq(actual, Transfer { bytes: 4, zero_copy: false })?
     let mut data = List<u8>.new()
     while data.len() < 4 {
@@ -814,7 +850,30 @@ test "portable file send honors explicit offsets on an in-process loopback" {
     assert_eq(source.seek(SeekFrom.Current(0))?, 0)?
 }
 
-test "kernel sendfile transfers an offset range without changing the source cursor" {
+test "empty and past-EOF sends leave the socket and source cursor unchanged" {
+    let dir = tempfile.TempDir.new()?
+    let path = dir.join("source")
+    write_file(path.as_str(), "xyz")?
+    let mut source = File.open(path.as_str())?
+    let _ = source.seek(SeekFrom.Start(2))?
+    let listener = net.TcpListener.bind("127.0.0.1:0")?
+    let mut outgoing = TcpStream.connect(listener.local_addr()?.to_text().as_str())?
+    let (mut incoming, _) = listener.accept()?
+    let empty = Transfer { bytes: 0, zero_copy: false }
+    assert_eq(send_file(&mut outgoing, &mut source, 0, 0)?, empty)?
+    assert_eq(send_file(&mut outgoing, &mut source, 8, 5)?, empty)?
+    assert_eq(send_file_portable(&mut outgoing, &mut source, 8, 5)?, empty)?
+    assert_eq(source.seek(SeekFrom.Current(0))?, 2)?
+    outgoing.write_all("!".as_bytes())?
+    outgoing.shutdown_write()?
+    incoming.set_read_timeout(Option.Some(Duration.from_secs(1)))
+    let mut data = List<u8>.new()
+    incoming.read_exact(&mut data, 1)?
+    assert_eq(data.to_text()?.as_str(), "!")?
+    assert_eq(incoming.read(&mut data, 1)?, 0)?
+}
+
+test "default file send selects the native path and preserves the source cursor" {
     let dir = tempfile.TempDir.new()?
     let path = dir.join("source")
     // Exceed the Windows tiny-range cutoff to require the native path.
@@ -839,7 +898,8 @@ test "kernel sendfile transfers an offset range without changing the source curs
         // Keep the peer open until completion has been collected on the sending side.
         (incoming, received.map(|_| data))
     })
-    let actual = send_file_kernel(&mut outgoing, &mut source, 6, 4116, Option.Some(Duration.from_secs(5)))
+    outgoing.set_write_timeout(Option.Some(Duration.from_secs(5)))
+    let actual = send_file(&mut outgoing, &mut source, 6, 4116)
     let (_incoming, received) = reader.join()
     let actual = actual?
     assert_eq(actual.bytes, 4109)?
@@ -1529,6 +1589,7 @@ test "partial native sends advance the cursor before retry and fallback" {
             &mut file,
             1,
             9,
+            Instant.now(),
             Option.Some(Duration.from_secs(1)),
             |_, _, position, requested| {
                 if position == 1 {
@@ -1568,6 +1629,7 @@ test "native sendfile fallback keeps the deadline and does not send an expired t
             &mut file,
             1,
             9,
+            Instant.now(),
             Option.Some(Duration.from_nanos(0)),
             |_, _, _, _| NativeSend { bytes: 4, code: if os == Os.MacOs { 45 } else { 95 } },
         )
@@ -1602,14 +1664,10 @@ test "native sendfile backpressure obeys the readiness timeout without moving th
         let small: i32 = 4096
         assert_eq(unsafe { setsockopt(socket.as_raw_fd() as i32, level, send_buffer, (&small) as CPtr<CVoid>, 4) }, 0)?
         assert_eq(unsafe { setsockopt(peer.as_raw_fd() as i32, level, receive_buffer, (&small) as CPtr<CVoid>, 4) }, 0)?
-        let result = send_file_kernel(
-            &mut socket,
-            &mut file,
-            0,
-            16 * 1024 * 1024,
-            Option.Some(Duration.from_millis(100)),
-        )
+        socket.set_write_timeout(Option.Some(Duration.from_millis(100)))
+        let result = send_file(&mut socket, &mut file, 0, 16 * 1024 * 1024)
         assert(result.err().unwrap().kind() == IoErrorKind.TimedOut)?
+        assert_eq(socket.configured_write_timeout(), Option.Some(Duration.from_millis(100)))?
         assert_eq(file.seek(SeekFrom.Current(0))?, 17)?
         peer.close()?
     }

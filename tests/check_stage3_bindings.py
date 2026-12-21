@@ -196,10 +196,12 @@ def verify_runtime(name, include, library, link_lib, cc, msvc, args, carrot, wor
 
     if name == "raylib":
         output = work / "raylib-reference.png"
-        reference("write_reference", output)
-        if output.read_bytes() != (package / "tests/fixture.png").read_bytes():
-            raise ValueError("the upstream raylib reference PNG differs from the committed fixture")
-        fixture("headless", output, audit="RAYLIB_HEADLESS")
+        crop = work / "raylib-crop-reference.png"
+        reference("write_reference", output, crop)
+        for actual, expected in ((output, "fixture.png"), (crop, "crop.png")):
+            if actual.read_bytes() != (package / "tests" / expected).read_bytes():
+                raise ValueError(f"the upstream raylib {expected} differs from the committed fixture")
+        fixture("headless", output, crop, audit="RAYLIB_HEADLESS")
         if args.raylib_display:
             fixture("hidden", audit="RAYLIB_WINDOW")
             fixture("scene", package / "tests/triangle.obj")
