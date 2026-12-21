@@ -62,7 +62,10 @@ apply. Use `unregister_buffers` on an idle ring to get the table back.
 `send`, `recv` and `recv_into` take ownership of a TCP stream while work is
 pending and return it through completion with its buffer. Sends suppress
 SIGPIPE and report short progress; receives return only the received
-prefix. A submitted `timeout` or `link_timeout` has its own completion
+prefix. `sendmsg` and `recvmsg` do the same across up to 64 owned segments
+with no ancillary data; the native message header, vector table, and
+buffers stay alive until the operation completes. A submitted
+`timeout` or `link_timeout` has its own completion
 and retains its timer storage until the kernel is finished. These differ
 from a deadline on `wait_timeout`, which does not submit a timer.
 

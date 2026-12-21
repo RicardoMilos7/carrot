@@ -57,7 +57,9 @@ select it as the I/O backend.
   Kernel memory-lock limits and permission failures are explicit.
 - **UR8. TCP and kernel timeouts.** Single-shot send/receive requests
   own their stream and buffer until completion. Sends use MSG_NOSIGNAL
-  and can report short progress; receive exposes only bytes read. A
+  and can report short progress; receive exposes only bytes read.
+  SENDMSG and RECVMSG use the same owned vector limits and keep the
+  header and segments alive, but do not expose ancillary data. A
   single-shot accept owns its listener and returns it regardless of outcome,
   together with a nonblocking, close-on-exec stream on success. The numeric
   result does not convey ownership. Drop drains published accepts and closes
@@ -66,7 +68,7 @@ select it as the I/O backend.
   SQE both own their timespec through completion or drain. Failed link
   staging leaves the previous request unchanged. A kernel timeout CQE
   is separate from the caller's reactor wait deadline.
-- **UR9. Not shipped.** Open/close/stat, connect, sendmsg/recvmsg,
+- **UR9. Not shipped.** Open/close/stat, connect,
   raw submission, SQPOLL, and benchmarking remain separate.
 
 Verification: `carrot test packages/iouring -v` checks the open and bounds

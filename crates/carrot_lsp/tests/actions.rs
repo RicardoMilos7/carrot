@@ -124,7 +124,9 @@ fn a_bare_official_item_is_imported_by_a_quick_fix() {
         titles,
         [
             "import `http.Client`",
+            "import `jsonrpc.Client`",
             "import `mongodb.Client`",
+            "import `mqtt.Client`",
             "import `mssql.Client`",
             "import `mysql.Client`",
             "import `postgres.Client`",

@@ -88,7 +88,11 @@ fn check_testing_features(_args: &List<String>): i32 {
         let only_file = format("{}/only.ct", work_path)
         let only_src: str = embed("programs/tf_only.txt")
         write_text(only_file.as_str(), only_src)
-        let r3 = run52(carrot.as_str(), &List<String>.from(["test".to_string(), only_file.clone()]), &no_envs)
+        // GitHub Actions sets CI=true. Explicitly exercise local behavior here and assert both ways to enable CI.
+        let local_env = List<String>.from(["CI=false".to_string()])
+        let ci_env = List<String>.from(["CI=true".to_string()])
+        let only_args = List<String>.from(["test".to_string(), only_file.clone()])
+        let r3 = run52(carrot.as_str(), &only_args, &local_env)
         checker.check(
             r3.code == Option.Some(0) && out52(&r3).contains("1 passed, 0 failed, 1 filtered out"),
             format("only: {}", head_text(both52(&r3).as_str(), 400)).as_str(),
@@ -96,11 +100,16 @@ fn check_testing_features(_args: &List<String>): i32 {
         let r4 = run52(
             carrot.as_str(),
             &List<String>.from(["test".to_string(), only_file, "--ci".to_string()]),
-            &no_envs,
+            &local_env,
         )
         checker.check(
             r4.code == Option.Some(1) && err52(&r4).contains("#[only]"),
             format("only --ci: {}", head_text(both52(&r4).as_str(), 400)).as_str(),
+        )
+        let r5 = run52(carrot.as_str(), &only_args, &ci_env)
+        checker.check(
+            r5.code == Option.Some(1) && err52(&r5).contains("#[only]"),
+            format("only CI=true: {}", head_text(both52(&r5).as_str(), 400)).as_str(),
         )
     }
 

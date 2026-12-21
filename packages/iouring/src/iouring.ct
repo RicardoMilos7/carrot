@@ -112,6 +112,17 @@ priv struct UserIovec : C {
     length: usize,
 }
 
+// Single-shot Linux TCP messages only: no sockaddr or ancillary buffer.
+priv struct UserMsgHdr : C {
+    name: CPtr<u8>,
+    name_length: u32,
+    iovecs: CPtr<UserIovec>,
+    count: usize,
+    control: CPtr<u8>,
+    control_length: usize,
+    flags: i32,
+}
+
 priv struct ProbeItem : C, Copy {
     opcode: u8,
     reserved: u8,
@@ -131,6 +142,7 @@ priv struct Probe : C {
 priv const ABI_CHECK: () = if Setup.size() == 120
     && Sqe.size() == 64
     && Cqe.size() == 16
+    && (os != Os.Linux || UserMsgHdr.size() == 56)
     && ProbeItem.size() == 8 {} else {
     panic("io_uring UAPI structure size mismatch")
 }
@@ -228,14 +240,14 @@ struct Completion {
     flags: u32,
     /// An owned file submitted with fsync or file I/O, returned after completion.
     file: Option<File>,
-    /// The TCP stream used by send/recv, or a new connection from an accept.
+    /// The TCP stream used by send/recv, or a new connection from an accept or connect.
     stream: Option<TcpStream>,
     /// An accept request returns its original listener here.
     listener: Option<TcpListener>,
     /// Owned data returned from a file request. Reads expose only the
     /// reported prefix; writes return the original unchanged buffer.
     buffer: Option<List<u8>>,
-    /// Original buffers returned by positional vectored I/O. Reads return
+    /// Original buffers returned by positional or TCP vectored I/O. Reads return
     /// the received prefix across the same buffers, in submission order.
     buffers: Option<List<List<u8>>>,
     /// The registered slot used by a fixed-buffer request, when present.
@@ -306,6 +318,8 @@ priv struct VectoredPayload {
     buffers: List<List<u8>>,
     // The SQE addresses this allocation. Its entries address the owned lists.
     iovecs: List<UserIovec>,
+    // TCP message operations also retain the stable native header that points at the table.
+    message: Option<Heap<UserMsgHdr>>,
 }
 
 /// Owns the Linux ring and any buffers submitted with file requests. It
@@ -727,10 +741,97 @@ Ring {
         offset: u64,
         buffers: List<List<u8>>,
         reading: bool,
-    ): Result<
-        (),
-        RingError,
-    > {
+    ): Result<(), RingError> {
+        let request = self.make_vectored(offset, buffers, reading)?
+        let address = unsafe { (&request.iovecs[0]) as CPtr<UserIovec> as usize as u64 }
+        let opcode: u8 = if reading { 1 } else { 2 }
+        let mut sqe = submission(key, opcode, file.as_raw_fd() as i32, 0, address, 0)
+        sqe.offset = offset
+        sqe.length = request.iovecs.len() as u32
+        self.queue_sqe(sqe)?
+        self.retain_vectored(key, request)
+        let _ = self.files.insert(key, file)
+        Result.Ok(())
+    }
+
+    /// Queue a TCP SENDMSG over 1–64 nonempty owned segments with at most
+    /// 1 MiB total length. The completion returns the stream, original
+    /// segments and actual number of bytes sent. A short send is allowed.
+    /// Ancillary data and out-of-band flags are intentionally not exposed.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn gather_send(ring: &mut iouring.Ring, stream: net.TcpStream, parts: List<List<u8>>) {
+    ///     let _ = ring.sendmsg(416, stream, parts)
+    /// }
+    /// ```
+    fn sendmsg(&mut self, key: u64, stream: TcpStream, buffers: List<List<u8>>): Result<(), RingError> {
+        self.queue_message(key, stream, buffers, false)
+    }
+
+    /// Queue a TCP RECVMSG into 1–64 initialized, owned segments with at most
+    /// 1 MiB total length. The completion returns the stream and just the
+    /// received prefix across the original segments. Zero bytes means EOF.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn scatter_receive(ring: &mut iouring.Ring, stream: net.TcpStream, parts: List<List<u8>>) {
+    ///     let _ = ring.recvmsg(417, stream, parts)
+    /// }
+    /// ```
+    fn recvmsg(&mut self, key: u64, stream: TcpStream, buffers: List<List<u8>>): Result<(), RingError> {
+        self.queue_message(key, stream, buffers, true)
+    }
+
+    priv fn queue_message(
+        &mut self,
+        key: u64,
+        stream: TcpStream,
+        buffers: List<List<u8>>,
+        reading: bool,
+    ): Result<(), RingError> {
+        let mut request = self.make_vectored(0, buffers, reading)?
+        if UserMsgHdr.size() > MAX_PINNED_BYTES - self.payload_bytes - self.fixed_bytes - request.retained_bytes {
+            return Result.Err(RingError.BufferLimit)
+        }
+        let ptr = unsafe { (&request.iovecs[0]) as CPtr<UserIovec> }
+        let header = Heap.new(
+            unsafe {
+                UserMsgHdr {
+                    name: CPtr.null(),
+                    name_length: 0,
+                    iovecs: ptr,
+                    count: request.iovecs.len(),
+                    control: CPtr.null(),
+                    control_length: 0,
+                    flags: 0,
+                }
+            },
+        )
+        let address = unsafe { (&*header) as CPtr<UserMsgHdr> as usize as u64 }
+        let opcode: u8 = if reading { 10 } else { 9 }
+        let mut sqe = submission(key, opcode, stream.as_raw_fd() as i32, 0, address, if reading { 0 } else { 0x4000 })
+        // Exact Linux UAPI: len is one msghdr, not iov count or byte size.
+        sqe.length = 1
+        self.queue_sqe(sqe)?
+        request.retained_bytes += UserMsgHdr.size()
+        request.message = Option.Some(header)
+        self.retain_vectored(key, request)
+        let _ = self.streams.insert(key, stream)
+        Result.Ok(())
+    }
+
+    priv fn retain_vectored(&mut self, key: u64, request: VectoredPayload) {
+        self.payload_bytes += request.retained_bytes
+        let _ = self.vectored.insert(key, request)
+    }
+
+    priv fn make_vectored(
+        &self,
+        offset: u64,
+        buffers: List<List<u8>>,
+        reading: bool,
+    ): Result<VectoredPayload, RingError> {
         if os != Os.Linux {
             return Result.Err(RingError.Unsupported)
         }
@@ -766,16 +867,7 @@ Ring {
             let base = unsafe { (&mut owned[i][0]) as CPtr<u8> }
             iovecs.push(unsafe { UserIovec { base, length: segment_length } })
         }
-        let address = unsafe { (&iovecs[0]) as CPtr<UserIovec> as usize as u64 }
-        let opcode: u8 = if reading { 1 } else { 2 }
-        let mut sqe = submission(key, opcode, file.as_raw_fd() as i32, 0, address, 0)
-        sqe.offset = offset
-        sqe.length = iovecs.len() as u32
-        self.queue_sqe(sqe)?
-        self.payload_bytes += retained_bytes
-        let _ = self.vectored.insert(key, VectoredPayload { reading, length, retained_bytes, buffers: owned, iovecs })
-        let _ = self.files.insert(key, file)
-        Result.Ok(())
+        Result.Ok(VectoredPayload { reading, length, retained_bytes, buffers: owned, iovecs, message: Option.None })
     }
 
     priv fn take_vectored(&mut self, key: u64): Option<VectoredPayload> {
@@ -1041,6 +1133,7 @@ Ring {
             let mut remaining: usize = if value.result < 0 { 0 } else { value.result as usize }
             if remaining > payload.length {
                 let _ = self.files.remove(&value.data)
+                let _ = self.streams.remove(&value.data)
                 return Result.Err(RingError.BadLayout)
             }
             if payload.reading {
@@ -2481,5 +2574,93 @@ test "live Linux io_uring vectored read and write transfer ownership" {
         assert_eq(parts[0].to_text()?.as_str(), "ab")?
         assert_eq(parts[1].to_text()?.as_str(), "cde")?
         assert(parts[2].is_empty())?
+    }
+}
+
+c {
+    priv fn sendmsg(fd: i32, message: CPtr<UserMsgHdr>, flags: i32): isize
+    priv fn recvmsg(fd: i32, message: CPtr<UserMsgHdr>, flags: i32): isize
+}
+
+priv fn test_message_bytes(parts: List<List<u8>>): List<u8> {
+    let mut bytes = List<u8>.new()
+    for part in parts.iter() {
+        bytes.extend_from_slice(part.as_slice())
+    }
+    bytes
+}
+
+test "io_uring TCP message headers retain vectors for real Linux sendmsg and recvmsg" {
+    if os == Os.Linux {
+        let listener = net.TcpListener.bind("127.0.0.1:0")?
+        let address = listener.local_addr()?.to_text()
+        let sending = TcpStream.connect(address.as_str())?
+        let (receiving, _) = listener.accept()?
+        let mut ring = test_ring()
+        ring.sendmsg(207, sending, persisted_letters())?
+        ring.recvmsg(208, receiving, test_vectors())?
+        let (outbound, inbound) = unsafe {
+            let entries = ring.entries.pointer as CPtr<Sqe>
+            (*entries, *(entries + 1))
+        }
+        assert_eq((outbound.opcode, outbound.length, outbound.op_flags), (9, 1, 0x4000))?
+        assert_eq((inbound.opcode, inbound.length, inbound.op_flags), (10, 1, 0))?
+        let written = unsafe {
+            sendmsg(outbound.fd, outbound.address as usize as CPtr<UserMsgHdr>, outbound.op_flags as i32)
+        }
+        assert_eq(written, 5)?
+        let _ = wait_ready(inbound.fd as i64, Interest.Readable, Option.Some(Duration.from_secs(1)))?
+        let read = unsafe { recvmsg(inbound.fd, inbound.address as usize as CPtr<UserMsgHdr>, 0) }
+        assert(read > 0 && read <= 5)?
+        complete_mock(&ring, 0, 207, written as i32)
+        complete_mock(&ring, 1, 208, read as i32)
+        let sent = ring.pop()?.unwrap()
+        let original = sent.buffers.unwrap()
+        assert_eq(original[0].to_text()?.as_str(), "abc")?
+        assert_eq(original[1].to_text()?.as_str(), "de")?
+        assert(sent.stream.is_some())?
+        let received = ring.pop()?.unwrap()
+        assert(received.stream.is_some())?
+        assert_eq(
+            test_message_bytes(received.buffers.unwrap()),
+            "abcde".as_bytes()[0..read as usize].to_list(),
+        )?
+        assert_eq(ring.payload_bytes, 0)?
+    }
+}
+
+test "live Linux io_uring SENDMSG and RECVMSG return owned segments" {
+    if os == Os.Linux {
+        let mut ring = match Ring.new(8) {
+            Result.Ok(open) => open,
+            Result.Err(RingError.Blocked | RingError.Unsupported) => {
+                println("SKIP live io_uring TCP messages: kernel or sandbox policy")
+                return Result.Ok(())
+            }
+            Result.Err(reason) => panic(format("{reason}").as_str()),
+        }
+        let supported = ring.probe()?
+        if !supported.contains(&(9 as u8)) || !supported.contains(&(10 as u8)) {
+            println("SKIP live io_uring TCP messages: kernel opcodes missing")
+            return Result.Ok(())
+        }
+        let listener = net.TcpListener.bind("127.0.0.1:0")?
+        let address = listener.local_addr()?.to_text()
+        let sending = TcpStream.connect(address.as_str())?
+        let (receiving, _) = listener.accept()?
+        ring.recvmsg(209, receiving, test_vectors())?
+        ring.sendmsg(210, sending, persisted_letters())?
+        let deadline = Option.Some(Duration.from_secs(1))
+        let first = ring.wait_timeout(deadline)?
+        let second = ring.wait_timeout(deadline)?
+        let (received, sent) = if first.user_data == 209 { (first, second) } else { (second, first) }
+        assert_eq(sent.io_result()?, 5)?
+        let read = received.io_result()?
+        assert(read > 0 && read <= 5)?
+        assert_eq(
+            test_message_bytes(received.buffers.unwrap()),
+            "abcde".as_bytes()[0..read as usize].to_list(),
+        )?
+        assert_eq(ring.payload_bytes, 0)?
     }
 }

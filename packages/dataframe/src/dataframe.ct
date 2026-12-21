@@ -560,6 +560,30 @@ priv fn count_cells<T: Clone>(values: &List<Option<T>>, at: [usize], groups: usi
     Storage.Int(out)
 }
 
+// Preserve the once-rounded exact integer sum on hosts that lack LLVM's
+// i128-to-f64 runtime helper. Round to the binary64 significand before
+// scaling by an exact power of two; splitting into two floats would round twice.
+priv fn sum_as_float(sum: i128): f64 {
+    if sum >= i64.MIN as i128 && sum <= i64.MAX as i128 {
+        return (sum as i64) as f64
+    }
+    let magnitude = sum.unsigned_abs()
+    let discarded = 128 - magnitude.leading_zeros() - 53
+    let mut rounded = (magnitude >> discarded) as u64
+    let half = (1 as u128) << (discarded - 1)
+    let remainder = magnitude & ((half << 1) - 1)
+    if remainder > half || (remainder == half && (rounded & 1) != 0) {
+        rounded += 1
+    }
+    let scale = f64.from_bits((1023 + discarded as u64) << 52)
+    let value = rounded as f64 * scale
+    if sum < 0 {
+        -value
+    } else {
+        value
+    }
+}
+
 priv fn aggregate_int(values: &List<Option<i64>>, at: [usize], groups: usize, op: Aggregate): Result<
     Storage,
     FrameError,
@@ -580,7 +604,9 @@ priv fn aggregate_int(values: &List<Option<i64>>, at: [usize], groups: usize, op
     if op == Aggregate.Mean {
         let mut means = List<Option<f64>>.with_capacity(groups)
         for item in all.iter() {
-            means.push(if item.count == 0 { Option.None } else { Option.Some(item.sum as f64 / item.count as f64) })
+            means.push(
+                if item.count == 0 { Option.None } else { Option.Some(sum_as_float(item.sum) / item.count as f64) },
+            )
         }
         return Result.Ok(Storage.Float(means))
     }
@@ -1269,6 +1295,32 @@ test "CSV does not silently erase empty text from single-column data" {
     )?
     let input = "labels\n\"\"\n"
     assert_eq(from_csv(input, columns[0..1])?.column(&labels)?, List.from([Option.None]))?
+}
+
+test "wide grouped sums round once to the nearest even binary64 value" {
+    let edge: i128 = (1 as i128) << 64
+    let lower: u64 = 0x43f0000000000000
+    assert_eq(sum_as_float(edge + 2047).to_bits(), lower)?
+    assert_eq(sum_as_float(edge + 2048).to_bits(), lower)?
+    assert_eq(sum_as_float(edge + 2049).to_bits(), lower + 1)?
+    assert_eq(sum_as_float(edge + 6144).to_bits(), lower + 2)?
+    assert_eq(sum_as_float(-edge - 2049).to_bits(), 0xc3f0000000000001)?
+    assert_eq(sum_as_float(i128.MAX).to_bits(), 0x47e0000000000000)?
+    assert_eq(sum_as_float(i128.MIN).to_bits(), 0xc7e0000000000000)?
+
+    let key = Key<bool>.new("group")
+    let numbers = Key<i64>.new("value")
+    let mut frame = Table.new()
+    frame.add(&key, List.from([Option.Some(true), Option.Some(true), Option.Some(false), Option.Some(false)]))?
+    frame.add(
+        &numbers,
+        List.from([Option.Some(i64.MAX), Option.Some(i64.MAX), Option.Some(i64.MIN), Option.Some(i64.MIN)]),
+    )?
+    let mean = [Measure.new("value", Aggregate.Mean, "mean")]
+    assert_eq(
+        frame.group_by(&key, mean[0..1])?.column(&Key<f64>.new("mean"))?,
+        List.from([Option.Some(9223372036854775808.0), Option.Some(-9223372036854775808.0)]),
+    )?
 }
 
 test "aggregates reject overflowing sums while preserving finite means" {
