@@ -6,6 +6,8 @@ use isochronous.{IsoBatch, IsoPacket, IsoRead, IsoStatus}
 priv use isochronous.{IsoApi, iso_api}
 use worker.{IsoReadRequest, IsoWriteRequest, Worker}
 
+priv use drivers.{DriverApi, driver_api}
+
 priv const MAX_TRANSFER: usize = 1048576
 
 /// An unavailable backend, malformed descriptor, or transfer failure.
@@ -414,6 +416,7 @@ struct Context {
     priv library: Library,
     priv symbols: Symbols,
     priv iso: Option<IsoApi>,
+    priv drivers: Option<DriverApi>,
     priv pointer: CPtr<CVoid>,
 }
 
@@ -477,7 +480,8 @@ Context {
                 return Result.Err(UsbError.System(-99))
             }
             let iso = iso_api(&library)
-            Result.Ok(Context { library, symbols, iso, pointer })
+            let drivers = driver_api(&library)
+            Result.Ok(Context { library, symbols, iso, drivers, pointer })
         }
     }
 
@@ -573,7 +577,7 @@ Context {
                     }
                     // Release the list before transferring the context's lifetime to the handle.
                     drop(list)
-                    return Result.Ok(DeviceHandle { context: self, handle, claimed: Set.new() })
+                    return Result.Ok(DeviceHandle { context: self, handle, claimed: Set.new(), detached: Set.new() })
                 }
             }
         }
@@ -620,6 +624,7 @@ struct DeviceHandle {
     priv context: Context,
     priv handle: CPtr<CVoid>,
     priv claimed: Set<u8>,
+    priv detached: Set<u8>,
 }
 
 priv fn success(code: i32): Result<(), UsbError> {
@@ -636,13 +641,18 @@ DeviceHandle : Drop {
             for id in self.claimed.iter() {
                 let _ = (self.context.symbols.release)(self.handle, *id as i32)
             }
+            if let Option.Some(drivers) = self.context.drivers {
+                for id in self.detached.iter() {
+                    let _ = (drivers.attach)(self.handle, *id as i32)
+                }
+            }
             (self.context.symbols.close)(self.handle)
         }
     }
 }
 
 DeviceHandle {
-    /// Select a USB configuration before claiming interfaces.
+    /// Select a USB configuration before claiming interfaces or detaching drivers.
     ///
     /// ```
     /// # use usb
@@ -651,7 +661,7 @@ DeviceHandle {
     /// }
     /// ```
     fn configure(&mut self, value: u8): Result<(), UsbError> {
-        if !self.claimed.is_empty() {
+        if !self.claimed.is_empty() || !self.detached.is_empty() {
             return Result.Err(UsbError.Busy)
         }
         success(unsafe { (self.context.symbols.configure)(self.handle, value as i32) })
@@ -719,7 +729,7 @@ DeviceHandle {
         success(unsafe { (self.context.symbols.clear)(self.handle, endpoint) })
     }
 
-    /// Reset the device once all claims have been released.
+    /// Reset the device once all claims are released and detached drivers restored.
     ///
     /// ```
     /// # use usb
@@ -728,7 +738,7 @@ DeviceHandle {
     /// }
     /// ```
     fn reset(&mut self): Result<(), UsbError> {
-        if !self.claimed.is_empty() {
+        if !self.claimed.is_empty() || !self.detached.is_empty() {
             return Result.Err(UsbError.Busy)
         }
         success(unsafe { (self.context.symbols.reset)(self.handle) })

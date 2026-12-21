@@ -284,6 +284,9 @@ jobs:
       - name: Check the test runner
         if: matrix.part == 'tools-run'
         run: target/carrot_test_driver check_test_runner
+      - name: Check property-test seeds, shrinking, and snapshot workflows
+        if: matrix.part == 'tools-run'
+        run: target/carrot_test_driver check_testing_features
 
       # `--sanitize` (issue #620, spec/sanitizers.md): one program per bug class under tests/sanitize/, each
       # reported by its sanitizer where the host has it and rejected with a usage error where it does not.
@@ -1151,6 +1154,9 @@ jobs:
       - name: Check the test runner
         if: matrix.part == 'tools-run'
         run: target/carrot_test_driver check_test_runner
+      - name: Check property-test seeds, shrinking, and snapshot workflows
+        if: matrix.part == 'tools-run'
+        run: target/carrot_test_driver check_testing_features
 
       # `--sanitize` (issue #620, spec/sanitizers.md): one program per bug class under tests/sanitize/, each
       # reported by its sanitizer where the host has it and rejected with a usage error where it does not.
@@ -1451,6 +1457,9 @@ jobs:
       - name: Check the proxy package
         if: matrix.part == 'tools-pkg-net'
         run: target/carrot_test_driver check_proxy
+      - name: Check native macOS Accelerate CBLAS oracles
+        if: matrix.part == 'tools-pkg-native'
+        run: python3 tests/check_blas.py --carrot target/ci/carrot --cblas-only
       # The `graphics` official package (issue #619; spec/graphics.md): paths, fills, strokes, gradients, rasterizer, SVG renderer.
       - name: Check the graphics package
         if: matrix.part == 'tools-pkg-native'
@@ -2017,6 +2026,9 @@ jobs:
       - name: Check the test runner
         if: matrix.part == 'tools-run'
         run: target/carrot_test_driver check_test_runner
+      - name: Check property-test seeds, shrinking, and snapshot workflows
+        if: matrix.part == 'tools-run'
+        run: target/carrot_test_driver check_testing_features
 
       # `--sanitize` (issue #620, spec/sanitizers.md): one program per bug class under tests/sanitize/, each
       # reported by its sanitizer where the host has it and rejected with a usage error where it does not.
@@ -2309,6 +2321,23 @@ jobs:
       - name: Check the proxy package
         if: matrix.part == 'tools-pkg-net'
         run: target/carrot_test_driver check_proxy
+      - name: Check native Windows OpenBLAS and LAPACKE oracles
+        if: matrix.part == 'tools-pkg-native' && runner.arch == 'X64'
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'OpenBLAS-0.3.34-x64.zip'
+          curl.exe --fail --location --retry 3 --output "$zip" 'https://github.com/OpenMathLib/OpenBLAS/releases/download/v0.3.34/OpenBLAS-0.3.34-x64.zip'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $expected = 'E9CB6134541F36C27346D5FC5995652F060FBA227CEBBBABCBDA5A5A44D7C76B'
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) {
+            throw 'OpenBLAS release SHA-256 mismatch'
+          }
+          $destination = Join-Path $env:RUNNER_TEMP 'carrot-openblas-0.3.34'
+          Expand-Archive -LiteralPath $zip -DestinationPath $destination -Force
+          $dll = Join-Path $destination 'bin/libopenblas.dll'
+          python tests/check_blas.py --carrot target/ci/carrot.exe --cblas "$dll"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       # The `graphics` official package (issue #619; spec/graphics.md): paths, fills, strokes, gradients, rasterizer, SVG renderer.
       - name: Check the graphics package
         if: matrix.part == 'tools-pkg-native'

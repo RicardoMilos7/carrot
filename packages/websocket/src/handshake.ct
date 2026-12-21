@@ -43,7 +43,8 @@ WsUrl {
 fn parse_ws_url(raw: str): Result<WsUrl, WsError> {
     let bad = WsError.InvalidUrl("expected an absolute WebSocket endpoint".to_string())
     let colon = raw.find(':') orelse return Result.Err(bad)
-    if colon + 3 > raw.len() || raw[colon..colon + 3] != "://" {
+    let bytes = raw.as_bytes()
+    if colon + 3 > bytes.len() || bytes[colon + 1] != 47 || bytes[colon + 2] != 47 {
         return Result.Err(bad)
     }
     let scheme = raw[0..colon].to_lowercase()
@@ -373,5 +374,6 @@ test "WebSocket TLS endpoint parses secure default port and preserves the upgrad
     assert(parse_ws_url("wss://example.test:0/path").is_err())?
     assert(parse_ws_url("wss://example.test/path#fragment").is_err())?
     assert(parse_ws_url("wss:///path").is_err())?
+    assert(parse_ws_url("wss:☃").is_err())?
     assert(parse_ws_url("wss://user@example.test/mqtt").is_err())?
 }

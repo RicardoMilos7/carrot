@@ -26,3 +26,25 @@ The deterministic C fixture checks order and overflow at wraparound.
 The Null device fixture checks the real callback, nonblocking reads,
 bounds, and teardown without hardware. Physical input and native
 macOS/Windows capture are separate verification.
+
+## Device-free PCM processing
+
+Audio.convert uses miniaudio's float data converter and standard channel
+mapping. It predicts the output size before processing and rejects
+insufficient output capacity without returning a prefix. Input and
+output are whole interleaved frames. Empty buffers do not enter native
+processing. Each conversion starts with fresh resampler state.
+
+Audio.filter applies a second-order low-pass or high-pass filter with a
+positive cutoff below Nyquist and Q in [0.01, 20]. Each call uses fresh
+state, frees native DSP resources, preserves buffer length and PCM format,
+and validates the returned samples. This is a whole-buffer operation, not
+a realtime callback or a streaming effect. Existing device APIs are
+unchanged. Newly built bridges export names for all pinned ma_result
+enumerators; older ABI-1 library errors retain numeric status and text.
+
+The native DSP example covers channel conversion, exact frame counts
+under resampling, low/high-pass DC response, boundary refusal, and error
+names without a device. The native bridge uses the pinned
+miniaudio 0.11.23 header supplied by the builder and does not expose
+its platform-specific device or filter structure layout as a public ABI.

@@ -4,12 +4,23 @@
 #include <stddef.h>
 #include <stdio.h>
 
-_Static_assert(sizeof(GLFWvidmode) == 24, "video mode size");
-_Static_assert(offsetof(GLFWvidmode, height) == 4, "height offset");
-_Static_assert(offsetof(GLFWvidmode, refreshRate) == 20, "refresh rate offset");
-_Static_assert(sizeof(GLFWgamepadstate) == 40, "gamepad state size");
-_Static_assert(offsetof(GLFWgamepadstate, buttons) == 0, "button offset");
-_Static_assert(offsetof(GLFWgamepadstate, axes) == 16, "axis alignment");
+/* Mirror the Carrot layout test against the actual upstream header. */
+#define LAYOUT(t, s, a) _Static_assert(sizeof(t) == s && _Alignof(t) == a, #t " ABI")
+#define FIELD(t, f, o) _Static_assert(offsetof(t, f) == o, #t "." #f " offset")
+LAYOUT(GLFWvidmode, 24, 4);
+FIELD(GLFWvidmode, width, 0);
+FIELD(GLFWvidmode, height, 4);
+FIELD(GLFWvidmode, redBits, 8);
+FIELD(GLFWvidmode, greenBits, 12);
+FIELD(GLFWvidmode, blueBits, 16);
+FIELD(GLFWvidmode, refreshRate, 20);
+LAYOUT(GLFWgamepadstate, 40, 4);
+FIELD(GLFWgamepadstate, buttons, 0);
+FIELD(GLFWgamepadstate, axes, 16);
+#undef FIELD
+#undef LAYOUT
+
+
 
 static int error_code;
 static int error_has_text;

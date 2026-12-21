@@ -60,3 +60,8 @@ carrot run packages/box2d/examples/sensors.ct -- /path/to/box2d
 The example opts visitor shapes into sensor events explicitly, transfers
 bodies into and out of the trigger, and checks that only matching shapes
 produce overlap notifications.
+
+For a layout-only check against an installed compatible C SDK, compile
+`cc -std=c17 -fsyntax-only packages/box2d/tests/reference.c` with the SDK's
+include directory. The corresponding Carrot test checks the same sizes,
+alignments, and field offsets for all covered types.

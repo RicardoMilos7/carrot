@@ -1,0 +1,102 @@
+//! Explicit, Linux-only ownership of a detached USB kernel driver.
+priv use std.dylib.Library
+priv use std.target.{Os, os}
+
+priv use usb.{DeviceHandle, UsbError, reported, success, symbol}
+
+priv type DeviceInterface = c fn(CPtr<CVoid>, i32): i32
+
+priv struct DriverApi : Copy {
+    active: DeviceInterface,
+    detach: DeviceInterface,
+    attach: DeviceInterface,
+}
+
+priv fn driver_api(library: &Library): Option<DriverApi> {
+    if os != Os.Linux {
+        return Option.None
+    }
+    match unsafe { lookup_drivers(library) } {
+        Result.Ok(api) => Option.Some(api),
+        Result.Err(_) => Option.None,
+    }
+}
+
+priv unsafe fn lookup_drivers(library: &Library): Result<DriverApi, UsbError> {
+    let capability = symbol(library, "libusb_has_capability")? as c fn(u32): i32
+    if capability(0x0101) == 0 {
+        return Result.Err(UsbError.Unsupported)
+    }
+    Result.Ok(DriverApi {
+        active: symbol(library, "libusb_kernel_driver_active")? as DeviceInterface,
+        detach: symbol(library, "libusb_detach_kernel_driver")? as DeviceInterface,
+        attach: symbol(library, "libusb_attach_kernel_driver")? as DeviceInterface,
+    })
+}
+
+DeviceHandle {
+    /// Query whether a kernel driver is active on a Linux interface.
+    /// This operation is read-only and returns Unsupported elsewhere.
+    ///
+    /// ```
+    /// # use usb
+    /// fn inspect(device: &usb.DeviceHandle): Result<bool, usb.UsbError> {
+    ///     device.kernel_driver_active(0)
+    /// }
+    /// ```
+    fn kernel_driver_active(&self, iface: u8): Result<bool, UsbError> {
+        let api = self.context.drivers orelse return Result.Err(UsbError.Unsupported)
+        match unsafe { (api.active)(self.handle, iface as i32) } {
+            0 => Result.Ok(false),
+            1 => Result.Ok(true),
+            code => Result.Err(reported(code)),
+        }
+    }
+
+    /// Explicitly detach an active driver so this handle can claim the
+    /// interface. This changes host driver state and should only be used
+    /// on the intended device. Returns false if no detach was needed.
+    /// Drop attempts restoration after releasing any claims.
+    ///
+    /// ```
+    /// # use usb
+    /// fn detach_requested_driver(device: &mut usb.DeviceHandle, iface: u8): Result<bool, usb.UsbError> {
+    ///     device.detach_kernel_driver(iface)
+    /// }
+    /// ```
+    fn detach_kernel_driver(&mut self, iface: u8): Result<bool, UsbError> {
+        let api = self.context.drivers orelse return Result.Err(UsbError.Unsupported)
+        if self.claimed.contains(&iface) {
+            return Result.Err(UsbError.Busy)
+        }
+        if self.detached.contains(&iface) || !self.kernel_driver_active(iface)? {
+            return Result.Ok(false)
+        }
+        success(unsafe { (api.detach)(self.handle, iface as i32) })?
+        self.detached.insert(iface)
+        Result.Ok(true)
+    }
+
+    /// Restore a driver detached by this handle. Release the interface
+    /// before calling. False means this handle didn't detach a driver on
+    /// that interface; it never binds an unrelated driver.
+    ///
+    /// ```
+    /// # use usb
+    /// fn restore(device: &mut usb.DeviceHandle, iface: u8): Result<bool, usb.UsbError> {
+    ///     device.reattach_kernel_driver(iface)
+    /// }
+    /// ```
+    fn reattach_kernel_driver(&mut self, iface: u8): Result<bool, UsbError> {
+        let api = self.context.drivers orelse return Result.Err(UsbError.Unsupported)
+        if !self.detached.contains(&iface) {
+            return Result.Ok(false)
+        }
+        if self.claimed.contains(&iface) {
+            return Result.Err(UsbError.Busy)
+        }
+        success(unsafe { (api.attach)(self.handle, iface as i32) })?
+        self.detached.remove(&iface)
+        Result.Ok(true)
+    }
+}

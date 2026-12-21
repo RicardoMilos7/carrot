@@ -9,8 +9,10 @@ the peer may already have accepted the message.
   multiple quoted display-name words, nested comments, and SMTP IPv4/IPv6
   address literals. Quoted and UTF-8 local parts are supported; sending
   UTF-8 locals requires SMTPUTF8. Comment text is not copied into the envelope
-  or headers. Lists, groups, obsolete source routes, raw folded lines, and
-  automatic Unicode-to-IDNA domain conversion are not supported. See RFC
+  or headers. Use `parse_address_list` to parse a list with group labels,
+  including empty groups. Only mailbox members can be SMTP recipients.
+  Obsolete source routes, raw folded lines, and automatic Unicode-to-IDNA
+  domain conversion are not supported. See RFC
   [5322 §3.4](https://www.rfc-editor.org/rfc/rfc5322.html#section-3.4) and
   [5321 §4.1.3](https://www.rfc-editor.org/rfc/rfc5321.html#section-4.1.3).
 - `Message.new` starts with plain text and a subject. Add HTML, binary files,

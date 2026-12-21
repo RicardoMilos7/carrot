@@ -38,7 +38,9 @@ The default libraries are `libSDL3.so.0`, `libSDL3.0.dylib`, and the Windows
 system `SDL3.dll`. For another installation use `unsafe Session.open_path`
 with a trusted absolute path. The private raw declarations were generated
 with `sh packages/sdl3/bindings/regenerate.sh` from the reviewed SDL 3.2 ABI. CI or maintainers with the native development headers can run
-`cc -std=c11 -fsyntax-only packages/sdl3/tests/layout.c`.
+`cc -std=c11 -fsyntax-only packages/sdl3/tests/layout.c`. The Carrot test compares all fields of the mapped
+ABI types. The C fixture checks every SDL 3.2 event union arm,
+including events not exposed by the wrapper.
 
 Run `carrot test packages/sdl3` for the layout checks and
 `carrot run packages/sdl3/examples/dummy.ct -- /absolute/path/to/SDL3`

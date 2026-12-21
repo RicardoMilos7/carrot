@@ -14,12 +14,15 @@ and socket paths from portable buffered transport.
   it. `Transfer.zero_copy` is true only when every transferred byte took
   the native path and at least one byte transferred.
 - **ZC3. File-to-socket.** `send_file` is portable and uses the stream's
-  readiness behavior. `send_file_kernel` requests Linux sendfile; it
-  handles socket backpressure via the reactor and uses the provided deadline
-  for native readiness waits. Native source-disk I/O can still block a
-  worker. SIGPIPE protection changes the calling thread's mask only and
-  preserves preexisting pending signals. Unsupported native transfer uses
-  the portable path and its normal stream timeouts.
+  readiness behavior. `send_file_kernel` requests native Linux or Darwin
+  sendfile and honors the provided deadline for socket readiness waits.
+  Progress reported with Darwin interruption or backpressure advances the
+  range before retrying. Native source-disk I/O can still block a worker.
+  Linux SIGPIPE protection preserves preexisting pending signals and
+  changes only the calling thread's mask. Darwin enables the socket's
+  SO_NOSIGPIPE option. Unsupported native transfer uses the portable path
+  and its normal stream timeouts. Zero-copy here refers to avoiding a
+  userspace payload copy, not the kernel's internal implementation.
 - **ZC4. Whole-file clone.** `clone_file` tries Linux FICLONE when enabled.
   Unsupported filesystems and other hosts use bounded buffered copying.
   The source must be a stable regular file. Only file content is copied.
@@ -41,7 +44,7 @@ and socket paths from portable buffered transport.
   short progress. Filesystem work can still block. On other targets the
   pipe constructor rejects with Unsupported; no buffered tee can preserve
   its non-consuming semantics.
-- **ZC6. Not shipped.** Native macOS/Windows socket transfers, native
+- **ZC6. Not shipped.** Native Windows socket transfer, native
   data-only macOS clones, and Windows filesystem clones remain follow-ups.
 
 Verification: `carrot test packages/zerocopy` and the release variant cover

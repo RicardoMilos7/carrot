@@ -23,5 +23,7 @@ wire format is promised; the hashes are reproducible, not keyed or
 designed for hostile inputs.
 
 Verification: `carrot test packages/probabilistic` exercises the standard
-xxHash64 empty-string vector, exact bit/register/counter entries, merge
-compatibility and empirical errors on a deterministic byte-key corpus.
+xxHash64 empty-string vector, exact bit/register/counter payloads for a
+mixed UTF-8/embedded-NUL/long-key corpus generated with the reference
+libxxhash XXH64 implementation, merge compatibility/rollback, and
+empirical Bloom and HyperLogLog errors across three seeded corpora.

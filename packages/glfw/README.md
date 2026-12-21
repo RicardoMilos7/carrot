@@ -71,3 +71,8 @@ cannot close. It passes with Linux Xvfb and Mesa lavapipe, a software Vulkan
 driver. Native macOS/Windows presentation and physical GPUs are separate
 verification. On macOS, the loader and instance also need the platform's
 Vulkan portability configuration.
+
+For a layout-only check against an installed compatible C SDK, compile
+`cc -std=c17 -fsyntax-only packages/glfw/tests/null_reference.c` with the SDK's
+include directory. The corresponding Carrot test checks the same sizes,
+alignments, and field offsets for all covered types.

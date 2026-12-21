@@ -1,32 +1,96 @@
 // Generates the golden PNG using only the upstream 5.5 C API.
 #include <stddef.h>
 #include <raylib.h>
-_Static_assert(sizeof(Color) == 4, "Color ABI");
-_Static_assert(sizeof(Vector2) == 8, "Vector2 ABI");
-_Static_assert(sizeof(Vector3) == 12, "Vector3 ABI");
-_Static_assert(sizeof(Vector4) == 16, "Vector4 ABI");
-_Static_assert(sizeof(Rectangle) == 16, "Rectangle ABI");
-_Static_assert(sizeof(Camera2D) == 24, "Camera2D ABI");
-_Static_assert(sizeof(Camera3D) == 44, "Camera3D ABI");
-_Static_assert(sizeof(Image) == 24, "Image ABI");
-_Static_assert(sizeof(Texture2D) == 20, "Texture2D ABI");
-_Static_assert(sizeof(Font) == 48, "Font ABI");
-_Static_assert(sizeof(Mesh) == 120, "Mesh ABI");
-_Static_assert(sizeof(Model) == 120, "Model ABI");
-_Static_assert(sizeof(Sound) == 40, "Sound ABI");
-_Static_assert(offsetof(Color, a) == 3, "Color.a ABI");
-_Static_assert(offsetof(Vector2, y) == 4, "Vector2.y ABI");
-_Static_assert(offsetof(Vector3, z) == 8, "Vector3.z ABI");
-_Static_assert(offsetof(Vector4, w) == 12, "Vector4.w ABI");
-_Static_assert(offsetof(Rectangle, height) == 12, "Rectangle.height ABI");
-_Static_assert(offsetof(Camera2D, zoom) == 20, "Camera2D.zoom ABI");
-_Static_assert(offsetof(Camera3D, projection) == 40, "Camera3D.projection ABI");
-_Static_assert(offsetof(Image, width) == 8, "Image.width ABI");
-_Static_assert(offsetof(Texture2D, format) == 16, "Texture2D.format ABI");
-_Static_assert(offsetof(Font, recs) == 32, "Font.recs ABI");
-_Static_assert(offsetof(Mesh, vboId) == 112, "Mesh.vboId ABI");
-_Static_assert(offsetof(Model, bindPose) == 112, "Model.bindPose ABI");
-_Static_assert(offsetof(Sound, frameCount) == 32, "Sound.frameCount ABI");
+
+/* Mirror the Carrot layout test against the actual upstream header. */
+#define LAYOUT(t, s, a) _Static_assert(sizeof(t) == s && _Alignof(t) == a, #t " ABI")
+#define FIELD(t, f, o) _Static_assert(offsetof(t, f) == o, #t "." #f " offset")
+LAYOUT(Color, 4, 1);
+FIELD(Color, r, 0);
+FIELD(Color, g, 1);
+FIELD(Color, b, 2);
+FIELD(Color, a, 3);
+LAYOUT(Vector2, 8, 4);
+FIELD(Vector2, x, 0);
+FIELD(Vector2, y, 4);
+LAYOUT(Vector3, 12, 4);
+FIELD(Vector3, x, 0);
+FIELD(Vector3, y, 4);
+FIELD(Vector3, z, 8);
+LAYOUT(Vector4, 16, 4);
+FIELD(Vector4, x, 0);
+FIELD(Vector4, y, 4);
+FIELD(Vector4, z, 8);
+FIELD(Vector4, w, 12);
+LAYOUT(Rectangle, 16, 4);
+FIELD(Rectangle, x, 0);
+FIELD(Rectangle, y, 4);
+FIELD(Rectangle, width, 8);
+FIELD(Rectangle, height, 12);
+LAYOUT(Camera2D, 24, 4);
+FIELD(Camera2D, offset, 0);
+FIELD(Camera2D, target, 8);
+FIELD(Camera2D, rotation, 16);
+FIELD(Camera2D, zoom, 20);
+LAYOUT(Camera3D, 44, 4);
+FIELD(Camera3D, position, 0);
+FIELD(Camera3D, target, 12);
+FIELD(Camera3D, up, 24);
+FIELD(Camera3D, fovy, 36);
+FIELD(Camera3D, projection, 40);
+LAYOUT(Image, 24, 8);
+FIELD(Image, data, 0);
+FIELD(Image, width, 8);
+FIELD(Image, height, 12);
+FIELD(Image, mipmaps, 16);
+FIELD(Image, format, 20);
+LAYOUT(Texture2D, 20, 4);
+FIELD(Texture2D, id, 0);
+FIELD(Texture2D, width, 4);
+FIELD(Texture2D, height, 8);
+FIELD(Texture2D, mipmaps, 12);
+FIELD(Texture2D, format, 16);
+LAYOUT(Font, 48, 8);
+FIELD(Font, baseSize, 0);
+FIELD(Font, glyphCount, 4);
+FIELD(Font, glyphPadding, 8);
+FIELD(Font, texture, 12);
+FIELD(Font, recs, 32);
+FIELD(Font, glyphs, 40);
+LAYOUT(Mesh, 120, 8);
+FIELD(Mesh, vertexCount, 0);
+FIELD(Mesh, triangleCount, 4);
+FIELD(Mesh, vertices, 8);
+FIELD(Mesh, texcoords, 16);
+FIELD(Mesh, texcoords2, 24);
+FIELD(Mesh, normals, 32);
+FIELD(Mesh, tangents, 40);
+FIELD(Mesh, colors, 48);
+FIELD(Mesh, indices, 56);
+FIELD(Mesh, animVertices, 64);
+FIELD(Mesh, animNormals, 72);
+FIELD(Mesh, boneIds, 80);
+FIELD(Mesh, boneWeights, 88);
+FIELD(Mesh, boneMatrices, 96);
+FIELD(Mesh, boneCount, 104);
+FIELD(Mesh, vaoId, 108);
+FIELD(Mesh, vboId, 112);
+LAYOUT(Model, 120, 8);
+FIELD(Model, transform, 0);
+FIELD(Model, meshCount, 64);
+FIELD(Model, materialCount, 68);
+FIELD(Model, meshes, 72);
+FIELD(Model, materials, 80);
+FIELD(Model, meshMaterial, 88);
+FIELD(Model, boneCount, 96);
+FIELD(Model, bones, 104);
+FIELD(Model, bindPose, 112);
+LAYOUT(Sound, 40, 8);
+FIELD(Sound, stream, 0);
+FIELD(Sound, frameCount, 32);
+#undef FIELD
+#undef LAYOUT
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     Camera2D camera = {{4.0f, 6.0f}, {2.0f, -1.0f}, 0.0f, 2.0f};

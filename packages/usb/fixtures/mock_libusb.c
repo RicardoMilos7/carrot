@@ -70,6 +70,16 @@ int mock_hotplug_entered(void) { return atomic_load(&hotplug_enters); }
 void mock_allow_transfer(void) { atomic_store(&issued, 1); }
 static void *devices[] = {&device, 0};
 
+static int driver_capable, driver_attached, driver_detached, driver_retry, driver_restorations;
+void mock_driver_reset(int mode) {
+    if (claimed || driver_detached) abort();
+    driver_capable = mode != 0;
+    driver_attached = mode == 1 || mode == 3;
+    driver_retry = mode == 3;
+    driver_restorations = 0;
+}
+int mock_driver_restored(void) { return driver_restorations; }
+
 int libusb_init(void **out) { *out = &context; return 0; }
 void libusb_exit(void *ctx) {
     if (ctx != &context || callback != NULL || iso_active != NULL) abort();
@@ -86,8 +96,8 @@ uint8_t libusb_get_bus_number(void *dev) { if (removing) abort(); return dev == 
 uint8_t libusb_get_device_address(void *dev) { return dev == &device ? 2 : 0; }
 int libusb_get_device_speed(void *dev) { return dev == &device ? 3 : 0; }
 int libusb_open(void *dev, void **out) { if (dev != &device) return -4; *out = &handle; return 0; }
-void libusb_close(void *h) { (void)h; if (iso_active) abort(); }
-int libusb_claim_interface(void *h, int iface) { if (h != &handle || iface != 0) return -5; claimed = 1; return 0; }
+void libusb_close(void *h) { (void)h; if (iso_active || driver_detached || claimed) abort(); }
+int libusb_claim_interface(void *h, int iface) { if (h != &handle || iface != 0) return -5; if (driver_attached) return -6; claimed = 1; return 0; }
 int libusb_release_interface(void *h, int iface) { if (h != &handle || iface != 0 || !claimed) return -5; claimed = 0; return 0; }
 int libusb_set_configuration(void *h, int value) { return h == &handle && value == 1 ? 0 : -2; }
 int libusb_set_interface_alt_setting(void *h, int iface, int alt) { return h == &handle && iface == 0 && alt == 1 && claimed ? 0 : -5; }
@@ -116,7 +126,38 @@ int libusb_interrupt_transfer(void *h, uint8_t ep, uint8_t *data, int len, int *
 
 
 int libusb_has_capability(uint32_t cap) {
+    if (cap == 0x0101) return driver_capable;
     return cap == 1 && atomic_load(&hotplug_mode) != 1;
+}
+
+int libusb_kernel_driver_active(void *h, int iface) {
+    if (h != &handle || iface != 0) return -2;
+    if (!driver_capable) return -12;
+    return driver_attached;
+}
+
+int libusb_detach_kernel_driver(void *h, int iface) {
+    if (h != &handle || iface != 0) return -2;
+    if (!driver_capable) return -12;
+    if (!driver_attached) return -5;
+    if (claimed) abort();
+    driver_attached = 0;
+    driver_detached = 1;
+    return 0;
+}
+
+int libusb_attach_kernel_driver(void *h, int iface) {
+    if (h != &handle || iface != 0) return -2;
+    if (!driver_capable) return -12;
+    if (!driver_detached || claimed) abort();
+    if (driver_retry) {
+        driver_retry = 0;
+        return -6;
+    }
+    driver_attached = 1;
+    driver_detached = 0;
+    driver_restorations++;
+    return 0;
 }
 
 int libusb_hotplug_register_callback(void *ctx, int events, int flags, int vendor, int product,

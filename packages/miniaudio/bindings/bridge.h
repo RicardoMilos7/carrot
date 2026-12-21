@@ -13,12 +13,18 @@ typedef struct cma_player cma_player;
 typedef struct cma_capture cma_capture;
 CMA_EXPORT int32_t cma_abi(void);
 CMA_EXPORT const char *cma_error(int32_t status);
+CMA_EXPORT const char *cma_error_name(int32_t status);
 CMA_EXPORT int32_t cma_decode_f32(const void *source, size_t source_size, uint32_t channels, uint32_t rate,
                                  float *output, uint64_t capacity_frames, uint64_t *read_frames);
 CMA_EXPORT int32_t cma_encode_wav_f32(const float *pcm, uint64_t frames, uint32_t channels, uint32_t rate,
                                      uint8_t *output, size_t capacity_bytes, size_t *written_bytes);
 CMA_EXPORT int32_t cma_encode_flac_pcm16(const int16_t *pcm, uint64_t frames, uint32_t channels, uint32_t rate,
                                         uint8_t *output, size_t capacity_bytes, size_t *written_bytes);
+CMA_EXPORT int32_t cma_convert_f32(const float *pcm, uint64_t frames, uint32_t src_channels, uint32_t src_rate,
+                                   float *output, uint64_t capacity_frames, uint32_t dst_channels, uint32_t dst_rate,
+                                   uint64_t *written_frames);
+CMA_EXPORT int32_t cma_filter_f32(const float *pcm, uint64_t frames, uint32_t channels, uint32_t rate,
+                                  float *output, uint8_t high_pass, double cutoff, double q);
 CMA_EXPORT int32_t cma_play_f32(const float *pcm, uint64_t frames, uint32_t channels, uint32_t rate,
                                uint8_t null_backend, cma_player **output);
 CMA_EXPORT uint64_t cma_frames_played(const cma_player *player);

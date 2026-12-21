@@ -1,5 +1,7 @@
 //! Borrow-checked dense windows over caller-owned storage.
 
+priv use std.alloc.Allocator
+
 priv use matrix.{BlasError, Layout, Matrix}
 
 priv fn checked_end(layout: Layout, start: usize, len: usize): Result<usize, BlasError> {
@@ -95,21 +97,24 @@ ReadStorage<[T]> {
         MatrixView<T>.from_slice(next, self.storage, offset)
     }
 
-    /// Borrows the physical span of the window, including interior padding.
-    /// Use `get` to access only logical elements.
+    priv unsafe fn pointer(&self): CPtr<T> {
+        (&self.storage[0]) as CPtr<T>
+    }
+}
+
+ReadStorage<[T]> where T: Clone {
+    /// Copies the physical span of the window, including interior padding.
+    /// This does not expose a mutable slice of the borrowed owner; use
+    /// `get` for direct, zero-copy reads of logical elements.
     ///
     /// ```carrot
     /// use blas.{Layout, MatrixView, Order}
     /// let cells = [1, 99, 2, 98]
     /// let read = MatrixView<i32>.from_slice(Layout.new(2, 1, 2, Order.RowMajor).unwrap(), cells[0..4]).unwrap()
-    /// assert_eq(read.storage().to_list(), List.from([1, 99, 2]))
+    /// assert_eq(read.copy_storage(), List.from([1, 99, 2]))
     /// ```
-    fn storage(&self): [T] {
-        self.storage
-    }
-
-    priv unsafe fn pointer(&self): CPtr<T> {
-        (&self.storage[0]) as CPtr<T>
+    fn copy_storage(&self): List<T> {
+        self.storage.to_list()
     }
 }
 
@@ -133,7 +138,7 @@ ReadStorage<[T]> where T: Copy {
     }
 }
 
-/// A checked mutable matrix window that exclusively borrows its List.
+/// A checked mutable matrix window that exclusively borrows a List or array.
 /// No elements are copied and any writes update the caller's backing buffer.
 ///
 /// ```carrot
@@ -143,7 +148,17 @@ ReadStorage<[T]> where T: Copy {
 /// assert(edit.set(0, 0, 7))
 /// assert_eq(cells, List.from([99, 7, 5, 98]))
 /// ```
-type MatrixViewMut<T> = WriteStorage<&mut List<T>>
+///
+/// The view cannot outlive its owner:
+///
+/// ```carrot compile_fail E0122
+/// use blas.{Layout, MatrixViewMut}
+/// fn invalid(): MatrixViewMut<i32> {
+///     let mut local = [1, 2]
+///     MatrixViewMut<i32>.from_array(Layout.compact(2, 1).unwrap(), &mut local).unwrap()
+/// }
+/// ```
+type MatrixViewMut<T> = WriteStorage<T, Option<&mut T>>
 
 /// Storage-generic representation of `MatrixViewMut`; the mutable borrow
 /// keeps owner access and resizing disallowed while a window is in use.
@@ -155,13 +170,16 @@ type MatrixViewMut<T> = WriteStorage<&mut List<T>>
 /// assert(edit.set(0, 1, 8))
 /// assert_eq(cells[1], 8)
 /// ```
-struct WriteStorage<S> {
+struct WriteStorage<T, S> {
     priv layout: Layout,
-    priv storage: S,
-    priv start: usize,
+    // Both fields describe the same start. The private pointer spans only
+    // validated cells in the original allocation; the anchor is a compiler
+    // loan of that allocation, keeping this window second-class and exclusive.
+    priv pointer: CPtr<T>,
+    priv anchor: S,
 }
 
-WriteStorage<&mut List<T>> {
+MatrixViewMut<T> {
     /// Exclusively borrows a List window at a physical element offset.
     /// An offset or stride that would extend past the List is a range error.
     ///
@@ -169,11 +187,52 @@ WriteStorage<&mut List<T>> {
     /// use blas.{Layout, MatrixViewMut}
     /// let mut cells = List.from([3, 4, 5])
     /// let edit = MatrixViewMut<i32>.from_list(Layout.compact(1, 2).unwrap(), &mut cells, 1).unwrap()
-    /// assert_eq(edit.as_read().storage().to_list(), List.from([4, 5]))
+    /// assert_eq(edit.as_read().copy_storage(), List.from([4, 5]))
     /// ```
-    fn from_list(layout: Layout, storage: &mut List<T>, start: usize = 0): Result<MatrixViewMut<T>, BlasError> {
-        let _ = checked_end(layout, start, storage.len())?
-        Result.Ok(WriteStorage { layout, storage: &mut *storage, start })
+    fn from_list<A: Allocator>(
+        layout: Layout,
+        storage: &mut List<T, A>,
+        start: usize = 0,
+    ): Result<MatrixViewMut<T>, BlasError> {
+        let end = checked_end(layout, start, storage.len())?
+        let pointer = unsafe {
+            if end == start {
+                CPtr<T>.null()
+            } else {
+                (&mut storage[start]) as CPtr<T>
+            }
+        }
+        let anchor: Option<&mut T> = if end == start { Option.None } else { storage.get_mut(start) }
+        Result.Ok(unsafe { WriteStorage { layout, pointer, anchor } })
+    }
+
+    /// Exclusively borrows a checked window over a fixed-size array.
+    /// The leading dimension and start are measured in elements, not bytes.
+    ///
+    /// ```carrot
+    /// use blas.{Layout, MatrixViewMut, Order}
+    /// let mut cells = [99, 1, 2, 98, 3, 4]
+    /// let layout = Layout.new(2, 2, 3, Order.RowMajor).unwrap()
+    /// let mut window = MatrixViewMut<i32>.from_array(layout, &mut cells, 1).unwrap()
+    /// assert(window.set(1, 0, 7))
+    /// assert_eq(cells[4], 7)
+    /// assert_eq(cells[3], 98)
+    /// ```
+    fn from_array<const N: usize>(
+        layout: Layout,
+        storage: &mut [T; N],
+        start: usize = 0,
+    ): Result<MatrixViewMut<T>, BlasError> {
+        let end = checked_end(layout, start, N)?
+        let pointer = unsafe {
+            if end == start {
+                CPtr<T>.null()
+            } else {
+                (&mut storage[start]) as CPtr<T>
+            }
+        }
+        let anchor: Option<&mut T> = if end == start { Option.None } else { Option.Some(&mut storage[start]) }
+        Result.Ok(unsafe { WriteStorage { layout, pointer, anchor } })
     }
 
     /// Returns the stored order, logical shape, and physical leading dimension.
@@ -199,9 +258,8 @@ WriteStorage<&mut List<T>> {
     /// assert_eq(read.get(1, 0), Option.Some(4))
     /// ```
     fn as_read(&self): MatrixView<T> {
-        let start = self.start
-        let end = start + self.layout.required()
-        ReadStorage { layout: self.layout, storage: self.storage.as_slice()[start..end] }
+        // Carrot ties this raw-backed read slice to the borrow of self.
+        ReadStorage { layout: self.layout, storage: unsafe { __slice_raw(self.pointer, self.layout.required()) } }
     }
 
     /// Exclusively reborrows a logical rectangle of this window. Padding and
@@ -217,15 +275,29 @@ WriteStorage<&mut List<T>> {
     /// ```
     fn submatrix(&mut self, row: usize, col: usize, rows: usize, cols: usize): Result<MatrixViewMut<T>, BlasError> {
         let (next, offset) = region(self.layout, row, col, rows, cols)?
-        Result.Ok(WriteStorage { layout: next, storage: &mut *self.storage, start: self.start + offset })
+        let empty = next.required() == 0
+        let pointer = unsafe {
+            if empty {
+                CPtr<T>.null()
+            } else {
+                self.pointer + offset
+            }
+        }
+        // Keep the reborrow rooted in self, rather than in a copied raw pointer.
+        let anchor: Option<&mut T> = if empty {
+            Option.None
+        } else {
+            Option.Some(unsafe { &mut *(self.pointer + offset) })
+        }
+        Result.Ok(unsafe { WriteStorage { layout: next, pointer, anchor } })
     }
 
     priv unsafe fn pointer_mut(&mut self): CPtr<T> {
-        (&mut self.storage[self.start]) as CPtr<T>
+        self.pointer
     }
 }
 
-WriteStorage<&mut List<T>> where T: Copy {
+MatrixViewMut<T> where T: Copy {
     /// Reads a logical element, returning `Option.None` outside the window.
     ///
     /// ```carrot
@@ -236,7 +308,7 @@ WriteStorage<&mut List<T>> where T: Copy {
     /// ```
     fn get(&self, row: usize, col: usize): Option<T> {
         if let Option.Some(at) = self.layout.offset(row, col) {
-            Option.Some(self.storage[self.start + at])
+            Option.Some(unsafe { *(self.pointer + at) })
         } else {
             Option.None
         }
@@ -255,7 +327,7 @@ WriteStorage<&mut List<T>> where T: Copy {
     /// ```
     fn set(&mut self, row: usize, col: usize, value: T): bool {
         if let Option.Some(at) = self.layout.offset(row, col) {
-            self.storage[self.start + at] = value
+            unsafe { *(self.pointer + at) = value }
             true
         } else {
             false
@@ -287,6 +359,6 @@ Matrix<T> {
     /// assert_eq(matrix.get(1, 0), Option.Some(8))
     /// ```
     fn view_mut(&mut self): MatrixViewMut<T> {
-        WriteStorage { layout: self.layout, storage: &mut self.storage, start: 0 }
+        MatrixViewMut<T>.from_list(self.layout, &mut self.storage).unwrap()
     }
 }

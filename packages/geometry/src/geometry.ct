@@ -5,6 +5,7 @@ use primitives.{
     IntPoint,
     Point2,
     Point3,
+    Polygon,
     Rect,
     Segment2,
     Segment3,

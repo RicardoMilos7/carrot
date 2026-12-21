@@ -104,6 +104,7 @@ tests/
                        (logins with known password hashes, the extended protocol and its statement cache, result sets,
                        and errors); needs the SQLite library (`libsqlite3-dev`); the live tests against real servers
                        are `tests/db_live/` and run by `carrot_test_driver check_databases`
+                       `bad_snapshot_sql` rejects a raw query naming a column outside its migrated schema (E0222).
   target_typing/       target-typed initializers `.name`, `.name(args)`, and `.{ ... }`, whose type is the expected type
                        of their position (spec/target-typing.md): run and compile-fail programs
   edition2027/         edition 2027's reference parameters (spec/reference-parameters.md, BP1-BP14): `x: T` owns, `&T` and

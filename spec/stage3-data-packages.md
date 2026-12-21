@@ -37,7 +37,11 @@ absolute-tolerance fixtures are not a relative error guarantee near zero.
 Geometry orientation of i32 coordinates is exact via i128. Other
 predicates use finite binary64 coordinates and no global tolerance.
 Intersection includes boundary contact. The hull excludes repeated
-closing and intermediate collinear vertices. Point indexes use balanced
+closing and intermediate collinear vertices. Owned polygons normalize
+a repeated closing vertex and support containment, filled distance,
+segment contact and ring overlap. Their fill is even-odd; signed area
+remains algebraic. Segment-rectangle and 3D segment-point predicates
+include degenerate endpoints. Point indexes use balanced
 k-d or quadrant subdivision; the packed R-tree indexes rectangles.
 All keep stable application IDs, support insert/remove and rebuild once
 after a batch of mutations. Range results are sorted by ID; nearest
@@ -60,14 +64,20 @@ under ideal hashing. HyperLogLog uses max-register merges, low-range
 linear counting and a statistical error estimate; count-min sums
 nonnegative weights and rejects total overflow before editing counters.
 Neither arbitrary bit interchange nor a serialized sketch format is
-specified.
+specified. Source tests pin every output word, register and counter for
+reference-libxxhash UTF-8, embedded-NUL and long keys after merging.
+Three seeded permutations vary the empirical Bloom occupancy and HLL error
+checks; fixed payload and rollback checks are exact.
 
 ## D3N5. Geographic positions and projections (#1310)
 
-Coordinates reject out-of-range degrees. Distances use either the IUGG
-mean sphere or WGS84 Vincenty inverse, which explicitly fails to converge
-for some nearly antipodal inputs. Spherical bounds can wrap across the
-date line. Geohashes decode to rectangular cells. Web Mercator is limited
+Coordinates reject out-of-range degrees. `distance` defaults to the WGS84
+Vincenty inverse, which explicitly fails to converge for some nearly antipodal
+inputs. The IUGG mean sphere is an opt-in model; no silent approximation is
+used. Spherical bounds can wrap across the date line and include equivalent
+±180° meridian coordinates. Geohashes decode to rectangular cells.
+Named airport and city distance controls compare with PROJ's WGS84 geodesics
+to within 0.02 m. Web Mercator is limited
 to the square tile world, and UTM uses WGS84 with Norway and Svalbard zones.
 UTM is a truncated series for ordinary in-zone locations, not a
 survey-grade guarantee. Tests allow a 2e-6 degree round-trip envelope on the
@@ -89,9 +99,10 @@ WCAG contrast accepts opaque colors only. Palettes use HSL hue spacing.
 SVG charts render line, bar, scatter, histogram, and pie with self-contained
 numeric geometry and XML-escaped text. Standalone XML has fixed render
 ordering and rounded coordinates; there is no PNG conversion or remote
-asset dependency. Histogram upper-edge membership follows D3N2. Chart
-viewport and data sizes are bounded, and plot layout does not automatically
-paginate long legends.
+asset dependency. Histogram upper-edge membership follows D3N2 and
+nonrepresentable bin centers are rejected. Chart viewport and data sizes
+are bounded. Legend rows fit vertically and do not paginate or automatically
+wrap long labels. Axes can render scientific notation for subnormal values.
 
 ## D3N7. Verification
 

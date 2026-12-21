@@ -554,3 +554,178 @@ test "deterministic distinct estimates, false positives and count-min merges" {
         assert(((actual - i - 3) as f64) <= a.expected_error())?
     }
 }
+
+test "independently generated sketch payloads match every word, register and counter" {
+    // The pinned oracle hashes raw UTF-8/byte inputs using the reference
+    // libxxhash XXH64 API, then applies the documented layout in Python.
+    let keys = [
+        "",
+        "stage 3",
+        "café",
+        "work\0bench",
+        "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "stage 3",
+    ]
+    let mut bloom = Bloom.with_shape(77, 5)?
+    let mut bloom_right = Bloom.with_shape(77, 5)?
+    let mut hll = HyperLogLog.new(5)?
+    let mut hll_right = HyperLogLog.new(5)?
+    let mut counts = CountMin.with_shape(11, 4)?
+    let mut counts_right = CountMin.with_shape(11, 4)?
+    for i in 0..keys.len() {
+        let key = keys[i].as_bytes()
+        if i % 2 == 0 {
+            bloom.insert(key)
+            hll.insert(key)
+            counts.add(key, (i as u64) + 1)?
+        } else {
+            bloom_right.insert(key)
+            hll_right.insert(key)
+            counts_right.add(key, (i as u64) + 1)?
+        }
+    }
+    bloom.merge(&bloom_right)?
+    hll.merge(&hll_right)?
+    counts.merge(&counts_right)?
+    let words: [u64; 2] = [0xb030081e20a02ae8, 0x1508]
+    let ranks: [u8; 32] = [
+        2,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        2,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+    ]
+    let counters: [u64; 44] = [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        10,
+        8,
+        3,
+        0,
+        0,
+        3,
+        0,
+        1,
+        8,
+        5,
+        0,
+        0,
+        4,
+        0,
+        0,
+        0,
+        0,
+        12,
+        5,
+        0,
+        4,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        4,
+        0,
+        0,
+        0,
+        4,
+        0,
+        0,
+        0,
+        5,
+        8,
+        0,
+    ]
+    assert_eq(bloom.size_bytes(), 16)?
+    assert_eq(hll.size_bytes(), 32)?
+    assert_eq(counts.size_bytes(), 352)?
+    for i in 0..words.len() {
+        assert_eq(bloom.words()[i], words[i])?
+    }
+    for i in 0..ranks.len() {
+        assert_eq(hll.registers()[i], ranks[i])?
+    }
+    for i in 0..counters.len() {
+        assert_eq(counts.counters()[i], counters[i])?
+    }
+    assert_eq(counts.total(), 21)?
+    assert_eq(counts.estimate("stage 3".as_bytes()), 8)?
+    assert(hll.merge(&HyperLogLog.new(6)?).is_err())?
+    assert(counts.merge(&CountMin.with_shape(22, 2)?).is_err())?
+    let mut overflow = CountMin.with_shape(11, 4)?
+    overflow.add("large".as_bytes(), u64.MAX)?
+    assert(counts.merge(&overflow).is_err())?
+    assert_eq(counts.total(), 21)?
+    for i in 0..counters.len() {
+        assert_eq(counts.counters()[i], counters[i])?
+    }
+}
+
+priv fn shuffled_key(index: u64, seed: u64): [u8; 8] {
+    // SplitMix permutation, not a random-number service. Each fixed seed
+    // yields distinct, byte-diverse keys without relying on process RNG.
+    let mut n = index.wrapping_add(seed)
+    n = (n ^ (n >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    n = (n ^ (n >> 27)).wrapping_mul(0x94d049bb133111eb)
+    (n ^ (n >> 31)).to_le_bytes()
+}
+
+test "three seeded corpora stay within Bloom and HyperLogLog statistical tolerances" {
+    for seed in [42 as u64, 0x08ca4de578916123, 0xffcdaaef407306c9] {
+        let mut bloom = Bloom.new(2000, 0.015)?
+        let mut hll = HyperLogLog.new(11)?
+        for i in 0 as u64..20000 {
+            let bytes = shuffled_key(i, seed)
+            hll.insert(bytes[0..8])
+            if i < 2000 {
+                bloom.insert(bytes[0..8])
+            }
+        }
+        let mut false_positives: usize = 0
+        for i in 0 as u64..20000 {
+            let bytes = shuffled_key(i, seed)
+            let present = bloom.contains(bytes[0..8])
+            if i < 2000 {
+                assert(present)?
+            } else if present {
+                false_positives += 1
+            }
+        }
+        let expected = bloom.expected_false_positive(2000)
+        let measured = (false_positives as f64) / 18000.0
+        assert((measured - expected).abs() < 0.006)?
+        assert(((hll.estimate() - 20000.0) / 20000.0).abs() < 3.0 * hll.expected_relative_error())?
+    }
+}

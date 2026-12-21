@@ -54,10 +54,12 @@ fn product(): Result<()> {
   convergence failure and native workspace allocation failure are distinct
   errors. Accelerate loads for CBLAS; LAPACKE requires a vendor library
   exporting the corresponding symbols.
-- `MatrixView<T>` borrows a slice. `MatrixViewMut<T>` borrows a List
-  exclusively. Both support checked, strided submatrices without copies
-  and retain the owner's stride. Use `gemm_view`, `potrf_view`, and
-  `potrs_view` (or their `_f32` forms) to compute on those windows directly.
+- `MatrixView<T>` borrows a slice. `MatrixViewMut<T>` exclusively borrows a
+  fixed-size array or List (including a custom allocator). Both support checked, strided submatrices without copies
+  and retain the owner's stride. CBLAS matrix operations and in-place
+  LAPACKE routines accept windows directly via `_view` / `_view_f32`
+  methods, for example `gemm_view`, `gesv_view`, and `gesdd_view`.
+  GETRF, GETRI, and determinant keep their consuming owned-factor API.
 - OpenBLAS exposes a process-wide thread setting. Consider setting one BLAS
   thread per concurrent Carrot task to avoid oversubscription. The unsafe
   setter requires that no other operation or thread-setting call is active.

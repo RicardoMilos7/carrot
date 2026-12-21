@@ -34,6 +34,16 @@ the context and its samples. Decode output is bounded and not returned
 partially on error. MP3 support is disabled. Upstream miniaudio handles FLAC
 decoding, and the optional libFLAC bridge adds in-memory PCM16 encoding.
 
+## Convert and filter PCM
+
+Audio.convert resamples and remixes bounded interleaved buffers without
+opening a device. Supply the output rate, channel count, and maximum
+frames. If the result would exceed that limit the whole call fails.
+Audio.filter offers second-order low-pass and high-pass processing on
+a complete buffer. Each filter call starts with fresh state; it is not
+a stateful streaming effect. The latest bridge reports the symbolic
+miniaudio status alongside its message and numeric value.
+
 ## Building the native bridge on Linux
 
 Obtain the trusted upstream `miniaudio.h` from release tag `0.11.23`.
@@ -80,3 +90,11 @@ builds and real audio devices are not verified here. Runtime defaults
 are `libcarrot_miniaudio.so`, `libcarrot_miniaudio.dylib`, and the Windows
 system `carrot_miniaudio.dll`. For an explicit authorized absolute
 library path use `unsafe Audio.open_path`.
+
+To verify in-memory DSP against the built bridge:
+
+    carrot run packages/miniaudio/examples/dsp.ct -- /tmp/libcarrot_miniaudio.so
+
+The example checks real mono/stereo mixing, upsampling and downsampling,
+DC response for both filters, nonstandard rate/size rounding, and a
+native status name on an insufficient output bound.

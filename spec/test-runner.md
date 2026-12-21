@@ -573,6 +573,8 @@ example is an ordinary program with no dispatcher to return an error.
   Override `shrink` for types with application-specific invariants. The property runner reports a failing case
   seed and a greedily reduced counterexample. It replays seeds saved in the source file's
   sibling `regressions/` directory before trying new cases, even when the run's `--seed` changes.
+  Case seed arithmetic wraps over the full `u64` range. Regression files accept zero and ignore lines
+  that do not contain a valid unsigned decimal seed.
   `tests/m10_test_runner/property_derived.ct` exercises reflection; `carrot_test_driver check_testing_features`
   checks a failing shrink and regression replay.
 - **Virtual time & deterministic exploration (#1224):** `#[virtual_time]` enabling instant virtual `Instant.now()` / `sleep` and `testing.advance(d)`; `#[deterministic(seed: n)]` with `--explore N`.

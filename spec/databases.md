@@ -244,7 +244,7 @@ routing keys by hash slot across a cluster are later steps (issue #556).
   code and `codeName: errmsg`.
 - **MG9.** `Config` is a `Connector`; a `Client` is a `Session` whose `reset` has nothing to undo.
 
-## Query builder, reflection decoding, and migrations (QB1-QB5)
+## Query builder, reflection decoding, and migrations (QB1-QB6)
 
 Stage 3, issue #603. Lives inside the existing `db` package (`use db`), layered directly on top of `db.Connection`.
 
@@ -282,6 +282,18 @@ Stage 3, issue #603. Lives inside the existing `db` package (`use db`), layered 
   `table<TAB>column` line per visible column, sorted by byte order and terminated by LF. The format has no
   row contents, column types, defaults, or credentials. Empty names, ASCII control bytes in names, duplicate
   pairs, and limits above 8,192 columns or 1 MiB are rejected.
+- **QB6.** `const QUERY: str = check_sql(snapshot, sql, dialect)` returns the statement byte for byte or emits
+  the compile-time panic diagnostic E0222 with a failing SQL byte position. `validate_sql` returns the equivalent
+  fallible result at runtime. Both use a local snapshot without querying a database or rewriting SQL. Identifiers
+  are resolved to visible snapshot tables, columns and explicit `AS` aliases; ambiguous unqualified columns and
+  references to later joins are rejected. Unquoted PostgreSQL names fold to lowercase; otherwise names are
+  matched exactly. The supported grammar is one `SELECT` from tables, including `INNER JOIN` or `LEFT JOIN`,
+  projections, arithmetic, comparisons, boolean expressions, `IS [NOT] NULL`, `IN (...)`, `LIKE`, grouping,
+  sorting and `LIMIT`; or `INSERT ... (columns) VALUES ...`, `UPDATE ... SET ...`, or `DELETE` with
+  dialect-appropriate `RETURNING`. SQL is limited to 16 KiB, 2,048 tokens, and 32 nested expression levels.
+  Comments, subqueries, CTEs, cross-schema names, window functions, non-listed functions and vendor-specific
+  syntax are refused; this is not a SQL engine, type checker, authorization layer, or statement preparation
+  replacement. Binding and executing still happen in the driver with the target database.
 
 ## Tests
 
@@ -291,7 +303,8 @@ Stage 3, issue #603. Lives inside the existing `db` package (`use db`), layered 
 - `tests/s3_db/drivers`: SQLite end to end through a pool, scripted PostgreSQL (cleartext and MD5, the extended
   protocol, the cache, an error) and MySQL (native password, a text result set, an OK, an error) servers, and the
   `querycase` end-to-end test covering the query builder, reflection decoding, dialects, fixture migrations in
-  `tests/s3_db/migrations`, and the migration CLI. The expected password hashes were computed independently with
+  `tests/s3_db/migrations`, and the migration CLI. `migrated.schema` is compared byte for byte after applying
+  those fixtures; `bad_snapshot_sql.ct` requires E0222 for a column absent from that snapshot. The expected password hashes were computed independently with
   Python's `hashlib`.
 - `tests/db_live/<name>`: each driver against a real server, compared with `tests/db_live/<name>.out`, when
   `CARROT_TEST_POSTGRES`, `CARROT_TEST_MYSQL`, `CARROT_TEST_MSSQL`, `CARROT_TEST_REDIS`, or `CARROT_TEST_MONGODB` is

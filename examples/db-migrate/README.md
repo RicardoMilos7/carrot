@@ -13,6 +13,7 @@ export CARROT_DATABASE_URL=/tmp/carrot-migration-demo.db
 carrot run examples/db-migrate -- sqlite status --dir tests/s3_db/migrations
 carrot run examples/db-migrate -- sqlite up --dir tests/s3_db/migrations
 carrot run examples/db-migrate -- sqlite verify --dir tests/s3_db/migrations
+carrot run examples/db-migrate -- sqlite schema > schema.snapshot
 carrot run examples/db-migrate -- sqlite down --steps 1 --dir tests/s3_db/migrations
 ```
 
@@ -24,5 +25,7 @@ needs a linkable SQLite system library.
 
 Query builder, reflection decoding, SQL dialects, and migration fixtures are
 also covered by `carrot test --offline --lib packages/db` and
-`carrot run --offline tests/s3_db/drivers`. Compile-time checking of
-arbitrary raw SQL against a schema snapshot remains separate from this example.
+`carrot run --offline tests/s3_db/drivers`. Commit the generated
+`schema.snapshot` and use `const QUERY: str = db.check_sql(embed("schema.snapshot"), sql, db.Dialect.Sqlite)`
+with a SQL literal for name checking at compile time. See the [database package](../../packages/db/README.md)
+for the supported SQL subset.

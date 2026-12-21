@@ -5,11 +5,11 @@ use dialect.Dialect
 use errors.DbError
 use value.Value
 
-const SCHEMA_PREFIX: str = "carrot-schema-v1\t"
-const SCHEMA_MAX_BYTES: usize = 1048576
-const SCHEMA_MAX_COLUMNS: usize = 8192
+priv const SCHEMA_PREFIX: str = "carrot-schema-v1\t"
+priv const SCHEMA_MAX_BYTES: usize = 1048576
+priv const SCHEMA_MAX_COLUMNS: usize = 8192
 
-fn snapshot_name_is_valid(name: str): bool {
+priv fn snapshot_name_is_valid(name: str): bool {
     if name.is_empty() || name.len() > 256 {
         return false
     }
@@ -21,7 +21,7 @@ fn snapshot_name_is_valid(name: str): bool {
     true
 }
 
-fn snapshot_header(dialect: Dialect): String {
+priv fn snapshot_header(dialect: Dialect): String {
     format("{}{}\n", SCHEMA_PREFIX, dialect.name())
 }
 
@@ -74,4 +74,797 @@ fn capture_schema<C: Connection>(connection: &mut C, dialect: Dialect): Result<S
         out.push('\n')
     }
     Result.Ok(out)
+}
+
+priv struct Snapshot {
+    tables: Set<String>,
+    columns: Set<String>,
+}
+
+priv fn column_key(table: str, column: str): String {
+    format("{}\t{}", table, column)
+}
+
+priv fn remove_cr(line: str): str {
+    if line.ends_with("\r") {
+        line[0..line.len() - 1]
+    } else {
+        line
+    }
+}
+
+priv fn read_snapshot(source: str, dialect: Dialect): Result<Snapshot, DbError> {
+    if source.len() > SCHEMA_MAX_BYTES {
+        return Result.Err(DbError.Param("schema snapshot exceeds 1 MiB".to_string()))
+    }
+    let mut lines = source.split("\n")
+    let header = lines.next() orelse ""
+    let expected = snapshot_header(dialect)
+    if remove_cr(header) != expected.as_str()[0..expected.len() - 1] {
+        return Result.Err(DbError.Param(format("expected a carrot-schema-v1 snapshot for {}", dialect.name())))
+    }
+    let mut result = Snapshot { tables: Set.new(), columns: Set.new() }
+    let mut count: usize = 0
+    while let Option.Some(raw) = lines.next() {
+        let line = remove_cr(raw)
+        if line.is_empty() && lines.next().is_none() {
+            break
+        }
+        count += 1
+        if count > SCHEMA_MAX_COLUMNS {
+            return Result.Err(DbError.Param("schema snapshot exceeds 8192 columns".to_string()))
+        }
+        let mut fields = line.split("\t")
+        let name = fields.next() orelse ""
+        let column = fields.next() orelse ""
+        if !snapshot_name_is_valid(name) || !snapshot_name_is_valid(column) || fields.next().is_some() {
+            return Result.Err(DbError.Param(format("invalid schema snapshot line {}", count + 1)))
+        }
+        let _ = result.tables.insert(name.to_string())
+        if !result.columns.insert(column_key(name, column)) {
+            return Result.Err(DbError.Param(format("duplicate schema column {}.{}", name, column)))
+        }
+    }
+    Result.Ok(result)
+}
+
+priv enum Lex : Copy, Clone, Eq {
+    Word,
+    Name,
+    Literal,
+    Number,
+    Parameter,
+    Symbol,
+    End,
+}
+
+priv struct Token : Clone {
+    kind: Lex,
+    text: String,
+    at: usize,
+}
+
+priv fn sql_error(at: usize, detail: str): DbError {
+    DbError.Param(format("SQL byte {}: {}", at + 1, detail))
+}
+
+priv fn digit(c: u8): bool {
+    c >= 48 && c <= 57
+}
+
+priv fn alpha(c: u8): bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+priv fn scan_sql(sql: str, dialect: Dialect): Result<List<Token>, DbError> {
+    if sql.len() > 16384 {
+        return Result.Err(sql_error(0, "statement exceeds 16 KiB"))
+    }
+    let mut tokens = List<Token>.new()
+    let b = sql.as_bytes()
+    let mut i: usize = 0
+    let delimiter: u8 = if dialect == Dialect.Mysql { 96 } else { 34 }
+    while i < b.len() {
+        let c = b[i]
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            i += 1
+            continue
+        }
+        if tokens.len() >= 2048 {
+            return Result.Err(sql_error(i, "statement exceeds 2048 tokens"))
+        }
+        let at = i
+        i += 1
+        if alpha(c) {
+            while i < b.len() && (alpha(b[i]) || digit(b[i])) {
+                i += 1
+            }
+            tokens.push(Token { kind: Lex.Word, text: sql[at..i].to_string(), at })
+        } else if digit(c) {
+            while i < b.len() && digit(b[i]) {
+                i += 1
+            }
+            if i + 1 < b.len() && b[i] == 46 && digit(b[i + 1]) {
+                i += 2
+                while i < b.len() && digit(b[i]) {
+                    i += 1
+                }
+            }
+            tokens.push(Token { kind: Lex.Number, text: sql[at..i].to_string(), at })
+        } else if c == 39 || c == delimiter {
+            let mut quoted = String.new()
+            let mut part = i
+            let mut closed = false
+            while i < b.len() {
+                if c == 39 && (b[i] == 92 || b[i] == 0) {
+                    return Result.Err(sql_error(i, "backslash escapes and NUL in SQL literals are not supported"))
+                }
+                if b[i] != c {
+                    i += 1
+                    continue
+                }
+                if c != 39 {
+                    quoted.push_str(sql[part..i])
+                }
+                i += 1
+                if i < b.len() && b[i] == c {
+                    if c != 39 {
+                        quoted.push(c as char)
+                    }
+                    i += 1
+                    part = i
+                } else {
+                    closed = true
+                    break
+                }
+            }
+            if !closed {
+                return Result.Err(sql_error(at, "unterminated quoted SQL token"))
+            }
+            if c != 39 && !snapshot_name_is_valid(quoted.as_str()) {
+                return Result.Err(sql_error(at, "invalid quoted identifier"))
+            }
+            tokens.push(Token { kind: if c == 39 { Lex.Literal } else { Lex.Name }, text: quoted, at })
+        } else if c == 63 || c == 36 {
+            if c == 63 && dialect == Dialect.Postgres || c == 36 && dialect != Dialect.Postgres {
+                return Result.Err(sql_error(at, "placeholder does not match the SQL dialect"))
+            }
+            if c == 36 {
+                let start = i
+                while i < b.len() && digit(b[i]) {
+                    i += 1
+                }
+                if start == i || b[start] == 48 || u32.parse(sql[start..i]).is_err() {
+                    return Result.Err(sql_error(at, "PostgreSQL placeholders must be numbered starting at $1"))
+                }
+            }
+            tokens.push(Token { kind: Lex.Parameter, text: String.new(), at })
+        } else if c == 40
+            || c == 41
+            || c == 42
+            || c == 43
+            || c == 44
+            || c == 45
+            || c == 46
+            || c == 47
+            || c == 59
+            || c == 60
+            || c == 61
+            || c == 62
+            || c == 33 {
+            if i < b.len() {
+                if c == 45 && b[i] == 45 || c == 47 && b[i] == 42 {
+                    return Result.Err(sql_error(at, "comments are not supported in checked SQL"))
+                }
+                if (c == 60 || c == 62 || c == 33) && b[i] == 61 || c == 60 && b[i] == 62 {
+                    i += 1
+                }
+            }
+            tokens.push(Token { kind: Lex.Symbol, text: sql[at..i].to_string(), at })
+        } else {
+            return Result.Err(sql_error(at, "unsupported SQL token"))
+        }
+    }
+    tokens.push(Token { kind: Lex.End, text: String.new(), at: sql.len() })
+    Result.Ok(tokens)
+}
+
+priv struct Relation : Clone {
+    table: String,
+    alias: String,
+}
+
+priv struct Reference {
+    qualifier: String,
+    name: String,
+    star: bool,
+    at: usize,
+}
+
+priv struct Checker {
+    tokens: List<Token>,
+    i: usize,
+    dialect: Dialect,
+    refs: List<Reference>,
+    relations: List<Relation>,
+}
+
+priv fn reserved(name: str): bool {
+    let names = [
+        "select",
+        "distinct",
+        "from",
+        "as",
+        "where",
+        "order",
+        "by",
+        "asc",
+        "desc",
+        "limit",
+        "offset",
+        "join",
+        "inner",
+        "left",
+        "outer",
+        "right",
+        "full",
+        "cross",
+        "on",
+        "using",
+        "group",
+        "having",
+        "in",
+        "like",
+        "is",
+        "and",
+        "or",
+        "not",
+        "null",
+        "true",
+        "false",
+        "insert",
+        "into",
+        "values",
+        "update",
+        "set",
+        "delete",
+        "returning",
+        "union",
+        "intersect",
+        "except",
+        "with",
+        "default",
+    ]
+    for keyword in names[0..names.len()] {
+        if name.eq_ignore_ascii_case(keyword) {
+            return true
+        }
+    }
+    false
+}
+
+Checker {
+    priv fn kind(&self): Lex {
+        self.tokens[self.i].kind
+    }
+
+    priv fn at(&self): usize {
+        self.tokens[self.i].at
+    }
+
+    priv fn fail(&self, detail: str): DbError {
+        sql_error(self.at(), detail)
+    }
+
+    priv fn is_word(&self, word: str): bool {
+        self.kind() == Lex.Word && self.tokens[self.i].text.as_str().eq_ignore_ascii_case(word)
+    }
+
+    priv fn symbol_ahead(&self, n: usize, symbol: str): bool {
+        let i = self.i + n
+        i < self.tokens.len() && self.tokens[i].kind == Lex.Symbol && self.tokens[i].text.as_str() == symbol
+    }
+
+    priv fn is_symbol(&self, symbol: str): bool {
+        self.symbol_ahead(0, symbol)
+    }
+
+    priv fn word(&mut self, word: str): bool {
+        if !self.is_word(word) {
+            return false
+        }
+        self.i += 1
+        true
+    }
+
+    priv fn symbol(&mut self, symbol: str): bool {
+        if !self.is_symbol(symbol) {
+            return false
+        }
+        self.i += 1
+        true
+    }
+
+    priv fn require_word(&mut self, word: str): Result<(), DbError> {
+        if !self.word(word) {
+            return Result.Err(self.fail(format("expected {}", word).as_str()))
+        }
+        Result.Ok(())
+    }
+
+    priv fn require_symbol(&mut self, symbol: str): Result<(), DbError> {
+        if !self.symbol(symbol) {
+            return Result.Err(self.fail(format("expected '{}'", symbol).as_str()))
+        }
+        Result.Ok(())
+    }
+
+    priv fn name(&mut self): Result<String, DbError> {
+        let token = &self.tokens[self.i]
+        if token.kind == Lex.Name {
+            let result = token.text.clone()
+            self.i += 1
+            return Result.Ok(result)
+        }
+        if token.kind != Lex.Word || reserved(token.text.as_str()) || !snapshot_name_is_valid(token.text.as_str()) {
+            return Result.Err(self.fail("expected an SQL identifier (quote reserved or non-ASCII names)"))
+        }
+        let result = if self.dialect == Dialect.Postgres { token.text.to_lowercase() } else { token.text.clone() }
+        self.i += 1
+        Result.Ok(result)
+    }
+
+    priv fn relation(&mut self, schema: &Snapshot): Result<(), DbError> {
+        let at = self.at()
+        let table = self.name()?
+        if !schema.tables.contains(&table) {
+            return Result.Err(sql_error(at, format("unknown table '{}'", table).as_str()))
+        }
+        let alias = if self.word("as") { self.name()? } else { table.clone() }
+        for r in self.relations.iter() {
+            if r.alias == alias {
+                return Result.Err(sql_error(at, format("duplicate relation '{}'", alias).as_str()))
+            }
+        }
+        self.relations.push(Relation { table, alias })
+        Result.Ok(())
+    }
+
+    priv fn verify_refs(&mut self, schema: &Snapshot): Result<(), DbError> {
+        for reference in self.refs.iter() {
+            let mut count: usize = 0
+            for binding in self.relations.iter() {
+                if !reference.qualifier.is_empty() && reference.qualifier != binding.alias {
+                    continue
+                }
+                if reference.star {
+                    count += 1
+                } else if schema.columns.contains(&column_key(binding.table.as_str(), reference.name.as_str())) {
+                    count += 1
+                }
+            }
+            if count == 0 {
+                let display = if reference.qualifier.is_empty() {
+                    reference.name.clone()
+                } else {
+                    format("{}.{}", reference.qualifier, reference.name)
+                }
+                return Result.Err(sql_error(reference.at, format("unknown column '{}'", display).as_str()))
+            }
+            if count > 1 {
+                return Result.Err(sql_error(reference.at, format("ambiguous column '{}'", reference.name).as_str()))
+            }
+        }
+        self.refs.clear()
+        Result.Ok(())
+    }
+
+    priv fn column(&mut self, allow_star: bool): Result<(), DbError> {
+        let at = self.at()
+        let qualifier_or_name = self.name()?
+        let (qualifier, name, star) = if self.symbol(".") {
+            if allow_star && self.symbol("*") {
+                (qualifier_or_name, "*".to_string(), true)
+            } else {
+                (qualifier_or_name, self.name()?, false)
+            }
+        } else {
+            (String.new(), qualifier_or_name, false)
+        }
+        self.refs.push(Reference { qualifier, name, star, at })
+        Result.Ok(())
+    }
+
+    priv fn atom(&mut self, depth: usize): Result<(), DbError> {
+        if depth >= 32 {
+            return Result.Err(self.fail("SQL nesting exceeds 32 levels"))
+        }
+        if self.symbol("+") || self.symbol("-") {
+            return self.atom(depth + 1)
+        }
+        if self.symbol("(") {
+            self.expr(1, depth + 1)?
+            return self.require_symbol(")")
+        }
+        if self.word("null") || self.word("true") || self.word("false") {
+            return Result.Ok(())
+        }
+        if self.kind() == Lex.Literal || self.kind() == Lex.Parameter || self.kind() == Lex.Number {
+            self.i += 1
+            return Result.Ok(())
+        }
+        if self.kind() == Lex.Word && self.symbol_ahead(1, "(") {
+            let count = self.is_word("count")
+            if !(count || self.is_word("min") || self.is_word("max") || self.is_word("sum") || self.is_word("avg")) {
+                return Result.Err(self.fail("function is outside the checked SQL subset"))
+            }
+            self.i += 2
+            if !count || !self.symbol("*") {
+                self.expr(1, depth + 1)?
+            }
+            return self.require_symbol(")")
+        }
+        self.column(false)
+    }
+
+    priv fn precedence(&self): usize {
+        if self.is_word("or") {
+            1
+        } else if self.is_word("and") {
+            2
+        } else if self.is_symbol("=")
+            || self.is_symbol("<")
+            || self.is_symbol(">")
+            || self.is_symbol("<=")
+            || self.is_symbol(">=")
+            || self.is_symbol("!=")
+            || self.is_symbol("<>")
+            || self.is_word("is")
+            || self.is_word("like")
+            || self.is_word("in") {
+            3
+        } else if self.is_symbol("+") || self.is_symbol("-") {
+            4
+        } else if self.is_symbol("*") || self.is_symbol("/") {
+            5
+        } else {
+            0
+        }
+    }
+
+    priv fn expr(&mut self, minimum: usize, depth: usize): Result<(), DbError> {
+        if depth >= 32 {
+            return Result.Err(self.fail("SQL nesting exceeds 32 levels"))
+        }
+        if self.word("not") {
+            self.expr(3, depth + 1)?
+        } else {
+            self.atom(depth)?
+        }
+        let mut compared = false
+        loop {
+            let priority = self.precedence()
+            if priority < minimum {
+                break
+            }
+            if priority == 3 && compared {
+                return Result.Err(self.fail("combine comparisons with AND or OR"))
+            }
+            compared = priority == 3
+            if self.word("is") {
+                let _ = self.word("not")
+                self.require_word("null")?
+            } else if self.word("in") {
+                self.require_symbol("(")?
+                self.expr(4, depth + 1)?
+                while self.symbol(",") {
+                    self.expr(4, depth + 1)?
+                }
+                self.require_symbol(")")?
+            } else {
+                self.i += 1
+                self.expr(priority + 1, depth + 1)?
+            }
+        }
+        Result.Ok(())
+    }
+
+    priv fn projection(&mut self): Result<(), DbError> {
+        loop {
+            if self.symbol_ahead(1, ".") && self.symbol_ahead(2, "*") {
+                self.column(true)?
+            } else if !self.symbol("*") {
+                self.expr(1, 0)?
+            }
+            if self.word("as") {
+                let _ = self.name()?
+            }
+            if !self.symbol(",") {
+                break
+            }
+        }
+        Result.Ok(())
+    }
+
+    priv fn select(&mut self, schema: &Snapshot): Result<(), DbError> {
+        let _ = self.word("distinct")
+        self.projection()?
+        self.require_word("from")?
+        self.relation(schema)?
+        // Projections can reference relations introduced by a join. Keep them
+        // apart so each join's ON cannot accidentally see later aliases.
+        let projection = mem.replace(&mut self.refs, List.new())
+        while self.word("join") || self.is_word("inner") || self.is_word("left") {
+            if self.word("inner") {
+                self.require_word("join")?
+            } else if self.word("left") {
+                let _ = self.word("outer")
+                self.require_word("join")?
+            }
+            self.relation(schema)?
+            self.require_word("on")?
+            self.expr(1, 0)?
+            self.verify_refs(schema)?
+        }
+        self.refs = projection
+        if self.word("where") {
+            self.expr(1, 0)?
+        }
+        if self.word("group") {
+            self.require_word("by")?
+            self.expr(1, 0)?
+            while self.symbol(",") {
+                self.expr(1, 0)?
+            }
+        }
+        if self.word("having") {
+            self.expr(1, 0)?
+        }
+        if self.word("order") {
+            self.require_word("by")?
+            loop {
+                self.expr(1, 0)?
+                if !self.word("asc") {
+                    let _ = self.word("desc")
+                }
+                if !self.symbol(",") {
+                    break
+                }
+            }
+        }
+        if self.word("limit") {
+            self.bound()?
+            if self.word("offset") {
+                self.bound()?
+            }
+        }
+        self.verify_refs(schema)
+    }
+
+    priv fn integral(&self): bool {
+        self.kind() == Lex.Number && !self.tokens[self.i].text.contains(".")
+    }
+
+    priv fn bound(&mut self): Result<(), DbError> {
+        if self.kind() == Lex.Parameter || self.integral() {
+            self.i += 1
+            return Result.Ok(())
+        }
+        Result.Err(self.fail("expected a LIMIT/OFFSET number or parameter"))
+    }
+
+    priv fn returning(&mut self, schema: &Snapshot): Result<(), DbError> {
+        if self.word("returning") {
+            if !self.dialect.supports_returning() {
+                return Result.Err(self.fail("this dialect does not support RETURNING"))
+            }
+            self.projection()?
+        }
+        self.verify_refs(schema)
+    }
+
+    priv fn insert(&mut self, schema: &Snapshot): Result<(), DbError> {
+        self.require_word("into")?
+        self.relation(schema)?
+        self.require_symbol("(")?
+        let mut names = Set<String>.new()
+        loop {
+            let at = self.at()
+            let name = self.name()?
+            if !names.insert(name.clone()) {
+                return Result.Err(sql_error(at, "duplicate INSERT column"))
+            }
+            self.refs.push(Reference { qualifier: String.new(), name, star: false, at })
+            if !self.symbol(",") {
+                break
+            }
+        }
+        self.require_symbol(")")?
+        self.verify_refs(schema)?
+        self.require_word("values")?
+        loop {
+            self.require_symbol("(")?
+            let mut values: usize = 0
+            loop {
+                self.expr(1, 0)?
+                values += 1
+                if !self.symbol(",") {
+                    break
+                }
+            }
+            if values != names.len() {
+                return Result.Err(self.fail("VALUES count does not match the INSERT columns"))
+            }
+            if !self.refs.is_empty() {
+                return Result.Err(self.fail("INSERT VALUES cannot reference a target column"))
+            }
+            self.require_symbol(")")?
+            if !self.symbol(",") {
+                break
+            }
+        }
+        self.returning(schema)
+    }
+
+    priv fn update(&mut self, schema: &Snapshot): Result<(), DbError> {
+        self.relation(schema)?
+        self.require_word("set")?
+        let mut names = Set<String>.new()
+        loop {
+            let at = self.at()
+            let name = self.name()?
+            if !names.insert(name.clone()) {
+                return Result.Err(sql_error(at, "duplicate UPDATE column"))
+            }
+            self.refs.push(Reference { qualifier: String.new(), name, star: false, at })
+            self.require_symbol("=")?
+            self.expr(1, 0)?
+            if !self.symbol(",") {
+                break
+            }
+        }
+        if self.word("where") {
+            self.expr(1, 0)?
+        }
+        self.returning(schema)
+    }
+
+    priv fn delete(&mut self, schema: &Snapshot): Result<(), DbError> {
+        self.require_word("from")?
+        self.relation(schema)?
+        if self.word("where") {
+            self.expr(1, 0)?
+        }
+        self.returning(schema)
+    }
+}
+
+/// Checks names and portable CRUD structure in one SQL statement against a schema
+/// snapshot. No catalog queries are executed. This does not infer result types,
+/// check permissions, or replace preparing the statement on the actual database.
+///
+/// ```carrot
+/// use db.{Dialect, validate_sql}
+/// let schema = "carrot-schema-v1\tsqlite\nnotes\tbody\n"
+/// assert(validate_sql(schema, "SELECT body FROM notes", Dialect.Sqlite).is_ok())
+/// assert(validate_sql(schema, "SELECT title FROM notes", Dialect.Sqlite).is_err())
+/// ```
+fn validate_sql(snapshot: str, sql: str, dialect: Dialect): Result<(), DbError> {
+    let schema = read_snapshot(snapshot, dialect)?
+    let tokens = scan_sql(sql, dialect)?
+    let mut c = Checker { tokens, i: 0, dialect, refs: List.new(), relations: List.new() }
+    if c.word("select") {
+        c.select(&schema)?
+    } else if c.word("insert") {
+        c.insert(&schema)?
+    } else if c.word("update") {
+        c.update(&schema)?
+    } else if c.word("delete") {
+        c.delete(&schema)?
+    } else {
+        return Result.Err(c.fail("expected SELECT, INSERT, UPDATE, or DELETE"))
+    }
+    let _ = c.symbol(";")
+    if c.kind() != Lex.End {
+        return Result.Err(c.fail("unexpected SQL after statement"))
+    }
+    Result.Ok(())
+}
+
+/// Returns SQL unchanged after checking it against a schema snapshot. Calling
+/// this function from a `const` binding reports a compile-time error for
+/// an unknown name, bad syntax, or a construct outside the supported subset.
+///
+/// ```carrot
+/// use db.{Dialect, check_sql}
+/// const SCHEMA: str = "carrot-schema-v1\tsqlite\nnotes\tbody\n"
+/// const QUERY: str = check_sql(SCHEMA, "SELECT body FROM notes", Dialect.Sqlite)
+/// assert_eq(QUERY, "SELECT body FROM notes")
+/// ```
+fn check_sql(snapshot: str, sql: str, dialect: Dialect): str {
+    if let Result.Err(e) = validate_sql(snapshot, sql, dialect) {
+        panic("schema check failed: {e}")
+    }
+    sql
+}
+
+test "snapshot SQL validates cross-dialect CRUD expressions and resolution" {
+    let sqlite = "carrot-schema-v1\tsqlite\nnotes\tid\nnotes\tbody\nnotes\towner\npeople\tid\npeople\tname\n"
+    validate_sql(
+        sqlite,
+        "SELECT n.*, p.name FROM notes AS n LEFT OUTER JOIN people AS p ON n.owner = p.id WHERE n.id IN (?, ?) ORDER BY p.name DESC LIMIT ? OFFSET 0;",
+        Dialect.Sqlite,
+    )?
+    validate_sql(
+        sqlite,
+        "SELECT owner, COUNT(*) AS n FROM notes WHERE body LIKE ? GROUP BY owner HAVING COUNT(*) > 1 ORDER BY owner",
+        Dialect.Sqlite,
+    )?
+    validate_sql(
+        sqlite,
+        "INSERT INTO notes (body, owner) VALUES ('Ada''s note', ?), (?, ?) RETURNING id",
+        Dialect.Sqlite,
+    )?
+    validate_sql(
+        sqlite,
+        "UPDATE notes SET owner = owner + 1, body = ? WHERE NOT (id = 3 OR body IS NULL) RETURNING id",
+        Dialect.Sqlite,
+    )?
+    validate_sql(sqlite, "DELETE FROM notes WHERE id = ?", Dialect.Sqlite)?
+    let postgres = "carrot-schema-v1\tpostgres\nnotes\tid\nnotes\tFriendly Name\n"
+    validate_sql(postgres, "SELECT ID, \"Friendly Name\" FROM NOTES WHERE id > $1 LIMIT $2", Dialect.Postgres)?
+    let mysql = "carrot-schema-v1\tmysql\nnotes\tid\nnotes\tback`tick\n"
+    validate_sql(mysql, "SELECT `back``tick` FROM `notes` WHERE id = ?", Dialect.Mysql)?
+}
+
+test "snapshot SQL rejects unknown or ambiguous identifiers and unsupported syntax" {
+    let sqlite = "carrot-schema-v1\tsqlite\nnotes\tid\nnotes\tbody\npeople\tid\nclubs\tid\n"
+    let rejected = [
+        "SELECT id FROM missing",
+        "SELECT missing FROM notes",
+        "SELECT id FROM notes JOIN people ON notes.id = people.id",
+        "SELECT wrong.* FROM notes",
+        "SELECT notes.id FROM notes AS n",
+        "SELECT n.id FROM notes AS n JOIN people AS p ON n.id = c.id JOIN clubs AS c ON p.id = c.id",
+        "SELECT id FROM notes WHERE id < 1 < 2",
+        "SELECT id FROM notes ORDER BY nope",
+        "SELECT id FROM notes LIMIT 'word'",
+        "SELECT id FROM notes LIMIT 1.5",
+        "SELECT id FROM notes; SELECT id FROM notes",
+        "SELECT id FROM notes WHERE id = $1",
+        "SELECT body FROM notes /* comment */",
+        "SELECT id FROM notes WHERE id IN (SELECT id FROM people)",
+        "INSERT INTO notes (id, id) VALUES (?, ?)",
+        "INSERT INTO notes (id, body) VALUES (?)",
+        "INSERT INTO notes (id, body) VALUES (id, ?)",
+        "UPDATE notes SET wrong = ?",
+        "UPDATE notes SET id = 1, id = 2",
+        "DELETE FROM notes WHERE wrong = ?",
+    ]
+    for query in rejected[0..rejected.len()] {
+        assert(validate_sql(sqlite, query, Dialect.Sqlite).is_err())?
+    }
+    assert(validate_sql(sqlite, "SELECT id FROM notes", Dialect.Postgres).is_err())?
+    let mysql = "carrot-schema-v1\tmysql\nnotes\tid\n"
+    assert(validate_sql(mysql, "INSERT INTO notes (id) VALUES (?) RETURNING id", Dialect.Mysql).is_err())?
+    let pg = "carrot-schema-v1\tpostgres\nnotes\tid\n"
+    assert(validate_sql(pg, "SELECT id FROM notes WHERE id = $0", Dialect.Postgres).is_err())?
+    assert(validate_sql(pg, "SELECT id FROM notes WHERE id = ?", Dialect.Postgres).is_err())?
+}
+
+test "snapshot reader allows CRLF and rejects malformed, duplicate or unbounded declarations" {
+    let sql = "SELECT id FROM notes"
+    validate_sql("carrot-schema-v1\tsqlite\r\nnotes\tid\r\n", sql, Dialect.Sqlite)?
+    for malformed in [
+        "carrot-schema-v2\tsqlite\nnotes\tid\n",
+        "carrot-schema-v1\tsqlite\nnotes\tid\nnotes\tid\n",
+        "carrot-schema-v1\tsqlite\nnotes\tid\textra\n",
+        "carrot-schema-v1\tsqlite\nnotes\t\n",
+        "carrot-schema-v1\tsqlite\n\nnotes\tid\n",
+    ][0..5] {
+        assert(validate_sql(malformed, sql, Dialect.Sqlite).is_err())?
+    }
+    assert(validate_sql("carrot-schema-v1\tsqlite\nnotes\tid\n", " ".repeat(16385).as_str(), Dialect.Sqlite).is_err())?
+    let deep = format("SELECT {}id{} FROM notes", "(".repeat(40), ")".repeat(40))
+    assert(validate_sql("carrot-schema-v1\tsqlite\nnotes\tid\n", deep.as_str(), Dialect.Sqlite).is_err())?
 }

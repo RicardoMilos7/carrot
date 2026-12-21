@@ -163,6 +163,7 @@ Chart {
     }
 
     /// Divide samples into equal-width bins. Empty bins remain in the output.
+    /// Returns a shape error if binary64 cannot distinguish every bin center.
     ///
     /// ```
     /// use charts
@@ -191,13 +192,23 @@ Chart {
             low = low_bound
             high = high_bound
         }
-        let step = (high - low) / (bins as f64)
+        let span = high - low
+        let step = span / (bins as f64)
+        if step == 0.0 {
+            return Result.Err(ChartError.Shape)
+        }
         let mut data = List<Sample>.with_capacity(bins)
+        let mut previous = f64.NEG_INFINITY
         for i in 0..bins {
-            data.push(Sample.new(low + ((i as f64) + 0.5) * step, 0.0))
+            let center = low + ((i as f64) + 0.5) * step
+            if center <= previous {
+                return Result.Err(ChartError.Shape)
+            }
+            data.push(Sample.new(center, 0.0))
+            previous = center
         }
         for x in samples {
-            let at = (((x - low) / step) as usize).min(bins - 1)
+            let at = ((((x - low) / span) * (bins as f64)) as usize).min(bins - 1)
             data[at].y += 1.0
         }
         self.add_values(Series.new(label, data, rgb))
@@ -346,7 +357,14 @@ Chart {
             y0 = low_bound
             y1 = high_bound
         }
-        let legend = self.series.iter().any(|series| !series.label.is_empty())
+        let mut legend_count: usize = 0
+        for series in self.series.iter() {
+            if !series.label.is_empty() {
+                legend_count += 1
+            }
+        }
+        let legend = legend_count > 0
+        let legend_gap = legend_stride(self.height, legend_count)
         let view = Plot {
             x0,
             x1,
@@ -360,6 +378,7 @@ Chart {
         view.axes(out)
         label(out, view.left + view.width * 0.5, view.top + view.height + 43.0, "middle", self.x_label.as_str(), 13)
         label(out, 8.0, 27.0, "start", self.y_label.as_str(), 13)
+        let mut legend_i: usize = 0
         for i in 0..self.series.len() {
             let series = &self.series[i]
             let ink = format("#{:06x}", series.rgb)
@@ -367,10 +386,11 @@ Chart {
                 legend_entry(
                     out,
                     (self.width as f64) - 129.0,
-                    45.0 + (i as f64) * 16.0,
+                    45.0 + (legend_i as f64) * legend_gap,
                     ink.as_str(),
                     series.label.as_str(),
                 )
+                legend_i += 1
             }
             if self.kind == Kind.Line {
                 out.push_str(format("<polyline fill=\"none\" stroke=\"{}\" stroke-width=\"2\" points=\"", ink).as_str())
@@ -425,10 +445,17 @@ Chart {
         let y = (self.height as f64 + 36.0) * 0.5
         let r = (x - 16.0).min(y - 38.0)
         let mut prefix = 0.0
+        let legend_gap = legend_stride(self.height, self.slices.len())
         for i in 0..self.slices.len() {
             let slice = &self.slices[i]
             let ink = format("#{:06x}", slice.rgb & 0x00ffffff)
-            legend_entry(out, self.width as f64 - 128.0, 42.0 + (i as f64) * 16.0, ink.as_str(), slice.label.as_str())
+            legend_entry(
+                out,
+                self.width as f64 - 128.0,
+                42.0 + (i as f64) * legend_gap,
+                ink.as_str(),
+                slice.label.as_str(),
+            )
             if slice.value <= 0.0 {
                 continue
             }
@@ -510,6 +537,13 @@ priv fn label(out: &mut String, x: f64, y: f64, anchor: str, text: str, size: us
     )
 }
 
+priv fn legend_stride(height: usize, count: usize): f64 {
+    if count <= 1 {
+        return 16.0
+    }
+    ((height as f64 - 57.0) / ((count - 1) as f64)).min(16.0)
+}
+
 priv fn legend_entry(out: &mut String, x: f64, y: f64, ink: str, title: str) {
     out.push_str(
         format(
@@ -529,8 +563,13 @@ priv fn expand(value: f64): (f64, f64) {
 
 priv fn step_size(range: f64): f64 {
     let raw = range / 5.0
-    if raw < 1e-150 {
-        return 1e-150
+    if raw <= 0.0 {
+        return range
+    }
+    // A very small power of ten may round to zero even with a
+    // representable range. The raw positive spacing still yields ticks.
+    if raw < 1e-308 {
+        return raw
     }
     let base = (10.0 as f64).powf(raw.log10().floor())
     let factor = raw / base
@@ -538,13 +577,16 @@ priv fn step_size(range: f64): f64 {
 }
 
 priv fn tick_name(value: f64, step: f64): String {
-    if value.abs() < step * 1e-7 {
+    if value == 0.0 || value.abs() < step * 1e-7 {
         return "0".to_string()
     }
     if value.abs() < 0.001 || value.abs() > 10000000.0 {
-        let exponent = value.abs().log10().floor() as i32
-        let mantissa = value / (10.0 as f64).powi(exponent)
-        return format("{:.3}e{}", mantissa, exponent)
+        // Scale subnormal values before computing the decimal decade.
+        let shift = if value.abs() < 1e-300 { 300 } else { 0 }
+        let scaled = if shift == 300 { value * 1e300 } else { value }
+        let exponent = scaled.abs().log10().floor() as i32
+        let mantissa = scaled / (10.0 as f64).powi(exponent)
+        return format("{:.3}e{}", mantissa, exponent - shift)
     }
     let rounding = (1000000.0 as f64).max(1000.0 / step)
     format("{}", (value * rounding).round() / rounding)
@@ -658,4 +700,35 @@ test "XML escaping and input rejection" {
     assert(chart.svg().is_err())?
     chart.add_slice(Slice.new("whole", 4.0, 0xff0000))?
     assert(chart.svg()?.as_str().contains("<circle"))?
+}
+
+test "subnormal data yields finite axes and unrepresentable histograms return errors" {
+    let unit = f64.from_bits(1)
+    let mut dots = Chart.new(Kind.Scatter)?
+    dots.add_series(Series.new("tiny", List.from([Sample.new(0.0, unit), Sample.new(unit, 0.0)]), 0x0080ff))?
+    let svg = dots.svg()?
+    assert(svg.as_str().contains("4.941e-324"))?
+    assert(!svg.as_str().contains("NaN"))?
+    assert(!svg.as_str().contains("inf"))?
+    let samples = [0.0, unit]
+    let mut histogram = Chart.new(Kind.Histogram)?
+    assert(histogram.add_histogram("tiny", samples[0..2], 8, 0xff8800).is_err())?
+    let top = [1.0e15 - 0.125, 1.0e15]
+    assert(histogram.add_histogram("close", top[0..2], 8, 0xff8800).is_err())?
+}
+
+test "all supported legend items fit vertically in the minimum viewport" {
+    let mut pie = Chart.new(Kind.Pie, 320, 220)?
+    let mut line = Chart.new(Kind.Line, 320, 220)?
+    for i in 0..16 {
+        let name = format("Series {i}")
+        pie.add_slice(Slice.new(name.as_str(), 1.0, 0x005500))?
+        line.add_series(Series.new(name.as_str(), List.from([Sample.new(0.0, i as f64)]), 0x005500))?
+    }
+    let pie_svg = pie.svg()?
+    let line_svg = line.svg()?
+    assert(pie_svg.as_str().contains("y=\"205.000\" text-anchor=\"start\""))?
+    assert(line_svg.as_str().contains("y=\"208.000\" text-anchor=\"start\""))?
+    assert(pie_svg.as_str().contains(">Series 15</text>"))?
+    assert(line_svg.as_str().contains(">Series 15</text>"))?
 }

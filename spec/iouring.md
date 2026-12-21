@@ -7,6 +7,9 @@ select it as the I/O backend.
   and kernel-owned shared mappings. Size and mapping offsets are bounded and
   validated. Queue indexes use atomic accesses. Non-Linux hosts are
   unsupported; a kernel policy denial is distinguished from a bad layout.
+  `RingOptions` can select an explicit CQ size and single-issuer setup.
+  Single-issuer submissions must remain on the ring's original native
+  thread and require kernel support.
 - **UR2. Batching.** Stage NOPs (including links) and fsync of a moved, owned
   file. Unpublished entries are not visible to Linux. An explicit submission
   publishes and consumes as many entries as the kernel reports. Duplicate
@@ -26,10 +29,17 @@ select it as the I/O backend.
   Existing callers retain the original File values. Updating or unregistering
   a file table requires no outstanding operations. Fixed-file fsync names a
   table index, not an address.
-- **UR6. Not shipped.** General file/network payloads and registered buffers,
-  raw submission, explicit cancellation, and benchmark coverage remain
-  separate work.
+- **UR6. Addressless operations.** A drained NOP orders completion after
+  earlier requests. Single-shot file and TCP readiness waits own duplicated
+  descriptors until completion. Cancellation targets a pending request by
+  key; its own completion is independent and can report that the target
+  already finished. A target key is reserved until both results are read.
+  One CQ slot is reserved for cancellation even at normal queue capacity.
+- **UR7. Not shipped.** General file/network payloads and registered buffers,
+  raw submission, SQPOLL, and benchmark coverage remain separate work.
 
 Verification: `carrot test packages/iouring -v` checks the open and bounds
-paths. On an allowed kernel it exercises NOP links and an fsync completion; a
-seccomp/kernel-policy skip does not verify the live queue path.
+paths, plus simulated SQ/CQ reservations, kernel field encodings, and
+descriptor ownership. On an allowed kernel it exercises NOP links, fsync,
+readiness and cancellation; a seccomp/kernel-policy skip does not verify
+the live queue path.

@@ -64,5 +64,7 @@ The [`lua`](/api/lua/index.html) package owns a Lua 5.4 interpreter and exchange
 Carrot. It requires a separate Lua shared library and does not open Lua's standard libraries by default.
 Use State.call to invoke a named Lua function with typed Carrot values,
 including exact 64-bit integers, binary strings and tables. Protected
-Lua errors include tracebacks. Only evaluate source you trust; a
-text-only input mode is not a sandbox.
+Lua errors include tracebacks. The optional native worker bridge lets Lua
+call a registered Carrot executable; worker panics and timeouts become Lua
+errors without ending the host. Only evaluate source and register native
+workers you trust; process isolation here is not a security sandbox.

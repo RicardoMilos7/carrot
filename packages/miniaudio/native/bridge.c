@@ -30,6 +30,86 @@ CMA_EXPORT const char *cma_error(int32_t status) {
     return ma_result_description((ma_result)status);
 }
 
+CMA_EXPORT const char *cma_error_name(int32_t status) {
+    // Enumerators from the pinned miniaudio 0.11.23 ma_result declaration.
+#define CMA_NAME(symbol) case symbol: return #symbol
+    switch (status) {
+        CMA_NAME(MA_SUCCESS);
+        CMA_NAME(MA_ERROR);
+        CMA_NAME(MA_INVALID_ARGS);
+        CMA_NAME(MA_INVALID_OPERATION);
+        CMA_NAME(MA_OUT_OF_MEMORY);
+        CMA_NAME(MA_OUT_OF_RANGE);
+        CMA_NAME(MA_ACCESS_DENIED);
+        CMA_NAME(MA_DOES_NOT_EXIST);
+        CMA_NAME(MA_ALREADY_EXISTS);
+        CMA_NAME(MA_TOO_MANY_OPEN_FILES);
+        CMA_NAME(MA_INVALID_FILE);
+        CMA_NAME(MA_TOO_BIG);
+        CMA_NAME(MA_PATH_TOO_LONG);
+        CMA_NAME(MA_NAME_TOO_LONG);
+        CMA_NAME(MA_NOT_DIRECTORY);
+        CMA_NAME(MA_IS_DIRECTORY);
+        CMA_NAME(MA_DIRECTORY_NOT_EMPTY);
+        CMA_NAME(MA_AT_END);
+        CMA_NAME(MA_NO_SPACE);
+        CMA_NAME(MA_BUSY);
+        CMA_NAME(MA_IO_ERROR);
+        CMA_NAME(MA_INTERRUPT);
+        CMA_NAME(MA_UNAVAILABLE);
+        CMA_NAME(MA_ALREADY_IN_USE);
+        CMA_NAME(MA_BAD_ADDRESS);
+        CMA_NAME(MA_BAD_SEEK);
+        CMA_NAME(MA_BAD_PIPE);
+        CMA_NAME(MA_DEADLOCK);
+        CMA_NAME(MA_TOO_MANY_LINKS);
+        CMA_NAME(MA_NOT_IMPLEMENTED);
+        CMA_NAME(MA_NO_MESSAGE);
+        CMA_NAME(MA_BAD_MESSAGE);
+        CMA_NAME(MA_NO_DATA_AVAILABLE);
+        CMA_NAME(MA_INVALID_DATA);
+        CMA_NAME(MA_TIMEOUT);
+        CMA_NAME(MA_NO_NETWORK);
+        CMA_NAME(MA_NOT_UNIQUE);
+        CMA_NAME(MA_NOT_SOCKET);
+        CMA_NAME(MA_NO_ADDRESS);
+        CMA_NAME(MA_BAD_PROTOCOL);
+        CMA_NAME(MA_PROTOCOL_UNAVAILABLE);
+        CMA_NAME(MA_PROTOCOL_NOT_SUPPORTED);
+        CMA_NAME(MA_PROTOCOL_FAMILY_NOT_SUPPORTED);
+        CMA_NAME(MA_ADDRESS_FAMILY_NOT_SUPPORTED);
+        CMA_NAME(MA_SOCKET_NOT_SUPPORTED);
+        CMA_NAME(MA_CONNECTION_RESET);
+        CMA_NAME(MA_ALREADY_CONNECTED);
+        CMA_NAME(MA_NOT_CONNECTED);
+        CMA_NAME(MA_CONNECTION_REFUSED);
+        CMA_NAME(MA_NO_HOST);
+        CMA_NAME(MA_IN_PROGRESS);
+        CMA_NAME(MA_CANCELLED);
+        CMA_NAME(MA_MEMORY_ALREADY_MAPPED);
+        CMA_NAME(MA_CRC_MISMATCH);
+        CMA_NAME(MA_FORMAT_NOT_SUPPORTED);
+        CMA_NAME(MA_DEVICE_TYPE_NOT_SUPPORTED);
+        CMA_NAME(MA_SHARE_MODE_NOT_SUPPORTED);
+        CMA_NAME(MA_NO_BACKEND);
+        CMA_NAME(MA_NO_DEVICE);
+        CMA_NAME(MA_API_NOT_FOUND);
+        CMA_NAME(MA_INVALID_DEVICE_CONFIG);
+        CMA_NAME(MA_LOOP);
+        CMA_NAME(MA_BACKEND_NOT_ENABLED);
+        CMA_NAME(MA_DEVICE_NOT_INITIALIZED);
+        CMA_NAME(MA_DEVICE_ALREADY_INITIALIZED);
+        CMA_NAME(MA_DEVICE_NOT_STARTED);
+        CMA_NAME(MA_DEVICE_NOT_STOPPED);
+        CMA_NAME(MA_FAILED_TO_INIT_BACKEND);
+        CMA_NAME(MA_FAILED_TO_OPEN_BACKEND_DEVICE);
+        CMA_NAME(MA_FAILED_TO_START_BACKEND_DEVICE);
+        CMA_NAME(MA_FAILED_TO_STOP_BACKEND_DEVICE);
+    default: return "MA_UNKNOWN_RESULT";
+    }
+#undef CMA_NAME
+}
+
 CMA_EXPORT int32_t cma_decode_f32(const void *source, size_t source_size, uint32_t channels, uint32_t rate,
                                  float *output, uint64_t capacity_frames, uint64_t *read_frames) {
     if (!source || !source_size || source_size > CMA_LIMIT || !output || !read_frames ||
@@ -179,6 +259,62 @@ dispose:
 #else
     return MA_NOT_IMPLEMENTED;
 #endif
+}
+
+CMA_EXPORT int32_t cma_convert_f32(const float *pcm, uint64_t frames, uint32_t src_channels, uint32_t src_rate,
+                                   float *output, uint64_t capacity_frames, uint32_t dst_channels, uint32_t dst_rate,
+                                   uint64_t *written_frames) {
+    if (!written_frames) return MA_INVALID_ARGS;
+    *written_frames = 0;
+    if (!pcm || !output || !cma_format_ok(src_channels, src_rate) || !cma_format_ok(dst_channels, dst_rate) ||
+        frames == 0 || frames > CMA_LIMIT / src_channels ||
+        capacity_frames == 0 || capacity_frames > CMA_LIMIT / dst_channels) return MA_INVALID_ARGS;
+    ma_data_converter_config config = ma_data_converter_config_init(
+        ma_format_f32, ma_format_f32, src_channels, dst_channels, src_rate, dst_rate);
+    ma_data_converter converter;
+    ma_result result = ma_data_converter_init(&config, NULL, &converter);
+    if (result != MA_SUCCESS) return result;
+
+    ma_uint64 predicted = 0;
+    result = ma_data_converter_get_expected_output_frame_count(&converter, frames, &predicted);
+    if (result == MA_SUCCESS && predicted > capacity_frames) result = MA_OUT_OF_RANGE;
+    if (result == MA_SUCCESS && predicted != 0) {
+        ma_uint64 consumed = frames;
+        ma_uint64 emitted = predicted;
+        result = ma_data_converter_process_pcm_frames(&converter, pcm, &consumed, output, &emitted);
+        if (result == MA_SUCCESS) {
+            if (emitted != predicted || consumed > frames) result = MA_ERROR;
+            else *written_frames = emitted;
+        }
+    }
+    ma_data_converter_uninit(&converter, NULL);
+    return result;
+}
+
+CMA_EXPORT int32_t cma_filter_f32(const float *pcm, uint64_t frames, uint32_t channels, uint32_t rate,
+                                  float *output, uint8_t high_pass, double cutoff, double q) {
+    if (!pcm || !output || !cma_format_ok(channels, rate) || frames == 0 || frames > CMA_LIMIT / channels ||
+        high_pass > 1 || !(cutoff > 0.0 && cutoff < rate / 2.0) || !(q >= 0.01 && q <= 20.0)) {
+        return MA_INVALID_ARGS;
+    }
+
+    if (high_pass) {
+        ma_hpf2_config config = ma_hpf2_config_init(ma_format_f32, channels, rate, cutoff, q);
+        ma_hpf2 filter;
+        ma_result result = ma_hpf2_init(&config, NULL, &filter);
+        if (result != MA_SUCCESS) return result;
+        result = ma_hpf2_process_pcm_frames(&filter, output, pcm, frames);
+        ma_hpf2_uninit(&filter, NULL);
+        return result;
+    }
+
+    ma_lpf2_config config = ma_lpf2_config_init(ma_format_f32, channels, rate, cutoff, q);
+    ma_lpf2 filter;
+    ma_result result = ma_lpf2_init(&config, NULL, &filter);
+    if (result != MA_SUCCESS) return result;
+    result = ma_lpf2_process_pcm_frames(&filter, output, pcm, frames);
+    ma_lpf2_uninit(&filter, NULL);
+    return result;
 }
 
 struct cma_player {

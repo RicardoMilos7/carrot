@@ -24,6 +24,19 @@ error enum GeoError : Eq, Debug {
     NoConvergence "Vincenty's inverse formula did not converge",
 }
 
+/// Model choice for `distance`: a WGS84 ellipsoid or IUGG mean-radius sphere.
+///
+/// ```
+/// use geo
+/// let start = geo.Coordinate.new(0.0, 0.0).unwrap()
+/// let end = geo.Coordinate.new(0.0, 1.0).unwrap()
+/// assert_eq(geo.distance(start, end, model: geo.EarthModel.MeanSphere).unwrap(), geo.haversine(start, end))
+/// ```
+enum EarthModel : Copy, Clone, Eq, Debug {
+    Wgs84,
+    MeanSphere,
+}
+
 /// Latitude in degrees north of the equator.
 ///
 /// ```
@@ -136,7 +149,8 @@ struct Bounds : Copy, Clone, Eq, Debug {
 }
 
 Bounds {
-    /// Check the closed latitude and longitude ranges, respecting wrapping.
+    /// Check closed latitude and longitude ranges, respecting wrapping.
+    /// The two representations of the antimeridian, +180° and −180°, are equivalent.
     ///
     /// ```
     /// use geo
@@ -145,15 +159,10 @@ Bounds {
     /// ```
     fn contains(&self, point: Coordinate): bool {
         let lat = point.latitude.value
-        let mut lon = point.longitude.value
-        if lon == 180.0 && self.east != 180.0 {
-            lon = -180.0
-        }
-        let in_longitude = if self.west <= self.east {
-            lon >= self.west && lon <= self.east
-        } else {
-            lon >= self.west || lon <= self.east
-        }
+        let lon = point.longitude.value
+        let in_longitude =
+            longitude_in_bounds(lon, self.west, self.east)
+            || (lon.abs() == 180.0 && longitude_in_bounds(-lon, self.west, self.east))
         lat >= self.south && lat <= self.north && in_longitude
     }
 
@@ -169,6 +178,14 @@ Bounds {
         let lat = (self.south + self.north) * 0.5
         let lon = wrap_longitude((self.west + east) * 0.5)
         Coordinate { latitude: Latitude { value: lat }, longitude: Longitude { value: lon } }
+    }
+}
+
+priv fn longitude_in_bounds(lon: f64, west: f64, east: f64): bool {
+    if west <= east {
+        lon >= west && lon <= east
+    } else {
+        lon >= west || lon <= east
     }
 }
 
@@ -258,6 +275,23 @@ fn vincenty(a: Coordinate, b: Coordinate): Result<f64, GeoError> {
         lambda = next
     }
     Result.Err(GeoError.NoConvergence)
+}
+
+/// Shortest surface distance in meters, using WGS84 by default.
+/// Choose the mean sphere explicitly for an approximation. The default does
+/// not change models silently when the Vincenty inverse fails to converge.
+///
+/// ```
+/// use geo
+/// let jfk = geo.Coordinate.new(40.6, -73.8).unwrap()
+/// let lhr = geo.Coordinate.new(51.6, -0.5).unwrap()
+/// assert((geo.distance(jfk, lhr).unwrap() - 5551759.4).abs() < 0.02)
+/// ```
+fn distance(a: Coordinate, b: Coordinate, model: EarthModel = EarthModel.Wgs84): Result<f64, GeoError> {
+    match model {
+        EarthModel.Wgs84 => vincenty(a, b),
+        EarthModel.MeanSphere => Result.Ok(haversine(a, b)),
+    }
 }
 
 /// Axis-aligned bounds of a mean-sphere distance cap.
@@ -591,4 +625,42 @@ test "Web Mercator and UTM cross-hemisphere controls" {
     assert(!utm(Coordinate.new(-33.8568, 151.2153)?)?.northern)?
     assert(web_mercator(Coordinate.new(90.0, 0.0)?).is_err())?
     assert(utm(Coordinate.new(84.1, 0.0)?).is_err())?
+}
+
+test "named city distance controls distinguish ellipsoid from sphere" {
+    // GeographicLib's published JFK–LHR control coordinates, and two city
+    // controls evaluated using PROJ geod_inverse WGS84, independently of Vincenty.
+    for (a_lat, a_lon, b_lat, b_lon, expected) in [
+        (40.6, -73.8, 51.6, -0.5, 5551759.4003186785),
+        (40.7128, -74.006, 51.5074, -0.1278, 5585233.5789313),
+        (-33.8688, 151.2093, 35.6762, 139.6503, 7792174.827115239),
+    ] {
+        let a = Coordinate.new(a_lat, a_lon)?
+        let b = Coordinate.new(b_lat, b_lon)?
+        assert((distance(a, b)? - expected).abs() < 0.02)?
+        assert((distance(b, a)? - expected).abs() < 0.02)?
+        assert_eq(distance(a, b, model: EarthModel.MeanSphere)?, haversine(a, b))?
+    }
+    let a = Coordinate.new(0.0, 0.0)?
+    let antipode = Coordinate.new(0.0, 180.0)?
+    assert(distance(a, antipode).is_err())?
+    assert(distance(a, antipode, model: EarthModel.MeanSphere).is_ok())?
+}
+
+test "antimeridian equivalence is symmetric for east edge, west edge and wrapped bounds" {
+    let west = Coordinate.new(0.0, -180.0)?
+    let east = Coordinate.new(0.0, 180.0)?
+    for region in [
+        Bounds { south: -1.0, north: 1.0, west: 179.0, east: 180.0 },
+        Bounds { south: -1.0, north: 1.0, west: -180.0, east: -179.0 },
+        Bounds { south: -1.0, north: 1.0, west: 179.0, east: -179.0 },
+        Bounds { south: 0.0, north: 0.0, west: 180.0, east: 180.0 },
+    ] {
+        assert(region.contains(west))?
+        assert(region.contains(east))?
+        assert(region.contains(region.center()))?
+        assert(!region.contains(Coordinate.new(0.0, 0.0)?))?
+    }
+    assert(decode_geohash(geohash(east, 8)?.as_str())?.contains(west))?
+    assert(decode_geohash(geohash(west, 8)?.as_str())?.contains(east))?
 }

@@ -4,6 +4,10 @@ Two- and three-dimensional points, segments, axis-aligned rectangles and
 boxes, circles and spheres, and routines for intersections, distance,
 convex hull, signed polygon area and even-odd polygon containment.
 Boundary contact counts as intersection. Degenerate segments are points.
+`Polygon` owns its ring, caches its bounds, and provides point classification,
+filled distance, and segment/ring intersections. A repeated closing vertex
+is removed. Self-crossing rings use even-odd fill; signed area is algebraic,
+not the area of that fill.
 Integer orientation is exact over the entire i32 domain because its
 cross product is evaluated in i128. Other predicates are binary64 with
 zero implicit tolerance; nearly collinear inputs may require a separate

@@ -61,6 +61,11 @@ fn main(): Result<()> {
             ))?
         run_migrate_command(&cmd, &mut connection, Dialect.Mysql)?
     }
-    println(message)
+    if let MigrateCommand.Schema = cmd {
+        // Snapshot output already includes its final newline. Preserve it for redirection.
+        print("{message}")
+    } else {
+        println(message)
+    }
     Result.Ok(())
 }

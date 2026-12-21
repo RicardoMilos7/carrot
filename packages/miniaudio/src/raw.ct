@@ -7,6 +7,7 @@ struct cma_capture : C {}
 c {
     fn cma_abi(): i32
     fn cma_error(status: i32): CPtr<CChar>
+    fn cma_error_name(status: i32): CPtr<CChar>
     fn cma_decode_f32(
         source: CPtr<CVoid>,
         source_size: usize,
@@ -33,6 +34,27 @@ c {
         output: CPtr<u8>,
         capacity_bytes: usize,
         written_bytes: CPtr<usize>,
+    ): i32
+    fn cma_convert_f32(
+        pcm: CPtr<f32>,
+        frames: u64,
+        src_channels: u32,
+        src_rate: u32,
+        output: CPtr<f32>,
+        capacity_frames: u64,
+        dst_channels: u32,
+        dst_rate: u32,
+        written_frames: CPtr<u64>,
+    ): i32
+    fn cma_filter_f32(
+        pcm: CPtr<f32>,
+        frames: u64,
+        channels: u32,
+        rate: u32,
+        output: CPtr<f32>,
+        high_pass: u8,
+        cutoff: f64,
+        q: f64,
     ): i32
     fn cma_play_f32(
         pcm: CPtr<f32>,

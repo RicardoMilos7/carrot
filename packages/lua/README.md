@@ -38,36 +38,36 @@ No Lua standard libraries are exposed by default. Call
 it only for trusted application scripts. **This is not a sandbox:** even a
 VM without libraries can consume unbounded memory or CPU time.
 
-Carrot callback registration is not yet provided. The private raw declarations
+The private raw declarations
 are generated from `packages/lua/bindings/lua54.h` with `carrot bindgen`
 and formatted with `carrot fmt`. The generator needs the local C header
 include directories, e.g. `-I "$(cc -print-file-name=include)"` on GCC.
 
-### Protected Carrot callbacks
+### Process-isolated Carrot callbacks
 
-The callback part of #1300 is not implemented. Carrot panics abort the process
-without unwinding or running drops, including inside a `c fn` (see
-[DR10](../../spec/memory-rules.md#9-drop-dr) and the [C ABI](../../spec/stdlib.md#c-bridge)).
-Lua's protected call catches Lua errors, not a Carrot process abort. It is also
-unsafe to call an error-raising Lua operation while a Carrot callback is live:
-a Lua nonlocal jump would skip the callback's Carrot cleanup.
+A Carrot panic aborts only its worker process, not Lua or the host.
+Build the optional native bridge against the exact shared Lua library
+used by the state. Load it with State.load_worker_bridge, then call
+State.register_worker with a Lua identifier, a trusted absolute
+executable, and a timeout. The executable calls run_callback_worker
+with its full argv and a Carrot function. Lua sees a synchronous function
+taking and returning one binary string, each at most 64 KiB.
 
-A synchronous callback API can first support explicit, recoverable failures:
-a callback receives detached arguments and returns a typed result. An ABI
-trampoline must let the Carrot callback return normally before allocating Lua
-values or raising a Lua error. Input extraction, registration, and traceback
-creation also need protected host-side boundaries. The state should retain
-callback userdata until Lua cannot call it, including any references retained
-by scripts, and release it exactly once at teardown. Callback copying should
-honor the same byte, depth, and value limits as evaluation.
+A returned error, worker panic, and deadline failure all become Lua
+errors with tracebacks. Avoid direct foreign-frame panic recovery:
+the Carrot runtime aborts rather than unwinds. The bridge raises Lua
+errors only after the Carrot host trampoline has returned. Re-registering
+the same name is safe even if Lua retained the earlier callable.
 
-A real panic-to-Lua-error conversion needs a new, recoverable Carrot panic
-boundary or process isolation; a `Result.Err` is not a panic and must not be
-advertised as catching one. Before exposing this API, verify callback success
-and failure with real Lua 5.4, traceback and stack restoration after failures,
-and callback userdata cleanup for both normal and partial registration. The
-panic regression should run in a subprocess so a broken implementation cannot
-kill the test runner.
+Processes launch with a private temporary directory and direct argv, not
+a shell. They retain the user's ordinary OS privileges, so register only
+trusted executables. This API contains panics but is not a security sandbox.
+
+With Lua 5.4 development headers and library installed on Linux:
+
+    cc -std=c17 -fPIC -shared $(pkg-config --cflags lua5.4) packages/lua/native/worker.c $(pkg-config --libs lua5.4) -o /tmp/lua-worker.so
+    carrot build packages/lua/examples/callback_worker.ct -o /tmp/lua-callback
+    /tmp/lua-callback /absolute/path/to/liblua5.4.so.0 /tmp/lua-worker.so
 
 Run `carrot test packages/lua` and `carrot run packages/lua/examples/smoke.ct`.
 The smoke requires the native library, verifies closures, base-library
@@ -78,3 +78,9 @@ To verify named calls, including both signed integer boundaries, detached
 tables and byte strings, protected errors, and VM recovery:
 
     carrot run packages/lua/examples/call.ct -- /absolute/path/to/liblua5.4.so.0
+
+The positive native QA gate is `bash packages/lua/tests/verify_native.sh`.
+With Lua 5.4 development headers and `pkg-config`, it builds the bridge and
+checks exact output in both debug and release. A missing runtime is a failure,
+not a skip. For a manually staged SDK, supply `LUA_LIBRARY`, `LUA_CFLAGS`, and
+`LUA_LDFLAGS`; `CARROT` can point to an existing compiler.

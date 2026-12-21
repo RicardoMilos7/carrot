@@ -16,7 +16,17 @@ from UTF-16LE. Direct methods are synchronous. Move a handle into
 `usb.Worker` to park Carrot tasks on a dedicated native transfer worker.
 Each request owns its bytes and a separate reply channel; dropping the
 worker closes the queue without freeing an active transfer. Explicit
-`close()` waits for release. Kernel-driver detachment remains a follow-up.
+`close()` waits for release.
+
+On Linux, `DeviceHandle.kernel_driver_active` queries driver state and
+`detach_kernel_driver` explicitly detaches an interface's host driver
+before claiming it. Release the claim before calling
+`reattach_kernel_driver` to restore it, or let handle drop attempt it
+after releasing claims. A handle only restores drivers it detached.
+Set the configuration first; resetting or reconfiguring a handle while
+it owns a detach is rejected. Automatic detachment is never enabled.
+These operations return Unsupported when the platform or libusb lacks
+the capability.
 
 For an already configured and claimed isochronous interface, use
 `DeviceHandle.isochronous_read` or `isochronous_write` with packet sizes.
@@ -50,7 +60,8 @@ Run the fixture with a synthetic libusb that never touches a device:
 
 The mock exercises transport and hotplug from a single task worker. It also
 checks the isochronous ABI, read/write and per-packet results, cancellation
-and transfer ownership. It also checks hotplug capability/registration
+and transfer ownership, and Linux kernel-driver restore order. It also
+checks hotplug capability/registration
 errors, overflow recovery, ordered error
 delivery, explicit shutdown and drop, and context lifetime. Hardware
 discovery and real unplug behavior need platform-specific verification.

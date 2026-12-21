@@ -65,5 +65,5 @@ dependencies = ["json"]
 name = "websocket"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:67617c4a62995b77d3880cdcb6fbee6d68af4bf3f8cd97ea3d4fa078359c91d0"
+checksum = "sha256:c145b875868767039bf0e97f4b94c981a8f86571ae5ddf4e11e45c2d52dabe1e"
 dependencies = ["crypto", "http", "tls", "url"]

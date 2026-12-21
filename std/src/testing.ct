@@ -426,19 +426,29 @@ fn caller(): Location {
 /// ```
 fn seed(): u64 {
     match get("CARROT_TEST_SEED") {
-        Option.Some(text) => parse_u64_simple(text.as_str()),
+        Option.Some(text) => parse_decimal_seed(text.as_str()) orelse 0,
         Option.None => 0,
     }
 }
 
-priv fn parse_u64_simple(s: str): u64 {
+// A seed line is one unsigned decimal value. Ignore malformed or out-of-range
+// entries rather than replaying a different seed or panicking in debug mode.
+priv fn parse_decimal_seed(s: str): Option<u64> {
+    if s.len() == 0 {
+        return Option.None
+    }
     let mut acc: u64 = 0
     for b in s.as_bytes() {
-        if b >= 48 && b <= 57 {
-            acc = acc * 10 + (b - 48) as u64
+        if b < 48 || b > 57 {
+            return Option.None
         }
+        let digit = (b - 48) as u64
+        if acc > (u64.MAX - digit) / 10 {
+            return Option.None
+        }
+        acc = acc * 10 + digit
     }
-    acc
+    Option.Some(acc)
 }
 
 /// Advances virtual time by `d` in a `#[virtual_time]` test (#1224).
@@ -2492,10 +2502,14 @@ Gen {
     }
 }
 
-/// Loads saved failing property-test seeds from `<dir>/<name>.txt` (#1223).
+/// Loads decimal property-test seeds from `<dir>/<name>.txt` (#1223).
+/// Zero and the full `u64` range are accepted; malformed lines are ignored.
 ///
 /// ```carrot,no_run
-/// let _ = std.testing.seed()
+/// let saved = std.testing.load_regression_seeds("regressions", "merge_is_associative")
+/// for seed in saved.iter() {
+///     println("{seed}")
+/// }
 /// ```
 fn load_regression_seeds(dir: str, name: str): List<u64> {
     let mut out: List<u64> = List.new()
@@ -2507,12 +2521,8 @@ fn load_regression_seeds(dir: str, name: str): List<u64> {
         Result.Ok(bytes) => {
             let text = String.from_utf8_lossy(bytes.as_slice())
             for line in text.as_str().lines() {
-                let t = line.trim()
-                if t.len() > 0 {
-                    let s = parse_u64_simple(t)
-                    if s > 0 {
-                        out.push(s)
-                    }
+                if let Option.Some(seed) = parse_decimal_seed(line.trim()) {
+                    out.push(seed)
                 }
             }
         }
@@ -3349,4 +3359,13 @@ List<i32> : Arbitrary {
         }
         out
     }
+}
+
+test "property replay seeds parse as exact unsigned decimals" {
+    assert_eq(parse_decimal_seed("0"), Option.Some(0))?
+    assert_eq(parse_decimal_seed("18446744073709551615"), Option.Some(u64.MAX))?
+    assert_eq(parse_decimal_seed("18446744073709551616"), Option.None)?
+    assert_eq(parse_decimal_seed("12junk34"), Option.None)?
+    assert_eq(parse_decimal_seed("-1"), Option.None)?
+    assert_eq(parse_decimal_seed(""), Option.None)?
 }

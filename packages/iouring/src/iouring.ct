@@ -1,5 +1,6 @@
 //! Single-issuer Linux io_uring using the kernel UAPI, without liburing.
 priv use std.fs.File
+priv use std.net.TcpStream
 priv use std.reactor.{Interest, wait_ready}
 priv use std.target.{Os, os}
 priv use std.time.{Duration, Instant}
@@ -28,6 +29,8 @@ error enum RingError : Copy, Clone, Eq, Debug {
     QueueFull "the ring reached its outstanding-operation limit",
     DuplicateKey "user_data already identifies outstanding work",
     NoPending "there are no outstanding completions",
+    NotOutstanding "cancellation target is not an outstanding request",
+    CancellationPending "a cancellation is already staged or outstanding for this key",
     Kernel(i32) "io_uring system error {0}",
     BadLayout "unrecognized io_uring layout",
 }
@@ -119,10 +122,11 @@ c {
     priv fn syscall(number: isize, ...): isize
     priv fn __errno_location(): CPtr<i32>
     priv fn close(fd: i32): i32
+    priv fn fcntl(fd: i32, command: i32, ...): i32
     priv fn mmap(address: CPtr<u8>, size: usize, protect: i32, flags: i32, fd: i32, offset: i64): CPtr<u8>
     priv fn munmap(address: CPtr<u8>, size: usize): i32
     priv fn eventfd(start: u32, flags: i32): i32
-    priv fn read(fd: i32, buf: CPtr<u64>, len: usize): isize
+    priv fn read(fd: i32, buf: CPtr<u8>, len: usize): isize
 }
 
 priv struct Descriptor {
@@ -175,6 +179,7 @@ priv fn valid_params(p: &Setup, sq_bytes: usize, cq_bytes: usize): bool {
     p.sq_entries >= 1
         && p.sq_entries <= MAX_ENTRIES
         && p.sq_entries & (p.sq_entries - 1) == 0
+        && p.cq_entries >= 2
         && p.cq_entries >= p.sq_entries
         && p.cq_entries <= MAX_ENTRIES * 2
         && p.cq_entries & (p.cq_entries - 1) == 0
@@ -227,6 +232,34 @@ Completion {
     }
 }
 
+/// Optional Linux ring setup parameters. Single-issuer mode requires a
+/// kernel that supports IORING_SETUP_SINGLE_ISSUER. Submit from the
+/// same native thread that opened the ring; a task can change threads.
+///
+/// ```
+/// # use iouring
+/// let mut options = iouring.RingOptions.new()
+/// options.single_issuer = true
+/// assert(options.completion_entries.is_none())
+/// ```
+struct RingOptions : Copy, Clone {
+    completion_entries: Option<u32>,
+    single_issuer: bool,
+}
+
+RingOptions {
+    /// Use the kernel's default completion size and no extra flags.
+    ///
+    /// ```
+    /// # use iouring
+    /// let defaults = iouring.RingOptions.new()
+    /// assert(!defaults.single_issuer)
+    /// ```
+    fn new(): RingOptions {
+        RingOptions { completion_entries: Option.None, single_issuer: false }
+    }
+}
+
 /// No SQPOLL/background submission, raw FFI, or borrowed buffers are exposed.
 ///
 /// ```
@@ -245,6 +278,9 @@ struct Ring {
     priv cq_head: u32,
     priv keys: Set<u64>,
     priv files: Map<u64, File>,
+    priv polls: Map<u64, Descriptor>,
+    priv cancellation_targets: Map<u64, u64>,
+    priv cancelling: Set<u64>,
     priv registered: usize,
     priv event: Option<Descriptor>,
 }
@@ -271,6 +307,21 @@ Ring {
     /// }
     /// ```
     fn with_cq_size(entries: u32, completion_entries: Option<u32>): Result<Ring, RingError> {
+        Ring.with(entries, RingOptions { completion_entries, single_issuer: false })
+    }
+
+    /// Create a ring with explicit completion size and issuer options.
+    /// Completion capacity must be at least two; one slot is reserved
+    /// for the cancellation of a pending request.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn ready() {
+    ///     let _ = iouring.Ring.with(16, iouring.RingOptions.new())
+    /// }
+    /// ```
+    fn with(entries: u32, options: RingOptions): Result<Ring, RingError> {
+        let completion_entries = options.completion_entries
         if os != Os.Linux {
             return Result.Err(RingError.Unsupported)
         }
@@ -278,13 +329,13 @@ Ring {
         if entries == 0
             || entries > MAX_ENTRIES
             || cq_entries > MAX_ENTRIES * 2
-            || (completion_entries.is_some() && cq_entries < entries) {
+            || (completion_entries.is_some() && (cq_entries < 2 || cq_entries < entries)) {
             return Result.Err(RingError.BadSize)
         }
         let mut settings = Setup {
             sq_entries: 0,
             cq_entries,
-            flags: if completion_entries.is_some() { 8 } else { 0 },
+            flags: (if completion_entries.is_some() { 8 } else { 0 }) | (if options.single_issuer { 4096 } else { 0 }),
             cpu: 0,
             idle: 0,
             features: 0,
@@ -355,6 +406,9 @@ Ring {
             cq_head: 0,
             keys: Set.new(),
             files: Map.new(),
+            polls: Map.new(),
+            cancellation_targets: Map.new(),
+            cancelling: Set.new(),
             registered: 0,
             event: Option.None,
         }
@@ -374,38 +428,30 @@ Ring {
     }
 
     priv fn queue(&mut self, user_data: u64, opcode: u8, fd: i32, flags: u8): Result<(), RingError> {
+        self.queue_sqe(submission(user_data, opcode, fd, flags, 0, 0))
+    }
+
+    priv fn queue_sqe(&mut self, sqe: Sqe): Result<(), RingError> {
         if os != Os.Linux {
             return Result.Err(RingError.Unsupported)
         }
         let head = unsafe { __atomic_load_u32(word(self.sq.pointer, self.settings.sq.head)) }
-        if self.staged.wrapping_sub(head) >= self.settings.sq_entries
-            || self.keys.len() >= self.settings.cq_entries as usize {
+        // Keep completion capacity available to cancel a blocked request
+        // even when all of the normal completion slots are reserved.
+        let limit = self.settings.cq_entries as usize - (if sqe.opcode == 14 { 0 } else { 1 })
+        if self.staged.wrapping_sub(head) >= self.settings.sq_entries || self.keys.len() >= limit {
             return Result.Err(RingError.QueueFull)
         }
-        if self.keys.contains(&user_data) {
+        let key = sqe.data
+        if self.keys.contains(&key) || self.cancelling.contains(&key) {
             return Result.Err(RingError.DuplicateKey)
         }
         let slot = (self.staged & (self.settings.sq_entries - 1)) as usize
         unsafe {
-            *((self.entries.pointer as CPtr<Sqe>) + slot) = Sqe {
-                opcode,
-                flags,
-                priority: 0,
-                fd,
-                offset: 0,
-                address: 0,
-                length: 0,
-                op_flags: 0,
-                data: user_data,
-                index: 0,
-                personality: 0,
-                file_index: 0,
-                address3: 0,
-                reserved: 0,
-            }
+            *((self.entries.pointer as CPtr<Sqe>) + slot) = sqe
             *(word(self.sq.pointer, self.settings.sq.array) + slot) = slot as u32
         }
-        self.keys.insert(user_data)
+        self.keys.insert(key)
         self.staged = self.staged.wrapping_add(1)
         Result.Ok(())
     }
@@ -432,6 +478,86 @@ Ring {
     /// ```
     fn linked_nop(&mut self, user_data: u64): Result<(), RingError> {
         self.queue(user_data, 0, -1, 4)
+    }
+
+    /// Queue a NOP that completes after all earlier requests.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn fence(ring: &mut iouring.Ring) {
+    ///     let _ = ring.drained_nop(87)
+    /// }
+    /// ```
+    fn drained_nop(&mut self, user_data: u64): Result<(), RingError> {
+        self.queue(user_data, 0, -1, 2)
+    }
+
+    /// Wait once for socket readiness using a ring operation. The ring
+    /// owns a close-on-exec duplicate; the original stream remains with the
+    /// caller. Decode poll result bits with Completion.io_result().
+    ///
+    /// ```
+    /// # use iouring
+    /// fn pending(ring: &mut iouring.Ring, stream: &net.TcpStream) {
+    ///     let _ = ring.poll_socket(21, &*stream, reactor.Interest.Readable)
+    /// }
+    /// ```
+    fn poll_socket(&mut self, user_data: u64, stream: &TcpStream, interest: Interest): Result<(), RingError> {
+        self.poll_owned_fd(user_data, stream.as_raw_fd() as i32, interest)
+    }
+
+    /// Wait once for File readiness. As with ordinary poll, regular disk
+    /// files are usually ready immediately; this does not wait for disk I/O.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn pending(ring: &mut iouring.Ring, source: &File) {
+    ///     let _ = ring.poll_file(22, &*source, reactor.Interest.Readable)
+    /// }
+    /// ```
+    fn poll_file(&mut self, user_data: u64, file: &File, interest: Interest): Result<(), RingError> {
+        self.poll_owned_fd(user_data, file.as_raw_fd() as i32, interest)
+    }
+
+    priv fn poll_owned_fd(&mut self, user_data: u64, fd: i32, interest: Interest): Result<(), RingError> {
+        if os != Os.Linux {
+            return Result.Err(RingError.Unsupported)
+        }
+        let duplicated = unsafe { fcntl(fd, 1030, 0) }
+        if duplicated < 0 {
+            return Result.Err(RingError.Kernel(errno()))
+        }
+        let owned = Descriptor { value: duplicated }
+        self.queue_sqe(submission(user_data, 6, duplicated, 0, 0, poll_bits(interest)))?
+        let _ = self.polls.insert(user_data, owned)
+        Result.Ok(())
+    }
+
+    /// Stage cancellation of an outstanding request identified by its key.
+    /// The cancellation and target each produce their own CQE. A request
+    /// that already completed can race cancellation, producing -ENOENT.
+    /// You cannot reuse the target key until both CQEs have been read.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn cancel(ring: &mut iouring.Ring, target: u64) {
+    ///     let _ = ring.cancel(99, target)
+    /// }
+    /// ```
+    fn cancel(&mut self, user_data: u64, target: u64): Result<(), RingError> {
+        if os != Os.Linux {
+            return Result.Err(RingError.Unsupported)
+        }
+        if !self.keys.contains(&target) || self.cancellation_targets.contains_key(&target) {
+            return Result.Err(RingError.NotOutstanding)
+        }
+        if self.cancelling.contains(&target) {
+            return Result.Err(RingError.CancellationPending)
+        }
+        self.queue_sqe(submission(user_data, 14, -1, 0, target, 0))?
+        self.cancelling.insert(target)
+        let _ = self.cancellation_targets.insert(user_data, target)
+        Result.Ok(())
     }
 
     /// Queue fsync on an owned file. No user address is handed to the kernel.
@@ -499,6 +625,10 @@ Ring {
         if !self.keys.remove(&value.data) {
             return Result.Err(RingError.BadLayout)
         }
+        let _ = self.polls.remove(&value.data)
+        if let Option.Some(target) = self.cancellation_targets.remove(&value.data) {
+            self.cancelling.remove(&target)
+        }
         Result.Ok(Option.Some(Completion {
                 user_data: value.data,
                 result: value.result,
@@ -552,7 +682,7 @@ Ring {
             if self.keys.is_empty() {
                 return Result.Err(ring_io(RingError.NoPending))
             }
-            let _ = self.submit().map_err(|why| ring_io(why))?
+            let submitted = self.submit().map_err(|why| ring_io(why))?
             if let Option.Some(completion) = self.pop().map_err(|why| ring_io(why))? {
                 return Result.Ok(completion)
             }
@@ -570,11 +700,18 @@ Ring {
                 }
                 Option.None => Option.None,
             }
+            // Don't park before submitting the remaining SQEs: a partial
+            // submit might otherwise leave a queued cancellation behind
+            // the outstanding request that needs it.
+            let sq_head = unsafe { __atomic_load_u32(word(self.sq.pointer, self.settings.sq.head)) }
+            if submitted > 0 && sq_head != self.staged {
+                continue
+            }
             let mut ready_fd = self.fd.value
             if let Option.Some(event) = self.event {
                 ready_fd = event.value
                 let mut counter: u64 = 0
-                let _ = unsafe { read(ready_fd, (&mut counter) as CPtr<u64>, 8) }
+                let _ = unsafe { read(ready_fd, (&mut counter) as CPtr<u8>, 8) }
                 // Clearing a stale event can race a completion. Observe CQ
                 // after the clear, before relying on a new notification.
                 if let Option.Some(completion) = self.pop().map_err(|why| ring_io(why))? {
@@ -783,6 +920,33 @@ priv fn descriptors(files: [File]): List<i32> {
     result
 }
 
+priv fn submission(user_data: u64, opcode: u8, fd: i32, flags: u8, address: u64, op_flags: u32): Sqe {
+    Sqe {
+        opcode,
+        flags,
+        fd,
+        address,
+        op_flags,
+        data: user_data,
+        priority: 0,
+        offset: 0,
+        length: 0,
+        index: 0,
+        personality: 0,
+        file_index: 0,
+        address3: 0,
+        reserved: 0,
+    }
+}
+
+priv fn poll_bits(interest: Interest): u32 {
+    match interest {
+        Interest.Readable => 1,
+        Interest.Writable => 4,
+        Interest.Both => 5,
+    }
+}
+
 priv fn ring_io(why: RingError): IoError {
     let code = match why {
         RingError.Kernel(raw) => Option.Some(raw),
@@ -791,7 +955,7 @@ priv fn ring_io(why: RingError): IoError {
     let kind = match why {
         RingError.Unsupported => IoErrorKind.Unsupported,
         RingError.Blocked => IoErrorKind.PermissionDenied,
-        RingError.NoPending => IoErrorKind.InvalidInput,
+        RingError.NoPending | RingError.NotOutstanding | RingError.CancellationPending => IoErrorKind.InvalidInput,
         RingError.Kernel(raw) => __io_kind(raw),
         _ => IoErrorKind.Other,
     }
@@ -841,4 +1005,166 @@ test "io_uring validates bounds, submits NOPs and returns CQEs when allowed" {
     assert_eq(completed[0].user_data, 13)?
     assert_eq(completed[0].io_result()?, 0)?
     ring.unregister_files()?
+}
+
+priv fn test_map(): Mapping {
+    let size: usize = 4096
+    let pointer = unsafe { mmap(CPtr.null(), size, 3, 0x22, -1, 0) }
+    if unsafe { pointer as usize == usize.MAX } {
+        panic("could not allocate mock io_uring mapping")
+    }
+    unsafe { Mapping { pointer, size } }
+}
+
+priv fn test_ring(): Ring {
+    Ring {
+        fd: Descriptor { value: -1 },
+        sq: test_map(),
+        cq: Option.Some(test_map()),
+        entries: test_map(),
+        settings: Setup {
+            sq_entries: 4,
+            cq_entries: 4,
+            flags: 0,
+            cpu: 0,
+            idle: 0,
+            features: 0,
+            wq_fd: 0,
+            reserved: [0; 3],
+            sq: SqOffsets {
+                head: 0,
+                tail: 4,
+                mask: 8,
+                entries: 12,
+                flags: 16,
+                dropped: 20,
+                array: 64,
+                reserved: 0,
+                addr: 0,
+            },
+            cq: CqOffsets {
+                head: 0,
+                tail: 4,
+                mask: 8,
+                entries: 12,
+                overflow: 16,
+                cqes: 64,
+                flags: 20,
+                reserved: 0,
+                addr: 0,
+            },
+        },
+        staged: 0,
+        cq_head: 0,
+        keys: Set.new(),
+        files: Map.new(),
+        polls: Map.new(),
+        cancellation_targets: Map.new(),
+        cancelling: Set.new(),
+        registered: 0,
+        event: Option.None,
+    }
+}
+
+priv fn complete_mock(ring: &Ring, slot: usize, user_data: u64, result: i32) {
+    unsafe {
+        let cq = ring.cq_pointer()
+        *((cq + ring.settings.cq.cqes as usize) as CPtr<Cqe> + slot) = Cqe { data: user_data, result, flags: 0 }
+        __atomic_store_u32(word(cq, ring.settings.cq.tail), slot as u32 + 1)
+    }
+}
+
+test "io_uring reserve admits cancellation and prevents key reuse before the cancel CQE" {
+    if os == Os.Linux {
+        assert(Ring.with_cq_size(1, Option.Some(1)).err() == Option.Some(RingError.BadSize))?
+        let mut ring = test_ring()
+        ring.nop(10)?
+        ring.nop(20)?
+        ring.drained_nop(30)?
+        assert(ring.nop(40).err() == Option.Some(RingError.QueueFull))?
+        ring.cancel(90, 10)?
+        assert(ring.cancel(99, 10).err() == Option.Some(RingError.CancellationPending))?
+        assert(ring.cancel(99, 90).err() == Option.Some(RingError.NotOutstanding))?
+        unsafe {
+            let entries = ring.entries.pointer as CPtr<Sqe>
+            assert_eq((*(entries + 2)).flags, 2)?
+            assert_eq((*(entries + 3)).opcode, 14)?
+            assert_eq((*(entries + 3)).address, 10)?
+            assert_eq((*(entries + 3)).data, 90)?
+            __atomic_store_u32(word(ring.sq.pointer, ring.settings.sq.head), 4)
+        }
+        complete_mock(&ring, 0, 10, -125)
+        complete_mock(&ring, 1, 20, 0)
+        assert_eq(ring.pop()?.unwrap().result, -125)?
+        assert_eq(ring.pop()?.unwrap().user_data, 20)?
+        assert(ring.nop(10).err() == Option.Some(RingError.DuplicateKey))?
+        complete_mock(&ring, 2, 90, 0)
+        assert_eq(ring.pop()?.unwrap().user_data, 90)?
+        ring.nop(10)?
+    }
+}
+
+test "io_uring poll retains and releases a separate socket descriptor" {
+    if os == Os.Linux {
+        let listener = net.TcpListener.bind("127.0.0.1:0")?
+        let address = listener.local_addr()?.to_text()
+        let original = TcpStream.connect(address.as_str())?
+        let _peer = listener.accept()?
+        let mut ring = test_ring()
+        ring.poll_socket(55, &original, Interest.Both)?
+        let fd = ring.polls.get(&55).unwrap().value
+        assert(fd != original.as_raw_fd() as i32)?
+        let fd_flags = unsafe { fcntl(fd, 1) }
+        assert(fd_flags & 1 == 1)?
+        unsafe {
+            let sqe = ring.entries.pointer as CPtr<Sqe>
+            assert_eq((*sqe).fd, fd)?
+            assert_eq((*sqe).op_flags, 5)?
+            assert_eq((*sqe).opcode, 6)?
+        }
+        complete_mock(&ring, 0, 55, 1)
+        assert_eq(ring.pop()?.unwrap().io_result()?, 1)?
+        assert(!ring.polls.contains_key(&55))?
+        assert_eq(unsafe { fcntl(fd, 1) }, -1)?
+    }
+}
+
+test "io_uring polls loopback and cancels an unready poll when supported" {
+    if os == Os.Linux {
+        let mut ring = match Ring.new(8) {
+            Result.Ok(open) => open,
+            Result.Err(RingError.Blocked | RingError.Unsupported) => {
+                println("SKIP live io_uring poll/cancel: kernel or sandbox policy")
+                return Result.Ok(())
+            }
+            Result.Err(reason) => panic(format("{reason}").as_str()),
+        }
+        let supported = ring.probe()?
+        if !supported.contains(&(6 as u8)) || !supported.contains(&(14 as u8)) {
+            println("SKIP live io_uring poll/cancel: kernel opcodes missing")
+            return Result.Ok(())
+        }
+        let listener = net.TcpListener.bind("127.0.0.1:0")?
+        let address = listener.local_addr()?.to_text()
+        let mut client = TcpStream.connect(address.as_str())?
+        let (mut incoming, _) = listener.accept()?
+        ring.poll_socket(5, &incoming, Interest.Readable)?
+        let _ = ring.submit()?
+        client.write_all("x".as_bytes())?
+        let readable = ring.wait_timeout(Option.Some(Duration.from_secs(1)))?
+        assert_eq(readable.user_data, 5)?
+        assert(readable.io_result()? & 1 != 0)?
+        let mut consumed = List<u8>.new()
+        incoming.read_exact(&mut consumed, 1)?
+        ring.poll_socket(6, &incoming, Interest.Readable)?
+        let _ = ring.submit()?
+        ring.cancel(7, 6)?
+        let target = ring.wait_timeout(Option.Some(Duration.from_secs(1)))?
+        let cancel = ring.wait_timeout(Option.Some(Duration.from_secs(1)))?
+        if target.user_data == 6 {
+            assert_eq((target.result, cancel.user_data, cancel.result), (-125, 7, 0))?
+        } else {
+            assert_eq((cancel.result, target.user_data, target.result), (-125, 7, 0))?
+        }
+    }
 }

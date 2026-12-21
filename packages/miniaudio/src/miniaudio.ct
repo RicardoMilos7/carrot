@@ -26,6 +26,17 @@ enum Backend : Copy, Clone, Eq, Debug {
     Null,
 }
 
+/// A second-order in-memory filter, independent of any audio device.
+///
+/// ```
+/// use miniaudio.Filter
+/// assert(Filter.LowPass != Filter.HighPass)
+/// ```
+enum Filter : Copy, Clone, Eq, Debug {
+    LowPass,
+    HighPass,
+}
+
 /// Sample rate, channel count, and owned interleaved float samples.
 ///
 /// ```
@@ -141,6 +152,7 @@ priv fn library_error(failure: LibraryError): AudioError {
 priv struct Native {
     library: Library,
     error_description: c fn(i32): CPtr<CChar>,
+    error_name: c fn(i32): CPtr<CChar>,
     decode: c fn(CPtr<CVoid>, usize, u32, u32, CPtr<f32>, u64, CPtr<u64>): i32,
     encode: c fn(CPtr<f32>, u64, u32, u32, CPtr<u8>, usize, CPtr<usize>): i32,
     play: c fn(CPtr<f32>, u64, u32, u32, u8, CPtr<CPtr<raw.cma_player>>): i32,
@@ -155,6 +167,10 @@ Native {
             return Result.Err(AudioError.Version)
         }
         let error_description = library.symbol("cma_error").map_err(library_error)? as c fn(i32): CPtr<CChar>
+        let error_name = match library.symbol("cma_error_name") {
+            Result.Ok(symbol) => symbol as c fn(i32): CPtr<CChar>,
+            Result.Err(_) => CPtr<CVoid>.null() as c fn(i32): CPtr<CChar>,
+        }
         let decode = library.symbol("cma_decode_f32").map_err(library_error)? as c fn(
             CPtr<CVoid>,
             usize,
@@ -183,7 +199,7 @@ Native {
         ): i32
         let consumed = library.symbol("cma_frames_played").map_err(library_error)? as c fn(CPtr<raw.cma_player>): u64
         let close = library.symbol("cma_player_close").map_err(library_error)? as c fn(CPtr<raw.cma_player>)
-        Result.Ok(Native { library, error_description, decode, encode, play, consumed, close })
+        Result.Ok(Native { library, error_description, error_name, decode, encode, play, consumed, close })
     }
 
     priv unsafe fn check(&self, status: i32): Result<(), AudioError> {
@@ -191,7 +207,15 @@ Native {
             return Result.Ok(())
         }
         let text = (self.error_description)(status)
-        Result.Err(AudioError.Native(status, if text.is_null() { "".to_string() } else { CStr.to_string(text) }))
+        let detail = if text.is_null() { "".to_string() } else { CStr.to_string(text) }
+        if !(self.error_name as CPtr<CVoid>).is_null() {
+            let code = (self.error_name)(status)
+            if !code.is_null() {
+                let name = CStr.to_string(code)
+                return Result.Err(AudioError.Native(status, format("{name}: {detail}")))
+            }
+        }
+        Result.Err(AudioError.Native(status, detail))
     }
 }
 
@@ -407,6 +431,107 @@ Audio {
             }
             Result.Ok(Capture { native: self.native.clone(), handle, rate, channels, read_native, dropped, close })
         }
+    }
+
+    /// Resample and remix interleaved PCM to the requested rate and channels.
+    /// The output limit is checked before conversion; there is no truncation.
+    ///
+    /// ```
+    /// use miniaudio.{Audio, AudioError, Pcm}
+    /// fn stereo(audio: &Audio, pcm: &Pcm): Result<Pcm, AudioError> {
+    ///     audio.convert(pcm, rate: 48000, channels: 2, max_frames: 48000)
+    /// }
+    /// ```
+    fn convert(&self, pcm: &Pcm, rate: u32, channels: u32, max_frames: usize): Result<Pcm, AudioError> {
+        if !valid_format(channels, rate) || max_frames == 0 {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        if max_frames > MAX / channels as usize {
+            return Result.Err(AudioError.Limit)
+        }
+        let mut output = List<f32>.new()
+        if pcm.frames() == 0 {
+            return Pcm.new(rate, channels, output)
+        }
+        output.resize(max_frames * channels as usize, 0.0)
+        let mut frames: u64 = 0
+        unsafe {
+            let native = self.native.get()
+            let function = native.library.symbol("cma_convert_f32").map_err(library_error)? as c fn(
+                CPtr<f32>,
+                u64,
+                u32,
+                u32,
+                CPtr<f32>,
+                u64,
+                u32,
+                u32,
+                CPtr<u64>,
+            ): i32
+            let status = function(
+                (&pcm.samples[0]) as CPtr<f32>,
+                pcm.frames() as u64,
+                pcm.channels,
+                pcm.rate,
+                (&mut output[0]) as CPtr<f32>,
+                max_frames as u64,
+                channels,
+                rate,
+                (&mut frames) as CPtr<u64>,
+            )
+            native.check(status)?
+        }
+        if frames > max_frames as u64 {
+            return Result.Err(AudioError.Limit)
+        }
+        output.truncate(frames as usize * channels as usize)
+        Pcm.new(rate, channels, output)
+    }
+
+    /// Apply a low-pass or high-pass filter to complete PCM without a device.
+    /// Cutoff is in Hz and must be below half the sample rate. Filter state is
+    /// initialized for this buffer; independent calls are not a streaming filter.
+    ///
+    /// ```
+    /// use miniaudio.{Audio, AudioError, Filter, Pcm}
+    /// fn smooth(audio: &Audio, pcm: &Pcm): Result<Pcm, AudioError> {
+    ///     audio.filter(pcm, Filter.LowPass, 1200.0)
+    /// }
+    /// ```
+    fn filter(&self, pcm: &Pcm, mode: Filter, cutoff: f64, q: f64 = 0.7071067811865476): Result<Pcm, AudioError> {
+        if !(cutoff > 0.0 && cutoff < pcm.rate as f64 / 2.0 && q >= 0.01 && q <= 20.0) {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        let mut output = List<f32>.new()
+        if pcm.frames() == 0 {
+            return Pcm.new(pcm.rate, pcm.channels, output)
+        }
+        output.resize(pcm.samples.len(), 0.0)
+        unsafe {
+            let native = self.native.get()
+            let function = native.library.symbol("cma_filter_f32").map_err(library_error)? as c fn(
+                CPtr<f32>,
+                u64,
+                u32,
+                u32,
+                CPtr<f32>,
+                u8,
+                f64,
+                f64,
+            ): i32
+            let status = function(
+                (&pcm.samples[0]) as CPtr<f32>,
+                pcm.frames() as u64,
+                pcm.channels,
+                pcm.rate,
+                (&mut output[0]) as CPtr<f32>,
+                if mode == Filter.HighPass { 1 } else { 0 },
+                cutoff,
+                q,
+            )
+            native.check(status)?
+        }
+        Pcm.new(pcm.rate, pcm.channels, output)
     }
 
     /// Start playback from a private fixed buffer. The native callback copies

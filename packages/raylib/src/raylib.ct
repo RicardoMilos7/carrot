@@ -1338,31 +1338,101 @@ Frame : Drop {
 }
 
 test "Raylib 5.5 compact value layouts and explicit path" {
-    assert_eq(Color.size(), 4)?
-    assert_eq(Vector2.size(), 8)?
-    assert_eq(Vector3.size(), 12)?
-    assert_eq(raw.Image.size(), 24)?
-    assert_eq(Vector4.size(), 16)?
-    assert_eq(Rectangle.size(), 16)?
-    assert_eq(Camera2D.size(), 24)?
-    assert_eq(Camera3D.size(), 44)?
-    assert_eq(raw.Texture2D.size(), 20)?
-    assert_eq(raw.Font.size(), 48)?
-    assert_eq(raw.Mesh.size(), 120)?
-    assert_eq(raw.Model.size(), 120)?
-    assert_eq(raw.Sound.size(), 40)?
+    assert_eq(raw.Color.size(), 4)?
+    assert_eq(raw.Color.align(), 1)?
+    assert_eq(raw.Color.fields[0].offset, 0)?
+    assert_eq(raw.Color.fields[1].offset, 1)?
+    assert_eq(raw.Color.fields[2].offset, 2)?
     assert_eq(raw.Color.fields[3].offset, 3)?
+    assert_eq(raw.Vector2.size(), 8)?
+    assert_eq(raw.Vector2.align(), 4)?
+    assert_eq(raw.Vector2.fields[0].offset, 0)?
     assert_eq(raw.Vector2.fields[1].offset, 4)?
+    assert_eq(raw.Vector3.size(), 12)?
+    assert_eq(raw.Vector3.align(), 4)?
+    assert_eq(raw.Vector3.fields[0].offset, 0)?
+    assert_eq(raw.Vector3.fields[1].offset, 4)?
     assert_eq(raw.Vector3.fields[2].offset, 8)?
+    assert_eq(raw.Vector4.size(), 16)?
+    assert_eq(raw.Vector4.align(), 4)?
+    assert_eq(raw.Vector4.fields[0].offset, 0)?
+    assert_eq(raw.Vector4.fields[1].offset, 4)?
+    assert_eq(raw.Vector4.fields[2].offset, 8)?
     assert_eq(raw.Vector4.fields[3].offset, 12)?
+    assert_eq(raw.Rectangle.size(), 16)?
+    assert_eq(raw.Rectangle.align(), 4)?
+    assert_eq(raw.Rectangle.fields[0].offset, 0)?
+    assert_eq(raw.Rectangle.fields[1].offset, 4)?
+    assert_eq(raw.Rectangle.fields[2].offset, 8)?
     assert_eq(raw.Rectangle.fields[3].offset, 12)?
+    assert_eq(raw.Camera2D.size(), 24)?
+    assert_eq(raw.Camera2D.align(), 4)?
+    assert_eq(raw.Camera2D.fields[0].offset, 0)?
+    assert_eq(raw.Camera2D.fields[1].offset, 8)?
+    assert_eq(raw.Camera2D.fields[2].offset, 16)?
     assert_eq(raw.Camera2D.fields[3].offset, 20)?
+    assert_eq(raw.Camera3D.size(), 44)?
+    assert_eq(raw.Camera3D.align(), 4)?
+    assert_eq(raw.Camera3D.fields[0].offset, 0)?
+    assert_eq(raw.Camera3D.fields[1].offset, 12)?
+    assert_eq(raw.Camera3D.fields[2].offset, 24)?
+    assert_eq(raw.Camera3D.fields[3].offset, 36)?
     assert_eq(raw.Camera3D.fields[4].offset, 40)?
+    assert_eq(raw.Image.size(), 24)?
+    assert_eq(raw.Image.align(), 8)?
+    assert_eq(raw.Image.fields[0].offset, 0)?
     assert_eq(raw.Image.fields[1].offset, 8)?
+    assert_eq(raw.Image.fields[2].offset, 12)?
+    assert_eq(raw.Image.fields[3].offset, 16)?
+    assert_eq(raw.Image.fields[4].offset, 20)?
+    assert_eq(raw.Texture2D.size(), 20)?
+    assert_eq(raw.Texture2D.align(), 4)?
+    assert_eq(raw.Texture2D.fields[0].offset, 0)?
+    assert_eq(raw.Texture2D.fields[1].offset, 4)?
+    assert_eq(raw.Texture2D.fields[2].offset, 8)?
+    assert_eq(raw.Texture2D.fields[3].offset, 12)?
     assert_eq(raw.Texture2D.fields[4].offset, 16)?
+    assert_eq(raw.Font.size(), 48)?
+    assert_eq(raw.Font.align(), 8)?
+    assert_eq(raw.Font.fields[0].offset, 0)?
+    assert_eq(raw.Font.fields[1].offset, 4)?
+    assert_eq(raw.Font.fields[2].offset, 8)?
+    assert_eq(raw.Font.fields[3].offset, 12)?
     assert_eq(raw.Font.fields[4].offset, 32)?
+    assert_eq(raw.Font.fields[5].offset, 40)?
+    assert_eq(raw.Mesh.size(), 120)?
+    assert_eq(raw.Mesh.align(), 8)?
+    assert_eq(raw.Mesh.fields[0].offset, 0)?
+    assert_eq(raw.Mesh.fields[1].offset, 4)?
+    assert_eq(raw.Mesh.fields[2].offset, 8)?
+    assert_eq(raw.Mesh.fields[3].offset, 16)?
+    assert_eq(raw.Mesh.fields[4].offset, 24)?
+    assert_eq(raw.Mesh.fields[5].offset, 32)?
+    assert_eq(raw.Mesh.fields[6].offset, 40)?
+    assert_eq(raw.Mesh.fields[7].offset, 48)?
+    assert_eq(raw.Mesh.fields[8].offset, 56)?
+    assert_eq(raw.Mesh.fields[9].offset, 64)?
+    assert_eq(raw.Mesh.fields[10].offset, 72)?
+    assert_eq(raw.Mesh.fields[11].offset, 80)?
+    assert_eq(raw.Mesh.fields[12].offset, 88)?
+    assert_eq(raw.Mesh.fields[13].offset, 96)?
+    assert_eq(raw.Mesh.fields[14].offset, 104)?
+    assert_eq(raw.Mesh.fields[15].offset, 108)?
     assert_eq(raw.Mesh.fields[16].offset, 112)?
+    assert_eq(raw.Model.size(), 120)?
+    assert_eq(raw.Model.align(), 8)?
+    assert_eq(raw.Model.fields[0].offset, 0)?
+    assert_eq(raw.Model.fields[1].offset, 64)?
+    assert_eq(raw.Model.fields[2].offset, 68)?
+    assert_eq(raw.Model.fields[3].offset, 72)?
+    assert_eq(raw.Model.fields[4].offset, 80)?
+    assert_eq(raw.Model.fields[5].offset, 88)?
+    assert_eq(raw.Model.fields[6].offset, 96)?
+    assert_eq(raw.Model.fields[7].offset, 104)?
     assert_eq(raw.Model.fields[8].offset, 112)?
+    assert_eq(raw.Sound.size(), 40)?
+    assert_eq(raw.Sound.align(), 8)?
+    assert_eq(raw.Sound.fields[0].offset, 0)?
     assert_eq(raw.Sound.fields[1].offset, 32)?
     unsafe { assert(Session.open_path("relative").is_err())? }
 }

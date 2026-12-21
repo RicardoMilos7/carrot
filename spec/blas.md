@@ -65,16 +65,19 @@ source layout. For fixed-size `math.Vector<N>`, `vector_as_slice`
 borrows components without copying, `vector_from_math` copies into
 a mutable BLAS work buffer, and `vector_to_math<N>` converts a
 contiguous result back with an exact-length check. `MatrixView<T>` borrows a slice and `MatrixViewMut<T>` exclusively
-borrows a List, optionally starting at a physical element offset. A
+borrows a List or fixed-size array, optionally starting at a physical element offset. A
 window must fit its backing span, using checked arithmetic before any
-slice or native pointer is taken. `submatrix` checks the requested
+slice or native pointer is taken. Mutable windows support fixed-size
+arrays and Lists with any allocator; their private native pointer is
+paired with an exclusive compiler-tracked loan. `submatrix` checks the requested
 logical rectangle and retains the parent stride and order without
 allocation; a zero-sized rectangle does not need a data pointer. Views
 borrow their original owner (the [second-class rules](memory-rules.md#8-second-class-types-sc)),
 so the owner cannot be reallocated or accessed through a conflicting
-alias. Only the logical cells of a mutable window can be written. An
-immutable `storage` view includes the physical span between those cells,
-including padding or other columns outside a logical submatrix.
+alias. Only the logical cells of a mutable window can be written. For
+diagnostics and explicit copying, `copy_storage()` returns an owned
+copy of the physical span, including padding or other columns outside a
+logical submatrix. It never gives a writable slice of a shared window.
 Complex types are outside the implemented surface.
 
 ## BL3. CBLAS operations
@@ -91,9 +94,10 @@ dense matrices.
 
 Transpose flags are logical and do not allocate. Matrix operands in
 GEMM, SYRK, and TRSM must agree in storage order. SYRK updates only its
-selected triangle. `gemm_view` and `gemm_view_f32` accept borrowed inputs
-and a mutable output window with the same checks; the owned GEMM methods
-use that same checked implementation. TRSV and TRSM take the specified triangle and diagonal
+selected triangle. All matrix operations have corresponding `_view`
+entry points (such as `gemm_view` and `gemm_view_f32`) for borrowed inputs
+or mutable output windows. The owned methods use the same checked
+implementations; neither path copies the matrix elements. TRSV and TRSM take the specified triangle and diagonal
 convention; nonsingularity is the caller's numerical responsibility for
 these BLAS routines.
 
@@ -117,7 +121,10 @@ mechanism.
 | GESDD | Returns the thin U (m × k), descending nonnegative values (k), and Vᵀ (k × n), where `k = min(m,n)`. A is overwritten. |
 
 Multi-matrix solves require compatible dimensions and equal storage
-order. Loader failures and missing symbols, invalid arguments, singular
+order. Routines that overwrite an input or solution buffer in place
+also offer corresponding `_view` methods for borrowed windows. GETRF,
+GETRI, and determinant keep their consuming owned-factor contracts;
+GETRS can reuse that factor without copying the borrowed right-hand side. Loader failures and missing symbols, invalid arguments, singular
 pivots, non-positive-definite leading minors, iterative nonconvergence,
 and extended LAPACKE workspace-allocation failures have separate error
 representations. Ordinary BLAS routines do not report positive LAPACK

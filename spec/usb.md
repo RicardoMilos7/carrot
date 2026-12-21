@@ -48,9 +48,17 @@ emulation or a class driver.
   Dropping the request or shutting down the worker cancels any in-flight
   isochronous submission and lets the worker reap the completion; queued
   cancelled requests are not submitted.
-- **USB8. Not shipped.** Automatic kernel-driver detachment and continuous
-  isochronous streaming are follow-ups. No real device is required by
-  the verification fixtures.
+- **USB8. Kernel drivers.** Linux systems with libusb detach capability
+  can query, explicitly detach and explicitly reattach an interface's
+  driver. A handle records successful detaches and does not restore
+  unrelated interfaces. Configuration and reset require no owned detach;
+  reattachment requires a released interface. Drop releases claims
+  before attempting restoration. Explicit reattach can return an OS
+  error and a failed reattach leaves its ownership record intact.
+  Other platforms return Unsupported; claims never detach automatically.
+- **USB9. Not shipped.** Continuous isochronous streaming and automatic
+  driver switching are outside this batch API. No real device is used
+  in verification.
 
 Verification: `carrot test packages/usb` covers binary formats and malformed
 values. `packages/usb/fixtures/check_mock.sh carrot` runs the synthetic native

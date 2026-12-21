@@ -75,6 +75,41 @@ fn main() {
 }
 ```
 
+## Test points and edges against a polygon
+
+An owned `geometry.Polygon` closes the last edge automatically and checks
+containment, distance, and intersections. Boundary points are separate
+from interior points; a point on either has zero distance to the fill.
+
+```carrot
+use geometry.{Containment, Point2, Polygon}
+
+fn main() {
+    let points = [Point2.new(0.0, 0.0), Point2.new(3.0, 0.0), Point2.new(0.0, 2.0)]
+    let triangle = Polygon.new(points[0..3]).unwrap()
+    assert_eq(triangle.contains(Point2.new(0.0, 1.0)), Containment.Boundary)
+    assert_eq(triangle.distance(Point2.new(-1.0, 1.0)), Option.Some(1.0))
+}
+```
+
+## Measure geographic distance
+
+`geo.distance` takes validated latitude and longitude and defaults to the
+WGS84 ellipsoid. If you want the quicker spherical approximation, pass
+`model: geo.EarthModel.MeanSphere`. Nearly antipodal inputs can make the
+ellipsoidal method return an error; it never silently switches models.
+
+```carrot
+use geo
+
+fn main() {
+    let jfk = geo.Coordinate.new(40.6, -73.8).unwrap()
+    let heathrow = geo.Coordinate.new(51.6, -0.5).unwrap()
+    let meters = geo.distance(jfk, heathrow).unwrap()
+    assert((meters - 5551759.4).abs() < 0.02)
+}
+```
+
 ## Choose a package
 
 - [`bignum`](/api/bignum/index.html) — use arbitrarily large integers, exact rational numbers, or decimal
@@ -108,14 +143,16 @@ fn main() {
 ## Borrow a dense matrix window
 
 `blas.MatrixView` reads an array or List slice without copying its elements.
-`MatrixViewMut` exclusively borrows a List and writes to it in place. A window
+`MatrixViewMut` exclusively borrows a fixed-size array or List and writes to it in place. A window
 can begin at a physical element offset; `submatrix` selects a checked logical
 rectangle without changing the owner’s stride. These types also work without
 an installed BLAS library when you only need to read or edit matrix cells.
-With an LP64 provider installed, `gemm_view` multiplies borrowed matrices
-and writes into a caller-owned output window. `potrf_view` and `potrs_view`
-offer the same zero-copy interface for Cholesky factorization and solves
-with LAPACKE symbols available. On Linux, a separate system LAPACKE can
+With an LP64 provider installed, every CBLAS matrix operation has a
+`_view` entry point. For example, `gemm_view` multiplies borrowed matrices
+and writes into a caller-owned output window. With LAPACKE available,
+the same interface is supported by in-place linear solves and Cholesky
+factorization, QR, least squares, eigenvalues, and thin SVD, such as
+`gesv_view`, `geqrf_view`, and `gesdd_view`. On Linux, a separate system LAPACKE can
 be used alongside OpenBLAS. Append `_f32` for single precision.
 
 ```carrot

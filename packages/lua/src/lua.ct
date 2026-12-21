@@ -4,6 +4,8 @@ priv use std.target.{Os, os}
 
 priv use raw
 priv use raw.lua_State
+use worker.run_callback_worker
+priv use worker.{Worker, WorkerBridge}
 
 priv const MAX_TEXT: usize = 1048576
 priv const MAX_VALUES: usize = 4096
@@ -20,6 +22,7 @@ error enum LuaError : Debug {
     Memory "Lua could not allocate a state or extend its stack",
     Limit "Lua source or values exceed the conversion limits",
     Argument "invalid Lua function path or table key",
+    Worker(String) "Lua worker: {0}",
     Unsupported(i32) "Lua value type {0} cannot be copied to Carrot",
     Script(i32, String) "Lua status {0}: {1}",
 }
@@ -144,6 +147,8 @@ struct State {
     priv library: Library,
     priv api: Api,
     priv inner: CPtr<lua_State>,
+    priv worker_bridge: List<WorkerBridge>,
+    priv workers: List<Heap<Worker>>,
 }
 
 State {
@@ -183,7 +188,7 @@ State {
         if inner.is_null() {
             return Result.Err(LuaError.Memory)
         }
-        let state = State { library, api, inner }
+        let state = State { library, api, inner, worker_bridge: List.new(), workers: List.new() }
         state.prepare_traceback()?
         Result.Ok(state)
     }
@@ -284,6 +289,67 @@ State {
         }
     }
 
+    /// Load the optional protected callback bridge at an explicitly trusted
+    /// absolute path. It must link the exact Lua shared library in this state.
+    ///
+    /// ```
+    /// use lua.State
+    /// if let Result.Ok(mut vm) = State.open() {
+    ///     assert(unsafe { vm.load_worker_bridge("relative") }.is_err())
+    /// }
+    /// ```
+    unsafe fn load_worker_bridge(&mut self, path: str): Result<(), LuaError> {
+        if !self.worker_bridge.is_empty() {
+            return Result.Err(LuaError.Worker("a worker bridge is already loaded".to_string()))
+        }
+        let bridge = WorkerBridge.load(path, self.api.lua_gettop as usize)?
+        self.worker_bridge.push(bridge)
+        Result.Ok(())
+    }
+
+    /// Register a named Lua function backed by a trusted executable using the
+    /// run_callback_worker protocol. Carrot panics or timeouts in that process
+    /// become Lua errors without ending the VM. No shell is invoked.
+    ///
+    /// Lua supplies one byte string, and the worker returns one byte string or
+    /// an error. Arguments and results are bounded to 64 KiB. Registration does
+    /// not start a process; each call explicitly launches the selected worker.
+    ///
+    /// ```
+    /// use lua.{LuaError, State}
+    /// fn expose(state: &mut State, absolute_worker: str): Result<(), LuaError> {
+    ///     state.register_worker("convert", absolute_worker, 1000)
+    /// }
+    /// ```
+    fn register_worker(&mut self, name: str, absolute_worker: str, timeout_ms: u64): Result<(), LuaError> {
+        if !valid_identifier(name) {
+            return Result.Err(LuaError.Argument)
+        }
+        if self.worker_bridge.is_empty() {
+            return Result.Err(LuaError.Worker("load the native worker bridge first".to_string()))
+        }
+        // Keep contexts for old Lua closures saved before re-registration.
+        if self.workers.len() >= 256 {
+            return Result.Err(LuaError.Limit)
+        }
+        let worker = Heap.new(Worker.open(absolute_worker, timeout_ms)?)
+        let cname = CString.from(name)
+        unsafe {
+            let code = self.worker_bridge[0].install(self.inner, cname.as_ptr(), (&*worker) as CPtr<Worker>)
+            if code != 0 {
+                let failure = if (self.api.lua_gettop)(self.inner) > 1 {
+                    self.script_error(code)
+                } else {
+                    LuaError.Memory
+                }
+                (self.api.lua_settop)(self.inner, 1)
+                return Result.Err(failure)
+            }
+        }
+        self.workers.push(worker)
+        Result.Ok(())
+    }
+
     /// Call a global function or a dot-separated table member with detached
     /// arguments. The path consists of ASCII identifiers, and is not Lua code.
     /// Returned values follow the same copying and traceback rules as evaluate.
@@ -380,6 +446,21 @@ State {
     }
 }
 
+priv fn valid_identifier(name: str): bool {
+    if name.is_empty() || name.len() > 256 {
+        return false
+    }
+    let bytes = name.as_bytes()
+    for i in 0..bytes.len() {
+        let byte = bytes[i]
+        let letter = (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95
+        if !letter && !(i > 0 && byte >= 48 && byte <= 57) {
+            return false
+        }
+    }
+    true
+}
+
 // Lua parses literal arguments itself under the protected text loader.
 // No argument bytes or function path are interpolated as executable source.
 priv fn call_source(name: str, arguments: [Value]): Result<String, LuaError> {
@@ -389,16 +470,8 @@ priv fn call_source(name: str, arguments: [Value]): Result<String, LuaError> {
     let mut source = String.from("return _ENV")
     let mut segments = name.split(".")
     while let Option.Some(segment) = segments.next() {
-        if segment.is_empty() {
+        if !valid_identifier(segment) {
             return Result.Err(LuaError.Argument)
-        }
-        let bytes = segment.as_bytes()
-        for i in 0..bytes.len() {
-            let byte = bytes[i]
-            let letter = (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95
-            if !letter && !(i > 0 && byte >= 48 && byte <= 57) {
-                return Result.Err(LuaError.Argument)
-            }
         }
         append(&mut source, "['")?
         append(&mut source, segment)?

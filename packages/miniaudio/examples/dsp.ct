@@ -1,0 +1,53 @@
+use std.env.args
+
+use miniaudio.{Audio, AudioError, Filter, Pcm}
+
+fn main(): Result<()> {
+    let argv = args()
+    assert_eq(argv.len(), 2)
+    let audio = unsafe { Audio.open_path(argv[1].as_str())? }
+    let one = Pcm.generate(48000, 1, 2048, |_, _| { 0.5 })?
+    let stereo = audio.convert(&one, 48000, 2, 2048)?
+    assert_eq(stereo.frames(), 2048)
+    assert_eq(stereo.channels(), 2)
+    for value in stereo.samples() {
+        assert_eq(value, 0.5 as f32)
+    }
+    let downsampled = audio.convert(&stereo, 24000, 1, 1024)?
+    assert_eq(downsampled.rate(), 24000)
+    assert_eq(downsampled.frames(), 1024)
+    assert((downsampled.samples()[1023] - 0.5).abs() < 0.0001)
+    let small = audio.convert(&stereo, 24000, 1, 1023)
+    if let Result.Err(AudioError.Native(code, message)) = small {
+        assert_eq(code, -5)
+        assert(message.contains("MA_OUT_OF_RANGE"))
+    } else {
+        assert(false)
+    }
+    let low = audio.filter(&stereo, Filter.LowPass, 1000.0)?
+    let high = audio.filter(&stereo, Filter.HighPass, 1000.0)?
+    assert_eq(low.frames(), stereo.frames())
+    assert_eq(high.frames(), stereo.frames())
+    assert((low.samples()[4094] - 0.5).abs() < 0.0001)
+    assert(high.samples()[4095].abs() < 0.0001)
+    assert(audio.filter(&stereo, Filter.LowPass, 24000.0).is_err())
+    assert(audio.filter(&stereo, Filter.HighPass, 1000.0, q: 0.0).is_err())
+
+    // Exercise converter rounding at uncommon rates and chunk sizes.
+    for frames in [1 as usize, 2, 3, 11, 480, 481] {
+        let data = Pcm.generate(44100, 2, frames, |_, channel| {
+            if channel == 0 {
+                0.5
+            } else {
+                -0.5
+            }
+        })?
+        let converted = audio.convert(&data, 48000, 2, 1024)?
+        assert(converted.frames() <= 1024)
+        assert_eq(converted.samples().len(), converted.frames() * 2)
+    }
+    let empty = Pcm.new(48000, 2, List<f32>.new())?
+    assert_eq(audio.convert(&empty, 44100, 1, 16)?.frames(), 0)
+    println("miniaudio DSP: channel mixing, resampling, filters and native status names")
+    Result.Ok(())
+}

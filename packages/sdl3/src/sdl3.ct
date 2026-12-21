@@ -1403,15 +1403,117 @@ Session : Drop {
 }
 
 test "SDL 3.2 event and audio layouts" {
-    assert_eq(raw.SDL_Event.size(), 128)?
-    assert_eq(raw.SDL_Event.align(), 8)?
+    assert_eq(raw.SDL_Rect.size(), 16)?
+    assert_eq(raw.SDL_Rect.align(), 4)?
+    assert_eq(raw.SDL_Rect.fields[0].offset, 0)?
+    assert_eq(raw.SDL_Rect.fields[1].offset, 4)?
+    assert_eq(raw.SDL_Rect.fields[2].offset, 8)?
+    assert_eq(raw.SDL_Rect.fields[3].offset, 12)?
+    assert_eq(raw.SDL_FRect.size(), 16)?
+    assert_eq(raw.SDL_FRect.align(), 4)?
+    assert_eq(raw.SDL_FRect.fields[0].offset, 0)?
+    assert_eq(raw.SDL_FRect.fields[1].offset, 4)?
+    assert_eq(raw.SDL_FRect.fields[2].offset, 8)?
+    assert_eq(raw.SDL_FRect.fields[3].offset, 12)?
     assert_eq(raw.SDL_AudioSpec.size(), 12)?
+    assert_eq(raw.SDL_AudioSpec.align(), 4)?
+    assert_eq(raw.SDL_AudioSpec.fields[0].offset, 0)?
+    assert_eq(raw.SDL_AudioSpec.fields[1].offset, 4)?
+    assert_eq(raw.SDL_AudioSpec.fields[2].offset, 8)?
+    assert_eq(raw.SDL_WindowEvent.size(), 32)?
+    assert_eq(raw.SDL_WindowEvent.align(), 8)?
+    assert_eq(raw.SDL_WindowEvent.fields[0].offset, 0)?
+    assert_eq(raw.SDL_WindowEvent.fields[1].offset, 4)?
+    assert_eq(raw.SDL_WindowEvent.fields[2].offset, 8)?
+    assert_eq(raw.SDL_WindowEvent.fields[3].offset, 16)?
+    assert_eq(raw.SDL_WindowEvent.fields[4].offset, 20)?
+    assert_eq(raw.SDL_WindowEvent.fields[5].offset, 24)?
+    assert_eq(raw.SDL_KeyboardEvent.size(), 40)?
+    assert_eq(raw.SDL_KeyboardEvent.align(), 8)?
+    assert_eq(raw.SDL_KeyboardEvent.fields[0].offset, 0)?
+    assert_eq(raw.SDL_KeyboardEvent.fields[1].offset, 4)?
+    assert_eq(raw.SDL_KeyboardEvent.fields[2].offset, 8)?
+    assert_eq(raw.SDL_KeyboardEvent.fields[3].offset, 16)?
+    assert_eq(raw.SDL_KeyboardEvent.fields[4].offset, 20)?
+    assert_eq(raw.SDL_KeyboardEvent.fields[5].offset, 24)?
+    assert_eq(raw.SDL_KeyboardEvent.fields[6].offset, 28)?
+    assert_eq(raw.SDL_KeyboardEvent.fields[7].offset, 32)?
+    assert_eq(raw.SDL_KeyboardEvent.fields[8].offset, 34)?
+    assert_eq(raw.SDL_KeyboardEvent.fields[9].offset, 36)?
+    assert_eq(raw.SDL_KeyboardEvent.fields[10].offset, 37)?
+    assert_eq(raw.SDL_MouseMotionEvent.size(), 48)?
+    assert_eq(raw.SDL_MouseMotionEvent.align(), 8)?
+    assert_eq(raw.SDL_MouseMotionEvent.fields[0].offset, 0)?
+    assert_eq(raw.SDL_MouseMotionEvent.fields[1].offset, 4)?
+    assert_eq(raw.SDL_MouseMotionEvent.fields[2].offset, 8)?
+    assert_eq(raw.SDL_MouseMotionEvent.fields[3].offset, 16)?
+    assert_eq(raw.SDL_MouseMotionEvent.fields[4].offset, 20)?
+    assert_eq(raw.SDL_MouseMotionEvent.fields[5].offset, 24)?
+    assert_eq(raw.SDL_MouseMotionEvent.fields[6].offset, 28)?
+    assert_eq(raw.SDL_MouseMotionEvent.fields[7].offset, 32)?
+    assert_eq(raw.SDL_MouseMotionEvent.fields[8].offset, 36)?
+    assert_eq(raw.SDL_MouseMotionEvent.fields[9].offset, 40)?
+    assert_eq(raw.SDL_MouseButtonEvent.size(), 40)?
+    assert_eq(raw.SDL_MouseButtonEvent.align(), 8)?
+    assert_eq(raw.SDL_MouseButtonEvent.fields[0].offset, 0)?
+    assert_eq(raw.SDL_MouseButtonEvent.fields[1].offset, 4)?
+    assert_eq(raw.SDL_MouseButtonEvent.fields[2].offset, 8)?
+    assert_eq(raw.SDL_MouseButtonEvent.fields[3].offset, 16)?
+    assert_eq(raw.SDL_MouseButtonEvent.fields[4].offset, 20)?
+    assert_eq(raw.SDL_MouseButtonEvent.fields[5].offset, 24)?
+    assert_eq(raw.SDL_MouseButtonEvent.fields[6].offset, 25)?
+    assert_eq(raw.SDL_MouseButtonEvent.fields[7].offset, 26)?
+    assert_eq(raw.SDL_MouseButtonEvent.fields[8].offset, 27)?
+    assert_eq(raw.SDL_MouseButtonEvent.fields[9].offset, 28)?
+    assert_eq(raw.SDL_MouseButtonEvent.fields[10].offset, 32)?
     assert_eq(raw.SDL_MouseWheelEvent.size(), 48)?
+    assert_eq(raw.SDL_MouseWheelEvent.align(), 8)?
+    assert_eq(raw.SDL_MouseWheelEvent.fields[0].offset, 0)?
+    assert_eq(raw.SDL_MouseWheelEvent.fields[1].offset, 4)?
+    assert_eq(raw.SDL_MouseWheelEvent.fields[2].offset, 8)?
+    assert_eq(raw.SDL_MouseWheelEvent.fields[3].offset, 16)?
+    assert_eq(raw.SDL_MouseWheelEvent.fields[4].offset, 20)?
+    assert_eq(raw.SDL_MouseWheelEvent.fields[5].offset, 24)?
+    assert_eq(raw.SDL_MouseWheelEvent.fields[6].offset, 28)?
     assert_eq(raw.SDL_MouseWheelEvent.fields[7].offset, 32)?
+    assert_eq(raw.SDL_MouseWheelEvent.fields[8].offset, 36)?
     assert_eq(raw.SDL_MouseWheelEvent.fields[9].offset, 40)?
     assert_eq(raw.SDL_TextInputEvent.size(), 32)?
+    assert_eq(raw.SDL_TextInputEvent.align(), 8)?
+    assert_eq(raw.SDL_TextInputEvent.fields[0].offset, 0)?
+    assert_eq(raw.SDL_TextInputEvent.fields[1].offset, 4)?
+    assert_eq(raw.SDL_TextInputEvent.fields[2].offset, 8)?
+    assert_eq(raw.SDL_TextInputEvent.fields[3].offset, 16)?
     assert_eq(raw.SDL_TextInputEvent.fields[4].offset, 24)?
     assert_eq(raw.SDL_TextEditingEvent.size(), 40)?
+    assert_eq(raw.SDL_TextEditingEvent.align(), 8)?
+    assert_eq(raw.SDL_TextEditingEvent.fields[0].offset, 0)?
+    assert_eq(raw.SDL_TextEditingEvent.fields[1].offset, 4)?
+    assert_eq(raw.SDL_TextEditingEvent.fields[2].offset, 8)?
+    assert_eq(raw.SDL_TextEditingEvent.fields[3].offset, 16)?
+    assert_eq(raw.SDL_TextEditingEvent.fields[4].offset, 24)?
     assert_eq(raw.SDL_TextEditingEvent.fields[5].offset, 32)?
+    assert_eq(raw.SDL_TextEditingEvent.fields[6].offset, 36)?
+    assert_eq(raw.SDL_UserEvent.size(), 40)?
+    assert_eq(raw.SDL_UserEvent.align(), 8)?
+    assert_eq(raw.SDL_UserEvent.fields[0].offset, 0)?
+    assert_eq(raw.SDL_UserEvent.fields[1].offset, 4)?
+    assert_eq(raw.SDL_UserEvent.fields[2].offset, 8)?
+    assert_eq(raw.SDL_UserEvent.fields[3].offset, 16)?
+    assert_eq(raw.SDL_UserEvent.fields[4].offset, 20)?
+    assert_eq(raw.SDL_UserEvent.fields[5].offset, 24)?
+    assert_eq(raw.SDL_UserEvent.fields[6].offset, 32)?
+    assert_eq(raw.SDL_Event.size(), 128)?
+    assert_eq(raw.SDL_Event.align(), 8)?
+    assert_eq(raw.SDL_Event.fields[0].offset, 0)?
+    assert_eq(raw.SDL_Event.fields[1].offset, 0)?
+    assert_eq(raw.SDL_Event.fields[2].offset, 0)?
+    assert_eq(raw.SDL_Event.fields[3].offset, 0)?
+    assert_eq(raw.SDL_Event.fields[4].offset, 0)?
+    assert_eq(raw.SDL_Event.fields[5].offset, 0)?
+    assert_eq(raw.SDL_Event.fields[6].offset, 0)?
+    assert_eq(raw.SDL_Event.fields[7].offset, 0)?
+    assert_eq(raw.SDL_Event.fields[8].offset, 0)?
+    assert_eq(raw.SDL_Event.fields[9].offset, 0)?
     unsafe { assert(Session.open_path("relative").is_err())? }
 }

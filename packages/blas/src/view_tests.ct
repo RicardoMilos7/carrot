@@ -1,8 +1,9 @@
 //! Borrow, ranges, and logical windows independent of any installed provider.
 
+priv use std.alloc.Arena
 priv use std.testing.{pass_env, should_not_compile}
 
-priv use blas.{Blas, BlasError, Layout, Matrix, MatrixView, MatrixViewMut, Order, Transpose, Triangle}
+priv use blas.{Blas, BlasError, Diagonal, Layout, Matrix, MatrixView, MatrixViewMut, Order, Side, Transpose, Triangle}
 
 test "matrix windows respect bounds, padding, offsets, and adjacent columns" {
     let source = [99, 1, 2, 91, 3, 4, 92]
@@ -14,8 +15,11 @@ test "matrix windows respect bounds, padding, offsets, and adjacent columns" {
     assert_eq(column.get(1, 0), Option.Some(4))?
     assert_eq(column.get(0, 1), Option.None)?
     assert_eq(column.layout().leading_dimension(), 3)?
-    assert_eq(column.storage().to_list(), List.from([2, 91, 3, 4]))?
-    assert_eq(view.submatrix(2, 2, 0, 0)?.storage().len(), 0)?
+    let mut copied_span = column.copy_storage()
+    assert_eq(copied_span, List.from([2, 91, 3, 4]))?
+    copied_span[0] = 100
+    assert_eq(column.get(0, 0), Option.Some(2))?
+    assert_eq(view.submatrix(2, 2, 0, 0)?.layout().required(), 0)?
     assert(
         match view.submatrix(0, 1, 1, usize.MAX) {
             Result.Err(BlasError.Shape(_)) => true,
@@ -211,4 +215,164 @@ test "native borrowed Cholesky solves preserve factors and offset buffers" {
     assert_eq(nonpositive[0], 90.0 as f32)?
     assert_eq(nonpositive[3], 91.0 as f32)?
     assert_eq(nonpositive[6], 92.0 as f32)?
+}
+
+#[pass_env("LD_LIBRARY_PATH")]
+test "native level 2 and 3 operations preserve neighboring elements of borrowed windows" {
+    let blas = Blas.open() orelse return skip("LP64 CBLAS is unavailable")
+    let shape = Layout.new(2, 2, 3, Order.RowMajor)?
+    let source: [f64; 7] = [99.0, 2.0, 1.0, 91.0, 0.0, 3.0, 92.0]
+    let a = MatrixView<f64>.from_slice(shape, source[0..source.len()], 1)?
+    let x = List.from([1.0, 3.0])
+    let mut y = List.from([0.0, 0.0])
+    blas.gemv_view(1.0, &a, Transpose.No, x.as_slice(), 0.0, &mut y)?
+    assert_eq(y, List.from([5.0, 9.0]))?
+    blas.trsv_view(&a, Triangle.Upper, Transpose.No, Diagonal.NonUnit, &mut y)?
+    assert_eq(y, x)?
+
+    let mut storage = List.from([99.0, 0.0, 0.0, 91.0, 0.0, 0.0, 92.0])
+    let mut out = MatrixViewMut<f64>.from_list(shape, &mut storage, 1)?
+    let other = List.from([2.0, 4.0])
+    blas.ger_view(1.0, y.as_slice(), other.as_slice(), &mut out)?
+    assert_eq(out.get(0, 0), Option.Some(2.0))?
+    assert_eq(out.get(1, 0), Option.Some(6.0))?
+    blas.syrk_view(Triangle.Upper, Transpose.No, 1.0, &a, 0.0, &mut out)?
+    assert_eq(storage, List.from([99.0, 5.0, 3.0, 91.0, 6.0, 9.0, 92.0]))?
+
+    let mut rhs = List.from([99.0, 5.0, 85.0, 9.0, 92.0])
+    let mut b = MatrixViewMut<f64>.from_list(Layout.new(2, 1, 2, Order.RowMajor)?, &mut rhs, 1)?
+    blas.trsm_view(Side.Left, Triangle.Upper, Transpose.No, Diagonal.NonUnit, 1.0, &a, &mut b)?
+    assert_eq(rhs, List.from([99.0, 1.0, 85.0, 3.0, 92.0]))?
+}
+
+#[pass_env("LD_LIBRARY_PATH")]
+test "native LAPACKE dense and least-squares solves honor borrowed offsets" {
+    let blas = Blas.open() orelse return skip("LP64 CBLAS is unavailable")
+    if unsafe { blas.lapack_symbol("LAPACKE_dgetrf").is_err() } {
+        return skip("LP64 LAPACKE is unavailable")
+    }
+    let order = Order.RowMajor
+    let shape = Layout.new(2, 2, 3, order)?
+    let rhs_shape = Layout.new(2, 1, 2, order)?
+    let mut left = List.from([90.0, 0.0, 2.0, 91.0, 1.0, 3.0, 92.0])
+    let mut right = List.from([80.0, 4.0, 81.0, 7.0, 82.0])
+    let mut a = MatrixViewMut<f64>.from_list(shape, &mut left, 1)?
+    let mut b = MatrixViewMut<f64>.from_list(rhs_shape, &mut right, 1)?
+    blas.gesv_view(&mut a, &mut b)?
+    assert_eq(right, List.from([80.0, 1.0, 81.0, 2.0, 82.0]))?
+    assert_eq(left[0], 90.0)?
+    assert_eq(left[3], 91.0)?
+    assert_eq(left[6], 92.0)?
+
+    let factor = blas.getrf(Matrix.from_list(Layout.compact(2, 2)?, List.from([0.0, 2.0, 1.0, 3.0]))?)?
+    let mut right = List.from([80.0, 2.0, 81.0, 8.0, 82.0])
+    let mut b = MatrixViewMut<f64>.from_list(rhs_shape, &mut right, 1)?
+    blas.getrs_view(&factor, Transpose.Yes, &mut b)?
+    assert_eq(right, List.from([80.0, 1.0, 81.0, 2.0, 82.0]))?
+
+    let mut a_cells: List<f32> = List.from([90.0, 1.0, 91.0, 1.0, 92.0])
+    let mut b_cells: List<f32> = List.from([80.0, 2.0, 81.0, 4.0, 82.0])
+    let mut a = MatrixViewMut<f32>.from_list(rhs_shape, &mut a_cells, 1)?
+    let mut b = MatrixViewMut<f32>.from_list(rhs_shape, &mut b_cells, 1)?
+    blas.gels_view_f32(Transpose.No, &mut a, &mut b)?
+    assert((b.get(0, 0).unwrap() - 3.0).abs() < 1e-5)?
+    assert_eq(a_cells[2], 91.0 as f32)?
+    assert_eq(b_cells[2], 81.0 as f32)?
+}
+
+#[pass_env("LD_LIBRARY_PATH")]
+test "native LAPACKE factorizations leave borrowed padding and exterior intact" {
+    let blas = Blas.open() orelse return skip("LP64 CBLAS is unavailable")
+    if unsafe { blas.lapack_symbol("LAPACKE_dgetrf").is_err() } {
+        return skip("LP64 LAPACKE is unavailable")
+    }
+    let col = Layout.new(1, 2, 2, Order.ColumnMajor)?
+    let mut storage = List.from([99.0, 3.0, 98.0, 4.0, 97.0])
+    let mut a = MatrixViewMut<f64>.from_list(col, &mut storage, 1)?
+    let svd = blas.gesdd_view(&mut a)?
+    assert((svd.singular_values[0] - 5.0).abs() < 1e-10)?
+    assert_eq(svd.left.layout().order(), Order.ColumnMajor)?
+    assert_eq(storage[0], 99.0)?
+    assert_eq(storage[2], 98.0)?
+    assert_eq(storage[4], 97.0)?
+
+    let row = Layout.new(2, 1, 2, Order.RowMajor)?
+    let mut a_cells: List<f32> = List.from([90.0, 3.0, 91.0, 4.0, 92.0])
+    let mut a = MatrixViewMut<f32>.from_list(row, &mut a_cells, 1)?
+    let tau = blas.geqrf_view_f32(&mut a)?
+    assert_eq(tau.len(), 1)?
+    assert((a.get(0, 0).unwrap().abs() - 5.0).abs() < 1e-5)?
+    assert_eq(a_cells[2], 91.0 as f32)?
+
+    let square = Layout.new(2, 2, 3, Order.RowMajor)?
+    let mut a_cells = List.from([90.0, 3.0, 0.0, 91.0, 0.0, 1.0, 92.0])
+    let mut a = MatrixViewMut<f64>.from_list(square, &mut a_cells, 1)?
+    let eigen = blas.syev_view(Triangle.Lower, &mut a, true)?
+    assert_eq(eigen, List.from([1.0, 3.0]))?
+    assert_eq(a_cells[0], 90.0)?
+    assert_eq(a_cells[3], 91.0)?
+    assert_eq(a_cells[6], 92.0)?
+
+    let mut a_cells: List<f32> = List.from([90.0, 0.0, -1.0, 91.0, 1.0, 0.0, 92.0])
+    let mut a = MatrixViewMut<f32>.from_list(square, &mut a_cells, 1)?
+    let general = blas.geev_view_f32(&mut a)?
+    assert((general.imag[0].abs() - 1.0).abs() < 1e-5)?
+    assert_eq(a_cells[0], 90.0 as f32)?
+    assert_eq(a_cells[3], 91.0 as f32)?
+    assert_eq(a_cells[6], 92.0 as f32)?
+}
+
+test "views borrow fixed arrays and nondefault lists without allocations" {
+    let shape = Layout.new(2, 2, 3, Order.RowMajor)?
+    let mut array = [99, 1, 2, 98, 3, 4, 97]
+    let before = __alloc_count()
+    let mut view = MatrixViewMut<i32>.from_array(shape, &mut array, 1)?
+    let mut second_row = view.submatrix(1, 0, 1, 2)?
+    assert(second_row.set(0, 1, 8))?
+    let read = second_row.as_read()
+    assert_eq(read.get(0, 1), Option.Some(8))?
+    assert_eq(__alloc_count() - before, 0)?
+    assert_eq(array[4], 3)?
+    assert_eq(array[5], 8)?
+    assert_eq(array[6], 97)?
+
+    let mut arena = List<i32, Arena>.new_in(Arena.new())
+    arena.extend_iter([90, 1, 2, 91, 3, 4, 92].iter())
+    let before = __alloc_count()
+    let mut view = MatrixViewMut<i32>.from_list(shape, &mut arena, 1)?
+    assert(view.set(1, 0, 7))?
+    assert_eq(view.get(1, 0), Option.Some(7))?
+    assert_eq(__alloc_count() - before, 0)?
+    assert_eq(arena[3], 91)?
+    assert_eq(arena[4], 7)?
+
+    let mut empty: [i32; 0] = []
+    let view = MatrixViewMut<i32>.from_array(Layout.compact(0, 2)?, &mut empty)?
+    assert_eq(view.as_read().layout().required(), 0)?
+}
+
+#[should_not_compile(code: "E0111")]
+test "a view of a fixed array prohibits owner writes" {
+    let mut array = [99, 1, 2, 98, 3, 4, 97]
+    let shape = Layout.new(2, 2, 3, Order.RowMajor).unwrap()
+    let mut parent = MatrixViewMut<i32>.from_array(shape, &mut array, 1).unwrap()
+    let child = parent.submatrix(1, 0, 1, 2).unwrap()
+    let read = child.as_read()
+    array[5] = 9
+    assert_eq(read.get(0, 1), Option.Some(4))
+}
+
+#[pass_env("LD_LIBRARY_PATH")]
+test "native GEMM writes into a fixed stack array window without moving it" {
+    let blas = Blas.open() orelse return skip("LP64 CBLAS is unavailable")
+    let a_data: [f64; 4] = [2.0, 1.0, 0.0, 3.0]
+    let identity: [f64; 4] = [1.0, 0.0, 0.0, 1.0]
+    let shape = Layout.compact(2, 2)?
+    let a = MatrixView<f64>.from_slice(shape, a_data[0..4])?
+    let b = MatrixView<f64>.from_slice(shape, identity[0..4])?
+    let mut output: [f64; 7] = [88.0, 0.0, 0.0, 89.0, 0.0, 0.0, 90.0]
+    let out_shape = Layout.new(2, 2, 3, Order.RowMajor)?
+    let mut out = MatrixViewMut<f64>.from_array(out_shape, &mut output, 1)?
+    blas.gemm_view(1.0, &a, Transpose.No, &b, Transpose.No, 0.0, &mut out)?
+    assert(output == [88.0, 2.0, 1.0, 89.0, 0.0, 3.0, 90.0])?
 }

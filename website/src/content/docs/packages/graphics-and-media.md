@@ -53,7 +53,8 @@ For a text interface in a terminal, use [`tui`](/packages/tui/), not the windowi
 ## Native libraries and SVG charts
 
 - [`charts`](/api/charts/index.html) generates deterministic SVG for line, bar, scatter, histogram, and pie
-  charts. It does not need a display or raster backend.
+  charts. It does not need a display or raster backend. Legends fit vertically even in small viewports,
+  and histograms return an error if the requested bins cannot be distinguished at the data's precision.
 - [`glfw`](/api/glfw/index.html), [`sdl3`](/api/sdl3/index.html), and [`raylib`](/api/raylib/index.html)
   wrap native libraries with explicit resource ownership. Install a supported version, and distinguish a headless
   fixture from testing a real window, input device, or GPU. In GLFW, use
@@ -70,7 +71,8 @@ For a text interface in a terminal, use [`tui`](/packages/tui/), not the windowi
   shape, and joint handles. Shapes can filter collision categories or report
   sensor overlaps without producing a collision response.
 - [`miniaudio`](/api/miniaudio/index.html) provides a native bridge for bounded
-  audio codecs, playback, and input capture. Use the Null backend for silent
+  audio codecs, PCM resampling and filtering, playback, and input capture.
+  Use the Null backend for silent
   tests. Read into a reusable buffer and check the dropped-frame counter
   if your app must detect capture gaps. This package is distinct from
   Carrot's [audio package](/packages/audio/) and requires building the bridge.

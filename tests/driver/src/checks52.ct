@@ -428,6 +428,42 @@ fn check_testing_features(_args: &List<String>): i32 {
         )
     }
 
+    // 13. The full u64 seed domain wraps without panicking in debug mode.
+    {
+        let path = format("{}/prop_wrap.ct", work_path)
+        let source: str = embed("programs/tf_property_seed_wrap.txt")
+        let seeds = format("{}/regressions/seed_wraps_and_replays.txt", work_path)
+        write_text(path.as_str(), source)
+        let initial = run52(
+            carrot.as_str(),
+            &List<String>.from(
+                ["test".to_string(), path.clone(), "--seed".to_string(), "18446744073709551615".to_string()],
+            ),
+            &no_envs,
+        )
+        let out = both52(&initial)
+        checker.check(
+            initial.code == Option.Some(1)
+                && out.contains("seed=0, shrinks=")
+                && is_file(seeds.as_str())
+                && read_text(seeds.as_str()).trim() == "0",
+            format("expected the wrapped zero seed to be reported and saved:\n{}", out).as_str(),
+        )
+        write_text(seeds.as_str(), "18446744073709551616\ninvalid0\n0\n")
+        let replay = run52(
+            carrot.as_str(),
+            &List<String>.from(["test".to_string(), path, "--seed".to_string(), "41".to_string()]),
+            &no_envs,
+        )
+        let replay_out = both52(&replay)
+        checker.check(
+            replay.code == Option.Some(1)
+                && replay_out.contains("seed=0, shrinks=")
+                && read_text(seeds.as_str()) == "18446744073709551616\ninvalid0\n0\n",
+            format("expected the valid zero seed to replay without rewriting the file:\n{}", replay_out).as_str(),
+        )
+    }
+
     if !checker.problems.is_empty() {
         for problem in checker.problems.iter() {
             eprintln("FAIL: {}", problem)

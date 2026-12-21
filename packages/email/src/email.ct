@@ -1,4 +1,5 @@
 //! MIME message composition and explicit SMTP sessions.
+use address_list.{Address, parse_address_list}
 use errors.EmailError
 use mailbox.Mailbox
 use message.{Attachment, Message}

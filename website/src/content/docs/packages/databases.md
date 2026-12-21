@@ -110,4 +110,33 @@ fn main(): Result<()> {
 The `schema` command and `db.capture_schema` capture a stable list of the current schema's table and column names
 without copying row data. Refresh and commit the snapshot after migrations that change names.
 See the [database examples](/examples/databases/) for joins, `RETURNING`, PostgreSQL/MySQL dialect output, and the
-migration CLI runner. Compile-time checking of raw SQL against a schema snapshot is planned as a later step.
+migration CLI runner.
+
+### Check raw SQL during compilation
+
+After running migrations on a development or CI database, save `migrate schema` output into your project.
+For the repository's example CLI, use `carrot run examples/db-migrate -- sqlite schema > schema.snapshot`
+with `CARROT_DATABASE_URL` set to the database path. Use `embed("schema.snapshot")` for the first constant below; this example inlines a small snapshot so it also
+runs on its own. A renamed or removed column now causes a compiler error at the query definition.
+
+```carrot
+use db.{Dialect, Value, check_sql}
+use sqlite
+
+const SCHEMA: str = "carrot-schema-v1\tsqlite\nnotes\tbody\nnotes\tid\n"
+const NOTE: str = check_sql(SCHEMA, "SELECT body FROM notes WHERE id = ?", Dialect.Sqlite)
+
+fn main(): Result<()> {
+    let mut conn = sqlite.open(":memory:")?
+    conn.batch("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")?
+    let _ = conn.execute("INSERT INTO notes (id, body) VALUES (?, ?)", [Value.Int(1), Value.from("Harvest")][0..2])?
+    let row = conn.query_one(NOTE, [Value.Int(1)][0..1])?
+    assert_eq(row.text(0)?.as_str(), "Harvest")
+    Result.Ok(())
+}
+```
+
+The check covers table and column names in a bounded SELECT/INSERT/UPDATE/DELETE subset for SQLite, PostgreSQL,
+and MySQL. Unquoted PostgreSQL names fold to lowercase; otherwise use the exact catalog names. For unsupported
+syntax, use the normal driver with bound parameters and database-side tests. The snapshot does not contain types
+or permissions and does not replace preparing statements on the actual database.

@@ -23,9 +23,11 @@ fn main(): Result<()> {
 Cartesian charts generate 1/2/5×10ⁿ ticks and include a legend for named
 series. Bars group on shared numeric X positions and include the zero
 baseline. Histograms compute equal-width bins; the upper endpoint is
-included in the last bin. A pie slice accepts a nonnegative weight and label.
-Labels are bounded and non-interpreted; set a larger viewport for long
-legends or many series. `Chart.write_svg` writes to an explicit local path.
+included in the last bin. Shapes whose requested bin centers cannot be
+separated in binary64 return a shape error. Axes can label subnormal
+coordinates without division by zero. A pie slice accepts a nonnegative
+weight and label. Named legend rows tighten to fit the viewport; use a
+wider viewport for long labels. `Chart.write_svg` writes to an explicit local path.
 
 Verification: `carrot test packages/charts` compares exact SVG against
 all five committed `src/snapshots/*.snap` fixtures, tests escaping and

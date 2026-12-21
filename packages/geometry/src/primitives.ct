@@ -99,6 +99,20 @@ struct Box3 : Copy, Clone, Eq, Debug {
     high: Point3,
 }
 
+/// An owned closed polygon ring with finite, bounded Cartesian vertices.
+/// The closing edge is implicit. Self-crossing rings use even-odd containment.
+///
+/// ```
+/// use geometry
+/// let points = [geometry.Point2.new(0.0, 0.0), geometry.Point2.new(3.0, 0.0), geometry.Point2.new(0.0, 2.0)]
+/// let ring = geometry.Polygon.new(points[0..3]).unwrap()
+/// assert_eq(ring.signed_area(), 3.0)
+/// ```
+struct Polygon : Clone {
+    priv points: List<Point2>,
+    priv envelope: Rect,
+}
+
 Point2 {
     /// Construct a 2D point from its coordinates.
     ///
@@ -441,6 +455,32 @@ Segment2 {
             || (s == 0.0 && other.contains(self.b))
     }
 
+    /// Test contact with a closed axis-aligned rectangle, including point rectangles.
+    ///
+    /// ```
+    /// use geometry
+    /// let r = geometry.Rect.new(geometry.Point2.new(0.0, 0.0), geometry.Point2.new(2.0, 2.0))
+    /// let line = geometry.Segment2 { a: geometry.Point2.new(-1.0, 1.0), b: geometry.Point2.new(3.0, 1.0) }
+    /// assert(line.intersects_rect(r))
+    /// ```
+    fn intersects_rect(&self, rect: Rect): bool {
+        if !self.a.valid() || !self.b.valid() || !rect.valid() {
+            return false
+        }
+        if rect.contains(self.a) || rect.contains(self.b) {
+            return true
+        }
+        if !Rect.new(self.a, self.b).intersects(rect) {
+            return false
+        }
+        let nw = Point2.new(rect.low.x, rect.high.y)
+        let se = Point2.new(rect.high.x, rect.low.y)
+        self.intersects(Segment2 { a: rect.low, b: nw })
+            || self.intersects(Segment2 { a: nw, b: rect.high })
+            || self.intersects(Segment2 { a: rect.high, b: se })
+            || self.intersects(Segment2 { a: se, b: rect.low })
+    }
+
     /// Compute the Euclidean distance to the nearest point of the segment.
     ///
     /// ```
@@ -461,6 +501,26 @@ Segment2 {
 }
 
 Segment3 {
+    /// Test 3D collinearity and closed endpoint bounds with zero implicit tolerance.
+    ///
+    /// ```
+    /// use geometry
+    /// let line = geometry.Segment3 { a: geometry.Point3.new(0.0, 0.0, 0.0), b: geometry.Point3.new(2.0, 4.0, 6.0) }
+    /// assert(line.contains(geometry.Point3.new(1.0, 2.0, 3.0)))
+    /// ```
+    fn contains(&self, p: Point3): bool {
+        if !Box3.new(self.a, self.b).contains(p) {
+            return false
+        }
+        let x = self.b.x - self.a.x
+        let y = self.b.y - self.a.y
+        let z = self.b.z - self.a.z
+        let px = p.x - self.a.x
+        let py = p.y - self.a.y
+        let pz = p.z - self.a.z
+        x * py == y * px && x * pz == z * px && y * pz == z * py
+    }
+
     /// Compute the Euclidean distance to the nearest 3D segment point.
     ///
     /// ```
@@ -582,6 +642,170 @@ fn polygon_area(vertices: [Point2]): f64 {
     area * 0.5
 }
 
+Polygon {
+    /// Copy at least three finite vertices. Strip repeated closing vertices;
+    /// other degeneracies are kept, and intersections use the even-odd fill.
+    ///
+    /// ```
+    /// use geometry
+    /// let a = geometry.Point2.new(0.0, 0.0)
+    /// let points = [a, geometry.Point2.new(3.0, 0.0), geometry.Point2.new(0.0, 2.0), a]
+    /// assert_eq(geometry.Polygon.new(points[0..4]).unwrap().vertices().len(), 3)
+    /// ```
+    fn new(vertices: [Point2]): Option<Polygon> {
+        if vertices.len() < 3 || !vertices[0].valid() {
+            return Option.None
+        }
+        let start = vertices[0]
+        let mut end = vertices.len()
+        while end > 1 && vertices[end - 1] == start {
+            end -= 1
+        }
+        if end < 3 {
+            return Option.None
+        }
+        let mut points = List<Point2>.with_capacity(end)
+        let mut envelope = Rect.new(start, start)
+        for point in vertices[0..end] {
+            if !point.valid() {
+                return Option.None
+            }
+            points.push(point)
+            envelope = Rect.new(
+                Point2.new(envelope.low.x.min(point.x), envelope.low.y.min(point.y)),
+                Point2.new(envelope.high.x.max(point.x), envelope.high.y.max(point.y)),
+            )
+        }
+        Option.Some(Polygon { points, envelope })
+    }
+
+    /// Borrow the ring vertices. The closing vertex is not stored twice.
+    ///
+    /// ```
+    /// use geometry
+    /// let points = [geometry.Point2.new(0.0, 0.0), geometry.Point2.new(3.0, 0.0), geometry.Point2.new(0.0, 2.0)]
+    /// let ring = geometry.Polygon.new(points[0..3]).unwrap()
+    /// assert_eq(ring.vertices()[2].y, 2.0)
+    /// ```
+    fn vertices(&self): [Point2] {
+        self.points.as_slice()
+    }
+
+    /// Return the axis-aligned bounds of the ring.
+    ///
+    /// ```
+    /// use geometry
+    /// let points = [geometry.Point2.new(0.0, 0.0), geometry.Point2.new(3.0, 0.0), geometry.Point2.new(0.0, 2.0)]
+    /// assert_eq(geometry.Polygon.new(points[0..3]).unwrap().bounds().high.x, 3.0)
+    /// ```
+    fn bounds(&self): Rect {
+        self.envelope
+    }
+
+    /// Classify a point with even-odd fill and inclusive boundary.
+    ///
+    /// ```
+    /// use geometry
+    /// let points = [geometry.Point2.new(0.0, 0.0), geometry.Point2.new(3.0, 0.0), geometry.Point2.new(0.0, 2.0)]
+    /// assert_eq(geometry.Polygon.new(points[0..3]).unwrap().contains(points[0]), geometry.Containment.Boundary)
+    /// ```
+    fn contains(&self, p: Point2): Containment {
+        if !self.envelope.contains(p) {
+            return Containment.Outside
+        }
+        polygon_contains(self.vertices(), p)
+    }
+
+    /// Signed shoelace area. For self-crossing rings it is algebraic,
+    /// not the total area of the even-odd fill.
+    ///
+    /// ```
+    /// use geometry
+    /// let points = [geometry.Point2.new(0.0, 0.0), geometry.Point2.new(0.0, 2.0), geometry.Point2.new(3.0, 0.0)]
+    /// assert_eq(geometry.Polygon.new(points[0..3]).unwrap().signed_area(), -3.0)
+    /// ```
+    fn signed_area(&self): f64 {
+        polygon_area(self.vertices())
+    }
+
+    /// Euclidean distance to the filled polygon. Returns `None` if the
+    /// query point is nonfinite or outside the documented coordinate limit.
+    ///
+    /// ```
+    /// use geometry
+    /// let points = [geometry.Point2.new(0.0, 0.0), geometry.Point2.new(3.0, 0.0), geometry.Point2.new(0.0, 2.0)]
+    /// let ring = geometry.Polygon.new(points[0..3]).unwrap()
+    /// assert_eq(ring.distance(geometry.Point2.new(-1.0, 1.0)), Option.Some(1.0))
+    /// ```
+    fn distance(&self, p: Point2): Option<f64> {
+        if !p.valid() {
+            return Option.None
+        }
+        if self.contains(p) != Containment.Outside {
+            return Option.Some(0.0)
+        }
+        let mut previous = self.points[self.points.len() - 1]
+        let mut nearest = f64.INFINITY
+        for current in self.vertices() {
+            nearest = nearest.min(Segment2 { a: previous, b: current }.distance(p))
+            previous = current
+        }
+        Option.Some(nearest)
+    }
+
+    /// Test whether a closed segment crosses, touches, or lies in this polygon.
+    ///
+    /// ```
+    /// use geometry
+    /// let points = [geometry.Point2.new(0.0, 0.0), geometry.Point2.new(3.0, 0.0), geometry.Point2.new(0.0, 2.0)]
+    /// let ring = geometry.Polygon.new(points[0..3]).unwrap()
+    /// let line = geometry.Segment2 { a: geometry.Point2.new(-1.0, 0.5), b: geometry.Point2.new(3.0, 0.5) }
+    /// assert(ring.intersects_segment(line))
+    /// ```
+    fn intersects_segment(&self, segment: Segment2): bool {
+        if !segment.intersects_rect(self.envelope) {
+            return false
+        }
+        if self.contains(segment.a) != Containment.Outside || self.contains(segment.b) != Containment.Outside {
+            return true
+        }
+        let mut previous = self.points[self.points.len() - 1]
+        for current in self.vertices() {
+            if segment.intersects(Segment2 { a: previous, b: current }) {
+                return true
+            }
+            previous = current
+        }
+        false
+    }
+
+    /// Test closed polygon overlap, including complete containment and touching.
+    /// Bounds prune disjoint rings; otherwise work is quadratic in the edge counts.
+    ///
+    /// ```
+    /// use geometry
+    /// let points = [geometry.Point2.new(0.0, 0.0), geometry.Point2.new(3.0, 0.0), geometry.Point2.new(0.0, 2.0)]
+    /// let ring = geometry.Polygon.new(points[0..3]).unwrap()
+    /// assert(ring.intersects(&ring))
+    /// ```
+    fn intersects(&self, rhs: &Polygon): bool {
+        if !self.envelope.intersects(rhs.envelope) {
+            return false
+        }
+        if rhs.contains(self.points[0]) != Containment.Outside {
+            return true
+        }
+        let mut previous = rhs.points[rhs.points.len() - 1]
+        for current in rhs.vertices() {
+            if self.intersects_segment(Segment2 { a: previous, b: current }) {
+                return true
+            }
+            previous = current
+        }
+        false
+    }
+}
+
 priv fn append_hull(hull: &mut List<Point2>, point: Point2) {
     while hull.len() >= 2 {
         let n = hull.len()
@@ -676,4 +900,55 @@ test "convex hull, signed area, polygon edges and 3D intersections" {
     assert(segment.intersects_box(bounds))?
     assert_eq(segment.distance(Point3.new(1.0, 4.0, 5.0)), 5.0)?
     assert(Sphere { center: Point3.new(3.0, 1.0, 1.0), radius: 1.0 }.intersects_box(bounds))?
+}
+
+test "owned polygon handles concavity, interior and boundary-only intersections" {
+    let a = Point2.new(0.0, 0.0)
+    let vertices = [
+        a,
+        Point2.new(4.0, 0.0),
+        Point2.new(4.0, 1.0),
+        Point2.new(1.0, 1.0),
+        Point2.new(1.0, 4.0),
+        Point2.new(0.0, 4.0),
+        a,
+        a,
+    ]
+    let ring = Polygon.new(vertices[0..8]).unwrap()
+    assert_eq(ring.vertices().len(), 6)?
+    assert_eq(ring.signed_area(), 7.0)?
+    assert_eq(ring.contains(Point2.new(0.25, 3.0)), Containment.Inside)?
+    assert_eq(ring.contains(Point2.new(1.0, 3.0)), Containment.Boundary)?
+    assert_eq(ring.contains(Point2.new(2.0, 2.0)), Containment.Outside)?
+    assert_eq(ring.distance(Point2.new(2.0, 2.0)), Option.Some(1.0))?
+    assert_eq(ring.distance(Point2.new(f64.NAN, 1.0)), Option.None)?
+    let gap = [Point2.new(2.0, 2.0), Point2.new(3.0, 2.0), Point2.new(3.0, 3.0)]
+    let touch = [Point2.new(1.0, 1.0), Point2.new(2.0, 2.0), Point2.new(3.0, 2.0)]
+    let inner = [Point2.new(0.1, 0.2), Point2.new(0.5, 0.2), Point2.new(0.1, 0.4)]
+    assert(!ring.intersects(&Polygon.new(gap[0..3]).unwrap()))?
+    assert(ring.intersects(&Polygon.new(touch[0..3]).unwrap()))?
+    assert(ring.intersects(&Polygon.new(inner[0..3]).unwrap()))?
+    assert(Polygon.new(inner[0..3]).unwrap().intersects(&ring))?
+    assert(ring.intersects_segment(Segment2 { a: Point2.new(-1.0, 0.5), b: Point2.new(5.0, 0.5) }))?
+    assert(!ring.intersects_segment(Segment2 { a: Point2.new(2.0, 2.0), b: Point2.new(3.0, 3.0) }))?
+    assert(Polygon.new(vertices[0..2]).is_none())?
+    let invalid = [a, Point2.new(f64.NAN, 1.0), Point2.new(1.0, 0.0)]
+    assert(Polygon.new(invalid[0..3]).is_none())?
+}
+
+test "segment-box predicates include degeneracy without false positives" {
+    let begin = Point2.new(0.0, 0.0)
+    let end = Point2.new(3.0, 3.0)
+    let diagonal = Segment2 { a: begin, b: end }
+    assert(diagonal.intersects_rect(Rect.new(end, end)))?
+    assert(!diagonal.intersects_rect(Rect.new(Point2.new(0.0, 2.0), Point2.new(1.0, 3.0))))?
+    assert(diagonal.intersects_rect(Rect.new(Point2.new(1.0, 0.0), Point2.new(1.0, 2.0))))?
+    let origin = Point3.new(0.0, 0.0, 0.0)
+    let line = Segment3 { a: origin, b: Point3.new(2.0, 4.0, 6.0) }
+    assert(line.contains(Point3.new(1.0, 2.0, 3.0)))?
+    assert(!line.contains(Point3.new(1.0, 2.0, 4.0)))?
+    assert(!line.contains(Point3.new(3.0, 6.0, 9.0)))?
+    let degenerate = Segment3 { a: origin, b: origin }
+    assert(degenerate.contains(origin))?
+    assert(!degenerate.contains(Point3.new(0.0, 0.0, 1.0)))?
 }

@@ -49,3 +49,8 @@ against upstream raylib. For graphical testing, run the three-frame
 input, closes and reopens a window while keeping CPU images alive, and
 draws again after a stale-texture error. It passes with Xvfb and Mesa
 llvmpipe; physical input, GPU and audio output remain separate checks.
+
+For a layout-only check against an installed compatible C SDK, compile
+`cc -std=c17 -fsyntax-only packages/raylib/tests/write_reference.c` with the SDK's
+include directory. The corresponding Carrot test checks the same sizes,
+alignments, and field offsets for all covered types.

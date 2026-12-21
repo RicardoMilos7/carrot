@@ -504,6 +504,36 @@ Blas {
         (),
         BlasError,
     > {
+        let a_view = a.view()
+        self.gemv_view(alpha, &a_view, trans, x, beta, y)
+    }
+
+    /// `f64`: Multiplies a borrowed matrix by a vector and combines it with y.
+    /// The transpose and scaling rules are the same as for the owned matrix.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Layout, MatrixView, Transpose}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let cells: [f64; 4] = [2.0, 1.0, 0.0, 3.0]
+    /// let a = MatrixView<f64>.from_slice(Layout.compact(2, 2).unwrap(), cells[0..4]).unwrap()
+    /// let x: List<f64> = List.from([2.0, 3.0])
+    /// let mut y: List<f64> = List.from([0.0, 0.0])
+    /// blas.gemv_view(1.0, &a, Transpose.No, x.as_slice(), 0.0, &mut y).unwrap()
+    /// assert_eq(y, List.from([7.0 as f64, 9.0]))
+    /// ```
+    fn gemv_view(
+        &self,
+        alpha: f64,
+        a: &MatrixView<f64>,
+        trans: Transpose,
+        x: [f64],
+        beta: f64,
+        y: &mut List<f64>,
+    ): Result<
+        (),
+        BlasError,
+    > {
         let layout = a.layout()
         let (m, n) = layout.effective(trans)
         if x.len() != n || y.len() != m {
@@ -565,6 +595,25 @@ Blas {
     /// assert_eq(out.get(1, 0), Option.Some(-4.0 as f64))
     /// ```
     fn ger(&self, alpha: f64, x: [f64], y: [f64], a: &mut Matrix<f64>): Result<(), BlasError> {
+        let mut a_view = a.view_mut()
+        self.ger_view(alpha, x, y, &mut a_view)
+    }
+
+    /// `f64`: Adds the scaled outer product to a mutable matrix window.
+    /// Writes through to its owner without reallocating the backing buffer.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Layout, MatrixViewMut}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let x: List<f64> = List.from([1.0, 2.0])
+    /// let y: List<f64> = List.from([3.0, 4.0])
+    /// let mut cells: List<f64> = List.from([99.0, 0.0, 0.0, 0.0, 0.0])
+    /// let mut a = MatrixViewMut<f64>.from_list(Layout.compact(2, 2).unwrap(), &mut cells, 1).unwrap()
+    /// blas.ger_view(1.0, x.as_slice(), y.as_slice(), &mut a).unwrap()
+    /// assert_eq(cells, List.from([99.0 as f64, 3.0, 4.0, 6.0, 8.0]))
+    /// ```
+    fn ger_view(&self, alpha: f64, x: [f64], y: [f64], a: &mut MatrixViewMut<f64>): Result<(), BlasError> {
         let layout = a.layout()
         if x.len() != layout.rows() || y.len() != layout.cols() {
             return Result.Err(
@@ -616,6 +665,35 @@ Blas {
     /// assert_eq(b, List.from([1.0 as f64, 3.0 as f64]))
     /// ```
     fn trsv(&self, a: &Matrix<f64>, triangle: Triangle, trans: Transpose, diag: Diagonal, x: &mut List<f64>): Result<
+        (),
+        BlasError,
+    > {
+        let a_view = a.view()
+        self.trsv_view(&a_view, triangle, trans, diag, x)
+    }
+
+    /// `f64`: Solves a triangular system from a borrowed matrix window,
+    /// overwriting the input vector. As with the owned method, the factor
+    /// must be nonsingular.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Diagonal, Layout, MatrixView, Transpose, Triangle}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let cells: [f64; 4] = [2.0, 1.0, 0.0, 3.0]
+    /// let a = MatrixView<f64>.from_slice(Layout.compact(2, 2).unwrap(), cells[0..4]).unwrap()
+    /// let mut rhs: List<f64> = List.from([5.0, 9.0])
+    /// blas.trsv_view(&a, Triangle.Upper, Transpose.No, Diagonal.NonUnit, &mut rhs).unwrap()
+    /// assert_eq(rhs, List.from([1.0 as f64, 3.0]))
+    /// ```
+    fn trsv_view(
+        &self,
+        a: &MatrixView<f64>,
+        triangle: Triangle,
+        trans: Transpose,
+        diag: Diagonal,
+        x: &mut List<f64>,
+    ): Result<
         (),
         BlasError,
     > {
@@ -793,6 +871,34 @@ Blas {
         beta: f64,
         out: &mut Matrix<f64>,
     ): Result<(), BlasError> {
+        let a_view = a.view()
+        let mut out_view = out.view_mut()
+        self.syrk_view(triangle, trans, alpha, &a_view, beta, &mut out_view)
+    }
+
+    /// `f64`: Updates one triangle of a borrowed output window with a symmetric
+    /// rank-k product. Both windows must use the same storage order.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Layout, MatrixView, MatrixViewMut, Transpose, Triangle}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let cells: [f64; 4] = [2.0, 1.0, 0.0, 3.0]
+    /// let a = MatrixView<f64>.from_slice(Layout.compact(2, 2).unwrap(), cells[0..4]).unwrap()
+    /// let mut out: List<f64> = List.from([90.0, 0.0, 0.0, 77.0, 0.0])
+    /// let mut c = MatrixViewMut<f64>.from_list(Layout.compact(2, 2).unwrap(), &mut out, 1).unwrap()
+    /// blas.syrk_view(Triangle.Upper, Transpose.No, 1.0, &a, 0.0, &mut c).unwrap()
+    /// assert_eq(out, List.from([90.0 as f64, 5.0, 3.0, 77.0, 9.0]))
+    /// ```
+    fn syrk_view(
+        &self,
+        triangle: Triangle,
+        trans: Transpose,
+        alpha: f64,
+        a: &MatrixView<f64>,
+        beta: f64,
+        out: &mut MatrixViewMut<f64>,
+    ): Result<(), BlasError> {
         let la = a.layout()
         let lc = out.layout()
         let (n, k) = la.effective(trans)
@@ -868,6 +974,36 @@ Blas {
         a: &Matrix<f64>,
         b: &mut Matrix<f64>,
     ): Result<(), BlasError> {
+        let a_view = a.view()
+        let mut b_view = b.view_mut()
+        self.trsm_view(side, triangle, trans, diag, alpha, &a_view, &mut b_view)
+    }
+
+    /// `f64`: Solves a triangular system directly in a mutable right-hand-side
+    /// window using a borrowed factor. Both windows must use the same
+    /// storage order and the triangular factor must be nonsingular.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Diagonal, Layout, MatrixView, MatrixViewMut, Side, Transpose, Triangle}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let cells: [f64; 4] = [2.0, 1.0, 0.0, 3.0]
+    /// let a = MatrixView<f64>.from_slice(Layout.compact(2, 2).unwrap(), cells[0..4]).unwrap()
+    /// let mut rhs: List<f64> = List.from([99.0, 5.0, 9.0])
+    /// let mut b = MatrixViewMut<f64>.from_list(Layout.compact(2, 1).unwrap(), &mut rhs, 1).unwrap()
+    /// blas.trsm_view(Side.Left, Triangle.Upper, Transpose.No, Diagonal.NonUnit, 1.0, &a, &mut b).unwrap()
+    /// assert_eq(rhs, List.from([99.0 as f64, 1.0, 3.0]))
+    /// ```
+    fn trsm_view(
+        &self,
+        side: Side,
+        triangle: Triangle,
+        trans: Transpose,
+        diag: Diagonal,
+        alpha: f64,
+        a: &MatrixView<f64>,
+        b: &mut MatrixViewMut<f64>,
+    ): Result<(), BlasError> {
         let la = a.layout()
         let lb = b.layout()
         let n = if side == Side.Left { lb.rows() } else { lb.cols() }
@@ -932,6 +1068,33 @@ Blas {
     /// assert_eq(rhs.get(0, 0), Option.Some(1.0 as f64))
     /// ```
     fn gesv(&self, a: &mut Matrix<f64>, b: &mut Matrix<f64>): Result<(), BlasError> {
+        let mut av = a.view_mut()
+        let mut bv = b.view_mut()
+        self.gesv_view(&mut av, &mut bv)
+    }
+
+    /// `f64`: Solves a square system using caller-owned borrowed windows. The
+    /// input is overwritten with pivoted LU and the right-hand side with
+    /// solutions; neither backing buffer is reallocated.
+    /// Requires LAPACKE for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let mut a_storage: List<f64> = List.from([90.0, 0.0, 2.0, 91.0, 1.0, 3.0, 92.0])
+    /// let mut a = MatrixViewMut<f64>.from_list(Layout.new(2, 2, 3, Order.RowMajor).unwrap(), &mut a_storage, 1).unwrap()
+    /// let mut b_storage: List<f64> = List.from([80.0, 4.0, 81.0, 7.0, 82.0])
+    /// let mut b = MatrixViewMut<f64>.from_list(Layout.new(2, 1, 2, Order.RowMajor).unwrap(), &mut b_storage, 1).unwrap()
+    /// let _ = match blas.gesv_view(&mut a, &mut b) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert((b.get(1, 0).unwrap() - 2.0).abs() < 1e-10)
+    /// assert_eq(b_storage[2], 81.0 as f64)
+    /// ```
+    fn gesv_view(&self, a: &mut MatrixViewMut<f64>, b: &mut MatrixViewMut<f64>): Result<(), BlasError> {
         let la = a.layout()
         let lb = b.layout()
         let n = la.rows()
@@ -1202,6 +1365,36 @@ Blas {
         (),
         BlasError,
     > {
+        let a_view = a.view()
+        self.gemv_view_f32(alpha, &a_view, trans, x, beta, y)
+    }
+
+    /// `f32`: Multiplies a borrowed matrix by a vector and combines it with y.
+    /// The transpose and scaling rules are the same as for the owned matrix.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Layout, MatrixView, Transpose}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let cells: [f32; 4] = [2.0, 1.0, 0.0, 3.0]
+    /// let a = MatrixView<f32>.from_slice(Layout.compact(2, 2).unwrap(), cells[0..4]).unwrap()
+    /// let x: List<f32> = List.from([2.0, 3.0])
+    /// let mut y: List<f32> = List.from([0.0, 0.0])
+    /// blas.gemv_view_f32(1.0, &a, Transpose.No, x.as_slice(), 0.0, &mut y).unwrap()
+    /// assert_eq(y, List.from([7.0 as f32, 9.0]))
+    /// ```
+    fn gemv_view_f32(
+        &self,
+        alpha: f32,
+        a: &MatrixView<f32>,
+        trans: Transpose,
+        x: [f32],
+        beta: f32,
+        y: &mut List<f32>,
+    ): Result<
+        (),
+        BlasError,
+    > {
         let layout = a.layout()
         let (m, n) = layout.effective(trans)
         if x.len() != n || y.len() != m {
@@ -1263,6 +1456,25 @@ Blas {
     /// assert_eq(out.get(1, 0), Option.Some(-4.0 as f32))
     /// ```
     fn ger_f32(&self, alpha: f32, x: [f32], y: [f32], a: &mut Matrix<f32>): Result<(), BlasError> {
+        let mut a_view = a.view_mut()
+        self.ger_view_f32(alpha, x, y, &mut a_view)
+    }
+
+    /// `f32`: Adds the scaled outer product to a mutable matrix window.
+    /// Writes through to its owner without reallocating the backing buffer.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Layout, MatrixViewMut}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let x: List<f32> = List.from([1.0, 2.0])
+    /// let y: List<f32> = List.from([3.0, 4.0])
+    /// let mut cells: List<f32> = List.from([99.0, 0.0, 0.0, 0.0, 0.0])
+    /// let mut a = MatrixViewMut<f32>.from_list(Layout.compact(2, 2).unwrap(), &mut cells, 1).unwrap()
+    /// blas.ger_view_f32(1.0, x.as_slice(), y.as_slice(), &mut a).unwrap()
+    /// assert_eq(cells, List.from([99.0 as f32, 3.0, 4.0, 6.0, 8.0]))
+    /// ```
+    fn ger_view_f32(&self, alpha: f32, x: [f32], y: [f32], a: &mut MatrixViewMut<f32>): Result<(), BlasError> {
         let layout = a.layout()
         if x.len() != layout.rows() || y.len() != layout.cols() {
             return Result.Err(
@@ -1316,6 +1528,32 @@ Blas {
     fn trsv_f32(
         &self,
         a: &Matrix<f32>,
+        triangle: Triangle,
+        trans: Transpose,
+        diag: Diagonal,
+        x: &mut List<f32>,
+    ): Result<(), BlasError> {
+        let a_view = a.view()
+        self.trsv_view_f32(&a_view, triangle, trans, diag, x)
+    }
+
+    /// `f32`: Solves a triangular system from a borrowed matrix window,
+    /// overwriting the input vector. As with the owned method, the factor
+    /// must be nonsingular.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Diagonal, Layout, MatrixView, Transpose, Triangle}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let cells: [f32; 4] = [2.0, 1.0, 0.0, 3.0]
+    /// let a = MatrixView<f32>.from_slice(Layout.compact(2, 2).unwrap(), cells[0..4]).unwrap()
+    /// let mut rhs: List<f32> = List.from([5.0, 9.0])
+    /// blas.trsv_view_f32(&a, Triangle.Upper, Transpose.No, Diagonal.NonUnit, &mut rhs).unwrap()
+    /// assert_eq(rhs, List.from([1.0 as f32, 3.0]))
+    /// ```
+    fn trsv_view_f32(
+        &self,
+        a: &MatrixView<f32>,
         triangle: Triangle,
         trans: Transpose,
         diag: Diagonal,
@@ -1495,6 +1733,34 @@ Blas {
         beta: f32,
         out: &mut Matrix<f32>,
     ): Result<(), BlasError> {
+        let a_view = a.view()
+        let mut out_view = out.view_mut()
+        self.syrk_view_f32(triangle, trans, alpha, &a_view, beta, &mut out_view)
+    }
+
+    /// `f32`: Updates one triangle of a borrowed output window with a symmetric
+    /// rank-k product. Both windows must use the same storage order.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Layout, MatrixView, MatrixViewMut, Transpose, Triangle}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let cells: [f32; 4] = [2.0, 1.0, 0.0, 3.0]
+    /// let a = MatrixView<f32>.from_slice(Layout.compact(2, 2).unwrap(), cells[0..4]).unwrap()
+    /// let mut out: List<f32> = List.from([90.0, 0.0, 0.0, 77.0, 0.0])
+    /// let mut c = MatrixViewMut<f32>.from_list(Layout.compact(2, 2).unwrap(), &mut out, 1).unwrap()
+    /// blas.syrk_view_f32(Triangle.Upper, Transpose.No, 1.0, &a, 0.0, &mut c).unwrap()
+    /// assert_eq(out, List.from([90.0 as f32, 5.0, 3.0, 77.0, 9.0]))
+    /// ```
+    fn syrk_view_f32(
+        &self,
+        triangle: Triangle,
+        trans: Transpose,
+        alpha: f32,
+        a: &MatrixView<f32>,
+        beta: f32,
+        out: &mut MatrixViewMut<f32>,
+    ): Result<(), BlasError> {
         let la = a.layout()
         let lc = out.layout()
         let (n, k) = la.effective(trans)
@@ -1570,6 +1836,36 @@ Blas {
         a: &Matrix<f32>,
         b: &mut Matrix<f32>,
     ): Result<(), BlasError> {
+        let a_view = a.view()
+        let mut b_view = b.view_mut()
+        self.trsm_view_f32(side, triangle, trans, diag, alpha, &a_view, &mut b_view)
+    }
+
+    /// `f32`: Solves a triangular system directly in a mutable right-hand-side
+    /// window using a borrowed factor. Both windows must use the same
+    /// storage order and the triangular factor must be nonsingular.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Diagonal, Layout, MatrixView, MatrixViewMut, Side, Transpose, Triangle}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let cells: [f32; 4] = [2.0, 1.0, 0.0, 3.0]
+    /// let a = MatrixView<f32>.from_slice(Layout.compact(2, 2).unwrap(), cells[0..4]).unwrap()
+    /// let mut rhs: List<f32> = List.from([99.0, 5.0, 9.0])
+    /// let mut b = MatrixViewMut<f32>.from_list(Layout.compact(2, 1).unwrap(), &mut rhs, 1).unwrap()
+    /// blas.trsm_view_f32(Side.Left, Triangle.Upper, Transpose.No, Diagonal.NonUnit, 1.0, &a, &mut b).unwrap()
+    /// assert_eq(rhs, List.from([99.0 as f32, 1.0, 3.0]))
+    /// ```
+    fn trsm_view_f32(
+        &self,
+        side: Side,
+        triangle: Triangle,
+        trans: Transpose,
+        diag: Diagonal,
+        alpha: f32,
+        a: &MatrixView<f32>,
+        b: &mut MatrixViewMut<f32>,
+    ): Result<(), BlasError> {
         let la = a.layout()
         let lb = b.layout()
         let n = if side == Side.Left { lb.rows() } else { lb.cols() }
@@ -1634,6 +1930,33 @@ Blas {
     /// assert_eq(rhs.get(0, 0), Option.Some(1.0 as f32))
     /// ```
     fn gesv_f32(&self, a: &mut Matrix<f32>, b: &mut Matrix<f32>): Result<(), BlasError> {
+        let mut av = a.view_mut()
+        let mut bv = b.view_mut()
+        self.gesv_view_f32(&mut av, &mut bv)
+    }
+
+    /// `f32`: Solves a square system using caller-owned borrowed windows. The
+    /// input is overwritten with pivoted LU and the right-hand side with
+    /// solutions; neither backing buffer is reallocated.
+    /// Requires LAPACKE for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let mut a_storage: List<f32> = List.from([90.0, 0.0, 2.0, 91.0, 1.0, 3.0, 92.0])
+    /// let mut a = MatrixViewMut<f32>.from_list(Layout.new(2, 2, 3, Order.RowMajor).unwrap(), &mut a_storage, 1).unwrap()
+    /// let mut b_storage: List<f32> = List.from([80.0, 4.0, 81.0, 7.0, 82.0])
+    /// let mut b = MatrixViewMut<f32>.from_list(Layout.new(2, 1, 2, Order.RowMajor).unwrap(), &mut b_storage, 1).unwrap()
+    /// let _ = match blas.gesv_view_f32(&mut a, &mut b) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert((b.get(1, 0).unwrap() - 2.0).abs() < 1e-5)
+    /// assert_eq(b_storage[2], 81.0 as f32)
+    /// ```
+    fn gesv_view_f32(&self, a: &mut MatrixViewMut<f32>, b: &mut MatrixViewMut<f32>): Result<(), BlasError> {
         let la = a.layout()
         let lb = b.layout()
         let n = la.rows()

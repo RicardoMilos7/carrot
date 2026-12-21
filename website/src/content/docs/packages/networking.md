@@ -162,6 +162,25 @@ fn main(): Result<()> {
 
 Treat SMTP acceptance as acceptance by the configured relay, not final delivery.
 
+Use `parse_address_list` for header input containing several mailboxes or named groups. Groups
+may intentionally be empty (for example, undisclosed recipients). Select specific mailbox
+members when adding SMTP envelope recipients; group names are not delivery addresses.
+
+```carrot
+use email.{Address, parse_address_list}
+
+fn main(): Result<()> {
+    let list = parse_address_list("Reviewers: Ana <ana@example.test>, dev@example.test;, Hidden:;")?
+    assert_eq(list.len(), 2)
+    assert(match list[0] {
+        Address.Group { name, members } => name == "Reviewers" && members.len() == 2,
+        _ => false,
+    })
+    Result.Ok(())
+}
+```
+
+
 ## Publish and subscribe with MQTT
 
 [`mqtt`](/api/mqtt/index.html) supports MQTT 3.1.1 and MQTT 5.0, all three delivery QoS levels,

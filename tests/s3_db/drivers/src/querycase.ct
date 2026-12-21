@@ -9,6 +9,7 @@ use db.{
     Migrator,
     Table,
     Value,
+    check_sql,
     delete_from,
     insert,
     load_migrations,
@@ -16,6 +17,7 @@ use db.{
     select,
     select_for,
     update,
+    validate_sql,
 }
 use sqlite
 
@@ -46,6 +48,9 @@ priv fn migrations_dir(): String {
     }
     panic("cannot locate tests/s3_db/migrations")
 }
+
+const MIGRATED_SCHEMA: str = embed("migrated.schema")
+const READ_EMAIL: str = check_sql(MIGRATED_SCHEMA, "SELECT email FROM users WHERE id = ?", Dialect.Sqlite)
 
 fn run() {
     let dir = migrations_dir()
@@ -80,9 +85,8 @@ fn run() {
     ).unwrap()
     println("qb cli verify: {}", verify_out)
 
-    let expected_schema: str = embed("migrated.schema")
     let captured = run_migrate_cli(["schema".to_string()][0..1], &mut conn, Dialect.Sqlite).unwrap()
-    assert_eq(captured.as_str(), expected_schema)
+    assert_eq(captured.as_str(), MIGRATED_SCHEMA)
     assert(run_migrate_cli(["schema".to_string(), "--to".to_string()][0..2], &mut conn, Dialect.Sqlite).is_err())
 
     // Insert with bound parameters (including SQL injection attempt kept strictly bound).
@@ -115,6 +119,9 @@ fn run() {
         .set("title", Value.from("Analytical Engine"))
         .run(&mut conn, Dialect.Sqlite)
         .unwrap()
+
+    let email = conn.query_one(READ_EMAIL, [Value.Int(1)][0..1]).unwrap().text(0).unwrap()
+    assert_eq(email.as_str(), "ada@example.org")
 
     // Reflection-decoded SELECT.
     let active_users = select_for<UserRow>()
@@ -188,6 +195,7 @@ fn run() {
     let rolled_back_schema = run_migrate_cli(["schema".to_string()][0..1], &mut conn, Dialect.Sqlite).unwrap()
     assert(!rolled_back_schema.contains("users\temail"))
     assert(rolled_back_schema.contains("users\tname"))
+    assert(validate_sql(rolled_back_schema.as_str(), READ_EMAIL, Dialect.Sqlite).is_err())
     let reset_out = run_migrate_cli(
         ["reset".to_string(), "--dir".to_string(), dir].to_list().as_slice(),
         &mut conn,

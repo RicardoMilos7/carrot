@@ -2,12 +2,14 @@
 
 Validated latitude/longitude angles and geographic utilities in degrees
 and meters. Constructors return `GeoError.Coordinate`, not a clamped
-coordinate. Distances are available on the mean-radius sphere (haversine,
-radius 6,371,008.8 m) and the WGS84 ellipsoid (`vincenty`). Vincenty's
-bounded inverse does not converge for some near-antipodal pairs; it
-returns `GeoError.NoConvergence` rather than silently switching models.
+coordinate. `distance(a, b)` uses the WGS84 ellipsoid by default. Choose
+`model: EarthModel.MeanSphere` for the haversine approximation (radius
+6,371,008.8 m). The explicit `vincenty` and `haversine` functions remain
+available. Vincenty's bounded inverse returns `GeoError.NoConvergence`
+for some near-antipodal pairs instead of silently switching models.
 
 `bounds_around` uses the mean sphere and preserves date-line wrapping.
+Closed bounds treat +180° and −180° as the same longitude.
 `geohash` accepts precision 1–12; the inverse returns a cell and its
 center, not a purported exact source point.
 
@@ -22,8 +24,11 @@ degrees in Web Mercator; comparison at the date line should account for
 equivalent longitudes.
 
 Verification: `carrot test packages/geo` checks the Flinders Peak–
-Buninyong geodesic, a geohash control, date-line bounds, a Paris easting
-and northing control, and cross-hemisphere projection round trips.
+Buninyong geodesic, three long-range city/airport controls (including the
+[GeographicLib JFK–LHR example](https://geographiclib.sourceforge.io/html/python/examples.html)),
+a geohash control, date-line bounds, a Paris easting and northing control,
+and cross-hemisphere projection round trips. The three long-range reference
+distances come from PROJ's WGS84 `geod_inverse` and use a 0.02 m tolerance.
 References: [Vincenty's inverse methods](https://geodesy.noaa.gov/PUBS_LIB/inverse.pdf),
 [PROJ UTM parameters](https://proj.org/en/stable/operations/projections/utm.html),
 [PROJ Web Mercator](https://proj.org/en/stable/operations/projections/webmerc.html).
