@@ -98,3 +98,32 @@ To verify in-memory DSP against the built bridge:
 The example checks real mono/stereo mixing, upsampling and downsampling,
 DC response for both filters, nonstandard rate/size rounding, and a
 native status name on an insufficient output bound.
+
+## Verify native layouts and lifetimes
+
+    bash packages/miniaudio/tests/verify_native.sh /path/to/miniaudio.h
+
+This positive gate compares 148 layout lines from a native C compiler and
+a test-only Carrot bindgen snapshot of upstream miniaudio 0.11.23. It covers
+device, decoder, encoder, converter, resampler, and allocator configs,
+including the fields of the nested device backend configs. It does not
+expose these structs in the production bridge ABI. The headers are supplied
+by the caller, not downloaded.
+
+The gate also checks exact decoder, context, and device teardown in both
+debug and release. It counts calls around the real native implementation,
+uses the Null device, and exercises failed decoder initialization, a
+decode size refusal, failed playback/capture starts, and owned device
+destruction. This is native resource accounting, not LeakSanitizer or
+testing with an actual sound card.
+
+On Windows the layout comparison can be run separately: compile
+tests/config_layout.c with your native C17 compiler and the pinned header,
+then compare its stdout with:
+
+    carrot run --offline packages/miniaudio/tests/layout_probe
+
+Regenerate the test-only snapshot from the same upstream header with
+tests/regenerate_layout.py; see its --help. Supplying the local C include
+directory to bindgen can be necessary (for example -I
+"$(cc -print-file-name=include)" on GCC).

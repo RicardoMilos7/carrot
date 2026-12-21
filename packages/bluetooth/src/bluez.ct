@@ -18,9 +18,12 @@ priv type Handle = CPtr<CVoid>
 error enum BluetoothError : Clone, Eq, Debug {
     Unsupported "this host has no compatible Bluetooth backend",
     MissingBackend(String) "BlueZ system bus backend unavailable: {0}",
+    NativeUnavailable(String) "native Bluetooth provider unavailable: {0}",
     InvalidInput "invalid Bluetooth path, timeout, or payload",
     InvalidReply "invalid BlueZ system bus reply",
     Limit "BlueZ discovery or payload exceeded its bound",
+    AccessDenied(String) "BlueZ refused access; pairing or authorization may be needed: {0}",
+    Remote { name: String, message: String } "BlueZ error {name}: {message}",
     System(i32) "BlueZ system bus call failed with errno {0}",
 }
 
@@ -39,6 +42,7 @@ struct Object : Clone {
     address: Option<String>,
     powered: Option<bool>,
     connected: Option<bool>,
+    paired: Option<bool>,
     rssi: Option<i16>,
     tx_power_dbm: Option<i16>,
     uuid: Option<Uuid>,
@@ -117,12 +121,19 @@ ScanFilter {
     }
 }
 
+priv struct BusError : C {
+    name: CPtr<CChar>,
+    message: CPtr<CChar>,
+    owned: i32,
+}
+
 priv struct Symbols : Copy {
     open: c fn(CPtr<Handle>): i32,
     bus_unref: c fn(Handle): Handle,
     message_unref: c fn(Handle): Handle,
     new_call: c fn(Handle, CPtr<Handle>, CPtr<CChar>, CPtr<CChar>, CPtr<CChar>, CPtr<CChar>): i32,
-    call: c fn(Handle, Handle, u64, Handle, CPtr<Handle>): i32,
+    call: c fn(Handle, Handle, u64, CPtr<BusError>, CPtr<Handle>): i32,
+    free_error: c fn(CPtr<BusError>),
     begin_read: c fn(Handle, CChar, CPtr<CChar>): i32,
     end_read: c fn(Handle): i32,
     read_basic: c fn(Handle, CChar, Handle): i32,
@@ -156,7 +167,8 @@ priv unsafe fn load(lib: &Library): Result<Symbols, BluetoothError> {
             CPtr<CChar>,
             CPtr<CChar>,
         ): i32,
-        call: symbol(lib, "sd_bus_call")? as c fn(Handle, Handle, u64, Handle, CPtr<Handle>): i32,
+        call: symbol(lib, "sd_bus_call")? as c fn(Handle, Handle, u64, CPtr<BusError>, CPtr<Handle>): i32,
+        free_error: symbol(lib, "sd_bus_error_free")? as c fn(CPtr<BusError>),
         begin_read: symbol(lib, "sd_bus_message_enter_container")? as c fn(Handle, CChar, CPtr<CChar>): i32,
         end_read: symbol(lib, "sd_bus_message_exit_container")? as c fn(Handle): i32,
         read_basic: symbol(lib, "sd_bus_message_read_basic")? as c fn(Handle, CChar, Handle): i32,
@@ -956,6 +968,8 @@ priv unsafe fn consume_devices(
                         }
                     }
                     Result.Err(BluetoothError.System(2 | 6 | 19 | 53)) => {}
+                    Result.Err(BluetoothError.Remote { name, message: _ }) if name ==
+                        "org.bluez.Error.DoesNotExist" => {}
                     Result.Err(why) => return Result.Err(why),
                 }
             }
@@ -1237,7 +1251,16 @@ priv fn property(message: &Message, entry: &mut Object, key: str): Result<(), Bl
     let variant = message.variant_type()?
     let kind = variant.as_str()
     if (kind == "s" && (key == "Name" || key == "Address" || key == "UUID"))
-        || (kind == "b" && (key == "Powered" || key == "Connected" || key == "ServicesResolved" || key == "Notifying"))
+        || (
+            kind == "b"
+                && (
+                    key == "Powered"
+                        || key == "Connected"
+                        || key == "Paired"
+                        || key == "ServicesResolved"
+                        || key == "Notifying"
+                )
+        )
         || (kind == "n" && (key == "RSSI" || key == "TxPower"))
         || (kind == "q" && key == "MTU")
         || (kind == "o" && (key == "Adapter" || key == "Device" || key == "Service" || key == "Characteristic"))
@@ -1252,6 +1275,7 @@ priv fn property(message: &Message, entry: &mut Object, key: str): Result<(), Bl
             "Address" => entry.address = Option.Some(message.text(115)?),
             "Powered" => entry.powered = Option.Some(message.boolean()?),
             "Connected" => entry.connected = Option.Some(message.boolean()?),
+            "Paired" => entry.paired = Option.Some(message.boolean()?),
             "ServicesResolved" => entry.services_resolved = Option.Some(message.boolean()?),
             "Notifying" => entry.notifying = Option.Some(message.boolean()?),
             "RSSI" => entry.rssi = Option.Some(message.signed_short()?),
@@ -1291,6 +1315,7 @@ priv fn empty_object(path: String, interface_name: String): Object {
         address: Option.None,
         powered: Option.None,
         connected: Option.None,
+        paired: Option.None,
         rssi: Option.None,
         tx_power_dbm: Option.None,
         uuid: Option.None,
@@ -1487,15 +1512,38 @@ Bluez {
     priv fn call(&self, request: &Message): Result<Message, BluetoothError> {
         unsafe {
             let mut out = Handle.null()
-            let _ = checked(
-                (self.symbols.call)(
-                    self.pointer,
-                    request.pointer,
-                    self.timeout_us,
-                    Handle.null(),
-                    (&mut out) as CPtr<Handle>,
-                ),
-            )?
+            let mut fault = BusError { name: CPtr<CChar>.null(), message: CPtr<CChar>.null(), owned: 0 }
+            let code = (self.symbols.call)(
+                self.pointer,
+                request.pointer,
+                self.timeout_us,
+                (&mut fault) as CPtr<BusError>,
+                (&mut out) as CPtr<Handle>,
+            )
+            if code < 0 {
+                let name = if fault.name.is_null() { String.new() } else { CStr.to_string(fault.name) }
+                let message = if fault.message.is_null() { String.new() } else { CStr.to_string(fault.message) }
+                (self.symbols.free_error)((&mut fault) as CPtr<BusError>)
+                if !out.is_null() {
+                    let _ = (self.symbols.message_unref)(out)
+                }
+                if name == "org.bluez.Error.NotAuthorized"
+                    || name == "org.bluez.Error.AuthenticationFailed"
+                    || name == "org.bluez.Error.AuthenticationRejected" {
+                    return Result.Err(BluetoothError.AccessDenied(message))
+                }
+                if name == "org.freedesktop.DBus.Error.ServiceUnknown"
+                    || name == "org.freedesktop.DBus.Error.NameHasNoOwner" {
+                    return Result.Err(
+                        BluetoothError.MissingBackend("the org.bluez service is not available".to_string()),
+                    )
+                }
+                if name.starts_with("org.bluez.Error.") {
+                    return Result.Err(BluetoothError.Remote { name, message })
+                }
+                return Result.Err(BluetoothError.System(-code))
+            }
+            (self.symbols.free_error)((&mut fault) as CPtr<BusError>)
             if out.is_null() {
                 return Result.Err(BluetoothError.InvalidReply)
             }

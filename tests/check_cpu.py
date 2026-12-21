@@ -107,6 +107,20 @@ def verify_windows(report, features, is_x86):
             if feature_present(value):
                 assert feature in features, (feature, features)
     else:
+        import winreg
+
+        key_path = r"HARDWARE\DESCRIPTION\System\CentralProcessor\0"
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path) as key:
+                for field, name in (("vendor", "VendorIdentifier"), ("brand", "ProcessorNameString")):
+                    try:
+                        value, kind = winreg.QueryValueEx(key, name)
+                    except OSError:
+                        continue
+                    if kind == winreg.REG_SZ and value.strip() and all(ord(c) >= 32 and ord(c) != 127 for c in value):
+                        assert report[field] == value.strip(), (field, report[field], value)
+        except OSError:
+            pass  # Some ARM firmware exposes no per-processor identity strings.
         numbers = {
             "Aes": 30, "Sha1": 30, "Sha2": 30, "Crc32": 31, "Lse": 34, "DotProduct": 43,
             "Sve": 46, "Sve2": 47, "Sha3": 64, "Sha512": 65, "Fp16": 67,

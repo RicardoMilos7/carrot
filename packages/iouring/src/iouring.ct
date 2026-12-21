@@ -13,6 +13,8 @@ priv const REGISTER: isize = 427
 priv const CQ_OFFSET: i64 = 0x08000000
 priv const SQE_OFFSET: i64 = 0x10000000
 priv const MAX_ENTRIES: u32 = 4096
+priv const MAX_PAYLOAD: usize = 1048576
+priv const MAX_PINNED_BYTES: usize = 16777216
 
 /// A queue, policy, or operating-system failure.
 ///
@@ -26,6 +28,8 @@ error enum RingError : Copy, Clone, Eq, Debug {
     Unsupported "io_uring is unavailable on this host",
     Blocked "io_uring was disabled by policy or permissions",
     BadSize "invalid ring size",
+    BadRange "invalid or oversized file I/O range",
+    BufferLimit "ring payloads reached the memory budget",
     QueueFull "the ring reached its outstanding-operation limit",
     DuplicateKey "user_data already identifies outstanding work",
     NoPending "there are no outstanding completions",
@@ -72,7 +76,7 @@ priv struct Setup : C {
     cq: CqOffsets,
 }
 
-priv struct Sqe : C {
+priv struct Sqe : C, Copy {
     opcode: u8,
     flags: u8,
     priority: u16,
@@ -193,7 +197,7 @@ priv fn valid_params(p: &Setup, sq_bytes: usize, cq_bytes: usize): bool {
         && bound(p.cq.cqes, p.cq_entries as usize * 16, 8, cq_bytes)
 }
 
-/// A finished operation and any returned file owner.
+/// A finished operation with any returned file and buffer owners.
 ///
 /// ```
 /// # use iouring
@@ -205,8 +209,11 @@ struct Completion {
     user_data: u64,
     result: i32,
     flags: u32,
-    /// An owned file submitted with `fsync`, returned after completion.
+    /// An owned file submitted with fsync or file I/O, returned after completion.
     file: Option<File>,
+    /// Owned data returned from a file request. Reads expose only the
+    /// reported prefix; writes return the original unchanged buffer.
+    buffer: Option<List<u8>>,
 }
 
 Completion {
@@ -214,7 +221,7 @@ Completion {
     ///
     /// ```
     /// # use iouring
-    /// let done = iouring.Completion { user_data: 7, result: 3, flags: 0, file: Option.None }
+    /// let done = iouring.Completion { user_data: 7, result: 3, flags: 0, file: Option.None, buffer: Option.None }
     /// assert_eq(done.io_result().unwrap(), 3)
     /// ```
     fn io_result(&self): Result<i32, IoError> {
@@ -260,7 +267,13 @@ RingOptions {
     }
 }
 
-/// No SQPOLL/background submission, raw FFI, or borrowed buffers are exposed.
+priv struct Payload {
+    reading: bool,
+    bytes: List<u8>,
+}
+
+/// Owns the Linux ring and any buffers submitted with file requests. It
+/// never hands out borrowed buffers and never frees an in-flight buffer.
 ///
 /// ```
 /// # use iouring
@@ -278,6 +291,8 @@ struct Ring {
     priv cq_head: u32,
     priv keys: Set<u64>,
     priv files: Map<u64, File>,
+    priv payloads: Map<u64, Payload>,
+    priv payload_bytes: usize,
     priv polls: Map<u64, Descriptor>,
     priv cancellation_targets: Map<u64, u64>,
     priv cancelling: Set<u64>,
@@ -406,6 +421,8 @@ Ring {
             cq_head: 0,
             keys: Set.new(),
             files: Map.new(),
+            payloads: Map.new(),
+            payload_bytes: 0,
             polls: Map.new(),
             cancellation_targets: Map.new(),
             cancelling: Set.new(),
@@ -574,6 +591,97 @@ Ring {
         Result.Ok(())
     }
 
+    /// Queue a file read at an explicit byte offset. The ring allocates at
+    /// most 1 MiB per request; only bytes confirmed by completion are returned.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn read(ring: &mut iouring.Ring, file: File) {
+    ///     let _ = ring.read_at(411, file, 100, 256)
+    /// }
+    /// ```
+    fn read_at(&mut self, user_data: u64, file: File, offset: u64, length: usize): Result<(), RingError> {
+        self.check_payload(offset, length)?
+        let mut bytes = List<u8>.with_capacity(length)
+        let padding: [u8; 4096] = [0; 4096]
+        while bytes.len() < length {
+            let count = (length - bytes.len()).min(padding.len())
+            bytes.extend_from_slice(padding[0..count])
+        }
+        self.queue_payload(user_data, file, offset, Payload { reading: true, bytes })
+    }
+
+    /// Queue a read into an owned, initialized buffer. The list's current
+    /// length is the maximum receive size; completion returns only the
+    /// confirmed prefix. Reuse an existing allocation without a copy.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn reuse(ring: &mut iouring.Ring, file: File, bytes: List<u8>) {
+    ///     let _ = ring.read_into_at(413, file, 100, bytes)
+    /// }
+    /// ```
+    fn read_into_at(&mut self, user_data: u64, file: File, offset: u64, bytes: List<u8>): Result<(), RingError> {
+        self.check_payload(offset, bytes.len())?
+        self.queue_payload(user_data, file, offset, Payload { reading: true, bytes })
+    }
+
+    /// Queue a file write at an explicit byte offset. Ownership of both
+    /// the file and buffer returns with completion, even on an I/O error.
+    /// Open the file without append mode when the position must be exact.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn write(ring: &mut iouring.Ring, file: File) {
+    ///     let mut bytes = List<u8>.new()
+    ///     bytes.extend_from_slice("carrot".as_bytes())
+    ///     let _ = ring.write_at(412, file, 0, bytes)
+    /// }
+    /// ```
+    fn write_at(&mut self, user_data: u64, file: File, offset: u64, bytes: List<u8>): Result<(), RingError> {
+        self.check_payload(offset, bytes.len())?
+        self.queue_payload(user_data, file, offset, Payload { reading: false, bytes })
+    }
+
+    priv fn check_payload(&self, offset: u64, length: usize): Result<(), RingError> {
+        if os != Os.Linux {
+            return Result.Err(RingError.Unsupported)
+        }
+        if length == 0 || length > MAX_PAYLOAD || offset > (i64.MAX as u64) - length as u64 {
+            return Result.Err(RingError.BadRange)
+        }
+        if length > MAX_PINNED_BYTES - self.payload_bytes {
+            return Result.Err(RingError.BufferLimit)
+        }
+        Result.Ok(())
+    }
+
+    priv fn queue_payload(&mut self, key: u64, file: File, offset: u64, payload: Payload): Result<(), RingError> {
+        let mut owner = payload
+        let length = owner.bytes.len()
+        let capacity = owner.bytes.capacity()
+        if capacity > MAX_PINNED_BYTES - self.payload_bytes {
+            return Result.Err(RingError.BufferLimit)
+        }
+        let address = unsafe { (&mut owner.bytes[0]) as CPtr<u8> as usize as u64 }
+        let mut sqe = submission(key, if owner.reading { 22 } else { 23 }, file.as_raw_fd() as i32, 0, address, 0)
+        sqe.offset = offset
+        sqe.length = length as u32
+        self.queue_sqe(sqe)?
+        self.payload_bytes += capacity
+        let _ = self.payloads.insert(key, owner)
+        let _ = self.files.insert(key, file)
+        Result.Ok(())
+    }
+
+    priv fn take_payload(&mut self, key: u64): Option<Payload> {
+        if let Option.Some(owner) = self.payloads.remove(&key) {
+            self.payload_bytes -= owner.bytes.capacity()
+            return Option.Some(owner)
+        }
+        Option.None
+    }
+
     /// Publish staged entries and ask the kernel to consume them. Repeat
     /// after a partial submission; no entry is copied a second time.
     ///
@@ -629,11 +737,24 @@ Ring {
         if let Option.Some(target) = self.cancellation_targets.remove(&value.data) {
             self.cancelling.remove(&target)
         }
+        let mut buffer: Option<List<u8>> = Option.None
+        if let Option.Some(owner) = self.take_payload(value.data) {
+            let mut payload = owner
+            if value.result >= 0 && value.result as usize > payload.bytes.len() {
+                return Result.Err(RingError.BadLayout)
+            }
+            if payload.reading {
+                let read: usize = if value.result < 0 { 0 } else { value.result as usize }
+                payload.bytes.truncate(read)
+            }
+            buffer = Option.Some(payload.bytes)
+        }
         Result.Ok(Option.Some(Completion {
                 user_data: value.data,
                 result: value.result,
                 flags: value.flags,
                 file: self.files.remove(&value.data),
+                buffer,
             }))
     }
 
@@ -920,6 +1041,96 @@ priv fn descriptors(files: [File]): List<i32> {
     result
 }
 
+Ring : Drop {
+    fn drop(&mut self) {
+        if os == Os.Linux && !self.payloads.is_empty() {
+            if self.drain_payloads().is_err() {
+                // A failed teardown cannot return: doing so would let the
+                // allocator reuse memory still reachable from the kernel.
+                panic("io_uring teardown failed with an outstanding user buffer")
+            }
+        }
+    }
+}
+
+Ring {
+    priv fn discard_unpublished(&mut self) {
+        // This is safe because no mode exposes SQPOLL or any other
+        // background submitter. Only entries past the published tail
+        // are discarded, and no new write is submitted just by drop.
+        let published = unsafe { __atomic_load_u32(word(self.sq.pointer, self.settings.sq.tail)) }
+        while self.staged != published {
+            self.staged = self.staged.wrapping_sub(1)
+            let slot = (self.staged & (self.settings.sq_entries - 1)) as usize
+            let key = unsafe { (*((self.entries.pointer as CPtr<Sqe>) + slot)).data }
+            self.keys.remove(&key)
+            let _ = self.take_payload(key)
+            let _ = self.files.remove(&key)
+            let _ = self.polls.remove(&key)
+            if let Option.Some(target) = self.cancellation_targets.remove(&key) {
+                self.cancelling.remove(&target)
+            }
+        }
+    }
+
+    priv fn next_payload_for_cancel(&self, requested: &Set<u64>): Option<u64> {
+        for (key, _) in self.payloads.iter() {
+            if !requested.contains(key) && !self.cancelling.contains(key) {
+                return Option.Some(*key)
+            }
+        }
+        Option.None
+    }
+
+    priv fn drain_payloads(&mut self): Result<(), RingError> {
+        self.discard_unpublished()
+        let mut requested = Set<u64>.new()
+        let mut cancel_key = u64.MAX
+        while !self.payloads.is_empty() {
+            while let Option.Some(result) = self.pop()? {
+                drop(result)
+            }
+            if self.payloads.is_empty() {
+                break
+            }
+            if let Option.Some(key) = self.next_payload_for_cancel(&requested) {
+                while self.keys.contains(&cancel_key) || self.cancelling.contains(&cancel_key) {
+                    cancel_key = cancel_key.wrapping_sub(1)
+                }
+                match self.cancel(cancel_key, key) {
+                    Result.Ok(()) => {
+                        let _ = requested.insert(key)
+                    }
+                    Result.Err(RingError.QueueFull) => {}
+                    Result.Err(reason) => return Result.Err(reason),
+                }
+            }
+            match self.submit() {
+                Result.Ok(progress) => {
+                    if progress > 0 {
+                        continue
+                    }
+                }
+                Result.Err(RingError.Kernel(4)) => continue,
+                Result.Err(reason) => return Result.Err(reason),
+            }
+            // GETEVENTS waits for the completion even if another CPU
+            // completed it after the last pop. No Carrot reactor state
+            // is borrowed by this destructor.
+            let status = unsafe {
+                syscall(ENTER, self.fd.value, 0 as u32, 1 as u32, 1 as u32, CPtr<u8>.null(), 0 as usize)
+            }
+            if status < 0 {
+                let code = errno()
+                if code != 4 {
+                    return Result.Err(RingError.Kernel(code))
+                }
+            }
+        }
+        Result.Ok(())
+    }
+}
+
 priv fn submission(user_data: u64, opcode: u8, fd: i32, flags: u8, address: u64, op_flags: u32): Sqe {
     Sqe {
         opcode,
@@ -955,7 +1166,10 @@ priv fn ring_io(why: RingError): IoError {
     let kind = match why {
         RingError.Unsupported => IoErrorKind.Unsupported,
         RingError.Blocked => IoErrorKind.PermissionDenied,
-        RingError.NoPending | RingError.NotOutstanding | RingError.CancellationPending => IoErrorKind.InvalidInput,
+        RingError.NoPending
+            | RingError.NotOutstanding
+            | RingError.CancellationPending
+            | RingError.BadRange => IoErrorKind.InvalidInput,
         RingError.Kernel(raw) => __io_kind(raw),
         _ => IoErrorKind.Other,
     }
@@ -1058,6 +1272,8 @@ priv fn test_ring(): Ring {
         cq_head: 0,
         keys: Set.new(),
         files: Map.new(),
+        payloads: Map.new(),
+        payload_bytes: 0,
         polls: Map.new(),
         cancellation_targets: Map.new(),
         cancelling: Set.new(),
@@ -1166,5 +1382,127 @@ test "io_uring polls loopback and cancels an unready poll when supported" {
         } else {
             assert_eq((cancel.result, target.user_data, target.result), (-125, 7, 0))?
         }
+    }
+}
+
+test "io_uring owned payloads publish exact file ranges and return verified bytes" {
+    if os == Os.Linux {
+        let dir = tempfile.TempDir.new()?
+        let input = dir.join("input")
+        let output = dir.join("output")
+        write_file(input.as_str(), "carrot")?
+        let mut ring = test_ring()
+        ring.read_at(70, File.open(input.as_str())?, 4, 16)?
+        let mut data = List<u8>.new()
+        data.extend_from_slice("abcd".as_bytes())
+        let source_capacity = data.capacity()
+        ring.write_at(71, File.create(output.as_str())?, 8, data)?
+        assert_eq(ring.payload_bytes, 16 + source_capacity)?
+        unsafe {
+            let entries = ring.entries.pointer as CPtr<Sqe>
+            let first = *entries
+            let second = *(entries + 1)
+            assert_eq((first.opcode, first.offset, first.length), (22, 4, 16))?
+            assert_eq((second.opcode, second.offset, second.length), (23, 8, 4))?
+            let reading = first.address as usize as CPtr<u8>
+            let writing = second.address as usize as CPtr<u8>
+            *reading = 111
+            *(reading + 1) = 116
+            assert_eq(*writing, 97)?
+            assert_eq(*(writing + 3), 100)?
+        }
+        complete_mock(&ring, 0, 70, 2)
+        complete_mock(&ring, 1, 71, 3)
+        let received = ring.pop()?.unwrap()
+        assert_eq(received.buffer.unwrap().to_text()?.as_str(), "ot")?
+        assert(received.file.is_some())?
+        assert_eq(ring.payload_bytes, source_capacity)?
+        let written = ring.pop()?.unwrap()
+        assert_eq(written.io_result()?, 3)?
+        assert_eq(written.buffer.unwrap().to_text()?.as_str(), "abcd")?
+        assert_eq(ring.payload_bytes, 0)?
+        assert(
+            ring.read_at(72, File.open(input.as_str())?, i64.MAX as u64, 1).err() == Option.Some(RingError.BadRange),
+        )?
+    }
+}
+
+test "io_uring drop discards an unpublished write without a kernel submission" {
+    if os == Os.Linux {
+        let dir = tempfile.TempDir.new()?
+        let path = dir.join("file")
+        write_file(path.as_str(), "original")?
+        let mut options = std.fs.OpenOptions.new()
+        options.write(true)
+        let mut ring = test_ring()
+        let mut data = List<u8>.new()
+        data.extend_from_slice("replacement".as_bytes())
+        ring.write_at(90, options.open(path.as_str())?, 0, data)?
+        drop(ring)
+        assert_eq(read_to_string(path.as_str())?.as_str(), "original")?
+    }
+}
+
+test "live Linux io_uring file read/write and pending-drop ownership" {
+    if os == Os.Linux {
+        let mut ring = match Ring.new(8) {
+            Result.Ok(open) => open,
+            Result.Err(RingError.Blocked | RingError.Unsupported) => {
+                println("SKIP live owned io_uring buffers: kernel or sandbox policy")
+                return Result.Ok(())
+            }
+            Result.Err(reason) => panic(format("{reason}").as_str()),
+        }
+        let supported = ring.probe()?
+        if !supported.contains(&(22 as u8)) || !supported.contains(&(23 as u8)) || !supported.contains(&(14 as u8)) {
+            println("SKIP live owned io_uring buffers: kernel opcodes missing")
+            return Result.Ok(())
+        }
+        let dir = tempfile.TempDir.new()?
+        let path = dir.join("file")
+        write_file(path.as_str(), "R12345")?
+        let mut opts = std.fs.OpenOptions.new()
+        opts.read(true)
+        opts.write(true)
+        let mut file = opts.open(path.as_str())?
+        let _ = file.seek(SeekFrom.Start(1))?
+        let mut data = List<u8>.new()
+        data.extend_from_slice("adish".as_bytes())
+        ring.write_at(80, file, 1, data)?
+        let written = ring.wait_timeout(Option.Some(Duration.from_secs(1)))?
+        assert_eq(written.io_result()?, 5)?
+        let file = written.file.unwrap()
+        ring.read_at(81, file, 1, 16)?
+        let read = ring.wait_timeout(Option.Some(Duration.from_secs(1)))?
+        assert_eq(read.io_result()?, 5)?
+        assert_eq(read.buffer.unwrap().to_text()?.as_str(), "adish")?
+        let mut file = read.file.unwrap()
+        assert_eq(file.seek(SeekFrom.Current(0))?, 1)?
+        ring.read_at(82, file, 0, 1024)?
+        let _ = ring.submit()?
+        drop(ring)
+        assert_eq(read_to_string(path.as_str())?.as_str(), "Radish")?
+    }
+}
+
+test "io_uring drop reaps a published completion before discarding private staging" {
+    if os == Os.Linux {
+        let dir = tempfile.TempDir.new()?
+        let path = dir.join("file")
+        write_file(path.as_str(), "original")?
+        let mut options = std.fs.OpenOptions.new()
+        options.write(true)
+        let mut ring = test_ring()
+        ring.read_at(94, File.open(path.as_str())?, 0, 64)?
+        unsafe {
+            __atomic_store_u32(word(ring.sq.pointer, ring.settings.sq.tail), 1)
+            __atomic_store_u32(word(ring.sq.pointer, ring.settings.sq.head), 1)
+        }
+        let mut data = List<u8>.new()
+        data.extend_from_slice("abandoned".as_bytes())
+        ring.write_at(95, options.open(path.as_str())?, 0, data)?
+        complete_mock(&ring, 0, 94, 8)
+        drop(ring)
+        assert_eq(read_to_string(path.as_str())?.as_str(), "original")?
     }
 }

@@ -23,7 +23,9 @@ machines. Missing identity fields or selectors remain `Option.None`.
 - **Windows ARM64:** uses `IsProcessorFeaturePresent` including newer feature
   selectors when the OS recognizes them. Both Windows architectures use
   [GetLogicalProcessorInformationEx](https://learn.microsoft.com/windows/win32/api/sysinfoapi/nf-sysinfoapi-getlogicalprocessorinformationex)
-  for topology. ARM identity and features without an OS selector stay unknown.
+  for topology. Windows optionally reads processor vendor and brand from
+  its hardware registry when CPUID does not supply them. ARM implementer/
+  part and instruction features without a documented OS selector are not guessed.
 - **WebAssembly:** only the target baseline, with no native topology.
 
 Unreported optional capabilities are conservatively absent. Keep a snapshot

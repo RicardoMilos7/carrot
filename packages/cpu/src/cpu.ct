@@ -2,6 +2,8 @@
 priv use std.target.{Arch, Os, arch, os}
 priv use std.thread
 
+priv use identity_windows.windows_identity
+
 use topology.{CacheInfo, CacheKind, CoreClass, Topology}
 priv use topology.linux_topology
 priv use topology_macos.{mac_text, mac_topology}
@@ -379,6 +381,7 @@ priv fn detect(with_topology: bool): CpuInfo {
         }
     } else if os == Os.MacOs {
         out.brand = mac_text("machdep.cpu.brand_string")
+        out.vendor = mac_text("machdep.cpu.vendor")
         if arch == Arch.X86_64 {
             native_x86(&mut out, false)
         } else {
@@ -394,6 +397,7 @@ priv fn detect(with_topology: bool): CpuInfo {
             windows_features(&mut out.features)
         }
         if with_topology {
+            windows_identity(&mut out)
             out.topology = windows_topology()
         }
     }

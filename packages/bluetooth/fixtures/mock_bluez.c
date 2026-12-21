@@ -18,6 +18,8 @@ extern int sd_bus_request_name(sd_bus *, const char *, uint64_t);
 extern int sd_bus_add_fallback(sd_bus *, sd_bus_slot **, const char *, message_fn, void *);
 extern int sd_bus_process(sd_bus *, sd_bus_message **);
 extern int sd_bus_wait(sd_bus *, uint64_t);
+extern const char *sd_bus_message_get_path(sd_bus_message *);
+extern int sd_bus_reply_method_errorf(sd_bus_message *, const char *, const char *, ...);
 extern const char *sd_bus_message_get_member(sd_bus_message *);
 extern int sd_bus_message_new_method_return(sd_bus_message *, sd_bus_message **);
 extern int sd_bus_message_new_signal(sd_bus *, sd_bus_message **, const char *, const char *, const char *);
@@ -116,6 +118,8 @@ static void device_fields(sd_bus_message *out, int connected) {
     property(out, "Address", 's', "FA:00:00:00:00:01");
     property(out, "Adapter", 'o', adapter_path);
     property(out, "Connected", 'b', &connected);
+    int paired = 0;
+    property(out, "Paired", 'b', &paired);
     property(out, "ServicesResolved", 'b', &connected);
     property(out, "RSSI", 'n', &rssi);
     property(out, "TxPower", 'n', &tx_power);
@@ -170,6 +174,11 @@ static int callback(sd_bus_message *request, void *userdata, sd_bus_error *error
     sd_bus *bus = userdata;
     const char *method = sd_bus_message_get_member(request);
     if (!method) return 0;
+    const char *path = sd_bus_message_get_path(request);
+    if (!strcmp(method, "ReadValue") && path && strstr(path, "/char004")) {
+        must(sd_bus_reply_method_errorf(request, "org.bluez.Error.NotAuthorized", "%s", "fixture authorization required"));
+        return 1;
+    }
     static int filter, scan, connected, notifying;
     if (!strcmp(method, "SetDiscoveryFilter")) { check_filter(request); filter = 1; }
     else if (!strcmp(method, "StartDiscovery") && filter) scan = 1;

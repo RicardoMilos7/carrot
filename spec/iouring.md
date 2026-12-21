@@ -22,9 +22,16 @@ select it as the I/O backend.
   consumer rechecks the completion ring. Timeout does not cancel the
   underlying request. Probe reports bounded kernel opcode capabilities.
 - **UR4. Lifetime.** The ring owns the descriptor and mappings. No staged
-  operation supplies a user-memory pointer: pending files remain alive in the
-  ring until completion or teardown. SQPOLL, which could consume unpublished
-  user entries during teardown, is not exposed.
+  addressless operation supplies a user-memory pointer. Positional file
+  requests transfer their file and buffer into the ring; borrowing a
+  caller's buffer is forbidden. Reads expose only the verified length and
+  writes return the original buffer. No request may exceed 1 MiB of
+  payload and the ring owns at most 16 MiB of payload capacity at once.
+  Drop discards unsubmitted work and cancels/drains submitted work
+  before freeing user-memory buffers. It cannot safely return if the
+  kernel refuses to confirm completion, and then aborts instead.
+  SQPOLL, which could consume unpublished entries during teardown, is
+  not exposed.
 - **UR5. Fixed files.** The kernel takes references to registered descriptors.
   Existing callers retain the original File values. Updating or unregistering
   a file table requires no outstanding operations. Fixed-file fsync names a
@@ -35,11 +42,14 @@ select it as the I/O backend.
   key; its own completion is independent and can report that the target
   already finished. A target key is reserved until both results are read.
   One CQ slot is reserved for cancellation even at normal queue capacity.
-- **UR7. Not shipped.** General file/network payloads and registered buffers,
-  raw submission, SQPOLL, and benchmark coverage remain separate work.
+- **UR7. Not shipped.** Vectored/fixed-buffer file I/O, network payloads,
+  kernel timeouts, raw submission, SQPOLL, and benchmark coverage
+  remain separate work.
 
 Verification: `carrot test packages/iouring -v` checks the open and bounds
 paths, plus simulated SQ/CQ reservations, kernel field encodings, and
 descriptor ownership. On an allowed kernel it exercises NOP links, fsync,
-readiness and cancellation; a seccomp/kernel-policy skip does not verify
-the live queue path.
+readiness, cancellation, owned read/write, and dropping with in-flight user
+memory. A seccomp/kernel-policy skip does not verify the live queue path.
+`tests/s3_iouring` checks compile-time rejection of borrowed buffers and use
+after moving a buffer into a request.

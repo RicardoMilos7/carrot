@@ -1,0 +1,55 @@
+use std.dylib.Library
+use std.env.args
+use std.fs
+
+use miniaudio.{Audio, Backend}
+
+fn main(): Result<()> {
+    let argv = args()
+    assert_eq(argv.len(), 4)
+    let probe = unsafe { Library.open(argv[1].as_str())? }
+    let audio = unsafe { Audio.open_path(argv[1].as_str())? }
+    let wav = fs.read(argv[2].as_str())?
+    let flac = fs.read(argv[3].as_str())?
+    let pcm = audio.decode(wav.as_slice(), 48000, 1, 8)?
+    let compressed = audio.decode(flac.as_slice(), 48000, 1, 8)?
+    assert_eq(pcm.samples().to_list(), compressed.samples().to_list())
+    // This error happens after opening and consuming frames from the decoder.
+    assert(audio.decode(wav.as_slice(), 48000, 1, 7).is_err())
+    let garbage = List.from([1 as u8, 2, 3])
+    assert(audio.decode(garbage.as_slice(), 48000, 1, 8).is_err())
+
+    unsafe {
+        let count = probe.symbol("cma_test_count")? as c fn(u32, u32): u32
+        let fail = probe.symbol("cma_test_fail_next_start")? as c fn()
+        assert_eq(count(0, 0), 3)
+        assert_eq(count(0, 1), 3)
+        assert_eq(count(0, 2), 0)
+
+        fail()
+        assert(audio.play(&pcm, Backend.Null).is_err())
+        fail()
+        assert(audio.capture(48000, 1, 16, Backend.Null).is_err())
+        assert_eq(count(1, 0), 2)
+        assert_eq(count(1, 1), 2)
+        assert_eq(count(2, 0), 2)
+        assert_eq(count(2, 1), 2)
+
+        let player = audio.play(&pcm, Backend.Null)?
+        let capture = audio.capture(48000, 1, 16, Backend.Null)?
+        assert_eq(count(1, 2), 2)
+        assert_eq(count(2, 2), 2)
+        drop(audio) // The live devices still own the bridge.
+        drop(capture)
+        assert_eq(count(1, 2), 1)
+        assert_eq(count(2, 2), 1)
+        drop(player)
+        for group in 1 as u32..3 {
+            assert_eq(count(group, 0), 4)
+            assert_eq(count(group, 1), 4)
+            assert_eq(count(group, 2), 0)
+        }
+    }
+    println("miniaudio native teardown: every decoder, device and context closed exactly once")
+    Result.Ok(())
+}

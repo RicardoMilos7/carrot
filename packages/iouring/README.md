@@ -8,10 +8,9 @@ probing. A task may wait on the ring or an explicitly registered eventfd
 using standard reactor readiness. Registered file tables can be updated while
 idle. NOP and fsync never hand the kernel an application-memory pointer.
 
-SQPOLL and raw submission are deliberately absent. File or socket payload I/O,
-fixed-buffer registration, kernel timeout requests, and benchmarks
-remain follow-ups. No unchecked borrowed-memory submission is
-provided. Non-Linux hosts return `Unsupported`.
+SQPOLL, raw submission, socket payload I/O, fixed-buffer registration,
+kernel timeout requests and benchmarks are not included. Non-Linux
+hosts return `Unsupported`.
 
     carrot test packages/iouring -v
 
@@ -33,3 +32,15 @@ The native polling and cancellation tests skip with an explicit reason
 when the kernel or sandbox denies io_uring. Separate anonymous-mapping
 fixtures verify the slot reservation, descriptor ownership, and
 retention of a cancelled key until its cancellation completion.
+
+
+Use `read_at`, `read_into_at` and `write_at` for explicitly positioned file
+operations with owned buffers. A request can submit up to 1 MiB and the
+ring holds up to 16 MiB of payload capacity across requests. A read returns
+the verified prefix, and a write returns its original buffer. The original
+file handle returns with the completion. Dropping the ring discards
+unpublished work without submitting it, and cancels/drains submitted
+requests before freeing user buffers. This can block during teardown.
+If the kernel prevents teardown from confirming the remaining ownership,
+the process aborts instead of freeing memory the kernel could still use.
+Compile-fail fixtures reject borrowed buffers and use after transfer.

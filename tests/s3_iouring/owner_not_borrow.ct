@@ -1,0 +1,8 @@
+//@ compile-fail
+use iouring.Ring
+
+fn queue(ring: &mut Ring, source: File, memory: &List<u8>) {
+    let _ = ring.read_into_at(1, source, 0, memory) //~ E0003
+}
+
+fn main() {}

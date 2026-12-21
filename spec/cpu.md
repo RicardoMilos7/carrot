@@ -33,8 +33,11 @@ not reach host sysfs or native FFI.
 CPUID vendor and brand, and base/extended family and model plus stepping,
 identify x86 CPUs across the native operating systems. Linux ARM implementer
 and part values are parsed when present, as numbers rather than guessed
-vendor descriptions. Other OS identity fields remain unavailable unless
-there is an explicit OS-reported value.
+vendor descriptions. Darwin's machdep vendor and brand selectors and
+Windows' read-only hardware-description vendor and brand are used when present;
+the latter are bounded, decoded UTF-16 strings, not dispatch flags or ARM
+part numbers. Other identity fields remain unknown unless explicitly
+reported by the OS.
 
 ## CPU3. Host topology
 

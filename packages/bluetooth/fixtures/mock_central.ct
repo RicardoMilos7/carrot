@@ -59,6 +59,14 @@ fn main(): Result<()> {
     let descriptors = source.descriptors(characteristic)?
     assert_eq(descriptors.len(), 1)
     assert(descriptors[0].uuid.unwrap() == bluetooth.uuid16(0x2901))
+    assert_eq(connected[0].paired, Option.Some(false))
+    let denied = format("{}/char004", services[0].path)
+    match source.read_characteristic(denied.as_str()) {
+        Result.Err(bluetooth.BluetoothError.AccessDenied(why)) => {
+            assert_eq(why.as_str(), "fixture authorization required")
+        }
+        _ => panic("missing actionable GATT authorization failure"),
+    }
     let bytes = source.read_characteristic(characteristic)?
     assert_eq(bytes.len(), 3)
     assert_eq(bytes[2], 255)

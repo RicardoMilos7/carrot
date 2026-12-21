@@ -1,6 +1,7 @@
 //! Bounded Bluetooth LE advertising-data decoding, independent of the platform radio backend.
 use uuid.Uuid
 
+use adapters.{AdapterInfo, AdapterState, adapters}
 use bluez.{BluetoothError, Bluez, DeviceEvent, DeviceStream, NotificationStream, Object, ScanFilter}
 
 /// A malformed advertising field or unsupported payload size.

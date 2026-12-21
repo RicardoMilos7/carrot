@@ -24,8 +24,10 @@ BlueZ central.
   limits a synchronous call; it does not make the worker nonblocking.
 - **BTLE4. GATT.** Read and write data on explicitly selected characteristic or
   descriptor paths. Characteristic writes select request or command. Backend
-  errors are propagated, not retried as another form of write. The package
-  does not initiate pairing.
+  errors are propagated, not retried as another form of write. Authorization
+  and authentication refusals report `AccessDenied`; BlueZ does not reliably
+  distinguish "pairing needed" from a permission policy using that error.
+  The package exposes the available `Paired` property but never initiates pairing.
 - **BTLE5. Value stream.** `Bluez.notifications` explicitly starts a notification
   session on one selected characteristic. A worker-owned system bus installs
   a BlueZ sender and exact path match before StartNotify, and forwards owned

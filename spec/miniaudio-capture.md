@@ -48,3 +48,19 @@ under resampling, low/high-pass DC response, boundary refusal, and error
 names without a device. The native bridge uses the pinned
 miniaudio 0.11.23 header supplied by the builder and does not expose
 its platform-specific device or filter structure layout as a public ABI.
+
+## Configuration ABI and lifetime conformance
+
+The layout fixture compares native C offsets and Carrot's bindgen output
+for six upstream configuration structs, including nested backend fields.
+The full device, decoder and DSP configs remain out of the production
+ABI. This keeps applications independent of platform-specific config
+packing and avoids compiling the full upstream raw module.
+
+The Linux native lifetime fixture tracks only resources whose native
+initializers succeeded. It checks decoder cleanup on successful and
+capacity-refused reads, context/device cleanup after injected start
+failure, and exactly-once destruction of running Null playback and
+capture. Instrumentation is opt-in in the test build and absent from the
+production bridge. A positive count is direct lifetime evidence but does
+not substitute for a leak-sanitizer run.

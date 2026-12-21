@@ -18,6 +18,10 @@
 #error "Carrot's miniaudio bridge requires miniaudio 0.11.23"
 #endif
 
+#ifdef CMA_TEST_LIFETIMES
+#include "../tests/lifetime_hooks.h"
+#endif
+
 enum { CMA_LIMIT = 8388608 };
 
 static int cma_format_ok(uint32_t channels, uint32_t rate) {

@@ -6,7 +6,8 @@ element lengths, and skips unknown data types. The complete name takes
 precedence over a shortened name. Service and manufacturer data are owned
 bytes; conversion to text is only applied to the advertised name.
 
-The Linux `Bluez` central loads the system sd-bus library at runtime. It can
+Use `bluetooth.adapters(timeout_ms)` for worker-backed adapter state. The Linux
+`Bluez` central loads the system sd-bus library at runtime. It can
 snapshot adapters and known devices, start/stop an LE discovery session,
 connect/disconnect an explicitly selected device, inspect managed GATT
 objects, and read/write characteristics and descriptors. Filter LE discovery
@@ -16,7 +17,9 @@ separate step. Cached advertisements include RSSI, TX power, service UUIDs,
 and manufacturer/service data when BlueZ supplies them. The `services`,
 `characteristics`, and `descriptors` methods follow explicit GATT parent paths;
 characteristic snapshots include available flags and optional MTU. Writes can
-request acknowledgement or use a command. Calls have a finite
+request acknowledgement or use a command. `AccessDenied` reports a BlueZ
+authorization refusal that may require pairing in the operating system; the
+package does not initiate pairing. Calls have a finite
 timeout and may block their calling worker. Importing the package does not
 contact the service. Use `Bluez.notifications` on a connected characteristic
 for a bounded stream of owned value updates; BlueZ uses this property for
