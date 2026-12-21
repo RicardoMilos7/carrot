@@ -7,6 +7,8 @@ exact byte count, whether every byte used the kernel path, and short EOF.
 Neither file cursor moves. `copy_range_with_kernel(..., false)` deliberately
 exercises the portable path. Open a separate destination without append mode;
 a failure can leave a partially written range.
+Linux native range copying and the buffered file-to-file fallback use a
+single helper submission in tasks, rather than one per 64 KiB read and write.
 
 `send_file` preserves the file cursor and prefers native sendfile on Linux
 and macOS. Windows uses [Winsock TransmitFile](https://learn.microsoft.com/en-us/windows/win32/api/mswsock/nf-mswsock-transmitfile)

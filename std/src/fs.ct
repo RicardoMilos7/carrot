@@ -1952,10 +1952,11 @@ OpenOptions {
         let truncate = self.truncate
         let create = self.create
         let create_new = self.create_new
-        match offload(|| __file_open(path, read, write, append, truncate, create, create_new)) {
+        match offload(|| {
+            __file_open(path, read, write, append, truncate, create, create_new).map_err(|_| __file_error())
+        }) {
             Result.Ok(fd) => Result.Ok(File { fd: fd, path: path.to_string() }),
-            Result.Err(_) => {
-                let code = __file_error()
+            Result.Err(code) => {
                 let changes = self.write || self.append || self.truncate || self.create || self.create_new
                 if changes {
                     Result.Err(IoError.Write {
@@ -2033,16 +2034,13 @@ File {
     /// ```
     fn sync_all(&self): Result<(), IoError> {
         let fd = self.fd
-        match offload(|| __file_sync(fd)) {
+        match offload(|| __file_sync(fd).map_err(|_| __file_error())) {
             Result.Ok(()) => Result.Ok(()),
-            Result.Err(_) => {
-                let code = __file_error()
-                Result.Err(IoError.Write {
+            Result.Err(code) => { Result.Err(IoError.Write {
                     path: self.path.clone(),
                     kind: io_error_kind(code),
                     os_code: io_error_code(code),
-                })
-            }
+                }) }
         }
     }
 
@@ -2058,16 +2056,60 @@ File {
     /// ```
     fn set_len(&mut self, size: u64): Result<(), IoError> {
         let fd = self.fd
-        match offload(|| __file_set_len(fd, size)) {
+        match offload(|| __file_set_len(fd, size).map_err(|_| __file_error())) {
             Result.Ok(()) => Result.Ok(()),
-            Result.Err(_) => {
-                let code = __file_error()
-                Result.Err(IoError.Write {
+            Result.Err(code) => { Result.Err(IoError.Write {
                     path: self.path.clone(),
                     kind: io_error_kind(code),
                     os_code: io_error_code(code),
-                })
-            }
+                }) }
+        }
+    }
+
+    /// Copies up to `length` bytes between non-overlapping ranges on exclusive
+    /// handles without moving either cursor. Open the destination without
+    /// append mode. The count is short at EOF; errors can leave partial output.
+    /// Returns true only for a nonempty all-native Linux transfer. With
+    /// `kernel: false`, the transfer uses at most one 64 KiB buffer.
+    /// In a task, the entire transfer runs on the I/O helper pool.
+    ///
+    /// ```
+    /// write("carrot-doc-range-source.txt", "abcde".as_bytes()).unwrap()
+    /// let mut from = File.open("carrot-doc-range-source.txt").unwrap()
+    /// let mut to = File.create("carrot-doc-range-destination.txt").unwrap()
+    /// assert_eq(from.copy_range_to(1, &mut to, 0, 3, kernel: false).unwrap(), (3, false))
+    /// from.close().unwrap()
+    /// to.close().unwrap()
+    /// assert_eq(read_to_string("carrot-doc-range-destination.txt").unwrap().as_str(), "bcd")
+    /// remove_file("carrot-doc-range-source.txt").unwrap()
+    /// remove_file("carrot-doc-range-destination.txt").unwrap()
+    /// ```
+    fn copy_range_to(
+        &mut self,
+        source_offset: u64,
+        destination: &mut File,
+        destination_offset: u64,
+        length: u64,
+        kernel: bool = true,
+    ): Result<(u64, bool), IoError> {
+        let last = i64.MAX as u64
+        if source_offset > last
+            || destination_offset > last
+            || length > last - source_offset
+            || length > last - destination_offset {
+            return Result.Err(IoError.InvalidInput)
+        }
+        if length == 0 {
+            return Result.Ok((0, false))
+        }
+        // The helper receives only the two descriptor numbers. The outer
+        // call keeps both File owners alive and exclusively borrowed until
+        // the offload joins; neither an owner nor a raw pointer is shared.
+        let from = self.fd
+        let to = destination.fd
+        match offload(|| copy_range_fds(from, source_offset, to, destination_offset, length, kernel)) {
+            Result.Ok(outcome) => Result.Ok(outcome),
+            Result.Err(why) => Result.Err(copy_failure(why, self.path.as_str(), destination.path.as_str())),
         }
     }
 
@@ -2144,16 +2186,13 @@ File : Read {
     fn read(&mut self, buf: &mut List<u8>, max: usize): Result<usize, IoError> {
         let fd = self.fd
         let buf_ptr = unsafe { (&mut *buf) as CPtr<List<u8>> }
-        match unsafe { offload(|| unsafe { __file_read(fd, *buf_ptr, max) }) } {
+        match unsafe { offload(|| unsafe { __file_read(fd, *buf_ptr, max).map_err(|_| __file_error()) }) } {
             Result.Ok(n) => Result.Ok(n),
-            Result.Err(_) => {
-                let code = __file_error()
-                Result.Err(IoError.Read {
+            Result.Err(code) => { Result.Err(IoError.Read {
                     path: self.path.clone(),
                     kind: io_error_kind(code),
                     os_code: io_error_code(code),
-                })
-            }
+                }) }
         }
     }
 }
@@ -2161,16 +2200,13 @@ File : Read {
 File : Write {
     fn write(&mut self, data: [u8]): Result<usize, IoError> {
         let fd = self.fd
-        match offload(|| __file_write(fd, data)) {
+        match offload(|| __file_write(fd, data).map_err(|_| __file_error())) {
             Result.Ok(n) => Result.Ok(n),
-            Result.Err(_) => {
-                let code = __file_error()
-                Result.Err(IoError.Write {
+            Result.Err(code) => { Result.Err(IoError.Write {
                     path: self.path.clone(),
                     kind: io_error_kind(code),
                     os_code: io_error_code(code),
-                })
-            }
+                }) }
         }
     }
 
@@ -2308,20 +2344,7 @@ fn copy_file(from: str, to: str): Result<u64, IoError> {
     }
     let destination = File.create(to)?
     let (sfd, dfd) = (source.fd, destination.fd)
-    let total = match offload(|| copy_fds(sfd, dfd)) {
-        Result.Ok(total) => total,
-        Result.Err(CopyFailure.Read(code)) => { return Result.Err(IoError.Read {
-                path: from.to_string(),
-                kind: io_error_kind(code),
-                os_code: io_error_code(code),
-            }) }
-        Result.Err(CopyFailure.Write(code)) => { return Result.Err(IoError.Write {
-                path: to.to_string(),
-                kind: io_error_kind(code),
-                os_code: io_error_code(code),
-            }) }
-        Result.Err(CopyFailure.WriteZero) => return Result.Err(IoError.WriteZero),
-    }
+    let total = offload(|| copy_fds(sfd, dfd)).map_err(|why| copy_failure(why, from, to))?
     if os != Os.Windows {
         if let Option.Some(mode) = src_mode {
             set_permissions(to, mode & 0o7777)?
@@ -2364,11 +2387,30 @@ fn set_permissions(path: str, mode: u32): Result<(), IoError> {
     }
 }
 
-/// Why `copy_fds` stopped: the failing side and the code `__file_error` reported, or a write that took nothing.
+/// Why a descriptor copy stopped. Capture the system error on the helper
+/// before restoring the cursors or returning to the calling thread.
 priv enum CopyFailure {
     Read(i32),
     Write(i32),
     WriteZero,
+    Seek,
+}
+
+priv fn copy_failure(why: CopyFailure, from: str, to: str): IoError {
+    match why {
+        CopyFailure.Read(code) => IoError.Read {
+            path: from.to_string(),
+            kind: io_error_kind(code),
+            os_code: io_error_code(code),
+        },
+        CopyFailure.Write(code) => IoError.Write {
+            path: to.to_string(),
+            kind: io_error_kind(code),
+            os_code: io_error_code(code),
+        },
+        CopyFailure.WriteZero => IoError.WriteZero,
+        CopyFailure.Seek => IoError.Seek,
+    }
 }
 
 // The operating system's own copy and permission calls. Each is called only on its system, behind a compile-time `if`,
@@ -2413,7 +2455,7 @@ priv fn copy_fds(from: i32, to: i32): Result<u64, CopyFailure> {
                 break
             }
         }
-        return copy_chunks(from, to, total)
+        return copy_chunks(from, to, total, u64.MAX)
     } else if os == Os.MacOs {
         let status = unsafe { fcopyfile(from, to, CPtr.null(), COPYFILE_DATA) }
         if status == 0 {
@@ -2427,18 +2469,78 @@ priv fn copy_fds(from: i32, to: i32): Result<u64, CopyFailure> {
         let _ = __file_seek(from, 0, 0)
         let _ = __file_seek(to, 0, 0)
         let _ = __file_set_len(to, 0)
-        return copy_chunks(from, to, 0)
+        return copy_chunks(from, to, 0, u64.MAX)
     }
-    copy_chunks(from, to, 0)
+    copy_chunks(from, to, 0, u64.MAX)
 }
 
-/// The portable copy: the rest of `from` into `to` through one 64 KiB buffer, counting from `total`.
-priv fn copy_chunks(from: i32, to: i32, total: u64): Result<u64, CopyFailure> {
+priv fn copy_range_fds(
+    from: i32,
+    source_offset: u64,
+    to: i32,
+    destination_offset: u64,
+    length: u64,
+    kernel: bool,
+): Result<
+    (u64, bool),
+    CopyFailure,
+> {
+    let mut sent: u64 = 0
+    if os == Os.Linux && kernel {
+        while sent < length {
+            let mut input = (source_offset + sent) as i64
+            let mut output = (destination_offset + sent) as i64
+            let n = unsafe {
+                copy_file_range(
+                    from,
+                    (&mut input) as CPtr<i64>,
+                    to,
+                    (&mut output) as CPtr<i64>,
+                    (length - sent).min(1 << 30) as usize,
+                    0,
+                )
+            }
+            if n > 0 {
+                sent += n as u64
+            } else if n == 0 && sent > 0 {
+                return Result.Ok((sent, true))
+            } else {
+                // Continue at the first unsent offset. Some special files
+                // report zero native progress even though they are readable.
+                break
+            }
+        }
+        if sent == length {
+            return Result.Ok((sent, true))
+        }
+    }
+    let old_source = __file_seek(from, 0, 1).map_err(|_| CopyFailure.Seek)?
+    let old_dest = __file_seek(to, 0, 1).map_err(|_| CopyFailure.Seek)?
+    let result = if __file_seek(from, (source_offset + sent) as i64, 0).is_ok()
+        && __file_seek(to, (destination_offset + sent) as i64, 0).is_ok() {
+        copy_chunks(from, to, sent, length)
+    } else {
+        Result.Err(CopyFailure.Seek)
+    }
+    // Both restores always run, even if a seek or the byte copy failed.
+    let restored_source = __file_seek(from, old_source, 0)
+    let restored_dest = __file_seek(to, old_dest, 0)
+    let bytes = result?
+    if restored_source.is_err() || restored_dest.is_err() {
+        return Result.Err(CopyFailure.Seek)
+    }
+    Result.Ok((bytes, false))
+}
+
+/// One 64 KiB allocation for the buffered bytes; stop at EOF or at `limit`,
+/// counting any prefix the kernel has already copied.
+priv fn copy_chunks(from: i32, to: i32, total: u64, limit: u64): Result<u64, CopyFailure> {
     let mut total = total
     let mut chunk = List<u8>.with_capacity(COPY_CHUNK)
-    loop {
+    while total < limit {
         chunk.clear()
-        let n = match __file_read(from, chunk, COPY_CHUNK) {
+        let amount = (limit - total).min(COPY_CHUNK as u64) as usize
+        let n = match __file_read(from, chunk, amount) {
             Result.Ok(n) => n,
             Result.Err(_) => return Result.Err(CopyFailure.Read(__file_error())),
         }
@@ -2455,6 +2557,7 @@ priv fn copy_chunks(from: i32, to: i32, total: u64): Result<u64, CopyFailure> {
         }
         total = total + (n as u64)
     }
+    Result.Ok(total)
 }
 
 /// Whether something exists at `path` (`Path.exists`).

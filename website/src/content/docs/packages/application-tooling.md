@@ -151,6 +151,20 @@ For host integration, see [CPU feature and topology queries](/api/cpu/index.html
 [Bluetooth LE](/api/bluetooth/index.html), [zero-copy transfers](/api/zerocopy/index.html), and
 [Linux io_uring](/api/iouring/index.html). These APIs report unsupported capabilities explicitly.
 
+For file-to-file transfers, use `zerocopy.copy_range`. It keeps both file
+cursors unchanged and can stop early at EOF. In a task, Linux's native copy
+and the portable fallback each run on the I/O helper pool without a
+scheduler round trip for every buffered chunk.
+
+```carrot
+use zerocopy
+
+fn copy_header(source: &mut File, destination: &mut File): Result<u64, IoError> {
+    let copied = zerocopy.copy_range(&mut *source, 16, &mut *destination, 64, 32)?
+    Result.Ok(copied.bytes)
+}
+```
+
 Use `zerocopy.send_file` to serve an open file range over an ordinary TCP
 stream. It tries the platform's native transfer before falling back to
 bounded buffered I/O, preserves the file cursor and reports whether it used

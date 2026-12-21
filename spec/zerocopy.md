@@ -15,6 +15,10 @@ and socket paths from portable buffered transport.
   the buffered path resumes at the transferred offset rather than replaying
   it. `Transfer.zero_copy` is true only when every transferred byte took
   the native path and at least one byte transferred.
+  Linux native requests and the portable file-to-file loop both use
+  `File.copy_range_to`: one helper-pool operation in a task, with no
+  scheduler round trip per chunk. Windows extent cloning keeps its
+  own blocking call; its fallback uses the same pooled copy.
 - **ZC3. File-to-socket.** `send_file` prefers native Linux or Darwin
   sendfile, or Windows overlapped TransmitFile. `send_file_kernel` also
   accepts a deadline for socket readiness or completion. Both honor the
@@ -63,7 +67,8 @@ and socket paths from portable buffered transport.
   its non-consuming semantics.
 - **ZC6. Native verification.** The default macOS data-only path is not a
   copy-on-write clone; the opt-in metadata-preserving path can be. Native Windows transport and range calls are
-  cross-checked, not yet exercised by a native Windows run.
+  also checked by the Windows integration runner. Native cloning and native file-to-socket and pipe disk
+  I/O do not share the bounded file-to-file helper operation.
 
 Verification: `carrot test packages/zerocopy` and the release variant cover
 byte-exact offset copies, forced fallback, EOF, cursor preservation, loopback

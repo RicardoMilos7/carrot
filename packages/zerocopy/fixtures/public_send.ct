@@ -6,9 +6,16 @@ use zerocopy
 fn main(): Result<()> {
     let dir = tempfile.TempDir.new()?
     let path = dir.join("source")
+    let range = dir.join("range")
     write_file(path.as_str(), "prefix:payload")?
     let mut source = File.open(path.as_str())?
     let _ = source.seek(SeekFrom.Start(2))?
+    let mut destination = File.create(range.as_str())?
+    assert_eq(zerocopy.copy_range(&mut source, 7, &mut destination, 0, 42)?.bytes, 7)
+    assert_eq(source.seek(SeekFrom.Current(0))?, 2)
+    assert_eq(destination.seek(SeekFrom.Current(0))?, 0)
+    destination.close()?
+    assert_eq(read_to_string(range.as_str())?.as_str(), "payload")
     let listener = net.TcpListener.bind("127.0.0.1:0")?
     let mut sender = net.TcpStream.connect(listener.local_addr()?.to_text().as_str())?
     let (mut peer, _) = listener.accept()?

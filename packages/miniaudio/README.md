@@ -282,6 +282,37 @@ The example checks real mono/stereo mixing, upsampling and downsampling,
 DC response for both filters, nonstandard rate/size rounding, and a
 native status name on an insufficient output bound.
 
+## Opt in to the upstream C declarations
+
+The safe `miniaudio` package does not link miniaudio at compile time. For
+programs that need direct `ma_*` calls, generate a separate module against
+the exact pinned 0.11.23 header and the native target you will link:
+
+```sh
+python3 packages/miniaudio/bindings/generate_upstream.py /path/to/miniaudio.h src/upstream.ct -- \
+  -D MA_NO_MP3 -D MA_NO_ENGINE -D MA_NO_RESOURCE_MANAGER
+```
+
+Use the C flags from the build that supplies your symbols. The flags above
+match this package's bridge; a Linux GCC setup may also need
+`-I "$(cc -print-file-name=include)"`. The generator validates the header
+digest, uses `carrot bindgen`, and refuses to replace an existing module.
+It selects contexts/devices, decoders/encoders, PCM converters, node graphs,
+and splitter, biquad, pass, notch, peak, shelf, and delay nodes. It is not
+a snapshot of the engine, resource manager, or every upstream declaration.
+
+Import `upstream` in the consuming project and link an object or library
+that exports the actual upstream symbols with `--link-lib PATH` or the
+project's `[link]` table. Do not mix headers, target layouts, or builds:
+native resources must be allocated at their true C size and alignment,
+stay pinned in memory through their native lifetime, and be uninitialized
+before their storage is released. The generator intentionally leaves
+backend objects opaque; **do not** allocate them with the size of an
+opaque Carrot type. See `tests/upstream_storage.c` and
+`tests/upstream_probe.ct` for direct, independently compiled calls that
+use C-owned object storage. Raw FFI is unsafe; this does not add a safe
+Carrot callback to a realtime audio thread.
+
 ## Verify native layouts and lifetimes
 
     bash packages/miniaudio/tests/verify_native.sh /path/to/miniaudio.h
@@ -316,6 +347,11 @@ entry point. It verifies the upstream header digest before comparing native C
 and Carrot layouts. Use `--header /path/to/miniaudio.h` to run offline with
 that exact header. Linux and macOS also run Null-device lifetime checks; the
 Windows CI gate checks the C layout and does not use a sound device.
+On Unix the CI entry point also generates the raw module and checks direct
+Null device, in-memory WAV round-trip and FLAC decoding, sample conversion, and node graph
+calls against the actual upstream implementation in both profiles.
+Run `verify_native.sh --upstream /path/to/miniaudio.h` to include that
+check outside CI.
 
 On Linux with Clang and compiler-rt, also instrument both the native bridge and
 the Carrot Null fixture:

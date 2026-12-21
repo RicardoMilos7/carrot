@@ -42,7 +42,7 @@ def main():
         env = os.environ | {"CARROT": carrot, "CARROT_PACKAGES": str(ROOT / "packages"),
                             "CARROT_TARGET_DIR": str(scratch / "target")}
         if os.name != "nt":
-            command = ["bash", "packages/miniaudio/tests/verify_native.sh"]
+            command = ["bash", "packages/miniaudio/tests/verify_native.sh", "--upstream"]
             if args.sanitize:
                 command += ["--sanitize", args.sanitize]
             subprocess.run([*command, str(header)], cwd=ROOT, env=env, check=True, timeout=500)

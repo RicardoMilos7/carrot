@@ -27,17 +27,6 @@ struct Transfer : Copy, Clone, Eq, Debug {
     zero_copy: bool,
 }
 
-c {
-    priv blocking fn copy_file_range(
-        fd_in: i32,
-        off_in: CPtr<i64>,
-        fd_out: i32,
-        off_out: CPtr<i64>,
-        len: usize,
-        flags: u32,
-    ): isize
-}
-
 priv fn validate_range(offset: u64, length: u64): Result<(), IoError> {
     let last = i64.MAX as u64
     if offset > last || length > last - offset {
@@ -77,42 +66,12 @@ priv fn buffered_with<F: FnMut([u8]): Result<usize, IoError>>(source: &mut File,
     Result.Ok(bytes)
 }
 
-priv fn copy_remaining(
-    source: &mut File,
-    source_offset: u64,
-    dest: &mut File,
-    dest_offset: u64,
-    length: u64,
-): Result<u64, IoError> {
-    // Restore both cursors even if a seek/read/write fails midway.
-    let old_source = source.seek(SeekFrom.Current(0))?
-    let old_dest = dest.seek(SeekFrom.Current(0))?
-    let sent = copy_at(source, source_offset, dest, dest_offset, length)
-    let source_restored = source.seek(SeekFrom.Start(old_source))
-    let dst_restored = dest.seek(SeekFrom.Start(old_dest))
-    let count = sent?
-    let _ = source_restored?
-    let _ = dst_restored?
-    Result.Ok(count)
-}
-
-priv fn copy_at(
-    source: &mut File,
-    source_offset: u64,
-    dest: &mut File,
-    dest_offset: u64,
-    length: u64,
-): Result<u64, IoError> {
-    let _ = source.seek(SeekFrom.Start(source_offset))?
-    let _ = dest.seek(SeekFrom.Start(dest_offset))?
-    buffered(source, dest, length)
-}
-
 /// Copy a range between different files without changing either file cursor.
 /// Returns a short count on source EOF. This is not transactional: errors
 /// may leave a partially written destination. Open the destination without
 /// append mode. The source/destination must not refer to overlapping regions
-/// of the same file.
+/// of the same file. The file-to-file work parks a task without submitting
+/// each buffered chunk separately.
 ///
 /// ```
 /// # use zerocopy
@@ -136,7 +95,7 @@ fn copy_range(
     copy_range_with_kernel(source, source_offset, dest, dest_offset, length, true)
 }
 
-/// The same operation, with explicit control over the native Linux path.
+/// The same operation, with explicit control over the native path.
 ///
 /// ```
 /// # use zerocopy
@@ -162,44 +121,8 @@ fn copy_range_with_kernel(
             return Result.Ok(Transfer { bytes: length, zero_copy: true })
         }
     }
-    // Fold the target separately before lowering the blocking FFI thunk.
-    let sent = if os == Os.Linux {
-        let mut sent: u64 = 0
-        if kernel {
-            let in_fd = source.as_raw_fd() as i32
-            let out_fd = dest.as_raw_fd() as i32
-            while sent < length {
-                let mut in_position = (source_offset + sent) as i64
-                let mut out_position = (dest_offset + sent) as i64
-                let amount = (length - sent).min(1 << 30) as usize
-                let count = unsafe {
-                    copy_file_range(
-                        in_fd,
-                        (&mut in_position) as CPtr<i64>,
-                        out_fd,
-                        (&mut out_position) as CPtr<i64>,
-                        amount,
-                        0,
-                    )
-                }
-                if count > 0 {
-                    sent += count as u64
-                } else if count == 0 && sent > 0 {
-                    return Result.Ok(Transfer { bytes: sent, zero_copy: true })
-                } else {
-                    break
-                }
-            }
-            if sent == length {
-                return Result.Ok(Transfer { bytes: sent, zero_copy: true })
-            }
-        }
-        sent
-    } else {
-        0
-    }
-    let copied = copy_remaining(source, source_offset + sent, dest, dest_offset + sent, length - sent)?
-    Result.Ok(Transfer { bytes: sent + copied, zero_copy: false })
+    let (bytes, zero_copy) = source.copy_range_to(source_offset, dest, dest_offset, length, kernel)?
+    Result.Ok(Transfer { bytes, zero_copy })
 }
 
 c {
@@ -400,7 +323,7 @@ priv fn clone_file_impl<F: FnOnce(&File, str, str, u64): Result<Option<Transfer>
             let _ = output.seek(SeekFrom.Start(0))?
         }
     }
-    let bytes = buffered(&mut input, &mut output, before.size)?
+    let (bytes, _) = input.copy_range_to(0, &mut output, 0, before.size, kernel: false)?
     output.close()?
     Result.Ok(Transfer { bytes, zero_copy: false })
 }
@@ -792,6 +715,74 @@ test "file ranges preserve both cursors and fall back without losing bytes" {
     assert_eq(fast.bytes, 3)?
     assert_eq(read_to_string(c.as_str())?.as_str(), "567")?
     assert(copy_range(&mut input, u64.MAX, &mut output, 0, 1).is_err())?
+}
+
+test "a task copies multiple bounded chunks and preserves the surroundings" {
+    task.set_workers(1)
+    let dir = tempfile.TempDir.new()?
+    let from = dir.join("source")
+    let to = dir.join("destination")
+    let mut setup = File.create(from.as_str())?
+    setup.write_all("a!".as_bytes())?
+    let chunk: [u8; CHUNK] = [31; CHUNK]
+    setup.write_all(chunk[0..CHUNK])?
+    setup.write_all("endX".as_bytes())?
+    setup.close()?
+    let mut input = File.open(from.as_str())?
+    let mut output = File.create(to.as_str())?
+    output.set_len(CHUNK as u64 + 9)?
+    let _ = output.seek(SeekFrom.End(-1))?
+    output.write_all("z".as_bytes())?
+    let _ = input.seek(SeekFrom.Start(7))?
+    let _ = output.seek(SeekFrom.Start(3))?
+    task
+        .spawn(|| {
+            let copied = copy_range_with_kernel(&mut input, 2, &mut output, 2, CHUNK as u64 + 3, false).unwrap()
+            assert_eq(copied, Transfer { bytes: CHUNK as u64 + 3, zero_copy: false })
+            assert_eq(input.seek(SeekFrom.Current(0)).unwrap(), 7)
+            assert_eq(output.seek(SeekFrom.Current(0)).unwrap(), 3)
+            output.close().unwrap()
+        })
+        .join()
+    let observed = std.fs.read(to.as_str())?
+    assert_eq(observed.len(), CHUNK + 9)?
+    assert_eq(observed[0], 0)?
+    assert_eq(observed[1], 0)?
+    assert(observed[2..CHUNK + 2].iter().all(|byte| byte == 31))?
+    for i in 0..3 {
+        assert_eq(observed[CHUNK + 2 + i as usize], "end".as_bytes()[i as usize])?
+    }
+    assert_eq(observed[CHUNK + 5], 0)?
+    assert_eq(observed[CHUNK + 8], 122)?
+}
+
+test "failed writes preserve the task's cursors and capture the helper error" {
+    task.set_workers(1)
+    let dir = tempfile.TempDir.new()?
+    let from = dir.join("source")
+    let to = dir.join("read-only-destination")
+    write_file(from.as_str(), "0123456789")?
+    write_file(to.as_str(), "unchanged")?
+    let mut input = File.open(from.as_str())?
+    let mut output = File.open(to.as_str())?
+    let _ = input.seek(SeekFrom.Start(3))?
+    let _ = output.seek(SeekFrom.Start(2))?
+    let failure = task
+        .spawn(|| {
+            let failure = copy_range_with_kernel(&mut input, 0, &mut output, 6, 8, false).err().unwrap()
+            assert_eq(input.seek(SeekFrom.Current(0)).unwrap(), 3)
+            assert_eq(output.seek(SeekFrom.Current(0)).unwrap(), 2)
+            failure
+        })
+        .join()
+    match failure {
+        IoError.Write { path, os_code, kind: _ } => {
+            assert_eq(path.as_str(), to.as_str())?
+            assert(os_code.is_some())?
+        }
+        _ => assert(false)?,
+    }
+    assert_eq(read_to_string(to.as_str())?.as_str(), "unchanged")?
 }
 
 test "preallocated aligned copy keeps neighboring bytes and file positions" {

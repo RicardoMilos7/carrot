@@ -1,0 +1,193 @@
+// Run by verify_native.sh with upstream.ct generated from the same C SDK.
+priv use upstream
+
+c {
+    fn probe_context(): CPtr<upstream.ma_context>
+    fn probe_device(): CPtr<upstream.ma_device>
+    fn probe_decoder(): CPtr<upstream.ma_decoder>
+    fn probe_encoder(): CPtr<upstream.ma_encoder>
+    fn probe_converter(): CPtr<upstream.ma_data_converter>
+    fn probe_graph(): CPtr<upstream.ma_node_graph>
+    fn probe_biquad(): CPtr<upstream.ma_biquad_node>
+    fn probe_writer(): upstream.ma_encoder_write_proc
+    fn probe_seeker(): upstream.ma_encoder_seek_proc
+    fn probe_encoded_bytes(): CPtr<u8>
+    fn probe_encoded_length(): usize
+}
+
+fn main() {
+    // All backing storage and memory I/O callbacks come from the C fixture
+    // compiled against the actual upstream header. Only the calling side is
+    // in Carrot; all raw functions require an unsafe context.
+    unsafe {
+        let mut major: u32 = 0
+        let mut minor: u32 = 0
+        let mut revision: u32 = 0
+        upstream.ma_version((&mut major) as CPtr<u32>, (&mut minor) as CPtr<u32>, (&mut revision) as CPtr<u32>)
+        assert_eq((major, minor, revision), (0, 11, 23))
+
+        let backend = upstream.ma_backend_null
+        let context = probe_context()
+        let context_config = upstream.ma_context_config_init()
+        assert_eq(
+            upstream.ma_context_init(
+                (&backend) as CPtr<i32>,
+                1,
+                (&context_config) as CPtr<upstream.ma_context_config>,
+                context,
+            ),
+            upstream.MA_SUCCESS,
+        )
+        let mut device_config = upstream.ma_device_config_init(upstream.ma_device_type_playback)
+        device_config.playback.format = upstream.ma_format_f32
+        device_config.playback.channels = 1
+        device_config.sampleRate = 48000
+        let device = probe_device()
+        assert_eq(
+            upstream.ma_device_init(context, (&device_config) as CPtr<upstream.ma_device_config>, device),
+            upstream.MA_SUCCESS,
+        )
+        assert(upstream.ma_device_is_started(device) == 0)
+        assert_eq(upstream.ma_device_start(device), upstream.MA_SUCCESS)
+        assert(upstream.ma_device_is_started(device) != 0)
+        assert_eq(upstream.ma_device_stop(device), upstream.MA_SUCCESS)
+        upstream.ma_device_uninit(device)
+        assert_eq(upstream.ma_context_uninit(context), upstream.MA_SUCCESS)
+
+        let original: [i16; 4] = [-32768, 0, 16384, 32767]
+        let ec = upstream.ma_encoder_config_init(upstream.ma_encoding_format_wav, upstream.ma_format_s16, 1, 48000)
+        let encoder = probe_encoder()
+        assert_eq(
+            upstream.ma_encoder_init(
+                probe_writer(),
+                probe_seeker(),
+                CPtr.null(),
+                (&ec) as CPtr<upstream.ma_encoder_config>,
+                encoder,
+            ),
+            upstream.MA_SUCCESS,
+        )
+        let mut frames: u64 = 0
+        assert_eq(
+            upstream.ma_encoder_write_pcm_frames(encoder, (&original[0]) as CPtr<CVoid>, 4, (&mut frames) as CPtr<u64>),
+            upstream.MA_SUCCESS,
+        )
+        assert_eq(frames, 4)
+        upstream.ma_encoder_uninit(encoder)
+
+        let dc = upstream.ma_decoder_config_init(upstream.ma_format_s16, 1, 48000)
+        let decoder = probe_decoder()
+        let bytes = probe_encoded_bytes() as CPtr<CVoid>
+        let size = probe_encoded_length()
+        assert(size > 8 && size <= 512)
+        assert_eq(
+            upstream.ma_decoder_init_memory(bytes, size, (&dc) as CPtr<upstream.ma_decoder_config>, decoder),
+            upstream.MA_SUCCESS,
+        )
+        let mut samples: [i16; 4] = [99; 4]
+        frames = 0
+        assert_eq(
+            upstream.ma_decoder_read_pcm_frames(
+                decoder,
+                (&mut samples[0]) as CPtr<CVoid>,
+                4,
+                (&mut frames) as CPtr<u64>,
+            ),
+            upstream.MA_SUCCESS,
+        )
+        assert_eq(frames, 4)
+        assert_eq(samples, original)
+        assert_eq(upstream.ma_decoder_uninit(decoder), upstream.MA_SUCCESS)
+
+        let flac: [u8; 8313] = embed("fixture.flac")
+        assert_eq(
+            upstream.ma_decoder_init_memory(
+                (&flac[0]) as CPtr<CVoid>,
+                flac.len(),
+                (&dc) as CPtr<upstream.ma_decoder_config>,
+                decoder,
+            ),
+            upstream.MA_SUCCESS,
+        )
+        let mut flac_samples: [i16; 8] = [99; 8]
+        frames = 0
+        assert_eq(
+            upstream.ma_decoder_read_pcm_frames(
+                decoder,
+                (&mut flac_samples[0]) as CPtr<CVoid>,
+                8,
+                (&mut frames) as CPtr<u64>,
+            ),
+            upstream.MA_SUCCESS,
+        )
+        assert_eq(frames, 8)
+        assert_eq(flac_samples, [0 as i16, 16384, -16384, 8192, -8192, 1, -1, 0])
+        assert_eq(upstream.ma_decoder_uninit(decoder), upstream.MA_SUCCESS)
+
+        let cv = upstream.ma_data_converter_config_init(
+            upstream.ma_format_f32,
+            upstream.ma_format_f32,
+            1,
+            2,
+            48000,
+            48000,
+        )
+        let converter = probe_converter()
+        assert_eq(
+            upstream.ma_data_converter_init((&cv) as CPtr<upstream.ma_data_converter_config>, CPtr.null(), converter),
+            upstream.MA_SUCCESS,
+        )
+        let mono: [f32; 2] = [0.25, -0.5]
+        let mut stereo: [f32; 4] = [9.0; 4]
+        let mut consumed: u64 = 2
+        let mut produced: u64 = 2
+        assert_eq(
+            upstream.ma_data_converter_process_pcm_frames(
+                converter,
+                (&mono[0]) as CPtr<CVoid>,
+                (&mut consumed) as CPtr<u64>,
+                (&mut stereo[0]) as CPtr<CVoid>,
+                (&mut produced) as CPtr<u64>,
+            ),
+            upstream.MA_SUCCESS,
+        )
+        assert_eq((consumed, produced), (2, 2))
+        assert_eq(stereo, [0.25 as f32, 0.25, -0.5, -0.5])
+        upstream.ma_data_converter_uninit(converter, CPtr.null())
+
+        let gc = upstream.ma_node_graph_config_init(1)
+        let graph = probe_graph()
+        assert_eq(
+            upstream.ma_node_graph_init((&gc) as CPtr<upstream.ma_node_graph_config>, CPtr.null(), graph),
+            upstream.MA_SUCCESS,
+        )
+        let bc = upstream.ma_biquad_node_config_init(1, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+        let biquad = probe_biquad()
+        assert_eq(
+            upstream.ma_biquad_node_init(graph, (&bc) as CPtr<upstream.ma_biquad_node_config>, CPtr.null(), biquad),
+            upstream.MA_SUCCESS,
+        )
+        let endpoint = upstream.ma_node_graph_get_endpoint(graph)
+        assert(!endpoint.is_null())
+        assert_eq(
+            upstream.ma_node_attach_output_bus(biquad as CPtr<upstream.ma_node>, 0, endpoint, 0),
+            upstream.MA_SUCCESS,
+        )
+        let mut silence: [f32; 4] = [1.0; 4]
+        frames = 0
+        assert_eq(
+            upstream.ma_node_graph_read_pcm_frames(
+                graph,
+                (&mut silence[0]) as CPtr<CVoid>,
+                4,
+                (&mut frames) as CPtr<u64>,
+            ),
+            upstream.MA_SUCCESS,
+        )
+        assert_eq(frames, 4)
+        assert_eq(silence, [0.0 as f32; 4])
+        upstream.ma_biquad_node_uninit(biquad, CPtr.null())
+        upstream.ma_node_graph_uninit(graph, CPtr.null())
+    }
+    println("miniaudio upstream: native Null, WAV/FLAC, conversion and effect nodes")
+}

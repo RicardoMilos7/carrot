@@ -103,6 +103,13 @@ For a text interface in a terminal, use [`tui`](/packages/tui/), not the windowi
   if your app must detect capture gaps. This package is distinct from
   Carrot's [audio package](/packages/audio/) and requires building the bridge.
 
+For direct upstream C interop, generate an opt-in module with
+`packages/miniaudio/bindings/generate_upstream.py` from the exact 0.11.23
+header and matching C options. Link separately to the native symbols.
+The module contains unsafe declarations for devices, codecs, converters,
+and effect nodes. Use the safe bridge unless you need direct control of
+native storage and lifetimes.
+
 ### Decode into a reusable buffer
 
 This example asks the bridge to convert to stereo at 48 kHz. Each successful

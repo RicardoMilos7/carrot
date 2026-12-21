@@ -1746,6 +1746,8 @@ struct File {
     fn create(path: str): Result<File, IoError>        // write, create, and truncate
     fn sync_all(self): Result<(), IoError>
     fn set_len(mut self, size: u64): Result<(), IoError>
+    fn copy_range_to(&mut self, source_offset: u64, destination: &mut File,
+        destination_offset: u64, length: u64, kernel: bool = true): Result<(u64, bool), IoError>
     fn as_raw_fd(self): RawFd                          // the C runtime descriptor (io.md IO9)
     fn close(own self): Result<(), IoError>            // reports the error a drop would discard
 }
@@ -1776,6 +1778,11 @@ fn exists(path: str): bool
   other reader or writer.
 - `flush` succeeds without doing anything, because a file handle has no buffer; `sync_all` is the durability call
   (`fsync` on Unix, `_commit` on Windows). `set_len` cuts the file or extends it with zero bytes.
+- `copy_range_to` copies up to the requested byte count between non-overlapping ranges on exclusive handles.
+  The destination must not use append mode. The count is short at EOF; errors may leave partial output. Both
+  cursors are restored on the bounded buffered path, including on failure. With `kernel: true`, the Linux
+  kernel copy is tried first and preserves both cursors. The second returned value is true only for nonempty
+  all-native transfers. A call from a task runs the entire copy as one helper-pool operation.
 - Dropping the handle closes the descriptor. `close` closes it too and returns the failure a drop would discard;
   it marks the handle closed, so the drop that follows does not close the descriptor again. Closing a descriptor
   twice is an invalid descriptor, which the Windows CRT treats as a fatal parameter error.

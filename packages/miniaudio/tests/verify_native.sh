@@ -5,11 +5,16 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 cd "$root"
 usage() {
-    echo 'Usage: bash packages/miniaudio/tests/verify_native.sh [--sanitize address|address-leak] /path/to/miniaudio.h' >&2
+    echo 'Usage: bash packages/miniaudio/tests/verify_native.sh [--upstream] [--sanitize address|address-leak] /path/to/miniaudio.h' >&2
     exit 2
 }
 
 sanitize=
+upstream=0
+if [[ ${1:-} == --upstream ]]; then
+    upstream=1
+    shift
+fi
 if [[ ${1:-} == --sanitize ]]; then
     [[ $# -ge 2 ]] || usage
     sanitize=$2
@@ -54,6 +59,25 @@ export CARROT_JOBS="${CARROT_JOBS:-1}"
     packages/miniaudio/tests/stream_ring.c "${platform[@]}" -o "$scratch/stream-ring"
 "$scratch/stream-ring"
 fixture_paths=("$root/packages/miniaudio/tests/fixture.wav" "$root/packages/miniaudio/tests/fixture.flac")
+if [[ $upstream == 1 ]]; then
+    raw_app="$scratch/raw-app"
+    mkdir -p "$raw_app/src"
+    printf '%s\n' '[package]' 'name = "miniaudio_raw_probe"' 'version = "0.1.0"' 'edition = "2027"' \
+        > "$raw_app/carrot.toml"
+    cp packages/miniaudio/tests/upstream_probe.ct "$raw_app/src/main.ct"
+    cp packages/miniaudio/tests/fixture.flac "$raw_app/src/fixture.flac"
+    include=()
+    if [[ $(uname -s) == Linux ]]; then
+        resource=$("$compiler" -print-file-name=include)
+        if [[ -d $resource ]]; then include=(-I "$resource"); fi
+    fi
+    python3 packages/miniaudio/bindings/generate_upstream.py --carrot "$carrot" \
+        "$header_dir/miniaudio.h" "$raw_app/src/upstream.ct" -- "${include[@]}" \
+        -D MA_NO_MP3 -D MA_NO_ENGINE -D MA_NO_RESOURCE_MANAGER
+    "$compiler" -std=c17 -O2 -Wall -Wextra -Werror -I"$header_dir" \
+        -DMA_NO_MP3 -DMA_NO_ENGINE -DMA_NO_RESOURCE_MANAGER \
+        -c packages/miniaudio/tests/upstream_storage.c -o "$scratch/upstream-storage.o"
+fi
 require_exact_teardown() {
     printf '%s\n' 'miniaudio native teardown: every decoder, device and context closed exactly once' | cmp - "$scratch/actual"
 }
@@ -76,6 +100,13 @@ for profile in debug release; do
         "$scratch/libminiaudio-lifetimes.$suffix" "${fixture_paths[@]}"
     "$carrot" run --offline "${mode[@]}" packages/miniaudio/examples/stream_null.ct -- \
         "$scratch/libminiaudio-lifetimes.$suffix"
+    if [[ $upstream == 1 ]]; then
+        "$carrot" run --offline "${mode[@]}" \
+            --link-lib "$scratch/upstream-storage.o" \
+            --link-lib "$scratch/libminiaudio-lifetimes.$suffix" "$raw_app" > "$scratch/actual"
+        printf '%s\n' 'miniaudio upstream: native Null, WAV/FLAC, conversion and effect nodes' | cmp - "$scratch/actual"
+        printf '%s\n' "miniaudio native $profile: generated upstream declarations passed direct ABI calls"
+    fi
     printf 'miniaudio native %s: %s config layout entries; exact Null teardown passed\n' \
         "$profile" "$(wc -l < "$scratch/expected" | tr -d '[:space:]')"
 done

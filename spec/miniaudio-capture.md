@@ -150,3 +150,20 @@ failure, and exactly-once destruction of running Null playback and
 capture. Instrumentation is opt-in in the test build and absent from the
 production bridge. A positive count is direct lifetime evidence but does
 not substitute for a leak-sanitizer run.
+
+## Optional upstream FFI declarations
+
+The package's raw-binding generator accepts only the digest-pinned
+miniaudio 0.11.23 header and writes a freshly generated module for the
+caller's C target and flags. It selects the native API families for
+devices, contexts, codecs, converters, and standard effect nodes.
+Native backing objects remain opaque; the C build supplying their
+storage and symbols must use that same target and header configuration.
+The safe bridge does not link to, depend on, or expose the generated module.
+
+In the Unix native gate the direct-FFI consumer switches the real Null
+device on and off, round-trips four exact PCM16 samples through WAV,
+decodes the committed FLAC to eight exact samples,
+checks mono-to-stereo conversion, and attaches a biquad to a graph.
+The C fixture provides correctly aligned storage and bounded synchronous
+WAV I/O. It does not expose a realtime Carrot closure.
