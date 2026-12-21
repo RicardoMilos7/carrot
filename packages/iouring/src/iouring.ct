@@ -472,6 +472,9 @@ struct Ring {
     priv cancellation_targets: Map<u64, u64>,
     priv cancelling: Set<u64>,
     priv registered: usize,
+    priv closed_files: Set<usize>,
+    priv closing_files: Map<u64, usize>,
+    priv closing_slots: Set<usize>,
     priv event: Option<Descriptor>,
 }
 
@@ -613,6 +616,9 @@ Ring {
             cancellation_targets: Map.new(),
             cancelling: Set.new(),
             registered: 0,
+            closed_files: Set.new(),
+            closing_files: Map.new(),
+            closing_slots: Set.new(),
             event: Option.None,
         }
         if unsafe { __atomic_load_u32(word(ring.sq.pointer, ring.settings.sq.mask)) } != ring.settings.sq_entries - 1
@@ -1404,6 +1410,14 @@ Ring {
         if let Option.Some(target) = self.cancellation_targets.remove(&value.data) {
             self.cancelling.remove(&target)
         }
+        if let Option.Some(slot) = self.closing_files.remove(&value.data) {
+            self.closing_slots.remove(&slot)
+            if value.result == 0 {
+                let _ = self.closed_files.insert(slot)
+            } else if value.result > 0 {
+                return Result.Err(RingError.BadLayout)
+            }
+        }
         let mut buffer: Option<List<u8>> = Option.None
         if let Option.Some(owner) = self.take_payload(value.data) {
             let mut payload = owner
@@ -1676,7 +1690,14 @@ Ring {
         if result < 0 {
             Result.Err(RingError.Kernel(errno()))
         } else {
-            Result.Ok(result as usize)
+            let replaced = result as usize
+            if replaced > files.len() {
+                return Result.Err(RingError.BadLayout)
+            }
+            for index in first..first + replaced {
+                self.closed_files.remove(&index)
+            }
+            Result.Ok(replaced)
         }
     }
 
@@ -1703,6 +1724,43 @@ Ring {
             return Result.Err(RingError.Kernel(errno()))
         }
         self.registered = 0
+        self.closed_files.clear()
+        Result.Ok(())
+    }
+
+    /// Queue a direct CLOSE of one kernel-registered file-table slot.
+    /// The caller's original File and its process descriptor stay open.
+    /// Earlier submissions drain first. The slot cannot be used until
+    /// completion, and success leaves it vacant until update_files.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn release(ring: &mut iouring.Ring): Result<(), iouring.RingError> {
+    ///     ring.close_registered(424, 0)
+    /// }
+    /// ```
+    fn close_registered(&mut self, key: u64, index: usize): Result<(), RingError> {
+        self.check_registered_slot(index)?
+        // The UAPI direct CLOSE uses file_index=slot+1 and fd=0, not
+        // IOSQE_FIXED_FILE. No process descriptor is closed or recycled.
+        let mut sqe = submission(key, 19, 0, 2, 0, 0)
+        sqe.file_index = (index + 1) as i32
+        self.queue_sqe(sqe)?
+        self.closing_slots.insert(index)
+        let _ = self.closing_files.insert(key, index)
+        Result.Ok(())
+    }
+
+    priv fn check_registered_slot(&self, index: usize): Result<(), RingError> {
+        if os != Os.Linux {
+            return Result.Err(RingError.Unsupported)
+        }
+        if index >= self.registered || self.closed_files.contains(&index) {
+            return Result.Err(RingError.BadSize)
+        }
+        if self.closing_slots.contains(&index) {
+            return Result.Err(RingError.QueueFull)
+        }
         Result.Ok(())
     }
 
@@ -1716,12 +1774,7 @@ Ring {
     /// }
     /// ```
     fn fsync_registered(&mut self, user_data: u64, index: usize): Result<(), RingError> {
-        if os != Os.Linux {
-            return Result.Err(RingError.Unsupported)
-        }
-        if index >= self.registered {
-            return Result.Err(RingError.BadSize)
-        }
+        self.check_registered_slot(index)?
         self.queue(user_data, 3, index as i32, 1)
     }
 
@@ -2114,6 +2167,9 @@ Ring {
             let _ = self.accepting.remove(&key)
             let _ = self.connecting.remove(&key)
             let _ = self.timers.remove(&key)
+            if let Option.Some(index) = self.closing_files.remove(&key) {
+                self.closing_slots.remove(&index)
+            }
             let _ = self.polls.remove(&key)
             if let Option.Some(target) = self.cancellation_targets.remove(&key) {
                 self.cancelling.remove(&target)
@@ -2376,6 +2432,9 @@ priv fn test_ring(): Ring {
         cancellation_targets: Map.new(),
         cancelling: Set.new(),
         registered: 0,
+        closed_files: Set.new(),
+        closing_files: Map.new(),
+        closing_slots: Set.new(),
         event: Option.None,
     }
 }
@@ -3372,5 +3431,67 @@ test "live Linux io_uring STATX returns file size and reports missing paths" {
         let absent = ring.wait_timeout(deadline)?
         assert_eq(absent.result, -2)?
         assert(absent.stat.is_none())?
+    }
+}
+
+test "io_uring direct CLOSE orders earlier work and does not expose a closing or vacant slot" {
+    if os == Os.Linux {
+        let mut ring = test_ring()
+        ring.registered = 2
+        ring.fsync_registered(229, 1)?
+        ring.close_registered(230, 1)?
+        assert(ring.close_registered(231, 1).err() == Option.Some(RingError.QueueFull))?
+        assert(ring.fsync_registered(231, 1).err() == Option.Some(RingError.QueueFull))?
+        let sqe = unsafe { *((ring.entries.pointer as CPtr<Sqe>) + 1) }
+        assert_eq((sqe.opcode, sqe.fd, sqe.flags, sqe.file_index), (19, 0, 2, 2))?
+        complete_mock(&ring, 0, 229, 0)
+        complete_mock(&ring, 1, 230, 0)
+        let _ = ring.pop()?.unwrap()
+        let _ = ring.pop()?.unwrap()
+        assert(ring.fsync_registered(231, 1).err() == Option.Some(RingError.BadSize))?
+        ring.close_registered(231, 0)?
+        complete_mock(&ring, 2, 231, -125)
+        let cancelled = ring.pop()?.unwrap()
+        assert_eq(cancelled.result, -125)?
+        ring.fsync_registered(232, 0)?
+    }
+}
+
+test "live Linux io_uring direct CLOSE preserves originals and permits slot reuse" {
+    if os == Os.Linux {
+        let mut ring = match Ring.new(8) {
+            Result.Ok(open) => open,
+            Result.Err(RingError.Blocked | RingError.Unsupported) => {
+                println("SKIP live io_uring direct CLOSE: kernel or sandbox policy")
+                return Result.Ok(())
+            }
+            Result.Err(reason) => panic(format("{reason}").as_str()),
+        }
+        let supported = ring.probe()?
+        if !supported.contains(&(19 as u8)) {
+            println("SKIP live io_uring direct CLOSE: kernel opcode missing")
+            return Result.Ok(())
+        }
+        let temp = tempfile.TempDir.new()?
+        let path = temp.join("original-file")
+        let originals = [File.create(path.as_str())?]
+        let fd = originals[0].as_raw_fd() as i32
+        ring.register_files(originals[0..1])?
+        ring.fsync_registered(233, 0)?
+        let deadline = Option.Some(Duration.from_secs(1))
+        assert_eq(ring.wait_timeout(deadline)?.io_result()?, 0)?
+        ring.close_registered(234, 0)?
+        let done = ring.wait_timeout(deadline)?
+        if done.result == -22 || done.result == -9 {
+            println("SKIP live io_uring direct CLOSE: direct slots unsupported by this kernel")
+            return Result.Ok(())
+        }
+        assert_eq(done.io_result()?, 0)?
+        assert(unsafe { fcntl(fd, 1) >= 0 })?
+        assert(ring.fsync_registered(235, 0).err() == Option.Some(RingError.BadSize))?
+        assert_eq(ring.update_files(0, originals[0..1])?, 1)?
+        ring.fsync_registered(235, 0)?
+        assert_eq(ring.wait_timeout(deadline)?.io_result()?, 0)?
+        ring.unregister_files()?
     }
 }

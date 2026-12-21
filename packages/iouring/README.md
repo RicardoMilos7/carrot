@@ -8,8 +8,8 @@ probing. A task may wait on the ring or an explicitly registered eventfd
 using standard reactor readiness. Registered file tables can be updated while
 idle. NOP and fsync never hand the kernel an application-memory pointer.
 
-SQPOLL, raw submission, and benchmarks are not included. Non-Linux
-hosts return `Unsupported`.
+Non-Linux hosts return `Unsupported`. The benchmark below needs a native
+Linux ring; it exits with an explicit skip if setup is denied.
 
     carrot test packages/iouring -v
 
@@ -94,3 +94,18 @@ NUL-containing, empty and oversized paths are rejected before submission.
 `Completion.stat`. Missing fields are `None` according to the kernel
 result mask. Set `follow_symlinks` to false for information on the final
 symbolic link rather than its target.
+
+`close_registered` queues a direct CLOSE for one registered file slot,
+after older operations finish. It leaves the original process descriptor
+open and the slot vacant until `update_files` replaces its entry. Direct
+CLOSE requires a kernel with slot support. For unregistered files, use
+`File.close()` after the preceding request returns the file.
+
+### Read benchmark
+
+Run `carrot run --offline --release benches/iouring/read.ct` from the repo
+root. It warms a temporary file, compares offset reads through `std.fs` with
+batches of 16 owned reads, and reports seven-sample medians for the same
+4 MiB per sample. Both paths reuse open descriptors and verify completion
+sizes and block boundaries. The native ring was denied in the development
+container, so this configuration has no measured speedup.

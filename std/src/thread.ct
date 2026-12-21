@@ -101,9 +101,9 @@ priv fn finish_thread_state<T>(st: CPtr<ThreadState>, value: T) {
 /// assert_eq(handle.join(), String.from("hi"))
 /// ```
 struct Thread<T> {
-    state: CPtr<u8>,
-    joined: bool,
-    dedicated: bool,
+    priv state: CPtr<u8>,
+    priv joined: bool,
+    priv dedicated: bool,
 }
 
 /// Runs `f` on a new operating-system thread and returns its handle. The closure moves its captures into the thread,
@@ -436,7 +436,7 @@ Thread<T> {
     /// assert(job.read_native_affinity().err() == Option.Some(thread.NativeAffinityError.Unsupported))
     /// assert_eq(job.join(), 42)
     /// ```
-    fn read_native_affinity(&self): Result<[u64; AFFINITY_WORDS], NativeAffinityError> {
+    fn read_native_affinity(&self): Result<[u64; 64], NativeAffinityError> {
         self.with_native_affinity(|id| read_native_mask(id))
     }
 
@@ -449,12 +449,12 @@ Thread<T> {
     /// assert(job.set_native_affinity(&[0 as u64; 64]).err() == Option.Some(thread.NativeAffinityError.Unsupported))
     /// assert_eq(job.join(), 42)
     /// ```
-    fn set_native_affinity(&self, mask: &[u64; AFFINITY_WORDS]): Result<(), NativeAffinityError> {
+    fn set_native_affinity(&self, mask: &[u64; 64]): Result<(), NativeAffinityError> {
         self.with_native_affinity(|id| write_native_mask(id, &*mask))
     }
 
-    // Only the two short, non-blocking native operations can run under this lock. The private callback cannot
-    // retain a raw ID or escape from the thread handle. A not-yet-started thread publishes before invoking its body.
+    // Only the two short native operations run under this lock. Both consume the raw ID synchronously, and
+    // the callback must remain private. A not-yet-started thread publishes before invoking its body.
     priv fn with_native_affinity<R, F: FnOnce(usize): Result<R, NativeAffinityError>>(&self, f: F): Result<
         R,
         NativeAffinityError,

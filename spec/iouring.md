@@ -81,7 +81,11 @@ select it as the I/O backend.
   choose not to follow a final symbolic link. Metadata exposes fields
   selected by the kernel's returned mask and preserves full signed Unix
   seconds with validated fractional nanoseconds.
-- **UR11. Not shipped.** Close,
+- **UR11. Direct close.** A drained CLOSE of a registered file slot asks the
+  kernel to release its reference, without closing the caller's original
+  descriptor. The slot cannot be reused until its CQE, and a vacant slot
+  needs a successful registration update before other requests can use it.
+- **UR12. Not shipped.**
   raw submission, SQPOLL, and benchmarking remain separate.
 
 Verification: `carrot test packages/iouring -v` checks the open and bounds

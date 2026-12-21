@@ -30,11 +30,14 @@ fn main(): Result<()> {
         let _ = signal.recv()
         affinity.current_cpu()
     })
-    let applied = affinity.thread_affinity(&worker).and_then(|current| {
-        let mut selected = affinity.CoreSet.new()
-        let _ = selected.add(current.ids()[0])
-        affinity.set_thread_affinity(&worker, &selected)
-    })
+    let applied = match affinity.thread_affinity(&worker) {
+        Result.Ok(current) => {
+            let mut selected = affinity.CoreSet.new()
+            let _ = selected.add(current.ids()[0])
+            affinity.set_thread_affinity(&worker, &selected)
+        }
+        Result.Err(why) => Result.Err(why),
+    }
     gate.send(()).unwrap()
     let cpu = worker.join()
     if applied.is_ok() {
