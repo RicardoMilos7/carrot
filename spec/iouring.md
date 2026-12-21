@@ -51,7 +51,8 @@ select it as the I/O backend.
   not a second file owner.
 - **UR6. Addressless operations.** A drained NOP orders completion after
   earlier requests. Single-shot file and TCP readiness waits own duplicated
-  descriptors until completion. Cancellation targets a pending request by
+  descriptors until completion. A registered poll instead uses the table's
+  reference, with no descriptor duplicate. Cancellation targets a pending request by
   key; its own completion is independent and can report that the target
   already finished. A target key is reserved until both results are read.
   One CQ slot is reserved for cancellation even at normal queue capacity.

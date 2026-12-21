@@ -923,6 +923,21 @@ Ring {
         self.poll_owned_fd(user_data, file.as_raw_fd() as i32, interest)
     }
 
+    /// Stage one readiness notification for a registered descriptor.
+    /// The table holds the kernel reference, so no duplicate is needed.
+    /// The completion result is a poll bit mask, not a byte count.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn pending(ring: &mut iouring.Ring): Result<(), iouring.RingError> {
+    ///     ring.poll_registered(22, 0, reactor.Interest.Readable)
+    /// }
+    /// ```
+    fn poll_registered(&mut self, user_data: u64, index: usize, interest: Interest): Result<(), RingError> {
+        self.check_registered_slot(index)?
+        self.queue_sqe(submission(user_data, 6, index as i32, FLAG_FIXED_FILE, 0, poll_bits(interest)))
+    }
+
     priv fn poll_owned_fd(&mut self, user_data: u64, fd: i32, interest: Interest): Result<(), RingError> {
         if os != Os.Linux {
             return Result.Err(RingError.Unsupported)
@@ -3107,6 +3122,55 @@ test "io_uring poll retains and releases a separate socket descriptor" {
         assert_eq(ring.pop()?.unwrap().io_result()?, 1)?
         assert(!ring.polls.contains_key(&55))?
         assert_eq(unsafe { fcntl(fd, 1) }, -1)?
+    }
+}
+
+test "io_uring registered poll names a slot and rejects vacant slots" {
+    if os == Os.Linux {
+        let mut ring = test_ring()
+        ring.registered = 2
+        ring.closed_files.insert(0)
+        assert_eq(ring.poll_registered(9, 0, Interest.Both), Result.Err(RingError.BadSize))?
+        assert_eq(ring.poll_registered(9, 2, Interest.Both), Result.Err(RingError.BadSize))?
+        ring.poll_registered(9, 1, Interest.Both)?
+        let entry = unsafe { *(ring.entries.pointer as CPtr<Sqe>) }
+        assert_eq((entry.opcode, entry.fd, entry.flags), (6, 1, FLAG_FIXED_FILE))?
+        assert_eq(entry.op_flags, poll_bits(Interest.Both))?
+        // The kernel owns the table reference; no duplicated fd is retained.
+        assert(ring.polls.is_empty())?
+        complete_mock(&ring, 0, 9, 1)
+        let ready = ring.pop()?.unwrap()
+        assert_eq((ready.user_data, ready.io_result()?), (9, 1))?
+    }
+}
+
+test "io_uring registered poll observes a ready file on supported kernels" {
+    if os == Os.Linux {
+        let mut ring = match Ring.new(8) {
+            Result.Ok(open) => open,
+            Result.Err(RingError.Blocked | RingError.Unsupported) => {
+                println("SKIP live io_uring registered poll: kernel or sandbox policy")
+                return Result.Ok(())
+            }
+            Result.Err(reason) => panic(format("{reason}").as_str()),
+        }
+        let supported = ring.probe()?
+        if !supported.contains(&(6 as u8)) {
+            println("SKIP live io_uring registered poll: kernel opcode missing")
+            return Result.Ok(())
+        }
+        let dir = tempfile.TempDir.new()?
+        let path = dir.join("poll")
+        write_file(path.as_str(), "ready")?
+        let input = File.open(path.as_str())?
+        let files = [input]
+        ring.register_files(files[0..1])?
+        ring.poll_registered(45, 0, Interest.Readable)?
+        let _ = ring.submit()?
+        let ready = ring.wait_timeout(Option.Some(Duration.from_secs(1)))?
+        assert_eq(ready.user_data, 45)?
+        assert(ready.io_result()? & 1 != 0)?
+        ring.unregister_files()?
     }
 }
 
