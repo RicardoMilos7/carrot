@@ -41,5 +41,5 @@ fn main(): Result<()> {
   nulls, which ordinary CSV cannot distinguish.
 
 These are eager operations, not a lazy query engine or out-of-core storage.
-See [the specification](../../spec/dataframe.md) for precise null, ordering, and
+See [the specification](https://github.com/RicardoMilos7/carrot/blob/7d9d008aa2a7f5fba6b3c98db1e7dcd8d82d377d/spec/dataframe.md) for precise null, ordering, and
 size rules.
