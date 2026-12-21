@@ -54,29 +54,42 @@ inferring model or branded P/E labels. Darwin uses physical/logical counts and
 perflevel selectors.
 Win64 parses length-tagged `GetLogicalProcessorInformationEx` records,
 counting each physical core record and the set logical processor mask
-bits. Class numbers and labels are OS-specific.
+bits. A core must have exactly one group affinity. Overlapping masks in
+one group invalidate the snapshot instead of counting a logical CPU twice.
+Class numbers and labels are OS-specific.
 
 Cache sizes and cache-line sizes are per reported cache. Linux sharing
-masks, Darwin global/perflevel sizes and Win64 cache records are used
-when present. Identifiable cache instances are deduplicated/counted;
-unknown multiplicities are `None`. Linux limits topology scanning to
+masks, Darwin global/perflevel sizes and Win64 cache records are used when
+present. Darwin's [global selectors](https://developer.apple.com/documentation/kernel/1387446-sysctlbyname/determining_system_capabilities)
+describe the least performant tier. When tier counts are unavailable those
+selectors report sizes, not instance counts. Apple silicon counts one L2
+instance when the reported sharing width covers an entire enabled physical
+tier. A width from the first cluster is not enough to count additional
+clusters or partially enabled tiers. Unknown multiplicities remain `None`.
+`CacheInfo.total_size_bytes()` checks the product of observed multiplicity
+and per-instance size, returning `None` for unknown counts or overflow. Linux limits topology scanning to
 CPU IDs below 8192 and 16 cache slots per CPU; Win64 caps the buffer at
 1 MiB and validates the whole record walk before returning a snapshot.
 
 ## CPU4. Verification
 
 `carrot test --offline packages/cpu` covers the running host, Linux flag and
-topology fixtures, Darwin perflevels and malformed Win64 relationship records.
-It also verifies the raw AMD guest sample in
-`tests/cpu/amd-epyc-9v74-guest.txt` and uses synthetic combinations to test
-incomplete XCR0, missing CPUID leaves, and AArch64 HWCAP/HWCAP2 logic.
+topology fixtures, Darwin perflevels (including incomplete or unknown L2 sharing) and malformed
+or overlapping Win64 relationship records.
+It verifies real x86 register samples: the AMD guest in
+`tests/cpu/amd-epyc-9v74-guest.txt` and Intel Coffee Lake in
+`packages/cpu/src/fixtures/intel-coffee-lake.txt`. The Intel fixture does not
+record XCR0; synthetic OS state tests AVX dispatch separately. Separate
+synthetic cases test incomplete XCR0, missing CPUID leaves, and AArch64
+HWCAP/HWCAP2 logic.
 
 `python3 tests/check_cpu.py --carrot /absolute/path/to/carrot` compares the
 native package against its host OS and checks the E0317 cross-target fixture.
-The test can run on Linux, macOS and Windows on either native architecture.
-Separate target checks prove portable source/object generation, not execution
-on foreign CPUs. No Intel, Apple ARM, or Graviton register dump is treated as
-verified by the AMD fixture.
+On Linux AArch64 it compares the reported capability set with the host's
+ELF auxiliary vector. The test can run on Linux, macOS and Windows on either
+native architecture. Separate target checks prove portable source/object
+generation, not execution on foreign CPUs. There are no real Apple ARM or
+Graviton register dumps in these fixtures.
 
 For a dispatch microbenchmark, build `tests/cpu/dispatch.ct` in release using
 the same compiler against each checkout's `CARROT_PACKAGES`. Time the built

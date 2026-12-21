@@ -108,7 +108,11 @@ It also samples a one-worker shared scheduler, verifies two separate
 workers are pinned to distinct cores, and checks startup-only configuration.
 
 The NUMA test samples the allocated page with get_mempolicy when allowed
-and verifies data preservation across a grow operation. The advisory-stripe
+and verifies data preservation across a grow operation. A second Linux test
+queries the VMA's actual interleave mode and selected nodemask, choosing two
+memory-bearing nodes if available in the process's allowed set. It reports
+a skip if the OS does not allow the NUMA policy or inspection, and does not
+mistake an installed policy for a physical-page placement guarantee. The advisory-stripe
 tests use a fake virtual-address ledger on every platform to verify ordered
 preferences, rounded sizes, and exact cleanup after each possible reservation
 step fails. On Win64 a smoke test exercises native placeholder replacement and

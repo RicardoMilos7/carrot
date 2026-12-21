@@ -12,6 +12,7 @@ priv const MPOL_INTERLEAVE: i32 = 3
 
 c {
     priv fn syscall(number: isize, ...): isize
+    priv fn __errno_location(): CPtr<i32>
     priv fn mmap(address: CPtr<u8>, size: usize, protect: i32, flags: i32, descriptor: i32, offset: i64): CPtr<u8>
     priv fn munmap(start: CPtr<u8>, size: usize): i32
     priv fn memcpy(dest: CPtr<u8>, source: CPtr<u8>, length: usize): CPtr<u8>
@@ -324,5 +325,82 @@ test "Windows advisory NUMA memory spans stripes and preserves bytes on resize" 
         *(grown + 2 * seam) = 43
         assert_eq(*(grown + 2 * seam), 43)?
         alloc.deallocate(grown, 2 * seam + 1, 16)
+    }
+}
+
+test "Linux NUMA interleave installs the requested regional policy when permitted" {
+    if os == Os.Linux {
+        let local = current_node()?
+        let mut ids = [local, local]
+        let mut used: usize = 1
+        // Only include a second node when the kernel lists it in our
+        // effective memory-node mask and reports physical memory on it.
+        if let Result.Ok(catalog) = affinity.nodes() {
+            if let Result.Ok(status) = read_to_string("/proc/self/status") {
+                let prefix = "Mems_allowed_list:"
+                for line in status.as_str().split_char('\n') {
+                    if line.starts_with(prefix) {
+                        if let Result.Ok(allowed) = affinity.CoreSet.parse(line[prefix.len()..line.len()].trim()) {
+                            let mut found: usize = 0
+                            for entry in catalog.iter() {
+                                if entry.id < NODE_BITS as u32
+                                    && allowed.contains(entry.id as usize)
+                                    && entry.memory.total_bytes.unwrap_or(0) > 0 {
+                                    ids[found] = entry.id
+                                    found += 1
+                                    if found == ids.len() {
+                                        break
+                                    }
+                                }
+                            }
+                            if found > 0 {
+                                used = found
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        let mut alloc = match NodeAllocator.interleaved(ids[0..used]) {
+            Result.Ok(policy) => policy,
+            Result.Err(AffinityError.System) => {
+                println("SKIP Linux interleave policy unavailable in this container or memory-node set")
+                return Result.Ok(())
+            }
+            Result.Err(why) => panic(format("{why}").as_str()),
+        }
+
+        let mut mode: i32 = -1
+        let mut actual: [u64; NODE_WORDS] = [0; NODE_WORDS]
+        unsafe {
+            let buffer = alloc.allocate(8192, 16)
+            assert(!buffer.is_null())?
+            // MPOL_F_ADDR queries the VMA policy, not the physical node
+            // of a particular page (which may legitimately fall back).
+            let number: isize = if arch == Arch.Aarch64 { 236 } else { 239 }
+            let status = syscall(
+                number,
+                (&mut mode) as CPtr<i32>,
+                (&mut actual[0]) as CPtr<u64>,
+                NODE_BITS,
+                buffer,
+                2 as u32,
+            )
+            let failure = if status == 0 { 0 } else { *__errno_location() }
+            alloc.deallocate(buffer, 8192, 16)
+            if failure == 1 || failure == 13 || failure == 38 {
+                println("SKIP Linux get_mempolicy unavailable for interleave verification")
+                return Result.Ok(())
+            }
+            assert_eq(status, 0)?
+        }
+        assert_eq(mode, MPOL_INTERLEAVE)?
+        for i in 0..NODE_WORDS {
+            assert_eq(actual[i], alloc.mask[i])?
+        }
+        if used == 1 {
+            println("SKIP multi-node interleave: found only one eligible memory node")
+        }
     }
 }

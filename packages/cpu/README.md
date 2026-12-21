@@ -8,8 +8,9 @@ baseline independently of what the operating system reports.
 optional counts in `topology` are system or guest online counts and may
 not reflect process affinity or container quotas. Cache size and line
 size are reported per instance; multiplicity is unknown if the OS does
-not identify sharing. Core classes are OS-local, not comparable across
-machines. Missing identity fields or selectors remain `Option.None`.
+not identify sharing. Use `CacheInfo.total_size_bytes()` for the total capacity
+of its reported instances. It returns `None` instead of guessing or wrapping.
+Core classes are OS-local, not comparable across machines. Missing identity fields or selectors remain `Option.None`.
 
 - **x86-64 on Linux, macOS and Windows:** reads CPUID for identity and
   instruction features. AVX, FMA, AVX2 and AVX-512 require both the relevant
@@ -20,6 +21,9 @@ machines. Missing identity fields or selectors remain `Option.None`.
   comes from `/sys/devices/system/cpu`.
 - **macOS AArch64:** uses optional `hw.optional.arm.FEAT_*` selectors and the
   OS-reported brand. Both macOS architectures use sysctl topology data.
+  Apple silicon can identify one L2 cache when an entire enabled performance
+  tier shares it. A single reported width is not enough to count additional
+  clusters with unknown widths.
 - **Windows ARM64:** uses `IsProcessorFeaturePresent` including newer feature
   selectors when the OS recognizes them. Both Windows architectures use
   [GetLogicalProcessorInformationEx](https://learn.microsoft.com/windows/win32/api/sysinfoapi/nf-sysinfoapi-getlogicalprocessorinformationex)
@@ -34,8 +38,8 @@ that needs it detects features without walking cache topology. `info()` still
 reads a fresh host snapshot when you need current topology or identity.
 
 `carrot test --offline packages/cpu` exercises the running host, deterministic
-Linux sysfs, Darwin sysctl and Win64 records, a real AMD x86 CPUID dump, and
-synthetic AArch64 HWCAP and OS-state combinations.
+Linux sysfs, Darwin sysctl and Win64 records, real AMD and Intel x86 CPUID
+dumps, and synthetic AArch64 HWCAP and OS-state combinations.
 
 ```sh
 python3 tests/check_cpu.py --carrot /absolute/path/to/carrot

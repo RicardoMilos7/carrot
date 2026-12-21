@@ -88,8 +88,10 @@ fn try_striped_buffer(nodes: [u32]): Result<List<u8, affinity.NodeAllocator>> {
 }
 ```
 
-Linux's native round-trip checks actual placement and preserves contents during
-growth, when allowed. The Win64 smoke test exercises reads, writes and growth
+Linux's native round-trip checks actual bound-page placement and preserves
+contents during growth when allowed. The interleave test independently reads
+the installed regional policy and nodemask, rather than assuming a pattern of
+physical page placement. The Win64 smoke test exercises reads, writes and growth
 across a stripe boundary; it doesn't measure where physical pages were served.
 Windows x64/ARM64 and macOS
 x64/ARM64 type-checks passed; native non-Linux behavior remains unverified.

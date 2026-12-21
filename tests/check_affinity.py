@@ -26,6 +26,7 @@ MANDATORY = {
     "scheduler one per core sets distinct native workers before tasks run",
     "scheduler only applies the last plan installed before startup",
     "Linux NUMA allocator binds and preserves resized contents when allowed",
+    "Linux NUMA interleave installs the requested regional policy when permitted",
     "preferred NUMA node lists reject duplicates and preserve supplied stripe order",
     "advisory NUMA stripes round tail pages and rotate sparse nodes in input order",
     "advisory NUMA stripe refusal releases each owned region exactly once",

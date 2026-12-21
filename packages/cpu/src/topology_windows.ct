@@ -75,6 +75,7 @@ priv fn decode_windows(bytes: [u8]): Option<Topology> {
     let mut at: usize = 0
     let mut physical: usize = 0
     let mut logical: usize = 0
+    let mut seen = Map<u16, u64>.new()
     while at < bytes.len() {
         let remaining = bytes.len() - at
         if remaining < 8 {
@@ -93,17 +94,19 @@ priv fn decode_windows(bytes: [u8]): Option<Topology> {
                 return Option.None
             }
             let class = bytes[at + 9] as usize
-            let groups = le16(bytes, at + 30) as usize
-            if groups == 0 || groups > (size - 32) / 16 {
+            // A physical core has exactly one GROUP_AFFINITY. It must
+            // not re-claim a logical CPU reported by an earlier core.
+            if le16(bytes, at + 30) != 1 {
                 return Option.None
             }
-            let mut active: usize = 0
-            for i in 0..groups {
-                active += le64(bytes, at + 32 + 16 * i).count_ones() as usize
-            }
-            if active == 0 {
+            let mask = le64(bytes, at + 32)
+            let group = le16(bytes, at + 40)
+            let previous = seen.get(&group).map(|value| *value).unwrap_or(0)
+            if mask == 0 || previous & mask != 0 {
                 return Option.None
             }
+            seen.insert(group, previous | mask)
+            let active = mask.count_ones() as usize
             physical += 1
             logical += active
             add_class(&mut result, class, active)
@@ -160,7 +163,8 @@ test "Win64 variable topology records decode affinity masks and caches" {
     data[32] = 3
     data[48 + 4] = 48
     data[48 + 30] = 1
-    data[48 + 32] = 4
+    data[48 + 32] = 1
+    data[48 + 40] = 8
     data[96] = 2
     data[96 + 4] = 56
     data[96 + 8] = 3
@@ -185,6 +189,9 @@ test "Win64 variable topology records decode affinity masks and caches" {
         },
     )?
     assert(decode_windows(data[0..151]).is_none())?
+    data[48 + 40] = 0
+    assert(decode_windows(data[0..160]).is_none())?
+    data[48 + 40] = 8
     data[30] = 2
     assert(decode_windows(data[0..160]).is_none())?
 }

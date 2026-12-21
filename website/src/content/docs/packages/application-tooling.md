@@ -151,6 +151,13 @@ For host integration, see [CPU feature and topology queries](/api/cpu/index.html
 [Bluetooth LE](/api/bluetooth/index.html), [zero-copy transfers](/api/zerocopy/index.html), and
 [Linux io_uring](/api/iouring/index.html). These APIs report unsupported capabilities explicitly.
 
+When tuning block sizes, use each `CacheInfo.size_bytes` for the capacity of
+one cache, or `total_size_bytes()` for the capacity of all reported instances of
+that cache configuration. The total is unknown when the OS doesn't identify
+sharers. For example, on Apple silicon Carrot can count an L2 cache shared by
+one fully enabled core tier, but it doesn't assume other clusters have the
+same width.
+
 On Windows, `cpu_set_candidates` lists CPUs with selectable native CPU Sets.
 `set_current_thread_cpu_preferences` expresses a soft preference for the
 calling native thread; it never edits a hard affinity mask or pins a task.

@@ -203,3 +203,51 @@ test "AMD EPYC virtual host register sample decodes identity and requires comple
     regs.basic.0 = 1
     assert(!x86_features(&regs).contains(&Feature.Bmi2))?
 }
+
+test "Intel Coffee Lake register sample requires OS state for advertised AVX2" {
+    let source: str = embed("fixtures/intel-coffee-lake.txt")
+    let mut regs = empty_x86()
+    let mut observed: usize = 0
+    for line in source.split_char('\n') {
+        if line.starts_with("#") || line.is_empty() {
+            continue
+        }
+        let mut words = line.split_whitespace()
+        let leaf = u32.parse_radix(words.next().unwrap(), 16)?
+        let row: Registers = (
+            u32.parse_radix(words.next().unwrap(), 16)?,
+            u32.parse_radix(words.next().unwrap(), 16)?,
+            u32.parse_radix(words.next().unwrap(), 16)?,
+            u32.parse_radix(words.next().unwrap(), 16)?,
+        )
+        assert(words.next().is_none())?
+        match leaf {
+            0 => { regs.basic = row }
+            1 => { regs.signature = row }
+            7 => { regs.features = row }
+            0x80000002..=0x80000004 => { regs.brand[(leaf - 0x80000002) as usize] = row }
+            _ => panic("unexpected CPUID leaf in the Intel fixture"),
+        }
+        observed += 1
+    }
+    assert_eq(observed, 6)?
+    let mut info = empty_info(Arch.X86_64, 1)
+    apply_x86_identity(&mut info, &regs)
+    assert_eq(info.vendor.unwrap().as_str(), "GenuineIntel")?
+    assert_eq(info.brand.unwrap().as_str(), "Intel(R) Core(TM) i7-8086K CPU @ 4.00GHz")?
+    assert_eq(info.family, Option.Some(6))?
+    assert_eq(info.model, Option.Some(158))?
+    assert_eq(info.stepping, Option.Some(10))?
+    let no_context = x86_features(&regs)
+    assert(no_context.contains(&Feature.Sse42))?
+    assert(no_context.contains(&Feature.Bmi2))?
+    assert(!no_context.contains(&Feature.Avx2))?
+
+    // The sample does not record XCR0. This separate, synthetic OS state
+    // exercises the dispatch decision without making a claim about the host.
+    regs.xcr0 = 0x6
+    let with_ymm = x86_features(&regs)
+    assert(with_ymm.contains(&Feature.Avx2))?
+    assert(with_ymm.contains(&Feature.Fma))?
+    assert(!with_ymm.contains(&Feature.Avx512F))?
+}

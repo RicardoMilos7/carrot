@@ -29,6 +29,27 @@ struct CacheInfo : Copy, Clone, Eq, Debug {
     instances: Option<usize>,
 }
 
+CacheInfo {
+    /// Total bytes of the reported instances, when the multiplicity is
+    /// known and the product fits in `usize`. Shared instances count once.
+    ///
+    /// ```
+    /// use cpu
+    /// let cache = cpu.CacheInfo {
+    ///     level: 2, kind: cpu.CacheKind.Unified, size_bytes: 1048576,
+    ///     line_bytes: Option.Some(64), instances: Option.Some(2),
+    /// }
+    /// assert_eq(cache.total_size_bytes(), Option.Some(2097152))
+    /// ```
+    fn total_size_bytes(&self): Option<usize> {
+        let count = self.instances?
+        if count != 0 && self.size_bytes > usize.MAX / count {
+            return Option.None
+        }
+        Option.Some(self.size_bytes * count)
+    }
+}
+
 /// An OS-local core class with optional name and logical count.
 ///
 /// ```
@@ -369,4 +390,21 @@ test "incomplete or conflicting Linux capacity data never invents core classes" 
     assert(incomplete.classes.is_empty())?
     assert(conflict.classes.is_empty())?
     assert_eq(conflict.physical_cores, Option.Some(2))?
+}
+
+test "cache totals preserve unknown multiplicity and reject size overflow" {
+    let mut cache = CacheInfo {
+        level: 3,
+        kind: CacheKind.Unified,
+        size_bytes: 2,
+        line_bytes: Option.None,
+        instances: Option.Some(4),
+    }
+    assert_eq(cache.total_size_bytes(), Option.Some(8))?
+    cache.size_bytes = usize.MAX
+    assert_eq(cache.total_size_bytes(), Option.None)?
+    cache.instances = Option.Some(1)
+    assert_eq(cache.total_size_bytes(), Option.Some(usize.MAX))?
+    cache.instances = Option.None
+    assert_eq(cache.total_size_bytes(), Option.None)?
 }

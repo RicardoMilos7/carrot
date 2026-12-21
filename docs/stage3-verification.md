@@ -65,6 +65,26 @@ storage device you depend on.
   with a locally installed LP64 CBLAS/LAPACKE pair, or its documented
   Accelerate-only mode, and report which provider actually ran.
 
+## Issue closeout
+
+The draft proposes closing issues whose scoped behavior and acceptance
+fixtures are present, subject to normal CI and review before merge. A
+package can be usable without meeting every requirement of its issue.
+The following issues are tracked by the draft but are not auto-closed:
+
+| Issue | Remaining requirement or decision |
+| --- | --- |
+| #610 | The runner renders unified diffs, but uses the compiler's diagnostic renderer rather than the official `diff` package requested in the issue. |
+| #612 | Structured instrumented format tests and deterministic byte replay are present; the general-purpose coverage-guided byte-target API and workflow described in the issue are not. |
+| #1296, #1297, #1299, #1301 | The public binding surfaces and Linux fixtures are implemented. The requested native macOS/Windows C ABI comparisons and LeakSanitizer acceptance are not verified. Cross-type-checks and exact native destructor counts do not substitute for either. |
+| #1298 | Bounded playback and native streaming effects are implemented, but not a Carrot closure with enforced realtime constraints or an arbitrary native effect graph. |
+| #1300 | Executable Carrot callbacks are isolated so a panic becomes a Lua error. Registering arbitrary in-process Carrot functions with recoverable panics is not supported. |
+| #1345, #1346 | Mock providers exercise transport behavior, but the specified Linux `dummy_hcd/g_zero` and `btvirt` end-to-end gates are not implemented. Opt-in hardware instructions do not replace them. |
+| #1349 | Real Intel and AMD fixtures cover x86; Apple M-series and Graviton reference captures remain outstanding. |
+| #1352 | Linux provider checks passed. Native Windows and macOS provider results and the differences from the original linking and shape-error contract need confirmation. |
+| #1353 | Linux exercises native and forced fallback paths. The Windows/macOS native variants and their fallback behavior need native acceptance. |
+| #1354 | Windows CPU Sets and NUMA preferences are exposed, but native Windows placement and physical NUMA behavior are not verified; advisory placement is not a hard guarantee. |
+
 ## Subissue map
 
 This map records where each in-scope issue is covered. It is not a claim that
@@ -79,8 +99,8 @@ every native backend or every proposed extension is complete.
 | #610 | `test_support`, existing snapshot runner | Structured JSON and YAML redaction with file/inline, review and CI modes. |
 | #612 | `tests/stage3_formats` | Structured JSON/TOML/YAML/XML/CSV/INI/CBOR/MessagePack/Bincode round trips; normal tests replay bounded independently written byte fixtures. Scheduled instrumentation is Linux-only and targets structured values. |
 | #614 | `httpmock` | Request matching, exact counts, explicitly forbidden requests, and binary fixtures with atomic no-clobber saves. |
-| #629 | `math.signal` | Stable statistics, extreme finite quantiles and Pearson correlation, NaN handling scaled least squares for extreme magnitudes, and forward/inverse real Fourier transforms against independent fixtures. |
-| #1296 | `raylib` | Safe resource lifetime, input/window recreation, and owned PCM16 sound controls, and scoped 3D drawing. Linux Xvfb software-GL and native-header ABI checks passed. |
+| #629 | `math.signal` | Stable statistics, extreme finite quantiles and Pearson correlation, NaN handling, scaled least squares for extreme magnitudes, and forward/inverse real Fourier transforms against independent fixtures. |
+| #1296 | `raylib` | Safe resource lifetime, input/window recreation, owned PCM16 sound controls, and scoped 3D drawing. Linux Xvfb software-GL and native-header ABI checks passed. |
 | #1297 | `sdl3` | Owned window, rendering, events and audio; text and IME through a Linux dummy driver. Native desktop IME is not verified. |
 | #1298 | `miniaudio` | Native bounded PCM conversion/filters and null-device capture. Linux matched 148 C layout entries and exact teardown in both profiles; the Null teardown also passed AddressSanitizer and LeakSanitizer in Linux CI. The native callback consumes bounded fixed-buffer playback streams and fills underrun silence; arbitrary realtime Carrot closures are not supported. Separate caller-thread effect chains preserve filter and delay state across blocks. The optional libFLAC bridge was checked for mono/stereo round-trips and finalized STREAMINFO on Linux. |
 | #1299 | `box2d` | Scoped physics world, filtered sensors and rays, typed hinge/slide joints, impact events, and native Linux reference fixtures. |
@@ -101,7 +121,7 @@ every native backend or every proposed extension is complete.
 | #1345 | `usb` | Recorded USB keyboard, storage and composite descriptors; localized string language lists, hotplug, owned isochronous transfers and driver restoration tested with a native libusb mock, not hardware. |
 | #1346 | `bluetooth` | Filtered BlueZ discovery, advertisement/GATT metadata, and private D-Bus tests. Native WinRT and CoreBluetooth smoke programs linked in CI. The macOS delegate tests and the Linux private D-Bus fixture passed. Physical radios and peripherals remain unverified. |
 | #1347 | `serial` | Linux custom baud readback, both-way PTY I/O and a parked one-worker read. Physical loopback and Windows virtual ports are opt-in. |
-| #1349 | `cpu` | Native x86 CPUID/XGETBV and OS topology/identity checks, plus a shared process-wide feature mask for dispatch. |
+| #1349 | `cpu` | Native x86 CPUID/XGETBV and OS topology/identity checks, plus a shared process-wide feature mask for dispatch. Checked cache totals keep uncertain multiplicities unknown; Apple silicon recognizes whole-tier L2 caches, and the Win64 decoder rejects overlapping group masks. |
 | #1352 | `blas` | Borrowed array/list matrix windows, in-place inversion and determinant, and immutable validated factors. Netlib and OpenBLAS with LAPACKE were verified on Linux; new Windows/macOS CI gates must pass natively. |
 | #1353 | `zerocopy` | Linux sendfile, copy range, reflink, splice and tee, plus Darwin clone and partial-progress sendfile. Windows overlapped send and extent copies were cross-checked. Linux verified that a blocked native socket send parks the only worker and that an expired native request does not replay its unsent tail through the buffered fallback. Native Windows/Darwin behaviors remain unverified. |
-| #1354 | `affinity` | Linux pinning and NUMA placement, Windows group APIs, per-node physical memory counts where available, and macOS hints; startup worker pinning is implemented on Linux and Windows. Live dedicated thread handles support affinity on Linux and Windows; pooled jobs do not. Optional Windows firmware distances are returned only with a validated node mapping. Win64 optional CPU Set preferences map groups and opaque IDs one-to-one, without editing hard masks. Win64 advisory NUMA stripes use dynamically resolved VirtualAlloc2; deterministic split/replace failure and ownership checks run everywhere, and Windows has a contiguous grow/failure smoke test. Win64 current-thread CPU-set preferences leave the hard mask unchanged. Strict Windows physical interleave and macOS hard affinity are unsupported. |
+| #1354 | `affinity` | Linux pinning and NUMA placement, Windows group APIs, per-node physical memory counts where available, and macOS hints; startup worker pinning is implemented on Linux and Windows. Live dedicated thread handles support affinity on Linux and Windows; pooled jobs do not. Optional Windows firmware distances are returned only with a validated node mapping. Win64 optional CPU Set preferences map groups and opaque IDs one-to-one, without editing hard masks. Win64 advisory NUMA stripes use dynamically resolved VirtualAlloc2; deterministic split/replace failure and ownership checks run everywhere, and Windows has a contiguous grow/failure smoke test. Strict Windows physical interleave and macOS hard affinity are unsupported. |

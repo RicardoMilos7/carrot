@@ -63,6 +63,25 @@ def verify_linux(report, features, is_x86):
         ]:
             wanted = next(value.strip() for name, value in pairs if name.strip() == label)
             assert str(report[key]) == wanted, (key, report[key], wanted)
+    else:
+        # Compare the advertised ARM process capabilities against the host
+        # ELF auxiliary vector. The native script runs in the same CPU mode
+        # as the built probe, unlike a cross-target compilation.
+        aux = ctypes.CDLL(None).getauxval
+        aux.argtypes = [ctypes.c_ulong]
+        aux.restype = ctypes.c_ulong
+        hwcap = aux(16)
+        hwcap2 = aux(26)
+        by_bit = {
+            "Aes": 3, "Pmull": 4, "Sha1": 5, "Sha2": 6, "Crc32": 7,
+            "Lse": 8, "Sha3": 17, "DotProduct": 20, "Sha512": 21, "Sve": 22,
+        }
+        wanted = {"Neon"} | {feature for feature, bit in by_bit.items() if hwcap & (1 << bit)}
+        if hwcap & 0x600 == 0x600:
+            wanted.add("Fp16")
+        if "Sve" in wanted and hwcap2 & 2:
+            wanted.add("Sve2")
+        assert features == wanted, (features, wanted, hex(hwcap), hex(hwcap2))
     online = Path("/sys/devices/system/cpu/online")
     if online.is_file():
         groups = [part.split("-") for part in online.read_text().strip().split(",")]
