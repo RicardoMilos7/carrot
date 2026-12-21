@@ -82,3 +82,10 @@ connection. The ring owns the socket and its endpoint bytes. A successful
 completion returns the stream, and an error, cancellation or drop closes it.
 The synchronous loopback fixture exercises the same socket address before
 simulating the completion when the host blocks the native ring.
+
+`open_path` and `open_at` queue OPENAT with an owned path string. On
+success, take the file from the completion, not the numeric descriptor.
+`open_at` owns a duplicate of the starting directory descriptor, but
+does not confine traversal to that directory. `OpenMode.CreateNew`
+makes a read/write owner-only file and never truncates an existing path.
+NUL-containing, empty and oversized paths are rejected before submission.

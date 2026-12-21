@@ -1,4 +1,5 @@
 //! Single-issuer Linux io_uring using the kernel UAPI, without liburing.
+priv use std.cstring.{CStr, CString}
 priv use std.fs.File
 priv use std.net.{TcpListener, TcpStream}
 priv use std.reactor.{Interest, wait_ready}
@@ -15,6 +16,7 @@ priv const SQE_OFFSET: i64 = 0x10000000
 priv const MAX_ENTRIES: u32 = 4096
 priv const MAX_PAYLOAD: usize = 1048576
 priv const MAX_IOVECS: usize = 64
+priv const MAX_PATH_BYTES: usize = 4095
 priv const MAX_PINNED_BYTES: usize = 16777216
 
 /// A queue, policy, or operating-system failure.
@@ -248,7 +250,8 @@ struct Completion {
     user_data: u64,
     result: i32,
     flags: u32,
-    /// An owned file submitted with fsync or file I/O, returned after completion.
+    /// The file opened by OPENAT, or the owned file submitted for fsync or
+    /// file I/O and returned after completion.
     file: Option<File>,
     /// The TCP stream used by send/recv, or a new connection from an accept or connect.
     stream: Option<TcpStream>,
@@ -286,6 +289,25 @@ Completion {
             },
         )
     }
+}
+
+/// Filesystem access modes supported by the owned OPENAT operation.
+///
+/// ```
+/// # use iouring
+/// let _ = iouring.OpenMode.ReadOnly
+/// ```
+enum OpenMode : Copy, Clone, Eq, Debug {
+    ReadOnly,
+    ReadWrite,
+    /// Create a new read/write file as owner-only; never truncate an existing path.
+    CreateNew,
+}
+
+priv struct PathRequest {
+    path: CString,
+    directory: Option<Descriptor>,
+    retained: usize,
 }
 
 /// Optional Linux ring setup parameters. Single-issuer mode requires a
@@ -358,6 +380,7 @@ struct Ring {
     priv files: Map<u64, File>,
     priv streams: Map<u64, TcpStream>,
     priv accepting: Map<u64, TcpListener>,
+    priv opening: Map<u64, PathRequest>,
     priv connecting: Map<u64, ConnectRequest>,
     priv timers: Map<u64, Heap<KernelTimespec>>,
     priv payloads: Map<u64, Payload>,
@@ -497,6 +520,7 @@ Ring {
             files: Map.new(),
             streams: Map.new(),
             accepting: Map.new(),
+            opening: Map.new(),
             connecting: Map.new(),
             timers: Map.new(),
             payloads: Map.new(),
@@ -719,6 +743,89 @@ Ring {
     fn write_at(&mut self, user_data: u64, file: File, offset: u64, bytes: List<u8>): Result<(), RingError> {
         self.check_payload(offset, bytes.len())?
         self.queue_file_payload(user_data, file, offset, Payload { reading: false, bytes })
+    }
+
+    /// Queue OPENAT with an absolute path or a path relative to the process
+    /// working directory at submission. The ring copies path bytes and
+    /// always requests close-on-exec. For a stable directory, use open_at.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn open(ring: &mut iouring.Ring): Result<(), iouring.RingError> {
+    ///     ring.open_path(418, "notes.txt", iouring.OpenMode.ReadOnly)
+    /// }
+    /// ```
+    fn open_path(&mut self, key: u64, path: str, mode: OpenMode): Result<(), RingError> {
+        self.queue_open(key, path, mode, Option.None)
+    }
+
+    /// Queue OPENAT relative to a directory's owned descriptor. The ring
+    /// holds a duplicate, so the caller may drop the original before
+    /// completion. This is path resolution, not confinement: `..` and
+    /// symbolic links may refer outside the starting directory.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn open(ring: &mut iouring.Ring, directory: &File): Result<(), iouring.RingError> {
+    ///     ring.open_at(419, &*directory, "notes.txt", iouring.OpenMode.ReadOnly)
+    /// }
+    /// ```
+    fn open_at(&mut self, key: u64, directory: &File, relative: str, mode: OpenMode): Result<(), RingError> {
+        self.queue_open(key, relative, mode, Option.Some(directory.as_raw_fd() as i32))
+    }
+
+    priv fn queue_open(&mut self, key: u64, path: str, mode: OpenMode, directory: Option<i32>): Result<(), RingError> {
+        let request = self.make_path(path, directory, 0)?
+        let fd = path_directory(&request)
+        let flags: u32 = match mode {
+            OpenMode.ReadOnly => 0,
+            OpenMode.ReadWrite => 2,
+            OpenMode.CreateNew => 2 | 0x40 | 0x80,
+        }
+        let address = unsafe { request.path.as_ptr() as usize as u64 }
+        let mut sqe = submission(key, 18, fd, 0, address, flags | 0x80000)
+        sqe.length = if mode == OpenMode.CreateNew { 0o600 } else { 0 }
+        self.queue_sqe(sqe)?
+        self.payload_bytes += request.retained
+        let _ = self.opening.insert(key, request)
+        Result.Ok(())
+    }
+
+    priv fn make_path(&self, path: str, directory: Option<i32>, extra: usize): Result<PathRequest, RingError> {
+        if os == Os.Linux {
+            let bytes = path.as_bytes()
+            if bytes.is_empty()
+                || bytes.len() > MAX_PATH_BYTES
+                || bytes.contains(&0)
+                || (directory.is_some() && bytes[0] == 47) {
+                return Result.Err(RingError.BadRange)
+            }
+            let retained = bytes.len() + 1 + extra
+            if retained > MAX_PINNED_BYTES - self.payload_bytes - self.fixed_bytes {
+                return Result.Err(RingError.BufferLimit)
+            }
+            let owned = match directory {
+                Option.Some(fd) => {
+                    let value = unsafe { fcntl(fd, 1030, 0) } // F_DUPFD_CLOEXEC
+                    if value < 0 {
+                        return Result.Err(RingError.Kernel(errno()))
+                    }
+                    Option.Some(Descriptor { value })
+                }
+                Option.None => Option.None,
+            }
+            Result.Ok(PathRequest { path: CString.from(path), directory: owned, retained })
+        } else {
+            Result.Err(RingError.Unsupported)
+        }
+    }
+
+    priv fn take_open(&mut self, key: u64): Option<PathRequest> {
+        if let Option.Some(request) = self.opening.remove(&key) {
+            self.payload_bytes -= request.retained
+            return Option.Some(request)
+        }
+        Option.None
     }
 
     /// Queue a positional vectored read. Each supplied initialized list is
@@ -1239,11 +1346,29 @@ Ring {
         } else {
             self.streams.remove(&value.data)
         }
+        let file = if let Option.Some(request) = self.take_open(value.data) {
+            if value.result >= 0 {
+                // OPENAT requests always get an exclusive close-on-exec
+                // descriptor. A CQE never creates a second File owner.
+                let label = unsafe { CStr.to_string(request.path.as_ptr()) }
+                match unsafe { File.adopt_linux_descriptor(value.result as i64, label.as_str()) } {
+                    Result.Ok(opened) => Option.Some(opened),
+                    Result.Err(_) => {
+                        let _ = unsafe { close(value.result) }
+                        return Result.Err(RingError.BadLayout)
+                    }
+                }
+            } else {
+                Option.None
+            }
+        } else {
+            self.files.remove(&value.data)
+        }
         Result.Ok(Option.Some(Completion {
                 user_data: value.data,
                 result: value.result,
                 flags: value.flags,
-                file: self.files.remove(&value.data),
+                file,
                 stream,
                 listener,
                 buffer,
@@ -1707,6 +1832,14 @@ priv fn descriptors(files: [File]): List<i32> {
     result
 }
 
+priv fn path_directory(request: &PathRequest): i32 {
+    if let Option.Some(fd) = request.directory {
+        fd.value
+    } else {
+        -100 // AT_FDCWD
+    }
+}
+
 priv fn payload_bytes(length: usize): List<u8> {
     let mut bytes = List<u8>.with_capacity(length)
     let padding: [u8; 4096] = [0; 4096]
@@ -1758,6 +1891,7 @@ Ring {
             || !self.fixed_active.is_empty()
             || !self.timers.is_empty()
             || !self.accepting.is_empty()
+            || !self.opening.is_empty()
             || !self.connecting.is_empty()
     }
 
@@ -1772,6 +1906,7 @@ Ring {
             let key = unsafe { (*((self.entries.pointer as CPtr<Sqe>) + slot)).data }
             self.keys.remove(&key)
             let _ = self.take_payload(key)
+            let _ = self.take_open(key)
             let _ = self.take_vectored(key)
             let _ = self.take_fixed(key)
             let _ = self.files.remove(&key)
@@ -1808,6 +1943,11 @@ Ring {
             }
         }
         for (key, _) in self.connecting.iter() {
+            if !requested.contains(key) && !self.cancelling.contains(key) {
+                return Option.Some(*key)
+            }
+        }
+        for (key, _) in self.opening.iter() {
             if !requested.contains(key) && !self.cancelling.contains(key) {
                 return Option.Some(*key)
             }
@@ -2016,6 +2156,7 @@ priv fn test_ring(): Ring {
         files: Map.new(),
         streams: Map.new(),
         accepting: Map.new(),
+        opening: Map.new(),
         connecting: Map.new(),
         timers: Map.new(),
         payloads: Map.new(),
@@ -2831,5 +2972,96 @@ test "live Linux io_uring CONNECT and ACCEPT establish owned nonblocking streams
         let mut bytes = List<u8>.new()
         server.read(&mut bytes, 1)?
         assert_eq(bytes.to_text()?.as_str(), "z")?
+    }
+}
+
+c {
+    priv fn openat(directory: i32, path: CStr, flags: i32, mode: u32): i32
+}
+
+test "io_uring OPENAT owns its path and directory through an actual open and returns a File" {
+    if os == Os.Linux {
+        let dir = tempfile.TempDir.new()?
+        let directory = File.open(dir.path())?
+        let relative = "brassica.txt".to_string()
+        let mut ring = test_ring()
+        ring.open_at(217, &directory, relative.as_str(), OpenMode.CreateNew)?
+        drop(directory)
+        drop(relative)
+        let entry = unsafe { *(ring.entries.pointer as CPtr<Sqe>) }
+        assert_eq((entry.opcode, entry.length, entry.op_flags), (18, 0o600, 0x800c2))?
+        assert(unsafe { fcntl(entry.fd, 1) & 1 != 0 })?
+        let opened = unsafe { openat(entry.fd, entry.address as usize as CStr, entry.op_flags as i32, entry.length) }
+        assert(opened >= 0)?
+        complete_mock(&ring, 0, 217, opened)
+        let mut file = ring.pop()?.unwrap().file.unwrap()
+        assert_eq(file.as_raw_fd(), opened as i64)?
+        assert_eq(unsafe { fcntl(entry.fd, 1) }, -1)?
+        file.write_all("radish".as_bytes())?
+        file.close()?
+        let path = dir.join("brassica.txt")
+        assert_eq(read_to_string(path.as_str())?.as_str(), "radish")?
+        assert_eq(ring.payload_bytes, 0)?
+    }
+}
+
+test "io_uring OPENAT rejects invalid paths and does not leak installed descriptors on drop" {
+    if os == Os.Linux {
+        let dir = tempfile.TempDir.new()?
+        let path = dir.join("existing")
+        write_file(path.as_str(), "unchanged")?
+        let directory = File.open(dir.path())?
+        let mut ring = test_ring()
+        assert(ring.open_path(218, "", OpenMode.ReadOnly).err() == Option.Some(RingError.BadRange))?
+        assert(ring.open_path(218, "early\0suffix", OpenMode.ReadOnly).err() == Option.Some(RingError.BadRange))?
+        assert(ring.open_at(218, &directory, "/absolute", OpenMode.ReadOnly).err() == Option.Some(RingError.BadRange))?
+        assert_eq(ring.payload_bytes, 0)?
+        ring.open_at(218, &directory, "existing", OpenMode.CreateNew)?
+        let entry = unsafe { *(ring.entries.pointer as CPtr<Sqe>) }
+        assert_eq(unsafe { openat(entry.fd, entry.address as usize as CStr, entry.op_flags as i32, entry.length) }, -1)?
+        assert_eq(errno(), 17)?
+        complete_mock(&ring, 0, 218, -17)
+        assert(ring.pop()?.unwrap().file.is_none())?
+        assert_eq(read_to_string(path.as_str())?.as_str(), "unchanged")?
+        let mut pending = test_ring()
+        pending.open_path(219, path.as_str(), OpenMode.ReadOnly)?
+        let staged = unsafe { *(pending.entries.pointer as CPtr<Sqe>) }
+        let installed = unsafe { openat(staged.fd, staged.address as usize as CStr, staged.op_flags as i32, 0) }
+        assert(installed >= 0)?
+        unsafe { __atomic_store_u32(word(pending.sq.pointer, pending.settings.sq.tail), 1) }
+        complete_mock(&pending, 0, 219, installed)
+        drop(pending)
+        assert_eq(unsafe { fcntl(installed, 1) }, -1)?
+    }
+}
+
+test "live Linux io_uring OPENAT returns a new file without overwriting existing contents" {
+    if os == Os.Linux {
+        let mut ring = match Ring.new(8) {
+            Result.Ok(open) => open,
+            Result.Err(RingError.Blocked | RingError.Unsupported) => {
+                println("SKIP live io_uring OPENAT: kernel or sandbox policy")
+                return Result.Ok(())
+            }
+            Result.Err(reason) => panic(format("{reason}").as_str()),
+        }
+        let supported = ring.probe()?
+        if !supported.contains(&(18 as u8)) {
+            println("SKIP live io_uring OPENAT: kernel opcode missing")
+            return Result.Ok(())
+        }
+        let dir = tempfile.TempDir.new()?
+        let directory = File.open(dir.path())?
+        ring.open_at(220, &directory, "turnip.txt", OpenMode.CreateNew)?
+        let deadline = Option.Some(Duration.from_secs(1))
+        let opened = ring.wait_timeout(deadline)?
+        let mut file = opened.file.unwrap()
+        file.write_all("turnip".as_bytes())?
+        file.close()?
+        ring.open_at(221, &directory, "turnip.txt", OpenMode.CreateNew)?
+        let existing = ring.wait_timeout(deadline)?
+        assert_eq(existing.result, -17)?
+        let path = dir.join("turnip.txt")
+        assert_eq(read_to_string(path.as_str())?.as_str(), "turnip")?
     }
 }

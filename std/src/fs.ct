@@ -2085,6 +2085,34 @@ File {
         self.fd as i64
     }
 
+    /// Transfer an already-open Linux file descriptor into this File.
+    /// The diagnostic label need not be a path. Ownership transfers only
+    /// on success; on other platforms this returns Unsupported.
+    ///
+    /// Safety: the descriptor must be live, exclusively owned and valid
+    /// for Linux file I/O. It must not be a socket registered with a
+    /// reactor. After success never close it or create another owner.
+    ///
+    /// ```
+    /// // An OS integration calls this only after a successful owning open.
+    /// fn take_new_file(fd: i64): Result<File, IoError> {
+    ///     unsafe { File.adopt_linux_descriptor(fd, "native open") }
+    /// }
+    /// ```
+    unsafe fn adopt_linux_descriptor(fd: RawFd, label: str): Result<File, IoError> {
+        if os != Os.Linux {
+            return Result.Err(IoError.Write {
+                path: label.to_string(),
+                kind: IoErrorKind.Unsupported,
+                os_code: Option.None,
+            })
+        }
+        if fd < 0 || fd > i32.MAX as i64 {
+            return Result.Err(IoError.InvalidInput)
+        }
+        Result.Ok(File { fd: fd as i32, path: label.to_string() })
+    }
+
     /// Closes the file and reports a failure that `Drop` would discard. The handle is moved, so it cannot be used
     /// again. The rebinding marks the descriptor closed, so the drop that follows does not close it a second time
     /// (a second close is an invalid descriptor, which the Windows CRT treats as a fatal parameter error).

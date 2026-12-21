@@ -70,7 +70,13 @@ select it as the I/O backend.
   SQE both own their timespec through completion or drain. Failed link
   staging leaves the previous request unchanged. A kernel timeout CQE
   is separate from the caller's reactor wait deadline.
-- **UR9. Not shipped.** Open/close/stat,
+- **UR9. Path opens.** OPENAT copies a nonempty, NUL-free path into the
+  request and retains a close-on-exec copy of any starting directory
+  descriptor. The returned descriptor always transfers to an owned std
+  File on success, including teardown when not collected by the caller.
+  Exclusive create never truncates and limits the initial mode to owner
+  read/write. Directory-relative resolution is not path confinement.
+- **UR10. Not shipped.** Close/stat,
   raw submission, SQPOLL, and benchmarking remain separate.
 
 Verification: `carrot test packages/iouring -v` checks the open and bounds
