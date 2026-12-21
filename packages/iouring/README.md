@@ -6,7 +6,9 @@ mapping layout, uses atomic queue indexes, supports batched NOPs (including
 links), owned-file or registered-file fsync, completion timeouts, and opcode
 probing. A task may wait on the ring or an explicitly registered eventfd
 using standard reactor readiness. Registered file tables can be updated while
-idle. NOP and fsync never hand the kernel an application-memory pointer.
+idle. Use `register_empty_files` to reserve a table up front, then
+`update_files` to populate individual slots. Vacant slots cannot be used
+for I/O. NOP and fsync never hand the kernel an application-memory pointer.
 
 Non-Linux hosts return `Unsupported`. The benchmark below needs a native
 Linux ring; it exits with an explicit skip if setup is denied.

@@ -43,7 +43,8 @@ select it as the I/O backend.
   entries are discarded the same way even with its polling thread active.
 - **UR5. Fixed files.** The kernel takes references to registered descriptors.
   Existing callers retain the original File values. Updating or unregistering
-  a file table requires no outstanding operations. Fixed-file fsync and
+  a file table requires no outstanding operations. Reserved sparse slots
+  remain vacant until an update fills them. Fixed-file fsync and
   positioned plain, vectored and registered-buffer I/O name a table index,
   never a process descriptor. Completions return the operation buffers,
   not a second file owner.

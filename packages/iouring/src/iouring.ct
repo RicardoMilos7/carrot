@@ -2013,16 +2013,61 @@ Ring {
         if os != Os.Linux {
             return Result.Err(RingError.Unsupported)
         }
-        if self.registered != 0 || !self.keys.is_empty() || files.is_empty() || files.len() > MAX_ENTRIES as usize {
+        self.validate_registration_size(files.len())?
+        self.install_files(descriptors(files), false)
+    }
+
+    /// Reserve a registered file table without opening process descriptors.
+    /// Each slot starts vacant and cannot be used by I/O until filled through
+    /// `update_files`. The table can be changed only while the ring is idle.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn reserve(ring: &mut iouring.Ring): Result<(), iouring.RingError> {
+    ///     ring.register_empty_files(16)
+    /// }
+    /// ```
+    fn register_empty_files(&mut self, slots: usize): Result<(), RingError> {
+        if os != Os.Linux {
+            return Result.Err(RingError.Unsupported)
+        }
+        self.validate_registration_size(slots)?
+        let mut fds = List<i32>.with_capacity(slots)
+        for _ in 0..slots {
+            fds.push(-1)
+        }
+        self.install_files(fds, true)
+    }
+
+    priv fn validate_registration_size(&self, slots: usize): Result<(), RingError> {
+        if self.registered != 0 || !self.keys.is_empty() || slots == 0 || slots > MAX_ENTRIES as usize {
             return Result.Err(RingError.BadSize)
         }
-        let mut fds = descriptors(files)
-        let result = unsafe { syscall(REGISTER, self.fd.value, 2 as u32, (&mut fds[0]) as CPtr<i32>, fds.len() as u32) }
+        Result.Ok(())
+    }
+
+    priv fn install_files(&mut self, fds: List<i32>, vacant: bool): Result<(), RingError> {
+        if os != Os.Linux {
+            return Result.Err(RingError.Unsupported)
+        }
+        let mut entries = fds
+        let count = entries.len()
+        let result = unsafe { syscall(REGISTER, self.fd.value, 2 as u32, (&mut entries[0]) as CPtr<i32>, count as u32) }
         if result < 0 {
             return Result.Err(RingError.Kernel(errno()))
         }
-        self.registered = files.len()
+        self.record_file_table(count, vacant)
         Result.Ok(())
+    }
+
+    priv fn record_file_table(&mut self, count: usize, vacant: bool) {
+        self.registered = count
+        self.closed_files.clear()
+        if vacant {
+            for index in 0..count {
+                let _ = self.closed_files.insert(index)
+            }
+        }
     }
 
     /// Replace a contiguous subset of registered files. Returns the number the
@@ -4379,4 +4424,44 @@ test "io_uring startup requires the actual baseline probe and retains high-numbe
     assert(!opcode_supported(ops, 10))?
     kernel.items[2].flags = 0
     assert(!has_baseline(probe_bitset(&kernel)))?
+}
+
+test "io_uring sparse file tables reject unfilled slots and preserve state when registration fails" {
+    if os == Os.Linux {
+        let mut ring = test_ring()
+        assert(ring.register_empty_files(0).err() == Option.Some(RingError.BadSize))?
+        assert(ring.register_empty_files(MAX_ENTRIES as usize + 1).err() == Option.Some(RingError.BadSize))?
+        assert(ring.register_empty_files(3).is_err())? // test ring has no kernel descriptor
+        assert_eq(ring.registered, 0)?
+        assert(ring.closed_files.is_empty())?
+        ring.record_file_table(3, true)
+        for slot in 0..3 {
+            assert(ring.fsync_registered(310, slot as usize).err() == Option.Some(RingError.BadSize))?
+        }
+        assert(ring.keys.is_empty())?
+        assert(ring.register_empty_files(1).err() == Option.Some(RingError.BadSize))?
+    }
+}
+
+test "live Linux io_uring idle table can reserve empty slots and fill one without touching its neighbors" {
+    if os == Os.Linux {
+        let mut ring = match Ring.new(8) {
+            Result.Ok(value) => value,
+            Result.Err(RingError.Unsupported | RingError.Blocked) => {
+                println("SKIP live io_uring sparse register: kernel or sandbox policy")
+                return Result.Ok(())
+            }
+            Result.Err(why) => return Result.Err(why),
+        }
+        let directory = tempfile.TempDir.new()?
+        let path = directory.join("registered")
+        let files = [File.create(path.as_str())?]
+        ring.register_empty_files(3)?
+        assert_eq(ring.update_files(1, files[0..1])?, 1)?
+        assert(ring.fsync_registered(311, 0).err() == Option.Some(RingError.BadSize))?
+        assert(ring.fsync_registered(312, 2).err() == Option.Some(RingError.BadSize))?
+        ring.fsync_registered(311, 1)?
+        assert_eq(ring.wait_timeout(Option.Some(Duration.from_secs(1)))?.io_result()?, 0)?
+        ring.unregister_files()?
+    }
 }
