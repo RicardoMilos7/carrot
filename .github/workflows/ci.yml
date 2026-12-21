@@ -71,6 +71,9 @@ jobs:
 
       - name: Install LLVM 23
         run: |
+          # LLVM and the test dependencies do not use the Microsoft feed.
+          # A 403 there makes a normal apt update fail before any tests run.
+          sudo python3 .github/scripts/disable-unused-microsoft-apt.py --quarantine "$RUNNER_TEMP/carrot-unused-apt"
           cache=~/.cache/carrot/llvm-23
           # The runner image's package index can be older than the mirror, and a mirror can answer 503 for minutes:
           # apt retries each download, and retry.sh retries whole apt and llvm.sh commands with a growing pause.
@@ -2724,6 +2727,9 @@ jobs:
 
       - name: Install LLVM 23
         run: |
+          # LLVM and the test dependencies do not use the Microsoft feed.
+          # A 403 there makes a normal apt update fail before any tests run.
+          sudo python3 .github/scripts/disable-unused-microsoft-apt.py --quarantine "$RUNNER_TEMP/carrot-unused-apt"
           cache=~/.cache/carrot/llvm-23
           # The runner image's package index can be older than the mirror, and a mirror can answer 503 for minutes:
           # apt retries each download, and retry.sh retries whole apt and llvm.sh commands with a growing pause.
