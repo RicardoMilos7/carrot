@@ -31,6 +31,10 @@ MANDATORY = {
     "advisory NUMA stripe refusal releases each owned region exactly once",
     "advisory NUMA stripes reject invalid alignment and oversized requests before reserving",
     "Windows advisory NUMA memory spans stripes and preserves bytes on resize",
+    "Windows CPU Set topology maps sparse IDs across groups and respects reservations",
+    "Windows CPU Set topology rejects corrupt and ambiguous records",
+    "Windows CPU Set snapshots retry bounded growth and reject inconsistent sizes",
+    "Windows CPU Set preferences round trip without editing hard thread affinity",
 }
 
 

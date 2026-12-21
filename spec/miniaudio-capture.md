@@ -72,6 +72,17 @@ names without a device. The native bridge uses the pinned
 miniaudio 0.11.23 header supplied by the builder and does not expose
 its platform-specific device or filter structure layout as a public ABI.
 
+## Optional in-memory FLAC encoding
+
+When the bridge is built with libFLAC, `Audio.encode_flac_pcm16` accepts
+bounded complete frames of interleaved signed 16-bit PCM. The native
+encoder writes only inside the output capacity and may seek only within
+previously written output so it can finalize STREAMINFO with frame counts,
+frame sizes, and the PCM checksum. The returned byte length is the high-water
+mark, not the final cursor position. Any write or seek failure returns an
+error without a partial result. Without libFLAC, the method reports an
+unavailable encoder; built-in FLAC decoding remains independent.
+
 ## Configuration ABI and lifetime conformance
 
 The layout fixture compares native C offsets and Carrot's bindgen output

@@ -3,8 +3,10 @@ priv use std.channel.{Channel, TryRecv}
 priv use std.fs
 priv use std.target.{Os, os}
 priv use std.thread.{NativeAffinityError, Thread}
+use cpuset.{cpu_set_candidates, current_thread_cpu_preferences, set_current_thread_cpu_preferences}
 use numa.NodeAllocator
 priv use slit.windows_distances
+priv use winapi.loaded_kernel_export
 
 priv const WORDS: usize = 64
 priv const CAPACITY: usize = WORDS * 64
@@ -628,8 +630,6 @@ c {
     priv fn GetNumaAvailableMemoryNodeEx(node: u16, bytes: CPtr<u64>): i32
     priv fn sysctlbyname(name: CPtr<CChar>, out: CPtr<CVoid>, size: CPtr<usize>, value: CPtr<CVoid>, length: usize): i32
     priv fn GetNumaNodeProcessorMaskEx(node: u16, result: CPtr<WinGroup>): i32
-    priv fn GetModuleHandleA(name: CPtr<CChar>): CPtr<CVoid>
-    priv fn GetProcAddress(module: CPtr<CVoid>, name: CPtr<CChar>): CPtr<CVoid>
     priv fn GetLastError(): u32
     priv fn pthread_self(): CPtr<CVoid>
     priv fn pthread_mach_thread_np(thread: CPtr<CVoid>): u32
@@ -718,18 +718,7 @@ priv fn combine_win_groups(groups: [WinGroup]): Result<CoreSet, AffinityError> {
 }
 
 priv fn win_mask_v2(): CPtr<CVoid> {
-    unsafe {
-        if os == Os.Windows {
-            let library = CString.from("kernel32.dll")
-            let name = CString.from("GetNumaNodeProcessorMask2")
-            // Use the system module already loaded by Windows, not a path or a search.
-            let module = GetModuleHandleA(library.as_ptr())
-            if !module.is_null() {
-                return GetProcAddress(module, name.as_ptr())
-            }
-        }
-        CPtr.null()
-    }
+    unsafe { loaded_kernel_export("GetNumaNodeProcessorMask2") }
 }
 
 // Both native query shapes are injected so the modern/legacy decisions and length handling can be checked

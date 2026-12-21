@@ -80,6 +80,25 @@ Stage 3 issue #1354. This describes the `affinity` package and its scheduler int
   allocation intact if resizing. The Linux `interleaved` constructor is
   unchanged and still returns `Unsupported` on Win64 and macOS. macOS does
   not offer advisory stripes or hard affinity.
+- **AF10. Win64 soft CPU Set preferences.** `cpu_set_candidates()`
+  enumerates logical CPUs with an unambiguous corresponding Windows CPU Set
+  ID, excluding sets currently reserved for other processes. It is not the
+  scheduler's effective or hard-allowed mask. The bounded topology parser
+  uses the documented variable record lengths and rejects duplicate CPU Set
+  IDs, ambiguous logical CPU mappings, malformed lengths and logical CPU IDs
+  outside the supported range. `current_thread_cpu_preferences()` describes
+  explicit CPU Sets on the calling thread only, not process defaults or
+  observed execution; `None` means inherited. The read fails rather than
+  reporting an incomplete set when an ID is absent from the topology snapshot.
+  `set_current_thread_cpu_preferences(&set)` maps logical IDs back to native
+  IDs and rejects unknown or exclusively reserved CPUs before changing the
+  calling thread. An empty set clears the override, allowing any process
+  default to apply. These operations do not change hard thread or process
+  affinity, choose task placement, or provide a scheduling guarantee. Windows
+  can disregard preferences that conflict with hard affinity or its own
+  policies. The package resolves these optional Win32 APIs at runtime and
+  returns `Unsupported` when unavailable.
+  See [Windows CPU Sets](https://learn.microsoft.com/en-us/windows/win32/procthread/cpu-sets).
 
 Verification: `carrot test packages/affinity` runs the sparse-mask fixtures and
 checks actual pinning and restoration on the calling Linux test thread.
@@ -94,4 +113,9 @@ tests use a fake virtual-address ledger on every platform to verify ordered
 preferences, rounded sizes, and exact cleanup after each possible reservation
 step fails. On Win64 a smoke test exercises native placeholder replacement and
 reads/writes across stripe boundaries before and after a grow; it does not
-assert physical placement.
+assert physical placement. CPU Set fixtures cover sparse group mappings,
+unknown record types, reserves owned by another process, duplicate IDs and
+logical processors, truncated buffers, and changes between sizing calls.
+The Windows smoke test applies and restores a preference on its own test
+thread and checks that the hard mask did not change; it makes no assumptions
+about where Windows actually schedules that thread.

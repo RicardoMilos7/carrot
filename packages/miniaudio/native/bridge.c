@@ -208,13 +208,39 @@ static FLAC__StreamEncoderWriteStatus cma_flac_write(const FLAC__StreamEncoder *
     (void)samples;
     (void)frame;
     cma_buffer *buf = client;
-    if (count > buf->capacity - buf->size) {
+    if (buf->failure != MA_SUCCESS) return FLAC__STREAM_ENCODER_WRITE_STATUS_FATAL_ERROR;
+    if (count > buf->capacity - buf->cursor) {
         buf->failure = MA_OUT_OF_RANGE;
         return FLAC__STREAM_ENCODER_WRITE_STATUS_FATAL_ERROR;
     }
-    memcpy(buf->bytes + buf->size, bytes, count);
-    buf->size += count;
+    if (count != 0) memcpy(buf->bytes + buf->cursor, bytes, count);
+    buf->cursor += count;
+    if (buf->cursor > buf->size) buf->size = buf->cursor;
     return FLAC__STREAM_ENCODER_WRITE_STATUS_OK;
+}
+
+// FLAC finalization rewrites STREAMINFO. It may only seek within already
+// written bytes; unlike cursor, size retains the complete output length.
+static FLAC__StreamEncoderSeekStatus cma_flac_seek(const FLAC__StreamEncoder *encoder,
+        FLAC__uint64 absolute_offset, void *client) {
+    (void)encoder;
+    cma_buffer *buf = client;
+    if (buf->failure != MA_SUCCESS) return FLAC__STREAM_ENCODER_SEEK_STATUS_ERROR;
+    if (absolute_offset > buf->size) {
+        buf->failure = MA_OUT_OF_RANGE;
+        return FLAC__STREAM_ENCODER_SEEK_STATUS_ERROR;
+    }
+    buf->cursor = (size_t)absolute_offset;
+    return FLAC__STREAM_ENCODER_SEEK_STATUS_OK;
+}
+
+static FLAC__StreamEncoderTellStatus cma_flac_tell(const FLAC__StreamEncoder *encoder,
+        FLAC__uint64 *absolute_offset, void *client) {
+    (void)encoder;
+    const cma_buffer *buf = client;
+    if (buf->failure != MA_SUCCESS) return FLAC__STREAM_ENCODER_TELL_STATUS_ERROR;
+    *absolute_offset = buf->cursor;
+    return FLAC__STREAM_ENCODER_TELL_STATUS_OK;
 }
 #endif
 
@@ -236,7 +262,7 @@ CMA_EXPORT int32_t cma_encode_flac_pcm16(const int16_t *pcm, uint64_t frames, ui
         !FLAC__stream_encoder_set_sample_rate(encoder, rate) ||
         !FLAC__stream_encoder_set_compression_level(encoder, 5) ||
         !FLAC__stream_encoder_set_total_samples_estimate(encoder, frames)) goto dispose;
-    if (FLAC__stream_encoder_init_stream(encoder, cma_flac_write, NULL, NULL, NULL, &buffer)
+    if (FLAC__stream_encoder_init_stream(encoder, cma_flac_write, cma_flac_seek, cma_flac_tell, NULL, &buffer)
         != FLAC__STREAM_ENCODER_INIT_STATUS_OK) goto dispose;
 
     int32_t converted[1024 * 8];

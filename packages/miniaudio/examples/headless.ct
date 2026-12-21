@@ -4,6 +4,22 @@ use std.time
 
 use miniaudio.{Audio, Backend, Pcm}
 
+fn check_streaminfo(flac: [u8], frames: u64, checksum: [u8]) {
+    assert(flac.len() > 42)
+    assert_eq(flac[0..4].to_list(), "fLaC".bytes().to_list())
+    assert(flac[4] & 127 == 0) // The first metadata block is STREAMINFO.
+    assert(flac[5] == 0 && flac[6] == 0 && flac[7] == 34)
+    // Final frame sizes are required here, not a streaming unknown (zero).
+    assert(flac[12] != 0 || flac[13] != 0 || flac[14] != 0)
+    assert(flac[15] != 0 || flac[16] != 0 || flac[17] != 0)
+    let mut format: u64 = 0
+    for byte in flac[18..26] {
+        format = (format << 8) | byte as u64
+    }
+    assert_eq(format & 0xFFFFFFFFF, frames)
+    assert_eq(flac[26..42].to_list(), checksum.to_list())
+}
+
 fn main(): Result<()> {
     let argv = env.args()
     if argv.len() < 4 {
@@ -26,6 +42,10 @@ fn main(): Result<()> {
     if argv.len() > 4 && argv[4].as_str() == "encode-flac" {
         let samples = List.from([0 as i16, 16384, -16384, 8192, -8192, 1, -1, 0])
         let encoded_flac = audio.encode_flac_pcm16(samples.as_slice(), 48000, 1)?
+        // Independent MD5 of the interleaved little-endian PCM16 bytes,
+        // per the FLAC STREAMINFO format (not used as a security primitive).
+        let mono_checksum: [u8; 16] = [105, 207, 109, 196, 178, 66, 80, 122, 88, 115, 221, 232, 207, 7, 12, 121]
+        check_streaminfo(encoded_flac.as_slice(), 8, mono_checksum[0..16])
         let decoded_flac = audio.decode(encoded_flac.as_slice(), 48000, 1, 8)?
         assert_eq(input.samples().to_list(), decoded_flac.samples().to_list())
         let stereo = Pcm.generate(48000, 2, 3072, |frame, channel| {
@@ -40,6 +60,8 @@ fn main(): Result<()> {
             interleaved.push((sample * 32768.0) as i16)
         }
         let stereo_flac = audio.encode_flac_pcm16(interleaved.as_slice(), 48000, 2)?
+        let stereo_checksum: [u8; 16] = [5, 2, 131, 107, 73, 232, 81, 223, 141, 249, 104, 133, 23, 159, 209, 68]
+        check_streaminfo(stereo_flac.as_slice(), 3072, stereo_checksum[0..16])
         let stereo_decoded = audio.decode(stereo_flac.as_slice(), 48000, 2, 3072)?
         assert_eq(stereo.samples().to_list(), stereo_decoded.samples().to_list())
         assert(audio.decode(stereo_flac.as_slice(), 48000, 2, 3071).is_err())

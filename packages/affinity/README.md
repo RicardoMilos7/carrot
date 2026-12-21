@@ -17,6 +17,15 @@ unambiguously to every reported node; missing or ambiguous rows stay empty. macO
 returns one synthetic node and offers the native affinity-tag hint, not
 hard pinning.
 
+On Win64, CPU Set preferences are a softer option than hard affinity.
+`cpu_set_candidates` reports a topology snapshot of CPUs with assignable CPU
+Sets, not the current hard mask. `current_thread_cpu_preferences` returns the
+calling native thread's explicit selection, or `None` if it inherits the
+process default. `set_current_thread_cpu_preferences` takes the same logical
+IDs as `CoreSet`; an empty set clears the override. Hard affinity can override
+a preference, and these APIs do not pin tasks or change process policy.
+Older Windows without the CPU Sets API reports `Unsupported`.
+
 Use `thread_affinity(&worker)` and `set_thread_affinity(&worker, &set)` on
 a live dedicated `thread.spawn` handle on Linux or Win64. The worker must
 still be running when pinned; for deterministic startup, have it wait on

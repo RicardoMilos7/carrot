@@ -151,6 +151,14 @@ For host integration, see [CPU feature and topology queries](/api/cpu/index.html
 [Bluetooth LE](/api/bluetooth/index.html), [zero-copy transfers](/api/zerocopy/index.html), and
 [Linux io_uring](/api/iouring/index.html). These APIs report unsupported capabilities explicitly.
 
+On Windows, `cpu_set_candidates` lists CPUs with selectable native CPU Sets.
+`set_current_thread_cpu_preferences` expresses a soft preference for the
+calling native thread; it never edits a hard affinity mask or pins a task.
+Read the explicit selection with `current_thread_cpu_preferences`, or pass
+an empty `CoreSet` to return to the process default. Windows can disregard a
+preference when a hard mask conflicts. The CPU Set APIs require Windows 10
+or newer.
+
 On Linux, `NodeAllocator.interleaved` requests the kernel's NUMA interleave policy.
 On Windows, use `NodeAllocator.interleaved_preferred` to cycle preferred NUMA nodes
 in order across one contiguous buffer. Windows can still serve a page from a different

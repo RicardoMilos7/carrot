@@ -101,9 +101,18 @@ rebuild the bridge to enable capture.
 To enable FLAC encoding, install the development headers and library for
 libFLAC from a trusted source, then add `-DCMA_WITH_FLAC_ENCODER` and
 `-lFLAC` to the compile/link command above. Add `encode-flac` after the
-fixture paths to check single-channel and stereo FLAC round-trips. Without
-that flag, FLAC decoding still works and attempting FLAC encoding returns
-an error; pass `no-flac` to the example to check that configuration.
+fixture paths to check mono/stereo round-trips and the finalized FLAC
+metadata: exact frame counts, final frame sizes, and the PCM checksum.
+Without that flag, FLAC decoding still works and attempting FLAC encoding
+returns an error; pass `no-flac` to the example to check that configuration.
+
+With the encoder enabled, the device-free C fixture checks exact-fit and
+undersized output buffers (assuming the built bridge is at the same path):
+
+```sh
+cc -std=c17 packages/miniaudio/tests/flac_buffer.c /tmp/libcarrot_miniaudio.so -o /tmp/miniaudio-flac-buffer
+/tmp/miniaudio-flac-buffer
+```
 
 Regenerate the WAV with `python3 packages/miniaudio/tests/make_fixture.py`.
 The corresponding FLAC uses unmodified samples from that WAV, encoded

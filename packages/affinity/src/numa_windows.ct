@@ -4,6 +4,7 @@
 priv use std.target.{Os, os}
 
 priv use affinity.AffinityError
+priv use winapi.loaded_kernel_export
 
 priv const MEM_COMMIT: u32 = 0x1000
 priv const MEM_RESERVE: u32 = 0x2000
@@ -41,8 +42,6 @@ priv struct WinMemoryParameter : C {
 
 c {
     priv fn GetSystemInfo(info: CPtr<WinSystemInfo>)
-    priv fn GetModuleHandleA(name: CPtr<CChar>): CPtr<CVoid>
-    priv fn GetProcAddress(module: CPtr<CVoid>, name: CPtr<CChar>): CPtr<CVoid>
     priv fn GetNumaAvailableMemoryNodeEx(node: u16, bytes: CPtr<u64>): i32
     priv fn VirtualFree(address: CPtr<u8>, size: usize, free_type: u32): i32
 }
@@ -59,7 +58,7 @@ PreferredStripes {
         if os != Os.Windows {
             return Result.Err(AffinityError.Unsupported)
         }
-        let mut vm = WinStripeVm { entry: win_alloc2() }
+        let mut vm = WinStripeVm { entry: unsafe { loaded_kernel_export("VirtualAlloc2") as usize } }
         if vm.entry == 0 {
             return Result.Err(AffinityError.Unsupported)
         }
@@ -126,28 +125,6 @@ priv fn stripe_size(requested: usize, page: usize, granularity: usize): Result<u
         return Result.Err(AffinityError.InvalidSet)
     }
     Result.Ok(requested)
-}
-
-priv fn win_alloc2(): usize {
-    if os == Os.Windows {
-        let name = CString.from("VirtualAlloc2")
-        // Resolve via the system DLLs already in the process. The API can
-        // live in KernelBase or be exposed through Kernel32's forwarder.
-        // Do not load a library by searching the current directory.
-        for library in ["kernel32.dll", "kernelbase.dll"] {
-            let kernel = CString.from(library)
-            unsafe {
-                let module = GetModuleHandleA(kernel.as_ptr())
-                if !module.is_null() {
-                    let raw = GetProcAddress(module, name.as_ptr())
-                    if !raw.is_null() {
-                        return raw as usize
-                    }
-                }
-            }
-        }
-    }
-    0
 }
 
 priv struct WinStripeVm : Copy {
