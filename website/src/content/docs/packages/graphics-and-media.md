@@ -88,6 +88,8 @@ For a text interface in a terminal, use [`tui`](/packages/tui/), not the windowi
   normal, and the approach speed.
 - [`miniaudio`](/api/miniaudio/index.html) provides a native bridge for bounded
   audio codecs, PCM resampling and filtering, playback, and input capture.
+  Use `Audio.effect_chain` for persistent filters or delays across PCM blocks.
+  It runs on the caller's thread and doesn't open an audio device.
   For continuous playback, prefill a fixed queue with `Audio.stream_prefilled`
   and refill it with `PlaybackStream.write`. Keep any frames it cannot accept
   yet; if it runs dry, playback fills with silence and counts underruns.

@@ -72,6 +72,28 @@ names without a device. The native bridge uses the pinned
 miniaudio 0.11.23 header supplied by the builder and does not expose
 its platform-specific device or filter structure layout as a public ABI.
 
+## Stateful native effect chains
+
+`Audio.effect_chain` owns and orders up to eight native miniaudio effect
+nodes. The graph is fixed after construction; passing no effects is
+pass-through. Low- and high-pass orders are 1–8, and band-pass orders are
+2, 4, 6, or 8. Frequencies are at least 1 Hz and strictly below Nyquist.
+Notch, peak, and shelf Q values are in [0.01, 20], and equalizer gain is in
+[−24, 24] dB. Delay is 1 frame to 2 seconds, with a decay in [0, 0.99].
+Aggregate delay memory is bounded by 8,388,608 float samples.
+
+Processing is synchronous and takes complete interleaved float frames in
+the configured format. Safe methods reject nonfinite or unnormalized input
+before touching output or state; effect gains can exceed the nominal input
+range and are not clipped. History survives block and empty-call boundaries.
+Passing silent samples advances effects and produces their tail. The native
+graph clears its borrowed input reference before returning. A native error
+or nonfinite result requires discarding the output and recreating the graph.
+Dropping the graph unlinks and destroys all nodes before closing the retained
+library. The graph does not open a device, accept arbitrary node routing, or
+run user callbacks. Old ABI-1 bridges continue to work for original methods
+and report missing symbols for effects.
+
 ## Optional in-memory FLAC encoding
 
 When the bridge is built with libFLAC, `Audio.encode_flac_pcm16` accepts

@@ -69,6 +69,49 @@ a complete buffer. Each filter call starts with fresh state; it is not
 a stateful streaming effect. The latest bridge reports the symbolic
 miniaudio status alongside its message and numeric value.
 
+## Stateful effect chains
+
+Build a device-free effect chain once and reuse it across PCM blocks. The
+chain runs synchronously on the caller's thread, not in an audio callback.
+Effect nodes run in the order you specify; their filter history and delay
+lines carry over from one block to the next.
+
+```carrot
+use miniaudio.{Audio, AudioError, Effect, EffectChain}
+
+fn create_effects(audio: &Audio): Result<EffectChain, AudioError> {
+    let effects = [Effect.LowPass(1200.0, 2), Effect.Delay(4800, 0.4)]
+    audio.effect_chain(48000, 2, effects[0..2])
+}
+```
+
+Use `process` for an owned result or `process_into` with pre-sized output
+storage. Inputs must be normalized float samples in complete interleaved
+frames; effects may amplify the output so the bridge does not clip it. Feed
+silence to render the tail. The chain supports up to eight native low-pass,
+high-pass, band-pass, notch, peaking, shelf, or delay nodes. It is not a
+general graph editor and never runs a Carrot closure in native audio.
+
+With a built bridge, run
+`carrot run packages/miniaudio/examples/effects.ct -- /tmp/libcarrot_miniaudio.so`.
+The native fixture exercises all eight node types with differently partitioned
+blocks and checks the exact stereo echo and no-effect pass-through:
+
+```sh
+cc -std=c17 packages/miniaudio/tests/effect_chain.c /tmp/libcarrot_miniaudio.so -lm -o /tmp/miniaudio-effect-chain
+/tmp/miniaudio-effect-chain
+```
+
+On Linux with a GNU-compatible linker, inject failure at every allocation in a
+partially built native chain and verify the allocation count returns to zero:
+
+```sh
+cc -std=gnu11 -pthread -I/path/to/miniaudio packages/miniaudio/tests/effect_alloc_failure.c \
+  packages/miniaudio/native/bridge.c -Wl,--wrap=malloc,--wrap=calloc,--wrap=free -ldl -lm \
+  -o /tmp/miniaudio-effect-allocation
+/tmp/miniaudio-effect-allocation
+```
+
 ## Building the native bridge on Linux
 
 Obtain the trusted upstream `miniaudio.h` from release tag `0.11.23`.

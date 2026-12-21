@@ -4,7 +4,6 @@
 #define MA_NO_MP3
 #define MA_NO_ENGINE
 #define MA_NO_RESOURCE_MANAGER
-#define MA_NO_NODE_GRAPH
 #include <miniaudio.h>
 #include "../bindings/bridge.h"
 #include <stdatomic.h>
@@ -680,4 +679,200 @@ CMA_EXPORT void cma_stream_close(cma_stream *stream) {
     ma_context_uninit(&stream->context);
     ma_pcm_rb_uninit(&stream->ring);
     free(stream);
+}
+
+typedef union {
+    ma_lpf_node lpf;
+    ma_hpf_node hpf;
+    ma_bpf_node bpf;
+    ma_notch_node notch;
+    ma_peak_node peak;
+    ma_loshelf_node low;
+    ma_hishelf_node high;
+    ma_delay_node delay;
+} cma_native_effect;
+
+// Track native allocations so a partially initialized upstream node cannot
+// leak its DSP heap if a later allocation fails. The payload is max-aligned.
+typedef union cma_effect_alloc cma_effect_alloc;
+union cma_effect_alloc {
+    max_align_t alignment;
+    struct { cma_effect_alloc *next, *prev; } links;
+};
+
+struct cma_effect_chain {
+    ma_node_graph graph;
+    ma_audio_buffer_ref input;
+    ma_data_source_node source;
+    cma_native_effect nodes[CMA_FX_MAX];
+    uint32_t kinds[CMA_FX_MAX], count, channels;
+    cma_effect_alloc *allocations;
+    ma_allocation_callbacks alloc;
+};
+
+static void *cma_effect_malloc(size_t size, void *owner) {
+    cma_effect_chain *chain = owner;
+    if (size > SIZE_MAX - sizeof(cma_effect_alloc)) return NULL;
+    cma_effect_alloc *allocation = malloc(sizeof(*allocation) + size);
+    if (!allocation) return NULL;
+    allocation->links.next = chain->allocations;
+    allocation->links.prev = NULL;
+    if (chain->allocations) chain->allocations->links.prev = allocation;
+    chain->allocations = allocation;
+    return allocation + 1;
+}
+
+static void cma_effect_free(void *ptr, void *owner) {
+    if (!ptr) return;
+    cma_effect_chain *chain = owner;
+    cma_effect_alloc *allocation = (cma_effect_alloc *)ptr - 1;
+    if (allocation->links.prev) allocation->links.prev->links.next = allocation->links.next;
+    else chain->allocations = allocation->links.next;
+    if (allocation->links.next) allocation->links.next->links.prev = allocation->links.prev;
+    free(allocation);
+}
+
+static void cma_effect_free_chain(cma_effect_chain *chain) {
+    while (chain->allocations) cma_effect_free(chain->allocations + 1, chain);
+    free(chain);
+}
+
+static int cma_effect_valid(const cma_effect_spec *spec, uint32_t rate, uint32_t channels,
+                            size_t *delay_samples) {
+    if (spec->kind == CMA_FX_DELAY) {
+        if (spec->amount == 0 || spec->amount > rate * 2 || !(spec->gain >= 0 && spec->gain <= 0.99)) return 0;
+        size_t samples = (size_t)spec->amount * channels;
+        if (samples > CMA_LIMIT - *delay_samples) return 0;
+        *delay_samples += samples;
+        return 1;
+    }
+    if (!(spec->frequency >= 1 && spec->frequency < rate * 0.5)) return 0;
+    switch (spec->kind) {
+        case CMA_FX_LOW_PASS:
+        case CMA_FX_HIGH_PASS:
+            return spec->amount >= 1 && spec->amount <= 8;
+        case CMA_FX_BAND_PASS:
+            return spec->amount >= 2 && spec->amount <= 8 && spec->amount % 2 == 0;
+        case CMA_FX_NOTCH:
+            return spec->q >= 0.01 && spec->q <= 20;
+        case CMA_FX_PEAK:
+        case CMA_FX_LOW_SHELF:
+        case CMA_FX_HIGH_SHELF:
+            return spec->q >= 0.01 && spec->q <= 20 && spec->gain >= -24 && spec->gain <= 24;
+        default: return 0;
+    }
+}
+
+static ma_result cma_effect_init_node(cma_effect_chain *chain, uint32_t index,
+                                     const cma_effect_spec *spec, uint32_t rate) {
+    const uint32_t channels = chain->channels;
+    cma_native_effect *node = &chain->nodes[index];
+#define CMA_FX_INIT(kind, member, type, ...) \
+    case kind: { \
+        const ma_##type##_node_config cfg = ma_##type##_node_config_init(channels, rate, __VA_ARGS__); \
+        return ma_##type##_node_init(&chain->graph, &cfg, &chain->alloc, &node->member); \
+    }
+    switch (spec->kind) {
+        CMA_FX_INIT(CMA_FX_LOW_PASS, lpf, lpf, spec->frequency, spec->amount)
+        CMA_FX_INIT(CMA_FX_HIGH_PASS, hpf, hpf, spec->frequency, spec->amount)
+        CMA_FX_INIT(CMA_FX_BAND_PASS, bpf, bpf, spec->frequency, spec->amount)
+        CMA_FX_INIT(CMA_FX_NOTCH, notch, notch, spec->q, spec->frequency)
+        CMA_FX_INIT(CMA_FX_PEAK, peak, peak, spec->gain, spec->q, spec->frequency)
+        CMA_FX_INIT(CMA_FX_LOW_SHELF, low, loshelf, spec->gain, spec->q, spec->frequency)
+        CMA_FX_INIT(CMA_FX_HIGH_SHELF, high, hishelf, spec->gain, spec->q, spec->frequency)
+        CMA_FX_INIT(CMA_FX_DELAY, delay, delay, spec->amount, (float)spec->gain)
+        default: return MA_INVALID_ARGS;
+    }
+#undef CMA_FX_INIT
+}
+
+static void cma_effect_close_nodes(cma_effect_chain *chain) {
+    while (chain->count != 0) {
+        const uint32_t index = --chain->count;
+        cma_native_effect *node = &chain->nodes[index];
+        switch (chain->kinds[index]) {
+            case CMA_FX_LOW_PASS: ma_lpf_node_uninit(&node->lpf, &chain->alloc); break;
+            case CMA_FX_HIGH_PASS: ma_hpf_node_uninit(&node->hpf, &chain->alloc); break;
+            case CMA_FX_BAND_PASS: ma_bpf_node_uninit(&node->bpf, &chain->alloc); break;
+            case CMA_FX_NOTCH: ma_notch_node_uninit(&node->notch, &chain->alloc); break;
+            case CMA_FX_PEAK: ma_peak_node_uninit(&node->peak, &chain->alloc); break;
+            case CMA_FX_LOW_SHELF: ma_loshelf_node_uninit(&node->low, &chain->alloc); break;
+            case CMA_FX_HIGH_SHELF: ma_hishelf_node_uninit(&node->high, &chain->alloc); break;
+            case CMA_FX_DELAY: ma_delay_node_uninit(&node->delay, &chain->alloc); break;
+        }
+    }
+}
+
+CMA_EXPORT int32_t cma_effect_open(uint32_t rate, uint32_t channels, const cma_effect_spec *specs,
+                                   uint32_t count, cma_effect_chain **output) {
+    if (!output) return MA_INVALID_ARGS;
+    *output = NULL;
+    if (!cma_format_ok(channels, rate) || count > CMA_FX_MAX || (count != 0 && !specs)) return MA_INVALID_ARGS;
+    size_t delay_samples = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!cma_effect_valid(&specs[i], rate, channels, &delay_samples)) return MA_INVALID_ARGS;
+    }
+
+    cma_effect_chain *chain = calloc(1, sizeof(*chain));
+    if (!chain) return MA_OUT_OF_MEMORY;
+    chain->channels = channels;
+    chain->alloc = (ma_allocation_callbacks){chain, cma_effect_malloc, NULL, cma_effect_free};
+    const ma_node_graph_config graph_config = ma_node_graph_config_init(channels);
+    ma_result result = ma_node_graph_init(&graph_config, &chain->alloc, &chain->graph);
+    if (result != MA_SUCCESS) goto free_chain;
+    result = ma_audio_buffer_ref_init(ma_format_f32, channels, NULL, 0, &chain->input);
+    if (result != MA_SUCCESS) goto close_graph;
+    const ma_data_source_node_config source_config = ma_data_source_node_config_init(&chain->input);
+    result = ma_data_source_node_init(&chain->graph, &source_config, &chain->alloc, &chain->source);
+    if (result != MA_SUCCESS) goto close_input;
+
+    ma_node *previous = &chain->source;
+    for (uint32_t i = 0; i < count; ++i) {
+        result = cma_effect_init_node(chain, i, &specs[i], rate);
+        if (result != MA_SUCCESS) goto close_nodes;
+        chain->kinds[chain->count++] = specs[i].kind;
+        result = ma_node_attach_output_bus(previous, 0, &chain->nodes[i], 0);
+        if (result != MA_SUCCESS) goto close_nodes;
+        previous = &chain->nodes[i];
+    }
+    result = ma_node_attach_output_bus(previous, 0, ma_node_graph_get_endpoint(&chain->graph), 0);
+    if (result != MA_SUCCESS) goto close_nodes;
+    *output = chain;
+    return MA_SUCCESS;
+
+close_nodes:
+    cma_effect_close_nodes(chain);
+    ma_data_source_node_uninit(&chain->source, &chain->alloc);
+close_input:
+    ma_audio_buffer_ref_uninit(&chain->input);
+close_graph:
+    ma_node_graph_uninit(&chain->graph, &chain->alloc);
+free_chain:
+    cma_effect_free_chain(chain);
+    return result;
+}
+
+CMA_EXPORT int32_t cma_effect_process(cma_effect_chain *chain, const float *input, float *output,
+                                      uint64_t frames) {
+    if (!chain || frames > CMA_LIMIT / chain->channels || (frames != 0 && (!input || !output))) {
+        return MA_INVALID_ARGS;
+    }
+    if (frames == 0) return MA_SUCCESS;
+    ma_result result = ma_audio_buffer_ref_set_data(&chain->input, input, frames);
+    if (result != MA_SUCCESS) return result;
+    ma_uint64 read = 0;
+    result = ma_node_graph_read_pcm_frames(&chain->graph, output, frames, &read);
+    // The borrowed PCM must never remain reachable once the synchronous call returns.
+    (void)ma_audio_buffer_ref_set_data(&chain->input, NULL, 0);
+    if (result == MA_SUCCESS && read != frames) return MA_IO_ERROR;
+    return result;
+}
+
+CMA_EXPORT void cma_effect_close(cma_effect_chain *chain) {
+    if (!chain) return;
+    cma_effect_close_nodes(chain);
+    ma_data_source_node_uninit(&chain->source, &chain->alloc);
+    ma_audio_buffer_ref_uninit(&chain->input);
+    ma_node_graph_uninit(&chain->graph, &chain->alloc);
+    cma_effect_free_chain(chain);
 }

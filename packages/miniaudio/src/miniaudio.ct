@@ -37,6 +37,58 @@ enum Filter : Copy, Clone, Eq, Debug {
     HighPass,
 }
 
+/// A native effect in a linear graph. Frequencies are in Hz, gain is in
+/// decibels, and delay length is in frames (not interleaved samples).
+/// Pass filters take (frequency, order). Notch takes (frequency, Q), and
+/// peak and shelf filters take (frequency, Q, gain). Delay takes (frames,
+/// decay); zero decay produces a pure delay, otherwise echoes attenuate by
+/// the decay factor each pass.
+///
+/// ```
+/// use miniaudio.Effect
+/// let smoothing = Effect.LowPass(1200.0, 2)
+/// assert(if let Effect.LowPass(_, _) = smoothing { true } else { false })
+/// ```
+enum Effect : Copy, Clone, Debug {
+    LowPass(f64, u32),
+    HighPass(f64, u32),
+    BandPass(f64, u32),
+    Notch(f64, f64),
+    Peak(f64, f64, f64),
+    LowShelf(f64, f64, f64),
+    HighShelf(f64, f64, f64),
+    Delay(u32, f64),
+}
+
+Effect {
+    priv fn native_spec(&self): raw.cma_effect_spec {
+        match *self {
+            Effect.LowPass(hz, order) => effect_spec(raw.CMA_FX_LOW_PASS as u32, hz, order),
+            Effect.HighPass(hz, order) => effect_spec(raw.CMA_FX_HIGH_PASS as u32, hz, order),
+            Effect.BandPass(hz, order) => effect_spec(raw.CMA_FX_BAND_PASS as u32, hz, order),
+            Effect.Notch(hz, q) => eq_spec(raw.CMA_FX_NOTCH as u32, hz, q, 0.0),
+            Effect.Peak(hz, q, db) => eq_spec(raw.CMA_FX_PEAK as u32, hz, q, db),
+            Effect.LowShelf(hz, q, db) => eq_spec(raw.CMA_FX_LOW_SHELF as u32, hz, q, db),
+            Effect.HighShelf(hz, q, db) => eq_spec(raw.CMA_FX_HIGH_SHELF as u32, hz, q, db),
+            Effect.Delay(frames, decay) => raw.cma_effect_spec {
+                kind: 8,
+                frequency: 0.0,
+                amount: frames,
+                q: 0.0,
+                gain: decay,
+            },
+        }
+    }
+}
+
+priv fn effect_spec(kind: u32, hz: f64, order: u32): raw.cma_effect_spec {
+    raw.cma_effect_spec { kind, frequency: hz, amount: order, q: 0.0, gain: 0.0 }
+}
+
+priv fn eq_spec(kind: u32, hz: f64, q: f64, db: f64): raw.cma_effect_spec {
+    raw.cma_effect_spec { kind, frequency: hz, amount: 0, q, gain: db }
+}
+
 /// Sample rate, channel count, and owned interleaved float samples.
 ///
 /// ```
@@ -534,6 +586,55 @@ Audio {
         Pcm.new(pcm.rate, pcm.channels, output)
     }
 
+    /// Build a synchronous graph of up to eight effects in signal-flow order.
+    /// No audio device is opened. Reuse the returned graph across PCM blocks
+    /// so filters and delay lines preserve their history.
+    ///
+    /// ```
+    /// use miniaudio.{Audio, AudioError, Effect, EffectChain}
+    /// fn smooth(audio: &Audio): Result<EffectChain, AudioError> {
+    ///     let filters = [Effect.LowPass(1200.0, 2), Effect.Delay(4800, 0.4)]
+    ///     audio.effect_chain(48000, 2, filters[0..2])
+    /// }
+    /// ```
+    fn effect_chain(&self, rate: u32, channels: u32, effects: [Effect]): Result<EffectChain, AudioError> {
+        if !valid_format(channels, rate) {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        if effects.len() > raw.CMA_FX_MAX as usize {
+            return Result.Err(AudioError.Limit)
+        }
+        let mut specs = List<raw.cma_effect_spec>.with_capacity(effects.len())
+        for effect in effects {
+            specs.push(effect.native_spec())
+        }
+        unsafe {
+            let native = self.native.get()
+            let open = native.library.symbol("cma_effect_open").map_err(library_error)? as c fn(
+                u32,
+                u32,
+                CPtr<raw.cma_effect_spec>,
+                u32,
+                CPtr<CPtr<raw.cma_effect_chain>>,
+            ): i32
+            let process = native.library.symbol("cma_effect_process").map_err(library_error)? as EffectProcess
+            let close = native.library.symbol("cma_effect_close").map_err(library_error)? as EffectClose
+            let mut handle = CPtr<raw.cma_effect_chain>.null()
+            let config = if specs.is_empty() {
+                CPtr<raw.cma_effect_spec>.null()
+            } else {
+                (&specs[0]) as CPtr<raw.cma_effect_spec>
+            }
+            native.check(
+                open(rate, channels, config, specs.len() as u32, (&mut handle) as CPtr<CPtr<raw.cma_effect_chain>>),
+            )?
+            if handle.is_null() {
+                return Result.Err(AudioError.Native(-1, "null effect graph handle".to_string()))
+            }
+            Result.Ok(EffectChain { native: self.native.clone(), handle, rate, channels, run_native: process, close })
+        }
+    }
+
     /// Open an owned output stream with an empty, bounded queue. To queue
     /// audio before starting the device, use `stream_prefilled` instead.
     ///
@@ -694,6 +795,97 @@ Playback {
 Playback : Drop {
     fn drop(&mut self) {
         unsafe { (self.native.get().close)(self.handle) }
+    }
+}
+
+priv type EffectProcess = c fn(CPtr<raw.cma_effect_chain>, CPtr<f32>, CPtr<f32>, u64): i32
+priv type EffectClose = c fn(CPtr<raw.cma_effect_chain>)
+
+/// An owned native effect graph with persistent filter and delay state.
+/// Nothing runs on an audio thread; supply and process each block explicitly.
+///
+/// ```
+/// use miniaudio.{AudioError, EffectChain, Pcm}
+/// fn render(graph: &mut EffectChain, dry: &Pcm): Result<Pcm, AudioError> {
+///     graph.process(dry)
+/// }
+/// ```
+struct EffectChain {
+    priv native: Shared<Native>,
+    priv handle: CPtr<raw.cma_effect_chain>,
+    priv rate: u32,
+    priv channels: u32,
+    priv run_native: EffectProcess,
+    priv close: EffectClose,
+}
+
+EffectChain {
+    /// Process a block in the graph's format, allocating an owned result.
+    /// Input samples must be normalized in the range [−1, 1].
+    ///
+    /// ```
+    /// use miniaudio.{AudioError, EffectChain, Pcm}
+    /// fn apply(graph: &mut EffectChain, dry: &Pcm): Result<Pcm, AudioError> {
+    ///     graph.process(dry)
+    /// }
+    /// ```
+    fn process(&mut self, pcm: &Pcm): Result<Pcm, AudioError> {
+        if self.rate != pcm.rate || self.channels != pcm.channels {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        let mut samples = List<f32>.new()
+        samples.resize(pcm.samples.len(), 0.0)
+        self.process_into(pcm.samples.as_slice(), &mut samples)?
+        Result.Ok(Pcm { rate: self.rate, channels: self.channels, samples })
+    }
+
+    /// Process normalized interleaved samples into an equally sized reusable
+    /// output list. Input and output must contain whole frames. Effect gains
+    /// can produce output outside [−1, 1]; this method does not clip it. A
+    /// rejected input leaves state and output untouched. On a native failure
+    /// or nonfinite result, discard the output block and recreate the graph.
+    ///
+    /// ```
+    /// use miniaudio.{AudioError, EffectChain}
+    /// fn apply(graph: &mut EffectChain, input: [f32], output: &mut List<f32>): Result<(), AudioError> {
+    ///     graph.process_into(input, output)
+    /// }
+    /// ```
+    fn process_into(&mut self, input: [f32], output: &mut List<f32>): Result<(), AudioError> {
+        if input.len() > MAX {
+            return Result.Err(AudioError.Limit)
+        }
+        let channels = self.channels as usize
+        if input.len() != output.len() || input.len() % channels != 0 {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        for sample in input {
+            if !(sample >= -1.0 && sample <= 1.0) {
+                return Result.Err(AudioError.InvalidArgument)
+            }
+        }
+        if input.is_empty() {
+            return Result.Ok(())
+        }
+        unsafe {
+            let status = (self.run_native)(
+                self.handle,
+                (&input[0]) as CPtr<f32>,
+                (&mut output[0]) as CPtr<f32>,
+                (input.len() / channels) as u64,
+            )
+            self.native.get().check(status)?
+        }
+        if !finite_samples(output.as_slice()) {
+            return Result.Err(AudioError.Native(-1, "nonfinite effect output".to_string()))
+        }
+        Result.Ok(())
+    }
+}
+
+EffectChain : Drop {
+    fn drop(&mut self) {
+        unsafe { (self.close)(self.handle) }
     }
 }
 

@@ -73,17 +73,17 @@ every native backend or every proposed extension is complete.
 | Issue | Package or fixture | What to verify |
 | --- | --- | --- |
 | #554 | `email` | MIME, implicit TLS and STARTTLS, SMTP auth on loopback, and bounded modern RFC 5322 mailbox and group parsing. Includes typed threading and Reply-To headers. Obsolete routes and raw folded input are rejected. |
-| #555 | `mqtt` | MQTT 3.1.1/5, QoS flows and local TCP, TLS, WS and verified WSS fixtures. Caller-owned checkpoints restore validated in-flight state across restarts, including MQTT 5 request/reply, Will, and subscription metadata. |
+| #555 | `mqtt` | MQTT 3.1.1/5, QoS flows and local TCP, TLS, WS and verified WSS fixtures. Caller-owned checkpoints restore validated in-flight state across restarts, including MQTT 5 request/reply, Will, subscription metadata, and broker-assigned client IDs. |
 | #603 | `db`, `examples/db-migrate` | Typed queries, row decoding, versioned migrations, deterministic snapshots, and compile-time SQL name checking. Aliased joins, bound ON predicates, and portable BETWEEN/IN/LIKE name checks. SQLite is fixture-verified end to end. |
 | #608 | `std.testing`, `test_support` | Reflected input shrinking, full-width saved seed replay, exact model trace replay, and bounded stateful reduction. |
 | #610 | `test_support`, existing snapshot runner | Structured JSON and YAML redaction with file/inline, review and CI modes. |
 | #612 | `tests/stage3_formats` | Structured JSON/TOML/YAML/XML/CSV/INI/CBOR/MessagePack/Bincode round trips; normal tests replay bounded independently written byte fixtures. Scheduled instrumentation is Linux-only and targets structured values. |
 | #614 | `httpmock` | Request matching, exact counts, explicitly forbidden requests, and binary fixtures with atomic no-clobber saves. |
-| #629 | `math.signal` | Stable statistics, extreme finite quantiles and Pearson correlation, NaN handling and forward/inverse real Fourier transforms against independent fixtures. |
+| #629 | `math.signal` | Stable statistics, extreme finite quantiles and Pearson correlation, NaN handling scaled least squares for extreme magnitudes, and forward/inverse real Fourier transforms against independent fixtures. |
 | #1296 | `raylib` | Safe resource lifetime, input/window recreation, and owned PCM16 sound controls, and scoped 3D drawing. Linux Xvfb software-GL and native-header ABI checks passed. |
 | #1297 | `sdl3` | Owned window, rendering, events and audio; text and IME through a Linux dummy driver. Native desktop IME is not verified. |
-| #1298 | `miniaudio` | Native bounded PCM conversion/filters and null-device capture. Linux matched 148 C layout entries and exact teardown in both profiles; the Null teardown also passed AddressSanitizer and LeakSanitizer in Linux CI. The native callback consumes bounded fixed-buffer playback streams and fills underrun silence; arbitrary realtime Carrot closures are not supported. The optional libFLAC bridge was checked for mono/stereo round-trips and finalized STREAMINFO on Linux. |
-| #1299 | `box2d` | Scoped physics world, filtered sensors and rays, typed hinge/slide joints, and native Linux reference fixtures. |
+| #1298 | `miniaudio` | Native bounded PCM conversion/filters and null-device capture. Linux matched 148 C layout entries and exact teardown in both profiles; the Null teardown also passed AddressSanitizer and LeakSanitizer in Linux CI. The native callback consumes bounded fixed-buffer playback streams and fills underrun silence; arbitrary realtime Carrot closures are not supported. Separate caller-thread effect chains preserve filter and delay state across blocks. The optional libFLAC bridge was checked for mono/stereo round-trips and finalized STREAMINFO on Linux. |
+| #1299 | `box2d` | Scoped physics world, filtered sensors and rays, typed hinge/slide joints, impact events, and native Linux reference fixtures. |
 | #1300 | `lua` | Named typed calls, protected tracebacks, and panic containment in explicitly isolated Carrot workers. Native Lua 5.4 debug/release and allocator teardown checked on Linux. |
 | #1301 | `glfw` | Scoped native resources, a Vulkan surface exercised with Linux Xvfb/lavapipe and validation enabled, and explicit OpenGL contexts checked with pixel readback on Xvfb/Mesa. |
 | #1302 | `units` | Defined SI dimensions, named-scale conversion, exact parse/format tests, and dimension compile errors. |
@@ -94,7 +94,7 @@ every native backend or every proposed extension is complete.
 | #1307 | `charts` | Fixed SVG goldens, narrow/extreme domains, and bounded legend layout. |
 | #1308 | `cron` | Clock-driven scheduling, exact offset regimes and DST overlap/gap tests. |
 | #1310 | `geo` | WGS84 and explicit spherical distances, antimeridian and shared-zone UTM projection against PROJ fixtures. |
-| #1311 | `jsonrpc` | Bounded batches, atomic client-side preparation, and real stdio framing, errors, truncation and notification-only silence. |
+| #1311 | `jsonrpc` | Bounded batches, atomic client-side preparation, real stdio and same-process Linux pipe framing, errors, truncation, and notification-only silence. |
 | #1312 | `state_machine` | Typed transitions, stable escaped DOT and compile-time exhaustiveness. |
 | #1313 | `color` | Modern literal CSS color spaces, independent reference controls, and linear-light composition and contrast on a known canvas. |
 | #1344 | `iouring` | Owned positional, vectored and fixed buffers, TCP accept/connect/send/receive and message I/O, directory-relative open/statx, sparse registered file tables with direct OPEN/CLOSE and single-shot polling, eventfd detach, linked timers and cancellation, optional SQPOLL, and a single-CQE unsafe escape hatch. The development container denied ring setup; Linux GitHub Actions passed all 45 tests in both profiles without live-policy skips, including IPv6, SQPOLL, and cooperative eventfd waits. |
