@@ -1,8 +1,6 @@
-/* Keep the software render stack resident until LSan scans its global roots.
- * On split Mesa installations swrast_dri.so is a DRI loader stub, not the
- * Gallium implementation. Pin the GLX vendor library as well: its dependency
- * on Gallium keeps the real software driver mapped across GLFW termination.
- * These are only test process lifetimes, not an LSan suppression.
+/* Keep the already-active Mesa software driver resident until LSan scans its
+ * global roots. Do not load either library at program startup: GLVND must
+ * choose and initialize its vendor through the normal GLX handshake first.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -12,14 +10,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-static void pin_module(const char *role, const char *path) {
-    void *handle = dlopen(path, RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
-    if (handle == NULL) {
-        fprintf(stderr, "Could not pin Mesa %s %s: %s\n", role, path, dlerror());
-        _Exit(125);
-    }
-    /* RTLD_NODELETE retains the mapping and its dependencies, not the handle. */
+static int pin_loaded_module(const char *path) {
+    void *handle = dlopen(path, RTLD_NOLOAD | RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
+    if (handle == NULL) return 0;
+    /* RTLD_NODELETE retains the mapping and dependencies, not this handle. */
     dlclose(handle);
+    return 1;
 }
 
 static int report_driver_text(struct dl_phdr_info *module, size_t size, void *unused) {
@@ -45,14 +41,24 @@ static int report_driver_text(struct dl_phdr_info *module, size_t size, void *un
     return 0;
 }
 
-__attribute__((constructor))
-static void pin_mesa_dri(void) {
+/* Called by the fixtures only after InitWindow succeeded. The GLX vendor
+ * has the real Gallium implementation as a dependency even on distributions
+ * where the DRI path names only a thin loader. */
+void carrot_test_pin_active_mesa(void) {
     const char *path = getenv("CARROT_TEST_MESA_DRI");
     if (path == NULL || path[0] != '/') {
         fputs("Mesa DRI pin requires an absolute driver path\n", stderr);
         _Exit(125);
     }
-    pin_module("DRI", path);
-    pin_module("GLX vendor", "libGLX_mesa.so.0");
+    if (!pin_loaded_module("libGLX_mesa.so.0")) {
+        fputs("Mesa GLX vendor was not loaded after window initialization\n", stderr);
+        _Exit(125);
+    }
+    /* Some Mesa builds load Gallium through the vendor without opening the DRI
+     * stub. In that case there is no stub to retain and we must not load it. */
+    if (!pin_loaded_module(path)) {
+        fputs("Mesa DRI path was not loaded; retained the active GLX vendor instead\n", stderr);
+    }
     dl_iterate_phdr(report_driver_text, NULL);
+    fputs("Mesa software driver retained after window initialization\n", stderr);
 }

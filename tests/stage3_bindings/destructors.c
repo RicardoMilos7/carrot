@@ -80,9 +80,27 @@ __attribute__((destructor)) static void audit(void) {
     fputs("PASS GLFW: exactly one native destroy per window\n", stderr);
 }
 
-#elif defined(AUDIT_RAYLIB_HEADLESS) || defined(AUDIT_RAYLIB_WINDOW)
+#elif defined(AUDIT_RAYLIB_HEADLESS) || defined(AUDIT_RAYLIB_WINDOW) || defined(AUDIT_RAYLIB_MESA)
 #include <raylib.h>
 #include <stdbool.h>
+#include "mesa_active_pin.h"
+
+static void pin_ready_raylib_window(void) {
+    if (getenv("CARROT_TEST_MESA_DRI") == NULL) return;
+    LOOKUP(bool, IsWindowReady, (void));
+    REQUIRE(next());
+    pin_mesa_after_test_window();
+}
+
+#ifdef AUDIT_RAYLIB_MESA
+/* The scene uses normal native drawing and cleanup without the hidden
+ * fixture's fixed destructor counts. Only initialization is intercepted. */
+void InitWindow(int width, int height, const char* title) {
+    LOOKUP(void, InitWindow, (int, int, const char*));
+    next(width, height, title);
+    pin_ready_raylib_window();
+}
+#else
 static unsigned windows, window_closes, textures, texture_closes, images, image_closes;
 static unsigned inside_window_backend;
 static void* live_image;
@@ -163,6 +181,7 @@ void InitWindow(int width, int height, const char* title) {
     inside_window_backend++;
     next(width, height, title);
     inside_window_backend--;
+    pin_ready_raylib_window();
     windows++;
 }
 void CloseWindow(void) {
@@ -207,6 +226,7 @@ __attribute__((destructor)) static void audit(void) {
 #endif
 }
 
+#endif /* AUDIT_RAYLIB_MESA */
 #else
 #error "select a native fixture with AUDIT_SDL3, AUDIT_GLFW, or AUDIT_RAYLIB_*"
 #endif

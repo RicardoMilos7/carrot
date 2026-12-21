@@ -267,6 +267,22 @@ def run_raylib_softpipe(argv, *, cwd, env, contexts):
             renderers.append(line.split("Renderer:", 1)[1].strip())
     if renderers != ["softpipe"] * contexts:
         raise ValueError(f"{Path(argv[0]).name} expected {contexts} softpipe contexts, got {renderers!r}")
+    retained = result.stderr.splitlines().count("Mesa software driver retained after window initialization")
+    if retained != contexts:
+        raise ValueError(f"{Path(argv[0]).name} expected {contexts} post-init Mesa retentions, got {retained}")
+
+
+def run_raylib_display_checks(checks):
+    failures = []
+    for label, check in checks:
+        try:
+            print(f"Raylib display check: {label}", flush=True)
+            check()
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"Raylib display check failed ({label}): {error}", file=sys.stderr, flush=True)
+            failures.append(label)
+    if failures:
+        raise ValueError("raylib display checks failed: " + ", ".join(failures))
 
 
 def destructor_provider(cc, cflags, tag, library, include, work):
@@ -298,6 +314,8 @@ def verify_runtime(name, include, library, link_lib, cc, msvc, args, carrot, wor
         provider = library
         if args.audit_destructors and audit is not None:
             provider = destructor_provider(cc, args.cflag, audit, library, include, work)
+        elif softpipe_contexts is not None:
+            provider = destructor_provider(cc, args.cflag, "RAYLIB_MESA", library, include, work)
         binary = work / (name + "-" + example + EXE)
         run([carrot, "build", "--offline", "-j1", *profile, *flags,
              package / "examples" / (example + ".ct"), "-o", binary], cwd=work, env=process_env)
@@ -330,23 +348,38 @@ def verify_runtime(name, include, library, link_lib, cc, msvc, args, carrot, wor
                 raise ValueError(f"the upstream raylib {expected} differs from the committed fixture")
         fixture("headless", output, crop, audit="RAYLIB_HEADLESS")
         if args.raylib_display:
+            checks = []
             display_env = process_env
-            if args.raylib_mesa_dri:
+            strict = args.raylib_mesa_dri is not None
+            if strict:
                 display_env = raylib_mesa_env(cc, args.cflag, args.raylib_mesa_dri, work, process_env)
-                # Prove a real application leak is still reported when Mesa is pinned.
-                verify_leak_detection(work, display_env)
-                # Exercise the same GL lifetimes with upstream C, without the
-                # Carrot wrapper or destructor interposer.
-                sanitizer_cc = executable(env.get("CARROT_CC", "clang"))
-                oracle = work / "raylib-window-reference"
-                c_link(sanitizer_cc, False, [*args.cflag, "-g", "-fsanitize=leak"],
-                       package / "tests/window_reference.c", include, link_lib, oracle, work)
-                verify_raylib_image_leak_detection(oracle, cwd=work, env=display_env)
-                run_raylib_softpipe([oracle], cwd=work, env=display_env, contexts=2)
-            fixture("hidden", audit="RAYLIB_WINDOW", run_env=display_env,
-                    softpipe_contexts=2 if args.raylib_mesa_dri else None)
-            fixture("scene", package / "tests/triangle.obj", run_env=display_env,
-                    softpipe_contexts=1 if args.raylib_mesa_dri else None)
+
+                def c_display_check():
+                    # Independently linked upstream C; no Carrot or destructor
+                    # interposer. The control explicitly retains loaded Mesa.
+                    sanitizer_cc = executable(env.get("CARROT_CC", "clang"))
+                    oracle = work / "raylib-window-reference"
+                    c_link(sanitizer_cc, False, [*args.cflag, "-g", "-fsanitize=leak"],
+                           package / "tests/window_reference.c", include, link_lib, oracle, work)
+                    run_raylib_display_checks([
+                        ("intentional native image leak", lambda: verify_raylib_image_leak_detection(
+                            oracle, cwd=work, env=display_env)),
+                        ("independent C windows", lambda: run_raylib_softpipe(
+                            [oracle], cwd=work, env=display_env, contexts=2)),
+                    ])
+
+                checks += [
+                    ("intentional Carrot allocation leak", lambda: verify_leak_detection(work, display_env)),
+                    ("native C control", c_display_check),
+                ]
+            checks += [
+                ("Carrot hidden windows", lambda: fixture(
+                    "hidden", audit="RAYLIB_WINDOW", run_env=display_env, softpipe_contexts=2 if strict else None)),
+                ("Carrot 3D scene", lambda: fixture(
+                    "scene", package / "tests/triangle.obj", run_env=display_env,
+                    softpipe_contexts=1 if strict else None)),
+            ]
+            run_raylib_display_checks(checks)
         else:
             print("NOT RUN raylib window/texture ownership: supply --raylib-display on an authorized display.")
     elif name == "sdl3":

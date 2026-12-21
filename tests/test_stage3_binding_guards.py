@@ -16,6 +16,7 @@ from check_stage3_bindings import (
     assert_native_windows,
     c_link,
     pe_machine,
+    run_raylib_display_checks,
     run_raylib_softpipe,
     runtime_env,
     sanitizer_settings,
@@ -162,9 +163,10 @@ class NativeLinkGuard(unittest.TestCase):
 
 
 class RaylibRendererGuard(unittest.TestCase):
-    def run_with_output(self, renderers, status=0, stderr=""):
+    def run_with_output(self, renderers, status=0, stderr="", retentions=2):
         argv = [Path("raylib-window-reference")]
         log = "".join(f"INFO:     > Renderer: {renderer}\n" for renderer in renderers)
+        stderr += "Mesa software driver retained after window initialization\n" * retentions
         completed = CompletedProcess(argv, status, log, stderr)
         with patch("check_stage3_bindings.run", return_value=completed) as run:
             run_raylib_softpipe(argv, cwd=Path("."), env={}, contexts=2)
@@ -177,12 +179,31 @@ class RaylibRendererGuard(unittest.TestCase):
                 with self.subTest(renderers=renderers), self.assertRaisesRegex(ValueError, "expected 2 softpipe"):
                     self.run_with_output(renderers)
 
+    def test_every_rendered_context_must_retain_mesa_after_initialization(self):
+        with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            with self.assertRaisesRegex(ValueError, "expected 2 post-init Mesa retentions, got 1"):
+                self.run_with_output(["softpipe", "softpipe"], retentions=1)
+
     def test_real_upstream_leak_output_still_fails_with_expected_renderer(self):
         report = "LeakSanitizer: detected memory leaks\n"
         with redirect_stdout(StringIO()), redirect_stderr(StringIO()) as errors:
             with self.assertRaisesRegex(ValueError, "failed with status 23"):
                 self.run_with_output(["softpipe", "softpipe"], 23, report)
         self.assertIn(report, errors.getvalue())
+
+class RaylibDisplayCheckGuard(unittest.TestCase):
+    def test_c_and_carrot_failures_are_reported_without_hiding_other_checks(self):
+        c = Mock(side_effect=ValueError("native leak"))
+        hidden = Mock()
+        scene = Mock(side_effect=ValueError("scene leak"))
+        with redirect_stdout(StringIO()), redirect_stderr(StringIO()) as errors:
+            with self.assertRaisesRegex(ValueError, "C control, Carrot scene"):
+                run_raylib_display_checks([("C control", c), ("Carrot hidden", hidden), ("Carrot scene", scene)])
+        for check in (c, hidden, scene):
+            check.assert_called_once_with()
+        self.assertIn("native leak", errors.getvalue())
+        self.assertIn("scene leak", errors.getvalue())
+
 
 class RaylibImageLeakGuard(unittest.TestCase):
     def test_pinned_process_must_report_the_expected_package_allocation(self):

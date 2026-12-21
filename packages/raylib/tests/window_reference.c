@@ -1,7 +1,13 @@
 // Exercise hidden-window recreation through upstream raylib, not Carrot.
+#if defined(__linux__)
+#define _GNU_SOURCE
+#endif
 #include <assert.h>
 #include <raylib.h>
 #include <string.h>
+#if defined(__linux__)
+#include "../../../tests/stage3_bindings/mesa_active_pin.h"
+#endif
 
 static void deliberately_leak_image(void) {
     Image image = GenImageColor(17, 17, RAYWHITE);
@@ -24,6 +30,9 @@ int main(int argc, char **argv) {
         SetConfigFlags(FLAG_WINDOW_HIDDEN);
         InitWindow(160, 90, "Native raylib lifetime reference");
         assert(IsWindowReady());
+#if defined(__linux__)
+        pin_mesa_after_test_window();
+#endif
 
         Texture2D texture = LoadTextureFromImage(image);
         assert(IsTextureValid(texture));
