@@ -689,10 +689,10 @@ jobs:
       - name: Check the audio package
         if: matrix.part == 'tools-pkg-native'
         run: target/carrot_test_driver check_audio
-      - name: Check miniaudio configuration ABI and available native teardown fixtures
+      - name: Check miniaudio configuration ABI and Null teardown with ASan and LSan
         if: matrix.part == 'tools-pkg-native'
         timeout-minutes: 10
-        run: python tests/check_miniaudio.py
+        run: python tests/check_miniaudio.py --sanitize address-leak
       - name: Check recorded USB descriptors and supported synthetic libusb transport
         if: matrix.part == 'tools-pkg-native'
         timeout-minutes: 8

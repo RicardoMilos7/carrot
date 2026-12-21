@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import urllib.request
 
@@ -20,7 +21,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--carrot", type=Path, default=ROOT / "target" / "ci" / ("carrot.exe" if os.name == "nt" else "carrot"))
     parser.add_argument("--header", type=Path, help="use a local copy of the exact upstream header instead of downloading")
+    parser.add_argument("--sanitize", choices=("address", "address-leak"),
+                        help="also instrument the real Null teardown on Linux (address-leak requires both runtimes)")
     args = parser.parse_args()
+    if args.sanitize and sys.platform != "linux":
+        parser.error("--sanitize requires a Linux host with Clang and compiler-rt")
     carrot = str(args.carrot.resolve())
     with tempfile.TemporaryDirectory(prefix="carrot-miniaudio-") as work:
         scratch = Path(work)
@@ -37,10 +42,10 @@ def main():
         env = os.environ | {"CARROT": carrot, "CARROT_PACKAGES": str(ROOT / "packages"),
                             "CARROT_TARGET_DIR": str(scratch / "target")}
         if os.name != "nt":
-            subprocess.run(
-                ["bash", "packages/miniaudio/tests/verify_native.sh", str(header)],
-                cwd=ROOT, env=env, check=True, timeout=500,
-            )
+            command = ["bash", "packages/miniaudio/tests/verify_native.sh"]
+            if args.sanitize:
+                command += ["--sanitize", args.sanitize]
+            subprocess.run([*command, str(header)], cwd=ROOT, env=env, check=True, timeout=500)
             return
         compiler = shutil.which("clang") or r"C:\llvm\bin\clang.exe"
         native = scratch / "layout-c.exe"

@@ -105,7 +105,21 @@ int libusb_reset_device(void *h) { return h == &handle ? 0 : -4; }
 int libusb_clear_halt(void *h, uint8_t ep) { return h == &handle && (ep & 15) == 1 ? 0 : -2; }
 int libusb_control_transfer(void *h, uint8_t type, uint8_t req, uint16_t value, uint16_t idx, uint8_t *out, uint16_t len, uint32_t timeout) {
     if (h != &handle || timeout == 0) return -2;
-    if (req != 6 || (value >> 8) != 3 || !(type & 128) || idx != 0x0409 || len < 4) return -9;
+    if (req != 6 || type != 0x80) return -9;
+    if (value == 0x0100 && idx == 0 && len == 18) {
+        const uint8_t raw[] = {18, 1, 0, 2, 0, 0, 0, 64, 0xfe, 0xca,
+                               0x0d, 0xf0, 2, 1, 1, 2, 3, 1};
+        memcpy(out, raw, sizeof(raw));
+        return sizeof(raw);
+    }
+    if ((value == 0x0200 || value == 0x0201) && idx == 0 && (len == 9 || len == 18)) {
+        const uint8_t raw[] = {9, 2, 18, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 0, 0xff, 0, 0, 0};
+        memcpy(out, raw, len);
+        // A changed configuration between header and body must not be used.
+        if (value == 0x0201 && len > 9) out[5] = 2;
+        return len;
+    }
+    if ((value >> 8) != 3 || idx != 0x0409 || len < 4) return -9;
     out[0] = 4; out[1] = 3; out[2] = 'Z'; out[3] = 0;
     return 4;
 }

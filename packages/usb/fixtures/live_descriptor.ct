@@ -1,5 +1,5 @@
 //! Opt-in, read-only smoke test for one explicitly selected USB test device.
-use usb.{Context, Control}
+use usb.Context
 
 priv fn hex_id(text: str): Option<u16> {
     if text.len() != 4 {
@@ -36,22 +36,13 @@ fn main(): Result<()> {
     let mut device = context.open_device(target)?
     // Only the standard, device-recipient GET_DESCRIPTOR request. No
     // configurations, claims, driver changes, resets, or output transfers.
-    let setup = Control { request_type: 0, request: 6, value: 1 << 8, index: 0 }
-    let raw = device.control_in(setup, 18, 1000)?
-    let decoded = usb.parse_device_descriptor(raw.as_slice())?
+    let decoded = device.device_descriptor(1000)?
     assert_eq(decoded.vendor_id, vendor)
     assert_eq(decoded.product_id, product)
     assert_eq(decoded.configurations, target.descriptor.configurations)
     if decoded.configurations > 0 {
-        let setup = Control { request_type: 0, request: 6, value: 2 << 8, index: 0 }
-        let header = device.control_in(setup, 9, 1000)?
-        assert_eq(header.len(), 9)
-        let total = (header[2] as u16) | ((header[3] as u16) << 8)
-        assert(total >= 9 && total <= 16384, "invalid or oversized USB configuration")
-        let bytes = device.control_in(setup, total, 1000)?
-        assert_eq(bytes.len(), total as usize)
-        let _ = usb.parse_configuration(bytes.as_slice())?
-        println("USB device and configuration descriptors verified ({} bytes)", bytes.len())
+        let config = device.configuration_descriptor(0, 1000)?
+        println("USB device and configuration descriptors verified ({} interface records)", config.interfaces.len())
     } else {
         println("USB device descriptor verified; no configurations reported")
     }

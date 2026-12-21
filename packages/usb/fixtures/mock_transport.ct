@@ -11,6 +11,11 @@ fn main(): Result<()> {
     assert_eq(devices.len(), 1)
     assert_eq((devices[0].bus, devices[0].address, devices[0].descriptor.vendor_id), (1, 2, 0xcafe))
     let mut handle = ctx.open_by_ids(0xcafe, 0xf00d)?
+    assert_eq(handle.device_descriptor(20)?, devices[0].descriptor)
+    let config = handle.configuration_descriptor(0, 20)?
+    assert_eq(config.value, 1)
+    assert_eq(config.interfaces.len(), 1)
+    assert(handle.configuration_descriptor(1, 20).err().unwrap() == usb.UsbError.BadDescriptor)
     handle.configure(1)?
     handle.claim(0)?
     handle.alternate(0, 1)?

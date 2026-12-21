@@ -892,6 +892,50 @@ DeviceHandle {
         count_result(actual, length)
     }
 
+    /// Read the standard device descriptor without claiming an interface.
+    /// ```
+    /// # use usb
+    /// fn read(device: &mut usb.DeviceHandle): Result<usb.DeviceDescriptor, usb.UsbError> {
+    ///     device.device_descriptor(500)
+    /// }
+    /// ```
+    fn device_descriptor(&mut self, timeout_ms: u32): Result<DeviceDescriptor, UsbError> {
+        let setup = Control { request_type: 0, request: 6, value: 0x0100, index: 0 }
+        let bytes = self.control_in(setup, 18, timeout_ms)?
+        parse_device_descriptor(bytes.as_slice())
+    }
+
+    /// Read a zero-based configuration descriptor and its interface tree.
+    /// This does not select the configuration. The timeout applies to each of
+    /// the two reads. The full response is limited to 16 KiB.
+    /// ```
+    /// # use usb
+    /// fn read(device: &mut usb.DeviceHandle): Result<usb.Configuration, usb.UsbError> {
+    ///     device.configuration_descriptor(0, 500)
+    /// }
+    /// ```
+    fn configuration_descriptor(&mut self, index: u8, timeout_ms: u32): Result<Configuration, UsbError> {
+        let setup = Control { request_type: 0, request: 6, value: 0x0200 | index as u16, index: 0 }
+        let header = self.control_in(setup, 9, timeout_ms)?
+        if header.len() != 9 || header[0] != 9 || header[1] != 2 {
+            return Result.Err(UsbError.BadDescriptor)
+        }
+        let length = word(header.as_slice(), 2)
+        if length < 9 || length > 16384 {
+            return Result.Err(UsbError.BadDescriptor)
+        }
+        let bytes = self.control_in(setup, length, timeout_ms)?
+        if bytes.len() != length as usize {
+            return Result.Err(UsbError.BadDescriptor)
+        }
+        for i in 0..header.len() {
+            if bytes[i] != header[i] {
+                return Result.Err(UsbError.BadDescriptor)
+            }
+        }
+        parse_configuration(bytes.as_slice())
+    }
+
     /// Read and decode an indexed string descriptor.
     ///
     /// ```

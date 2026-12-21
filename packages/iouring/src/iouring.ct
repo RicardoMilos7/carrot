@@ -275,6 +275,18 @@ priv fn errno(): i32 {
     }
 }
 
+priv fn connected_nonblocking(fd: i32): Result<(), RingError> {
+    if os == Os.Linux {
+        // The freshly created socket has no other mutable status flags.
+        if unsafe { fcntl(fd, 4, 0x800) } < 0 { // F_SETFL, O_NONBLOCK.
+            return Result.Err(RingError.Kernel(errno()))
+        }
+        Result.Ok(())
+    } else {
+        Result.Err(RingError.Unsupported)
+    }
+}
+
 priv fn connect_map(fd: i32, size: usize, offset: i64): Result<Mapping, RingError> {
     if os == Os.Linux {
         let pointer = unsafe { mmap(CPtr.null(), size, 3, 1, fd, offset) }
@@ -1130,6 +1142,55 @@ Ring {
         Option.None
     }
 
+    /// Queue a positioned read through a registered file slot. The
+    /// completion owns only the bytes read, not the registered file.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn read(ring: &mut iouring.Ring): Result<(), iouring.RingError> {
+    ///     ring.read_at_registered(262, 0, 128, 40)
+    /// }
+    /// ```
+    fn read_at_registered(&mut self, key: u64, index: usize, offset: u64, length: usize): Result<(), RingError> {
+        self.check_registered_slot(index)?
+        self.check_payload(offset, length)?
+        let entry = submission(key, 22, index as i32, FLAG_FIXED_FILE, 0, 0)
+        self.queue_payload(entry, offset, Payload { reading: true, bytes: payload_bytes(length) })
+    }
+
+    /// Queue a positioned read into an initialized owned buffer using a
+    /// registered file slot. Its length is the maximum read size.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn read(ring: &mut iouring.Ring, bytes: List<u8>): Result<(), iouring.RingError> {
+    ///     ring.read_into_at_registered(263, 0, 128, bytes)
+    /// }
+    /// ```
+    fn read_into_at_registered(&mut self, key: u64, index: usize, offset: u64, bytes: List<u8>): Result<(), RingError> {
+        self.check_registered_slot(index)?
+        self.check_payload(offset, bytes.len())?
+        let entry = submission(key, 22, index as i32, FLAG_FIXED_FILE, 0, 0)
+        self.queue_payload(entry, offset, Payload { reading: true, bytes })
+    }
+
+    /// Queue a positioned write through a registered file slot. Its
+    /// completion returns the original owned buffer. The caller must not
+    /// use append mode when it needs absolute positioning.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn write(ring: &mut iouring.Ring, bytes: List<u8>): Result<(), iouring.RingError> {
+    ///     ring.write_at_registered(264, 0, 128, bytes)
+    /// }
+    /// ```
+    fn write_at_registered(&mut self, key: u64, index: usize, offset: u64, bytes: List<u8>): Result<(), RingError> {
+        self.check_registered_slot(index)?
+        self.check_payload(offset, bytes.len())?
+        let entry = submission(key, 23, index as i32, FLAG_FIXED_FILE, 0, 0)
+        self.queue_payload(entry, offset, Payload { reading: false, bytes })
+    }
+
     /// Queue a positional vectored read. Each supplied initialized list is
     /// owned until completion and its current length is the segment limit.
     /// A short read trims the final partial segment and empties unused ones.
@@ -1168,15 +1229,64 @@ Ring {
         buffers: List<List<u8>>,
         reading: bool,
     ): Result<(), RingError> {
+        let descriptor = file.as_raw_fd() as i32
+        self.stage_vectored(key, descriptor, 0, offset, buffers, reading)?
+        let _ = self.files.insert(key, file)
+        Result.Ok(())
+    }
+
+    /// Queue a positioned vectored read through a registered file slot.
+    /// Returned segments belong to the completion; the file table stays
+    /// registered.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn gather(ring: &mut iouring.Ring, parts: List<List<u8>>) {
+    ///     let _ = ring.readv_at_registered(260, 0, 100, parts)
+    /// }
+    /// ```
+    fn readv_at_registered(&mut self, key: u64, index: usize, offset: u64, buffers: List<List<u8>>): Result<
+        (),
+        RingError,
+    > {
+        self.check_registered_slot(index)?
+        self.stage_vectored(key, index as i32, FLAG_FIXED_FILE, offset, buffers, true)
+    }
+
+    /// Queue a positioned vectored write through a registered file
+    /// slot. Completion returns the unchanged segments, not a file owner.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn scatter(ring: &mut iouring.Ring, parts: List<List<u8>>) {
+    ///     let _ = ring.writev_at_registered(261, 0, 50, parts)
+    /// }
+    /// ```
+    fn writev_at_registered(&mut self, key: u64, index: usize, offset: u64, buffers: List<List<u8>>): Result<
+        (),
+        RingError,
+    > {
+        self.check_registered_slot(index)?
+        self.stage_vectored(key, index as i32, FLAG_FIXED_FILE, offset, buffers, false)
+    }
+
+    priv fn stage_vectored(
+        &mut self,
+        key: u64,
+        descriptor: i32,
+        flags: u8,
+        offset: u64,
+        buffers: List<List<u8>>,
+        reading: bool,
+    ): Result<(), RingError> {
         let request = self.make_vectored(offset, buffers, reading)?
         let address = unsafe { (&request.iovecs[0]) as CPtr<UserIovec> as usize as u64 }
         let opcode: u8 = if reading { 1 } else { 2 }
-        let mut sqe = submission(key, opcode, file.as_raw_fd() as i32, 0, address, 0)
+        let mut sqe = submission(key, opcode, descriptor, flags, address, 0)
         sqe.offset = offset
         sqe.length = request.iovecs.len() as u32
         self.queue_sqe(sqe)?
         self.retain_vectored(key, request)
-        let _ = self.files.insert(key, file)
         Result.Ok(())
     }
 
@@ -1418,8 +1528,11 @@ Ring {
         RingError,
     > {
         if os == Os.Linux {
-            // SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_TCP.
-            let value = unsafe { socket(family, 1 | 0x80800, 6) }
+            // Older kernels only retry EINPROGRESS when their initial
+            // attempt is forced nonblocking, so preserve blocking mode
+            // for the kernel worker's retry. The app still never calls connect.
+            // SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP.
+            let value = unsafe { socket(family, 1 | 0x80000, 6) }
             if value < 0 {
                 return Result.Err(RingError.Kernel(errno()))
             }
@@ -1710,6 +1823,7 @@ Ring {
         } else if let Option.Some(request) = self.connecting.remove(&value.data) {
             let mut connection = request
             if value.result == 0 {
+                connected_nonblocking(connection.socket.value)?
                 let owner = unsafe { TcpStream.adopt_linux_connected(connection.socket.value as i64) }
                 match owner {
                     Result.Ok(connected) => {
@@ -2166,23 +2280,71 @@ Ring {
         self.fixed_at(key, file, slot, offset, count, 5)
     }
 
+    /// Queue a read through a registered file and into a registered
+    /// buffer. The buffer slot remains inaccessible until completion.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn read(ring: &mut iouring.Ring): Result<(), iouring.RingError> {
+    ///     ring.read_fixed_at_registered(265, 0, 0, 16, 8)
+    /// }
+    /// ```
+    fn read_fixed_at_registered(&mut self, key: u64, index: usize, slot: u16, offset: u64, count: usize): Result<
+        (),
+        RingError,
+    > {
+        self.check_registered_slot(index)?
+        self.stage_fixed(key, index as i32, slot, offset, count, 4, FLAG_FIXED_FILE)
+    }
+
+    /// Queue a write through a registered file from a registered
+    /// buffer. The buffer slot remains inaccessible until completion.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn write(ring: &mut iouring.Ring): Result<(), iouring.RingError> {
+    ///     ring.write_fixed_at_registered(266, 0, 0, 16, 8)
+    /// }
+    /// ```
+    fn write_fixed_at_registered(&mut self, key: u64, index: usize, slot: u16, offset: u64, count: usize): Result<
+        (),
+        RingError,
+    > {
+        self.check_registered_slot(index)?
+        self.stage_fixed(key, index as i32, slot, offset, count, 5, FLAG_FIXED_FILE)
+    }
+
     priv fn fixed_at(&mut self, key: u64, file: File, slot: u16, offset: u64, count: usize, opcode: u8): Result<
         (),
         RingError,
     > {
+        self.stage_fixed(key, file.as_raw_fd() as i32, slot, offset, count, opcode, 0)?
+        let _ = self.files.insert(key, file)
+        Result.Ok(())
+    }
+
+    priv fn stage_fixed(
+        &mut self,
+        key: u64,
+        descriptor: i32,
+        slot: u16,
+        offset: u64,
+        count: usize,
+        opcode: u8,
+        flags: u8,
+    ): Result<(), RingError> {
         self.check_fixed(slot, count)?
         if count == 0 || offset > (i64.MAX as u64) - count as u64 {
             return Result.Err(RingError.BadRange)
         }
         let address = unsafe { (&mut self.fixed_buffers[slot as usize][0]) as CPtr<u8> as usize as u64 }
-        let mut sqe = submission(key, opcode, file.as_raw_fd() as i32, 0, address, 0)
+        let mut sqe = submission(key, opcode, descriptor, flags, address, 0)
         sqe.offset = offset
         sqe.length = count as u32
         sqe.index = slot
         self.queue_sqe(sqe)?
         self.fixed_busy.insert(slot)
         let _ = self.fixed_active.insert(key, (slot, count))
-        let _ = self.files.insert(key, file)
         Result.Ok(())
     }
 
@@ -3419,7 +3581,7 @@ test "io_uring CONNECT encodes a real IPv4 socket address and hands its owner ba
         let entry = unsafe { *(ring.entries.pointer as CPtr<Sqe>) }
         assert_eq((entry.opcode, entry.offset, entry.length), (16, 16, 0))?
         assert(unsafe { fcntl(entry.fd, 1) & 1 != 0 })? // FD_CLOEXEC
-        assert(unsafe { fcntl(entry.fd, 3) & 0x800 != 0 })? // O_NONBLOCK
+        assert(unsafe { fcntl(entry.fd, 3) & 0x800 == 0 })? // Kernel connects before O_NONBLOCK.
         let result = unsafe { connect(entry.fd, entry.address as usize as CPtr<LinuxSockAddrV4>, entry.offset as u32) }
         assert(result == 0 || errno() == 115)? // EINPROGRESS
         let _ = wait_ready(listener.as_raw_fd(), Interest.Readable, Option.Some(Duration.from_secs(1)))?
@@ -3428,6 +3590,7 @@ test "io_uring CONNECT encodes a real IPv4 socket address and hands its owner ba
         let connected = ring.pop()?.unwrap()
         let mut client = connected.stream.unwrap()
         assert_eq(client.as_raw_fd(), entry.fd as i64)?
+        assert(unsafe { fcntl(entry.fd, 3) & 0x800 != 0 })? // O_NONBLOCK.
         assert_eq(client.peer_addr()?, endpoint)?
         client.write_all("x".as_bytes())?
         let mut bytes = List<u8>.new()
@@ -4073,5 +4236,83 @@ test "live Linux io_uring typed link cancels its successor and drain waits for b
         assert_eq((failed.user_data, failed.result), (257, -2))?
         assert_eq((cancelled.user_data, cancelled.result), (258, -125))?
         assert_eq((third.user_data, third.result), (259, 0))?
+    }
+}
+
+test "io_uring registered file payloads encode table indexes and preserve their independent owners" {
+    if os == Os.Linux {
+        let mut ring = test_ring()
+        ring.registered = 3
+        ring.fixed_buffers.push(payload_bytes(16))
+        assert(ring.read_at_registered(267, 3, 0, 1).err() == Option.Some(RingError.BadSize))?
+        ring.read_at_registered(267, 1, 16, 3)?
+        ring.readv_at_registered(268, 2, 32, test_vectors())?
+        ring.read_fixed_at_registered(269, 0, 0, 64, 4)?
+        assert(ring.close_registered(270, 2).err() == Option.Some(RingError.QueueFull))?
+        assert(ring.write_fixed_at_registered(270, 0, 0, 64, 4).err() == Option.Some(RingError.BufferBusy))?
+        unsafe {
+            let entries = ring.entries.pointer as CPtr<Sqe>
+            let plain = *entries
+            let vectors = *(entries + 1)
+            let fixed = *(entries + 2)
+            assert_eq((plain.opcode, plain.flags, plain.fd), (22, 1, 1))?
+            assert_eq((plain.offset, plain.length), (16, 3))?
+            assert_eq((vectors.opcode, vectors.flags, vectors.fd), (1, 1, 2))?
+            assert_eq((vectors.offset, vectors.length), (32, 3))?
+            assert_eq((fixed.opcode, fixed.flags, fixed.fd), (4, 1, 0))?
+            assert_eq((fixed.offset, fixed.length, fixed.index), (64, 4, 0))?
+            *((plain.address as usize as CPtr<u8>) + 0) = 75
+        }
+        complete_mock(&ring, 0, 267, 1)
+        complete_mock(&ring, 1, 268, 3)
+        complete_mock(&ring, 2, 269, 4)
+        let simple = ring.pop()?.unwrap()
+        assert(simple.file.is_none())?
+        assert_eq(simple.buffer.unwrap().to_text()?.as_str(), "K")?
+        let vector = ring.pop()?.unwrap()
+        assert(vector.file.is_none())?
+        let parts = vector.buffers.unwrap()
+        assert_eq((parts[0].len(), parts[1].len(), parts[2].len()), (2, 1, 0))?
+        let fixed = ring.pop()?.unwrap()
+        assert(fixed.file.is_none())?
+        assert_eq(fixed.fixed_slot, Option.Some(0))?
+        ring.fill_registered_buffer(0, "abcd".as_bytes())?
+    }
+}
+
+test "live Linux io_uring registered files support positioned vectors and reusable byte buffers" {
+    if os == Os.Linux {
+        let mut ring = match Ring.new(8) {
+            Result.Ok(open) => open,
+            Result.Err(RingError.Blocked | RingError.Unsupported) => {
+                println("SKIP live io_uring registered file I/O: kernel or sandbox policy")
+                return Result.Ok(())
+            }
+            Result.Err(why) => panic(format("{why}").as_str()),
+        }
+        let supported = ring.probe()?
+        if !supported.contains(&(2 as u8)) || !supported.contains(&(22 as u8)) {
+            println("SKIP live io_uring registered file I/O: kernel opcodes missing")
+            return Result.Ok(())
+        }
+        let temp = tempfile.TempDir.new()?
+        let path = temp.join("data.txt")
+        let mut options = std.fs.OpenOptions.new()
+        options.create_new(true)
+        options.read(true)
+        options.write(true)
+        let original = [options.open(path.as_str())?]
+        ring.register_files(original[0..1])?
+        let deadline = Option.Some(Duration.from_secs(1))
+        ring.writev_at_registered(270, 0, 0, persisted_letters())?
+        let written = ring.wait_timeout(deadline)?
+        assert_eq(written.io_result()?, 5)?
+        assert(written.file.is_none())?
+        ring.read_into_at_registered(271, 0, 1, payload_bytes(5))?
+        let read = ring.wait_timeout(deadline)?
+        assert_eq(read.io_result()?, 4)?
+        assert_eq(read.buffer.unwrap().to_text()?.as_str(), "bcde")?
+        ring.unregister_files()?
+        assert(unsafe { fcntl(original[0].as_raw_fd() as i32, 1) } >= 0)?
     }
 }

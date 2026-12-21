@@ -4,10 +4,23 @@ set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 cd "$root"
-[[ $# == 1 && -f $1 && ${1##*/} == miniaudio.h ]] || {
-    echo 'Usage: bash packages/miniaudio/tests/verify_native.sh /path/to/miniaudio.h' >&2
-    exit 1
+usage() {
+    echo 'Usage: bash packages/miniaudio/tests/verify_native.sh [--sanitize address|address-leak] /path/to/miniaudio.h' >&2
+    exit 2
 }
+
+sanitize=
+if [[ ${1:-} == --sanitize ]]; then
+    [[ $# -ge 2 ]] || usage
+    sanitize=$2
+    [[ $sanitize == address || $sanitize == address-leak ]] || usage
+    shift 2
+fi
+[[ $# == 1 && -f $1 && ${1##*/} == miniaudio.h ]] || usage
+if [[ -n $sanitize && $(uname -s) != Linux ]]; then
+    echo 'AddressSanitizer/LeakSanitizer for the Carrot teardown fixture requires Linux.' >&2
+    exit 2
+fi
 header_dir=$(cd "$(dirname "$1")" && pwd)
 carrot=${CARROT:-carrot}
 compiler=${CC:-cc}
@@ -37,15 +50,52 @@ export CARROT_JOBS="${CARROT_JOBS:-1}"
 "$compiler" -std=gnu11 -O2 -Wall -Wextra -Werror -pthread -I"$header_dir" \
     packages/miniaudio/tests/capture_ring.c "${platform[@]}" -o "$scratch/capture-ring"
 "$scratch/capture-ring"
+run_teardown() {
+    local bridge=$1
+    shift
+    "$carrot" run --offline "$@" packages/miniaudio/examples/lifetimes.ct -- \
+        "$bridge" "$root/packages/miniaudio/tests/fixture.wav" \
+        "$root/packages/miniaudio/tests/fixture.flac" > "$scratch/actual"
+    printf '%s\n' 'miniaudio native teardown: every decoder, device and context closed exactly once' | cmp - "$scratch/actual"
+}
+
 for profile in debug release; do
     mode=()
     if [[ $profile == release ]]; then mode=(--release); fi
     "$carrot" run --offline "${mode[@]}" packages/miniaudio/tests/layout_probe > "$scratch/carrot"
     diff -u "$scratch/expected" "$scratch/carrot"
-    "$carrot" run --offline "${mode[@]}" packages/miniaudio/examples/lifetimes.ct -- \
-        "$scratch/libminiaudio-lifetimes.$suffix" "$root/packages/miniaudio/tests/fixture.wav" \
-        "$root/packages/miniaudio/tests/fixture.flac" > "$scratch/actual"
-    printf '%s\n' 'miniaudio native teardown: every decoder, device and context closed exactly once' | cmp - "$scratch/actual"
+    run_teardown "$scratch/libminiaudio-lifetimes.$suffix" "${mode[@]}"
     printf 'miniaudio native %s: %s config layout entries; exact Null teardown passed\n' \
         "$profile" "$(wc -l < "$scratch/expected" | tr -d '[:space:]')"
 done
+
+if [[ -n $sanitize ]]; then
+    # Compile the shared bridge and the Carrot executable with one Clang
+    # compiler-rt. The executable supplies the runtime to the loaded bridge.
+    sanitizer_cc=${CARROT_CC:-}
+    if [[ -z $sanitizer_cc && -n ${LLVM_SYS_231_PREFIX:-} && -x "$LLVM_SYS_231_PREFIX/bin/clang" ]]; then
+        sanitizer_cc="$LLVM_SYS_231_PREFIX/bin/clang"
+    fi
+    if [[ -z $sanitizer_cc ]]; then
+        sanitizer_cc=$(command -v clang-23 || command -v clang || true)
+    fi
+    if [[ -z $sanitizer_cc ]]; then
+        echo 'The miniaudio sanitizer fixture needs Clang with compiler-rt; set CARROT_CC to Clang.' >&2
+        exit 1
+    fi
+    detect_leaks=0
+    if [[ $sanitize == address-leak ]]; then detect_leaks=1; fi
+    "$sanitizer_cc" -std=gnu11 -O1 -g -Wall -Wextra -Werror -fno-omit-frame-pointer -fsanitize=address \
+        "${shared[@]}" -DCMA_TEST_LIFETIMES -I"$header_dir" \
+        packages/miniaudio/native/bridge.c "${platform[@]}" -o "$scratch/libminiaudio-sanitized.$suffix"
+    # In leak mode a blocked runtime or a leak must fail this check, not
+    # silently fall back to address-only instrumentation.
+    ASAN_OPTIONS="detect_leaks=$detect_leaks:halt_on_error=1:allocator_may_return_null=1" \
+        LSAN_OPTIONS=exitcode=23 CARROT_CC="$sanitizer_cc" \
+        run_teardown "$scratch/libminiaudio-sanitized.$suffix" --sanitize=address
+    if [[ $detect_leaks == 1 ]]; then
+        echo 'miniaudio native Null teardown passed under AddressSanitizer and LeakSanitizer'
+    else
+        echo 'miniaudio native Null teardown passed under AddressSanitizer only (leak detection disabled)'
+    fi
+fi

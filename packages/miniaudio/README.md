@@ -133,3 +133,16 @@ entry point. It verifies the upstream header digest before comparing native C
 and Carrot layouts. Use `--header /path/to/miniaudio.h` to run offline with
 that exact header. Linux and macOS also run Null-device lifetime checks; the
 Windows CI gate checks the C layout and does not use a sound device.
+
+On Linux with Clang and compiler-rt, also instrument both the native bridge and
+the Carrot Null fixture:
+
+    python3 tests/check_miniaudio.py --carrot /absolute/path/to/carrot \
+      --header /path/to/miniaudio.h --sanitize address-leak
+
+This checks decoder failure and cleanup, failed device starts, and playback and
+capture teardown without opening a physical device. A sanitizer error, a leak,
+or a LeakSanitizer runtime that cannot start fails the check. On a constrained
+host where LeakSanitizer cannot inspect the process, select `--sanitize address`
+to run the AddressSanitizer checks only; that is not a leak check. Set
+`CARROT_CC` to an explicit Clang executable if necessary.
