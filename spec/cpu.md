@@ -83,7 +83,9 @@ It verifies real x86 register samples: the AMD guest in
 `packages/cpu/src/fixtures/intel-coffee-lake.txt`. The Intel fixture does not
 record XCR0; synthetic OS state tests AVX dispatch separately. Separate
 synthetic cases test incomplete XCR0, missing CPUID leaves, and AArch64
-HWCAP/HWCAP2 logic.
+HWCAP/HWCAP2 logic. A second fixture reconstructs just the bits Carrot consumes
+from the [AWS measured Graviton table](https://aws.github.io/graviton/runtime-feature-detection.html#hwcap-by-generation);
+it is not a capture of the complete raw words.
 
 `python3 tests/check_cpu.py --carrot /absolute/path/to/carrot` compares the
 native package against its host OS and checks the E0317 cross-target fixture.
@@ -94,6 +96,23 @@ generation, not execution on foreign CPUs. The public Apple M1 Pro sysctl
 and AWS Graviton3 CPU-information fixtures replay actual OS reports, not
 raw ARM register dumps or native execution in this run. Linux AArch64 also
 compares reported implementer and part IDs against the host when available.
+
+For an acceptance run with an explicit OS and ABI, pass `--expect-platform`
+and `--expect-arch`; the script also checks that the produced executable reports
+the matching target. Add `--require-topology` to require an independent
+physical-count source (Linux sysfs, macOS sysctl, or Windows CIM). For example,
+on a native Linux ARM64 runner:
+
+```sh
+python3 tests/check_cpu.py --carrot /absolute/path/to/carrot \
+  --expect-platform Linux --expect-arch aarch64 --require-topology \
+  --write-arm-hwcap /tmp/carrot-native-hwcap.json
+```
+
+The optional file contains the raw words returned by the AArch64 verification
+process after its native checks pass. No raw addressing or environment
+data from the auxiliary vector is included, and an existing capture is
+never overwritten.
 
 For a dispatch microbenchmark, build `tests/cpu/dispatch.ct` in release using
 the same compiler against each checkout's `CARROT_PACKAGES`. Time the built

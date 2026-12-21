@@ -302,6 +302,27 @@ fn main(): Result<()> {
   operation, or `vector_from_math` and `vector_to_math<N>` to round-trip
   through a mutable buffer.
 
+## Exchange fixed-size matrices with BLAS
+
+`blas.from_fixed_math` copies a `math.Matrix<R, C>` into compact BLAS
+storage in either order. `blas.to_fixed_math<R, C>` checks the logical
+shape when copying back, even for an input with padding. The conversions
+themselves do not need a native library.
+
+```carrot
+use blas.{Order, from_fixed_math, to_fixed_math}
+use math.Matrix
+
+fn main(): Result<()> {
+    let source = Matrix<2, 2>.from_array([1.0, 2.0, 3.0, 4.0])
+    let native = from_fixed_math(&source, Order.ColumnMajor)?
+    let recovered = to_fixed_math<2, 2>(&native)?
+    assert_eq(native.storage().to_list(), List.from([1.0, 3.0, 2.0, 4.0]))
+    assert_eq(recovered.get(0, 1), 2.0)
+    Result.Ok(())
+}
+```
+
 ## Borrow a dense matrix window
 
 `blas.MatrixView` reads an array or List slice without copying its elements.

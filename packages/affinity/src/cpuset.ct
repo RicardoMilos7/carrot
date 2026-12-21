@@ -394,4 +394,5 @@ test "Windows CPU Set preferences round trip without editing hard thread affinit
     assert_eq(hard_after?.ids(), base.ids())?
     cleared?
     assert(inherited?.is_none())?
+    println("VERIFY windows-cpu-sets")
 }

@@ -681,3 +681,30 @@ test "AWS Graviton3 cpuinfo sample preserves the reported Arm implementer and pa
     assert(captured.has(Feature.Sve))?
     assert(!captured.has(Feature.Sve2))?
 }
+
+test "AWS measured HWCAP reference separates Graviton SVE and SVE2 generations" {
+    let source: str = embed("fixtures/aws-graviton-linux-hwcap.txt")
+    let mut rows: usize = 0
+    for line in source.split_char('\n') {
+        if line.starts_with("#") || line.is_empty() {
+            continue
+        }
+        let mut fields = line.split_whitespace()
+        let _ = fields.next().unwrap() // generation label
+        let hwcap = u64.parse_radix(fields.next().unwrap(), 16)?
+        let hwcap2 = u64.parse_radix(fields.next().unwrap(), 16)?
+        let count = usize.parse(fields.next().unwrap())?
+        let sve = fields.next().unwrap() == "1"
+        let sve2 = fields.next().unwrap() == "1"
+        assert(fields.next().is_none())?
+        let mut detected = List<Feature>.new()
+        decode_linux_hwcap(&mut detected, hwcap, hwcap2)
+        assert_eq(detected.len(), count)?
+        assert(detected.contains(&Feature.Neon))?
+        assert(detected.contains(&Feature.Crc32))?
+        assert_eq(detected.contains(&Feature.Sve), sve)?
+        assert_eq(detected.contains(&Feature.Sve2), sve2)?
+        rows += 1
+    }
+    assert_eq(rows, 4)?
+}

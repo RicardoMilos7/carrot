@@ -11,7 +11,11 @@ The portable `CoreSet` represents up to 4,096 CPUs and parses Linux range lists.
 A task can migrate between native threads: pinning is a thread operation only.
 Win64 supports current-thread processor groups, current CPU/node samples,
 multi-group NUMA node masks on current Windows (legacy single-group node
-masks on older Windows), and single-group process masks. Windows distance
+masks on older Windows), and single-group process masks. If a Win64 process
+uses several groups, `process_groups()` reports their IDs and
+`process_mask_in_primary_group()` reports only the process mask scoped to the
+calling thread's primary group, if Windows supplies it. Do not treat either
+as the process's complete hard mask. Windows distance
 rows are available only when a valid ACPI SLIT firmware table maps
 unambiguously to every reported node; missing or ambiguous rows stay empty. macOS
 returns one synthetic node and offers the native affinity-tag hint, not
@@ -92,10 +96,17 @@ Linux's native round-trip checks actual bound-page placement and preserves
 contents during growth when allowed. The interleave test independently reads
 the installed regional policy and nodemask, rather than assuming a pattern of
 physical page placement. The Win64 smoke test exercises reads, writes and growth
-across a stripe boundary; it doesn't measure where physical pages were served.
+across a stripe boundary. A separate working-set sample can report resident
+physical NUMA nodes, but an observed placement is not a guarantee.
 Windows x64/ARM64 and macOS
 x64/ARM64 type-checks passed; native non-Linux behavior remains unverified.
 The Linux scheduler tests verify a shared mask, two distinct pinned
 workers, and rejection of a pin request after startup.
 
     carrot test packages/affinity
+
+Run `python3 tests/check_affinity.py --help` to see native acceptance gates.
+Use `--expect-platform`, `--expect-arch`, and repeatable `--require` flags to
+make the checks you need fail when hardware or OS policy prevents verification.
+Placement requirements distinguish selecting two nodes from observing pages on
+two nodes.

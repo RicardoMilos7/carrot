@@ -164,7 +164,10 @@ calling native thread; it never edits a hard affinity mask or pins a task.
 Read the explicit selection with `current_thread_cpu_preferences`, or pass
 an empty `CoreSet` to return to the process default. Windows can disregard a
 preference when a hard mask conflicts. The CPU Set APIs require Windows 10
-or newer.
+or newer. On a multi-group Windows system, `process_groups()` gives you
+the assigned group IDs. `process_mask_in_primary_group()` gives you only the
+process mask as seen from the calling thread's primary group. Neither is
+the process's full hard mask.
 
 On Linux, `NodeAllocator.interleaved` requests the kernel's NUMA interleave policy.
 On Windows, use `NodeAllocator.interleaved_preferred` to cycle preferred NUMA nodes

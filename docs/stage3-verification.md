@@ -74,16 +74,15 @@ The following issues are tracked by the draft but are not auto-closed:
 
 | Issue | Remaining requirement or decision |
 | --- | --- |
-| #610 | The runner renders unified diffs, but uses the compiler's diagnostic renderer rather than the official `diff` package requested in the issue. |
 | #612 | Structured instrumented format tests and deterministic byte replay are present; the general-purpose coverage-guided byte-target API and workflow described in the issue are not. |
-| #1296, #1297, #1299, #1301 | The public binding surfaces and Linux fixtures are implemented. The requested native macOS/Windows C ABI comparisons and LeakSanitizer acceptance are not verified. Cross-type-checks and exact native destructor counts do not substitute for either. |
-| #1298 | Bounded playback and native streaming effects are implemented, but not a Carrot closure with enforced realtime constraints or an arbitrary native effect graph. |
-| #1300 | Executable Carrot callbacks are isolated so a panic becomes a Lua error. Registering arbitrary in-process Carrot functions with recoverable panics is not supported. |
-| #1345, #1346 | Mock providers exercise transport behavior, but the specified Linux `dummy_hcd/g_zero` and `btvirt` end-to-end gates are not implemented. Opt-in hardware instructions do not replace them. |
-| #1349 | Real Intel/AMD register and Apple M1 Pro/Graviton3 OS-report fixtures are present. A raw Graviton3 HWCAP capture and native ARM runner acceptance are still outstanding. |
-| #1352 | Linux provider checks passed. Native Windows and macOS provider results and the differences from the original linking and shape-error contract need confirmation. |
-| #1353 | Linux exercises native and forced fallback paths. The Windows/macOS native variants and their fallback behavior need native acceptance. |
-| #1354 | Windows CPU Sets and NUMA preferences are exposed, but native Windows placement and physical NUMA behavior are not verified; advisory placement is not a hard guarantee. |
+| #1296, #1297, #1299, #1301 | The pinned C ABI runner is wired into the Linux, macOS, and Windows native jobs and passed on Linux x86-64. Native macOS/Windows results and an unrestricted Linux LeakSanitizer run are still pending. Cross-type-checks and exact destructor counts do not substitute for them. |
+| #1298 | Bounded playback and routed native effect graphs are implemented. Carrot has no transitive non-allocating, non-blocking, non-panicking callback effect, so realtime Carrot closures are not exposed. |
+| #1300 | Registered Carrot workers turn process panics into Lua errors. Native tests and AddressSanitizer passed; the Linux CI gate now requires LeakSanitizer, which the development host could not start. |
+| #1345, #1346 | Preprovisioned Linux `dummy_hcd/g_zero` and `btvirt` gates now exist and refuse physical devices. Builds and selection tests passed; the development host could not run either live emulator. |
+| #1349 | Real Intel/AMD register, Apple M1 Pro/Graviton3 OS-report, and AWS-measured ARM capability fixtures are present. The strict acceptance command can capture full HWCAP words on a real host; native ARM verification remains outstanding. |
+| #1352 | Linux OpenBLAS gates passed and CI now requires the selected provider rather than silently falling back. Native Windows/macOS results and acceptance of the checked shape-error and provider-loading contract are still needed. |
+| #1353 | Linux exercised both native and forced fallback paths, including a multi-submission byte and cursor check. Native Windows/macOS results remain outstanding. |
+| #1354 | Windows CPU Sets, group membership, and the calling primary-group mask are exposed without inferring an unsupported whole-process mask. Native Windows multi-group and Linux multi-node hardware checks remain outstanding. |
 
 ## Subissue map
 
@@ -96,7 +95,7 @@ every native backend or every proposed extension is complete.
 | #555 | `mqtt` | MQTT 3.1.1/5, QoS flows and local TCP, TLS, WS and verified WSS fixtures. Caller-owned checkpoints restore validated in-flight state across restarts, including MQTT 5 request/reply, Will, subscription metadata, and broker-assigned client IDs. |
 | #603 | `db`, `examples/db-migrate` | Typed queries, row decoding, versioned migrations, deterministic snapshots, and compile-time SQL name checking. Aliased joins, bound ON predicates, and portable BETWEEN/IN/LIKE name checks. SQLite is fixture-verified end to end. |
 | #608 | `std.testing`, `test_support` | Reflected input shrinking, full-width saved seed replay, custom typed-list helpers and Unicode-safe shrinking, exact model trace replay, and bounded stateful reduction. |
-| #610 | `test_support`, existing snapshot runner | Structured JSON and YAML redaction with file/inline, review and CI modes. |
+| #610 | `test_support`, existing snapshot runner | Structured JSON and YAML redaction with file/inline, review and CI modes. Mismatch previews use the official bundled `diff` package, without an installed copy or external helper. |
 | #612 | `tests/stage3_formats` | Structured JSON/TOML/YAML/XML/CSV/INI/CBOR/MessagePack/Bincode round trips; normal tests replay bounded independently written byte fixtures. Scheduled instrumentation is Linux-only and targets structured values. |
 | #614 | `httpmock` | Request matching, exact counts, explicitly forbidden requests, and binary fixtures with atomic no-clobber saves. |
 | #629 | `math.signal` | Stable statistics, extreme finite quantiles and Pearson correlation, NaN handling, scaled least squares for extreme magnitudes, and forward/inverse real Fourier transforms against independent fixtures. |

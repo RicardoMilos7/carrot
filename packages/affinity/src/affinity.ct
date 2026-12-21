@@ -180,8 +180,8 @@ priv fn linux_mask(pid: i32): Result<CoreSet, AffinityError> {
 }
 
 /// Snapshot the Linux process leader's effective CPU mask. On Windows this
-/// reports a legacy single-group process mask, or `Unsupported` when the
-/// process spans several groups.
+/// reports the process mask only when the process has one processor group.
+/// For a scoped Win64 view, see `process_mask_in_primary_group`.
 ///
 /// ```
 /// # use affinity
@@ -197,6 +197,35 @@ fn available(): Result<CoreSet, AffinityError> {
         return linux_mask(unsafe { getpid() })
     }
     Result.Err(AffinityError.Unsupported)
+}
+
+/// Win64 processor groups assigned to the process and its threads by Windows.
+/// These group IDs do not identify which CPUs in a group are allowed by a
+/// hard mask. On other targets the operation returns Unsupported.
+///
+/// ```
+/// # use affinity
+/// if let Result.Ok(groups) = affinity.process_groups() {
+///     assert(!groups.is_empty())
+/// }
+/// ```
+fn process_groups(): Result<List<u16>, AffinityError> {
+    win_process_groups()
+}
+
+/// Win64 process mask in the calling thread's primary processor group.
+/// This is a partial view on a multi-group host, not the calling thread's
+/// own mask or the complete process mask. Windows can decline to report it
+/// for certain explicit restrictions across groups.
+///
+/// ```
+/// # use affinity
+/// if let Result.Ok(primary) = affinity.process_mask_in_primary_group() {
+///     assert(!primary.is_empty())
+/// }
+/// ```
+fn process_mask_in_primary_group(): Result<CoreSet, AffinityError> {
+    win_process_mask(false)
 }
 
 /// Snapshot the calling native thread's mask.
@@ -504,6 +533,7 @@ test "native NUMA memory snapshots never invent a missing count" {
             }
             let here = current_node()?
             assert(topology.iter().any(|node| node.id == here && node.memory.free_bytes.is_some()))?
+            println("VERIFY windows-numa-topology")
         } else {
             assert_eq(topology.len(), 1)?
             assert(topology[0].memory.total_bytes.unwrap() > 0)?
@@ -535,8 +565,17 @@ test "current thread may be restricted to one of its native CPU IDs" {
         set_current_thread(&previous)?
         assert_eq(sampled?, expected)?
         assert_eq(after?.ids().len(), 1)?
+        if os == Os.Windows {
+            println("VERIFY windows-hard-affinity")
+        } else {
+            println("VERIFY linux-hard-affinity")
+        }
     } else {
         assert(set_current_thread(&CoreSet.new()).err() == Option.Some(AffinityError.Unsupported))?
+        if os == Os.MacOs {
+            assert_eq(current_node()?, 0)?
+            println("VERIFY macos-affinity-unsupported")
+        }
     }
 }
 
@@ -664,12 +703,19 @@ priv fn one_group(set: &CoreSet): Result<WinGroup, AffinityError> {
     Result.Ok(WinGroup { mask, group: chosen, reserved: [0; 3] })
 }
 
-priv fn win_current(): Result<CoreSet, AffinityError> {
-    let mut group = WinGroup { mask: 0, group: 0, reserved: [0; 3] }
-    if unsafe { GetThreadGroupAffinity(GetCurrentThread(), (&mut group) as CPtr<WinGroup>) } == 0 {
-        return Result.Err(AffinityError.System)
+priv fn win_current_group(): Result<WinGroup, AffinityError> {
+    if os == Os.Windows {
+        let mut group = WinGroup { mask: 0, group: 0, reserved: [0; 3] }
+        if unsafe { GetThreadGroupAffinity(GetCurrentThread(), (&mut group) as CPtr<WinGroup>) } == 0 {
+            return Result.Err(AffinityError.System)
+        }
+        return Result.Ok(group)
     }
-    from_group(group)
+    Result.Err(AffinityError.Unsupported)
+}
+
+priv fn win_current(): Result<CoreSet, AffinityError> {
+    from_group(win_current_group()?)
 }
 
 priv fn win_set(set: &CoreSet): Result<(), AffinityError> {
@@ -680,23 +726,92 @@ priv fn win_set(set: &CoreSet): Result<(), AffinityError> {
     Result.Ok(())
 }
 
-priv fn win_available(): Result<CoreSet, AffinityError> {
-    let mut count: u16 = WORDS as u16
-    let mut groups: [u16; WORDS] = [0; WORDS]
-    let process = unsafe { GetCurrentProcess() }
-    if unsafe { GetProcessGroupAffinity(process, (&mut count) as CPtr<u16>, (&mut groups[0]) as CPtr<u16>) } == 0 {
+priv fn normalize_process_groups(groups: [u16]): Result<List<u16>, AffinityError> {
+    if groups.is_empty() || groups.len() > WORDS {
         return Result.Err(AffinityError.System)
     }
-    if count != 1 {
+    let mut seen: u64 = 0
+    let mut result = List<u16>.with_capacity(groups.len())
+    for group in groups {
+        if group as usize >= WORDS {
+            return Result.Err(AffinityError.Unsupported)
+        }
+        let bit: u64 = 1 << (group as u64)
+        if seen & bit != 0 {
+            return Result.Err(AffinityError.System)
+        }
+        seen |= bit
+        result.push(group)
+    }
+    result.sort()
+    Result.Ok(result)
+}
+
+priv fn win_process_groups(): Result<List<u16>, AffinityError> {
+    if os == Os.Windows {
+        let mut count: u16 = WORDS as u16
+        let mut groups: [u16; WORDS] = [0; WORDS]
+        let process = unsafe { GetCurrentProcess() }
+        let status = unsafe {
+            GetProcessGroupAffinity(process, (&mut count) as CPtr<u16>, (&mut groups[0]) as CPtr<u16>)
+        }
+        if count as usize > WORDS {
+            return Result.Err(AffinityError.Unsupported)
+        }
+        if status == 0 {
+            return Result.Err(AffinityError.System)
+        }
+        return normalize_process_groups(groups[0..count as usize])
+    }
+    Result.Err(AffinityError.Unsupported)
+}
+
+priv fn select_process_mask(
+    before: &List<u16>,
+    after: &List<u16>,
+    group_before: u16,
+    group_after: u16,
+    ours: u64,
+    system: u64,
+    require_complete: bool,
+): Result<CoreSet, AffinityError> {
+    // GetProcessAffinityMask for the current process reports masks in the
+    // calling thread's primary group, not necessarily the process primary.
+    // Refuse to label a potentially stale mask after a membership change.
+    if group_before != group_after || *before != *after || !before.contains(&group_before) {
+        return Result.Err(AffinityError.System)
+    }
+    if (require_complete && before.len() != 1) || ours == 0 || system == 0 {
         return Result.Err(AffinityError.Unsupported)
     }
-    let mut ours: u64 = 0
-    let mut system: u64 = 0
-    if unsafe { GetProcessAffinityMask(process, (&mut ours) as CPtr<u64>, (&mut system) as CPtr<u64>) } == 0
-        || ours == 0 {
-        return Result.Err(AffinityError.Unsupported)
+    if ours & !system != 0 {
+        return Result.Err(AffinityError.System)
     }
-    from_group(WinGroup { mask: ours & system, group: groups[0], reserved: [0; 3] })
+    from_group(WinGroup { mask: ours, group: group_before, reserved: [0; 3] })
+}
+
+priv fn win_process_mask(require_complete: bool): Result<CoreSet, AffinityError> {
+    if os == Os.Windows {
+        let before = win_process_groups()?
+        if require_complete && before.len() != 1 {
+            return Result.Err(AffinityError.Unsupported)
+        }
+        let group = win_current_group()?
+        let mut ours: u64 = 0
+        let mut system: u64 = 0
+        let process = unsafe { GetCurrentProcess() }
+        if unsafe { GetProcessAffinityMask(process, (&mut ours) as CPtr<u64>, (&mut system) as CPtr<u64>) } == 0 {
+            return Result.Err(AffinityError.Unsupported)
+        }
+        let group_after = win_current_group()?
+        let after = win_process_groups()?
+        return select_process_mask(&before, &after, group.group, group_after.group, ours, system, require_complete)
+    }
+    Result.Err(AffinityError.Unsupported)
+}
+
+priv fn win_available(): Result<CoreSet, AffinityError> {
+    win_process_mask(true)
 }
 
 priv fn win_processor(): WinProcessor {
@@ -1094,4 +1209,59 @@ test "scheduler one per core sets distinct native workers before tasks run" {
         assert(chosen.contains(left) && chosen.contains(right))?
         assert(left != right)?
     }
+}
+
+test "Win64 process group masks never mislabel a partial or changing snapshot" {
+    let ids: [u16; 3] = [13, 2, 4]
+    let groups = normalize_process_groups(ids[0..3])?
+    assert_eq(groups, List.from([2 as u16, 4, 13]))?
+    let subset = normalize_process_groups(ids[0..1])?
+    let reordered: [u16; 3] = [4, 13, 2]
+    let same_membership = normalize_process_groups(reordered[0..3])?
+    assert_eq(
+        select_process_mask(&groups, &same_membership, 4, 4, 5, 15, false)?.ids(),
+        List.from([256 as usize, 258]),
+    )?
+    assert_eq(select_process_mask(&subset, &subset, 13, 13, 2, 3, true)?.ids(), List.from([833 as usize]))?
+    assert_eq(select_process_mask(&groups, &groups, 4, 4, 5, 15, true).err(), Option.Some(AffinityError.Unsupported))?
+    assert_eq(select_process_mask(&groups, &groups, 4, 13, 5, 15, false).err(), Option.Some(AffinityError.System))?
+    assert_eq(select_process_mask(&groups, &subset, 4, 4, 5, 15, false).err(), Option.Some(AffinityError.System))?
+    assert_eq(select_process_mask(&groups, &groups, 5, 5, 5, 15, false).err(), Option.Some(AffinityError.System))?
+    assert_eq(select_process_mask(&groups, &groups, 4, 4, 16, 15, false).err(), Option.Some(AffinityError.System))?
+    assert_eq(select_process_mask(&groups, &groups, 4, 4, 0, 0, false).err(), Option.Some(AffinityError.Unsupported))?
+    let duplicate: [u16; 4] = [2, 13, 4, 2]
+    assert_eq(normalize_process_groups(duplicate[0..4]).err(), Option.Some(AffinityError.System))?
+    let too_large: [u16; 1] = [64]
+    assert_eq(normalize_process_groups(too_large[0..1]).err(), Option.Some(AffinityError.Unsupported))?
+}
+
+test "Windows reports the current process group without mistaking it for global hard affinity" {
+    if os != Os.Windows {
+        assert_eq(process_groups().err(), Option.Some(AffinityError.Unsupported))?
+        assert_eq(process_mask_in_primary_group().err(), Option.Some(AffinityError.Unsupported))?
+        return Result.Ok(())
+    }
+    let groups = process_groups()?
+    let sample = current_cpu()?
+    assert(groups.contains(&((sample / 64) as u16)))?
+    if groups.len() == 1 {
+        assert_eq(process_mask_in_primary_group()?.ids(), available()?.ids())?
+    } else {
+        assert_eq(available().err(), Option.Some(AffinityError.Unsupported))?
+        println("VERIFY windows-multi-group-membership")
+        let current = current_thread()?
+        let group = current.ids()[0] / 64
+        match process_mask_in_primary_group() {
+            Result.Ok(partial) => {
+                let ids = partial.ids()
+                assert(!ids.is_empty() && ids.iter().all(|cpu| cpu / 64 == group))?
+                println("VERIFY windows-multi-group-primary-mask")
+            }
+            Result.Err(AffinityError.Unsupported) => {
+                println("SKIP Windows did not report a primary-group process mask")
+            }
+            Result.Err(why) => panic(format("{why}").as_str()),
+        }
+    }
+    println("VERIFY windows-process-groups")
 }

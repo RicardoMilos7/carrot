@@ -1,7 +1,10 @@
+use std.target.triple
+
 use cpu
 
 fn main() {
     let report = cpu.info()
+    println("target={triple}")
     println("logical={report.logical_cores}")
     println("online={}", report.topology.online_logical_cores.unwrap_or(0))
     println("physical={}", report.topology.physical_cores.unwrap_or(0))

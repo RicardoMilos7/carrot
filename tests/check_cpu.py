@@ -1,6 +1,7 @@
 """Compare the native cpu package with the host OS, and check off-target instructions."""
 import argparse
 import ctypes
+import json
 import os
 from pathlib import Path
 import platform
@@ -10,7 +11,19 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SUFFIX = ".exe" if os.name == "nt" else ""
-X86_NAMES = {"amd64", "x86_64"}
+X86_NAMES = {"amd64", "x86_64", "x86-64"}
+ARM64_NAMES = {"aarch64", "arm64", "arm64e"}
+
+
+def canonical_arch(name):
+    name = name.lower()
+    if name in X86_NAMES:
+        return "x86_64"
+    if name in ARM64_NAMES:
+        return "aarch64"
+    return None
+
+
 X86_FLAGS = {
     "Sse2": "sse2", "Sse3": "pni", "Ssse3": "ssse3", "Sse41": "sse4_1",
     "Sse42": "sse4_2", "Popcnt": "popcnt", "Avx": "avx", "Avx2": "avx2",
@@ -46,7 +59,8 @@ def parse_report(text):
     return report, features
 
 
-def verify_linux(report, features, is_x86):
+def verify_linux(report, features, is_x86, require_topology):
+    capture = None
     cpu = Path("/proc/cpuinfo").read_text()
     pairs = [line.split(":", 1) for line in cpu.splitlines() if ":" in line]
     if is_x86:
@@ -82,15 +96,34 @@ def verify_linux(report, features, is_x86):
         if "Sve" in wanted and hwcap2 & 2:
             wanted.add("Sve2")
         assert features == wanted, (features, wanted, hex(hwcap), hex(hwcap2))
+        capture = {
+            "AT_HWCAP": hex(hwcap), "AT_HWCAP2": hex(hwcap2),
+            "implementer": hex(report["arm_implementer"]),
+            "part": hex(report["arm_part"]), "features": sorted(features),
+        }
         for label, field in (("CPU implementer", "arm_implementer"), ("CPU part", "arm_part")):
             value = next((value.strip() for key, value in pairs if key.strip() == label), None)
             if value is not None and value.startswith("0x"):
                 assert report[field] == int(value, 16), (field, report[field], value)
-    online = Path("/sys/devices/system/cpu/online")
+    base = Path("/sys/devices/system/cpu")
+    online = base / "online"
     if online.is_file():
         groups = [part.split("-") for part in online.read_text().strip().split(",")]
         wanted = sum(int(part[-1]) - int(part[0]) + 1 for part in groups)
         assert report["online"] == wanted, (report, wanted)
+    elif require_topology:
+        raise AssertionError("Linux online-CPU sysfs snapshot is unavailable")
+    if require_topology:
+        siblings = set()
+        for part in groups:
+            for index in range(int(part[0]), int(part[-1]) + 1):
+                topology = base / f"cpu{index}" / "topology"
+                kernel_map = topology / "core_cpus_list"
+                if not kernel_map.is_file():
+                    kernel_map = topology / "thread_siblings_list"
+                siblings.add(kernel_map.read_text().strip())
+        assert len(siblings) and report["physical"] == len(siblings), (report, siblings)
+    return capture
 
 
 def verify_macos(report, features, is_x86, env):
@@ -126,13 +159,25 @@ def verify_macos(report, features, is_x86, env):
             assert (feature in features) == wanted, (feature, features, names)
 
 
-def verify_windows(report, features, is_x86):
+def verify_windows(report, features, is_x86, env, require_topology):
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     total = kernel.GetActiveProcessorCount
     total.argtypes = [ctypes.c_ushort]
     total.restype = ctypes.c_uint
     wanted = total(0xFFFF)
     assert wanted and report["online"] == wanted, (report, wanted)
+    if require_topology:
+        # Use the independent enabled physical count from the WMI provider,
+        # not another parser of the Win32 relationship buffer under test.
+        command = (
+            "$ErrorActionPreference='Stop'; "
+            "$counts=@(Get-CimInstance Win32_Processor | ForEach-Object NumberOfEnabledCore); "
+            "if (!$counts.Count -or ($counts | Where-Object { $null -eq $_ -or $_ -le 0 })) "
+            "{ throw 'No enabled physical core count from Win32_Processor' }; "
+            "($counts | Measure-Object -Sum).Sum"
+        )
+        physical = int(run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command], env).stdout.strip())
+        assert physical and report["physical"] == physical, (report, physical)
     feature_present = kernel.IsProcessorFeaturePresent
     feature_present.argtypes = [ctypes.c_uint]
     feature_present.restype = ctypes.c_int
@@ -168,10 +213,28 @@ def verify_windows(report, features, is_x86):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--carrot", type=Path, default=ROOT / "target" / "ci" / f"carrot{SUFFIX}")
+    parser.add_argument("--expect-platform", choices=("Linux", "Darwin", "Windows"),
+                        help="fail if the test is not running on this OS")
+    parser.add_argument("--expect-arch", choices=("x86_64", "aarch64"),
+                        help="fail if the test is not running in this processor ABI")
+    parser.add_argument("--require-topology", action="store_true",
+                        help="fail if an independent native online/physical count is unavailable")
+    parser.add_argument("--write-arm-hwcap", type=Path,
+                        help="write raw, verified Linux AArch64 HWCAP words to a new JSON file")
     args = parser.parse_args()
     carrot = args.carrot.resolve()
     system = platform.system()
-    is_x86 = platform.machine().lower() in X86_NAMES
+    arch = canonical_arch(platform.machine())
+    if arch is None:
+        parser.error(f"unsupported native architecture: {platform.machine()}")
+    if args.expect_platform is not None and args.expect_platform != system:
+        parser.error(f"expected {args.expect_platform} but found {system}")
+    if args.expect_arch is not None and args.expect_arch != arch:
+        parser.error(f"expected {args.expect_arch} but found {arch}")
+    if args.write_arm_hwcap is not None and (system, arch) != ("Linux", "aarch64"):
+        parser.error("--write-arm-hwcap requires a Linux AArch64 process")
+    is_x86 = arch == "x86_64"
+    capture = None
     with tempfile.TemporaryDirectory(prefix="carrot-cpu-") as directory:
         probe = Path(directory) / f"probe{SUFFIX}"
         env = os.environ | {
@@ -180,13 +243,15 @@ def main():
         built = run([carrot, "build", "--offline", ROOT / "tests/cpu/probe.ct", "-o", probe], env, checked=False)
         assert built.returncode == 0, built.stderr
         report, features = parse_report(run([probe], env).stdout)
+        expected_target = {"Linux": "unknown-linux-gnu", "Darwin": "apple-darwin", "Windows": "pc-windows-msvc"}.get(system)
+        assert report["target"] == f"{arch}-{expected_target}", (report, system, arch)
         assert ("Sse2" if is_x86 else "Neon") in features, features
         if system == "Linux":
-            verify_linux(report, features, is_x86)
+            capture = verify_linux(report, features, is_x86, args.require_topology)
         elif system == "Darwin":
             verify_macos(report, features, is_x86, env)
         elif system == "Windows":
-            verify_windows(report, features, is_x86)
+            verify_windows(report, features, is_x86, env, args.require_topology)
         else:
             raise AssertionError(f"unrecognized host OS: {system}")
 
@@ -208,7 +273,16 @@ def main():
         if is_x86:
             native = run([carrot, "run", "--offline", source], env, checked=False)
             assert native.returncode == 0, native.stderr
-    print(f"CPU {system}/{platform.machine()}: {len(features)} features and topology verified; off-target intrinsics refused")
+    if args.write_arm_hwcap is not None:
+        assert capture is not None
+        record = {"schema": 1, "system": system, "arch": arch,
+                  "kernel_release": platform.release(), "source": "getauxval", **capture}
+        # Never replace a reference capture. Write only after the hardware
+        # report and the diagnostics acceptance check have succeeded.
+        with args.write_arm_hwcap.open("x", encoding="utf-8") as file:
+            json.dump(record, file, indent=2, sort_keys=True)
+            file.write("\n")
+    print(f"CPU {system}/{arch}: {len(features)} features and topology verified; off-target intrinsics refused")
 
 
 if __name__ == "__main__":

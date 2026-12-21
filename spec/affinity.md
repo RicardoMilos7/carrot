@@ -29,7 +29,14 @@ Stage 3 issue #1354. This describes the `affinity` package and its scheduler int
 - **AF5. Win64 behavior.** Group/number maps to `group * 64 + number`.
   Current-thread queries and setting use group APIs, and a set spanning
   multiple groups is rejected. Legacy process-wide queries report
-  unsupported for multi-group processes. NUMA nodes include all processors
+  unsupported for multi-group processes. `process_groups()` reports the
+  actual group assignments without inferring which processors in each are
+  allowed. `process_mask_in_primary_group()` exposes the separately reported
+  process mask in the calling thread's primary group, not a global mask or the
+  thread's own mask. It rejects zero masks, masks inconsistent with the system
+  mask, and group membership changes detected during sampling. See
+  [GetProcessAffinityMask](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getprocessaffinitymask).
+  NUMA nodes include all processors
   when Windows exports the group-aware node mask API. Older versions only
   report the group returned by the legacy query. An optional ACPI SLIT
   firmware snapshot provides directional distances in returned node order
@@ -118,10 +125,41 @@ gone independently of the heap leak checker. The advisory-stripe
 tests use a fake virtual-address ledger on every platform to verify ordered
 preferences, rounded sizes, and exact cleanup after each possible reservation
 step fails. On Win64 a smoke test exercises native placeholder replacement and
-reads/writes across stripe boundaries before and after a grow; it does not
-assert physical placement. CPU Set fixtures cover sparse group mappings,
+reads/writes across stripe boundaries before and after a grow. On hosts with
+two eligible memory nodes it requests both preferences. An optional
+[working-set snapshot](https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-queryworkingsetex)
+reports resident pages' observed NUMA nodes where the six-bit IDs represent
+the host topology. It does not assert physical placement. CPU Set fixtures cover sparse group mappings,
 unknown record types, reserves owned by another process, duplicate IDs and
 logical processors, truncated buffers, and changes between sizing calls.
 The Windows smoke test applies and restores a preference on its own test
 thread and checks that the hard mask did not change; it makes no assumptions
 about where Windows actually schedules that thread.
+
+To require native evidence instead of letting an unavailable capability skip,
+run `tests/check_affinity.py` with an expected platform/ABI and one or more
+`--require` flags (see `--help` for the full list). A requirement passes only
+when the named test reports the corresponding verification in both profiles.
+For example, on a native Linux ARM64 runner:
+
+```sh
+python3 tests/check_affinity.py --carrot /absolute/path/to/carrot \
+  --expect-platform Linux --expect-arch aarch64 \
+  --require linux-hard-affinity --require linux-numa-bind \
+  --require linux-numa-interleave-policy --require linux-numa-release
+```
+
+On Windows pick the expected native ABI and require `windows-hard-affinity`,
+`windows-process-groups`, `windows-cpu-sets`, and `windows-numa-stripes` to
+exercise the native APIs. The optional `windows-multi-group-membership`
+and `windows-multi-group-primary-mask` requirements specifically need a
+process with more than one assigned processor group. The second additionally
+requires the OS to supply a scoped mask in the calling thread's primary
+group, while the full mask remains unsupported. For tests on multi-node hardware,
+`linux-numa-two-node-policy` and `windows-numa-two-preferences` prove that
+two nodes were part of the exercised policy/request. The distinct
+`linux-numa-observed-two-nodes` and `windows-numa-observed-two-nodes`
+options require actual sampled pages on both selected nodes. They report the
+outcome of one run, not a portable placement guarantee. An unavailable
+capability or an unobserved outcome fails the explicitly requested gate,
+but ordinary test runs still report conditional skips instead.

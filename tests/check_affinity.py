@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import platform
 from pathlib import Path
 import subprocess
 import sys
@@ -36,13 +37,73 @@ MANDATORY = {
     "Windows CPU Set topology rejects corrupt and ambiguous records",
     "Windows CPU Set snapshots retry bounded growth and reject inconsistent sizes",
     "Windows CPU Set preferences round trip without editing hard thread affinity",
+    "Win64 process group masks never mislabel a partial or changing snapshot",
+    "Windows reports the current process group without mistaking it for global hard affinity",
+    "Windows NUMA working set ignores nonresident and bad page flag records",
 }
+
+# A successful test on the wrong host can intentionally do no native work.
+# A strict gate therefore requires its affirmative signal from the named
+# test in each profile, not merely a pass or the absence of a SKIP line.
+HARD_TEST = "current thread may be restricted to one of its native CPU IDs"
+INTERLEAVE_TEST = "Linux NUMA interleave installs the requested regional policy when permitted"
+STRIPE_TEST = "Windows advisory NUMA memory spans stripes and preserves bytes on resize"
+EVIDENCE = {
+    "linux-hard-affinity": ("Linux", HARD_TEST),
+    "linux-numa-bind": ("Linux", "Linux NUMA allocator binds and preserves resized contents when allowed"),
+    "linux-numa-interleave-policy": ("Linux", INTERLEAVE_TEST),
+    "linux-numa-release": ("Linux", INTERLEAVE_TEST),
+    "linux-numa-two-node-policy": ("Linux", INTERLEAVE_TEST),
+    "linux-numa-observed-two-nodes": ("Linux", INTERLEAVE_TEST),
+    "windows-hard-affinity": ("Windows", HARD_TEST),
+    "windows-cpu-sets": ("Windows", "Windows CPU Set preferences round trip without editing hard thread affinity"),
+    "windows-process-groups": ("Windows", "Windows reports the current process group without mistaking it for global hard affinity"),
+    "windows-multi-group-membership": (
+        "Windows", "Windows reports the current process group without mistaking it for global hard affinity",
+    ),
+    "windows-multi-group-primary-mask": (
+        "Windows", "Windows reports the current process group without mistaking it for global hard affinity",
+    ),
+    "windows-numa-topology": ("Windows", "native NUMA memory snapshots never invent a missing count"),
+    "windows-numa-stripes": ("Windows", STRIPE_TEST),
+    "windows-numa-two-preferences": ("Windows", STRIPE_TEST),
+    "windows-numa-residency": ("Windows", STRIPE_TEST),
+    "windows-numa-observed-two-nodes": ("Windows", STRIPE_TEST),
+    "macos-affinity-unsupported": ("Darwin", HARD_TEST),
+}
+
+
+def missing_evidence(required, events):
+    observed = {
+        (event.get("name"), line)
+        for event in events if event.get("event") == "test_passed"
+        for line in event.get("stdout", "").splitlines()
+    }
+    return sorted(item for item in set(required) if (EVIDENCE[item][1], f"VERIFY {item}") not in observed)
+
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--carrot", type=Path, default=ROOT / "target" / "ci" / f"carrot{SUFFIX}")
+    parser.add_argument("--expect-platform", choices=("Linux", "Darwin", "Windows"),
+                        help="fail if running on a different native OS")
+    parser.add_argument("--expect-arch", choices=("x86_64", "aarch64"),
+                        help="fail if running in a different processor ABI")
+    parser.add_argument("--require", action="append", default=[], choices=sorted(EVIDENCE),
+                        help="require affirmative native evidence; repeat as needed")
     args = parser.parse_args()
+    system = platform.system()
+    arch = {"amd64": "x86_64", "arm64": "aarch64", "arm64e": "aarch64"}.get(
+        platform.machine().lower(), platform.machine().lower(),
+    )
+    if args.expect_platform is not None and args.expect_platform != system:
+        parser.error(f"expected {args.expect_platform} but found {system}")
+    if args.expect_arch is not None and args.expect_arch != arch:
+        parser.error(f"expected {args.expect_arch} but found {arch}")
+    for requirement in args.require:
+        if EVIDENCE[requirement][0] != system:
+            parser.error(f"{requirement} requires {EVIDENCE[requirement][0]}, not {system}")
     with tempfile.TemporaryDirectory(prefix="carrot-affinity-") as work:
         env = os.environ | {"CARROT_PACKAGES": str(ROOT / "packages"), "CARROT_TARGET_DIR": str(Path(work) / "target")}
         for profile in ("debug", "release"):
@@ -65,8 +126,12 @@ def main():
             print(f"{profile}: {len(passed)} affinity tests passed")
             for event in events:
                 for line in event.get("stdout", "").splitlines():
-                    if line.startswith("SKIP "):
+                    if line.startswith(("SKIP ", "VERIFY ", "Linux resident NUMA", "Windows resident NUMA")):
                         print(line)
+            absent = missing_evidence(args.require, events)
+            if absent:
+                print(f"{profile}: required native evidence was not observed: {', '.join(absent)}", file=sys.stderr)
+                return 1
     return 0
 
 

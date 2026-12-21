@@ -4,6 +4,7 @@ priv use std.target.{Arch, Os, arch, os}
 
 priv use affinity.{AffinityError, current_node}
 priv use numa_windows.PreferredStripes
+priv use winapi.loaded_kernel_export
 
 priv const NODE_WORDS: usize = 16
 priv const NODE_BITS: usize = NODE_WORDS * 64
@@ -275,6 +276,7 @@ test "Linux NUMA allocator binds and preserves resized contents when allowed" {
         assert_eq(*grown, 42)?
         alloc.deallocate(grown, 8192, 8)
     }
+    println("VERIFY linux-numa-bind")
 }
 
 test "preferred NUMA node lists reject duplicates and preserve supplied stripe order" {
@@ -290,33 +292,99 @@ test "preferred NUMA node lists reject duplicates and preserve supplied stripe o
     assert_eq(distinct_nodes(ids[0..0]).err(), Option.Some(AffinityError.InvalidSet))?
 }
 
+// PSAPI_WORKING_SET_EX_INFORMATION is an address and an ULONG_PTR bitfield.
+priv struct WinSampledPage : C {
+    address: usize,
+    flags: usize,
+}
+
+priv fn resident_node(flags: usize): Option<u32> {
+    // When Valid is zero, the NUMA bits are not meaningful. Bad pages are
+    // also not evidence of where a successful allocation was placed.
+    if flags & 1 == 0 || flags & (1 << 31) != 0 {
+        return Option.None
+    }
+    Option.Some(((flags >> 16) & 63) as u32)
+}
+
+priv fn win_sample_nodes(first: usize, second: usize): Option<(u32, u32)> {
+    if os == Os.Windows {
+        let symbol = unsafe { loaded_kernel_export("K32QueryWorkingSetEx") }
+        if unsafe { symbol.is_null() } {
+            return Option.None
+        }
+        let mut pages = [WinSampledPage { address: first, flags: 0 }, WinSampledPage { address: second, flags: 0 }]
+        let status = unsafe {
+            let call = symbol as c fn(isize, CPtr<WinSampledPage>, u32): i32
+            call(GetCurrentProcess(), (&mut pages[0]) as CPtr<WinSampledPage>, (2 * WinSampledPage.size()) as u32)
+        }
+        if status != 0 {
+            return Option.Some((resident_node(pages[0].flags)?, resident_node(pages[1].flags)?))
+        }
+    }
+    Option.None
+}
+
+test "Windows NUMA working set ignores nonresident and bad page flag records" {
+    assert_eq(resident_node(11 << 16), Option.None)?
+    assert_eq(resident_node((11 << 16) | 1 | (1 << 31)), Option.None)?
+    assert_eq(resident_node((63 << 16) | (1 << 23) | 1), Option.Some(63))?
+    assert_eq(resident_node(1), Option.Some(0))?
+}
+
 test "Windows advisory NUMA memory spans stripes and preserves bytes on resize" {
     if os != Os.Windows {
         let ids: [u32; 1] = [0]
         assert_eq(NodeAllocator.interleaved_preferred(ids[0..1]).err(), Option.Some(AffinityError.Unsupported))?
         return Result.Ok(())
     }
-    let ids = [current_node()?]
-    let mut alloc = match NodeAllocator.interleaved_preferred(ids[0..1]) {
+    let local = current_node()?
+    let mut ids = [local, local]
+    let mut used: usize = 1
+    let mut sampleable = false
+    if let Result.Ok(catalog) = affinity.nodes() {
+        // PSAPI encodes a six-bit NUMA node ID. Do not interpret that
+        // physical sample on a topology with larger IDs.
+        sampleable = catalog.iter().any(|node| node.id == local) && catalog.iter().all(|node| node.id < 64)
+        for node in catalog.iter() {
+            if node.id != local && node.id < NODE_BITS as u32 && node.memory.free_bytes.unwrap_or(0) > 0 {
+                ids[1] = node.id
+                used = 2
+                break
+            }
+        }
+    }
+
+    // Test an explicit stripe length so the allocation crosses the same
+    // seam on any supported Windows allocation granularity.
+    let seam: usize = 1024 * 1024
+    let mut alloc = match NodeAllocator.interleaved_preferred(ids[0..used], stripe_bytes: seam) {
         Result.Ok(value) => value,
         Result.Err(AffinityError.Unsupported) => {
             println("SKIP Windows VirtualAlloc2 unavailable")
             return Result.Ok(())
         }
+        Result.Err(AffinityError.InvalidSet) => {
+            println("SKIP Windows test stripe length does not match allocation granularity")
+            return Result.Ok(())
+        }
         Result.Err(why) => panic(format("{why}").as_str()),
     }
 
-    // Even on a one-node host, verify a single allocation crosses two
-    // replaced regions, a rejected resize does not invalidate it, and
-    // copying across the seam allocates and frees the same kind of block.
-    let seam: usize = 1024 * 1024
+    // Verify a stripe seam across an unsuccessful grow and a later
+    // successful grow. Working-set observations are reported separately
+    // from the advisory allocator contract, not treated as guaranteed.
     let original = seam + 13
+    let mut observed: Option<(u32, u32)> = Option.None
     unsafe {
         let ptr = alloc.allocate(original, 16)
         assert(!ptr.is_null())?
         assert_eq((ptr as usize) % 16, 0)?
         *(ptr + (seam - 1)) = 41
         *(ptr + seam) = 42
+        if sampleable {
+            observed = win_sample_nodes((ptr as usize) + seam - 1, (ptr as usize) + seam)
+        }
         assert(alloc.reallocate(ptr, original, usize.MAX, 16).is_null())?
         assert_eq(*(ptr + (seam - 1)), 41)?
         assert_eq(*(ptr + seam), 42)?
@@ -327,6 +395,23 @@ test "Windows advisory NUMA memory spans stripes and preserves bytes on resize" 
         *(grown + 2 * seam) = 43
         assert_eq(*(grown + 2 * seam), 43)?
         alloc.deallocate(grown, 2 * seam + 1, 16)
+    }
+    println("VERIFY windows-numa-stripes")
+    if used == 2 {
+        println("VERIFY windows-numa-two-preferences")
+    } else {
+        println("SKIP two Windows NUMA preferences: only one eligible memory node")
+    }
+    if let Option.Some((a, b)) = observed {
+        let left = ids[0]
+        let right = ids[used - 1]
+        println("Windows resident NUMA nodes (requested {left},{right}): {a},{b}")
+        println("VERIFY windows-numa-residency")
+        if used == 2 && ((a == left && b == right) || (a == right && b == left)) {
+            println("VERIFY windows-numa-observed-two-nodes")
+        }
+    } else {
+        println("SKIP Windows NUMA physical sample: pages or full topology not observable")
     }
 }
 
@@ -373,10 +458,16 @@ test "Linux NUMA interleave installs the requested regional policy when permitte
             Result.Err(why) => panic(format("{why}").as_str()),
         }
 
+        let page_size = unsafe { getpagesize() }
+        assert(page_size > 0 && page_size <= 1024 * 1024)?
+        let page = page_size as usize
+        let size = 2 * page
         let mut mode: i32 = -1
         let mut actual: [u64; NODE_WORDS] = [0; NODE_WORDS]
+        let mut resident: [i32; 2] = [-1, -1]
+        let mut released = true
         unsafe {
-            let buffer = alloc.allocate(8192, 16)
+            let buffer = alloc.allocate(size, 16)
             assert(!buffer.is_null())?
             // MPOL_F_ADDR queries the VMA policy, not the physical node
             // of a particular page (which may legitimately fall back).
@@ -390,23 +481,41 @@ test "Linux NUMA interleave installs the requested regional policy when permitte
                 2 as u32,
             )
             let failure = if status == 0 { 0 } else { *__errno_location() }
+            if status == 0 {
+                // Touch one byte per OS page, even on ARM64 with 64 KiB
+                // pages. This second sample observes physical residency.
+                for i in 0..resident.len() {
+                    let ptr = buffer + (i * page)
+                    *ptr = (i + 1) as u8
+                    let found = syscall(
+                        number,
+                        (&mut resident[i]) as CPtr<i32>,
+                        CPtr<u64>.null(),
+                        0 as usize,
+                        ptr,
+                        3 as u32,
+                    )
+                    if found != 0 {
+                        resident[i] = -1
+                    }
+                }
+            }
             let address = buffer as usize
-            alloc.deallocate(buffer, 8192, 16)
-            let page = getpagesize()
-            assert(page > 0)?
+            alloc.deallocate(buffer, size, 16)
             let mut offset: usize = 0
-            while offset < 8192 {
+            while offset < size {
                 let mut residency: u8 = 0
                 let result = mincore((address + offset) as CPtr<u8>, 1, (&mut residency) as CPtr<u8>)
                 let release_error = if result == 0 { 0 } else { *__errno_location() }
                 if release_error == 1 || release_error == 13 || release_error == 38 {
+                    released = false
                     println("SKIP Linux mincore unavailable for mapping-release verification")
                     break
                 }
                 // ENOMEM for this aligned single-page query proves the
                 // mapping disappeared independently of the heap checker.
                 assert_eq(release_error, 12)?
-                offset += page as usize
+                offset += page
             }
             if failure == 1 || failure == 13 || failure == 38 {
                 println("SKIP Linux get_mempolicy unavailable for interleave verification")
@@ -418,8 +527,28 @@ test "Linux NUMA interleave installs the requested regional policy when permitte
         for i in 0..NODE_WORDS {
             assert_eq(actual[i], alloc.mask[i])?
         }
-        if used == 1 {
+        println("VERIFY linux-numa-interleave-policy")
+        if released {
+            println("VERIFY linux-numa-release")
+        }
+        if used == 2 {
+            println("VERIFY linux-numa-two-node-policy")
+        } else {
             println("SKIP multi-node interleave: found only one eligible memory node")
+        }
+        let first = resident[0]
+        let second = resident[1]
+        if first >= 0 && second >= 0 {
+            println("Linux resident NUMA nodes after two page faults: {first},{second}")
+            if used == 2
+                && (
+                    (first as u32 == ids[0] && second as u32 == ids[1])
+                        || (first as u32 == ids[1] && second as u32 == ids[0])
+                ) {
+                println("VERIFY linux-numa-observed-two-nodes")
+            }
+        } else {
+            println("SKIP Linux NUMA physical sample unavailable")
         }
     }
 }

@@ -17,6 +17,7 @@ CBLAS = {
     "NumPy SciPy CBLAS oracle f32",
     "NumPy SciPy CBLAS oracle f64",
     "native BLAS IAMAX obeys the selected provider ABI and first-index ties",
+    "native CBLAS agrees with portable math vector and matrix arithmetic",
     "native GEMM writes only borrowed row-major or column-major cells",
     "GEMM rejects mixed orders and incompatible shapes before touching a window",
     "native level 2 and 3 operations preserve neighboring elements of borrowed windows",
@@ -25,6 +26,7 @@ CBLAS = {
 LAPACKE = {
     "NumPy SciPy LAPACKE oracle f32",
     "NumPy SciPy LAPACKE oracle f64",
+    "native LAPACKE agrees with portable math solves inverse and determinant",
     "native LAPACKE pivoted LU solves both orientations and preserves padding",
     "native LAPACKE f32 LU with column padding and Cholesky reuse",
     "native LAPACKE QR returns checked Householder storage",

@@ -73,7 +73,10 @@ GEMV still apply β to nonempty output when the inner dimension is zero.
 
 `from_math` and `to_math` copy `math.DynMatrix` logical elements. The
 conversion to `math` writes compact row-major storage, regardless of the
-source layout. For fixed-size `math.Vector<N>`, `vector_as_slice`
+source layout. `from_fixed_math` copies a `math.Matrix<R, C>` into
+compact row- or column-major BLAS storage. `to_fixed_math<R, C>` checks
+the requested shape and copies only logical cells from either order,
+without treating padding as matrix data. For fixed-size `math.Vector<N>`, `vector_as_slice`
 borrows components without copying, `vector_from_math` copies into
 a mutable BLAS work buffer, and `vector_to_math<N>` converts a
 contiguous result back with an exact-length check. `MatrixView<T>` borrows a slice and `MatrixViewMut<T>` exclusively
@@ -190,7 +193,10 @@ requires no Python.
 
 The [native acceptance gate](../tests/check_blas.py) uses the **same
 explicit provider** for the numerical, borrowed-window, error and
-thread-count checks. It fails on any skipped, missing or unexpected
+thread-count checks. The `math` parity fixtures compare the shared
+portable vector and matrix operations and solve/inverse/determinant in
+both storage orders. LAPACK-only algorithms without a portable
+`math` counterpart still use the independent NumPy/SciPy fixtures. It fails on any skipped, missing or unexpected
 fixture in either build profile. For Linux with OpenBLAS and LAPACKE
 installed, or macOS with the conventional Homebrew `openblas` and
 `lapack` packages:

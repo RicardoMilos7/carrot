@@ -1,0 +1,156 @@
+//! Native results match the portable math package where their APIs overlap.
+
+priv use std.testing.pass_env
+
+priv use math.Matrix as FixedMatrix
+priv use math.Vector
+
+priv use blas.{
+    BlasError,
+    Diagonal,
+    Layout,
+    Matrix,
+    Order,
+    Side,
+    Transpose,
+    Triangle,
+    from_fixed_math,
+    to_fixed_math,
+    vector_as_slice,
+}
+priv use provider_tests.optional_fixture_provider
+
+priv fn close(actual: f64, expected: f64) {
+    assert((actual - expected).abs() <= 2e-12 * expected.abs().max(1.0))
+}
+
+priv fn close_matrix<const R: usize, const C: usize>(actual: &Matrix<f64>, expected: &FixedMatrix<R, C>): Result<()> {
+    let values = to_fixed_math<R, C>(actual)?
+    for row in 0..R {
+        for col in 0..C {
+            close(values.get(row, col), expected.get(row, col))
+        }
+    }
+    Result.Ok(())
+}
+
+test "fixed-size math matrices convert rectangular empty and padded shapes" {
+    let source = FixedMatrix<2, 3>.from_array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    let row = from_fixed_math(&source)?
+    assert_eq(row.storage().to_list(), List.from([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]))?
+    let col = from_fixed_math(&source, Order.ColumnMajor)?
+    assert_eq(col.storage().to_list(), List.from([1.0, 4.0, 2.0, 5.0, 3.0, 6.0]))?
+    close_matrix(&col, &source)?
+    let padded = Matrix.from_list(
+        Layout.new(2, 3, 3, Order.ColumnMajor)?,
+        List.from([1.0, 4.0, 99.0, 2.0, 5.0, 98.0, 3.0, 6.0]),
+    )?
+    close_matrix(&padded, &source)?
+    assert(
+        match to_fixed_math<3, 2>(&padded) {
+            Result.Err(BlasError.Shape(message)) =>
+                message.as_str().contains("3x2") && message.as_str().contains("2x3"),
+            _ => false,
+        },
+    )?
+    let empty = from_fixed_math(&FixedMatrix<2, 0>.zero(), Order.ColumnMajor)?
+    assert(empty.storage().is_empty())?
+    assert_eq(to_fixed_math<2, 0>(&empty)?.rows(), 2)?
+}
+
+#[
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
+    pass_env("CARROT_TEST_BLAS_CBLAS"),
+    pass_env("CARROT_TEST_BLAS_LAPACKE"),
+]
+test "native CBLAS agrees with portable math vector and matrix arithmetic" {
+    let blas = optional_fixture_provider() orelse return skip("LP64 CBLAS is unavailable")
+    let u = Vector<2>.from_array([2.0, -5.0])
+    let v = Vector<2>.from_array([3.0, 4.0])
+    close(blas.dot(vector_as_slice(&u), vector_as_slice(&v))?, u.dot(&v))
+    close(blas.nrm2(vector_as_slice(&u))?, u.norm())
+    close(blas.asum(vector_as_slice(&u))?, u.get(0).abs() + u.get(1).abs())
+    assert_eq(blas.iamax(vector_as_slice(&u))?, Option.Some(1))?
+    let mut y = vector_as_slice(&v).to_list()
+    blas.axpy(2.0, vector_as_slice(&u), &mut y)?
+    blas.scal(0.5, &mut y)?
+    let expected = (u.scale(2.0) + v).scale(0.5)
+    close(y[0], expected.get(0))
+    close(y[1], expected.get(1))
+
+    let a = FixedMatrix<2, 2>.from_array([4.0, 1.0, 0.0, 2.0])
+    let b = FixedMatrix<2, 2>.from_array([2.0, 4.0, 3.0, 1.0])
+    let uv = FixedMatrix<2, 1>.from_array([u.get(0), u.get(1)])
+    let vv = FixedMatrix<1, 2>.from_array([v.get(0), v.get(1)])
+    for order in [Order.RowMajor, Order.ColumnMajor] {
+        let native_a = from_fixed_math(&a, order)?
+        let native_b = from_fixed_math(&b, order)?
+        let mut out = Matrix.filled(Layout.compact(2, 2, order)?, 0.0)?
+        blas.gemm(1.0, &native_a, Transpose.No, &native_b, Transpose.No, 0.0, &mut out)?
+        close_matrix(&out, &a.times(&b))?
+        let mut y = List.from([0.0, 0.0])
+        blas.gemv(1.0, &native_a, Transpose.No, vector_as_slice(&u), 0.0, &mut y)?
+        let product = a.times(&uv)
+        close(y[0], product.get(0, 0))
+        close(y[1], product.get(1, 0))
+        blas.trsv(&native_a, Triangle.Upper, Transpose.No, Diagonal.NonUnit, &mut y)?
+        let solved = a.solve(&product).unwrap()
+        close(y[0], solved.get(0, 0))
+        close(y[1], solved.get(1, 0))
+        let mut out = Matrix.filled(Layout.compact(2, 2, order)?, 0.0)?
+        blas.ger(1.0, vector_as_slice(&u), vector_as_slice(&v), &mut out)?
+        close_matrix(&out, &uv.times(&vv))?
+        let untouched = out.get(1, 0).unwrap()
+        blas.syrk(Triangle.Upper, Transpose.No, 1.0, &native_a, 0.0, &mut out)?
+        let rank_k = a.times(&a.transpose())
+        close(out.get(0, 0).unwrap(), rank_k.get(0, 0))
+        close(out.get(0, 1).unwrap(), rank_k.get(0, 1))
+        close(out.get(1, 1).unwrap(), rank_k.get(1, 1))
+        assert_eq(out.get(1, 0).unwrap(), untouched)?
+        let mut native_b = native_b
+        blas.trsm(Side.Left, Triangle.Upper, Transpose.No, Diagonal.NonUnit, 1.0, &native_a, &mut native_b)?
+        close_matrix(&native_b, &a.solve(&b).unwrap())?
+    }
+}
+
+#[
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
+    pass_env("CARROT_TEST_BLAS_CBLAS"),
+    pass_env("CARROT_TEST_BLAS_LAPACKE"),
+]
+test "native LAPACKE agrees with portable math solves inverse and determinant" {
+    let blas = optional_fixture_provider() orelse return skip("LP64 CBLAS is unavailable")
+    if unsafe { blas.lapack_symbol("LAPACKE_dgetrf").is_err() } {
+        return skip("LP64 LAPACKE is unavailable")
+    }
+    let a = FixedMatrix<2, 2>.from_array([0.0, 2.0, 1.0, 3.0])
+    let b = FixedMatrix<2, 2>.from_array([4.0, 2.0, 7.0, 5.0])
+    let expected = a.solve(&b).unwrap()
+    for order in [Order.RowMajor, Order.ColumnMajor] {
+        let native_a = from_fixed_math(&a, order)?
+        let mut target = from_fixed_math(&b, order)?
+        let mut direct = native_a.clone()
+        blas.gesv(&mut direct, &mut target)?
+        close_matrix(&target, &expected)?
+        let lu = blas.getrf(native_a.clone())?
+        let mut target = from_fixed_math(&b, order)?
+        blas.getrs(&lu, Transpose.No, &mut target)?
+        close_matrix(&target, &expected)?
+        close_matrix(&blas.getri(lu)?, &a.inverse().unwrap())?
+        close(blas.determinant(native_a)?, a.det())
+    }
+
+    let positive = FixedMatrix<2, 2>.from_array([4.0, 1.0, 1.0, 3.0])
+    let rhs = FixedMatrix<2, 1>.from_array([5.0, 4.0])
+    let mut native_positive = from_fixed_math(&positive, Order.ColumnMajor)?
+    let mut native_rhs = from_fixed_math(&rhs, Order.ColumnMajor)?
+    blas.potrf(Triangle.Lower, &mut native_positive)?
+    blas.potrs(Triangle.Lower, &native_positive, &mut native_rhs)?
+    close_matrix(&native_rhs, &positive.solve(&rhs).unwrap())?
+}

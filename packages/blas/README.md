@@ -30,8 +30,10 @@ fn product(): Result<()> {
 
 - Layouts are row-major or column-major, with independently checked leading
   dimensions. GEMM, TRSM, SYRK and LAPACKE calls require a common storage
-  order; use `from_math` and `to_math` for `math.DynMatrix`. Shape errors are
-  reported before touching native memory. For `math.Vector<N>`, use
+  order; use `from_math` and `to_math` for `math.DynMatrix`. To switch a
+  fixed-size `math.Matrix<R, C>` to BLAS, use `from_fixed_math` with the
+  desired storage order and `to_fixed_math<R, C>` to convert back.
+  Shape errors are reported before touching native memory. For `math.Vector<N>`, use
   `vector_as_slice` for zero-copy input and `vector_from_math` /
   `vector_to_math<N>` for mutable output buffers. Zero-size operations avoid passing
   empty-slice pointers to the native implementation.

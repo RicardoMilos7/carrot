@@ -1,5 +1,6 @@
 //! Compact or leading-dimension-padded matrix storage for LP64 BLAS.
 use math.{DynMatrix, Vector}
+priv use math.Matrix as FixedMatrix
 
 priv const BLAS_MAX: usize = 2147483647
 
@@ -404,6 +405,59 @@ fn to_math(matrix: &Matrix<f64>): DynMatrix {
         }
     }
     DynMatrix.from_list(shape.rows(), shape.cols(), list)
+}
+
+/// Copies a fixed-size `math.Matrix<R, C>` into compact BLAS storage, with
+/// the requested physical order. The logical rows and columns are unchanged.
+///
+/// ```carrot
+/// use blas.{Order, from_fixed_math}
+/// use math.Matrix
+/// let source = Matrix<2, 2>.from_array([1.0, 2.0, 3.0, 4.0])
+/// let a = from_fixed_math(&source, Order.ColumnMajor).unwrap()
+/// assert_eq(a.storage().to_list(), List.from([1.0, 3.0, 2.0, 4.0]))
+/// ```
+fn from_fixed_math<const R: usize, const C: usize>(
+    matrix: &FixedMatrix<R, C>,
+    order: Order = Order.RowMajor,
+): Result<Matrix<f64>, BlasError> {
+    let layout = Layout.compact(R, C, order)?
+    if order == Order.RowMajor {
+        return Matrix.from_list(layout, matrix.data[0..layout.required()].to_list())
+    }
+    let mut list = List<f64>.with_capacity(layout.required())
+    for col in 0..C {
+        for row in 0..R {
+            list.push(matrix.get(row, col))
+        }
+    }
+    Matrix.from_list(layout, list)
+}
+
+/// Copies the logical cells of a BLAS matrix into a fixed-size `math.Matrix`.
+/// The requested shape must match exactly; padding is not copied.
+///
+/// ```carrot
+/// use blas.{Layout, Matrix, Order, to_fixed_math}
+/// let layout = Layout.new(2, 1, 3, Order.RowMajor).unwrap()
+/// let a = Matrix.from_list(layout, List.from([1.0, 9.0, 9.0, 2.0])).unwrap()
+/// assert_eq(to_fixed_math<2, 1>(&a).unwrap().get(1, 0), 2.0)
+/// assert(to_fixed_math<1, 2>(&a).is_err())
+/// ```
+fn to_fixed_math<const R: usize, const C: usize>(matrix: &Matrix<f64>): Result<FixedMatrix<R, C>, BlasError> {
+    let layout = matrix.layout()
+    if layout.rows() != R || layout.cols() != C {
+        return Result.Err(
+            BlasError.Shape(format("fixed math matrix needs {R}x{C}, got {}x{}", layout.rows(), layout.cols())),
+        )
+    }
+    let mut result = FixedMatrix<R, C>.zero()
+    for row in 0..R {
+        for col in 0..C {
+            result.set(row, col, matrix.get(row, col).unwrap())
+        }
+    }
+    Result.Ok(result)
 }
 
 /// Borrows the components of a fixed-size `math.Vector` as a BLAS input
