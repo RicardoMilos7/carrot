@@ -2485,10 +2485,10 @@ priv fn copy_range_fds(
     (u64, bool),
     CopyFailure,
 > {
-    let mut sent: u64 = 0
     // Keep an OS-only compile-time guard outside the runtime flag: unsupported
     // targets must not emit a reference to the Linux libc symbol, even at -O0.
-    if os == Os.Linux {
+    let sent: u64 = if os == Os.Linux {
+        let mut sent: u64 = 0
         if kernel {
             while sent < length {
                 let mut input = (source_offset + sent) as i64
@@ -2517,6 +2517,9 @@ priv fn copy_range_fds(
                 return Result.Ok((sent, true))
             }
         }
+        sent
+    } else {
+        0
     }
     let old_source = __file_seek(from, 0, 1).map_err(|_| CopyFailure.Seek)?
     let old_dest = __file_seek(to, 0, 1).map_err(|_| CopyFailure.Seek)?
