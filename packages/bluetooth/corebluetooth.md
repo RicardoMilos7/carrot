@@ -65,17 +65,35 @@ manager construction/teardown is not timed out by this package.
 
 ### Optional real Mac smoke test
 
-Check that the toolchain builds `fixtures/live_corebluetooth.ct` in debug
-and release. To test a live radio, put the resulting binary in a signed Mac
-application bundle, with `CFBundleExecutable`, `CFBundleIdentifier`, and a
-nonempty `NSBluetoothAlwaysUsageDescription` in its Info.plist. Use a host
-application with a normal OS-granted Bluetooth authorization. The fixture
-does not initiate the permission request or modify any device. On a
-powered-on Mac near an advertising peripheral, verify that it prints a
-CoreBluetooth identifier and then exits successfully. Verify the denied
-authorization, adapter-off, and missing usage-description outcomes separately.
-Cross-target object builds exercise both Darwin ABIs, not CoreBluetooth TCC
-or a physical radio.
+Use a powered-on Mac and a test peripheral you control that advertises and
+provides a readable Battery Level. From a trusted Carrot checkout, build the
+fixture into a new app and sign it with your Mac signing identity:
+
+```sh
+app="$HOME/CarrotBluetoothFixture.app"
+python3 tests/check_bluetooth.py --carrot /path/to/carrot --prepare-macos-app "$app"
+codesign --sign "$CARROT_FIXTURE_SIGNING_IDENTITY" "$app"
+```
+
+Preparing the app does not open a radio or request permission. The fixture
+requires an existing OS-granted Bluetooth authorization. With the same
+signed app, get the peripheral UUID by its **exact advertised name** if you
+don't already know it:
+
+```sh
+python3 tests/check_bluetooth.py --macos-app "$app" --macos-name "My BLE test sensor"
+python3 tests/check_bluetooth.py --macos-app "$app" --macos-peripheral "$my_fixture_uuid"
+```
+
+The first command only scans and rejects ambiguous names. Copy the UUID it
+prints into `my_fixture_uuid` for the second command. The second matches that
+exact advertisement and does a read-only Battery Level check before reporting
+success. Use only a fixture you built and signed yourself; the harness checks
+the signature and bundle shape, not who wrote the executable. It refuses to
+launch the physical fixture in CI, and never modifies a device or initiates a
+permission request itself. Verify denied authorization, adapter-off, and missing
+usage-description outcomes separately. Cross-target and CI builds do not test
+CoreBluetooth permissions or the physical radio.
 
 ## Owned CoreBluetooth GATT session
 
@@ -131,9 +149,9 @@ The library does not request authorization or start a pairing flow itself.
 Apple controls the behavior when an already authorized host accesses a
 peripheral that requires a bond.
 
-The fixture `fixtures/live_corebluetooth_gatt.ct` takes the same app's
-CoreBluetooth peripheral UUID as its command-line argument, enumerates
-services/characteristics/descriptors, and reads Battery Level if present. For
+The fixture `fixtures/live_corebluetooth_gatt.ct` uses that same app's
+CoreBluetooth peripheral UUID to scan, connect, enumerate GATT, and require a
+valid Battery Level read. For
 full hardware validation, use a peripheral you control with separate readable,
 writable, and notifiable attributes; verify both write modes, notification
 ordering and cancellation, remote disconnect, waiting for write readiness,

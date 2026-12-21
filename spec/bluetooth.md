@@ -71,7 +71,10 @@ BlueZ central.
   PID. It runs LE advertising, portable GATT read/write/notification, and
   session ownership checks only against that provisioned fixture.
   It does not configure controllers or the daemon. Physical tests are explicit
-  and use the platform's documented fixture.
+  and use the platform's documented fixture. On macOS the validator can build
+  an unsigned test app without a radio; the separate hardware mode validates
+  the trusted local app's signature, refuses CI, and only connects to an
+  explicitly selected CoreBluetooth UUID. Name-based discovery is scan-only.
 
 - **BTLE11. Portable scan.** `Scan.start` selects the native scan stream for
   a local `AdapterInfo`. Linux selects the given HCI adapter; Windows and

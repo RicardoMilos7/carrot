@@ -43,17 +43,9 @@ if [[ -z $sanitizer_cc ]] || ! command -v "$sanitizer_cc" >/dev/null; then
     exit 1
 fi
 
-for tool in cmake python3 xvfb-run; do
+for tool in cmake python3; do
     command -v "$tool" >/dev/null || { echo "Missing required tool: $tool" >&2; exit 1; }
 done
-
-# Ubuntu's software GLX implementation dlopens this DRI module. An unloaded
-# driver loses its global roots before LSan scans process-lifetime allocations.
-mesa_dri="/usr/lib/$(cc -print-multiarch)/dri/swrast_dri.so"
-if [[ ! -f $mesa_dri ]]; then
-    echo "Missing Mesa software DRI module: $mesa_dri" >&2
-    exit 1
-fi
 
 llvm_symbolizer="${LLVM_SYS_231_PREFIX:-/usr/lib/llvm-23}/bin/llvm-symbolizer"
 if [[ -x $llvm_symbolizer ]]; then
@@ -84,18 +76,47 @@ provider glfw glfw -DGLFW_BUILD_X11=OFF -DGLFW_BUILD_WAYLAND=OFF \
 
 # No system-library fallback: every provider comes from its pinned build tree.
 # Box2D's upstream build puts shared libraries in bin, not lib.
-args=(
-    --carrot "$carrot" --require-runtime --audit-destructors --sanitize leak --raylib-display
-    --raylib-mesa-dri "$mesa_dri"
-    --sdk "raylib=$sdk/raylib/src" --library "raylib=$build/raylib/lib/libraylib.so"
+common=(--carrot "$carrot" --require-runtime --audit-destructors --sanitize leak)
+raylib=(--sdk "raylib=$sdk/raylib/src" --library "raylib=$build/raylib/lib/libraylib.so")
+headless=(
     --sdk "sdl3=$sdk/sdl/include" --library "sdl3=$build/sdl/lib/libSDL3.so"
     --sdk "box2d=$sdk/box2d/include" --library "box2d=$build/box2d/bin/libbox2d.so"
     --sdk "glfw=$sdk/glfw/include" --library "glfw=$build/glfw/lib/libglfw.so"
 )
+export CARROT_CC="$sanitizer_cc" LIBGL_ALWAYS_SOFTWARE=1
+unset SDL_DYNAMIC_API
+
+# Keep the independent headless proof even if the display or Mesa fails. A
+# failure in either phase or profile still fails the required CI step.
+failed=0
+for profile in debug release; do
+    mode=()
+    if [[ $profile == release ]]; then mode=(--release); fi
+    echo "Stage 3 headless binding lifetimes ($profile)"
+    if ! python3 tests/check_stage3_bindings.py "${common[@]}" "${headless[@]}" "${mode[@]}"; then
+        echo "Headless binding lifetimes failed ($profile)." >&2
+        failed=1
+    fi
+done
+
+# Ubuntu's software GLX implementation dlopens this DRI module. An unloaded
+# driver loses its global roots before LSan scans process-lifetime allocations.
+mesa_dri="/usr/lib/$(cc -print-multiarch)/dri/swrast_dri.so"
+if ! command -v xvfb-run >/dev/null || [[ ! -f $mesa_dri ]]; then
+    echo "Missing software display prerequisite: need xvfb-run and $mesa_dri." >&2
+    exit 1
+fi
 
 # Xvfb owns this display. Mesa renders in software; exercises need no physical
 # GPU, gamepad, audio device, or desktop session.
-export CARROT_CC="$sanitizer_cc" LIBGL_ALWAYS_SOFTWARE=1
-unset SDL_DYNAMIC_API
-xvfb-run -a python3 tests/check_stage3_bindings.py "${args[@]}"
-xvfb-run -a python3 tests/check_stage3_bindings.py "${args[@]}" --release
+for profile in debug release; do
+    mode=()
+    if [[ $profile == release ]]; then mode=(--release); fi
+    echo "Raylib software GL and headless image lifetimes ($profile)"
+    if ! xvfb-run -a python3 tests/check_stage3_bindings.py "${common[@]}" "${raylib[@]}" \
+        --raylib-display --raylib-mesa-dri "$mesa_dri" "${mode[@]}"; then
+        echo "Raylib software display lifetimes failed ($profile)." >&2
+        failed=1
+    fi
+done
+exit "$failed"

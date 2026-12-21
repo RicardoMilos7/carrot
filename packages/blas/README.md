@@ -140,7 +140,8 @@ The libraries must use 32-bit BLAS integers and `size_t` CBLAS IAMAX
 results. A successful link does not prove that the provided functions
 match that ABI. The macOS and Windows adapter rejects a linked OpenBLAS
 provider that reports ILP64. Accelerate has a distinct CBLAS IAMAX/LAPACK
-ABI; use the existing dynamic `Blas.open_with(Provider.Accelerate)` there.
+ABI; use `Blas.open_with(Provider.Accelerate)` for the dynamic provider,
+or the separate linked SDK adapter below.
 The linked macOS and Windows OpenBLAS adapters also expose its global
 thread controls. The Linux adapter can link Netlib and does not assume
 OpenBLAS-only exports; use dynamic OpenBLAS on Linux when you need them.
@@ -169,3 +170,29 @@ C:/absolute/libopenblas.dll --import-lib C:/absolute/libopenblas.lib`.
 The gate runs the debug and release numerical fixtures, verifies the
 standalone consumer's native imports, and checks that an ordinary BLAS
 consumer does not gain those imports.
+
+## Link Apple Accelerate on macOS
+
+Use the separate `blas_accelerate_linked` companion when the system
+framework should be a normal linker dependency. It uses the SDK's LP64
+headers with `ACCELERATE_NEW_LAPACK`, not the OpenBLAS/LAPACKE ABI.
+Build the bridge with the Xcode command-line tools for macOS 13.3 or later:
+
+```sh
+bridge_dir="$(mktemp -d)"
+bridge="$bridge_dir/libcarrot_accelerate.dylib"
+xcrun --sdk macosx clang -std=c17 -Wall -Wextra -Werror -O2 -fvisibility=hidden \
+  -mmacosx-version-min=13.3 -dynamiclib -install_name "$bridge" \
+  packages/blas/accelerate_linked/native/accelerate_bridge.c \
+  -framework Accelerate -o "$bridge"
+LIBRARY_PATH="$bridge_dir${LIBRARY_PATH:+:$LIBRARY_PATH}" \
+  carrot run packages/blas/accelerate_linked/examples/smoke
+python3 tests/check_blas.py --provider linked-accelerate --accelerate-bridge "$bridge"
+```
+
+For application packaging, build the trusted bridge with install name
+`@loader_path/libcarrot_accelerate.dylib` and ship it beside the
+executable. The native test gate instead uses the bridge's own absolute
+development path to validate test executables in isolated directories.
+The unchanged ordinary `blas` package does not link the adapter or
+the framework.

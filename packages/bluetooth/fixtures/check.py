@@ -12,6 +12,7 @@ import sys
 import tempfile
 
 from virtual_gate import EmulatorMissing, build_virtual, run_virtual
+from mac_fixture import checked_executable, prepare_app, run_app
 
 FIXTURES = Path(__file__).resolve().parent
 ROOT = FIXTURES.parents[2]
@@ -39,10 +40,33 @@ def main():
         "--build-virtual-hci-only", action="store_true",
         help="compile and link the Linux btvirt fixture without opening a bus or using controllers",
     )
+    mode.add_argument("--prepare-macos-app", metavar="NEW.app", help="build an unsigned Mac hardware fixture, without opening a radio")
+    mode.add_argument("--macos-app", metavar="SIGNED.app", help="run a trusted, already authorized Mac fixture on the explicitly selected peripheral")
+    peer_mode = parser.add_mutually_exclusive_group()
+    peer_mode.add_argument("--macos-peripheral", metavar="UUID", help="CoreBluetooth UUID used with --macos-app")
+    peer_mode.add_argument("--macos-name", metavar="NAME", help="find the UUID for one exact advertised name, without connecting")
     parser.add_argument("--require-virtual-hci", action="store_true", help="fail instead of skipping missing btvirt provisioning")
     args = parser.parse_args()
     if args.build_virtual_hci_only and (args.require_virtual_hci or args.require_private_bus):
         parser.error("--build-virtual-hci-only does not run either live check")
+    if (args.macos_peripheral is not None or args.macos_name is not None) and not args.macos_app:
+        parser.error("--macos-peripheral and --macos-name require --macos-app")
+    if (args.macos_app or args.prepare_macos_app) and (args.require_virtual_hci or args.require_private_bus):
+        parser.error("Mac app modes do not run a Linux bus fixture")
+    if args.macos_app and args.release:
+        parser.error("select the profile when building with --prepare-macos-app")
+    if args.macos_app:
+        env = os.environ.copy()
+        peer = (
+            args.macos_peripheral if args.macos_peripheral is not None
+            else env.get("CARROT_TEST_BLUETOOTH") or env.get("BURDIN_TEST_BLUETOOTH")
+        )
+        try:
+            with tempfile.TemporaryDirectory(prefix="carrot-ble-mac-") as work:
+                run_app(args.macos_app, peer, args.macos_name, env, work)
+        except (OSError, ValueError, subprocess.SubprocessError) as why:
+            raise SystemExit(f"FAIL macOS Bluetooth fixture: {why}") from why
+        return
     tool = shutil.which(args.carrot)
     if tool is None:
         parser.error(f"Carrot executable not found: {args.carrot}")
@@ -56,6 +80,13 @@ def main():
     profile = ["--release"] if args.release else []
     # All generated files inherit the caller's temp-directory choice.
     with tempfile.TemporaryDirectory(prefix="carrot-ble-validate-") as work:
+        if args.prepare_macos_app:
+            try:
+                app = prepare_app(args.prepare_macos_app, tool, profile, work, env, FIXTURES)
+            except (OSError, ValueError, subprocess.SubprocessError) as why:
+                raise SystemExit(f"FAIL preparing macOS Bluetooth fixture: {why}") from why
+            print(f"Built unsigned fixture: {app}. Sign and authorize it on your Mac; no radio was opened.", flush=True)
+            return
         if args.build_virtual_hci_only:
             try:
                 build_virtual(tool, profile, work, env, FIXTURES)
@@ -74,6 +105,10 @@ def main():
             [tool, "test", "--offline", "--lib", "-j1", *profile, str(ROOT / "packages" / "bluetooth"), "portable scan"],
             cwd=work, env=env, check=True, timeout=180,
         )
+        if platform.system() in {"Linux", "Darwin"}:
+            subprocess.run(
+                [sys.executable, str(FIXTURES / "test_mac_fixture.py")], cwd=work, env=env, check=True, timeout=10,
+            )
         if platform.system() == "Linux":
             subprocess.run(
                 [sys.executable, str(FIXTURES / "test_virtual_gate.py")], cwd=work, env=env, check=True, timeout=10,
@@ -102,11 +137,13 @@ def main():
             )
             print("Windows: native WinRT scan and GATT fixture built without opening a radio", flush=True)
         elif host == "Darwin":
-            for name in ("live_corebluetooth", "live_corebluetooth_gatt"):
-                subprocess.run(
-                    [tool, "build", "--offline", *profile, str(FIXTURES / f"{name}.ct"), "-o", str(Path(work) / name)],
-                    cwd=work, env=env, check=True, timeout=180,
-                )
+            subprocess.run(
+                [tool, "build", "--offline", *profile, str(FIXTURES / "live_corebluetooth.ct"),
+                 "-o", str(Path(work) / "live_corebluetooth")],
+                cwd=work, env=env, check=True, timeout=180,
+            )
+            app = prepare_app(Path(work).resolve() / "CarrotBluetoothFixture.app", tool, profile, work, env, FIXTURES)
+            checked_executable(app)
             subprocess.run(
                 [tool, "test", "--offline", "--lib", "-j1", *profile, str(ROOT / "packages" / "bluetooth"), "CoreBluetooth"],
                 cwd=work, env=env, check=True, timeout=180,
@@ -127,7 +164,7 @@ def main():
             )
             subprocess.run(command, cwd=work, env=env, check=True, timeout=120)
         elif host == "Darwin":
-            print("SKIP radio: use the signed macOS smoke app and peripheral identifier, not a MAC address", flush=True)
+            print("SKIP radio: use --macos-app and a CoreBluetooth UUID for an explicit signed app run", flush=True)
         else:
             print("SKIP radio: no fixture for this platform", flush=True)
 

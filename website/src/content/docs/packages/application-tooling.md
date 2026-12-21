@@ -296,3 +296,8 @@ CI builds the virtual HCI fixture in debug and release without using a radio.
 The live virtual check separately needs an isolated Linux guest with two
 powered virtual controllers and a private BlueZ daemon; it exercises
 portable GATT reads, writes, notification delivery, and handle ownership.
+For an explicit physical check on a Mac, use
+`tests/check_bluetooth.py --prepare-macos-app` to build the fixture without
+using the radio. After signing and authorizing the app, the separate
+`--macos-app` mode checks the app signature and scans for the supplied
+CoreBluetooth UUID before reading Battery Level. It does not run in CI.

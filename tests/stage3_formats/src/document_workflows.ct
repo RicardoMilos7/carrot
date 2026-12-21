@@ -3,10 +3,55 @@
 use dotenv
 use html
 use markdown
+use mime.MediaType
 use semver.{Version, VersionReq}
 use url.Url
 
 priv use corpus.fixture_text
+priv use main.verify
+
+// Typed values select a release and safe query parameter values. Bytes from
+// the generator never become markup, dotenv syntax, or a destination.
+priv fn check_generated_release(ordinal: usize, detailed: bool): Result<()> {
+    let labels = ["Café & carrots", "Sopa 🍲", "beta #1", "winter harvest"]
+    let label = labels[ordinal % labels.len()]
+    let kind = if detailed { "release notes" } else { "summary" }
+    let pairs = List.from([("label".to_string(), label.to_string()), ("label".to_string(), kind.to_string())])
+    let query = url.serialize_form(&pairs)
+    let minor = ordinal % 13
+    let patch = if detailed { 7 } else { 0 }
+    let expected = format("1.{minor}.{patch}+proof")
+    let mut config = format("BASE=1.{minor}.{patch}\nLABEL='{label}'\n")
+    config.push_str(r"TAG=${BASE}+proof")
+    config.push_str("\n")
+    let env = dotenv.parse(config.as_str())?
+    let tag = env.get(&"TAG".to_string()).unwrap()
+    let title = env.get(&"LABEL".to_string()).unwrap()
+    let version = Version.parse(tag.as_str())?
+    let requirement = VersionReq.parse(format("~1.{minor}").as_str())?
+    verify(title.as_str() == label && format("{}", version) == expected, "generated release tag and label")?
+    verify(requirement.matches(&version), "generated release is accepted by its own minor range")?
+    let next = Version.parse(format("1.{}.0", minor + 1).as_str())?
+    verify(!requirement.matches(&next), "generated minor range refuses the next minor")?
+
+    let notes = format("# {title}\n\n[{kind}](https://EXAMPLE.test:443/releases?{query}#overview).\n")
+    let rendered = markdown.to_html(notes.as_str())
+    let doc = html.parse(rendered.as_str())
+    let heading = doc.find("h1").unwrap()
+    let link = doc.find("a").unwrap()
+    verify(doc.text_content(heading).as_str() == label, "generated heading text")?
+    verify(doc.text_content(link).as_str() == kind, "generated link text")?
+    let target = Url.parse(doc.attr(link, "href").unwrap().as_str())?
+    verify(target.hostname().as_str() == "example.test", "generated link origin")?
+    verify(target.port().is_none(), "generated link default port removal")?
+    verify(target.query_pairs() == pairs, "generated link repeated query values")?
+    let encoded_type = format("Text/HTML; Charset=UTF-8; profile=\"{kind}\"")
+    let media = MediaType.parse(encoded_type.as_str())?
+    verify(media.essence().as_str() == "text/html", "generated media type essence")?
+    verify(media.charset() == Option.Some("UTF-8".to_string()), "generated media charset")?
+    verify(media.param("profile") == Option.Some(kind.to_string()), "generated quoted media parameter")?
+    Result.Ok(())
+}
 
 test "release notes retain Unicode and repeated URL query values across Markdown and HTML" {
     let source = fixture_text(embed("fixtures/release-notes.md"))?

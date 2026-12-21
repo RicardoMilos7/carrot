@@ -12,7 +12,7 @@ use toml
 use xml
 use yaml
 
-priv use main.{Metadata, Record, verify}
+priv use main.{Metadata, Record, decode_proto_record, verify}
 
 priv const FIXTURE_LIMIT: usize = 4096
 
@@ -25,6 +25,7 @@ priv enum Wire : Copy {
     MessagePack,
     BincodeStandard,
     BincodeLegacy,
+    Protobuf,
 }
 
 priv error enum CorpusError {
@@ -55,6 +56,7 @@ priv fn decode_fixture(wire: Wire, data: [u8]): Result<Record> {
         Wire.MessagePack => Result.Ok(
             msgpack.from_bytes_with_limits<Record>(data, msgpack.Limits.new(16, FIXTURE_LIMIT))?,
         ),
+        Wire.Protobuf => decode_proto_record(data),
         Wire.BincodeStandard => Result.Ok(
             bincode.from_bytes_with<Record>(
                 data,
@@ -105,6 +107,7 @@ test "binary corpus decodes independent encodings and rejects a missing final by
     replay_binary(Wire.MessagePack, embed("fixtures/corpus.msgpack.hex"), &expected)?
     replay_binary(Wire.BincodeStandard, embed("fixtures/corpus.bincode-standard.hex"), &expected)?
     replay_binary(Wire.BincodeLegacy, embed("fixtures/corpus.bincode-legacy.hex"), &expected)?
+    replay_binary(Wire.Protobuf, embed("fixtures/corpus.protobuf.hex"), &expected)?
 }
 
 test "byte fixture bounds, invalid UTF-8, and incomplete text are ordinary errors" {

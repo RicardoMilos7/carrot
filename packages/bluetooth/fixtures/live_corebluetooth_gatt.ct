@@ -1,8 +1,75 @@
 //! Read-only, opt-in CoreBluetooth smoke test on a specified peripheral.
 //! See ../corebluetooth.md for bundle and authorization requirements.
-use bluetooth.{BluetoothError, CoreBluetooth, Uuid, uuid16}
+use std.channel.TryRecv
+use std.time.{Duration, Instant}
+
+use bluetooth.{BluetoothError, CoreBluetooth, ScanFilter, Uuid, uuid16}
+
+fn observe(id: Uuid): Result<(), BluetoothError> {
+    let scan = CoreBluetooth.scan_events(ScanFilter.new(), 3000, 64)?
+    let until = Instant.now().checked_add(Duration.from_secs(10)).unwrap()
+    let mut matched = false
+    loop {
+        let now = Instant.now()
+        if now >= until {
+            break
+        }
+        match scan.recv_timeout(until.duration_since(now)) {
+            TryRecv.Value(report) => {
+                if report.id == id {
+                    matched = true
+                    break
+                }
+            }
+            _ => break,
+        }
+    }
+    scan.stop()?
+    if !matched {
+        return Result.Err(
+            BluetoothError.NativeUnavailable("The selected peripheral did not advertise within 10 seconds".to_string()),
+        )
+    }
+    Result.Ok(())
+}
+
+fn identify(name: str): Result<Uuid, BluetoothError> {
+    let filter = ScanFilter { name_prefix: Option.Some(name.to_string()), services: List.new() }
+    let scan = CoreBluetooth.scan_events(filter, 3000, 64)?
+    let until = Instant.now().checked_add(Duration.from_secs(10)).unwrap()
+    let mut matched: Option<Uuid> = Option.None
+    let mut ambiguous = false
+    loop {
+        let now = Instant.now()
+        if now >= until {
+            break
+        }
+        match scan.recv_timeout(until.duration_since(now)) {
+            TryRecv.Value(report) => {
+                if let Option.Some(advertised) = report.data.name {
+                    if advertised.as_str() == name {
+                        if let Option.Some(previous) = matched {
+                            if previous != report.id {
+                                ambiguous = true
+                                break
+                            }
+                        }
+                        matched = Option.Some(report.id)
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    scan.stop()?
+    if ambiguous {
+        return Result.Err(BluetoothError.InvalidInput)
+    }
+    matched.ok_or(BluetoothError.NativeUnavailable("No peripheral with the exact advertised name was seen".to_string()))
+}
 
 fn inspect(id: Uuid): Result<(), BluetoothError> {
+    observe(id)?
     let mut link = CoreBluetooth.connect(id, 5000, 32)?
     let limits = link.write_limits()?
     println("write limits (request, command): {}, {}", limits.with_response, limits.without_response)
@@ -15,23 +82,52 @@ fn inspect(id: Uuid): Result<(), BluetoothError> {
             }
             if service.uuid == uuid16(0x180f) && characteristic.uuid == uuid16(0x2a19) {
                 let battery = link.read_characteristic(&characteristic)?
-                if battery.len() == 1 {
-                    println("battery level: {}%", battery[0])
+                if battery.len() != 1 || battery[0] > 100 {
+                    return Result.Err(BluetoothError.InvalidReply)
                 }
+                link.close()?
+                println("PASS CoreBluetooth hardware: saw the selected advertisement and read Battery Level")
+                return Result.Ok(())
             }
         }
     }
-    link.close()
+    link.close()?
+    Result.Err(
+        BluetoothError.NativeUnavailable("The selected peripheral did not expose a readable Battery Level".to_string()),
+    )
 }
 
 fn main() {
     let argv = env.args()
+    if argv.len() == 3 && argv[1].as_str() == "--identify-exact-name" {
+        let name = argv[2].as_str()
+        if name.is_empty() || name.len() > 248 || name.contains("\0") {
+            eprintln("Expected a nonempty advertised name of at most 248 UTF-8 bytes")
+            process.exit(2)
+        }
+        match identify(name) {
+            Result.Ok(id) => println("CoreBluetooth identifier: {id}"),
+            Result.Err(BluetoothError.InvalidInput) => {
+                eprintln("More than one peripheral used that exact name")
+                process.exit(1)
+            }
+            Result.Err(why) => {
+                eprintln("Could not identify the peripheral: {why}")
+                process.exit(1)
+            }
+        }
+        return
+    }
     if argv.len() != 2 {
-        eprintln("usage: live_corebluetooth_gatt PERIPHERAL_UUID")
+        eprintln("usage: live_corebluetooth_gatt PERIPHERAL_UUID | --identify-exact-name NAME")
         process.exit(2)
     }
     match Uuid.parse(argv[1].as_str()) {
         Result.Ok(id) => {
+            if id == Uuid.nil() {
+                eprintln("The peripheral UUID cannot be nil")
+                process.exit(2)
+            }
             if let Result.Err(why) = inspect(id) {
                 eprintln("CoreBluetooth GATT check failed: {why}")
                 process.exit(1)

@@ -5,11 +5,13 @@ on:
     paths:
       - '.github/workflows/stage3-native.yml'
       - '.github/actions/stage3-binding-abi/**'
+      - '.github/scripts/check-linked-accelerate.sh'
       - 'Cargo.*'
       - 'rust-toolchain.toml'
       - 'crates/**'
       - 'std/**'
       - 'packages/affinity/**'
+      - 'packages/blas/**'
       - 'packages/bluetooth/**'
       - 'packages/box2d/**'
       - 'packages/cpu/**'
@@ -20,6 +22,7 @@ on:
       - 'packages/usb/**'
       - 'packages/zerocopy/**'
       - 'tests/check_affinity*.py'
+      - 'tests/check_blas.py'
       - 'tests/check_bluetooth.py'
       - 'tests/check_cpu*.py'
       - 'tests/check_miniaudio.py'
@@ -100,12 +103,45 @@ jobs:
           restore-keys: |
             release-${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
 
-      - name: Install native LLVM 23 on Intel macOS
+      # Homebrew no longer bottles these dependencies for Intel macOS.
+      # Use the exact native osx-64 LLVM SDK rather than building LLVM and
+      # all of its Homebrew build dependencies during a pull request.
+      - name: Install the pinned Intel macOS LLVM SDK
         if: runner.os == 'macOS'
+        id: intel_llvm
+        uses: mamba-org/setup-micromamba@f457c30a868e4760d3a6fcea5f25dc655b8edf39 # v3.2.1
+        with:
+          micromamba-version: '2.8.1-0'
+          environment-name: carrot-intel-llvm
+          create-args: --override-channels -c conda-forge llvmdev=23.1.7=h58952bc_0
+          init-shell: none
+          generate-run-shell: false
+          post-cleanup: all
+
+      - name: Verify the native Intel LLVM shared library
+        if: runner.os == 'macOS'
+        env:
+          STAGE3_LLVM_PREFIX: ${{ steps.intel_llvm.outputs.environment-path }}
         run: |
-          brew install llvm@23
-          echo "LLVM_SYS_231_PREFIX=$(brew --prefix llvm@23)" >> "$GITHUB_ENV"
-          echo "$(brew --prefix llvm@23)/bin" >> "$GITHUB_PATH"
+          set -euo pipefail
+          test -n "$STAGE3_LLVM_PREFIX"
+          config="$STAGE3_LLVM_PREFIX/bin/llvm-config"
+          xcrun lipo "$config" -verify_arch x86_64
+          test "$("$config" --version)" = 23.1.7
+          "$config" --host-target | grep -Ex 'x86_64-.*-darwin.*'
+          libdir=$("$config" --libdir)
+          libfiles=$("$config" --link-shared --libfiles)
+          test -n "$libfiles"
+          read -r -a libraries <<< "$libfiles"
+          for library in "${libraries[@]}"; do
+            test -f "$library"
+            xcrun lipo "$library" -verify_arch x86_64
+          done
+          echo "LLVM_SYS_231_PREFIX=$STAGE3_LLVM_PREFIX" >> "$GITHUB_ENV"
+          echo "$STAGE3_LLVM_PREFIX/bin" >> "$GITHUB_PATH"
+          # The Conda dylib uses @rpath. Embed the path so subsequent GitHub
+          # steps do not need a more fragile DYLD environment override.
+          echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-Wl,-rpath,$libdir" >> "$GITHUB_ENV"
 
       - name: Set up native ARM64 MSVC
         if: runner.os == 'Windows'
@@ -184,6 +220,11 @@ jobs:
       - name: Verify native file-range and loopback transfers
         timeout-minutes: 10
         run: python tests/check_zerocopy.py --carrot "$STAGE3_CARROT"
+
+      - name: Verify the native linked Apple Accelerate adapter
+        if: runner.os == 'macOS'
+        timeout-minutes: 12
+        run: bash .github/scripts/check-linked-accelerate.sh "$STAGE3_CARROT"
 
       - name: Compare miniaudio layouts and run the native Null device
         timeout-minutes: 12

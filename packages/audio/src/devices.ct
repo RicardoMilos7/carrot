@@ -1,7 +1,8 @@
 // Device enumeration helpers and polling-based device change monitoring.
 
-use backends.{DeviceInfo, list_devices}
 use realtime.StreamDirection
+
+use backends.{DeviceInfo, list_devices}
 
 /// Kind of device-list change detected since the previous refresh.
 /// ```carrot

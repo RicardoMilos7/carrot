@@ -1,6 +1,7 @@
 //! Runtime-loaded LP64 CBLAS and LAPACKE, without an implicit vendor dependency.
 priv use features
 priv use linked
+priv use linked_accelerate
 use lapack.{Eigenvalues, Lu, Svd}
 use matrix
 use matrix.{
@@ -386,6 +387,31 @@ Blas {
         }
     }
 
+    /// Use the separately linked Apple Accelerate LP64 provider on macOS.
+    /// This does not open a shared library explicitly or substitute a vendor.
+    ///
+    /// The caller must link the trusted ABI-1 bridge built against Apple's
+    /// Accelerate SDK. Use the optional `blas_accelerate_linked` adapter to
+    /// supply its link requirement.
+    ///
+    /// ```carrot
+    /// use blas.Blas
+    /// let backend = unsafe { Blas.open_linked_accelerate() } orelse return
+    /// let values = [3.0, -4.0, 4.0]
+    /// assert_eq(backend.iamax(values[0..3]).unwrap(), Option.Some(1))
+    /// ```
+    unsafe fn open_linked_accelerate(): Result<Blas, BlasError> {
+        if !linked_accelerate.available() {
+            return Result.Err(
+                BlasError.Unavailable("the linked Accelerate adapter is not active on this target".to_string()),
+            )
+        }
+        if !linked_accelerate.abi_matches() {
+            return Result.Err(BlasError.Library("unsupported linked Accelerate bridge ABI".to_string()))
+        }
+        Result.Ok(Blas { library: Option.None, lapack: Option.None, accelerate_index: true, shape_panics: false })
+    }
+
     /// Reports whether this handle uses directly linked symbols.
     /// This describes how the handle resolves its symbols, not whether the
     /// OS uses a shared library to back an ordinary executable import.
@@ -427,7 +453,7 @@ Blas {
         if let Option.Some(library) = self.library {
             library.symbol(name).map_err(load_error)
         } else {
-            let address = linked.symbol(name)
+            let address = if self.accelerate_index { linked_accelerate.symbol(name) } else { linked.symbol(name) }
             if address.is_null() {
                 Result.Err(BlasError.Unavailable(name.to_string()))
             } else {
@@ -440,6 +466,9 @@ Blas {
         if let Option.Some(library) = self.library {
             optional_symbol(&library, name)
         } else {
+            if self.accelerate_index {
+                return CPtr.null()
+            }
             linked.thread_symbol(name)
         }
     }

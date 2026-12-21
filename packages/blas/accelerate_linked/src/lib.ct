@@ -1,0 +1,17 @@
+//! Optional link-time access to the Apple system Accelerate provider.
+priv use blas.{Blas, BlasError}
+
+/// Use the linked Apple Accelerate LP64 CBLAS and LAPACK provider on macOS.
+/// The link configuration must supply the trusted bridge built from the
+/// companion's native source against the target's Accelerate SDK. This
+/// does not load a different provider if the adapter is unavailable.
+///
+/// ```carrot
+/// use blas_accelerate_linked
+/// let backend = unsafe { blas_accelerate_linked.open() } orelse return
+/// let vector = [3.0, -4.0, 4.0]
+/// assert_eq(backend.iamax(vector[0..3]).unwrap(), Option.Some(1))
+/// ```
+unsafe fn open(): Result<Blas, BlasError> {
+    Blas.open_linked_accelerate()
+}

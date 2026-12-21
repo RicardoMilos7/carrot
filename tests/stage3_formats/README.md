@@ -17,13 +17,17 @@ the scheduled Linux job uses only the typed-generator seeds as inputs for instru
 | `src/fixtures/release.env` | Dotenv quotation and local substitution feeding SemVer version and requirement parsing |
 
 The `.seed` bytes are little-endian choices for `Gen.from_bytes`. The text target compares compact and pretty JSON
-and XML, round-trips TOML and YAML, and checks flat metadata with CSV and INI. The binary target checks CBOR,
-MessagePack, and both Bincode profiles. All serializers preserve the typed record, with stable re-encoding
+and XML, round-trips TOML and YAML, and checks flat metadata with CSV and INI.
+The same typed cases exercise a Markdown–HTML–URL release note, dotenv expansion
+and SemVer precedence, and quoted MIME parameters. The binary target checks
+CBOR, MessagePack, both Bincode profiles, and Protobuf string, boolean and
+signed-varint fields. All serializers preserve the typed record, with stable re-encoding
 where checked.
 
 The separate `src/corpus.ct` test adapter passes fixed document bytes directly to the real parser after enforcing a
 4 KiB input limit and validating UTF-8 for text formats. The binary documents describe
-`{ meta: { title: "café", enabled: true }, values: [-1, 42] }`. CBOR and MessagePack encode named maps;
+`{ meta: { title: "café", enabled: true }, values: [-1, 42] }`. The Protobuf fixture uses field 1 for the
+string, field 2 for the boolean, and repeated field 3 for zigzag integers. CBOR and MessagePack encode named maps;
 Bincode encodes positional fields with little-endian lengths, with zigzag variable integers in the standard profile
 and fixed-width integers in the legacy profile. These bytes were authored independently of the Carrot encoders.
 The tests also check ordinary incomplete-document rejection and invalid text encoding. Corpus replay does not

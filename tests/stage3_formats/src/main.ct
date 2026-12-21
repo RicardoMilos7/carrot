@@ -8,9 +8,12 @@ use csv
 use ini
 use json
 use msgpack
+use protobuf.{Decoder, Encoder, ProtoError, Tag, WireType}
 use toml
 use xml
 use yaml
+
+priv use document_workflows.check_generated_release
 
 priv struct Metadata : Serialize, Deserialize, Clone, Eq, Debug {
     title: String,
@@ -92,10 +95,55 @@ priv fn check_text(value: &Record): Result<()> {
     let rows = List.from([value.meta.clone()])
     let csv_text = csv.to_string(&rows)?
     verify(csv.from_str<Metadata>(csv_text.as_str())? == rows, "CSV round trip")?
-    Result.Ok(())
+    check_generated_release(value.values.len(), value.meta.enabled)
+}
+
+priv fn encode_proto_record(value: &Record): List<u8> {
+    let mut output = Encoder.new()
+    output.write_tag(1, WireType.LengthDelimited)
+    output.write_string(value.meta.title.as_str())
+    output.write_tag(2, WireType.Varint)
+    output.write_bool(value.meta.enabled)
+    for entry in value.values.as_slice() {
+        output.write_tag(3, WireType.Varint)
+        output.write_sint64(entry)
+    }
+    output.finish()
+}
+
+// A deliberately small schema for the conformance record. Real users can
+// generate their own schema types; the oracle checks the public wire API.
+priv fn proto_fixture_error(why: ProtoError): FixtureError {
+    FixtureError.Mismatch(why.to_string())
+}
+
+priv fn decode_proto_record(data: [u8]): Result<Record> {
+    let mut input = Decoder.new(data)
+    verify(
+        input.read_tag().map_err(proto_fixture_error)? ==
+            Option.Some(Tag { field_number: 1, wire_type: WireType.LengthDelimited }),
+        "Protobuf title field",
+    )?
+    let title = input.read_string().map_err(proto_fixture_error)?
+    verify(
+        input.read_tag().map_err(proto_fixture_error)? ==
+            Option.Some(Tag { field_number: 2, wire_type: WireType.Varint }),
+        "Protobuf enabled field",
+    )?
+    let enabled = input.read_bool().map_err(proto_fixture_error)?
+    let mut values = List<i64>.new()
+    while let Option.Some(tag) = input.read_tag().map_err(proto_fixture_error)? {
+        verify(tag.field_number == 3 && tag.wire_type == WireType.Varint, "Protobuf signed value field")?
+        values.push(input.read_sint64().map_err(proto_fixture_error)?)
+    }
+    Result.Ok(Record { meta: Metadata { title, enabled }, values })
 }
 
 priv fn check_binary(value: &Record): Result<()> {
+    let proto_bytes = encode_proto_record(value)
+    let proto_value = decode_proto_record(proto_bytes.as_slice())?
+    verify(proto_value == *value, "Protobuf round trip")?
+    verify(encode_proto_record(&proto_value) == proto_bytes, "stable Protobuf wire encoding")?
     let cbor_bytes = cbor.to_bytes_deterministic(value)?
     let cbor_value = cbor.from_bytes<Record>(cbor_bytes.as_slice())?
     verify(cbor_value == *value, "CBOR round trip")?

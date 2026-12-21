@@ -2,6 +2,7 @@
 """Exercise committed BLAS oracles and window contracts against a real provider."""
 
 import argparse
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -72,6 +73,8 @@ def verify(config, environment, release):
         expected.add(OPENBLAS)
     if config.feature_default:
         command += ["--features", config.provider]
+    if config.provider == "linked-accelerate":
+        command += ["--features", "linked_accelerate", "--link-lib", config.accelerate_bridge]
     if config.provider == "linked":
         command += ["--features", "linked_lp64"]
         if sys.platform == "win32":
@@ -123,7 +126,15 @@ def verify_link_manifest(config, environment, release):
         root = Path(directory)
         environment = environment | {"CARROT_TARGET_DIR": str(root / "target")}
         exe_suffix = ""
-        if sys.platform == "win32":
+        linked_path = ["packages/blas/linked/examples/smoke"]
+        linked_output = "linked LP64 BLAS: CBLAS and LAPACKE\n"
+        if config.provider == "linked-accelerate":
+            (root / "libcarrot_accelerate.dylib").symlink_to(config.accelerate_bridge)
+            environment = prepend_path(environment, "LIBRARY_PATH", root)
+            providers = {macho_install_name(config.accelerate_bridge)}
+            linked_path = ["packages/blas/accelerate_linked/examples/smoke"]
+            linked_output = "linked Accelerate: CBLAS and LAPACK\n"
+        elif sys.platform == "win32":
             environment = prepend_path(environment, "LIB", Path(config.import_lib).parent)
             providers = {Path(config.cblas).name.lower()}
             exe_suffix = ".exe"
@@ -147,7 +158,7 @@ def verify_link_manifest(config, environment, release):
         linked = root / f"linked{exe_suffix}"
         dynamic = root / f"dynamic{exe_suffix}"
         for executable, example, output in (
-            (linked, ["packages/blas/linked/examples/smoke"], "linked LP64 BLAS: CBLAS and LAPACKE\n"),
+            (linked, linked_path, linked_output),
             (dynamic, ["--example", "smoke", "packages/blas"], "CBLAS: 5 8 9 12\n"),
         ):
             subprocess.run(
@@ -170,6 +181,52 @@ def verify_link_manifest(config, environment, release):
             if text != output:
                 raise RuntimeError(f"standalone {executable.name} consumer did not run the expected provider checks")
     print(f"{'release' if release else 'debug'}: linked consumer ran; native imports matched on both consumers")
+
+
+def verify_accelerate_bridge(path, environment):
+    # The acceptance builds run in isolated temporary directories. Make the
+    # bridge's development install name absolute so dyld needs no preloaded
+    # library, fallback loader variables, or side effects outside this test.
+    install_name = Path(macho_install_name(path))
+    if not install_name.is_absolute() or not install_name.exists() or not install_name.samefile(path):
+        raise RuntimeError("linked Accelerate test bridge needs its own absolute Mach-O install name")
+    dependencies = native_dependencies(path, environment) - {str(install_name)}
+    if not any(item.startswith("/System/Library/Frameworks/Accelerate.framework/") for item in dependencies):
+        raise RuntimeError("SDK bridge did not link the system Accelerate framework")
+    if any("openblas" in item.lower() or "lapacke" in item.lower() for item in dependencies):
+        raise RuntimeError("SDK bridge also linked a non-Accelerate BLAS provider")
+
+    report = subprocess.check_output(
+        ["nm", "-u", path], env=environment, text=True, timeout=30,
+    )
+    undefined = {line.split()[-1] for line in report.splitlines() if line.strip()}
+    source = (ROOT / "packages/blas/accelerate_linked/native/accelerate_bridge.c").read_text(encoding="utf-8")
+    lapack = set(re.findall(r"^\s*LAPACK\(([sd][a-z]+)\),$", source, re.M))
+    expected = {f"_{name}$NEWLAPACK" for name in lapack}
+    if len(expected) != 22 or not expected <= undefined:
+        raise RuntimeError(f"SDK bridge missed required native LAPACK symbols: {sorted(expected - undefined)}")
+    for iamax in ("_cblas_isamax", "_cblas_idamax"):
+        if not {iamax, f"{iamax}$NEWLAPACK"} & undefined:
+            raise RuntimeError(f"SDK bridge lacks a native IAMAX import: {iamax}")
+    if {"_dlopen", "_dlsym"} & undefined or any("$ILP64" in name for name in undefined):
+        raise RuntimeError("SDK bridge contains a dynamic-loader or ILP64 reference")
+
+    bridge = ctypes.CDLL(path)
+    abi = bridge.carrot_accelerate_bridge_abi
+    abi.argtypes = []
+    abi.restype = ctypes.c_uint32
+    lookup = bridge.carrot_accelerate_bridge_symbol
+    lookup.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+    lookup.restype = ctypes.c_void_p
+    if abi() != 1:
+        raise RuntimeError("SDK bridge did not report ABI 1")
+    cblas = set(re.findall(r"^\s*CBLAS\((cblas_[a-z0-9]+)\),$", source, re.M))
+    known = cblas | {name + "$NEWLAPACK" for name in lapack}
+    if len(cblas) != 24 or any(not lookup(name.encode("ascii"), len(name)) for name in sorted(known)):
+        raise RuntimeError("SDK bridge missed required address-table entries")
+    if (lookup(None, 1)
+            or any(lookup(name, len(name)) for name in (b"", b"cblas_ddo", b"cblas_ddot\0", b"cblas_ddot_extra", b"dgesv", b"x" * 33))):
+        raise RuntimeError("SDK bridge incorrectly accepted an unknown or invalid key")
 
 
 def macho_install_name(path):
@@ -212,7 +269,9 @@ def main():
     parser.add_argument("--lapacke", type=library_path, help="separate trusted LP64 LAPACKE provider")
     parser.add_argument("--import-lib", type=library_path,
                         help="MSVC import library for the verified OpenBLAS DLL, in Windows linked mode")
-    parser.add_argument("--provider", choices=("auto", "openblas", "accelerate", "system", "linked"), default="auto",
+    parser.add_argument("--accelerate-bridge", type=library_path,
+                        help="trusted macOS SDK bridge, required for --provider linked-accelerate")
+    parser.add_argument("--provider", choices=("auto", "openblas", "accelerate", "system", "linked", "linked-accelerate"), default="auto",
                         help="require the selected native CBLAS provider")
     parser.add_argument("--cblas-only", action="store_true", help="omit the selected provider's LAPACK checks")
     parser.add_argument("--feature-default", action="store_true",
@@ -226,6 +285,12 @@ def main():
         parser.error("--provider system cannot be combined with --cblas")
     if config.feature_default and (config.cblas or config.provider not in {"openblas", "accelerate"}):
         parser.error("--feature-default requires --provider openblas or accelerate without explicit library paths")
+    if config.accelerate_bridge and config.provider != "linked-accelerate":
+        parser.error("--accelerate-bridge is only for the linked-accelerate provider")
+    if config.provider == "linked-accelerate" and (
+        sys.platform != "darwin" or not config.accelerate_bridge or config.cblas or config.cblas_only
+    ):
+        parser.error("linked-accelerate requires macOS and only an explicit trusted --accelerate-bridge")
     if config.import_lib and (sys.platform != "win32" or config.provider != "linked"):
         parser.error("--import-lib is only used by the Windows linked provider")
     if config.provider == "linked":
@@ -259,9 +324,11 @@ def main():
         environment["CARROT_TEST_BLAS_LAPACKE"] = config.lapacke
     environment.setdefault("OPENBLAS_NUM_THREADS", "1")
     try:
+        if config.provider == "linked-accelerate":
+            verify_accelerate_bridge(config.accelerate_bridge, environment)
         verify(config, environment, False)
         verify(config, environment, True)
-        if config.provider == "linked":
+        if config.provider in {"linked", "linked-accelerate"}:
             verify_link_manifest(config, environment, False)
             verify_link_manifest(config, environment, True)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:

@@ -344,9 +344,12 @@ and call its unsafe `open` with trusted LP64 libraries. On Linux, supply
 CBLAS and LAPACKE. On macOS, supply OpenBLAS and LAPACKE, not Accelerate.
 On Windows, link against the MSVC OpenBLAS import library and deploy its
 matching DLL alongside the application. This does not affect the ordinary
-dynamic `blas` dependency. Check `backend.is_linked()` to distinguish
-these two loading modes. Linked OpenBLAS supports thread controls on macOS
-and Windows.
+dynamic `blas` dependency. To link Apple's system framework instead, use
+the separate macOS-only `blas_accelerate_linked` companion and its native
+SDK bridge. It uses Apple's LP64 IAMAX and LAPACK interfaces rather than the
+OpenBLAS ABI. Check `backend.is_linked()` to distinguish ordinary link-time
+imports from an explicitly loaded provider. Linked OpenBLAS supports thread
+controls on macOS and Windows.
 
 By default, incompatible operation shapes return `BlasError.Shape`.
 Call `backend.with_shape_panics()` if mismatches should panic with the

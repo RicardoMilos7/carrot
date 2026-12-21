@@ -138,9 +138,11 @@ if [[ -n $sanitize ]]; then
     fi
     detect_leaks=0
     if [[ $sanitize == address-leak ]]; then detect_leaks=1; fi
-    "$sanitizer_cc" -std=gnu11 -O1 -g -Wall -Wextra -Werror -fno-omit-frame-pointer -fsanitize=address \
-        "${shared[@]}" -DCMA_TEST_LIFETIMES -I"$header_dir" \
+    sanitizer_flags=(-std=gnu11 -O1 -g -Wall -Wextra -Werror -fno-omit-frame-pointer -fsanitize=address -I"$header_dir")
+    "$sanitizer_cc" "${sanitizer_flags[@]}" "${shared[@]}" -DCMA_TEST_LIFETIMES \
         packages/miniaudio/native/bridge.c "${platform[@]}" -o "$scratch/libminiaudio-sanitized.$suffix"
+    "$sanitizer_cc" "${sanitizer_flags[@]}" -pthread \
+        packages/miniaudio/tests/projected_stream.c "${platform[@]}" -o "$scratch/pcm-routes-sanitized"
     # Build into a distinct target/output directory: a prior ordinary
     # run must not supply the executable to an instrumented bridge.
     CARROT_CC="$sanitizer_cc" CARROT_TARGET_DIR="$scratch/sanitized-target" \
@@ -148,13 +150,20 @@ if [[ -n $sanitize ]]; then
         -o "$scratch/lifetimes-sanitized"
     # In leak mode a blocked runtime or a leak must fail this check, not
     # silently fall back to address-only instrumentation.
-    ASAN_OPTIONS="detect_leaks=$detect_leaks:halt_on_error=1:allocator_may_return_null=1" \
-        LSAN_OPTIONS=exitcode=23 "$scratch/lifetimes-sanitized" \
+    run_sanitized() {
+        ASAN_OPTIONS="detect_leaks=$detect_leaks:halt_on_error=1:allocator_may_return_null=1" \
+            LSAN_OPTIONS=exitcode=23 "$@"
+    }
+    run_sanitized "$scratch/lifetimes-sanitized" \
         "$scratch/libminiaudio-sanitized.$suffix" "${fixture_paths[@]}" > "$scratch/actual"
     require_exact_teardown
+    run_sanitized "$scratch/pcm-routes-sanitized" > "$scratch/actual"
+    printf '%s\n' \
+        'miniaudio projected mono: 256 config bytes, exact wrapped PCM, and native Null lifecycle' \
+        'miniaudio routed playback: 64 frame geometries, stereo signs, wrap and Null lifecycle' | cmp - "$scratch/actual"
     if [[ $detect_leaks == 1 ]]; then
-        echo 'miniaudio native Null teardown passed under AddressSanitizer and LeakSanitizer'
+        echo 'miniaudio Null teardown and exact PCM routing passed under AddressSanitizer and LeakSanitizer'
     else
-        echo 'miniaudio native Null teardown passed under AddressSanitizer only (leak detection disabled)'
+        echo 'miniaudio Null teardown and exact PCM routing passed under AddressSanitizer only (leak detection disabled)'
     fi
 fi

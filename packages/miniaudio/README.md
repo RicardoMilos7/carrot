@@ -406,16 +406,16 @@ and Carrot layouts. Use `--header /path/to/miniaudio.h` to run offline with
 that exact header. On Windows, run from a native Visual Studio developer
 shell for the matching x64 or ARM64 SDK with Clang available. The gate
 builds the bridge DLL, verifies exact decoder and Null-device teardown,
-checks decoded WAV/FLAC samples, and runs both regular and projected Null
-playback in debug and release. No physical audio device is needed.
+checks decoded WAV/FLAC samples, and runs regular, projected and routed
+Null playback in debug and release. No physical audio device is needed.
 On Unix the CI entry point also generates the raw module and checks direct
 Null device, in-memory WAV round-trip and FLAC decoding, sample conversion, and node graph
 calls against the actual upstream implementation in both profiles.
 Run `verify_native.sh --upstream /path/to/miniaudio.h` to include that
 check outside CI.
 
-On Linux with Clang and compiler-rt, also instrument both the native bridge and
-the Carrot Null fixture:
+On Linux with Clang and compiler-rt, also instrument the native bridge,
+exact PCM routing tests, and Carrot Null lifetime fixture:
 
     python3 tests/check_miniaudio.py --carrot /absolute/path/to/carrot \
       --header /path/to/miniaudio.h --sanitize address-leak

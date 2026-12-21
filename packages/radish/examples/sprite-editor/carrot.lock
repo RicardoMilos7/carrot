@@ -6,7 +6,7 @@ version = 1
 name = "audio"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:376c8b7c027c537a5465b040d6d3875c26468a8f4829bbc79f9d3fcc832b96a2"
+checksum = "sha256:1a50615f0bacf91dec4c1245a5a6e915cba3267c5c2ce9bcb809dfffd5e6fd25"
 dependencies = ["linux", "macos", "windows"]
 
 [[package]]

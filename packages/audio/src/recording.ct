@@ -1,11 +1,11 @@
 // High-level bounded capture wrapper over InputStream + lock-free RingBuffer.
 
+use realtime.{BackendKind, CallbackContext, RingBuffer, RtBuffer, StreamConfig, StreamStats}
 use std.atomic.AtomicBool
 use std.sync.Shared
 
 use backends.InputStream
 use errors.AudioError
-use realtime.{BackendKind, CallbackContext, RingBuffer, RtBuffer, StreamConfig, StreamStats}
 use types.{AudioBuffer, AudioMetadata}
 
 /// One bounded block of captured interleaved `f32` samples.

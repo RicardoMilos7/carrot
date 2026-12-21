@@ -7,12 +7,16 @@ priv use std.testing.pass_env
 
 priv use blas.{Blas, BlasError, LapackBackend, Layout, Matrix, Provider, Transpose, Triangle}
 priv use linked
+priv use linked_accelerate
 
 priv fn open_fixture_provider(): Result<Blas, BlasError> {
     let selected = env.get("CARROT_TEST_BLAS_PROVIDER") orelse "auto".to_string()
     if selected == "linked" {
         // The native gate links explicitly supplied, trusted LP64 libraries.
         return unsafe { Blas.open_linked_lp64() }
+    }
+    if selected == "linked-accelerate" {
+        return unsafe { Blas.open_linked_accelerate() }
     }
     let provider = match selected.as_str() {
         "auto" => Provider.Auto,
@@ -133,6 +137,19 @@ test "unconfigured linked constructor reports unavailable without falling back" 
     }
 }
 
+#[pass_env("LD_LIBRARY_PATH")]
+test "unconfigured linked Accelerate constructor does not substitute a vendor" {
+    if !linked_accelerate.available() {
+        let result = unsafe { Blas.open_linked_accelerate() }
+        match result {
+            Result.Err(BlasError.Unavailable(message)) => {
+                assert_eq(message.as_str(), "the linked Accelerate adapter is not active on this target")?
+            }
+            _ => panic("inactive linked Accelerate constructor unexpectedly resolved a provider"),
+        }
+    }
+}
+
 #[
     pass_env("LD_LIBRARY_PATH"),
     pass_env("OPENBLAS_NUM_THREADS"),
@@ -144,7 +161,7 @@ test "unconfigured linked constructor reports unavailable without falling back" 
 test "native BLAS IAMAX obeys the selected provider ABI and first-index ties" {
     let blas = optional_fixture_provider() orelse return skip("LP64 CBLAS is unavailable")
     let provider = env.get("CARROT_TEST_BLAS_PROVIDER") orelse "auto".to_string()
-    assert_eq(blas.is_linked(), provider.as_str() == "linked")?
+    assert_eq(blas.is_linked(), provider.as_str() == "linked" || provider.as_str() == "linked-accelerate")?
     let values: [f64; 4] = [1.0, -4.0, 4.0, 0.0]
     let narrow: [f32; 4] = [1.0, 4.0, -4.0, 0.0]
     assert_eq(blas.iamax(values[0..0])?, Option.None)?
@@ -164,7 +181,12 @@ test "native BLAS IAMAX obeys the selected provider ABI and first-index ties" {
 test "native BLAS reports the complete LAPACK provider without running a calculation" {
     let blas = optional_fixture_provider() orelse return skip("LP64 CBLAS is unavailable")
     let backend = blas.lapack_backend() orelse return skip("full LP64 LAPACK is unavailable")
-    let expected = if blas.needs_accelerate_lapack() { LapackBackend.Accelerate } else { LapackBackend.Lapacke }
+    let requested = env.get("CARROT_TEST_BLAS_PROVIDER") orelse "auto".to_string()
+    let expected = if requested == "linked-accelerate" || blas.needs_accelerate_lapack() {
+        LapackBackend.Accelerate
+    } else {
+        LapackBackend.Lapacke
+    }
     assert_eq(backend, expected)?
 }
 

@@ -52,6 +52,20 @@ checksum = "sha256:cd69ebc392d655a399de07bfe2ee5ebee27bfb6061f8c5bfd8e177b24a040
 dependencies = []
 
 [[package]]
+name = "linux"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:fcbc3e138a0f60ada078f2476a2a339cbba8b887217a8c15bc843bf55ca7a44a"
+dependencies = []
+
+[[package]]
+name = "macos"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:2db8f287bc12648d55e8024656708af4002e30deeea3a514bbc83658492ed133"
+dependencies = []
+
+[[package]]
 name = "markdown"
 version = "0.1.0"
 source = "official"
@@ -59,11 +73,25 @@ checksum = "sha256:3b0c83b848d58057440f50ba38298055f82b34796a0ff44fdbb9b816dbe6e
 dependencies = ["html"]
 
 [[package]]
+name = "mime"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:8036bfc277fe9b72834adebdb59ec691ad179ba147ec8b2bb2de03c4649cb419"
+dependencies = ["tempfile"]
+
+[[package]]
 name = "msgpack"
 version = "0.1.0"
 source = "official"
 checksum = "sha256:d0571454c013018769352d6359efcf75cf02ca691283b970bda9933c187cba8a"
 dependencies = []
+
+[[package]]
+name = "protobuf"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:8a1da96c4c7dd14cfae1867a971dd2a41b6db8b1235ceb8e7699f8927e79090d"
+dependencies = ["json"]
 
 [[package]]
 name = "semver"
@@ -75,7 +103,14 @@ dependencies = []
 [[package]]
 name = "stage3_formats"
 version = "0.1.0"
-dependencies = ["bincode", "cbor", "csv", "dotenv", "html", "ini", "json", "markdown", "msgpack", "semver", "toml", "url", "xml", "yaml"]
+dependencies = ["bincode", "cbor", "csv", "dotenv", "html", "ini", "json", "markdown", "mime", "msgpack", "protobuf", "semver", "toml", "url", "xml", "yaml"]
+
+[[package]]
+name = "tempfile"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:1b9502e007bdcdc3d34db6978d4e493ac647cf9175a75f09b8c1fc302b0b82a8"
+dependencies = ["linux", "macos", "windows"]
 
 [[package]]
 name = "toml"
@@ -90,6 +125,13 @@ version = "0.1.0"
 source = "official"
 checksum = "sha256:caf9524102930d21d4294b33adc58b3fc9c1f092d1f2d87e369be26cd400d388"
 dependencies = ["json"]
+
+[[package]]
+name = "windows"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:b6c69298185ff7940027d32f442333df25fe87be8e7f4e6b2e3dbbe46f393eee"
+dependencies = []
 
 [[package]]
 name = "xml"

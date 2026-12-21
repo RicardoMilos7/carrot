@@ -201,6 +201,8 @@ The CI probe builds the platform-specific smoke examples without opening either
 radio. Opt-in Windows hardware testing uses an explicit six-octet test
 peripheral through `CARROT_TEST_BLUETOOTH`. The Windows live fixture
 also accepts `--owned-watch` to test a Battery Level stream alongside a
-read. macOS physical tests require the
-signed, authorized fixture app described in the platform guide. Neither native
+read. On macOS, `tests/check_bluetooth.py --prepare-macos-app` builds the
+fixture. Its explicit `--macos-app` mode validates and runs the signed,
+already authorized fixture from the [platform guide](corebluetooth.md).
+Neither native
 backend runs pairing UI or claims physical-device verification from a build.

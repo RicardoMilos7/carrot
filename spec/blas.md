@@ -59,18 +59,26 @@ native symbols are resident for the program's lifetime under ordinary OS
 linkage. The constructor requires one trusted LP64 ABI across the
 libraries and `size_t` IAMAX results. Link success alone cannot establish
 that ABI. The macOS and Windows adapter additionally rejects OpenBLAS
-when its linked configuration reports ILP64. The adapter does not bind
-Apple's framework; use the dynamic Accelerate backend for it. If the
-linkable adapter is not active, the linked constructor reports unavailable
-rather than loading some other provider. `Blas.is_linked()` reports this
-symbol-resolution mode, independent of OS dynamic library dependencies.
-An ordinary dynamic consumer has no static references to these
-CBLAS/LAPACKE symbols.
+when its linked configuration reports ILP64. The macOS-only
+`blas_accelerate_linked` companion links the SDK bridge instead. Its C
+boundary uses `ACCELERATE_NEW_LAPACK` without ILP64, statically checks
+the signed 32-bit integer and both IAMAX function types, and links Apple
+Accelerate via the system linker. Its ABI-1 exports return addresses only
+for the reviewed LP64 CBLAS and NEWLAPACK routines, not via a runtime
+symbol loader. The plain `blas` dependency still defaults to dynamic
+providers. An inactive linked constructor reports unavailable rather
+than loading some other provider. `Blas.is_linked()` reports how the
+handle resolves the symbols, independent of OS dynamic library
+dependencies. An ordinary dynamic consumer has no static references
+to the bridge or these CBLAS/LAPACKE exports.
 
 The native CI gates exercise linked and dynamic providers independently.
 For both profiles the manifest-only example must contain the selected
 provider imports in its ELF, Mach-O, or PE binary and run correctly; the
-ordinary example must build without those imports.
+ordinary example must build without those imports. The linked Accelerate
+gate additionally checks the bridge's direct system framework dependency,
+the 22 LP64 NEWLAPACK imports, both IAMAX imports, and the bounded lookup
+table before running the native fixtures.
 
 ## BL2. Layout, storage, and shape checks
 

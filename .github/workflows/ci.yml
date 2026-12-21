@@ -710,6 +710,13 @@ jobs:
         uses: ./.github/actions/stage3-binding-abi
         with:
           carrot: target/ci/carrot
+      - name: Install Linux GPU, font and display test libraries
+        if: matrix.part == 'tools-pkg-native'
+        run: sudo apt-get install -y --no-install-recommends xvfb xauth mesa-vulkan-drivers libgl-dev libgl1-mesa-dri libvulkan1 libharfbuzz0b libfreetype6 libfontconfig1 libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxrender-dev libxinerama-dev
+      - name: Check pinned Stage 3 binding lifetimes with LeakSanitizer
+        if: matrix.part == 'tools-pkg-native'
+        timeout-minutes: 25
+        run: bash .github/scripts/check-stage3-binding-leaks.sh target/ci/carrot target/stage3-sdk
       - name: Check miniaudio configuration ABI and Null teardown with ASan and LSan
         if: matrix.part == 'tools-pkg-native'
         timeout-minutes: 10
@@ -750,13 +757,6 @@ jobs:
       - name: Check font fallback and shaping package
         if: matrix.part == 'tools-pkg-native'
         run: target/ci/carrot test packages/fonts
-      - name: Install Linux GPU, font and display test libraries
-        if: matrix.part == 'tools-pkg-native'
-        run: sudo apt-get install -y --no-install-recommends xvfb xauth mesa-vulkan-drivers libgl-dev libgl1-mesa-dri libvulkan1 libharfbuzz0b libfreetype6 libfontconfig1 libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxrender-dev libxinerama-dev
-      - name: Check pinned Stage 3 binding lifetimes with LeakSanitizer
-        if: matrix.part == 'tools-pkg-native'
-        timeout-minutes: 25
-        run: bash .github/scripts/check-stage3-binding-leaks.sh target/ci/carrot target/stage3-sdk
       - name: Check font fixtures
         if: matrix.part == 'tools-pkg-native'
         env:
@@ -1596,6 +1596,10 @@ jobs:
       - name: Check native macOS Accelerate CBLAS and supported LAPACK routines
         if: matrix.part == 'tools-pkg-native'
         run: python3 tests/check_blas.py --carrot target/ci/carrot --provider accelerate --feature-default
+      - name: Check the native linked Apple Accelerate adapter
+        if: matrix.part == 'tools-pkg-native'
+        timeout-minutes: 12
+        run: bash .github/scripts/check-linked-accelerate.sh target/ci/carrot
       - name: Check native macOS OpenBLAS and LAPACKE oracles
         if: matrix.part == 'tools-pkg-native'
         timeout-minutes: 12
@@ -2922,7 +2926,7 @@ jobs:
       - name: Fuzz the formatter
         run: CARROT_FMT_FUZZ_SEED="${{ github.run_id }}" CARROT_FMT_FUZZ_MUTATIONS=300000 cargo test --release -p carrot_fmt --test fuzz
 
-      - name: Fuzz bounded JSON, TOML, CBOR and MessagePack round trips
+      - name: Fuzz bounded structured round trips for official formats
         env:
           # Use the compiler and runtime in the restored LLVM tree, not the apt-installed PATH symlink.
           CARROT_CC: /usr/lib/llvm-23/bin/clang
