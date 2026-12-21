@@ -127,3 +127,9 @@ Regenerate the test-only snapshot from the same upstream header with
 tests/regenerate_layout.py; see its --help. Supplying the local C include
 directory to bindgen can be necessary (for example -I
 "$(cc -print-file-name=include)" on GCC).
+
+`python3 tests/check_miniaudio.py --carrot /absolute/path/to/carrot` is the CI
+entry point. It verifies the upstream header digest before comparing native C
+and Carrot layouts. Use `--header /path/to/miniaudio.h` to run offline with
+that exact header. Linux and macOS also run Null-device lifetime checks; the
+Windows CI gate checks the C layout and does not use a sound device.
