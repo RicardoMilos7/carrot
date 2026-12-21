@@ -19,6 +19,7 @@ from check_stage3_bindings import (
     run_raylib_softpipe,
     runtime_env,
     sanitizer_settings,
+    verify_raylib_image_leak_detection,
 )
 from check_stage3_headless_bindings import provider_files
 
@@ -182,6 +183,32 @@ class RaylibRendererGuard(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "failed with status 23"):
                 self.run_with_output(["softpipe", "softpipe"], 23, report)
         self.assertIn(report, errors.getvalue())
+
+class RaylibImageLeakGuard(unittest.TestCase):
+    def test_pinned_process_must_report_the_expected_package_allocation(self):
+        oracle = Path("raylib-window-reference")
+        work = Path("raylib-test")
+        argv = [oracle, "--leak-image"]
+        leak = ("LeakSanitizer: detected memory leaks\n"
+                "Direct leak of 1156 byte(s) in 1 object(s) allocated from:\n"
+                "    #1 0x7f0000 in GenImageColor (/test/libraylib.so+0x1000)\n"
+                "SUMMARY: LeakSanitizer: 1156 byte(s) leaked in 1 allocation(s).\n")
+        for code, report, passes in (
+            (23, leak, True), (0, leak, False), (23, "", False),
+            (23, leak.replace("GenImageColor", "glXCreateContext"), False),
+            (23, leak.replace("1156", "224"), False),
+            (23, leak.replace("1156 byte(s) leaked", "1380 byte(s) leaked"), False),
+        ):
+            with self.subTest(code=code, report=report), patch(
+                "check_stage3_bindings.run", return_value=CompletedProcess(argv, code, "", report)
+            ) as run:
+                if passes:
+                    with redirect_stdout(StringIO()):
+                        verify_raylib_image_leak_detection(oracle, cwd=work, env={})
+                else:
+                    with self.assertRaisesRegex(ValueError, "expected native raylib image leak"):
+                        verify_raylib_image_leak_detection(oracle, cwd=work, env={})
+                run.assert_called_once_with(argv, cwd=work, env={}, capture=True, check=False)
 
 class SanitizerGuard(unittest.TestCase):
     def test_undefined_behavior_is_fatal_with_or_without_leak_detection(self):

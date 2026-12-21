@@ -4,6 +4,9 @@ The [native platform workflow](../.github/workflows/stage3-native.yml) runs
 before merge on GitHub's standard Intel macOS and Windows ARM64 runners for
 public repositories. It verifies the native compiler and runs both Carrot
 profiles. Windows ARM64 acceptance no longer needs to wait for a release.
+The same workflow runs the strict Apple Silicon CPU and topology probe
+in both profiles on a separate standard ARM64 runner. That lane does not
+depend on the broad macOS matrix or build peripheral providers.
 The Intel job uses the pinned [conda-forge LLVM SDK](https://anaconda.org/conda-forge/llvmdev/files?version=23.1.7)
 and checks the actual Mach-O architecture and LLVM version before building
 Carrot. It does not rebuild the unbottled Homebrew formula from source.

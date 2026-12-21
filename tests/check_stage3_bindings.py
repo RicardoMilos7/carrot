@@ -242,6 +242,17 @@ def raylib_mesa_env(cc, cflags, driver, work, env):
     }
 
 
+def verify_raylib_image_leak_detection(oracle, *, cwd, env):
+    result = run([oracle, "--leak-image"], cwd=cwd, env=env, capture=True, check=False)
+    report = result.stderr
+    if (result.returncode != 23 or "LeakSanitizer: detected memory leaks" not in report
+            or "Direct leak of 1156 byte(s) in 1 object(s)" not in report
+            or "in GenImageColor" not in report
+            or "SUMMARY: LeakSanitizer: 1156 byte(s) leaked in 1 allocation(s)." not in report):
+        raise ValueError(f"LeakSanitizer did not detect the expected native raylib image leak:\n{report}")
+    print("PASS raylib: strict leak check detected the deliberately unfreed native image pixels", flush=True)
+
+
 def run_raylib_softpipe(argv, *, cwd, env, contexts):
     result = run(argv, cwd=cwd, env=env, capture=True, check=False)
     # Keep both the renderer evidence and any complete upstream LSan report
@@ -330,6 +341,7 @@ def verify_runtime(name, include, library, link_lib, cc, msvc, args, carrot, wor
                 oracle = work / "raylib-window-reference"
                 c_link(sanitizer_cc, False, [*args.cflag, "-g", "-fsanitize=leak"],
                        package / "tests/window_reference.c", include, link_lib, oracle, work)
+                verify_raylib_image_leak_detection(oracle, cwd=work, env=display_env)
                 run_raylib_softpipe([oracle], cwd=work, env=display_env, contexts=2)
             fixture("hidden", audit="RAYLIB_WINDOW", run_env=display_env,
                     softpipe_contexts=2 if args.raylib_mesa_dri else None)

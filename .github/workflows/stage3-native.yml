@@ -236,3 +236,59 @@ jobs:
           carrot: ${{ matrix.carrot }}
           expect-arch: ${{ matrix.arch }}
           runtime: "true"
+
+  apple-arm64-cpu:
+    # Keep CPU acceptance independent of the broad macOS CI matrix and of
+    # the native peripheral, graphics, and audio provider builds above.
+    if: github.event.repository.visibility == 'public'
+    name: Native Darwin aarch64 CPU
+    runs-on: macos-26
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Restore Apple Silicon Rust build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: |
+            release-${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+
+      - name: Install and verify the native Apple Silicon LLVM bottle
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          brew install --force-bottle llvm@23
+          prefix=$(brew --prefix llvm@23)
+          config="$prefix/bin/llvm-config"
+          xcrun lipo "$config" -verify_arch arm64
+          "$config" --version | grep -Ex '23\.1\.[0-9]+'
+          "$config" --host-target | grep -Ex '(arm64|aarch64)-.*-darwin.*'
+          echo "LLVM_SYS_231_PREFIX=$prefix" >> "$GITHUB_ENV"
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+
+      - name: Build and verify the native Apple Silicon compiler
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustc -vV | grep -Fx 'host: aarch64-apple-darwin'
+          cargo build --locked --profile ci -p carrot_driver
+          xcrun lipo target/ci/carrot -verify_arch arm64
+
+      - name: Compare Apple Silicon CPU features and topology in both profiles
+        run: |
+          set -euo pipefail
+          args=(--carrot target/ci/carrot --expect-platform Darwin --expect-arch aarch64 --require-topology)
+          python3 tests/check_cpu.py "${args[@]}"
+          python3 tests/check_cpu.py "${args[@]}" --release

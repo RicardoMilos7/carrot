@@ -1,8 +1,22 @@
 // Exercise hidden-window recreation through upstream raylib, not Carrot.
 #include <assert.h>
 #include <raylib.h>
+#include <string.h>
 
-int main(void) {
+static void deliberately_leak_image(void) {
+    Image image = GenImageColor(17, 17, RAYWHITE);
+    assert(IsImageValid(image));
+    /* Test-only positive control: forget exactly 17*17*4 native pixel bytes.
+       Do not create a GL context, so this control cannot pass on a GL leak. */
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--leak-image") == 0) {
+        deliberately_leak_image();
+        return 0;
+    }
+    if (argc != 1) return 2;
+
     Image image = GenImageColor(16, 16, RAYWHITE);
     assert(IsImageValid(image));
 
