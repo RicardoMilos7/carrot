@@ -1,0 +1,14 @@
+<?xml version="1.0"?>
+<Record>
+  <meta>
+    <title>café 🥕&#10;second line</title>
+    <enabled>true</enabled>
+  </meta>
+  <values>
+    <item>-9223372036854775808</item>
+    <item>-1</item>
+    <item>0</item>
+    <item>256</item>
+    <item>9223372036854775807</item>
+  </values>
+</Record>

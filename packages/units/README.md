@@ -22,6 +22,11 @@ parser rejects nonfinite and out-of-range values; direct construction and
 arithmetic follow IEEE binary64, including its rounding and exceptional
 values. Only SI units and the documented convenience scales are shipped.
 
+Use `as_meters` or `as_kilometers`, `as_seconds` or `as_minutes`,
+and `as_kilograms` or `as_grams` to choose an output unit without losing
+the dimension on the original quantity. `as_si()` keeps the coherent base
+scale for any dimension.
+
 Verification: `carrot test packages/units` runs known conversions, derived
 dimensions and format/parse failures. The conformance fixture
 `tests/s3_units/mixed_dimensions.ct` requires E0003 for incompatible

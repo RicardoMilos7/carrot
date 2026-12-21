@@ -42,6 +42,23 @@ fn main() {
 }
 ```
 
+## Convert units without losing their dimensions
+
+`units` converts length, duration, and mass between their named SI scales.
+A quantity keeps its dimension; a converted number is useful for display or
+for an API that expects a particular unit.
+
+```carrot
+use units
+
+fn main() {
+    let walk = units.meters(1250.0)
+    assert_eq(walk.as_kilometers(), 1.25)
+    let delay = units.minutes(1.5)
+    assert_eq(delay.as_seconds(), 90.0)
+}
+```
+
 ## Choose a package
 
 - [`bignum`](/api/bignum/index.html) — use arbitrarily large integers, exact rational numbers, or decimal
@@ -65,7 +82,10 @@ fn main() {
 - [`color`](/api/color/index.html) — convert color spaces, parse CSS colors, and measure contrast.
 - [`dataframe`](/api/dataframe/index.html) — select, filter, group, and join typed nullable columns.
 - [`blas`](/api/blas/index.html) — use an installed BLAS/LAPACK backend for supported dense operations.
-  Consult the API and package README for backend-specific support.
+  Consult the API and package README for backend-specific support. Use
+  `vector_as_slice` to feed `math.Vector<N>` directly to a read-only BLAS
+  operation, or `vector_from_math` and `vector_to_math<N>` to round-trip
+  through a mutable buffer.
 
 ## Borrow a dense matrix window
 

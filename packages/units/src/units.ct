@@ -141,6 +141,72 @@ Quantity<L, T, M> {
     }
 }
 
+Quantity<1, 0, 0> {
+    /// Express this length in meters.
+    ///
+    /// ```
+    /// use units
+    /// assert_eq(units.kilometers(2.0).as_meters(), 2000.0)
+    /// ```
+    fn as_meters(&self): f64 {
+        self.as_si()
+    }
+
+    /// Express this length in kilometers.
+    ///
+    /// ```
+    /// use units
+    /// assert_eq(units.meters(1250.0).as_kilometers(), 1.25)
+    /// ```
+    fn as_kilometers(&self): f64 {
+        self.as_si() / 1000.0
+    }
+}
+
+Quantity<0, 1, 0> {
+    /// Express this duration in seconds.
+    ///
+    /// ```
+    /// use units
+    /// assert_eq(units.minutes(1.5).as_seconds(), 90.0)
+    /// ```
+    fn as_seconds(&self): f64 {
+        self.as_si()
+    }
+
+    /// Express this duration in minutes.
+    ///
+    /// ```
+    /// use units
+    /// assert_eq(units.seconds(90.0).as_minutes(), 1.5)
+    /// ```
+    fn as_minutes(&self): f64 {
+        self.as_si() / 60.0
+    }
+}
+
+Quantity<0, 0, 1> {
+    /// Express this mass in kilograms.
+    ///
+    /// ```
+    /// use units
+    /// assert_eq(units.grams(500.0).as_kilograms(), 0.5)
+    /// ```
+    fn as_kilograms(&self): f64 {
+        self.as_si()
+    }
+
+    /// Express this mass in grams.
+    ///
+    /// ```
+    /// use units
+    /// assert_eq(units.kilograms(0.125).as_grams(), 125.0)
+    /// ```
+    fn as_grams(&self): f64 {
+        self.as_si() * 1000.0
+    }
+}
+
 Quantity<L, T, M> : Add {
     /// Add quantities of the same dimension.
     ///
@@ -261,6 +327,7 @@ priv fn parse_suffix<const L: i32, const T: i32, const M: i32>(
     text: str,
     suffix: str,
     scale: f64,
+    divide: bool = false,
 ): Result<Quantity<L, T, M>, QuantityError> {
     let source = text.trim()
     let mut number = source
@@ -274,11 +341,12 @@ priv fn parse_suffix<const L: i32, const T: i32, const M: i32>(
         }
         number = source[0..end].trim()
     }
-    let parsed = f64.parse(number).map_err(|_| QuantityError.Number)? * scale
-    if !parsed.is_finite() {
+    let parsed = f64.parse(number).map_err(|_| QuantityError.Number)?
+    let value = if divide { parsed / scale } else { parsed * scale }
+    if !value.is_finite() {
         return Result.Err(QuantityError.Number)
     }
-    Result.Ok(Quantity { value: parsed })
+    Result.Ok(Quantity { value })
 }
 
 /// Operators are same-type in Carrot; multiplication adds exponent triples explicitly.
@@ -398,7 +466,7 @@ fn parse_time(text: str): Result<Time, QuantityError> {
 /// ```
 fn parse_mass(text: str): Result<Mass, QuantityError> {
     if !text.trim().ends_with("kg") && text.trim().ends_with("g") {
-        return parse_suffix<0, 0, 1>(text, "g", 0.001)
+        return parse_suffix<0, 0, 1>(text, "g", 1000.0, divide: true)
     }
     Mass.parse(text)
 }
@@ -425,4 +493,43 @@ test "SI scales, typed dimensions and canonical round trips" {
     assert(parse_time("NaN s").is_err())?
     assert(parse_mass("g").is_err())?
     assert(parse_mass("1e309 kg").is_err())?
+}
+
+test "bidirectional length, time and mass conversions and parser agreement" {
+    assert_eq(meters(1250.0).as_kilometers(), 1.25)?
+    assert_eq(kilometers(1.25).as_meters(), 1250.0)?
+    assert_eq(seconds(90.0).as_minutes(), 1.5)?
+    assert_eq(minutes(1.5).as_seconds(), 90.0)?
+    assert_eq(kilograms(0.125).as_grams(), 125.0)?
+    assert_eq(grams(125.0).as_kilograms(), 0.125)?
+    // 9 / 1000 and 9 * 0.001 round to different binary64 values.
+    assert_eq(parse_mass("9 g")?.as_si().to_bits(), grams(9.0).as_si().to_bits())?
+    assert_eq(parse_length("1.25 km")?, kilometers(1.25))?
+    assert_eq(parse_time("1.5 min")?, minutes(1.5))?
+    assert(parse_length("1e308 km").is_err())?
+    assert(parse_time("1e308 min").is_err())?
+}
+
+priv fn check_spelling<const L: i32, const T: i32, const M: i32>(value: Quantity<L, T, M>, expected: str): Result<()> {
+    let text = format("{}", value)
+    assert_eq(text.as_str(), expected)?
+    assert_eq(Quantity<L, T, M>.parse(text.as_str())?.as_si().to_bits(), value.as_si().to_bits())?
+    Result.Ok(())
+}
+
+test "all named SI quantities and arbitrary exponents round trip through Display" {
+    check_spelling(Length.si(2.0), "2 m")?
+    check_spelling(Time.si(2.0), "2 s")?
+    check_spelling(Mass.si(2.0), "2 kg")?
+    check_spelling(Area.si(2.0), "2 m^2")?
+    check_spelling(Volume.si(2.0), "2 m^3")?
+    check_spelling(Speed.si(2.0), "2 m/s")?
+    check_spelling(Acceleration.si(2.0), "2 m/s^2")?
+    check_spelling(Force.si(2.0), "2 N")?
+    check_spelling(Energy.si(2.0), "2 J")?
+    check_spelling(Scalar.si(2.0), "2")?
+    check_spelling(Quantity<-3, 0, 1>.si(2.0), "2 kg*m^-3")?
+    assert(Length.parse("2 N").is_err())?
+    assert(Speed.parse("2 m/s^2").is_err())?
+    assert(Scalar.parse("2 m").is_err())?
 }

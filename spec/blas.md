@@ -52,8 +52,10 @@ GEMV still apply β to nonempty output when the inner dimension is zero.
 
 `from_math` and `to_math` copy `math.DynMatrix` logical elements. The
 conversion to `math` writes compact row-major storage, regardless of the
-source layout. Vectors are already represented by contiguous slices or
-lists. `MatrixView<T>` borrows a slice and `MatrixViewMut<T>` exclusively
+source layout. For fixed-size `math.Vector<N>`, `vector_as_slice`
+borrows components without copying, `vector_from_math` copies into
+a mutable BLAS work buffer, and `vector_to_math<N>` converts a
+contiguous result back with an exact-length check. `MatrixView<T>` borrows a slice and `MatrixViewMut<T>` exclusively
 borrows a List, optionally starting at a physical element offset. A
 window must fit its backing span, using checked arithmetic before any
 slice or native pointer is taken. `submatrix` checks the requested

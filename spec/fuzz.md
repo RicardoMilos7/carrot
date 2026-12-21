@@ -51,12 +51,12 @@ AddressSanitizer reports (`spec/sanitizers.md`). The black-box check is
 
 ## Official format coverage (#612)
 
-[`tests/stage3_formats`](../tests/stage3_formats/) checks JSON, TOML, CBOR, and MessagePack round trips
-through a shared bounded record. `Gen.from_bytes` picks values from a small typed domain; the parser
+[`tests/stage3_formats`](../tests/stage3_formats/) checks JSON, TOML, YAML, XML, CBOR, MessagePack, and both Bincode profiles
+through a shared bounded record, and CSV and INI through its flat metadata. `Gen.from_bytes` picks values from a small typed domain; the parser
 sees only the corresponding valid serialized documents, never raw fuzz input. The cases cover nested
 records, empty and nonempty lists, signed integer boundaries, and a vocabulary with Unicode and escaping.
 
-`carrot test --offline tests/stage3_formats` runs the same committed seeds and authored JSON/TOML
+`carrot test --offline tests/stage3_formats` runs the same committed seeds and authored text-format
 fixtures on Linux, macOS, and Windows in debug and release. The weekly/manual Linux CI job also runs
 `bash .github/scripts/check-format-fuzz.sh` using the checkout compiler and Clang's libFuzzer runtime.
 That script stages the seeds in a temporary local corpus, exercises `--fuzz-replay`, and runs each target

@@ -1,7 +1,18 @@
 //! Runtime-loaded LP64 CBLAS and LAPACKE, without an implicit vendor dependency.
 use lapack.{Eigenvalues, Lu, Svd}
 use matrix
-use matrix.{BlasError, Layout, Matrix, Order, Transpose, from_math, to_math}
+use matrix.{
+    BlasError,
+    Layout,
+    Matrix,
+    Order,
+    Transpose,
+    from_math,
+    to_math,
+    vector_as_slice,
+    vector_from_math,
+    vector_to_math,
+}
 use raw
 use view.{MatrixView, MatrixViewMut}
 priv use std.dylib.{Library, LibraryError}

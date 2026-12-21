@@ -13,7 +13,12 @@ not present in the value. `+`, `-`, and comparisons require identical
 dimensions (E0003 for mismatches). `product` and `quotient` add and subtract
 the exponent triples because OP2 does not support mixed operand/result types.
 Display emits canonical SI suffixes; convenience parsers also accept km,
-min and g. Parsing rejects nonfinite inputs; direct arithmetic follows IEEE.
+min and g. Matching typed readers convert back to either named scale.
+Construction and parsing for each scale perform the same arithmetic.
+Parsing rejects nonfinite inputs; direct arithmetic follows IEEE.
+The units source fixtures exercise both directions of all three
+alternate-scale conversions and canonical Display/parse for every named
+dimension and a generic density.
 
 ## D3N2. Statistics and signals (#629)
 

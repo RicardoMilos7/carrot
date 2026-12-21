@@ -1,10 +1,13 @@
 use std.testing.Gen
 
+use bincode
 use cbor
 use csv
+use ini
 use json
 use msgpack
 use toml
+use xml
 use yaml
 
 priv struct Metadata : Serialize, Deserialize, Clone, Eq, Debug {
@@ -22,7 +25,7 @@ priv struct Record : Serialize, Deserialize, Eq, Debug {
 priv fn record_from(data: [u8]): Record {
     let count = data.len().min(256)
     let mut gen = Gen.from_bytes(data[0..count], 12)
-    let titles = ["", "café 🥕", "quote: \" and slash: \\", "line\nnext\ttab", "plain ASCII"]
+    let titles = ["", "café 🥕", "quote: \" and slash: \\", "line\nnext\ttab", "& < > ; # literal"]
     let index = gen.range_usize(0, titles.len())
     let meta = Metadata { title: titles[index].to_string(), enabled: gen.next_bool() }
     let size = gen.range_usize(0, 13)
@@ -68,6 +71,17 @@ priv fn check_text(value: &Record): Result<()> {
     let yaml_value = yaml.from_str<Record>(yaml_text.as_str())?
     verify(yaml_value == *value, "YAML round trip")?
     verify(yaml.to_string(&yaml_value)? == yaml_text, "stable YAML encoding")?
+    let xml_compact = xml.to_string(value)?
+    let xml_pretty = xml.to_string_pretty(value)?
+    verify(xml.from_str<Record>(xml_compact.as_str())? == *value, "compact XML round trip")?
+    verify(xml.from_str<Record>(xml_pretty.as_str())? == *value, "pretty XML round trip")?
+    // INI is flat and only imports derived records. Exercise its document
+    // writer directly, then read the result through the typed adapter.
+    let mut ini_doc = ini.parse("title = unset\nenabled = false\n")?
+    ini_doc.set("", "title", value.meta.title.as_str())
+    ini_doc.set("", "enabled", if value.meta.enabled { "true" } else { "false" })
+    let ini_text = ini_doc.to_string()
+    verify(ini.from_str<Metadata>(ini_text.as_str())? == value.meta, "INI round trip")?
     // CSV is flat: check the metadata row separately from its nested list.
     let rows = List.from([value.meta.clone()])
     let csv_text = csv.to_string(&rows)?
@@ -84,6 +98,12 @@ priv fn check_binary(value: &Record): Result<()> {
     let msgpack_value = msgpack.from_bytes<Record>(msgpack_bytes.as_slice())?
     verify(msgpack_value == *value, "MessagePack round trip")?
     verify(msgpack.to_bytes(&msgpack_value)? == msgpack_bytes, "stable MessagePack encoding")?
+    for config in [bincode.Config.standard(), bincode.Config.legacy()] {
+        let bytes = bincode.to_bytes_with(value, config)?
+        let decoded = bincode.from_bytes_with<Record>(bytes.as_slice(), config)?
+        verify(decoded == *value, "Bincode round trip")?
+        verify(bincode.to_bytes_with(&decoded, config)? == bytes, "stable Bincode encoding")?
+    }
     Result.Ok(())
 }
 
@@ -115,7 +135,7 @@ test "all formats round-trip the committed structured seeds" {
     check_seed(empty[0..0])?
 }
 
-test "handwritten JSON TOML YAML and CSV fixtures preserve signed data and Unicode" {
+test "handwritten JSON TOML YAML XML INI and CSV fixtures preserve signed data and Unicode" {
     let expected = Record {
         meta: Metadata { title: "café 🥕\nsecond line".to_string(), enabled: true },
         values: List.from([i64.MIN, -1, 0, 256, i64.MAX]),
@@ -125,6 +145,8 @@ test "handwritten JSON TOML YAML and CSV fixtures preserve signed data and Unico
     assert_eq(json.from_str<Record>(json_text)?, expected)?
     assert_eq(toml.from_str<Record>(toml_text)?, expected)?
     assert_eq(yaml.from_str<Record>(embed("fixtures/equivalent.yaml"))?, expected)?
+    assert_eq(xml.from_str<Record>(embed("fixtures/equivalent.xml"))?, expected)?
+    assert_eq(ini.from_str<Metadata>(embed("fixtures/quoted-metadata.ini"))?, expected.meta)?
     assert_eq(csv.from_str<Metadata>(embed("fixtures/quoted-metadata.csv"))?, List.from([expected.meta]))?
 }
 

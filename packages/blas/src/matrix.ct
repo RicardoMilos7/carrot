@@ -1,5 +1,5 @@
 //! Compact or leading-dimension-padded matrix storage for LP64 BLAS.
-use math.DynMatrix
+use math.{DynMatrix, Vector}
 
 priv const BLAS_MAX: usize = 2147483647
 
@@ -404,6 +404,57 @@ fn to_math(matrix: &Matrix<f64>): DynMatrix {
         }
     }
     DynMatrix.from_list(shape.rows(), shape.cols(), list)
+}
+
+/// Borrows the components of a fixed-size `math.Vector` as a BLAS input
+/// slice. The vector remains borrowed until the slice's last use.
+///
+/// ```carrot
+/// use blas.vector_as_slice
+/// use math.Vector
+/// let vector = Vector<2>.from_array([3.0, 4.0])
+/// let values = vector_as_slice(&vector)
+/// assert_eq(values[1], 4.0)
+/// ```
+fn vector_as_slice<const N: usize>(vector: &Vector<N>): [f64] {
+    vector.data[0..N]
+}
+
+/// Copies a fixed-size `math.Vector` into an owned BLAS work buffer.
+/// Use this for an input that BLAS needs to overwrite.
+///
+/// ```carrot
+/// use blas.vector_from_math
+/// use math.Vector
+/// let vector = Vector<2>.from_array([3.0, 4.0])
+/// let values = vector_from_math(&vector).unwrap()
+/// assert_eq(values, List.from([3.0, 4.0]))
+/// ```
+fn vector_from_math<const N: usize>(vector: &Vector<N>): Result<List<f64>, BlasError> {
+    let _ = vector_len(N)?
+    Result.Ok(vector_as_slice(vector).to_list())
+}
+
+/// Copies a BLAS vector back into a fixed-size `math.Vector`. Its length
+/// must equal `N` exactly; invalid lengths are not silently truncated.
+///
+/// ```carrot
+/// use blas.vector_to_math
+/// let values = List.from([3.0, 4.0])
+/// let vector = vector_to_math<2>(values.as_slice()).unwrap()
+/// assert_eq(vector.norm(), 5.0)
+/// assert(vector_to_math<3>(values.as_slice()).is_err())
+/// ```
+fn vector_to_math<const N: usize>(values: [f64]): Result<Vector<N>, BlasError> {
+    let _ = vector_len(N)?
+    if values.len() != N {
+        return Result.Err(BlasError.Shape(format("vector needs {N} elements, got {}", values.len())))
+    }
+    let mut result = Vector<N>.zero()
+    for i in 0..N {
+        result.data[i] = values[i]
+    }
+    Result.Ok(result)
 }
 
 /// Converts a vector length to an LP64 BLAS integer without narrowing an

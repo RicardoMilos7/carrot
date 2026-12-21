@@ -1,7 +1,18 @@
-priv use math.DynMatrix
+priv use math.{DynMatrix, Vector}
 
 priv use blas.{Blas, Diagonal, Side, Triangle}
-priv use matrix.{Layout, Matrix, Order, Transpose, from_math, to_math}
+priv use matrix.{
+    BlasError,
+    Layout,
+    Matrix,
+    Order,
+    Transpose,
+    from_math,
+    to_math,
+    vector_as_slice,
+    vector_from_math,
+    vector_to_math,
+}
 
 test "BLAS matrix bounds striding and math round trip" {
     assert(Layout.new(3, 2, 1, Order.RowMajor).is_err())?
@@ -68,4 +79,25 @@ test "native CBLAS known answers and empty matrix multiplication" {
     blas.trsm(Side.Left, Triangle.Upper, Transpose.No, Diagonal.NonUnit, 1.0, &a, &mut many).unwrap()
     assert_eq(many.get(0, 0), Option.Some(0.0))?
     assert_eq(many.get(1, 0), Option.Some(1.0))?
+}
+
+test "math vectors borrow or round-trip through BLAS buffers" {
+    let vector = Vector<3>.from_array([1.5, -2.0, 6.0])
+    let view = vector_as_slice(&vector)
+    assert_eq(view[0], 1.5)?
+    let mut copied = vector_from_math(&vector)?
+    copied[1] = 4.0
+    assert_eq(vector.get(1), -2.0)?
+    let restored = vector_to_math<3>(copied.as_slice())?
+    assert_eq(vector_from_math(&restored)?, List.from([1.5, 4.0, 6.0]))?
+    assert(
+        match vector_to_math<2>(copied.as_slice()) {
+            Result.Err(BlasError.Shape(_)) => true,
+            _ => false,
+        },
+    )?
+    let empty = Vector<0>.zero()
+    let buffer = vector_from_math(&empty)?
+    assert_eq(buffer.len(), 0)?
+    assert_eq(vector_to_math<0>(buffer.as_slice())?.len(), 0)?
 }

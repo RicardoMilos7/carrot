@@ -24,7 +24,9 @@ fn product(): Result<()> {
 - Layouts are row-major or column-major, with independently checked leading
   dimensions. GEMM, TRSM, SYRK and LAPACKE calls require a common storage
   order; use `from_math` and `to_math` for `math.DynMatrix`. Shape errors are
-  reported before touching native memory. Zero-size operations avoid passing
+  reported before touching native memory. For `math.Vector<N>`, use
+  `vector_as_slice` for zero-copy input and `vector_from_math` /
+  `vector_to_math<N>` for mutable output buffers. Zero-size operations avoid passing
   empty-slice pointers to the native implementation.
 - Both precisions support DOT, AXPY, SCAL, NRM2, ASUM, IAMAX, GEMV, GER,
   TRSV, GEMM, SYRK and TRSM. Use e.g. `gemm_f32` for the single-precision
