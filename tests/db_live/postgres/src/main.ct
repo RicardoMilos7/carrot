@@ -17,9 +17,15 @@ fn main(): Result<()> {
         "DROP TABLE IF EXISTS carrot_people; CREATE TABLE carrot_people (id SERIAL PRIMARY KEY, name TEXT NOT NULL UNIQUE, age INT, score DOUBLE PRECISION, photo BYTEA, active BOOLEAN, balance NUMERIC(10,2), born DATE)",
     )?
 
-    let schema = capture_schema(&mut client, Dialect.Postgres)?
-    assert(schema.contains("carrot_people\tname\n"))
-    validate_sql(schema.as_str(), "SELECT name FROM carrot_people WHERE id = $1", Dialect.Postgres)?
+    // Catalog capture prepares its own query. Use a separate session so the
+    // statement-cache assertions below still measure only the application SQL.
+    {
+        let mut catalog = postgres.connect(url.as_str())?
+        let schema = capture_schema(&mut catalog, Dialect.Postgres)?
+        assert(schema.contains("carrot_people\tname\n"))
+        validate_sql(schema.as_str(), "SELECT name FROM carrot_people WHERE id = $1", Dialect.Postgres)?
+        catalog.close()
+    }
 
     // inserts with every kind of parameter, RETURNING the key (PG4)
     let added = client.query_one(
