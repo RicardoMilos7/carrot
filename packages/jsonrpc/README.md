@@ -28,4 +28,14 @@ correlation tests, and a real loopback client/server round trip with:
 carrot test --offline --lib packages/jsonrpc
 ```
 
+The `stdio_echo` example reads and writes only Content-Length frames. Run it
+through the standard library's stdin and stdout handles: diagnostics stay on
+stderr. The native integration test uses real subprocess pipes in debug and
+release, including Unicode, notifications that do not reply, and partial
+input followed by EOF.
+
+```sh
+python3 tests/check_jsonrpc_stdio.py --carrot /absolute/path/to/carrot
+```
+
 [JSON-RPC 2.0 specification](https://www.jsonrpc.org/specification)

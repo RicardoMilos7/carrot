@@ -1,0 +1,25 @@
+//! A JSON-RPC endpoint whose only stdout bytes are Content-Length frames.
+use std.io.{stdin, stdout}
+
+use json.Value
+
+use jsonrpc.{FramedReader, Handler, METHOD_NOT_FOUND, RpcError, serve}
+
+struct Echo {}
+
+Echo : Handler {
+    fn call(&mut self, method: str, params: Option<Value>): Result<Value, RpcError> {
+        if method != "echo" {
+            return Result.Err(RpcError.new(METHOD_NOT_FOUND, "Method not found"))
+        }
+        Result.Ok(params.unwrap_or(Value.Null))
+    }
+}
+
+fn main(): Result<()> {
+    let mut input = FramedReader.new(stdin())
+    let mut output = stdout()
+    let mut handler = Echo {}
+    serve(&mut input, &mut output, &mut handler)?
+    Result.Ok(())
+}

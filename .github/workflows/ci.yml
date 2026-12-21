@@ -639,6 +639,9 @@ jobs:
       - name: Check the oauth package
         if: matrix.part == 'tools-pkg-net'
         run: target/carrot_test_driver check_oauth
+      - name: Check JSON-RPC over real stdio pipes
+        if: matrix.part == 'tools-pkg-net'
+        run: python tests/check_jsonrpc_stdio.py
       # The `proxy` official package (issue #553; spec/proxy.md): HTTP CONNECT, SOCKS5/SOCKS4a, proxy env.
       - name: Check the proxy package
         if: matrix.part == 'tools-pkg-net'
@@ -1431,6 +1434,9 @@ jobs:
       - name: Check the oauth package
         if: matrix.part == 'tools-pkg-net'
         run: target/carrot_test_driver check_oauth
+      - name: Check JSON-RPC over real stdio pipes
+        if: matrix.part == 'tools-pkg-net'
+        run: python tests/check_jsonrpc_stdio.py
       # The `proxy` official package (issue #553; spec/proxy.md): HTTP CONNECT, SOCKS5/SOCKS4a, proxy env.
       - name: Check the proxy package
         if: matrix.part == 'tools-pkg-net'
@@ -2282,6 +2288,9 @@ jobs:
       - name: Check the oauth package
         if: matrix.part == 'tools-pkg-net'
         run: target/carrot_test_driver check_oauth
+      - name: Check JSON-RPC over real stdio pipes
+        if: matrix.part == 'tools-pkg-net'
+        run: python tests/check_jsonrpc_stdio.py
       # The `proxy` official package (issue #553; spec/proxy.md): HTTP CONNECT, SOCKS5/SOCKS4a, proxy env.
       - name: Check the proxy package
         if: matrix.part == 'tools-pkg-net'
