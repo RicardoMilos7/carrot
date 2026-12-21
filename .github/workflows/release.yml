@@ -243,6 +243,20 @@ jobs:
           CARROT_PACKAGES=packages target/release/carrot build tests/driver -o target/carrot_test_driver
           target/carrot_test_driver build_release --target "${{ matrix.target }}" --out dist
 
+      # Use the Windows-on-Arm runner already needed for the native release.
+      # Unlike an x64 runner's --target check, these probes execute Windows
+      # ARM64 code, and fewer than two NUMA nodes is not a failure.
+      - name: Check native Windows ARM64 CPU and affinity
+        if: matrix.target == 'aarch64-pc-windows-msvc' && github.event.repository.visibility == 'public'
+        run: |
+          python tests/check_cpu.py --carrot target/release/carrot.exe \
+            --expect-platform Windows --expect-arch aarch64
+          python tests/check_cpu.py --carrot target/release/carrot.exe --release \
+            --expect-platform Windows --expect-arch aarch64
+          python tests/check_affinity.py --carrot target/release/carrot.exe \
+            --expect-platform Windows --expect-arch aarch64 \
+            --require windows-hard-affinity --require windows-process-groups
+
       - name: Upload the archive and checksum
         uses: actions/upload-artifact@v4
         with:

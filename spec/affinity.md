@@ -162,6 +162,10 @@ The standard Linux ARM64 CI VM requires hard pinning and an independent
 NUMA topology snapshot in both profiles. Its logs distinguish those
 requirements from optional NUMA allocation and residency checks, which
 may still skip when the runner exposes one node or restricts its policy.
+The native macOS ARM64 CI job positively verifies the documented
+unsupported hard-affinity result. The public Windows ARM64 release job
+requires native hard pinning and a valid process-group snapshot; this does
+not require the runner to expose more than one processor group.
 
 On Windows pick the expected native ABI and require `windows-hard-affinity`,
 `windows-process-groups`, `windows-cpu-sets`, and `windows-numa-stripes` to

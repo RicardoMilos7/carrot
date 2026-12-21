@@ -130,6 +130,10 @@ profiles. Its release probe's HWCAP JSON is recorded in the job summary.
 The same runner requires positive Linux thread-affinity and NUMA-topology
 signals from the affinity suite. A one-node guest does not verify physical
 multi-node placement; consult the native job logs for host-policy skips.
+The existing macOS ARM64 CI job pins the Darwin ABI and requires complete
+online/physical counts, while the existing public Windows ARM64 release
+job verifies native features and online counts in both profiles. Windows
+physical-count verification remains an explicit `--require-topology` run.
 
 For a dispatch microbenchmark, build `tests/cpu/dispatch.ct` in release using
 the same compiler against each checkout's `CARROT_PACKAGES`. Time the built

@@ -1591,7 +1591,9 @@ jobs:
         run: python tests/check_serial.py
       - name: Check calling-thread, scheduler, and NUMA affinity
         if: matrix.part == 'tools-pkg-native'
-        run: python tests/check_affinity.py
+        run: |
+          python3 tests/check_affinity.py --carrot target/ci/carrot \
+            --expect-platform Darwin --expect-arch aarch64 --require macos-affinity-unsupported
       - name: Check native file-range and loopback transfers
         if: matrix.part == 'tools-pkg-native'
         timeout-minutes: 8
@@ -1687,7 +1689,9 @@ jobs:
 
       - name: Check CPU features and topology against the host
         if: matrix.part == 'tools-pkg-src-debug'
-        run: python3 tests/check_cpu.py --carrot target/ci/carrot
+        run: |
+          python3 tests/check_cpu.py --carrot target/ci/carrot \
+            --expect-platform Darwin --expect-arch aarch64 --require-topology
 
       - name: Run the tests in the std and package sources (release)
         if: matrix.part == 'tools-pkg-src-release'
