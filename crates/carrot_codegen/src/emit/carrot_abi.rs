@@ -82,7 +82,6 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
 mod tests {
     use super::*;
     use inkwell::context::Context;
-    use inkwell::types::BasicType;
 
     #[test]
     fn counts_nested_fields_wide_integers_and_empty_arrays() {
