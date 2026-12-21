@@ -20,7 +20,7 @@ const MAX_FLAT_AGGREGATE_PARAMS: u32 = 4;
 fn flat_params(ty: BasicTypeEnum<'_>) -> u32 {
     const OVER: u32 = MAX_FLAT_AGGREGATE_PARAMS + 1;
     match ty {
-        BasicTypeEnum::ArrayType(a) if a.len() == 0 => 0,
+        BasicTypeEnum::ArrayType(a) if a.is_empty() => 0,
         BasicTypeEnum::ArrayType(a) => flat_params(a.get_element_type()).saturating_mul(a.len()).min(OVER),
         BasicTypeEnum::StructType(s) => {
             let mut count = 0;
