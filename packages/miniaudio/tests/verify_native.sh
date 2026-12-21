@@ -58,13 +58,16 @@ export CARROT_JOBS="${CARROT_JOBS:-1}"
 "$compiler" -std=gnu11 -O2 -Wall -Wextra -Werror -pthread -I"$header_dir" \
     packages/miniaudio/tests/stream_ring.c "${platform[@]}" -o "$scratch/stream-ring"
 "$scratch/stream-ring"
+"$compiler" -std=gnu11 -O2 -Wall -Wextra -Werror -pthread -I"$header_dir" \
+    packages/miniaudio/tests/projected_stream.c "${platform[@]}" -o "$scratch/projected-stream"
+"$scratch/projected-stream"
 fixture_paths=("$root/packages/miniaudio/tests/fixture.wav" "$root/packages/miniaudio/tests/fixture.flac")
 if [[ $upstream == 1 ]]; then
     raw_app="$scratch/raw-app"
     mkdir -p "$raw_app/src"
     printf '%s\n' '[package]' 'name = "miniaudio_raw_probe"' 'version = "0.1.0"' 'edition = "2027"' \
         > "$raw_app/carrot.toml"
-    cp packages/miniaudio/tests/upstream_probe.ct "$raw_app/src/main.ct"
+    cp packages/miniaudio/bindings/fixtures/upstream_probe.ct "$raw_app/src/main.ct"
     cp packages/miniaudio/tests/fixture.flac "$raw_app/src/fixture.flac"
     include=()
     if [[ $(uname -s) == Linux ]]; then
@@ -76,7 +79,7 @@ if [[ $upstream == 1 ]]; then
         -D MA_NO_MP3 -D MA_NO_ENGINE -D MA_NO_RESOURCE_MANAGER
     "$compiler" -std=c17 -O2 -Wall -Wextra -Werror -I"$header_dir" \
         -DMA_NO_MP3 -DMA_NO_ENGINE -DMA_NO_RESOURCE_MANAGER \
-        -c packages/miniaudio/tests/upstream_storage.c -o "$scratch/upstream-storage.o"
+        -c packages/miniaudio/bindings/fixtures/upstream_storage.c -o "$scratch/upstream-storage.o"
 fi
 require_exact_teardown() {
     printf '%s\n' 'miniaudio native teardown: every decoder, device and context closed exactly once' | cmp - "$scratch/actual"
@@ -100,6 +103,10 @@ for profile in debug release; do
         "$scratch/libminiaudio-lifetimes.$suffix" "${fixture_paths[@]}"
     "$carrot" run --offline "${mode[@]}" packages/miniaudio/examples/stream_null.ct -- \
         "$scratch/libminiaudio-lifetimes.$suffix"
+    "$carrot" run --offline "${mode[@]}" packages/miniaudio/examples/stream_projected.ct -- \
+        "$scratch/libminiaudio-lifetimes.$suffix" > "$scratch/actual"
+    printf '%s\n' 'miniaudio Null projected playback: verified literal, refill, underrun and teardown' |
+        cmp - "$scratch/actual"
     if [[ $upstream == 1 ]]; then
         "$carrot" run --offline "${mode[@]}" \
             --link-lib "$scratch/upstream-storage.o" \

@@ -1,0 +1,7 @@
+//@ compile-fail
+
+use std.realtime
+
+fn main() {
+    let _plan = realtime.project_pcm<2>(|frame| frame[0 + 1]) //~ E0318
+}

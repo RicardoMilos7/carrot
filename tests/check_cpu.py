@@ -150,6 +150,31 @@ def verify_linux(report, features, is_x86, require_topology):
     return capture, topology
 
 
+def verify_intel_macos_features(features, env):
+    # XNU's user-visible capability sysctls cover OS-enabled vector state,
+    # unlike assuming AVX-family usability from a CPU brand string. AVX-512
+    # is intentionally not compared: macOS can enable its state lazily,
+    # while Carrot requires the relevant XCR0 bits before advertising it.
+    selectors = {
+        "Sse3": "sse3", "Ssse3": "supplementalsse3", "Sse41": "sse4_1", "Sse42": "sse4_2",
+        "Avx": "avx1_0", "Avx2": "avx2_0", "Fma": "fma", "Bmi1": "bmi1", "Bmi2": "bmi2",
+    }
+    compared = []
+    for feature, name in selectors.items():
+        key = f"hw.optional.{name}"
+        result = run(["sysctl", "-n", key], env, checked=False)
+        if result.returncode:
+            # Older kernels may omit selectors; an omitted key is not proof
+            # that the CPU lacks a feature.
+            continue
+        value = result.stdout.strip()
+        assert value.isascii() and value.isdigit(), (key, value)
+        assert (feature in features) == (int(value) != 0), (feature, key, value)
+        compared.append(feature)
+    assert compared, "Intel macOS reported none of the expected feature sysctls"
+    return compared
+
+
 def verify_macos(report, features, is_x86, env):
     for key, selector in (("online", "hw.logicalcpu"), ("physical", "hw.physicalcpu")):
         wanted = int(run(["sysctl", "-n", selector], env).stdout.strip())
@@ -158,6 +183,8 @@ def verify_macos(report, features, is_x86, env):
         for key in ("vendor", "family", "model", "stepping"):
             thought = run(["sysctl", "-n", f"machdep.cpu.{key}"], env).stdout.strip()
             assert str(report[key]) == thought, (key, report[key], thought)
+        compared = verify_intel_macos_features(features, env)
+        print(f"Intel macOS sysctl: compared {', '.join(compared)}")
     else:
         selectors = {
             "Aes": ("hw.optional.arm.FEAT_AES",),

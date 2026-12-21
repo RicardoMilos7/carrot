@@ -1,0 +1,13 @@
+//@ compile-fail
+
+use std.reactor.run_blocking
+
+struct NativeBorrow {
+    ptr: CPtr<u8>,
+    id: i32,
+}
+
+fn main() {
+    let borrowed = NativeBorrow { id: 1, ptr: unsafe { CPtr.null() } }
+    let _ = run_blocking(|| borrowed.id) //~ E0280
+}

@@ -2486,32 +2486,36 @@ priv fn copy_range_fds(
     CopyFailure,
 > {
     let mut sent: u64 = 0
-    if os == Os.Linux && kernel {
-        while sent < length {
-            let mut input = (source_offset + sent) as i64
-            let mut output = (destination_offset + sent) as i64
-            let n = unsafe {
-                copy_file_range(
-                    from,
-                    (&mut input) as CPtr<i64>,
-                    to,
-                    (&mut output) as CPtr<i64>,
-                    (length - sent).min(1 << 30) as usize,
-                    0,
-                )
+    // Keep an OS-only compile-time guard outside the runtime flag: unsupported
+    // targets must not emit a reference to the Linux libc symbol, even at -O0.
+    if os == Os.Linux {
+        if kernel {
+            while sent < length {
+                let mut input = (source_offset + sent) as i64
+                let mut output = (destination_offset + sent) as i64
+                let n = unsafe {
+                    copy_file_range(
+                        from,
+                        (&mut input) as CPtr<i64>,
+                        to,
+                        (&mut output) as CPtr<i64>,
+                        (length - sent).min(1 << 30) as usize,
+                        0,
+                    )
+                }
+                if n > 0 {
+                    sent += n as u64
+                } else if n == 0 && sent > 0 {
+                    return Result.Ok((sent, true))
+                } else {
+                    // Continue at the first unsent offset. Some special files
+                    // report zero native progress even though they are readable.
+                    break
+                }
             }
-            if n > 0 {
-                sent += n as u64
-            } else if n == 0 && sent > 0 {
+            if sent == length {
                 return Result.Ok((sent, true))
-            } else {
-                // Continue at the first unsent offset. Some special files
-                // report zero native progress even though they are readable.
-                break
             }
-        }
-        if sent == length {
-            return Result.Ok((sent, true))
         }
     }
     let old_source = __file_seek(from, 0, 1).map_err(|_| CopyFailure.Seek)?

@@ -5,8 +5,11 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
+import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -64,6 +67,12 @@ def verify(config, environment, release):
         expected.add(OPENBLAS)
     if config.feature_default:
         command += ["--features", config.provider]
+    if config.provider == "linked":
+        command += ["--features", "linked_lp64"]
+        if sys.platform == "win32":
+            command += ["--link-lib", config.import_lib]
+        else:
+            command += ["--link-lib", config.cblas, "--link-lib", config.lapacke]
     command += ["packages/blas", *sorted(expected)]
     mode = "release" if release else "debug"
     completed = subprocess.run(
@@ -95,12 +104,110 @@ def verify(config, environment, release):
     print(f"{mode}: {config.provider}: {len(expected)} native fixture tests passed, zero skipped")
 
 
+def prepend_path(environment, key, *directories):
+    parts = [str(directory) for directory in directories]
+    if environment.get(key):
+        parts.append(environment[key])
+    return environment | {key: os.pathsep.join(parts)}
+
+
+def verify_link_manifest(config, environment, release):
+    # The consumer supplies no --link-lib arguments. Conventional linker
+    # search paths resolve the names in its dependency's [target.*.link].
+    with tempfile.TemporaryDirectory(prefix="carrot-linked-blas-") as directory:
+        root = Path(directory)
+        environment = environment | {"CARROT_TARGET_DIR": str(root / "target")}
+        exe_suffix = ""
+        if sys.platform == "win32":
+            environment = prepend_path(environment, "LIB", Path(config.import_lib).parent)
+            providers = {Path(config.cblas).name.lower()}
+            exe_suffix = ".exe"
+        elif sys.platform == "darwin":
+            (root / "libopenblas.dylib").symlink_to(config.cblas)
+            (root / "liblapacke.dylib").symlink_to(config.lapacke)
+            environment = prepend_path(environment, "LIBRARY_PATH", root)
+            providers = {macho_install_name(path) for path in (config.cblas, config.lapacke)}
+        else:
+            (root / "libblas.so").symlink_to(config.cblas)
+            (root / "liblapacke.so").symlink_to(config.lapacke)
+            environment = prepend_path(environment, "LIBRARY_PATH", root)
+            providers = set()
+            for path in (config.cblas, config.lapacke):
+                names = elf_dynamic_values(path, "SONAME")
+                if len(names) != 1:
+                    raise RuntimeError(f"linked fixture library lacks a unique ELF SONAME: {path}")
+                providers.update(names)
+
+        flags = ["--release"] if release else []
+        linked = root / f"linked{exe_suffix}"
+        dynamic = root / f"dynamic{exe_suffix}"
+        for executable, example, output in (
+            (linked, ["packages/blas/linked/examples/smoke"], "linked LP64 BLAS: CBLAS and LAPACKE\n"),
+            (dynamic, ["--example", "smoke", "packages/blas"], "CBLAS: 5 8 9 12\n"),
+        ):
+            subprocess.run(
+                [config.carrot, "build", "--offline", "-j1", *flags, "-o", str(executable), *example],
+                cwd=ROOT, env=environment, timeout=300, check=True,
+            )
+            needed = native_dependencies(executable, environment)
+            if executable == linked and not providers <= needed:
+                raise RuntimeError(f"manifest-only [link] consumer lacks imports: {sorted(providers - needed)}")
+            if executable == dynamic and providers & needed:
+                raise RuntimeError(f"ordinary BLAS consumer linked native providers: {sorted(providers & needed)}")
+            if sys.platform == "win32":
+                if executable == dynamic:
+                    # Its normal dynamic lookup intentionally searches System32
+                    # only. The explicit-path numerical gate covers Windows.
+                    continue
+                # Force the standalone process to use the exact audited DLL.
+                shutil.copyfile(config.cblas, root / Path(config.cblas).name)
+            text = subprocess.check_output([executable], cwd=ROOT, env=environment, text=True, timeout=60)
+            if text != output:
+                raise RuntimeError(f"standalone {executable.name} consumer did not run the expected provider checks")
+    print(f"{'release' if release else 'debug'}: linked consumer ran; native imports matched on both consumers")
+
+
+def macho_install_name(path):
+    table = subprocess.check_output(["otool", "-D", path], text=True, timeout=30)
+    names = [line.strip() for line in table.splitlines()[1:] if line.strip()]
+    if len(names) != 1:
+        raise RuntimeError(f"linked fixture library lacks a unique Mach-O install name: {path}")
+    return names[0]
+
+
+def native_dependencies(path, environment):
+    if sys.platform == "win32":
+        report = subprocess.check_output(
+            ["dumpbin", "/nologo", "/dependents", path], env=environment,
+            encoding="utf-8", errors="replace", timeout=30,
+        )
+        return {name.lower() for name in re.findall(r"^\s*([^ \t\r\n]+\.dll)\s*$", report, re.I | re.M)}
+    if sys.platform == "darwin":
+        report = subprocess.check_output(["otool", "-L", path], text=True, timeout=30)
+        return {
+            line.strip().split(" (compatibility version ", 1)[0]
+            for line in report.splitlines()[1:]
+            if " (compatibility version " in line
+        }
+    return set(elf_dynamic_values(path, "NEEDED"))
+
+
+def elf_dynamic_values(path, tag):
+    table = subprocess.check_output(
+        ["readelf", "--wide", "--dynamic", path], env=os.environ | {"LC_ALL": "C"},
+        text=True, timeout=30,
+    )
+    return re.findall(rf"\({tag}\)[^\n]*\[([^\[\]\n]+)\]", table)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--carrot", default="carrot", help="Carrot executable (default: carrot on PATH)")
     parser.add_argument("--cblas", type=library_path, help="trusted LP64 CBLAS provider")
     parser.add_argument("--lapacke", type=library_path, help="separate trusted LP64 LAPACKE provider")
-    parser.add_argument("--provider", choices=("auto", "openblas", "accelerate", "system"), default="auto",
+    parser.add_argument("--import-lib", type=library_path,
+                        help="MSVC import library for the verified OpenBLAS DLL, in Windows linked mode")
+    parser.add_argument("--provider", choices=("auto", "openblas", "accelerate", "system", "linked"), default="auto",
                         help="require the selected native CBLAS provider")
     parser.add_argument("--cblas-only", action="store_true", help="omit the selected provider's LAPACK checks")
     parser.add_argument("--feature-default", action="store_true",
@@ -114,6 +221,19 @@ def main():
         parser.error("--provider system cannot be combined with --cblas")
     if config.feature_default and (config.cblas or config.provider not in {"openblas", "accelerate"}):
         parser.error("--feature-default requires --provider openblas or accelerate without explicit library paths")
+    if config.import_lib and (sys.platform != "win32" or config.provider != "linked"):
+        parser.error("--import-lib is only used by the Windows linked provider")
+    if config.provider == "linked":
+        if not config.cblas or config.cblas_only:
+            parser.error("--provider linked requires an explicit full LP64 --cblas provider")
+        if sys.platform == "win32":
+            if config.lapacke or not config.import_lib:
+                parser.error("Windows linked mode requires --cblas DLL and matching --import-lib with LAPACKE")
+            if (Path(config.cblas).name.lower() != "libopenblas.dll"
+                    or Path(config.import_lib).name.lower() != "libopenblas.lib"):
+                parser.error("Windows linked mode requires libopenblas.dll and libopenblas.lib")
+        elif sys.platform not in {"linux", "darwin"} or not config.lapacke:
+            parser.error("Linux/macOS linked mode requires both --cblas and --lapacke")
 
     environment = os.environ.copy()
     for setting in ("PROVIDER", "CBLAS", "LAPACKE", "FEATURE_DEFAULT"):
@@ -121,14 +241,24 @@ def main():
     environment["CARROT_TEST_BLAS_PROVIDER"] = config.provider
     if config.feature_default:
         environment["CARROT_TEST_BLAS_FEATURE_DEFAULT"] = "1"
-    if config.cblas:
+    if config.provider == "linked":
+        if sys.platform == "win32":
+            environment = prepend_path(environment, "PATH", Path(config.cblas).parent)
+        elif sys.platform == "linux":
+            environment = prepend_path(
+                environment, "LD_LIBRARY_PATH", Path(config.cblas).parent, Path(config.lapacke).parent,
+            )
+    elif config.cblas:
         environment["CARROT_TEST_BLAS_CBLAS"] = config.cblas
-    if config.lapacke:
+    if config.lapacke and config.provider != "linked":
         environment["CARROT_TEST_BLAS_LAPACKE"] = config.lapacke
     environment.setdefault("OPENBLAS_NUM_THREADS", "1")
     try:
         verify(config, environment, False)
         verify(config, environment, True)
+        if config.provider == "linked":
+            verify_link_manifest(config, environment, False)
+            verify_link_manifest(config, environment, True)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"check_blas: {error}", file=sys.stderr)
         return 1

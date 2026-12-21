@@ -9,16 +9,19 @@ and socket paths from portable buffered transport.
   of the same file, and the destination must not use append mode. The normal
   operation preserves file cursors. Errors may leave partial output.
 - **ZC2. File-to-file.** On Linux, request copy_file_range. Windows attempts
-  FSCTL_DUPLICATE_EXTENTS_TO_FILE for aligned ranges within the existing
-  lengths of both files. Other hosts or unsupported requests use a buffer
-  of at most 64 KiB. If the native operation declines partway through,
-  the buffered path resumes at the transferred offset rather than replaying
-  it. `Transfer.zero_copy` is true only when every transferred byte took
+  FSCTL_DUPLICATE_EXTENTS_TO_FILE for the aligned prefix within the existing
+  lengths of both files. A large prefix is split into requests below the
+  Windows 4 GiB limit. Other hosts or unsupported requests use a buffer
+  of at most 64 KiB. If a native request declines or leaves an unaligned
+  tail, the buffered path resumes at the confirmed offset rather than
+  replaying it. `Transfer.zero_copy` is true only when every transferred byte took
   the native path and at least one byte transferred.
   Linux native requests and the portable file-to-file loop both use
   `File.copy_range_to`: one helper-pool operation in a task, with no
-  scheduler round trip per chunk. Windows extent cloning keeps its
-  own blocking call; its fallback uses the same pooled copy.
+  scheduler round trip per chunk. On Windows, descriptor length checks
+  and the extent request run together on a helper without any seeks;
+  its fallback uses the same pooled copy. Darwin's whole-file native
+  operations are not used to overwrite an arbitrary destination range.
 - **ZC3. File-to-socket.** `send_file` prefers native Linux or Darwin
   sendfile, or Windows overlapped TransmitFile. `send_file_kernel` also
   accepts a deadline for socket readiness or completion. Both honor the
@@ -32,14 +35,25 @@ and socket paths from portable buffered transport.
   timeout without modifying that setting. Larger native requests can pend;
   an operation that has already been submitted is never replayed through
   the buffered path.
-  Progress reported with Darwin interruption or backpressure advances the
-  range before retrying. Native source-disk I/O can still block a worker.
+  A Linux or Darwin task parks during each bounded sendfile attempt on the
+  nonblocking socket. The synchronous helper rejoins before either descriptor
+  can be closed and checks the original deadlines at dequeue time, before
+  entering the syscall. This is not a hard return deadline: even an expired queued
+  attempt must be reaped, and in-flight source-disk I/O cannot be canceled.
+  No new syscall starts if the helper finds the deadlines have passed.
+  Socket readiness still waits in the calling task, outside the helper.
   Linux SIGPIPE protection preserves preexisting pending signals and
-  changes only the calling thread's mask. Darwin enables the socket's
-  SO_NOSIGPIPE option. If native transfer is unsupported, the portable
-  fallback resumes after any confirmed progress and uses the time left in
-  the original request, in addition to the configured per-write timeout. Zero-copy here refers to avoiding a
-  userspace payload copy, not the kernel's internal implementation.
+  changes only the syscall thread's mask. Linux switches to buffered
+  writes only if the native path is unsupported before any progress.
+  Darwin enables the socket's SO_NOSIGPIPE option before dispatch. The
+  dynamically loaded function stays live until the helper rejoins; the
+  helper captures the thread-local status and confirmed length together.
+  Progress reported with Darwin interruption or backpressure advances the
+  range; Darwin's unsupported-operation fallback starts at the confirmed
+  offset. Any portable fallback uses the remaining
+  period from the original request and the configured per-write timeout.
+  Zero-copy here refers to avoiding a userspace payload copy, not the
+  kernel's internal implementation.
 - **ZC4. Whole-file clone.** `clone_file` tries Linux FICLONE when enabled.
   Windows attempts extent cloning for an aligned whole-file range in a
   fresh, exclusively created destination. Unsupported filesystems and
@@ -56,19 +70,22 @@ and socket paths from portable buffered transport.
   data-only and intentionally does not choose fclonefileat. It uses
   fcopyfile(COPYFILE_DATA) on the already opened descriptors and reports
   `zero_copy: false`, because libc may copy through user space.
+  In a task, the source check/open, optional native clone, exclusive
+  destination creation, and portable fallback run together on the
+  I/O helper pool.
 - **ZC5. Pipes.** Linux owns separate close-on-exec read/write handles.
   Ordinary reads and writes wait through reactor readiness. A closed
   reader produces an error without terminating the process. One-shot
   `splice` transfers between pipes or connects a pipe to a file or TCP
   stream; file variants preserve the explicit cursor. `tee` duplicates
   without consuming the source. These operations can return WouldBlock or
-  short progress. Filesystem work can still block. On other targets the
+  short progress. File-backed splice runs on a helper in a task, leaving
+  pipe readiness and short-progress reporting unchanged. On other targets the
   pipe constructor rejects with Unsupported; no buffered tee can preserve
   its non-consuming semantics.
 - **ZC6. Native verification.** The default macOS data-only path is not a
   copy-on-write clone; the opt-in metadata-preserving path can be. Native Windows transport and range calls are
-  also checked by the Windows integration runner. Native cloning and native file-to-socket and pipe disk
-  I/O do not share the bounded file-to-file helper operation.
+  also checked by the Windows integration runner.
 
 Verification: `carrot test packages/zerocopy` and the release variant cover
 byte-exact offset copies, forced fallback, EOF, cursor preservation, loopback

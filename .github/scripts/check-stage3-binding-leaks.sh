@@ -47,6 +47,19 @@ for tool in cmake python3 xvfb-run; do
     command -v "$tool" >/dev/null || { echo "Missing required tool: $tool" >&2; exit 1; }
 done
 
+# Ubuntu's software GLX implementation dlopens this DRI module. An unloaded
+# driver loses its global roots before LSan scans process-lifetime allocations.
+mesa_dri="/usr/lib/$(cc -print-multiarch)/dri/swrast_dri.so"
+if [[ ! -f $mesa_dri ]]; then
+    echo "Missing Mesa software DRI module: $mesa_dri" >&2
+    exit 1
+fi
+
+llvm_symbolizer="${LLVM_SYS_231_PREFIX:-/usr/lib/llvm-23}/bin/llvm-symbolizer"
+if [[ -x $llvm_symbolizer ]]; then
+    export LSAN_SYMBOLIZER_PATH="$llvm_symbolizer"
+fi
+
 build=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/stage3-binding-providers.XXXXXX")
 trap 'rm -rf -- "$build"' EXIT
 
@@ -73,6 +86,7 @@ provider glfw glfw -DGLFW_BUILD_X11=OFF -DGLFW_BUILD_WAYLAND=OFF \
 # Box2D's upstream build puts shared libraries in bin, not lib.
 args=(
     --carrot "$carrot" --require-runtime --audit-destructors --sanitize leak --raylib-display
+    --raylib-mesa-dri "$mesa_dri"
     --sdk "raylib=$sdk/raylib/src" --library "raylib=$build/raylib/lib/libraylib.so"
     --sdk "sdl3=$sdk/sdl/include" --library "sdl3=$build/sdl/lib/libSDL3.so"
     --sdk "box2d=$sdk/box2d/include" --library "box2d=$build/box2d/bin/libbox2d.so"

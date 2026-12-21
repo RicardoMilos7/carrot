@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Compare the miniaudio bindings to a digest-locked upstream C header."""
+"""Check miniaudio layouts and Null playback against the digest-locked upstream header."""
 import argparse
 import hashlib
 import os
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 import sys
@@ -15,6 +16,64 @@ HEADER = ("https://raw.githubusercontent.com/mackron/miniaudio/"
           "f40cf03f80cdb7e741d43e53b7e706e8c1394bcf/miniaudio.h")
 SHA256 = "7e4f3f13c8fe66df2080ac3dd12a89193e3c2463cb7f067c798abd7331cd8ee6"
 LIMIT = 8 * 1024 * 1024
+PACKAGE = Path("packages/miniaudio")
+
+
+def verify_windows(carrot, scratch, env):
+    host = platform.machine().lower()
+    arch = {"amd64": "x86_64", "x86_64": "x86_64", "arm64": "aarch64", "aarch64": "aarch64"}.get(host)
+    if not arch:
+        raise RuntimeError(f"unsupported Windows miniaudio test architecture: {host}")
+    llvm = env.get("LLVM_SYS_231_PREFIX")
+    pinned_clang = Path(llvm) / "bin" / "clang.exe" if llvm else None
+    if pinned_clang and pinned_clang.is_file():
+        compiler = pinned_clang
+    else:
+        compiler = shutil.which("clang") or r"C:\llvm\bin\clang.exe"
+    cflags = [compiler, f"--target={arch}-pc-windows-msvc", "-std=c17", "-O2", "-Werror", "-I", scratch]
+    # Match the native C and Carrot fixtures to the same MSVC architecture.
+    # Do not let an x64 Clang executable silently emit an x64 DLL on ARM64.
+    windows_libs = ["-lkernel32", "-luser32", "-lole32", "-lwinmm"]
+    layout = scratch / "layout-c.exe"
+    bridge = scratch / "carrot_miniaudio.dll"
+    projected = scratch / "projected-c.exe"
+    for flags, source, libraries, output in (
+        ([], "tests/config_layout.c", [], layout),
+        (["-shared", "-DCMA_BUILD_SHARED", "-DCMA_TEST_LIFETIMES", "-D_CRT_SECURE_NO_WARNINGS"],
+         "native/bridge.c", windows_libs, bridge),
+        (["-D_CRT_SECURE_NO_WARNINGS"], "tests/projected_stream.c", windows_libs, projected),
+    ):
+        subprocess.run(
+            [*cflags, *flags, ROOT / PACKAGE / source, *libraries, "-o", output],
+            # Keep link-generated objects, import libraries and PDBs off the source tree.
+            cwd=scratch, env=env, check=True, timeout=120,
+        )
+    expected = subprocess.check_output([layout], cwd=scratch, env=env, text=True, timeout=20)
+    subprocess.run([projected], cwd=scratch, env=env, check=True, timeout=20)
+    fixtures = [ROOT / PACKAGE / "tests" / name for name in ("fixture.wav", "fixture.flac")]
+    checks = (
+        ("lifetimes", fixtures, "miniaudio native teardown: every decoder, device and context closed exactly once"),
+        ("decode_blocks", fixtures, "miniaudio decoded and rewound exact WAV/FLAC blocks without a device"),
+        ("stream_null", [], "miniaudio Null streaming playback: refill, underrun and teardown"),
+        ("stream_projected", [], "miniaudio Null projected playback: verified literal, refill, underrun and teardown"),
+    )
+    for profile in ("debug", "release"):
+        flags = ["--release"] if profile == "release" else []
+        command = [carrot, "run", "--offline", *flags]
+        observed = subprocess.check_output(
+            [*command, PACKAGE / "tests/layout_probe"], cwd=ROOT, env=env, text=True, timeout=180,
+        )
+        if expected != observed:
+            raise RuntimeError(f"{profile}: native Windows miniaudio configuration layouts differ")
+        print(f"{profile}: {len(expected.splitlines())} native Windows miniaudio layout entries match")
+        for example, extra, marker in checks:
+            observed = subprocess.check_output(
+                [*command, PACKAGE / "examples" / f"{example}.ct", "--", bridge, *extra],
+                cwd=ROOT, env=env, text=True, timeout=180,
+            )
+            if observed != marker + "\n":
+                raise RuntimeError(f"{profile}: Windows {example} did not complete its native checks: {observed!r}")
+            print(f"{profile}: {marker}")
 
 
 def main():
@@ -47,23 +106,7 @@ def main():
                 command += ["--sanitize", args.sanitize]
             subprocess.run([*command, str(header)], cwd=ROOT, env=env, check=True, timeout=500)
             return
-        compiler = shutil.which("clang") or r"C:\llvm\bin\clang.exe"
-        native = scratch / "layout-c.exe"
-        subprocess.run(
-            [compiler, "-std=c17", "-O2", "-Werror", "-I", str(scratch),
-             "packages/miniaudio/tests/config_layout.c", "-o", str(native)],
-            cwd=ROOT, env=env, check=True, timeout=120,
-        )
-        expected = subprocess.check_output([str(native)], text=True, timeout=20)
-        for profile in ("debug", "release"):
-            flags = ["--release"] if profile == "release" else []
-            observed = subprocess.check_output(
-                [carrot, "run", "--offline", *flags, "packages/miniaudio/tests/layout_probe"],
-                cwd=ROOT, env=env, text=True, timeout=180,
-            )
-            if expected != observed:
-                raise RuntimeError(f"{profile}: native Windows miniaudio configuration layouts differ")
-            print(f"{profile}: {len(expected.splitlines())} native Windows miniaudio layout entries match")
+        verify_windows(carrot, scratch, env)
 
 
 if __name__ == "__main__":

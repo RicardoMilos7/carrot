@@ -158,6 +158,15 @@ c {
         initial_frames: u32,
         output: CPtr<CPtr<cma_stream>>,
     ): i32
+    fn cma_stream_start_projected(
+        capacity_frames: u32,
+        projection: u32,
+        rate: u32,
+        null_backend: u8,
+        initial: CPtr<f32>,
+        initial_frames: u32,
+        output: CPtr<CPtr<cma_stream>>,
+    ): i32
     fn cma_stream_write(stream: CPtr<cma_stream>, samples: CPtr<f32>, frames: u32, written_frames: CPtr<u32>): i32
     fn cma_stream_queued(stream: CPtr<cma_stream>): u32
     fn cma_stream_underrun(stream: CPtr<cma_stream>): u64

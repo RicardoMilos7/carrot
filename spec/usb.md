@@ -6,6 +6,10 @@ emulation or a class driver.
 - **USB1. Backend.** The package loads system libusb 1.0 at runtime on Linux,
   macOS, and Win64. A missing backend is explicit. Choosing a non-system
   library is unsafe because the caller vouches for its trust and ABI.
+  The opt-in `linked` package feature instead supplies the system library
+  through the native `[link]` table and validated generated declarations.
+  It does not silently load a different library if linking fails. An
+  explicitly chosen path always remains dynamically loaded.
 - **USB2. Descriptors.** Portable parsers bound their reads to the declared
   lengths, validate configuration/interface/endpoint structure, and decode
   USB strings as UTF-16LE. String descriptor zero instead yields the
@@ -82,6 +86,10 @@ document the capture provenance. On Linux and macOS the same gate runs the
 synthetic native transport, events, overflow, terminal errors, and lifetime
 checks. The isochronous ownership and in-flight cancellation fixture runs
 under the checking allocator in both profiles. There is no physical USB enumeration or transfer in the default gate.
+The same profiles link a synthetic SDK with the optional feature and compare
+the public descriptor's layout with the generated native record. For SDK
+maintenance, `python3 packages/usb/bindings/regenerate.py --carrot /path/to/carrot --check`
+detects generated declaration or link-table drift without downloading headers.
 The disposable Linux CI runner checks for a preprovisioned dummy_hcd/g_zero
 control and bulk fixture and skips if it is absent. A similarly provisioned
 local runner can opt in with `CARROT_TEST_USB_EMULATOR=1`; use

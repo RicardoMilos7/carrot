@@ -8,6 +8,10 @@ priv use blas.{Blas, BlasError, LapackBackend, Provider}
 
 priv fn open_fixture_provider(): Result<Blas, BlasError> {
     let selected = env.get("CARROT_TEST_BLAS_PROVIDER") orelse "auto".to_string()
+    if selected == "linked" {
+        // The native gate links explicitly supplied, trusted LP64 libraries.
+        return unsafe { Blas.open_linked_lp64() }
+    }
     let provider = match selected.as_str() {
         "auto" => Provider.Auto,
         "openblas" => Provider.OpenBlas,
@@ -48,6 +52,21 @@ priv fn optional_fixture_provider(): Option<Blas> {
                 panic("required native BLAS provider: {err}")
             }
             Option.None
+        }
+    }
+}
+
+test "OpenBLAS ABI check rejects an explicitly reported ILP64 build" {
+    let lp64 = CString.from("OpenBLAS 0.3.34 DYNAMIC_ARCH")
+    let ilp64 = CString.from("OpenBLAS 0.3.34 USE64BITINT DYNAMIC_ARCH")
+    unsafe {
+        assert(blas.validate_openblas_config(CPtr.null()).is_ok())?
+        assert(blas.validate_openblas_config(lp64.as_ptr()).is_ok())?
+        match blas.validate_openblas_config(ilp64.as_ptr()) {
+            Result.Err(BlasError.Library(message)) => {
+                assert_eq(message.as_str(), "ILP64 OpenBLAS is not supported")?
+            }
+            _ => panic("reported ILP64 OpenBLAS was not rejected"),
         }
     }
 }

@@ -416,6 +416,14 @@ impl FnCx<'_> {
         let globals = self.globals;
         let info = &globals.generic_fns[g];
         let name = info.name.rsplit('.').next().unwrap_or(&info.name);
+        if globals.is_pcm_projection(g) {
+            self.diags.error(
+                Code::PCM_PROJECTION,
+                span,
+                "`project_pcm` must be called directly with a literal closure",
+            );
+            return None;
+        }
         if let ast::ExprKind::Field(base, item) = &head.kind
             && let Some((module, _)) = self.module_member(base, item)
         {

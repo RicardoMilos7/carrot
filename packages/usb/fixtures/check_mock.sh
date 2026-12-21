@@ -31,3 +31,28 @@ export CARROT_PACKAGES=${CARROT_PACKAGES:-$(cd "$fixtures/../.." && pwd -P)}
   CARROT_USB_MOCK_LIBRARY="$library" ./iso-release 0
 )
 "$carrot" run --offline "$fixtures/mock_drivers.ct" -- "$library"
+
+# A static test SDK exercises [link] and generated function addresses even on
+# hosts without a libusb development package. A mock-only symbol in the test
+# refuses to link if the system SDK is chosen instead.
+mkdir -p "$tmp/sdk" "$tmp/linked/src"
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -c "$fixtures/mock_libusb.c" -o "$tmp/sdk/mock_libusb.o"
+"${AR:-ar}" rcs "$tmp/sdk/libusb-1.0.a" "$tmp/sdk/mock_libusb.o"
+cp "$fixtures/mock_linked.ct" "$tmp/linked/src/main.ct"
+python3 - "$fixtures/.." "$tmp/linked/carrot.toml" <<'PY_MANIFEST'
+import json
+from pathlib import Path
+import sys
+
+usb = json.dumps(str(Path(sys.argv[1]).resolve()), ensure_ascii=False)
+Path(sys.argv[2]).write_text(f'''[package]
+name = "usb_linked_check"
+version = "0.1.0"
+edition = "2027"
+
+[dependencies]
+usb = {{ path = {usb}, features = ["linked"] }}
+''', encoding="utf-8")
+PY_MANIFEST
+LIBRARY_PATH="$tmp/sdk${LIBRARY_PATH:+:$LIBRARY_PATH}" "$carrot" run --offline "$tmp/linked"
+LIBRARY_PATH="$tmp/sdk${LIBRARY_PATH:+:$LIBRARY_PATH}" "$carrot" run --offline --release "$tmp/linked"

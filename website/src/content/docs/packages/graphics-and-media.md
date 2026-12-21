@@ -98,6 +98,12 @@ For a text interface in a terminal, use [`tui`](/packages/tui/), not the windowi
   For continuous playback, prefill a fixed queue with `Audio.stream_prefilled`
   and refill it with `PlaybackStream.write`. Keep any frames it cannot accept
   yet; if it runs dry, playback fills with silence and counts underruns.
+  For generated audio, reuse a scratch list with `PlaybackStream.write_generated`.
+  The producer runs on the caller and generates only as many frames as
+  the queue accepts; the device callback never runs the closure.
+  For selecting a fixed input channel in real time, compile a literal with
+  `std.realtime.project_pcm` and pass its validated plan to
+  `Audio.stream_projected`. The output is mono, with optional sign inversion.
   Use the Null backend for silent
   tests. Read into a reusable buffer and check the dropped-frame counter
   if your app must detect capture gaps. This package is distinct from

@@ -34,6 +34,12 @@ Stage 3 issue #1354. This describes the `affinity` package and its scheduler int
   reports a kernel refusal. A later allocation can return null, and
   allocation refusal never falls back to another policy. Resize allocates
   and binds a new region before copying data or freeing the old mapping.
+  `allowed_memory_nodes()` separately samples the calling native thread's
+  cpuset allowance with [`get_mempolicy(MPOL_F_MEMS_ALLOWED)`](https://man7.org/linux/man-pages/man2/get_mempolicy.2.html).
+  It returns ascending, possibly sparse IDs in the allocator's bounded
+  0–1023 ID space. An unavailable or unsupported query fails explicitly;
+  it does not invent node zero or substitute a host topology or task's CPU
+  set. Allowed nodes can change, and the snapshot is not a reservation.
 - **AF5. Win64 behavior.** Group/number maps to `group * 64 + number`.
   Current-thread queries and setting use group APIs, and a set spanning
   multiple groups is rejected. Legacy process-wide queries report
@@ -154,12 +160,14 @@ For example, on a native Linux ARM64 runner:
 python3 tests/check_affinity.py --carrot /absolute/path/to/carrot \
   --expect-platform Linux --expect-arch aarch64 \
   --require linux-hard-affinity --require linux-numa-bind \
-  --require linux-numa-topology \
+  --require linux-numa-topology --require linux-numa-allowed-memory \
   --require linux-numa-interleave-policy --require linux-numa-release
 ```
 
-The standard Linux ARM64 CI VM requires hard pinning and an independent
-NUMA topology snapshot in both profiles. Its logs distinguish those
+The standard Linux ARM64 CI VM requires hard pinning, a NUMA topology
+snapshot, and the real memory allowlist in both profiles. The allowlist
+step compares the query with the calling thread's independent procfs
+status. Its logs distinguish those
 requirements from optional NUMA allocation and residency checks, which
 may still skip when the runner exposes one node or restricts its policy.
 The native macOS ARM64 CI job positively verifies the documented

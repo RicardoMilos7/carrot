@@ -652,6 +652,12 @@ jobs:
         if: matrix.part == 'tools-pkg-net'
         timeout-minutes: 8
         run: python3 tests/check_bluetooth.py --carrot target/ci/carrot --require-private-bus
+      - name: Build and link the virtual BLE fixture without opening a radio
+        if: matrix.part == 'tools-pkg-net'
+        timeout-minutes: 8
+        run: |
+          python3 tests/check_bluetooth.py --carrot target/ci/carrot --build-virtual-hci-only
+          python3 tests/check_bluetooth.py --carrot target/ci/carrot --build-virtual-hci-only --release
       - name: Check io_uring ownership, native I/O, and the platform boundary
         if: matrix.part == 'tools-pkg-runtime'
         timeout-minutes: 12
@@ -666,6 +672,13 @@ jobs:
           bash .github/scripts/retry.sh sudo apt-get update
           bash .github/scripts/retry.sh sudo apt-get install -y --no-install-recommends libopenblas0-pthread liblapacke liblua5.4-dev
           python tests/check_blas.py --carrot target/ci/carrot --provider openblas --feature-default
+      - name: Check opt-in Linux BLAS link requirements
+        if: matrix.part == 'tools-pkg-native'
+        timeout-minutes: 12
+        run: |
+          cblas="$(dpkg-query --listfiles libopenblas0-pthread | grep -E '/openblas-pthread/libopenblas\.so\.0$')"
+          lapacke="$(dpkg-query --listfiles liblapacke | grep -E '/liblapacke\.so\.3$')"
+          python3 tests/check_blas.py --carrot target/ci/carrot --provider linked --cblas "$cblas" --lapacke "$lapacke"
       - name: Check native Lua recovery and teardown with ASan and LSan
         if: matrix.part == 'tools-pkg-native'
         timeout-minutes: 10
@@ -709,6 +722,10 @@ jobs:
           # skips explicitly when the preprovisioned virtual device is absent.
           CARROT_TEST_USB_EMULATOR: "1"
         run: python tests/check_usb.py
+      - name: Check a disposable hosted USB emulator where the kernel supports it
+        if: matrix.part == 'tools-pkg-native' && runner.environment == 'github-hosted'
+        timeout-minutes: 8
+        run: bash .github/scripts/check-hosted-usb-emulator.sh target/ci/carrot
       # Headless UI tests avoid depending on a display server or GPU driver (issues #271 and #682).
       - name: Check the headless UI package
         if: matrix.part == 'tools-pkg-native'
@@ -1014,13 +1031,14 @@ jobs:
             printf '### Native Linux ARM64 CPU evidence\n\n```json\n'
             cat "$RUNNER_TEMP/carrot-arm-hwcap.json"
             printf '```\n'
-          } >> "$GITHUB_STEP_SUMMARY"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Check native ARM affinity and NUMA topology
         run: |
           python3 tests/check_affinity.py --carrot target/ci/carrot \
             --expect-platform Linux --expect-arch aarch64 \
-            --require linux-hard-affinity --require linux-numa-topology
+            --require linux-hard-affinity --require linux-numa-topology \
+            --require linux-numa-allowed-memory
 
       - name: Check pinned binding layouts on native Linux ARM64
         uses: ./.github/actions/stage3-binding-abi
@@ -1584,6 +1602,13 @@ jobs:
         run: |
           brew install openblas lapack
           python3 tests/check_blas.py --carrot target/ci/carrot --provider openblas --feature-default
+      - name: Check the native macOS linked LP64 BLAS adapter
+        if: matrix.part == 'tools-pkg-native'
+        timeout-minutes: 12
+        run: |
+          cblas="$(brew --prefix openblas)/lib/libopenblas.dylib"
+          lapacke="$(brew --prefix lapack)/lib/liblapacke.dylib"
+          python3 tests/check_blas.py --carrot target/ci/carrot --provider linked --cblas "$cblas" --lapacke "$lapacke"
       # The `graphics` official package (issue #619; spec/graphics.md): paths, fills, strokes, gradients, rasterizer, SVG renderer.
       - name: Check the graphics package
         if: matrix.part == 'tools-pkg-native'
@@ -1608,11 +1633,12 @@ jobs:
       - name: Check the audio package
         if: matrix.part == 'tools-pkg-native'
         run: target/carrot_test_driver check_audio
-      - name: Check pinned raylib, SDL3, Box2D, and GLFW native layouts
+      - name: Check pinned binding layouts and native Box2D and GLFW headless fixtures
         if: matrix.part == 'tools-pkg-native'
         uses: ./.github/actions/stage3-binding-abi
         with:
           carrot: target/ci/carrot
+          runtime: "true"
       - name: Check miniaudio configuration ABI and available native teardown fixtures
         if: matrix.part == 'tools-pkg-native'
         timeout-minutes: 10
@@ -2480,10 +2506,10 @@ jobs:
       - name: Check the proxy package
         if: matrix.part == 'tools-pkg-net'
         run: target/carrot_test_driver check_proxy
-      - name: Check native Windows OpenBLAS and LAPACKE oracles
+      - name: Check native Windows OpenBLAS oracles and linked LP64 adapter
         if: matrix.part == 'tools-pkg-native' && runner.arch == 'X64'
         shell: pwsh
-        timeout-minutes: 10
+        timeout-minutes: 18
         run: |
           $zip = Join-Path $env:RUNNER_TEMP 'OpenBLAS-0.3.34-x64.zip'
           curl.exe --fail --location --retry 3 --output "$zip" 'https://github.com/OpenMathLib/OpenBLAS/releases/download/v0.3.34/OpenBLAS-0.3.34-x64.zip'
@@ -2496,6 +2522,9 @@ jobs:
           Expand-Archive -LiteralPath $zip -DestinationPath $destination -Force
           $dll = Join-Path $destination 'bin/libopenblas.dll'
           python tests/check_blas.py --carrot target/ci/carrot.exe --provider openblas --cblas "$dll"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $importLib = Join-Path $destination 'lib/libopenblas.lib'
+          python tests/check_blas.py --carrot target/ci/carrot.exe --provider linked --cblas "$dll" --import-lib "$importLib"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       # The `graphics` official package (issue #619; spec/graphics.md): paths, fills, strokes, gradients, rasterizer, SVG renderer.
       - name: Check the graphics package
@@ -2519,11 +2548,12 @@ jobs:
       - name: Check the audio package
         if: matrix.part == 'tools-pkg-native'
         run: target/carrot_test_driver check_audio
-      - name: Check pinned raylib, SDL3, Box2D, and GLFW native layouts
+      - name: Check pinned binding layouts and native Box2D and GLFW headless fixtures
         if: matrix.part == 'tools-pkg-native'
         uses: ./.github/actions/stage3-binding-abi
         with:
           carrot: target/ci/carrot
+          runtime: "true"
       - name: Check miniaudio configuration ABI and available native teardown fixtures
         if: matrix.part == 'tools-pkg-native'
         timeout-minutes: 10

@@ -1,0 +1,23 @@
+cmake_minimum_required(VERSION 3.22)
+project(carrot_stage3_headless_providers LANGUAGES C CXX)
+
+# Compile only the pinned runtime libraries, without fetching dependencies or
+# building upstream examples, tests, or any display-dependent fixtures.
+set(BUILD_SHARED_LIBS ON CACHE BOOL "" FORCE)
+set(FETCHCONTENT_FULLY_DISCONNECTED ON CACHE BOOL "" FORCE)
+set(GLFW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(GLFW_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(GLFW_BUILD_DOCS OFF CACHE BOOL "" FORCE)
+set(GLFW_INSTALL OFF CACHE BOOL "" FORCE)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(GLFW_BUILD_X11 OFF CACHE BOOL "" FORCE)
+    set(GLFW_BUILD_WAYLAND OFF CACHE BOOL "" FORCE)
+endif()
+
+add_subdirectory("${STAGE3_SDK_ROOT}/box2d" box2d EXCLUDE_FROM_ALL)
+add_subdirectory("${STAGE3_SDK_ROOT}/glfw" glfw EXCLUDE_FROM_ALL)
+
+# Use CMake's paths rather than searching by filename or falling back to
+# system providers. On Windows the link file is a separate import library.
+file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/providers-$<CONFIG>.txt"
+    CONTENT "$<TARGET_FILE:box2d>\n$<TARGET_LINKER_FILE:box2d>\n$<TARGET_FILE:glfw>\n$<TARGET_LINKER_FILE:glfw>\n")

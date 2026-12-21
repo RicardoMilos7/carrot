@@ -7,9 +7,16 @@ priv use std.time.Duration
 
 priv use bluetooth.{Uuid, uuid16}
 priv use bluez.{BluetoothError, Bluez, NotificationStream, Object, notification_stream, valid_path}
-priv use corebluetooth.{CoreBluetooth, CoreBluetoothAttribute, CoreBluetoothConnection}
+priv use corebluetooth.{CoreBluetooth, CoreBluetoothAttribute, CoreBluetoothConnection, CoreBluetoothEvent}
 priv use discovery.PeripheralId
-priv use winrt.{WinrtAttribute, WinrtDevice, device_worker}
+priv use winrt.{
+    WinrtAttribute,
+    WinrtDevice,
+    WinrtNotificationStream,
+    WinrtOwnedSubscription,
+    WinrtWatchMode,
+    device_worker,
+}
 
 priv const MAX_VALUE_BYTES: usize = 512
 
@@ -78,6 +85,127 @@ struct GattAttribute : Clone {
     priv native: NativeAttribute,
 }
 
+/// An owned Apple GATT event. CoreBluetooth provides one event for both
+/// notifications and indications; it does not identify which arrived.
+///
+/// ```carrot
+/// use bluetooth.AppleGattEvent
+/// let _event = AppleGattEvent.Connected
+/// ```
+enum AppleGattEvent {
+    Connected,
+    Disconnected,
+    Value { attribute: GattAttribute, data: List<u8> },
+}
+
+/// Read-only receiver for an Apple connection's link events and enabled
+/// characteristic updates. It never keeps the native connection open.
+///
+/// ```carrot
+/// use bluetooth.AppleGattEvents
+/// fn next(events: &AppleGattEvents) {
+///     let _ = events.recv()
+/// }
+/// ```
+struct AppleGattEvents {
+    priv owner: Uuid,
+    priv events: Channel<CoreBluetoothEvent>,
+}
+
+priv fn apple_event(owner: Uuid, event: CoreBluetoothEvent): AppleGattEvent {
+    match event {
+        CoreBluetoothEvent.Connected => AppleGattEvent.Connected,
+        CoreBluetoothEvent.Disconnected => AppleGattEvent.Disconnected,
+        CoreBluetoothEvent.Value { attribute, data } => AppleGattEvent.Value {
+            attribute: GattAttribute {
+                uuid: attribute.uuid,
+                kind_tag: GattKind.Characteristic,
+                session: owner,
+                native: NativeAttribute.CoreBluetooth(attribute),
+            },
+            data,
+        },
+    }
+}
+
+test "portable Apple events preserve the session and selected attribute identity" {
+    let owner = Uuid.v4()
+    let native = CoreBluetoothAttribute {
+        session: Uuid.v4(),
+        token: 41,
+        kind: corebluetooth.CoreBluetoothAttributeKind.Characteristic,
+        uuid: uuid16(0x2a19),
+        properties: 0,
+        primary: false,
+    }
+    let output = Channel<CoreBluetoothEvent>.bounded(3)
+    let reader = AppleGattEvents { owner, events: output.clone() }
+    match reader.recv_timeout(Duration.from_millis(1)) {
+        TryRecv.Empty => {}
+        _ => panic("expected a timeout, not an event or closure"),
+    }
+    let _ = output.try_send(CoreBluetoothEvent.Connected)
+    let _ = output.try_send(CoreBluetoothEvent.Value { attribute: native, data: List.from([88 as u8]) })
+    let _ = output.try_send(CoreBluetoothEvent.Disconnected)
+    output.close()
+    match reader.recv() {
+        Option.Some(AppleGattEvent.Connected) => {}
+        _ => panic("expected a connection event"),
+    }
+    match reader.recv() {
+        Option.Some(AppleGattEvent.Value { attribute, data }) => {
+            assert(attribute.session == owner)?
+            assert(attribute.kind() == GattKind.Characteristic)?
+            assert(attribute.uuid() == uuid16(0x2a19))?
+            if let NativeAttribute.CoreBluetooth(observed) = attribute.native {
+                assert(observed == native)?
+            } else {
+                panic("expected Apple native identity")
+            }
+            assert_eq(data, List.from([88 as u8]))?
+        }
+        _ => panic("expected an owned value"),
+    }
+    match reader.recv() {
+        Option.Some(AppleGattEvent.Disconnected) => {}
+        _ => panic("expected a disconnect event"),
+    }
+    assert(reader.recv().is_none())?
+}
+
+AppleGattEvents {
+    /// Wait for an owned event, parking only the caller's task.
+    ///
+    /// ```carrot
+    /// use bluetooth.{AppleGattEvent, AppleGattEvents}
+    /// fn next(events: &AppleGattEvents): Option<AppleGattEvent> {
+    ///     events.recv()
+    /// }
+    /// ```
+    fn recv(&self): Option<AppleGattEvent> {
+        self.events.recv().map(|event| apple_event(self.owner, event))
+    }
+
+    /// Wait for one event or return Empty on timeout. A connection close
+    /// closes this receiver after already-queued events are read.
+    ///
+    /// ```carrot
+    /// use std.time.Duration
+    ///
+    /// use bluetooth.AppleGattEvents
+    /// fn poll(events: &AppleGattEvents) {
+    ///     let _ = events.recv_timeout(Duration.from_millis(100))
+    /// }
+    /// ```
+    fn recv_timeout(&self, timeout: Duration): TryRecv<AppleGattEvent> {
+        match self.events.recv_timeout(timeout) {
+            TryRecv.Value(event) => TryRecv.Value(apple_event(self.owner, event)),
+            TryRecv.Empty => TryRecv.Empty,
+            TryRecv.Closed => TryRecv.Closed,
+        }
+    }
+}
+
 GattAttribute {
     /// Returns the UUID without using it as a handle.
     ///
@@ -111,6 +239,9 @@ priv enum GattOperation {
     ReadCharacteristic(NativeAttribute),
     Limits(NativeAttribute),
     BluezNotifications { path: String, capacity: usize },
+    AppleEventReader,
+    AppleSetNotifications { attribute: CoreBluetoothAttribute, enable: bool },
+    WinrtNotifications { service: u16, characteristic: u16, mode: WinrtWatchMode, capacity: usize },
     ReadDescriptor(NativeAttribute),
     WriteCharacteristic { target: NativeAttribute, bytes: List<u8>, request: bool },
     WriteDescriptor { target: NativeAttribute, bytes: List<u8> },
@@ -122,6 +253,8 @@ priv enum GattResult {
     Acknowledged,
     Limits(GattLimits),
     BluezNotifications(NotificationStream),
+    AppleEventReader(AppleGattEvents),
+    WinrtNotifications(WinrtNotificationStream),
 }
 
 priv struct Request {
@@ -147,6 +280,110 @@ priv fn serve<F: FnMut(&GattOperation): Result<GattResult, BluetoothError>>(work
     while let Option.Some(request) = worker.requests.recv() {
         let reply = handle(&request.operation)
         let _ = request.response.try_send(reply)
+        request.response.close()
+    }
+}
+
+// Keep the event registration on the worker. Only the public stream,
+// whose fields are owned channels, crosses the request boundary.
+priv interface WindowsWatch {
+    fn control(&self): Channel<()>
+    fn finish(&mut self): Result<(), BluetoothError>
+}
+
+WinrtOwnedSubscription : WindowsWatch {
+    fn control(&self): Channel<()> {
+        self.halt.clone()
+    }
+
+    fn finish(&mut self): Result<(), BluetoothError> {
+        self.finish_watch()
+    }
+}
+
+priv enum WindowsStep {
+    Request(Option<Request>),
+    ReleaseSubscription,
+}
+
+priv fn windows_step(requests: &Channel<Request>, halt: Channel<()>): WindowsStep {
+    select {
+        _ = halt.recv() => WindowsStep.ReleaseSubscription,
+        request = requests.recv() => WindowsStep.Request(request),
+    }
+}
+
+priv fn windows_control<W: WindowsWatch>(active: &Option<W>): Option<Channel<()>> {
+    match *active {
+        Option.Some(watch) => Option.Some(watch.control()),
+        Option.None => Option.None,
+    }
+}
+
+priv fn serve_windows<
+    W: WindowsWatch,
+    F: FnMut(&GattOperation): Result<GattResult, BluetoothError>,
+    S: FnMut(u16, u16, WinrtWatchMode, usize): Result<(W, WinrtNotificationStream), BluetoothError>,
+>(
+    worker: &Worker,
+    handle: F,
+    subscribe: S,
+): Result<(), BluetoothError> {
+    let _ = worker.ready.try_send(Result.Ok(()))
+    worker.ready.close()
+    let mut handle = handle
+    let mut subscribe = subscribe
+    let mut active: Option<W> = Option.None
+    loop {
+        let step = if let Option.Some(halt) = windows_control(&active) {
+            windows_step(&worker.requests, halt)
+        } else {
+            WindowsStep.Request(worker.requests.recv())
+        }
+        let request = match step {
+            WindowsStep.ReleaseSubscription => {
+                if let Option.Some(mut watch) = active.take() {
+                    // The stream owner sees any native teardown failure.
+                    let _ = watch.finish()
+                }
+                continue
+            }
+            WindowsStep.Request(Option.None) => {
+                if let Option.Some(mut watch) = active.take() {
+                    return watch.finish()
+                }
+                return Result.Ok(())
+            }
+            WindowsStep.Request(Option.Some(request)) => request,
+        }
+        // Both channels can be ready after a GATT operation. Close before
+        // processing the next command if the selected stream is stopping.
+        if let Option.Some(halt) = windows_control(&active) {
+            if halt.is_closed() {
+                if let Option.Some(mut ended) = active.take() {
+                    let _ = ended.finish()
+                }
+            }
+        }
+        let out: Result<GattResult, BluetoothError> = match request.operation {
+            GattOperation.WinrtNotifications { service, characteristic, mode, capacity } => {
+                if active.is_some() {
+                    Result.Err(
+                        BluetoothError.NativeUnavailable("a Windows GATT subscription is already active".to_string()),
+                    )
+                } else {
+                    match subscribe(service, characteristic, mode, capacity) {
+                        Result.Ok((watch, stream)) => {
+                            active = Option.Some(watch)
+                            Result.Ok(GattResult.WinrtNotifications(stream))
+                        }
+                        Result.Err(why) => Result.Err(why),
+                    }
+                }
+            }
+            _ => handle(&request.operation),
+        }
+        let _ = request.response.try_send(out)
         request.response.close()
     }
 }
@@ -266,11 +503,30 @@ priv fn apple_items(owner: Uuid, kind: GattKind, values: List<CoreBluetoothAttri
     GattResult.Attributes(items)
 }
 
-priv fn apple_gatt(connection: &mut CoreBluetoothConnection, owner: Uuid, op: &GattOperation): Result<
+priv fn apple_gatt(
+    connection: &mut CoreBluetoothConnection,
+    owner: Uuid,
+    claimed: &mut bool,
+    op: &GattOperation,
+): Result<
     GattResult,
     BluetoothError,
 > {
     match *op {
+        GattOperation.AppleEventReader => {
+            if *claimed {
+                return Result.Err(BluetoothError.InvalidInput)
+            }
+            *claimed = true
+            Result.Ok(GattResult.AppleEventReader(AppleGattEvents { owner, events: connection.event_reader() }))
+        }
+        GattOperation.AppleSetNotifications { attribute, enable } => {
+            if enable && !*claimed {
+                return Result.Err(BluetoothError.InvalidInput)
+            }
+            connection.set_notifications(&attribute, enable)?
+            Result.Ok(GattResult.Acknowledged)
+        }
         GattOperation.Services => Result.Ok(apple_items(owner, GattKind.Service, connection.services()?)),
         GattOperation.Characteristics(NativeAttribute.CoreBluetooth(attr)) => Result.Ok(
             apple_items(owner, GattKind.Characteristic, connection.characteristics(&attr)?),
@@ -397,7 +653,8 @@ priv fn run_gatt(
                 return Result.Err(BluetoothError.Unsupported)
             }
             let mut connection = CoreBluetooth.connect(id, timeout_ms, 16)?
-            serve(worker, |op| apple_gatt(&mut connection, worker.owner, op))
+            let mut reader_claimed = false
+            serve(worker, |op| apple_gatt(&mut connection, worker.owner, &mut reader_claimed, op))
             connection.close()
         }
         PeripheralId.Winrt(address) => {
@@ -406,8 +663,16 @@ priv fn run_gatt(
             }
             // This thread is the MTA: no native COM object crosses a channel.
             device_worker(address, timeout_ms, |device: &WinrtDevice|: Result<(), BluetoothError> {
-                serve(worker, |op| windows_gatt(device, worker.owner, op))
-                Result.Ok(())
+                serve_windows(
+                    worker,
+                    |op| windows_gatt(device, worker.owner, op),
+                    |service, characteristic, mode, capacity| device.owned_notifications(
+                        service,
+                        characteristic,
+                        mode,
+                        capacity,
+                    ),
+                )
             })
         }
     }
@@ -470,6 +735,45 @@ GattConnection : Drop {
 }
 
 GattConnection {
+    /// Take the single read-only Apple event receiver before enabling updates.
+    /// Only macOS supports this method. The connection still owns all native
+    /// registrations; drain the bounded receiver while notifications are on.
+    ///
+    /// ```carrot
+    /// use bluetooth.{AppleGattEvents, BluetoothError, GattConnection}
+    /// fn events(link: &mut GattConnection): Result<AppleGattEvents, BluetoothError> {
+    ///     link.take_apple_events()
+    /// }
+    /// ```
+    fn take_apple_events(&mut self): Result<AppleGattEvents, BluetoothError> {
+        if os != Os.MacOs {
+            return Result.Err(BluetoothError.Unsupported)
+        }
+        match self.request(GattOperation.AppleEventReader)? {
+            GattResult.AppleEventReader(reader) => Result.Ok(reader),
+            _ => Result.Err(BluetoothError.InvalidReply),
+        }
+    }
+
+    /// Enable or disable updates to an exact Apple characteristic. First
+    /// take the event receiver. Explicit reads of an actively subscribed
+    /// characteristic require disabling its updates first, since Apple uses
+    /// the same native callback for a read and a notification.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, GattAttribute, GattConnection}
+    /// fn disable(link: &mut GattConnection, item: &GattAttribute): Result<(), BluetoothError> {
+    ///     link.set_apple_notifications(item, false)
+    /// }
+    /// ```
+    fn set_apple_notifications(&mut self, characteristic: &GattAttribute, enable: bool): Result<(), BluetoothError> {
+        let target = self.target(characteristic, GattKind.Characteristic)?
+        if let NativeAttribute.CoreBluetooth(attribute) = target {
+            return self.write(GattOperation.AppleSetNotifications { attribute, enable })
+        }
+        Result.Err(BluetoothError.Unsupported)
+    }
+
     /// Use the exact identifier returned by `Scan`. On Windows and macOS
     /// this opens a client session. On Linux it adopts a BlueZ peer that is
     /// already connected with resolved services; no implicit BlueZ connect
@@ -712,6 +1016,36 @@ GattConnection {
         if let NativeAttribute.Bluez(path) = target {
             return match self.request(GattOperation.BluezNotifications { path, capacity })? {
                 GattResult.BluezNotifications(notices) => Result.Ok(notices),
+                _ => Result.Err(BluetoothError.InvalidReply),
+            }
+        }
+        Result.Err(BluetoothError.Unsupported)
+    }
+
+    /// Subscribe on Windows to notifications or indications from the exact
+    /// discovered characteristic. The same worker can continue serving GATT
+    /// requests. At most one stream can be open per session; avoid another
+    /// subscription to the same characteristic through a separate client.
+    /// No more than 256 events are buffered. Closing the GATT session also
+    /// stops its stream and waits for owner-thread COM cleanup.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, GattAttribute, GattConnection, WinrtNotificationStream, WinrtWatchMode}
+    /// fn watch(link: &mut GattConnection, item: &GattAttribute): Result<WinrtNotificationStream, BluetoothError> {
+    ///     link.winrt_notifications(item, WinrtWatchMode.Notification, 32)
+    /// }
+    /// ```
+    fn winrt_notifications(&mut self, characteristic: &GattAttribute, mode: WinrtWatchMode, capacity: usize): Result<
+        WinrtNotificationStream,
+        BluetoothError,
+    > {
+        let target = self.target(characteristic, GattKind.Characteristic)?
+        if capacity == 0 || capacity > 256 {
+            return Result.Err(BluetoothError.InvalidInput)
+        }
+        if let NativeAttribute.Winrt { service, characteristic, descriptor: _ } = target {
+            return match self.request(GattOperation.WinrtNotifications { service, characteristic, mode, capacity })? {
+                GattResult.WinrtNotifications(stream) => Result.Ok(stream),
                 _ => Result.Err(BluetoothError.InvalidReply),
             }
         }
@@ -986,4 +1320,121 @@ test "an owned BlueZ update stream does not occupy its GATT command queue" {
     }
     stream.stop()?
     assert(published.is_closed())?
+}
+
+priv struct MockWindowsWatch {
+    output: Channel<winrt.WinrtGattEvent>,
+    halt: Channel<()>,
+    finished: Channel<Result<(), BluetoothError>>,
+    released: Channel<()>,
+    fault: Option<BluetoothError>,
+}
+
+MockWindowsWatch : WindowsWatch {
+    fn control(&self): Channel<()> {
+        self.halt.clone()
+    }
+
+    fn finish(&mut self): Result<(), BluetoothError> {
+        self.output.close()
+        self.halt.close()
+        let _ = self.released.try_send(())
+        let status: Result<(), BluetoothError> = if let Option.Some(why) = self.fault {
+            Result.Err(why.clone())
+        } else {
+            Result.Ok(())
+        }
+        let _ = self.finished.try_send(status.clone())
+        self.finished.close()
+        status
+    }
+}
+
+test "Windows GATT dispatches requests during an owned stream and releases each owner once" {
+    let owner = Uuid.v4()
+    let requests = Channel<Request>.bounded(1)
+    let ready = Channel<Result<(), BluetoothError>>.bounded(1)
+    let done = Channel<Result<(), BluetoothError>>.bounded(1)
+    let released = Channel<()>.bounded(4)
+    let actor_released = released.clone()
+    let worker = Worker { owner, requests: requests.clone(), ready: ready.clone() }
+    let stopped = done.clone()
+    let native = spawn(|| {
+        let closed = serve_windows(
+            &worker,
+            |op: &GattOperation|: Result<GattResult, BluetoothError> {
+                if let GattOperation.ReadCharacteristic(
+                    NativeAttribute.Winrt {
+                        service: 5,
+                        characteristic: 7,
+                        descriptor: 0,
+                    },
+                ) = *op {
+                    return Result.Ok(GattResult.Bytes(List.from([0x42 as u8])))
+                }
+                Result.Err(BluetoothError.InvalidInput)
+            },
+            |service: u16, characteristic: u16, mode: WinrtWatchMode, capacity: usize|: Result<
+                (MockWindowsWatch, WinrtNotificationStream),
+                BluetoothError,
+            > {
+                if service != 5 || characteristic != 7 || capacity != 2 {
+                    return Result.Err(BluetoothError.InvalidInput)
+                }
+                let simulate_fault = if let WinrtWatchMode.Notification = mode { true } else { false }
+                let output = Channel<winrt.WinrtGattEvent>.bounded(capacity)
+                let halt = Channel<()>.bounded(1)
+                let finished = Channel<Result<(), BluetoothError>>.bounded(1)
+                let _ = output.try_send(winrt.WinrtGattEvent.Value(List.from([0x83 as u8, 0, 0xff])))
+                if simulate_fault {
+                    output.close()
+                    halt.close()
+                }
+                Result.Ok(
+                    (
+                        MockWindowsWatch {
+                            output: output.clone(),
+                            halt: halt.clone(),
+                            finished: finished.clone(),
+                            released: actor_released.clone(),
+                            fault: if simulate_fault { Option.Some(BluetoothError.Limit) } else { Option.None },
+                        },
+                        WinrtNotificationStream { output, halt, finished },
+                    ),
+                )
+            },
+        )
+        let _ = stopped.try_send(closed)
+        stopped.close()
+    })
+    let _ = ready.recv().unwrap()
+    let mut link = GattConnection { owner, requests, done }
+    let item = GattAttribute {
+        uuid: uuid16(0x2a19),
+        kind_tag: GattKind.Characteristic,
+        session: owner,
+        native: NativeAttribute.Winrt { service: 5, characteristic: 7, descriptor: 0 },
+    }
+    let stream = link.winrt_notifications(&item, WinrtWatchMode.Indication, 2)?
+    assert(link.read_characteristic(&item)? == List.from([0x42 as u8]))?
+    match stream.recv_timeout(Duration.zero()) {
+        TryRecv.Value(winrt.WinrtGattEvent.Value(bytes)) => assert(bytes == List.from([0x83 as u8, 0, 0xff]))?,
+        _ => assert(false)?,
+    }
+    assert(link.winrt_notifications(&item, WinrtWatchMode.Indication, 2).is_err())?
+    stream.stop()?
+    assert(if let TryRecv.Value(_) = released.try_recv() { true } else { false })?
+    let dropped = link.winrt_notifications(&item, WinrtWatchMode.Indication, 2)?
+    drop(dropped)
+    assert(if let TryRecv.Value(_) = released.recv_timeout(Duration.from_secs(1)) { true } else { false })?
+    let faulted = link.winrt_notifications(&item, WinrtWatchMode.Notification, 2)?
+    assert(faulted.stop().err() == Option.Some(BluetoothError.Limit))?
+    assert(if let TryRecv.Value(_) = released.try_recv() { true } else { false })?
+    assert(link.read_characteristic(&item)? == List.from([0x42 as u8]))?
+    let final_stream = link.winrt_notifications(&item, WinrtWatchMode.Indication, 2)?
+    link.close()?
+    native.join()
+    assert(if let TryRecv.Value(_) = released.try_recv() { true } else { false })?
+    final_stream.stop()?
+    assert(if let TryRecv.Empty = released.try_recv() { true } else { false })?
 }

@@ -200,7 +200,11 @@ __attribute__((destructor)) static void audit(void) {
     REQUIRE(textures == 2 && texture_closes == 2);
 #endif
     REQUIRE(live_image == NULL && loaded_image == NULL && live_texture == 0);
-    puts("PASS raylib: exactly one native release for each audited image or texture");
+#ifdef AUDIT_RAYLIB_HEADLESS
+    puts("PASS raylib: exactly one native release per audited image and PNG buffer");
+#else
+    puts("PASS raylib: exactly one native release per audited image, texture and window");
+#endif
 }
 
 #else

@@ -1,11 +1,39 @@
 # usb
 
 A bounded USB descriptor reader and USB host binding for #1345. The native
-transport loads a system libusb 1.0 at runtime (Linux, macOS or Win64); it
+transport normally loads a system libusb 1.0 at runtime (Linux, macOS or Win64); it
 returns an explicit missing-backend error instead of adding a link-time
 requirement. USB permissions and drivers are still managed by the host OS.
 `Context.open_library` is unsafe because the caller vouches for the ABI and
 trust of a non-system library.
+
+### Optional native link
+
+The `linked` feature instead resolves the reviewed libusb 1.0 declarations
+at link time. To opt in, use a checkout or installed package path explicitly:
+
+```toml
+[dependencies]
+usb = { path = "/path/to/packages/usb", features = ["linked"] }
+```
+
+By default, plain `use usb` still uses runtime lookup and needs no SDK at
+build time. With `linked`, the target linker must find libusb's development
+library (`libusb-1.0` on Linux/macOS, or the `libusb-1.0.lib` import library
+on Windows). If your linker needs a search path, use its ordinary mechanisms,
+such as `LIBRARY_PATH` or `LIB`. A linked shared library must also be available
+at runtime; linking does not imply bundling. `Context.open_library` always
+uses the caller's explicit dynamic library even in a linked build. Both
+providers share the same descriptor, transfer and lifetime checks.
+
+The private ABI declarations are generated from the reviewed
+[libusb 1.0 API subset](bindings/libusb10.h). Regenerate or compare the
+checked-in modules with no downloads:
+
+    python3 packages/usb/bindings/regenerate.py --carrot /path/to/carrot --check
+
+Omit `--check` to rewrite them. The native fixture checks that the linked
+path reaches a synthetic SDK, not a physical USB device.
 
 Device snapshots own their data. Open a selected snapshot with `Device.open()`
 or pass it to `Context.open_device()` to reuse a context. The bus, address and
@@ -127,6 +155,12 @@ unless explicitly enabled;
 `--require-emulator` turns absent provisioning into a failure. A configured
 fixture's build, permission, descriptor or transfer error fails the check.
 `python3 tests/test_usb_emulator_gate.py` tests selection without touching USB.
+
+The separate GitHub-hosted Linux check attempts to provision this fixture
+only when both kernel modules are available and no USB device controller is
+already present. It grants the runner access to the verified virtual node
+only, runs both profiles, and removes the modules it loaded on exit.
+Normal developer checks never provision the emulator.
 
 The mock holds native open and bulk calls until a second task releases them
 on a one-worker scheduler. It also checks hotplug, typed descriptor and driver

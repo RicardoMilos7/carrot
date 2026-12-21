@@ -112,3 +112,48 @@ The checked-in raw ABI subset was generated with `carrot bindgen
 packages/blas/bindings/blas_lp64.h --out packages/blas/src/raw.ct` and formatted
 with `carrot fmt`. Direct use of `blas.raw` needs the link library configured
 by the application; the safe layer resolves native symbols at runtime.
+
+## Opt in to link-time LP64
+
+The separate `blas_linked` companion, in `packages/blas/linked`, adds
+target-specific linker entries. Depend on it and call
+`unsafe { blas_linked.open()? }` to get the same checked `Blas` methods
+backed by symbols linked into the process. The ordinary `blas` package
+still needs no native libraries at link time. Adding the companion does
+not change the behavior of `Blas.open()`.
+
+| Target | Required trusted LP64 libraries |
+| --- | --- |
+| Linux | `libblas` (Netlib or ABI-compatible OpenBLAS) plus `liblapacke`. |
+| macOS | `libopenblas` and `liblapacke`, for example from the Homebrew `openblas` and `lapack` kegs. Add both library directories to `LIBRARY_PATH` when building. |
+| Windows (MSVC) | The OpenBLAS `libopenblas.lib` import library with LAPACKE exports on `LIB`; deploy its matching `libopenblas.dll` beside the application. |
+
+The libraries must use 32-bit BLAS integers and `size_t` CBLAS IAMAX
+results. A successful link does not prove that the provided functions
+match that ABI. The macOS and Windows adapter rejects a linked OpenBLAS
+provider that reports ILP64. Accelerate has a distinct CBLAS IAMAX/LAPACK
+ABI; use the existing dynamic `Blas.open_with(Provider.Accelerate)` there.
+The linked adapter does not provide OpenBLAS-specific thread controls;
+use the dynamic OpenBLAS provider when you need them.
+
+```sh
+carrot run packages/blas/linked/examples/smoke
+```
+
+With the selected platform's development libraries available, the
+standalone example checks CBLAS results in both precisions and a padded
+LAPACKE linear solve. Run the full native oracle gate with an explicit
+LP64 provider:
+
+```sh
+# Linux; on macOS, supply the two Homebrew .dylib paths.
+python3 tests/check_blas.py --provider linked \
+  --cblas /absolute/path/to/libblas.so.3 \
+  --lapacke /absolute/path/to/liblapacke.so.3
+```
+
+On Windows use `python tests/check_blas.py --provider linked --cblas
+C:/absolute/libopenblas.dll --import-lib C:/absolute/libopenblas.lib`.
+The gate runs the debug and release numerical fixtures, verifies the
+standalone consumer's native imports, and checks that an ordinary BLAS
+consumer does not gain those imports.

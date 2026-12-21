@@ -1,0 +1,11 @@
+[package]
+name = "libusb_link"
+version = "0.1.0"
+edition = "2027"
+
+# Opt-in only: normal usb users do not need a libusb SDK to build.
+[target.unix.link]
+libs = ["usb-1.0"]
+
+[target.windows.link]
+libs = ["libusb-1.0"]

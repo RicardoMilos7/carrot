@@ -1,0 +1,19 @@
+//! Compile-time verified frame projections for realtime PCM consumers.
+
+/// Encodes a literal fixed-frame PCM projection without evaluating or storing its closure.
+///
+/// The immutable `[f32; N]` parameter has one to eight channels. Return a literal channel index, optionally
+/// inverted with unary minus. This is a read-only projection, not a way to invoke a general callback from C.
+/// A playback consumer must validate the number and index of the channels before using the encoded plan.
+///
+/// ```
+/// # use std.realtime
+/// let right = realtime.project_pcm<2>(|frame| frame[1])
+/// let inverted_right = realtime.project_pcm<2>(|frame| -frame[1])
+/// assert_eq(right, 18)
+/// assert_eq(inverted_right, 146)
+/// ```
+fn project_pcm<const N: usize>(_projection: Fn([f32; N]): f32): u32 {
+    // The compiler verifies the literal and replaces the whole call with an integer; there is no runtime entry.
+    panic("project_pcm requires a compiler that checks realtime PCM projections")
+}

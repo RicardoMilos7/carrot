@@ -1047,6 +1047,62 @@ Audio {
         initial: [f32],
         backend: Backend = Backend.Default,
     ): Result<PlaybackStream, AudioError> {
+        self.start_stream(rate, channels, capacity_frames, initial, backend, Option.None)
+    }
+
+    /// Open a mono device fed by a queue of fixed-width input frames. The
+    /// callback selects one sample per frame, optionally flipping its sign.
+    /// Pass a plan from `std.realtime.project_pcm`; no user function runs
+    /// on the audio thread. Queue sizes and writes count input frames.
+    ///
+    /// ```
+    /// use miniaudio.{Audio, AudioError, Backend, PlaybackStream}
+    /// fn projected_stream(audio: &Audio, plan: u32): Result<PlaybackStream, AudioError> {
+    ///     audio.stream_projected(48000, plan, 2048, Backend.Null)
+    /// }
+    /// ```
+    fn stream_projected(
+        &self,
+        rate: u32,
+        projection: u32,
+        capacity_frames: usize,
+        backend: Backend = Backend.Default,
+    ): Result<PlaybackStream, AudioError> {
+        let empty: [f32; 0] = []
+        self.stream_projected_prefilled(rate, projection, capacity_frames, empty[0..0], backend)
+    }
+
+    /// Queue the initial complete input frames before starting projected
+    /// mono playback. Malformed plan words, including unused bits, are
+    /// rejected before opening a native device.
+    ///
+    /// ```
+    /// use miniaudio.{Audio, AudioError, Backend, PlaybackStream}
+    /// fn projected_stream(audio: &Audio, plan: u32, frames: [f32]): Result<PlaybackStream, AudioError> {
+    ///     audio.stream_projected_prefilled(48000, plan, 2048, frames, Backend.Null)
+    /// }
+    /// ```
+    fn stream_projected_prefilled(
+        &self,
+        rate: u32,
+        projection: u32,
+        capacity_frames: usize,
+        initial: [f32],
+        backend: Backend = Backend.Default,
+    ): Result<PlaybackStream, AudioError> {
+        let channels = projection_width(projection)?
+        self.start_stream(rate, channels, capacity_frames, initial, backend, Option.Some(projection))
+    }
+
+    priv fn start_stream(
+        &self,
+        rate: u32,
+        channels: u32,
+        capacity_frames: usize,
+        initial: [f32],
+        backend: Backend,
+        projection: Option<u32>,
+    ): Result<PlaybackStream, AudioError> {
         if !valid_format(channels, rate) || capacity_frames == 0 {
             return Result.Err(AudioError.InvalidArgument)
         }
@@ -1060,7 +1116,14 @@ Audio {
         unsafe {
             let native = self.native.get()
             let library = &native.library
-            let start = library.symbol("cma_stream_start").map_err(library_error)? as c fn(
+            // Both ABIs accept one second word, but the projected entry
+            // validates it independently as a plan, not a channel count.
+            let (symbol, format_word) = if let Option.Some(plan) = projection {
+                ("cma_stream_start_projected", plan)
+            } else {
+                ("cma_stream_start", channels)
+            }
+            let start = library.symbol(symbol).map_err(library_error)? as c fn(
                 u32,
                 u32,
                 u32,
@@ -1077,7 +1140,7 @@ Audio {
             let input = if initial.is_empty() { CPtr<f32>.null() } else { (&initial[0]) as CPtr<f32> }
             let status = start(
                 capacity_frames as u32,
-                channels,
+                format_word,
                 rate,
                 if backend == Backend.Null { 1 } else { 0 },
                 input,
@@ -1092,6 +1155,7 @@ Audio {
                 native: self.native.clone(),
                 handle,
                 channels,
+                capacity_frames,
                 write_native,
                 queued,
                 underrun,
@@ -1411,6 +1475,31 @@ priv type StreamQueued = c fn(CPtr<raw.cma_stream>): u32
 priv type StreamUnderrun = c fn(CPtr<raw.cma_stream>): u64
 priv type StreamClose = c fn(CPtr<raw.cma_stream>)
 
+priv fn projection_width(projection: u32): Result<u32, AudioError> {
+    let channels = projection & 15
+    let selected = (projection >> 4) & 7
+    if projection >> 8 != 0 || channels == 0 || channels > 8 || selected >= channels {
+        return Result.Err(AudioError.InvalidArgument)
+    }
+    Result.Ok(channels)
+}
+
+test "projected playback validates every width channel and reserved bit" {
+    for word in 0..256 {
+        let plan = word as u32
+        let width = plan & 15
+        let selected = (plan >> 4) & 7
+        if width >= 1 && width <= 8 && selected < width {
+            assert_eq(projection_width(plan)?, width)?
+        } else {
+            assert(projection_width(plan).is_err())?
+        }
+    }
+    for bit in 8..32 {
+        assert(projection_width(1 | (1 << bit)).is_err())?
+    }
+}
+
 priv fn finite_samples(samples: [f32]): bool {
     for sample in samples {
         if !sample.is_finite() {
@@ -1434,6 +1523,7 @@ struct PlaybackStream {
     priv native: Shared<Native>,
     priv handle: CPtr<raw.cma_stream>,
     priv channels: u32,
+    priv capacity_frames: usize,
     priv write_native: StreamWrite,
     priv queued: StreamQueued,
     priv underrun: StreamUnderrun,
@@ -1460,10 +1550,14 @@ PlaybackStream {
         if samples.len() % channel_count != 0 || !finite_samples(samples) {
             return Result.Err(AudioError.InvalidArgument)
         }
+        self.write_finite_frames(samples)
+    }
+
+    priv fn write_finite_frames(&mut self, samples: [f32]): Result<usize, AudioError> {
         if samples.is_empty() {
             return Result.Ok(0)
         }
-        let frames = samples.len() / channel_count
+        let frames = samples.len() / self.channels as usize
         let mut written: u32 = 0
         unsafe {
             let status = (self.write_native)(
@@ -1478,6 +1572,76 @@ PlaybackStream {
             return Result.Err(AudioError.Limit)
         }
         Result.Ok(written as usize)
+    }
+
+    /// Render as many complete frames as fit in both the reusable scratch
+    /// buffer and the output queue. The callback runs synchronously on the
+    /// caller, never on the audio thread. It receives a zero-based frame
+    /// index within this call and a channel index. The unused scratch tail
+    /// is untouched. No samples are queued if the producer returns a
+    /// nonfinite value; its own state may already have changed.
+    ///
+    /// The scratch list must already be sized to a whole number of frames.
+    /// This method neither allocates a PCM buffer nor waits for queue space.
+    ///
+    /// ```
+    /// use miniaudio.{AudioError, PlaybackStream}
+    /// fn render_stereo(stream: &mut PlaybackStream, scratch: &mut List<f32>): Result<usize, AudioError> {
+    ///     stream.write_generated(scratch, |frame, channel| {
+    ///         if frame == 0 && channel == 0 {
+    ///             0.125
+    ///         } else {
+    ///             0.0
+    ///         }
+    ///     })
+    /// }
+    /// ```
+    fn write_generated<F: FnMut(usize, u32): f32>(
+        &mut self,
+        scratch: &mut List<f32>,
+        sample: F,
+    ): Result<usize, AudioError> {
+        let channels = self.channels as usize
+        if scratch.len() > MAX {
+            return Result.Err(AudioError.Limit)
+        }
+        if scratch.len() % channels != 0 {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        let frames = (scratch.len() / channels).min(self.writable_frames())
+        let mut sample = sample
+        for frame in 0..frames {
+            for channel in 0..self.channels {
+                let value = sample(frame, channel)
+                if !value.is_finite() {
+                    return Result.Err(AudioError.InvalidArgument)
+                }
+                scratch[frame * channels + channel as usize] = value
+            }
+        }
+        // This call is the only producer; the device can only free more
+        // space between the snapshot and the write. Keep the entire
+        // generated prefix, even if further space has opened meanwhile.
+        let written = self.write_finite_frames(scratch.as_slice()[0..frames * channels])?
+        if written != frames {
+            return Result.Err(
+                AudioError.Native(-1, "playback queue accepted fewer frames than its free-space snapshot".to_string()),
+            )
+        }
+        Result.Ok(written)
+    }
+
+    /// Take a snapshot of free queue space in frames. With just one producer,
+    /// space can only increase until the next write.
+    ///
+    /// ```
+    /// use miniaudio.PlaybackStream
+    /// fn has_room(stream: &PlaybackStream): bool {
+    ///     stream.writable_frames() > 0
+    /// }
+    /// ```
+    fn writable_frames(&self): usize {
+        self.capacity_frames.saturating_sub(self.queued_frames())
     }
 
     /// Snapshot of frames still available to the native callback. It may

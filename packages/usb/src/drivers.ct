@@ -1,8 +1,7 @@
 //! Explicit, Linux-only ownership of a detached USB kernel driver.
-priv use std.dylib.Library
 priv use std.target.{Os, os}
 
-priv use usb.{DeviceHandle, UsbError, reported, success, symbol}
+priv use usb.{DeviceHandle, Provider, UsbError, reported, success, symbol}
 
 priv type DeviceInterface = c fn(CPtr<CVoid>, i32): i32
 
@@ -12,7 +11,7 @@ priv struct DriverApi : Copy {
     attach: DeviceInterface,
 }
 
-priv fn driver_api(library: &Library): Option<DriverApi> {
+priv fn driver_api(library: &Provider): Option<DriverApi> {
     if os != Os.Linux {
         return Option.None
     }
@@ -22,7 +21,7 @@ priv fn driver_api(library: &Library): Option<DriverApi> {
     }
 }
 
-priv unsafe fn lookup_drivers(library: &Library): Result<DriverApi, UsbError> {
+priv unsafe fn lookup_drivers(library: &Provider): Result<DriverApi, UsbError> {
     let capability = symbol(library, "libusb_has_capability")? as c fn(u32): i32
     if capability(0x0101) == 0 {
         return Result.Err(UsbError.Unsupported)

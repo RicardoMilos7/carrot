@@ -63,9 +63,13 @@ BlueZ central.
   and builds the native OS smoke examples without using a radio. Linux
   `--require-private-bus` also demands real sd-bus messaging against a
   synthetic BlueZ service on a private Unix socket, not a virtual HCI controller.
+  Linux CI also builds both profiles of the virtual fixture with
+  `--build-virtual-hci-only`, which never opens a bus or uses controllers.
   The separately provisioned Linux `--require-virtual-hci` gate selects two
-  explicit virtual controllers, refuses any physical HCI device, and runs an
-  LE advertisement/GATT read/write/notification against a private BlueZ daemon.
+  explicit virtual controllers, refuses any physical HCI device, and verifies
+  the private socket and running BlueZ daemon's identity against the supplied
+  PID. It runs LE advertising, portable GATT read/write/notification, and
+  session ownership checks only against that provisioned fixture.
   It does not configure controllers or the daemon. Physical tests are explicit
   and use the platform's documented fixture.
 
@@ -101,9 +105,22 @@ BlueZ central.
   value stream using an exact session-local characteristic. The queue holds
   1–256 values of at most 512 bytes each; it can remain open while the
   GATT client runs other commands or closes. Stop only releases the
-  subscription. Windows/macOS subscriptions and link events remain
-  provider-specific. Normal tests verify the request queue under a single
-  worker, exact write modes, and rejection of foreign attributes.
+  subscription. `winrt_notifications` retains one native registration set
+  per GATT connection, with a choice of notification or indication, and
+  copies values and link transitions to a task-parking stream of at most
+  256 events. It continues to serve GATT commands while the subscription
+  is active. Stop, drop, callback fault, and GATT session close request
+  owner-thread cleanup. Windows native interfaces never cross the MTA;
+  async faults or removal failures surface on explicit stop.
+  On macOS, `take_apple_events` gives one read-only receiver
+  for the portable connection's native owned events. It must be taken before
+  enabling `set_apple_notifications`. The receiver does not own the native
+  registrations; the client disables them explicitly or closes the portable
+  connection. Direct reads of a subscribed characteristic are rejected
+  because CoreBluetooth cannot correlate their replies with a separate
+  callback, and its update events do not distinguish notifications from
+  indications. Normal tests verify the request queue under a single worker,
+  exact write modes, and rejection of foreign attributes.
   The private BlueZ fixture also checks data transfer, the selected
   characteristic's transport limits, delivery alongside an active GATT request
   and after local GATT close, and that local release leaves the peer connected.

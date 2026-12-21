@@ -6,3 +6,4 @@ edition = "2027"
 [features]
 openblas = []
 accelerate = []
+linked_lp64 = []

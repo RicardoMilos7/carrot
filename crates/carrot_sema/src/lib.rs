@@ -45,6 +45,8 @@ mod materialize;
 mod methods;
 mod opaque;
 mod prelude;
+#[cfg(test)]
+mod realtime_tests;
 mod resolve;
 #[cfg(test)]
 mod round_tests;

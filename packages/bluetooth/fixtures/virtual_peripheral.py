@@ -9,7 +9,7 @@ import dbus.mainloop.glib
 import dbus.service
 from gi.repository import GLib
 
-from virtual_gate import select_adapters, validate_socket
+from virtual_gate import expected_daemon_pid, select_adapters, validate_socket, verify_bluez_owner
 
 DBUS_PROPERTIES = "org.freedesktop.DBus.Properties"
 OBJECT_MANAGER = "org.freedesktop.DBus.ObjectManager"
@@ -110,8 +110,11 @@ def main():
         raise SystemExit("virtual controller or private bus does not match the provisioned fixture")
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
     bus = dbus.bus.BusConnection(address)
+    owner = verify_bluez_owner(bus, expected_daemon_pid(os.environ.get("CARROT_TEST_BLUETOOTH_VHCI_DAEMON_PID")))
+    if owner != os.environ.get("CARROT_TEST_BT_VHCI_OWNER"):
+        raise SystemExit("org.bluez changed owners before the peripheral registered")
     path = "/org/bluez/" + sys.argv[1]
-    manager = bus.get_object("org.bluez", path)
+    manager = bus.get_object(owner, path)
     adapter = dbus.Interface(manager, DBUS_PROPERTIES)
     if not adapter.Get("org.bluez.Adapter1", "Powered", timeout=5):
         raise SystemExit("the virtual peripheral controller must already be powered")

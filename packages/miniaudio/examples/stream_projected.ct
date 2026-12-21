@@ -1,0 +1,36 @@
+use std.env.args
+use std.realtime
+use std.time
+
+use miniaudio.{Audio, Backend}
+
+fn main(): Result<()> {
+    let argv = args()
+    assert_eq(argv.len(), 2)
+    let audio = unsafe { Audio.open_path(argv[1].as_str())? }
+
+    // The compiler verifies the fixed two-channel input and emits neither
+    // a Carrot closure ABI nor code to run the closure on the audio thread.
+    let right_inverted = realtime.project_pcm<2>(|frame| -frame[1])
+    assert_eq(right_inverted, 0x92 as u32)
+    let input = [0.125 as f32, -0.125, 0.25, 0.5]
+    assert(audio.stream_projected(48000, 0, 512, Backend.Null).is_err())
+    assert(audio.stream_projected(48000, right_inverted | 256, 512, Backend.Null).is_err())
+    assert(audio.stream_projected(48000, right_inverted, 0, Backend.Null).is_err())
+    assert(audio.stream_projected_prefilled(48000, right_inverted, 512, input[0..1], Backend.Null).is_err())
+    let mut stream = audio.stream_projected_prefilled(48000, right_inverted, 512, input[0..4], Backend.Null)?
+    drop(audio)
+    assert(stream.write(input[0..1]).is_err())
+    for _ in 0..100 {
+        if stream.underrun_frames() > 0 {
+            break
+        }
+        time.sleep(Duration.from_millis(5))
+    }
+    assert(stream.underrun_frames() > 0)
+    assert_eq(stream.queued_frames(), 0)
+    assert_eq(stream.write(input[0..4])?, 2)
+    drop(stream)
+    println("miniaudio Null projected playback: verified literal, refill, underrun and teardown")
+    Result.Ok(())
+}

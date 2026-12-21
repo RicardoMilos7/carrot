@@ -19,6 +19,8 @@ MANDATORY = {
     "Linux NUMA snapshots reject bad sysfs rows and retry a changing online axis",
     "NUMA memory parsing keeps sparse node IDs, byte units, and unknown values",
     "native NUMA memory snapshots never invent a missing count",
+    "Linux NUMA memory allowlist preserves sparse node IDs across the whole mask",
+    "Linux native NUMA memory-node allowance agrees with the calling thread status",
     "Windows NUMA mask projection preserves several processor groups",
     "ACPI SLIT preserves asymmetry when Windows node IDs are sparse and reordered",
     "ACPI SLIT rejects duplicate identifiers, damaged headers, and malformed sizes",
@@ -53,6 +55,7 @@ STRIPE_TEST = "Windows advisory NUMA memory spans stripes and preserves bytes on
 EVIDENCE = {
     "linux-hard-affinity": ("Linux", HARD_TEST),
     "linux-numa-topology": ("Linux", "native NUMA memory snapshots never invent a missing count"),
+    "linux-numa-allowed-memory": ("Linux", "Linux native NUMA memory-node allowance agrees with the calling thread status"),
     "linux-numa-bind": ("Linux", "Linux NUMA allocator binds and preserves resized contents when allowed"),
     "linux-numa-interleave-policy": ("Linux", INTERLEAVE_TEST),
     "linux-numa-release": ("Linux", INTERLEAVE_TEST),

@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Host and sanitizer controls for the native binding acceptance runner."""
+
+import ctypes
+import errno
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from check_stage3_bindings import assert_native_darwin, assert_native_windows, pe_machine, sanitizer_settings
+from check_stage3_headless_bindings import provider_files
+
+
+class DarwinHostGuard(unittest.TestCase):
+    def sysctl(self, *, status=0, error=0, value=0, size=ctypes.sizeof(ctypes.c_int)):
+        def fake(name, output, output_size, new, new_size):
+            self.assertEqual(name, b"sysctl.proc_translated")
+            self.assertEqual((new, new_size), (None, 0))
+            ctypes.cast(output, ctypes.POINTER(ctypes.c_int)).contents.value = value
+            ctypes.cast(output_size, ctypes.POINTER(ctypes.c_size_t)).contents.value = size
+            ctypes.set_errno(error)
+            return status
+
+        return patch("check_stage3_bindings.ctypes.CDLL", return_value=Mock(sysctlbyname=Mock(side_effect=fake)))
+
+    def test_native_macos_allows_zero_or_an_absent_rosetta_key(self):
+        with self.sysctl():
+            assert_native_darwin()
+        with self.sysctl(status=-1, error=errno.ENOENT):
+            assert_native_darwin()
+
+    def test_rosetta_and_unexpected_sysctl_results_fail(self):
+        with self.sysctl(value=1), self.assertRaisesRegex(ValueError, "Rosetta"):
+            assert_native_darwin()
+        with self.sysctl(value=2), self.assertRaisesRegex(ValueError, "unexpected data"):
+            assert_native_darwin()
+        with self.sysctl(size=1), self.assertRaisesRegex(ValueError, "unexpected data"):
+            assert_native_darwin()
+        with self.sysctl(status=-1, error=errno.EACCES), self.assertRaisesRegex(ValueError, "could not confirm"):
+            assert_native_darwin()
+
+
+class WindowsHostGuard(unittest.TestCase):
+    def machine_api(self, *, status=True, native=0xAA64, guest=0):
+        def fake(handle, process_machine, native_machine):
+            self.assertEqual(handle, -1)
+            ctypes.cast(process_machine, ctypes.POINTER(ctypes.c_ushort)).contents.value = guest
+            ctypes.cast(native_machine, ctypes.POINTER(ctypes.c_ushort)).contents.value = native
+            return status
+
+        kernel32 = Mock(GetCurrentProcess=Mock(return_value=-1), IsWow64Process2=Mock(side_effect=fake))
+        return patch("check_stage3_bindings.ctypes.WinDLL", return_value=kernel32, create=True)
+
+    def test_native_windows_compares_the_requested_os_and_python_machine(self):
+        for arch, machine in (("x86_64", 0x8664), ("aarch64", 0xAA64)):
+            with self.subTest(arch=arch), self.machine_api(native=machine), patch(
+                "check_stage3_bindings.pe_machine", return_value=machine
+            ):
+                assert_native_windows(arch)
+
+    def test_emulated_or_mismatched_images_do_not_count_as_native(self):
+        for native, guest, python in ((0xAA64, 0x8664, 0x8664), (0xAA64, 0, 0x8664), (0x8664, 0, 0xAA64)):
+            with self.subTest(native=native, guest=guest, python=python), self.machine_api(
+                native=native, guest=guest
+            ), patch("check_stage3_bindings.pe_machine", return_value=python), self.assertRaisesRegex(
+                ValueError, "native Windows aarch64 required"
+            ):
+                assert_native_windows("aarch64")
+
+    def test_machine_probe_failure_is_not_treated_as_a_native_pass(self):
+        with self.machine_api(status=False), patch(
+            "check_stage3_bindings.ctypes.get_last_error", return_value=5, create=True
+        ), self.assertRaisesRegex(ValueError, "Win32 error 5"):
+            assert_native_windows("aarch64")
+
+    def test_pe_reader_checks_the_header_and_signature(self):
+        dos = b"MZ" + bytes(58) + (64).to_bytes(4, "little")
+        with tempfile.TemporaryDirectory() as work:
+            exe = Path(work) / "probe.exe"
+            exe.write_bytes(dos + b"PE\0\0\x64\x86")
+            self.assertEqual(pe_machine(exe), 0x8664)
+            for image in (b"MZ", dos + b"ELF\0\x64\x86", dos + b"PE\0\0\x64"):
+                exe.write_bytes(image)
+                with self.assertRaisesRegex(ValueError, "cannot identify PE architecture"):
+                    pe_machine(exe)
+
+
+class ProviderOriginGuard(unittest.TestCase):
+    def test_manifest_paths_must_exist_inside_the_fresh_build(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work).resolve()
+            build = root / "build"
+            build.mkdir()
+            box = build / "box2d"
+            glfw = build / "glfw"
+            outside = root / "system-glfw"
+            for provider in (box, glfw, outside):
+                provider.touch()
+            manifest = build / "providers-Release.txt"
+
+            manifest.write_text(f"{box}\n{box}\n{glfw}\n{glfw}\n", encoding="utf-8")
+            self.assertEqual(provider_files(manifest, build), [box, box, glfw, glfw])
+            for bad in ([box, box, outside, glfw], [box, box, glfw, build], [box, box, glfw]):
+                manifest.write_text("".join(f"{path}\n" for path in bad), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "four runtime/link entries"):
+                    provider_files(manifest, build)
+
+
+class SanitizerGuard(unittest.TestCase):
+    def test_undefined_behavior_is_fatal_with_or_without_leak_detection(self):
+        for mode, detect_leaks in (("address", "1"), ("address-no-leaks", "0")):
+            with self.subTest(mode=mode):
+                flags, env = sanitizer_settings(mode, {"UBSAN_OPTIONS": "halt_on_error=0"})
+                self.assertEqual(flags, ["--sanitize=address,undefined"])
+                self.assertEqual(env["UBSAN_OPTIONS"], "halt_on_error=1")
+                self.assertEqual(env["ASAN_OPTIONS"], f"detect_leaks={detect_leaks}:halt_on_error=1")
+
+
+if __name__ == "__main__":
+    unittest.main()

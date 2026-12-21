@@ -1,11 +1,10 @@
 //! Bounded native USB arrival/removal notifications.
 
 priv use std.atomic.AtomicBool
-priv use std.dylib.Library
 priv use std.target.{Os, os}
 priv use std.thread.Thread
 
-priv use usb.{Context, DescriptorFn, DeviceDescriptor, UsbError, native_descriptor, reported, symbol}
+priv use usb.{Context, DescriptorFn, DeviceDescriptor, Provider, UsbError, native_descriptor, reported, symbol}
 
 priv type HotplugCallback = c fn(CPtr<CVoid>, CPtr<CVoid>, i32, CPtr<CVoid>): i32
 priv type Register = c fn(CPtr<CVoid>, i32, i32, i32, i32, i32, HotplugCallback, CPtr<CVoid>, CPtr<i32>): i32
@@ -35,7 +34,7 @@ unsafe Context : Send {}
 // into the same thread, and is dropped only after its last call.
 unsafe HotplugFns : Send {}
 
-priv fn hotplug_symbols(library: &Library): Result<HotplugFns, UsbError> {
+priv fn hotplug_symbols(library: &Provider): Result<HotplugFns, UsbError> {
     unsafe {
         let capability = symbol(library, "libusb_has_capability").map_err(|_| UsbError.Unsupported)? as c fn(u32): i32
         if capability(1) == 0 {
@@ -286,7 +285,7 @@ Context {
         if os != Os.Linux && os != Os.MacOs {
             return Result.Err(UsbError.Unsupported)
         }
-        let api = hotplug_symbols(&self.library)?
+        let api = hotplug_symbols(&self.provider)?
         let events = Channel<HotplugEvent>.bounded(64)
         let ready = Channel<Result<(), UsbError>>.bounded(1)
         let stop = Channel<()>.bounded(1)

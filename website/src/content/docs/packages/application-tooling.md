@@ -151,10 +151,29 @@ For host integration, see [CPU feature and topology queries](/api/cpu/index.html
 [Bluetooth LE](/api/bluetooth/index.html), [zero-copy transfers](/api/zerocopy/index.html), and
 [Linux io_uring](/api/iouring/index.html). These APIs report unsupported capabilities explicitly.
 
+For Bluetooth, `GattConnection` retains the exact service and characteristic
+chosen by discovery. Windows apps can subscribe with `winrt_notifications`
+and keep making GATT requests while the stream is active. The stream
+releases its native callbacks on the connection's worker, and stopping it
+does not close the GATT connection. Linux uses `bluez_notifications`
+instead; that stream is independent of the local connection.
+
+```carrot
+use bluetooth.{BluetoothError, GattAttribute, GattConnection, WinrtNotificationStream, WinrtWatchMode}
+
+fn watch_windows(link: &mut GattConnection, item: &GattAttribute): Result<WinrtNotificationStream, BluetoothError> {
+    link.winrt_notifications(item, WinrtWatchMode.Notification, 32)
+}
+```
+
 For file-to-file transfers, use `zerocopy.copy_range`. It keeps both file
 cursors unchanged and can stop early at EOF. In a task, Linux's native copy
 and the portable fallback each run on the I/O helper pool without a
 scheduler round trip for every buffered chunk.
+Windows checks the existing lengths and attempts extent cloning on a
+helper without moving either cursor. `zerocopy.clone_file` creates a new file
+without replacing an existing path; from a task, both its native clone
+attempt and its buffered fallback run on an I/O helper.
 
 ```carrot
 use zerocopy
@@ -199,7 +218,23 @@ the assigned group IDs. `process_mask_in_primary_group()` gives you only the
 process mask as seen from the calling thread's primary group. Neither is
 the process's full hard mask.
 
-On Linux, `NodeAllocator.interleaved` requests the kernel's NUMA interleave policy.
+On Linux, `affinity.allowed_memory_nodes()` reports the memory nodes the
+calling native thread's cpuset allows. Use those IDs to choose a policy
+instead of assuming every node in `affinity.nodes()` is available inside a
+container. The results are a snapshot, not an allocation guarantee.
+
+```carrot
+use affinity
+
+fn local_allocator(): Result<affinity.NodeAllocator> {
+    let allowed = affinity.allowed_memory_nodes()?
+    let local = affinity.current_node()?
+    let node = if allowed.iter().any(|id| id == local) { local } else { allowed[0] }
+    Result.Ok(affinity.NodeAllocator.on_node(node)?)
+}
+```
+
+`NodeAllocator.interleaved` requests the Linux kernel's NUMA interleave policy.
 On Windows, use `NodeAllocator.interleaved_preferred` to cycle preferred NUMA nodes
 in order across one contiguous buffer. Windows can still serve a page from a different
 node. Stripes default to 1 MiB; an explicit `stripe_bytes` must be a multiple of the
@@ -231,5 +266,9 @@ Use `Bluez.scan_events` for filtered advertisement updates and adapter-local con
 `Bluez.notifications` for characteristic value updates on a connected device. Both use bounded task-parking
 streams and `stop()` releases their respective session. BlueZ can coalesce radio packets before reporting
 advertisement changes. For ordinary GATT calls from a task, use `Bluez.on_worker` so calls run on a worker-owned bus.
-The native Bluetooth central provider is Linux-only; other hosts explicitly report that it is unavailable.
-A successful cross-target check does not imply the hardware or permissions are available on a host.
+BlueZ is Linux-only; Windows uses WinRT and macOS uses CoreBluetooth.
+A cross-target or fixture build doesn't verify hardware or permissions. Linux
+CI builds the virtual HCI fixture in debug and release without using a radio.
+The live virtual check separately needs an isolated Linux guest with two
+powered virtual controllers and a private BlueZ daemon; it exercises
+portable GATT reads, writes, notification delivery, and handle ownership.

@@ -70,7 +70,7 @@ carrot run packages/miniaudio/examples/decode_blocks.ct -- /tmp/libcarrot_miniau
   packages/miniaudio/tests/fixture.wav packages/miniaudio/tests/fixture.flac
 ```
 
-## Stream playback without a realtime Carrot closure
+## Stream playback and real-time projection
 
 Use `Audio.stream` for an empty queue or `Audio.stream_prefilled` to queue an
 initial block before startup. Generate or decode interleaved samples on your
@@ -80,6 +80,15 @@ write. Use `queued_frames` as a refill hint and `underrun_frames` to detect
 gaps. The callback never calls app code: it copies up to two spans from the
 fixed ring and writes silence for any missing frames. Dropping the stream
 stops the device and discards buffered frames.
+
+For procedural audio, allocate a scratch list once and call
+`PlaybackStream.write_generated` on the owner thread. The closure receives
+the frame index within the block and the channel. It produces only the
+complete frames that fit the scratch list and the queue's free-space
+snapshot; it is not called for a full queue. The library never runs this
+closure on the audio thread, and the unused scratch tail is untouched.
+Advance your playback position by the count returned on success. A
+nonfinite sample rejects the entire block.
 
 ```carrot
 use miniaudio.{Audio, AudioError, Backend, PlaybackStream}
@@ -94,6 +103,26 @@ for a real Null-device refill/underrun smoke test. The deterministic native
 ring test additionally verifies sample order and wraparound without a device.
 Older ABI-1 bridges still work for their original APIs; rebuild for streaming
 playback.
+
+Use a compiler-checked projection to select a channel from each fixed input
+frame and optionally invert its sign during playback. The compiler reduces
+the literal to a small plan, so the audio thread still runs no Carrot code.
+The device output is mono; writes and queue counts use full input frames.
+
+```carrot
+use std.realtime
+use miniaudio.{Audio, AudioError, Backend, PlaybackStream}
+
+fn project_right(audio: &Audio, frames: [f32]): Result<PlaybackStream, AudioError> {
+    let plan = realtime.project_pcm<2>(|frame| -frame[1])
+    audio.stream_projected_prefilled(48000, plan, 2048, frames, Backend.Null)
+}
+```
+
+Provide a literal that only reads `frame[K]` with a constant in-range
+channel, optionally negated. Captures, calls, and general DSP are not
+accepted. Use `write_generated` for more general caller-thread code.
+Rebuild the bridge for the optional projected-playback entry point.
 
 ## Convert and filter PCM
 
@@ -267,9 +296,9 @@ Regenerate the WAV with `python3 packages/miniaudio/tests/make_fixture.py`.
 The corresponding FLAC uses unmodified samples from that WAV, encoded
 by `ffmpeg -i fixture.wav -map_metadata -1 -c:a flac fixture.flac`.
 
-The C11 bridge is also suitable for a native clang/MinGW build with
-platform-specific miniaudio prerequisites, but native macOS/Windows
-builds and real audio devices are not verified here. Runtime defaults
+The C11 bridge is also suitable for a native Clang/MSVC or MinGW build
+with the platform SDK. The native teardown checks use the Null backend;
+they do not verify a real audio device. Runtime defaults
 are `libcarrot_miniaudio.so`, `libcarrot_miniaudio.dylib`, and the Windows
 system `carrot_miniaudio.dll`. For an explicit authorized absolute
 library path use `unsafe Audio.open_path`.
@@ -308,14 +337,19 @@ native resources must be allocated at their true C size and alignment,
 stay pinned in memory through their native lifetime, and be uninitialized
 before their storage is released. The generator intentionally leaves
 backend objects opaque; **do not** allocate them with the size of an
-opaque Carrot type. See `tests/upstream_storage.c` and
-`tests/upstream_probe.ct` for direct, independently compiled calls that
-use C-owned object storage. Raw FFI is unsafe; this does not add a safe
-Carrot callback to a realtime audio thread.
+opaque Carrot type. The sources in `bindings/fixtures/` demonstrate
+direct, independently compiled calls with C-owned storage. The native
+gate stages the Carrot probe beside its generated module in a temporary
+package; it is not discovered by ordinary `carrot test packages/miniaudio`.
+Raw FFI is unsafe; this does not add a safe Carrot callback to a realtime
+audio thread.
 
 ## Verify native layouts and lifetimes
 
     bash packages/miniaudio/tests/verify_native.sh /path/to/miniaudio.h
+
+Pass `--upstream` before the header path to also run the generated
+declarations against the pinned C implementation in both profiles.
 
 This positive gate compares 148 layout lines from a native C compiler and
 a test-only Carrot bindgen snapshot of upstream miniaudio 0.11.23. It covers
@@ -331,6 +365,11 @@ decode size refusal, block decoding and rewind, failed playback/capture
 starts, and owned device destruction. This is native resource accounting, not LeakSanitizer or
 testing with an actual sound card.
 
+The Unix gate also runs the exact native playback callback on a separate
+thread while the producer refills a 17-frame ring. It verifies all 32,768
+stereo frames in order, the silence added during underruns, and the final
+underrun counter without opening an audio device.
+
 On Windows the layout comparison can be run separately: compile
 tests/config_layout.c with your native C17 compiler and the pinned header,
 then compare its stdout with:
@@ -345,8 +384,11 @@ directory to bindgen can be necessary (for example -I
 `python3 tests/check_miniaudio.py --carrot /absolute/path/to/carrot` is the CI
 entry point. It verifies the upstream header digest before comparing native C
 and Carrot layouts. Use `--header /path/to/miniaudio.h` to run offline with
-that exact header. Linux and macOS also run Null-device lifetime checks; the
-Windows CI gate checks the C layout and does not use a sound device.
+that exact header. On Windows, run from a native Visual Studio developer
+shell for the matching x64 or ARM64 SDK with Clang available. The gate
+builds the bridge DLL, verifies exact decoder and Null-device teardown,
+checks decoded WAV/FLAC samples, and runs both regular and projected Null
+playback in debug and release. No physical audio device is needed.
 On Unix the CI entry point also generates the raw module and checks direct
 Null device, in-memory WAV round-trip and FLAC decoding, sample conversion, and node graph
 calls against the actual upstream implementation in both profiles.

@@ -25,7 +25,7 @@ impl Visibility {
     pub fn std_module(path: &[String]) -> Visibility {
         let one = |name: &str| matches!(path, [m] if m == name);
         Visibility {
-            values_qualified: one("target") || one("build") || one("testing"),
+            values_qualified: one("target") || one("build") || one("testing") || one("realtime"),
             annotations_qualified: one("serialize"),
         }
     }

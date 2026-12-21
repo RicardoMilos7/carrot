@@ -1,0 +1,10 @@
+use std.realtime
+use std.realtime.project_pcm as extract
+
+const RIGHT_INVERTED: u32 = realtime.project_pcm<2>(|frame| -frame[1])
+
+test "verified PCM projections encode constant channel and sign plans" {
+    assert_eq(RIGHT_INVERTED, 146 as u32)?
+    assert_eq(extract<1>(|frame| frame[0]), 1 as u32)?
+    assert_eq(extract(|frame: [f32; 8]| -(-frame[7])), 120 as u32)?
+}

@@ -14,7 +14,7 @@ use corebluetooth.{
     CoreBluetoothWriteLimits,
 }
 use discovery.{PeripheralId, Scan, ScanEvent, ScanReport}
-use gatt.{GattAttribute, GattConnection, GattKind, GattLimits, GattWriteMode}
+use gatt.{AppleGattEvent, AppleGattEvents, GattAttribute, GattConnection, GattKind, GattLimits, GattWriteMode}
 use winrt.{
     WinrtAddress,
     WinrtAddressType,
@@ -22,6 +22,7 @@ use winrt.{
     WinrtAttribute,
     WinrtDevice,
     WinrtGattEvent,
+    WinrtNotificationStream,
     WinrtScan,
     WinrtWatchMode,
 }

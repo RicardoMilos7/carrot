@@ -1,0 +1,2 @@
+// This optional dependency contributes system libusb linkage (PKG34).
+// The USB package owns its bindgen declarations and safe handle lifecycle.

@@ -10,6 +10,7 @@ priv const NODE_WORDS: usize = 16
 priv const NODE_BITS: usize = NODE_WORDS * 64
 priv const MPOL_BIND: i32 = 2
 priv const MPOL_INTERLEAVE: i32 = 3
+priv const MPOL_F_MEMS_ALLOWED: u32 = 4
 
 c {
     priv fn syscall(number: isize, ...): isize
@@ -29,6 +30,112 @@ c {
         node: u32,
     ): CPtr<u8>
     priv fn VirtualFree(address: CPtr<u8>, size: usize, free_type: u32): i32
+}
+
+priv fn linux_get_mempolicy_number(): isize {
+    if arch == Arch.Aarch64 {
+        236
+    } else {
+        239
+    }
+}
+
+priv fn ids_from_node_mask(mask: [u64]): Result<List<u32>, AffinityError> {
+    let mut ids = List<u32>.new()
+    for word in 0..mask.len() {
+        let bits = mask[word]
+        if bits != 0 {
+            for bit in 0..64 {
+                if bits & (1 << bit) != 0 {
+                    ids.push((word * 64 + bit as usize) as u32)
+                }
+            }
+        }
+    }
+    if ids.is_empty() {
+        return Result.Err(AffinityError.System)
+    }
+    Result.Ok(ids)
+}
+
+/// Return the memory node IDs allowed by Linux's cpuset for this native
+/// thread, in ascending order. An error does not imply node zero is usable.
+/// This is separate from system topology, CPU affinity, and memory policy;
+/// the allowlist can change and does not guarantee successful placement.
+/// Other operating systems return Unsupported.
+///
+/// ```
+/// use affinity
+/// if let Result.Ok(ids) = affinity.allowed_memory_nodes() {
+///     assert(!ids.is_empty())
+///     let _ = affinity.NodeAllocator.on_node(ids[0])
+/// }
+/// ```
+fn allowed_memory_nodes(): Result<List<u32>, AffinityError> {
+    if os == Os.Linux {
+        let mut mask: [u64; NODE_WORDS] = [0; NODE_WORDS]
+        // Sample the caller directly. A procfs read through a blocking-I/O
+        // helper could resolve /proc/thread-self to a different native thread.
+        let result = unsafe {
+            syscall(
+                linux_get_mempolicy_number(),
+                CPtr<i32>.null(),
+                (&mut mask[0]) as CPtr<u64>,
+                NODE_BITS,
+                CPtr<u8>.null(),
+                MPOL_F_MEMS_ALLOWED,
+            )
+        }
+        if result != 0 {
+            return Result.Err(AffinityError.System)
+        }
+        return ids_from_node_mask(mask[0..NODE_WORDS])
+    }
+    Result.Err(AffinityError.Unsupported)
+}
+
+test "Linux NUMA memory allowlist preserves sparse node IDs across the whole mask" {
+    let mut mask: [u64; NODE_WORDS] = [0; NODE_WORDS]
+    assert_eq(ids_from_node_mask(mask[0..NODE_WORDS]).err(), Option.Some(AffinityError.System))?
+    mask[0] = 1 | (1 << 63)
+    mask[1] = 1
+    mask[NODE_WORDS - 1] = 1 << 63
+    assert_eq(ids_from_node_mask(mask[0..NODE_WORDS])?, List.from([0 as u32, 63, 64, 1023]))?
+}
+
+test "Linux native NUMA memory-node allowance agrees with the calling thread status" {
+    if os != Os.Linux {
+        assert_eq(allowed_memory_nodes().err(), Option.Some(AffinityError.Unsupported))?
+        return Result.Ok(())
+    }
+    let actual = match allowed_memory_nodes() {
+        Result.Ok(ids) => ids,
+        Result.Err(AffinityError.System) => {
+            println("SKIP Linux memory-node allowlist syscall unavailable")
+            return Result.Ok(())
+        }
+        Result.Err(why) => panic(format("{why}").as_str()),
+    }
+    let report = match read_to_string("/proc/thread-self/status") {
+        Result.Ok(status) => status,
+        Result.Err(_) => {
+            println("SKIP Linux thread status unavailable for memory-node comparison")
+            return Result.Ok(())
+        }
+    }
+    let prefix = "Mems_allowed_list:"
+    for line in report.as_str().split_char('\n') {
+        if line.starts_with(prefix) {
+            let expected = affinity.CoreSet.parse(line[prefix.len()..line.len()].trim())?.ids()
+            assert_eq(expected.len(), actual.len())?
+            for i in 0..expected.len() {
+                assert_eq(actual[i] as usize, expected[i])?
+            }
+            println("VERIFY linux-numa-allowed-memory")
+            return Result.Ok(())
+        }
+    }
+    println("SKIP Linux thread status omits the effective memory-node list")
 }
 
 /// Allocator that requests native NUMA placement for fresh memory.
@@ -253,7 +360,16 @@ test "Linux NUMA allocator binds and preserves resized contents when allowed" {
         return Result.Ok(())
     }
     assert(NodeAllocator.on_node(NODE_BITS as u32).err() == Option.Some(AffinityError.InvalidSet))?
-    let node = current_node()?
+    let cpu_node = current_node()?
+    let node = if let Result.Ok(allowed) = allowed_memory_nodes() {
+        if allowed.iter().any(|id| id == cpu_node) {
+            cpu_node
+        } else {
+            allowed[0]
+        }
+    } else {
+        cpu_node
+    }
     let mut alloc = match NodeAllocator.on_node(node) {
         Result.Ok(value) => value,
         Result.Err(AffinityError.System) => {
@@ -267,8 +383,14 @@ test "Linux NUMA allocator binds and preserves resized contents when allowed" {
         assert(!data.is_null())?
         *data = 42
         let mut located: i32 = -1
-        let number: isize = if arch == Arch.Aarch64 { 236 } else { 239 }
-        let status = syscall(number, (&mut located) as CPtr<i32>, CPtr<u64>.null(), 0 as usize, data, 3 as u32)
+        let status = syscall(
+            linux_get_mempolicy_number(),
+            (&mut located) as CPtr<i32>,
+            CPtr<u64>.null(),
+            0 as usize,
+            data,
+            3 as u32,
+        )
         assert_eq(status, 0)?
         assert_eq(located as u32, node)?
         let grown = alloc.reallocate(data, 8, 8192, 8)
@@ -422,31 +544,20 @@ test "Linux NUMA interleave installs the requested regional policy when permitte
         let mut used: usize = 1
         // Only include a second node when the kernel lists it in our
         // effective memory-node mask and reports physical memory on it.
-        if let Result.Ok(catalog) = affinity.nodes() {
-            if let Result.Ok(status) = read_to_string("/proc/self/status") {
-                let prefix = "Mems_allowed_list:"
-                for line in status.as_str().split_char('\n') {
-                    if line.starts_with(prefix) {
-                        if let Result.Ok(allowed) = affinity.CoreSet.parse(line[prefix.len()..line.len()].trim()) {
-                            let mut found: usize = 0
-                            for entry in catalog.iter() {
-                                if entry.id < NODE_BITS as u32
-                                    && allowed.contains(entry.id as usize)
-                                    && entry.memory.total_bytes.unwrap_or(0) > 0 {
-                                    ids[found] = entry.id
-                                    found += 1
-                                    if found == ids.len() {
-                                        break
-                                    }
-                                }
-                            }
-                            if found > 0 {
-                                used = found
-                            }
+        if let Result.Ok(allowed) = allowed_memory_nodes() {
+            ids[0] = if allowed.iter().any(|id| id == local) { local } else { allowed[0] }
+            if let Result.Ok(catalog) = affinity.nodes() {
+                let mut found: usize = 0
+                for entry in catalog.iter() {
+                    if allowed.iter().any(|id| id == entry.id) && entry.memory.total_bytes.unwrap_or(0) > 0 {
+                        ids[found] = entry.id
+                        found += 1
+                        if found == ids.len() {
+                            break
                         }
-                        break
                     }
                 }
+                used = found.max(1)
             }
         }
         let mut alloc = match NodeAllocator.interleaved(ids[0..used]) {
@@ -471,7 +582,7 @@ test "Linux NUMA interleave installs the requested regional policy when permitte
             assert(!buffer.is_null())?
             // MPOL_F_ADDR queries the VMA policy, not the physical node
             // of a particular page (which may legitimately fall back).
-            let number: isize = if arch == Arch.Aarch64 { 236 } else { 239 }
+            let number = linux_get_mempolicy_number()
             let status = syscall(
                 number,
                 (&mut mode) as CPtr<i32>,

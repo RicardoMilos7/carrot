@@ -1,5 +1,6 @@
 //! Runtime-loaded LP64 CBLAS and LAPACKE, without an implicit vendor dependency.
 priv use features
+priv use linked
 use lapack.{Eigenvalues, Lu, Svd}
 use matrix
 use matrix.{
@@ -204,13 +205,17 @@ priv fn validate_lp64(lib: &Library): Result<(), BlasError> {
         let config_address = optional_symbol(lib, "openblas_get_config")
         if !config_address.is_null() {
             let config = config_address as c fn(): CPtr<CChar>
-            let text = config()
-            if !text.is_null() && CStr.to_string(text).as_str().contains("USE64BITINT") {
-                return Result.Err(BlasError.Library("ILP64 OpenBLAS is not supported".to_string()))
-            }
+            validate_openblas_config(config())?
         }
         Result.Ok(())
     }
+}
+
+priv unsafe fn validate_openblas_config(text: CPtr<CChar>): Result<(), BlasError> {
+    if !text.is_null() && CStr.to_string(text).as_str().contains("USE64BITINT") {
+        return Result.Err(BlasError.Library("ILP64 OpenBLAS is not supported".to_string()))
+    }
+    Result.Ok(())
 }
 
 /// A loaded, trusted LP64 (32-bit BLAS integer) implementation. The handle
@@ -224,7 +229,8 @@ priv fn validate_lp64(lib: &Library): Result<(), BlasError> {
 /// assert_eq(blas.nrm2(values.as_slice()).unwrap(), 5.0)
 /// ```
 struct Blas {
-    priv library: Library,
+    // None is reserved for the explicitly linked LP64 adapter.
+    priv library: Option<Library>,
     priv lapack: Option<Library>,
     // Accelerate's CBLAS IAMAX returns a 32-bit LP64 integer rather than
     // OpenBLAS/Netlib's size_t CBLAS_INDEX. Do not select by target alone:
@@ -276,7 +282,7 @@ Blas {
             }
             return Result.Ok(
                 Blas {
-                    library: Library.open(ACCELERATE_FRAMEWORK).map_err(load_error)?,
+                    library: Option.Some(Library.open(ACCELERATE_FRAMEWORK).map_err(load_error)?),
                     lapack: Option.None,
                     accelerate_index: true,
                 },
@@ -292,7 +298,7 @@ Blas {
                     } else {
                         Option.None
                     }
-                    return Result.Ok(Blas { library, lapack, accelerate_index: false })
+                    return Result.Ok(Blas { library: Option.Some(library), lapack, accelerate_index: false })
                 }
                 Result.Err(failure) => {
                     if provider == Provider.OpenBlas || os == Os.Windows {
@@ -308,7 +314,7 @@ Blas {
         }
         let library = Library.open_system("libblas.so.3").map_err(load_error)?
         validate_lp64(&library)?
-        Result.Ok(Blas { library, lapack: system_lapacke(), accelerate_index: false })
+        Result.Ok(Blas { library: Option.Some(library), lapack: system_lapacke(), accelerate_index: false })
     }
 
     /// The absolute paths must identify trusted native libraries with the LP64 C ABI.
@@ -335,14 +341,65 @@ Blas {
         } else {
             Option.None
         }
-        Result.Ok(Blas { library, lapack, accelerate_index: os == Os.MacOs && cblas == ACCELERATE_FRAMEWORK })
+        Result.Ok(
+            Blas {
+                library: Option.Some(library),
+                lapack,
+                accelerate_index: os == Os.MacOs && cblas == ACCELERATE_FRAMEWORK,
+            },
+        )
+    }
+
+    /// Create a checked handle for the CBLAS and LAPACKE symbols already
+    /// linked into the program. Use the optional `blas_linked` adapter to
+    /// provide those libraries on Linux, macOS, and Windows. This function
+    /// does not use a runtime library loader; normal OS linkage still applies.
+    ///
+    /// The caller must guarantee one coherent trusted LP64 CBLAS/LAPACKE
+    /// implementation and `size_t` CBLAS IAMAX results (Netlib/OpenBLAS
+    /// layout, not Accelerate). The linker cannot check C function signatures.
+    ///
+    /// ```
+    /// use blas.Blas
+    /// let backend = unsafe { Blas.open_linked_lp64() } orelse return
+    /// let values = [3.0, 4.0]
+    /// assert_eq(backend.nrm2(values[0..2]).unwrap(), 5.0)
+    /// ```
+    unsafe fn open_linked_lp64(): Result<Blas, BlasError> {
+        if linked.available() {
+            validate_openblas_config(linked.openblas_config())?
+            Result.Ok(Blas { library: Option.None, lapack: Option.None, accelerate_index: false })
+        } else {
+            Result.Err(BlasError.Unavailable("the linked LP64 adapter is not active on this target".to_string()))
+        }
+    }
+
+    priv unsafe fn primary_symbol(&self, name: str): Result<CPtr<CVoid>, BlasError> {
+        if let Option.Some(library) = self.library {
+            library.symbol(name).map_err(load_error)
+        } else {
+            let address = linked.symbol(name)
+            if address.is_null() {
+                Result.Err(BlasError.Unavailable(name.to_string()))
+            } else {
+                Result.Ok(address)
+            }
+        }
+    }
+
+    priv unsafe fn optional_primary_symbol(&self, name: str): CPtr<CVoid> {
+        if let Option.Some(library) = self.library {
+            optional_symbol(&library, name)
+        } else {
+            CPtr.null()
+        }
     }
 
     priv unsafe fn lapack_symbol(&self, name: str): Result<CPtr<CVoid>, BlasError> {
         if let Option.Some(lib) = self.lapack {
             lib.symbol(name).map_err(load_error)
         } else {
-            self.library.symbol(name).map_err(load_error)
+            self.primary_symbol(name)
         }
     }
 
@@ -402,7 +459,7 @@ Blas {
     /// ```
     fn threads(&self): Result<i32, BlasError> {
         unsafe {
-            let fn_address = optional_symbol(&self.library, "openblas_get_num_threads")
+            let fn_address = self.optional_primary_symbol("openblas_get_num_threads")
             if fn_address.is_null() {
                 return Result.Err(BlasError.Unavailable("OpenBLAS get threads".to_string()))
             }
@@ -428,7 +485,7 @@ Blas {
         if count <= 0 {
             return Result.Err(BlasError.Range)
         }
-        let fn_address = optional_symbol(&self.library, "openblas_set_num_threads")
+        let fn_address = self.optional_primary_symbol("openblas_set_num_threads")
         if fn_address.is_null() {
             return Result.Err(BlasError.Unavailable("OpenBLAS set threads".to_string()))
         }
@@ -454,7 +511,7 @@ Blas {
             return Result.Ok(0.0)
         }
         unsafe {
-            let native = self.library.symbol("cblas_ddot").map_err(load_error)? as c fn(
+            let native = self.primary_symbol("cblas_ddot")? as c fn(
                 i32,
                 CPtr<f64>,
                 i32,
@@ -485,7 +542,7 @@ Blas {
             return Result.Ok(())
         }
         unsafe {
-            let native = self.library.symbol("cblas_daxpy").map_err(load_error)? as c fn(
+            let native = self.primary_symbol("cblas_daxpy")? as c fn(
                 i32,
                 f64,
                 CPtr<f64>,
@@ -514,7 +571,7 @@ Blas {
             return Result.Ok(())
         }
         unsafe {
-            let native = self.library.symbol("cblas_dscal").map_err(load_error)? as c fn(i32, f64, CPtr<f64>, i32)
+            let native = self.primary_symbol("cblas_dscal")? as c fn(i32, f64, CPtr<f64>, i32)
             native(n, alpha, (&mut x[0]) as CPtr<f64>, 1)
             Result.Ok(())
         }
@@ -535,7 +592,7 @@ Blas {
             return Result.Ok(0.0)
         }
         unsafe {
-            let native = self.library.symbol("cblas_dnrm2").map_err(load_error)? as c fn(i32, CPtr<f64>, i32): f64
+            let native = self.primary_symbol("cblas_dnrm2")? as c fn(i32, CPtr<f64>, i32): f64
             Result.Ok(native(n, (&x[0]) as CPtr<f64>, 1))
         }
     }
@@ -555,7 +612,7 @@ Blas {
             return Result.Ok(0.0)
         }
         unsafe {
-            let native = self.library.symbol("cblas_dasum").map_err(load_error)? as c fn(i32, CPtr<f64>, i32): f64
+            let native = self.primary_symbol("cblas_dasum")? as c fn(i32, CPtr<f64>, i32): f64
             Result.Ok(native(n, (&x[0]) as CPtr<f64>, 1))
         }
     }
@@ -576,7 +633,7 @@ Blas {
             return Result.Ok(Option.None)
         }
         unsafe {
-            let address = self.library.symbol("cblas_idamax").map_err(load_error)?
+            let address = self.primary_symbol("cblas_idamax")?
             let input = (&x[0]) as CPtr<f64>
             let index = if self.accelerate_index {
                 let max_index = address as c fn(i32, CPtr<f64>, i32): i32
@@ -655,7 +712,7 @@ Blas {
             return Result.Ok(())
         }
         unsafe {
-            let native = self.library.symbol("cblas_dgemv").map_err(load_error)? as c fn(
+            let native = self.primary_symbol("cblas_dgemv")? as c fn(
                 i32,
                 i32,
                 i32,
@@ -730,7 +787,7 @@ Blas {
             return Result.Ok(())
         }
         unsafe {
-            let native = self.library.symbol("cblas_dger").map_err(load_error)? as c fn(
+            let native = self.primary_symbol("cblas_dger")? as c fn(
                 i32,
                 i32,
                 i32,
@@ -811,7 +868,7 @@ Blas {
             return Result.Ok(())
         }
         unsafe {
-            let native = self.library.symbol("cblas_dtrsv").map_err(load_error)? as c fn(
+            let native = self.primary_symbol("cblas_dtrsv")? as c fn(
                 i32,
                 i32,
                 i32,
@@ -919,7 +976,7 @@ Blas {
             return Result.Ok(())
         }
         unsafe {
-            let native = self.library.symbol("cblas_dgemm").map_err(load_error)? as c fn(
+            let native = self.primary_symbol("cblas_dgemm")? as c fn(
                 i32,
                 i32,
                 i32,
@@ -1028,7 +1085,7 @@ Blas {
             return Result.Ok(())
         }
         unsafe {
-            let native = self.library.symbol("cblas_dsyrk").map_err(load_error)? as c fn(
+            let native = self.primary_symbol("cblas_dsyrk")? as c fn(
                 i32,
                 i32,
                 i32,
@@ -1130,7 +1187,7 @@ Blas {
             return Result.Ok(())
         }
         unsafe {
-            let native = self.library.symbol("cblas_dtrsm").map_err(load_error)? as c fn(
+            let native = self.primary_symbol("cblas_dtrsm")? as c fn(
                 i32,
                 i32,
                 i32,
@@ -1340,7 +1397,7 @@ Blas {
             return Result.Ok(0.0)
         }
         unsafe {
-            let native = self.library.symbol("cblas_sdot").map_err(load_error)? as c fn(
+            let native = self.primary_symbol("cblas_sdot")? as c fn(
                 i32,
                 CPtr<f32>,
                 i32,
@@ -1371,7 +1428,7 @@ Blas {
             return Result.Ok(())
         }
         unsafe {
-            let native = self.library.symbol("cblas_saxpy").map_err(load_error)? as c fn(
+            let native = self.primary_symbol("cblas_saxpy")? as c fn(
                 i32,
                 f32,
                 CPtr<f32>,
@@ -1400,7 +1457,7 @@ Blas {
             return Result.Ok(())
         }
         unsafe {
-            let native = self.library.symbol("cblas_sscal").map_err(load_error)? as c fn(i32, f32, CPtr<f32>, i32)
+            let native = self.primary_symbol("cblas_sscal")? as c fn(i32, f32, CPtr<f32>, i32)
             native(n, alpha, (&mut x[0]) as CPtr<f32>, 1)
             Result.Ok(())
         }
@@ -1421,7 +1478,7 @@ Blas {
             return Result.Ok(0.0)
         }
         unsafe {
-            let native = self.library.symbol("cblas_snrm2").map_err(load_error)? as c fn(i32, CPtr<f32>, i32): f32
+            let native = self.primary_symbol("cblas_snrm2")? as c fn(i32, CPtr<f32>, i32): f32
             Result.Ok(native(n, (&x[0]) as CPtr<f32>, 1))
         }
     }
@@ -1441,7 +1498,7 @@ Blas {
             return Result.Ok(0.0)
         }
         unsafe {
-            let native = self.library.symbol("cblas_sasum").map_err(load_error)? as c fn(i32, CPtr<f32>, i32): f32
+            let native = self.primary_symbol("cblas_sasum")? as c fn(i32, CPtr<f32>, i32): f32
             Result.Ok(native(n, (&x[0]) as CPtr<f32>, 1))
         }
     }
@@ -1462,7 +1519,7 @@ Blas {
             return Result.Ok(Option.None)
         }
         unsafe {
-            let address = self.library.symbol("cblas_isamax").map_err(load_error)?
+            let address = self.primary_symbol("cblas_isamax")?
             let input = (&x[0]) as CPtr<f32>
             let index = if self.accelerate_index {
                 let max_index = address as c fn(i32, CPtr<f32>, i32): i32
@@ -1541,7 +1598,7 @@ Blas {
             return Result.Ok(())
         }
         unsafe {
-            let native = self.library.symbol("cblas_sgemv").map_err(load_error)? as c fn(
+            let native = self.primary_symbol("cblas_sgemv")? as c fn(
                 i32,
                 i32,
                 i32,
@@ -1616,7 +1673,7 @@ Blas {
             return Result.Ok(())
         }
         unsafe {
-            let native = self.library.symbol("cblas_sger").map_err(load_error)? as c fn(
+            let native = self.primary_symbol("cblas_sger")? as c fn(
                 i32,
                 i32,
                 i32,
@@ -1698,7 +1755,7 @@ Blas {
             return Result.Ok(())
         }
         unsafe {
-            let native = self.library.symbol("cblas_strsv").map_err(load_error)? as c fn(
+            let native = self.primary_symbol("cblas_strsv")? as c fn(
                 i32,
                 i32,
                 i32,
@@ -1806,7 +1863,7 @@ Blas {
             return Result.Ok(())
         }
         unsafe {
-            let native = self.library.symbol("cblas_sgemm").map_err(load_error)? as c fn(
+            let native = self.primary_symbol("cblas_sgemm")? as c fn(
                 i32,
                 i32,
                 i32,
@@ -1915,7 +1972,7 @@ Blas {
             return Result.Ok(())
         }
         unsafe {
-            let native = self.library.symbol("cblas_ssyrk").map_err(load_error)? as c fn(
+            let native = self.primary_symbol("cblas_ssyrk")? as c fn(
                 i32,
                 i32,
                 i32,
@@ -2017,7 +2074,7 @@ Blas {
             return Result.Ok(())
         }
         unsafe {
-            let native = self.library.symbol("cblas_strsm").map_err(load_error)? as c fn(
+            let native = self.primary_symbol("cblas_strsm")? as c fn(
                 i32,
                 i32,
                 i32,

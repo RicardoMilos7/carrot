@@ -155,6 +155,13 @@ class UsbEmulatorRunnerTest(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             check_emulator(self.carrot, self.root, self.enabled, False)
 
+    def test_release_build_uses_the_same_verified_virtual_identity(self):
+        self.select.return_value = Gadget("dummy_hcd.1", "7-2.3", 7, 4)
+        check_emulator(self.carrot, self.root, self.enabled, True, release=True)
+        build, execute = self.execute.call_args_list
+        self.assertEqual(build.args[0][:4], [self.carrot, "build", "--offline", "--release"])
+        self.assertEqual(execute.args[0][1:], ["dummy_hcd.1", "7-2.3", "7", "4"])
+
 
 if __name__ == "__main__":
     unittest.main()

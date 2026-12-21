@@ -2,6 +2,8 @@
 """Verify the Stage 3 game bindings against explicit native upstream SDKs."""
 
 import argparse
+import ctypes
+import errno
 import hashlib
 import os
 from pathlib import Path
@@ -45,6 +47,68 @@ ARCH_GUARD = {
     "x86_64": "defined(__x86_64__) || defined(_M_X64)",
     "aarch64": "defined(__aarch64__) || defined(_M_ARM64)",
 }
+
+
+def assert_native_darwin():
+    # platform.machine() and the compiled probe can both say x86_64 under
+    # Rosetta. Ask libc from this process, not a separately launched sysctl.
+    sysctl = ctypes.CDLL(None, use_errno=True).sysctlbyname
+    sysctl.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
+                       ctypes.c_void_p, ctypes.c_size_t]
+    sysctl.restype = ctypes.c_int
+    translated = ctypes.c_int()
+    size = ctypes.c_size_t(ctypes.sizeof(translated))
+    result = sysctl(b"sysctl.proc_translated", ctypes.byref(translated), ctypes.byref(size), None, 0)
+    if result != 0:
+        # Older systems and Intel Macs can omit this Rosetta-specific key.
+        if ctypes.get_errno() == errno.ENOENT:
+            return
+        raise ValueError(f"could not confirm native macOS execution: {os.strerror(ctypes.get_errno())}")
+    if size.value != ctypes.sizeof(translated) or translated.value not in (0, 1):
+        raise ValueError("unexpected data from sysctl.proc_translated")
+    if translated.value == 1:
+        raise ValueError("a Rosetta process cannot serve as a native macOS binding check")
+
+
+WINDOWS_MACHINE = {"x86_64": 0x8664, "aarch64": 0xAA64}
+
+
+def pe_machine(executable_path):
+    """Read the executable's COFF machine without trusting environment variables."""
+    with executable_path.open("rb") as image:
+        dos_header = image.read(64)
+        if len(dos_header) == 64 and dos_header[:2] == b"MZ":
+            offset = int.from_bytes(dos_header[60:64], "little")
+            if offset >= len(dos_header):
+                image.seek(offset)
+                coff = image.read(6)
+                if len(coff) == 6 and coff[:4] == b"PE\0\0":
+                    return int.from_bytes(coff[4:], "little")
+    raise ValueError(f"cannot identify PE architecture of {executable_path}")
+
+
+def assert_native_windows(arch):
+    # Windows may expose the host architecture to an emulated Python. Check
+    # both the native OS and Python's PE image (the machine API alone can miss
+    # x64 emulation). See Microsoft IsWow64Process2 and PE Format.
+    expected = WINDOWS_MACHINE[arch]
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    current_process = kernel32.GetCurrentProcess
+    current_process.argtypes = []
+    current_process.restype = ctypes.c_void_p
+    machine_info = kernel32.IsWow64Process2
+    machine_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ushort), ctypes.POINTER(ctypes.c_ushort)]
+    machine_info.restype = ctypes.c_int
+    process_machine = ctypes.c_ushort()
+    native_machine = ctypes.c_ushort()
+    if not machine_info(current_process(), ctypes.byref(process_machine), ctypes.byref(native_machine)):
+        raise ValueError(f"could not confirm native Windows execution: Win32 error {ctypes.get_last_error()}")
+    python_machine = pe_machine(Path(sys.executable))
+    if process_machine.value or native_machine.value != expected or python_machine != expected:
+        raise ValueError(
+            f"native Windows {arch} required: OS machine 0x{native_machine.value:04x}, "
+            f"emulation machine 0x{process_machine.value:04x}, Python PE machine 0x{python_machine:04x}"
+        )
 
 
 def run(argv, *, cwd, env=None, capture=False, timeout=300, check=True):
@@ -138,21 +202,35 @@ def sanitizer_settings(mode, env):
     if mode == "address-no-leaks":
         return ["--sanitize=address,undefined"], env | {
             "ASAN_OPTIONS": "detect_leaks=0:halt_on_error=1",
+            "UBSAN_OPTIONS": "halt_on_error=1",
         }
     return ["--sanitize=address,undefined"], env | {
         "ASAN_OPTIONS": "detect_leaks=1:halt_on_error=1",
         "LSAN_OPTIONS": "exitcode=23",
+        "UBSAN_OPTIONS": "halt_on_error=1",
     }
 
 
-def verify_leak_detection(carrot, flags, work, env):
+def verify_leak_detection(work, env):
     sentinel = work / ("leak-sentinel" + EXE)
-    run([carrot, "build", "--offline", "-j1", *flags, ROOT / "tests/sanitize/leak.ct",
-         "-o", sentinel], cwd=work, env=env)
     result = run([sentinel], cwd=work, env=env, capture=True, check=False)
     if result.returncode != 23 or "LeakSanitizer: detected memory leaks" not in result.stderr:
         raise ValueError(f"LeakSanitizer did not detect the expected test leak: {result.stderr.strip()}")
 
+
+def raylib_mesa_env(cc, cflags, driver, work, env):
+    launcher = work / "mesa-dri-pin.so"
+    run([cc, "-std=c17", "-shared", "-fPIC", *cflags,
+         ROOT / "tests/stage3_bindings/mesa_dri_pin.c", "-ldl", "-o", launcher], cwd=work)
+    preload = str(launcher)
+    if env.get("LD_PRELOAD"):
+        preload += ":" + env["LD_PRELOAD"]
+    return env | {
+        "LD_PRELOAD": preload,
+        "LIBGL_ALWAYS_SOFTWARE": "1",
+        "LIBGL_DRIVERS_PATH": str(driver.parent),
+        "CARROT_TEST_MESA_DRI": str(driver),
+    }
 
 
 def destructor_provider(cc, cflags, tag, library, include, work):
@@ -180,14 +258,15 @@ def verify_runtime(name, include, library, link_lib, cc, msvc, args, carrot, wor
     package = ROOT / "packages" / name
     profile = ["--release"] if args.release else []
 
-    def fixture(example, *fixture_args, audit=None, expected_output=None):
+    def fixture(example, *fixture_args, audit=None, expected_output=None, run_env=None):
         provider = library
         if args.audit_destructors and audit is not None:
             provider = destructor_provider(cc, args.cflag, audit, library, include, work)
         binary = work / (name + "-" + example + EXE)
         run([carrot, "build", "--offline", "-j1", *profile, *flags,
              package / "examples" / (example + ".ct"), "-o", binary], cwd=work, env=process_env)
-        result = run([binary, provider, *fixture_args], cwd=work, env=process_env,
+        result = run([binary, provider, *fixture_args], cwd=work,
+                     env=process_env if run_env is None else run_env,
                      capture=expected_output is not None)
         if expected_output is not None:
             print(result.stdout, end="")
@@ -212,8 +291,20 @@ def verify_runtime(name, include, library, link_lib, cc, msvc, args, carrot, wor
                 raise ValueError(f"the upstream raylib {expected} differs from the committed fixture")
         fixture("headless", output, crop, audit="RAYLIB_HEADLESS")
         if args.raylib_display:
-            fixture("hidden", audit="RAYLIB_WINDOW")
-            fixture("scene", package / "tests/triangle.obj")
+            display_env = process_env
+            if args.raylib_mesa_dri:
+                display_env = raylib_mesa_env(cc, args.cflag, args.raylib_mesa_dri, work, process_env)
+                # Prove a real application leak is still reported when Mesa is pinned.
+                verify_leak_detection(work, display_env)
+                # Exercise the same GL lifetimes with upstream C, without the
+                # Carrot wrapper or destructor interposer.
+                sanitizer_cc = executable(env.get("CARROT_CC", "clang"))
+                oracle = work / "raylib-window-reference"
+                c_link(sanitizer_cc, False, [*args.cflag, "-g", "-fsanitize=leak"],
+                       package / "tests/window_reference.c", include, link_lib, oracle, work)
+                run([oracle], cwd=work, env=display_env)
+            fixture("hidden", audit="RAYLIB_WINDOW", run_env=display_env)
+            fixture("scene", package / "tests/triangle.obj", run_env=display_env)
         else:
             print("NOT RUN raylib window/texture ownership: supply --raylib-display on an authorized display.")
     elif name == "sdl3":
@@ -229,7 +320,8 @@ def verify_runtime(name, include, library, link_lib, cc, msvc, args, carrot, wor
         fixture("sensors")
     else:
         fixture("null_platform", audit="GLFW", expected_output=reference("null_reference"))
-    print(f"PASS {name}: native fixtures ({args.sanitize or 'no sanitizer'})", flush=True)
+    scope = "headless native fixtures only" if name == "raylib" and not args.raylib_display else "native fixtures"
+    print(f"PASS {name}: {scope} ({args.sanitize or 'no sanitizer'})", flush=True)
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -240,6 +332,8 @@ def main():
     parser.add_argument("--cc-style", choices=("auto", "gnu", "msvc"), default="auto")
     parser.add_argument("--cflag", action="append", default=[], metavar="FLAG",
                         help="repeat to pass an argument to the C compiler; use --cflag=-arg for leading dashes")
+    parser.add_argument("--expect-platform", choices=NATIVE_TRIPLES,
+                        help="fail unless this is the requested native OS")
     parser.add_argument("--expect-arch", choices=ARCH_GUARD,
                         help="require this native architecture instead of taking it from Python")
     parser.add_argument("--release", action="store_true", help="run the Carrot tests in release mode")
@@ -249,6 +343,8 @@ def main():
                         help="native import library for C fixtures; required with a Windows DLL for raylib, GLFW or Box2D")
     parser.add_argument("--raylib-display", action="store_true",
                         help="also run hidden raylib window/texture checks on your preconfigured display")
+    parser.add_argument("--raylib-mesa-dri", type=Path, metavar="SWRAST_DRI_SO",
+                        help="pin the given Mesa software driver for Linux raylib display leak checks")
     parser.add_argument("--audit-destructors", action="store_true",
                         help="count actual native releases on Linux; Box2D checks its own allocation counter")
     parser.add_argument("--require-runtime", action="store_true",
@@ -259,9 +355,15 @@ def main():
     system = platform.system()
     host_arch = platform.machine().lower()
     arch = args.expect_arch or {"amd64": "x86_64", "arm64": "aarch64"}.get(host_arch, host_arch)
+    if args.expect_platform and system != args.expect_platform:
+        parser.error(f"host OS is {system}; expected {args.expect_platform}")
     if system not in NATIVE_TRIPLES or arch not in ARCH_GUARD:
         parser.error(f"unsupported native OS or architecture: {system} {arch}")
     try:
+        if system == "Darwin":
+            assert_native_darwin()
+        elif system == "Windows":
+            assert_native_windows(arch)
         includes = named_paths(args.sdk, directory=True)
         libraries = named_paths(args.library, directory=False)
         import_libs = named_paths(args.link_lib, directory=False)
@@ -272,6 +374,14 @@ def main():
             raise ValueError("missing required runtime(s): " + ", ".join(sorted(missing_libraries)))
         if args.raylib_display and "raylib" not in libraries:
             raise ValueError("--raylib-display needs --library raylib=SHARED")
+        if args.raylib_mesa_dri is not None:
+            if system != "Linux" or not args.raylib_display or args.sanitize != "leak":
+                raise ValueError("--raylib-mesa-dri requires Linux, --raylib-display, and --sanitize leak")
+            # Mesa may ship swrast_dri.so as a symlink to a shared driver.
+            # Keep its basename and directory so GLX selects the same module.
+            args.raylib_mesa_dri = args.raylib_mesa_dri.expanduser().absolute()
+            if args.raylib_mesa_dri.name != "swrast_dri.so" or not args.raylib_mesa_dri.is_file():
+                raise ValueError("--raylib-mesa-dri must point to an existing swrast_dri.so")
         if args.audit_destructors and (system != "Linux" or not libraries):
             raise ValueError("--audit-destructors requires Linux and at least one --library NAME=SHARED")
         if args.sanitize and (system != "Linux" or not libraries):
@@ -303,7 +413,9 @@ def main():
             raise ValueError(f"Carrot target {actual!r} is not the requested native target {expected!r}")
         flags, env = sanitizer_settings(args.sanitize, env)
         if args.sanitize in ("leak", "address"):
-            verify_leak_detection(carrot, flags, work, env)
+            run([carrot, "build", "--offline", "-j1", *flags, ROOT / "tests/sanitize/leak.ct",
+                 "-o", work / ("leak-sentinel" + EXE)], cwd=work, env=env)
+            verify_leak_detection(work, env)
         for name, include in includes.items():
             verify_sdk(name, include, arch, system, cc, msvc, args.cflag, work)
             run([carrot, "test", "--offline", ROOT / "packages" / name, "--lib", "-j1",

@@ -65,6 +65,13 @@ input, closes and reopens a window while keeping CPU images alive, and
 draws again after a stale-texture error. It passes with Xvfb and Mesa
 llvmpipe; physical input, GPU and audio output remain separate checks.
 
+The Linux LeakSanitizer job also runs `tests/window_reference.c` using
+upstream raylib directly. Its Xvfb fixtures pin just Mesa's software DRI
+driver for the process so its global allocation roots remain visible after
+close. Leak detection remains enabled: the job must still report a known
+Carrot allocation leak under the same driver configuration, and checks
+the actual native window and texture destructor counts separately.
+
 For a layout-only check against an installed compatible C SDK, compile
 `cc -std=c17 -fsyntax-only packages/raylib/tests/write_reference.c` with the SDK's
 include directory. The corresponding Carrot test checks the same sizes,

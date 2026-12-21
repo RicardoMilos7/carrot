@@ -1,0 +1,32 @@
+use std.reactor.run_blocking
+
+c {
+    priv fn pthread_self(): usize
+    priv fn GetCurrentThreadId(): u32
+}
+
+priv fn current_thread(): usize {
+    if target.os == target.Os.Windows {
+        unsafe { GetCurrentThreadId() as usize }
+    } else {
+        unsafe { pthread_self() }
+    }
+}
+
+test "a blocking batch moves its result and parks on a different native thread" {
+    let outside = current_thread()
+    assert_eq(run_blocking(|| current_thread()), outside)?
+    let task_result = task
+        .spawn(|| {
+            let task_worker = current_thread()
+            let owned = String.from("owned result")
+            let (helper, inline_nested, value) = run_blocking(|| {
+                (current_thread(), run_blocking(|| current_thread()), owned)
+            })
+            assert(task_worker != helper)
+            assert_eq(helper, inline_nested)
+            value
+        })
+        .join()
+    assert_eq(task_result.as_str(), "owned result")?
+}

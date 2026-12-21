@@ -1,0 +1,82 @@
+//! Optional direct references to the pinned LP64 ABI. The ordinary package
+//! never asks the linker for these symbols.
+priv use std.target.{Os, os}
+
+priv use raw
+
+priv const LINKED_LP64_AVAILABLE: bool = features.linked_lp64 && (os == Os.Linux || os == Os.MacOs || os == Os.Windows)
+
+priv fn available(): bool {
+    LINKED_LP64_AVAILABLE
+}
+
+c {
+    priv fn openblas_get_config(): CPtr<CChar>
+}
+
+// Linux also accepts Netlib, which does not supply OpenBLAS's diagnostics.
+priv unsafe fn openblas_config(): CPtr<CChar> {
+    if features.linked_lp64 && (os == Os.MacOs || os == Os.Windows) {
+        openblas_get_config()
+    } else {
+        CPtr.null()
+    }
+}
+
+// A direct address reference obliges the linker to supply every reviewed C
+// symbol, including LAPACKE. No search path or global loader handle is used.
+priv unsafe fn symbol(name: str): CPtr<CVoid> {
+    if LINKED_LP64_AVAILABLE {
+        match name {
+            "LAPACKE_dgeev" => raw.LAPACKE_dgeev as CPtr<CVoid>,
+            "LAPACKE_dgels" => raw.LAPACKE_dgels as CPtr<CVoid>,
+            "LAPACKE_dgeqrf" => raw.LAPACKE_dgeqrf as CPtr<CVoid>,
+            "LAPACKE_dgesdd" => raw.LAPACKE_dgesdd as CPtr<CVoid>,
+            "LAPACKE_dgesv" => raw.LAPACKE_dgesv as CPtr<CVoid>,
+            "LAPACKE_dgetrf" => raw.LAPACKE_dgetrf as CPtr<CVoid>,
+            "LAPACKE_dgetri" => raw.LAPACKE_dgetri as CPtr<CVoid>,
+            "LAPACKE_dgetrs" => raw.LAPACKE_dgetrs as CPtr<CVoid>,
+            "LAPACKE_dpotrf" => raw.LAPACKE_dpotrf as CPtr<CVoid>,
+            "LAPACKE_dpotrs" => raw.LAPACKE_dpotrs as CPtr<CVoid>,
+            "LAPACKE_dsyev" => raw.LAPACKE_dsyev as CPtr<CVoid>,
+            "LAPACKE_sgeev" => raw.LAPACKE_sgeev as CPtr<CVoid>,
+            "LAPACKE_sgels" => raw.LAPACKE_sgels as CPtr<CVoid>,
+            "LAPACKE_sgeqrf" => raw.LAPACKE_sgeqrf as CPtr<CVoid>,
+            "LAPACKE_sgesdd" => raw.LAPACKE_sgesdd as CPtr<CVoid>,
+            "LAPACKE_sgesv" => raw.LAPACKE_sgesv as CPtr<CVoid>,
+            "LAPACKE_sgetrf" => raw.LAPACKE_sgetrf as CPtr<CVoid>,
+            "LAPACKE_sgetri" => raw.LAPACKE_sgetri as CPtr<CVoid>,
+            "LAPACKE_sgetrs" => raw.LAPACKE_sgetrs as CPtr<CVoid>,
+            "LAPACKE_spotrf" => raw.LAPACKE_spotrf as CPtr<CVoid>,
+            "LAPACKE_spotrs" => raw.LAPACKE_spotrs as CPtr<CVoid>,
+            "LAPACKE_ssyev" => raw.LAPACKE_ssyev as CPtr<CVoid>,
+            "cblas_dasum" => raw.cblas_dasum as CPtr<CVoid>,
+            "cblas_daxpy" => raw.cblas_daxpy as CPtr<CVoid>,
+            "cblas_ddot" => raw.cblas_ddot as CPtr<CVoid>,
+            "cblas_dgemm" => raw.cblas_dgemm as CPtr<CVoid>,
+            "cblas_dgemv" => raw.cblas_dgemv as CPtr<CVoid>,
+            "cblas_dger" => raw.cblas_dger as CPtr<CVoid>,
+            "cblas_dnrm2" => raw.cblas_dnrm2 as CPtr<CVoid>,
+            "cblas_dscal" => raw.cblas_dscal as CPtr<CVoid>,
+            "cblas_dsyrk" => raw.cblas_dsyrk as CPtr<CVoid>,
+            "cblas_dtrsm" => raw.cblas_dtrsm as CPtr<CVoid>,
+            "cblas_dtrsv" => raw.cblas_dtrsv as CPtr<CVoid>,
+            "cblas_idamax" => raw.cblas_idamax as CPtr<CVoid>,
+            "cblas_isamax" => raw.cblas_isamax as CPtr<CVoid>,
+            "cblas_sasum" => raw.cblas_sasum as CPtr<CVoid>,
+            "cblas_saxpy" => raw.cblas_saxpy as CPtr<CVoid>,
+            "cblas_sdot" => raw.cblas_sdot as CPtr<CVoid>,
+            "cblas_sgemm" => raw.cblas_sgemm as CPtr<CVoid>,
+            "cblas_sgemv" => raw.cblas_sgemv as CPtr<CVoid>,
+            "cblas_sger" => raw.cblas_sger as CPtr<CVoid>,
+            "cblas_snrm2" => raw.cblas_snrm2 as CPtr<CVoid>,
+            "cblas_sscal" => raw.cblas_sscal as CPtr<CVoid>,
+            "cblas_ssyrk" => raw.cblas_ssyrk as CPtr<CVoid>,
+            "cblas_strsm" => raw.cblas_strsm as CPtr<CVoid>,
+            "cblas_strsv" => raw.cblas_strsv as CPtr<CVoid>,
+            _ => CPtr.null(),
+        }
+    } else {
+        CPtr.null()
+    }
+}

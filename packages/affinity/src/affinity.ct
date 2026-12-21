@@ -4,7 +4,7 @@ priv use std.fs
 priv use std.target.{Os, os}
 priv use std.thread.{NativeAffinityError, Thread}
 use cpuset.{cpu_set_candidates, current_thread_cpu_preferences, set_current_thread_cpu_preferences}
-use numa.NodeAllocator
+use numa.{NodeAllocator, allowed_memory_nodes}
 priv use slit.windows_distances
 priv use winapi.loaded_kernel_export
 

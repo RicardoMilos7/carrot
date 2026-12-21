@@ -16,6 +16,13 @@ fn main(): Result<()> {
     assert_eq(destination.seek(SeekFrom.Current(0))?, 0)
     destination.close()?
     assert_eq(read_to_string(range.as_str())?.as_str(), "payload")
+    // Both copy and clone can use fcopyfile on macOS. Exercise their
+    // coexistence so a duplicate extern with a different ABI cannot hide.
+    let standard = dir.join("standard")
+    let cloned = dir.join("cloned")
+    assert_eq(std.fs.copy_file(range.as_str(), standard.as_str())?, 7)
+    assert_eq(zerocopy.clone_file(standard.as_str(), cloned.as_str())?.bytes, 7)
+    assert_eq(read_to_string(cloned.as_str())?.as_str(), "payload")
     let listener = net.TcpListener.bind("127.0.0.1:0")?
     let mut sender = net.TcpStream.connect(listener.local_addr()?.to_text().as_str())?
     let (mut peer, _) = listener.accept()?

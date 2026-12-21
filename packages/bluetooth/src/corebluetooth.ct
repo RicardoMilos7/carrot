@@ -2368,6 +2368,12 @@ priv fn own_attribute(
 }
 
 CoreBluetoothConnection {
+    // The portable connection actor is the only consumer that may export
+    // its owned event reader. Do not expose the writable channel to users.
+    priv fn event_reader(&self): Channel<CoreBluetoothEvent> {
+        self.events.clone()
+    }
+
     /// Discover services, including repeated UUIDs as distinct handles.
     ///
     /// ```carrot

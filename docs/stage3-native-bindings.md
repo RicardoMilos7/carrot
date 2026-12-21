@@ -35,6 +35,20 @@ The Linux ARM64 CI job and existing Windows ARM64 release lane also run
 these comparisons. Both require native ARM64 Carrot output and native ARM64
 C compiler macros; an emulated x86-64 build does not count.
 
+For the Intel macOS ABI check, use a real Intel Mac, a native x86-64 Carrot
+binary, and the same pinned header checkouts under `target/stage3-sdk`:
+
+```sh
+python3 tests/check_stage3_bindings.py --carrot /path/to/carrot \
+  --expect-platform Darwin --expect-arch x86_64 \
+  --sdk raylib=target/stage3-sdk/raylib/src --sdk sdl3=target/stage3-sdk/sdl/include \
+  --sdk box2d=target/stage3-sdk/box2d/include --sdk glfw=target/stage3-sdk/glfw/include
+```
+
+This command runs only the local ABI checks. It does not activate a workflow
+or install providers. The verifier rejects Linux, Apple Silicon, and Rosetta
+instead of counting an x86-64 cross-check as native Intel macOS evidence.
+
 ## Run conformance with the matching libraries
 
 Add `--library NAME=/absolute/path/to/the/shared/library` for each SDK whose

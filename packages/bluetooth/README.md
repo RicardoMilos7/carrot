@@ -65,8 +65,14 @@ same owned value stream as `Bluez.notifications` without exposing a native
 path. It has a separate worker, so GATT calls can continue while it is
 open. Call `stop` to release the subscription and report its final status;
 it is independent of the GATT connection and never disconnects the
-device. Use the provider-specific APIs for Windows/macOS subscriptions
-and link events.
+device. On Windows, `link.winrt_notifications(&characteristic, mode, 32)?`
+opens a stream of owned values and link events while normal GATT calls
+continue. Its registration stays on the owning COM worker, and closing
+the GATT session also closes this stream. Use `stop` to check stream
+cleanup, including callback overflow. Only one stream per GATT connection
+is supported; don't subscribe to that characteristic through another
+client at the same time. macOS uses the read-only Apple event receiver
+described below.
 
 ```carrot
 use bluetooth.{BluetoothError, GattConnection, PeripheralId, uuid16}
@@ -136,28 +142,37 @@ bus does not emulate a Bluetooth controller.
 Use a disposable Linux runner with no physical Bluetooth adapters, two
 already powered btvirt adapters, and a private bluetoothd connected to a
 runner-owned Unix D-Bus socket. The socket must be immediately inside a
-private directory (mode 0700). The runner needs btvirt, a C compiler,
-libsystemd, Python D-Bus (dbus) and PyGObject (gi).
+private directory (mode 0700). Provision the adapters and daemon in an
+isolated guest, not on a developer host. The fixture build needs a C compiler
+and libsystemd; the live check also uses Python D-Bus (dbus) and PyGObject (gi).
 
-Pass the names of the virtual central and peripheral in that order. For example:
+Pass the names of the virtual central and peripheral in that order. Pass
+the PID of the **private** bluetoothd process, not the PID of the bus daemon.
+For example, with `private_bluez_pid` from the process you provisioned:
 
     CARROT_TEST_BLUETOOTH_VHCI=hci0:hci1 \
       CARROT_TEST_BLUETOOTH_VHCI_BUS=/path/to/private/bus.sock \
+      CARROT_TEST_BLUETOOTH_VHCI_DAEMON_PID="$private_bluez_pid" \
       python3 tests/check_bluetooth.py --carrot /path/to/carrot --virtual-hci-only --require-virtual-hci
 
-The harness refuses physical HCI devices and system bus sockets. It records
-an LE advertisement using the selected central, connects, discovers the
-fixture's GATT service and characteristic, verifies a binary read and
-write, and then compares a real notification byte-for-byte. The scripted
-peripheral only registers a GATT application and advertisement on the
-other virtual controller. The harness does not create HCI controllers, start
-or reconfigure bluetoothd, power adapters, or touch a host radio.
+The harness refuses physical HCI devices and non-private bus sockets. It
+confirms that the already-running daemon owns `org.bluez` without activating
+it, and rejects changes to the socket, controllers, or service owner during
+the run. It records an LE advertisement, opens a portable `GattConnection`
+on the resolved link, and verifies GATT discovery, binary read/write, and
+byte-for-byte notifications. It also checks that a separate session rejects
+the old attribute handle and that closing a client leaves the independently
+owned subscription alive. The scripted peripheral registers its application
+and advertisement on the other virtual controller. The harness does not
+create HCI controllers, start or reconfigure bluetoothd, or power adapters.
 
 Without explicit provisioning the check reports a skip.
 The --require-virtual-hci flag makes missing prerequisites fail. Once the fixture
 is present, build, registration, connection or data errors fail rather
-than skip. Add --release for the release profile. The topology/socket
-selection self-test runs without a radio or a daemon.
+than skip. Add --release for the release profile. In ordinary Linux CI,
+`--build-virtual-hci-only` compiles and links the shim and central in both
+profiles without opening a bus or using controllers; it is not a live pass.
+The topology, socket, and daemon-owner self-tests also run without a radio.
 
 ## Native Windows and macOS central
 
@@ -171,8 +186,20 @@ selection self-test runs without a radio or a daemon.
   Read/write and notifications require an already authorized host, and the
   API reports write limits instead of inventing an MTU.
 
+On macOS, with a portable `GattConnection`, take its single
+`take_apple_events()` receiver before calling
+`set_apple_notifications(characteristic, true)`. The read-only receiver
+reports link changes and typed updates for the exact characteristic; it
+does not keep the connection open. Read the bounded stream while updates
+are enabled, and disable updates before discarding the receiver or reading
+the subscribed characteristic directly. CoreBluetooth shares one native
+callback for notifications and read replies, so the connection rejects a
+direct read while that characteristic is subscribed.
+
 The CI probe builds the platform-specific smoke examples without opening either
 radio. Opt-in Windows hardware testing uses an explicit six-octet test
-peripheral through `CARROT_TEST_BLUETOOTH`. macOS physical tests require the
+peripheral through `CARROT_TEST_BLUETOOTH`. The Windows live fixture
+also accepts `--owned-watch` to test a Battery Level stream alongside a
+read. macOS physical tests require the
 signed, authorized fixture app described in the platform guide. Neither native
 backend runs pairing UI or claims physical-device verification from a build.

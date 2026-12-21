@@ -114,6 +114,16 @@ only block until the helper finished, while the round trip through the pool and 
 #1021). The borrows are checked the same way either way.
 A panic in a helper aborts the process, like a panic in a task (TK8).
 
+Packages can batch synchronous native operations with
+`std.reactor.run_blocking<T: Send, F: FnOnce(): T + Send>(job: F): T`.
+It moves the job into the bounded helper pool and waits for the result when
+called from a task; outside a task or on WebAssembly it runs inline.
+A job must not wait for other work queued to the same pool, including
+`blocking` extern thunks. Use ordinary native calls inside the job.
+`s2_io/unit/src/blocking_batch` checks native worker identity, owned result
+delivery, and inline nested calls; `s2_io/blocking_batch_non_send` rejects a
+non-`Send` capture.
+
 The wrapped operations are file and directory handling: `fs.read`, `fs.write`, `fs.append`, `File.open`, `File.read`,
 `File.write`, `File.seek`, `File.sync_all`, `File.set_len`, `read_dir`, `create_dir`, `remove_dir`, `remove_file`,
 `rename`, `metadata`, `canonicalize`, `read_dir_iter` and `read_dir_entries` (each one's open and each step), and the whole-file

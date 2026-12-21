@@ -2617,3 +2617,23 @@ fn main() {
 
 **How to fix:** use the portable `cpu` package, or put raw register access in a
 compile-time branch guarded by `target.arch == target.Arch.X86_64`.
+
+## E0318: invalid realtime PCM projection
+
+`std.realtime.project_pcm` compiles the closure to an integer, not a
+callable value. Only a literal in-range channel read from the one immutable
+frame parameter, optionally negated, can be encoded.
+
+<!-- error-example: E0318 -->
+```carrot
+use std.realtime
+
+fn main() {
+    let _ = realtime.project_pcm<2>(|frame| frame[2]) //~ E0318
+}
+```
+<!-- /error-example -->
+
+**How to fix:** choose a fixed frame width from one to eight and write a
+literal closure such as `realtime.project_pcm<2>(|frame| -frame[1])`.
+Run calculations, lookups, and variable-dependent work on the caller thread.

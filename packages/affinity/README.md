@@ -78,7 +78,13 @@ constrains worker threads, not individual tasks. An OS refusal during a
 worker's startup aborts rather than letting it run unrestricted.
 
 Linux `NodeAllocator` binds to one node or interleaves over a bounded set
-with `mbind`. Win64 `on_node` specifies a preferred node. For large Win64
+with `mbind`. Use `allowed_memory_nodes()` to list the calling native
+thread's Linux cpuset memory nodes before selecting them. This is separate
+from the system-wide `nodes()` catalog: a container may be allowed to
+allocate on only some of those nodes. A snapshot does not reserve memory
+or guarantee future placement. Windows and macOS report `Unsupported`
+for this Linux-specific allowlist. Win64 `on_node` specifies a preferred
+node. For large Win64
 buffers, `NodeAllocator.interleaved_preferred` rotates preferred nodes across a
 contiguous buffer, using 1 MiB stripes by default. Windows can still satisfy
 a page fault with memory from another node. To change the stripe size, pass

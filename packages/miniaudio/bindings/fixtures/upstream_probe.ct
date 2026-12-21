@@ -1,4 +1,6 @@
-// Run by verify_native.sh with upstream.ct generated from the same C SDK.
+// The native gate copies this into a private fixture package, beside
+// upstream.ct generated from the same C SDK. It is not a standalone
+// integration test of the safe miniaudio package.
 priv use upstream
 
 c {

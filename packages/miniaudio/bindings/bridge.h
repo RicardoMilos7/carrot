@@ -48,6 +48,13 @@ CMA_EXPORT void cma_capture_close(cma_capture *capture);
 CMA_EXPORT int32_t cma_stream_start(uint32_t capacity_frames, uint32_t channels, uint32_t rate,
                                     uint8_t null_backend, const float *initial, uint32_t initial_frames,
                                     cma_stream **output);
+/* Optional ABI-1 entry point. Projection: bits 0..3 input channels (1..8),
+ * bits 4..6 zero-based source channel, bit 7 invert the f32 sign, other bits
+ * zero. The stream produces mono. All queue counts still refer to complete
+ * input frames. Initial storage is borrowed during the call only. */
+CMA_EXPORT int32_t cma_stream_start_projected(uint32_t capacity_frames, uint32_t projection, uint32_t rate,
+                                              uint8_t null_backend, const float *initial, uint32_t initial_frames,
+                                              cma_stream **output);
 CMA_EXPORT int32_t cma_stream_write(cma_stream *stream, const float *samples, uint32_t frames,
                                     uint32_t *written_frames);
 CMA_EXPORT uint32_t cma_stream_queued(cma_stream *stream);

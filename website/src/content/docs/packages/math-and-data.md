@@ -338,7 +338,13 @@ factorization, QR, least squares, eigenvalues, and thin SVD, such as
 `gesv_view`, `geqrf_view`, and `gesdd_view`. On Linux, a separate system LAPACKE can
 be used alongside OpenBLAS. On macOS, OpenBLAS also uses LAPACKE from a
 standard Homebrew LAPACK installation if its own library does not include
-the interface. The Accelerate provider supplies CBLAS, not LAPACKE.
+the interface. Accelerate uses its native LAPACK symbols instead of LAPACKE.
+Projects that want link-time dependencies can add the `blas_linked` companion
+and call its unsafe `open` with trusted LP64 libraries. On Linux, supply
+CBLAS and LAPACKE. On macOS, supply OpenBLAS and LAPACKE, not Accelerate.
+On Windows, link against the MSVC OpenBLAS import library and deploy its
+matching DLL alongside the application. This does not affect the ordinary
+dynamic `blas` dependency.
 Append `_f32` for single precision. A reusable LU factor retains its own
 pivot data: inspect one swap with `pivot(i)` or copy the sequence with
 `pivots()`. Use `inverse_view` when you need the inverse itself in

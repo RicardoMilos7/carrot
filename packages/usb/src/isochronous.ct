@@ -1,9 +1,8 @@
 //! Owned, bounded libusb isochronous transfers and packet completions.
-priv use std.dylib.Library
 priv use std.target.{Os, os}
 priv use std.time.{Duration, sleep}
 
-priv use usb.{DeviceHandle, MAX_TRANSFER, UsbError, reported, symbol, validate_endpoint, zero_bytes}
+priv use usb.{DeviceHandle, MAX_TRANSFER, Provider, UsbError, reported, symbol, validate_endpoint, zero_bytes}
 
 priv const ISO_MAX_PACKETS: usize = 1024
 priv const ISO_MAX_TIMEOUT: u32 = 60000
@@ -161,14 +160,14 @@ priv struct IsoApi : Copy {
     events: Events,
 }
 
-priv fn iso_api(lib: &Library): Option<IsoApi> {
+priv fn iso_api(lib: &Provider): Option<IsoApi> {
     match unsafe { lookup_iso(lib) } {
         Result.Ok(api) => Option.Some(api),
         Result.Err(_) => Option.None,
     }
 }
 
-priv unsafe fn lookup_iso(lib: &Library): Result<IsoApi, UsbError> {
+priv unsafe fn lookup_iso(lib: &Provider): Result<IsoApi, UsbError> {
     Result.Ok(IsoApi {
         allocate: symbol(lib, "libusb_alloc_transfer")? as Alloc,
         free: symbol(lib, "libusb_free_transfer")? as Free,

@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SUFFIX = ".exe" if os.name == "nt" else ""
 
 
-def check_emulator(carrot, work, env, required):
+def check_emulator(carrot, work, env, required, release=False):
     try:
         if sys.platform != "linux":
             raise EmulatorMissing("dummy_hcd/g_zero is Linux-only")
@@ -31,8 +31,9 @@ def check_emulator(carrot, work, env, required):
         raise SystemExit(f"FAIL USB emulator setup: {why}") from why
 
     fixture = Path(work) / "usb-virtual-gadget"
+    profile = ["--release"] if release else []
     subprocess.run(
-        [carrot, "build", "--offline",
+        [carrot, "build", "--offline", *profile,
          str(ROOT / "packages" / "usb" / "fixtures" / "virtual_gadget.ct"), "-o", str(fixture)],
         cwd=work, env=env, check=True, timeout=180,
     )
@@ -47,7 +48,10 @@ def main():
     parser.add_argument("--carrot", type=Path, default=ROOT / "target" / "ci" / f"carrot{SUFFIX}")
     parser.add_argument("--require-emulator", action="store_true", help="fail if g_zero emulation cannot run")
     parser.add_argument("--emulator-only", action="store_true", help="run only the Linux emulation gate")
+    parser.add_argument("--release", action="store_true", help="build the emulator-only fixture in release mode")
     args = parser.parse_args()
+    if args.release and not args.emulator_only:
+        parser.error("--release applies only with --emulator-only")
     carrot = str(args.carrot.resolve())
     selected = os.environ.get("CARROT_TEST_USB") or os.environ.get("BURDIN_TEST_USB")
     if selected and not re.fullmatch(r"[a-fA-F0-9]{4}:[a-fA-F0-9]{4}", selected):
@@ -58,7 +62,7 @@ def main():
             "CARROT_TARGET_DIR": str(Path(work) / "target"),
         }
         if args.emulator_only:
-            check_emulator(carrot, work, env, args.require_emulator)
+            check_emulator(carrot, work, env, args.require_emulator, args.release)
             return
         if sys.platform == "linux":
             subprocess.run(

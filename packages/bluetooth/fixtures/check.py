@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 
-from virtual_gate import EmulatorMissing, run_virtual
+from virtual_gate import EmulatorMissing, build_virtual, run_virtual
 
 FIXTURES = Path(__file__).resolve().parent
 ROOT = FIXTURES.parents[2]
@@ -33,9 +33,16 @@ def main():
     parser.add_argument("--carrot", default="carrot", help="Carrot compiler executable")
     parser.add_argument("--release", action="store_true", help="check the release profile")
     parser.add_argument("--require-private-bus", action="store_true", help="fail rather than skip Linux's mock bus")
-    parser.add_argument("--virtual-hci-only", action="store_true", help="run only the Linux btvirt fixture")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--virtual-hci-only", action="store_true", help="run only the Linux btvirt fixture")
+    mode.add_argument(
+        "--build-virtual-hci-only", action="store_true",
+        help="compile and link the Linux btvirt fixture without opening a bus or using controllers",
+    )
     parser.add_argument("--require-virtual-hci", action="store_true", help="fail instead of skipping missing btvirt provisioning")
     args = parser.parse_args()
+    if args.build_virtual_hci_only and (args.require_virtual_hci or args.require_private_bus):
+        parser.error("--build-virtual-hci-only does not run either live check")
     tool = shutil.which(args.carrot)
     if tool is None:
         parser.error(f"Carrot executable not found: {args.carrot}")
@@ -49,6 +56,13 @@ def main():
     profile = ["--release"] if args.release else []
     # All generated files inherit the caller's temp-directory choice.
     with tempfile.TemporaryDirectory(prefix="carrot-ble-validate-") as work:
+        if args.build_virtual_hci_only:
+            try:
+                build_virtual(tool, profile, work, env, FIXTURES)
+            except EmulatorMissing as why:
+                raise SystemExit(f"Cannot build virtual HCI fixture: {why}") from why
+            print("Built Linux virtual HCI fixture; no Bluetooth controller or D-Bus service was used", flush=True)
+            return
         if args.virtual_hci_only:
             check_virtual(tool, profile, work, env, args.require_virtual_hci)
             return

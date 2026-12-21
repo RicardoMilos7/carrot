@@ -45,6 +45,15 @@ not a hardware presentation counter. Drop joins the device before freeing its
 queue and releases the retained bridge. Old bridge builds report missing
 symbols for streaming playback without affecting existing methods.
 
+`PlaybackStream.write_generated` invokes a `FnMut` sample producer on the
+calling thread. Its complete-frame count is bounded by the initial free
+queue space and the size of the caller's pre-sized scratch list. Only
+this owner can advance the write cursor, so the native consumer cannot
+invalidate that free space. The generated prefix is validated before
+publication; a nonfinite sample does not enqueue a partial block. The
+unused scratch tail is retained and an empty write does not call the
+producer. This changes neither the native symbols nor the callback code.
+
 The deterministic C fixture checks partial and empty writes, wrapping, stereo
 sample order, silence, buffer bounds, and refill after an underrun. The Carrot
 Null example checks validation, real callbacks, and stream ownership. The
@@ -119,10 +128,35 @@ The additional opaque graph entry point takes a bounded separate
 coefficient table; the legacy linear and routing ABI layouts and symbols
 are unchanged. Legacy open calls cannot consume custom stages.
 
-There is no realtime Carrot closure entry point. The `Fn` capture and
-parameter checks (CL5–CL8) do not impose transitive no-allocation,
-no-blocking or no-panic rules, even for a fixed-array input. Device
-callbacks remain native copies or silence and never invoke Carrot.
+### Compiler-checked real-time projection
+
+`std.realtime.project_pcm<N>` accepts a
+captureless literal of type `Fn([f32; N]): f32`, with `1 <= N <= 8`.
+It permits just `frame[K]` for a literal in-range index, optionally
+negated. It reduces the typed literal to a constant before code generation;
+no closure is retained or invoked. The low nibble is `N`, bits 4–6 are
+`K`, bit 7 is the sign inversion, and higher bits must be zero.
+
+`Audio.stream_projected` and `stream_projected_prefilled` pass the plan
+to an optional ABI-1 symbol. Carrot and the bridge independently validate
+the plan and frame sizes. The started device owns the validated plan and
+a bounded ring of complete `N`-channel input frames. The native callback
+produces one mono sample per consumed frame by selecting the channel and,
+when requested, flipping its IEEE binary32 sign bit. Underrun frames are
+positive zero. Ring writes, capacity, underruns, and queue depth are
+measured in frames. The ordinary stream preserves its native bulk copy.
+
+Arbitrary realtime Carrot closures are not accepted. The normal `Fn`
+checks (CL5–CL8) do not impose transitive no-allocation, no-blocking, or
+no-panic rules, even for a fixed-array input. These device callbacks never
+invoke Carrot.
+A general realtime closure would need a compiler-checked function effect:
+all reachable operations must have bounded execution without allocation,
+blocking, or panic, including implicit bounds and arithmetic checks,
+destructors, and transitive calls. Any FFI target would need the same
+contract, and the bridge would have to retain captured values until
+the device stopped the last callback. The owner-thread producer is an
+alternative, not that guarantee.
 
 ## Optional in-memory FLAC encoding
 

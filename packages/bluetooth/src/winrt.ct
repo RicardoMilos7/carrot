@@ -1141,6 +1141,72 @@ enum WinrtWatchMode : Copy {
     Indication,
 }
 
+/// An owned WinRT notification/indication and link-event stream. No COM
+/// interface is exposed: registration and removal are confined to the MTA
+/// device worker that created them.
+///
+/// ```carrot
+/// use bluetooth.{BluetoothError, WinrtNotificationStream}
+/// fn stop(stream: WinrtNotificationStream): Result<(), BluetoothError> {
+///     stream.stop()
+/// }
+/// ```
+struct WinrtNotificationStream {
+    priv output: Channel<WinrtGattEvent>,
+    priv halt: Channel<()>,
+    priv finished: Channel<Result<(), BluetoothError>>,
+}
+
+WinrtNotificationStream : Drop {
+    fn drop(&mut self) {
+        self.output.close()
+        self.halt.close()
+    }
+}
+
+WinrtNotificationStream {
+    /// Receive the next owned event, or None after closure and drain.
+    ///
+    /// ```carrot
+    /// use bluetooth.{WinrtGattEvent, WinrtNotificationStream}
+    /// fn next(stream: &WinrtNotificationStream): Option<WinrtGattEvent> {
+    ///     stream.recv()
+    /// }
+    /// ```
+    fn recv(&self): Option<WinrtGattEvent> {
+        self.output.recv()
+    }
+
+    /// Wait without occupying the calling task's scheduler worker.
+    ///
+    /// ```carrot
+    /// use std.channel.TryRecv
+    ///
+    /// use bluetooth.{WinrtGattEvent, WinrtNotificationStream}
+    /// fn next(stream: &WinrtNotificationStream): TryRecv<WinrtGattEvent> {
+    ///     stream.recv_timeout(time.Duration.from_secs(1))
+    /// }
+    /// ```
+    fn recv_timeout(&self, timeout: Duration): TryRecv<WinrtGattEvent> {
+        self.output.recv_timeout(timeout)
+    }
+
+    /// Stop this stream and wait for owner-thread release. Returns a native
+    /// failure that ended the stream, including queue overflow.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, WinrtNotificationStream}
+    /// fn stop(stream: WinrtNotificationStream): Result<(), BluetoothError> {
+    ///     stream.stop()
+    /// }
+    /// ```
+    fn stop(self): Result<(), BluetoothError> {
+        self.output.close()
+        self.halt.close()
+        self.finished.recv() orelse Result.Err(BluetoothError.InvalidReply)
+    }
+}
+
 /// A bounded scan backed by the system's Windows LE advertisement watcher.
 /// Dropping the stream signals its worker to stop; use `stop` to wait for
 /// cleanup and see any asynchronous failure.
@@ -1167,7 +1233,7 @@ WinrtScan : Drop {
 priv enum EventOutput {
     Advertisement { api: WinRt, library: Library, filter: ScanFilter, queue: Channel<WinrtAdvertisement> },
     ScanEnded,
-    Gatt { value: bool, queue: Channel<WinrtGattEvent> },
+    Gatt { value: bool, queue: Channel<WinrtGattEvent>, halt: Option<Channel<()>> },
 }
 
 priv struct DelegateState {
@@ -1427,7 +1493,7 @@ priv unsafe fn handle_event(output: &EventOutput, sender: Raw, args: Raw): Resul
             }
             return Result.Err(BluetoothError.NativeUnavailable(format("Windows scan stopped ({status})")))
         }
-        EventOutput.Gatt { value, queue } => {
+        EventOutput.Gatt { value, queue, .. } => {
             if value {
                 if args.is_null() {
                     return Result.Err(BluetoothError.InvalidReply)
@@ -1452,7 +1518,12 @@ priv unsafe fn handle_event(output: &EventOutput, sender: Raw, args: Raw): Resul
 priv fn close_event_output(output: &EventOutput) {
     match *output {
         EventOutput.Advertisement { queue, .. } => queue.close(),
-        EventOutput.Gatt { queue, .. } => queue.close(),
+        EventOutput.Gatt { queue, halt, .. } => {
+            queue.close()
+            if let Option.Some(signal) = halt {
+                signal.close()
+            }
+        }
         _ => {}
     }
 }
@@ -1804,16 +1875,157 @@ priv unsafe fn connection_events(
     source: &Com,
     queue: &Channel<WinrtGattEvent>,
     faults: &Channel<BluetoothError>,
+    halt: Option<Channel<()>>,
 ): Result<Registration, BluetoothError> {
     register(
         source,
         16,
         delegate(
             IID_DELEGATE_CONNECTION,
-            EventOutput.Gatt { value: false, queue: (*queue).clone() },
+            EventOutput.Gatt { value: false, queue: (*queue).clone(), halt },
             (*faults).clone(),
         )?,
     )
+}
+
+// These COM objects never cross the MTA boundary. Both public subscription
+// styles share this lifetime and the same exact-once cleanup.
+priv struct NotificationRegistration {
+    characteristic: Com,
+    notify: Registration,
+    connection: Registration,
+    output: Channel<WinrtGattEvent>,
+    faults: Channel<BluetoothError>,
+    timeout_ms: u32,
+    configured: bool,
+}
+
+NotificationRegistration {
+    fn release(&mut self): Result<(), BluetoothError> {
+        // Close before unregister so racing final callbacks cannot queue more.
+        self.output.close()
+        let closed_link = self.connection.close()
+        let closed_notify = self.notify.close()
+        let cleared = if self.configured {
+            self.configured = false
+            unsafe { cccd(&self.characteristic, 0, expires(self.timeout_ms)) }
+        } else {
+            Result.Ok(())
+        }
+        closed_link?
+        closed_notify?
+        cleared
+    }
+
+    fn check_fault(&self): Result<(), BluetoothError> {
+        if let TryRecv.Value(why) = self.faults.try_recv() {
+            return Result.Err(why)
+        }
+        Result.Ok(())
+    }
+
+    fn close(&mut self): Result<(), BluetoothError> {
+        let released = self.release()
+        self.check_fault()?
+        released
+    }
+}
+
+NotificationRegistration : Drop {
+    fn drop(&mut self) {
+        let _ = self.close()
+    }
+}
+
+priv fn clone_halt(halt: &Option<Channel<()>>): Option<Channel<()>> {
+    match *halt {
+        Option.Some(channel) => Option.Some(channel.clone()),
+        Option.None => Option.None,
+    }
+}
+
+priv struct WinrtOwnedSubscription {
+    registration: NotificationRegistration,
+    halt: Channel<()>,
+    finished: Channel<Result<(), BluetoothError>>,
+}
+
+WinrtOwnedSubscription {
+    fn finish_watch(&mut self): Result<(), BluetoothError> {
+        self.halt.close()
+        let result = self.registration.close()
+        let _ = self.finished.try_send(result.clone())
+        self.finished.close()
+        result
+    }
+}
+
+WinrtDevice {
+    priv fn notification_registration(
+        &self,
+        service: u16,
+        characteristic: u16,
+        mode: WinrtWatchMode,
+        capacity: usize,
+        halt: Option<Channel<()>>,
+    ): Result<NotificationRegistration, BluetoothError> {
+        if capacity == 0 || capacity > 1024 {
+            return Result.Err(BluetoothError.InvalidInput)
+        }
+        let deadline = expires(self.timeout_ms)
+        let target = unsafe { self.character(service, characteristic, deadline) }?
+        let output = Channel<WinrtGattEvent>.bounded(capacity)
+        let faults = Channel<BluetoothError>.bounded(1)
+        let notify = unsafe {
+            register(
+                &target,
+                20,
+                delegate(
+                    IID_DELEGATE_VALUE,
+                    EventOutput.Gatt { value: true, queue: output.clone(), halt: clone_halt(&halt) },
+                    faults.clone(),
+                )?,
+            )?
+        }
+        let connection = unsafe { connection_events(&self.device.object, &output, &faults, halt) }?
+        let mut registration = NotificationRegistration {
+            characteristic: target,
+            notify,
+            connection,
+            output,
+            faults,
+            timeout_ms: self.timeout_ms,
+            configured: false,
+        }
+        let config: i32 = if let WinrtWatchMode.Indication = mode { 2 } else { 1 }
+        unsafe { cccd(&registration.characteristic, config, deadline) }?
+        registration.configured = true
+        Result.Ok(registration)
+    }
+
+    priv fn owned_notifications(
+        &self,
+        service: u16,
+        characteristic: u16,
+        mode: WinrtWatchMode,
+        capacity: usize,
+    ): Result<(WinrtOwnedSubscription, WinrtNotificationStream), BluetoothError> {
+        let halt = Channel<()>.bounded(1)
+        let finished = Channel<Result<(), BluetoothError>>.bounded(1)
+        let registration = self.notification_registration(
+            service,
+            characteristic,
+            mode,
+            capacity,
+            Option.Some(halt.clone()),
+        )?
+        let stream = WinrtNotificationStream {
+            output: registration.output.clone(),
+            halt: halt.clone(),
+            finished: finished.clone(),
+        }
+        Result.Ok((WinrtOwnedSubscription { registration, halt, finished }, stream))
+    }
 }
 
 WinrtDevice {
@@ -1841,7 +2053,7 @@ WinrtDevice {
         }
         let queue = Channel<WinrtGattEvent>.bounded(capacity)
         let faults = Channel<BluetoothError>.bounded(1)
-        let mut subscription = unsafe { connection_events(&self.device.object, &queue, &faults) }?
+        let mut subscription = unsafe { connection_events(&self.device.object, &queue, &faults, Option.None) }?
         let result = receive(&queue)
         queue.close()
         let closed = subscription.close()
@@ -1885,36 +2097,12 @@ WinrtDevice {
         capacity: usize,
         receive: F,
     ): Result<T, BluetoothError> {
-        if capacity == 0 || capacity > 1024 {
-            return Result.Err(BluetoothError.InvalidInput)
-        }
-        let deadline = expires(self.timeout_ms)
-        let target = unsafe { self.character(service, characteristic, deadline) }?
-        let queue = Channel<WinrtGattEvent>.bounded(capacity)
-        let faults = Channel<BluetoothError>.bounded(1)
-        let mut notify = unsafe {
-            register(
-                &target,
-                20,
-                delegate(IID_DELEGATE_VALUE, EventOutput.Gatt { value: true, queue: queue.clone() }, faults.clone())?,
-            )?
-        }
-        let mut connection = unsafe { connection_events(&self.device.object, &queue, &faults) }?
-        let config: i32 = if let WinrtWatchMode.Indication = mode { 2 } else { 1 }
-        unsafe { cccd(&target, config, deadline) }?
-        let result = receive(&queue)
-        // Close before unregister so racing final callbacks cannot queue more.
-        queue.close()
-        let close_connection = connection.close()
-        let close_notify = notify.close()
-        let clear = unsafe { cccd(&target, 0, expires(self.timeout_ms)) }
-        if let TryRecv.Value(why) = faults.try_recv() {
-            return Result.Err(why)
-        }
+        let mut registration = self.notification_registration(service, characteristic, mode, capacity, Option.None)?
+        let result = receive(&registration.output)
+        let closed = registration.release()
+        registration.check_fault()?
         let value = result?
-        close_connection?
-        close_notify?
-        clear?
+        closed?
         Result.Ok(value)
     }
 }
@@ -1938,10 +2126,11 @@ priv c fn winrt_fixture_link(raw: Raw, status: CPtr<i32>): i32 {
 test "WinRT delegates honor COM identity, ownership, and queue overflow" {
     let queue = Channel<WinrtGattEvent>.bounded(1)
     let faults = Channel<BluetoothError>.bounded(1)
+    let halt = Channel<()>.bounded(1)
     unsafe {
         let callback = delegate(
             IID_DELEGATE_CONNECTION,
-            EventOutput.Gatt { value: false, queue: queue.clone() },
+            EventOutput.Gatt { value: false, queue: queue.clone(), halt: Option.Some(halt.clone()) },
             faults.clone(),
         )?
         let unknown = as_interface(callback.value, IID_UNKNOWN)?
@@ -1958,6 +2147,7 @@ test "WinRT delegates honor COM identity, ownership, and queue overflow" {
         assert_eq(invoke(this, native, Raw.null()), 0)?
         assert_eq(invoke(this, native, Raw.null()), 0)?
         assert(queue.is_closed())?
+        assert(halt.is_closed())?
         if let Option.Some(WinrtGattEvent.Connection(up)) = queue.recv() {
             assert(up)?
         } else {
@@ -1987,7 +2177,7 @@ test "WinRT delegates can publish after their owner releases an independent COM 
     let address = unsafe {
         let owner = delegate(
             IID_DELEGATE_CONNECTION,
-            EventOutput.Gatt { value: false, queue: queue.clone() },
+            EventOutput.Gatt { value: false, queue: queue.clone(), halt: Option.None },
             faults.clone(),
         )?
         // The FFI test hands one newly retained native COM reference to a

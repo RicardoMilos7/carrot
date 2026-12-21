@@ -1,0 +1,197 @@
+name: Stage 3 native platforms
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/stage3-native.yml'
+      - '.github/actions/stage3-binding-abi/**'
+      - 'Cargo.*'
+      - 'rust-toolchain.toml'
+      - 'crates/**'
+      - 'std/**'
+      - 'packages/affinity/**'
+      - 'packages/bluetooth/**'
+      - 'packages/box2d/**'
+      - 'packages/cpu/**'
+      - 'packages/glfw/**'
+      - 'packages/miniaudio/**'
+      - 'packages/raylib/**'
+      - 'packages/sdl3/**'
+      - 'packages/usb/**'
+      - 'packages/zerocopy/**'
+      - 'tests/check_affinity*.py'
+      - 'tests/check_bluetooth.py'
+      - 'tests/check_cpu*.py'
+      - 'tests/check_miniaudio.py'
+      - 'tests/check_stage3_bindings.py'
+      - 'tests/check_stage3_headless_bindings.py'
+      - 'tests/check_usb.py'
+      - 'tests/check_zerocopy.py'
+      - 'tests/cpu/**'
+      - 'tests/stage3_bindings/**'
+      - 'tests/test_stage3_binding_guards.py'
+      - 'tests/usb_emulator_gate.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stage3-native-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    # Standard public runners only. Do not start a billable lane if the
+    # repository changes visibility. Unlike cross-target checks, run the
+    # generated program in the processor mode it is meant to verify.
+    if: github.event.repository.visibility == 'public'
+    name: Native ${{ matrix.platform }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            platform: Darwin
+            arch: x86_64
+            python-arch: x64
+            target: x86_64-apple-darwin
+            carrot: target/ci/carrot
+            affinity: macos-affinity-unsupported
+          - runner: windows-11-arm
+            platform: Windows
+            arch: aarch64
+            python-arch: arm64
+            target: aarch64-pc-windows-msvc
+            carrot: target/ci/carrot.exe
+            affinity: windows-hard-affinity
+    defaults:
+      run:
+        shell: bash
+    env:
+      STAGE3_CARROT: ${{ matrix.carrot }}
+      STAGE3_PLATFORM: ${{ matrix.platform }}
+      STAGE3_ARCH: ${{ matrix.arch }}
+      STAGE3_TARGET: ${{ matrix.target }}
+      STAGE3_AFFINITY: ${{ matrix.affinity }}
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          architecture: ${{ matrix.python-arch }}
+
+      - name: Restore native Rust build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          # Reuse the matching native CI/release cache rather than retaining
+          # a separate target tree for this workflow.
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: |
+            release-${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+
+      - name: Install native LLVM 23 on Intel macOS
+        if: runner.os == 'macOS'
+        run: |
+          brew install llvm@23
+          echo "LLVM_SYS_231_PREFIX=$(brew --prefix llvm@23)" >> "$GITHUB_ENV"
+          echo "$(brew --prefix llvm@23)/bin" >> "$GITHUB_PATH"
+
+      - name: Set up native ARM64 MSVC
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: arm64
+
+      - name: Install native LLVM 23 and select the ARM64 MSVC linker
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'llvm-arm64.tar.xz'
+          $url = 'https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/clang+llvm-23.1.7-aarch64-pc-windows-msvc.tar.xz'
+          curl.exe --fail --location --retry 4 --output $archive $url
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $llvm = Join-Path $env:RUNNER_TEMP 'carrot-llvm-arm64'
+          New-Item -ItemType Directory -Force $llvm | Out-Null
+          tar.exe -xf $archive -C $llvm --strip-components=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -LiteralPath $archive
+          if (!(Test-Path -LiteralPath (Join-Path $llvm 'lib/LLVM-C.lib') -PathType Leaf)) {
+            throw 'The native ARM64 LLVM import library is missing'
+          }
+          $linker = Join-Path $env:VCToolsInstallDir 'bin/Hostarm64/arm64/link.exe'
+          if (!(Test-Path -LiteralPath $linker -PathType Leaf)) {
+            throw 'The native ARM64 MSVC linker is missing'
+          }
+          "LLVM_SYS_231_PREFIX=$llvm" >> $env:GITHUB_ENV
+          "CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER=$linker" >> $env:GITHUB_ENV
+          (Join-Path $llvm 'bin') >> $env:GITHUB_PATH
+
+      - name: Build with the pinned native compiler
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustc -vV | tr -d '\r' | grep -Fx "host: $STAGE3_TARGET"
+          cargo build --locked --profile ci -p carrot_driver
+
+      - name: Compare native CPU discovery with the operating system
+        run: |
+          set -euo pipefail
+          args=(--carrot "$STAGE3_CARROT" --expect-platform "$STAGE3_PLATFORM" --expect-arch "$STAGE3_ARCH")
+          # The ARM64 runner may not expose an independent WMI physical core
+          # count. GetActiveProcessorCount and feature selectors still run.
+          if [ "$STAGE3_PLATFORM" = Darwin ]; then
+            args+=(--require-topology)
+          fi
+          python tests/check_cpu_acceptance.py
+          python tests/check_cpu.py "${args[@]}"
+          python tests/check_cpu.py "${args[@]}" --release
+
+      - name: Require positive native affinity evidence
+        run: |
+          set -euo pipefail
+          args=(--carrot "$STAGE3_CARROT" --expect-platform "$STAGE3_PLATFORM" --expect-arch "$STAGE3_ARCH")
+          args+=(--require "$STAGE3_AFFINITY")
+          if [ "$STAGE3_PLATFORM" = Windows ]; then
+            # One populated processor group is enough for these observations;
+            # multi-group and multi-node machines can run the stricter gates.
+            args+=(--require windows-process-groups --require windows-numa-topology)
+          fi
+          python tests/check_affinity_acceptance.py
+          python tests/check_affinity.py "${args[@]}"
+
+      - name: Verify native USB and Bluetooth fixtures without touching hardware
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          unset CARROT_TEST_USB BURDIN_TEST_USB CARROT_TEST_USB_EMULATOR
+          unset CARROT_TEST_BLUETOOTH BURDIN_TEST_BLUETOOTH CARROT_TEST_BLUETOOTH_VHCI
+          unset CARROT_TEST_BLUETOOTH_VHCI_BUS CARROT_TEST_BLUETOOTH_VHCI_DAEMON_PID
+          python tests/check_usb.py --carrot "$STAGE3_CARROT"
+          python tests/check_bluetooth.py --carrot "$STAGE3_CARROT"
+          python tests/check_bluetooth.py --carrot "$STAGE3_CARROT" --release
+
+      - name: Verify native file-range and loopback transfers
+        timeout-minutes: 10
+        run: python tests/check_zerocopy.py --carrot "$STAGE3_CARROT"
+
+      - name: Compare miniaudio layouts and run the native Null device
+        timeout-minutes: 12
+        run: python tests/check_miniaudio.py --carrot "$STAGE3_CARROT"
+
+      - name: Compare pinned layouts and run headless Box2D and GLFW
+        uses: ./.github/actions/stage3-binding-abi
+        with:
+          carrot: ${{ matrix.carrot }}
+          expect-arch: ${{ matrix.arch }}
+          runtime: "true"

@@ -1,6 +1,10 @@
 // Exercise the exact native streaming queue and callback without a device.
 #include "../native/bridge.c"
 #include <assert.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdbool.h>
+#include <unistd.h>
 
 // Compare varied read/write sizes against a shifting FIFO model that does
 // not share the ring's cursor or wraparound arithmetic.
@@ -41,6 +45,87 @@ static void check_model(uint32_t capacity) {
         assert(cma_stream_queued(&stream) == model_frames);
         assert(cma_stream_underrun(&stream) == expected_underrun);
     }
+    ma_pcm_rb_uninit(&stream.ring);
+}
+
+enum { CONCURRENT_FRAMES = 32768, CONCURRENT_CHUNK = 13 };
+
+typedef struct {
+    cma_stream *stream;
+    atomic_bool reader_primed;
+} concurrent_probe;
+
+static void *read_from_callback(void *user) {
+    concurrent_probe *probe = user;
+    cma_stream *stream = probe->stream;
+    ma_device fake = {0};
+    fake.pUserData = stream;
+
+    // Prime the test with a deterministic underrun before the writer starts.
+    float silent_frame[2] = {-999, -999};
+    cma_stream_callback(&fake, silent_frame, NULL, 1);
+    assert(silent_frame[0] == 0 && silent_frame[1] == 0);
+    atomic_store_explicit(&probe->reader_primed, true, memory_order_release);
+
+    unsigned next = 1;
+    uint64_t silence = 1;
+    for (unsigned round = 0; next <= CONCURRENT_FRAMES; ++round) {
+        const uint32_t demand = 1 + (round % CONCURRENT_CHUNK);
+        float output[2 * CONCURRENT_CHUNK];
+        for (size_t i = 0; i < 2 * CONCURRENT_CHUNK; ++i) output[i] = -999;
+        cma_stream_callback(&fake, output, NULL, demand);
+
+        bool tail_is_silent = false;
+        for (size_t i = 0; i < demand; ++i) {
+            if (output[2 * i] == 0) {
+                assert(output[2 * i + 1] == 0);
+                tail_is_silent = true;
+                ++silence;
+            } else {
+                assert(!tail_is_silent && next <= CONCURRENT_FRAMES);
+                assert(output[2 * i] == (float)next && output[2 * i + 1] == -(float)next);
+                ++next;
+            }
+        }
+        for (size_t i = demand * 2; i < 2 * CONCURRENT_CHUNK; ++i) assert(output[i] == -999);
+        if (tail_is_silent) sched_yield();
+    }
+    assert(cma_stream_underrun(stream) == silence);
+    return NULL;
+}
+
+// Let actual producer and callback threads contend on a small ring. The
+// sequence checks for lost/reordered/duplicated frames without using the
+// ring's own cursors as an oracle. No audio device is needed.
+static void check_concurrent_callback(void) {
+    cma_stream stream = {0};
+    stream.channels = 2;
+    atomic_init(&stream.underrun, 0);
+    assert(ma_pcm_rb_init(ma_format_f32, 2, 17, NULL, NULL, &stream.ring) == MA_SUCCESS);
+
+    concurrent_probe probe = {&stream, false};
+    // Bound a stalled regression; the successful test never waits on the alarm.
+    alarm(30);
+    pthread_t reader;
+    assert(pthread_create(&reader, NULL, read_from_callback, &probe) == 0);
+    while (!atomic_load_explicit(&probe.reader_primed, memory_order_acquire)) sched_yield();
+    for (unsigned next = 1, round = 0; next <= CONCURRENT_FRAMES; ++round) {
+        uint32_t offer = 1 + (round % CONCURRENT_CHUNK);
+        if (offer > CONCURRENT_FRAMES + 1 - next) offer = CONCURRENT_FRAMES + 1 - next;
+        float samples[2 * CONCURRENT_CHUNK];
+        for (size_t i = 0; i < offer; ++i) {
+            samples[2 * i] = (float)(next + i);
+            samples[2 * i + 1] = -samples[2 * i];
+        }
+        uint32_t written = 0;
+        assert(cma_stream_write(&stream, samples, offer, &written) == MA_SUCCESS);
+        assert(written <= offer);
+        next += written;
+        if (written == 0) sched_yield();
+    }
+    assert(pthread_join(reader, NULL) == 0);
+    alarm(0);
+    assert(cma_stream_queued(&stream) == 0);
     ma_pcm_rb_uninit(&stream.ring);
 }
 
@@ -85,5 +170,6 @@ int main(void) {
     check_model(1);
     check_model(8);
     check_model(17);
+    check_concurrent_callback();
     return 0;
 }

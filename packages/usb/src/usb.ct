@@ -1,6 +1,10 @@
 //! USB descriptor parsing and owned, synchronous libusb 1.0 handles.
 priv use std.dylib.Library
 priv use std.target.{Os, os}
+
+priv use features
+priv use libusb_linked.linked_address
+priv use libusb_raw.libusb_device_descriptor
 use hotplug.{HotplugEvent, HotplugOptions, HotplugWatcher}
 use isochronous.{IsoBatch, IsoPacket, IsoRead, IsoStatus}
 priv use isochronous.{IsoApi, iso_api}
@@ -433,15 +437,25 @@ priv struct Symbols : Copy {
     interrupt: TransferFn,
 }
 
-priv unsafe fn symbol(library: &Library, name: str): Result<CPtr<CVoid>, UsbError> {
-    let found = library.symbol(name).map_err(|why| UsbError.MissingLibrary(format("{why}")))?
+// The dynamic provider keeps its checked library loaded until native exit.
+// A linked provider instead borrows the program's lifetime.
+priv enum Provider {
+    Dynamic(Library),
+    Linked,
+}
+
+priv unsafe fn symbol(provider: &Provider, name: str): Result<CPtr<CVoid>, UsbError> {
+    let found = match *provider {
+        Provider.Dynamic(library) => library.symbol(name).map_err(|why| UsbError.MissingLibrary(format("{why}")))?,
+        Provider.Linked => linked_address(name),
+    }
     if found.is_null() {
         return Result.Err(UsbError.MissingLibrary(name.to_string()))
     }
     Result.Ok(found)
 }
 
-priv unsafe fn load_symbols(lib: &Library): Result<Symbols, UsbError> {
+priv unsafe fn load_symbols(lib: &Provider): Result<Symbols, UsbError> {
     Result.Ok(Symbols {
         init: symbol(lib, "libusb_init")? as c fn(CPtr<CPtr<CVoid>>): i32,
         exit: symbol(lib, "libusb_exit")? as c fn(CPtr<CVoid>),
@@ -512,7 +526,7 @@ DeviceList : Drop {
     }
 }
 
-/// Owns a libusb context and its library.
+/// Owns a libusb context and keeps its provider available.
 ///
 /// ```
 /// # use usb
@@ -521,8 +535,8 @@ DeviceList : Drop {
 /// }
 /// ```
 struct Context {
-    // Drop the context before letting its library unload.
-    priv library: Library,
+    // Drop the context before letting the dynamic library unload.
+    priv provider: Provider,
     priv symbols: Symbols,
     priv iso: Option<IsoApi>,
     priv drivers: Option<DriverApi>,
@@ -537,8 +551,8 @@ Context : Drop {
 }
 
 Context {
-    /// Load libusb by its system library basename. There is no build-time
-    /// libusb dependency; a missing backend is reported at open time.
+    /// Open with system libusb. The default loads by basename; the opt-in
+    /// `linked` feature uses the library resolved by the native linker.
     ///
     /// ```
     /// # use usb
@@ -550,6 +564,9 @@ Context {
         if os != Os.Linux && os != Os.MacOs && os != Os.Windows {
             return Result.Err(UsbError.Unsupported)
         }
+        if features.linked {
+            return Context.start(Provider.Linked)
+        }
         let name = if os == Os.Linux {
             "libusb-1.0.so.0"
         } else if os == Os.MacOs {
@@ -558,7 +575,7 @@ Context {
             "libusb-1.0.dll"
         }
         let library = Library.open_system(name).map_err(|why| UsbError.MissingLibrary(format("{why}")))?
-        Context.start(library)
+        Context.start(Provider.Dynamic(library))
     }
 
     /// Use a caller-chosen absolute libusb path instead of system lookup.
@@ -575,12 +592,12 @@ Context {
             return Result.Err(UsbError.Unsupported)
         }
         let library = Library.open(path).map_err(|why| UsbError.MissingLibrary(format("{why}")))?
-        Context.start(library)
+        Context.start(Provider.Dynamic(library))
     }
 
-    priv fn start(library: Library): Result<Context, UsbError> {
+    priv fn start(provider: Provider): Result<Context, UsbError> {
         unsafe {
-            let symbols = load_symbols(&library)?
+            let symbols = load_symbols(&provider)?
             let mut pointer = CPtr<CVoid>.null()
             let status = (symbols.init)((&mut pointer) as CPtr<CPtr<CVoid>>)
             if status < 0 {
@@ -589,10 +606,10 @@ Context {
             if pointer.is_null() {
                 return Result.Err(UsbError.System(-99))
             }
-            let iso = iso_api(&library)
-            let drivers = driver_api(&library)
-            let ports = symbol(&library, "libusb_get_port_numbers").ok().map(|address| address as PortsFn)
-            Result.Ok(Context { library, symbols, iso, drivers, ports, pointer })
+            let iso = iso_api(&provider)
+            let drivers = driver_api(&provider)
+            let ports = symbol(&provider, "libusb_get_port_numbers").ok().map(|address| address as PortsFn)
+            Result.Ok(Context { provider, symbols, iso, drivers, ports, pointer })
         }
     }
 
@@ -1216,6 +1233,17 @@ priv fn read_result(bytes: List<u8>, count: i32): Result<List<u8>, UsbError> {
     let length = count_result(count, out.len())?
     out.truncate(length)
     Result.Ok(out)
+}
+
+test "safe USB device descriptor matches every generated ABI field" {
+    assert_eq(DeviceDescriptor.size(), libusb_device_descriptor.size())?
+    assert_eq(DeviceDescriptor.align(), libusb_device_descriptor.align())?
+    assert_eq(DeviceDescriptor.fields.len(), libusb_device_descriptor.fields.len())?
+    for field in DeviceDescriptor.fields {
+        let native = libusb_device_descriptor.fields[field.index]
+        assert_eq(field.offset, native.offset)?
+        assert_eq(field.type_name, native.type_name)?
+    }
 }
 
 test "USB device and configuration descriptors preserve little-endian IDs" {

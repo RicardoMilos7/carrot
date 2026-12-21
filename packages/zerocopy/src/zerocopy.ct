@@ -2,7 +2,7 @@
 priv use std.dylib.Library
 priv use std.fs.File
 priv use std.net.TcpStream
-priv use std.reactor.{Interest, wait_ready}
+priv use std.reactor.{Interest, run_blocking, wait_ready}
 priv use std.target.{Os, os}
 priv use std.time.{Duration, Instant}
 
@@ -116,13 +116,23 @@ fn copy_range_with_kernel(
     if length == 0 {
         return Result.Ok(Transfer { bytes: 0, zero_copy: false })
     }
-    if os == Os.Windows {
-        if kernel && try_windows_extents(source, source_offset, dest, dest_offset, length)? {
-            return Result.Ok(Transfer { bytes: length, zero_copy: true })
-        }
+    let copied = if os == Os.Windows && kernel {
+        try_windows_extents(&*source, source_offset, dest, dest_offset, length)
+    } else {
+        0
     }
-    let (bytes, zero_copy) = source.copy_range_to(source_offset, dest, dest_offset, length, kernel)?
-    Result.Ok(Transfer { bytes, zero_copy })
+    if copied == length {
+        return Result.Ok(Transfer { bytes: copied, zero_copy: true })
+    }
+    let (tail, zero_copy) = source.copy_range_to(
+        source_offset + copied,
+        dest,
+        dest_offset + copied,
+        length - copied,
+        kernel,
+    )?
+    // A native prefix followed by no bytes at EOF is still fully native.
+    Result.Ok(Transfer { bytes: copied + tail, zero_copy: zero_copy || (copied > 0 && tail == 0) })
 }
 
 c {
@@ -151,7 +161,8 @@ c {
         flags: usize,
     ): i32
     priv fn fclonefileat(fd: i32, dirfd: i32, dest: CPtr<CChar>, flags: u32): i32
-    priv blocking fn fcopyfile(input: i32, output: i32, state: CPtr<CVoid>, flags: u32): i32
+    // Both this and std.fs.copy_file run on the helper pool explicitly.
+    priv fn fcopyfile(input: i32, output: i32, state: CPtr<u8>, flags: u32): i32
     priv fn __error(): CPtr<i32>
 }
 
@@ -211,9 +222,8 @@ priv fn darwin_clone_open_file(input: &File, source: str, dest: str, size: u64):
 /// clone first; a filesystem that declines it and other hosts use a bounded
 /// buffered copy. The source must not change during the call. This copies
 /// content, not permissions or other metadata. An existing destination is
-/// never replaced, and a failure may leave partial output. The native clone
-/// can block the caller on filesystem work; pass `false` to
-/// `clone_file_with_kernel` when only task-safe file I/O is acceptable.
+/// never replaced, and a failure may leave partial output. In a task, the
+/// native attempt and the buffered fallback run together on an I/O helper.
 ///
 /// ```
 /// # use zerocopy
@@ -264,7 +274,7 @@ fn clone_file_allowing_metadata(source: str, dest: str): Result<Transfer, IoErro
     clone_file_impl(source, dest, true, darwin_clone_open_file)
 }
 
-priv fn clone_file_impl<F: FnOnce(&File, str, str, u64): Result<Option<Transfer>, IoError>>(
+priv fn clone_file_impl<F: FnOnce(&File, str, str, u64): Result<Option<Transfer>, IoError> + Send>(
     source: str,
     dest: str,
     kernel: bool,
@@ -273,12 +283,28 @@ priv fn clone_file_impl<F: FnOnce(&File, str, str, u64): Result<Option<Transfer>
     if source.is_empty() || dest.is_empty() || source.contains("\0") || dest.contains("\0") {
         return Result.Err(IoError.InvalidInput)
     }
+    let from = source.to_string()
+    let to = dest.to_string()
+    run_blocking(|| clone_file_on_helper(from.as_str(), to.as_str(), kernel, native))
+}
+
+priv fn clone_file_on_helper<F: FnOnce(&File, str, str, u64): Result<Option<Transfer>, IoError>>(
+    source: str,
+    dest: str,
+    kernel: bool,
+    native: F,
+): Result<Transfer, IoError> {
     let before = std.fs.metadata(source)?
     if !before.is_file() {
         return Result.Err(IoError.InvalidInput)
     }
     validate_range(0, before.size)?
     let mut input = File.open(source)?
+    // Validate the opened object as well, so a non-regular file replacing
+    // the path before the open can never reach a native clone operation.
+    if __file_size(input.as_raw_fd() as i32).ok() != Option.Some(before.size as i64) {
+        return Result.Err(IoError.InvalidInput)
+    }
     if let Option.Some(cloned) = native(&input, source, dest, before.size)? {
         return Result.Ok(cloned)
     }
@@ -298,7 +324,7 @@ priv fn clone_file_impl<F: FnOnce(&File, str, str, u64): Result<Option<Transfer>
     }
     if os == Os.Windows {
         if kernel && windows_extents.eligible(0, 0, before.size) && output.set_len(before.size).is_ok() {
-            if try_windows_extents(&mut input, 0, &mut output, 0, before.size)? {
+            if try_windows_extents(&input, 0, &mut output, 0, before.size) == before.size {
                 output.close()?
                 return Result.Ok(Transfer { bytes: before.size, zero_copy: true })
             }
@@ -532,7 +558,7 @@ priv type DarwinSend = c fn(i32, i32, i64, CPtr<i64>, CPtr<CVoid>, i32): i32
 
 priv struct DarwinSendApi {
     _library: Library,
-    call: DarwinSend,
+    address: usize,
 }
 
 priv fn open_darwin_send(): Option<DarwinSendApi> {
@@ -542,7 +568,7 @@ priv fn open_darwin_send(): Option<DarwinSendApi> {
                 if !address.is_null() {
                     // Linux exports a function with the same name but a
                     // different ABI; the dynamic lookup is Darwin-only.
-                    return Option.Some(DarwinSendApi { _library: library, call: address as DarwinSend })
+                    return Option.Some(DarwinSendApi { _library: library, address: address as usize })
                 }
             }
         }
@@ -551,19 +577,49 @@ priv fn open_darwin_send(): Option<DarwinSendApi> {
 }
 
 DarwinSendApi {
-    priv fn send(&self, socket: i32, file: i32, offset: u64, count: usize): NativeSend {
-        let mut length = count as i64
-        let status = unsafe { (self.call)(file, socket, offset as i64, (&mut length) as CPtr<i64>, CPtr.null(), 0) }
-        let code = if status == 0 { 0 } else { unsafe { *__error() } }
-        checked_darwin_send(count, code, length)
+    priv fn send(&self, socket: i32, file: i32, offset: u64, count: usize, deadlines: SendDeadlines): Result<
+        NativeSend,
+        IoError,
+    > {
+        // This is a process-wide libSystem code address, not a pointer to
+        // caller-local storage. Keep the loader handle owned by the caller
+        // until the helper rejoins. SO_NOSIGPIPE is already set on this socket.
+        let address = self.address
+        run_send_attempt(deadlines, || {
+            let mut length = count as i64
+            unsafe {
+                let call = (address as CPtr<CVoid>) as DarwinSend
+                let status = call(file, socket, offset as i64, (&mut length) as CPtr<i64>, CPtr.null(), 0)
+                let code = if status == 0 { 0 } else { *__error() }
+                checked_darwin_send(count, code, length)
+            }
+        })
     }
 }
 
-priv fn linux_file_send(socket: i32, file: i32, offset: u64, count: usize): NativeSend {
-    match linux_send_one(socket, file, offset, count) {
-        Result.Ok(bytes) => NativeSend { bytes, code: 0 },
-        Result.Err(code) => NativeSend { bytes: 0, code },
-    }
+priv fn run_send_attempt<F: FnOnce(): NativeSend + Send>(deadlines: SendDeadlines, attempt: F): Result<
+    NativeSend,
+    IoError,
+> {
+    run_blocking(||: Result<NativeSend, IoError> {
+        // Queue time counts against the original deadlines. Once a regular-
+        // file syscall has started, it must finish before the owners can be
+        // released or the caller can decide whether to retry.
+        let _ = deadlines.remaining()?
+        Result.Ok(attempt())
+    })
+}
+
+priv fn linux_file_send(socket: i32, file: i32, offset: u64, count: usize, deadlines: SendDeadlines): Result<
+    NativeSend,
+    IoError,
+> {
+    run_send_attempt(deadlines, || {
+        match linux_send_one(socket, file, offset, count) {
+            Result.Ok(bytes) => NativeSend { bytes, code: 0 },
+            Result.Err(code) => NativeSend { bytes: 0, code },
+        }
+    })
 }
 
 priv fn sendfile_remaining(started: Instant, limit: Duration): Result<Duration, IoError> {
@@ -578,26 +634,26 @@ priv fn sendfile_remaining(started: Instant, limit: Duration): Result<Duration, 
     Result.Ok(limit.saturating_sub(elapsed))
 }
 
-priv fn sendfile_wait(
-    fd: i64,
+priv struct SendDeadlines : Copy {
     started: Instant,
     timeout: Option<Duration>,
     write_started: Instant,
     write_timeout: Option<Duration>,
-): Result<(), IoError> {
-    let transfer_left = match timeout {
-        Option.Some(duration) => Option.Some(sendfile_remaining(started, duration)?),
-        Option.None => Option.None,
+}
+
+SendDeadlines {
+    priv fn remaining(&self): Result<Option<Duration>, IoError> {
+        let transfer_left = match self.timeout {
+            Option.Some(duration) => Option.Some(sendfile_remaining(self.started, duration)?),
+            Option.None => Option.None,
+        }
+        if let Option.Some(limit) = self.write_timeout {
+            let write_left = sendfile_remaining(self.write_started, limit)?
+            let cap = (transfer_left orelse write_left).as_nanos()
+            return Result.Ok(Option.Some(Duration.from_nanos(write_left.as_nanos().min(cap))))
+        }
+        Result.Ok(transfer_left)
     }
-    let left = if let Option.Some(limit) = write_timeout {
-        let write_left = sendfile_remaining(write_started, limit)?
-        let cap = (transfer_left orelse write_left).as_nanos()
-        Option.Some(Duration.from_nanos(write_left.as_nanos().min(cap)))
-    } else {
-        transfer_left
-    }
-    let _ = wait_ready(fd, Interest.Writable, left)?
-    Result.Ok(())
 }
 
 /// Prefer native sendfile on Linux/macOS or overlapped TransmitFile on
@@ -607,8 +663,9 @@ priv fn sendfile_wait(
 /// stream's configured per-write timeout applies to both routes.
 /// Close the Windows stream after a TransmitFile timeout; bytes might already
 /// have been sent, so restarting on the same connection is unsafe.
-/// Native disk work can still block the current OS thread; choose the
-/// portable `send_file_portable` when task-safe disk reads are required.
+/// On Linux and macOS, a task parks for each native attempt. An
+/// already-running sendfile syscall cannot be canceled while waiting on
+/// disk. Linux does not fall back after sending bytes.
 ///
 /// ```
 /// # use zerocopy
@@ -638,41 +695,71 @@ fn send_file_kernel(
     if os == Os.MacOs {
         if let Option.Some(api) = open_darwin_send() {
             darwin_no_sigpipe(socket.as_raw_fd() as i32)?
-            return send_file_native(socket, file, offset, length, started, timeout, |out, input, cursor, count| {
-                api.send(out, input, cursor, count)
-            })
+            return send_file_native(
+                socket,
+                file,
+                offset,
+                length,
+                started,
+                timeout,
+                NativeSendPath.Darwin,
+                |out, input, cursor, count, deadlines| api.send(out, input, cursor, count, deadlines),
+            )
         }
         return send_file_buffered(socket, file, offset, length, started, timeout)
     }
     if os == Os.Linux {
-        return send_file_native(socket, file, offset, length, started, timeout, linux_file_send)
+        return send_file_native(socket, file, offset, length, started, timeout, NativeSendPath.Linux, linux_file_send)
     }
     send_file_buffered(socket, file, offset, length, started, timeout)
 }
 
-priv fn send_file_native<F: FnMut(i32, i32, u64, usize): NativeSend>(
+priv enum NativeSendPath : Copy, Eq {
+    Linux,
+    Darwin,
+}
+
+NativeSendPath {
+    priv fn would_block(self, code: i32): bool {
+        code == (if self == NativeSendPath.Darwin { 35 } else { 11 })
+    }
+
+    priv fn unsupported(self, code: i32): bool {
+        if self == NativeSendPath.Darwin {
+            code == 45 || code == 78 || code == 102
+        } else {
+            code == 22 || code == 38 || code == 95
+        }
+    }
+}
+
+priv fn send_file_native<F: FnMut(i32, i32, u64, usize, SendDeadlines): Result<NativeSend, IoError>>(
     socket: &mut TcpStream,
     file: &mut File,
     offset: u64,
     length: u64,
     started: Instant,
     timeout: Option<Duration>,
+    path: NativeSendPath,
     native: F,
 ): Result<Transfer, IoError> {
     let mut call = native
+    // The exclusive owners stay borrowed until all native attempts and
+    // readiness waits have finished. Each helper receives copied descriptor
+    // values and joins before this call can return.
     let socket_fd = socket.as_raw_fd()
     let file_fd = file.as_raw_fd()
     let write_timeout = socket.configured_write_timeout()
-    let mut write_started = started
+    let mut deadlines = SendDeadlines { started, timeout, write_started: started, write_timeout }
     let mut sent: u64 = 0
     while sent < length {
         // Zero means "through EOF" to Darwin, so never call with zero.
         let count = (length - sent).min(1 << 20) as usize
-        let progress = call(socket_fd as i32, file_fd as i32, offset + sent, count)
+        let progress = call(socket_fd as i32, file_fd as i32, offset + sent, count, deadlines)?
         sent += progress.bytes as u64
         if progress.bytes > 0 && write_timeout.is_some() {
             // As with TcpStream.write, success starts a fresh per-write limit.
-            write_started = Instant.now()
+            deadlines.write_started = Instant.now()
         }
         if progress.code == 0 {
             if progress.bytes == 0 {
@@ -681,12 +768,16 @@ priv fn send_file_native<F: FnMut(i32, i32, u64, usize): NativeSend>(
         } else if progress.code == 4 {
             // On Darwin, EINTR may also have advanced the stream. Retrying
             // from the original position would replay bytes on the socket.
-        } else if progress.code == (if os == Os.MacOs { 35 } else { 11 }) {
+        } else if path.would_block(progress.code) {
             if sent < length {
-                sendfile_wait(socket_fd, started, timeout, write_started, write_timeout)?
+                let _ = wait_ready(socket_fd, Interest.Writable, deadlines.remaining()?)?
             }
-        } else if (os == Os.Linux && (progress.code == 22 || progress.code == 38 || progress.code == 95))
-            || (os == Os.MacOs && (progress.code == 45 || progress.code == 78 || progress.code == 102)) {
+        } else if path.unsupported(progress.code) {
+            if path == NativeSendPath.Linux && sent > 0 {
+                // Report the error once the stream has observed a native
+                // prefix; fallback is only for initial capability detection.
+                return Result.Err(sendfile_error(progress.code))
+            }
             let remaining = send_file_buffered(socket, file, offset + sent, length - sent, started, timeout)?
             return Result.Ok(Transfer { bytes: sent + remaining.bytes, zero_copy: false })
         } else {
@@ -1345,7 +1436,7 @@ test "pipe EOF and EPIPE preserve the process" {
 
 /// Transfer an explicit regular-file range into a Linux pipe. Does not
 /// change the file cursor. The pipe side is nonblocking, so a full pipe
-/// returns WouldBlock. The filesystem itself may block the caller.
+/// returns WouldBlock. In a task, file I/O runs on the helper pool.
 ///
 /// ```
 /// # use zerocopy
@@ -1358,10 +1449,10 @@ fn splice_from_file(from: &mut File, offset: u64, to: &mut PipeWriter, count: us
         validate_range(offset, count as u64)?
         let input = from.as_raw_fd() as i32
         let output = to.fd
-        moved(linux_no_sigpipe(|| {
+        moved(run_blocking(|| linux_no_sigpipe(|| {
                 let mut cursor = offset as i64
                 unsafe { native_splice(input, (&mut cursor) as CPtr<i64>, output, CPtr.null(), count, 2) }
-            }))
+            })))
     } else {
         Result.Err(unsupported_pipe())
     }
@@ -1369,7 +1460,7 @@ fn splice_from_file(from: &mut File, offset: u64, to: &mut PipeWriter, count: us
 
 /// Transfer pipe data into a regular file at an explicit offset. The
 /// destination must not use append mode; the file cursor is unchanged.
-/// The pipe side is nonblocking, but filesystem work can block the caller.
+/// The pipe side is nonblocking; file I/O in a task runs on the helper pool.
 ///
 /// ```
 /// # use zerocopy
@@ -1382,10 +1473,10 @@ fn splice_to_file(from: &mut PipeReader, to: &mut File, offset: u64, count: usiz
         validate_range(offset, count as u64)?
         let input = from.fd
         let output = to.as_raw_fd() as i32
-        moved(linux_no_sigpipe(|| {
+        moved(run_blocking(|| linux_no_sigpipe(|| {
                 let mut cursor = offset as i64
                 unsafe { native_splice(input, CPtr.null(), output, (&mut cursor) as CPtr<i64>, count, 2) }
-            }))
+            })))
     } else {
         Result.Err(unsupported_pipe())
     }
@@ -1459,6 +1550,33 @@ test "Linux splice preserves file offsets and crosses a loopback socket" {
     }
 }
 
+test "a task splices file ranges without changing positions or waiting on an empty pipe" {
+    if os == Os.Linux {
+        task.set_workers(1)
+        let dir = tempfile.TempDir.new()?
+        let input = dir.join("source")
+        let output = dir.join("destination")
+        write_file(input.as_str(), "prefix:body")?
+        let mut source = File.open(input.as_str())?
+        let mut dest = File.create(output.as_str())?
+        dest.write_all("......".as_bytes())?
+        let _ = source.seek(SeekFrom.Start(1))?
+        let mut pipe = Pipe.new()?
+        task
+            .spawn(|| {
+                let failure = splice_to_file(&mut pipe.reader, &mut dest, 1, 4).err().unwrap()
+                assert_eq(failure.kind(), IoErrorKind.WouldBlock)
+                assert_eq(splice_from_file(&mut source, 7, &mut pipe.writer, 4).unwrap().bytes, 4)
+                assert_eq(splice_to_file(&mut pipe.reader, &mut dest, 1, 4).unwrap().bytes, 4)
+                assert_eq(source.seek(SeekFrom.Current(0)).unwrap(), 1)
+                assert_eq(dest.seek(SeekFrom.Current(0)).unwrap(), 6)
+                dest.close().unwrap()
+            })
+            .join()
+        assert_eq(read_to_string(output.as_str())?.as_str(), ".body.")?
+    }
+}
+
 test "clone policy falls back on Darwin capability and cross-volume errors only" {
     let dir = tempfile.TempDir.new()?
     let input = dir.join("input")
@@ -1500,6 +1618,31 @@ test "metadata opt-in never replaces an existing destination" {
     assert_eq(read_to_string(output.as_str())?.as_str(), "carrot")?
     assert(clone_file_allowing_metadata(dir.path(), empty.as_str()).err().unwrap().kind() == IoErrorKind.InvalidInput)?
     assert(!std.fs.exists(empty.as_str()))?
+}
+
+test "a task can clone with native and portable policies without replacing a path" {
+    task.set_workers(1)
+    let dir = tempfile.TempDir.new()?
+    let input = dir.join("source")
+    let native = dir.join("native")
+    let portable = dir.join("portable")
+    write_file(input.as_str(), "original")?
+    let task_input = input.clone()
+    let task_native = native.clone()
+    let task_portable = portable.clone()
+    let (native_result, portable_result) = task
+        .spawn(|| {
+            let native_result = clone_file(task_input.as_str(), task_native.as_str()).unwrap()
+            let portable_result = clone_file_with_kernel(task_input.as_str(), task_portable.as_str(), false).unwrap()
+            assert(clone_file(task_input.as_str(), task_portable.as_str()).is_err())
+            (native_result, portable_result)
+        })
+        .join()
+    assert_eq(native_result.bytes, 8)?
+    assert_eq(portable_result, Transfer { bytes: 8, zero_copy: false })?
+    write_file(native.as_str(), "modified")?
+    assert_eq(read_to_string(input.as_str())?.as_str(), "original")?
+    assert_eq(read_to_string(portable.as_str())?.as_str(), "original")?
 }
 
 c {
@@ -1564,8 +1707,8 @@ test "Darwin sendfile reports partial progress with EINTR and EAGAIN" {
     assert_eq(checked_darwin_send(4096, 0, -1), NativeSend { bytes: 0, code: 5 })?
 }
 
-test "partial native sends advance the cursor before retry and fallback" {
-    if os == Os.Linux || os == Os.MacOs {
+test "partial Darwin sends advance the cursor before retry and exact-tail fallback" {
+    if os == Os.MacOs || os == Os.Linux {
         let temp = tempfile.TempDir.new()?
         let path = temp.join("file")
         write_file(path.as_str(), "0123456789")?
@@ -1582,19 +1725,20 @@ test "partial native sends advance the cursor before retry and fallback" {
             9,
             Instant.now(),
             Option.Some(Duration.from_secs(1)),
-            |_, _, position, requested| {
-                if position == 1 {
-                    check_eq(&requested, &9)
-                    return NativeSend { bytes: 2, code: 4 }
-                }
-                if position == 3 {
-                    check_eq(&requested, &7)
-                    return NativeSend { bytes: 2, code: if os == Os.MacOs { 35 } else { 11 } }
-                }
-                check_eq(&position, &5)
-                check_eq(&requested, &5)
-                NativeSend { bytes: 0, code: if os == Os.MacOs { 45 } else { 95 } }
-            },
+            NativeSendPath.Darwin,
+            |_, _, position, requested, deadlines| { run_send_attempt(deadlines, || {
+                    if position == 1 {
+                        assert_eq(requested, 9)
+                        return checked_darwin_send(requested, 4, 2)
+                    }
+                    if position == 3 {
+                        assert_eq(requested, 7)
+                        return checked_darwin_send(requested, 35, 2)
+                    }
+                    assert_eq(position, 5)
+                    assert_eq(requested, 5)
+                    checked_darwin_send(requested, 45, 5)
+                }) },
         )?
         assert_eq(sent, Transfer { bytes: 9, zero_copy: false })?
         let mut data = List<u8>.new()
@@ -1604,8 +1748,8 @@ test "partial native sends advance the cursor before retry and fallback" {
     }
 }
 
-test "native sendfile fallback keeps the deadline and does not send an expired tail" {
-    if os == Os.Linux || os == Os.MacOs {
+test "Darwin sendfile fallback keeps the deadline and does not send an expired tail" {
+    if os == Os.MacOs || os == Os.Linux {
         let temp = tempfile.TempDir.new()?
         let path = temp.join("file")
         write_file(path.as_str(), "0123456789")?
@@ -1622,7 +1766,8 @@ test "native sendfile fallback keeps the deadline and does not send an expired t
             9,
             Instant.now(),
             Option.Some(Duration.from_nanos(0)),
-            |_, _, _, _| NativeSend { bytes: 4, code: if os == Os.MacOs { 45 } else { 95 } },
+            NativeSendPath.Darwin,
+            |_, _, _, _, _| Result.Ok(NativeSend { bytes: 4, code: 45 }),
         )
         assert_eq(outcome.err().unwrap().kind(), IoErrorKind.TimedOut)?
         assert_eq(file.seek(SeekFrom.Current(0))?, 2)?
@@ -1633,6 +1778,128 @@ test "native sendfile fallback keeps the deadline and does not send an expired t
         let mut data = List<u8>.new()
         incoming.read_exact(&mut data, 1)?
         assert_eq(data.to_text()?.as_str(), "!")?
+    }
+}
+
+test "sendfile parks the only worker and preserves partial status on a simulated disk stall" {
+    if os == Os.Linux || os == Os.MacOs {
+        task.set_workers(1)
+        let entered = Shared.new(atomic.AtomicBool.new(false))
+        let released = Shared.new(atomic.AtomicBool.new(false))
+        let helper_entered = entered.clone()
+        let helper_released = released.clone()
+        let sender = task.spawn(|| {
+            let started = Instant.now()
+            let deadlines = SendDeadlines {
+                started,
+                timeout: Option.None,
+                write_started: started,
+                write_timeout: Option.None,
+            }
+            run_send_attempt(deadlines, || {
+                helper_entered.get().store(true)
+                let until = Instant.now()
+                while !helper_released.get().load() {
+                    if until.elapsed() >= Duration.from_secs(3) {
+                        return NativeSend { bytes: 0, code: 5 }
+                    }
+                    // An OS sleep models the synchronous kernel disk wait.
+                    // Ordinary time.sleep would park an incorrectly inline task.
+                    unsafe { __sleep(1000000) }
+                }
+                checked_darwin_send(4, 35, 1)
+            }).unwrap()
+        })
+        let independent = task.spawn(|| {
+            let until = Instant.now()
+            while !entered.get().load() {
+                if until.elapsed() >= Duration.from_secs(3) {
+                    return false
+                }
+                time.sleep(Duration.from_millis(1))
+            }
+            released.get().store(true)
+            true
+        })
+        assert_eq(sender.join(), NativeSend { bytes: 1, code: 35 })?
+        assert(independent.join())?
+    }
+}
+
+test "Linux sendfile checks both deadlines after reaching the helper" {
+    if os == Os.Linux {
+        let start = Instant.now()
+        let expired_transfer = SendDeadlines {
+            started: start,
+            timeout: Option.Some(Duration.zero()),
+            write_started: start,
+            write_timeout: Option.None,
+        }
+        let expired_write = SendDeadlines {
+            started: start,
+            timeout: Option.None,
+            write_started: start,
+            write_timeout: Option.Some(Duration.zero()),
+        }
+        let checked = task.spawn(|| {
+            for deadlines in [expired_transfer, expired_write] {
+                let result = run_send_attempt(deadlines, || panic("expired sendfile reached the kernel"))
+                assert_eq(result.err().unwrap().kind(), IoErrorKind.TimedOut)
+            }
+        })
+        checked.join()
+    }
+}
+
+test "Linux only falls back before native sendfile progress" {
+    if os == Os.Linux {
+        let temp = tempfile.TempDir.new()?
+        let path = temp.join("file")
+        write_file(path.as_str(), "0123456789")?
+        let mut file = File.open(path.as_str())?
+        let _ = file.seek(SeekFrom.Start(2))?
+        let listener = net.TcpListener.bind("127.0.0.1:0")?
+        let address = listener.local_addr()?.to_text()
+        let mut outgoing = TcpStream.connect(address.as_str())?
+        let (mut incoming, _) = listener.accept()?
+        let timeout = Option.Some(Duration.from_secs(1))
+        let partial = send_file_native(
+            &mut outgoing,
+            &mut file,
+            1,
+            9,
+            Instant.now(),
+            timeout,
+            NativeSendPath.Linux,
+            |out, input, cursor, _, deadlines| {
+                if cursor == 1 {
+                    return linux_file_send(out, input, cursor, 2, deadlines)
+                }
+                Result.Ok(NativeSend { bytes: 0, code: 95 })
+            },
+        )
+        assert_eq(partial.err().unwrap().os_code(), Option.Some(95))?
+        assert_eq(file.seek(SeekFrom.Current(0))?, 2)?
+        outgoing.write_all("!".as_bytes())?
+        let fallback = send_file_native(
+            &mut outgoing,
+            &mut file,
+            6,
+            4,
+            Instant.now(),
+            timeout,
+            NativeSendPath.Linux,
+            |_, _, _, _, _| Result.Ok(NativeSend { bytes: 0, code: 95 }),
+        )?
+        assert_eq(fallback, Transfer { bytes: 4, zero_copy: false })?
+        assert_eq(file.seek(SeekFrom.Current(0))?, 2)?
+        outgoing.shutdown_write()?
+        incoming.set_read_timeout(timeout)
+        let mut data = List<u8>.new()
+        incoming.read_exact(&mut data, 7)?
+        assert_eq(data.to_text()?.as_str(), "12!6789")?
+        data.clear()
+        assert_eq(incoming.read(&mut data, 1)?, 0)?
     }
 }
 

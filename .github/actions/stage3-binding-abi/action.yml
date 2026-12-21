@@ -8,11 +8,15 @@ inputs:
     description: Require this native architecture instead of Python's reported host architecture
     required: false
     default: ""
+  runtime:
+    description: Also build and run pinned Box2D and GLFW headless fixtures in both Carrot profiles
+    required: false
+    default: "false"
 runs:
   using: composite
   steps:
-    # This action checks headers only. Linux reuses these exact source pins
-    # for the separate runtime/leak step (.github/scripts/check-stage3-binding-leaks.sh).
+    # Linux reuses these exact source pins for the separate sanitizer and
+    # display step (.github/scripts/check-stage3-binding-leaks.sh).
     - uses: actions/checkout@v4
       with:
         repository: raysan5/raylib
@@ -41,14 +45,30 @@ runs:
       env:
         STAGE3_CARROT: ${{ inputs.carrot }}
         STAGE3_EXPECT_ARCH: ${{ inputs.expect-arch }}
+        STAGE3_RUNTIME: ${{ inputs.runtime }}
+      run: |
+        python tests/test_stage3_binding_guards.py
+        arch_args=()
+        if [[ -n "$STAGE3_EXPECT_ARCH" ]]; then
+          arch_args+=(--expect-arch "$STAGE3_EXPECT_ARCH")
+        fi
+        sdk_args=(
+          --sdk raylib=target/stage3-sdk/raylib/src
+          --sdk sdl3=target/stage3-sdk/sdl/include
+        )
+        if [[ "$STAGE3_RUNTIME" != true ]]; then
+          sdk_args+=(--sdk box2d=target/stage3-sdk/box2d/include --sdk glfw=target/stage3-sdk/glfw/include)
+        fi
+        python tests/check_stage3_bindings.py --carrot "$STAGE3_CARROT" "${arch_args[@]}" "${sdk_args[@]}"
+    - if: inputs.runtime == 'true'
+      shell: bash
+      env:
+        STAGE3_CARROT: ${{ inputs.carrot }}
+        STAGE3_EXPECT_ARCH: ${{ inputs.expect-arch }}
       run: |
         arch_args=()
         if [[ -n "$STAGE3_EXPECT_ARCH" ]]; then
           arch_args+=(--expect-arch "$STAGE3_EXPECT_ARCH")
         fi
-        python tests/check_stage3_bindings.py --carrot "$STAGE3_CARROT" \
-          "${arch_args[@]}" \
-          --sdk raylib=target/stage3-sdk/raylib/src \
-          --sdk sdl3=target/stage3-sdk/sdl/include \
-          --sdk box2d=target/stage3-sdk/box2d/include \
-          --sdk glfw=target/stage3-sdk/glfw/include
+        python tests/check_stage3_headless_bindings.py --carrot "$STAGE3_CARROT" \
+          --sdk-root target/stage3-sdk "${arch_args[@]}"
