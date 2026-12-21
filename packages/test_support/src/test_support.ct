@@ -5,6 +5,12 @@ priv use json
 priv use yaml
 
 /// A replay seed and the trace up to the first model mismatch.
+///
+/// ```carrot
+/// use test_support.ModelFailure
+/// let failure = ModelFailure { seed: 3, trace: List.from([2]), expected: 2, observed: 1 }
+/// assert_eq(failure.trace.len(), 1)
+/// ```
 struct ModelFailure<C, O> {
     seed: u64,
     trace: List<C>,
@@ -12,6 +18,13 @@ struct ModelFailure<C, O> {
     observed: O,
 }
 
+/// The declared step budget exceeded the supported maximum.
+///
+/// ```carrot
+/// use test_support.ModelError
+/// let failure = ModelError.TooManySteps
+/// assert(format("{failure}").contains("4096"))
+/// ```
 error enum ModelError : Copy, Clone, Debug {
     TooManySteps "a model run supports up to 4096 steps",
 }
@@ -19,6 +32,16 @@ error enum ModelError : Copy, Clone, Debug {
 /// Run a stateful property using independent model and subject state.
 /// Return the first failing trace, not just its seed. The caller can replay
 /// by passing the same initial states, seed, and command generator.
+///
+/// ```carrot
+/// use test_support.check_model
+/// let result = check_model(
+///     1, 3, 0 as i64, 0 as i64, |g| g.range_i64(0, 4),
+///     |s: &mut i64, v: &i64| { *s += *v; *s },
+///     |s: &mut i64, v: &i64| { *s += *v; *s },
+/// )
+/// assert(result.unwrap().is_none())
+/// ```
 fn check_model<M, S, C, O: Eq, G: FnMut(&mut Gen): C, A: FnMut(&mut M, &C): O, B: FnMut(&mut S, &C): O>(
     seed: u64,
     steps: usize,
@@ -53,6 +76,13 @@ fn check_model<M, S, C, O: Eq, G: FnMut(&mut Gen): C, A: FnMut(&mut M, &C): O, B
     Result.Ok(Option.None)
 }
 
+/// The input either could not be serialized or was not bounded valid JSON.
+///
+/// ```carrot
+/// use test_support.redact_json
+/// let keys = ["token"]
+/// assert(redact_json("not JSON", keys[0..1]).is_err())
+/// ```
 error enum SnapshotError : Debug {
     Invalid(String) "could not prepare structured snapshot: {0}",
 }
@@ -109,6 +139,13 @@ priv fn put_json(out: &mut String, value: &json.Value, keys: [str]): Result<(), 
 /// Prepare bounded JSON text and replace the entire value at any matching
 /// object key, including nested objects and arrays. Source key order and
 /// original numeric tokens are preserved; keys are matched exactly.
+///
+/// ```carrot
+/// use test_support.redact_json
+/// let keys = ["id"]
+/// let value = redact_json(r#"{"id":5,"ready":true}"#, keys[0..1]).unwrap()
+/// assert_eq(value.as_str(), r#"{"id":"<redacted>","ready":true}"#)
+/// ```
 fn redact_json(text: str, keys: [str]): Result<String, SnapshotError> {
     let doc = json.Document
         .parse_with_limits(text, json.Limits.new(262144, 32, 32768))
@@ -118,6 +155,15 @@ fn redact_json(text: str, keys: [str]): Result<String, SnapshotError> {
     Result.Ok(output)
 }
 
+/// Serialize a typed value before replacing matching JSON object values.
+///
+/// ```carrot
+/// use test_support.snapshot_json
+/// struct Item : Serialize { id: i32 }
+/// let keys = ["id"]
+/// let value = snapshot_json(&Item { id: 8 }, keys[0..1]).unwrap()
+/// assert_eq(value.as_str(), r#"{"id":"<redacted>"}"#)
+/// ```
 fn snapshot_json<T: Serialize>(value: &T, redacted_keys: [str]): Result<String, SnapshotError> {
     let body = json.to_string(value).map_err(|why| SnapshotError.Invalid(format("{why}")))?
     redact_json(body.as_str(), redacted_keys)
@@ -125,6 +171,13 @@ fn snapshot_json<T: Serialize>(value: &T, redacted_keys: [str]): Result<String, 
 
 /// Serialize a caller-selected stable view. Redact sensitive fields before
 /// calling this function when using YAML rather than the JSON key filter.
+///
+/// ```carrot
+/// use test_support.snapshot_yaml
+/// use yaml
+/// let value = snapshot_yaml(&7).unwrap()
+/// assert_eq(yaml.from_str<i32>(value.as_str()).unwrap(), 7)
+/// ```
 fn snapshot_yaml<T: Serialize>(stable_view: &T): Result<String, SnapshotError> {
     yaml.to_string(stable_view).map_err(|why| SnapshotError.Invalid(format("{why}")))
 }

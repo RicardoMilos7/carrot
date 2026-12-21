@@ -26,7 +26,7 @@ the peer may already have accepted the message.
   is for this kind of fixture, never for a production SMTP service.
 
 Run mailbox validation, MIME/header and Bcc checks, both SMTP transaction
-paths, framing and dot-transparency checks with:
+paths, framing, dot transparency and real TLS authentication fixtures with:
 
 ```sh
 carrot test --offline --lib packages/email

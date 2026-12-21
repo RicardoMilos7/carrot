@@ -1,0 +1,109 @@
+# Stage 3 numeric, graph and display packages
+
+These APIs are official packages under `packages/` and resolve from ordinary
+`use` declarations (PKG15–PKG18). They do not need entries in consumer
+manifests. Each package limits the public claims below to the stated
+representation and algorithms.
+
+## D3N1. Measurements (#1302)
+
+`Quantity<L,T,M>` stores one binary64 number in coherent SI units; the
+signed const exponents for length, time and mass are part of the type and
+not present in the value. `+`, `-`, and comparisons require identical
+dimensions (E0003 for mismatches). `product` and `quotient` add and subtract
+the exponent triples because OP2 does not support mixed operand/result types.
+Display emits canonical SI suffixes; convenience parsers also accept km,
+min and g. Parsing rejects nonfinite inputs; direct arithmetic follows IEEE.
+
+## D3N2. Statistics and signals (#629)
+
+The `math` descriptive API retains MA5 behavior. `CompensatedSum` uses
+Neumaier compensation and `OnlineMoments` uses Welford updates. The least
+squares function uses centered online products rather than a difference of
+sums of squares. A uniform histogram includes its upper edge in the last
+bin. Complex FFTs use an unscaled forward transform and a 1/n-scaled
+inverse. Radix 2 handles powers of two, factors 2/3/5/7 are decomposed, and
+Bluestein handles other lengths. A real transform returns only the
+nonredundant bins. Convolution zero pads rather than wrapping. The
+absolute-tolerance fixtures are not a relative error guarantee near zero.
+
+## D3N3. Geometry, graphs and indexes (#1303, #1304)
+
+Geometry orientation of i32 coordinates is exact via i128. Other
+predicates use finite binary64 coordinates and no global tolerance.
+Intersection includes boundary contact. The hull excludes repeated
+closing and intermediate collinear vertices. Point indexes use balanced
+k-d or quadrant subdivision; the packed R-tree indexes rectangles.
+All keep stable application IDs, support insert/remove and rebuild once
+after a batch of mutations. Range results are sorted by ID; nearest
+ties prefer the smallest ID.
+
+Graphs own their payloads and store stable insertion indexes. Undirected
+edges are represented once. Breadth/depth-first visits respect adjacency
+order, Dijkstra and A* refuse negative weights, and Bellman-Ford reports
+reachable negative cycles. A* estimates are caller-provided, finite,
+nonnegative and admissible; improved nodes can reopen. Topological ordering
+reports cyclic component members. Strongly connected components and
+Kruskal minimum spanning forests are deterministic for the same graph.
+
+## D3N4. Approximate structures (#1306)
+
+Bloom, HyperLogLog, and count-min sketches use fixed xxHash64 seeds
+for reproducible, non-adversarial byte keys. Merges require equal shapes.
+Bloom has no false negatives and estimates its positive collision rate
+under ideal hashing. HyperLogLog uses max-register merges, low-range
+linear counting and a statistical error estimate; count-min sums
+nonnegative weights and rejects total overflow before editing counters.
+Neither arbitrary bit interchange nor a serialized sketch format is
+specified.
+
+## D3N5. Geographic positions and projections (#1310)
+
+Coordinates reject out-of-range degrees. Distances use either the IUGG
+mean sphere or WGS84 Vincenty inverse, which explicitly fails to converge
+for some nearly antipodal inputs. Spherical bounds can wrap across the
+date line. Geohashes decode to rectangular cells. Web Mercator is limited
+to the square tile world, and UTM uses WGS84 with Norway and Svalbard zones.
+UTM is a truncated series for ordinary in-zone locations, not a
+survey-grade guarantee. Tests allow a 2e-6 degree round-trip envelope on the
+UTM control set and 1e-12 degrees in Web Mercator.
+
+## D3N6. Color and SVG charts (#1313, #1307)
+
+Color conversions use binary64 and straight alpha. CIE XYZ and Lab are
+D65; CSS Lab (D50) is a different representation. Linear-light transforms
+preserve out-of-gamut channels until display-byte conversion. CSS parsing
+covers named/hex and literal RGB/HSL functions; it does not evaluate
+stylesheets, relative colors, or wide-gamut syntaxes. WCAG contrast accepts
+opaque colors only. Palettes use HSL hue spacing.
+
+SVG charts render line, bar, scatter, histogram, and pie with self-contained
+numeric geometry and XML-escaped text. Standalone XML has fixed render
+ordering and rounded coordinates; there is no PNG conversion or remote
+asset dependency. Histogram upper-edge membership follows D3N2. Chart
+viewport and data sizes are bounded, and plot layout does not automatically
+paginate long legends.
+
+## D3N7. Verification
+
+Run the following on each supported native target to run source fixtures
+and their runnable API examples:
+
+```sh
+for package in units math geometry graph probabilistic geo color charts; do
+  carrot test --offline "packages/$package"
+  carrot test --offline --release "packages/$package"
+  carrot test --offline --doc "packages/$package"
+done
+target/carrot_test_driver s3_units s3_math
+```
+
+Known data live in package source tests: the math signal tests compare
+radix-two, mixed and prime transforms with direct DFT, convolution and
+regression controls. The prime FFT conformance fixture uses independent
+Python cmath golden bins; geo covers the Flinders Peak–Buninyong and projection
+controls; color covers sRGB, D65 and WCAG controls. Graph and spatial tests
+cross-check seeded scenarios with their independent algorithms. For charts,
+the complete XML bytes are checked by all five files in
+`packages/charts/src/snapshots`. The two incompatible-unit operations in
+`tests/s3_units/mixed_dimensions.ct` must produce E0003.

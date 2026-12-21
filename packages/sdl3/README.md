@@ -1,7 +1,7 @@
 # SDL3
 
-SDL 3.2 windows, events, software surfaces, 2D textures and standalone PCM16
-conversion over a system-installed SDL3 library. The package does not use
+SDL 3.2 windows, events, software surfaces, 2D textures and PCM16
+conversion and device playback over a system-installed SDL3 library. The package does not use
 SDL2, vendored libraries, or the SDL GPU API.
 
 ```carrot
@@ -26,7 +26,8 @@ releases all remaining resources before ending the SDL runtime.
 `next_event` pulls typed events; unsupported event variants preserve their
 numeric type. The BMP file calls operate on explicit local trusted inputs
 and the native save call can overwrite its named destination. Audio
-conversion works in memory and does not open a sound-device stream.
+conversion works in memory; playback uses an explicitly opened device
+stream and never invokes Carrot on an audio thread.
 
 The default libraries are `libSDL3.so.0`, `libSDL3.0.dylib`, and the Windows
 system `SDL3.dll`. For another installation use `unsafe Session.open_path`
@@ -40,5 +41,5 @@ Run `carrot test packages/sdl3` for the layout checks and
 `carrot run packages/sdl3/examples/dummy.ct -- /absolute/path/to/SDL3`
 for a mandatory native run. The latter uses SDL's dummy audio and video
 drivers and exercises pixels, BMP round-trip, 2D rendering, a synthetic
-wake event and PCM conversion. Real video/audio output and native leak
+wake event, PCM conversion, and pause/resume on the dummy device. Real video/audio output and native leak
 sanitizer verification are not asserted.

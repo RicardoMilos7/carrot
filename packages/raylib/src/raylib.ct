@@ -1,0 +1,1063 @@
+//! Raylib 5.5 resource ownership and frame drawing.
+priv use std.dylib.{Library, LibraryError}
+priv use std.target.{Os, os}
+
+priv use raw
+
+/// Red, green, blue and alpha channels, each 0–255.
+///
+/// ```
+/// use raylib
+/// let value = raylib.rgba(31, 123, 194)
+/// assert_eq(value.a, 255)
+/// ```
+type Color = raw.Color
+
+/// A point or vector with two floating-point components.
+///
+/// ```
+/// use raylib
+/// let p = raylib.Vector2 { x: 1.0, y: 2.0 }
+/// assert_eq(p.x, 1.0 as f32)
+/// ```
+type Vector2 = raw.Vector2
+
+/// A point or vector with three floating-point components.
+///
+/// ```
+/// use raylib
+/// let p = raylib.Vector3 { x: 1.0, y: 2.0, z: 3.0 }
+/// assert_eq(p.z, 3.0 as f32)
+/// ```
+type Vector3 = raw.Vector3
+
+/// A vector with four floating-point components.
+///
+/// ```
+/// use raylib
+/// let p = raylib.Vector4 { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }
+/// assert_eq(p.w, 4.0 as f32)
+/// ```
+type Vector4 = raw.Vector4
+
+/// A rectangle with floating-point position and size.
+///
+/// ```
+/// use raylib
+/// let r = raylib.Rectangle { x: 0.0, y: 0.0, width: 4.0, height: 2.0 }
+/// assert_eq(r.width, 4.0 as f32)
+/// ```
+type Rectangle = raw.Rectangle
+
+/// A camera transform for 2D coordinates.
+///
+/// ```
+/// use raylib
+/// let p = raylib.Vector2 { x: 0.0, y: 0.0 }
+/// let camera = raylib.Camera2D { offset: p, target: p, rotation: 0.0, zoom: 1.0 }
+/// assert_eq(camera.zoom, 1.0 as f32)
+/// ```
+type Camera2D = raw.Camera2D
+
+/// A position, target, up direction and projection for a 3D view.
+///
+/// ```
+/// use raylib
+/// let p = raylib.Vector3 { x: 0.0, y: 1.0, z: 3.0 }
+/// let target = raylib.Vector3 { x: 0.0, y: 0.0, z: 0.0 }
+/// let up = raylib.Vector3 { x: 0.0, y: 1.0, z: 0.0 }
+/// let camera = raylib.Camera3D { position: p, target, up, fovy: 45.0, projection: 0 }
+/// assert_eq(camera.fovy, 45.0 as f32)
+/// ```
+type Camera3D = raw.Camera3D
+
+priv static mut ACTIVE: bool = false
+priv static mut NEXT_TOKEN: u64 = 1
+
+/// An error from argument checks, loading the library, or the raylib runtime.
+///
+/// ```
+/// use raylib.RayError
+/// assert(!format("{}", RayError.InvalidArgument).is_empty())
+/// ```
+error enum RayError : Debug {
+    Library(String) "raylib library: {0}",
+    Active "another raylib session is already active",
+    Window "raylib could not create a window or no window is active",
+    Audio "raylib could not start audio or no audio device is active",
+    InvalidHandle "stale or foreign raylib resource",
+    InvalidArgument "invalid size, coordinate, input code or path",
+    Limit "raylib resource limit reached",
+    Native(String) "raylib: {0}",
+}
+
+priv fn library_error(failure: LibraryError): RayError {
+    RayError.Library(format("{failure}"))
+}
+
+priv struct Api {
+    init_window: c fn(i32, i32, CPtr<CChar>),
+    close_window: c fn(),
+    window_should_close: c fn(): u8,
+    is_window_ready: c fn(): u8,
+    clear_background: c fn(raw.Color),
+    begin_drawing: c fn(),
+    end_drawing: c fn(),
+    begin_mode3_d: c fn(raw.Camera3D),
+    end_mode3_d: c fn(),
+    set_target_fps: c fn(i32),
+    get_frame_time: c fn(): f32,
+    set_config_flags: c fn(u32),
+    is_key_down: c fn(i32): u8,
+    is_gamepad_available: c fn(i32): u8,
+    get_gamepad_axis_movement: c fn(i32, i32): f32,
+    get_mouse_position: c fn(): raw.Vector2,
+    draw_rectangle: c fn(i32, i32, i32, i32, raw.Color),
+    load_image: c fn(CPtr<CChar>): raw.Image,
+    is_image_valid: c fn(raw.Image): u8,
+    unload_image: c fn(raw.Image),
+    export_image: c fn(raw.Image, CPtr<CChar>): u8,
+    gen_image_color: c fn(i32, i32, raw.Color): raw.Image,
+    get_image_color: c fn(raw.Image, i32, i32): raw.Color,
+    image_draw_rectangle: c fn(CPtr<raw.Image>, i32, i32, i32, i32, raw.Color),
+    load_texture_from_image: c fn(raw.Image): raw.Texture2D,
+    is_texture_valid: c fn(raw.Texture2D): u8,
+    unload_texture: c fn(raw.Texture2D),
+    draw_texture: c fn(raw.Texture2D, i32, i32, raw.Color),
+    color_to_int: c fn(raw.Color): i32,
+    get_color: c fn(u32): raw.Color,
+    get_font_default: c fn(): raw.Font,
+    load_font: c fn(CPtr<CChar>): raw.Font,
+    is_font_valid: c fn(raw.Font): u8,
+    unload_font: c fn(raw.Font),
+    draw_text_ex: c fn(raw.Font, CPtr<CChar>, raw.Vector2, f32, f32, raw.Color),
+    load_model: c fn(CPtr<CChar>): raw.Model,
+    is_model_valid: c fn(raw.Model): u8,
+    unload_model: c fn(raw.Model),
+    draw_model: c fn(raw.Model, raw.Vector3, f32, raw.Color),
+    init_audio_device: c fn(),
+    close_audio_device: c fn(),
+    is_audio_device_ready: c fn(): u8,
+    load_sound: c fn(CPtr<CChar>): raw.Sound,
+    is_sound_valid: c fn(raw.Sound): u8,
+    unload_sound: c fn(raw.Sound),
+    play_sound: c fn(raw.Sound),
+}
+
+Api {
+    priv unsafe fn load(lib: &Library): Result<Api, RayError> {
+        Result.Ok(Api {
+            init_window: lib.symbol("InitWindow").map_err(library_error)? as c fn(i32, i32, CPtr<CChar>),
+            close_window: lib.symbol("CloseWindow").map_err(library_error)? as c fn(),
+            window_should_close: lib.symbol("WindowShouldClose").map_err(library_error)? as c fn(): u8,
+            is_window_ready: lib.symbol("IsWindowReady").map_err(library_error)? as c fn(): u8,
+            clear_background: lib.symbol("ClearBackground").map_err(library_error)? as c fn(raw.Color),
+            begin_drawing: lib.symbol("BeginDrawing").map_err(library_error)? as c fn(),
+            end_drawing: lib.symbol("EndDrawing").map_err(library_error)? as c fn(),
+            begin_mode3_d: lib.symbol("BeginMode3D").map_err(library_error)? as c fn(raw.Camera3D),
+            end_mode3_d: lib.symbol("EndMode3D").map_err(library_error)? as c fn(),
+            set_target_fps: lib.symbol("SetTargetFPS").map_err(library_error)? as c fn(i32),
+            get_frame_time: lib.symbol("GetFrameTime").map_err(library_error)? as c fn(): f32,
+            set_config_flags: lib.symbol("SetConfigFlags").map_err(library_error)? as c fn(u32),
+            is_key_down: lib.symbol("IsKeyDown").map_err(library_error)? as c fn(i32): u8,
+            is_gamepad_available: lib.symbol("IsGamepadAvailable").map_err(library_error)? as c fn(i32): u8,
+            get_gamepad_axis_movement: lib.symbol("GetGamepadAxisMovement").map_err(library_error)? as c fn(
+                i32,
+                i32,
+            ): f32,
+            get_mouse_position: lib.symbol("GetMousePosition").map_err(library_error)? as c fn(): raw.Vector2,
+            draw_rectangle: lib.symbol("DrawRectangle").map_err(library_error)? as c fn(i32, i32, i32, i32, raw.Color),
+            load_image: lib.symbol("LoadImage").map_err(library_error)? as c fn(CPtr<CChar>): raw.Image,
+            is_image_valid: lib.symbol("IsImageValid").map_err(library_error)? as c fn(raw.Image): u8,
+            unload_image: lib.symbol("UnloadImage").map_err(library_error)? as c fn(raw.Image),
+            export_image: lib.symbol("ExportImage").map_err(library_error)? as c fn(raw.Image, CPtr<CChar>): u8,
+            gen_image_color: lib.symbol("GenImageColor").map_err(library_error)? as c fn(
+                i32,
+                i32,
+                raw.Color,
+            ): raw.Image,
+            get_image_color: lib.symbol("GetImageColor").map_err(library_error)? as c fn(
+                raw.Image,
+                i32,
+                i32,
+            ): raw.Color,
+            image_draw_rectangle: lib.symbol("ImageDrawRectangle").map_err(library_error)? as c fn(
+                CPtr<raw.Image>,
+                i32,
+                i32,
+                i32,
+                i32,
+                raw.Color,
+            ),
+            load_texture_from_image: lib.symbol("LoadTextureFromImage").map_err(library_error)? as c fn(
+                raw.Image,
+            ): raw.Texture2D,
+            is_texture_valid: lib.symbol("IsTextureValid").map_err(library_error)? as c fn(raw.Texture2D): u8,
+            unload_texture: lib.symbol("UnloadTexture").map_err(library_error)? as c fn(raw.Texture2D),
+            draw_texture: lib.symbol("DrawTexture").map_err(library_error)? as c fn(raw.Texture2D, i32, i32, raw.Color),
+            color_to_int: lib.symbol("ColorToInt").map_err(library_error)? as c fn(raw.Color): i32,
+            get_color: lib.symbol("GetColor").map_err(library_error)? as c fn(u32): raw.Color,
+            get_font_default: lib.symbol("GetFontDefault").map_err(library_error)? as c fn(): raw.Font,
+            load_font: lib.symbol("LoadFont").map_err(library_error)? as c fn(CPtr<CChar>): raw.Font,
+            is_font_valid: lib.symbol("IsFontValid").map_err(library_error)? as c fn(raw.Font): u8,
+            unload_font: lib.symbol("UnloadFont").map_err(library_error)? as c fn(raw.Font),
+            draw_text_ex: lib.symbol("DrawTextEx").map_err(library_error)? as c fn(
+                raw.Font,
+                CPtr<CChar>,
+                raw.Vector2,
+                f32,
+                f32,
+                raw.Color,
+            ),
+            load_model: lib.symbol("LoadModel").map_err(library_error)? as c fn(CPtr<CChar>): raw.Model,
+            is_model_valid: lib.symbol("IsModelValid").map_err(library_error)? as c fn(raw.Model): u8,
+            unload_model: lib.symbol("UnloadModel").map_err(library_error)? as c fn(raw.Model),
+            draw_model: lib.symbol("DrawModel").map_err(library_error)? as c fn(raw.Model, raw.Vector3, f32, raw.Color),
+            init_audio_device: lib.symbol("InitAudioDevice").map_err(library_error)? as c fn(),
+            close_audio_device: lib.symbol("CloseAudioDevice").map_err(library_error)? as c fn(),
+            is_audio_device_ready: lib.symbol("IsAudioDeviceReady").map_err(library_error)? as c fn(): u8,
+            load_sound: lib.symbol("LoadSound").map_err(library_error)? as c fn(CPtr<CChar>): raw.Sound,
+            is_sound_valid: lib.symbol("IsSoundValid").map_err(library_error)? as c fn(raw.Sound): u8,
+            unload_sound: lib.symbol("UnloadSound").map_err(library_error)? as c fn(raw.Sound),
+            play_sound: lib.symbol("PlaySound").map_err(library_error)? as c fn(raw.Sound),
+        })
+    }
+}
+
+/// A typed, non-owning identifier checked against its original session.
+///
+/// ```
+/// use raylib.{ImageId, RayError, Session}
+/// fn example(g: &mut Session, id: ImageId): Result<(), RayError> {
+///     g.close_image(id)
+/// }
+/// ```
+struct ImageId : Copy, Clone, Eq, Debug {
+    priv token: u64,
+}
+/// A typed, non-owning identifier checked against its original session.
+///
+/// ```
+/// use raylib.{RayError, Session, TextureId}
+/// fn example(g: &mut Session, id: TextureId): Result<(), RayError> {
+///     g.close_texture(id)
+/// }
+/// ```
+struct TextureId : Copy, Clone, Eq, Debug {
+    priv token: u64,
+}
+/// A typed, non-owning identifier checked against its original session.
+///
+/// ```
+/// use raylib.{FontId, RayError, Session}
+/// fn example(g: &mut Session, id: FontId): Result<(), RayError> {
+///     g.close_font(id)
+/// }
+/// ```
+struct FontId : Copy, Clone, Eq, Debug {
+    priv token: u64,
+}
+/// A typed, non-owning identifier checked against its original session.
+///
+/// ```
+/// use raylib.{ModelId, RayError, Session}
+/// fn example(g: &mut Session, id: ModelId): Result<(), RayError> {
+///     g.close_model(id)
+/// }
+/// ```
+struct ModelId : Copy, Clone, Eq, Debug {
+    priv token: u64,
+}
+/// A typed, non-owning identifier checked against its original session.
+///
+/// ```
+/// use raylib.{RayError, Session, SoundId}
+/// fn example(g: &mut Session, id: SoundId): Result<(), RayError> {
+///     g.close_sound(id)
+/// }
+/// ```
+struct SoundId : Copy, Clone, Eq, Debug {
+    priv token: u64,
+}
+
+priv struct Resource<T: Copy> {
+    id: u64,
+    raw: T,
+}
+
+priv fn locate<T: Copy>(values: &List<Resource<T>>, id: u64): Result<usize, RayError> {
+    for i in 0..values.len() {
+        if values[i].id == id {
+            return Result.Ok(i)
+        }
+    }
+    Result.Err(RayError.InvalidHandle)
+}
+
+priv unsafe fn token(count: usize): Result<u64, RayError> {
+    if NEXT_TOKEN == u64.MAX || count >= 256 {
+        return Result.Err(RayError.Limit)
+    }
+    let id = NEXT_TOKEN
+    NEXT_TOKEN += 1
+    Result.Ok(id)
+}
+
+priv fn dimensions(width: i32, height: i32): bool {
+    width > 0 && height > 0 && width <= 8192 && height <= 8192 && width as u64 * height as u64 <= 16777216
+}
+
+priv fn valid_text(text: str): bool {
+    !text.is_empty() && text.len() <= 4096 && !text.contains("\0")
+}
+
+/// Create a color from byte channels with opaque alpha by default.
+///
+/// ```
+/// use raylib.rgba
+/// assert_eq(rgba(14, 23, 40).a, 255)
+/// ```
+fn rgba(r: u8, g: u8, b: u8, a: u8 = 255): Color {
+    Color { r, g, b, a }
+}
+
+/// Owns the raylib context and all loaded resources. Resource IDs do not
+/// grant access to native pointers and cannot be used after removal.
+/// Owns native resources and releases outstanding children on drop.
+///
+/// ```
+/// use raylib
+/// assert(unsafe { raylib.Session.open_path("relative") }.is_err())
+/// ```
+struct Session {
+    priv library: Library,
+    priv api: Api,
+    priv window: bool,
+    priv audio: bool,
+    priv images: List<Resource<raw.Image>>,
+    priv textures: List<Resource<raw.Texture2D>>,
+    priv fonts: List<Resource<raw.Font>>,
+    priv models: List<Resource<raw.Model>>,
+    priv sounds: List<Resource<raw.Sound>>,
+}
+
+Session {
+    /// Caller is on the process main thread and exclusively owns raylib initialization.
+    /// Load the platform raylib library on the exclusive application main thread.
+    ///
+    /// ```
+    /// use raylib.{RayError, Session}
+    /// fn example(): Result<Session, RayError> {
+    ///     unsafe { Session.open() }
+    /// }
+    /// ```
+    unsafe fn open(): Result<Session, RayError> {
+        let name = match os {
+            Os.Windows => "raylib.dll",
+            Os.MacOs => "libraylib.550.dylib",
+            _ => "libraylib.so.550",
+        }
+        Session.start(Library.open_system(name).map_err(library_error)?)
+    }
+
+    /// Main-thread contract as in open. The absolute path must identify a trusted raylib 5.5 ABI.
+    /// Load a trusted absolute path to the upstream raylib 5.5 ABI.
+    ///
+    /// ```
+    /// use raylib.Session
+    /// assert(unsafe { Session.open_path("relative") }.is_err())
+    /// ```
+    unsafe fn open_path(path: str): Result<Session, RayError> {
+        Session.start(Library.open(path).map_err(library_error)?)
+    }
+
+    priv unsafe fn start(library: Library): Result<Session, RayError> {
+        if ACTIVE {
+            return Result.Err(RayError.Active)
+        }
+        let api = Api.load(&library)?
+        ACTIVE = true
+        Result.Ok(Session {
+            library,
+            api,
+            window: false,
+            audio: false,
+            images: List.new(),
+            textures: List.new(),
+            fonts: List.new(),
+            models: List.new(),
+            sounds: List.new(),
+        })
+    }
+
+    /// Allocate a filled, display-independent image.
+    ///
+    /// ```
+    /// use raylib.{ImageId, RayError, Session, rgba}
+    /// fn example(s: &mut Session): Result<ImageId, RayError> {
+    ///     s.image(5, 3, rgba(14, 23, 40))
+    /// }
+    /// ```
+    fn image(&mut self, width: i32, height: i32, color: Color): Result<ImageId, RayError> {
+        if !dimensions(width, height) {
+            return Result.Err(RayError.InvalidArgument)
+        }
+        unsafe {
+            let id = token(self.images.len())?
+            let raw = (self.api.gen_image_color)(width, height, color)
+            if (self.api.is_image_valid)(raw) == 0 {
+                return Result.Err(RayError.Native("image allocation failed".to_string()))
+            }
+            self.images.push(Resource { id, raw })
+            Result.Ok(ImageId { token: id })
+        }
+    }
+
+    /// Load a trusted local image through the upstream decoder.
+    /// Decode a trusted local image into an owned raylib resource.
+    ///
+    /// ```
+    /// use raylib.{ImageId, RayError, Session}
+    /// fn example(s: &mut Session): Result<ImageId, RayError> {
+    ///     s.load_image("trusted.png")
+    /// }
+    /// ```
+    fn load_image(&mut self, path: str): Result<ImageId, RayError> {
+        if !valid_text(path) {
+            return Result.Err(RayError.InvalidArgument)
+        }
+        let path = CString.from(path)
+        unsafe {
+            let id = token(self.images.len())?
+            let raw = (self.api.load_image)(path.as_ptr())
+            if (self.api.is_image_valid)(raw) == 0 {
+                return Result.Err(RayError.Native("image decoding failed".to_string()))
+            }
+            if !dimensions(raw.width, raw.height) {
+                (self.api.unload_image)(raw)
+                return Result.Err(RayError.Limit)
+            }
+            self.images.push(Resource { id, raw })
+            Result.Ok(ImageId { token: id })
+        }
+    }
+
+    /// Paint an in-bounds rectangle into a CPU image.
+    ///
+    /// ```
+    /// use raylib.{ImageId, RayError, Session, rgba}
+    /// fn example(s: &mut Session, id: ImageId): Result<(), RayError> {
+    ///     s.image_rect(id, 1, 1, 3, 1, rgba(238, 100, 53))
+    /// }
+    /// ```
+    fn image_rect(&mut self, id: ImageId, x: i32, y: i32, width: i32, height: i32, color: Color): Result<(), RayError> {
+        let at = locate(&self.images, id.token)?
+        let image = self.images[at].raw
+        if x < 0 || y < 0 || width <= 0 || height <= 0 || x > image.width - width || y > image.height - height {
+            return Result.Err(RayError.InvalidArgument)
+        }
+        unsafe {
+            let ptr = (&mut self.images[at].raw) as CPtr<raw.Image>
+            (self.api.image_draw_rectangle)(ptr, x, y, width, height, color)
+        }
+        Result.Ok(())
+    }
+
+    /// Copy the color channels of one in-bounds image pixel.
+    ///
+    /// ```
+    /// use raylib.{Color, ImageId, RayError, Session}
+    /// fn example(s: &Session, id: ImageId): Result<Color, RayError> {
+    ///     s.image_color(id, 0, 0)
+    /// }
+    /// ```
+    fn image_color(&self, id: ImageId, x: i32, y: i32): Result<Color, RayError> {
+        let image = self.images[locate(&self.images, id.token)?].raw
+        if x < 0 || y < 0 || x >= image.width || y >= image.height {
+            return Result.Err(RayError.InvalidArgument)
+        }
+        unsafe { Result.Ok((self.api.get_image_color)(image, x, y)) }
+    }
+
+    /// Write an owned image to an explicit local PNG destination.
+    ///
+    /// ```
+    /// use raylib.{ImageId, RayError, Session}
+    /// fn example(s: &Session, id: ImageId): Result<(), RayError> {
+    ///     s.export_png(id, "output.png")
+    /// }
+    /// ```
+    fn export_png(&self, id: ImageId, path: str): Result<(), RayError> {
+        if !valid_text(path) || !path.ends_with(".png") {
+            return Result.Err(RayError.InvalidArgument)
+        }
+        let image = self.images[locate(&self.images, id.token)?].raw
+        let path = CString.from(path)
+        unsafe {
+            if (self.api.export_image)(image, path.as_ptr()) == 0 {
+                return Result.Err(RayError.Native("PNG export failed".to_string()))
+            }
+        }
+        Result.Ok(())
+    }
+
+    /// Free an owned CPU image and retire its ID.
+    ///
+    /// ```
+    /// use raylib.{ImageId, RayError, Session}
+    /// fn example(s: &mut Session, id: ImageId): Result<(), RayError> {
+    ///     s.close_image(id)
+    /// }
+    /// ```
+    fn close_image(&mut self, id: ImageId): Result<(), RayError> {
+        let at = locate(&self.images, id.token)?
+        let image = self.images.remove(at).raw
+        unsafe { (self.api.unload_image)(image) }
+        Result.Ok(())
+    }
+
+    /// Unpack a conventional hexadecimal RRGGBBAA color.
+    ///
+    /// ```
+    /// use raylib.{Color, Session}
+    /// fn example(s: &Session): Color {
+    ///     s.color_from_int(0x0e1728ff)
+    /// }
+    /// ```
+    fn color_from_int(&self, packed: u32): Color {
+        unsafe { (self.api.get_color)(packed) }
+    }
+    /// Pack color channels as RRGGBBAA without losing the high byte.
+    ///
+    /// ```
+    /// use raylib.{Session, rgba}
+    /// fn example(s: &Session): u32 {
+    ///     s.color_int(rgba(238, 100, 53))
+    /// }
+    /// ```
+    fn color_int(&self, color: Color): u32 {
+        unsafe { (self.api.color_to_int)(color) as u32 }
+    }
+
+    /// Create the session’s window, with optional offscreen visibility.
+    ///
+    /// ```
+    /// use raylib.{RayError, Session}
+    /// fn example(s: &mut Session): Result<(), RayError> {
+    ///     s.open_window(160, 90, "Preview", hidden: true)
+    /// }
+    /// ```
+    fn open_window(&mut self, width: i32, height: i32, title: str, hidden: bool = false): Result<(), RayError> {
+        if self.window {
+            return Result.Err(RayError.Active)
+        }
+        if !dimensions(width, height) || !valid_text(title) {
+            return Result.Err(RayError.InvalidArgument)
+        }
+        let title = CString.from(title)
+        unsafe {
+            (self.api.set_config_flags)(if hidden { 0x80 } else { 0 })
+            (self.api.init_window)(width, height, title.as_ptr())
+            if (self.api.is_window_ready)() == 0 {
+                return Result.Err(RayError.Window)
+            }
+        }
+        self.window = true
+        Result.Ok(())
+    }
+
+    /// Set the render-loop frames-per-second target, or zero to disable it.
+    ///
+    /// ```
+    /// use raylib.{RayError, Session}
+    /// fn example(s: &mut Session): Result<(), RayError> {
+    ///     s.target_fps(60)
+    /// }
+    /// ```
+    fn target_fps(&mut self, fps: i32): Result<(), RayError> {
+        if !self.window {
+            return Result.Err(RayError.Window)
+        }
+        if fps < 0 || fps > 10000 {
+            return Result.Err(RayError.InvalidArgument)
+        }
+        unsafe { (self.api.set_target_fps)(fps) }
+        Result.Ok(())
+    }
+
+    /// Get the last frame duration in seconds.
+    ///
+    /// ```
+    /// use raylib.{RayError, Session}
+    /// fn example(s: &Session): Result<f32, RayError> {
+    ///     s.frame_time()
+    /// }
+    /// ```
+    fn frame_time(&self): Result<f32, RayError> {
+        if !self.window {
+            return Result.Err(RayError.Window)
+        }
+        unsafe { Result.Ok((self.api.get_frame_time)()) }
+    }
+
+    /// Ask whether the window has received its close request.
+    ///
+    /// ```
+    /// use raylib.{RayError, Session}
+    /// fn example(s: &Session): Result<bool, RayError> {
+    ///     s.should_close()
+    /// }
+    /// ```
+    fn should_close(&self): Result<bool, RayError> {
+        if !self.window {
+            return Result.Err(RayError.Window)
+        }
+        unsafe { Result.Ok((self.api.window_should_close)() != 0) }
+    }
+
+    /// Poll a logical key code without installing a callback.
+    ///
+    /// ```
+    /// use raylib.{RayError, Session}
+    /// fn example(s: &Session): Result<bool, RayError> {
+    ///     s.key_down(65)
+    /// }
+    /// ```
+    fn key_down(&self, key: i32): Result<bool, RayError> {
+        if !self.window {
+            return Result.Err(RayError.Window)
+        }
+        if key < 0 || key >= 512 {
+            return Result.Err(RayError.InvalidArgument)
+        }
+        unsafe { Result.Ok((self.api.is_key_down)(key) != 0) }
+    }
+
+    /// Read current cursor position in window coordinates.
+    ///
+    /// ```
+    /// use raylib.{RayError, Session, Vector2}
+    /// fn example(s: &Session): Result<Vector2, RayError> {
+    ///     s.mouse_position()
+    /// }
+    /// ```
+    fn mouse_position(&self): Result<Vector2, RayError> {
+        if !self.window {
+            return Result.Err(RayError.Window)
+        }
+        unsafe { Result.Ok((self.api.get_mouse_position)()) }
+    }
+
+    /// Read an axis, or None when the selected gamepad is unavailable.
+    ///
+    /// ```
+    /// use raylib.{RayError, Session}
+    /// fn example(s: &Session): Result<Option<f32>, RayError> {
+    ///     s.gamepad_axis(0, 1)
+    /// }
+    /// ```
+    fn gamepad_axis(&self, pad: i32, axis: i32): Result<Option<f32>, RayError> {
+        if !self.window {
+            return Result.Err(RayError.Window)
+        }
+        if pad < 0 || pad >= 4 || axis < 0 || axis >= 8 {
+            return Result.Err(RayError.InvalidArgument)
+        }
+        unsafe {
+            if (self.api.is_gamepad_available)(pad) == 0 {
+                return Result.Ok(Option.None)
+            }
+            Result.Ok(Option.Some((self.api.get_gamepad_axis_movement)(pad, axis)))
+        }
+    }
+
+    /// Upload a copy of the image into an owned GPU texture.
+    ///
+    /// ```
+    /// use raylib.{ImageId, RayError, Session, TextureId}
+    /// fn example(s: &mut Session, image: ImageId): Result<TextureId, RayError> {
+    ///     s.texture(image)
+    /// }
+    /// ```
+    fn texture(&mut self, image: ImageId): Result<TextureId, RayError> {
+        if !self.window {
+            return Result.Err(RayError.Window)
+        }
+        let image = self.images[locate(&self.images, image.token)?].raw
+        unsafe {
+            let id = token(self.textures.len())?
+            let raw = (self.api.load_texture_from_image)(image)
+            if (self.api.is_texture_valid)(raw) == 0 {
+                return Result.Err(RayError.Native("texture upload failed".to_string()))
+            }
+            self.textures.push(Resource { id, raw })
+            Result.Ok(TextureId { token: id })
+        }
+    }
+
+    /// Release an owned GPU texture and retire its identifier.
+    ///
+    /// ```
+    /// use raylib.{RayError, Session, TextureId}
+    /// fn example(s: &mut Session, texture: TextureId): Result<(), RayError> {
+    ///     s.close_texture(texture)
+    /// }
+    /// ```
+    fn close_texture(&mut self, id: TextureId): Result<(), RayError> {
+        let at = locate(&self.textures, id.token)?
+        let raw = self.textures.remove(at).raw
+        unsafe { (self.api.unload_texture)(raw) }
+        Result.Ok(())
+    }
+
+    /// Load an owned font, refusing the default-font fallback.
+    ///
+    /// ```
+    /// use raylib.{FontId, RayError, Session}
+    /// fn example(s: &mut Session): Result<FontId, RayError> {
+    ///     s.load_font("application.ttf")
+    /// }
+    /// ```
+    fn load_font(&mut self, path: str): Result<FontId, RayError> {
+        if !self.window {
+            return Result.Err(RayError.Window)
+        }
+        if !valid_text(path) {
+            return Result.Err(RayError.InvalidArgument)
+        }
+        let path = CString.from(path)
+        unsafe {
+            let id = token(self.fonts.len())?
+            let raw = (self.api.load_font)(path.as_ptr())
+            let fallback = (self.api.get_font_default)()
+            if (self.api.is_font_valid)(raw) == 0 || raw.texture.id == fallback.texture.id {
+                return Result.Err(RayError.Native("font loading failed or returned the default font".to_string()))
+            }
+            self.fonts.push(Resource { id, raw })
+            Result.Ok(FontId { token: id })
+        }
+    }
+
+    /// Free the loaded native font and its GPU resources.
+    ///
+    /// ```
+    /// use raylib.{FontId, RayError, Session}
+    /// fn example(s: &mut Session, font: FontId): Result<(), RayError> {
+    ///     s.close_font(font)
+    /// }
+    /// ```
+    fn close_font(&mut self, id: FontId): Result<(), RayError> {
+        let at = locate(&self.fonts, id.token)?
+        let raw = self.fonts.remove(at).raw
+        unsafe { (self.api.unload_font)(raw) }
+        Result.Ok(())
+    }
+
+    /// Load a trusted local model with the native raylib decoder.
+    ///
+    /// ```
+    /// use raylib.{ModelId, RayError, Session}
+    /// fn example(s: &mut Session): Result<ModelId, RayError> {
+    ///     s.load_model("trusted.glb")
+    /// }
+    /// ```
+    fn load_model(&mut self, trusted_path: str): Result<ModelId, RayError> {
+        if !self.window {
+            return Result.Err(RayError.Window)
+        }
+        if !valid_text(trusted_path) {
+            return Result.Err(RayError.InvalidArgument)
+        }
+        let path = CString.from(trusted_path)
+        unsafe {
+            let id = token(self.models.len())?
+            let raw = (self.api.load_model)(path.as_ptr())
+            if (self.api.is_model_valid)(raw) == 0 {
+                return Result.Err(RayError.Native("model loading failed".to_string()))
+            }
+            self.models.push(Resource { id, raw })
+            Result.Ok(ModelId { token: id })
+        }
+    }
+
+    /// Release an owned native model.
+    ///
+    /// ```
+    /// use raylib.{ModelId, RayError, Session}
+    /// fn example(s: &mut Session, model: ModelId): Result<(), RayError> {
+    ///     s.close_model(model)
+    /// }
+    /// ```
+    fn close_model(&mut self, id: ModelId): Result<(), RayError> {
+        let at = locate(&self.models, id.token)?
+        let raw = self.models.remove(at).raw
+        unsafe { (self.api.unload_model)(raw) }
+        Result.Ok(())
+    }
+
+    /// Initialize raylib’s native audio device.
+    ///
+    /// ```
+    /// use raylib.{RayError, Session}
+    /// fn example(s: &mut Session): Result<(), RayError> {
+    ///     s.open_audio()
+    /// }
+    /// ```
+    fn open_audio(&mut self): Result<(), RayError> {
+        if self.audio {
+            return Result.Ok(())
+        }
+        unsafe {
+            (self.api.init_audio_device)()
+            if (self.api.is_audio_device_ready)() == 0 {
+                return Result.Err(RayError.Audio)
+            }
+        }
+        self.audio = true
+        Result.Ok(())
+    }
+
+    /// Load a trusted local sound after opening audio.
+    ///
+    /// ```
+    /// use raylib.{RayError, Session, SoundId}
+    /// fn example(s: &mut Session): Result<SoundId, RayError> {
+    ///     s.load_sound("trusted.wav")
+    /// }
+    /// ```
+    fn load_sound(&mut self, trusted_path: str): Result<SoundId, RayError> {
+        if !self.audio {
+            return Result.Err(RayError.Audio)
+        }
+        if !valid_text(trusted_path) {
+            return Result.Err(RayError.InvalidArgument)
+        }
+        let path = CString.from(trusted_path)
+        unsafe {
+            let id = token(self.sounds.len())?
+            let raw = (self.api.load_sound)(path.as_ptr())
+            if (self.api.is_sound_valid)(raw) == 0 {
+                return Result.Err(RayError.Native("sound loading failed".to_string()))
+            }
+            self.sounds.push(Resource { id, raw })
+            Result.Ok(SoundId { token: id })
+        }
+    }
+
+    /// Play a live sound on the device.
+    ///
+    /// ```
+    /// use raylib.{RayError, Session, SoundId}
+    /// fn example(s: &mut Session, sound: SoundId): Result<(), RayError> {
+    ///     s.play(sound)
+    /// }
+    /// ```
+    fn play(&mut self, id: SoundId): Result<(), RayError> {
+        let raw = self.sounds[locate(&self.sounds, id.token)?].raw
+        unsafe { (self.api.play_sound)(raw) }
+        Result.Ok(())
+    }
+
+    /// Release a sound before closing the session.
+    ///
+    /// ```
+    /// use raylib.{RayError, Session, SoundId}
+    /// fn example(s: &mut Session, sound: SoundId): Result<(), RayError> {
+    ///     s.close_sound(sound)
+    /// }
+    /// ```
+    fn close_sound(&mut self, id: SoundId): Result<(), RayError> {
+        let at = locate(&self.sounds, id.token)?
+        let raw = self.sounds.remove(at).raw
+        unsafe { (self.api.unload_sound)(raw) }
+        Result.Ok(())
+    }
+
+    /// The frame is borrowed by the closure and cannot escape the call.
+    /// Begin and end drawing while lending an exclusive frame scope to the callback.
+    ///
+    /// ```
+    /// use raylib.{RayError, Session, rgba}
+    /// fn picture(s: &mut Session): Result<(), RayError> {
+    ///     s.draw(|frame| {
+    ///         frame.clear(rgba(14, 23, 40))
+    ///         frame.rectangle(2, 2, 16, 16, rgba(238, 100, 53))
+    ///     })
+    /// }
+    /// ```
+    fn draw<F: FnOnce(&mut Frame): Result<(), RayError>>(&mut self, callback: F): Result<(), RayError> {
+        if !self.window {
+            return Result.Err(RayError.Window)
+        }
+        unsafe {
+            (self.api.begin_drawing)()
+            let mut frame = Frame { owner: self as CPtr<Session> }
+            callback(&mut frame)
+        }
+    }
+}
+
+Session : Drop {
+    fn drop(&mut self) {
+        unsafe {
+            for sound in self.sounds.iter() {
+                (self.api.unload_sound)(sound.raw)
+            }
+            if self.audio {
+                (self.api.close_audio_device)()
+            }
+            for model in self.models.iter() {
+                (self.api.unload_model)(model.raw)
+            }
+            for font in self.fonts.iter() {
+                (self.api.unload_font)(font.raw)
+            }
+            for texture in self.textures.iter() {
+                (self.api.unload_texture)(texture.raw)
+            }
+            if self.window {
+                (self.api.close_window)()
+            }
+            for image in self.images.iter() {
+                (self.api.unload_image)(image.raw)
+            }
+            ACTIVE = false
+        }
+    }
+}
+
+/// A draw scope supplied only by Session.draw. It ends drawing even when
+/// the callback returns an error.
+/// A borrowed frame supplied by Session.draw that cannot be constructed by a caller.
+///
+/// ```
+/// use raylib.{RayError, Session, rgba}
+/// fn lamp(s: &mut Session): Result<(), RayError> {
+///     s.draw(|frame| {
+///         frame.clear(rgba(14, 23, 40))
+///         Result.Ok(())
+///     })
+/// }
+/// ```
+struct Frame {
+    priv owner: CPtr<Session>,
+}
+
+Frame {
+    /// Clear the borrowed frame with a background color.
+    ///
+    /// ```
+    /// use raylib.{Frame, rgba}
+    /// fn example(f: &mut Frame): () {
+    ///     f.clear(rgba(14, 23, 40))
+    /// }
+    /// ```
+    fn clear(&mut self, color: Color) {
+        unsafe { ((*self.owner).api.clear_background)(color) }
+    }
+
+    /// Draw a solid rectangle within this frame.
+    ///
+    /// ```
+    /// use raylib.{Frame, RayError, rgba}
+    /// fn example(f: &mut Frame): Result<(), RayError> {
+    ///     f.rectangle(8, 8, 16, 16, rgba(238, 100, 53))
+    /// }
+    /// ```
+    fn rectangle(&mut self, x: i32, y: i32, width: i32, height: i32, color: Color): Result<(), RayError> {
+        if !dimensions(width, height) || x > i32.MAX - width || y > i32.MAX - height {
+            return Result.Err(RayError.InvalidArgument)
+        }
+        unsafe { ((*self.owner).api.draw_rectangle)(x, y, width, height, color) }
+        Result.Ok(())
+    }
+
+    /// Draw a live texture at the given pixel coordinates.
+    ///
+    /// ```
+    /// use raylib.{Frame, RayError, TextureId, rgba}
+    /// fn example(f: &mut Frame, texture: TextureId): Result<(), RayError> {
+    ///     f.texture(texture, 4, 4, rgba(255, 255, 255))
+    /// }
+    /// ```
+    fn texture(&mut self, id: TextureId, x: i32, y: i32, color: Color): Result<(), RayError> {
+        unsafe {
+            let owner = self.owner
+            let raw = (*owner).textures[locate(&(*owner).textures, id.token)?].raw
+            ((*owner).api.draw_texture)(raw, x, y, color)
+        }
+        Result.Ok(())
+    }
+
+    /// Draw text using a live font at a logical position.
+    ///
+    /// ```
+    /// use raylib.{FontId, Frame, RayError, Vector2, rgba}
+    /// fn example(f: &mut Frame, font: FontId): Result<(), RayError> {
+    ///     f.text(font, "Hi", Vector2 { x: 2.0, y: 7.0 }, 12.0, 1.0, rgba(255, 255, 255))
+    /// }
+    /// ```
+    fn text(&mut self, id: FontId, text: str, position: Vector2, size: f32, spacing: f32, color: Color): Result<
+        (),
+        RayError,
+    > {
+        if !valid_text(text)
+            || !position.x.is_finite()
+            || !position.y.is_finite()
+            || !size.is_finite()
+            || size <= 0.0
+            || !spacing.is_finite() {
+            return Result.Err(RayError.InvalidArgument)
+        }
+        let text = CString.from(text)
+        unsafe {
+            let owner = self.owner
+            let raw = (*owner).fonts[locate(&(*owner).fonts, id.token)?].raw
+            ((*owner).api.draw_text_ex)(raw, text.as_ptr(), position, size, spacing, color)
+        }
+        Result.Ok(())
+    }
+
+    /// Draw a live model between paired 3D mode calls.
+    ///
+    /// ```
+    /// use raylib.{Camera3D, Frame, ModelId, RayError, Vector3, rgba}
+    /// fn example(f: &mut Frame, model: ModelId, camera: Camera3D): Result<(), RayError> {
+    ///     f.model(model, camera, Vector3 { x: 0.0, y: 0.0, z: 0.0 }, 1.0, rgba(255, 255, 255))
+    /// }
+    /// ```
+    fn model(&mut self, id: ModelId, camera: Camera3D, position: Vector3, scale: f32, color: Color): Result<
+        (),
+        RayError,
+    > {
+        if !scale.is_finite()
+            || scale <= 0.0
+            || !position.x.is_finite()
+            || !position.y.is_finite()
+            || !position.z.is_finite() {
+            return Result.Err(RayError.InvalidArgument)
+        }
+        unsafe {
+            let owner = self.owner
+            let raw = (*owner).models[locate(&(*owner).models, id.token)?].raw
+            ((*owner).api.begin_mode3_d)(camera)
+            ((*owner).api.draw_model)(raw, position, scale, color)
+            ((*owner).api.end_mode3_d)()
+        }
+        Result.Ok(())
+    }
+}
+
+Frame : Drop {
+    fn drop(&mut self) {
+        unsafe { ((*self.owner).api.end_drawing)() }
+    }
+}
+
+test "Raylib 5.5 compact value layouts and explicit path" {
+    assert_eq(Color.size(), 4)?
+    assert_eq(Vector2.size(), 8)?
+    assert_eq(Vector3.size(), 12)?
+    assert_eq(raw.Image.size(), 24)?
+    unsafe { assert(Session.open_path("relative").is_err())? }
+}

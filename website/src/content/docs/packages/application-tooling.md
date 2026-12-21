@@ -121,3 +121,31 @@ design and crash-safety rules; the package README covers the full API.
 
 For native bindings, see [platform bindings](/packages/platform-bindings/). For actual desktop windows rather than
 terminal interfaces, see [graphics, audio, and windows](/packages/graphics-and-media/).
+
+
+## Schedule jobs and test stateful applications
+
+- [`cron`](/api/cron/index.html) parses civil-time schedules, resolves daylight-saving transitions using an
+  explicit time zone, and exposes deadlines to the application. The application controls waiting and shutdown.
+- [`state_machine`](/api/state_machine/index.html) validates typed transition tables and emits deterministic DOT
+  for inspection. You can also use an exhaustive match as your transition function.
+- [`test_support`](/api/test_support/index.html) compares a stateful reference model to your implementation,
+  and prepares JSON or YAML text for the built-in snapshot runner. Select stable fields and redact secrets before
+  snapshotting a response.
+
+```carrot
+use cron.Cron
+use datetime.TimeZone
+
+fn main(): Result<()> {
+    let hourly = Cron.parse("0 * * * *")?
+    assert_eq(hourly.next_after(0, &TimeZone.utc())?, 3600)
+    Result.Ok(())
+}
+```
+
+For host integration, see [CPU feature and topology queries](/api/cpu/index.html),
+[thread affinity](/api/affinity/index.html), [serial ports](/api/serial/index.html), [USB](/api/usb/index.html),
+[Bluetooth LE](/api/bluetooth/index.html), [zero-copy transfers](/api/zerocopy/index.html), and
+[Linux io_uring](/api/iouring/index.html). These APIs report unsupported capabilities explicitly.
+A successful cross-target check does not imply the hardware or permissions are available on a host.

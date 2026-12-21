@@ -1,0 +1,29 @@
+# Linux io_uring checkpoints
+
+Stage 3 issue #1344. This package does not change the standard reactor or
+select it as the I/O backend.
+
+- **UR1. Setup.** Linux uses the kernel's setup, enter and register syscalls
+  and kernel-owned shared mappings. Size and mapping offsets are bounded and
+  validated. Queue indexes use atomic accesses. Non-Linux hosts are
+  unsupported; a kernel policy denial is distinguished from a bad layout.
+- **UR2. Batching.** Stage NOPs (including links) and fsync of a moved, owned
+  file. Unpublished entries are not visible to Linux. An explicit submission
+  publishes and consumes as many entries as the kernel reports. Duplicate
+  outstanding user IDs and queue overflow are rejected. Completion returns
+  the file after the kernel no longer needs it.
+- **UR3. Waiting.** Pop is nonblocking. Tasks and outside threads can wait on
+  completion-descriptor readiness through the standard reactor with an
+  optional timeout. Timeout does not cancel the underlying request. Probe
+  reports bounded kernel opcode capabilities.
+- **UR4. Lifetime.** The ring owns the descriptor and mappings. No staged
+  operation supplies a user-memory pointer: pending files remain alive in the
+  ring until completion or teardown. SQPOLL, which could consume unpublished
+  user entries during teardown, is not exposed.
+- **UR5. Not shipped.** General file/network payloads and registered buffers,
+  raw submission, explicit cancellation, and benchmark coverage remain
+  separate work.
+
+Verification: `carrot test packages/iouring -v` checks the open and bounds
+paths. On an allowed kernel it exercises NOP links and an fsync completion; a
+seccomp/kernel-policy skip does not verify the live queue path.

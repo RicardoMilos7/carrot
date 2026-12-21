@@ -1,12 +1,21 @@
 //! File-range transfer with explicit offsets, bounded fallback, and path reporting.
 priv use std.fs.File
 priv use std.net.TcpStream
+priv use std.reactor.{Interest, wait_ready}
 priv use std.target.{Os, os}
+priv use std.time.{Duration, Instant}
 
 priv use tempfile
 
 priv const CHUNK: usize = 65536
 
+/// The transferred byte count and whether all bytes stayed in kernel space.
+///
+/// ```
+/// # use zerocopy
+/// let outcome = zerocopy.Transfer { bytes: 42, zero_copy: true }
+/// assert_eq(outcome.bytes, 42)
+/// ```
 struct Transfer : Copy, Clone, Eq, Debug {
     bytes: u64,
     zero_copy: bool,
@@ -89,6 +98,19 @@ priv fn copy_at(
 /// may leave a partially written destination. Open the destination without
 /// append mode. The source/destination must not refer to overlapping regions
 /// of the same file.
+///
+/// ```
+/// # use zerocopy
+/// # use tempfile
+/// let temp = tempfile.TempDir.new().unwrap()
+/// let input = temp.join("input")
+/// let output = temp.join("output")
+/// write_file(input.as_str(), "0123").unwrap()
+/// let mut origin = File.open(input.as_str()).unwrap()
+/// let mut destination = File.create(output.as_str()).unwrap()
+/// let transferred = zerocopy.copy_range(&mut origin, 1, &mut destination, 0, 2).unwrap()
+/// assert_eq(transferred.bytes, 2)
+/// ```
 fn copy_range(
     source: &mut File,
     source_offset: u64,
@@ -100,6 +122,13 @@ fn copy_range(
 }
 
 /// The same operation, with explicit control over the native Linux path.
+///
+/// ```
+/// # use zerocopy
+/// fn use_it(source: &mut File, dest: &mut File) {
+///     let _ = zerocopy.copy_range_with_kernel(&mut *source, 8, &mut *dest, 0, 32, false)
+/// }
+/// ```
 fn copy_range_with_kernel(
     source: &mut File,
     source_offset: u64,
@@ -154,6 +183,13 @@ priv fn send_at(socket: &mut TcpStream, file: &mut File, offset: u64, length: u6
 
 /// Send file contents with the stream's normal readiness/error handling.
 /// The portable path is buffered and reports `zero_copy: false`.
+///
+/// ```
+/// # use zerocopy
+/// fn use_it(socket: &mut net.TcpStream, source: &mut File) {
+///     let _ = zerocopy.send_file(&mut *socket, &mut *source, 1, 32)
+/// }
+/// ```
 fn send_file(socket: &mut TcpStream, file: &mut File, offset: u64, length: u64): Result<Transfer, IoError> {
     validate_range(offset, length)?
     if length == 0 {
@@ -165,6 +201,145 @@ fn send_file(socket: &mut TcpStream, file: &mut File, offset: u64, length: u64):
     let bytes = result?
     let _ = restored?
     Result.Ok(Transfer { bytes, zero_copy: false })
+}
+
+priv struct LinuxSignals : C {
+    words: [u64; 16],
+}
+
+priv struct LinuxTimespec : C {
+    seconds: i64,
+    nanos: i64,
+}
+
+c {
+    priv fn sendfile(out: i32, input: i32, offset: CPtr<i64>, length: usize): isize
+    priv fn __errno_location(): CPtr<i32>
+    priv fn sigemptyset(set: CPtr<LinuxSignals>): i32
+    priv fn sigaddset(set: CPtr<LinuxSignals>, number: i32): i32
+    priv fn sigpending(set: CPtr<LinuxSignals>): i32
+    priv fn sigismember(set: CPtr<LinuxSignals>, number: i32): i32
+    priv fn pthread_sigmask(how: i32, set: CPtr<LinuxSignals>, old: CPtr<LinuxSignals>): i32
+    priv fn sigtimedwait(set: CPtr<LinuxSignals>, info: CPtr<CVoid>, timeout: CPtr<LinuxTimespec>): i32
+}
+
+priv struct MaskGuard {
+    previous: LinuxSignals,
+}
+
+MaskGuard : Drop {
+    fn drop(&mut self) {
+        if os == Os.Linux {
+            let _ = unsafe { pthread_sigmask(2, (&mut self.previous) as CPtr<LinuxSignals>, CPtr.null()) }
+        }
+    }
+}
+
+priv fn linux_send_one(output: i32, input: i32, offset: u64, length: usize): Result<usize, i32> {
+    // sendfile lacks MSG_NOSIGNAL. Block SIGPIPE on this OS thread only,
+    // consume a freshly generated EPIPE signal, then restore its old mask.
+    // These are synchronous extern calls; no Carrot task may migrate here.
+    let mut pipe = LinuxSignals { words: [0; 16] }
+    let mut pending = LinuxSignals { words: [0; 16] }
+    let mut previous = LinuxSignals { words: [0; 16] }
+    if unsafe { sigemptyset((&mut pipe) as CPtr<LinuxSignals>) } != 0
+        || unsafe { sigaddset((&mut pipe) as CPtr<LinuxSignals>, 13) } != 0
+        || unsafe { pthread_sigmask(0, (&mut pipe) as CPtr<LinuxSignals>, (&mut previous) as CPtr<LinuxSignals>) } !=
+            0 {
+        return Result.Err(95)
+    }
+    let _guard = MaskGuard { previous }
+    if unsafe { sigpending((&mut pending) as CPtr<LinuxSignals>) } != 0 {
+        return Result.Err(95)
+    }
+    let already = unsafe { sigismember((&mut pending) as CPtr<LinuxSignals>, 13) } != 0
+    let mut cursor = offset as i64
+    let n = unsafe { sendfile(output, input, (&mut cursor) as CPtr<i64>, length) }
+    if n >= 0 {
+        return Result.Ok(n as usize)
+    }
+    let code = unsafe { *__errno_location() }
+    if code == 32 && !already {
+        let mut zero = LinuxTimespec { seconds: 0, nanos: 0 }
+        loop {
+            let result = unsafe {
+                sigtimedwait((&mut pipe) as CPtr<LinuxSignals>, CPtr.null(), (&mut zero) as CPtr<LinuxTimespec>)
+            }
+            if result >= 0 || unsafe { *__errno_location() } != 4 {
+                break
+            }
+        }
+    }
+    Result.Err(code)
+}
+
+/// Prefer native Linux sendfile; use the provided total deadline for native
+/// socket readiness. The portable fallback uses normal stream timeouts.
+/// Native disk work can still block the current OS thread; choose the
+/// portable `send_file` when task-safe disk reads are required.
+///
+/// ```
+/// # use zerocopy
+/// fn use_it(socket: &mut net.TcpStream, source: &mut File) {
+///     let _ = zerocopy.send_file_kernel(&mut *socket, &mut *source, 1, 32, Option.Some(time.Duration.from_secs(1)))
+/// }
+/// ```
+fn send_file_kernel(
+    socket: &mut TcpStream,
+    file: &mut File,
+    offset: u64,
+    length: u64,
+    timeout: Option<Duration>,
+): Result<Transfer, IoError> {
+    validate_range(offset, length)?
+    if os != Os.Linux || length == 0 {
+        return send_file(socket, file, offset, length)
+    }
+    let socket_fd = socket.as_raw_fd()
+    let file_fd = file.as_raw_fd()
+    let started = Instant.now()
+    let mut sent: u64 = 0
+    while sent < length {
+        let count = (length - sent).min(1 << 20) as usize
+        match linux_send_one(socket_fd as i32, file_fd as i32, offset + sent, count) {
+            Result.Ok(0) => { return Result.Ok(Transfer { bytes: sent, zero_copy: sent > 0 }) }
+            Result.Ok(n) => sent += n as u64,
+            Result.Err(4) => {}
+            Result.Err(11) => {
+                let left = match timeout {
+                    Option.Some(duration) => {
+                        let elapsed = started.elapsed()
+                        if elapsed >= duration {
+                            return Result.Err(
+                                IoError.Write {
+                                    path: "sendfile socket".to_string(),
+                                    kind: IoErrorKind.TimedOut,
+                                    os_code: Option.None,
+                                },
+                            )
+                        }
+                        Option.Some(duration.saturating_sub(elapsed))
+                    }
+                    Option.None => Option.None,
+                }
+                let _ = wait_ready(socket_fd, Interest.Writable, left)?
+            }
+            Result.Err(22 | 38 | 95) => {
+                let remaining = send_file(socket, file, offset + sent, length - sent)?
+                return Result.Ok(Transfer { bytes: sent + remaining.bytes, zero_copy: false })
+            }
+            Result.Err(code) => {
+                return Result.Err(
+                    IoError.Write {
+                        path: "sendfile socket".to_string(),
+                        kind: __io_kind(code),
+                        os_code: Option.Some(code),
+                    },
+                )
+            }
+        }
+    }
+    Result.Ok(Transfer { bytes: sent, zero_copy: true })
 }
 
 test "file ranges preserve both cursors and fall back without losing bytes" {
@@ -206,4 +381,78 @@ test "portable file send honors explicit offsets on an in-process loopback" {
     }
     assert_eq(data.to_text()?.as_str(), "send")?
     assert_eq(source.seek(SeekFrom.Current(0))?, 0)?
+}
+
+test "kernel sendfile transfers an offset range without changing the source cursor" {
+    let dir = tempfile.TempDir.new()?
+    let path = dir.join("source")
+    write_file(path.as_str(), "0123456789")?
+    let mut source = File.open(path.as_str())?
+    let listener = net.TcpListener.bind("127.0.0.1:0")?
+    let address = listener.local_addr()?.to_text()
+    let mut outgoing = TcpStream.connect(address.as_str())?
+    let (mut incoming, _) = listener.accept()?
+    let actual = send_file_kernel(&mut outgoing, &mut source, 6, 8, Option.Some(Duration.from_secs(1)))?
+    assert_eq(actual.bytes, 4)?
+    assert_eq(actual.zero_copy, os == Os.Linux)?
+    let mut data = List<u8>.new()
+    incoming.read_exact(&mut data, 4)?
+    assert_eq(data.to_text()?.as_str(), "6789")?
+    assert_eq(source.seek(SeekFrom.Current(0))?, 0)?
+}
+
+test "kernel sendfile reports a closed write side instead of raising SIGPIPE" {
+    if os == Os.Linux {
+        let directory = tempfile.TempDir.new()?
+        let path = directory.join("file")
+        write_file(path.as_str(), "unwritten")?
+        let mut file = File.open(path.as_str())?
+        let listener = net.TcpListener.bind("127.0.0.1:0")?
+        let address = listener.local_addr()?.to_text()
+        let mut sender = TcpStream.connect(address.as_str())?
+        let (_reader, _) = listener.accept()?
+        sender.shutdown_write()?
+        let result = send_file_kernel(&mut sender, &mut file, 0, 9, Option.Some(Duration.from_secs(1)))
+        assert(result.err().unwrap().kind() == IoErrorKind.BrokenPipe)?
+    }
+}
+
+priv struct TestLinger : C {
+    enabled: i32,
+    delay: i32,
+}
+
+c {
+    priv fn setsockopt(socket: i32, level: i32, option: i32, pointer: CPtr<TestLinger>, length: u32): i32
+}
+
+test "kernel sendfile returns error when a loopback receiver closes abortively" {
+    if os == Os.Linux {
+        let directory = tempfile.TempDir.new()?
+        let path = directory.join("file")
+        write_file(path.as_str(), "unwritten")?
+        let mut file = File.open(path.as_str())?
+        let listener = net.TcpListener.bind("127.0.0.1:0")?
+        let address = listener.local_addr()?.to_text()
+        let mut sender = TcpStream.connect(address.as_str())?
+        let (receiver, _) = listener.accept()?
+        let mut reset = TestLinger { enabled: 1, delay: 0 }
+        assert_eq(unsafe { setsockopt(receiver.as_raw_fd() as i32, 1, 13, (&mut reset) as CPtr<TestLinger>, 8) }, 0)?
+        receiver.close()?
+        let mut observed = false
+        for _ in 0..100 {
+            if let Result.Err(why) = send_file_kernel(
+                &mut sender,
+                &mut file,
+                0,
+                9,
+                Option.Some(Duration.from_millis(100)),
+            ) {
+                assert(why.kind() == IoErrorKind.ConnectionReset || why.kind() == IoErrorKind.BrokenPipe)?
+                observed = true
+                break
+            }
+        }
+        assert(observed)?
+    }
 }

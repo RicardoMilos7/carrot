@@ -1,0 +1,655 @@
+//! Synchronous BlueZ central operations over an explicitly opened system bus.
+priv use std.dylib.Library
+priv use std.target.{Os, os}
+
+priv use bluetooth.Uuid
+
+priv type Handle = CPtr<CVoid>
+
+/// An invalid input, backend error, or resource bound.
+///
+/// ```
+/// # use bluetooth
+/// assert(bluetooth.BluetoothError.InvalidInput != bluetooth.BluetoothError.Unsupported)
+/// ```
+error enum BluetoothError : Clone, Eq, Debug {
+    Unsupported "this host has no compatible Bluetooth backend",
+    MissingBackend(String) "BlueZ system bus backend unavailable: {0}",
+    InvalidInput "invalid Bluetooth path, timeout, or payload",
+    InvalidReply "invalid BlueZ system bus reply",
+    Limit "BlueZ discovery or payload exceeded its bound",
+    System(i32) "BlueZ system bus call failed with errno {0}",
+}
+
+/// An owned projection of one managed BlueZ interface.
+///
+/// ```
+/// # use bluetooth
+/// fn use_it(obj: &bluetooth.Object) {
+///     let _ = obj.path.as_str()
+/// }
+/// ```
+struct Object {
+    path: String,
+    interface_name: String,
+    name: Option<String>,
+    address: Option<String>,
+    powered: Option<bool>,
+    connected: Option<bool>,
+    rssi: Option<i16>,
+    uuid: Option<Uuid>,
+}
+
+priv struct Symbols : Copy {
+    open: c fn(CPtr<Handle>): i32,
+    bus_unref: c fn(Handle): Handle,
+    message_unref: c fn(Handle): Handle,
+    new_call: c fn(Handle, CPtr<Handle>, CPtr<CChar>, CPtr<CChar>, CPtr<CChar>, CPtr<CChar>): i32,
+    call: c fn(Handle, Handle, u64, Handle, CPtr<Handle>): i32,
+    begin_read: c fn(Handle, CChar, CPtr<CChar>): i32,
+    end_read: c fn(Handle): i32,
+    read_basic: c fn(Handle, CChar, Handle): i32,
+    read_array: c fn(Handle, CChar, CPtr<Handle>, CPtr<usize>): i32,
+    skip: c fn(Handle, CPtr<CChar>): i32,
+    begin_write: c fn(Handle, CChar, CPtr<CChar>): i32,
+    end_write: c fn(Handle): i32,
+    append_basic: c fn(Handle, CChar, Handle): i32,
+    append_array: c fn(Handle, CChar, Handle, usize): i32,
+    peek: c fn(Handle, CPtr<CChar>, CPtr<CPtr<CChar>>): i32,
+}
+
+priv unsafe fn symbol(library: &Library, name: str): Result<Handle, BluetoothError> {
+    let addr = library.symbol(name).map_err(|why| BluetoothError.MissingBackend(format("{why}")))?
+    if addr.is_null() {
+        return Result.Err(BluetoothError.MissingBackend(name.to_string()))
+    }
+    Result.Ok(addr)
+}
+
+priv unsafe fn load(lib: &Library): Result<Symbols, BluetoothError> {
+    Result.Ok(Symbols {
+        open: symbol(lib, "sd_bus_open_system")? as c fn(CPtr<Handle>): i32,
+        bus_unref: symbol(lib, "sd_bus_unref")? as c fn(Handle): Handle,
+        message_unref: symbol(lib, "sd_bus_message_unref")? as c fn(Handle): Handle,
+        new_call: symbol(lib, "sd_bus_message_new_method_call")? as c fn(
+            Handle,
+            CPtr<Handle>,
+            CPtr<CChar>,
+            CPtr<CChar>,
+            CPtr<CChar>,
+            CPtr<CChar>,
+        ): i32,
+        call: symbol(lib, "sd_bus_call")? as c fn(Handle, Handle, u64, Handle, CPtr<Handle>): i32,
+        begin_read: symbol(lib, "sd_bus_message_enter_container")? as c fn(Handle, CChar, CPtr<CChar>): i32,
+        end_read: symbol(lib, "sd_bus_message_exit_container")? as c fn(Handle): i32,
+        read_basic: symbol(lib, "sd_bus_message_read_basic")? as c fn(Handle, CChar, Handle): i32,
+        read_array: symbol(lib, "sd_bus_message_read_array")? as c fn(Handle, CChar, CPtr<Handle>, CPtr<usize>): i32,
+        skip: symbol(lib, "sd_bus_message_skip")? as c fn(Handle, CPtr<CChar>): i32,
+        begin_write: symbol(lib, "sd_bus_message_open_container")? as c fn(Handle, CChar, CPtr<CChar>): i32,
+        end_write: symbol(lib, "sd_bus_message_close_container")? as c fn(Handle): i32,
+        append_basic: symbol(lib, "sd_bus_message_append_basic")? as c fn(Handle, CChar, Handle): i32,
+        append_array: symbol(lib, "sd_bus_message_append_array")? as c fn(Handle, CChar, Handle, usize): i32,
+        peek: symbol(lib, "sd_bus_message_peek_type")? as c fn(Handle, CPtr<CChar>, CPtr<CPtr<CChar>>): i32,
+    })
+}
+
+priv fn checked(value: i32): Result<i32, BluetoothError> {
+    if value < 0 {
+        Result.Err(BluetoothError.System(-value))
+    } else {
+        Result.Ok(value)
+    }
+}
+
+priv fn present(value: i32): Result<(), BluetoothError> {
+    if checked(value)? == 0 {
+        Result.Err(BluetoothError.InvalidReply)
+    } else {
+        Result.Ok(())
+    }
+}
+
+priv struct Message {
+    pointer: Handle,
+    symbols: Symbols,
+}
+
+Message : Drop {
+    fn drop(&mut self) {
+        let _ = unsafe { (self.symbols.message_unref)(self.pointer) }
+    }
+}
+
+Message {
+    fn begin_read(&self, kind: u8, contents: str): Result<bool, BluetoothError> {
+        let signature = CString.from(contents)
+        let code = unsafe { (self.symbols.begin_read)(self.pointer, kind as CChar, signature.as_ptr()) }
+        Result.Ok(checked(code)? > 0)
+    }
+
+    fn end_read(&self): Result<(), BluetoothError> {
+        let _ = checked(unsafe { (self.symbols.end_read)(self.pointer) })?
+        Result.Ok(())
+    }
+
+    fn text(&self, kind: u8): Result<String, BluetoothError> {
+        unsafe {
+            let mut found = CPtr<CChar>.null()
+            present((self.symbols.read_basic)(self.pointer, kind as CChar, (&mut found) as Handle))?
+            if found.is_null() {
+                return Result.Err(BluetoothError.InvalidReply)
+            }
+            let text = CStr.to_string(found)
+            if text.len() > 4096 {
+                return Result.Err(BluetoothError.Limit)
+            }
+            Result.Ok(text)
+        }
+    }
+
+    fn boolean(&self): Result<bool, BluetoothError> {
+        let mut found: i32 = 0
+        present(unsafe { (self.symbols.read_basic)(self.pointer, 98 as CChar, (&mut found) as Handle) })?
+        Result.Ok(found != 0)
+    }
+
+    fn signed_short(&self): Result<i16, BluetoothError> {
+        let mut found: i16 = 0
+        present(unsafe { (self.symbols.read_basic)(self.pointer, 110 as CChar, (&mut found) as Handle) })?
+        Result.Ok(found)
+    }
+
+    fn skip(&self, contents: str): Result<(), BluetoothError> {
+        let signature = CString.from(contents)
+        present(unsafe { (self.symbols.skip)(self.pointer, signature.as_ptr()) })
+    }
+
+    fn variant_type(&self): Result<String, BluetoothError> {
+        unsafe {
+            let mut kind: CChar = 0
+            let mut contents = CPtr<CChar>.null()
+            present(
+                (self.symbols.peek)(self.pointer, (&mut kind) as CPtr<CChar>, (&mut contents) as CPtr<CPtr<CChar>>),
+            )?
+            if kind != 118 || contents.is_null() {
+                return Result.Err(BluetoothError.InvalidReply)
+            }
+            Result.Ok(CStr.to_string(contents))
+        }
+    }
+
+    fn bytes(&self): Result<List<u8>, BluetoothError> {
+        unsafe {
+            let mut found = Handle.null()
+            let mut length: usize = 0
+            present(
+                (self.symbols.read_array)(
+                    self.pointer,
+                    121 as CChar,
+                    (&mut found) as CPtr<Handle>,
+                    (&mut length) as CPtr<usize>,
+                ),
+            )?
+            if length > 65536 {
+                return Result.Err(BluetoothError.Limit)
+            }
+            if length != 0 && found.is_null() {
+                return Result.Err(BluetoothError.InvalidReply)
+            }
+            let source = found as CPtr<u8>
+            let mut bytes = List<u8>.with_capacity(length)
+            for i in 0..length {
+                bytes.push(*(source + i))
+            }
+            Result.Ok(bytes)
+        }
+    }
+
+    fn begin_write(&self, kind: u8, contents: str): Result<(), BluetoothError> {
+        let signature = CString.from(contents)
+        let _ = checked(unsafe { (self.symbols.begin_write)(self.pointer, kind as CChar, signature.as_ptr()) })?
+        Result.Ok(())
+    }
+
+    fn end_write(&self): Result<(), BluetoothError> {
+        let _ = checked(unsafe { (self.symbols.end_write)(self.pointer) })?
+        Result.Ok(())
+    }
+
+    fn put_text(&self, text: str): Result<(), BluetoothError> {
+        let value = CString.from(text)
+        let _ = checked(unsafe { (self.symbols.append_basic)(self.pointer, 115 as CChar, value.as_ptr() as Handle) })?
+        Result.Ok(())
+    }
+
+    fn put_bytes(&self, data: [u8]): Result<(), BluetoothError> {
+        unsafe {
+            let pointer = if data.is_empty() { Handle.null() } else { (&data[0]) as Handle }
+            let _ = checked((self.symbols.append_array)(self.pointer, 121 as CChar, pointer, data.len()))?
+        }
+        Result.Ok(())
+    }
+
+    fn option_text(&self, key: str, data: str): Result<(), BluetoothError> {
+        self.begin_write(101, "sv")?
+        self.put_text(key)?
+        self.begin_write(118, "s")?
+        self.put_text(data)?
+        self.end_write()?
+        self.end_write()
+    }
+}
+
+/// A Linux central connection to the BlueZ service. No bus connection is
+/// created merely by importing the package.
+///
+/// ```
+/// # use bluetooth
+/// fn use_it(central: &bluetooth.Bluez) {
+///     let _ = central.adapters()
+/// }
+/// ```
+struct Bluez {
+    priv library: Library,
+    priv symbols: Symbols,
+    priv pointer: Handle,
+    priv timeout_us: u64,
+}
+
+Bluez : Drop {
+    fn drop(&mut self) {
+        let _ = unsafe { (self.symbols.bus_unref)(self.pointer) }
+    }
+}
+
+priv fn valid_path(path: str): bool {
+    if !path.starts_with("/org/bluez/") || path.len() > 512 || path.ends_with("/") {
+        return false
+    }
+    for part in path[1..path.len()].split_char('/') {
+        if part.is_empty() {
+            return false
+        }
+        for byte in part.as_bytes() {
+            if !(
+                (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95
+            ) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn property(message: &Message, entry: &mut Object, key: str): Result<(), BluetoothError> {
+    let variant = message.variant_type()?
+    let kind = variant.as_str()
+    if (kind == "s" && (key == "Name" || key == "Address" || key == "UUID"))
+        || (kind == "b" && (key == "Powered" || key == "Connected"))
+        || (kind == "n" && key == "RSSI") {
+        if !message.begin_read(118, kind)? {
+            return Result.Err(BluetoothError.InvalidReply)
+        }
+        match key {
+            "Name" => entry.name = Option.Some(message.text(115)?),
+            "Address" => entry.address = Option.Some(message.text(115)?),
+            "Powered" => entry.powered = Option.Some(message.boolean()?),
+            "Connected" => entry.connected = Option.Some(message.boolean()?),
+            "RSSI" => entry.rssi = Option.Some(message.signed_short()?),
+            "UUID" => entry.uuid = Uuid.parse(message.text(115)?.as_str()).ok(),
+            _ => {}
+        }
+        message.end_read()?
+        return Result.Ok(())
+    }
+    message.skip("v")
+}
+
+priv fn objects(reply: &Message): Result<List<Object>, BluetoothError> {
+    let mut list = List<Object>.new()
+    if !reply.begin_read(97, r"{oa{sa{sv}}}")? {
+        return Result.Err(BluetoothError.InvalidReply)
+    }
+    let mut object_count: usize = 0
+    while reply.begin_read(101, r"oa{sa{sv}}")? {
+        object_count += 1
+        if object_count > 4096 {
+            return Result.Err(BluetoothError.Limit)
+        }
+        let path = reply.text(111)?
+        if !reply.begin_read(97, r"{sa{sv}}")? {
+            return Result.Err(BluetoothError.InvalidReply)
+        }
+        let mut interfaces: usize = 0
+        while reply.begin_read(101, r"sa{sv}")? {
+            interfaces += 1
+            if interfaces > 128 || list.len() >= 8192 {
+                return Result.Err(BluetoothError.Limit)
+            }
+            let interface_name = reply.text(115)?
+            if !interface_name.starts_with("org.bluez.") || !valid_path(path.as_str()) {
+                reply.skip(r"a{sv}")?
+                reply.end_read()?
+                continue
+            }
+            let mut obj = Object {
+                path: path.clone(),
+                interface_name,
+                name: Option.None,
+                address: Option.None,
+                powered: Option.None,
+                connected: Option.None,
+                rssi: Option.None,
+                uuid: Option.None,
+            }
+            if !reply.begin_read(97, r"{sv}")? {
+                return Result.Err(BluetoothError.InvalidReply)
+            }
+            let mut properties: usize = 0
+            while reply.begin_read(101, "sv")? {
+                properties += 1
+                if properties > 128 {
+                    return Result.Err(BluetoothError.Limit)
+                }
+                let key = reply.text(115)?
+                property(reply, &mut obj, key.as_str())?
+                reply.end_read()?
+            }
+            reply.end_read()?
+            reply.end_read()?
+            list.push(obj)
+        }
+        reply.end_read()?
+        reply.end_read()?
+    }
+    reply.end_read()?
+    Result.Ok(list)
+}
+
+Bluez {
+    /// Linux only, using the system libsystemd and the system D-Bus service.
+    /// No radio operation is initiated by opening the bus connection.
+    ///
+    /// ```
+    /// # use bluetooth
+    /// fn use_it() {
+    ///     let _ = bluetooth.Bluez.open(1000)
+    /// }
+    /// ```
+    fn open(timeout_ms: u32): Result<Bluez, BluetoothError> {
+        if os != Os.Linux {
+            return Result.Err(BluetoothError.Unsupported)
+        }
+        if timeout_ms == 0 || timeout_ms > 60000 {
+            return Result.Err(BluetoothError.InvalidInput)
+        }
+        let library = Library
+            .open_system("libsystemd.so.0")
+            .map_err(|why| BluetoothError.MissingBackend(format("{why}")))?
+        Bluez.start(library, timeout_ms)
+    }
+
+    /// Caller vouches for the ABI and trust of a non-system sd-bus library.
+    ///
+    /// ```
+    /// # use bluetooth
+    /// fn use_it(path: str) {
+    ///     let _ = unsafe { bluetooth.Bluez.open_library(path, 1000) }
+    /// }
+    /// ```
+    unsafe fn open_library(path: str, timeout_ms: u32): Result<Bluez, BluetoothError> {
+        if os != Os.Linux {
+            return Result.Err(BluetoothError.Unsupported)
+        }
+        if timeout_ms == 0 || timeout_ms > 60000 {
+            return Result.Err(BluetoothError.InvalidInput)
+        }
+        let library = Library.open(path).map_err(|why| BluetoothError.MissingBackend(format("{why}")))?
+        Bluez.start(library, timeout_ms)
+    }
+
+    priv fn start(library: Library, timeout_ms: u32): Result<Bluez, BluetoothError> {
+        unsafe {
+            let symbols = load(&library)?
+            let mut pointer = Handle.null()
+            let _ = checked((symbols.open)((&mut pointer) as CPtr<Handle>))?
+            if pointer.is_null() {
+                return Result.Err(BluetoothError.InvalidReply)
+            }
+            Result.Ok(Bluez { library, symbols, pointer, timeout_us: timeout_ms as u64 * 1000 })
+        }
+    }
+
+    priv fn request(&self, path: str, iface: str, method: str): Result<Message, BluetoothError> {
+        let manager = path == "/" && iface == "org.freedesktop.DBus.ObjectManager" && method == "GetManagedObjects"
+        if !manager && !valid_path(path) {
+            return Result.Err(BluetoothError.InvalidInput)
+        }
+        let dest = CString.from("org.bluez")
+        let path_c = CString.from(path)
+        let interface_c = CString.from(iface)
+        let method_c = CString.from(method)
+        unsafe {
+            let mut out = Handle.null()
+            let _ = checked(
+                (self.symbols.new_call)(
+                    self.pointer,
+                    (&mut out) as CPtr<Handle>,
+                    dest.as_ptr(),
+                    path_c.as_ptr(),
+                    interface_c.as_ptr(),
+                    method_c.as_ptr(),
+                ),
+            )?
+            if out.is_null() {
+                return Result.Err(BluetoothError.InvalidReply)
+            }
+            Result.Ok(Message { pointer: out, symbols: self.symbols })
+        }
+    }
+
+    priv fn call(&self, request: &Message): Result<Message, BluetoothError> {
+        unsafe {
+            let mut out = Handle.null()
+            let _ = checked(
+                (self.symbols.call)(
+                    self.pointer,
+                    request.pointer,
+                    self.timeout_us,
+                    Handle.null(),
+                    (&mut out) as CPtr<Handle>,
+                ),
+            )?
+            if out.is_null() {
+                return Result.Err(BluetoothError.InvalidReply)
+            }
+            Result.Ok(Message { pointer: out, symbols: self.symbols })
+        }
+    }
+
+    priv fn command(&self, path: str, iface: str, method: str): Result<(), BluetoothError> {
+        let request = self.request(path, iface, method)?
+        let _ = self.call(&request)?
+        Result.Ok(())
+    }
+
+    /// Snapshot managed adapters, known devices, services and characteristics.
+    ///
+    /// ```
+    /// # use bluetooth
+    /// fn use_it(central: &bluetooth.Bluez) {
+    ///     let _ = central.objects()
+    /// }
+    /// ```
+    fn objects(&self): Result<List<Object>, BluetoothError> {
+        let request = self.request("/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects")?
+        let reply = self.call(&request)?
+        objects(&reply)
+    }
+
+    /// List BlueZ adapters in the snapshot.
+    ///
+    /// ```
+    /// # use bluetooth
+    /// fn use_it(central: &bluetooth.Bluez) {
+    ///     let _ = central.adapters()
+    /// }
+    /// ```
+    fn adapters(&self): Result<List<Object>, BluetoothError> {
+        self.named("org.bluez.Adapter1")
+    }
+
+    /// List devices known to BlueZ.
+    ///
+    /// ```
+    /// # use bluetooth
+    /// fn use_it(central: &bluetooth.Bluez) {
+    ///     let _ = central.devices()
+    /// }
+    /// ```
+    fn devices(&self): Result<List<Object>, BluetoothError> {
+        self.named("org.bluez.Device1")
+    }
+
+    priv fn named(&self, name: str): Result<List<Object>, BluetoothError> {
+        let mut out = List<Object>.new()
+        for item in self.objects()?.into_iter() {
+            if item.interface_name.as_str() == name {
+                out.push(item)
+            }
+        }
+        Result.Ok(out)
+    }
+
+    /// Start this connection's LE discovery on a selected adapter.
+    ///
+    /// ```
+    /// # use bluetooth
+    /// fn use_it(central: &bluetooth.Bluez, adapter: str) {
+    ///     let _ = central.start_scan(adapter)
+    /// }
+    /// ```
+    fn start_scan(&self, adapter: str): Result<(), BluetoothError> {
+        let request = self.request(adapter, "org.bluez.Adapter1", "SetDiscoveryFilter")?
+        request.begin_write(97, r"{sv}")?
+        request.option_text("Transport", "le")?
+        request.end_write()?
+        let _ = self.call(&request)?
+        self.command(adapter, "org.bluez.Adapter1", "StartDiscovery")
+    }
+
+    /// Release this connection's discovery session on an adapter.
+    ///
+    /// ```
+    /// # use bluetooth
+    /// fn use_it(central: &bluetooth.Bluez, adapter: str) {
+    ///     let _ = central.stop_scan(adapter)
+    /// }
+    /// ```
+    fn stop_scan(&self, adapter: str): Result<(), BluetoothError> {
+        self.command(adapter, "org.bluez.Adapter1", "StopDiscovery")
+    }
+
+    /// Ask BlueZ to connect to the selected device.
+    ///
+    /// ```
+    /// # use bluetooth
+    /// fn use_it(central: &bluetooth.Bluez, device: str) {
+    ///     let _ = central.connect(device)
+    /// }
+    /// ```
+    fn connect(&self, device: str): Result<(), BluetoothError> {
+        self.command(device, "org.bluez.Device1", "Connect")
+    }
+
+    /// Disconnect the selected device.
+    ///
+    /// ```
+    /// # use bluetooth
+    /// fn use_it(central: &bluetooth.Bluez, device: str) {
+    ///     let _ = central.disconnect(device)
+    /// }
+    /// ```
+    fn disconnect(&self, device: str): Result<(), BluetoothError> {
+        self.command(device, "org.bluez.Device1", "Disconnect")
+    }
+
+    /// Read the selected GATT characteristic.
+    ///
+    /// ```
+    /// # use bluetooth
+    /// fn use_it(central: &bluetooth.Bluez, characteristic: str) {
+    ///     let _ = central.read_characteristic(characteristic)
+    /// }
+    /// ```
+    fn read_characteristic(&self, characteristic: str): Result<List<u8>, BluetoothError> {
+        self.read_value(characteristic, "org.bluez.GattCharacteristic1")
+    }
+
+    /// Read the selected GATT descriptor.
+    ///
+    /// ```
+    /// # use bluetooth
+    /// fn use_it(central: &bluetooth.Bluez, descriptor: str) {
+    ///     let _ = central.read_descriptor(descriptor)
+    /// }
+    /// ```
+    fn read_descriptor(&self, descriptor: str): Result<List<u8>, BluetoothError> {
+        self.read_value(descriptor, "org.bluez.GattDescriptor1")
+    }
+
+    priv fn read_value(&self, path: str, iface: str): Result<List<u8>, BluetoothError> {
+        let request = self.request(path, iface, "ReadValue")?
+        request.begin_write(97, r"{sv}")?
+        request.end_write()?
+        let reply = self.call(&request)?
+        reply.bytes()
+    }
+
+    /// Write a characteristic with a response or as a command.
+    ///
+    /// ```
+    /// # use bluetooth
+    /// fn use_it(central: &bluetooth.Bluez, characteristic: str) {
+    ///     let _ = central.write_characteristic(characteristic, "abc".as_bytes(), true)
+    /// }
+    /// ```
+    fn write_characteristic(&self, characteristic: str, data: [u8], with_response: bool): Result<(), BluetoothError> {
+        self.write_value(characteristic, "org.bluez.GattCharacteristic1", data, Option.Some(with_response))
+    }
+
+    /// Write the selected GATT descriptor.
+    ///
+    /// ```
+    /// # use bluetooth
+    /// fn use_it(central: &bluetooth.Bluez, descriptor: str) {
+    ///     let _ = central.write_descriptor(descriptor, "abc".as_bytes())
+    /// }
+    /// ```
+    fn write_descriptor(&self, descriptor: str, data: [u8]): Result<(), BluetoothError> {
+        self.write_value(descriptor, "org.bluez.GattDescriptor1", data, Option.None)
+    }
+
+    priv fn write_value(&self, path: str, iface: str, data: [u8], response: Option<bool>): Result<(), BluetoothError> {
+        if data.len() > 65536 {
+            return Result.Err(BluetoothError.Limit)
+        }
+        let request = self.request(path, iface, "WriteValue")?
+        request.put_bytes(data)?
+        request.begin_write(97, r"{sv}")?
+        if let Option.Some(with_response) = response {
+            request.option_text("type", if with_response { "request" } else { "command" })?
+        }
+        request.end_write()?
+        let _ = self.call(&request)?
+        Result.Ok(())
+    }
+}
+
+test "BlueZ calls are confined to canonical BlueZ object paths" {
+    assert(valid_path("/org/bluez/hci0/dev_00_00_00_00_00_00/service001/char002"))?
+    assert(!valid_path("/org/bluez//hci0"))?
+    assert(!valid_path("/org/bluez/hci0/../hci1"))?
+    assert(!valid_path("/org/bluez/hci0\0"))?
+    assert(!valid_path("/org/freedesktop/other"))?
+}

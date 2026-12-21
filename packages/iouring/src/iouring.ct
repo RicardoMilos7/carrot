@@ -13,6 +13,14 @@ priv const CQ_OFFSET: i64 = 0x08000000
 priv const SQE_OFFSET: i64 = 0x10000000
 priv const MAX_ENTRIES: u32 = 4096
 
+/// A queue, policy, or operating-system failure.
+///
+/// ```
+/// # use iouring
+/// if target.os == target.Os.Linux {
+///     assert(iouring.Ring.new(0).err() == Option.Some(iouring.RingError.BadSize))
+/// }
+/// ```
 error enum RingError : Copy, Clone, Eq, Debug {
     Unsupported "io_uring is unavailable on this host",
     Blocked "io_uring was disabled by policy or permissions",
@@ -178,6 +186,14 @@ priv fn valid_params(p: &Setup, sq_bytes: usize, cq_bytes: usize): bool {
         && bound(p.cq.cqes, p.cq_entries as usize * 16, 8, cq_bytes)
 }
 
+/// A finished operation and any returned file owner.
+///
+/// ```
+/// # use iouring
+/// fn use_it(completion: &iouring.Completion) {
+///     let _ = completion.user_data
+/// }
+/// ```
 struct Completion {
     user_data: u64,
     result: i32,
@@ -187,6 +203,13 @@ struct Completion {
 }
 
 Completion {
+    /// Translate a result word into a byte count or standard I/O error.
+    ///
+    /// ```
+    /// # use iouring
+    /// let done = iouring.Completion { user_data: 7, result: 3, flags: 0, file: Option.None }
+    /// assert_eq(done.io_result().unwrap(), 3)
+    /// ```
     fn io_result(&self): Result<i32, IoError> {
         if self.result >= 0 {
             return Result.Ok(self.result)
@@ -203,6 +226,13 @@ Completion {
 }
 
 /// No SQPOLL/background submission, raw FFI, or borrowed buffers are exposed.
+///
+/// ```
+/// # use iouring
+/// fn use_it(queue: &mut iouring.Ring) {
+///     let _ = queue.nop(1)
+/// }
+/// ```
 struct Ring {
     priv fd: Descriptor,
     priv sq: Mapping,
@@ -216,11 +246,26 @@ struct Ring {
 }
 
 Ring {
+    /// Create a ring with the kernel's default completion-queue size.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn use_it() {
+    ///     let _ = iouring.Ring.new(8)
+    /// }
+    /// ```
     fn new(entries: u32): Result<Ring, RingError> {
         Ring.with_cq_size(entries, Option.None)
     }
 
     /// Request CQSIZE explicitly. A missing value selects the kernel default.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn use_it() {
+    ///     let _ = iouring.Ring.with_cq_size(8, Option.Some(16))
+    /// }
+    /// ```
     fn with_cq_size(entries: u32, completion_entries: Option<u32>): Result<Ring, RingError> {
         if os != Os.Linux {
             return Result.Err(RingError.Unsupported)
@@ -359,16 +404,38 @@ Ring {
         Result.Ok(())
     }
 
+    /// Stage a no-op identified by user_data.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn use_it(ring: &mut iouring.Ring) {
+    ///     let _ = ring.nop(42)
+    /// }
+    /// ```
     fn nop(&mut self, user_data: u64): Result<(), RingError> {
         self.queue(user_data, 0, -1, false)
     }
 
     /// A linked NOP to order a test or the next submitted operation.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn use_it(ring: &mut iouring.Ring) {
+    ///     let _ = ring.linked_nop(41)
+    /// }
+    /// ```
     fn linked_nop(&mut self, user_data: u64): Result<(), RingError> {
         self.queue(user_data, 0, -1, true)
     }
 
     /// Queue fsync on an owned file. No user address is handed to the kernel.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn use_it(ring: &mut iouring.Ring, file: File) {
+    ///     let _ = ring.fsync(43, file)
+    /// }
+    /// ```
     fn fsync(&mut self, user_data: u64, file: File): Result<(), RingError> {
         self.queue(user_data, 3, file.as_raw_fd() as i32, false)?
         let _ = self.files.insert(user_data, file)
@@ -377,6 +444,13 @@ Ring {
 
     /// Publish staged entries and ask the kernel to consume them. Repeat
     /// after a partial submission; no entry is copied a second time.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn use_it(ring: &mut iouring.Ring) {
+    ///     let _ = ring.submit()
+    /// }
+    /// ```
     fn submit(&mut self): Result<u32, RingError> {
         if os != Os.Linux {
             return Result.Err(RingError.Unsupported)
@@ -396,6 +470,13 @@ Ring {
     }
 
     /// Pop a ready completion without parking the calling task.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn use_it(ring: &mut iouring.Ring) {
+    ///     let _ = ring.pop()
+    /// }
+    /// ```
     fn pop(&mut self): Result<Option<Completion>, RingError> {
         if os != Os.Linux {
             return Result.Err(RingError.Unsupported)
@@ -422,14 +503,37 @@ Ring {
 
     /// Parks through the standard I/O reactor when called by a task. On a
     /// native thread, the same readiness operation blocks until a CQE arrives.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn use_it(ring: &mut iouring.Ring) {
+    ///     let _ = ring.wait_async()
+    /// }
+    /// ```
     fn wait_async(&mut self): Result<Completion, IoError> {
         self.wait_timeout(Option.None)
     }
 
+    /// Wait for a completion with no user timeout.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn use_it(ring: &mut iouring.Ring) {
+    ///     let _ = ring.wait()
+    /// }
+    /// ```
     fn wait(&mut self): Result<Completion, IoError> {
         self.wait_timeout(Option.None)
     }
 
+    /// Wait up to a configured time limit.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn use_it(ring: &mut iouring.Ring) {
+    ///     let _ = ring.wait_timeout(Option.Some(time.Duration.from_secs(1)))
+    /// }
+    /// ```
     fn wait_timeout(&mut self, timeout: Option<Duration>): Result<Completion, IoError> {
         if os != Os.Linux {
             return Result.Err(ring_io(RingError.Unsupported))
@@ -465,6 +569,13 @@ Ring {
     }
 
     /// Query supported opcodes without exposing raw submission.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn use_it(ring: &iouring.Ring) {
+    ///     let _ = ring.probe()
+    /// }
+    /// ```
     fn probe(&self): Result<List<u8>, RingError> {
         if os != Os.Linux {
             return Result.Err(RingError.Unsupported)

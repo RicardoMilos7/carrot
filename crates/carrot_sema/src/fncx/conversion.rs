@@ -13,22 +13,20 @@ use carrot_tir::{self as tir, FloatTy, FuncId, IntTy, Ty};
 /// value (FR1). `isize` and `usize` use the build target's pointer width.
 pub(crate) fn lossless_from(to: &Ty, from: &Ty) -> bool {
     match (from, to) {
-        (Ty::Int(f), Ty::Int(t)) => t.min() <= f.min() && f.max() <= t.max(),
-        // Every integer whose magnitude is at most 2^p is exact in a float with a p-bit significand.
-        (Ty::Int(f), Ty::Float(t)) => {
-            let limit = 1i128 << significand_bits(*t);
-            f.min().abs().max(f.max()) <= limit
-        }
+        // A signed minimum may have no signed magnitude, and the u128 maximum is stored as -1.
+        (Ty::Int(f), Ty::Int(t)) => match (f.signed(), t.signed()) {
+            (true, false) => false,
+            (false, true) => f.bits() < t.bits(),
+            _ => f.bits() <= t.bits(),
+        },
+        (Ty::Int(f), Ty::Float(t)) => f.bits() - u32::from(f.signed()) <= significand_bits(*t),
         (Ty::Float(FloatTy::F32), Ty::Float(FloatTy::F64)) => true,
         (Ty::Bool, Ty::Int(_)) => true,
-        (Ty::Char, Ty::Int(t)) => t.min() <= 0 && LAST_SCALAR <= t.max(),
+        (Ty::Char, Ty::Int(t)) => t.bits() - u32::from(t.signed()) >= 21,
         (Ty::Int(IntTy::U8), Ty::Char) => true,
         _ => from == to && matches!(from, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char),
     }
 }
-
-/// The largest Unicode scalar value, as a `char` holds it.
-const LAST_SCALAR: i128 = 0x10_FFFF;
 
 /// Whether `e` is an integer literal, with or without the minus sign before it (FR2). An integer literal has no
 /// suffix, so its type is the one its context gives it.
@@ -150,8 +148,14 @@ mod tests {
             (int(IntTy::Usize), int(IntTy::U32), true),
             (int(IntTy::Isize), int(IntTy::U32), true),
             (int(IntTy::U64), int(IntTy::I32), false),
+            (int(IntTy::I128), int(IntTy::U64), true),
+            (int(IntTy::I128), int(IntTy::U128), false),
+            (int(IntTy::U64), int(IntTy::U128), false),
+            (int(IntTy::U128), int(IntTy::I128), false),
             (float(FloatTy::F64), int(IntTy::I32), true),
             (float(FloatTy::F64), int(IntTy::I64), false),
+            (float(FloatTy::F64), int(IntTy::I128), false),
+            (float(FloatTy::F64), int(IntTy::U128), false),
             (float(FloatTy::F32), int(IntTy::I16), true),
             (float(FloatTy::F32), int(IntTy::I32), false),
             (float(FloatTy::F64), float(FloatTy::F32), true),
@@ -163,6 +167,7 @@ mod tests {
             (int(IntTy::U8), Ty::Char, false),
             (int(IntTy::I16), Ty::Char, false),
             (int(IntTy::U32), Ty::Char, true),
+            (int(IntTy::U128), Ty::Char, true),
             (Ty::Char, Ty::Char, true),
             (Ty::Bool, Ty::Char, false),
             (float(FloatTy::F64), float(FloatTy::F64), true),

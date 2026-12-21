@@ -2,6 +2,12 @@
 
 priv use std.fs
 
+/// The five chart families accepted by the SVG renderer.
+///
+/// ```
+/// use charts
+/// assert(charts.Chart.new(charts.Kind.Scatter).is_ok())
+/// ```
 enum Kind : Copy, Clone, Eq, Debug {
     Line,
     Bar,
@@ -9,17 +15,37 @@ enum Kind : Copy, Clone, Eq, Debug {
     Histogram,
     Pie,
 }
+/// A numeric x/y pair in series coordinates.
+///
+/// ```
+/// use charts
+/// assert_eq(charts.Sample.new(2.0, 3.0).x, 2.0)
+/// ```
 struct Sample : Copy, Clone, Eq, Debug {
     x: f64,
     y: f64,
 }
 
 Sample {
+    /// Build a sample from its two coordinates.
+    ///
+    /// ```
+    /// use charts
+    /// assert_eq(charts.Sample.new(2.0, 3.0).y, 3.0)
+    /// ```
     fn new(x: f64, y: f64): Sample {
         Sample { x, y }
     }
 }
 
+/// A labeled set of samples with one sRGB fill or stroke.
+///
+/// ```
+/// use charts
+/// let samples = List.from([charts.Sample.new(1.0, 2.0)])
+/// let series = charts.Series.new("Orders", samples, 0x4455aa)
+/// assert_eq(series.label.as_str(), "Orders")
+/// ```
 struct Series {
     label: String,
     priv data: List<Sample>,
@@ -27,11 +53,26 @@ struct Series {
 }
 
 Series {
+    /// Construct a series without rendering it.
+    ///
+    /// ```
+    /// use charts
+    /// let samples = List.from([charts.Sample.new(1.0, 2.0)])
+    /// let series = charts.Series.new("Orders", samples, 0x4455aa)
+    /// assert_eq(series.label.as_str(), "Orders")
+    /// ```
     fn new(label: str, data: List<Sample>, rgb: u32): Series {
         Series { label: label.to_string(), data, rgb: rgb & 0x00ffffff }
     }
 }
 
+/// One nonnegative segment of a pie chart.
+///
+/// ```
+/// use charts
+/// let slice = charts.Slice.new("Retail", 2.0, 0x4455aa)
+/// assert_eq(slice.value, 2.0)
+/// ```
 struct Slice {
     label: String,
     value: f64,
@@ -39,17 +80,37 @@ struct Slice {
 }
 
 Slice {
+    /// Assign a legend label, weight and 24-bit sRGB fill.
+    ///
+    /// ```
+    /// use charts
+    /// let slice = charts.Slice.new("Retail", 2.0, 0x4455aa)
+    /// assert_eq(slice.rgb, 0x4455aa)
+    /// ```
     fn new(label: str, value: f64, rgb: u32): Slice {
         Slice { label: label.to_string(), value, rgb }
     }
 }
 
+/// Chart validation, kind mismatch or filesystem error.
+///
+/// ```
+/// use charts
+/// assert(charts.Chart.new(charts.Kind.Line, 10, 10).is_err())
+/// ```
 error enum ChartError : Eq, Debug {
     Shape "invalid chart dimensions, data or labels",
     KindMismatch "this series is not valid for the chart kind",
     Io(String) "cannot write chart: {0}",
 }
 
+/// A typed data and layout builder for a standalone SVG document.
+///
+/// ```
+/// use charts
+/// let chart = charts.Chart.new(charts.Kind.Pie).unwrap()
+/// assert(chart.svg().is_err())
+/// ```
 struct Chart {
     priv kind: Kind,
     priv width: usize,
@@ -62,6 +123,12 @@ struct Chart {
 }
 
 Chart {
+    /// Create an empty chart with the requested viewport.
+    ///
+    /// ```
+    /// use charts
+    /// assert(charts.Chart.new(charts.Kind.Bar, 400, 280).is_ok())
+    /// ```
     fn new(kind: Kind, width: usize = 640, height: usize = 360): Result<Chart, ChartError> {
         if width < 320 || width > 16384 || height < 220 || height > 16384 {
             return Result.Err(ChartError.Shape)
@@ -80,6 +147,14 @@ Chart {
         )
     }
 
+    /// Add a line, bar, or scatter data series.
+    ///
+    /// ```
+    /// use charts
+    /// let mut chart = charts.Chart.new(charts.Kind.Bar).unwrap()
+    /// let series = charts.Series.new("Orders", List.from([charts.Sample.new(1.0, 2.0)]), 0x4455aa)
+    /// assert(chart.add_series(series).is_ok())
+    /// ```
     fn add_series(&mut self, series: Series): Result<(), ChartError> {
         if self.kind == Kind.Pie || self.kind == Kind.Histogram {
             return Result.Err(ChartError.KindMismatch)
@@ -88,6 +163,13 @@ Chart {
     }
 
     /// Divide samples into equal-width bins. Empty bins remain in the output.
+    ///
+    /// ```
+    /// use charts
+    /// let mut chart = charts.Chart.new(charts.Kind.Histogram).unwrap()
+    /// let data = [1.0, 2.0, 3.0]
+    /// assert(chart.add_histogram("Orders", data[0..3], 3, 0x4455aa).is_ok())
+    /// ```
     fn add_histogram(&mut self, label: str, samples: [f64], bins: usize, rgb: u32): Result<(), ChartError> {
         if self.kind != Kind.Histogram {
             return Result.Err(ChartError.KindMismatch)
@@ -141,6 +223,13 @@ Chart {
         Result.Ok(())
     }
 
+    /// Add one nonnegative pie slice.
+    ///
+    /// ```
+    /// use charts
+    /// let mut chart = charts.Chart.new(charts.Kind.Pie).unwrap()
+    /// assert(chart.add_slice(charts.Slice.new("Retail", 2.0, 0x4455aa)).is_ok())
+    /// ```
     fn add_slice(&mut self, slice: Slice): Result<(), ChartError> {
         if self.kind != Kind.Pie {
             return Result.Err(ChartError.KindMismatch)
@@ -155,6 +244,14 @@ Chart {
         Result.Ok(())
     }
 
+    /// Render deterministic, self-contained SVG.
+    ///
+    /// ```
+    /// use charts
+    /// let mut chart = charts.Chart.new(charts.Kind.Pie).unwrap()
+    /// let _ = chart.add_slice(charts.Slice.new("Retail", 2.0, 0x4455aa)).unwrap()
+    /// assert(chart.svg().unwrap().as_str().ends_with("</svg>"))
+    /// ```
     fn svg(&self): Result<String, ChartError> {
         if !valid_label(self.title.as_str())
             || !valid_label(self.x_label.as_str())
@@ -187,6 +284,17 @@ Chart {
         Result.Ok(output)
     }
 
+    /// Write the SVG to an explicit local file.
+    ///
+    /// ```
+    /// use charts
+    /// use tempfile.TempDir
+    /// let dir = TempDir.new().unwrap()
+    /// let path = dir.join("pie.svg")
+    /// let mut chart = charts.Chart.new(charts.Kind.Pie).unwrap()
+    /// let _ = chart.add_slice(charts.Slice.new("Retail", 2.0, 0x4455aa)).unwrap()
+    /// assert(chart.write_svg(path.as_str()).is_ok())
+    /// ```
     fn write_svg(&self, path: str): Result<(), ChartError> {
         let svg = self.svg()?
         fs.write(path, svg.as_bytes()).map_err(|why| ChartError.Io(format("{why}")))

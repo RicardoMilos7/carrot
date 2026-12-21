@@ -13,6 +13,11 @@ priv const MAX_BYTES: usize = 8388608
 priv const MAX_PARTS: usize = 32
 priv const MAX_RECIPIENTS: usize = 64
 
+/// Owned MIME attachment metadata and a bounded binary body.
+/// ```
+/// # use email
+/// assert(email.Attachment.new("note.txt", "text/plain", "Ready".as_bytes()).is_ok())
+/// ```
 struct Attachment : Clone {
     priv filename: String,
     priv media: String,
@@ -21,6 +26,11 @@ struct Attachment : Clone {
 }
 
 Attachment {
+    /// Copies a named, typed attachment; filenames cannot contain path separators.
+    /// ```
+    /// # use email
+    /// assert(email.Attachment.new("../note.txt", "text/plain", "Ready".as_bytes()).is_err())
+    /// ```
     fn new(filename: str, media_type: str, data: [u8]): Result<Attachment, EmailError> {
         if filename.len() == 0
             || filename.len() > 200
@@ -48,6 +58,11 @@ Attachment {
     }
 
     /// Sets the Content-ID for HTML references such as `cid:logo@example.test`.
+    /// ```
+    /// # use email
+    /// let part = email.Attachment.new("icon.png", "image/png", "fixture".as_bytes()).unwrap()
+    /// assert(part.inline_id("logo@example.test").is_ok())
+    /// ```
     fn inline_id(self, address: str): Result<Attachment, EmailError> {
         let id = Mailbox.parse(address)?
         if id.display_name().is_some() || id.requires_smtp_utf8() || id.envelope() != address {
@@ -59,6 +74,13 @@ Attachment {
     }
 }
 
+/// An application-owned mail message before MIME encoding.
+/// ```
+/// # use email
+/// let from = email.Mailbox.parse("Ana <ana@example.test>").unwrap()
+/// let mail = email.Message.new(from, "Status", "Ready").unwrap()
+/// assert_eq(mail.sender().envelope(), "ana@example.test")
+/// ```
 struct Message : Clone {
     priv from: Mailbox,
     priv to: List<Mailbox>,
@@ -71,6 +93,13 @@ struct Message : Clone {
 }
 
 Message {
+    /// Creates a plain-text message with a subject and no recipients.
+    /// ```
+    /// # use email
+    /// let from = email.Mailbox.parse("Ana <ana@example.test>").unwrap()
+    /// let mail = email.Message.new(from, "Status", "Ready").unwrap()
+    /// assert(mail.recipients().is_empty())
+    /// ```
     fn new(from: Mailbox, subject: str, plain: str): Result<Message, EmailError> {
         if subject.len() > 512 || !safe_field(subject) {
             return Result.Err(EmailError.Header)
@@ -92,6 +121,16 @@ Message {
         )
     }
 
+    /// Sets the HTML body used alongside the original plain-text alternative.
+    /// ```
+    /// # use email
+    /// # use datetime.OffsetDateTime
+    /// let from = email.Mailbox.parse("Ana <ana@example.test>").unwrap()
+    /// let mut mail = email.Message.new(from, "Status", "Ready").unwrap()
+    /// mail.set_html("<p>Ready</p>").unwrap()
+    /// let date = OffsetDateTime.from_unix_timestamp(0, 0).unwrap()
+    /// assert(mail.encode(date).unwrap().as_str().contains("multipart/alternative"))
+    /// ```
     fn set_html(&mut self, html: str): Result<(), EmailError> {
         if html.len() > MAX_BYTES {
             return Result.Err(EmailError.Limit)
@@ -100,10 +139,25 @@ Message {
         Result.Ok(())
     }
 
+    /// Borrows the validated envelope sender.
+    /// ```
+    /// # use email
+    /// let from = email.Mailbox.parse("Ana <ana@example.test>").unwrap()
+    /// let mail = email.Message.new(from, "Status", "Ready").unwrap()
+    /// assert_eq(mail.sender().envelope(), "ana@example.test")
+    /// ```
     fn sender(&self): &Mailbox {
         &self.from
     }
 
+    /// Returns the SMTP recipient list, including Bcc addresses.
+    /// ```
+    /// # use email
+    /// let from = email.Mailbox.parse("Ana <ana@example.test>").unwrap()
+    /// let mut mail = email.Message.new(from, "Status", "Ready").unwrap()
+    /// mail.add_bcc(email.Mailbox.parse("test@example.test").unwrap()).unwrap()
+    /// assert_eq(mail.recipients().len(), 1)
+    /// ```
     fn recipients(&self): List<Mailbox> {
         let mut all = self.to.clone()
         all.extend_from_slice(self.cc.as_slice())
@@ -111,6 +165,14 @@ Message {
         all
     }
 
+    /// Reports whether any address in this message needs SMTPUTF8.
+    /// ```
+    /// # use email
+    /// let from = email.Mailbox.parse("Ana <ana@example.test>").unwrap()
+    /// let mut mail = email.Message.new(from, "Status", "Ready").unwrap()
+    /// mail.add_to(email.Mailbox.parse("数学@example.test").unwrap()).unwrap()
+    /// assert(mail.requires_smtp_utf8())
+    /// ```
     fn requires_smtp_utf8(&self): bool {
         if self.from.requires_smtp_utf8() {
             return true
@@ -130,24 +192,62 @@ Message {
         Result.Ok(())
     }
 
+    /// Adds a visible To recipient.
+    /// ```
+    /// # use email
+    /// let from = email.Mailbox.parse("Ana <ana@example.test>").unwrap()
+    /// let mut mail = email.Message.new(from, "Status", "Ready").unwrap()
+    /// mail.add_to(email.Mailbox.parse("review@example.test").unwrap()).unwrap()
+    /// assert_eq(mail.recipients().len(), 1)
+    /// ```
     fn add_to(&mut self, mailbox: Mailbox): Result<(), EmailError> {
         self.recipient_room()?
         self.to.push(mailbox)
         Result.Ok(())
     }
 
+    /// Adds a visible Cc recipient.
+    /// ```
+    /// # use email
+    /// # use datetime.OffsetDateTime
+    /// let from = email.Mailbox.parse("Ana <ana@example.test>").unwrap()
+    /// let mut mail = email.Message.new(from, "Status", "Ready").unwrap()
+    /// mail.add_cc(email.Mailbox.parse("copy@example.test").unwrap()).unwrap()
+    /// let date = OffsetDateTime.from_unix_timestamp(0, 0).unwrap()
+    /// assert(mail.encode(date).unwrap().as_str().contains("Cc: copy@example.test"))
+    /// ```
     fn add_cc(&mut self, mailbox: Mailbox): Result<(), EmailError> {
         self.recipient_room()?
         self.cc.push(mailbox)
         Result.Ok(())
     }
 
+    /// Adds an envelope recipient without adding a message header.
+    /// ```
+    /// # use email
+    /// # use datetime.OffsetDateTime
+    /// let from = email.Mailbox.parse("Ana <ana@example.test>").unwrap()
+    /// let mut mail = email.Message.new(from, "Status", "Ready").unwrap()
+    /// mail.add_bcc(email.Mailbox.parse("blind@example.test").unwrap()).unwrap()
+    /// let date = OffsetDateTime.from_unix_timestamp(0, 0).unwrap()
+    /// assert(!mail.encode(date).unwrap().as_str().contains("blind@example.test"))
+    /// ```
     fn add_bcc(&mut self, mailbox: Mailbox): Result<(), EmailError> {
         self.recipient_room()?
         self.bcc.push(mailbox)
         Result.Ok(())
     }
 
+    /// Adds one binary or inline part to the message.
+    /// ```
+    /// # use email
+    /// # use datetime.OffsetDateTime
+    /// let from = email.Mailbox.parse("Ana <ana@example.test>").unwrap()
+    /// let mut mail = email.Message.new(from, "Status", "Ready").unwrap()
+    /// mail.attach(email.Attachment.new("note.txt", "text/plain", "notes".as_bytes()).unwrap()).unwrap()
+    /// let date = OffsetDateTime.from_unix_timestamp(0, 0).unwrap()
+    /// assert(mail.encode(date).unwrap().as_str().contains("filename*=UTF-8''note.txt"))
+    /// ```
     fn attach(&mut self, attachment: Attachment): Result<(), EmailError> {
         if self.attachments.len() >= MAX_PARTS {
             return Result.Err(EmailError.Limit)
@@ -156,6 +256,16 @@ Message {
         Result.Ok(())
     }
 
+    /// Encodes CRLF MIME text; no network request takes place.
+    /// ```
+    /// # use email
+    /// # use datetime.OffsetDateTime
+    /// let from = email.Mailbox.parse("Ana <ana@example.test>").unwrap()
+    /// let mut mail = email.Message.new(from, "Status", "Ready").unwrap()
+    /// mail.add_to(email.Mailbox.parse("dev@example.test").unwrap()).unwrap()
+    /// let date = OffsetDateTime.from_unix_timestamp(0, 0).unwrap()
+    /// assert(mail.encode(date).unwrap().as_str().contains("MIME-Version: 1.0"))
+    /// ```
     fn encode(&self, date: OffsetDateTime): Result<String, EmailError> {
         let mut raw = self.plain.len()
         if let Option.Some(html) = self.html {

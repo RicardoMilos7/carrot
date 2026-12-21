@@ -27,6 +27,12 @@ priv const MAX_BODY: usize = 1048576
 priv const MAX_FIXTURE: usize = 1410000
 priv const MAX_PATH: usize = 4096
 
+/// An HTTP fixture, server, or expectation failure.
+/// ```
+/// # use httpmock
+/// let mock = httpmock.Mock.new()
+/// assert(mock.verify().is_ok())
+/// ```
 error enum MockError : Debug {
     Limit "HTTP mock limit exceeded",
     InvalidFixture "invalid HTTP response fixture",
@@ -35,6 +41,15 @@ error enum MockError : Debug {
     Io(IoError) "HTTP fixture I/O: {0}",
 }
 
+/// The method, exact path, and optional header and body matchers.
+/// ```
+/// # use http
+/// # use httpmock
+/// let route = httpmock.RequestMatch.new(http.Method.Get, "/item")
+/// let head = http.parse_request_head("GET /item HTTP/1.1\r\nHost: local.example\r\n\r\n".as_bytes(), http.ParseMode.Strict).unwrap()
+/// let request = http.ServerRequest.from_head(head, List<u8>.new(), "127.0.0.1")
+/// assert(route.matches(&request))
+/// ```
 struct RequestMatch : Clone {
     priv method: Method,
     priv path: String,
@@ -44,11 +59,25 @@ struct RequestMatch : Clone {
 
 RequestMatch {
     /// Match the exact path without query, using the specified HTTP method.
+    /// ```
+    /// # use http
+    /// # use httpmock
+    /// let route = httpmock.RequestMatch.new(http.Method.Get, "/item")
+    /// let head = http.parse_request_head("GET /item HTTP/1.1\r\nHost: local.example\r\n\r\n".as_bytes(), http.ParseMode.Strict).unwrap()
+    /// let request = http.ServerRequest.from_head(head, List<u8>.new(), "127.0.0.1")
+    /// assert(route.matches(&request))
+    /// ```
     fn new(method: Method, path: str): RequestMatch {
         RequestMatch { method, path: path.to_string(), headers: Headers.new(), body: Option.None }
     }
 
     /// Require at least one matching value for the given header name.
+    /// ```
+    /// # use http
+    /// # use httpmock
+    /// let mut route = httpmock.RequestMatch.new(http.Method.Post, "/item")
+    /// route.require_header("Accept", "text/plain").unwrap()
+    /// ```
     fn require_header(&mut self, name: str, value: str): Result<(), MockError> {
         if self.headers.len() >= 32 {
             return Result.Err(MockError.Limit)
@@ -57,6 +86,12 @@ RequestMatch {
     }
 
     /// Require byte-for-byte body equality; an empty body is a real match.
+    /// ```
+    /// # use http
+    /// # use httpmock
+    /// let mut route = httpmock.RequestMatch.new(http.Method.Post, "/item")
+    /// route.require_body("data".as_bytes()).unwrap()
+    /// ```
     fn require_body(&mut self, bytes: [u8]): Result<(), MockError> {
         if bytes.len() > MAX_BODY {
             return Result.Err(MockError.Limit)
@@ -65,6 +100,15 @@ RequestMatch {
         Result.Ok(())
     }
 
+    /// Tests a request against all parts of the configured matcher.
+    /// ```
+    /// # use http
+    /// # use httpmock
+    /// let route = httpmock.RequestMatch.new(http.Method.Get, "/item")
+    /// let head = http.parse_request_head("GET /item HTTP/1.1\r\nHost: local.example\r\n\r\n".as_bytes(), http.ParseMode.Strict).unwrap()
+    /// let request = http.ServerRequest.from_head(head, List<u8>.new(), "127.0.0.1")
+    /// assert(route.matches(&request))
+    /// ```
     fn matches(&self, req: &ServerRequest): bool {
         if self.method != req.method || self.path != req.path {
             return false
@@ -82,6 +126,21 @@ RequestMatch {
 }
 
 /// A request record deliberately excludes credentials, query strings and bodies.
+/// ```
+/// # use http
+/// # use httpmock
+/// let mock = httpmock.Mock.new()
+/// let route = httpmock.RequestMatch.new(http.Method.Get, "/item")
+/// let _ = mock.expect(route, http.ServerResponse.ok("ready")).unwrap()
+/// let mut running = mock.start().unwrap()
+/// let mut client = http.Client.new()
+/// client.proxy_from_env = false
+/// let url = format("{}/item", running.url)
+/// let mut reply = client.get(url.as_str()).unwrap()
+/// let _ = reply.text().unwrap()
+/// running.close().unwrap()
+/// assert_eq(mock.calls()[0].path.as_str(), "/item")
+/// ```
 struct Call : Clone, Debug {
     method: Method,
     path: String,
@@ -102,11 +161,22 @@ priv struct State {
     dropped_calls: usize,
 }
 
+/// A thread-safe set of exact-count rules and recorded calls.
+/// ```
+/// # use httpmock
+/// let mock = httpmock.Mock.new()
+/// assert(mock.calls().is_empty())
+/// ```
 struct Mock : Clone {
     priv state: Shared<Mutex<State>>,
 }
 
 Mock {
+    /// Creates an empty mock whose expectations initially pass.
+    /// ```
+    /// # use httpmock
+    /// assert(httpmock.Mock.new().verify().is_ok())
+    /// ```
     fn new(): Mock {
         Mock { state: Shared.new(Mutex.new(State {
                     rules: List<Rule>.new(),
@@ -118,6 +188,14 @@ Mock {
 
     /// Adds an exact-count rule, returning its identifier. Rules are tried in
     /// order, and exhausted entries allow later rules to match the same route.
+    /// ```
+    /// # use http
+    /// # use httpmock
+    /// let mock = httpmock.Mock.new()
+    /// let rule = httpmock.RequestMatch.new(http.Method.Get, "/item")
+    /// assert_eq(mock.expect(rule, http.ServerResponse.ok("ready")).unwrap(), 0)
+    /// assert(mock.verify().is_err())
+    /// ```
     fn expect(&self, matcher: RequestMatch, response: ServerResponse, times: usize = 1): Result<usize, MockError> {
         if matcher.path.len() > MAX_PATH || times == 0 {
             return Result.Err(MockError.Limit)
@@ -132,11 +210,42 @@ Mock {
             })
     }
 
+    /// Returns a copy of the bounded, privacy-preserving request log.
+    /// ```
+    /// # use http
+    /// # use httpmock
+    /// let mock = httpmock.Mock.new()
+    /// let route = httpmock.RequestMatch.new(http.Method.Get, "/item")
+    /// let _ = mock.expect(route, http.ServerResponse.ok("ready")).unwrap()
+    /// let mut running = mock.start().unwrap()
+    /// let mut client = http.Client.new()
+    /// client.proxy_from_env = false
+    /// let url = format("{}/item", running.url)
+    /// let mut reply = client.get(url.as_str()).unwrap()
+    /// let _ = reply.text().unwrap()
+    /// running.close().unwrap()
+    /// assert_eq(mock.calls()[0].matched, Option.Some(0))
+    /// ```
     fn calls(&self): List<Call> {
         self.state.get().lock(|state| state.calls.clone())
     }
 
     /// Failed counts should be propagated as a test error using `?`.
+    /// ```
+    /// # use http
+    /// # use httpmock
+    /// let mock = httpmock.Mock.new()
+    /// let route = httpmock.RequestMatch.new(http.Method.Get, "/item")
+    /// let _ = mock.expect(route, http.ServerResponse.ok("ready")).unwrap()
+    /// let mut running = mock.start().unwrap()
+    /// let mut client = http.Client.new()
+    /// client.proxy_from_env = false
+    /// let url = format("{}/item", running.url)
+    /// let mut reply = client.get(url.as_str()).unwrap()
+    /// let _ = reply.text().unwrap()
+    /// running.close().unwrap()
+    /// mock.verify().unwrap()
+    /// ```
     fn verify(&self): Result<(), MockError> {
         self.state.get().lock(|state|: Result<(), MockError> {
                 let mut details = String.new()
@@ -163,6 +272,12 @@ Mock {
 
     /// Starts a private IPv4 loopback server on an ephemeral port. The handle
     /// stops and joins the server when closed or dropped.
+    /// ```
+    /// # use httpmock
+    /// let mut server = httpmock.Mock.new().start().unwrap()
+    /// assert(server.url.starts_with("http://127.0.0.1:"))
+    /// server.close().unwrap()
+    /// ```
     fn start(&self): Result<MockServer, MockError> {
         let short = Option.Some(Duration.from_millis(1500))
         let config = ServerConfig
@@ -182,6 +297,19 @@ Mock {
 }
 
 Mock : Handler {
+    /// Implements the standard HTTP handler interface.
+    /// ```
+    /// # use http
+    /// # use httpmock
+    /// # use http.Handler
+    /// let route = httpmock.RequestMatch.new(http.Method.Get, "/item")
+    /// let head = http.parse_request_head("GET /item HTTP/1.1\r\nHost: local.example\r\n\r\n".as_bytes(), http.ParseMode.Strict).unwrap()
+    /// let request = http.ServerRequest.from_head(head, List<u8>.new(), "127.0.0.1")
+    /// let mock = httpmock.Mock.new()
+    /// let _ = mock.expect(route, http.ServerResponse.ok("ready")).unwrap()
+    /// let response = mock.handle(request).unwrap()
+    /// assert_eq(response.status, 200)
+    /// ```
     fn handle(&self, req: ServerRequest): Result<ServerResponse, HttpError> {
         self.state.get().lock(|state|: Result<ServerResponse, HttpError> {
                 let mut matched: Option<usize> = Option.None
@@ -209,6 +337,13 @@ Mock : Handler {
     }
 }
 
+/// Owns a running local fixture and its shutdown handle.
+/// ```
+/// # use httpmock
+/// let mut server = httpmock.Mock.new().start().unwrap()
+/// assert(server.url.len() > 0)
+/// server.close().unwrap()
+/// ```
 struct MockServer {
     url: String,
     priv shutdown: ShutdownHandle,
@@ -216,6 +351,13 @@ struct MockServer {
 }
 
 MockServer {
+    /// Stops accepting requests and joins the server worker; idempotent.
+    /// ```
+    /// # use httpmock
+    /// let mut server = httpmock.Mock.new().start().unwrap()
+    /// server.close().unwrap()
+    /// server.close().unwrap()
+    /// ```
     fn close(&mut self): Result<(), MockError> {
         if let Option.Some(worker) = self.worker.take() {
             self.shutdown.shutdown()
@@ -226,6 +368,12 @@ MockServer {
 }
 
 MockServer : Drop {
+    /// Shuts down the fixture when its owner leaves scope.
+    /// ```
+    /// # use httpmock
+    /// let server = httpmock.Mock.new().start().unwrap()
+    /// drop(server)
+    /// ```
     fn drop(&mut self) {
         let _ = self.close()
     }
@@ -233,6 +381,12 @@ MockServer : Drop {
 
 /// Explicit binary fixture. Request data, Set-Cookie and authentication headers
 /// are never included; callers must opt into recording the response body.
+/// ```
+/// # use httpmock
+/// # use json
+/// let fixture = json.from_str<httpmock.ResponseFixture>(r#"{"version":1,"status":200,"content_type":null,"body_base64":"aGk="}"#).unwrap()
+/// assert_eq(fixture.response().unwrap().status, 200)
+/// ```
 struct ResponseFixture : Clone, Debug, Serialize, Deserialize {
     priv version: u8,
     priv status: u16,
@@ -241,6 +395,22 @@ struct ResponseFixture : Clone, Debug, Serialize, Deserialize {
 }
 
 ResponseFixture {
+    /// Reads one bounded HTTP response body into a fixture, excluding cookies and auth.
+    /// ```
+    /// # use http
+    /// # use httpmock
+    /// let mock = httpmock.Mock.new()
+    /// let route = httpmock.RequestMatch.new(http.Method.Get, "/item")
+    /// let _ = mock.expect(route, http.ServerResponse.ok("ready")).unwrap()
+    /// let mut running = mock.start().unwrap()
+    /// let mut client = http.Client.new()
+    /// client.proxy_from_env = false
+    /// let url = format("{}/item", running.url)
+    /// let mut reply = client.get(url.as_str()).unwrap()
+    /// let fixture = httpmock.ResponseFixture.capture(&mut reply).unwrap()
+    /// running.close().unwrap()
+    /// assert_eq(fixture.response().unwrap().status, 200)
+    /// ```
     fn capture(response: &mut Response): Result<ResponseFixture, MockError> {
         let mut bytes = List<u8>.new()
         loop {
@@ -277,6 +447,13 @@ ResponseFixture {
         Result.Ok(())
     }
 
+    /// Reconstructs a validated canned response from stored bytes.
+    /// ```
+    /// # use httpmock
+    /// # use json
+    /// let fixture = json.from_str<httpmock.ResponseFixture>(r#"{"version":1,"status":200,"content_type":null,"body_base64":"aGk="}"#).unwrap()
+    /// assert_eq(fixture.response().unwrap().status, 200)
+    /// ```
     fn response(&self): Result<ServerResponse, MockError> {
         self.verify()?
         let data = base64_decode(self.body_base64.as_str()).map_err(|_| MockError.InvalidFixture)?
@@ -291,6 +468,16 @@ ResponseFixture {
     }
 
     /// Writes a new application-selected file; never overwrites an existing one.
+    /// ```
+    /// # use httpmock
+    /// # use json
+    /// # use tempfile
+    /// let fixture = json.from_str<httpmock.ResponseFixture>(r#"{"version":1,"status":200,"content_type":null,"body_base64":"aGk="}"#).unwrap()
+    /// let dir = tempfile.TempDir.new().unwrap()
+    /// let path = dir.join("fixture.json")
+    /// fixture.save_new(path.as_str()).unwrap()
+    /// assert(fixture.save_new(path.as_str()).is_err())
+    /// ```
     fn save_new(&self, path: str): Result<(), MockError> {
         self.verify()?
         let text = json.to_string(self).map_err(|_| MockError.InvalidFixture)?
@@ -305,6 +492,17 @@ ResponseFixture {
         file.close().map_err(|why| MockError.Io(why))
     }
 
+    /// Loads and validates a bounded versioned fixture file.
+    /// ```
+    /// # use httpmock
+    /// # use json
+    /// # use tempfile
+    /// let fixture = json.from_str<httpmock.ResponseFixture>(r#"{"version":1,"status":200,"content_type":null,"body_base64":"aGk="}"#).unwrap()
+    /// let dir = tempfile.TempDir.new().unwrap()
+    /// let path = dir.join("fixture.json")
+    /// fixture.save_new(path.as_str()).unwrap()
+    /// assert_eq(httpmock.ResponseFixture.load(path.as_str()).unwrap().response().unwrap().status, 200)
+    /// ```
     fn load(path: str): Result<ResponseFixture, MockError> {
         let mut file = File.open(path).map_err(|why| MockError.Io(why))?
         let mut bytes = List<u8>.new()

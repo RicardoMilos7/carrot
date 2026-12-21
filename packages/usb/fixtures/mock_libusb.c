@@ -1,4 +1,7 @@
 /* A synthetic libusb ABI. This fixture has no device access or OS calls. */
+#define _POSIX_C_SOURCE 200809L
+#include <stdatomic.h>
+#include <time.h>
 #include <stdint.h>
 #include <stddef.h>
 
@@ -10,6 +13,8 @@ struct descriptor {
     uint8_t manufacturer, product_index, serial, configs;
 };
 static int context, device, handle, claimed;
+static atomic_int issued;
+void mock_allow_transfer(void) { atomic_store(&issued, 1); }
 static void *devices[] = {&device, 0};
 
 int libusb_init(void **out) { *out = &context; return 0; }
@@ -40,7 +45,11 @@ int libusb_control_transfer(void *h, uint8_t type, uint8_t req, uint16_t value, 
 }
 int libusb_bulk_transfer(void *h, uint8_t ep, uint8_t *data, int len, int *actual, uint32_t timeout) {
     if (h != &handle || !claimed || timeout == 0 || len < 1) return -2;
-    if ((ep & 15) != 1) return -9;
+    if ((ep & 15) == 3) {
+        struct timespec delay = {0, 1000000L};
+        for (uint32_t i = 0; i < timeout && !atomic_load(&issued); i++) nanosleep(&delay, 0);
+        if (!atomic_load(&issued)) return -7;
+    } else if ((ep & 15) != 1) return -9;
     if (ep & 128) data[0] = 0x42;
     *actual = 1;
     return 0;

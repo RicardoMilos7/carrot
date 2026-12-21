@@ -2,6 +2,11 @@ priv use std.io.IoError
 
 priv use tls.TlsError
 
+/// Reports invalid mail, protocol refusal, or a transport failure without exposing credentials.
+/// ```
+/// # use email
+/// assert(match email.Mailbox.parse("no-domain") { Result.Err(email.EmailError.Address) => true, _ => false })
+/// ```
 error enum EmailError : Debug {
     Address "invalid email mailbox",
     Header "invalid email header or attachment metadata",

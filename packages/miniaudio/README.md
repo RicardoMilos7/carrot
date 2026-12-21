@@ -1,0 +1,51 @@
+# miniaudio 0.11.23
+
+Memory WAV/FLAC decoding, IEEE float WAV encoding, and fixed-buffer audio
+playback. You can decode and encode without initializing an audio device.
+The optional null playback backend is silent and does not require a card.
+
+```carrot
+use miniaudio.{Audio, Backend, Pcm}
+
+fn play_silence(): Result<()> {
+    let audio = Audio.open()?
+    let pcm = Pcm.new(48000, 1, List.from([0.0 as f32, 0.0]))?
+    let playback = audio.play(&pcm, Backend.Null)?
+    assert(playback.frames_consumed() <= 2)
+    Result.Ok(())
+}
+```
+
+The explicit bridge in `native/bridge.c` keeps device and decoder structs
+out of the package ABI. It owns a private PCM copy and the realtime callback
+only copies samples or fills silence and updates a lock-free counter.
+Dropping `Playback` stops the device and joins callback use before freeing
+the context and its samples. Decode output is bounded and not returned
+partially on error. MP3 support is disabled in this build; the upstream
+encoder used here does not write FLAC.
+
+## Building the native bridge on Linux
+
+Obtain the trusted upstream `miniaudio.h` from release tag `0.11.23`.
+No build-time or runtime download is performed by this package.
+
+```sh
+cc -std=gnu11 -O2 -fPIC -shared -pthread -I/path/to/miniaudio \
+  packages/miniaudio/native/bridge.c -ldl -lm -o /tmp/libcarrot_miniaudio.so
+carrot test packages/miniaudio
+carrot run packages/miniaudio/examples/headless.ct -- /tmp/libcarrot_miniaudio.so \
+  packages/miniaudio/tests/fixture.wav packages/miniaudio/tests/fixture.flac
+```
+
+The example requires the native bridge and tests decoded sample equality,
+bounded output rejection, exact WAV round-trip and null-device playback.
+Regenerate the WAV with `python3 packages/miniaudio/tests/make_fixture.py`.
+The corresponding FLAC uses unmodified samples from that WAV, encoded
+by `ffmpeg -i fixture.wav -map_metadata -1 -c:a flac fixture.flac`.
+
+The C11 bridge is also suitable for a native clang/MinGW build with
+platform-specific miniaudio prerequisites, but native macOS/Windows
+builds and real audio devices are not verified here. Runtime defaults
+are `libcarrot_miniaudio.so`, `libcarrot_miniaudio.dylib`, and the Windows
+system `carrot_miniaudio.dll`. For an explicit authorized absolute
+library path use `unsafe Audio.open_path`.

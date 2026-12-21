@@ -195,4 +195,130 @@ c {
         arg7: i32,
     ): i32
     fn LAPACKE_spotrf(arg0: i32, arg1: CChar, arg2: i32, arg3: CPtr<f32>, arg4: i32): i32
+    fn LAPACKE_dgetrf(matrix_layout: i32, m: i32, n: i32, a: CPtr<f64>, lda: i32, ipiv: CPtr<i32>): i32
+    fn LAPACKE_dgetrs(
+        matrix_layout: i32,
+        trans: CChar,
+        n: i32,
+        nrhs: i32,
+        a: CPtr<f64>,
+        lda: i32,
+        ipiv: CPtr<i32>,
+        b: CPtr<f64>,
+        ldb: i32,
+    ): i32
+    fn LAPACKE_dpotrs(
+        matrix_layout: i32,
+        uplo: CChar,
+        n: i32,
+        nrhs: i32,
+        a: CPtr<f64>,
+        lda: i32,
+        b: CPtr<f64>,
+        ldb: i32,
+    ): i32
+    fn LAPACKE_dgeqrf(matrix_layout: i32, m: i32, n: i32, a: CPtr<f64>, lda: i32, tau: CPtr<f64>): i32
+    fn LAPACKE_sgetrf(matrix_layout: i32, m: i32, n: i32, a: CPtr<f32>, lda: i32, ipiv: CPtr<i32>): i32
+    fn LAPACKE_sgetrs(
+        matrix_layout: i32,
+        trans: CChar,
+        n: i32,
+        nrhs: i32,
+        a: CPtr<f32>,
+        lda: i32,
+        ipiv: CPtr<i32>,
+        b: CPtr<f32>,
+        ldb: i32,
+    ): i32
+    fn LAPACKE_spotrs(
+        matrix_layout: i32,
+        uplo: CChar,
+        n: i32,
+        nrhs: i32,
+        a: CPtr<f32>,
+        lda: i32,
+        b: CPtr<f32>,
+        ldb: i32,
+    ): i32
+    fn LAPACKE_sgeqrf(matrix_layout: i32, m: i32, n: i32, a: CPtr<f32>, lda: i32, tau: CPtr<f32>): i32
+    fn LAPACKE_dgetri(matrix_layout: i32, n: i32, a: CPtr<f64>, lda: i32, ipiv: CPtr<i32>): i32
+    fn LAPACKE_dgels(
+        matrix_layout: i32,
+        trans: CChar,
+        m: i32,
+        n: i32,
+        nrhs: i32,
+        a: CPtr<f64>,
+        lda: i32,
+        b: CPtr<f64>,
+        ldb: i32,
+    ): i32
+    fn LAPACKE_dsyev(matrix_layout: i32, jobz: CChar, uplo: CChar, n: i32, a: CPtr<f64>, lda: i32, w: CPtr<f64>): i32
+    fn LAPACKE_dgeev(
+        matrix_layout: i32,
+        jobvl: CChar,
+        jobvr: CChar,
+        n: i32,
+        a: CPtr<f64>,
+        lda: i32,
+        wr: CPtr<f64>,
+        wi: CPtr<f64>,
+        vl: CPtr<f64>,
+        ldvl: i32,
+        vr: CPtr<f64>,
+        ldvr: i32,
+    ): i32
+    fn LAPACKE_dgesdd(
+        matrix_layout: i32,
+        jobz: CChar,
+        m: i32,
+        n: i32,
+        a: CPtr<f64>,
+        lda: i32,
+        s: CPtr<f64>,
+        u: CPtr<f64>,
+        ldu: i32,
+        vt: CPtr<f64>,
+        ldvt: i32,
+    ): i32
+    fn LAPACKE_sgetri(matrix_layout: i32, n: i32, a: CPtr<f32>, lda: i32, ipiv: CPtr<i32>): i32
+    fn LAPACKE_sgels(
+        matrix_layout: i32,
+        trans: CChar,
+        m: i32,
+        n: i32,
+        nrhs: i32,
+        a: CPtr<f32>,
+        lda: i32,
+        b: CPtr<f32>,
+        ldb: i32,
+    ): i32
+    fn LAPACKE_ssyev(matrix_layout: i32, jobz: CChar, uplo: CChar, n: i32, a: CPtr<f32>, lda: i32, w: CPtr<f32>): i32
+    fn LAPACKE_sgeev(
+        matrix_layout: i32,
+        jobvl: CChar,
+        jobvr: CChar,
+        n: i32,
+        a: CPtr<f32>,
+        lda: i32,
+        wr: CPtr<f32>,
+        wi: CPtr<f32>,
+        vl: CPtr<f32>,
+        ldvl: i32,
+        vr: CPtr<f32>,
+        ldvr: i32,
+    ): i32
+    fn LAPACKE_sgesdd(
+        matrix_layout: i32,
+        jobz: CChar,
+        m: i32,
+        n: i32,
+        a: CPtr<f32>,
+        lda: i32,
+        s: CPtr<f32>,
+        u: CPtr<f32>,
+        ldu: i32,
+        vt: CPtr<f32>,
+        ldvt: i32,
+    ): i32
 }

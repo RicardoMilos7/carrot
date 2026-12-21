@@ -4,6 +4,12 @@ priv use std.task.{JoinHandle, spawn}
 
 priv use datetime.{Date, TimeZone}
 
+/// Errors distinguish invalid fields from a valid schedule with no occurrence.
+///
+/// ```carrot
+/// use cron.{Cron, CronError}
+/// assert(Cron.parse("hourly").err() == Option.Some(CronError.Fields))
+/// ```
 error enum CronError : Clone, Eq, Debug {
     Fields "expected five cron fields or six with seconds first",
     Field(String) "invalid cron {0} field",
@@ -16,6 +22,11 @@ priv const MIN_TIME: i64 = -62135596800
 priv const MAX_TIME: i64 = 253402300799
 
 /// A parsed cron expression. Five-field expressions run at second zero.
+///
+/// ```carrot
+/// use cron.Cron
+/// assert(Cron.parse("0 9 * * MON").is_ok())
+/// ```
 struct Cron : Copy, Clone {
     priv seconds: u64,
     priv minutes: u64,
@@ -134,6 +145,13 @@ priv fn day_floor(second: i64): i64 {
 }
 
 Cron {
+    /// Parse a five-field expression, or a six-field expression with seconds first.
+    ///
+    /// ```carrot
+    /// use cron.Cron
+    /// assert(Cron.parse("*/5 * * * *").is_ok())
+    /// assert(Cron.parse("*/0 * * * *").is_err())
+    /// ```
     fn parse(expression: str): Result<Cron, CronError> {
         if expression.len() > 1024 {
             return Result.Err(CronError.Fields)
@@ -199,6 +217,13 @@ Cron {
 
     /// The first matching Unix second strictly after `after`. DST gaps are
     /// skipped. A repeated local time fires once at each matching UTC instant.
+    ///
+    /// ```carrot
+    /// use cron.Cron
+    /// use datetime.TimeZone
+    /// let hourly = Cron.parse("0 * * * *").unwrap()
+    /// assert_eq(hourly.next_after(0, &TimeZone.utc()).unwrap(), 3600)
+    /// ```
     fn next_after(&self, after: i64, zone: &TimeZone): Result<i64, CronError> {
         if after < MIN_TIME || after >= MAX_TIME {
             return Result.Err(CronError.Range)
@@ -214,6 +239,10 @@ Cron {
             if !self.date_matches(date) {
                 continue
             }
+            // Candidate UTC instants are civil seconds minus a zone offset.
+            // Sample both sides of the search day, then verify every candidate
+            // against its actual UTC offset. That admits both sides of a fold
+            // and rejects local seconds inside a spring-forward gap.
             let offsets = [
                 zone.offset_at(midnight - DAY).offset_secs,
                 zone.offset_at(midnight - 43200).offset_secs,
@@ -248,6 +277,14 @@ Cron {
         best.ok_or(CronError.NoOccurrence)
     }
 
+    /// Collect up to 4096 strictly increasing run times.
+    ///
+    /// ```carrot
+    /// use cron.Cron
+    /// use datetime.TimeZone
+    /// let times = Cron.parse("0 * * * *").unwrap().next_n(0, &TimeZone.utc(), 2).unwrap()
+    /// assert_eq((times[0], times[1]), (3600, 7200))
+    /// ```
     fn next_n(&self, after: i64, zone: &TimeZone, count: usize): Result<List<i64>, CronError> {
         if count > 4096 {
             return Result.Err(CronError.Range)
@@ -263,6 +300,13 @@ Cron {
 }
 
 /// A clock-driven scheduler; the caller controls waiting, cancellation and ownership.
+///
+/// ```carrot
+/// use cron.{Cron, JobSchedule}
+/// use datetime.TimeZone
+/// let job = JobSchedule.new(Cron.parse("* * * * *").unwrap(), TimeZone.utc(), 0).unwrap()
+/// assert_eq(job.deadline(), 60)
+/// ```
 struct JobSchedule {
     priv cron: Cron,
     priv zone: TimeZone,
@@ -270,17 +314,42 @@ struct JobSchedule {
 }
 
 JobSchedule {
+    /// Calculate the first deadline after initializing a job.
+    ///
+    /// ```carrot
+    /// use cron.{Cron, JobSchedule}
+    /// use datetime.TimeZone
+    /// let job = JobSchedule.new(Cron.parse("* * * * *").unwrap(), TimeZone.utc(), 30).unwrap()
+    /// assert_eq(job.deadline(), 60)
+    /// ```
     fn new(cron: Cron, zone: TimeZone, after: i64): Result<JobSchedule, CronError> {
         let next = cron.next_after(after, &zone)?
         Result.Ok(JobSchedule { cron, zone, next })
     }
 
+    /// Return the pending UTC deadline without advancing the schedule.
+    ///
+    /// ```carrot
+    /// use cron.{Cron, JobSchedule}
+    /// use datetime.TimeZone
+    /// let job = JobSchedule.new(Cron.parse("* * * * *").unwrap(), TimeZone.utc(), 60).unwrap()
+    /// assert_eq(job.deadline(), 120)
+    /// ```
     fn deadline(&self): i64 {
         self.next
     }
 
     /// Take one due deadline. If the caller was asleep, coalesce missed
     /// deadlines and compute the next activation after its observed clock.
+    ///
+    /// ```carrot
+    /// use cron.{Cron, JobSchedule}
+    /// use datetime.TimeZone
+    /// let mut job = JobSchedule.new(Cron.parse("* * * * *").unwrap(), TimeZone.utc(), 0).unwrap()
+    /// assert_eq(job.take_due(59).unwrap(), Option.None)
+    /// assert_eq(job.take_due(120).unwrap(), Option.Some(60))
+    /// assert_eq(job.deadline(), 180)
+    /// ```
     fn take_due(&mut self, now: i64): Result<Option<i64>, CronError> {
         if now < self.next {
             return Result.Ok(Option.None)
@@ -290,6 +359,15 @@ JobSchedule {
         Result.Ok(Option.Some(due))
     }
 
+    /// Start one task when due. The caller owns its join handle.
+    ///
+    /// ```carrot
+    /// use cron.{Cron, JobSchedule}
+    /// use datetime.TimeZone
+    /// let mut job = JobSchedule.new(Cron.parse("* * * * *").unwrap(), TimeZone.utc(), 0).unwrap()
+    /// job.spawn_due(60, || {}).unwrap().unwrap().join()
+    /// assert_eq(job.deadline(), 120)
+    /// ```
     fn spawn_due<F: FnOnce(): () + Send>(&mut self, now: i64, run: F): Result<Option<JoinHandle<()>>, CronError> {
         if self.take_due(now)?.is_none() {
             return Result.Ok(Option.None)

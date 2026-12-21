@@ -1,5 +1,16 @@
 //! Indexed adjacency-list graphs with deterministic traversal and path algorithms.
 
+/// An original graph edge, stored once even when undirected.
+///
+/// ```
+/// use graph
+/// use graph.Graph
+/// let mut g = Graph<i32, ()>.new()
+/// let _ = g.add_node(10)
+/// let _ = g.add_node(20)
+/// let _ = g.add_edge(0, 1, 2.0, ()).unwrap()
+/// assert_eq(g.edges()[0].weight, 2.0)
+/// ```
 struct Edge<E> {
     from: usize,
     to: usize,
@@ -7,6 +18,17 @@ struct Edge<E> {
     data: E,
 }
 
+/// An adjacency-list graph with stable insertion indexes and owned payloads.
+///
+/// ```
+/// use graph
+/// use graph.Graph
+/// let mut g = Graph<i32, ()>.new()
+/// let _ = g.add_node(10)
+/// let _ = g.add_node(20)
+/// let _ = g.add_edge(0, 1, 2.0, ()).unwrap()
+/// assert_eq(g.edges().len(), 1)
+/// ```
 struct Graph<N, E> {
     priv nodes: List<N>,
     priv edges: List<Edge<E>>,
@@ -14,6 +36,16 @@ struct Graph<N, E> {
     priv directed: bool,
 }
 
+/// A validation, topology, or path-finding error.
+///
+/// ```
+/// use graph
+/// use graph.Graph
+/// let mut g = Graph<i32, ()>.new()
+/// let _ = g.add_node(10)
+/// let _ = g.add_node(20)
+/// assert(g.dijkstra(9).is_err())
+/// ```
 error enum GraphError : Eq, Debug {
     Node "unknown graph node",
     Weight "nonfinite edge weight",
@@ -26,6 +58,17 @@ error enum GraphError : Eq, Debug {
     Cycle(List<usize>) "graph contains a cycle",
 }
 
+/// Distances and predecessor links from one source.
+///
+/// ```
+/// use graph
+/// use graph.Graph
+/// let mut g = Graph<i32, ()>.new()
+/// let _ = g.add_node(10)
+/// let _ = g.add_node(20)
+/// let _ = g.add_edge(0, 1, 2.0, ()).unwrap()
+/// assert_eq(g.dijkstra(0).unwrap().distance[1].unwrap(), 2.0)
+/// ```
 struct Paths {
     distance: List<Option<f64>>,
     priv previous: List<Option<usize>>,
@@ -33,6 +76,17 @@ struct Paths {
 
 Paths {
     /// Ordered endpoints and intermediates; None for an unreachable or invalid node.
+    ///
+    /// ```
+    /// use graph
+    /// use graph.Graph
+    /// let mut g = Graph<i32, ()>.new()
+    /// let _ = g.add_node(10)
+    /// let _ = g.add_node(20)
+    /// let _ = g.add_edge(0, 1, 2.0, ()).unwrap()
+    /// let paths = g.dijkstra(0).unwrap()
+    /// assert_eq(paths.path_to(1).unwrap()[0], 0)
+    /// ```
     fn path_to(&self, goal: usize): Option<List<usize>> {
         if goal >= self.distance.len() || self.distance[goal].is_none() {
             return Option.None
@@ -55,16 +109,44 @@ Paths {
     }
 }
 
+/// One route and its total weight.
+///
+/// ```
+/// use graph
+/// use graph.Graph
+/// let mut g = Graph<i32, ()>.new()
+/// let _ = g.add_node(10)
+/// let _ = g.add_node(20)
+/// let _ = g.add_edge(0, 1, 2.0, ()).unwrap()
+/// let route = g.astar(0, 1, |_| 0.0).unwrap().unwrap()
+/// assert_eq(route.distance, 2.0)
+/// ```
 struct Path {
     nodes: List<usize>,
     distance: f64,
 }
 
 Graph<N, E> {
+    /// Create an empty directed or undirected graph.
+    ///
+    /// ```
+    /// use graph
+    /// use graph.Graph
+    /// let g = Graph<i32, ()>.new(directed: false)
+    /// assert_eq(g.edges().len(), 0)
+    /// ```
     fn new(directed: bool = true): Graph<N, E> {
         Graph { nodes: List<N>.new(), edges: List<Edge<E>>.new(), adjacency: List<List<usize>>.new(), directed }
     }
 
+    /// Append a payload and return its stable index.
+    ///
+    /// ```
+    /// use graph
+    /// use graph.Graph
+    /// let mut g = Graph<i32, ()>.new()
+    /// assert_eq(g.add_node(12), 0)
+    /// ```
     fn add_node(&mut self, data: N): usize {
         let index = self.nodes.len()
         self.nodes.push(data)
@@ -72,13 +154,44 @@ Graph<N, E> {
         index
     }
 
+    /// Borrow a payload if its index is present.
+    ///
+    /// ```
+    /// use graph
+    /// use graph.Graph
+    /// let mut g = Graph<i32, ()>.new()
+    /// let _ = g.add_node(10)
+    /// let _ = g.add_node(20)
+    /// assert_eq(*g.node(1).unwrap(), 20)
+    /// ```
     fn node(&self, index: usize): Option<&N> {
         self.nodes.get(index)
     }
+    /// Borrow original edges in insertion order.
+    ///
+    /// ```
+    /// use graph
+    /// use graph.Graph
+    /// let mut g = Graph<i32, ()>.new()
+    /// let _ = g.add_node(10)
+    /// let _ = g.add_node(20)
+    /// let _ = g.add_edge(0, 1, 2.0, ()).unwrap()
+    /// assert_eq(g.edges()[0].to, 1)
+    /// ```
     fn edges(&self): [Edge<E>] {
         self.edges.as_slice()
     }
 
+    /// Append a finite-weight edge between known indexes.
+    ///
+    /// ```
+    /// use graph
+    /// use graph.Graph
+    /// let mut g = Graph<i32, ()>.new()
+    /// let _ = g.add_node(10)
+    /// let _ = g.add_node(20)
+    /// assert_eq(g.add_edge(0, 1, 2.0, ()).unwrap(), 0)
+    /// ```
     fn add_edge(&mut self, from: usize, to: usize, weight: f64, data: E): Result<usize, GraphError> {
         if from >= self.nodes.len() || to >= self.nodes.len() {
             return Result.Err(GraphError.Node)
@@ -103,6 +216,17 @@ Graph<N, E> {
         }
     }
 
+    /// Visit reachable nodes by increasing unweighted distance.
+    ///
+    /// ```
+    /// use graph
+    /// use graph.Graph
+    /// let mut g = Graph<i32, ()>.new()
+    /// let _ = g.add_node(10)
+    /// let _ = g.add_node(20)
+    /// let _ = g.add_edge(0, 1, 2.0, ()).unwrap()
+    /// assert_eq(g.breadth_first(0).unwrap()[1], 1)
+    /// ```
     fn breadth_first(&self, start: usize): Result<List<usize>, GraphError> {
         if start >= self.nodes.len() {
             return Result.Err(GraphError.Node)
@@ -126,6 +250,17 @@ Graph<N, E> {
         Result.Ok(order)
     }
 
+    /// Perform a depth-first traversal using insertion-order neighbors.
+    ///
+    /// ```
+    /// use graph
+    /// use graph.Graph
+    /// let mut g = Graph<i32, ()>.new()
+    /// let _ = g.add_node(10)
+    /// let _ = g.add_node(20)
+    /// let _ = g.add_edge(0, 1, 2.0, ()).unwrap()
+    /// assert_eq(g.depth_first(0).unwrap().len(), 2)
+    /// ```
     fn depth_first(&self, start: usize): Result<List<usize>, GraphError> {
         if start >= self.nodes.len() {
             return Result.Err(GraphError.Node)
@@ -152,12 +287,33 @@ Graph<N, E> {
         Result.Ok(order)
     }
 
+    /// Compute shortest paths on a graph with finite nonnegative weights.
+    ///
+    /// ```
+    /// use graph
+    /// use graph.Graph
+    /// let mut g = Graph<i32, ()>.new()
+    /// let _ = g.add_node(10)
+    /// let _ = g.add_node(20)
+    /// let _ = g.add_edge(0, 1, 2.0, ()).unwrap()
+    /// assert_eq(g.dijkstra(0).unwrap().distance[1].unwrap(), 2.0)
+    /// ```
     fn dijkstra(&self, start: usize): Result<Paths, GraphError> {
         self.search(start, Option.None, |_| 0.0)
     }
 
     /// The caller supplies an admissible estimate for this goal. Improved
     /// nodes are reopened, so admissibility need not imply consistency.
+    ///
+    /// ```
+    /// use graph
+    /// use graph.Graph
+    /// let mut g = Graph<i32, ()>.new()
+    /// let _ = g.add_node(10)
+    /// let _ = g.add_node(20)
+    /// let _ = g.add_edge(0, 1, 2.0, ()).unwrap()
+    /// assert_eq(g.astar(0, 1, |_| 0.0).unwrap().unwrap().distance, 2.0)
+    /// ```
     fn astar<F: Fn(usize): f64>(&self, start: usize, goal: usize, estimate: F): Result<Option<Path>, GraphError> {
         if goal >= self.nodes.len() {
             return Result.Err(GraphError.Node)
@@ -225,6 +381,17 @@ Graph<N, E> {
         Result.Ok(paths)
     }
 
+    /// Find shortest paths in a graph that may contain negative edges.
+    ///
+    /// ```
+    /// use graph
+    /// use graph.Graph
+    /// let mut g = Graph<i32, ()>.new()
+    /// let _ = g.add_node(10)
+    /// let _ = g.add_node(20)
+    /// let _ = g.add_edge(0, 1, -3.0, ()).unwrap()
+    /// assert_eq(g.bellman_ford(0).unwrap().distance[1].unwrap(), -3.0)
+    /// ```
     fn bellman_ford(&self, start: usize): Result<Paths, GraphError> {
         if start >= self.nodes.len() {
             return Result.Err(GraphError.Node)
@@ -249,6 +416,17 @@ Graph<N, E> {
         Result.Ok(paths)
     }
 
+    /// Order a directed acyclic graph or report a cyclic component.
+    ///
+    /// ```
+    /// use graph
+    /// use graph.Graph
+    /// let mut g = Graph<i32, ()>.new()
+    /// let _ = g.add_node(10)
+    /// let _ = g.add_node(20)
+    /// let _ = g.add_edge(0, 1, 2.0, ()).unwrap()
+    /// assert_eq(g.topological().unwrap()[0], 0)
+    /// ```
     fn topological(&self): Result<List<usize>, GraphError> {
         if !self.directed {
             return Result.Err(GraphError.Undirected)
@@ -298,6 +476,16 @@ Graph<N, E> {
     }
 
     /// Kosaraju's two passes use explicit work stacks.
+    ///
+    /// ```
+    /// use graph
+    /// use graph.Graph
+    /// let mut g = Graph<i32, ()>.new()
+    /// let _ = g.add_node(10)
+    /// let _ = g.add_node(20)
+    /// let _ = g.add_edge(0, 1, 2.0, ()).unwrap()
+    /// assert_eq(g.strong_components().len(), 2)
+    /// ```
     fn strong_components(&self): List<List<usize>> {
         let n: usize = self.nodes.len()
         let mut reverse = List<List<usize>>.with_capacity(n)
@@ -359,6 +547,16 @@ Graph<N, E> {
     }
 
     /// Kruskal minimum spanning forest, as original edge IDs in deterministic order.
+    ///
+    /// ```
+    /// use graph
+    /// use graph.Graph
+    /// let mut g = Graph<i32, ()>.new(directed: false)
+    /// let _ = g.add_node(10)
+    /// let _ = g.add_node(20)
+    /// let _ = g.add_edge(0, 1, 2.0, ()).unwrap()
+    /// assert_eq(g.minimum_spanning_forest().unwrap()[0], 0)
+    /// ```
     fn minimum_spanning_forest(&self): Result<List<usize>, GraphError> {
         if self.directed {
             return Result.Err(GraphError.Directed)
@@ -553,4 +751,18 @@ test "seeded nonnegative graphs agree with Bellman-Ford" {
             assert_eq(g.dijkstra(source)?.distance, g.bellman_ford(source)?.distance)?
         }
     }
+}
+
+test "A-star reopens nodes for admissible but inconsistent heuristics" {
+    let mut g = Graph<(), ()>.new()
+    for _ in 0..4 {
+        let _ = g.add_node(())
+    }
+    g.add_edge(0, 1, 3.0, ())?
+    g.add_edge(0, 2, 1.0, ())?
+    g.add_edge(2, 1, 1.0, ())?
+    g.add_edge(1, 3, 3.0, ())?
+    let path = g.astar(0, 3, |node| if node == 2 { 4.0 } else { 0.0 })?.unwrap()
+    assert_eq(path.distance, 5.0)?
+    assert_eq(path.nodes, List<usize>.from([0, 2, 1, 3]))?
 }

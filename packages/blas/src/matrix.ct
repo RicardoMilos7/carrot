@@ -3,12 +3,33 @@ use math.DynMatrix
 
 priv const BLAS_MAX: usize = 2147483647
 
+/// Physical arrangement of elements in a matrix buffer. Rows are contiguous
+/// in row-major order, columns are contiguous in column-major order.
+///
+/// ```carrot
+/// use blas.{Layout, Order}
+///
+/// let rows = Layout.compact(2, 3, Order.RowMajor).unwrap()
+/// let cols = Layout.compact(2, 3, Order.ColumnMajor).unwrap()
+/// assert_eq(rows.offset(1, 0), Option.Some(3))
+/// assert_eq(cols.offset(1, 0), Option.Some(1))
+/// ```
 enum Order : Copy, Clone, Eq, Debug {
+    /// Row elements are contiguous; the stride advances to the next row.
     RowMajor,
+    /// Column elements are contiguous; the stride advances to the next column.
     ColumnMajor,
 }
 
 Order {
+    /// Returns the CBLAS discriminant for this order selection.
+    /// Ordinary callers pass the enum to the checked API instead.
+    ///
+    /// ```carrot
+    /// use blas.{Order}
+    ///
+    /// assert_eq(Order.RowMajor.code(), 101)
+    /// ```
     fn code(self): i32 {
         if self == Order.RowMajor {
             101
@@ -18,12 +39,31 @@ Order {
     }
 }
 
+/// Whether a routine uses A as stored or its logical transpose; the
+/// choice never copies A or changes its underlying storage order.
+///
+/// ```carrot
+/// use blas.{Layout, Transpose}
+///
+/// let shape = Layout.compact(2, 3).unwrap()
+/// assert_eq(shape.effective(Transpose.Yes), (3, 2))
+/// ```
 enum Transpose : Copy, Clone, Eq, Debug {
+    /// Use the matrix as stored.
     No,
+    /// Use the logical transpose of the matrix.
     Yes,
 }
 
 Transpose {
+    /// Returns the CBLAS discriminant for this transpose selection.
+    /// Ordinary callers pass the enum to the checked API instead.
+    ///
+    /// ```carrot
+    /// use blas.{Transpose}
+    ///
+    /// assert_eq(Transpose.Yes.code(), 112)
+    /// ```
     fn code(self): i32 {
         if self == Transpose.No {
             111
@@ -33,6 +73,16 @@ Transpose {
     }
 }
 
+/// Errors produced by matrix validation, vendor loading, and native LAPACK.
+/// Validate dimensions before allocation; preserve numerical errors separately
+/// from missing libraries so a missing installation cannot look like success.
+///
+/// ```carrot
+/// use blas.{BlasError, Layout, Order}
+///
+/// let result = Layout.new(2, 3, 2, Order.RowMajor)
+/// assert(match result { Result.Err(BlasError.Range) => true, _ => false })
+/// ```
 error enum BlasError : Debug {
     Library(String) "BLAS library: {0}",
     Shape(String) "BLAS shape mismatch: {0}",
@@ -41,9 +91,20 @@ error enum BlasError : Debug {
     Singular(i32) "singular factor at one-based index {0}",
     NotPositiveDefinite(i32) "non-positive-definite leading minor of order {0}",
     Argument(i32) "LAPACK rejected one-based argument {0}",
+    Workspace "LAPACKE could not allocate its work or transpose buffer",
+    DidNotConverge(i32) "LAPACK iteration did not converge (info {0})",
 }
 
-/// A checked matrix shape, along with its physical ordering and stride.
+/// A checked shape, storage order, and physical stride. Leading dimensions
+/// count elements rather than bytes, and may exceed the minor dimension for
+/// padded buffers; dimensions and stride must fit a signed 32-bit BLAS integer.
+///
+/// ```carrot
+/// use blas.{Layout, Order}
+///
+/// let padded = Layout.new(2, 3, 5, Order.RowMajor).unwrap()
+/// assert_eq(padded.offset(1, 2), Option.Some(7))
+/// ```
 struct Layout : Copy, Clone, Eq, Debug {
     priv rows: usize,
     priv cols: usize,
@@ -52,6 +113,15 @@ struct Layout : Copy, Clone, Eq, Debug {
 }
 
 Layout {
+    /// Checks a shape with an explicit stride. The leading dimension must be at
+    /// least one and at least the number of columns (row-major) or rows (column-major).
+    ///
+    /// ```carrot
+    /// use blas.{Layout, Order}
+    ///
+    /// let padded = Layout.new(2, 3, 5, Order.ColumnMajor).unwrap()
+    /// assert_eq(padded.offset(1, 2), Option.Some(11))
+    /// ```
     fn new(rows: usize, cols: usize, ld: usize, order: Order): Result<Layout, BlasError> {
         let minor = if order == Order.RowMajor { cols } else { rows }
         if rows > BLAS_MAX || cols > BLAS_MAX || ld > BLAS_MAX || ld < minor.max(1) {
@@ -64,24 +134,74 @@ Layout {
         Result.Ok(Layout { rows, cols, ld, order })
     }
 
+    /// Uses the smallest valid leading dimension for the given shape and order.
+    /// If no order is supplied, the result is row-major.
+    ///
+    /// ```carrot
+    /// use blas.{Layout}
+    ///
+    /// let layout = Layout.compact(3, 2).unwrap()
+    /// assert_eq(layout.leading_dimension(), 2)
+    /// ```
     fn compact(rows: usize, cols: usize, order: Order = Order.RowMajor): Result<Layout, BlasError> {
         let ld = if order == Order.RowMajor { cols } else { rows }
         Layout.new(rows, cols, ld.max(1), order)
     }
 
+    /// Returns the logical row count, excluding any padding.
+    ///
+    /// ```carrot
+    /// use blas.{Layout, Order}
+    ///
+    /// let padded = Layout.new(2, 3, 5, Order.RowMajor).unwrap()
+    /// assert_eq(padded.rows(), 2)
+    /// ```
     fn rows(self): usize {
         self.rows
     }
+    /// Returns the logical column count, excluding any padding.
+    ///
+    /// ```carrot
+    /// use blas.{Layout, Order}
+    ///
+    /// let padded = Layout.new(2, 3, 5, Order.RowMajor).unwrap()
+    /// assert_eq(padded.cols(), 3)
+    /// ```
     fn cols(self): usize {
         self.cols
     }
+    /// Returns the physical stride between adjacent major-axis entries, in elements.
+    ///
+    /// ```carrot
+    /// use blas.{Layout, Order}
+    ///
+    /// let padded = Layout.new(2, 3, 5, Order.RowMajor).unwrap()
+    /// assert_eq(padded.leading_dimension(), 5)
+    /// ```
     fn leading_dimension(self): usize {
         self.ld
     }
+    /// Returns whether rows or columns are contiguous in storage.
+    ///
+    /// ```carrot
+    /// use blas.{Layout, Order}
+    ///
+    /// let padded = Layout.new(2, 3, 5, Order.RowMajor).unwrap()
+    /// assert_eq(padded.order(), Order.RowMajor)
+    /// ```
     fn order(self): Order {
         self.order
     }
 
+    /// Returns the length needed to cover every logical element, including interior
+    /// padding but excluding unused padding after the final row or column.
+    ///
+    /// ```carrot
+    /// use blas.{Layout, Order}
+    ///
+    /// let padded = Layout.new(2, 3, 5, Order.RowMajor).unwrap()
+    /// assert_eq(padded.required(), 8)
+    /// ```
     fn required(self): usize {
         if self.rows == 0 || self.cols == 0 {
             return 0
@@ -93,6 +213,14 @@ Layout {
         }
     }
 
+    /// Returns the logical (rows, columns) after the requested transpose, without moving data.
+    ///
+    /// ```carrot
+    /// use blas.{Layout, Order, Transpose}
+    ///
+    /// let padded = Layout.new(2, 3, 5, Order.RowMajor).unwrap()
+    /// assert_eq(padded.effective(Transpose.Yes), (3, 2))
+    /// ```
     fn effective(self, op: Transpose): (usize, usize) {
         if op == Transpose.No {
             (self.rows, self.cols)
@@ -101,6 +229,15 @@ Layout {
         }
     }
 
+    /// Returns the physical index of a zero-based logical position, or `Option.None`
+    /// when either coordinate is outside the logical shape.
+    ///
+    /// ```carrot
+    /// use blas.{Layout, Order}
+    ///
+    /// let padded = Layout.new(2, 3, 5, Order.RowMajor).unwrap()
+    /// assert_eq(padded.offset(2, 0), Option.None)
+    /// ```
     fn offset(self, row: usize, col: usize): Option<usize> {
         if row >= self.rows || col >= self.cols {
             return Option.None
@@ -113,12 +250,31 @@ Layout {
     }
 }
 
+/// Owned dense storage paired with its validated layout. The logical shape is
+/// independent of padding and can be accessed without native libraries.
+///
+/// ```carrot
+/// use blas.{Layout, Matrix}
+///
+/// let a = Matrix<i32>.filled(Layout.compact(2, 1).unwrap(), 7).unwrap()
+/// assert_eq(a.get(1, 0), Option.Some(7))
+/// ```
 struct Matrix<T: Copy> : Clone {
     priv layout: Layout,
     priv storage: List<T>,
 }
 
 Matrix<T> {
+    /// Takes ownership of a buffer. Its length must cover every logical element;
+    /// any supplied interior or trailing padding is preserved.
+    ///
+    /// ```carrot
+    /// use blas.{Layout, Matrix, Order}
+    ///
+    /// let layout = Layout.new(2, 1, 2, Order.RowMajor).unwrap()
+    /// let a = Matrix.from_list(layout, List.from([8, 99, 5])).unwrap()
+    /// assert_eq(a.get(1, 0), Option.Some(5))
+    /// ```
     fn from_list(layout: Layout, storage: List<T>): Result<Matrix<T>, BlasError> {
         if storage.len() < layout.required() {
             return Result.Err(BlasError.Range)
@@ -126,6 +282,16 @@ Matrix<T> {
         Result.Ok(Matrix { layout, storage })
     }
 
+    /// Allocates the minimum required storage, filling every allocated element
+    /// with the supplied value, including any interior padding.
+    ///
+    /// ```carrot
+    /// use blas.{Layout, Matrix, Order}
+    ///
+    /// let layout = Layout.new(2, 1, 2, Order.RowMajor).unwrap()
+    /// let a = Matrix<i32>.filled(layout, 7).unwrap()
+    /// assert_eq(a.storage().to_list(), List.from([7, 7, 7]))
+    /// ```
     fn filled(layout: Layout, fill: T): Result<Matrix<T>, BlasError> {
         // List allocations are backed by pointer-sized addresses.
         if layout.required() > isize.MAX as usize / T.size().max(1) {
@@ -136,9 +302,27 @@ Matrix<T> {
         Result.Ok(Matrix { layout, storage })
     }
 
+    /// Returns the checked layout of the matrix.
+    ///
+    /// ```carrot
+    /// use blas.{Layout, Matrix}
+    ///
+    /// let a = Matrix<i32>.filled(Layout.compact(2, 1).unwrap(), 7).unwrap()
+    /// assert_eq(a.layout().cols(), 1)
+    /// ```
     fn layout(&self): Layout {
         self.layout
     }
+    /// Borrows the physical buffer, including any padding or extra supplied
+    /// entries. For logical indexing use `get` instead.
+    ///
+    /// ```carrot
+    /// use blas.{Layout, Matrix, Order}
+    ///
+    /// let layout = Layout.new(2, 1, 2, Order.RowMajor).unwrap()
+    /// let a = Matrix.from_list(layout, List.from([8, 99, 5])).unwrap()
+    /// assert_eq(a.storage()[1], 99)
+    /// ```
     fn storage(&self): [T] {
         self.storage.as_slice()
     }
@@ -149,6 +333,15 @@ Matrix<T> {
         (&mut self.storage[0]) as CPtr<T>
     }
 
+    /// Copies a logical element at zero-based coordinates, returning `Option.None`
+    /// for indexes outside the layout rather than exposing padding.
+    ///
+    /// ```carrot
+    /// use blas.{Layout, Matrix}
+    ///
+    /// let a = Matrix<i32>.filled(Layout.compact(2, 1).unwrap(), 7).unwrap()
+    /// assert_eq(a.get(0, 1), Option.None)
+    /// ```
     fn get(&self, row: usize, col: usize): Option<T> {
         if let Option.Some(at) = self.layout.offset(row, col) {
             Option.Some(self.storage[at])
@@ -157,6 +350,17 @@ Matrix<T> {
         }
     }
 
+    /// Writes a logical element at zero-based coordinates. Returns false and
+    /// leaves storage unchanged when the position is outside the logical shape.
+    ///
+    /// ```carrot
+    /// use blas.{Layout, Matrix}
+    ///
+    /// let mut a = Matrix<i32>.filled(Layout.compact(2, 1).unwrap(), 7).unwrap()
+    /// assert(a.set(1, 0, 4))
+    /// assert(!a.set(2, 0, 4))
+    /// assert_eq(a.get(1, 0), Option.Some(4))
+    /// ```
     fn set(&mut self, row: usize, col: usize, value: T): bool {
         if let Option.Some(at) = self.layout.offset(row, col) {
             self.storage[at] = value
@@ -167,10 +371,30 @@ Matrix<T> {
     }
 }
 
+/// Copies a dynamic `math` matrix into compact row-major BLAS storage.
+///
+/// ```carrot
+/// use blas.{Layout, Order, from_math}
+///
+/// # use math.DynMatrix
+/// let source = DynMatrix.from_list(1, 2, List.from([2.0, 3.0]))
+/// let a = from_math(&source).unwrap()
+/// assert_eq(a.layout(), Layout.compact(1, 2, Order.RowMajor).unwrap())
+/// ```
 fn from_math(matrix: &DynMatrix): Result<Matrix<f64>, BlasError> {
     Matrix.from_list(Layout.compact(matrix.rows(), matrix.cols())?, matrix.data.clone())
 }
 
+/// Copies only the logical elements, converting any column-major or
+/// padded storage into a compact row-major `math` matrix.
+///
+/// ```carrot
+/// use blas.{Layout, Matrix, Order, to_math}
+///
+/// let layout = Layout.new(2, 2, 3, Order.ColumnMajor).unwrap()
+/// let a = Matrix.from_list(layout, List.from([1.0, 3.0, 99.0, 2.0, 4.0])).unwrap()
+/// assert_eq(to_math(&a).data, List.from([1.0, 2.0, 3.0, 4.0]))
+/// ```
 fn to_math(matrix: &Matrix<f64>): DynMatrix {
     let shape = matrix.layout()
     let mut list = List<f64>.with_capacity(shape.rows() * shape.cols())
@@ -182,6 +406,15 @@ fn to_math(matrix: &Matrix<f64>): DynMatrix {
     DynMatrix.from_list(shape.rows(), shape.cols(), list)
 }
 
+/// Converts a vector length to an LP64 BLAS integer without narrowing an
+/// out-of-range length.
+///
+/// ```carrot
+/// use blas.matrix.vector_len
+///
+/// assert_eq(vector_len(5).unwrap(), 5)
+/// assert(vector_len(usize.MAX).is_err())
+/// ```
 fn vector_len(length: usize): Result<i32, BlasError> {
     if length > BLAS_MAX {
         Result.Err(BlasError.Range)

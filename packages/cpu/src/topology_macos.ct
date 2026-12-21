@@ -1,0 +1,118 @@
+//! Darwin sysctl topology. Missing selectors stay unknown.
+
+priv use topology.{CacheInfo, CacheKind, CoreClass, Topology}
+
+c {
+    priv fn sysctlbyname(name: CPtr<CChar>, out: CPtr<CVoid>, size: CPtr<usize>, value: CPtr<CVoid>, length: usize): i32
+}
+
+priv fn mac_integer(key: str): Option<usize> {
+    let name = CString.from(key)
+    let mut value: u64 = 0
+    let mut size: usize = 8
+    let status = unsafe {
+        sysctlbyname(name.as_ptr(), (&mut value) as CPtr<CVoid>, (&mut size) as CPtr<usize>, CPtr.null(), 0)
+    }
+    if status != 0 || (size != 4 && size != 8) {
+        return Option.None
+    }
+    if value == 0 || value > 1099511627776 {
+        return Option.None
+    }
+    Option.Some(value as usize)
+}
+
+priv fn mac_text(key: str): Option<String> {
+    let name = CString.from(key)
+    let mut bytes: [u8; 256] = [0; 256]
+    let mut size: usize = bytes.len()
+    let status = unsafe {
+        sysctlbyname(name.as_ptr(), (&mut bytes[0]) as CPtr<CVoid>, (&mut size) as CPtr<usize>, CPtr.null(), 0)
+    }
+    if status != 0 || size == 0 || size > bytes.len() {
+        return Option.None
+    }
+    let mut end: usize = 0
+    while end < size && bytes[end] != 0 {
+        end += 1
+    }
+    if end == 0 {
+        return Option.None
+    }
+    let text = str.from_utf8(bytes[0..end]).ok()?
+    Option.Some(text.trim().to_string())
+}
+
+priv fn mac_topology(): Topology {
+    mac_snapshot(mac_integer, mac_text)
+}
+
+priv fn mac_snapshot<F: Fn(str): Option<usize>, G: Fn(str): Option<String>>(integer: F, text: G): Topology {
+    let mut data = Topology.empty()
+    data.online_logical_cores = integer("hw.logicalcpu")
+    data.physical_cores = integer("hw.physicalcpu")
+    let line = integer("hw.cachelinesize")
+    let levels = integer("hw.nperflevels").unwrap_or(0).min(16)
+    for i in 0..levels {
+        let path = format("hw.perflevel{}", i)
+        let physical = integer(format("{path}.physicalcpu").as_str()) orelse continue
+        let logical = integer(format("{path}.logicalcpu").as_str())
+        let label = text(format("{path}.name").as_str())
+        data.classes.push(CoreClass { class: i, label, physical_cores: physical, logical_cores: logical })
+        add_macos_caches(&mut data, &integer, path.as_str(), line, Option.Some(physical))
+    }
+    if data.caches.is_empty() {
+        let physical = data.physical_cores
+        add_macos_caches(&mut data, &integer, "hw", line, physical)
+    }
+    data
+}
+
+priv fn add_macos_caches<F: Fn(str): Option<usize>>(
+    data: &mut Topology,
+    read: &F,
+    path: str,
+    line: Option<usize>,
+    cores: Option<usize>,
+) {
+    for (level, kind, key) in [
+        (1 as u8, CacheKind.Instruction, "l1icachesize"),
+        (1 as u8, CacheKind.Data, "l1dcachesize"),
+        (2 as u8, CacheKind.Unified, "l2cachesize"),
+        (3 as u8, CacheKind.Unified, "l3cachesize"),
+    ] {
+        if let Option.Some(size) = read(format("{path}.{key}").as_str()) {
+            // Sysctl sizes are per cache. Higher levels may be shared
+            // across classes, so their multiplicities are left unknown.
+            let instances = if level == 1 { cores } else { Option.None }
+            data.add_cache(CacheInfo { level, kind, size_bytes: size, line_bytes: line, instances })
+        }
+    }
+}
+
+test "Darwin synthetic sysctl topology exposes asymmetric core classes" {
+    let snapshot = mac_snapshot(
+        |key| match key {
+            "hw.logicalcpu" | "hw.physicalcpu" => Option.Some(10),
+            "hw.cachelinesize" => Option.Some(128),
+            "hw.nperflevels" => Option.Some(2),
+            "hw.perflevel0.physicalcpu" | "hw.perflevel0.logicalcpu" => Option.Some(6),
+            "hw.perflevel1.physicalcpu" | "hw.perflevel1.logicalcpu" => Option.Some(4),
+            "hw.perflevel0.l1dcachesize" => Option.Some(131072),
+            "hw.perflevel1.l1dcachesize" => Option.Some(65536),
+            _ => Option.None,
+        },
+        |key| match key {
+            "hw.perflevel0.name" => Option.Some("Performance".to_string()),
+            "hw.perflevel1.name" => Option.Some("Efficiency".to_string()),
+            _ => Option.None,
+        },
+    )
+    assert_eq(snapshot.physical_cores, Option.Some(10))?
+    assert_eq(snapshot.classes.len(), 2)?
+    assert_eq(snapshot.classes[0].label.clone().unwrap().as_str(), "Performance")?
+    assert_eq(snapshot.classes[1].logical_cores, Option.Some(4))?
+    assert_eq(snapshot.caches[0].line_bytes, Option.Some(128))?
+    assert_eq(snapshot.caches[0].instances, Option.Some(6))?
+    assert_eq(snapshot.caches[1].size_bytes, 65536)?
+}

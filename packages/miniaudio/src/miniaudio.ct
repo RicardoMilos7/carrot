@@ -1,0 +1,366 @@
+//! Bounded memory codecs and fixed-buffer device playback through miniaudio.
+priv use std.dylib.{Library, LibraryError}
+priv use std.target.{Os, os}
+
+priv use raw
+
+priv const MAX: usize = 8388608
+
+/// Native bridge errors. No output buffer is returned after a failed codec call.
+error enum AudioError : Debug {
+    Library(String) "miniaudio bridge: {0}",
+    Version "unsupported miniaudio bridge ABI",
+    InvalidArgument "invalid sample count, sample rate or channel count",
+    Limit "miniaudio input or output exceeds the memory limit",
+    Native(i32, String) "miniaudio {0}: {1}",
+}
+
+/// Which device to open. Null is silent and works without physical hardware.
+///
+/// ```
+/// use miniaudio.Backend
+/// assert_eq(Backend.Null, Backend.Null)
+/// ```
+enum Backend : Copy, Clone, Eq, Debug {
+    Default,
+    Null,
+}
+
+/// Sample rate, channel count, and owned interleaved float samples.
+///
+/// ```
+/// use miniaudio.Pcm
+/// let pcm = Pcm.new(48000, 1, List.from([0.0 as f32, 0.5])).unwrap()
+/// assert_eq(pcm.frames(), 2)
+/// ```
+struct Pcm {
+    priv rate: u32,
+    priv channels: u32,
+    priv samples: List<f32>,
+}
+
+priv fn valid_format(channels: u32, rate: u32): bool {
+    channels >= 1 && channels <= 8 && rate >= 8000 && rate <= 192000
+}
+
+Pcm {
+    /// Validates shape, finite sample values and interleaving before taking ownership.
+    ///
+    /// ```
+    /// use miniaudio.Pcm
+    /// assert(Pcm.new(48000, 2, List.from([0.0 as f32])).is_err())
+    /// ```
+    fn new(rate: u32, channels: u32, samples: List<f32>): Result<Pcm, AudioError> {
+        if !valid_format(channels, rate) || samples.len() % channels as usize != 0 {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        if samples.len() > MAX {
+            return Result.Err(AudioError.Limit)
+        }
+        for sample in samples.as_slice() {
+            if !sample.is_finite() {
+                return Result.Err(AudioError.InvalidArgument)
+            }
+        }
+        Result.Ok(Pcm { rate, channels, samples })
+    }
+
+    /// The number of interleaved frames, regardless of channel count.
+    ///
+    /// ```
+    /// use miniaudio.Pcm
+    /// let pcm = Pcm.new(48000, 2, List.from([0.0 as f32, 0.5])).unwrap()
+    /// assert_eq(pcm.frames(), 1)
+    /// ```
+    fn frames(&self): usize {
+        self.samples.len() / self.channels as usize
+    }
+
+    /// Source PCM sample rate in frames per second.
+    ///
+    /// ```
+    /// use miniaudio.Pcm
+    /// assert_eq(Pcm.new(44100, 1, List<f32>.new()).unwrap().rate(), 44100)
+    /// ```
+    fn rate(&self): u32 {
+        self.rate
+    }
+
+    /// Number of channels in each interleaved frame.
+    ///
+    /// ```
+    /// use miniaudio.Pcm
+    /// assert_eq(Pcm.new(44100, 2, List<f32>.new()).unwrap().channels(), 2)
+    /// ```
+    fn channels(&self): u32 {
+        self.channels
+    }
+
+    /// Borrow the samples without copying.
+    ///
+    /// ```
+    /// use miniaudio.Pcm
+    /// let pcm = Pcm.new(48000, 2, List.from([0.0 as f32, 0.5])).unwrap()
+    /// assert_eq(pcm.samples()[1], 0.5 as f32)
+    /// ```
+    fn samples(&self): [f32] {
+        self.samples.as_slice()
+    }
+}
+
+priv fn library_error(failure: LibraryError): AudioError {
+    AudioError.Library(format("{failure}"))
+}
+
+priv struct Native {
+    library: Library,
+    error_description: c fn(i32): CPtr<CChar>,
+    decode: c fn(CPtr<CVoid>, usize, u32, u32, CPtr<f32>, u64, CPtr<u64>): i32,
+    encode: c fn(CPtr<f32>, u64, u32, u32, CPtr<u8>, usize, CPtr<usize>): i32,
+    play: c fn(CPtr<f32>, u64, u32, u32, u8, CPtr<CPtr<raw.cma_player>>): i32,
+    consumed: c fn(CPtr<raw.cma_player>): u64,
+    close: c fn(CPtr<raw.cma_player>),
+}
+
+Native {
+    priv unsafe fn load(library: Library): Result<Native, AudioError> {
+        let version = library.symbol("cma_abi").map_err(library_error)? as c fn(): i32
+        if version() != 1 {
+            return Result.Err(AudioError.Version)
+        }
+        let error_description = library.symbol("cma_error").map_err(library_error)? as c fn(i32): CPtr<CChar>
+        let decode = library.symbol("cma_decode_f32").map_err(library_error)? as c fn(
+            CPtr<CVoid>,
+            usize,
+            u32,
+            u32,
+            CPtr<f32>,
+            u64,
+            CPtr<u64>,
+        ): i32
+        let encode = library.symbol("cma_encode_wav_f32").map_err(library_error)? as c fn(
+            CPtr<f32>,
+            u64,
+            u32,
+            u32,
+            CPtr<u8>,
+            usize,
+            CPtr<usize>,
+        ): i32
+        let play = library.symbol("cma_play_f32").map_err(library_error)? as c fn(
+            CPtr<f32>,
+            u64,
+            u32,
+            u32,
+            u8,
+            CPtr<CPtr<raw.cma_player>>,
+        ): i32
+        let consumed = library.symbol("cma_frames_played").map_err(library_error)? as c fn(CPtr<raw.cma_player>): u64
+        let close = library.symbol("cma_player_close").map_err(library_error)? as c fn(CPtr<raw.cma_player>)
+        Result.Ok(Native { library, error_description, decode, encode, play, consumed, close })
+    }
+
+    priv unsafe fn check(&self, status: i32): Result<(), AudioError> {
+        if status == 0 {
+            return Result.Ok(())
+        }
+        let text = (self.error_description)(status)
+        Result.Err(AudioError.Native(status, if text.is_null() { "".to_string() } else { CStr.to_string(text) }))
+    }
+}
+
+/// A loaded miniaudio native bridge. See the package's `native/bridge.c`.
+///
+/// ```
+/// use miniaudio.Audio
+/// assert(unsafe { Audio.open_path("relative") }.is_err())
+/// ```
+struct Audio {
+    priv native: Shared<Native>,
+}
+
+Audio {
+    /// Loads the system-installed Carrot miniaudio bridge. Missing libraries return a typed error.
+    ///
+    /// ```
+    /// use miniaudio.Audio
+    /// let backend = Audio.open()
+    /// if let Result.Err(failure) = backend { let _ = format("{failure}") }
+    /// ```
+    fn open(): Result<Audio, AudioError> {
+        let name = match os {
+            Os.Windows => "carrot_miniaudio.dll",
+            Os.MacOs => "libcarrot_miniaudio.dylib",
+            _ => "libcarrot_miniaudio.so",
+        }
+        let library = Library.open_system(name).map_err(library_error)?
+        unsafe { Result.Ok(Audio { native: Shared.new(Native.load(library)?) }) }
+    }
+
+    /// The supplied absolute path must identify a trusted build of `native/bridge.c`.
+    ///
+    /// ```
+    /// use miniaudio.Audio
+    /// assert(unsafe { Audio.open_path("../untrusted") }.is_err())
+    /// ```
+    unsafe fn open_path(path: str): Result<Audio, AudioError> {
+        let library = Library.open(path).map_err(library_error)?
+        Result.Ok(Audio { native: Shared.new(Native.load(library)?) })
+    }
+
+    /// Decode WAV or FLAC and convert to the requested PCM configuration, up to max_frames.
+    /// Oversized inputs and outputs are rejected, not truncated.
+    ///
+    /// ```
+    /// use miniaudio.Audio
+    /// if let Result.Ok(audio) = Audio.open() {
+    ///     let empty = List<u8>.new()
+    ///     assert(audio.decode(empty.as_slice(), 48000, 1, 16).is_err())
+    /// }
+    /// ```
+    fn decode(&self, data: [u8], rate: u32, channels: u32, max_frames: usize): Result<Pcm, AudioError> {
+        if !valid_format(channels, rate) || data.is_empty() || max_frames == 0 {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        if data.len() > MAX || max_frames > MAX / channels as usize {
+            return Result.Err(AudioError.Limit)
+        }
+        let mut samples = List<f32>.new()
+        samples.resize(max_frames * channels as usize, 0.0)
+        let mut read: u64 = 0
+        unsafe {
+            let native = self.native.get()
+            let status = (native.decode)(
+                (&data[0]) as CPtr<CVoid>,
+                data.len(),
+                channels,
+                rate,
+                (&mut samples[0]) as CPtr<f32>,
+                max_frames as u64,
+                (&mut read) as CPtr<u64>,
+            )
+            native.check(status)?
+        }
+        if read > max_frames as u64 {
+            return Result.Err(AudioError.Limit)
+        }
+        samples.truncate(read as usize * channels as usize)
+        Pcm.new(rate, channels, samples)
+    }
+
+    /// Encode IEEE-float WAV from interleaved PCM without a device or file.
+    ///
+    /// ```
+    /// use miniaudio.{Audio, Pcm}
+    /// if let Result.Ok(audio) = Audio.open() {
+    ///     let pcm = Pcm.new(48000, 1, List.from([0.0 as f32, 0.5])).unwrap()
+    ///     assert(audio.encode_wav(&pcm).is_ok())
+    /// }
+    /// ```
+    fn encode_wav(&self, pcm: &Pcm): Result<List<u8>, AudioError> {
+        if pcm.frames() == 0 {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        let mut bytes = List<u8>.new()
+        let capacity = pcm.samples.len() * 4 + 256
+        bytes.resize(capacity, 0)
+        let mut length: usize = 0
+        unsafe {
+            let native = self.native.get()
+            let status = (native.encode)(
+                (&pcm.samples[0]) as CPtr<f32>,
+                pcm.frames() as u64,
+                pcm.channels,
+                pcm.rate,
+                (&mut bytes[0]) as CPtr<u8>,
+                capacity,
+                (&mut length) as CPtr<usize>,
+            )
+            native.check(status)?
+        }
+        if length > capacity {
+            return Result.Err(AudioError.Limit)
+        }
+        bytes.truncate(length)
+        Result.Ok(bytes)
+    }
+
+    /// Start playback from a private fixed buffer. The native callback copies
+    /// samples or fills silence without calling Carrot or allocating.
+    ///
+    /// ```
+    /// use miniaudio.{Audio, Backend, Pcm}
+    /// if let Result.Ok(audio) = Audio.open() {
+    ///     let pcm = Pcm.new(48000, 1, List.from([0.0 as f32])).unwrap()
+    ///     let _playing = audio.play(&pcm, Backend.Null).unwrap()
+    /// }
+    /// ```
+    fn play(&self, pcm: &Pcm, backend: Backend = Backend.Default): Result<Playback, AudioError> {
+        if pcm.frames() == 0 {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        unsafe {
+            let mut handle = CPtr<raw.cma_player>.null()
+            let native = self.native.get()
+            let status = (native.play)(
+                (&pcm.samples[0]) as CPtr<f32>,
+                pcm.frames() as u64,
+                pcm.channels,
+                pcm.rate,
+                if backend == Backend.Null { 1 } else { 0 },
+                (&mut handle) as CPtr<CPtr<raw.cma_player>>,
+            )
+            native.check(status)?
+            if handle.is_null() {
+                return Result.Err(AudioError.Native(-1, "null playback handle".to_string()))
+            }
+            Result.Ok(Playback { native: self.native.clone(), handle })
+        }
+    }
+}
+
+/// Owns a running device. Dropping it stops playback, waits for the callback
+/// to finish, then frees its samples and native context.
+///
+/// ```
+/// use miniaudio.{Audio, Backend, Pcm}
+/// if let Result.Ok(audio) = Audio.open() {
+///     let pcm = Pcm.new(48000, 1, List.from([0.0 as f32])).unwrap()
+///     let playback = audio.play(&pcm, Backend.Null).unwrap()
+///     assert(playback.frames_consumed() <= 1)
+/// }
+/// ```
+struct Playback {
+    priv native: Shared<Native>,
+    priv handle: CPtr<raw.cma_player>,
+}
+
+Playback {
+    /// Count of source frames copied into the output callback, not verified
+    /// hardware presentation.
+    ///
+    /// ```
+    /// use miniaudio.{Audio, Backend, Pcm}
+    /// if let Result.Ok(audio) = Audio.open() {
+    ///     let pcm = Pcm.new(48000, 1, List.from([0.0 as f32])).unwrap()
+    ///     let playback = audio.play(&pcm, Backend.Null).unwrap()
+    ///     assert(playback.frames_consumed() <= 1)
+    /// }
+    /// ```
+    fn frames_consumed(&self): u64 {
+        unsafe { (self.native.get().consumed)(self.handle) }
+    }
+}
+
+Playback : Drop {
+    fn drop(&mut self) {
+        unsafe { (self.native.get().close)(self.handle) }
+    }
+}
+
+test "miniaudio bounds are checked without a native bridge" {
+    assert(Pcm.new(0, 1, List<f32>.new()).is_err())?
+    assert(Pcm.new(48000, 0, List<f32>.new()).is_err())?
+    assert(Pcm.new(48000, 2, List.from([0.0 as f32])).is_err())?
+    unsafe { assert(Audio.open_path("relative").is_err())? }
+}

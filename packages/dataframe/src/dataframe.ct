@@ -1,11 +1,21 @@
 //! Eager, nullable columnar tables. Names and lengths are checked when columns are attached.
+use std.serialize.{DeError, Serializer}
 use std.sort.sort_by
+
+priv use csv
+priv use json
 
 priv const MAX_ROWS: usize = 1000000
 priv const MAX_COLUMNS: usize = 256
 priv const MAX_CELLS: usize = 8000000
 
 /// Errors for invalid schemas, conversions, and bounded operations.
+///
+/// ```
+/// use dataframe.{FrameError, Key, Table}
+/// let missing = Table.new().column(&Key<i64>.new("unknown"))
+/// assert(if let Result.Err(FrameError.Missing(_)) = missing { true } else { false })
+/// ```
 error enum FrameError {
     Missing(String) "unknown column '{0}'",
     Duplicate(String) "duplicate column '{0}'",
@@ -17,12 +27,13 @@ error enum FrameError {
     Overflow "integer aggregate does not fit in i64",
     TooLarge "table exceeds its row, column, or cell limit",
     Schema "tables have different schemas",
-    Null(String) "column '{0}' has a null in a required field",
-    NoColumns "cannot encode a nonempty table with no columns",
+    NoColumns "cannot encode a nonempty CSV table with no columns",
+    CsvEmptyText { row: usize } "row {row}: single-column CSV cannot distinguish empty text from null; use JSON",
+    InvalidCell { row: usize, column: String } "row {row}: value does not fit column '{column}'",
 }
 
 /// Homogeneous buffers; each cell is an inline optional value, not a boxed scalar.
-enum Storage : Clone {
+priv enum Storage : Clone {
     Int(List<Option<i64>>),
     Float(List<Option<f64>>),
     Bool(List<Option<bool>>),
@@ -30,95 +41,58 @@ enum Storage : Clone {
 }
 
 /// Scalars supported by typed column keys.
-interface Scalar {
-    fn pack(values: List<Option<Self>>): Storage
-    fn snapshot(column: &Storage): Option<List<Option<Self>>>
-    fn at(column: &Storage, row: usize): Option<Option<Self>>
+priv interface Scalar {
+    priv fn pack(values: List<Option<Self>>): Storage
+    priv fn snapshot(column: &Storage): Option<List<Option<Self>>>
 }
 
 i64 : Scalar {
-    fn pack(values: List<Option<i64>>): Storage {
+    priv fn pack(values: List<Option<i64>>): Storage {
         Storage.Int(values)
     }
 
-    fn snapshot(column: &Storage): Option<List<Option<i64>>> {
+    priv fn snapshot(column: &Storage): Option<List<Option<i64>>> {
         if let Storage.Int(values) = *column {
             return Option.Some(values.clone_compact())
-        }
-        Option.None
-    }
-
-    fn at(column: &Storage, row: usize): Option<Option<i64>> {
-        if let Storage.Int(values) = *column {
-            if row < values.len() {
-                return Option.Some(values[row])
-            }
         }
         Option.None
     }
 }
 
 f64 : Scalar {
-    fn pack(values: List<Option<f64>>): Storage {
+    priv fn pack(values: List<Option<f64>>): Storage {
         Storage.Float(values)
     }
 
-    fn snapshot(column: &Storage): Option<List<Option<f64>>> {
+    priv fn snapshot(column: &Storage): Option<List<Option<f64>>> {
         if let Storage.Float(values) = *column {
             return Option.Some(values.clone_compact())
-        }
-        Option.None
-    }
-
-    fn at(column: &Storage, row: usize): Option<Option<f64>> {
-        if let Storage.Float(values) = *column {
-            if row < values.len() {
-                return Option.Some(values[row])
-            }
         }
         Option.None
     }
 }
 
 bool : Scalar {
-    fn pack(values: List<Option<bool>>): Storage {
+    priv fn pack(values: List<Option<bool>>): Storage {
         Storage.Bool(values)
     }
 
-    fn snapshot(column: &Storage): Option<List<Option<bool>>> {
+    priv fn snapshot(column: &Storage): Option<List<Option<bool>>> {
         if let Storage.Bool(values) = *column {
             return Option.Some(values.clone_compact())
-        }
-        Option.None
-    }
-
-    fn at(column: &Storage, row: usize): Option<Option<bool>> {
-        if let Storage.Bool(values) = *column {
-            if row < values.len() {
-                return Option.Some(values[row])
-            }
         }
         Option.None
     }
 }
 
 String : Scalar {
-    fn pack(values: List<Option<String>>): Storage {
+    priv fn pack(values: List<Option<String>>): Storage {
         Storage.Text(values)
     }
 
-    fn snapshot(column: &Storage): Option<List<Option<String>>> {
+    priv fn snapshot(column: &Storage): Option<List<Option<String>>> {
         if let Storage.Text(values) = *column {
             return Option.Some(values.clone_compact())
-        }
-        Option.None
-    }
-
-    fn at(column: &Storage, row: usize): Option<Option<String>> {
-        if let Storage.Text(values) = *column {
-            if row < values.len() {
-                return Option.Some(values[row].clone())
-            }
         }
         Option.None
     }
@@ -139,11 +113,22 @@ struct Key<T> : Clone {
 
 Key<T> {
     /// Names a column whose non-null cells have type `T`.
+    ///
+    /// ```
+    /// use dataframe.Key
+    /// let id = Key<i64>.new("id")
+    /// assert_eq(id.name(), "id")
+    /// ```
     fn new(name: str): Key<T> {
         Key { name: name.to_string() }
     }
 
     /// The column name.
+    ///
+    /// ```
+    /// # use dataframe.Key
+    /// assert_eq(Key<String>.new("region").name(), "region")
+    /// ```
     fn name(&self): str {
         self.name.as_str()
     }
@@ -155,6 +140,13 @@ priv struct NamedColumn : Clone {
 }
 
 /// An owned columnar table. Operations are eager and preserve input order unless sorting is requested.
+///
+/// ```
+/// use dataframe.{Key, Table}
+/// let mut frame = Table.new()
+/// frame.add(&Key<bool>.new("enabled"), List.from([Option.Some(true), Option.None])).unwrap()
+/// assert_eq(frame.len(), 2)
+/// ```
 struct Table : Clone {
     priv columns: List<NamedColumn>,
     priv rows: usize,
@@ -275,16 +267,41 @@ priv fn fits(rows: usize, cols: usize): bool {
 
 Table {
     /// Starts with no columns and no rows.
+    ///
+    /// ```
+    /// use dataframe.Table
+    /// let frame = Table.new()
+    /// assert_eq(frame.len(), 0)
+    /// ```
     fn new(): Table {
         Table { columns: List.new(), rows: 0 }
     }
 
     /// Number of rows, including rows of an empty projection.
+    ///
+    /// ```
+    /// # use dataframe.{Key, Table}
+    /// # let id = Key<i64>.new("id")
+    /// # let mut frame = Table.new()
+    /// # frame.add(&id, List.from([Option.Some(2), Option.None, Option.Some(1)])).unwrap()
+    /// let names = List<String>.new()
+    /// let projection = frame.select(names.as_slice()).unwrap()
+    /// assert_eq(projection.len(), 3)
+    /// ```
     fn len(&self): usize {
         self.rows
     }
 
     /// Column names, in projection order.
+    ///
+    /// ```
+    /// # use dataframe.{Key, Table}
+    /// # let id = Key<i64>.new("id")
+    /// # let mut frame = Table.new()
+    /// # frame.add(&id, List.from([Option.Some(2), Option.None, Option.Some(1)])).unwrap()
+    /// frame.add(&Key<bool>.new("enabled"), List.from([Option.Some(true), Option.None, Option.Some(false)])).unwrap()
+    /// assert_eq(frame.names(), List.from(["id".to_string(), "enabled".to_string()]))
+    /// ```
     fn names(&self): List<String> {
         let mut names = List<String>.with_capacity(self.columns.len())
         for col in self.columns.iter() {
@@ -325,11 +342,30 @@ Table {
     }
 
     /// Attaches a new column of exactly the scalar type of its key.
+    /// The first column sets the table length; later columns must have the same number of cells.
+    ///
+    /// ```
+    /// use dataframe.{Key, Table}
+    /// let mut frame = Table.new()
+    /// let readings = List.from([Option.Some(2.5), Option.None])
+    /// frame.add(&Key<f64>.new("temperature"), readings).unwrap()
+    /// assert_eq(frame.len(), 2)
+    /// ```
     fn add<T: Scalar>(&mut self, key: &Key<T>, values: List<Option<T>>): Result<(), FrameError> {
         self.push_column(key.name(), T.pack(values))
     }
 
     /// Copies the nullable cells into a typed list. Unknown names and mismatched types return errors.
+    ///
+    /// ```
+    /// # use dataframe.{Key, Table}
+    /// # let id = Key<i64>.new("id")
+    /// # let mut frame = Table.new()
+    /// # frame.add(&id, List.from([Option.Some(2), Option.None, Option.Some(1)])).unwrap()
+    /// let cells = frame.column(&id).unwrap()
+    /// assert_eq(cells[1], Option.None)
+    /// assert(frame.column(&Key<bool>.new("id")).is_err())
+    /// ```
     fn column<T: Scalar>(&self, key: &Key<T>): Result<List<Option<T>>, FrameError> {
         let id = self.find(key.name())?
         if let Option.Some(values) = T.snapshot(&self.columns[id].values) {
@@ -339,6 +375,16 @@ Table {
     }
 
     /// Projects columns into the requested order; repeated names are not allowed.
+    ///
+    /// ```
+    /// # use dataframe.{Key, Table}
+    /// # let id = Key<i64>.new("id")
+    /// # let mut frame = Table.new()
+    /// # frame.add(&id, List.from([Option.Some(2), Option.None, Option.Some(1)])).unwrap()
+    /// frame.add(&Key<bool>.new("visible"), List.from([Option.None, Option.Some(true), Option.None])).unwrap()
+    /// let fields = ["visible".to_string(), "id".to_string()]
+    /// assert_eq(frame.select(fields[0..2]).unwrap().names(), List.from(fields))
+    /// ```
     fn select(&self, names: [String]): Result<Table, FrameError> {
         let mut out = Table { columns: List.new(), rows: self.rows }
         for name in names {
@@ -360,6 +406,15 @@ Table {
     }
 
     /// Keeps rows for which the typed predicate returns true. The predicate also sees nulls.
+    ///
+    /// ```
+    /// # use dataframe.{Key, Table}
+    /// # let id = Key<i64>.new("id")
+    /// # let mut frame = Table.new()
+    /// # frame.add(&id, List.from([Option.Some(2), Option.None, Option.Some(1)])).unwrap()
+    /// let complete = frame.filter(&id, |value| value.is_some()).unwrap()
+    /// assert_eq(complete.column(&id).unwrap(), List.from([Option.Some(2), Option.Some(1)]))
+    /// ```
     fn filter<T: Scalar, F: FnMut(&Option<T>): bool>(&self, key: &Key<T>, keep: F): Result<Table, FrameError> {
         let values = self.column(key)?
         let mut rows = List<Option<usize>>.new()
@@ -375,6 +430,15 @@ Table {
     }
 
     /// Sorts stably by a named column. Nulls always sort last.
+    ///
+    /// ```
+    /// # use dataframe.{Key, Table}
+    /// # let id = Key<i64>.new("id")
+    /// # let mut frame = Table.new()
+    /// # frame.add(&id, List.from([Option.Some(2), Option.None, Option.Some(1)])).unwrap()
+    /// let sorted = frame.sorted("id").unwrap()
+    /// assert_eq(sorted.column(&id).unwrap(), List.from([Option.Some(1), Option.Some(2), Option.None]))
+    /// ```
     fn sorted(&self, name: str, descending: bool = false): Result<Table, FrameError> {
         let id = self.find(name)?
         let mut ids = List<usize>.with_capacity(self.rows)
@@ -391,6 +455,16 @@ Table {
     }
 
     /// Vertically concatenates equal schemas, preserving left rows before right rows.
+    ///
+    /// ```
+    /// # use dataframe.{Key, Table}
+    /// # let id = Key<i64>.new("id")
+    /// # let mut frame = Table.new()
+    /// # frame.add(&id, List.from([Option.Some(2), Option.None, Option.Some(1)])).unwrap()
+    /// let twice = frame.concat(&frame).unwrap()
+    /// assert_eq(twice.len(), 6)
+    /// assert_eq(twice.column(&id).unwrap()[3], Option.Some(2))
+    /// ```
     fn concat(&self, right: &Table): Result<Table, FrameError> {
         if self.columns.len() != right.columns.len() {
             return Result.Err(FrameError.Schema)
@@ -413,6 +487,12 @@ Table {
 }
 
 /// The numeric operations; Count is also available on text and boolean columns.
+///
+/// ```
+/// use dataframe.{Aggregate, Measure}
+/// let count = Measure.new("product", Aggregate.Count, "product_count")
+/// assert_eq(count.operation, Aggregate.Count)
+/// ```
 enum Aggregate : Copy, Clone, Eq, Debug {
     Sum,
     Mean,
@@ -422,6 +502,12 @@ enum Aggregate : Copy, Clone, Eq, Debug {
 }
 
 /// One requested summary column, with a source and a distinct output name.
+///
+/// ```
+/// use dataframe.{Aggregate, Measure}
+/// let total = Measure.new("amount", Aggregate.Sum, "total")
+/// assert_eq(total.output.as_str(), "total")
+/// ```
 struct Measure {
     column: String,
     output: String,
@@ -430,6 +516,13 @@ struct Measure {
 
 Measure {
     /// Summarizes one column and gives the result a distinct name.
+    ///
+    /// ```
+    /// use dataframe.{Aggregate, Measure}
+    /// let measure = Measure.new("amount", Aggregate.Mean, "average")
+    /// assert_eq(measure.column.as_str(), "amount")
+    /// assert_eq(measure.operation, Aggregate.Mean)
+    /// ```
     fn new(column: str, operation: Aggregate, output: str): Measure {
         Measure { column: column.to_string(), output: output.to_string(), operation }
     }
@@ -577,6 +670,18 @@ Storage {
 Table {
     /// Groups equal keys in first-seen order, with all null keys forming one group.
     /// Aggregates ignore null cells; Count returns zero and other operations return null for an all-null group.
+    /// Group keys must be integers, booleans, or strings.
+    ///
+    /// ```
+    /// # use dataframe.{Aggregate, Key, Measure, Table}
+    /// # let id = Key<i64>.new("id")
+    /// # let mut frame = Table.new()
+    /// # frame.add(&id, List.from([Option.Some(2), Option.None, Option.Some(1)])).unwrap()
+    /// let counts = [Measure.new("id", Aggregate.Count, "present")]
+    /// let grouped = frame.group_by(&id, counts[0..1]).unwrap()
+    /// let non_null = grouped.column(&Key<i64>.new("present")).unwrap()
+    /// assert_eq(non_null, List.from([Option.Some(1), Option.Some(0), Option.Some(1)]))
+    /// ```
     fn group_by<T: Scalar + Clone + Eq + Hash>(&self, key: &Key<T>, measures: [Measure]): Result<Table, FrameError> {
         let values = self.column(key)?
         let mut groups = Map<Option<T>, usize>.new()
@@ -605,6 +710,15 @@ Table {
 
     /// Inner join on two typed keys. Null keys never match. Duplicates multiply in left then right input order.
     /// The right key is omitted; a prefix can distinguish the other right columns.
+    ///
+    /// ```
+    /// # use dataframe.{Key, Table}
+    /// # let id = Key<i64>.new("id")
+    /// # let mut frame = Table.new()
+    /// # frame.add(&id, List.from([Option.Some(2), Option.None, Option.Some(1)])).unwrap()
+    /// let matches = frame.inner_join(&frame, &id, &id).unwrap()
+    /// assert_eq(matches.column(&id).unwrap(), List.from([Option.Some(2), Option.Some(1)]))
+    /// ```
     fn inner_join<T: Scalar + Clone + Eq + Hash>(
         &self,
         right: &Table,
@@ -616,6 +730,19 @@ Table {
     }
 
     /// Left join. Unmatched right cells are null, and every left row is kept once or for each right match.
+    ///
+    /// ```
+    /// # use dataframe.{Key, Table}
+    /// # let id = Key<i64>.new("id")
+    /// # let mut frame = Table.new()
+    /// # frame.add(&id, List.from([Option.Some(2), Option.None, Option.Some(1)])).unwrap()
+    /// let mut right = Table.new()
+    /// right.add(&id, List.from([Option.Some(2)])).unwrap()
+    /// right.add(&Key<bool>.new("enabled"), List.from([Option.Some(true)])).unwrap()
+    /// let result = frame.left_join(&right, &id, &id, "rhs_").unwrap()
+    /// let flags = result.column(&Key<bool>.new("rhs_enabled")).unwrap()
+    /// assert_eq(flags, List.from([Option.Some(true), Option.None, Option.None]))
+    /// ```
     fn left_join<T: Scalar + Clone + Eq + Hash>(
         &self,
         right: &Table,
@@ -719,4 +846,446 @@ test "typed columns and schema errors" {
     assert_eq(picked.len(), 2)?
     assert_eq(picked.column(&score)?, List.from([Option.Some(2), Option.Some(3)]))?
     assert_eq(t.concat(&picked)?.len(), 5)?
+}
+
+// Import and export use an explicit schema rather than guessing types from a sample.
+
+/// The type of a nullable import column.
+///
+/// ```
+/// use dataframe.{ColumnSpec, Dtype}
+/// let units = ColumnSpec.new("units", Dtype.Int)
+/// assert_eq(units.dtype, Dtype.Int)
+/// ```
+enum Dtype : Copy, Clone, Eq, Debug {
+    Int,
+    Float,
+    Bool,
+    Text,
+}
+
+/// One name and its required scalar type in a CSV or JSON document.
+///
+/// ```
+/// use dataframe.{ColumnSpec, Dtype, from_csv}
+/// let schema = [ColumnSpec.new("enabled", Dtype.Bool)]
+/// assert_eq(from_csv("enabled\ntrue\n", schema[0..1]).unwrap().len(), 1)
+/// ```
+struct ColumnSpec {
+    name: String,
+    dtype: Dtype,
+}
+
+ColumnSpec {
+    /// Names a column and the type required for its non-null cells.
+    ///
+    /// ```
+    /// use dataframe.{ColumnSpec, Dtype}
+    /// let title = ColumnSpec.new("title", Dtype.Text)
+    /// assert_eq(title.name.as_str(), "title")
+    /// assert_eq(title.dtype, Dtype.Text)
+    /// ```
+    fn new(name: str, dtype: Dtype): ColumnSpec {
+        ColumnSpec { name: name.to_string(), dtype }
+    }
+}
+
+priv fn loaded_schema(schema: [ColumnSpec]): Result<Table, FrameError> {
+    let mut frame = Table.new()
+    for col in schema {
+        let empty = match col.dtype {
+            Dtype.Int => Storage.Int(List.new()),
+            Dtype.Float => Storage.Float(List.new()),
+            Dtype.Bool => Storage.Bool(List.new()),
+            Dtype.Text => Storage.Text(List.new()),
+        }
+        frame.push_column(col.name.as_str(), empty)?
+    }
+    Result.Ok(frame)
+}
+
+// A transient value for the CSV serializer, not retained as boxed table storage.
+priv enum CsvCell {
+    Null,
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Text(String),
+}
+
+CsvCell {
+    priv fn is_empty_text(&self): bool {
+        if let CsvCell.Text(value) = *self {
+            return value.len() == 0
+        }
+        false
+    }
+}
+
+CsvCell : Serialize {
+    fn serialize<S: Serializer>(&self, writer: &mut S): Result<(), DeError> {
+        match *self {
+            CsvCell.Null => writer.serialize_unit(),
+            CsvCell.Int(value) => writer.serialize_i64(value),
+            CsvCell.Float(value) => writer.serialize_f64(value),
+            CsvCell.Bool(value) => writer.serialize_bool(value),
+            CsvCell.Text(value) => writer.serialize_str(value.as_str()),
+        }
+    }
+}
+
+Storage {
+    priv fn csv_cell(&self, row: usize): CsvCell {
+        match *self {
+            Storage.Int(values) => if let Option.Some(value) = values[row] { return CsvCell.Int(value) }
+            Storage.Float(values) => if let Option.Some(value) = values[row] { return CsvCell.Float(value) }
+            Storage.Bool(values) => if let Option.Some(value) = values[row] { return CsvCell.Bool(value) }
+            Storage.Text(values) => if let Option.Some(value) = values[row].clone() { return CsvCell.Text(value) }
+        }
+        CsvCell.Null
+    }
+
+    priv fn write_cell<S: Serializer>(&self, row: usize, writer: &mut S): Result<(), DeError> {
+        match *self {
+            Storage.Int(values) => values[row].serialize(writer),
+            Storage.Float(values) => values[row].serialize(writer),
+            Storage.Bool(values) => values[row].serialize(writer),
+            Storage.Text(values) => values[row].serialize(writer),
+        }
+    }
+
+    priv fn read_json(&mut self, parser: &mut json.Parser): Result<(), DeError> {
+        let prior = std.mem.replace(self, Storage.Int(List.new()))
+        *self = match prior {
+            Storage.Int(mut values) => {
+                values.push(Option<i64>.deserialize(parser)?)
+                Storage.Int(values)
+            }
+            Storage.Float(mut values) => {
+                let value = Option<f64>.deserialize(parser)?
+                if let Option.Some(number) = value {
+                    if !number.is_finite() {
+                        return Result.Err(DeError.new("float must be finite"))
+                    }
+                }
+                values.push(value)
+                Storage.Float(values)
+            }
+            Storage.Bool(mut values) => {
+                values.push(Option<bool>.deserialize(parser)?)
+                Storage.Bool(values)
+            }
+            Storage.Text(mut values) => {
+                values.push(Option<String>.deserialize(parser)?)
+                Storage.Text(values)
+            }
+        }
+        Result.Ok(())
+    }
+
+    priv fn read_csv(&mut self, cell: Option<String>): bool {
+        let prior = std.mem.replace(self, Storage.Int(List.new()))
+        *self = match prior {
+            Storage.Int(mut values) => {
+                if let Option.Some(text) = cell {
+                    let parsed = i64.parse(text.as_str()) orelse return false
+                    values.push(Option.Some(parsed))
+                } else {
+                    values.push(Option.None)
+                }
+                Storage.Int(values)
+            }
+            Storage.Float(mut values) => {
+                if let Option.Some(text) = cell {
+                    let parsed = f64.parse(text.as_str()) orelse return false
+                    if !parsed.is_finite() {
+                        return false
+                    }
+                    values.push(Option.Some(parsed))
+                } else {
+                    values.push(Option.None)
+                }
+                Storage.Float(values)
+            }
+            Storage.Bool(mut values) => {
+                if let Option.Some(text) = cell {
+                    if text.as_str() == "true" {
+                        values.push(Option.Some(true))
+                    } else if text.as_str() == "false" {
+                        values.push(Option.Some(false))
+                    } else {
+                        return false
+                    }
+                } else {
+                    values.push(Option.None)
+                }
+                Storage.Bool(values)
+            }
+            Storage.Text(mut values) => {
+                values.push(cell)
+                Storage.Text(values)
+            }
+        }
+        true
+    }
+}
+
+Table {
+    /// Writes comma-delimited CSV, a header, and LF endings. A single text column with an empty
+    /// string cannot round-trip distinctly from null; this returns an error rather than losing data.
+    ///
+    /// ```
+    /// # use dataframe.{Key, Table}
+    /// # let id = Key<i64>.new("id")
+    /// # let mut frame = Table.new()
+    /// # frame.add(&id, List.from([Option.Some(2), Option.None, Option.Some(1)])).unwrap()
+    /// assert_eq(frame.to_csv().unwrap().as_str(), "id\n2\n\"\"\n1\n")
+    /// ```
+    fn to_csv(&self): Result<String> {
+        if self.columns.len() == 0 {
+            if self.rows == 0 {
+                return Result.Ok(String.new())
+            }
+            return import_error(FrameError.NoColumns)
+        }
+        let mut writer = csv.Writer.new()
+        writer.write_row(&self.names())?
+        for i in 0..self.rows {
+            let mut cells = List<CsvCell>.with_capacity(self.columns.len())
+            for col in self.columns.iter() {
+                let cell = col.values.csv_cell(i)
+                if self.columns.len() == 1 && cell.is_empty_text() {
+                    return import_error(FrameError.CsvEmptyText { row: i + 1 })
+                }
+                cells.push(cell)
+            }
+            writer.write(&cells)?
+        }
+        Result.Ok(writer.finish())
+    }
+
+    /// Writes JSON records in column order. Null fields are emitted explicitly.
+    ///
+    /// ```
+    /// # use dataframe.{Key, Table}
+    /// # let id = Key<i64>.new("id")
+    /// # let mut frame = Table.new()
+    /// # frame.add(&id, List.from([Option.Some(2), Option.None, Option.Some(1)])).unwrap()
+    /// assert_eq(frame.to_json().unwrap().as_str(), "[{{\"id\":2}},{{\"id\":null}},{{\"id\":1}}]")
+    /// ```
+    fn to_json(&self): Result<String> {
+        let mut writer = json.Writer.new()
+        writer.begin_seq(self.rows)?
+        for i in 0..self.rows {
+            writer.begin_map(self.columns.len())?
+            for col in self.columns.iter() {
+                writer.map_key(col.name.as_str())?
+                col.values.write_cell(i, &mut writer)?
+            }
+            writer.end_map()?
+        }
+        writer.end_seq()?
+        Result.Ok(writer.finish())
+    }
+}
+
+priv fn import_error<T>(why: FrameError): Result<T> {
+    let typed: Result<T, FrameError> = Result.Err(why)
+    Result.Ok(typed?)
+}
+
+priv const MAX_INPUT: usize = 32 * 1024 * 1024
+
+/// Reads CSV using declared column types, accepting headers in any order.
+/// Blank fields are null; in the official CSV dialect, a single quoted empty field is also null.
+///
+/// ```
+/// use dataframe.{ColumnSpec, Dtype, Key, from_csv}
+/// let schema = [ColumnSpec.new("name", Dtype.Text), ColumnSpec.new("units", Dtype.Int)]
+/// let orders = from_csv("units,name\n6,radish\n", schema[0..2]).unwrap()
+/// assert_eq(orders.column(&Key<i64>.new("units")).unwrap()[0], Option.Some(6))
+/// ```
+fn from_csv(text: str, schema: [ColumnSpec]): Result<Table> {
+    if text.len() > MAX_INPUT {
+        return import_error(FrameError.TooLarge)
+    }
+    let mut out = loaded_schema(schema)?
+    let mut reader = csv.Reader.new(text)
+    let headers = reader.headers()?
+    if headers.len() != schema.len() {
+        return import_error(FrameError.Schema)
+    }
+    let mut order = List<usize>.with_capacity(headers.len())
+    for name in headers.iter() {
+        let id = out.find(name.as_str())?
+        if order.contains(&id) {
+            return import_error(FrameError.Duplicate(name.clone()))
+        }
+        order.push(id)
+    }
+    while let Option.Some(fields) = reader.read<List<Option<String>>>()? {
+        let row = out.rows + 1
+        if !fits(row, schema.len()) {
+            return import_error(FrameError.TooLarge)
+        }
+        for i in 0..fields.len() {
+            let id = order[i]
+            if !out.columns[id].values.read_csv(fields[i].clone()) {
+                return import_error(FrameError.InvalidCell { row, column: out.columns[id].name.clone() })
+            }
+        }
+        out.rows = row
+    }
+    Result.Ok(out)
+}
+
+/// Reads a JSON array with declared column types. Each object must provide all schema fields; JSON null is a cell.
+///
+/// ```
+/// use dataframe.{ColumnSpec, Dtype, Key, from_json}
+/// let schema = [ColumnSpec.new("units", Dtype.Int)]
+/// let orders = from_json("[{{\"units\":6}},{{\"units\":null}}]", schema[0..1]).unwrap()
+/// assert_eq(orders.column(&Key<i64>.new("units")).unwrap(), List.from([Option.Some(6), Option.None]))
+/// ```
+fn from_json(text: str, schema: [ColumnSpec]): Result<Table> {
+    if text.len() > MAX_INPUT {
+        return import_error(FrameError.TooLarge)
+    }
+    let mut out = loaded_schema(schema)?
+    let mut parser = json.Parser.new(text)
+    parser.begin_seq()?
+    while parser.has_next_seq_element()? {
+        let row = out.rows + 1
+        if !fits(row, schema.len()) {
+            return import_error(FrameError.TooLarge)
+        }
+        let mut seen = Set<usize>.new()
+        parser.begin_map()?
+        while parser.has_next_map_entry()? {
+            let name = parser.map_key()?
+            let id = out.find(name.as_str())?
+            if !seen.insert(id) {
+                return import_error(FrameError.Duplicate(name))
+            }
+            out.columns[id].values.read_json(&mut parser).map_err(|why| why.field(name.as_str()).index(row - 1))?
+        }
+        parser.end_map()?
+        if seen.len() != schema.len() {
+            return import_error(FrameError.Schema)
+        }
+        out.rows = row
+    }
+    parser.end_seq()?
+    parser.end()?
+    Result.Ok(out)
+}
+
+test "CSV and JSON preserve quoted empty and null cells" {
+    let source = "product,units,enabled\n\"Notebook, ruled\",2,true\n\"\",,false\n"
+    let schema = [
+        ColumnSpec.new("product", Dtype.Text),
+        ColumnSpec.new("units", Dtype.Int),
+        ColumnSpec.new("enabled", Dtype.Bool),
+    ]
+    let frame = from_csv(source, schema[0..3])?
+    assert_eq(frame.len(), 2)?
+    assert_eq(frame.to_csv()?.as_str(), source)?
+    let encoded = frame.to_json()?
+    let restored = from_json(encoded.as_str(), schema[0..3])?
+    assert_eq(restored.to_csv()?.as_str(), source)?
+    let empty = from_csv("product,units,enabled\n", schema[0..3])?
+    assert_eq(empty.to_csv()?.as_str(), "product,units,enabled\n")?
+    assert_eq(empty.to_json()?.as_str(), "[]")?
+    assert(from_csv("product,units,units\n", schema[0..3]).is_err())?
+}
+
+test "the sales fixture reproduces every operation byte for byte" {
+    let schema = [
+        ColumnSpec.new("region", Dtype.Text),
+        ColumnSpec.new("units", Dtype.Int),
+        ColumnSpec.new("product", Dtype.Text),
+    ]
+    let sale_text: str = embed("fixtures/sales.csv")
+    let sales = from_csv(sale_text, schema[0..3])?
+    assert_eq(sales.to_csv()?.as_str(), sale_text)?
+    let encoded = sales.to_json()?
+    assert_eq(from_json(encoded.as_str(), schema[0..3])?.to_csv()?.as_str(), sale_text)?
+
+    let projected = sales.select(["product".to_string(), "units".to_string()][0..2])?
+    let projected_csv: str = embed("fixtures/selected.csv")
+    assert_eq(projected.to_csv()?.as_str(), projected_csv)?
+
+    let filtered = sales.filter(&Key<i64>.new("units"), |cell| cell.is_some_and(|n| n > 0))?
+    let filtered_csv: str = embed("fixtures/filtered.csv")
+    assert_eq(filtered.to_csv()?.as_str(), filtered_csv)?
+    let concatenated_csv: str = embed("fixtures/concat.csv")
+    assert_eq(filtered.concat(&filtered)?.to_csv()?.as_str(), concatenated_csv)?
+
+    let sorted_csv: str = embed("fixtures/sorted.csv")
+    assert_eq(sales.sorted("units")?.to_csv()?.as_str(), sorted_csv)?
+
+    let measures = [
+        Measure.new("units", Aggregate.Sum, "sum"),
+        Measure.new("units", Aggregate.Mean, "mean"),
+        Measure.new("units", Aggregate.Min, "min"),
+        Measure.new("units", Aggregate.Max, "max"),
+        Measure.new("units", Aggregate.Count, "count"),
+    ]
+    let region = Key<String>.new("region")
+    let grouped = sales.group_by(&region, measures[0..5])?
+    let grouped_csv: str = embed("fixtures/grouped.csv")
+    assert_eq(grouped.to_csv()?.as_str(), grouped_csv)?
+
+    let label_schema = [ColumnSpec.new("region", Dtype.Text), ColumnSpec.new("label", Dtype.Text)]
+    let labels_text: str = embed("fixtures/labels.csv")
+    let labels = from_csv(labels_text, label_schema[0..2])?
+    let inner_csv: str = embed("fixtures/inner.csv")
+    let left_csv: str = embed("fixtures/left.csv")
+    assert_eq(sales.inner_join(&labels, &region, &region)?.to_csv()?.as_str(), inner_csv)?
+    assert_eq(sales.left_join(&labels, &region, &region)?.to_csv()?.as_str(), left_csv)?
+}
+
+test "CSV does not silently erase empty text from single-column data" {
+    let labels = Key<String>.new("labels")
+    let columns = [ColumnSpec.new("labels", Dtype.Text)]
+    let mut frame = Table.new()
+    frame.add(&labels, List.from([Option.Some(String.new()), Option.None]))?
+    assert(frame.to_csv().is_err())?
+    let json_text = frame.to_json()?
+    assert_eq(
+        from_json(json_text.as_str(), columns[0..1])?.column(&labels)?,
+        List.from([Option.Some(String.new()), Option.None]),
+    )?
+    let input = "labels\n\"\"\n"
+    assert_eq(from_csv(input, columns[0..1])?.column(&labels)?, List.from([Option.None]))?
+}
+
+test "aggregates reject overflowing sums while preserving finite means" {
+    let key = Key<bool>.new("key")
+    let integers = Key<i64>.new("integer")
+    let floats = Key<f64>.new("float")
+    let mut frame = Table.new()
+    frame.add(&key, List.from([Option.Some(true), Option.Some(true), Option.Some(false)]))?
+    frame.add(&integers, List.from([Option.Some(i64.MAX), Option.Some(1), Option.None]))?
+    frame.add(&floats, List.from([Option.Some(f64.MAX), Option.Some(f64.MAX), Option.None]))?
+    let integer_sums = [Measure.new("integer", Aggregate.Sum, "sum")]
+    let float_sums = [Measure.new("float", Aggregate.Sum, "sum")]
+    assert(frame.group_by(&key, integer_sums[0..1]).is_err())?
+    assert(frame.group_by(&key, float_sums[0..1]).is_err())?
+    let means = [Measure.new("float", Aggregate.Mean, "mean")]
+    assert_eq(
+        frame.group_by(&key, means[0..1])?.column(&Key<f64>.new("mean"))?,
+        List.from([Option.Some(f64.MAX), Option.None]),
+    )?
+}
+
+test "schema mismatch, duplicate fields and invalid values are rejected" {
+    let columns = [ColumnSpec.new("id", Dtype.Int), ColumnSpec.new("valid", Dtype.Bool)]
+    assert(from_csv("id,valid\n1\n", columns[0..2]).is_err())?
+    assert(from_csv("id,valid\nno,true\n", columns[0..2]).is_err())?
+    assert(from_json("[{{\"id\":1}}]", columns[0..2]).is_err())?
+    assert(from_json("[{{\"id\":1,\"id\":2,\"valid\":true}}]", columns[0..2]).is_err())?
+    assert(from_json("[{{\"id\":1,\"valid\":2}}]", columns[0..2]).is_err())?
+    let reordered = from_json("[{{\"valid\":true,\"id\":1}}]", columns[0..2])?
+    assert_eq(reordered.to_csv()?.as_str(), "id,valid\n1,true\n")?
 }

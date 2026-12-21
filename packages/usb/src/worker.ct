@@ -1,0 +1,249 @@
+//! An owned libusb event-free worker for task-safe synchronous transfers.
+priv use std.thread.Thread
+
+priv use usb.{Control, DeviceHandle, UsbError}
+
+priv const WORK_TIMEOUT_MAX_MS: u32 = 60000
+
+// libusb permits moving a context/handle to a different OS thread (the
+// Library and all symbols live inside the unique DeviceHandle). Operations
+// and Drop on that handle remain exclusive; no Sync assertion is made.
+unsafe DeviceHandle : Send {}
+
+priv enum Request {
+    ControlIn(Control, u16, u32),
+    ControlOut(Control, List<u8>, u32),
+    Read(bool, u8, usize, u32),
+    Write(bool, u8, List<u8>, u32),
+    Claim(u8),
+    Release(u8),
+}
+
+priv struct Job {
+    request: Request,
+    reply: Channel<Result<Reply, UsbError>>,
+}
+
+priv enum Reply {
+    Unit,
+    Bytes(List<u8>),
+    Count(usize),
+}
+
+priv fn work(port: &mut DeviceHandle, request: Request): Result<Reply, UsbError> {
+    match request {
+        Request.ControlIn(setup, n, timeout) => Result.Ok(Reply.Bytes(port.control_in(setup, n, timeout)?)),
+        Request.ControlOut(setup, data, timeout) => Result.Ok(
+            Reply.Count(port.control_out(setup, data.as_slice(), timeout)?),
+        ),
+        Request.Read(interrupt, ep, n, timeout) => {
+            let input = if interrupt { port.interrupt_read(ep, n, timeout)? } else { port.bulk_read(ep, n, timeout)? }
+            Result.Ok(Reply.Bytes(input))
+        }
+        Request.Write(interrupt, ep, data, timeout) => {
+            let count = if interrupt {
+                port.interrupt_write(ep, data.as_slice(), timeout)?
+            } else {
+                port.bulk_write(ep, data.as_slice(), timeout)?
+            }
+            Result.Ok(Reply.Count(count))
+        }
+        Request.Claim(iface) => {
+            port.claim(iface)?
+            Result.Ok(Reply.Unit)
+        }
+        Request.Release(iface) => {
+            port.release(iface)?
+            Result.Ok(Reply.Unit)
+        }
+    }
+}
+
+priv fn checked_timeout(timeout: u32): Result<(), UsbError> {
+    if timeout == 0 || timeout > WORK_TIMEOUT_MAX_MS {
+        return Result.Err(UsbError.InvalidParameter)
+    }
+    Result.Ok(())
+}
+
+priv fn copy(data: [u8], max: usize): Result<List<u8>, UsbError> {
+    if data.len() > max {
+        return Result.Err(UsbError.InvalidParameter)
+    }
+    let mut bytes = List<u8>.with_capacity(data.len())
+    bytes.extend_from_slice(data)
+    Result.Ok(bytes)
+}
+
+/// Owns a dedicated native worker for transferring USB data from Carrot
+/// tasks. Calling methods park on channels instead of running libusb on the
+/// task worker. Dropping this value closes its request queue; the native
+/// worker retains the device and transfer buffers until it finishes.
+///
+/// ```
+/// # use usb
+/// fn run_owned(handle: usb.DeviceHandle) {
+///     let worker = usb.Worker.start(handle)
+///     worker.close()
+/// }
+/// ```
+struct Worker {
+    priv commands: Channel<Job>,
+    priv done: Channel<()>,
+    priv native: Option<Thread<()>>,
+}
+
+Worker {
+    /// Move an opened device onto an owned operation thread.
+    ///
+    /// ```
+    /// # use usb
+    /// fn drive(handle: usb.DeviceHandle) {
+    ///     usb.Worker.start(handle).close()
+    /// }
+    /// ```
+    fn start(handle: DeviceHandle): Worker {
+        let commands = Channel<Job>.bounded(1)
+        let done = Channel<()>.bounded(1)
+        let receiver = commands.clone()
+        let completion = done.clone()
+        let native = thread.spawn(|| {
+            let mut handle = handle
+            while let Option.Some(job) = receiver.recv() {
+                let result = work(&mut handle, job.request)
+                let _ = job.reply.send(result)
+                job.reply.close()
+            }
+            drop(handle)
+            completion.close()
+        })
+        Worker { commands, done, native: Option.Some(native) }
+    }
+
+    /// Close the worker and wait until its device is released. The queue
+    /// drains first; a transfer's timeout must be at most one minute.
+    ///
+    /// ```
+    /// # use usb
+    /// fn finish(worker: usb.Worker) {
+    ///     worker.close()
+    /// }
+    /// ```
+    fn close(self) {
+        let mut owned = self
+        owned.commands.close()
+        let _ = owned.done.recv()
+        if let Option.Some(native) = owned.native.take() {
+            native.join()
+        }
+    }
+
+    priv fn call(&mut self, request: Request): Result<Reply, UsbError> {
+        let reply = Channel<Result<Reply, UsbError>>.bounded(1)
+        self.commands.send(Job { request, reply: reply.clone() }).map_err(|_| UsbError.Disconnected)?
+        match reply.recv() {
+            Option.Some(result) => result,
+            Option.None => Result.Err(UsbError.Disconnected),
+        }
+    }
+
+    /// Claim one interface on the worker-owned handle.
+    ///
+    /// ```
+    /// # use usb
+    /// fn claim_default(worker: &mut usb.Worker) {
+    ///     let _ = worker.claim(0)
+    /// }
+    /// ```
+    fn claim(&mut self, iface: u8): Result<(), UsbError> {
+        let _ = self.call(Request.Claim(iface))?
+        Result.Ok(())
+    }
+
+    /// Release a previous claim.
+    ///
+    /// ```
+    /// # use usb
+    /// fn release_default(worker: &mut usb.Worker) {
+    ///     let _ = worker.release(0)
+    /// }
+    /// ```
+    fn release(&mut self, iface: u8): Result<(), UsbError> {
+        let _ = self.call(Request.Release(iface))?
+        Result.Ok(())
+    }
+
+    /// Queue control IN and await an owned result.
+    ///
+    /// ```
+    /// # use usb
+    /// fn read_control(worker: &mut usb.Worker, setup: usb.Control) {
+    ///     let _ = worker.control_in(setup, 8, 100)
+    /// }
+    /// ```
+    fn control_in(&mut self, setup: Control, length: u16, timeout_ms: u32): Result<List<u8>, UsbError> {
+        checked_timeout(timeout_ms)?
+        bytes(self.call(Request.ControlIn(setup, length, timeout_ms))?)
+    }
+
+    /// Copy the submitted data into the worker's owned control request.
+    ///
+    /// ```
+    /// # use usb
+    /// fn write_control(worker: &mut usb.Worker, setup: usb.Control) {
+    ///     let _ = worker.control_out(setup, "x".as_bytes(), 100)
+    /// }
+    /// ```
+    fn control_out(&mut self, setup: Control, data: [u8], timeout_ms: u32): Result<usize, UsbError> {
+        checked_timeout(timeout_ms)?
+        let owned = copy(data, u16.MAX as usize)?
+        count(self.call(Request.ControlOut(setup, owned, timeout_ms))?)
+    }
+
+    /// Read from a bulk or interrupt IN endpoint.
+    ///
+    /// ```
+    /// # use usb
+    /// fn read_bulk(worker: &mut usb.Worker) {
+    ///     let _ = worker.read(false, 0x81, 64, 100)
+    /// }
+    /// ```
+    fn read(&mut self, interrupt: bool, endpoint: u8, length: usize, timeout_ms: u32): Result<List<u8>, UsbError> {
+        checked_timeout(timeout_ms)?
+        bytes(self.call(Request.Read(interrupt, endpoint, length, timeout_ms))?)
+    }
+
+    /// Write to a bulk or interrupt OUT endpoint.
+    ///
+    /// ```
+    /// # use usb
+    /// fn write_interrupt(worker: &mut usb.Worker) {
+    ///     let _ = worker.write(true, 1, "x".as_bytes(), 100)
+    /// }
+    /// ```
+    fn write(&mut self, interrupt: bool, endpoint: u8, data: [u8], timeout_ms: u32): Result<usize, UsbError> {
+        checked_timeout(timeout_ms)?
+        let owned = copy(data, 1048576)?
+        count(self.call(Request.Write(interrupt, endpoint, owned, timeout_ms))?)
+    }
+}
+
+priv fn bytes(reply: Reply): Result<List<u8>, UsbError> {
+    match reply {
+        Reply.Bytes(data) => Result.Ok(data),
+        _ => Result.Err(UsbError.System(-99)),
+    }
+}
+
+priv fn count(reply: Reply): Result<usize, UsbError> {
+    match reply {
+        Reply.Count(value) => Result.Ok(value),
+        _ => Result.Err(UsbError.System(-99)),
+    }
+}
+
+Worker : Drop {
+    fn drop(&mut self) {
+        self.commands.close()
+    }
+}

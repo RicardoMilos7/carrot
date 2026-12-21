@@ -31,7 +31,7 @@ separately or call `unsafe Session.open_path` with a trusted absolute
 library path. The default names are `libglfw.so.3`, `libglfw.3.dylib`,
 and system `glfw3.dll`, respectively. No vendoring or fetching occurs at
 build time. The reviewed public raw subset under `glfw.raw` is generated
-from `bindings/glfw34.h` with `carrot bindgen`. Direct C calls from that
+from `bindings/glfw34.h` with `carrot bindgen`. Direct C calls from a generated
 module need the link library configured by the application.
 
 Run `carrot test packages/glfw` for the layout checks, and

@@ -7,22 +7,53 @@ priv use std.time.{Duration, Instant}
 priv use linux.termios.termios as LinuxMode
 priv use macos.termios.termios as DarwinMode
 
+/// Parity configuration for one character.
+///
+/// ```
+/// # use serial
+/// let mut settings = serial.Settings.new(9600)
+/// settings.parity = serial.Parity.Even
+/// assert(settings.parity == serial.Parity.Even)
+/// ```
 enum Parity : Copy, Clone, Eq, Debug {
     None,
     Even,
     Odd,
 }
+/// None, software XON/XOFF, or hardware RTS/CTS.
+///
+/// ```
+/// # use serial
+/// let mut settings = serial.Settings.new(115200)
+/// settings.flow_control = serial.FlowControl.Hardware
+/// assert(settings.flow_control == serial.FlowControl.Hardware)
+/// ```
 enum FlowControl : Copy, Clone, Eq, Debug {
     None,
     Software,
     Hardware,
 }
+/// Choose which serial queues to discard.
+///
+/// ```
+/// # use serial
+/// fn use_it(port: &mut serial.SerialPort) {
+///     let _ = port.clear(serial.Clear.Both)
+/// }
+/// ```
 enum Clear : Copy, Clone, Eq, Debug {
     Input,
     Output,
     Both,
 }
 
+/// Baud, framing, flow, timeouts, and exclusive-open settings.
+///
+/// ```
+/// # use serial
+/// let settings = serial.Settings.new(9600)
+/// assert_eq(settings.data_bits, 8)
+/// ```
 struct Settings : Copy, Clone {
     baud: u32,
     data_bits: u8,
@@ -35,6 +66,13 @@ struct Settings : Copy, Clone {
 }
 
 Settings {
+    /// Build the 8N1 defaults at a specific baud.
+    ///
+    /// ```
+    /// # use serial
+    /// let settings = serial.Settings.new(115200)
+    /// assert_eq(settings.baud, 115200)
+    /// ```
     fn new(baud: u32): Settings {
         Settings {
             baud,
@@ -49,6 +87,14 @@ Settings {
     }
 }
 
+/// An owned native serial connection; closes on drop.
+///
+/// ```
+/// # use serial
+/// fn use_it(port: &mut serial.SerialPort) {
+///     let _ = port.write_all("status".as_bytes())
+/// }
+/// ```
 struct SerialPort {
     priv fd: i32,
     priv win: isize,
@@ -250,6 +296,13 @@ priv fn configure_macos(fd: i32, path: str, settings: Settings): Result<(), IoEr
 }
 
 /// List candidate native device names. Enumeration never opens a device.
+///
+/// ```
+/// # use serial
+/// fn use_it() {
+///     let _ = serial.ports()
+/// }
+/// ```
 fn ports(): Result<List<String>, IoError> {
     if os == Os.Windows {
         return win_ports()
@@ -281,6 +334,13 @@ fn ports(): Result<List<String>, IoError> {
 SerialPort {
     /// Open an explicitly selected tty, without acquiring it as the controlling
     /// terminal. On Windows, pass a COM name such as COM10.
+    ///
+    /// ```
+    /// # use serial
+    /// fn use_it(path: str) {
+    ///     let _ = serial.SerialPort.open(path, serial.Settings.new(9600))
+    /// }
+    /// ```
     fn open(path: str, settings: Settings): Result<SerialPort, IoError> {
         if os == Os.Windows {
             return win_open(path, settings)
@@ -312,6 +372,14 @@ SerialPort {
         Result.Ok(port)
     }
 
+    /// Apply settings without reopening the port.
+    ///
+    /// ```
+    /// # use serial
+    /// fn use_it(port: &mut serial.SerialPort, settings: serial.Settings) {
+    ///     let _ = port.configure(settings)
+    /// }
+    /// ```
     fn configure(&mut self, settings: Settings): Result<(), IoError> {
         validate(settings)?
         if settings.exclusive != self.settings.exclusive {
@@ -330,10 +398,26 @@ SerialPort {
         Result.Ok(())
     }
 
+    /// Read the last successfully applied settings.
+    ///
+    /// ```
+    /// # use serial
+    /// fn use_it(port: &serial.SerialPort) {
+    ///     let _ = port.settings()
+    /// }
+    /// ```
     fn settings(&self): Settings {
         self.settings
     }
 
+    /// Discard input, output, or both device queues.
+    ///
+    /// ```
+    /// # use serial
+    /// fn use_it(port: &mut serial.SerialPort) {
+    ///     let _ = port.clear(serial.Clear.Input)
+    /// }
+    /// ```
     fn clear(&mut self, direction: Clear): Result<(), IoError> {
         if os == Os.Windows {
             let flags: u32 = match direction {
@@ -359,6 +443,14 @@ SerialPort {
         }
     }
 
+    /// Send a native serial break signal.
+    ///
+    /// ```
+    /// # use serial
+    /// fn use_it(port: &mut serial.SerialPort) {
+    ///     let _ = port.send_break()
+    /// }
+    /// ```
     fn send_break(&mut self): Result<(), IoError> {
         if os == Os.Windows {
             win_status(self.path.as_str(), true, unsafe { SetCommBreak(self.win) })?
@@ -394,6 +486,14 @@ priv fn wait(fd: i32, path: str, writing: bool, start: Instant, timeout: Duratio
 }
 
 SerialPort : Read {
+    /// Read a bounded prefix into an owned byte list.
+    ///
+    /// ```
+    /// # use serial
+    /// fn use_it(port: &mut serial.SerialPort, buf: &mut List<u8>) {
+    ///     let _ = port.read(&mut *buf, 256)
+    /// }
+    /// ```
     fn read(&mut self, buf: &mut List<u8>, maximum: usize): Result<usize, IoError> {
         if os == Os.Windows {
             return self.win_read(buf, maximum)
@@ -423,6 +523,14 @@ SerialPort : Read {
 }
 
 SerialPort : Write {
+    /// Write a prefix of bytes with the configured timeout.
+    ///
+    /// ```
+    /// # use serial
+    /// fn use_it(port: &mut serial.SerialPort) {
+    ///     let _ = port.write("hi".as_bytes())
+    /// }
+    /// ```
     fn write(&mut self, data: [u8]): Result<usize, IoError> {
         if os == Os.Windows {
             return self.win_write(data)
@@ -447,6 +555,14 @@ SerialPort : Write {
         }
     }
 
+    /// Drain the device's queued writes.
+    ///
+    /// ```
+    /// # use serial
+    /// fn use_it(port: &mut serial.SerialPort) {
+    ///     let _ = port.flush()
+    /// }
+    /// ```
     fn flush(&mut self): Result<(), IoError> {
         if os == Os.Windows {
             if unsafe { FlushFileBuffers(self.win) } != 0 {

@@ -2,6 +2,12 @@
 
 priv use errors.EmailError
 
+/// One validated address with an optional display name.
+/// ```
+/// # use email
+/// let mailbox = email.Mailbox.parse("Ana <ana@example.test>").unwrap()
+/// assert_eq(mailbox.envelope(), "ana@example.test")
+/// ```
 struct Mailbox : Clone, Eq, Debug {
     priv address: String,
     priv display: Option<String>,
@@ -109,6 +115,11 @@ Mailbox {
     /// Parses one modern RFC 5322 mailbox (addr-spec or name-addr), including
     /// quoted strings and UTF-8 local-parts. Comments, groups, address lists
     /// and obsolete source routes are deliberately not accepted.
+    /// ```
+    /// # use email
+    /// assert(email.Mailbox.parse("a..b@example.test").is_err())
+    /// assert(email.Mailbox.parse("Ana <ana@example.test>").is_ok())
+    /// ```
     fn parse(source: str): Result<Mailbox, EmailError> {
         if source.len() > 512 || !safe_field(source) {
             return Result.Err(EmailError.Address)
@@ -150,15 +161,32 @@ Mailbox {
         Result.Ok(Mailbox { address: addr.to_string(), display, utf8 })
     }
 
+    /// Returns the address without a display name or angle brackets.
+    /// ```
+    /// # use email
+    /// let mailbox = email.Mailbox.parse("Ana <ana@example.test>").unwrap()
+    /// assert_eq(mailbox.envelope(), "ana@example.test")
+    /// ```
     fn envelope(&self): str {
         self.address.as_str()
     }
+    /// Returns the decoded display name, if specified.
+    /// ```
+    /// # use email
+    /// let mailbox = email.Mailbox.parse("Ana <ana@example.test>").unwrap()
+    /// assert_eq(mailbox.display_name(), Option.Some("Ana"))
+    /// ```
     fn display_name(&self): Option<str> {
         match self.display {
             Option.Some(name) => Option.Some(name.as_str()),
             Option.None => Option.None,
         }
     }
+    /// Reports whether sending this address needs the SMTPUTF8 extension.
+    /// ```
+    /// # use email
+    /// assert(email.Mailbox.parse("数学@example.test").unwrap().requires_smtp_utf8())
+    /// ```
     fn requires_smtp_utf8(&self): bool {
         self.utf8
     }

@@ -1,14 +1,20 @@
 //! A small, synchronous Lua 5.4 embedding. The VM runs trusted application code only.
-use raw
 priv use std.dylib.{Library, LibraryError}
 priv use std.target.{Os, os}
 
+priv use raw
 priv use raw.lua_State
 
 priv const MAX_TEXT: usize = 1048576
 priv const MAX_VALUES: usize = 4096
 priv const MAX_DEPTH: usize = 16
 
+/// An error loading Lua, running a chunk, or copying its results.
+///
+/// ```
+/// use lua.LuaError
+/// assert(!format("{}", LuaError.Limit).is_empty())
+/// ```
 error enum LuaError : Debug {
     Library(String) "Lua library: {0}",
     Memory "Lua could not allocate a state or extend its stack",
@@ -18,6 +24,13 @@ error enum LuaError : Debug {
 }
 
 /// A detached copy of a Lua value; strings are byte strings, not necessarily UTF-8.
+/// A typed result copied from a protected Lua call.
+///
+/// ```
+/// use lua.Value
+/// let value = Value.Integer(42)
+/// assert(if let Value.Integer(number) = value { number == 42 } else { false })
+/// ```
 enum Value : Clone, Debug {
     Nil,
     Boolean(bool),
@@ -27,6 +40,12 @@ enum Value : Clone, Debug {
     Table(List<Entry>),
 }
 
+/// A copied key and value in a Lua table.
+///
+/// ```
+/// use lua.{Entry, Value}
+/// let _entry = Entry { key: Value.Integer(1), value: Value.Boolean(true) }
+/// ```
 struct Entry : Clone, Debug {
     key: Value,
     value: Value,
@@ -104,6 +123,12 @@ Api {
 }
 
 /// Non-copyable state. This type cannot be sent across threads.
+/// An owned VM with no standard libraries registered until explicitly supported.
+///
+/// ```
+/// use lua.State
+/// assert(unsafe { State.open_path("relative") }.is_err())
+/// ```
 struct State {
     priv library: Library,
     priv api: Api,
@@ -112,6 +137,13 @@ struct State {
 
 State {
     /// Opens the versioned system library. No Lua standard libraries are registered.
+    /// Open a platform Lua 5.4 library and create an empty VM.
+    ///
+    /// ```
+    /// use lua.State
+    /// if let Result.Ok(_vm) = State.open() {
+    /// }
+    /// ```
     fn open(): Result<State, LuaError> {
         let name = match os {
             Os.Windows => "lua54.dll",
@@ -124,6 +156,12 @@ State {
 
     /// The absolute path must identify a trusted Lua 5.4 build using the default 64-bit
     /// integer, double number and pointer-sized continuation context ABI.
+    /// Load a trusted Lua 5.4 library at an explicit absolute path.
+    ///
+    /// ```
+    /// use lua.State
+    /// assert(unsafe { State.open_path("relative") }.is_err())
+    /// ```
     unsafe fn open_path(path: str): Result<State, LuaError> {
         State.create(Library.open(path).map_err(library_error)?)
     }
@@ -140,6 +178,15 @@ State {
     /// Evaluates a text chunk. Globals persist between calls. This is not a sandbox:
     /// even a chunk without standard libraries can consume unbounded CPU or VM memory.
     /// No executable Lua bytecode is accepted by this entry point.
+    /// Run a text chunk and detach all primitive and table return values from the VM.
+    ///
+    /// ```
+    /// use lua.{State, Value}
+    /// if let Result.Ok(mut vm) = State.open() {
+    ///     let values = vm.evaluate("return 6 * 7").unwrap()
+    ///     assert(if let Value.Integer(result) = values[0] { result == 42 } else { false })
+    /// }
+    /// ```
     fn evaluate(&mut self, source: str): Result<List<Value>, LuaError> {
         if source.len() > MAX_TEXT {
             return Result.Err(LuaError.Limit)

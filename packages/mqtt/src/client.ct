@@ -28,6 +28,12 @@ priv const MAX_PENDING: usize = 64
 priv const MAX_ALIASES: u16 = 256
 priv const MAX_PENDING_BYTES: usize = 4194304
 
+/// A publish topic, payload, QoS, retain flag and MQTT 5 properties.
+/// ```
+/// # use mqtt
+/// let message = mqtt.Publish.new("sensors/temperature", "21".as_bytes()).unwrap()
+/// assert_eq(message.topic.as_str(), "sensors/temperature")
+/// ```
 struct Publish : Clone, Debug {
     topic: String,
     payload: List<u8>,
@@ -38,6 +44,12 @@ struct Publish : Clone, Debug {
 }
 
 Publish {
+    /// Copies a message payload and validates the concrete topic.
+    /// ```
+    /// # use mqtt
+    /// assert(mqtt.Publish.new("sensors/+", "21".as_bytes()).is_err())
+    /// assert(mqtt.Publish.new("sensors/west", "21".as_bytes()).is_ok())
+    /// ```
     fn new(name: str, data: [u8], qos: Qos = Qos.AtMostOnce): Result<Publish, MqttError> {
         topic(name)?
         if data.len() > MAX_PACKET {
@@ -58,6 +70,12 @@ Publish {
 
 /// Clean start controls server-side state at CONNECT. Reconnects after a
 /// successful session never set it, and replay depends on Session Present.
+/// ```
+/// # use mqtt
+/// let mut options = mqtt.ConnectOptions.new(mqtt.Version.V5, "sensor")
+/// options.session_expiry = 120
+/// assert_eq(options.session_expiry, 120)
+/// ```
 struct ConnectOptions : Clone {
     version: Version,
     client_id: String,
@@ -70,6 +88,13 @@ struct ConnectOptions : Clone {
 }
 
 ConnectOptions {
+    /// Starts with a clean connection request and a 30-second keep alive.
+    /// ```
+    /// # use mqtt
+    /// let options = mqtt.ConnectOptions.new(mqtt.Version.V311, "sensor")
+    /// assert(options.clean_start)
+    /// assert_eq(options.keep_alive, 30)
+    /// ```
     fn new(version: Version, client_id: str): ConnectOptions {
         ConnectOptions {
             version,
@@ -84,18 +109,54 @@ ConnectOptions {
     }
 }
 
+/// The peer’s CONNECT acknowledgement and negotiated properties.
+/// ```
+/// # use mqtt
+/// # use mqtt.{Client, ConnectOptions, Version}
+/// # use std.io.IoError
+/// # struct DocDuplex { input: Cursor, output: Cursor }
+/// # DocDuplex : Read {
+/// #     fn read(&mut self, out: &mut List<u8>, limit: usize): Result<usize, IoError> {
+/// #         self.input.read(out, limit)
+/// #     }
+/// # }
+/// # DocDuplex : Write {
+/// #     fn write(&mut self, data: [u8]): Result<usize, IoError> { self.output.write(data) }
+/// #     fn flush(&mut self): Result<(), IoError> { self.output.flush() }
+/// # }
+/// # fn scripted(extra: [u8]): DocDuplex {
+/// #     let mut reply: List<u8> = List.from([32, 2, 0, 0])
+/// #     reply.extend_from_slice(extra)
+/// #     DocDuplex { input: Cursor.new(reply), output: Cursor.empty() }
+/// # }
+/// let mut client = Client<DocDuplex>.new(ConnectOptions.new(Version.V311, "demo"))
+/// let ack = client.connect(scripted(List<u8>.new().as_slice())).unwrap()
+/// assert(!ack.session_present)
+/// ```
 struct ConnAck : Clone, Debug {
     session_present: bool,
     reason: u8,
     properties: Properties,
 }
 
+/// A correlated acknowledgement from the MQTT peer.
+/// ```
+/// # use mqtt
+/// let ack = mqtt.Ack { id: 1, reason: 0, properties: mqtt.Properties.new() }
+/// assert_eq(ack.id, 1)
+/// ```
 struct Ack : Clone, Debug {
     id: u16,
     reason: u8,
     properties: Properties,
 }
 
+/// A decoded message, acknowledgement or session event from the poll pump.
+/// ```
+/// # use mqtt
+/// let event = mqtt.Event.PingResponse
+/// assert(match event { mqtt.Event.PingResponse => true, _ => false })
+/// ```
 enum Event : Debug {
     Message(Publish),
     Published(Ack),
@@ -127,6 +188,13 @@ priv struct Incoming {
     item: Publish,
 }
 
+/// MQTT session state and in-flight work over a chosen byte transport.
+/// ```
+/// # use mqtt
+/// # use mqtt.{Client, ConnectOptions, Version}
+/// let client = Client<Cursor>.new(ConnectOptions.new(Version.V311, "example"))
+/// assert(!client.connected())
+/// ```
 struct Client<S> {
     priv stream: Option<S>,
     priv options: ConnectOptions,
@@ -269,6 +337,31 @@ priv fn sub_packet(version: Version, id: u16, filter: str, qos: Option<Qos>): Re
     }
 }
 
+priv fn permitted_ack_reason(kind: u8, version: Version, reason: u8): bool {
+    if version == Version.V311 {
+        if kind == 9 {
+            return reason <= 2 || reason == 128
+        }
+        return reason == 0
+    }
+    match kind {
+        4 | 5 => match reason {
+            0 | 16 | 128 | 131 | 135 | 144 | 145 | 151 | 153 => true,
+            _ => false,
+        }
+        6 | 7 => reason == 0 || reason == 146,
+        9 => match reason {
+            0 | 1 | 2 | 128 | 131 | 135 | 143 | 145 | 151 | 158 | 161 | 162 => true,
+            _ => false,
+        }
+        11 => match reason {
+            0 | 17 | 128 | 131 | 135 | 143 | 145 => true,
+            _ => false,
+        }
+        _ => false,
+    }
+}
+
 priv fn ack(p: &mut Parse, packet_type: u8, version: Version, sub: bool): Result<Ack, MqttError> {
     let id = p.u16()?
     if id == 0 {
@@ -289,13 +382,20 @@ priv fn ack(p: &mut Parse, packet_type: u8, version: Version, sub: bool): Result
             properties = read_properties(p, packet_type)?
         }
     }
-    if p.left() != 0 {
+    if p.left() != 0 || !permitted_ack_reason(packet_type, version, reason) {
         return Result.Err(MqttError.Malformed)
     }
     Result.Ok(Ack { id, reason, properties })
 }
 
 Client<S> where S: Read + Write {
+    /// Creates client state without opening a socket.
+    /// ```
+    /// # use mqtt
+    /// # use mqtt.{Client, ConnectOptions, Version}
+    /// let client = Client<Cursor>.new(ConnectOptions.new(Version.V311, "example"))
+    /// assert(!client.connected())
+    /// ```
     fn new(options: ConnectOptions): Client<S> {
         let stream: Option<S> = Option.None
         Client {
@@ -312,10 +412,58 @@ Client<S> where S: Read + Write {
         }
     }
 
+    /// Reports whether the client owns a live session transport.
+    /// ```
+    /// # use mqtt
+    /// # use mqtt.{Client, ConnectOptions, Version}
+    /// # use std.io.IoError
+    /// # struct DocDuplex { input: Cursor, output: Cursor }
+    /// # DocDuplex : Read {
+    /// #     fn read(&mut self, out: &mut List<u8>, limit: usize): Result<usize, IoError> {
+    /// #         self.input.read(out, limit)
+    /// #     }
+    /// # }
+    /// # DocDuplex : Write {
+    /// #     fn write(&mut self, data: [u8]): Result<usize, IoError> { self.output.write(data) }
+    /// #     fn flush(&mut self): Result<(), IoError> { self.output.flush() }
+    /// # }
+    /// # fn scripted(extra: [u8]): DocDuplex {
+    /// #     let mut reply: List<u8> = List.from([32, 2, 0, 0])
+    /// #     reply.extend_from_slice(extra)
+    /// #     DocDuplex { input: Cursor.new(reply), output: Cursor.empty() }
+    /// # }
+    /// let mut client = Client<DocDuplex>.new(ConnectOptions.new(Version.V311, "demo"))
+    /// let _ = client.connect(scripted(List<u8>.new().as_slice())).unwrap()
+    /// assert(client.connected())
+    /// ```
     fn connected(&self): bool {
         self.stream.is_some()
     }
 
+    /// Exchanges CONNECT/CONNACK and installs the supplied stream.
+    /// ```
+    /// # use mqtt
+    /// # use mqtt.{Client, ConnectOptions, Version}
+    /// # use std.io.IoError
+    /// # struct DocDuplex { input: Cursor, output: Cursor }
+    /// # DocDuplex : Read {
+    /// #     fn read(&mut self, out: &mut List<u8>, limit: usize): Result<usize, IoError> {
+    /// #         self.input.read(out, limit)
+    /// #     }
+    /// # }
+    /// # DocDuplex : Write {
+    /// #     fn write(&mut self, data: [u8]): Result<usize, IoError> { self.output.write(data) }
+    /// #     fn flush(&mut self): Result<(), IoError> { self.output.flush() }
+    /// # }
+    /// # fn scripted(extra: [u8]): DocDuplex {
+    /// #     let mut reply: List<u8> = List.from([32, 2, 0, 0])
+    /// #     reply.extend_from_slice(extra)
+    /// #     DocDuplex { input: Cursor.new(reply), output: Cursor.empty() }
+    /// # }
+    /// let mut client = Client<DocDuplex>.new(ConnectOptions.new(Version.V311, "demo"))
+    /// let ack = client.connect(scripted(List<u8>.new().as_slice())).unwrap()
+    /// assert_eq(ack.reason, 0)
+    /// ```
     fn connect(&mut self, stream: S): Result<ConnAck, MqttError> {
         if self.connected() {
             return Result.Err(MqttError.State)
@@ -458,6 +606,31 @@ Client<S> where S: Read + Write {
         Option.None
     }
 
+    /// Sends a publication; QoS 1 and 2 allocate an acknowledgement ID.
+    /// ```
+    /// # use mqtt
+    /// # use mqtt.{Client, ConnectOptions, Version}
+    /// # use std.io.IoError
+    /// # struct DocDuplex { input: Cursor, output: Cursor }
+    /// # DocDuplex : Read {
+    /// #     fn read(&mut self, out: &mut List<u8>, limit: usize): Result<usize, IoError> {
+    /// #         self.input.read(out, limit)
+    /// #     }
+    /// # }
+    /// # DocDuplex : Write {
+    /// #     fn write(&mut self, data: [u8]): Result<usize, IoError> { self.output.write(data) }
+    /// #     fn flush(&mut self): Result<(), IoError> { self.output.flush() }
+    /// # }
+    /// # fn scripted(extra: [u8]): DocDuplex {
+    /// #     let mut reply: List<u8> = List.from([32, 2, 0, 0])
+    /// #     reply.extend_from_slice(extra)
+    /// #     DocDuplex { input: Cursor.new(reply), output: Cursor.empty() }
+    /// # }
+    /// let mut client = Client<DocDuplex>.new(ConnectOptions.new(Version.V311, "demo"))
+    /// let _ = client.connect(scripted(List<u8>.new().as_slice())).unwrap()
+    /// let message = mqtt.Publish.new("demo/value", "1".as_bytes(), mqtt.Qos.AtLeastOnce).unwrap()
+    /// assert(client.publish(message).unwrap().is_some())
+    /// ```
     fn publish(&mut self, item: Publish): Result<Option<u16>, MqttError> {
         if !self.connected() {
             return Result.Err(MqttError.State)
@@ -502,6 +675,30 @@ Client<S> where S: Read + Write {
         Result.Ok(Option.Some(id))
     }
 
+    /// Requests one validated topic filter and returns its acknowledgement ID.
+    /// ```
+    /// # use mqtt
+    /// # use mqtt.{Client, ConnectOptions, Version}
+    /// # use std.io.IoError
+    /// # struct DocDuplex { input: Cursor, output: Cursor }
+    /// # DocDuplex : Read {
+    /// #     fn read(&mut self, out: &mut List<u8>, limit: usize): Result<usize, IoError> {
+    /// #         self.input.read(out, limit)
+    /// #     }
+    /// # }
+    /// # DocDuplex : Write {
+    /// #     fn write(&mut self, data: [u8]): Result<usize, IoError> { self.output.write(data) }
+    /// #     fn flush(&mut self): Result<(), IoError> { self.output.flush() }
+    /// # }
+    /// # fn scripted(extra: [u8]): DocDuplex {
+    /// #     let mut reply: List<u8> = List.from([32, 2, 0, 0])
+    /// #     reply.extend_from_slice(extra)
+    /// #     DocDuplex { input: Cursor.new(reply), output: Cursor.empty() }
+    /// # }
+    /// let mut client = Client<DocDuplex>.new(ConnectOptions.new(Version.V311, "demo"))
+    /// let _ = client.connect(scripted(List<u8>.new().as_slice())).unwrap()
+    /// assert_eq(client.subscribe("sensors/+", mqtt.Qos.AtLeastOnce).unwrap(), 1)
+    /// ```
     fn subscribe(&mut self, name: str, qos: Qos = Qos.AtMostOnce): Result<u16, MqttError> {
         if !self.connected() {
             return Result.Err(MqttError.State)
@@ -515,6 +712,30 @@ Client<S> where S: Read + Write {
         Result.Ok(id)
     }
 
+    /// Requests removal of one topic filter and returns its acknowledgement ID.
+    /// ```
+    /// # use mqtt
+    /// # use mqtt.{Client, ConnectOptions, Version}
+    /// # use std.io.IoError
+    /// # struct DocDuplex { input: Cursor, output: Cursor }
+    /// # DocDuplex : Read {
+    /// #     fn read(&mut self, out: &mut List<u8>, limit: usize): Result<usize, IoError> {
+    /// #         self.input.read(out, limit)
+    /// #     }
+    /// # }
+    /// # DocDuplex : Write {
+    /// #     fn write(&mut self, data: [u8]): Result<usize, IoError> { self.output.write(data) }
+    /// #     fn flush(&mut self): Result<(), IoError> { self.output.flush() }
+    /// # }
+    /// # fn scripted(extra: [u8]): DocDuplex {
+    /// #     let mut reply: List<u8> = List.from([32, 2, 0, 0])
+    /// #     reply.extend_from_slice(extra)
+    /// #     DocDuplex { input: Cursor.new(reply), output: Cursor.empty() }
+    /// # }
+    /// let mut client = Client<DocDuplex>.new(ConnectOptions.new(Version.V311, "demo"))
+    /// let _ = client.connect(scripted(List<u8>.new().as_slice())).unwrap()
+    /// assert_eq(client.unsubscribe("sensors/+").unwrap(), 1)
+    /// ```
     fn unsubscribe(&mut self, name: str): Result<u16, MqttError> {
         if !self.connected() {
             return Result.Err(MqttError.State)
@@ -528,6 +749,31 @@ Client<S> where S: Read + Write {
         Result.Ok(id)
     }
 
+    /// Requests one PINGRESP; call again only after that response.
+    /// ```
+    /// # use mqtt
+    /// # use mqtt.{Client, ConnectOptions, Version}
+    /// # use std.io.IoError
+    /// # struct DocDuplex { input: Cursor, output: Cursor }
+    /// # DocDuplex : Read {
+    /// #     fn read(&mut self, out: &mut List<u8>, limit: usize): Result<usize, IoError> {
+    /// #         self.input.read(out, limit)
+    /// #     }
+    /// # }
+    /// # DocDuplex : Write {
+    /// #     fn write(&mut self, data: [u8]): Result<usize, IoError> { self.output.write(data) }
+    /// #     fn flush(&mut self): Result<(), IoError> { self.output.flush() }
+    /// # }
+    /// # fn scripted(extra: [u8]): DocDuplex {
+    /// #     let mut reply: List<u8> = List.from([32, 2, 0, 0])
+    /// #     reply.extend_from_slice(extra)
+    /// #     DocDuplex { input: Cursor.new(reply), output: Cursor.empty() }
+    /// # }
+    /// let mut client = Client<DocDuplex>.new(ConnectOptions.new(Version.V311, "demo"))
+    /// let _ = client.connect(scripted(List<u8>.new().as_slice())).unwrap()
+    /// client.ping().unwrap()
+    /// assert(client.ping().is_err())
+    /// ```
     fn ping(&mut self): Result<(), MqttError> {
         if self.ping_outstanding {
             return Result.Err(MqttError.State)
@@ -537,10 +783,42 @@ Client<S> where S: Read + Write {
         Result.Ok(())
     }
 
+    /// Returns the peer’s keep-alive override or the configured interval.
+    /// ```
+    /// # use mqtt
+    /// # use mqtt.{Client, ConnectOptions, Version}
+    /// let client = Client<Cursor>.new(ConnectOptions.new(Version.V311, "example"))
+    /// assert_eq(client.keep_alive(), 30)
+    /// ```
     fn keep_alive(&self): u16 {
         self.peer.server_keep_alive.unwrap_or(self.options.keep_alive)
     }
 
+    /// Sends a normal disconnection and closes the transport.
+    /// ```
+    /// # use mqtt
+    /// # use mqtt.{Client, ConnectOptions, Version}
+    /// # use std.io.IoError
+    /// # struct DocDuplex { input: Cursor, output: Cursor }
+    /// # DocDuplex : Read {
+    /// #     fn read(&mut self, out: &mut List<u8>, limit: usize): Result<usize, IoError> {
+    /// #         self.input.read(out, limit)
+    /// #     }
+    /// # }
+    /// # DocDuplex : Write {
+    /// #     fn write(&mut self, data: [u8]): Result<usize, IoError> { self.output.write(data) }
+    /// #     fn flush(&mut self): Result<(), IoError> { self.output.flush() }
+    /// # }
+    /// # fn scripted(extra: [u8]): DocDuplex {
+    /// #     let mut reply: List<u8> = List.from([32, 2, 0, 0])
+    /// #     reply.extend_from_slice(extra)
+    /// #     DocDuplex { input: Cursor.new(reply), output: Cursor.empty() }
+    /// # }
+    /// let mut client = Client<DocDuplex>.new(ConnectOptions.new(Version.V311, "demo"))
+    /// let _ = client.connect(scripted(List<u8>.new().as_slice())).unwrap()
+    /// client.disconnect().unwrap()
+    /// assert(!client.connected())
+    /// ```
     fn disconnect(&mut self): Result<(), MqttError> {
         self.transmit(224, List<u8>.new().as_slice())?
         let _ = self.stream.take()
@@ -548,10 +826,60 @@ Client<S> where S: Read + Write {
     }
 
     /// Drops only the transport, keeping in-flight session state for reconnect.
+    /// ```
+    /// # use mqtt
+    /// # use mqtt.{Client, ConnectOptions, Version}
+    /// # use std.io.IoError
+    /// # struct DocDuplex { input: Cursor, output: Cursor }
+    /// # DocDuplex : Read {
+    /// #     fn read(&mut self, out: &mut List<u8>, limit: usize): Result<usize, IoError> {
+    /// #         self.input.read(out, limit)
+    /// #     }
+    /// # }
+    /// # DocDuplex : Write {
+    /// #     fn write(&mut self, data: [u8]): Result<usize, IoError> { self.output.write(data) }
+    /// #     fn flush(&mut self): Result<(), IoError> { self.output.flush() }
+    /// # }
+    /// # fn scripted(extra: [u8]): DocDuplex {
+    /// #     let mut reply: List<u8> = List.from([32, 2, 0, 0])
+    /// #     reply.extend_from_slice(extra)
+    /// #     DocDuplex { input: Cursor.new(reply), output: Cursor.empty() }
+    /// # }
+    /// let mut client = Client<DocDuplex>.new(ConnectOptions.new(Version.V311, "demo"))
+    /// let _ = client.connect(scripted(List<u8>.new().as_slice())).unwrap()
+    /// client.drop_transport()
+    /// assert(!client.connected())
+    /// ```
     fn drop_transport(&mut self) {
         let _ = self.stream.take()
     }
 
+    /// Reads a packet and advances its acknowledgement or message state.
+    /// ```
+    /// # use mqtt
+    /// # use mqtt.{Client, ConnectOptions, Version}
+    /// # use std.io.IoError
+    /// # struct DocDuplex { input: Cursor, output: Cursor }
+    /// # DocDuplex : Read {
+    /// #     fn read(&mut self, out: &mut List<u8>, limit: usize): Result<usize, IoError> {
+    /// #         self.input.read(out, limit)
+    /// #     }
+    /// # }
+    /// # DocDuplex : Write {
+    /// #     fn write(&mut self, data: [u8]): Result<usize, IoError> { self.output.write(data) }
+    /// #     fn flush(&mut self): Result<(), IoError> { self.output.flush() }
+    /// # }
+    /// # fn scripted(extra: [u8]): DocDuplex {
+    /// #     let mut reply: List<u8> = List.from([32, 2, 0, 0])
+    /// #     reply.extend_from_slice(extra)
+    /// #     DocDuplex { input: Cursor.new(reply), output: Cursor.empty() }
+    /// # }
+    /// let mut client = Client<DocDuplex>.new(ConnectOptions.new(Version.V311, "demo"))
+    /// let extra: List<u8> = List.from([208, 0])
+    /// let _ = client.connect(scripted(extra.as_slice())).unwrap()
+    /// client.ping().unwrap()
+    /// assert(match client.poll().unwrap() { mqtt.Event.PingResponse => true, _ => false })
+    /// ```
     fn poll(&mut self): Result<Event, MqttError> {
         let mut stream = self.stream.take() orelse return Result.Err(MqttError.State)
         let packet = read_packet(&mut stream)?
@@ -565,6 +893,31 @@ Client<S> where S: Read + Write {
 
     /// Uses an application-supplied transport opener for bounded exponential
     /// reconnect. Protocol rejections are not silently retried.
+    /// ```
+    /// # use mqtt
+    /// # use mqtt.{Client, ConnectOptions, Version}
+    /// # use std.io.IoError
+    /// # struct DocDuplex { input: Cursor, output: Cursor }
+    /// # DocDuplex : Read {
+    /// #     fn read(&mut self, out: &mut List<u8>, limit: usize): Result<usize, IoError> {
+    /// #         self.input.read(out, limit)
+    /// #     }
+    /// # }
+    /// # DocDuplex : Write {
+    /// #     fn write(&mut self, data: [u8]): Result<usize, IoError> { self.output.write(data) }
+    /// #     fn flush(&mut self): Result<(), IoError> { self.output.flush() }
+    /// # }
+    /// # fn scripted(extra: [u8]): DocDuplex {
+    /// #     let mut reply: List<u8> = List.from([32, 2, 0, 0])
+    /// #     reply.extend_from_slice(extra)
+    /// #     DocDuplex { input: Cursor.new(reply), output: Cursor.empty() }
+    /// # }
+    /// let mut client = Client<DocDuplex>.new(ConnectOptions.new(Version.V311, "demo"))
+    /// let _ = client.connect(scripted(List<u8>.new().as_slice())).unwrap()
+    /// client.drop_transport()
+    /// let ack = client.reconnect(||: Result<DocDuplex, mqtt.MqttError> { Result.Ok(scripted(List<u8>.new().as_slice())) }, 2, 10).unwrap()
+    /// assert_eq(ack.reason, 0)
+    /// ```
     fn reconnect<F: FnMut(): Result<S, MqttError>>(&mut self, opener: F, attempts: usize, first_delay_ms: u64): Result<
         ConnAck,
         MqttError,
@@ -607,6 +960,30 @@ Client<S> where S: Read + Write {
     /// Poll and automatically reconnect on transport failure when configured
     /// by the caller. A reconnect reports Progress
     /// Ready messages follow.
+    /// ```
+    /// # use mqtt
+    /// # use mqtt.{Client, ConnectOptions, Version}
+    /// # use std.io.IoError
+    /// # struct DocDuplex { input: Cursor, output: Cursor }
+    /// # DocDuplex : Read {
+    /// #     fn read(&mut self, out: &mut List<u8>, limit: usize): Result<usize, IoError> {
+    /// #         self.input.read(out, limit)
+    /// #     }
+    /// # }
+    /// # DocDuplex : Write {
+    /// #     fn write(&mut self, data: [u8]): Result<usize, IoError> { self.output.write(data) }
+    /// #     fn flush(&mut self): Result<(), IoError> { self.output.flush() }
+    /// # }
+    /// # fn scripted(extra: [u8]): DocDuplex {
+    /// #     let mut reply: List<u8> = List.from([32, 2, 0, 0])
+    /// #     reply.extend_from_slice(extra)
+    /// #     DocDuplex { input: Cursor.new(reply), output: Cursor.empty() }
+    /// # }
+    /// let mut client = Client<DocDuplex>.new(ConnectOptions.new(Version.V311, "demo"))
+    /// let _ = client.connect(scripted(List<u8>.new().as_slice())).unwrap()
+    /// let event = client.poll_with_reconnect(||: Result<DocDuplex, mqtt.MqttError> { Result.Ok(scripted(List<u8>.new().as_slice())) }, 2, 0).unwrap()
+    /// assert(match event { mqtt.Event.Progress => true, _ => false })
+    /// ```
     fn poll_with_reconnect<F: FnMut(): Result<S, MqttError>>(
         &mut self,
         opener: F,
@@ -651,7 +1028,16 @@ Client<S> where S: Read + Write {
                         break
                     }
                 }
-                let sent = self.transmit(112, id_body(ack.id).as_slice())
+                let mut response = id_body(ack.id)
+                if self.options.version == Version.V5 && received.is_none() {
+                    response.push(146)
+                    response.push(0)
+                }
+                let sent = self.transmit(112, response.as_slice())
+                if ack.reason != 0 {
+                    sent?
+                    return Result.Ok(Event.Progress)
+                }
                 match received {
                     Option.Some(message) => {
                         // Delivery is visible exactly once in this process even when
@@ -782,9 +1168,10 @@ Client<S> where S: Read + Write {
 
     priv fn receive_sub_ack(&mut self, kind: u8, ack: Ack): Result<Event, MqttError> {
         let at = self.pending_index(ack.id) orelse return Result.Err(MqttError.Malformed)
-        let pending = self.pending.remove(at)
+        let pending = self.pending[at].clone()
         match pending.item {
             Outbound.Subscribe(sub) if kind == 9 => {
+                let _ = self.pending.remove(at)
                 if ack.reason <= 2 {
                     let mut found = false
                     for i in 0..self.subscriptions.len() {
@@ -804,6 +1191,7 @@ Client<S> where S: Read + Write {
                 Result.Ok(Event.Subscribed(ack))
             }
             Outbound.Unsubscribe(name) if kind == 11 => {
+                let _ = self.pending.remove(at)
                 if ack.reason < 128 {
                     for i in 0..self.subscriptions.len() {
                         if self.subscriptions[i].filter == name {
@@ -846,6 +1234,14 @@ priv fn v5_broker(stream: TcpStream) {
     let connect = check_header(&mut stream, 16)
     assert_eq(connect[6], 5)
     assert_eq(connect[7] & 36, 36)
+    let mut decoded = Parse.new(connect)
+    decoded.skip(10).unwrap()
+    let size = decoded.var().unwrap()
+    decoded.skip(size).unwrap()
+    assert_eq(decoded.text().unwrap().as_str(), "test-client")
+    assert_eq(decoded.var().unwrap(), 0)
+    assert_eq(decoded.text().unwrap().as_str(), "alerts/offline")
+    assert_eq(decoded.binary().unwrap(), "going offline".as_bytes().to_list())
     send_packet(&mut stream, 32, numbers([0, 0, 3, 34, 0, 2]).as_slice()).unwrap()
     let mut subscribe = Parse.new(check_header(&mut stream, 130))
     let sid = subscribe.u16().unwrap()
@@ -878,6 +1274,8 @@ priv fn v5_broker(stream: TcpStream) {
     assert_eq(check_header(&mut stream, 80), id_body(7))
     send_packet(&mut stream, 98, id_body(7).as_slice()).unwrap()
     assert_eq(check_header(&mut stream, 112), id_body(7))
+    send_packet(&mut stream, 98, id_body(7).as_slice()).unwrap()
+    assert_eq(check_header(&mut stream, 112), numbers([0, 7, 146, 0]))
     send_packet(&mut stream, 48, numbers([0, 0, 3, 35, 0, 1, 35]).as_slice()).unwrap()
 
     let _ = check_header(&mut stream, 192)
@@ -941,6 +1339,12 @@ test "MQTT 5 loopback broker tests last will, retained QoS 2, duplicate suppress
     assert(
         match client.poll().unwrap() {
             Event.Message(msg) => msg.topic == "sensors/temperature" && msg.payload[0] == 17,
+            _ => false,
+        },
+    )?
+    assert(
+        match client.poll().unwrap() {
+            Event.Progress => true,
             _ => false,
         },
     )?
@@ -1022,4 +1426,6 @@ test "MQTT framing rejects noncanonical lengths, overlong fields and invalid top
     assert(filter("abc/x+").is_err())?
     assert(filter("abc/+/last/#").is_ok())?
     assert(Publish.new("bad/#", "data".as_bytes()).is_err())?
+    let mut invalid_ack = Parse.new(numbers([0, 1, 1]))
+    assert(ack(&mut invalid_ack, 7, Version.V5, false).is_err())?
 }

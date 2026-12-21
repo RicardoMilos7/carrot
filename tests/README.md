@@ -80,6 +80,7 @@ tests/
   s3_math/             stage 3: the `math` package (spec/math.md): `compile_shape` (E0003 for mismatched matrix
                        shapes); its end-to-end and panic cases are `test` items in `packages/math/src/math.ct`, and its
                        about 2,400 known-answer cases are in `tests/math/` and run by `carrot_test_driver check_math`
+  s3_dataframe/        stage 3: typed nullable tables (spec/dataframe.md); `wrong_key` rejects a scalar type mismatch
   s3_compress/         stage 3: the `compress` package (spec/compress.md): `streams` (vectors from the reference
                        encoders, every encoder and streaming writer, the checksums' published answers, and damage)
                        and `decode_only` (E0002 for an encoder a decode-only format does not have); its fixtures are in

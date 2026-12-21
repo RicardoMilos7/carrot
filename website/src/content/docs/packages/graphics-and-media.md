@@ -49,3 +49,15 @@ fn main(): Result<()> {
   Use `window` if you actually need to create a window, route its events, or obtain a live handle.
 
 For a text interface in a terminal, use [`tui`](/packages/tui/), not the windowing stack.
+
+## Native libraries and SVG charts
+
+- [`charts`](/api/charts/index.html) generates deterministic SVG for line, bar, scatter, histogram, and pie
+  charts. It does not need a display or raster backend.
+- [`glfw`](/api/glfw/index.html), [`sdl3`](/api/sdl3/index.html), and [`raylib`](/api/raylib/index.html)
+  wrap native libraries with explicit resource ownership. Install a supported version, and distinguish a headless
+  fixture from testing a real window, input device, or GPU.
+
+- [`box2d`](/api/box2d/index.html) owns a physics world and validates body, fixture, and joint handles.
+- [`miniaudio`](/api/miniaudio/index.html) provides a native bridge for bounded decoding and playback.
+  It is distinct from Carrot's built-in [audio package](/packages/audio/) and requires building the bridge.

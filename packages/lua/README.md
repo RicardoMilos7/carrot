@@ -27,7 +27,7 @@ DLL, download a library or use LuaJIT.
 No Lua standard libraries are registered. **This is not a sandbox:** execution
 can consume unbounded VM memory and time. Only run code your application
 trusts. Carrot callback registration and a protected traceback/bootstrap for
-opening standard libraries are not yet provided. Raw declarations are available
+opening standard libraries are not yet provided. Raw declarations are maintained
 under `lua.raw` for explicitly linked applications that own and check those
 broader C API contracts. Regenerate the reviewed ABI subset from the repository
 root with `carrot bindgen packages/lua/bindings/lua54.h --out packages/lua/src/raw.ct`

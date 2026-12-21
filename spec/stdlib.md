@@ -516,10 +516,11 @@ same rules.
   - `f32` to `f64`;
   - `bool` to every integer type;
   - `char` to an integer type whose range contains every scalar value (`0` through `0x10FFFF`): `u32`, `i32`, `u64`,
-    `i64`, `usize`, and `isize`;
+    `i64`, `u128`, `i128`, `usize`, and `isize`;
   - `u8` to `char`;
   - every integer, float, `bool`, and `char` type to itself.
-  No other pair has a built-in impl. `i64` to `f64`, `f64` to `f32`, and `u32` to `char` do not: the first rounds, the
+  No other pair has a built-in impl. Neither signed nor unsigned 128-bit integers convert losslessly to floats,
+  and `u128` does not convert losslessly to `i128`. `i64` to `f64`, `f64` to `f32`, and `u32` to `char` do not: the first rounds, the
   second rounds, and the third is not a scalar value for every `u32`.
 - **FR2.** `T.from(v)` for a pair of FR1 is that conversion. An unsuffixed integer literal `v` (or a minus sign
   before one) takes the type `T` when `T` is an integer type, as a literal takes its expected type everywhere else:

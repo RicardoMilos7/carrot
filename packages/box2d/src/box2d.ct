@@ -1,0 +1,722 @@
+//! Safe, world-scoped Box2D v3.1 simulation handles.
+priv use std.dylib.{Library, LibraryError}
+priv use std.target.{Os, os}
+
+priv use raw
+
+/// A two-dimensional float point or vector in world coordinates.
+///
+/// ```
+/// use box2d
+/// let p = box2d.vec(2.0, 3.0)
+/// assert_eq(p.x, 2.0 as f32)
+/// ```
+type Vec2 = raw.b2Vec2
+
+priv static mut NEXT_TOKEN: u64 = 1
+
+/// An error from argument checks, loading the library, or the box2d runtime.
+///
+/// ```
+/// use box2d.BoxError
+/// assert(!format("{}", BoxError.InvalidArgument).is_empty())
+/// ```
+error enum BoxError : Debug {
+    Library(String) "Box2D library: {0}",
+    Version "a Box2D 3.1 native build is required",
+    InvalidHandle "stale or foreign Box2D handle",
+    InvalidArgument "invalid Box2D size, position, timestep or material",
+    Limit "Box2D resource or event limit reached",
+    Native "Box2D could not create the resource",
+}
+
+/// Static, kinematic and dynamic motion modes for bodies.
+///
+/// ```
+/// use box2d
+/// assert(box2d.BodyType.Dynamic != box2d.BodyType.Static)
+/// ```
+enum BodyType : Copy, Clone, Eq, Debug {
+    Static,
+    Kinematic,
+    Dynamic,
+}
+/// A typed, non-owning identifier checked against its original world.
+///
+/// ```
+/// use box2d.{BodyId, BoxError, World}
+/// fn example(g: &mut World, id: BodyId): Result<(), BoxError> {
+///     g.remove_body(id)
+/// }
+/// ```
+struct BodyId : Copy, Clone, Eq, Debug {
+    priv token: u64,
+}
+/// A typed, non-owning identifier checked against its original world.
+///
+/// ```
+/// use box2d.{BoxError, ShapeId, World}
+/// fn example(g: &mut World, id: ShapeId): Result<(), BoxError> {
+///     g.remove_shape(id)
+/// }
+/// ```
+struct ShapeId : Copy, Clone, Eq, Debug {
+    priv token: u64,
+}
+/// A typed, non-owning identifier checked against its original world.
+///
+/// ```
+/// use box2d.{BoxError, JointId, World}
+/// fn example(g: &mut World, id: JointId): Result<(), BoxError> {
+///     g.disconnect(id)
+/// }
+/// ```
+struct JointId : Copy, Clone, Eq, Debug {
+    priv token: u64,
+}
+
+/// A shape’s density, friction, restitution and contact notification setting.
+///
+/// ```
+/// use box2d
+/// assert_eq(box2d.Material.new(density: 2.0).density, 2.0 as f32)
+/// ```
+struct Material : Copy, Clone, Debug {
+    density: f32,
+    friction: f32,
+    restitution: f32,
+    contact_events: bool,
+}
+
+Material {
+    /// Make a material for a new box or circle shape.
+    ///
+    /// ```
+    /// use box2d.Material
+    /// assert(Material.new(contact_events: true).contact_events)
+    /// ```
+    fn new(density: f32 = 1.0, friction: f32 = 0.6, restitution: f32 = 0.0, contact_events: bool = true): Material {
+        Material { density, friction, restitution, contact_events }
+    }
+
+    priv fn valid(&self): bool {
+        self.density >= 0.0
+            && self.density <= 10000.0
+            && self.friction >= 0.0
+            && self.friction <= 10.0
+            && self.restitution >= 0.0
+            && self.restitution <= 1.0
+    }
+}
+
+/// A copied closest-ray intersection and typed shape ID.
+///
+/// ```
+/// use box2d
+/// fn fraction(hit: &box2d.Hit): f32 {
+///     hit.fraction
+/// }
+/// ```
+struct Hit : Copy {
+    shape: ShapeId,
+    position: Vec2,
+    normal: Vec2,
+    fraction: f32,
+}
+
+/// A begin or end collision pair with checked shape IDs.
+///
+/// ```
+/// use box2d
+/// fn begins(event: box2d.Contact): bool {
+///     if let box2d.Contact.Begin(_, _) = event {
+///         true
+///     } else {
+///         false
+///     }
+/// }
+/// ```
+enum Contact : Copy, Clone {
+    Begin(ShapeId, ShapeId),
+    End(ShapeId, ShapeId),
+}
+
+/// Construct a world-coordinate vector.
+///
+/// ```
+/// use box2d
+/// assert_eq(box2d.vec(2.0, 3.0).y, 3.0 as f32)
+/// ```
+fn vec(x: f32, y: f32): Vec2 {
+    raw.b2Vec2 { x, y }
+}
+
+priv fn valid_vec(v: Vec2): bool {
+    v.x.abs() <= 1000000.0 && v.y.abs() <= 1000000.0
+}
+
+priv fn library_error(failure: LibraryError): BoxError {
+    BoxError.Library(format("{failure}"))
+}
+
+priv struct Api {
+    get_version: c fn(): raw.b2Version,
+    make_box: c fn(f32, f32): raw.b2Polygon,
+    default_world_def: c fn(): raw.b2WorldDef,
+    default_body_def: c fn(): raw.b2BodyDef,
+    default_query_filter: c fn(): raw.b2QueryFilter,
+    default_shape_def: c fn(): raw.b2ShapeDef,
+    default_distance_joint_def: c fn(): raw.b2DistanceJointDef,
+    create_world: c fn(CPtr<raw.b2WorldDef>): raw.b2WorldId,
+    destroy_world: c fn(raw.b2WorldId),
+    world_step: c fn(raw.b2WorldId, f32, i32),
+    world_get_contact_events: c fn(raw.b2WorldId): raw.b2ContactEvents,
+    world_cast_ray_closest: c fn(raw.b2WorldId, raw.b2Vec2, raw.b2Vec2, raw.b2QueryFilter): raw.b2RayResult,
+    create_body: c fn(raw.b2WorldId, CPtr<raw.b2BodyDef>): raw.b2BodyId,
+    destroy_body: c fn(raw.b2BodyId),
+    body_get_position: c fn(raw.b2BodyId): raw.b2Vec2,
+    body_get_linear_velocity: c fn(raw.b2BodyId): raw.b2Vec2,
+    body_set_linear_velocity: c fn(raw.b2BodyId, raw.b2Vec2),
+    create_circle_shape: c fn(raw.b2BodyId, CPtr<raw.b2ShapeDef>, CPtr<raw.b2Circle>): raw.b2ShapeId,
+    create_polygon_shape: c fn(raw.b2BodyId, CPtr<raw.b2ShapeDef>, CPtr<raw.b2Polygon>): raw.b2ShapeId,
+    destroy_shape: c fn(raw.b2ShapeId, u8),
+    destroy_joint: c fn(raw.b2JointId),
+    create_distance_joint: c fn(raw.b2WorldId, CPtr<raw.b2DistanceJointDef>): raw.b2JointId,
+}
+
+Api {
+    priv unsafe fn load(lib: &Library): Result<Api, BoxError> {
+        Result.Ok(Api {
+            get_version: lib.symbol("b2GetVersion").map_err(library_error)? as c fn(): raw.b2Version,
+            make_box: lib.symbol("b2MakeBox").map_err(library_error)? as c fn(f32, f32): raw.b2Polygon,
+            default_world_def: lib.symbol("b2DefaultWorldDef").map_err(library_error)? as c fn(): raw.b2WorldDef,
+            default_body_def: lib.symbol("b2DefaultBodyDef").map_err(library_error)? as c fn(): raw.b2BodyDef,
+            default_query_filter: lib
+                .symbol("b2DefaultQueryFilter")
+                .map_err(library_error)? as c fn(): raw.b2QueryFilter,
+            default_shape_def: lib.symbol("b2DefaultShapeDef").map_err(library_error)? as c fn(): raw.b2ShapeDef,
+            default_distance_joint_def: lib
+                .symbol("b2DefaultDistanceJointDef")
+                .map_err(library_error)? as c fn(): raw.b2DistanceJointDef,
+            create_world: lib.symbol("b2CreateWorld").map_err(library_error)? as c fn(
+                CPtr<raw.b2WorldDef>,
+            ): raw.b2WorldId,
+            destroy_world: lib.symbol("b2DestroyWorld").map_err(library_error)? as c fn(raw.b2WorldId),
+            world_step: lib.symbol("b2World_Step").map_err(library_error)? as c fn(raw.b2WorldId, f32, i32),
+            world_get_contact_events: lib.symbol("b2World_GetContactEvents").map_err(library_error)? as c fn(
+                raw.b2WorldId,
+            ): raw.b2ContactEvents,
+            world_cast_ray_closest: lib.symbol("b2World_CastRayClosest").map_err(library_error)? as c fn(
+                raw.b2WorldId,
+                raw.b2Vec2,
+                raw.b2Vec2,
+                raw.b2QueryFilter,
+            ): raw.b2RayResult,
+            create_body: lib.symbol("b2CreateBody").map_err(library_error)? as c fn(
+                raw.b2WorldId,
+                CPtr<raw.b2BodyDef>,
+            ): raw.b2BodyId,
+            destroy_body: lib.symbol("b2DestroyBody").map_err(library_error)? as c fn(raw.b2BodyId),
+            body_get_position: lib.symbol("b2Body_GetPosition").map_err(library_error)? as c fn(
+                raw.b2BodyId,
+            ): raw.b2Vec2,
+            body_get_linear_velocity: lib.symbol("b2Body_GetLinearVelocity").map_err(library_error)? as c fn(
+                raw.b2BodyId,
+            ): raw.b2Vec2,
+            body_set_linear_velocity: lib.symbol("b2Body_SetLinearVelocity").map_err(library_error)? as c fn(
+                raw.b2BodyId,
+                raw.b2Vec2,
+            ),
+            create_circle_shape: lib.symbol("b2CreateCircleShape").map_err(library_error)? as c fn(
+                raw.b2BodyId,
+                CPtr<raw.b2ShapeDef>,
+                CPtr<raw.b2Circle>,
+            ): raw.b2ShapeId,
+            create_polygon_shape: lib.symbol("b2CreatePolygonShape").map_err(library_error)? as c fn(
+                raw.b2BodyId,
+                CPtr<raw.b2ShapeDef>,
+                CPtr<raw.b2Polygon>,
+            ): raw.b2ShapeId,
+            destroy_shape: lib.symbol("b2DestroyShape").map_err(library_error)? as c fn(raw.b2ShapeId, u8),
+            destroy_joint: lib.symbol("b2DestroyJoint").map_err(library_error)? as c fn(raw.b2JointId),
+            create_distance_joint: lib.symbol("b2CreateDistanceJoint").map_err(library_error)? as c fn(
+                raw.b2WorldId,
+                CPtr<raw.b2DistanceJointDef>,
+            ): raw.b2JointId,
+        })
+    }
+
+    priv unsafe fn shape_def(&self, material: Material): raw.b2ShapeDef {
+        let mut def = (self.default_shape_def)()
+        def.density = material.density
+        def.material.friction = material.friction
+        def.material.restitution = material.restitution
+        def.enableContactEvents = if material.contact_events { 1 } else { 0 }
+        def
+    }
+}
+
+priv struct BodyRecord {
+    id: BodyId,
+    native: raw.b2BodyId,
+}
+priv struct ShapeRecord {
+    id: ShapeId,
+    body: BodyId,
+    native: raw.b2ShapeId,
+}
+priv struct JointRecord {
+    id: JointId,
+    a: BodyId,
+    b: BodyId,
+    native: raw.b2JointId,
+}
+
+priv unsafe fn token(count: usize): Result<u64, BoxError> {
+    if NEXT_TOKEN == u64.MAX || count >= 4096 {
+        return Result.Err(BoxError.Limit)
+    }
+    let id = NEXT_TOKEN
+    NEXT_TOKEN += 1
+    Result.Ok(id)
+}
+
+/// An owned single-threaded world. Children are destroyed by Box2D before
+/// the world and its shared library are released.
+/// Owns native resources and releases outstanding children on drop.
+///
+/// ```
+/// use box2d
+/// assert(unsafe { box2d.World.open_path("relative", box2d.vec(0.0, -10.0)) }.is_err())
+/// ```
+struct World {
+    priv library: Library,
+    priv api: Api,
+    priv world: raw.b2WorldId,
+    priv bodies: List<BodyRecord>,
+    priv shapes: List<ShapeRecord>,
+    priv joints: List<JointRecord>,
+}
+
+World {
+    /// Calls that create and manage native worlds must all happen on the same
+    /// designated thread, including calls made through other Box2D packages.
+    /// Load the platform library and initialize the native implementation on the designated thread.
+    ///
+    /// ```
+    /// use box2d
+    /// fn start(): Result<box2d.World, box2d.BoxError> {
+    ///     unsafe { box2d.World.open(box2d.vec(0.0, -10.0)) }
+    /// }
+    /// ```
+    unsafe fn open(gravity: Vec2): Result<World, BoxError> {
+        let name = match os {
+            Os.Windows => "box2d.dll",
+            Os.MacOs => "libbox2d.3.dylib",
+            _ => "libbox2d.so.3",
+        }
+        World.start(Library.open_system(name).map_err(library_error)?, gravity)
+    }
+
+    /// Same thread policy as open. The absolute path must identify a trusted
+    /// Box2D 3.1 library built with the upstream float ABI.
+    /// Load an explicitly trusted absolute library path with the same thread contract as open.
+    ///
+    /// ```
+    /// use box2d
+    /// assert(unsafe { box2d.World.open_path("relative", box2d.vec(0.0, -10.0)) }.is_err())
+    /// ```
+    unsafe fn open_path(path: str, gravity: Vec2): Result<World, BoxError> {
+        World.start(Library.open(path).map_err(library_error)?, gravity)
+    }
+
+    priv unsafe fn start(library: Library, gravity: Vec2): Result<World, BoxError> {
+        if !valid_vec(gravity) {
+            return Result.Err(BoxError.InvalidArgument)
+        }
+        let api = Api.load(&library)?
+        let ver = (api.get_version)()
+        if ver.major != 3 || ver.minor != 1 {
+            return Result.Err(BoxError.Version)
+        }
+        let mut def = (api.default_world_def)()
+        def.gravity = gravity
+        def.workerCount = 1
+        let world = (api.create_world)((&def) as CPtr<raw.b2WorldDef>)
+        if world.index1 == 0 {
+            return Result.Err(BoxError.Native)
+        }
+        Result.Ok(World { library, api, world, bodies: List.new(), shapes: List.new(), joints: List.new() })
+    }
+
+    /// Allocate a static, kinematic or dynamic body with an initial position.
+    ///
+    /// ```
+    /// use box2d
+    /// use box2d.{BodyId, BodyType, BoxError, World}
+    /// fn example(w: &mut World): Result<BodyId, BoxError> {
+    ///     w.body(BodyType.Dynamic, box2d.vec(0.0, 4.0))
+    /// }
+    /// ```
+    fn body(&mut self, kind: BodyType, position: Vec2): Result<BodyId, BoxError> {
+        if !valid_vec(position) {
+            return Result.Err(BoxError.InvalidArgument)
+        }
+        unsafe {
+            let id = BodyId { token: token(self.bodies.len())? }
+            let mut def = (self.api.default_body_def)()
+            def.type_ = match kind {
+                BodyType.Static => raw.b2_staticBody,
+                BodyType.Kinematic => raw.b2_kinematicBody,
+                BodyType.Dynamic => raw.b2_dynamicBody,
+            }
+            def.position = position
+            let native = (self.api.create_body)(self.world, (&def) as CPtr<raw.b2BodyDef>)
+            if native.index1 == 0 {
+                return Result.Err(BoxError.Native)
+            }
+            self.bodies.push(BodyRecord { id, native })
+            Result.Ok(id)
+        }
+    }
+
+    priv fn body_index(&self, id: BodyId): Result<usize, BoxError> {
+        for i in 0..self.bodies.len() {
+            if self.bodies[i].id == id {
+                return Result.Ok(i)
+            }
+        }
+        Result.Err(BoxError.InvalidHandle)
+    }
+
+    /// Copy the current world-space position of a live body.
+    ///
+    /// ```
+    /// use box2d
+    /// use box2d.{BodyId, BoxError, Vec2, World}
+    /// fn example(w: &World, body: BodyId): Result<Vec2, BoxError> {
+    ///     w.body_position(body)
+    /// }
+    /// ```
+    fn body_position(&self, id: BodyId): Result<Vec2, BoxError> {
+        let body = self.bodies[self.body_index(id)?].native
+        unsafe { Result.Ok((self.api.body_get_position)(body)) }
+    }
+
+    /// Copy the current linear velocity.
+    ///
+    /// ```
+    /// use box2d
+    /// use box2d.{BodyId, BoxError, Vec2, World}
+    /// fn example(w: &World, body: BodyId): Result<Vec2, BoxError> {
+    ///     w.velocity(body)
+    /// }
+    /// ```
+    fn velocity(&self, id: BodyId): Result<Vec2, BoxError> {
+        let body = self.bodies[self.body_index(id)?].native
+        unsafe { Result.Ok((self.api.body_get_linear_velocity)(body)) }
+    }
+
+    /// Set a live body’s linear velocity in meters per second.
+    ///
+    /// ```
+    /// use box2d
+    /// use box2d.{BodyId, BoxError, World}
+    /// fn example(w: &mut World, body: BodyId): Result<(), BoxError> {
+    ///     w.set_velocity(body, box2d.vec(2.0, 0.0))
+    /// }
+    /// ```
+    fn set_velocity(&mut self, id: BodyId, velocity: Vec2): Result<(), BoxError> {
+        if !valid_vec(velocity) {
+            return Result.Err(BoxError.InvalidArgument)
+        }
+        let body = self.bodies[self.body_index(id)?].native
+        unsafe { (self.api.body_set_linear_velocity)(body, velocity) }
+        Result.Ok(())
+    }
+
+    /// Destroy a body and invalidate its shapes and joints.
+    ///
+    /// ```
+    /// use box2d
+    /// use box2d.{BodyId, BoxError, World}
+    /// fn example(w: &mut World, body: BodyId): Result<(), BoxError> {
+    ///     w.remove_body(body)
+    /// }
+    /// ```
+    fn remove_body(&mut self, id: BodyId): Result<(), BoxError> {
+        let index = self.body_index(id)?
+        let native = self.bodies.remove(index).native
+        let mut at = self.shapes.len()
+        while at > 0 {
+            at -= 1
+            if self.shapes[at].body == id {
+                let _ = self.shapes.remove(at)
+            }
+        }
+        at = self.joints.len()
+        while at > 0 {
+            at -= 1
+            if self.joints[at].a == id || self.joints[at].b == id {
+                let _ = self.joints.remove(at)
+            }
+        }
+        unsafe { (self.api.destroy_body)(native) }
+        Result.Ok(())
+    }
+
+    /// Attach a box centered on the body using half extents.
+    ///
+    /// ```
+    /// use box2d
+    /// use box2d.{BodyId, BoxError, ShapeId, World}
+    /// fn example(w: &mut World, body: BodyId): Result<ShapeId, BoxError> {
+    ///     w.box_shape(body, 0.5, 0.5)
+    /// }
+    /// ```
+    fn box_shape(&mut self, id: BodyId, half_width: f32, half_height: f32, material: Material = Material.new()): Result<
+        ShapeId,
+        BoxError,
+    > {
+        if !(half_width >= 0.001 && half_width <= 10000.0 && half_height >= 0.001 && half_height <= 10000.0)
+            || !material.valid() {
+            return Result.Err(BoxError.InvalidArgument)
+        }
+        let body = self.bodies[self.body_index(id)?].native
+        unsafe {
+            let shape = ShapeId { token: token(self.shapes.len())? }
+            let polygon = (self.api.make_box)(half_width, half_height)
+            let def = self.api.shape_def(material)
+            let native = (self.api.create_polygon_shape)(
+                body,
+                (&def) as CPtr<raw.b2ShapeDef>,
+                (&polygon) as CPtr<raw.b2Polygon>,
+            )
+            if native.index1 == 0 {
+                return Result.Err(BoxError.Native)
+            }
+            self.shapes.push(ShapeRecord { id: shape, body: id, native })
+            Result.Ok(shape)
+        }
+    }
+
+    /// Attach a circle with a radius and body-local center.
+    ///
+    /// ```
+    /// use box2d
+    /// use box2d.{BodyId, BoxError, ShapeId, World}
+    /// fn example(w: &mut World, body: BodyId): Result<ShapeId, BoxError> {
+    ///     w.circle_shape(body, 0.5)
+    /// }
+    /// ```
+    fn circle_shape(
+        &mut self,
+        id: BodyId,
+        radius: f32,
+        center: Vec2 = vec(0.0, 0.0),
+        material: Material = Material.new(),
+    ): Result<ShapeId, BoxError> {
+        if !(radius >= 0.001 && radius <= 10000.0) || !valid_vec(center) || !material.valid() {
+            return Result.Err(BoxError.InvalidArgument)
+        }
+        let body = self.bodies[self.body_index(id)?].native
+        unsafe {
+            let shape = ShapeId { token: token(self.shapes.len())? }
+            let circle = raw.b2Circle { center, radius }
+            let def = self.api.shape_def(material)
+            let native = (self.api.create_circle_shape)(
+                body,
+                (&def) as CPtr<raw.b2ShapeDef>,
+                (&circle) as CPtr<raw.b2Circle>,
+            )
+            if native.index1 == 0 {
+                return Result.Err(BoxError.Native)
+            }
+            self.shapes.push(ShapeRecord { id: shape, body: id, native })
+            Result.Ok(shape)
+        }
+    }
+
+    priv fn shape_for(&self, raw: raw.b2ShapeId): Option<ShapeId> {
+        for entry in self.shapes.iter() {
+            if entry.native.index1 == raw.index1
+                && entry.native.generation == raw.generation
+                && entry.native.world0 == raw.world0 {
+                return Option.Some(entry.id)
+            }
+        }
+        Option.None
+    }
+
+    /// Destroy the shape and let Box2D update body mass.
+    ///
+    /// ```
+    /// use box2d
+    /// use box2d.{BoxError, ShapeId, World}
+    /// fn example(w: &mut World, shape: ShapeId): Result<(), BoxError> {
+    ///     w.remove_shape(shape)
+    /// }
+    /// ```
+    fn remove_shape(&mut self, id: ShapeId): Result<(), BoxError> {
+        for i in 0..self.shapes.len() {
+            if self.shapes[i].id == id {
+                let entry = self.shapes.remove(i)
+                unsafe { (self.api.destroy_shape)(entry.native, 1) }
+                return Result.Ok(())
+            }
+        }
+        Result.Err(BoxError.InvalidHandle)
+    }
+
+    /// Connect two bodies with a distance joint using local origins.
+    ///
+    /// ```
+    /// use box2d
+    /// use box2d.{BodyId, BoxError, JointId, World}
+    /// fn example(w: &mut World, a: BodyId, b: BodyId): Result<JointId, BoxError> {
+    ///     w.connect_distance(a, b, 2.0)
+    /// }
+    /// ```
+    fn connect_distance(&mut self, a: BodyId, b: BodyId, length: f32): Result<JointId, BoxError> {
+        if a == b || !(length >= 0.01 && length <= 10000.0) {
+            return Result.Err(BoxError.InvalidArgument)
+        }
+        let first = self.bodies[self.body_index(a)?].native
+        let second = self.bodies[self.body_index(b)?].native
+        unsafe {
+            let id = JointId { token: token(self.joints.len())? }
+            let mut def = (self.api.default_distance_joint_def)()
+            def.bodyIdA = first
+            def.bodyIdB = second
+            def.length = length
+            let native = (self.api.create_distance_joint)(self.world, (&def) as CPtr<raw.b2DistanceJointDef>)
+            if native.index1 == 0 {
+                return Result.Err(BoxError.Native)
+            }
+            self.joints.push(JointRecord { id, a, b, native })
+            Result.Ok(id)
+        }
+    }
+
+    /// Destroy a live distance joint.
+    ///
+    /// ```
+    /// use box2d
+    /// use box2d.{BoxError, JointId, World}
+    /// fn example(w: &mut World, joint: JointId): Result<(), BoxError> {
+    ///     w.disconnect(joint)
+    /// }
+    /// ```
+    fn disconnect(&mut self, id: JointId): Result<(), BoxError> {
+        for i in 0..self.joints.len() {
+            if self.joints[i].id == id {
+                let entry = self.joints.remove(i)
+                unsafe { (self.api.destroy_joint)(entry.native) }
+                return Result.Ok(())
+            }
+        }
+        Result.Err(BoxError.InvalidHandle)
+    }
+
+    /// The caller sets both the fixed timestep and the solver substep count.
+    /// Advance the world by one caller-specified timestep and solver substeps.
+    ///
+    /// ```
+    /// use box2d
+    /// use box2d.{BoxError, World}
+    /// fn example(w: &mut World): Result<(), BoxError> {
+    ///     w.step(1.0 / 60.0, 4)
+    /// }
+    /// ```
+    fn step(&mut self, seconds: f32, substeps: i32 = 4): Result<(), BoxError> {
+        if !(seconds > 0.0 && seconds <= 0.25) || substeps <= 0 || substeps > 16 {
+            return Result.Err(BoxError.InvalidArgument)
+        }
+        unsafe { (self.api.world_step)(self.world, seconds, substeps) }
+        Result.Ok(())
+    }
+
+    /// Return a copied closest hit along a finite ray segment.
+    ///
+    /// ```
+    /// use box2d
+    /// use box2d.{BoxError, Hit, World}
+    /// fn example(w: &World): Result<Option<Hit>, BoxError> {
+    ///     w.ray(box2d.vec(0.0, 2.0), box2d.vec(0.0, -3.0))
+    /// }
+    /// ```
+    fn ray(&self, origin: Vec2, translation: Vec2): Result<Option<Hit>, BoxError> {
+        if !valid_vec(origin) || !valid_vec(translation) {
+            return Result.Err(BoxError.InvalidArgument)
+        }
+        if translation.x == 0.0 && translation.y == 0.0 {
+            return Result.Ok(Option.None)
+        }
+        unsafe {
+            let hit = (self.api.world_cast_ray_closest)(
+                self.world,
+                origin,
+                translation,
+                (self.api.default_query_filter)(),
+            )
+            if hit.hit == 0 {
+                return Result.Ok(Option.None)
+            }
+            let shape = self.shape_for(hit.shapeId)
+            Result.Ok(
+                shape.map(|id| Hit { shape: id, position: hit.point, normal: hit.normal, fraction: hit.fraction }),
+            )
+        }
+    }
+
+    /// Copies the latest step's reported contacts; expired shape IDs are omitted.
+    /// Copy begin/end notifications from the latest step without borrowing the native event buffer.
+    ///
+    /// ```
+    /// use box2d
+    /// use box2d.{BoxError, Contact, World}
+    /// fn example(w: &World): Result<List<Contact>, BoxError> {
+    ///     w.contacts()
+    /// }
+    /// ```
+    fn contacts(&self): Result<List<Contact>, BoxError> {
+        let mut values = List<Contact>.new()
+        unsafe {
+            let all = (self.api.world_get_contact_events)(self.world)
+            if all.beginCount < 0 || all.endCount < 0 || all.beginCount > 32768 || all.endCount > 32768 {
+                return Result.Err(BoxError.Limit)
+            }
+            for i in 0..all.beginCount as usize {
+                let item = *(all.beginEvents + i)
+                if let Option.Some(a) = self.shape_for(item.shapeIdA) {
+                    if let Option.Some(b) = self.shape_for(item.shapeIdB) {
+                        values.push(Contact.Begin(a, b))
+                    }
+                }
+            }
+            for i in 0..all.endCount as usize {
+                let item = *(all.endEvents + i)
+                if let Option.Some(a) = self.shape_for(item.shapeIdA) {
+                    if let Option.Some(b) = self.shape_for(item.shapeIdB) {
+                        values.push(Contact.End(a, b))
+                    }
+                }
+            }
+        }
+        Result.Ok(values)
+    }
+}
+
+World : Drop {
+    fn drop(&mut self) {
+        unsafe { (self.api.destroy_world)(self.world) }
+    }
+}
+
+test "Box2D v3.1 native layout invariants" {
+    assert_eq(raw.b2BodyId.size(), 8)?
+    assert_eq(raw.b2WorldId.size(), 4)?
+    assert_eq(raw.b2ShapeId.size(), 8)?
+    assert_eq(raw.b2Vec2.size(), 8)?
+    unsafe { assert(World.open_path("relative", vec(0.0, -10.0)).is_err())? }
+}

@@ -4,16 +4,50 @@ priv use std.io.IoError
 
 priv use json.{Document, Limits, Number, Value, ValueKind}
 
+/// Input was not valid JSON.
+/// ```
+/// # use jsonrpc
+/// assert_eq(jsonrpc.PARSE_ERROR, -32700)
+/// ```
 const PARSE_ERROR: i64 = -32700
+/// Input was not a valid single request.
+/// ```
+/// # use jsonrpc
+/// assert_eq(jsonrpc.INVALID_REQUEST, -32600)
+/// ```
 const INVALID_REQUEST: i64 = -32600
+/// The request names an unknown method.
+/// ```
+/// # use jsonrpc
+/// assert_eq(jsonrpc.METHOD_NOT_FOUND, -32601)
+/// ```
 const METHOD_NOT_FOUND: i64 = -32601
+/// The handler rejects the request parameters.
+/// ```
+/// # use jsonrpc
+/// assert_eq(jsonrpc.INVALID_PARAMS, -32602)
+/// ```
 const INVALID_PARAMS: i64 = -32602
+/// The handler cannot complete the operation.
+/// ```
+/// # use jsonrpc
+/// assert_eq(jsonrpc.INTERNAL_ERROR, -32603)
+/// ```
 const INTERNAL_ERROR: i64 = -32603
+/// Maximum JSON message size, in bytes.
+/// ```
+/// # use jsonrpc
+/// assert_eq(jsonrpc.MAX_FRAME, 1048576)
+/// ```
 const MAX_FRAME: usize = 1048576
 priv const MAX_HEADER: usize = 4096
 priv const MAX_PENDING: usize = 1024
 
 /// Protocol and transport errors. Peer error responses use RpcError instead.
+/// ```
+/// # use jsonrpc
+/// assert_eq(jsonrpc.parse_request("null").unwrap_err(), jsonrpc.Error.InvalidMessage)
+/// ```
 error enum Error : Clone, Eq, Debug {
     InvalidMessage "invalid JSON-RPC message",
     InvalidFrame "invalid Content-Length frame",
@@ -23,12 +57,24 @@ error enum Error : Clone, Eq, Debug {
     Io(IoError) "JSON-RPC I/O: {0}",
 }
 
+/// The request correlation ID, preserving its original JSON number or string.
+/// ```
+/// # use jsonrpc
+/// let id = jsonrpc.Id.Text("check".to_string())
+/// assert_eq(id, jsonrpc.Id.Text("check".to_string()))
+/// ```
 enum Id : Clone, Eq, Debug {
     Null,
     Text(String),
     Numeric(Number),
 }
 
+/// A JSON-RPC call or notification.
+/// ```
+/// # use jsonrpc
+/// let request = jsonrpc.parse_request(r#"{"jsonrpc":"2.0","method":"status","id":"check"}"#).unwrap()
+/// assert_eq(request.method.as_str(), "status")
+/// ```
 struct Request : Clone, Eq, Debug {
     method: String,
     params: Option<Value>,
@@ -36,6 +82,12 @@ struct Request : Clone, Eq, Debug {
     id: Option<Id>,
 }
 
+/// A code, message and optional data from the RPC peer.
+/// ```
+/// # use jsonrpc
+/// let failure = jsonrpc.RpcError.new(jsonrpc.METHOD_NOT_FOUND, "Method not found")
+/// assert_eq(failure.code, -32601)
+/// ```
 struct RpcError : Clone, Eq, Debug {
     code: i64,
     message: String,
@@ -43,11 +95,22 @@ struct RpcError : Clone, Eq, Debug {
 }
 
 RpcError {
+    /// Creates a protocol error without additional data.
+    /// ```
+    /// # use jsonrpc
+    /// assert(jsonrpc.RpcError.new(jsonrpc.INVALID_PARAMS, "Invalid params").data.is_none())
+    /// ```
     fn new(code: i64, message: str): RpcError {
         RpcError { code, message: message.to_string(), data: Option.None }
     }
 }
 
+/// The original request ID and exactly one result or error.
+/// ```
+/// # use jsonrpc
+/// let response = jsonrpc.parse_response(r#"{"jsonrpc":"2.0","result":true,"id":"check"}"#).unwrap()
+/// assert_eq(response.outcome.unwrap().as_bool(), Option.Some(true))
+/// ```
 struct Response : Clone, Eq, Debug {
     id: Id,
     outcome: Result<Value, RpcError>,
@@ -104,11 +167,23 @@ priv fn document(source: str): Result<Document, Error> {
     Document.parse_with_limits(source, Limits.new(MAX_FRAME, 64, 65536)).map_err(|_| Error.InvalidMessage)
 }
 
+/// Validates one call or notification, with byte and nesting limits.
+/// ```
+/// # use jsonrpc
+/// let request = jsonrpc.parse_request(r#"{"jsonrpc":"2.0","method":"status","id":"check"}"#).unwrap()
+/// assert(request.id.is_some())
+/// ```
 fn parse_request(source: str): Result<Request, Error> {
     let doc = document(source)?
     request_from(doc.root())
 }
 
+/// Validates a response and checks that result and error are mutually exclusive.
+/// ```
+/// # use jsonrpc
+/// let response = jsonrpc.parse_response(r#"{"jsonrpc":"2.0","result":true,"id":"check"}"#).unwrap()
+/// assert_eq(response.id, jsonrpc.Id.Text("check".to_string()))
+/// ```
 fn parse_response(source: str): Result<Response, Error> {
     let doc = document(source)?
     let root = doc.root()
@@ -185,6 +260,12 @@ priv fn append_id(out: &mut String, id: &Id): Result<(), Error> {
 }
 
 Request {
+    /// Produces the protocol object, omitting the ID of notifications.
+    /// ```
+    /// # use jsonrpc
+    /// let request = jsonrpc.parse_request(r#"{"jsonrpc":"2.0","method":"status","id":"check"}"#).unwrap()
+    /// assert_eq(request.encode().unwrap().as_str(), r#"{"jsonrpc":"2.0","method":"status","id":"check"}"#)
+    /// ```
     fn encode(&self): Result<String, Error> {
         checked_params(&self.params)?
         let mut out = r#"{"jsonrpc":"2.0","method":"#.to_string()
@@ -206,6 +287,12 @@ Request {
 }
 
 Response {
+    /// Encodes one outcome and its correlation ID as JSON.
+    /// ```
+    /// # use jsonrpc
+    /// let response = jsonrpc.parse_response(r#"{"jsonrpc":"2.0","result":true,"id":"check"}"#).unwrap()
+    /// assert_eq(response.encode().unwrap().as_str(), r#"{"jsonrpc":"2.0","result":true,"id":"check"}"#)
+    /// ```
     fn encode(&self): Result<String, Error> {
         let mut out = r#"{"jsonrpc":"2.0""#.to_string()
         match self.outcome {
@@ -240,12 +327,49 @@ priv fn failure(code: i64, message: str): Option<Response> {
 }
 
 /// The application owns the method registry and request validation.
+/// ```
+/// # use jsonrpc
+/// # use json.Value
+/// struct NoMethods {}
+/// NoMethods : jsonrpc.Handler {
+///     fn call(&mut self, method: str, params: Option<Value>): Result<Value, jsonrpc.RpcError> {
+///         Result.Err(jsonrpc.RpcError.new(jsonrpc.METHOD_NOT_FOUND, "Method not found"))
+///     }
+/// }
+/// let mut service = NoMethods {}
+/// assert_eq(jsonrpc.dispatch(&mut service, r#"{"jsonrpc":"2.0","method":"status","id":"check"}"#).unwrap().outcome.unwrap_err().code, jsonrpc.METHOD_NOT_FOUND)
+/// ```
 interface Handler {
+    /// Runs one application method, returning its value or a protocol error.
+    /// ```
+    /// # use jsonrpc
+    /// # use json.Value
+    /// struct NoMethods {}
+    /// NoMethods : jsonrpc.Handler {
+    ///     fn call(&mut self, method: str, params: Option<Value>): Result<Value, jsonrpc.RpcError> {
+    ///         Result.Err(jsonrpc.RpcError.new(jsonrpc.METHOD_NOT_FOUND, "Method not found"))
+    ///     }
+    /// }
+    /// let mut service = NoMethods {}
+    /// assert_eq(service.call("unknown", Option.None).unwrap_err().code, jsonrpc.METHOD_NOT_FOUND)
+    /// ```
     fn call(&mut self, method: str, params: Option<Value>): Result<Value, RpcError>
 }
 
 /// Dispatches one message. Valid notifications never produce a response.
 /// Batch requests are intentionally unsupported in this initial version.
+/// ```
+/// # use jsonrpc
+/// # use json.Value
+/// struct NoMethods {}
+/// NoMethods : jsonrpc.Handler {
+///     fn call(&mut self, method: str, params: Option<Value>): Result<Value, jsonrpc.RpcError> {
+///         Result.Err(jsonrpc.RpcError.new(jsonrpc.METHOD_NOT_FOUND, "Method not found"))
+///     }
+/// }
+/// let mut service = NoMethods {}
+/// assert(jsonrpc.dispatch(&mut service, r#"{"jsonrpc":"2.0","method":"notice"}"#).is_none())
+/// ```
 fn dispatch<H: Handler>(handler: &mut H, src: str): Option<Response> {
     let doc = match document(src) {
         Result.Ok(doc) => doc,
@@ -264,16 +388,33 @@ fn dispatch<H: Handler>(handler: &mut H, src: str): Option<Response> {
 }
 
 /// A bounded in-flight request table. Replies can arrive out of order.
+/// ```
+/// # use jsonrpc
+/// let mut client = jsonrpc.Client.new()
+/// let _ = client.call("status", Option.None).unwrap()
+/// assert_eq(client.pending_count(), 1)
+/// ```
 struct Client {
     priv pending: Map<String, String>,
     priv next_id: u64,
 }
 
 Client {
+    /// Starts a client with no pending requests.
+    /// ```
+    /// # use jsonrpc
+    /// assert_eq(jsonrpc.Client.new().pending_count(), 0)
+    /// ```
     fn new(): Client {
         Client { pending: Map<String, String>.new(), next_id: 0 }
     }
 
+    /// Allocates a new ID and marks the request pending.
+    /// ```
+    /// # use jsonrpc
+    /// let mut client = jsonrpc.Client.new()
+    /// assert(client.call("status", Option.None).unwrap().id.is_some())
+    /// ```
     fn call(&mut self, method: str, params: Option<Value>): Result<Request, Error> {
         checked_params(&params)?
         if self.pending.len() >= MAX_PENDING || self.next_id == u64.MAX {
@@ -285,11 +426,26 @@ Client {
         Result.Ok(Request { method: method.to_string(), params, id: Option.Some(Id.Text(key)) })
     }
 
+    /// Creates a notification without allocating a pending ID.
+    /// ```
+    /// # use jsonrpc
+    /// let client = jsonrpc.Client.new()
+    /// assert(client.notify("update", Option.None).unwrap().id.is_none())
+    /// ```
     fn notify(&self, method: str, params: Option<Value>): Result<Request, Error> {
         checked_params(&params)?
         Result.Ok(Request { method: method.to_string(), params, id: Option.None })
     }
 
+    /// Matches a response ID, removes it and returns the original method.
+    /// ```
+    /// # use jsonrpc
+    /// # use json
+    /// let mut client = jsonrpc.Client.new()
+    /// let item = client.call("status", Option.None).unwrap()
+    /// let reply = jsonrpc.Response { id: item.id.unwrap(), outcome: Result.Ok(json.Value.Null) }
+    /// assert_eq(client.accept(&reply).unwrap().as_str(), "status")
+    /// ```
     fn accept(&mut self, response: &Response): Result<String, Error> {
         match response.id {
             Id.Text(key) => Result.Ok(self.pending.remove(&key) orelse return Result.Err(Error.UnknownId)),
@@ -297,6 +453,13 @@ Client {
         }
     }
 
+    /// Removes an unsent or abandoned request without involving the peer.
+    /// ```
+    /// # use jsonrpc
+    /// let mut client = jsonrpc.Client.new()
+    /// let request = client.call("status", Option.None).unwrap()
+    /// assert(client.cancel(&request.id.unwrap()))
+    /// ```
     fn cancel(&mut self, id: &Id): bool {
         match *id {
             Id.Text(key) => self.pending.remove(&key).is_some(),
@@ -304,6 +467,12 @@ Client {
         }
     }
 
+    /// Reports the number of unacknowledged calls.
+    /// ```
+    /// # use jsonrpc
+    /// let client = jsonrpc.Client.new()
+    /// assert_eq(client.pending_count(), 0)
+    /// ```
     fn pending_count(&self): usize {
         self.pending.len()
     }
@@ -311,22 +480,48 @@ Client {
 
 /// Framed receiver over a caller-provided stream. Reuse this reader for
 /// successive messages; discard it after a framing error.
+/// ```
+/// # use jsonrpc
+/// # use jsonrpc.FramedReader
+/// let mut input = FramedReader<Cursor>.new(Cursor.empty())
+/// assert(input.next().unwrap().is_none())
+/// ```
 struct FramedReader<R> {
     priv inner: BufReader<R>,
     priv max_frame: usize,
 }
 
 FramedReader<R> where R: Read {
+    /// Wraps a reader and caps the size of each message.
+    /// ```
+    /// # use jsonrpc
+    /// # use jsonrpc.FramedReader
+    /// let mut input = FramedReader<Cursor>.new(Cursor.from_text("Content-Length: 4\r\n\r\nnull"), 4)
+    /// assert_eq(input.next().unwrap().unwrap().as_str(), "null")
+    /// ```
     fn new(reader: R, max_frame: usize = MAX_FRAME): FramedReader<R> {
         FramedReader { inner: BufReader.new(reader), max_frame: max_frame.min(MAX_FRAME) }
     }
 
+    /// Reads one complete message, or None after clean EOF.
+    /// ```
+    /// # use jsonrpc
+    /// # use jsonrpc.FramedReader
+    /// let mut input = FramedReader<Cursor>.new(Cursor.from_text("Content-Length: 1\r\n\r\n0"))
+    /// assert_eq(input.next().unwrap().unwrap().as_str(), "0")
+    /// assert(input.next().unwrap().is_none())
+    /// ```
     fn next(&mut self): Result<Option<String>, Error> {
         read_frame(&mut self.inner, self.max_frame)
     }
 }
 
 /// Read exactly one frame without consuming bytes from the next message.
+/// ```
+/// # use jsonrpc
+/// let mut input = Cursor.from_text("Content-Length: 4\r\n\r\nnull")
+/// assert_eq(jsonrpc.read_frame(&mut input).unwrap().unwrap().as_str(), "null")
+/// ```
 fn read_frame<R: Read>(reader: &mut R, limit: usize = MAX_FRAME): Result<Option<String>, Error> {
     let limit = limit.min(MAX_FRAME)
     let mut header = List<u8>.with_capacity(96)
@@ -413,6 +608,13 @@ priv fn content_length(header: [u8], limit: usize): Result<usize, Error> {
     }
 }
 
+/// Writes and flushes a message prefixed by its UTF-8 byte length.
+/// ```
+/// # use jsonrpc
+/// let mut output = Cursor.empty()
+/// jsonrpc.write_frame(&mut output, "null").unwrap()
+/// assert_eq(output.get_ref().len(), 25)
+/// ```
 fn write_frame<W: Write>(writer: &mut W, payload: str): Result<(), Error> {
     if payload.len() == 0 {
         return Result.Err(Error.InvalidFrame)
@@ -428,6 +630,22 @@ fn write_frame<W: Write>(writer: &mut W, payload: str): Result<(), Error> {
 
 /// Drives a framed server until its input closes. The caller supplies
 /// transport deadlines, routing/authentication, and the stream lifetime.
+/// ```
+/// # use jsonrpc
+/// # use json.Value
+/// # use jsonrpc.FramedReader
+/// struct NoMethods {}
+/// NoMethods : jsonrpc.Handler {
+///     fn call(&mut self, method: str, params: Option<Value>): Result<Value, jsonrpc.RpcError> {
+///         Result.Err(jsonrpc.RpcError.new(jsonrpc.METHOD_NOT_FOUND, "Method not found"))
+///     }
+/// }
+/// let mut service = NoMethods {}
+/// let mut input = FramedReader<Cursor>.new(Cursor.empty())
+/// let mut output = Cursor.empty()
+/// jsonrpc.serve(&mut input, &mut output, &mut service).unwrap()
+/// assert(output.get_ref().is_empty())
+/// ```
 fn serve<R: Read, W: Write, H: Handler>(reader: &mut FramedReader<R>, writer: &mut W, handler: &mut H): Result<
     (),
     Error,
@@ -442,6 +660,19 @@ fn serve<R: Read, W: Write, H: Handler>(reader: &mut FramedReader<R>, writer: &m
 }
 
 /// Dispatches messages over a full-duplex stream such as a TCP connection.
+/// ```
+/// # use jsonrpc
+/// # use json.Value
+/// struct NoMethods {}
+/// NoMethods : jsonrpc.Handler {
+///     fn call(&mut self, method: str, params: Option<Value>): Result<Value, jsonrpc.RpcError> {
+///         Result.Err(jsonrpc.RpcError.new(jsonrpc.METHOD_NOT_FOUND, "Method not found"))
+///     }
+/// }
+/// let mut service = NoMethods {}
+/// let mut stream = Cursor.empty()
+/// jsonrpc.serve_stream(&mut stream, &mut service).unwrap()
+/// ```
 fn serve_stream<S: Read + Write, H: Handler>(stream: &mut S, handler: &mut H): Result<(), Error> {
     while let Option.Some(payload) = read_frame(stream)? {
         if let Option.Some(response) = dispatch(handler, payload.as_str()) {

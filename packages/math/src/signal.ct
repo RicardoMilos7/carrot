@@ -1,16 +1,39 @@
 //! Streaming statistics and bounded one-dimensional signal operations.
 
 /// Neumaier's compensated variant of Kahan summation.
+///
+/// ```
+/// use math
+/// let mut sum = math.CompensatedSum.new()
+/// sum.push(1.0e16)
+/// sum.push(1.0)
+/// sum.push(-1.0e16)
+/// assert_eq(sum.total(), 1.0)
+/// ```
 struct CompensatedSum : Copy, Clone {
     priv sum: f64,
     priv correction: f64,
 }
 
 CompensatedSum {
+    /// Start an empty compensated accumulator.
+    ///
+    /// ```
+    /// use math
+    /// assert_eq(math.CompensatedSum.new().total(), 0.0)
+    /// ```
     fn new(): CompensatedSum {
         CompensatedSum { sum: 0.0, correction: 0.0 }
     }
 
+    /// Add a finite sample while tracking its rounded-off contribution.
+    ///
+    /// ```
+    /// use math
+    /// let mut sum = math.CompensatedSum.new()
+    /// sum.push(2.0)
+    /// assert_eq(sum.total(), 2.0)
+    /// ```
     fn push(&mut self, value: f64) {
         let combined = self.sum + value
         let lost = if self.sum.abs() >= value.abs() {
@@ -22,12 +45,28 @@ CompensatedSum {
         self.sum = combined
     }
 
+    /// Read the compensated total without changing it.
+    ///
+    /// ```
+    /// use math
+    /// let mut sum = math.CompensatedSum.new()
+    /// sum.push(1.0)
+    /// sum.push(2.0)
+    /// assert_eq(sum.total(), 3.0)
+    /// ```
     fn total(&self): f64 {
         self.sum + self.correction
     }
 }
 
 /// Welford accumulator for sample and population variance.
+///
+/// ```
+/// use math
+/// let mut m = math.OnlineMoments.new()
+/// assert(m.push(8.0))
+/// assert_eq(m.count, 1)
+/// ```
 struct OnlineMoments : Copy, Clone {
     count: u64,
     priv average: f64,
@@ -35,11 +74,24 @@ struct OnlineMoments : Copy, Clone {
 }
 
 OnlineMoments {
+    /// Start an accumulator without samples.
+    ///
+    /// ```
+    /// use math
+    /// assert(math.OnlineMoments.new().mean().is_none())
+    /// ```
     fn new(): OnlineMoments {
         OnlineMoments { count: 0, average: 0.0, m2: 0.0 }
     }
 
     /// Reject nonfinite or overflowing samples without changing this accumulator.
+    ///
+    /// ```
+    /// use math
+    /// let mut m = math.OnlineMoments.new()
+    /// assert(m.push(8.0))
+    /// assert_eq(m.count, 1)
+    /// ```
     fn push(&mut self, value: f64): bool {
         if !value.is_finite() || self.count == u64.MAX {
             return false
@@ -57,6 +109,14 @@ OnlineMoments {
         true
     }
 
+    /// Read the mean, or None before any sample.
+    ///
+    /// ```
+    /// use math
+    /// let mut m = math.OnlineMoments.new()
+    /// assert(m.push(8.0))
+    /// assert_eq(m.mean().unwrap(), 8.0)
+    /// ```
     fn mean(&self): Option<f64> {
         if self.count == 0 {
             Option.None
@@ -65,6 +125,15 @@ OnlineMoments {
         }
     }
 
+    /// Read population or sample variance, given enough points.
+    ///
+    /// ```
+    /// use math
+    /// let mut m = math.OnlineMoments.new()
+    /// assert(m.push(1.0))
+    /// assert(m.push(3.0))
+    /// assert_eq(m.variance(sample: true).unwrap(), 2.0)
+    /// ```
     fn variance(&self, sample: bool = false): Option<f64> {
         let offset: u64 = if sample { 1 } else { 0 }
         if self.count > offset {
@@ -75,6 +144,14 @@ OnlineMoments {
     }
 }
 
+/// Regular-bin counts and separate out-of-range counts.
+///
+/// ```
+/// use math
+/// let x = [0.0, 0.5, 1.0]
+/// let h = math.histogram(x[0..3], 0.0, 1.0, 2).unwrap()
+/// assert_eq(h.above, 0)
+/// ```
 struct Histogram {
     bins: List<usize>,
     below: usize,
@@ -82,6 +159,13 @@ struct Histogram {
 }
 
 /// Equal-width bins in [low, high], with high included in the last bin.
+///
+/// ```
+/// use math
+/// let x = [0.0, 0.5, 1.0]
+/// let h = math.histogram(x[0..3], 0.0, 1.0, 2).unwrap()
+/// assert_eq(h.bins[1], 2)
+/// ```
 fn histogram(values: [f64], low: f64, high: f64, bins: usize): Option<Histogram> {
     let width = high - low
     if bins == 0 || bins > 1048576 || width <= 0.0 || !width.is_finite() {
@@ -107,6 +191,15 @@ fn histogram(values: [f64], low: f64, high: f64, bins: usize): Option<Histogram>
     Option.Some(result)
 }
 
+/// The slope, intercept and coefficient of determination of a line.
+///
+/// ```
+/// use math
+/// let x = [1.0, 2.0, 3.0]
+/// let y = [2.0, 4.0, 6.0]
+/// let fit = math.linear_fit(x[0..3], y[0..3]).unwrap()
+/// assert((fit.r_squared - 1.0).abs() < 1e-12)
+/// ```
 struct LinearFit : Copy, Clone {
     slope: f64,
     intercept: f64,
@@ -115,6 +208,14 @@ struct LinearFit : Copy, Clone {
 }
 
 /// Least-squares fit, with online centered products. None for invalid input or singular x.
+///
+/// ```
+/// use math
+/// let x = [1.0, 2.0, 3.0]
+/// let y = [2.0, 4.0, 6.0]
+/// let fit = math.linear_fit(x[0..3], y[0..3]).unwrap()
+/// assert_eq(fit.slope, 2.0)
+/// ```
 fn linear_fit(xs: [f64], ys: [f64]): Option<LinearFit> {
     if xs.len() != ys.len() || xs.len() < 2 {
         return Option.None
@@ -151,36 +252,84 @@ fn linear_fit(xs: [f64], ys: [f64]): Option<LinearFit> {
     Option.Some(LinearFit { slope, intercept, r_squared: r * r })
 }
 
+/// A real and imaginary binary64 pair.
+///
+/// ```
+/// use math
+/// assert_eq(math.Complex.new(3.0, 4.0).im, 4.0)
+/// ```
 struct Complex : Copy, Clone, Eq, Debug {
     re: f64,
     im: f64,
 }
 
 Complex {
+    /// Construct from the real and imaginary coordinates.
+    ///
+    /// ```
+    /// use math
+    /// assert_eq(math.Complex.new(3.0, 4.0).re, 3.0)
+    /// ```
     fn new(re: f64, im: f64): Complex {
         Complex { re, im }
     }
+    /// Negate only the imaginary part.
+    ///
+    /// ```
+    /// use math
+    /// assert_eq(math.Complex.new(3.0, 4.0).conjugate().im, -4.0)
+    /// ```
     fn conjugate(&self): Complex {
         Complex { re: self.re, im: -self.im }
     }
+    /// Scale both components by a real factor.
+    ///
+    /// ```
+    /// use math
+    /// assert_eq(math.Complex.new(3.0, 4.0).scale(2.0).im, 8.0)
+    /// ```
     fn scale(&self, factor: f64): Complex {
         Complex { re: self.re * factor, im: self.im * factor }
     }
 }
 
 Complex : Add {
+    /// Add the corresponding parts.
+    ///
+    /// ```
+    /// use math
+    /// let x = math.Complex.new(2.0, 3.0)
+    /// let y = math.Complex.new(1.0, 2.0)
+    /// assert_eq((x + y).im, 5.0)
+    /// ```
     fn add(&self, rhs: &Complex): Complex {
         Complex { re: self.re + rhs.re, im: self.im + rhs.im }
     }
 }
 
 Complex : Sub {
+    /// Subtract the corresponding parts.
+    ///
+    /// ```
+    /// use math
+    /// let x = math.Complex.new(2.0, 3.0)
+    /// let y = math.Complex.new(1.0, 2.0)
+    /// assert_eq((x - y).im, 1.0)
+    /// ```
     fn sub(&self, rhs: &Complex): Complex {
         Complex { re: self.re - rhs.re, im: self.im - rhs.im }
     }
 }
 
 Complex : Mul {
+    /// Multiply complex values.
+    ///
+    /// ```
+    /// use math
+    /// let x = math.Complex.new(2.0, 3.0)
+    /// let y = math.Complex.new(1.0, 2.0)
+    /// assert_eq((x * y).im, 7.0)
+    /// ```
     fn mul(&self, rhs: &Complex): Complex {
         Complex { re: self.re * rhs.re - self.im * rhs.im, im: self.re * rhs.im + self.im * rhs.re }
     }
@@ -316,6 +465,13 @@ priv fn forward(values: [Complex]): List<Complex> {
 
 /// Natural-order DFT. Forward is unscaled; inverse divides by length.
 /// Powers of two take radix-2; mixed lengths factor 2/3/5/7 with a Bluestein fallback.
+///
+/// ```
+/// use math
+/// let line = [math.Complex.new(1.0, 0.0), math.Complex.new(2.0, 0.0)]
+/// let spectrum = math.fft(line[0..2]).unwrap()
+/// assert_eq(spectrum[0].re, 3.0)
+/// ```
 fn fft(values: [Complex], inverse: bool = false): Option<List<Complex>> {
     let n = values.len()
     if n == 0 || n > MAX_FFT {
@@ -342,6 +498,12 @@ fn fft(values: [Complex], inverse: bool = false): Option<List<Complex>> {
 }
 
 /// A real signal's nonredundant bins, including DC and (for even length) Nyquist.
+///
+/// ```
+/// use math
+/// let x = [1.0, 2.0, 3.0, 4.0]
+/// assert_eq(math.real_fft(x[0..4]).unwrap().len(), 3)
+/// ```
 fn real_fft(values: [f64]): Option<List<Complex>> {
     let n = values.len()
     if n == 0 || n > MAX_FFT {
@@ -357,6 +519,14 @@ fn real_fft(values: [f64]): Option<List<Complex>> {
 }
 
 /// FFT-based linear convolution, without circular wrap. Empty inputs yield an empty result.
+///
+/// ```
+/// use math
+/// let x = [1.0, 2.0]
+/// let y = [3.0]
+/// let z = math.convolution(x[0..2], y[0..1]).unwrap()
+/// assert((z[1] - 6.0).abs() < 1e-12)
+/// ```
 fn convolution(left: [f64], right: [f64]): Option<List<f64>> {
     if left.is_empty() || right.is_empty() {
         return Option.Some(List<f64>.new())
@@ -399,6 +569,12 @@ fn convolution(left: [f64], right: [f64]): Option<List<f64>> {
     Option.Some(result)
 }
 
+/// Symmetric signal window families.
+///
+/// ```
+/// use math
+/// assert_eq(math.window(math.Window.Hann, 3).unwrap()[1], 1.0)
+/// ```
 enum Window : Copy, Clone {
     Rectangular,
     Hann,
@@ -407,6 +583,11 @@ enum Window : Copy, Clone {
 }
 
 /// Symmetric (not periodic) windows for finite records. Length 1 gives 1.
+///
+/// ```
+/// use math
+/// assert_eq(math.window(math.Window.Rectangular, 3).unwrap()[0], 1.0)
+/// ```
 fn window(kind: Window, n: usize): Option<List<f64>> {
     if n > MAX_FFT {
         return Option.None

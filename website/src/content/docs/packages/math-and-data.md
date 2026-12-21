@@ -42,5 +42,11 @@ fn main() {
 - [`probabilistic`](/api/probabilistic/index.html) — trade exact counts for bounded, mergeable sketches.
 - [`geo`](/api/geo/index.html) — measure geographic distances, encode geohashes, and project coordinates.
 
+- [`geometry`](/api/geometry/index.html) — query geometry or index items spatially.
+- [`color`](/api/color/index.html) — convert color spaces, parse CSS colors, and measure contrast.
+- [`dataframe`](/api/dataframe/index.html) — select, filter, group, and join typed nullable columns.
+- [`blas`](/api/blas/index.html) — use an installed BLAS/LAPACK backend for supported dense operations.
+  Consult the API and package README for backend-specific support.
+
 Use the [benchmarking guide](/packages/benchmarks/) to compare an optimization with a representative input, rather than
 assuming a different numeric type or data structure will make the whole program faster.

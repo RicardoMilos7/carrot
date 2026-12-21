@@ -32,7 +32,7 @@ Use a verified TCP/TLS stream where confidentiality is required.
   A protocol error terminates the transport instead of resynchronizing
   untrusted bytes.
 
-Run the fixture-driven TCP and WebSocket broker exchanges, v5 properties and
+Run the fixture-driven TCP, TLS and WebSocket broker exchanges, v5 properties and
 QoS 2, v3.1.1 session replay, and negative framing tests:
 
 ```sh

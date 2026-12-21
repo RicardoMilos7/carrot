@@ -190,6 +190,12 @@ priv fn dial(addr: str, timeout: Duration): Result<TcpStream, EmailError> {
     Result.Ok(tcp)
 }
 
+/// Authentication mechanisms supported on a verified TLS session.
+/// ```
+/// # use email
+/// let mechanism = email.AuthMechanism.Xoauth2
+/// assert_eq(mechanism, email.AuthMechanism.Xoauth2)
+/// ```
 enum AuthMechanism : Copy, Clone, Eq, Debug {
     Plain,
     Login,
@@ -198,6 +204,13 @@ enum AuthMechanism : Copy, Clone, Eq, Debug {
 
 /// One explicit SMTP session. A transport/protocol failure makes it unusable;
 /// connect again rather than silently retrying delivery.
+/// ```
+/// # use email
+/// let mut server = email.TestServer.start().unwrap()
+/// let mut smtp = email.Smtp.connect_loopback(server.port, "app.example").unwrap()
+/// smtp.quit().unwrap()
+/// assert(server.finish().unwrap().is_empty())
+/// ```
 struct Smtp {
     priv stream: Transport,
     priv extensions: Capabilities,
@@ -208,6 +221,19 @@ struct Smtp {
 Smtp {
     /// Connects using implicit TLS. The caller must provide a TLS config that
     /// verifies server identity; the hostname is not inferred from the address.
+    /// ```
+    /// # use email
+    /// # use tls.ClientConfig
+    /// fn open_verified(addr: str, host: str, cfg: &ClientConfig): Result<email.Smtp, email.EmailError> {
+    ///     email.Smtp.connect_tls(addr, host, "app.example", cfg)
+    /// }
+    /// let mut config = ClientConfig.new().unwrap()
+    /// config.insecure_skip_verify()
+    /// assert(match open_verified("127.0.0.1:1", "localhost", &config) {
+    ///     Result.Err(email.EmailError.Insecure) => true,
+    ///     _ => false,
+    /// })
+    /// ```
     fn connect_tls(
         addr: str,
         server_name: str,
@@ -234,6 +260,18 @@ Smtp {
 
     /// Requires successful STARTTLS and a fresh EHLO inside the verified tunnel.
     /// This does not fall back to plaintext if an intermediary hides STARTTLS.
+    /// ```
+    /// # use email
+    /// # use tls.ClientConfig
+    /// let server = email.TestServer.start(false, false).unwrap()
+    /// let address = format("127.0.0.1:{}", server.port)
+    /// let config = ClientConfig.new().unwrap()
+    /// assert(match email.Smtp.connect_starttls(address.as_str(), "localhost", "app.example", &config) {
+    ///     Result.Err(email.EmailError.Unsupported) => true,
+    ///     _ => false,
+    /// })
+    /// drop(server)
+    /// ```
     fn connect_starttls(
         addr: str,
         server_name: str,
@@ -265,6 +303,13 @@ Smtp {
 
     /// Opens a plaintext loopback test session. Authentication is disabled
     /// here, even if a test server claims to offer it.
+    /// ```
+    /// # use email
+    /// let mut server = email.TestServer.start().unwrap()
+    /// let mut smtp = email.Smtp.connect_loopback(server.port, "app.example").unwrap()
+    /// smtp.quit().unwrap()
+    /// assert(server.finish().unwrap().is_empty())
+    /// ```
     fn connect_loopback(port: u16, identity: str, timeout: Duration = Duration.from_secs(2)): Result<Smtp, EmailError> {
         let addr = format("127.0.0.1:{port}")
         let mut tcp = dial(addr.as_str(), timeout)?
@@ -280,6 +325,15 @@ Smtp {
         )
     }
 
+    /// Runs the requested advertised authentication mechanism only on verified TLS.
+    /// ```
+    /// # use email
+    /// let mut server = email.TestServer.start().unwrap()
+    /// let mut smtp = email.Smtp.connect_loopback(server.port, "app.example").unwrap()
+    /// assert(smtp.authenticate(email.AuthMechanism.Plain, "user", "fixture").is_err())
+    /// smtp.quit().unwrap()
+    /// assert(server.finish().unwrap().is_empty())
+    /// ```
     fn authenticate(&mut self, mechanism: AuthMechanism, user: str, credential: str): Result<(), EmailError> {
         if !self.secure {
             return Result.Err(EmailError.Insecure)
@@ -354,6 +408,20 @@ Smtp {
 
     /// Submits one message to the SMTP peer. A successful response means
     /// accepted by that peer, not delivered. The application chooses retries.
+    /// ```
+    /// # use email
+    /// # use datetime.OffsetDateTime
+    /// let mut server = email.TestServer.start().unwrap()
+    /// let mut smtp = email.Smtp.connect_loopback(server.port, "app.example").unwrap()
+    /// let sender = email.Mailbox.parse("ana@example.test").unwrap()
+    /// let mut mail = email.Message.new(sender, "Status", "Ready").unwrap()
+    /// mail.add_to(email.Mailbox.parse("dev@example.test").unwrap()).unwrap()
+    /// let date = OffsetDateTime.from_unix_timestamp(0, 0).unwrap()
+    /// smtp.send(&mail, date).unwrap()
+    /// smtp.quit().unwrap()
+    /// let accepted = server.finish().unwrap()
+    /// assert_eq(accepted.len(), 1)
+    /// ```
     fn send(&mut self, message: &Message, date: OffsetDateTime): Result<(), EmailError> {
         if !self.usable {
             return Result.Err(EmailError.Protocol)
@@ -402,6 +470,14 @@ Smtp {
         Result.Ok(())
     }
 
+    /// Ends the SMTP session with QUIT and accepts no further commands.
+    /// ```
+    /// # use email
+    /// let mut server = email.TestServer.start().unwrap()
+    /// let mut smtp = email.Smtp.connect_loopback(server.port, "app.example").unwrap()
+    /// smtp.quit().unwrap()
+    /// assert(server.finish().unwrap().is_empty())
+    /// ```
     fn quit(&mut self): Result<(), EmailError> {
         if !self.usable {
             return Result.Err(EmailError.Protocol)
@@ -447,6 +523,22 @@ priv fn write_data<W: Write>(stream: &mut W, data: str): Result<(), EmailError> 
 priv use std.net.TcpListener
 priv use std.thread.{Thread, spawn}
 
+/// One message accepted by the in-process test fixture.
+/// ```
+/// # use email
+/// # use datetime.OffsetDateTime
+/// let mut server = email.TestServer.start().unwrap()
+/// let mut smtp = email.Smtp.connect_loopback(server.port, "app.example").unwrap()
+/// let sender = email.Mailbox.parse("ana@example.test").unwrap()
+/// let mut mail = email.Message.new(sender, "Status", "Ready").unwrap()
+/// mail.add_to(email.Mailbox.parse("dev@example.test").unwrap()).unwrap()
+/// let date = OffsetDateTime.from_unix_timestamp(0, 0).unwrap()
+/// smtp.send(&mail, date).unwrap()
+/// smtp.quit().unwrap()
+/// let accepted = server.finish().unwrap()
+/// assert_eq(accepted.len(), 1)
+/// assert_eq(accepted[0].recipients.len(), 1)
+/// ```
 struct CapturedMessage {
     sender: String,
     recipients: List<String>,
@@ -455,12 +547,27 @@ struct CapturedMessage {
 
 /// Single-connection loopback fixture. It never authenticates, stores files,
 /// resolves MX records, or relays mail to another server.
+/// ```
+/// # use email
+/// let mut server = email.TestServer.start().unwrap()
+/// let mut smtp = email.Smtp.connect_loopback(server.port, "app.example").unwrap()
+/// smtp.quit().unwrap()
+/// assert(server.finish().unwrap().is_empty())
+/// ```
 struct TestServer {
     port: u16,
     priv worker: Option<Thread<Result<List<CapturedMessage>, EmailError>>>,
 }
 
 TestServer {
+    /// Binds one ephemeral loopback port and starts a test SMTP session.
+    /// ```
+    /// # use email
+    /// let mut server = email.TestServer.start().unwrap()
+    /// let mut smtp = email.Smtp.connect_loopback(server.port, "app.example").unwrap()
+    /// smtp.quit().unwrap()
+    /// assert(server.finish().unwrap().is_empty())
+    /// ```
     fn start(pipeline: bool = true, smtp_utf8: bool = true): Result<TestServer, EmailError> {
         let listener = TcpListener.bind("127.0.0.1:0").map_err(|why| EmailError.Io(why))?
         let port = listener.local_addr().map_err(|why| EmailError.Io(why))?.port()
@@ -469,6 +576,21 @@ TestServer {
     }
 
     /// Waits for the client to quit; returns the messages accepted by the fixture.
+    /// ```
+    /// # use email
+    /// # use datetime.OffsetDateTime
+    /// let mut server = email.TestServer.start().unwrap()
+    /// let mut smtp = email.Smtp.connect_loopback(server.port, "app.example").unwrap()
+    /// let sender = email.Mailbox.parse("ana@example.test").unwrap()
+    /// let mut mail = email.Message.new(sender, "Status", "Ready").unwrap()
+    /// mail.add_to(email.Mailbox.parse("dev@example.test").unwrap()).unwrap()
+    /// let date = OffsetDateTime.from_unix_timestamp(0, 0).unwrap()
+    /// smtp.send(&mail, date).unwrap()
+    /// smtp.quit().unwrap()
+    /// let accepted = server.finish().unwrap()
+    /// assert_eq(accepted.len(), 1)
+    /// assert(accepted[0].wire.contains("Subject: Status"))
+    /// ```
     fn finish(&mut self): Result<List<CapturedMessage>, EmailError> {
         let worker = self.worker.take() orelse return Result.Err(EmailError.Protocol)
         worker.join()
@@ -476,6 +598,12 @@ TestServer {
 }
 
 TestServer : Drop {
+    /// Wakes and joins the loopback fixture if it was not finished.
+    /// ```
+    /// # use email
+    /// let server = email.TestServer.start().unwrap()
+    /// drop(server)
+    /// ```
     fn drop(&mut self) {
         if let Option.Some(worker) = self.worker.take() {
             // If no client ever connected, wake the pending accept before

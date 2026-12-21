@@ -2,10 +2,20 @@
 
 priv use std.io.IoError
 
+/// Maximum supported MQTT control-packet body in bytes.
+/// ```
+/// # use mqtt
+/// assert_eq(mqtt.MAX_PACKET, 1048576)
+/// ```
 const MAX_PACKET: usize = 1048576
 priv const MAX_VAR: usize = 268435455
 priv const MAX_PROPERTIES: usize = 256
 
+/// A protocol, resource, transport or state failure.
+/// ```
+/// # use mqtt
+/// assert(match mqtt.Publish.new("bad/#", "".as_bytes()) { Result.Err(mqtt.MqttError.Malformed) => true, _ => false })
+/// ```
 error enum MqttError : Debug {
     Malformed "malformed MQTT packet",
     Limit "MQTT size or resource limit exceeded",
@@ -15,10 +25,20 @@ error enum MqttError : Debug {
     Transport(String) "MQTT transport: {0}",
 }
 
+/// Selects MQTT protocol version 3.1.1 or 5.0.
+/// ```
+/// # use mqtt
+/// assert(mqtt.Version.V311 != mqtt.Version.V5)
+/// ```
 enum Version : Copy, Clone, Eq, Debug {
     V311,
     V5,
 }
+/// The three MQTT qualities of message delivery.
+/// ```
+/// # use mqtt
+/// assert_eq(mqtt.Qos.ExactlyOnce.bits(), 2)
+/// ```
 enum Qos : Copy, Clone, Eq, Debug {
     AtMostOnce,
     AtLeastOnce,
@@ -26,6 +46,11 @@ enum Qos : Copy, Clone, Eq, Debug {
 }
 
 Qos {
+    /// Encodes the QoS as the MQTT two-bit value.
+    /// ```
+    /// # use mqtt
+    /// assert_eq(mqtt.Qos.AtLeastOnce.bits(), 1)
+    /// ```
     fn bits(self): u8 {
         match self {
             Qos.AtMostOnce => 0,
@@ -34,6 +59,12 @@ Qos {
         }
     }
 
+    /// Decodes a QoS value, rejecting the reserved fourth combination.
+    /// ```
+    /// # use mqtt
+    /// assert(mqtt.Qos.from_bits(3).is_err())
+    /// assert_eq(mqtt.Qos.from_bits(0).unwrap(), mqtt.Qos.AtMostOnce)
+    /// ```
     fn from_bits(value: u8): Result<Qos, MqttError> {
         match value {
             0 => Result.Ok(Qos.AtMostOnce),
@@ -44,6 +75,12 @@ Qos {
     }
 }
 
+/// Supported MQTT 5 topic-alias, peer-capability and diagnostic properties.
+/// ```
+/// # use mqtt
+/// let props = mqtt.Properties.new()
+/// assert(props.reason.is_none())
+/// ```
 struct Properties : Clone, Eq, Debug {
     topic_alias: Option<u16>,
     topic_alias_maximum: Option<u16>,
@@ -57,6 +94,11 @@ struct Properties : Clone, Eq, Debug {
 }
 
 Properties {
+    /// Constructs an empty property set.
+    /// ```
+    /// # use mqtt
+    /// assert(mqtt.Properties.new().user.is_empty())
+    /// ```
     fn new(): Properties {
         Properties {
             topic_alias: Option.None,
@@ -71,6 +113,13 @@ Properties {
         }
     }
 
+    /// Adds one bounded, validated MQTT 5 user-property pair.
+    /// ```
+    /// # use mqtt
+    /// let mut props = mqtt.Properties.new()
+    /// props.add_user("sensor", "north").unwrap()
+    /// assert_eq(props.user[0].1.as_str(), "north")
+    /// ```
     fn add_user(&mut self, key: str, value: str): Result<(), MqttError> {
         if self.user.len() >= 64 {
             return Result.Err(MqttError.Limit)

@@ -1,0 +1,42 @@
+# Thread affinity and NUMA snapshots
+
+Stage 3 issue #1354. This describes the current `affinity` package, not all
+of the proposed scheduler and allocator work.
+
+- **AF1. CPU masks.** A `CoreSet` represents logical IDs 0–4095. The range
+  parser accepts comma-separated decimal IDs and inclusive ranges such as
+  `0-3,8`. Duplicate IDs collapse. Reversed, invalid, and out-of-range values
+  are rejected. `ids()` returns ascending logical IDs, not ordinal positions
+  in an allowed subset.
+- **AF2. Linux calling-thread operations.** `available()` reads the process
+  leader's effective mask; `current_thread()` reads the native caller's
+  mask. Setting an empty mask is an error. The kernel can intersect any
+  nonempty request with its cgroup and online CPU rules; use
+  `current_thread()` to observe the effective result. No task is pinned:
+  a scheduler may move it between native threads.
+- **AF3. Sampling.** Linux `current_cpu()` and `current_node()` are instantaneous
+  scheduler samples, not reservations. NUMA topology uses sysfs, orders nodes
+  by ID, and retains the kernel's distance-column ordering. macOS reports
+  node zero; other unsupported native operations return `Unsupported`.
+- **AF4. Linux allocations.** A `NodeAllocator` requests either a one-node
+  bind or interleave across explicitly chosen nodes. It owns anonymous
+  mappings governed by the selected kernel policy. A constructor probe
+  reports a kernel refusal. A later allocation can return null, and
+  allocation refusal never falls back to another policy. Resize allocates
+  and binds a new region before copying data or freeing the old mapping.
+- **AF5. Win64 behavior.** Group/number maps to `group * 64 + number`.
+  Current-thread queries and setting use group APIs, and a set spanning
+  multiple groups is rejected. Legacy process-wide queries report
+  unsupported for multi-group processes. Legacy node masks do not expose
+  full multi-group membership or a distance matrix. The allocator's
+  Windows policy is advisory preferred-node allocation, not strict binding.
+- **AF6. macOS behavior.** Exposes a synthetic one-node topology and a
+  thread affinity-tag hint. It does not expose hard affinity.
+- **AF7. Not shipped.** Scheduler worker policy and cross-platform topology
+  parity are not implemented.
+
+Verification: `carrot test packages/affinity` runs the sparse-mask fixtures and
+checks actual pinning and restoration on the calling Linux test thread.
+
+The NUMA test samples the allocated page with get_mempolicy when allowed
+and verifies data preservation across a grow operation.

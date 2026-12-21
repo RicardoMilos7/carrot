@@ -140,6 +140,7 @@ priv const SDL_EVENT_SIZE_CHECK: () = if SDL_Event.size() == 128 {} else {
 priv const SDL_EVENT_ALIGN_CHECK: () = if SDL_Event.align() == 8 {} else {
     panic("`SDL_Event` must have alignment 8, as in the C header")
 }
+type SDL_AudioStreamCallback = c fn(CPtr<CVoid>, CPtr<SDL_AudioStream>, i32, i32): ()
 c {
     fn SDL_GetVersion(): i32
     fn SDL_Init(flags: u32): u8
@@ -183,6 +184,14 @@ c {
     fn SDL_PollEvent(event: CPtr<SDL_Event>): u8
     fn SDL_PushEvent(event: CPtr<SDL_Event>): u8
     fn SDL_RegisterEvents(count: i32): u32
+    fn SDL_OpenAudioDeviceStream(
+        device: u32,
+        spec: CPtr<SDL_AudioSpec>,
+        callback: SDL_AudioStreamCallback,
+        userdata: CPtr<CVoid>,
+    ): CPtr<SDL_AudioStream>
+    fn SDL_PauseAudioStreamDevice(stream: CPtr<SDL_AudioStream>): u8
+    fn SDL_ResumeAudioStreamDevice(stream: CPtr<SDL_AudioStream>): u8
     fn SDL_CreateAudioStream(src: CPtr<SDL_AudioSpec>, dst: CPtr<SDL_AudioSpec>): CPtr<SDL_AudioStream>
     fn SDL_PutAudioStreamData(stream: CPtr<SDL_AudioStream>, buf: CPtr<CVoid>, len: i32): u8
     fn SDL_GetAudioStreamData(stream: CPtr<SDL_AudioStream>, buf: CPtr<CVoid>, len: i32): i32

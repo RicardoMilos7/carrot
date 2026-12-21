@@ -83,6 +83,11 @@ SDL_Surface *SDL_LoadBMP(const char *file);
 bool SDL_PollEvent(SDL_Event *event);
 bool SDL_PushEvent(SDL_Event *event);
 uint32_t SDL_RegisterEvents(int count);
+typedef void (*SDL_AudioStreamCallback)(void *, SDL_AudioStream *, int, int);
+SDL_AudioStream *SDL_OpenAudioDeviceStream(uint32_t device, const SDL_AudioSpec *spec,
+                                          SDL_AudioStreamCallback callback, void *userdata);
+bool SDL_PauseAudioStreamDevice(SDL_AudioStream *stream);
+bool SDL_ResumeAudioStreamDevice(SDL_AudioStream *stream);
 SDL_AudioStream *SDL_CreateAudioStream(const SDL_AudioSpec *src, const SDL_AudioSpec *dst);
 bool SDL_PutAudioStreamData(SDL_AudioStream *stream, const void *buf, int len);
 int SDL_GetAudioStreamData(SDL_AudioStream *stream, void *buf, int len);

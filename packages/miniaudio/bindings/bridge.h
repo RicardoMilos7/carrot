@@ -1,0 +1,23 @@
+#ifndef CARROT_MINIAUDIO_BRIDGE_H
+#define CARROT_MINIAUDIO_BRIDGE_H
+#include <stddef.h>
+#include <stdint.h>
+#if defined(_WIN32) && defined(CMA_BUILD_SHARED)
+#define CMA_EXPORT __declspec(dllexport)
+#elif defined(__GNUC__)
+#define CMA_EXPORT __attribute__((visibility("default")))
+#else
+#define CMA_EXPORT
+#endif
+typedef struct cma_player cma_player;
+CMA_EXPORT int32_t cma_abi(void);
+CMA_EXPORT const char *cma_error(int32_t status);
+CMA_EXPORT int32_t cma_decode_f32(const void *source, size_t source_size, uint32_t channels, uint32_t rate,
+                                 float *output, uint64_t capacity_frames, uint64_t *read_frames);
+CMA_EXPORT int32_t cma_encode_wav_f32(const float *pcm, uint64_t frames, uint32_t channels, uint32_t rate,
+                                     uint8_t *output, size_t capacity_bytes, size_t *written_bytes);
+CMA_EXPORT int32_t cma_play_f32(const float *pcm, uint64_t frames, uint32_t channels, uint32_t rate,
+                               uint8_t null_backend, cma_player **output);
+CMA_EXPORT uint64_t cma_frames_played(const cma_player *player);
+CMA_EXPORT void cma_player_close(cma_player *player);
+#endif

@@ -10,6 +10,20 @@ priv use websocket.{Message, WebSocket, WsConfig, connect_with_config}
 priv use wire.{MAX_PACKET, MqttError}
 
 /// Opens a plain TCP transport with explicit connection and I/O deadlines.
+/// ```
+/// # use mqtt
+/// # use std.net.TcpListener
+/// # use std.thread.spawn
+/// let server = TcpListener.bind("127.0.0.1:0").unwrap()
+/// let addr = server.local_addr().unwrap().to_string()
+/// let peer = spawn(|| {
+///     let (mut client, _) = server.accept().unwrap()
+///     client.write_text("ok").unwrap()
+/// })
+/// let mut stream = mqtt.tcp(addr.as_str()).unwrap()
+/// assert_eq(stream.read_to_string().unwrap().as_str(), "ok")
+/// peer.join()
+/// ```
 fn tcp(addr: str, timeout: Duration = Duration.from_secs(10)): Result<TcpStream, MqttError> {
     let mut stream = TcpStream.connect_timeout(addr, timeout).map_err(|why| MqttError.Io(why))?
     stream.set_read_timeout(Option.Some(timeout))
@@ -18,6 +32,13 @@ fn tcp(addr: str, timeout: Duration = Duration.from_secs(10)): Result<TcpStream,
 }
 
 /// Opens a TLS transport. Insecure TLS client configurations are refused.
+/// ```
+/// # use mqtt
+/// # use tls.ClientConfig
+/// let mut config = ClientConfig.new().unwrap()
+/// config.insecure_skip_verify()
+/// assert(mqtt.tls_tcp("127.0.0.1:1", "localhost", &config).is_err())
+/// ```
 fn tls_tcp(addr: str, server_name: str, config: &ClientConfig, timeout: Duration = Duration.from_secs(10)): Result<
     TlsStream,
     MqttError,
@@ -31,6 +52,29 @@ fn tls_tcp(addr: str, server_name: str, config: &ClientConfig, timeout: Duration
 
 /// Turns MQTT WebSocket binary messages into a byte stream without assuming
 /// that a frame boundary is an MQTT packet boundary.
+/// ```
+/// # use mqtt.WsTransport
+/// # use websocket.{Message, WsConfig, WsServer}
+/// # use std.thread.spawn
+/// # use std.time.Duration
+/// # let server = WsServer.bind("127.0.0.1:0").unwrap()
+/// # let address = server.local_addr()
+/// # let peer = spawn(|| {
+/// #     let mut config = WsConfig.default()
+/// #     config.protocols.push("mqtt".to_string())
+/// #     config.read_timeout = Option.Some(Duration.from_millis(1500))
+/// #     let mut socket = server.accept_with_config(config).unwrap()
+/// #     socket.send_binary("fixture".as_bytes()).unwrap()
+/// #     let value = socket.recv().unwrap()
+/// #     assert(match value { Message.Binary(bytes) => bytes == "ping".as_bytes().to_list(), _ => false })
+/// # })
+/// let mut wire = WsTransport.open(format("ws://{address}/mqtt").as_str()).unwrap()
+/// let mut incoming = List<u8>.new()
+/// assert_eq(wire.read(&mut incoming, 7).unwrap(), 7)
+/// wire.write_all("ping".as_bytes()).unwrap()
+/// wire.flush().unwrap()
+/// peer.join()
+/// ```
 struct WsTransport {
     priv socket: WebSocket,
     priv buffered: List<u8>,
@@ -38,6 +82,30 @@ struct WsTransport {
 }
 
 WsTransport {
+    /// Opens a WebSocket and requires the peer to negotiate the MQTT subprotocol.
+    /// ```
+    /// # use mqtt.WsTransport
+    /// # use websocket.{Message, WsConfig, WsServer}
+    /// # use std.thread.spawn
+    /// # use std.time.Duration
+    /// # let server = WsServer.bind("127.0.0.1:0").unwrap()
+    /// # let address = server.local_addr()
+    /// # let peer = spawn(|| {
+    /// #     let mut config = WsConfig.default()
+    /// #     config.protocols.push("mqtt".to_string())
+    /// #     config.read_timeout = Option.Some(Duration.from_millis(1500))
+    /// #     let mut socket = server.accept_with_config(config).unwrap()
+    /// #     socket.send_binary("fixture".as_bytes()).unwrap()
+    /// #     let value = socket.recv().unwrap()
+    /// #     assert(match value { Message.Binary(bytes) => bytes == "ping".as_bytes().to_list(), _ => false })
+    /// # })
+    /// let mut wire = WsTransport.open(format("ws://{address}/mqtt").as_str()).unwrap()
+    /// let mut incoming = List<u8>.new()
+    /// assert_eq(wire.read(&mut incoming, 7).unwrap(), 7)
+    /// wire.write_all("ping".as_bytes()).unwrap()
+    /// wire.flush().unwrap()
+    /// peer.join()
+    /// ```
     fn open(url: str, timeout: Duration = Duration.from_secs(10)): Result<WsTransport, MqttError> {
         let mut config = WsConfig.default()
         config.protocols.push("mqtt".to_string())
@@ -54,6 +122,30 @@ WsTransport {
 }
 
 WsTransport : Read {
+    /// Reads a byte prefix across binary WebSocket message boundaries.
+    /// ```
+    /// # use mqtt.WsTransport
+    /// # use websocket.{Message, WsConfig, WsServer}
+    /// # use std.thread.spawn
+    /// # use std.time.Duration
+    /// # let server = WsServer.bind("127.0.0.1:0").unwrap()
+    /// # let address = server.local_addr()
+    /// # let peer = spawn(|| {
+    /// #     let mut config = WsConfig.default()
+    /// #     config.protocols.push("mqtt".to_string())
+    /// #     config.read_timeout = Option.Some(Duration.from_millis(1500))
+    /// #     let mut socket = server.accept_with_config(config).unwrap()
+    /// #     socket.send_binary("fixture".as_bytes()).unwrap()
+    /// #     let value = socket.recv().unwrap()
+    /// #     assert(match value { Message.Binary(bytes) => bytes == "ping".as_bytes().to_list(), _ => false })
+    /// # })
+    /// let mut wire = WsTransport.open(format("ws://{address}/mqtt").as_str()).unwrap()
+    /// let mut incoming = List<u8>.new()
+    /// assert_eq(wire.read(&mut incoming, 7).unwrap(), 7)
+    /// wire.write_all("ping".as_bytes()).unwrap()
+    /// wire.flush().unwrap()
+    /// peer.join()
+    /// ```
     fn read(&mut self, out: &mut List<u8>, limit: usize): Result<usize, IoError> {
         if limit == 0 {
             return Result.Ok(0)
@@ -84,6 +176,30 @@ WsTransport : Read {
 }
 
 WsTransport : Write {
+    /// Sends one MQTT byte buffer as a binary WebSocket message.
+    /// ```
+    /// # use mqtt.WsTransport
+    /// # use websocket.{Message, WsConfig, WsServer}
+    /// # use std.thread.spawn
+    /// # use std.time.Duration
+    /// # let server = WsServer.bind("127.0.0.1:0").unwrap()
+    /// # let address = server.local_addr()
+    /// # let peer = spawn(|| {
+    /// #     let mut config = WsConfig.default()
+    /// #     config.protocols.push("mqtt".to_string())
+    /// #     config.read_timeout = Option.Some(Duration.from_millis(1500))
+    /// #     let mut socket = server.accept_with_config(config).unwrap()
+    /// #     socket.send_binary("fixture".as_bytes()).unwrap()
+    /// #     let value = socket.recv().unwrap()
+    /// #     assert(match value { Message.Binary(bytes) => bytes == "ping".as_bytes().to_list(), _ => false })
+    /// # })
+    /// let mut wire = WsTransport.open(format("ws://{address}/mqtt").as_str()).unwrap()
+    /// let mut incoming = List<u8>.new()
+    /// assert_eq(wire.read(&mut incoming, 7).unwrap(), 7)
+    /// wire.write_all("ping".as_bytes()).unwrap()
+    /// wire.flush().unwrap()
+    /// peer.join()
+    /// ```
     fn write(&mut self, bytes: [u8]): Result<usize, IoError> {
         if bytes.len() == 0 {
             return Result.Ok(0)
@@ -95,6 +211,30 @@ WsTransport : Write {
         Result.Ok(bytes.len())
     }
 
+    /// Returns after all previously written WebSocket bytes have been sent.
+    /// ```
+    /// # use mqtt.WsTransport
+    /// # use websocket.{Message, WsConfig, WsServer}
+    /// # use std.thread.spawn
+    /// # use std.time.Duration
+    /// # let server = WsServer.bind("127.0.0.1:0").unwrap()
+    /// # let address = server.local_addr()
+    /// # let peer = spawn(|| {
+    /// #     let mut config = WsConfig.default()
+    /// #     config.protocols.push("mqtt".to_string())
+    /// #     config.read_timeout = Option.Some(Duration.from_millis(1500))
+    /// #     let mut socket = server.accept_with_config(config).unwrap()
+    /// #     socket.send_binary("fixture".as_bytes()).unwrap()
+    /// #     let value = socket.recv().unwrap()
+    /// #     assert(match value { Message.Binary(bytes) => bytes == "ping".as_bytes().to_list(), _ => false })
+    /// # })
+    /// let mut wire = WsTransport.open(format("ws://{address}/mqtt").as_str()).unwrap()
+    /// let mut incoming = List<u8>.new()
+    /// assert_eq(wire.read(&mut incoming, 7).unwrap(), 7)
+    /// wire.write_all("ping".as_bytes()).unwrap()
+    /// wire.flush().unwrap()
+    /// peer.join()
+    /// ```
     fn flush(&mut self): Result<(), IoError> {
         Result.Ok(())
     }

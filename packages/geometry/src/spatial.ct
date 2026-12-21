@@ -19,6 +19,13 @@ priv struct Node {
     children: List<usize>,
 }
 
+/// The ID and Euclidean distance of the selected nearest entry.
+///
+/// ```
+/// use geometry
+/// let n = geometry.Neighbor { id: 4, distance: 1.0 }
+/// assert_eq(n.id, 4)
+/// ```
 struct Neighbor : Copy, Clone, Eq, Debug {
     id: usize,
     distance: f64,
@@ -292,74 +299,257 @@ priv fn build_packed(items: &List<Item>, nodes: &mut List<Node>, ids: List<usize
     level[0]
 }
 
+/// Balanced k-d index for 2D points.
+///
+/// ```
+/// use geometry
+/// assert_eq(geometry.KdTree.new().len(), 0)
+/// ```
 struct KdTree {
     priv index: Index,
 }
+/// Four-way spatial subdivision for points.
+///
+/// ```
+/// use geometry
+/// assert_eq(geometry.Quadtree.new().len(), 0)
+/// ```
 struct Quadtree {
     priv index: Index,
 }
+/// Packed bounding-rectangle index.
+///
+/// ```
+/// use geometry
+/// assert_eq(geometry.RTree.new().len(), 0)
+/// ```
 struct RTree {
     priv index: Index,
 }
 
 KdTree {
+    /// Create an empty index.
+    ///
+    /// ```
+    /// use geometry
+    /// assert_eq(geometry.KdTree.new().len(), 0)
+    /// ```
     fn new(): KdTree {
         KdTree { index: Index.new(Mode.Kd) }
     }
+    /// Register an application ID and its spatial position; reject duplicates.
+    ///
+    /// ```
+    /// use geometry
+    /// let p = geometry.Point2.new(0.0, 0.0)
+    /// let rect = geometry.Rect.new(p, geometry.Point2.new(2.0, 2.0))
+    /// let mut index = geometry.KdTree.new()
+    /// assert(index.insert(5, p))
+    /// ```
     fn insert(&mut self, id: usize, point: Point2): bool {
         self.index.insert(id, Rect { low: point, high: point })
     }
+    /// Remove the entry with this ID if present.
+    ///
+    /// ```
+    /// use geometry
+    /// let p = geometry.Point2.new(0.0, 0.0)
+    /// let rect = geometry.Rect.new(p, geometry.Point2.new(2.0, 2.0))
+    /// let mut index = geometry.KdTree.new()
+    /// assert(index.insert(5, p))
+    /// assert(index.remove(5))
+    /// ```
     fn remove(&mut self, id: usize): bool {
         self.index.remove(id)
     }
+    /// Return sorted IDs intersecting the requested bounds.
+    ///
+    /// ```
+    /// use geometry
+    /// let p = geometry.Point2.new(0.0, 0.0)
+    /// let rect = geometry.Rect.new(p, geometry.Point2.new(2.0, 2.0))
+    /// let mut index = geometry.KdTree.new()
+    /// assert(index.insert(5, p))
+    /// assert_eq(index.range(rect)[0], 5)
+    /// ```
     fn range(&mut self, bounds: Rect): List<usize> {
         self.index.range(bounds)
     }
+    /// Find the closest entry, breaking ties by the lowest ID.
+    ///
+    /// ```
+    /// use geometry
+    /// let p = geometry.Point2.new(0.0, 0.0)
+    /// let rect = geometry.Rect.new(p, geometry.Point2.new(2.0, 2.0))
+    /// let mut index = geometry.KdTree.new()
+    /// assert(index.insert(5, p))
+    /// assert_eq(index.nearest(p).unwrap().id, 5)
+    /// ```
     fn nearest(&mut self, point: Point2): Option<Neighbor> {
         self.index.nearest(point)
     }
+    /// Return the number of registered entries.
+    ///
+    /// ```
+    /// use geometry
+    /// let p = geometry.Point2.new(0.0, 0.0)
+    /// let rect = geometry.Rect.new(p, geometry.Point2.new(2.0, 2.0))
+    /// let mut index = geometry.KdTree.new()
+    /// assert(index.insert(5, p))
+    /// assert_eq(index.len(), 1)
+    /// ```
     fn len(&self): usize {
         self.index.items.len()
     }
 }
 
 Quadtree {
+    /// Create an empty index.
+    ///
+    /// ```
+    /// use geometry
+    /// assert_eq(geometry.Quadtree.new().len(), 0)
+    /// ```
     fn new(): Quadtree {
         Quadtree { index: Index.new(Mode.Quad) }
     }
+    /// Register an application ID and its spatial position; reject duplicates.
+    ///
+    /// ```
+    /// use geometry
+    /// let p = geometry.Point2.new(0.0, 0.0)
+    /// let rect = geometry.Rect.new(p, geometry.Point2.new(2.0, 2.0))
+    /// let mut index = geometry.Quadtree.new()
+    /// assert(index.insert(5, p))
+    /// ```
     fn insert(&mut self, id: usize, point: Point2): bool {
         self.index.insert(id, Rect { low: point, high: point })
     }
+    /// Remove the entry with this ID if present.
+    ///
+    /// ```
+    /// use geometry
+    /// let p = geometry.Point2.new(0.0, 0.0)
+    /// let rect = geometry.Rect.new(p, geometry.Point2.new(2.0, 2.0))
+    /// let mut index = geometry.Quadtree.new()
+    /// assert(index.insert(5, p))
+    /// assert(index.remove(5))
+    /// ```
     fn remove(&mut self, id: usize): bool {
         self.index.remove(id)
     }
+    /// Return sorted IDs intersecting the requested bounds.
+    ///
+    /// ```
+    /// use geometry
+    /// let p = geometry.Point2.new(0.0, 0.0)
+    /// let rect = geometry.Rect.new(p, geometry.Point2.new(2.0, 2.0))
+    /// let mut index = geometry.Quadtree.new()
+    /// assert(index.insert(5, p))
+    /// assert_eq(index.range(rect)[0], 5)
+    /// ```
     fn range(&mut self, bounds: Rect): List<usize> {
         self.index.range(bounds)
     }
+    /// Find the closest entry, breaking ties by the lowest ID.
+    ///
+    /// ```
+    /// use geometry
+    /// let p = geometry.Point2.new(0.0, 0.0)
+    /// let rect = geometry.Rect.new(p, geometry.Point2.new(2.0, 2.0))
+    /// let mut index = geometry.Quadtree.new()
+    /// assert(index.insert(5, p))
+    /// assert_eq(index.nearest(p).unwrap().id, 5)
+    /// ```
     fn nearest(&mut self, point: Point2): Option<Neighbor> {
         self.index.nearest(point)
     }
+    /// Return the number of registered entries.
+    ///
+    /// ```
+    /// use geometry
+    /// let p = geometry.Point2.new(0.0, 0.0)
+    /// let rect = geometry.Rect.new(p, geometry.Point2.new(2.0, 2.0))
+    /// let mut index = geometry.Quadtree.new()
+    /// assert(index.insert(5, p))
+    /// assert_eq(index.len(), 1)
+    /// ```
     fn len(&self): usize {
         self.index.items.len()
     }
 }
 
 RTree {
+    /// Create an empty index.
+    ///
+    /// ```
+    /// use geometry
+    /// assert_eq(geometry.RTree.new().len(), 0)
+    /// ```
     fn new(): RTree {
         RTree { index: Index.new(Mode.Packed) }
     }
+    /// Register an application ID and its spatial position; reject duplicates.
+    ///
+    /// ```
+    /// use geometry
+    /// let p = geometry.Point2.new(0.0, 0.0)
+    /// let rect = geometry.Rect.new(p, geometry.Point2.new(2.0, 2.0))
+    /// let mut index = geometry.RTree.new()
+    /// assert(index.insert(5, rect))
+    /// ```
     fn insert(&mut self, id: usize, bounds: Rect): bool {
         self.index.insert(id, bounds)
     }
+    /// Remove the entry with this ID if present.
+    ///
+    /// ```
+    /// use geometry
+    /// let p = geometry.Point2.new(0.0, 0.0)
+    /// let rect = geometry.Rect.new(p, geometry.Point2.new(2.0, 2.0))
+    /// let mut index = geometry.RTree.new()
+    /// assert(index.insert(5, rect))
+    /// assert(index.remove(5))
+    /// ```
     fn remove(&mut self, id: usize): bool {
         self.index.remove(id)
     }
+    /// Return sorted IDs intersecting the requested bounds.
+    ///
+    /// ```
+    /// use geometry
+    /// let p = geometry.Point2.new(0.0, 0.0)
+    /// let rect = geometry.Rect.new(p, geometry.Point2.new(2.0, 2.0))
+    /// let mut index = geometry.RTree.new()
+    /// assert(index.insert(5, rect))
+    /// assert_eq(index.range(rect)[0], 5)
+    /// ```
     fn range(&mut self, bounds: Rect): List<usize> {
         self.index.range(bounds)
     }
+    /// Find the closest entry, breaking ties by the lowest ID.
+    ///
+    /// ```
+    /// use geometry
+    /// let p = geometry.Point2.new(0.0, 0.0)
+    /// let rect = geometry.Rect.new(p, geometry.Point2.new(2.0, 2.0))
+    /// let mut index = geometry.RTree.new()
+    /// assert(index.insert(5, rect))
+    /// assert_eq(index.nearest(p).unwrap().id, 5)
+    /// ```
     fn nearest(&mut self, point: Point2): Option<Neighbor> {
         self.index.nearest(point)
     }
+    /// Return the number of registered entries.
+    ///
+    /// ```
+    /// use geometry
+    /// let p = geometry.Point2.new(0.0, 0.0)
+    /// let rect = geometry.Rect.new(p, geometry.Point2.new(2.0, 2.0))
+    /// let mut index = geometry.RTree.new()
+    /// assert(index.insert(5, rect))
+    /// assert_eq(index.len(), 1)
+    /// ```
     fn len(&self): usize {
         self.index.items.len()
     }

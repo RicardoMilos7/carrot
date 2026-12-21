@@ -1,0 +1,70 @@
+//! Reproducible warm-cache comparison of kernel and buffered file-to-socket transfer.
+use tempfile
+
+use zerocopy
+
+fn trial(path: str, length: u64, kernel: bool): Result<u64> {
+    let listener = net.TcpListener.bind("127.0.0.1:0")?
+    let address = listener.local_addr()?.to_text()
+    let receiver = thread.spawn(|| {
+        let (mut client, _) = listener.accept().unwrap()
+        let mut bytes = List<u8>.with_capacity(65536)
+        let mut total: u64 = 0
+        while total < length {
+            bytes.clear()
+            let n = client.read(&mut bytes, 65536).unwrap()
+            if n == 0 {
+                break
+            }
+            assert_eq(bytes[0], 0x5a)
+            assert_eq(bytes[n - 1], 0x5a)
+            total += n as u64
+        }
+        total
+    })
+    let mut sender = net.TcpStream.connect(address.as_str())?
+    let mut file = File.open(path)?
+    let start = time.Instant.now()
+    let result = if kernel {
+        zerocopy.send_file_kernel(&mut sender, &mut file, 0, length, Option.Some(time.Duration.from_secs(10)))
+    } else {
+        zerocopy.send_file(&mut sender, &mut file, 0, length)
+    }
+    sender.shutdown_write()?
+    let received = receiver.join()
+    let elapsed = start.elapsed().as_nanos()
+    let sent = result?
+    assert_eq(received, length)
+    assert_eq(sent.bytes, length)
+    assert_eq(sent.zero_copy, kernel)
+    Result.Ok(elapsed)
+}
+
+fn main(): Result<()> {
+    if target.os != target.Os.Linux {
+        println("skip: Linux sendfile required")
+        return Result.Ok(())
+    }
+    let dir = tempfile.TempDir.new()?
+    let path = dir.join("warm-source")
+    let mut file = File.create(path.as_str())?
+    let mut chunk = List<u8>.with_capacity(65536)
+    for _ in 0..65536 {
+        chunk.push(0x5a)
+    }
+    for _ in 0..512 {
+        file.write_all(chunk.as_slice())?
+    }
+    file.close()?
+    let length: u64 = 32 * 1024 * 1024
+    let _ = trial(path.as_str(), length, true)?
+    let _ = trial(path.as_str(), length, false)?
+    for i in 0..6 {
+        let first = trial(path.as_str(), length, i % 2 == 0)?
+        let second = trial(path.as_str(), length, i % 2 == 1)?
+        let kernel = if i % 2 == 0 { first } else { second }
+        let buffered = if i % 2 == 0 { second } else { first }
+        println("{kernel},{buffered}")
+    }
+    Result.Ok(())
+}

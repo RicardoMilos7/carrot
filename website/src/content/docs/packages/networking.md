@@ -53,3 +53,116 @@ Pass the resulting address to your client rather than inserting user input into 
   expiration policy when verifying a token.
 - [`oauth`](/api/oauth/index.html) — integrate an OAuth 2.0 or OpenID Connect provider using client flows instead of
   building a login protocol yourself.
+
+## Call methods with JSON-RPC
+
+[`jsonrpc`](/api/jsonrpc/index.html) handles JSON-RPC 2.0 calls, notifications and responses. Its
+client correlates responses even when they arrive out of order. Use the Content-Length framing helpers over
+stdio, a socket or a pipe. Applications own the method registry, authorization and deadlines. The first
+version handles one call per message, not batch arrays.
+
+This example builds and frames a call, then matches a synthetic reply without opening a socket:
+
+```carrot
+use json
+use jsonrpc.{Client, Response, parse_request, read_frame, write_frame}
+
+fn main(): Result<()> {
+    let mut client = Client.new()
+    let request = client.call("status", Option.None)?
+    let mut wire = Cursor.empty()
+    let text = request.encode()?
+    write_frame(&mut wire, text.as_str())?
+
+    let mut incoming = Cursor.new(wire.into_inner())
+    let frame = read_frame(&mut incoming)?.unwrap()
+    let decoded = parse_request(frame.as_str())?
+    let response = Response { id: decoded.id.unwrap(), outcome: Result.Ok(json.Value.Bool(true)) }
+    assert_eq(client.accept(&response)?.as_str(), "status")
+    assert_eq(client.pending_count(), 0)
+    Result.Ok(())
+}
+```
+
+## Test an HTTP client without reaching a service
+
+[`httpmock`](/api/httpmock/index.html) creates an ephemeral loopback server and records whether calls
+matched a rule. Match by method and path, then require header and body values if helpful. Call `verify()`
+to report too few, too many, or unexpected calls through the test runner. Opt-in response fixtures save status,
+content type and bounded body bytes, but never cookies or authorization headers.
+
+```carrot
+use http.{Client, Method, ServerResponse}
+use httpmock.{Mock, RequestMatch}
+
+fn main(): Result<()> {
+    let mock = Mock.new()
+    let route = RequestMatch.new(Method.Get, "/health")
+    let _ = mock.expect(route, ServerResponse.ok("ready"))?
+    let mut server = mock.start()?
+    let mut client = Client.new()
+    client.proxy_from_env = false
+    let mut response = client.get(format("{}/health", server.url).as_str())?
+    assert_eq(response.text()?.as_str(), "ready")
+    server.close()?
+    mock.verify()?
+    Result.Ok(())
+}
+```
+
+## Compose and submit email
+
+[`email`](/api/email/index.html) builds MIME messages with plain text, HTML, attachments and inline
+content IDs. Bcc recipients belong to the SMTP envelope and never appear in the rendered headers.
+Use verified implicit TLS or mandatory STARTTLS for production. The fixture in this example never relays
+messages, so it is safe to run locally without credentials.
+
+```carrot
+use datetime.OffsetDateTime
+use email.{Mailbox, Message, Smtp, TestServer}
+
+fn main(): Result<()> {
+    let mut server = TestServer.start()?
+    let mut smtp = Smtp.connect_loopback(server.port, "app.example")?
+    let sender = Mailbox.parse("Ana <ana@example.test>")?
+    let mut message = Message.new(sender, "Daily summary", "The report is ready.")?
+    message.add_to(Mailbox.parse("review@example.test")?)?
+    smtp.send(&message, OffsetDateTime.from_unix_timestamp(0, 0)?)?
+    smtp.quit()?
+    let captured = server.finish()?
+    assert_eq(captured.len(), 1)
+    assert(captured[0].wire.contains("Subject: Daily summary"))
+    Result.Ok(())
+}
+```
+
+Treat SMTP acceptance as acceptance by the configured relay, not final delivery.
+
+## Publish and subscribe with MQTT
+
+[`mqtt`](/api/mqtt/index.html) supports MQTT 3.1.1 and MQTT 5.0, all three delivery QoS levels,
+retained messages, last will, acknowledgements and MQTT 5 aliases and user properties. Give a client a
+TCP stream, verified TLS stream, or binary `ws://` transport, then call `poll()` to drive events.
+A caller-supplied transport opener can reconnect using bounded backoff and replay in-flight work.
+Session bookkeeping lives in memory; replay after a fresh session may redeliver application messages.
+The WebSocket layer does not currently provide `wss://`.
+
+The following builds a typed publication and shows where to pass it once a transport is connected:
+
+```carrot
+use mqtt.{Client, ConnectOptions, MqttError, Publish, Qos, Version}
+
+fn send_measurement<S: Read + Write>(client: &mut Client<S>, message: Publish): Result<Option<u16>, MqttError> {
+    client.publish(message)
+}
+
+fn main(): Result<()> {
+    let mut client = Client<Cursor>.new(ConnectOptions.new(Version.V5, "greenhouse"))
+    let mut packet = Publish.new("greenhouse/temperature", "21.4".as_bytes(), Qos.AtLeastOnce)?
+    packet.retain = true
+    packet.properties.add_user("unit", "C")?
+    assert(!client.connected())
+    assert(send_measurement(&mut client, packet).is_err())
+    Result.Ok(())
+}
+```

@@ -1,0 +1,190 @@
+//! Windows processor/caches from bounded, length-tagged 64-bit Win32 records.
+
+priv use topology.{CacheInfo, CacheKind, CoreClass, Topology}
+
+c {
+    priv fn GetLogicalProcessorInformationEx(relation: i32, out: CPtr<CVoid>, size: CPtr<u32>): i32
+}
+
+priv const RELATION_ALL: i32 = 65535
+priv const MAX_BYTES: usize = 1048576
+
+priv fn windows_topology(): Topology {
+    // The OS may change the required size between the two calls (hotplug).
+    // Retry once with a fresh query rather than reading a partial result.
+    for _ in 0..2 {
+        let mut size: u32 = 0
+        let _ = unsafe { GetLogicalProcessorInformationEx(RELATION_ALL, CPtr.null(), (&mut size) as CPtr<u32>) }
+        let bytes = size as usize
+        if bytes < 8 || bytes > MAX_BYTES {
+            return Topology.empty()
+        }
+        // Win64 structs and group affinity records can require 8-byte alignment.
+        let count = (bytes + 7) / 8
+        let mut words = List<u64>.with_capacity(count)
+        for _ in 0..count {
+            words.push(0)
+        }
+        let ok = unsafe {
+            GetLogicalProcessorInformationEx(RELATION_ALL, (&mut words[0]) as CPtr<CVoid>, (&mut size) as CPtr<u32>)
+        }
+        if ok == 0 {
+            continue
+        }
+        if (size as usize) > bytes {
+            return Topology.empty()
+        }
+        let mut wire = List<u8>.with_capacity(count * 8)
+        for word in words.into_iter() {
+            for byte in word.to_le_bytes() {
+                wire.push(byte)
+            }
+        }
+        let len = size as usize
+        return decode_windows(wire[0..len]).unwrap_or_else(|| Topology.empty())
+    }
+    Topology.empty()
+}
+
+priv fn le16(bytes: [u8], at: usize): u16 {
+    u16.from_le_bytes([bytes[at], bytes[at + 1]])
+}
+
+priv fn le32(bytes: [u8], at: usize): u32 {
+    u32.from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+priv fn le64(bytes: [u8], at: usize): u64 {
+    u64.from_le_bytes([
+        bytes[at],
+        bytes[at + 1],
+        bytes[at + 2],
+        bytes[at + 3],
+        bytes[at + 4],
+        bytes[at + 5],
+        bytes[at + 6],
+        bytes[at + 7],
+    ])
+}
+
+priv fn decode_windows(bytes: [u8]): Option<Topology> {
+    if bytes.is_empty() || bytes.len() > MAX_BYTES {
+        return Option.None
+    }
+    let mut result = Topology.empty()
+    let mut at: usize = 0
+    let mut physical: usize = 0
+    let mut logical: usize = 0
+    while at < bytes.len() {
+        let remaining = bytes.len() - at
+        if remaining < 8 {
+            return Option.None
+        }
+        let kind = le32(bytes, at)
+        let size = le32(bytes, at + 4) as usize
+        if size < 8 || size > remaining {
+            return Option.None
+        }
+        if kind == 0 {
+            // SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX header (8 bytes),
+            // PROCESSOR_RELATIONSHIP fixed prefix (24), then GROUP_AFFINITY
+            // (16 bytes each on both Windows x64 and Windows ARM64).
+            if size < 48 {
+                return Option.None
+            }
+            let class = bytes[at + 9] as usize
+            let groups = le16(bytes, at + 30) as usize
+            if groups == 0 || groups > (size - 32) / 16 {
+                return Option.None
+            }
+            let mut active: usize = 0
+            for i in 0..groups {
+                active += le64(bytes, at + 32 + 16 * i).count_ones() as usize
+            }
+            if active == 0 {
+                return Option.None
+            }
+            physical += 1
+            logical += active
+            add_class(&mut result, class, active)
+        } else if kind == 2 {
+            // CACHE_RELATIONSHIP uses a stable 12-byte prefix. The tail has
+            // evolved with additional groups and is not needed for sizes.
+            if size < 56 {
+                return Option.None
+            }
+            let level = bytes[at + 8]
+            let line = le16(bytes, at + 10) as usize
+            let size_bytes = le32(bytes, at + 12) as usize
+            let category = match le32(bytes, at + 16) {
+                0 => Option.Some(CacheKind.Unified),
+                1 => Option.Some(CacheKind.Instruction),
+                2 => Option.Some(CacheKind.Data),
+                3 => Option.Some(CacheKind.Trace),
+                _ => Option.None,
+            }
+            if let Option.Some(kind) = category {
+                if level > 0 && size_bytes > 0 {
+                    let line_bytes: Option<usize> = if line == 0 { Option.None } else { Option.Some(line) }
+                    result.add_cache(CacheInfo { level, kind, size_bytes, line_bytes, instances: Option.Some(1) })
+                }
+            }
+        }
+        at += size
+    }
+    if physical > 0 {
+        result.physical_cores = Option.Some(physical)
+        result.online_logical_cores = Option.Some(logical)
+    }
+    result.classes.sort_by(|a, b| a.class.cmp(&b.class))
+    Option.Some(result)
+}
+
+priv fn add_class(data: &mut Topology, class: usize, active: usize) {
+    for i in 0..data.classes.len() {
+        if data.classes[i].class == class {
+            let previous = data.classes[i].logical_cores.unwrap_or(0)
+            data.classes[i].logical_cores = Option.Some(previous + active)
+            data.classes[i].physical_cores += 1
+            return
+        }
+    }
+    data.classes.push(CoreClass { class, label: Option.None, physical_cores: 1, logical_cores: Option.Some(active) })
+}
+
+test "Win64 variable topology records decode affinity masks and caches" {
+    let mut data: [u8; 160] = [0; 160]
+    data[4] = 48
+    data[9] = 2
+    data[30] = 1
+    data[32] = 3
+    data[48 + 4] = 48
+    data[48 + 30] = 1
+    data[48 + 32] = 4
+    data[96] = 2
+    data[96 + 4] = 56
+    data[96 + 8] = 3
+    data[96 + 10] = 64
+    data[96 + 12 + 2] = 8
+    data[152] = 42
+    data[152 + 4] = 8
+    let snapshot = decode_windows(data[0..160]).unwrap()
+    assert_eq(snapshot.physical_cores, Option.Some(2))?
+    assert_eq(snapshot.online_logical_cores, Option.Some(3))?
+    assert_eq(snapshot.classes.len(), 2)?
+    assert_eq(snapshot.classes[0].class, 0)?
+    assert_eq(snapshot.classes[1].logical_cores, Option.Some(2))?
+    assert_eq(
+        snapshot.caches[0],
+        CacheInfo {
+            level: 3,
+            kind: CacheKind.Unified,
+            size_bytes: 524288,
+            line_bytes: Option.Some(64),
+            instances: Option.Some(1),
+        },
+    )?
+    assert(decode_windows(data[0..151]).is_none())?
+    data[30] = 2
+    assert(decode_windows(data[0..160]).is_none())?
+}

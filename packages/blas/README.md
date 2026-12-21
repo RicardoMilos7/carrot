@@ -28,17 +28,32 @@ fn product(): Result<()> {
 - Both precisions support DOT, AXPY, SCAL, NRM2, ASUM, IAMAX, GEMV, GER,
   TRSV, GEMM, SYRK and TRSM. Use e.g. `gemm_f32` for the single-precision
   entry point. Indices returned by IAMAX are zero-based.
-- With LAPACKE available, GESV solves and POTRF factors in place at both
-  precisions. Singular pivots and non-positive-definite leading minors are
-  distinct errors. Accelerate loads for CBLAS; the native LAPACKE calls require
-  a library that exports the corresponding symbols. QR, eigen, SVD, inverse,
-  determinant, separate solve/factor objects and borrowed views are not in
-  this initial package.
+- With [LAPACKE](https://www.netlib.org/lapack/lapacke.html) available,
+  GESV solves and POTRF factors in place at both precisions. GETRF returns
+  an owned LU with read-only factors and checked one-based row pivots.
+  Reuse it with GETRS for ordinary or transposed solves or consume it with
+  GETRI for an inverse. `determinant` uses that pivot parity and U's diagonal.
+  Reuse POTRF's factor with POTRS and the same triangle.
+- GEQRF writes packed Householder vectors and R into the input and returns
+  their coefficients. GELS solves full-rank least squares or a minimum-norm
+  system, with `max(m,n)` rows allocated in the RHS. Solve routines overwrite
+  that RHS: for GELS, the first `n` rows contain the solution for A X = B,
+  or the first `m` rows for Aᵀ X = B.
+- SYEV returns ascending symmetric eigenvalues and, on request, overwrites
+  the input with eigenvectors. GEEV returns the real and imaginary parts
+  of general eigenvalues without vectors. GESDD returns a thin SVD as U,
+  descending singular values and Vᵀ, in the input's order.
+- Singular pivots, non-positive-definite leading minors, invalid arguments,
+  convergence failure and native workspace allocation failure are distinct
+  errors. Accelerate loads for CBLAS; LAPACKE requires a vendor library
+  exporting the corresponding symbols. Borrowed matrix views are not
+  included yet.
 - OpenBLAS exposes a process-wide thread setting. Consider setting one BLAS
   thread per concurrent Carrot task to avoid oversubscription. The unsafe
   setter requires that no other operation or thread-setting call is active.
 
-Run `carrot test packages/blas` for bounds and arithmetic tests and
+Run `carrot test packages/blas` for bounds and arithmetic tests, including
+real LAPACKE tests that explicitly skip when the provider is unavailable, and
 `carrot run packages/blas/examples/smoke.ct` for a native CBLAS-required run.
 The checked-in raw ABI subset was generated with `carrot bindgen
 packages/blas/bindings/blas_lp64.h --out packages/blas/src/raw.ct` and formatted

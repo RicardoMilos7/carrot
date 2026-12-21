@@ -1,0 +1,26 @@
+//@ run
+//> prime FFT agrees with the independent reference
+//
+// Golden bins for [1, 3, -2, 4, 0, 1, 7] were generated with Python
+// cmath's direct DFT, not with the Carrot FFT:
+//
+// [sum(v * cmath.exp(-2j*cmath.pi*k*n/7) for n,v in enumerate(xs))
+//  for k in range(4)]
+use math
+fn main() {
+    let signal = [1.0, 3.0, -2.0, 4.0, 0.0, 1.0, 7.0]
+    let spectrum = math.real_fft(signal[0..7]).unwrap()
+    let expected = [
+        (14.0, 0.0),
+        (3.8535434809340, 4.3165747099474),
+        (2.1697187357742, 5.7253863612467),
+        (-9.5232622167082, -4.5096711396612),
+    ]
+    assert_eq(spectrum.len(), expected.len())
+    for i in 0 as usize..4 {
+        let (re, im) = expected[i]
+        assert((spectrum[i].re - re).abs() < 1e-11)
+        assert((spectrum[i].im - im).abs() < 1e-11)
+    }
+    println("prime FFT agrees with the independent reference")
+}

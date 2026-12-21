@@ -286,8 +286,17 @@ normalization at extreme axis magnitudes and after repeated products.
 Not in this version, and each is a later package or a later decision:
 
 - a generic float interface and broad `f32` variants of the numerical APIs (MA1);
-- complex numbers and quaternion interpolation;
+- a general-purpose complex library beyond signal arithmetic, and quaternion interpolation;
 - sparse matrices, eigenvalues, and singular value decomposition: the LU of MA8 is the only factorization;
 - an integer matrix or a rational type;
 - a random-number source for statistics (`std` has `Random`);
 - a square-matrix static type (MA7 explains why it is a run-time check).
+
+
+## MA13. Streaming statistics and one-dimensional signals
+
+The `math` package now includes compensated sums, online variance,
+histograms, least-squares fitting, complex and real FFT entry points,
+linear convolution and symmetric windows. See [D3N2](stage3-data-packages.md#d3n2-statistics-and-signals-629)
+for contracts, limits and reference fixtures. The existing MA5
+statistics retain their established behavior.

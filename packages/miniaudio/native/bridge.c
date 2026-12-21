@@ -1,0 +1,198 @@
+// Device callback and C storage details stay behind an explicit ABI. The
+// third-party header is supplied by the builder and is not fetched at runtime.
+#define MINIAUDIO_IMPLEMENTATION
+#define MA_NO_MP3
+#define MA_NO_ENGINE
+#define MA_NO_RESOURCE_MANAGER
+#define MA_NO_NODE_GRAPH
+#include <miniaudio.h>
+#include "../bindings/bridge.h"
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if MA_VERSION_MAJOR != 0 || MA_VERSION_MINOR != 11 || MA_VERSION_REVISION != 23
+#error "Carrot's miniaudio bridge requires miniaudio 0.11.23"
+#endif
+
+enum { CMA_LIMIT = 8388608 };
+
+static int cma_format_ok(uint32_t channels, uint32_t rate) {
+    return channels >= 1 && channels <= 8 && rate >= 8000 && rate <= 192000;
+}
+
+CMA_EXPORT int32_t cma_abi(void) { return 1; }
+
+CMA_EXPORT const char *cma_error(int32_t status) {
+    return ma_result_description((ma_result)status);
+}
+
+CMA_EXPORT int32_t cma_decode_f32(const void *source, size_t source_size, uint32_t channels, uint32_t rate,
+                                 float *output, uint64_t capacity_frames, uint64_t *read_frames) {
+    if (!source || !source_size || source_size > CMA_LIMIT || !output || !read_frames ||
+        !cma_format_ok(channels, rate) || capacity_frames == 0 || capacity_frames > CMA_LIMIT / channels) {
+        return MA_INVALID_ARGS;
+    }
+
+    *read_frames = 0;
+    ma_decoder_config config = ma_decoder_config_init(ma_format_f32, channels, rate);
+    ma_decoder decoder;
+    ma_result result = ma_decoder_init_memory(source, source_size, &config, &decoder);
+    if (result != MA_SUCCESS) return result;
+
+    ma_uint64 got = 0;
+    result = ma_decoder_read_pcm_frames(&decoder, output, capacity_frames, &got);
+    if (result == MA_AT_END) result = MA_SUCCESS;
+    if (result == MA_SUCCESS && got == capacity_frames) {
+        float probe[8] = {0};
+        ma_uint64 extra = 0;
+        ma_result more = ma_decoder_read_pcm_frames(&decoder, probe, 1, &extra);
+        if (extra != 0) result = MA_OUT_OF_RANGE;
+        else if (more != MA_SUCCESS && more != MA_AT_END) result = more;
+    }
+    ma_decoder_uninit(&decoder);
+    if (result == MA_SUCCESS) *read_frames = got;
+    return result;
+}
+
+typedef struct {
+    uint8_t *bytes;
+    size_t cursor, size, capacity;
+    ma_result failure;
+} cma_buffer;
+
+static ma_result cma_encoder_write(ma_encoder *encoder, const void *input, size_t count, size_t *written) {
+    cma_buffer *buf = encoder->pUserData;
+    *written = 0;
+    if (count > buf->capacity - buf->cursor) {
+        buf->failure = MA_OUT_OF_RANGE;
+        return buf->failure;
+    }
+    memcpy(buf->bytes + buf->cursor, input, count);
+    buf->cursor += count;
+    if (buf->size < buf->cursor) buf->size = buf->cursor;
+    *written = count;
+    return MA_SUCCESS;
+}
+
+static ma_result cma_encoder_seek(ma_encoder *encoder, ma_int64 offset, ma_seek_origin origin) {
+    cma_buffer *buf = encoder->pUserData;
+    ma_int64 base;
+    switch (origin) {
+        case ma_seek_origin_start: base = 0; break;
+        case ma_seek_origin_current: base = (ma_int64)buf->cursor; break;
+        case ma_seek_origin_end: base = (ma_int64)buf->size; break;
+        default: buf->failure = MA_INVALID_ARGS; return buf->failure;
+    }
+    if (offset < -base || offset > (ma_int64)buf->size - base) {
+        buf->failure = MA_OUT_OF_RANGE;
+        return buf->failure;
+    }
+    buf->cursor = (size_t)(base + offset);
+    return MA_SUCCESS;
+}
+
+CMA_EXPORT int32_t cma_encode_wav_f32(const float *pcm, uint64_t frames, uint32_t channels, uint32_t rate,
+                                     uint8_t *output, size_t capacity_bytes, size_t *written_bytes) {
+    if (!pcm || !output || !written_bytes || !cma_format_ok(channels, rate) ||
+        frames == 0 || frames > CMA_LIMIT / channels || capacity_bytes > (size_t)CMA_LIMIT * sizeof(float) + 256) {
+        return MA_INVALID_ARGS;
+    }
+    *written_bytes = 0;
+    cma_buffer output_buffer = {output, 0, 0, capacity_bytes, MA_SUCCESS};
+    ma_encoder_config config = ma_encoder_config_init(ma_encoding_format_wav, ma_format_f32, channels, rate);
+    ma_encoder encoder;
+    ma_result result = ma_encoder_init(cma_encoder_write, cma_encoder_seek, &output_buffer, &config, &encoder);
+    if (result != MA_SUCCESS) return result;
+
+    ma_uint64 written_frames = 0;
+    result = ma_encoder_write_pcm_frames(&encoder, pcm, frames, &written_frames);
+    ma_encoder_uninit(&encoder);
+    if (result == MA_SUCCESS && output_buffer.failure != MA_SUCCESS) result = output_buffer.failure;
+    if (result == MA_SUCCESS && written_frames != frames) result = MA_IO_ERROR;
+    if (result == MA_SUCCESS) *written_bytes = output_buffer.size;
+    return result;
+}
+
+struct cma_player {
+    ma_context context;
+    ma_device device;
+    float *pcm;
+    size_t frames;
+    unsigned channels;
+    _Atomic size_t cursor;
+};
+
+static void cma_play_buffer(ma_device *device, void *output, const void *input, ma_uint32 frames) {
+    (void)input;
+    cma_player *player = device->pUserData;
+    size_t cursor = atomic_load_explicit(&player->cursor, memory_order_relaxed);
+    size_t remaining = player->frames - cursor;
+    size_t read = remaining < frames ? remaining : frames;
+    size_t copied = read * player->channels;
+    float *dest = output;
+    memcpy(dest, player->pcm + cursor * player->channels, copied * sizeof(float));
+    memset(dest + copied, 0, ((size_t)frames * player->channels - copied) * sizeof(float));
+    atomic_store_explicit(&player->cursor, cursor + read, memory_order_relaxed);
+}
+
+CMA_EXPORT int32_t cma_play_f32(const float *pcm, uint64_t frames, uint32_t channels, uint32_t rate,
+                               uint8_t null_backend, cma_player **output) {
+    if (!output) return MA_INVALID_ARGS;
+    *output = NULL;
+    if (!pcm || !cma_format_ok(channels, rate) || frames == 0 || frames > CMA_LIMIT / channels) return MA_INVALID_ARGS;
+
+    cma_player *player = calloc(1, sizeof(*player));
+    if (!player) return MA_OUT_OF_MEMORY;
+    atomic_init(&player->cursor, 0);
+    if (!atomic_is_lock_free(&player->cursor)) {
+        free(player);
+        return MA_NOT_IMPLEMENTED;
+    }
+    size_t size = (size_t)frames * channels * sizeof(float);
+    player->pcm = malloc(size);
+    if (!player->pcm) {
+        free(player);
+        return MA_OUT_OF_MEMORY;
+    }
+    memcpy(player->pcm, pcm, size);
+    player->frames = (size_t)frames;
+    player->channels = channels;
+
+    ma_backend backend = ma_backend_null;
+    ma_result result = ma_context_init(null_backend ? &backend : NULL, null_backend ? 1 : 0, NULL, &player->context);
+    if (result != MA_SUCCESS) goto free_pcm;
+    ma_device_config config = ma_device_config_init(ma_device_type_playback);
+    config.playback.format = ma_format_f32;
+    config.playback.channels = channels;
+    config.sampleRate = rate;
+    config.pUserData = player;
+    config.dataCallback = cma_play_buffer;
+    result = ma_device_init(&player->context, &config, &player->device);
+    if (result != MA_SUCCESS) goto close_context;
+    result = ma_device_start(&player->device);
+    if (result != MA_SUCCESS) goto close_device;
+    *output = player;
+    return MA_SUCCESS;
+
+close_device:
+    ma_device_uninit(&player->device);
+close_context:
+    ma_context_uninit(&player->context);
+free_pcm:
+    free(player->pcm);
+    free(player);
+    return result;
+}
+
+CMA_EXPORT uint64_t cma_frames_played(const cma_player *player) {
+    return player ? atomic_load_explicit(&player->cursor, memory_order_relaxed) : 0;
+}
+
+CMA_EXPORT void cma_player_close(cma_player *player) {
+    if (!player) return;
+    ma_device_uninit(&player->device);
+    ma_context_uninit(&player->context);
+    free(player->pcm);
+    free(player);
+}

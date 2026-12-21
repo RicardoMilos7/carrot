@@ -2,21 +2,98 @@
 
 priv use std.fmt.{Display, Formatter}
 
+/// An SI value whose length, time and mass exponents are carried by its type.
+///
+/// ```
+/// use units
+/// use units.Quantity
+/// let x = Quantity<1, 0, 0>.si(2.0)
+/// assert_eq(x.as_si(), 2.0)
+/// ```
 struct Quantity<const L: i32, const T: i32, const M: i32> : Copy, Clone, Eq, Debug {
     priv value: f64,
 }
 
+/// Length in meters.
+///
+/// ```
+/// use units
+/// let x: units.Length = units.meters(2.0)
+/// assert_eq(x.as_si(), 2.0)
+/// ```
 type Length = Quantity<1, 0, 0>
+/// Time in seconds.
+///
+/// ```
+/// use units
+/// let x: units.Time = units.seconds(2.0)
+/// assert_eq(x.as_si(), 2.0)
+/// ```
 type Time = Quantity<0, 1, 0>
+/// Mass in kilograms.
+///
+/// ```
+/// use units
+/// let x: units.Mass = units.kilograms(2.0)
+/// assert_eq(x.as_si(), 2.0)
+/// ```
 type Mass = Quantity<0, 0, 1>
+/// Area in square meters.
+///
+/// ```
+/// use units
+/// assert_eq(units.Area.si(2.0).as_si(), 2.0)
+/// ```
 type Area = Quantity<2, 0, 0>
+/// Volume in cubic meters.
+///
+/// ```
+/// use units
+/// assert_eq(units.Volume.si(2.0).as_si(), 2.0)
+/// ```
 type Volume = Quantity<3, 0, 0>
+/// Speed in meters per second.
+///
+/// ```
+/// use units
+/// assert_eq(units.Speed.si(2.0).as_si(), 2.0)
+/// ```
 type Speed = Quantity<1, -1, 0>
+/// Acceleration in meters per second squared.
+///
+/// ```
+/// use units
+/// assert_eq(units.Acceleration.si(2.0).as_si(), 2.0)
+/// ```
 type Acceleration = Quantity<1, -2, 0>
+/// Force in newtons.
+///
+/// ```
+/// use units
+/// assert_eq(units.Force.si(2.0).as_si(), 2.0)
+/// ```
 type Force = Quantity<1, -2, 1>
+/// Energy in joules.
+///
+/// ```
+/// use units
+/// assert_eq(units.Energy.si(2.0).as_si(), 2.0)
+/// ```
 type Energy = Quantity<2, -2, 1>
+/// Dimensionless value.
+///
+/// ```
+/// use units
+/// assert_eq(units.Scalar.si(2.0).as_si(), 2.0)
+/// ```
 type Scalar = Quantity<0, 0, 0>
 
+/// A malformed number or unexpected dimension suffix.
+///
+/// ```
+/// use units
+/// assert(units.parse_length("12 s").is_err())
+/// ```
 error enum QuantityError : Eq, Debug {
     Number "invalid or nonfinite quantity",
     Unit "unexpected or missing unit suffix",
@@ -24,55 +101,119 @@ error enum QuantityError : Eq, Debug {
 
 Quantity<L, T, M> {
     /// Construct a quantity in coherent SI units.
+    ///
+    /// ```
+    /// use units
+    /// assert_eq(units.Length.si(4.0).as_si(), 4.0)
+    /// ```
     fn si(value: f64): Quantity<L, T, M> {
         Quantity { value }
     }
 
+    /// Read the numeric value in coherent SI units.
+    ///
+    /// ```
+    /// use units
+    /// assert_eq(units.kilometers(2.0).as_si(), 2000.0)
+    /// ```
     fn as_si(&self): f64 {
         self.value
     }
 
+    /// Multiply by a dimensionless factor leaving the dimension unchanged.
+    ///
+    /// ```
+    /// use units
+    /// assert_eq(units.meters(2.0).scale(3.0).as_si(), 6.0)
+    /// ```
     fn scale(&self, factor: f64): Quantity<L, T, M> {
         Quantity { value: self.value * factor }
     }
 
     /// Parse the canonical Display spelling for these exponents.
+    ///
+    /// ```
+    /// use units
+    /// assert_eq(units.Force.parse("2 N").unwrap().as_si(), 2.0)
+    /// ```
     fn parse(text: str): Result<Quantity<L, T, M>, QuantityError> {
         parse_suffix<L, T, M>(text, si_suffix<L, T, M>().as_str(), 1.0)
     }
 }
 
 Quantity<L, T, M> : Add {
+    /// Add quantities of the same dimension.
+    ///
+    /// ```
+    /// use units
+    /// assert_eq((units.meters(1.0) + units.meters(2.0)).as_si(), 3.0)
+    /// ```
     fn add(&self, rhs: &Quantity<L, T, M>): Quantity<L, T, M> {
         Quantity { value: self.value + rhs.value }
     }
 }
 
 Quantity<L, T, M> : Sub {
+    /// Subtract quantities of the same dimension.
+    ///
+    /// ```
+    /// use units
+    /// assert_eq((units.meters(3.0) - units.meters(2.0)).as_si(), 1.0)
+    /// ```
     fn sub(&self, rhs: &Quantity<L, T, M>): Quantity<L, T, M> {
         Quantity { value: self.value - rhs.value }
     }
 }
 
 Quantity<L, T, M> : Ord {
+    /// Compare coherent values with IEEE less-than semantics.
+    ///
+    /// ```
+    /// use units
+    /// assert(units.seconds(1.0) < units.seconds(2.0))
+    /// ```
     fn lt(&self, rhs: &Quantity<L, T, M>): bool {
         self.value < rhs.value
     }
 
+    /// Compare coherent values with IEEE less-than-or-equal semantics.
+    ///
+    /// ```
+    /// use units
+    /// assert(units.seconds(2.0) <= units.seconds(2.0))
+    /// ```
     fn le(&self, rhs: &Quantity<L, T, M>): bool {
         self.value <= rhs.value
     }
 
+    /// Compare coherent values with IEEE greater-than semantics.
+    ///
+    /// ```
+    /// use units
+    /// assert(units.seconds(2.0) > units.seconds(1.0))
+    /// ```
     fn gt(&self, rhs: &Quantity<L, T, M>): bool {
         self.value > rhs.value
     }
 
+    /// Compare coherent values with IEEE greater-than-or-equal semantics.
+    ///
+    /// ```
+    /// use units
+    /// assert(units.seconds(2.0) >= units.seconds(2.0))
+    /// ```
     fn ge(&self, rhs: &Quantity<L, T, M>): bool {
         self.value >= rhs.value
     }
 }
 
 Quantity<L, T, M> : Display {
+    /// Write the value and the canonical suffix.
+    ///
+    /// ```
+    /// use units
+    /// assert_eq(format("{}", units.meters(2.0)).as_str(), "2 m")
+    /// ```
     fn fmt(&self, out: &mut Formatter) {
         let suffix = si_suffix<L, T, M>()
         out.write_str(format("{}", self.value).as_str())
@@ -141,6 +282,12 @@ priv fn parse_suffix<const L: i32, const T: i32, const M: i32>(
 }
 
 /// Operators are same-type in Carrot; multiplication adds exponent triples explicitly.
+///
+/// ```
+/// use units
+/// let area: units.Area = units.product(units.meters(2.0), units.meters(3.0))
+/// assert_eq(area.as_si(), 6.0)
+/// ```
 fn product<const L: i32, const T: i32, const M: i32, const X: i32, const Y: i32, const Z: i32>(
     a: Quantity<L, T, M>,
     b: Quantity<X, Y, Z>,
@@ -149,6 +296,12 @@ fn product<const L: i32, const T: i32, const M: i32, const X: i32, const Y: i32,
 }
 
 /// Division subtracts exponent triples. Numeric behavior is IEEE-754.
+///
+/// ```
+/// use units
+/// let speed: units.Speed = units.quotient(units.meters(9.0), units.seconds(3.0))
+/// assert_eq(speed.as_si(), 3.0)
+/// ```
 fn quotient<const L: i32, const T: i32, const M: i32, const X: i32, const Y: i32, const Z: i32>(
     a: Quantity<L, T, M>,
     b: Quantity<X, Y, Z>,
@@ -156,25 +309,67 @@ fn quotient<const L: i32, const T: i32, const M: i32, const X: i32, const Y: i32
     Quantity { value: a.value / b.value }
 }
 
+/// Construct a length from meters.
+///
+/// ```
+/// use units
+/// assert_eq(units.meters(2.0).as_si(), 2.0)
+/// ```
 fn meters(value: f64): Length {
     Length.si(value)
 }
+/// Construct a length from kilometers.
+///
+/// ```
+/// use units
+/// assert_eq(units.kilometers(2.0).as_si(), 2000.0)
+/// ```
 fn kilometers(value: f64): Length {
     Length.si(value * 1000.0)
 }
+/// Construct a duration from seconds.
+///
+/// ```
+/// use units
+/// assert_eq(units.seconds(3.0).as_si(), 3.0)
+/// ```
 fn seconds(value: f64): Time {
     Time.si(value)
 }
+/// Construct a duration from minutes.
+///
+/// ```
+/// use units
+/// assert_eq(units.minutes(1.5).as_si(), 90.0)
+/// ```
 fn minutes(value: f64): Time {
     Time.si(value * 60.0)
 }
+/// Construct a mass from kilograms.
+///
+/// ```
+/// use units
+/// assert_eq(units.kilograms(0.5).as_si(), 0.5)
+/// ```
 fn kilograms(value: f64): Mass {
     Mass.si(value)
 }
+/// Construct a mass from grams.
+///
+/// ```
+/// use units
+/// assert_eq(units.grams(500.0).as_si(), 0.5)
+/// ```
 fn grams(value: f64): Mass {
     Mass.si(value / 1000.0)
 }
 
+/// Parse meters or kilometers.
+///
+/// ```
+/// use units
+/// assert_eq(units.parse_length("2 km").unwrap().as_si(), 2000.0)
+/// ```
 fn parse_length(text: str): Result<Length, QuantityError> {
     if text.trim().ends_with("km") {
         return parse_suffix<1, 0, 0>(text, "km", 1000.0)
@@ -182,6 +377,12 @@ fn parse_length(text: str): Result<Length, QuantityError> {
     Length.parse(text)
 }
 
+/// Parse seconds or minutes.
+///
+/// ```
+/// use units
+/// assert_eq(units.parse_time("2 min").unwrap().as_si(), 120.0)
+/// ```
 fn parse_time(text: str): Result<Time, QuantityError> {
     if text.trim().ends_with("min") {
         return parse_suffix<0, 1, 0>(text, "min", 60.0)
@@ -189,6 +390,12 @@ fn parse_time(text: str): Result<Time, QuantityError> {
     Time.parse(text)
 }
 
+/// Parse kilograms or grams.
+///
+/// ```
+/// use units
+/// assert_eq(units.parse_mass("250 g").unwrap().as_si(), 0.25)
+/// ```
 fn parse_mass(text: str): Result<Mass, QuantityError> {
     if !text.trim().ends_with("kg") && text.trim().ends_with("g") {
         return parse_suffix<0, 0, 1>(text, "g", 0.001)

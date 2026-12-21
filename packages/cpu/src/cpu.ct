@@ -2,6 +2,18 @@
 priv use std.target.{Arch, Os, arch, os}
 priv use std.thread
 
+use topology.{CacheInfo, CacheKind, CoreClass, Topology}
+priv use topology.linux_topology
+priv use topology_macos.{mac_text, mac_topology}
+priv use topology_windows.windows_topology
+
+/// A processor capability interpreted from target or OS reports.
+///
+/// ```
+/// use cpu
+/// let f = cpu.Feature.Avx2
+/// assert(f != cpu.Feature.Neon)
+/// ```
 enum Feature : Copy, Clone, Eq, Debug {
     Sse2,
     Sse3,
@@ -38,6 +50,13 @@ enum Feature : Copy, Clone, Eq, Debug {
     Sve2,
 }
 
+/// Processor identity, feature flags, available parallelism and optional system topology.
+///
+/// ```
+/// use cpu
+/// let info = cpu.info()
+/// assert(info.logical_cores >= 1)
+/// ```
 struct CpuInfo {
     logical_cores: usize,
     vendor: Option<String>,
@@ -45,11 +64,20 @@ struct CpuInfo {
     family: Option<u32>,
     model: Option<u32>,
     stepping: Option<u32>,
+    arm_implementer: Option<u32>,
+    arm_part: Option<u32>,
+    topology: Topology,
     features: List<Feature>,
 }
 
 CpuInfo {
     /// Test a feature without re-running discovery.
+    ///
+    /// ```
+    /// use cpu
+    /// let info = cpu.info()
+    /// if cpu.compiled_with(cpu.Feature.Sse2) { assert(info.has(cpu.Feature.Sse2)) }
+    /// ```
     fn has(&self, feature: Feature): bool {
         self.features.contains(&feature)
     }
@@ -62,6 +90,12 @@ c {
 }
 
 /// Whether Carrot's target baseline already assumes the feature.
+///
+/// ```
+/// use cpu
+/// use std.target.{Arch, arch}
+/// assert_eq(cpu.compiled_with(cpu.Feature.Sse2), arch == Arch.X86_64)
+/// ```
 fn compiled_with(feature: Feature): bool {
     (arch == Arch.X86_64 && feature == Feature.Sse2) || (arch == Arch.Aarch64 && feature == Feature.Neon)
 }
@@ -80,6 +114,9 @@ priv fn empty_info(architecture: Arch, count: usize): CpuInfo {
         family: Option.None,
         model: Option.None,
         stepping: Option.None,
+        arm_implementer: Option.None,
+        arm_part: Option.None,
+        topology: Topology.empty(),
         features,
     }
 }
@@ -139,7 +176,7 @@ priv fn parse_linux(text: str, architecture: Arch, count: usize): CpuInfo {
             let key = line[0..delimiter].trim()
             let value = line[delimiter + 1..line.len()].trim()
             match key {
-                "vendor_id" | "CPU implementer" => {
+                "vendor_id" => {
                     if result.vendor.is_none() {
                         result.vendor = Option.Some(value.to_string())
                     }
@@ -164,6 +201,19 @@ priv fn parse_linux(text: str, architecture: Arch, count: usize): CpuInfo {
                         result.stepping = u32.parse(value).ok()
                     }
                 }
+                "CPU implementer" => {
+                    if result.arm_implementer.is_none() {
+                        result.arm_implementer = kernel_hex(value)
+                    }
+                    if result.vendor.is_none() {
+                        result.vendor = Option.Some(value.to_string())
+                    }
+                }
+                "CPU part" => {
+                    if result.arm_part.is_none() {
+                        result.arm_part = kernel_hex(value)
+                    }
+                }
                 "flags" | "Features" => {
                     let mut common = List<Feature>.new()
                     for token in value.split_whitespace() {
@@ -182,6 +232,26 @@ priv fn parse_linux(text: str, architecture: Arch, count: usize): CpuInfo {
         push_feature(&mut result.features, feature, true)
     }
     result
+}
+
+priv fn kernel_hex(value: str): Option<u32> {
+    if !value.starts_with("0x") || value.len() < 3 || value.len() > 10 {
+        return Option.None
+    }
+    let mut result: u32 = 0
+    for byte in value.as_bytes()[2..value.len()] {
+        let digit = if byte >= 48 && byte <= 57 {
+            byte - 48
+        } else if byte >= 97 && byte <= 102 {
+            byte - 87
+        } else if byte >= 65 && byte <= 70 {
+            byte - 55
+        } else {
+            return Option.None
+        }
+        result = result * 16 + (digit as u32)
+    }
+    Option.Some(result)
 }
 
 priv fn linux_arm(features: &mut List<Feature>) {
@@ -281,7 +351,17 @@ priv fn windows_features(features: &mut List<Feature>) {
 }
 
 /// Read the process-visible CPU capability snapshot. Store the result when querying often.
+///
+/// ```
+/// use cpu
+/// let snapshot = cpu.info()
+/// assert(snapshot.logical_cores >= 1)
+/// ```
 fn info(): CpuInfo {
+    detect(true)
+}
+
+priv fn detect(with_topology: bool): CpuInfo {
     if os == Os.Wasi || os == Os.Browser {
         return empty_info(arch, 1)
     }
@@ -291,25 +371,53 @@ fn info(): CpuInfo {
         if let Result.Ok(text) = read_to_string("/proc/cpuinfo") {
             out = parse_linux(text.as_str(), arch, count)
         }
+        if with_topology {
+            out.topology = linux_topology("/sys/devices/system/cpu", |path| read_to_string(path).ok())
+        }
         if arch == Arch.Aarch64 {
             linux_arm(&mut out.features)
         }
     } else if os == Os.MacOs {
         mac_features(&mut out.features)
+        if with_topology {
+            out.topology = mac_topology()
+        }
+        out.brand = mac_text("machdep.cpu.brand_string")
+        if arch == Arch.X86_64 {
+            out.vendor = mac_text("machdep.cpu.vendor")
+            out.family = mac_word("machdep.cpu.family")
+            out.model = mac_word("machdep.cpu.model")
+            // A stepping of zero is valid, unlike a missing cache size.
+            out.stepping = mac_word("machdep.cpu.stepping")
+        }
     } else if os == Os.Windows {
         windows_features(&mut out.features)
+        if with_topology {
+            out.topology = windows_topology()
+        }
     }
     out
 }
 
 /// Return whether the OS reports a feature as available.
+///
+/// ```
+/// use cpu
+/// if cpu.compiled_with(cpu.Feature.Neon) { assert(cpu.has(cpu.Feature.Neon)) }
+/// ```
 fn has(feature: Feature): bool {
-    info().has(feature)
+    detect(false).has(feature)
 }
 
 /// List the features this package can confirm for the host.
+///
+/// ```
+/// use cpu
+/// let flags = cpu.features()
+/// if cpu.compiled_with(cpu.Feature.Sse2) { assert(flags.contains(&cpu.Feature.Sse2)) }
+/// ```
 fn features(): List<Feature> {
-    info().features
+    detect(false).features
 }
 
 test "Linux cpuinfo flags intersect across CPUs and do not match substrings" {
@@ -321,6 +429,15 @@ test "Linux cpuinfo flags intersect across CPUs and do not match substrings" {
     assert(!cpu.has(Feature.Avx512F))?
     assert_eq(cpu.family, Option.Some(25))?
     assert_eq(cpu.model, Option.Some(97))?
+}
+
+test "ARM CPU implementer and part parse hex without inferring identity" {
+    let fixture = "CPU implementer: 0x41\nCPU part: 0xd0c\nFeatures: asimd atomics\n"
+    let cpu = parse_linux(fixture, Arch.Aarch64, 1)
+    assert_eq(cpu.arm_implementer, Option.Some(0x41))?
+    assert_eq(cpu.arm_part, Option.Some(0xd0c))?
+    assert(cpu.has(Feature.Lse))?
+    assert(kernel_hex("0x100000000").is_none())?
 }
 
 test "host reports its architecture baseline and logical count" {

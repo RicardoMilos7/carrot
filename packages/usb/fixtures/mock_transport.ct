@@ -1,4 +1,6 @@
 //! Run with an absolute path to the mock_libusb fixture, not a real USB backend.
+use std.dylib.Library
+
 use usb
 
 fn main(): Result<()> {
@@ -19,6 +21,24 @@ fn main(): Result<()> {
     assert(handle.bulk_read(0x82, 8, 20).err().unwrap() == usb.UsbError.Stall)
     handle.release(0)?
     handle.reset()?
-    println("mock USB transport passed")
+    let library_path = args[1].clone()
+    task.set_workers(1)
+    let worker = usb.Worker.start(handle)
+    let reply = task.spawn(|| {
+        let mut active = worker
+        active.claim(0).unwrap()
+        let data = active.read(false, 0x83, 4, 500).unwrap()
+        assert_eq(data[0], 0x42)
+        active.close()
+    })
+    let signal = task.spawn(|| {
+        time.sleep(time.Duration.from_millis(10))
+        let library = Library.open(library_path.as_str()).unwrap()
+        let allow = unsafe { library.symbol("mock_allow_transfer").unwrap() as c fn() }
+        unsafe { allow() }
+    })
+    signal.join()
+    reply.join()
+    println("mock USB transport and single-worker task parking passed")
     Result.Ok(())
 }

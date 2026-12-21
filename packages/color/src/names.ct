@@ -1,5 +1,5 @@
 // CSS Color 4 named colors, https://www.w3.org/TR/css-color-4/#named-colors
-fn named(name: str): Option<u32> {
+priv fn named(name: str): Option<u32> {
     match name {
         "aliceblue" => Option.Some(0xf0f8ff),
         "antiquewhite" => Option.Some(0xfaebd7),

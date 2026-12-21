@@ -2,42 +2,87 @@
 
 priv use names.named
 
+/// Gamma-encoded red, green, blue and straight alpha.
+///
+/// ```
+/// use color
+/// assert_eq(color.Srgb.rgba8(255, 0, 0).r, 1.0)
+/// ```
 struct Srgb : Copy, Clone, Eq, Debug {
     r: f64,
     g: f64,
     b: f64,
     alpha: f64,
 }
+/// Linear-light RGB channels and unchanged straight alpha.
+///
+/// ```
+/// use color
+/// assert_eq(color.Srgb.rgba8(255, 0, 0).linear().r, 1.0)
+/// ```
 struct LinearRgb : Copy, Clone, Eq, Debug {
     r: f64,
     g: f64,
     b: f64,
     alpha: f64,
 }
+/// Hue in degrees with saturation and lightness on a unit scale.
+///
+/// ```
+/// use color
+/// assert_eq(color.Srgb.rgba8(255, 0, 0).hsl().lightness, 0.5)
+/// ```
 struct Hsl : Copy, Clone, Eq, Debug {
     hue: f64,
     saturation: f64,
     lightness: f64,
     alpha: f64,
 }
+/// Hue in degrees with saturation and value on a unit scale.
+///
+/// ```
+/// use color
+/// assert_eq(color.Srgb.rgba8(255, 0, 0).hsv().value, 1.0)
+/// ```
 struct Hsv : Copy, Clone, Eq, Debug {
     hue: f64,
     saturation: f64,
     value: f64,
     alpha: f64,
 }
+/// CIE XYZ scaled so D65 white has Y=1.
+///
+/// ```
+/// use color
+/// let xyz = color.Srgb.rgba8(255, 255, 255).linear().xyz()
+/// assert((xyz.y - 1.0).abs() < 1e-12)
+/// ```
 struct Xyz : Copy, Clone, Eq, Debug {
     x: f64,
     y: f64,
     z: f64,
     alpha: f64,
 }
+/// CIE Lab relative to the D65 white point.
+///
+/// ```
+/// use color
+/// let lab = color.Srgb.rgba8(255, 255, 255).linear().xyz().lab()
+/// assert((lab.l - 100.0).abs() < 1e-12)
+/// ```
 struct Lab : Copy, Clone, Eq, Debug {
     l: f64,
     a: f64,
     b: f64,
     alpha: f64,
 }
+/// OKLab lightness and chromatic axes with straight alpha.
+///
+/// ```
+/// use color
+/// let ok = color.Srgb.rgba8(255, 0, 0).linear().oklab()
+/// assert((ok.l - 0.627955).abs() < 1e-6)
+/// ```
 struct Oklab : Copy, Clone, Eq, Debug {
     l: f64,
     a: f64,
@@ -79,14 +124,33 @@ priv fn channel(value: f64): u8 {
 }
 
 Srgb {
+    /// Construct normalized channels from bytes, with optional alpha.
+    ///
+    /// ```
+    /// use color
+    /// assert_eq(color.Srgb.rgba8(0, 128, 255, 64).to_rgba8(), (0, 128, 255, 64))
+    /// ```
     fn rgba8(r: u8, g: u8, b: u8, alpha: u8 = 255): Srgb {
         Srgb { r: (r as f64) / 255.0, g: (g as f64) / 255.0, b: (b as f64) / 255.0, alpha: (alpha as f64) / 255.0 }
     }
 
+    /// Clip and round each channel to the nearest byte.
+    ///
+    /// ```
+    /// use color
+    /// assert_eq(color.Srgb { r: 2.0, g: -1.0, b: 0.0, alpha: 1.0 }.to_rgba8(), (255, 0, 0, 255))
+    /// ```
     fn to_rgba8(&self): (u8, u8, u8, u8) {
         (channel(self.r), channel(self.g), channel(self.b), channel(self.alpha))
     }
 
+    /// Apply the sRGB transfer curve to get linear-light values.
+    ///
+    /// ```
+    /// use color
+    /// let rgb = color.Srgb.rgba8(128, 128, 128).linear()
+    /// assert((rgb.r - 0.21586).abs() < 0.00001)
+    /// ```
     fn linear(&self): LinearRgb {
         LinearRgb {
             r: gamma_to_linear(self.r),
@@ -96,6 +160,12 @@ Srgb {
         }
     }
 
+    /// Convert normalized sRGB to hue, saturation and lightness.
+    ///
+    /// ```
+    /// use color
+    /// assert_eq(color.Srgb.rgba8(0, 255, 0).hsl().hue, 120.0)
+    /// ```
     fn hsl(&self): Hsl {
         let max = self.r.max(self.g).max(self.b)
         let min = self.r.min(self.g).min(self.b)
@@ -106,6 +176,12 @@ Srgb {
         Hsl { hue: hue_of(self, max, c), saturation, lightness, alpha: self.alpha }
     }
 
+    /// Convert normalized sRGB to hue, saturation and value.
+    ///
+    /// ```
+    /// use color
+    /// assert_eq(color.Srgb.rgba8(0, 0, 255).hsv().hue, 240.0)
+    /// ```
     fn hsv(&self): Hsv {
         let value = self.r.max(self.g).max(self.b)
         let c = value - self.r.min(self.g).min(self.b)
@@ -114,6 +190,11 @@ Srgb {
     }
 
     /// WCAG relative luminance of the opaque sRGB channels.
+    ///
+    /// ```
+    /// use color
+    /// assert_eq(color.Srgb.rgba8(0, 255, 0).luminance(), 0.7152)
+    /// ```
     fn luminance(&self): f64 {
         0.2126 * gamma_to_linear(self.r.clamp(0.0, 1.0)) +
             0.7152 * gamma_to_linear(self.g.clamp(0.0, 1.0)) +
@@ -121,17 +202,35 @@ Srgb {
     }
 
     /// Positive values lighten, negative values darken in HSL lightness.
+    ///
+    /// ```
+    /// use color
+    /// assert_eq(color.Srgb.rgba8(0, 0, 0).lighten(0.5).to_rgba8(), (128, 128, 128, 255))
+    /// ```
     fn lighten(&self, amount: f64): Srgb {
         let mut hsl = self.hsl()
         hsl.lightness = (hsl.lightness + amount).clamp(0.0, 1.0)
         hsl.srgb()
     }
 
+    /// Subtract a fraction of the HSL lightness scale.
+    ///
+    /// ```
+    /// use color
+    /// assert_eq(color.Srgb.rgba8(255, 255, 255).darken(0.5).to_rgba8(), (128, 128, 128, 255))
+    /// ```
     fn darken(&self, amount: f64): Srgb {
         self.lighten(-amount)
     }
 
     /// Straight-alpha linear-light interpolation.
+    ///
+    /// ```
+    /// use color
+    /// let a = color.Srgb.rgba8(0, 0, 0)
+    /// let b = color.Srgb.rgba8(255, 255, 255)
+    /// assert_eq(a.mix(b, 0.5).to_rgba8(), (188, 188, 188, 255))
+    /// ```
     fn mix(&self, other: Srgb, fraction: f64): Srgb {
         let t = fraction.clamp(0.0, 1.0)
         let a = self.linear()
@@ -183,6 +282,13 @@ priv fn from_hue(hue: f64, chroma: f64, offset: f64, alpha: f64): Srgb {
 }
 
 Hsl {
+    /// Convert HSL values to normalized sRGB.
+    ///
+    /// ```
+    /// use color
+    /// let h = color.Hsl { hue: 120.0, saturation: 1.0, lightness: 0.5, alpha: 1.0 }
+    /// assert_eq(h.srgb().to_rgba8(), (0, 255, 0, 255))
+    /// ```
     fn srgb(&self): Srgb {
         let c = (1.0 - (2.0 * self.lightness - 1.0).abs()) * self.saturation
         from_hue(self.hue, c, self.lightness - c * 0.5, self.alpha)
@@ -190,6 +296,13 @@ Hsl {
 }
 
 Hsv {
+    /// Convert HSV values to normalized sRGB.
+    ///
+    /// ```
+    /// use color
+    /// let h = color.Hsv { hue: 240.0, saturation: 1.0, value: 1.0, alpha: 1.0 }
+    /// assert_eq(h.srgb().to_rgba8(), (0, 0, 255, 255))
+    /// ```
     fn srgb(&self): Srgb {
         let c = self.value * self.saturation
         from_hue(self.hue, c, self.value - c, self.alpha)
@@ -197,6 +310,13 @@ Hsv {
 }
 
 LinearRgb {
+    /// Encode linear-light channels as gamma-correct sRGB.
+    ///
+    /// ```
+    /// use color
+    /// let rgb = color.LinearRgb { r: 1.0, g: 0.0, b: 1.0, alpha: 1.0 }
+    /// assert_eq(rgb.srgb().to_rgba8(), (255, 0, 255, 255))
+    /// ```
     fn srgb(&self): Srgb {
         Srgb {
             r: gamma_from_linear(self.r),
@@ -206,6 +326,13 @@ LinearRgb {
         }
     }
 
+    /// Apply the linear sRGB-to-D65 XYZ matrix.
+    ///
+    /// ```
+    /// use color
+    /// let xyz = color.Srgb.rgba8(255, 0, 0).linear().xyz()
+    /// assert((xyz.x - 0.4123907993).abs() < 1e-10)
+    /// ```
     fn xyz(&self): Xyz {
         Xyz {
             x: 0.41239079926595934 * self.r + 0.357584339383878 * self.g + 0.1804807884018343 * self.b,
@@ -215,6 +342,13 @@ LinearRgb {
         }
     }
 
+    /// Transform linear values to OKLab.
+    ///
+    /// ```
+    /// use color
+    /// let value = color.Srgb.rgba8(255, 0, 0).linear().oklab()
+    /// assert((value.l - 0.627955).abs() < 1e-6)
+    /// ```
     fn oklab(&self): Oklab {
         let l = (0.4122214708 * self.r + 0.5363325363 * self.g + 0.0514459929 * self.b).cbrt()
         let m = (0.2119034982 * self.r + 0.6806995451 * self.g + 0.1073969566 * self.b).cbrt()
@@ -229,6 +363,13 @@ LinearRgb {
 }
 
 Oklab {
+    /// Return the unclipped linear sRGB representation of OKLab.
+    ///
+    /// ```
+    /// use color
+    /// let c = color.Srgb.rgba8(23, 45, 67)
+    /// assert_eq(c.linear().oklab().linear().srgb().to_rgba8(), c.to_rgba8())
+    /// ```
     fn linear(&self): LinearRgb {
         let l = (self.l + 0.3963377774 * self.a + 0.2158037573 * self.b).powi(3)
         let m = (self.l - 0.1055613458 * self.a - 0.0638541728 * self.b).powi(3)
@@ -243,6 +384,13 @@ Oklab {
 }
 
 Xyz {
+    /// Transform D65 XYZ back to unclipped linear RGB.
+    ///
+    /// ```
+    /// use color
+    /// let c = color.Srgb.rgba8(23, 45, 67)
+    /// assert_eq(c.linear().xyz().linear().srgb().to_rgba8(), c.to_rgba8())
+    /// ```
     fn linear(&self): LinearRgb {
         LinearRgb {
             r: 3.2409699419045226 * self.x - 1.537383177570094 * self.y - 0.4986107602930034 * self.z,
@@ -253,6 +401,12 @@ Xyz {
     }
 
     /// CIE Lab with the D65 reference white, not CSS lab()'s D50.
+    ///
+    /// ```
+    /// use color
+    /// let c = color.Srgb.rgba8(255, 255, 255)
+    /// assert((c.linear().xyz().lab().l - 100.0).abs() < 1e-12)
+    /// ```
     fn lab(&self): Lab {
         let x = lab_forward(self.x / D65_X)
         let y = lab_forward(self.y)
@@ -278,6 +432,13 @@ priv fn lab_inverse(v: f64): f64 {
 }
 
 Lab {
+    /// Transform D65 Lab back to D65 XYZ.
+    ///
+    /// ```
+    /// use color
+    /// let c = color.Srgb.rgba8(23, 45, 67)
+    /// assert_eq(c.linear().xyz().lab().xyz().linear().srgb().to_rgba8(), c.to_rgba8())
+    /// ```
     fn xyz(&self): Xyz {
         let y = (self.l + 16.0) / 116.0
         Xyz {
@@ -289,6 +450,14 @@ Lab {
     }
 }
 
+/// Compare opaque colors by the WCAG luminance ratio.
+///
+/// ```
+/// use color
+/// let a = color.Srgb.rgba8(0, 0, 0)
+/// let b = color.Srgb.rgba8(255, 255, 255)
+/// assert_eq(color.contrast(a, b).unwrap(), 21.0)
+/// ```
 fn contrast(a: Srgb, b: Srgb): Option<f64> {
     if a.alpha != 1.0 || b.alpha != 1.0 {
         return Option.None
@@ -301,6 +470,13 @@ fn contrast(a: Srgb, b: Srgb): Option<f64> {
     Option.Some((first.max(second) + 0.05) / (first.min(second) + 0.05))
 }
 
+/// Space hue samples evenly while retaining the other HSL components.
+///
+/// ```
+/// use color
+/// let colors = color.hue_palette(color.Srgb.rgba8(255, 0, 0).hsl(), 3).unwrap()
+/// assert_eq(colors[1].to_rgba8(), (0, 255, 0, 255))
+/// ```
 fn hue_palette(start: Hsl, count: usize): Option<List<Srgb>> {
     if count > 4096 || !start.hue.is_finite() {
         return Option.None
@@ -446,6 +622,11 @@ priv fn function_color(name: str, body: str): Option<Srgb> {
 }
 
 /// Literal CSS sRGB colors: named, hex, rgb[a] and hsl[a] functions.
+///
+/// ```
+/// use color
+/// assert_eq(color.parse_css("hsl(180 100% 50%)").unwrap().to_rgba8(), (0, 255, 255, 255))
+/// ```
 fn parse_css(text: str): Option<Srgb> {
     if text.len() > 256 {
         return Option.None

@@ -1,5 +1,12 @@
 //! Typed finite-state machines. The application owns the state and event types.
 
+/// An absent rule leaves the current state intact.
+///
+/// ```carrot
+/// use state_machine.{Machine, TransitionError}
+/// let mut machine = Machine.new(0)
+/// assert_eq(machine.handle(0, |_, _| Option.None), Result.Err(TransitionError.Undefined))
+/// ```
 error enum TransitionError : Copy, Clone, Eq, Debug {
     Undefined "this state has no transition for that event",
     Duplicate "the table contains more than one transition for a state and event",
@@ -7,6 +14,12 @@ error enum TransitionError : Copy, Clone, Eq, Debug {
 }
 
 /// A transition rule for a pair of finite state and event enums.
+///
+/// ```carrot
+/// use state_machine.Transition
+/// let rule = Transition { from: false, event: 1, to: true }
+/// assert(rule.to)
+/// ```
 struct Transition<S, E> : Copy, Clone {
     from: S,
     event: E,
@@ -14,6 +27,12 @@ struct Transition<S, E> : Copy, Clone {
 }
 
 /// A validated, deterministic transition table. Listing order is kept for inspection.
+///
+/// ```carrot
+/// use state_machine.{Table, Transition}
+/// let table = Table.new(List.from([Transition { from: false, event: 1, to: true }])).unwrap()
+/// assert_eq(table.next(false, 1), Option.Some(true))
+/// ```
 struct Table<S, E> {
     priv rows: List<Transition<S, E>>,
 }
@@ -23,6 +42,13 @@ where
     S: Copy + Eq,
     E: Copy + Eq,
 {
+    /// Reject duplicate state/event pairs at construction.
+    ///
+    /// ```carrot
+    /// use state_machine.{Table, Transition}
+    /// let rule = Transition { from: false, event: 1, to: true }
+    /// assert(Table.new(List.from([rule, rule])).is_err())
+    /// ```
     fn new(rows: List<Transition<S, E>>): Result<Table<S, E>, TransitionError> {
         if rows.len() > 1024 {
             return Result.Err(TransitionError.TooLarge)
@@ -37,6 +63,13 @@ where
         Result.Ok(Table { rows })
     }
 
+    /// Look up a rule without mutating any machine.
+    ///
+    /// ```carrot
+    /// use state_machine.{Table, Transition}
+    /// let table = Table.new(List.from([Transition { from: false, event: 1, to: true }])).unwrap()
+    /// assert_eq(table.next(false, 7), Option.None)
+    /// ```
     fn next(&self, current: S, event: E): Option<S> {
         for row in self.rows.iter() {
             if row.from == current && row.event == event {
@@ -58,6 +91,12 @@ where
     E: Copy + Eq + Debug,
 {
     /// Deterministic Graphviz DOT for enum states and events.
+    ///
+    /// ```carrot
+    /// use state_machine.{Table, Transition}
+    /// let table = Table.new(List.from([Transition { from: false, event: 1, to: true }])).unwrap()
+    /// assert(table.dot().as_str().contains("false"))
+    /// ```
     fn dot(&self): String {
         let mut output = "digraph machine {{\n".to_string()
         for row in self.rows.iter() {
@@ -72,31 +111,72 @@ where
 }
 
 /// A state machine driven by an application transition table or exhaustive match.
+///
+/// ```carrot
+/// use state_machine.Machine
+/// assert_eq(Machine.new(false).current(), false)
+/// ```
 struct Machine<S> {
     priv current: S,
 }
 
 Machine<S> where S: Copy + Eq {
+    /// Create a machine in the caller-supplied initial state.
+    ///
+    /// ```carrot
+    /// use state_machine.Machine
+    /// let direct = Machine.new(2)
+    /// assert_eq(direct.current(), 2)
+    /// ```
     fn new(initial: S): Machine<S> {
         Machine { current: initial }
     }
 
+    /// Observe the current state without firing an event.
+    ///
+    /// ```carrot
+    /// use state_machine.Machine
+    /// let machine = Machine.new(true)
+    /// assert(machine.current())
+    /// ```
     fn current(&self): S {
         self.current
     }
 
     /// Rejected events do not change state.
+    ///
+    /// ```carrot
+    /// use state_machine.Machine
+    /// let mut machine = Machine.new(false)
+    /// assert_eq(machine.handle(true, |_, e| Option.Some(e)).unwrap(), true)
+    /// ```
     fn handle<E, F: Fn(S, E): Option<S>>(&mut self, event: E, transition: F): Result<S, TransitionError> {
         let next = transition(self.current, event) orelse return Result.Err(TransitionError.Undefined)
         self.current = next
         Result.Ok(next)
     }
 
+    /// Use a checked transition table to drive the current state.
+    ///
+    /// ```carrot
+    /// use state_machine.{Machine, Table, Transition}
+    /// let table = Table.new(List.from([Transition { from: false, event: 1, to: true }])).unwrap()
+    /// let mut machine = Machine.new(false)
+    /// assert(machine.handle_table(1, &table).unwrap())
+    /// ```
     fn handle_table<E: Copy + Eq>(&mut self, event: E, table: &Table<S, E>): Result<S, TransitionError> {
         self.handle(event, |current, input| table.next(current, input))
     }
 
     /// Run exit then entry effects only when a transition changes state.
+    ///
+    /// ```carrot
+    /// use state_machine.Machine
+    /// let mut machine = Machine.new(false)
+    /// let mut seen = 0
+    /// machine.handle_with(true, |_, e| Option.Some(e), |_| { seen += 1 }, |_| {}).unwrap()
+    /// assert_eq(seen, 1)
+    /// ```
     fn handle_with<E, F: Fn(S, E): Option<S>, G: FnMut(S), H: FnMut(S)>(
         &mut self,
         event: E,

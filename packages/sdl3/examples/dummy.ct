@@ -1,7 +1,7 @@
 use std.env
 
 use sdl3.{Color, Config, Event, Session}
-use sdl3.raw.SDL_FRect
+use sdl3.FRect
 use tempfile.TempDir
 
 fn main(): Result<()> {
@@ -29,7 +29,7 @@ fn main(): Result<()> {
     assert_eq(sdl.size(w)?, (32, 24))
     sdl.create_renderer(w, software: true)?
     sdl.clear(w, Color.rgba(0, 0, 0))?
-    let rect = SDL_FRect { x: 1.0, y: 1.0, w: 4.0, h: 3.0 }
+    let rect = FRect { x: 1.0, y: 1.0, w: 4.0, h: 3.0 }
     sdl.draw_rect(w, rect, color)?
     let texture = sdl.texture(w, decoded)?
     sdl.draw_texture(texture, rect)?
@@ -51,6 +51,13 @@ fn main(): Result<()> {
     sdl.write_audio(stream, pcm.as_slice())?
     sdl.flush_audio(stream)?
     assert_eq(sdl.take_audio(stream, pcm.len())?, pcm)
+    assert(sdl.resume_playback(stream).is_err())
+    let playback = sdl.playback_stream(48000, 1)?
+    assert(sdl.take_audio(playback, 8).is_err())
+    sdl.write_audio(playback, pcm.as_slice())?
+    sdl.resume_playback(playback)?
+    sdl.pause_playback(playback)?
+    sdl.close_audio(playback)?
     sdl.close_audio(stream)?
     assert(sdl.close_audio(stream).is_err())
     sdl.close_surface(surface)?

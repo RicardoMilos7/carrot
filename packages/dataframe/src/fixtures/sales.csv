@@ -1,0 +1,7 @@
+region,units,product
+north,2,"blue, large"
+south,5,green
+north,,red
+,3,café
+south,-1,tan
+north,4,""

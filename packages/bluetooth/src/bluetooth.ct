@@ -1,6 +1,15 @@
 //! Bounded Bluetooth LE advertising-data decoding, independent of the platform radio backend.
 use uuid.Uuid
 
+use bluez.{BluetoothError, Bluez, Object}
+
+/// A malformed advertising field or unsupported payload size.
+///
+/// ```
+/// # use bluetooth
+/// let bytes: [u8; 2] = [4, 1]
+/// assert(bluetooth.parse_advertisement(bytes[0..2]).err() == Option.Some(bluetooth.AdvertisingError.Truncated))
+/// ```
 error enum AdvertisingError : Copy, Clone, Eq, Debug {
     TooLarge "advertising payload is too large",
     Truncated "advertising data element exceeds the packet",
@@ -8,16 +17,38 @@ error enum AdvertisingError : Copy, Clone, Eq, Debug {
     BadUuid "invalid Bluetooth UUID",
 }
 
+/// A Bluetooth company identifier and owned advertisement data.
+///
+/// ```
+/// # use bluetooth
+/// let vendor = bluetooth.ManufacturerData { company: 0x004c, payload: List.from([1 as u8]) }
+/// assert_eq(vendor.company, 0x004c)
+/// ```
 struct ManufacturerData : Clone {
     company: u16,
     payload: List<u8>,
 }
 
+/// Owned data advertised for a service UUID.
+///
+/// ```
+/// # use bluetooth
+/// let data = bluetooth.ServiceData { uuid: bluetooth.uuid16(0x180f), payload: List.from([25 as u8]) }
+/// assert_eq(data.payload[0], 25)
+/// ```
 struct ServiceData : Clone {
     uuid: Uuid,
     payload: List<u8>,
 }
 
+/// One decoded packet of advertising data.
+///
+/// ```
+/// # use bluetooth
+/// let bytes: [u8; 3] = [2, 0x0a, 0xf4]
+/// let ad = bluetooth.parse_advertisement(bytes[0..3]).unwrap()
+/// assert_eq(ad.tx_power_dbm, Option.Some(-12))
+/// ```
 struct Advertisement : Clone {
     name: Option<String>,
     tx_power_dbm: Option<i8>,
@@ -35,6 +66,11 @@ priv fn little(data: [u8]): u64 {
 }
 
 /// Expand a 16-bit Assigned Number into the Bluetooth base UUID.
+///
+/// ```
+/// # use bluetooth
+/// assert(bluetooth.uuid16(0x180f) == bluetooth.parse_uuid("180f").unwrap())
+/// ```
 fn uuid16(value: u16): Uuid {
     short_uuid(value as u32)
 }
@@ -44,6 +80,12 @@ priv fn short_uuid(value: u32): Uuid {
 }
 
 /// Parse 16-bit or 32-bit hexadecimal Assigned Numbers, or a full UUID.
+///
+/// ```
+/// # use bluetooth
+/// let service = bluetooth.parse_uuid("0000180f-0000-1000-8000-00805f9b34fb").unwrap()
+/// assert(service == bluetooth.uuid16(0x180f))
+/// ```
 fn parse_uuid(value: str): Result<Uuid, AdvertisingError> {
     let text = if value.starts_with("0x") || value.starts_with("0X") { value[2..value.len()] } else { value }
     if text.len() == 4 || text.len() == 8 {
@@ -77,6 +119,13 @@ priv fn owned(bytes: [u8]): List<u8> {
 
 /// Decode AD structures from one reassembled advertising payload. Unknown AD
 /// types are skipped. A zero length acts as padding, not a partially read field.
+///
+/// ```
+/// # use bluetooth
+/// let bytes: [u8; 3] = [2, 0x09, 65]
+/// let ad = bluetooth.parse_advertisement(bytes[0..3]).unwrap()
+/// assert_eq(ad.name.unwrap().as_str(), "A")
+/// ```
 fn parse_advertisement(bytes: [u8]): Result<Advertisement, AdvertisingError> {
     if bytes.len() > 1650 {
         return Result.Err(AdvertisingError.TooLarge)

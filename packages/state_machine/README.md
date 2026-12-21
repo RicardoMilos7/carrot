@@ -20,7 +20,7 @@ fn transition(state: State, event: Event): Option<State> {
 
 fn main(): Result<()> {
     let mut machine = Machine.new(State.Stopped)
-    assert_eq(machine.handle(Event.Start, transition)?, State.Running)?
+    assert_eq(machine.handle(Event.Start, transition)?, State.Running)
     Result.Ok(())
 }
 ```

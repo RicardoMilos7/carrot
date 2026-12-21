@@ -6,7 +6,19 @@ element lengths, and skips unknown data types. The complete name takes
 precedence over a shortened name. Service and manufacturer data are owned
 bytes; conversion to text is only applied to the advertised name.
 
-This checkpoint is the portable data layer of #1346. It does not configure a
-radio, scan for devices, or implement an operating-system GATT backend.
+The Linux `Bluez` central loads the system sd-bus library at runtime. It can
+snapshot adapters and known devices, start/stop an LE discovery session,
+connect/disconnect an explicitly selected device, inspect managed GATT
+objects, and read/write characteristics and descriptors. Characteristic
+writes can request acknowledgement or use a command. Calls have a finite
+timeout and may block their calling worker. Importing the package does not
+contact the service. macOS/Windows backends, notification channels, live
+advertisement streaming and task parking are not included yet (#1346).
 
-Run the fixture tests with `carrot test packages/bluetooth`.
+- [BlueZ adapter and discovery API](https://github.com/bluez/bluez/blob/master/doc/org.bluez.Adapter.rst)
+- [systemd sd-bus message API](https://www.freedesktop.org/software/systemd/man/latest/sd_bus_message_read_basic.html)
+
+Run `carrot test packages/bluetooth` for the portable fixtures. On Linux,
+`packages/bluetooth/fixtures/check_mock.sh carrot` starts a synthetic BlueZ
+service on an isolated loopback bus to check the native method and codec
+round-trip. It never uses the real system bus or a radio.

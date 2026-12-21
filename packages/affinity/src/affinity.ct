@@ -1,10 +1,17 @@
 //! Native thread affinity and NUMA topology snapshots. Tasks are not threads.
 priv use std.fs
 priv use std.target.{Os, os}
+use numa.NodeAllocator
 
 priv const WORDS: usize = 64
 priv const CAPACITY: usize = WORDS * 64
 
+/// A range, platform, or native affinity failure.
+///
+/// ```
+/// # use affinity
+/// assert(affinity.CoreSet.parse("4096").err() == Option.Some(affinity.AffinityError.InvalidSet))
+/// ```
 error enum AffinityError : Copy, Clone, Eq, Debug {
     Unsupported "this host has no compatible affinity operation",
     InvalidSet "invalid or empty CPU set",
@@ -12,16 +19,37 @@ error enum AffinityError : Copy, Clone, Eq, Debug {
 }
 
 /// A bounded set of logical CPU numbers. On Linux the IDs are kernel CPU
-/// numbers, not ordinal positions in the process's allowed CPU set.
+/// numbers, not ordinal positions in the process's allowed CPU set. Win64
+/// uses group * 64 + processor number.
+///
+/// ```
+/// # use affinity
+/// let set = affinity.CoreSet.parse("0,3-4").unwrap()
+/// assert(set.contains(4))
+/// ```
 struct CoreSet : Clone {
     priv mask: [u64; WORDS],
 }
 
 CoreSet {
+    /// Create an empty set.
+    ///
+    /// ```
+    /// # use affinity
+    /// assert(affinity.CoreSet.new().is_empty())
+    /// ```
     fn new(): CoreSet {
         CoreSet { mask: [0; WORDS] }
     }
 
+    /// Add a logical CPU ID, reporting whether it fits.
+    ///
+    /// ```
+    /// # use affinity
+    /// let mut set = affinity.CoreSet.new()
+    /// assert(set.add(42))
+    /// assert(!set.add(4096))
+    /// ```
     fn add(&mut self, core: usize): bool {
         if core >= CAPACITY {
             return false
@@ -30,6 +58,14 @@ CoreSet {
         true
     }
 
+    /// Remove a CPU ID and return whether it was present.
+    ///
+    /// ```
+    /// # use affinity
+    /// let mut set = affinity.CoreSet.parse("42").unwrap()
+    /// assert(set.remove(42))
+    /// assert(!set.remove(42))
+    /// ```
     fn remove(&mut self, core: usize): bool {
         if core >= CAPACITY {
             return false
@@ -39,10 +75,22 @@ CoreSet {
         present
     }
 
+    /// Return whether the CPU ID is included.
+    ///
+    /// ```
+    /// # use affinity
+    /// assert(affinity.CoreSet.parse("1,4").unwrap().contains(4))
+    /// ```
     fn contains(&self, core: usize): bool {
         core < CAPACITY && self.mask[core / 64] & (1 << (core % 64)) != 0
     }
 
+    /// Return whether no IDs are included.
+    ///
+    /// ```
+    /// # use affinity
+    /// assert(affinity.CoreSet.parse("").unwrap().is_empty())
+    /// ```
     fn is_empty(&self): bool {
         for word in self.mask.iter() {
             if word != 0 {
@@ -52,6 +100,13 @@ CoreSet {
         true
     }
 
+    /// Collect the set's CPU IDs in ascending order.
+    ///
+    /// ```
+    /// # use affinity
+    /// let ids = affinity.CoreSet.parse("3,1").unwrap().ids()
+    /// assert_eq(ids[0], 1)
+    /// ```
     fn ids(&self): List<usize> {
         let mut ids = List<usize>.new()
         for word in 0..WORDS {
@@ -68,6 +123,12 @@ CoreSet {
     }
 
     /// Parse Linux's CPU range notation, e.g. `0-3,8`.
+    ///
+    /// ```
+    /// # use affinity
+    /// let set = affinity.CoreSet.parse("2-4,9").unwrap()
+    /// assert_eq(set.ids().len(), 4)
+    /// ```
     fn parse(text: str): Result<CoreSet, AffinityError> {
         let mut out = CoreSet.new()
         if text.trim().is_empty() {
@@ -112,8 +173,20 @@ priv fn linux_mask(pid: i32): Result<CoreSet, AffinityError> {
     }
 }
 
-/// Snapshot the process leader's CPU mask. It already respects cgroups.
+/// Snapshot the Linux process leader's effective CPU mask. On Windows this
+/// reports a legacy single-group process mask, or `Unsupported` when the
+/// process spans several groups.
+///
+/// ```
+/// # use affinity
+/// if let Result.Ok(cpus) = affinity.available() {
+///     assert(!cpus.is_empty())
+/// }
+/// ```
 fn available(): Result<CoreSet, AffinityError> {
+    if os == Os.Windows {
+        return win_available()
+    }
     if os == Os.Linux {
         return linux_mask(unsafe { getpid() })
     }
@@ -121,16 +194,37 @@ fn available(): Result<CoreSet, AffinityError> {
 }
 
 /// Snapshot the calling native thread's mask.
+///
+/// ```
+/// # use affinity
+/// if let Result.Ok(cpus) = affinity.current_thread() {
+///     assert(!cpus.is_empty())
+/// }
+/// ```
 fn current_thread(): Result<CoreSet, AffinityError> {
+    if os == Os.Windows {
+        return win_current()
+    }
     if os == Os.Linux {
         return linux_mask(0)
     }
     Result.Err(AffinityError.Unsupported)
 }
 
-/// Change the calling native thread's mask. The OS may intersect the set
-/// with cgroup/online CPUs; check `current_thread()` if exactness is needed.
+/// Change the calling native thread's mask. Windows requires a single
+/// processor group. The OS may intersect the set with available CPUs; use
+/// `current_thread()` to observe the effective mask.
+///
+/// ```
+/// # use affinity
+/// fn use_it(chosen: &affinity.CoreSet) {
+///     let _ = affinity.set_current_thread(chosen)
+/// }
+/// ```
 fn set_current_thread(set: &CoreSet): Result<(), AffinityError> {
+    if os == Os.Windows {
+        return win_set(set)
+    }
     if os != Os.Linux {
         return Result.Err(AffinityError.Unsupported)
     }
@@ -146,7 +240,18 @@ fn set_current_thread(set: &CoreSet): Result<(), AffinityError> {
 }
 
 /// The CPU on which this native thread was running when sampled.
+///
+/// ```
+/// # use affinity
+/// if target.os == target.Os.MacOs {
+///     assert(affinity.current_cpu().err() == Option.Some(affinity.AffinityError.Unsupported))
+/// }
+/// ```
 fn current_cpu(): Result<usize, AffinityError> {
+    if os == Os.Windows {
+        let p = win_processor()
+        return Result.Ok(p.group as usize * 64 + p.number as usize)
+    }
     if os == Os.Linux {
         let id = unsafe { sched_getcpu() }
         return if id >= 0 { Result.Ok(id as usize) } else { Result.Err(AffinityError.System) }
@@ -155,7 +260,20 @@ fn current_cpu(): Result<usize, AffinityError> {
 }
 
 /// The NUMA node on which this native thread was running when sampled.
+///
+/// ```
+/// # use affinity
+/// if target.os == target.Os.MacOs {
+///     assert_eq(affinity.current_node().unwrap(), 0)
+/// }
+/// ```
 fn current_node(): Result<u32, AffinityError> {
+    if os == Os.Windows {
+        let mut processor = win_processor()
+        let mut node: u16 = u16.MAX
+        let code = unsafe { GetNumaProcessorNodeEx((&mut processor) as CPtr<WinProcessor>, (&mut node) as CPtr<u16>) }
+        return if code != 0 && node != u16.MAX { Result.Ok(node as u32) } else { Result.Err(AffinityError.System) }
+    }
     if os == Os.Linux {
         let mut node: u32 = 0
         let status = unsafe { getcpu(CPtr.null(), (&mut node) as CPtr<u32>) }
@@ -167,6 +285,13 @@ fn current_node(): Result<u32, AffinityError> {
     Result.Err(AffinityError.Unsupported)
 }
 
+/// A Linux NUMA node and its CPU set and distances.
+///
+/// ```
+/// # use affinity
+/// let node = affinity.Node { id: 0, cores: affinity.CoreSet.new(), distances: List.from([10 as u32]) }
+/// assert_eq(node.distances[0], 10)
+/// ```
 struct Node {
     id: u32,
     cores: CoreSet,
@@ -175,7 +300,24 @@ struct Node {
 
 /// Enumerate Linux NUMA nodes in ascending node order. Node and CPU IDs can
 /// be sparse; distance columns retain the kernel's exported order.
+///
+/// ```
+/// # use affinity
+/// fn use_it() {
+///     let _ = affinity.nodes()
+/// }
+/// ```
 fn nodes(): Result<List<Node>, AffinityError> {
+    if os == Os.Windows {
+        return win_nodes()
+    }
+    if os == Os.MacOs {
+        let mut core_set = CoreSet.new()
+        for i in 0..std.thread.available_parallelism().min(CAPACITY) {
+            let _ = core_set.add(i)
+        }
+        return Result.Ok(List.from([Node { id: 0, cores: core_set, distances: List.from([10 as u32]) }]))
+    }
     if os != Os.Linux {
         return Result.Err(AffinityError.Unsupported)
     }
@@ -217,7 +359,7 @@ test "core ranges preserve sparse bit positions and reject overflow" {
 }
 
 test "current thread may be restricted to one of its native CPU IDs" {
-    if os == Os.Linux {
+    if os == Os.Linux || os == Os.Windows {
         let previous = current_thread()?
         let ids = previous.ids()
         assert(!ids.is_empty())?
@@ -233,4 +375,156 @@ test "current thread may be restricted to one of its native CPU IDs" {
     } else {
         assert(set_current_thread(&CoreSet.new()).err() == Option.Some(AffinityError.Unsupported))?
     }
+}
+
+priv struct WinGroup : C {
+    mask: u64,
+    group: u16,
+    reserved: [u16; 3],
+}
+
+priv struct WinProcessor : C {
+    group: u16,
+    number: u8,
+    reserved: u8,
+}
+
+// lint: allow(dead_code): check Win64 ABI independently of the fixture host.
+priv const GROUP_SIZE: () = if WinGroup.size() == 16 && WinProcessor.size() == 4 {} else {
+    panic("Win64 affinity layout mismatch")
+}
+
+c {
+    priv fn GetCurrentThread(): isize
+    priv fn GetCurrentProcess(): isize
+    priv fn GetThreadGroupAffinity(thread: isize, out: CPtr<WinGroup>): i32
+    priv fn SetThreadGroupAffinity(thread: isize, set: CPtr<WinGroup>, before: CPtr<WinGroup>): i32
+    priv fn GetProcessAffinityMask(process: isize, ours: CPtr<u64>, system: CPtr<u64>): i32
+    priv fn GetProcessGroupAffinity(process: isize, count: CPtr<u16>, groups: CPtr<u16>): i32
+    priv fn GetCurrentProcessorNumberEx(out: CPtr<WinProcessor>)
+    priv fn GetNumaProcessorNodeEx(processor: CPtr<WinProcessor>, node: CPtr<u16>): i32
+    priv fn GetNumaHighestNodeNumber(node: CPtr<u32>): i32
+    priv fn GetNumaNodeProcessorMaskEx(node: u16, result: CPtr<WinGroup>): i32
+    priv fn pthread_self(): CPtr<CVoid>
+    priv fn pthread_mach_thread_np(thread: CPtr<CVoid>): u32
+    priv fn thread_policy_set(thread: u32, flavor: i32, policy: CPtr<i32>, count: u32): i32
+}
+
+priv fn from_group(group: WinGroup): Result<CoreSet, AffinityError> {
+    if group.group as usize >= WORDS {
+        return Result.Err(AffinityError.Unsupported)
+    }
+    let mut set = CoreSet.new()
+    set.mask[group.group as usize] = group.mask
+    Result.Ok(set)
+}
+
+priv fn one_group(set: &CoreSet): Result<WinGroup, AffinityError> {
+    let mut chosen: u16 = u16.MAX
+    let mut mask: u64 = 0
+    for i in 0..WORDS {
+        let bits = set.mask[i]
+        if bits != 0 {
+            if chosen != u16.MAX {
+                return Result.Err(AffinityError.InvalidSet)
+            }
+            chosen = i as u16
+            mask = bits
+        }
+    }
+    if chosen == u16.MAX {
+        return Result.Err(AffinityError.InvalidSet)
+    }
+    Result.Ok(WinGroup { mask, group: chosen, reserved: [0; 3] })
+}
+
+priv fn win_current(): Result<CoreSet, AffinityError> {
+    let mut group = WinGroup { mask: 0, group: 0, reserved: [0; 3] }
+    if unsafe { GetThreadGroupAffinity(GetCurrentThread(), (&mut group) as CPtr<WinGroup>) } == 0 {
+        return Result.Err(AffinityError.System)
+    }
+    from_group(group)
+}
+
+priv fn win_set(set: &CoreSet): Result<(), AffinityError> {
+    let mut group = one_group(set)?
+    if unsafe { SetThreadGroupAffinity(GetCurrentThread(), (&mut group) as CPtr<WinGroup>, CPtr.null()) } == 0 {
+        return Result.Err(AffinityError.System)
+    }
+    Result.Ok(())
+}
+
+priv fn win_available(): Result<CoreSet, AffinityError> {
+    let mut count: u16 = WORDS as u16
+    let mut groups: [u16; WORDS] = [0; WORDS]
+    let process = unsafe { GetCurrentProcess() }
+    if unsafe { GetProcessGroupAffinity(process, (&mut count) as CPtr<u16>, (&mut groups[0]) as CPtr<u16>) } == 0 {
+        return Result.Err(AffinityError.System)
+    }
+    if count != 1 {
+        return Result.Err(AffinityError.Unsupported)
+    }
+    let mut ours: u64 = 0
+    let mut system: u64 = 0
+    if unsafe { GetProcessAffinityMask(process, (&mut ours) as CPtr<u64>, (&mut system) as CPtr<u64>) } == 0
+        || ours == 0 {
+        return Result.Err(AffinityError.Unsupported)
+    }
+    from_group(WinGroup { mask: ours & system, group: groups[0], reserved: [0; 3] })
+}
+
+priv fn win_processor(): WinProcessor {
+    let mut value = WinProcessor { group: 0, number: 0, reserved: 0 }
+    unsafe { GetCurrentProcessorNumberEx((&mut value) as CPtr<WinProcessor>) }
+    value
+}
+
+priv fn win_nodes(): Result<List<Node>, AffinityError> {
+    let mut max: u32 = 0
+    if unsafe { GetNumaHighestNodeNumber((&mut max) as CPtr<u32>) } == 0 || max > 4096 {
+        return Result.Err(AffinityError.System)
+    }
+    let mut result = List<Node>.new()
+    for id in 0..=max {
+        let mut group = WinGroup { mask: 0, group: 0, reserved: [0; 3] }
+        if unsafe { GetNumaNodeProcessorMaskEx(id as u16, (&mut group) as CPtr<WinGroup>) } != 0 {
+            let cores = from_group(group)?
+            // The one-group legacy API doesn't expose distances or the rest
+            // of a node spanning processor groups.
+            result.push(Node { id, cores, distances: List.new() })
+        }
+    }
+    Result.Ok(result)
+}
+
+/// Ask macOS to put threads with the same tag together. This does not pin a
+/// thread to a logical core. Tag zero removes the caller's current hint.
+///
+/// ```
+/// # use affinity
+/// if target.os != target.Os.MacOs {
+///     assert(affinity.hint_together(0).err() == Option.Some(affinity.AffinityError.Unsupported))
+/// }
+/// ```
+fn hint_together(tag: i32): Result<(), AffinityError> {
+    if os != Os.MacOs {
+        return Result.Err(AffinityError.Unsupported)
+    }
+    let mut value = tag
+    // pthread_mach_thread_np returns the pthread's existing Mach port;
+    // no send right is acquired here.
+    let result = unsafe { thread_policy_set(pthread_mach_thread_np(pthread_self()), 4, (&mut value) as CPtr<i32>, 1) }
+    if result == 0 {
+        Result.Ok(())
+    } else {
+        Result.Err(AffinityError.System)
+    }
+}
+
+test "Windows group conversion does not flatten disjoint group masks" {
+    let one = CoreSet.parse("64,67,127")?
+    let group = one_group(&one)?
+    assert_eq((group.group, group.mask), (1, 0x8000000000000009))?
+    assert_eq(from_group(group)?.ids().len(), 3)?
+    assert(one_group(&CoreSet.parse("63,64")?).is_err())?
 }

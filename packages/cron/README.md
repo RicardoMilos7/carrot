@@ -12,7 +12,7 @@ use datetime.TimeZone
 
 fn main(): Result<()> {
     let hourly = Cron.parse("0 * * * *")?
-    assert_eq(hourly.next_after(0, &TimeZone.utc())?, 3600)?
+    assert_eq(hourly.next_after(0, &TimeZone.utc())?, 3600)
     Result.Ok(())
 }
 ```

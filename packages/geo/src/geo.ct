@@ -10,6 +10,12 @@ priv const E2: f64 = F * (2.0 - F)
 priv const EP2: f64 = E2 / (1.0 - E2)
 priv const ALPHABET: str = "0123456789bcdefghjkmnpqrstuvwxyz"
 
+/// Invalid geographic input or a nonconvergent inverse.
+///
+/// ```
+/// use geo
+/// assert(geo.Coordinate.new(-91.0, 0.0).is_err())
+/// ```
 error enum GeoError : Eq, Debug {
     Coordinate "latitude or longitude is out of range",
     Projection "coordinate is outside the projection domain",
@@ -18,11 +24,24 @@ error enum GeoError : Eq, Debug {
     NoConvergence "Vincenty's inverse formula did not converge",
 }
 
+/// Latitude in degrees north of the equator.
+///
+/// ```
+/// use geo
+/// assert_eq(geo.Latitude.new(42.0).unwrap().degrees(), 42.0)
+/// ```
 struct Latitude : Copy, Clone, Eq, Debug {
     priv value: f64,
 }
 
 Latitude {
+    /// Validate a finite latitude in the closed interval [-90, 90].
+    ///
+    /// ```
+    /// use geo
+    /// assert(geo.Latitude.new(90.0).is_ok())
+    /// assert(geo.Latitude.new(91.0).is_err())
+    /// ```
     fn new(degrees: f64): Result<Latitude, GeoError> {
         if !(degrees >= -90.0 && degrees <= 90.0) {
             return Result.Err(GeoError.Coordinate)
@@ -30,16 +49,35 @@ Latitude {
         Result.Ok(Latitude { value: degrees })
     }
 
+    /// Return the latitude in degrees.
+    ///
+    /// ```
+    /// use geo
+    /// assert_eq(geo.Latitude.new(-40.0).unwrap().degrees(), -40.0)
+    /// ```
     fn degrees(&self): f64 {
         self.value
     }
 }
 
+/// Longitude in degrees east of Greenwich.
+///
+/// ```
+/// use geo
+/// assert_eq(geo.Longitude.new(100.0).unwrap().degrees(), 100.0)
+/// ```
 struct Longitude : Copy, Clone, Eq, Debug {
     priv value: f64,
 }
 
 Longitude {
+    /// Validate a finite longitude in the closed interval [-180, 180].
+    ///
+    /// ```
+    /// use geo
+    /// assert(geo.Longitude.new(180.0).is_ok())
+    /// assert(geo.Longitude.new(181.0).is_err())
+    /// ```
     fn new(degrees: f64): Result<Longitude, GeoError> {
         if !(degrees >= -180.0 && degrees <= 180.0) {
             return Result.Err(GeoError.Coordinate)
@@ -47,23 +85,49 @@ Longitude {
         Result.Ok(Longitude { value: degrees })
     }
 
+    /// Return the longitude in degrees.
+    ///
+    /// ```
+    /// use geo
+    /// assert_eq(geo.Longitude.new(-20.0).unwrap().degrees(), -20.0)
+    /// ```
     fn degrees(&self): f64 {
         self.value
     }
 }
 
+/// A pair of validated latitude and longitude angles.
+///
+/// ```
+/// use geo
+/// let p = geo.Coordinate.new(0.0, 20.0).unwrap()
+/// assert_eq(p.longitude.degrees(), 20.0)
+/// ```
 struct Coordinate : Copy, Clone, Eq, Debug {
     latitude: Latitude,
     longitude: Longitude,
 }
 
 Coordinate {
+    /// Construct a geographic position from degree values.
+    ///
+    /// ```
+    /// use geo
+    /// let p = geo.Coordinate.new(2.0, 3.0).unwrap()
+    /// assert_eq(p.latitude.degrees(), 2.0)
+    /// ```
     fn new(latitude: f64, longitude: f64): Result<Coordinate, GeoError> {
         Result.Ok(Coordinate { latitude: Latitude.new(latitude)?, longitude: Longitude.new(longitude)? })
     }
 }
 
 /// A rectangle whose longitude interval may wrap across the date line.
+///
+/// ```
+/// use geo
+/// let box = geo.decode_geohash("ezs42").unwrap()
+/// assert(box.north > box.south)
+/// ```
 struct Bounds : Copy, Clone, Eq, Debug {
     south: f64,
     west: f64,
@@ -72,6 +136,13 @@ struct Bounds : Copy, Clone, Eq, Debug {
 }
 
 Bounds {
+    /// Check the closed latitude and longitude ranges, respecting wrapping.
+    ///
+    /// ```
+    /// use geo
+    /// let p = geo.Coordinate.new(42.6, -5.6).unwrap()
+    /// assert(geo.decode_geohash("ezs42").unwrap().contains(p))
+    /// ```
     fn contains(&self, point: Coordinate): bool {
         let lat = point.latitude.value
         let mut lon = point.longitude.value
@@ -86,6 +157,13 @@ Bounds {
         lat >= self.south && lat <= self.north && in_longitude
     }
 
+    /// Choose a representative center of the geographic box.
+    ///
+    /// ```
+    /// use geo
+    /// let box = geo.decode_geohash("ezs42").unwrap()
+    /// assert(box.contains(box.center()))
+    /// ```
     fn center(&self): Coordinate {
         let east = if self.west > self.east { self.east + 360.0 } else { self.east }
         let lat = (self.south + self.north) * 0.5
@@ -99,6 +177,13 @@ priv fn wrap_longitude(degrees: f64): f64 {
 }
 
 /// Haversine distance on the IUGG mean-radius sphere, in meters.
+///
+/// ```
+/// use geo
+/// let a = geo.Coordinate.new(0.0, 0.0).unwrap()
+/// let b = geo.Coordinate.new(0.0, 90.0).unwrap()
+/// assert((geo.haversine(a, b) - 10007557.221).abs() < 0.005)
+/// ```
 fn haversine(a: Coordinate, b: Coordinate): f64 {
     let a_lat = a.latitude.value.to_radians()
     let b_lat = b.latitude.value.to_radians()
@@ -111,6 +196,13 @@ fn haversine(a: Coordinate, b: Coordinate): f64 {
 }
 
 /// WGS84 ellipsoidal distance in meters. Near-antipodal pairs may return NoConvergence.
+///
+/// ```
+/// use geo
+/// let a = geo.Coordinate.new(0.0, 0.0).unwrap()
+/// let b = geo.Coordinate.new(0.0, 1.0).unwrap()
+/// assert((geo.vincenty(a, b).unwrap() - 111319.49).abs() < 0.02)
+/// ```
 fn vincenty(a: Coordinate, b: Coordinate): Result<f64, GeoError> {
     let l = wrap_longitude(b.longitude.value - a.longitude.value).to_radians()
     let u1 = ((1.0 - F) * a.latitude.value.to_radians().tan()).atan()
@@ -169,6 +261,13 @@ fn vincenty(a: Coordinate, b: Coordinate): Result<f64, GeoError> {
 }
 
 /// Axis-aligned bounds of a mean-sphere distance cap.
+///
+/// ```
+/// use geo
+/// let a = geo.Coordinate.new(0.0, 179.9).unwrap()
+/// let region = geo.bounds_around(a, 50000.0).unwrap()
+/// assert(region.west > region.east)
+/// ```
 fn bounds_around(center: Coordinate, radius_meters: f64): Result<Bounds, GeoError> {
     if !radius_meters.is_finite() || radius_meters < 0.0 {
         return Result.Err(GeoError.Distance)
@@ -187,6 +286,12 @@ fn bounds_around(center: Coordinate, radius_meters: f64): Result<Bounds, GeoErro
 }
 
 /// Encode 1 to 12 base32 digits, with longitude as the first bit.
+///
+/// ```
+/// use geo
+/// let p = geo.Coordinate.new(42.6, -5.6).unwrap()
+/// assert_eq(geo.geohash(p, 5).unwrap().as_str(), "ezs42")
+/// ```
 fn geohash(point: Coordinate, length: usize): Result<String, GeoError> {
     if length == 0 || length > 12 {
         return Result.Err(GeoError.Geohash)
@@ -223,6 +328,12 @@ fn geohash(point: Coordinate, length: usize): Result<String, GeoError> {
 }
 
 /// Decode to bounds, not to an artificially exact point.
+///
+/// ```
+/// use geo
+/// let region = geo.decode_geohash("ezs42").unwrap()
+/// assert(region.contains(region.center()))
+/// ```
 fn decode_geohash(text: str): Result<Bounds, GeoError> {
     if text.is_empty() || text.len() > 12 {
         return Result.Err(GeoError.Geohash)
@@ -259,11 +370,25 @@ fn decode_geohash(text: str): Result<Bounds, GeoError> {
     Result.Ok(bounds)
 }
 
+/// Web Mercator easting and northing in meters.
+///
+/// ```
+/// use geo
+/// let map = geo.web_mercator(geo.Coordinate.new(0.0, 0.0).unwrap()).unwrap()
+/// assert(map.y.abs() < 1e-8)
+/// ```
 struct Mercator : Copy, Clone, Debug {
     x: f64,
     y: f64,
 }
 
+/// Project a geographic position into the square web-tile world.
+///
+/// ```
+/// use geo
+/// let pos = geo.Coordinate.new(0.0, 90.0).unwrap()
+/// assert((geo.web_mercator(pos).unwrap().x - 10018754.171).abs() < 0.005)
+/// ```
 fn web_mercator(point: Coordinate): Result<Mercator, GeoError> {
     if point.latitude.value.abs() > MERCATOR_LAT {
         return Result.Err(GeoError.Projection)
@@ -273,6 +398,13 @@ fn web_mercator(point: Coordinate): Result<Mercator, GeoError> {
     Result.Ok(Mercator { x, y })
 }
 
+/// Recover geographic angles from a square web-tile position.
+///
+/// ```
+/// use geo
+/// let pos = geo.inverse_web_mercator(geo.Mercator { x: 0.0, y: 0.0 }).unwrap()
+/// assert_eq(pos.latitude.degrees(), 0.0)
+/// ```
 fn inverse_web_mercator(point: Mercator): Result<Coordinate, GeoError> {
     let limit = A * f64.PI + 1e-6
     if !(point.x.abs() <= limit && point.y.abs() <= limit) {
@@ -283,6 +415,13 @@ fn inverse_web_mercator(point: Mercator): Result<Coordinate, GeoError> {
     Coordinate.new(lat, lon)
 }
 
+/// UTM zone, hemisphere, and coordinates in meters.
+///
+/// ```
+/// use geo
+/// let p = geo.utm(geo.Coordinate.new(0.0, 3.0).unwrap()).unwrap()
+/// assert_eq(p.zone, 31)
+/// ```
 struct Utm : Copy, Clone, Debug {
     zone: usize,
     northern: bool,
@@ -306,6 +445,13 @@ priv fn central(zone: usize): f64 {
     6.0 * (zone as f64) - 183.0
 }
 
+/// Project a geographic position to its standard WGS84 UTM zone.
+///
+/// ```
+/// use geo
+/// let p = geo.utm(geo.Coordinate.new(0.0, 3.0).unwrap()).unwrap()
+/// assert_eq(p.east, 500000.0)
+/// ```
 fn utm(point: Coordinate): Result<Utm, GeoError> {
     let lat = point.latitude.value
     let lon = point.longitude.value
@@ -345,6 +491,13 @@ fn utm(point: Coordinate): Result<Utm, GeoError> {
     Result.Ok(Utm { zone, northern, east, north: north + (if northern { 0.0 } else { 10000000.0 }) })
 }
 
+/// Recover geographic angles from a WGS84 UTM position.
+///
+/// ```
+/// use geo
+/// let p = geo.inverse_utm(geo.Utm { zone: 31, northern: true, east: 500000.0, north: 0.0 }).unwrap()
+/// assert_eq(p.longitude.degrees(), 3.0)
+/// ```
 fn inverse_utm(point: Utm): Result<Coordinate, GeoError> {
     if point.zone < 1
         || point.zone > 60

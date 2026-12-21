@@ -1,7 +1,27 @@
 //! GLFW 3.4 window sessions and typed polled input.
-use raw
 priv use std.dylib.{Library, LibraryError}
 priv use std.target.{Os, os}
+
+priv use raw
+
+/// Copied button and axis state from a mapped gamepad.
+///
+/// ```
+/// use glfw.GamepadState
+/// let neutral = GamepadState { buttons: [0; 15], axes: [0.0; 6] }
+/// assert_eq(neutral.buttons[0], 0)
+/// ```
+type GamepadState = raw.GLFWgamepadstate
+
+/// A snapshot of the primary monitor's current video mode.
+///
+/// ```
+/// use glfw.{GlfwError, Session, VideoMode}
+/// fn attached_display(glfw: &Session): Result<Option<VideoMode>, GlfwError> {
+///     glfw.primary_monitor()
+/// }
+/// ```
+type VideoMode = raw.GLFWvidmode
 
 priv static mut ACTIVE: bool = false
 priv static mut NEXT_WINDOW: u64 = 1
@@ -11,25 +31,57 @@ priv const PLATFORM_NULL: i32 = 0x00060005
 priv const CLIENT_API: i32 = 0x00022001
 priv const VISIBLE: i32 = 0x00020004
 
+/// Select the ordinary platform or GLFW’s display-free Null platform.
+///
+/// ```
+/// use glfw
+/// assert_eq(glfw.Platform.Null, glfw.Platform.Null)
+/// ```
 enum Platform : Copy, Clone, Eq, Debug {
     Desktop,
     Null,
 }
 
+/// Pick a non-graphics/Vulkan window or an OpenGL context.
+///
+/// ```
+/// use glfw
+/// assert_eq(glfw.ClientApi.None, glfw.ClientApi.None)
+/// ```
 enum ClientApi : Copy, Clone, Eq, Debug {
     None,
     OpenGl,
 }
 
+/// A sampled mouse or keyboard button state.
+///
+/// ```
+/// use glfw
+/// assert(glfw.ButtonState.Pressed != glfw.ButtonState.Released)
+/// ```
 enum ButtonState : Copy, Clone, Eq, Debug {
     Released,
     Pressed,
 }
 
+/// A typed, non-owning identifier checked against its original session.
+///
+/// ```
+/// use glfw.{GlfwError, Session, WindowId}
+/// fn example(g: &mut Session, id: WindowId): Result<(), GlfwError> {
+///     g.close_window(id)
+/// }
+/// ```
 struct WindowId : Copy, Clone, Eq, Debug {
     priv token: u64,
 }
 
+/// An error from argument checks, loading the library, or the glfw runtime.
+///
+/// ```
+/// use glfw.GlfwError
+/// assert(!format("{}", GlfwError.InvalidArgument).is_empty())
+/// ```
 error enum GlfwError : Debug {
     Library(String) "GLFW library: {0}",
     Version "GLFW 3.4 or newer in major version 3 is required",
@@ -166,6 +218,12 @@ priv struct WindowRecord {
 /// Session and live window ownership are confined to the desktop main thread.
 /// Only opaque window identifiers can be copied; closing a window invalidates
 /// its identifier permanently.
+/// Owns native resources and releases outstanding children on drop.
+///
+/// ```
+/// use glfw
+/// assert(unsafe { glfw.Session.open_path("relative") }.is_err())
+/// ```
 struct Session {
     priv library: Library,
     priv api: Api,
@@ -175,6 +233,14 @@ struct Session {
 Session {
     /// The caller must be on the process main thread and must not also use
     /// another library that initializes, terminates or re-hints this GLFW library.
+    /// Load the platform library and initialize the native implementation on the designated thread.
+    ///
+    /// ```
+    /// use glfw.{GlfwError, Session}
+    /// fn example(): Result<Session, GlfwError> {
+    ///     unsafe { Session.open() }
+    /// }
+    /// ```
     unsafe fn open(platform: Platform = Platform.Desktop): Result<Session, GlfwError> {
         let name = match os {
             Os.Windows => "glfw3.dll",
@@ -186,6 +252,12 @@ Session {
 
     /// Main-thread contract as in open. In addition, the path must identify a
     /// trusted GLFW 3.4-compatible native library.
+    /// Load an explicitly trusted absolute library path with the same thread contract as open.
+    ///
+    /// ```
+    /// use glfw
+    /// assert(unsafe { glfw.Session.open_path("relative") }.is_err())
+    /// ```
     unsafe fn open_path(path: str, platform: Platform = Platform.Desktop): Result<Session, GlfwError> {
         Session.start(Library.open(path).map_err(library_error)?, platform)
     }
@@ -211,6 +283,14 @@ Session {
         Result.Ok(Session { library, api, windows: List.new() })
     }
 
+    /// Open a new checked window with the selected client API and visibility.
+    ///
+    /// ```
+    /// use glfw.{GlfwError, Session, WindowId}
+    /// fn example(g: &mut Session): Result<WindowId, GlfwError> {
+    ///     g.create_window(240, 160, "Preview", visible: false)
+    /// }
+    /// ```
     fn create_window(
         &mut self,
         width: i32,
@@ -252,6 +332,14 @@ Session {
         Result.Err(GlfwError.InvalidWindow)
     }
 
+    /// Destroy this window and invalidate the ID.
+    ///
+    /// ```
+    /// use glfw.{GlfwError, Session, WindowId}
+    /// fn example(g: &mut Session, window: WindowId): Result<(), GlfwError> {
+    ///     g.close_window(window)
+    /// }
+    /// ```
     fn close_window(&mut self, id: WindowId): Result<(), GlfwError> {
         let i = self.locate(id)?
         let window = self.windows.remove(i)
@@ -262,6 +350,14 @@ Session {
         }
     }
 
+    /// Query the current logical window size.
+    ///
+    /// ```
+    /// use glfw.{GlfwError, Session, WindowId}
+    /// fn example(g: &Session, window: WindowId): Result<(i32, i32), GlfwError> {
+    ///     g.size(window)
+    /// }
+    /// ```
     fn size(&self, id: WindowId): Result<(i32, i32), GlfwError> {
         let window = unsafe { self.windows[self.locate(id)?].pointer }
         let mut width = 0
@@ -274,6 +370,14 @@ Session {
         Result.Ok((width, height))
     }
 
+    /// Request a different logical window size.
+    ///
+    /// ```
+    /// use glfw.{GlfwError, Session, WindowId}
+    /// fn example(g: &mut Session, window: WindowId): Result<(), GlfwError> {
+    ///     g.resize(window, 320, 200)
+    /// }
+    /// ```
     fn resize(&mut self, id: WindowId, width: i32, height: i32): Result<(), GlfwError> {
         if width <= 0 || height <= 0 {
             return Result.Err(GlfwError.InvalidArgument)
@@ -286,6 +390,14 @@ Session {
         }
     }
 
+    /// Pump native events once before querying input.
+    ///
+    /// ```
+    /// use glfw.{GlfwError, Session}
+    /// fn example(g: &mut Session): Result<(), GlfwError> {
+    ///     g.poll()
+    /// }
+    /// ```
     fn poll(&mut self): Result<(), GlfwError> {
         unsafe {
             let _ = self.api.take_error()
@@ -294,11 +406,27 @@ Session {
         }
     }
 
+    /// Check GLFW’s close-request flag for the window.
+    ///
+    /// ```
+    /// use glfw.{GlfwError, Session, WindowId}
+    /// fn example(g: &Session, window: WindowId): Result<bool, GlfwError> {
+    ///     g.should_close(window)
+    /// }
+    /// ```
     fn should_close(&self, id: WindowId): Result<bool, GlfwError> {
         let window = unsafe { self.windows[self.locate(id)?].pointer }
         unsafe { Result.Ok((self.api.should_close)(window) != 0) }
     }
 
+    /// Set the window’s close-request flag without destroying it.
+    ///
+    /// ```
+    /// use glfw.{GlfwError, Session, WindowId}
+    /// fn example(g: &mut Session, window: WindowId): Result<(), GlfwError> {
+    ///     g.request_close(window)
+    /// }
+    /// ```
     fn request_close(&mut self, id: WindowId): Result<(), GlfwError> {
         let window = unsafe { self.windows[self.locate(id)?].pointer }
         unsafe { (self.api.set_close)(window, 1) }
@@ -306,6 +434,14 @@ Session {
     }
 
     /// Poll a GLFW key code. GLFW reports invalid codes as typed native errors.
+    /// Read a GLFW keyboard code as a typed state.
+    ///
+    /// ```
+    /// use glfw.{ButtonState, GlfwError, Session, WindowId}
+    /// fn example(g: &Session, window: WindowId): Result<ButtonState, GlfwError> {
+    ///     g.key(window, 65)
+    /// }
+    /// ```
     fn key(&self, id: WindowId, code: i32): Result<ButtonState, GlfwError> {
         let window = unsafe { self.windows[self.locate(id)?].pointer }
         unsafe {
@@ -316,6 +452,14 @@ Session {
         }
     }
 
+    /// Read the current state of a GLFW mouse button.
+    ///
+    /// ```
+    /// use glfw.{ButtonState, GlfwError, Session, WindowId}
+    /// fn example(g: &Session, window: WindowId): Result<ButtonState, GlfwError> {
+    ///     g.mouse_button(window, 0)
+    /// }
+    /// ```
     fn mouse_button(&self, id: WindowId, button: i32): Result<ButtonState, GlfwError> {
         let window = unsafe { self.windows[self.locate(id)?].pointer }
         unsafe {
@@ -326,6 +470,14 @@ Session {
         }
     }
 
+    /// Read cursor coordinates relative to the window.
+    ///
+    /// ```
+    /// use glfw.{GlfwError, Session, WindowId}
+    /// fn example(g: &Session, window: WindowId): Result<(f64, f64), GlfwError> {
+    ///     g.cursor(window)
+    /// }
+    /// ```
     fn cursor(&self, id: WindowId): Result<(f64, f64), GlfwError> {
         let window = unsafe { self.windows[self.locate(id)?].pointer }
         let mut x = 0.0
@@ -338,7 +490,15 @@ Session {
         Result.Ok((x, y))
     }
 
-    fn gamepad(&self, joystick: i32): Result<Option<raw.GLFWgamepadstate>, GlfwError> {
+    /// Copy the mapped joystick state, if a gamepad is available.
+    ///
+    /// ```
+    /// use glfw.{GamepadState, GlfwError, Session}
+    /// fn example(g: &Session): Result<Option<GamepadState>, GlfwError> {
+    ///     g.gamepad(0)
+    /// }
+    /// ```
+    fn gamepad(&self, joystick: i32): Result<Option<GamepadState>, GlfwError> {
         let mut state = raw.GLFWgamepadstate { buttons: [0; 15], axes: [0.0; 6] }
         unsafe {
             let _ = self.api.take_error()
@@ -348,7 +508,15 @@ Session {
         }
     }
 
-    fn primary_monitor(&self): Result<Option<raw.GLFWvidmode>, GlfwError> {
+    /// Copy the monitor mode without exposing a native handle.
+    ///
+    /// ```
+    /// use glfw.{GlfwError, Session, VideoMode}
+    /// fn example(g: &Session): Result<Option<VideoMode>, GlfwError> {
+    ///     g.primary_monitor()
+    /// }
+    /// ```
+    fn primary_monitor(&self): Result<Option<VideoMode>, GlfwError> {
         unsafe {
             let _ = self.api.take_error()
             let monitor = (self.api.primary_monitor)()
@@ -362,6 +530,14 @@ Session {
         }
     }
 
+    /// Make the window’s OpenGL context current.
+    ///
+    /// ```
+    /// use glfw.{GlfwError, Session, WindowId}
+    /// fn example(g: &mut Session, window: WindowId): Result<(), GlfwError> {
+    ///     g.make_current(window)
+    /// }
+    /// ```
     fn make_current(&mut self, id: WindowId): Result<(), GlfwError> {
         let window = unsafe { self.windows[self.locate(id)?].pointer }
         unsafe {
@@ -371,6 +547,14 @@ Session {
         }
     }
 
+    /// Swap a window’s OpenGL front and back buffers.
+    ///
+    /// ```
+    /// use glfw.{GlfwError, Session, WindowId}
+    /// fn example(g: &mut Session, window: WindowId): Result<(), GlfwError> {
+    ///     g.present(window)
+    /// }
+    /// ```
     fn present(&mut self, id: WindowId): Result<(), GlfwError> {
         let window = unsafe { self.windows[self.locate(id)?].pointer }
         unsafe {
@@ -380,6 +564,14 @@ Session {
         }
     }
 
+    /// Copy the instance-extension names required by GLFW.
+    ///
+    /// ```
+    /// use glfw.{GlfwError, Session}
+    /// fn example(g: &Session): Result<List<String>, GlfwError> {
+    ///     g.vulkan_extensions()
+    /// }
+    /// ```
     fn vulkan_extensions(&self): Result<List<String>, GlfwError> {
         unsafe {
             let _ = self.api.take_error()
