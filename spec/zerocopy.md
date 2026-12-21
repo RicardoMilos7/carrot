@@ -40,7 +40,9 @@ and socket paths from portable buffered transport.
   attributes but does not request source ownership or ACL preservation.
   Only unsupported-operation and cross-volume errors take the data-only
   fallback; other native errors propagate. `clone_file` on macOS remains
-  data-only and intentionally does not choose fclonefileat.
+  data-only and intentionally does not choose fclonefileat. It uses
+  fcopyfile(COPYFILE_DATA) on the already opened descriptors and reports
+  `zero_copy: false`, because libc may copy through user space.
 - **ZC5. Pipes.** Linux owns separate close-on-exec read/write handles.
   Ordinary reads and writes wait through reactor readiness. A closed
   reader produces an error without terminating the process. One-shot
@@ -50,7 +52,8 @@ and socket paths from portable buffered transport.
   short progress. Filesystem work can still block. On other targets the
   pipe constructor rejects with Unsupported; no buffered tee can preserve
   its non-consuming semantics.
-- **ZC6. Not shipped.** Native data-only macOS clones remain a follow-up. Native Windows transport and range calls are
+- **ZC6. Native verification.** The default macOS data-only path is not a
+  copy-on-write clone; the opt-in metadata-preserving path can be. Native Windows transport and range calls are
   cross-checked, not yet exercised by a native Windows run.
 
 Verification: `carrot test packages/zerocopy` and the release variant cover

@@ -213,6 +213,7 @@ c {
         flags: usize,
     ): i32
     priv fn fclonefileat(fd: i32, dirfd: i32, dest: CPtr<CChar>, flags: u32): i32
+    priv blocking fn fcopyfile(input: i32, output: i32, state: CPtr<CVoid>, flags: u32): i32
     priv fn __error(): CPtr<i32>
 }
 
@@ -364,6 +365,22 @@ priv fn clone_file_impl<F: FnOnce(&File, str, str, u64): Result<Option<Transfer>
             // A declined clone must leave the fresh file empty for the
             // portable copy, including if that copy returns a short result.
             output.set_len(0)?
+        }
+    }
+    if os == Os.MacOs {
+        if kernel && before.size > 0 {
+            let from = input.as_raw_fd() as i32
+            let to = output.as_raw_fd() as i32
+            // COPYFILE_DATA only: preserve the default no-metadata contract.
+            if unsafe { fcopyfile(from, to, CPtr.null(), 8) } == 0 {
+                let bytes = output.seek(SeekFrom.End(0))?
+                output.close()?
+                // libc may copy via a userspace buffer. Do not claim a clone.
+                return Result.Ok(Transfer { bytes, zero_copy: false })
+            }
+            output.set_len(0)?
+            let _ = input.seek(SeekFrom.Start(0))?
+            let _ = output.seek(SeekFrom.Start(0))?
         }
     }
     let bytes = buffered(&mut input, &mut output, before.size)?

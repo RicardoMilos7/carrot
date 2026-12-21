@@ -25,8 +25,13 @@ select it as the I/O backend.
   addressless operation supplies a user-memory pointer. Positional file
   requests transfer their file and buffer into the ring; borrowing a
   caller's buffer is forbidden. Reads expose only the verified length and
-  writes return the original buffer. No request may exceed 1 MiB of
-  payload and the ring owns at most 16 MiB of payload capacity at once.
+  writes return the original buffer. Positional vectored requests accept
+  1–64 nonempty segments and keep both the segment owners and the native
+  vector table alive through completion. Vectored reads expose only the
+  confirmed aggregate prefix across those same segments; vectored writes
+  return the original segments intact. No request may exceed 1 MiB of
+  payload and the ring owns at most 16 MiB of payload capacity at once
+  (including the capacity of vectored request tables).
   Drop discards unsubmitted work and cancels/drains submitted work
   before freeing user-memory buffers. It cannot safely return if the
   kernel refuses to confirm completion, and then aborts instead.
@@ -61,7 +66,7 @@ select it as the I/O backend.
   SQE both own their timespec through completion or drain. Failed link
   staging leaves the previous request unchanged. A kernel timeout CQE
   is separate from the caller's reactor wait deadline.
-- **UR9. Not shipped.** Vectored file I/O, connect, sendmsg/recvmsg,
+- **UR9. Not shipped.** Open/close/stat, connect, sendmsg/recvmsg,
   raw submission, SQPOLL, and benchmarking remain separate.
 
 Verification: `carrot test packages/iouring -v` checks the open and bounds
@@ -69,7 +74,9 @@ paths, plus simulated SQ/CQ reservations, kernel field encodings, and
 descriptor ownership. On an allowed kernel it exercises NOP links, fsync,
 readiness, cancellation, owned read/write, native TCP, and dropping with
 in-flight user memory. A real Linux loopback `accept4` descriptor also tests
-transfer and teardown through a simulated ring on restricted hosts. A
+transfer and teardown through a simulated ring on restricted hosts. The
+vectored fixture tests the same native vector addresses with Linux
+`preadv`/`pwritev` before simulating their CQEs on these hosts. A
 seccomp/kernel-policy skip does not verify the live queue path.
 `tests/s3_iouring` checks compile-time rejection of borrowed buffers and use
 after moving a buffer into a request.

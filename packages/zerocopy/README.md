@@ -25,7 +25,8 @@ pool when choosing the portable path. Windows native execution still needs CI.
 
 `clone_file` creates a fresh destination and attempts Linux copy-on-write
 cloning, or Windows extent cloning for aligned whole-file ranges, before
-falling back to a bounded buffered copy. Other hosts use the portable path. It copies contents only, never overwrites an existing
+falling back to a bounded buffered copy. On macOS, the default uses [fcopyfile](https://github.com/apple-oss-distributions/copyfile/blob/main/copyfile.3)
+with data only and reports no zero-copy claim. Unsupported operations use the portable path. It copies contents only, never overwrites an existing
 destination, and may leave a partially written new file on error. Use
 `clone_file_with_kernel(..., false)` to avoid native filesystem work on the
 calling thread.

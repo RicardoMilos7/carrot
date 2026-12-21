@@ -44,6 +44,12 @@ If the kernel prevents teardown from confirming the remaining ownership,
 the process aborts instead of freeing memory the kernel could still use.
 Compile-fail fixtures reject borrowed buffers and use after transfer.
 
+Use `readv_at` and `writev_at` to submit up to 64 owned segments in a
+single positioned request. The aggregate length still cannot exceed 1 MiB.
+`Completion.buffers` returns the segments in order; a short read empties
+unused segments while retaining their allocations. The ring accounts
+for both payload capacity and vector tables against its 16 MiB budget.
+
 
 For repeatedly used file buffers, `register_buffers` transfers an owned
 table of initialized buffers to Linux. `read_fixed_at` and `write_fixed_at`

@@ -75,7 +75,7 @@ every native backend or every proposed extension is complete.
 | #1311 | `jsonrpc` | Bounded batches and real stdio framing, errors, truncation and notification-only silence. |
 | #1312 | `state_machine` | Typed transitions, stable escaped DOT and compile-time exhaustiveness. |
 | #1313 | `color` | Modern literal CSS color spaces and independent reference controls. |
-| #1344 | `iouring` | Owned positional and fixed buffers, socket sends/receives and accept, timers and cancellation. Synthetic ring tests passed; the kernel refused native ring setup. Connect, additional vectored/message operations and file metadata SQEs remain open. |
+| #1344 | `iouring` | Owned positional, vectored and fixed buffers, socket sends/receives and accept, timers and cancellation. Synthetic ring tests passed; the kernel refused native ring setup. Connect, message socket I/O, file metadata SQEs, and native ring performance remain open. |
 | #1345 | `usb` | USB hotplug, owned asynchronous isochronous transfers and driver restoration exercised by a native libusb mock, not real hardware. |
 | #1346 | `bluetooth` | Filtered BlueZ discovery, advertisement/GATT metadata, and private D-Bus tests. Windows/macOS have adapter-state probes, not native scanning or GATT. |
 | #1347 | `serial` | Linux custom baud readback, both-way PTY I/O and a parked one-worker read. Physical loopback and Windows virtual ports are opt-in. |
