@@ -60,7 +60,7 @@ every native backend or every proposed extension is complete.
 | #629 | `math.signal` | Stable statistics, extreme finite quantiles and Pearson correlation, NaN handling and Fourier transforms against independent fixtures. |
 | #1296 | `raylib` | Safe resource lifetime and input/window recreation. Linux Xvfb software-GL and native-header ABI checks passed. |
 | #1297 | `sdl3` | Owned window, rendering, events and audio; text and IME through a Linux dummy driver. Native desktop IME is not verified. |
-| #1298 | `miniaudio` | Native bounded PCM conversion/filters and null-device capture. Native callbacks copy from pre-rendered PCM; no arbitrary realtime Carrot closure is promised. |
+| #1298 | `miniaudio` | Native bounded PCM conversion/filters and null-device capture. Linux matched 148 C layout entries and exact teardown in both profiles. Native callbacks copy from pre-rendered PCM; arbitrary realtime Carrot closures are not supported. |
 | #1299 | `box2d` | Scoped physics world, filtered sensor overlap, ABI/layout checks, and native Linux/ASan fixtures. |
 | #1300 | `lua` | Named typed calls, protected tracebacks, and panic containment in explicitly isolated Carrot workers. Native Lua 5.4 debug/release and allocator teardown checked on Linux. |
 | #1301 | `glfw` | Scoped native resources and a Vulkan surface exercised with Linux Xvfb/lavapipe and validation enabled. |
@@ -75,11 +75,11 @@ every native backend or every proposed extension is complete.
 | #1311 | `jsonrpc` | Bounded batches and real stdio framing, errors, truncation and notification-only silence. |
 | #1312 | `state_machine` | Typed transitions, stable escaped DOT and compile-time exhaustiveness. |
 | #1313 | `color` | Modern literal CSS color spaces and independent reference controls. |
-| #1344 | `iouring` | Owned operations and cancellable one-shot polls. Synthetic ring tests passed; the restricted kernel refused native ring setup. |
+| #1344 | `iouring` | Owned positional and fixed buffers, socket sends/receives and accept, timers and cancellation. Synthetic ring tests passed; the kernel refused native ring setup. Connect, additional vectored/message operations and file metadata SQEs remain open. |
 | #1345 | `usb` | USB hotplug, owned asynchronous isochronous transfers and driver restoration exercised by a native libusb mock, not real hardware. |
 | #1346 | `bluetooth` | Filtered BlueZ discovery, advertisement/GATT metadata, and private D-Bus tests. Windows/macOS have adapter-state probes, not native scanning or GATT. |
 | #1347 | `serial` | Linux custom baud readback, both-way PTY I/O and a parked one-worker read. Physical loopback and Windows virtual ports are opt-in. |
 | #1349 | `cpu` | Native x86 CPUID/XGETBV and OS topology/identity checks; process-wide feature caching remains open. |
 | #1352 | `blas` | Borrowed array/list matrix windows and immutable validated factors. Netlib and OpenBLAS with LAPACKE were verified on Linux; new Windows/macOS CI gates must pass natively. |
 | #1353 | `zerocopy` | Linux sendfile, copy range, reflink, splice and tee, plus Darwin clone and partial-progress sendfile. Windows overlapped send and extent copies were cross-checked. Native Windows/Darwin behaviors remain unverified. |
-| #1354 | `affinity` | Linux pinning and NUMA placement, Windows group and macOS hint APIs; startup worker pinning is implemented on Linux and Windows; macOS hard affinity is unsupported. |
+| #1354 | `affinity` | Linux pinning and NUMA placement, Windows group and macOS hint APIs; startup worker pinning is implemented on Linux and Windows. Existing thread-handle operations and Windows interleave/distance parity are not shipped; macOS hard affinity is unsupported. |
