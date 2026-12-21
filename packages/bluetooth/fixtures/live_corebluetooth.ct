@@ -1,0 +1,39 @@
+//! Explicit opt-in physical BLE check. See ../corebluetooth.md for the signed
+//! app bundle, Info.plist, and authorization requirements.
+use std.channel.TryRecv
+
+use bluetooth.{BluetoothError, CoreBluetooth, ScanFilter}
+
+fn main() {
+    match CoreBluetooth.scan_events(ScanFilter.new(), 3000, 64) {
+        Result.Ok(scan) => {
+            let outcome = scan.recv_timeout(time.Duration.from_secs(10))
+            let stopped = scan.stop()
+            match outcome {
+                TryRecv.Value(report) => {
+                    println("CoreBluetooth observed peripheral {} (RSSI {:?})", report.id, report.rssi)
+                }
+                TryRecv.Empty => {
+                    eprintln("No nearby CoreBluetooth advertisements arrived within ten seconds")
+                    process.exit(1)
+                }
+                TryRecv.Closed => {
+                    eprintln("CoreBluetooth scan ended early: {stopped:?}")
+                    process.exit(1)
+                }
+            }
+            if stopped.is_err() {
+                eprintln("CoreBluetooth scan failed: {stopped:?}")
+                process.exit(1)
+            }
+        }
+        Result.Err(BluetoothError.AccessDenied(_)) => {
+            eprintln("This process is not already authorized for Bluetooth")
+            process.exit(1)
+        }
+        Result.Err(problem) => {
+            eprintln("CoreBluetooth scan failed: {problem}")
+            process.exit(1)
+        }
+    }
+}

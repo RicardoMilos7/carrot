@@ -61,6 +61,17 @@ def main():
                 cwd=work, env=env, check=True, timeout=180,
             )
             print("Windows: native WinRT scan and GATT fixture built without opening a radio", flush=True)
+        elif host == "Darwin":
+            for name in ("live_corebluetooth", "live_corebluetooth_gatt"):
+                subprocess.run(
+                    [tool, "build", "--offline", *profile, str(FIXTURES / f"{name}.ct"), "-o", str(Path(work) / name)],
+                    cwd=work, env=env, check=True, timeout=180,
+                )
+            subprocess.run(
+                [tool, "test", "--offline", "--lib", "-j1", *profile, str(ROOT / "packages" / "bluetooth"), "CoreBluetooth"],
+                cwd=work, env=env, check=True, timeout=180,
+            )
+            print("macOS: CoreBluetooth fixtures linked and delegate tests ran without opening a radio", flush=True)
 
         print("SKIP virtual HCI: this check uses a private D-Bus service, not btvirt or a radio", flush=True)
         address = env.get("CARROT_TEST_BLUETOOTH") or env.get("BURDIN_TEST_BLUETOOTH")

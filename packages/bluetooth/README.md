@@ -31,8 +31,7 @@ adapter-local connection/disconnection events. BlueZ may coalesce radio
 packets, so an event represents its latest cached advertising properties.
 The older synchronous methods still block their calling worker; use
 `Bluez.on_worker` to run a task-parking sequence of those operations on a
-dedicated, privately opened bus. macOS/Windows central providers are not
-included yet (#1346).
+dedicated, privately opened bus.
 
 - [BlueZ adapter and discovery API](https://github.com/bluez/bluez/blob/master/doc/org.bluez.Adapter.rst)
 - [systemd sd-bus message API](https://www.freedesktop.org/software/systemd/man/latest/sd_bus_message_read_basic.html)
@@ -40,14 +39,26 @@ included yet (#1346).
 Run `carrot test packages/bluetooth` for portable decoding and API examples.
 Use `python3 tests/check_bluetooth.py --carrot carrot` for the host probe;
 add `--release` for that profile. On Linux, add `--require-private-bus` to
-require the synthetic BlueZ service on an private Unix bus. By default,
+require the synthetic BlueZ service on a private Unix bus. By default,
 the validator never uses the system bus or a radio. Linux developers can
 explicitly set `CARROT_TEST_BLUETOOTH` to a test peripheral's six-octet address
 to scan for and read that device's Battery Level, if available. The private
 bus does not emulate a Bluetooth controller.
 
-Adapter-state queries also have a native default-radio probe on Windows
-(WinRT) and macOS (CoreBluetooth). The Darwin probe observes an already
-authorized app and does not request access. These probes are not native
-scanning or GATT clients; discovery, connection, and GATT operations remain
-Linux BlueZ-only. Native non-Linux runtime and radio tests are pending.
+## Native Windows and macOS central
+
+- [Windows WinRT](winrt.md): scan for advertisements, open an explicitly
+  selected address, discover services, read and write characteristics and
+  descriptors, and receive value and connection events. The worker-owned
+  session queries the OS-reported MTU.
+- [macOS CoreBluetooth](corebluetooth.md): use the OS-issued peripheral
+  identifier, not a MAC address. The scan and GATT sessions run callbacks on
+  a dedicated dispatch queue and expose bounded, task-parking event streams.
+  Read/write and notifications require an already authorized host, and the
+  API reports write limits instead of inventing an MTU.
+
+The CI probe builds the platform-specific smoke examples without opening either
+radio. Opt-in Windows hardware testing uses an explicit six-octet test
+peripheral through `CARROT_TEST_BLUETOOTH`. macOS physical tests require the
+signed, authorized fixture app described in the platform guide. Neither native
+backend runs pairing UI or claims physical-device verification from a build.

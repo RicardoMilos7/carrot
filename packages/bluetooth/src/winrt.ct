@@ -75,6 +75,12 @@ priv const IID_DESCRIPTOR2: Guid = Guid {
     d3: 0x406c,
     d4: [0xba, 0x11, 0x10, 0xcd, 0xd1, 0x6b, 0x0e, 0x5e],
 }
+priv const IID_READ_RESULT2: Guid = Guid {
+    d1: 0xa10f50a0,
+    d2: 0xfb43,
+    d3: 0x48af,
+    d4: [0xba, 0xaa, 0x63, 0x8a, 0x5c, 0x63, 0x29, 0xfe],
+}
 priv const IID_BUFFER_FACTORY: Guid = Guid {
     d1: 0x71af914d,
     d2: 0xc10f,
@@ -644,8 +650,40 @@ priv fn gatt_status(code: i32): Result<(), BluetoothError> {
     }
 }
 
-priv unsafe fn check_gatt(status: &Com): Result<(), BluetoothError> {
-    gatt_status(get_i32(status.value, 6, "Windows GATT result status")?)
+priv fn protocol_failure(code: u8): BluetoothError {
+    let detail = format("Windows GATT protocol error (ATT 0x{:02X})", code)
+    // The remote peer can require authorization, authentication, or link
+    // encryption. Report that without automatically pairing or retrying.
+    if code == 0x05 || code == 0x08 || code == 0x0c || code == 0x0f {
+        return BluetoothError.AccessDenied(detail)
+    }
+    BluetoothError.NativeUnavailable(detail)
+}
+
+priv unsafe fn protocol_code(result: Raw, slot: usize): Result<u8, BluetoothError> {
+    let reference = get_object(result, slot, "Windows GATT protocol detail")?
+    let read = method(reference.value, 6) as c fn(Raw, CPtr<u8>): i32
+    let mut code: u8 = 0
+    checked_hresult(read(reference.value, (&mut code) as CPtr<u8>), "Windows GATT ATT code")?
+    Result.Ok(code)
+}
+
+priv unsafe fn check_gatt(status: &Com, read_reply: bool): Result<(), BluetoothError> {
+    let value = get_i32(status.value, 6, "Windows GATT result status")?
+    if value == 2 {
+        let detail = if read_reply {
+            match as_interface(status.value, IID_READ_RESULT2) {
+                Result.Ok(extended) => protocol_code(extended.value, 6).ok(),
+                _ => Option.None,
+            }
+        } else {
+            protocol_code(status.value, 7).ok()
+        }
+        if let Option.Some(code) = detail {
+            return Result.Err(protocol_failure(code))
+        }
+    }
+    gatt_status(value)
 }
 
 priv unsafe fn discover_services(device: &Com, deadline: Instant): Result<List<Closable>, BluetoothError> {
@@ -657,7 +695,7 @@ priv unsafe fn discover_services(device: &Com, deadline: Instant): Result<List<C
     if result.value.is_null() {
         return Result.Err(BluetoothError.InvalidReply)
     }
-    check_gatt(&result)?
+    check_gatt(&result, false)?
     let view = get_object(result.value, 8, "Windows GATT service collection")?
     let size = vector_size(&view, 7)?
     let mut values = List<Closable>.with_capacity(size as usize)
@@ -682,7 +720,7 @@ priv unsafe fn get_gatt_vector(
     if results.value.is_null() {
         return Result.Err(BluetoothError.InvalidReply)
     }
-    check_gatt(&results)?
+    check_gatt(&results, false)?
     get_object(results.value, 8, action)
 }
 
@@ -743,7 +781,7 @@ priv unsafe fn read_gatt(target: &Com, slot: usize, deadline: Instant): Result<L
     if result.value.is_null() {
         return Result.Err(BluetoothError.InvalidReply)
     }
-    check_gatt(&result)?
+    check_gatt(&result, true)?
     read_bytes(&get_object(result.value, 7, "Windows GATT read value")?, 512)
 }
 
@@ -799,7 +837,7 @@ priv unsafe fn write_gatt(
     if result.value.is_null() {
         return Result.Err(BluetoothError.InvalidReply)
     }
-    check_gatt(&result)
+    check_gatt(&result, false)
 }
 
 priv fn device_worker<T: Send, F: FnOnce(&WinrtDevice): Result<T, BluetoothError> + Send>(
@@ -1696,7 +1734,61 @@ priv unsafe fn cccd(characteristic: &Com, mode: i32, deadline: Instant): Result<
     if reply.value.is_null() {
         return Result.Err(BluetoothError.InvalidReply)
     }
-    check_gatt(&reply)
+    check_gatt(&reply, false)
+}
+
+priv unsafe fn connection_events(
+    source: &Com,
+    queue: &Channel<WinrtGattEvent>,
+    faults: &Channel<BluetoothError>,
+): Result<Registration, BluetoothError> {
+    register(
+        source,
+        16,
+        delegate(
+            IID_DELEGATE_CONNECTION,
+            EventOutput.Gatt { value: false, queue: (*queue).clone() },
+            (*faults).clone(),
+        )?,
+    )
+}
+
+WinrtDevice {
+    /// Observe Windows connection transitions during a callback. For the
+    /// initial state query `connected`; this stream only reports changes.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, WinrtDevice, WinrtGattEvent}
+    /// fn observe(device: &WinrtDevice): Result<Option<WinrtGattEvent>, BluetoothError> {
+    ///     device.connection_events(
+    ///         32,
+    ///         |events: &Channel<WinrtGattEvent>|: Result<Option<WinrtGattEvent>, BluetoothError> {
+    ///             Result.Ok(events.recv())
+    ///         },
+    ///     )
+    /// }
+    /// ```
+    fn connection_events<T, F: FnOnce(&Channel<WinrtGattEvent>): Result<T, BluetoothError>>(
+        &self,
+        capacity: usize,
+        receive: F,
+    ): Result<T, BluetoothError> {
+        if capacity == 0 || capacity > 1024 {
+            return Result.Err(BluetoothError.InvalidInput)
+        }
+        let queue = Channel<WinrtGattEvent>.bounded(capacity)
+        let faults = Channel<BluetoothError>.bounded(1)
+        let mut subscription = unsafe { connection_events(&self.device.object, &queue, &faults) }?
+        let result = receive(&queue)
+        queue.close()
+        let closed = subscription.close()
+        if let TryRecv.Value(why) = faults.try_recv() {
+            return Result.Err(why)
+        }
+        let out = result?
+        closed?
+        Result.Ok(out)
+    }
 }
 
 WinrtDevice {
@@ -1744,17 +1836,7 @@ WinrtDevice {
                 delegate(IID_DELEGATE_VALUE, EventOutput.Gatt { value: true, queue: queue.clone() }, faults.clone())?,
             )?
         }
-        let mut connection = unsafe {
-            register(
-                &self.device.object,
-                16,
-                delegate(
-                    IID_DELEGATE_CONNECTION,
-                    EventOutput.Gatt { value: false, queue: queue.clone() },
-                    faults.clone(),
-                )?,
-            )?
-        }
+        let mut connection = unsafe { connection_events(&self.device.object, &queue, &faults) }?
         let config: i32 = if let WinrtWatchMode.Indication = mode { 2 } else { 1 }
         unsafe { cccd(&target, config, deadline) }?
         let result = receive(&queue)
@@ -1834,4 +1916,64 @@ test "WinRT advertisement filter applies name and any service locally" {
     assert(scan_matches(&filter, &ad))?
     filter.name_prefix = Option.Some("sens".to_string())
     assert(!scan_matches(&filter, &ad))?
+}
+
+test "WinRT delegates can publish after their owner releases an independent COM reference" {
+    let queue = Channel<WinrtGattEvent>.bounded(1)
+    let faults = Channel<BluetoothError>.bounded(1)
+    let address = unsafe {
+        let owner = delegate(
+            IID_DELEGATE_CONNECTION,
+            EventOutput.Gatt { value: false, queue: queue.clone() },
+            faults.clone(),
+        )?
+        // The FFI test hands one newly retained native COM reference to a
+        // foreign thread, not a Carrot borrow. The owner drops at block exit.
+        let _ = winrt_delegate_add(owner.value)
+        owner.value as usize
+    }
+    let sender = spawn(|| {
+        unsafe {
+            let com = Com { value: address as Raw }
+            let mut table = MockLinkVtable { before_status: [Raw.null(); 9], status: winrt_fixture_link }
+            let mut link = MockLink { table: (&mut table) as CPtr<MockLinkVtable>, status: 0 }
+            let invoke = method(com.value, 3) as c fn(Raw, Raw, Raw): i32
+            assert_eq(invoke(com.value, (&mut link) as Raw, Raw.null()), 0)
+        }
+    })
+    sender.join()
+    assert(
+        match faults.try_recv() {
+            TryRecv.Empty => true,
+            _ => false,
+        },
+    )?
+    if let TryRecv.Value(WinrtGattEvent.Connection(up)) = queue.try_recv() {
+        assert(!up)?
+    } else {
+        assert(false)?
+    }
+}
+
+test "WinRT ATT authentication failures retain the vendor code" {
+    assert_eq(
+        protocol_failure(0x05),
+        BluetoothError.AccessDenied("Windows GATT protocol error (ATT 0x05)".to_string()),
+    )?
+    assert_eq(
+        protocol_failure(0x08),
+        BluetoothError.AccessDenied("Windows GATT protocol error (ATT 0x08)".to_string()),
+    )?
+    assert_eq(
+        protocol_failure(0x0c),
+        BluetoothError.AccessDenied("Windows GATT protocol error (ATT 0x0C)".to_string()),
+    )?
+    assert_eq(
+        protocol_failure(0x0f),
+        BluetoothError.AccessDenied("Windows GATT protocol error (ATT 0x0F)".to_string()),
+    )?
+    assert_eq(
+        protocol_failure(0x0d),
+        BluetoothError.NativeUnavailable("Windows GATT protocol error (ATT 0x0D)".to_string()),
+    )?
 }

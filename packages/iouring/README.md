@@ -107,6 +107,13 @@ and satisfy the UAPI operation's invariants. Buffer selection and skipped
 CQEs are rejected; use the typed operations for owned descriptors or
 buffers that need safe automatic cleanup.
 
+SQPOLL is opt-in through `RingOptions.sq_poll_idle_ms` and requires
+Linux support for nonregistered descriptors in SQPOLL. It creates a
+kernel submission thread that can stay active for the configured idle
+interval. The ring publishes entries only on submit, and wakes a sleeping
+kernel thread when needed. Its return count is newly published requests,
+not operations already consumed by the kernel.
+
 ### Read benchmark
 
 Run `carrot run --offline --release benches/iouring/read.ct` from the repo

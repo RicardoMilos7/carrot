@@ -10,7 +10,8 @@ Windows free or zeroed pages, and macOS total physical memory for node zero.
 The portable `CoreSet` represents up to 4,096 CPUs and parses Linux range lists.
 A task can migrate between native threads: pinning is a thread operation only.
 Win64 supports current-thread processor groups, current CPU/node samples,
-legacy per-group NUMA node masks and single-group process masks. macOS
+multi-group NUMA node masks on current Windows (legacy single-group node
+masks on older Windows), and single-group process masks. macOS
 returns one synthetic node and offers the native affinity-tag hint, not
 hard pinning.
 

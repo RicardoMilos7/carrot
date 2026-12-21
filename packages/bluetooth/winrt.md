@@ -74,3 +74,10 @@ carrot run packages/bluetooth/fixtures/live_winrt.ct -- 01:23:45:67:89:AB
 With a peripheral that emits Battery Level notifications, append `--watch`
 to enable that specific subscription and require a value within 15 seconds.
 No characteristic or descriptor values are written by this fixture.
+
+Use `device.connection_events(capacity, work)` if you need link transitions
+without subscribing to a characteristic. WinRT reports changes; the initial
+link state is available through `connected`. GATT authentication or encryption
+refusals are reported as `AccessDenied` with the ATT result when Windows
+exposes it. The service and characteristic discovery/granular write APIs
+require Windows 10 version 1703 or later.

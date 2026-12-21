@@ -16,6 +16,7 @@ MANDATORY = {
     "core ranges preserve sparse bit positions and reject overflow",
     "NUMA memory parsing keeps sparse node IDs, byte units, and unknown values",
     "native NUMA memory snapshots never invent a missing count",
+    "Windows NUMA mask projection preserves several processor groups",
     "current thread may be restricted to one of its native CPU IDs",
     "pin a live dedicated thread without changing the caller's affinity",
     "thread pool jobs cannot change worker affinity via a result handle",

@@ -389,9 +389,9 @@ priv fn parse_linux_memory(text: str, node: u32): NodeMemory {
 }
 
 priv fn darwin_memory(): NodeMemory {
-    let mut bytes: u64 = 0
-    let mut size = u64.size()
     let total = if os == Os.MacOs {
+        let mut bytes: u64 = 0
+        let mut size = u64.size()
         let name = CString.from("hw.memsize")
         let rc = unsafe {
             sysctlbyname(name.as_ptr(), (&mut bytes) as CPtr<CVoid>, (&mut size) as CPtr<usize>, CPtr.null(), 0)
@@ -596,7 +596,7 @@ test "thread pool jobs cannot change worker affinity via a result handle" {
     assert_eq(job.join(), 7)?
 }
 
-priv struct WinGroup : C {
+priv struct WinGroup : C, Copy {
     mask: u64,
     group: u16,
     reserved: [u16; 3],
@@ -627,6 +627,9 @@ c {
     priv fn GetNumaAvailableMemoryNodeEx(node: u16, bytes: CPtr<u64>): i32
     priv fn sysctlbyname(name: CPtr<CChar>, out: CPtr<CVoid>, size: CPtr<usize>, value: CPtr<CVoid>, length: usize): i32
     priv fn GetNumaNodeProcessorMaskEx(node: u16, result: CPtr<WinGroup>): i32
+    priv fn GetModuleHandleA(name: CPtr<CChar>): CPtr<CVoid>
+    priv fn GetProcAddress(module: CPtr<CVoid>, name: CPtr<CChar>): CPtr<CVoid>
+    priv fn GetLastError(): u32
     priv fn pthread_self(): CPtr<CVoid>
     priv fn pthread_mach_thread_np(thread: CPtr<CVoid>): u32
     priv fn thread_policy_set(thread: u32, flavor: i32, policy: CPtr<i32>, count: u32): i32
@@ -701,33 +704,161 @@ priv fn win_processor(): WinProcessor {
     value
 }
 
-priv fn win_nodes(): Result<List<Node>, AffinityError> {
-    let mut max: u32 = 0
-    if unsafe { GetNumaHighestNodeNumber((&mut max) as CPtr<u32>) } == 0 || max > 4096 {
+priv fn combine_win_groups(groups: [WinGroup]): Result<CoreSet, AffinityError> {
+    let mut set = CoreSet.new()
+    for group in groups.iter() {
+        let i = group.group as usize
+        if i >= WORDS {
+            return Result.Err(AffinityError.Unsupported)
+        }
+        set.mask[i] = set.mask[i] | group.mask
+    }
+    Result.Ok(set)
+}
+
+priv fn win_mask_v2(): CPtr<CVoid> {
+    unsafe {
+        if os == Os.Windows {
+            let library = CString.from("kernel32.dll")
+            let name = CString.from("GetNumaNodeProcessorMask2")
+            // Use the system module already loaded by Windows, not a path or a search.
+            let module = GetModuleHandleA(library.as_ptr())
+            if !module.is_null() {
+                return GetProcAddress(module, name.as_ptr())
+            }
+        }
+        CPtr.null()
+    }
+}
+
+// Both native query shapes are injected so the modern/legacy decisions and length handling can be checked
+// without requiring a multi-group Windows machine.
+priv fn query_win_node<
+    New: FnOnce(u16, &mut [WinGroup; WORDS]): (u32, u16),
+    Legacy: FnOnce(u16, &mut WinGroup): bool,
+>(id: u16, has_v2: bool, v2: New, legacy: Legacy): Result<Option<CoreSet>, AffinityError> {
+    let blank = WinGroup { mask: 0, group: 0, reserved: [0; 3] }
+    if !has_v2 {
+        let mut group = blank
+        if !legacy(id, &mut group) {
+            return Result.Ok(Option.None)
+        }
+        return Result.Ok(Option.Some(from_group(group)?))
+    }
+    let mut groups: [WinGroup; WORDS] = [blank; WORDS]
+    let (status, used) = v2(id, &mut groups)
+    if status == 87 {
+        // ERROR_INVALID_PARAMETER: node numbering can contain holes.
+        return Result.Ok(Option.None)
+    }
+    if status == 122 || used as usize > WORDS {
+        return Result.Err(AffinityError.Unsupported)
+    }
+    if status != 0 {
         return Result.Err(AffinityError.System)
     }
-    let mut result = List<Node>.new()
-    for id in 0..=max {
-        let mut group = WinGroup { mask: 0, group: 0, reserved: [0; 3] }
-        if unsafe { GetNumaNodeProcessorMaskEx(id as u16, (&mut group) as CPtr<WinGroup>) } != 0 {
-            let cores = from_group(group)?
-            // The one-group legacy API doesn't expose distances or the rest
-            // of a node spanning processor groups.
-            let mut free_bytes: u64 = 0
-            let free = if unsafe { GetNumaAvailableMemoryNodeEx(id as u16, (&mut free_bytes) as CPtr<u64>) } != 0 {
-                Option.Some(free_bytes)
-            } else {
-                Option.None
-            }
-            result.push(Node {
+    Result.Ok(Option.Some(combine_win_groups(groups[0..used as usize])?))
+}
+
+priv fn win_node_cores(id: u16, mask_v2: CPtr<CVoid>): Result<Option<CoreSet>, AffinityError> {
+    if os == Os.Windows {
+        unsafe {
+            return query_win_node(
                 id,
-                cores,
-                distances: List.new(),
-                memory: NodeMemory { total_bytes: Option.None, free_bytes: free },
-            })
+                !mask_v2.is_null(),
+                |node, groups| {
+                    let mut used: u16 = 0
+                    let call = mask_v2 as c fn(u16, CPtr<WinGroup>, u16, CPtr<u16>): i32
+                    let status: u32 = if call(
+                        node,
+                        (&mut groups[0]) as CPtr<WinGroup>,
+                        WORDS as u16,
+                        (&mut used) as CPtr<u16>,
+                    ) ==
+                        0 {
+                        let why = GetLastError()
+                        if why == 0 {
+                            1
+                        } else {
+                            why
+                        }
+                    } else {
+                        0
+                    }
+                    (status, used)
+                },
+                |node, group| GetNumaNodeProcessorMaskEx(node, (&mut *group) as CPtr<WinGroup>) != 0,
+            )
         }
     }
-    Result.Ok(result)
+    Result.Err(AffinityError.Unsupported)
+}
+
+priv fn win_nodes(): Result<List<Node>, AffinityError> {
+    if os == Os.Windows {
+        let mut max: u32 = 0
+        if unsafe { GetNumaHighestNodeNumber((&mut max) as CPtr<u32>) } == 0 || max > 4096 {
+            return Result.Err(AffinityError.System)
+        }
+        let mask_v2 = unsafe { win_mask_v2() }
+        let mut result = List<Node>.new()
+        for id in 0..=max {
+            if let Option.Some(cores) = unsafe { win_node_cores(id as u16, mask_v2) }? {
+                let mut free_bytes: u64 = 0
+                let free = if unsafe { GetNumaAvailableMemoryNodeEx(id as u16, (&mut free_bytes) as CPtr<u64>) } != 0 {
+                    Option.Some(free_bytes)
+                } else {
+                    Option.None
+                }
+                result.push(Node {
+                    id,
+                    cores,
+                    distances: List.new(),
+                    memory: NodeMemory { total_bytes: Option.None, free_bytes: free },
+                })
+            }
+        }
+        return Result.Ok(result)
+    }
+    Result.Err(AffinityError.Unsupported)
+}
+
+test "Windows NUMA mask projection preserves several processor groups" {
+    let modern = query_win_node(
+        7,
+        true,
+        |node, groups| {
+            assert_eq(node, 7)
+            groups[0] = WinGroup { mask: 1 << 63, group: 0, reserved: [0; 3] }
+            groups[1] = WinGroup { mask: 1 << 1, group: 2, reserved: [0; 3] }
+            groups[2] = WinGroup { mask: 1 << 35, group: 4, reserved: [0; 3] }
+            (0, 3)
+        },
+        |_, _| { panic("legacy query on a modern host") },
+    )?
+    assert_eq(modern.unwrap().ids(), List.from([63 as usize, 129, 291]))?
+    let legacy = query_win_node(7, false, |_, _| { panic("missing modern symbol") }, |node, group| {
+        assert_eq(node, 7)
+        *group = WinGroup { mask: 1 << 5, group: 2, reserved: [0; 3] }
+        true
+    })?
+    assert_eq(legacy.unwrap().ids(), List.from([133 as usize]))?
+    let hole = query_win_node(7, true, |_, _| (87, 0), |_, _| false)?
+    assert(hole.is_none())?
+    let absent = query_win_node(7, false, |_, _| (0, 0), |_, _| false)?
+    assert(absent.is_none())?
+    let overflow = query_win_node(7, true, |_, _| (122, 65), |_, _| false)
+    assert_eq(overflow.err(), Option.Some(AffinityError.Unsupported))?
+    let out_of_range = query_win_node(
+        7,
+        true,
+        |_, groups| {
+            groups[0] = WinGroup { mask: 1, group: WORDS as u16, reserved: [0; 3] }
+            (0, 1)
+        },
+        |_, _| false,
+    )
+    assert_eq(out_of_range.err(), Option.Some(AffinityError.Unsupported))?
 }
 
 /// Ask macOS to put threads with the same tag together. This does not pin a

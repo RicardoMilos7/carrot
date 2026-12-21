@@ -35,8 +35,8 @@ select it as the I/O backend.
   Drop discards unsubmitted work and cancels/drains submitted work
   before freeing user-memory buffers. It cannot safely return if the
   kernel refuses to confirm completion, and then aborts instead.
-  SQPOLL, which could consume unpublished entries during teardown, is
-  not exposed.
+  SQPOLL cannot consume entries past the published tail, so unpublished
+  entries are discarded the same way even with its polling thread active.
 - **UR5. Fixed files.** The kernel takes references to registered descriptors.
   Existing callers retain the original File values. Updating or unregistering
   a file table requires no outstanding operations. Fixed-file fsync names a
@@ -85,8 +85,16 @@ select it as the I/O backend.
   kernel to release its reference, without closing the caller's original
   descriptor. The slot cannot be reused until its CQE, and a vacant slot
   needs a successful registration update before other requests can use it.
-- **UR12. Not shipped.**
-  raw submission, SQPOLL, and benchmarking remain separate.
+- **UR12. Raw entries.** Unsafe submission uses the same key and queue
+  capacity rules and drains one completion per entry. External pointers
+  or resources remain the caller's responsibility. Multishot and
+  auxiliary CQEs, register/map mutation and completion suppression do
+  not satisfy its safety contract.
+- **UR13. SQPOLL.** An opt-in idle interval starts a Linux polling thread
+  only when nonregistered descriptors are supported. Submit publishes
+  the tail, issues the required memory barrier, and wakes a sleeping
+  thread if requested by the kernel. SQPOLL reports newly published
+  entries instead of the count synchronously consumed.
 
 Verification: `carrot test packages/iouring -v` checks the open and bounds
 paths, plus simulated SQ/CQ reservations, kernel field encodings, and

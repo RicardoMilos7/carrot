@@ -29,9 +29,11 @@ Stage 3 issue #1354. This describes the `affinity` package and its scheduler int
 - **AF5. Win64 behavior.** Group/number maps to `group * 64 + number`.
   Current-thread queries and setting use group APIs, and a set spanning
   multiple groups is rejected. Legacy process-wide queries report
-  unsupported for multi-group processes. Legacy node masks do not expose
-  full multi-group membership or a distance matrix. The allocator's
-  Windows policy is advisory preferred-node allocation, not strict binding.
+  unsupported for multi-group processes. NUMA nodes include all processors
+  when Windows exports the group-aware node mask API. Older versions only
+  report the group returned by the legacy query. Windows does not expose a
+  distance matrix through these APIs; its allocator is advisory preferred-node
+  allocation, not strict binding.
 - **AF6. macOS behavior.** Exposes a synthetic one-node topology and a
   thread affinity-tag hint. It does not expose hard affinity.
 - **AF7. Scheduler workers.** Linux and Win64 accept `pin_scheduler_workers`

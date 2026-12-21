@@ -46,18 +46,21 @@ BlueZ central.
   against a new, worker-owned bus and returns the result through a channel.
   The caller parks while the worker is in an OS call. Direct calls on an
   existing `Bluez` still use their synchronous contract.
-- **BTLE8. Not shipped.** Windows/macOS providers and native virtual-controller
-  integration remain follow-ups.
-
-Verification: `carrot test packages/bluetooth` covers AD, UUIDs, and path bounds.
-`python3 tests/check_bluetooth.py --carrot carrot` verifies the host boundary.
-On Linux, `--require-private-bus` also demands real sd-bus messaging against a
-synthetic BlueZ service on container loopback. This fixture uses no system bus
-or controller. Physical discovery, connect, and optional Battery Level read
-only run on Linux when an explicit `CARROT_TEST_BLUETOOTH` address is supplied.
-
-Adapter-state queries also have a native default-radio probe on Windows
-(WinRT) and macOS (CoreBluetooth). The Darwin probe observes an already
-authorized app and does not request access. These probes are not native
-scanning or GATT clients; discovery, connection, and GATT operations remain
-Linux BlueZ-only. Native non-Linux runtime and radio tests are pending.
+- **BTLE8. Windows.** The WinRT provider delivers owned advertising packets,
+  and opens explicitly selected device addresses in a dedicated COM apartment.
+  It supports GATT discovery, characteristic and descriptor transfer, bounded
+  notification and indication streams, connection changes, and optional MTU.
+  Attribute handles belong to one device session; WinRT access and ATT status
+  are translated without starting pairing.
+- **BTLE9. macOS.** CoreBluetooth uses OS-issued peripheral identifiers and a
+  serial Objective-C delegate queue. Advertisement and GATT operations copy
+  native payloads into owned values. Connections serialize operations,
+  reject stale attribute tokens, and expose write limits rather than MTU.
+  Usage-description and OS authorization must already be present.
+- **BTLE10. Verification.** `carrot test packages/bluetooth` covers advertising,
+  UUID, COM event/refcount and CoreBluetooth delegate/attribute fixtures.
+  `python3 tests/check_bluetooth.py --carrot carrot` checks platform boundaries
+  and builds the native OS smoke examples without using a radio. Linux
+  `--require-private-bus` also demands real sd-bus messaging against a
+  synthetic BlueZ service on a private Unix socket, not a virtual HCI controller.
+  Physical tests are explicit and use the platform's documented fixture.

@@ -1,0 +1,45 @@
+//! Read-only, opt-in CoreBluetooth smoke test on a specified peripheral.
+//! See ../corebluetooth.md for bundle and authorization requirements.
+use bluetooth.{BluetoothError, CoreBluetooth, Uuid, uuid16}
+
+fn inspect(id: Uuid): Result<(), BluetoothError> {
+    let mut link = CoreBluetooth.connect(id, 5000, 32)?
+    let limits = link.write_limits()?
+    println("write limits (request, command): {}, {}", limits.with_response, limits.without_response)
+    for service in link.services()?.into_iter() {
+        println("service {}", service.uuid)
+        for characteristic in link.characteristics(&service)?.into_iter() {
+            println("  characteristic {}", characteristic.uuid)
+            for descriptor in link.descriptors(&characteristic)?.into_iter() {
+                println("    descriptor {}", descriptor.uuid)
+            }
+            if service.uuid == uuid16(0x180f) && characteristic.uuid == uuid16(0x2a19) {
+                let battery = link.read_characteristic(&characteristic)?
+                if battery.len() == 1 {
+                    println("battery level: {}%", battery[0])
+                }
+            }
+        }
+    }
+    link.close()
+}
+
+fn main() {
+    let argv = env.args()
+    if argv.len() != 2 {
+        eprintln("usage: live_corebluetooth_gatt PERIPHERAL_UUID")
+        process.exit(2)
+    }
+    match Uuid.parse(argv[1].as_str()) {
+        Result.Ok(id) => {
+            if let Result.Err(why) = inspect(id) {
+                eprintln("CoreBluetooth GATT check failed: {why}")
+                process.exit(1)
+            }
+        }
+        Result.Err(why) => {
+            eprintln("expected a peripheral UUID: {why}")
+            process.exit(2)
+        }
+    }
+}

@@ -55,7 +55,7 @@ every native backend or every proposed extension is complete.
 | #603 | `db`, `examples/db-migrate` | Typed queries, row decoding, versioned migrations, deterministic snapshots, and compile-time SQL name checking. SQLite is fixture-verified end to end; PostgreSQL and MySQL live capture still needs a server run. |
 | #608 | `std.testing`, `test_support` | Reflected input shrinking, full-width saved seed replay, exact model trace replay, and bounded stateful reduction. |
 | #610 | `test_support`, existing snapshot runner | Structured JSON and YAML redaction with file/inline, review and CI modes. |
-| #612 | `tests/stage3_formats` | Structured JSON/TOML/YAML/XML/CSV/INI/CBOR/MessagePack/Bincode round trips; scheduled instrumentation is Linux-only and the targets receive typed value choices, not arbitrary malformed documents. |
+| #612 | `tests/stage3_formats` | Structured JSON/TOML/YAML/XML/CSV/INI/CBOR/MessagePack/Bincode round trips; normal tests replay bounded independently written byte fixtures. Scheduled instrumentation is Linux-only and targets structured values. |
 | #614 | `httpmock` | Request matching, exact counts, explicitly forbidden requests, and binary fixtures with atomic no-clobber saves. |
 | #629 | `math.signal` | Stable statistics, extreme finite quantiles and Pearson correlation, NaN handling and Fourier transforms against independent fixtures. |
 | #1296 | `raylib` | Safe resource lifetime and input/window recreation. Linux Xvfb software-GL and native-header ABI checks passed. |
@@ -75,11 +75,11 @@ every native backend or every proposed extension is complete.
 | #1311 | `jsonrpc` | Bounded batches and real stdio framing, errors, truncation and notification-only silence. |
 | #1312 | `state_machine` | Typed transitions, stable escaped DOT and compile-time exhaustiveness. |
 | #1313 | `color` | Modern literal CSS color spaces and independent reference controls. |
-| #1344 | `iouring` | Owned positional, vectored and fixed buffers, TCP accept/connect/send/receive and message I/O, directory-relative open/statx, linked timers and cancellation. Typed SQE fixtures exercise real syscalls with synthetic completions; actual ring setup was denied on the development kernel. |
-| #1345 | `usb` | USB hotplug, owned asynchronous isochronous transfers and driver restoration exercised by a native libusb mock, not real hardware. |
-| #1346 | `bluetooth` | Filtered BlueZ discovery, advertisement/GATT metadata, and private D-Bus tests. Windows has compile-checked WinRT device sessions and GATT operations. Native non-Linux radio behavior still needs verification. |
+| #1344 | `iouring` | Owned positional, vectored and fixed buffers, TCP accept/connect/send/receive and message I/O, directory-relative open/statx, linked timers, cancellation, registered CLOSE, optional SQPOLL, and a single-CQE unsafe escape hatch. Typed SQE fixtures exercise real syscalls with synthetic completions; actual ring setup was denied on the development kernel. |
+| #1345 | `usb` | Recorded USB keyboard, storage and composite descriptors; hotplug, owned isochronous transfers and driver restoration tested with a native libusb mock, not hardware. |
+| #1346 | `bluetooth` | Filtered BlueZ discovery, advertisement/GATT metadata, and private D-Bus tests. Compile-checked WinRT and CoreBluetooth scanning, connection, GATT discovery/read/write and value streams. Native platform builds and explicit radio runs are separate verification. |
 | #1347 | `serial` | Linux custom baud readback, both-way PTY I/O and a parked one-worker read. Physical loopback and Windows virtual ports are opt-in. |
 | #1349 | `cpu` | Native x86 CPUID/XGETBV and OS topology/identity checks, plus a shared process-wide feature mask for dispatch. |
 | #1352 | `blas` | Borrowed array/list matrix windows and immutable validated factors. Netlib and OpenBLAS with LAPACKE were verified on Linux; new Windows/macOS CI gates must pass natively. |
 | #1353 | `zerocopy` | Linux sendfile, copy range, reflink, splice and tee, plus Darwin clone and partial-progress sendfile. Windows overlapped send and extent copies were cross-checked. Linux verified that a blocked native socket send parks the only worker. Native Windows/Darwin behaviors remain unverified. |
-| #1354 | `affinity` | Linux pinning and NUMA placement, Windows group and macOS hint APIs; startup worker pinning is implemented on Linux and Windows. Live dedicated thread handles support affinity on Linux and Windows; pooled jobs do not. Windows interleave/distance parity and macOS hard affinity are unsupported. |
+| #1354 | `affinity` | Linux pinning and NUMA placement, Windows group APIs, per-node physical memory counts where available, and macOS hints; startup worker pinning is implemented on Linux and Windows. Live dedicated thread handles support affinity on Linux and Windows; pooled jobs do not. Windows interleave/distance parity and macOS hard affinity are unsupported. |

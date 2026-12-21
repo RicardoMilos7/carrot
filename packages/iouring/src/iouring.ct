@@ -13,6 +13,11 @@ priv const ENTER: isize = 426
 priv const REGISTER: isize = 427
 priv const CQ_OFFSET: i64 = 0x08000000
 priv const SQE_OFFSET: i64 = 0x10000000
+priv const SETUP_SQPOLL: u32 = 2
+priv const SQ_NEED_WAKEUP: u32 = 1
+priv const ENTER_SQ_WAKEUP: u32 = 2
+priv const FEAT_SQPOLL_NONFIXED: u32 = 128
+priv const MAX_SQ_POLL_IDLE_MS: u32 = 60000
 priv const MAX_ENTRIES: u32 = 4096
 priv const MAX_PAYLOAD: usize = 1048576
 priv const MAX_IOVECS: usize = 64
@@ -248,7 +253,11 @@ Mapping : Drop {
 }
 
 priv fn errno(): i32 {
-    unsafe { *__errno_location() }
+    if os == Os.Linux {
+        unsafe { *__errno_location() }
+    } else {
+        38 // ENOSYS; no Linux libc symbol is present on portable builds.
+    }
 }
 
 priv fn connect_map(fd: i32, size: usize, offset: i64): Result<Mapping, RingError> {
@@ -283,6 +292,7 @@ priv fn valid_params(p: &Setup, sq_bytes: usize, cq_bytes: usize): bool {
         && bound(p.sq.head, 4, 4, sq_bytes)
         && bound(p.sq.tail, 4, 4, sq_bytes)
         && bound(p.sq.mask, 4, 4, sq_bytes)
+        && bound(p.sq.flags, 4, 4, sq_bytes)
         && bound(p.sq.array, p.sq_entries as usize * 4, 4, sq_bytes)
         && bound(p.cq.head, 4, 4, cq_bytes)
         && bound(p.cq.tail, 4, 4, cq_bytes)
@@ -422,6 +432,9 @@ priv struct PathRequest {
 struct RingOptions : Copy, Clone {
     completion_entries: Option<u32>,
     single_issuer: bool,
+    /// When present, opt into SQPOLL with a 1–60,000 ms idle interval.
+    /// Permissions and support for ordinary file descriptors are required.
+    sq_poll_idle_ms: Option<u32>,
 }
 
 RingOptions {
@@ -433,7 +446,7 @@ RingOptions {
     /// assert(!defaults.single_issuer)
     /// ```
     fn new(): RingOptions {
-        RingOptions { completion_entries: Option.None, single_issuer: false }
+        RingOptions { completion_entries: Option.None, single_issuer: false, sq_poll_idle_ms: Option.None }
     }
 }
 
@@ -523,10 +536,12 @@ Ring {
     /// }
     /// ```
     fn with_cq_size(entries: u32, completion_entries: Option<u32>): Result<Ring, RingError> {
-        Ring.with(entries, RingOptions { completion_entries, single_issuer: false })
+        Ring.with(entries, RingOptions { completion_entries, single_issuer: false, sq_poll_idle_ms: Option.None })
     }
 
-    /// Create a ring with explicit completion size and issuer options.
+    /// Create a ring with optional CQ sizing, single issuer and SQPOLL.
+    /// SQPOLL opts into a kernel submission thread and can be unavailable
+    /// under the current kernel or policy.
     /// Completion capacity must be at least two; one slot is reserved
     /// for the cancellation of a pending request.
     ///
@@ -542,18 +557,30 @@ Ring {
             return Result.Err(RingError.Unsupported)
         }
         let cq_entries = completion_entries.unwrap_or(0)
+        let poll_idle = options.sq_poll_idle_ms.unwrap_or(0)
         if entries == 0
             || entries > MAX_ENTRIES
             || cq_entries > MAX_ENTRIES * 2
+            || (options.sq_poll_idle_ms.is_some() && (poll_idle == 0 || poll_idle > MAX_SQ_POLL_IDLE_MS))
             || (completion_entries.is_some() && (cq_entries < 2 || cq_entries < entries)) {
             return Result.Err(RingError.BadSize)
+        }
+        let mut flags: u32 = 0
+        if completion_entries.is_some() {
+            flags |= 8
+        }
+        if options.single_issuer {
+            flags |= 4096
+        }
+        if options.sq_poll_idle_ms.is_some() {
+            flags |= SETUP_SQPOLL
         }
         let mut settings = Setup {
             sq_entries: 0,
             cq_entries,
-            flags: (if completion_entries.is_some() { 8 } else { 0 }) | (if options.single_issuer { 4096 } else { 0 }),
+            flags,
             cpu: 0,
-            idle: 0,
+            idle: poll_idle,
             features: 0,
             wq_fd: 0,
             reserved: [0; 3],
@@ -592,6 +619,9 @@ Ring {
             )
         }
         let fd = Descriptor { value: f as i32 }
+        if options.sq_poll_idle_ms.is_some() && settings.features & FEAT_SQPOLL_NONFIXED == 0 {
+            return Result.Err(RingError.Unsupported)
+        }
         // The sizes are bounded before mapping even if layouts change.
         if settings.sq.array > 1048576
             || settings.cq.cqes > 1048576
@@ -1411,8 +1441,10 @@ Ring {
         Option.None
     }
 
-    /// Publish staged entries and ask the kernel to consume them. Repeat
-    /// after a partial submission; no entry is copied a second time.
+    /// Publish staged entries and ask the kernel to consume them. Normal
+    /// rings report how many entries the kernel consumed; retry partial
+    /// submissions. SQPOLL reports newly published entries instead, which
+    /// are consumed asynchronously by the kernel submission thread.
     ///
     /// ```
     /// # use iouring
@@ -1429,12 +1461,47 @@ Ring {
         if remaining == 0 {
             return Result.Ok(0)
         }
+        if self.uses_sq_poll() {
+            return self.publish_sq_poll()
+        }
         unsafe { __atomic_store_u32(word(self.sq.pointer, self.settings.sq.tail), self.staged) }
         let n = unsafe { syscall(ENTER, self.fd.value, remaining, 0 as u32, 0 as u32, CPtr<u8>.null(), 0 as usize) }
         if n < 0 {
             Result.Err(RingError.Kernel(errno()))
         } else {
             Result.Ok(n as u32)
+        }
+    }
+
+    priv fn uses_sq_poll(&self): bool {
+        self.settings.flags & SETUP_SQPOLL != 0
+    }
+
+    priv fn publish_sq_poll(&self): Result<u32, RingError> {
+        if os == Os.Linux {
+            let tail = unsafe { word(self.sq.pointer, self.settings.sq.tail) }
+            let published = unsafe { __atomic_load_u32(tail) }
+            let fresh = self.staged.wrapping_sub(published)
+            let flags = unsafe {
+                if fresh != 0 {
+                    __atomic_store_u32(tail, self.staged)
+                }
+                // The shared tail must be visible before testing whether
+                // the polling thread has gone to sleep (Linux wakeup protocol).
+                __atomic_fence()
+                __atomic_load_u32(word(self.sq.pointer, self.settings.sq.flags))
+            }
+            if flags & SQ_NEED_WAKEUP != 0 {
+                let ret = unsafe {
+                    syscall(ENTER, self.fd.value, 0 as u32, 0 as u32, ENTER_SQ_WAKEUP, CPtr<u8>.null(), 0 as usize)
+                }
+                if ret < 0 {
+                    return Result.Err(RingError.Kernel(errno()))
+                }
+            }
+            Result.Ok(fresh)
+        } else {
+            Result.Err(RingError.Unsupported)
         }
     }
 
@@ -1655,7 +1722,7 @@ Ring {
             // submit might otherwise leave a queued cancellation behind
             // the outstanding request that needs it.
             let sq_head = unsafe { __atomic_load_u32(word(self.sq.pointer, self.settings.sq.head)) }
-            if submitted > 0 && sq_head != self.staged {
+            if !self.uses_sq_poll() && submitted > 0 && sq_head != self.staged {
                 continue
             }
             let mut ready_fd = self.fd.value
@@ -2186,8 +2253,8 @@ Ring : Drop {
             }
         }
         if os == Os.Linux && !self.fixed_buffers.is_empty() && self.fd.value >= 0 {
-            // No SQPOLL, and all address-bearing work has completed.
-            // If unpin fails here, closing the ring still owns cleanup.
+            // All published address-bearing work has completed. If unpin
+            // fails here, closing the ring still owns cleanup.
             let _ = self.unpin_buffers()
         }
     }
@@ -2207,9 +2274,8 @@ Ring {
     }
 
     priv fn discard_unpublished(&mut self) {
-        // This is safe because no mode exposes SQPOLL or any other
-        // background submitter. Only entries past the published tail
-        // are discarded, and no new write is submitted just by drop.
+        // The kernel (including SQPOLL) cannot consume entries beyond
+        // the published tail. Never publish staged user writes on drop.
         let published = unsafe { __atomic_load_u32(word(self.sq.pointer, self.settings.sq.tail)) }
         while self.staged != published {
             self.staged = self.staged.wrapping_sub(1)
@@ -2384,49 +2450,53 @@ priv fn ring_io(why: RingError): IoError {
     IoError.Read { path: "io_uring".to_string(), kind, os_code: code }
 }
 
-test "io_uring validates bounds, submits NOPs and returns CQEs when allowed" {
+test "non-Linux io_uring API returns Unsupported without a native syscall" {
     if os != Os.Linux {
         assert(Ring.new(8).err() == Option.Some(RingError.Unsupported))?
-        return Result.Ok(())
     }
-    assert(Ring.new(0).err() == Option.Some(RingError.BadSize))?
-    let mut ring = match Ring.new(8) {
-        Result.Ok(value) => value,
-        Result.Err(RingError.Blocked | RingError.Unsupported) => {
-            println("SKIP kernel io_uring disabled by policy or not supported")
-            return Result.Ok(())
+}
+
+test "io_uring validates bounds, submits NOPs and returns CQEs when allowed" {
+    if os == Os.Linux {
+        assert(Ring.new(0).err() == Option.Some(RingError.BadSize))?
+        let mut ring = match Ring.new(8) {
+            Result.Ok(value) => value,
+            Result.Err(RingError.Blocked | RingError.Unsupported) => {
+                println("SKIP kernel io_uring disabled by policy or not supported")
+                return Result.Ok(())
+            }
+            Result.Err(why) => panic(format("{why}").as_str()),
         }
-        Result.Err(why) => panic(format("{why}").as_str()),
+        ring.register_eventfd()?
+        let supported = ring.probe()?
+        assert(supported.contains(&(0 as u8)))?
+        ring.linked_nop(10)?
+        ring.nop(11)?
+        assert(ring.nop(11).err() == Option.Some(RingError.DuplicateKey))?
+        let _ = ring.submit()?
+        let first = ring.wait_timeout(Option.Some(Duration.from_secs(1)))?
+        let second = ring.wait_timeout(Option.Some(Duration.from_secs(1)))?
+        assert_eq((first.user_data, second.user_data), (10, 11))?
+        assert_eq(first.io_result()?, 0)?
+        assert_eq(second.io_result()?, 0)?
+        let dir = tempfile.TempDir.new()?
+        let path = dir.join("sync")
+        let mut file = File.create(path.as_str())?
+        file.write_all("owned".as_bytes())?
+        ring.fsync(12, file)?
+        let done = ring.wait_timeout(Option.Some(Duration.from_secs(1)))?
+        assert_eq(done.user_data, 12)?
+        assert_eq(done.io_result()?, 0)?
+        assert(done.file.is_some())?
+        let original = done.file.unwrap()
+        let registered = [original]
+        ring.register_files(registered[0..1])?
+        ring.fsync_registered(13, 0)?
+        let completed = ring.submit_and_wait(1)?
+        assert_eq(completed[0].user_data, 13)?
+        assert_eq(completed[0].io_result()?, 0)?
+        ring.unregister_files()?
     }
-    ring.register_eventfd()?
-    let supported = ring.probe()?
-    assert(supported.contains(&(0 as u8)))?
-    ring.linked_nop(10)?
-    ring.nop(11)?
-    assert(ring.nop(11).err() == Option.Some(RingError.DuplicateKey))?
-    let _ = ring.submit()?
-    let first = ring.wait_timeout(Option.Some(Duration.from_secs(1)))?
-    let second = ring.wait_timeout(Option.Some(Duration.from_secs(1)))?
-    assert_eq((first.user_data, second.user_data), (10, 11))?
-    assert_eq(first.io_result()?, 0)?
-    assert_eq(second.io_result()?, 0)?
-    let dir = tempfile.TempDir.new()?
-    let path = dir.join("sync")
-    let mut file = File.create(path.as_str())?
-    file.write_all("owned".as_bytes())?
-    ring.fsync(12, file)?
-    let done = ring.wait_timeout(Option.Some(Duration.from_secs(1)))?
-    assert_eq(done.user_data, 12)?
-    assert_eq(done.io_result()?, 0)?
-    assert(done.file.is_some())?
-    let original = done.file.unwrap()
-    let registered = [original]
-    ring.register_files(registered[0..1])?
-    ring.fsync_registered(13, 0)?
-    let completed = ring.submit_and_wait(1)?
-    assert_eq(completed[0].user_data, 13)?
-    assert_eq(completed[0].io_result()?, 0)?
-    ring.unregister_files()?
 }
 
 priv fn test_map(): Mapping {
@@ -3579,5 +3649,122 @@ test "io_uring raw submissions account for exactly one CQE and reject skipped co
         unsafe { ring.submit_raw(Sqe.new(0, 237)) }?
         // The second NOP is private staging; dropping must not publish it.
         drop(ring)
+    }
+}
+
+test "io_uring SQPOLL publishes once and cannot see staged entries discarded on drop" {
+    if os == Os.Linux {
+        let mut bad = RingOptions.new()
+        bad.sq_poll_idle_ms = Option.Some(0)
+        assert(Ring.with(8, bad).err() == Option.Some(RingError.BadSize))?
+        bad.sq_poll_idle_ms = Option.Some(MAX_SQ_POLL_IDLE_MS + 1)
+        assert(Ring.with(8, bad).err() == Option.Some(RingError.BadSize))?
+        let mut ring = test_ring()
+        ring.settings.flags = SETUP_SQPOLL
+        unsafe { ring.submit_raw(Sqe.new(0, 238)) }?
+        assert_eq(ring.submit()?, 1)?
+        assert_eq(ring.submit()?, 0)?
+        unsafe { ring.submit_raw(Sqe.new(0, 239)) }?
+        assert_eq(unsafe { __atomic_load_u32(word(ring.sq.pointer, ring.settings.sq.tail)) }, 1)?
+        ring.discard_unpublished()
+        assert(ring.raw_keys.contains(&238))?
+        assert(!ring.raw_keys.contains(&239))?
+        assert_eq(ring.staged, 1)?
+        complete_mock(&ring, 0, 238, 0)
+        assert_eq(ring.pop()?.unwrap().user_data, 238)?
+        assert(!ring.buffers_pending())?
+    }
+}
+
+test "io_uring SQPOLL publishes before a failed wake so ownership stays retained" {
+    if os == Os.Linux {
+        let mut ring = test_ring()
+        ring.settings.flags = SETUP_SQPOLL
+        unsafe { __atomic_store_u32(word(ring.sq.pointer, ring.settings.sq.flags), SQ_NEED_WAKEUP) }
+        unsafe { ring.submit_raw(Sqe.new(0, 240)) }?
+        assert(ring.submit().is_err())? // mocked ring has no real descriptor
+        assert(ring.raw_keys.contains(&240))?
+        assert_eq(unsafe { __atomic_load_u32(word(ring.sq.pointer, ring.settings.sq.tail)) }, 1)?
+        complete_mock(&ring, 0, 240, 0)
+        let _ = ring.pop()?.unwrap()
+    }
+}
+
+test "live Linux io_uring SQPOLL wakes a sleeping kernel thread for an owned file read" {
+    if os == Os.Linux {
+        let mut options = RingOptions.new()
+        options.sq_poll_idle_ms = Option.Some(1)
+        let mut ring = match Ring.with(8, options) {
+            Result.Ok(open) => open,
+            Result.Err(RingError.Blocked | RingError.Unsupported | RingError.Kernel(22)) => {
+                println("SKIP live io_uring SQPOLL: kernel or sandbox policy")
+                return Result.Ok(())
+            }
+            Result.Err(reason) => panic(format("{reason}").as_str()),
+        }
+        let dir = tempfile.TempDir.new()?
+        let path = dir.join("sqpoll")
+        write_file(path.as_str(), "spring")?
+        let deadline = Option.Some(Duration.from_secs(1))
+        ring.nop(241)?
+        assert_eq(ring.wait_timeout(deadline)?.io_result()?, 0)?
+        time.sleep(Duration.from_millis(20))
+        ring.read_at(242, File.open(path.as_str())?, 1, 3)?
+        assert_eq(ring.submit()?, 1)?
+        let read = ring.wait_timeout(deadline)?
+        assert_eq(read.user_data, 242)?
+        assert_eq(read.io_result()?, 3)?
+        assert_eq(read.buffer.unwrap().to_text()?.as_str(), "pri")?
+    }
+}
+
+test "live Linux io_uring eventfd wait_async parks the only worker for other tasks" {
+    if os == Os.Linux {
+        let probe = match Ring.new(8) {
+            Result.Ok(open) => open,
+            Result.Err(RingError.Blocked | RingError.Unsupported) => {
+                println("SKIP live io_uring wait_async: kernel or sandbox policy")
+                return Result.Ok(())
+            }
+            Result.Err(reason) => panic(format("{reason}").as_str()),
+        }
+        let supported = probe.probe()?
+        if !supported.contains(&(13 as u8)) {
+            println("SKIP live io_uring wait_async: ACCEPT is unavailable")
+            return Result.Ok(())
+        }
+        drop(probe)
+        task.set_workers(1)
+        let listener = net.TcpListener.bind("127.0.0.1:0")?
+        let target_address = listener.local_addr()?.to_text()
+        let server = task.spawn(|| {
+            let mut ring = Ring.new(8).unwrap()
+            ring.register_eventfd().unwrap()
+            let mut server_listener = listener
+            for key in 0..6 {
+                ring.accept_tcp(key as u64, server_listener).unwrap()
+                let result = ring.wait_async().unwrap()
+                assert_eq(result.user_data, key as u64)
+                let mut stream = result.stream.unwrap()
+                stream.write_all("ok".as_bytes()).unwrap()
+                server_listener = result.listener.unwrap()
+            }
+        })
+        let mut clients = List<JoinHandle<()>>.new()
+        for _ in 0..6 {
+            let address = target_address.clone()
+            clients.push(task.spawn(|| {
+                    time.sleep(Duration.from_millis(15))
+                    let mut stream = TcpStream.connect_timeout(address.as_str(), Duration.from_secs(1)).unwrap()
+                    stream.set_read_timeout(Option.Some(Duration.from_secs(1)))
+                    let mut bytes = List<u8>.new()
+                    stream.read_exact(&mut bytes, 2).unwrap()
+                    assert_eq(bytes.to_text().unwrap().as_str(), "ok")
+                }))
+        }
+        for client in clients.into_iter() {
+            client.join()
+        }
+        server.join()
     }
 }
