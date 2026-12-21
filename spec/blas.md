@@ -13,8 +13,17 @@ Accelerate framework on macOS. Without OpenBLAS, Linux tries
 `libblas.so.3`. When the Linux provider does not include LAPACKE, the
 loader also tries `liblapacke.so.3`, including when the CBLAS library is
 OpenBLAS. Accelerate supplies CBLAS; use a separate LP64 provider for
-LAPACKE on macOS when needed. There is no provider download, native build,
-or implicit link dependency.
+LAPACKE on macOS when needed. `Blas.open_with` selects `Provider.OpenBlas`,
+`Provider.Accelerate`, or `Provider.System` explicitly without a substitute
+CBLAS backend. When explicitly selected, macOS OpenBLAS uses the
+architecture's conventional Homebrew keg path; Windows looks for
+`libopenblas.dll` or `openblas.dll` only in System32. Nonstandard paths
+require explicit trusted loading. When building this package directly,
+the `openblas` or `accelerate` feature selects that backend for
+`Blas.open()`; enabling both or neither retains the target default.
+Consumers of the official package use the runtime method rather than
+declaring an official dependency with features (PKG15). There is no
+provider download, native build, or implicit link dependency.
 
 `unsafe Blas.open_path(cblas, lapacke: Option<str>)` accepts absolute paths
 to trusted native libraries. The caller must ensure that both use the LP64

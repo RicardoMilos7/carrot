@@ -1,7 +1,8 @@
-//! An owned libusb event-free worker for task-safe synchronous transfers.
+//! An owned libusb worker for task-safe transfer requests.
 priv use std.thread.Thread
 
-priv use usb.{Control, DeviceHandle, UsbError}
+priv use isochronous.{iso_size, iso_write_size}
+priv use usb.{Control, DeviceHandle, IsoBatch, IsoRead, UsbError, validate_endpoint}
 
 priv const WORK_TIMEOUT_MAX_MS: u32 = 60000
 
@@ -15,6 +16,8 @@ priv enum Request {
     ControlOut(Control, List<u8>, u32),
     Read(bool, u8, usize, u32),
     Write(bool, u8, List<u8>, u32),
+    IsoRead(u8, List<u16>, u32),
+    IsoWrite(u8, List<u16>, List<u8>, u32),
     Claim(u8),
     Release(u8),
 }
@@ -28,9 +31,16 @@ priv enum Reply {
     Unit,
     Bytes(List<u8>),
     Count(usize),
+    IsoRead(IsoRead),
+    IsoWritten(IsoBatch),
 }
 
-priv fn work(port: &mut DeviceHandle, request: Request): Result<Reply, UsbError> {
+priv fn work(
+    port: &mut DeviceHandle,
+    request: Request,
+    commands: &Channel<Job>,
+    reply: &Channel<Result<Reply, UsbError>>,
+): Result<Reply, UsbError> {
     match request {
         Request.ControlIn(setup, n, timeout) => Result.Ok(Reply.Bytes(port.control_in(setup, n, timeout)?)),
         Request.ControlOut(setup, data, timeout) => Result.Ok(
@@ -47,6 +57,21 @@ priv fn work(port: &mut DeviceHandle, request: Request): Result<Reply, UsbError>
                 port.bulk_write(ep, data.as_slice(), timeout)?
             }
             Result.Ok(Reply.Count(count))
+        }
+        Request.IsoRead(ep, sizes, timeout) => {
+            let result = port.iso_read_until(ep, sizes.as_slice(), timeout, ||
+                commands.is_closed() || reply.is_closed())?
+            Result.Ok(Reply.IsoRead(result))
+        }
+        Request.IsoWrite(ep, sizes, bytes, timeout) => {
+            let result = port.iso_write_owned_until(
+                ep,
+                sizes.as_slice(),
+                bytes,
+                timeout,
+                || commands.is_closed() || reply.is_closed(),
+            )?
+            Result.Ok(Reply.IsoWritten(result))
         }
         Request.Claim(iface) => {
             port.claim(iface)?
@@ -110,7 +135,7 @@ Worker {
         let native = thread.spawn(|| {
             let mut handle = handle
             while let Option.Some(job) = receiver.recv() {
-                let result = work(&mut handle, job.request)
+                let result = work(&mut handle, job.request, &receiver, &job.reply)
                 let _ = job.reply.send(result)
                 job.reply.close()
             }
@@ -120,8 +145,9 @@ Worker {
         Worker { commands, done, native: Option.Some(native) }
     }
 
-    /// Close the worker and wait until its device is released. The queue
-    /// drains first; a transfer's timeout must be at most one minute.
+    /// Close the worker and wait until its device is released. Active
+    /// isochronous operations are cancelled and reaped; other requests
+    /// drain. A transfer's timeout must be at most one minute.
     ///
     /// ```
     /// # use usb
@@ -138,13 +164,15 @@ Worker {
         }
     }
 
-    priv fn call(&mut self, request: Request): Result<Reply, UsbError> {
+    priv fn enqueue(&mut self, request: Request): Result<Channel<Result<Reply, UsbError>>, UsbError> {
         let reply = Channel<Result<Reply, UsbError>>.bounded(1)
         self.commands.send(Job { request, reply: reply.clone() }).map_err(|_| UsbError.Disconnected)?
-        match reply.recv() {
-            Option.Some(result) => result,
-            Option.None => Result.Err(UsbError.Disconnected),
-        }
+        Result.Ok(reply)
+    }
+
+    priv fn call(&mut self, request: Request): Result<Reply, UsbError> {
+        let reply = self.enqueue(request)?
+        receive_reply(&reply)
     }
 
     /// Claim one interface on the worker-owned handle.
@@ -245,5 +273,170 @@ priv fn count(reply: Reply): Result<usize, UsbError> {
 Worker : Drop {
     fn drop(&mut self) {
         self.commands.close()
+    }
+}
+
+priv fn receive_reply(channel: &Channel<Result<Reply, UsbError>>): Result<Reply, UsbError> {
+    match channel.recv() {
+        Option.Some(result) => result,
+        Option.None => Result.Err(UsbError.Disconnected),
+    }
+}
+
+priv fn iso_layout(sizes: [u16]): List<u16> {
+    let mut owned = List<u16>.with_capacity(sizes.len())
+    owned.extend_from_slice(sizes)
+    owned
+}
+
+/// A worker-owned pending isochronous read. Waiting parks the current
+/// task. Dropping the request asks the worker to cancel the transfer.
+///
+/// ```
+/// # use usb
+/// fn cancel_pending(request: usb.IsoReadRequest) {
+///     drop(request)
+/// }
+/// ```
+struct IsoReadRequest {
+    priv reply: Channel<Result<Reply, UsbError>>,
+}
+
+/// A worker-owned pending isochronous write. The worker keeps the request
+/// buffer alive through libusb's callback, even when the ticket is dropped.
+///
+/// ```
+/// # use usb
+/// fn cancel_pending(request: usb.IsoWriteRequest) {
+///     drop(request)
+/// }
+/// ```
+struct IsoWriteRequest {
+    priv reply: Channel<Result<Reply, UsbError>>,
+}
+
+IsoReadRequest : Drop {
+    fn drop(&mut self) {
+        self.reply.close()
+    }
+}
+
+IsoWriteRequest : Drop {
+    fn drop(&mut self) {
+        self.reply.close()
+    }
+}
+
+IsoReadRequest {
+    /// Wait for and consume the read's result.
+    ///
+    /// ```
+    /// # use usb
+    /// fn receive(request: usb.IsoReadRequest): Result<usb.IsoRead, usb.UsbError> {
+    ///     request.wait()
+    /// }
+    /// ```
+    fn wait(self): Result<IsoRead, UsbError> {
+        match receive_reply(&self.reply)? {
+            Reply.IsoRead(result) => Result.Ok(result),
+            _ => Result.Err(UsbError.System(-99)),
+        }
+    }
+}
+
+IsoWriteRequest {
+    /// Wait for and consume the write's results.
+    ///
+    /// ```
+    /// # use usb
+    /// fn receive(request: usb.IsoWriteRequest): Result<usb.IsoBatch, usb.UsbError> {
+    ///     request.wait()
+    /// }
+    /// ```
+    fn wait(self): Result<IsoBatch, UsbError> {
+        match receive_reply(&self.reply)? {
+            Reply.IsoWritten(result) => Result.Ok(result),
+            _ => Result.Err(UsbError.System(-99)),
+        }
+    }
+}
+
+Worker {
+    /// Enqueue IN packets with an owned result ticket. The bounded request
+    /// queue can wait for room; waiting on the ticket is a separate step.
+    ///
+    /// ```
+    /// # use usb
+    /// fn begin(worker: &mut usb.Worker): Result<usb.IsoReadRequest, usb.UsbError> {
+    ///     let sizes: [u16; 2] = [192, 192]
+    ///     worker.begin_isochronous_read(0x81, sizes[0..2], 500)
+    /// }
+    /// ```
+    fn begin_isochronous_read(&mut self, endpoint: u8, sizes: [u16], timeout_ms: u32): Result<
+        IsoReadRequest,
+        UsbError,
+    > {
+        validate_endpoint(endpoint)?
+        if endpoint & 128 == 0 {
+            return Result.Err(UsbError.InvalidParameter)
+        }
+        let _ = iso_size(sizes, timeout_ms)?
+        let reply = self.enqueue(Request.IsoRead(endpoint, iso_layout(sizes), timeout_ms))?
+        Result.Ok(IsoReadRequest { reply })
+    }
+
+    /// Enqueue OUT packets. The worker owns a copy of the input before
+    /// returning; the caller can reuse its original buffer immediately.
+    ///
+    /// ```
+    /// # use usb
+    /// fn begin(worker: &mut usb.Worker): Result<usb.IsoWriteRequest, usb.UsbError> {
+    ///     let sizes: [u16; 2] = [2, 2]
+    ///     worker.begin_isochronous_write(1, sizes[0..2], "test".as_bytes(), 500)
+    /// }
+    /// ```
+    fn begin_isochronous_write(
+        &mut self,
+        endpoint: u8,
+        sizes: [u16],
+        bytes: [u8],
+        timeout_ms: u32,
+    ): Result<IsoWriteRequest, UsbError> {
+        iso_write_size(endpoint, sizes, bytes.len(), timeout_ms)?
+        let data = copy(bytes, bytes.len())?
+        let reply = self.enqueue(Request.IsoWrite(endpoint, iso_layout(sizes), data, timeout_ms))?
+        Result.Ok(IsoWriteRequest { reply })
+    }
+
+    /// Enqueue and wait for an isochronous read from a task.
+    ///
+    /// ```
+    /// # use usb
+    /// fn read(worker: &mut usb.Worker): Result<usb.IsoRead, usb.UsbError> {
+    ///     let sizes: [u16; 2] = [192, 192]
+    ///     worker.isochronous_read(0x81, sizes[0..2], 500)
+    /// }
+    /// ```
+    fn isochronous_read(&mut self, endpoint: u8, sizes: [u16], timeout_ms: u32): Result<IsoRead, UsbError> {
+        self.begin_isochronous_read(endpoint, sizes, timeout_ms)?.wait()
+    }
+
+    /// Enqueue and wait for an isochronous write from a task.
+    ///
+    /// ```
+    /// # use usb
+    /// fn write(worker: &mut usb.Worker): Result<usb.IsoBatch, usb.UsbError> {
+    ///     let sizes: [u16; 2] = [2, 2]
+    ///     worker.isochronous_write(1, sizes[0..2], "test".as_bytes(), 500)
+    /// }
+    /// ```
+    fn isochronous_write(
+        &mut self,
+        endpoint: u8,
+        sizes: [u16],
+        bytes: [u8],
+        timeout_ms: u32,
+    ): Result<IsoBatch, UsbError> {
+        self.begin_isochronous_write(endpoint, sizes, bytes, timeout_ms)?.wait()
     }
 }

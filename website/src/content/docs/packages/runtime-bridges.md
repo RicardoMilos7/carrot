@@ -62,4 +62,7 @@ see [language interop](/guide/language-interop/).
 
 The [`lua`](/api/lua/index.html) package owns a Lua 5.4 interpreter and exchanges bounded, typed values with
 Carrot. It requires a separate Lua shared library and does not open Lua's standard libraries by default.
-Only evaluate source you trust; a text-only input mode is not a sandbox.
+Use State.call to invoke a named Lua function with typed Carrot values,
+including exact 64-bit integers, binary strings and tables. Protected
+Lua errors include tracebacks. Only evaluate source you trust; a
+text-only input mode is not a sandbox.

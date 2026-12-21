@@ -1,0 +1,77 @@
+// SQL name snapshots for offline query checking (spec/databases.md, QB5).
+
+use conn.Connection
+use dialect.Dialect
+use errors.DbError
+use value.Value
+
+const SCHEMA_PREFIX: str = "carrot-schema-v1\t"
+const SCHEMA_MAX_BYTES: usize = 1048576
+const SCHEMA_MAX_COLUMNS: usize = 8192
+
+fn snapshot_name_is_valid(name: str): bool {
+    if name.is_empty() || name.len() > 256 {
+        return false
+    }
+    for byte in name.as_bytes() {
+        if byte < 32 || byte == 127 {
+            return false
+        }
+    }
+    true
+}
+
+fn snapshot_header(dialect: Dialect): String {
+    format("{}{}\n", SCHEMA_PREFIX, dialect.name())
+}
+
+priv fn capture_query(dialect: Dialect): str {
+    match dialect {
+        Dialect.Sqlite => "SELECT m.name, p.name FROM main.sqlite_schema AS m JOIN pragma_table_xinfo(m.name, 'main') AS p WHERE m.type IN ('table', 'view') AND substr(m.name, 1, 7) <> 'sqlite_' AND p.hidden <> 1 LIMIT 8193",
+        Dialect.Postgres => "SELECT c.table_name, c.column_name FROM information_schema.columns AS c JOIN information_schema.tables AS t ON t.table_catalog = c.table_catalog AND t.table_schema = c.table_schema AND t.table_name = c.table_name WHERE c.table_schema = current_schema() AND t.table_type IN ('BASE TABLE', 'VIEW', 'FOREIGN') LIMIT 8193",
+        Dialect.Mysql => "SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND DATABASE() IS NOT NULL LIMIT 8193",
+    }
+}
+
+/// Reads table and column names visible in the active schema and returns a deterministic
+/// UTF-8 snapshot. SQLite uses `main`; PostgreSQL uses `current_schema()` and MySQL
+/// uses `DATABASE()`. The snapshot has no row data, defaults, types, or credentials.
+///
+/// ```carrot
+/// use db.{Connection, DbError, Dialect, capture_schema}
+/// fn snapshot<C: Connection>(conn: &mut C): Result<String, DbError> {
+///     capture_schema(conn, Dialect.Postgres)
+/// }
+/// ```
+fn capture_schema<C: Connection>(connection: &mut C, dialect: Dialect): Result<String, DbError> {
+    let rows = connection.query(capture_query(dialect), List<Value>.new().as_slice())?
+    if rows.len() > SCHEMA_MAX_COLUMNS {
+        return Result.Err(DbError.Param("schema snapshot exceeds 8192 columns".to_string()))
+    }
+    let mut lines = List<String>.with_capacity(rows.len())
+    let mut bytes = SCHEMA_PREFIX.len() + dialect.name().len() + 1
+    for row in rows.rows.iter() {
+        let table = row.text(0)?
+        let column = row.text(1)?
+        if !snapshot_name_is_valid(table.as_str()) || !snapshot_name_is_valid(column.as_str()) {
+            return Result.Err(
+                DbError.Param("schema snapshot requires nonempty names without ASCII control bytes".to_string()),
+            )
+        }
+        bytes += table.len() + column.len() + 2
+        if bytes > SCHEMA_MAX_BYTES {
+            return Result.Err(DbError.Param("schema snapshot exceeds 1 MiB".to_string()))
+        }
+        lines.push(format("{}\t{}", table, column))
+    }
+    lines.sort()
+    let mut out = snapshot_header(dialect)
+    for i in 0..lines.len() {
+        if i > 0 && lines[i] == lines[i - 1] {
+            return Result.Err(DbError.Protocol("schema catalog returned a duplicate column name".to_string()))
+        }
+        out.push_str(lines[i].as_str())
+        out.push('\n')
+    }
+    Result.Ok(out)
+}

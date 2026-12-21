@@ -1,4 +1,5 @@
 //! Runtime-loaded LP64 CBLAS and LAPACKE, without an implicit vendor dependency.
+priv use features
 use lapack.{Eigenvalues, Lu, Svd}
 use matrix
 use matrix.{
@@ -16,7 +17,7 @@ use matrix.{
 use raw
 use view.{MatrixView, MatrixViewMut}
 priv use std.dylib.{Library, LibraryError}
-priv use std.target.{Os, os}
+priv use std.target.{Arch, Os, arch, os}
 
 priv use matrix.vector_len
 
@@ -115,6 +116,45 @@ priv unsafe fn optional_symbol(lib: &Library, name: str): CPtr<CVoid> {
     }
 }
 
+/// Selects an installed LP64 BLAS provider without silently switching
+/// away from an explicit choice.
+///
+/// ```carrot
+/// use blas.{Blas, Provider}
+/// let blas = Blas.open_with(Provider.Auto) orelse return
+/// let x = List.from([2.0, 3.0])
+/// assert_eq(blas.dot(x.as_slice(), x.as_slice()).unwrap(), 13.0)
+/// ```
+enum Provider : Copy, Clone, Eq, Debug {
+    /// Prefer the target's standard backend, with its documented fallback.
+    Auto,
+    /// Use the installed OpenBLAS library.
+    OpenBlas,
+    /// Use Apple's system framework; available only on macOS.
+    Accelerate,
+    /// Use the platform's system CBLAS, independent of BLAS's OpenBLAS preference.
+    System,
+}
+
+priv fn openblas_library(): Result<Library, LibraryError> {
+    if os == Os.MacOs {
+        // Homebrew's OpenBLAS formula is intentionally keg-only.
+        let path = if arch == Arch.Aarch64 {
+            "/opt/homebrew/opt/openblas/lib/libopenblas.dylib"
+        } else {
+            "/usr/local/opt/openblas/lib/libopenblas.dylib"
+        }
+        Library.open(path)
+    } else if os == Os.Windows {
+        match Library.open_system("libopenblas.dll") {
+            Result.Ok(lib) => Result.Ok(lib),
+            Result.Err(_) => Library.open_system("openblas.dll"),
+        }
+    } else {
+        Library.open_system("libopenblas.so.0")
+    }
+}
+
 priv fn system_lapacke(): Option<Library> {
     Library.open_system("liblapacke.so.3").ok()
 }
@@ -149,45 +189,75 @@ struct Blas {
 }
 
 Blas {
-    /// Tries conventional system OpenBLAS and platform CBLAS libraries.
-    /// Tries conventional system OpenBLAS and platform CBLAS libraries. LAPACKE
-    /// routines are available only when the loaded vendor exports those symbols;
-    /// ordinary CBLAS operations do not require LAPACKE.
+    /// Uses the target default, or a single enabled BLAS provider feature
+    /// when building this package directly. Ordinary CBLAS calls do not
+    /// require LAPACKE to be installed.
     ///
     /// ```carrot
-    /// use blas.{Blas}
-    ///
+    /// use blas.Blas
     /// let blas = Blas.open() orelse return // No installed provider on this host.
     /// let x = List.from([2.0, 3.0])
     /// assert_eq(blas.dot(x.as_slice(), x.as_slice()).unwrap(), 13.0)
     /// ```
     fn open(): Result<Blas, BlasError> {
-        if os == Os.MacOs {
+        if features.openblas && !features.accelerate {
+            Blas.open_with(Provider.OpenBlas)
+        } else if features.accelerate && !features.openblas {
+            Blas.open_with(Provider.Accelerate)
+        } else {
+            Blas.open_with(Provider.Auto)
+        }
+    }
+
+    /// Opens a selected installed provider. Auto uses Accelerate on macOS
+    /// and prefers OpenBLAS on Linux and Windows. On Linux, Auto can fall back
+    /// to system CBLAS if OpenBLAS is absent, and both can use system LAPACKE.
+    /// Explicit choices never substitute another CBLAS backend.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Provider}
+    /// let blas = Blas.open_with(Provider.OpenBlas) orelse return
+    /// assert(blas.threads().unwrap() > 0)
+    /// ```
+    fn open_with(provider: Provider): Result<Blas, BlasError> {
+        if os != Os.Linux && os != Os.Windows && os != Os.MacOs {
+            return Result.Err(BlasError.Unavailable("native CBLAS".to_string()))
+        }
+        if provider == Provider.Accelerate
+            || (os == Os.MacOs && (provider == Provider.Auto || provider == Provider.System)) {
+            if os != Os.MacOs {
+                return Result.Err(BlasError.Unavailable("Accelerate requires macOS".to_string()))
+            }
             let path = "/System/Library/Frameworks/Accelerate.framework/Accelerate"
             return Result.Ok(Blas { library: Library.open(path).map_err(load_error)?, lapack: Option.None })
         }
-        let vendor = if os == Os.Windows { "libopenblas.dll" } else { "libopenblas.so.0" }
-        match Library.open_system(vendor) {
-            Result.Ok(library) => {
-                validate_lp64(&library)?
-                // Distros commonly split LAPACKE out of their OpenBLAS package.
-                let lapack = if os == Os.Linux && unsafe { optional_symbol(&library, "LAPACKE_dgetrf").is_null() } {
-                    system_lapacke()
-                } else {
-                    Option.None
+        if provider == Provider.OpenBlas || provider == Provider.Auto {
+            match openblas_library() {
+                Result.Ok(library) => {
+                    validate_lp64(&library)?
+                    // Distributions may split LAPACKE out of their OpenBLAS package.
+                    let lapack = if os == Os.Linux && unsafe { optional_symbol(&library, "LAPACKE_dgetrf").is_null() } {
+                        system_lapacke()
+                    } else {
+                        Option.None
+                    }
+                    return Result.Ok(Blas { library, lapack })
                 }
-                Result.Ok(Blas { library, lapack })
-            }
-            Result.Err(first) => {
-                if os == Os.Windows {
-                    Result.Err(load_error(first))
-                } else {
-                    let library = Library.open_system("libblas.so.3").map_err(load_error)?
-                    let lapack = system_lapacke()
-                    Result.Ok(Blas { library, lapack })
+                Result.Err(failure) => {
+                    if provider == Provider.OpenBlas || os == Os.Windows {
+                        return Result.Err(load_error(failure))
+                    }
                 }
             }
         }
+        if os != Os.Linux {
+            return Result.Err(
+                BlasError.Unavailable("system CBLAS requires Linux or macOS; select OpenBLAS on Windows".to_string()),
+            )
+        }
+        let library = Library.open_system("libblas.so.3").map_err(load_error)?
+        validate_lp64(&library)?
+        Result.Ok(Blas { library, lapack: system_lapacke() })
     }
 
     /// The absolute paths must identify trusted native libraries with the LP64 C ABI.

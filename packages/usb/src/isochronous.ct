@@ -1,0 +1,439 @@
+//! Owned, bounded libusb isochronous transfers and packet completions.
+priv use std.dylib.Library
+priv use std.target.{Os, os}
+priv use std.time.{Duration, sleep}
+
+priv use usb.{DeviceHandle, MAX_TRANSFER, UsbError, reported, symbol, validate_endpoint, zero_bytes}
+
+priv const ISO_MAX_PACKETS: usize = 1024
+priv const ISO_MAX_TIMEOUT: u32 = 60000
+
+/// libusb's batch or individual packet completion status. A completed
+/// batch may still have failed packets; inspect both levels.
+///
+/// ```
+/// # use usb
+/// let status = usb.IsoStatus.TimedOut
+/// assert(status != usb.IsoStatus.Completed)
+/// ```
+enum IsoStatus : Copy, Clone, Eq, Debug {
+    Completed,
+    Failed,
+    TimedOut,
+    Cancelled,
+    Stall,
+    Disconnected,
+    Overflow,
+    Unknown(i32),
+}
+
+/// The outcome of one packet, including its offset in the original buffer.
+/// A short packet never shifts the offset of a later packet.
+///
+/// ```
+/// # use usb
+/// let packet = usb.IsoPacket { offset: 4, requested: 3, transferred: 2, status: usb.IsoStatus.Completed }
+/// assert_eq(packet.offset + packet.transferred as usize, 6)
+/// ```
+struct IsoPacket : Copy, Clone, Eq, Debug {
+    offset: usize,
+    requested: u16,
+    transferred: u16,
+    status: IsoStatus,
+}
+
+/// A batch completion and one result per scheduled packet.
+///
+/// ```
+/// # use usb
+/// fn all_complete(batch: &usb.IsoBatch): bool {
+///     if batch.status != usb.IsoStatus.Completed { return false }
+///     for packet in batch.packets.iter() {
+///         if packet.status != usb.IsoStatus.Completed { return false }
+///     }
+///     true
+/// }
+/// ```
+struct IsoBatch {
+    status: IsoStatus,
+    packets: List<IsoPacket>,
+}
+
+/// An owned receive buffer and the batch results. Read only the reported
+/// prefix at each completed packet's offset, not the unused packet space.
+///
+/// ```
+/// # use usb
+/// fn first_size(read: &usb.IsoRead): usize {
+///     if read.result.packets.len() == 0 { return 0 }
+///     let packet = read.result.packets[0]
+///     if packet.status != usb.IsoStatus.Completed { return 0 }
+///     let start = packet.offset
+///     read.bytes[start..start + packet.transferred as usize].len()
+/// }
+/// ```
+struct IsoRead {
+    bytes: List<u8>,
+    result: IsoBatch,
+}
+
+priv fn iso_status(code: i32): IsoStatus {
+    match code {
+        0 => IsoStatus.Completed,
+        1 => IsoStatus.Failed,
+        2 => IsoStatus.TimedOut,
+        3 => IsoStatus.Cancelled,
+        4 => IsoStatus.Stall,
+        5 => IsoStatus.Disconnected,
+        6 => IsoStatus.Overflow,
+        _ => IsoStatus.Unknown(code),
+    }
+}
+
+priv fn iso_size(sizes: [u16], timeout_ms: u32): Result<usize, UsbError> {
+    if sizes.is_empty() || sizes.len() > ISO_MAX_PACKETS || timeout_ms == 0 || timeout_ms > ISO_MAX_TIMEOUT {
+        return Result.Err(UsbError.InvalidParameter)
+    }
+    let mut total: usize = 0
+    for size in sizes {
+        total += size as usize
+        if total > MAX_TRANSFER {
+            return Result.Err(UsbError.InvalidParameter)
+        }
+    }
+    if total == 0 {
+        return Result.Err(UsbError.InvalidParameter)
+    }
+    Result.Ok(total)
+}
+
+priv fn iso_write_size(endpoint: u8, sizes: [u16], bytes: usize, timeout_ms: u32): Result<(), UsbError> {
+    validate_endpoint(endpoint)?
+    if endpoint & 128 != 0 || iso_size(sizes, timeout_ms)? != bytes {
+        return Result.Err(UsbError.InvalidParameter)
+    }
+    Result.Ok(())
+}
+
+priv struct NativeIsoPacket : C, Copy {
+    requested: u32,
+    actual: u32,
+    status: i32,
+}
+priv type Callback = c fn(CPtr<CVoid>)
+
+priv struct NativeTransfer : C {
+    device: CPtr<CVoid>,
+    flags: u8,
+    endpoint: u8,
+    kind: u8,
+    timeout: u32,
+    status: i32,
+    length: i32,
+    actual: i32,
+    callback: Callback,
+    userdata: CPtr<CVoid>,
+    buffer: CPtr<u8>,
+    count: i32,
+    // This is the first element of libusb's flexible array, not the
+    // sizeof the fixed header: the first packet begins at offset 60.
+    first: NativeIsoPacket,
+}
+
+priv struct NativeIsoDone {
+    completed: i32,
+    status: i32,
+    count: i32,
+    valid: bool,
+    packets: CPtr<NativeIsoPacket>,
+}
+
+priv type Alloc = c fn(i32): CPtr<NativeTransfer>
+priv type Free = c fn(CPtr<NativeTransfer>)
+priv type TransferOp = c fn(CPtr<NativeTransfer>): i32
+priv type Events = c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<i32>): i32
+
+priv struct IsoApi : Copy {
+    allocate: Alloc,
+    free: Free,
+    submit: TransferOp,
+    cancel: TransferOp,
+    events: Events,
+}
+
+priv fn iso_api(lib: &Library): Option<IsoApi> {
+    match unsafe { lookup_iso(lib) } {
+        Result.Ok(api) => Option.Some(api),
+        Result.Err(_) => Option.None,
+    }
+}
+
+priv unsafe fn lookup_iso(lib: &Library): Result<IsoApi, UsbError> {
+    Result.Ok(IsoApi {
+        allocate: symbol(lib, "libusb_alloc_transfer")? as Alloc,
+        free: symbol(lib, "libusb_free_transfer")? as Free,
+        submit: symbol(lib, "libusb_submit_transfer")? as TransferOp,
+        cancel: symbol(lib, "libusb_cancel_transfer")? as TransferOp,
+        events: symbol(lib, "libusb_handle_events_timeout_completed")? as Events,
+    })
+}
+
+priv struct TransferOwner {
+    transfer: CPtr<NativeTransfer>,
+    free: Free,
+}
+
+TransferOwner : Drop {
+    fn drop(&mut self) {
+        unsafe { (self.free)(self.transfer) }
+    }
+}
+
+priv c fn finish_iso(raw: CPtr<CVoid>) {
+    unsafe {
+        let transfer = raw as CPtr<NativeTransfer>
+        let done = (*transfer).userdata as CPtr<NativeIsoDone>
+        (*done).status = (*transfer).status
+        if (*done).count == (*transfer).count {
+            let from = (&(*transfer).first) as CPtr<NativeIsoPacket>
+            let output = (*done).packets
+            for index in 0..((*done).count as usize) {
+                *(output + index) = *(from + index)
+            }
+            (*done).valid = true
+        }
+        // No libusb entry point may be called from the completion callback.
+        (*done).completed = 1
+    }
+}
+
+priv struct LinuxTimeval : C {
+    seconds: i64,
+    microseconds: i64,
+}
+priv struct DarwinTimeval : C {
+    seconds: i64,
+    microseconds: i32,
+}
+priv struct WinTimeval : C {
+    seconds: i32,
+    microseconds: i32,
+}
+
+priv unsafe fn pump_iso(events: Events, context: CPtr<CVoid>, completed: CPtr<i32>): i32 {
+    if os == Os.Windows {
+        let mut deadline = WinTimeval { seconds: 0, microseconds: 50000 }
+        return events(context, (&mut deadline) as CPtr<CVoid>, completed)
+    }
+    if os == Os.MacOs {
+        let mut deadline = DarwinTimeval { seconds: 0, microseconds: 50000 }
+        return events(context, (&mut deadline) as CPtr<CVoid>, completed)
+    }
+    let mut deadline = LinuxTimeval { seconds: 0, microseconds: 50000 }
+    events(context, (&mut deadline) as CPtr<CVoid>, completed)
+}
+
+priv fn iso_packets(status: i32, sizes: [u16], native: [NativeIsoPacket]): Result<IsoBatch, UsbError> {
+    let mut reports = List<IsoPacket>.with_capacity(sizes.len())
+    let mut offset: usize = 0
+    for index in 0..sizes.len() {
+        let packet = native[index]
+        let requested = sizes[index]
+        if packet.requested != requested as u32 || packet.actual > requested as u32 {
+            return Result.Err(UsbError.Overflow)
+        }
+        reports.push(
+            IsoPacket { offset, requested, transferred: packet.actual as u16, status: iso_status(packet.status) },
+        )
+        offset += requested as usize
+    }
+    Result.Ok(IsoBatch { status: iso_status(status), packets: reports })
+}
+
+DeviceHandle {
+    /// Receive one batch of isochronous USB packets on an IN endpoint.
+    /// The caller sets up the interface and alternate setting first.
+    /// Each request fits 1024 packets, 1 MiB and a 1–60,000 ms timeout.
+    /// This direct method waits on the calling thread; use a Worker from tasks.
+    ///
+    /// ```
+    /// # use usb
+    /// fn capture(handle: &mut usb.DeviceHandle): Result<usb.IsoRead, usb.UsbError> {
+    ///     let sizes: [u16; 2] = [192, 192]
+    ///     handle.isochronous_read(0x81, sizes[0..2], 500)
+    /// }
+    /// ```
+    fn isochronous_read(&mut self, endpoint: u8, sizes: [u16], timeout_ms: u32): Result<IsoRead, UsbError> {
+        self.iso_read_until(endpoint, sizes, timeout_ms, || false)
+    }
+
+    /// Send one isochronous batch on an OUT endpoint. The buffer must have
+    /// exactly the sum of the packet sizes. Completion reports each packet.
+    /// This direct method waits on the calling thread; use a Worker from tasks.
+    ///
+    /// ```
+    /// # use usb
+    /// fn send(handle: &mut usb.DeviceHandle): Result<usb.IsoBatch, usb.UsbError> {
+    ///     let sizes: [u16; 2] = [2, 2]
+    ///     handle.isochronous_write(1, sizes[0..2], "test".as_bytes(), 500)
+    /// }
+    /// ```
+    fn isochronous_write(&mut self, endpoint: u8, sizes: [u16], bytes: [u8], timeout_ms: u32): Result<
+        IsoBatch,
+        UsbError,
+    > {
+        self.iso_write_until(endpoint, sizes, bytes, timeout_ms, || false)
+    }
+
+    priv fn iso_read_until<F: FnMut(): bool>(
+        &mut self,
+        endpoint: u8,
+        sizes: [u16],
+        timeout_ms: u32,
+        stop: F,
+    ): Result<IsoRead, UsbError> {
+        validate_endpoint(endpoint)?
+        if endpoint & 128 == 0 {
+            return Result.Err(UsbError.InvalidParameter)
+        }
+        let length = iso_size(sizes, timeout_ms)?
+        let mut bytes = zero_bytes(length)
+        let result = self.iso_exchange(endpoint, sizes, &mut bytes, timeout_ms, stop)?
+        Result.Ok(IsoRead { bytes, result })
+    }
+
+    priv fn iso_write_until<F: FnMut(): bool>(
+        &mut self,
+        endpoint: u8,
+        sizes: [u16],
+        bytes: [u8],
+        timeout_ms: u32,
+        stop: F,
+    ): Result<IsoBatch, UsbError> {
+        iso_write_size(endpoint, sizes, bytes.len(), timeout_ms)?
+        let mut owned = List<u8>.with_capacity(bytes.len())
+        owned.extend_from_slice(bytes)
+        self.iso_exchange(endpoint, sizes, &mut owned, timeout_ms, stop)
+    }
+
+    priv fn iso_write_owned_until<F: FnMut(): bool>(
+        &mut self,
+        endpoint: u8,
+        sizes: [u16],
+        bytes: List<u8>,
+        timeout_ms: u32,
+        stop: F,
+    ): Result<IsoBatch, UsbError> {
+        iso_write_size(endpoint, sizes, bytes.len(), timeout_ms)?
+        let mut owned = bytes
+        self.iso_exchange(endpoint, sizes, &mut owned, timeout_ms, stop)
+    }
+
+    priv fn iso_exchange<F: FnMut(): bool>(
+        &mut self,
+        endpoint: u8,
+        sizes: [u16],
+        bytes: &mut List<u8>,
+        timeout_ms: u32,
+        stop: F,
+    ): Result<IsoBatch, UsbError> {
+        let api = self.context.iso orelse return Result.Err(UsbError.Unsupported)
+        let mut stopping = stop
+        if stopping() {
+            return Result.Err(UsbError.Disconnected)
+        }
+        let mut packets = List<NativeIsoPacket>.with_capacity(sizes.len())
+        for size in sizes {
+            packets.push(NativeIsoPacket { requested: size as u32, actual: 0, status: -1 })
+        }
+        unsafe {
+            let raw = (api.allocate)(sizes.len() as i32)
+            if raw.is_null() {
+                return Result.Err(reported(-11))
+            }
+            let _owner = TransferOwner { transfer: raw, free: api.free }
+            let mut done = NativeIsoDone {
+                completed: 0,
+                status: -1,
+                count: sizes.len() as i32,
+                valid: false,
+                packets: (&mut packets[0]) as CPtr<NativeIsoPacket>,
+            }
+            (*raw).device = self.handle
+            (*raw).flags = 0
+            (*raw).endpoint = endpoint
+            (*raw).kind = 1
+            (*raw).timeout = timeout_ms
+            (*raw).length = bytes.len() as i32
+            (*raw).callback = finish_iso
+            (*raw).userdata = (&mut done) as CPtr<CVoid>
+            (*raw).buffer = (&mut bytes[0]) as CPtr<u8>
+            (*raw).count = sizes.len() as i32
+            let native_packets = (&mut (*raw).first) as CPtr<NativeIsoPacket>
+            for index in 0..sizes.len() {
+                (*(native_packets + index)).requested = sizes[index] as u32
+            }
+            let submitted = (api.submit)(raw)
+            if submitted < 0 {
+                return Result.Err(reported(submitted))
+            }
+            let mut cancelled = false
+            let mut failure = 0
+            // The context and all buffers must outlive completion, even if
+            // cancellation or an event dispatch fails. Only libusb's callback
+            // can tell us that a submitted transfer no longer owns them.
+            while done.completed == 0 {
+                if !cancelled && (failure < 0 || stopping()) {
+                    let _ = (api.cancel)(raw)
+                    cancelled = true
+                }
+                let progress = pump_iso(api.events, self.context.pointer, (&mut done.completed) as CPtr<i32>)
+                if progress < 0 && progress != -10 {
+                    if failure == 0 {
+                        failure = progress
+                    }
+                    if done.completed == 0 {
+                        sleep(Duration.from_millis(1))
+                    }
+                }
+            }
+            if failure < 0 {
+                return Result.Err(reported(failure))
+            }
+            if !done.valid {
+                return Result.Err(UsbError.Overflow)
+            }
+            iso_packets(done.status, sizes, packets.as_slice())
+        }
+    }
+}
+
+test "isochronous packet offsets use requested lengths, not short transfer lengths" {
+    let sizes: [u16; 3] = [5, 3, 6]
+    let native: [NativeIsoPacket; 3] = [
+        NativeIsoPacket { requested: 5, actual: 2, status: 0 },
+        NativeIsoPacket { requested: 3, actual: 0, status: 2 },
+        NativeIsoPacket { requested: 6, actual: 6, status: 0 },
+    ]
+    assert_eq(iso_size(sizes[0..3], 500)?, 14)?
+    let result = iso_packets(0, sizes[0..3], native[0..3])?
+    assert_eq(result.status, IsoStatus.Completed)?
+    assert_eq(result.packets[0].transferred, 2)?
+    assert_eq(result.packets[1].offset, 5)?
+    assert_eq(result.packets[1].status, IsoStatus.TimedOut)?
+    assert_eq(result.packets[2].offset, 8)?
+    let bad: [NativeIsoPacket; 1] = [NativeIsoPacket { requested: 5, actual: 6, status: 0 }]
+    assert(iso_packets(0, sizes[0..1], bad[0..1]).err().unwrap() == UsbError.Overflow)?
+}
+
+test "isochronous packet layouts are bounded" {
+    let sizes: [u16; 1025] = [1; 1025]
+    let large: [u16; 33] = [65535; 33]
+    let zero: [u16; 2] = [0; 2]
+    assert(iso_size(sizes[0..1025], 500).is_err())?
+    assert(iso_size(large[0..33], 500).is_err())?
+    assert(iso_size(zero[0..2], 500).is_err())?
+    assert(iso_size(sizes[0..1], 0).is_err())?
+    assert(iso_size(sizes[0..1], 60001).is_err())?
+    assert_eq(iso_size(sizes[0..1], 60000)?, 1)?
+}

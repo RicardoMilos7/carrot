@@ -3,8 +3,12 @@
 A native LP64 dense linear algebra package. Open an installed CBLAS library
 with `Blas.open()`. It tries OpenBLAS on Linux and Windows, with a fallback
 to system CBLAS on Linux; on macOS it loads Accelerate. Linux can load a
-separately installed LAPACKE alongside either CBLAS provider. You can also use an
-explicit absolute path to a trusted LP64 library. The package does not fetch
+separately installed LAPACKE alongside either CBLAS provider. Choose an installed backend with
+`Blas.open_with(Provider.OpenBlas)`, `Provider.Accelerate`, or
+`Provider.System`. An explicit choice never substitutes another CBLAS
+library. You can also use an explicit absolute path to a trusted LP64
+library, which is the intended route for a DLL outside Windows System32
+or an OpenBLAS installation in a nonstandard prefix. The package does not fetch
 or vendor an optimized library, and it refuses ILP64 OpenBLAS when identifiable.
 
 ```carrot

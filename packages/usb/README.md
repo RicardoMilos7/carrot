@@ -16,8 +16,21 @@ from UTF-16LE. Direct methods are synchronous. Move a handle into
 `usb.Worker` to park Carrot tasks on a dedicated native transfer worker.
 Each request owns its bytes and a separate reply channel; dropping the
 worker closes the queue without freeing an active transfer. Explicit
-`close()` waits for release. Isochronous I/O and automatic kernel-driver
-detachment remain follow-ups.
+`close()` waits for release. Kernel-driver detachment remains a follow-up.
+
+For an already configured and claimed isochronous interface, use
+`DeviceHandle.isochronous_read` or `isochronous_write` with packet sizes.
+A batch accepts up to 1024 packets, 1 MiB, and a 1–60,000 ms timeout. The
+read result owns the full receive buffer, with batch and per-packet status
+and offsets. Short packets do not shift later packets. The overall batch
+can complete even if an individual packet timed out. These direct methods
+wait for libusb on the calling thread. The parallel methods on `Worker`
+park only the calling task. The `begin_isochronous_*` variants return an
+owned request that can be waited on later; dropping the request or the
+worker asks libusb to cancel active work. Native buffers and the device
+stay owned through completion, including cancel/error paths. Some
+platforms and device drivers reject isochronous endpoints; open libusb
+support does not guarantee hardware support.
 
 `Context.watch_hotplug(options)` consumes a dedicated libusb context and
 returns a stream of arrival/removal notifications on Linux and macOS,
@@ -36,6 +49,8 @@ Run the fixture with a synthetic libusb that never touches a device:
     packages/usb/fixtures/check_mock.sh carrot
 
 The mock exercises transport and hotplug from a single task worker. It also
-checks capability/registration errors, overflow recovery, ordered error
+checks the isochronous ABI, read/write and per-packet results, cancellation
+and transfer ownership. It also checks hotplug capability/registration
+errors, overflow recovery, ordered error
 delivery, explicit shutdown and drop, and context lifetime. Hardware
 discovery and real unplug behavior need platform-specific verification.

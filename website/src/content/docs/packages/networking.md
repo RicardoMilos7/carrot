@@ -166,11 +166,14 @@ Treat SMTP acceptance as acceptance by the configured relay, not final delivery.
 
 [`mqtt`](/api/mqtt/index.html) supports MQTT 3.1.1 and MQTT 5.0, all three delivery QoS levels,
 retained messages, last will, acknowledgements and MQTT 5 aliases and user properties. Give a client a
-TCP stream, verified TLS stream, or binary `ws://` transport, then call `poll()` to drive events.
+TCP stream, verified TLS stream, or a binary WebSocket (`ws://` or `wss://`), then call `poll()`
+to drive events. Use `wss://` for a verified encrypted WebSocket.
 A caller-supplied transport opener can reconnect using bounded backoff and replay in-flight work.
 Use a session checkpoint to resume in-flight messages and subscriptions after a restart.
 Replay after a fresh session may redeliver application messages.
-The WebSocket layer does not currently provide `wss://`.
+`WsTransport.open` uses system TLS trust for `wss://`. When the broker uses private roots, create a
+verified `tls.ClientConfig` and use `WsTransport.open_tls`. Both require the peer to select the
+`mqtt` WebSocket subprotocol; no downgrade to plaintext occurs.
 
 The following builds a typed publication and shows where to pass it once a transport is connected:
 
@@ -192,6 +195,29 @@ fn main(): Result<()> {
 }
 ```
 
+
+### Connect to a secure WebSocket broker
+
+Pass the broker URL and your trust configuration. The URL host is the peer identity used by TLS.
+
+```carrot
+use mqtt.{Client, ConnectOptions, MqttError, Version, WsTransport}
+use tls.{ClientConfig, TrustStore}
+
+fn connect_broker(url: str, trust: &ClientConfig): Result<Client<WsTransport>, MqttError> {
+    let stream = WsTransport.open_tls(url, trust)?
+    let mut client = Client<WsTransport>.new(ConnectOptions.new(Version.V5, "greenhouse"))
+    let _ = client.connect(stream)?
+    Result.Ok(client)
+}
+
+fn main(): Result<()> {
+    // Refused before any network access, because this helper only accepts wss://.
+    let trust = ClientConfig.with_trust(&TrustStore.empty())?
+    assert(connect_broker("ws://127.0.0.1:1/mqtt", &trust).is_err())
+    Result.Ok(())
+}
+```
 
 ### Resume MQTT work after a restart
 

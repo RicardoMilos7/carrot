@@ -17,3 +17,6 @@ export CARROT_PACKAGES=${CARROT_PACKAGES:-$(cd "$fixtures/../.." && pwd -P)}
 "$carrot" run --offline "$fixtures/mock_transport.ct" -- "$library"
 "$carrot" run --offline "$fixtures/mock_hotplug.ct" -- "$library"
 "$carrot" run --offline --release "$fixtures/mock_hotplug.ct" -- "$library"
+
+"$carrot" run --offline "$fixtures/mock_iso.ct" -- "$library"
+"$carrot" run --offline --release "$fixtures/mock_iso.ct" -- "$library"

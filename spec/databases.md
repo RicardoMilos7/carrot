@@ -244,7 +244,7 @@ routing keys by hash slot across a cluster are later steps (issue #556).
   code and `codeName: errmsg`.
 - **MG9.** `Config` is a `Connector`; a `Client` is a `Session` whose `reset` has nothing to undo.
 
-## Query builder, reflection decoding, and migrations (QB1-QB4)
+## Query builder, reflection decoding, and migrations (QB1-QB5)
 
 Stage 3, issue #603. Lives inside the existing `db` package (`use db`), layered directly on top of `db.Connection`.
 
@@ -275,8 +275,13 @@ Stage 3, issue #603. Lives inside the existing `db` package (`use db`), layered 
   reverting a migration without a `down` script is refused.
 - **QB4.** `parse_migrate_args`, `run_migrate_command`, and `run_migrate_cli` expose the migration CLI surface:
   `up [--dir <path>] [--to <version>] [--table <name>]`, `down [--dir <path>] [--steps <n>] [--to <ver>] [--table <name>]`,
-  `reset`, `status`, `verify`, `new <name> [--dir <path>]`, and `help`.
-- Compile-time checking of raw SQL against a schema snapshot is deferred to a later step.
+  `reset`, `status`, `verify`, `new <name> [--dir <path>]`, `schema`, and `help`.
+- **QB5.** `capture_schema` and the `schema` migration command read visible catalog names. SQLite uses `main`
+  and omits internal tables and hidden virtual-table columns; PostgreSQL uses `current_schema()`, and MySQL
+  uses `DATABASE()`. A versioned UTF-8 snapshot has a `carrot-schema-v1<TAB>dialect` header and one
+  `table<TAB>column` line per visible column, sorted by byte order and terminated by LF. The format has no
+  row contents, column types, defaults, or credentials. Empty names, ASCII control bytes in names, duplicate
+  pairs, and limits above 8,192 columns or 1 MiB are rejected.
 
 ## Tests
 

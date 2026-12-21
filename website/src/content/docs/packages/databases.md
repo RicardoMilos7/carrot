@@ -106,6 +106,8 @@ fn main(): Result<()> {
 }
 ```
 
-`run_migrate_cli` supports `up`, `down`, `reset`, `status`, `verify`, `new`, and `help` against any `db.Connection`.
+`run_migrate_cli` supports `up`, `down`, `reset`, `status`, `verify`, `new`, `schema`, and `help` against any `db.Connection`.
+The `schema` command and `db.capture_schema` capture a stable list of the current schema's table and column names
+without copying row data. Refresh and commit the snapshot after migrations that change names.
 See the [database examples](/examples/databases/) for joins, `RETURNING`, PostgreSQL/MySQL dialect output, and the
 migration CLI runner. Compile-time checking of raw SQL against a schema snapshot is planned as a later step.

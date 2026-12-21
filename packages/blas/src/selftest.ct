@@ -1,6 +1,10 @@
+priv use std.target.{Os, os}
+priv use std.testing.pass_env
+
 priv use math.{DynMatrix, Vector}
 
-priv use blas.{Blas, Diagonal, Side, Triangle}
+priv use blas.{Blas, Diagonal, Provider, Side, Triangle}
+priv use features
 priv use matrix.{
     BlasError,
     Layout,
@@ -100,4 +104,53 @@ test "math vectors borrow or round-trip through BLAS buffers" {
     let buffer = vector_from_math(&empty)?
     assert_eq(buffer.len(), 0)?
     assert_eq(vector_to_math<0>(buffer.as_slice())?.len(), 0)?
+}
+
+#[pass_env("LD_LIBRARY_PATH"), pass_env("OPENBLAS_NUM_THREADS")]
+test "explicit OpenBLAS selection and process-scoped thread setting" {
+    let blas = Blas.open_with(Provider.OpenBlas) orelse return skip("LP64 OpenBLAS is unavailable")
+    let original = blas.threads()?
+    assert(original > 0)?
+    unsafe { blas.set_threads(1) }?
+    let observed = blas.threads()
+    // Restore the process-wide setting before reporting a failed observation.
+    unsafe { blas.set_threads(original) }?
+    assert_eq(observed?, 1)?
+    let v = List.from([1.25, 4.0])
+    assert_eq(blas.dot(v.as_slice(), v.as_slice())?, 17.5625)?
+}
+
+test "explicit platform BLAS selectors do not substitute another vendor" {
+    if os != Os.MacOs {
+        assert(
+            match Blas.open_with(Provider.Accelerate) {
+                Result.Err(BlasError.Unavailable(_)) => true,
+                _ => false,
+            },
+        )?
+    }
+    if os == Os.Windows {
+        assert(
+            match Blas.open_with(Provider.System) {
+                Result.Err(BlasError.Unavailable(_)) => true,
+                _ => false,
+            },
+        )?
+    } else {
+        let blas = Blas.open_with(Provider.System) orelse return skip("system CBLAS is unavailable")
+        let x = List.from([2.0, 1.0])
+        assert_eq(blas.dot(x.as_slice(), x.as_slice())?, 5.0)?
+    }
+}
+
+#[pass_env("LD_LIBRARY_PATH")]
+test "package feature selection behaves like the matching explicit selector" {
+    let choice = if features.openblas && !features.accelerate {
+        Provider.OpenBlas
+    } else if features.accelerate && !features.openblas {
+        Provider.Accelerate
+    } else {
+        Provider.Auto
+    }
+    assert_eq(Blas.open().is_ok(), Blas.open_with(choice).is_ok())?
 }

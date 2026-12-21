@@ -59,6 +59,22 @@ fn main() {
 }
 ```
 
+## Read colors from CSS
+
+`color.parse_css` accepts named and hex colors as well as RGB, HSL, HWB,
+Lab, OKLab, and Display P3 literals. The result is extended sRGB. Use
+`to_rgba8()` to clip and round for display, or keep the floating-point
+channels to preserve out-of-gamut colors for further conversion.
+
+```carrot
+use color
+
+fn main() {
+    let tint = color.parse_css("oklab(62.7955% 0.224863 0.125846 / 0.5)").unwrap()
+    assert_eq(tint.to_rgba8(), (255, 0, 0, 128))
+}
+```
+
 ## Choose a package
 
 - [`bignum`](/api/bignum/index.html) — use arbitrarily large integers, exact rational numbers, or decimal
@@ -82,7 +98,9 @@ fn main() {
 - [`color`](/api/color/index.html) — convert color spaces, parse CSS colors, and measure contrast.
 - [`dataframe`](/api/dataframe/index.html) — select, filter, group, and join typed nullable columns.
 - [`blas`](/api/blas/index.html) — use an installed BLAS/LAPACK backend for supported dense operations.
-  Consult the API and package README for backend-specific support. Use
+  Choose a provider explicitly with `Blas.open_with(Provider.OpenBlas)` or
+  `Provider.Accelerate` as appropriate. Consult the API and package README
+  for backend-specific support. Use
   `vector_as_slice` to feed `math.Vector<N>` directly to a read-only BLAS
   operation, or `vector_from_math` and `vector_to_math<N>` to round-trip
   through a mutable buffer.

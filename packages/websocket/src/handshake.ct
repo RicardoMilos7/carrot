@@ -2,13 +2,14 @@
 
 priv use crypto.{sha1}
 priv use http.{ParseMode, parse_request_head, parse_response_head}
+priv use url.Url
 
 priv use errors.{WsError}
 
 /// The RFC 6455 Section 1.3 globally unique identifier concatenated with `Sec-WebSocket-Key`.
 const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
-/// A parsed `ws://` URL.
+/// A parsed ws:// or wss:// URL.
 struct WsUrl : Clone, Eq, Debug {
     scheme: String,
     host: String,
@@ -22,9 +23,9 @@ WsUrl {
         format("{}:{}", self.host, self.port)
     }
 
-    /// The `Host` header value (omitting the default port 80 for `ws`).
+    /// The Host header value without a default port.
     fn host_header(&self): String {
-        if self.scheme == "ws" && self.port == 80 {
+        if (self.scheme == "ws" && self.port == 80) || (self.scheme == "wss" && self.port == 443) {
             self.host.clone()
         } else {
             format("{}:{}", self.host, self.port)
@@ -32,78 +33,46 @@ WsUrl {
     }
 }
 
-/// Parses a decimal port number (1..=65535).
-priv fn parse_port(digits: str): Result<u16, WsError> {
-    if digits.is_empty() {
-        return Result.Err(WsError.InvalidUrl("empty port".to_string()))
-    }
-    let mut acc: u32 = 0
-    for b in digits.as_bytes().iter() {
-        if b < 48 || b > 57 {
-            return Result.Err(WsError.InvalidUrl(format("invalid port '{}'", digits)))
-        }
-        acc = acc * 10 + ((b - 48) as u32)
-        if acc > 65535 {
-            return Result.Err(WsError.InvalidUrl(format("port out of range '{}'", digits)))
-        }
-    }
-    Result.Ok(acc as u16)
-}
-
-/// Parses a `ws://host[:port][/path[?query]]` URL.
+/// Parses an uncredentialed ws:// or wss:// endpoint and its request target.
+/// ```
+/// # use websocket
+/// let endpoint = websocket.parse_ws_url("wss://example.test/mqtt?version=5").unwrap()
+/// assert_eq(endpoint.port, 443)
+/// assert_eq(endpoint.host_header().as_str(), "example.test")
+/// ```
 fn parse_ws_url(raw: str): Result<WsUrl, WsError> {
-    let scheme_sep = match raw.find(':') {
-        Option.Some(idx) => {
-            if idx + 3 > raw.len() || raw[idx..idx + 3] != "://" {
-                return Result.Err(WsError.InvalidUrl("missing '://' scheme separator".to_string()))
-            }
-            idx
-        }
-        Option.None => return Result.Err(WsError.InvalidUrl("missing '://' scheme separator".to_string())),
+    let bad = WsError.InvalidUrl("expected an absolute WebSocket endpoint".to_string())
+    let colon = raw.find(':') orelse return Result.Err(bad)
+    if colon + 3 > raw.len() || raw[colon..colon + 3] != "://" {
+        return Result.Err(bad)
     }
-    let scheme = raw[0..scheme_sep].to_lowercase()
-    let is_ws = scheme.as_str() == "ws"
-    if !is_ws {
+    let scheme = raw[0..colon].to_lowercase()
+    if scheme != "ws" && scheme != "wss" {
         return Result.Err(WsError.UnsupportedScheme(scheme))
     }
-    let rest = raw[scheme_sep + 3..raw.len()]
-    if rest.is_empty() {
-        return Result.Err(WsError.InvalidUrl("missing host".to_string()))
-    }
-
-    let path_idx = match rest.find('/') {
-        Option.Some(idx) => idx,
-        Option.None => match rest.find('?') {
-            Option.Some(qidx) => qidx,
-            Option.None => rest.len(),
+    for b in raw.as_bytes() {
+        if b <= 32 || b == 127 || b == 35 || b == 92 {
+            return Result.Err(
+                WsError.InvalidUrl("spaces, controls, fragments and backslashes are not allowed".to_string()),
+            )
         }
     }
-    let authority = rest[0..path_idx]
-    if authority.is_empty() {
-        return Result.Err(WsError.InvalidUrl("empty host".to_string()))
+    let rest = raw[colon + 3..raw.len()]
+    let authority_end = rest.find('/').unwrap_or(rest.len()).min(rest.find('?').unwrap_or(rest.len()))
+    if authority_end == 0 || rest[0..authority_end].contains("@") {
+        return Result.Err(WsError.InvalidUrl("a host without user information is required".to_string()))
     }
-
-    let target = if path_idx == rest.len() {
-        "/".to_string()
-    } else if rest[path_idx..path_idx + 1] == "?" {
-        format("/{}", rest[path_idx..rest.len()])
-    } else {
-        rest[path_idx..rest.len()].to_string()
+    let parsed = Url.parse(raw).map_err(|_| WsError.InvalidUrl("invalid WebSocket endpoint".to_string()))?
+    let port = parsed.effective_port() orelse return Result.Err(WsError.InvalidUrl("missing port".to_string()))
+    let host = parsed.hostname()
+    if port == 0 || host.is_empty() || parsed.includes_credentials() {
+        return Result.Err(WsError.InvalidUrl("invalid WebSocket host or port".to_string()))
     }
-
-    let (host, port) = match authority.find(':') {
-        Option.Some(colon) => {
-            let h = authority[0..colon]
-            let p_str = authority[colon + 1..authority.len()]
-            if h.is_empty() {
-                return Result.Err(WsError.InvalidUrl("empty host before port".to_string()))
-            }
-            let p = parse_port(p_str)?
-            (h.to_string(), p)
-        }
-        Option.None => (authority.to_string(), 80 as u16),
+    let path = parsed.pathname()
+    let target = match parsed.query() {
+        Option.Some(query) => format("{path}?{query}"),
+        Option.None => path,
     }
-
     Result.Ok(WsUrl { scheme, host, port, target })
 }
 
@@ -228,11 +197,22 @@ fn validate_server_response(head_bytes: [u8], handshake: &ClientHandshake): Resu
         }
         Option.None => return Result.Err(WsError.HandshakeFailed("missing Sec-WebSocket-Accept header".to_string())),
     }
-    let negotiated = match head.headers.get("Sec-WebSocket-Protocol") {
-        Option.Some(val) => Option.Some(val.trim().to_string()),
-        Option.None => Option.None,
+    if head.headers.contains("Sec-WebSocket-Extensions") {
+        return Result.Err(WsError.HandshakeFailed("server selected an unoffered extension".to_string()))
     }
-    Result.Ok(negotiated)
+    let selected = head.headers.get_all("Sec-WebSocket-Protocol")
+    if selected.is_empty() {
+        return Result.Ok(Option.None)
+    }
+    if selected.len() == 1 {
+        let protocol = selected[0].as_str().trim()
+        for offered in handshake.protocols.iter() {
+            if offered.as_str() == protocol {
+                return Result.Ok(Option.Some(protocol.to_string()))
+            }
+        }
+    }
+    Result.Err(WsError.HandshakeFailed("expected one offered subprotocol".to_string()))
 }
 
 /// Validates a client's HTTP/1.1 WebSocket Upgrade request head (without the trailing `\r\n\r\n`).
@@ -379,4 +359,19 @@ test "handshake rejects wrong accept key and non-101 status" {
 
     let bad_status = "HTTP/1.1 200 OK\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
     assert(validate_server_response(bad_status.as_bytes(), &client_hs).is_err())?
+}
+
+test "WebSocket TLS endpoint parses secure default port and preserves the upgrade target" {
+    let bare = parse_ws_url("WSS://Example.test?sub=topic").unwrap()
+    assert_eq(bare.scheme.as_str(), "wss")?
+    assert_eq(bare.addr().as_str(), "example.test:443")?
+    assert_eq(bare.host_header().as_str(), "example.test")?
+    assert_eq(bare.target.as_str(), "/?sub=topic")?
+    let explicit = parse_ws_url("wss://example.test:8443/path?").unwrap()
+    assert_eq(explicit.host_header().as_str(), "example.test:8443")?
+    assert_eq(explicit.target.as_str(), "/path?")?
+    assert(parse_ws_url("wss://example.test:0/path").is_err())?
+    assert(parse_ws_url("wss://example.test/path#fragment").is_err())?
+    assert(parse_ws_url("wss:///path").is_err())?
+    assert(parse_ws_url("wss://user@example.test/mqtt").is_err())?
 }

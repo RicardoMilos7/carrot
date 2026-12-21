@@ -80,6 +80,11 @@ fn run() {
     ).unwrap()
     println("qb cli verify: {}", verify_out)
 
+    let expected_schema: str = embed("migrated.schema")
+    let captured = run_migrate_cli(["schema".to_string()][0..1], &mut conn, Dialect.Sqlite).unwrap()
+    assert_eq(captured.as_str(), expected_schema)
+    assert(run_migrate_cli(["schema".to_string(), "--to".to_string()][0..2], &mut conn, Dialect.Sqlite).is_err())
+
     // Insert with bound parameters (including SQL injection attempt kept strictly bound).
     let injected = "Eve'; DROP TABLE users; --"
     let _ = insert("users")
@@ -180,6 +185,9 @@ fn run() {
         Dialect.Sqlite,
     ).unwrap()
     println("qb cli down: {}", down_out)
+    let rolled_back_schema = run_migrate_cli(["schema".to_string()][0..1], &mut conn, Dialect.Sqlite).unwrap()
+    assert(!rolled_back_schema.contains("users\temail"))
+    assert(rolled_back_schema.contains("users\tname"))
     let reset_out = run_migrate_cli(
         ["reset".to_string(), "--dir".to_string(), dir].to_list().as_slice(),
         &mut conn,

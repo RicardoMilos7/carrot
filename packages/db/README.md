@@ -40,6 +40,8 @@ What it has:
 - `FromValue`, `FromRow`, `#[Table]`, `#[Column]`: reflection-based row decoding into structs.
 - `Migration`, `Migrator`, `load_migrations`, `create_migration_files`, and `run_migrate_cli`: versioned up/down SQL
   migrations with normalized SHA-256 checksums, a tracking table, and a CLI runner.
+- `capture_schema` and the migration CLI's `schema` command capture sorted table and column names from the
+  active schema. Save the versioned text next to migrations; regenerate it after a migration changes names.
 
 ## Query builder, `FromRow`, and migrations example
 

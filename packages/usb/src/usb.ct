@@ -2,7 +2,9 @@
 priv use std.dylib.Library
 priv use std.target.{Os, os}
 use hotplug.{HotplugEvent, HotplugOptions, HotplugWatcher}
-use worker.Worker
+use isochronous.{IsoBatch, IsoPacket, IsoRead, IsoStatus}
+priv use isochronous.{IsoApi, iso_api}
+use worker.{IsoReadRequest, IsoWriteRequest, Worker}
 
 priv const MAX_TRANSFER: usize = 1048576
 
@@ -411,6 +413,7 @@ struct Context {
     // Drop the context before letting its library unload.
     priv library: Library,
     priv symbols: Symbols,
+    priv iso: Option<IsoApi>,
     priv pointer: CPtr<CVoid>,
 }
 
@@ -473,7 +476,8 @@ Context {
             if pointer.is_null() {
                 return Result.Err(UsbError.System(-99))
             }
-            Result.Ok(Context { library, symbols, pointer })
+            let iso = iso_api(&library)
+            Result.Ok(Context { library, symbols, iso, pointer })
         }
     }
 

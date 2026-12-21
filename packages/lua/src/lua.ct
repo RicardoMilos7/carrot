@@ -18,7 +18,8 @@ priv const MAX_DEPTH: usize = 16
 error enum LuaError : Debug {
     Library(String) "Lua library: {0}",
     Memory "Lua could not allocate a state or extend its stack",
-    Limit "Lua source or returned value exceeds the conversion limits",
+    Limit "Lua source or values exceed the conversion limits",
+    Argument "invalid Lua function path or table key",
     Unsupported(i32) "Lua value type {0} cannot be copied to Carrot",
     Script(i32, String) "Lua status {0}: {1}",
 }
@@ -283,6 +284,24 @@ State {
         }
     }
 
+    /// Call a global function or a dot-separated table member with detached
+    /// arguments. The path consists of ASCII identifiers, and is not Lua code.
+    /// Returned values follow the same copying and traceback rules as evaluate.
+    ///
+    /// ```
+    /// use lua.{State, Value}
+    /// if let Result.Ok(mut vm) = State.open() {
+    ///     let _ = vm.evaluate("function add(a, b) return a + b end").unwrap()
+    ///     let argv = List.from([Value.Integer(20), Value.Integer(22)])
+    ///     let result = vm.call("add", argv.as_slice()).unwrap()
+    ///     assert(if let Value.Integer(value) = result[0] { value == 42 } else { false })
+    /// }
+    /// ```
+    fn call(&mut self, function: str, arguments: [Value]): Result<List<Value>, LuaError> {
+        let source = call_source(function, arguments)?
+        self.evaluate(source.as_str())
+    }
+
     priv unsafe fn script_error(&self, status: i32): LuaError {
         if (self.api.lua_type)(self.inner, -1) == 4 {
             match self.copy_text(-1, MAX_TEXT) {
@@ -361,6 +380,116 @@ State {
     }
 }
 
+// Lua parses literal arguments itself under the protected text loader.
+// No argument bytes or function path are interpolated as executable source.
+priv fn call_source(name: str, arguments: [Value]): Result<String, LuaError> {
+    if name.is_empty() || name.len() > 256 {
+        return Result.Err(LuaError.Argument)
+    }
+    let mut source = String.from("return _ENV")
+    let mut segments = name.split(".")
+    while let Option.Some(segment) = segments.next() {
+        if segment.is_empty() {
+            return Result.Err(LuaError.Argument)
+        }
+        let bytes = segment.as_bytes()
+        for i in 0..bytes.len() {
+            let byte = bytes[i]
+            let letter = (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95
+            if !letter && !(i > 0 && byte >= 48 && byte <= 57) {
+                return Result.Err(LuaError.Argument)
+            }
+        }
+        append(&mut source, "['")?
+        append(&mut source, segment)?
+        append(&mut source, "']")?
+    }
+    append(&mut source, "(")?
+    let mut left = MAX_VALUES
+    let mut separate = false
+    for argument in arguments {
+        if separate {
+            append(&mut source, ",")?
+        }
+        append_value(&mut source, &argument, 0, &mut left)?
+        separate = true
+    }
+    append(&mut source, ")")?
+    Result.Ok(source)
+}
+
+priv fn append(output: &mut String, text: str): Result<(), LuaError> {
+    if text.len() > MAX_TEXT - output.len() {
+        return Result.Err(LuaError.Limit)
+    }
+    output.push_str(text)
+    Result.Ok(())
+}
+
+priv fn append_bytes(output: &mut String, bytes: [u8]): Result<(), LuaError> {
+    append(output, "'")?
+    // Lua hexadecimal escapes take exactly two digits; unlike decimal escapes
+    // they cannot absorb a digit from a following byte.
+    let digits = "0123456789abcdef".as_bytes()
+    if bytes.len() > (MAX_TEXT - output.len()) / 4 {
+        return Result.Err(LuaError.Limit)
+    }
+    for byte in bytes {
+        output.push_str(r"\x")
+        output.push(digits[(byte >> 4) as usize] as char)
+        output.push(digits[(byte & 15) as usize] as char)
+    }
+    append(output, "'")
+}
+
+priv fn append_value(output: &mut String, value: &Value, depth: usize, left: &mut usize): Result<(), LuaError> {
+    if depth > MAX_DEPTH || *left == 0 {
+        return Result.Err(LuaError.Limit)
+    }
+    *left -= 1
+    match *value {
+        Value.Nil => append(output, "nil"),
+        Value.Boolean(flag) => append(output, if flag { "true" } else { "false" }),
+        Value.Integer(integer) => append(output, format("0x{:x}", integer as u64).as_str()),
+        Value.Number(number) => {
+            if number.is_nan() {
+                return append(output, "(0.0/0.0)")
+            }
+            if !number.is_finite() {
+                return append(output, if number > 0.0 { "(1.0/0.0)" } else { "(-1.0/0.0)" })
+            }
+            let numeric = number.to_string()
+            append(output, numeric.as_str())?
+            // Without a decimal point or exponent, Lua parses integers.
+            if !numeric.contains(".") && !numeric.contains("e") && !numeric.contains("E") {
+                append(output, ".0")?
+            }
+            Result.Ok(())
+        }
+        Value.Bytes(bytes) => append_bytes(output, bytes.as_slice()),
+        Value.Table(entries) => {
+            append(output, "{{")?
+            for entry in entries {
+                match entry.key {
+                    Value.Nil => return Result.Err(LuaError.Argument),
+                    Value.Number(number) => {
+                        if number.is_nan() {
+                            return Result.Err(LuaError.Argument)
+                        }
+                    }
+                    _ => {}
+                }
+                append(output, "[")?
+                append_value(output, &entry.key, depth + 1, left)?
+                append(output, "]=")?
+                append_value(output, &entry.value, depth + 1, left)?
+                append(output, ",")?
+            }
+            append(output, "}}")
+        }
+    }
+}
+
 State : Drop {
     fn drop(&mut self) {
         unsafe { (self.api.lua_close)(self.inner) }
@@ -416,4 +545,18 @@ test "Lua 5.4 runs scalars closures and tables" {
     assert(vm.evaluate(r"local t = {}; t.a = t; return t").is_err())?
     let again = vm.evaluate("return 5").unwrap()
     assert(if let Value.Integer(n) = again[0] { n == 5 } else { false })?
+}
+
+test "Lua argument assembly rejects invalid paths keys and oversized expressions" {
+    let empty = List<Value>.new()
+    for name in ["", ".leading", "trailing.", "module..member", "a; b", "1member", "雪"] {
+        assert(call_source(name, empty.as_slice()).is_err())?
+    }
+    assert_eq(call_source("script.run", empty.as_slice()).unwrap().as_str(), "return _ENV['script']['run']()")?
+    let mut large = List<u8>.new()
+    large.resize(262144, 0)
+    let too_large = List.from([Value.Bytes(large)])
+    assert(call_source("run", too_large.as_slice()).is_err())?
+    let invalid = List.from([Value.Table(List.from([Entry { key: Value.Nil, value: Value.Integer(1) }]))])
+    assert(call_source("run", invalid.as_slice()).is_err())?
 }

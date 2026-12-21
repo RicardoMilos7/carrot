@@ -6,8 +6,9 @@ then call `connect(mqtt.tcp(address)?)`. For verified TLS use `tls_tcp`
 and a client instantiated for its returned TLS stream. For a WebSocket broker
 use `Client<WsTransport>` and `WsTransport.open`, which requires the
 negotiated `mqtt` subprotocol and only exchanges binary messages.
-The underlying WebSocket package currently supports `ws://`, not `wss://`.
-Use a verified TCP/TLS stream where confidentiality is required.
+Use `wss://` for verified encryption with system trust or `WsTransport.open_tls`
+when your application provides private roots. The latter requires a secure URL
+and neither path allows insecure verification or plaintext fallback.
 
 - Configure through the public fields of `ConnectOptions`: protocol
   version, clean start, keep alive, MQTT 5 expiry and topic alias limits,
@@ -45,7 +46,7 @@ Use a verified TCP/TLS stream where confidentiality is required.
   A protocol error terminates the transport instead of resynchronizing
   untrusted bytes.
 
-Run the fixture-driven TCP, TLS and WebSocket broker exchanges, v5 properties and
+Run the fixture-driven TCP, TLS, WebSocket and secure WebSocket broker exchanges, v5 properties and
 QoS 2, v3.1.1 session replay, and negative framing tests:
 
 ```sh

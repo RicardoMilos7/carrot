@@ -37,8 +37,20 @@ emulation or a class driver.
   duplicates. Queued notifications precede an event-loop error. Explicit
   close waits for deregistration and context release; drop requests
   shutdown and lets the native thread perform cleanup.
-- **USB7. Not shipped.** Isochronous I/O and automatic kernel-driver
-  detachment are follow-ups. The verification fixture contacts no device.
+- **USB7. Isochronous batches.** An already-configured interface can
+  submit up to 1024 packets, 1 MiB, with a 1–60,000 ms timeout. Batch and
+  packet completion statuses are separate. A short packet never shifts
+  the offsets of later packets. A native submission is not freed until
+  its callback reports completion, including after event errors and
+  cancellation. Libusb or the device driver may refuse a request. The
+  direct API waits on the calling thread. `Worker` parks tasks and offers
+  owned isochronous requests that can outlive a borrow of the worker.
+  Dropping the request or shutting down the worker cancels any in-flight
+  isochronous submission and lets the worker reap the completion; queued
+  cancelled requests are not submitted.
+- **USB8. Not shipped.** Automatic kernel-driver detachment and continuous
+  isochronous streaming are follow-ups. No real device is required by
+  the verification fixtures.
 
 Verification: `carrot test packages/usb` covers binary formats and malformed
 values. `packages/usb/fixtures/check_mock.sh carrot` runs the synthetic native

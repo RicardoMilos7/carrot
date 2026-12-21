@@ -25,6 +25,13 @@ Deployments can choose a trusted absolute library path with `unsafe
 State.open_path(path)`. The package does not search for an arbitrary relative
 DLL, download a library or use LuaJIT.
 
+Use State.call for an existing Lua global function or a dot-separated
+table member. Pass detached Value arguments and get detached return
+values back. Integers retain all 64 bits, byte strings can contain NULs
+or invalid UTF-8, and tables use typed entries. Function names are ASCII
+identifier paths, not Lua snippets. Invalid table keys or inputs above
+the conversion budget return errors.
+
 No Lua standard libraries are exposed by default. Call
 `vm.enable_base_library()` for base functions such as `pcall`, `type`, and
 `error`. The base library also includes `loadfile` and `dofile`, so enable
@@ -66,3 +73,8 @@ Run `carrot test packages/lua` and `carrot run packages/lua/examples/smoke.ct`.
 The smoke requires the native library, verifies closures, base-library
 `pcall`, traceback and recovery, then prints exactly `42`. Pass
 an absolute native library path after `--` to test another installation.
+
+To verify named calls, including both signed integer boundaries, detached
+tables and byte strings, protected errors, and VM recovery:
+
+    carrot run packages/lua/examples/call.ct -- /absolute/path/to/liblua5.4.so.0

@@ -550,10 +550,131 @@ priv fn angle(text: str): Option<f64> {
     finite_number(text)
 }
 
+// CSS Color 4 uses the D50 reference white for Lab. Transform to the
+// package's D65 XYZ representation with the Bradford adaptation matrix.
+priv fn css_d50_xyz(x: f64, y: f64, z: f64, alpha: f64): Xyz {
+    Xyz {
+        x: 0.955473421488075 * x - 0.02309845494876471 * y + 0.06325924320057072 * z,
+        y: -0.0283697093338637 * x + 1.0099953980813041 * y + 0.021041441191917323 * z,
+        z: 0.012314014864481998 * x - 0.020507649298898964 * y + 1.330365926242124 * z,
+        alpha,
+    }
+}
+
+priv fn css_perceptual_component(text: str, percent_span: f64): Option<f64> {
+    if text.ends_with("%") {
+        return Option.Some(component(text, 1.0)? * percent_span)
+    }
+    finite_number(text)
+}
+
+priv fn css_lab(name: str, x: str, y: str, z: str, alpha: f64): Option<Srgb> {
+    let ok = name == "oklab" || name == "oklch"
+    let polar = name == "lch" || name == "oklch"
+    let l_max = if ok { 1.0 } else { 100.0 }
+    let chroma_span = if ok { 0.4 } else if polar { 150.0 } else { 125.0 }
+    let l = css_perceptual_component(x, l_max)?.clamp(0.0, l_max)
+    let y_value = css_perceptual_component(y, chroma_span)?
+    let (a, b) = if polar {
+        let c = y_value.max(0.0)
+        let h = angle(z)?
+        if !h.is_finite() {
+            return Option.None
+        }
+        let r = wrap(h).to_radians()
+        (c * r.cos(), c * r.sin())
+    } else {
+        (y_value, css_perceptual_component(z, chroma_span)?)
+    }
+    if ok {
+        return Option.Some(Oklab { l, a, b, alpha }.linear().srgb())
+    }
+    let v = (l + 16.0) / 116.0
+    // CSS Color 4 D50 white xy = (0.3457, 0.3585), scaled to Y=1.
+    let xyz = css_d50_xyz(
+        (0.3457 / 0.3585) * lab_inverse(v + a / 500.0),
+        lab_inverse(v),
+        ((1.0 - 0.3457 - 0.3585) / 0.3585) * lab_inverse(v - b / 200.0),
+        alpha,
+    )
+    Option.Some(xyz.linear().srgb())
+}
+
+priv fn css_explicit_space(space: str, x: str, y: str, z: str, alpha: f64): Option<Srgb> {
+    let u = component(x, 1.0)?
+    let v = component(y, 1.0)?
+    let w = component(z, 1.0)?
+    match space {
+        "srgb" => Option.Some(Srgb { r: u, g: v, b: w, alpha }),
+        "srgb-linear" => Option.Some(LinearRgb { r: u, g: v, b: w, alpha }.srgb()),
+        "xyz" | "xyz-d65" => Option.Some(Xyz { x: u, y: v, z: w, alpha }.linear().srgb()),
+        "xyz-d50" => Option.Some(css_d50_xyz(u, v, w, alpha).linear().srgb()),
+        "display-p3" | "display-p3-linear" => {
+            let r = if space == "display-p3" { gamma_to_linear(u) } else { u }
+            let g = if space == "display-p3" { gamma_to_linear(v) } else { v }
+            let b = if space == "display-p3" { gamma_to_linear(w) } else { w }
+            // CSS Color 4 Display P3 primaries, using the D65 white point.
+            let xyz = Xyz {
+                x: (608311.0 / 1250200.0) * r + (189793.0 / 714400.0) * g + (198249.0 / 1000160.0) * b,
+                y: (35783.0 / 156275.0) * r + (247089.0 / 357200.0) * g + (198249.0 / 2500400.0) * b,
+                z: (32229.0 / 714400.0) * g + (5220557.0 / 5000800.0) * b,
+                alpha,
+            }
+            Option.Some(xyz.linear().srgb())
+        }
+        _ => Option.None,
+    }
+}
+
+priv fn css_modern_function(name: str, body: str): Option<Srgb> {
+    let mut parts = body.split("/")
+    let mut channels = parts.next()?.split_whitespace()
+    let alpha = if let Option.Some(text) = parts.next() { component(text.trim(), 1.0)?.clamp(0.0, 1.0) } else { 1.0 }
+    if parts.next().is_some() {
+        return Option.None
+    }
+    let space = if name == "color" { channels.next()? } else { "" }
+    let x = channels.next()?
+    let y = channels.next()?
+    let z = channels.next()?
+    if channels.next().is_some() {
+        return Option.None
+    }
+    let rgb = match name {
+        "color" => css_explicit_space(space, x, y, z, alpha)?,
+        "lab" | "lch" | "oklab" | "oklch" => css_lab(name, x, y, z, alpha)?,
+        "hwb" => {
+            if !y.ends_with("%") || !z.ends_with("%") {
+                return Option.None
+            }
+            let h = angle(x)?
+            if !h.is_finite() {
+                return Option.None
+            }
+            let white = component(y, 1.0)?.clamp(0.0, 1.0)
+            let black = component(z, 1.0)?.clamp(0.0, 1.0)
+            let sum = white + black
+            if sum >= 1.0 {
+                let gray = white / sum
+                Srgb { r: gray, g: gray, b: gray, alpha }
+            } else {
+                let hue = Hsl { hue: h, saturation: 1.0, lightness: 0.5, alpha }.srgb()
+                let scale = 1.0 - sum
+                Srgb { r: hue.r * scale + white, g: hue.g * scale + white, b: hue.b * scale + white, alpha }
+            }
+        }
+        _ => return Option.None,
+    }
+    if !(rgb.r.is_finite() && rgb.g.is_finite() && rgb.b.is_finite()) {
+        return Option.None
+    }
+    Option.Some(rgb)
+}
+
 priv fn function_color(name: str, body: str): Option<Srgb> {
     let rgb = name == "rgb" || name == "rgba"
     if !rgb && name != "hsl" && name != "hsla" {
-        return Option.None
+        return css_modern_function(name, body)
     }
     let mut tokens: [str; 4] = [""; 4]
     let mut count: usize = 0
@@ -621,11 +742,15 @@ priv fn function_color(name: str, body: str): Option<Srgb> {
     )
 }
 
-/// Literal CSS sRGB colors: named, hex, rgb[a] and hsl[a] functions.
+/// Parse literal CSS color into extended sRGB. Supports named colors,
+/// hex, RGB, HSL, HWB, Lab/LCH, OKLab/OKLCH and selected `color()` spaces.
+/// This parser does not resolve CSS variables, missing components or relative
+/// colors. Convert to bytes to clip; no browser-specific gamut mapping is done.
 ///
 /// ```
 /// use color
 /// assert_eq(color.parse_css("hsl(180 100% 50%)").unwrap().to_rgba8(), (0, 255, 255, 255))
+/// assert_eq(color.parse_css("oklab(62.7955% 0.224863 0.125846 / 0.5)").unwrap().to_rgba8(), (255, 0, 0, 128))
 /// ```
 fn parse_css(text: str): Option<Srgb> {
     if text.len() > 256 {
@@ -687,4 +812,40 @@ test "CSS literal syntax and WCAG contrast" {
     assert((contrast(white, gray).unwrap() - 4.478089).abs() < 1e-6)?
     assert_eq(black.mix(white, 0.5).to_rgba8(), (188, 188, 188, 255))?
     assert_eq(hue_palette(Srgb.rgba8(255, 0, 0).hsl(), 3).unwrap()[2].to_rgba8(), (0, 0, 255, 255))?
+}
+
+test "modern CSS literals convert through the correct reference white and transfer curve" {
+    // CSS Color 4: D50 white, D65 red, and polar/rectangular red controls.
+    assert_eq(parse_css("lab(100% 0 0 / 25%)").unwrap().to_rgba8(), (255, 255, 255, 64))?
+    assert_eq(parse_css("lab(54.2905 80.8049 69.8910)").unwrap().to_rgba8(), (255, 0, 0, 255))?
+    assert_eq(parse_css("lch(54.2905 106.8372 40.8577deg)").unwrap().to_rgba8(), (255, 0, 0, 255))?
+    assert_eq(parse_css("oklab(62.7955% 56.21575% 31.4615%)").unwrap().to_rgba8(), (255, 0, 0, 255))?
+    assert_eq(parse_css("oklch(62.7955% 0.257683 29.2339)").unwrap().to_rgba8(), (255, 0, 0, 255))?
+    assert_eq(parse_css("color(xyz 0.412390799 0.212639006 0.019330819)").unwrap().to_rgba8(), (255, 0, 0, 255))?
+    assert_eq(parse_css("color(xyz-d50 0.964295676 1 0.825104603)").unwrap().to_rgba8(), (255, 255, 255, 255))?
+    assert_eq(
+        parse_css("color(srgb-linear 0.21404115 0.21404115 0.21404115)").unwrap().to_rgba8(),
+        (128, 128, 128, 255),
+    )?
+    assert_eq(parse_css("color(srgb 0.1 0.2 0.3 / 25%)").unwrap().alpha, 0.25)?
+    let p3 = parse_css("color(display-p3 1 0 0)").unwrap()
+    assert(p3.r > 1.0 && p3.g < 0.0 && p3.b < 0.0)?
+    assert_eq(p3, parse_css("color(display-p3-linear 1 0 0)").unwrap())?
+}
+
+test "HWB normalization and invalid modern CSS tokens" {
+    assert_eq(parse_css("hwb(180 0% 0%)").unwrap().to_rgba8(), (0, 255, 255, 255))?
+    assert_eq(parse_css("hwb(180 75% 75% / 50%)").unwrap().to_rgba8(), (128, 128, 128, 128))?
+    for invalid in [
+        "lab(50%, 0, 0)",
+        "lab(50% 1e307 0)",
+        "oklch(50% 0.4 x)",
+        "oklab(1 0 0 / 1/2)",
+        "color(unknown 0 0 0)",
+        "color(display-p3 0 0 0 0)",
+        "color(srgb none 0 0)",
+        "hwb(0 1 25%)",
+    ] {
+        assert(parse_css(invalid).is_none())?
+    }
 }

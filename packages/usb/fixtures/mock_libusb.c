@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/time.h>
 
 struct descriptor {
@@ -16,6 +17,40 @@ struct descriptor {
 };
 static int context, device, handle, claimed;
 static atomic_int issued;
+struct iso_packet { uint32_t length, actual; int status; };
+struct iso_transfer {
+    void *dev;
+    uint8_t flags, endpoint, kind;
+    uint32_t timeout;
+    int status, length, actual;
+    void (*callback)(struct iso_transfer *);
+    void *userdata;
+    unsigned char *buffer;
+    int count;
+    struct iso_packet packets[];
+};
+_Static_assert(offsetof(struct iso_transfer, callback) == 32, "callback offset");
+_Static_assert(offsetof(struct iso_transfer, packets) == 60, "iso packet ABI");
+_Static_assert(sizeof(struct iso_packet) == 12, "iso packet stride");
+
+static struct iso_transfer *iso_active;
+static atomic_int iso_mode, iso_frees, iso_cancels, iso_submits, iso_gate;
+static int iso_cancelled, iso_pumped;
+void mock_iso_reset(int mode) {
+    if (iso_active) abort();
+    atomic_store(&iso_mode, mode);
+    atomic_store(&iso_gate, 0);
+    atomic_store(&iso_frees, 0);
+    atomic_store(&iso_cancels, 0);
+    atomic_store(&iso_submits, 0);
+    iso_cancelled = 0;
+    iso_pumped = 0;
+}
+void mock_iso_allow(void) { atomic_store(&iso_gate, 1); }
+int mock_iso_frees(void) { return atomic_load(&iso_frees); }
+int mock_iso_cancels(void) { return atomic_load(&iso_cancels); }
+int mock_iso_submits(void) { return atomic_load(&iso_submits); }
+
 typedef int (*hotplug_cb)(void *ctx, void *dev, int event, void *data);
 static hotplug_cb callback;
 static void *callback_data;
@@ -37,7 +72,7 @@ static void *devices[] = {&device, 0};
 
 int libusb_init(void **out) { *out = &context; return 0; }
 void libusb_exit(void *ctx) {
-    if (ctx != &context || callback != NULL) abort();
+    if (ctx != &context || callback != NULL || iso_active != NULL) abort();
     atomic_fetch_add(&hotplug_closes, 1);
 }
 ptrdiff_t libusb_get_device_list(void *ctx, void ***out) { (void)ctx; *out = devices; return 1; }
@@ -51,7 +86,7 @@ uint8_t libusb_get_bus_number(void *dev) { if (removing) abort(); return dev == 
 uint8_t libusb_get_device_address(void *dev) { return dev == &device ? 2 : 0; }
 int libusb_get_device_speed(void *dev) { return dev == &device ? 3 : 0; }
 int libusb_open(void *dev, void **out) { if (dev != &device) return -4; *out = &handle; return 0; }
-void libusb_close(void *h) { (void)h; }
+void libusb_close(void *h) { (void)h; if (iso_active) abort(); }
 int libusb_claim_interface(void *h, int iface) { if (h != &handle || iface != 0) return -5; claimed = 1; return 0; }
 int libusb_release_interface(void *h, int iface) { if (h != &handle || iface != 0 || !claimed) return -5; claimed = 0; return 0; }
 int libusb_set_configuration(void *h, int value) { return h == &handle && value == 1 ? 0 : -2; }
@@ -112,7 +147,69 @@ void libusb_hotplug_deregister_callback(void *ctx, int cookie) {
     callback_data = NULL;
 }
 
+struct iso_transfer *libusb_alloc_transfer(int count) {
+    if (count < 1 || count > 1024) return NULL;
+    return calloc(1, sizeof(struct iso_transfer) + (size_t)count * sizeof(struct iso_packet));
+}
+
+void libusb_free_transfer(struct iso_transfer *transfer) {
+    if (!transfer || transfer == iso_active) abort();
+    atomic_fetch_add(&iso_frees, 1);
+    free(transfer);
+}
+
+int libusb_submit_transfer(struct iso_transfer *transfer) {
+    if (!transfer || !claimed || transfer->dev != &handle || transfer->flags || transfer->kind != 1 ||
+        transfer->count != 3 || transfer->length != 14 || !transfer->userdata || !transfer->buffer ||
+        !transfer->callback || !transfer->timeout || (transfer->endpoint & 127) != 5 ||
+        transfer->packets[0].length != 5 || transfer->packets[1].length != 3 ||
+        transfer->packets[2].length != 6 || iso_active) abort();
+    if (!(transfer->endpoint & 128) && memcmp(transfer->buffer, "abcdeFGHijklmn", 14) != 0) abort();
+    if (atomic_load(&iso_mode) == 2) return -12;
+    iso_cancelled = 0;
+    iso_pumped = 0;
+    iso_active = transfer;
+    atomic_fetch_add(&iso_submits, 1);
+    return 0;
+}
+
+int libusb_cancel_transfer(struct iso_transfer *transfer) {
+    if (transfer != iso_active || iso_cancelled) abort();
+    iso_cancelled = 1;
+    atomic_fetch_add(&iso_cancels, 1);
+    return 0;
+}
+
+static int mock_iso_pump(void *ctx, struct timeval *timeout, int *completed) {
+    if (ctx != &context || !timeout || timeout->tv_sec != 0 ||
+        timeout->tv_usec != 50000 || !completed || *completed) abort();
+    const int mode = atomic_load(&iso_mode);
+    if (mode == 1 && !iso_pumped++) return -4;
+    if ((mode == 6 || (mode == 7 && !atomic_load(&iso_gate))) && !iso_cancelled) {
+        struct timespec delay = {0, 1000000L};
+        nanosleep(&delay, NULL);
+        return 0;
+    }
+    struct iso_transfer *transfer = iso_active;
+    transfer->status = iso_cancelled ? 3 : mode == 5 ? 2 : 0;
+    if (!iso_cancelled) {
+        if (transfer->endpoint & 128) {
+            memcpy(transfer->buffer, "AB", 2);
+            memcpy(transfer->buffer + 8, "QRSTUV", 6);
+        }
+        transfer->packets[0].actual = mode == 3 ? 6 : 2;
+        transfer->packets[1].status = 2;
+        transfer->packets[2].actual = 6;
+        if (mode == 4) transfer->count = 4096;
+    }
+    iso_active = NULL;
+    transfer->callback(transfer);
+    if (*completed != 1) abort();
+    return 0;
+}
+
 int libusb_handle_events_timeout_completed(void *ctx, struct timeval *timeout, int *completed) {
+    if (iso_active) return mock_iso_pump(ctx, timeout, completed);
     if (ctx != &context || !callback || !timeout || timeout->tv_sec != 0 ||
         timeout->tv_usec != 50000 || completed != NULL) abort();
     atomic_fetch_add(&hotplug_enters, 1);

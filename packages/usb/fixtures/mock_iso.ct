@@ -1,0 +1,124 @@
+//! Exercises the real isochronous allocation, callback, and cleanup ABI.
+use std.dylib.Library
+
+use usb.{Context, IsoStatus, UsbError, Worker}
+
+unsafe fn wait_count(current: c fn(): i32, expected: i32) {
+    for _ in 0..1000 {
+        if current() >= expected {
+            return
+        }
+        time.sleep(time.Duration.from_millis(1))
+    }
+    panic("mock event not delivered")
+}
+
+fn main() {
+    task.set_workers(1)
+    let args = env.args()
+    let path = args[1].as_str()
+    let library = Library.open(path).unwrap()
+    let reset = unsafe { library.symbol("mock_iso_reset").unwrap() as c fn(i32) }
+    let frees = unsafe { library.symbol("mock_iso_frees").unwrap() as c fn(): i32 }
+    let cancels = unsafe { library.symbol("mock_iso_cancels").unwrap() as c fn(): i32 }
+    let submits = unsafe { library.symbol("mock_iso_submits").unwrap() as c fn(): i32 }
+    let exits = unsafe { library.symbol("mock_hotplug_closed").unwrap() as c fn(): i32 }
+    let mut device = unsafe { Context.open_library(path) }.unwrap().open_by_ids(0xcafe, 0xf00d).unwrap()
+    device.claim(0).unwrap()
+    let sizes: [u16; 3] = [5, 3, 6]
+    let layout = sizes[0..3]
+
+    unsafe { reset(0) }
+    let incoming = device.isochronous_read(0x85, layout, 500).unwrap()
+    assert_eq(incoming.result.status, IsoStatus.Completed)
+    assert_eq(incoming.result.packets[0].transferred, 2)
+    assert_eq(incoming.result.packets[1].offset, 5)
+    assert_eq(incoming.result.packets[1].status, IsoStatus.TimedOut)
+    assert_eq(incoming.result.packets[2].offset, 8)
+    assert_eq(incoming.bytes[0], 65)
+    assert_eq(incoming.bytes[2], 0)
+    assert_eq(incoming.bytes[8], 81)
+    assert_eq(incoming.bytes[13], 86)
+    assert_eq(unsafe { frees() }, 1)
+    let outgoing = device.isochronous_write(5, layout, "abcdeFGHijklmn".as_bytes(), 500).unwrap()
+    assert_eq(outgoing.status, IsoStatus.Completed)
+    assert_eq(outgoing.packets[2].transferred, 6)
+    assert_eq(unsafe { frees() }, 2)
+
+    unsafe { reset(1) }
+    assert(device.isochronous_read(0x85, layout, 500).err().unwrap() == UsbError.Disconnected)
+    assert_eq(unsafe { frees() }, 1)
+    assert_eq(unsafe { cancels() }, 1)
+
+    unsafe { reset(2) }
+    assert(device.isochronous_read(0x85, layout, 500).err().unwrap() == UsbError.Unsupported)
+    assert_eq(unsafe { frees() }, 1)
+    assert_eq(unsafe { cancels() }, 0)
+
+    unsafe { reset(3) }
+    assert(device.isochronous_read(0x85, layout, 500).err().unwrap() == UsbError.Overflow)
+    assert_eq(unsafe { frees() }, 1)
+
+    unsafe { reset(4) }
+    assert(device.isochronous_read(0x85, layout, 500).err().unwrap() == UsbError.Overflow)
+    assert_eq(unsafe { frees() }, 1)
+
+    unsafe { reset(5) }
+    assert_eq(device.isochronous_read(0x85, layout, 500).unwrap().result.status, IsoStatus.TimedOut)
+    assert_eq(unsafe { frees() }, 1)
+
+    assert(device.isochronous_read(5, layout, 500).err().unwrap() == UsbError.InvalidParameter)
+    assert(
+        device.isochronous_write(0x85, layout, "abcdeFGHijklmn".as_bytes(), 500).err().unwrap() ==
+            UsbError.InvalidParameter,
+    )
+    assert(device.isochronous_write(5, layout, "short".as_bytes(), 500).err().unwrap() == UsbError.InvalidParameter)
+    device.release(0).unwrap()
+    // A gate controlled by a second task must open even with one worker.
+    unsafe { reset(7) }
+    let mut worker = Worker.start(device)
+    worker.claim(0).unwrap()
+    let ticket = worker.begin_isochronous_read(0x85, layout, 500).unwrap()
+    let receiving = task.spawn(|| {
+        let read = ticket.wait().unwrap()
+        assert_eq(read.result.status, IsoStatus.Completed)
+        assert_eq(read.bytes[8], 81)
+    })
+    let gate_path = path.to_string()
+    let gate = task.spawn(|| {
+        time.sleep(time.Duration.from_millis(10))
+        let pinned = Library.open(gate_path.as_str()).unwrap()
+        let permit = unsafe { pinned.symbol("mock_iso_allow").unwrap() as c fn() }
+        unsafe { permit() }
+    })
+    gate.join()
+    receiving.join()
+    assert_eq(unsafe { frees() }, 1)
+
+    unsafe { reset(0) }
+    let outgoing_ticket = worker.begin_isochronous_write(5, layout, "abcdeFGHijklmn".as_bytes(), 500).unwrap()
+    assert_eq(outgoing_ticket.wait().unwrap().packets[2].transferred, 6)
+    assert_eq(unsafe { frees() }, 1)
+
+    // Dropping only the ticket cancels, reaps and keeps the worker usable.
+    unsafe { reset(6) }
+    let abandoned = worker.begin_isochronous_read(0x85, layout, 500).unwrap()
+    unsafe { wait_count(submits, 1) }
+    drop(abandoned)
+    unsafe { wait_count(frees, 1) }
+    assert_eq(unsafe { cancels() }, 1)
+
+    // A distinct ticket remains usable when its worker is dropped during
+    // the transfer; the completion and context order are enforced in C.
+    unsafe { reset(6) }
+    let finishing = worker.begin_isochronous_read(0x85, layout, 500).unwrap()
+    unsafe { wait_count(submits, 1) }
+    let final_exit = unsafe { exits() } + 1
+    drop(worker)
+    assert_eq(finishing.wait().unwrap().result.status, IsoStatus.Cancelled)
+    assert_eq(unsafe { frees() }, 1)
+    assert_eq(unsafe { cancels() }, 1)
+    unsafe { wait_count(exits, final_exit) }
+
+    println("mock USB isochronous packets and cancellation ownership passed, including one-worker tasks")
+}

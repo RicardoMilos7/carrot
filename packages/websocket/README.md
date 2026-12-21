@@ -32,9 +32,16 @@ fn main() {
 
 ## Features
 
-- **Opening handshake** (`handshake.ct`): `ws://` URL parsing, `Sec-WebSocket-Key` generation, RFC 6455 `Sec-WebSocket-Accept` (SHA-1 + base64), strict HTTP/1.1 101 Switching Protocols validation, and `Sec-WebSocket-Protocol` negotiation.
+- **Opening handshake** (`handshake.ct`): `ws://` and `wss://` URL parsing, `Sec-WebSocket-Key` generation, RFC 6455 `Sec-WebSocket-Accept` (SHA-1 + base64), strict HTTP/1.1 101 Switching Protocols validation, and `Sec-WebSocket-Protocol` negotiation.
 - **Framing** (`frame.ct`): 7-bit, 16-bit, and 64-bit payload lengths, client masking / server unmasking, reserved-bit and control-frame validation, and `CloseCode` / `CloseFrame` encoding and validation.
 - **Connection & tasks** (`conn.ct`): `WebSocket`, `WsServer`, `WsConfig`, `Message` (`Text`, `Binary`, `Ping`, `Pong`, `Close`), fragmented message reassembly, automatic `Ping` -> `Pong` replies, and RFC 6455 close handshake.
+
+A `wss://` client verifies both the certificate chain and the hostname in the URL.
+`connect` and `connect_with_config` use system trust; use `connect_wss` with a
+`tls.ClientConfig` for explicitly selected trust roots. Verification cannot be
+disabled for `wss://`, and a failed TLS connection never retries with `ws://`.
+If ALPN negotiates a protocol it must be HTTP/1.1. On the server, complete the TLS
+handshake with `tls.TlsStream.accept`, then pass the stream to `accept_tls`.
 
 ## Examples
 

@@ -5,14 +5,15 @@ priv use std.thread.spawn
 priv use std.time.Duration
 
 priv use tls.{Certificate, ClientConfig, PrivateKey, ServerConfig, TlsStream, TrustStore}
+priv use websocket.{Message, WsConfig, accept_tls}
 priv use x509.generate_self_signed
 
 priv use client.{Client, ConnectOptions, Publish}
-priv use transport.tls_tcp
+priv use transport.{WsTransport, tls_tcp}
 priv use wire.{Version, read_packet, send_packet}
 
-test "verified TLS MQTT transport exchanges CONNECT, PUBLISH and DISCONNECT" {
-    let (certificate, key_pair) = generate_self_signed(["localhost"], 1).unwrap()
+priv fn tls_fixture(host: str): (ServerConfig, ClientConfig) {
+    let (certificate, key_pair) = generate_self_signed([host], 1).unwrap()
     let certificate_der = certificate.to_der()
     let mut chain = List<Certificate>.new()
     chain.push(Certificate.from_der(certificate_der.as_slice()).unwrap())
@@ -20,7 +21,11 @@ test "verified TLS MQTT transport exchanges CONNECT, PUBLISH and DISCONNECT" {
     let server = ServerConfig.new(&chain, &key).unwrap()
     let mut trust = TrustStore.empty()
     trust.add(Certificate.from_der(certificate_der.as_slice()).unwrap())
-    let tls = ClientConfig.with_trust(&trust).unwrap()
+    (server, ClientConfig.with_trust(&trust).unwrap())
+}
+
+test "verified TLS MQTT transport exchanges CONNECT, PUBLISH and DISCONNECT" {
+    let (server, tls) = tls_fixture("localhost")
     let listener = TcpListener.bind("127.0.0.1:0").unwrap()
     let address = listener.local_addr().unwrap().to_string()
     let worker = spawn(|| {
@@ -42,5 +47,97 @@ test "verified TLS MQTT transport exchanges CONNECT, PUBLISH and DISCONNECT" {
     let message = Publish.new("mqtt/tls", "public synthetic fixture".as_bytes()).unwrap()
     assert(client.publish(message).unwrap().is_none())?
     client.disconnect().unwrap()
+    worker.join()
+}
+
+test "MQTT WSS verifies the IP SAN and exchanges binary MQTT messages over real TLS" {
+    let (server, trust) = tls_fixture("127.0.0.1")
+    let listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    let addr = listener.local_addr().unwrap().to_string()
+    let worker = spawn(|| {
+        let (mut tcp, _) = listener.accept().unwrap()
+        let deadline = Option.Some(Duration.from_millis(2500))
+        tcp.set_read_timeout(deadline)
+        tcp.set_write_timeout(deadline)
+        let stream = TlsStream.accept(tcp, &server).unwrap()
+        let mut settings = WsConfig.default()
+        settings.read_timeout = deadline
+        settings.protocols.push("mqtt".to_string())
+        let mut socket = accept_tls(stream, settings).unwrap()
+        assert_eq(socket.target(), "/mqtt?track=1")
+        assert_eq(socket.protocol(), Option.Some("mqtt".to_string()))
+        match socket.recv().unwrap() {
+            Message.Binary(bytes) => assert_eq(bytes[0], 16),
+            _ => panic("expected MQTT CONNECT"),
+        }
+        let first: [u8; 1] = [32]
+        let rest: [u8; 3] = [2, 0, 0]
+        socket.send_binary(first[0..1]).unwrap()
+        socket.send_binary(rest[0..3]).unwrap()
+        match socket.recv().unwrap() {
+            Message.Binary(bytes) => assert_eq(bytes[0], 48),
+            _ => panic("expected MQTT PUBLISH"),
+        }
+        match socket.recv().unwrap() {
+            Message.Binary(bytes) => assert_eq(bytes[0], 224),
+            _ => panic("expected MQTT DISCONNECT"),
+        }
+    })
+    let mut client = Client<WsTransport>.new(ConnectOptions.new(Version.V311, "wss-loopback"))
+    let address = format("wss://{addr}/mqtt?track=1")
+    client.connect(WsTransport.open_tls(address.as_str(), &trust, Duration.from_millis(2500)).unwrap()).unwrap()
+    assert(client.publish(Publish.new("mqtt/wss", "local".as_bytes()).unwrap()).unwrap().is_none())?
+    client.disconnect().unwrap()
+    worker.join()
+}
+
+test "MQTT WSS never upgrades a trusted certificate for the wrong endpoint" {
+    let (server, trust) = tls_fixture("localhost")
+    let listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    let addr = listener.local_addr().unwrap().to_string()
+    let worker = spawn(|| {
+        let (mut tcp, _) = listener.accept().unwrap()
+        let deadline = Option.Some(Duration.from_millis(2500))
+        tcp.set_read_timeout(deadline)
+        tcp.set_write_timeout(deadline)
+        if let Result.Ok(stream) = TlsStream.accept(tcp, &server) {
+            assert(accept_tls(stream, WsConfig.default()).is_err())
+        }
+    })
+    let address = format("wss://{addr}/mqtt")
+    let attempt = WsTransport.open_tls(address.as_str(), &trust, Duration.from_millis(2500))
+    assert(
+        match attempt {
+            Result.Err(wire.MqttError.Transport(reason)) => reason.contains("negotiating WebSocket TLS"),
+            _ => false,
+        },
+    )?
+    worker.join()
+}
+
+test "MQTT refuses a WSS peer that does not select mqtt" {
+    let (server, trust) = tls_fixture("127.0.0.1")
+    let listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    let addr = listener.local_addr().unwrap().to_string()
+    let worker = spawn(|| {
+        let (mut tcp, _) = listener.accept().unwrap()
+        let deadline = Option.Some(Duration.from_millis(2500))
+        tcp.set_read_timeout(deadline)
+        tcp.set_write_timeout(deadline)
+        let stream = TlsStream.accept(tcp, &server).unwrap()
+        let mut settings = WsConfig.default()
+        settings.read_timeout = deadline
+        let mut socket = accept_tls(stream, settings).unwrap()
+        assert(socket.protocol().is_none())
+        assert(socket.recv().is_err())
+    })
+    let address = format("wss://{addr}/mqtt")
+    let attempt = WsTransport.open_tls(address.as_str(), &trust, Duration.from_millis(2500))
+    assert(
+        match attempt {
+            Result.Err(wire.MqttError.Malformed) => true,
+            _ => false,
+        },
+    )?
     worker.join()
 }

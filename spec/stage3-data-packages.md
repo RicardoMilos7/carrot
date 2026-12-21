@@ -78,9 +78,13 @@ UTM control set and 1e-12 degrees in Web Mercator.
 Color conversions use binary64 and straight alpha. CIE XYZ and Lab are
 D65; CSS Lab (D50) is a different representation. Linear-light transforms
 preserve out-of-gamut channels until display-byte conversion. CSS parsing
-covers named/hex and literal RGB/HSL functions; it does not evaluate
-stylesheets, relative colors, or wide-gamut syntaxes. WCAG contrast accepts
-opaque colors only. Palettes use HSL hue spacing.
+covers named/hex, RGB/HSL/HWB, Lab/LCH, OKLab/OKLCH, and numeric
+`color()` literals in sRGB, linear sRGB, XYZ D65/D50, Display P3 and
+linear Display P3. D50 input is adapted with the [CSS Color 4 Bradford
+transform](https://www.w3.org/TR/css-color-4/#color-conversion-code).
+The returned extended sRGB is not perceptually gamut-mapped. CSS variables,
+relative colors, missing components and stylesheets are not evaluated.
+WCAG contrast accepts opaque colors only. Palettes use HSL hue spacing.
 
 SVG charts render line, bar, scatter, histogram, and pie with self-contained
 numeric geometry and XML-escaped text. Standalone XML has fixed render
