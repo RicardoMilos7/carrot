@@ -202,6 +202,11 @@ same on every host (invoke it with `python3` on Unix and `python` on Windows); t
   `std`).
 - The suite passes in debug and release.
 - The closing comment names the test paths and the exact command(s) that pass, plus any manual verification.
+- A change to how Radish draws anything (a widget, the theme, text, icons) is reviewed in screenshots, every time:
+  run `carrot run packages/radish/examples/gallery.ct -- <directory>` and open the images it writes (light, dark,
+  high contrast and the classic preset, each at 1, 1.25, 1.5 and 2). Look for fallback or blurry text, soft or
+  misplaced icons and check marks at fractional scales, clipped or overlapping labels, and colors that do not come from
+  the theme. Say in the pull request which images you inspected and what changed.
 
 ### A milestone
 
@@ -224,6 +229,7 @@ same on every host (invoke it with `python3` on Unix and `python` on Windows); t
 | LSP / editors | JSON-RPC integration tests over stdio, grammar fixtures, manual checklist for packaging |
 | Performance | Benchmark with before/after numbers plus a correctness test that behavior (including panics) is unchanged |
 | Documentation | Snippets that compile/run, commands run from a clean checkout, link checks |
+| Radish visuals | A pixel or layout test for the behavior, plus the gallery screenshots inspected at every theme and scale |
 | Release / infrastructure | CI check or script; a rehearsal checklist for installers and external services |
 | Decisions | The rule written in `spec/` plus the tests that witness it, before implementation |
 

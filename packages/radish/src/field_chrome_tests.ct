@@ -2,11 +2,12 @@
 
 priv use graphics.{Image, Rgba, compare_images}
 
-priv use design_tokens.{contrast, danger_solid}
+priv use animation.mix_rgba
+priv use design_tokens.contrast
 priv use editor_widget.{text_area, text_input}
 priv use platform_access.{Role, accessibility}
 priv use render.Renderer
-priv use render_controls.field_edge
+priv use render_controls.{field_edge, field_fill}
 priv use render_style.{Style, Theme}
 priv use retained.Tree
 priv use tree.{Element, Kind, Semantic, stack}
@@ -28,6 +29,12 @@ priv fn sample(image: &Image, scale: f64, x: f64, y: f64): Rgba {
     image.get_pixel((x * scale) as u32, (y * scale) as u32).unwrap()
 }
 
+// Equal within the rounding of blending one translucent layer.
+priv fn near(a: Rgba, b: Rgba): bool {
+    let d = |x: u8, y: u8| if x > y { x - y } else { y - x }
+    d(a.r, b.r) <= 1 && d(a.g, b.g) <= 1 && d(a.b, b.b) <= 1
+}
+
 priv fn render_field(renderer: &mut Renderer, tree: &Tree<i32>, scale: f64): Image {
     renderer.paint(tree, (128.0 * scale) as i32, (44.0 * scale) as i32, scale)
     renderer.image().unwrap()
@@ -37,7 +44,7 @@ test "field palettes have legible stock borders, focus, error and placeholder co
     for dark in [false, true] {
         for high in [false, true] {
             let theme = Theme.preferences(dark, high, true)
-            let problem = if high { theme.text } else { danger_solid(dark) }
+            let problem = if high { theme.text } else { theme.destructive }
             for edge in [field_edge(&theme), theme.focus, theme.hover, theme.active, problem] {
                 assert(contrast(edge, theme.surface) >= 3.0)?
                 assert(contrast(edge, theme.background) >= 3.0)?
@@ -76,10 +83,14 @@ test "field focus leaves hit bounds and roles unchanged at 1x, 1.5x and 2x" {
                     assert_eq(sample(&pressed, scale, 54.0, 6.5), rgba(theme.active))?
                     assert(tree.focus(id))?
                     let focused = render_field(&mut renderer, &tree, scale)
+                    // A one-pixel focus edge, the field's own fill inside, a three-pixel ring
+                    // outside (half opacity, opaque in high contrast), then the page.
                     assert_eq(sample(&focused, scale, 54.0, 6.5), rgba(theme.focus))?
-                    assert_eq(sample(&focused, scale, 54.0, 8.5), rgba(theme.background))?
-                    assert_eq(sample(&focused, scale, 54.0, 12.0), rgba(theme.surface))?
-                    assert_eq(sample(&focused, scale, 54.0, 5.0), rgba(theme.background))?
+                    assert_eq(sample(&focused, scale, 54.0, 8.5), rgba(field_fill(&theme)))?
+                    assert_eq(sample(&focused, scale, 54.0, 12.0), rgba(field_fill(&theme)))?
+                    let ring = if high { theme.focus } else { mix_rgba(theme.background, theme.focus, 0.5) }
+                    assert(near(sample(&focused, scale, 54.0, 4.5), rgba(ring)))?
+                    assert_eq(sample(&focused, scale, 54.0, 1.5), rgba(theme.background))?
                     assert_eq((before.x, before.y, before.width, before.height), (8.0, 6.0, 104.0, 28.0))?
                     assert_eq(tree.hit_test(110.0, 20.0), Option.Some(index))?
                     let snapshot = accessibility(&tree)
@@ -116,16 +127,16 @@ test "field validity keeps an independent focus ring and a non-color bottom mark
             let mut renderer = Renderer.new()
             renderer.theme = theme
             let clean = render_field(&mut renderer, &scene, 2.0)
-            assert_eq(sample(&clean, 2.0, 22.0, 31.5), rgba(theme.background))?
+            assert_eq(sample(&clean, 2.0, 22.0, 31.5), rgba(field_fill(&theme)))?
             scene.rebuild(stack([field(Kind.Input, "Enter a name.", Style.new())]))
             assert_eq(scene.nodes[index].id, id)?
             assert_eq(scene.focus_id, id)?
             let body = scene.nodes[index].editor_area()
             assert_eq((body.x, body.y, body.width, body.height), (area.x, area.y, area.width, area.height))?
             let invalid = render_field(&mut renderer, &scene, 2.0)
-            let problem = if high { theme.text } else { danger_solid(dark) }
+            let problem = if high { theme.text } else { theme.destructive }
             assert_eq(sample(&invalid, 2.0, 22.0, 31.5), rgba(problem))?
-            assert_eq(sample(&invalid, 2.0, 54.0, 31.5), rgba(theme.background))?
+            assert_eq(sample(&invalid, 2.0, 54.0, 31.5), rgba(field_fill(&theme)))?
             assert_eq(sample(&invalid, 2.0, 22.0, 33.5), rgba(theme.focus))?
             assert_eq(accessibility(&scene).get(id).unwrap().description.as_str(), "Enter a name.")?
             let still = render_field(&mut renderer, &scene, 2.0)
@@ -133,7 +144,7 @@ test "field validity keeps an independent focus ring and a non-color bottom mark
             assert(compare_images(&invalid, &still, 0).matches())?
             scene.rebuild(stack([field(Kind.Input, "Enter a name.", Style.new()).mirrored()]))
             let rtl = render_field(&mut renderer, &scene, 2.0)
-            assert_eq(sample(&rtl, 2.0, 22.0, 31.5), rgba(theme.background))?
+            assert_eq(sample(&rtl, 2.0, 22.0, 31.5), rgba(field_fill(&theme)))?
             assert_eq(sample(&rtl, 2.0, 92.0, 31.5), rgba(problem))?
             assert_eq(scene.focus_id, id)?
             scene.rebuild(stack([field(Kind.Input, "", Style.new())]))
@@ -155,8 +166,9 @@ test "field chrome ignores inherited-disabled hover and errors and honors explic
     let mut renderer = Renderer.new()
     renderer.theme = theme
     let inherited = render_field(&mut renderer, &scene, 1.0)
-    assert_eq(sample(&inherited, 1.0, 54.0, 6.5), rgba(theme.border))?
-    assert_eq(sample(&inherited, 1.0, 22.0, 31.5), rgba(theme.disabled))?
+    // Disabled fields are drawn at half opacity and ignore hover, press and errors.
+    assert_eq(sample(&inherited, 1.0, 54.0, 6.5), rgba(mix_rgba(field_edge(&theme), theme.background, 0.5)))?
+    assert_eq(sample(&inherited, 1.0, 22.0, 31.5), rgba(mix_rgba(field_fill(&theme), theme.background, 0.5)))?
     scene.rebuild(stack([field(Kind.TextArea, "Invalid.", Style.new()).disabled()]))
     let local = render_field(&mut renderer, &scene, 1.0)
     assert(compare_images(&inherited, &local, 0).matches())?

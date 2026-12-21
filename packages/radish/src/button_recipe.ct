@@ -1,8 +1,13 @@
-//! Opt-in button presets built from normal Radish styles and actions.
+//! Button variants and sizes. `button(...).variant(...)` and `.button_size(...)` select a look
+//! that is painted from the active theme's tokens, so a theme change restyles every button.
+//! `ButtonRecipe` bakes the same look into an explicit `Style` for further overrides.
+priv use fonts.SansWeight
+
 priv use animation.mix_rgba
 priv use render_style.{Style, Theme}
-priv use tree.{Element, Limits, button}
+priv use tree.{Element, Kind, Limits, button}
 
+/// The shadcn/ui button variants. `Primary` is the default of `button()`, `Outline` of `icon_button()`.
 enum ButtonVariant : Copy, Clone, Eq, Debug {
     Primary,
     Secondary,
@@ -12,10 +17,245 @@ enum ButtonVariant : Copy, Clone, Eq, Debug {
     Link,
 }
 
+/// The shadcn/ui button sizes: 32, 36 (the default) and 40 logical pixels high, and a 36-pixel square.
 enum ButtonSize : Copy, Clone, Eq, Debug {
     Small,
     Medium,
     Large,
+    Icon,
+}
+
+ButtonSize {
+    /// The height in logical pixels and the horizontal padding on each side of the label.
+    fn metrics(self): (f64, f64) {
+        match self {
+            ButtonSize.Small => (32.0, 12.0),
+            ButtonSize.Medium => (36.0, 16.0),
+            ButtonSize.Large => (40.0, 24.0),
+            ButtonSize.Icon => (36.0, 0.0),
+        }
+    }
+}
+
+// Bits 14-16 of an element's packed view hold the variant plus one (zero: the kind's default),
+// and bits 17-18 the size.
+priv const VARIANT_SHIFT: u32 = 14
+priv const SIZE_SHIFT: u32 = 17
+// Bit 19 marks a tab trigger and bit 20 a menu row; both are set by their containers.
+priv const TAB_TRIGGER: u32 = 524288
+priv const MENU_ITEM: u32 = 1048576
+// Bit 21 marks a badge, whose variant is in the variant bits.
+priv const BADGE: u32 = 2097152
+
+/// The shadcn/ui badge variants.
+enum BadgeVariant : Copy, Clone, Eq, Debug {
+    Default,
+    Secondary,
+    Destructive,
+    Outline,
+}
+
+/// A small label chip in the theme's colors: 12-pixel medium text, 8 pixels of padding on each
+/// side and the theme's radius (shadcn/ui's `Badge`).
+///
+/// ```
+/// # use radish.{BadgeVariant, badge}
+/// let chip = badge<i32>("New", BadgeVariant.Secondary)
+/// assert_eq(chip.badge_variant(), Option.Some(BadgeVariant.Secondary))
+/// ```
+fn badge<M>(label: str, variant: BadgeVariant = BadgeVariant.Default): Element<M> {
+    let mut out = Element<M>.new(Kind.Text, label)
+    out.style.font_size = 12.0
+    out.style = out.style.font_weight(SansWeight.Medium)
+    let code: u32 = match variant {
+        BadgeVariant.Default => 1,
+        BadgeVariant.Secondary => 2,
+        BadgeVariant.Outline => 3,
+        BadgeVariant.Destructive => 5,
+    }
+    out.packed_view = out.packed_view | BADGE | (code << VARIANT_SHIFT)
+    out
+}
+
+/// The fill, label and border of a badge variant under a theme.
+priv fn badge_colors(theme: &Theme, variant: BadgeVariant): (u32, u32, u32) {
+    let edge = if theme.high_contrast { theme.text } else { 0 }
+    match variant {
+        BadgeVariant.Default => (theme.accent, theme.on_accent, edge),
+        BadgeVariant.Secondary => (theme.secondary, theme.on_secondary, edge),
+        BadgeVariant.Destructive => (theme.destructive, theme.on_destructive, edge),
+        BadgeVariant.Outline => (
+            theme.background,
+            theme.text,
+            if theme.high_contrast { theme.text } else { theme.border },
+        ),
+    }
+}
+
+priv fn variant_code(variant: ButtonVariant): u32 {
+    match variant {
+        ButtonVariant.Primary => 1,
+        ButtonVariant.Secondary => 2,
+        ButtonVariant.Outline => 3,
+        ButtonVariant.Ghost => 4,
+        ButtonVariant.Destructive => 5,
+        ButtonVariant.Link => 6,
+    }
+}
+
+Element<M> {
+    /// Paint this button in one of the shadcn/ui variants, from the active theme's tokens.
+    ///
+    /// ```
+    /// # use radish.{ButtonVariant, button}
+    /// let save = button("Delete").on_press(1).variant(ButtonVariant.Destructive)
+    /// assert_eq(save.button_variant(), ButtonVariant.Destructive)
+    /// ```
+    fn variant(self, variant: ButtonVariant): Element<M> {
+        let mut out = self
+        out.packed_view = (out.packed_view & !(7 << VARIANT_SHIFT)) | (variant_code(variant) << VARIANT_SHIFT)
+        out
+    }
+
+    /// Lay this button out at one of the shadcn/ui sizes.
+    ///
+    /// ```
+    /// # use radish.{ButtonSize, button}
+    /// let small = button("Edit").on_press(1).button_size(ButtonSize.Small)
+    /// assert_eq(small.button_size_of(), ButtonSize.Small)
+    /// ```
+    fn button_size(self, size: ButtonSize): Element<M> {
+        let code: u32 = match size {
+            ButtonSize.Medium => 0,
+            ButtonSize.Small => 1,
+            ButtonSize.Large => 2,
+            ButtonSize.Icon => 3,
+        }
+        let mut out = self
+        out.packed_view = (out.packed_view & !(3 << SIZE_SHIFT)) | (code << SIZE_SHIFT)
+        out
+    }
+
+    /// The variant this button is painted in: the chosen one, else Outline for an icon button
+    /// and Primary for any other.
+    fn button_variant(&self): ButtonVariant {
+        match (self.packed_view >> VARIANT_SHIFT) & 7 {
+            1 => ButtonVariant.Primary,
+            2 => ButtonVariant.Secondary,
+            3 => ButtonVariant.Outline,
+            4 => ButtonVariant.Ghost,
+            5 => ButtonVariant.Destructive,
+            6 => ButtonVariant.Link,
+            _ => if self.kind == Kind.IconButton { ButtonVariant.Outline } else { ButtonVariant.Primary }
+        }
+    }
+
+    /// The variant of a badge, or None for any other element.
+    fn badge_variant(&self): Option<BadgeVariant> {
+        if self.packed_view & BADGE == 0 {
+            return Option.None
+        }
+        Option.Some(
+            match (self.packed_view >> VARIANT_SHIFT) & 7 {
+                2 => BadgeVariant.Secondary,
+                3 => BadgeVariant.Outline,
+                5 => BadgeVariant.Destructive,
+                _ => BadgeVariant.Default,
+            },
+        )
+    }
+
+    priv fn as_tab_trigger(self): Element<M> {
+        let mut out = self
+        out.packed_view = out.packed_view | TAB_TRIGGER
+        out
+    }
+
+    priv fn is_tab_trigger(&self): bool {
+        self.packed_view & TAB_TRIGGER != 0
+    }
+
+    priv fn as_menu_item(self): Element<M> {
+        let mut out = self
+        if out.kind == Kind.Button {
+            out.packed_view = out.packed_view | MENU_ITEM
+        }
+        out
+    }
+
+    priv fn is_menu_item(&self): bool {
+        self.packed_view & MENU_ITEM != 0
+    }
+
+    /// The size this button is laid out at: the chosen one, else Icon for an icon button and Medium.
+    fn button_size_of(&self): ButtonSize {
+        match (self.packed_view >> SIZE_SHIFT) & 3 {
+            1 => ButtonSize.Small,
+            2 => ButtonSize.Large,
+            3 => ButtonSize.Icon,
+            _ => if self.kind == Kind.IconButton { ButtonSize.Icon } else { ButtonSize.Medium }
+        }
+    }
+}
+
+/// The colors of one button variant under a theme: fill, label, hover and pressed fills, and the
+/// border (zero for none). Shared by the built-in painter and `ButtonRecipe`.
+priv struct ButtonColors : Copy, Clone {
+    fill: u32,
+    ink: u32,
+    hover: u32,
+    active: u32,
+    border: u32,
+}
+
+priv fn button_colors(theme: &Theme, variant: ButtonVariant): ButtonColors {
+    let high = theme.high_contrast
+    // shadcn/ui's hover states: primary/90, secondary/80, destructive/90 and the accent fill.
+    let soft = theme.secondary
+    let stronger = if high { theme.secondary } else { mix_rgba(theme.secondary, theme.text, 0.06) }
+    let quiet = if high { theme.surface } else { 0 }
+    let deeper = if theme.is_dark { theme.background } else { theme.text }
+    match variant {
+        ButtonVariant.Primary => ButtonColors {
+            fill: theme.accent,
+            ink: theme.on_accent,
+            hover: theme.hover,
+            active: theme.active,
+            border: if high { theme.text } else { 0 },
+        },
+        ButtonVariant.Secondary => ButtonColors {
+            fill: soft,
+            ink: theme.on_secondary,
+            hover: if high { soft } else { mix_rgba(soft, theme.background, 0.2) },
+            active: stronger,
+            border: if high { theme.text } else { 0 },
+        },
+        ButtonVariant.Outline => ButtonColors {
+            // dark:bg-input/30 over the background; the edge is the decorative border, as the label
+            // already identifies the button.
+            fill: if theme.is_dark && !high { mix_rgba(theme.background, theme.border, 0.3) } else { theme.background },
+            ink: theme.text,
+            hover: soft,
+            active: stronger,
+            border: if high { theme.text } else { theme.border },
+        },
+        ButtonVariant.Ghost => ButtonColors {
+            fill: quiet,
+            ink: theme.text,
+            hover: soft,
+            active: stronger,
+            border: if high { theme.text } else { 0 },
+        },
+        ButtonVariant.Link => ButtonColors { fill: quiet, ink: theme.accent, hover: quiet, active: quiet, border: 0 },
+        ButtonVariant.Destructive => ButtonColors {
+            fill: theme.destructive,
+            ink: theme.on_destructive,
+            // Darkened rather than lightened on light themes, so the label keeps a 4.5:1 contrast.
+            hover: if high { theme.destructive } else { mix_rgba(theme.destructive, deeper, 0.1) },
+            active: if high { theme.destructive } else { mix_rgba(theme.destructive, deeper, 0.2) },
+            border: if high { theme.text } else { 0 },
+        },
+    }
 }
 
 /// A reusable button recipe. The border and focus ring are independent.
@@ -30,36 +270,13 @@ struct ButtonRecipe : Copy, Clone, Debug {
 ButtonRecipe {
     /// Derive a recipe from the current theme. Recreate it when switching
     /// theme or contrast preferences. Link looks like a link but remains
-    /// a button: it only emits the app's typed message.
+    /// a button: it only emits the app's typed message. Prefer
+    /// `button(...).variant(...)`, which follows later theme changes by itself.
     fn new(theme: Theme, variant: ButtonVariant, size: ButtonSize = ButtonSize.Medium): ButtonRecipe {
-        let (height, font) = match size {
-            ButtonSize.Small => (32.0, theme.caption),
-            ButtonSize.Medium => (40.0, theme.body),
-            ButtonSize.Large => (48.0, theme.body + 2.0),
-        }
-        let soft = mix_rgba(theme.surface, theme.text, 0.07)
-        let stronger = mix_rgba(theme.surface, theme.text, 0.13)
-        let (fill, ink, hover, active) = match variant {
-            ButtonVariant.Primary => (theme.accent, theme.on_accent, theme.hover, theme.active),
-            ButtonVariant.Secondary => (soft, theme.text, stronger, mix_rgba(theme.surface, theme.text, 0.19)),
-            ButtonVariant.Outline => (theme.surface, theme.text, soft, stronger),
-            ButtonVariant.Ghost => (if theme.high_contrast { theme.surface } else { 0 }, theme.text, soft, stronger),
-            ButtonVariant.Link => {
-                let ink = if theme.high_contrast {
-                    theme.accent
-                } else if theme.is_dark {
-                    0xa9c7ffff
-                } else {
-                    0x173789ff
-                }
-                (if theme.high_contrast { theme.surface } else { 0 }, ink, soft, stronger)
-            }
-            ButtonVariant.Destructive => if theme.is_dark {
-                (0xfda4afff, 0x380716ff, 0xfecdd3ff, 0xfb7185ff)
-            } else {
-                (0x9f1239ff, 0xffffffff, 0x881337ff, 0x68102aff)
-            }
-        }
+        let (height, _) = size.metrics()
+        let font = theme.control
+        let colors = button_colors(&theme, variant)
+        let (fill, ink, hover, active) = (colors.fill, colors.ink, colors.hover, colors.active)
         // Compact semantic ink comes from the theme and keeps the native
         // button role, focus handling and disabled behavior unchanged.
         let style = Style
@@ -72,8 +289,9 @@ ButtonRecipe {
             .disabled_fill(theme.disabled)
             .rounded(theme.radius)
             .font_size(font)
-        let edge = if theme.high_contrast { 2.0 } else if variant == ButtonVariant.Outline { 1.0 } else { 0.0 }
-        ButtonRecipe { style: style, min_height: height, border_width: edge, border_color: theme.border }
+        let edge = if theme.high_contrast { 2.0 } else if colors.border != 0 { 1.0 } else { 0.0 }
+        let border = if colors.border != 0 { colors.border } else { theme.border }
+        ButtonRecipe { style: style, min_height: height, border_width: edge, border_color: border }
     }
 
     /// Override only the supplied fields. Unset values retain the recipe
@@ -174,7 +392,7 @@ test "button recipes override only supplied parts and keep normal semantics and 
     assert_eq(updated.style.ink, Option.Some(0x182438ff as u32))?
     assert_eq(updated.border_width, 2.0)?
     assert_eq(small.view("Compact", 1).limits.min_height, 32.0)?
-    assert_eq(updated.view("Large", 1).limits.min_height, 48.0)?
+    assert_eq(updated.view("Large", 1).limits.min_height, 40.0)?
     let mut scene = Tree<i32>.new(180.0, 60.0)
     scene.rebuild(updated.view("Save", 1))
     let id = scene.nodes[0].id

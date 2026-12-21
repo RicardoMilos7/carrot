@@ -23,13 +23,13 @@ test "caret reveal keeps the leading insertion point visible in an oversized fie
     assert_eq(tree.nodes[target].clip.width, 128.0)?
     assert_eq(tree.nodes[target].editor().unwrap().cursor, 0)?
     assert_eq(tree.nodes[0].scroll_x, 0.0)?
-    assert_eq(tree.ime_rect().unwrap().x, 8.0)?
+    assert_eq(tree.ime_rect().unwrap().x, 12.0)?
 }
 
 test "caret reveal preserves fitting and trailing edge alignment" {
     let wide = mounted(200.0, "")
     assert_eq(wide.nodes[0].scroll_x, 0.0)?
-    assert_eq(wide.ime_rect().unwrap().x, 8.0)?
+    assert_eq(wide.ime_rect().unwrap().x, 12.0)?
     let narrow = mounted(128.0, "abcdefghijklm")
     let target = narrow.find_key("field").unwrap()
     assert_eq(narrow.nodes[target].editor().unwrap().cursor, 13)?
@@ -47,7 +47,7 @@ test "caret reveal places a displaced field inside the opening without changing 
     assert_eq(tree.nodes[0].scroll_x, 100.0)?
     let target = tree.find_key("field").unwrap()
     assert_eq(tree.nodes[target].clip.width, 128.0)?
-    assert_eq(tree.ime_rect().unwrap().x, 8.0)?
+    assert_eq(tree.ime_rect().unwrap().x, 12.0)?
 }
 
 test "caret reveal follows shaped text through nested ordinary scrollers at fractional scale" {
@@ -76,7 +76,7 @@ test "caret reveal keeps an inner modal editor in scope without moving its cover
     let inner = tree.find_key("inner").unwrap()
     assert_eq(tree.nodes[inner].scroll_x, 0.0)?
     assert_eq(tree.nodes[0].scroll_x, 0.0)?
-    assert_eq(tree.ime_rect().unwrap().x, 24.0)?
+    assert_eq(tree.ime_rect().unwrap().x, 28.0)?
 }
 
 test "caret reveal leaves buttons and read only text on their usual edge" {
@@ -108,7 +108,7 @@ test "caret reveal works for a multiline field and a viewport narrower than its 
     let mut area = Tree<i32>.new(128.0, 96.0)
     area.rebuild(scroll(text_area<i32>("").height(96.0)))
     assert(area.next_focus(false))?
-    assert_eq(area.ime_rect().unwrap().x, 8.0)?
+    assert_eq(area.ime_rect().unwrap().x, 12.0)?
     let empty = mounted(0.0, "")
     assert_eq(empty.nodes[0].scroll_x, 0.0)?
     assert(empty.ime_rect().is_none())?

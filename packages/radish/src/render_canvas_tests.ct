@@ -385,16 +385,16 @@ ThemeSwatch : App<i32> {
 test "custom paint follows the active theme without remounting memoized controls" {
     let mut driver = Driver<ThemeSwatch, i32>.new(ThemeSwatch {}, 68.0, 24.0)
     let light = driver.screenshot().unwrap()
-    assert_eq(light.get_pixel(5, 5).unwrap(), Rgba.rgb(36, 84, 202))?
-    assert_eq(light.get_pixel(21, 5).unwrap(), Rgba.rgb(36, 84, 202))?
+    assert_eq(light.get_pixel(5, 5).unwrap(), Rgba.rgb(24, 24, 27))?
+    assert_eq(light.get_pixel(21, 5).unwrap(), Rgba.rgb(24, 24, 27))?
     let light_button = light.get_pixel(44, 10).unwrap()
     let _ = driver.screenshot()
     assert_eq(driver.renderer.cache_hits, 2 as usize)?
     driver.set_theme(Theme.dark())
     let dark = driver.screenshot().unwrap()
     assert(driver.theme().is_dark)?
-    assert_eq(dark.get_pixel(5, 5).unwrap(), Rgba.rgb(157, 186, 255))?
-    assert_eq(dark.get_pixel(21, 5).unwrap(), Rgba.rgb(157, 186, 255))?
+    assert_eq(dark.get_pixel(5, 5).unwrap(), Rgba.rgb(250, 250, 250))?
+    assert_eq(dark.get_pixel(21, 5).unwrap(), Rgba.rgb(250, 250, 250))?
     assert(dark.get_pixel(44, 10).unwrap() != light_button)?
     assert_eq(driver.renderer.cache_hits, 0 as usize)?
     driver.set_theme(Theme.preferences(true, true, true))

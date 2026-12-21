@@ -1,5 +1,29 @@
 //! UI palette and per-widget overrides. All colors are straight-alpha 0xRRGGBBAA.
 
+priv use fonts.SansWeight
+
+priv use tree.Kind
+
+/// The default label size of controls in logical pixels (shadcn/ui's `text-sm`); other text uses 16.
+priv const CONTROL_TEXT: f64 = 14.0
+priv const BODY_TEXT: f64 = 16.0
+
+// Buttons, fields, choices and tabs share the control text size.
+priv fn control_kind(kind: Kind): bool {
+    match kind {
+        Kind.Button
+            | Kind.IconButton
+            | Kind.Checkbox
+            | Kind.Radio
+            | Kind.Toggle
+            | Kind.Input
+            | Kind.TextArea
+            | Kind.ComboBox
+            | Kind.Tabs => true,
+        _ => false,
+    }
+}
+
 /// Overrides inherited from the active theme when absent. Set a zero color for an explicit transparent fill.
 ///
 /// ```
@@ -19,6 +43,12 @@ struct Style : Copy, Clone, Debug {
     /// Radius and font size in logical pixels; zero font size means inherit.
     radius: Option<f64>,
     font_size: f64,
+    /// The Carrot Sans weight of the label: 1 Regular, 2 Medium, 3 SemiBold, and zero inherits
+    /// (Medium for buttons and choices, as shadcn/ui does, and Regular for other text). Set it with
+    /// `font_weight` and read it with `sans_weight`. It is one byte rather than an `Option` so every
+    /// element stays small when it is passed by value (a WebAssembly function takes at most 1000
+    /// parameters). Carrot Mono and system faces ignore it.
+    weight: u8,
 }
 
 Style {
@@ -38,6 +68,7 @@ Style {
             disabled: Option.None,
             radius: Option.None,
             font_size: 0.0,
+            weight: 0,
         }
     }
 
@@ -80,6 +111,15 @@ Style {
 
 /// Semantic colors and logical-pixel measurements used throughout a frame.
 ///
+/// The default palettes follow shadcn/ui's neutral (zinc) look: a near-black primary on white in
+/// light mode, a near-white primary on near-black in dark mode, quiet gray secondary fills and
+/// hairline borders. The names map onto shadcn/ui's tokens as follows: `background` and
+/// `surface` are background and card/popover, `text` is foreground, `muted` is
+/// muted-foreground, `accent`/`on_accent` are primary/primary-foreground, `secondary` and
+/// `on_secondary` are secondary (also muted and accent fills), `input` is the field and
+/// checkbox border, `focus` is the ring, and `destructive`/`on_destructive` the danger action.
+/// `Theme.classic_light()` and `Theme.classic_dark()` keep the earlier blue look.
+///
 /// ```
 /// # use radish
 /// let mut theme = radish.Theme.dark()
@@ -99,9 +139,20 @@ struct Theme : Copy, Clone, Eq, Debug {
     focus: u32,
     disabled: u32,
     shadow: u32,
+    /// Quiet fills: secondary buttons, the tab list, slider tracks and hovered rows.
+    secondary: u32,
+    on_secondary: u32,
+    /// The edge of text fields, checkboxes and radio buttons, and an unchecked switch track.
+    /// Unlike the decorative `border`, it keeps a 3:1 contrast with the background (WCAG 1.4.11).
+    input: u32,
+    /// Danger actions.
+    destructive: u32,
+    on_destructive: u32,
     caption: f64,
     body: f64,
     heading: f64,
+    /// The label size of buttons, fields, choices and tabs (shadcn/ui's `text-sm`).
+    control: f64,
     spacing: f64,
     radius: f64,
     elevation: f64,
@@ -111,46 +162,121 @@ struct Theme : Copy, Clone, Eq, Debug {
 }
 
 Theme {
-    /// A light palette with dark text and a blue primary action.
+    /// The shadcn/ui-style neutral light palette: dark text and a near-black primary on white.
     ///
     /// ```
     /// # use radish
-    /// assert(!radish.Theme.light().is_dark)
+    /// let light = radish.Theme.light()
+    /// assert(!light.is_dark)
+    /// assert_eq(light.background, 0xffffffff)
+    /// assert_eq(light.accent, 0x18181bff as u32)
     /// ```
     fn light(): Theme {
         Theme {
-            background: 0xf6f7fbff,
+            background: 0xffffffff,
             surface: 0xffffffff,
-            text: 0x17223aff,
-            muted: 0x515e75ff,
-            border: 0xc3ccddff,
-            accent: 0x2454caff,
-            on_accent: 0xffffffff,
-            hover: 0x1944b6ff,
-            active: 0x103793ff,
-            focus: 0x143898ff,
-            disabled: 0xdce2edff,
-            shadow: 0x0b163528,
-            caption: 13.0,
+            text: 0x09090bff,
+            muted: 0x71717aff,
+            border: 0xe4e4e7ff,
+            accent: 0x18181bff,
+            on_accent: 0xfafafaff,
+            // primary/90 and primary/80 over the background.
+            hover: 0x2f2f32ff,
+            active: 0x464649ff,
+            // shadcn/ui's ring is zinc-400; zinc-500 keeps a 3:1 focus indicator on white.
+            focus: 0x71717aff,
+            disabled: 0xf4f4f5ff,
+            shadow: 0x0000001a,
+            secondary: 0xf4f4f5ff,
+            on_secondary: 0x18181bff,
+            // shadcn/ui's input is zinc-200 (1.3:1 on white); this is the nearest zinc at 3:1.
+            input: 0x8e8e96ff,
+            destructive: 0xdc2626ff,
+            on_destructive: 0xffffffff,
+            caption: 12.0,
             body: 16.0,
             heading: 24.0,
+            control: 14.0,
             spacing: 8.0,
             radius: 6.0,
-            elevation: 3.0,
+            elevation: 2.0,
             is_dark: false,
             high_contrast: false,
             reduced_motion: false,
         }
     }
 
-    /// A dark palette with a bright primary action.
+    /// The shadcn/ui-style neutral dark palette: light text and a near-white primary on near-black.
     ///
     /// ```
     /// # use radish
-    /// assert(radish.Theme.dark().is_dark)
+    /// let dark = radish.Theme.dark()
+    /// assert(dark.is_dark)
+    /// assert_eq(dark.accent, 0xfafafaff)
     /// ```
     fn dark(): Theme {
         let mut theme = Theme.light()
+        theme.background = 0x09090bff
+        theme.surface = 0x09090bff
+        theme.text = 0xfafafaff
+        theme.muted = 0xa1a1aaff
+        theme.border = 0x27272aff
+        theme.accent = 0xfafafaff
+        theme.on_accent = 0x18181bff
+        theme.hover = 0xe2e2e3ff
+        theme.active = 0xcacacbff
+        theme.focus = 0xd4d4d8ff
+        theme.disabled = 0x27272aff
+        theme.shadow = 0x00000040
+        theme.secondary = 0x27272aff
+        theme.on_secondary = 0xfafafaff
+        // The nearest zinc to shadcn/ui's zinc-800 with a 3:1 contrast on the background.
+        theme.input = 0x626269ff
+        // red-700: 6.2:1 with its label and 3:1 as a field edge on the background.
+        theme.destructive = 0xb91c1cff
+        theme.on_destructive = 0xfafafaff
+        theme.is_dark = true
+        theme
+    }
+
+    /// The earlier Radish light palette: a blue primary action on a tinted background.
+    ///
+    /// ```
+    /// # use radish
+    /// assert_eq(radish.Theme.classic_light().accent, 0x2454caff as u32)
+    /// ```
+    fn classic_light(): Theme {
+        let mut theme = Theme.light()
+        theme.background = 0xf6f7fbff
+        theme.surface = 0xffffffff
+        theme.text = 0x17223aff
+        theme.muted = 0x515e75ff
+        theme.border = 0xc3ccddff
+        theme.accent = 0x2454caff
+        theme.on_accent = 0xffffffff
+        theme.hover = 0x1944b6ff
+        theme.active = 0x103793ff
+        theme.focus = 0x143898ff
+        theme.disabled = 0xdce2edff
+        theme.shadow = 0x0b163528
+        theme.secondary = 0xe8ecf5ff
+        theme.on_secondary = 0x17223aff
+        theme.input = 0x758196ff
+        theme.destructive = 0x9f1239ff
+        theme.on_destructive = 0xffffffff
+        theme.caption = 13.0
+        theme.elevation = 3.0
+        theme
+    }
+
+    /// The earlier Radish dark palette with a bright blue primary action.
+    ///
+    /// ```
+    /// # use radish
+    /// assert(radish.Theme.classic_dark().is_dark)
+    /// ```
+    fn classic_dark(): Theme {
+        let mut theme = Theme.classic_light()
         theme.background = 0x101522ff
         theme.surface = 0x1e283bff
         theme.text = 0xf6f8ffff
@@ -163,6 +289,11 @@ Theme {
         theme.focus = 0xffcf56ff
         theme.disabled = 0x344055ff
         theme.shadow = 0x00000068
+        theme.secondary = 0x2a3650ff
+        theme.on_secondary = 0xf6f8ffff
+        theme.input = 0x9daac2ff
+        theme.destructive = 0xfda4afff
+        theme.on_destructive = 0x380716ff
         theme.is_dark = true
         theme
     }
@@ -193,6 +324,11 @@ Theme {
             t.hover = if dark { 0x80eaffff } else { 0x440098ff }
             t.active = t.text
             t.disabled = t.background
+            t.secondary = t.background
+            t.on_secondary = t.text
+            t.input = t.text
+            t.destructive = if dark { 0xff8a80ff } else { 0x9b0000ff }
+            t.on_destructive = t.background
             t.shadow = 0
             t.elevation = 0.0
         }
@@ -231,6 +367,71 @@ Style {
             self.font_size
         } else {
             theme.body
+        }
+    }
+
+    /// The painted label size of a widget kind: an override, else the theme's control size for
+    /// buttons, fields, choices and tabs, else its body size.
+    ///
+    /// ```
+    /// # use radish.{Kind, Style, Theme}
+    /// let theme = Theme.light()
+    /// assert_eq(Style.new().text_size_for(Kind.Button, &theme), 14.0)
+    /// assert_eq(Style.new().text_size_for(Kind.Text, &theme), 16.0)
+    /// ```
+    fn text_size_for(&self, kind: Kind, theme: &Theme): f64 {
+        if self.font_size > 0.0 {
+            self.font_size
+        } else if control_kind(kind) {
+            theme.control
+        } else {
+            theme.body
+        }
+    }
+
+    // Layout and editors measure before a theme is known: the default theme's sizes.
+    priv fn layout_size(&self, kind: Kind): f64 {
+        if self.font_size > 0.0 {
+            self.font_size
+        } else if control_kind(kind) {
+            CONTROL_TEXT
+        } else {
+            BODY_TEXT
+        }
+    }
+
+    /// The label weight of a widget kind: an override, else Medium for buttons and choices.
+    ///
+    /// ```
+    /// # use fonts.SansWeight
+    /// # use radish.{Kind, Style}
+    /// assert_eq(Style.new().text_weight(Kind.Button), SansWeight.Medium)
+    /// assert_eq(Style.new().text_weight(Kind.Input), SansWeight.Regular)
+    /// ```
+    /// The explicit Carrot Sans weight, or None when the label inherits it.
+    ///
+    /// ```
+    /// # use fonts.SansWeight
+    /// # use radish.Style
+    /// assert_eq(Style.new().font_weight(SansWeight.SemiBold).sans_weight(), Option.Some(SansWeight.SemiBold))
+    /// assert(Style.new().sans_weight().is_none())
+    /// ```
+    fn sans_weight(&self): Option<SansWeight> {
+        match self.weight {
+            1 => Option.Some(SansWeight.Regular),
+            2 => Option.Some(SansWeight.Medium),
+            3 => Option.Some(SansWeight.SemiBold),
+            _ => Option.None,
+        }
+    }
+
+    fn text_weight(&self, kind: Kind): SansWeight {
+        if let Option.Some(weight) = self.sans_weight() {
+            return weight
+        }
+        match kind {
+            Kind.Button | Kind.IconButton | Kind.Checkbox | Kind.Radio | Kind.Toggle => SansWeight.Medium,
+            _ => SansWeight.Regular,
         }
     }
 }

@@ -13,6 +13,7 @@ priv use platform.Desktop
 priv use platform_control.WindowPlacement
 priv use platform_events.{DesktopAction, DropPreview}
 priv use render.Renderer
+priv use render_fonts.TextFace
 priv use render_run.{RenderMode, Runner}
 priv use render_style.Theme
 priv use startup_font.StartupFace
@@ -126,7 +127,7 @@ struct RunOptions<A, M> {
     priv window_icon: Option<Shared<Image>>,
     priv mode: RenderMode,
     priv palette: Option<Theme>,
-    priv native_fonts: Option<bool>,
+    priv native_fonts: Option<TextFace>,
     priv font_data: Option<(Shared<List<u8>>, f64)>,
     priv catalog: Option<Assets>,
     priv customize: Option<FnOnce(&mut Renderer): Result<()>>,
@@ -228,10 +229,17 @@ where
         out
     }
 
-    /// Choose platform fonts or the deterministic embedded face for layout and paint.
+    /// Choose platform fonts (`TextFace.System`) or the deterministic embedded test face
+    /// (`TextFace.Embedded`) for layout and paint. Native windows otherwise use Carrot Sans.
     fn system_fonts(self, enabled: bool): RunOptions<A, M> {
+        self.text_face(if enabled { TextFace.System } else { TextFace.Embedded })
+    }
+
+    /// Choose the typeface policy for layout and paint. Native windows default to
+    /// `TextFace.Sans`, the embedded UI face, and headless runs to `TextFace.Embedded`.
+    fn text_face(self, face: TextFace): RunOptions<A, M> {
         let mut out = self
-        out.native_fonts = Option.Some(enabled)
+        out.native_fonts = Option.Some(face)
         out
     }
 
@@ -380,7 +388,7 @@ where
             host,
             self.mode,
             self.palette,
-            self.native_fonts.unwrap_or(true),
+            self.native_fonts.unwrap_or(TextFace.Sans),
         )?
         if let Option.Some(face) = font {
             runner.program.tree.use_startup_font(face)
@@ -430,7 +438,7 @@ where
         let font = self.prepare_font()?
         let options = DriverOptions {
             scale,
-            system_fonts: self.native_fonts.unwrap_or(false),
+            text_face: self.native_fonts.unwrap_or(TextFace.Embedded),
             theme: self.palette.unwrap_or(Theme.light()),
             physical_pixels: physical,
         }
@@ -621,7 +629,7 @@ test "startup options share theme assets font selection and initial work with he
         .initial_effect(Effect<i32>.after(5, 2))
     assert_eq(settings.mode, RenderMode.Software)?
     let mut driver = settings.headless(SetupTest { sum: 0 }, 2.0).unwrap()
-    assert(!driver.program.tree.system_fonts && driver.renderer.theme.is_dark)?
+    assert(driver.program.tree.text_face == TextFace.Embedded && driver.renderer.theme.is_dark)?
     assert_eq(driver.program.tree.width, 48.0)?
     assert_eq(driver.program.frames, 1)?
     let frame = driver.screenshot().unwrap()

@@ -9,7 +9,7 @@ priv use graphics.{ColorType, Image}
 
 priv use builtin_icons.IconMasks
 priv use inspect_dev.Inspector
-priv use render_controls.{check_mark, paint_control}
+priv use render_controls.paint_control
 priv use render_cpu.{RendererStats, Software, damage}
 priv use render_effects.ShadowCache
 priv use render_gpu.GpuPainter
@@ -157,7 +157,6 @@ struct Renderer {
     priv icons: IconMasks,
     priv images: Map<String, Shared<Image>>,
     priv layers: Map<usize, Layer>,
-    priv check: Shared<Image>,
     priv software: Software,
     priv gpu: GpuPainter,
     priv scratch: DisplayList,
@@ -186,7 +185,6 @@ Renderer {
             icons: IconMasks.new(),
             images: Map<String, Shared<Image>>.new(),
             layers: Map<usize, Layer>.new(),
-            check: check_mark(),
             software,
             gpu: GpuPainter.new(),
             scratch: DisplayList.new(0, 0, 0),
@@ -337,7 +335,8 @@ Renderer {
         let node = &tree.nodes[i]
         let kind = node.element.kind
         let lift = self.theme.elevation
-        if lift <= 0.0 || (kind != Kind.Dialog && kind != Kind.Tooltip) {
+        let popover = kind == Kind.Menu && node.element.label.is_empty() && node.element.popover.is_some()
+        if lift <= 0.0 || (kind != Kind.Dialog && kind != Kind.Tooltip && !popover) {
             return
         }
         let clip = if node.element.popover.is_some() {
@@ -348,8 +347,10 @@ Renderer {
         let r = node.bounds
         frame.save()
         frame.clip(clip.x, clip.y, clip.width, clip.height)
+        // shadow-lg for dialogs, shadow-md for menus: a soft drop a few pixels below.
         let radius = node.element.style.radius orelse self.theme.radius
-        self.shadows.draw(frame, r.x, r.y + lift, r.width, r.height, radius, 2.0 * lift, self.theme.shadow)
+        let depth = if kind == Kind.Dialog { 4.0 * lift } else { 2.0 * lift }
+        self.shadows.draw(frame, r.x, r.y + depth, r.width, r.height, radius, 2.0 * depth, self.theme.shadow)
         frame.restore()
     }
 
@@ -361,7 +362,30 @@ Renderer {
 
     priv fn paint_node<M>(&mut self, frame: &mut DisplayList, tree: &Tree<M>, index: usize) {
         let node = &tree.nodes[index]
-        let clip = node.clip
+        let mut clip = node.clip
+        if node.focused && index != 0 && clip.width > 0.0 && clip.height > 0.0 {
+            // The focus ring lies just outside the control (shadcn/ui's ring-[3px]). Layout
+            // containers clip to their content, so let it spill up to the nearest ancestor
+            // that scrolls or floats, whose edge is the one a reader sees.
+            let ring = 4.0
+            let around = Rect.new(clip.x - ring, clip.y - ring, clip.width + 2.0 * ring, clip.height + 2.0 * ring)
+            let mut outer = node.parent
+            while outer != 0 {
+                let kind = tree.nodes[outer].element.kind
+                if kind == Kind.Scroll
+                    || kind == Kind.Split
+                    || kind == Kind.ListView
+                    || kind == Kind.Table
+                    || kind == Kind.TreeView
+                    || kind == Kind.Dialog
+                    || kind == Kind.Menu
+                    || tree.nodes[outer].element.popover.is_some() {
+                    break
+                }
+                outer = tree.nodes[outer].parent
+            }
+            clip = around.intersection(tree.nodes[outer].clip)
+        }
         if clip.width <= 0.0 || clip.height <= 0.0 || !frame.visible(clip.x, clip.y, clip.width, clip.height) {
             return
         }
@@ -374,7 +398,7 @@ Renderer {
             Kind.Progress if el.is_indeterminate_progress() => tree.enabled_at(index),
             _ => true,
         }
-        paint_control(frame, &mut self.atlas, &self.theme, node, &self.check, control_enabled)
+        paint_control(frame, &mut self.atlas, &self.theme, node, &mut self.icons, control_enabled)
         let r = node.bounds
         if el.kind == Kind.VectorIcon {
             let ink = if tree.enabled_at(index) { el.style.ink orelse self.theme.text } else { self.theme.muted }
@@ -612,7 +636,7 @@ Renderer {
             self.layers.clear()
             return frame
         }
-        if self.atlas.use_font_source(tree.system_fonts, &tree.startup_font, scale) {
+        if self.atlas.use_font_source(tree.text_face, &tree.startup_font, scale) {
             self.layers.clear()
         }
         frame.scale(scale)

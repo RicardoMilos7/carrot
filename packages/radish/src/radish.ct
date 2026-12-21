@@ -27,7 +27,7 @@ use audio_service.{AudioBus, AudioConfig, AudioDevice, AudioEvent, AudioService}
 use browser_options.{BrowserOptions, BrowserRenderMode}
 use browser_run.{browser_event, browser_frame, browser_resize, browser_stop, mount_browser}
 use builtin_icons.{BuiltinIcon, builtin_icon}
-use button_recipe.{ButtonRecipe, ButtonSize, ButtonVariant}
+use button_recipe.{BadgeVariant, ButtonRecipe, ButtonSize, ButtonVariant, badge}
 use calendar.{CalendarDay, DateChange, DateEvent, DatePicker, DatePickerError}
 use calendar_labels.CalendarLabels
 use close_guard.{CloseEvent, CloseGuard, ClosePhase, CloseTicket}
@@ -210,6 +210,7 @@ use render.{CaptureError, GpuCaptureError, Renderer, SceneCapture}
 use render_canvas.{Widget, WidgetInfo, WidgetState, canvas, custom, custom_local, picture}
 use render_cpu.{RendererStats, Software, paint_rgb565_rows}
 use render_effects.{ShadowCache, blurred}
+use render_fonts.TextFace
 use render_gpu.GpuPainter
 use render_list.{DisplayList, Quad, Scissor}
 use render_run.{Presentation, Presenter, RenderMode, Runner, run}

@@ -46,6 +46,22 @@ be reviewed before refreshing any reference image.
 
 See [LICENSE-DEJAVU.txt](https://github.com/RicardoMilos7/carrot/blob/main/packages/fonts/LICENSE-DEJAVU.txt) for the font license and required notice.
 
+### Carrot Sans
+
+`Font.sans` embeds Carrot Sans: the outlines, advances and HarfBuzz-measured kerning of Inter 4.1 in the Regular,
+Medium and SemiBold weights (`src/sans_*.bin`), rasterized in Carrot. A maintainer regenerates the tables from the
+static TTFs of the Inter 4.1 release (`Inter-4.1.zip`, SHA-256
+`9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e`) with FontTools and uharfbuzz:
+
+```sh
+python3 packages/fonts/generate_sans.py /path/to/Inter-4.1/extras/ttf
+python3 packages/fonts/generate_sans.py --check /path/to/Inter-4.1/extras/ttf
+carrot test packages/fonts
+```
+
+See [LICENSE-INTER.txt](https://github.com/RicardoMilos7/carrot/blob/main/packages/fonts/LICENSE-INTER.txt) for the
+SIL Open Font License that covers these outlines.
+
 ## Browser WebAssembly
 
 On `wasm32-browser`, `Font.system` uses embedded Carrot Mono, with the

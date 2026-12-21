@@ -299,7 +299,8 @@ test "nested scroll bounds, keyboard reveal and typed continuous changes" {
     let _ = scene.dispatch(Input.Scroll(4.0, 4.0, 0.0, 20.0))
     assert_eq(scene.nodes[0].scroll_y, 20.0)?
     assert(scene.next_focus(false))?
-    assert_eq(scene.nodes[0].scroll_y, 82.0)?
+    // 100 pixels of text and a 36-pixel button in a 50-pixel viewport.
+    assert_eq(scene.nodes[0].scroll_y, 86.0)?
     let factor = 100
     scene.rebuild(slider<i32>("Volume", 0.0).on_change(|x| (x * (factor as f64)) as i32))
     assert_eq(scene.dispatch(Input.Down(50.0, 10.0)), Option.Some(50))?
@@ -349,7 +350,8 @@ test "multiline text metrics, opt-in system fonts and disabling an active ancest
     assert_eq(scene.nodes[1].natural_height, 40.0)?
     scene.use_system_fonts(true)
     assert(scene.nodes[1].natural_width > 0.0)?
-    assert_eq(scene.font_cache.len(), 1)?
+    // One face per size and weight: the body text and the button's medium label.
+    assert_eq(scene.font_cache.len(), 2)?
     scene.use_system_fonts(false)
     assert_eq(scene.nodes[1].natural_height, 40.0)?
     let _ = scene.dispatch(Input.Down(1.0, 45.0))

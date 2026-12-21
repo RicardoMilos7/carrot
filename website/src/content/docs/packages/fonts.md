@@ -32,6 +32,26 @@ Hebrew letters, and common controls such as •, …, ✓ and arrows. Check `fon
 symbol matters. The fallback keeps joined emoji and combining sequences together for cursor motion, but uses
 a replacement glyph for unsupported content. Use a native face for complex-script shaping.
 
+## Use the embedded UI face
+
+`Font.sans(size, weight)` is Carrot Sans: Inter 4.1 outlines in three weights (`SansWeight.Regular`, `Medium` and
+`SemiBold`) with kerning, built into the package. It needs no system font and no HarfBuzz or FreeType, so it draws
+the same pixels on every machine, which makes it the default face of Radish windows. Outlines are rasterized at the
+exact pixel size; at 72 pixels and below the baseline, x-height and cap height land on whole pixels unless hinting is
+`Hinting.None`.
+
+```carrot
+use fonts.{Font, SansWeight}
+
+fn main() {
+    let label = Font.sans(14.0, SansWeight.Medium)
+    println("{label.info().family_name}: {label.measure("Save changes")} pixels")
+}
+```
+
+It covers Latin, Greek and Cyrillic. Characters it lacks, such as Hebrew or symbols, are drawn from Carrot Mono in
+the same line. For complex scripts use a native face.
+
 ## Use a system font
 
 For application text use `Font.system`. When HarfBuzz, FreeType and a system face are available, this uses

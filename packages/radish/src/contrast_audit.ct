@@ -248,6 +248,32 @@ priv fn is_mask(frame: &DisplayList, quad: &Quad): bool {
     true
 }
 
+// An image covers only where it has ink: a stroked ring's bounding box holds the control
+// inside it, but its middle is transparent.
+priv fn clear_at(frame: &DisplayList, quad: &Quad, x: f64, y: f64): bool {
+    let slot = quad.image orelse return false
+    let image: &Image = frame.images[slot].get()
+    if quad.width <= 0.0 || quad.height <= 0.0 {
+        return true
+    }
+    let u = quad.sx + (x - quad.x) / quad.width * quad.sw
+    let v = quad.sy + (y - quad.y) / quad.height * quad.sh
+    if u < 0.0 || v < 0.0 {
+        return true
+    }
+    match image.get_pixel(u as u32, v as u32) {
+        Option.Some(pixel) => pixel.a == 0,
+        Option.None => true,
+    }
+}
+
+// A sprite that draws its entire source image, such as a built-in icon or check mark.
+priv fn whole_image(frame: &DisplayList, quad: &Quad): bool {
+    let slot = quad.image orelse return false
+    let image: &Image = frame.images[slot].get()
+    quad.sx == 0.0 && quad.sy == 0.0 && quad.sw == image.width() as f64 && quad.sh == image.height() as f64
+}
+
 priv fn covers(quad: &Quad, x: f64, y: f64): bool {
     if x < quad.x || y < quad.y || x >= quad.x + quad.width || y >= quad.y + quad.height {
         return false
@@ -296,7 +322,7 @@ priv fn backdrop<M>(tree: &Tree<M>, scene: &Scene, frame: &DisplayList, limit: u
             continue
         }
         // Text and icons beneath text are part of the same run or control.
-        if is_mask(frame, quad) {
+        if is_mask(frame, quad) || clear_at(frame, quad, x, y) {
             continue
         }
         found = Backdrop.Picture
@@ -347,7 +373,7 @@ Renderer {
     priv fn audit_scene<M>(&mut self, tree: &Tree<M>): Scene {
         let width = tree.width.ceil().clamp(0.0, 16384.0) as i32
         let height = tree.height.ceil().clamp(0.0, 16384.0) as i32
-        let _ = self.atlas.use_font_source(tree.system_fonts, &tree.startup_font, 1.0)
+        let _ = self.atlas.use_font_source(tree.text_face, &tree.startup_font, 1.0)
         let mut frame = DisplayList.new(width, height, self.theme.background)
         let mut spans = List<Span>.new()
         for node in paint_order(tree) {
@@ -391,16 +417,23 @@ Renderer {
             let mut x = quad.x + quad.width * 0.5
             let y = quad.y + quad.height * 0.5
             let mut known = true
+            let ring_ink = quad.image.is_some() && (quad.color & 0xffffff00) == (ring & 0xffffff00)
             if quad.image.is_none() {
                 if state != ContrastState.Focused || quad.color != ring {
                     continue
                 }
                 x = quad.x + 1.0.min(quad.width * 0.5)
+            } else if ring_ink {
+                // A focus outline drawn from a mask: the translucent halo is decoration and the
+                // opaque line is the indicator, sampled on its left edge.
+                if state != ContrastState.Focused || quad.color != ring {
+                    continue
+                }
+                x = quad.x + 0.5.min(quad.width * 0.5)
             } else {
-                let glyphs =
-                    el.kind != Kind.VectorIcon
-                    && el.kind != Kind.Image
-                    && !(quad.sx == 0.0 && quad.sy == 0.0 && quad.sw == 32.0 && quad.sh == 32.0)
+                // Built-in marks are whole mask images drawn 1:1; text glyphs are cut from the
+                // atlas's shared pages.
+                let glyphs = el.kind != Kind.VectorIcon && el.kind != Kind.Image && !whole_image(frame, &quad)
                 part = if glyphs { ContrastPart.Text } else { ContrastPart.Icon }
                 known = is_mask(frame, &quad)
             }

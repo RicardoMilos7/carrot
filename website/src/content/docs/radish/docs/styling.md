@@ -10,6 +10,7 @@ new set of colors.
 
 | Need | Start with | Section |
 | --- | --- | --- |
+| See and change the default look | `Theme.light()`, `.variant(...)`, `badge(...)` | [Start from the default look](#start-from-the-default-look) |
 | Change one control's colors or shape | `.styled(Style.new()...)` | [Customize one control](#customize-one-control) |
 | Add asymmetric space around a widget | `.padding_each(...)` or `.margin_each(...)` | [Space and align a layout box](#space-and-align-a-layout-box) |
 | Add a hint or short description | `.tooltip(...)` | [Add a hint](#add-a-hint) |
@@ -23,6 +24,67 @@ new set of colors.
 
 Sizes and radii are logical pixels; colors are straight alpha in `0xRRGGBBAA`
 order.
+
+## Start from the default look
+
+Every built-in widget follows shadcn/ui's neutral style out of the box: zinc colors, a near-black primary
+button on white (near-white on near-black in `Theme.dark()`), 36-pixel buttons and fields, 14-pixel medium
+labels, 16-pixel check boxes and radio buttons, a 32-pixel switch, a muted tab tray, and a soft three-pixel
+focus ring. Native windows draw text in Carrot Sans, an embedded Inter face, so a window looks the same on every
+machine. Each color, size and radius comes from the active `Theme`, so changing a token restyles every widget
+that uses it.
+
+```carrot
+use radish.{BadgeVariant, ButtonSize, ButtonVariant, Element, badge, button, icon_button, row}
+
+fn toolbar(): Element<i32> {
+    row([
+        button("Deploy").on_press(1),
+        button("Cancel").on_press(2).variant(ButtonVariant.Outline),
+        button("Delete").on_press(3).variant(ButtonVariant.Destructive).button_size(ButtonSize.Small),
+        icon_button("plus", "Add").on_press(4),
+        badge<i32>("Beta", BadgeVariant.Secondary),
+    ]).spacing(8.0)
+}
+
+fn main() {
+    let _ = toolbar()
+}
+```
+
+Buttons come in the `Primary` (default), `Secondary`, `Outline`, `Ghost`, `Destructive` and `Link` variants
+and the `Small`, `Medium`, `Large` and `Icon` sizes (32, 36, 40 and a 36-pixel square). `icon_button` with a
+built-in icon name such as `"plus"` or `"search"` draws that glyph. Badges come in `Default`, `Secondary`,
+`Destructive` and `Outline`.
+
+The tokens a theme sets for the built-ins:
+
+| Token | Used for | Light | Dark |
+| --- | --- | --- | --- |
+| `background`, `surface` | the page, cards, popovers | `#ffffff` | `#09090b` |
+| `text`, `muted` | labels, placeholders and descriptions | `#09090b`, `#71717a` | `#fafafa`, `#a1a1aa` |
+| `accent`, `on_accent` | primary buttons, checked marks, progress | `#18181b`, `#fafafa` | `#fafafa`, `#18181b` |
+| `secondary`, `on_secondary` | secondary buttons, the tab tray, slider tracks, hovered rows | `#f4f4f5`, `#18181b` | `#27272a`, `#fafafa` |
+| `border` | cards, outline buttons, separators | `#e4e4e7` | `#27272a` |
+| `input` | field, check box and radio edges, an unchecked switch | `#8e8e96` | `#626269` |
+| `focus` | the focus edge and ring | `#71717a` | `#d4d4d8` |
+| `destructive`, `on_destructive` | destructive buttons, invalid fields | `#dc2626`, `#ffffff` | `#b91c1c`, `#fafafa` |
+| `control`, `radius` | the label size of controls, corner radius | 14, 6 | 14, 6 |
+
+Three values differ from shadcn/ui so that every stock theme meets WCAG AA: `input` (shadcn/ui's is `#e4e4e7`,
+1.3:1 on white; a control's boundary needs 3:1), `focus` (`#a1a1aa` is 2.6:1) and the light `destructive`
+(`#ef4444` gives a white label 3.8:1). A focused control always has a one-pixel edge in `focus` under the soft
+ring. `Theme.classic_light()` and `Theme.classic_dark()`, also `DesignPreset.ClassicLight` and `ClassicDark`,
+keep the earlier blue Radish look.
+
+To review the whole set, write the gallery's screenshots and open them:
+
+```shell
+carrot run packages/radish/examples/gallery.ct -- gallery
+```
+
+It writes `gallery.<theme>-<scale>.png` for the light, dark, high-contrast and classic themes at scales 1, 1.25,
+1.5 and 2, in Carrot Sans. Check them after any change to how a widget looks.
 
 ## Customize one control
 
@@ -418,7 +480,11 @@ tooltip to read it, and Escape dismisses it without moving focus.
 development timer, not from paint. `ThemeFile.new(path, base)` does no I/O.
 When `reload()` returns `Ok(true)`, pass its `current` theme to
 `runner.set_theme`. Invalid edits leave the last valid theme in place.
-Theme TOML accepts at most 64 KiB, and unknown tokens are errors.
+Theme TOML accepts at most 64 KiB, and unknown tokens are errors. A file sets
+any of the tokens in the table under [Start from the default look](#start-from-the-default-look),
+plus `hover`, `active`, `disabled`, `shadow`, `caption`, `body`, `heading`,
+`spacing` and `elevation`; the ones it leaves out keep the base theme's values.
+Applying it restyles every built-in widget, with no per-widget styling.
 
 ```carrot fragment
 let mut theme = ThemeFile.new(path, runner.renderer.theme)
@@ -1016,8 +1082,8 @@ Use `MarkdownDocument.new(source)` to parse a help page or release note
 once. Keep the document in your model and call `document.layout(width,
 theme)` when the width, text sizes, or source changes. The layout builds
 a scrollable view with headings, wrapped prose, lists and task markers,
-quotations, code, and plain-text table rows. If your runner uses system
-fonts, pass `system_fonts: true` so measurements use the same font mode.
+quotations, code, and plain-text table rows. Pass the window's text face
+(`TextFace.Sans` for a native window) so measurements use the same font.
 
 `layout.view(on_link)` renders link actions as keyboard-accessible
 buttons beneath the associated text. Your handler gets a typed
@@ -1041,15 +1107,15 @@ Use `ButtonRecipe.new(theme, variant, size)` for a consistent button
 look while keeping Radish's ordinary typed action and keyboard behavior.
 Start with Primary, Secondary, Outline, Ghost, Destructive, or Link.
 Link is a visual variant, not automatic navigation. Small, Medium, and
-Large have different minimum heights and text sizes.
+Large are 32, 36 and 40 pixels high. Plain `button(...)` already draws these
+variants with `.variant(...)` and `.button_size(...)`; a recipe bakes the
+same look into a `Style` you can change further.
 
 Call `.with_overrides(Style.new().focus_ring(...))` to replace only the
 focus ring, or `.with_border(width, color)` for a separate border. Finish
 with `recipe.view("Save", Message.Save)`, then add normal modifiers like
 `.key("save")` or `.disabled()`. Recreate recipes when the theme changes.
-Existing `button(...)` and `.styled(...)` calls keep working. These recipes
-currently apply to buttons; other component parts and icon slots are
-not part of this API yet.
+Existing `button(...)` and `.styled(...)` calls keep working.
 
 ![Radish screenshot of six button variants, a focus ring, three sizes and a disabled state](/radish/button-recipes.png)
 

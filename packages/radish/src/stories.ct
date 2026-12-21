@@ -10,6 +10,7 @@ priv use images.{Limits, decode_png, encode_png}
 priv use app.App
 priv use assets.Assets
 priv use driver.{Driver, DriverOptions}
+priv use render_fonts.TextFace
 priv use render_style.Theme
 priv use replay.{FakeReplies, Replay}
 priv use tree.Element
@@ -33,6 +34,9 @@ struct StoryVariant : Clone {
     width: f64,
     height: f64,
     scale: f64,
+    /// The typeface: Carrot Mono (the default, for font-independent goldens) or Carrot Sans,
+    /// the face native windows use. Both draw the same pixels on every machine.
+    text_face: TextFace,
 }
 
 StoryVariant {
@@ -45,6 +49,7 @@ StoryVariant {
             width: 360.0,
             height: 240.0,
             scale: 1.0,
+            text_face: TextFace.Embedded,
         }
     }
 
@@ -54,6 +59,19 @@ StoryVariant {
         out.width = width
         out.height = height
         out.scale = scale
+        out
+    }
+
+    /// Draw text in this typeface, such as `TextFace.Sans` to review what a native window shows.
+    ///
+    /// ```
+    /// # use radish.{StoryVariant, TextFace, Theme}
+    /// let native = StoryVariant.new("light", Theme.light()).text_face(TextFace.Sans)
+    /// assert_eq(native.text_face, TextFace.Sans)
+    /// ```
+    fn text_face(self, face: TextFace): StoryVariant {
+        let mut out = self
+        out.text_face = if face == TextFace.System { TextFace.Sans } else { face }
         out
     }
 
@@ -214,6 +232,7 @@ Stories<M> where M: Clone {
                 let mut options = DriverOptions.new()
                 options.theme = variant.theme
                 options.scale = variant.scale
+                options.text_face = variant.text_face
                 let stage = Stage<M> { variant: variant.clone(), build: story.build.clone() }
                 let mut driver = match self.assets {
                     Option.Some(catalog) => Driver<Stage<M>, M>.with_assets(

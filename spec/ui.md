@@ -237,15 +237,16 @@ and ten complete insertion/undo pairs at the document midpoint.
 Its source-compatible defaults are scale 1, logical dimensions, the embedded
 font and the light theme. `Driver.with_options(model, width, height, options)`
 applies `DriverOptions` before consuming the first frame (#1733). Options set
-`scale`, `system_fonts`, `theme`, and `physical_pixels`; the latter divides input
+`scale`, `text_face`, `theme`, and `physical_pixels`; the latter divides input
 width/height by scale. Bounds, hit testing and `Driver.resize` stay in logical
 units, while screenshot dimensions are `ceil(logical size * scale)`. Invalid
-scales use 1. `DriverOptions.desktop(scale, theme)` requests system fonts and an
-explicit desktop palette, without querying a display or changing the default
-profile. Layout/editors and renderer share the same font-selection flag, and
-the tree takes the palette's reduced-motion preference. Native fonts may fall
-back when the optional provider is unavailable, so portable pixel goldens should
-use the embedded profile. Native window and font-provider verification remains
+scales use 1. `DriverOptions.native(scale, theme)` draws in Carrot Sans, the face
+native windows use, and `DriverOptions.desktop(scale, theme)` requests system
+fonts; both set an explicit palette without querying a display or changing the
+default profile. Layout/editors and renderer share the same `TextFace`, and
+the tree takes the palette's reduced-motion preference. System fonts fall back
+to Carrot Sans when the optional provider is unavailable, so portable pixel
+goldens should use Carrot Mono (the default) or Carrot Sans. Native window and font-provider verification remains
 separate from these synthetic configuration tests.
 There is no native window or OS message queue. `find_text`, `find_role` and
 `find_key` return stable IDs; `bounds(id)` and `semantics().get(id)` observe the
@@ -555,3 +556,43 @@ Each tool is opt-in and records nothing while off.
   names)` writes only the named images. `StoryReport.write(dir, limit)` writes
   a static HTML page with at most `limit` differences
   (`stories_tests.ct`, `examples/component_stories.ct`).
+
+## UI14. Default look, text face and marks
+
+Issues #2000, #2001 and #2002.
+
+- **Palette.** `Theme.light()` and `Theme.dark()` are shadcn/ui's zinc palette
+  mapped onto the theme's tokens. Where shadcn/ui's value misses WCAG AA, the
+  nearest zinc that meets it is used: `input` (control boundaries, 3:1),
+  `focus` (3:1) and the light `destructive` (4.5:1 with its label). Every stock
+  theme, the high-contrast and classic ones included, keeps 4.5:1 for text,
+  placeholders and every label on its fill, and 3:1 for control boundaries, the
+  accent and the focus color. `Theme.classic_light()`/`classic_dark()` and
+  `DesignPreset.ClassicLight`/`ClassicDark` keep the earlier blue look
+  (`theme_defaults_tests.ct`, `choice_visual_tests.ct`, `field_chrome_tests.ct`,
+  `button_recipe.ct`).
+- **Built-ins read tokens.** Buttons (six variants, four sizes: 32, 36, 40 and a
+  36-pixel square), badges (four variants, 22 pixels), fields (36 pixels, 12
+  pixels of padding, `control`-size text), check boxes and radio buttons
+  (16 pixels), switches (32 by 18), the tab tray, sliders, progress bars,
+  dialogs, menus and cards take their colors, label size and radius from the
+  theme, so a `ThemeFile` or `parse_theme` overlay restyles them all; tokens it
+  leaves out are inherited (`theme_defaults_tests.ct`).
+- **Focus.** A focused control has a one-pixel edge in `focus` and a
+  three-pixel halo of `focus` at half opacity outside it (opaque in high
+  contrast). The halo may extend into the parent up to the nearest scrolling or
+  floating ancestor; the contrast audit judges the edge, not the halo
+  (`contrast_audit_tests.ct`).
+- **Text face.** `TextFace.Embedded` (Carrot Mono) is the headless default.
+  Native windows use `TextFace.Sans`, Carrot Sans, embedded Inter 4.1 in three
+  weights; it needs no provider and never warns. `TextFace.System` asks for the
+  platform font and falls back to Carrot Sans with a single warning. Control
+  labels are Medium (`render_fonts_tests.ct`, `driver_options_tests.ct`).
+- **Marks at the device size.** Built-in icons, check marks, icon-button glyphs
+  and focus outlines are rasterized at their exact physical size and copied 1:1:
+  the square is snapped to whole device pixels at every scale, with no
+  resampling (`builtin_icons.ct`: every glyph and the checkbox check at 1, 1.25,
+  1.5 and 2).
+- **Screenshot review.** `packages/radish/examples/gallery.ct` writes every
+  built-in in the light, dark, high-contrast and classic themes at 1, 1.25, 1.5
+  and 2; `AGENTS.md` requires inspecting those images after a visual change.

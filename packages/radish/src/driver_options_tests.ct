@@ -1,6 +1,6 @@
 //! Construction-time DPI, font and palette configuration must match later manual configuration.
 
-priv use fonts.{Font, FontError, RasterOptions}
+priv use fonts.{FontError, RasterOptions}
 priv use graphics.compare_images
 
 priv use app.{App, Program}
@@ -8,6 +8,7 @@ priv use driver.{Driver, DriverOptions}
 priv use editor_widget.text_input
 priv use paragraph.paragraph
 priv use render.Renderer
+priv use render_fonts.TextFace
 priv use render_style.{Style, Theme}
 priv use startup_font.AppFont
 priv use tree.{Element, button, column, text}
@@ -42,7 +43,7 @@ test "driver options preserve deterministic defaults and the first frame" {
     )
     assert_eq(explicit.program.frames, 1)?
     assert_eq(explicit.program.tree.scale, 1.0)?
-    assert(!explicit.program.tree.system_fonts)?
+    assert(explicit.program.tree.text_face == TextFace.Embedded)?
     assert(!explicit.renderer.theme.is_dark)?
     assert_eq(existing.layout_snapshot(), explicit.layout_snapshot())?
     assert_eq(existing.semantics_snapshot(), explicit.semantics_snapshot())?
@@ -63,11 +64,11 @@ test "driver options configure fractional desktop layout and pixels before the f
             assert_eq(configured.program.tree.scale, scale)?
             assert_eq(configured.program.tree.width, 160.0)?
             assert_eq(configured.program.tree.height, 96.0)?
-            assert(configured.program.tree.system_fonts && configured.program.tree.reduced_motion)?
+            assert(configured.program.tree.text_face == TextFace.System && configured.program.tree.reduced_motion)?
             assert_eq(configured.renderer.theme.is_dark, dark)?
             let caption = configured.find_key("caption").unwrap()
             let label = configured.bounds(caption).unwrap()
-            let expected = Font.system(16.0).measure("Carrot")
+            let expected = TextFace.System.font(16.0).measure("Carrot")
             assert((label.width - expected).abs() <= 1.0 / scale)?
             let button = configured.find_key("continue").unwrap()
             assert_eq(configured.bounds(button).unwrap().width, 120.0)?

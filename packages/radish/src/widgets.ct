@@ -165,12 +165,13 @@ fn tab<M>(title: str, message: M, body: Element<M>): Tab<M> {
 /// the model. Out-of-range selection falls back to the last available tab.
 fn tabs<M, const N: usize>(selected: usize, pages: [Tab<M>; N]): Element<M> {
     let active = selected.min(N.saturating_sub(1))
-    let mut header = Element<M>.new(Kind.Tabs).named("Tabs").tab_stop(false).spacing(4.0)
+    // shadcn/ui's tab list: a 36-pixel muted tray with 3 pixels of padding around the triggers.
+    let mut header = Element<M>.new(Kind.Tabs).named("Tabs").tab_stop(false).padding(3.0)
     let mut body = Element<M>.new(Kind.Spacer)
     let mut index: usize = 0
     for page in pages.into_iter() {
         let button_view = button(page.title.as_str()).on_press(page.message)
-        let mut item = button_view.key(page.title.as_str())
+        let mut item = button_view.key(page.title.as_str()).as_tab_trigger()
         item.checked = index == active
         if index == active {
             body = page.body
@@ -209,12 +210,11 @@ fn split<M>(name: str, ratio: f64, first: Element<M>, second: Element<M>): Eleme
 
 /// A keyboard-navigable list of actions. Nest it in a stack for an overlay.
 fn menu<M, const N: usize>(items: [Element<M>; N]): Element<M> {
-    Element<M>
-        .group(Kind.Menu, List<Element<M>>.from<N>(items))
-        .named("Menu")
-        .align_children(Align.Stretch)
-        .spacing(2.0)
-        .padding(4.0)
+    let mut rows = List<Element<M>>.with_capacity(N)
+    for item in items.into_iter() {
+        rows.push(item.as_menu_item())
+    }
+    Element<M>.group(Kind.Menu, rows).named("Menu").align_children(Align.Stretch).spacing(2.0).padding(4.0)
 }
 
 /// A dismissible menu anchored at the context-click position. Placement clamps

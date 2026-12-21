@@ -4,7 +4,7 @@ priv use design_tokens.contrast
 priv use events.{Input, Key, Modifiers}
 priv use platform_access.{Role, accessibility}
 priv use render.Renderer
-priv use render_controls.choice_colors
+priv use render_controls.{field_edge, field_fill}
 priv use render_style.{Style, Theme}
 priv use retained.Tree
 priv use tree.{Element, Kind, checkbox, radio, stack, toggle}
@@ -13,29 +13,17 @@ test "choice palettes keep the enabled marks and boundaries legible in stock the
     for dark in [false, true] {
         for high in [false, true] {
             let theme = Theme.preferences(dark, high, false)
-            let style = Style.new()
             assert(contrast(theme.text, theme.background) >= 4.5)?
             assert(contrast(theme.text, theme.surface) >= 4.5)?
             assert(contrast(theme.focus, theme.background) >= 3.0)?
             assert(contrast(theme.focus, theme.surface) >= 3.0)?
-            for is_toggle in [false, true] {
-                for state in 0..3 {
-                    let off = choice_colors(&theme, &style, is_toggle, false, true, state == 1, state == 2)
-                    let on = choice_colors(&theme, &style, is_toggle, true, true, state == 1, state == 2)
-                    assert(contrast(off.edge, off.face) >= 3.0)?
-                    assert(contrast(off.edge, theme.background) >= 3.0)?
-                    assert(contrast(on.mark, on.face) >= 3.0)?
-                    if is_toggle {
-                        assert(contrast(off.thumb_edge, off.face) >= 3.0)?
-                    }
-                }
-                let inactive = choice_colors(&theme, &style, is_toggle, false, false, true, true)
-                let idle = choice_colors(&theme, &style, is_toggle, false, true, false, false)
-                let baseline = choice_colors(&theme, &style, is_toggle, false, false, false, false)
-                assert_eq(inactive.face, baseline.face)?
-                assert_eq(inactive.edge, baseline.edge)?
-                assert(inactive.face != idle.face)?
-            }
+            // An unchecked box, radio button or switch track is identified by its edge or track.
+            let edge = field_edge(&theme)
+            assert(contrast(edge, field_fill(&theme)) >= 3.0)?
+            assert(contrast(edge, theme.background) >= 3.0)?
+            // A checked box: the check on the primary fill, and the fill on the background.
+            assert(contrast(theme.on_accent, theme.accent) >= 4.5)?
+            assert(contrast(theme.accent, theme.background) >= 3.0)?
         }
     }
 }
@@ -118,9 +106,10 @@ test "narrow RTL high contrast switches keep the marker inside the unchanged row
     renderer.paint(&scene, 96, 72, 2.0)
     let mirrored = renderer.image().unwrap()
     assert(!compare_images(&first, &mirrored, 0).matches())?
+    // Beyond the 3-pixel focus ring that surrounds the row, nothing is painted.
     let outside = mirrored.get_pixel(0, 0).unwrap()
-    assert_eq(mirrored.get_pixel(15, 28).unwrap(), outside)?
-    assert_eq(mirrored.get_pixel(64, 28).unwrap(), outside)?
+    assert_eq(mirrored.get_pixel(8, 28).unwrap(), outside)?
+    assert_eq(mirrored.get_pixel(72, 28).unwrap(), outside)?
 }
 
 test "an explicit transparent checkbox face does not paint an opaque interior" {

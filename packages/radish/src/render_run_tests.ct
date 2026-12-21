@@ -1,7 +1,8 @@
-// Explicitly opt into the headless window backend: routine package tests never open a real window.
 priv use app.{App, Program}
 priv use events.Input
 priv use platform_events.DesktopAction
+// Explicitly opt into the headless window backend: routine package tests never open a real window.
+priv use render_fonts.TextFace
 priv use render_run.{Presentation, RenderMode, Runner}
 priv use render_style.Theme
 priv use tree.{Element, button}
@@ -35,7 +36,7 @@ priv fn check_window(mode: RenderMode, path: Presentation) {
     assert_eq(runner.fallback_reason.is_some(), mode == RenderMode.Auto && path == Presentation.Software)
     assert_eq(runner.stats.frames, 1)
     assert_eq(runner.gpu_attempts(), if mode == RenderMode.Software { 0 } else { 1 })
-    assert(runner.program.tree.system_fonts)
+    assert(runner.program.tree.text_face == TextFace.Sans)
     runner.handle(DesktopAction.Input(Input.Down(40.0, 35.0))).unwrap()
     runner.handle(DesktopAction.Input(Input.Up(40.0, 35.0))).unwrap()
     assert_eq(runner.program.model.count, 1)

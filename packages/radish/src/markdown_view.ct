@@ -3,6 +3,7 @@ priv use fonts.Font
 priv use markdown.{Document, NodeKind, parse}
 priv use url.Url
 
+priv use render_fonts.TextFace
 priv use render_style.{Style, Theme}
 priv use tree.{Element, button, column_of, scroll, text}
 
@@ -238,8 +239,8 @@ MarkdownDocument {
 
     /// Measure prose for the available width. Keep this value while the
     /// width, theme and document are unchanged; rendering does not parse.
-    /// Use the same system-font setting as the runner or headless driver.
-    fn layout(&self, width: f64, theme: Theme, system_fonts: bool = false): MarkdownLayout {
+    /// Use the same typeface policy as the runner or headless driver.
+    fn layout(&self, width: f64, theme: Theme, face: TextFace = TextFace.Embedded): MarkdownLayout {
         let w = if width.is_finite() { width.clamp(48.0, 4096.0) } else { 360.0 }
         let mut blocks = List<Block>.with_capacity(self.blocks.len())
         let mut fonts = Map<u32, Font>.new()
@@ -249,7 +250,7 @@ MarkdownDocument {
                 let key = block.level
                 if !fonts.contains_key(&key) {
                     let px = size(&block, theme)
-                    let font = if system_fonts { Font.system(px) } else { Font.fallback(px) }
+                    let font = face.font(px)
                     let _ = fonts.insert(key, font)
                 }
                 let font = fonts.get(&key).unwrap()
