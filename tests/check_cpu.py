@@ -107,7 +107,8 @@ def verify_linux(report, features, is_x86, require_topology):
                 assert report[field] == int(value, 16), (field, report[field], value)
     base = Path("/sys/devices/system/cpu")
     online = base / "online"
-    if online.is_file():
+    has_online = online.is_file()
+    if has_online:
         groups = [part.split("-") for part in online.read_text().strip().split(",")]
         wanted = sum(int(part[-1]) - int(part[0]) + 1 for part in groups)
         assert report["online"] == wanted, (report, wanted)
@@ -123,7 +124,12 @@ def verify_linux(report, features, is_x86, require_topology):
                     kernel_map = topology / "thread_siblings_list"
                 siblings.add(kernel_map.read_text().strip())
         assert len(siblings) and report["physical"] == len(siblings), (report, siblings)
-    return capture
+    topology = "unavailable (sysfs online-CPU data not exposed)"
+    if require_topology:
+        topology = "online and physical counts verified"
+    elif has_online:
+        topology = "online count verified"
+    return capture, topology
 
 
 def verify_macos(report, features, is_x86, env):
@@ -247,11 +253,13 @@ def main():
         assert report["target"] == f"{arch}-{expected_target}", (report, system, arch)
         assert ("Sse2" if is_x86 else "Neon") in features, features
         if system == "Linux":
-            capture = verify_linux(report, features, is_x86, args.require_topology)
+            capture, topology = verify_linux(report, features, is_x86, args.require_topology)
         elif system == "Darwin":
             verify_macos(report, features, is_x86, env)
+            topology = "online and physical counts verified"
         elif system == "Windows":
             verify_windows(report, features, is_x86, env, args.require_topology)
+            topology = "online and physical counts verified" if args.require_topology else "online count verified"
         else:
             raise AssertionError(f"unrecognized host OS: {system}")
 
@@ -282,7 +290,7 @@ def main():
         with args.write_arm_hwcap.open("x", encoding="utf-8") as file:
             json.dump(record, file, indent=2, sort_keys=True)
             file.write("\n")
-    print(f"CPU {system}/{arch}: {len(features)} features and topology verified; off-target intrinsics refused")
+    print(f"CPU {system}/{arch}: {len(features)} features verified; topology: {topology}; off-target intrinsics refused")
 
 
 if __name__ == "__main__":

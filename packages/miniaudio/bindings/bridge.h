@@ -55,6 +55,7 @@ CMA_EXPORT void cma_stream_close(cma_stream *stream);
 #define CMA_FX_HIGH_SHELF 7
 #define CMA_FX_DELAY 8
 #define CMA_FX_SPLIT 9
+#define CMA_FX_BIQUAD 10
 #define CMA_FX_MAX 8
 #define CMA_FX_MAX_ROUTES 17
 typedef struct cma_effect_chain cma_effect_chain;
@@ -70,6 +71,15 @@ typedef struct cma_effect_route {
 CMA_EXPORT int32_t cma_effect_graph_open(uint32_t rate, uint32_t channels, const cma_effect_spec *specs,
                                          uint32_t node_count, const cma_effect_route *routes, uint32_t route_count,
                                          cma_effect_chain **output);
+/* Additive coefficient table: a CMA_FX_BIQUAD node's amount is its index. */
+typedef struct cma_biquad_spec {
+    float b0, b1, b2, a1, a2; /* a0 is always 1. */
+} cma_biquad_spec;
+CMA_EXPORT int32_t cma_effect_graph_open_biquads(uint32_t rate, uint32_t channels,
+                                                  const cma_effect_spec *specs, uint32_t node_count,
+                                                  const cma_effect_route *routes, uint32_t route_count,
+                                                  const cma_biquad_spec *biquads, uint32_t biquad_count,
+                                                  cma_effect_chain **output);
 CMA_EXPORT int32_t cma_effect_open(uint32_t rate, uint32_t channels, const cma_effect_spec *specs,
                                    uint32_t count, cma_effect_chain **output);
 /* Synchronous: input and output are distinct complete interleaved buffers. */

@@ -11,6 +11,7 @@ const CMA_FX_LOW_SHELF: i32 = 6
 const CMA_FX_HIGH_SHELF: i32 = 7
 const CMA_FX_DELAY: i32 = 8
 const CMA_FX_SPLIT: i32 = 9
+const CMA_FX_BIQUAD: i32 = 10
 const CMA_FX_MAX: i32 = 8
 const CMA_FX_MAX_ROUTES: i32 = 17
 struct cma_player : C {}
@@ -41,6 +42,19 @@ priv const CMA_EFFECT_ROUTE_SIZE_CHECK: () = if cma_effect_route.size() == 16 {}
 }
 priv const CMA_EFFECT_ROUTE_ALIGN_CHECK: () = if cma_effect_route.align() == 4 {} else {
     panic("`cma_effect_route` must have alignment 4, as in the C header")
+}
+struct cma_biquad_spec : C, Copy {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+}
+priv const CMA_BIQUAD_SPEC_SIZE_CHECK: () = if cma_biquad_spec.size() == 20 {} else {
+    panic("`cma_biquad_spec` must have size 20, as in the C header")
+}
+priv const CMA_BIQUAD_SPEC_ALIGN_CHECK: () = if cma_biquad_spec.align() == 4 {} else {
+    panic("`cma_biquad_spec` must have alignment 4, as in the C header")
 }
 c {
     fn cma_abi(): i32
@@ -139,6 +153,17 @@ c {
         node_count: u32,
         routes: CPtr<cma_effect_route>,
         route_count: u32,
+        output: CPtr<CPtr<cma_effect_chain>>,
+    ): i32
+    fn cma_effect_graph_open_biquads(
+        rate: u32,
+        channels: u32,
+        specs: CPtr<cma_effect_spec>,
+        node_count: u32,
+        routes: CPtr<cma_effect_route>,
+        route_count: u32,
+        biquads: CPtr<cma_biquad_spec>,
+        biquad_count: u32,
         output: CPtr<CPtr<cma_effect_chain>>,
     ): i32
     fn cma_effect_open(

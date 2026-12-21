@@ -1,0 +1,36 @@
+use std.env.args
+
+use miniaudio.{Audio, Biquad, EffectNode, EffectRoute, EffectSource, EffectStage, EffectTarget, Pcm}
+
+fn main(): Result<()> {
+    let argv = args()
+    assert_eq(argv.len(), 2)
+    assert(Biquad.new(1.0, 0.0, 0.0, -1.0, 0.0).is_err())
+    assert(Biquad.new(1.0, 0.0, 0.0, -0.9995, 0.0).is_err())
+    assert(Biquad.new(1.0, 0.0, 0.0, 0.0, 1.0).is_err())
+    assert(Biquad.new(f32.NAN, 0.0, 0.0, 0.0, 0.0).is_err())
+    assert(Biquad.new(1.0, 0.0, 0.0, 0.0, f32.INFINITY).is_err())
+
+    let audio = unsafe { Audio.open_path(argv[1].as_str())? }
+    let lowpass = Biquad.new(0.5, 0.25, 0.125, -0.5, 0.25)?
+    let stages = [EffectStage.Standard(EffectNode.Split), EffectStage.Custom(lowpass)]
+    let routes = [
+        EffectRoute.new(EffectSource.Input, EffectTarget.Node(0)),
+        EffectRoute.new(EffectSource.Node(0, 0), EffectTarget.Node(1)),
+        EffectRoute.new(EffectSource.Node(0, 1), EffectTarget.Output, gain: 0.0),
+        EffectRoute.new(EffectSource.Node(1, 0), EffectTarget.Output),
+    ]
+    let mut graph = audio.effect_graph_with_biquads(48000, 2, stages[0..2], routes[0..4])?
+    let impulse = Pcm.new(48000, 2, List.from([0.5 as f32, -0.25]))?
+    let first = graph.process(&impulse)?
+    assert_eq(first.samples().to_list(), List.from([0.25 as f32, -0.125]))
+    let silence = [0.0 as f32; 10]
+    let mut echo = List.from([9.0 as f32; 10])
+    graph.process_into(silence[0..10], &mut echo)?
+    assert_eq(
+        echo,
+        List.from([0.25 as f32, -0.125, 0.125, -0.0625, 0.0, 0.0, -0.03125, 0.015625, -0.015625, 0.0078125]),
+    )
+    println("miniaudio biquad: exact stereo response and unstable poles refused")
+    Result.Ok(())
+}

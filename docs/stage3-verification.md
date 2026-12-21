@@ -76,7 +76,7 @@ The following issues are tracked by the draft but are not auto-closed:
 | --- | --- |
 | #612 | Structured instrumented format tests and deterministic byte replay are present; the general-purpose coverage-guided byte-target API and workflow described in the issue are not. |
 | #1296, #1297, #1299, #1301 | The pinned C ABI runner is wired into the Linux, macOS, and Windows native jobs and passed on Linux x86-64. Native macOS/Windows results and an unrestricted Linux LeakSanitizer run are still pending. Cross-type-checks and exact destructor counts do not substitute for them. |
-| #1298 | Bounded playback and routed native effect graphs are implemented. Carrot has no transitive non-allocating, non-blocking, non-panicking callback effect, so realtime Carrot closures are not exposed. |
+| #1298 | Bounded playback and routed native effect graphs, including checked custom biquad nodes, are implemented. Carrot has no transitive non-allocating, non-blocking, non-panicking callback effect, so realtime Carrot closures are not exposed. |
 | #1300 | Registered Carrot workers turn process panics into Lua errors. Native tests and AddressSanitizer passed; the Linux CI gate now requires LeakSanitizer, which the development host could not start. |
 | #1345, #1346 | Preprovisioned Linux `dummy_hcd/g_zero` and `btvirt` gates now exist and refuse physical devices. Builds and selection tests passed; the development host could not run either live emulator. |
 | #1349 | Real Intel/AMD register, Apple M1 Pro/Graviton3 OS-report, and AWS-measured ARM capability fixtures are present. The strict acceptance command can capture full HWCAP words on a real host; native ARM verification remains outstanding. |

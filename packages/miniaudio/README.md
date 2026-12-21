@@ -150,6 +150,38 @@ cc -std=c17 packages/miniaudio/tests/effect_routing.c /tmp/libcarrot_miniaudio.s
 /tmp/miniaudio-routing
 ```
 
+### Custom second-order filters
+
+Use `Biquad.new(b0, b1, b2, a1, a2)` for a normalized coefficient set with
+`a0 = 1`. The bridge rejects nonfinite inputs, feedforward coefficients
+outside [−8, 8], and feedback poles at or beyond radius 0.999. The filter
+does not clip large gains. Existing graphs keep their original ABI; custom
+nodes use a separately resolved symbol, so rebuild the bridge to use them.
+
+```carrot
+use miniaudio.{Audio, AudioError, Biquad, EffectGraph, EffectRoute, EffectSource, EffectStage, EffectTarget}
+
+fn shape(audio: &Audio): Result<EffectGraph, AudioError> {
+    let custom = Biquad.new(0.5, 0.25, 0.125, -0.5, 0.25)?
+    let stages = [EffectStage.Custom(custom)]
+    let routes = [
+        EffectRoute.new(EffectSource.Input, EffectTarget.Node(0)),
+        EffectRoute.new(EffectSource.Node(0, 0), EffectTarget.Output),
+    ]
+    audio.effect_graph_with_biquads(48000, 2, stages[0..1], routes[0..2])
+}
+```
+
+With a built bridge, run
+`carrot run packages/miniaudio/examples/biquad.ct -- /tmp/libcarrot_miniaudio.so`.
+The native fixture additionally checks identity, stereo impulse response
+across block boundaries, malformed coefficient indices and unstable poles:
+
+```sh
+cc -std=c17 packages/miniaudio/tests/biquad.c /tmp/libcarrot_miniaudio.so -lm -o /tmp/miniaudio-biquad
+/tmp/miniaudio-biquad
+```
+
 ## Building the native bridge on Linux
 
 Obtain the trusted upstream `miniaudio.h` from release tag `0.11.23`.

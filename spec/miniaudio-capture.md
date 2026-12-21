@@ -107,6 +107,18 @@ When a splitter is present the bridge pulls at most one native cache
 chunk at a time, so all arms consume the same frames before the next
 chunk starts. Arbitrary caller block sizes do not change the result.
 
+`Audio.effect_graph_with_biquads` accepts `EffectStage.Standard` and
+`EffectStage.Custom` with the same topology rules. A custom stage consumes
+the native miniaudio biquad with `a0 = 1` and recurrence
+`y[n] = b0*x[n] + b1*x[n-1] + b2*x[n-2] - a1*y[n-1] - a2*y[n-2]`.
+Validation uses the actual f32 coefficients: each finite feedforward
+coefficient is in [−8, 8], and the denominator's poles must lie strictly
+inside radius 0.999. Both Carrot and the bridge enforce this check.
+This does not cap output amplitude; nonfinite results are still rejected.
+The additional opaque graph entry point takes a bounded separate
+coefficient table; the legacy linear and routing ABI layouts and symbols
+are unchanged. Legacy open calls cannot consume custom stages.
+
 There is no realtime Carrot closure entry point. The `Fn` capture and
 parameter checks (CL5–CL8) do not impose transitive no-allocation,
 no-blocking or no-panic rules, even for a fixed-array input. Device

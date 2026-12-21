@@ -691,6 +691,7 @@ typedef union {
     ma_hishelf_node high;
     ma_delay_node delay;
     ma_splitter_node split;
+    ma_biquad_node biquad;
 } cma_native_effect;
 
 // Track native allocations so a partially initialized upstream node cannot
@@ -739,6 +740,18 @@ static void cma_effect_free_chain(cma_effect_chain *chain) {
     free(chain);
 }
 
+static int cma_biquad_valid(const cma_biquad_spec *spec) {
+    // Normalize pole coordinates by the permitted radius. For a real
+    // monic quadratic z^2 + a1*z + a2, the Jury conditions on these
+    // scaled coefficients keep both poles strictly inside that radius.
+    const double radius = 0.999;
+    const double a1 = spec->a1 / radius;
+    const double a2 = spec->a2 / (radius * radius);
+    return spec->b0 >= -8 && spec->b0 <= 8 && spec->b1 >= -8 && spec->b1 <= 8 &&
+           spec->b2 >= -8 && spec->b2 <= 8 && a2 > -1 && a2 < 1 &&
+           1 + a1 + a2 > 0 && 1 - a1 + a2 > 0;
+}
+
 static int cma_effect_valid(const cma_effect_spec *spec, uint32_t rate, uint32_t channels,
                             size_t *delay_samples) {
     if (spec->kind == CMA_FX_SPLIT) return 1;
@@ -767,7 +780,8 @@ static int cma_effect_valid(const cma_effect_spec *spec, uint32_t rate, uint32_t
 }
 
 static ma_result cma_effect_init_node(cma_effect_chain *chain, uint32_t index,
-                                     const cma_effect_spec *spec, uint32_t rate) {
+                                     const cma_effect_spec *spec, const cma_biquad_spec *biquads,
+                                     uint32_t rate) {
     const uint32_t channels = chain->channels;
     cma_native_effect *node = &chain->nodes[index];
 #define CMA_FX_INIT(kind, member, type, ...) \
@@ -784,6 +798,12 @@ static ma_result cma_effect_init_node(cma_effect_chain *chain, uint32_t index,
         CMA_FX_INIT(CMA_FX_LOW_SHELF, low, loshelf, spec->gain, spec->q, spec->frequency)
         CMA_FX_INIT(CMA_FX_HIGH_SHELF, high, hishelf, spec->gain, spec->q, spec->frequency)
         CMA_FX_INIT(CMA_FX_DELAY, delay, delay, spec->amount, (float)spec->gain)
+        case CMA_FX_BIQUAD: {
+            const cma_biquad_spec bq = biquads[spec->amount];
+            const ma_biquad_node_config cfg = ma_biquad_node_config_init(channels, bq.b0, bq.b1, bq.b2,
+                                                                       1.0f, bq.a1, bq.a2);
+            return ma_biquad_node_init(&chain->graph, &cfg, &chain->alloc, &node->biquad);
+        }
         case CMA_FX_SPLIT: {
             const ma_splitter_node_config cfg = ma_splitter_node_config_init(channels);
             return ma_splitter_node_init(&chain->graph, &cfg, &chain->alloc, &node->split);
@@ -807,6 +827,7 @@ static void cma_effect_close_nodes(cma_effect_chain *chain) {
             case CMA_FX_HIGH_SHELF: ma_hishelf_node_uninit(&node->high, &chain->alloc); break;
             case CMA_FX_DELAY: ma_delay_node_uninit(&node->delay, &chain->alloc); break;
             case CMA_FX_SPLIT: ma_splitter_node_uninit(&node->split, &chain->alloc); break;
+            case CMA_FX_BIQUAD: ma_biquad_node_uninit(&node->biquad, &chain->alloc); break;
         }
     }
 }
@@ -836,16 +857,25 @@ static int cma_effect_routes_valid(const cma_effect_spec *specs, uint32_t count,
     return 1;
 }
 
-CMA_EXPORT int32_t cma_effect_graph_open(uint32_t rate, uint32_t channels, const cma_effect_spec *specs,
-                                         uint32_t count, const cma_effect_route *routes, uint32_t route_count,
-                                         cma_effect_chain **output) {
+static int32_t cma_effect_graph_build(uint32_t rate, uint32_t channels, const cma_effect_spec *specs,
+                                      uint32_t count, const cma_effect_route *routes, uint32_t route_count,
+                                      const cma_biquad_spec *biquads, uint32_t biquad_count,
+                                      cma_effect_chain **output) {
     if (!output) return MA_INVALID_ARGS;
     *output = NULL;
-    if (!cma_format_ok(channels, rate) || count > CMA_FX_MAX || (count != 0 && !specs)) return MA_INVALID_ARGS;
+    if (!cma_format_ok(channels, rate) || count > CMA_FX_MAX || (count != 0 && !specs) ||
+        biquad_count > count || (biquad_count != 0 && !biquads)) return MA_INVALID_ARGS;
     if (!cma_effect_routes_valid(specs, count, routes, route_count)) return MA_INVALID_ARGS;
+    for (uint32_t i = 0; i < biquad_count; ++i) {
+        if (!cma_biquad_valid(&biquads[i])) return MA_INVALID_ARGS;
+    }
     size_t delay_samples = 0;
     for (uint32_t i = 0; i < count; ++i) {
-        if (!cma_effect_valid(&specs[i], rate, channels, &delay_samples)) return MA_INVALID_ARGS;
+        if (specs[i].kind == CMA_FX_BIQUAD) {
+            if (specs[i].amount >= biquad_count) return MA_INVALID_ARGS;
+        } else if (!cma_effect_valid(&specs[i], rate, channels, &delay_samples)) {
+            return MA_INVALID_ARGS;
+        }
     }
 
     cma_effect_chain *chain = calloc(1, sizeof(*chain));
@@ -862,7 +892,7 @@ CMA_EXPORT int32_t cma_effect_graph_open(uint32_t rate, uint32_t channels, const
     if (result != MA_SUCCESS) goto close_input;
 
     for (uint32_t i = 0; i < count; ++i) {
-        result = cma_effect_init_node(chain, i, &specs[i], rate);
+        result = cma_effect_init_node(chain, i, &specs[i], biquads, rate);
         if (result != MA_SUCCESS) goto close_nodes;
         chain->kinds[chain->count++] = specs[i].kind;
         if (specs[i].kind == CMA_FX_SPLIT) chain->has_split = 1;
@@ -892,6 +922,20 @@ close_graph:
 free_chain:
     cma_effect_free_chain(chain);
     return result;
+}
+
+CMA_EXPORT int32_t cma_effect_graph_open(uint32_t rate, uint32_t channels, const cma_effect_spec *specs,
+                                         uint32_t count, const cma_effect_route *routes, uint32_t route_count,
+                                         cma_effect_chain **output) {
+    return cma_effect_graph_build(rate, channels, specs, count, routes, route_count, NULL, 0, output);
+}
+
+CMA_EXPORT int32_t cma_effect_graph_open_biquads(uint32_t rate, uint32_t channels,
+                                                  const cma_effect_spec *specs, uint32_t count,
+                                                  const cma_effect_route *routes, uint32_t route_count,
+                                                  const cma_biquad_spec *biquads, uint32_t biquad_count,
+                                                  cma_effect_chain **output) {
+    return cma_effect_graph_build(rate, channels, specs, count, routes, route_count, biquads, biquad_count, output);
 }
 
 CMA_EXPORT int32_t cma_effect_open(uint32_t rate, uint32_t channels, const cma_effect_spec *specs,
