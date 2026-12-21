@@ -289,7 +289,7 @@ priv fn grid_has_spans<M>(nodes: &List<Node<M>>, parent: usize): bool {
     let mut child = parent + 1
     while child < nodes[parent].end {
         let c = &nodes[child]
-        if c.element.position.is_none() && (c.element.grid_rows != 1 || c.element.grid_columns != 1) {
+        if c.element.position.is_none() && (c.element.grid_rows() != 1 || c.element.grid_columns() != 1) {
             return true
         }
         child = c.end
@@ -330,8 +330,8 @@ priv fn spanned_grid<M>(nodes: &List<Node<M>>, parent: usize, width: f64): (List
     while child < nodes[parent].end {
         let c = &nodes[child]
         if c.element.position.is_none() {
-            let cols = c.element.grid_columns.min(n)
-            let rows = c.element.grid_rows
+            let cols = c.element.grid_columns().min(n)
+            let rows = c.element.grid_rows()
             loop {
                 if col + cols > n {
                     row += 1

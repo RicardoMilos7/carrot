@@ -45,12 +45,12 @@ Element<M> {
     /// ```
     fn line_numbers(self, enabled: bool = true): Element<M> {
         let mut out = self
-        out.show_line_numbers = enabled
+        out.set_line_number_flag(enabled)
         out
     }
 
     priv fn editor_line_numbers_enabled(&self): bool {
-        self.kind == Kind.TextArea && self.show_line_numbers && !self.secret
+        self.kind == Kind.TextArea && self.line_number_flag() && !self.secret
     }
 
     /// Reject edits that would produce an invalid value.

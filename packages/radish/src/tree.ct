@@ -269,7 +269,6 @@ struct Element<M> {
     field_error: Option<Shared<String>>,
     placeholder: String,
     secret: bool,
-    priv show_line_numbers: bool,
     /// A single-line value may reject a whole multi-line insertion instead of joining rows.
     reject_line_breaks: bool,
     validator: Option<Fn(str): bool>,
@@ -286,7 +285,6 @@ struct Element<M> {
     motion: Motion,
     fit_mode: Fit,
     asset_icon: bool,
-    priv progress_indeterminate: bool,
     spans: List<Span>,
     border_width: f64,
     border_color: u32,
@@ -298,8 +296,9 @@ struct Element<M> {
     limits: Limits,
     preferred_width: f64,
     preferred_height: f64,
-    grid_columns: usize,
-    grid_rows: usize,
+    // Keep infrequently set properties compact: fixed child arrays pass
+    // these scalars by value on wasm32. The zero value means a 1×1 span.
+    priv packed_view: u32,
     flex_grow: f64,
     flex_shrink: f64,
     align_items: Align,
@@ -361,7 +360,6 @@ Element<M> {
             field_error: Option.None,
             placeholder: String.new(),
             secret: false,
-            show_line_numbers: false,
             reject_line_breaks: false,
             validator: Option.None,
             enabled: true,
@@ -376,7 +374,6 @@ Element<M> {
             motion: Motion.None,
             fit_mode: Fit.Fill,
             asset_icon: false,
-            progress_indeterminate: false,
             spans: List<Span>.new(),
             border_width: 0.0,
             border_color: 0,
@@ -388,8 +385,7 @@ Element<M> {
             limits: Limits.new(0.0, 0.0, 1.0e12, 1.0e12),
             preferred_width: -1.0,
             preferred_height: -1.0,
-            grid_columns: 1,
-            grid_rows: 1,
+            packed_view: 0,
             flex_grow: 0.0,
             flex_shrink: 1.0,
             align_items: Align.Start,
@@ -548,6 +544,22 @@ Element<M> {
         out
     }
 
+    priv fn grid_columns(&self): usize {
+        (self.packed_view & 63) as usize + 1
+    }
+
+    priv fn grid_rows(&self): usize {
+        ((self.packed_view >> 6) & 63) as usize + 1
+    }
+
+    priv fn set_line_number_flag(&mut self, enabled: bool) {
+        self.packed_view = (self.packed_view & 0xffffefff) | (if enabled { 4096 } else { 0 })
+    }
+
+    priv fn line_number_flag(&self): bool {
+        self.packed_view & 4096 != 0
+    }
+
     /// Reserve consecutive columns and rows in an ordinary grid. Children
     /// take the first unoccupied row-major slot in source order. The column
     /// span is capped to the grid width and both spans are bounded to 1–64.
@@ -556,8 +568,9 @@ Element<M> {
     /// to the assigned tracks instead of painting or receiving clicks in a neighbor.
     fn grid_span(self, columns: usize, rows: usize): Element<M> {
         let mut out = self
-        out.grid_columns = columns.max(1).min(64)
-        out.grid_rows = rows.max(1).min(64)
+        let x = columns.max(1).min(64) as u32 - 1
+        let y = rows.max(1).min(64) as u32 - 1
+        out.packed_view = (out.packed_view & 0xfffff000) | x | (y << 6)
         out
     }
 
@@ -1013,14 +1026,14 @@ fn progress<M>(value: f64, label: str = ""): Element<M> {
 /// ```
 fn indeterminate_progress<M>(label: str): Element<M> {
     let mut item = Element<M>.new(Kind.Progress, label)
-    item.progress_indeterminate = true
+    item.packed_view = item.packed_view | 8192
     item.skip_self_hit = true
     item
 }
 
 Element<M> {
     priv fn is_indeterminate_progress(&self): bool {
-        self.kind == Kind.Progress && self.progress_indeterminate
+        self.kind == Kind.Progress && self.packed_view & 8192 != 0
     }
 }
 
@@ -1140,4 +1153,17 @@ Element<M> {
         out.deferred = Option.Some(deferred)
         out
     }
+}
+
+test "packed view options preserve independent flags and bounded grid spans" {
+    let mut item = indeterminate_progress<i32>("Loading").grid_span(0, 100)
+    item.set_line_number_flag(true)
+    assert_eq((item.grid_columns(), item.grid_rows()), (1, 64))?
+    assert(item.is_indeterminate_progress())?
+    assert(item.line_number_flag())?
+    let mut item = item.grid_span(12, 3)
+    item.set_line_number_flag(false)
+    assert_eq((item.grid_columns(), item.grid_rows()), (12, 3))?
+    assert(item.is_indeterminate_progress())?
+    assert(!item.line_number_flag())?
 }
