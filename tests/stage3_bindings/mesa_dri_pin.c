@@ -25,6 +25,8 @@ static int report_driver_text(struct dl_phdr_info *module, size_t size, void *un
     name = name == NULL ? module->dlpi_name : name + 1;
     if (strncmp(name, "libgallium-", sizeof("libgallium-") - 1) != 0 &&
         strncmp(name, "libGLX_mesa.so", sizeof("libGLX_mesa.so") - 1) != 0 &&
+        strncmp(name, "libGLX.so", sizeof("libGLX.so") - 1) != 0 &&
+        strncmp(name, "libGL.so", sizeof("libGL.so") - 1) != 0 &&
         strcmp(name, "swrast_dri.so") != 0 && strcmp(name, "libdril_dri.so") != 0) {
         return 0;
     }
@@ -54,6 +56,11 @@ void carrot_test_pin_active_mesa(void) {
         fputs("Mesa GLX vendor was not loaded after window initialization\n", stderr);
         _Exit(125);
     }
+    /* GLFW drops its GLX loader reference at termination. Keep any loaded
+     * dispatch entry point alongside the vendor it already initialized, so a
+     * second window does not see a vendor tied to an unloaded dispatcher. */
+    (void)pin_loaded_module("libGLX.so.0");
+    (void)pin_loaded_module("libGL.so.1");
     /* Some Mesa builds load Gallium through the vendor without opening the DRI
      * stub. In that case there is no stub to retain and we must not load it. */
     if (!pin_loaded_module(path)) {
