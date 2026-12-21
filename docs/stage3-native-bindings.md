@@ -11,7 +11,7 @@ Windows or macOS run.
 | --- | --- | --- |
 | raylib | 5.5.0 | Compact values and the native image, texture, font, mesh, model, wave, and sound ABI |
 | SDL3 | 3.2.10 | Every SDL event union arm, plus the mapped structs |
-| Box2D | 3.1.1 | World, shape, joint and query types, with the six exact upstream headers for version checking |
+| Box2D | 3.1.1 | World, shape geometry, joint and query types, with the six exact upstream headers for version checking |
 | GLFW | 3.4.0 | Video mode and gamepad state |
 
 ```sh
@@ -51,8 +51,8 @@ python3 tests/check_stage3_bindings.py --carrot /path/to/carrot \
 ```
 
 The runner compares raylib's native C PNG with the committed PNG and the
-Carrot output; compares Box2D's fixed-step, joint, and impact results with
-C fixtures built against the same SDK; and checks SDL3 dummy-driver pixels,
+Carrot output; compares Box2D's fixed-step, joint, impact and shape-ray results with C
+fixtures built against the same SDK; and checks SDL3 dummy-driver pixels,
 BMP, events, renderer, native errors and PCM, plus GLFW Null sizing, input
 and error handling. It checks the library's reported version where possible.
 raylib 5.5 has no such runtime query, so supply the library from that SDK.

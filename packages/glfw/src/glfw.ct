@@ -13,7 +13,7 @@ priv use raw
 /// ```
 type GamepadState = raw.GLFWgamepadstate
 
-/// A snapshot of the primary monitor's current video mode.
+/// A snapshot of a monitor's current video mode.
 ///
 /// ```
 /// use glfw.{GlfwError, Session, VideoMode}
@@ -181,6 +181,7 @@ priv struct Api {
     get_cursor: c fn(CPtr<raw.GLFWwindow>, CPtr<f64>, CPtr<f64>),
     get_gamepad: c fn(i32, CPtr<raw.GLFWgamepadstate>): i32,
     primary_monitor: c fn(): CPtr<raw.GLFWmonitor>,
+    monitors: c fn(CPtr<i32>): CPtr<CPtr<raw.GLFWmonitor>>,
     get_mode: c fn(CPtr<raw.GLFWmonitor>): CPtr<raw.GLFWvidmode>,
     make_current: c fn(CPtr<raw.GLFWwindow>),
     swap: c fn(CPtr<raw.GLFWwindow>),
@@ -255,6 +256,9 @@ Api {
             primary_monitor: lib.symbol("glfwGetPrimaryMonitor").map_err(library_error)? as c fn(): CPtr<
                 raw.GLFWmonitor,
             >,
+            monitors: lib.symbol("glfwGetMonitors").map_err(library_error)? as c fn(
+                CPtr<i32>,
+            ): CPtr<CPtr<raw.GLFWmonitor>>,
             get_mode: lib.symbol("glfwGetVideoMode").map_err(library_error)? as c fn(CPtr<raw.GLFWmonitor>): CPtr<
                 raw.GLFWvidmode,
             >,
@@ -735,6 +739,48 @@ Session {
             let mode = (self.api.get_mode)(monitor)
             self.api.result()?
             Result.Ok(if mode.is_null() { Option.None } else { Option.Some(*mode) })
+        }
+    }
+
+    /// Copy the current modes of connected monitors, with the primary
+    /// monitor first. An empty list means no connected monitors.
+    /// Modes are detached snapshots, not handles; query again after polling
+    /// events to observe display changes.
+    ///
+    /// ```
+    /// use glfw.{GlfwError, Session, VideoMode}
+    /// fn current_modes(g: &Session): Result<List<VideoMode>, GlfwError> {
+    ///     g.monitor_modes()
+    /// }
+    /// ```
+    fn monitor_modes(&self): Result<List<VideoMode>, GlfwError> {
+        unsafe {
+            let _ = self.api.take_error()
+            let mut count = 0
+            let handles = (self.api.monitors)((&mut count) as CPtr<i32>)
+            self.api.result()?
+            if count < 0 || count > 256 {
+                return Result.Err(GlfwError.Limit)
+            }
+            let mut modes = List<VideoMode>.with_capacity(count as usize)
+            if count > 0 && handles.is_null() {
+                return Result.Err(GlfwError.Library("invalid GLFW monitor list".to_string()))
+            }
+            // GLFW retains ownership of the handle array. The session does
+            // not poll events while reading it, and only value copies escape.
+            for index in 0..(count as usize) {
+                let handle = *(handles + index)
+                if handle.is_null() {
+                    return Result.Err(GlfwError.Library("invalid GLFW monitor handle".to_string()))
+                }
+                let mode = (self.api.get_mode)(handle)
+                self.api.result()?
+                if mode.is_null() {
+                    return Result.Err(GlfwError.Library("GLFW monitor mode is unavailable".to_string()))
+                }
+                modes.push(*mode)
+            }
+            Result.Ok(modes)
         }
     }
 

@@ -32,6 +32,7 @@ int glfwGetMouseButton(GLFWwindow *window, int button);
 void glfwGetCursorPos(GLFWwindow *window, double *xpos, double *ypos);
 int glfwGetGamepadState(int jid, GLFWgamepadstate *state);
 GLFWmonitor *glfwGetPrimaryMonitor(void);
+GLFWmonitor **glfwGetMonitors(int *count);
 const GLFWvidmode *glfwGetVideoMode(GLFWmonitor *monitor);
 void glfwMakeContextCurrent(GLFWwindow *window);
 void glfwSwapBuffers(GLFWwindow *window);

@@ -34,6 +34,18 @@ int main(void) {
     glfwSetErrorCallback(capture_error);
     glfwInitHint(GLFW_PLATFORM, GLFW_PLATFORM_NULL);
     if (!glfwInit()) return 1;
+    int monitors = 0;
+    GLFWmonitor** list = glfwGetMonitors(&monitors);
+    if (monitors != 1 || !list || list[0] != glfwGetPrimaryMonitor()) {
+        glfwTerminate();
+        return 4;
+    }
+    const GLFWvidmode* current = glfwGetVideoMode(list[0]);
+    if (!current) {
+        glfwTerminate();
+        return 5;
+    }
+    GLFWvidmode mode = *current;
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
     glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
     GLFWwindow* window = glfwCreateWindow(240, 160, "Null platform", NULL, NULL);
@@ -51,5 +63,6 @@ int main(void) {
     glfwTerminate();
     if (status) return 3;
     printf("GLFW null platform: %d x %d\n", width, height);
+    printf("Monitor: %d x %d, %d Hz\n", mode.width, mode.height, mode.refreshRate);
     return 0;
 }

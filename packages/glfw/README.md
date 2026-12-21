@@ -24,7 +24,9 @@ transferable to a worker thread. Native pointer operations are explicitly
 unsafe; ordinary window methods are safe.
 Input is polled and native errors preserve their code and message. A window
 can be created with no client graphics API (also for Vulkan use) or with
-OpenGL. To use Vulkan, enable the extensions from `vulkan_extensions` on
+OpenGL. Use `session.monitor_modes()?` to read copied video modes for every
+connected display, primary first, without keeping any native monitor handle.
+To use Vulkan, enable the extensions from `vulkan_extensions` on
 your instance, open a `ClientApi.None` window, and call
 `with_vulkan_surface`. It destroys the native surface on both success and
 a callback error, before the window can close. The callback can still poll

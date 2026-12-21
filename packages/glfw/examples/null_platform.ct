@@ -19,6 +19,11 @@ fn main(): Result<()> {
         }
     }
     assert(if let Result.Err(GlfwError.Active) = second { true } else { false })
+    let modes = session.monitor_modes()?
+    assert_eq(modes.len(), 1)
+    let primary = session.primary_monitor()?.expect("Null platform's virtual monitor")
+    let mode = modes[0]
+    assert_eq((mode.width, mode.height), (primary.width, primary.height))
     let id = session.create_window(240, 160, "Null platform", ClientApi.None, false)?
     assert_eq(session.size(id)?, (240, 160))
     session.resize(id, 320, 200)?
@@ -64,5 +69,6 @@ fn main(): Result<()> {
     assert(again.size(id).is_err())
     assert_eq(again.size(fresh)?, (40, 30))
     println("GLFW null platform: 320 x 200")
+    println(format("Monitor: {mode.width} x {mode.height}, {mode.refreshRate} Hz"))
     Result.Ok(())
 }

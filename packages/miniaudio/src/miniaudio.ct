@@ -6,7 +6,13 @@ priv use raw
 
 priv const MAX: usize = 8388608
 
-/// Native bridge errors. No output buffer is returned after a failed codec call.
+/// Native bridge errors. A failed codec call does not produce a valid result.
+///
+/// ```
+/// use miniaudio.{AudioError, Pcm}
+/// let bad = Pcm.new(48000, 0, List<f32>.new())
+/// assert(if let Result.Err(AudioError.InvalidArgument) = bad { true } else { false })
+/// ```
 error enum AudioError : Debug {
     Library(String) "miniaudio bridge: {0}",
     Version "unsupported miniaudio bridge ABI",
@@ -523,6 +529,62 @@ Audio {
         }
         samples.truncate(read as usize * channels as usize)
         Pcm.new(rate, channels, samples)
+    }
+
+    /// Open an owned WAV or FLAC memory decoder for incremental reads. The
+    /// decoder takes a private copy of at most 8 MiB of encoded data and
+    /// converts to the requested rate and channel count without a device.
+    ///
+    /// ```
+    /// use miniaudio.{Audio, AudioError, Decoder}
+    /// fn open_stereo(audio: &Audio, encoded: [u8]): Result<Decoder, AudioError> {
+    ///     audio.decoder(encoded, 48000, 2)
+    /// }
+    /// ```
+    fn decoder(&self, data: [u8], rate: u32, channels: u32): Result<Decoder, AudioError> {
+        if !valid_format(channels, rate) || data.is_empty() {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        if data.len() > MAX {
+            return Result.Err(AudioError.Limit)
+        }
+        unsafe {
+            let native = self.native.get()
+            let open = native.library.symbol("cma_decoder_open").map_err(library_error)? as c fn(
+                CPtr<CVoid>,
+                usize,
+                u32,
+                u32,
+                CPtr<CPtr<raw.cma_decoder>>,
+            ): i32
+            let read = native.library.symbol("cma_decoder_read").map_err(library_error)? as DecoderRead
+            let rewind = native.library.symbol("cma_decoder_rewind").map_err(library_error)? as DecoderRewind
+            let close = native.library.symbol("cma_decoder_close").map_err(library_error)? as DecoderClose
+            let mut handle = CPtr<raw.cma_decoder>.null()
+            native.check(
+                open(
+                    (&data[0]) as CPtr<CVoid>,
+                    data.len(),
+                    channels,
+                    rate,
+                    (&mut handle) as CPtr<CPtr<raw.cma_decoder>>,
+                ),
+            )?
+            if handle.is_null() {
+                return Result.Err(AudioError.Native(-1, "null decoder handle".to_string()))
+            }
+            Result.Ok(
+                Decoder {
+                    native: self.native.clone(),
+                    handle,
+                    rate,
+                    channels,
+                    read_native: read,
+                    rewind_native: rewind,
+                    close,
+                },
+            )
+        }
     }
 
     /// Encode IEEE-float WAV from interleaved PCM without a device or file.
@@ -1069,6 +1131,138 @@ Audio {
             }
             Result.Ok(Playback { native: self.native.clone(), handle })
         }
+    }
+}
+
+priv type DecoderRead = c fn(CPtr<raw.cma_decoder>, CPtr<f32>, u64, CPtr<u64>): i32
+priv type DecoderRewind = c fn(CPtr<raw.cma_decoder>): i32
+priv type DecoderClose = c fn(CPtr<raw.cma_decoder>)
+
+/// Owns a WAV or FLAC decoder, its encoded data, and the loaded bridge.
+/// Reads run synchronously on the caller's thread. Dropping it releases
+/// native decoder state without opening or closing any audio device.
+///
+/// ```
+/// use miniaudio.{AudioError, Decoder}
+/// fn refill(decoder: &mut Decoder, output: &mut List<f32>): Result<usize, AudioError> {
+///     decoder.read_into(output)
+/// }
+/// ```
+struct Decoder {
+    priv native: Shared<Native>,
+    priv handle: CPtr<raw.cma_decoder>,
+    priv rate: u32,
+    priv channels: u32,
+    priv read_native: DecoderRead,
+    priv rewind_native: DecoderRewind,
+    priv close: DecoderClose,
+}
+
+Decoder {
+    /// Output sample rate, in interleaved frames per second.
+    ///
+    /// ```
+    /// use miniaudio.Decoder
+    /// fn sample_rate(decoder: &Decoder): u32 {
+    ///     decoder.rate()
+    /// }
+    /// ```
+    fn rate(&self): u32 {
+        self.rate
+    }
+
+    /// Number of samples in one output frame.
+    ///
+    /// ```
+    /// use miniaudio.Decoder
+    /// fn is_stereo(decoder: &Decoder): bool {
+    ///     decoder.channels() == 2
+    /// }
+    /// ```
+    fn channels(&self): u32 {
+        self.channels
+    }
+
+    /// Decode at most `max_frames` into an owned block. The final block may
+    /// be short. An empty block for a nonzero request means end of input.
+    /// For repeated reads, preallocate a buffer once and use `read_into`.
+    ///
+    /// ```
+    /// use miniaudio.{AudioError, Decoder, Pcm}
+    /// fn next_block(decoder: &mut Decoder): Result<Pcm, AudioError> {
+    ///     decoder.read(256)
+    /// }
+    /// ```
+    fn read(&mut self, max_frames: usize): Result<Pcm, AudioError> {
+        if max_frames > MAX / self.channels as usize {
+            return Result.Err(AudioError.Limit)
+        }
+        let mut output = List<f32>.new()
+        output.resize(max_frames * self.channels as usize, 0.0)
+        let count = self.read_into(&mut output)?
+        output.truncate(count * self.channels as usize)
+        Result.Ok(Pcm { rate: self.rate, channels: self.channels, samples: output })
+    }
+
+    /// Decode into a pre-sized buffer without allocating another output
+    /// buffer. On success, return frames written and leave the tail
+    /// unchanged. An empty destination returns zero without advancing;
+    /// for a nonempty destination, zero means end of input. After a native
+    /// error, discard the output: part of it may have been modified.
+    ///
+    /// ```
+    /// use miniaudio.{AudioError, Decoder}
+    /// fn block(decoder: &mut Decoder): Result<usize, AudioError> {
+    ///     let mut output = List<f32>.new()
+    ///     output.resize(128 * decoder.channels() as usize, 0.0)
+    ///     decoder.read_into(&mut output)
+    /// }
+    /// ```
+    fn read_into(&mut self, output: &mut List<f32>): Result<usize, AudioError> {
+        let channels = self.channels as usize
+        if output.len() % channels != 0 {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        if output.len() > MAX {
+            return Result.Err(AudioError.Limit)
+        }
+        if output.is_empty() {
+            return Result.Ok(0)
+        }
+        let capacity = output.len() / channels
+        let mut count: u64 = 0
+        unsafe {
+            let status = (self.read_native)(
+                self.handle,
+                (&mut output[0]) as CPtr<f32>,
+                capacity as u64,
+                (&mut count) as CPtr<u64>,
+            )
+            self.native.get().check(status)?
+        }
+        if count > capacity as u64 {
+            return Result.Err(AudioError.Limit)
+        }
+        Result.Ok(count as usize)
+    }
+
+    /// Restart at the first audio frame, keeping the output format.
+    ///
+    /// ```
+    /// use miniaudio.{AudioError, Decoder, Pcm}
+    /// fn first_block(decoder: &mut Decoder): Result<Pcm, AudioError> {
+    ///     decoder.rewind()?
+    ///     decoder.read(128)
+    /// }
+    /// ```
+    fn rewind(&mut self): Result<(), AudioError> {
+        unsafe { self.native.get().check((self.rewind_native)(self.handle)) }
+    }
+}
+
+Decoder : Drop {
+    fn drop(&mut self) {
+        unsafe { (self.close)(self.handle) }
     }
 }
 

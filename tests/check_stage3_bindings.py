@@ -210,7 +210,7 @@ def verify_runtime(name, include, library, link_lib, cc, msvc, args, carrot, wor
     elif name == "box2d":
         for example, oracle in (
             ("falling_box", "reference"), ("joints", "joints_reference"),
-            ("contact_hits", "contact_hits_reference"),
+            ("contact_hits", "contact_hits_reference"), ("shapes", "shapes_reference"),
         ):
             output = work / (example + ".txt")
             output.write_text(reference(oracle), encoding="utf-8")

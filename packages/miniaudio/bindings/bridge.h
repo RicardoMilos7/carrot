@@ -10,6 +10,7 @@
 #define CMA_EXPORT
 #endif
 typedef struct cma_player cma_player;
+typedef struct cma_decoder cma_decoder;
 typedef struct cma_capture cma_capture;
 typedef struct cma_stream cma_stream;
 CMA_EXPORT int32_t cma_abi(void);
@@ -17,6 +18,13 @@ CMA_EXPORT const char *cma_error(int32_t status);
 CMA_EXPORT const char *cma_error_name(int32_t status);
 CMA_EXPORT int32_t cma_decode_f32(const void *source, size_t source_size, uint32_t channels, uint32_t rate,
                                  float *output, uint64_t capacity_frames, uint64_t *read_frames);
+/* An owned memory decoder. Only the opening call borrows source. */
+CMA_EXPORT int32_t cma_decoder_open(const void *source, size_t source_size, uint32_t channels, uint32_t rate,
+                                    cma_decoder **output);
+CMA_EXPORT int32_t cma_decoder_read(cma_decoder *decoder, float *output, uint64_t capacity_frames,
+                                    uint64_t *read_frames);
+CMA_EXPORT int32_t cma_decoder_rewind(cma_decoder *decoder);
+CMA_EXPORT void cma_decoder_close(cma_decoder *decoder);
 CMA_EXPORT int32_t cma_encode_wav_f32(const float *pcm, uint64_t frames, uint32_t channels, uint32_t rate,
                                      uint8_t *output, size_t capacity_bytes, size_t *written_bytes);
 CMA_EXPORT int32_t cma_encode_flac_pcm16(const int16_t *pcm, uint64_t frames, uint32_t channels, uint32_t rate,

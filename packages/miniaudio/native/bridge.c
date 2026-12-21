@@ -6,6 +6,7 @@
 #define MA_NO_RESOURCE_MANAGER
 #include <miniaudio.h>
 #include "../bindings/bridge.h"
+#include <math.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -139,6 +140,68 @@ CMA_EXPORT int32_t cma_decode_f32(const void *source, size_t source_size, uint32
     ma_decoder_uninit(&decoder);
     if (result == MA_SUCCESS) *read_frames = got;
     return result;
+}
+
+struct cma_decoder {
+    ma_decoder native;
+    uint32_t channels;
+    uint8_t bytes[];
+};
+
+CMA_EXPORT int32_t cma_decoder_open(const void *source, size_t source_size, uint32_t channels, uint32_t rate,
+                                    cma_decoder **output) {
+    if (!output) return MA_INVALID_ARGS;
+    *output = NULL;
+    if (!source || !source_size || source_size > CMA_LIMIT || !cma_format_ok(channels, rate)) return MA_INVALID_ARGS;
+
+    // The miniaudio memory reader borrows the compressed bytes until uninit.
+    // Keep them next to the handle so neither moving nor dropping the caller's
+    // buffer can invalidate the reader; just one owned bridge allocation.
+    cma_decoder *decoder = malloc(sizeof(*decoder) + source_size);
+    if (!decoder) return MA_OUT_OF_MEMORY;
+    memcpy(decoder->bytes, source, source_size);
+    decoder->channels = channels;
+    ma_decoder_config config = ma_decoder_config_init(ma_format_f32, channels, rate);
+    const ma_result result = ma_decoder_init_memory(decoder->bytes, source_size, &config, &decoder->native);
+    if (result != MA_SUCCESS) {
+        free(decoder);
+        return result;
+    }
+    *output = decoder;
+    return MA_SUCCESS;
+}
+
+CMA_EXPORT int32_t cma_decoder_read(cma_decoder *decoder, float *output, uint64_t capacity_frames,
+                                    uint64_t *read_frames) {
+    if (!read_frames) return MA_INVALID_ARGS;
+    *read_frames = 0;
+    if (!decoder || !output || capacity_frames == 0 || capacity_frames > CMA_LIMIT / decoder->channels) {
+        return MA_INVALID_ARGS;
+    }
+    ma_uint64 got = 0;
+    const ma_result result = ma_decoder_read_pcm_frames(&decoder->native, output, capacity_frames, &got);
+    if (result != MA_SUCCESS && result != MA_AT_END) return result;
+    if (got > capacity_frames) return MA_OUT_OF_RANGE;
+    // Public PCM never reports non-finite values as a successful read.
+    const size_t count = (size_t)got * decoder->channels;
+    for (size_t i = 0; i < count; ++i) {
+        if (!isfinite(output[i])) return MA_INVALID_DATA;
+    }
+    *read_frames = got;
+    return MA_SUCCESS;
+}
+
+CMA_EXPORT int32_t cma_decoder_rewind(cma_decoder *decoder) {
+    if (!decoder) return MA_INVALID_ARGS;
+    // Seeking to the start is well-defined even when output is resampled.
+    // miniaudio also resets its converter before reading from the new cursor.
+    return ma_decoder_seek_to_pcm_frame(&decoder->native, 0);
+}
+
+CMA_EXPORT void cma_decoder_close(cma_decoder *decoder) {
+    if (!decoder) return;
+    ma_decoder_uninit(&decoder->native);
+    free(decoder);
 }
 
 typedef struct {

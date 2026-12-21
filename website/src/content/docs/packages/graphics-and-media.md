@@ -88,6 +88,9 @@ For a text interface in a terminal, use [`tui`](/packages/tui/), not the windowi
   normal, and the approach speed.
 - [`miniaudio`](/api/miniaudio/index.html) provides a native bridge for bounded
   audio codecs, PCM resampling and filtering, playback, and input capture.
+  Use `Audio.decoder` to decode WAV or FLAC into reusable PCM blocks without
+  opening a device or storing the entire decoded track. The decoder owns the
+  compressed input, and `rewind` restarts decoding without reopening the file.
   Use `Audio.effect_chain` for persistent filters or delays across PCM blocks,
   or `Audio.effect_graph` to split and mix parallel routes. Add validated
   second-order filter coefficients with `Audio.effect_graph_with_biquads`.
@@ -99,3 +102,27 @@ For a text interface in a terminal, use [`tui`](/packages/tui/), not the windowi
   tests. Read into a reusable buffer and check the dropped-frame counter
   if your app must detect capture gaps. This package is distinct from
   Carrot's [audio package](/packages/audio/) and requires building the bridge.
+
+### Decode into a reusable buffer
+
+This example asks the bridge to convert to stereo at 48 kHz. Each successful
+read returns a count of **frames**, not samples. For stereo, process only the
+first twice-that-many samples in the buffer. A zero-frame read into a nonempty
+buffer means end of input.
+
+```carrot
+use miniaudio.{Audio, AudioError}
+
+fn count_frames(audio: &Audio, encoded: [u8]): Result<u64, AudioError> {
+    let mut decoder = audio.decoder(encoded, 48000, 2)?
+    let mut pcm = List<f32>.new()
+    pcm.resize(512 * decoder.channels() as usize, 0.0)
+    let mut total: u64 = 0
+    loop {
+        let frames = decoder.read_into(&mut pcm)?
+        if frames == 0 { break }
+        total = total + frames as u64
+    }
+    Result.Ok(total)
+}
+```

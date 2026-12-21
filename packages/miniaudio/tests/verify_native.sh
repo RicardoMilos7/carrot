@@ -72,6 +72,8 @@ for profile in debug release; do
     "$carrot" run --offline "${mode[@]}" packages/miniaudio/tests/layout_probe > "$scratch/carrot"
     diff -u "$scratch/expected" "$scratch/carrot"
     run_teardown "$scratch/libminiaudio-lifetimes.$suffix" "${mode[@]}"
+    "$carrot" run --offline "${mode[@]}" packages/miniaudio/examples/decode_blocks.ct -- \
+        "$scratch/libminiaudio-lifetimes.$suffix" "${fixture_paths[@]}"
     "$carrot" run --offline "${mode[@]}" packages/miniaudio/examples/stream_null.ct -- \
         "$scratch/libminiaudio-lifetimes.$suffix"
     printf 'miniaudio native %s: %s config layout entries; exact Null teardown passed\n' \

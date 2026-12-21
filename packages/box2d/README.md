@@ -1,7 +1,7 @@
 # Box2D 3.1
 
 A native, deterministic stepping API with typed world-scoped bodies,
-box/circle shapes and distance, hinge, and slide joints. Each `World` owns its native world
+box, circle, capsule, segment and convex-hull shapes, plus distance, hinge and slide joints. Each `World` owns its native world
 and all of its children. Removing a body invalidates its shape and joint
 handles; the binding rejects old and foreign handles before native calls.
 Use `ray` for the closest hit, `contacts` for collisions, and
@@ -110,3 +110,42 @@ carrot run packages/box2d/examples/contact_hits.ct -- "$BOX2D_LIB" contact_hits.
 
 The example also checks suppression by speed, opt-out and sensors, stale
 and foreign handles, non-draining reads, and native allocation balance.
+
+## Beyond boxes and circles
+
+Use body-local endpoints for a rounded capsule or a two-sided segment. A
+segment has no mass and won't collide with other segments. A capsule's
+endpoints must be separated by more than Box2D's linear slop; use a circle
+when the endpoints coincide. Use `hull_shape` for the convex hull of three
+to eight points. The input need not be ordered, but it does not represent a
+concave outline. Box2D discards nearby and interior points; a degenerate
+hull is rejected. All three methods use the existing material and collision
+options, and produce the same world-scoped `ShapeId` as boxes and circles.
+
+```carrot
+use box2d.{BodyType, ShapeOptions, World, vec}
+
+fn setup(world: &mut World): Result<()> {
+    let terrain = world.body(BodyType.Static, vec(0.0, 0.0))?
+    let _ = world.segment_shape(terrain, vec(-3.0, 0.0), vec(3.0, 0.0))?
+    let slope = [vec(3.0, 0.0), vec(6.0, 0.0), vec(6.0, 1.0)]
+    let _ = world.hull_shape(terrain, slope[0..3], radius: 0.1)?
+    let player = world.body(BodyType.Dynamic, vec(0.0, 3.0))?
+    let _ = world.capsule_shape(
+        player, vec(0.0, -0.5), vec(0.0, 0.5), 0.25, options: ShapeOptions.new(category: 8),
+    )?
+    Result.Ok(())
+}
+```
+
+The example below compares the exact shapes hit by four filtered rays, their
+hit fractions, points and normals, and the final capsule position after
+landing on a segment. It also checks invalid inputs, stale/foreign handles,
+and native allocation balance against the same Box2D 3.1.1 provider.
+
+```sh
+cc -std=c17 -I "$BOX2D_INCLUDE" packages/box2d/tests/shapes_reference.c "$BOX2D_LIB" -lm -o shapes_reference
+./shapes_reference > shapes.actual.txt
+carrot run packages/box2d/examples/shapes.ct -- "$BOX2D_LIB" shapes.actual.txt
+# Or use packages/box2d/tests/shapes.txt, captured with Box2D v3.1.1 on Linux x86_64.
+```

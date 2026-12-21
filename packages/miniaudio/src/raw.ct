@@ -15,6 +15,7 @@ const CMA_FX_BIQUAD: i32 = 10
 const CMA_FX_MAX: i32 = 8
 const CMA_FX_MAX_ROUTES: i32 = 17
 struct cma_player : C {}
+struct cma_decoder : C {}
 struct cma_capture : C {}
 struct cma_stream : C {}
 struct cma_effect_chain : C {}
@@ -69,6 +70,21 @@ c {
         capacity_frames: u64,
         read_frames: CPtr<u64>,
     ): i32
+    fn cma_decoder_open(
+        source: CPtr<CVoid>,
+        source_size: usize,
+        channels: u32,
+        rate: u32,
+        output: CPtr<CPtr<cma_decoder>>,
+    ): i32
+    fn cma_decoder_read(
+        decoder: CPtr<cma_decoder>,
+        output: CPtr<f32>,
+        capacity_frames: u64,
+        read_frames: CPtr<u64>,
+    ): i32
+    fn cma_decoder_rewind(decoder: CPtr<cma_decoder>): i32
+    fn cma_decoder_close(decoder: CPtr<cma_decoder>)
     fn cma_encode_wav_f32(
         pcm: CPtr<f32>,
         frames: u64,

@@ -63,6 +63,7 @@ c {
     fn glfwGetCursorPos(window: CPtr<GLFWwindow>, xpos: CPtr<f64>, ypos: CPtr<f64>)
     fn glfwGetGamepadState(jid: i32, state: CPtr<GLFWgamepadstate>): i32
     fn glfwGetPrimaryMonitor(): CPtr<GLFWmonitor>
+    fn glfwGetMonitors(count: CPtr<i32>): CPtr<CPtr<GLFWmonitor>>
     fn glfwGetVideoMode(monitor: CPtr<GLFWmonitor>): CPtr<GLFWvidmode>
     fn glfwMakeContextCurrent(window: CPtr<GLFWwindow>)
     fn glfwSwapBuffers(window: CPtr<GLFWwindow>)

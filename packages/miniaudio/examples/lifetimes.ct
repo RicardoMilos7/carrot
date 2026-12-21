@@ -18,13 +18,17 @@ fn main(): Result<()> {
     assert(audio.decode(wav.as_slice(), 48000, 1, 7).is_err())
     let garbage = List.from([1 as u8, 2, 3])
     assert(audio.decode(garbage.as_slice(), 48000, 1, 8).is_err())
+    assert(audio.decoder(garbage.as_slice(), 48000, 1).is_err())
+    let mut decoder = audio.decoder(flac.as_slice(), 48000, 1)?
+    assert_eq(decoder.read(1)?.frames(), 1)
+    decoder.rewind()?
 
     unsafe {
         let count = probe.symbol("cma_test_count")? as c fn(u32, u32): u32
         let fail = probe.symbol("cma_test_fail_next_start")? as c fn()
-        assert_eq(count(0, 0), 3)
+        assert_eq(count(0, 0), 4)
         assert_eq(count(0, 1), 3)
-        assert_eq(count(0, 2), 0)
+        assert_eq(count(0, 2), 1)
 
         fail()
         assert(audio.play(&pcm, Backend.Null).is_err())
@@ -43,7 +47,12 @@ fn main(): Result<()> {
         assert_eq(stream.write(pcm.samples())?, 8)
         assert_eq(count(1, 2), 3)
         assert_eq(count(2, 2), 3)
-        drop(audio) // The live devices still own the bridge.
+        drop(audio) // The decoder and live devices still own the bridge.
+        assert_eq(decoder.read(8)?.samples().to_list(), pcm.samples().to_list())
+        drop(decoder)
+        assert_eq(count(0, 0), 4)
+        assert_eq(count(0, 1), 4)
+        assert_eq(count(0, 2), 0)
         drop(stream)
         drop(capture)
         assert_eq(count(1, 2), 1)

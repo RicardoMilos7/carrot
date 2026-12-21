@@ -34,6 +34,42 @@ the context and its samples. Decode output is bounded and not returned
 partially on error. MP3 support is disabled. Upstream miniaudio handles FLAC
 decoding, and the optional libFLAC bridge adds in-memory PCM16 encoding.
 
+## Decode WAV or FLAC in blocks
+
+Use `Audio.decoder` when you need to process a long track without keeping
+its full decoded PCM in memory. It owns a bounded copy of the encoded
+bytes (up to 8 MiB), does not open a device, and may outlive both your
+encoded byte buffer and the `Audio` handle. Dropping it closes the native
+decoder exactly once. Rebuild the bridge for this API; existing
+ABI-1 bridges still implement the original one-shot `Audio.decode`.
+
+```carrot
+use miniaudio.{Audio, AudioError}
+
+fn count_frames(audio: &Audio, encoded: [u8]): Result<u64, AudioError> {
+    let mut decoder = audio.decoder(encoded, 48000, 2)?
+    let mut samples = List<f32>.new()
+    samples.resize(512 * decoder.channels() as usize, 0.0)
+    let mut total: u64 = 0
+    loop {
+        let frames = decoder.read_into(&mut samples)?
+        if frames == 0 { break }
+        total = total + frames as u64
+    }
+    Result.Ok(total)
+}
+```
+
+In the reusable buffer, only the first `frames * decoder.channels()`
+samples are valid for this block. Use `read` to get an owned `Pcm` instead,
+or `rewind` to replay the same source. Discard a buffer after a failed
+read; it may have been partly written.
+
+```sh
+carrot run packages/miniaudio/examples/decode_blocks.ct -- /tmp/libcarrot_miniaudio.so \
+  packages/miniaudio/tests/fixture.wav packages/miniaudio/tests/fixture.flac
+```
+
 ## Stream playback without a realtime Carrot closure
 
 Use `Audio.stream` for an empty queue or `Audio.stream_prefilled` to queue an
@@ -260,8 +296,8 @@ by the caller, not downloaded.
 The gate also checks exact decoder, context, and device teardown in both
 debug and release. It counts calls around the real native implementation,
 uses the Null device, and exercises failed decoder initialization, a
-decode size refusal, failed playback/capture starts, and owned device
-destruction. This is native resource accounting, not LeakSanitizer or
+decode size refusal, block decoding and rewind, failed playback/capture
+starts, and owned device destruction. This is native resource accounting, not LeakSanitizer or
 testing with an actual sound card.
 
 On Windows the layout comparison can be run separately: compile

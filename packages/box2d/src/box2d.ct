@@ -207,7 +207,7 @@ struct Material : Copy, Clone, Debug {
 }
 
 Material {
-    /// Make a material for a new box or circle shape.
+    /// Make a material for a new shape.
     ///
     /// ```
     /// use box2d.Material
@@ -363,6 +363,10 @@ priv struct Api {
     default_revolute_joint_def: c fn(): raw.b2RevoluteJointDef,
     get_version: c fn(): raw.b2Version,
     make_box: c fn(f32, f32): raw.b2Polygon,
+    get_length_units_per_meter: c fn(): f32,
+    compute_hull: c fn(CPtr<raw.b2Vec2>, i32): raw.b2Hull,
+    validate_hull: c fn(CPtr<raw.b2Hull>): u8,
+    make_polygon: c fn(CPtr<raw.b2Hull>, f32): raw.b2Polygon,
     default_world_def: c fn(): raw.b2WorldDef,
     default_body_def: c fn(): raw.b2BodyDef,
     default_shape_def: c fn(): raw.b2ShapeDef,
@@ -382,6 +386,8 @@ priv struct Api {
     body_set_linear_velocity: c fn(raw.b2BodyId, raw.b2Vec2),
     create_circle_shape: c fn(raw.b2BodyId, CPtr<raw.b2ShapeDef>, CPtr<raw.b2Circle>): raw.b2ShapeId,
     create_polygon_shape: c fn(raw.b2BodyId, CPtr<raw.b2ShapeDef>, CPtr<raw.b2Polygon>): raw.b2ShapeId,
+    create_capsule_shape: c fn(raw.b2BodyId, CPtr<raw.b2ShapeDef>, CPtr<raw.b2Capsule>): raw.b2ShapeId,
+    create_segment_shape: c fn(raw.b2BodyId, CPtr<raw.b2ShapeDef>, CPtr<raw.b2Segment>): raw.b2ShapeId,
     destroy_shape: c fn(raw.b2ShapeId, u8),
     destroy_joint: c fn(raw.b2JointId),
     create_distance_joint: c fn(raw.b2WorldId, CPtr<raw.b2DistanceJointDef>): raw.b2JointId,
@@ -421,6 +427,16 @@ Api {
                 .map_err(library_error)? as c fn(): raw.b2RevoluteJointDef,
             get_version: lib.symbol("b2GetVersion").map_err(library_error)? as c fn(): raw.b2Version,
             make_box: lib.symbol("b2MakeBox").map_err(library_error)? as c fn(f32, f32): raw.b2Polygon,
+            get_length_units_per_meter: lib.symbol("b2GetLengthUnitsPerMeter").map_err(library_error)? as c fn(): f32,
+            compute_hull: lib.symbol("b2ComputeHull").map_err(library_error)? as c fn(
+                CPtr<raw.b2Vec2>,
+                i32,
+            ): raw.b2Hull,
+            validate_hull: lib.symbol("b2ValidateHull").map_err(library_error)? as c fn(CPtr<raw.b2Hull>): u8,
+            make_polygon: lib.symbol("b2MakePolygon").map_err(library_error)? as c fn(
+                CPtr<raw.b2Hull>,
+                f32,
+            ): raw.b2Polygon,
             default_world_def: lib.symbol("b2DefaultWorldDef").map_err(library_error)? as c fn(): raw.b2WorldDef,
             default_body_def: lib.symbol("b2DefaultBodyDef").map_err(library_error)? as c fn(): raw.b2BodyDef,
             default_shape_def: lib.symbol("b2DefaultShapeDef").map_err(library_error)? as c fn(): raw.b2ShapeDef,
@@ -476,6 +492,16 @@ Api {
                 raw.b2BodyId,
                 CPtr<raw.b2ShapeDef>,
                 CPtr<raw.b2Polygon>,
+            ): raw.b2ShapeId,
+            create_capsule_shape: lib.symbol("b2CreateCapsuleShape").map_err(library_error)? as c fn(
+                raw.b2BodyId,
+                CPtr<raw.b2ShapeDef>,
+                CPtr<raw.b2Capsule>,
+            ): raw.b2ShapeId,
+            create_segment_shape: lib.symbol("b2CreateSegmentShape").map_err(library_error)? as c fn(
+                raw.b2BodyId,
+                CPtr<raw.b2ShapeDef>,
+                CPtr<raw.b2Segment>,
             ): raw.b2ShapeId,
             destroy_shape: lib.symbol("b2DestroyShape").map_err(library_error)? as c fn(raw.b2ShapeId, u8),
             destroy_joint: lib.symbol("b2DestroyJoint").map_err(library_error)? as c fn(raw.b2JointId),
@@ -784,12 +810,7 @@ World {
                 (&def) as CPtr<raw.b2ShapeDef>,
                 (&polygon) as CPtr<raw.b2Polygon>,
             )
-            if native.index1 == 0 {
-                return Result.Err(BoxError.Native)
-            }
-            self.shapes.push(ShapeRecord { id: shape, body: id, native })
-            self.shape_lookup.insert(shape_key(native), shape)
-            Result.Ok(shape)
+            self.record_shape(id, shape, native)
         }
     }
 
@@ -823,13 +844,154 @@ World {
                 (&def) as CPtr<raw.b2ShapeDef>,
                 (&circle) as CPtr<raw.b2Circle>,
             )
-            if native.index1 == 0 {
-                return Result.Err(BoxError.Native)
-            }
-            self.shapes.push(ShapeRecord { id: shape, body: id, native })
-            self.shape_lookup.insert(shape_key(native), shape)
-            Result.Ok(shape)
+            self.record_shape(id, shape, native)
         }
+    }
+
+    /// Attach a rounded line to a live body. The endpoints are in body-local
+    /// coordinates. Use `circle_shape` for coincident or nearly coincident
+    /// endpoints instead of letting Box2D silently turn a capsule into a circle.
+    ///
+    /// ```
+    /// use box2d.{BodyId, BoxError, ShapeId, World, vec}
+    /// fn character(world: &mut World, body: BodyId): Result<ShapeId, BoxError> {
+    ///     world.capsule_shape(body, vec(0.0, -0.5), vec(0.0, 0.5), 0.25)
+    /// }
+    /// ```
+    fn capsule_shape(
+        &mut self,
+        id: BodyId,
+        center1: Vec2,
+        center2: Vec2,
+        radius: f32,
+        material: Material = Material.new(),
+        options: ShapeOptions = ShapeOptions.new(),
+    ): Result<ShapeId, BoxError> {
+        if !(radius >= 0.001 && radius <= 10000.0) || !material.valid() || !self.valid_endpoints(center1, center2) {
+            return Result.Err(BoxError.InvalidArgument)
+        }
+        let body = self.bodies[self.body_index(id)?].native
+        unsafe {
+            let shape = ShapeId { token: token(self.shapes.len())? }
+            let capsule = raw.b2Capsule { center1, center2, radius }
+            let def = self.api.shape_def(material, options)
+            let native = (self.api.create_capsule_shape)(
+                body,
+                (&def) as CPtr<raw.b2ShapeDef>,
+                (&capsule) as CPtr<raw.b2Capsule>,
+            )
+            self.record_shape(id, shape, native)
+        }
+    }
+
+    /// Attach a two-sided line segment using body-local coordinates. Segments
+    /// have no area or mass. They collide with shapes that have area, not with
+    /// other segments. Points no farther apart than the native slop are rejected.
+    ///
+    /// ```
+    /// use box2d.{BodyId, BoxError, ShapeId, World, vec}
+    /// fn ledge(world: &mut World, body: BodyId): Result<ShapeId, BoxError> {
+    ///     world.segment_shape(body, vec(-2.0, 0.0), vec(2.0, 0.0))
+    /// }
+    /// ```
+    fn segment_shape(
+        &mut self,
+        id: BodyId,
+        point1: Vec2,
+        point2: Vec2,
+        material: Material = Material.new(),
+        options: ShapeOptions = ShapeOptions.new(),
+    ): Result<ShapeId, BoxError> {
+        if !material.valid() || !self.valid_endpoints(point1, point2) {
+            return Result.Err(BoxError.InvalidArgument)
+        }
+        let body = self.bodies[self.body_index(id)?].native
+        unsafe {
+            let shape = ShapeId { token: token(self.shapes.len())? }
+            let segment = raw.b2Segment { point1, point2 }
+            let def = self.api.shape_def(material, options)
+            let native = (self.api.create_segment_shape)(
+                body,
+                (&def) as CPtr<raw.b2ShapeDef>,
+                (&segment) as CPtr<raw.b2Segment>,
+            )
+            self.record_shape(id, shape, native)
+        }
+    }
+
+    /// Attach the convex hull of three to eight body-local points. Input order
+    /// does not matter. Interior and nearly duplicate points may be discarded;
+    /// a hull with fewer than three usable points is rejected. This creates a
+    /// convex shape, not a concave outline. A positive radius rounds the edge.
+    ///
+    /// ```
+    /// use box2d.{BodyId, BoxError, ShapeId, World, vec}
+    /// fn slope(world: &mut World, body: BodyId): Result<ShapeId, BoxError> {
+    ///     let points = [vec(-2.0, 0.0), vec(2.0, 0.0), vec(2.0, 1.0)]
+    ///     world.hull_shape(body, points[0..3])
+    /// }
+    /// ```
+    fn hull_shape(
+        &mut self,
+        id: BodyId,
+        points: [Vec2],
+        radius: f32 = 0.0,
+        material: Material = Material.new(),
+        options: ShapeOptions = ShapeOptions.new(),
+    ): Result<ShapeId, BoxError> {
+        if points.len() < 3
+            || points.len() > raw.B2_MAX_POLYGON_VERTICES as usize
+            || !(radius >= 0.0 && radius <= 10000.0)
+            || !material.valid() {
+            return Result.Err(BoxError.InvalidArgument)
+        }
+        let body = self.bodies[self.body_index(id)?].native
+        // Bound and copy before FFI; Box2D does not retain these stack points.
+        let mut native_points = [vec(0.0, 0.0); 8]
+        for index in 0..points.len() {
+            if !valid_vec(points[index]) {
+                return Result.Err(BoxError.InvalidArgument)
+            }
+            native_points[index] = points[index]
+        }
+        unsafe {
+            let hull = (self.api.compute_hull)((&native_points[0]) as CPtr<raw.b2Vec2>, points.len() as i32)
+            let hull_ptr = (&hull) as CPtr<raw.b2Hull>
+            // MakePolygon asserts on an invalid hull in checked upstream builds.
+            if hull.count < 3 || hull.count > raw.B2_MAX_POLYGON_VERTICES || (self.api.validate_hull)(hull_ptr) == 0 {
+                return Result.Err(BoxError.InvalidArgument)
+            }
+            let shape = ShapeId { token: token(self.shapes.len())? }
+            let polygon = (self.api.make_polygon)(hull_ptr, radius)
+            let def = self.api.shape_def(material, options)
+            let native = (self.api.create_polygon_shape)(
+                body,
+                (&def) as CPtr<raw.b2ShapeDef>,
+                (&polygon) as CPtr<raw.b2Polygon>,
+            )
+            self.record_shape(id, shape, native)
+        }
+    }
+
+    priv fn valid_endpoints(&self, first: Vec2, second: Vec2): bool {
+        if !valid_vec(first) || !valid_vec(second) {
+            return false
+        }
+        // Match Box2D's linear slop in native length units: shorter segments
+        // assert and short capsules are silently converted to circles.
+        let slop = (0.005 as f32) * unsafe { (self.api.get_length_units_per_meter)() }
+        let x = second.x - first.x
+        let y = second.y - first.y
+        slop > 0.0 && x * x + y * y > slop * slop
+    }
+
+    priv fn record_shape(&mut self, body: BodyId, id: ShapeId, native: raw.b2ShapeId): Result<ShapeId, BoxError> {
+        if native.index1 == 0 {
+            return Result.Err(BoxError.Native)
+        }
+        self.shapes.push(ShapeRecord { id, body, native })
+        self.shape_lookup.insert(shape_key(native), id)
+        Result.Ok(id)
     }
 
     priv fn shape_for(&self, native: raw.b2ShapeId): Option<ShapeId> {
@@ -1284,6 +1446,34 @@ test "Box2D v3.1 native layout invariants" {
     assert_eq(raw.b2Vec2.align(), 4)?
     assert_eq(raw.b2Vec2.fields[0].offset, 0)?
     assert_eq(raw.b2Vec2.fields[1].offset, 4)?
+    assert_eq(raw.b2Rot.size(), 8)?
+    assert_eq(raw.b2Rot.align(), 4)?
+    assert_eq(raw.b2Rot.fields[0].offset, 0)?
+    assert_eq(raw.b2Rot.fields[1].offset, 4)?
+    assert_eq(raw.b2Circle.size(), 12)?
+    assert_eq(raw.b2Circle.align(), 4)?
+    assert_eq(raw.b2Circle.fields[0].offset, 0)?
+    assert_eq(raw.b2Circle.fields[1].offset, 8)?
+    assert_eq(raw.b2Capsule.size(), 20)?
+    assert_eq(raw.b2Capsule.align(), 4)?
+    assert_eq(raw.b2Capsule.fields[0].offset, 0)?
+    assert_eq(raw.b2Capsule.fields[1].offset, 8)?
+    assert_eq(raw.b2Capsule.fields[2].offset, 16)?
+    assert_eq(raw.b2Segment.size(), 16)?
+    assert_eq(raw.b2Segment.align(), 4)?
+    assert_eq(raw.b2Segment.fields[0].offset, 0)?
+    assert_eq(raw.b2Segment.fields[1].offset, 8)?
+    assert_eq(raw.b2Hull.size(), 68)?
+    assert_eq(raw.b2Hull.align(), 4)?
+    assert_eq(raw.b2Hull.fields[0].offset, 0)?
+    assert_eq(raw.b2Hull.fields[1].offset, 64)?
+    assert_eq(raw.b2Polygon.size(), 144)?
+    assert_eq(raw.b2Polygon.align(), 4)?
+    assert_eq(raw.b2Polygon.fields[0].offset, 0)?
+    assert_eq(raw.b2Polygon.fields[1].offset, 64)?
+    assert_eq(raw.b2Polygon.fields[2].offset, 128)?
+    assert_eq(raw.b2Polygon.fields[3].offset, 136)?
+    assert_eq(raw.b2Polygon.fields[4].offset, 140)?
     assert_eq(raw.b2WorldId.size(), 4)?
     assert_eq(raw.b2WorldId.align(), 2)?
     assert_eq(raw.b2WorldId.fields[0].offset, 0)?
