@@ -166,7 +166,8 @@ test "a short window keeps the third Undo reachable by wheel and keyboard" {
     }
     let after = driver.semantics()
     assert_eq(after.focus, last_undo)?
-    assert_eq(after.get(last_undo).unwrap().clip.height, 32.0)?
+    // The whole default-size (36-pixel) button is visible, not a clipped sliver of it.
+    assert_eq(after.get(last_undo).unwrap().clip.height, 36.0)?
     assert(driver.point(last_undo).is_some())?
     assert(after.announcements(&before).is_empty())?
     let _ = driver.press(Key.Enter, Modifiers.none())
