@@ -46,7 +46,7 @@ Run `carrot test packages/sdl3` for the layout checks and
 `carrot run packages/sdl3/examples/dummy.ct -- /absolute/path/to/SDL3`
 for a mandatory native run. The latter uses SDL's dummy audio and video
 drivers and exercises every fixture pixel, byte-for-byte BMP round-trip,
-2D rendering, native error text, ordered synthetic events, PCM conversion,
+2D rendering with atlas regions and exact backbuffer pixel readback, native error text, ordered synthetic events, PCM conversion,
 pause/resume on the dummy device, and a session restart. Real video/audio
 output and native leak sanitizer verification are not asserted.
 
@@ -67,3 +67,24 @@ This checks copied multilingual text, IME composition payloads,
 candidate rectangle, deliberate oversized input, wheel direction,
 focus and drawable size. An actual desktop IME or screen keyboard is
 not required for this synthetic test and remains separate verification.
+
+## Sprite atlases and frame captures
+
+Use `fill_surface_region` to prepare a rectangle of a CPU surface. After
+uploading that surface, `draw_texture_region` picks the source rectangle in
+texture pixels and the destination in logical renderer coordinates.
+`capture_region` reads a piece of the rendered frame in physical output
+pixels and returns an owned surface. Use it before `present`, and only when
+needed: a GPU readback can block. You can read its pixels, save it to BMP,
+or close it just like a surface you allocated yourself.
+
+```carrot
+use sdl3.{FRect, Rect, SdlError, Session, SurfaceId, TextureId, WindowId}
+
+fn draw_icon(sdl: &mut Session, window: WindowId, atlas: TextureId): Result<SurfaceId, SdlError> {
+    let source = FRect { x: 16.0, y: 0.0, w: 16.0, h: 16.0 }
+    let destination = FRect { x: 8.0, y: 8.0, w: 32.0, h: 32.0 }
+    sdl.draw_texture_region(atlas, source, destination)?
+    sdl.capture_region(window, Rect { x: 0, y: 0, w: 64, h: 48 })
+}
+```

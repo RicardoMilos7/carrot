@@ -101,6 +101,8 @@ bool SDL_RenderPresent(SDL_Renderer *renderer);
 SDL_Texture *SDL_CreateTextureFromSurface(SDL_Renderer *renderer, SDL_Surface *surface);
 void SDL_DestroyTexture(SDL_Texture *texture);
 bool SDL_RenderTexture(SDL_Renderer *renderer, SDL_Texture *texture, const SDL_FRect *src, const SDL_FRect *dst);
+bool SDL_GetTextureSize(SDL_Texture *texture, float *w, float *h);
+SDL_Surface *SDL_RenderReadPixels(SDL_Renderer *renderer, const SDL_Rect *rect);
 SDL_Surface *SDL_CreateSurface(int width, int height, uint32_t format);
 void SDL_DestroySurface(SDL_Surface *surface);
 uint32_t SDL_MapSurfaceRGBA(SDL_Surface *surface, uint8_t r, uint8_t g, uint8_t b, uint8_t a);

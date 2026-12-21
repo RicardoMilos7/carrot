@@ -50,12 +50,12 @@ void SDL_DestroyAudioStream(SDL_AudioStream* stream) {
 }
 void SDL_Quit(void) {
     LOOKUP(void, SDL_Quit, (void));
-    REQUIRE(windows == quits + 1 && surfaces == 2 && audio == 2);
+    REQUIRE(windows == quits + 1 && surfaces == 3 && audio == 2);
     next();
     quits++;
 }
 __attribute__((destructor)) static void audit(void) {
-    REQUIRE(windows == 2 && surfaces == 2 && quits == 2 && renderers == 1 && textures == 1 && audio == 2);
+    REQUIRE(windows == 2 && surfaces == 3 && quits == 2 && renderers == 1 && textures == 1 && audio == 2);
     puts("PASS SDL3: exact native releases, renderer/window teardown order");
 }
 

@@ -1,8 +1,7 @@
 use std.env
 use std.fs
 
-use sdl3.{Color, Config, Event, SdlError, Session}
-use sdl3.FRect
+use sdl3.{Color, Config, Event, FRect, Rect, SdlError, Session}
 use tempfile.TempDir
 
 fn main(): Result<()> {
@@ -38,16 +37,49 @@ fn main(): Result<()> {
     assert_eq(fs.read(file.as_str())?, fs.read(copied_file.as_str())?)
     let w = sdl.create_window("SDL3 dummy", 32, 24, hidden: true)?
     assert_eq(sdl.size(w)?, (32, 24))
+    let output = Rect { x: 0, y: 0, w: 10, h: 5 }
+    assert(sdl.capture_region(w, output).is_err())
     sdl.create_renderer(w, software: true)?
-    sdl.clear(w, Color.rgba(0, 0, 0))?
+    let background = Color.rgba(0, 0, 0)
+    sdl.clear(w, background)?
     let rect = FRect { x: 1.0, y: 1.0, w: 4.0, h: 3.0 }
     sdl.draw_rect(w, rect, color)?
+    let accent = Color.rgba(222, 79, 53)
+    let paint = Rect { x: 2, y: 0, w: 2, h: 3 }
+    sdl.fill_surface_region(decoded, paint, accent)?
+    assert_eq(sdl.pixel(decoded, 1, 0)?, color)
+    assert_eq(sdl.pixel(decoded, 2, 0)?, accent)
+    assert(sdl.fill_surface_region(decoded, Rect { x: -1, y: 0, w: 2, h: 3 }, accent).is_err())
     let texture = sdl.texture(w, decoded)?
     sdl.draw_texture(texture, rect)?
+    let tile = FRect { x: 2.0, y: 0.0, w: 2.0, h: 3.0 }
+    let dest = FRect { x: 6.0, y: 1.0, w: 2.0, h: 3.0 }
+    assert(sdl.draw_texture_region(texture, FRect { x: 3.0, y: 0.0, w: 2.0, h: 3.0 }, dest).is_err())
+    assert(sdl.draw_texture_region(texture, FRect { x: f32.NAN, y: 0.0, w: 2.0, h: 3.0 }, dest).is_err())
+    assert(sdl.capture_region(w, Rect { x: i32.MAX, y: 0, w: 1, h: 1 }).is_err())
+    sdl.draw_texture_region(texture, tile, dest)?
+    let captured = sdl.capture_region(w, output)?
+    for y in 0..5 {
+        for x in 0..10 {
+            let expected = if y >= 1 && y < 4 && ((x >= 3 && x < 5) || (x >= 6 && x < 8)) {
+                accent
+            } else if y >= 1 && y < 4 && x >= 1 && x < 3 {
+                color
+            } else {
+                background
+            }
+            assert_eq(sdl.pixel(captured, x, y)?, expected)
+        }
+    }
     sdl.present(w)?
     sdl.close_window(w)?
     assert(sdl.size(w).is_err())
     assert(sdl.close_texture(texture).is_err())
+    assert(sdl.draw_texture_region(texture, tile, dest).is_err())
+    assert(sdl.capture_region(w, output).is_err())
+    assert_eq(sdl.pixel(captured, 6, 1)?, accent)
+    sdl.close_surface(captured)?
+    assert(sdl.pixel(captured, 6, 1).is_err())
     sdl.push_wake(73)?
     let mut wake = false
     for event in sdl.events(limit: 64) {
@@ -99,6 +131,6 @@ fn main(): Result<()> {
     let reopened_window = restarted.create_window("Reopened session", 32, 24, hidden: true)?
     assert(restarted.size(w).is_err())
     assert_eq(restarted.size(reopened_window)?, (32, 24))
-    println("SDL3 dummy: pixels, BMP, events, renderer, PCM and restart")
+    println("SDL3 dummy: atlas pixels, renderer readback, BMP, events, PCM and restart")
     Result.Ok(())
 }

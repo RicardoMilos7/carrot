@@ -229,6 +229,8 @@ priv struct Api {
     render_present: c fn(CPtr<raw.SDL_Renderer>): u8,
     create_texture_from_surface: c fn(CPtr<raw.SDL_Renderer>, CPtr<raw.SDL_Surface>): CPtr<raw.SDL_Texture>,
     destroy_texture: c fn(CPtr<raw.SDL_Texture>),
+    texture_size: c fn(CPtr<raw.SDL_Texture>, CPtr<f32>, CPtr<f32>): u8,
+    read_pixels: c fn(CPtr<raw.SDL_Renderer>, CPtr<raw.SDL_Rect>): CPtr<raw.SDL_Surface>,
     render_texture: c fn(CPtr<raw.SDL_Renderer>, CPtr<raw.SDL_Texture>, CPtr<raw.SDL_FRect>, CPtr<raw.SDL_FRect>): u8,
     create_surface: c fn(i32, i32, u32): CPtr<raw.SDL_Surface>,
     destroy_surface: c fn(CPtr<raw.SDL_Surface>),
@@ -310,6 +312,15 @@ Api {
                 CPtr<raw.SDL_Surface>,
             ): CPtr<raw.SDL_Texture>,
             destroy_texture: lib.symbol("SDL_DestroyTexture").map_err(library_error)? as c fn(CPtr<raw.SDL_Texture>),
+            texture_size: lib.symbol("SDL_GetTextureSize").map_err(library_error)? as c fn(
+                CPtr<raw.SDL_Texture>,
+                CPtr<f32>,
+                CPtr<f32>,
+            ): u8,
+            read_pixels: lib.symbol("SDL_RenderReadPixels").map_err(library_error)? as c fn(
+                CPtr<raw.SDL_Renderer>,
+                CPtr<raw.SDL_Rect>,
+            ): CPtr<raw.SDL_Surface>,
             render_texture: lib.symbol("SDL_RenderTexture").map_err(library_error)? as c fn(
                 CPtr<raw.SDL_Renderer>,
                 CPtr<raw.SDL_Texture>,
@@ -413,6 +424,8 @@ priv struct TextureRecord {
     id: TextureId,
     window: WindowId,
     texture: CPtr<raw.SDL_Texture>,
+    width: f32,
+    height: f32,
 }
 
 priv struct AudioRecord {
@@ -444,6 +457,10 @@ priv unsafe fn copy_event_text(source: CPtr<CChar>): Option<String> {
 
 priv fn dimensions(width: i32, height: i32): bool {
     width > 0 && height > 0 && width <= 8192 && height <= 8192 && width as u64 * height as u64 <= 16777216
+}
+
+priv fn valid_pixel_region(rect: &raw.SDL_Rect): bool {
+    dimensions(rect.w, rect.h) && rect.x >= 0 && rect.y >= 0 && rect.x <= i32.MAX - rect.w && rect.y <= i32.MAX - rect.h
 }
 
 priv fn valid_text(input: str): bool {
@@ -874,6 +891,26 @@ Session {
         }
     }
 
+    /// Fill a rectangle of a CPU surface. SDL clips its right and bottom
+    /// edges to the surface; the origin must be nonnegative.
+    ///
+    /// ```
+    /// use sdl3.{Color, Rect, SdlError, Session, SurfaceId}
+    /// fn paint(s: &mut Session, surface: SurfaceId): Result<(), SdlError> {
+    ///     s.fill_surface_region(surface, Rect { x: 1, y: 1, w: 2, h: 2 }, Color.rgba(31, 123, 194))
+    /// }
+    /// ```
+    fn fill_surface_region(&mut self, id: SurfaceId, rect: Rect, color: Color): Result<(), SdlError> {
+        if !valid_pixel_region(&rect) {
+            return Result.Err(SdlError.InvalidArgument)
+        }
+        unsafe {
+            let surface = self.surfaces[self.locate_surface(id)?].surface
+            let pixel = (self.api.map_surface_rgba)(surface, color.r, color.g, color.b, color.a)
+            self.api.check((self.api.fill_surface_rect)(surface, (&rect) as CPtr<raw.SDL_Rect>, pixel))
+        }
+    }
+
     /// Read one pixel and copy its RGBA channels.
     ///
     /// ```
@@ -968,7 +1005,18 @@ Session {
             if texture.is_null() {
                 return Result.Err(self.api.failure())
             }
-            self.textures.push(TextureRecord { id, window, texture })
+            let mut width: f32 = 0.0
+            let mut height: f32 = 0.0
+            let size = (self.api.texture_size)(texture, (&mut width) as CPtr<f32>, (&mut height) as CPtr<f32>)
+            if let Result.Err(failure) = self.api.check(size) {
+                (self.api.destroy_texture)(texture)
+                return Result.Err(failure)
+            }
+            if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+                (self.api.destroy_texture)(texture)
+                return Result.Err(SdlError.Native("SDL returned invalid texture dimensions".to_string()))
+            }
+            self.textures.push(TextureRecord { id, window, texture, width, height })
             Result.Ok(id)
         }
     }
@@ -1005,6 +1053,78 @@ Session {
                     (&rect) as CPtr<raw.SDL_FRect>,
                 ),
             )
+        }
+    }
+
+    /// Draw a source rectangle in texture pixels to a destination rectangle
+    /// in renderer coordinates. A source rectangle outside its texture is
+    /// rejected instead of being clipped.
+    ///
+    /// ```
+    /// use sdl3.{FRect, SdlError, Session, TextureId}
+    /// fn draw_icon(s: &mut Session, atlas: TextureId): Result<(), SdlError> {
+    ///     let tile = FRect { x: 16.0, y: 0.0, w: 16.0, h: 16.0 }
+    ///     let dest = FRect { x: 12.0, y: 8.0, w: 32.0, h: 32.0 }
+    ///     s.draw_texture_region(atlas, tile, dest)
+    /// }
+    /// ```
+    fn draw_texture_region(&mut self, id: TextureId, source: FRect, dest: FRect): Result<(), SdlError> {
+        if !valid_rect(&source)
+            || !valid_rect(&dest)
+            || source.x < 0.0
+            || source.y < 0.0
+            || source.w <= 0.0
+            || source.h <= 0.0 {
+            return Result.Err(SdlError.InvalidArgument)
+        }
+        let at = self.locate_texture(id)?
+        let entry = &self.textures[at]
+        // Use f64 for the sum so a small extent beyond an edge is not rounded away.
+        if (source.x as f64) + (source.w as f64) > entry.width as f64
+            || (source.y as f64) + (source.h as f64) > entry.height as f64 {
+            return Result.Err(SdlError.InvalidArgument)
+        }
+        unsafe {
+            let renderer = self.renderer(entry.window)?
+            self.api.check(
+                (self.api.render_texture)(
+                    renderer,
+                    entry.texture,
+                    (&source) as CPtr<raw.SDL_FRect>,
+                    (&dest) as CPtr<raw.SDL_FRect>,
+                ),
+            )
+        }
+    }
+
+    /// Copy a rectangle of the current renderer backbuffer into an owned
+    /// CPU surface. Coordinates are physical output pixels; SDL clips the
+    /// requested region to the viewport. Read after drawing and before
+    /// `present`. This is a synchronous readback for screenshots and tests,
+    /// not a fast per-frame transfer.
+    ///
+    /// ```
+    /// use sdl3.{Rect, SdlError, Session, SurfaceId, WindowId}
+    /// fn screenshot(s: &mut Session, window: WindowId): Result<SurfaceId, SdlError> {
+    ///     s.capture_region(window, Rect { x: 0, y: 0, w: 160, h: 90 })
+    /// }
+    /// ```
+    fn capture_region(&mut self, id: WindowId, region: Rect): Result<SurfaceId, SdlError> {
+        if !valid_pixel_region(&region) {
+            return Result.Err(SdlError.InvalidArgument)
+        }
+        if self.surfaces.len() >= 256 {
+            return Result.Err(SdlError.Limit)
+        }
+        unsafe {
+            let renderer = self.renderer(id)?
+            let surface_id = SurfaceId { token: token()? }
+            let surface = (self.api.read_pixels)(renderer, (&region) as CPtr<raw.SDL_Rect>)
+            if surface.is_null() {
+                return Result.Err(self.api.failure())
+            }
+            self.surfaces.push(SurfaceRecord { id: surface_id, surface })
+            Result.Ok(surface_id)
         }
     }
 

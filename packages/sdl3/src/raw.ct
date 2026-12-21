@@ -219,6 +219,8 @@ c {
         src: CPtr<SDL_FRect>,
         dst: CPtr<SDL_FRect>,
     ): u8
+    fn SDL_GetTextureSize(texture: CPtr<SDL_Texture>, w: CPtr<f32>, h: CPtr<f32>): u8
+    fn SDL_RenderReadPixels(renderer: CPtr<SDL_Renderer>, rect: CPtr<SDL_Rect>): CPtr<SDL_Surface>
     fn SDL_CreateSurface(width: i32, height: i32, format: u32): CPtr<SDL_Surface>
     fn SDL_DestroySurface(surface: CPtr<SDL_Surface>)
     fn SDL_MapSurfaceRGBA(surface: CPtr<SDL_Surface>, r: u8, g: u8, b: u8, a: u8): u32
