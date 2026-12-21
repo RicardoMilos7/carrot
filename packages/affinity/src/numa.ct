@@ -104,15 +104,9 @@ NodeAllocator : Allocator {
     ///
     /// ```
     /// # use affinity
-    /// # use std.alloc.Allocator
-    /// if let Result.Ok(value) = affinity.NodeAllocator.on_node(0) {
-    ///     let mut alloc = value
-    ///     unsafe {
-    ///         let bytes = alloc.allocate(8, 8)
-    ///         if !bytes.is_null() {
-    ///             alloc.deallocate(bytes, 8, 8)
-    ///         }
-    ///     }
+    /// if let Result.Ok(allocator) = affinity.NodeAllocator.on_node(0) {
+    ///     let mut bytes = List<u8, affinity.NodeAllocator>.new_in(allocator)
+    ///     let _ = bytes.try_reserve(8)
     /// }
     /// ```
     fn allocate(&mut self, size: usize, align: usize): CPtr<u8> {

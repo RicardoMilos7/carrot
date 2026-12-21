@@ -4,6 +4,7 @@ priv use std.fs
 priv use std.target.{Os, os}
 priv use std.thread.{NativeAffinityError, Thread}
 use numa.NodeAllocator
+priv use slit.windows_distances
 
 priv const WORDS: usize = 64
 priv const CAPACITY: usize = WORDS * 64
@@ -408,8 +409,8 @@ priv fn darwin_memory(): NodeMemory {
 }
 
 /// Enumerate NUMA nodes in ascending node order. Node and CPU IDs can be
-/// sparse. Linux distance columns retain kernel order; Windows reports
-/// free memory but not a total or distances, and macOS has one synthetic node.
+/// sparse. Linux distance columns retain kernel order; Windows reports an
+/// optional firmware snapshot and macOS has one synthetic node.
 ///
 /// ```
 /// # use affinity
@@ -816,6 +817,17 @@ priv fn win_nodes(): Result<List<Node>, AffinityError> {
                     distances: List.new(),
                     memory: NodeMemory { total_bytes: Option.None, free_bytes: free },
                 })
+            }
+        }
+        let mut ids = List<u32>.with_capacity(result.len())
+        for node in result.iter() {
+            ids.push(node.id)
+        }
+        if let Option.Some(rows) = windows_distances(ids.as_slice()) {
+            let mut cursor: usize = 0
+            for row in rows.into_iter() {
+                result[cursor].distances = row
+                cursor = cursor + 1
             }
         }
         return Result.Ok(result)

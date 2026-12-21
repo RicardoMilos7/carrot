@@ -18,6 +18,9 @@ priv const SQ_NEED_WAKEUP: u32 = 1
 priv const ENTER_SQ_WAKEUP: u32 = 2
 priv const FEAT_SQPOLL_NONFIXED: u32 = 128
 priv const MAX_SQ_POLL_IDLE_MS: u32 = 60000
+priv const FLAG_FIXED_FILE: u8 = 1
+priv const FLAG_IO_DRAIN: u8 = 2
+priv const FLAG_IO_LINK: u8 = 4
 priv const MAX_ENTRIES: u32 = 4096
 priv const MAX_PAYLOAD: usize = 1048576
 priv const MAX_IOVECS: usize = 64
@@ -43,6 +46,7 @@ error enum RingError : Copy, Clone, Eq, Debug {
     QueueFull "the ring reached its outstanding-operation limit",
     DuplicateKey "user_data already identifies outstanding work",
     NoPending "there are no outstanding completions",
+    NoStaged "there is no unsubmitted operation to modify",
     NotOutstanding "cancellation target is not an outstanding request",
     CancellationPending "a cancellation is already staged or outstanding for this key",
     Kernel(i32) "io_uring system error {0}",
@@ -160,6 +164,16 @@ priv struct LinuxSockAddrV4 : C {
     zero: [u8; 8],
 }
 
+// sockaddr_in6 uses network order for the port and flow word, but the
+// interface scope is a native u32. We do not set a flow label.
+priv struct LinuxSockAddrV6 : C {
+    family: u16,
+    port: [u8; 2],
+    flow: u32,
+    address: [u8; 16],
+    scope: u32,
+}
+
 priv struct LinuxStatxTime : C, Copy {
     seconds: i64,
     nanos: u32,
@@ -208,6 +222,7 @@ priv const ABI_CHECK: () = if Setup.size() == 120
     && Sqe.size() == 64
     && Cqe.size() == 16
     && LinuxSockAddrV4.size() == 16
+    && LinuxSockAddrV6.size() == 28
     && LinuxStatxTime.size() == 16
     && LinuxStatx.size() == 256
     && (os != Os.Linux || UserMsgHdr.size() == 56)
@@ -455,9 +470,14 @@ priv struct Payload {
     bytes: List<u8>,
 }
 
+priv enum ConnectAddress {
+    V4(Heap<LinuxSockAddrV4>),
+    V6(Heap<LinuxSockAddrV6>),
+}
+
 priv struct ConnectRequest {
     socket: Descriptor,
-    address: Heap<LinuxSockAddrV4>,
+    address: ConnectAddress,
 }
 
 priv struct VectoredPayload {
@@ -744,7 +764,7 @@ Ring {
     /// }
     /// ```
     fn linked_nop(&mut self, user_data: u64): Result<(), RingError> {
-        self.queue(user_data, 0, -1, 4)
+        self.queue(user_data, 0, -1, FLAG_IO_LINK)
     }
 
     /// Stage a Linux SQE. Like the typed operations, this does not
@@ -789,7 +809,65 @@ Ring {
     /// }
     /// ```
     fn drained_nop(&mut self, user_data: u64): Result<(), RingError> {
-        self.queue(user_data, 0, -1, 2)
+        self.queue(user_data, 0, -1, FLAG_IO_DRAIN)
+    }
+
+    /// Mark the last staged typed operation as IO_LINK. Queue its
+    /// successor before submitting the batch. The successor will not
+    /// execute if the first operation fails or returns short progress
+    /// that Linux treats as a failure. Never links an already-published
+    /// request or changes ownership of its arguments.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn chain(ring: &mut iouring.Ring): Result<(), iouring.RingError> {
+    ///     ring.nop(251)?
+    ///     ring.link_last()?
+    ///     ring.nop(252)
+    /// }
+    /// ```
+    fn link_last(&mut self): Result<(), RingError> {
+        self.mark_last(FLAG_IO_LINK)
+    }
+
+    /// Mark the last staged typed operation as IO_DRAIN. The kernel
+    /// finishes previously submitted requests before this fence. Avoid
+    /// draining work that waits on later operations or on input without
+    /// a deadline; the resulting dependency can also delay teardown.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn fence(ring: &mut iouring.Ring): Result<(), iouring.RingError> {
+    ///     ring.nop(253)?
+    ///     ring.drain_last()
+    /// }
+    /// ```
+    fn drain_last(&mut self): Result<(), RingError> {
+        self.mark_last(FLAG_IO_DRAIN)
+    }
+
+    priv fn mark_last(&mut self, flag: u8): Result<(), RingError> {
+        if os != Os.Linux {
+            return Result.Err(RingError.Unsupported)
+        }
+        let published = unsafe { __atomic_load_u32(word(self.sq.pointer, self.settings.sq.tail)) }
+        if self.staged == published {
+            return Result.Err(RingError.NoStaged)
+        }
+        let slot = (self.staged.wrapping_sub(1) & (self.settings.sq_entries - 1)) as usize
+        let pointer = unsafe { (self.entries.pointer as CPtr<Sqe>) + slot }
+        let entry = unsafe { *pointer }
+        // Raw entries and cancel/link-timeout operations have their own
+        // ordering. A fence must not accidentally defer a cancellation
+        // behind the request it is meant to terminate.
+        if self.raw_keys.contains(&entry.data)
+            || entry.opcode == 14
+            || entry.opcode == 15
+            || (flag == FLAG_IO_LINK && entry.opcode == 11) {
+            return Result.Err(RingError.BadRange)
+        }
+        unsafe { (*pointer).flags |= flag }
+        Result.Ok(())
     }
 
     /// Wait once for socket readiness using a ring operation. The ring
@@ -1298,24 +1376,56 @@ Ring {
     /// }
     /// ```
     fn connect_tcp(&mut self, key: u64, endpoint: net.SocketAddr): Result<(), RingError> {
+        let (a, b, c_octet, d) = endpoint.octets()
+        let port = endpoint.port()
+        let address = Heap.new(LinuxSockAddrV4 {
+            family: 2,
+            port: [(port >> 8) as u8, port as u8],
+            address: [a, b, c_octet, d],
+            zero: [0; 8],
+        })
+        let native = unsafe { (&*address) as CPtr<LinuxSockAddrV4> as usize as u64 }
+        self.queue_connect(key, 2, LinuxSockAddrV4.size(), native, ConnectAddress.V4(address))
+    }
+
+    /// Queue a numeric IPv6 TCP connection. Use a scope ID for scoped
+    /// addresses such as link-local destinations; zero means unspecified.
+    /// A successful completion returns the same owning stream type as
+    /// the IPv4 operation. Its I/O works on both families; std's legacy
+    /// IPv4 SocketAddr inspection methods do not describe an IPv6 peer.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn dial(ring: &mut iouring.Ring): Result<(), iouring.RingError> {
+    ///     let address = net.Ipv6Addr.parse("::1").unwrap()
+    ///     ring.connect_tcp_v6(504, address, 9090)
+    /// }
+    /// ```
+    fn connect_tcp_v6(&mut self, key: u64, address: net.Ipv6Addr, port: u16, scope_id: u32 = 0): Result<(), RingError> {
+        let address = Heap.new(LinuxSockAddrV6 {
+            family: 10,
+            port: [(port >> 8) as u8, port as u8],
+            flow: 0,
+            address: address.octets(),
+            scope: scope_id,
+        })
+        let native = unsafe { (&*address) as CPtr<LinuxSockAddrV6> as usize as u64 }
+        self.queue_connect(key, 10, LinuxSockAddrV6.size(), native, ConnectAddress.V6(address))
+    }
+
+    priv fn queue_connect(&mut self, key: u64, family: i32, size: usize, native: u64, address: ConnectAddress): Result<
+        (),
+        RingError,
+    > {
         if os == Os.Linux {
-            // AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_TCP.
-            let value = unsafe { socket(2, 1 | 0x80800, 6) }
+            // SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_TCP.
+            let value = unsafe { socket(family, 1 | 0x80800, 6) }
             if value < 0 {
                 return Result.Err(RingError.Kernel(errno()))
             }
             let owner = Descriptor { value }
-            let (a, b, c_octet, d) = endpoint.octets()
-            let port = endpoint.port()
-            let address = Heap.new(LinuxSockAddrV4 {
-                family: 2,
-                port: [(port >> 8) as u8, port as u8],
-                address: [a, b, c_octet, d],
-                zero: [0; 8],
-            })
-            let native = unsafe { (&*address) as CPtr<LinuxSockAddrV4> as usize as u64 }
             let mut sqe = submission(key, 16, value, 0, native, 0)
-            sqe.offset = LinuxSockAddrV4.size() as u64
+            sqe.offset = size as u64
             self.queue_sqe(sqe)?
             let _ = self.connecting.insert(key, ConnectRequest { socket: owner, address })
             Result.Ok(())
@@ -1414,7 +1524,7 @@ Ring {
         self.queue_timer(key, duration, 15)?
         unsafe {
             let previous = (self.entries.pointer as CPtr<Sqe>) + at
-            (*previous).flags |= 4
+            (*previous).flags |= FLAG_IO_LINK
         }
         Result.Ok(())
     }
@@ -1909,7 +2019,7 @@ Ring {
     /// ```
     fn fsync_registered(&mut self, user_data: u64, index: usize): Result<(), RingError> {
         self.check_registered_slot(index)?
-        self.queue(user_data, 3, index as i32, 1)
+        self.queue(user_data, 3, index as i32, FLAG_FIXED_FILE)
     }
 
     /// Register owned initialized buffers. Linux pins the allocations until
@@ -2450,6 +2560,7 @@ priv fn ring_io(why: RingError): IoError {
         RingError.Unsupported => IoErrorKind.Unsupported,
         RingError.Blocked => IoErrorKind.PermissionDenied,
         RingError.NoPending
+            | RingError.NoStaged
             | RingError.NotOutstanding
             | RingError.CancellationPending
             | RingError.BadRange => IoErrorKind.InvalidInput,
@@ -3795,5 +3906,172 @@ test "live Linux io_uring eventfd wait_async parks the only worker for other tas
             client.join()
         }
         server.join()
+    }
+}
+
+c {
+    priv fn bind(fd: i32, address: CPtr<LinuxSockAddrV6>, length: u32): i32
+    priv fn getsockname(fd: i32, address: CPtr<LinuxSockAddrV6>, length: CPtr<u32>): i32
+    priv fn listen(fd: i32, backlog: i32): i32
+}
+
+priv fn ipv6_loopback_listener(): Result<Option<(Descriptor, u16)>, RingError> {
+    if os == Os.Linux {
+        let value = unsafe { socket(10, 1 | 0x80800, 6) }
+        if value < 0 {
+            let code = errno()
+            return if code == 97 || code == 93 { Result.Ok(Option.None) } else { Result.Err(RingError.Kernel(code)) }
+        }
+        let owner = Descriptor { value }
+        let mut address = LinuxSockAddrV6 {
+            family: 10,
+            port: [0; 2],
+            flow: 0,
+            address: net.Ipv6Addr.parse("::1").unwrap().octets(),
+            scope: 0,
+        }
+        let mut length: u32 = LinuxSockAddrV6.size() as u32
+        if unsafe { bind(value, (&address) as CPtr<LinuxSockAddrV6>, length) } < 0 {
+            let code = errno()
+            return if code == 99 { Result.Ok(Option.None) } else { Result.Err(RingError.Kernel(code)) }
+        }
+        if unsafe { listen(value, 4) } < 0
+            || unsafe { getsockname(value, (&mut address) as CPtr<LinuxSockAddrV6>, (&mut length) as CPtr<u32>) } < 0 {
+            return Result.Err(RingError.Kernel(errno()))
+        }
+        let port = ((address.port[0] as u16) << 8) | address.port[1] as u16
+        Result.Ok(Option.Some((owner, port)))
+    } else {
+        Result.Ok(Option.None)
+    }
+}
+
+priv fn accept_v6_for_test(listener: &Descriptor): Result<TcpStream> {
+    if os == Os.Linux {
+        let _ = wait_ready(listener.value as i64, Interest.Readable, Option.Some(Duration.from_secs(1)))?
+        let fd = unsafe { accept4(listener.value, CPtr.null(), CPtr.null(), 0x80800) }
+        assert(fd >= 0)?
+        Result.Ok(unsafe { TcpStream.adopt_linux_connected(fd as i64) }?)
+    } else {
+        panic("test-only IPv6 listener is Linux-only")
+    }
+}
+
+test "io_uring CONNECT encodes IPv6 and returns an owned TCP stream usable for data" {
+    if os == Os.Linux {
+        let (listener, port) = match ipv6_loopback_listener()? {
+            Option.Some(open) => open,
+            Option.None => {
+                println("SKIP Linux CONNECT IPv6 fixture: no IPv6 loopback")
+                return Result.Ok(())
+            }
+        }
+        let mut ring = test_ring()
+        let address = net.Ipv6Addr.parse("::1").unwrap()
+        ring.connect_tcp_v6(247, address, port)?
+        let entry = unsafe { *(ring.entries.pointer as CPtr<Sqe>) }
+        assert_eq((entry.opcode, entry.offset, entry.length), (16, 28, 0))?
+        let native = unsafe { entry.address as usize as CPtr<LinuxSockAddrV6> }
+        assert_eq(net.Ipv6Addr.new(unsafe { (*native).address }), address)?
+        assert_eq(unsafe { ((*native).family, (*native).scope, (*native).flow) }, (10, 0, 0))?
+        let result = unsafe { connect(entry.fd, native as CPtr<LinuxSockAddrV4>, entry.offset as u32) }
+        assert(result == 0 || errno() == 115)?
+        let mut server = accept_v6_for_test(&listener)?
+        complete_mock(&ring, 0, 247, 0)
+        let mut client = ring.pop()?.unwrap().stream.unwrap()
+        client.write_all("v6".as_bytes())?
+        let mut bytes = List<u8>.new()
+        server.read_exact(&mut bytes, 2)?
+        assert_eq(bytes.to_text()?.as_str(), "v6")?
+    }
+}
+
+test "live Linux io_uring CONNECT reaches an IPv6 loopback TCP listener" {
+    if os == Os.Linux {
+        let mut ring = match Ring.new(8) {
+            Result.Ok(open) => open,
+            Result.Err(RingError.Blocked | RingError.Unsupported) => {
+                println("SKIP live io_uring IPv6 connect: kernel or sandbox policy")
+                return Result.Ok(())
+            }
+            Result.Err(reason) => panic(format("{reason}").as_str()),
+        }
+        let supported = ring.probe()?
+        if !supported.contains(&(16 as u8)) {
+            println("SKIP live io_uring IPv6 connect: kernel opcode missing")
+            return Result.Ok(())
+        }
+        let (listener, port) = match ipv6_loopback_listener()? {
+            Option.Some(open) => open,
+            Option.None => {
+                println("SKIP live io_uring IPv6 connect: no IPv6 loopback")
+                return Result.Ok(())
+            }
+        }
+        ring.connect_tcp_v6(248, net.Ipv6Addr.parse("::1").unwrap(), port)?
+        let connected = ring.wait_timeout(Option.Some(Duration.from_secs(1)))?
+        assert_eq(connected.io_result()?, 0)?
+        let mut client = connected.stream.unwrap()
+        let mut server = accept_v6_for_test(&listener)?
+        client.write_all("ok".as_bytes())?
+        let mut bytes = List<u8>.new()
+        server.read_exact(&mut bytes, 2)?
+        assert_eq(bytes.to_text()?.as_str(), "ok")?
+    }
+}
+
+test "io_uring typed batch flags change only the last private submission" {
+    if os == Os.Linux {
+        let mut ring = test_ring()
+        assert(ring.link_last().err() == Option.Some(RingError.NoStaged))?
+        ring.stat_path(254, "not-present", false)?
+        ring.link_last()?
+        ring.nop(255)?
+        ring.drain_last()?
+        let (first, second) = unsafe {
+            let entries = ring.entries.pointer as CPtr<Sqe>
+            (*entries, *(entries + 1))
+        }
+        assert_eq((first.flags, second.flags), (FLAG_IO_LINK, FLAG_IO_DRAIN))?
+        unsafe { __atomic_store_u32(word(ring.sq.pointer, ring.settings.sq.tail), 2) }
+        assert(ring.drain_last().err() == Option.Some(RingError.NoStaged))?
+        complete_mock(&ring, 0, 254, -2)
+        complete_mock(&ring, 1, 255, -125)
+        let _ = ring.pop()?.unwrap()
+        let _ = ring.pop()?.unwrap()
+        unsafe { ring.submit_raw(Sqe.new(0, 256)) }?
+        assert(ring.link_last().err() == Option.Some(RingError.BadRange))?
+    }
+}
+
+test "live Linux io_uring typed link cancels its successor and drain waits for both" {
+    if os == Os.Linux {
+        let mut ring = match Ring.new(8) {
+            Result.Ok(open) => open,
+            Result.Err(RingError.Blocked | RingError.Unsupported) => {
+                println("SKIP live io_uring typed link/drain: kernel or sandbox policy")
+                return Result.Ok(())
+            }
+            Result.Err(why) => panic(format("{why}").as_str()),
+        }
+        if !ring.probe()?.contains(&(18 as u8)) {
+            println("SKIP live io_uring typed link/drain: OPENAT is unavailable")
+            return Result.Ok(())
+        }
+        let temp = tempfile.TempDir.new()?
+        let missing = temp.join("not-present")
+        ring.open_path(257, missing.as_str(), OpenMode.ReadOnly)?
+        ring.link_last()?
+        ring.nop(258)?
+        ring.nop(259)?
+        ring.drain_last()?
+        let deadline = Option.Some(Duration.from_secs(1))
+        let first = ring.wait_timeout(deadline)?
+        let second = ring.wait_timeout(deadline)?
+        let third = ring.wait_timeout(deadline)?
+        let (failed, cancelled) = if first.user_data == 257 { (first, second) } else { (second, first) }
+        assert_eq((failed.user_data, failed.result), (257, -2))?
+        assert_eq((cancelled.user_data, cancelled.result), (258, -125))?
+        assert_eq((third.user_data, third.result), (259, 0))?
     }
 }

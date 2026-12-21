@@ -31,9 +31,13 @@ Stage 3 issue #1354. This describes the `affinity` package and its scheduler int
   multiple groups is rejected. Legacy process-wide queries report
   unsupported for multi-group processes. NUMA nodes include all processors
   when Windows exports the group-aware node mask API. Older versions only
-  report the group returned by the legacy query. Windows does not expose a
-  distance matrix through these APIs; its allocator is advisory preferred-node
-  allocation, not strict binding.
+  report the group returned by the legacy query. An optional ACPI SLIT
+  firmware snapshot provides directional distances in returned node order
+  only when at most 1,024 localities have a valid table and every reported
+  node maps to exactly one proximity domain. Missing, duplicate, malformed,
+  or ambiguous firmware data leaves each distance row empty. These distances
+  are firmware estimates, not measured latencies. Windows allocation is
+  advisory preferred-node allocation, not strict binding.
 - **AF6. macOS behavior.** Exposes a synthetic one-node topology and a
   thread affinity-tag hint. It does not expose hard affinity.
 - **AF7. Scheduler workers.** Linux and Win64 accept `pin_scheduler_workers`
@@ -56,8 +60,9 @@ Stage 3 issue #1354. This describes the `affinity` package and its scheduler int
   native identifier is exposed. Windows queries report the primary
   processor group, and setting affinity restricts the thread to one
   group; Linux may intersect it with the allowed CPUs.
-- **AF9. Not shipped.** Windows interleave/distance parity and macOS hard
-  affinity are not supplied.
+- **AF9. Not shipped.** Windows interleaved allocations and macOS hard
+  affinity are not supplied. Windows distances require usable firmware and
+  are never fabricated.
 
 Verification: `carrot test packages/affinity` runs the sparse-mask fixtures and
 checks actual pinning and restoration on the calling Linux test thread.

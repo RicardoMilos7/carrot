@@ -14,7 +14,9 @@ select it as the I/O backend.
   file. Unpublished entries are not visible to Linux. An explicit submission
   publishes and consumes as many entries as the kernel reports. Duplicate
   outstanding user IDs and queue overflow are rejected. Completion returns
-  the file after the kernel no longer needs it.
+  the file after the kernel no longer needs it. A caller may mark its
+  last private typed request for linking or draining, without ever
+  writing the fields of a published entry.
 - **UR3. Waiting.** Pop is nonblocking. Tasks and outside threads can wait on
   completion-descriptor readiness through the standard reactor with an
   optional timeout. An owned nonblocking eventfd can provide a separate
@@ -63,8 +65,8 @@ select it as the I/O backend.
   single-shot accept owns its listener and returns it regardless of outcome,
   together with a nonblocking, close-on-exec stream on success. The numeric
   result does not convey ownership. Drop drains published accepts and closes
-  any unclaimed stream. An IPv4 TCP connect owns its socket and native
-  endpoint until completion, closing the socket on failure and returning
+  any unclaimed stream. A numeric IPv4 or IPv6 TCP connect owns its
+  socket and native endpoint until completion, closing the socket on failure and returning
   a nonblocking, close-on-exec stream only on success. A
   relative kernel timeout and a timer linked to the preceding private
   SQE both own their timespec through completion or drain. Failed link

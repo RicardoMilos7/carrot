@@ -2057,6 +2057,9 @@ priv unsafe fn flush_gatt_events(worker: &GattWorker): Result<(), BluetoothError
             if (*context).state == -1 {
                 return Result.Err(BluetoothError.Limit)
             }
+            if (*context).state != 5 {
+                return Result.Err(unavailable("CoreBluetooth adapter changed state during the GATT session"))
+            }
             return Result.Ok(())
         }
         let retained = scoped(objc, raw, "release")
@@ -2263,6 +2266,9 @@ priv unsafe fn connection_worker(
     let mut is_terminal = false
     let initial = command_for(CONNECT, 0, Option.Some(id), List.new(), false)
     let _ = exchange_gatt(&mut worker, &initial, &mut is_terminal)?
+    if is_terminal {
+        return Result.Err(unavailable("CoreBluetooth disconnected during startup"))
+    }
     let _ = output.try_send(CoreBluetoothEvent.Connected)
     let _ = ready.try_send(Result.Ok(()))
     ready.close()

@@ -11,7 +11,9 @@ The portable `CoreSet` represents up to 4,096 CPUs and parses Linux range lists.
 A task can migrate between native threads: pinning is a thread operation only.
 Win64 supports current-thread processor groups, current CPU/node samples,
 multi-group NUMA node masks on current Windows (legacy single-group node
-masks on older Windows), and single-group process masks. macOS
+masks on older Windows), and single-group process masks. Windows distance
+rows are available only when a valid ACPI SLIT firmware table maps
+unambiguously to every reported node; missing or ambiguous rows stay empty. macOS
 returns one synthetic node and offers the native affinity-tag hint, not
 hard pinning.
 
