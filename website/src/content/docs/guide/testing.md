@@ -201,3 +201,34 @@ Use `#[values(...)]` on parameters for Cartesian matrices, `#[cases_from("cases.
   `#[deterministic]` + `--explore N`, `#[should_not_compile(code: "...")]`, `// Output:` / `// Unordered output:`
   in doc tests, and `carrot test --mutate` (with `#[no_mutate]` and `--mutate-baseline`).
 
+
+
+### Generate nested inputs
+
+Reflected structs can contain built-in arbitrary values such as `Option<String>`.
+`List<i32>` and `List<String>` generate and shrink automatically.
+For another element type, use `arbitrary_list` in your generator and
+`shrink_list` in your shrinker. List elements must implement `Clone` for
+shrinking so the candidates can preserve the unchanged entries.
+
+```carrot
+use std.testing.Arbitrary
+
+struct Labels : Arbitrary, Clone, Debug {
+    names: List<String>,
+    fallback: Option<String>,
+}
+
+#[property(cases: 32)]
+test "label inputs stay within the default generator bounds" (labels: Labels) {
+    assert(labels.names.len() <= 12)?
+    if let Option.Some(text) = labels.fallback {
+        assert(text.len() <= 16)?
+    }
+}
+```
+
+On failure, the runner tries shorter lists and simpler values. An option can
+shrink to `None`; a result keeps its `Ok` or `Err` branch. String prefixes end
+at a Unicode character boundary. Replay the printed seed with `--seed`, or
+keep a failing seed in the test's `regressions/` directory.

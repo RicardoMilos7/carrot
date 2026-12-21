@@ -570,12 +570,21 @@ example is an ordinary program with no dispatcher to return an error.
   `arbitrary` and `shrink` implementations. `struct T : Arbitrary, Clone, Debug` and
   `enum T : Arbitrary, Clone, Debug` derive the generator through field and variant reflection. Their default
   shrinker tries one field at a time in declaration order, keeping the other fields and, for enums, the variant.
+  `List<i32>` and `List<String>` have automatic instances. Other element
+  types work through `arbitrary_list` and `shrink_list`, with `Clone`
+  required for the latter. Option shrinking tries `None` first; result
+  shrinking keeps its branch. List shrinking tries empty, then individual
+  removals and smaller elements, with a bounded candidate count. Lists longer
+  than the built-in generator produces also try a prefix containing half the elements.
+  String candidates end on Unicode scalar boundaries.
   Override `shrink` for types with application-specific invariants. The property runner reports a failing case
   seed and a greedily reduced counterexample. It replays seeds saved in the source file's
   sibling `regressions/` directory before trying new cases, even when the run's `--seed` changes.
   Case seed arithmetic wraps over the full `u64` range. Regression files accept zero and ignore lines
   that do not contain a valid unsigned decimal seed.
-  `tests/m10_test_runner/property_derived.ct` exercises reflection; `carrot_test_driver check_testing_features`
+  `tests/m10_test_runner/property_derived.ct` exercises reflection and
+  `tests/m10_test_runner/property_collections.ct` checks nested collections,
+  deterministic replay and Unicode shrinking; `carrot_test_driver check_testing_features`
   checks a failing shrink and regression replay.
 - **Virtual time & deterministic exploration (#1224):** `#[virtual_time]` enabling instant virtual `Instant.now()` / `sleep` and `testing.advance(d)`; `#[deterministic(seed: n)]` with `--explore N`.
 - **Compile-fail tests (#1225):** `#[should_not_compile(code: "...", message: "...")]` checked independently via the compiler front end without breaking other tests.

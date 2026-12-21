@@ -95,7 +95,7 @@ every native backend or every proposed extension is complete.
 | #554 | `email` | MIME, implicit TLS and STARTTLS, SMTP auth on loopback, and bounded modern RFC 5322 mailbox and group parsing. Includes typed threading and Reply-To headers. Obsolete routes and raw folded input are rejected. |
 | #555 | `mqtt` | MQTT 3.1.1/5, QoS flows and local TCP, TLS, WS and verified WSS fixtures. Caller-owned checkpoints restore validated in-flight state across restarts, including MQTT 5 request/reply, Will, subscription metadata, and broker-assigned client IDs. |
 | #603 | `db`, `examples/db-migrate` | Typed queries, row decoding, versioned migrations, deterministic snapshots, and compile-time SQL name checking. Aliased joins, bound ON predicates, and portable BETWEEN/IN/LIKE name checks. SQLite is fixture-verified end to end. |
-| #608 | `std.testing`, `test_support` | Reflected input shrinking, full-width saved seed replay, exact model trace replay, and bounded stateful reduction. |
+| #608 | `std.testing`, `test_support` | Reflected input shrinking, full-width saved seed replay, custom typed-list helpers and Unicode-safe shrinking, exact model trace replay, and bounded stateful reduction. |
 | #610 | `test_support`, existing snapshot runner | Structured JSON and YAML redaction with file/inline, review and CI modes. |
 | #612 | `tests/stage3_formats` | Structured JSON/TOML/YAML/XML/CSV/INI/CBOR/MessagePack/Bincode round trips; normal tests replay bounded independently written byte fixtures. Scheduled instrumentation is Linux-only and targets structured values. |
 | #614 | `httpmock` | Request matching, exact counts, explicitly forbidden requests, and binary fixtures with atomic no-clobber saves. |
