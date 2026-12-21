@@ -1,0 +1,221 @@
+//! SI quantities. The exponents of length, time and mass are part of the type.
+
+priv use std.fmt.{Display, Formatter}
+
+struct Quantity<const L: i32, const T: i32, const M: i32> : Copy, Clone, Eq, Debug {
+    priv value: f64,
+}
+
+type Length = Quantity<1, 0, 0>
+type Time = Quantity<0, 1, 0>
+type Mass = Quantity<0, 0, 1>
+type Area = Quantity<2, 0, 0>
+type Volume = Quantity<3, 0, 0>
+type Speed = Quantity<1, -1, 0>
+type Acceleration = Quantity<1, -2, 0>
+type Force = Quantity<1, -2, 1>
+type Energy = Quantity<2, -2, 1>
+type Scalar = Quantity<0, 0, 0>
+
+error enum QuantityError : Eq, Debug {
+    Number "invalid or nonfinite quantity",
+    Unit "unexpected or missing unit suffix",
+}
+
+Quantity<L, T, M> {
+    /// Construct a quantity in coherent SI units.
+    fn si(value: f64): Quantity<L, T, M> {
+        Quantity { value }
+    }
+
+    fn as_si(&self): f64 {
+        self.value
+    }
+
+    fn scale(&self, factor: f64): Quantity<L, T, M> {
+        Quantity { value: self.value * factor }
+    }
+
+    /// Parse the canonical Display spelling for these exponents.
+    fn parse(text: str): Result<Quantity<L, T, M>, QuantityError> {
+        parse_suffix<L, T, M>(text, si_suffix<L, T, M>().as_str(), 1.0)
+    }
+}
+
+Quantity<L, T, M> : Add {
+    fn add(&self, rhs: &Quantity<L, T, M>): Quantity<L, T, M> {
+        Quantity { value: self.value + rhs.value }
+    }
+}
+
+Quantity<L, T, M> : Sub {
+    fn sub(&self, rhs: &Quantity<L, T, M>): Quantity<L, T, M> {
+        Quantity { value: self.value - rhs.value }
+    }
+}
+
+Quantity<L, T, M> : Ord {
+    fn lt(&self, rhs: &Quantity<L, T, M>): bool {
+        self.value < rhs.value
+    }
+
+    fn le(&self, rhs: &Quantity<L, T, M>): bool {
+        self.value <= rhs.value
+    }
+
+    fn gt(&self, rhs: &Quantity<L, T, M>): bool {
+        self.value > rhs.value
+    }
+
+    fn ge(&self, rhs: &Quantity<L, T, M>): bool {
+        self.value >= rhs.value
+    }
+}
+
+Quantity<L, T, M> : Display {
+    fn fmt(&self, out: &mut Formatter) {
+        let suffix = si_suffix<L, T, M>()
+        out.write_str(format("{}", self.value).as_str())
+        if !suffix.is_empty() {
+            out.write_str(" ")
+            out.write_str(suffix.as_str())
+        }
+    }
+}
+
+priv fn append_dimension(terms: &mut String, symbol: str, exponent: i32) {
+    if exponent == 0 {
+        return
+    }
+    if !terms.is_empty() {
+        terms.push('*')
+    }
+    terms.push_str(symbol)
+    if exponent != 1 {
+        terms.push_str(format("^{}", exponent).as_str())
+    }
+}
+
+priv fn si_suffix<const L: i32, const T: i32, const M: i32>(): String {
+    if L == 1 && T == -1 && M == 0 {
+        return "m/s".to_string()
+    }
+    if L == 1 && T == -2 && M == 0 {
+        return "m/s^2".to_string()
+    }
+    if L == 1 && T == -2 && M == 1 {
+        return "N".to_string()
+    }
+    if L == 2 && T == -2 && M == 1 {
+        return "J".to_string()
+    }
+    let mut suffix = String.new()
+    append_dimension(&mut suffix, "kg", M)
+    append_dimension(&mut suffix, "m", L)
+    append_dimension(&mut suffix, "s", T)
+    suffix
+}
+
+priv fn parse_suffix<const L: i32, const T: i32, const M: i32>(
+    text: str,
+    suffix: str,
+    scale: f64,
+): Result<Quantity<L, T, M>, QuantityError> {
+    let source = text.trim()
+    let mut number = source
+    if !suffix.is_empty() {
+        if source.len() <= suffix.len() || !source.ends_with(suffix) {
+            return Result.Err(QuantityError.Unit)
+        }
+        let end = source.len() - suffix.len()
+        if source.as_bytes()[end - 1] != 32 {
+            return Result.Err(QuantityError.Unit)
+        }
+        number = source[0..end].trim()
+    }
+    let parsed = f64.parse(number).map_err(|_| QuantityError.Number)? * scale
+    if !parsed.is_finite() {
+        return Result.Err(QuantityError.Number)
+    }
+    Result.Ok(Quantity { value: parsed })
+}
+
+/// Operators are same-type in Carrot; multiplication adds exponent triples explicitly.
+fn product<const L: i32, const T: i32, const M: i32, const X: i32, const Y: i32, const Z: i32>(
+    a: Quantity<L, T, M>,
+    b: Quantity<X, Y, Z>,
+): Quantity<{ L + X }, { T + Y }, { M + Z }> {
+    Quantity { value: a.value * b.value }
+}
+
+/// Division subtracts exponent triples. Numeric behavior is IEEE-754.
+fn quotient<const L: i32, const T: i32, const M: i32, const X: i32, const Y: i32, const Z: i32>(
+    a: Quantity<L, T, M>,
+    b: Quantity<X, Y, Z>,
+): Quantity<{ L - X }, { T - Y }, { M - Z }> {
+    Quantity { value: a.value / b.value }
+}
+
+fn meters(value: f64): Length {
+    Length.si(value)
+}
+fn kilometers(value: f64): Length {
+    Length.si(value * 1000.0)
+}
+fn seconds(value: f64): Time {
+    Time.si(value)
+}
+fn minutes(value: f64): Time {
+    Time.si(value * 60.0)
+}
+fn kilograms(value: f64): Mass {
+    Mass.si(value)
+}
+fn grams(value: f64): Mass {
+    Mass.si(value / 1000.0)
+}
+
+fn parse_length(text: str): Result<Length, QuantityError> {
+    if text.trim().ends_with("km") {
+        return parse_suffix<1, 0, 0>(text, "km", 1000.0)
+    }
+    Length.parse(text)
+}
+
+fn parse_time(text: str): Result<Time, QuantityError> {
+    if text.trim().ends_with("min") {
+        return parse_suffix<0, 1, 0>(text, "min", 60.0)
+    }
+    Time.parse(text)
+}
+
+fn parse_mass(text: str): Result<Mass, QuantityError> {
+    if !text.trim().ends_with("kg") && text.trim().ends_with("g") {
+        return parse_suffix<0, 0, 1>(text, "g", 0.001)
+    }
+    Mass.parse(text)
+}
+
+test "SI scales, typed dimensions and canonical round trips" {
+    assert_eq((kilometers(1.0) + meters(123.0)).as_si(), 1123.0)?
+    assert(seconds(59.0) < minutes(1.0))?
+    assert_eq((kilograms(1.0) - grams(250.0)).as_si(), 0.75)?
+    assert_eq(parse_length("12 km").unwrap().as_si(), 12000.0)?
+    assert_eq(parse_time(" 2 min ").unwrap().as_si(), 120.0)?
+    assert_eq(parse_mass("250 g").unwrap().as_si(), 0.25)?
+    let velocity: Speed = quotient(meters(10.0), seconds(2.0))
+    let acceleration: Acceleration = quotient(velocity, seconds(2.0))
+    let force: Force = product(kilograms(3.0), acceleration)
+    let energy: Energy = product(force, meters(4.0))
+    let spelling = format("{}", energy)
+    assert_eq(spelling.as_str(), "30 J")?
+    assert_eq(Energy.parse(spelling.as_str()).unwrap().as_si(), 30.0)?
+    let area: Area = product(meters(3.0), meters(4.0))
+    assert_eq(format("{}", area).as_str(), "12 m^2")?
+    assert_eq(Area.parse("12 m^2").unwrap().as_si(), 12.0)?
+    assert(parse_length("1 s").is_err())?
+    assert(parse_length("1m").is_err())?
+    assert(parse_time("NaN s").is_err())?
+    assert(parse_mass("g").is_err())?
+    assert(parse_mass("1e309 kg").is_err())?
+}
