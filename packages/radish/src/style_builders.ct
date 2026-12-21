@@ -28,11 +28,15 @@ Style {
     /// ```
     /// # use fonts.SansWeight
     /// # use radish.Style
-    /// assert_eq(Style.new().font_weight(SansWeight.SemiBold).weight, Option.Some(SansWeight.SemiBold))
+    /// assert_eq(Style.new().font_weight(SansWeight.SemiBold).sans_weight(), Option.Some(SansWeight.SemiBold))
     /// ```
     fn font_weight(self, weight: SansWeight): Style {
         let mut out = self
-        out.weight = Option.Some(weight)
+        out.weight = match weight {
+            SansWeight.Regular => 1,
+            SansWeight.Medium => 2,
+            SansWeight.SemiBold => 3,
+        }
         out
     }
 

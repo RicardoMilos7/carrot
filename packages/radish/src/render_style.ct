@@ -43,9 +43,12 @@ struct Style : Copy, Clone, Debug {
     /// Radius and font size in logical pixels; zero font size means inherit.
     radius: Option<f64>,
     font_size: f64,
-    /// The Carrot Sans weight of the label. None uses Medium for buttons and choices, as
-    /// shadcn/ui does, and Regular for other text. Carrot Mono and system faces ignore it.
-    weight: Option<SansWeight>,
+    /// The Carrot Sans weight of the label: 1 Regular, 2 Medium, 3 SemiBold, and zero inherits
+    /// (Medium for buttons and choices, as shadcn/ui does, and Regular for other text). Set it with
+    /// `font_weight` and read it with `sans_weight`. It is one byte rather than an `Option` so every
+    /// element stays small when it is passed by value (a WebAssembly function takes at most 1000
+    /// parameters). Carrot Mono and system faces ignore it.
+    weight: u8,
 }
 
 Style {
@@ -65,7 +68,7 @@ Style {
             disabled: Option.None,
             radius: Option.None,
             font_size: 0.0,
-            weight: Option.None,
+            weight: 0,
         }
     }
 
@@ -405,8 +408,25 @@ Style {
     /// assert_eq(Style.new().text_weight(Kind.Button), SansWeight.Medium)
     /// assert_eq(Style.new().text_weight(Kind.Input), SansWeight.Regular)
     /// ```
+    /// The explicit Carrot Sans weight, or None when the label inherits it.
+    ///
+    /// ```
+    /// # use fonts.SansWeight
+    /// # use radish.Style
+    /// assert_eq(Style.new().font_weight(SansWeight.SemiBold).sans_weight(), Option.Some(SansWeight.SemiBold))
+    /// assert(Style.new().sans_weight().is_none())
+    /// ```
+    fn sans_weight(&self): Option<SansWeight> {
+        match self.weight {
+            1 => Option.Some(SansWeight.Regular),
+            2 => Option.Some(SansWeight.Medium),
+            3 => Option.Some(SansWeight.SemiBold),
+            _ => Option.None,
+        }
+    }
+
     fn text_weight(&self, kind: Kind): SansWeight {
-        if let Option.Some(weight) = self.weight {
+        if let Option.Some(weight) = self.sans_weight() {
             return weight
         }
         match kind {

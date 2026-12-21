@@ -66,7 +66,7 @@ enum BadgeVariant : Copy, Clone, Eq, Debug {
 fn badge<M>(label: str, variant: BadgeVariant = BadgeVariant.Default): Element<M> {
     let mut out = Element<M>.new(Kind.Text, label)
     out.style.font_size = 12.0
-    out.style.weight = Option.Some(SansWeight.Medium)
+    out.style = out.style.font_weight(SansWeight.Medium)
     let code: u32 = match variant {
         BadgeVariant.Default => 1,
         BadgeVariant.Secondary => 2,
