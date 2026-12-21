@@ -40,3 +40,27 @@ that platform.
   fixture build; no release was triggered. CTLIB improvements in
   [the benchmark notes](compiler-performance-ctlib.md) measure the write
   phase and its peak memory, not total build time.
+
+## Subissue map
+
+This map records where each in-scope issue is covered. It is not a claim that
+every native backend or every proposed extension is complete.
+
+| Issue | Package or fixture | What to verify |
+| --- | --- | --- |
+| #554 | `email` | MIME, implicit TLS and STARTTLS, and SMTP auth on loopback; legacy address groups remain unsupported. |
+| #555 | `mqtt` | MQTT 3.1.1/5, QoS flows and local TCP/TLS/WebSocket fixtures; sessions are in memory and WebSocket-over-TLS remains unavailable. |
+| #603 | `db`, `examples/db-migrate` | Existing typed queries, row decoding and versioned migrations; raw SQL schema snapshots are a later step. |
+| #608 | `std.testing`, `test_support` | Reflected input shrinking, saved seed replay, and model traces. |
+| #610 | `test_support`, existing snapshot runner | Structured JSON redaction and YAML projection use the existing file/inline, review and CI modes. |
+| #612 | `tests/stage3_formats` | Representative typed JSON/TOML/CBOR/MessagePack round trips; scheduled instrumentation is Linux-only and does not cover every parser. |
+| #614 | `httpmock` | Local request matching, count expectations, and binary fixtures. |
+| #629 | `math.signal` | Stable statistics and mixed-radix/transforms against an independent fixture. |
+| #1296–#1301 | `raylib`, `sdl3`, `miniaudio`, `box2d`, `lua`, `glfw` | Native ownership and selected headless fixtures; check each package's README for missing APIs, actual desktop-device runs, and version requirements. |
+| #1302–#1308 | `units`, `geometry`, `graph`, `dataframe`, `probabilistic`, `charts`, `cron` | Known-answer fixtures, dimension compile errors, stable SVG/CSV, and DST/fake-clock tests. |
+| #1310–#1313 | `geo`, `jsonrpc`, `state_machine`, `color` | Geographic projections, typed transitions and escaped DOT, color conversions, and RPC framing; JSON-RPC batches remain unsupported. |
+| #1344–#1347 | `iouring`, `usb`, `bluetooth`, `serial` | Native Linux support varies by device/transport; see the per-package specs and fixtures. BlueZ is Linux-only; USB hotplug and isochronous support are not covered. |
+| #1349 | `cpu` | OS-sourced feature/topology records; native CPUID/XGETBV and some OS identity features remain open. |
+| #1352 | `blas` | Checked BLAS/LAPACK and Linux Netlib fixtures; borrowed views and other vendor/runtime verification are not complete. |
+| #1353 | `zerocopy` | Linux native sendfile and copy range plus portable fallback; native Windows/macOS transfer, splice/tee and cloning are not covered. |
+| #1354 | `affinity` | Linux pinning and NUMA placement, Windows group and macOS hint APIs; scheduler-worker policy remains open. |
