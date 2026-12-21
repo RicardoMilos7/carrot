@@ -132,6 +132,39 @@ fn main() {
 }
 ```
 
+## Sort and group by several columns
+
+Use `SortKey` to specify which columns break ties, the direction of each key,
+and where nulls appear. Group on a combination of integer, boolean, or text
+columns with `group_by_columns`. Group order follows the first matching input row.
+
+```carrot
+use dataframe.{Aggregate, ColumnSpec, Dtype, Measure, SortKey, from_csv}
+
+fn main(): Result<()> {
+    let schema = [
+        ColumnSpec.new("region", Dtype.Text),
+        ColumnSpec.new("year", Dtype.Int),
+        ColumnSpec.new("units", Dtype.Int),
+    ]
+    let sales = from_csv("region,year,units
+north,2024,2
+north,2025,3
+north,2025,5
+", schema[0..3])?
+    let keys = ["region".to_string(), "year".to_string()]
+    let totals = [Measure.new("units", Aggregate.Sum, "total")]
+    let grouped = sales.group_by_columns(keys[0..2], totals[0..1])?
+    let order = [SortKey.new("region"), SortKey.new("year", descending: true)]
+    let report = grouped.sorted_by(order[0..2])?
+    assert_eq(report.to_csv()?.as_str(), "region,year,total
+north,2025,8
+north,2024,2
+")
+    Result.Ok(())
+}
+```
+
 ## Keep empty text distinct from missing data
 
 For a single-column dataframe, use `blank_single_nulls: true` when you control
@@ -147,6 +180,50 @@ fn main(): Result<()> {
     let table = from_csv(source, schema[0..1], blank_single_nulls: true)?
     assert_eq(table.len(), 2)
     assert_eq(table.to_csv(blank_single_nulls: true)?.as_str(), source)
+    Result.Ok(())
+}
+```
+
+## Query several nearby shapes or points
+
+Use `geometry.KdTree` or `geometry.Quadtree` for points, and
+`geometry.RTree` for rectangles. Pass a point and a count to `nearest_k`
+to get nearby entries in distance order; smaller IDs come first when
+distances tie. For rectangles, distance is zero when the point is
+inside, and otherwise measures to the nearest edge or corner.
+
+```carrot
+use geometry.{KdTree, Point2}
+
+fn main() {
+    let mut places = KdTree.new()
+    assert(places.insert(11, Point2.new(-1.0, 0.0)))
+    assert(places.insert(3, Point2.new(1.0, 0.0)))
+    assert(places.insert(19, Point2.new(0.0, 4.0)))
+    let neighbors = places.nearest_k(Point2.new(0.0, 0.0), 2)
+    assert_eq(neighbors[0].id, 3)
+    assert_eq(neighbors[1].id, 11)
+}
+```
+
+## Put nearby geographic locations on one UTM grid
+
+`geo.utm` automatically chooses a zone. For nearby locations across a
+zone boundary, call `geo.utm_in_zone` with the same zone for both rather
+than subtracting eastings from different grids. Use this for points in the
+same hemisphere. The selected zone must be close enough that both points
+fit the package's UTM domain; faraway selections return a projection error.
+
+```carrot
+use geo.{Coordinate, utm, utm_in_zone}
+
+fn main(): Result<()> {
+    let west = Coordinate.new(50.0, -0.2)?
+    let east = Coordinate.new(50.0, 0.2)?
+    let zone = utm(east)?.zone
+    let a = utm_in_zone(west, zone)?
+    let b = utm_in_zone(east, zone)?
+    assert((b.east - a.east - 28660.013).abs() < 0.02)
     Result.Ok(())
 }
 ```
@@ -196,7 +273,10 @@ factorization, QR, least squares, eigenvalues, and thin SVD, such as
 `gesv_view`, `geqrf_view`, and `gesdd_view`. On Linux, a separate system LAPACKE can
 be used alongside OpenBLAS. Append `_f32` for single precision. A reusable LU factor retains its own
 pivot data: inspect one swap with `pivot(i)` or copy the sequence with
-`pivots()`.
+`pivots()`. Use `inverse_view` when you need the inverse itself in
+caller-owned storage, or `determinant_view` when you no longer need to
+keep the input: it overwrites the logical cells with LU factors. A native
+error can leave those cells partially factored.
 
 ```carrot
 use blas.{Layout, MatrixViewMut, Order}

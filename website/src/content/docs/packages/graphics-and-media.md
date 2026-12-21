@@ -48,6 +48,10 @@ fn main(): Result<()> {
 - [`window_handles`](/api/window_handles/index.html) — pass platform window descriptors between libraries.
   Use `window` if you actually need to create a window, route its events, or obtain a live handle.
 
+For OpenGL, [`glfw`](/api/glfw/index.html) can request an explicit version and
+profile with `create_gl_window`. Query the actual context with `gl_version` and
+use `framebuffer_size` rather than the logical window size for the render target.
+
 For a text interface in a terminal, use [`tui`](/packages/tui/), not the windowing stack.
 
 ## Native libraries and SVG charts
@@ -65,7 +69,12 @@ For a text interface in a terminal, use [`tui`](/packages/tui/), not the windowi
   input on a focused field, set its IME candidate area, and consume typed
   text, composition, wheel, focus, and drawable-size events. In raylib,
   poll button transitions and wheel motion after each frame; you can close
-  and recreate the window without discarding CPU images or audio.
+  and recreate the window without discarding CPU images or audio. Make an owned
+  sound from PCM or a trusted file, use `SoundSettings` for volume, pitch, and
+  pan, and pause or resume with its `SoundId`. Closing audio retires its sounds
+  but does not close the window. Use `Frame.draw_3d` for several models or cubes
+  under one camera, then draw the 2D overlay. The pass restores 2D mode even if
+  a scene draw returns an error.
 
 - [`box2d`](/api/box2d/index.html) owns a physics world and validates body,
   shape, and joint handles. Shapes can filter collision categories or report

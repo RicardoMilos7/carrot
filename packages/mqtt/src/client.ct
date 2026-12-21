@@ -174,9 +174,104 @@ enum Event : Debug {
     Progress,
 }
 
+/// MQTT 5 policy for existing retained publications when subscribing.
+/// ```
+/// # use mqtt
+/// let policy = mqtt.RetainHandling.NewOnly
+/// assert(policy != mqtt.RetainHandling.Never)
+/// ```
+enum RetainHandling : Copy, Clone, Eq, Debug {
+    Always,
+    NewOnly,
+    Never,
+}
+
+/// Optional MQTT 5 subscription controls. The defaults also work in MQTT 3.1.1.
+/// ```
+/// # use mqtt
+/// let mut options = mqtt.SubscribeOptions.new(mqtt.Qos.AtLeastOnce)
+/// options.identifier = Option.Some(17)
+/// options.retain_handling = mqtt.RetainHandling.NewOnly
+/// assert_eq(options.identifier, Option.Some(17))
+/// ```
+struct SubscribeOptions : Copy, Clone, Eq, Debug {
+    qos: Qos,
+    /// Suppress delivery to the same MQTT client ID that published the message.
+    /// This cannot be used with a shared subscription.
+    no_local: bool,
+    /// Keep a forwarded publication's original RETAIN flag, rather than clearing it.
+    retain_as_published: bool,
+    retain_handling: RetainHandling,
+    /// Optional nonzero MQTT 5 subscription identifier, at most 268435455.
+    identifier: Option<usize>,
+}
+
+SubscribeOptions {
+    /// Requests the given QoS with the default MQTT subscription behavior.
+    /// ```
+    /// # use mqtt
+    /// let options = mqtt.SubscribeOptions.new(mqtt.Qos.AtLeastOnce)
+    /// assert_eq(options.retain_handling, mqtt.RetainHandling.Always)
+    /// ```
+    fn new(qos: Qos = Qos.AtMostOnce): SubscribeOptions {
+        SubscribeOptions {
+            qos,
+            no_local: false,
+            retain_as_published: false,
+            retain_handling: RetainHandling.Always,
+            identifier: Option.None,
+        }
+    }
+
+    priv fn bits(&self): u8 {
+        let retain_bits: u8 = match self.retain_handling {
+            RetainHandling.Always => 0,
+            RetainHandling.NewOnly => 16,
+            RetainHandling.Never => 32,
+        }
+        self.qos.bits() |
+            (if self.no_local { 4 } else { 0 }) |
+            (if self.retain_as_published { 8 } else { 0 }) |
+            retain_bits
+    }
+
+    priv fn validate(&self, version: Version, name: str): Result<(), MqttError> {
+        filter(name)?
+        if version != Version.V5 && (self.bits() > 2 || self.identifier.is_some()) {
+            return Result.Err(MqttError.State)
+        }
+        if let Option.Some(id) = self.identifier {
+            if id == 0 || id > 268435455 {
+                return Result.Err(MqttError.Malformed)
+            }
+        }
+        if version == Version.V5 && name.starts_with("$share/") {
+            if self.no_local {
+                return Result.Err(MqttError.State)
+            }
+            // The group name is nonempty and cannot include a wildcard. The
+            // actual filter after the group must also be present.
+            let bytes = name.as_bytes()
+            for i in 7..bytes.len() {
+                if bytes[i] == 35 || bytes[i] == 43 {
+                    return Result.Err(MqttError.Malformed)
+                }
+                if bytes[i] == 47 {
+                    if i == 7 || i + 1 == bytes.len() {
+                        return Result.Err(MqttError.Malformed)
+                    }
+                    return Result.Ok(())
+                }
+            }
+            return Result.Err(MqttError.Malformed)
+        }
+        Result.Ok(())
+    }
+}
+
 priv struct Subscription : Clone {
     filter: String,
-    qos: Qos,
+    options: SubscribeOptions,
 }
 
 priv enum Outbound : Clone {
@@ -351,14 +446,24 @@ priv fn publish_packet(item: &Publish, version: Version, peer_alias: u16, id: u1
     Result.Ok((header, body))
 }
 
-priv fn sub_packet(version: Version, id: u16, filter: str, qos: Option<Qos>): Result<(u8, List<u8>), MqttError> {
+priv fn sub_packet(version: Version, id: u16, filter: str, options: Option<SubscribeOptions>): Result<
+    (u8, List<u8>),
+    MqttError,
+> {
     let mut body = id_body(id)
     if version == Version.V5 {
-        body.push(0)
+        let mut properties = List<u8>.new()
+        if let Option.Some(opts) = options {
+            if let Option.Some(identifier) = opts.identifier {
+                properties.push(11)
+                put_var(&mut properties, identifier)?
+            }
+        }
+        append_props(&mut body, &properties)?
     }
     put_text(&mut body, filter)?
-    if let Option.Some(qos) = qos {
-        body.push(qos.bits())
+    if let Option.Some(options) = options {
+        body.push(options.bits())
         Result.Ok((130, body))
     } else {
         Result.Ok((162, body))
@@ -494,6 +599,38 @@ priv fn read_snapshot_publish(
     )
 }
 
+priv fn write_subscription(out: &mut List<u8>, subscription: &Subscription): Result<(), MqttError> {
+    put_text(out, subscription.filter.as_str())?
+    out.push(subscription.options.bits())
+    put_var(out, subscription.options.identifier.unwrap_or(0))
+}
+
+priv fn read_subscription(p: &mut Parse, schema: u8, version: Version): Result<Subscription, MqttError> {
+    let name = p.text()?
+    let bits = p.u8()?
+    if bits > 63 || (schema < 3 && bits > 2) {
+        return Result.Err(MqttError.Malformed)
+    }
+    let qos = Qos.from_bits(bits & 3)?
+    let retain_handling = match (bits >> 4) & 3 {
+        0 => RetainHandling.Always,
+        1 => RetainHandling.NewOnly,
+        2 => RetainHandling.Never,
+        _ => return Result.Err(MqttError.Malformed),
+    }
+    let id = if schema >= 3 { p.var()? } else { 0 }
+    let identifier: Option<usize> = if id == 0 { Option.None } else { Option.Some(id) }
+    let options = SubscribeOptions {
+        qos,
+        no_local: bits & 4 != 0,
+        retain_as_published: bits & 8 != 0,
+        retain_handling,
+        identifier,
+    }
+    options.validate(version, name.as_str())?
+    Result.Ok(Subscription { filter: name, options })
+}
+
 Client<S> where S: Read + Write {
     /// Creates client state without opening a socket.
     /// ```
@@ -533,7 +670,7 @@ Client<S> where S: Read + Write {
         if broker_scope.len() == 0 || broker_scope.len() > 256 || self.options.client_id.len() == 0 {
             return Result.Err(MqttError.State)
         }
-        let mut out: List<u8> = List.from([67, 77, 81, 2])
+        let mut out: List<u8> = List.from([67, 77, 81, 3])
         out.push(if self.options.version == Version.V5 { 5 } else { 4 })
         put_text(&mut out, broker_scope)?
         put_text(&mut out, self.options.client_id.as_str())?
@@ -548,8 +685,7 @@ Client<S> where S: Read + Write {
                 }
                 Outbound.Subscribe(sub) => {
                     out.push(3)
-                    put_text(&mut out, sub.filter.as_str())?
-                    out.push(sub.qos.bits())
+                    write_subscription(&mut out, &sub)?
                 }
                 Outbound.Unsubscribe(name) => {
                     out.push(4)
@@ -565,8 +701,7 @@ Client<S> where S: Read + Write {
         }
         out.push(self.subscriptions.len() as u8)
         for sub in self.subscriptions.iter() {
-            put_text(&mut out, sub.filter.as_str())?
-            out.push(sub.qos.bits())
+            write_subscription(&mut out, &sub)?
             snapshot_cap(out.len())?
         }
         snapshot_cap(out.len())?
@@ -598,7 +733,7 @@ Client<S> where S: Read + Write {
             return Result.Err(MqttError.Malformed)
         }
         let schema = p.u8()?
-        if schema != 1 && schema != 2 {
+        if schema < 1 || schema > 3 {
             return Result.Err(MqttError.Malformed)
         }
         let version = options.version
@@ -633,12 +768,7 @@ Client<S> where S: Read + Write {
                     }
                     Outbound.Publish(item, kind == 2)
                 }
-                3 => {
-                    let name = p.text()?
-                    filter(name.as_str())?
-                    let qos = Qos.from_bits(p.u8()?)?
-                    Outbound.Subscribe(Subscription { filter: name, qos })
-                }
+                3 => { Outbound.Subscribe(read_subscription(&mut p, schema, version)?) }
                 4 => {
                     let name = p.text()?
                     filter(name.as_str())?
@@ -672,15 +802,13 @@ Client<S> where S: Read + Write {
         }
         let subscription_count = snapshot_count(&mut p)?
         for _ in 0..subscription_count {
-            let name = p.text()?
-            filter(name.as_str())?
+            let restored = read_subscription(&mut p, schema, version)?
             for sub in client.subscriptions.iter() {
-                if sub.filter == name {
+                if sub.filter == restored.filter {
                     return Result.Err(MqttError.Malformed)
                 }
             }
-            let qos = Qos.from_bits(p.u8()?)?
-            client.subscriptions.push(Subscription { filter: name, qos })
+            client.subscriptions.push(restored)
         }
         if p.left() != 0 {
             return Result.Err(MqttError.Malformed)
@@ -805,6 +933,8 @@ Client<S> where S: Read + Write {
                     self.validate_publish_capabilities(&publish)?
                 }
                 publish_count += 1
+            } else if let Outbound.Subscribe(sub) = item.item {
+                self.validate_subscription(sub.filter.as_str(), &sub.options)?
             }
         }
         if publish_count > self.peer.receive_maximum.unwrap_or(u16.MAX) as usize {
@@ -836,7 +966,7 @@ Client<S> where S: Read + Write {
                         self.options.version,
                         item.id,
                         sub.filter.as_str(),
-                        Option.Some(sub.qos),
+                        Option.Some(sub.options),
                     )?
                     self.transmit(header, bytes.as_slice())?
                 }
@@ -866,7 +996,7 @@ Client<S> where S: Read + Write {
                     }
                 }
                 if !pending {
-                    let _ = self.subscribe(sub.filter.as_str(), sub.qos)?
+                    let _ = self.subscribe_with(sub.filter.as_str(), sub.options)?
                 }
             }
         }
@@ -986,16 +1116,46 @@ Client<S> where S: Read + Write {
     /// assert_eq(client.subscribe("sensors/+", mqtt.Qos.AtLeastOnce).unwrap(), 1)
     /// ```
     fn subscribe(&mut self, name: str, qos: Qos = Qos.AtMostOnce): Result<u16, MqttError> {
+        self.subscribe_with(name, SubscribeOptions.new(qos))
+    }
+
+    /// Subscribes with optional MQTT 5 controls and returns the packet ID.
+    /// Check the SUBACK event for the granted QoS or the broker's rejection.
+    /// ```
+    /// # use mqtt
+    /// # use mqtt.Client
+    /// let mut client = Client<Cursor>.new(mqtt.ConnectOptions.new(mqtt.Version.V5, "listener"))
+    /// let mut options = mqtt.SubscribeOptions.new(mqtt.Qos.AtLeastOnce)
+    /// options.identifier = Option.Some(17)
+    /// options.no_local = true
+    /// assert(client.subscribe_with("measurements/+", options).is_err()) // Not connected yet.
+    /// ```
+    fn subscribe_with(&mut self, name: str, options: SubscribeOptions): Result<u16, MqttError> {
         if !self.connected() {
             return Result.Err(MqttError.State)
         }
-        filter(name)?
+        self.validate_subscription(name, &options)?
         let id = self.next_packet_id()?
-        let (header, body) = sub_packet(self.options.version, id, name, Option.Some(qos))?
+        let (header, body) = sub_packet(self.options.version, id, name, Option.Some(options))?
         self.validate_packet_size(body.len())?
-        self.pending.push(Pending { id, item: Outbound.Subscribe(Subscription { filter: name.to_string(), qos }) })
+        self.pending.push(Pending { id, item: Outbound.Subscribe(Subscription { filter: name.to_string(), options }) })
         self.transmit(header, body.as_slice())?
         Result.Ok(id)
+    }
+
+    priv fn validate_subscription(&self, name: str, options: &SubscribeOptions): Result<(), MqttError> {
+        options.validate(self.options.version, name)?
+        if self.options.version == Version.V5 {
+            if (options.identifier.is_some() && !self.peer.subscription_ids_available.unwrap_or(true))
+                || (name.starts_with("$share/") && !self.peer.shared_subscriptions_available.unwrap_or(true))
+                || (
+                    (name.contains("+") || name.contains("#"))
+                        && !self.peer.wildcard_subscriptions_available.unwrap_or(true)
+                ) {
+                return Result.Err(MqttError.State)
+            }
+        }
+        Result.Ok(())
     }
 
     /// Requests removal of one topic filter and returns its acknowledgement ID.
@@ -1787,7 +1947,9 @@ test "MQTT checkpoint validates identity, version, truncation, duplicate IDs and
     item.properties.add_user("units", "°C").unwrap()
     client.pending.push(Pending { id: 11, item: Outbound.Publish(item.clone(), true) })
     client.incoming.push(Incoming { id: 11, item })
-    client.subscriptions.push(Subscription { filter: "measurements/#".to_string(), qos: Qos.AtLeastOnce })
+    client.subscriptions.push(
+        Subscription { filter: "measurements/#".to_string(), options: SubscribeOptions.new(Qos.AtLeastOnce) },
+    )
     client.pending.push(Pending { id: 12, item: Outbound.Unsubscribe("obsolete/+".to_string()) })
     client.next_id = 12
 
@@ -1851,7 +2013,9 @@ test "MQTT restored fresh broker session republishes pending messages and restor
     offline.pending.push(Pending { id: 11, item: Outbound.Publish(outbound, true) })
     let incoming = Publish.new("stale", "old".as_bytes(), Qos.ExactlyOnce).unwrap()
     offline.incoming.push(Incoming { id: 21, item: incoming })
-    offline.subscriptions.push(Subscription { filter: "saved/#".to_string(), qos: Qos.AtLeastOnce })
+    offline.subscriptions.push(
+        Subscription { filter: "saved/#".to_string(), options: SubscribeOptions.new(Qos.AtLeastOnce) },
+    )
     let snapshot = offline.session_snapshot("loopback").unwrap()
 
     let mut client = Client<TcpStream>.from_session(options, "loopback", snapshot.as_slice()).unwrap()
@@ -2102,7 +2266,7 @@ test "MQTT accepts checkpoint v1, and rejects invalid application property value
     } else {
         assert(false)?
     }
-    assert_eq(restored.session_snapshot("b").unwrap()[3], 2)?
+    assert_eq(restored.session_snapshot("b").unwrap()[3], 3)?
 
     let mut invalid = Parse.new(numbers([2, 1, 2]))
     assert(read_properties(&mut invalid, 3).is_err())?
@@ -2112,4 +2276,108 @@ test "MQTT accepts checkpoint v1, and rejects invalid application property value
     assert(read_properties(&mut invalid, 3).is_err())?
     let mut invalid = Parse.new(numbers([4, 9, 0, 2, 0, 255]))
     assert(read_properties(&mut invalid, 3).is_err())?
+}
+
+test "MQTT 5 subscription controls are encoded and restored on a fresh broker session" {
+    let listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    let address = listener.local_addr().unwrap().to_string()
+    let worker = spawn(|| {
+        for expected_id in [1 as u8, 2 as u8] {
+            let mut socket = test_stream(&listener)
+            let _ = check_header(&mut socket, 16)
+            send_packet(&mut socket, 32, numbers([0, 0, 0]).as_slice()).unwrap()
+            let subscribe = check_header(&mut socket, 130)
+            assert_eq(subscribe, numbers([
+                    0,
+                    expected_id,
+                    3,
+                    11,
+                    129,
+                    1,
+                    0,
+                    8,
+                    112,
+                    108,
+                    97,
+                    110,
+                    116,
+                    115,
+                    47,
+                    43,
+                    29,
+                ]))
+            send_packet(&mut socket, 144, numbers([0, expected_id, 0, 1]).as_slice()).unwrap()
+            if expected_id == 2 {
+                let message = numbers([0, 8, 112, 108, 97, 110, 116, 115, 47, 110, 3, 11, 129, 1, 49])
+                send_packet(&mut socket, 48, message.as_slice()).unwrap()
+                let _ = check_header(&mut socket, 224)
+            }
+        }
+    })
+    let mut config = ConnectOptions.new(Version.V5, "listener")
+    config.clean_start = false
+    config.session_expiry = 120
+    let mut client = Client<TcpStream>.new(config.clone())
+    client.connect(tcp(address.as_str(), Duration.from_millis(1500)).unwrap()).unwrap()
+    let mut opts = SubscribeOptions.new(Qos.AtLeastOnce)
+    opts.identifier = Option.Some(129)
+    opts.no_local = true
+    opts.retain_as_published = true
+    opts.retain_handling = RetainHandling.NewOnly
+    assert_eq(client.subscribe_with("plants/+", opts).unwrap(), 1)?
+    assert(
+        match client.poll().unwrap() {
+            Event.Subscribed(ack) => ack.reason == 1 && ack.id == 1,
+            _ => false,
+        },
+    )?
+    let snapshot = client.session_snapshot("broker").unwrap()
+    drop(client)
+    let mut client = Client<TcpStream>.from_session(config, "broker", snapshot.as_slice()).unwrap()
+    assert(!client.connect(tcp(address.as_str(), Duration.from_millis(1500)).unwrap()).unwrap().session_present)?
+    assert(
+        match client.poll().unwrap() {
+            Event.Subscribed(ack) => ack.reason == 1 && ack.id == 2,
+            _ => false,
+        },
+    )?
+    assert(
+        match client.poll().unwrap() {
+            Event.Message(message) => message.properties.subscription_ids == List.from([129 as usize]),
+            _ => false,
+        },
+    )?
+    client.disconnect().unwrap()
+    worker.join()
+}
+
+test "MQTT 5 rejects unsupported subscription controls before queuing or sending" {
+    let mut client = Client<Cursor>.new(ConnectOptions.new(Version.V5, "listener"))
+    client.stream = Option.Some(Cursor.empty())
+    let mut options = SubscribeOptions.new()
+    options.identifier = Option.Some(0)
+    assert(client.subscribe_with("test", options).is_err())?
+    options.identifier = Option.Some(268435456)
+    assert(client.subscribe_with("test", options).is_err())?
+    options.identifier = Option.None
+    options.no_local = true
+    assert(client.subscribe_with("$share/workers/test", options).is_err())?
+    assert(options.validate(Version.V311, "test").is_err())?
+    options.no_local = false
+    assert(client.subscribe_with("$share//test", options).is_err())?
+    assert(client.subscribe_with("$share/+/test", options).is_err())?
+    assert(client.subscribe_with("$share/workers/", options).is_err())?
+    let mut fixture = Parse.new(numbers([6, 40, 0, 41, 0, 42, 0]))
+    client.peer = read_properties(&mut fixture, 2).unwrap()
+    assert_eq(client.peer.wildcard_subscriptions_available, Option.Some(false))?
+    assert_eq(client.peer.subscription_ids_available, Option.Some(false))?
+    assert_eq(client.peer.shared_subscriptions_available, Option.Some(false))?
+    assert(client.subscribe_with("test/+", options).is_err())?
+    assert(client.subscribe_with("$share/workers/test", options).is_err())?
+    options.identifier = Option.Some(1)
+    assert(client.subscribe_with("test", options).is_err())?
+    assert_eq(client.pending.len(), 0)?
+    assert_eq(client.next_id, 0)?
+    options.identifier = Option.None
+    assert_eq(client.subscribe_with("test", options).unwrap(), 1)?
 }

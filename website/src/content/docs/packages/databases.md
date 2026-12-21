@@ -143,7 +143,9 @@ migration CLI runner.
 After running migrations on a development or CI database, save `migrate schema` output into your project.
 For the repository's example CLI, use `carrot run examples/db-migrate -- sqlite schema > schema.snapshot`
 with `CARROT_DATABASE_URL` set to the database path. Use `embed("schema.snapshot")` for the first constant below; this example inlines a small snapshot so it also
-runs on its own. A renamed or removed column now causes a compiler error at the query definition.
+runs on its own. A renamed or removed column now causes a compiler error at the query definition. Checked filters can use
+`[NOT] BETWEEN`, `[NOT] IN`, and `[NOT] LIKE`; their referenced names must
+also be present in the snapshot.
 
 ```carrot
 use db.{Dialect, Value, check_sql}

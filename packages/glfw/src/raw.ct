@@ -27,6 +27,7 @@ priv const GLFWGAMEPADSTATE_ALIGN_CHECK: () = if GLFWgamepadstate.align() == 4 {
     panic("`GLFWgamepadstate` must have alignment 4, as in the C header")
 }
 type GLFWerrorfun = c fn(i32, CPtr<CChar>): ()
+type GLFWglproc = c fn(): ()
 type GLFWvkproc = c fn(): ()
 struct VkInstance_T : C {}
 type VkInstance = CPtr<VkInstance_T>
@@ -51,6 +52,8 @@ c {
     ): CPtr<GLFWwindow>
     fn glfwDestroyWindow(window: CPtr<GLFWwindow>)
     fn glfwGetWindowSize(window: CPtr<GLFWwindow>, width: CPtr<i32>, height: CPtr<i32>)
+    fn glfwGetFramebufferSize(window: CPtr<GLFWwindow>, width: CPtr<i32>, height: CPtr<i32>)
+    fn glfwGetWindowAttrib(window: CPtr<GLFWwindow>, attrib: i32): i32
     fn glfwSetWindowSize(window: CPtr<GLFWwindow>, width: i32, height: i32)
     fn glfwWindowShouldClose(window: CPtr<GLFWwindow>): i32
     fn glfwSetWindowShouldClose(window: CPtr<GLFWwindow>, value: i32)
@@ -63,6 +66,8 @@ c {
     fn glfwGetVideoMode(monitor: CPtr<GLFWmonitor>): CPtr<GLFWvidmode>
     fn glfwMakeContextCurrent(window: CPtr<GLFWwindow>)
     fn glfwSwapBuffers(window: CPtr<GLFWwindow>)
+    fn glfwSwapInterval(interval: i32)
+    fn glfwGetProcAddress(procname: CPtr<CChar>): GLFWglproc
     fn glfwVulkanSupported(): i32
     fn glfwGetRequiredInstanceExtensions(count: CPtr<u32>): CPtr<CPtr<CChar>>
     fn glfwGetInstanceProcAddress(instance: VkInstance, procname: CPtr<CChar>): GLFWvkproc

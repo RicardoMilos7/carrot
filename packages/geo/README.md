@@ -21,7 +21,12 @@ are the standard truncated transverse Mercator series, suitable for
 ordinary narrow-zone mapping, not a survey-grade claim around zone
 extremities. Fixture round trips tolerate 2e-6 degrees in UTM and 1e-12
 degrees in Web Mercator; comparison at the date line should account for
-equivalent longitudes.
+equivalent longitudes. To compare nearby points on opposite sides of a
+zone boundary, call `utm_in_zone(point, zone)` for both. It limits the
+wrapped longitude offset to 6° from the chosen central meridian and
+requires an easting of 100–900 km so the result remains in the inverse's
+input domain. Compare positions in the same hemisphere as well as zone,
+since the southern grid uses false northing.
 
 Verification: `carrot test packages/geo` checks the Flinders Peak–
 Buninyong geodesic, three long-range city/airport controls (including the

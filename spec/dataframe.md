@@ -22,6 +22,9 @@ load, filter, group, and export example.
 unknown names. An empty projection keeps the original row count. `filter`
 passes a borrow of each nullable cell to its predicate in input order.
 `sorted` uses stable ordering and puts nulls last in either direction.
+`sorted_by` accepts multiple `SortKey` values: each has independent direction
+and null placement, is compared in the caller's key order, and preserves input
+order among ties. An empty sort key list copies the table unchanged.
 `concat` requires identical ordered names and types, then stacks right
 rows after left rows. Transformations leave their inputs unchanged.
 
@@ -29,7 +32,11 @@ rows after left rows. Transformations leave their inputs unchanged.
 
 - `group_by` accepts integer, boolean, or text keys. Groups appear in first
   occurrence order; null keys form a single group. The result starts with the
-  grouping column, then measure outputs in caller order.
+  grouping column, then measure outputs in caller order. `group_by_columns`
+  accepts a nonempty ordered list of distinct columns of those same types,
+  grouping on the complete tuple. Null equals null in each key position.
+  Its output starts with all grouping columns in the requested order; groups
+  still appear in original first-occurrence order, not sorted order.
 - Aggregates ignore null cells. `Count` is an `i64` count of non-null values,
   including zero for an all-null group; other aggregates yield null in that
   case. Only integer and floating-point columns support non-count aggregates.

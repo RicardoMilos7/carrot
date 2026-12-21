@@ -2512,6 +2512,34 @@ Ring {
         Result.Ok(())
     }
 
+    /// Detach the registered eventfd and close our descriptor, returning to
+    /// completion readiness on the ring itself. Requires no outstanding work;
+    /// a failed detach leaves the current wakeup source in place.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn detach(ring: &mut iouring.Ring): Result<(), iouring.RingError> {
+    ///     ring.unregister_eventfd()
+    /// }
+    /// ```
+    fn unregister_eventfd(&mut self): Result<(), RingError> {
+        if os != Os.Linux {
+            return Result.Err(RingError.Unsupported)
+        }
+        if self.event.is_none() {
+            return Result.Ok(())
+        }
+        if !self.keys.is_empty() {
+            return Result.Err(RingError.QueueFull)
+        }
+        let result = unsafe { syscall(REGISTER, self.fd.value, 5 as u32, CPtr<u8>.null(), 0 as u32) }
+        if result < 0 {
+            return Result.Err(RingError.Kernel(errno()))
+        }
+        self.event = Option.None
+        Result.Ok(())
+    }
+
     /// Query the supported opcode list recorded when the ring was created.
     ///
     /// ```
@@ -4594,5 +4622,42 @@ test "live Linux io_uring opens a file directly into a sparse registered slot" {
         let bytes = ring.wait_timeout(deadline)?.buffer.unwrap()
         assert_eq(bytes.to_text().unwrap().as_str(), "direct")?
         ring.unregister_files()?
+    }
+}
+
+test "io_uring eventfd detach preserves the source when busy or refused" {
+    if os == Os.Linux {
+        let mut ring = test_ring()
+        ring.unregister_eventfd()?
+        ring.event = Option.Some(Descriptor { value: -1 })
+        ring.nop(325)?
+        assert(ring.unregister_eventfd().err() == Option.Some(RingError.QueueFull))?
+        assert(ring.event.is_some())?
+        complete_mock(&ring, 0, 325, 0)
+        let _ = ring.pop()?
+        assert(ring.unregister_eventfd().is_err())?
+        assert(ring.event.is_some())?
+    }
+}
+
+test "live Linux io_uring resumes ring readiness after removing eventfd" {
+    if os == Os.Linux {
+        let mut ring = match Ring.new(8) {
+            Result.Ok(value) => value,
+            Result.Err(RingError.Unsupported | RingError.Blocked) => {
+                println("SKIP live io_uring eventfd detach: kernel or sandbox policy")
+                return Result.Ok(())
+            }
+            Result.Err(why) => return Result.Err(why),
+        }
+        ring.register_eventfd()?
+        ring.nop(326)?
+        assert_eq(ring.wait_timeout(Option.Some(Duration.from_secs(1)))?.user_data, 326)?
+        ring.unregister_eventfd()?
+        assert(ring.event.is_none())?
+        ring.nop(327)?
+        assert_eq(ring.wait_timeout(Option.Some(Duration.from_secs(1)))?.user_data, 327)?
+        ring.register_eventfd()?
+        ring.unregister_eventfd()?
     }
 }

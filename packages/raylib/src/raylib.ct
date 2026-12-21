@@ -175,7 +175,8 @@ priv struct Api {
     load_model: c fn(CPtr<CChar>): raw.Model,
     is_model_valid: c fn(raw.Model): u8,
     unload_model: c fn(raw.Model),
-    draw_model: c fn(raw.Model, raw.Vector3, f32, raw.Color),
+    draw_model_ex: c fn(raw.Model, raw.Vector3, raw.Vector3, f32, raw.Vector3, raw.Color),
+    draw_cube: c fn(raw.Vector3, f32, f32, f32, raw.Color),
     init_audio_device: c fn(),
     close_audio_device: c fn(),
     is_audio_device_ready: c fn(): u8,
@@ -183,6 +184,14 @@ priv struct Api {
     is_sound_valid: c fn(raw.Sound): u8,
     unload_sound: c fn(raw.Sound),
     play_sound: c fn(raw.Sound),
+    set_sound_pan: c fn(raw.Sound, f32),
+    set_sound_pitch: c fn(raw.Sound, f32),
+    set_sound_volume: c fn(raw.Sound, f32),
+    is_sound_playing: c fn(raw.Sound): u8,
+    resume_sound: c fn(raw.Sound),
+    pause_sound: c fn(raw.Sound),
+    stop_sound: c fn(raw.Sound),
+    load_sound_from_wave: c fn(raw.Wave): raw.Sound,
 }
 
 Api {
@@ -270,7 +279,15 @@ Api {
             load_model: lib.symbol("LoadModel").map_err(library_error)? as c fn(CPtr<CChar>): raw.Model,
             is_model_valid: lib.symbol("IsModelValid").map_err(library_error)? as c fn(raw.Model): u8,
             unload_model: lib.symbol("UnloadModel").map_err(library_error)? as c fn(raw.Model),
-            draw_model: lib.symbol("DrawModel").map_err(library_error)? as c fn(raw.Model, raw.Vector3, f32, raw.Color),
+            draw_model_ex: lib.symbol("DrawModelEx").map_err(library_error)? as c fn(
+                raw.Model,
+                raw.Vector3,
+                raw.Vector3,
+                f32,
+                raw.Vector3,
+                raw.Color,
+            ),
+            draw_cube: lib.symbol("DrawCube").map_err(library_error)? as c fn(raw.Vector3, f32, f32, f32, raw.Color),
             init_audio_device: lib.symbol("InitAudioDevice").map_err(library_error)? as c fn(),
             close_audio_device: lib.symbol("CloseAudioDevice").map_err(library_error)? as c fn(),
             is_audio_device_ready: lib.symbol("IsAudioDeviceReady").map_err(library_error)? as c fn(): u8,
@@ -278,6 +295,14 @@ Api {
             is_sound_valid: lib.symbol("IsSoundValid").map_err(library_error)? as c fn(raw.Sound): u8,
             unload_sound: lib.symbol("UnloadSound").map_err(library_error)? as c fn(raw.Sound),
             play_sound: lib.symbol("PlaySound").map_err(library_error)? as c fn(raw.Sound),
+            set_sound_pan: lib.symbol("SetSoundPan").map_err(library_error)? as c fn(raw.Sound, f32),
+            set_sound_pitch: lib.symbol("SetSoundPitch").map_err(library_error)? as c fn(raw.Sound, f32),
+            set_sound_volume: lib.symbol("SetSoundVolume").map_err(library_error)? as c fn(raw.Sound, f32),
+            is_sound_playing: lib.symbol("IsSoundPlaying").map_err(library_error)? as c fn(raw.Sound): u8,
+            resume_sound: lib.symbol("ResumeSound").map_err(library_error)? as c fn(raw.Sound),
+            pause_sound: lib.symbol("PauseSound").map_err(library_error)? as c fn(raw.Sound),
+            stop_sound: lib.symbol("StopSound").map_err(library_error)? as c fn(raw.Sound),
+            load_sound_from_wave: lib.symbol("LoadSoundFromWave").map_err(library_error)? as c fn(raw.Wave): raw.Sound,
         })
     }
 }
@@ -336,6 +361,40 @@ struct ModelId : Copy, Clone, Eq, Debug {
 /// ```
 struct SoundId : Copy, Clone, Eq, Debug {
     priv token: u64,
+}
+
+/// Per-sound volume, pitch multiplier and stereo pan.
+///
+/// ```
+/// use raylib.SoundSettings
+/// assert_eq(SoundSettings.new().pan, 0.5 as f32)
+/// ```
+struct SoundSettings : Copy, Clone, Debug {
+    volume: f32,
+    pitch: f32,
+    pan: f32,
+}
+
+SoundSettings {
+    /// Default to full volume, normal pitch, and centered stereo pan.
+    ///
+    /// ```
+    /// use raylib.SoundSettings
+    /// let quiet = SoundSettings.new(volume: 0.2, pitch: 0.8)
+    /// assert_eq(quiet.pitch, 0.8 as f32)
+    /// ```
+    fn new(volume: f32 = 1.0, pitch: f32 = 1.0, pan: f32 = 0.5): SoundSettings {
+        SoundSettings { volume, pitch, pan }
+    }
+
+    priv fn valid(&self): bool {
+        self.volume >= 0.0
+            && self.volume <= 1.0
+            && self.pitch >= 0.25
+            && self.pitch <= 4.0
+            && self.pan >= 0.0
+            && self.pan <= 1.0
+    }
 }
 
 priv struct Resource<T: Copy> {
@@ -426,6 +485,93 @@ priv fn desktop_reachable(): bool {
         let _ = close(connection)
         true
     }
+}
+
+/// Position, axis-angle rotation (degrees), and scale of a model in a scene.
+///
+/// ```
+/// use raylib.{ModelPose, Vector3}
+/// let pose = ModelPose.new(position: Vector3 { x: 2.0, y: 0.0, z: 0.0 })
+/// assert_eq(pose.position.x, 2.0 as f32)
+/// ```
+struct ModelPose : Copy {
+    position: Vector3,
+    axis: Vector3,
+    degrees: f32,
+    scale: Vector3,
+}
+
+ModelPose {
+    /// An identity transform by default.
+    ///
+    /// ```
+    /// use raylib.ModelPose
+    /// let pose = ModelPose.new(degrees: 30.0)
+    /// assert_eq(pose.axis.y, 1.0 as f32)
+    /// ```
+    fn new(
+        position: Vector3 = Vector3 { x: 0.0, y: 0.0, z: 0.0 },
+        axis: Vector3 = Vector3 { x: 0.0, y: 1.0, z: 0.0 },
+        degrees: f32 = 0.0,
+        scale: Vector3 = Vector3 { x: 1.0, y: 1.0, z: 1.0 },
+    ): ModelPose {
+        ModelPose { position, axis, degrees, scale }
+    }
+
+    priv fn valid(&self): bool {
+        scene_point(self.position)
+            && scene_point(self.axis)
+            && vector_length_squared(self.axis) >= 0.000000000001
+            && self.degrees.abs() <= 3600000.0
+            && scene_size(self.scale)
+    }
+}
+
+priv fn scene_point(p: Vector3): bool {
+    p.x.abs() <= 1000000.0 && p.y.abs() <= 1000000.0 && p.z.abs() <= 1000000.0
+}
+
+priv fn scene_size(size: Vector3): bool {
+    scene_point(size) && size.x > 0.0 && size.y > 0.0 && size.z > 0.0
+}
+
+priv fn vector_length_squared(v: Vector3): f32 {
+    v.x * v.x + v.y * v.y + v.z * v.z
+}
+
+priv fn scene_camera(camera: Camera3D): bool {
+    if !scene_point(camera.position) || !scene_point(camera.target) || !scene_point(camera.up) {
+        return false
+    }
+    let fovy_max = if camera.projection == raw.CAMERA_PERSPECTIVE {
+        179.0 as f32
+    } else if camera.projection == raw.CAMERA_ORTHOGRAPHIC {
+        1000000.0 as f32
+    } else {
+        return false
+    }
+    if !(camera.fovy >= 0.01 && camera.fovy <= fovy_max) {
+        return false
+    }
+    let look = Vector3 {
+        x: camera.target.x - camera.position.x,
+        y: camera.target.y - camera.position.y,
+        z: camera.target.z - camera.position.z,
+    }
+    let up = camera.up
+    let look_len_sq = vector_length_squared(look)
+    let up_len_sq = vector_length_squared(up)
+    if look_len_sq < 0.000000000001 || up_len_sq < 0.000000000001 {
+        return false
+    }
+    // A view matrix cannot be built when the view direction and up vector
+    // are parallel. Compare the squared sine independently of their scales.
+    let cross = Vector3 {
+        x: look.y * up.z - look.z * up.y,
+        y: look.z * up.x - look.x * up.z,
+        z: look.x * up.y - look.y * up.x,
+    }
+    vector_length_squared(cross) > look_len_sq * up_len_sq * 0.000000000001
 }
 
 /// Owns the raylib context and all loaded resources. Resource IDs do not
@@ -1109,6 +1255,33 @@ Session {
         Result.Ok(())
     }
 
+    /// Stop and release all sounds, and shut down the audio device. The
+    /// window and CPU images stay alive. Old sound IDs remain invalid after
+    /// opening audio again.
+    ///
+    /// ```
+    /// use raylib.{RayError, Session}
+    /// fn reset_audio(s: &mut Session): Result<(), RayError> {
+    ///     s.close_audio()?
+    ///     s.open_audio()
+    /// }
+    /// ```
+    fn close_audio(&mut self): Result<(), RayError> {
+        if !self.audio {
+            return Result.Err(RayError.Audio)
+        }
+        unsafe { self.release_audio() }
+        Result.Ok(())
+    }
+
+    priv unsafe fn release_audio(&mut self) {
+        while let Option.Some(sound) = self.sounds.pop() {
+            (self.api.unload_sound)(sound.raw)
+        }
+        (self.api.close_audio_device)()
+        self.audio = false
+    }
+
     /// Load a trusted local sound after opening audio.
     ///
     /// ```
@@ -1128,12 +1301,67 @@ Session {
         unsafe {
             let id = token(self.sounds.len())?
             let raw = (self.api.load_sound)(path.as_ptr())
-            if (self.api.is_sound_valid)(raw) == 0 {
-                return Result.Err(RayError.Native("sound loading failed".to_string()))
-            }
-            self.sounds.push(Resource { id, raw })
-            Result.Ok(SoundId { token: id })
+            self.adopt_sound(id, raw)
         }
+    }
+
+    /// Make a sound from interleaved signed 16-bit mono or stereo samples.
+    /// Raylib copies the input before returning, so it can be reused or
+    /// dropped immediately. Accepts 8–192 kHz and up to 30 seconds of PCM.
+    ///
+    /// ```
+    /// use raylib.{RayError, Session, SoundId}
+    /// fn click(s: &mut Session): Result<SoundId, RayError> {
+    ///     let samples = [0 as i16, 2000, -1800, 0]
+    ///     s.sound_from_pcm16(samples[0..4], sample_rate: 48000)
+    /// }
+    /// ```
+    fn sound_from_pcm16(
+        &mut self,
+        samples: [i16],
+        sample_rate: u32,
+        channels: u32 = 1,
+    ): Result<SoundId, RayError> {
+        if !self.audio {
+            return Result.Err(RayError.Audio)
+        }
+        if (channels != 1 && channels != 2)
+            || sample_rate < 8000
+            || sample_rate > 192000
+            || samples.len() == 0
+            || samples.len() % channels as usize != 0 {
+            return Result.Err(RayError.InvalidArgument)
+        }
+        let frames = samples.len() / channels as usize
+        if frames > sample_rate as usize * 30 {
+            return Result.Err(RayError.Limit)
+        }
+        unsafe {
+            let id = token(self.sounds.len())?
+            // The converter reads the borrowed slice synchronously. Do not
+            // call UnloadWave: the wave points at caller-owned Carrot memory.
+            let wave = raw.Wave {
+                frameCount: frames as u32,
+                sampleRate: sample_rate,
+                sampleSize: 16,
+                channels,
+                data: (&samples[0]) as CPtr<CVoid>,
+            }
+            let raw = (self.api.load_sound_from_wave)(wave)
+            self.adopt_sound(id, raw)
+        }
+    }
+
+    priv unsafe fn adopt_sound(&mut self, id: u64, raw: raw.Sound): Result<SoundId, RayError> {
+        if (self.api.is_sound_valid)(raw) == 0 {
+            // Conversion can fail after raylib has already allocated a buffer.
+            if !raw.stream.buffer.is_null() {
+                (self.api.unload_sound)(raw)
+            }
+            return Result.Err(RayError.Native("sound loading failed".to_string()))
+        }
+        self.sounds.push(Resource { id, raw })
+        Result.Ok(SoundId { token: id })
     }
 
     /// Play a live sound on the device.
@@ -1147,6 +1375,84 @@ Session {
     fn play(&mut self, id: SoundId): Result<(), RayError> {
         let raw = self.sounds[locate(&self.sounds, id.token)?].raw
         unsafe { (self.api.play_sound)(raw) }
+        Result.Ok(())
+    }
+
+    /// Pause playback of a live sound without rewinding.
+    ///
+    /// ```
+    /// use raylib.{RayError, Session, SoundId}
+    /// fn example(s: &mut Session, sound: SoundId): Result<(), RayError> {
+    ///     s.pause_sound(sound)
+    /// }
+    /// ```
+    fn pause_sound(&mut self, id: SoundId): Result<(), RayError> {
+        let sound = self.sounds[locate(&self.sounds, id.token)?].raw
+        unsafe { (self.api.pause_sound)(sound) }
+        Result.Ok(())
+    }
+
+    /// Resume playback of a paused sound.
+    ///
+    /// ```
+    /// use raylib.{RayError, Session, SoundId}
+    /// fn example(s: &mut Session, sound: SoundId): Result<(), RayError> {
+    ///     s.resume_sound(sound)
+    /// }
+    /// ```
+    fn resume_sound(&mut self, id: SoundId): Result<(), RayError> {
+        let sound = self.sounds[locate(&self.sounds, id.token)?].raw
+        unsafe { (self.api.resume_sound)(sound) }
+        Result.Ok(())
+    }
+
+    /// Stop playback and rewind the sound.
+    ///
+    /// ```
+    /// use raylib.{RayError, Session, SoundId}
+    /// fn example(s: &mut Session, sound: SoundId): Result<(), RayError> {
+    ///     s.stop_sound(sound)
+    /// }
+    /// ```
+    fn stop_sound(&mut self, id: SoundId): Result<(), RayError> {
+        let sound = self.sounds[locate(&self.sounds, id.token)?].raw
+        unsafe { (self.api.stop_sound)(sound) }
+        Result.Ok(())
+    }
+
+    /// Report whether a sound is playing; paused, stopped, or finished
+    /// sounds report false.
+    ///
+    /// ```
+    /// use raylib.{RayError, Session, SoundId}
+    /// fn example(s: &Session, sound: SoundId): Result<bool, RayError> {
+    ///     s.sound_playing(sound)
+    /// }
+    /// ```
+    fn sound_playing(&self, id: SoundId): Result<bool, RayError> {
+        let sound = self.sounds[locate(&self.sounds, id.token)?].raw
+        unsafe { Result.Ok((self.api.is_sound_playing)(sound) != 0) }
+    }
+
+    /// Set all three playback settings. Invalid values never change the sound:
+    /// volume and pan are 0–1, and pitch is a 0.25–4.0 multiplier.
+    ///
+    /// ```
+    /// use raylib.{RayError, Session, SoundId, SoundSettings}
+    /// fn example(s: &mut Session, sound: SoundId): Result<(), RayError> {
+    ///     s.set_sound_settings(sound, SoundSettings.new(volume: 0.4, pan: 0.7))
+    /// }
+    /// ```
+    fn set_sound_settings(&mut self, id: SoundId, settings: SoundSettings): Result<(), RayError> {
+        if !settings.valid() {
+            return Result.Err(RayError.InvalidArgument)
+        }
+        let sound = self.sounds[locate(&self.sounds, id.token)?].raw
+        unsafe {
+            (self.api.set_sound_volume)(sound, settings.volume)
+            (self.api.set_sound_pitch)(sound, settings.pitch)
+            (self.api.set_sound_pan)(sound, settings.pan)
+        }
         Result.Ok(())
     }
 
@@ -1192,11 +1498,8 @@ Session {
 Session : Drop {
     fn drop(&mut self) {
         unsafe {
-            for sound in self.sounds.iter() {
-                (self.api.unload_sound)(sound.raw)
-            }
             if self.audio {
-                (self.api.close_audio_device)()
+                self.release_audio()
             }
             if self.window {
                 self.release_window()
@@ -1301,7 +1604,8 @@ Frame {
         Result.Ok(())
     }
 
-    /// Draw a live model between paired 3D mode calls.
+    /// Draw a live model between paired 3D mode calls. Use `draw_3d` to
+    /// render several objects with one camera setup.
     ///
     /// ```
     /// use raylib.{Camera3D, Frame, ModelId, RayError, Vector3, rgba}
@@ -1313,21 +1617,95 @@ Frame {
         (),
         RayError,
     > {
-        if !scale.is_finite()
-            || scale <= 0.0
-            || !position.x.is_finite()
-            || !position.y.is_finite()
-            || !position.z.is_finite() {
+        let pose = ModelPose.new(position: position, scale: Vector3 { x: scale, y: scale, z: scale })
+        self.draw_3d(camera, |scene| scene.model(id, pose, color))
+    }
+
+    /// Render a set of 3D objects under one camera. Exiting the callback
+    /// restores 2D mode, including when it returns an error.
+    ///
+    /// ```
+    /// use raylib.{Camera3D, Frame, RayError, Vector3, rgba}
+    /// fn blocks(f: &mut Frame, camera: Camera3D): Result<(), RayError> {
+    ///     f.draw_3d(camera, |scene| {
+    ///         let size = Vector3 { x: 1.0, y: 1.0, z: 1.0 }
+    ///         scene.cube(Vector3 { x: 0.0, y: 0.0, z: 0.0 }, size, rgba(255, 60, 75))?
+    ///         scene.cube(Vector3 { x: 1.5, y: 0.0, z: 0.0 }, size, rgba(65, 110, 255))
+    ///     })
+    /// }
+    /// ```
+    fn draw_3d<F: FnOnce(&mut Scene3D): Result<(), RayError>>(
+        &mut self,
+        camera: Camera3D,
+        callback: F,
+    ): Result<(), RayError> {
+        if !scene_camera(camera) {
+            return Result.Err(RayError.InvalidArgument)
+        }
+        unsafe {
+            ((*self.owner).api.begin_mode3_d)(camera)
+            let mut scene = Scene3D { owner: self.owner }
+            callback(&mut scene)
+        }
+    }
+}
+
+/// A temporary 3D drawing pass supplied by `Frame.draw_3d`.
+///
+/// ```
+/// use raylib.{RayError, Scene3D, Vector3, rgba}
+/// fn marker(scene: &mut Scene3D): Result<(), RayError> {
+///     scene.cube(Vector3 { x: 0.0, y: 0.0, z: 0.0 }, Vector3 { x: 1.0, y: 1.0, z: 1.0 }, rgba(255, 100, 0))
+/// }
+/// ```
+struct Scene3D {
+    priv owner: CPtr<Session>,
+}
+
+Scene3D {
+    /// Draw a colored cuboid without allocating a separate mesh or model.
+    ///
+    /// ```
+    /// use raylib.{RayError, Scene3D, Vector3, rgba}
+    /// fn bar(scene: &mut Scene3D): Result<(), RayError> {
+    ///     let p = Vector3 { x: 0.0, y: 0.0, z: 0.0 }
+    ///     let size = Vector3 { x: 1.0, y: 0.25, z: 0.5 }
+    ///     scene.cube(p, size, rgba(100, 180, 240))
+    /// }
+    /// ```
+    fn cube(&mut self, position: Vector3, size: Vector3, tint: Color): Result<(), RayError> {
+        if !scene_point(position) || !scene_size(size) {
+            return Result.Err(RayError.InvalidArgument)
+        }
+        unsafe { ((*self.owner).api.draw_cube)(position, size.x, size.y, size.z, tint) }
+        Result.Ok(())
+    }
+
+    /// Draw an owned model with a checked position, axis-angle rotation and
+    /// nonuniform scale. Model IDs from a closed window are rejected.
+    ///
+    /// ```
+    /// use raylib.{ModelId, ModelPose, RayError, Scene3D, rgba}
+    /// fn turn(scene: &mut Scene3D, model: ModelId): Result<(), RayError> {
+    ///     scene.model(model, ModelPose.new(degrees: 45.0), rgba(255, 255, 255))
+    /// }
+    /// ```
+    fn model(&mut self, id: ModelId, pose: ModelPose, tint: Color): Result<(), RayError> {
+        if !pose.valid() {
             return Result.Err(RayError.InvalidArgument)
         }
         unsafe {
             let owner = self.owner
             let raw = (*owner).models[locate(&(*owner).models, id.token)?].raw
-            ((*owner).api.begin_mode3_d)(camera)
-            ((*owner).api.draw_model)(raw, position, scale, color)
-            ((*owner).api.end_mode3_d)()
+            ((*owner).api.draw_model_ex)(raw, pose.position, pose.axis, pose.degrees, pose.scale, tint)
         }
         Result.Ok(())
+    }
+}
+
+Scene3D : Drop {
+    fn drop(&mut self) {
+        unsafe { ((*self.owner).api.end_mode3_d)() }
     }
 }
 
@@ -1430,9 +1808,41 @@ test "Raylib 5.5 compact value layouts and explicit path" {
     assert_eq(raw.Model.fields[6].offset, 96)?
     assert_eq(raw.Model.fields[7].offset, 104)?
     assert_eq(raw.Model.fields[8].offset, 112)?
+    assert_eq(raw.Wave.size(), 24)?
+    assert_eq(raw.Wave.align(), 8)?
+    assert_eq(raw.Wave.fields[0].offset, 0)?
+    assert_eq(raw.Wave.fields[1].offset, 4)?
+    assert_eq(raw.Wave.fields[2].offset, 8)?
+    assert_eq(raw.Wave.fields[3].offset, 12)?
+    assert_eq(raw.Wave.fields[4].offset, 16)?
     assert_eq(raw.Sound.size(), 40)?
     assert_eq(raw.Sound.align(), 8)?
     assert_eq(raw.Sound.fields[0].offset, 0)?
     assert_eq(raw.Sound.fields[1].offset, 32)?
     unsafe { assert(Session.open_path("relative").is_err())? }
+}
+
+test "reject degenerate three dimensional cameras and model transforms" {
+    let zero = Vector3 { x: 0.0, y: 0.0, z: 0.0 }
+    let y = Vector3 { x: 0.0, y: 1.0, z: 0.0 }
+    let z = Vector3 { x: 0.0, y: 0.0, z: 1.0 }
+    let mut camera = Camera3D { position: z, target: zero, up: y, fovy: 45.0, projection: raw.CAMERA_PERSPECTIVE }
+    assert(scene_camera(camera))?
+    camera.up = z
+    assert(!scene_camera(camera))?
+    camera.up = y
+    camera.target = z
+    assert(!scene_camera(camera))?
+    camera.target = zero
+    camera.projection = -1
+    assert(!scene_camera(camera))?
+    camera.projection = raw.CAMERA_PERSPECTIVE
+    camera.fovy = 180.0
+    assert(!scene_camera(camera))?
+    camera.projection = raw.CAMERA_ORTHOGRAPHIC
+    assert(scene_camera(camera))?
+    assert(ModelPose.new(degrees: 90.0).valid())?
+    assert(!ModelPose.new(axis: zero).valid())?
+    assert(!ModelPose.new(degrees: f32.NAN).valid())?
+    assert(!ModelPose.new(scale: Vector3 { x: -1.0, y: 1.0, z: 1.0 }).valid())?
 }

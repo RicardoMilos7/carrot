@@ -1,0 +1,7 @@
+active,region,total,present
+true,west,6,2
+false,east,11,2
+,west,4,1
+true,,3,2
+true,east,,0
+,,7,1

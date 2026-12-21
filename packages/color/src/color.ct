@@ -223,6 +223,56 @@ Srgb {
         self.lighten(-amount)
     }
 
+    /// Composite this source over a background in linear-light sRGB. Both
+    /// inputs must have finite normalized RGB and alpha channels. The result
+    /// uses straight alpha; two fully transparent layers produce clear black.
+    ///
+    /// ```
+    /// use color
+    /// let red = color.parse_css("#ff000080").unwrap()
+    /// let blue = color.Srgb.rgba8(0, 0, 255)
+    /// assert_eq(red.over(blue).unwrap().to_rgba8(), (188, 0, 187, 255))
+    /// ```
+    fn over(&self, background: Srgb): Option<Srgb> {
+        if !self.in_unit_range() || !background.in_unit_range() {
+            return Option.None
+        }
+        let source_weight = self.alpha
+        let backdrop_weight = (1.0 - source_weight) * background.alpha
+        let alpha = if background.alpha == 1.0 { 1.0 } else { source_weight + backdrop_weight }
+        if alpha == 0.0 {
+            return Option.Some(Srgb { r: 0.0, g: 0.0, b: 0.0, alpha: 0.0 })
+        }
+        if source_weight == 0.0 {
+            return Option.Some(background)
+        }
+        if backdrop_weight == 0.0 {
+            return Option.Some(*self)
+        }
+
+        let source = self.linear()
+        let backdrop = background.linear()
+        Option.Some(
+            LinearRgb {
+                r: (source.r * source_weight + backdrop.r * backdrop_weight) / alpha,
+                g: (source.g * source_weight + backdrop.g * backdrop_weight) / alpha,
+                b: (source.b * source_weight + backdrop.b * backdrop_weight) / alpha,
+                alpha,
+            }.srgb(),
+        )
+    }
+
+    priv fn in_unit_range(&self): bool {
+        self.r >= 0.0
+            && self.r <= 1.0
+            && self.g >= 0.0
+            && self.g <= 1.0
+            && self.b >= 0.0
+            && self.b <= 1.0
+            && self.alpha >= 0.0
+            && self.alpha <= 1.0
+    }
+
     /// Straight-alpha linear-light interpolation.
     ///
     /// ```
@@ -468,6 +518,29 @@ fn contrast(a: Srgb, b: Srgb): Option<f64> {
         return Option.None
     }
     Option.Some((first.max(second) + 0.05) / (first.min(second) + 0.05))
+}
+
+/// Compare a foreground region and an adjacent background region after
+/// compositing the layers in linear-light sRGB over an opaque canvas.
+/// This models explicitly linear-light rendering; use the actual opaque
+/// rendered colors with `contrast` if a renderer composites another way.
+///
+/// ```
+/// use color
+/// let black = color.Srgb { r: 0.0, g: 0.0, b: 0.0, alpha: 0.5 }
+/// let white = color.Srgb.rgba8(255, 255, 255)
+/// assert((color.contrast_on(black, white, white).unwrap() - 21.0 / 11.0).abs() < 0.000001)
+/// ```
+fn contrast_on(foreground: Srgb, background: Srgb, canvas: Srgb): Option<f64> {
+    if canvas.alpha != 1.0 {
+        return Option.None
+    }
+    if let Option.Some(painted) = background.over(canvas) {
+        if let Option.Some(text) = foreground.over(painted) {
+            return contrast(text, painted)
+        }
+    }
+    Option.None
 }
 
 /// Space hue samples evenly while retaining the other HSL components.
@@ -848,4 +921,32 @@ test "HWB normalization and invalid modern CSS tokens" {
     ] {
         assert(parse_css(invalid).is_none())?
     }
+}
+
+test "linear source-over handles transparent identity and unpremultiplies both layers" {
+    let clear = Srgb.rgba8(255, 0, 0, 0)
+    let blue = Srgb.rgba8(0, 0, 255)
+    let half_red = Srgb { r: 1.0, g: 0.0, b: 0.0, alpha: 0.5 }
+    let half_blue = Srgb { r: 0.0, g: 0.0, b: 1.0, alpha: 0.5 }
+    assert_eq(clear.over(blue), Option.Some(blue))?
+    assert_eq(clear.over(clear).unwrap().to_rgba8(), (0, 0, 0, 0))?
+    assert_eq(half_red.over(clear), Option.Some(half_red))?
+    assert_eq(half_red.over(blue).unwrap().to_rgba8(), (188, 0, 188, 255))?
+    let blended = half_red.over(half_blue).unwrap().linear()
+    assert_eq(blended.alpha, 0.75)?
+    assert((blended.r - 2.0 / 3.0).abs() < 1e-12)?
+    assert((blended.b - 1.0 / 3.0).abs() < 1e-12)?
+    let invalid = Srgb { r: 2.0, g: 0.0, b: 0.0, alpha: 1.0 }
+    assert(invalid.over(blue).is_none())?
+}
+
+test "layered contrast requires a known canvas and compares the painted background" {
+    let clear = Srgb.rgba8(0, 0, 0, 0)
+    let white = Srgb.rgba8(255, 255, 255)
+    let black = Srgb.rgba8(0, 0, 0)
+    let half_black = Srgb { r: 0.0, g: 0.0, b: 0.0, alpha: 0.5 }
+    assert(contrast_on(black, white, clear).is_none())?
+    assert_eq(contrast_on(clear, half_black, white), Option.Some(1.0))?
+    assert_eq(contrast_on(black, clear, white), Option.Some(21.0))?
+    assert((contrast_on(black, half_black, white).unwrap() - 11.0).abs() < 1e-12)?
 }

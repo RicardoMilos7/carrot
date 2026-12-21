@@ -9,6 +9,7 @@ typedef struct GLFWgamepadstate {
     float axes[6];
 } GLFWgamepadstate;
 typedef void (*GLFWerrorfun)(int, const char *);
+typedef void (*GLFWglproc)(void);
 void glfwGetVersion(int *major, int *minor, int *revision);
 int glfwGetError(const char **description);
 GLFWerrorfun glfwSetErrorCallback(GLFWerrorfun callback);
@@ -20,6 +21,8 @@ void glfwWindowHint(int hint, int value);
 GLFWwindow *glfwCreateWindow(int width, int height, const char *title, GLFWmonitor *monitor, GLFWwindow *share);
 void glfwDestroyWindow(GLFWwindow *window);
 void glfwGetWindowSize(GLFWwindow *window, int *width, int *height);
+void glfwGetFramebufferSize(GLFWwindow *window, int *width, int *height);
+int glfwGetWindowAttrib(GLFWwindow *window, int attrib);
 void glfwSetWindowSize(GLFWwindow *window, int width, int height);
 int glfwWindowShouldClose(GLFWwindow *window);
 void glfwSetWindowShouldClose(GLFWwindow *window, int value);
@@ -32,6 +35,8 @@ GLFWmonitor *glfwGetPrimaryMonitor(void);
 const GLFWvidmode *glfwGetVideoMode(GLFWmonitor *monitor);
 void glfwMakeContextCurrent(GLFWwindow *window);
 void glfwSwapBuffers(GLFWwindow *window);
+void glfwSwapInterval(int interval);
+GLFWglproc glfwGetProcAddress(const char *procname);
 int glfwVulkanSupported(void);
 const char **glfwGetRequiredInstanceExtensions(unsigned int *count);
 // Supported native targets use Vulkan's 64-bit pointer handle ABI.

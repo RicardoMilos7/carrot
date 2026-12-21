@@ -31,6 +31,30 @@ struct Neighbor : Copy, Clone, Eq, Debug {
     distance: f64,
 }
 
+// Only the index constructs RankedNeighbor values. Distances are finite
+// and nonnegative for its validated coordinates.
+priv struct RankedNeighbor : Copy, Clone, Eq {
+    value: Neighbor,
+}
+
+RankedNeighbor : Ord {
+    fn cmp(&self, rhs: &RankedNeighbor): Ordering {
+        compare_neighbors(&self.value, &rhs.value)
+    }
+
+    fn lt(&self, rhs: &RankedNeighbor): bool {
+        self.cmp(rhs) == Ordering.Less
+    }
+}
+
+priv fn compare_neighbors(a: &Neighbor, b: &Neighbor): Ordering {
+    if a.distance == b.distance {
+        a.id.cmp(&b.id)
+    } else {
+        a.distance.total_cmp(b.distance)
+    }
+}
+
 priv struct Index {
     items: List<Item>,
     positions: Map<usize, usize>,
@@ -171,6 +195,90 @@ Index {
             }
         }
         answer
+    }
+
+    fn nearest_k(&mut self, point: Point2, count: usize): List<Neighbor> {
+        let limit = count.min(self.items.len())
+        if limit == 0 || !point.valid() {
+            return List<Neighbor>.new()
+        }
+        // Keep the single-neighbor fast path and its allocation profile.
+        if limit == 1 {
+            let neighbor = self.nearest(point).unwrap()
+            return List.from([neighbor])
+        }
+        // When returning every item, sorting a direct scan avoids building
+        // or traversing a tree that cannot eliminate any candidates.
+        if limit == self.items.len() {
+            let mut all = List<Neighbor>.with_capacity(limit)
+            for item in self.items.iter() {
+                all.push(Neighbor { id: item.id, distance: item.bounds.distance(point) })
+            }
+            all.sort_unstable_by(compare_neighbors)
+            return all
+        }
+
+        self.rebuild()
+        let root = self.root.unwrap()
+        let mut work = List<(usize, f64)>.new()
+        work.push((root, self.nodes[root].bounds.distance(point)))
+        let mut selected = PriorityHeap<RankedNeighbor>.new()
+        let mut cutoff = f64.INFINITY
+        while let Option.Some((at, lower_bound)) = work.pop() {
+            if lower_bound > cutoff {
+                continue
+            }
+            let node = &self.nodes[at]
+            for i in node.slots.iter() {
+                let item = self.items[i]
+                let distance = item.bounds.distance(point)
+                if distance > cutoff {
+                    continue
+                }
+                let candidate = RankedNeighbor { value: Neighbor { id: item.id, distance } }
+                if selected.len() < limit {
+                    selected.push(candidate)
+                } else if candidate < *selected.peek().unwrap() {
+                    let _ = selected.pop()
+                    selected.push(candidate)
+                }
+                if selected.len() == limit {
+                    cutoff = selected.peek().unwrap().value.distance
+                }
+            }
+
+            // Stack traversal keeps pending siblings bounded by tree depth
+            // and visits the nearest child first, tightening the cutoff early.
+            let mut closest: Option<(usize, f64)> = Option.None
+            for child in node.children.iter() {
+                let bound = self.nodes[child].bounds.distance(point)
+                // Equal bounds stay eligible: the tie could have a lower ID.
+                if bound > cutoff {
+                    continue
+                }
+                if closest.is_none_or(|old| bound < old.1) {
+                    if let Option.Some(old) = closest {
+                        work.push(old)
+                    }
+                    closest = Option.Some((child, bound))
+                } else {
+                    work.push((child, bound))
+                }
+            }
+            if let Option.Some(child) = closest {
+                work.push(child)
+            }
+        }
+
+        let mut result = List<Neighbor>.with_capacity(selected.len())
+        while let Option.Some(entry) = selected.pop() {
+            result.push(entry.value)
+        }
+        let len = result.len()
+        for i in 0..len / 2 {
+            result.swap(i, len - 1 - i)
+        }
+        result
     }
 }
 
@@ -388,6 +496,19 @@ KdTree {
     fn nearest(&mut self, point: Point2): Option<Neighbor> {
         self.index.nearest(point)
     }
+    /// Return up to `count` nearest points, sorted by distance then ID.
+    /// A zero count or invalid query point returns an empty list.
+    ///
+    /// ```
+    /// use geometry.{Point2, KdTree}
+    /// let p = Point2.new(0.0, 0.0)
+    /// let mut index = KdTree.new()
+    /// assert(index.insert(5, Point2.new(1.0, 0.0)))
+    /// assert_eq(index.nearest_k(p, 2)[0].id, 5)
+    /// ```
+    fn nearest_k(&mut self, point: Point2, count: usize): List<Neighbor> {
+        self.index.nearest_k(point, count)
+    }
     /// Return the number of registered entries.
     ///
     /// ```
@@ -463,6 +584,19 @@ Quadtree {
     /// ```
     fn nearest(&mut self, point: Point2): Option<Neighbor> {
         self.index.nearest(point)
+    }
+    /// Return up to `count` nearest points, sorted by distance then ID.
+    /// A zero count or invalid query point returns an empty list.
+    ///
+    /// ```
+    /// use geometry.{Point2, Quadtree}
+    /// let p = Point2.new(0.0, 0.0)
+    /// let mut index = Quadtree.new()
+    /// assert(index.insert(5, Point2.new(1.0, 0.0)))
+    /// assert_eq(index.nearest_k(p, 2)[0].id, 5)
+    /// ```
+    fn nearest_k(&mut self, point: Point2, count: usize): List<Neighbor> {
+        self.index.nearest_k(point, count)
     }
     /// Return the number of registered entries.
     ///
@@ -540,6 +674,19 @@ RTree {
     fn nearest(&mut self, point: Point2): Option<Neighbor> {
         self.index.nearest(point)
     }
+    /// Return up to `count` nearest rectangles, sorted by distance then ID.
+    /// A zero count or invalid query point returns an empty list.
+    ///
+    /// ```
+    /// use geometry.{Point2, RTree, Rect}
+    /// let p = Point2.new(0.0, 0.0)
+    /// let mut index = RTree.new()
+    /// assert(index.insert(5, Rect.new(p, Point2.new(1.0, 0.0))))
+    /// assert_eq(index.nearest_k(p, 2)[0].id, 5)
+    /// ```
+    fn nearest_k(&mut self, point: Point2, count: usize): List<Neighbor> {
+        self.index.nearest_k(point, count)
+    }
     /// Return the number of registered entries.
     ///
     /// ```
@@ -587,6 +734,8 @@ test "all three indexes match a seeded brute force scan after insert and remove"
         let mut rectangles = List<usize>.new()
         let mut closest = Neighbor { id: usize.MAX, distance: f64.INFINITY }
         let mut closest_box = closest
+        let mut top_points = List<Neighbor>.new()
+        let mut top_boxes = List<Neighbor>.new()
         for id in 0..points.len() {
             if id % 7 == 0 {
                 continue
@@ -601,6 +750,8 @@ test "all three indexes match a seeded brute force scan after insert and remove"
             }
             let distance = start.distance(point)
             let rectangle_distance = rect.distance(start)
+            top_points.push(Neighbor { id, distance })
+            top_boxes.push(Neighbor { id, distance: rectangle_distance })
             if distance < closest.distance {
                 closest = Neighbor { id, distance }
             }
@@ -614,5 +765,38 @@ test "all three indexes match a seeded brute force scan after insert and remove"
         assert_eq(kd.nearest(start).unwrap(), closest)?
         assert_eq(quad.nearest(start).unwrap(), closest)?
         assert_eq(rt.nearest(start).unwrap(), closest_box)?
+        let count = i % 23 + 1
+        top_points.sort_by(compare_neighbors)
+        top_boxes.sort_by(compare_neighbors)
+        top_points.truncate(count)
+        top_boxes.truncate(count)
+        assert_eq(kd.nearest_k(start, count), top_points)?
+        assert_eq(quad.nearest_k(start, count), top_points)?
+        assert_eq(rt.nearest_k(start, count), top_boxes)?
     }
+}
+
+test "k-nearest rejects invalid queries and breaks ties across tree branches by ID" {
+    let mut kd = KdTree.new()
+    let mut quad = Quadtree.new()
+    let mut rt = RTree.new()
+    let origin = Point2.new(0.0, 0.0)
+    assert(kd.nearest_k(origin, 6).is_empty())?
+    for i in 0 as usize..24 {
+        let id = 100 - i
+        let p = Point2.new(if i % 2 == 0 { 1.0 } else { -1.0 }, 0.0)
+        assert(kd.insert(id, p))?
+        assert(quad.insert(id, p))?
+        assert(rt.insert(id, Rect.new(p, p)))?
+    }
+    let expected = List.from([Neighbor { id: 77, distance: 1.0 }, Neighbor { id: 78, distance: 1.0 }])
+    assert_eq(kd.nearest_k(origin, 2), expected)?
+    assert_eq(quad.nearest_k(origin, 2), expected)?
+    assert_eq(rt.nearest_k(origin, 2), expected)?
+    assert(kd.nearest_k(origin, 0).is_empty())?
+    assert(quad.nearest_k(Point2.new(f64.NAN, 0.0), 2).is_empty())?
+    let all = rt.nearest_k(origin, usize.MAX)
+    assert_eq(all.len(), 24)?
+    assert_eq(all[0].id, 77)?
+    assert_eq(all[23].id, 100)?
 }

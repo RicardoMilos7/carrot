@@ -7,11 +7,12 @@ priv use datetime.OffsetDateTime
 priv use mime.MediaType
 
 priv use errors.EmailError
-priv use mailbox.{Mailbox, safe_field}
+priv use mailbox.{Mailbox, atext, safe_field}
 
 priv const MAX_BYTES: usize = 8388608
 priv const MAX_PARTS: usize = 32
 priv const MAX_RECIPIENTS: usize = 64
+priv const MAX_REFERENCES: usize = 64
 
 /// Owned MIME attachment metadata and a bounded binary body.
 /// ```
@@ -74,6 +75,85 @@ Attachment {
     }
 }
 
+/// A validated RFC 5322 message ID, without folding or comments.
+/// A caller generating IDs is responsible for making them globally unique.
+/// ```
+/// # use email
+/// let id = email.MessageId.parse("<ticket-42@support.example>").unwrap()
+/// assert_eq(id.as_str(), "ticket-42@support.example")
+/// ```
+struct MessageId : Clone, Eq, Debug {
+    priv value: String,
+}
+
+MessageId {
+    /// Accepts a bare or angle-bracketed modern message ID; preserves its case.
+    /// ```
+    /// # use email
+    /// let id = email.MessageId.parse("Ticket+42@Support.Example").unwrap()
+    /// assert_eq(id.as_str(), "Ticket+42@Support.Example")
+    /// assert(email.MessageId.parse("Ticket..42@support.example").is_err())
+    /// ```
+    fn parse(source: str): Result<MessageId, EmailError> {
+        let value = if source.starts_with("<") && source.ends_with(">") && source.len() >= 2 {
+            source[1..source.len() - 1]
+        } else {
+            source
+        }
+        if value.len() > 255 {
+            return Result.Err(EmailError.Limit)
+        }
+        let split = value.find('@') orelse return Result.Err(EmailError.Header)
+        let left = value[0..split]
+        let right = value[split + 1..value.len()]
+        if !message_id_atom(left) || !(message_id_atom(right) || message_id_literal(right)) {
+            return Result.Err(EmailError.Header)
+        }
+        Result.Ok(MessageId { value: value.to_string() })
+    }
+
+    /// Returns the validated identifier without its angle brackets.
+    /// ```
+    /// # use email
+    /// let id = email.MessageId.parse("<id@example.test>").unwrap()
+    /// assert_eq(id.as_str(), "id@example.test")
+    /// ```
+    fn as_str(&self): str {
+        self.value.as_str()
+    }
+}
+
+priv fn message_id_atom(text: str): bool {
+    if text.len() == 0 || text.starts_with(".") || text.ends_with(".") || text.contains("..") {
+        return false
+    }
+    for byte in text.as_bytes() {
+        if byte != 46 && !atext(byte) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn message_id_literal(text: str): bool {
+    if text.len() < 2 || !text.starts_with("[") || !text.ends_with("]") {
+        return false
+    }
+    for byte in text.as_bytes()[1..text.len() - 1] {
+        // RFC 5322 dtext, without obsolete quoted or folded forms.
+        if !(byte >= 33 && byte <= 90 || byte >= 94 && byte <= 126) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn put_message_id(out: &mut String, id: &MessageId) {
+    out.push_str("<")
+    out.push_str(id.as_str())
+    out.push_str(">")
+}
+
 /// An application-owned mail message before MIME encoding.
 /// ```
 /// # use email
@@ -86,6 +166,10 @@ struct Message : Clone {
     priv to: List<Mailbox>,
     priv cc: List<Mailbox>,
     priv bcc: List<Mailbox>,
+    priv reply_to: List<Mailbox>,
+    priv message_id: Option<MessageId>,
+    priv in_reply_to: Option<MessageId>,
+    priv references: List<MessageId>,
     priv subject: String,
     priv plain: String,
     priv html: Option<String>,
@@ -113,6 +197,10 @@ Message {
                 to: List<Mailbox>.new(),
                 cc: List<Mailbox>.new(),
                 bcc: List<Mailbox>.new(),
+                reply_to: List<Mailbox>.new(),
+                message_id: Option.None,
+                in_reply_to: Option.None,
+                references: List<MessageId>.new(),
                 subject: subject.to_string(),
                 plain: plain.to_string(),
                 html: Option.None,
@@ -136,6 +224,69 @@ Message {
             return Result.Err(EmailError.Limit)
         }
         self.html = Option.Some(html.to_string())
+        Result.Ok(())
+    }
+
+    /// Adds a Reply-To mailbox without adding it to the SMTP envelope.
+    /// ```
+    /// # use email
+    /// let from = email.Mailbox.parse("status@example.test").unwrap()
+    /// let mut mail = email.Message.new(from, "Status", "Ready").unwrap()
+    /// mail.add_reply_to(email.Mailbox.parse("support@example.test").unwrap()).unwrap()
+    /// assert(mail.recipients().is_empty())
+    /// ```
+    fn add_reply_to(&mut self, mailbox: Mailbox): Result<(), EmailError> {
+        if self.reply_to.len() >= MAX_RECIPIENTS {
+            return Result.Err(EmailError.Limit)
+        }
+        self.reply_to.push(mailbox)
+        Result.Ok(())
+    }
+
+    /// Sets the Message-ID header. Replaces any previously configured ID.
+    /// ```
+    /// # use email
+    /// # use datetime.OffsetDateTime
+    /// let from = email.Mailbox.parse("status@example.test").unwrap()
+    /// let mut mail = email.Message.new(from, "Status", "Ready").unwrap()
+    /// mail.set_message_id(email.MessageId.parse("status-42@example.test").unwrap())
+    /// let date = OffsetDateTime.from_unix_timestamp(0, 0).unwrap()
+    /// assert(mail.encode(date).unwrap().as_str().contains("Message-ID: <status-42@example.test>"))
+    /// ```
+    fn set_message_id(&mut self, id: MessageId) {
+        self.message_id = Option.Some(id)
+    }
+
+    /// Sets the immediate parent ID for a reply.
+    /// ```
+    /// # use email
+    /// # use datetime.OffsetDateTime
+    /// let from = email.Mailbox.parse("status@example.test").unwrap()
+    /// let mut mail = email.Message.new(from, "Re: Status", "Ready").unwrap()
+    /// mail.set_in_reply_to(email.MessageId.parse("status-42@example.test").unwrap())
+    /// let date = OffsetDateTime.from_unix_timestamp(0, 0).unwrap()
+    /// assert(mail.encode(date).unwrap().as_str().contains("In-Reply-To: <status-42@example.test>"))
+    /// ```
+    fn set_in_reply_to(&mut self, parent: MessageId) {
+        self.in_reply_to = Option.Some(parent)
+    }
+
+    /// Appends a References ID in thread order, oldest first then the parent.
+    /// The reference list is folded between identifiers, never inside one.
+    /// ```
+    /// # use email
+    /// # use datetime.OffsetDateTime
+    /// let from = email.Mailbox.parse("status@example.test").unwrap()
+    /// let mut mail = email.Message.new(from, "Re: Status", "Ready").unwrap()
+    /// mail.add_reference(email.MessageId.parse("status-42@example.test").unwrap()).unwrap()
+    /// let date = OffsetDateTime.from_unix_timestamp(0, 0).unwrap()
+    /// assert(mail.encode(date).unwrap().as_str().contains("References: <status-42@example.test>"))
+    /// ```
+    fn add_reference(&mut self, id: MessageId): Result<(), EmailError> {
+        if self.references.len() >= MAX_REFERENCES {
+            return Result.Err(EmailError.Limit)
+        }
+        self.references.push(id)
         Result.Ok(())
     }
 
@@ -177,7 +328,7 @@ Message {
         if self.from.requires_smtp_utf8() {
             return true
         }
-        for item in self.to.iter().chain(self.cc.iter()).chain(self.bcc.iter()) {
+        for item in self.to.iter().chain(self.cc.iter()).chain(self.bcc.iter()).chain(self.reply_to.iter()) {
             if item.requires_smtp_utf8() {
                 return true
             }
@@ -297,6 +448,26 @@ Message {
         out.push_str("\r\n")
         put_recipients(&mut out, "To", self.to.as_slice())
         put_recipients(&mut out, "Cc", self.cc.as_slice())
+        put_recipients(&mut out, "Reply-To", self.reply_to.as_slice())
+        if let Option.Some(id) = self.message_id {
+            out.push_str("Message-ID: ")
+            put_message_id(&mut out, &id)
+            out.push_str("\r\n")
+        }
+        if let Option.Some(parent) = self.in_reply_to {
+            out.push_str("In-Reply-To: ")
+            put_message_id(&mut out, &parent)
+            out.push_str("\r\n")
+        }
+        if !self.references.is_empty() {
+            out.push_str("References: ")
+            put_message_id(&mut out, &self.references[0])
+            for i in 1..self.references.len() {
+                out.push_str("\r\n ")
+                put_message_id(&mut out, &self.references[i])
+            }
+            out.push_str("\r\n")
+        }
         out.push_str("Subject: ")
         if needs_encoded_word(self.subject.as_str()) {
             encoded_words(&mut out, self.subject.as_str())
@@ -481,4 +652,84 @@ priv fn file_part(out: &mut String, part: &Attachment) {
     out.push_str("\r\nContent-Transfer-Encoding: base64\r\n\r\n")
     BASE64_MIME.encode_to(part.data.as_slice(), out)
     out.push_str("\r\n")
+}
+
+priv use smtp.{Smtp, TestServer}
+
+test "modern message identifiers preserve syntax and reject noncanonical fields" {
+    assert_eq(MessageId.parse("Ticket+42@Example.test").unwrap().as_str(), "Ticket+42@Example.test")?
+    assert_eq(MessageId.parse("<ticket@[IPv6:2001:db8::1]>").unwrap().as_str(), "ticket@[IPv6:2001:db8::1]")?
+    for bad in [
+        "",
+        "not-an-id",
+        "<foo@example.test",
+        "foo@example.test>",
+        "a..b@example.test",
+        "a@b..test",
+        "a@[]x",
+        "a@b@c",
+        "a(comment)@example.test",
+        "a@a\r\n b",
+        "a@é.test",
+        "ñ@example.test",
+        "<>",
+        "a@[foo bar]",
+        "a@[foo\\bar]",
+    ] {
+        assert(MessageId.parse(bad).is_err())?
+    }
+    let huge = "x".repeat(256)
+    assert(
+        match MessageId.parse(huge.as_str()) {
+            Result.Err(EmailError.Limit) => true,
+            _ => false,
+        },
+    )?
+}
+
+test "SMTP keeps Reply-To and thread headers out of the envelope" {
+    let mut server = TestServer.start().unwrap()
+    let mut smtp = Smtp.connect_loopback(server.port, "app.example").unwrap()
+    let from = Mailbox.parse("status@example.test").unwrap()
+    let mut mail = Message.new(from, "Re: Status", "Ready").unwrap()
+    mail.add_to(Mailbox.parse("dest@example.test").unwrap()).unwrap()
+    mail.add_reply_to(Mailbox.parse("Revisión <support@example.test>").unwrap()).unwrap()
+    mail.add_reply_to(Mailbox.parse("archive@example.test").unwrap()).unwrap()
+    let parent = MessageId.parse("status-42@example.test").unwrap()
+    mail.set_message_id(MessageId.parse("response-43@example.test").unwrap())
+    mail.set_in_reply_to(parent.clone())
+    mail.add_reference(MessageId.parse("root@example.test").unwrap()).unwrap()
+    mail.add_reference(parent).unwrap()
+    assert(!mail.requires_smtp_utf8())?
+    let date = OffsetDateTime.from_unix_timestamp(0, 0).unwrap()
+    smtp.send(&mail, date).unwrap()
+    smtp.quit().unwrap()
+    let accepted = server.finish().unwrap()
+    assert_eq(accepted.len(), 1)?
+    assert_eq(accepted[0].recipients.len(), 1)?
+    assert_eq(accepted[0].recipients[0].as_str(), "<dest@example.test>")?
+    assert(accepted[0].wire.contains("Reply-To: =?UTF-8?B?"))?
+    assert(accepted[0].wire.contains(" <support@example.test>,\r\n archive@example.test\r\n"))?
+    assert(accepted[0].wire.contains("Message-ID: <response-43@example.test>\r\n"))?
+    assert(accepted[0].wire.contains("In-Reply-To: <status-42@example.test>\r\n"))?
+    assert(accepted[0].wire.contains("References: <root@example.test>\r\n <status-42@example.test>\r\n"))?
+}
+
+test "UTF-8 Reply-To is refused before SMTP submission when the peer lacks SMTPUTF8" {
+    let mut server = TestServer.start(smtp_utf8: false).unwrap()
+    let mut smtp = Smtp.connect_loopback(server.port, "app.example").unwrap()
+    let from = Mailbox.parse("status@example.test").unwrap()
+    let mut mail = Message.new(from, "Status", "Ready").unwrap()
+    mail.add_to(Mailbox.parse("dest@example.test").unwrap()).unwrap()
+    mail.add_reply_to(Mailbox.parse("数学@example.test").unwrap()).unwrap()
+    assert(mail.requires_smtp_utf8())?
+    let date = OffsetDateTime.from_unix_timestamp(0, 0).unwrap()
+    assert(
+        match smtp.send(&mail, date) {
+            Result.Err(EmailError.Unsupported) => true,
+            _ => false,
+        },
+    )?
+    smtp.quit().unwrap()
+    assert(server.finish().unwrap().is_empty())?
 }

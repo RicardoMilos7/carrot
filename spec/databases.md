@@ -290,7 +290,7 @@ Stage 3, issue #603. Lives inside the existing `db` package (`use db`), layered 
   are resolved to visible snapshot tables, columns and explicit `AS` aliases; ambiguous unqualified columns and
   references to later joins are rejected. Unquoted PostgreSQL names fold to lowercase; otherwise names are
   matched exactly. The supported grammar is one `SELECT` from tables, including `INNER JOIN` or `LEFT JOIN`,
-  projections, arithmetic, comparisons, boolean expressions, `IS [NOT] NULL`, `IN (...)`, `LIKE`, grouping,
+  projections, arithmetic, comparisons, boolean expressions, `IS [NOT] NULL`, `[NOT] IN (...)`, `[NOT] LIKE`, `[NOT] BETWEEN`, grouping,
   sorting and `LIMIT`; or `INSERT ... (columns) VALUES ...`, `UPDATE ... SET ...`, or `DELETE` with
   dialect-appropriate `RETURNING`. SQL is limited to 16 KiB, 2,048 tokens, and 32 nested expression levels.
   Comments, subqueries, CTEs, cross-schema names, window functions, non-listed functions and vendor-specific

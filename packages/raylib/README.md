@@ -54,3 +54,43 @@ For a layout-only check against an installed compatible C SDK, compile
 `cc -std=c17 -fsyntax-only packages/raylib/tests/write_reference.c` with the SDK's
 include directory. The corresponding Carrot test checks the same sizes,
 alignments, and field offsets for all covered types.
+
+## Sound playback
+
+Call `open_audio` once. Load a trusted sound from disk or make a sound
+from interleaved mono or stereo `i16` PCM with `sound_from_pcm16`. The
+input slice is only borrowed for the synchronous conversion; raylib owns
+the playback copy. `SoundSettings` controls volume, pitch, and stereo pan.
+Play, pause, resume, stop, and query playback through the typed sound ID.
+`close_audio` unloads every remaining sound before closing the device. It
+leaves the window and CPU images alone, and you can reopen audio later.
+
+Run `carrot run packages/raylib/examples/sound_playback.ct -- /path/to/raylib`
+with an audio device configured. For a deterministic Linux test with no
+physical device, build the mock against the same raylib SDK:
+
+```sh
+cc -std=c17 -fPIC -shared -I "$RAYLIB_SDK/include" packages/raylib/tests/audio_lifecycle.c \
+  -Wl,--no-as-needed -L "$RAYLIB_SDK/lib" -Wl,-rpath,"$RAYLIB_SDK/lib" -lraylib \
+  -o "$PWD/raylib_audio_lifecycle.so"
+carrot run packages/raylib/examples/sound_playback.ct -- "$PWD/raylib_audio_lifecycle.so" --fixture
+```
+
+The mock checks the PCM ABI, conversion failure cleanup, invalid settings,
+playback transitions, stale IDs, and exact unload/close order and counts.
+It does not verify physical playback or audio rendering quality.
+
+## 3D scenes
+
+Inside `Session.draw`, call `Frame.draw_3d` once for a camera and submit
+multiple models and cuboids to that pass. `ModelPose` provides axis-angle
+rotation and independent scale per axis. The pass restores 2D drawing on
+return, so HUDs can be drawn afterward even if a scene draw returned an error.
+Use `Frame.model` as a shortcut for drawing one model.
+
+```sh
+carrot run packages/raylib/examples/scene.ct -- /path/to/raylib packages/raylib/tests/triangle.obj
+```
+
+This opens a hidden window and checks invalid cameras, model upload and draw,
+3D-to-2D transitions, and error recovery after a model is released.

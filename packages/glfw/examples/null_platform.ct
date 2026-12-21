@@ -1,6 +1,6 @@
 use std.env.args
 
-use glfw.{ButtonState, ClientApi, GlfwError, Platform, Session}
+use glfw.{ButtonState, ClientApi, GlContextConfig, GlProfile, GlfwError, Platform, Session}
 
 fn main(): Result<()> {
     let argv = args()
@@ -24,6 +24,19 @@ fn main(): Result<()> {
     session.resize(id, 320, 200)?
     session.poll()?
     assert_eq(session.size(id)?, (320, 200))
+    assert_eq(session.framebuffer_size(id)?, (320, 200))
+    assert(if let Result.Err(GlfwError.OpenGlWindow) = session.gl_version(id) { true } else { false })
+    let malformed = session.create_gl_window(32, 32, "Invalid", GlContextConfig.new(3, 1, GlProfile.Core), false)
+    assert(if let Result.Err(GlfwError.InvalidArgument) = malformed { true } else { false })
+    let interval = session.swap_interval(1)
+    assert(if let Result.Err(GlfwError.Native(code, _)) = interval { code == 0x00010002 } else { false })
+    unsafe {
+        let missing = session.gl_proc_address("glClear")
+        assert(if let Result.Err(GlfwError.Native(code, _)) = missing { code == 0x00010002 } else { false })
+        let malformed = session.gl_proc_address("glé")
+        assert(if let Result.Err(GlfwError.InvalidArgument) = malformed { true } else { false })
+    }
+
     assert_eq(session.key(id, 65)?, ButtonState.Released)
     let invalid = session.key(id, 4096)
     assert(

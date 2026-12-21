@@ -103,6 +103,9 @@ struct Properties : Clone, Eq, Debug {
     max_packet_size: Option<u32>,
     retain_available: Option<bool>,
     server_keep_alive: Option<u16>,
+    wildcard_subscriptions_available: Option<bool>,
+    subscription_ids_available: Option<bool>,
+    shared_subscriptions_available: Option<bool>,
 }
 
 Properties {
@@ -128,6 +131,9 @@ Properties {
             max_packet_size: Option.None,
             retain_available: Option.None,
             server_keep_alive: Option.None,
+            wildcard_subscriptions_available: Option.None,
+            subscription_ids_available: Option.None,
+            shared_subscriptions_available: Option.None,
         }
     }
 
@@ -302,6 +308,14 @@ Parse {
         let v = self.body[self.pos]
         self.pos += 1
         Result.Ok(v)
+    }
+
+    fn bool_byte(&mut self): Result<bool, MqttError> {
+        match self.u8()? {
+            0 => Result.Ok(false),
+            1 => Result.Ok(true),
+            _ => Result.Err(MqttError.Malformed),
+        }
     }
 
     fn u16(&mut self): Result<u16, MqttError> {
@@ -535,21 +549,9 @@ priv fn read_properties(p: &mut Parse, packet_type: u8): Result<Properties, Mqtt
                 }
                 out.max_packet_size = Option.Some((hi as u32) << 16 | lo as u32)
             }
-            40 if packet_type == 2 => {
-                if p.u8()? > 1 {
-                    return Result.Err(MqttError.Malformed)
-                }
-            }
-            41 if packet_type == 2 => {
-                if p.u8()? > 1 {
-                    return Result.Err(MqttError.Malformed)
-                }
-            }
-            42 if packet_type == 2 => {
-                if p.u8()? > 1 {
-                    return Result.Err(MqttError.Malformed)
-                }
-            }
+            40 if packet_type == 2 => out.wildcard_subscriptions_available = Option.Some(p.bool_byte()?),
+            41 if packet_type == 2 => out.subscription_ids_available = Option.Some(p.bool_byte()?),
+            42 if packet_type == 2 => out.shared_subscriptions_available = Option.Some(p.bool_byte()?),
             _ => return Result.Err(MqttError.Malformed),
         }
     }

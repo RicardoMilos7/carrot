@@ -27,9 +27,11 @@ fn main(): Result<()> {
   whose type differs from the stored column is an error.
 - **Transform:** `select` chooses columns in the requested order; `filter`
   accepts a typed predicate that sees nulls; `sorted` is stable and puts nulls
-  last; `concat` stacks identical schemas.
+  last. Use `sorted_by` with multiple `SortKey` values for independent direction
+  and null placement. `concat` stacks identical schemas.
 - **Summarize:** `group_by` produces one row per key in first-seen order.
-  Null keys form a group of their own. `Count` counts non-null values;
+  Use `group_by_columns` to group by a tuple like region and year. Null keys
+  form a group of their own in each key position. `Count` counts non-null values;
   `Sum`, `Mean`, `Min`, and `Max` operate on numeric columns, ignoring nulls.
 - **Relate tables:** `inner_join` and `left_join` compare same-type integer,
   boolean, or string keys. Null keys never match. When multiple right rows

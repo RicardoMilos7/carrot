@@ -1,0 +1,47 @@
+use std.env
+
+use raylib.{Camera3D, ModelPose, Session, Vector3, rgba}
+
+fn point(x: f32, y: f32, z: f32): Vector3 {
+    Vector3 { x, y, z }
+}
+
+fn main(): Result<()> {
+    let argv = env.args()
+    if argv.len() != 3 {
+        panic("usage: scene <absolute raylib library path> <path to trusted triangle.obj>")
+    }
+    let mut ray = unsafe { Session.open_path(argv[1].as_str())? }
+    ray.open_window(160, 90, "Raylib 3D scene", hidden: true)?
+    let model = ray.load_model(argv[2].as_str())?
+    let camera = Camera3D {
+        position: point(3.0, 2.0, 5.0),
+        target: point(0.0, 0.0, 0.0),
+        up: point(0.0, 1.0, 0.0),
+        fovy: 45.0,
+        projection: 0,
+    }
+    let mut invalid_camera = camera
+    invalid_camera.up = point(0.0, 0.0, 0.0)
+    ray.draw(|frame| {
+        assert(frame.draw_3d(invalid_camera, |_| panic("invalid camera reached the callback")).is_err())
+        frame.clear(rgba(18, 19, 20))
+        frame.draw_3d(camera, |scene| {
+            let pose = ModelPose.new(position: point(-0.2, 0.0, 0.0), degrees: 25.0, scale: point(1.0, 0.8, 1.0))
+            scene.model(model, pose, rgba(255, 255, 255))?
+            scene.cube(point(1.0, 0.0, 0.0), point(0.6, 0.6, 0.6), rgba(235, 70, 95))?
+            scene.cube(point(2.0, 0.0, 0.0), point(0.2, 0.8, 0.4), rgba(90, 150, 255))
+        })?
+        frame.rectangle(2, 2, 12, 4, rgba(205, 215, 225))
+    })?
+    ray.close_model(model)?
+    ray.draw(|frame| {
+        frame.clear(rgba(18, 19, 20))
+        assert(frame.draw_3d(camera, |scene| scene.model(model, ModelPose.new(), rgba(255, 255, 255))).is_err())
+        // An early return from the previous pass must allow another 3D pass.
+        frame.draw_3d(camera, |scene| scene.cube(point(0.0, 0.0, 0.0), point(1.0, 1.0, 1.0), rgba(10, 180, 90)))?
+        frame.rectangle(2, 2, 12, 4, rgba(205, 215, 225))
+    })?
+    assert(ray.close_model(model).is_err())
+    Result.Ok(())
+}

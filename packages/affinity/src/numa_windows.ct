@@ -1,0 +1,380 @@
+//! Windows-only advisory NUMA striping. Keep the reservation owned while
+//! splitting it: releasing and then trying to reserve fixed addresses
+//! would race other allocators in the process.
+priv use std.target.{Os, os}
+
+priv use affinity.AffinityError
+
+priv const MEM_COMMIT: u32 = 0x1000
+priv const MEM_RESERVE: u32 = 0x2000
+priv const MEM_REPLACE_PLACEHOLDER: u32 = 0x4000
+priv const MEM_RELEASE: u32 = 0x8000
+priv const MEM_RESERVE_PLACEHOLDER: u32 = 0x40000
+priv const MEM_PRESERVE_PLACEHOLDER: u32 = 2
+priv const PAGE_NOACCESS: u32 = 1
+priv const PAGE_READWRITE: u32 = 4
+priv const NUMA_NODE_PARAMETER: u64 = 2
+priv const DEFAULT_STRIPE: usize = 1024 * 1024
+priv const MAX_STRIPES: usize = 65536
+
+// SYSTEM_INFO starts with a union containing either one DWORD or two WORDs.
+// The remaining fields use their native 64-bit Win32 ABI layout.
+priv struct WinSystemInfo : C {
+    processor_arch: u32,
+    page_size: u32,
+    min_address: usize,
+    max_address: usize,
+    active_cpu_mask: usize,
+    processor_count: u32,
+    processor_type: u32,
+    granularity: u32,
+    processor_level: u16,
+    processor_revision: u16,
+}
+
+// MEM_EXTENDED_PARAMETER: 8-bit Type, 56 reserved bits (zero), then the
+// 8-byte value union. The NUMA member encodes the node as ULong64.
+priv struct WinMemoryParameter : C {
+    tag: u64,
+    value: u64,
+}
+
+c {
+    priv fn GetSystemInfo(info: CPtr<WinSystemInfo>)
+    priv fn GetModuleHandleA(name: CPtr<CChar>): CPtr<CVoid>
+    priv fn GetProcAddress(module: CPtr<CVoid>, name: CPtr<CChar>): CPtr<CVoid>
+    priv fn GetNumaAvailableMemoryNodeEx(node: u16, bytes: CPtr<u64>): i32
+    priv fn VirtualFree(address: CPtr<u8>, size: usize, free_type: u32): i32
+}
+
+struct PreferredStripes {
+    priv vm: WinStripeVm,
+    priv page: usize,
+    priv stride: usize,
+    priv nodes: List<u32>,
+}
+
+PreferredStripes {
+    fn open(nodes: List<u32>, stripe_bytes: usize): Result<PreferredStripes, AffinityError> {
+        if os != Os.Windows {
+            return Result.Err(AffinityError.Unsupported)
+        }
+        let mut vm = WinStripeVm { entry: win_alloc2() }
+        if vm.entry == 0 {
+            return Result.Err(AffinityError.Unsupported)
+        }
+
+        let mut info = WinSystemInfo {
+            processor_arch: 0,
+            page_size: 0,
+            min_address: 0,
+            max_address: 0,
+            active_cpu_mask: 0,
+            processor_count: 0,
+            processor_type: 0,
+            granularity: 0,
+            processor_level: 0,
+            processor_revision: 0,
+        }
+        unsafe { GetSystemInfo((&mut info) as CPtr<WinSystemInfo>) }
+        let page = info.page_size as usize
+        let granularity = info.granularity as usize
+        let stride = stripe_size(stripe_bytes, page, granularity)?
+        for node in nodes.iter() {
+            // Validate existence, not capacity: an existing node may report
+            // zero free bytes. Windows still decides physical placement.
+            let mut free_bytes: u64 = 0
+            if unsafe { GetNumaAvailableMemoryNodeEx(node as u16, (&mut free_bytes) as CPtr<u64>) } == 0 {
+                return Result.Err(AffinityError.System)
+            }
+        }
+
+        // Exercise both split and replacement using two tiny stripes.
+        // Never commit a caller-sized stripe just to check the API at startup.
+        let probe_size = granularity + page
+        let probe = reserve_stripes(&mut vm, probe_size, page, granularity, nodes.as_slice())
+        if probe == 0 {
+            return Result.Err(AffinityError.System)
+        }
+        release_stripes(&mut vm, probe, probe_size, granularity)
+        Result.Ok(PreferredStripes { vm, page, stride, nodes })
+    }
+
+    fn allocate(&self, size: usize): usize {
+        let mut vm = self.vm
+        reserve_stripes(&mut vm, size, self.page, self.stride, self.nodes.as_slice())
+    }
+
+    fn deallocate(&self, base: usize, size: usize) {
+        let mut vm = self.vm
+        release_stripes(&mut vm, base, size, self.stride)
+    }
+}
+
+priv fn stripe_size(requested: usize, page: usize, granularity: usize): Result<usize, AffinityError> {
+    if page == 0
+        || granularity < page
+        || (granularity & (granularity - 1)) != 0
+        || granularity % page != 0
+        || granularity > usize.MAX - page {
+        return Result.Err(AffinityError.System)
+    }
+    if requested == 0 {
+        return Result.Ok(DEFAULT_STRIPE.max(granularity))
+    }
+    if requested < granularity || requested % granularity != 0 {
+        return Result.Err(AffinityError.InvalidSet)
+    }
+    Result.Ok(requested)
+}
+
+priv fn win_alloc2(): usize {
+    if os == Os.Windows {
+        let name = CString.from("VirtualAlloc2")
+        // Resolve via the system DLLs already in the process. The API can
+        // live in KernelBase or be exposed through Kernel32's forwarder.
+        // Do not load a library by searching the current directory.
+        for library in ["kernel32.dll", "kernelbase.dll"] {
+            let kernel = CString.from(library)
+            unsafe {
+                let module = GetModuleHandleA(kernel.as_ptr())
+                if !module.is_null() {
+                    let raw = GetProcAddress(module, name.as_ptr())
+                    if !raw.is_null() {
+                        return raw as usize
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
+priv struct WinStripeVm : Copy {
+    entry: usize,
+}
+
+// The narrow seam keeps the actual transaction (including failure cleanup)
+// identical for native Windows and deterministic in-process tests.
+priv interface StripeVm {
+    fn reserve(&mut self, bytes: usize): usize
+    fn split_prefix(&mut self, address: usize, bytes: usize): bool
+    fn replace(&mut self, address: usize, bytes: usize, preferred: u32): bool
+    fn release(&mut self, address: usize)
+}
+
+WinStripeVm : StripeVm {
+    fn reserve(&mut self, bytes: usize): usize {
+        if os == Os.Windows {
+            unsafe {
+                let call = self.entry as c fn(isize, CPtr<u8>, usize, u32, u32, CPtr<WinMemoryParameter>, u32): CPtr<u8>
+                return call(
+                    0,
+                    CPtr.null(),
+                    bytes,
+                    MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                    PAGE_NOACCESS,
+                    CPtr.null(),
+                    0,
+                ) as usize
+            }
+        }
+        0
+    }
+
+    fn split_prefix(&mut self, address: usize, bytes: usize): bool {
+        if os == Os.Windows {
+            return unsafe { VirtualFree(address as CPtr<u8>, bytes, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != 0 }
+        }
+        false
+    }
+
+    fn replace(&mut self, address: usize, bytes: usize, preferred: u32): bool {
+        if os == Os.Windows {
+            let mut param = WinMemoryParameter { tag: NUMA_NODE_PARAMETER, value: preferred as u64 }
+            unsafe {
+                let call = self.entry as c fn(isize, CPtr<u8>, usize, u32, u32, CPtr<WinMemoryParameter>, u32): CPtr<u8>
+                // A successful replace can only return the requested address.
+                return call(
+                    0,
+                    address as CPtr<u8>,
+                    bytes,
+                    MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
+                    PAGE_READWRITE,
+                    (&mut param) as CPtr<WinMemoryParameter>,
+                    1,
+                ) as usize ==
+                    address
+            }
+        }
+        false
+    }
+
+    fn release(&mut self, address: usize) {
+        if os == Os.Windows {
+            // Both placeholders and the private replacements are released
+            // individually by base address with a zero size.
+            let _ = unsafe { VirtualFree(address as CPtr<u8>, 0, MEM_RELEASE) }
+        }
+    }
+}
+
+priv fn reserve_stripes<A: StripeVm>(api: &mut A, size: usize, page: usize, stride: usize, nodes: [u32]): usize {
+    if size == 0 || size > usize.MAX - (page - 1) || (size - 1) / stride >= MAX_STRIPES {
+        return 0
+    }
+    let bytes = ((size + (page - 1)) / page) * page
+    let base = api.reserve(bytes)
+    if base == 0 {
+        return 0
+    }
+    let mut offset: usize = 0
+    let mut index: usize = 0
+    while offset < bytes {
+        let left = bytes - offset
+        let chunk = stride.min(left)
+        let at = base + offset
+        let has_tail = left > chunk
+        if has_tail && !api.split_prefix(at, chunk) {
+            // The untouched remainder is still one placeholder.
+            api.release(at)
+            release_stripes(api, base, offset, stride)
+            return 0
+        }
+        if !api.replace(at, chunk, nodes[index]) {
+            // Replacement failed; the prefix and any tail are distinct
+            // placeholders, not part of the already committed region.
+            api.release(at)
+            if has_tail {
+                api.release(at + chunk)
+            }
+            release_stripes(api, base, offset, stride)
+            return 0
+        }
+        offset += chunk
+        index = (index + 1) % nodes.len()
+    }
+    base
+}
+
+priv fn release_stripes<A: StripeVm>(api: &mut A, base: usize, size: usize, stride: usize) {
+    let mut offset: usize = 0
+    while offset < size {
+        api.release(base + offset)
+        offset += stride.min(size - offset)
+    }
+}
+
+priv const TEST_BASE: usize = 0x100000
+priv const TEST_PAGE: usize = 4096
+priv const TEST_STRIDE: usize = 65536
+
+priv struct MockRegion : Copy {
+    bytes: usize,
+    preferred: Option<u32>,
+}
+
+priv struct MockStripeVm {
+    regions: Map<usize, MockRegion>,
+    fail_at: usize,
+    calls: usize,
+}
+
+MockStripeVm {
+    priv fn new(fail_at: usize): MockStripeVm {
+        MockStripeVm { regions: Map.new(), fail_at, calls: 0 }
+    }
+
+    priv fn refuse(&mut self): bool {
+        self.calls += 1
+        self.calls == self.fail_at
+    }
+}
+
+MockStripeVm : StripeVm {
+    fn reserve(&mut self, bytes: usize): usize {
+        assert(self.regions.is_empty())
+        assert(bytes > 0 && bytes % TEST_PAGE == 0)
+        if self.refuse() {
+            return 0
+        }
+        let _ = self.regions.insert(TEST_BASE, MockRegion { bytes, preferred: Option.None })
+        TEST_BASE
+    }
+
+    fn split_prefix(&mut self, address: usize, bytes: usize): bool {
+        let region = *self.regions.get(&address).unwrap()
+        assert_eq(region.preferred, Option.None)
+        assert(bytes > 0 && bytes < region.bytes && bytes % TEST_STRIDE == 0)
+        if self.refuse() {
+            return false
+        }
+        let _ = self.regions.insert(address, MockRegion { bytes, preferred: Option.None })
+        assert(!self.regions.contains_key(&(address + bytes)))
+        self.regions.insert(address + bytes, MockRegion { bytes: region.bytes - bytes, preferred: Option.None })
+        true
+    }
+
+    fn replace(&mut self, address: usize, bytes: usize, preferred: u32): bool {
+        let region = *self.regions.get(&address).unwrap()
+        assert_eq(region.bytes, bytes)
+        assert_eq(region.preferred, Option.None)
+        assert_eq(address % TEST_STRIDE, 0)
+        if self.refuse() {
+            return false
+        }
+        let _ = self.regions.insert(address, MockRegion { bytes, preferred: Option.Some(preferred) })
+        true
+    }
+
+    fn release(&mut self, address: usize) {
+        assert(self.regions.remove(&address).is_some())
+    }
+}
+
+test "advisory NUMA stripes round tail pages and rotate sparse nodes in input order" {
+    let ids: [u32; 2] = [41, 5]
+    let mut vm = MockStripeVm.new(0)
+    let size = TEST_STRIDE * 2 + TEST_PAGE + 1
+    let address = reserve_stripes(&mut vm, size, TEST_PAGE, TEST_STRIDE, ids[0..2])
+    assert_eq(address, TEST_BASE)?
+    assert_eq(vm.regions.len(), 3)?
+    assert_eq(vm.regions.get(&address).unwrap().preferred, Option.Some(41))?
+    assert_eq(vm.regions.get(&(address + TEST_STRIDE)).unwrap().preferred, Option.Some(5))?
+    let end = address + 2 * TEST_STRIDE
+    let last = vm.regions.get(&end).unwrap()
+    assert_eq(last.preferred, Option.Some(41))?
+    assert_eq(last.bytes, 2 * TEST_PAGE)?
+    release_stripes(&mut vm, address, size, TEST_STRIDE)
+    assert(vm.regions.is_empty())?
+}
+
+test "advisory NUMA stripe refusal releases each owned region exactly once" {
+    let ids: [u32; 2] = [41, 5]
+    let size = 2 * TEST_STRIDE + 1
+    // Reserve, then split/replace twice, then replace the last placeholder.
+    for step in (1 as usize)..=6 {
+        let mut vm = MockStripeVm.new(step)
+        assert_eq(reserve_stripes(&mut vm, size, TEST_PAGE, TEST_STRIDE, ids[0..2]), 0)?
+        assert_eq(vm.calls, step)?
+        assert(vm.regions.is_empty())?
+    }
+}
+
+test "advisory NUMA stripes reject invalid alignment and oversized requests before reserving" {
+    let ids: [u32; 1] = [41]
+    let mut vm = MockStripeVm.new(0)
+    assert_eq(stripe_size(0, TEST_PAGE, TEST_STRIDE)?, 1024 * 1024)?
+    assert_eq(stripe_size(0, TEST_PAGE, 2 * DEFAULT_STRIPE)?, 2 * DEFAULT_STRIPE)?
+    assert_eq(stripe_size(TEST_STRIDE, TEST_PAGE, TEST_STRIDE)?, TEST_STRIDE)?
+    assert_eq(
+        stripe_size(TEST_STRIDE + TEST_PAGE, TEST_PAGE, TEST_STRIDE).err(),
+        Option.Some(AffinityError.InvalidSet),
+    )?
+    assert_eq(stripe_size(0, 0, TEST_STRIDE).err(), Option.Some(AffinityError.System))?
+    for size in [0 as usize, usize.MAX] {
+        assert_eq(reserve_stripes(&mut vm, size, TEST_PAGE, TEST_STRIDE, ids[0..1]), 0)?
+    }
+    assert_eq(reserve_stripes(&mut vm, MAX_STRIPES + 1, 1, 1, ids[0..1]), 0)?
+    assert_eq(vm.calls, 0)?
+}

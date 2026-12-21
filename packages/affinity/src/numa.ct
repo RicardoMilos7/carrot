@@ -3,6 +3,7 @@ priv use std.alloc.Allocator
 priv use std.target.{Arch, Os, arch, os}
 
 priv use affinity.{AffinityError, current_node}
+priv use numa_windows.PreferredStripes
 
 priv const NODE_WORDS: usize = 16
 priv const NODE_BITS: usize = NODE_WORDS * 64
@@ -44,6 +45,7 @@ struct NodeAllocator {
     priv mask: [u64; NODE_WORDS],
     priv mode: i32,
     priv preferred: u32,
+    priv stripes: Option<PreferredStripes>,
 }
 
 NodeAllocator {
@@ -59,7 +61,8 @@ NodeAllocator {
         new_policy(ids[0..1], MPOL_BIND)
     }
 
-    /// Interleave allocations among the selected existing NUMA nodes.
+    /// On Linux, request kernel interleave among the selected existing nodes.
+    /// Win64 callers can request advisory stripes with `interleaved_preferred`.
     ///
     /// ```
     /// # use affinity
@@ -69,6 +72,56 @@ NodeAllocator {
     fn interleaved(nodes: [u32]): Result<NodeAllocator, AffinityError> {
         new_policy(nodes, MPOL_INTERLEAVE)
     }
+
+    /// On Win64, cycle preferred nodes in input order over a contiguous
+    /// region using one private allocation per stripe. This is advisory;
+    /// Windows may back any stripe with pages from other nodes.
+    ///
+    /// Stripe size defaults to 1 MiB (or the system allocation granularity
+    /// if larger). An explicit size must be a positive multiple of that
+    /// granularity. This constructor accepts distinct existing node IDs;
+    /// older hosts without VirtualAlloc2 return Unsupported. Each region
+    /// may contain up to 65,536 stripes; choose a larger stripe for bigger
+    /// buffers. A refused allocation never falls back to unstriped memory.
+    ///
+    /// ```
+    /// # use affinity
+    /// let preferred: [u32; 2] = [0, 1]
+    /// if let Result.Ok(alloc) = affinity.NodeAllocator.interleaved_preferred(preferred[0..2]) {
+    ///     let mut sample = List<u8, affinity.NodeAllocator>.new_in(alloc)
+    ///     sample.push(42)
+    ///     assert_eq(sample[0], 42)
+    /// }
+    /// ```
+    fn interleaved_preferred(nodes: [u32], stripe_bytes: usize = 0): Result<NodeAllocator, AffinityError> {
+        if os != Os.Windows {
+            return Result.Err(AffinityError.Unsupported)
+        }
+        let (mask, ordered) = distinct_nodes(nodes)?
+        let stripes = PreferredStripes.open(ordered, stripe_bytes)?
+        Result.Ok(NodeAllocator { mask, mode: MPOL_INTERLEAVE, preferred: nodes[0], stripes: Option.Some(stripes) })
+    }
+}
+
+priv fn distinct_nodes(nodes: [u32]): Result<([u64; NODE_WORDS], List<u32>), AffinityError> {
+    if nodes.is_empty() || nodes.len() > NODE_BITS {
+        return Result.Err(AffinityError.InvalidSet)
+    }
+    let mut mask: [u64; NODE_WORDS] = [0; NODE_WORDS]
+    let mut ordered = List<u32>.with_capacity(nodes.len())
+    for node in nodes {
+        let i = node as usize
+        if i >= NODE_BITS {
+            return Result.Err(AffinityError.InvalidSet)
+        }
+        let bit: u64 = 1 << (i % 64)
+        if (mask[i / 64] & bit) != 0 {
+            return Result.Err(AffinityError.InvalidSet)
+        }
+        mask[i / 64] |= bit
+        ordered.push(node)
+    }
+    Result.Ok((mask, ordered))
 }
 
 priv fn new_policy(nodes: [u32], mode: i32): Result<NodeAllocator, AffinityError> {
@@ -86,7 +139,7 @@ priv fn new_policy(nodes: [u32], mode: i32): Result<NodeAllocator, AffinityError
         }
         mask[i / 64] |= 1 << (i % 64)
     }
-    let mut alloc = NodeAllocator { mask, mode, preferred: nodes[0] }
+    let mut alloc = NodeAllocator { mask, mode, preferred: nodes[0], stripes: Option.None }
     unsafe {
         // A probe reserves an untouched anonymous page. Permission and
         // unsupported-memory-node failures are surfaced immediately.
@@ -115,6 +168,11 @@ NodeAllocator : Allocator {
                 return CPtr.null()
             }
             if os == Os.Windows {
+                if let Option.Some(stripes) = self.stripes.take() {
+                    let result = stripes.allocate(size)
+                    self.stripes = Option.Some(stripes)
+                    return result as CPtr<u8>
+                }
                 return VirtualAllocExNuma(GetCurrentProcess(), CPtr.null(), size, 0x3000, 4, self.preferred)
             }
             if os != Os.Linux {
@@ -166,7 +224,12 @@ NodeAllocator : Allocator {
         if os == Os.Linux {
             let _ = unsafe { munmap(pointer, size) }
         } else if os == Os.Windows {
-            let _ = unsafe { VirtualFree(pointer, 0, 0x8000) }
+            if let Option.Some(stripes) = self.stripes.take() {
+                unsafe { stripes.deallocate(pointer as usize, size) }
+                self.stripes = Option.Some(stripes)
+            } else {
+                let _ = unsafe { VirtualFree(pointer, 0, 0x8000) }
+            }
         }
     }
 }
@@ -208,5 +271,58 @@ test "Linux NUMA allocator binds and preserves resized contents when allowed" {
         assert(!grown.is_null())?
         assert_eq(*grown, 42)?
         alloc.deallocate(grown, 8192, 8)
+    }
+}
+
+test "preferred NUMA node lists reject duplicates and preserve supplied stripe order" {
+    let ids: [u32; 3] = [65, 1, 63]
+    let (mask, ordered) = distinct_nodes(ids[0..3])?
+    assert_eq(ordered, List.from([65 as u32, 1, 63]))?
+    assert_eq(mask[0], (1 as u64) << 63 | 2)?
+    assert_eq(mask[1], 2)?
+    let bad: [u32; 3] = [65, 1, 65]
+    assert_eq(distinct_nodes(bad[0..3]).err(), Option.Some(AffinityError.InvalidSet))?
+    let out_of_range: [u32; 1] = [NODE_BITS as u32]
+    assert_eq(distinct_nodes(out_of_range[0..1]).err(), Option.Some(AffinityError.InvalidSet))?
+    assert_eq(distinct_nodes(ids[0..0]).err(), Option.Some(AffinityError.InvalidSet))?
+}
+
+test "Windows advisory NUMA memory spans stripes and preserves bytes on resize" {
+    if os != Os.Windows {
+        let ids: [u32; 1] = [0]
+        assert_eq(NodeAllocator.interleaved_preferred(ids[0..1]).err(), Option.Some(AffinityError.Unsupported))?
+        return Result.Ok(())
+    }
+    let ids = [current_node()?]
+    let mut alloc = match NodeAllocator.interleaved_preferred(ids[0..1]) {
+        Result.Ok(value) => value,
+        Result.Err(AffinityError.Unsupported) => {
+            println("SKIP Windows VirtualAlloc2 unavailable")
+            return Result.Ok(())
+        }
+        Result.Err(why) => panic(format("{why}").as_str()),
+    }
+
+    // Even on a one-node host, verify a single allocation crosses two
+    // replaced regions, a rejected resize does not invalidate it, and
+    // copying across the seam allocates and frees the same kind of block.
+    let seam: usize = 1024 * 1024
+    let original = seam + 13
+    unsafe {
+        let ptr = alloc.allocate(original, 16)
+        assert(!ptr.is_null())?
+        assert_eq((ptr as usize) % 16, 0)?
+        *(ptr + (seam - 1)) = 41
+        *(ptr + seam) = 42
+        assert(alloc.reallocate(ptr, original, usize.MAX, 16).is_null())?
+        assert_eq(*(ptr + (seam - 1)), 41)?
+        assert_eq(*(ptr + seam), 42)?
+        let grown = alloc.reallocate(ptr, original, 2 * seam + 1, 16)
+        assert(!grown.is_null())?
+        assert_eq(*(grown + (seam - 1)), 41)?
+        assert_eq(*(grown + seam), 42)?
+        *(grown + 2 * seam) = 43
+        assert_eq(*(grown + 2 * seam), 43)?
+        alloc.deallocate(grown, 2 * seam + 1, 16)
     }
 }

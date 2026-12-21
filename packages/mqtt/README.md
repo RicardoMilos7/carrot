@@ -29,6 +29,10 @@ and neither path allows insecure verification or plaintext fallback.
   The client exposes incoming metadata and any broker-provided subscription IDs.
   When a Will is configured, set `ConnectOptions.will_delay` to delay broker
   publication after an unexpected disconnect.
+- Use `subscribe_with` to request MQTT 5 subscription IDs, No Local,
+  Retain As Published, and Retain Handling. The client checks advertised
+  wildcard, shared-subscription, and subscription-ID support before sending.
+  These options survive checkpoint restore and automatic resubscription.
 - `poll_with_reconnect` retries transport failures using a caller-supplied
   opener and bounded exponential backoff. A reconnect keeps in-flight
   IDs for a resumed broker session, or reestablishes subscriptions and
@@ -44,7 +48,7 @@ and neither path allows insecure verification or plaintext fallback.
   scope, acknowledged subscriptions, outgoing in-flight work, and incoming
   QoS 2 records waiting for PUBREL. It excludes negotiated connection state,
   topic-alias mappings and sockets. It preserves application metadata and
-  can read legacy version-1 checkpoints. Use the same endpoint/account and
+  can read legacy version-1 and version-2 checkpoints. Use the same endpoint/account and
   `clean_start = false` on restore. MQTT 5 needs a nonzero session expiry to
   retain broker state across reconnects. Limit checkpoints to private trusted
   storage: they contain message contents and carry no authentication.

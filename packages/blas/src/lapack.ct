@@ -221,11 +221,17 @@ Blas {
     /// ```
     fn getrf(&self, a: Matrix<f64>): Result<Lu<f64>, BlasError> {
         let mut factors = a
+        let mut view = factors.view_mut()
+        let pivot_rows = self.factor_window_f64(&mut view)?
+        Result.Ok(Lu { factors, pivot_rows })
+    }
+
+    priv fn factor_window_f64(&self, factors: &mut MatrixViewMut<f64>): Result<List<i32>, BlasError> {
         let la = factors.layout()
         let count = la.rows().min(la.cols())
         let mut pivot_rows = List<i32>.new()
         if count == 0 {
-            return Result.Ok(Lu { factors, pivot_rows })
+            return Result.Ok(pivot_rows)
         }
         pivot_rows.resize(count, 0)
         unsafe {
@@ -241,7 +247,7 @@ Blas {
             singular_status(info)?
         }
         check_pivots(la.rows(), pivot_rows.as_slice())?
-        Result.Ok(Lu { factors, pivot_rows })
+        Result.Ok(pivot_rows)
     }
 
     /// Solves A X = B (or Aᵀ X = B) from a square LU, overwriting B.
@@ -512,11 +518,17 @@ Blas {
     /// ```
     fn getrf_f32(&self, a: Matrix<f32>): Result<Lu<f32>, BlasError> {
         let mut factors = a
+        let mut view = factors.view_mut()
+        let pivot_rows = self.factor_window_f32(&mut view)?
+        Result.Ok(Lu { factors, pivot_rows })
+    }
+
+    priv fn factor_window_f32(&self, factors: &mut MatrixViewMut<f32>): Result<List<i32>, BlasError> {
         let la = factors.layout()
         let count = la.rows().min(la.cols())
         let mut pivot_rows = List<i32>.new()
         if count == 0 {
-            return Result.Ok(Lu { factors, pivot_rows })
+            return Result.Ok(pivot_rows)
         }
         pivot_rows.resize(count, 0)
         unsafe {
@@ -532,7 +544,7 @@ Blas {
             singular_status(info)?
         }
         check_pivots(la.rows(), pivot_rows.as_slice())?
-        Result.Ok(Lu { factors, pivot_rows })
+        Result.Ok(pivot_rows)
     }
 
     /// Solves A X = B (or Aᵀ X = B) from a square LU, overwriting B.
@@ -845,16 +857,80 @@ Blas {
     /// assert_eq(value, -2.0 as f64)
     /// ```
     fn determinant(&self, a: Matrix<f64>): Result<f64, BlasError> {
+        let mut owned = a
+        let mut window = owned.view_mut()
+        self.determinant_view(&mut window)
+    }
+
+    /// Inverts a square f64 window in place with GETRF and GETRI.
+    /// No owned matrix copy is made by Carrot; the LAPACKE provider can
+    /// allocate its own workspace. On a native error, the logical cells
+    /// may contain partial factors. Shape and symbol checks precede writes.
+    /// Prefer solving a system when the inverse itself is not needed.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order}
+    /// let blas = Blas.open() orelse return
+    /// let mut cells: [f64; 7] = [99.0, 0.0, 2.0, 98.0, 1.0, 3.0, 97.0]
+    /// let mut a = MatrixViewMut<f64>.from_array(Layout.new(2, 2, 3, Order.RowMajor).unwrap(), &mut cells, 1).unwrap()
+    /// match blas.inverse_view(&mut a) {
+    ///     Result.Ok(()) => {},
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert_eq(a.get(1, 0), Option.Some(0.5 as f64))
+    /// assert_eq(cells[3], 98.0 as f64)
+    /// ```
+    fn inverse_view(&self, a: &mut MatrixViewMut<f64>): Result<(), BlasError> {
+        let layout = a.layout()
+        let n = square("inverse_view", layout)?
+        if n == 0 {
+            return Result.Ok(())
+        }
+        unsafe {
+            // Resolve GETRI first so a missing inverse routine cannot leave
+            // the caller's matrix replaced by an otherwise valid LU.
+            let native = self.lapack_symbol("LAPACKE_dgetri")? as c fn(i32, i32, CPtr<f64>, i32, CPtr<i32>): i32
+            let pivots = self.factor_window_f64(a)?
+            singular_status(
+                native(
+                    layout.order().code(),
+                    n as i32,
+                    a.pointer_mut(),
+                    layout.leading_dimension() as i32,
+                    (&pivots[0]) as CPtr<i32>,
+                ),
+            )
+        }
+    }
+
+    /// Computes the determinant of a square f64 window, overwriting
+    /// its logical cells with LU factors (partial factors on native failure).
+    /// Exactly singular input returns zero. An empty determinant is one.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, MatrixViewMut}
+    /// let blas = Blas.open() orelse return
+    /// let mut data: [f64; 4] = [0.0, 2.0, 1.0, 3.0]
+    /// let mut a = MatrixViewMut<f64>.from_array(Layout.compact(2, 2).unwrap(), &mut data).unwrap()
+    /// let value = match blas.determinant_view(&mut a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert_eq(value, -2.0 as f64)
+    /// ```
+    fn determinant_view(&self, a: &mut MatrixViewMut<f64>): Result<f64, BlasError> {
         let n = square("determinant", a.layout())?
-        let lu = match self.getrf(a) {
-            Result.Ok(factor) => factor,
+        let pivots = match self.factor_window_f64(a) {
+            Result.Ok(rows) => rows,
             Result.Err(BlasError.Singular(_)) => return Result.Ok(0.0),
             Result.Err(other) => return Result.Err(other),
         }
         let mut product: f64 = 1.0
         for i in 0..n {
-            let diagonal = lu.factors.get(i, i).unwrap()
-            product = if lu.pivot_rows[i] == (i + 1) as i32 { product * diagonal } else { -product * diagonal }
+            let diagonal = a.get(i, i).unwrap()
+            product = if pivots[i] == (i + 1) as i32 { product * diagonal } else { -product * diagonal }
         }
         Result.Ok(product)
     }
@@ -1269,16 +1345,80 @@ Blas {
     /// assert_eq(value, -2.0 as f32)
     /// ```
     fn determinant_f32(&self, a: Matrix<f32>): Result<f32, BlasError> {
+        let mut owned = a
+        let mut window = owned.view_mut()
+        self.determinant_view_f32(&mut window)
+    }
+
+    /// Inverts a square f32 window in place with GETRF and GETRI.
+    /// No owned matrix copy is made by Carrot; the LAPACKE provider can
+    /// allocate its own workspace. On a native error, the logical cells
+    /// may contain partial factors. Shape and symbol checks precede writes.
+    /// Prefer solving a system when the inverse itself is not needed.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order}
+    /// let blas = Blas.open() orelse return
+    /// let mut cells: [f32; 7] = [99.0, 0.0, 2.0, 98.0, 1.0, 3.0, 97.0]
+    /// let mut a = MatrixViewMut<f32>.from_array(Layout.new(2, 2, 3, Order.RowMajor).unwrap(), &mut cells, 1).unwrap()
+    /// match blas.inverse_view_f32(&mut a) {
+    ///     Result.Ok(()) => {},
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert_eq(a.get(1, 0), Option.Some(0.5 as f32))
+    /// assert_eq(cells[3], 98.0 as f32)
+    /// ```
+    fn inverse_view_f32(&self, a: &mut MatrixViewMut<f32>): Result<(), BlasError> {
+        let layout = a.layout()
+        let n = square("inverse_view", layout)?
+        if n == 0 {
+            return Result.Ok(())
+        }
+        unsafe {
+            // Resolve GETRI first so a missing inverse routine cannot leave
+            // the caller's matrix replaced by an otherwise valid LU.
+            let native = self.lapack_symbol("LAPACKE_sgetri")? as c fn(i32, i32, CPtr<f32>, i32, CPtr<i32>): i32
+            let pivots = self.factor_window_f32(a)?
+            singular_status(
+                native(
+                    layout.order().code(),
+                    n as i32,
+                    a.pointer_mut(),
+                    layout.leading_dimension() as i32,
+                    (&pivots[0]) as CPtr<i32>,
+                ),
+            )
+        }
+    }
+
+    /// Computes the determinant of a square f32 window, overwriting
+    /// its logical cells with LU factors (partial factors on native failure).
+    /// Exactly singular input returns zero. An empty determinant is one.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, MatrixViewMut}
+    /// let blas = Blas.open() orelse return
+    /// let mut data: [f32; 4] = [0.0, 2.0, 1.0, 3.0]
+    /// let mut a = MatrixViewMut<f32>.from_array(Layout.compact(2, 2).unwrap(), &mut data).unwrap()
+    /// let value = match blas.determinant_view_f32(&mut a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert_eq(value, -2.0 as f32)
+    /// ```
+    fn determinant_view_f32(&self, a: &mut MatrixViewMut<f32>): Result<f32, BlasError> {
         let n = square("determinant", a.layout())?
-        let lu = match self.getrf_f32(a) {
-            Result.Ok(factor) => factor,
+        let pivots = match self.factor_window_f32(a) {
+            Result.Ok(rows) => rows,
             Result.Err(BlasError.Singular(_)) => return Result.Ok(0.0),
             Result.Err(other) => return Result.Err(other),
         }
         let mut product: f32 = 1.0
         for i in 0..n {
-            let diagonal = lu.factors.get(i, i).unwrap()
-            product = if lu.pivot_rows[i] == (i + 1) as i32 { product * diagonal } else { -product * diagonal }
+            let diagonal = a.get(i, i).unwrap()
+            product = if pivots[i] == (i + 1) as i32 { product * diagonal } else { -product * diagonal }
         }
         Result.Ok(product)
     }

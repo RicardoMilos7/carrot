@@ -151,6 +151,31 @@ For host integration, see [CPU feature and topology queries](/api/cpu/index.html
 [Bluetooth LE](/api/bluetooth/index.html), [zero-copy transfers](/api/zerocopy/index.html), and
 [Linux io_uring](/api/iouring/index.html). These APIs report unsupported capabilities explicitly.
 
+On Linux, `NodeAllocator.interleaved` requests the kernel's NUMA interleave policy.
+On Windows, use `NodeAllocator.interleaved_preferred` to cycle preferred NUMA nodes
+in order across one contiguous buffer. Windows can still serve a page from a different
+node. Stripes default to 1 MiB; an explicit `stripe_bytes` must be a multiple of the
+system's allocation granularity. This constructor needs VirtualAlloc2 and is not
+available on macOS or older Windows. The allocator never silently substitutes an
+unstriped buffer.
+
+```carrot
+use affinity
+
+fn main(): Result<()> {
+    let topology = affinity.nodes()?
+    if topology.len() >= 2 {
+        let ids = [topology[0].id, topology[1].id]
+        if let Result.Ok(policy) = affinity.NodeAllocator.interleaved_preferred(ids[0..2]) {
+            let buffer = List<u8, affinity.NodeAllocator>.try_with_capacity_in(4 * 1024 * 1024, policy)?
+            let capacity = buffer.capacity()
+            println("Reserved space for {capacity} bytes")
+        }
+    }
+    Result.Ok(())
+}
+```
+
 On Linux, Bluetooth LE discovery accepts a service-UUID list and a name prefix; recheck matches when reading the
 BlueZ cache because the OS can combine scan filters across applications. A cached device exposes RSSI, TX power, and
 advertised data when available, and GATT results include characteristic flags and MTU where the platform exposes them.

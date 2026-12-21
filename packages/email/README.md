@@ -21,6 +21,10 @@ the peer may already have accepted the message.
   the message headers never do. Header line breaks supplied by callers are
   refused; generated headers use RFC 2047 encoded words and RFC 2231
   filenames. Body transfers use base64 and CRLF.
+- Use `MessageId.parse` with `set_message_id`, `set_in_reply_to` and
+  `add_reference` to set standard threading headers. Generate globally
+  unique IDs in your application, and append References in ancestry order.
+  `add_reply_to` sets the reply address without changing delivery recipients.
 - Production connections use verified implicit TLS (`connect_tls`) or
   mandatory `connect_starttls`, with EHLO repeated after the upgrade. There
   is no STARTTLS downgrade and no authentication on plaintext.

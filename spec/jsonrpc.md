@@ -13,6 +13,8 @@
   only valid notifications produces no frame. An empty array yields a single
   Invalid Request response; an over-limit array is rejected before dispatch.
   The client validates all correlation IDs before removing any from a batch.
+  Preparing a new batch allocates and registers IDs only after its complete
+  JSON payload is valid and fits the message limit.
 
 `carrot test --offline --lib packages/jsonrpc` exercises the protocol and
 loopback server. `python3 tests/check_jsonrpc_stdio.py --carrot /absolute/path/to/carrot`

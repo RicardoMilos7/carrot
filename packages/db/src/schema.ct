@@ -3,6 +3,7 @@
 use conn.Connection
 use dialect.Dialect
 use errors.DbError
+priv use query.{Expr, select}
 use value.Value
 
 priv const SCHEMA_PREFIX: str = "carrot-schema-v1\t"
@@ -314,6 +315,7 @@ priv fn reserved(name: str): bool {
         "group",
         "having",
         "in",
+        "between",
         "like",
         "is",
         "and",
@@ -356,8 +358,19 @@ Checker {
         sql_error(self.at(), detail)
     }
 
+    priv fn word_ahead(&self, n: usize, word: str): bool {
+        let i = self.i + n
+        i < self.tokens.len()
+            && self.tokens[i].kind == Lex.Word
+            && self.tokens[i].text.as_str().eq_ignore_ascii_case(word)
+    }
+
     priv fn is_word(&self, word: str): bool {
-        self.kind() == Lex.Word && self.tokens[self.i].text.as_str().eq_ignore_ascii_case(word)
+        self.word_ahead(0, word)
+    }
+
+    priv fn negated_comparison(&self): bool {
+        self.is_word("not") && (self.word_ahead(1, "in") || self.word_ahead(1, "between") || self.word_ahead(1, "like"))
     }
 
     priv fn symbol_ahead(&self, n: usize, symbol: str): bool {
@@ -521,7 +534,9 @@ Checker {
             || self.is_symbol("<>")
             || self.is_word("is")
             || self.is_word("like")
-            || self.is_word("in") {
+            || self.is_word("in")
+            || self.is_word("between")
+            || self.negated_comparison() {
             3
         } else if self.is_symbol("+") || self.is_symbol("-") {
             4
@@ -551,9 +566,17 @@ Checker {
                 return Result.Err(self.fail("combine comparisons with AND or OR"))
             }
             compared = priority == 3
+            if self.negated_comparison() {
+                self.i += 1
+            }
             if self.word("is") {
                 let _ = self.word("not")
                 self.require_word("null")?
+            } else if self.word("between") {
+                // Both bounds have higher precedence than the separating AND.
+                self.expr(4, depth + 1)?
+                self.require_word("and")?
+                self.expr(4, depth + 1)?
             } else if self.word("in") {
                 self.require_symbol("(")?
                 self.expr(4, depth + 1)?
@@ -815,6 +838,55 @@ test "snapshot SQL validates cross-dialect CRUD expressions and resolution" {
     validate_sql(postgres, "SELECT ID, \"Friendly Name\" FROM NOTES WHERE id > $1 LIMIT $2", Dialect.Postgres)?
     let mysql = "carrot-schema-v1\tmysql\nnotes\tid\nnotes\tback`tick\n"
     validate_sql(mysql, "SELECT `back``tick` FROM `notes` WHERE id = ?", Dialect.Mysql)?
+}
+
+test "schema checks range and negated filters without hiding unknown bound columns" {
+    let sqlite = "carrot-schema-v1	sqlite
+notes	id
+notes	body
+notes	owner
+"
+    validate_sql(
+        sqlite,
+        "SELECT id FROM notes WHERE id BETWEEN ? + 1 AND owner * 2 AND body NOT LIKE ?",
+        Dialect.Sqlite,
+    )?
+    validate_sql(
+        sqlite,
+        "SELECT id FROM notes WHERE NOT id BETWEEN 1 AND 10 OR id NOT IN (?, ?) AND id NOT BETWEEN -5 AND 0",
+        Dialect.Sqlite,
+    )?
+
+    let pg = "carrot-schema-v1	postgres
+notes	id
+notes	body
+"
+    let q = select("notes")
+        .where_between("id", Value.Int(1), Value.Int(20))
+        .where_not_in("id", [Value.Int(2), Value.Int(4)].to_list())
+        .where_expr(Expr.negate(Expr.like("body", "a%")))
+        .build(Dialect.Postgres)?
+    validate_sql(pg, q.sql.as_str(), Dialect.Postgres)?
+    let mysql = "carrot-schema-v1	mysql
+notes	id
+notes	body
+"
+    validate_sql(mysql, "DELETE FROM notes WHERE `id` NOT IN (?) AND `body` NOT LIKE ?", Dialect.Mysql)?
+
+    let malformed = [
+        "SELECT id FROM notes WHERE id BETWEEN 1 OR 2",
+        "SELECT id FROM notes WHERE id BETWEEN 1 AND",
+        "SELECT id FROM notes WHERE id BETWEEN owner AND missing",
+        "SELECT id FROM notes WHERE id BETWEEN missing AND 1",
+        "SELECT id FROM notes WHERE id BETWEEN 1 AND 2 < 3",
+        "SELECT id FROM notes WHERE id NOT IN ()",
+        "SELECT id FROM notes WHERE id NOT IN (SELECT id FROM notes)",
+        "SELECT id FROM notes WHERE id NOT NOT IN (1)",
+        "SELECT id FROM notes WHERE body NOT LIKE missing",
+    ]
+    for sql in malformed[0..malformed.len()] {
+        assert(validate_sql(sqlite, sql, Dialect.Sqlite).is_err())?
+    }
 }
 
 test "snapshot SQL rejects unknown or ambiguous identifiers and unsupported syntax" {

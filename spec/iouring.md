@@ -22,7 +22,8 @@ select it as the I/O backend.
 - **UR3. Waiting.** Pop is nonblocking. Tasks and outside threads can wait on
   completion-descriptor readiness through the standard reactor with an
   optional timeout. An owned nonblocking eventfd can provide a separate
-  readiness source. Before parking after clearing the event counter, the
+  readiness source; the ring can return to built-in readiness by unregistering
+  the eventfd when idle. Before parking after clearing the event counter, the
   consumer rechecks the completion ring. Timeout does not cancel the
   underlying request. Probe reports bounded kernel opcode capabilities.
 - **UR4. Lifetime.** The ring owns the descriptor and mappings. No staged

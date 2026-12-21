@@ -22,6 +22,8 @@ error enum FrameError {
     WrongType(String) "column '{0}' has a different type",
     Length "columns must have the same number of rows",
     InvalidName "column names must not be empty",
+    EmptyGroupKey "grouping requires at least one key column",
+    InvalidGroupKey(String) "column '{0}' is not an integer, boolean, or text grouping key",
     InvalidNumber "numeric cells and aggregate results must be finite",
     NotNumeric(String) "column '{0}' is not numeric",
     Overflow "integer aggregate does not fit in i64",
@@ -152,6 +154,45 @@ struct Table : Clone {
     priv rows: usize,
 }
 
+/// A named sort column and its direction and null placement.
+///
+/// ```
+/// use dataframe.{Key, SortKey, Table}
+/// let mut frame = Table.new()
+/// let cost = Key<i64>.new("cost")
+/// frame.add(&cost, [Option.Some(5 as i64), Option.None, Option.Some(7 as i64)].to_list()).unwrap()
+/// let order = [SortKey.new("cost", descending: true, nulls_first: true)]
+/// let sorted = frame.sorted_by(order[0..1]).unwrap()
+/// let expected: [Option<i64>; 3] = [Option.None, Option.Some(7), Option.Some(5)]
+/// assert_eq(sorted.column(&cost).unwrap(), expected.to_list())
+/// ```
+struct SortKey {
+    priv name: String,
+    priv descending: bool,
+    priv nulls_first: bool,
+}
+
+SortKey {
+    /// Specifies a sort key. The defaults are ascending order with nulls last.
+    ///
+    /// ```
+    /// # use dataframe.{ColumnSpec, Dtype, SortKey, from_csv}
+    /// let fields = [ColumnSpec.new("name", Dtype.Text)]
+    /// let table = from_csv("name\nbeet\ncarrot\n", fields[0..1]).unwrap()
+    /// let keys = [SortKey.new("name", descending: true)]
+    /// assert_eq(table.sorted_by(keys[0..1]).unwrap().to_csv().unwrap().as_str(), "name\ncarrot\nbeet\n")
+    /// ```
+    fn new(name: str, descending: bool = false, nulls_first: bool = false): SortKey {
+        SortKey { name: name.to_string(), descending, nulls_first }
+    }
+}
+
+priv struct ColumnOrder : Copy {
+    index: usize,
+    descending: bool,
+    nulls_first: bool,
+}
+
 priv fn gather<T: Clone>(values: &List<Option<T>>, rows: [Option<usize>]): List<Option<T>> {
     let mut out = List<Option<T>>.with_capacity(rows.len())
     for row in rows {
@@ -171,23 +212,31 @@ priv fn append<T: Clone>(lhs: &List<Option<T>>, rhs: &List<Option<T>>): List<Opt
     out
 }
 
-// Compare nulls last in either direction, without converting exact integers to floats.
-priv fn compare<T: Ord>(a: &Option<T>, b: &Option<T>, descending: bool): Ordering {
+priv fn absent_order(a_is_none: bool, nulls_first: bool): Ordering {
+    if a_is_none == nulls_first {
+        Ordering.Less
+    } else {
+        Ordering.Greater
+    }
+}
+
+// Compare exact integer and text keys without converting them to another representation.
+priv fn compare<T: Ord>(a: &Option<T>, b: &Option<T>, order: ColumnOrder): Ordering {
     match *a {
-        Option.None => if b.is_none() { Ordering.Equal } else { Ordering.Greater }
+        Option.None => if b.is_none() { Ordering.Equal } else { absent_order(true, order.nulls_first) }
         Option.Some(lhs) => match *b {
-            Option.None => Ordering.Less,
-            Option.Some(rhs) => if descending { rhs.cmp(&lhs) } else { lhs.cmp(&rhs) }
+            Option.None => absent_order(false, order.nulls_first),
+            Option.Some(rhs) => if order.descending { rhs.cmp(&lhs) } else { lhs.cmp(&rhs) }
         }
     }
 }
 
-priv fn compare_float(a: Option<f64>, b: Option<f64>, descending: bool): Ordering {
+priv fn compare_float(a: Option<f64>, b: Option<f64>, order: ColumnOrder): Ordering {
     match a {
-        Option.None => if b.is_none() { Ordering.Equal } else { Ordering.Greater }
+        Option.None => if b.is_none() { Ordering.Equal } else { absent_order(true, order.nulls_first) }
         Option.Some(lhs) => match b {
-            Option.None => Ordering.Less,
-            Option.Some(rhs) => if descending { rhs.total_cmp(lhs) } else { lhs.total_cmp(rhs) }
+            Option.None => absent_order(false, order.nulls_first),
+            Option.Some(rhs) => if order.descending { rhs.total_cmp(lhs) } else { lhs.total_cmp(rhs) }
         }
     }
 }
@@ -220,12 +269,12 @@ Storage {
         }
     }
 
-    priv fn compare_at(&self, a: usize, b: usize, descending: bool): Ordering {
+    priv fn compare_at(&self, a: usize, b: usize, order: ColumnOrder): Ordering {
         match *self {
-            Storage.Int(values) => compare(&values[a], &values[b], descending),
-            Storage.Float(values) => compare_float(values[a], values[b], descending),
-            Storage.Bool(values) => compare(&values[a], &values[b], descending),
-            Storage.Text(values) => compare(&values[a], &values[b], descending),
+            Storage.Int(values) => compare(&values[a], &values[b], order),
+            Storage.Float(values) => compare_float(values[a], values[b], order),
+            Storage.Bool(values) => compare(&values[a], &values[b], order),
+            Storage.Text(values) => compare(&values[a], &values[b], order),
         }
     }
 
@@ -440,18 +489,64 @@ Table {
     /// assert_eq(sorted.column(&id).unwrap(), List.from([Option.Some(1), Option.Some(2), Option.None]))
     /// ```
     fn sorted(&self, name: str, descending: bool = false): Result<Table, FrameError> {
-        let id = self.find(name)?
+        let order = [ColumnOrder { index: self.find(name)?, descending, nulls_first: false }]
+        Result.Ok(self.sorted_by_order(order[0..1]))
+    }
+
+    /// Sorts lexicographically by multiple columns, using the next key only when earlier keys tie.
+    /// Ties on all keys keep their input order. An empty key list returns an unchanged copy.
+    ///
+    /// ```
+    /// use dataframe.{ColumnSpec, Dtype, SortKey, from_csv}
+    /// let schema = [ColumnSpec.new("zone", Dtype.Text), ColumnSpec.new("units", Dtype.Int)]
+    /// let table = from_csv("zone,units\na,2\nb,3\na,4\n", schema[0..2]).unwrap()
+    /// let keys = [SortKey.new("zone"), SortKey.new("units", descending: true)]
+    /// assert_eq(table.sorted_by(keys[0..2]).unwrap().to_csv().unwrap().as_str(), "zone,units\na,4\na,2\nb,3\n")
+    /// ```
+    fn sorted_by(&self, keys: [SortKey]): Result<Table, FrameError> {
+        if keys.len() > self.columns.len() {
+            return Result.Err(FrameError.Schema)
+        }
+        let mut order = List<ColumnOrder>.with_capacity(keys.len())
+        for key in keys {
+            let index = self.find(key.name.as_str())?
+            if order.iter().any(|prior| prior.index == index) {
+                return Result.Err(FrameError.Duplicate(key.name.clone()))
+            }
+            order.push(ColumnOrder { index, descending: key.descending, nulls_first: key.nulls_first })
+        }
+        Result.Ok(self.sorted_by_order(order.as_slice()))
+    }
+
+    priv fn compare_rows(&self, a: usize, b: usize, order: [ColumnOrder]): Ordering {
+        for key in order {
+            let result = self.columns[key.index].values.compare_at(a, b, key)
+            if result != Ordering.Equal {
+                return result
+            }
+        }
+        Ordering.Equal
+    }
+
+    priv fn sorted_ids(&self, order: [ColumnOrder]): List<usize> {
         let mut ids = List<usize>.with_capacity(self.rows)
         for i in 0..self.rows {
             ids.push(i)
         }
-        let values = &self.columns[id].values
-        ids.sort_by(|a, b| values.compare_at(*a, *b, descending))
+        ids.sort_by(|a, b| self.compare_rows(*a, *b, order))
+        ids
+    }
+
+    priv fn sorted_by_order(&self, order: [ColumnOrder]): Table {
+        if order.is_empty() {
+            return (*self).clone()
+        }
+        let ids = self.sorted_ids(order)
         let mut rows = List<Option<usize>>.with_capacity(ids.len())
         for row in ids.iter() {
             rows.push(Option.Some(row))
         }
-        Result.Ok(self.take_rows(rows.as_slice()))
+        self.take_rows(rows.as_slice())
     }
 
     /// Vertically concatenates equal schemas, preserving left rows before right rows.
@@ -720,15 +815,94 @@ Table {
             }
             at.push(id)
         }
-        if !fits(first.len(), measures.len() + 1) {
+        let id = self.find(key.name())?
+        self.finish_group(
+            [ColumnOrder { index: id, descending: false, nulls_first: false }][0..1],
+            first.as_slice(),
+            at.as_slice(),
+            measures,
+        )
+    }
+
+    /// Groups by the combination of one or more distinct integer, boolean, or text columns.
+    /// Groups appear in first-seen order; null matches null independently in each key column.
+    ///
+    /// ```
+    /// use dataframe.{Aggregate, ColumnSpec, Dtype, Measure, from_csv}
+    /// let schema = [ColumnSpec.new("region", Dtype.Text), ColumnSpec.new("year", Dtype.Int)]
+    /// let table = from_csv("region,year\nnorth,2025\nsouth,2025\nnorth,2024\nnorth,2025\n", schema[0..2]).unwrap()
+    /// let keys = ["region".to_string(), "year".to_string()]
+    /// let totals = [Measure.new("year", Aggregate.Count, "rows")]
+    /// let grouped = table.group_by_columns(keys[0..2], totals[0..1]).unwrap()
+    /// assert_eq(grouped.to_csv().unwrap().as_str(), "region,year,rows\nnorth,2025,2\nsouth,2025,1\nnorth,2024,1\n")
+    /// ```
+    fn group_by_columns(&self, keys: [String], measures: [Measure]): Result<Table, FrameError> {
+        if keys.is_empty() {
+            return Result.Err(FrameError.EmptyGroupKey)
+        }
+        if keys.len() > self.columns.len() {
+            return Result.Err(FrameError.Schema)
+        }
+        if measures.len() > MAX_COLUMNS - keys.len() {
             return Result.Err(FrameError.TooLarge)
         }
-        let id = self.find(key.name())?
+        let mut order = List<ColumnOrder>.with_capacity(keys.len())
+        for name in keys {
+            let index = self.find(name.as_str())?
+            if order.iter().any(|prior| prior.index == index) {
+                return Result.Err(FrameError.Duplicate(name.clone()))
+            }
+            if self.columns[index].values.kind() == 1 {
+                return Result.Err(FrameError.InvalidGroupKey(name.clone()))
+            }
+            order.push(ColumnOrder { index, descending: false, nulls_first: false })
+        }
+        let ids = self.sorted_ids(order.as_slice())
+        let mut at = List<usize>.with_capacity(self.rows)
+        for _ in 0..self.rows {
+            at.push(0)
+        }
+        let mut representative: usize = 0
+        for i in 0..ids.len() {
+            let row = ids[i]
+            if i == 0 || self.compare_rows(representative, row, order.as_slice()) != Ordering.Equal {
+                representative = row
+            }
+            // Stable sorting ensures the first original row is the representative.
+            at[row] = representative
+        }
+        let mut first = List<Option<usize>>.new()
+        for row in 0..self.rows {
+            let original = at[row]
+            if original == row {
+                at[row] = first.len()
+                first.push(Option.Some(row))
+            } else {
+                // Earlier representatives have already been assigned their dense group index.
+                at[row] = at[original]
+            }
+        }
+        self.finish_group(order.as_slice(), first.as_slice(), at.as_slice(), measures)
+    }
+
+    priv fn finish_group(
+        &self,
+        keys: [ColumnOrder],
+        first: [Option<usize>],
+        at: [usize],
+        measures: [Measure],
+    ): Result<Table, FrameError> {
+        if measures.len() > MAX_COLUMNS - keys.len() || !fits(first.len(), measures.len() + keys.len()) {
+            return Result.Err(FrameError.TooLarge)
+        }
         let mut out = Table.new()
-        out.push_column(key.name(), self.columns[id].values.take_rows(first.as_slice()))?
+        for key in keys {
+            let column = &self.columns[key.index]
+            out.push_column(column.name.as_str(), column.values.take_rows(first))?
+        }
         for measure in measures {
             let value_id = self.find(measure.column.as_str())?
-            let result = self.columns[value_id].values.reduce(&measure, at.as_slice(), first.len())?
+            let result = self.columns[value_id].values.reduce(&measure, at, first.len())?
             out.push_column(measure.output.as_str(), result)?
         }
         Result.Ok(out)
@@ -1280,6 +1454,93 @@ test "the sales fixture reproduces every operation byte for byte" {
     let left_csv: str = embed("fixtures/left.csv")
     assert_eq(sales.inner_join(&labels, &region, &region)?.to_csv()?.as_str(), inner_csv)?
     assert_eq(sales.left_join(&labels, &region, &region)?.to_csv()?.as_str(), left_csv)?
+}
+
+test "compound sorting keeps exact mixed keys, null placement and stable ties" {
+    let source: str = embed("fixtures/compound.csv")
+    let schema = [
+        ColumnSpec.new("region", Dtype.Text),
+        ColumnSpec.new("active", Dtype.Bool),
+        ColumnSpec.new("units", Dtype.Int),
+        ColumnSpec.new("label", Dtype.Text),
+    ]
+    let table = from_csv(source, schema[0..4])?
+    let keys = [
+        SortKey.new("region"),
+        SortKey.new("active", descending: true, nulls_first: true),
+        SortKey.new("units", descending: true),
+    ]
+    let sorted = table.sorted_by(keys[0..3])?
+    let expected: str = embed("fixtures/compound_sorted.csv")
+    assert_eq(sorted.to_csv()?.as_str(), expected)?
+    assert_eq(table.to_csv()?.as_str(), source)?
+    assert_eq(table.sorted_by(List<SortKey>.new().as_slice())?.to_csv()?.as_str(), source)?
+    assert(table.sorted_by([SortKey.new("region"), SortKey.new("region")][0..2]).is_err())?
+    assert(table.sorted_by([SortKey.new("missing")][0..1]).is_err())?
+
+    let mut exact = Table.new()
+    let x = Key<i64>.new("x")
+    let y = Key<f64>.new("y")
+    let label = Key<i64>.new("label")
+    let small: i64 = 9007199254740992
+    let large: i64 = small + 1
+    exact.add(
+        &x,
+        [
+            Option.Some(large),
+            Option.Some(small),
+            Option.Some(small),
+            Option.Some(small),
+        ].to_list(),
+    )?
+    exact.add(&y, [Option.Some(10.0), Option.Some(-0.0), Option.Some(0.0), Option.None].to_list())?
+    exact.add(
+        &label,
+        [Option.Some(1 as i64), Option.Some(2 as i64), Option.Some(3 as i64), Option.Some(4 as i64)].to_list(),
+    )?
+    let order = [SortKey.new("x"), SortKey.new("y", nulls_first: true)]
+    assert_eq(
+        exact.sorted_by(order[0..2])?.column(&label)?,
+        [Option.Some(4 as i64), Option.Some(2 as i64), Option.Some(3 as i64), Option.Some(1 as i64)].to_list(),
+    )?
+}
+
+test "compound grouping restores first-seen tuple order and compares nulls by position" {
+    let schema = [
+        ColumnSpec.new("region", Dtype.Text),
+        ColumnSpec.new("active", Dtype.Bool),
+        ColumnSpec.new("units", Dtype.Int),
+        ColumnSpec.new("label", Dtype.Text),
+    ]
+    let source: str = embed("fixtures/compound.csv")
+    let table = from_csv(source, schema[0..4])?
+    let keys = ["active".to_string(), "region".to_string()]
+    let measures = [Measure.new("units", Aggregate.Sum, "total"), Measure.new("units", Aggregate.Count, "present")]
+    let summary = table.group_by_columns(keys[0..2], measures[0..2])?
+    let expected: str = embed("fixtures/compound_grouped.csv")
+    assert_eq(summary.to_csv()?.as_str(), expected)?
+    assert_eq(table.to_csv()?.as_str(), source)?
+    assert_eq(
+        table.group_by_columns(keys[1..2], measures[0..2])?.to_csv()?.as_str(),
+        table.group_by(&Key<String>.new("region"), measures[0..2])?.to_csv()?.as_str(),
+    )?
+    assert(table.group_by_columns(List<String>.new().as_slice(), measures[0..2]).is_err())?
+    assert(table.group_by_columns(["region".to_string(), "region".to_string()][0..2], measures[0..2]).is_err())?
+    assert(table.group_by_columns(["missing".to_string()][0..1], measures[0..2]).is_err())?
+    assert(table.group_by_columns(keys[0..2], [Measure.new("units", Aggregate.Sum, "region")][0..1]).is_err())?
+    let empty = from_csv(
+        "region,active,units,label
+",
+        schema[0..4],
+    )?
+    assert_eq(
+        empty.group_by_columns(keys[0..2], measures[0..2])?.to_csv()?.as_str(),
+        "active,region,total,present
+",
+    )?
+    let mut floats = Table.new()
+    floats.add(&Key<f64>.new("number"), [Option.Some(0.5)].to_list())?
+    assert(floats.group_by_columns(["number".to_string()][0..1], List<Measure>.new().as_slice()).is_err())?
 }
 
 test "CSV does not silently erase empty text from single-column data" {

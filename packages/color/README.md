@@ -16,7 +16,11 @@ running a browser's perceptual gamut mapper. Variables, relative colors,
 missing components, and dynamic mix expressions are out of scope.
 
 `contrast` reports the WCAG relative-luminance ratio only for opaque colors;
-composite against a known background before comparing translucent colors.
+for normalized sRGB layers, use `Srgb.over` to composite in linear light.
+`contrast_on(foreground, background, canvas)` compares painted regions over
+an opaque canvas. Both helpers reject non-normalized channels. Use the actual
+rendered opaque colors with `contrast` when your renderer uses another
+compositing space.
 `mix` interpolates RGB in linear light and alpha independently. Lighten,
 darken and evenly spaced hue palettes use HSL, not a perceptual gamut mapper.
 

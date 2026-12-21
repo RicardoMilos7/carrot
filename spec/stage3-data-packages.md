@@ -53,7 +53,12 @@ include degenerate endpoints. Point indexes use balanced
 k-d or quadrant subdivision; the packed R-tree indexes rectangles.
 All keep stable application IDs, support insert/remove and rebuild once
 after a batch of mutations. Range results are sorted by ID; nearest
-ties prefer the smallest ID.
+ties prefer the smallest ID. The three indexes also support
+`nearest_k(point, count)`, returning up to count entries ordered by
+distance and then ID. A bounded candidate heap prunes nodes whose
+minimum distance is above the worst retained result; equal bounds
+remain eligible so tie ordering does not depend on tree shape. Asking
+for the whole index sorts a direct scan without rebuilding the tree.
 
 Graphs own their payloads and store stable insertion indexes. Undirected
 edges are represented once. Breadth/depth-first visits respect adjacency
@@ -90,9 +95,16 @@ used. Spherical bounds can wrap across the date line and include equivalent
 Named airport and city distance controls compare with PROJ's WGS84 geodesics
 to within 0.02 m. Web Mercator is limited
 to the square tile world, and UTM uses WGS84 with Norway and Svalbard zones.
-UTM is a truncated series for ordinary in-zone locations, not a
-survey-grade guarantee. Tests allow a 2e-6 degree round-trip envelope on the
-UTM control set and 1e-12 degrees in Web Mercator.
+UTM is a truncated series for ordinary nearby locations, not a
+survey-grade guarantee. `utm_in_zone` lets callers reuse one grid across
+a nearby zone boundary (including the antimeridian). It accepts a
+wrapped longitude offset of at most 6° from the selected central
+meridian, and rejects projected eastings outside the inverse's
+100–900 km input interval. Automatic zone selection and northern/southern
+false northings are unchanged. Tests allow a 2e-6 degree round-trip
+envelope on the UTM control set and 1e-12 degrees in Web Mercator.
+The explicit-zone fixture also compares projected meters with PROJ
+`proj_trans` at 0.02 m absolute tolerance.
 
 ## D3N6. Color and SVG charts (#1313, #1307)
 

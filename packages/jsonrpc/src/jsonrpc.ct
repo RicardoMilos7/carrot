@@ -276,23 +276,27 @@ Request {
     /// assert_eq(request.encode().unwrap().as_str(), r#"{"jsonrpc":"2.0","method":"status","id":"check"}"#)
     /// ```
     fn encode(&self): Result<String, Error> {
-        checked_params(&self.params)?
-        let mut out = r#"{"jsonrpc":"2.0","method":"#.to_string()
-        quoted(&mut out, &self.method)?
-        if let Option.Some(params) = self.params {
-            out.push_str(r#","params":"#)
-            append_value(&mut out, &params, 0)?
-        }
-        if let Option.Some(id) = self.id {
-            out.push_str(r#","id":"#)
-            append_id(&mut out, &id)?
-        }
-        out.push('}')
-        if out.len() > MAX_FRAME {
-            return Result.Err(Error.TooLarge)
-        }
-        Result.Ok(out)
+        encode_request(&self.method, &self.params, &self.id)
     }
+}
+
+priv fn encode_request(method: &String, params: &Option<Value>, id: &Option<Id>): Result<String, Error> {
+    checked_params(params)?
+    let mut out = r#"{"jsonrpc":"2.0","method":"#.to_string()
+    quoted(&mut out, method)?
+    if let Option.Some(params) = *params {
+        out.push_str(r#","params":"#)
+        append_value(&mut out, &params, 0)?
+    }
+    if let Option.Some(id) = *id {
+        out.push_str(r#","id":"#)
+        append_id(&mut out, &id)?
+    }
+    out.push('}')
+    if out.len() > MAX_FRAME {
+        return Result.Err(Error.TooLarge)
+    }
+    Result.Ok(out)
 }
 
 Response {
@@ -517,6 +521,31 @@ priv fn encode_reply(reply: Option<Response>): Result<Option<String>, Error> {
     }
 }
 
+/// One item in a client batch, before correlation IDs have been assigned.
+/// ```
+/// # use jsonrpc
+/// let entry = jsonrpc.BatchEntry.Notify("refresh".to_string(), Option.None)
+/// assert(match entry { jsonrpc.BatchEntry.Notify(_, _) => true, _ => false })
+/// ```
+enum BatchEntry : Clone, Eq, Debug {
+    Call(String, Option<Value>),
+    Notify(String, Option<Value>),
+}
+
+/// A batch payload ready to send and the now-pending IDs of its calls.
+/// IDs appear in input order, omitting notifications.
+/// ```
+/// # use jsonrpc
+/// let entries = List.from([jsonrpc.BatchEntry.Notify("refresh".to_string(), Option.None)])
+/// let mut client = jsonrpc.Client.new()
+/// let batch = client.prepare_batch(entries.as_slice()).unwrap()
+/// assert(batch.ids.is_empty())
+/// ```
+struct PreparedBatch : Debug {
+    payload: String,
+    ids: List<Id>,
+}
+
 /// A bounded in-flight request table. Replies can arrive out of order.
 /// ```
 /// # use jsonrpc
@@ -565,6 +594,52 @@ Client {
     fn notify(&self, method: str, params: Option<Value>): Result<Request, Error> {
         checked_params(&params)?
         Result.Ok(Request { method: method.to_string(), params, id: Option.None })
+    }
+
+    /// Encodes a batch and registers its pending IDs only if the whole payload
+    /// fits and every entry is valid. Write the payload with `write_frame`.
+    /// If abandoning a prepared batch, cancel its IDs locally.
+    /// ```
+    /// # use jsonrpc
+    /// let entries = List.from([
+    ///     jsonrpc.BatchEntry.Call("status".to_string(), Option.None),
+    ///     jsonrpc.BatchEntry.Notify("refresh".to_string(), Option.None),
+    /// ])
+    /// let mut client = jsonrpc.Client.new()
+    /// let batch = client.prepare_batch(entries.as_slice()).unwrap()
+    /// assert_eq(batch.ids.len(), 1)
+    /// assert_eq(client.pending_count(), 1)
+    /// ```
+    fn prepare_batch(&mut self, entries: [BatchEntry]): Result<PreparedBatch, Error> {
+        check_batch_len(entries.len())?
+        let mut next = self.next_id
+        let mut payload = "[".to_string()
+        let mut pending = List<(String, String)>.new()
+        let mut ids = List<Id>.new()
+        for i in 0..entries.len() {
+            let text = match entries[i] {
+                BatchEntry.Call(method, params) => {
+                    if self.pending.len() + pending.len() >= MAX_PENDING || next == u64.MAX {
+                        return Result.Err(Error.TooManyPending)
+                    }
+                    next += 1
+                    let key = next.to_string()
+                    let id = Option.Some(Id.Text(key.clone()))
+                    let encoded = encode_request(&method, &params, &id)?
+                    pending.push((key, method.clone()))
+                    ids.push(id.unwrap())
+                    encoded
+                }
+                BatchEntry.Notify(method, params) => encode_request(&method, &params, &Option<Id>.None)?,
+            }
+            push_batch_text(&mut payload, text.as_str(), i != 0)?
+        }
+        payload.push(']')
+        while let Option.Some(pair) = pending.pop() {
+            self.pending.insert(pair.0, pair.1)
+        }
+        self.next_id = next
+        Result.Ok(PreparedBatch { payload, ids })
     }
 
     /// Matches a response ID, removes it and returns the original method.
@@ -1016,4 +1091,58 @@ test "batch client correlates out-of-order replies without partially accepting b
     assert_eq(methods[0].as_str(), "second")?
     assert_eq(methods[1].as_str(), "first")?
     assert_eq(client.pending_count(), 0)?
+}
+
+test "prepare_batch encodes calls and notifications without creating phantom pending IDs" {
+    let mut client = Client.new()
+    let invalid = List.from([
+        BatchEntry.Call("early".to_string(), Option.None),
+        BatchEntry.Notify("invalid".to_string(), Option.Some(Value.Bool(true))),
+    ])
+    assert_eq(client.prepare_batch(invalid.as_slice()).unwrap_err(), Error.InvalidMessage)?
+    assert_eq(client.pending_count(), 0)?
+    let large = "x".repeat(MAX_FRAME / 2)
+    let oversized = List.from([
+        BatchEntry.Call(large.clone(), Option.None),
+        BatchEntry.Notify(large, Option.None),
+    ])
+    assert_eq(client.prepare_batch(oversized.as_slice()).unwrap_err(), Error.TooLarge)?
+    assert_eq(client.pending_count(), 0)?
+    let entries = List.from([
+        BatchEntry.Call("first".to_string(), Option.None),
+        BatchEntry.Notify("refresh".to_string(), Option.None),
+        BatchEntry.Call("second".to_string(), Option.None),
+    ])
+    let prepared = client.prepare_batch(entries.as_slice()).unwrap()
+    assert_eq(
+        prepared.payload.as_str(),
+        r#"[{"jsonrpc":"2.0","method":"first","id":"1"},{"jsonrpc":"2.0","method":"refresh"},{"jsonrpc":"2.0","method":"second","id":"2"}]"#,
+    )?
+    assert_eq(prepared.ids, List.from([Id.Text("1".to_string()), Id.Text("2".to_string())]))?
+    assert_eq(client.pending_count(), 2)?
+    let replies = parse_batch_response(
+        r#"[{"jsonrpc":"2.0","result":false,"id":"2"},{"jsonrpc":"2.0","result":true,"id":"1"}]"#,
+    ).unwrap()
+    assert_eq(client.accept_batch(replies.as_slice()).unwrap(), List.from(["second".to_string(), "first".to_string()]))?
+    assert_eq(client.pending_count(), 0)?
+}
+
+test "prepare_batch leaves available ID and table capacity untouched on limits" {
+    let mut client = Client.new()
+    let two = List.from([BatchEntry.Call("a".to_string(), Option.None), BatchEntry.Call("b".to_string(), Option.None)])
+    let one = List.from([BatchEntry.Call("a".to_string(), Option.None)])
+    for _ in 1..MAX_PENDING {
+        let _ = client.call("existing", Option.None).unwrap()
+    }
+    assert_eq(client.prepare_batch(two.as_slice()).unwrap_err(), Error.TooManyPending)?
+    assert_eq(client.pending_count(), MAX_PENDING - 1)?
+    assert_eq(client.prepare_batch(one.as_slice()).unwrap().ids[0], Id.Text(MAX_PENDING.to_string()))?
+    let notification = List.from([BatchEntry.Notify("refresh".to_string(), Option.None)])
+    assert(client.prepare_batch(notification.as_slice()).unwrap().ids.is_empty())?
+    assert_eq(client.pending_count(), MAX_PENDING)?
+
+    let mut at_end = Client { pending: Map<String, String>.new(), next_id: u64.MAX - 1 }
+    assert_eq(at_end.prepare_batch(two.as_slice()).unwrap_err(), Error.TooManyPending)?
+    assert_eq(at_end.pending_count(), 0)?
+    assert_eq(at_end.prepare_batch(one.as_slice()).unwrap().ids[0], Id.Text(u64.MAX.to_string()))?
 }

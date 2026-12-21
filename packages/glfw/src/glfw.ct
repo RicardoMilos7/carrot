@@ -30,6 +30,11 @@ priv const PLATFORM_HINT: i32 = 0x00050003
 priv const PLATFORM_NULL: i32 = 0x00060005
 priv const CLIENT_API: i32 = 0x00022001
 priv const VISIBLE: i32 = 0x00020004
+priv const CONTEXT_MAJOR: i32 = 0x00022002
+priv const CONTEXT_MINOR: i32 = 0x00022003
+priv const GL_FORWARD_COMPAT: i32 = 0x00022006
+priv const CONTEXT_DEBUG: i32 = 0x00022007
+priv const GL_PROFILE: i32 = 0x00022008
 
 /// Select the ordinary platform or GLFW’s display-free Null platform.
 ///
@@ -51,6 +56,59 @@ enum Platform : Copy, Clone, Eq, Debug {
 enum ClientApi : Copy, Clone, Eq, Debug {
     None,
     OpenGl,
+}
+
+/// OpenGL profile requested at context creation.
+///
+/// ```
+/// use glfw.GlProfile
+/// assert(GlProfile.Core != GlProfile.Compatibility)
+/// ```
+enum GlProfile : Copy, Clone, Eq, Debug {
+    Any,
+    Core,
+    Compatibility,
+}
+
+/// Minimum OpenGL version and optional profile, debug and forward-compatible
+/// hints. The system may create a newer compatible context.
+///
+/// ```
+/// use glfw.{GlContextConfig, GlProfile}
+/// let config = GlContextConfig.new(3, 3, GlProfile.Core, forward_compatible: true)
+/// assert_eq(config.major, 3)
+/// ```
+struct GlContextConfig : Copy, Clone, Debug {
+    major: i32,
+    minor: i32,
+    profile: GlProfile,
+    forward_compatible: bool,
+    debug: bool,
+}
+
+GlContextConfig {
+    /// Build context hints. Validation takes place in `Session.create_gl_window`.
+    ///
+    /// ```
+    /// use glfw.{GlContextConfig, GlProfile}
+    /// assert_eq(GlContextConfig.new(2, 1).profile, GlProfile.Any)
+    /// ```
+    fn new(
+        major: i32,
+        minor: i32,
+        profile: GlProfile = GlProfile.Any,
+        forward_compatible: bool = false,
+        debug: bool = false,
+    ): GlContextConfig {
+        GlContextConfig { major, minor, profile, forward_compatible, debug }
+    }
+
+    priv fn valid(&self): bool {
+        if self.major < 1 || self.minor < 0 || (self.forward_compatible && self.major < 3) {
+            return false
+        }
+        self.profile == GlProfile.Any || self.major > 3 || (self.major == 3 && self.minor >= 2)
+    }
 }
 
 /// A sampled mouse or keyboard button state.
@@ -87,10 +145,11 @@ error enum GlfwError : Debug {
     Version "GLFW 3.4 or newer in major version 3 is required",
     Active "another GLFW session is already active",
     InvalidWindow "stale or foreign GLFW window ID",
-    InvalidArgument "invalid size, input code or title",
+    InvalidArgument "invalid GLFW argument",
     Native(i32, String) "GLFW {0}: {1}",
     Limit "GLFW resource limit reached",
     SurfaceActive "this GLFW window has an active Vulkan surface",
+    OpenGlWindow "this GLFW window has no OpenGL context",
     VulkanWindow "a Vulkan surface requires a window created with ClientApi.None",
     VulkanUnavailable "the active platform, loader, or instance does not provide Vulkan presentation",
     Vulkan(i32, String) "Vulkan {0}: {1}",
@@ -111,6 +170,8 @@ priv struct Api {
     create: c fn(i32, i32, CPtr<CChar>, CPtr<raw.GLFWmonitor>, CPtr<raw.GLFWwindow>): CPtr<raw.GLFWwindow>,
     destroy: c fn(CPtr<raw.GLFWwindow>),
     get_size: c fn(CPtr<raw.GLFWwindow>, CPtr<i32>, CPtr<i32>),
+    framebuffer_size: c fn(CPtr<raw.GLFWwindow>, CPtr<i32>, CPtr<i32>),
+    window_attrib: c fn(CPtr<raw.GLFWwindow>, i32): i32,
     set_size: c fn(CPtr<raw.GLFWwindow>, i32, i32),
     should_close: c fn(CPtr<raw.GLFWwindow>): i32,
     set_close: c fn(CPtr<raw.GLFWwindow>, i32),
@@ -123,6 +184,8 @@ priv struct Api {
     get_mode: c fn(CPtr<raw.GLFWmonitor>): CPtr<raw.GLFWvidmode>,
     make_current: c fn(CPtr<raw.GLFWwindow>),
     swap: c fn(CPtr<raw.GLFWwindow>),
+    swap_interval: c fn(i32),
+    gl_proc: c fn(CPtr<CChar>): raw.GLFWglproc,
     vulkan_supported: c fn(): i32,
     vulkan_extensions: c fn(CPtr<u32>): CPtr<CPtr<CChar>>,
     vulkan_proc: c fn(raw.VkInstance, CPtr<CChar>): raw.GLFWvkproc,
@@ -157,6 +220,15 @@ Api {
                 CPtr<i32>,
                 CPtr<i32>,
             ),
+            framebuffer_size: lib.symbol("glfwGetFramebufferSize").map_err(library_error)? as c fn(
+                CPtr<raw.GLFWwindow>,
+                CPtr<i32>,
+                CPtr<i32>,
+            ),
+            window_attrib: lib.symbol("glfwGetWindowAttrib").map_err(library_error)? as c fn(
+                CPtr<raw.GLFWwindow>,
+                i32,
+            ): i32,
             set_size: lib.symbol("glfwSetWindowSize").map_err(library_error)? as c fn(CPtr<raw.GLFWwindow>, i32, i32),
             should_close: lib.symbol("glfwWindowShouldClose").map_err(library_error)? as c fn(
                 CPtr<raw.GLFWwindow>,
@@ -188,6 +260,8 @@ Api {
             >,
             make_current: lib.symbol("glfwMakeContextCurrent").map_err(library_error)? as c fn(CPtr<raw.GLFWwindow>),
             swap: lib.symbol("glfwSwapBuffers").map_err(library_error)? as c fn(CPtr<raw.GLFWwindow>),
+            swap_interval: lib.symbol("glfwSwapInterval").map_err(library_error)? as c fn(i32),
+            gl_proc: lib.symbol("glfwGetProcAddress").map_err(library_error)? as c fn(CPtr<CChar>): raw.GLFWglproc,
             vulkan_supported: lib.symbol("glfwVulkanSupported").map_err(library_error)? as c fn(): i32,
             vulkan_extensions: lib.symbol("glfwGetRequiredInstanceExtensions").map_err(library_error)? as c fn(
                 CPtr<u32>,
@@ -360,6 +434,42 @@ Session {
         client: ClientApi = ClientApi.None,
         visible: bool = true,
     ): Result<WindowId, GlfwError> {
+        self.create_window_with(width, height, title, client, visible, Option.None)
+    }
+
+    /// Create an OpenGL window with an explicit minimum version and profile.
+    /// On macOS, use a forward-compatible core profile when requesting 3.2+.
+    ///
+    /// ```
+    /// use glfw.{GlContextConfig, GlProfile, GlfwError, Session, WindowId}
+    /// fn preview(g: &mut Session): Result<WindowId, GlfwError> {
+    ///     let config = GlContextConfig.new(3, 3, GlProfile.Core, forward_compatible: true)
+    ///     g.create_gl_window(640, 480, "Preview", config)
+    /// }
+    /// ```
+    fn create_gl_window(
+        &mut self,
+        width: i32,
+        height: i32,
+        title: str,
+        config: GlContextConfig,
+        visible: bool = true,
+    ): Result<WindowId, GlfwError> {
+        if !config.valid() {
+            return Result.Err(GlfwError.InvalidArgument)
+        }
+        self.create_window_with(width, height, title, ClientApi.OpenGl, visible, Option.Some(config))
+    }
+
+    priv fn create_window_with(
+        &mut self,
+        width: i32,
+        height: i32,
+        title: str,
+        client: ClientApi,
+        visible: bool,
+        config: Option<GlContextConfig>,
+    ): Result<WindowId, GlfwError> {
         if width <= 0 || height <= 0 || title.len() > 4096 || title.contains("\0") {
             return Result.Err(GlfwError.InvalidArgument)
         }
@@ -371,6 +481,19 @@ Session {
             (self.api.reset_hints)()
             (self.api.window_hint)(CLIENT_API, if client == ClientApi.OpenGl { 0x00030001 } else { 0 })
             (self.api.window_hint)(VISIBLE, if visible { 1 } else { 0 })
+            if let Option.Some(gl) = config {
+                (self.api.window_hint)(CONTEXT_MAJOR, gl.major)
+                (self.api.window_hint)(CONTEXT_MINOR, gl.minor)
+                (self.api.window_hint)(GL_FORWARD_COMPAT, if gl.forward_compatible { 1 } else { 0 })
+                (self.api.window_hint)(CONTEXT_DEBUG, if gl.debug { 1 } else { 0 })
+                let profile = match gl.profile {
+                    GlProfile.Any => 0,
+                    GlProfile.Core => 0x00032001,
+                    GlProfile.Compatibility => 0x00032002,
+                }
+                (self.api.window_hint)(GL_PROFILE, profile)
+            }
+
             self.api.result()?
             let text = CString.from(title)
             let pointer = (self.api.create)(width, height, text.as_ptr(), CPtr.null(), CPtr.null())
@@ -429,6 +552,27 @@ Session {
         unsafe {
             let _ = self.api.take_error()
             (self.api.get_size)(window, (&mut width) as CPtr<i32>, (&mut height) as CPtr<i32>)
+            self.api.result()?
+        }
+        Result.Ok((width, height))
+    }
+
+    /// Pixel dimensions of the framebuffer, which can differ from logical size
+    /// on a high-DPI display. Use these dimensions to size the render target.
+    ///
+    /// ```
+    /// use glfw.{GlfwError, Session, WindowId}
+    /// fn render_size(g: &Session, window: WindowId): Result<(i32, i32), GlfwError> {
+    ///     g.framebuffer_size(window)
+    /// }
+    /// ```
+    fn framebuffer_size(&self, id: WindowId): Result<(i32, i32), GlfwError> {
+        let window = unsafe { self.windows[self.locate(id)?].pointer }
+        let mut width = 0
+        let mut height = 0
+        unsafe {
+            let _ = self.api.take_error()
+            (self.api.framebuffer_size)(window, (&mut width) as CPtr<i32>, (&mut height) as CPtr<i32>)
             self.api.result()?
         }
         Result.Ok((width, height))
@@ -611,6 +755,76 @@ Session {
         }
     }
 
+    /// Report the version of the OpenGL context actually created by the driver.
+    ///
+    /// ```
+    /// use glfw.{GlfwError, Session, WindowId}
+    /// fn has_gl33(g: &Session, window: WindowId): Result<bool, GlfwError> {
+    ///     let (major, minor) = g.gl_version(window)?
+    ///     Result.Ok(major > 3 || (major == 3 && minor >= 3))
+    /// }
+    /// ```
+    fn gl_version(&self, id: WindowId): Result<(i32, i32), GlfwError> {
+        let index = self.locate(id)?
+        if self.windows[index].client != ClientApi.OpenGl {
+            return Result.Err(GlfwError.OpenGlWindow)
+        }
+        unsafe {
+            let window = self.windows[index].pointer
+            let _ = self.api.take_error()
+            let major = (self.api.window_attrib)(window, CONTEXT_MAJOR)
+            self.api.result()?
+            let minor = (self.api.window_attrib)(window, CONTEXT_MINOR)
+            self.api.result()?
+            Result.Ok((major, minor))
+        }
+    }
+
+    /// Request a swap interval on the current OpenGL context. Use 1 for
+    /// ordinary vsync and 0 to disable it; the driver may override the request.
+    ///
+    /// ```
+    /// use glfw.{GlfwError, Session, WindowId}
+    /// fn request_vsync(g: &mut Session, window: WindowId): Result<(), GlfwError> {
+    ///     g.make_current(window)?
+    ///     g.swap_interval(1)
+    /// }
+    /// ```
+    fn swap_interval(&self, interval: i32): Result<(), GlfwError> {
+        unsafe {
+            let _ = self.api.take_error()
+            (self.api.swap_interval)(interval)
+            self.api.result()
+        }
+    }
+
+    /// Look up an OpenGL entry point for the current context. A non-null
+    /// pointer is not proof the version or extension is supported. Before
+    /// calling it, check feature support and cast to the exact native signature.
+    /// Do not reuse the address after switching or destroying the context.
+    ///
+    /// ```
+    /// use glfw.{GlfwError, Session}
+    /// unsafe fn gl_clear_address(g: &Session): Result<Option<CPtr<CVoid>>, GlfwError> {
+    ///     g.gl_proc_address("glClear")
+    /// }
+    /// ```
+    unsafe fn gl_proc_address(&self, name: str): Result<Option<CPtr<CVoid>>, GlfwError> {
+        if name.is_empty() || name.len() > 256 {
+            return Result.Err(GlfwError.InvalidArgument)
+        }
+        for byte in name.bytes() {
+            if byte <= 32 || byte > 126 {
+                return Result.Err(GlfwError.InvalidArgument)
+            }
+        }
+        let text = CString.from(name)
+        let _ = self.api.take_error()
+        let address = (self.api.gl_proc)(text.as_ptr()) as CPtr<CVoid>
+        self.api.result()?
+        Result.Ok(if address.is_null() { Option.None } else { Option.Some(address) })
+    }
+
     /// Swap a window’s OpenGL front and back buffers.
     ///
     /// ```
@@ -767,4 +981,15 @@ test "GLFW data ABI and rejected path" {
     assert_eq(raw.GLFWgamepadstate.fields[0].offset, 0)?
     assert_eq(raw.GLFWgamepadstate.fields[1].offset, 16)?
     unsafe { assert(Session.open_path("relative", Platform.Null).is_err())? }
+}
+
+test "GLFW context hint requirements" {
+    assert(!GlContextConfig.new(0, 0).valid())?
+    assert(!GlContextConfig.new(3, -1).valid())?
+    assert(!GlContextConfig.new(2, 1, forward_compatible: true).valid())?
+    assert(!GlContextConfig.new(3, 1, GlProfile.Core).valid())?
+    assert(!GlContextConfig.new(2, 1, GlProfile.Compatibility).valid())?
+    assert(GlContextConfig.new(2, 1).valid())?
+    assert(GlContextConfig.new(3, 2, GlProfile.Core, forward_compatible: true).valid())?
+    assert(GlContextConfig.new(4, 6, GlProfile.Compatibility, debug: true).valid())?
 }

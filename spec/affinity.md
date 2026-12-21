@@ -60,9 +60,26 @@ Stage 3 issue #1354. This describes the `affinity` package and its scheduler int
   native identifier is exposed. Windows queries report the primary
   processor group, and setting affinity restricts the thread to one
   group; Linux may intersect it with the allowed CPUs.
-- **AF9. Not shipped.** Windows interleaved allocations and macOS hard
-  affinity are not supplied. Windows distances require usable firmware and
-  are never fabricated.
+- **AF9. Win64 advisory striped allocations.** Use
+  `NodeAllocator.interleaved_preferred(nodes, stripe_bytes: 0)` to cycle preferences in
+  supplied order across contiguous, independently committed private stripes.
+  The node list must be nonempty, contain distinct IDs below 1,024, and refer
+  to nodes available through the Windows NUMA APIs. A stripe is at least one
+  native allocation granularity; nonzero sizes must be a multiple of that
+  granularity. Zero selects 1 MiB or the granularity, whichever is greater.
+  The final stripe rounds up to a page. Requests over 65,536 stripes, or
+  requests that cannot round safely, return null. The dynamically resolved
+  [VirtualAlloc2 API](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualalloc2)
+  reserves a placeholder without creating an address-space gap, then replaces
+  each stripe with a private allocation carrying a preferred-node parameter.
+  The OS can use memory on other nodes; neither strict physical interleave nor
+  page-by-page placement is promised. If the API is absent, the constructor
+  returns `Unsupported`; it also probes two small stripes and returns
+  `System` if Windows refuses. A failed allocate rolls back every owned
+  range, never falls back to one node or unstriped memory, and leaves the old
+  allocation intact if resizing. The Linux `interleaved` constructor is
+  unchanged and still returns `Unsupported` on Win64 and macOS. macOS does
+  not offer advisory stripes or hard affinity.
 
 Verification: `carrot test packages/affinity` runs the sparse-mask fixtures and
 checks actual pinning and restoration on the calling Linux test thread.
@@ -72,4 +89,9 @@ It also samples a one-worker shared scheduler, verifies two separate
 workers are pinned to distinct cores, and checks startup-only configuration.
 
 The NUMA test samples the allocated page with get_mempolicy when allowed
-and verifies data preservation across a grow operation.
+and verifies data preservation across a grow operation. The advisory-stripe
+tests use a fake virtual-address ledger on every platform to verify ordered
+preferences, rounded sizes, and exact cleanup after each possible reservation
+step fails. On Win64 a smoke test exercises native placeholder replacement and
+reads/writes across stripe boundaries before and after a grow; it does not
+assert physical placement.

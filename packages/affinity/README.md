@@ -61,9 +61,28 @@ constrains worker threads, not individual tasks. An OS refusal during a
 worker's startup aborts rather than letting it run unrestricted.
 
 Linux `NodeAllocator` binds to one node or interleaves over a bounded set
-with `mbind`. Win64 `on_node` specifies a preferred node, which is not a
-placement guarantee. Linux's native round-trip checks actual placement and
-preserves contents during growth, when allowed. Windows x64/ARM64 and macOS
+with `mbind`. Win64 `on_node` specifies a preferred node. For large Win64
+buffers, `NodeAllocator.interleaved_preferred` rotates preferred nodes across a
+contiguous buffer, using 1 MiB stripes by default. Windows can still satisfy
+a page fault with memory from another node. To change the stripe size, pass
+`stripe_bytes` as a multiple of the system allocation granularity (normally
+64 KiB); requests are limited to 65,536 stripes per allocation. Hosts without
+VirtualAlloc2 return `Unsupported`. No silent fallback: handle constructor
+failure and use a fallible container allocation when needed.
+
+```carrot
+use affinity
+
+fn try_striped_buffer(nodes: [u32]): Result<List<u8, affinity.NodeAllocator>> {
+    let policy = affinity.NodeAllocator.interleaved_preferred(nodes, stripe_bytes: 2 * 1024 * 1024)?
+    Result.Ok(List<u8, affinity.NodeAllocator>.try_with_capacity_in(8 * 1024 * 1024, policy)?)
+}
+```
+
+Linux's native round-trip checks actual placement and preserves contents during
+growth, when allowed. The Win64 smoke test exercises reads, writes and growth
+across a stripe boundary; it doesn't measure where physical pages were served.
+Windows x64/ARM64 and macOS
 x64/ARM64 type-checks passed; native non-Linux behavior remains unverified.
 The Linux scheduler tests verify a shared mask, two distinct pinned
 workers, and rejection of a pin request after startup.

@@ -19,7 +19,11 @@ the compiler's internal `burdin_json` crate.
 - Message bodies are bounded to 1 MiB, framing headers to 4 KiB, and the
   client to 1,024 pending calls. Framing errors terminate the stream; do
   not reuse a reader after them.
-- Use `encode_batch` and `parse_batch_response` for batches of 1–64 messages.
+- Use `Client.prepare_batch` for batches of 1–64 items when a client should
+  allocate the IDs. Invalid or oversized batches do not register calls.
+  Send the returned payload with `write_frame`; cancel its IDs if it is
+  abandoned. `encode_batch` instead accepts existing requests and IDs.
+  Decode batch replies with `parse_batch_response`.
   Server dispatch skips notifications, includes individual invalid-entry
   errors, and never emits an empty response array. It processes entries
   sequentially. `Client.accept_batch` matches all replies without clearing

@@ -1,0 +1,63 @@
+use std.env.args
+
+use glfw.{ClientApi, GlContextConfig, GlProfile, GlfwError, Session}
+
+fn main(): Result<()> {
+    let argv = args()
+    let mut session = unsafe {
+        if argv.len() > 1 {
+            Session.open_path(argv[1].as_str())?
+        } else {
+            Session.open()?
+        }
+    }
+    let config = GlContextConfig.new(3, 3, GlProfile.Core, forward_compatible: true)
+    let id = session.create_gl_window(160, 120, "Modern OpenGL context", config, visible: false)?
+    let (width, height) = session.framebuffer_size(id)?
+    assert(width > 0 && height > 0)
+    let (major, minor) = session.gl_version(id)?
+    assert(major > 3 || (major == 3 && minor >= 3))
+    session.make_current(id)?
+    session.swap_interval(0)?
+
+    // These are core functions; we verified the actual version before casting.
+    unsafe {
+        let get_integer = session.gl_proc_address("glGetIntegerv")?.ok_or(GlfwError.InvalidArgument)? as c fn(
+            u32,
+            CPtr<i32>,
+        )
+        let clear_color = session.gl_proc_address("glClearColor")?.ok_or(GlfwError.InvalidArgument)? as c fn(
+            f32,
+            f32,
+            f32,
+            f32,
+        )
+        let clear = session.gl_proc_address("glClear")?.ok_or(GlfwError.InvalidArgument)? as c fn(u32)
+        let read = session.gl_proc_address("glReadPixels")?.ok_or(GlfwError.InvalidArgument)? as c fn(
+            i32,
+            i32,
+            i32,
+            i32,
+            u32,
+            u32,
+            CPtr<CVoid>,
+        )
+        let mut profile = 0
+        get_integer(0x9126, (&mut profile) as CPtr<i32>) // GL_CONTEXT_PROFILE_MASK
+        assert(profile & 1 != 0) // GL_CONTEXT_CORE_PROFILE_BIT
+        clear_color(0.0, 1.0, 0.0, 1.0)
+        clear(0x00004000) // GL_COLOR_BUFFER_BIT
+        let mut pixel: [u8; 4] = [0; 4]
+        read(0, 0, 1, 1, 0x1908, 0x1401, (&mut pixel[0]) as CPtr<CVoid>) // GL_RGBA, GL_UNSIGNED_BYTE
+        assert_eq(pixel, [0, 255, 0, 255])
+    }
+    session.present(id)?
+    session.close_window(id)?
+    assert(session.framebuffer_size(id).is_err())
+
+    // Explicit GL hints must not leak into a later default window.
+    let plain = session.create_window(16, 16, "No context", ClientApi.None, visible: false)?
+    assert(if let Result.Err(GlfwError.OpenGlWindow) = session.gl_version(plain) { true } else { false })
+    println("GLFW OpenGL {major}.{minor} core: rendered exact green pixel")
+    Result.Ok(())
+}

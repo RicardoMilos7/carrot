@@ -489,9 +489,6 @@ priv fn central(zone: usize): f64 {
 fn utm(point: Coordinate): Result<Utm, GeoError> {
     let lat = point.latitude.value
     let lon = point.longitude.value
-    if lat < -80.0 || lat > 84.0 {
-        return Result.Err(GeoError.Projection)
-    }
     let mut zone = ((((lon + 180.0) / 6.0).floor() as usize) + 1).min(60)
     if lat >= 56.0 && lat < 64.0 && lon >= 3.0 && lon < 12.0 {
         zone = 32
@@ -499,11 +496,38 @@ fn utm(point: Coordinate): Result<Utm, GeoError> {
     if lat >= 72.0 && lon >= 0.0 && lon < 42.0 {
         zone = if lon < 9.0 { 31 } else if lon < 21.0 { 33 } else if lon < 33.0 { 35 } else { 37 }
     }
+    utm_in_zone(point, zone)
+}
+
+/// Project into a caller-selected WGS84 UTM zone so nearby points on
+/// opposite sides of its boundary can use the same planar grid.
+/// Accepts zones 1–60, latitude 80°S through 84°N, and longitudes no
+/// more than 6° from the selected central meridian after wrapping.
+/// Outputs must also fit the inverse's 100–900 km easting range.
+/// As with automatic UTM, north and south use different false northings.
+///
+/// ```
+/// use geo
+/// let west = geo.Coordinate.new(50.0, -0.2).unwrap()
+/// let east = geo.Coordinate.new(50.0, 0.2).unwrap()
+/// let a = geo.utm_in_zone(west, 31).unwrap()
+/// let b = geo.utm_in_zone(east, 31).unwrap()
+/// assert((b.east - a.east - 28660.013).abs() < 0.02)
+/// ```
+fn utm_in_zone(point: Coordinate, zone: usize): Result<Utm, GeoError> {
+    let lat = point.latitude.value
+    if zone < 1 || zone > 60 || lat < -80.0 || lat > 84.0 {
+        return Result.Err(GeoError.Projection)
+    }
+    let offset_degrees = wrap_longitude(point.longitude.value - central(zone))
+    if offset_degrees.abs() > 6.0 {
+        return Result.Err(GeoError.Projection)
+    }
     let p = lat.to_radians()
     let v = A / (1.0 - E2 * p.sin().powi(2)).sqrt()
     let t = p.tan().powi(2)
     let c = EP2 * p.cos().powi(2)
-    let a = (lon - central(zone)).to_radians() * p.cos()
+    let a = offset_degrees.to_radians() * p.cos()
     let east =
         500000.0 +
         K0 *
@@ -521,6 +545,9 @@ fn utm(point: Coordinate): Result<Utm, GeoError> {
                             (61.0 - 58.0 * t + t * t + 600.0 * c - 330.0 * EP2) * a.powi(6) / 720.0
                     )
         )
+    if east < 100000.0 || east > 900000.0 {
+        return Result.Err(GeoError.Projection)
+    }
     let northern = lat >= 0.0
     Result.Ok(Utm { zone, northern, east, north: north + (if northern { 0.0 } else { 10000000.0 }) })
 }
@@ -663,4 +690,42 @@ test "antimeridian equivalence is symmetric for east edge, west edge and wrapped
     }
     assert(decode_geohash(geohash(east, 8)?.as_str())?.contains(west))?
     assert(decode_geohash(geohash(west, 8)?.as_str())?.contains(east))?
+}
+
+test "UTM explicit zones agree with PROJ across ordinary and antimeridian boundaries" {
+    // PROJ proj_trans(PJ_FWD), +proj=utm +zone=N +ellps=WGS84 (+south for the southern pair).
+    for (lat, lon, zone, east, north) in [
+        (50.0, -0.2, 31 as usize, 270685.984809783, 5543538.52761282),
+        (50.0, 0.2, 31, 299345.99745775, 5542387.91549978),
+        (-18.0, 179.85, 1, 166395.847759161, 8006978.60671378),
+        (-18.0, -179.85, 1, 198190.149370874, 8007493.52205923),
+        (80.0, 9.0, 31, 616114.651337264, 8887579.00772009),
+    ] {
+        let location = Coordinate.new(lat, lon)?
+        let projected = utm_in_zone(location, zone)?
+        assert_eq(projected.zone, zone)?
+        assert_eq(projected.northern, lat >= 0.0)?
+        assert((projected.east - east).abs() < 0.02)?
+        assert((projected.north - north).abs() < 0.02)?
+        let recovered = inverse_utm(projected)?
+        assert((recovered.latitude.degrees() - lat).abs() < 2e-6)?
+        assert(wrap_longitude(recovered.longitude.degrees() - lon).abs() < 2e-6)?
+    }
+}
+
+test "UTM explicit zones reject invalid and irrecoverable grids" {
+    let point = Coordinate.new(50.0, -0.2)?
+    assert_eq(utm(point)?.zone, 30)?
+    assert(utm_in_zone(point, 0).is_err())?
+    assert(utm_in_zone(point, 61).is_err())?
+    assert(utm_in_zone(point, 32).is_err())?
+    assert(utm_in_zone(Coordinate.new(84.1, 3.0)?, 31).is_err())?
+    assert(utm_in_zone(Coordinate.new(-80.1, 3.0)?, 31).is_err())?
+    // Within 6 degrees east of the central meridian, but outside the
+    // exposed easting interval at the equator.
+    assert(utm_in_zone(Coordinate.new(0.0, 8.0)?, 31).is_err())?
+    let west_date_line = utm_in_zone(Coordinate.new(0.0, -180.0)?, 1)?
+    let east_date_line = utm_in_zone(Coordinate.new(0.0, 180.0)?, 1)?
+    assert_eq(west_date_line.east, east_date_line.east)?
+    assert_eq(west_date_line.north, east_date_line.north)?
 }

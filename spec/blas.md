@@ -122,9 +122,15 @@ mechanism.
 
 Multi-matrix solves require compatible dimensions and equal storage
 order. Routines that overwrite an input or solution buffer in place
-also offer corresponding `_view` methods for borrowed windows. GETRF,
-GETRI, and determinant keep their consuming owned-factor contracts;
-GETRS can reuse that factor without copying the borrowed right-hand side. Loader failures and missing symbols, invalid arguments, singular
+also offer corresponding `_view` methods for borrowed windows. The
+consuming owned-factor contract remains available. For square borrowed
+windows in either precision, `inverse_view` factors in place and applies
+GETRI, while `determinant_view` overwrites logical cells with LU factors
+and reads the diagonal and pivot parity. Shape checks and resolution of
+required symbols precede native writes, and unrelated storage is not
+modified. A native error may leave partial factors. GETRS reuses the
+existing owned factor without copying the borrowed right-hand side.
+Loader failures and missing symbols, invalid arguments, singular
 pivots, non-positive-definite leading minors, iterative nonconvergence,
 and extended LAPACKE workspace-allocation failures have separate error
 representations. Ordinary BLAS routines do not report positive LAPACK

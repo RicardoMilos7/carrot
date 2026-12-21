@@ -60,7 +60,11 @@ fn product(): Result<()> {
   and retain the owner's stride. CBLAS matrix operations and in-place
   LAPACKE routines accept windows directly via `_view` / `_view_f32`
   methods, for example `gemm_view`, `gesv_view`, and `gesdd_view`.
-  GETRF, GETRI, and determinant keep their consuming owned-factor API.
+  `inverse_view` and `determinant_view` (and their `_f32` forms) operate on
+  a square window without copying the matrix in Carrot. Inversion replaces
+  the logical cells with the inverse; determinant replaces them with LU
+  factors. Native errors may leave partial factors, but padding is not part
+  of either operation. The owned LU API remains useful for reuse.
 - OpenBLAS exposes a process-wide thread setting. Consider setting one BLAS
   thread per concurrent Carrot task to avoid oversubscription. The unsafe
   setter requires that no other operation or thread-setting call is active.

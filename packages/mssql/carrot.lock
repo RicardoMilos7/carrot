@@ -20,7 +20,7 @@ dependencies = []
 name = "db"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:956418b11d22eb407543e94ace559cf47155fe1d0b6f67a77594a8441683b7ea"
+checksum = "sha256:c6c4d9d3caf814f2e63c978b8205bfec91af112b60c9397948becb4a8ce324f4"
 dependencies = ["crypto"]
 
 [[package]]

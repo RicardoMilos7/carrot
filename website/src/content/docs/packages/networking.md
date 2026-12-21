@@ -110,19 +110,24 @@ fn main(): Result<()> {
 }
 ```
 
-For several independent calls, use `encode_batch` and send the array in one frame. A batch can include
-calls and notifications; only calls and invalid entries appear in its response. Use
-`parse_batch_response` and `Client.accept_batch` to match all returned IDs before clearing any pending
-calls. Batches have a 64-entry limit and do not give application handlers transaction semantics.
+For several independent calls, use `Client.prepare_batch` and send its payload in one frame.
+Notifications can share the batch, but they never get IDs. If a batch cannot be encoded or exceeds
+the limit of 64 entries, no calls are registered. For a prepared batch you decide not to send,
+cancel its returned IDs. Use `parse_batch_response` and `Client.accept_batch` to match all returned
+IDs before clearing pending calls. Batches do not make handlers transactional.
 
 ```carrot
-use jsonrpc.{Client, encode_batch, parse_batch_response}
+use jsonrpc.{BatchEntry, Client, parse_batch_response}
 
 fn main(): Result<()> {
     let mut client = Client.new()
-    let requests = List.from([client.call("status", Option.None)?, client.notify("refresh", Option.None)?])
-    let payload = encode_batch(requests.as_slice())?
-    assert(payload.as_str().starts_with("["))
+    let entries = List.from([
+        BatchEntry.Call("status".to_string(), Option.None),
+        BatchEntry.Notify("refresh".to_string(), Option.None),
+    ])
+    let batch = client.prepare_batch(entries.as_slice())?
+    assert(batch.payload.as_str().starts_with("["))
+    assert_eq(batch.ids.len(), 1)
     let replies = parse_batch_response(r#"[{"jsonrpc":"2.0","result":"ready","id":"1"}]"#)?
     let methods = client.accept_batch(replies.as_slice())?
     assert_eq(methods[0].as_str(), "status")
@@ -176,6 +181,34 @@ fn main(): Result<()> {
         Address.Group { name, members } => name == "Reviewers" && members.len() == 2,
         _ => false,
     })
+    Result.Ok(())
+}
+```
+
+
+### Keep replies in the same email thread
+
+Set a new, globally unique Message-ID for the outgoing message. Set In-Reply-To to the parent
+message's ID and copy its References, then append the parent ID. These headers help mail clients
+thread replies. Use Reply-To to direct replies to a different mailbox; it does not add another
+delivery recipient.
+
+```carrot
+use datetime.OffsetDateTime
+use email.{Mailbox, Message, MessageId}
+
+fn main(): Result<()> {
+    let sender = Mailbox.parse("notifications@example.test")?
+    let parent = MessageId.parse("<ticket-42@example.test>")?
+    let mut reply = Message.new(sender, "Re: Ticket 42", "The update is ready.")?
+    reply.add_to(Mailbox.parse("customer@example.test")?)?
+    reply.add_reply_to(Mailbox.parse("support@example.test")?)?
+    reply.set_message_id(MessageId.parse("ticket-42-update-1@example.test")?)
+    reply.set_in_reply_to(parent.clone())
+    reply.add_reference(parent)?
+    let mime = reply.encode(OffsetDateTime.from_unix_timestamp(0, 0)?)?
+    assert(mime.contains("In-Reply-To: <ticket-42@example.test>"))
+    assert_eq(reply.recipients().len(), 1)
     Result.Ok(())
 }
 ```
@@ -238,7 +271,7 @@ fn reading_request(id: [u8]): Result<Publish, MqttError> {
 
 fn main(): Result<()> {
     let request = reading_request("reading-42".as_bytes())?
-    assert_eq(request.properties.message_expiry, Option.Some(30))?
+    assert_eq(request.properties.message_expiry, Option.Some(30))
     Result.Ok(())
 }
 ```
@@ -247,6 +280,27 @@ The same metadata can describe the Last Will. Set `ConnectOptions.will_delay` in
 should wait after unexpected disconnect before publishing it; session expiry can cause an earlier
 publication. These fields are MQTT 5 only. Message expiry on the wire is a relative lifetime
 handled by the broker, not a local deadline on queued client messages.
+
+### Tune subscriptions in MQTT 5
+
+The usual `client.subscribe(filter, qos)` still works. Use `subscribe_with` to attach an identifier
+(the broker echoes it on matching deliveries), suppress publications from the same client ID, or
+control retained delivery. For shared subscriptions, use a filter like `$share/workers/sensors/+`
+and leave `no_local` off. Carrot checks the broker's advertised capabilities before sending.
+The subscription options are stored in session checkpoints and replayed if a new broker session
+requires resubscribing.
+
+```carrot
+use mqtt.{Client, MqttError, Qos, RetainHandling, SubscribeOptions}
+
+fn subscribe_to_readings<S: Read + Write>(client: &mut Client<S>): Result<u16, MqttError> {
+    let mut options = SubscribeOptions.new(Qos.AtLeastOnce)
+    options.identifier = Option.Some(17)
+    options.retain_handling = RetainHandling.NewOnly
+    options.no_local = true
+    client.subscribe_with("greenhouse/+", options)
+}
+```
 
 ### Connect to a secure WebSocket broker
 
