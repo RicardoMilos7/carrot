@@ -23,7 +23,6 @@ error enum FrameError {
     Length "columns must have the same number of rows",
     InvalidName "column names must not be empty",
     EmptyGroupKey "grouping requires at least one key column",
-    InvalidGroupKey(String) "column '{0}' is not an integer, boolean, or text grouping key",
     InvalidNumber "numeric cells and aggregate results must be finite",
     NotNumeric(String) "column '{0}' is not numeric",
     Overflow "integer aggregate does not fit in i64",
@@ -44,11 +43,20 @@ priv enum Storage : Clone {
 
 /// Scalars supported by typed column keys.
 priv interface Scalar {
+    // Owned, exact hash identity for grouping and joining. f64 deliberately has no blanket Hash bound.
+    type Identity: Eq + Hash
+    priv fn identity(value: Self): Self.Identity
     priv fn pack(values: List<Option<Self>>): Storage
     priv fn snapshot(column: &Storage): Option<List<Option<Self>>>
 }
 
 i64 : Scalar {
+    type Identity = i64
+
+    priv fn identity(value: i64): i64 {
+        value
+    }
+
     priv fn pack(values: List<Option<i64>>): Storage {
         Storage.Int(values)
     }
@@ -62,6 +70,12 @@ i64 : Scalar {
 }
 
 f64 : Scalar {
+    type Identity = u64
+
+    priv fn identity(value: f64): u64 {
+        float_identity(value)
+    }
+
     priv fn pack(values: List<Option<f64>>): Storage {
         Storage.Float(values)
     }
@@ -75,6 +89,12 @@ f64 : Scalar {
 }
 
 bool : Scalar {
+    type Identity = bool
+
+    priv fn identity(value: bool): bool {
+        value
+    }
+
     priv fn pack(values: List<Option<bool>>): Storage {
         Storage.Bool(values)
     }
@@ -88,6 +108,12 @@ bool : Scalar {
 }
 
 String : Scalar {
+    type Identity = String
+
+    priv fn identity(value: String): String {
+        value
+    }
+
     priv fn pack(values: List<Option<String>>): Storage {
         Storage.Text(values)
     }
@@ -191,6 +217,7 @@ priv struct ColumnOrder : Copy {
     index: usize,
     descending: bool,
     nulls_first: bool,
+    group_keys: bool,
 }
 
 priv fn gather<T: Clone>(values: &List<Option<T>>, rows: [Option<usize>]): List<Option<T>> {
@@ -231,12 +258,30 @@ priv fn compare<T: Ord>(a: &Option<T>, b: &Option<T>, order: ColumnOrder): Order
     }
 }
 
+// Finite f64 cells have one representation per numeric value except signed zero.
+priv fn float_identity(value: f64): u64 {
+    let bits = value.to_bits()
+    if (bits & 0x7fffffffffffffff) == 0 {
+        0
+    } else {
+        bits
+    }
+}
+
 priv fn compare_float(a: Option<f64>, b: Option<f64>, order: ColumnOrder): Ordering {
     match a {
         Option.None => if b.is_none() { Ordering.Equal } else { absent_order(true, order.nulls_first) }
         Option.Some(lhs) => match b {
             Option.None => absent_order(false, order.nulls_first),
-            Option.Some(rhs) => if order.descending { rhs.total_cmp(lhs) } else { lhs.total_cmp(rhs) }
+            Option.Some(rhs) => {
+                if order.group_keys && float_identity(lhs) == float_identity(rhs) {
+                    Ordering.Equal
+                } else if order.descending {
+                    rhs.total_cmp(lhs)
+                } else {
+                    lhs.total_cmp(rhs)
+                }
+            }
         }
     }
 }
@@ -489,7 +534,7 @@ Table {
     /// assert_eq(sorted.column(&id).unwrap(), List.from([Option.Some(1), Option.Some(2), Option.None]))
     /// ```
     fn sorted(&self, name: str, descending: bool = false): Result<Table, FrameError> {
-        let order = [ColumnOrder { index: self.find(name)?, descending, nulls_first: false }]
+        let order = [ColumnOrder { index: self.find(name)?, descending, nulls_first: false, group_keys: false }]
         Result.Ok(self.sorted_by_order(order[0..1]))
     }
 
@@ -513,7 +558,9 @@ Table {
             if order.iter().any(|prior| prior.index == index) {
                 return Result.Err(FrameError.Duplicate(key.name.clone()))
             }
-            order.push(ColumnOrder { index, descending: key.descending, nulls_first: key.nulls_first })
+            order.push(
+                ColumnOrder { index, descending: key.descending, nulls_first: key.nulls_first, group_keys: false },
+            )
         }
         Result.Ok(self.sorted_by_order(order.as_slice()))
     }
@@ -791,7 +838,8 @@ Storage {
 Table {
     /// Groups equal keys in first-seen order, with all null keys forming one group.
     /// Aggregates ignore null cells; Count returns zero and other operations return null for an all-null group.
-    /// Group keys must be integers, booleans, or strings.
+    /// Finite float keys are exact, except both signed zeros form one group.
+    /// The displayed group key keeps the first input row's representation.
     ///
     /// ```
     /// # use dataframe.{Aggregate, Key, Measure, Table}
@@ -803,29 +851,33 @@ Table {
     /// let non_null = grouped.column(&Key<i64>.new("present")).unwrap()
     /// assert_eq(non_null, List.from([Option.Some(1), Option.Some(0), Option.Some(1)]))
     /// ```
-    fn group_by<T: Scalar + Clone + Eq + Hash>(&self, key: &Key<T>, measures: [Measure]): Result<Table, FrameError> {
+    fn group_by<T: Scalar>(&self, key: &Key<T>, measures: [Measure]): Result<Table, FrameError> {
         let values = self.column(key)?
-        let mut groups = Map<Option<T>, usize>.new()
+        let mut groups = Map<Option<T.Identity>, usize>.new()
         let mut first = List<Option<usize>>.new()
         let mut at = List<usize>.with_capacity(values.len())
-        for i in 0..values.len() {
-            let id = *groups.get_or_insert(values[i].clone(), first.len())
+        for value in values.into_iter() {
+            let exact = match value {
+                Option.Some(item) => Option.Some(T.identity(item)),
+                Option.None => Option.None,
+            }
+            let id = *groups.get_or_insert(exact, first.len())
             if id == first.len() {
-                first.push(Option.Some(i))
+                first.push(Option.Some(at.len()))
             }
             at.push(id)
         }
         let id = self.find(key.name())?
         self.finish_group(
-            [ColumnOrder { index: id, descending: false, nulls_first: false }][0..1],
+            [ColumnOrder { index: id, descending: false, nulls_first: false, group_keys: true }][0..1],
             first.as_slice(),
             at.as_slice(),
             measures,
         )
     }
 
-    /// Groups by the combination of one or more distinct integer, boolean, or text columns.
-    /// Groups appear in first-seen order; null matches null independently in each key column.
+    /// Groups by one or more distinct columns. Groups appear in first-seen order.
+    /// Null matches null in each key column; finite floats match exactly, with signed zeros treated as equal.
     ///
     /// ```
     /// use dataframe.{Aggregate, ColumnSpec, Dtype, Measure, from_csv}
@@ -852,10 +904,7 @@ Table {
             if order.iter().any(|prior| prior.index == index) {
                 return Result.Err(FrameError.Duplicate(name.clone()))
             }
-            if self.columns[index].values.kind() == 1 {
-                return Result.Err(FrameError.InvalidGroupKey(name.clone()))
-            }
-            order.push(ColumnOrder { index, descending: false, nulls_first: false })
+            order.push(ColumnOrder { index, descending: false, nulls_first: false, group_keys: true })
         }
         let ids = self.sorted_ids(order.as_slice())
         let mut at = List<usize>.with_capacity(self.rows)
@@ -909,6 +958,7 @@ Table {
     }
 
     /// Inner join on two typed keys. Null keys never match. Duplicates multiply in left then right input order.
+    /// Finite float keys match exactly, except signed zeros match one another.
     /// The right key is omitted; a prefix can distinguish the other right columns.
     ///
     /// ```
@@ -919,7 +969,7 @@ Table {
     /// let matches = frame.inner_join(&frame, &id, &id).unwrap()
     /// assert_eq(matches.column(&id).unwrap(), List.from([Option.Some(2), Option.Some(1)]))
     /// ```
-    fn inner_join<T: Scalar + Clone + Eq + Hash>(
+    fn inner_join<T: Scalar>(
         &self,
         right: &Table,
         left_key: &Key<T>,
@@ -930,6 +980,7 @@ Table {
     }
 
     /// Left join. Unmatched right cells are null, and every left row is kept once or for each right match.
+    /// As in inner joins, null keys never match and finite float keys match exactly apart from signed zeros.
     ///
     /// ```
     /// # use dataframe.{Key, Table}
@@ -943,7 +994,7 @@ Table {
     /// let flags = result.column(&Key<bool>.new("rhs_enabled")).unwrap()
     /// assert_eq(flags, List.from([Option.Some(true), Option.None, Option.None]))
     /// ```
-    fn left_join<T: Scalar + Clone + Eq + Hash>(
+    fn left_join<T: Scalar>(
         &self,
         right: &Table,
         left_key: &Key<T>,
@@ -953,7 +1004,7 @@ Table {
         self.join_rows(right, left_key, right_key, prefix, true)
     }
 
-    priv fn join_rows<T: Scalar + Clone + Eq + Hash>(
+    priv fn join_rows<T: Scalar>(
         &self,
         right: &Table,
         left_key: &Key<T>,
@@ -975,17 +1026,17 @@ Table {
                 }
             }
         }
-        let mut lookup = Map<T, List<usize>>.new()
-        for i in 0..right_keys.len() {
-            if let Option.Some(value) = right_keys[i].clone() {
-                lookup.get_or_insert(value, List.new()).push(i)
+        let mut lookup = Map<T.Identity, List<usize>>.new()
+        for (i, key) in right_keys.into_iter().enumerate() {
+            if let Option.Some(value) = key {
+                lookup.get_or_insert(T.identity(value), List.new()).push(i)
             }
         }
         let mut left_rows = List<Option<usize>>.new()
         let mut right_rows = List<Option<usize>>.new()
-        for i in 0..left_keys.len() {
-            if let Option.Some(value) = left_keys[i].clone() {
-                if let Option.Some(matches) = lookup.get(&value) {
+        for (i, key) in left_keys.into_iter().enumerate() {
+            if let Option.Some(value) = key {
+                if let Option.Some(matches) = lookup.get(&T.identity(value)) {
                     if !fits(left_rows.len() + matches.len(), width) {
                         return Result.Err(FrameError.TooLarge)
                     }
@@ -1033,6 +1084,152 @@ test "group order and left join distinguish null from duplicate keys" {
     assert(left.column(&Key<i64>.new("rhs_units"))?[2].is_none())?
     assert_eq(t.inner_join(&t, &key, &key, "rhs_")?.len(), 5)?
     assert(t.inner_join(&t, &key, &key).is_err())?
+}
+
+test "finite float grouping normalizes signed zeros without rounding the key" {
+    let metric = Key<f64>.new("metric")
+    let category = Key<bool>.new("category")
+    let observed = Key<i64>.new("observed")
+    let negative_zero = f64.from_bits(0x8000000000000000)
+    let next = f64.from_bits(0x3ff0000000000001)
+    let tiny = f64.from_bits(1)
+    let mut table = Table.new()
+    let metrics: [Option<f64>; 11] = [
+        Option.Some(negative_zero),
+        Option.Some(1.0),
+        Option.Some(0.0),
+        Option.Some(0.0),
+        Option.Some(negative_zero),
+        Option.None,
+        Option.None,
+        Option.None,
+        Option.Some(next),
+        Option.Some(tiny),
+        Option.Some(-tiny),
+    ]
+    table.add(&metric, metrics.to_list())?
+    table.add(
+        &category,
+        [
+            Option.Some(true),
+            Option.Some(true),
+            Option.Some(false),
+            Option.Some(true),
+            Option.Some(false),
+            Option.Some(true),
+            Option.Some(true),
+            Option.Some(false),
+            Option.Some(true),
+            Option.Some(true),
+            Option.Some(true),
+        ].to_list(),
+    )?
+    let mut counts = List<Option<i64>>.new()
+    for _ in 0..metrics.len() {
+        counts.push(Option.Some(1))
+    }
+    table.add(&observed, counts)?
+
+    let measures = [Measure.new("observed", Aggregate.Count, "rows")]
+    let summary = table.group_by(&metric, measures[0..1])?
+    let exact = summary.column(&metric)?
+    assert_eq(exact[0].unwrap().to_bits(), negative_zero.to_bits())?
+    assert_eq(
+        exact,
+        List.from(
+            [Option.Some(0.0), Option.Some(1.0), Option.None, Option.Some(next), Option.Some(tiny), Option.Some(-tiny)],
+        ),
+    )?
+    assert_eq(
+        summary.column(&Key<i64>.new("rows"))?,
+        List.from([Option.Some(4), Option.Some(1), Option.Some(3), Option.Some(1), Option.Some(1), Option.Some(1)]),
+    )?
+
+    let names = ["metric".to_string(), "category".to_string()]
+    let compound = table.group_by_columns(names[0..2], measures[0..1])?
+    assert_eq(
+        compound.column(&Key<i64>.new("rows"))?,
+        List.from(
+            [
+                Option.Some(2),
+                Option.Some(1),
+                Option.Some(2),
+                Option.Some(2),
+                Option.Some(1),
+                Option.Some(1),
+                Option.Some(1),
+                Option.Some(1),
+            ],
+        ),
+    )?
+    let compound_keys = compound.column(&metric)?
+    assert_eq(compound_keys[0].unwrap().to_bits(), negative_zero.to_bits())?
+    assert_eq(compound_keys[2].unwrap().to_bits(), 0)?
+    assert_eq(compound_keys[5].unwrap().to_bits(), next.to_bits())?
+
+    // Finite-only storage keeps NaNs from violating equality or ordering.
+    for non_finite in [f64.from_bits(0x7ff0000000000000), f64.from_bits(0x7ff8000000000001)][0..2] {
+        let mut bad_frame = Table.new()
+        let bad = bad_frame.add(&metric, [Option.Some(non_finite)].to_list())
+        assert(if let Result.Err(FrameError.InvalidNumber) = bad { true } else { false })?
+    }
+}
+
+test "finite float joins match signed zeros, preserve duplicates and never match null" {
+    let key = Key<f64>.new("sample")
+    let match_key = Key<f64>.new("reference")
+    let result_key = Key<i64>.new("reading")
+    let negative_zero = f64.from_bits(0x8000000000000000)
+    let next = f64.from_bits(0x3ff0000000000001)
+    let tiny = f64.from_bits(1)
+    let samples: [Option<f64>; 6] = [
+        Option.Some(negative_zero),
+        Option.None,
+        Option.Some(0.0),
+        Option.Some(next),
+        Option.Some(1.0),
+        Option.Some(tiny),
+    ]
+    let reference: [Option<f64>; 5] = [
+        Option.Some(0.0),
+        Option.Some(negative_zero),
+        Option.None,
+        Option.Some(1.0),
+        Option.Some(-tiny),
+    ]
+    let readings: [Option<i64>; 5] = [
+        Option.Some(10),
+        Option.Some(11),
+        Option.Some(12),
+        Option.Some(13),
+        Option.Some(14),
+    ]
+    let mut left = Table.new()
+    left.add(&key, samples.to_list())?
+    let mut right = Table.new()
+    right.add(&match_key, reference.to_list())?
+    right.add(&result_key, readings.to_list())?
+    let inner = left.inner_join(&right, &key, &match_key)?
+    assert_eq(
+        inner.column(&result_key)?,
+        List.from([Option.Some(10), Option.Some(11), Option.Some(10), Option.Some(11), Option.Some(13)]),
+    )?
+    let outer = left.left_join(&right, &key, &match_key)?
+    let want: [Option<i64>; 8] = [
+        Option.Some(10),
+        Option.Some(11),
+        Option.None,
+        Option.Some(10),
+        Option.Some(11),
+        Option.None,
+        Option.Some(13),
+        Option.None,
+    ]
+    assert_eq(outer.column(&result_key)?, want.to_list())?
+    let left_cells = outer.column(&key)?
+    assert_eq(left_cells[0].unwrap().to_bits(), negative_zero.to_bits())?
+    assert_eq(left_cells[3].unwrap().to_bits(), 0)?
+    assert_eq(outer.names(), ["sample".to_string(), "reading".to_string()].to_list())?
 }
 
 test "typed columns and schema errors" {
@@ -1538,9 +1735,6 @@ test "compound grouping restores first-seen tuple order and compares nulls by po
         "active,region,total,present
 ",
     )?
-    let mut floats = Table.new()
-    floats.add(&Key<f64>.new("number"), [Option.Some(0.5)].to_list())?
-    assert(floats.group_by_columns(["number".to_string()][0..1], List<Measure>.new().as_slice()).is_err())?
 }
 
 test "CSV does not silently erase empty text from single-column data" {

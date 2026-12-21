@@ -89,7 +89,7 @@ every native backend or every proposed extension is complete.
 | #1302 | `units` | Defined SI dimensions, named-scale conversion, exact parse/format tests, and dimension compile errors. |
 | #1303 | `geometry` | Owned polygons, 2D and 3D mixed predicates, and deterministic k-nearest search across three spatial indexes. |
 | #1304 | `graph` | Seeded weighted/unweighted graphs and an independent negative-edge Bellman–Ford oracle. |
-| #1305 | `dataframe` | Type-checked schemas and exact CSV/JSON goldens, including stable mixed-column sorting, compound grouping, joins and a compile-fail control. |
+| #1305 | `dataframe` | Type-checked schemas and exact CSV/JSON goldens, including stable mixed-column sorting, compound grouping, exact finite float join/group keys, and a compile-fail control. |
 | #1306 | `probabilistic` | Independent hash and register goldens; seeded error and merge controls. |
 | #1307 | `charts` | Fixed SVG goldens, narrow/extreme domains, and bounded legend layout. |
 | #1308 | `cron` | Clock-driven scheduling, exact offset regimes and DST overlap/gap tests. |

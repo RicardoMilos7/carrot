@@ -33,8 +33,9 @@ fn main(): Result<()> {
   Use `group_by_columns` to group by a tuple like region and year. Null keys
   form a group of their own in each key position. `Count` counts non-null values;
   `Sum`, `Mean`, `Min`, and `Max` operate on numeric columns, ignoring nulls.
-- **Relate tables:** `inner_join` and `left_join` compare same-type integer,
-  boolean, or string keys. Null keys never match. When multiple right rows
+- **Relate tables:** `inner_join` and `left_join` compare keys of the same type.
+  Null keys never match. In joins and grouping, finite floats match exactly
+  except that negative and positive zero match one another. When multiple right rows
   match, each appears in right input order. Supply a prefix if other right
   column names overlap left column names.
 - **Exchange:** `from_csv` and `from_json` take a schema rather than inferring

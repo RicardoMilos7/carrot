@@ -30,10 +30,10 @@ rows after left rows. Transformations leave their inputs unchanged.
 
 ## FR3. Grouping and joining
 
-- `group_by` accepts integer, boolean, or text keys. Groups appear in first
+- `group_by` accepts any supported column type as a key. Groups appear in first
   occurrence order; null keys form a single group. The result starts with the
   grouping column, then measure outputs in caller order. `group_by_columns`
-  accepts a nonempty ordered list of distinct columns of those same types,
+  accepts a nonempty ordered list of distinct columns,
   grouping on the complete tuple. Null equals null in each key position.
   Its output starts with all grouping columns in the requested order; groups
   still appear in original first-occurrence order, not sorted order.
@@ -43,12 +43,18 @@ rows after left rows. Transformations leave their inputs unchanged.
   Integer sums accumulate as `i128` and fail if the result cannot be expressed
   as `i64`. Means are `f64`, including for integer inputs; rounding therefore
   follows floating-point precision. Non-finite aggregate results fail.
-- Inner and left joins reconcile same-type integer, boolean, or text keys.
+- Inner and left joins reconcile keys of the same column type.
   Null is never a match. Output is ordered by left input row, then by each
   matching right input row. A left join includes unmatched left rows with
   nulls in the appended columns. The right key is omitted; the optional
   prefix changes the names of all other right columns before validating
   collisions.
+- Finite float keys use exact binary64 identity with `-0.0` and `+0.0` treated
+  as equal in grouping and joins. Adjacent representable values stay distinct.
+  The first group row and each matched left row keep their original key bits,
+  including the sign of zero. Sorting continues to use total order, in which
+  negative zero sorts before positive zero. NaN and infinity are rejected on
+  column insertion, not compared as keys.
 
 ## FR4. Structured exchange and bounds
 

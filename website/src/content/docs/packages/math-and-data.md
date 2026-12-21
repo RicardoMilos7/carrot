@@ -135,8 +135,10 @@ fn main() {
 ## Sort and group by several columns
 
 Use `SortKey` to specify which columns break ties, the direction of each key,
-and where nulls appear. Group on a combination of integer, boolean, or text
-columns with `group_by_columns`. Group order follows the first matching input row.
+and where nulls appear. Group on a combination of supported column types with
+`group_by_columns`. Group order follows the first matching input row. Finite
+float keys match exactly in grouping and joins, except that signed zeros match
+one another. Null keys group together but never join.
 
 ```carrot
 use dataframe.{Aggregate, ColumnSpec, Dtype, Measure, SortKey, from_csv}
@@ -161,6 +163,27 @@ north,2025,5
 north,2025,8
 north,2024,2
 ")
+    Result.Ok(())
+}
+```
+
+For example, grouping these measurements produces three rows: one for both
+zeros and one for each of the two neighboring positive values.
+
+```carrot
+use dataframe.{Aggregate, ColumnSpec, Dtype, Key, Measure, from_csv}
+
+fn main(): Result<()> {
+    let schema = [ColumnSpec.new("measurement", Dtype.Float)]
+    let table = from_csv("measurement
+-0.0
+0.0
+1.0
+1.0000000000000002
+", schema[0..1])?
+    let measures = [Measure.new("measurement", Aggregate.Count, "samples")]
+    let grouped = table.group_by(&Key<f64>.new("measurement"), measures[0..1])?
+    assert_eq(grouped.column(&Key<i64>.new("samples"))?, List.from([Option.Some(2), Option.Some(1), Option.Some(1)]))
     Result.Ok(())
 }
 ```
