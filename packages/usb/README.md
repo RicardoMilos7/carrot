@@ -53,10 +53,14 @@ using `usb.devices()`. Initial notifications can be duplicated when the
 backend is asked to include existing devices. Call `close()` to wait for
 callback deregistration and context release.
 
-Run the fixture with a synthetic libusb that never touches a device:
+Check recorded keyboard, storage and composite audio descriptors plus the
+synthetic libusb transport, without enumerating or opening physical devices:
 
-    carrot test packages/usb
-    packages/usb/fixtures/check_mock.sh carrot
+    python3 tests/check_usb.py --carrot /path/to/carrot
+
+The [capture notes](src/descriptor_fixtures/README.md) identify all the
+source data. Windows runs the portable parser suite; the synthetic dynamic
+library builds on Linux and macOS.
 
 The mock exercises transport and hotplug from a single task worker. It also
 checks the isochronous ABI, read/write and per-packet results, cancellation

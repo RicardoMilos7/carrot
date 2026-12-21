@@ -1,3 +1,5 @@
+//@ carrot-test passed=4 failed=0
+
 use std.testing.Gen
 
 use bincode
@@ -133,21 +135,6 @@ test "all formats round-trip the committed structured seeds" {
     check_seed(embed("fixtures/varied.seed"))?
     let empty: [u8; 0] = []
     check_seed(empty[0..0])?
-}
-
-test "handwritten JSON TOML YAML XML INI and CSV fixtures preserve signed data and Unicode" {
-    let expected = Record {
-        meta: Metadata { title: "café 🥕\nsecond line".to_string(), enabled: true },
-        values: List.from([i64.MIN, -1, 0, 256, i64.MAX]),
-    }
-    let json_text: str = embed("fixtures/equivalent.json")
-    let toml_text: str = embed("fixtures/equivalent.toml")
-    assert_eq(json.from_str<Record>(json_text)?, expected)?
-    assert_eq(toml.from_str<Record>(toml_text)?, expected)?
-    assert_eq(yaml.from_str<Record>(embed("fixtures/equivalent.yaml"))?, expected)?
-    assert_eq(xml.from_str<Record>(embed("fixtures/equivalent.xml"))?, expected)?
-    assert_eq(ini.from_str<Metadata>(embed("fixtures/quoted-metadata.ini"))?, expected.meta)?
-    assert_eq(csv.from_str<Metadata>(embed("fixtures/quoted-metadata.csv"))?, List.from([expected.meta]))?
 }
 
 fn main() {}

@@ -1,0 +1,123 @@
+// Fixed functional fixtures. Keep this adapter out of instrumented fuzz targets:
+// the structured round-trip targets in main.ct exercise a different contract.
+use std.encoding.{from_utf8, hex_decode}
+
+use bincode
+use cbor
+use csv
+use ini
+use json
+use msgpack
+use toml
+use xml
+use yaml
+
+priv use main.{Metadata, Record, verify}
+
+priv const FIXTURE_LIMIT: usize = 4096
+
+priv enum Wire : Copy {
+    Json,
+    Toml,
+    Yaml,
+    Xml,
+    Cbor,
+    MessagePack,
+    BincodeStandard,
+    BincodeLegacy,
+}
+
+priv error enum CorpusError {
+    TooLarge "official-format fixture is larger than 4096 bytes",
+    InvalidUtf8 "text fixture is not UTF-8",
+}
+
+priv fn fixture_size(length: usize): Result<(), CorpusError> {
+    if length > FIXTURE_LIMIT {
+        return Result.Err(CorpusError.TooLarge)
+    }
+    Result.Ok(())
+}
+
+priv fn fixture_text(data: [u8]): Result<String, CorpusError> {
+    fixture_size(data.len())?
+    from_utf8(data).map_err(|_| CorpusError.InvalidUtf8)
+}
+
+priv fn decode_fixture(wire: Wire, data: [u8]): Result<Record> {
+    fixture_size(data.len())?
+    match wire {
+        Wire.Json => Result.Ok(json.from_str<Record>(fixture_text(data)?.as_str())?),
+        Wire.Toml => Result.Ok(toml.from_str<Record>(fixture_text(data)?.as_str())?),
+        Wire.Yaml => Result.Ok(yaml.from_str<Record>(fixture_text(data)?.as_str())?),
+        Wire.Xml => Result.Ok(xml.from_str<Record>(fixture_text(data)?.as_str())?),
+        Wire.Cbor => Result.Ok(cbor.from_bytes_with_limits<Record>(data, cbor.Limits.new(16, 256, FIXTURE_LIMIT))?),
+        Wire.MessagePack => Result.Ok(
+            msgpack.from_bytes_with_limits<Record>(data, msgpack.Limits.new(16, FIXTURE_LIMIT))?,
+        ),
+        Wire.BincodeStandard => Result.Ok(
+            bincode.from_bytes_with<Record>(
+                data,
+                bincode.Config.standard().with_limit(FIXTURE_LIMIT).with_max_collection_len(32),
+            )?,
+        ),
+        Wire.BincodeLegacy => Result.Ok(
+            bincode.from_bytes_with<Record>(
+                data,
+                bincode.Config.legacy().with_limit(FIXTURE_LIMIT).with_max_collection_len(32),
+            )?,
+        ),
+    }
+}
+
+test "text documents decode from independently written UTF-8 fixtures" {
+    let want = Record {
+        meta: Metadata { title: "café 🥕\nsecond line".to_string(), enabled: true },
+        values: List.from([i64.MIN, -1, 0, 256, i64.MAX]),
+    }
+    assert_eq(decode_fixture(Wire.Json, embed("fixtures/equivalent.json"))?, want)?
+    assert_eq(decode_fixture(Wire.Toml, embed("fixtures/equivalent.toml"))?, want)?
+    assert_eq(decode_fixture(Wire.Yaml, embed("fixtures/equivalent.yaml"))?, want)?
+    assert_eq(decode_fixture(Wire.Xml, embed("fixtures/equivalent.xml"))?, want)?
+    let ini_input = fixture_text(embed("fixtures/quoted-metadata.ini"))?
+    let csv_input = fixture_text(embed("fixtures/quoted-metadata.csv"))?
+    assert_eq(ini.from_str<Metadata>(ini_input.as_str())?, want.meta)?
+    assert_eq(csv.from_str<Metadata>(csv_input.as_str())?, List.from([want.meta]))?
+}
+
+priv fn replay_binary(wire: Wire, hex: str, expected: &Record): Result<()> {
+    let data = hex_decode(hex.trim())?
+    let decoded = decode_fixture(wire, data.as_slice())?
+    verify(decoded == *expected, "independently authored binary fixture")?
+    verify(
+        decode_fixture(wire, data.as_slice()[0..data.len() - 1]).is_err(),
+        "binary fixture missing its final byte",
+    )?
+    Result.Ok(())
+}
+
+test "binary corpus decodes independent encodings and rejects a missing final byte" {
+    let expected = Record {
+        meta: Metadata { title: "café".to_string(), enabled: true },
+        values: List.from([-1, 42]),
+    }
+    replay_binary(Wire.Cbor, embed("fixtures/corpus.cbor.hex"), &expected)?
+    replay_binary(Wire.MessagePack, embed("fixtures/corpus.msgpack.hex"), &expected)?
+    replay_binary(Wire.BincodeStandard, embed("fixtures/corpus.bincode-standard.hex"), &expected)?
+    replay_binary(Wire.BincodeLegacy, embed("fixtures/corpus.bincode-legacy.hex"), &expected)?
+}
+
+test "byte fixture bounds, invalid UTF-8, and incomplete text are ordinary errors" {
+    assert(fixture_size(FIXTURE_LIMIT).is_ok())?
+    assert(fixture_size(FIXTURE_LIMIT + 1).is_err())?
+    let invalid_utf8: [u8; 1] = [255]
+    assert(fixture_text(invalid_utf8[0..1]).is_err())?
+    assert(decode_fixture(Wire.Json, r"{".as_bytes()).is_err())?
+    assert(decode_fixture(Wire.Toml, "[meta\n".as_bytes()).is_err())?
+    assert(decode_fixture(Wire.Yaml, "meta: [".as_bytes()).is_err())?
+    assert(decode_fixture(Wire.Xml, "<record>".as_bytes()).is_err())?
+    let short_ini = fixture_text("title = unfinished\n".as_bytes())?
+    let short_csv = fixture_text("title,enabled\n\"incomplete".as_bytes())?
+    assert(ini.from_str<Metadata>(short_ini.as_str()).is_err())?
+    assert(csv.from_str<Metadata>(short_csv.as_str()).is_err())?
+}

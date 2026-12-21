@@ -60,6 +60,9 @@ emulation or a class driver.
   driver switching are outside this batch API. No real device is used
   in verification.
 
-Verification: `carrot test packages/usb` covers binary formats and malformed
-values. `packages/usb/fixtures/check_mock.sh carrot` runs the synthetic native
-transport, events, overflow, terminal errors, and lifetime checks.
+Verification: `python3 tests/check_usb.py --carrot /path/to/carrot` runs the
+portable parser suite in debug and release, including recorded keyboard, flash
+storage and composite audio configurations. The [fixture sources](../packages/usb/src/descriptor_fixtures/README.md)
+document the capture provenance. On Linux and macOS the same gate runs the
+synthetic native transport, events, overflow, terminal errors, and lifetime
+checks. There is no physical USB enumeration or transfer in this gate.

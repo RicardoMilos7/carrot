@@ -243,12 +243,13 @@ priv fn group_for(mask: &[u64; AFFINITY_WORDS]): Result<ThreadGroupAffinity, Nat
 }
 
 priv fn read_native_mask(id: usize): Result<[u64; AFFINITY_WORDS], NativeAffinityError> {
-    let mut mask: [u64; AFFINITY_WORDS] = [0; AFFINITY_WORDS]
     if os == Os.Linux {
+        let mut mask: [u64; AFFINITY_WORDS] = [0; AFFINITY_WORDS]
         let status = unsafe { pthread_getaffinity_np(id, AFFINITY_WORDS * u64.size(), (&mut mask[0]) as CPtr<u64>) }
         if status != 0 {
             return Result.Err(NativeAffinityError.System)
         }
+        Result.Ok(mask)
     } else if os == Os.Windows {
         let mut group = ThreadGroupAffinity { mask: 0, group: 0, reserved: [0; 3] }
         let status = unsafe {
@@ -267,11 +268,12 @@ priv fn read_native_mask(id: usize): Result<[u64; AFFINITY_WORDS], NativeAffinit
         if group.group as usize >= AFFINITY_WORDS {
             return Result.Err(NativeAffinityError.Unsupported)
         }
+        let mut mask: [u64; AFFINITY_WORDS] = [0; AFFINITY_WORDS]
         mask[group.group as usize] = group.mask
+        Result.Ok(mask)
     } else {
-        return Result.Err(NativeAffinityError.Unsupported)
+        Result.Err(NativeAffinityError.Unsupported)
     }
-    Result.Ok(mask)
 }
 
 priv fn write_native_mask(id: usize, mask: &[u64; AFFINITY_WORDS]): Result<(), NativeAffinityError> {

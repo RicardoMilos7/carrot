@@ -56,8 +56,11 @@ through a shared bounded record, and CSV and INI through its flat metadata. `Gen
 sees only the corresponding valid serialized documents, never raw fuzz input. The cases cover nested
 records, empty and nonempty lists, signed integer boundaries, and a vocabulary with Unicode and escaping.
 
-`carrot test --offline tests/stage3_formats` runs the same committed seeds and authored text-format
-fixtures on Linux, macOS, and Windows in debug and release. The weekly/manual Linux CI job also runs
+`carrot test --offline tests/stage3_formats` runs the same committed seeds and a deterministic corpus of
+independently authored text and binary documents on Linux, macOS, and Windows in debug and release.
+The corpus adapter admits at most 4 KiB per fixture, validates UTF-8 before parsing text, and checks
+ordinary incomplete-document rejection in addition to successful decoding. It does not feed corpus bytes
+to the instrumented targets. The weekly/manual Linux CI job also runs
 `bash .github/scripts/check-format-fuzz.sh` using the checkout compiler and Clang's libFuzzer runtime.
 That script stages the seeds in a temporary local corpus, exercises `--fuzz-replay`, and runs each target
 for 45 seconds with input size limited to 256 bytes. For a shorter local check, set `STAGE3_FUZZ_SECONDS=1`

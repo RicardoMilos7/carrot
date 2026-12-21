@@ -81,7 +81,16 @@ priv struct Setup : C {
     cq: CqOffsets,
 }
 
-priv struct Sqe : C, Copy {
+/// The Linux 64-byte submission entry. Prefer Ring's typed methods when
+/// possible. Fields describe Linux UAPI values, not Carrot ownership.
+///
+/// ```
+/// # use iouring
+/// // IORING_OP_NOP generates a single empty completion.
+/// let entry = iouring.Sqe.new(0, 17)
+/// assert_eq(entry.data, 17)
+/// ```
+struct Sqe : C, Copy {
     opcode: u8,
     flags: u8,
     priority: u16,
@@ -96,6 +105,19 @@ priv struct Sqe : C, Copy {
     file_index: i32,
     address3: u64,
     reserved: u64,
+}
+
+Sqe {
+    /// Initialize an entry without pointers or flags; fd defaults to -1.
+    ///
+    /// ```
+    /// # use iouring
+    /// let entry = iouring.Sqe.new(0, 21)
+    /// assert_eq(entry.fd, -1)
+    /// ```
+    fn new(opcode: u8, key: u64): Sqe {
+        submission(key, opcode, -1, 0, 0, 0)
+    }
 }
 
 priv struct Cqe : C, Copy {
@@ -454,6 +476,7 @@ struct Ring {
     priv staged: u32,
     priv cq_head: u32,
     priv keys: Set<u64>,
+    priv raw_keys: Set<u64>,
     priv files: Map<u64, File>,
     priv streams: Map<u64, TcpStream>,
     priv accepting: Map<u64, TcpListener>,
@@ -598,6 +621,7 @@ Ring {
             staged: 0,
             cq_head: 0,
             keys: Set.new(),
+            raw_keys: Set.new(),
             files: Map.new(),
             streams: Map.new(),
             accepting: Map.new(),
@@ -687,6 +711,39 @@ Ring {
     /// ```
     fn linked_nop(&mut self, user_data: u64): Result<(), RingError> {
         self.queue(user_data, 0, -1, 4)
+    }
+
+    /// Stage a Linux SQE. Like the typed operations, this does not
+    /// publish it until submit or wait. The ring tracks and drains the key.
+    ///
+    /// Safety: ensure the opcode, fields and flags satisfy the Linux UAPI.
+    /// Keep every address, pointed-to allocation and descriptor valid and
+    /// exclusively available as the kernel requires until the matching
+    /// CQE is consumed or the ring has dropped. An entry must generate
+    /// exactly one CQE on this ring; do not use multishot, auxiliary CQEs,
+    /// or operations that mutate this ring's internal mappings or
+    /// registrations. Use the typed operations for any newly installed
+    /// descriptor that must be reaped even if its completion is uncollected.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn stage_nop(ring: &mut iouring.Ring): Result<(), iouring.RingError> {
+    ///     // NOP borrows nothing and has exactly one CQE.
+    ///     unsafe { ring.submit_raw(iouring.Sqe.new(0, 25)) }
+    /// }
+    /// ```
+    unsafe fn submit_raw(&mut self, entry: Sqe): Result<(), RingError> {
+        if os != Os.Linux {
+            return Result.Err(RingError.Unsupported)
+        }
+        // Refuse buffer selection, CQE suppression and reserved flags.
+        // This does not replace the safety contract on opcode-specific flags.
+        if entry.flags & 0xe0 != 0 || entry.reserved != 0 {
+            return Result.Err(RingError.BadRange)
+        }
+        self.queue_sqe(entry)?
+        self.raw_keys.insert(entry.data)
+        Result.Ok(())
     }
 
     /// Queue a NOP that completes after all earlier requests.
@@ -1405,6 +1462,7 @@ Ring {
         if !self.keys.remove(&value.data) {
             return Result.Err(RingError.BadLayout)
         }
+        self.raw_keys.remove(&value.data)
         let _ = self.polls.remove(&value.data)
         let _ = self.timers.remove(&value.data)
         if let Option.Some(target) = self.cancellation_targets.remove(&value.data) {
@@ -2137,7 +2195,8 @@ Ring : Drop {
 
 Ring {
     priv fn buffers_pending(&self): bool {
-        !self.payloads.is_empty()
+        !self.raw_keys.is_empty()
+            || !self.payloads.is_empty()
             || !self.vectored.is_empty()
             || !self.fixed_active.is_empty()
             || !self.timers.is_empty()
@@ -2157,6 +2216,7 @@ Ring {
             let slot = (self.staged & (self.settings.sq_entries - 1)) as usize
             let key = unsafe { (*((self.entries.pointer as CPtr<Sqe>) + slot)).data }
             self.keys.remove(&key)
+            self.raw_keys.remove(&key)
             let _ = self.take_payload(key)
             let _ = self.take_open(key)
             let _ = self.take_stat(key)
@@ -2178,6 +2238,11 @@ Ring {
     }
 
     priv fn next_payload_for_cancel(&self, requested: &Set<u64>): Option<u64> {
+        for key in self.raw_keys.iter() {
+            if !requested.contains(key) && !self.cancelling.contains(key) {
+                return Option.Some(*key)
+            }
+        }
         for (key, _) in self.payloads.iter() {
             if !requested.contains(key) && !self.cancelling.contains(key) {
                 return Option.Some(*key)
@@ -2414,6 +2479,7 @@ priv fn test_ring(): Ring {
         staged: 0,
         cq_head: 0,
         keys: Set.new(),
+        raw_keys: Set.new(),
         files: Map.new(),
         streams: Map.new(),
         accepting: Map.new(),
@@ -3493,5 +3559,25 @@ test "live Linux io_uring direct CLOSE preserves originals and permits slot reus
         ring.fsync_registered(235, 0)?
         assert_eq(ring.wait_timeout(deadline)?.io_result()?, 0)?
         ring.unregister_files()?
+    }
+}
+
+test "io_uring raw submissions account for exactly one CQE and reject skipped completions" {
+    if os == Os.Linux {
+        let mut ring = test_ring()
+        let mut suppressed = Sqe.new(0, 236)
+        suppressed.flags = 1 << 6
+        assert(unsafe { ring.submit_raw(suppressed) }.err() == Option.Some(RingError.BadRange))?
+        assert(!ring.buffers_pending())?
+        unsafe { ring.submit_raw(Sqe.new(0, 236)) }?
+        assert(ring.buffers_pending())?
+        assert_eq(ring.next_payload_for_cancel(&Set.new()), Option.Some(236))?
+        assert(ring.nop(236).err() == Option.Some(RingError.DuplicateKey))?
+        complete_mock(&ring, 0, 236, 0)
+        assert_eq(ring.pop()?.unwrap().user_data, 236)?
+        assert(!ring.buffers_pending())?
+        unsafe { ring.submit_raw(Sqe.new(0, 237)) }?
+        // The second NOP is private staging; dropping must not publish it.
+        drop(ring)
     }
 }

@@ -976,3 +976,79 @@ test "USB string descriptor bounds, surrogate pairs, and recovery" {
     assert(validate_endpoint(0x80).is_err())?
     assert(count_result(3, 2).is_err())?
 }
+
+priv fn captured_hex(text: str): Result<List<u8>> {
+    let mut digits = String.new()
+    for byte in text.as_bytes() {
+        if byte > 32 {
+            digits.push(byte as char)
+        }
+    }
+    Result.Ok(std.encoding.hex_decode(digits.as_str())?)
+}
+
+test "recorded USB keyboard keeps HID-separated endpoint and product name" {
+    let bytes = captured_hex(embed("descriptor_fixtures/keyboard.hex"))?
+    let device = parse_device_descriptor(bytes[0..18])?
+    let config = parse_configuration(bytes[18..bytes.len()])?
+    assert_eq((device.vendor_id, device.product_id, device.usb_version), (0x0510, 0x0002, 0x0110))?
+    assert_eq((device.max_packet_zero, device.product_index), (8, 2))?
+    assert_eq((config.value, config.attributes, config.maximum_power), (1, 0xa0, 20))?
+    assert_eq(config.interfaces.len(), 1)?
+    let boot = &config.interfaces[0]
+    assert_eq((boot.number, boot.alternate), (0, 0))?
+    assert_eq((boot.class_code, boot.subclass, boot.protocol), (3, 1, 1))?
+    assert_eq(boot.endpoints.len(), 1)?
+    assert_eq(boot.endpoints[0], Endpoint { address: 0x81, attributes: 3, max_packet_size: 8, interval: 10 })?
+
+    let name = captured_hex(embed("descriptor_fixtures/keyboard_product.hex"))?
+    assert_eq(parse_string_descriptor(name.as_slice())?.as_str(), "USB JIS Mini Keyboard")?
+}
+
+test "recorded USB flash stick preserves bulk direction and 512-byte packets" {
+    let bytes = captured_hex(embed("descriptor_fixtures/flash.hex"))?
+    let device = parse_device_descriptor(bytes[0..18])?
+    let config = parse_configuration(bytes[18..bytes.len()])?
+    assert_eq((device.vendor_id, device.product_id, device.device_version), (0x0951, 0x1665, 0x0200))?
+    assert_eq((config.value, config.maximum_power), (1, 50))?
+    assert_eq(config.interfaces.len(), 1)?
+    let storage = &config.interfaces[0]
+    assert_eq((storage.number, storage.alternate), (0, 0))?
+    assert_eq((storage.class_code, storage.subclass, storage.protocol), (8, 6, 0x50))?
+    assert_eq(storage.endpoints.len(), 2)?
+    assert_eq(storage.endpoints[0], Endpoint { address: 0x81, attributes: 2, max_packet_size: 512, interval: 0 })?
+    assert_eq(storage.endpoints[1], Endpoint { address: 0x02, attributes: 2, max_packet_size: 512, interval: 0 })?
+}
+
+test "recorded USB composite audio preserves the complete 16-bit length and alternate settings" {
+    let bytes = captured_hex(embed("descriptor_fixtures/composite_audio.hex"))?
+    let device = parse_device_descriptor(bytes[0..18])?
+    let raw = bytes[18..bytes.len()]
+    let config = parse_configuration(raw)?
+    assert_eq((device.vendor_id, device.product_id, device.class_code), (0x2d87, 0xc002, 0xef))?
+    assert_eq(raw.len(), 311)?
+    assert_eq(config.interfaces.len(), 6)?
+    let control = &config.interfaces[0]
+    assert_eq((control.number, control.alternate), (0, 0))?
+    assert_eq((control.class_code, control.subclass, control.protocol), (1, 1, 0x20))?
+    assert(control.endpoints.is_empty())?
+    assert(config.interfaces[1].endpoints.is_empty())?
+    for alt in 0 as usize..5 {
+        let stream = &config.interfaces[alt + 1]
+        assert_eq((stream.number, stream.alternate), (1, alt as u8))?
+        assert_eq((stream.class_code, stream.subclass, stream.protocol), (1, 2, 0x20))?
+        if alt > 0 {
+            assert_eq(stream.endpoints.len(), 2)?
+            assert_eq(stream.endpoints[0], Endpoint { address: 1, attributes: 5, max_packet_size: 776, interval: 1 })?
+            assert_eq(
+                stream.endpoints[1],
+                Endpoint { address: 0x81, attributes: 0x11, max_packet_size: 4, interval: 4 },
+            )?
+        }
+    }
+    // A strict prefix still advertises 311 bytes, even after the 255-byte
+    // boundary. It must not be accepted as a smaller complete tree.
+    for prefix in 0..raw.len() {
+        assert(parse_configuration(raw[0..prefix]).err() == Option.Some(UsbError.BadDescriptor))?
+    }
+}

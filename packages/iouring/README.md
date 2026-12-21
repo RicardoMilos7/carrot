@@ -11,7 +11,7 @@ idle. NOP and fsync never hand the kernel an application-memory pointer.
 Non-Linux hosts return `Unsupported`. The benchmark below needs a native
 Linux ring; it exits with an explicit skip if setup is denied.
 
-    carrot test packages/iouring -v
+    python3 tests/check_iouring.py --carrot target/ci/carrot
 
 The kernel fixture runs when ring creation is allowed. It reports a clear skip
 when unavailable or blocked by the container; that is not a successful live
@@ -100,6 +100,12 @@ after older operations finish. It leaves the original process descriptor
 open and the slot vacant until `update_files` replaces its entry. Direct
 CLOSE requires a kernel with slot support. For unregistered files, use
 `File.close()` after the preceding request returns the file.
+
+The unsafe `submit_raw` escape hatch stages one ordinary 64-byte
+`Sqe` with exactly one CQE. The caller must keep external resources live
+and satisfy the UAPI operation's invariants. Buffer selection and skipped
+CQEs are rejected; use the typed operations for owned descriptors or
+buffers that need safe automatic cleanup.
 
 ### Read benchmark
 
