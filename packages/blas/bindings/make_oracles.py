@@ -135,10 +135,10 @@ priv fn {close_list}(actual: [{typ}], expected: List<{typ}>) {{
         '#[pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT")]',
         '#[pass_env("CARROT_TEST_BLAS_CBLAS")]',
         '#[pass_env("CARROT_TEST_BLAS_LAPACKE")]',
-        f'test "NumPy SciPy LAPACKE oracle {typ}" {{',
+        f'test "NumPy SciPy LAPACK oracle {typ}" {{',
         '    let blas = optional_fixture_provider() orelse return skip("LP64 CBLAS is unavailable")',
-        f'    if unsafe {{ blas.lapack_symbol("LAPACKE_{typ == "f32" and "s" or "d"}getrf").is_err() }} {{',
-        '        return skip("LP64 LAPACKE is unavailable")',
+        f'    if !fixture_lapack_available(&blas, "LAPACKE_{typ == "f32" and "s" or "d"}gesdd", "{typ == "f32" and "s" or "d"}gesdd$NEWLAPACK") {{',
+        '        return skip("required LP64 LAPACK routines unavailable")',
         '    }',
         mat("a", system, order="ColumnMajor"),
         mat("rhs", rhs, order="ColumnMajor"),
@@ -209,7 +209,7 @@ def main():
 
 priv use std.testing.pass_env
 priv use blas.{Diagonal, Layout, Matrix, Order, Side, Transpose, Triangle}
-priv use provider_tests.optional_fixture_provider
+priv use provider_tests.{fixture_lapack_available, optional_fixture_provider}
 
 """
     dest.write_text(header + call_lines(np.float64) + "\n" + call_lines(np.float32), encoding="utf-8")

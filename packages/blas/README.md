@@ -8,8 +8,8 @@ an explicitly selected OpenBLAS can use the separate Homebrew LAPACK keg
 for LAPACKE if needed. On macOS with the modern Accelerate LAPACK
 interface, the system framework can run GESV, reusable LU (GETRF /
 GETRS), inverse and determinant, Cholesky (POTRF / POTRS), QR (GEQRF),
-least squares (GELS) and eigenvalue routines (SYEV / GEEV) without
-another library. Use LAPACKE for the thin SVD (GESDD).
+least squares (GELS), eigenvalue routines (SYEV / GEEV), and thin
+SVD (GESDD) without another library.
 Choose an installed backend with
 `Blas.open_with(Provider.OpenBlas)`, `Provider.Accelerate`, or
 `Provider.System`. An explicit choice never substitutes another CBLAS
@@ -48,7 +48,7 @@ fn product(): Result<()> {
   ABI when it selects that framework; the generated raw IAMAX binding
   targets OpenBLAS/Netlib's `size_t` ABI.
 - With [LAPACKE](https://www.netlib.org/lapack/lapacke.html) or the
-  supported Accelerate LAPACK subset, GESV solves and POTRF factors
+  modern Accelerate LAPACK interface, GESV solves and POTRF factors
   in place at both precisions. GETRF returns
   an owned LU with read-only factors and checked one-based row pivots.
   `pivot(i)` reads one validated swap; `pivots()` returns an independent copy.
@@ -66,9 +66,12 @@ fn product(): Result<()> {
   descending singular values and Vᵀ, in the input's order.
 - Singular pivots, non-positive-definite leading minors, invalid arguments,
   convergence failure and native workspace allocation failure are distinct
-  errors. The full LAPACKE surface requires a separate vendor library.
-  Prefer column-major windows for Accelerate: factorization and solves
-  then operate directly on borrowed storage, avoiding scratch copies.
+  errors. The raw LAPACKE C interface requires a vendor library, but
+  the checked methods also support Apple's native LAPACK interface.
+  Prefer column-major windows for Accelerate factorization and solves
+  to avoid packing. Thin SVD writes factors in the input's order without
+  packing, including for row-major windows; it still allocates its LAPACK
+  work buffers.
 - `MatrixView<T>` borrows a slice. `MatrixViewMut<T>` exclusively borrows a
   fixed-size array or List (including a custom allocator). Both support checked, strided submatrices without copies
   and retain the owner's stride. CBLAS matrix operations and in-place
@@ -92,7 +95,7 @@ Run `python3 tests/check_blas.py --provider openblas --feature-default`
 from the repository root to require native OpenBLAS and LAPACKE in
 both profiles, including strided views and thread controls. On macOS,
 `--provider accelerate --feature-default` independently
-tests Apple CBLAS and its native solve, factorization, and eigenvalue subset. Neither pinned check accepts a fallback
+tests Apple CBLAS and all of the checked LAPACK routines. Neither pinned check accepts a fallback
 or skipped case. For a trusted Windows DLL outside System32,
 `--provider openblas --cblas C:/absolute/path/libopenblas.dll` verifies
 that exact file instead of the default lookup. See

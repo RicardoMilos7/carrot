@@ -324,10 +324,10 @@ test "native LAPACK dense and least-squares solves honor borrowed offsets" {
     pass_env("CARROT_TEST_BLAS_CBLAS"),
     pass_env("CARROT_TEST_BLAS_LAPACKE"),
 ]
-test "native LAPACKE factorizations leave borrowed padding and exterior intact" {
+test "native LAPACK factorizations leave borrowed padding and exterior intact" {
     let blas = optional_fixture_provider() orelse return skip("LP64 CBLAS is unavailable")
-    if unsafe { blas.lapack_symbol("LAPACKE_dgetrf").is_err() } {
-        return skip("LP64 LAPACKE is unavailable")
+    if !fixture_lapack_available(&blas, "LAPACKE_dgesdd", "dgesdd$NEWLAPACK") {
+        return skip("required LP64 LAPACK routines unavailable")
     }
     let col = Layout.new(1, 2, 2, Order.ColumnMajor)?
     let mut storage = List.from([99.0, 3.0, 98.0, 4.0, 97.0])

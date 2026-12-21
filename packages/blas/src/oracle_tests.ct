@@ -4,7 +4,7 @@
 priv use std.testing.pass_env
 
 priv use blas.{Diagonal, Layout, Matrix, Order, Side, Transpose, Triangle}
-priv use provider_tests.optional_fixture_provider
+priv use provider_tests.{fixture_lapack_available, optional_fixture_provider}
 
 priv fn close_f64(actual: f64, expected: f64) {
     if !((actual - expected).abs() <= 2e-12 * expected.abs().max(1.0)) {
@@ -94,10 +94,10 @@ test "NumPy SciPy CBLAS oracle f64" {
     pass_env("CARROT_TEST_BLAS_CBLAS"),
     pass_env("CARROT_TEST_BLAS_LAPACKE"),
 ]
-test "NumPy SciPy LAPACKE oracle f64" {
+test "NumPy SciPy LAPACK oracle f64" {
     let blas = optional_fixture_provider() orelse return skip("LP64 CBLAS is unavailable")
-    if unsafe { blas.lapack_symbol("LAPACKE_dgetrf").is_err() } {
-        return skip("LP64 LAPACKE is unavailable")
+    if !fixture_lapack_available(&blas, "LAPACKE_dgesdd", "dgesdd$NEWLAPACK") {
+        return skip("required LP64 LAPACK routines unavailable")
     }
     let a = Matrix<f64>.from_list(
         Layout.compact(3, 3, Order.ColumnMajor)?,
@@ -397,10 +397,10 @@ test "NumPy SciPy CBLAS oracle f32" {
     pass_env("CARROT_TEST_BLAS_CBLAS"),
     pass_env("CARROT_TEST_BLAS_LAPACKE"),
 ]
-test "NumPy SciPy LAPACKE oracle f32" {
+test "NumPy SciPy LAPACK oracle f32" {
     let blas = optional_fixture_provider() orelse return skip("LP64 CBLAS is unavailable")
-    if unsafe { blas.lapack_symbol("LAPACKE_sgetrf").is_err() } {
-        return skip("LP64 LAPACKE is unavailable")
+    if !fixture_lapack_available(&blas, "LAPACKE_sgesdd", "sgesdd$NEWLAPACK") {
+        return skip("required LP64 LAPACK routines unavailable")
     }
     let a = Matrix<f32>.from_list(
         Layout.compact(3, 3, Order.ColumnMajor)?,

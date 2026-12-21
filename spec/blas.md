@@ -12,13 +12,11 @@ The [package guide](../packages/blas/README.md) shows normal usage.
 Accelerate framework on macOS. Without OpenBLAS, Linux tries
 `libblas.so.3`. When the Linux provider does not include LAPACKE, the
 loader also tries `liblapacke.so.3`, including when the CBLAS library is
-OpenBLAS. Accelerate supplies CBLAS and directly supports the LP64 LAPACK
-GESV, GETRF, GETRS, GETRI, POTRF, POTRS, GEQRF, GELS, SYEV and GEEV
-subset on macOS
+OpenBLAS. Accelerate supplies CBLAS and all the checked LAPACK operations on macOS
 versions exporting the
-[`$NEWLAPACK` interface](https://developer.apple.com/documentation/accelerate/usingthefortran90wrappers).
-For other LAPACK operations, select OpenBLAS or supply a separate
-trusted LAPACKE library. `Blas.open_with` selects `Provider.OpenBlas`,
+[NEWLAPACK interface](https://developer.apple.com/documentation/accelerate/usingthefortran90wrappers).
+For raw LAPACKE symbols or a non-Accelerate implementation, select
+OpenBLAS or supply a separate trusted LAPACKE library. `Blas.open_with` selects `Provider.OpenBlas`,
 `Provider.Accelerate`, or `Provider.System` explicitly without a substitute
 CBLAS backend. When explicitly selected, macOS OpenBLAS uses the
 architecture's conventional Homebrew keg path and uses the conventional
@@ -126,14 +124,19 @@ these BLAS routines.
 Each routine has both real precisions. Nonempty work requires the
 corresponding LAPACKE symbol, except that Accelerate without an explicit
 LAPACKE override calls its native LP64 GESV, GETRF, GETRS, GETRI, POTRF,
-POTRS, GEQRF, GELS, SYEV and GEEV symbols. GESDD still requires LAPACKE.
+POTRS, GEQRF, GELS, SYEV, GEEV and GESDD symbols.
 Column-major windows go directly to those routines. With row-major
 windows, symmetric Cholesky factors stay in place by selecting the
 opposite physical triangle; GESV and GETRS pack A and B in column-major
 order, as does GELS. Row-major GETRF, GETRI, GEQRF, SYEV and GEEV pack only A. POTRS packs only a
 noncontiguous or multiple-column right-hand side. Packing copies back
 only logical cells. Column-major avoids those packing allocations;
-GETRI, GEQRF, GELS, SYEV and GEEV still query and allocate their required workspace. Mutating routines may alter their buffers
+GETRI, GEQRF, GELS, SYEV, GEEV and GESDD still query and allocate their
+workspace. Thin GESDD also avoids packing row-major input and outputs:
+it runs the column-major SVD of the transposed storage and passes its U
+and Vᵀ buffers in reverse. Physical stride and logical result shapes stay
+unchanged. The documented LP64 real and integer work counts are checked
+before the query or any result allocation. Mutating routines may alter their buffers
 after a native numerical failure, so those buffers are not a rollback
 mechanism.
 
@@ -219,7 +222,7 @@ installed, or macOS with the conventional Homebrew `openblas` and
 python3 tests/check_blas.py --carrot target/ci/carrot --provider openblas --feature-default
 ```
 
-On macOS, Accelerate CBLAS and its supported LAPACK subset have an
+On macOS, Accelerate CBLAS and the checked LAPACK surface have an
 independent gate, without using another vendor to stand in for Accelerate:
 
 ```sh
@@ -233,10 +236,11 @@ SHA-256-pinned x64 OpenBLAS release and passes its DLL as an absolute
 not fall back to another one. `--lapacke /absolute/path` is available
 with an explicit trusted CBLAS path for separately distributed LAPACKE.
 Accelerate's gate checks both precisions and both orders for the built-in
-LAPACK subset, including padding, pivoted and singular solves, rectangular
+LAPACK oracles, including padding, pivoted and singular solves, rectangular
 and square LU, transposed solve reuse, inversion, determinants,
-Cholesky factorization/reuse, QR, least squares and eigenvalue/eigenvector residuals. The complete LAPACKE surface remains a separate
-macOS native test using OpenBLAS and the installed LAPACKE library.
+Cholesky factorization/reuse, QR, least squares, eigenvalue/eigenvector
+residuals and thin SVD reconstruction. The OpenBLAS lane independently
+tests the LAPACKE implementation with an installed provider.
 
 [The GEMM harness](../benches/blas/gemm.ct) benchmarks identical
 deterministic row-major `f64` inputs using `math.DynMatrix.times` and

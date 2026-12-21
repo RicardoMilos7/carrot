@@ -1,5 +1,6 @@
 //! Checked dense factorization and reuse through the native LAPACKE API.
 
+priv use accelerate_more.accelerate_svd_iwork
 priv use blas.{Blas, Triangle}
 priv use matrix.{BlasError, Layout, Matrix, Transpose}
 priv use view.{MatrixView, MatrixViewMut}
@@ -1322,7 +1323,7 @@ Blas {
     /// Computes thin U, descending singular values, and thin Vᵀ, overwriting A.
     /// Double-precision: Computes the thin SVD, overwriting A. U and Vᵀ retain A's storage order
     /// and have k columns and k rows respectively, where k = min(m, n).
-    /// Requires a native LP64 LAPACKE provider for nonempty input.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, Matrix}
@@ -1345,7 +1346,7 @@ Blas {
     /// `f64`: Computes thin singular values and vectors from a borrowed
     /// window, overwriting only its logical cells. The returned factor
     /// matrices own their storage and keep the input's order.
-    /// Requires LAPACKE for nonempty input.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order}
@@ -1364,6 +1365,7 @@ Blas {
     fn gesdd_view(&self, a: &mut MatrixViewMut<f64>): Result<Svd<f64>, BlasError> {
         let la = a.layout()
         let k = la.rows().min(la.cols())
+        let integer_work = if self.needs_accelerate_lapack() { accelerate_svd_iwork(k)? } else { 0 }
         let ul = Layout.compact(la.rows(), k, la.order())?
         let vl = Layout.compact(k, la.cols(), la.order())?
         let mut left = Matrix<f64>.filled(ul, 0.0)?
@@ -1373,6 +1375,21 @@ Blas {
             return Result.Ok(Svd { left, singular_values, right_transpose })
         }
         singular_values.resize(k, 0.0)
+        if integer_work != 0 {
+            status(
+                self.accelerate_gesdd(
+                    "dgesdd$NEWLAPACK",
+                    integer_work,
+                    a,
+                    &mut singular_values,
+                    &mut left,
+                    &mut right_transpose,
+                    0.0 as f64,
+                    |size: f64|: f64 { size as f64 },
+                )?,
+            )?
+            return Result.Ok(Svd { left, singular_values, right_transpose })
+        }
         unsafe {
             let native = self.lapack_symbol("LAPACKE_dgesdd")? as c fn(
                 i32,
@@ -1877,7 +1894,7 @@ Blas {
     /// Computes thin U, descending singular values, and thin Vᵀ, overwriting A.
     /// Single-precision: Computes the thin SVD, overwriting A. U and Vᵀ retain A's storage order
     /// and have k columns and k rows respectively, where k = min(m, n).
-    /// Requires a native LP64 LAPACKE provider for nonempty input.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, Matrix}
@@ -1900,7 +1917,7 @@ Blas {
     /// `f32`: Computes thin singular values and vectors from a borrowed
     /// window, overwriting only its logical cells. The returned factor
     /// matrices own their storage and keep the input's order.
-    /// Requires LAPACKE for nonempty input.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order}
@@ -1919,6 +1936,7 @@ Blas {
     fn gesdd_view_f32(&self, a: &mut MatrixViewMut<f32>): Result<Svd<f32>, BlasError> {
         let la = a.layout()
         let k = la.rows().min(la.cols())
+        let integer_work = if self.needs_accelerate_lapack() { accelerate_svd_iwork(k)? } else { 0 }
         let ul = Layout.compact(la.rows(), k, la.order())?
         let vl = Layout.compact(k, la.cols(), la.order())?
         let mut left = Matrix<f32>.filled(ul, 0.0)?
@@ -1928,6 +1946,21 @@ Blas {
             return Result.Ok(Svd { left, singular_values, right_transpose })
         }
         singular_values.resize(k, 0.0)
+        if integer_work != 0 {
+            status(
+                self.accelerate_gesdd(
+                    "sgesdd$NEWLAPACK",
+                    integer_work,
+                    a,
+                    &mut singular_values,
+                    &mut left,
+                    &mut right_transpose,
+                    0.0 as f32,
+                    |size: f32|: f64 { size as f64 },
+                )?,
+            )?
+            return Result.Ok(Svd { left, singular_values, right_transpose })
+        }
         unsafe {
             let native = self.lapack_symbol("LAPACKE_sgesdd")? as c fn(
                 i32,

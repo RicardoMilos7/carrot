@@ -1,15 +1,7 @@
-//! Native vendor checks. A host without LAPACKE reports a skip rather than a passing arithmetic test.
+//! Native vendor checks. A host without native LAPACK reports a skip rather than a passing arithmetic test.
 
 priv use blas.{Blas, BlasError, Layout, Matrix, Order, Transpose, Triangle}
 priv use provider_tests.{fixture_lapack_available, optional_fixture_provider}
-
-priv fn open_lapack(name: str): Option<Blas> {
-    let candidate = optional_fixture_provider() orelse return Option.None
-    if unsafe { candidate.lapack_symbol(name).is_err() } {
-        return Option.None
-    }
-    Option.Some(candidate)
-}
 
 priv fn open_shared_lapack(standard: str, accelerate: str): Option<Blas> {
     let candidate = optional_fixture_provider() orelse return Option.None
@@ -307,8 +299,10 @@ test "native LAPACK eigenvalue routines cover symmetric and conjugate pairs" {
     pass_env("CARROT_TEST_BLAS_CBLAS"),
     pass_env("CARROT_TEST_BLAS_LAPACKE"),
 ]
-test "native LAPACKE thin SVD reconstructs tall and wide matrices" {
-    let blas = open_lapack("LAPACKE_dgesdd") orelse return skip("LP64 LAPACKE is unavailable")
+test "native LAPACK thin SVD reconstructs tall and wide matrices" {
+    let blas =
+        open_shared_lapack("LAPACKE_dgesdd", "dgesdd$NEWLAPACK")
+        orelse return skip("required LP64 LAPACK routines unavailable")
     let row = Layout.new(3, 2, 3, Order.RowMajor)?
     let original = Matrix.from_list(row, List.from([3.0, 0.0, 70.0, 0.0, 2.0, 71.0, 0.0, 0.0]))?
     let mut a = original.clone()
@@ -344,6 +338,49 @@ test "native LAPACKE thin SVD reconstructs tall and wide matrices" {
                     wide.left.get(i, k).unwrap() * wide.singular_values[k] * wide.right_transpose.get(k, j).unwrap()
             }
             assert((actual - source.get(i, j).unwrap()).abs() < 0.00001)?
+        }
+    }
+    let input: [f64; 6] = [1.0, 4.0, 0.0, 2.0, 1.0, 3.0]
+    for order in [Order.RowMajor, Order.ColumnMajor] {
+        for (m, n) in [(2 as usize, 3 as usize), (3 as usize, 2 as usize)] {
+            let minor = if order == Order.RowMajor { n } else { m }
+            let padded = Layout.new(m, n, minor + 2, order)?
+            let mut a64 = Matrix<f64>.filled(padded, 96.0)?
+            let mut a32 = Matrix<f32>.filled(padded, 95.0)?
+            for r in 0..m {
+                for c in 0..n {
+                    assert(a64.set(r, c, input[r * n + c]))?
+                    assert(a32.set(r, c, input[r * n + c] as f32))?
+                }
+            }
+            let factors = blas.gesdd(&mut a64)?
+            let narrow = blas.gesdd_f32(&mut a32)?
+            assert_eq(factors.left.layout(), Layout.compact(m, 2, order)?)?
+            assert_eq(factors.right_transpose.layout(), Layout.compact(2, n, order)?)?
+            assert_eq(narrow.left.layout(), Layout.compact(m, 2, order)?)?
+            assert_eq(narrow.right_transpose.layout(), Layout.compact(2, n, order)?)?
+            assert(factors.singular_values[0] > factors.singular_values[1] && factors.singular_values[1] > 0.0)?
+            for i in 0 as usize..2 {
+                assert((factors.singular_values[i] - narrow.singular_values[i] as f64).abs() < 2e-5)?
+            }
+            for r in 0..m {
+                for c in 0..n {
+                    let mut actual: f64 = 0.0
+                    let mut actual32: f32 = 0.0
+                    for i in 0 as usize..2 {
+                        let sv64 = factors.left.get(r, i).unwrap() * factors.singular_values[i]
+                        let sv32 = narrow.left.get(r, i).unwrap() * narrow.singular_values[i]
+                        actual += sv64 * factors.right_transpose.get(i, c).unwrap()
+                        actual32 += sv32 * narrow.right_transpose.get(i, c).unwrap()
+                    }
+                    assert((actual - input[r * n + c]).abs() < 1e-12)?
+                    assert((actual32 as f64 - input[r * n + c]).abs() < 2e-5)?
+                }
+            }
+            assert_eq(a64.storage()[minor], 96.0)?
+            assert_eq(a64.storage()[minor + 1], 96.0)?
+            assert_eq(a32.storage()[minor], 95.0 as f32)?
+            assert_eq(a32.storage()[minor + 1], 95.0 as f32)?
         }
     }
     let mut empty = Matrix.filled(Layout.compact(3, 0)?, 0.0)?

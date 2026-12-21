@@ -23,13 +23,11 @@ CBLAS = {
     "native level 2 and 3 operations preserve neighboring elements of borrowed windows",
     "native GEMM writes into a fixed stack array window without moving it",
 }
-LAPACKE = {
-    "NumPy SciPy LAPACKE oracle f32",
-    "NumPy SciPy LAPACKE oracle f64",
-    "native LAPACKE thin SVD reconstructs tall and wide matrices",
-    "native LAPACKE factorizations leave borrowed padding and exterior intact",
-}
-SHARED_LAPACK = {
+LAPACK = {
+    "NumPy SciPy LAPACK oracle f32",
+    "NumPy SciPy LAPACK oracle f64",
+    "native LAPACK thin SVD reconstructs tall and wide matrices",
+    "native LAPACK factorizations leave borrowed padding and exterior intact",
     "native LAPACK eigenvalue routines cover symmetric and conjugate pairs",
     "native LAPACK dense and least-squares solves honor borrowed offsets",
     "native LAPACK least squares and transposed minimum norm have known solutions",
@@ -60,9 +58,7 @@ def verify(config, environment, release):
         command.append("--release")
     expected = set(CBLAS)
     if not config.cblas_only:
-        expected |= SHARED_LAPACK
-        if config.provider != "accelerate":
-            expected |= LAPACKE
+        expected |= LAPACK
     if config.provider == "openblas":
         expected.add(OPENBLAS)
     if config.feature_default:
