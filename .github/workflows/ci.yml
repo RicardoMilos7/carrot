@@ -731,7 +731,11 @@ jobs:
         run: target/ci/carrot test packages/fonts
       - name: Install Linux GPU, font and display test libraries
         if: matrix.part == 'tools-pkg-native'
-        run: sudo apt-get install -y --no-install-recommends xvfb xauth mesa-vulkan-drivers libvulkan1 libharfbuzz0b libfreetype6 libfontconfig1 libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxrender-dev
+        run: sudo apt-get install -y --no-install-recommends xvfb xauth mesa-vulkan-drivers libgl-dev libgl1-mesa-dri libvulkan1 libharfbuzz0b libfreetype6 libfontconfig1 libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxrender-dev libxinerama-dev
+      - name: Check pinned Stage 3 binding lifetimes with LeakSanitizer
+        if: matrix.part == 'tools-pkg-native'
+        timeout-minutes: 25
+        run: bash .github/scripts/check-stage3-binding-leaks.sh target/ci/carrot target/stage3-sdk
       - name: Check font fixtures
         if: matrix.part == 'tools-pkg-native'
         env:

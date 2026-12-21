@@ -54,7 +54,9 @@ The runner compares raylib's native C PNGs for a full image and crop with
 the committed PNGs and Carrot's in-memory output; compares Box2D's fixed-step, joint, impact and shape-ray results with C
 fixtures built against the same SDK; and checks SDL3 dummy-driver pixels,
 BMP, events, renderer, native errors and PCM, plus GLFW Null sizing, input
-and error handling. It checks the library's reported version where possible.
+and error handling. It also compares GLFW's window and monitor output exactly
+with the C fixture. Use `--require-runtime` to reject a run that specifies an
+SDK but omits its shared library. It checks the library's reported version where possible.
 raylib 5.5 has no such runtime query, so supply the library from that SDK.
 Add `--raylib-display` to exercise hidden windows and textures on a
 preconfigured display (on Linux, Xvfb with software Mesa is sufficient).
@@ -76,3 +78,23 @@ ASan-only smoke test in such an environment, use `--sanitize address-no-leaks`;
 it is not a leak check. ASan instruments Carrot code; a separately instrumented
 upstream build is required to instrument C library memory accesses. The
 sanitizer options currently need Linux and a matching Clang compiler-rt.
+
+The Linux native-package CI job builds shared libraries from the same four
+immutable checkouts used by the layout step and runs `--require-runtime
+--audit-destructors --sanitize leak --raylib-display` in debug and release.
+No provider falls back to a system library. Only the pinned library targets
+are built, with third-party CMake dependency fetching disabled. GLFW's Null
+backend and SDL3's dummy drivers do not open physical devices; raylib's
+window and texture fixtures use Xvfb and software Mesa. This remains a
+Linux-host verification, not a macOS, Windows, or physical GPU run.
+
+With the same clean checkouts staged, CMake, Clang/compiler-rt, the X11 and GL
+development headers, Xvfb, and xauth already available:
+
+```sh
+bash .github/scripts/check-stage3-binding-leaks.sh /path/to/carrot /path/to/stage3-sdk
+```
+
+The SDK root uses the directory names `raylib`, `sdl`, `box2d`, and `glfw`
+from the CI layout action. The script refuses wrong revisions, dirty
+checkouts, and missing providers instead of skipping fixture coverage.

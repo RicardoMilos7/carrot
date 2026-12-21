@@ -7,7 +7,8 @@ inputs:
 runs:
   using: composite
   steps:
-    # Headers only: none of these checkouts runs a vendor build or script.
+    # This action checks headers only. Linux reuses these exact source pins
+    # for the separate runtime/leak step (.github/scripts/check-stage3-binding-leaks.sh).
     - uses: actions/checkout@v4
       with:
         repository: raysan5/raylib

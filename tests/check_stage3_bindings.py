@@ -150,7 +150,7 @@ def verify_leak_detection(carrot, flags, work, env):
     run([carrot, "build", "--offline", "-j1", *flags, ROOT / "tests/sanitize/leak.ct",
          "-o", sentinel], cwd=work, env=env)
     result = run([sentinel], cwd=work, env=env, capture=True, check=False)
-    if result.returncode == 0 or "LeakSanitizer: detected memory leaks" not in result.stderr:
+    if result.returncode != 23 or "LeakSanitizer: detected memory leaks" not in result.stderr:
         raise ValueError(f"LeakSanitizer did not detect the expected test leak: {result.stderr.strip()}")
 
 
@@ -180,14 +180,23 @@ def verify_runtime(name, include, library, link_lib, cc, msvc, args, carrot, wor
     package = ROOT / "packages" / name
     profile = ["--release"] if args.release else []
 
-    def fixture(example, *fixture_args, audit=None):
+    def fixture(example, *fixture_args, audit=None, expected_output=None):
         provider = library
         if args.audit_destructors and audit is not None:
             provider = destructor_provider(cc, args.cflag, audit, library, include, work)
         binary = work / (name + "-" + example + EXE)
         run([carrot, "build", "--offline", "-j1", *profile, *flags,
              package / "examples" / (example + ".ct"), "-o", binary], cwd=work, env=process_env)
-        run([binary, provider, *fixture_args], cwd=work, env=process_env)
+        result = run([binary, provider, *fixture_args], cwd=work, env=process_env,
+                     capture=expected_output is not None)
+        if expected_output is not None:
+            print(result.stdout, end="")
+            if result.stderr:
+                print(result.stderr, end="", file=sys.stderr)
+            if result.stdout != expected_output:
+                raise ValueError(
+                    f"{name} {example} stdout {result.stdout!r} differs from native C {expected_output!r}"
+                )
 
     def reference(test, *test_args):
         binary = work / (name + "-" + test + EXE)
@@ -219,8 +228,7 @@ def verify_runtime(name, include, library, link_lib, cc, msvc, args, carrot, wor
             fixture(example, output)
         fixture("sensors")
     else:
-        reference("null_reference")
-        fixture("null_platform", audit="GLFW")
+        fixture("null_platform", audit="GLFW", expected_output=reference("null_reference"))
     print(f"PASS {name}: native fixtures ({args.sanitize or 'no sanitizer'})", flush=True)
 
 def main():
@@ -243,6 +251,8 @@ def main():
                         help="also run hidden raylib window/texture checks on your preconfigured display")
     parser.add_argument("--audit-destructors", action="store_true",
                         help="count actual native releases on Linux; Box2D checks its own allocation counter")
+    parser.add_argument("--require-runtime", action="store_true",
+                        help="fail if any selected SDK lacks its runtime library")
     parser.add_argument("--sanitize", choices=("leak", "address", "address-no-leaks"),
                         help="run Linux conformance with explicit LeakSanitizer or AddressSanitizer")
     args = parser.parse_args()
@@ -257,6 +267,9 @@ def main():
         import_libs = named_paths(args.link_lib, directory=False)
         if libraries.keys() - includes.keys() or import_libs.keys() - libraries.keys():
             raise ValueError("each --library needs the matching --sdk; each --link-lib needs --library")
+        missing_libraries = includes.keys() - libraries.keys()
+        if args.require_runtime and missing_libraries:
+            raise ValueError("missing required runtime(s): " + ", ".join(sorted(missing_libraries)))
         if args.raylib_display and "raylib" not in libraries:
             raise ValueError("--raylib-display needs --library raylib=SHARED")
         if args.audit_destructors and (system != "Linux" or not libraries):

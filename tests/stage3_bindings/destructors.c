@@ -77,7 +77,7 @@ void glfwTerminate(void) {
 }
 __attribute__((destructor)) static void audit(void) {
     REQUIRE(windows == 3 && terminations == 2);
-    puts("PASS GLFW: exactly one native destroy per window");
+    fputs("PASS GLFW: exactly one native destroy per window\n", stderr);
 }
 
 #elif defined(AUDIT_RAYLIB_HEADLESS) || defined(AUDIT_RAYLIB_WINDOW)
