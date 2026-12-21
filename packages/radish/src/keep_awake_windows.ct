@@ -1,8 +1,8 @@
 //! Opt-in Windows power lease provider.
 
-priv use keep_awake.{KeepAwakeError, KeepAwakeLease, KeepAwakeProvider, KeepAwakePurpose}
-
 priv use std.target.{Os, os}
+
+priv use keep_awake.{KeepAwakeError, KeepAwakeLease, KeepAwakeProvider, KeepAwakePurpose}
 
 // REASON_CONTEXT's detailed union alternative controls its size/alignment.
 // The first field of either alternative is a pointer. Its string stays live

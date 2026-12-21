@@ -345,7 +345,9 @@ priv fn index_stage(
     reserve_path(&mut aliases, &mut directories, "bundle.json")?
     for (path, digest) in app.files.files.iter() {
         reserve_path(&mut aliases, &mut directories, path.as_str())?
-        if !required.contains_key(path) && !path.starts_with(assets.as_str()) && !path.starts_with(notices.as_str())
+        if !required.contains_key(path)
+            && !path.starts_with(assets.as_str())
+            && !path.starts_with(notices.as_str())
             && !helper_path(stage_layout.resources.as_str(), app.target.as_str(), path.as_str()) {
             return Result.Err(format("unexpected manifest file: {path}"))
         }

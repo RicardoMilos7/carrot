@@ -33,4 +33,4 @@ The sample deliberately keeps just one decoded image, at most 1,024 × 1,024
 and four MiB, and uses no network, vector styles, online basemap or persistent
 tile cache. The test data is synthetic, not a geographical source.
 
-![Headless Radish capture at XYZ 1/1/1 on the synthetic SQLite archive](preview.png)
+![Headless Radish capture at XYZ 1/1/1 on the synthetic SQLite archive](https://raw.githubusercontent.com/RicardoMilos7/carrot/813c5bed34f7d8696f8850588175f5534f73d4c8/packages/radish/examples/offline-map/preview.png)
