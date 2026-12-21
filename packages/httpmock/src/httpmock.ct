@@ -199,7 +199,27 @@ Mock {
     /// assert(mock.verify().is_err())
     /// ```
     fn expect(&self, matcher: RequestMatch, response: ServerResponse, times: usize = 1): Result<usize, MockError> {
-        if matcher.path.len() > MAX_PATH || times == 0 {
+        if times == 0 {
+            return Result.Err(MockError.Limit)
+        }
+        self.add_rule(matcher, response, times)
+    }
+
+    /// Requires that no matching request be sent. A forbidden matcher takes
+    /// precedence over positive expectations, irrespective of insertion order.
+    /// ```
+    /// # use http
+    /// # use httpmock
+    /// let mock = httpmock.Mock.new()
+    /// let _ = mock.forbid(httpmock.RequestMatch.new(http.Method.Delete, "/item")).unwrap()
+    /// assert(mock.verify().is_ok())
+    /// ```
+    fn forbid(&self, matcher: RequestMatch): Result<usize, MockError> {
+        self.add_rule(matcher, ServerResponse.text(500, "Forbidden test request"), 0)
+    }
+
+    priv fn add_rule(&self, matcher: RequestMatch, response: ServerResponse, times: usize): Result<usize, MockError> {
+        if matcher.path.len() > MAX_PATH {
             return Result.Err(MockError.Limit)
         }
         self.state.get().lock(|state|: Result<usize, MockError> {
@@ -315,12 +335,23 @@ Mock : Handler {
     fn handle(&self, req: ServerRequest): Result<ServerResponse, HttpError> {
         self.state.get().lock(|state|: Result<ServerResponse, HttpError> {
                 let mut matched: Option<usize> = Option.None
+                // Negative assertions must not be hidden by a broad positive rule.
                 for i in 0..state.rules.len() {
                     let rule = &mut state.rules[i]
-                    if rule.seen < rule.times && rule.matcher.matches(&req) {
-                        rule.seen += 1
+                    if rule.times == 0 && rule.matcher.matches(&req) {
+                        rule.seen = rule.seen.saturating_add(1)
                         matched = Option.Some(i)
                         break
+                    }
+                }
+                if matched.is_none() {
+                    for i in 0..state.rules.len() {
+                        let rule = &mut state.rules[i]
+                        if rule.seen < rule.times && rule.matcher.matches(&req) {
+                            rule.seen += 1
+                            matched = Option.Some(i)
+                            break
+                        }
                     }
                 }
                 if state.calls.len() < MAX_RECORDS && req.path.len() <= MAX_PATH {
@@ -631,4 +662,33 @@ test "racing fixture publishers cannot overwrite or leave partial JSON" {
     let published = ResponseFixture.load(other_path.as_str())?
     assert_eq(published.status, if won_first { 200 } else { 201 })?
     assert_eq(published.body_base64.as_str(), if won_first { "YQ==" } else { "Yg==" })?
+}
+
+test "forbid takes precedence over a previously registered broad rule" {
+    let mock = Mock.new()
+    let allow = mock.expect(RequestMatch.new(Method.Get, "/item"), ServerResponse.ok("ready"))?
+    let mut never = RequestMatch.new(Method.Get, "/item")
+    never.require_header("X-Forbidden", "yes")?
+    let refused = mock.forbid(never)?
+    let mut running = mock.start()?
+    let mut client = Client.new()
+    client.proxy_from_env = false
+    let route = format("{}/item", running.url)
+    let request = Request.get(route.as_str())?.header("X-Forbidden", "yes")
+    let mut bad = client.send(&request)?
+    assert_eq(bad.status, 500)?
+    assert_eq(bad.text()?.as_str(), "Forbidden test request")?
+    let mut good = client.get(route.as_str())?
+    assert_eq(good.text()?.as_str(), "ready")?
+    running.close()?
+    let calls = mock.calls()
+    assert_eq(calls[0].matched, Option.Some(refused))?
+    assert_eq(calls[1].matched, Option.Some(allow))?
+    let outcome = mock.verify()
+    if let Result.Err(MockError.Expectations(details)) = outcome {
+        assert(details.as_str().contains("expected 0, saw 1"))?
+        assert(!details.as_str().contains("expected 1"))?
+    } else {
+        panic("forbidden request was not reported")
+    }
 }

@@ -15,7 +15,12 @@ BlueZ central.
   connection. The runtime-bound libsystemd backend targets `org.bluez` and
   validates canonical object paths under `/org/bluez`. Discovery requests
   select the LE transport; discovery, connection, and writes are explicit
-  actions. Managed-object snapshots are bounded and owned. A method timeout
+  actions. `ScanFilter` sends UUID and prefix hints and filters the BlueZ cache
+  again locally against the selected adapter, name, and advertised UUIDs.
+  Managed-object snapshots are bounded and owned. Device records expose
+  optional address, RSSI, TX power and service/manufacturer data where known.
+  GATT records expose parent paths, characteristic flags and optional MTU.
+  A method timeout
   limits a synchronous call; it does not make the worker nonblocking.
 - **BTLE4. GATT.** Read and write data on explicitly selected characteristic or
   descriptor paths. Characteristic writes select request or command. Backend

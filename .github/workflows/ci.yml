@@ -653,8 +653,12 @@ jobs:
         if: matrix.part == 'tools-pkg-native'
         run: |
           bash .github/scripts/retry.sh sudo apt-get update
-          bash .github/scripts/retry.sh sudo apt-get install -y --no-install-recommends libopenblas0-pthread liblapacke
+          bash .github/scripts/retry.sh sudo apt-get install -y --no-install-recommends libopenblas0-pthread liblapacke liblua5.4-dev
           python tests/check_blas.py --carrot target/ci/carrot
+      - name: Check native Lua loading, failure recovery, and allocation cleanup
+        if: matrix.part == 'tools-pkg-native'
+        timeout-minutes: 8
+        run: CARROT=target/ci/carrot bash packages/lua/tests/verify_native.sh
       # The `graphics` official package (issue #619; spec/graphics.md): paths, fills, strokes, gradients, rasterizer, SVG renderer.
       - name: Check the graphics package
         if: matrix.part == 'tools-pkg-native'
@@ -663,6 +667,9 @@ jobs:
       - name: Check the window package
         if: matrix.part == 'tools-pkg-native'
         run: target/carrot_test_driver check_window
+      - name: Check native serial ports and reactor behavior
+        if: matrix.part == 'tools-pkg-native'
+        run: python tests/check_serial.py
       # The `audio` official package (issue #627; spec/audio.md): codecs, conversion, DSP, real-time callbacks, playback/capture.
       - name: Check the audio package
         if: matrix.part == 'tools-pkg-native'
@@ -1460,6 +1467,14 @@ jobs:
       - name: Check native macOS Accelerate CBLAS oracles
         if: matrix.part == 'tools-pkg-native'
         run: python3 tests/check_blas.py --carrot target/ci/carrot --cblas-only
+      - name: Check native macOS OpenBLAS and LAPACKE oracles
+        if: matrix.part == 'tools-pkg-native'
+        timeout-minutes: 12
+        run: |
+          brew install openblas lapack
+          python3 tests/check_blas.py --carrot target/ci/carrot \
+            --cblas "$(brew --prefix openblas)/lib/libopenblas.dylib" \
+            --lapacke "$(brew --prefix lapack)/lib/liblapacke.dylib"
       # The `graphics` official package (issue #619; spec/graphics.md): paths, fills, strokes, gradients, rasterizer, SVG renderer.
       - name: Check the graphics package
         if: matrix.part == 'tools-pkg-native'
@@ -1468,6 +1483,9 @@ jobs:
       - name: Check the window package
         if: matrix.part == 'tools-pkg-native'
         run: target/carrot_test_driver check_window
+      - name: Check native serial ports and reactor behavior
+        if: matrix.part == 'tools-pkg-native'
+        run: python tests/check_serial.py
       # The `audio` official package (issue #627; spec/audio.md): codecs, conversion, DSP, real-time callbacks, playback/capture.
       - name: Check the audio package
         if: matrix.part == 'tools-pkg-native'
@@ -2346,6 +2364,9 @@ jobs:
       - name: Check the window package
         if: matrix.part == 'tools-pkg-native'
         run: target/carrot_test_driver check_window
+      - name: Check native serial ports and reactor behavior
+        if: matrix.part == 'tools-pkg-native'
+        run: python tests/check_serial.py
       # The `audio` official package (issue #627; spec/audio.md): codecs, conversion, DSP, real-time callbacks, playback/capture.
       - name: Check the audio package
         if: matrix.part == 'tools-pkg-native'

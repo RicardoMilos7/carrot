@@ -2,7 +2,7 @@
 priv use std.dylib.Library
 priv use std.target.{Os, os}
 
-priv use bluetooth.Uuid
+priv use bluetooth.{ManufacturerData, ServiceData, Uuid}
 
 priv type Handle = CPtr<CVoid>
 
@@ -29,7 +29,7 @@ error enum BluetoothError : Clone, Eq, Debug {
 ///     let _ = obj.path.as_str()
 /// }
 /// ```
-struct Object {
+struct Object : Clone {
     path: String,
     interface_name: String,
     name: Option<String>,
@@ -37,7 +37,81 @@ struct Object {
     powered: Option<bool>,
     connected: Option<bool>,
     rssi: Option<i16>,
+    tx_power_dbm: Option<i16>,
     uuid: Option<Uuid>,
+    parent: Option<String>,
+    service_uuids: List<Uuid>,
+    manufacturer_data: List<ManufacturerData>,
+    service_data: List<ServiceData>,
+    services_resolved: Option<bool>,
+    flags: List<String>,
+    notifying: Option<bool>,
+    mtu: Option<u16>,
+}
+
+/// Service UUID and name-prefix criteria for LE discovery. An empty service
+/// list matches any advertised service set. Otherwise at least one must match.
+///
+/// ```carrot
+/// use bluetooth.{ScanFilter, uuid16}
+/// let filter = ScanFilter {
+///     name_prefix: Option.Some("Sensor".to_string()),
+///     services: List.from([uuid16(0x180f)]),
+/// }
+/// assert_eq(filter.services.len(), 1)
+/// ```
+struct ScanFilter : Clone {
+    name_prefix: Option<String>,
+    services: List<Uuid>,
+}
+
+ScanFilter {
+    /// An unrestricted LE scan filter.
+    ///
+    /// ```carrot
+    /// use bluetooth.ScanFilter
+    /// assert(ScanFilter.new().services.is_empty())
+    /// ```
+    fn new(): ScanFilter {
+        ScanFilter { name_prefix: Option.None, services: List.new() }
+    }
+
+    /// Check locally as BlueZ may merge discovery filters across applications.
+    /// The name test is a case-sensitive prefix of the advertised name, not the address.
+    ///
+    /// ```carrot
+    /// use bluetooth.{Object, ScanFilter}
+    /// fn accepts(device: &Object, filter: &ScanFilter): bool {
+    ///     filter.matches(device)
+    /// }
+    /// ```
+    fn matches(&self, device: &Object): bool {
+        if device.interface_name != "org.bluez.Device1" {
+            return false
+        }
+        if let Option.Some(prefix) = self.name_prefix {
+            if !prefix.is_empty() {
+                if let Option.Some(name) = device.name {
+                    if !name.starts_with(prefix.as_str()) {
+                        return false
+                    }
+                } else {
+                    return false
+                }
+            }
+        }
+        self.services.is_empty() || self.services.iter().any(|id| device.service_uuids.contains(&id))
+    }
+
+    priv fn valid(&self): bool {
+        if self.services.len() > 64 {
+            return false
+        }
+        if let Option.Some(prefix) = self.name_prefix {
+            return prefix.len() <= 248 && !prefix.as_bytes().contains(&0)
+        }
+        true
+    }
 }
 
 priv struct Symbols : Copy {
@@ -159,6 +233,38 @@ Message {
         Result.Ok(found)
     }
 
+    fn unsigned_short(&self): Result<u16, BluetoothError> {
+        let mut found: u16 = 0
+        present(unsafe { (self.symbols.read_basic)(self.pointer, 113 as CChar, (&mut found) as Handle) })?
+        Result.Ok(found)
+    }
+
+    fn string_list(&self): Result<List<String>, BluetoothError> {
+        let mut out = List<String>.new()
+        if !self.begin_read(97, "s")? {
+            return Result.Err(BluetoothError.InvalidReply)
+        }
+        loop {
+            let item = unsafe {
+                let mut found = CPtr<CChar>.null()
+                let result = checked((self.symbols.read_basic)(self.pointer, 115 as CChar, (&mut found) as Handle))?
+                if result == 0 {
+                    break
+                }
+                if found.is_null() || out.len() >= 256 {
+                    return Result.Err(BluetoothError.Limit)
+                }
+                CStr.to_string(found)
+            }
+            if item.len() > 4096 {
+                return Result.Err(BluetoothError.Limit)
+            }
+            out.push(item)
+        }
+        self.end_read()?
+        Result.Ok(out)
+    }
+
     fn skip(&self, contents: str): Result<(), BluetoothError> {
         let signature = CString.from(contents)
         present(unsafe { (self.symbols.skip)(self.pointer, signature.as_ptr()) })
@@ -179,6 +285,10 @@ Message {
     }
 
     fn bytes(&self): Result<List<u8>, BluetoothError> {
+        self.bytes_limited(65536)
+    }
+
+    fn bytes_limited(&self, limit: usize): Result<List<u8>, BluetoothError> {
         unsafe {
             let mut found = Handle.null()
             let mut length: usize = 0
@@ -190,7 +300,7 @@ Message {
                     (&mut length) as CPtr<usize>,
                 ),
             )?
-            if length > 65536 {
+            if length > limit {
                 return Result.Err(BluetoothError.Limit)
             }
             if length != 0 && found.is_null() {
@@ -228,6 +338,20 @@ Message {
             let _ = checked((self.symbols.append_array)(self.pointer, 121 as CChar, pointer, data.len()))?
         }
         Result.Ok(())
+    }
+
+    fn option_uuids(&self, ids: [Uuid]): Result<(), BluetoothError> {
+        self.begin_write(101, "sv")?
+        self.put_text("UUIDs")?
+        self.begin_write(118, "as")?
+        self.begin_write(97, "s")?
+        for id in ids {
+            let value = format("{id}")
+            self.put_text(value.as_str())?
+        }
+        self.end_write()?
+        self.end_write()?
+        self.end_write()
     }
 
     fn option_text(&self, key: str, data: str): Result<(), BluetoothError> {
@@ -281,12 +405,85 @@ priv fn valid_path(path: str): bool {
     true
 }
 
+priv fn manufacturer_list(message: &Message): Result<List<ManufacturerData>, BluetoothError> {
+    let mut list = List<ManufacturerData>.new()
+    if !message.begin_read(97, r"{qv}")? {
+        return Result.Err(BluetoothError.InvalidReply)
+    }
+    let mut count: usize = 0
+    let mut size: usize = 0
+    while message.begin_read(101, "qv")? {
+        count += 1
+        if count > 64 {
+            return Result.Err(BluetoothError.Limit)
+        }
+        let company = message.unsigned_short()?
+        if message.variant_type()?.as_str() == "ay" {
+            if !message.begin_read(118, "ay")? {
+                return Result.Err(BluetoothError.InvalidReply)
+            }
+            let payload = message.bytes_limited(1650)?
+            size += payload.len()
+            if size > 16384 {
+                return Result.Err(BluetoothError.Limit)
+            }
+            list.push(ManufacturerData { company, payload })
+            message.end_read()?
+        } else {
+            message.skip("v")?
+        }
+        message.end_read()?
+    }
+    message.end_read()?
+    Result.Ok(list)
+}
+
+priv fn service_list(message: &Message): Result<List<ServiceData>, BluetoothError> {
+    let mut list = List<ServiceData>.new()
+    if !message.begin_read(97, r"{sv}")? {
+        return Result.Err(BluetoothError.InvalidReply)
+    }
+    let mut count: usize = 0
+    let mut size: usize = 0
+    while message.begin_read(101, "sv")? {
+        count += 1
+        if count > 64 {
+            return Result.Err(BluetoothError.Limit)
+        }
+        let key = message.text(115)?
+        if message.variant_type()?.as_str() == "ay" {
+            if !message.begin_read(118, "ay")? {
+                return Result.Err(BluetoothError.InvalidReply)
+            }
+            let payload = message.bytes_limited(1650)?
+            size += payload.len()
+            if size > 16384 {
+                return Result.Err(BluetoothError.Limit)
+            }
+            if let Result.Ok(uuid) = Uuid.parse(key.as_str()) {
+                list.push(ServiceData { uuid, payload })
+            }
+            message.end_read()?
+        } else {
+            message.skip("v")?
+        }
+        message.end_read()?
+    }
+    message.end_read()?
+    Result.Ok(list)
+}
+
 priv fn property(message: &Message, entry: &mut Object, key: str): Result<(), BluetoothError> {
     let variant = message.variant_type()?
     let kind = variant.as_str()
     if (kind == "s" && (key == "Name" || key == "Address" || key == "UUID"))
-        || (kind == "b" && (key == "Powered" || key == "Connected"))
-        || (kind == "n" && key == "RSSI") {
+        || (kind == "b" && (key == "Powered" || key == "Connected" || key == "ServicesResolved" || key == "Notifying"))
+        || (kind == "n" && (key == "RSSI" || key == "TxPower"))
+        || (kind == "q" && key == "MTU")
+        || (kind == "o" && (key == "Adapter" || key == "Device" || key == "Service" || key == "Characteristic"))
+        || (kind == "as" && (key == "UUIDs" || key == "Flags"))
+        || (kind == r"a{qv}" && key == "ManufacturerData")
+        || (kind == r"a{sv}" && key == "ServiceData") {
         if !message.begin_read(118, kind)? {
             return Result.Err(BluetoothError.InvalidReply)
         }
@@ -295,14 +492,64 @@ priv fn property(message: &Message, entry: &mut Object, key: str): Result<(), Bl
             "Address" => entry.address = Option.Some(message.text(115)?),
             "Powered" => entry.powered = Option.Some(message.boolean()?),
             "Connected" => entry.connected = Option.Some(message.boolean()?),
+            "ServicesResolved" => entry.services_resolved = Option.Some(message.boolean()?),
+            "Notifying" => entry.notifying = Option.Some(message.boolean()?),
             "RSSI" => entry.rssi = Option.Some(message.signed_short()?),
+            "TxPower" => entry.tx_power_dbm = Option.Some(message.signed_short()?),
+            "MTU" => entry.mtu = Option.Some(message.unsigned_short()?),
             "UUID" => entry.uuid = Uuid.parse(message.text(115)?.as_str()).ok(),
-            _ => {}
+            "UUIDs" => {
+                let mut ids = List<Uuid>.new()
+                for text in message.string_list()?.into_iter() {
+                    if let Result.Ok(id) = Uuid.parse(text.as_str()) {
+                        ids.push(id)
+                    }
+                }
+                entry.service_uuids = ids
+            }
+            "Flags" => entry.flags = message.string_list()?,
+            "ManufacturerData" => entry.manufacturer_data = manufacturer_list(message)?,
+            "ServiceData" => entry.service_data = service_list(message)?,
+            _ => {
+                let path = message.text(111)?
+                if valid_path(path.as_str()) {
+                    entry.parent = Option.Some(path)
+                }
+            }
         }
         message.end_read()?
         return Result.Ok(())
     }
     message.skip("v")
+}
+
+priv fn empty_object(path: String, interface_name: String): Object {
+    Object {
+        path,
+        interface_name,
+        name: Option.None,
+        address: Option.None,
+        powered: Option.None,
+        connected: Option.None,
+        rssi: Option.None,
+        tx_power_dbm: Option.None,
+        uuid: Option.None,
+        parent: Option.None,
+        service_uuids: List.new(),
+        manufacturer_data: List.new(),
+        service_data: List.new(),
+        services_resolved: Option.None,
+        flags: List.new(),
+        notifying: Option.None,
+        mtu: Option.None,
+    }
+}
+
+priv fn has_parent(object: &Object, parent: str): bool {
+    if let Option.Some(path) = object.parent {
+        return path.as_str() == parent
+    }
+    false
 }
 
 priv fn objects(reply: &Message): Result<List<Object>, BluetoothError> {
@@ -332,16 +579,7 @@ priv fn objects(reply: &Message): Result<List<Object>, BluetoothError> {
                 reply.end_read()?
                 continue
             }
-            let mut obj = Object {
-                path: path.clone(),
-                interface_name,
-                name: Option.None,
-                address: Option.None,
-                powered: Option.None,
-                connected: Option.None,
-                rssi: Option.None,
-                uuid: Option.None,
-            }
+            let mut obj = empty_object(path.clone(), interface_name)
             if !reply.begin_read(97, r"{sv}")? {
                 return Result.Err(BluetoothError.InvalidReply)
             }
@@ -521,18 +759,114 @@ Bluez {
         Result.Ok(out)
     }
 
-    /// Start this connection's LE discovery on a selected adapter.
+    /// Discover known devices on one adapter that match application-side criteria.
+    /// This is a snapshot of BlueZ's cache, not necessarily fresh advertisements.
     ///
+    /// ```carrot
+    /// use bluetooth.{Bluez, ScanFilter}
+    /// fn inspect(central: &Bluez, adapter: str) {
+    ///     let _ = central.devices_matching(adapter, &ScanFilter.new())
+    /// }
     /// ```
+    fn devices_matching(&self, adapter: str, filter: &ScanFilter): Result<List<Object>, BluetoothError> {
+        if !valid_path(adapter) || !filter.valid() {
+            return Result.Err(BluetoothError.InvalidInput)
+        }
+        let mut matches = List<Object>.new()
+        for device in self.devices()?.into_iter() {
+            if has_parent(&device, adapter) && filter.matches(&device) {
+                matches.push(device)
+            }
+        }
+        Result.Ok(matches)
+    }
+
+    /// Returns GATT services for a selected device.
+    ///
+    /// ```carrot
+    /// use bluetooth.Bluez
+    /// fn inspect(central: &Bluez, device: str) {
+    ///     let _ = central.services(device)
+    /// }
+    /// ```
+    fn services(&self, device: str): Result<List<Object>, BluetoothError> {
+        self.children(device, "org.bluez.GattService1")
+    }
+
+    /// Returns GATT characteristics for a selected service, including optional MTU and flags.
+    ///
+    /// ```carrot
+    /// use bluetooth.Bluez
+    /// fn inspect(central: &Bluez, service: str) {
+    ///     let _ = central.characteristics(service)
+    /// }
+    /// ```
+    fn characteristics(&self, service: str): Result<List<Object>, BluetoothError> {
+        self.children(service, "org.bluez.GattCharacteristic1")
+    }
+
+    /// Returns GATT descriptors for a selected characteristic.
+    ///
+    /// ```carrot
+    /// use bluetooth.Bluez
+    /// fn inspect(central: &Bluez, characteristic: str) {
+    ///     let _ = central.descriptors(characteristic)
+    /// }
+    /// ```
+    fn descriptors(&self, characteristic: str): Result<List<Object>, BluetoothError> {
+        self.children(characteristic, "org.bluez.GattDescriptor1")
+    }
+
+    priv fn children(&self, parent: str, interface_name: str): Result<List<Object>, BluetoothError> {
+        if !valid_path(parent) {
+            return Result.Err(BluetoothError.InvalidInput)
+        }
+        let mut matches = List<Object>.new()
+        for object in self.named(interface_name)?.into_iter() {
+            if has_parent(&object, parent) {
+                matches.push(object)
+            }
+        }
+        Result.Ok(matches)
+    }
+
+    /// Start this connection's unfiltered LE discovery on a selected adapter.
+    ///
+    /// ```carrot
     /// # use bluetooth
     /// fn use_it(central: &bluetooth.Bluez, adapter: str) {
     ///     let _ = central.start_scan(adapter)
     /// }
     /// ```
     fn start_scan(&self, adapter: str): Result<(), BluetoothError> {
+        self.start_scan_with(adapter, &ScanFilter.new())
+    }
+
+    /// Set transport, UUIDs, and an optional name-prefix hint before starting LE discovery.
+    /// Verify device matches locally: other applications may broaden the BlueZ filter.
+    ///
+    /// ```carrot
+    /// use bluetooth.{Bluez, ScanFilter, uuid16}
+    /// fn scan(central: &Bluez, adapter: str): Result<(), bluetooth.BluetoothError> {
+    ///     let battery = ScanFilter { services: List.from([uuid16(0x180f)]), name_prefix: Option.None }
+    ///     central.start_scan_with(adapter, &battery)
+    /// }
+    /// ```
+    fn start_scan_with(&self, adapter: str, filter: &ScanFilter): Result<(), BluetoothError> {
+        if !filter.valid() {
+            return Result.Err(BluetoothError.InvalidInput)
+        }
         let request = self.request(adapter, "org.bluez.Adapter1", "SetDiscoveryFilter")?
         request.begin_write(97, r"{sv}")?
         request.option_text("Transport", "le")?
+        if !filter.services.is_empty() {
+            request.option_uuids(filter.services.as_slice())?
+        }
+        if let Option.Some(prefix) = filter.name_prefix {
+            if !prefix.is_empty() {
+                request.option_text("Pattern", prefix.as_str())?
+            }
+        }
         request.end_write()?
         let _ = self.call(&request)?
         self.command(adapter, "org.bluez.Adapter1", "StartDiscovery")

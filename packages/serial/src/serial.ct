@@ -189,13 +189,64 @@ priv fn linux_baud(baud: u32): Option<u32> {
     Option.Some(value)
 }
 
+// The Linux UAPI termios2 is not glibc's termios: it has 19 control
+// characters and stores custom input/output speeds as integers.
+priv struct LinuxTermios2 : C {
+    input: u32,
+    output: u32,
+    control: u32,
+    local: u32,
+    line: u8,
+    chars: [u8; 19],
+    input_speed: u32,
+    output_speed: u32,
+}
+
+// _IOR/_IOW('T', 0x2a/0x2b, struct termios2) on Linux x86-64/AArch64.
+priv const LINUX_TCGETS2: usize = 0x802c542a
+priv const LINUX_TCSETS2: usize = 0x402c542b
+priv const LINUX_BOTHER: u32 = 0x1000
+
+priv fn kernel_termios2(fd: i32, path: str): Result<LinuxTermios2, IoError> {
+    let mut mode = LinuxTermios2 {
+        input: 0,
+        output: 0,
+        control: 0,
+        local: 0,
+        line: 0,
+        chars: [0; 19],
+        input_speed: 0,
+        output_speed: 0,
+    }
+    if unsafe { ioctl(fd, LINUX_TCGETS2, (&mut mode) as CPtr<LinuxTermios2>) } != 0 {
+        return Result.Err(failure(path, false, errno()))
+    }
+    Result.Ok(mode)
+}
+
+priv fn configure_linux_custom(fd: i32, path: str, mode: &LinuxMode, baud: u32): Result<(), IoError> {
+    let mut kernel = kernel_termios2(fd, path)?
+    kernel.input = mode.c_iflag
+    kernel.output = mode.c_oflag
+    kernel.control = mode.c_cflag
+    kernel.local = mode.c_lflag
+    for i in 0..kernel.chars.len() {
+        kernel.chars[i] = mode.c_cc[i]
+    }
+    kernel.input_speed = baud
+    kernel.output_speed = baud
+    if unsafe { ioctl(fd, LINUX_TCSETS2, (&mut kernel) as CPtr<LinuxTermios2>) } != 0 {
+        return Result.Err(failure(path, true, errno()))
+    }
+    Result.Ok(())
+}
+
 priv fn validate(settings: Settings): Result<(), IoError> {
     if settings.baud == 0
         || settings.data_bits < 5
         || settings.data_bits > 8
         || settings.stop_bits < 1
-        || settings.stop_bits > 2
-        || (os == Os.Linux && linux_baud(settings.baud).is_none()) {
+        || settings.stop_bits > 2 {
         return Result.Err(IoError.InvalidInput)
     }
     Result.Ok(())
@@ -219,7 +270,8 @@ priv fn configure_linux(fd: i32, path: str, settings: Settings): Result<(), IoEr
     unsafe { cfmakeraw(pointer) }
     // CLOCAL/CREAD, data width, and speed. Clear the complete CBAUD/CIBAUD
     // fields so input and output share the newly selected speed.
-    let speed = linux_baud(settings.baud).unwrap()
+    let standard = linux_baud(settings.baud)
+    let speed = standard orelse LINUX_BOTHER
     mode.c_cflag &= !(0x100f | 0x100f0000 | 0x30 | 0x40 | 0x100 | 0x200 | 0x80000000)
     mode.c_cflag |= 0x800 | 0x80 | speed | ((settings.data_bits as u32 - 5) << 4)
     if settings.stop_bits == 2 {
@@ -244,6 +296,9 @@ priv fn configure_linux(fd: i32, path: str, settings: Settings): Result<(), IoEr
     mode.c_ospeed = speed
     mode.c_cc[5] = 0
     mode.c_cc[6] = 1
+    if standard.is_none() {
+        return configure_linux_custom(fd, path, &mode, settings.baud)
+    }
     if unsafe { tcsetattr(fd, 0, (&mut mode) as CPtr<CVoid>) } != 0 {
         return Result.Err(failure(path, true, errno()))
     }
@@ -620,6 +675,53 @@ test "serial PTY traffic, settings, and read timeout" {
     } else {
         assert(SerialPort.open("COM1", Settings.new(9600)).err().unwrap().kind() == IoErrorKind.Unsupported)?
     }
+}
+
+test "Linux PTY accepts exact custom output and input baud and returns to a standard rate" {
+    if os != Os.Linux {
+        return Result.Ok(())
+    }
+    assert_eq(LinuxTermios2.size(), 44)?
+    let pair = std.pty.PtyPair.open()?
+    let path = pair.slave_name()?
+    let mut settings = Settings.new(123457)
+    settings.exclusive = false
+    let mut port = SerialPort.open(path.as_str(), settings)?
+    let custom = kernel_termios2(port.fd, path.as_str())?
+    assert_eq(custom.control & 0x100f, LINUX_BOTHER)?
+    assert_eq((custom.input_speed, custom.output_speed), (123457, 123457))?
+    settings.baud = 115200
+    port.configure(settings)?
+    let standard = kernel_termios2(port.fd, path.as_str())?
+    assert_eq(standard.control & 0x100f, 4098)?
+    assert_eq((standard.input_speed, standard.output_speed), (115200, 115200))?
+}
+
+test "a waiting serial PTY read parks one worker for the writer" {
+    if !unix() {
+        return Result.Ok(())
+    }
+    task.set_workers(1)
+    let pair = std.pty.PtyPair.open()?
+    let path = pair.slave_name()?
+    let mut settings = Settings.new(9600)
+    settings.exclusive = false
+    settings.read_timeout = Duration.from_millis(500)
+    let mut port = SerialPort.open(path.as_str(), settings)?
+    let master = pair.master_fd()
+    let receiver = task.spawn(|| {
+        let mut bytes = List<u8>.new()
+        port.read_exact(&mut bytes, 2).unwrap()
+        assert_eq(bytes.to_text().unwrap().as_str(), "go")
+    })
+    let sender = task.spawn(|| {
+        time.sleep(Duration.from_millis(15))
+        let bytes = "go".as_bytes()
+        assert_eq(unsafe { write(master, (&bytes[0]) as CPtr<u8>, 2) }, 2)
+    })
+    sender.join()
+    receiver.join()
+    drop(pair)
 }
 
 priv struct WinDcb : C {

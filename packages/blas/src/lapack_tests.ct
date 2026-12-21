@@ -16,8 +16,15 @@ test "native LAPACKE pivoted LU solves both orientations and preserves padding" 
     let layout = Layout.new(2, 2, 3, Order.RowMajor)?
     let a = Matrix.from_list(layout, List.from([0.0, 2.0, 91.0, 1.0, 3.0]))?
     let lu = blas.getrf(a)?
-    assert_eq(lu.pivots().to_list(), List.from([2, 2]))?
-    assert_eq(lu.factors().storage()[2], 91.0)?
+    let mut pivots = lu.pivots()
+    assert_eq(pivots, List.from([2, 2]))?
+    pivots[0] = 1
+    assert_eq(lu.pivot(0), Option.Some(2))?
+    assert_eq(lu.pivot(2), Option.None)?
+    let mut factor_snapshot = lu.factors().copy_storage()
+    assert_eq(factor_snapshot[2], 91.0)?
+    factor_snapshot[2] = 94.0
+    assert_eq(lu.factors().copy_storage()[2], 91.0)?
     let rhs = Layout.new(2, 1, 2, Order.RowMajor)?
     let mut b = Matrix.from_list(rhs, List.from([4.0, 92.0, 7.0]))?
     blas.getrs(&lu, Transpose.No, &mut b)?

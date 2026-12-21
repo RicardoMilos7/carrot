@@ -11,7 +11,8 @@ it on drop.
 - **SR2. Configuration.** Baud, five to eight data bits, parity, one or two
   stop bits, and no/software/hardware flow control map to native settings.
   An open port's exclusivity is immutable. Unsupported speeds or settings
-  fail rather than falling back silently. Settings reflect the last
+  fail rather than falling back silently. Linux uses one termios2 request
+  for nonstandard rates, including data and flow flags. Settings reflect the last
   successful configuration request, not exact hardware characteristics.
 - **SR3. I/O.** Reads and writes implement `Read` and `Write`. Unix descriptors
   are nonblocking; the standard reactor waits when the operation would block.
@@ -28,9 +29,13 @@ it on drop.
   attributes from the tty's sysfs ancestry without opening the device.
   Windows and macOS return paths without those fields.
 - **SR6. Not shipped.** Windows SetupAPI and macOS IOKit enumeration
-  metadata and Unix-specific arbitrary baud mechanisms are not exposed yet.
+  metadata and the macOS arbitrary-baud fallback are not exposed yet.
 
-Verification: `carrot test packages/serial` drives a Linux/macOS test PTY where
-available; the Windows case checks enumeration and refusal of an invalid
-device name without opening hardware. A Windows virtual pair and macOS
-hardware have not been verified by the cloud run.
+Verification: `python3 tests/check_serial.py` runs both build profiles. The
+Linux/macOS PTY tests pass bytes in both directions, check timeout and
+check that one worker can run the writer while the reader is parked. Linux
+also reads back an exact custom rate using termios2. The Windows test
+always checks enumeration and invalid-path rejection. Opt-in hardware
+uses `CARROT_TEST_SERIAL=<port>` for TX-to-RX loopback; set
+`CARROT_TEST_SERIAL_RX=<second port>` for a connected virtual pair.
+No actual hardware or Windows virtual pair was run in the Linux check.

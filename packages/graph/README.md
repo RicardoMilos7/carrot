@@ -35,4 +35,6 @@ fn main(): Result<()> {
 ```
 
 Verification: `carrot test packages/graph` checks small graphs, cycle
-reporting, and seeded Dijkstra/Bellman-Ford comparisons.
+reporting, source-relative negative cycles, checked overflow, and seeded
+Dijkstra/Bellman-Ford comparisons on both nonnegative graphs and signed
+graphs with provably nonnegative cycles.

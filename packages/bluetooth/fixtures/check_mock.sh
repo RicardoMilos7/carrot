@@ -4,7 +4,7 @@ set -euo pipefail
 export LC_ALL=C
 fixture=$(cd "$(dirname "$0")" && pwd)
 tool=${1:-carrot}
-private=$(mktemp -d /tmp/carrot-bluez.XXXXXXXXXX)
+private=$(mktemp -d "${TMPDIR:-/tmp}/carrot-bluez.XXXXXXXXXX")
 daemon=
 service=
 cleanup() {

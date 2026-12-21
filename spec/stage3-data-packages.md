@@ -22,7 +22,9 @@ dimension and a generic density.
 
 ## D3N2. Statistics and signals (#629)
 
-The `math` descriptive API retains MA5 behavior. `CompensatedSum` uses
+The `math` descriptive API follows MA5; correlation and quantiles handle
+opposite finite extremes without overflowing intermediate differences.
+`CompensatedSum` uses
 Neumaier compensation and `OnlineMoments` uses Welford updates. The least
 squares function uses centered online products rather than a difference of
 sums of squares. A uniform histogram includes its upper edge in the last
@@ -54,6 +56,9 @@ reachable negative cycles. A* estimates are caller-provided, finite,
 nonnegative and admissible; improved nodes can reopen. Topological ordering
 reports cyclic component members. Strongly connected components and
 Kruskal minimum spanning forests are deterministic for the same graph.
+The graph source fixtures compare Bellman-Ford to Dijkstra after applying
+integer vertex potentials to seeded graphs, which guarantees that circuit
+weights remain nonnegative even when individual edges are negative.
 
 ## D3N4. Approximate structures (#1306)
 

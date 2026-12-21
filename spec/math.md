@@ -106,8 +106,15 @@ All functions take a slice `[f64]`. A caller passes an array as a range, `values
 `mean` is the sum divided by `n`, and `variance` is computed in two passes: the mean first, then the squared
 deviations, so the result does not lose the precision of a one-pass formula. `minimum` and `maximum` skip NaN, since
 `min` and `max` on `f64` return the other value when one side is NaN; they return NaN only when every value is NaN.
-`quantile` sorts a copy with `total_cmp`, so a NaN sorts after every number and the sort is deterministic. It panics
-with `quantile: p must be between 0 and 1` when `p` is outside that range or NaN.
+`quantile` sorts a copy with `total_cmp` within the numeric and NaN groups,
+explicitly placing NaNs of either sign after all numbers. An exact rank returns
+its endpoint unchanged. Interpolation uses weighted endpoints when the
+difference is nonfinite, so opposite finite extremes still yield a finite
+value. Equal infinities return that infinity; interpolation with one infinite
+endpoint propagates it, and opposite infinities or an included NaN yield NaN.
+The function panics with `quantile: p must be between 0 and 1` when `p` is
+outside that range or NaN. `stats.ct` tests these boundary cases and
+`tests/math/stats.kat` pins results for opposite-sign large magnitudes.
 
 Each paired statistic panics when the input lengths differ, using its own name in the message.
 `correlation` shifts and scales each finite input separately before computing

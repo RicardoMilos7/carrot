@@ -111,7 +111,7 @@ mechanism.
 | Operation | Contract |
 | --- | --- |
 | GESV | Square linear solve; overwrites A with packed LU and B with solutions. |
-| GETRF / GETRS | Consuming LU factorization of square or rectangular A with partial row pivoting; the private factor data holds checked one-based pivots. A square factor may be reused for A X = B or Aᵀ X = B. |
+| GETRF / GETRS | Consuming LU factorization of square or rectangular A with partial row pivoting; the private factor data holds checked one-based pivots. Accessors expose only a read-only matrix window, individual pivot values, or an owned pivot copy. A square factor may be reused for A X = B or Aᵀ X = B. |
 | GETRI / determinant | Consumes square LU to compute an inverse; determinant consumes A and uses pivot parity and U's diagonal. Exact singularity returns zero for determinant, and empty determinant is one. |
 | POTRF / POTRS | Factors the requested triangle of symmetric positive-definite A; reuse using that triangle to solve and overwrite B. The two view entry points (and their `_f32` counterparts) use the same path for borrowed strided inputs and outputs. |
 | GEQRF | Overwrites A with R and packed Householder data and returns `min(m,n)` coefficients. |

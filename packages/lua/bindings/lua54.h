@@ -23,3 +23,18 @@ int lua_next(lua_State *L, int idx);
 void lua_pushcclosure(lua_State *L, lua_CFunction fn, int n);
 int luaopen_base(lua_State *L);
 int luaopen_debug(lua_State *L);
+// Reviewed typed value, private userdata and error ABI.
+double lua_version(lua_State *L);
+int lua_getglobal(lua_State *L, const char *name);
+void lua_createtable(lua_State *L, int array, int records);
+int lua_rawget(lua_State *L, int idx);
+void lua_rawset(lua_State *L, int idx);
+void lua_pushboolean(lua_State *L, int value);
+void lua_pushinteger(lua_State *L, int64_t value);
+void lua_pushnumber(lua_State *L, double value);
+const char *lua_pushlstring(lua_State *L, const char *value, size_t length);
+void *lua_newuserdatauv(lua_State *L, size_t size, int values);
+void lua_pushlightuserdata(lua_State *L, void *value);
+void *lua_touserdata(lua_State *L, int idx);
+int lua_error(lua_State *L);
+void luaL_traceback(lua_State *L, lua_State *thread, const char *message, int level);

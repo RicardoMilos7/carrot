@@ -12,16 +12,50 @@ fn main(): Result<()> {
     assert_eq(devices.len(), 1)
     assert_eq(devices[0].rssi, Option.Some(-42))
     assert_eq(devices[0].name.clone().unwrap().as_str(), "Fixture")
-    let objects = source.objects()?
-    assert_eq(objects.len(), 3)
-    let characteristic = objects[2].path.as_str()
-    assert(objects[2].uuid.unwrap() == bluetooth.uuid16(0x2a19))
-    source.start_scan(adapters[0].path.as_str())?
+    assert_eq(devices[0].address, Option.Some("FA:00:00:00:00:01".to_string()))
+    assert_eq(devices[0].tx_power_dbm, Option.Some(-12))
+    assert_eq(devices[0].manufacturer_data.len(), 1)
+    assert_eq(devices[0].manufacturer_data[0].company, 0x004c)
+    assert_eq(devices[0].manufacturer_data[0].payload, List.from([0 as u8, 0x7f, 0xff]))
+    assert_eq(devices[0].service_data.len(), 1)
+    assert(devices[0].service_data[0].uuid == bluetooth.uuid16(0x180f))
+    assert_eq(devices[0].service_data[0].payload, List.from([0 as u8, 0x7f, 0xff]))
+    let wrong = bluetooth.ScanFilter {
+        services: List.from([bluetooth.uuid16(0x180f)]),
+        name_prefix: Option.Some("Other".to_string()),
+    }
+    assert_eq(source.devices_matching(adapters[0].path.as_str(), &wrong)?.len(), 0)
+    let selected = bluetooth.ScanFilter {
+        services: List.from([bluetooth.uuid16(0x180f)]),
+        name_prefix: Option.Some("Fix".to_string()),
+    }
+    let chosen = source.devices_matching(adapters[0].path.as_str(), &selected)?
+    assert_eq(chosen.len(), 1)
+    assert_eq(chosen[0].path, devices[0].path)
+    source.start_scan_with(adapters[0].path.as_str(), &selected)?
     source.connect(devices[0].path.as_str())?
+    let connected = source.devices()?
+    assert_eq(connected[0].connected, Option.Some(true))
+    assert_eq(connected[0].services_resolved, Option.Some(true))
+    let services = source.services(devices[0].path.as_str())?
+    assert_eq(services.len(), 1)
+    assert(services[0].uuid.unwrap() == bluetooth.uuid16(0x180f))
+    let characteristics = source.characteristics(services[0].path.as_str())?
+    assert_eq(characteristics.len(), 1)
+    assert(characteristics[0].uuid.unwrap() == bluetooth.uuid16(0x2a19))
+    assert_eq(characteristics[0].mtu, Option.Some(185))
+    assert_eq(characteristics[0].flags, List.from(["read".to_string(), "notify".to_string()]))
+    let characteristic = characteristics[0].path.as_str()
+    let descriptors = source.descriptors(characteristic)?
+    assert_eq(descriptors.len(), 1)
+    assert(descriptors[0].uuid.unwrap() == bluetooth.uuid16(0x2901))
     let bytes = source.read_characteristic(characteristic)?
     assert_eq(bytes.len(), 3)
     assert_eq(bytes[2], 255)
     source.write_characteristic(characteristic, "abc".as_bytes(), true)?
+    source.write_characteristic(characteristic, "abc".as_bytes(), false)?
+    assert_eq(source.read_descriptor(descriptors[0].path.as_str())?, bytes)
+    source.write_descriptor(descriptors[0].path.as_str(), "abc".as_bytes())?
     source.disconnect(devices[0].path.as_str())?
     source.stop_scan(adapters[0].path.as_str())?
     println("private-bus Bluetooth central fixture passed")

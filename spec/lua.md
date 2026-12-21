@@ -1,7 +1,8 @@
 # Lua embedding (#1300)
 
 The official package loads the matching Lua 5.4 shared library and owns a
-single-threaded state. Copy results before resuming the VM; no native
+single-threaded state. Loading rejects a different release series before
+creating the VM. Copy results before resuming the VM; no native
 handles or temporary byte pointers are exposed. A normal call returns
 detached typed values. The VM runs trusted application code and is not
 sandboxed. Base library functions are opt-in.
@@ -44,3 +45,9 @@ of allowing in-process unwinding. It does not sandbox a trusted worker:
 the executable retains the application's ordinary OS privileges. Worker
 startup cost belongs to each callback. Different structured protocols
 can be carried in the opaque byte string without expanding the C ABI.
+
+The Linux native allocator fixture uses the real Lua allocator ABI, counts
+opens and closes, and checks that all blocks are released after dropping
+states that have encountered Lua errors and cyclic-table conversion errors.
+It feeds the positive per-package QA script and does not stand in for
+LeakSanitizer on a native target.

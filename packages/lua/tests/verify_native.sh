@@ -25,6 +25,10 @@ trap 'rm -rf "$scratch"' EXIT
 bridge="$scratch/lua-worker.$suffix"
 "$compiler" -std=c17 -O2 -Wall -Wextra -Werror "${shared[@]}" "${includes[@]}" \
   packages/lua/native/worker.c "${links[@]}" -o "$bridge"
+if [[ $platform == Linux ]]; then
+  "$compiler" -std=c17 -O2 -Wall -Wextra -Werror "${shared[@]}" "${includes[@]}" \
+    packages/lua/tests/allocator.c "${links[@]}" -ldl -o "$scratch/lua-allocator.so"
+fi
 export CARROT_PACKAGES="$root/packages"
 export CARROT_HOME="${CARROT_HOME:-$scratch/home}"
 for profile in debug release; do
@@ -38,5 +42,9 @@ for profile in debug release; do
   "$carrot" build --offline "${mode[@]}" packages/lua/examples/callback_worker.ct -o "$scratch/lua worker"
   "$scratch/lua worker" "$library" "$bridge" > "$scratch/actual"
   printf '%s\n' 'Lua worker: success, explicit error, panic, timeout, and recovery' | cmp - "$scratch/actual"
+  if [[ $platform == Linux ]]; then
+    "$carrot" run --offline "${mode[@]}" packages/lua/examples/lifecycle.ct -- "$scratch/lua-allocator.so" > "$scratch/actual"
+    printf '%s\n' 'Lua real allocator: exactly one close per state and no live allocations' | cmp - "$scratch/actual"
+  fi
   printf '%s\n' "Lua native $profile: scripts, named calls and protected worker callbacks passed"
 done

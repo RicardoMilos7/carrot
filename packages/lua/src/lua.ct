@@ -84,6 +84,10 @@ Api {
     priv unsafe fn load(lib: &Library): Result<Api, LuaError> {
         // This symbol first appeared in 5.4. Never dispatch against a 5.3 library.
         let _ = lib.symbol("lua_warning").map_err(library_error)?
+        let api_version = lib.symbol("lua_version").map_err(library_error)? as c fn(CPtr<lua_State>): f64
+        if api_version(CPtr.null()) != 504.0 {
+            return Result.Err(LuaError.Library("only Lua 5.4 is supported".to_string()))
+        }
         Result.Ok(Api {
             lual_newstate: lib.symbol("luaL_newstate").map_err(library_error)? as c fn(): CPtr<lua_State>,
             lua_close: lib.symbol("lua_close").map_err(library_error)? as c fn(CPtr<lua_State>),

@@ -24,6 +24,9 @@ extern int sd_bus_message_open_container(sd_bus_message *, char, const char *);
 extern int sd_bus_message_close_container(sd_bus_message *);
 extern int sd_bus_message_append_basic(sd_bus_message *, char, const void *);
 extern int sd_bus_message_append_array(sd_bus_message *, char, const void *, size_t);
+extern int sd_bus_message_enter_container(sd_bus_message *, char, const char *);
+extern int sd_bus_message_exit_container(sd_bus_message *);
+extern int sd_bus_message_read_basic(sd_bus_message *, char, void *);
 extern int sd_bus_message_read_array(sd_bus_message *, char, const void **, size_t *);
 extern sd_bus_message *sd_bus_message_unref(sd_bus_message *);
 extern int sd_bus_send(sd_bus *, sd_bus_message *, uint64_t *);
@@ -45,6 +48,56 @@ static void property(sd_bus_message *m, const char *key, char type, const void *
     must(sd_bus_message_append_basic(m, type, value));
     end(m); end(m);
 }
+static const char adapter_path[] = "/org/bluez/hci0";
+static const char device_path[] = "/org/bluez/hci0/dev_FA_00_00_00_00_01";
+static const char service_path[] = "/org/bluez/hci0/dev_FA_00_00_00_00_01/service001";
+static const char char_path[] = "/org/bluez/hci0/dev_FA_00_00_00_00_01/service001/char002";
+static const char descriptor_path[] = "/org/bluez/hci0/dev_FA_00_00_00_00_01/service001/char002/desc003";
+static const char battery_uuid[] = "0000180f-0000-1000-8000-00805f9b34fb";
+
+static void string_list(sd_bus_message *m, const char *key, const char *one, const char *two) {
+    begin(m, 'e', "sv");
+    must(sd_bus_message_append_basic(m, 's', key));
+    begin(m, 'v', "as");
+    begin(m, 'a', "s");
+    must(sd_bus_message_append_basic(m, 's', one));
+    if (two) must(sd_bus_message_append_basic(m, 's', two));
+    end(m); end(m); end(m);
+}
+
+static void ad_bytes(sd_bus_message *m, const char *key, char key_type, const void *value) {
+    const unsigned char data[] = {0, 0x7f, 0xff};
+    const char *array = key_type == 'q' ? "{qv}" : "{sv}";
+    const char *variant = key_type == 'q' ? "a{qv}" : "a{sv}";
+    begin(m, 'e', "sv");
+    must(sd_bus_message_append_basic(m, 's', key));
+    begin(m, 'v', variant);
+    begin(m, 'a', array);
+    begin(m, 'e', key_type == 'q' ? "qv" : "sv");
+    must(sd_bus_message_append_basic(m, key_type, value));
+    begin(m, 'v', "ay");
+    must(sd_bus_message_append_array(m, 'y', data, sizeof(data)));
+    end(m); end(m); end(m); end(m); end(m);
+}
+
+static void check_filter(sd_bus_message *request) {
+    const char *names[] = {"Transport", "UUIDs", "Pattern"};
+    const char *values[] = {"le", battery_uuid, "Fix"};
+    if (sd_bus_message_enter_container(request, 'a', "{sv}") != 1) exit(5);
+    for (size_t i = 0; i < 3; i++) {
+        const char *key = NULL, *value = NULL;
+        if (sd_bus_message_enter_container(request, 'e', "sv") != 1) exit(5);
+        if (sd_bus_message_read_basic(request, 's', &key) != 1 || strcmp(key, names[i])) exit(5);
+        if (sd_bus_message_enter_container(request, 'v', i == 1 ? "as" : "s") != 1) exit(5);
+        if (i == 1 && sd_bus_message_enter_container(request, 'a', "s") != 1) exit(5);
+        if (sd_bus_message_read_basic(request, 's', &value) != 1 || strcmp(value, values[i])) exit(5);
+        if (i == 1) must(sd_bus_message_exit_container(request));
+        must(sd_bus_message_exit_container(request));
+        must(sd_bus_message_exit_container(request));
+    }
+    must(sd_bus_message_exit_container(request));
+}
+
 static void begin_obj(sd_bus_message *m, const char *path, const char *iface) {
     begin(m, 'e', "oa{sa{sv}}");
     must(sd_bus_message_append_basic(m, 'o', path));
@@ -61,7 +114,7 @@ static int callback(sd_bus_message *request, void *userdata, sd_bus_error *error
     const char *method = sd_bus_message_get_member(request);
     if (!method) return 0;
     static int filter, scan, connected;
-    if (!strcmp(method, "SetDiscoveryFilter")) filter = 1;
+    if (!strcmp(method, "SetDiscoveryFilter")) { check_filter(request); filter = 1; }
     else if (!strcmp(method, "StartDiscovery") && filter) scan = 1;
     else if (!strcmp(method, "StopDiscovery") && scan && !connected) scan = 0;
     else if (!strcmp(method, "Connect") && scan) connected = 1;
@@ -73,19 +126,39 @@ static int callback(sd_bus_message *request, void *userdata, sd_bus_error *error
     must(sd_bus_message_new_method_return(request, &out));
     if (!strcmp(method, "GetManagedObjects")) {
         int powered = 1;
-        int16_t rssi = -42;
+        int16_t rssi = -42, tx_power = -12;
+        uint16_t company = 0x004c, mtu = 185;
         begin(out, 'a', "{oa{sa{sv}}}");
-        begin_obj(out, "/org/bluez/hci0", "org.bluez.Adapter1");
+        begin_obj(out, adapter_path, "org.bluez.Adapter1");
         property(out, "Powered", 'b', &powered);
         property(out, "Address", 's', "00:00:00:00:00:01");
         end_obj(out);
-        begin_obj(out, "/org/bluez/hci0/dev_FA_00_00_00_00_01", "org.bluez.Device1");
+        begin_obj(out, device_path, "org.bluez.Device1");
         property(out, "Name", 's', "Fixture");
+        property(out, "Address", 's', "FA:00:00:00:00:01");
+        property(out, "Adapter", 'o', adapter_path);
+        property(out, "Connected", 'b', &connected);
+        property(out, "ServicesResolved", 'b', &connected);
         property(out, "RSSI", 'n', &rssi);
+        property(out, "TxPower", 'n', &tx_power);
         property(out, "Ignored", 's', "legacy");
+        string_list(out, "UUIDs", battery_uuid, NULL);
+        ad_bytes(out, "ManufacturerData", 'q', &company);
+        ad_bytes(out, "ServiceData", 's', battery_uuid);
         end_obj(out);
-        begin_obj(out, "/org/bluez/hci0/dev_FA_00_00_00_00_01/service001/char002", "org.bluez.GattCharacteristic1");
+        begin_obj(out, service_path, "org.bluez.GattService1");
+        property(out, "Device", 'o', device_path);
+        property(out, "UUID", 's', battery_uuid);
+        end_obj(out);
+        begin_obj(out, char_path, "org.bluez.GattCharacteristic1");
+        property(out, "Service", 'o', service_path);
         property(out, "UUID", 's', "00002a19-0000-1000-8000-00805f9b34fb");
+        property(out, "MTU", 'q', &mtu);
+        string_list(out, "Flags", "read", "notify");
+        end_obj(out);
+        begin_obj(out, descriptor_path, "org.bluez.GattDescriptor1");
+        property(out, "Characteristic", 'o', char_path);
+        property(out, "UUID", 's', "00002901-0000-1000-8000-00805f9b34fb");
         end_obj(out);
         end(out);
     } else if (!strcmp(method, "ReadValue")) {

@@ -11,5 +11,8 @@
   Racing writers cannot both win. Invalid or interrupted staging never
   exposes a partial fixture at the destination.
 
+- **HM4.** An explicit forbidden route matches before positive rules, so an
+  overlapping broad rule cannot hide a request that should never occur.
+
 Run `carrot test --offline --lib packages/httpmock` for the HTTP loopback
 capture/replay, malformed fixture, racing publishers and no-replace checks.

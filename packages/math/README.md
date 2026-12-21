@@ -29,7 +29,8 @@ The standard library already has the scalar float functions (`sqrt`, `powi`, `ln
 Pearson `correlation` scales each series independently, so a valid coefficient
 does not depend on either series having a representable unscaled variance.
 It returns `None` for empty or finite constant input; otherwise nonfinite
-observations give `Some(NaN)`.
+observations give `Some(NaN)`. Quantiles interpolate safely between opposite
+finite extremes and sort NaNs of either sign after all numeric values.
 
 A slice is passed as a range of an array or a list, such as `values[0..values.len()]` or `list.as_slice()`. An array
 literal is not a slice, so bind it to a name first.

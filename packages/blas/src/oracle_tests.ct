@@ -129,7 +129,7 @@ test "NumPy SciPy LAPACKE oracle f64" {
     )
     let factor = blas.getrf(a.clone())?
     close_list_f64(
-        factor.factors().storage(),
+        factor.factors().copy_storage().as_slice(),
         List.from(
             [
                 2.5,
@@ -144,7 +144,7 @@ test "NumPy SciPy LAPACKE oracle f64" {
             ],
         ),
     )
-    assert_eq(factor.pivots().to_list(), List.from([2, 3, 3]))?
+    assert_eq(factor.pivots(), List.from([2, 3, 3]))?
     let mut reused = rhs.clone()
     blas.getrs(&factor, Transpose.Yes, &mut reused)?
     close_list_f64(
@@ -419,10 +419,10 @@ test "NumPy SciPy LAPACKE oracle f32" {
     )
     let factor = blas.getrf_f32(a.clone())?
     close_list_f32(
-        factor.factors().storage(),
+        factor.factors().copy_storage().as_slice(),
         List.from([2.5, 0.699999988, 0.0400000028, -1.0, 4.89999962, 0.51836741, 3.0, 0.100000143, -1.17183685]),
     )
-    assert_eq(factor.pivots().to_list(), List.from([2, 3, 3]))?
+    assert_eq(factor.pivots(), List.from([2, 3, 3]))?
     let mut reused = rhs.clone()
     blas.getrs_f32(&factor, Transpose.Yes, &mut reused)?
     close_list_f32(

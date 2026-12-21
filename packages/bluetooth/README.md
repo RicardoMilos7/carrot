@@ -9,8 +9,14 @@ bytes; conversion to text is only applied to the advertised name.
 The Linux `Bluez` central loads the system sd-bus library at runtime. It can
 snapshot adapters and known devices, start/stop an LE discovery session,
 connect/disconnect an explicitly selected device, inspect managed GATT
-objects, and read/write characteristics and descriptors. Characteristic
-writes can request acknowledgement or use a command. Calls have a finite
+objects, and read/write characteristics and descriptors. Filter LE discovery
+with `ScanFilter` and inspect matching devices with `devices_matching`; BlueZ
+may merge radio filters across applications, so filtering cached results is a
+separate step. Cached advertisements include RSSI, TX power, service UUIDs,
+and manufacturer/service data when BlueZ supplies them. The `services`,
+`characteristics`, and `descriptors` methods follow explicit GATT parent paths;
+characteristic snapshots include available flags and optional MTU. Writes can
+request acknowledgement or use a command. Calls have a finite
 timeout and may block their calling worker. Importing the package does not
 contact the service. macOS/Windows backends, notification channels, live
 advertisement streaming and task parking are not included yet (#1346).

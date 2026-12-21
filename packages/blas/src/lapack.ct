@@ -41,12 +41,13 @@ Lu<T> {
     /// }
     /// assert_eq(lu.factors().get(0, 0), Option.Some(1.0))
     /// ```
-    fn factors(&self): &Matrix<T> {
-        &self.factors
+    fn factors(&self): MatrixView<T> {
+        self.factors.view()
     }
 
-    /// Borrows the validated row-interchange sequence. Entry i records the
-    /// one-based row swapped with row i + 1 in the factorization.
+    /// Copies the validated row-interchange sequence so no caller can
+    /// change the pivots later supplied to the native provider. Entry i
+    /// records the one-based row swapped with row i + 1.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, Matrix}
@@ -58,10 +59,33 @@ Lu<T> {
     ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
     ///     Result.Err(err) => panic("{err}"),
     /// }
-    /// assert_eq(lu.pivots().to_list(), List.from([2, 2]))
+    /// assert_eq(lu.pivots(), List.from([2, 2]))
     /// ```
-    fn pivots(&self): [i32] {
-        self.pivot_rows.as_slice()
+    fn pivots(&self): List<i32> {
+        self.pivot_rows.clone()
+    }
+
+    /// Returns one validated one-based row interchange without allocating.
+    /// The interchange index is zero-based; an absent index returns None.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, Matrix}
+    /// let blas = Blas.open() orelse return
+    /// let a = Matrix<f64>.from_list(Layout.compact(2, 2).unwrap(), List.from([0.0, 2.0, 1.0, 3.0])).unwrap()
+    /// let lu = match blas.getrf(a) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return,
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert_eq(lu.pivot(0), Option.Some(2))
+    /// assert_eq(lu.pivot(2), Option.None)
+    /// ```
+    fn pivot(&self, index: usize): Option<i32> {
+        if index < self.pivot_rows.len() {
+            Option.Some(self.pivot_rows[index])
+        } else {
+            Option.None
+        }
     }
 }
 
@@ -193,7 +217,7 @@ Blas {
     ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
     ///     Result.Err(err) => panic("{err}"),
     /// }
-    /// assert_eq(lu.pivots().to_list(), List.from([2, 2]))
+    /// assert_eq(lu.pivots(), List.from([2, 2]))
     /// ```
     fn getrf(&self, a: Matrix<f64>): Result<Lu<f64>, BlasError> {
         let mut factors = a
@@ -484,7 +508,7 @@ Blas {
     ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
     ///     Result.Err(err) => panic("{err}"),
     /// }
-    /// assert_eq(lu.pivots().to_list(), List.from([2, 2]))
+    /// assert_eq(lu.pivots(), List.from([2, 2]))
     /// ```
     fn getrf_f32(&self, a: Matrix<f32>): Result<Lu<f32>, BlasError> {
         let mut factors = a

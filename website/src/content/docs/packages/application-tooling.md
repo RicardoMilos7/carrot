@@ -150,4 +150,8 @@ For host integration, see [CPU feature and topology queries](/api/cpu/index.html
 [thread affinity](/api/affinity/index.html), [serial ports](/api/serial/index.html), [USB](/api/usb/index.html),
 [Bluetooth LE](/api/bluetooth/index.html), [zero-copy transfers](/api/zerocopy/index.html), and
 [Linux io_uring](/api/iouring/index.html). These APIs report unsupported capabilities explicitly.
+
+On Linux, Bluetooth LE discovery accepts a service-UUID list and a name prefix; recheck matches when reading the
+BlueZ cache because the OS can combine scan filters across applications. A cached device exposes RSSI, TX power, and
+advertised data when available, and GATT results include characteristic flags and MTU where the platform exposes them.
 A successful cross-target check does not imply the hardware or permissions are available on a host.

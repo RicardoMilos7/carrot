@@ -38,6 +38,7 @@ fn product(): Result<()> {
 - With [LAPACKE](https://www.netlib.org/lapack/lapacke.html) available,
   GESV solves and POTRF factors in place at both precisions. GETRF returns
   an owned LU with read-only factors and checked one-based row pivots.
+  `pivot(i)` reads one validated swap; `pivots()` returns an independent copy.
   Reuse it with GETRS for ordinary or transposed solves or consume it with
   GETRI for an inverse. `determinant` uses that pivot parity and U's diagonal.
   Reuse POTRF's factor with POTRS and the same triangle.

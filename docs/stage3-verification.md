@@ -50,19 +50,36 @@ every native backend or every proposed extension is complete.
 
 | Issue | Package or fixture | What to verify |
 | --- | --- | --- |
-| #554 | `email` | MIME, implicit TLS and STARTTLS, and SMTP auth on loopback; modern mailbox comments and IPv4/IPv6 literals are supported, but legacy address groups remain unsupported. |
-| #555 | `mqtt` | MQTT 3.1.1/5, QoS flows and local TCP/TLS/WebSocket fixtures; caller-owned checkpoints restore validated in-flight state across restarts; verified TLS over WebSocket passes loopback; crash-atomic application coordination remains outside the client. |
-| #603 | `db`, `examples/db-migrate` | Existing typed queries, row decoding and versioned migrations; the migration CLI captures a deterministic schema snapshot; SQLite catalog capture is fixture-verified. |
-| #608 | `std.testing`, `test_support` | Reflected input shrinking, saved seed replay, exact trace replay, and bounded stateful reduction. |
-| #610 | `test_support`, existing snapshot runner | Structured JSON and YAML redaction use the existing file/inline, review and CI modes. |
-| #612 | `tests/stage3_formats` | Representative typed JSON/TOML/YAML/XML/CSV/INI/CBOR/MessagePack/Bincode round trips; scheduled instrumentation is Linux-only and does not cover every parser. |
-| #614 | `httpmock` | Local matching, exact counts, and binary fixtures with atomic no-clobber saves. |
-| #629 | `math.signal` | Stable statistics, extreme-range Pearson correlation, and Fourier transforms against independent fixtures. |
-| #1296–#1301 | `raylib`, `sdl3`, `miniaudio`, `box2d`, `lua`, `glfw` | Native ownership fixtures now include scoped GLFW Vulkan surfaces, miniaudio null capture, and filtered Box2D sensors. Lua named function calls use the protected Lua boundary. Read per-package APIs for physical-device and native-OS limits. |
-| #1302–#1308 | `units`, `geometry`, `graph`, `dataframe`, `probabilistic`, `charts`, `cron` | Known-answer fixtures, dimension compile errors, stable SVG/CSV, and DST/fake-clock tests. |
-| #1310–#1313 | `geo`, `jsonrpc`, `state_machine`, `color` | Geographic projections, typed transitions and escaped DOT, color conversions, and bounded JSON-RPC batches over actual stdio pipes, including notification-only silence. |
-| #1344–#1347 | `iouring`, `usb`, `bluetooth`, `serial` | Native Linux support varies by device/transport; see the per-package specs and fixtures. BlueZ is Linux-only; USB hotplug and owned asynchronous isochronous transfers are exercised with a libusb mock, not real hardware. |
+| #554 | `email` | MIME, implicit TLS and STARTTLS, SMTP auth on loopback, and bounded modern RFC 5322 mailbox and group parsing. Obsolete routes and raw folded input are rejected. |
+| #555 | `mqtt` | MQTT 3.1.1/5, QoS flows and local TCP, TLS, WS and verified WSS fixtures. Caller-owned checkpoints restore validated in-flight state across restarts. |
+| #603 | `db`, `examples/db-migrate` | Typed queries, row decoding, versioned migrations, deterministic snapshots, and compile-time SQL name checking. SQLite is fixture-verified end to end; PostgreSQL and MySQL live capture still needs a server run. |
+| #608 | `std.testing`, `test_support` | Reflected input shrinking, full-width saved seed replay, exact model trace replay, and bounded stateful reduction. |
+| #610 | `test_support`, existing snapshot runner | Structured JSON and YAML redaction with file/inline, review and CI modes. |
+| #612 | `tests/stage3_formats` | Structured JSON/TOML/YAML/XML/CSV/INI/CBOR/MessagePack/Bincode round trips; scheduled instrumentation is Linux-only and the targets receive typed value choices, not arbitrary malformed documents. |
+| #614 | `httpmock` | Request matching, exact counts, explicitly forbidden requests, and binary fixtures with atomic no-clobber saves. |
+| #629 | `math.signal` | Stable statistics, extreme finite quantiles and Pearson correlation, NaN handling and Fourier transforms against independent fixtures. |
+| #1296 | `raylib` | Safe resource lifetime and input/window recreation. Linux Xvfb software-GL and native-header ABI checks passed. |
+| #1297 | `sdl3` | Owned window, rendering, events and audio; text and IME through a Linux dummy driver. Native desktop IME is not verified. |
+| #1298 | `miniaudio` | Native bounded PCM conversion/filters and null-device capture. Native callbacks copy from pre-rendered PCM; no arbitrary realtime Carrot closure is promised. |
+| #1299 | `box2d` | Scoped physics world, filtered sensor overlap, ABI/layout checks, and native Linux/ASan fixtures. |
+| #1300 | `lua` | Named typed calls, protected tracebacks, and panic containment in explicitly isolated Carrot workers. Native Lua 5.4 debug/release and allocator teardown checked on Linux. |
+| #1301 | `glfw` | Scoped native resources and a Vulkan surface exercised with Linux Xvfb/lavapipe and validation enabled. |
+| #1302 | `units` | Defined SI dimensions, named-scale conversion, exact parse/format tests, and dimension compile errors. |
+| #1303 | `geometry` | Owned polygons, 2D and 3D mixed predicates, and spatial-index fixtures. |
+| #1304 | `graph` | Seeded weighted/unweighted graphs and an independent negative-edge Bellman–Ford oracle. |
+| #1305 | `dataframe` | Type-checked schemas and exact CSV/JSON goldens, including joins, grouping and a compile-fail control. |
+| #1306 | `probabilistic` | Independent hash and register goldens; seeded error and merge controls. |
+| #1307 | `charts` | Fixed SVG goldens, narrow/extreme domains, and bounded legend layout. |
+| #1308 | `cron` | Clock-driven scheduling, exact offset regimes and DST overlap/gap tests. |
+| #1310 | `geo` | WGS84 and explicit spherical distances, antimeridian and projection fixtures. |
+| #1311 | `jsonrpc` | Bounded batches and real stdio framing, errors, truncation and notification-only silence. |
+| #1312 | `state_machine` | Typed transitions, stable escaped DOT and compile-time exhaustiveness. |
+| #1313 | `color` | Modern literal CSS color spaces and independent reference controls. |
+| #1344 | `iouring` | Owned operations and cancellable one-shot polls. Synthetic ring tests passed; the restricted kernel refused native ring setup. |
+| #1345 | `usb` | USB hotplug, owned asynchronous isochronous transfers and driver restoration exercised by a native libusb mock, not real hardware. |
+| #1346 | `bluetooth` | Filtered BlueZ discovery, advertisement/GATT metadata, and scripted D-Bus tests. This is not a native macOS/Windows or physical-device result. |
+| #1347 | `serial` | Linux custom baud readback, both-way PTY I/O and a parked one-worker read. Physical loopback and Windows virtual ports are opt-in. |
 | #1349 | `cpu` | OS-sourced feature/topology records; native CPUID/XGETBV and some OS identity features remain open. |
-| #1352 | `blas` | Borrowed strided matrices with shared GEMM and Cholesky kernels; Netlib and OpenBLAS with separate LAPACKE are verified on Linux; other native hosts remain open. |
-| #1353 | `zerocopy` | Linux sendfile, copy range, reflink, splice and tee; portable buffering where the contract permits it. Opt-in macOS metadata-preserving clone is cross-checked, not run; other native Windows/macOS transfers still need work. |
+| #1352 | `blas` | Borrowed array/list matrix windows and immutable validated factors. Netlib and OpenBLAS with LAPACKE were verified on Linux; new Windows/macOS CI gates must pass natively. |
+| #1353 | `zerocopy` | Linux sendfile, copy range, reflink, splice and tee, plus Darwin clone and partial-progress sendfile. Native Darwin runtime and other native transfer paths remain unverified. |
 | #1354 | `affinity` | Linux pinning and NUMA placement, Windows group and macOS hint APIs; scheduler-worker policy remains open. |

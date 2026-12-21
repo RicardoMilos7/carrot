@@ -29,7 +29,9 @@ Pearson correlation measures how closely two series move in the same or
 opposite direction. `math.correlation` scales each series separately, so a
 large difference in the units or magnitudes doesn't cause the calculation to
 overflow. Empty or finite constant series have no coefficient; nonfinite
-observations otherwise produce NaN.
+observations otherwise produce NaN. Likewise, `math.median` and
+`math.quantile` interpolate large values of opposite signs without
+overflowing. Both signs of NaN sort after numeric values.
 
 ```carrot
 use math
@@ -153,7 +155,9 @@ and writes into a caller-owned output window. With LAPACKE available,
 the same interface is supported by in-place linear solves and Cholesky
 factorization, QR, least squares, eigenvalues, and thin SVD, such as
 `gesv_view`, `geqrf_view`, and `gesdd_view`. On Linux, a separate system LAPACKE can
-be used alongside OpenBLAS. Append `_f32` for single precision.
+be used alongside OpenBLAS. Append `_f32` for single precision. A reusable LU factor retains its own
+pivot data: inspect one swap with `pivot(i)` or copy the sequence with
+`pivots()`.
 
 ```carrot
 use blas.{Layout, MatrixViewMut, Order}
