@@ -35,11 +35,11 @@ Demo : App<Message> {
                     .spacing(8.0),
                 radish.row([
                         radish
-                            .canvas<Message>(580.0, 360.0, |frame, area| paint_scene(&*editor, frame, area, zoom))
+                            .canvas<Message>(580.0, 360.0, |frame, area| paint_scene(editor.get(), frame, area, zoom))
                             .named("Scene editor")
                             .grow(),
                         radish
-                            .canvas<Message>(160.0, 160.0, |frame, area| paint_scene(&*minimap, frame, area, 0.1))
+                            .canvas<Message>(160.0, 160.0, |frame, area| paint_scene(minimap.get(), frame, area, 0.1))
                             .named("Scene overview"),
                     ]).spacing(12.0).grow(),
             ]).padding(12.0).spacing(12.0).align_children(Align.Stretch)

@@ -54,7 +54,8 @@ Demo {
             ProjectionOrder.Descending
         }
         self.projection.reset(TOTAL, self.order)
-        self.load_page(self.start)
+        let start = self.start
+        self.load_page(start)
     }
 
     fn update_table(&mut self, event: TableEvent) {
